@@ -126,6 +126,11 @@ NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is i
   that use it and what it unlocks or saves there (from the open amiibo database, kept for offline
   use), with the games in your library first.
 
+- **Builds for this update: Windows AMD64, Linux AMD64 (AppImage, tar.gz; the Steam Deck uses
+  the AppImage).** Linux ARM64 builds are paused; macOS and ARM64 are research only
+  (`docs/research/MACOS_ARM64.md`). The tar.gz now has the icon and `add-to-menu.sh`, which adds
+  NEXUS to your own applications menu (one file in `~/.local/share/applications`).
+
 - **Download selector on release pages.** A release page opens with *Choose your download*:
   Windows AMD64 (ZIP) and Linux AMD64 (AppImage, recommended and for the Steam Deck, or tar.gz),
   each with its own download button, the version and the commit every package was built from.

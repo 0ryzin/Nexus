@@ -31,10 +31,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # 0.9.8 targets Linux AMD64 (PCs and the Steam Deck) only; ARM64 builds are paused.
+          # To build them again add: - arch: arm64 / runner: ubuntu-24.04-arm
           - arch: amd64
             runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
     env:
       CCACHE_DIR: ${{ github.workspace }}/engine-src/.ccache
       CCACHE_MAXSIZE: 3G
@@ -234,12 +234,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # AMD64 only for 0.9.8 (see the engine job); ARM64: arch arm64, runner ubuntu-24.04-arm, ai aarch64
           - arch: amd64
             runner: ubuntu-24.04
             ai: x86_64
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-            ai: aarch64
     steps:
       - uses: actions/checkout@v4
 
