@@ -103,7 +103,15 @@ func (s *AvatarSet) Categories() []AvatarCategory {
 		for _, u := range fw {
 			groups[iconGroup(pathBase(u))] = append(groups[iconGroup(pathBase(u))], u)
 		}
-		if len(groups) > 1 && len(groups) < len(fw) {
+		// only real series names: the console's own files are named like 0000B.png, which made
+		// meaningless groups called "A" to "F" (0.9.8: removed)
+		meaningful := len(groups) > 1 && len(groups) < len(fw)
+		for k := range groups {
+			if len([]rune(k)) < 3 {
+				meaningful = false
+			}
+		}
+		if meaningful {
 			keys := make([]string, 0, len(groups))
 			for k := range groups {
 				keys = append(keys, k)

@@ -3,6 +3,34 @@
 Each entry: problem · diagnosis · cause · files · fix · test · how to recognise it again.
 Newest first.
 
+## 0.9.8 (in development)
+
+### Windows: NEXUS closed at game start (engine shader cache, 20 Nov crash report)
+- **Diagnosis:** the crash report decoded with the 0.8.1 engine's symbols:
+  `__scrt_throw_std_bad_alloc ← new ← vector insert ← EncodeRecord ← CompactLog ← CacheWriter::Run`.
+- **Cause:** `CompactLog` built the whole compacted shader file in memory (294 MB shared cache)
+  while a Switch 2 game held its memory; the allocation failed and nothing caught it.
+- **Files:** engine patch 0049 (`cache_file.cpp`, `cache_writer.cpp`).
+- **Fix:** records are streamed to `file.tmp`, committed, then renamed; `std::bad_alloc` is caught
+  and logged, and compaction is skipped.
+- **Test:** engine build in CI. Not yet run on the PC.
+- **Recognise:** a crash at game start with `CompactLog` in the stack, or the log line
+  "shader cache compaction skipped".
+
+### Update NSP shown as a base game
+- **Cause:** identification used the program NCA's title ID, and an update's program carries the
+  base game's ID. **Fix:** the package's .cnmt decides (nx.go `readContentMeta`).
+- **Test:** `TestIdentifyPackageKindFromContentMeta`, `TestUpdatesNewestApplies`.
+
+### Profile icon picker: overlapping icons and A–F groups
+- **Cause:** firmware icon files named like `0000B.png` were grouped by their last letter, and
+  grid items had no fixed row height. **Files:** avatars.go, app.js, app.css.
+- **Fix:** groups only from names of three or more letters; fixed-size grid cells.
+- **Test:** a 300-icon fixture checked for overlaps at 1280×800 and 1920×1080 (none);
+  `users_strip.py` for the Users strip and the profile page.
+- **Note for tests:** run the fixture step with `go test -count=1`; a cached result writes no
+  files and the library comes up empty.
+
 ## 0.9.3 (in development)
 
 ### Account page blank and Home account indicator missing (Windows, 0.8.1–0.9.2, 24 Nov)

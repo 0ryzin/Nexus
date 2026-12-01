@@ -45,6 +45,12 @@ NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is i
   start, cleared when NEXUS closes. Reconnects when Discord restarts. Not tested with the real
   Discord app.
 
+- **Profiles:** the profile page no longer counts play sessions; play time per game shows only
+  play time and last played. Settings › Users shows the users as icons with a round **+** beside
+  them while there are fewer than eight; with eight the + goes and the note says so.
+- **Profile icons:** "All console icons" is an evenly spaced grid (icons no longer overlap), and
+  the A–F groups made from hexadecimal file names are gone; such icons are named "Console icon".
+
 ## 0.9.3 — private test build
 
 - **Account page and Home account indicator no longer go blank.** They waited for the count of

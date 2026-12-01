@@ -1346,7 +1346,6 @@ async function profilePage(id) {
     root.append(h('div', { class: 'stat-cards big' },
       statCard('Total play time', fmtDur(st.totalSeconds)),
       statCard('Games played', String(st.gamesPlayed)),
-      statCard('Play sessions', String(st.sessions)),
       statCard('Last played', st.lastPlayed ? fmtDate(st.lastPlayed) : 'Never')));
     const earlier = Object.entries(st.byEmulator || {}).filter(([k, v]) => k !== 'nexus' && v > 0).reduce((a, [, v]) => a + v, 0);
     if (earlier) root.append(h('p', { class: 'note pp-note' }, `Includes ${fmtDur(earlier)} played with earlier NEXUS versions.`));
@@ -1376,9 +1375,10 @@ async function profilePage(id) {
     root.append(h('h2', {}, 'Play time per game'));
     if (!st.games.length) root.append(h('p', { class: 'note' }, 'Play time is recorded automatically while a game is running in NEXUS.'));
     else {
-      const tbl = h('div', { class: 'pp-table' }, h('div', { class: 'pp-tr th' }, h('span', {}, 'Game'), h('span', {}, 'Play time'), h('span', {}, 'Sessions'), h('span', {}, 'Last played')));
+      // 0.9.8: play time and last played only (no session counts)
+      const tbl = h('div', { class: 'pp-table pp-table3' }, h('div', { class: 'pp-tr th' }, h('span', {}, 'Game'), h('span', {}, 'Play time'), h('span', {}, 'Last played')));
       for (const gs of st.games) {
-        const r = h('button', { class: 'pp-tr', 'data-nav': true }, h('span', {}, gs.title + (gs.inLibrary ? '' : ' (not in library)')), h('span', {}, fmtDur(gs.seconds)), h('span', {}, String(gs.sessions || 0)), h('span', {}, gs.lastPlayed ? fmtAgo(gs.lastPlayed) : '—'));
+        const r = h('button', { class: 'pp-tr', 'data-nav': true }, h('span', {}, gs.title + (gs.inLibrary ? '' : ' (not in library)')), h('span', {}, fmtDur(gs.seconds)), h('span', {}, gs.lastPlayed ? fmtDate(gs.lastPlayed) : '—'));
         r.addEventListener('click', () => gameStatsSheet(gs));
         tbl.append(r);
       }
@@ -1414,13 +1414,8 @@ async function correctPlaytime(key, title, seconds, pid = S.profile?.id) {
 
 function gameStatsSheet(gs) {
   sheet(gs.title, (body, layer) => {
-    body.append(gameStatsBlock(gs));
-    if (gs.history?.length) {
-      body.append(h('h3', {}, 'Recent sessions'));
-      const tbl = h('div', { class: 'pp-table' }, h('div', { class: 'pp-tr th' }, h('span', {}, 'Started'), h('span', {}, 'Length'), h('span', {}, 'Engine'), h('span', {}, '')));
-      for (const x of gs.history) tbl.append(h('div', { class: 'pp-tr' }, h('span', {}, fmtDate(x.start)), h('span', {}, fmtDur(x.seconds)), h('span', {}, emuName(x.emulator)), h('span', {}, x.recovered ? 'recovered' : x.crashed ? 'stopped with an error' : '')));
-      body.append(tbl);
-    }
+    // 0.9.8: play time and last played; no sessions or session history on the profile
+    body.append(h('div', { class: 'stat-cards' }, statCard('Play time', gs.seconds ? fmtDur(gs.seconds) : '0 min'), statCard('Last played', gs.lastPlayed ? fmtDate(gs.lastPlayed) : 'Never')));
     const g = gameByKey(gs.key);
     body.append(rowButton('Correct play time\u2026', { sub: 'If NEXUS shows less (or more) time than you played.', onClick: async () => { if (await correctPlaytime(gs.key, gs.title, gs.seconds)) { layer.close(); S.profilePage?.close(); profilePage(S.profile.id); } } }));
     if (g && isPlayable(g) && !g.hidden) body.append(rowButton('Play', { icon: I.play, onClick: () => { layer.close(); S.profilePage?.close(); launchGame(g.key); } }));
@@ -1444,7 +1439,15 @@ async function pickCharacter(id, after, fresh = false, draft = null) {
   let cat = cats.find(c => sel.char && c.id !== 'firmware' && c.source !== 'firmware' && c.characters.includes(sel.char)) || cats.find(c => sel.char && c.characters.includes(sel.char)) || cats.find(c => c.source !== 'builtin' && c.characters.length) || cats[0];
   let tab = 'characters';
   let query = '';
-  const iconName = u => u.startsWith('glyph:') ? u.slice(6) : decodeURIComponent(u.split('/').pop()).replace(/\.[a-z]+$/i, '').replace(/^(chr|chara|icon|avatar)_/i, '').replace(/[_-]+/g, ' ');
+  // an icon's name for people: file names that are only numbers (the console's own 0000B.png)
+  // say nothing, so those show their category instead (0.9.8)
+  const catOf = u => cats.find(c => c.characters.includes(u) && c.id !== 'firmware') || cats.find(c => c.characters.includes(u));
+  const iconName = u => {
+    if (u.startsWith('glyph:')) return u.slice(6);
+    const n = decodeURIComponent(u.split('/').pop()).replace(/\.[a-z]+$/i, '').replace(/^(chr|chara|icon|avatar)_/i, '').replace(/[_-]+/g, ' ').trim();
+    if (!n || /^[0-9a-f]*\d[0-9a-f]*[a-z]?$/i.test(n.replace(/\s+/g, ''))) { const c = catOf(u); return c ? (c.source === 'firmware' ? 'Console icon' : c.name) : 'Icon'; }
+    return n;
+  };
   const search = h('input', { type: 'text', placeholder: 'Search icons', 'data-nav': true, class: 'pk-search', spellcheck: 'false' });
   search.addEventListener('input', () => { query = search.value.trim().toLowerCase(); drawGrid(); });
   const selName = h('div', { class: 'pk-name' });
@@ -4173,13 +4176,21 @@ Object.assign(Panels, {
   users(p) {
     p.append(h('h2', {}, 'Users'));
     p.append(AccountUI.row());
+    // the users as icons, with a round + to add one beside them (up to eight users, 0.9.8)
+    const full = S.profiles.length >= S.maxProfiles;
+    const strip = h('div', { class: 'users-strip', 'data-row': 'strict' });
     for (const pr of S.profiles) {
-      const r = rowButton(pr.name, { sub: pr.id === S.profile?.id ? 'Current user' : '', onClick: () => editProfile(pr.id) });
-      r.querySelector('.rl').prepend(avatarEl(pr)); r.querySelector('.rl').style.cssText = 'flex-direction:row;align-items:center;gap:.8em';
-      r.querySelector('.avatar').style.setProperty('--sz', '2.2em');
-      p.append(r);
+      const b = h('button', { class: 'us-item' + (pr.id === S.profile?.id ? ' current' : ''), 'data-nav': true, title: pr.name }, avatarEl(pr), h('span', {}, pr.name));
+      b.addEventListener('click', () => editProfile(pr.id));
+      strip.append(b);
     }
-    p.append(rowButton('Add user', { icon: I.plus, onClick: () => createProfileFlow() }));
+    if (!full) {
+      const add = h('button', { class: 'us-item us-add', 'data-nav': true, title: 'Add user', 'aria-label': 'Add user' }, h('span', { class: 'avatar' }, svg(I.plus)), h('span', {}, 'Add user'));
+      add.addEventListener('click', () => createProfileFlow());
+      strip.append(add);
+    }
+    p.append(strip);
+    p.append(h('p', { class: 'note' }, full ? `NEXUS has ${S.profiles.length} users, the most it supports. To add another, delete a user first (choose a user, then Delete user). Deleting a user asks first and archives their data.` : `${S.profiles.length} of ${S.maxProfiles} users. Each user has their own saves, play time, theme and controls.`));
     p.append(rowButton('Save Data…', { sub: 'Each user’s saves', onClick: () => selectCat('savedata', true) }));
     p.append(rowButton('Open archived data', { onClick: () => api('/api/app/open-folder', { body: { which: 'archived' } }) }));
   },

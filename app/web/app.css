@@ -419,8 +419,9 @@ body:not(.booting) #boot{display:none}
 .pk-cats .pk-import{color:var(--accent-text);margin-top:.6em}
 .pk-main{flex:1;display:flex;flex-direction:column;min-width:0;border-left:1px solid var(--line);border-right:1px solid var(--line)}
 .pk-tabs{display:flex;gap:.5em;padding:.8em 1em}
-.pk-grid{flex:1;overflow:auto;padding:.9em 1.2em 2em;display:grid;grid-template-columns:repeat(auto-fill,var(--pk,5.4em));gap:1.1em;justify-content:center;align-content:start}
-.pk-grid>.note,.pk-grid>.pk-setup{grid-column:1/-1}
+.pk-grid{flex:1;overflow:auto;padding:.9em 1.2em 2em;display:grid;grid-template-columns:repeat(auto-fill,var(--pk,5.4em));grid-auto-rows:minmax(var(--pk,5.4em),auto);gap:1.1em;justify-content:center;align-content:start}
+.pk-grid>.pk-item{width:var(--pk,5.4em);height:var(--pk,5.4em);min-width:0;min-height:0;align-self:start} /* fixed squares: never squeezed into each other (0.9.8) */
+.pk-grid>.note,.pk-grid>.pk-setup{grid-column:1/-1;grid-row:auto;height:auto}
 @media (max-width:1100px){.pk-grid{--pk:4.8em;gap:.9em}}
 .pk-item{width:100%;height:auto;box-sizing:border-box;aspect-ratio:1/1;border-radius:50%;border:3px solid transparent;padding:0;background:var(--c,#555);overflow:hidden;outline:none;display:grid;place-items:center;position:relative}
 .pk-item img{width:100%;height:100%;object-fit:cover}
@@ -1118,3 +1119,16 @@ body.home-bg-color #wallpaper{background:var(--home-bg)!important}
 .gbx-files .row,.gbx-reqs .row,.gbx-mod>.row{background:var(--surface)}
 .gbx-desc{white-space:pre-wrap;line-height:1.55;opacity:.9;max-width:900px}
 @media (max-width:900px){.gbx-modtop{grid-template-columns:1fr}.gbx-head,.gbx-bar,.gbx-scroll{padding-left:1.2em;padding-right:1.2em}}
+
+.pp-table3 .pp-tr{grid-template-columns:2fr 1fr 1fr}
+
+/* Settings › Users: the users as icons with a round + beside them (0.9.8) */
+.users-strip{display:flex;flex-wrap:wrap;gap:1.2em;margin:.6em 0 .4em}
+.us-item{display:flex;flex-direction:column;align-items:center;gap:.45em;width:6.2em;padding:.5em .2em;border:0;border-radius:14px;background:none;color:inherit;font:inherit;cursor:pointer}
+.us-item .avatar{--sz:4em}
+.us-item>span:last-child{font-size:.85em;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.us-item.current>span:last-child{font-weight:700}
+.us-item.focus,.us-item:hover{background:var(--surface2);box-shadow:0 0 0 3px var(--accent)}
+.us-add .avatar{width:var(--sz);height:var(--sz);border-radius:50%;display:flex;align-items:center;justify-content:center;border:2px dashed currentColor;opacity:.75;background:none}
+.us-add .avatar svg{width:45%;height:45%}
+.us-add.focus .avatar,.us-add:hover .avatar{opacity:1;border-style:solid}
