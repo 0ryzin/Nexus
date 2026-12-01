@@ -16,7 +16,6 @@ package main
 // uses Import), and the downloaded data is kept in memory, never written as it came.
 
 import (
-	"bytes"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
@@ -51,6 +50,8 @@ type GBMod struct {
 	Views    int64  `json:"views,omitempty"`
 	Updated  int64  `json:"updated,omitempty"`
 	URL      string `json:"url,omitempty"`
+	// Installed: the mod folder, when this mod was installed for the game from GameBanana
+	Installed string `json:"installed,omitempty"`
 }
 
 type GBFile struct {
@@ -67,9 +68,24 @@ type GBFile struct {
 
 type GBModPage struct {
 	GBMod
-	Description string   `json:"description,omitempty"`
-	Files       []GBFile `json:"files"`
-	Game        string   `json:"game,omitempty"`
+	Description string    `json:"description,omitempty"`
+	Summary     string    `json:"summary,omitempty"`
+	Files       []GBFile  `json:"files"`
+	Game        string    `json:"game,omitempty"`
+	Images      []GBImage `json:"images,omitempty"` // preview images and screenshots
+	Version     string    `json:"version,omitempty"`
+	Downloads   int64     `json:"downloads,omitempty"`
+	SubCategory string    `json:"subCategory,omitempty"`
+	// Requirements: other mods or tools the author says this one needs (name, link)
+	Requirements [][2]string `json:"requirements,omitempty"`
+	// Installed: the folder of this mod in the game's mods, when installed from GameBanana
+	Installed string `json:"installed,omitempty"`
+}
+
+type GBImage struct {
+	Thumb   string `json:"thumb"`
+	Full    string `json:"full"`
+	Caption string `json:"caption,omitempty"`
 }
 
 type GBSearch struct {
@@ -191,9 +207,11 @@ type gbRecord struct {
 	} `json:"_aRootCategory"`
 	Preview struct {
 		Images []struct {
-			Base string `json:"_sBaseUrl"`
-			F220 string `json:"_sFile220"`
-			F    string `json:"_sFile"`
+			Base    string `json:"_sBaseUrl"`
+			F220    string `json:"_sFile220"`
+			F530    string `json:"_sFile530"`
+			F       string `json:"_sFile"`
+			Caption string `json:"_sCaption"`
 		} `json:"_aImages"`
 	} `json:"_aPreviewMedia"`
 }
@@ -252,7 +270,14 @@ func (gb *gameBanana) Search(title, query string, page int) (GBSearch, error) {
 func (gb *gameBanana) Mod(id int64) (GBModPage, error) {
 	var r struct {
 		gbRecord
-		Text string `json:"_sText"`
+		Text      string          `json:"_sText"`
+		Desc      string          `json:"_sDescription"`
+		Version   string          `json:"_sVersion"`
+		Downloads int64           `json:"_nDownloadCount"`
+		Reqs      json.RawMessage `json:"_aRequirements"`
+		Category  struct {
+			Name string `json:"_sName"`
+		} `json:"_aCategory"`
 		Game struct {
 			Name string `json:"_sName"`
 		} `json:"_aGame"`
@@ -270,13 +295,44 @@ func (gb *gameBanana) Mod(id int64) (GBModPage, error) {
 	if err := gb.getJSON(fmt.Sprintf("%s/Mod/%d/ProfilePage", gbAPI, id), &r); err != nil {
 		return GBModPage{}, err
 	}
-	p := GBModPage{GBMod: r.gbRecord.mod(), Game: r.Game.Name, Files: []GBFile{}, Description: gbPlainText(r.Text, 4000)}
+	p := GBModPage{GBMod: r.gbRecord.mod(), Game: r.Game.Name, Files: []GBFile{}, Description: gbPlainText(r.Text, 6000),
+		Summary: gbPlainText(r.Desc, 300), Version: r.Version, Downloads: r.Downloads, SubCategory: r.Category.Name}
+	for _, im := range r.gbRecord.Preview.Images {
+		th, full := im.F220, im.F
+		if im.F530 != "" {
+			th = im.F530
+		}
+		if th == "" {
+			th = full
+		}
+		tu, terr := url.Parse(im.Base + "/" + th)
+		fu, ferr := url.Parse(im.Base + "/" + full)
+		if terr == nil && ferr == nil && gbAllowedURL(tu) && gbAllowedURL(fu) {
+			p.Images = append(p.Images, GBImage{Thumb: tu.String(), Full: fu.String(), Caption: gbPlainText(im.Caption, 200)})
+		}
+	}
+	// requirements: [[name, url], ...] (sometimes an object or empty)
+	var reqs [][]string
+	if json.Unmarshal(r.Reqs, &reqs) == nil {
+		for _, q := range reqs {
+			if len(q) == 0 {
+				continue
+			}
+			link := ""
+			if len(q) >= 2 {
+				if u, err := url.Parse(q[1]); err == nil && u.Scheme == "https" {
+					link = u.String()
+				}
+			}
+			p.Requirements = append(p.Requirements, [2]string{gbPlainText(q[0], 200), link})
+		}
+	}
 	if p.ID == 0 {
 		p.ID = id
 	}
 	for _, f := range r.Files {
 		p.Files = append(p.Files, GBFile{ID: f.ID, Name: f.File, Size: f.Size, MD5: strings.ToLower(f.MD5), Description: f.Desc, Added: f.Added,
-			Zip: strings.EqualFold(filepath.Ext(f.File), ".zip"), Analysis: f.Analysis, download: f.URL})
+			Zip: gbInstallableExt(f.File), Analysis: f.Analysis, download: f.URL})
 	}
 	return p, nil
 }
@@ -311,7 +367,7 @@ func (gb *gameBanana) Install(key string, modID, fileID int64) ([]string, error)
 		return nil, errors.New("That file is no longer on the mod's GameBanana page.")
 	}
 	if !f.Zip {
-		return nil, fmt.Errorf("%s is not a ZIP archive. NEXUS installs ZIP archives only: download it from GameBanana, extract it, and use Import a mod folder.", f.Name)
+		return nil, fmt.Errorf("%s is not a ZIP, RAR or 7z archive, so NEXUS cannot install it. Download it from GameBanana, extract it, and use Import a mod folder.", f.Name)
 	}
 	if f.Size > gbMaxDownload {
 		return nil, errors.New("This file is larger than NEXUS downloads (2 GB).")
@@ -349,8 +405,11 @@ func (gb *gameBanana) Install(key string, modID, fileID int64) ([]string, error)
 			return nil, errors.New("The downloaded file does not match GameBanana's checksum; it was not installed.")
 		}
 	}
-	if !bytes.HasPrefix(data, []byte("PK\x03\x04")) && !bytes.HasPrefix(data, []byte("PK\x05\x06")) {
-		return nil, errors.New("The downloaded file is not a ZIP archive; it was not installed.")
+	if archiveKind(data) == "" {
+		return nil, errors.New("The downloaded file is not a ZIP, RAR or 7z archive; it was not installed.")
+	}
+	if data, err = archiveToZip(data); err != nil {
+		return nil, err
 	}
 	name := modName(page.Name)
 	if name == "" {
@@ -371,3 +430,35 @@ func (gb *gameBanana) Install(key string, modID, fileID int64) ([]string, error)
 }
 
 func atoi64(s string) int64 { n, _ := strconv.ParseInt(s, 10, 64); return n }
+
+func gbInstallableExt(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".zip", ".rar", ".7z":
+		return true
+	}
+	return false
+}
+
+// installedFromGameBanana: GameBanana mod ID -> mod folder, for the game's installed mods
+// (switched-off mods stay in the same folder, so they count too)
+func (gb *gameBanana) installedFromGameBanana(key string) map[int64]string {
+	out := map[int64]string{}
+	g, err := gb.app.Content.game(key)
+	if err != nil {
+		return out
+	}
+	dir := gb.app.Content.modsDir(g.TitleID)
+	ents, _ := os.ReadDir(dir)
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		var src struct {
+			ModID int64 `json:"modId"`
+		}
+		if readJSON(filepath.Join(dir, e.Name(), ".nexus-source.json"), &src) == nil && src.ModID > 0 {
+			out[src.ModID] = e.Name()
+		}
+	}
+	return out
+}

@@ -480,7 +480,7 @@ func (c *GameContent) AddMod(key, path string, zipData []byte, zipName string) (
 	case zipData != nil:
 		zr, err = zip.NewReader(bytes.NewReader(zipData), int64(len(zipData)))
 		if err != nil {
-			return nil, errors.New("That file is not a ZIP archive. Extract other archive types first.")
+			return nil, errors.New("That file is not a ZIP, RAR or 7z archive.")
 		}
 		// the whole archive is checked before anything is written: a mod with one unsafe or
 		// unusual entry is refused, never partly installed
@@ -498,12 +498,15 @@ func (c *GameContent) AddMod(key, path string, zipData []byte, zipName string) (
 			return nil, errors.New("This archive would unpack to more than 16 GB and is not installed.")
 		}
 		v, root = newZipVFS(zr), strings.TrimSuffix(zipName, filepath.Ext(zipName))
-	case strings.EqualFold(filepath.Ext(path), ".zip"):
+	case strings.EqualFold(filepath.Ext(path), ".zip"), strings.EqualFold(filepath.Ext(path), ".rar"), strings.EqualFold(filepath.Ext(path), ".7z"):
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return nil, err
 		}
-		return c.AddMod(key, "", data, filepath.Base(path))
+		if data, err = archiveToZip(data); err != nil { // RAR and 7z: unpacked to a ZIP first (modarchive.go)
+			return nil, err
+		}
+		return c.AddMod(key, "", data, strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))+".zip")
 	default:
 		fi, err := os.Stat(path)
 		if err != nil || !fi.IsDir() {

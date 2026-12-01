@@ -30,6 +30,7 @@ func zipBytes(t *testing.T, files map[string]string) []byte {
 func TestGameBananaInstall(t *testing.T) {
 	good := zipBytes(t, map[string]string{"Better Text/romfs/text.bin": "hello"})
 	evil := zipBytes(t, map[string]string{"../../escape/romfs/x.bin": "x"})
+	sevenZ := build7z(t, []szFile{{name: "Female Link/romfs/Actor/Link.bfres", data: []byte("model")}})
 	sum := func(b []byte) string { s := md5.Sum(b); return hex.EncodeToString(s[:]) }
 	var srv *httptest.Server
 	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -45,13 +46,16 @@ func TestGameBananaInstall(t *testing.T) {
 			json.NewEncoder(w).Encode(map[string]any{"_idRow": 100, "_sName": "Better Text", "_sText": "<b>Nice</b> mod<br>line 2", "_aFiles": []map[string]any{
 				{"_idRow": 1, "_sFile": "better.zip", "_nFilesize": len(good), "_sMd5Checksum": sum(good), "_sDownloadUrl": base + "/dl/1"},
 				{"_idRow": 2, "_sFile": "bad-md5.zip", "_nFilesize": len(good), "_sMd5Checksum": strings.Repeat("0", 32), "_sDownloadUrl": base + "/dl/1"},
-				{"_idRow": 3, "_sFile": "mod.7z", "_nFilesize": 10, "_sDownloadUrl": base + "/dl/3"},
+				{"_idRow": 3, "_sFile": "installer.exe", "_nFilesize": 10, "_sDownloadUrl": base + "/dl/3"},
+				{"_idRow": 7, "_sFile": "female-link.7z", "_nFilesize": len(sevenZ), "_sDownloadUrl": base + "/dl/7"},
 				{"_idRow": 4, "_sFile": "evil.zip", "_nFilesize": len(evil), "_sDownloadUrl": base + "/dl/4"},
 				{"_idRow": 5, "_sFile": "elsewhere.zip", "_nFilesize": 10, "_sDownloadUrl": base + "/dl/5"},
 				{"_idRow": 6, "_sFile": "http.zip", "_nFilesize": 10, "_sDownloadUrl": "http://gamebanana.com/dl/6"},
 			}})
 		case r.URL.Path == "/dl/1":
 			w.Write(good)
+		case r.URL.Path == "/dl/7":
+			w.Write(sevenZ)
 		case r.URL.Path == "/dl/4":
 			w.Write(evil)
 		case r.URL.Path == "/dl/5":
@@ -76,13 +80,13 @@ func TestGameBananaInstall(t *testing.T) {
 		t.Fatalf("search %+v %v", res, err)
 	}
 	page, err := a.GameBanana.Mod(100)
-	if err != nil || len(page.Files) != 6 || page.Description != "Nice mod\nline 2" || page.Files[2].Zip {
+	if err != nil || len(page.Files) != 7 || page.Description != "Nice mod\nline 2" || page.Files[2].Zip || !page.Files[3].Zip {
 		t.Fatalf("mod page %+v %v", page, err)
 	}
 	for _, c := range []struct {
 		file int64
 		want string
-	}{{2, "checksum"}, {3, "not a ZIP"}, {4, "not safe"}, {5, "not GameBanana"}, {6, "not on GameBanana"}} {
+	}{{2, "checksum"}, {3, "not a ZIP, RAR or 7z"}, {4, "not safe"}, {5, "not GameBanana"}, {6, "not on GameBanana"}} {
 		if _, err := a.GameBanana.Install(g.Key, 100, c.file); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Fatalf("file %d: %v (want %q)", c.file, err, c.want)
 		}
@@ -102,6 +106,9 @@ func TestGameBananaInstall(t *testing.T) {
 	b, _ := os.ReadFile(filepath.Join(dir, ".nexus-source.json"))
 	if json.Unmarshal(b, &src) != nil || fmt.Sprint(src["modId"]) != "100" {
 		t.Fatalf("source record %s", b)
+	}
+	if added7, err := a.GameBanana.Install(g.Key, 100, 7); err != nil || len(added7) != 1 {
+		t.Fatalf("7z mod: %v %v", added7, err)
 	}
 	if _, err := a.GameBanana.Install(g.Key, 100, 1); err == nil || !strings.Contains(err.Error(), "already installed") {
 		t.Fatalf("installed twice: %v", err)

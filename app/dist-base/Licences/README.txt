@@ -32,6 +32,8 @@ Libraries compiled into NEXUS.exe
     includes WebView2Loader.dll  Microsoft BSD-style       Microsoft-WebView2Loader-SDK.txt
   github.com/jchv/go-winloader  ISC                       go-winloader.txt
   golang.org/x/sys              BSD-3-Clause              golang-x-sys-BSD.txt
+  github.com/nwaples/rardecode  BSD-2-Clause              rardecode-BSD-2-Clause.txt
+  github.com/ulikunitz/xz       BSD-3-Clause              ulikunitz-xz-BSD-3-Clause.txt
   Go standard library           BSD-3-Clause              Go-BSD.txt
 
 Fonts

@@ -14,6 +14,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -316,12 +317,17 @@ func (s *Server) routes() {
 		writeJSON(w, true)
 	})
 	m.HandleFunc("POST /api/app/open-link", func(w http.ResponseWriter, r *http.Request) {
-		var b struct{ Which string }
+		var b struct{ Which, URL string }
 		_ = readBody(r, &b)
 		link := map[string]string{"github-device": "https://github.com/login/device", "github-apps": "https://github.com/settings/applications", "github-settings": "https://github.com/settings/profile", "github-signup": "https://github.com/signup"}[b.Which]
 		if b.Which == "release" { // the page of the newest release (Linux updates are downloaded there)
 			if p := a.Updater.Last().Page; strings.HasPrefix(p, "https://github.com/") {
 				link = p
+			}
+		}
+		if b.Which == "gamebanana" { // a mod's page or a requirement on GameBanana, nothing else
+			if u, err := url.Parse(b.URL); err == nil && gbAllowedURL(u) {
+				link = u.String()
 			}
 		}
 		if link == "" {
@@ -381,7 +387,7 @@ func (s *Server) routes() {
 		writeJSON(w, true)
 	})
 	// game storage (storage.go): the games folder, older install folders, copying games
-	m.HandleFunc("GET /api/storage", func(w http.ResponseWriter, r *http.Request) {
+	m.HandleFunc("GET /api/storage/games", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"games": a.Paths.Games, "installGames": a.Paths.InstallGames, "portable": a.Paths.IsPortable,
 			"older": a.OlderGameFolders(), "migration": MigrationStatus()})
 	})
@@ -2162,6 +2168,10 @@ func (s *Server) routes() {
 			writeErr(w, 502, err)
 			return
 		}
+		inst := a.GameBanana.installedFromGameBanana(g.Key)
+		for i := range res.Mods {
+			res.Mods[i].Installed = inst[res.Mods[i].ID]
+		}
 		writeJSON(w, res)
 	})
 	m.HandleFunc("GET /api/gamebanana/mod/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -2174,6 +2184,9 @@ func (s *Server) routes() {
 		if err != nil {
 			writeErr(w, 502, err)
 			return
+		}
+		if key := r.URL.Query().Get("game"); key != "" {
+			res.Installed = a.GameBanana.installedFromGameBanana(key)[id]
 		}
 		writeJSON(w, res)
 	})

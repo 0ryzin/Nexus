@@ -3848,6 +3848,121 @@ const Panels = {
   },
   startup(p) { this.general(p); },
 };
+// GameBanana browser (0.9.8): full screen, cards with pictures, a page per mod with its
+// screenshots, description, requirements and every file to choose from (gamebanana.go).
+const GBBrowser = {
+  key: null, q: '', page: 1, mods: [], done: false, gameName: '', loading: false, layer: null, el: null, onClose: null,
+  open(key, onClose) {
+    const g = gameByKey(key); if (!g) return;
+    Object.assign(this, { key, q: '', page: 1, mods: [], done: false, gameName: '', loading: false, onClose });
+    this.el = h('div', { class: 'gbx' });
+    this.layer = openLayer(this.el, { name: 'gamebanana', onBack: () => this.back() });
+    this.view = 'grid';
+    this.drawGrid(true);
+  },
+  back() {
+    if (this.view === 'mod') { this.view = 'grid'; this.drawGrid(false); return; }
+    this.layer.close(); this.onClose && this.onClose();
+  },
+  head(title, sub) {
+    const back = h('button', { 'data-nav': true, class: 'gbx-back', title: 'Back' }, svg(I.back || I.chevronLeft || I.close), 'Back');
+    back.addEventListener('click', () => this.back());
+    return h('div', { class: 'gbx-head' }, back, h('div', { class: 'gbx-title' }, h('h2', {}, title), sub ? h('p', {}, sub) : ''));
+  },
+  async drawGrid(fresh) {
+    const g = gameByKey(this.key);
+    const keepFocus = !fresh && this.lastModId;
+    const search = h('input', { type: 'text', value: this.q, placeholder: 'Search mods', 'data-nav': true, spellcheck: 'false', class: 'gbx-search' });
+    const go = () => { this.q = search.value.trim(); this.page = 1; this.mods = []; this.done = false; this.lastModId = null; this.drawGrid(true); };
+    search.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+    search.addEventListener('submit', go);
+    const grid = h('div', { class: 'gbx-grid' });
+    const status = h('p', { class: 'note gbx-status' });
+    const scroller = h('div', { class: 'gbx-scroll' }, h('p', { class: 'note' }, 'Community mods from gamebanana.com. NEXUS installs ZIP, RAR and 7z files and checks each one first: nothing outside the mod, nothing for another game, nothing run, and your game files are never changed. Only install mods from authors you trust.'), grid, status);
+    this.el.replaceChildren(this.head(`GameBanana: ${g?.title || ''}`, this.gameName ? `GameBanana game: ${this.gameName}` : ''), h('div', { class: 'gbx-bar' }, search), scroller);
+    const card = m => {
+      const c = h('button', { 'data-nav': true, class: 'gbx-card' },
+        h('div', { class: 'gbx-thumb' }, m.thumb ? h('img', { src: m.thumb, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }) : h('span', {}, m.name.slice(0, 1))),
+        h('div', { class: 'gbx-meta' }, h('b', {}, m.name), h('span', {}, [m.author && 'by ' + m.author, m.category].filter(Boolean).join(' · ')),
+          h('span', { class: 'gbx-stats' }, [m.likes ? `♥ ${m.likes}` : '', m.updated ? new Date(m.updated * 1000).toLocaleDateString() : ''].filter(Boolean).join('   ')),
+          m.installed ? h('em', { class: 'gbx-inst' }, 'Installed') : ''));
+      c._modId = m.id;
+      c.addEventListener('click', () => { this.lastModId = m.id; this.openMod(m.id); });
+      return c;
+    };
+    const more = async () => {
+      if (this.loading || this.done) return;
+      this.loading = true; status.textContent = 'Loading…';
+      try {
+        const r = await api(`/api/games/${encodeURIComponent(this.key)}/gamebanana?q=${encodeURIComponent(this.q)}&page=${this.page}`);
+        this.gameName = r.gameName; this.page++; this.done = r.complete || !r.mods.length;
+        this.mods.push(...r.mods);
+        for (const m of r.mods) grid.append(card(m));
+        $('.gbx-title p', this.el)?.replaceChildren(`GameBanana game: ${r.gameName}`);
+      } catch (e) { status.textContent = e.message; this.loading = false; return; }
+      this.loading = false;
+      status.textContent = this.mods.length ? (this.done ? '' : 'Scroll for more') : (this.q ? 'No mods match that search.' : 'No mods for this game on GameBanana.');
+    };
+    for (const m of this.mods) grid.append(card(m));
+    scroller.addEventListener('scroll', () => { if (scroller.scrollTop + scroller.clientHeight > scroller.scrollHeight - 400) more(); });
+    // reaching the last row with the controller loads the next page too
+    grid.addEventListener('focusin', e => { const all = $$('.gbx-card', grid); if (all.indexOf(e.target.closest('.gbx-card')) >= all.length - 4) more(); });
+    if (!this.mods.length) await more();
+    const back = keepFocus && $$('.gbx-card', grid).find(c => c._modId === keepFocus);
+    Nav.setFocus(back || $('.gbx-card', grid) || search, { silent: true });
+  },
+  async openMod(id) {
+    this.view = 'mod';
+    this.el.replaceChildren(this.head('Loading…'), h('p', { class: 'note', style: 'padding:2em' }, 'Loading the mod’s page…'));
+    let p;
+    try { p = await api(`/api/gamebanana/mod/${id}?game=${encodeURIComponent(this.key)}`); }
+    catch (e) { this.el.replaceChildren(this.head('GameBanana'), h('p', { class: 'note warn', style: 'padding:2em' }, e.message)); Nav.setFocus($('.gbx-back', this.el), { silent: true }); return; }
+    const facts = [['Author', p.author], ['Version', p.version], ['Category', [p.category, p.subCategory].filter(Boolean).join(' › ')], ['Game', p.game],
+      ['Updated', p.updated ? new Date(p.updated * 1000).toLocaleDateString() : ''], ['Likes', p.likes], ['Downloads', p.downloads]].filter(x => x[1]);
+    const hero = h('div', { class: 'gbx-hero' }, p.images?.[0] ? h('img', { src: p.images[0].full, alt: '', referrerpolicy: 'no-referrer' }) : '');
+    const gallery = h('div', { class: 'gbx-gallery', 'data-row': 'strict' });
+    (p.images || []).forEach((im, i) => {
+      const b = h('button', { 'data-nav': true, class: 'gbx-shot' + (i === 0 ? ' sel' : ''), title: im.caption || '' }, h('img', { src: im.thumb, alt: im.caption || '', loading: 'lazy', referrerpolicy: 'no-referrer' }));
+      b.addEventListener('click', () => { $('img', hero)?.setAttribute('src', im.full); $$('.gbx-shot', gallery).forEach(x => x.classList.toggle('sel', x === b)); });
+      b.addEventListener('focus', () => { $('img', hero)?.setAttribute('src', im.full); $$('.gbx-shot', gallery).forEach(x => x.classList.toggle('sel', x === b)); });
+      gallery.append(b);
+    });
+    const files = h('div', { class: 'gbx-files' });
+    if (!p.files.length) files.append(h('p', { class: 'note' }, 'This mod has no files to download on GameBanana.'));
+    for (const f of p.files) {
+      const sub = [fmtBytes(f.size), f.added ? 'added ' + new Date(f.added * 1000).toLocaleDateString() : '', f.analysis && f.analysis !== 'ok' ? 'GameBanana scan: ' + f.analysis : ''].filter(Boolean).join(' · ');
+      const row = rowButton(f.zip ? `Install ${f.name}` : f.name, { icon: f.zip ? I.download || I.plus : I.warn, disabled: !f.zip,
+        sub: (f.description ? f.description + ' · ' : '') + sub + (f.zip ? '' : ' · not a ZIP, RAR or 7z archive: download it from GameBanana, extract it, then use Import'),
+        onClick: () => this.install(p, f) });
+      files.append(row);
+    }
+    const reqs = (p.requirements || []).length ? h('div', { class: 'gbx-reqs' }, h('h3', {}, 'Requires'), h('p', { class: 'note' }, 'The author says this mod needs the following. Install them too, or the mod may not work.'),
+      ...p.requirements.map(([name, link]) => link ? rowButton(name, { icon: I.info, sub: 'Open on GameBanana', onClick: () => api('/api/app/open-link', { body: { which: 'gamebanana', url: link } }).catch(e => alertDlg('Could not open the page', e.message)) }) : h('p', {}, name))) : '';
+    const status = p.installed ? h('p', { class: 'gbx-installed' }, svg(I.check), ` Installed as “${p.installed}”. Switch it off or remove it in Installed.`) : '';
+    const page = rowButton('Open on GameBanana', { sub: p.url || '', onClick: () => api('/api/app/open-link', { body: { which: 'gamebanana', url: p.url } }).catch(e => alertDlg('Could not open the page', e.message)) });
+    const body = h('div', { class: 'gbx-scroll gbx-mod' },
+      h('div', { class: 'gbx-modtop' }, hero, h('div', { class: 'gbx-facts' }, h('h2', {}, p.name), p.summary ? h('p', { class: 'gbx-summary' }, p.summary) : '', status, h('dl', {}, ...facts.flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, String(v))])))),
+      p.images?.length > 1 ? gallery : '',
+      h('h3', {}, 'Files'), p.files.length > 1 ? h('p', { class: 'note' }, 'This mod has several files (versions, options or parts). Choose the one you want; read its description first.') : '', files,
+      reqs,
+      p.description ? h('div', {}, h('h3', {}, 'About this mod'), h('div', { class: 'gbx-desc' }, p.description)) : '',
+      h('h3', {}, 'More'), page);
+    this.el.replaceChildren(this.head(p.name, p.author ? `by ${p.author}` : ''), body);
+    Nav.setFocus($('.gbx-files [data-nav]:not([disabled])', body) || $('.gbx-shot', body) || $('.gbx-back', this.el), { silent: true });
+  },
+  async install(p, f) {
+    if (p.installed && !await confirmDlg('Install again?', `${p.name} is already installed as “${p.installed}”. Installing another of its files adds it next to it (nothing is overwritten).`, 'Install')) return;
+    if ((p.requirements || []).length && !await confirmDlg(`Install ${f.name}?`, `This mod needs: ${p.requirements.map(r => r[0]).join(', ')}.`, 'Install')) return;
+    toast(`Downloading ${f.name} from GameBanana…`, I.download || I.plus, 4000);
+    try {
+      const r = await api(`/api/games/${encodeURIComponent(this.key)}/gamebanana/install`, { body: { mod: p.id, file: f.id } });
+      toast(`Installed: ${r.added.join(', ')}`, I.check);
+      const m = this.mods.find(x => x.id === p.id); if (m) m.installed = r.added[0];
+      this.openMod(p.id);
+    } catch (e) { alertDlg('That mod was not installed', e.message + '\n\nNothing was changed.'); }
+  },
+};
+
 // Discord Rich Presence (discord.go): off by default; one switch turns it off entirely
 function discordRows(p) {
   const d = S.settings.discord || {};
@@ -4604,7 +4719,7 @@ async function changeGamesFolder() {
   catch (e) { alertDlg('The games folder was not changed', e.message); }
 }
 async function olderGamesRows(box) {
-  let st; try { st = await api('/api/storage'); } catch { return; }
+  let st; try { st = await api('/api/storage/games'); } catch { return; }
   const mig = st.migration;
   if (mig && mig.state === 'copying') box.append(h('p', { class: 'note' }, `Copying games: ${fmtBytes(mig.done)} of ${fmtBytes(mig.total)}\u2026`));
   for (const o of st.older || []) {
@@ -4630,7 +4745,7 @@ async function olderGamesDialog(o) {
 }
 // once per start: offer games found in an older NEXUS folder (nothing happens without a choice)
 async function offerOlderGames() {
-  try { const st = await api('/api/storage'); if (st.older?.length) await olderGamesDialog(st.older[0]); } catch { }
+  try { const st = await api('/api/storage/games'); if (st.older?.length) await olderGamesDialog(st.older[0]); } catch { }
 }
 
 async function addLibraryDir() {
@@ -5270,7 +5385,7 @@ const ModsUI = {
   async build(body, key, redraw) {
     const g = gameByKey(key);
     this.tabs(body, redraw);
-    if (this.tab === 'browse') return this.browse(body, key, redraw);
+    if (this.tab === 'browse') { this.tab = 'installed'; GBBrowser.open(key, redraw); return this.build(body, key, redraw); }
     let d;
     try { d = await api(`/api/games/${encodeURIComponent(key)}/mods`); } catch (e) { body.append(h('p', { class: 'note warn' }, e.message)); return; }
     const kv = h('dl', { class: 'kv' },
@@ -5306,41 +5421,6 @@ const ModsUI = {
       body.append(h('p', { class: 'note' }, 'Patches made for this game that come with the NEXUS engine. They only apply to the game build they were made for. Switch one off if you want the game’s own behaviour.'));
       for (const m of d.builtin) body.append(this.row(key, m, redraw, d));
     }
-  },
-  // GameBanana: search this game's mods, a mod's files, install a ZIP (checked like an import)
-  async browse(body, key, redraw) {
-    const st = this.gb;
-    body.append(h('p', { class: 'note' }, 'Mods from gamebanana.com, made by its community. NEXUS installs ZIP files only, checks them like an import (nothing outside the mod, nothing for another game, nothing run) and never changes the game\u2019s own files. Only install mods from authors you trust.'));
-    const box = h('input', { type: 'text', value: st.q, placeholder: 'Search this game\u2019s mods', 'data-nav': true, spellcheck: 'false', id: 'gb-search' });
-    box.addEventListener('submit', () => { st.q = box.value.trim(); st.page = 1; st.res = null; redraw(); });
-    box.addEventListener('keydown', e => { if (e.key === 'Enter') { st.q = box.value.trim(); st.page = 1; st.res = null; redraw(); } });
-    body.append(box);
-    const list = h('div'); body.append(list);
-    if (!st.res || st.res.key !== key + '|' + st.q + '|' + st.page) {
-      list.append(h('p', { class: 'note' }, 'Looking on GameBanana\u2026'));
-      try { st.res = await api(`/api/games/${encodeURIComponent(key)}/gamebanana?q=${encodeURIComponent(st.q)}&page=${st.page}`); st.res.key = key + '|' + st.q + '|' + st.page; }
-      catch (e) { list.replaceChildren(h('p', { class: 'note warn' }, e.message)); return; }
-    }
-    const r = st.res;
-    list.replaceChildren(h('p', { class: 'note' }, `GameBanana game: ${r.gameName}${st.q ? ` \u00b7 \u201c${st.q}\u201d` : ''} \u00b7 page ${st.page}`));
-    if (!r.mods.length) list.append(h('p', { class: 'note' }, st.q ? 'No mods match that search.' : 'No mods for this game on GameBanana.'));
-    for (const m of r.mods) {
-      list.append(rowButton(m.name, { sub: [m.author && 'by ' + m.author, m.category, m.likes ? `${m.likes} likes` : '', m.updated ? 'updated ' + new Date(m.updated * 1000).toLocaleDateString() : ''].filter(Boolean).join(' \u00b7 '), onClick: () => this.gbMod(key, m.id, redraw) }));
-    }
-    const nav = h('div', { class: 'd-actions', 'data-row': 'strict' });
-    if (st.page > 1) { const b = h('button', { 'data-nav': true }, 'Previous page'); b.addEventListener('click', () => { st.page--; redraw(); }); nav.append(b); }
-    if (!r.complete && r.mods.length) { const b = h('button', { 'data-nav': true }, 'Next page'); b.addEventListener('click', () => { st.page++; redraw(); }); nav.append(b); }
-    if (nav.childElementCount) list.append(nav);
-  },
-  async gbMod(key, id, redraw) {
-    let p; try { p = await api(`/api/gamebanana/mod/${id}`); } catch (e) { alertDlg('GameBanana', e.message); return; }
-    const files = p.files.map(f => ({ label: `${f.name} (${fmtBytes(f.size)})${f.zip ? '' : ' \u2014 not a ZIP'}`, value: f.id, f }));
-    const text = [p.author ? `By ${p.author}.` : '', p.description ? p.description.slice(0, 600) : '', '', files.length ? 'Choose a file to install. Only ZIP files can be installed; for other archives, download from GameBanana, extract, then Import.' : 'This mod has no files to download.'].join('\n');
-    const v = await dialog({ title: p.name, text, buttons: [{ label: 'Cancel', value: null }, ...files.filter(x => x.f.zip).slice(0, 4).map(x => ({ label: 'Install ' + x.f.name, value: x.value }))], cancelValue: null });
-    if (!v) return;
-    toast('Downloading from GameBanana\u2026', I.download || I.plus);
-    try { const r = await api(`/api/games/${encodeURIComponent(key)}/gamebanana/install`, { body: { mod: id, file: v } }); toast(`Installed: ${r.added.join(', ')}`, I.check); this.tab = 'installed'; redraw(); }
-    catch (e) { alertDlg('That mod was not installed', e.message); }
   },
   // one mod: switch, status line, and its information on OK
   row(key, m, redraw, d) {

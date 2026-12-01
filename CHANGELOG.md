@@ -29,6 +29,17 @@ NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is i
   copy them (verified; originals kept; nothing overwritten), use them where they are, or leave
   them.
 
+- **GameBanana browser, full screen.** Cards with each mod's picture, search, more results as
+  you scroll; a page per mod with its screenshots, version, category, downloads, description,
+  what it requires (with links) and **every file to choose from** (not just the first).
+  Installed mods are marked. Controller, keyboard and mouse.
+- **RAR and 7z mods install** (GameBanana and Import): unpacked in memory and checked exactly like
+  ZIP mods (nothing outside the mod, no links, nothing for another game, nothing overwritten,
+  nothing run). 7z: stored, LZMA, LZMA2 and Deflate; encrypted archives and other methods are
+  refused with a message. Tested with archives built by the tests, not with real GameBanana
+  downloads.
+- **Discord:** the NEXUS Discord application is built in.
+
 ## 0.9.3 — private test build
 
 - **Account page and Home account indicator no longer go blank.** They waited for the count of

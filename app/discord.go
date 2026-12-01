@@ -30,7 +30,7 @@ import (
 
 // discordAppID: the NEXUS Discord application, set at build time (-ldflags -X) or in settings.
 // An application ID is public (it is in every client that uses it); it is not a secret.
-var discordAppID = ""
+var discordAppID = "1577206099382378506" // the "NEXUS" Discord application (Tom, 1 Dec 2026)
 
 type discordPresence struct {
 	Details, State string
