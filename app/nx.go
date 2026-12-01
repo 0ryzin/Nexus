@@ -64,6 +64,9 @@ type GameInfo struct {
 	Version   string
 	Icon      []byte // JPEG (Switch control data) or another image format (NUP metadata)
 	Source    string // how the ID was obtained
+	// MetaVersion: the version number in the package's content record (cnmt), e.g. 131072 for
+	// an update's [v131072]; 0 when not read
+	MetaVersion uint32
 }
 
 func classifyID(id uint64) (base uint64, kind string) {
@@ -79,7 +82,8 @@ func classifyID(id uint64) (base uint64, kind string) {
 	}
 }
 
-var reTitleID = regexp.MustCompile(`(?i)\b(01[0-9a-f]{14})\b`)
+// Switch titles start 01, Switch 2 titles 04 (Ocarina of Time 0400486024DEC000)
+var reTitleID = regexp.MustCompile(`(?i)\b(0[14][0-9a-f]{14})\b`)
 var reVersion = regexp.MustCompile(`(?i)\[v(\d+)\]`)
 
 // ---------- generic container parsing ----------
@@ -339,6 +343,81 @@ func (h *ncaHeader) sectionKey(ks KeySet, tickets map[string][]byte) ([]byte, er
 		return nil, err
 	}
 	return keys[0x20:0x30], nil // key index 2 = AES-CTR
+}
+
+// openPFS0 returns the partition (PFS0) in section 0 of an NCA (Meta and Program NCAs keep a
+// PFS0 there, behind a hierarchical SHA-256 hash table).
+func (h *ncaHeader) openPFS0(r io.ReaderAt, ncaOff int64, ks KeySet, tickets map[string][]byte) (io.ReaderAt, int64, error) {
+	fs := h.raw[0x400:0x600]
+	start := int64(binary.LittleEndian.Uint32(h.raw[0x240:])) * 0x200
+	if start == 0 {
+		return nil, 0, errors.New("section 0 empty")
+	}
+	if fs[0x2] != 1 {
+		return nil, 0, errors.New("section 0 is not a PFS0")
+	}
+	pfsOff := int64(binary.LittleEndian.Uint64(fs[0x40:])) // HierarchicalSha256: PFS0 region
+	sr := &sectionReader{r: r, start: ncaOff + start, ncaOff: ncaOff}
+	switch fs[0x4] {
+	case 1:
+		sr.plain = true
+	case 3:
+		key, err := h.sectionKey(ks, tickets)
+		if err != nil {
+			return nil, 0, err
+		}
+		sr.key = key
+		sr.ctrHi = make([]byte, 8)
+		for j := 0; j < 8; j++ {
+			sr.ctrHi[j] = fs[0x140+7-j]
+		}
+	default:
+		return nil, 0, fmt.Errorf("unsupported section crypto %d", fs[0x4])
+	}
+	return sr, pfsOff, nil
+}
+
+// contentMeta: the package's own record of what it is (the .cnmt file in its Meta NCA).
+type contentMeta struct {
+	TitleID uint64
+	Version uint32
+	Type    byte // 0x80 application (base game), 0x81 patch (update), 0x82 add-on content (DLC), 0x83 delta
+}
+
+func (m contentMeta) kind() string {
+	switch m.Type {
+	case 0x80:
+		return "base"
+	case 0x81:
+		return "update"
+	case 0x82:
+		return "dlc"
+	case 0x83:
+		return "delta"
+	}
+	return "unknown"
+}
+
+// readContentMeta reads the .cnmt file from a Meta NCA.
+func readContentMeta(r io.ReaderAt, ncaOff int64, h *ncaHeader, ks KeySet, tickets map[string][]byte) (contentMeta, error) {
+	sr, off, err := h.openPFS0(r, ncaOff, ks, tickets)
+	if err != nil {
+		return contentMeta{}, err
+	}
+	entries, err := parsePartition(sr, off)
+	if err != nil {
+		return contentMeta{}, err
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(strings.ToLower(e.Name), ".cnmt") && e.Size >= 0x20 {
+			b, err := readAt(sr, e.Offset, 0x20)
+			if err != nil {
+				return contentMeta{}, err
+			}
+			return contentMeta{TitleID: binary.LittleEndian.Uint64(b[0:]), Version: binary.LittleEndian.Uint32(b[8:]), Type: b[0xC]}, nil
+		}
+	}
+	return contentMeta{}, errors.New("no .cnmt in the Meta NCA")
 }
 
 // openRomFS returns a reader over section 0's RomFS data level.
@@ -624,7 +703,21 @@ func identifyEntries(f io.ReaderAt, entries []pfsEntry, ks KeySet, info GameInfo
 			continue
 		}
 		switch h.ContentType {
+		case 1: // Meta: the package's own record, authoritative for what it is (0.9.8: an
+			// update NSP was taken for a base game, because an update's Program NCA carries the
+			// base game's program ID)
+			if m, err := readContentMeta(f, e.Offset, h, ks, tickets); err == nil && m.kind() != "unknown" && m.kind() != "delta" {
+				b, _ := classifyID(m.TitleID)
+				if m.kind() == "update" {
+					b = m.TitleID &^ 0x1FFF
+				}
+				info.TitleID, info.FullID, info.Kind, info.Source = fmtID(b), fmtID(m.TitleID), m.kind(), "cnmt"
+				info.MetaVersion = m.Version
+			}
 		case 0: // Program
+			if info.Source == "cnmt" {
+				break
+			}
 			b, kind := classifyID(h.ProgramID)
 			if info.Source != "nca" || kind == "base" {
 				info.TitleID, info.FullID, info.Kind, info.Source = fmtID(b), fmtID(h.ProgramID), kind, "nca"
@@ -634,7 +727,7 @@ func identifyEntries(f io.ReaderAt, entries []pfsEntry, ks KeySet, info GameInfo
 				control, controlOff = h, e.Offset
 			}
 		case 5: // PublicData (DLC)
-			if info.Source != "nca" {
+			if info.Source != "nca" && info.Source != "cnmt" {
 				b, _ := classifyID(h.ProgramID)
 				info.TitleID, info.FullID, info.Kind, info.Source = fmtID(b), fmtID(h.ProgramID), "dlc", "nca"
 			}

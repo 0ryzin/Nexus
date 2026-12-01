@@ -5188,9 +5188,9 @@ async function gameContentPanel(body, g, which, redraw) {
     if (!d.updates.length) body.append(h('p', { class: 'note' }, 'No updates added in NEXUS.'));
     for (const u of d.updates) {
       const missing = u.source === 'missing';
-      body.append(rowToggle(`Update ${u.version || ''}`.trim(), u.enabled, async v => {
-        try { await api(`/api/games/${g.key}/updates/toggle`, { body: { file: u.file, on: v } }); } catch (e) { alertDlg('Could not change it', e.message); redraw(); }
-      }, missing ? `The file ${u.file} is missing from the Updates folder.` : `${u.fullId} · ${fmtBytes(u.bytes)} · added ${fmtDate(u.added)}${u.enabled ? '' : ' · switched off: the game starts without it'}`));
+      body.append(rowToggle(`Update ${u.version || ''}${u.meta && u.version !== 'v' + u.meta ? ` (v${u.meta})` : ''}`.trim(), u.enabled, async v => {
+        try { await api(`/api/games/${g.key}/updates/toggle`, { body: { file: u.file, on: v } }); redraw(); } catch (e) { alertDlg('Could not change it', e.message); redraw(); }
+      }, missing ? `The file ${u.file} is missing from the Updates folder.` : `${u.fullId} · ${fmtBytes(u.bytes)} · added ${fmtDate(u.added)}${u.note ? ' · ' + u.note : u.enabled ? '' : ' · switched off: the game starts without it'}`));
       body.append(rowButton(`Remove update ${u.version || u.fullId}`, { danger: true, sub: 'Deletes NEXUS’s copy. The file you added it from is not touched.', onClick: async () => {
         if (await confirmDlg('Remove this update?', `${g.title} starts without update ${u.version || u.fullId} (unless another copy is in your games folder).`, 'Remove', true)) {
           try { await api(`/api/games/${g.key}/updates/remove`, { body: { file: u.file, confirm: true } }); redraw(); } catch (e) { alertDlg('Could not remove it', e.message); }

@@ -235,6 +235,10 @@ func (l *Library) scan(force bool, onlyPath string) error {
 		ks = LoadKeys(kp...)
 		krev = keysRevision(kp)
 	}
+	// identification revision: files identified by an older NEXUS are identified again once
+	// (0.9.8 reads the package's content record; earlier versions could take an update for a
+	// base game)
+	krev += "|id-cnmt"
 
 	var files []string
 	var errs []string

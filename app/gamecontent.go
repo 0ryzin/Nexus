@@ -36,6 +36,11 @@ type GameUpdate struct {
 	Bytes    int64  `json:"bytes"`
 	Source   string `json:"source"`             // how the package was identified (nca, ticket, nup)
 	Original string `json:"original,omitempty"` // where it was added from
+	// Meta: the update's own version number (content record, e.g. 131072 = [v131072]); 0 when
+	// unknown (NUP packages, older entries)
+	Meta uint32 `json:"meta,omitempty"`
+	// Note: why NEXUS changed it (switched off because a newer update was added)
+	Note string `json:"note,omitempty"`
 }
 
 type GameMod struct {
@@ -175,15 +180,41 @@ func (c *GameContent) InspectUpdate(key, path string) (GameUpdate, error) {
 		}
 		return GameUpdate{}, fmt.Errorf("This update is for another game: %s. It can't be added to %s.", other, g.Title)
 	}
-	u := GameUpdate{FullID: info.FullID, Version: info.Version, Bytes: fi.Size(), Source: info.Source, Original: path, Enabled: true}
+	u := GameUpdate{FullID: info.FullID, Version: info.Version, Bytes: fi.Size(), Source: info.Source, Original: path, Enabled: true, Meta: info.MetaVersion}
+	if u.Version == "" && u.Meta != 0 {
+		u.Version = fmt.Sprintf("v%d", u.Meta)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, have := range c.load(g.TitleID).Updates {
-		if have.FullID == u.FullID && have.Version == u.Version && have.Bytes == u.Bytes {
+		same := have.FullID == u.FullID && have.Version == u.Version && have.Bytes == u.Bytes
+		if u.Meta != 0 && have.Meta == u.Meta && strings.EqualFold(have.FullID, u.FullID) {
+			same = true // the same update, whatever the file is called or how it was packed
+		}
+		if same {
 			return GameUpdate{}, fmt.Errorf("This update (%s) has already been added.", firstNonEmpty(u.Version, u.FullID))
 		}
 	}
 	return u, nil
+}
+
+// newestFirst: only one update of a game applies; an added newer one switches older ones off
+// (their files are kept), an added older one is added switched off (0.9.8).
+func applyNewestUpdate(d *gameContentDoc, u *GameUpdate) {
+	if u.Meta == 0 {
+		return
+	}
+	for i := range d.Updates {
+		o := &d.Updates[i]
+		if !o.Enabled || o.Meta == 0 || !strings.EqualFold(o.FullID, u.FullID) {
+			continue
+		}
+		if o.Meta < u.Meta {
+			o.Enabled, o.Note = false, fmt.Sprintf("Switched off: newer update v%d added", u.Meta)
+		} else if o.Meta > u.Meta {
+			u.Enabled, u.Note = false, fmt.Sprintf("Added switched off: v%d, a newer update, is on", o.Meta)
+		}
+	}
 }
 
 // AddUpdate copies a checked update package into the game's Updates folder (in the background:
@@ -233,6 +264,7 @@ func (c *GameContent) copyUpdate(g Game, u GameUpdate) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	d := c.load(g.TitleID)
+	applyNewestUpdate(&d, &u)
 	d.Updates = append(d.Updates, u)
 	c.app.Log.Printf("updates: added %s (%s) to %s", u.File, firstNonEmpty(u.Version, u.FullID), g.Title)
 	return c.save(g.TitleID, d)
@@ -254,7 +286,14 @@ func (c *GameContent) SetUpdateEnabled(key, file string, on bool) error {
 	d := c.load(g.TitleID)
 	for i := range d.Updates {
 		if d.Updates[i].File == file {
-			d.Updates[i].Enabled = on
+			d.Updates[i].Enabled, d.Updates[i].Note = on, ""
+			if on { // one update applies: the others of this game are switched off
+				for j := range d.Updates {
+					if j != i && d.Updates[j].Enabled && strings.EqualFold(d.Updates[j].FullID, d.Updates[i].FullID) {
+						d.Updates[j].Enabled, d.Updates[j].Note = false, "Switched off: another update was switched on"
+					}
+				}
+			}
 			return c.save(g.TitleID, d)
 		}
 	}
@@ -289,7 +328,21 @@ func (c *GameContent) EnabledUpdateFiles(titleID string) []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var out []string
-	for _, u := range c.load(titleID).Updates {
+	// one update per game reaches the engine: the newest enabled one with a known version
+	// (entries without a version, from before 0.9.8, are passed as before)
+	var newest *GameUpdate
+	ups := c.load(titleID).Updates
+	for i := range ups {
+		u := &ups[i]
+		if u.Enabled && u.Meta != 0 && fileExists(filepath.Join(c.updatesDir(titleID), u.File)) && (newest == nil || u.Meta > newest.Meta) {
+			newest = u
+		}
+	}
+	for i := range ups {
+		u := &ups[i]
+		if u.Meta != 0 && u != newest {
+			continue
+		}
 		if p := filepath.Join(c.updatesDir(titleID), u.File); u.Enabled && fileExists(p) {
 			out = append(out, p)
 		}
