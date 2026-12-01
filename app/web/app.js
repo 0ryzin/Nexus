@@ -4139,8 +4139,8 @@ Object.assign(Panels, {
       const k = await captureKey({ mods: true }); if (k === undefined) return;
       saveSettings({ emulator: { homeKey: k } }).then(rebuildPanel);
     } }), 'emulator.homeKey'));
-    p.append(changedMark(rowChoice('When you press Home in a game', [{ v: 'background', l: 'Keep the game running (muted)' }, { v: 'pause', l: 'Pause the game' }], es.homeAction || 'background', v => saveSettings({ emulator: { homeAction: v } }),
-      'Keep running: the game carries on in the background without sound and ignores your controls until you choose Resume (a green dot shows it is running). Pause: the game stops where it is. Either way one press of Home is one trip to NEXUS Home.'), 'emulator.homeAction'));
+    p.append(changedMark(rowChoice('When you press Home in a game', [{ v: 'pause', l: 'Pause the game' }, { v: 'background', l: 'Keep the game running (muted)' }], es.homeAction || 'pause', v => saveSettings({ emulator: { homeAction: v } }),
+      'Pause (default): the game stops where it is and continues from there when you resume. Keep running: the game carries on in the background without sound and ignores your controls until you choose Resume (a green dot shows it is running). Either way one press of Home is one trip to NEXUS Home.'), 'emulator.homeAction'));
     p.append(changedMark(rowToggle('Controller Home button', es.homeButton !== false, v => saveSettings({ emulator: { homeButton: v } }), 'The Xbox Guide button, the PlayStation button or a controller\u2019s Home button takes you straight to NEXUS Home (the game never sees it). Choose Resume Game to go back. If Steam or Windows uses the button for itself, use the Home key instead.'), 'emulator.homeButton'));
     {
       const pads = es.homePaddles || [];

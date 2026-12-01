@@ -116,7 +116,7 @@ func TestRecordingRecoveryAndSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := st.Get()
-	if g.Emulator.ScreenshotKey != "Alt+F12" || g.Recording.Key != "F12" || !g.Recording.Enabled || g.Emulator.HomeAction != "background" {
+	if g.Emulator.ScreenshotKey != "Alt+F12" || g.Recording.Key != "F12" || !g.Recording.Enabled || g.Emulator.HomeAction != "pause" {
 		t.Fatalf("migration %+v %+v", g.Emulator.ScreenshotKey, g.Recording)
 	}
 }
@@ -125,6 +125,7 @@ func TestRecordingRecoveryAndSettings(t *testing.T) {
 // muted; Resume restores the volume. With "pause" the game is paused instead.
 func TestHomeKeepsGameRunning(t *testing.T) {
 	app, _ := newTestApp(t, "")
+	app.Settings.Update(func(g *GlobalSettings) { g.Emulator.HomeAction = "background" }) // the option
 	_, f := playing(t, app)
 	if err := app.Emu.Suspend(true); err != nil {
 		t.Fatal(err)
@@ -159,4 +160,33 @@ func TestHomeKeepsGameRunning(t *testing.T) {
 	}
 	app.Emu.Stop(false)
 	waitIdle(t, app)
+}
+
+// TestHomePausesByDefault (0.9.8): Home pauses the emulation; no frames while NEXUS shows, and
+// resume continues from there.
+func TestHomePausesByDefault(t *testing.T) {
+	app, _ := newTestApp(t, "")
+	if a := app.Settings.Get().Emulator.HomeAction; a != "pause" {
+		t.Fatalf("default Home action %q", a)
+	}
+	_, f := playing(t, app)
+	if err := app.Emu.Suspend(true); err != nil {
+		t.Fatal(err)
+	}
+	st := f.Status()
+	if !st.Suspended || st.Background || app.Emu.State().Background {
+		t.Fatalf("paused: %+v", st)
+	}
+	fr := st.Frames
+	time.Sleep(300 * time.Millisecond)
+	if f.Status().Frames != fr {
+		t.Fatal("the game kept running while paused")
+	}
+	if err := app.Emu.Suspend(false); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if f.Status().Suspended || f.Status().Frames <= fr {
+		t.Fatalf("not resumed: %+v", f.Status())
+	}
 }

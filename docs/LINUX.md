@@ -83,8 +83,10 @@ In Gaming Mode:
 - F11 does nothing (gamescope owns the display);
 - NEXUS starts no window manager tricks.
 
-The game runs in the engine's own SDL window on top. When the game closes, NEXUS gets focus
-again (`app.focus`) and shows Home.
+The game runs in the engine's own SDL window. Since 0.9.8 NEXUS hides its own window while the
+game is in front (`GameInFront`, app_linux.go) and shows it again for NEXUS Home (the game is
+paused and its window hidden by the engine) and when the game ends, so gamescope has exactly one
+window to show. Not yet verified on a Steam Deck.
 
 Add NEXUS to Steam:
 1. In Desktop Mode, put the AppImage somewhere permanent and make it executable.

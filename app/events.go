@@ -60,6 +60,18 @@ type UIHost interface {
 	WindowHandle() uintptr
 }
 
+// GameFronter is a window that steps aside while the game is in front (Linux Gaming Mode).
+type GameFronter interface {
+	GameInFront(on bool)
+}
+
+// gameInFront tells the window whether the game is in front; nothing for windows without it.
+func gameInFront(u UIHost, on bool) {
+	if f, ok := u.(GameFronter); ok {
+		f.GameInFront(on)
+	}
+}
+
 type noopUI struct{}
 
 func (noopUI) SetFullscreen(bool)                      {}

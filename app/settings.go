@@ -135,8 +135,8 @@ type EmulatorSettings struct {
 	// PrivateShaderCache: keep this user's shader cache to themselves instead of the cache shared
 	// by every NEXUS user of the PC (sharedcache.go). Off by default: shared.
 	PrivateShaderCache bool `json:"privateShaderCache"`
-	// HomeAction: what NEXUS Home does to the game: "background" keeps it running (muted, no
-	// input) behind NEXUS, "pause" pauses it.
+	// HomeAction: what NEXUS Home does to the game: "pause" (default since 0.9.8) pauses the
+	// emulation, "background" keeps it running (muted, no input) behind NEXUS.
 	HomeAction string `json:"homeAction"`
 	// BackgroundMinutes: a game left running in the background is paused after this many
 	// minutes (0 = never), so a forgotten game does not keep using the PC.
@@ -178,7 +178,7 @@ func DefaultSettings() GlobalSettings {
 	s.Engine = map[string]string{"graphics.gpu": gpuAuto, "adv.av1_movies": "true", "graphics.texture_quality": "high"}
 	s.Updates = UpdateSettings{AutoCheck: true, Repo: defaultReleaseRepo}
 	s.Emulator = EmulatorSettings{Fullscreen: true, QuitCombo: true, ManageSaves: true, WhoPlays: "several", HomeKey: "Shift+H", HomeButton: true, HomePaddles: []string{"l4"},
-		FullscreenKey: "F11", ScreenshotKey: "Alt+F12", CaptureButton: true, FadeIn: true, PrepareShaders: true, HomeAction: "background", Overrides: map[string]string{}}
+		FullscreenKey: "F11", ScreenshotKey: "Alt+F12", CaptureButton: true, FadeIn: true, PrepareShaders: true, HomeAction: "pause", Overrides: map[string]string{}}
 	return s
 }
 
@@ -241,7 +241,7 @@ func LoadSettings(p *Paths) (*SettingsStore, error) {
 			st.s.Emulator.ScreenshotKey = "Alt+F12"
 		}
 		if st.s.Emulator.HomeAction == "" {
-			st.s.Emulator.HomeAction = "background"
+			st.s.Emulator.HomeAction = "pause"
 		}
 		st.s.KeysVersion, changed = 2, true
 	}
@@ -258,6 +258,14 @@ func LoadSettings(p *Paths) (*SettingsStore, error) {
 			st.s.Emulator.HomePaddles = []string{"l4"}
 		}
 		st.s.KeysVersion, changed = 4, true
+	}
+	if st.s.KeysVersion < 5 {
+		// 0.9.8: Home pauses the game (the emulation stops where it is). Keeping it running in
+		// the background stays available in Settings › Playing games.
+		if st.s.Emulator.HomeAction == "background" || st.s.Emulator.HomeAction == "" {
+			st.s.Emulator.HomeAction = "pause"
+		}
+		st.s.KeysVersion, changed = 5, true
 	}
 	if !st.s.PerfMonitor.ShadersOffered {
 		// 0.8.0: the performance bar shows shader compilation (once; removing it is respected)

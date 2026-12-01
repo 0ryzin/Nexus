@@ -614,6 +614,12 @@ func (e *Emulator) monitor(host EngineHost, st RunState, frameGenOn bool) {
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
 	var final EngineStatus
+	inFront := false // the game window is in front (Linux Gaming Mode hands the screen over)
+	defer func() {
+		if inFront {
+			gameInFront(e.app.UI, false)
+		}
+	}()
 	lastMono, lastWall := time.Now(), time.Now().Round(0)
 	for range tick.C {
 		// the computer slept (Steam Deck suspend, a laptop lid): the ticker stops while asleep.
@@ -633,6 +639,10 @@ func (e *Emulator) monitor(host EngineHost, st RunState, frameGenOn bool) {
 		es := host.Status()
 		if es.System != "" {
 			gameSystem = es.System
+		}
+		if front := es.State == "running" && es.Shown && !es.Suspended; front != inFront {
+			inFront = front
+			gameInFront(e.app.UI, front)
 		}
 		e.crash.update(func(r *sessionRecord) bool {
 			important := r.EngineState != es.State || r.LoadStage != es.LoadStage || (r.Frames == 0) != (es.Frames == 0)

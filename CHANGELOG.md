@@ -64,6 +64,14 @@ NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is i
   redrew the whole screen and swallowed the press (and could move focus); now only the
   highlight changes.
 
+- **Home pauses the game.** NEXUS Home now stops the emulation where it is (engine pause) and
+  Resume continues from there; "Keep the game running (muted)" stays available in Settings ›
+  Playing games. Existing installs move from the old default to Pause once.
+- **Steam Deck Gaming Mode: one window at a time.** While the game is in front, NEXUS takes its
+  own window away; Home, Resume's opposite and the end of the game bring it back. Steam no longer
+  shows NEXUS and the game as two windows to switch between, and the next game starts from a
+  normal NEXUS. Desktop Mode and other desktops are unchanged. Not yet tried on a Deck.
+
 ## 0.9.3 — private test build
 
 - **Account page and Home account indicator no longer go blank.** They waited for the count of

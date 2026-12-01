@@ -90,7 +90,8 @@ static void nx_run(void) { gtk_main(); }
 static void nx_quit(void) { gtk_main_quit(); }
 static void nx_fullscreen(int on) { if (on) gtk_window_fullscreen(GTK_WINDOW(nx_win)); else gtk_window_unfullscreen(GTK_WINDOW(nx_win)); }
 static void nx_iconify(void) { gtk_window_iconify(GTK_WINDOW(nx_win)); }
-static void nx_present(void) { gtk_window_present(GTK_WINDOW(nx_win)); gtk_widget_grab_focus(GTK_WIDGET(nx_view)); }
+static void nx_present(void) { gtk_widget_show(nx_win); gtk_window_present(GTK_WINDOW(nx_win)); gtk_widget_grab_focus(GTK_WIDGET(nx_view)); }
+static void nx_hide(void) { gtk_widget_hide(nx_win); }
 static void nx_size(int *w, int *h) { gtk_window_get_size(GTK_WINDOW(nx_win), w, h); }
 
 // file and folder choosers (folder != 0: a folder); returns a g_malloc'd path or NULL
@@ -236,6 +237,21 @@ func (u *gtkUI) Minimize() {
 	}
 }
 func (u *gtkUI) Restore() { u.dispatch(func() { C.nx_present() }) }
+
+// GameInFront (0.9.8): in Gaming Mode the NEXUS window is taken away while the game is in front
+// and shown again for NEXUS Home or when the game ends, so gamescope has one window to show and
+// Steam never offers NEXUS and the game as two windows to switch between. Elsewhere nothing
+// changes (on a desktop both windows stay, as before).
+func (u *gtkUI) GameInFront(on bool) {
+	if !u.gaming {
+		return
+	}
+	if on {
+		u.dispatch(func() { C.nx_hide() })
+	} else {
+		u.dispatch(func() { C.nx_present() })
+	}
+}
 func (u *gtkUI) Quit()    { u.dispatch(func() { C.nx_quit() }) }
 
 func (u *gtkUI) pick(title string, folder bool, filter string) (string, error) {
