@@ -1,12 +1,11 @@
 # Decode crash addresses of a NEXUS engine build (nexus_engine.dll offsets from a crash dump) with
 # the symbol table that ships with that build. Manual only; reads a CI artifact, writes the log.
 name: symbolize-crash
+# Runs when tools/crash/symbolize.env changes (RUN_ID, ARTIFACT, OFFSETS).
 on:
-  workflow_dispatch:
-    inputs:
-      run_id: { description: "CI run that built the engine", required: true }
-      artifact: { description: "artifact name", required: true }
-      offsets: { description: "space-separated hex offsets into nexus_engine.dll", required: true }
+  push:
+    branches: [android-dev]
+    paths: [tools/crash/symbolize.env]
 permissions:
   actions: read
   contents: read
@@ -14,15 +13,19 @@ jobs:
   symbolize:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: tools/crash }
+      - id: p
+        run: cat tools/crash/symbolize.env >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ inputs.artifact }}
-          run-id: ${{ inputs.run_id }}
+          name: ${{ steps.p.outputs.ARTIFACT }}
+          run-id: ${{ steps.p.outputs.RUN_ID }}
           github-token: ${{ github.token }}
           path: art
       - name: Resolve
         env:
-          OFFSETS: ${{ inputs.offsets }}
+          OFFSETS: ${{ steps.p.outputs.OFFSETS }}
         run: |
           cd art
           for z in $(find . -name '*.zip'); do unzip -q -o "$z" -d unz; done
