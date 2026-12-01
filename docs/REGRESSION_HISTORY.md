@@ -22,6 +22,14 @@ Newest first.
   base game's ID. **Fix:** the package's .cnmt decides (nx.go `readContentMeta`).
 - **Test:** `TestIdentifyPackageKindFromContentMeta`, `TestUpdatesNewestApplies`.
 
+### Controllers screen swallowed the first press of a controller
+- **Diagnosis:** found by `players_assign.py`: A on Player 1 opened "Controller for NEXUS menus"
+  instead. **Cause:** the first press of a pad changes the pad in use, which redrew the screen;
+  the player slots draw asynchronously, so focus went back by index to another control and the
+  press went there. **Fix:** the pad in use only toggles a highlight (`Controllers.markActive`);
+  `refreshList` waits for the slots and list before restoring focus (by label, then index) and
+  never takes focus from a dialog. **Test:** `players_assign.py`.
+
 ### Profile icon picker: overlapping icons and A–F groups
 - **Cause:** firmware icon files named like `0000B.png` were grouped by their last letter, and
   grid items had no fixed row height. **Files:** avatars.go, app.js, app.css.

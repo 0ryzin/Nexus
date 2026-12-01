@@ -81,18 +81,72 @@ func padKey(p PadInfo) string {
 	return fmt.Sprintf("guid:%s:%d", strings.ToLower(p.GUID), p.Port)
 }
 
+// serialForLocked: the serial number of the known controller at this GUID and position (the one
+// seen most recently), "" if none.
+func (c *ControllerStore) serialForLocked(p PadInfo) string {
+	best, at := "", int64(-1)
+	for _, kp := range c.doc.Known {
+		if kp.Serial != "" && strings.EqualFold(kp.GUID, p.GUID) && kp.Port == p.Port && kp.LastSeen > at {
+			best, at = kp.Serial, kp.LastSeen
+		}
+	}
+	return best
+}
+
+// mergeLocked: a controller first seen during a game was remembered by GUID and position; now
+// that its serial number is known, its entry (name, layout, player places) moves to the serial.
+func (c *ControllerStore) mergeLocked(pads []PadInfo) {
+	for _, p := range pads {
+		sk := padKey(p)
+		if !strings.HasPrefix(sk, "sn:") {
+			continue
+		}
+		gk := fmt.Sprintf("guid:%s:%d", strings.ToLower(p.GUID), p.Port)
+		old := c.doc.Known[gk]
+		if old == nil || old.Serial != "" {
+			continue
+		}
+		if c.doc.Known[sk] == nil {
+			moved := *old
+			moved.Key = sk
+			c.doc.Known[sk] = &moved
+		} else {
+			if kp := c.doc.Known[sk]; kp.Layout == nil && old.Layout != nil {
+				kp.Layout = old.Layout
+			}
+			if kp := c.doc.Known[sk]; kp.Nickname == "" {
+				kp.Nickname = old.Nickname
+			}
+		}
+		delete(c.doc.Known, gk)
+		for pid, keys := range c.doc.Profiles {
+			out := []string{}
+			seen := map[string]bool{}
+			for _, k := range keys {
+				if k == gk {
+					k = sk
+				}
+				if !seen[k] {
+					seen[k] = true
+					out = append(out, k)
+				}
+			}
+			c.doc.Profiles[pid] = out
+		}
+		c.saveLocked()
+	}
+}
+
 func padLabel(typ string, vendor, product int) string {
 	return identifyPad(vendor, product, typ, "", "").Name
 }
 
 // Detect asks the engine for the connected controllers and remembers new ones. During a game the
-// last detection is returned (the engine is busy with the controllers then).
+// engine lists them without opening them, so serial numbers are missing: a controller already
+// known is recognised by its GUID and position, and a new one is remembered by those until its
+// serial number can be read after the game (then the two entries become one; 0.9.8).
 func (c *ControllerStore) Detect() ([]PadInfo, error) {
-	if st := c.app.Emu.State(); st.Running {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		return c.last, nil
-	}
+	running := c.app.Emu.State().Running
 	host, err := c.app.Emu.Host()
 	var pads []PadInfo
 	if err == nil {
@@ -103,6 +157,15 @@ func (c *ControllerStore) Detect() ([]PadInfo, error) {
 	if err != nil {
 		c.err = err.Error()
 		return c.last, err
+	}
+	if running {
+		for i := range pads {
+			if pads[i].Serial == "" {
+				pads[i].Serial = c.serialForLocked(pads[i])
+			}
+		}
+	} else {
+		c.mergeLocked(pads)
 	}
 	c.err, c.last, c.at = "", pads, time.Now()
 	now := time.Now().Unix()
@@ -287,5 +350,71 @@ func (c *ControllerStore) RemoveProfile(id string) {
 	if _, ok := c.doc.Profiles[id]; ok {
 		delete(c.doc.Profiles, id)
 		c.saveLocked()
+	}
+}
+
+// ---- local multiplayer during a game (engine patch 0050, NEXUS 0.9.8)
+
+// PlayerSession is what the player assignment shows while a game runs.
+type PlayerSession struct {
+	Running bool `json:"running"`
+	// Live: player changes reach the running game at once (false: this engine build applies them
+	// at the next start)
+	Live    bool           `json:"live"`
+	Title   string         `json:"title,omitempty"`
+	Players *PlayersStatus `json:"players,omitempty"`
+	// MaxPlayers: the slots to offer: what the game asked for, else the Switch's eight
+	MaxPlayers int `json:"maxPlayers"`
+}
+
+func (a *App) PlayerSession() PlayerSession {
+	ps := PlayerSession{MaxPlayers: 8}
+	st := a.Emu.State()
+	if !st.Running {
+		return ps
+	}
+	ps.Running, ps.Title = true, st.Title
+	host, err := a.Emu.Host()
+	if err != nil {
+		return ps
+	}
+	_, ps.Live = host.(PlayerSetter)
+	if es := host.Status(); es.Players != nil {
+		ps.Players = es.Players
+		if es.Players.AskedMax > 0 && es.Players.AskedMax <= 8 {
+			ps.MaxPlayers = es.Players.AskedMax
+		}
+	}
+	return ps
+}
+
+// ApplyPlayersLive gives the running game the user's players now. ok is false when no game of
+// this user runs; err says why a running game could not take them.
+func (a *App) ApplyPlayersLive(profileID string) (ok bool, err error) {
+	st := a.Emu.State()
+	if !st.Running || st.ProfileID != profileID {
+		return false, nil
+	}
+	host, herr := a.Emu.Host()
+	if herr != nil {
+		return true, herr
+	}
+	ps, can := host.(PlayerSetter)
+	if !can {
+		return true, errors.New("This NEXUS engine build applies player changes when the game next starts.")
+	}
+	pr, found := a.Profiles.Get(profileID)
+	if !found {
+		return true, errors.New("User not found.")
+	}
+	switch ps.SetControllers(a.Controllers.ForSession(&pr)) {
+	case 0:
+		return true, nil
+	case -3:
+		return true, errors.New("This NEXUS engine build applies player changes when the game next starts.")
+	case -1:
+		return false, nil
+	default:
+		return true, errors.New("The engine refused the player change.")
 	}
 }

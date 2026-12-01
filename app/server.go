@@ -1035,8 +1035,17 @@ func (s *Server) routes() {
 			writeErr(w, 400, err)
 			return
 		}
+		// during a game the players change at once (engine patch 0050)
+		live, lerr := a.ApplyPlayersLive(b.ProfileID)
+		note := ""
+		if lerr != nil {
+			note = lerr.Error()
+		}
 		list, _ := a.Controllers.List(b.ProfileID)
-		writeJSON(w, map[string]any{"pads": list})
+		writeJSON(w, map[string]any{"pads": list, "live": live && lerr == nil, "note": note})
+	})
+	m.HandleFunc("GET /api/controllers/session", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, a.PlayerSession())
 	})
 	m.HandleFunc("POST /api/controllers/forget", func(w http.ResponseWriter, r *http.Request) {
 		var b struct{ Key string }

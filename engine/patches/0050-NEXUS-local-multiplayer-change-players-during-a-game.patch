@@ -1,0 +1,249 @@
+From a66266e8db65556f44a46d7a8d85cecb606a56cc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 06:46:31 +0000
+Subject: [PATCH] NEXUS: local multiplayer - change players during a game, one
+ controller per player, what the game asks for
+
+- nexus_engine_set_controllers: NEXUS changes which controllers play players 1, 2, ... while the
+  game runs; applied on the engine thread; players beyond the list leave the game.
+- AutoMapController never gives one controller to two players (also with two identical pads
+  sharing a GUID), disconnects players NEXUS no longer assigns and records the mapping.
+- A controller applet wrapper records how many players the game asks for (min/max) and then
+  uses the engine's default applet.
+- Status reports players.mapped and askedMin/askedMax.
+
+Uses the yuzu/Lichii controller applet and HID core (GPL-3.0).
+---
+ src/nexus_engine/include/nexus_engine.h |   6 ++
+ src/nexus_engine/nexus_engine.cpp       | 134 ++++++++++++++++++++++--
+ 2 files changed, 130 insertions(+), 10 deletions(-)
+
+diff --git a/src/nexus_engine/include/nexus_engine.h b/src/nexus_engine/include/nexus_engine.h
+index d4aa60314..4b7551ad6 100644
+--- a/src/nexus_engine/include/nexus_engine.h
++++ b/src/nexus_engine/include/nexus_engine.h
+@@ -74,6 +74,12 @@ NEXUS_API void nexus_engine_reveal(void);
+ ///   "serial"}]. Returns the length needed, or -1 if controllers cannot be listed.
+ NEXUS_API int32_t nexus_engine_controllers(char* buf, int32_t buf_len);
+ 
++/// NEXUS 0.9.8: changes which controllers play players 1, 2, ... during a game: a JSON array
++/// [{"guid","port"}] in player order (players beyond it leave; one controller plays one player).
++/// Applied on the engine thread within a frame. Returns 0, -1 when no game runs, -2 for bad JSON.
++/// The status's "players" reports the mapping and what the game asked for (askedMin/askedMax).
++NEXUS_API int32_t nexus_engine_set_controllers(const char* request_json);
++
+ /// Engine 0.5 (optional exports):
+ /// NEXUS Home without pausing: hides the game window and keeps the game running with keyboard,
+ /// mouse and controller input blocked; 0 shows it again (same as nexus_engine_suspend(0)).
+diff --git a/src/nexus_engine/nexus_engine.cpp b/src/nexus_engine/nexus_engine.cpp
+index a80975baa..e018ba432 100644
+--- a/src/nexus_engine/nexus_engine.cpp
++++ b/src/nexus_engine/nexus_engine.cpp
+@@ -52,6 +52,8 @@
+ #include <optional>
+ #include <vector>
+ #include "core/hle/service/am/applet_manager.h"
++#include "core/frontend/applets/controller.h"
++#include "core/hle/service/am/frontend/applets.h"
+ #include "core/hle/service/filesystem/filesystem.h"
+ #include "core/loader/loader.h"
+ #include "input_common/main.h"
+@@ -183,6 +185,20 @@ struct Engine {
+     std::atomic<std::uint64_t> fullscreen_presses{0};   // F11 while embedded (NEXUS toggles)
+     std::atomic<int> amiibo_state{0};                   // 0 none, 1 game scanning, 2 amiibo placed
+     std::string keyboard_moves; // shortcut keys freed from the default keyboard layout (mutex)
++    // NEXUS 0.9.8 local multiplayer: the controllers mapped to players now (mutex), the players
++    // NEXUS asks for during a game (nexus_engine_set_controllers), and what the game itself last
++    // asked for through the controller applet (how many players it wants)
++    struct MappedPad {
++        int player;
++        std::string guid;
++        int port;
++        std::string name;
++    };
++    std::vector<MappedPad> mapped;
++    std::vector<std::pair<std::string, int>> pending_pads; // mutex
++    std::atomic<bool> pads_pending{false};
++    std::atomic<int> applet_min{0}, applet_max{0};
++    std::atomic<std::uint64_t> applet_asks{0};
+     std::atomic<std::uint64_t> screenshots{0};
+     std::atomic<std::uint64_t> screenshot_failures{0};
+     std::string last_screenshot; // guarded by mutex
+@@ -613,18 +629,22 @@ void AutoMapController(InputCommon::InputSubsystem& input, Core::System& system,
+         LOG_INFO(Frontend, "NEXUS: no game controller connected, keeping the keyboard mapping");
+         return;
+     }
++    // one controller plays one player (0.9.8): a pad already given to a player is never given to
++    // another, also when two identical controllers share a GUID and one is missing
+     std::vector<Common::ParamPackage> order;
++    std::vector<bool> used(pads.size(), false);
++    const auto take = [&](const std::string& guid, int port, bool any_port) -> bool {
++        for (std::size_t i = 0; i < pads.size(); ++i) {
++            if (!used[i] && pads[i].Get("guid", "") == guid && (any_port || pads[i].Get("port", 0) == port)) {
++                used[i] = true;
++                order.push_back(pads[i]);
++                return true;
++            }
++        }
++        return false;
++    };
+     for (const auto& [guid, port] : wanted) {
+-        auto it = std::find_if(pads.begin(), pads.end(), [&](const auto& d) {
+-            return d.Get("guid", "") == guid && d.Get("port", 0) == port;
+-        });
+-        if (it == pads.end()) {
+-            it = std::find_if(pads.begin(), pads.end(),
+-                              [&](const auto& d) { return d.Get("guid", "") == guid; });
+-        }
+-        if (it != pads.end()) {
+-            order.push_back(*it);
+-        } else {
++        if (!take(guid, port, false) && !take(guid, port, true)) {
+             LOG_WARNING(Frontend, "NEXUS: chosen controller {} (port {}) is not connected", guid, port);
+         }
+     }
+@@ -632,12 +652,49 @@ void AutoMapController(InputCommon::InputSubsystem& input, Core::System& system,
+         order.push_back(pads.front());
+     }
+     const std::size_t players = std::min<std::size_t>(order.size(), 8);
++    std::vector<Engine::MappedPad> mapped;
+     for (std::size_t i = 0; i < players; ++i) {
+         MapPlayer(input, i, order[i], button_map, controller_type);
++        mapped.push_back({static_cast<int>(i) + 1, order[i].Get("guid", ""), order[i].Get("port", 0),
++                          order[i].Get("display", "controller")});
++    }
++    // players NEXUS no longer gives a controller leave the game (players 2-8; player 1 always has
++    // a controller here)
++    auto& all = Settings::values.players.GetValue();
++    for (std::size_t i = players; i < 8 && i < all.size(); ++i) {
++        if (all[i].connected) {
++            all[i].connected = false;
++            LOG_INFO(Frontend, "NEXUS: player {} left", i + 1);
++        }
+     }
+     system.HIDCore().ReloadInputDevices();
++    std::scoped_lock lk{E().mutex};
++    E().mapped = std::move(mapped);
+ }
+ 
++/// The game's controller applet (the Switch's "connect controllers" screen): NEXUS records how many
++/// players the game asks for, so its player assignment shows those slots, then the engine's own
++/// applet connects the players already mapped.
++class NexusControllerApplet final : public Core::Frontend::ControllerApplet {
++public:
++    explicit NexusControllerApplet(Core::HID::HIDCore& hid) : fallback{hid} {}
++    void Close() const override {
++        fallback.Close();
++    }
++    void ReconfigureControllers(ReconfigureCallback callback,
++                                const Core::Frontend::ControllerParameters& p) const override {
++        Engine& e = E();
++        e.applet_min = p.enable_single_mode ? 1 : p.min_players;
++        e.applet_max = p.enable_single_mode ? 1 : p.max_players;
++        ++e.applet_asks;
++        LOG_INFO(Frontend, "NEXUS: the game asks for {}-{} players", e.applet_min.load(), e.applet_max.load());
++        fallback.ReconfigureControllers(std::move(callback), p);
++    }
++
++private:
++    Core::Frontend::DefaultControllerApplet fallback;
++};
++
+ /// A back button (paddle) chosen for NEXUS Home. SDL names a Steam Deck's L4/R4 the first left/right
+ /// paddles and L5/R5 the second ones (SDL_gamepad.h).
+ bool IsHomePaddle(const std::vector<std::string>& paddles, std::uint8_t button) {
+@@ -973,6 +1030,15 @@ void RunSession(Request req) {
+         FileSys::NexusSaveFolders() = req.save_folders;
+         system.GetUserChannel().clear();
+ 
++        e.applet_min = 0;
++        e.applet_max = 0;
++        e.applet_asks = 0;
++        {
++            std::scoped_lock lk{e.mutex};
++            e.mapped.clear();
++        }
++        system.SetFrontendAppletSet({nullptr, std::make_unique<NexusControllerApplet>(system.HIDCore()),
++                                     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr});
+         Service::AM::FrontendAppletParameters params{.applet_id = Service::AM::AppletId::Application};
+         Core::SetSwitch2ProgramHint(req.title_id);
+         Tegra::Host1x::SetNx2Av1Enabled(req.av1_movies);
+@@ -1137,6 +1203,12 @@ void RunSession(Request req) {
+                     }
+                 } while (SDL_PollEvent(&event));
+             }
++            if (e.pads_pending.exchange(false) && req.auto_map_controller) {
++                std::scoped_lock lk{e.mutex};
++                req.controllers = e.pending_pads;
++                remap_at = std::chrono::steady_clock::now();
++                LOG_INFO(Frontend, "NEXUS: players changed during the game ({} chosen)", req.controllers.size());
++            }
+             const auto now = std::chrono::steady_clock::now();
+             if (remap_at != std::chrono::steady_clock::time_point{} && now >= remap_at) {
+                 remap_at = {};
+@@ -1152,6 +1224,8 @@ void RunSession(Request req) {
+                     Settings::values.players.GetValue()[0].connected = true;
+                     system.HIDCore().ReloadInputDevices();
+                     LOG_INFO(Frontend, "NEXUS: no controller left, player 1 uses the keyboard again");
++                    std::scoped_lock lk{e.mutex};
++                    e.mapped.clear();
+                 }
+                 ReserveSystemButtons(system, req.home_button, req.capture_button);
+             }
+@@ -1749,6 +1823,18 @@ NEXUS_API int32_t nexus_engine_status(char* buf, int32_t buf_len) {
+         if (!e.keyboard_moves.empty()) {
+             j["keyboardMoves"] = e.keyboard_moves;
+         }
++        json pl = json::object();
++        json mapped = json::array();
++        for (const auto& m : e.mapped) {
++            mapped.push_back({{"player", m.player}, {"guid", m.guid}, {"port", m.port}, {"name", m.name}});
++        }
++        pl["mapped"] = std::move(mapped);
++        if (e.applet_asks.load() > 0) {
++            pl["askedMin"] = e.applet_min.load();
++            pl["askedMax"] = e.applet_max.load();
++            pl["asks"] = e.applet_asks.load();
++        }
++        j["players"] = std::move(pl);
+     }
+     const std::string text = j.dump();
+     if (buf != nullptr && buf_len > 0) {
+@@ -1893,6 +1979,34 @@ NEXUS_API int32_t nexus_engine_controllers(char* buf, int32_t buf_len) {
+     return static_cast<int32_t>(text.size());
+ }
+ 
++NEXUS_API int32_t nexus_engine_set_controllers(const char* request_json) {
++    Engine& e = E();
++    const State s = e.state.load();
++    if (s != State::Starting && s != State::Running) {
++        return -1;
++    }
++    std::vector<std::pair<std::string, int>> list;
++    try {
++        const json j = json::parse(request_json ? request_json : "[]");
++        if (!j.is_array()) {
++            return -2;
++        }
++        for (const auto& c : j) {
++            if (c.is_object() && c.contains("guid")) {
++                list.emplace_back(c.value("guid", std::string{}), c.value("port", 0));
++            }
++        }
++    } catch (const std::exception&) {
++        return -2;
++    }
++    {
++        std::scoped_lock lk{e.mutex};
++        e.pending_pads = std::move(list);
++    }
++    e.pads_pending = true;
++    return 0;
++}
++
+ NEXUS_API void nexus_engine_focus(void) {
+ #ifdef _WIN32
+     if (void* hwnd = E().window_handle.load()) {
+-- 
+2.43.0
+

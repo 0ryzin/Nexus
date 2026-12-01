@@ -56,6 +56,12 @@ func (f *fakeEngine) Start(req EngineRequest) error {
 	}
 	f.req, f.volume = req, req.Volume
 	f.st = EngineStatus{State: "starting", Volume: req.Volume, Prepare: f.st.Prepare}
+	f.st.Players = f.mapPlayers(req.Controllers)
+	// NEXUS_FAKE_ASK_PLAYERS="1-4": the game asks for players like Mario Kart's multiplayer menu
+	if v := os.Getenv("NEXUS_FAKE_ASK_PLAYERS"); v != "" {
+		fmt.Sscanf(v, "%d-%d", &f.st.Players.AskedMin, &f.st.Players.AskedMax)
+		f.st.Players.Asks = 1
+	}
 	f.skip = false
 	fakeLast = f
 	f.stop = make(chan bool, 1)
@@ -379,6 +385,43 @@ func (f *fakeEngine) PressFullscreen() {
 	f.mu.Lock()
 	f.st.FullscreenPresses++
 	f.mu.Unlock()
+}
+
+// mapPlayers: like the engine's AutoMapController: the chosen connected controllers in order,
+// never one twice, else the first connected one (callers hold f.mu or own f).
+func (f *fakeEngine) mapPlayers(wanted []EnginePad) *PlayersStatus {
+	pads, _ := f.Controllers()
+	used := map[int]bool{}
+	ps := &PlayersStatus{Mapped: []MappedPad{}}
+	for _, w := range wanted {
+		for i, p := range pads {
+			if !used[i] && p.GUID == w.GUID && p.Port == w.Port {
+				used[i] = true
+				ps.Mapped = append(ps.Mapped, MappedPad{Player: len(ps.Mapped) + 1, GUID: p.GUID, Port: p.Port, Name: p.Name})
+				break
+			}
+		}
+	}
+	if len(ps.Mapped) == 0 && len(pads) > 0 {
+		ps.Mapped = append(ps.Mapped, MappedPad{Player: 1, GUID: pads[0].GUID, Port: pads[0].Port, Name: pads[0].Name})
+	}
+	return ps
+}
+
+// SetControllers: players changed during the game (engine patch 0050).
+func (f *fakeEngine) SetControllers(pads []EnginePad) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.st.State != "running" && f.st.State != "starting" {
+		return -1
+	}
+	old := f.st.Players
+	f.st.Players = f.mapPlayers(pads)
+	if old != nil {
+		f.st.Players.AskedMin, f.st.Players.AskedMax, f.st.Players.Asks = old.AskedMin, old.AskedMax, old.Asks
+	}
+	f.req.Controllers = pads
+	return 0
 }
 
 // Controllers: NEXUS_FAKE_PADS (JSON) or an Xbox and a DualSense controller.

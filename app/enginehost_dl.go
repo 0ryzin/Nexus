@@ -59,6 +59,7 @@ type dlEngine struct {
 	setSurface, touch, lifecycle, trimMemory unsafe.Pointer
 	amiibo                                   unsafe.Pointer // engine 0.6 (optional)
 	prepare, prepareCancel, skipPrecache     unsafe.Pointer // engine 0.8 (optional)
+	setControllers                           unsafe.Pointer // engine patch 0050 (optional)
 }
 
 // openDLEngine loads the engine library at path and checks its interface version.
@@ -94,6 +95,7 @@ func openDLEngine(path string) (*dlEngine, error) {
 	e.setSurface, e.touch = sym("nexus_engine_set_surface"), sym("nexus_engine_touch")
 	e.lifecycle, e.trimMemory = sym("nexus_engine_lifecycle"), sym("nexus_engine_trim_memory")
 	e.amiibo = sym("nexus_engine_amiibo")
+	e.setControllers = sym("nexus_engine_set_controllers")
 	e.prepare = sym("nexus_engine_prepare_shaders")
 	e.prepareCancel = sym("nexus_engine_prepare_cancel")
 	e.skipPrecache = sym("nexus_engine_skip_precache")
@@ -225,6 +227,19 @@ func (e *dlEngine) Amiibo(path string) int {
 		defer C.free(unsafe.Pointer(cs))
 	}
 	return int(C.nx_call_i32_str(e.amiibo, cs))
+}
+
+func (e *dlEngine) SetControllers(pads []EnginePad) int {
+	if e.setControllers == nil {
+		return -3
+	}
+	if pads == nil {
+		pads = []EnginePad{}
+	}
+	b, _ := json.Marshal(pads)
+	cs := C.CString(string(b))
+	defer C.free(unsafe.Pointer(cs))
+	return int(C.nx_call_i32_str(e.setControllers, cs))
 }
 
 // ---- mobile additions (MobileEngine, platform_mobile.go)

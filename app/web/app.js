@@ -525,7 +525,7 @@ const Pad = {
         this.prev[key] = { ...state, ...raw }; Controllers.liveUpdate(p); continue;
       }
       const any = Object.values(state).some(Boolean);
-      if (any) { setInputMode('gamepad'); this.activeUntil = now + 1500; if (S.activePad !== p.index) { S.activePad = p.index; renderHints(); if (S.screen === 'controllers') Controllers.refreshList(); } }
+      if (any) { setInputMode('gamepad'); this.activeUntil = now + 1500; if (S.activePad !== p.index) { S.activePad = p.index; renderHints(); if (S.screen === 'controllers') Controllers.markActive(); } }
       if (document.body.classList.contains('booting')) { if (any && !Object.values(prev).some(Boolean)) Boot.skip(); this.prev[key] = state; continue; }
       for (const d of ['up', 'down', 'left', 'right']) {
         if (state[d] && !prev[d]) { this.repeatAt[key + d] = now + 380; this.dir(d); }
@@ -1866,9 +1866,11 @@ function renderBannerContent(b) {
     if (!bg) ic.style.cssText = 'width:1.4em;height:1.4em;fill:var(--accent);flex:none';
     const resume = h('button', { class: 'btn primary', 'data-nav': true }, 'Resume');
     const close = h('button', { class: 'btn', 'data-nav': true }, 'Close game');
+    const players = h('button', { class: 'btn', 'data-nav': true, title: 'Choose which controller plays which player' }, 'Players');
     resume.addEventListener('click', () => resumeGame());
     close.addEventListener('click', () => closeRunningGame());
-    b.append(ic, h('span', { class: 'grow' }, h('b', {}, bg ? `${S.playing.title} is running in the background. ` : `${S.playing.title} is paused. `), bg ? 'It is muted and ignores controls until you resume it.' : 'It keeps its place until you resume it.'), resume, close);
+    players.addEventListener('click', () => Controllers.show());
+    b.append(ic, h('span', { class: 'grow' }, h('b', {}, bg ? `${S.playing.title} is running in the background. ` : `${S.playing.title} is paused. `), bg ? 'It is muted and ignores controls until you resume it.' : 'It keeps its place until you resume it.'), resume, close, players);
     return;
   }
   if (en.job?.active) { msg = h('span', { class: 'grow' }, h('b', {}, 'Installing the NEXUS engine… '), en.job.message || ''); }
@@ -4772,10 +4774,23 @@ async function addLibraryDir() {
 // ---------- controllers
 const Controllers = {
   show() {
-    this.render();
+    const ready = this.render();
     show('controllers', { initial: Nav.items($('#ctl-body'))[0] });
+    ready.then(() => { const first = $('#ctl-body .pl-slot'); if (first && S.screen === 'controllers' && $('#ctl-body').contains(Nav.cur)) Nav.setFocus(first, { silent: true }); });
   },
-  refreshList() { if (S.screen === 'controllers' && !Mapper.listening) { const idx = Nav.items($('#ctl-body')).indexOf(Nav.cur); this.render(); const n = Nav.items($('#ctl-body')); if (idx >= 0) Nav.setFocus(n[Math.min(idx, n.length - 1)], { silent: true }); } },
+  // redraws the screen; focus returns to the same place once the player slots and controller
+  // list (loaded from NEXUS) are drawn, and is never pulled out of a dialog open above it
+  async refreshList() {
+    if (S.screen !== 'controllers' || Mapper.listening) return;
+    const body = $('#ctl-body');
+    const idx = Nav.items(body).indexOf(Nav.cur);
+    const label = Nav.cur?.getAttribute('aria-label') || '';
+    await this.render();
+    if (idx < 0 || S.screen !== 'controllers' || (Nav.cur && document.contains(Nav.cur) && !body.contains(Nav.cur))) return;
+    const n = Nav.items(body);
+    const same = label && n.find(e => e.getAttribute('aria-label') === label);
+    Nav.setFocus(same || n[Math.min(idx, n.length - 1)], { silent: true });
+  },
   render() {
     const body = $('#ctl-body'); body.innerHTML = '';
     const c = S.profile?.controls || {};
@@ -4833,9 +4848,18 @@ const Controllers = {
     if (!c.emuInputProfile) layoutRows(right, c.gameLayout || {}, async l => { await api(`/api/profiles/${S.profile.id}/game-layout`, { body: l }); await loadState(); S.profile = profileById(S.profile.id); Controllers.refreshList(); }, 'user');
     right.append(h('p', { class: 'note' }, 'In games the NEXUS engine detects controllers automatically (Xbox/XInput, PlayStation, Switch Pro and most USB or Bluetooth pads) and uses this layout for player 1. A game can have its own layout in Configure Game Settings › Controls. Keyboard: the engine’s standard keys work when no controller is connected.'));
     const known = h('div'); left.prepend(known);
-    controllerList(known).then(() => $$('.set-h', known).forEach(e => e.style.cssText = 'font-size:.8em;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:1em 0 .6em'));
+    const players = h('div'); left.prepend(players);
+    const hstyle = box => $$('.set-h', box).forEach(e => e.style.cssText = 'font-size:.8em;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:1em 0 .6em');
+    const ready = Promise.all([playerSlots(players).then(() => hstyle(players)), controllerList(known).then(() => hstyle(known))]);
     body.append(left, right);
     $$('.set-h', body).forEach(e => e.style.cssText = 'font-size:.8em;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:1em 0 .6em');
+    return ready;
+  },
+  // the controller in use is highlighted without redrawing the screen (a redraw would swallow
+  // the press that made it the one in use)
+  markActive() {
+    const a = PadInfo.active()?.index;
+    $$('#ctl-body .pad-card[data-pad]').forEach(c => c.classList.toggle('active', +c.dataset.pad === a));
   },
   liveUpdate(p) {
     if (S.screen !== 'controllers') return;
@@ -5485,6 +5509,73 @@ const ModsUI = {
   },
 };
 
+// ---------- players (Switch-style assignment, 0.9.8)
+// Player slots with the controller each player uses. A slot is shown for every player set plus
+// one to add the next, up to what the game asked for during a game (else the Switch's eight).
+// One controller plays one player. During a game the change reaches the game at once (engine
+// patch 0050) or at the next start with an older engine build.
+async function playerSlots(box) {
+  let d, sess;
+  try { [d, sess] = await Promise.all([api(`/api/controllers?profile=${S.profile?.id || ''}`), api('/api/controllers/session')]); }
+  catch (e) { box.append(h('p', { class: 'note warn' }, e.message)); return; }
+  const pads = d.pads || [];
+  const byKey = Object.fromEntries(pads.map(p => [p.key, p]));
+  const chosen = pads.filter(p => p.player).sort((a, b) => a.player - b.player).map(p => p.key);
+  const max = Math.max(1, Math.min(8, sess.maxPlayers || 8));
+  box.append(h('h3', { class: 'set-h' }, 'Players'));
+  if (sess.running) {
+    const asked = sess.players?.askedMax ? `${sess.title || 'The game'} asked for ${sess.players.askedMin === sess.players.askedMax ? sess.players.askedMax : `${sess.players.askedMin || 1}–${sess.players.askedMax}`} player${sess.players.askedMax === 1 ? '' : 's'}. ` : '';
+    box.append(h('p', { class: 'note' + (sess.live ? '' : ' warn') }, asked + (sess.live ? 'Changes reach the game at once.' : 'This engine build applies changes when the game next starts.')));
+  }
+  const grid = h('div', { class: 'pl-slots', 'data-row': 'strict' });
+  const slots = Math.min(max, chosen.length + 1);
+  const save = async keys => {
+    try {
+      const r = await api('/api/controllers/players', { body: { profileId: S.profile.id, keys } });
+      if (r.note) toast(r.note); else if (r.live) toast('Players changed in the game', I.check);
+      Controllers.refreshList();
+    } catch (e) { alertDlg('Could not change the players', e.message); }
+  };
+  for (let i = 0; i < slots; i++) {
+    const p = byKey[chosen[i]];
+    const lights = h('span', { class: 'pl-lights', 'aria-hidden': 'true' }, ...(i < 4 ? [0, 1, 2, 3].map(j => h('i', { class: j === i ? 'on' : '' })) : [h('b', {}, String(i + 1))]));
+    const name = p ? (p.nickname || p.label || p.name) : (i === 0 ? 'First connected controller' : 'Add a player');
+    const status = p ? (p.connected ? 'Connected' : 'Not connected · plays again when it reconnects') : (i === 0 ? 'No controller chosen' : 'Choose a controller');
+    const b = h('button', { class: 'pl-slot' + (p ? '' : ' empty') + (p && !p.connected ? ' off' : ''), 'data-nav': true, 'aria-label': `Player ${i + 1}: ${name}` },
+      lights, h('span', { class: 'pl-num' }, `Player ${i + 1}`), p ? h('span', { class: 'pl-name' }, name) : h('span', { class: 'pl-name' }, svg(I.plus), name), h('small', {}, status));
+    b.addEventListener('click', () => assignPlayer(i, chosen, pads, save));
+    grid.append(b);
+  }
+  box.append(grid);
+  const free = pads.filter(p => p.connected && !p.player);
+  box.append(h('p', { class: 'note' }, (chosen.length ? '' : 'With no player set, Player 1 is the first connected controller. ') +
+    `One controller plays one player.${free.length ? ` Connected and not playing: ${free.map(p => p.nickname || p.label || p.name).join(', ')}.` : ''}${max < 8 ? '' : ' A game shows as many players as it supports.'}`));
+}
+
+async function assignPlayer(i, chosen, pads, save) {
+  const cur = chosen[i];
+  const items = [];
+  for (const p of pads.filter(p => p.connected || p.key === cur)) {
+    const name = p.nickname || p.label || p.name;
+    if (p.key === cur) items.push({ v: p.key, l: `${name} (Player ${i + 1} now)` });
+    else if (p.player) items.push({ v: p.key, l: `${name} — move from Player ${p.player}` });
+    else items.push({ v: p.key, l: name });
+  }
+  if (cur) items.push({ v: '-remove', l: `Remove Player ${i + 1}` + (i < chosen.length - 1 ? ' (later players move up)' : '') });
+  if (!items.length) { alertDlg('No controller connected', 'Connect a controller (USB or Bluetooth), or press a button on it to wake it, then choose it here.'); return; }
+  const v = await listPick(`Player ${i + 1}`, items, cur || '');
+  if (v == null || v === cur) return;
+  if (v === '-remove') { await save(chosen.filter((_, j) => j !== i)); return; }
+  // one controller plays one player: taken from another player, the two swap places (to the new
+  // slot at the end, the others move up)
+  const keys = [...chosen], j = keys.indexOf(v);
+  if (j >= 0 && cur) { keys[j] = cur; keys[i] = v; }
+  else if (j >= 0) { keys.splice(j, 1); keys.push(v); }
+  else if (cur) keys[i] = v;
+  else keys.push(v);
+  await save(keys);
+}
+
 // ---------- remembered controllers (Controllers screen)
 async function controllerList(box) {
   box.append(h('h3', { class: 'set-h' }, 'Your controllers'));
@@ -5496,14 +5587,14 @@ async function controllerList(box) {
   const setPlayers = async keys => { try { await api('/api/controllers/players', { body: { profileId: S.profile.id, keys } }); Controllers.refreshList(); } catch (e) { alertDlg('Could not change it', e.message); } };
   for (const p of d.pads) {
     const name = p.nickname || p.label || p.name; // the model (padmodels.go), not the driver's name
-    const status = [p.nickname ? p.label : '', p.connected ? 'connected' : `not connected · last seen ${fmtAgo(p.lastSeen)}`, p.serial ? `serial ${p.serial}` : ''].filter(Boolean).join(' · ');
+    const status = [p.nickname ? p.label : '', p.connected ? (p.player ? `connected · Player ${p.player}` : 'connected · not playing') : `not connected · last seen ${fmtAgo(p.lastSeen)}`, p.serial ? `serial ${p.serial}` : ''].filter(Boolean).join(' · ');
     const card = h('div', { class: 'pad-card known' + (p.player ? ' chosen' : '') + (p.connected ? '' : ' off') },
       h('h4', {}, p.player ? h('span', { class: 'pl-badge' }, `Player ${p.player}`) : '', name), h('small', {}, status));
     const btns = h('div', { class: 'sd-gbtns' });
     const add = (label, fn, cls = '') => { const b = h('button', { class: 'chip ' + cls, 'data-nav': true }, label); b.addEventListener('click', fn); btns.append(b); };
-    if (p.player !== 1) add('Use as Player 1', () => setPlayers([p.key, ...chosen.filter(k => k !== p.key)]));
+    if (p.player !== 1) add('Make Player 1', () => setPlayers([p.key, ...chosen.filter(k => k !== p.key)]));
     if (!p.player) add('Add as next player', () => setPlayers([...chosen, p.key]));
-    if (p.player) add('Stop using', () => setPlayers(chosen.filter(k => k !== p.key)));
+    if (p.player) add('Stop playing', () => setPlayers(chosen.filter(k => k !== p.key)));
     add('Configure…', () => configurePad(p));
     add('Forget', async () => {
       if (await confirmDlg(`Forget ${name}?`, 'NEXUS forgets this controller and its settings. If you connect it again it is listed as new.', 'Forget', true)) {
@@ -5513,8 +5604,7 @@ async function controllerList(box) {
     card.append(btns);
     box.append(card);
   }
-  box.append(h('p', { class: 'note' }, chosen.length ? `${S.profile?.name || 'This user'} plays with the controllers marked Player 1, 2… (connected ones, in that order). Multiplayer games get one player per controller.` :
-    'With no controller chosen, player 1 is the first connected controller. Choose Use as Player 1 to always play with a specific one.'));
+  box.append(h('p', { class: 'note' }, 'NEXUS remembers each controller by its serial number (or its model and position) and finds it again when it reconnects.'));
 }
 function configurePad(p) {
   sheet(p.nickname || p.name || p.label, (body, layer, rebuild) => {

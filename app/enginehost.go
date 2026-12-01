@@ -30,6 +30,28 @@ type EngineHost interface {
 	Amiibo(path string) int
 }
 
+// PlayerSetter changes which controllers play players 1, 2, ... while a game runs (engine patch
+// 0050, NEXUS 0.9.8): 0 done, -1 no game, -2 bad request, -3 this engine build cannot.
+type PlayerSetter interface {
+	SetControllers(pads []EnginePad) int
+}
+
+// PlayersStatus: the controllers mapped to players now, and how many players the game asked for
+// through its controller applet (AskedMax 0: it has not asked).
+type PlayersStatus struct {
+	Mapped   []MappedPad `json:"mapped"`
+	AskedMin int         `json:"askedMin,omitempty"`
+	AskedMax int         `json:"askedMax,omitempty"`
+	Asks     uint64      `json:"asks,omitempty"`
+}
+
+type MappedPad struct {
+	Player int    `json:"player"`
+	GUID   string `json:"guid"`
+	Port   int    `json:"port"`
+	Name   string `json:"name"`
+}
+
 // ShaderPreparer is engine 0.8's shader preparation (optional: older engine builds lack it).
 // PrepareShaders builds a game's shader precache file from its own files while no game runs:
 // 0 started, -1 busy (a game or a preparation runs), -2 bad request, -3 not in this build.
@@ -199,6 +221,8 @@ type EngineStatus struct {
 	KeyboardMoves string      `json:"keyboardMoves,omitempty"` // "R H -> E": default keys freed for shortcuts
 	// engine patch 0033: what frame generation is really doing (nil from older engines)
 	FrameGen *FrameGenStatus `json:"frameGen,omitempty"`
+	// engine patch 0050: players and their controllers (nil from older engines)
+	Players *PlayersStatus `json:"players,omitempty"`
 }
 
 // FrameGenStatus is the renderer's frame generation state: pending | running |

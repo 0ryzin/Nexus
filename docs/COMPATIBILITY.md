@@ -17,6 +17,17 @@ NEXUS host (window embedding, hidden start, input, save folder per user) or from
 A fix for one generation says nothing about the other. Test plan: `docs/PERFORMANCE.md` (benchmark
 scenes) and the list below.
 
+## Local multiplayer (0.9.8, engine patch 0050)
+
+Players 1-8 are mapped to the controllers chosen in NEXUS (Controllers › Players), in order; one
+controller per player. During a game NEXUS can change the players (`nexus_engine_set_controllers`)
+and players NEXUS no longer assigns leave the game. When a game opens its controller applet (the
+Switch's "connect controllers" screen, e.g. Mario Kart multiplayer), the engine records the
+players it asks for and NEXUS offers that many slots; the engine's default applet then connects
+the mapped players. **Untested with real games and controllers**: Mario Kart 8 Deluxe and Mario
+Kart World are the intended checks (two pads, then a third added mid-game; Steam Deck controls
+plus an Xbox controller).
+
 ## Known issues
 
 ### The Legend of Zelda: Ocarina of Time (Switch 2 edition, 0400486024DEC000) - black screen after loading a save

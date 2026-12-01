@@ -23,6 +23,7 @@ type dllEngine struct {
 	background, screenshot, window                                   *syscall.Proc // engine 0.5 (optional)
 	amiibo                                                           *syscall.Proc // engine 0.6 (optional)
 	prepare, prepareCancel, skipPrecache                             *syscall.Proc // engine 0.8 (optional)
+	setControllers                                                   *syscall.Proc // engine patch 0050 (optional)
 }
 
 func loadEngineHost(dir string) (EngineHost, error) {
@@ -52,6 +53,7 @@ func loadEngineHost(dir string) (EngineHost, error) {
 	e.screenshot, _ = d.FindProc("nexus_engine_screenshot")
 	e.window, _ = d.FindProc("nexus_engine_window")
 	e.amiibo, _ = d.FindProc("nexus_engine_amiibo")
+	e.setControllers, _ = d.FindProc("nexus_engine_set_controllers")
 	e.prepare, _ = d.FindProc("nexus_engine_prepare_shaders")
 	e.prepareCancel, _ = d.FindProc("nexus_engine_prepare_cancel")
 	e.skipPrecache, _ = d.FindProc("nexus_engine_skip_precache")
@@ -178,6 +180,23 @@ func (e *dllEngine) SkipPrecache() {
 	if e.skipPrecache != nil {
 		_, _, _ = e.skipPrecache.Call()
 	}
+}
+
+func (e *dllEngine) SetControllers(pads []EnginePad) int {
+	if e.setControllers == nil {
+		return -3
+	}
+	if pads == nil {
+		pads = []EnginePad{}
+	}
+	j, _ := json.Marshal(pads)
+	b, err := syscall.BytePtrFromString(string(j))
+	if err != nil {
+		return -2
+	}
+	r, _, _ := e.setControllers.Call(uintptr(unsafe.Pointer(b)))
+	runtime.KeepAlive(b)
+	return int(int32(r))
 }
 
 func (e *dllEngine) Amiibo(path string) int {

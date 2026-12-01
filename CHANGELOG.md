@@ -51,6 +51,19 @@ NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is i
 - **Profile icons:** "All console icons" is an evenly spaced grid (icons no longer overlap), and
   the A–F groups made from hexadecimal file names are gone; such icons are named "Console icon".
 
+- **Players (local multiplayer).** Controllers opens on Switch-style player slots with player
+  lights: a slot per player plus one to add the next. Choose a controller for each slot with
+  the D-pad, keyboard or mouse; one controller plays one player (taking another player's
+  controller swaps the two); removing a player moves the later ones up. During a game (Home ›
+  **Players** on the paused-game banner) changes reach the game at once, and when the game
+  asks for players (as Mario Kart does for multiplayer) NEXUS shows how many and offers no more
+  slots than that (engine patch 0050). Controllers connected mid-game can be assigned; they are
+  remembered by GUID and position until their serial number can be read, then become one
+  entry. Tested with the test engine only, not with real controllers or games.
+- **Controllers screen keeps the first button press.** Pressing a button on another controller
+  redrew the whole screen and swallowed the press (and could move focus); now only the
+  highlight changes.
+
 ## 0.9.3 — private test build
 
 - **Account page and Home account indicator no longer go blank.** They waited for the count of
