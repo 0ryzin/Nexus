@@ -1151,8 +1151,10 @@ async function selectProfile(id) {
 
 // a game asked for from outside (its Steam entry, --game): started once a user is chosen and no
 // other game runs; otherwise it waits (0.9.8)
-async function takeGameRequest() {
-  if (!S.profile || S.playing || S.screen === 'who') return;
+// A request that arrives while a user is being chosen, a game is starting or NEXUS is still
+// loading is kept by NEXUS (TakeGameRequest) and taken here when that is over (polled, 60 s).
+async function takeGameRequest(tries = 0) {
+  if (!S.profile || S.playing || S.screen === 'who') { if (tries < 120) setTimeout(() => takeGameRequest(tries + 1), 500); return; }
   try {
     const r = await api('/api/game-request/take', { body: {} });
     if (r.key && gameByKey(r.key)) launchGame(r.key);
