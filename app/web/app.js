@@ -1967,6 +1967,12 @@ async function openPower() {
 function libList() {
   const q = S.libQuery.trim().toLowerCase();
   let list = S.games.filter(g => (S.libExtras || isPlayable(g)) && (S.libHidden ? g.hidden : !g.hidden));
+  // a group (0.9.8): Favourites or one of the user's folders; none = everything
+  if (S.libGroup && !S.libHidden) {
+    const hp = homePrefs();
+    const keys = S.libGroup === 'fav' ? hp.favorites : hp.folders.find(f => f.id === S.libGroup)?.games;
+    if (keys) { const set = new Set(keys); list = list.filter(g => set.has(g.key)); } else S.libGroup = '';
+  }
   if (q) list = list.filter(g => g.title.toLowerCase().includes(q) || g.fileTitle.toLowerCase().includes(q) || (g.titleId || '').toLowerCase().includes(q));
   const sort = S.libSort || S.profile?.sort || 'recent';
   if (sort === 'alpha') list.sort((a, b) => a.title.localeCompare(b.title));
@@ -1987,6 +1993,7 @@ function renderLibrary(keepKey) {
   $('#lib-hidden').textContent = S.libHidden ? 'Back to library' : `Removed (${hiddenN})`;
   $('#lib-hidden').classList.toggle('on', !!S.libHidden);
   const list = libList();
+  renderLibGroups();
   const st = S.library || {};
   $('#lib-status').textContent = st.scanning ? 'Scanning…' : `${list.length} title${list.length === 1 ? '' : 's'}${S.libQuery ? ` matching “${S.libQuery}”` : ''} · Folders: ${(S.scanDirs || []).length}`;
   if (!list.length) grid.append(h('div', { class: 'lib-empty' }, S.libQuery ? 'No games match your search.' : 'No games found. Put game dumps in the Games folder or add a folder in Settings › Game library.'));
@@ -2003,6 +2010,37 @@ function renderLibrary(keepKey) {
   }
   return keep;
 }
+// Library groups (0.9.8): Favourites and the user's folders (the same folders as on Home), as a
+// row of chips over the library. A group only lists games: deleting one never touches a game.
+function renderLibGroups() {
+  const box = $('#lib-groups'); if (!box) return;
+  const hp = homePrefs();
+  const chip = (id, label, n) => {
+    const b = h('button', { class: 'chip' + ((S.libGroup || '') === id ? ' on' : ''), 'data-nav': true, 'aria-pressed': (S.libGroup || '') === id ? 'true' : 'false' }, label, n != null ? h('small', {}, ` ${n}`) : '');
+    b.addEventListener('click', () => { S.libGroup = id; const keep = Nav.cur === b; renderLibrary(); if (keep) Nav.setFocus($$('#lib-groups .chip').find(c => c.textContent.startsWith(label)), { silent: true }); });
+    if (id && id !== 'fav') {
+      b._group = id;
+      b.addEventListener('contextmenu', e => { e.preventDefault(); libGroupMenu(id); });
+    }
+    return b;
+  };
+  const chips = [chip('', 'All')];
+  if (hp.favorites.length) chips.push(chip('fav', 'Favourites', hp.favorites.length));
+  for (const f of hp.folders) chips.push(chip(f.id, f.name, f.games.length));
+  const add = h('button', { class: 'chip', 'data-nav': true, title: 'New group' }, svg(I.plus), ' New group');
+  add.addEventListener('click', async () => { const gr = await newGroup('folders'); if (gr) { S.libGroup = gr.id; renderLibrary(); toast('Add games with their Options \u203a Organise \u203a Add to a folder', I.check, 4000); } });
+  box.replaceChildren(...chips, add);
+}
+async function libGroupMenu(id) {
+  const f = homePrefs().folders.find(x => x.id === id); if (!f) return;
+  const v = await listPick(f.name, [{ v: 'rename', l: 'Rename' }, { v: 'delete', l: 'Delete group (games stay in your library)' }]);
+  if (v === 'rename' && await renameGroup('folders', id)) renderLibrary();
+  if (v === 'delete' && await confirmDlg(`Delete ${f.name}?`, 'Only the group goes. Its games stay in your library, with their saves, updates and files.', 'Delete')) {
+    await homePatch({ folders: homePrefs().folders.filter(x => x.id !== id) });
+    if (S.libGroup === id) S.libGroup = '';
+    renderLibrary();
+  }
+}
 function showLibrary(focusSearch = false) {
   S.libQuery = ''; $('#lib-search').value = '';
   const first = renderLibrary();
@@ -2012,7 +2050,7 @@ function showLibrary(focusSearch = false) {
 }
 Screens.library = {
   onBack: () => goHome(),
-  onOptions: cur => { if (cur?._game) gameMenu(cur._game.key); },
+  onOptions: cur => { if (cur?._game) gameMenu(cur._game.key); else if (cur?._group) libGroupMenu(cur._group); },
   onTab: d => { const i = SORTS.findIndex(s => s.v === (S.libSort || S.profile?.sort || 'recent')); S.libSort = SORTS[(i + d + 3) % 3].v; renderLibrary(); },
 };
 $('#lib-search').addEventListener('input', e => { S.libQuery = e.target.value; renderLibrary(); });

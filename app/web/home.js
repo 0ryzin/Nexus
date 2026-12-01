@@ -247,19 +247,23 @@ async function homeOrganise(key) {
   const inFolder = p.folders.find(f => f.games.includes(key));
   const items = [
     { v: 'fav', l: fav ? 'Remove from Favourites' : 'Add to Favourites' },
-    { v: 'folder', l: inFolder ? `Move to another folder (now in ${inFolder.name})` : 'Add to a folder…' },
-    inFolder ? { v: 'unfolder', l: `Take out of ${inFolder.name}` } : null,
+    { v: 'folder', l: inFolder ? `Move to another group (now in ${inFolder.name})` : 'Add to a group (folder)…' },
+    inFolder ? { v: 'unfolder', l: `Remove from ${inFolder.name}` } : null,
     { v: 'page', l: 'Add to a page or remove from one…' },
     { v: 'hide', l: hiddenHome ? 'Show on Home again' : 'Hide from Home (stays in All Software)' },
     { v: 'left', l: 'Move earlier (My order)' }, { v: 'right', l: 'Move later (My order)' },
   ].filter(Boolean);
   const v = await listPick(`Organise ${g.title}`, items);
   if (!v) return;
+  try { await homeOrganiseDo(v, key, g, p, fav, hiddenHome); }
+  finally { if (S.screen === 'library') renderLibrary(key); }
+}
+async function homeOrganiseDo(v, key, g, p, fav, hiddenHome) {
   if (v === 'fav') await homePatch({ favorites: fav ? p.favorites.filter(k => k !== key) : [...p.favorites, key] });
   if (v === 'hide') await homePatch({ hidden: hiddenHome ? p.hidden.filter(k => k !== key) : [...p.hidden, key] });
   if (v === 'unfolder') await homePatch({ folders: p.folders.map(f => ({ ...f, games: f.games.filter(k => k !== key) })) });
   if (v === 'folder') {
-    const choice = await listPick('Add to folder', [...p.folders.map(f => ({ v: f.id, l: f.name })), { v: '+', l: 'New folder…' }]);
+    const choice = await listPick('Add to a group', [...p.folders.map(f => ({ v: f.id, l: f.name })), { v: '+', l: 'New group…' }]);
     if (!choice) return;
     let target = choice;
     if (choice === '+') { const gr = await newGroup('folders'); if (!gr) return; target = gr.id; }

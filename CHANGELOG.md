@@ -126,6 +126,13 @@ NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is i
   that use it and what it unlocks or saves there (from the open amiibo database, kept for offline
   use), with the games in your library first.
 
+- **Library groups.** All Software has a row of groups: All, Favourites and your own groups (the
+  same folders as on Home). New group makes one; a game's Options › Organise adds it to a group,
+  moves it or removes it; a group's Options (or right-click) renames or deletes it. Deleting a
+  group never removes a game, its saves or its files.
+- **Profile icons checked.** Every icon of the bundled pack was looked at in its folder: all are
+  in the right franchise; nothing moved.
+
 ## 0.9.3 — private test build
 
 - **Account page and Home account indicator no longer go blank.** They waited for the count of

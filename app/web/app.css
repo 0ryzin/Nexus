@@ -1155,3 +1155,10 @@ body.home-bg-color #wallpaper{background:var(--home-bg)!important}
 .perf-preview.hud.float.fps{border-radius:99px}
 .hud-seg.info i{color:#989ca4}.hud-seg.graph i{color:#64d2ff}
 .hud-graph{width:4.5em;height:1.2em;color:#64d2ff;align-self:center}
+
+/* library groups (0.9.8) */
+.lib-groups{display:flex;flex-wrap:wrap;gap:.5em;margin:0 0 .8em}
+.lib-groups:empty{display:none}
+.lib-groups .chip small{opacity:.6;font-weight:500}
+.lib-groups .chip.on{background:var(--accent);color:#fff}
+.lib-groups .chip svg{width:1em;height:1em;fill:currentColor;vertical-align:-.15em}
