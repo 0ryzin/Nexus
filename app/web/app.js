@@ -3959,7 +3959,9 @@ Object.assign(Panels, {
     const lib = S.settings.library || {};
     p.append(h('h2', {}, 'Game library'));
     p.append(h('h3', {}, 'Folders'));
-    p.append(rowButton(S.gamesDir || 'Games', { sub: 'NEXUS Games folder (always scanned)', onClick: () => api('/api/app/open-folder', { body: { which: 'games' } }) }));
+    p.append(rowButton(S.gamesDir || 'Games', { sub: 'Your games folder (always scanned). It is outside the NEXUS folder, so updating NEXUS never needs your games moved.', onClick: () => api('/api/app/open-folder', { body: { which: 'games' } }) }));
+    if (!S.app.portable) p.append(rowButton('Change the games folder…', { sub: 'Games already in the current folder stay where they are and keep being found.', onClick: () => changeGamesFolder() }));
+    const older = h('div'); p.append(older); olderGamesRows(older);
     for (const d of lib.dirs || []) p.append(rowButton(d, { sub: 'Select to remove from the library', onClick: async () => {
       if (await confirmDlg('Remove folder?', `Stop scanning ${d}? Your files are not touched.`, 'Remove')) { await api('/api/library/dirs', { body: { action: 'remove', path: d } }); await loadState(); rebuildPanel(); }
     } }));
@@ -4588,6 +4590,49 @@ async function installEngineURL() {
   catch (err) { alertDlg('The engine build was not installed', err.message); }
   if (S.screen === 'settings') rebuildPanel();
 }
+// game storage (storage.go): the games folder, and games left in an older NEXUS's folder
+async function pickFolder(title, placeholder) {
+  let path = null;
+  if (S.app.native) { try { path = (await api('/api/app/pick-folder', { body: {} })).path; } catch (e) { if (e.message === 'cancelled') return null; } }
+  if (!path) path = await dialog({ title, text: 'Enter the full path of the folder.', input: { placeholder, max: 400 }, buttons: [{ label: 'Cancel', value: null }, { label: 'Choose', value: true, primary: true }] });
+  return path || null;
+}
+async function changeGamesFolder() {
+  const path = await pickFolder('Games folder', S.app.os === 'windows' ? 'D:\\Games\\NEXUS' : '/home/deck/Games/NEXUS');
+  if (!path) return;
+  try { await api('/api/storage/games-folder', { body: { path } }); await loadState(); rebuildPanel(); toast('Games folder changed. Scanning\u2026', I.folder); }
+  catch (e) { alertDlg('The games folder was not changed', e.message); }
+}
+async function olderGamesRows(box) {
+  let st; try { st = await api('/api/storage'); } catch { return; }
+  const mig = st.migration;
+  if (mig && mig.state === 'copying') box.append(h('p', { class: 'note' }, `Copying games: ${fmtBytes(mig.done)} of ${fmtBytes(mig.total)}\u2026`));
+  for (const o of st.older || []) {
+    box.append(rowButton(`Games in an older NEXUS folder`, { icon: I.folder, sub: `${o.path} \u00b7 ${o.files} file(s), ${fmtBytes(o.bytes)} \u00b7 ${o.names.join(', ')}`, onClick: () => olderGamesDialog(o) }));
+  }
+}
+async function olderGamesDialog(o) {
+  const v = await dialog({ title: 'Games in an older NEXUS folder', text: `${o.files} game file(s), ${fmtBytes(o.bytes)}, are in\n${o.path}\n\nCopy them to your games folder (${S.gamesDir}) so they stay when that older NEXUS folder is deleted, or keep using them where they are. Nothing is moved or deleted.`,
+    buttons: [{ label: 'Not now', value: null }, { label: 'Leave them', value: 'dismiss' }, { label: 'Use them where they are', value: 'use' }, { label: 'Copy to my games folder', value: 'copy' }, { label: 'Copy to another folder\u2026', value: 'copyto' }], cancelValue: null });
+  if (!v) return;
+  try {
+    if (v === 'copy' || v === 'copyto') {
+      let dest = '';
+      if (v === 'copyto') { dest = await pickFolder('Copy games to', ''); if (!dest) return; }
+      await api('/api/storage/migrate', { body: { from: o.path, dest } });
+      toast('Copying games\u2026 They appear in the library when done; the originals stay where they are.', I.folder, 6000);
+    } else {
+      await api('/api/storage/older', { body: { from: o.path, action: v } });
+      if (v === 'use') toast('Folder added to the library. Scanning\u2026', I.folder);
+    }
+  } catch (e) { alertDlg('Games in an older NEXUS folder', e.message); }
+  if (S.screen === 'settings') rebuildPanel();
+}
+// once per start: offer games found in an older NEXUS folder (nothing happens without a choice)
+async function offerOlderGames() {
+  try { const st = await api('/api/storage'); if (st.older?.length) await olderGamesDialog(st.older[0]); } catch { }
+}
+
 async function addLibraryDir() {
   let path = null;
   if (S.app.native) { try { path = (await api('/api/app/pick-folder', { body: {} })).path; } catch (e) { if (e.message === 'cancelled') return; } }
@@ -4837,6 +4882,7 @@ function connectEvents() {
       case 'gamecontent.changed':
         if (m.data.error) alertDlg('The update was not added', m.data.error); else toast('Update added', I.check);
         break;
+      case 'storage.migration': { const j = m.data || {}; if (j.state === 'done') toast(`Games copied: ${j.copied} new, ${j.skipped} already there. The originals were not changed.`, I.check, 6000); if (j.state === 'error') alertDlg('Copying games stopped', j.error + '\n\nThe originals were not changed; files already copied are kept.'); if (S.screen === 'settings') rebuildPanel(); break; }
       case 'update.available': if (!Launch.el && !S.playing?.running) updateDialog(m.data); else toast(`NEXUS ${m.data.latest} is available (Settings › Updates)`, I.info, 5000); break;
       case 'update.job': UpdateUI.job(m.data); break;
       case 'update.done': toast(`NEXUS was updated to ${m.data.version}`, I.check, 5000); break;
@@ -5569,6 +5615,7 @@ function markStartup(name, detail) {
   }
   if (Nav.cur?._game) updateSelLabel(Nav.cur._game);
   markStartup('home interactive', S.settings.startup?.enabled ? 'after the startup animation' : '');
+  setTimeout(() => { if (!S.playing?.running && !$('.dialog')) offerOlderGames(); }, 2500);
 })();
 
 // ------------------------------------------------------------------ screen recording (0.4.0)

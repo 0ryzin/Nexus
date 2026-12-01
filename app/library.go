@@ -166,6 +166,11 @@ func (l *Library) ScanDirs() []string {
 	s := l.app.Settings.Get()
 	dirs := []string{l.app.Paths.Games}
 	seen := map[string]bool{strings.ToLower(filepath.Clean(l.app.Paths.Games)): true}
+	// the install folder's Games (0.9.3 and earlier kept games there): still scanned
+	if ig := l.app.Paths.InstallGames; ig != "" && !seen[strings.ToLower(filepath.Clean(ig))] && dirExists(ig) {
+		seen[strings.ToLower(filepath.Clean(ig))] = true
+		dirs = append(dirs, ig)
+	}
 	for _, d := range s.Library.Dirs {
 		abs := l.app.Paths.Resolve(d)
 		k := strings.ToLower(filepath.Clean(abs))

@@ -380,6 +380,79 @@ func (s *Server) routes() {
 		}()
 		writeJSON(w, true)
 	})
+	// game storage (storage.go): the games folder, older install folders, copying games
+	m.HandleFunc("GET /api/storage", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{"games": a.Paths.Games, "installGames": a.Paths.InstallGames, "portable": a.Paths.IsPortable,
+			"older": a.OlderGameFolders(), "migration": MigrationStatus()})
+	})
+	m.HandleFunc("POST /api/storage/migrate", func(w http.ResponseWriter, r *http.Request) {
+		var b struct{ From, Dest string }
+		if err := readBody(r, &b); err != nil || b.From == "" {
+			writeErr(w, 400, errors.New("Choose a folder."))
+			return
+		}
+		if err := a.MigrateGames(b.From, b.Dest); err != nil {
+			writeErr(w, 409, err)
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+	m.HandleFunc("POST /api/storage/older", func(w http.ResponseWriter, r *http.Request) {
+		var b struct{ From, Action string } // use: keep them where they are; dismiss: leave alone
+		if err := readBody(r, &b); err != nil || b.From == "" || (b.Action != "use" && b.Action != "dismiss") {
+			writeErr(w, 400, errors.New("Choose a folder."))
+			return
+		}
+		_, err := a.Settings.Update(func(g *GlobalSettings) {
+			g.Library.MigrationDismissed = append(g.Library.MigrationDismissed, filepath.Clean(b.From))
+			if b.Action == "use" {
+				g.Library.Dirs = append(g.Library.Dirs, filepath.Clean(b.From))
+			}
+		})
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		if b.Action == "use" {
+			go a.Library.Scan()
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+	m.HandleFunc("POST /api/storage/games-folder", func(w http.ResponseWriter, r *http.Request) {
+		var b struct{ Path string }
+		if err := readBody(r, &b); err != nil || !filepath.IsAbs(b.Path) {
+			writeErr(w, 400, errors.New("Choose a folder."))
+			return
+		}
+		if a.Paths.IsPortable {
+			writeErr(w, 409, errors.New("Portable NEXUS keeps its games in its own Games folder."))
+			return
+		}
+		if err := os.MkdirAll(b.Path, 0o755); err != nil {
+			writeErr(w, 409, fmt.Errorf("That folder cannot be used: %v", err))
+			return
+		}
+		probe := filepath.Join(b.Path, ".nexus-write-test")
+		if err := os.WriteFile(probe, []byte("x"), 0o644); err != nil {
+			writeErr(w, 409, errors.New("NEXUS cannot write to that folder."))
+			return
+		}
+		os.Remove(probe)
+		old := a.Paths.Games
+		if _, err := a.Settings.Update(func(g *GlobalSettings) {
+			g.Library.Main = filepath.Clean(b.Path)
+			// the previous games folder keeps being scanned: nothing is moved
+			if f, _ := gameFilesIn(old); !samePath(old, b.Path) && len(f) > 0 {
+				g.Library.Dirs = append(g.Library.Dirs, old)
+			}
+		}); err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		a.Paths.Games = filepath.Clean(b.Path)
+		go a.Library.Scan()
+		writeJSON(w, map[string]any{"games": a.Paths.Games})
+	})
 	m.HandleFunc("POST /api/library/dirs", func(w http.ResponseWriter, r *http.Request) {
 		var b struct{ Action, Path string }
 		if err := readBody(r, &b); err != nil {

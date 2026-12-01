@@ -30,7 +30,9 @@ type Paths struct {
 	Root       string // install folder: NEXUS.exe, Engine, Games, Resources (replaceable on update)
 	Data       string // user data: profiles, saves, settings, artwork, logs (survives updates)
 	IsPortable bool
-	Games      string
+	Games      string // the games folder (durable, storage.go); portable: <install>/Games
+	// InstallGames: <install>/Games, still scanned (games put there by earlier versions)
+	InstallGames string
 	// Customisations: the user's own interface customisations (install folder, kept on update).
 	// Only the folder exists in 0.9.3; nothing reads it yet.
 	Customisations string
@@ -95,6 +97,10 @@ func NewPaths(root string) *Paths { return NewPathsSplit(root, root, true) }
 func NewPathsSplit(root, data string, portable bool) *Paths {
 	p := &Paths{Root: root, Data: data, IsPortable: portable}
 	p.Games = filepath.Join(root, "Games")
+	p.InstallGames = p.Games
+	if !portable {
+		p.Games = defaultGamesDir(p.Games)
+	}
 	p.Customisations = filepath.Join(root, "Customisations")
 	p.Resources = filepath.Join(root, "Resources")
 	p.Licences = filepath.Join(root, "Licences")
@@ -120,6 +126,7 @@ func NewPathsSplit(root, data string, portable bool) *Paths {
 
 func (p *Paths) Ensure() error {
 	// user data must be writable
+	_ = os.MkdirAll(p.Games, 0o755)
 	for _, d := range []string{p.Profiles, p.UserData, p.Settings, p.Artwork, p.Wallpapers, p.Logs,
 		filepath.Join(p.Media, "Screenshots"), filepath.Join(p.Media, "Recordings")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -127,7 +134,7 @@ func (p *Paths) Ensure() error {
 		}
 	}
 	// install-folder layout is best effort (it may be read-only, e.g. Program Files)
-	for _, d := range []string{p.Games, p.Customisations, p.Licences,
+	for _, d := range []string{p.InstallGames, p.Customisations, p.Licences,
 		filepath.Join(p.Resources, "Icons"), filepath.Join(p.Resources, "Sounds"),
 		filepath.Join(p.Resources, "Animations"), filepath.Join(p.Resources, "Themes"), filepath.Join(p.Resources, "ProfileIcons")} {
 		_ = os.MkdirAll(d, 0o755)
@@ -189,6 +196,7 @@ func NewAppWithPaths(p *Paths) (*App, error) {
 	if a.Settings, err = LoadSettings(p); err != nil {
 		a.Log.Printf("settings: %v (defaults used)", err)
 	}
+	a.applyGamesFolder()
 	if a.Profiles, err = LoadProfiles(p); err != nil {
 		a.Log.Printf("profiles: %v", err)
 	}

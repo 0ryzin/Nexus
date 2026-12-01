@@ -58,14 +58,21 @@ type GlobalSettings struct {
 	} `json:"sound"`
 
 	Library struct {
-		Dirs           []string `json:"dirs"` // extra directories (the Games folder is always scanned)
-		Recursive      bool     `json:"recursive"`
-		ScanOnStart    bool     `json:"scanOnStart"`
-		ShowFormats    []string `json:"formats"`
-		ReadKeysForIDs bool     `json:"readKeysForIds"` // decrypt NCA headers with prod.keys to identify titles
-		OnlineArtwork  bool     `json:"onlineArtwork"`  // download missing icons by Title ID
-		NlibURL        string   `json:"nlibUrl"`        // Nlib API base URL
-		ArtProviders   []string `json:"artProviders"`   // extra icon URL templates containing {tid}
+		Dirs []string `json:"dirs"` // extra directories (the Games folder is always scanned)
+		// Main: the games folder (0.9.8: outside the install folder, kept across updates);
+		// empty = the default (Windows %USERPROFILE%\Games\NEXUS, Linux ~/Games/NEXUS)
+		Main string `json:"main,omitempty"`
+		// Installs: the Games folders of NEXUS installs seen on this computer (storage.go)
+		Installs []string `json:"installs,omitempty"`
+		// MigrationDismissed: older Games folders the user chose to leave alone
+		MigrationDismissed []string `json:"migrationDismissed,omitempty"`
+		Recursive          bool     `json:"recursive"`
+		ScanOnStart        bool     `json:"scanOnStart"`
+		ShowFormats        []string `json:"formats"`
+		ReadKeysForIDs     bool     `json:"readKeysForIds"` // decrypt NCA headers with prod.keys to identify titles
+		OnlineArtwork      bool     `json:"onlineArtwork"`  // download missing icons by Title ID
+		NlibURL            string   `json:"nlibUrl"`        // Nlib API base URL
+		ArtProviders       []string `json:"artProviders"`   // extra icon URL templates containing {tid}
 	} `json:"library"`
 
 	Emulator EmulatorSettings `json:"emulator"` // game session behaviour (NEXUS engine)

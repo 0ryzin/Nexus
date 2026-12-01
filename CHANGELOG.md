@@ -14,6 +14,21 @@ NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is i
   decoded with the 0.8.1 engine's symbol table). Compaction now streams to the file and is
   skipped, not fatal, when memory is short (engine patch 0049). Not yet run on the PC.
 
+- **Update notices for private builds.** NEXUS reads `LATEST.json` (development branch) besides
+  GitHub releases: a newer private test build is announced ("ask the person who gave you NEXUS")
+  with no download link, never downloaded or installed, dismissible per version. 0.9.3 itself
+  only reads GitHub releases, so 0.9.3 learns of a newer version only from a published release.
+- **Build identity:** the NEXUS commit is in About, the start-up log line and RELEASE.json.
+- **Packages identified from their content record.** An update NSP was taken for a base game
+  (an update's program carries the base game's ID); the package's .cnmt now decides base game,
+  update or DLC. Switch 2 IDs (04…) recognised in file names. Only the newest added update
+  applies; older ones are switched off and kept; the same update under another name is refused.
+- **Games outside the NEXUS folder.** The games folder is now `%USERPROFILE%\Games\NEXUS`
+  (Linux and Steam Deck: `~/Games/NEXUS`), changeable in Settings › Game library; the NEXUS
+  folder's own Games is still scanned. Games left in an older NEXUS folder are offered once:
+  copy them (verified; originals kept; nothing overwritten), use them where they are, or leave
+  them.
+
 ## 0.9.3 — private test build
 
 - **Account page and Home account indicator no longer go blank.** They waited for the count of
