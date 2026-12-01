@@ -110,6 +110,12 @@ NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is i
 - **Artwork for games known from an update or DLC** is looked up by the base game's Title ID
   (an update's own ID has no game artwork in the databases).
 
+- **Shaders not loaded after a crash.** When a start ends while the engine builds a game's saved
+  pipelines, the engine leaves a marker and skips them at the next start (clearing the marker
+  once a start gets through). A game that keeps crashing there never used its cache and NEXUS
+  did not say why: Shader management and the game's information now show it, and Shader
+  management can let the next start load them again.
+
 ## 0.9.3 — private test build
 
 - **Account page and Home account indicator no longer go blank.** They waited for the count of

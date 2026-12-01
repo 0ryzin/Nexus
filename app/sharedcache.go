@@ -24,6 +24,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -290,6 +291,11 @@ type SharedCacheTitle struct {
 	Format   uint32 `json:"format"`   // log format
 	Usable   bool   `json:"usable"`   // this engine reads this format
 	Location string `json:"location"` // shared | private
+	// StoppedLoading (0.9.8): the engine's marker that the last start ended while it built this
+	// game's cached pipelines (a crash or the game being ended then). The next start builds none
+	// from the cache and, if it gets through, clears the marker; a game that keeps crashing there
+	// keeps it, so its cache is never used: Shader management shows it and can clear it.
+	StoppedLoading bool `json:"stoppedLoading,omitempty"`
 }
 
 // SharedCacheStatus is the Shaders section of Settings.
@@ -372,6 +378,7 @@ func (e *Emulator) SharedCacheStatus() SharedCacheStatus {
 		t.Precache = fileExists(filepath.Join(dir, d.Name(), "warm-compute.bin"))
 		t.DoneHere = fileExists(filepath.Join(e.UserShaderDir(), strings.ToLower(d.Name()), "warm-compute.done"))
 		t.Location = map[bool]string{true: "shared", false: "private"}[st.Shared]
+		t.StoppedLoading = len(e.bootMarkers(t.TitleID)) > 0
 		if g := e.app.Library.ByTitleID(t.TitleID); g != nil {
 			t.Title = g.Title
 		}
@@ -391,8 +398,47 @@ func (e *Emulator) GameShaderCache(titleID string) (SharedCacheTitle, bool) {
 		t.Precache = fileExists(filepath.Join(dir, strings.ToLower(titleID), "warm-compute.bin"))
 		t.DoneHere = fileExists(filepath.Join(e.UserShaderDir(), strings.ToLower(titleID), "warm-compute.done"))
 		t.Location = map[bool]string{true: "shared", false: "private"}[dir != e.UserShaderDir()]
+		t.StoppedLoading = len(e.bootMarkers(titleID)) > 0
 	}
 	return t, ok
+}
+
+// bootMarkers: the engine's "<cache>.booting" markers for a game (in its own folder or a GPU's
+// folder below it, in the user's folder and the shared one).
+func (e *Emulator) bootMarkers(titleID string) []string {
+	var out []string
+	name := v2LogName + ".booting"
+	for _, base := range []string{e.UserShaderDir(), e.ShaderDir()} {
+		dir := filepath.Join(base, strings.ToLower(titleID))
+		if fileExists(filepath.Join(dir, name)) {
+			out = append(out, filepath.Join(dir, name))
+		}
+		subs, _ := os.ReadDir(dir)
+		for _, s := range subs {
+			if s.IsDir() && fileExists(filepath.Join(dir, s.Name(), name)) {
+				out = append(out, filepath.Join(dir, s.Name(), name))
+			}
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// ClearBootMarkers lets the next start load a game's cached shaders again after the engine
+// stopped using them (StoppedLoading). Never while a game runs (the engine may hold them).
+func (e *Emulator) ClearBootMarkers(titleID string) (int, error) {
+	if e.State().Running {
+		return 0, errors.New("Close the game first.")
+	}
+	n := 0
+	for _, p := range e.bootMarkers(titleID) {
+		if err := os.Remove(p); err != nil {
+			return n, err
+		}
+		n++
+		e.app.Log.Printf("shaders: cleared the stopped-loading marker %s", p)
+	}
+	return n, nil
 }
 
 // sharedForEngine: the session's "shaderDir" ("" = the user's own folder).

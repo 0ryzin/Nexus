@@ -858,6 +858,19 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/shaders/cache", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, a.Emu.SharedCacheStatus())
 	})
+	m.HandleFunc("POST /api/games/{key}/shaders/clear-marker", func(w http.ResponseWriter, r *http.Request) {
+		g, ok := a.Library.Get(r.PathValue("key"))
+		if !ok {
+			writeErr(w, http.StatusNotFound, errors.New("game not found"))
+			return
+		}
+		n, err := a.Emu.ClearBootMarkers(g.TitleID)
+		if err != nil {
+			writeErr(w, 409, err)
+			return
+		}
+		writeJSON(w, map[string]any{"cleared": n})
+	})
 	m.HandleFunc("GET /api/games/{key}/shaders/cache", func(w http.ResponseWriter, r *http.Request) {
 		g, ok := a.Library.Get(r.PathValue("key"))
 		if !ok {

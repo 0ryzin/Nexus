@@ -2289,6 +2289,7 @@ function gameInfo(key) {
         sh.append(h('dt', {}, 'Shaders'), h('dd', {}, r.have && (c.graphics + c.compute) > 0
           ? `${(c.graphics + c.compute).toLocaleString()} ready from earlier play (${where})${c.precache ? (c.doneHere ? '; prepared for your graphics card' : '; prepared shaders available, your graphics card prepares them at its next start') : ''}`
           : 'None yet: they are built as the game is played and kept for next time'));
+        if (c.stoppedLoading) sh.append(h('dt', {}, ''), h('dd', {}, 'Not loaded at the last start, which ended while they were loading. Settings \u203a Shader management can let the next start load them.'));
       }).catch(() => { });
     }
     if (g.note) body.append(h('p', { class: 'note warn' }, g.note));
@@ -4399,7 +4400,14 @@ async function sharedCachePanel(box) {
     if (t.precache) bits.push(t.doneHere ? 'prepared for your graphics card' : 'prepared shaders available');
     if (t.damaged) bits.push('cannot be read: the engine rebuilds it as you play');
     else if (!t.usable) bits.push('another cache version: not used by this engine');
+    if (t.stoppedLoading) bits.push('not loaded at the last start (it ended while loading)');
     box.append(h('div', { class: 'row static' }, h('div', { class: 'rl' }, h('b', {}, t.title || t.titleId), h('small', {}, bits.join(' \u00b7 ')))));
+    if (t.stoppedLoading) {
+      const g = S.games?.find(x => (x.titleId || '').toUpperCase() === t.titleId);
+      if (g) box.append(rowButton(`Load ${t.title || t.titleId}\u2019s shaders again`, { sub: 'The last start of this game ended while the engine built its saved pipelines (a crash, or the game was ended then), so the engine skips them until a start gets through. Choose this if that keeps happening and you want it to try them again.', onClick: async () => {
+        try { const r = await api(`/api/games/${encodeURIComponent(g.key)}/shaders/clear-marker`, { body: {} }); toast(r.cleared ? 'The next start loads its shaders' : 'Nothing to clear', I.check); sharedCachePanel(box); } catch (e) { alertDlg('Shaders', e.message); }
+      } }));
+    }
   }
   box.append(h('p', { class: 'note' }, st.dir));
 }

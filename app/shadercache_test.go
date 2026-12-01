@@ -182,3 +182,26 @@ func TestShaderPackRejected(t *testing.T) {
 		t.Error("export of a game with no shader data")
 	}
 }
+
+// TestShaderBootMarker (0.9.8): the engine's marker that a start ended while it loaded the
+// cached pipelines is shown, and can be cleared when no game runs.
+func TestShaderBootMarker(t *testing.T) {
+	app, _ := newTestApp(t, "")
+	tid := "0100aaaa00010000"
+	dir := filepath.Join(app.Emu.UserShaderDir(), tid)
+	os.MkdirAll(filepath.Join(dir, "gpu-1234"), 0o755)
+	os.WriteFile(filepath.Join(dir, v2LogName), v2Header(1), 0o644)
+	os.WriteFile(filepath.Join(dir, "gpu-1234", v2LogName+".booting"), nil, 0o644)
+	if c, ok := app.Emu.GameShaderCache(tid); !ok || !c.StoppedLoading {
+		t.Fatalf("marker not seen: %+v", c)
+	}
+	if n, err := app.Emu.ClearBootMarkers(tid); err != nil || n != 1 {
+		t.Fatalf("%d %v", n, err)
+	}
+	if c, _ := app.Emu.GameShaderCache(tid); c.StoppedLoading {
+		t.Fatal("marker still there")
+	}
+	if fileExists(filepath.Join(dir, v2LogName)) == false {
+		t.Fatal("the cache itself was touched")
+	}
+}
