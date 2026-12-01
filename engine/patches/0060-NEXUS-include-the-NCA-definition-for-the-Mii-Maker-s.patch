@@ -1,0 +1,25 @@
+From 0ab380819248edf110d70c6141cef84ba6e81e35 Mon Sep 17 00:00:00 2001
+From: NEXUS <nexus@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 15:47:57 +0000
+Subject: [PATCH] NEXUS: include the NCA definition for the Mii Maker start
+ (patch 0054 built only where another header brought it in)
+
+---
+ src/nexus_engine/nexus_engine.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/nexus_engine/nexus_engine.cpp b/src/nexus_engine/nexus_engine.cpp
+index 143bc2b46..dc95a79ed 100644
+--- a/src/nexus_engine/nexus_engine.cpp
++++ b/src/nexus_engine/nexus_engine.cpp
+@@ -39,6 +39,7 @@
+ #include "core/core.h"
+ #include "core/core_timing.h"
+ #include "core/cpu_manager.h"
++#include "core/file_sys/content_archive.h"
+ #include "core/file_sys/registered_cache.h"
+ #include "core/file_sys/savedata_factory.h"
+ #include "core/frontend/framebuffer_layout.h"
+-- 
+2.43.0
+
