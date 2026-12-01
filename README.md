@@ -59,15 +59,11 @@ Real-game launching has not yet been validated by the project; see *Development 
 
 ## Emulation engine
 
-The NEXUS emulation project draws on the work and codebases of **Lichii, Eden, yuzu and Ryujinx**, including related forks and components such as Ryubing. These projects have contributed to the wider foundation and development of NEXUS's emulation capabilities. Their original names, licences and notices remain acknowledged; see [Third-party notices and acknowledgements](THIRD_PARTY_NOTICES.md).
+NEXUS integrates its emulation engine directly into the application. Selecting a game launches it through NEXUS rather than opening a separate emulator application.
 
-NEXUS is designed to load its emulation engine directly. It is not intended to launch a separate Lichii, Ryujinx or other emulator application when a game is selected.
+The engine is packaged with NEXUS and maintained as part of the project. NEXUS's engine architecture, development status and known limitations are documented in [Engine architecture and status](docs/ENGINE_STATUS.md).
 
-The engine ships inside the release ZIP (`NEXUS\Engine`) and is built from upstream Lichii (currently build-160) plus the NEXUS patches in [`engine/patches`](engine/patches).
-
-Switch 2 support is experimental upstream work and has **not** been verified by NEXUS. No Switch 2 compatibility claim is made.
-
-More detail: [Engine architecture and status](docs/ENGINE_STATUS.md).
+Switch 2 support is experimental and has **not** been verified by NEXUS. No Switch 2 compatibility claim is made.
 
 ## Requirements
 
@@ -105,12 +101,12 @@ An empty portable.txt beside NEXUS.exe enables portable mode, keeping applicatio
 
 Releases are numbered from **0.0.0** (preview). The first intended stable release is **1.0.0**. Each release on the [Releases](https://github.com/0ryzin/Nexus/releases) page has its notes; the history is in [CHANGELOG.md](CHANGELOG.md).
 
-NEXUS application versions and NEXUS Engine build versions are tracked separately. See [VERSIONING.md](VERSIONING.md).
+NEXUS versioning and development milestones are documented in [VERSIONING.md](VERSIONING.md).
 
 ## Repository contents and source availability
 
 - `app/` — the NEXUS application (Go + WebView2) and its release tooling.
-- `engine/patches/` — the NEXUS engine as patches on upstream Lichii; `app/engine.lock` names the upstream base.
+- `engine/patches/` — engine integration and NEXUS-specific engine changes.
 - `capture/` — the NEXUS screen-recording module (`nexus_capture.dll`, Windows APIs only).
 - `docs/` — [architecture](docs/ARCHITECTURE.md), [source audit](docs/SOURCE_AUDIT.md), [performance](docs/PERFORMANCE.md), [publisher identity and signing](docs/SIGNING.md), [engine status](docs/ENGINE_STATUS.md), release notes.
 - `.github/workflows/nexus-build.yml` — the Windows build: engine, tests, NEXUS.exe, the ZIP, and the release (when `docs/releases/v<version>.md` exists), with a check that the published download works.
@@ -121,7 +117,7 @@ Every release ZIP contains the corresponding source (`Source\`) and the licence 
 
 The NEXUS project and its GPL-licensed components are distributed under **GNU GPL version 3 or, at your option, any later version**, subject to the separate licences that apply to third-party components and assets. The full licence is in [LICENSE](LICENSE).
 
-NEXUS draws on Lichii, Eden, yuzu and Ryujinx, including related forks and components such as Ryubing. Other bundled libraries, fonts and engine dependencies have their own licences and attribution requirements. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for licensing information, notices and acknowledgements.
+Third-party libraries, fonts, engine components and assets have their own licences and attribution requirements. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for licensing information, notices and acknowledgements.
 
 The profile icon pack (`Resources\ProfileIcons`) is Nintendo-derived artwork. It is not licensed by this repository; see its NOTICE file.
 
