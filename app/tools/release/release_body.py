@@ -215,8 +215,8 @@ def main():
         out.append(f"- SHA-256 ({f['name']}): `{f['sha']}` ([checksum file]({base}/download/v{a.version}/{f['name']}.sha256))")
     if linux:
         out.append("")
-        out.append("The Steam Deck uses the same **Linux AMD64** download as any other AMD64 Linux PC; there is no separate Steam Deck build. "
-                   "Not sure which Linux file? Run `uname -m`: `x86_64` → AMD64, `aarch64` → ARM64.")
+        out.append("The Steam Deck uses the same **Linux AMD64** download as any other AMD64 Linux PC; there is no separate Steam Deck build."
+                   + (" Not sure which Linux file? Run `uname -m`: `x86_64` → AMD64, `aarch64` → ARM64." if arm else ""))
     out.append("")
     out.append("### Install")
     out.append("")
