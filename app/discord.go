@@ -1,6 +1,6 @@
 package main
 
-// Discord Rich Presence (0.9.3). While a game runs in NEXUS, Discord shows "Playing NEXUS" with
+// Discord Rich Presence (0.9.3; reworked 0.9.8). While a game runs in NEXUS, Discord shows "Playing NEXUS" with
 // the game's real title and the time played; optionally "In NEXUS" while no game runs. Off by
 // default; one switch turns it off entirely (the presence is cleared at once).
 //
@@ -179,8 +179,10 @@ func (d *Discord) Update() {
 		d.clearLocked()
 		return
 	}
-	if time.Since(d.last) < 15*time.Second && d.shown != nil {
-		return // Discord's rate limit; the next tick sends it
+	// Discord's rate limit (about 5 updates per 20 s): a changed state waits for the next tick,
+	// but another game (a new title line) is shown at once so switching games never lags.
+	if time.Since(d.last) < 15*time.Second && d.shown != nil && d.shown.Details == w.Details {
+		return
 	}
 	if err := d.sendLocked(w); err != nil {
 		d.closeLocked()

@@ -144,3 +144,51 @@ func TestDiscordIdleAndCrash(t *testing.T) {
 		t.Fatalf("idle hidden: %+v", w)
 	}
 }
+
+// Switching games shows the new title at once (no 15 s wait), and stopping NEXUS clears the
+// presence (the exit path: Stop, then Run clears and closes).
+func TestDiscordSwitchAndExit(t *testing.T) {
+	dir, _ := os.MkdirTemp("/tmp", "dipc")
+	defer os.RemoveAll(dir)
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	ln, err := net.Listen("unix", filepath.Join(dir, "discord-ipc-0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	f := &fakeDiscordIPC{}
+	go f.serve(t, ln)
+	a, _ := newTestApp(t, "")
+	d := NewDiscord(a)
+	set := func(title, phase string, susp bool) {
+		a.Emu.mu.Lock()
+		a.Emu.state = RunState{Running: title != "", Phase: phase, Title: title, Started: 1700000000, Suspended: susp}
+		a.Emu.mu.Unlock()
+	}
+	last := func() map[string]any { f.mu.Lock(); defer f.mu.Unlock(); return f.acts[len(f.acts)-1] }
+	n := func() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.acts) }
+	set("Game One", "playing", false)
+	d.Update()
+	time.Sleep(50 * time.Millisecond)
+	set("Game Two", "playing", false) // switched within 15 s
+	d.Update()
+	time.Sleep(50 * time.Millisecond)
+	if l := last(); l == nil || l["details"] != "Game Two" {
+		t.Fatalf("switching games: %v", l)
+	}
+	set("Game Two", "playing", true) // paused by Home
+	d.last = time.Time{}
+	d.Update()
+	time.Sleep(50 * time.Millisecond)
+	if l := last(); l == nil || !strings.Contains(l["state"].(string), "Paused") {
+		t.Fatalf("paused: %v", l)
+	}
+	before := n()
+	go d.Run()
+	time.Sleep(100 * time.Millisecond)
+	d.Stop() // NEXUS exits
+	time.Sleep(300 * time.Millisecond)
+	if n() <= before || last() != nil {
+		t.Fatalf("not cleared on exit: %d acts, last %v", n(), last())
+	}
+}

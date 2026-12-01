@@ -20,3 +20,10 @@ read 24 Nov 2026.
 
 Implementation: `app/discord.go`, `discord_windows.go`, `discord_unix.go`; test
 `TestDiscordPresence` (a stand-in Discord on a socket). Not tested with the real Discord app.
+
+## 0.9.8 finish
+
+Rich Presence only (local IPC to the desktop app); nothing else of Discord is used. A change of
+game is sent at once; other changes at most every 15 s; clearing is immediate, also on exit
+(`Discord.Stop` then `clear`). Tests: `TestDiscordPresence`, `TestDiscordIdleAndCrash`,
+`TestDiscordSwitchAndExit` against a stand-in Discord. Not tried with the real Discord app.

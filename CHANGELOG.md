@@ -131,6 +131,15 @@ NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is i
   (`docs/research/MACOS_ARM64.md`). The tar.gz now has the icon and `add-to-menu.sh`, which adds
   NEXUS to your own applications menu (one file in `~/.local/share/applications`).
 
+- **Discord Rich Presence, finished.** NEXUS talks only to the Discord desktop app on the same
+  computer (Rich Presence over its local connection): no bot, no server messages, no account or
+  token. It shows "In NEXUS" on Home, the game's title while it runs (with its cover when NEXUS
+  knows a public one), "Paused (NEXUS Home)", a short notice if a game stopped unexpectedly,
+  switches to a new game at once, and clears when the game ends, when you turn it off and when
+  NEXUS exits. Settings › General › Discord keeps the switch, the idle and cover options and the
+  application ID (a public number; NEXUS has its own built in). Tested against a stand-in
+  Discord; not with the real Discord app.
+
 - **Download selector on release pages.** A release page opens with *Choose your download*:
   Windows AMD64 (ZIP) and Linux AMD64 (AppImage, recommended and for the Steam Deck, or tar.gz),
   each with its own download button, the version and the commit every package was built from.
