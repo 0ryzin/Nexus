@@ -11,11 +11,17 @@ Usage: release_body.py --version 0.4.0 --repo owner/Name --zip out/NEXUS-0.4.0-W
                        --notes docs/releases/v0.4.0.md --out out/release-body.md
                        [--linux-dir out/linux]
 
-With --linux-dir the page also offers Linux (AMD64 and ARM64, each as an AppImage and a tar.gz).
-All four Linux files and their .sha256 files must be in that folder, or no page is made: a
-platform is listed only with every one of its downloads present and checked.
+With --linux-dir the page also offers Linux AMD64 (an AppImage and a tar.gz; the Steam Deck uses
+these). Both files and their .sha256 files must be in that folder, or no page is made. ARM64 is
+offered only when both of its files are there too (0.9.8 ships AMD64 only); a half ARM64 set
+stops the page. Every package must come from the same NEXUS commit (RELEASE.json inside the ZIP
+and the tar.gz files), or no page is made.
+
+The page opens with a download selector: one section per platform, each package with its own
+download button, so nobody has to search the asset list. --manifest also writes downloads.json
+(the same mapping, for tools and the NEXUS updater). There are no PGO variants.
 """
-import argparse, glob, hashlib, os, re, sys
+import argparse, glob, hashlib, io, json, os, re, sys, tarfile, zipfile
 
 REQUIRED_SECTIONS = ["New Features", "Improvements", "Bug Fixes", "Known Issues", "Future Development"]
 # other platforms are not advertised in any form (not even as planned) until they are released
@@ -24,12 +30,13 @@ FORBIDDEN = re.compile(r"\b(linux|macos|mac os|steam deck|android|ios|iphone|ipa
 
 FORBIDDEN_WITH_LINUX = re.compile(r"\b(macos|mac os|android|ios|iphone|ipad)\b", re.I)
 
-LINUX = [  # (file name pattern, architecture, package, who it is for)
-    ("NEXUS-{v}-Linux-amd64.AppImage", "AMD64 (x86_64)", "AppImage", " (PCs, Steam Deck)"),
-    ("NEXUS-{v}-Linux-amd64.tar.gz", "AMD64 (x86_64)", "tar.gz", " (PCs, Steam Deck)"),
-    ("NEXUS-{v}-Linux-arm64.AppImage", "ARM64 (aarch64)", "AppImage", ""),
-    ("NEXUS-{v}-Linux-arm64.tar.gz", "ARM64 (aarch64)", "tar.gz", ""),
+LINUX = [  # (file name pattern, architecture, package, who it is for, arch id)
+    ("NEXUS-{v}-Linux-amd64.AppImage", "AMD64 (x86_64)", "AppImage", " (PCs, Steam Deck)", "amd64"),
+    ("NEXUS-{v}-Linux-amd64.tar.gz", "AMD64 (x86_64)", "tar.gz", " (PCs, Steam Deck)", "amd64"),
+    ("NEXUS-{v}-Linux-arm64.AppImage", "ARM64 (aarch64)", "AppImage", "", "arm64"),
+    ("NEXUS-{v}-Linux-arm64.tar.gz", "ARM64 (aarch64)", "tar.gz", "", "arm64"),
 ]
+REQUIRED_ARCH = "amd64"
 
 
 def sha256(path):
@@ -42,19 +49,62 @@ def sha256(path):
 
 def linux_files(d, version):
     out = []
-    for pat, arch, kind, who in LINUX:
+    for pat, arch, kind, who, aid in LINUX:
         name = pat.format(v=version)
         p = os.path.join(d, name)
         if not os.path.isfile(p):
-            sys.exit(f"{p} does not exist: Linux is offered only with all four downloads")
+            if aid == REQUIRED_ARCH:
+                sys.exit(f"{p} does not exist: Linux AMD64 is offered only with both downloads")
+            sibling = [x for x in LINUX if x[4] == aid and x[0] != pat][0][0].format(v=version)
+            if os.path.isfile(os.path.join(d, sibling)):
+                sys.exit(f"{p} does not exist but {sibling} does: an architecture is offered only with both packages")
+            continue
         if kind == "AppImage" and not os.access(p, os.X_OK):
             sys.exit(f"{p} is not executable")
         sha = sha256(p)
         sf = p + ".sha256"
         if not os.path.isfile(sf) or not open(sf).read().startswith(sha):
             sys.exit(f"{sf} is missing or does not match")
-        out.append({"name": name, "arch": arch, "kind": kind, "who": who, "sha": sha, "mb": os.path.getsize(p) / (1 << 20)})
+        out.append({"name": name, "arch": arch, "aid": aid, "kind": kind, "who": who, "sha": sha, "path": p,
+                    "bytes": os.path.getsize(p), "mb": os.path.getsize(p) / (1 << 20)})
     return out
+
+
+def release_json(path):
+    """RELEASE.json from a ZIP or tar.gz package (None for an AppImage: built by the same job as
+    its tar.gz)."""
+    if path.endswith(".zip"):
+        with zipfile.ZipFile(path) as z:
+            n = [x for x in z.namelist() if x.endswith("RELEASE.json") and x.count("/") <= 1]
+            return json.loads(z.read(n[0])) if n else {}
+    if path.endswith(".tar.gz"):
+        with tarfile.open(path, "r:gz") as t:
+            for m in t:
+                if m.name.endswith("RELEASE.json") and m.name.count("/") <= 1:
+                    return json.load(t.extractfile(m))
+        return {}
+    return None
+
+
+def same_commit(paths):
+    """The one NEXUS commit every package was built from; stops when they differ."""
+    commits = {}
+    for p in paths:
+        r = release_json(p)
+        if r is None:
+            continue
+        c = r.get("commit") or ""
+        if not c:
+            sys.exit(f"{os.path.basename(p)} has no NEXUS commit in RELEASE.json")
+        commits[os.path.basename(p)] = c
+    if len(set(commits.values())) != 1:
+        sys.exit("the packages come from different commits: " + ", ".join(f"{k}={v[:10]}" for k, v in commits.items()))
+    return next(iter(commits.values()))
+
+
+def button(label, url):
+    # GitHub release pages keep <a> and <kbd>: a link in a key cap reads as a button
+    return f'<a href="{url}"><kbd>⬇ {label}</kbd></a>'
 
 
 def vkey(v):
@@ -69,6 +119,7 @@ def main():
     ap.add_argument("--notes", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--linux-dir")
+    ap.add_argument("--manifest", help="also write downloads.json here")
     a = ap.parse_args()
     linux = linux_files(a.linux_dir, a.version) if a.linux_dir else []
 
@@ -101,13 +152,57 @@ def main():
     if re.search(r"\b(macos|mac os)\b" if linux else r"\b(linux|macos|mac os|steam deck)\b", future, re.I):
         sys.exit("Future Development must not name an unreleased platform")
 
+    commit = same_commit([a.zip] + [f["path"] for f in linux])
     base = f"https://github.com/{a.repo}/releases"
     url = f"{base}/download/v{a.version}/{name}"
+    dl = lambda n: f"{base}/download/v{a.version}/{n}"
     pre = "-" in a.version
     out = []
     out.append(f"# NEXUS {a.version}{' (pre-release)' if pre else ''}")
     out.append("")
-    out.append("## Download")
+    # the selector: choose the platform, then the package
+    out.append("## Choose your download")
+    out.append("")
+    out.append(f"Version **{a.version}** · built from commit `{commit[:10]}`{' (Windows and Linux from the same commit)' if linux else ''}.")
+    out.append("")
+    out.append("<details open><summary><b>Windows 10 / 11</b> (AMD64)</summary>")
+    out.append("")
+    out.append(button(f"Windows AMD64 · Portable ZIP · {size_mb:.0f} MB", url))
+    out.append("")
+    out.append("Extract the ZIP and run <code>NEXUS.exe</code>.")
+    out.append("</details>")
+    amd = [f for f in linux if f["aid"] == "amd64"]
+    if amd:
+        out.append("")
+        out.append("<details open><summary><b>Linux</b> (AMD64) and <b>Steam Deck</b></summary>")
+        out.append("")
+        for f in amd:
+            rec = " (recommended)" if f["kind"] == "AppImage" else ""
+            kind, mb = f["kind"], f["mb"]
+            out.append(button(f"Linux AMD64 · {kind}{rec} · {mb:.0f} MB", dl(f["name"])))
+            out.append("")
+        out.append("AppImage: everything inside, make it executable and run it (Steam Deck: this one). "
+                   "tar.gz: extract and run <code>NEXUS/nexus</code>; it uses your system's WebKitGTK 4.1.")
+        out.append("</details>")
+    arm = [f for f in linux if f["aid"] == "arm64"]
+    if arm:
+        out.append("")
+        out.append("<details><summary><b>Linux</b> (ARM64)</summary>")
+        out.append("")
+        for f in arm:
+            kind, mb = f["kind"], f["mb"]
+            out.append(button(f"Linux ARM64 · {kind} · {mb:.0f} MB", dl(f["name"])))
+            out.append("")
+        out.append("</details>")
+    out.append("")
+    if a.manifest:
+        files = [{"platform": "windows", "arch": "amd64", "package": "zip", "name": name, "url": url,
+                  "sha256": sha, "bytes": os.path.getsize(a.zip)}]
+        files += [{"platform": "linux", "arch": f["aid"], "package": f["kind"].lower(), "name": f["name"], "url": dl(f["name"]),
+                   "sha256": f["sha"], "bytes": f["bytes"], "steamDeck": f["aid"] == "amd64" and f["kind"] == "AppImage"} for f in linux]
+        with open(a.manifest, "w", encoding="utf-8") as mf:
+            json.dump({"version": a.version, "commit": commit, "files": files}, mf, indent=1)
+    out.append("## All downloads")
     out.append("")
     out.append("| Platform | Status | Architecture | Package | Download |")
     out.append("|---|---|---|---|---|")

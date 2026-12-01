@@ -19,6 +19,10 @@ on:
       confirm:
         description: "Type: publish v<version>  (e.g. publish v0.7.0)"
         required: true
+      linux_arches:
+        description: "Linux architectures to offer (0.9.8: amd64 only; 'amd64 arm64' for both)"
+        default: "amd64"
+        required: false
 
 permissions:
   contents: write
@@ -29,6 +33,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}
+      ARCHES: ${{ inputs.linux_arches || 'amd64' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -37,6 +42,7 @@ jobs:
         run: |
           set -euo pipefail
           v=$(cat app/VERSION); tag="v$v"
+          [[ "$ARCHES" =~ ^(amd64|amd64\ arm64)$ ]] || { echo "::error::linux_arches must be 'amd64' or 'amd64 arm64'"; exit 1; }
           [[ "${{ inputs.confirm }}" == "publish $tag" ]] || { echo "::error::confirm must be 'publish $tag'"; exit 1; }
           test -f "docs/releases/$tag.md" || { echo "::error::docs/releases/$tag.md is missing"; exit 1; }
           if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then echo "::error::$tag already exists"; exit 1; fi
@@ -55,13 +61,13 @@ jobs:
           # bundle names since 0.8.0 development; runs from before keep the old names
           gh run download "${{ inputs.windows_run }}" -R "$GITHUB_REPOSITORY" -n zz-release-bundle-windows-x64-not-a-download -D dl/win \
             || gh run download "${{ inputs.windows_run }}" -R "$GITHUB_REPOSITORY" -n "NEXUS-$v-Windows-x64" -D dl/win
-          for a in amd64 arm64; do
+          for a in $ARCHES; do
             gh run download "${{ inputs.linux_run }}" -R "$GITHUB_REPOSITORY" -n "zz-release-bundle-linux-$a-not-a-download" -D "dl/$a" \
               || gh run download "${{ inputs.linux_run }}" -R "$GITHUB_REPOSITORY" -n "NEXUS-linux-$a" -D "dl/$a"
           done
           mkdir -p out/linux
           cp "dl/win/NEXUS-$v-Windows-x64.zip" "dl/win/NEXUS-$v-Windows-x64.zip.sha256" out/
-          for a in amd64 arm64; do
+          for a in $ARCHES; do
             for f in "NEXUS-$v-Linux-$a.AppImage" "NEXUS-$v-Linux-$a.tar.gz"; do
               src=$(find "dl/$a" -name "$f" | head -1); test -n "$src" || { echo "::error::$f missing"; exit 1; }
               cp "$src" "$src.sha256" out/linux/
@@ -75,7 +81,7 @@ jobs:
         run: |
           python app/tools/release/release_body.py --version "${{ steps.v.outputs.version }}" --repo "$GITHUB_REPOSITORY" \
             --zip "out/NEXUS-${{ steps.v.outputs.version }}-Windows-x64.zip" --linux-dir out/linux \
-            --notes "docs/releases/${{ steps.v.outputs.tag }}.md" --out out/release-body.md
+            --notes "docs/releases/${{ steps.v.outputs.tag }}.md" --out out/release-body.md --manifest out/downloads.json
 
       - name: Publish
         run: |
@@ -84,7 +90,7 @@ jobs:
           pre=(); grep -q '<!-- nexus:prerelease -->' "docs/releases/$tag.md" && pre=(--prerelease)
           [[ "$v" == *-* ]] && pre=(--prerelease)
           gh release create "$tag" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "NEXUS $v — Windows and Linux" \
-            --notes-file out/release-body.md "${pre[@]}" out/*.zip out/*.sha256 out/linux/*
+            --notes-file out/release-body.md "${pre[@]}" out/*.zip out/*.sha256 out/downloads.json out/linux/*
 
       - name: Check the published downloads
         run: |
@@ -92,15 +98,16 @@ jobs:
           tag=${{ steps.v.outputs.tag }}; ok=true
           mkdir -p verify && cd verify
           gh release download "$tag" -R "$GITHUB_REPOSITORY" || ok=false
-          for f in ../out/*.zip ../out/*.sha256 ../out/linux/*; do
+          for f in ../out/*.zip ../out/*.sha256 ../out/downloads.json ../out/linux/*; do
             n=$(basename "$f")
             cmp -s "$f" "$n" || { echo "::error::$n differs or is missing"; ok=false; }
           done
           [[ -x ../out/linux/NEXUS-*-Linux-amd64.AppImage ]] || ok=false
+          want=$(ls ../out/*.zip ../out/*.sha256 ../out/downloads.json ../out/linux/* | wc -l)
           n=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" -q '.assets | length')
-          [[ "$n" == "10" ]] || { echo "::error::expected 10 assets, found $n"; ok=false; }
+          [[ "$n" == "$want" ]] || { echo "::error::expected $want assets, found $n"; ok=false; }
           if ! $ok; then
             gh release edit "$tag" -R "$GITHUB_REPOSITORY" --draft=true
             echo "::error::a published download did not check out; $tag was set back to draft"; exit 1
           fi
-          echo "$tag: all 10 files are downloadable and match the tested builds"
+          echo "$tag: all $want files are downloadable and match the tested builds"

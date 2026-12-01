@@ -126,6 +126,13 @@ NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is i
   that use it and what it unlocks or saves there (from the open amiibo database, kept for offline
   use), with the games in your library first.
 
+- **Download selector on release pages.** A release page opens with *Choose your download*:
+  Windows AMD64 (ZIP) and Linux AMD64 (AppImage, recommended and for the Steam Deck, or tar.gz),
+  each with its own download button, the version and the commit every package was built from.
+  `downloads.json` lists every file with its SHA-256. No PGO variants. A page is refused when a
+  package is missing or the packages come from different commits. Checked with stand-in
+  packages; no release was published.
+
 - **Engine fixes from Lichii and Fritchii (engine patches 0056-0059).** A game saving to a full
   disk is told the save failed, instead of being told it succeeded while the file stayed empty
   (which could lose the previous save); only real user-ID folders count as leftover profiles, so
