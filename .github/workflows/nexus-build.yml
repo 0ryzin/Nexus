@@ -288,7 +288,7 @@ jobs:
         shell: bash
         # Windows version resource (CompanyName "Nexus Development", version) from app/VERSION;
         # application metadata only, not a signature (docs/SIGNING.md)
-        run: python tools/release/make_rsrc.py --version "$NEXUS_VERSION" && go build -ldflags "-H windowsgui -s -w -X main.AppVersion=$NEXUS_VERSION" -o NEXUS.exe .
+        run: python tools/release/make_rsrc.py --version "$NEXUS_VERSION" && go build -ldflags "-H windowsgui -s -w -X main.AppVersion=$NEXUS_VERSION -X main.AppCommit=${GITHUB_SHA::12}" -o NEXUS.exe .
 
       - name: Make the NEXUS ZIP (NEXUS + engine)
         working-directory: app

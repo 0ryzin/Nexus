@@ -2,37 +2,65 @@
 
 NEXUS uses Semantic Versioning for the application: MAJOR.MINOR.PATCH.
 
-The first intended stable application release is **1.0.0**. The current supplied source defaults to 1.0.0-dev, which identifies a development build and is not itself a stable release.
+**1.0.0 has not been released.** It is the future stable milestone. Every NEXUS so far is a 0.x
+preview or test build.
+
+## Version history
+
+| Version | Status |
+| --- | --- |
+| 0.0.0 – 0.4.0 | Public previews (Windows x64) |
+| 0.5.0 | Not released (included in 0.6.0) |
+| 0.6.0 | Test build (pre-release) |
+| 0.7.0, 0.8.0 | Development only, not released |
+| 0.8.1, 0.9.2 | Private test builds |
+| 0.9.0, 0.9.1 | Not used |
+| **0.9.3** | **Current private test build** (Windows x64, Linux x64; Steam Deck uses the Linux build) |
+| **0.9.8** | **In development** — next private test build |
+| 1.0.0 | Future stable milestone — not released |
+
+The authoritative history is [CHANGELOG.md](CHANGELOG.md). Private test builds are built by CI
+from one commit for every platform and are not published as GitHub releases.
+
+## Where the version lives
+
+- `app/VERSION` — the one application version; build scripts, the window, About, logs
+  ("NEXUS <version> starting"), package file names (`NEXUS-<version>-Windows-x64.zip`,
+  `NEXUS-<version>-Linux-amd64.AppImage`, `.tar.gz`) and `RELEASE.json` (version and commit)
+  all read it.
+- `app/LATEST.json` — what the update checker reads (see *Update notices*).
+- The engine has its own version (`engine.json`); an engine rebuild does not change the
+  application version and the other way round.
+
+## Update notices
+
+NEXUS compares its own version with the newest version it can find and says when a newer one
+exists. It reads, in order: the newest GitHub release, then `LATEST.json` on the repository's
+`android-dev` branch. `LATEST.json` names the newest version, whether it is public or a private
+test build, and a short note. A private build is announced without a download link ("ask the
+person who gave you NEXUS"); nothing is downloaded or installed for a private build, and no
+update is forced. The notice can be dismissed per version.
 
 ## Version increments
 
 - **Patch** (1.0.1): backwards-compatible fixes, small corrections and security updates.
 - **Minor** (1.1.0): backwards-compatible features or substantial improvements.
-- **Major** (2.0.0): changes that significantly alter behaviour, compatibility, architecture or user-facing workflows.
+- **Major** (2.0.0): changes that significantly alter behaviour, compatibility, architecture or
+  user-facing workflows.
 
-Pre-release identifiers may be used while developing a release, for example 1.0.0-dev, 1.0.0-beta.1 or 1.0.0-rc.1.
-
-## Application and engine versions are separate
-
-- **NEXUS application version:** identifies the NEXUS application, interface and user-facing release across supported platforms.
-- **NEXUS Engine version:** identifies a compatible engine build and its source commit.
-
-An engine rebuild does not automatically require a NEXUS application version change. Conversely, an application update does not imply that the engine changed.
+Before 1.0.0, minor and patch numbers are used freely for preview and test builds (0.9.3 then
+0.9.8). Pre-release identifiers may be used for release candidates (1.0.0-rc.1).
 
 ## Git tags and release names
 
-Use v<version> for application releases, for example v1.0.0 and v1.0.1.
+Use `v<version>` for application releases (v1.0.0), and `engine-v<version>` for engine builds.
+Private test builds get no tag. The archive file name, in-app version, release title and tag
+agree.
 
-Use the separate engine-v<version> tag namespace for engine builds, for example engine-v0.1.0.
+## Before 1.0.0
 
-The release archive filename, in-app application version, GitHub release title and application Git tag should agree. Do not use an old development folder name as the canonical version.
-
-## Before the first stable release
-
-Before publishing v1.0.0:
-
-1. Set the application build version to 1.0.0 rather than 1.0.0-dev.
-2. Remove stale 2.0.0 labels from documentation and build scripts where they refer to the NEXUS application version.
-3. Keep upstream engine version numbers and commit identifiers unchanged.
-4. Complete the engine build and real-game validation checklist for each platform being advertised.
-5. Publish the complete corresponding source and third-party licence notices alongside any binary distribution.
+1. Real-game validation on each advertised platform (Windows x64, Linux x64, Steam Deck).
+2. Replace or remove the Nintendo-derived artwork (Joy-Con app icon and Steam artwork, the
+   bundled profile-icon pack marked "PERSONAL BUILD - DO NOT REDISTRIBUTE").
+3. Publish the complete corresponding source and third-party licence notices with any binary.
+4. Set `app/VERSION` to 1.0.0 and publish only with the owner's approval.

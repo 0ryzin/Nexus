@@ -57,6 +57,10 @@ type UpdateInfo struct {
 	// Manual: NEXUS cannot install this version itself (Linux: a new AppImage or tar.gz is
 	// downloaded from the release page); the interface opens the page instead
 	Manual    bool   `json:"manual,omitempty"`
+	// Private: the newer version is a private test build named in LATEST.json; it has no
+	// public download and is never downloaded or installed by NEXUS (0.9.8)
+	Private bool   `json:"private,omitempty"`
+	Message string `json:"message,omitempty"`
 	Error     string `json:"error,omitempty"`
 	Checked   int64  `json:"checked"`
 	assetURL  string
@@ -137,15 +141,62 @@ func (u *Updater) request(url, accept string) (*http.Response, error) {
 	return u.client.Do(req)
 }
 
-// Check asks the release page for the latest version.
+// latestManifestURL: LATEST.json on the development branch names the newest NEXUS, public or
+// a private test build (VERSIONING.md, "Update notices").
+var latestManifestURL = "https://raw.githubusercontent.com/%s/android-dev/app/LATEST.json"
+
+type latestManifest struct {
+	Version string `json:"version"`
+	Private bool   `json:"private"`
+	Notes   string `json:"notes"`
+	Date    string `json:"date"`
+}
+
+func (u *Updater) manifest() (latestManifest, bool) {
+	var m latestManifest
+	req, err := http.NewRequest("GET", fmt.Sprintf(latestManifestURL, u.repo()), nil)
+	if err != nil {
+		return m, false
+	}
+	req.Header.Set("User-Agent", "NEXUS/"+AppVersion)
+	resp, err := u.client.Do(req)
+	if err != nil {
+		return m, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&m) != nil || m.Version == "" {
+		return m, false
+	}
+	return m, true
+}
+
+// Check asks the release page and LATEST.json for the latest version.
 func (u *Updater) Check() UpdateInfo {
+	info := u.checkRelease()
+	// a newer version named in LATEST.json (a private test build, or a release the release page
+	// does not show yet): announced only, never downloaded
+	if m, ok := u.manifest(); ok && CompareVersions(m.Version, AppVersion) > 0 && (info.Latest == "" || CompareVersions(m.Version, info.Latest) > 0) {
+		info.Latest, info.Available, info.Manual, info.Error, info.NeedsToken = m.Version, true, true, "", false
+		info.Notes, info.Published, info.Name = m.Notes, m.Date, "NEXUS "+m.Version
+		info.Private = m.Private
+		info.assetURL, info.sumURL, info.assetName, info.Size = "", "", "", 0
+		if m.Private {
+			info.Page = ""
+			info.Message = "NEXUS " + m.Version + " is a private test build: it is not on a public download page. Ask the person who gave you NEXUS for it."
+		}
+	} else if ok && info.Error != "" && !info.Available && CompareVersions(m.Version, AppVersion) <= 0 {
+		info.Error, info.NeedsToken = "", false // no releases on the page, but this is the newest
+		info.Latest = m.Version
+	}
+	u.mu.Lock()
+	u.last = info
+	u.mu.Unlock()
+	_, _ = u.app.Settings.Update(func(s *GlobalSettings) { s.Updates.LastCheck = info.Checked })
+	return info
+}
+
+func (u *Updater) checkRelease() UpdateInfo {
 	info := UpdateInfo{Current: AppVersion, Checked: time.Now().Unix()}
-	defer func() {
-		u.mu.Lock()
-		u.last = info
-		u.mu.Unlock()
-		_, _ = u.app.Settings.Update(func(s *GlobalSettings) { s.Updates.LastCheck = info.Checked })
-	}()
 	resp, err := u.request(fmt.Sprintf("%s/repos/%s/releases/latest", u.api, u.repo()), "application/vnd.github+json")
 	if err != nil {
 		info.Error = "The release page could not be reached. Check your internet connection."

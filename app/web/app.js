@@ -4106,7 +4106,7 @@ Object.assign(Panels, {
     p.append(h('h2', {}, 'About NEXUS'));
     p.append(h('dl', { class: 'kv' },
       h('dt', {}, 'Console'), h('dd', {}, S.app.model || 'NEXUS'),
-      h('dt', {}, 'NEXUS version'), h('dd', {}, S.app.version),
+      h('dt', {}, 'NEXUS version'), h('dd', {}, S.app.version + (S.app.commit ? ` (build ${S.app.commit})` : '')),
       h('dt', {}, 'NEXUS engine'), h('dd', {}, S.engine?.installed ? (S.engine.info?.version || S.engine.active) : 'Not installed'),
       h('dt', {}, 'Program folder'), h('dd', {}, S.app.root || ''),
       h('dt', {}, 'Your data'), h('dd', {}, (S.app.data || '') + (S.app.portable ? '  (portable mode)' : ''))));
@@ -5437,7 +5437,7 @@ async function updatesPanel(p) {
   p.append(infoRow('Installed version', d.current));
   if (info.checked) p.append(infoRow('Latest version', info.latest || '—', `Checked ${fmtAgo(info.checked)}`));
   if (info.error) p.append(h('p', { class: 'note warn' }, info.error));
-  if (info.available) p.append(rowButton(`Update to ${info.latest}…`, { icon: I.check, onClick: () => updateDialog(info) }));
+  if (info.available) p.append(rowButton(info.private ? `NEXUS ${info.latest} exists (private test build)` : `Update to ${info.latest}…`, { icon: I.check, sub: info.private ? 'Not on a public download page: ask the person who gave you NEXUS.' : '', onClick: () => updateDialog(info) }));
   else if (info.checked && !info.error) p.append(h('p', { class: 'note' }, 'NEXUS is up to date.'));
   p.append(rowButton('Check for updates', { onClick: async () => { await api('/api/update/check', { body: {} }).catch(() => { }); rebuildPanel(); } }));
   p.append(changedMark(rowToggle('Check when NEXUS starts', d.settings.autoCheck, v => api('/api/update/settings', { body: { autoCheck: v } })), 'updates.autoCheck'));
@@ -5457,6 +5457,13 @@ async function updatesPanel(p) {
 
 async function updateDialog(info) {
   const notes = (info.notes || '').replace(/\r/g, '').slice(0, 6000);
+  // a private test build (LATEST.json): announced only, no download, nothing installed
+  if (info.private) {
+    const v = await dialog({ title: `NEXUS ${info.latest} exists`, pre: `Installed: ${S.app.version}\nNewer: ${info.latest} (private test build)\n\n${info.message || ''}${notes ? '\n\n' + notes : ''}`,
+      buttons: [{ label: 'Remind me later', value: 'remind' }, { label: 'Don\u2019t remind me about this version', value: 'later' }], cancelValue: 'remind' });
+    if (v === 'later') api('/api/update/later', { body: {} }).catch(() => { });
+    return;
+  }
   const v = await dialog({ title: `NEXUS ${info.latest} is available`, pre: `Installed: ${S.app.version}\nNew: ${info.latest}${info.size ? `\nDownload: ${fmtBytes(info.size)}` : ''}\n\n${notes}`,
     buttons: [{ label: 'Later', value: 'later' }, { label: info.manual ? 'Open the download page' : 'Update now', value: 'now', primary: true }], cancelValue: 'later' });
   if (v === 'later') { api('/api/update/later', { body: {} }).catch(() => { }); return; }

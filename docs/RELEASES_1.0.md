@@ -1,5 +1,7 @@
 # Plan: from 0.x to NEXUS 1.0.0
 
+Status (1 Dec 2026): 0.9.3 is the current private test build, 0.9.8 is in development; 1.0.0 is not released.
+
 **This is a plan. Nothing in it has been done yet.** NEXUS stays on 0.x version numbers until the
 conditions below are met. No release, tag or asset is deleted without the owner's explicit
 confirmation.
@@ -29,9 +31,9 @@ package. 0.5.0 is in development and not released.
 
 ## Platforms
 
-- **Windows x64:** the only platform 1.0.0 is planned for.
-- **Linux and macOS:** the account code already uses Linux conventions (XDG data folder, a 0600 token file), but listed as available only once a real build exists, has been tested with
-  games and is attached to a release. Until then the platform page says "planned".
+- **Windows x64, Linux x64 and the Steam Deck** (the Linux build): the platforms 1.0.0 is
+  planned for; private test builds 0.8.1–0.9.8 are built for all three from one commit.
+- **ARM64 and macOS:** research only (docs/research/MACOS_ARM64.md); no builds.
 - **Android:** internal. No APK, release or download link until the owner decides otherwise.
 
 ## Releases page tidy-up (needs the owner's confirmation at each step)

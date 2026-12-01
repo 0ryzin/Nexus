@@ -1,0 +1,144 @@
+From b458e1870f71cb65075ead307372255a5aec1a6a Mon Sep 17 00:00:00 2001
+From: NEXUS <nexus@localhost>
+Date: Tue, 1 Dec 2026 06:11:35 +0000
+Subject: [PATCH] Shader cache: compact by streaming to the file; out of memory
+ skips compaction instead of crashing
+
+CompactLog built the whole compacted log in one growing vector beside the parsed file. On a
+Windows PC with a 294 MB shared log and a Switch 2 game holding its memory, that allocation
+threw std::bad_alloc on the ShaderCacheWriter thread and ended the process (crash report
+20 Nov 2026, decoded with the build's symbol table: CacheWriter::Run -> CompactLog ->
+EncodeRecord -> vector insert -> bad_alloc). Records are now written one by one to the
+temporary file, and CacheWriter::Run catches std::bad_alloc from compaction (optional work),
+leaving the log as it is.
+
+NEXUS patch (not upstream).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01X7yw1ZJY9GYi2KYHfiXxvY
+---
+ src/video_core/shader_cache_v2/cache_file.cpp | 63 ++++++++++---------
+ .../shader_cache_v2/cache_writer.cpp          | 11 +++-
+ 2 files changed, 44 insertions(+), 30 deletions(-)
+
+diff --git a/src/video_core/shader_cache_v2/cache_file.cpp b/src/video_core/shader_cache_v2/cache_file.cpp
+index 6a7f03986..6d7c3b9ae 100644
+--- a/src/video_core/shader_cache_v2/cache_file.cpp
++++ b/src/video_core/shader_cache_v2/cache_file.cpp
+@@ -30,31 +30,6 @@ u64 FileSize(const std::filesystem::path& file) {
+     return error ? 0 : static_cast<u64>(size);
+ }
+ 
+-/// Writes `bytes` to a temporary file, commits it to the disk and renames it over `file`
+-WriteResult ReplaceFile(const std::filesystem::path& file, std::span<const u8> bytes) {
+-    auto temporary = file;
+-    temporary += ".tmp";
+-    bool written{};
+-    {
+-        const IOFile target{temporary, FileAccessMode::Write, FileType::BinaryFile,
+-                            FileShareFlag::ShareReadWrite};
+-        // The rename can reach the disk before the data: commit the data first.
+-        written = target.IsOpen() && target.WriteSpan(bytes) == bytes.size() && target.Commit();
+-    }
+-    std::error_code error;
+-    if (written) {
+-        std::filesystem::rename(temporary, file, error);
+-        if (!error) {
+-            return WriteResult::Written;
+-        }
+-    }
+-    LOG_ERROR(Common_Filesystem, "Failed to write shader cache {}: {}",
+-              Common::FS::PathToUTF8String(file),
+-              error ? error.message() : "the new file can't be written");
+-    std::filesystem::remove(temporary, error);
+-    return WriteResult::Failed;
+-}
+-
+ } // Anonymous namespace
+ 
+ u64 UnixNow() {
+@@ -185,7 +160,6 @@ WriteResult CompactLog(const std::filesystem::path& file, const CompactLimit& li
+     }
+     const auto header = EncodeFileHeader(log.parsed.created_unix != 0 ? log.parsed.created_unix
+                                                                        : UnixNow());
+-    std::vector<u8> bytes(header.begin(), header.end());
+     u64 live_bytes{};
+     for (const LogRecord& record : log.parsed.live) {
+         live_bytes += RecordSize(record.payload.size());
+@@ -214,10 +188,41 @@ WriteResult CompactLog(const std::filesystem::path& file, const CompactLimit& li
+         kept.resize(count);
+         std::ranges::sort(kept, {}, &LogRecord::offset);
+     }
+-    for (const LogRecord* record : kept) {
+-        EncodeRecord(bytes, record->kind, record->key, record->payload, record->flags);
++    // NEXUS: written record by record to the temporary file, not built whole in memory first. A
++    // large log (294 MB on a Windows PC, 20 Nov) needed the parsed file plus a growing copy of it
++    // at once; with a Switch 2 game holding its memory that allocation failed and the writer
++    // thread's std::bad_alloc ended the process.
++    auto temporary = file;
++    temporary += ".tmp";
++    bool written{};
++    {
++        const IOFile target{temporary, FileAccessMode::Write, FileType::BinaryFile,
++                            FileShareFlag::ShareReadWrite};
++        written = target.IsOpen() && target.WriteSpan(std::span<const u8>(header)) == header.size();
++        std::vector<u8> scratch;
++        for (const LogRecord* record : kept) {
++            if (!written) {
++                break;
++            }
++            scratch.clear();
++            EncodeRecord(scratch, record->kind, record->key, record->payload, record->flags);
++            written = target.WriteSpan(std::span<const u8>(scratch)) == scratch.size();
++        }
++        // The rename can reach the disk before the data: commit the data first.
++        written = written && target.Commit();
++    }
++    std::error_code error;
++    if (written) {
++        std::filesystem::rename(temporary, file, error);
++        if (!error) {
++            return WriteResult::Written;
++        }
+     }
+-    return ReplaceFile(file, bytes);
++    LOG_ERROR(Common_Filesystem, "Failed to compact shader cache {}: {}",
++              Common::FS::PathToUTF8String(file),
++              error ? error.message() : "the new file can't be written");
++    std::filesystem::remove(temporary, error);
++    return WriteResult::Failed;
+ }
+ 
+ // Out of line so that a caller does not need the complete type of the lock it holds
+diff --git a/src/video_core/shader_cache_v2/cache_writer.cpp b/src/video_core/shader_cache_v2/cache_writer.cpp
+index 042bcf9b0..36b2870f3 100644
+--- a/src/video_core/shader_cache_v2/cache_writer.cpp
++++ b/src/video_core/shader_cache_v2/cache_writer.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
+ #include <algorithm>
++#include <new>
+ #include <thread>
+ #include <utility>
+ 
+@@ -88,7 +89,15 @@ void CacheWriter::Run(std::stop_token stop) {
+             writing = true;
+             const CompactLimit limit = std::exchange(compact_limit, {});
+             lock.unlock();
+-            const WriteResult result = CompactLog(file, limit);
++            // NEXUS: compacting is optional; running out of memory while doing it must not end
++            // the game (20 Nov, Windows: std::bad_alloc here closed NEXUS mid-boot).
++            WriteResult result = WriteResult::Failed;
++            try {
++                result = CompactLog(file, limit);
++            } catch (const std::bad_alloc&) {
++                LOG_ERROR(Common_Filesystem, "Shader cache: not enough memory to compact {}; left as it is",
++                          Common::FS::PathToUTF8String(file));
++            }
+             lock.lock();
+             writing = false;
+             if (result == WriteResult::Written) {
+-- 
+2.43.0
+

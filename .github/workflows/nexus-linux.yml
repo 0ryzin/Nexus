@@ -323,7 +323,7 @@ jobs:
         run: |
           set -euo pipefail
           go vet -tags webkitgtk .
-          CGO_ENABLED=1 go build -tags webkitgtk -trimpath -ldflags "-s -w -X main.AppVersion=$NEXUS_VERSION" -o "$RUNNER_TEMP/nexus" .
+          CGO_ENABLED=1 go build -tags webkitgtk -trimpath -ldflags "-s -w -X main.AppVersion=$NEXUS_VERSION -X main.AppCommit=${GITHUB_SHA::12}" -o "$RUNNER_TEMP/nexus" .
           file "$RUNNER_TEMP/nexus"
 
       - name: Make the downloads

@@ -103,7 +103,7 @@ An empty portable.txt beside NEXUS.exe enables portable mode, keeping applicatio
 
 ## Versioning
 
-Releases are numbered from **0.0.0** (preview). The first intended stable release is **1.0.0**. Each release on the [Releases](https://github.com/0ryzin/Nexus/releases) page has its notes; the history is in [CHANGELOG.md](CHANGELOG.md).
+NEXUS is in preview: the current private test build is **0.9.3**, **0.9.8** is in development, and **1.0.0** is a future milestone that has not been released. The full history is in [VERSIONING.md](VERSIONING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 NEXUS application versions and NEXUS Engine build versions are tracked separately. See [VERSIONING.md](VERSIONING.md).
 

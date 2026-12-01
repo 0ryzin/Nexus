@@ -32,6 +32,17 @@ APPIMAGE_ARCH = {"amd64": "x86_64", "arm64": "aarch64"}
 WINDOWS_ONLY = {"Microsoft-WebView2Loader-SDK.txt", "go-webview2-MIT.txt", "go-winloader.txt"}
 
 
+def nexus_commit():
+    """The NEXUS source commit this package is built from (RELEASE.json)."""
+    c = os.environ.get("GITHUB_SHA", "")
+    if not c:
+        try:
+            c = subprocess.check_output(["git", "-C", REPO, "rev-parse", "HEAD"], text=True).strip()
+        except Exception:
+            c = ""
+    return c[:12]
+
+
 def sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -161,7 +172,7 @@ def stage(a):
             os.path.join(root, "Source", "engine", "nexus-engine-source.tar.gz"), "HEAD")
     lock = dict(l.split("=", 1) for l in open(os.path.join(REPO, "engine.lock")).read().split() if "=" in l)
     m = stage_engine(a.engine_dir, os.path.join(root, "Engine"), lock, a.engine_patches)
-    rel = {"nexus": a.version, "platform": "linux", "arch": a.arch, "builtBy": "tools/release/make_linux.py",
+    rel = {"nexus": a.version, "commit": nexus_commit(), "platform": "linux", "arch": a.arch, "builtBy": "tools/release/make_linux.py",
            "engine": {"version": m["version"], "commit": m["commit"], "upstreamBase": m["upstreamBase"], "patchset": m["patchset"]}}
     with open(os.path.join(root, "RELEASE.json"), "w") as f:
         json.dump(rel, f, indent=2)

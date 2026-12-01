@@ -22,6 +22,17 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 
 
+def nexus_commit():
+    """The NEXUS source commit this package is built from (RELEASE.json)."""
+    c = os.environ.get("GITHUB_SHA", "")
+    if not c:
+        try:
+            c = subprocess.check_output(["git", "-C", REPO, "rev-parse", "HEAD"], text=True).strip()
+        except Exception:
+            c = ""
+    return c[:12]
+
+
 def sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -124,6 +135,7 @@ def main():
         os.makedirs(se, exist_ok=True)
         subprocess.check_call(["git", "-C", a.engine_source, "archive", "--format=tar.gz",
                                "-o", os.path.join(se, "nexus-engine-source.tar.gz"), "HEAD"])
+    release["commit"] = nexus_commit()
     with open(os.path.join(root, "RELEASE.json"), "w") as f:
         json.dump(release, f, indent=2)
 

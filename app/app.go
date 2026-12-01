@@ -19,7 +19,10 @@ const (
 )
 
 // AppVersion is overridden at build time with -ldflags "-X main.AppVersion=..."
-var AppVersion = "0.5.0-dev" // release builds set it from VERSION (-ldflags -X main.AppVersion)
+var AppVersion = "0.9.8-dev"
+
+// AppCommit: the NEXUS source commit of this build (set by CI with -ldflags -X main.AppCommit)
+var AppCommit = "" // release builds set it from VERSION (-ldflags -X main.AppVersion)
 
 // Paths holds every folder NEXUS uses. All of them live under Root so the
 // whole install stays portable.
@@ -180,7 +183,7 @@ func NewAppWithPaths(p *Paths) (*App, error) {
 	}
 	a := &App{Paths: p, Events: NewEventBus(), UI: noopUI{}}
 	a.openLog()
-	a.Log.Printf("NEXUS %s starting, install=%s data=%s portable=%v", AppVersion, root, p.Data, p.IsPortable)
+	a.Log.Printf("NEXUS %s (commit %s) starting, install=%s data=%s portable=%v", AppVersion, orUnknown(AppCommit), root, p.Data, p.IsPortable)
 
 	var err error
 	if a.Settings, err = LoadSettings(p); err != nil {
@@ -423,4 +426,11 @@ func (a *App) upgradeTheme() {
 		}
 	}
 	_, _ = a.Settings.Update(func(g *GlobalSettings) { g.ThemeVersion = 2 })
+}
+
+func orUnknown(s string) string {
+	if s == "" {
+		return "unknown"
+	}
+	return s
 }

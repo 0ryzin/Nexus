@@ -2,17 +2,19 @@
 
 All notable NEXUS changes will be recorded here.
 
-The project is in preview. Releases are numbered from **0.0.0**; the first intended stable release is **1.0.0**. Every release, with its notes and download, is on the [Releases page](https://github.com/0ryzin/Nexus/releases).
+NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is in development; **1.0.0** is a future milestone and has not been released. Version history: [VERSIONING.md](VERSIONING.md).
 
-## 0.7.0 — in development (not released)
+## 0.9.8 — in development (not released)
 
-- **Home goes straight to the Home screen.** The game keeps running in the background (or paused, as chosen); choosing it on Home resumes it at once. The "playing" screen no longer appears over Home when the NEXUS window gets focus.
-- **Keys and firmware stay installed across versions.** They are kept in a per-user vault (`%LOCALAPPDATA%\NEXUS\SystemFiles`; Linux `~/.local/share/NEXUS-SystemFiles`) and restored into any copy of NEXUS at start, portable or not; an earlier portable copy next to the new one is found once. Newer files are never replaced by older ones; nothing is deleted or uploaded.
-- **HDR output** setting (*Emulation settings › Graphics*): Off, Auto, On, using the engine's native HDR10 output (Lichii #1326, already in the engine); falls back to SDR when the display offers no HDR format. Not tested on an HDR display.
-- Ocarina of Time stuck loading: investigated (see docs/COMPATIBILITY.md); not reproduced, not yet fixed.
-- Knowledge base: CLAUDE.md, docs/DEVELOPMENT_NOTES.md, COMPATIBILITY.md, REGRESSION_HISTORY.md, research/LICHII.md, research/FRITCHII.md, benchmark method in PERFORMANCE.md.
+- Version history corrected: 0.9.3 is the current private test build, 0.9.8 is in development,
+  1.0.0 is a future milestone (VERSIONING.md).
+- **Windows: crash at game start fixed (engine).** The shader-cache writer compacted the shader
+  file by building a whole new copy in memory; with a 294 MB shared cache and a Switch 2 game
+  holding its memory, that failed (std::bad_alloc) and closed NEXUS (20 Nov crash report,
+  decoded with the 0.8.1 engine's symbol table). Compaction now streams to the file and is
+  skipped, not fatal, when memory is short (engine patch 0049). Not yet run on the PC.
 
-## 0.9.3 — in development (not released)
+## 0.9.3 — private test build
 
 - **Account page and Home account indicator no longer go blank.** They waited for the count of
   unsent changes, which waited behind a running synchronisation (a slow one runs past a minute;
@@ -308,6 +310,14 @@ The project is in preview. Releases are numbered from **0.0.0**; the first inten
   
   Per game: background and title pictures, display name. After HomeNX's ideas; no HomeNX code or
   assets (docs/HOME.md).
+
+## 0.7.0 — in development (not released)
+
+- **Home goes straight to the Home screen.** The game keeps running in the background (or paused, as chosen); choosing it on Home resumes it at once. The "playing" screen no longer appears over Home when the NEXUS window gets focus.
+- **Keys and firmware stay installed across versions.** They are kept in a per-user vault (`%LOCALAPPDATA%\NEXUS\SystemFiles`; Linux `~/.local/share/NEXUS-SystemFiles`) and restored into any copy of NEXUS at start, portable or not; an earlier portable copy next to the new one is found once. Newer files are never replaced by older ones; nothing is deleted or uploaded.
+- **HDR output** setting (*Emulation settings › Graphics*): Off, Auto, On, using the engine's native HDR10 output (Lichii #1326, already in the engine); falls back to SDR when the display offers no HDR format. Not tested on an HDR display.
+- Ocarina of Time stuck loading: investigated (see docs/COMPATIBILITY.md); not reproduced, not yet fixed.
+- Knowledge base: CLAUDE.md, docs/DEVELOPMENT_NOTES.md, COMPATIBILITY.md, REGRESSION_HISTORY.md, research/LICHII.md, research/FRITCHII.md, benchmark method in PERFORMANCE.md.
 
 ## 0.6.0 — test build (pre-release)
 
