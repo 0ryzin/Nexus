@@ -1,0 +1,32 @@
+From 43f6646044f6874f167990ded85fe33950a30781 Mon Sep 17 00:00:00 2001
+From: Frizti <FriztiMouche@gmail.com>
+Date: Sat, 21 Nov 2026 09:59:30 +0100
+Subject: [PATCH 59/59] JIT: the x64 FRINT fallback reads the rounding mode it
+ is handed (round/rint were wrong)
+
+Port of upstream e2dd2c773d by danieljesus (dynarmic: read the rounding mode the x64 FRINT fallback is handed); tests not ported.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 2ef3934eeadf63fb9a1772acd00196bf3b0a1ccb)
+---
+ .../src/dynarmic/backend/x64/emit_x64_floating_point.cpp      | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp b/src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp
+index 756a6f0a3..d9818d7c5 100644
+--- a/src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp
++++ b/src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp
+@@ -1054,8 +1054,8 @@ void EmitX64::EmitFPRecipStepFused64(EmitContext& ctx, IR::Inst* inst) {
+ /// 8-15   exact (!= 0)
+ template<typename FPT>
+ static u64 EmitFPRoundThunk(u64 input, FP::FPSR& fpsr, FP::FPCR fpcr, u32 extra_args) {
+-    auto const exact = ((extra_args >> 16) & 0xff) != 0;
+-    auto const rounding_mode = FP::RoundingMode((extra_args >> 8) & 0xff);
++    auto const rounding_mode = FP::RoundingMode(extra_args & 0xff);
++    auto const exact = ((extra_args >> 8) & 0xff) != 0;
+     return FP::FPRoundInt<FPT>(FPT(input), fpcr, rounding_mode, exact, fpsr);
+ }
+ 
+-- 
+2.43.0
+

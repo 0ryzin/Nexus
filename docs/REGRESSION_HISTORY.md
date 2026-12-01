@@ -5,6 +5,15 @@ Newest first.
 
 ## 0.9.8 (in development)
 
+### Save lost when the disk was full (engine, from Lichii, patch 0056)
+- **Cause:** a guest write or resize that needed room failed on a full host disk, and the engine
+  told the game it had succeeded; a game that deletes and recreates its save file (Breath of the
+  Wild) was left with a 0-byte save and its previous save gone.
+- **Fix:** Lichii `6f2eddfae`: the write reports "not enough free space"; a file that can't get
+  its size is not created; a move keeps its source until the copy is complete.
+- **Test:** Lichii's own test (not included); engine build in CI. **Recognise:** a game says it
+  could not save; the log has "Wrote … of … bytes" or "No room for".
+
 ### Keyboard and mouse: new risks to watch (engine patch 0055)
 - **What changed:** the engine captures the mouse (SDL relative mode) for the mouse camera and
   sends the cursor as touch when free; keyboard bindings are written to the session ini for

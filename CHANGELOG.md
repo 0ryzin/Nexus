@@ -126,6 +126,13 @@ NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is i
   that use it and what it unlocks or saves there (from the open amiibo database, kept for offline
   use), with the games in your library first.
 
+- **Engine fixes from Lichii and Fritchii (engine patches 0056-0059).** A game saving to a full
+  disk is told the save failed, instead of being told it succeeded while the file stayed empty
+  (which could lose the previous save); only real user-ID folders count as leftover profiles, so
+  a failed scan can no longer remove save folders; a timer event whose owner is gone no longer
+  makes the timer spin; a CPU rounding fallback uses the right rounding mode. Credits and original
+  commits in `docs/research/UPSTREAM.md`. Built by CI; not yet run with games.
+
 - **Keyboard and mouse, PC-style (Settings › Keyboard & mouse).** W A S D move, the mouse turns
   the camera, the mouse buttons and keys press the Switch buttons (E = A, Space = B, F = X, R = Y,
   Q/C = L/R, right/left click = ZL/ZR, Left Ctrl walks, Left Shift = left stick click, the wheel

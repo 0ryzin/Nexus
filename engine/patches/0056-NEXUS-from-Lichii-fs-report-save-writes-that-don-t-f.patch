@@ -1,0 +1,144 @@
+From 204feadcbd5eba98d953b9080504a92416f8bf46 Mon Sep 17 00:00:00 2001
+From: DuskDarf1 <163062429+DuskDarf1@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 16:02:50 -0500
+Subject: [PATCH] NEXUS (from Lichii): fs: report save writes that don't fit
+ instead of claiming success (#2716)
+
+With the host disk full, a guest write or resize that needed room
+failed, and Lichii told the game it had succeeded: Fsa::IFile::DoWrite
+only asserted on a short write and DoSetSize ignored Resize's result.
+Breath of the Wild saves by deleting game_data.sav and creating it again
+at its full size. The create left an empty file, the writes after it
+were dropped, the game carried on as if saved, and the next boot found a
+save of size 0 and started the game over. The previous save in that slot
+was already gone.
+
+- DoWrite and DoSetSize return NotEnoughFreeSpace (FS 30) when growing a
+  file fails, and Unknown for any other failure.
+- CreateFile removes a file it couldn't give its size to and returns
+  NotEnoughFreeSpace, as the console doesn't create such a file.
+- A move between folders deletes its source only once the copy is
+  complete; it used to delete it after a failed copy.
+
+Claude-Session: https://claude.ai/code/session_016mamDVvyFf6zBfNiuCiAbN
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 6f2eddfaec473132f415dbdb7b17319881c29f6d)
+
+Ported from Lichii build-453 (commit 6f2eddfae, GPL-3.0-or-later); its test file is not
+included (the NEXUS engine build does not run Lichii's test suite).
+---
+ src/core/file_sys/errors.h                    |  2 ++
+ src/core/file_sys/fsa/fs_i_file.h             | 26 ++++++++++++++-----
+ .../hle/service/filesystem/filesystem.cpp     | 20 ++++++++++----
+ 3 files changed, 37 insertions(+), 11 deletions(-)
+
+diff --git a/src/core/file_sys/errors.h b/src/core/file_sys/errors.h
+index b22767bf5..e60200011 100644
+--- a/src/core/file_sys/errors.h
++++ b/src/core/file_sys/errors.h
+@@ -9,6 +9,8 @@ namespace FileSys {
+ 
+ constexpr Result ResultPathNotFound{ErrorModule::FS, 1};
+ constexpr Result ResultPathAlreadyExists{ErrorModule::FS, 2};
++constexpr Result ResultTargetLocked{ErrorModule::FS, 7};
++constexpr Result ResultNotEnoughFreeSpace{ErrorModule::FS, 30};
+ constexpr Result ResultUnsupportedSdkVersion{ErrorModule::FS, 50};
+ constexpr Result ResultPartitionNotFound{ErrorModule::FS, 1001};
+ constexpr Result ResultTargetNotFound{ErrorModule::FS, 1002};
+diff --git a/src/core/file_sys/fsa/fs_i_file.h b/src/core/file_sys/fsa/fs_i_file.h
+index 8b7018552..c60c631a6 100644
+--- a/src/core/file_sys/fsa/fs_i_file.h
++++ b/src/core/file_sys/fsa/fs_i_file.h
+@@ -6,6 +6,7 @@
+ 
+ #pragma once
+ 
++#include "common/logging.h"
+ #include "common/overflow.h"
+ #include "core/file_sys/errors.h"
+ #include "core/file_sys/fs_file.h"
+@@ -144,18 +145,31 @@ private:
+         R_SUCCEED();
+     }
+ 
++    // A failed write or resize is reported to the game. It used to succeed, so a game saving to a
++    // full host disk believed the save had landed while the file stayed empty, and its previous
++    // save, already deleted to make room, was gone at the next boot.
+     Result DoWrite(s64 offset, const void* buffer, size_t size, const WriteOption& option) {
++        const auto old_size = backend->GetSize();
+         const std::size_t written = backend->Write(static_cast<const u8*>(buffer), size, offset);
+-
+-        ASSERT_MSG(written == size,
+-                   "Could not write all bytes to file (requested={:016X}, actual={:016X}).", size,
+-                   written);
+-
++        if (written != size) {
++            LOG_ERROR(Service_FS, "Wrote {:#x} of {:#x} bytes at {:#x} in {}", written, size,
++                      offset, backend->GetFullPath());
++            // Only a write past the end needs room on the host disk.
++            R_UNLESS(offset + static_cast<s64>(size) <= static_cast<s64>(old_size),
++                     ResultNotEnoughFreeSpace);
++            R_THROW(ResultUnknown);
++        }
+         R_SUCCEED();
+     }
+ 
+     Result DoSetSize(s64 size) {
+-        backend->Resize(size);
++        const auto old_size = backend->GetSize();
++        if (!backend->Resize(size)) {
++            LOG_ERROR(Service_FS, "Could not resize {} from {:#x} to {:#x} bytes",
++                      backend->GetFullPath(), old_size, size);
++            R_UNLESS(size <= static_cast<s64>(old_size), ResultNotEnoughFreeSpace);
++            R_THROW(ResultUnknown);
++        }
+         R_SUCCEED();
+     }
+ 
+diff --git a/src/core/hle/service/filesystem/filesystem.cpp b/src/core/hle/service/filesystem/filesystem.cpp
+index 9e9dd9cc2..882bcdbf7 100644
+--- a/src/core/hle/service/filesystem/filesystem.cpp
++++ b/src/core/hle/service/filesystem/filesystem.cpp
+@@ -74,14 +74,19 @@ Result VfsDirectoryServiceWrapper::CreateFile(const std::string& path_, u64 size
+         return FileSys::ResultPathAlreadyExists;
+     }
+ 
+-    auto file = dir->CreateFile(Common::FS::GetFilename(path));
++    const auto filename = Common::FS::GetFilename(path);
++    auto file = dir->CreateFile(filename);
+     if (file == nullptr) {
+         // TODO(DarkLordZach): Find a better error code for this
+         return ResultUnknown;
+     }
+     if (!file->Resize(size)) {
+-        // TODO(DarkLordZach): Find a better error code for this
+-        return ResultUnknown;
++        // As on the console, a file there is no room for is not created: an empty one left behind
++        // reads as a save of size 0.
++        LOG_ERROR(Service_FS, "No room for {} bytes in {}", size, file->GetFullPath());
++        file.reset();
++        dir->DeleteFile(filename);
++        return FileSys::ResultNotEnoughFreeSpace;
+     }
+     return ResultSuccess;
+ }
+@@ -210,8 +215,13 @@ Result VfsDirectoryServiceWrapper::RenameFile(const std::string& src_path_,
+     auto dest = backing->GetFileRelative(dest_path);
+     ASSERT_MSG(dest != nullptr, "Newly created file with success cannot be found.");
+ 
+-    ASSERT_MSG(dest->WriteBytes(src->ReadAllBytes()) == src->GetSize(),
+-               "Could not write all of the bytes but everything else has succeeded.");
++    // The source is deleted only once its copy is complete.
++    if (dest->WriteBytes(src->ReadAllBytes()) != src->GetSize()) {
++        LOG_ERROR(Service_FS, "Could not copy {} to {}: keeping the source", src_path, dest_path);
++        dest.reset();
++        DeleteFile(dest_path);
++        return FileSys::ResultNotEnoughFreeSpace;
++    }
+ 
+     if (!src->GetContainingDirectory()->DeleteFile(Common::FS::GetFilename(src_path))) {
+         // TODO(DarkLordZach): Find a better error code for this
+-- 
+2.43.0
+
