@@ -844,6 +844,9 @@ func (e *Emulator) monitor(host EngineHost, st RunState, frameGenOn bool) {
 		result["error"] = le
 	}
 	e.setState(RunState{Volume: e.Volume()})
+	if e.app.Discord != nil {
+		e.app.Discord.Ended(st.Title, crashed)
+	}
 	e.app.UI.Restore()
 	e.app.Events.Emit("emulator.exit", result)
 	e.app.Events.Emit("stats.changed", map[string]any{"profileId": st.ProfileID, "gameKey": st.GameKey})

@@ -87,9 +87,15 @@ type GlobalSettings struct {
 
 // DiscordSettings: Discord Rich Presence (discord.go). Off unless the user turns it on.
 type DiscordSettings struct {
-	Enabled bool `json:"enabled"`
-	// ShowIdle: while no game runs, show "In NEXUS" (otherwise nothing is shown then)
-	ShowIdle bool `json:"showIdle"`
+	// Off: Discord Rich Presence turned off by the user (0.9.8: on by default; the 0.9.3
+	// "enabled" switch was never turned on by anyone, it was only the default)
+	Off bool `json:"off"`
+	// HideIdle: while no game runs, show nothing (default: "In NEXUS")
+	HideIdle bool `json:"hideIdle"`
+	// HideCover: never send the game's cover picture address to Discord
+	HideCover bool `json:"hideCover,omitempty"`
+	Enabled   bool `json:"enabled,omitempty"`  // 0.9.3, no longer read
+	ShowIdle  bool `json:"showIdle,omitempty"` // 0.9.3, no longer read
 	// AppID: the Discord application whose name Discord shows ("NEXUS"); empty uses the one
 	// this build carries, if any
 	AppID string `json:"appId,omitempty"`

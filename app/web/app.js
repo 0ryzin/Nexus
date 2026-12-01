@@ -3967,12 +3967,13 @@ const GBBrowser = {
 function discordRows(p) {
   const d = S.settings.discord || {};
   p.append(h('h3', {}, 'Discord'));
-  p.append(changedMark(rowToggle('Show what you play on Discord', !!d.enabled, v => saveSettings({ discord: { enabled: v } }).then(rebuildPanel),
-    'While a game runs, Discord shows \u201cPlaying NEXUS\u201d with the game\u2019s title and time played. Off: NEXUS shows nothing on Discord. Discord still sees games you start outside NEXUS by itself.'), 'discord.enabled'));
-  if (!d.enabled) return;
-  p.append(changedMark(rowToggle('Also while no game runs', !!d.showIdle, v => saveSettings({ discord: { showIdle: v } }).then(rebuildPanel), 'Shows \u201cIn NEXUS\u201d while you are on Home. Off: nothing is shown until a game starts.'), 'discord.showIdle'));
-  p.append(rowButton('Discord application ID', { value: d.appId || (S.app?.discordBuiltIn ? 'Built in' : 'Not set'), sub: 'The Discord application whose name Discord shows. NEXUS needs one to appear on Discord. Discord cannot show your games\u2019 own pictures: it only shows images uploaded to the application or public web addresses.', onClick: async () => {
-    const v = await dialog({ title: 'Discord application ID', text: 'From discord.com/developers/applications: the Application ID of an application named NEXUS. It is a public number, not a password. Leave empty to use the one built into NEXUS, if any.', input: { value: d.appId || '', placeholder: '1234567890123456789', max: 24 }, buttons: [{ label: 'Cancel', value: null }, { label: 'Save', value: true, primary: true }] });
+  p.append(changedMark(rowToggle('Show what you play on Discord', !d.off, v => saveSettings({ discord: { off: !v } }).then(rebuildPanel),
+    'While a game runs, your Discord status shows \u201cPlaying NEXUS\u201d with the game\u2019s title and time played. Off: NEXUS shows nothing on Discord and clears its status at once. Discord still sees games you start outside NEXUS by itself. Needs the Discord app running on this computer.'), 'discord.off'));
+  if (d.off) return;
+  p.append(changedMark(rowToggle('Also while no game runs', !d.hideIdle, v => saveSettings({ discord: { hideIdle: !v } }).then(rebuildPanel), 'Shows \u201cIn NEXUS\u201d with the NEXUS logo while you are on Home.'), 'discord.hideIdle'));
+  p.append(changedMark(rowToggle('Show the game\u2019s cover', !d.hideCover, v => saveSettings({ discord: { hideCover: !v } }).then(rebuildPanel), 'Discord can only show pictures it can download: covers NEXUS found in the online title database are shown; other games show the NEXUS logo.'), 'discord.hideCover'));
+  p.append(rowButton('Discord application ID', { value: d.appId || (S.app?.discordBuiltIn ? 'Built in' : 'Not set'), sub: 'The Discord application whose name Discord shows. NEXUS has its own built in; change it only to use another.', onClick: async () => {
+    const v = await dialog({ title: 'Discord application ID', text: 'From discord.com/developers/applications: the Application ID (a public number, not a password). Leave empty to use the one built into NEXUS.', input: { value: d.appId || '', placeholder: '1234567890123456789', max: 24 }, buttons: [{ label: 'Cancel', value: null }, { label: 'Save', value: true, primary: true }] });
     if (v === null || v === undefined) return;
     const id = String(v).trim();
     if (id && !/^\d{15,22}$/.test(id)) { alertDlg('Discord application ID', 'An application ID is a number of 15 to 22 digits.'); return; }

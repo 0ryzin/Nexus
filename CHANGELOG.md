@@ -38,7 +38,12 @@ NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is i
   nothing run). 7z: stored, LZMA, LZMA2 and Deflate; encrypted archives and other methods are
   refused with a message. Tested with archives built by the tests, not with real GameBanana
   downloads.
-- **Discord:** the NEXUS Discord application is built in.
+- **Discord Rich Presence on by default** (Settings › General › Discord to turn it off): the
+  NEXUS Discord application is built in; "In NEXUS" with the logo on Home, the game's title
+  while playing (its cover when NEXUS found it in the online title database, otherwise the
+  logo), "Paused" on Home during a game, "stopped unexpectedly" for 20 s after a crash or failed
+  start, cleared when NEXUS closes. Reconnects when Discord restarts. Not tested with the real
+  Discord app.
 
 ## 0.9.3 — private test build
 

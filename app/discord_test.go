@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -77,19 +78,15 @@ func TestDiscordPresence(t *testing.T) {
 	}
 	count := func() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.acts) }
 
-	// off by default: nothing is sent, even while a game runs
+	// turned off: nothing is sent, even while a game runs
 	setRunning("The Legend of Zelda: Ocarina of Time")
+	a.Settings.Update(func(s *GlobalSettings) { s.Discord.Off, s.Discord.HideIdle = true, true })
 	d.Update()
 	if count() != 0 || f.clientID != "" {
 		t.Fatal("sent something while turned off")
 	}
-	// on, but no application ID: still nothing
-	a.Settings.Update(func(s *GlobalSettings) { s.Discord.Enabled = true })
-	d.Update()
-	if count() != 0 {
-		t.Fatal("sent without an application ID")
-	}
-	a.Settings.Update(func(s *GlobalSettings) { s.Discord.AppID = "123456789012345678" })
+	// on by default (0.9.8): the built-in application
+	a.Settings.Update(func(s *GlobalSettings) { s.Discord.Off = false; s.Discord.AppID = "123456789012345678" })
 	d.Update()
 	time.Sleep(50 * time.Millisecond)
 	f.mu.Lock()
@@ -110,7 +107,7 @@ func TestDiscordPresence(t *testing.T) {
 	setRunning("FINAL FANTASY RESONANCE")
 	d.last = time.Time{}
 	d.Update()
-	a.Settings.Update(func(s *GlobalSettings) { s.Discord.Enabled = false })
+	a.Settings.Update(func(s *GlobalSettings) { s.Discord.Off = true })
 	d.Update()
 	time.Sleep(50 * time.Millisecond)
 	f.mu.Lock()
@@ -120,5 +117,30 @@ func TestDiscordPresence(t *testing.T) {
 	}
 	if d.conn != nil {
 		t.Fatal("connection kept while turned off")
+	}
+}
+
+// 0.9.8: on by default with the built-in application; "In NEXUS" while no game runs; a crash is
+// shown for a moment, then the idle presence.
+func TestDiscordIdleAndCrash(t *testing.T) {
+	a, _ := newTestApp(t, "")
+	d := NewDiscord(a)
+	if d.appID() == "" {
+		t.Fatal("no built-in application ID")
+	}
+	if w := d.want(); w == nil || w.Details != "In NEXUS" || w.Image != "nexus" {
+		t.Fatalf("idle: %+v", w)
+	}
+	d.Ended("FINAL FANTASY RESONANCE", true)
+	if w := d.want(); w == nil || !strings.Contains(w.State, "stopped unexpectedly") {
+		t.Fatalf("after a crash: %+v", w)
+	}
+	d.Ended("FINAL FANTASY RESONANCE", false)
+	if w := d.want(); w == nil || w.State != "Choosing a game" {
+		t.Fatalf("after a normal end: %+v", w)
+	}
+	a.Settings.Update(func(s *GlobalSettings) { s.Discord.HideIdle = true })
+	if w := d.want(); w != nil {
+		t.Fatalf("idle hidden: %+v", w)
 	}
 }

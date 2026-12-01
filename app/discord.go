@@ -33,8 +33,9 @@ import (
 var discordAppID = "1577206099382378506" // the "NEXUS" Discord application (Tom, 1 Dec 2026)
 
 type discordPresence struct {
-	Details, State string
-	Start          int64
+	Details, State   string
+	Start            int64
+	Image, ImageText string // large image: an asset key or a public https URL
 }
 
 type Discord struct {
@@ -47,6 +48,20 @@ type Discord struct {
 	nonce   int
 	failing time.Time // the last failed connection: tried again after a while
 	stop    chan struct{}
+	endMu   sync.Mutex // separate from mu: mu is held while talking to Discord
+	ended   struct {
+		title   string
+		crashed bool
+		at      time.Time
+	}
+}
+
+// Ended: a game session ended (engine.go); a crash or failed start is shown for a short while.
+func (d *Discord) Ended(title string, crashed bool) {
+	d.endMu.Lock()
+	d.ended.title, d.ended.crashed, d.ended.at = title, crashed, time.Now()
+	d.endMu.Unlock()
+	go d.Update()
 }
 
 func NewDiscord(a *App) *Discord { return &Discord{app: a, stop: make(chan struct{})} }
@@ -64,18 +79,57 @@ func (d *Discord) appID() string {
 // want is what should be shown now (nil: nothing).
 func (d *Discord) want() *discordPresence {
 	set := d.app.Settings.Get().Discord
-	if !set.Enabled || d.appID() == "" {
+	if set.Off || d.appID() == "" {
 		return nil
 	}
 	if d.app.Emu != nil {
 		if st := d.app.Emu.State(); st.Running && st.Title != "" {
-			return &discordPresence{Details: discordText(st.Title), State: "Playing", Start: st.Started}
+			p := &discordPresence{Details: discordText(st.Title), State: "Playing", Start: st.Started, Image: "nexus", ImageText: "NEXUS"}
+			switch {
+			case st.Phase == "starting":
+				p.State, p.Start = "Starting the game", 0
+			case st.Suspended:
+				p.State = "Paused (NEXUS Home)"
+			}
+			if !set.HideCover {
+				if u := d.coverURL(st.GameKey); u != "" {
+					p.Image, p.ImageText = u, discordText(st.Title)
+				}
+			}
+			return p
 		}
 	}
-	if set.ShowIdle {
-		return &discordPresence{Details: "In NEXUS"}
+	d.endMu.Lock()
+	ended := d.ended
+	d.endMu.Unlock()
+	if ended.crashed && time.Since(ended.at) < 20*time.Second {
+		return &discordPresence{Details: "In NEXUS", State: discordText(ended.title + " stopped unexpectedly"), Image: "nexus", ImageText: "NEXUS"}
+	}
+	if !set.HideIdle {
+		return &discordPresence{Details: "In NEXUS", State: "Choosing a game", Image: "nexus", ImageText: "NEXUS"}
 	}
 	return nil
+}
+
+// coverURL: a public address of the game's cover Discord can load, when NEXUS knows one (the
+// Nlib title database, where NEXUS's online artwork comes from); local pictures cannot be shown.
+func (d *Discord) coverURL(key string) string {
+	if d.app.Library == nil {
+		return ""
+	}
+	g, ok := d.app.Library.Get(key)
+	if !ok || g.TitleID == "" {
+		return ""
+	}
+	rec, _, ok := d.app.Library.artCache().Get(g.TitleID)
+	if !ok || !strings.Contains(rec.Source, "nlib") {
+		return ""
+	}
+	base := strings.TrimRight(d.app.Settings.Get().Library.NlibURL, "/")
+	if !strings.HasPrefix(base, "https://") {
+		return ""
+	}
+	return fmt.Sprintf("%s/nx/%s/icon/512", base, strings.ToUpper(g.TitleID))
 }
 
 // discordText keeps a field within Discord's 2-128 characters.
@@ -192,7 +246,15 @@ func (d *Discord) sendLocked(p *discordPresence) error {
 		}
 		d.app.Log.Printf("discord: connected")
 	}
-	act := map[string]any{"details": p.Details, "assets": map[string]any{"large_image": "nexus", "large_text": "NEXUS"}}
+	img, txt := p.Image, p.ImageText
+	if img == "" {
+		img, txt = "nexus", "NEXUS"
+	}
+	assets := map[string]any{"large_image": img, "large_text": txt}
+	if img != "nexus" {
+		assets["small_image"], assets["small_text"] = "nexus", "NEXUS"
+	}
+	act := map[string]any{"details": p.Details, "assets": assets}
 	if p.State != "" {
 		act["state"] = p.State
 	}
