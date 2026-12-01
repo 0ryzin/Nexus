@@ -2655,6 +2655,14 @@ func (s *Server) routes() {
 		}
 		writeJSON(w, true)
 	})
+	m.HandleFunc("GET /api/amiibo/usage", func(w http.ResponseWriter, r *http.Request) {
+		games, cached, err := a.Amiibo.Usage(r.URL.Query().Get("id"))
+		if err != nil {
+			writeErr(w, 502, err)
+			return
+		}
+		writeJSON(w, map[string]any{"games": games, "cached": cached})
+	})
 	m.HandleFunc("GET /api/amiibo/lookup", func(w http.ResponseWriter, r *http.Request) {
 		list, err := LookupAmiibo(r.URL.Query().Get("q"), r.URL.Query().Get("by"))
 		if err != nil {

@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -583,4 +584,145 @@ func LookupAmiibo(query, by string) ([]AmiiboInfo, error) {
 		return list, nil
 	}
 	return nil, fmt.Errorf("The amiibo database could not be reached (%v). You can still create a virtual amiibo by typing its ID.", lastErr)
+}
+
+// ---------- what an amiibo does in games (AmiiboAPI usage; 0.9.8)
+
+// AmiiboUse is one thing an amiibo does in a game ("Unlock the Wolf Link costume"), and whether
+// the game writes to the amiibo.
+type AmiiboUse struct {
+	What  string `json:"what"`
+	Write bool   `json:"write"`
+}
+
+// AmiiboGameUse: a Switch game that uses the amiibo, by name and Title IDs.
+type AmiiboGameUse struct {
+	Game      string      `json:"game"`
+	TitleIDs  []string    `json:"titleIds"`
+	Uses      []AmiiboUse `json:"uses"`
+	InLibrary string      `json:"inLibrary,omitempty"` // the library key when the user has the game
+}
+
+// parseAmiiboUsage reads AmiiboAPI's gamesSwitch list (usage is "usage" in the current schema,
+// "amiiboUsage" in older answers).
+func parseAmiiboUsage(raw []byte) ([]AmiiboGameUse, error) {
+	var out struct {
+		Amiibo json.RawMessage `json:"amiibo"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	type use struct {
+		Usage string `json:"Usage"`
+		Write bool   `json:"write"`
+	}
+	type game struct {
+		GameID      []string `json:"gameID"`
+		GameName    string   `json:"gameName"`
+		Usage       []use    `json:"usage"`
+		AmiiboUsage []use    `json:"amiiboUsage"`
+	}
+	type entry struct {
+		GamesSwitch []game `json:"gamesSwitch"`
+	}
+	var list []entry
+	if json.Unmarshal(out.Amiibo, &list) != nil {
+		var one entry
+		if err := json.Unmarshal(out.Amiibo, &one); err != nil {
+			return nil, err
+		}
+		list = []entry{one}
+	}
+	res := []AmiiboGameUse{}
+	seen := map[string]bool{}
+	for _, e := range list {
+		for _, g := range e.GamesSwitch {
+			if seen[g.GameName] {
+				continue
+			}
+			seen[g.GameName] = true
+			u := AmiiboGameUse{Game: g.GameName, TitleIDs: []string{}, Uses: []AmiiboUse{}}
+			for _, id := range g.GameID {
+				u.TitleIDs = append(u.TitleIDs, strings.ToUpper(id))
+			}
+			for _, x := range append(g.Usage, g.AmiiboUsage...) {
+				if strings.TrimSpace(x.Usage) != "" {
+					u.Uses = append(u.Uses, AmiiboUse{What: strings.TrimSpace(x.Usage), Write: x.Write})
+				}
+			}
+			res = append(res, u)
+		}
+	}
+	return res, nil
+}
+
+var amiiboUsageMu sync.Mutex
+
+func (s *AmiiboStore) usageCachePath() string {
+	return filepath.Join(s.app.Paths.System, "amiibo-usage.json")
+}
+
+// Usage: the Switch games that use an amiibo and what it does there, from AmiiboAPI, kept so it
+// is there offline afterwards. Games in the user's library are marked.
+func (s *AmiiboStore) Usage(amiiboID string) ([]AmiiboGameUse, bool, error) {
+	id := strings.ToLower(strings.TrimSpace(amiiboID))
+	if !validAmiiboID(id) {
+		return nil, false, errors.New("not an amiibo ID")
+	}
+	amiiboUsageMu.Lock()
+	cache := map[string][]AmiiboGameUse{}
+	_ = readJSONFile(s.usageCachePath(), &cache)
+	amiiboUsageMu.Unlock()
+	list, cached := cache[id]
+	var err error
+	if !cached {
+		list, err = fetchAmiiboUsage(id)
+		if err != nil {
+			return nil, false, err
+		}
+		amiiboUsageMu.Lock()
+		_ = readJSONFile(s.usageCachePath(), &cache)
+		cache[id] = list
+		_ = writeJSONAtomic(s.usageCachePath(), cache)
+		amiiboUsageMu.Unlock()
+	}
+	out := make([]AmiiboGameUse, len(list))
+	copy(out, list)
+	for i := range out {
+		for _, t := range out[i].TitleIDs {
+			if g := s.app.Library.ByTitleID(t); g != nil {
+				out[i].InLibrary = g.Key
+			}
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].InLibrary != "" && out[j].InLibrary == "" })
+	return out, cached, nil
+}
+
+var amiiboUsageHTTP = &http.Client{Timeout: 10 * time.Second}
+
+func fetchAmiiboUsage(id string) ([]AmiiboGameUse, error) {
+	v := url.Values{}
+	v.Set("head", id[:8])
+	v.Set("tail", id[8:])
+	v.Set("showusage", "")
+	var lastErr error
+	for _, base := range amiiboAPIBases {
+		resp, err := amiiboUsageHTTP.Get(base + "?" + v.Encode())
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		if resp.StatusCode == 404 {
+			return []AmiiboGameUse{}, nil
+		}
+		if err != nil || resp.StatusCode != 200 {
+			lastErr = fmt.Errorf("the amiibo database answered %s", resp.Status)
+			continue
+		}
+		return parseAmiiboUsage(b)
+	}
+	return nil, fmt.Errorf("The amiibo database could not be reached (%v).", lastErr)
 }

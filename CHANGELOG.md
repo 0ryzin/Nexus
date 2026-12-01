@@ -122,6 +122,10 @@ NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is i
   deleted Miis; the previous collection is backed up). No play time is counted. The field editor
   stays for people without firmware. Not yet tried with real firmware.
 
+- **Amiibo: what it does in games.** An amiibo's menu has What it does in games: the Switch games
+  that use it and what it unlocks or saves there (from the open amiibo database, kept for offline
+  use), with the games in your library first.
+
 ## 0.9.3 — private test build
 
 - **Account page and Home account indicator no longer go blank.** They waited for the count of

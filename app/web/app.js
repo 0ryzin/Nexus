@@ -3301,9 +3301,10 @@ const AmiiboUI = {
     }
   },
   async manage(a) {
-    const opts = [{ v: 'edit', l: 'Edit details…' }, { v: 'duplicate', l: 'Duplicate' }, { v: 'owner', l: `User: ${this.ownerName(a.owner)}` }, { v: 'info', l: 'Details' }, { v: 'remove', l: 'Remove from library' }];
+    const opts = [...(a.amiiboId ? [{ v: 'usage', l: 'What it does in games' }] : []), { v: 'edit', l: 'Edit details…' }, { v: 'duplicate', l: 'Duplicate' }, { v: 'owner', l: `User: ${this.ownerName(a.owner)}` }, { v: 'info', l: 'Details' }, { v: 'remove', l: 'Remove from library' }];
     const v = await listPick(a.name, a.file && a.kind !== 'virtual' ? opts : opts.filter(o => o.v !== 'duplicate'));
-    if (v === 'edit') await this.creator(a);
+    if (v === 'usage') await this.usage(a);
+    else if (v === 'edit') await this.creator(a);
     else if (v === 'duplicate') {
       try { const d = await api('/api/amiibo/duplicate', { body: { id: a.id } }); toast(`${d.name} created${a.kind === 'virtual' ? ' (a new virtual amiibo with its own serial number)' : ''}`, I.check, 3500); } catch (e) { alertDlg('Not duplicated', e.message); }
     } else if (v === 'owner') {
@@ -3316,6 +3317,26 @@ const AmiiboUI = {
       if (await confirmDlg(`Remove ${a.name}?`, a.kind === 'virtual' ? 'Data games saved on this virtual amiibo is lost.' : 'NEXUS’s copy is deleted, including anything games saved on it since you imported it. The file you imported is not touched.', 'Remove', true))
         await api('/api/amiibo/remove', { body: { id: a.id } }).catch(e => toast(e.message, I.warn));
     }
+  },
+  // the Switch games that use this amiibo and what it does there (AmiiboAPI, kept for offline use);
+  // games in your library first
+  async usage(a) {
+    let r;
+    try { r = await api(`/api/amiibo/usage?id=${encodeURIComponent(a.amiiboId)}`); }
+    catch (e) { alertDlg('Not available', e.message); return; }
+    await sheet(`${a.name} in games`, body => {
+      body.append(h('p', { class: 'note' }, 'From the open amiibo database (AmiiboAPI). What a game does with an amiibo is up to the game; NEXUS gives the game the amiibo when you place it (Home \u203a Amiibo while playing).'));
+      if (!r.games.length) { body.append(h('div', { class: 'sd-empty' }, h('b', {}, 'No Switch games listed'), h('span', {}, 'The database lists no Switch game for this amiibo.'))); return; }
+      for (const g of r.games) {
+        const mine = g.inLibrary && gameByKey(g.inLibrary);
+        body.append(h('h3', {}, g.game + (mine ? ' \u2014 in your library' : '')));
+        const ul = h('ul', { class: 'am-uses' });
+        for (const u of g.uses) ul.append(h('li', {}, u.what + (u.write ? ' (saves data on the amiibo)' : '')));
+        if (!g.uses.length) ul.append(h('li', {}, 'Supported (no details listed)'));
+        body.append(ul);
+      }
+      if (r.cached) body.append(h('p', { class: 'note' }, 'Saved from an earlier look-up.'));
+    });
   },
   filter: { q: '', kind: 'all' },
   async panel(p) {

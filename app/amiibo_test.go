@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"image/color"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -316,4 +317,42 @@ func TestAmiiboInGameVirtual(t *testing.T) {
 		t.Fatalf("virtual amiibo not placed: %v", err)
 	}
 	app.Emu.Stop(true)
+}
+
+// TestAmiiboUsage (0.9.8): what an amiibo does in Switch games, from AmiiboAPI's usage (both
+// field names it has used), kept for offline use, games in the library first.
+func TestAmiiboUsage(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.URL.Query().Get("head") != "01030000" || !r.URL.Query().Has("showusage") {
+			w.WriteHeader(404)
+			return
+		}
+		io.WriteString(w, `{"amiibo":[{"name":"Wolf Link","gamesSwitch":[
+		  {"gameID":["01007EF00011E000"],"gameName":"Zelda: Breath of the Wild","usage":[{"Usage":"Summon Wolf Link","write":true}]},
+		  {"gameID":["0100AAAA00010000"],"gameName":"Alpha Quest","amiiboUsage":[{"Usage":"Unlock a costume","write":false}]}]}]}`)
+	}))
+	defer srv.Close()
+	old := amiiboAPIBases
+	amiiboAPIBases = []string{srv.URL + "/"}
+	defer func() { amiiboAPIBases = old }()
+	app, _ := newTestApp(t, "")
+	app.Library.Scan()
+	games, cached, err := app.Amiibo.Usage("0103000000000002")
+	if err != nil || cached || len(games) != 2 {
+		t.Fatalf("%+v %v %v", games, cached, err)
+	}
+	if games[0].Game != "Alpha Quest" || games[0].InLibrary == "" || games[0].Uses[0].What != "Unlock a costume" {
+		t.Fatalf("library game not first: %+v", games)
+	}
+	if !games[1].Uses[0].Write || games[1].TitleIDs[0] != "01007EF00011E000" {
+		t.Fatalf("%+v", games[1])
+	}
+	if _, cached, err := app.Amiibo.Usage("0103000000000002"); err != nil || !cached || calls != 1 {
+		t.Fatalf("not kept for offline use: %v %v calls=%d", cached, err, calls)
+	}
+	if _, _, err := app.Amiibo.Usage("nonsense"); err == nil {
+		t.Fatal("a bad ID was looked up")
+	}
 }
