@@ -34,8 +34,9 @@ async def main():
             request(g[1])  # by Title ID
             ok = False
             for _ in range(300):
-                # "Who's playing?" first when there are several users, as for any start
-                await pg.evaluate("(() => { const w = document.querySelector('.wp-layer .wp-user:not([disabled])'); if (w) w.click(); return 1; })()")
+                # "Who's playing?" first when there are several users, and "No firmware installed"
+                # when an earlier test removed the fixture's firmware, as for any start
+                await pg.evaluate("(() => { const w = document.querySelector('.wp-layer .wp-user:not([disabled])'); if (w) w.click(); const pa = [...document.querySelectorAll('.dialog button')].find(b => b.textContent === 'Play anyway'); if (pa) pa.click(); return 1; })()")
                 if await pg.evaluate(f"!!(S.playing && S.playing.gameKey === '{g[0]}')"):
                     ok = True
                     break
