@@ -1,4 +1,4 @@
-From a66266e8db65556f44a46d7a8d85cecb606a56cc Mon Sep 17 00:00:00 2001
+From f91576f63b7ef916e75ab2d9539284fb089184e5 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Tue, 1 Dec 2026 06:46:31 +0000
 Subject: [PATCH] NEXUS: local multiplayer - change players during a game, one
@@ -14,9 +14,9 @@ Subject: [PATCH] NEXUS: local multiplayer - change players during a game, one
 
 Uses the yuzu/Lichii controller applet and HID core (GPL-3.0).
 ---
- src/nexus_engine/include/nexus_engine.h |   6 ++
- src/nexus_engine/nexus_engine.cpp       | 134 ++++++++++++++++++++++--
- 2 files changed, 130 insertions(+), 10 deletions(-)
+ src/nexus_engine/include/nexus_engine.h |   6 +
+ src/nexus_engine/nexus_engine.cpp       | 139 ++++++++++++++++++++++--
+ 2 files changed, 135 insertions(+), 10 deletions(-)
 
 diff --git a/src/nexus_engine/include/nexus_engine.h b/src/nexus_engine/include/nexus_engine.h
 index d4aa60314..4b7551ad6 100644
@@ -36,7 +36,7 @@ index d4aa60314..4b7551ad6 100644
  /// NEXUS Home without pausing: hides the game window and keeps the game running with keyboard,
  /// mouse and controller input blocked; 0 shows it again (same as nexus_engine_suspend(0)).
 diff --git a/src/nexus_engine/nexus_engine.cpp b/src/nexus_engine/nexus_engine.cpp
-index a80975baa..e018ba432 100644
+index a80975baa..44adb8e46 100644
 --- a/src/nexus_engine/nexus_engine.cpp
 +++ b/src/nexus_engine/nexus_engine.cpp
 @@ -52,6 +52,8 @@
@@ -152,7 +152,7 @@ index a80975baa..e018ba432 100644
  /// A back button (paddle) chosen for NEXUS Home. SDL names a Steam Deck's L4/R4 the first left/right
  /// paddles and L5/R5 the second ones (SDL_gamepad.h).
  bool IsHomePaddle(const std::vector<std::string>& paddles, std::uint8_t button) {
-@@ -973,6 +1030,15 @@ void RunSession(Request req) {
+@@ -973,6 +1030,20 @@ void RunSession(Request req) {
          FileSys::NexusSaveFolders() = req.save_folders;
          system.GetUserChannel().clear();
  
@@ -163,12 +163,17 @@ index a80975baa..e018ba432 100644
 +            std::scoped_lock lk{e.mutex};
 +            e.mapped.clear();
 +        }
-+        system.SetFrontendAppletSet({nullptr, std::make_unique<NexusControllerApplet>(system.HIDCore()),
-+                                     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr});
++        {
++            // only the controller applet is NEXUS's; the others stay the engine's defaults (the
++            // set's constructor and destructor live in applets.cpp, where every applet is complete)
++            Service::AM::Frontend::FrontendAppletSet applets;
++            applets.controller = std::make_unique<NexusControllerApplet>(system.HIDCore());
++            system.SetFrontendAppletSet(std::move(applets));
++        }
          Service::AM::FrontendAppletParameters params{.applet_id = Service::AM::AppletId::Application};
          Core::SetSwitch2ProgramHint(req.title_id);
          Tegra::Host1x::SetNx2Av1Enabled(req.av1_movies);
-@@ -1137,6 +1203,12 @@ void RunSession(Request req) {
+@@ -1137,6 +1208,12 @@ void RunSession(Request req) {
                      }
                  } while (SDL_PollEvent(&event));
              }
@@ -181,7 +186,7 @@ index a80975baa..e018ba432 100644
              const auto now = std::chrono::steady_clock::now();
              if (remap_at != std::chrono::steady_clock::time_point{} && now >= remap_at) {
                  remap_at = {};
-@@ -1152,6 +1224,8 @@ void RunSession(Request req) {
+@@ -1152,6 +1229,8 @@ void RunSession(Request req) {
                      Settings::values.players.GetValue()[0].connected = true;
                      system.HIDCore().ReloadInputDevices();
                      LOG_INFO(Frontend, "NEXUS: no controller left, player 1 uses the keyboard again");
@@ -190,7 +195,7 @@ index a80975baa..e018ba432 100644
                  }
                  ReserveSystemButtons(system, req.home_button, req.capture_button);
              }
-@@ -1749,6 +1823,18 @@ NEXUS_API int32_t nexus_engine_status(char* buf, int32_t buf_len) {
+@@ -1749,6 +1828,18 @@ NEXUS_API int32_t nexus_engine_status(char* buf, int32_t buf_len) {
          if (!e.keyboard_moves.empty()) {
              j["keyboardMoves"] = e.keyboard_moves;
          }
@@ -209,7 +214,7 @@ index a80975baa..e018ba432 100644
      }
      const std::string text = j.dump();
      if (buf != nullptr && buf_len > 0) {
-@@ -1893,6 +1979,34 @@ NEXUS_API int32_t nexus_engine_controllers(char* buf, int32_t buf_len) {
+@@ -1893,6 +1984,34 @@ NEXUS_API int32_t nexus_engine_controllers(char* buf, int32_t buf_len) {
      return static_cast<int32_t>(text.size());
  }
  
