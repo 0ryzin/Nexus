@@ -6,15 +6,13 @@
 # SHA-256 is checked against the .sha256 files and the commit inside each package is compared.
 name: nexus-deliver
 
+# Started by a push to android-dev that changes .github/deliver-request.json:
+#   {"windows_run": <id of the successful nexus-build run>, "linux_run": <id of the successful
+#    nexus-linux run of the same commit>}
 on:
-  workflow_dispatch:
-    inputs:
-      windows_run:
-        description: "Run id of the successful nexus-build (Windows) run"
-        required: true
-      linux_run:
-        description: "Run id of the successful nexus-linux run of the same commit"
-        required: true
+  push:
+    branches: [android-dev]
+    paths: [".github/deliver-request.json"]
 
 permissions:
   contents: write
@@ -30,19 +28,20 @@ jobs:
       - name: Fetch the tested files and check them
         run: |
           set -euo pipefail
+          WIN=$(jq -r .windows_run .github/deliver-request.json); LIN=$(jq -r .linux_run .github/deliver-request.json)
           v=$(cat app/VERSION)
-          for id in "${{ inputs.windows_run }}" "${{ inputs.linux_run }}"; do
+          for id in "$WIN" "$LIN"; do
             j=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id")
             [[ "$(jq -r .conclusion <<<"$j")" == success ]] || { echo "::error::run $id did not succeed"; exit 1; }
             echo "$id: $(jq -r '.name+" "+.head_sha' <<<"$j")"
             echo "sha_$id=$(jq -r .head_sha <<<"$j")" >> "$GITHUB_ENV"
           done
-          [[ "$(gh api repos/$GITHUB_REPOSITORY/actions/runs/${{ inputs.windows_run }} -q .head_sha)" == "$(gh api repos/$GITHUB_REPOSITORY/actions/runs/${{ inputs.linux_run }} -q .head_sha)" ]] \
+          [[ "$(gh api repos/$GITHUB_REPOSITORY/actions/runs/$WIN -q .head_sha)" == "$(gh api repos/$GITHUB_REPOSITORY/actions/runs/$LIN -q .head_sha)" ]] \
             || { echo "::error::the two runs built different commits"; exit 1; }
-          commit=$(gh api repos/$GITHUB_REPOSITORY/actions/runs/${{ inputs.windows_run }} -q .head_sha)
+          commit=$(gh api repos/$GITHUB_REPOSITORY/actions/runs/$WIN -q .head_sha)
           mkdir -p dl/win dl/lin out
-          gh run download "${{ inputs.windows_run }}" -R "$GITHUB_REPOSITORY" -n zz-release-bundle-windows-x64-not-a-download -D dl/win
-          gh run download "${{ inputs.linux_run }}" -R "$GITHUB_REPOSITORY" -n zz-release-bundle-linux-amd64-not-a-download -D dl/lin
+          gh run download "$WIN" -R "$GITHUB_REPOSITORY" -n zz-release-bundle-windows-x64-not-a-download -D dl/win
+          gh run download "$LIN" -R "$GITHUB_REPOSITORY" -n zz-release-bundle-linux-amd64-not-a-download -D dl/lin
           for f in "NEXUS-$v-Windows-x64.zip" "NEXUS-$v-Linux-amd64.AppImage" "NEXUS-$v-Linux-amd64.tar.gz"; do
             src=$(find dl -name "$f" | head -1); test -n "$src" || { echo "::error::$f missing"; exit 1; }
             cp "$src" "$src.sha256" out/
