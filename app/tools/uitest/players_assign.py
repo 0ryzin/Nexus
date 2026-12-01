@@ -54,30 +54,34 @@ async def main():
             await press(pg, A); await pg.wait_for_timeout(400)
             n = await pg.evaluate("[document.querySelector('.dialog h2')?.textContent, document.querySelectorAll('.list-pick button').length]")
             check(n == ["Player 1", 2], f"A on a slot lists the connected controllers ({n})")
+            names = await pg.evaluate("[...document.querySelectorAll('.list-pick button')].map(b => b.textContent)")
+            # the list's order follows when each controller was last seen: DOWN picks the second
+            FIRST = "DualSense" if "DualSense" in names[1] else "Xbox"
+            OTHER = "Xbox" if FIRST == "DualSense" else "DualSense"
             await press(pg, DOWN)
             await press(pg, A); await pg.wait_for_timeout(900)
             s = await slots(pg)
-            check(len(s) == 2 and "DualSense" in s[0] and s[1] == "Add a player", f"controller chosen with the D-pad: {s}")
-            ok, items = await pick(pg, 1, "Xbox")
+            check(len(s) == 2 and FIRST in s[0] and s[1] == "Add a player", f"controller chosen with the D-pad: {s}")
+            ok, items = await pick(pg, 1, OTHER)
             s = await slots(pg)
-            check(ok and "Xbox" in s[1] and len(s) == 3, f"Player 2 added: {s}")
+            check(ok and OTHER in s[1] and len(s) == 3, f"Player 2 added: {s}")
             # one controller, one player: Player 1 takes the Xbox controller -> they swap
-            ok, items = await pick(pg, 0, "Xbox")
+            ok, items = await pick(pg, 0, OTHER)
             check(any("move from Player 2" in i for i in items), f"another player's controller is marked ({items})")
             s = await slots(pg)
-            check(ok and "Xbox" in s[0] and "DualSense" in s[1], f"the two players swap: {s}")
+            check(ok and OTHER in s[0] and FIRST in s[1], f"the two players swap: {s}")
             # remove Player 1: Player 2 moves up
             ok, _ = await pick(pg, 0, "Remove Player 1")
             s = await slots(pg)
-            check(ok and "DualSense" in s[0] and s[1] == "Add a player", f"Remove Player 1, later players move up: {s}")
-            ok, _ = await pick(pg, 1, "Xbox")
+            check(ok and FIRST in s[0] and s[1] == "Add a player", f"Remove Player 1, later players move up: {s}")
+            ok, _ = await pick(pg, 1, OTHER)
             # during a game
             key = await pg.evaluate("S.games.find(isPlayable).key")
             await pg.evaluate(f"launchGame('{key}', true)")
             await pg.wait_for_function("S.playing && S.playing.phase === 'playing'", timeout=30000)
             sess = H.api("/api/controllers/session")
             mapped = [m["name"] for m in (sess.get("players") or {}).get("mapped", [])]
-            check(sess.get("live") and len(mapped) == 2 and "DualSense" in mapped[0], f"the game starts with both players in order ({mapped})")
+            check(sess.get("live") and len(mapped) == 2 and FIRST in mapped[0], f"the game starts with both players in order ({mapped})")
             await pg.evaluate("goHome({button:true})")
             await pg.wait_for_function("S.screen === 'home' && S.playing && S.playing.suspended", timeout=15000)
             await pg.wait_for_timeout(1500)
@@ -90,9 +94,9 @@ async def main():
             ok, _ = await pick(pg, 0, "Remove Player 1")
             sess = H.api("/api/controllers/session")
             mapped = [m["name"] for m in (sess.get("players") or {}).get("mapped", [])]
-            check(len(mapped) == 1 and "Xbox" in mapped[0], f"the change reaches the running game ({mapped})")
+            check(len(mapped) == 1 and OTHER in mapped[0], f"the change reaches the running game ({mapped})")
             # slots never pass what the game asked for: with two players there is no third slot
-            ok, _ = await pick(pg, 1, "DualSense")
+            ok, _ = await pick(pg, 1, FIRST)
             s = await slots(pg)
             check(ok and len(s) == 2 and "Add a player" not in s, f"no more slots than the game asked for ({s})")
             H.api("/api/emulator/stop", {})
