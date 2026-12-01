@@ -35,13 +35,13 @@ async def main():
             ok = False
             for _ in range(300):
                 # "Who's playing?" first when there are several users, as for any start
-                await pg.evaluate("(() => { const w = document.querySelector('.who-pick button, .dialog .who button'); if (w) w.click(); return 1; })()")
+                await pg.evaluate("(() => { const w = document.querySelector('.wp-layer .wp-user:not([disabled])'); if (w) w.click(); return 1; })()")
                 if await pg.evaluate(f"!!(S.playing && S.playing.gameKey === '{g[0]}')"):
                     ok = True
                     break
                 await pg.wait_for_timeout(100)
             if not ok:
-                print("state:", await pg.evaluate("JSON.stringify({ screen: S.screen, playing: S.playing && S.playing.gameKey, dialog: document.querySelector('.dialog')?.innerText?.slice(0, 200), layers: Nav.layers?.length })"))
+                print("state:", await pg.evaluate("JSON.stringify({ screen: S.screen, playing: S.playing && S.playing.gameKey, dialog: document.querySelector('.dialog')?.innerText?.slice(0, 200), layers: Nav.layers?.map(l => l.name) })"))
             check(ok, f"the requested game ({g[2]}) starts in the open NEXUS")
             check(not os.path.exists(os.path.join(sys.argv[2], "System", "game-request.txt")), "the request is used once")
             try: H.api("/api/emulator/stop", {})
