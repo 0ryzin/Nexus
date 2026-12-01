@@ -63,6 +63,9 @@ const engineID = "nexus"
 type Emulator struct {
 	app *App
 	mu  sync.Mutex
+	// closeAsked: the user closed the game (Close game, the quit combination, quitting NEXUS):
+	// an error the engine reports while shutting down is then not a crash (0.9.8)
+	closeAsked atomic.Bool
 	// monitors: running session monitors, which keep writing play time and compatibility for a
 	// moment after the state says stopped (WaitMonitors)
 	monitors sync.WaitGroup
@@ -560,6 +563,7 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 // startEngine starts the session in the engine and follows it.
 func (e *Emulator) startEngine(host EngineHost, req EngineRequest, st RunState) error {
 	e.app.applyJoyConCompat()
+	e.closeAsked.Store(false)
 	if err := host.Start(req); err != nil {
 		return err
 	}
@@ -796,6 +800,7 @@ func (e *Emulator) monitor(host EngineHost, st RunState, frameGenOn bool) {
 				} else if time.Since(comboHeld) > 1600*time.Millisecond {
 					comboHeld = time.Time{}
 					e.app.Log.Printf("quit combo held: closing game")
+					e.closeAsked.Store(true)
 					host.Stop(false)
 				}
 			} else {
@@ -826,6 +831,12 @@ func (e *Emulator) monitor(host EngineHost, st RunState, frameGenOn bool) {
 	}
 	secs := int64(played.Seconds())
 	crashed := final.State == "error"
+	if crashed && e.closeAsked.Load() && sawGame {
+		// closed by the user: an engine error while shutting down is logged, never shown as a
+		// crash (a failed launch is still reported: sawGame is false then)
+		e.app.Log.Printf("engine: error while closing at the user's request (not a crash): %s %s", final.Code, final.Message)
+		crashed = false
+	}
 	if secs > 0 {
 		e.app.Profiles.AddSession(st.ProfileID, st.GameKey, st.Title, SessionRec{Start: sessionStart,
 			End: sessionStart + secs, Seconds: secs, Emulator: engineID, Crashed: crashed})
@@ -877,13 +888,14 @@ func (e *Emulator) Stop(force bool) error {
 	if err != nil {
 		return err
 	}
+	e.closeAsked.Store(true)
 	h.Stop(force)
 	return nil
 }
 
 // Suspend shows NEXUS Home while the game stays loaded (on=true), or returns to the game.
-// With "Keep the game running" (the default) the game goes on behind NEXUS, muted and without
-// input; otherwise, or with an engine that cannot, it is paused.
+// "Pause the game" (the default since 0.9.8) pauses the emulation; with "Keep the game running"
+// the game goes on behind NEXUS, muted and without input (an engine that cannot: paused).
 func (e *Emulator) Suspend(on bool) error {
 	st := e.State()
 	if !st.Running {

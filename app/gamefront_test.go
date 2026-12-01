@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"slices"
 	"sync"
 	"testing"
@@ -61,4 +62,38 @@ func TestGameInFrontHandOver(t *testing.T) {
 		t.Fatalf("second game: %v", c)
 	}
 	app.Emu.Stop(true)
+}
+
+// TestUserCloseIsNotACrash (0.9.8): closing the game, even when the engine reports an error while
+// shutting down, ends normally: no crash in the result, play time kept, Discord not told "crash".
+func TestUserCloseIsNotACrash(t *testing.T) {
+	app, _ := newTestApp(t, "")
+	t.Setenv("NEXUS_FAKE_STOP_ERROR", "1")
+	ch := app.Events.Subscribe()
+	defer app.Events.Unsubscribe(ch)
+	_, _ = playing(t, app)
+	time.Sleep(1100 * time.Millisecond)
+	if err := app.Emu.Stop(false); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case raw := <-ch:
+			var m struct {
+				Type string         `json:"type"`
+				Data map[string]any `json:"data"`
+			}
+			if json.Unmarshal(raw, &m) != nil || m.Type != "emulator.exit" {
+				continue
+			}
+			res := m.Data
+			if _, bad := res["error"]; bad {
+				t.Fatalf("a user close was reported as a failure: %+v", res)
+			}
+			return
+		case <-deadline:
+			t.Fatal("no emulator.exit")
+		}
+	}
 }

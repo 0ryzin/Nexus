@@ -160,6 +160,10 @@ func (f *fakeEngine) run(req EngineRequest) {
 	for {
 		select {
 		case <-f.stop:
+			if os.Getenv("NEXUS_FAKE_STOP_ERROR") != "" { // a shutdown that fails (tests)
+				f.set(func(s *EngineStatus) { s.State, s.Code, s.Message = "error", "shutdown", "shutdown did not finish" })
+				return
+			}
 			f.set(func(s *EngineStatus) { s.State = "stopped" })
 			return
 		case <-end:

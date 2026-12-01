@@ -72,6 +72,11 @@ NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is i
   shows NEXUS and the game as two windows to switch between, and the next game starts from a
   normal NEXUS. Desktop Mode and other desktops are unchanged. Not yet tried on a Deck.
 
+- **Closing a game is never a crash.** When you close the game (Close game, the quit
+  combination) and the engine reports an error while shutting down, NEXUS logs it and returns to
+  Home normally: no crash dialog, play time kept, Discord not told "stopped unexpectedly". A game
+  that fails to start is still reported.
+
 ## 0.9.3 — private test build
 
 - **Account page and Home account indicator no longer go blank.** They waited for the count of
