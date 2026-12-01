@@ -344,8 +344,9 @@ jobs:
           set -euo pipefail
           d="$RUNNER_TEMP/fresh"; mkdir -p "$d"
           tar -xzf out/NEXUS-*-Linux-${{ matrix.arch }}.tar.gz -C "$d"
-          for f in nexus Engine/nexus_engine.so Engine/engine.json README-Linux.txt Resources Licences; do test -e "$d/NEXUS/$f" || { echo "::error::$f missing"; exit 1; }; done
-          test -x "$d/NEXUS/nexus"
+          for f in nexus Engine/nexus_engine.so Engine/engine.json README-Linux.txt Resources Licences RELEASE.json nexus.desktop nexus.png add-to-menu.sh; do test -e "$d/NEXUS/$f" || { echo "::error::$f missing"; exit 1; }; done
+          test -x "$d/NEXUS/nexus" && test -x "$d/NEXUS/add-to-menu.sh"
+          XDG_DATA_HOME="$RUNNER_TEMP/xdg" sh "$d/NEXUS/add-to-menu.sh" && grep -q "^Exec=\"$d/NEXUS/nexus\"" "$RUNNER_TEMP/xdg/applications/nexus.desktop"
           readelf -d "$d/NEXUS/Engine/nexus_engine.so" | grep -E 'RUNPATH|RPATH'
           ldd "$d/NEXUS/Engine/nexus_engine.so" | tee "$RUNNER_TEMP/engine-ldd.txt"
           ! grep -q "not found" "$RUNNER_TEMP/engine-ldd.txt"

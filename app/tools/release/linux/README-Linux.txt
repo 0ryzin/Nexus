@@ -14,6 +14,8 @@ Two kinds of file, with the same NEXUS inside:
 
   NEXUS-<version>-Linux-<arch>.tar.gz
     The NEXUS folder. Extract it anywhere and run ./nexus from inside it.
+    To have NEXUS in your applications menu, run ./add-to-menu.sh once (it writes only
+    ~/.local/share/applications/nexus.desktop, with the icon nexus.png from this folder).
     Needs WebKitGTK 4.1 and GTK 3 from your distribution:
       Debian/Ubuntu: sudo apt install libwebkit2gtk-4.1-0
       Fedora:        sudo dnf install webkit2gtk4.1
