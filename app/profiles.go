@@ -37,6 +37,10 @@ type Theme struct {
 	// HomeTransition: how NEXUS animates into the Home screen (zoom | fade | slide | off).
 	HomeTransition string    `json:"homeTransition"`
 	Wallpaper      Wallpaper `json:"wallpaper"`
+	// GlassNav (0.9.8): the bottom bar (and Home's bottom shortcut bar) as translucent glass;
+	// GlassLevel how see-through, 0-100 (default 50)
+	GlassNav   bool `json:"glassNav,omitempty"`
+	GlassLevel *int `json:"glassLevel,omitempty"`
 }
 
 type Controls struct {

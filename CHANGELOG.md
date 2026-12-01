@@ -133,6 +133,10 @@ NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is i
 - **Profile icons checked.** Every icon of the bundled pack was looked at in its folder: all are
   in the right franchise; nothing moved.
 
+- **Glass bottom bar.** Settings › Appearance › Glass bottom bar: the bar along the bottom (and
+  Home's shortcut bar in Classic) as frosted glass over your background, with a transparency
+  slider; never fully clear, labels keep a shadow. Per user, off by default.
+
 ## 0.9.3 — private test build
 
 - **Account page and Home account indicator no longer go blank.** They waited for the count of

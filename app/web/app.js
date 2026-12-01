@@ -809,6 +809,11 @@ function applyTheme() {
   document.documentElement.style.setProperty('--accent-ink', inkFor(th.accent || '#ff2a3a'));
   document.documentElement.style.setProperty('--accent-text', accentTextFor(th.accent || '#ff2a3a', th.mode === 'light'));
   Wall.apply(th.wallpaper || {});
+  // glass bottom bar (0.9.8): never fully clear, so labels stay readable
+  b.classList.toggle('glass-nav', !!th.glassNav);
+  const lvl = Math.min(100, Math.max(0, th.glassLevel ?? 50));
+  document.documentElement.style.setProperty('--glass-fill', `${Math.round(60 - lvl * 0.45)}%`);
+  document.documentElement.style.setProperty('--glass-blur', `${Math.round(12 + lvl * 0.2)}px`);
   const bg = th.mode === 'light' ? '#ececee' : '#1d1e21';
   document.querySelector('meta[name=theme-color]')?.setAttribute('content', bg);
 }
@@ -3897,6 +3902,8 @@ const Panels = {
     p.append(h('h2', {}, 'Appearance'), h('p', { class: 'note' }, `These settings belong to ${S.profile?.name || 'the current user'}.`));
     p.append(changedMark(rowChoice('Theme', [{ v: 'dark', l: 'Dark' }, { v: 'light', l: 'Light' }], th.mode, v => themePatch({ mode: v })), 'profile:theme.mode'));
     p.append(changedMark(rowSwatches('Accent colour', ACCENTS, th.accent, c => themePatch({ accent: c })), 'profile:theme.accent'));
+    p.append(changedMark(rowToggle('Glass bottom bar', !!th.glassNav, v => themePatch({ glassNav: v }).then(rebuildPanel), 'The bar along the bottom (and Home\u2019s shortcut bar in the Classic layout) as frosted glass, with your background showing through. In light and dark themes, with still or moving backgrounds.'), 'profile:theme.glassNav'));
+    if (th.glassNav) p.append(changedMark(rowRange('Glass transparency', { min: 0, max: 100, step: 10, value: th.glassLevel ?? 50, fmt: v => v + '%', onChange: (v, commit) => { S.profile.theme.glassLevel = v; applyTheme(); if (commit) themePatch({ glassLevel: v }); } }), 'profile:theme.glassLevel'));
     p.append(h('h3', {}, 'Interface animations'));
     p.append(changedMark(rowChoice('Interface animations', [{ v: 'full', l: 'Full' }, { v: 'reduced', l: 'Reduced (faster)' }, { v: 'off', l: 'Off' }], th.animations, v => themePatch({ animations: v }).then(rebuildPanel), 'Off also stops animated wallpapers and the Home transition.'), 'profile:theme.animations'));
     p.append(changedMark(rowChoice('Home transition', [{ v: 'zoom', l: 'Zoom' }, { v: 'fade', l: 'Fade' }, { v: 'slide', l: 'Slide' }, { v: 'off', l: 'Off' }], th.homeTransition || 'zoom', v => { themePatch({ homeTransition: v }).then(() => { if (v !== 'off') { const pv = $('#set-panel .ht-demo'); pv && (pv.classList.remove('ht-' + v), void pv.offsetWidth, pv.classList.add('ht-' + v)); } }); },
