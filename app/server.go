@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -2825,6 +2826,100 @@ func (s *Server) routes() {
 		}
 		_, _ = a.InstallSteamArtwork()
 		writeJSON(w, map[string]any{"changed": n, "status": a.SteamStatus()})
+	})
+	// keyboard and mouse (kbm.go)
+	kbmView := func() map[string]any {
+		st := a.Settings.Get()
+		g := st.Kbm.Global
+		g.normalise()
+		profiles := map[string]KbmProfile{}
+		conflicts := map[string][]KbmConflict{"": g.Conflicts(st)}
+		for n, p := range st.Kbm.Profiles {
+			p.normalise()
+			profiles[n] = p
+			conflicts[n] = p.Conflicts(st)
+		}
+		acts := []map[string]string{}
+		for _, x := range kbmActions {
+			acts = append(acts, map[string]string{"id": x.ID, "label": x.Label, "group": x.Group})
+		}
+		keys := make([]string, 0, len(sdlScancodes))
+		for k := range sdlScancodes {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		return map[string]any{"global": g, "profiles": profiles, "conflicts": conflicts, "actions": acts, "defaults": defaultKbm(),
+			"shortcuts": nexusShortcutKeys(st), "keys": keys}
+	}
+	m.HandleFunc("GET /api/kbm", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, kbmView()) })
+	m.HandleFunc("POST /api/kbm", func(w http.ResponseWriter, r *http.Request) {
+		var b struct {
+			Name    string     `json:"name"` // "" = the global profile
+			Profile KbmProfile `json:"profile"`
+			Rename  string     `json:"rename,omitempty"`
+		}
+		if err := readBody(r, &b); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		if err := validateKbm(b.Profile); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		b.Profile.normalise()
+		name := strings.TrimSpace(b.Name)
+		if len([]rune(name)) > 40 {
+			writeErr(w, 400, errors.New("Profile names are at most 40 characters."))
+			return
+		}
+		_, err := a.Settings.Update(func(g *GlobalSettings) {
+			if name == "" {
+				g.Kbm.Global = b.Profile
+				return
+			}
+			if g.Kbm.Profiles == nil {
+				g.Kbm.Profiles = map[string]KbmProfile{}
+			}
+			if nn := strings.TrimSpace(b.Rename); nn != "" && nn != name {
+				delete(g.Kbm.Profiles, name)
+				a.renameKbmProfile(name, nn)
+				name = nn
+			}
+			g.Kbm.Profiles[name] = b.Profile
+		})
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, kbmView())
+	})
+	m.HandleFunc("POST /api/kbm/delete", func(w http.ResponseWriter, r *http.Request) {
+		var b struct{ Name string }
+		if err := readBody(r, &b); err != nil || strings.TrimSpace(b.Name) == "" {
+			writeErr(w, 400, errors.New("which profile?"))
+			return
+		}
+		_, _ = a.Settings.Update(func(g *GlobalSettings) { delete(g.Kbm.Profiles, b.Name) })
+		a.renameKbmProfile(b.Name, "") // its games use the global profile again
+		writeJSON(w, kbmView())
+	})
+	m.HandleFunc("POST /api/games/{key}/kbm", func(w http.ResponseWriter, r *http.Request) {
+		var b struct{ Profile string }
+		if err := readBody(r, &b); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		if b.Profile != "" {
+			if _, ok := a.Settings.Get().Kbm.Profiles[b.Profile]; !ok {
+				writeErr(w, 400, errors.New("no such keyboard and mouse profile"))
+				return
+			}
+		}
+		if _, err := a.Library.GP.Update(r.PathValue("key"), func(p *GameProfile) { p.KbmProfile = b.Profile }); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		writeJSON(w, map[string]any{"profile": b.Profile})
 	})
 	// a game's own Steam entry and the --game request it makes (steam_game.go)
 	m.HandleFunc("POST /api/steam/game", func(w http.ResponseWriter, r *http.Request) {

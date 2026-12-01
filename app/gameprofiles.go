@@ -14,6 +14,7 @@ import (
 // updates share the base game's Title ID (as in Lichii's own per-game configs).
 type GameProfile struct {
 	TitleID       string `json:"titleId,omitempty"`
+	KbmProfile    string `json:"kbmProfile,omitempty"` // a named keyboard and mouse profile (kbm.go)
 	LastPath      string `json:"lastPath,omitempty"`
 	Title         string `json:"title,omitempty"`         // user's display-name override
 	ArtPreference string `json:"artPreference,omitempty"` // auto | custom | embedded | online

@@ -157,6 +157,8 @@ type EngineRequest struct {
 	PreferX11 bool `json:"preferX11,omitempty"`
 	// Applet (engine patch 0054): "miiEdit" starts the firmware's Mii Maker instead of Game
 	Applet string `json:"applet,omitempty"`
+	// Kbm (engine patch 0055): mouse camera, cursor capture, pointer, keyboard and mouse as player 1
+	Kbm *kbmRequest `json:"kbm,omitempty"`
 	// CapturePaddles (engine patch 0052): back buttons acting as the capture button
 	CapturePaddles []string `json:"capturePaddles,omitempty"`
 }

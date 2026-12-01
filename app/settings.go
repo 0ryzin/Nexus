@@ -25,6 +25,8 @@ type GlobalSettings struct {
 
 	// PerfMonitor: the in-game performance overlay (perf.go, overlay_windows.go)
 	PerfMonitor PerfMonitorSettings `json:"perfMonitor"`
+	// Kbm: keyboard and mouse controls (kbm.go, 0.9.8)
+	Kbm KbmSettings `json:"kbm"`
 	// Recording: screen recording (recorder.go)
 	Recording RecordingSettings `json:"recording"`
 	// KeysVersion: 2 = F12 records and Alt+F12 takes screenshots (NEXUS 0.4.0); 3 = Home is Shift+H (0.6.0)
@@ -158,6 +160,7 @@ func DefaultSettings() GlobalSettings {
 	s.Version = 1
 	s.Display.Fullscreen = true
 	s.Display.Width, s.Display.Height = 1280, 760
+	s.Kbm = KbmSettings{Global: defaultKbm()}
 	s.PerfMonitor = PerfMonitorSettings{Mode: "off", Position: "top", Opacity: 80, Scale: 100, Density: "standard", FloatX: 0.98, FloatY: 0.03,
 		Metrics: []string{"fps", "frametime", "cpu", "gpu", "vram", "ram", "shaders"}, ShadersOffered: true}
 	s.Recording = DefaultRecordingSettings()
@@ -283,6 +286,10 @@ func LoadSettings(p *Paths) (*SettingsStore, error) {
 			st.s.PerfMonitor.Metrics = append(st.s.PerfMonitor.Metrics, "shaders")
 		}
 		st.s.PerfMonitor.ShadersOffered, changed = true, true
+	}
+	if st.s.Kbm.Global.Bindings == nil { // 0.9.8: keyboard and mouse controls
+		st.s.Kbm.Global = defaultKbm()
+		changed = true
 	}
 	if st.s.PerfMonitor.Density == "" { // 0.9.8: the layout becomes a density
 		st.s.PerfMonitor.Density = map[string]string{"fps": "compact"}[st.s.PerfMonitor.Layout]

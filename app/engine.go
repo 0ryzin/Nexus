@@ -279,6 +279,10 @@ func (e *Emulator) writeSessionConfig(g *Game, pr *Profile) (string, error) {
 		}
 		if input := e.inputProfileFor(g, pr); input != "" {
 			ini.Set("Controls", "player_0_profile_name", input)
+		} else {
+			// keyboard and mouse for player 1 (kbm.go): the game's profile, else the global one
+			kp, _ := e.app.KbmFor(g)
+			writeKbm(ini, kp)
 		}
 	}
 	// NVIDIA Smooth Motion (smoothmotion.go) replaces the built-in frame generation for the session
@@ -509,6 +513,10 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 		RevealOnRequest: true, RevealTimeoutMs: 1500, Controllers: e.app.Controllers.ForSession(pr)}
 	if isSwitch2Title(g.TitleID) {
 		e.app.Log.Print(switch2SessionSummary(g, cfg, req.Contents))
+	}
+	if req.AutoMapController {
+		kp, _ := e.app.KbmFor(g)
+		req.Kbm = kp.request()
 	}
 	// Linux: with recording on, the game window uses X11 (XWayland on a Wayland desktop) so NEXUS
 	// can record it (capture_linux.go); gamescope is X11 already

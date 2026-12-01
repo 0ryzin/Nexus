@@ -126,6 +126,20 @@ NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is i
   that use it and what it unlocks or saves there (from the open amiibo database, kept for offline
   use), with the games in your library first.
 
+- **Keyboard and mouse, PC-style (Settings › Keyboard & mouse).** W A S D move, the mouse turns
+  the camera, the mouse buttons and keys press the Switch buttons (E = A, Space = B, F = X, R = Y,
+  Q/C = L/R, right/left click = ZL/ZR, Left Ctrl walks, Left Shift = left stick click, the wheel
+  works as a button). Mouse look always on (Esc or Alt frees the cursor, a click takes it back),
+  toggled with F8, or while the right button is held; horizontal and vertical sensitivity,
+  invert, smoothing. A free cursor touches the screen. Every binding can be changed by pressing
+  the key or button (or chosen from a list with a controller); keys used twice or taken by NEXUS
+  shortcuts are shown; Restore default controls; named profiles with import and export; a game
+  can use a profile of its own (Game Settings › Controls). Keyboard and mouse are Player 1 when no
+  controller is, or always with an option (controllers then start at Player 2). The engine
+  captures the mouse while the game window has focus and releases it when focus is lost (engine
+  patch 0055). The mouse camera drives the right stick, so the turning speed depends on each game.
+  **Not yet tried with a game or on the Steam Deck / PC.**
+
 - **Library groups.** All Software has a row of groups: All, Favourites and your own groups (the
   same folders as on Home). New group makes one; a game's Options › Organise adds it to a group,
   moves it or removes it; a group's Options (or right-click) renames or deletes it. Deleting a

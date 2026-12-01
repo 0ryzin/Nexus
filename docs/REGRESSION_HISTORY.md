@@ -5,6 +5,18 @@ Newest first.
 
 ## 0.9.8 (in development)
 
+### Keyboard and mouse: new risks to watch (engine patch 0055)
+- **What changed:** the engine captures the mouse (SDL relative mode) for the mouse camera and
+  sends the cursor as touch when free; keyboard bindings are written to the session ini for
+  player 1 when the game has no controller profile.
+- **Risks:** the cursor stuck hidden after a game (capture is released on focus loss and at
+  shutdown); Esc taken by the game instead of freeing the mouse; a controller profile chosen for
+  a game replaces the keyboard bindings (by design: the profile wins).
+- **Tests:** `kbm_test.go` (bindings to engine parameters, conflicts, NEXUS shortcuts, profile
+  rename/delete), `tools/uitest/kbm_settings.py` (capture, conflict, profile per game, restore).
+- **Recognise:** no cursor after closing a game (press Alt, or click outside), or a key doing two
+  things (Settings › Keyboard & mouse lists keys used twice).
+
 ### Windows: NEXUS closed at game start (engine shader cache, 20 Nov crash report)
 - **Diagnosis:** the crash report decoded with the 0.8.1 engine's symbols:
   `__scrt_throw_std_bad_alloc ← new ← vector insert ← EncodeRecord ← CompactLog ← CacheWriter::Run`.

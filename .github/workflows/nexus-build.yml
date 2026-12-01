@@ -69,6 +69,7 @@ jobs:
           # last: it leaves a menu controller and users chosen in the shared test data
           NEXUS_HARDWARE= timeout 300 python3 tools/uitest/controller_prompts.py "$RUNNER_TEMP/nexus-ui" "$RUNNER_TEMP/uifix"
           NEXUS_HARDWARE= timeout 300 python3 tools/uitest/glass_nav.py "$RUNNER_TEMP/nexus-ui" "$RUNNER_TEMP/uifix"
+          NEXUS_HARDWARE= timeout 300 python3 tools/uitest/kbm_settings.py "$RUNNER_TEMP/nexus-ui" "$RUNNER_TEMP/uifix"
           NEXUS_HARDWARE= timeout 300 python3 tools/uitest/library_groups.py "$RUNNER_TEMP/nexus-ui" "$RUNNER_TEMP/uifix"
           NEXUS_HARDWARE= timeout 300 python3 tools/uitest/game_request.py "$RUNNER_TEMP/nexus-ui" "$RUNNER_TEMP/uifix"
           NEXUS_HARDWARE= timeout 300 python3 tools/uitest/perf_monitor.py "$RUNNER_TEMP/nexus-ui" "$RUNNER_TEMP/uifix"

@@ -17,6 +17,7 @@ type SettingsView struct {
 	Game          *Game             `json:"game,omitempty"`
 	Overrides     map[string]string `json:"overrides"`
 	InputProfile  string            `json:"inputProfile"`
+	KbmProfile    string            `json:"kbmProfile"`
 	Emulator      string            `json:"emulator"`
 	Effective     string            `json:"effective"`
 	Compat        *CompatView       `json:"compat,omitempty"`
@@ -65,6 +66,7 @@ func (e *Emulator) GameSettingsView(g Game) SettingsView {
 		v.Overrides = map[string]string{}
 	}
 	v.InputProfile = p.InputProfile
+	v.KbmProfile = p.KbmProfile
 	v.Emulator, v.Effective = "", engineID
 	c := e.app.Compat.Get(g.Key)
 	v.Compat = &c

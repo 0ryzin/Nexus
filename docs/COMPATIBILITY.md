@@ -28,6 +28,18 @@ the mapped players. **Untested with real games and controllers**: Mario Kart 8 D
 Kart World are the intended checks (two pads, then a third added mid-game; Steam Deck controls
 plus an Xbox controller).
 
+## Keyboard and mouse (0.9.8, engine patch 0055)
+
+The mouse camera is the right stick: mouse movement is turned into stick movement by the engine's
+mouse driver, scaled by the sensitivity and decaying by the smoothing setting. Games that read the
+right stick for the camera (most 3D games) turn with it; games that aim with gyro or have their
+own camera rules turn at their own speeds, and some cap how fast the camera turns, so a fast
+flick can feel slower than on a PC game. Touch: the free cursor sends touches, so games and menus
+that take touch work with clicks. **Untested with real games** (intended checks: a 3D platformer
+camera, a shooter with stick aim, a touch menu) and on Wayland (the capture uses SDL's relative
+mouse mode; under XWayland it is expected to work, natively on Wayland it depends on the
+compositor).
+
 ## Known issues
 
 ### The Legend of Zelda: Ocarina of Time (Switch 2 edition, 0400486024DEC000) - black screen after loading a save

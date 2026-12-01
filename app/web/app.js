@@ -2520,6 +2520,7 @@ function settingRows(container, view, section, { mode, engine, save, filter }) {
         srcTag(r, !!view.inputProfile);
         addReset(r, { changed: () => !!view.inputProfile, def: () => 'the user’s controls', run: () => save({ inputProfile: '' }) });
         container.append(r);
+        if (view.game) { const kb = h('div'); container.append(kb); KbmUI.gameRow(kb, { key: view.game.key, kbmProfile: view.kbmProfile }); }
         continue;
       }
       if (id === 'audio.volume') {
@@ -3064,7 +3065,7 @@ const CATS = [
   ['-', 'General'], ['general', 'General'], ['users', 'Users'],
   ['-', 'Personalisation'], ['personalisation', 'Personalisation'],
   ['-', 'Games'], ['library', 'Game library'], ['emulator', 'Playing games'], ['savedata', 'Save data'], ['amiibo', 'Amiibo'], ['recording', 'Screen recording'],
-  ['-', 'Controllers'], ['controllers', 'Controllers'],
+  ['-', 'Controllers'], ['controllers', 'Controllers'], ['kbm', 'Keyboard & mouse'],
   ['-', 'Graphics & performance'], ['emusettings', 'Graphics & emulation'], ['shaders', 'Shader management'], ['perf', 'Performance monitor'],
   ['-', 'Accounts & cloud'], ['account', 'NEXUS Account & GitHub'],
   ['-', 'Advanced'], ['engine', 'NEXUS Engine'], ['sysfiles', 'System files'], ['system', 'Storage & data'],
@@ -3889,6 +3890,7 @@ const Panels = {
   account(p) { return AccountUI.panel(p); },
   amiibo(p) { return AmiiboUI.panel(p); },
   perf(p) { return renderPerfSettings(p); },
+  kbm(p) { return KbmUI.panel(p); },
   sync(p) { return renderSync(p); },
   home(p) { homeSettingsPanel(p); },
   // Appearance (themes, accent colour, wallpaper) and the Home screen, in one place

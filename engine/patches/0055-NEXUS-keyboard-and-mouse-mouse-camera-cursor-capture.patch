@@ -1,0 +1,294 @@
+From d49eb83c07cbc9ad6093907d37480aa6814f6051 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 15:27:03 +0000
+Subject: [PATCH] NEXUS: keyboard and mouse - mouse camera, cursor capture,
+ pointer, wheel buttons, KBM as player 1
+
+- Mouse camera: relative mouse mode, deltas (fractions kept, inversion) into the engine's mouse
+  panning stick; capture always (Esc frees until a click, Alt held frees), toggle (F8) or hold
+  (right button); released on focus loss, Home, background and at the end of the session.
+- While captured mouse buttons are game buttons, never touches; while free the cursor is a touch
+  pointer (menus), and cursor positions never reach the panning stick.
+- The wheel as two mouse buttons (task = up, extra = down), held 70 ms.
+- kbm.player1: keyboard and mouse stay player 1, controllers play from player 2.
+Uses the yuzu/Lichii input layer (mouse panning, touch) (GPL-3.0).
+---
+ src/nexus_engine/nexus_engine.cpp | 191 ++++++++++++++++++++++++++++--
+ 1 file changed, 183 insertions(+), 8 deletions(-)
+
+diff --git a/src/nexus_engine/nexus_engine.cpp b/src/nexus_engine/nexus_engine.cpp
+index ef2db25f9..143bc2b46 100644
+--- a/src/nexus_engine/nexus_engine.cpp
++++ b/src/nexus_engine/nexus_engine.cpp
+@@ -59,6 +59,7 @@
+ #include "core/hle/service/am/frontend/applets.h"
+ #include "core/hle/service/filesystem/filesystem.h"
+ #include "core/loader/loader.h"
++#include "input_common/drivers/mouse.h"
+ #include "input_common/main.h"
+ #include "input_common/drivers/virtual_amiibo.h"
+ #include "network/network.h"
+@@ -161,6 +162,19 @@ struct Request {
+     // NEXUS 0.9.8: start one of the firmware's applets instead of a game ("miiEdit": the
+     // Switch's Mii Maker, from the firmware installed in the engine's NAND)
+     std::string applet;
++    // NEXUS 0.9.8 keyboard and mouse: a mouse camera (relative mouse, fed to the engine's mouse
++    // panning stick), how the cursor is taken ("always": while the game window has focus; Esc
++    // or holding Alt frees it, a click takes it again; "toggle": F8; "hold": while the right
++    // mouse button is held), inversion, the mouse as a touch pointer while the cursor is free,
++    // and keyboard and mouse as player 1 with controllers from player 2
++    struct Kbm {
++        bool mouse_camera{false};
++        std::string look{"always"};
++        bool invert_x{false};
++        bool invert_y{false};
++        bool pointer{true};
++        bool player1{false};
++    } kbm;
+ };
+ 
+ struct Engine {
+@@ -631,7 +645,7 @@ void MapPlayer(InputCommon::InputSubsystem& input, std::size_t index, const Comm
+ void AutoMapController(InputCommon::InputSubsystem& input, Core::System& system,
+                        const std::map<std::string, std::string>& button_map,
+                        const std::string& controller_type,
+-                       const std::vector<std::pair<std::string, int>>& wanted) {
++                       const std::vector<std::pair<std::string, int>>& wanted, std::size_t first = 0) {
+     std::vector<Common::ParamPackage> pads;
+     for (int attempt = 0; attempt < 25; ++attempt) { // SDL reports pads asynchronously
+         pads.clear();
+@@ -679,12 +693,14 @@ void AutoMapController(InputCommon::InputSubsystem& input, Core::System& system,
+     if (order.empty()) {
+         order.push_back(pads.front());
+     }
+-    const std::size_t players = std::min<std::size_t>(order.size(), 8);
++    // first = 1: keyboard and mouse stay player 1 and controllers play from player 2 (0.9.8)
++    const std::size_t players = std::min<std::size_t>(order.size() + first, 8);
+     std::vector<Engine::MappedPad> mapped;
+-    for (std::size_t i = 0; i < players; ++i) {
+-        MapPlayer(input, i, order[i], button_map, controller_type);
+-        mapped.push_back({static_cast<int>(i) + 1, order[i].Get("guid", ""), order[i].Get("port", 0),
+-                          order[i].Get("display", "controller")});
++    for (std::size_t i = first; i < players; ++i) {
++        const auto& pad = order[i - first];
++        MapPlayer(input, i, pad, button_map, controller_type);
++        mapped.push_back({static_cast<int>(i) + 1, pad.Get("guid", ""), pad.Get("port", 0),
++                          pad.Get("display", "controller")});
+     }
+     // players NEXUS no longer gives a controller leave the game (players 2-8; player 1 always has
+     // a controller here)
+@@ -1041,7 +1057,8 @@ void RunSession(Request req) {
+         // player 1's keyboard layout, to go back to when the last controller is disconnected
+         const auto keyboard_player = Settings::values.players.GetValue()[0];
+         if (req.auto_map_controller) {
+-            AutoMapController(input, system, req.button_map, req.controller_type, req.controllers);
++            AutoMapController(input, system, req.button_map, req.controller_type, req.controllers,
++                              req.kbm.player1 ? 1 : 0);
+         }
+         ReserveSystemButtons(system, req.home_button, req.capture_button);
+         {
+@@ -1200,6 +1217,37 @@ void RunSession(Request req) {
+         // hold of 0.8 s starts or stops a recording (as on a Switch); NEXUS 0.9.8
+         auto capture_down = std::chrono::steady_clock::time_point{};
+         bool capture_held = false;
++        // keyboard and mouse (0.9.8): the mouse camera's capture state
++        bool look_on = false;          // relative mouse mode: the mouse turns the camera
++        bool look_freed = false;       // "always": Esc freed the cursor until the next click
++        bool look_toggled = false;     // "toggle": F8 turned mouse look on
++        bool look_hold = false;        // "hold": the right mouse button is held
++        float look_acc_x = 0, look_acc_y = 0;
++        std::array<std::chrono::steady_clock::time_point, 2> wheel_release{}; // up, down
++        const auto touch_at = [&](float x, float y) {
++            int w = 0, h = 0;
++            SDL_GetWindowSize(window->GetSDLWindow(), &w, &h);
++            return std::pair<float, float>{std::clamp(w > 0 ? x / w : 0.f, 0.f, 1.f),
++                                           std::clamp(h > 0 ? y / h : 0.f, 0.f, 1.f)};
++        };
++        const auto set_look = [&](bool on) {
++            if (on == look_on) {
++                return;
++            }
++            look_on = on;
++            SDL_SetWindowRelativeMouseMode(window->GetSDLWindow(), on);
++            look_acc_x = look_acc_y = 0;
++            if (!on) {
++                if (auto* m = input.GetMouse()) { // the camera stops; no button stays held
++                    for (auto b : {InputCommon::MouseButton::Left, InputCommon::MouseButton::Right,
++                                   InputCommon::MouseButton::Wheel}) {
++                        m->ReleaseButton(b);
++                    }
++                    m->NotifyChanged();
++                }
++            }
++            LOG_INFO(Frontend, "NEXUS Engine: mouse camera {}", on ? "captured" : "released");
++        };
+         // Event loop: input, window events, live volume, stop requests.
+         int applied_volume = e.volume.load();
+         while (!e.stop_requested && window->IsOpen()) {
+@@ -1274,6 +1322,94 @@ void RunSession(Request req) {
+                         }
+                         continue;
+                     }
++                    // keyboard and mouse (0.9.8)
++                    if (req.kbm.mouse_camera) {
++                        auto* mouse = input.GetMouse();
++                        if (key && event.key.scancode == SDL_SCANCODE_ESCAPE && look_on && req.kbm.look == "always") {
++                            if (key_down) {
++                                look_freed = true; // the cursor is free until the next click
++                            }
++                            continue;
++                        }
++                        if (key && event.key.scancode == SDL_SCANCODE_F8 && req.kbm.look == "toggle") {
++                            if (key_down) {
++                                look_toggled = !look_toggled;
++                            }
++                            continue;
++                        }
++                        if (event.type == SDL_EVENT_MOUSE_MOTION && look_on && mouse) {
++                            look_acc_x += event.motion.xrel;
++                            look_acc_y += event.motion.yrel;
++                            const int dx = static_cast<int>(look_acc_x), dy = static_cast<int>(look_acc_y);
++                            look_acc_x -= dx;
++                            look_acc_y -= dy;
++                            if (dx != 0 || dy != 0) {
++                                mouse->Move(req.kbm.invert_x ? -dx : dx, req.kbm.invert_y ? -dy : dy, 0, 0);
++                                mouse->NotifyChanged();
++                            }
++                            continue;
++                        }
++                        if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
++                            event.button.which != SDL_TOUCH_MOUSEID && mouse) {
++                            const bool down = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
++                            if (req.kbm.look == "hold" && event.button.button == SDL_BUTTON_RIGHT) {
++                                look_hold = down;
++                                continue;
++                            }
++                            if (!look_on && down && req.kbm.look == "always" && look_freed) {
++                                look_freed = false; // a click on the game takes the cursor again
++                                continue;
++                            }
++                            if (look_on) { // a game button, never a touch while aiming
++                                const auto b = [](u8 sdl) {
++                                    switch (sdl) {
++                                    case SDL_BUTTON_LEFT: return InputCommon::MouseButton::Left;
++                                    case SDL_BUTTON_RIGHT: return InputCommon::MouseButton::Right;
++                                    case SDL_BUTTON_MIDDLE: return InputCommon::MouseButton::Wheel;
++                                    case SDL_BUTTON_X1: return InputCommon::MouseButton::Backward;
++                                    case SDL_BUTTON_X2: return InputCommon::MouseButton::Forward;
++                                    default: return InputCommon::MouseButton::Undefined;
++                                    }
++                                }(event.button.button);
++                                if (down) {
++                                    mouse->PressButton(0, 0, b);
++                                } else {
++                                    mouse->ReleaseButton(b);
++                                }
++                                mouse->NotifyChanged();
++                                continue;
++                            }
++                            if (req.kbm.pointer) { // the free cursor touches the screen (menus)
++                                const auto [tx, ty] = touch_at(event.button.x, event.button.y);
++                                if (down) {
++                                    mouse->PressTouchButton(tx, ty, InputCommon::MouseButton::Left);
++                                } else {
++                                    mouse->ReleaseButton(InputCommon::MouseButton::Left);
++                                }
++                                mouse->NotifyChanged();
++                            }
++                            continue;
++                        }
++                        if (event.type == SDL_EVENT_MOUSE_MOTION && mouse) {
++                            // never into Move(): with panning on, a cursor position would turn the camera
++                            if (req.kbm.pointer) {
++                                const auto [tx, ty] = touch_at(event.motion.x, event.motion.y);
++                                mouse->TouchMove(tx, ty);
++                                mouse->NotifyChanged();
++                            }
++                            continue;
++                        }
++                    }
++                    if (event.type == SDL_EVENT_MOUSE_WHEEL && event.wheel.y != 0) {
++                        // the wheel as two buttons (mouse "task" = up, "extra" = down), held briefly
++                        if (auto* mouse = input.GetMouse()) {
++                            const bool up = event.wheel.y > 0;
++                            mouse->PressButton(0, 0, up ? InputCommon::MouseButton::Task : InputCommon::MouseButton::Extra);
++                            mouse->NotifyChanged();
++                            wheel_release[up ? 0 : 1] = std::chrono::steady_clock::now() + std::chrono::milliseconds(70);
++                        }
++                        continue;
++                    }
+                     window->OnEvent(event);
+                     if (req.auto_map_controller &&
+                         (event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED)) {
+@@ -1281,6 +1417,32 @@ void RunSession(Request req) {
+                     }
+                 } while (SDL_PollEvent(&event));
+             }
++            if (req.kbm.mouse_camera) {
++                const bool focused = (SDL_GetWindowFlags(window->GetSDLWindow()) & SDL_WINDOW_INPUT_FOCUS) != 0;
++                const bool alt = (SDL_GetModState() & SDL_KMOD_ALT) != 0; // held: a free cursor
++                bool want = e.shown && !e.suspended && !e.background && focused && !alt;
++                if (req.kbm.look == "toggle") {
++                    want = want && look_toggled;
++                } else if (req.kbm.look == "hold") {
++                    want = want && look_hold;
++                } else {
++                    want = want && !look_freed;
++                }
++                if (!focused) {
++                    look_hold = false; // alt-tab: nothing stays held
++                }
++                set_look(want);
++            }
++            for (int w = 0; w < 2; ++w) {
++                if (wheel_release[w] != std::chrono::steady_clock::time_point{} &&
++                    std::chrono::steady_clock::now() >= wheel_release[w]) {
++                    wheel_release[w] = {};
++                    if (auto* mouse = input.GetMouse()) {
++                        mouse->ReleaseButton(w == 0 ? InputCommon::MouseButton::Task : InputCommon::MouseButton::Extra);
++                        mouse->NotifyChanged();
++                    }
++                }
++            }
+             if (capture_down != std::chrono::steady_clock::time_point{} && !capture_held &&
+                 std::chrono::steady_clock::now() - capture_down >= std::chrono::milliseconds(800)) {
+                 capture_held = true; // the release then takes no screenshot
+@@ -1304,7 +1466,8 @@ void RunSession(Request req) {
+                     return engine == "sdl" || engine == "joycon" || engine == "gcpad";
+                 });
+                 if (any_pad) {
+-                    AutoMapController(input, system, req.button_map, req.controller_type, req.controllers);
++                    AutoMapController(input, system, req.button_map, req.controller_type, req.controllers,
++                              req.kbm.player1 ? 1 : 0);
+                 } else {
+                     Settings::values.players.GetValue()[0] = keyboard_player;
+                     Settings::values.players.GetValue()[0].connected = true;
+@@ -1448,6 +1611,9 @@ void RunSession(Request req) {
+             system.ShutdownMainProcess();
+         }
+         e.window_handle = nullptr;
++        if (window) {
++            SDL_SetWindowRelativeMouseMode(window->GetSDLWindow(), false); // the cursor is the user's again
++        }
+         SDL_SetEventFilter(nullptr, nullptr);
+         e.background = false;
+         e.amiibo_state = 0;
+@@ -1692,6 +1858,15 @@ NEXUS_API int32_t nexus_engine_start(const char* request_json) {
+         req.embed = j.value("embed", false);
+         req.prefer_x11 = j.value("preferX11", false);
+         req.applet = j.value("applet", std::string{});
++        if (j.contains("kbm") && j["kbm"].is_object()) {
++            const auto& k = j["kbm"];
++            req.kbm.mouse_camera = k.value("mouseCamera", false);
++            req.kbm.look = k.value("look", std::string{"always"});
++            req.kbm.invert_x = k.value("invertX", false);
++            req.kbm.invert_y = k.value("invertY", false);
++            req.kbm.pointer = k.value("pointer", true);
++            req.kbm.player1 = k.value("player1", false);
++        }
+         if (const auto it = j.find("saveFolders"); it != j.end() && it->is_object()) {
+             for (const auto& [k, v] : it->items()) {
+                 const u64 id = std::strtoull(k.c_str(), nullptr, 16);
+-- 
+2.43.0
+
