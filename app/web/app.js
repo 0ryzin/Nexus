@@ -1141,6 +1141,17 @@ async function selectProfile(id) {
   S.settings.lastProfileId = id;
   await loadGames();
   goHome();
+  takeGameRequest();
+}
+
+// a game asked for from outside (its Steam entry, --game): started once a user is chosen and no
+// other game runs; otherwise it waits (0.9.8)
+async function takeGameRequest() {
+  if (!S.profile || S.playing || S.screen === 'who') return;
+  try {
+    const r = await api('/api/game-request/take', { body: {} });
+    if (r.key && gameByKey(r.key)) launchGame(r.key);
+  } catch { }
 }
 
 async function createProfileFlow() {
@@ -2626,6 +2637,13 @@ async function gameConfig(key, startSection = 'general') {
         h('dt', {}, 'Type'), h('dd', {}, kind),
         h('dt', {}, 'File'), h('dd', {}, `${ext} · ${fmtBytes(g.size)}`)));
       body.append(rowToggle('Performance monitor in this game', perfOn(g.key), v => perfToggleGame(g.key, v), 'The FPS / CPU / GPU bar while you play (Settings \u203a Performance Monitor).'));
+      if (S.platform?.platform === 'linux') body.append(rowButton('Add to Steam', { sub: 'Its own entry in your Steam library (and Steam Deck Gaming Mode), with this game\u2019s name and icon. It starts NEXUS straight into the game.', onClick: async () => {
+        if (!await confirmDlg(`Add ${g.title} to Steam?`, 'NEXUS adds one entry for this game to your Steam library\u2019s non-Steam games, with its icon. Your other games and shortcuts are not changed, and a backup of Steam\u2019s shortcut file is kept.\n\nSteam must be closed first (Desktop Mode: Steam \u203a Exit). Start Steam again afterwards.', 'Add to Steam')) return;
+        try {
+          const r = await api('/api/steam/game', { body: { key: g.key } });
+          toast(r.added?.length ? `${g.title} is in Steam. Start Steam to see it.` : `${g.title} is already in Steam`, I.check, 5000);
+        } catch (e) { alertDlg('Add to Steam', e.message); }
+      } }));
       body.append(h('h3', {}, 'Compatibility'));
       body.append(compatRow(view.compat, g, r => { view.compat = r; drawBody(); }));
       body.append(h('h3', {}, 'Optimise for my device'));
@@ -4004,7 +4022,7 @@ async function steamOffer() {
   if (missing && !st.offered?.art) {
     const add = await confirmDlg('Add NEXUS artwork to Steam?', 'NEXUS is in your Steam library without its artwork. NEXUS can copy its library images (tile, wide tile, header, logo) into Steam\u2019s custom artwork folder for that entry; your other games and images you set yourself are not changed. Restart Steam to see them.', 'Add artwork');
     api('/api/steam/offered', { body: { what: 'art' } }).catch(() => { });
-    if (add) { try { const r = await api('/api/steam/artwork', { body: {} }); toast(r.installed ? 'Artwork added. Restart Steam to see it.' : 'Your own artwork is already set', I.check, 5000); } catch (e) { alertDlg('Steam artwork', e.message); } }
+    if (add) { try { const r = await api('/api/steam/artwork', { body: {} }); if (r.note) alertDlg('Steam artwork', (r.installed ? 'Artwork added. ' : '') + r.note); else toast(r.installed || r.icons ? 'Artwork added. Restart Steam to see it.' : 'Your own artwork is already set', I.check, 5000); } catch (e) { alertDlg('Steam artwork', e.message); } }
   }
 }
 // Steam (Linux): app menu entry and library artwork, each only on request (steam.go)
@@ -4048,7 +4066,7 @@ function steamRows(p) {
         : 'Add NEXUS to Steam first (Steam \u203a Games \u203a Add a Non-Steam Game \u203a NEXUS, after adding it to the app menu above), then come back here.',
       onClick: async () => {
         if (!await confirmDlg('Add NEXUS artwork to Steam?', 'NEXUS copies five images (library tile, wide tile, header, logo, icon) into Steam\u2019s custom artwork folder for its own entry. Steam\u2019s other files and your other games are not changed, and images you set yourself are kept.', 'Add artwork')) return;
-        try { const r = await api('/api/steam/artwork', { body: {} }); draw(r.status); toast(r.installed ? 'Artwork added. Restart Steam to see it.' : 'Your own artwork is already set', I.check, 5000); } catch (e) { alertDlg('Steam artwork', e.message); }
+        try { const r = await api('/api/steam/artwork', { body: {} }); draw(r.status); if (r.note) alertDlg('Steam artwork', (r.installed ? 'Artwork added. ' : '') + r.note); else toast(r.installed || r.icons ? 'Artwork added. Restart Steam to see it.' : 'Your own artwork is already set', I.check, 5000); } catch (e) { alertDlg('Steam artwork', e.message); }
       } }));
   };
   api('/api/steam').then(st => { draw(st); if (st.iconPath) box.after(h('p', { class: 'note' }, `The shortcut\u2019s own small icon is Steam\u2019s to set: added from the app menu it uses NEXUS\u2019s icon; added another way (right-click \u203a Add to Steam), set it in Steam \u203a NEXUS \u203a Properties \u203a the icon square, choosing ${st.iconPath}.`)); }).catch(() => { });
@@ -5080,6 +5098,7 @@ function connectEvents() {
         toast(`Recording saved${m.data.title ? ' · ' + m.data.title : ''} (${fmtDur(m.data.seconds)})`, I.media, 3500);
         if (S.screen === 'media') { await Media.load(); Media.render(); }
         break;
+      case 'launch.request': if (m.data.error) alertDlg('Game not found', m.data.error); else takeGameRequest(); break;
       case 'recording.failed': RecUI.stop(); Sound.play('error'); alertDlg('The recording could not be made', m.data.error || 'Unknown error.'); break;
       case 'saves.import': SaveImportUI.update(m.data); break;
       case 'amiibo.scanning': AmiiboUI.scanning(m.data); break;
@@ -5852,6 +5871,7 @@ function markStartup(name, detail) {
   const home = $('#home');
   if (S.anim !== 'off') home.classList.add('intro');
   show('home', { initial: $('#tiles .tile'), anim: false });
+  setTimeout(takeGameRequest, 300); // started from a game's Steam entry
   if (S.anim !== 'off') {
     requestAnimationFrame(() => { home.classList.remove('intro'); home.classList.add('build'); setTimeout(() => home.classList.remove('build'), 2200); });
     if (S.settings.startup?.sound ?? true) {

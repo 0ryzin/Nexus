@@ -144,6 +144,8 @@ func (p *Paths) Ensure() error {
 
 // App wires every subsystem together.
 type App struct {
+	launchReqMu sync.Mutex
+	launchReq   string // a game asked for with --game, not started yet (steam_game.go)
 	saveMigrationErr string // shown in Save Data when the 0.3.0 save conversion could not run
 	updateFailed     string // an update was rolled back (shown once in Settings › Updates)
 	crashMu          sync.Mutex

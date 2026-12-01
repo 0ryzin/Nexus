@@ -99,6 +99,17 @@ NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is i
   game title, NEXUS version. Unmeasured values stay N/A. The settings preview no longer freezes
   after a change.
 
+- **Steam: NEXUS's small icon.** Steam takes a non-Steam entry's small square icon from the
+  entry itself, not from the artwork folder, so a NEXUS entry added by hand had none. Add
+  artwork now also fills that empty field for NEXUS's own entries (Steam closed; the list is
+  backed up and checked; an icon you chose is kept).
+- **Games in Steam.** A game's General settings (Linux, Steam Deck) has Add to Steam: its own
+  entry with the game's name and icon, which starts NEXUS straight into the game (`--game`), or
+  hands the game to a NEXUS that is already open. Added once; NEXUS's artwork never goes onto a
+  game's entry. Moving NEXUS to a new AppImage also updates game entries.
+- **Artwork for games known from an update or DLC** is looked up by the base game's Title ID
+  (an update's own ID has no game artwork in the databases).
+
 ## 0.9.3 — private test build
 
 - **Account page and Home account indicator no longer go blank.** They waited for the count of

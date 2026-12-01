@@ -141,3 +141,12 @@ func TestArtworkDatabaseOffline(t *testing.T) {
 		t.Fatal("source should say local database")
 	}
 }
+
+func TestArtTitleIDUsesTheBaseGame(t *testing.T) {
+	for in, want := range map[string]string{"0100AAAA00010800": "0100AAAA00010000", "0100aaaa00011001": "0100AAAA00010000",
+		"0400486024DEC000": "0400486024DEC000", "0400486024DEC800": "0400486024DEC000", "bad": "bad"} {
+		if got := artTitleID(in); got != want {
+			t.Errorf("%s: %s, want %s", in, got, want)
+		}
+	}
+}

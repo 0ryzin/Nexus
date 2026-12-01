@@ -60,6 +60,11 @@ func vdfPutInt(b *bytes.Buffer, key string, v uint32) {
 
 // shortcutEntry is one shortcut, as Steam writes it, under the given index key.
 func shortcutEntry(index int, appID uint32, name, exe, dir, icon string) []byte {
+	return shortcutEntryWith(index, appID, name, exe, dir, icon, "")
+}
+
+// shortcutEntryWith: an entry with launch options (a game's entry: --game <key>).
+func shortcutEntryWith(index int, appID uint32, name, exe, dir, icon, launch string) []byte {
 	var b bytes.Buffer
 	b.WriteByte(0x00)
 	b.WriteString(strconv.Itoa(index))
@@ -70,7 +75,7 @@ func shortcutEntry(index int, appID uint32, name, exe, dir, icon string) []byte 
 	vdfPutStr(&b, "StartDir", dir)
 	vdfPutStr(&b, "icon", icon)
 	vdfPutStr(&b, "ShortcutPath", "")
-	vdfPutStr(&b, "LaunchOptions", "")
+	vdfPutStr(&b, "LaunchOptions", launch)
 	vdfPutInt(&b, "IsHidden", 0)
 	vdfPutInt(&b, "AllowDesktopConfig", 1)
 	vdfPutInt(&b, "AllowOverlay", 1)
@@ -93,6 +98,10 @@ var emptyShortcuts = []byte("\x00shortcuts\x00\x08\x08")
 // appendShortcut returns the file with the entry added before its two closing bytes; existing
 // bytes are untouched. The index is one more than the highest one in the list.
 func appendShortcut(file []byte, appID uint32, name, exe, dir, icon string) ([]byte, error) {
+	return appendShortcutWith(file, appID, name, exe, dir, icon, "")
+}
+
+func appendShortcutWith(file []byte, appID uint32, name, exe, dir, icon, launch string) ([]byte, error) {
 	if len(file) == 0 {
 		file = emptyShortcuts
 	}
@@ -105,7 +114,7 @@ func appendShortcut(file []byte, appID uint32, name, exe, dir, icon string) ([]b
 	}
 	out := make([]byte, 0, len(file)+512)
 	out = append(out, file[:len(file)-2]...)
-	out = append(out, shortcutEntry(next, appID, name, exe, dir, icon)...)
+	out = append(out, shortcutEntryWith(next, appID, name, exe, dir, icon, launch)...)
 	out = append(out, 0x08, 0x08)
 	return out, nil
 }

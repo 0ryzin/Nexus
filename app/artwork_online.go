@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -267,9 +268,20 @@ func namesMatch(a, b string) bool {
 	return float64(common)/float64(min(len(ta), len(tb))) >= 0.5
 }
 
+// artTitleID: the base game's Title ID for artwork. An update's (…800) or add-on's ID has no game
+// artwork of its own in the databases (0.9.8: a game known only from an update package got none).
+func artTitleID(tid string) string {
+	v, err := strconv.ParseUint(strings.TrimSpace(tid), 16, 64)
+	if err != nil || len(strings.TrimSpace(tid)) != 16 {
+		return tid
+	}
+	base, _ := classifyID(v)
+	return fmt.Sprintf("%016X", base)
+}
+
 func (o *OnlineArtwork) lookup(g Game) (*onlineResult, error) {
 	s := o.app.Settings.Get()
-	tid := strings.ToUpper(g.TitleID)
+	tid := strings.ToUpper(artTitleID(g.TitleID))
 	// The Title ID read from the game's own header/ticket is exact, so the
 	// metadata's echoed ID is the main check. Names are compared when we have the
 	// game's real name, or when the ID itself only came from the file name.
@@ -363,7 +375,7 @@ func (o *OnlineArtwork) nlib(base, tid, localName, key string) (*onlineResult, e
 // fromDatabase serves a Title ID already in the local artwork database
 // (no network). Returns nil, nil when it isn't there.
 func (o *OnlineArtwork) fromDatabase(g Game) (*onlineResult, error) {
-	r, data, ok := o.lib.artCache().Get(g.TitleID)
+	r, data, ok := o.lib.artCache().Get(artTitleID(g.TitleID))
 	if !ok {
 		return nil, nil
 	}

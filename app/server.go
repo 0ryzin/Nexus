@@ -2797,13 +2797,36 @@ func (s *Server) routes() {
 		_, _ = a.InstallSteamArtwork()
 		writeJSON(w, map[string]any{"changed": n, "status": a.SteamStatus()})
 	})
+	// a game's own Steam entry and the --game request it makes (steam_game.go)
+	m.HandleFunc("POST /api/steam/game", func(w http.ResponseWriter, r *http.Request) {
+		var b struct{ Key string }
+		if err := readBody(r, &b); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		res, err := a.AddGameToSteam(b.Key)
+		if err != nil {
+			writeErr(w, 409, err)
+			return
+		}
+		writeJSON(w, res)
+	})
+	m.HandleFunc("POST /api/game-request/take", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{"key": a.TakeGameRequest()})
+	})
 	m.HandleFunc("POST /api/steam/artwork", func(w http.ResponseWriter, r *http.Request) {
 		n, err := a.InstallSteamArtwork()
 		if err != nil {
 			writeErr(w, 409, err)
 			return
 		}
-		writeJSON(w, map[string]any{"installed": n, "status": a.SteamStatus()})
+		// the small square icon comes from the shortcut itself (0.9.8)
+		icons, ierr := a.SetSteamIcons()
+		note := ""
+		if ierr != nil {
+			note = ierr.Error()
+		}
+		writeJSON(w, map[string]any{"installed": n, "icons": icons, "note": note, "status": a.SteamStatus()})
 	})
 	// game saves through the account (savesync.go)
 	m.HandleFunc("GET /api/saves/sync", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, a.SaveSync.Status()) })

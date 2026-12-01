@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"time"
 )
@@ -26,8 +27,28 @@ func main() {
 	if len(os.Args) >= 3 && os.Args[1] == "--engine-check" {
 		os.Exit(engineCheck(root, os.Args[2]))
 	}
+	if req := gameFromArgs(os.Args); req != "" {
+		// a game's Steam entry: if NEXUS is already open, it starts the game (Linux: through the
+		// single-instance socket; Windows: through a request file the running NEXUS watches)
+		singleInstanceGame = req
+		if runtime.GOOS == "windows" {
+			d, portable := resolveData(root)
+			sys := systemDirFor(d, portable)
+			_ = os.MkdirAll(sys, 0o755)
+			_ = os.WriteFile(gameRequestFile(sys)+".new", []byte(req), 0o644)
+		}
+	}
 	if !singleInstance(root) {
+		if runtime.GOOS == "windows" && singleInstanceGame != "" {
+			d, portable := resolveData(root)
+			sys := systemDirFor(d, portable)
+			_ = os.Rename(gameRequestFile(sys)+".new", gameRequestFile(sys))
+		}
 		return
+	}
+	if runtime.GOOS == "windows" && singleInstanceGame != "" { // this is the first NEXUS: no hand-over
+		d, portable := resolveData(root)
+		_ = os.Remove(gameRequestFile(systemDirFor(d, portable)) + ".new")
 	}
 	data, portable := resolveData(root)
 	port, _ := strconv.Atoi(os.Getenv("NEXUS_PORT"))
@@ -39,7 +60,8 @@ func main() {
 	defer core.Close()
 	app, url := core.App, core.URL
 	app.Log.Printf("startup: core ready after %v (pid %d)", time.Since(startupBegan).Round(time.Millisecond), os.Getpid())
-	go app.refreshSteamArtwork() // Linux: NEXUS's own Steam entries get this version's artwork
+	go app.refreshSteamArtwork()   // Linux: NEXUS's own Steam entries get this version's artwork
+	app.gameRequestsReady(os.Args) // --game from a game's Steam entry (steam_game.go)
 	runUI(app, url)
 	// make sure a running game isn't orphaned silently
 	if st := app.Emu.State(); st.Running {

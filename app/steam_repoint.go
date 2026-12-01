@@ -161,6 +161,131 @@ func repointShortcut(file []byte, appID uint32, exe, dir string) ([]byte, error)
 	return b, nil
 }
 
+// setShortcutIcon fills the "icon" field of the entry with this app ID when it is empty: Steam
+// takes a non-Steam shortcut's small square icon (library list, Gaming Mode's recent games) from
+// that field, not from the grid folder, so an entry added by hand has none (0.9.8). An icon the
+// user chose is never replaced. changed is false when there was nothing to do.
+func setShortcutIcon(file []byte, appID uint32, icon string) (out []byte, changed bool, err error) {
+	root, err := decodeVDF(file)
+	if err != nil {
+		return nil, false, err
+	}
+	var check bytes.Buffer
+	encodeVDF(root, &check)
+	if !bytes.Equal(check.Bytes()[:check.Len()-1], file) && !bytes.Equal(check.Bytes(), file) {
+		return nil, false, errors.New("Steam's shortcut list has a layout NEXUS does not recognise; nothing was changed")
+	}
+	for _, top := range root.items {
+		if top.typ != 0x00 || !strings.EqualFold(top.key, "shortcuts") {
+			continue
+		}
+		for _, e := range top.items {
+			isIt := false
+			for _, f := range e.items {
+				if f.typ == 0x02 && strings.EqualFold(f.key, "appid") && f.u32 == appID {
+					isIt = true
+				}
+			}
+			if !isIt {
+				continue
+			}
+			for _, f := range e.items {
+				if f.typ == 0x01 && strings.EqualFold(f.key, "icon") && strings.TrimSpace(f.str) == "" {
+					f.str, changed = icon, true
+				}
+			}
+		}
+	}
+	if !changed {
+		return file, false, nil
+	}
+	var buf bytes.Buffer
+	encodeVDF(root, &buf)
+	b := buf.Bytes()
+	if !bytes.Equal(check.Bytes(), file) {
+		b = b[:len(b)-1]
+	}
+	return b, true, nil
+}
+
+// SetSteamIcons gives NEXUS's own Steam entries without an icon the NEXUS icon (copied to Steam's
+// grid folder as <appid>_icon.png by InstallSteamArtwork). Steam must be closed (it writes its
+// list back when it exits); the list is backed up and checked after writing. Returns how many
+// entries got the icon.
+func (a *App) SetSteamIcons() (int, error) {
+	st := a.SteamStatus()
+	need := false
+	for _, u := range steamUserdata() {
+		b, err := os.ReadFile(filepath.Join(u, "config", "shortcuts.vdf"))
+		if err != nil {
+			continue
+		}
+		for _, sc := range parseShortcuts(b) {
+			if isNexusShortcut(sc, st.Launcher) && strings.TrimSpace(sc.icon) == "" {
+				need = true
+			}
+		}
+	}
+	if !need {
+		return 0, nil
+	}
+	if steamRunning() {
+		return 0, errors.New("Close Steam to also give NEXUS its small icon in the library (Steam keeps its shortcut list in memory while it runs), then choose Add artwork again.")
+	}
+	n := 0
+	for _, u := range steamUserdata() {
+		path := filepath.Join(u, "config", "shortcuts.vdf")
+		old, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		data, changed := old, 0
+		for _, sc := range parseShortcuts(old) {
+			if !isNexusShortcut(sc, st.Launcher) || strings.TrimSpace(sc.icon) != "" {
+				continue
+			}
+			icon := filepath.Join(u, "config", "grid", fmt.Sprintf("%d_icon.png", sc.appID))
+			if !fileExists(icon) {
+				icon = filepath.Join(a.Paths.Root, "Resources", "Steam", "icon.png")
+			}
+			next, ok, err := setShortcutIcon(data, sc.appID, icon)
+			if err != nil {
+				return n, err
+			}
+			if ok {
+				data, changed = next, changed+1
+			}
+		}
+		if changed == 0 {
+			continue
+		}
+		backup := path + ".nexus-backup-" + time.Now().Format("20060102-150405")
+		if err := os.WriteFile(backup, old, 0o644); err != nil {
+			return n, err
+		}
+		if err := writeFileAtomic(path, data); err != nil {
+			return n, err
+		}
+		back, _ := os.ReadFile(path)
+		before, after := parseShortcuts(old), parseShortcuts(back)
+		ok := len(before) == len(after)
+		for i := 0; ok && i < len(before); i++ {
+			b, a2 := before[i], after[i]
+			ok = b.appID == a2.appID && b.name == a2.name && b.exe == a2.exe
+			if !isNexusShortcut(b, st.Launcher) || b.icon != "" {
+				ok = ok && a2.icon == b.icon // nobody else's entry changes
+			}
+		}
+		if !ok {
+			_ = os.WriteFile(path, old, 0o644)
+			return n, errors.New("Steam's shortcut list did not read back as expected; the original was restored")
+		}
+		n += changed
+		a.Log.Printf("steam: small icon set for %d NEXUS entr%s of Steam user %s (backup %s)", changed, map[bool]string{true: "y", false: "ies"}[changed == 1], filepath.Base(u), backup)
+	}
+	return n, nil
+}
+
 // RepointSteamEntry points NEXUS's Steam entries that start another (older) NEXUS at this one.
 func (a *App) RepointSteamEntry() (int, error) {
 	st := a.SteamStatus()
@@ -181,7 +306,7 @@ func (a *App) RepointSteamEntry() (int, error) {
 		data := old
 		changed := 0
 		for _, sc := range parseShortcuts(old) {
-			if !isNexusShortcut(sc, st.Launcher) || strings.Trim(sc.exe, `"`) == st.Launcher {
+			if !startsNexus(sc, st.Launcher) || strings.Trim(sc.exe, `"`) == st.Launcher {
 				continue
 			}
 			next, err := repointShortcut(data, sc.appID, exe, dir)
@@ -210,7 +335,7 @@ func (a *App) RepointSteamEntry() (int, error) {
 			if before[i].appID != after[i].appID || before[i].name != after[i].name {
 				ok = false
 			}
-			if isNexusShortcut(before[i], st.Launcher) && strings.Trim(before[i].exe, `"`) != st.Launcher {
+			if startsNexus(before[i], st.Launcher) && strings.Trim(before[i].exe, `"`) != st.Launcher {
 				ok = ok && after[i].exe == exe
 			} else {
 				ok = ok && after[i].exe == before[i].exe

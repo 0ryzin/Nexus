@@ -68,6 +68,7 @@ jobs:
           NEXUS_HARDWARE= timeout 300 python3 tools/uitest/shader_data.py "$RUNNER_TEMP/nexus-ui" "$RUNNER_TEMP/uifix" "$RUNNER_TEMP/shfix"
           # last: it leaves a menu controller and users chosen in the shared test data
           NEXUS_HARDWARE= timeout 300 python3 tools/uitest/controller_prompts.py "$RUNNER_TEMP/nexus-ui" "$RUNNER_TEMP/uifix"
+          NEXUS_HARDWARE= timeout 300 python3 tools/uitest/game_request.py "$RUNNER_TEMP/nexus-ui" "$RUNNER_TEMP/uifix"
           NEXUS_HARDWARE= timeout 300 python3 tools/uitest/perf_monitor.py "$RUNNER_TEMP/nexus-ui" "$RUNNER_TEMP/uifix"
           NEXUS_HARDWARE= timeout 300 python3 tools/uitest/players_assign.py "$RUNNER_TEMP/nexus-ui" "$RUNNER_TEMP/uifix"
           # after it: fills the test data up to eight users

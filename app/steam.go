@@ -181,7 +181,16 @@ func (a *App) SteamStatus() SteamStatus {
 	return st
 }
 
+// isNexusShortcut: NEXUS's own entry (not a game's entry, which also starts NEXUS).
 func isNexusShortcut(sc vdfShortcut, launcher string) bool {
+	return startsNexus(sc, launcher) && !isGameShortcut(sc)
+}
+
+// isGameShortcut: a game's own Steam entry, which starts NEXUS with --game (0.9.8).
+func isGameShortcut(sc vdfShortcut) bool { return strings.Contains(sc.launch, "--game ") }
+
+// startsNexus: the entry starts NEXUS (this copy or another), for NEXUS itself or a game.
+func startsNexus(sc vdfShortcut, launcher string) bool {
 	exe := strings.Trim(sc.exe, `"`)
 	base := strings.ToLower(filepath.Base(exe))
 	return exe == launcher || strings.EqualFold(strings.TrimSpace(sc.name), "NEXUS") ||
@@ -280,8 +289,8 @@ func (a *App) refreshSteamArtwork() {
 // ---------------------------------------------------------------- shortcuts.vdf (binary VDF)
 
 type vdfShortcut struct {
-	appID     uint32
-	name, exe string
+	appID                   uint32
+	name, exe, icon, launch string
 }
 
 // parseShortcuts reads Steam's binary shortcuts.vdf: a map "shortcuts" of maps "0", "1", ...
@@ -336,6 +345,10 @@ func parseShortcuts(b []byte) []vdfShortcut {
 						cur.name = v
 					case "exe":
 						cur.exe = v
+					case "icon":
+						cur.icon = v
+					case "launchoptions":
+						cur.launch = v
 					}
 				}
 			case 0x02:

@@ -116,10 +116,12 @@ static void nx_free(char *p) { g_free(p); }
 import "C"
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -298,7 +300,11 @@ func singleInstance(root string) bool {
 	sum := sha256.Sum256([]byte(root))
 	name := "@nexus-" + hex.EncodeToString(sum[:8])
 	if c, err := net.DialTimeout("unix", name, time.Second); err == nil {
-		_, _ = c.Write([]byte("activate\n"))
+		msg := "activate\n"
+		if singleInstanceGame != "" { // a game's Steam entry: the open NEXUS starts it
+			msg = "game " + singleInstanceGame + "\n"
+		}
+		_, _ = c.Write([]byte(msg))
 		c.Close()
 		return false
 	}
@@ -312,7 +318,12 @@ func singleInstance(root string) bool {
 			if err != nil {
 				return
 			}
+			_ = c.SetReadDeadline(time.Now().Add(time.Second))
+			line, _ := bufio.NewReader(io.LimitReader(c, 600)).ReadString('\n')
 			c.Close()
+			if id, ok := strings.CutPrefix(strings.TrimSpace(line), "game "); ok && id != "" {
+				go forwardGameRequest(id)
+			}
 			if u := theGTK; u != nil {
 				u.Restore()
 			}
