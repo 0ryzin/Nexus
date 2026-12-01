@@ -570,6 +570,57 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 	return nil
 }
 
+// miiMakerTitleID: the firmware's Mii Maker (the MiiEdit library applet).
+const miiMakerTitleID = "0100000000001009"
+
+// LaunchMiiMaker starts the Switch's own Mii Maker from the firmware the user installed (engine
+// patch 0054): the real editor with its 3D Miis. The user's Miis are put in the engine's Mii
+// database first, and what the Mii Maker leaves there becomes the user's Miis afterwards
+// (SyncFromMiiMaker). No play time is counted.
+func (e *Emulator) LaunchMiiMaker(profileID string) error {
+	if st := e.State(); st.Running {
+		return &LaunchError{Code: "busy", Message: "Close the game first.", Detail: st.Title}
+	}
+	pr, ok := e.app.Profiles.Get(profileID)
+	if !ok {
+		return &LaunchError{Code: "no-user", Message: "Choose a user first."}
+	}
+	host, err := e.Host()
+	if err != nil {
+		return &LaunchError{Code: "no-engine", Message: "The NEXUS engine could not be loaded.", Detail: err.Error()}
+	}
+	if !e.FirmwarePresent() {
+		return &LaunchError{Code: "firmware", Message: "The Mii Maker is part of the Switch firmware.", Detail: "Add your firmware in Settings › System files, then try again."}
+	}
+	if err := e.app.Miis.PrepareForMiiMaker(profileID); err != nil {
+		return &LaunchError{Code: "miis", Message: "Your Miis could not be prepared for the Mii Maker.", Detail: err.Error()}
+	}
+	g := &Game{Title: "Mii Maker", TitleID: miiMakerTitleID}
+	cfg, err := e.writeSessionConfig(g, &pr)
+	if err != nil {
+		return &LaunchError{Code: "config", Message: "Could not prepare the settings.", Detail: err.Error()}
+	}
+	s := e.app.Settings.Get()
+	req := EngineRequest{Applet: "miiEdit", DataDir: e.DataDir(), ShaderDir: e.sharedForEngine(), TitleID: miiMakerTitleID, ConfigFile: cfg,
+		Title: "NEXUS — Mii Maker", Fullscreen: s.Emulator.Fullscreen, Volume: e.Volume(), OwnerWindow: e.app.UI.WindowHandle(),
+		AutoMapController: true, HomeKey: s.Emulator.HomeKey, HomeButton: s.Emulator.HomeButton, HomePaddles: s.Emulator.HomePaddles,
+		FullscreenKey: s.Emulator.FullscreenKey, RevealOnRequest: true, RevealTimeoutMs: 1500, Controllers: e.app.Controllers.ForSession(&pr)}
+	req.Embed = s.Emulator.GameWindow != "separate" && e.app.UI.Native() && req.OwnerWindow != 0
+	if req.Embed {
+		req.Fullscreen = false
+	}
+	layout, _, _ := e.EffectiveLayout(g, &pr)
+	req.ButtonMap, req.ControllerType = layout.Resolve(), layout.ControllerType
+	_ = os.MkdirAll(e.DataDir(), 0o755)
+	e.app.Log.Printf("engine: start the Mii Maker for %s", pr.Name)
+	st := RunState{Running: true, Phase: "starting", Stage: "preparing", Started: nowUnix(), ProfileID: profileID, Mode: "applet",
+		Title: "Mii Maker", Emulator: engineID, EmuName: "NEXUS", Volume: req.Volume}
+	if err := e.startEngine(host, req, st); err != nil {
+		return &LaunchError{Code: "start-failed", Message: "The NEXUS engine could not start the Mii Maker.", Detail: err.Error()}
+	}
+	return nil
+}
+
 // startEngine starts the session in the engine and follows it.
 func (e *Emulator) startEngine(host EngineHost, req EngineRequest, st RunState) error {
 	e.app.applyJoyConCompat()
@@ -577,7 +628,9 @@ func (e *Emulator) startEngine(host EngineHost, req EngineRequest, st RunState) 
 	if err := host.Start(req); err != nil {
 		return err
 	}
-	e.app.Profiles.RecordLaunch(st.ProfileID, st.GameKey, st.Title)
+	if st.Mode != "applet" { // the Mii Maker is not a game: no play time, no recent game
+		e.app.Profiles.RecordLaunch(st.ProfileID, st.GameKey, st.Title)
+	}
 	e.setState(st)
 	e.monitors.Add(1)
 	go func() { defer e.monitors.Done(); e.monitor(host, st, sessionFrameGenOn(req.ConfigFile)) }()
@@ -622,8 +675,10 @@ func (e *Emulator) monitor(host EngineHost, st RunState, frameGenOn bool) {
 		if !st.Suspended {
 			cur += time.Since(playStart)
 		}
-		e.app.Profiles.Checkpoint(&LiveSession{ProfileID: st.ProfileID, Key: st.GameKey, Title: st.Title,
-			Emulator: engineID, Start: sessionStart, LastSeen: sessionStart + int64(cur.Seconds())})
+		if st.Mode != "applet" {
+			e.app.Profiles.Checkpoint(&LiveSession{ProfileID: st.ProfileID, Key: st.GameKey, Title: st.Title,
+				Emulator: engineID, Start: sessionStart, LastSeen: sessionStart + int64(cur.Seconds())})
+		}
 	}
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
@@ -856,6 +911,16 @@ func (e *Emulator) monitor(host EngineHost, st RunState, frameGenOn bool) {
 		e.app.Log.Printf("engine: error while closing at the user's request (not a crash): %s %s", final.Code, final.Message)
 		crashed = false
 	}
+	if st.Mode == "applet" {
+		secs = 0
+		if e.app.Miis != nil && !crashed {
+			if n, err := e.app.Miis.SyncFromMiiMaker(st.ProfileID); err != nil {
+				e.app.Log.Printf("miis: not taken from the Mii Maker: %v", err)
+			} else {
+				e.app.Log.Printf("miis: %d Mii(s) after the Mii Maker", n)
+			}
+		}
+	}
 	if secs > 0 {
 		e.app.Profiles.AddSession(st.ProfileID, st.GameKey, st.Title, SessionRec{Start: sessionStart,
 			End: sessionStart + secs, Seconds: secs, Emulator: engineID, Crashed: crashed})
@@ -866,14 +931,16 @@ func (e *Emulator) monitor(host EngineHost, st RunState, frameGenOn bool) {
 	if e.app.Account != nil {
 		e.app.Account.Kick() // the game closed: play time and changes go to the account now
 	}
-	e.app.Compat.Record(st.GameKey, st.Title, gameSystem, sawGame, crashed, secs, final.Code)
+	if st.Mode != "applet" {
+		e.app.Compat.Record(st.GameKey, st.Title, gameSystem, sawGame, crashed, secs, final.Code)
+	}
 	if g, ok := e.app.Library.Get(st.GameKey); ok && g.TitleID != "" {
 		// the game's build and which mods applied, for Manage Mods (mods.go)
 		e.app.Content.LearnFromEngineLog(g.TitleID, filepath.Join(e.DataDir(), "log", "eden_log.txt"))
 	}
 	e.app.Log.Printf("engine: session ended state=%s code=%s after %s (played %ds)", final.State, final.Code,
 		time.Since(start).Round(time.Second), secs)
-	result := map[string]any{"gameKey": st.GameKey, "title": st.Title, "seconds": secs, "mode": "game", "emulator": engineID}
+	result := map[string]any{"gameKey": st.GameKey, "title": st.Title, "seconds": secs, "mode": firstNonEmpty(st.Mode, "game"), "emulator": engineID}
 	if crashed {
 		tail := tailFile(filepath.Join(e.DataDir(), "log", "eden_log.txt"), 12, func(l string) bool {
 			return strings.Contains(l, "<Error>") || strings.Contains(l, "<Critical>")

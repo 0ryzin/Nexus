@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/hex"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestMiiMatchesEngine: testdata/mii_engine_reference.bin was written by the engine's own Mii code
@@ -114,5 +117,60 @@ func TestMiiCollectionsPerUser(t *testing.T) {
 	}
 	if added, _, _ := a.Miis.Import(ann.ID, b); added != 1 {
 		t.Fatal("import into another user")
+	}
+}
+
+// TestMiiMaker (0.9.8): the firmware's Mii Maker gets exactly the user's Miis, and what it leaves
+// in the database becomes the user's Miis (edits, new and deleted ones); no play time is counted
+// and nothing starts without firmware.
+func TestMiiMaker(t *testing.T) {
+	app, _ := newTestApp(t, "")
+	t.Setenv("NEXUS_FAKE_PLAY", "60s")
+	p, _ := app.Profiles.Create("Kai", Avatar{Kind: "glyph"})
+	a, _ := app.Miis.Save(p.ID, Mii{Name: "Kai", Fields: baseMiiFields(false)})
+	b, _ := app.Miis.Save(p.ID, Mii{Name: "Old", Fields: baseMiiFields(true)})
+	if err := app.Emu.LaunchMiiMaker(p.ID); err == nil || !strings.Contains(err.Error()+fmt.Sprint(err), "firmware") {
+		t.Fatalf("without firmware: %v", err)
+	}
+	os.MkdirAll(app.Emu.FirmwareDir(), 0o755)
+	os.WriteFile(filepath.Join(app.Emu.FirmwareDir(), "x.nca"), []byte("fw"), 0o644)
+	if err := app.Emu.LaunchMiiMaker(p.ID); err != nil {
+		t.Fatal(err)
+	}
+	db, _ := os.ReadFile(app.Miis.engineDBPath())
+	in, _, err := parseMiiDatabase(db)
+	if err != nil || len(in) != 2 {
+		t.Fatalf("database for the Mii Maker: %d %v", len(in), err)
+	}
+	// "in the Mii Maker": Kai gets taller, Old is deleted, a new Mii is made
+	in[0].Fields["height"] = 120
+	in[0].Name = "Kai2"
+	nw := Mii{Name: "New", Fields: baseMiiFields(true), ID: newMiiID()}
+	out, _ := buildMiiDatabase([]Mii{in[0], nw})
+	os.WriteFile(app.Miis.engineDBPath(), out, 0o644)
+	time.Sleep(300 * time.Millisecond)
+	app.Emu.Stop(false)
+	for i := 0; i < 200 && app.Emu.State().Running; i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	c := app.Miis.Get(p.ID)
+	if len(c.Miis) != 2 {
+		t.Fatalf("after the Mii Maker: %+v", c.Miis)
+	}
+	var kai *Mii
+	for i := range c.Miis {
+		if c.Miis[i].ID == a.ID {
+			kai = &c.Miis[i]
+		}
+		if c.Miis[i].ID == b.ID {
+			t.Fatal("the Mii deleted in the Mii Maker is still there")
+		}
+	}
+	if kai == nil || kai.Name != "Kai2" || kai.Fields["height"] != 120 {
+		t.Fatalf("edit not taken: %+v", kai)
+	}
+	if st := app.Profiles.Stats(p.ID); len(st.Games) != 0 {
+		t.Fatal("play time counted for the Mii Maker")
 	}
 }

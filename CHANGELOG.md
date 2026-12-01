@@ -116,6 +116,12 @@ NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is i
   did not say why: Shader management and the game's information now show it, and Shader
   management can let the next start load them again.
 
+- **The Switch's own Mii Maker.** A user's Miis page has Open the Mii Maker: the firmware's real
+  editor with Miis in 3D (engine patch 0054; it needs the Switch firmware you added to NEXUS).
+  It shows that user's Miis, and when it closes, its Miis become that user's (edits, new and
+  deleted Miis; the previous collection is backed up). No play time is counted. The field editor
+  stays for people without firmware. Not yet tried with real firmware.
+
 ## 0.9.3 — private test build
 
 - **Account page and Home account indicator no longer go blank.** They waited for the count of

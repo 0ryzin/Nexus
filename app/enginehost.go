@@ -155,6 +155,8 @@ type EngineRequest struct {
 	Embed bool `json:"embed,omitempty"`
 	// PreferX11 (Linux, engine patch 0051): an X11 game window, so it can be recorded
 	PreferX11 bool `json:"preferX11,omitempty"`
+	// Applet (engine patch 0054): "miiEdit" starts the firmware's Mii Maker instead of Game
+	Applet string `json:"applet,omitempty"`
 	// CapturePaddles (engine patch 0052): back buttons acting as the capture button
 	CapturePaddles []string `json:"capturePaddles,omitempty"`
 }

@@ -67,16 +67,23 @@ const MiiUI = {
   async page(profileId) {
     const pr = S.profiles.find(p => p.id === profileId);
     return sheet(`Miis — ${pr?.name || ''}`, async (body, layer, rebuild) => {
+      this.layer = layer;
       let d;
       try { d = await api(`/api/profiles/${profileId}/miis`); } catch (e) { body.append(h('p', { class: 'note' }, e.message)); return; }
       this.meta = d;
       const c = d.collection;
+      body.append(h('p', { class: 'note' }, `Open the Mii Maker for the Switch’s own editor, with Miis in 3D (it comes with the Switch firmware you added to NEXUS). When you close it, the Miis there become ${pr?.name}’s Miis. Or edit them here, field by field.`));
       body.append(h('p', { class: 'note' }, `${pr?.name}’s own Miis, in the Switch’s Mii format. When ${pr?.name} starts a game, NEXUS puts these into the game’s Mii list, the default first, so games that use Miis (Mario Kart 8 Deluxe’s Mii racer, for example) offer them. Other users’ Miis are kept separately. The picture is a simplified drawing; games show the real Mii.`));
       const acts = h('div', { class: 'sd-actions', 'data-row': 'strict' });
       const add = (label, fn) => { const b = h('button', { class: 'btn', 'data-nav': true }, label); b.addEventListener('click', fn); acts.append(b); };
       if (c.miis.length < d.max) add('New Mii…', async () => {
         const g = await dialog({ title: 'New Mii', text: 'Start from:', buttons: [{ label: 'Cancel', value: null }, { label: 'Female base', value: 'female' }, { label: 'Male base', value: 'male', primary: true }], cancelValue: null });
         if (g) this.editor(profileId, { id: '', name: '', fields: { ...d.base[g] } }, rebuild);
+      });
+      add('Open the Mii Maker', async () => {
+        // the Switch's own Mii Maker from your firmware: the real editor with 3D Miis
+        try { await api(`/api/profiles/${profileId}/miis/maker`, { body: {} }); MiiUI.makerFor = profileId; this.layer?.close?.(); }
+        catch (e) { alertDlg(e.message, e.detail || ''); }
       });
       add('Import Mii database…', async () => {
         const v = await dialog({ title: 'Import Miis', text: 'Add the Miis of a Mii database (MiiDatabase.dat) to this user. Miis the user already has are not added twice.', buttons: [{ label: 'Cancel', value: null }, ...(d.engineHasDatabase ? [{ label: 'From this device’s games', value: 'engine' }] : []), { label: 'Choose a file…', value: 'file', primary: true }], cancelValue: null });

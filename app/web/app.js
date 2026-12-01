@@ -5149,6 +5149,7 @@ function connectEvents() {
         if (r.error) { Sound.play('error'); launchErrorDlg(r.title, r.error); }
         else if (r.mode === 'game' && r.seconds > 0) toast(`${r.title}: ${fmtPlay(r.seconds).replace('Played for', 'played for')}`, I.check, 3500);
         if (r.mode === 'config') { await loadState(); }
+        if (r.mode === 'applet' && MiiUI.makerFor && !r.error) { const pid = MiiUI.makerFor; MiiUI.makerFor = null; toast('Miis updated from the Mii Maker', I.check); MiiUI.page(pid); }
         refreshEngine();
         if (S.profilePage?.refresh && !S.profilePage.root._closed) S.profilePage.refresh();
         break;

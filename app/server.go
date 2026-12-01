@@ -2374,6 +2374,14 @@ func (s *Server) routes() {
 		}
 		writeJSON(w, true)
 	})
+	// the firmware's own Mii Maker (engine patch 0054)
+	m.HandleFunc("POST /api/profiles/{id}/miis/maker", func(w http.ResponseWriter, r *http.Request) {
+		if err := a.Emu.LaunchMiiMaker(r.PathValue("id")); err != nil {
+			writeErr(w, 409, err)
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
 	m.HandleFunc("POST /api/profiles/{id}/miis/default", func(w http.ResponseWriter, r *http.Request) {
 		var b struct{ ID string }
 		_ = readBody(r, &b)

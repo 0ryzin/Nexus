@@ -30,3 +30,18 @@ Games use the Switch's Mii service (nn::mii). In the NEXUS engine (Lichii/Eden c
 - Not done: Mii parts artwork (Nintendo's; not shipped). The editor's picture is NEXUS's own
   simplified drawing; parts are numbered. Colours are the classic Mii palettes the engine maps.
 - Not verified in a real game yet (Mario Kart 8 Deluxe's Mii racer is the test).
+
+## 0.9.8: the firmware's Mii Maker (3D)
+- Research: yuzu and its forks (Lichii's Tools › Mii Edit, Eden and Suyu, including Suyu's Android
+  build) do not draw Miis themselves. They boot the console's own **Mii Edit library applet**
+  (program 0100000000001009) from the firmware in the system NAND (`LaunchFirmwareApplet`:
+  `FrontendAppletParameters{program_id, AppletId::MiiEdit, AppletType::LibraryApplet}`). That is the
+  only faithful 3D editor and preview: the Mii models and parts are Nintendo's firmware data, which
+  NEXUS cannot ship.
+- NEXUS does the same (engine patch 0054, request `"applet": "miiEdit"`), from the firmware the
+  user added. Before it starts, the database holds exactly that user's Miis; when it closes, the
+  database becomes the user's Miis (edits by create ID, new ones added, deleted ones removed; the
+  collection is backed up to `miis.json.before-mii-maker`). No play time is counted.
+- The field-by-field editor and its simplified drawing stay for people without firmware.
+- Untested with real firmware here (no firmware in the build environment): tested with the test
+  engine (`TestMiiMaker`).

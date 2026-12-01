@@ -1,0 +1,68 @@
+From 7d188f5b7ddd70e46b45f57683d5623fbf2c1e29 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 15:15:22 +0000
+Subject: [PATCH] NEXUS: start the firmware's Mii Maker (request applet:
+ miiEdit)
+
+As Lichii's Tools > Mii Edit (LaunchFirmwareApplet): the MiiEdit library applet (program
+0100000000001009) booted from the system NAND; a clear error when the firmware is missing.
+---
+ src/nexus_engine/nexus_engine.cpp | 28 ++++++++++++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/src/nexus_engine/nexus_engine.cpp b/src/nexus_engine/nexus_engine.cpp
+index c875f29bf..ef2db25f9 100644
+--- a/src/nexus_engine/nexus_engine.cpp
++++ b/src/nexus_engine/nexus_engine.cpp
+@@ -158,6 +158,9 @@ struct Request {
+     // NEXUS 0.9.8 (Linux): use X11 (XWayland on a Wayland desktop) for the game window, so NEXUS
+     // can record it; gamescope (Steam Deck Gaming Mode) is X11 anyway
+     bool prefer_x11{false};
++    // NEXUS 0.9.8: start one of the firmware's applets instead of a game ("miiEdit": the
++    // Switch's Mii Maker, from the firmware installed in the engine's NAND)
++    std::string applet;
+ };
+ 
+ struct Engine {
+@@ -1075,6 +1078,30 @@ void RunSession(Request req) {
+             system.SetFrontendAppletSet(std::move(applets));
+         }
+         Service::AM::FrontendAppletParameters params{.applet_id = Service::AM::AppletId::Application};
++        if (req.applet == "miiEdit") {
++            // the firmware's Mii Maker, as Lichii's Tools menu starts it (LaunchFirmwareApplet):
++            // a library applet booted from the system NAND; it edits the console's Mii database
++            constexpr u64 mii_edit_program = 0x0100000000001009ULL;
++            auto bis = system.GetFileSystemController().GetSystemNANDContents();
++            auto nca = bis ? bis->GetEntry(mii_edit_program, FileSys::ContentRecordType::Program) : nullptr;
++            if (!nca) {
++                window.reset();
++                if (network) {
++                    Network::Shutdown();
++                }
++                FileSys::NexusSaveFolders().clear();
++                Fail("firmware", "The Mii Maker is part of the Switch firmware, which is not installed in NEXUS. Add your firmware in Settings › System files, then try again.");
++                return;
++            }
++            req.game = nca->GetFullPath();
++            params = Service::AM::FrontendAppletParameters{
++                .program_id = mii_edit_program,
++                .applet_id = Service::AM::AppletId::MiiEdit,
++                .applet_type = Service::AM::AppletType::LibraryApplet,
++            };
++            system.GetFrontendAppletHolder().SetCurrentAppletId(Service::AM::AppletId::MiiEdit);
++            LOG_INFO(Frontend, "NEXUS Engine: starting the firmware's Mii Maker ({})", req.game);
++        }
+         Core::SetSwitch2ProgramHint(req.title_id);
+         Tegra::Host1x::SetNx2Av1Enabled(req.av1_movies);
+         if (!req.av1_movies) {
+@@ -1664,6 +1691,7 @@ NEXUS_API int32_t nexus_engine_start(const char* request_json) {
+         req.fade_in_ms = std::clamp(j.value("fadeInMs", 0), 0, 2000);
+         req.embed = j.value("embed", false);
+         req.prefer_x11 = j.value("preferX11", false);
++        req.applet = j.value("applet", std::string{});
+         if (const auto it = j.find("saveFolders"); it != j.end() && it->is_object()) {
+             for (const auto& [k, v] : it->items()) {
+                 const u64 id = std::strtoull(k.c_str(), nullptr, 16);
+-- 
+2.43.0
+

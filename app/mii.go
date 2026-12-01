@@ -26,8 +26,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -495,6 +497,86 @@ func (s *MiiStore) PrepareForGame(profileID string) error {
 	}
 	s.app.Log.Printf("miis: %d Mii(s) of the playing user written to the engine's Mii database", len(c.Miis))
 	return nil
+}
+
+// PrepareForMiiMaker writes exactly this user's Miis (none: an empty database) into the engine's
+// database before the firmware's Mii Maker starts, so it shows this user's Miis and no one
+// else's. The previous database is backed up first (once per day).
+func (s *MiiStore) PrepareForMiiMaker(profileID string) error {
+	if err := s.checkUser(profileID); err != nil {
+		return err
+	}
+	c := s.Get(profileID)
+	data, err := buildMiiDatabase(c.ordered())
+	if err != nil {
+		return err
+	}
+	p := s.engineDBPath()
+	if old, err := os.ReadFile(p); err == nil && string(old) != string(data) {
+		bk := filepath.Join(s.app.Paths.System, "MiiBackups", "MiiDatabase-"+time.Now().Format("2006-01-02")+".dat")
+		if !fileExists(bk) {
+			_ = os.MkdirAll(filepath.Dir(bk), 0o755)
+			_ = os.WriteFile(bk, old, 0o644)
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(p, data)
+}
+
+// SyncFromMiiMaker makes the user's Miis what the Mii Maker left in the engine's database:
+// changed Miis are updated (same create ID), new ones added, and ones deleted there removed.
+// The collection is backed up before it changes. A database that cannot be read changes nothing.
+// Returns how many Miis the user has now.
+func (s *MiiStore) SyncFromMiiMaker(profileID string) (int, error) {
+	if err := s.checkUser(profileID); err != nil {
+		return 0, err
+	}
+	data, err := os.ReadFile(s.engineDBPath())
+	if err != nil {
+		return 0, err
+	}
+	miis, _, err := parseMiiDatabase(data)
+	if err != nil {
+		return 0, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.getLocked(profileID)
+	before := map[string]Mii{}
+	for _, m := range c.Miis {
+		before[m.ID] = m
+	}
+	now := time.Now().Unix()
+	next := make([]Mii, 0, len(miis))
+	changed := len(miis) != len(c.Miis)
+	for _, m := range miis {
+		if old, ok := before[m.ID]; ok {
+			m.Created, m.Modified = old.Created, old.Modified
+			if old.Name != m.Name || !maps.Equal(old.Fields, m.Fields) {
+				m.Modified, changed = now, true
+			}
+		} else {
+			m.Created, m.Modified, changed = now, now, true
+		}
+		next = append(next, m)
+	}
+	if !changed {
+		return len(next), nil
+	}
+	if b, err := os.ReadFile(s.path(profileID)); err == nil {
+		bk := s.path(profileID) + ".before-mii-maker"
+		_ = os.WriteFile(bk, b, 0o644)
+	}
+	c.Miis = next
+	if _, ok := before[c.Default]; !ok || !slices.ContainsFunc(next, func(m Mii) bool { return m.ID == c.Default }) {
+		c.Default = ""
+		if len(next) > 0 {
+			c.Default = next[0].ID
+		}
+	}
+	return len(next), s.putLocked(profileID, c)
 }
 
 // miiJSON is used by the API to pass a collection plus the field limits to the interface.

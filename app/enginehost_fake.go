@@ -51,7 +51,7 @@ func (f *fakeEngine) Start(req EngineRequest) error {
 	if f.st.State == "starting" || f.st.State == "running" || f.st.State == "stopping" {
 		return errors.New("a game is already running")
 	}
-	if req.Game == "" || req.ConfigFile == "" || req.DataDir == "" {
+	if req.Game == "" && req.Applet == "" || req.ConfigFile == "" || req.DataDir == "" {
 		return errors.New("the engine refused the launch request")
 	}
 	f.req, f.volume = req, req.Volume
