@@ -1,0 +1,48 @@
+# Decode crash addresses of a NEXUS engine build (nexus_engine.dll offsets from a crash dump) with
+# the symbol table that ships with that build. Manual only; reads a CI artifact, writes the log.
+name: symbolize-crash
+on:
+  workflow_dispatch:
+    inputs:
+      run_id: { description: "CI run that built the engine", required: true }
+      artifact: { description: "artifact name", required: true }
+      offsets: { description: "space-separated hex offsets into nexus_engine.dll", required: true }
+permissions:
+  actions: read
+  contents: read
+jobs:
+  symbolize:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact }}
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: art
+      - name: Resolve
+        env:
+          OFFSETS: ${{ inputs.offsets }}
+        run: |
+          cd art
+          for z in $(find . -name '*.zip'); do unzip -q -o "$z" -d unz; done
+          f=$(find . -name nexus_engine.symbols.gz | head -1)
+          echo "symbols: $f"
+          sha256sum $(find . -name nexus_engine.dll | head -1)
+          python3 - "$f" <<'PY'
+          import gzip, os, sys, bisect
+          lines = gzip.open(sys.argv[1], 'rt', errors='replace').read().splitlines()
+          print(lines[0])
+          syms = []
+          for l in lines[1:]:
+              p = l.split(' ', 2)
+              if len(p) == 3:
+                  try: syms.append((int(p[0], 16), p[1], p[2]))
+                  except ValueError: pass
+          syms.sort()
+          keys = [s[0] for s in syms]
+          for o in os.environ['OFFSETS'].split():
+              v = int(o, 16); i = bisect.bisect_right(keys, v) - 1
+              s = syms[i] if i >= 0 else (0, '?', '?')
+              print(f"+{v:#x}  {s[2]}+{v - s[0]:#x}  [{s[1]}]")
+          PY
