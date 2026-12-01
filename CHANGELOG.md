@@ -4,7 +4,7 @@ All notable NEXUS changes will be recorded here.
 
 NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is in development; **1.0.0** is a future milestone and has not been released. Version history: [VERSIONING.md](VERSIONING.md).
 
-## 0.9.8 — in development (not released)
+## 0.9.8 — private test build (not released)
 
 - Version history corrected: 0.9.3 is the current private test build, 0.9.8 is in development,
   1.0.0 is a future milestone (VERSIONING.md).
