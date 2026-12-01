@@ -153,6 +153,10 @@ type EngineRequest struct {
 	// Embed: the game is drawn inside the NEXUS window (OwnerWindow) instead of a window of its
 	// own (engine 0.6); NEXUS makes its own window full screen for F11.
 	Embed bool `json:"embed,omitempty"`
+	// PreferX11 (Linux, engine patch 0051): an X11 game window, so it can be recorded
+	PreferX11 bool `json:"preferX11,omitempty"`
+	// CapturePaddles (engine patch 0052): back buttons acting as the capture button
+	CapturePaddles []string `json:"capturePaddles,omitempty"`
 }
 
 // EngineStatus is the JSON returned by nexus_engine_status.

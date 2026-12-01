@@ -600,6 +600,7 @@ func TestNoEmulatorProgramsRemain(t *testing.T) {
 			if strings.Contains(line, "exec.Command(") && !strings.Contains(line, "explorer.exe") &&
 				!strings.Contains(line, "xdg-open") && !strings.Contains(line, "exec.Command(p, args...)") && // p = msedge.exe fallback UI
 				!strings.Contains(line, "exec.Command(p, c[1:]...)") && // app_linux.go: zenity/kdialog error box
+				!strings.Contains(line, "exec.Command(f.bin, args...)") && // capture_linux.go: FFmpeg records the game window (0.9.8)
 				!strings.Contains(line, `"NEXUS.exe"`) && !strings.Contains(line, `"--apply-update"`) { // the updater starts NEXUS itself
 				t.Errorf("%s starts an external program: %s", f, strings.TrimSpace(line))
 			}

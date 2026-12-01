@@ -190,3 +190,21 @@ func TestHomePausesByDefault(t *testing.T) {
 		t.Fatalf("not resumed: %+v", f.Status())
 	}
 }
+
+// TestCaptureBackButton (0.9.8): R4 is the capture button by default (Steam Deck) and reaches the
+// engine; a back button already used for Home is never also the capture button.
+func TestCaptureBackButton(t *testing.T) {
+	app, _ := newTestApp(t, "")
+	if got := app.Settings.Get().Emulator.CapturePaddles; len(got) != 1 || got[0] != "r4" {
+		t.Fatalf("default capture back button %v", got)
+	}
+	app.Settings.Update(func(g *GlobalSettings) { g.Emulator.CapturePaddles = []string{"r4", "l4"} }) // l4 is Home's
+	_, f := playing(t, app)
+	defer app.Emu.Stop(true)
+	f.mu.Lock()
+	got := f.req.CapturePaddles
+	f.mu.Unlock()
+	if len(got) != 1 || got[0] != "r4" {
+		t.Fatalf("capture back buttons sent to the engine: %v", got)
+	}
+}

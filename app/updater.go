@@ -56,11 +56,11 @@ type UpdateInfo struct {
 	NeedsToken bool   `json:"needsToken,omitempty"`
 	// Manual: NEXUS cannot install this version itself (Linux: a new AppImage or tar.gz is
 	// downloaded from the release page); the interface opens the page instead
-	Manual    bool   `json:"manual,omitempty"`
+	Manual bool `json:"manual,omitempty"`
 	// Private: the newer version is a private test build named in LATEST.json; it has no
 	// public download and is never downloaded or installed by NEXUS (0.9.8)
-	Private bool   `json:"private,omitempty"`
-	Message string `json:"message,omitempty"`
+	Private   bool   `json:"private,omitempty"`
+	Message   string `json:"message,omitempty"`
 	Error     string `json:"error,omitempty"`
 	Checked   int64  `json:"checked"`
 	assetURL  string

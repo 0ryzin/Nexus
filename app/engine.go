@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -508,6 +510,14 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 	if isSwitch2Title(g.TitleID) {
 		e.app.Log.Print(switch2SessionSummary(g, cfg, req.Contents))
 	}
+	// Linux: with recording on, the game window uses X11 (XWayland on a Wayland desktop) so NEXUS
+	// can record it (capture_linux.go); gamescope is X11 already
+	req.PreferX11 = runtime.GOOS == "linux" && s.Recording.Enabled && os.Getenv("WAYLAND_DISPLAY") != "" && !gamingMode()
+	for _, p := range s.Emulator.CapturePaddles { // a back button for Home stays Home's
+		if !slices.Contains(s.Emulator.HomePaddles, p) {
+			req.CapturePaddles = append(req.CapturePaddles, p)
+		}
+	}
 	// one NEXUS window: the game is drawn inside it (Settings › Game sessions › Game window)
 	req.Embed = s.Emulator.GameWindow != "separate" && e.app.UI.Native() && req.OwnerWindow != 0
 	if req.Embed {
@@ -726,6 +736,15 @@ func (e *Emulator) monitor(host EngineHost, st RunState, frameGenOn bool) {
 			if st.Suspended {
 				e.app.UI.Restore()
 				e.app.Events.Emit("emulator.home", st)
+				// Linux: the paused game's window is hidden and cannot be recorded; the recording
+				// is finished and saved rather than failing (Windows keeps recording)
+				if runtime.GOOS == "linux" && e.app.Recorder.Active() {
+					go func() {
+						if _, err := e.app.Recorder.Stop(); err != nil {
+							e.app.Events.Emit("recording.failed", map[string]any{"error": err.Error()})
+						}
+					}()
+				}
 			}
 		}
 		// NEXUS Home: one press while playing suspends the game and shows NEXUS Home — it never

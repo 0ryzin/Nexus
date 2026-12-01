@@ -77,6 +77,19 @@ NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is i
   Home normally: no crash dialog, play time kept, Discord not told "stopped unexpectedly". A game
   that fails to start is still reported.
 
+- **Recording on Linux and the Steam Deck.** NEXUS records the game window with FFmpeg: VA-API
+  hardware encoding (AMD including the Steam Deck, Intel), NVENC on NVIDIA, x264 otherwise; the
+  sound output through PulseAudio/PipeWire; crash-safe fragmented MP4 like on Windows. The
+  engine gives NEXUS the game's X11 window (engine patch 0051; on a Wayland desktop the game
+  uses XWayland while recording is on). FFmpeg is not bundled: the system's is used, or one in
+  NEXUS's Tools/ffmpeg folder. Tested here by recording a real X11 window under Xvfb with x264;
+  VA-API and the Steam Deck are untested.
+- **Recording from a controller.** Tap the Share / Capture button for a screenshot, hold it for
+  a moment to start or stop a recording (engine patch 0052). On a Steam Deck, which has no
+  capture button, R4 does the same by default (Settings › Playing games).
+- **Disk space.** A recording does not start with less than 2 GB free, warns at 3 GB and stops,
+  saved, at 1 GB.
+
 ## 0.9.3 — private test build
 
 - **Account page and Home account indicator no longer go blank.** They waited for the count of

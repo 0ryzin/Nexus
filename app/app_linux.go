@@ -252,7 +252,7 @@ func (u *gtkUI) GameInFront(on bool) {
 		u.dispatch(func() { C.nx_present() })
 	}
 }
-func (u *gtkUI) Quit()    { u.dispatch(func() { C.nx_quit() }) }
+func (u *gtkUI) Quit() { u.dispatch(func() { C.nx_quit() }) }
 
 func (u *gtkUI) pick(title string, folder bool, filter string) (string, error) {
 	var out string

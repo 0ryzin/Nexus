@@ -126,7 +126,7 @@ func (r *Recorder) Caps() CaptureCaps {
 		return c
 	}
 	got.Available = got.WindowCapture
-	if !got.WindowCapture {
+	if !got.WindowCapture && got.Reason == "" {
 		got.Reason = "This version of Windows cannot capture a window (Windows 10 version 1903 or later is needed)."
 	}
 	for _, e := range got.Encoders {
@@ -256,6 +256,10 @@ func (r *Recorder) Start() error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("the recordings folder cannot be created: %w", err)
 	}
+	// disk space (0.9.8): never start a recording that would fill the disk
+	if free, ok := freeSpace(dir); ok && free < recordMinFree {
+		return fmt.Errorf("There is not enough free space for a recording in %s (%s free; NEXUS keeps at least %s free). Free some space or choose another folder in Settings › Recording.", dir, fmtBytesGo(free), fmtBytesGo(recordMinFree))
+	}
 	var g *Game
 	if gg, ok := r.app.Library.Get(st.GameKey); ok {
 		g = &gg
@@ -289,9 +293,29 @@ func (r *Recorder) Start() error {
 	return nil
 }
 
-// watch reports a recording that stopped by itself (an encoder error, the window closed).
+// Free space a recording keeps on its disk: below recordMinFree a recording does not start, below
+// recordStopFree it stops and is saved, below recordWarnFree NEXUS warns once (0.9.8).
+var (
+	recordMinFree  uint64 = 2 << 30
+	recordWarnFree uint64 = 3 << 30
+	recordStopFree uint64 = 1 << 30
+)
+
+func fmtBytesGo(n uint64) string {
+	switch {
+	case n >= 1<<30:
+		return fmt.Sprintf("%.1f GB", float64(n)/(1<<30))
+	case n >= 1<<20:
+		return fmt.Sprintf("%.0f MB", float64(n)/(1<<20))
+	}
+	return fmt.Sprintf("%d bytes", n)
+}
+
+// watch reports a recording that stopped by itself (an encoder error, the window closed) and
+// stops it, saved, before the disk fills.
 func (r *Recorder) watch(path string) {
-	for {
+	warned := false
+	for i := 0; ; i++ {
 		time.Sleep(time.Second)
 		r.mu.Lock()
 		if !r.active || r.path != path {
@@ -301,6 +325,23 @@ func (r *Recorder) watch(path string) {
 		st := r.backend.Status()
 		r.last = st
 		r.mu.Unlock()
+		if i%5 == 0 {
+			if free, ok := freeSpace(filepath.Dir(path)); ok {
+				if free < recordStopFree {
+					r.app.Log.Printf("recording: stopped, %s free on the disk", fmtBytesGo(free))
+					if _, err := r.Stop(); err != nil {
+						r.app.Events.Emit("recording.failed", map[string]any{"error": "Recording stopped: the disk is almost full. " + err.Error()})
+					} else {
+						r.app.Events.Emit("recording.failed", map[string]any{"error": "Recording stopped and saved: the disk is almost full (" + fmtBytesGo(free) + " free)."})
+					}
+					return
+				}
+				if free < recordWarnFree && !warned {
+					warned = true
+					r.app.Events.Emit("recording.warning", map[string]any{"message": "The disk is getting full (" + fmtBytesGo(free) + " free). The recording stops and is saved at " + fmtBytesGo(recordStopFree) + "."})
+				}
+			}
+		}
 		if st.State == "error" {
 			msg := st.Error
 			if _, err := r.Stop(); err != nil && msg == "" {

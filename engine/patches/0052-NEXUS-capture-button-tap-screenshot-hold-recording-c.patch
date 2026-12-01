@@ -1,0 +1,97 @@
+From 9871f1068e166a11b60a11439e706a951e52075a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 07:28:39 +0000
+Subject: [PATCH] NEXUS: capture button tap = screenshot, hold = recording;
+ capture back buttons
+
+The capture/share button (and back buttons NEXUS chooses, e.g. a Steam Deck's R4) take a
+screenshot when tapped (on release) and count a record press when held for 0.8 s, so recording
+can be started and stopped from a controller, as on a Switch. Request: capturePaddles.
+---
+ src/nexus_engine/nexus_engine.cpp | 40 ++++++++++++++++++++++++++++---
+ 1 file changed, 37 insertions(+), 3 deletions(-)
+
+diff --git a/src/nexus_engine/nexus_engine.cpp b/src/nexus_engine/nexus_engine.cpp
+index e37250f18..104696f66 100644
+--- a/src/nexus_engine/nexus_engine.cpp
++++ b/src/nexus_engine/nexus_engine.cpp
+@@ -127,6 +127,9 @@ struct Request {
+     // NEXUS Home on a back button (Steam Deck L4/R4/L5/R5, Xbox Elite / DualSense Edge paddles),
+     // where SDL reports them: "l4" | "r4" | "l5" | "r5", several allowed; empty = none
+     std::vector<std::string> home_paddles;
++    // NEXUS 0.9.8: back buttons that act as the capture button (tap: screenshot, hold: start or
++    // stop recording), e.g. a Steam Deck's R4, which has no capture button of its own
++    std::vector<std::string> capture_paddles;
+     // NEXUS 0.8.1: decode Switch 2 games' AV1 movies (off: as before the engine had AV1)
+     bool av1_movies{true};
+     // NEXUS 0.3: per-game save folders in the save directory (see savedata_factory.h)
+@@ -1164,6 +1167,10 @@ void RunSession(Request req) {
+         auto remap_at = std::chrono::steady_clock::time_point{};
+         auto last_focus_check = std::chrono::steady_clock::time_point{};
+ 
++        // capture button (or a capture back button): a tap takes a screenshot when released, a
++        // hold of 0.8 s starts or stops a recording (as on a Switch); NEXUS 0.9.8
++        auto capture_down = std::chrono::steady_clock::time_point{};
++        bool capture_held = false;
+         // Event loop: input, window events, live volume, stop requests.
+         int applied_volume = e.volume.load();
+         while (!e.stop_requested && window->IsOpen()) {
+@@ -1211,11 +1218,23 @@ void RunSession(Request req) {
+                         }
+                         continue;
+                     }
++                    if (pad && ((req.capture_button && event.gbutton.button == SDL_GAMEPAD_BUTTON_MISC1) ||
++                                IsHomePaddle(req.capture_paddles, event.gbutton.button))) {
++                        if (pad_down) {
++                            capture_down = std::chrono::steady_clock::now();
++                            capture_held = false;
++                        } else if (capture_down != std::chrono::steady_clock::time_point{}) {
++                            if (!capture_held && e.shown && !e.suspended) {
++                                TakeScreenshot(system, req);
++                            }
++                            capture_down = {};
++                        }
++                        continue;
++                    }
+                     // Alt+F12 (screenshot) is checked before F12 (recording): the exact modifiers
+                     // decide, so a screenshot never starts a recording
+-                    if ((key && screenshot_key.Matches(event.key)) ||
+-                        (pad && req.capture_button && event.gbutton.button == SDL_GAMEPAD_BUTTON_MISC1)) {
+-                        if ((key_down || pad_down) && e.shown && !e.suspended) {
++                    if (key && screenshot_key.Matches(event.key)) {
++                        if (key_down && e.shown && !e.suspended) {
+                             TakeScreenshot(system, req);
+                         }
+                         continue;
+@@ -1233,6 +1252,14 @@ void RunSession(Request req) {
+                     }
+                 } while (SDL_PollEvent(&event));
+             }
++            if (capture_down != std::chrono::steady_clock::time_point{} && !capture_held &&
++                std::chrono::steady_clock::now() - capture_down >= std::chrono::milliseconds(800)) {
++                capture_held = true; // the release then takes no screenshot
++                if (e.shown && !e.suspended) {
++                    ++e.record_presses; // NEXUS starts or stops the recording
++                    LOG_INFO(Frontend, "NEXUS Engine: capture button held: recording");
++                }
++            }
+             if (e.pads_pending.exchange(false) && req.auto_map_controller) {
+                 std::scoped_lock lk{e.mutex};
+                 req.controllers = e.pending_pads;
+@@ -1616,6 +1643,13 @@ NEXUS_API int32_t nexus_engine_start(const char* request_json) {
+                 }
+             }
+         }
++        if (j.contains("capturePaddles") && j["capturePaddles"].is_array()) {
++            for (const auto& v : j["capturePaddles"]) {
++                if (v.is_string()) {
++                    req.capture_paddles.push_back(v.get<std::string>());
++                }
++            }
++        }
+         req.av1_movies = j.value("av1Movies", true);
+         req.fullscreen_key = j.value("fullscreenKey", std::string{"F11"});
+         req.screenshot_key = j.value("screenshotKey", std::string{"Alt+F12"});
+-- 
+2.43.0
+

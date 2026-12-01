@@ -132,7 +132,7 @@ async function resetKeybind(path, def) {
 // (Home, Capture, quit combination) and this user's controller buttons in menus and games.
 async function resetAllKeybinds() {
   const who = S.profile ? `${S.profile.name}’s` : 'the current user’s';
-  const ok = await dialog({ title: 'Restore all keybinds?', text: `These go back to their defaults:\n• Keyboard shortcuts: Home (Shift+H), full screen (F11), screenshot (Alt+F12), recording (F12)\n• Controller Home and Capture buttons, and the quit combination (View + Menu)\n• ${who} NEXUS menu buttons and controller layout for games\n\nNot changed: other settings, per-game controller layouts, the engine’s saved controller profiles, users and saves.`,
+  const ok = await dialog({ title: 'Restore all keybinds?', text: `These go back to their defaults:\n• Keyboard shortcuts: Home (Shift+H), full screen (F11), screenshot (Alt+F12), recording (F12)\n• Controller Home and Capture buttons, the back buttons for Home (L4) and capture (R4), and the quit combination (View + Menu)\n• ${who} NEXUS menu buttons and controller layout for games\n\nNot changed: other settings, per-game controller layouts, the engine’s saved controller profiles, users and saves.`,
     buttons: [{ label: 'Cancel', value: false }, { label: 'Restore keybinds', value: true, danger: true }], cancelValue: false });
   if (!ok) return false;
   const r = await api('/api/keybinds/reset', { body: { profile: S.profile?.id || '' } });

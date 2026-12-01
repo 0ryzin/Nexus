@@ -46,6 +46,8 @@ func resetKeybinds(g *GlobalSettings) {
 	d := DefaultSettings()
 	g.Emulator.HomeKey, g.Emulator.FullscreenKey, g.Emulator.ScreenshotKey = d.Emulator.HomeKey, d.Emulator.FullscreenKey, d.Emulator.ScreenshotKey
 	g.Emulator.HomeButton, g.Emulator.CaptureButton, g.Emulator.QuitCombo = d.Emulator.HomeButton, d.Emulator.CaptureButton, d.Emulator.QuitCombo
+	g.Emulator.HomePaddles = append([]string(nil), d.Emulator.HomePaddles...)
+	g.Emulator.CapturePaddles = append([]string(nil), d.Emulator.CapturePaddles...)
 	g.Recording.Key = d.Recording.Key
 }
 

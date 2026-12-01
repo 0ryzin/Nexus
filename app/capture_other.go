@@ -1,9 +1,9 @@
-//go:build !windows
+//go:build !windows && (!linux || android)
 
 package main
 
-// Recording uses Windows APIs; other platforms get their own capture backend when they are ported
-// (docs/ARCHITECTURE.md). The fake backend below is only used by tests and the browser preview.
+// Recording: Windows (capture_windows.go) and Linux (capture_linux.go); other platforms have none
+// yet (docs/ARCHITECTURE.md). The fake backend below is only used by tests and the browser preview.
 func newCaptureBackend(a *App) captureBackend {
 	if fakeEngineEnabled() {
 		return &fakeCapture{}

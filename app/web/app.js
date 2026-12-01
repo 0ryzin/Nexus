@@ -4147,7 +4147,7 @@ Object.assign(Panels, {
       const cur = pads[0] || '';
       p.append(changedMark(rowChoice('Back button for NEXUS Home', [{ v: '', l: 'None' }, { v: 'l4', l: 'L4' }, { v: 'r4', l: 'R4' }, { v: 'l5', l: 'L5' }, { v: 'r5', l: 'R5' }], cur,
         v => saveSettings({ emulator: { homePaddles: v ? [v] : [] } }),
-        'A Steam Deck back button (or an Elite / DualSense Edge paddle) takes you to NEXUS Home while the game keeps running. The Switch has no such buttons, so no game control is lost. ' +
+        'A Steam Deck back button (or an Elite / DualSense Edge paddle) takes you to NEXUS Home. The Switch has no such buttons, so no game control is lost. ' +
         'In Steam Deck Gaming Mode, Steam Input owns the back buttons: if pressing it does nothing there, open Steam \u203a NEXUS \u203a Controller settings \u203a Edit layout \u203a Back grip buttons and set it to the NEXUS Home key (' + (es.homeKey || 'Shift+H') + '; add Shift as an extra command).'), 'emulator.homePaddles'));
     }
     p.append(h('h3', {}, 'While playing'));
@@ -4164,7 +4164,14 @@ Object.assign(Panels, {
       if (k && k.toLowerCase() === (S.settings.recording?.key || '').toLowerCase()) { alertDlg('That shortcut is taken', `${k} starts and stops recordings. Choose another key for screenshots.`); return; }
       saveSettings({ emulator: { screenshotKey: k } }).then(rebuildPanel);
     } }), 'emulator.screenshotKey'));
-    p.append(changedMark(rowToggle('Controller Share / Capture button takes screenshots', es.captureButton !== false, v => saveSettings({ emulator: { captureButton: v } }), 'The Xbox Share button, the Switch Pro Controller\u2019s Capture button or a similar button.'), 'emulator.captureButton'));
+    p.append(changedMark(rowToggle('Controller Share / Capture button', es.captureButton !== false, v => saveSettings({ emulator: { captureButton: v } }), 'The Xbox Share button, the Switch Pro Controller\u2019s Capture button or a similar button: tap for a screenshot, hold for a moment to start or stop a recording.'), 'emulator.captureButton'));
+    {
+      const cur = (es.capturePaddles || [])[0] || '';
+      const home = (es.homePaddles || [])[0] || '';
+      p.append(changedMark(rowChoice('Back button for screenshots and recording', [{ v: '', l: 'None' }, ...['l4', 'r4', 'l5', 'r5'].filter(b => b !== home).map(b => ({ v: b, l: b.toUpperCase() }))], cur,
+        v => saveSettings({ emulator: { capturePaddles: v ? [v] : [] } }),
+        'For a Steam Deck, which has no capture button: tap the back button for a screenshot, hold it to start or stop a recording. If it does nothing in Gaming Mode, set the back button in Steam \u203a NEXUS \u203a Controller settings to Alt+F12 (screenshot) or ' + (S.settings.recording?.key || 'F12') + ' (recording).'), 'emulator.capturePaddles'));
+    }
     p.append(changedMark(rowToggle('Fade into the game', es.fadeIn !== false, v => saveSettings({ emulator: { fadeIn: v } }), 'The loading screen fades out and the game fades in. Turn off if the game window stays dark or flickers with your graphics driver.'), 'emulator.fadeIn'));
     p.append(rowButton('Shader management…', { sub: 'Prepare shaders before playing, and the shader cache shared by all users of this PC.', onClick: () => selectCat('shaders', true) }));
     p.append(changedMark(rowToggle('Start games in full screen', es.fullscreen, v => saveSettings({ emulator: { fullscreen: v } }), 'The game window belongs to NEXUS; when the game ends you are back on the NEXUS home screen.'), 'emulator.fullscreen'));
@@ -5327,7 +5334,7 @@ const Media = {
     const list = this.visible();
     if (!list.length) {
       body.append(h('div', { class: 'sd-empty' }, h('b', {}, this.items.length ? 'Nothing matches' : 'No captures yet'),
-        h('span', {}, `Press ${S.settings.emulator?.screenshotKey || 'Alt+F12'} or your controller’s Share / Capture button while playing to take a screenshot, and ${S.settings.recording?.key || 'F12'} to start and stop a recording. Video files you put in Media\\Recordings appear here too.`)));
+        h('span', {}, `Press ${S.settings.emulator?.screenshotKey || 'Alt+F12'} or tap your controller’s Share / Capture button (R4 on a Steam Deck) while playing to take a screenshot. ${S.settings.recording?.key || 'F12'}, or holding that button, starts and stops a recording. Video files you put in Media\\Recordings appear here too.`)));
       return;
     }
     const grid = h('div', { class: 'media-grid' });
@@ -5836,6 +5843,7 @@ async function renderRecordingSettings(p) {
   let info;
   try { info = await api('/api/recording'); } catch (e) { p.append(h('h2', {}, 'Screen recording'), h('p', { class: 'note' }, e.message)); return; }
   const rs = info.settings || {}, caps = info.caps || {}, eff = info.effective || {};
+  const linux = S.platform?.platform === 'linux';
   const save = patch => saveSettings({ recording: patch }).then(rebuildPanel);
   p.append(h('h2', {}, 'Screen recording'), h('p', { class: 'note' }, 'Records the game window only — never the NEXUS screens — with the game’s sound. Recordings go to Media › Recordings.'));
   if (!caps.available) {
@@ -5852,10 +5860,10 @@ async function renderRecordingSettings(p) {
   const hw = (caps.encoders || []).filter(e => e.hardware);
   const encLine = !caps.available ? 'None' : rs.hardware !== false && caps.hardware
     ? `Hardware: ${hw.map(e => e.name).filter((v, i, a) => a.indexOf(v) === i).join(', ')}`
-    : 'Software (Windows Media Foundation)';
-  const VEND = { nvidia: 'NVIDIA NVENC', amd: 'AMD', intel: 'Intel Quick Sync' };
+    : (linux ? 'Software (x264, through FFmpeg)' : 'Software (Windows Media Foundation)');
+  const VEND = { nvidia: 'NVIDIA NVENC', amd: 'AMD', intel: 'Intel Quick Sync', vaapi: 'VA-API (AMD, Intel, Steam Deck)' };
   p.append(rowButton('Encoder', { value: caps.vendor && rs.hardware !== false && caps.hardware ? (VEND[caps.vendor] || caps.vendor) : (caps.available ? 'Software' : '—'), sub: encLine + (caps.hardware ? '' : '. No hardware video encoder was found, so recording uses the processor; resolution is limited to 1080p to keep games smooth.') }));
-  if (caps.hardware) p.append(changedMark(rowToggle('Use the graphics card to encode', rs.hardware !== false, v => save({ hardware: v }), 'NVIDIA NVENC, AMD or Intel Quick Sync. Much lighter on games than software encoding. Turn off only if recordings fail with your driver.'), 'recording.hardware'));
+  if (caps.hardware) p.append(changedMark(rowToggle('Use the graphics card to encode', rs.hardware !== false, v => save({ hardware: v }), (linux ? 'VA-API or NVIDIA NVENC.' : 'NVIDIA NVENC, AMD or Intel Quick Sync.') + ' Much lighter on games than software encoding. Turn off only if recordings fail with your driver.'), 'recording.hardware'));
   const RES = { native: 'Game resolution', '720p': '720p', '1080p': '1080p', '1440p': '1440p', '2160p': '4K (2160p)' };
   const resList = (caps.resolutions?.length ? caps.resolutions : ['native', '720p', '1080p']).map(v => ({ v, l: RES[v] || v }));
   p.append(changedMark(rowChoice('Resolution', resList, eff.resolution || rs.resolution, v => save({ resolution: v }), 'The game picture is scaled to fit (never stretched).'), 'recording.resolution'));
@@ -5867,8 +5875,9 @@ async function renderRecordingSettings(p) {
   const codecs = [{ v: 'h264', l: 'H.264 (plays everywhere)' }];
   if (caps.hardwareHevc) codecs.push({ v: 'hevc', l: 'HEVC / H.265 (smaller files)' });
   p.append(changedMark(rowChoice('Video format', codecs, codecs.some(c => c.v === rs.codec) ? rs.codec : 'h264', v => save({ codec: v }), 'MP4 file. HEVC is offered only when your graphics card can encode it.'), 'recording.codec'));
-  p.append(changedMark(rowToggle('Record game sound', rs.audio !== false, v => save({ audio: v }), caps.processAudio ? 'Only the game’s sound — not other apps.' : 'This version of Windows cannot record one app’s sound on its own, so everything you hear is recorded.'), 'recording.audio'));
-  p.append(changedMark(rowToggle('Record microphone', !!rs.mic, v => save({ mic: v }), 'Your default microphone, as a separate audio track.'), 'recording.mic'));
+  p.append(changedMark(rowToggle('Record game sound', rs.audio !== false, v => save({ audio: v }), caps.processAudio ? 'Only the game’s sound — not other apps.' : linux ? 'Everything you hear is recorded (the sound output, through PulseAudio or PipeWire), not only the game.' : 'This version of Windows cannot record one app’s sound on its own, so everything you hear is recorded.'), 'recording.audio'));
+  if (!linux) p.append(changedMark(rowToggle('Record microphone', !!rs.mic, v => save({ mic: v }), 'Your default microphone, as a separate audio track.'), 'recording.mic'));
+  if (linux) p.append(h('p', { class: 'note' }, 'On Linux and the Steam Deck NEXUS records with FFmpeg. NEXUS Home pauses the game and hides its window, so a recording running then is finished and saved. On a Wayland desktop the game window uses XWayland while recording is on.'));
   p.append(changedMark(rowButton('Save recordings to', { value: rs.folder ? '' : 'Media › Recordings', sub: info.folder, onClick: async () => {
     const r = await api('/api/recording/folder', { body: {} }).catch(e => { toast(e.message, I.warn); return null; });
     if (r?.path) save({ folder: r.path });

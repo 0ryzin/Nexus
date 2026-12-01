@@ -123,6 +123,9 @@ type EmulatorSettings struct {
 	// HomePaddles: back buttons that open NEXUS Home ("l4" "r4" "l5" "r5": a Steam Deck's back
 	// buttons, an Elite or Edge controller's paddles), where the controller reports them
 	HomePaddles []string `json:"homePaddles"`
+	// CapturePaddles: back buttons that act as the capture button: tap = screenshot, hold =
+	// start or stop recording (0.9.8; R4 by default, for the Steam Deck)
+	CapturePaddles []string `json:"capturePaddles"`
 	// While playing: fullscreen/window toggle and screenshot keys ("" = off), the controller's
 	// capture/share button for screenshots, and the fade from the loading screen into the game.
 	FullscreenKey string `json:"fullscreenKey"`
@@ -177,7 +180,7 @@ func DefaultSettings() GlobalSettings {
 	s.Library.ArtProviders = []string{}
 	s.Engine = map[string]string{"graphics.gpu": gpuAuto, "adv.av1_movies": "true", "graphics.texture_quality": "high"}
 	s.Updates = UpdateSettings{AutoCheck: true, Repo: defaultReleaseRepo}
-	s.Emulator = EmulatorSettings{Fullscreen: true, QuitCombo: true, ManageSaves: true, WhoPlays: "several", HomeKey: "Shift+H", HomeButton: true, HomePaddles: []string{"l4"},
+	s.Emulator = EmulatorSettings{Fullscreen: true, QuitCombo: true, ManageSaves: true, WhoPlays: "several", HomeKey: "Shift+H", HomeButton: true, HomePaddles: []string{"l4"}, CapturePaddles: []string{"r4"},
 		FullscreenKey: "F11", ScreenshotKey: "Alt+F12", CaptureButton: true, FadeIn: true, PrepareShaders: true, HomeAction: "pause", Overrides: map[string]string{}}
 	return s
 }
@@ -266,6 +269,13 @@ func LoadSettings(p *Paths) (*SettingsStore, error) {
 			st.s.Emulator.HomeAction = "pause"
 		}
 		st.s.KeysVersion, changed = 5, true
+	}
+	if st.s.KeysVersion < 6 {
+		// 0.9.8: R4 is the capture button (Steam Deck): tap for a screenshot, hold to record
+		if st.s.Emulator.CapturePaddles == nil && !slices.Contains(st.s.Emulator.HomePaddles, "r4") {
+			st.s.Emulator.CapturePaddles = []string{"r4"}
+		}
+		st.s.KeysVersion, changed = 6, true
 	}
 	if !st.s.PerfMonitor.ShadersOffered {
 		// 0.8.0: the performance bar shows shader compilation (once; removing it is respected)

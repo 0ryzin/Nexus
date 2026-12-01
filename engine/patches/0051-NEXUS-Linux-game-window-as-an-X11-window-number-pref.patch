@@ -1,0 +1,117 @@
+From 10aa6dc2981360466b570daca3c6875487266395 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 07:18:44 +0000
+Subject: [PATCH] NEXUS: Linux game window as an X11 window number, preferX11,
+ videoDriver in status
+
+So NEXUS can record the game window on Linux and the Steam Deck (x11grab): AttachToOwner
+records SDL's video driver and, with X11, the window number; the request's preferX11 asks SDL
+for X11 (XWayland on Wayland desktops) before the window is made.
+---
+ src/nexus_engine/include/nexus_engine.h |  4 +++-
+ src/nexus_engine/nexus_engine.cpp       | 31 ++++++++++++++++++++++++-
+ 2 files changed, 33 insertions(+), 2 deletions(-)
+
+diff --git a/src/nexus_engine/include/nexus_engine.h b/src/nexus_engine/include/nexus_engine.h
+index 4b7551ad6..2586b3a52 100644
+--- a/src/nexus_engine/include/nexus_engine.h
++++ b/src/nexus_engine/include/nexus_engine.h
+@@ -87,7 +87,9 @@ NEXUS_API void nexus_engine_background(int32_t on);
+ /// Takes a screenshot of the game (as the screenshot shortcut does), also while it runs in the
+ /// background.
+ NEXUS_API void nexus_engine_screenshot(void);
+-/// The game window's native handle (HWND on Windows), or NULL when no game window exists.
++/// The game window's native handle (HWND on Windows; on Linux the X11 window number when the
++/// window uses X11, since NEXUS 0.9.8), or NULL when there is none. The status's "videoDriver"
++/// names SDL's video driver; the request's "preferX11" asks for X11 (XWayland) on Linux.
+ NEXUS_API void* nexus_engine_window(void);
+ 
+ /// Engine 0.6 (optional exports):
+diff --git a/src/nexus_engine/nexus_engine.cpp b/src/nexus_engine/nexus_engine.cpp
+index 44adb8e46..e37250f18 100644
+--- a/src/nexus_engine/nexus_engine.cpp
++++ b/src/nexus_engine/nexus_engine.cpp
+@@ -19,6 +19,7 @@
+ #include <memory>
+ #include <mutex>
+ #include <string>
++#include <string_view>
+ #include <stop_token>
+ #include <thread>
+ 
+@@ -149,6 +150,9 @@ struct Request {
+     // NEXUS 0.6: the game is drawn inside the NEXUS window (owner_window) as a child window
+     // instead of a window of its own; NEXUS handles full screen (F11 is reported to it)
+     bool embed{false};
++    // NEXUS 0.9.8 (Linux): use X11 (XWayland on a Wayland desktop) for the game window, so NEXUS
++    // can record it; gamescope (Steam Deck Gaming Mode) is X11 anyway
++    bool prefer_x11{false};
+ };
+ 
+ struct Engine {
+@@ -185,6 +189,7 @@ struct Engine {
+     std::atomic<std::uint64_t> fullscreen_presses{0};   // F11 while embedded (NEXUS toggles)
+     std::atomic<int> amiibo_state{0};                   // 0 none, 1 game scanning, 2 amiibo placed
+     std::string keyboard_moves; // shortcut keys freed from the default keyboard layout (mutex)
++    std::string video_driver;   // SDL's video driver for the game window (mutex), e.g. x11, wayland
+     // NEXUS 0.9.8 local multiplayer: the controllers mapped to players now (mutex), the players
+     // NEXUS asks for during a game (nexus_engine_set_controllers), and what the game itself last
+     // asked for through the controller applet (how many players it wants)
+@@ -340,8 +345,23 @@ void AttachToOwner(SDL_Window* window, std::uintptr_t owner) {
+     }
+     SetForegroundWindow(hwnd);
+ #else
+-    (void)window;
+     (void)owner;
++    if (window == nullptr) {
++        return;
++    }
++    // Linux (0.9.8): the X11 window number, so NEXUS can record the game window (x11grab)
++    const char* driver = SDL_GetCurrentVideoDriver();
++    {
++        std::scoped_lock lk{E().mutex};
++        E().video_driver = driver ? driver : "";
++    }
++    if (driver != nullptr && std::string_view{driver} == "x11") {
++        const SDL_PropertiesID props = SDL_GetWindowProperties(window);
++        const Sint64 xid = SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
++        if (xid != 0) {
++            E().window_handle = reinterpret_cast<void*>(static_cast<std::uintptr_t>(xid));
++        }
++    }
+ #endif
+ }
+ 
+@@ -993,6 +1013,11 @@ void RunSession(Request req) {
+ 
+         // hidden until the first frame: the NEXUS loading screen stays in front meanwhile
+         NexusStartHidden() = true;
++#ifndef _WIN32
++        if (req.prefer_x11) {
++            SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11,wayland");
++        }
++#endif
+         std::unique_ptr<EmuWindow_SDL3> window = MakeWindow(input, system, req.fullscreen && !req.embed);
+ #ifdef _WIN32
+         Common::Windows::SetCurrentTimerResolutionToMaximum();
+@@ -1602,6 +1627,7 @@ NEXUS_API int32_t nexus_engine_start(const char* request_json) {
+         req.reveal_timeout_ms = std::clamp(j.value("revealTimeoutMs", 1500), 0, 10000);
+         req.fade_in_ms = std::clamp(j.value("fadeInMs", 0), 0, 2000);
+         req.embed = j.value("embed", false);
++        req.prefer_x11 = j.value("preferX11", false);
+         if (const auto it = j.find("saveFolders"); it != j.end() && it->is_object()) {
+             for (const auto& [k, v] : it->items()) {
+                 const u64 id = std::strtoull(k.c_str(), nullptr, 16);
+@@ -1828,6 +1854,9 @@ NEXUS_API int32_t nexus_engine_status(char* buf, int32_t buf_len) {
+         if (!e.keyboard_moves.empty()) {
+             j["keyboardMoves"] = e.keyboard_moves;
+         }
++        if (!e.video_driver.empty()) {
++            j["videoDriver"] = e.video_driver;
++        }
+         json pl = json::object();
+         json mapped = json::array();
+         for (const auto& m : e.mapped) {
+-- 
+2.43.0
+
