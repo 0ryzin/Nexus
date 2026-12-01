@@ -1,0 +1,79 @@
+# Private delivery of a tested private build (0.9.8): copies the files of one successful
+# nexus-build (Windows) run and one successful nexus-linux run of the SAME commit into a DRAFT
+# GitHub release. A draft is visible only to people with write access to the repository: it is not
+# a public release, and creates no tag (a tag appears only if someone publishes the draft, which
+# this workflow never does). Nothing is rebuilt: the files are the ones CI already tested; their
+# SHA-256 is checked against the .sha256 files and the commit inside each package is compared.
+name: nexus-deliver
+
+on:
+  workflow_dispatch:
+    inputs:
+      windows_run:
+        description: "Run id of the successful nexus-build (Windows) run"
+        required: true
+      linux_run:
+        description: "Run id of the successful nexus-linux run of the same commit"
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  deliver:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the tested files and check them
+        run: |
+          set -euo pipefail
+          v=$(cat app/VERSION)
+          for id in "${{ inputs.windows_run }}" "${{ inputs.linux_run }}"; do
+            j=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id")
+            [[ "$(jq -r .conclusion <<<"$j")" == success ]] || { echo "::error::run $id did not succeed"; exit 1; }
+            echo "$id: $(jq -r '.name+" "+.head_sha' <<<"$j")"
+            echo "sha_$id=$(jq -r .head_sha <<<"$j")" >> "$GITHUB_ENV"
+          done
+          [[ "$(gh api repos/$GITHUB_REPOSITORY/actions/runs/${{ inputs.windows_run }} -q .head_sha)" == "$(gh api repos/$GITHUB_REPOSITORY/actions/runs/${{ inputs.linux_run }} -q .head_sha)" ]] \
+            || { echo "::error::the two runs built different commits"; exit 1; }
+          commit=$(gh api repos/$GITHUB_REPOSITORY/actions/runs/${{ inputs.windows_run }} -q .head_sha)
+          mkdir -p dl/win dl/lin out
+          gh run download "${{ inputs.windows_run }}" -R "$GITHUB_REPOSITORY" -n zz-release-bundle-windows-x64-not-a-download -D dl/win
+          gh run download "${{ inputs.linux_run }}" -R "$GITHUB_REPOSITORY" -n zz-release-bundle-linux-amd64-not-a-download -D dl/lin
+          for f in "NEXUS-$v-Windows-x64.zip" "NEXUS-$v-Linux-amd64.AppImage" "NEXUS-$v-Linux-amd64.tar.gz"; do
+            src=$(find dl -name "$f" | head -1); test -n "$src" || { echo "::error::$f missing"; exit 1; }
+            cp "$src" "$src.sha256" out/
+          done
+          chmod +x out/*.AppImage
+          (cd out && sha256sum -c *.sha256)
+          # the commit inside each package
+          unzip -p "out/NEXUS-$v-Windows-x64.zip" '*RELEASE.json' > win.json
+          tar -xzOf "out/NEXUS-$v-Linux-amd64.tar.gz" --wildcards '*RELEASE.json' > lin.json
+          for f in win.json lin.json; do
+            c=$(jq -r .commit $f); echo "$f: commit $c"
+            [[ "$commit" == "$c"* ]] || { echo "::error::$f is from commit $c, not $commit"; exit 1; }
+          done
+          echo "v=$v" >> "$GITHUB_ENV"; echo "commit=$commit" >> "$GITHUB_ENV"
+          ls -la out
+      - name: Create the private draft release
+        run: |
+          set -euo pipefail
+          notes="PRIVATE TEST BUILD ${v} (draft: visible only to people with write access; not published, no tag).
+          Built by CI from commit ${commit}: Windows AMD64 ZIP, Linux AMD64 AppImage (also for the Steam Deck), Linux AMD64 tar.gz.
+          Checksums are in the .sha256 files. Do not publish this draft."
+          # replace an older draft of the same name only (never a published release)
+          old=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate -q ".[] | select(.draft and .name==\"NEXUS $v private test build\") | .id")
+          for id in $old; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"; done
+          rid=$(gh api "repos/$GITHUB_REPOSITORY/releases" -f tag_name="private-test-$v-${commit:0:7}" -f target_commitish="$commit" \
+                -f name="NEXUS $v private test build" -f body="$notes" -F draft=true -F prerelease=true -q .id)
+          echo "draft release id $rid"
+          for f in out/*; do
+            curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
+              --data-binary @"$f" "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$rid/assets?name=$(basename "$f")" >/dev/null
+            echo "uploaded $(basename "$f")"
+          done
+          gh api "repos/$GITHUB_REPOSITORY/releases/$rid" -q '"draft=\(.draft) tag=\(.tag_name) assets=\(.assets|length)"'
+          git ls-remote --tags origin "private-test-$v-*" | wc -l | xargs echo "tags created:"
