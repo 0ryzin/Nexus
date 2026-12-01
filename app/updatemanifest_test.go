@@ -52,3 +52,7 @@ func TestUpdateManifestPrivateBuild(t *testing.T) {
 		t.Fatalf("no manifest, no release: %+v", info)
 	}
 }
+
+// Tests never read the real LATEST.json (CI has network access; the live file would change
+// results): an address that refuses connections unless a test sets its own server.
+func init() { latestManifestURL = "http://127.0.0.1:1/LATEST.json?repo=%s" }
