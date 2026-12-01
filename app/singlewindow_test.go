@@ -80,6 +80,7 @@ func TestBackgroundSessionPausedAfterLimit(t *testing.T) {
 	testBackgroundLimit = 400 * time.Millisecond
 	defer func() { testBackgroundLimit = 0 }()
 	app, _ := newTestApp(t, "")
+	app.Settings.Update(func(g *GlobalSettings) { g.Emulator.HomeAction = "background" }) // the option (pause is the default)
 	ev := app.Events.Subscribe()
 	defer app.Events.Unsubscribe(ev)
 	_, f := playing(t, app)
