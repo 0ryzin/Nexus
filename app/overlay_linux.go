@@ -31,6 +31,9 @@ static GtkWidget *hud;
 #define HUD_MAX 16
 static char *hud_lab[HUD_MAX], *hud_val[HUD_MAX], *hud_unit[HUD_MAX];
 static double hud_col[HUD_MAX][3];
+// a frame-time graph instead of a value (0.9.8): its points, ms
+static double *hud_graph[HUD_MAX];
+static int hud_gn[HUD_MAX];
 static int hud_n, hud_fit, hud_h;
 static double hud_alpha;
 
@@ -55,6 +58,20 @@ static gboolean hud_draw(GtkWidget *w, cairo_t *cr, gpointer d) {
 	for (int i = 0; i < hud_n; i++) {
 		const char *parts[3] = {hud_lab[i], hud_val[i], hud_unit[i]};
 		for (int k = 0; k < 3; k++) {
+			if (k == 1 && hud_gn[i] >= 2) { // the graph: a line in the label's colour, 4H wide
+				double gw = H * 4.0, gh = H * 0.7, top = 33.3;
+				for (int j = 0; j < hud_gn[i]; j++) if (hud_graph[i][j] > top) top = hud_graph[i][j];
+				cairo_set_source_rgb(cr, hud_col[i][0], hud_col[i][1], hud_col[i][2]);
+				cairo_set_line_width(cr, H > 30 ? 2 : 1.5);
+				for (int j = 0; j < hud_gn[i]; j++) {
+					double gx = x + gw * j / (hud_gn[i] - 1), v = hud_graph[i][j] / top;
+					double gy = (H - gh) / 2 + gh * (1 - (v > 1 ? 1 : v));
+					if (j == 0) cairo_move_to(cr, gx, gy); else cairo_line_to(cr, gx, gy);
+				}
+				cairo_stroke(cr);
+				x += gw + H * 0.14;
+				continue;
+			}
 			if (!parts[k] || !*parts[k]) continue;
 			snprintf(font, sizeof font, "Sans %s %dpx", k == 1 ? "Bold" : "Bold", (int)(k == 1 ? H * 0.52 : H * 0.34));
 			PangoFontDescription *fd = pango_font_description_from_string(font);
@@ -86,6 +103,7 @@ static int hud_measure(int H) {
 	for (int i = 0; i < hud_n; i++) {
 		const char *parts[3] = {hud_lab[i], hud_val[i], hud_unit[i]};
 		for (int k = 0; k < 3; k++) {
+			if (k == 1 && hud_gn[i] >= 2) { x += H * 4.0 + H * 0.14; continue; }
 			if (!parts[k] || !*parts[k]) continue;
 			snprintf(font, sizeof font, "Sans Bold %dpx", (int)(k == 1 ? H * 0.52 : H * 0.34));
 			PangoFontDescription *fd = pango_font_description_from_string(font);
@@ -133,8 +151,19 @@ static int hud_ensure(int gamescope) {
 }
 
 static void hud_clear(void) {
-	for (int i = 0; i < hud_n; i++) { free(hud_lab[i]); free(hud_val[i]); free(hud_unit[i]); }
+	for (int i = 0; i < hud_n; i++) { free(hud_lab[i]); free(hud_val[i]); free(hud_unit[i]); free(hud_graph[i]); hud_graph[i] = NULL; hud_gn[i] = 0; }
 	hud_n = 0;
+}
+
+// the graph's points for the segment added last
+static void hud_set_graph(const double *v, int n) {
+	if (hud_n == 0 || n < 2) return;
+	int i = hud_n - 1;
+	free(hud_graph[i]);
+	hud_graph[i] = malloc(sizeof(double) * n);
+	if (!hud_graph[i]) { hud_gn[i] = 0; return; }
+	memcpy(hud_graph[i], v, sizeof(double) * n);
+	hud_gn[i] = n;
 }
 
 static void hud_add(const char *l, const char *v, const char *u, double r, double g, double b) {
@@ -154,10 +183,14 @@ static void hud_monitor(int *x, int *y, int *w, int *h) {
 	*x = r.x; *y = r.y; *w = r.width; *h = r.height;
 }
 
-static void hud_show(int x, int y, int w, int h, int fit, double alpha) {
+static void hud_show(int x, int y, int w, int h, int fit, double anchor, double alpha) {
 	if (!hud) return;
 	hud_fit = fit; hud_h = h; hud_alpha = alpha;
-	if (fit) w = hud_measure(h);
+	if (fit) {
+		int tw = hud_measure(h);
+		if (w > tw) x += (int)(anchor * (w - tw)); // at its place in the free space
+		w = tw;
+	}
 	gtk_window_resize(GTK_WINDOW(hud), w, h);
 	gtk_window_move(GTK_WINDOW(hud), x, y);
 	if (!gtk_widget_get_visible(hud)) gtk_widget_show(hud);
@@ -177,7 +210,7 @@ import (
 )
 
 // HUD label colours (as on Windows, overlay_windows.go), 0-1.
-var hudRGB = map[string][3]float64{"fps": {100, 210, 255}, "frame": {100, 210, 255}, "cpu": {10, 132, 255},
+var hudRGB = map[string][3]float64{"info": {152, 156, 164}, "graph": {100, 210, 255}, "fps": {100, 210, 255}, "frame": {100, 210, 255}, "cpu": {10, 132, 255},
 	"gpu": {48, 209, 88}, "mem": {191, 90, 242}, "temp": {255, 159, 10}, "shader": {100, 210, 255}, "shaderbusy": {255, 159, 10}}
 
 type linuxHUD struct {
@@ -216,16 +249,7 @@ func (o *linuxHUD) loop(a *App) {
 		cfg := a.Settings.Get().PerfMonitor
 		playing := st.Running && st.Phase == "playing" && !st.Suspended
 		if playing && cfg.For(st.GameKey) {
-			segs := perfSegments(perf.Sample(a.Emu), cfg.Metrics)
-			if cfg.Layout == "fps" {
-				var f []PerfSeg
-				for _, s := range segs {
-					if s.Kind == "fps" || s.Kind == "frame" {
-						f = append(f, s)
-					}
-				}
-				segs = f
-			}
+			segs := hudSegments(perf.Sample(a.Emu), cfg)
 			gs := gamingMode()
 			a.UI.(*gtkUI).dispatch(func() {
 				o.mu.Lock()
@@ -240,6 +264,9 @@ func (o *linuxHUD) loop(a *App) {
 					c := hudRGB[s.Kind]
 					l, v, u := C.CString(s.Label), C.CString(s.Value), C.CString(s.Unit)
 					C.hud_add(l, v, u, C.double(c[0]/255), C.double(c[1]/255), C.double(c[2]/255))
+					if s.Kind == "graph" && len(s.Graph) >= 2 {
+						C.hud_set_graph((*C.double)(unsafe.Pointer(&s.Graph[0])), C.int(len(s.Graph)))
+					}
 					C.free(unsafe.Pointer(l))
 					C.free(unsafe.Pointer(v))
 					C.free(unsafe.Pointer(u))
@@ -247,17 +274,8 @@ func (o *linuxHUD) loop(a *App) {
 				var mx, my, mw, mh C.int
 				C.hud_monitor(&mx, &my, &mw, &mh)
 				img := gameImageRect(pxRect{int32(mx), int32(my), int32(mx + mw), int32(my + mh)}, hudAspect(a, st.GameKey))
-				h := hudBarHeight(img, cfg.Scale)
-				x, y, w := img.L, img.T, img.W()
-				if cfg.Position == "bottom" {
-					y = img.B - h
-				}
-				fit := 0
-				if cfg.Layout == "fps" {
-					fit = 1
-					x, y = x+h/3, y+h/3
-				}
-				C.hud_show(C.int(x), C.int(y), C.int(w), C.int(h), C.int(fit), C.double(clampF(float64(cfg.Opacity), 30, 100)/100))
+				b := hudPlace(img, cfg)
+				C.hud_show(C.int(b.X), C.int(b.Y), C.int(b.W), C.int(b.H), C.int(gtkBool(b.Fit)), C.double(b.Anchor), C.double(clampF(float64(cfg.Opacity), 30, 100)/100))
 			})
 			shown = true
 			time.Sleep(500 * time.Millisecond)

@@ -158,7 +158,7 @@ func DefaultSettings() GlobalSettings {
 	s.Version = 1
 	s.Display.Fullscreen = true
 	s.Display.Width, s.Display.Height = 1280, 760
-	s.PerfMonitor = PerfMonitorSettings{Mode: "off", Position: "top", Opacity: 80, Scale: 100,
+	s.PerfMonitor = PerfMonitorSettings{Mode: "off", Position: "top", Opacity: 80, Scale: 100, Density: "standard", FloatX: 0.98, FloatY: 0.03,
 		Metrics: []string{"fps", "frametime", "cpu", "gpu", "vram", "ram", "shaders"}, ShadersOffered: true}
 	s.Recording = DefaultRecordingSettings()
 	s.KeysVersion = 3
@@ -284,6 +284,16 @@ func LoadSettings(p *Paths) (*SettingsStore, error) {
 		}
 		st.s.PerfMonitor.ShadersOffered, changed = true, true
 	}
+	if st.s.PerfMonitor.Density == "" { // 0.9.8: the layout becomes a density
+		st.s.PerfMonitor.Density = map[string]string{"fps": "compact"}[st.s.PerfMonitor.Layout]
+		if st.s.PerfMonitor.Density == "" {
+			st.s.PerfMonitor.Density = "standard"
+		}
+		if st.s.PerfMonitor.FloatX == 0 && st.s.PerfMonitor.FloatY == 0 {
+			st.s.PerfMonitor.FloatX, st.s.PerfMonitor.FloatY = 0.98, 0.03
+		}
+		changed = true
+	}
 	if _, ok := st.s.Engine["graphics.gpu"]; !ok { // 0.5.0: the fastest graphics card by default
 		st.s.Engine["graphics.gpu"], changed = gpuAuto, true
 	}
@@ -376,11 +386,21 @@ func deepMerge(dst, src map[string]any) {
 type PerfMonitorSettings struct {
 	Mode     string   `json:"mode"`             // off | all (every game) | selected (the games in Games)
 	Games    []string `json:"games"`            // game keys for "selected"
-	Position string   `json:"position"`         // top | bottom
+	Position string   `json:"position"`         // top | bottom | float (a box anywhere on the picture)
 	Metrics  []string `json:"metrics"`          // ids from PerfMetrics, in display order
 	Opacity  int      `json:"opacity"`          // 30-100 %
 	Scale    int      `json:"scale"`            // 75-200 %
-	Layout   string   `json:"layout,omitempty"` // bar (default: a strip across the picture) | fps (frame rate only, in a corner)
+	Layout   string   `json:"layout,omitempty"` // before 0.9.8: bar | fps (now Density)
+	// Density (0.9.8): compact (frame rate only) | standard (the chosen readings) | detailed
+	// (also average and 1% low frame rate and a frame-time graph)
+	Density string `json:"density,omitempty"`
+	// FloatX, FloatY: where the floating box is, 0-1 across the free space of the game's picture
+	// (so it stays in the same place when the window changes size or goes full screen)
+	FloatX float64 `json:"floatX"`
+	FloatY float64 `json:"floatY"`
+	// Minimised: only the frame rate, whatever the density (double-click the floating box on
+	// Windows, or Settings)
+	Minimised bool `json:"minimised,omitempty"`
 	// ShadersOffered: the shader reading (0.8.0) was added to these metrics once; removing it
 	// afterwards is respected
 	ShadersOffered bool `json:"shadersOffered,omitempty"`

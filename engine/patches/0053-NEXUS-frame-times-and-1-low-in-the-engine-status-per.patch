@@ -1,0 +1,71 @@
+From c482b35ff2eae973d0180b6c5538289b6522ad84 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 07:37:44 +0000
+Subject: [PATCH] NEXUS: frame times and 1% low in the engine status
+ (performance monitor)
+
+From the engine's present log (g_nx2_present_times_ns): the last 120 frame times in ms and the
+1% low FPS over the last 1000 frames, while a game runs and is not paused.
+---
+ src/nexus_engine/nexus_engine.cpp | 38 +++++++++++++++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/src/nexus_engine/nexus_engine.cpp b/src/nexus_engine/nexus_engine.cpp
+index 104696f66..c875f29bf 100644
+--- a/src/nexus_engine/nexus_engine.cpp
++++ b/src/nexus_engine/nexus_engine.cpp
+@@ -8,6 +8,8 @@
+ // NEXUS instead of to a console.
+ 
+ #include <algorithm>
++#include <cmath>
++#include <functional>
+ #include <cctype>
+ #include <atomic>
+ #include <chrono>
+@@ -1799,6 +1801,42 @@ NEXUS_API int32_t nexus_engine_status(char* buf, int32_t buf_len) {
+     json j = json::object();
+     j["state"] = StateName(e.state.load());
+     j["frames"] = e.frames.load();
++    // NEXUS 0.9.8 performance monitor: the time between the last presented frames (ms, oldest
++    // first, at most 120) and the 1% low over the last 1000 (fps), from the engine's present log
++    if (e.state.load() == State::Running && !e.suspended.load()) {
++        const u64 count = Core::g_nx2_present_count.load(std::memory_order_relaxed);
++        const auto& times = Core::g_nx2_present_times_ns;
++        const u64 window = std::min<u64>({count > 0 ? count - 1 : 0, 1000, times.size() - 1});
++        std::vector<double> ms;
++        ms.reserve(window);
++        for (u64 i = count - window; i < count && window > 0; ++i) {
++            const u64 a = times[i % times.size()].load(std::memory_order_relaxed);
++            const u64 b = times[(i + 1) % times.size()].load(std::memory_order_relaxed);
++            if (a != 0 && b > a && b - a < 5'000'000'000ULL) {
++                ms.push_back(static_cast<double>(b - a) / 1e6);
++            }
++        }
++        if (!ms.empty()) {
++            json ft = json::array();
++            for (std::size_t i = ms.size() > 120 ? ms.size() - 120 : 0; i < ms.size(); ++i) {
++                ft.push_back(std::round(ms[i] * 10.0) / 10.0);
++            }
++            j["frameTimes"] = std::move(ft);
++            if (ms.size() >= 100) {
++                std::vector<double> sorted = ms;
++                const std::size_t k = sorted.size() / 100; // the slowest 1%
++                std::nth_element(sorted.begin(), sorted.begin() + k, sorted.end(), std::greater<>{});
++                double sum = 0;
++                for (std::size_t i = 0; i <= k; ++i) {
++                    sum += sorted[i];
++                }
++                const double slow = sum / static_cast<double>(k + 1);
++                if (slow > 0) {
++                    j["low1Fps"] = std::round(10000.0 / slow) / 10.0;
++                }
++            }
++        }
++    }
+     if (const int fg = e.fg_state.load(); fg >= 0) {
+         // What frame generation is really doing, so NEXUS shows it instead of the setting alone
+         static constexpr const char* names[] = {"pending", "running", "unsupported-renderer",
+-- 
+2.43.0
+

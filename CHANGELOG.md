@@ -90,6 +90,15 @@ NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is i
 - **Disk space.** A recording does not start with less than 2 GB free, warns at 3 GB and stops,
   saved, at 1 GB.
 
+- **Performance monitor redesign.** Docked at the top or bottom, or a floating box you place
+  anywhere on the picture (drag it in Settings' preview, or in the game on Windows; it keeps its
+  place through resizes and F11). Detail: compact (frame rate), standard (your readings) or
+  detailed (adds average FPS, 1% low and a frame-time graph from the engine's real frame times,
+  engine patch 0053). Minimise to the frame rate with a double-click. New readings: docked or
+  handheld, resolution, upscaling and enhancements (from what the engine was started with),
+  game title, NEXUS version. Unmeasured values stay N/A. The settings preview no longer freezes
+  after a change.
+
 ## 0.9.3 — private test build
 
 - **Account page and Home account indicator no longer go blank.** They waited for the count of

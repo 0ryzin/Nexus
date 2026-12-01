@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func TestHUDGeometry(t *testing.T) {
 	// a 1920x1200 window: 16:9 picture with bars top and bottom
@@ -33,12 +36,13 @@ func TestHUDSegments(t *testing.T) {
 	fps, cpu, ct, ram, rt := 59.6, 37.0, 61.0, 6144.0, 16384.0
 	s := PerfSample{FPS: &fps, CPU: &cpu, CPUTemp: &ct, RAMUsedMB: &ram, RAMMB: &rt}
 	got := perfSegments(s, []string{"fps", "frametime", "cpu", "cputemp", "gpu", "ram"})
-	want := []PerfSeg{{"fps", "FPS", "60", ""}, {"frame", "FRAME", "N/A", ""}, {"cpu", "CPU", "37", "%"}, {"temp", "", "61", "°C"}, {"gpu", "GPU", "N/A", ""}, {"mem", "RAM", "6.0", "/ 16 GB"}}
+	seg := func(k, l, v, u string) PerfSeg { return PerfSeg{Kind: k, Label: l, Value: v, Unit: u} }
+	want := []PerfSeg{seg("fps", "FPS", "60", ""), seg("frame", "FRAME", "N/A", ""), seg("cpu", "CPU", "37", "%"), seg("temp", "", "61", "°C"), seg("gpu", "GPU", "N/A", ""), seg("mem", "RAM", "6.0", "/ 16 GB")}
 	if len(got) != len(want) {
 		t.Fatalf("%+v", got)
 	}
 	for i := range want {
-		if got[i] != want[i] {
+		if !reflect.DeepEqual(got[i], want[i]) {
 			t.Errorf("%d: %+v want %+v", i, got[i], want[i])
 		}
 	}

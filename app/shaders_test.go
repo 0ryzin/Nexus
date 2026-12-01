@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -19,15 +20,15 @@ func TestShaderSegment(t *testing.T) {
 		sh   *ShaderStatus
 		want PerfSeg
 	}{
-		{"no engine data", nil, PerfSeg{"shader", "SHADERS", "N/A", ""}},
-		{"builds unknown", &ShaderStatus{Compiled: 4}, PerfSeg{"shader", "SHADERS", "N/A", ""}},
-		{"compiling", &ShaderStatus{Queued: u64(7), Running: u64(2), BackgroundQueued: u64(3)}, PerfSeg{"shaderbusy", "SHADERS", "6", "compiling"}},
-		{"background only", &ShaderStatus{Queued: u64(3), Running: u64(0), BackgroundQueued: u64(3)}, PerfSeg{"shader", "SHADERS", "3", "preparing"}},
-		{"ready", &ShaderStatus{FromCache: 900, Queued: u64(0), Running: u64(0), BackgroundQueued: u64(0), Failed: u64(0)}, PerfSeg{"shader", "SHADERS", "", "ready"}},
-		{"ready with new and failed", &ShaderStatus{Compiled: 37, Queued: u64(0), Running: u64(0), Failed: u64(2)}, PerfSeg{"shader", "SHADERS", "", "ready · 37 new · 2 failed"}},
+		{"no engine data", nil, PerfSeg{Kind: "shader", Label: "SHADERS", Value: "N/A", Unit: ""}},
+		{"builds unknown", &ShaderStatus{Compiled: 4}, PerfSeg{Kind: "shader", Label: "SHADERS", Value: "N/A", Unit: ""}},
+		{"compiling", &ShaderStatus{Queued: u64(7), Running: u64(2), BackgroundQueued: u64(3)}, PerfSeg{Kind: "shaderbusy", Label: "SHADERS", Value: "6", Unit: "compiling"}},
+		{"background only", &ShaderStatus{Queued: u64(3), Running: u64(0), BackgroundQueued: u64(3)}, PerfSeg{Kind: "shader", Label: "SHADERS", Value: "3", Unit: "preparing"}},
+		{"ready", &ShaderStatus{FromCache: 900, Queued: u64(0), Running: u64(0), BackgroundQueued: u64(0), Failed: u64(0)}, PerfSeg{Kind: "shader", Label: "SHADERS", Value: "", Unit: "ready"}},
+		{"ready with new and failed", &ShaderStatus{Compiled: 37, Queued: u64(0), Running: u64(0), Failed: u64(2)}, PerfSeg{Kind: "shader", Label: "SHADERS", Value: "", Unit: "ready · 37 new · 2 failed"}},
 	}
 	for _, c := range cases {
-		if got := shaderSegment(c.sh); got != c.want {
+		if got := shaderSegment(c.sh); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s: %+v, want %+v", c.name, got, c.want)
 		}
 	}

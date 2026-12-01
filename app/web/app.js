@@ -4430,12 +4430,53 @@ function perfOn(key) { const pm = S.settings.perfMonitor || {}; return pm.mode =
 async function renderPerfSettings(p) {
   const pm = S.settings.perfMonitor || {};
   p.append(h('h2', {}, 'Performance monitor'), h('p', { class: 'note' }, 'A thin strip over the game\u2019s picture while you play, in the style of a handheld\u2019s performance overlay. It stays on the picture when you move or resize the window or press F11, and hides when the game is minimised or closed. Every value is measured on this PC; what cannot be measured shows N/A. It needs borderless fullscreen or a window (exclusive fullscreen covers it).'));
-  const preview = h('div', { class: 'perf-preview hud ' + (pm.position === 'bottom' ? 'bottom' : 'top') + (pm.layout === 'fps' ? ' fps' : ''), style: { '--hud-bg': `rgba(14,15,18,${(pm.opacity || 80) / 100})`, fontSize: `${(pm.scale || 100) / 100}em` } }, 'Measuring\u2026');
-  p.append(h('div', { class: 'perf-stage' }, preview));
+  const density = pm.density || (pm.layout === 'fps' ? 'compact' : 'standard');
+  const pos = pm.position || 'top';
+  const compact = pm.minimised || density === 'compact';
+  const preview = h('div', { class: 'perf-preview hud ' + pos + (compact ? ' fps' : '') + (density === 'detailed' && !compact ? ' detailed' : ''), title: pos === 'float' ? 'Drag to move it; double-click for the frame rate only' : '', style: { '--hud-bg': `rgba(14,15,18,${(pm.opacity || 80) / 100})`, fontSize: `${(pm.scale || 100) / 100}em` } }, 'Measuring\u2026');
+  const stage = h('div', { class: 'perf-stage pic' }, preview);
+  p.append(stage);
   const save = async patch => { await saveSettings({ perfMonitor: patch }); rebuildPanel(); };
+  // the floating box: at its place in the picture's free space (as in the game), dragged with the
+  // mouse or a finger; double-click: frame rate only
+  const placeFloat = () => {
+    if (pos !== 'float' || !preview.isConnected) return;
+    const fx = Math.min(1, Math.max(0, pm.floatX ?? 0.98)), fy = Math.min(1, Math.max(0, pm.floatY ?? 0.03));
+    preview.style.left = `${fx * Math.max(0, stage.clientWidth - preview.offsetWidth)}px`;
+    preview.style.top = `${fy * Math.max(0, stage.clientHeight - preview.offsetHeight)}px`;
+  };
+  if (pos === 'float') {
+    preview.addEventListener('pointerdown', ev => {
+      ev.preventDefault();
+      const sx = ev.clientX - preview.offsetLeft, sy = ev.clientY - preview.offsetTop;
+      preview.setPointerCapture?.(ev.pointerId);
+      preview.classList.add('dragging');
+      const move = e => {
+        preview.style.left = `${Math.min(Math.max(0, e.clientX - sx), stage.clientWidth - preview.offsetWidth)}px`;
+        preview.style.top = `${Math.min(Math.max(0, e.clientY - sy), stage.clientHeight - preview.offsetHeight)}px`;
+      };
+      const up = () => {
+        preview.removeEventListener('pointermove', move); preview.removeEventListener('pointerup', up);
+        preview.classList.remove('dragging');
+        const fw = stage.clientWidth - preview.offsetWidth, fh = stage.clientHeight - preview.offsetHeight;
+        pm.floatX = fw > 0 ? Math.round(preview.offsetLeft / fw * 1000) / 1000 : 0;
+        pm.floatY = fh > 0 ? Math.round(preview.offsetTop / fh * 1000) / 1000 : 0;
+        saveSettings({ perfMonitor: { floatX: pm.floatX, floatY: pm.floatY } });
+      };
+      preview.addEventListener('pointermove', move); preview.addEventListener('pointerup', up);
+    });
+    preview.addEventListener('dblclick', () => save({ minimised: !pm.minimised }));
+  }
   p.append(changedMark(rowChoice('Show it', [{ v: 'off', l: 'Off' }, { v: 'all', l: 'In every game' }, { v: 'selected', l: 'Only in games I choose' }], pm.mode || 'off', v => save({ mode: v }), pm.mode === 'selected' ? `${(pm.games || []).length} game(s) chosen — switch it on for a game in its Configure Game Settings, or while playing.` : ''), 'perfMonitor.mode'));
-  p.append(changedMark(rowChoice('Position', [{ v: 'top', l: 'Top' }, { v: 'bottom', l: 'Bottom' }], pm.position || 'top', v => save({ position: v })), 'perfMonitor.position'));
-  p.append(changedMark(rowChoice('Layout', [{ v: 'bar', l: 'Strip across the picture' }, { v: 'fps', l: 'Frame rate only, in the corner' }], pm.layout || 'bar', v => save({ layout: v })), 'perfMonitor.layout'));
+  p.append(changedMark(rowChoice('Position', [{ v: 'top', l: 'Docked at the top' }, { v: 'bottom', l: 'Docked at the bottom' }, { v: 'float', l: 'Floating box' }], pos, v => save({ position: v }),
+    pos === 'float' ? (S.platform?.platform === 'linux' ? 'Drag the box in the picture above to place it. It keeps that place when the window changes size or goes full screen.' : 'Drag the box above, or drag it in the game, to place it; double-click it for the frame rate only. It keeps its place when the window changes size or goes full screen.') : 'A strip across the picture.'), 'perfMonitor.position'));
+  if (pos === 'float') {
+    const corners = [{ v: '0,0', l: 'Top left' }, { v: '1,0', l: 'Top right' }, { v: '0,1', l: 'Bottom left' }, { v: '1,1', l: 'Bottom right' }, { v: '0.5,0', l: 'Top centre' }];
+    const cur = corners.find(c => c.v === `${pm.floatX},${pm.floatY}`)?.v || '';
+    p.append(rowChoice('Move it to', cur ? corners : [{ v: '', l: 'Where you dragged it' }, ...corners], cur, v => { if (!v) return; const [x, y] = v.split(',').map(Number); save({ floatX: x, floatY: y }); }));
+  }
+  p.append(changedMark(rowChoice('Detail', [{ v: 'compact', l: 'Compact: frame rate only' }, { v: 'standard', l: 'Standard: the readings below' }, { v: 'detailed', l: 'Detailed: also average, 1% low and a frame-time graph' }], density, v => save({ density: v, layout: '' })), 'perfMonitor.density'));
+  p.append(changedMark(rowToggle('Minimised', !!pm.minimised, v => save({ minimised: v }), 'Only the frame rate, whatever the detail. Double-click the floating box to switch.'), 'perfMonitor.minimised'));
   p.append(changedMark(rowRange('Background opacity', { min: 30, max: 100, step: 5, value: pm.opacity || 80, fmt: v => v + '%', onChange: v => saveSettings({ perfMonitor: { opacity: v } }).then(() => preview.style.setProperty('--hud-bg', `rgba(14,15,18,${v / 100})`)) }), 'perfMonitor.opacity'));
   p.append(changedMark(rowRange('Size', { min: 75, max: 200, step: 5, value: pm.scale || 100, fmt: v => v + '%', onChange: v => saveSettings({ perfMonitor: { scale: v } }).then(() => preview.style.fontSize = `${v / 100}em`) }), 'perfMonitor.scale'));
   p.append(h('h3', {}, 'What it shows'));
@@ -4446,13 +4487,30 @@ async function renderPerfSettings(p) {
   const sel = pm.metrics || [];
   for (const m of info.metrics) p.append(rowToggle(m.l, sel.includes(m.v), v => save({ metrics: v ? [...sel, m.v] : sel.filter(x => x !== m.v) }), notes[m.v] || ''));
   // live preview while this page is open (stops by itself when the page closes)
+  // the page may still be built off screen when this starts (a redraw after a change): wait for
+  // it to be shown, and stop once it has been taken away
+  let shownOnce = false, waits = 0;
   const tick = async () => {
-    if (!preview.isConnected) return;
+    if (!preview.isConnected) {
+      if (!shownOnce && ++waits < 50) setTimeout(tick, 100);
+      return;
+    }
+    shownOnce = true;
     try {
       const r = await api('/api/perf');
-      let segs = r.segments || [];
-      if (preview.classList.contains('fps')) segs = segs.filter(x => x.kind === 'fps' || x.kind === 'frame');
-      preview.replaceChildren(...(segs.length ? segs.map(x => h('span', { class: 'hud-seg ' + x.kind + (x.label ? '' : ' joined') }, x.label && h('i', {}, x.label), h('b', {}, x.value), x.unit && h('small', {}, x.unit))) : ['Nothing selected']));
+      const segs = r.segments || [];
+      const graph = g => {
+        const top = Math.max(33.3, ...g), n = g.length - 1;
+        const pts = g.map((v, i) => `${(i / n * 100).toFixed(1)},${(30 - Math.min(1, v / top) * 28).toFixed(1)}`).join(' ');
+        const el = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        el.setAttribute('viewBox', '0 0 100 30'); el.setAttribute('preserveAspectRatio', 'none'); el.setAttribute('class', 'hud-graph');
+        el.innerHTML = `<polyline points="${pts}" fill="none" stroke="currentColor" stroke-width="2" vector-effect="non-scaling-stroke"/>`;
+        return el;
+      };
+      if (!preview.classList.contains('dragging')) {
+        preview.replaceChildren(...(segs.length ? segs.map(x => h('span', { class: 'hud-seg ' + x.kind + (x.label ? '' : ' joined') }, x.label && h('i', {}, x.label), x.kind === 'graph' ? graph(x.graph || []) : h('b', {}, x.value), x.unit && h('small', {}, x.unit))) : ['Nothing selected']));
+        placeFloat();
+      }
     } catch { }
     setTimeout(tick, 1000);
   };

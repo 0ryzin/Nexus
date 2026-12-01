@@ -75,6 +75,8 @@ var (
 	procOvGetWindow          = ovUser.NewProc("GetWindow")
 	procOvKillTimer          = ovUser.NewProc("KillTimer")
 	procOvPostMessage        = ovUser.NewProc("PostMessageW")
+	procOvGetWindowRect      = ovUser.NewProc("GetWindowRect")
+	procOvGetWindowLongPtr   = ovUser.NewProc("GetWindowLongPtrW")
 )
 
 const (
@@ -94,6 +96,12 @@ const (
 	winEventOutOfCtx = 0
 	wmHUDState       = 0x0400 + 1 // WM_USER+1: the emulator's state changed
 	hudTimerMs       = 500
+	gwlExStyle       = ^uintptr(19) // -20
+	wmNCHitTest      = 0x0084
+	wmNCLButtonDbl   = 0x00A3
+	wmEnterSizeMove  = 0x0231
+	wmExitSizeMove   = 0x0232
+	htCaption        = 2
 )
 
 type ovRect = pxRect
@@ -177,6 +185,11 @@ type perfOverlay struct {
 	top     uintptr
 	started bool
 	ticking bool // the refresh timer is running (only while a game runs)
+	// 0.9.8 floating box: it takes the mouse (drag to move, double-click to minimise) while
+	// floating; dragging stops the HUD from placing it until it is dropped
+	floating bool
+	dragging bool
+	img      pxRect // the game's picture when the HUD was last placed
 }
 
 var overlay = &perfOverlay{}
@@ -282,6 +295,30 @@ func (o *perfOverlay) wndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr 
 		o.update(true)
 		o.stackAll()
 		return 0
+	case wmNCHitTest: // the floating box is moved by dragging it anywhere
+		if hwnd == o.bar.hwnd && o.floating {
+			return htCaption
+		}
+	case wmEnterSizeMove:
+		if hwnd == o.bar.hwnd {
+			o.dragging = true
+		}
+	case wmExitSizeMove:
+		if hwnd == o.bar.hwnd && o.dragging {
+			o.dragging = false
+			var r pxRect
+			procOvGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&r)))
+			fx, fy := hudFloatAt(o.img, r.L, r.T, r.W(), r.H())
+			_, _ = o.app.Settings.Update(func(g *GlobalSettings) { g.PerfMonitor.FloatX, g.PerfMonitor.FloatY = fx, fy })
+			o.update(false)
+			return 0
+		}
+	case wmNCLButtonDbl: // double-click: only the frame rate, or everything again
+		if hwnd == o.bar.hwnd && o.floating {
+			_, _ = o.app.Settings.Update(func(g *GlobalSettings) { g.PerfMonitor.Minimised = !g.PerfMonitor.Minimised })
+			o.update(true)
+			return 0
+		}
 	}
 	r, _, _ := procOvDefWindowProc.Call(hwnd, uintptr(msg), wp, lp)
 	return r
@@ -341,39 +378,26 @@ func (o *perfOverlay) update(sample bool) {
 	}
 	playing := st.Running && st.Phase == "playing" && !st.Suspended && visible
 	img := gameImageRect(area, hudAspect(a, st.GameKey))
+	o.img = img
 	barH := int32(0)
 
 	if playing && cfg.For(st.GameKey) {
 		if sample || o.segs == nil {
-			o.segs = perfSegments(perf.Sample(a.Emu), cfg.Metrics)
+			o.segs = hudSegments(perf.Sample(a.Emu), cfg)
 		}
-		segs := o.segs
-		if cfg.Layout == "fps" {
-			segs = nil
-			for _, s := range o.segs {
-				if s.Kind == "fps" || s.Kind == "frame" {
-					segs = append(segs, s)
-				}
-			}
-			if len(segs) == 0 {
-				segs = perfSegments(perf.Sample(a.Emu), []string{"fps"})
-			}
-		}
-		barH = hudBarHeight(img, cfg.Scale)
-		x, y, w := img.L, img.T, img.W()
-		if cfg.Position == "bottom" {
-			y = img.B - barH
-		}
+		box := hudPlace(img, cfg)
+		barH = box.H
+		o.setFloating(cfg.Position == "float")
 		bgAlpha := byte(clampF(float64(cfg.Opacity), 30, 100) * 255 / 100)
 		o.own(&o.bar, owner)
-		if cfg.Layout == "fps" { // compact: a small box in the picture's corner
-			margin := barH / 3
-			x, y = img.L+margin, y+margin
-			w = 0 // fit the text
+		if !o.dragging { // while the user drags the floating box, it stays under the mouse
+			o.drawBox(&o.bar, box, bgAlpha, o.segs)
 		}
-		o.draw(&o.bar, x, y, w, barH, bgAlpha, segs, false)
-		if cfg.Layout == "fps" {
-			barH += barH / 3
+		if box.Fit || cfg.Position == "float" {
+			barH = 0 // the REC indicator keeps its own place
+			if cfg.Position != "float" {
+				barH = box.H + box.H/3
+			}
 		}
 	} else {
 		o.hide(&o.bar)
@@ -399,8 +423,34 @@ func (o *perfOverlay) update(sample bool) {
 	}
 }
 
+// setFloating: the floating box takes the mouse (to be dragged); the strip and the compact box
+// stay click-through.
+func (o *perfOverlay) setFloating(on bool) {
+	if on == o.floating || o.bar.hwnd == 0 {
+		return
+	}
+	o.floating = on
+	ex, _, _ := procOvGetWindowLongPtr.Call(o.bar.hwnd, gwlExStyle)
+	if on {
+		ex &^= wsExTransparent
+	} else {
+		ex |= wsExTransparent
+	}
+	procOvSetWindowLongPtr.Call(o.bar.hwnd, gwlExStyle, ex)
+}
+
+// drawBox draws the HUD at its place (hudPlace): a strip of the box's width, or a box fitted to
+// its readings at its anchor.
+func (o *perfOverlay) drawBox(win *hudWin, b hudBox, bgAlpha byte, segs []PerfSeg) {
+	if !b.Fit {
+		o.draw(win, b.X, b.Y, b.W, b.H, bgAlpha, segs, false)
+		return
+	}
+	o.drawFit(win, b, bgAlpha, segs)
+}
+
 // HUD colours (NEXUS's own palette): labels by kind, values white, units grey.
-var hudLabelColour = map[string]uintptr{"fps": rgb(100, 210, 255), "frame": rgb(100, 210, 255), "cpu": rgb(10, 132, 255),
+var hudLabelColour = map[string]uintptr{"info": rgb(152, 156, 164), "graph": rgb(100, 210, 255), "fps": rgb(100, 210, 255), "frame": rgb(100, 210, 255), "cpu": rgb(10, 132, 255),
 	"gpu": rgb(48, 209, 88), "mem": rgb(191, 90, 242), "temp": rgb(255, 159, 10), "rec": rgb(255, 59, 48),
 	"shader": rgb(100, 210, 255), "shaderbusy": rgb(255, 159, 10)}
 
@@ -434,6 +484,15 @@ func textOut(dc uintptr, x, y int32, s string, col uintptr) {
 // draw renders segments into a per-pixel-alpha bitmap and shows it at (x, y). w>0: that width
 // (text left-aligned); w==0: fitted to the text; w<0: fitted, with x as the right edge.
 func (o *perfOverlay) draw(win *hudWin, x, y, w, h int32, bgAlpha byte, segs []PerfSeg, pill bool) {
+	o.render(win, x, y, w, h, bgAlpha, segs, pill, nil)
+}
+
+// drawFit: a box fitted to its readings, at X + Anchor×(W - its width).
+func (o *perfOverlay) drawFit(win *hudWin, b hudBox, bgAlpha byte, segs []PerfSeg) {
+	o.render(win, b.X, b.Y, 0, b.H, bgAlpha, segs, false, &b)
+}
+
+func (o *perfOverlay) render(win *hudWin, x, y, w, h int32, bgAlpha byte, segs []PerfSeg, pill bool, fit *hudBox) {
 	screen, _, _ := procOvGetDC.Call(0)
 	dc, _, _ := procOvCreateCompatibleDC.Call(screen)
 	procOvReleaseDC.Call(0, screen)
@@ -462,7 +521,11 @@ func (o *perfOverlay) draw(win *hudWin, x, y, w, h int32, bgAlpha byte, segs []P
 		}
 		procOvSelectObject.Call(dc, valueF)
 		at[i].v = width
-		width += textWidth(dc, s.Value)
+		if s.Kind == "graph" {
+			width += graphWidth(h)
+		} else {
+			width += textWidth(dc, s.Value)
+		}
 		procOvSelectObject.Call(dc, unitF)
 		at[i].u = width + h*8/100
 		if uw := textWidth(dc, s.Unit); uw > 0 {
@@ -476,6 +539,9 @@ func (o *perfOverlay) draw(win *hudWin, x, y, w, h int32, bgAlpha byte, segs []P
 		w = width
 	case w == 0:
 		w = width
+		if fit != nil && fit.W > width {
+			x = fit.X + int32(fit.Anchor*float64(fit.W-width))
+		}
 	}
 	if w < 8 || h < 8 {
 		o.hide(win)
@@ -504,7 +570,15 @@ func (o *perfOverlay) draw(win *hudWin, x, y, w, h int32, bgAlpha byte, segs []P
 		procOvSelectObject.Call(dc, labelF)
 		textOut(dc, at[i].l, base, s.Label, hudLabelColour[s.Kind])
 		procOvSelectObject.Call(dc, valueF)
-		textOut(dc, at[i].v, base, s.Value, rgb(244, 245, 247))
+		if s.Kind == "graph" {
+			gh := h * 70 / 100
+			// the line in the label's colour (as BGR, opaque), drawn into the bitmap
+			c := uint32(hudLabelColour["frame"])
+			c = (c&0xFF)<<16 | c&0xFF00 | (c>>16)&0xFF
+			plotGraph(px, w, at[i].v, (h-gh)/2, graphWidth(h), gh, s.Graph, c)
+		} else {
+			textOut(dc, at[i].v, base, s.Value, rgb(244, 245, 247))
+		}
 		procOvSelectObject.Call(dc, unitF)
 		textOut(dc, at[i].u, base, s.Unit, rgb(152, 156, 164))
 	}

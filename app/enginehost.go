@@ -227,6 +227,9 @@ type EngineStatus struct {
 	FrameGen *FrameGenStatus `json:"frameGen,omitempty"`
 	// engine patch 0050: players and their controllers (nil from older engines)
 	Players *PlayersStatus `json:"players,omitempty"`
+	// engine patch 0053: the last frame times (ms, oldest first) and the 1% low frame rate
+	FrameTimes []float64 `json:"frameTimes,omitempty"`
+	Low1FPS    float64   `json:"low1Fps,omitempty"`
 }
 
 // FrameGenStatus is the renderer's frame generation state: pending | running |

@@ -14,6 +14,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -40,11 +41,23 @@ type PerfSample struct {
 	Charging   bool          `json:"charging,omitempty"`
 	Shaders    *ShaderStatus `json:"shaders,omitempty"` // this session's shaders (engine 0.8)
 	Notes      []string      `json:"notes,omitempty"`
+	// 0.9.8
+	AvgFPS     *float64  `json:"avgFps,omitempty"`     // average of the last 30 s of play
+	Low1FPS    *float64  `json:"low1Fps,omitempty"`    // 1% low over the last 1000 frames (engine)
+	FrameTimes []float64 `json:"frameTimes,omitempty"` // the last frame times, ms (engine)
+	Title      string    `json:"title,omitempty"`
+	Version    string    `json:"version,omitempty"`
+	Mode       string    `json:"mode,omitempty"`       // Docked | Handheld (the session's setting)
+	Resolution string    `json:"resolution,omitempty"` // e.g. "2× · 3840×2160" (Switch 1) or "2×"
+	Upscaling  string    `json:"upscaling,omitempty"`  // the upscaling filter, e.g. "FSR 1"
+	Enhance    []string  `json:"enhance,omitempty"`    // other enhancements in use, e.g. frame generation
 }
 
 var PerfMetrics = []EmuChoice{{"fps", "FPS"}, {"frametime", "Frame time"}, {"cpu", "CPU usage"}, {"cputemp", "CPU temperature"},
 	{"gpu", "GPU usage"}, {"gputemp", "GPU temperature"}, {"vram", "GPU memory"}, {"ram", "RAM usage"}, {"ramspeed", "RAM speed"},
-	{"shaders", "Shader compilation"}, {"clocks", "CPU and GPU clocks"}, {"power", "Power draw"}, {"battery", "Battery"}}
+	{"shaders", "Shader compilation"}, {"clocks", "CPU and GPU clocks"}, {"power", "Power draw"}, {"battery", "Battery"},
+	{"avgfps", "Average FPS"}, {"low1", "1% low FPS"}, {"framegraph", "Frame-time graph"}, {"mode", "Docked or handheld"},
+	{"resolution", "Resolution"}, {"upscaling", "Upscaling and enhancements"}, {"title", "Game title"}, {"version", "NEXUS version"}}
 
 type perfSampler struct {
 	mu         sync.Mutex
@@ -55,6 +68,59 @@ type perfSampler struct {
 	sys        sysSampler // platform part (perf_windows.go / perf_other.go)
 	last       PerfSample
 	lastTaken  time.Time
+	// 0.9.8: frame rates of the last 30 s (average FPS) and what the session runs with
+	hist      []float64
+	sessionAt int64
+	session   perfSession
+}
+
+// perfSession: the settings the engine was started with (its session configuration), read once
+// per game: what the engine really runs with, not what Settings shows now.
+type perfSession struct {
+	title, mode, resolution, upscaling string
+	enhance                            []string
+}
+
+var scalingFilters = map[string]string{"0": "Nearest", "1": "Bilinear", "2": "Bicubic", "3": "Gaussian", "4": "Lanczos",
+	"5": "ScaleForce", "6": "FSR 1", "7": "Area", "15": "FSR 3"}
+var resolutionScales = map[string]float64{"1": 0.5, "2": 0.75, "3": 1, "4": 1.25, "5": 1.5, "6": 2, "7": 3, "8": 4}
+
+func readPerfSession(e *Emulator, st RunState) perfSession {
+	ps := perfSession{title: st.Title}
+	ini, err := LoadIni(e.SessionPath())
+	if err != nil {
+		return ps
+	}
+	docked := true
+	if v, ok := ini.GetSetting("System", "use_docked_mode"); ok {
+		docked = v != "0" && v != "false"
+	}
+	ps.mode = map[bool]string{true: "Docked", false: "Handheld"}[docked]
+	if v, ok := ini.GetSetting("Renderer", "resolution_setup"); ok {
+		if k, ok := resolutionScales[v]; ok {
+			ps.resolution = strings.TrimSuffix(fmt.Sprintf("%.2f", k), "0")
+			ps.resolution = strings.TrimSuffix(strings.TrimSuffix(ps.resolution, "0"), ".") + "×"
+			// Switch 1 games render at 1280×720 handheld and 1920×1080 docked before scaling;
+			// Switch 2 games choose their own resolution, so only the scale is shown
+			if g, ok := e.app.Library.Get(st.GameKey); ok && !isSwitch2Title(g.TitleID) {
+				w, h := 1280.0, 720.0
+				if docked {
+					w, h = 1920, 1080
+				}
+				ps.resolution += fmt.Sprintf(" · %.0f×%.0f", w*k, h*k)
+			}
+		}
+	}
+	if v, ok := ini.GetSetting("Renderer", "scaling_filter"); ok {
+		ps.upscaling = scalingFilters[v]
+	}
+	if v, ok := ini.GetSetting("Renderer", "frame_gen"); ok && (v == "true" || v == "1") {
+		ps.enhance = append(ps.enhance, "Frame generation")
+	}
+	if v, ok := ini.GetSetting("Renderer", "nvidia_dlss"); ok && (v == "true" || v == "1") {
+		ps.enhance = append(ps.enhance, "DLSS")
+	}
+	return ps
 }
 
 var perf = &perfSampler{}
@@ -89,11 +155,37 @@ func (p *perfSampler) Sample(e *Emulator) PerfSample {
 				if p.fps > 0 {
 					s.FrameMs = fptr(1000 / p.fps)
 				}
+				p.hist = append(p.hist, p.fps)
+				if len(p.hist) > 60 { // about 30 s at two samples a second
+					p.hist = p.hist[len(p.hist)-60:]
+				}
+			}
+			if len(es.FrameTimes) > 0 {
+				s.FrameTimes = es.FrameTimes
+			}
+			if es.Low1FPS > 0 {
+				s.Low1FPS = fptr(es.Low1FPS)
+			}
+			if es.FrameGen != nil && es.FrameGen.State != "running" && slices.Contains(p.session.enhance, "Frame generation") {
+				s.Notes = append(s.Notes, "Frame generation is switched on but not running ("+es.FrameGen.State+").")
 			}
 		}
+		if p.sessionAt != st.Started {
+			p.sessionAt, p.session, p.hist = st.Started, readPerfSession(e, st), nil
+		}
+		if len(p.hist) >= 4 {
+			sum := 0.0
+			for _, v := range p.hist {
+				sum += v
+			}
+			s.AvgFPS = fptr(sum / float64(len(p.hist)))
+		}
+		s.Title, s.Mode, s.Resolution, s.Upscaling = p.session.title, p.session.mode, p.session.resolution, p.session.upscaling
+		s.Enhance = p.session.enhance
 	} else {
 		p.lastAt, p.haveFPS = time.Time{}, false
 	}
+	s.Version = AppVersion
 	p.sys.fill(&s)
 	p.last, p.lastTaken = s, time.Now()
 	return s
@@ -171,10 +263,12 @@ func clampF(v, lo, hi float64) float64 {
 
 // PerfSeg is one reading in the HUD: a short coloured label, the value, its unit.
 type PerfSeg struct {
-	Kind  string `json:"kind"` // fps | frame | cpu | gpu | mem | temp
+	Kind  string `json:"kind"` // fps | frame | cpu | gpu | mem | temp | info | graph
 	Label string `json:"label"`
 	Value string `json:"value"`
 	Unit  string `json:"unit,omitempty"`
+	// Graph (kind "graph"): frame times in ms, oldest first, drawn as a line
+	Graph []float64 `json:"graph,omitempty"`
 }
 
 // perfSegments: the chosen metrics, in order; temperatures are attached to their CPU/GPU reading
@@ -200,26 +294,26 @@ func perfSegments(s PerfSample, metrics []string) []PerfSeg {
 	for _, m := range metrics {
 		switch m {
 		case "fps":
-			out = append(out, PerfSeg{"fps", "FPS", num(s.FPS, "%.0f"), ""})
+			out = append(out, PerfSeg{Kind: "fps", Label: "FPS", Value: num(s.FPS, "%.0f"), Unit: ""})
 		case "frametime":
-			out = append(out, PerfSeg{"frame", "FRAME", num(s.FrameMs, "%.1f"), unit(s.FrameMs, "ms")})
+			out = append(out, PerfSeg{Kind: "frame", Label: "FRAME", Value: num(s.FrameMs, "%.1f"), Unit: unit(s.FrameMs, "ms")})
 		case "cpu":
-			out = append(out, PerfSeg{"cpu", "CPU", num(s.CPU, "%.0f"), unit(s.CPU, "%")})
+			out = append(out, PerfSeg{Kind: "cpu", Label: "CPU", Value: num(s.CPU, "%.0f"), Unit: unit(s.CPU, "%")})
 			if has["cputemp"] && s.CPUTemp != nil {
-				out = append(out, PerfSeg{"temp", "", num(s.CPUTemp, "%.0f"), "°C"})
+				out = append(out, PerfSeg{Kind: "temp", Label: "", Value: num(s.CPUTemp, "%.0f"), Unit: "°C"})
 			}
 		case "cputemp":
 			if !has["cpu"] || s.CPUTemp == nil {
-				out = append(out, PerfSeg{"temp", "CPU", num(s.CPUTemp, "%.0f"), unit(s.CPUTemp, "°C")})
+				out = append(out, PerfSeg{Kind: "temp", Label: "CPU", Value: num(s.CPUTemp, "%.0f"), Unit: unit(s.CPUTemp, "°C")})
 			}
 		case "gpu":
-			out = append(out, PerfSeg{"gpu", "GPU", num(s.GPU, "%.0f"), unit(s.GPU, "%")})
+			out = append(out, PerfSeg{Kind: "gpu", Label: "GPU", Value: num(s.GPU, "%.0f"), Unit: unit(s.GPU, "%")})
 			if has["gputemp"] && s.GPUTemp != nil {
-				out = append(out, PerfSeg{"temp", "", num(s.GPUTemp, "%.0f"), "°C"})
+				out = append(out, PerfSeg{Kind: "temp", Label: "", Value: num(s.GPUTemp, "%.0f"), Unit: "°C"})
 			}
 		case "gputemp":
 			if !has["gpu"] || s.GPUTemp == nil {
-				out = append(out, PerfSeg{"temp", "GPU", num(s.GPUTemp, "%.0f"), unit(s.GPUTemp, "°C")})
+				out = append(out, PerfSeg{Kind: "temp", Label: "GPU", Value: num(s.GPUTemp, "%.0f"), Unit: unit(s.GPUTemp, "°C")})
 			}
 		case "vram":
 			v, u := "N/A", ""
@@ -229,26 +323,26 @@ func perfSegments(s PerfSample, metrics []string) []PerfSeg {
 					u = fmt.Sprintf("/ %.0f GB", *s.VRAMMB/1024)
 				}
 			}
-			out = append(out, PerfSeg{"mem", "VRAM", v, u})
+			out = append(out, PerfSeg{Kind: "mem", Label: "VRAM", Value: v, Unit: u})
 		case "ram":
 			v, u := "N/A", ""
 			if s.RAMUsedMB != nil && s.RAMMB != nil {
 				v, u = fmt.Sprintf("%.1f", *s.RAMUsedMB/1024), fmt.Sprintf("/ %.0f GB", *s.RAMMB/1024)
 			}
-			out = append(out, PerfSeg{"mem", "RAM", v, u})
+			out = append(out, PerfSeg{Kind: "mem", Label: "RAM", Value: v, Unit: u})
 		case "ramspeed":
-			out = append(out, PerfSeg{"mem", "RAM", num(s.RAMSpeed, "%.0f"), unit(s.RAMSpeed, "MT/s")})
+			out = append(out, PerfSeg{Kind: "mem", Label: "RAM", Value: num(s.RAMSpeed, "%.0f"), Unit: unit(s.RAMSpeed, "MT/s")})
 		case "shaders":
 			out = append(out, shaderSegment(s.Shaders))
 		case "clocks":
 			if s.CPUMHz != nil {
-				out = append(out, PerfSeg{"cpu", "CPU", fmt.Sprintf("%.1f", *s.CPUMHz/1000), "GHz"})
+				out = append(out, PerfSeg{Kind: "cpu", Label: "CPU", Value: fmt.Sprintf("%.1f", *s.CPUMHz/1000), Unit: "GHz"})
 			} else {
-				out = append(out, PerfSeg{"cpu", "CPU CLK", "N/A", ""})
+				out = append(out, PerfSeg{Kind: "cpu", Label: "CPU CLK", Value: "N/A", Unit: ""})
 			}
-			out = append(out, PerfSeg{"gpu", "GPU", num(s.GPUMHz, "%.0f"), unit(s.GPUMHz, "MHz")})
+			out = append(out, PerfSeg{Kind: "gpu", Label: "GPU", Value: num(s.GPUMHz, "%.0f"), Unit: unit(s.GPUMHz, "MHz")})
 		case "power":
-			out = append(out, PerfSeg{"temp", "POWER", num(s.PowerW, "%.1f"), unit(s.PowerW, "W")})
+			out = append(out, PerfSeg{Kind: "temp", Label: "POWER", Value: num(s.PowerW, "%.1f"), Unit: unit(s.PowerW, "W")})
 		case "battery":
 			v, u := "N/A", ""
 			if s.BatteryPct != nil {
@@ -261,10 +355,150 @@ func perfSegments(s PerfSample, metrics []string) []PerfSeg {
 					u += fmt.Sprintf(" %s%.1f W", sign, *s.BatteryW)
 				}
 			}
-			out = append(out, PerfSeg{"mem", "BAT", v, u})
+			out = append(out, PerfSeg{Kind: "mem", Label: "BAT", Value: v, Unit: u})
+		case "avgfps":
+			out = append(out, PerfSeg{Kind: "fps", Label: "AVG", Value: num(s.AvgFPS, "%.0f"), Unit: unit(s.AvgFPS, "fps")})
+		case "low1":
+			out = append(out, PerfSeg{Kind: "fps", Label: "1% LOW", Value: num(s.Low1FPS, "%.0f"), Unit: unit(s.Low1FPS, "fps")})
+		case "framegraph":
+			if len(s.FrameTimes) >= 2 {
+				mx := slices.Max(s.FrameTimes)
+				out = append(out, PerfSeg{Kind: "graph", Label: "FRAME", Graph: s.FrameTimes, Unit: fmt.Sprintf("max %.0f ms", mx)})
+			} else {
+				out = append(out, PerfSeg{Kind: "frame", Label: "GRAPH", Value: "N/A"})
+			}
+		case "mode":
+			out = append(out, PerfSeg{Kind: "info", Label: "MODE", Value: orNA(s.Mode)})
+		case "resolution":
+			out = append(out, PerfSeg{Kind: "info", Label: "RES", Value: orNA(s.Resolution)})
+		case "upscaling":
+			v := s.Upscaling
+			if len(s.Enhance) > 0 {
+				v = strings.TrimPrefix(v+" + "+strings.Join(s.Enhance, " + "), " + ")
+			}
+			out = append(out, PerfSeg{Kind: "info", Label: "UPSCALE", Value: orNA(v)})
+		case "title":
+			if s.Title != "" {
+				out = append(out, PerfSeg{Kind: "info", Label: "", Value: s.Title})
+			}
+		case "version":
+			out = append(out, PerfSeg{Kind: "info", Label: "NEXUS", Value: s.Version})
 		}
 	}
 	return out
+}
+
+func orNA(v string) string {
+	if v == "" {
+		return "N/A"
+	}
+	return v
+}
+
+// hudSegments: the readings for a density. compact (or minimised): the frame rate and frame time
+// only; standard: the chosen readings; detailed: those, plus average and 1% low frame rate and the
+// frame-time graph unless already chosen.
+func hudSegments(s PerfSample, cfg PerfMonitorSettings) []PerfSeg {
+	metrics := cfg.Metrics
+	switch {
+	case cfg.Minimised || cfg.Density == "compact" || cfg.Layout == "fps" && cfg.Density == "":
+		metrics = []string{"fps", "frametime"}
+	case cfg.Density == "detailed":
+		metrics = slices.Clone(metrics)
+		for _, m := range []string{"avgfps", "low1", "framegraph"} {
+			if !slices.Contains(metrics, m) {
+				metrics = append(metrics, m)
+			}
+		}
+	}
+	return perfSegments(s, metrics)
+}
+
+// hudBox is where the HUD goes on screen. A strip fills X..X+W; a fitted box (Fit) is as wide as
+// its readings, and the platform's drawing puts it at X + Anchor×(W - its width), so a box at the
+// right edge stays there whatever its width.
+type hudBox struct {
+	X, Y, W, H int32
+	Fit        bool
+	Anchor     float64
+}
+
+// hudPlace: the strip at the top or bottom of the game's picture, the compact box in its corner,
+// or the floating box at its place (fractions of the picture's free space, so it follows the
+// picture through moves, resizes and F11 and never ends up outside it).
+func hudPlace(img pxRect, cfg PerfMonitorSettings) hudBox {
+	h := hudBarHeight(img, cfg.Scale)
+	compact := cfg.Minimised || cfg.Density == "compact" || cfg.Layout == "fps" && cfg.Density == ""
+	switch {
+	case cfg.Position == "float":
+		fy := clampF(cfg.FloatY, 0, 1)
+		y := img.T + int32(fy*float64(max(0, img.H()-h)))
+		return hudBox{X: img.L, Y: y, W: img.W(), H: h, Fit: true, Anchor: clampF(cfg.FloatX, 0, 1)}
+	case compact:
+		m := h / 3
+		y := img.T + m
+		if cfg.Position == "bottom" {
+			y = img.B - h - m
+		}
+		return hudBox{X: img.L + m, Y: y, W: img.W() - 2*m, H: h, Fit: true}
+	}
+	y := img.T
+	if cfg.Position == "bottom" {
+		y = img.B - h
+	}
+	return hudBox{X: img.L, Y: y, W: img.W(), H: h}
+}
+
+// hudFloatAt: the floating box's place as fractions, from where it was dropped (box x, y, w, h on
+// screen) inside the game's picture.
+func hudFloatAt(img pxRect, x, y, w, h int32) (fx, fy float64) {
+	if free := img.W() - w; free > 0 {
+		fx = clampF(float64(x-img.L)/float64(free), 0, 1)
+	}
+	if free := img.H() - h; free > 0 {
+		fy = clampF(float64(y-img.T)/float64(free), 0, 1)
+	}
+	return fx, fy
+}
+
+// graphWidth: the width of a frame-time graph in a strip of height h.
+func graphWidth(h int32) int32 { return h * 4 }
+
+// graphPoints: the graph's line as y offsets (0 = top) in a box of height gh, one per column of
+// width gw; the scale is at least 33.3 ms (30 fps) so a steady 60 fps sits low and a stutter
+// stands out.
+func graphPoints(vals []float64, gw, gh int32) []int32 {
+	if len(vals) < 2 || gw < 2 || gh < 2 {
+		return nil
+	}
+	top := max(slices.Max(vals), 33.3)
+	out := make([]int32, gw)
+	for x := int32(0); x < gw; x++ {
+		v := vals[int(int64(x)*int64(len(vals)-1)/int64(gw-1))]
+		out[x] = gh - 1 - int32(clampF(v/top, 0, 1)*float64(gh-1))
+	}
+	return out
+}
+
+// plotGraph draws the graph's line into a 32-bit pixel buffer of width stride at (x0, y0),
+// joining the columns, in colour c (Windows HUD).
+func plotGraph(px []uint32, stride int32, x0, y0, gw, gh int32, vals []float64, c uint32) {
+	pts := graphPoints(vals, gw, gh)
+	for x := int32(0); x < int32(len(pts)); x++ {
+		a, b := pts[x], pts[x]
+		if x > 0 {
+			a = pts[x-1]
+		}
+		if a > b {
+			a, b = b, a
+		}
+		for y := a; y <= b; y++ {
+			i := (y0+y)*stride + x0 + x
+			if i >= 0 && int(i) < len(px) {
+				px[i] = c
+			}
+		}
+	}
 }
 
 // shaderSegment: what shader compilation is doing now. Compiling: builds the game waits for or
@@ -275,11 +509,11 @@ func shaderSegment(sh *ShaderStatus) PerfSeg {
 	building, known := sh.Building()
 	switch {
 	case sh == nil || !known:
-		return PerfSeg{"shader", "SHADERS", "N/A", ""}
+		return PerfSeg{Kind: "shader", Label: "SHADERS", Value: "N/A", Unit: ""}
 	case building > 0:
-		return PerfSeg{"shaderbusy", "SHADERS", fmt.Sprint(building), "compiling"}
+		return PerfSeg{Kind: "shaderbusy", Label: "SHADERS", Value: fmt.Sprint(building), Unit: "compiling"}
 	case sh.BackgroundQueued != nil && *sh.BackgroundQueued > 0:
-		return PerfSeg{"shader", "SHADERS", fmt.Sprint(*sh.BackgroundQueued), "preparing"}
+		return PerfSeg{Kind: "shader", Label: "SHADERS", Value: fmt.Sprint(*sh.BackgroundQueued), Unit: "preparing"}
 	}
 	unit := "ready"
 	if sh.Compiled > 0 {
@@ -288,7 +522,7 @@ func shaderSegment(sh *ShaderStatus) PerfSeg {
 	if sh.Failed != nil && *sh.Failed > 0 {
 		unit += fmt.Sprintf(" · %d failed", *sh.Failed)
 	}
-	return PerfSeg{"shader", "SHADERS", "", unit}
+	return PerfSeg{Kind: "shader", Label: "SHADERS", Value: "", Unit: unit}
 }
 
 // pxRect is a rectangle in screen pixels.

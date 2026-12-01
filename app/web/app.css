@@ -1147,3 +1147,11 @@ body.home-bg-color #wallpaper{background:var(--home-bg)!important}
 .pl-lights i{width:.55em;height:.55em;border-radius:50%;background:rgba(255,255,255,.18)}
 .pl-lights i.on{background:var(--accent);box-shadow:0 0 .5em var(--accent)}
 .pl-lights b{font-size:.8em;color:var(--accent)}
+
+/* performance monitor preview (0.9.8): a picture-shaped stage; docked strip, compact or floating box */
+.perf-stage.pic{height:auto;aspect-ratio:16/9;max-height:15em;touch-action:none}
+.perf-preview.hud.float{left:0;top:0;right:auto;bottom:auto;border-radius:10px;cursor:grab;user-select:none}
+.perf-preview.hud.float.dragging{cursor:grabbing;outline:2px solid var(--accent)}
+.perf-preview.hud.float.fps{border-radius:99px}
+.hud-seg.info i{color:#989ca4}.hud-seg.graph i{color:#64d2ff}
+.hud-graph{width:4.5em;height:1.2em;color:#64d2ff;align-self:center}
