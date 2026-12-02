@@ -6,13 +6,20 @@ const MP = {
 
   async show() {
     this.last = '';
-    this.layer = sheet('Multiplayer', async (body, layer, rebuild) => {
-      let st;
-      try { st = this.st || await api('/api/multiplayer'); } catch (e) { body.append(h('p', { class: 'note' }, e.message)); return; }
-      this.st = null;
+    try { this.st = await api('/api/multiplayer'); } catch (e) { this.st = { error: e.message, failed: true }; }
+    // the sheet builds synchronously (focus lands on its first row); updates come from poll()
+    this.layer = sheet('Multiplayer', (body, layer, rebuild) => {
+      const st = this.st;
+      if (!st || st.failed) { body.append(h('p', { class: 'note' }, (st && st.error) || 'Multiplayer is not available.')); return; }
       this.draw(body, st, rebuild);
     }, { onClose: () => this.stop() });
     this.poll();
+  },
+
+  async refresh() {
+    try { this.st = await api('/api/multiplayer'); } catch (e) { this.st = { error: e.message, failed: true }; }
+    this.last = '';
+    this.layer?.rebuild?.();
   },
 
   stop() { clearInterval(this.timer); this.timer = null; },
@@ -85,7 +92,7 @@ const MP = {
       await api('/api/multiplayer/host', { body: { name: name.trim(), gameKey: key, password: pw, visible, nickname: this.nick() } });
       toast('Session open', I.check);
     } catch (e) { alertDlg('Could not open the session', e.message); }
-    this.last = ''; this.st = null; rebuild();
+    await this.refresh();
   },
 
   nick() { return S.profile?.name || ''; },
@@ -98,7 +105,7 @@ const MP = {
     }
     try { await api('/api/multiplayer/join', { body: { ...opts, password, nickname: this.nick() } }); }
     catch (e) { alertDlg('Could not join', e.message); }
-    this.last = ''; this.st = null; rebuild();
+    await this.refresh();
   },
 
   async inviteJoin(rebuild) {
@@ -118,7 +125,7 @@ const MP = {
     if (pw === null) return;
     try { await api('/api/multiplayer/join', { body: { address: a.trim(), password: pw, nickname: this.nick() } }); }
     catch (e) { alertDlg('Could not join', e.message); }
-    this.last = ''; this.st = null; rebuild();
+    await this.refresh();
   },
 
   active(body, st, rebuild) {
@@ -132,7 +139,7 @@ const MP = {
     if (st.role === 'host') {
       body.append(rowButton('Make an invite code…', { sub: 'For friends outside your network', onClick: () => this.invite(st) }));
     }
-    body.append(rowButton(st.role === 'host' ? 'Close the session' : 'Leave the session', { danger: true, onClick: async () => { await api('/api/multiplayer/leave', { body: {} }); this.last = ''; this.st = null; rebuild(); } }));
+    body.append(rowButton(st.role === 'host' ? 'Close the session' : 'Leave the session', { danger: true, onClick: async () => { await api('/api/multiplayer/leave', { body: {} }); await this.refresh(); } }));
   },
 
   async invite(st) {
@@ -157,6 +164,6 @@ const MP = {
       body.append(rowToggle('Reconnect automatically', s.autoReconnect, async v => { s.autoReconnect = v; await save(); }, 'Tries three times if the connection drops.'));
       body.append(rowToggle('Allow the public-address lookup (STUN)', s.stun, async v => { s.stun = v; await save(); }, `Off by default. When on, ${s.stunServer} learns this PC’s public address when you make an invite code.`));
       body.append(h('p', { class: 'note' }, 'NEXUS includes no relay or paid service. If direct connections do not work for your friends (some home networks block them), one of you can run a room server (the engine’s lichii-room) on a VPS or a machine with a forwarded port and everyone joins that address. See docs/MULTIPLAYER.md.'));
-    }, { onClose: () => { this._set = null; this.last = ''; this.st = null; this.layer?.rebuild?.(); } });
+    }, { onClose: () => { this._set = null; this.refresh(); } });
   },
 };

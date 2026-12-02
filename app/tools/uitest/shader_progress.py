@@ -49,7 +49,7 @@ async def main():
                          r"(About .+|Less than 10 seconds) remaining( · .+ per (second|minute))?", e) for e in etas)
         print(f"{'PASS' if eta_ok else 'FAIL'} remaining time lines {etas}")
         ok &= eta_ok
-        await pg.wait_for_function("document.querySelector('.lx-shaders')?.textContent.includes('ready from the shader cache')", timeout=20000)
+        await pg.wait_for_function("document.querySelector('.lx-shaders')?.textContent.includes('used from the cache so far')", timeout=20000)
         seen = []
         for _ in range(8):
             seen.append(await pg.evaluate("[document.querySelector('.lx-status')?.textContent, document.querySelector('.lx-shaders')?.textContent]"))
