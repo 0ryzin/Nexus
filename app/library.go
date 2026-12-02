@@ -44,11 +44,13 @@ type Game struct {
 	HasEmbed  bool   `json:"hasEmbedded,omitempty"`
 	HasOnline bool   `json:"hasOnline,omitempty"`
 	OnlineErr string `json:"onlineError,omitempty"`
-	Hidden    bool   `json:"hidden,omitempty"`
-	PerGame   int    `json:"perGame,omitempty"`  // number of per-game emulator overrides
-	Emulator  string `json:"emulator,omitempty"` // per-game emulator choice ("" = default)
-	Note      string `json:"note,omitempty"`
-	Added     int64  `json:"added,omitempty"` // when NEXUS first found the file (Unix seconds)
+	// LocalWireless (0.9.10): the game's own metadata declares local wireless / LAN play
+	LocalWireless bool   `json:"localWireless,omitempty"`
+	Hidden        bool   `json:"hidden,omitempty"`
+	PerGame       int    `json:"perGame,omitempty"`  // number of per-game emulator overrides
+	Emulator      string `json:"emulator,omitempty"` // per-game emulator choice ("" = default)
+	Note          string `json:"note,omitempty"`
+	Added         int64  `json:"added,omitempty"` // when NEXUS first found the file (Unix seconds)
 }
 
 // cached identification so rescans are instant
@@ -63,7 +65,8 @@ type cacheEntry struct {
 	Version   string `json:"version"`
 	Source    string `json:"source"`
 	Publisher string `json:"publisher,omitempty"`
-	V         int    `json:"v,omitempty"` // 2 = includes publisher
+	LocalComm bool   `json:"localComm,omitempty"` // V4: the NACP declares local wireless play
+	V         int    `json:"v,omitempty"`         // 2 = includes publisher, 4 = local wireless flag
 	HasIcon   bool   `json:"hasIcon"`
 	Err       string `json:"err,omitempty"`
 	KeysRev   string `json:"keysRev"`
@@ -306,6 +309,9 @@ func (l *Library) scan(force bool, onlyPath string) error {
 		if ok && ce.V < 2 && ce.Source == "nca" {
 			redo = true // re-read once to learn the publisher (artwork database matching)
 		}
+		if ok && ce.V < 4 && (ce.Source == "nca" || ce.Source == "nup") {
+			redo = true // 0.9.10: read the game's local wireless declaration once
+		}
 		if ok && ce.V < 3 && !ce.HasIcon {
 			redo = true // 0.3.0 reads NUP packages and larger/other-format icons: look again once
 		}
@@ -320,7 +326,7 @@ func (l *Library) scan(force bool, onlyPath string) error {
 			info, ierr := IdentifyFile(path, ks)
 			ce = cacheEntry{Size: fi.Size(), ModTime: fi.ModTime().Unix(), TitleID: info.TitleID, FullID: info.FullID,
 				Kind: info.Kind, Name: info.Name, Version: info.Version, Source: info.Source, KeysRev: krev,
-				Publisher: info.Publisher, V: 3}
+				Publisher: info.Publisher, LocalComm: info.LocalComm, V: 4}
 			if ierr != nil {
 				ce.Err = ierr.Error()
 			}
@@ -341,7 +347,7 @@ func (l *Library) scan(force bool, onlyPath string) error {
 		ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(path), "."))
 		g := Game{Key: key, Path: path, Dir: filepath.Dir(path), Format: ext, Size: fi.Size(),
 			TitleID: ce.TitleID, FullID: ce.FullID, Kind: ce.Kind, Version: ce.Version, IDSource: ce.Source,
-			FileTitle: CleanTitle(path), EmbedName: ce.Name, Publisher: ce.Publisher, Note: ce.Err, Added: ce.FirstSeen}
+			FileTitle: CleanTitle(path), EmbedName: ce.Name, Publisher: ce.Publisher, LocalWireless: ce.LocalComm, Note: ce.Err, Added: ce.FirstSeen}
 		if g.Kind == "" {
 			g.Kind = "unknown"
 		}

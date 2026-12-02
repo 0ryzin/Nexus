@@ -1840,6 +1840,7 @@ function homeDockItems() {
   return [
     { id: 'library', label: 'Library', icon: I.grid, color: '#ff4f4f', run: () => showLibrary() },
     { id: 'account', label: 'NEXUS Account', icon: I.cloud, color: '#0a84ff', run: () => showSettings('account') },
+    { id: 'multiplayer', label: 'Multiplayer', icon: I.wifi, color: '#64d2ff', run: () => MP.show() },
     { id: 'media', label: 'Media', icon: I.media, color: '#ffd60a', run: () => Media.show() },
     { id: 'controllers', label: 'Controllers', icon: I.pad, color: '#30d158', run: () => Controllers.show() },
     // Home screen and Themes are one place now; Shaders, Performance and Graphics & Emulation
@@ -2982,11 +2983,14 @@ const Launch = {
     const c = this.cache, saved = [];
     if (c) {
       saved.push(h('span', {}, h('b', {}, n(c.pipelines)), ` saved in the cache (${fmtBytes(c.bytes || 0)})`));
+      if (c.dir) saved.push(h('span', { class: 'lx-path' }, `Cache folder (${c.location === 'shared' ? 'shared by every user of this PC' : 'yours'}): ${c.dir}`));
       if (c.stoppedLoading) saved.push(h('span', { class: 'busy' }, 'The last start stopped while loading them, so this start compiles them again'));
     }
     if (!sh) { box.replaceChildren(...saved); return; }
     const building = sh.queued == null ? null : Math.max(0, sh.queued + (sh.running || 0) - (sh.backgroundQueued || 0));
-    const items = [h('span', {}, h('b', {}, n(sh.fromCache + (sh.fromPrebuild || 0))), ' ready from the shader cache')];
+    // the engine counts a cached pipeline when the game first USES it, not when it is loaded at
+    // start: 0 before the first frames is normal while the cache holds thousands (shown above)
+    const items = [h('span', {}, h('b', {}, n(sh.fromCache + (sh.fromPrebuild || 0))), ' used from the cache so far')];
     if (building) items.push(h('span', { class: 'busy' }, h('b', {}, n(building)), ' compiling'));
     if (sh.backgroundQueued) items.push(h('span', {}, h('b', {}, n(sh.backgroundQueued)), ' more preparing in the background'));
     if (sh.compiled) items.push(h('span', {}, h('b', {}, n(sh.compiled)), ' new this session'));
@@ -3009,7 +3013,7 @@ const Launch = {
         if (this.el !== el || this.cancelling) return;
         api('/api/emulator/reveal', { body: {} }).catch(() => { });
         // the player may already have pressed Home (the game set aside): stay on Home then
-        setTimeout(() => { if (this.el === el && !S.playing?.suspended) showPlaying(true); if (this.el === el) this.close(); }, S.anim === 'off' ? 200 : 900);
+        setTimeout(() => { if (this.el === el && !S.playing?.suspended && S.playing?.mode !== 'applet') showPlaying(true); if (this.el === el) this.close(); }, S.anim === 'off' ? 200 : 900);
       }, S.anim === 'off' ? 0 : 320);
     }, wait);
   },
@@ -4414,7 +4418,7 @@ let optProfile = 'balanced';
 async function optimiserPanel(holder, gameKey = '', after) {
   const draw = async (plan, backup) => {
     holder.replaceChildren();
-    holder.append(rowChoice('Performance profile', [{ v: 'performance', l: 'Performance (smoother, higher FPS)' }, { v: 'balanced', l: 'Balanced (recommended)' }, { v: 'quality', l: 'Quality (best image)' }, { v: 'ultra', l: 'Ultra (high-end graphics: supersampling, HDR where supported)' }], optProfile, v => { optProfile = v; load(); }));
+    holder.append(rowChoice('Performance profile', [{ v: 'performance', l: 'Performance (smoother, higher FPS)' }, { v: 'balanced', l: 'Balanced (recommended)' }, { v: 'quality', l: 'Quality (best image)' }, { v: 'high', l: 'High Quality (higher resolution on mid-range and faster GPUs)' }, { v: 'ultra', l: 'Ultra (high-end graphics: supersampling, HDR where supported)' }], optProfile, v => { optProfile = v; load(); }));
     if (!plan) return;
     const cl = plan.class;
     holder.append(h('div', { class: 'emu-card' }, h('div', { class: 'emu-head' }, h('b', {}, 'Your device'),

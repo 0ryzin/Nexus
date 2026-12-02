@@ -42,7 +42,10 @@ type PerfSample struct {
 	Shaders    *ShaderStatus `json:"shaders,omitempty"` // this session's shaders (engine 0.8)
 	Notes      []string      `json:"notes,omitempty"`
 	// 0.9.8
-	AvgFPS     *float64  `json:"avgFps,omitempty"`     // average of the last 30 s of play
+	AvgFPS *float64 `json:"avgFps,omitempty"` // average of the last 30 s of play
+	// ShownFPS (0.9.10): frames shown per second INCLUDING the ones frame generation adds; set
+	// only while frame generation is running. FPS stays the frames the game itself rendered.
+	ShownFPS   *float64  `json:"shownFps,omitempty"`
 	Low1FPS    *float64  `json:"low1Fps,omitempty"`    // 1% low over the last 1000 frames (engine)
 	FrameTimes []float64 `json:"frameTimes,omitempty"` // the last frame times, ms (engine)
 	Title      string    `json:"title,omitempty"`
@@ -56,13 +59,15 @@ type PerfSample struct {
 var PerfMetrics = []EmuChoice{{"fps", "FPS"}, {"frametime", "Frame time"}, {"cpu", "CPU usage"}, {"cputemp", "CPU temperature"},
 	{"gpu", "GPU usage"}, {"gputemp", "GPU temperature"}, {"vram", "GPU memory"}, {"ram", "RAM usage"}, {"ramspeed", "RAM speed"},
 	{"shaders", "Shader compilation"}, {"clocks", "CPU and GPU clocks"}, {"power", "Power draw"}, {"battery", "Battery"},
-	{"avgfps", "Average FPS"}, {"low1", "1% low FPS"}, {"framegraph", "Frame-time graph"}, {"mode", "Docked or handheld"},
+	{"avgfps", "Average FPS"}, {"shownfps", "FPS shown (with generated frames)"}, {"low1", "1% low FPS"}, {"framegraph", "Frame-time graph"}, {"mode", "Docked or handheld"},
 	{"resolution", "Resolution"}, {"upscaling", "Upscaling and enhancements"}, {"title", "Game title"}, {"version", "NEXUS version"}}
 
 type perfSampler struct {
 	mu         sync.Mutex
 	lastFrames uint64
+	lastGen    uint64
 	lastAt     time.Time
+	genFPS     float64
 	fps        float64
 	haveFPS    bool
 	sys        sysSampler // platform part (perf_windows.go / perf_other.go)
@@ -144,6 +149,16 @@ func (p *perfSampler) Sample(e *Emulator) PerfSample {
 				dt := now.Sub(p.lastAt).Seconds()
 				if dt > 0.2 {
 					p.fps, p.haveFPS = float64(es.Frames-p.lastFrames)/dt, true
+					var gen uint64
+					if es.FrameGen != nil && es.FrameGen.State == "running" {
+						gen = es.FrameGen.Generated
+					}
+					if gen >= p.lastGen && gen > 0 {
+						p.genFPS = float64(gen-p.lastGen) / dt
+					} else {
+						p.genFPS = 0
+					}
+					p.lastGen = gen
 					p.lastFrames, p.lastAt = es.Frames, now
 				}
 			} else {
@@ -152,6 +167,9 @@ func (p *perfSampler) Sample(e *Emulator) PerfSample {
 			s.Shaders = es.Shaders
 			if p.haveFPS {
 				s.FPS = fptr(p.fps)
+				if p.genFPS > 0 {
+					s.ShownFPS = fptr(p.fps + p.genFPS)
+				}
 				if p.fps > 0 {
 					s.FrameMs = fptr(1000 / p.fps)
 				}
@@ -358,6 +376,10 @@ func perfSegments(s PerfSample, metrics []string) []PerfSeg {
 			out = append(out, PerfSeg{Kind: "mem", Label: "BAT", Value: v, Unit: u})
 		case "avgfps":
 			out = append(out, PerfSeg{Kind: "fps", Label: "AVG", Value: num(s.AvgFPS, "%.0f"), Unit: unit(s.AvgFPS, "fps")})
+		case "shownfps":
+			if s.ShownFPS != nil { // only while frames are being generated: never a number for none
+				out = append(out, PerfSeg{Kind: "fps", Label: "SHOWN", Value: num(s.ShownFPS, "%.0f"), Unit: unit(s.ShownFPS, "fps incl. generated")})
+			}
 		case "low1":
 			out = append(out, PerfSeg{Kind: "fps", Label: "1% LOW", Value: num(s.Low1FPS, "%.0f"), Unit: unit(s.Low1FPS, "fps")})
 		case "framegraph":

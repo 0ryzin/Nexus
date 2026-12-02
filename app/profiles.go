@@ -65,6 +65,9 @@ type Profile struct {
 	Theme     Theme    `json:"theme"`
 	Controls  Controls `json:"controls"`
 	Sort      string   `json:"sort"` // recent | alpha | playtime | added | custom
+	// KbmProfile (0.9.10): the named keyboard and mouse profile (kbm.go) this user plays with when
+	// the game does not choose one; "" = the global profile. Each user keeps their own.
+	KbmProfile string `json:"kbmProfile,omitempty"`
 	// Home: this user's home screen (layouts, organisation, widgets; docs/HOME.md)
 	Home HomePrefs `json:"home"`
 }

@@ -96,6 +96,10 @@ const KbmUI = {
       'When the cursor is free it touches the screen, for games and menus that take touch.'));
     // profiles
     const names = Object.keys(d.profiles).sort();
+    // each user plays with their own choice (0.9.10); a game's own choice still wins
+    if (S.profile?.id) p.append(rowChoice(`Used by ${S.profile.name}`, [{ v: '', l: 'Global (all users)' }, ...names.map(n => ({ v: n, l: n }))], S.profile.kbmProfile || '', async v => {
+      try { S.profile = await api(`/api/profiles/${S.profile.id}`, { method: 'PATCH', body: { kbmProfile: v } }); rebuildPanel(); } catch (e) { alertDlg('Not saved', e.message); }
+    }, 'The profile this user plays with when a game does not choose one. Other users keep theirs.'));
     p.append(rowChoice('Profile', [{ v: '', l: 'Global (all games)' }, ...names.map(n => ({ v: n, l: n }))], this.name, v => { this.name = v; rebuildPanel(); },
       this.name ? 'A game uses this profile when you choose it in its Game Settings › Controls.' : 'Every game uses this unless its Game Settings choose another profile.'));
     const acts = h('div', { class: 'sd-actions', 'data-row': 'strict' });
@@ -139,12 +143,20 @@ const KbmUI = {
     p.append(h('h3', {}, 'Mouse'));
     p.append(rowToggle('Mouse camera', pr.mouseCamera, v => set({ mouseCamera: v }), 'The mouse turns the camera (the right stick). Off: the camera keys below do.'));
     if (pr.mouseCamera) {
-      p.append(rowChoice('Mouse look', [{ v: 'always', l: 'Always (Esc or Alt frees the mouse)' }, { v: 'toggle', l: 'Toggle with F8' }, { v: 'hold', l: 'While holding the right button' }], pr.look, v => set({ look: v })));
+      const BTN = { right: 'Right button', middle: 'Middle button', back: 'Back side button', forward: 'Forward side button' };
+      p.append(rowChoice('Mouse look', [{ v: 'always', l: 'Always (Esc or Alt frees the mouse)' }, { v: 'toggle', l: 'Toggle with a key' }, { v: 'hold', l: 'While holding a mouse button' }], pr.look, v => set({ look: v })));
+      if (pr.look === 'hold') p.append(rowChoice('Camera button', Object.entries(BTN).map(([v, l]) => ({ v, l })), pr.lookButton || 'right', v => set({ lookButton: v }), 'The mouse button you hold to turn the camera. The cursor is released when you let go.'));
+      if (pr.look === 'toggle') p.append(rowChoice('Camera key', ['F8', 'F7', 'F9', 'F10', 'Home', 'Insert'].map(v => ({ v, l: v })), pr.toggleKey || 'F8', v => set({ toggleKey: v }), 'Press it to take or free the mouse.'));
       p.append(rowRange('Horizontal sensitivity', { min: 1, max: 100, step: 1, value: pr.sensX, onChange: (v, commit) => { if (commit) set({ sensX: v }); } }));
       p.append(rowRange('Vertical sensitivity', { min: 1, max: 100, step: 1, value: pr.sensY, onChange: (v, commit) => { if (commit) set({ sensY: v }); } }));
       p.append(rowToggle('Invert horizontal', pr.invertX, v => set({ invertX: v })));
       p.append(rowToggle('Invert vertical', pr.invertY, v => set({ invertY: v })));
-      p.append(rowRange('Smoothing', { min: 1, max: 100, step: 1, value: pr.smoothing, onChange: (v, commit) => { if (commit) set({ smoothing: v }); }, sub: 'How quickly the camera stops after the mouse does. Higher: it stops sooner.' }));
+      p.append(rowToggle('Camera smoothing', pr.smoothing > 0, v => set({ smoothing: v ? 18 : 0 }), 'On: the camera eases to a stop after the mouse does. Off: it follows the mouse exactly and stops with it.'));
+      if (pr.smoothing > 0) p.append(rowRange('Smoothing amount', { min: 1, max: 100, step: 1, value: pr.smoothing, onChange: (v, commit) => { if (commit) set({ smoothing: v }); }, sub: 'How quickly the camera stops after the mouse does. Higher: it stops sooner.' }));
+      const fireChoices = [{ v: '', l: 'Off (left button keeps its control)' }, ...d.actions.filter(a => a.id.startsWith('button_') && !/stick/.test(a.id)).map(a => ({ v: a.id, l: a.label }))];
+      p.append(h('h3', {}, 'Aim layer'));
+      p.append(rowChoice('Left button while aiming', fireChoices, pr.aimFire || '', v => set({ aimFire: v }), 'Hold the aim button below and the left button presses this control instead (melee on left click, aim on right click, fire the bow on left while aiming). Choose Off for games that do not need it; the control must be on a key or a side button.'));
+      if (pr.aimFire) p.append(rowChoice('Aim button', Object.entries(BTN).map(([v, l]) => ({ v, l })), pr.aimButton || 'right', v => set({ aimButton: v })));
     }
     p.append(rowToggle('Mouse as a pointer', pr.pointer, v => set({ pointer: v }), 'While the cursor is free, a click touches the screen (games and menus that take touch).'));
     p.append(rowToggle('Keyboard and mouse as Player 1 with controllers', pr.player1, v => set({ player1: v }), 'On: controllers play from Player 2. Off: a connected controller is Player 1 and the keyboard is used when none is.'));

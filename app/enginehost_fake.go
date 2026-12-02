@@ -20,6 +20,7 @@ import (
 // the same state machine as the real engine and renders a test tone through the engine's gain
 // curve so the volume path can be checked end to end. It never runs a game.
 type fakeEngine struct {
+	room    fakeRoomState
 	mu      sync.Mutex
 	st      EngineStatus
 	req     EngineRequest

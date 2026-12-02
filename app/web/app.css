@@ -1196,3 +1196,6 @@ body.glass-nav #home.hl-classic .dock{border-radius:calc(var(--u)*1.6);border:1p
 .am-check.todo svg{fill:var(--warn,#ff9f0a)}
 .am-check div{display:flex;flex-direction:column;gap:.15em}
 .am-check span{opacity:.8;font-size:.92em}
+
+/* 0.9.10: where a game's shader cache really is (the user's own folder looks empty when it is shared) */
+.lx-shaders .lx-path { flex-basis: 100%; font-size: .78em; opacity: .75; word-break: break-all; }

@@ -1916,3 +1916,69 @@ func (o *SaveOrganizer) BackupBeforePlay(profileID, titleID string) {
 		}
 	}
 }
+
+// saveSnapshot is a game's save folders (account and device) as they were when it started: how
+// many files, bytes and the newest write. After the session AfterPlay compares, so a game that
+// said it saved but wrote nothing (or wrote less than it had) shows in the log (0.9.10).
+type saveSnapshot struct {
+	Profile, Title string
+	Folders        map[string]saveFolderStat // kind (account, device) -> state
+}
+
+type saveFolderStat struct {
+	Name     string
+	Files    int
+	Bytes    int64
+	Modified int64
+}
+
+// Snapshot records the state of a game's save folders now.
+func (o *SaveOrganizer) Snapshot(profileID, titleID string) saveSnapshot {
+	sn := saveSnapshot{Profile: profileID, Title: titleID, Folders: map[string]saveFolderStat{}}
+	if titleID == "" || profileID == "" {
+		return sn
+	}
+	folders := o.SaveFolders(profileID)[strings.ToUpper(baseTitleOf(titleID))]
+	dir := o.ProfileDir(profileID)
+	for _, kind := range []string{"account", "device"} {
+		if name := folders[kind]; name != "" && dirExists(filepath.Join(dir, name)) {
+			b, f, m := dirStat(filepath.Join(dir, name))
+			sn.Folders[kind] = saveFolderStat{Name: name, Files: f, Bytes: b, Modified: m}
+		}
+	}
+	return sn
+}
+
+// AfterPlay compares the folders with the snapshot and returns one line per folder (for the log):
+// what changed, and a plain statement when nothing was written during a session that lasted
+// long enough for a save. It reads only; nothing is changed.
+func (o *SaveOrganizer) AfterPlay(sn saveSnapshot, playedSeconds int) []string {
+	var out []string
+	if sn.Profile == "" || len(sn.Folders) == 0 {
+		return out
+	}
+	now := o.Snapshot(sn.Profile, sn.Title)
+	for _, kind := range []string{"account", "device"} {
+		was, had := sn.Folders[kind]
+		is, has := now.Folders[kind]
+		switch {
+		case !had && !has:
+			continue
+		case had && !has:
+			out = append(out, fmt.Sprintf("saves: WARNING the %s save folder %s is gone after the session (it had %d file(s)); a backup was made before play", kind, was.Name, was.Files))
+		case is.Modified == was.Modified && is.Bytes == was.Bytes && is.Files == was.Files:
+			note := "unchanged"
+			if playedSeconds >= 120 {
+				note = "unchanged: the game wrote no save data during this session (a game that showed a save message but wrote nothing is the case to report)"
+			}
+			out = append(out, fmt.Sprintf("saves: after playing: %s save %s %s (%d file(s), %d bytes)", kind, is.Name, note, is.Files, is.Bytes))
+		default:
+			out = append(out, fmt.Sprintf("saves: after playing: %s save %s written: %d -> %d file(s), %d -> %d bytes, last write %s",
+				kind, is.Name, was.Files, is.Files, was.Bytes, is.Bytes, time.Unix(is.Modified, 0).Format("15:04:05")))
+		}
+		if has && is.Files < was.Files {
+			out = append(out, fmt.Sprintf("saves: WARNING the %s save %s has fewer files after the session (%d -> %d); restore it from Saves > Backups if progress is missing", kind, is.Name, was.Files, is.Files))
+		}
+	}
+	return out
+}

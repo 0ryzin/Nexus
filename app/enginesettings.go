@@ -47,6 +47,7 @@ var NexusSettings = []NSetting{
 	{ID: "graphics.resolution", Section: "graphics", Label: "Resolution", Kind: "info",
 		Help: "The resolution the game is rendered at. It follows from the console mode (720p handheld, 1080p docked) and resolution scaling."},
 	{ID: "graphics.scale", Section: "graphics", Label: "Resolution scaling", Kind: "enum",
+		Help:    "The picture height is the console mode's base (720p handheld, 1080p docked) times the scale. Handheld: 1× is 720p, 1.5× is 1080p, 2× is 1440p, 3× is 4K (2160p). Docked: 1× is 1080p, 1.33× about 1440p (use 1.25× or 1.5×), 2× is 4K. Higher costs GPU time; a lower-end GPU keeps good speed at 0.75× to 1× with FSR upscaling (Texture filtering / upscaling filter).",
 		Choices: []EmuChoice{{"0.5", "0.5×"}, {"0.75", "0.75×"}, {"1", "1× native"}, {"1.25", "1.25×"}, {"1.5", "1.5×"}, {"2", "2×"}, {"3", "3×"}, {"4", "4×"}}},
 	{ID: "graphics.aspect", Section: "graphics", Label: "Aspect ratio", Kind: "enum",
 		Choices: []EmuChoice{{"16:9", "16:9"}, {"4:3", "4:3"}, {"16:10", "16:10"}, {"21:9", "21:9"}, {"stretch", "Stretch to window"}}},

@@ -40,6 +40,15 @@ type KbmProfile struct {
 	Smoothing   int               `json:"smoothing"` // 0-100: how quickly the camera stops (decay)
 	Pointer     bool              `json:"pointer"`   // the free cursor touches the screen
 	Player1     bool              `json:"player1"`   // keyboard and mouse stay player 1 with controllers
+	// 0.9.10: the mouse button that holds the look in "hold" mode (right|middle|back|forward),
+	// the key that toggles it in "toggle" mode (an SDL key name, F8 by default), and the aim
+	// layer: while AimButton is held the left button presses the input of the control AimFire
+	// (a kbmActions ID such as button_zr; "" = off), so melee on left, aim on right and fire on left
+	// while aiming works where a game needs it. It is a per-profile choice, never forced.
+	LookButton string `json:"lookButton,omitempty"`
+	ToggleKey  string `json:"toggleKey,omitempty"`
+	AimButton  string `json:"aimButton,omitempty"`
+	AimFire    string `json:"aimFire,omitempty"`
 }
 
 // KbmSettings: the global profile and named ones.
@@ -101,6 +110,18 @@ func (p *KbmProfile) normalise() {
 	}
 	if p.Look != "toggle" && p.Look != "hold" {
 		p.Look = "always"
+	}
+	if _, ok := lookButtons[p.LookButton]; !ok {
+		p.LookButton = "right"
+	}
+	if _, ok := sdlScancodes[strings.ToLower(p.ToggleKey)]; !ok || p.ToggleKey == "" {
+		p.ToggleKey = "F8"
+	}
+	if _, ok := lookButtons[p.AimButton]; !ok {
+		p.AimButton = "right"
+	}
+	if !slices.ContainsFunc(kbmActions, func(a kbmAction) bool { return a.ID == p.AimFire && a.Engine != "" }) {
+		p.AimFire = ""
 	}
 	clamp := func(v, lo, hi, def int) int {
 		if v == 0 {
@@ -236,27 +257,60 @@ func writeKbm(ini *IniFile, p KbmProfile) {
 	ini.SetSetting("Controls", "mouse_enabled", "false") // panning needs the emulated USB mouse off
 	ini.SetSetting("Controls", "mouse_panning_x_sensitivity", fmt.Sprint(p.SensX))
 	ini.SetSetting("Controls", "mouse_panning_y_sensitivity", fmt.Sprint(p.SensY))
-	ini.SetSetting("Controls", "mouse_panning_decay_strength", fmt.Sprint(p.Smoothing))
+	// smoothing: 0 = off (the camera follows the mouse exactly and stops with it: the stick is cleared
+	// at every update), 1-100 = how quickly it eases to a stop (higher stops sooner)
+	if p.Smoothing == 0 {
+		ini.SetSetting("Controls", "mouse_panning_decay_strength", "100")
+		ini.SetSetting("Controls", "mouse_panning_min_decay", "100")
+	} else {
+		ini.SetSetting("Controls", "mouse_panning_decay_strength", fmt.Sprint(p.Smoothing))
+		ini.SetSetting("Controls", "mouse_panning_min_decay", "6")
+	}
 	ini.SetSetting("Controls", "touchscreen_enabled", fmt.Sprint(p.Pointer || !p.MouseCamera))
 }
 
+// lookButtons: mouse buttons as SDL numbers (SDL_BUTTON_*).
+var lookButtons = map[string]int{"left": 1, "middle": 2, "right": 3, "back": 4, "forward": 5}
+
 // kbmRequest: what the engine's game window does with the mouse (engine patch 0055).
 type kbmRequest struct {
-	MouseCamera bool   `json:"mouseCamera"`
-	Look        string `json:"look"`
-	InvertX     bool   `json:"invertX"`
-	InvertY     bool   `json:"invertY"`
-	Pointer     bool   `json:"pointer"`
-	Player1     bool   `json:"player1"`
+	MouseCamera  bool   `json:"mouseCamera"`
+	Look         string `json:"look"`
+	InvertX      bool   `json:"invertX"`
+	InvertY      bool   `json:"invertY"`
+	Pointer      bool   `json:"pointer"`
+	Player1      bool   `json:"player1"`
+	LookButton   int    `json:"lookButton"`
+	ToggleKey    int    `json:"toggleKey"`
+	AimButton    int    `json:"aimButton"`
+	AimFireKey   int    `json:"aimFireKey"`
+	AimFireMouse int    `json:"aimFireMouse"`
 }
 
 func (p KbmProfile) request() *kbmRequest {
 	p.normalise()
-	return &kbmRequest{MouseCamera: p.MouseCamera, Look: p.Look, InvertX: p.InvertX, InvertY: p.InvertY, Pointer: p.Pointer, Player1: p.Player1}
+	r := &kbmRequest{MouseCamera: p.MouseCamera, Look: p.Look, InvertX: p.InvertX, InvertY: p.InvertY, Pointer: p.Pointer, Player1: p.Player1,
+		LookButton: lookButtons[p.LookButton], ToggleKey: sdlScancodes[strings.ToLower(p.ToggleKey)], AimButton: -1, AimFireKey: -1, AimFireMouse: -1}
+	if p.AimFire != "" {
+		// the input of the control the left button presses while aiming (a key, or a mouse button)
+		if kind, v, ok := strings.Cut(p.Bindings[p.AimFire], ":"); ok {
+			switch kind {
+			case "key":
+				if code, ok := sdlScancodes[strings.ToLower(v)]; ok {
+					r.AimFireKey, r.AimButton = code, lookButtons[p.AimButton]
+				}
+			case "mouse":
+				if n, ok := kbmMouseButtons[v]; ok && n < 5 && v != "left" {
+					r.AimFireMouse, r.AimButton = n, lookButtons[p.AimButton]
+				}
+			}
+		}
+	}
+	return r
 }
 
-// KbmFor: the profile a game uses: its own named profile, else the global one.
-func (a *App) KbmFor(g *Game) (KbmProfile, string) {
+// KbmFor: the profile a game uses: its own named profile, else the user's, else the global one.
+func (a *App) KbmFor(g *Game, pr *Profile) (KbmProfile, string) {
 	s := a.Settings.Get()
 	if g != nil {
 		if name := a.Library.GP.Get(g.Key).KbmProfile; name != "" {
@@ -264,6 +318,13 @@ func (a *App) KbmFor(g *Game) (KbmProfile, string) {
 				p.normalise()
 				return p, name
 			}
+		}
+	}
+	// the user's own choice (0.9.10), then the global profile
+	if pr != nil && pr.KbmProfile != "" {
+		if p, ok := s.Kbm.Profiles[pr.KbmProfile]; ok {
+			p.normalise()
+			return p, pr.KbmProfile
 		}
 	}
 	p := s.Kbm.Global
@@ -293,6 +354,12 @@ func (a *App) renameKbmProfile(from, to string) {
 	for _, g := range a.Library.Games() {
 		if a.Library.GP.Get(g.Key).KbmProfile == from {
 			_, _ = a.Library.GP.Update(g.Key, func(p *GameProfile) { p.KbmProfile = to })
+		}
+	}
+	// the users who play with it (0.9.10)
+	for _, pr := range a.Profiles.List() {
+		if pr.KbmProfile == from {
+			_, _ = a.Profiles.Update(pr.ID, []byte(fmt.Sprintf(`{"kbmProfile":%q}`, to)))
 		}
 	}
 }

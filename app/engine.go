@@ -68,6 +68,9 @@ type Emulator struct {
 	// closeAsked: the user closed the game (Close game, the quit combination, quitting NEXUS):
 	// an error the engine reports while shutting down is then not a crash (0.9.8)
 	closeAsked atomic.Bool
+	// saveSnap: the running game's save folders as they were at its start (saves.go AfterPlay)
+	saveSnapMu sync.Mutex
+	saveSnap   saveSnapshot
 	// monitors: running session monitors, which keep writing play time and compatibility for a
 	// moment after the state says stopped (WaitMonitors)
 	monitors sync.WaitGroup
@@ -281,7 +284,7 @@ func (e *Emulator) writeSessionConfig(g *Game, pr *Profile) (string, error) {
 			ini.Set("Controls", "player_0_profile_name", input)
 		} else {
 			// keyboard and mouse for player 1 (kbm.go): the game's profile, else the global one
-			kp, _ := e.app.KbmFor(g)
+			kp, _ := e.app.KbmFor(g, pr)
 			writeKbm(ini, kp)
 		}
 	}
@@ -518,7 +521,7 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 		e.app.Log.Print(switch2SessionSummary(g, cfg, req.Contents))
 	}
 	if req.AutoMapController {
-		kp, _ := e.app.KbmFor(g)
+		kp, _ := e.app.KbmFor(g, pr)
 		req.Kbm = kp.request()
 	}
 	// Linux: with recording on, the game window uses X11 (XWayland on a Wayland desktop) so NEXUS
@@ -575,6 +578,9 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 		// a copy of the save as it is before this session (0.9.9): progress a game loses or
 		// overwrites can be restored from Saves › Backups
 		e.app.Saves.BackupBeforePlay(profileID, g.TitleID)
+		e.saveSnapMu.Lock()
+		e.saveSnap = e.app.Saves.Snapshot(profileID, g.TitleID)
+		e.saveSnapMu.Unlock()
 		req.SaveFolders = e.app.Saves.SaveFolders(profileID)
 	}
 	st := RunState{Running: true, Phase: "starting", Stage: "preparing", Started: nowUnix(), ProfileID: profileID, Mode: "game",
@@ -585,10 +591,10 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 	if g.TitleID != "" {
 		go func() { // what the shader cache really holds for this game, for the loading screen (0.9.9)
 			if t, ok := e.GameShaderCache(g.TitleID); ok {
-				e.app.Log.Printf("shaders: %s: %d graphics and %d compute pipelines, %d programs in the cache (%d KiB)%s",
-					g.TitleID, t.Graphics, t.Compute, t.Programs, t.Bytes/1024, map[bool]string{true: "; the last start stopped while loading them, so this start builds none", false: ""}[t.StoppedLoading])
+				e.app.Log.Printf("shaders: %s: %d graphics and %d compute pipelines, %d programs in the cache (%d KiB) in %s%s",
+					g.TitleID, t.Graphics, t.Compute, t.Programs, t.Bytes/1024, t.Dir, map[bool]string{true: "; the last start stopped while loading them, so this start builds none", false: ""}[t.StoppedLoading])
 				e.app.Events.Emit("launch.cache", map[string]any{"gameKey": g.Key, "pipelines": t.Graphics + t.Compute,
-					"programs": t.Programs, "bytes": t.Bytes, "stoppedLoading": t.StoppedLoading})
+					"programs": t.Programs, "bytes": t.Bytes, "stoppedLoading": t.StoppedLoading, "dir": t.Dir, "location": t.Location})
 			} else {
 				e.app.Events.Emit("launch.cache", map[string]any{"gameKey": g.Key, "pipelines": 0, "bytes": 0})
 			}
@@ -1023,6 +1029,15 @@ func (e *Emulator) monitor(host EngineHost, st RunState, frameGenOn bool) {
 	}
 	e.app.Log.Printf("engine: session ended state=%s code=%s after %s (played %ds): %s", final.State, final.Code,
 		time.Since(start).Round(time.Second), secs, how)
+	if firstNonEmpty(st.Mode, "game") == "game" {
+		e.saveSnapMu.Lock()
+		sn := e.saveSnap
+		e.saveSnap = saveSnapshot{}
+		e.saveSnapMu.Unlock()
+		for _, l := range e.app.Saves.AfterPlay(sn, int(secs)) {
+			e.app.Log.Print(l)
+		}
+	}
 	result := map[string]any{"gameKey": st.GameKey, "title": st.Title, "seconds": secs, "mode": firstNonEmpty(st.Mode, "game"), "emulator": engineID}
 	if crashed {
 		tail := tailFile(filepath.Join(e.DataDir(), "log", "eden_log.txt"), 12, func(l string) bool {

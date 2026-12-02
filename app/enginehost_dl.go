@@ -59,6 +59,7 @@ type dlEngine struct {
 	setSurface, touch, lifecycle, trimMemory unsafe.Pointer
 	amiibo                                   unsafe.Pointer // engine 0.6 (optional)
 	prepare, prepareCancel, skipPrecache     unsafe.Pointer // engine 0.8 (optional)
+	room, roomStatus                         unsafe.Pointer // engine patch 0068 (optional)
 	setControllers                           unsafe.Pointer // engine patch 0050 (optional)
 }
 
@@ -99,6 +100,7 @@ func openDLEngine(path string) (*dlEngine, error) {
 	e.prepare = sym("nexus_engine_prepare_shaders")
 	e.prepareCancel = sym("nexus_engine_prepare_cancel")
 	e.skipPrecache = sym("nexus_engine_skip_precache")
+	e.room, e.roomStatus = sym("nexus_engine_room"), sym("nexus_engine_room_status")
 	if v := int32(C.nx_call_i32_void(e.apiVersion)); v != engineAPIVersion {
 		return nil, fmt.Errorf("this engine build uses interface version %d; NEXUS needs %d", v, engineAPIVersion)
 	}
@@ -275,4 +277,26 @@ func (e *dlEngine) TrimMemory(level int) bool {
 	}
 	C.nx_call_void_i32(e.trimMemory, C.int32_t(level))
 	return true
+}
+
+// Room hosts or joins a network room (engine patch 0068).
+func (e *dlEngine) Room(req RoomRequest) int {
+	if e.room == nil {
+		return -4
+	}
+	b, _ := json.Marshal(req)
+	cs := C.CString(string(b))
+	defer C.free(unsafe.Pointer(cs))
+	return int(C.nx_call_i32_str(e.room, cs))
+}
+
+func (e *dlEngine) RoomStatus() RoomStatus {
+	var st RoomStatus
+	if e.roomStatus == nil {
+		st.Role, st.State = "none", "idle"
+		return st
+	}
+	s, _ := e.callJSON(e.roomStatus, 16<<10)
+	_ = json.Unmarshal([]byte(s), &st)
+	return st
 }

@@ -28,7 +28,7 @@ async def focus_to(pg, text, key=DOWN, limit=60):
     return False
 
 async def new_mii(pg, name, hair_steps):
-    await pg.evaluate("[...document.querySelectorAll('.sheet button')].find(b => b.textContent === 'New Mii…').click()")
+    await pg.evaluate("[...document.querySelectorAll('.sheet button')].find(b => b.textContent.startsWith('New Mii')).click()")
     await pg.wait_for_timeout(400)
     await press(pg, A)  # the dialog's primary: Male base
     await pg.wait_for_timeout(500)

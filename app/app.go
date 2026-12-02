@@ -19,7 +19,7 @@ const (
 )
 
 // AppVersion is overridden at build time with -ldflags "-X main.AppVersion=..."
-var AppVersion = "0.9.9-dev"
+var AppVersion = "0.9.10-dev"
 
 // AppCommit: the NEXUS source commit of this build (set by CI with -ldflags -X main.AppCommit)
 var AppCommit = "" // release builds set it from VERSION (-ldflags -X main.AppVersion)
@@ -164,7 +164,8 @@ type App struct {
 	Link             *DeviceLink // experimental Device Linking; nil unless the feature is on
 	Compat           *CompatStore
 	Saves            *SaveOrganizer
-	Miis             *MiiStore // per-user Mii collections (mii.go)
+	MP               *Multiplayer // NEXUS Multiplayer (multiplayer.go)
+	Miis             *MiiStore    // per-user Mii collections (mii.go)
 	Amiibo           *AmiiboStore
 	Account          *Account  // NEXUS Account and synchronisation (account.go)
 	SaveSync         *SaveSync // game saves through the account (savesync.go)
@@ -211,6 +212,7 @@ func NewAppWithPaths(p *Paths) (*App, error) {
 	a.Compat = NewCompatStore(p.Settings)
 	a.Compat.SetEngine(func() string { return a.Emu.Builds.ActiveVersionLabel() })
 	a.Saves = NewSaveOrganizer(a)
+	a.MP = newMultiplayer(a)
 	a.Amiibo = NewAmiiboStore(a, filepath.Join(p.UserData, "Amiibo"))
 	a.Account = NewAccount(a)
 	a.SaveSync = NewSaveSync(a)

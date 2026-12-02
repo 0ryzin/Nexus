@@ -88,11 +88,11 @@ func TestKbmPerGameProfile(t *testing.T) {
 	app.Settings.Update(func(g *GlobalSettings) { g.Kbm.Profiles = map[string]KbmProfile{"Racing": racing} })
 	app.Library.GP.Update("t-0100aaaa00010000", func(p *GameProfile) { p.KbmProfile = "Racing" })
 	g, _ := app.Library.Get("t-0100aaaa00010000")
-	if p, name := app.KbmFor(&g); name != "Racing" || p.MouseCamera {
+	if p, name := app.KbmFor(&g, nil); name != "Racing" || p.MouseCamera {
 		t.Fatalf("game profile: %s %+v", name, p)
 	}
 	other, _ := app.Library.Get("t-0100bbbb00010000")
-	if p, name := app.KbmFor(&other); name != "" || !p.MouseCamera {
+	if p, name := app.KbmFor(&other, nil); name != "" || !p.MouseCamera {
 		t.Fatalf("global for another game: %s", name)
 	}
 	pr, _ := app.Profiles.Create("Kai", Avatar{Kind: "glyph"})

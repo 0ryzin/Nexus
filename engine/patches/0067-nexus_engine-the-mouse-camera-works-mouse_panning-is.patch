@@ -1,0 +1,151 @@
+From f44be64322f5b3688c0ef2d069a0f2579ea0e744 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 2 Dec 2026 04:07:34 +0000
+Subject: [PATCH] nexus_engine: the mouse camera works (mouse_panning is never
+ read from a config: set from the request), the mouse gives player 1 the
+ keyboard, configurable look button and toggle key, aim layer
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01X7yw1ZJY9GYi2KYHfiXxvY
+---
+ src/nexus_engine/nexus_engine.cpp | 68 +++++++++++++++++++++++++++++--
+ 1 file changed, 65 insertions(+), 3 deletions(-)
+
+diff --git a/src/nexus_engine/nexus_engine.cpp b/src/nexus_engine/nexus_engine.cpp
+index f6eb157bc..35f0df746 100644
+--- a/src/nexus_engine/nexus_engine.cpp
++++ b/src/nexus_engine/nexus_engine.cpp
+@@ -175,6 +175,16 @@ struct Request {
+         bool invert_y{false};
+         bool pointer{true};
+         bool player1{false};
++        // NEXUS 0.9.10: the button that holds the mouse look in "hold" mode (SDL button number),
++        // the key that toggles it in "toggle" mode (SDL scancode), and the aim layer: while
++        // the aim mouse button is held, the left button presses "aim_fire" instead (a keyboard
++        // scancode or a mouse button number, -1 = none): melee on left, aim on right, fire on
++        // left while aiming
++        int look_button{SDL_BUTTON_RIGHT};
++        int toggle_key{SDL_SCANCODE_F8};
++        int aim_button{-1};
++        int aim_fire_key{-1};
++        int aim_fire_mouse{-1};
+     } kbm;
+ };
+ 
+@@ -1048,6 +1058,14 @@ void RunSession(Request req) {
+     SdlConfig config{req.config_file};
+     Settings::values.volume.SetValue(static_cast<u8>(std::clamp(e.volume.load(), 0, 200)));
+     WindowTitleOverride() = req.title;
++    // NEXUS 0.9.10: "mouse_panning" is a setting the config files never save or read (Lichii's
++    // frontends toggle it at run time), so the "mouse_panning=true" NEXUS writes was ignored and the
++    // mouse driver stayed in its drag mode: the mouse camera of 0.9.8 and 0.9.9 never moved a
++    // camera. It is set here, from the request, once the config has been read.
++    Settings::values.mouse_panning.SetValue(req.kbm.mouse_camera);
++    if (req.kbm.mouse_camera) {
++        Settings::values.mouse_enabled.SetValue(false); // panning needs the emulated USB mouse off
++    }
+ 
+     const bool network = Network::Init();
+     {
+@@ -1256,7 +1274,9 @@ void RunSession(Request req) {
+         bool look_on = false;          // relative mouse mode: the mouse turns the camera
+         bool look_freed = false;       // "always": Esc freed the cursor until the next click
+         bool look_toggled = false;     // "toggle": F8 turned mouse look on
+-        bool look_hold = false;        // "hold": the right mouse button is held
++        bool look_hold = false;        // "hold": the look button is held
++        bool aim_held = false;         // the aim mouse button is held (0.9.10)
++        bool aim_fire_down = false;    // the left button is pressing the aim layer's input
+         float look_acc_x = 0, look_acc_y = 0;
+         std::array<std::chrono::steady_clock::time_point, 2> wheel_release{}; // up, down
+         const auto touch_at = [&](float x, float y) {
+@@ -1283,6 +1303,20 @@ void RunSession(Request req) {
+             }
+             LOG_INFO(Frontend, "NEXUS Engine: mouse camera {}", on ? "captured" : "released");
+         };
++        // NEXUS 0.9.10: using the mouse gives player 1 the keyboard and mouse layout, exactly as a
++        // game key does. Before, a connected controller kept player 1 and the mouse camera and
++        // clicks reached nothing until a keyboard key was pressed.
++        const auto use_keyboard = [&]() {
++            if (!p1_follows_input || p1_keyboard) {
++                return;
++            }
++            Settings::values.players.GetValue()[0] = keyboard_player;
++            Settings::values.players.GetValue()[0].connected = true;
++            system.HIDCore().ReloadInputDevices();
++            ReserveSystemButtons(system, req.home_button, req.capture_button);
++            p1_keyboard = true;
++            LOG_INFO(Frontend, "NEXUS: player 1 uses the keyboard and mouse (mouse input)");
++        };
+         // the controller that plays player 1 when the keyboard does not: the first one mapped (the
+         // keyboard player's controllers start at player 2), or with none mapped, any controller.
+         // A friend's controller (player 2 and up in a game with several) never takes player 1.
+@@ -1388,7 +1422,7 @@ void RunSession(Request req) {
+                             }
+                             continue;
+                         }
+-                        if (key && event.key.scancode == SDL_SCANCODE_F8 && req.kbm.look == "toggle") {
++                        if (key && event.key.scancode == static_cast<SDL_Scancode>(req.kbm.toggle_key) && req.kbm.look == "toggle") {
+                             if (key_down) {
+                                 look_toggled = !look_toggled;
+                             }
+@@ -1401,6 +1435,7 @@ void RunSession(Request req) {
+                             look_acc_x -= dx;
+                             look_acc_y -= dy;
+                             if (dx != 0 || dy != 0) {
++                                use_keyboard();
+                                 mouse->Move(req.kbm.invert_x ? -dx : dx, req.kbm.invert_y ? -dy : dy, 0, 0);
+                                 mouse->NotifyChanged();
+                             }
+@@ -1409,7 +1444,7 @@ void RunSession(Request req) {
+                         if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+                             event.button.which != SDL_TOUCH_MOUSEID && mouse) {
+                             const bool down = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+-                            if (req.kbm.look == "hold" && event.button.button == SDL_BUTTON_RIGHT) {
++                            if (req.kbm.look == "hold" && event.button.button == req.kbm.look_button) {
+                                 look_hold = down;
+                                 continue;
+                             }
+@@ -1428,6 +1463,28 @@ void RunSession(Request req) {
+                                     default: return InputCommon::MouseButton::Undefined;
+                                     }
+                                 }(event.button.button);
++                                if (down) {
++                                    use_keyboard();
++                                }
++                                if (req.kbm.aim_button >= 0 && event.button.button == req.kbm.aim_button) {
++                                    aim_held = down;
++                                }
++                                // the aim layer: the left button presses another input while aiming
++                                if (event.button.button == SDL_BUTTON_LEFT &&
++                                    (req.kbm.aim_fire_key >= 0 || req.kbm.aim_fire_mouse >= 0) &&
++                                    ((down && aim_held) || (!down && aim_fire_down))) {
++                                    aim_fire_down = down;
++                                    if (req.kbm.aim_fire_key >= 0) {
++                                        if (auto* kb = input.GetKeyboard()) {
++                                            down ? kb->PressKey(req.kbm.aim_fire_key) : kb->ReleaseKey(req.kbm.aim_fire_key);
++                                        }
++                                    } else {
++                                        const auto vb = static_cast<InputCommon::MouseButton>(req.kbm.aim_fire_mouse);
++                                        down ? mouse->PressButton(0, 0, vb) : mouse->ReleaseButton(vb);
++                                    }
++                                    mouse->NotifyChanged();
++                                    continue;
++                                }
+                                 if (down) {
+                                     mouse->PressButton(0, 0, b);
+                                 } else {
+@@ -1954,6 +2011,11 @@ NEXUS_API int32_t nexus_engine_start(const char* request_json) {
+             req.kbm.invert_y = k.value("invertY", false);
+             req.kbm.pointer = k.value("pointer", true);
+             req.kbm.player1 = k.value("player1", false);
++            req.kbm.look_button = std::clamp(k.value("lookButton", static_cast<int>(SDL_BUTTON_RIGHT)), 1, 5);
++            req.kbm.toggle_key = std::clamp(k.value("toggleKey", static_cast<int>(SDL_SCANCODE_F8)), 4, 511);
++            req.kbm.aim_button = std::clamp(k.value("aimButton", -1), -1, 5);
++            req.kbm.aim_fire_key = std::clamp(k.value("aimFireKey", -1), -1, 511);
++            req.kbm.aim_fire_mouse = std::clamp(k.value("aimFireMouse", -1), -1, 6);
+         }
+         if (const auto it = j.find("saveFolders"); it != j.end() && it->is_object()) {
+             for (const auto& [k, v] : it->items()) {
+-- 
+2.43.0
+

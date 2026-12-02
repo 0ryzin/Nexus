@@ -2,7 +2,35 @@
 
 All notable NEXUS changes will be recorded here.
 
-NEXUS is in preview. **0.9.8** is the last private test build; **0.9.9** is in development; **1.0.0** is a future milestone and has not been released. Version history: [VERSIONING.md](VERSIONING.md).
+NEXUS is in preview. **0.9.9** is the latest private test build; **0.9.10** is in development; **1.0.0** is a future milestone and has not been released. Version history: [VERSIONING.md](VERSIONING.md).
+
+## 0.9.10 — private test build (not released)
+
+Maintenance, feature completion and the first NEXUS Multiplayer. Nothing below has been run on real
+hardware or with a real game by the author; each item says what was actually tested.
+
+- **Mouse camera (engine 0067).** Root cause: the engine skipped the `mouse_panning` setting when it
+  loaded its config (it is not a saved setting), so the mouse stick never turned on. NEXUS now sets it from
+  the keyboard and mouse profile. Tested: Go tests and UI test; **not yet tested in a game**.
+- **Mouse buttons and aim layer.** Look button (hold mode) and toggle key are configurable; an optional aim
+  layer lets the aim button change what left-click does (default: left = melee/primary, right = aim,
+  left while aiming = secondary weapon). Mappings are per profile and per game, never forced.
+- **Keyboard and mouse take player 1** when used while a controller is connected (engine 0067).
+- **Per-user keyboard and mouse profile**: a user can have their own profile (game profile, then user, then
+  global).
+- **Shader cache.** The loading screen shows the cache folder and says "used from the cache so far" (the
+  count is pipelines used, not pipelines available). Counts are never invented.
+- **Saves.** After every game session NEXUS logs whether the save folder was written. This is a diagnostic
+  for the reported lost save; the loss itself could not be reproduced and is **not fixed**.
+- **Graphics.** A High quality level between Quality and Ultra; the resolution scale setting documents the
+  720p/1080p/1440p/4K mapping; the performance monitor can show the frame-generated rate separately
+  ("shown FPS") only while frame generation runs. XeSS is not in the engine and was **not added**.
+- **Mii Maker.** The firmware's Mii Maker is the primary entry; the basic editor is labelled as such.
+- **NEXUS Multiplayer.** A Multiplayer screen: host a session, find sessions on the local network, join with
+  an invite code or address, compatibility checks (title ID and version), latency, reconnect. Engine side:
+  network room export (patch 0068). Remote play needs port forwarding, a VPN or a relay you run; see
+  [docs/MULTIPLAYER.md](docs/MULTIPLAYER.md). **Not tested with real games or two PCs.**
+- Repo cleanup: removed unreferenced old release drafts (`docs/releases/drafts`).
 
 ## 0.9.9 — private test build (not released)
 

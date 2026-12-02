@@ -291,6 +291,11 @@ type SharedCacheTitle struct {
 	Format   uint32 `json:"format"`   // log format
 	Usable   bool   `json:"usable"`   // this engine reads this format
 	Location string `json:"location"` // shared | private
+	// Dir (0.9.10): the folder the engine reads and writes this game's cache in ("shared" or the
+	// user's own), and DriverDir the folder with this GPU's and driver's own files. The user's
+	// own folder looks empty when the cache is shared: the log is in Dir, not there.
+	Dir       string `json:"dir,omitempty"`
+	DriverDir string `json:"driverDir,omitempty"`
 	// StoppedLoading (0.9.8): the engine's marker that the last start ended while it built this
 	// game's cached pipelines (a crash or the game being ended then). The next start builds none
 	// from the cache and, if it gets through, clears the marker; a game that keeps crashing there
@@ -399,6 +404,8 @@ func (e *Emulator) GameShaderCache(titleID string) (SharedCacheTitle, bool) {
 		t.DoneHere = fileExists(filepath.Join(e.UserShaderDir(), strings.ToLower(titleID), "warm-compute.done"))
 		t.Location = map[bool]string{true: "shared", false: "private"}[dir != e.UserShaderDir()]
 		t.StoppedLoading = len(e.bootMarkers(titleID)) > 0
+		t.Dir = filepath.Join(dir, strings.ToLower(titleID))
+		t.DriverDir = filepath.Join(e.UserShaderDir(), strings.ToLower(titleID))
 	}
 	return t, ok
 }

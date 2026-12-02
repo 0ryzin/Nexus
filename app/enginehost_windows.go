@@ -23,6 +23,7 @@ type dllEngine struct {
 	background, screenshot, window                                   *syscall.Proc // engine 0.5 (optional)
 	amiibo                                                           *syscall.Proc // engine 0.6 (optional)
 	prepare, prepareCancel, skipPrecache                             *syscall.Proc // engine 0.8 (optional)
+	room, roomStatus                                                 *syscall.Proc // engine patch 0068 (optional)
 	setControllers                                                   *syscall.Proc // engine patch 0050 (optional)
 }
 
@@ -57,6 +58,8 @@ func loadEngineHost(dir string) (EngineHost, error) {
 	e.prepare, _ = d.FindProc("nexus_engine_prepare_shaders")
 	e.prepareCancel, _ = d.FindProc("nexus_engine_prepare_cancel")
 	e.skipPrecache, _ = d.FindProc("nexus_engine_skip_precache")
+	e.room, _ = d.FindProc("nexus_engine_room")
+	e.roomStatus, _ = d.FindProc("nexus_engine_room_status")
 	if v, _, _ := e.apiVersion.Call(); int32(v) != engineAPIVersion {
 		return nil, fmt.Errorf("this engine build uses interface version %d; NEXUS needs %d", int32(v), engineAPIVersion)
 	}
@@ -286,4 +289,31 @@ func explainLoadError(dir, path string, err error) error {
 		}
 	}
 	return fmt.Errorf("the NEXUS engine could not be loaded from %s: %w", path, err)
+}
+
+// Room hosts or joins a network room (engine patch 0068).
+func (e *dllEngine) Room(req RoomRequest) int {
+	if e.room == nil {
+		return -4
+	}
+	b, _ := json.Marshal(req)
+	p, err := syscall.BytePtrFromString(string(b))
+	if err != nil {
+		return -2
+	}
+	r, _, _ := e.room.Call(uintptr(unsafe.Pointer(p)))
+	runtime.KeepAlive(p)
+	return int(int32(r))
+}
+
+func (e *dllEngine) RoomStatus() RoomStatus {
+	var st RoomStatus
+	if e.roomStatus == nil {
+		st.Role, st.State = "none", "idle"
+		return st
+	}
+	buf := make([]byte, 16<<10)
+	_, _, _ = e.roomStatus.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	_ = json.Unmarshal([]byte(cstr(uintptr(unsafe.Pointer(&buf[0])))), &st)
+	return st
 }

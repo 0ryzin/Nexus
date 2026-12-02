@@ -25,6 +25,10 @@ const (
 	// high-end GPU, supersampling up to twice the display, HDR when the display and driver
 	// report it (the engine's "auto"). On a GPU below high-end it is the same as Quality.
 	OptUltra OptProfile = "ultra"
+	// OptHigh (0.9.10): between Quality and Ultra: Quality's settings with the render resolution
+	// one step higher on a GPU that can take it (mid-range and up), never past 1.5x the display,
+	// and no HDR request. On a basic or entry-level GPU it is the same as Quality.
+	OptHigh OptProfile = "high"
 )
 
 // DeviceClass is how NEXUS rates this PC for Switch emulation.
@@ -166,8 +170,9 @@ func recommend(h Hardware, c DeviceClass, p OptProfile, demand string) (map[stri
 	set := func(id, val, reason string) { v[id], why[id] = val, reason }
 	t := c.GPUTier
 	ultra := p == OptUltra
-	if ultra {
-		p = OptQuality // Ultra starts from Quality
+	high := p == OptHigh
+	if ultra || high {
+		p = OptQuality // Ultra and High start from Quality
 	}
 	dispH := 1080
 	refresh := 60
@@ -200,6 +205,9 @@ func recommend(h Hardware, c DeviceClass, p OptProfile, demand string) (map[stri
 	if ultra && t >= 3 {
 		scale = scaleStep(scale, 1)
 	}
+	if high && t >= 2 {
+		scale = scaleStep(scale, 1)
+	}
 	if demand == "heavy" && p != OptQuality {
 		scale = scaleStep(scale, -1)
 	}
@@ -212,8 +220,18 @@ func recommend(h Hardware, c DeviceClass, p OptProfile, demand string) (map[stri
 	if ultra {
 		capF = 2 // supersampling up to twice the display height
 	}
-	for scale != "0.5" && float64(baseH)*atofSafe(scale) > float64(dispH)*capF+1 && !(p == OptQuality && t >= 4 && !ultra) {
+	for scale != "0.5" && float64(baseH)*atofSafe(scale) > float64(dispH)*capF+1 && !(p == OptQuality && t >= 4 && !ultra && !high) {
 		scale = scaleStep(scale, -1)
+	}
+	// Quality <= High <= Ultra for the same PC (each cap differs, so a lower tier's choice is a floor)
+	if ultra || high {
+		floor := OptQuality
+		if ultra {
+			floor = OptHigh
+		}
+		if fv, _ := recommend(h, c, floor, demand); atofSafe(scale) < atofSafe(fv["graphics.scale"]) {
+			scale = fv["graphics.scale"]
+		}
 	}
 	render := int(float64(baseH) * atofSafe(scale))
 	set("graphics.scale", scale, fmt.Sprintf("Renders at about %dp for a %dp display with %s graphics.", render, dispH, map[int]string{0: "basic", 1: "entry-level", 2: "mid-range", 3: "high-end", 4: "very high-end"}[t]))
@@ -401,7 +419,7 @@ func atofSafe(s string) float64 {
 
 // Plan builds the recommendation for global settings (gameKey == "") or for one game.
 func (e *Emulator) Plan(p OptProfile, gameKey string) (OptPlan, error) {
-	if p != OptPerformance && p != OptBalanced && p != OptQuality && p != OptUltra {
+	if p != OptPerformance && p != OptBalanced && p != OptQuality && p != OptHigh && p != OptUltra {
 		return OptPlan{}, errors.New("profile must be performance, balanced or quality")
 	}
 	h := e.app.DetectHardware(false)

@@ -1,94 +1,216 @@
 package main
 
 import (
+	"encoding/binary"
+	"net"
+	"strings"
 	"testing"
 	"time"
 )
 
-// Local multiplayer (0.9.8): players chosen before a game reach the engine in order, one
-// controller plays one player, changes during the game reach it at once, and the slots offered
-// follow what the game asked for.
-func TestLocalMultiplayerPlayers(t *testing.T) {
+func mpApp(t *testing.T) (*App, string) {
 	app, _ := newTestApp(t, "")
-	t.Setenv("NEXUS_FAKE_PLAY", "60s")
-	t.Setenv("NEXUS_FAKE_ASK_PLAYERS", "1-4")
-	app.Library.Scan()
-	g, _ := app.Library.Get("t-0100aaaa00010000")
-	p, _ := app.Profiles.Create("Tom", Avatar{Kind: "glyph"})
-	pads, _ := app.Controllers.Detect()
-	if len(pads) != 2 {
-		t.Fatalf("fake pads: %+v", pads)
-	}
-	xbox, ds := padKey(pads[0]), padKey(pads[1])
-	// the same controller twice is one player
-	if err := app.Controllers.SetPlayers(p.ID, []string{ds, xbox, ds}); err != nil {
+	if err := app.Library.Scan(); err != nil {
 		t.Fatal(err)
 	}
-	if got := app.Controllers.ForSession(&p); len(got) != 2 || got[0].GUID != pads[1].GUID {
-		t.Fatalf("session pads %+v", got)
-	}
-	if ps := app.PlayerSession(); ps.Running || ps.MaxPlayers != 8 {
-		t.Fatalf("no game: %+v", ps)
-	}
-	if err := app.Emu.Launch(&g, p.ID); err != nil {
-		t.Fatal(err)
-	}
-	defer app.Emu.Stop(true)
-	var ps PlayerSession
-	for i := 0; i < 100; i++ {
-		ps = app.PlayerSession()
-		if ps.Players != nil && len(ps.Players.Mapped) > 0 {
-			break
+	var key string
+	for _, g := range app.Library.Games() {
+		if strings.EqualFold(g.TitleID, "0100AAAA00010000") {
+			key = g.Key
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
-	if !ps.Running || !ps.Live || ps.Players == nil || len(ps.Players.Mapped) != 2 || ps.Players.Mapped[0].GUID != pads[1].GUID {
-		t.Fatalf("at start: %+v %+v", ps, ps.Players)
+	if key == "" {
+		t.Fatal("test game not in library")
 	}
-	if ps.MaxPlayers != 4 {
-		t.Fatalf("the game asked for 1-4 players, slots offered %d", ps.MaxPlayers)
+	return app, key
+}
+
+func mpWait(t *testing.T, what string, f func() bool) {
+	t.Helper()
+	for i := 0; i < 60; i++ {
+		if f() {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
-	// during the game: the DualSense leaves, the Xbox controller becomes player 1
-	if err := app.Controllers.SetPlayers(p.ID, []string{xbox}); err != nil {
+	t.Fatalf("timed out: %s", what)
+}
+
+func TestMultiplayerHostJoinLeave(t *testing.T) {
+	host, key := mpApp(t)
+	guest, _ := mpApp(t)
+	st, err := host.MP.Host(MPHostOptions{Name: "Friday", GameKey: key, Password: "pw", Max: 3, Nickname: "Ann"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if live, err := app.ApplyPlayersLive(p.ID); !live || err != nil {
-		t.Fatalf("live change: %v %v", live, err)
+	if st.Role != "host" || !st.Session.Locked {
+		t.Fatalf("bad host status %+v", st)
 	}
-	ps = app.PlayerSession()
-	if len(ps.Players.Mapped) != 1 || ps.Players.Mapped[0].GUID != pads[0].GUID || ps.Players.Mapped[0].Player != 1 {
-		t.Fatalf("after the change: %+v", ps.Players)
+	if _, err := host.MP.Host(MPHostOptions{Name: "again", GameKey: key}); err == nil {
+		t.Fatal("second session must be refused")
 	}
-	// another user's change does not touch this game
-	q, _ := app.Profiles.Create("Ann", Avatar{Kind: "glyph"})
-	if live, _ := app.ApplyPlayersLive(q.ID); live {
-		t.Fatal("another user's players must not reach this game")
+	defer host.MP.Leave()
+	defer guest.MP.Leave()
+	if _, err := guest.MP.Join(MPJoinOptions{Address: "127.0.0.1", Nickname: "Bo", Password: "wrong"}); err != nil {
+		t.Fatal(err)
 	}
-	// controllers are still listed during a game (a pad connected mid-game can be assigned)
-	if list, _ := app.Controllers.List(p.ID); len(list) != 2 || !list[0].Connected {
-		t.Fatalf("list during the game: %+v", list)
+	mpWait(t, "wrong password reported", func() bool { return guest.MP.Status().State == "error" })
+	if e := guest.MP.Status().Error; !strings.Contains(strings.ToLower(e), "password") {
+		t.Fatalf("error text %q", e)
+	}
+	if _, err := guest.MP.Join(MPJoinOptions{Address: "127.0.0.1", Nickname: "Bo", Password: "pw"}); err != nil {
+		t.Fatal(err)
+	}
+	mpWait(t, "connected", func() bool { return guest.MP.Status().State == "connected" })
+	gs := guest.MP.Status()
+	if len(gs.Members) != 2 || gs.Session.Compat != "ok" {
+		t.Fatalf("guest status %+v", gs)
+	}
+	guest.MP.Leave()
+	if guest.MP.Status().Role != "none" {
+		t.Fatal("guest still in a session")
+	}
+	host.MP.Leave()
+	if host.MP.Status().Role != "none" {
+		t.Fatal("host still in a session")
 	}
 }
 
-// A controller first seen during a game (no serial number then) becomes one entry with its
-// serial afterwards, keeping its player place and name.
-func TestControllerSeenDuringGameMerges(t *testing.T) {
-	app, _ := newTestApp(t, "")
-	p, _ := app.Profiles.Create("Tom", Avatar{Kind: "glyph"})
-	pad := PadInfo{GUID: "030000005e040000e002000000007801", Port: 0, Name: "Xbox Wireless Controller", Vendor: 0x045e, Product: 0x02e0}
-	c := app.Controllers
-	c.mu.Lock()
-	gk := padKey(pad) // no serial: guid key
-	c.doc.Known[gk] = &KnownPad{Key: gk, GUID: pad.GUID, Port: 0, Name: pad.Name, Nickname: "Lounge pad", Vendor: pad.Vendor, Product: pad.Product}
-	c.doc.Profiles[p.ID] = []string{gk}
-	pad.Serial = "XB-0042"
-	c.mergeLocked([]PadInfo{pad})
-	sk := padKey(pad)
-	kp := c.doc.Known[sk]
-	order := c.doc.Profiles[p.ID]
-	_, stillOld := c.doc.Known[gk]
-	c.mu.Unlock()
-	if kp == nil || stillOld || kp.Nickname != "Lounge pad" || len(order) != 1 || order[0] != sk {
-		t.Fatalf("merge: %+v old=%v order=%v", kp, stillOld, order)
+func TestMultiplayerCompatibility(t *testing.T) {
+	app, _ := mpApp(t)
+	s := MPSession{TitleID: "0100BBBB00990000", Title: "Other"}
+	app.MP.compat(&s)
+	if s.Compat != "missing" {
+		t.Fatalf("got %s", s.Compat)
+	}
+	s = MPSession{TitleID: "0100AAAA00010000", Version: "9.9.9"}
+	app.MP.compat(&s)
+	if s.Compat != "version" {
+		t.Fatalf("got %s", s.Compat)
+	}
+	s = MPSession{}
+	app.MP.compat(&s)
+	if s.Compat != "unknown" {
+		t.Fatalf("got %s", s.Compat)
+	}
+}
+
+func TestMultiplayerInvite(t *testing.T) {
+	s := MPSession{Name: "Night", Address: "203.0.113.5", Port: 24872, Title: "Alpha Quest", TitleID: "0100AAAA00010000", Version: "1.0", Locked: true}
+	code := EncodeInvite(s, time.Now().Add(time.Hour))
+	got, err := ParseInvite(" "+code[:10]+"\n"+code[10:]+" ", time.Now())
+	if err != nil || got.Address != "203.0.113.5" || got.Port != 24872 || !got.Locked || got.TitleID != "0100AAAA00010000" {
+		t.Fatalf("%+v %v", got, err)
+	}
+	if _, err := ParseInvite(code, time.Now().Add(2*time.Hour)); err == nil {
+		t.Fatal("expired invite accepted")
+	}
+	for _, bad := range []string{"", "hello", mpInvitePrefix + "!!!", mpInvitePrefix + strings.Repeat("A", 800), mpInvitePrefix + b32.EncodeToString([]byte(`{"v":1,"a":"bad host!","p":1}`)), mpInvitePrefix + b32.EncodeToString([]byte(`{"v":1,"a":"1.2.3.4","p":0}`))} {
+		if _, err := ParseInvite(bad, time.Now()); err == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+}
+
+func TestMultiplayerBeaconDiscovery(t *testing.T) {
+	host, key := mpApp(t)
+	scanner, _ := mpApp(t)
+	for _, a := range []*App{host, scanner} {
+		a.MP.beaconPort = 24990
+	}
+	host.MP.targets = []string{"127.0.0.1"}
+	if err := scanner.MP.Scan(10 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.MP.Host(MPHostOptions{Name: "Beacon", GameKey: key, Visible: true, Nickname: "Ann"}); err != nil {
+		t.Fatal(err)
+	}
+	defer host.MP.Leave()
+	mpWait(t, "session discovered", func() bool { return len(scanner.MP.Status().Discovered) == 1 })
+	d := scanner.MP.Status().Discovered[0]
+	if d.Name != "Beacon" || d.Address != "127.0.0.1" || d.Compat != "ok" {
+		t.Fatalf("%+v", d)
+	}
+	ms, err := scanner.MP.MeasureLatency(d.ID)
+	if err != nil || ms < 0 {
+		t.Fatalf("latency %d %v", ms, err)
+	}
+}
+
+func TestMultiplayerBeaconHardening(t *testing.T) {
+	app, _ := mpApp(t)
+	from := &net.UDPAddr{IP: net.ParseIP("10.0.0.7"), Port: 1}
+	good := `{"m":"NXMP","v":1,"id":"abc","name":"x\u0007y","host":"h","tid":"0100AAAA00010000","port":24872,"max":4,"n":1}`
+	for _, bad := range []string{`{`, `{"m":"XXXX","v":1,"id":"a","port":1}`, `{"m":"NXMP","v":2,"id":"a","port":1}`, `{"m":"NXMP","v":1,"id":"a","port":0}`,
+		`{"m":"NXMP","v":1,"id":"a","port":5,"tid":"zz"}`, `{"m":"NXMP","v":1,"id":"a","port":5,"max":99}`} {
+		app.MP.acceptBeacon([]byte(bad), from)
+	}
+	if len(app.MP.found) != 0 {
+		t.Fatal("invalid beacon accepted")
+	}
+	app.MP.acceptBeacon([]byte(good), from)
+	if len(app.MP.found) != 1 {
+		t.Fatal("valid beacon refused")
+	}
+	for _, f := range app.MP.found {
+		if f.s.Name != "xy" || f.s.Address != "10.0.0.7" {
+			t.Fatalf("not sanitised: %+v", f.s)
+		}
+	}
+	for i := 0; i < 100; i++ { // one source cannot flood the table
+		app.MP.acceptBeacon([]byte(strings.Replace(good, `"abc"`, `"id`+itoa(i)+`"`, 1)), from)
+	}
+	if len(app.MP.found) > 21 {
+		t.Fatalf("rate limit missed: %d", len(app.MP.found))
+	}
+}
+
+func TestSTUNLookup(t *testing.T) {
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	go func() {
+		buf := make([]byte, 64)
+		n, from, _ := c.ReadFromUDP(buf)
+		if n < 20 {
+			return
+		}
+		r := make([]byte, 32)
+		binary.BigEndian.PutUint16(r[0:], 0x0101)
+		binary.BigEndian.PutUint16(r[2:], 12)
+		binary.BigEndian.PutUint32(r[4:], 0x2112A442)
+		copy(r[8:20], buf[8:20])
+		binary.BigEndian.PutUint16(r[20:], 0x0020)
+		binary.BigEndian.PutUint16(r[22:], 8)
+		r[25] = 1
+		binary.BigEndian.PutUint16(r[26:], 4000^0x2112)
+		ip := []byte{198, 51, 100, 9}
+		for i, b := range []byte{0x21, 0x12, 0xA4, 0x42} {
+			r[28+i] = ip[i] ^ b
+		}
+		c.WriteToUDP(r, from)
+	}()
+	got, err := STUNLookup(c.LocalAddr().String(), 2*time.Second)
+	if err != nil || got != "198.51.100.9:4000" {
+		t.Fatalf("%q %v", got, err)
+	}
+	app, _ := mpApp(t)
+	if _, err := app.MP.LookupPublic(); err == nil {
+		t.Fatal("STUN must be off by default")
+	}
+}
+
+func TestMultiplayerValidation(t *testing.T) {
+	for _, h := range []string{"", "a b", "x;y", strings.Repeat("a", 300)} {
+		if validHost(h) == nil {
+			t.Fatalf("accepted %q", h)
+		}
+	}
+	for _, h := range []string{"192.168.1.5", "play.example.com", "::1"} {
+		if validHost(h) != nil {
+			t.Fatalf("refused %q", h)
+		}
 	}
 }

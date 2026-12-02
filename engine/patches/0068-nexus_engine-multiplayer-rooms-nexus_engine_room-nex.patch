@@ -1,0 +1,595 @@
+From 61798de7bfc2b58843021cc890388eb89ce3588e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 2 Dec 2026 04:16:46 +0000
+Subject: [PATCH] nexus_engine: multiplayer rooms (nexus_engine_room,
+ nexus_engine_room_status): host or join Lichii's network room, game info in
+ the room, a room outlives a game session; loopback room test
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01X7yw1ZJY9GYi2KYHfiXxvY
+---
+ src/nexus_engine/CMakeLists.txt         |   2 +
+ src/nexus_engine/include/nexus_engine.h |  13 +
+ src/nexus_engine/nexus_engine.cpp       |  18 +-
+ src/nexus_engine/nexus_room.cpp         | 327 ++++++++++++++++++++++++
+ src/nexus_engine/nexus_room.h           |  26 ++
+ src/tests/CMakeLists.txt                |   3 +-
+ src/tests/nexus/room_loopback.cpp       |  79 ++++++
+ 7 files changed, 463 insertions(+), 5 deletions(-)
+ create mode 100644 src/nexus_engine/nexus_room.cpp
+ create mode 100644 src/nexus_engine/nexus_room.h
+ create mode 100644 src/tests/nexus/room_loopback.cpp
+
+diff --git a/src/nexus_engine/CMakeLists.txt b/src/nexus_engine/CMakeLists.txt
+index ca8c2028c..420291713 100644
+--- a/src/nexus_engine/CMakeLists.txt
++++ b/src/nexus_engine/CMakeLists.txt
+@@ -14,6 +14,8 @@ endif()
+ add_library(nexus_engine SHARED
+     include/nexus_engine.h
+     nexus_engine.cpp
++    nexus_room.cpp
++    nexus_room.h
+     vma.cpp
+     ../lichii_cmd/emu_window/emu_window_sdl3.cpp
+     ../lichii_cmd/emu_window/emu_window_sdl3.h
+diff --git a/src/nexus_engine/include/nexus_engine.h b/src/nexus_engine/include/nexus_engine.h
+index 2586b3a52..86b77a2a0 100644
+--- a/src/nexus_engine/include/nexus_engine.h
++++ b/src/nexus_engine/include/nexus_engine.h
+@@ -110,6 +110,19 @@ NEXUS_API void nexus_engine_prepare_cancel(void);
+    precache is built when first used. */
+ NEXUS_API void nexus_engine_skip_precache(void);
+ 
++/// NEXUS 0.9.10 multiplayer: host or join a network room (the room protocol of Lichii, carrying
++/// the games' local-wireless and socket traffic between the players' own PCs). The room outlives a
++/// game session. request_json: {"action":"host","name","description","port","password",
++/// "maxMembers","nickname","bind","game":{"name","id","version"}} | {"action":"join","nickname",
++/// "address","port","password"} | {"action":"leave"} | {"action":"close"}. Returns 0 when accepted
++/// (a join is answered through nexus_engine_room_status), -1 a room is active, -2 bad request,
++/// -3 the network could not start or the room could not be opened.
++NEXUS_API int32_t nexus_engine_room(const char* request_json);
++
++/// The room as JSON: {"role":"none|host|guest","state":"idle|joining|joined","error":"code",
++/// "room":{...},"hasPassword":bool,"members":[...]}. Returns the length needed (excluding NUL).
++NEXUS_API int32_t nexus_engine_room_status(char* buf, int32_t buf_len);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/nexus_engine/nexus_engine.cpp b/src/nexus_engine/nexus_engine.cpp
+index 35f0df746..0a7b1282b 100644
+--- a/src/nexus_engine/nexus_engine.cpp
++++ b/src/nexus_engine/nexus_engine.cpp
+@@ -28,6 +28,7 @@
+ #include <SDL3/SDL.h>
+ #include <fmt/format.h>
+ #include <nlohmann/json.hpp>
++#include "nexus_room.h"
+ 
+ #include "common/fs/fs.h"
+ #include "common/fs/file_lock.h"
+@@ -1067,7 +1068,7 @@ void RunSession(Request req) {
+         Settings::values.mouse_enabled.SetValue(false); // panning needs the emulated USB mouse off
+     }
+ 
+-    const bool network = Network::Init();
++    const bool network = NexusRoom::Acquire();
+     {
+         if (!e.system) {
+             e.system = std::make_unique<Core::System>();
+@@ -1153,7 +1154,7 @@ void RunSession(Request req) {
+             if (!nca) {
+                 window.reset();
+                 if (network) {
+-                    Network::Shutdown();
++                    NexusRoom::Release();
+                 }
+                 FileSys::NexusSaveFolders().clear();
+                 Fail("firmware", "The Mii Maker is part of the Switch firmware, which is not installed in NEXUS. Add your firmware in Settings › System files, then try again.");
+@@ -1180,12 +1181,20 @@ void RunSession(Request req) {
+             FileSys::NexusSaveFolders().clear();
+             window.reset();
+             if (network) {
+-                Network::Shutdown();
++                NexusRoom::Release();
+             }
+             Fail(code, msg);
+             return;
+         }
+         e.program_id = system.GetApplicationProcessProgramID();
++        {
++            // the room (if one is open) shows which game this player is in
++            std::string shown = req.title;
++            if (const auto dash = shown.find("\xE2\x80\x94 "); dash != std::string::npos) {
++                shown = shown.substr(dash + 4); // "NEXUS — Title"
++            }
++            NexusRoom::GameStarted(shown, e.program_id, "");
++        }
+         if (const auto* proc = system.ApplicationProcess()) {
+             e.system_gen = proc->IsSwitch2() ? 2 : 1;
+         }
+@@ -1776,7 +1785,8 @@ void RunSession(Request req) {
+         FileSys::NexusSaveFolders().clear();
+     }
+     if (network) {
+-        Network::Shutdown();
++        NexusRoom::GameStopped();
++        NexusRoom::Release();
+     }
+     e.state = State::Stopped;
+ }
+diff --git a/src/nexus_engine/nexus_room.cpp b/src/nexus_engine/nexus_room.cpp
+new file mode 100644
+index 000000000..e889d6d00
+--- /dev/null
++++ b/src/nexus_engine/nexus_room.cpp
+@@ -0,0 +1,327 @@
++// SPDX-FileCopyrightText: 2026 NEXUS project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#include <algorithm>
++#include <cctype>
++#include <cstdlib>
++#include <cstdio>
++#include <cstring>
++#include <mutex>
++#include <string>
++
++#include <nlohmann/json.hpp>
++
++#include "common/announce_multiplayer_room.h"
++#include "common/logging.h"
++#include "nexus_engine.h"
++#include "network/network.h"
++#include "network/room.h"
++#include "network/room_member.h"
++#include "nexus_room.h"
++
++namespace {
++
++using json = nlohmann::json;
++
++std::mutex g_mutex;
++// the error a connection attempt ended with: its own lock, because the member's network thread
++// reports it while a caller may hold g_mutex and wait for that thread (unbinding a callback)
++std::mutex g_error_mutex;
++std::string g_last_error;
++int g_refs = 0;
++bool g_up = false;
++
++struct RoomSession {
++    std::string role{"none"}; // none | host | guest
++    bool holds_ref{false};
++    Network::RoomMember::CallbackHandle<Network::RoomMember::State> on_state;
++    Network::RoomMember::CallbackHandle<Network::RoomMember::Error> on_error;
++    AnnounceMultiplayerRoom::GameInfo game;
++} g_room;
++
++const char* StateName(Network::RoomMember::State s) {
++    switch (s) {
++    case Network::RoomMember::State::Uninitialized: return "idle";
++    case Network::RoomMember::State::Idle: return "idle";
++    case Network::RoomMember::State::Joining: return "joining";
++    case Network::RoomMember::State::Joined: return "joined";
++    case Network::RoomMember::State::Moderator: return "joined";
++    }
++    return "idle";
++}
++
++const char* ErrorCode(Network::RoomMember::Error e) {
++    using E = Network::RoomMember::Error;
++    switch (e) {
++    case E::LostConnection: return "lost-connection";
++    case E::HostKicked: return "kicked";
++    case E::UnknownError: return "unknown";
++    case E::NameCollision: return "name-taken";
++    case E::IpCollision: return "address-taken";
++    case E::WrongVersion: return "wrong-version";
++    case E::WrongPassword: return "wrong-password";
++    case E::CouldNotConnect: return "no-answer";
++    case E::RoomIsFull: return "room-full";
++    case E::HostBanned: return "banned";
++    case E::PermissionDenied: return "denied";
++    case E::NoSuchUser: return "no-such-user";
++    }
++    return "unknown";
++}
++
++// plain, bounded text only: a room name or nickname is shown to other players
++bool CleanText(const std::string& s, std::size_t min, std::size_t max) {
++    if (s.size() < min || s.size() > max) {
++        return false;
++    }
++    return std::none_of(s.begin(), s.end(), [](unsigned char c) { return c < 0x20 || c == 0x7f; });
++}
++
++u64 ParseId(const std::string& hex) {
++    if (hex.empty() || hex.size() > 16 || hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
++        return 0;
++    }
++    return std::strtoull(hex.c_str(), nullptr, 16);
++}
++
++void UnbindMember() {
++    if (auto member = Network::GetRoomMember().lock()) {
++        if (g_room.on_state) {
++            member->Unbind(g_room.on_state);
++        }
++        if (g_room.on_error) {
++            member->Unbind(g_room.on_error);
++        }
++        if (member->IsConnected() || member->GetState() == Network::RoomMember::State::Joining) {
++            member->Leave();
++        }
++    }
++    g_room.on_state.reset();
++    g_room.on_error.reset();
++}
++
++// leave and close: the caller holds g_mutex
++void CloseLocked() {
++    UnbindMember();
++    if (auto room = Network::GetRoom().lock()) {
++        if (room->GetState() == Network::Room::State::Open) {
++            room->Destroy();
++        }
++    }
++    const bool held = g_room.holds_ref;
++    g_room = RoomSession{};
++    if (held) {
++        // Release() locks g_mutex: do the same work inline
++        if (g_refs > 0 && --g_refs == 0 && g_up) {
++            Network::Shutdown();
++            g_up = false;
++        }
++    }
++}
++
++bool AcquireLocked() {
++    if (g_refs++ == 0) {
++        g_up = Network::Init();
++    }
++    if (!g_up) {
++        --g_refs;
++        return false;
++    }
++    return true;
++}
++
++bool BindAndJoin(const std::string& nick, const std::string& addr, u16 port, const std::string& password) {
++    auto member = Network::GetRoomMember().lock();
++    if (!member) {
++        return false;
++    }
++    {
++        std::scoped_lock lk{g_error_mutex};
++        g_last_error.clear();
++    }
++    g_room.on_state = member->BindOnStateChanged([](const Network::RoomMember::State&) {});
++    g_room.on_error = member->BindOnError([](const Network::RoomMember::Error& e) {
++        std::scoped_lock lk{g_error_mutex};
++        g_last_error = ErrorCode(e);
++        LOG_WARNING(Network, "NEXUS room: {}", g_last_error);
++    });
++    member->Join(nick, addr.c_str(), port, 0, Network::NoPreferredIP, password);
++    return true;
++}
++
++int Fail(const char* why) {
++    LOG_WARNING(Network, "NEXUS room request refused: {}", why);
++    return -2;
++}
++
++} // namespace
++
++namespace NexusRoom {
++
++bool Acquire() {
++    std::scoped_lock lk{g_mutex};
++    return AcquireLocked();
++}
++
++void Release() {
++    std::scoped_lock lk{g_mutex};
++    if (g_refs > 0 && --g_refs == 0 && g_up) {
++        Network::Shutdown();
++        g_up = false;
++    }
++}
++
++void GameStarted(const std::string& name, std::uint64_t program_id, const std::string& version) {
++    std::scoped_lock lk{g_mutex};
++    g_room.game = AnnounceMultiplayerRoom::GameInfo{name, program_id, version};
++    if (auto member = Network::GetRoomMember().lock(); member && member->IsConnected()) {
++        member->SendGameInfo(g_room.game);
++    }
++}
++
++void GameStopped() {
++    std::scoped_lock lk{g_mutex};
++    g_room.game = {};
++    if (auto member = Network::GetRoomMember().lock(); member && member->IsConnected()) {
++        member->SendGameInfo(g_room.game);
++    }
++}
++
++} // namespace NexusRoom
++
++extern "C" {
++
++// {"action":"host","name":…,"description":…,"port":N,"password":…,"maxMembers":N,"nickname":…,
++//  "bind":"" | an address,"game":{"name":…,"id":"hex","version":…}}
++// {"action":"join","nickname":…,"address":…,"port":N,"password":…}
++// {"action":"leave"} (a guest leaves) | {"action":"close"} (the host closes the room too)
++// Returns 0 when accepted (a join is answered later in nexus_engine_room_status), -1 when a room is
++// already active, -2 for a bad request, -3 when the network could not start.
++NEXUS_API int32_t nexus_engine_room(const char* request_json) {
++    if (request_json == nullptr) {
++        return Fail("no request");
++    }
++    json j = json::parse(request_json, nullptr, false);
++    if (!j.is_object() || !j.contains("action") || !j["action"].is_string()) {
++        return Fail("not a request");
++    }
++    const std::string action = j["action"].get<std::string>();
++    std::scoped_lock lk{g_mutex};
++    if (action == "leave" || action == "close") {
++        CloseLocked();
++        return 0;
++    }
++    if (action != "host" && action != "join") {
++        return Fail("unknown action");
++    }
++    if (g_room.role != "none") {
++        return -1;
++    }
++    const auto text = [&](const char* k) {
++        return j.contains(k) && j[k].is_string() ? j[k].get<std::string>() : std::string{};
++    };
++    const auto number = [&](const char* k, int def) {
++        return j.contains(k) && j[k].is_number_integer() ? j[k].get<int>() : def;
++    };
++    const std::string nick = text("nickname"), password = text("password");
++    const int port = number("port", Network::DefaultRoomPort);
++    if (!CleanText(nick, 1, 32) || password.size() > 64 || port < 1 || port > 65535) {
++        return Fail("bad nickname, password or port");
++    }
++    if (!AcquireLocked()) {
++        return -3;
++    }
++    g_room.holds_ref = true;
++    if (action == "host") {
++        const std::string name = text("name"), description = text("description"), bind = text("bind");
++        const int max = std::clamp(number("maxMembers", 8), 2, 16);
++        if (!CleanText(name, 1, 60) || description.size() > 200 ||
++            (!bind.empty() && !CleanText(bind, 1, 64))) {
++            CloseLocked();
++            return Fail("bad room name, description or address");
++        }
++        AnnounceMultiplayerRoom::GameInfo game;
++        if (j.contains("game") && j["game"].is_object()) {
++            const auto& g = j["game"];
++            game.name = g.value("name", std::string{}).substr(0, 128);
++            game.id = ParseId(g.value("id", std::string{}));
++            game.version = g.value("version", std::string{}).substr(0, 32);
++        }
++        auto room = Network::GetRoom().lock();
++        if (!room || !room->Create(name, description, bind, static_cast<u16>(port), password,
++                                   static_cast<u32>(max), nick, game)) {
++            CloseLocked();
++            std::scoped_lock el{g_error_mutex};
++            g_last_error = "cannot-host";
++            return -3;
++        }
++        g_room.role = "host";
++        // the host plays in its own room like every guest: through its own member
++        BindAndJoin(nick, "127.0.0.1", static_cast<u16>(port), password);
++        return 0;
++    }
++    const std::string addr = text("address");
++    if (!CleanText(addr, 1, 253)) {
++        CloseLocked();
++        return Fail("bad address");
++    }
++    g_room.role = "guest";
++    if (!BindAndJoin(nick, addr, static_cast<u16>(port), password)) {
++        CloseLocked();
++        return -3;
++    }
++    return 0;
++}
++
++// The room as JSON: {"role":"none|host|guest","state":"idle|joining|joined","error":"code",
++//  "room":{"name","description","port","slots","game":{"name","id","version"}},"hasPassword":bool,
++//  "members":[{"nickname","game":{…},"address"}]}
++NEXUS_API int32_t nexus_engine_room_status(char* buf, int32_t buf_len) {
++    json j = json::object();
++    {
++        std::scoped_lock lk{g_mutex};
++        j["role"] = g_room.role;
++        {
++            std::scoped_lock el{g_error_mutex};
++            j["error"] = g_last_error;
++        }
++        j["state"] = "idle";
++        j["members"] = json::array();
++        if (g_room.role != "none") {
++            if (auto member = Network::GetRoomMember().lock()) {
++                j["state"] = StateName(member->GetState());
++                if (member->IsConnected()) {
++                    const auto info = member->GetRoomInformation();
++                    j["room"] = {{"name", info.name}, {"description", info.description}, {"port", info.port},
++                                 {"slots", info.member_slots},
++                                 {"game", {{"name", info.preferred_game.name},
++                                           {"id", [&] {
++                                                char b[17];
++                                                std::snprintf(b, sizeof(b), "%016llx",
++                                                              static_cast<unsigned long long>(info.preferred_game.id));
++                                                return std::string{b};
++                                            }()},
++                                           {"version", info.preferred_game.version}}}};
++                    for (const auto& m : member->GetMemberInformation()) {
++                        char b[17];
++                        std::snprintf(b, sizeof(b), "%016llx", static_cast<unsigned long long>(m.game_info.id));
++                        j["members"].push_back({{"nickname", m.nickname},
++                                                {"game", {{"name", m.game_info.name}, {"id", b}, {"version", m.game_info.version}}},
++                                                {"address", std::to_string(m.fake_ip[0]) + "." + std::to_string(m.fake_ip[1]) + "." +
++                                                                std::to_string(m.fake_ip[2]) + "." + std::to_string(m.fake_ip[3])}});
++                    }
++                }
++            }
++            if (auto room = Network::GetRoom().lock(); room && g_room.role == "host") {
++                j["hasPassword"] = room->HasPassword();
++            }
++        }
++    }
++    const std::string out = j.dump();
++    if (buf != nullptr && buf_len > 0) {
++        std::snprintf(buf, static_cast<std::size_t>(buf_len), "%s", out.c_str());
++    }
++    return static_cast<int32_t>(out.size());
++}
++
++} // extern "C"
+diff --git a/src/nexus_engine/nexus_room.h b/src/nexus_engine/nexus_room.h
+new file mode 100644
+index 000000000..a4d9c0b09
+--- /dev/null
++++ b/src/nexus_engine/nexus_room.h
+@@ -0,0 +1,26 @@
++// SPDX-FileCopyrightText: 2026 NEXUS project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++// NEXUS multiplayer: a network room the NEXUS application hosts or joins (Lichii/yuzu's room
++// protocol: one player hosts a room, the others join it, and the games' local-wireless (LDN) and
++// socket traffic is carried through it). Every game runs on its own player's PC; only the room's
++// packets travel. The room outlives a game session: it is joined or hosted first, then a game
++// is started on each PC. NEXUS 0.9.10.
++
++#pragma once
++
++#include <cstdint>
++#include <string>
++
++namespace NexusRoom {
++
++/// A game session (or a room) needs the network objects: the first user creates them, the last
++/// one to release them destroys them (and with them a room that is still open).
++bool Acquire();
++void Release();
++
++/// A game is running: tell the room which one (the other players see it).
++void GameStarted(const std::string& name, std::uint64_t program_id, const std::string& version);
++void GameStopped();
++
++} // namespace NexusRoom
+diff --git a/src/tests/CMakeLists.txt b/src/tests/CMakeLists.txt
+index aaf63a005..ca20df2ea 100644
+--- a/src/tests/CMakeLists.txt
++++ b/src/tests/CMakeLists.txt
+@@ -6,6 +6,7 @@
+ 
+ add_executable(tests
+     nexus/nexus_gain.cpp
++    nexus/room_loopback.cpp
+     common/addon_config.cpp
+     common/thread_worker.cpp
+     video_core/vulkan_overlay_filter.cpp
+@@ -301,7 +302,7 @@ add_executable(tests
+ 
+ create_target_directory_groups(tests)
+ 
+-target_link_libraries(tests PRIVATE common core audio_core input_common video_core frontend_common tz ZLIB::ZLIB)
++target_link_libraries(tests PRIVATE common core network audio_core input_common video_core frontend_common tz ZLIB::ZLIB)
+ target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} Catch2::Catch2WithMain Threads::Threads)
+ target_link_libraries(tests PRIVATE nlohmann_json::nlohmann_json OpenSSL::Crypto)
+ 
+diff --git a/src/tests/nexus/room_loopback.cpp b/src/tests/nexus/room_loopback.cpp
+new file mode 100644
+index 000000000..73320177c
+--- /dev/null
++++ b/src/tests/nexus/room_loopback.cpp
+@@ -0,0 +1,79 @@
++// SPDX-FileCopyrightText: 2026 NEXUS project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++// NEXUS multiplayer: a room hosted and joined on the loopback interface, in one process: the
++// handshake, the password check, the member list and the game information the room carries.
++
++#include <atomic>
++#include <chrono>
++#include <thread>
++
++#include <catch2/catch_test_macros.hpp>
++
++#include "common/announce_multiplayer_room.h"
++#include "network/network.h"
++#include "network/room.h"
++#include "network/room_member.h"
++
++namespace {
++
++template <typename F>
++bool WaitFor(F&& done, std::chrono::milliseconds limit = std::chrono::milliseconds(8000)) {
++    const auto end = std::chrono::steady_clock::now() + limit;
++    while (std::chrono::steady_clock::now() < end) {
++        if (done()) {
++            return true;
++        }
++        std::this_thread::sleep_for(std::chrono::milliseconds(20));
++    }
++    return done();
++}
++
++constexpr u16 TestPort = 24999;
++
++} // namespace
++
++TEST_CASE("NEXUS room: join with the password, wrong password refused", "[nexus][network]") {
++    REQUIRE(Network::Init());
++    auto room = Network::GetRoom().lock();
++    auto member = Network::GetRoomMember().lock();
++    REQUIRE(room);
++    REQUIRE(member);
++
++    AnnounceMultiplayerRoom::GameInfo game{"Test Game", 0x0400486024DEC000ULL, "1.0"};
++    REQUIRE(room->Create("Test room", "loopback", "127.0.0.1", TestPort, "secret", 4, "host", game));
++    REQUIRE(room->HasPassword());
++    REQUIRE(room->GetState() == Network::Room::State::Open);
++
++    // a wrong password is refused with the matching error
++    std::atomic<int> error{-1};
++    auto handle = member->BindOnError([&](const Network::RoomMember::Error& e) { error = static_cast<int>(e); });
++    member->Join("guest", "127.0.0.1", TestPort, 0, Network::NoPreferredIP, "wrong");
++    REQUIRE(WaitFor([&] { return error.load() >= 0; }));
++    CHECK(error.load() == static_cast<int>(Network::RoomMember::Error::WrongPassword));
++    CHECK_FALSE(member->IsConnected());
++    member->Unbind(handle);
++
++    // the right one joins; the member sees the room and itself
++    member->Join("guest", "127.0.0.1", TestPort, 0, Network::NoPreferredIP, "secret");
++    REQUIRE(WaitFor([&] { return member->IsConnected(); }));
++    REQUIRE(WaitFor([&] { return !member->GetMemberInformation().empty(); }));
++    const auto info = member->GetRoomInformation();
++    CHECK(info.name == "Test room");
++    CHECK(info.preferred_game.name == "Test Game");
++    CHECK(info.preferred_game.id == 0x0400486024DEC000ULL);
++    CHECK(member->GetMemberInformation().size() == 1);
++    CHECK(member->GetMemberInformation()[0].nickname == "guest");
++
++    // game information reaches the room's member list
++    member->SendGameInfo({"Test Game", 0x0400486024DEC000ULL, "1.0"});
++    REQUIRE(WaitFor([&] {
++        const auto list = member->GetMemberInformation();
++        return !list.empty() && list[0].game_info.name == "Test Game";
++    }));
++
++    member->Leave();
++    REQUIRE(WaitFor([&] { return !member->IsConnected(); }));
++    room->Destroy();
++    Network::Shutdown();
++}
+-- 
+2.43.0
+

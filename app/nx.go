@@ -67,6 +67,8 @@ type GameInfo struct {
 	// MetaVersion: the version number in the package's content record (cnmt), e.g. 131072 for
 	// an update's [v131072]; 0 when not read
 	MetaVersion uint32
+	// LocalComm: the game's own metadata (NACP LocalCommunicationId) declares local wireless / LAN play
+	LocalComm bool
 }
 
 func classifyID(id uint64) (base uint64, kind string) {
@@ -582,6 +584,20 @@ func DecompressYaz0(in []byte) ([]byte, error) {
 	return out, nil
 }
 
+// parseNACPLocalComm: whether the NACP lists any LocalCommunicationId (8 x u64 at 0x30B0), which a
+// game declares when it uses local wireless play. It says what the game declares, not that it works here.
+func parseNACPLocalComm(nacp []byte) bool {
+	if len(nacp) < 0x30F0 {
+		return false
+	}
+	for i := 0; i < 8; i++ {
+		if binary.LittleEndian.Uint64(nacp[0x30B0+i*8:]) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // parseNACPPublisher returns the publisher of the first language that has a name.
 func parseNACPPublisher(nacp []byte) string {
 	if len(nacp) < 0x4000 {
@@ -753,6 +769,7 @@ func identifyEntries(f io.ReaderAt, entries []pfsEntry, ks KeySet, info GameInfo
 					if n, v := parseNACPName(nacp); n != "" {
 						info.Name = n
 						info.Publisher = parseNACPPublisher(nacp)
+						info.LocalComm = parseNACPLocalComm(nacp)
 						if v != "" {
 							info.Version = v
 						}

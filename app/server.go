@@ -2953,6 +2953,106 @@ func (s *Server) routes() {
 		writeJSON(w, map[string]any{"installed": n, "icons": icons, "note": note, "status": a.SteamStatus()})
 	})
 	// game saves through the account (savesync.go)
+	// ---- NEXUS Multiplayer (multiplayer.go)
+	m.HandleFunc("GET /api/multiplayer", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, a.MP.Status()) })
+	m.HandleFunc("POST /api/multiplayer/scan", func(w http.ResponseWriter, r *http.Request) {
+		if err := a.MP.Scan(20 * time.Second); err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, a.MP.Status())
+	})
+	m.HandleFunc("POST /api/multiplayer/host", func(w http.ResponseWriter, r *http.Request) {
+		var b MPHostOptions
+		if err := readBody(r, &b); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		st, err := a.MP.Host(b)
+		if err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		writeJSON(w, st)
+	})
+	m.HandleFunc("POST /api/multiplayer/join", func(w http.ResponseWriter, r *http.Request) {
+		var b MPJoinOptions
+		if err := readBody(r, &b); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		st, err := a.MP.Join(b)
+		if err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		writeJSON(w, st)
+	})
+	m.HandleFunc("POST /api/multiplayer/leave", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, a.MP.Leave()) })
+	m.HandleFunc("POST /api/multiplayer/invite", func(w http.ResponseWriter, r *http.Request) {
+		var b struct {
+			Address string `json:"address"`
+			Hours   int    `json:"hours"`
+		}
+		if err := readBody(r, &b); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		code, err := a.MP.MakeInvite(b.Address, time.Duration(b.Hours)*time.Hour)
+		if err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		writeJSON(w, map[string]string{"invite": code})
+	})
+	m.HandleFunc("POST /api/multiplayer/invite/check", func(w http.ResponseWriter, r *http.Request) {
+		var b struct {
+			Invite string `json:"invite"`
+		}
+		if err := readBody(r, &b); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		s, err := ParseInvite(b.Invite, time.Now())
+		if err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		a.MP.compatPublic(&s)
+		writeJSON(w, s)
+	})
+	m.HandleFunc("POST /api/multiplayer/latency", func(w http.ResponseWriter, r *http.Request) {
+		var b struct {
+			ID string `json:"id"`
+		}
+		if err := readBody(r, &b); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		ms, _ := a.MP.MeasureLatency(b.ID)
+		writeJSON(w, map[string]any{"latencyMs": ms, "quality": qualityFor(ms)})
+	})
+	m.HandleFunc("POST /api/multiplayer/public", func(w http.ResponseWriter, r *http.Request) {
+		h, err := a.MP.LookupPublic()
+		if err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		writeJSON(w, map[string]string{"address": h})
+	})
+	m.HandleFunc("PUT /api/multiplayer/settings", func(w http.ResponseWriter, r *http.Request) {
+		var b MPSettings
+		if err := readBody(r, &b); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		s, err := a.MP.SetSettings(b)
+		if err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		writeJSON(w, s)
+	})
 	m.HandleFunc("GET /api/saves/sync", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, a.SaveSync.Status()) })
 	m.HandleFunc("POST /api/saves/sync/resolve", func(w http.ResponseWriter, r *http.Request) {
 		var b struct{ Key, Keep string }
