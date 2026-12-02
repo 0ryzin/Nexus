@@ -1,0 +1,25 @@
+From 57c263cb637fd13e2ea00e8e0bdeeba329fdf764 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 2 Dec 2026 04:40:07 +0000
+Subject: [PATCH] nexus_engine: include the keyboard driver header (the aim
+ layer's PressKey needs the complete type)
+
+---
+ src/nexus_engine/nexus_engine.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/nexus_engine/nexus_engine.cpp b/src/nexus_engine/nexus_engine.cpp
+index 0a7b1282b..7cb326353 100644
+--- a/src/nexus_engine/nexus_engine.cpp
++++ b/src/nexus_engine/nexus_engine.cpp
+@@ -61,6 +61,7 @@
+ #include "core/hle/service/am/frontend/applets.h"
+ #include "core/hle/service/filesystem/filesystem.h"
+ #include "core/loader/loader.h"
++#include "input_common/drivers/keyboard.h"
+ #include "input_common/drivers/mouse.h"
+ #include "input_common/main.h"
+ #include "input_common/drivers/virtual_amiibo.h"
+-- 
+2.43.0
+
