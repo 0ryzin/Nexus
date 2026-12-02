@@ -442,6 +442,10 @@ func (o *perfOverlay) setFloating(on bool) {
 // drawBox draws the HUD at its place (hudPlace): a strip of the box's width, or a box fitted to
 // its readings at its anchor.
 func (o *perfOverlay) drawBox(win *hudWin, b hudBox, bgAlpha byte, segs []PerfSeg) {
+	if b.Rows > 0 {
+		o.renderRows(win, b, bgAlpha, segs)
+		return
+	}
 	if !b.Fit {
 		o.draw(win, b.X, b.Y, b.W, b.H, bgAlpha, segs, false)
 		return
@@ -610,6 +614,117 @@ func (o *perfOverlay) render(win *hudWin, x, y, w, h int32, bgAlpha byte, segs [
 		uintptr(unsafe.Pointer(&src[0])), 0, uintptr(unsafe.Pointer(&blend)), ulwAlpha)
 	// Windows hides owned windows with their owner (minimise) and shows them again itself, so
 	// whether it is on screen is asked, not remembered
+	if vis, _, _ := procOvIsWindowVisible.Call(win.hwnd); vis == 0 || !win.shown {
+		procOvShowWindow.Call(win.hwnd, swShowNoActivate)
+		win.shown = true
+		win.restack = true
+	}
+	if win.restack {
+		win.restack = false
+		o.stack(win)
+	}
+}
+
+// renderRows draws the square shape (0.9.9): one reading per line, label on the left and value
+// on the right, in a box as wide as its widest line, at its place like the compact box.
+func (o *perfOverlay) renderRows(win *hudWin, b hudBox, bgAlpha byte, segs []PerfSeg) {
+	n := int32(len(segs))
+	h := b.H
+	if n == 0 || h < 8 {
+		o.hide(win)
+		return
+	}
+	screen, _, _ := procOvGetDC.Call(0)
+	dc, _, _ := procOvCreateCompatibleDC.Call(screen)
+	procOvReleaseDC.Call(0, screen)
+	defer procOvDeleteDC.Call(dc)
+	labelF, valueF, unitF := newHUDFont(h*40/100, 700), newHUDFont(h*58/100, 700), newHUDFont(h*40/100, 600)
+	defer procOvDeleteObject.Call(labelF)
+	defer procOvDeleteObject.Call(valueF)
+	defer procOvDeleteObject.Call(unitF)
+	pad, gap := h*45/100, h*60/100
+	labelW, valW := int32(0), int32(0)
+	for _, s := range segs {
+		procOvSelectObject.Call(dc, labelF)
+		labelW = max(labelW, textWidth(dc, s.Label))
+		vw := graphWidth(h)
+		if s.Kind != "graph" {
+			procOvSelectObject.Call(dc, valueF)
+			vw = textWidth(dc, s.Value)
+			procOvSelectObject.Call(dc, unitF)
+			if uw := textWidth(dc, s.Unit); uw > 0 {
+				vw += h*8/100 + uw
+			}
+		}
+		valW = max(valW, vw)
+	}
+	w := pad + labelW + gap + valW + pad
+	total := n*h + pad
+	x, y := b.X, b.Y
+	if b.W > w {
+		x = b.X + int32(b.Anchor*float64(b.W-w))
+	}
+	if b.Rows > n && b.Bottom { // fewer lines than planned at the bottom: keep the box's bottom edge
+		y += (b.Rows - n) * h
+	}
+	bi := ovBitmapInfo{Width: w, Height: -total, Planes: 1, BitCount: 32}
+	bi.Size = uint32(unsafe.Sizeof(bi))
+	var bits unsafe.Pointer
+	bmp, _, _ := procOvCreateDIBSection.Call(dc, uintptr(unsafe.Pointer(&bi)), 0, uintptr(unsafe.Pointer(&bits)), 0, 0)
+	if bmp == 0 || bits == nil {
+		return
+	}
+	defer procOvDeleteObject.Call(bmp)
+	oldBmp, _, _ := procOvSelectObject.Call(dc, bmp)
+	defer procOvSelectObject.Call(dc, oldBmp)
+	px := unsafe.Slice((*uint32)(bits), int(w)*int(total))
+	const bg = 0x000E0F12
+	for i := range px {
+		px[i] = bg
+	}
+	procOvSetBkMode.Call(dc, 1)
+	procOvSetTextAlign.Call(dc, 24)
+	for i, s := range segs {
+		top := pad/2 + int32(i)*h
+		base := top + h*69/100
+		procOvSelectObject.Call(dc, labelF)
+		textOut(dc, pad, base, s.Label, hudLabelColour[s.Kind])
+		vx := pad + labelW + gap
+		if s.Kind == "graph" {
+			gh := h * 70 / 100
+			c := uint32(hudLabelColour["frame"])
+			c = (c&0xFF)<<16 | c&0xFF00 | (c>>16)&0xFF
+			plotGraph(px, w, vx, top+(h-gh)/2, graphWidth(h), gh, s.Graph, c)
+			continue
+		}
+		procOvSelectObject.Call(dc, valueF)
+		textOut(dc, vx, base, s.Value, rgb(244, 245, 247))
+		vw := textWidth(dc, s.Value)
+		procOvSelectObject.Call(dc, unitF)
+		textOut(dc, vx+vw+h*8/100, base, s.Unit, rgb(152, 156, 164))
+	}
+	radius := h / 3
+	for yy := int32(0); yy < total; yy++ {
+		for xx := int32(0); xx < w; xx++ {
+			i := yy*w + xx
+			c := px[i] & 0xFFFFFF
+			a := uint32(255)
+			if c == bg {
+				a = uint32(bgAlpha)
+			}
+			if outsideRound(xx, yy, w, total, radius) {
+				a = 0
+			}
+			r, g, bb := (c>>16)&0xFF*a/255, (c>>8)&0xFF*a/255, c&0xFF*a/255
+			px[i] = a<<24 | r<<16 | g<<8 | bb
+		}
+	}
+	pt := [2]int32{x, y}
+	size := [2]int32{w, total}
+	src := [2]int32{0, 0}
+	blend := uint32(0x01FF0000)
+	procOvUpdateLayered.Call(win.hwnd, 0, uintptr(unsafe.Pointer(&pt[0])), uintptr(unsafe.Pointer(&size[0])), dc,
+		uintptr(unsafe.Pointer(&src[0])), 0, uintptr(unsafe.Pointer(&blend)), ulwAlpha)
 	if vis, _, _ := procOvIsWindowVisible.Call(win.hwnd); vis == 0 || !win.shown {
 		procOvShowWindow.Call(win.hwnd, swShowNoActivate)
 		win.shown = true

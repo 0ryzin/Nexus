@@ -2,7 +2,55 @@
 
 All notable NEXUS changes will be recorded here.
 
-NEXUS is in preview. The current private test build is **0.9.3**; **0.9.8** is in development; **1.0.0** is a future milestone and has not been released. Version history: [VERSIONING.md](VERSIONING.md).
+NEXUS is in preview. **0.9.8** is the last private test build; **0.9.9** is in development; **1.0.0** is a future milestone and has not been released. Version history: [VERSIONING.md](VERSIONING.md).
+
+## 0.9.9 — private test build (not released)
+
+From the logs and crash reports of real 0.9.8 testing (Windows, RTX 4060) and the Steam Deck:
+
+- **Crash when closing a paused game (engine 0061).** Two of three crash reports: a game closed
+  from NEXUS Home while paused crashed in the graphics driver (VulkanWorker, BeginRenderPass).
+  The renderer destroyed its passes before running work recorded while the game was paused; it
+  now runs that work first.
+- **Closing NEXUS during a game** closes the game properly first (up to 20 s). Before, NEXUS
+  exited with the game still running inside it: a save being written was cut off and the shader
+  cache's boot marker stayed, so the next start built no shaders from the cache ("0 ready").
+- **Cancelling during loading** reaches the shader cache load at once (it waited for minutes) and
+  the game is not started afterwards (engine 0062).
+- **Launching after a close** waits for the engine to finish shutting the last game down instead
+  of failing; the log says how long shutting down took and how each session ended (closed by the
+  user, cancelled, closed by the game, engine error), with the game's version, the renderer and
+  the connected controllers.
+- **Keyboard in games (engine 0062).** A connected controller took player 1 and the keyboard did
+  nothing. Player 1 now follows the device used last: a game key gives it the keyboard layout, a
+  button or stick on the player-1 controller gives it back. A second player's controller never
+  takes player 1.
+- **Duplicate controllers (engine 0062).** One Xbox controller appeared twice ("Xbox 360
+  Controller" and "Xbox Series X Controller", XInput and Windows.Gaming.Input). The engine keeps
+  XInput only; NEXUS also drops such a copy an older engine reports. Two real controllers of the
+  same model stay two.
+- **Save safety.** From Lichii build-457 (cherry-picked, engine 0063-0065): cached file handles
+  are closed or reopened when a game replaces a save file (on Linux the writes went to the
+  replaced file), buffered save write failures are reported at commit, flush requests are
+  honoured. NEXUS backs a game's save up before each session in which it changed (five kept per
+  save folder, in Saves › Backups) and announces a second save found outside its game folder.
+- **Shaders.** "Start now" also during shader preparation (the game starts, the rest compiles in
+  the background); the setting explains both choices; the loading screen shows what the cache
+  file really holds.
+- **GameBanana.** Mods are found by title ID first: the Ocarina of Time remake (same name as the
+  1998 original) gets GameBanana's "(Switch 2)" page; Switch 2 games look for their "(Switch 2)"
+  page first and never get a page whose name only partly matches.
+- **Controller-first menus.** Menu / Options / + on a game opens its game menu (now with Browse
+  Mods); elsewhere the power menu. A + beside the users on Home adds one (the dock's Users button
+  is gone). No black title tooltip on game tiles.
+- **NEXUS Mii Maker.** Categories as tabs (LB / RB), the Mii always in view; the Switch's own Mii
+  Maker stays available from the Miis page.
+- **Amiibo.** What is ready and what is missing, at the top of the amiibo page.
+- **Multiplayer.** LAN play (local wireless games over the home network, from Lichii) is a
+  setting, globally and per game; off by default.
+- **Graphics.** An Ultra profile beside Performance, Balanced and Quality (higher only on a
+  high-end GPU, at most twice the display, HDR only as the engine's "auto").
+- **Performance monitor.** A square shape (one reading per line) beside the strip.
 
 ## 0.9.8 — private test build (not released)
 

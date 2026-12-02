@@ -3417,6 +3417,12 @@ const AmiiboUI = {
     st.list = st.list || []; // an empty library arrives as null
     const es = S.settings.emulator || {};
     p.append(h('h2', {}, 'Amiibo'), h('p', { class: 'note' }, 'When a game asks you to scan an amiibo, NEXUS shows this library and gives the game the one you choose. Import dumps of amiibo you own; each can belong to a user, and a game shows that user’s amiibo first. NEXUS includes no amiibo data and does not create amiibo. Miis are separate (Settings › Users › a user › Miis).'));
+    // 0.9.9: what is ready and what is missing, at a glance (nothing here is included with NEXUS)
+    const ready = (ok, title, text) => h('div', { class: 'am-check ' + (ok ? 'ok' : 'todo') }, svg(ok ? I.check : I.info), h('div', {}, h('b', {}, title), h('span', {}, text)));
+    p.append(h('div', { class: 'am-checks' },
+      ready(st.list.some(a => a.file), 'Your amiibo', st.list.length ? `${st.list.length} in the library` : 'None yet: import a dump (.bin or .nfc) you made from a figure or card you own'),
+      ready(true, 'Scanning in games', (es.amiiboPrompt || '') === 'off' ? 'Off: games scanning for an amiibo get nothing' : 'On: when a game scans, NEXUS shows this library and you choose'),
+      ready(!!st.keys, 'Amiibo keys (optional)', st.keys ? 'Added: games can save data on your encrypted dumps' : 'Not added: amiibo can be read; only games that save data on an amiibo need your own key_retail.bin')));
     p.append(changedMark(rowChoice('When a game scans for an amiibo', [{ v: '', l: 'Show the amiibo library' }, { v: 'off', l: 'Do nothing' }], es.amiiboPrompt || '', v => saveSettings({ emulator: { amiiboPrompt: v } })), 'emulator.amiiboPrompt'));
     p.append(rowButton('Import amiibo dump…', { sub: 'A .bin or .nfc dump of your own figure or card (NTAG215, 532/540/572 bytes). NEXUS copies it; the original is not changed.', onClick: async () => { if (await this.import(S.profile?.id)) rebuildPanel(); } }));
     p.append(h('h3', {}, `Library (${st.list.length})`));
@@ -4408,7 +4414,7 @@ let optProfile = 'balanced';
 async function optimiserPanel(holder, gameKey = '', after) {
   const draw = async (plan, backup) => {
     holder.replaceChildren();
-    holder.append(rowChoice('Performance profile', [{ v: 'performance', l: 'Performance (smoother, higher FPS)' }, { v: 'balanced', l: 'Balanced (recommended)' }, { v: 'quality', l: 'Quality (best image)' }], optProfile, v => { optProfile = v; load(); }));
+    holder.append(rowChoice('Performance profile', [{ v: 'performance', l: 'Performance (smoother, higher FPS)' }, { v: 'balanced', l: 'Balanced (recommended)' }, { v: 'quality', l: 'Quality (best image)' }, { v: 'ultra', l: 'Ultra (high-end graphics: supersampling, HDR where supported)' }], optProfile, v => { optProfile = v; load(); }));
     if (!plan) return;
     const cl = plan.class;
     holder.append(h('div', { class: 'emu-card' }, h('div', { class: 'emu-head' }, h('b', {}, 'Your device'),
@@ -4556,7 +4562,7 @@ async function renderPerfSettings(p) {
   const density = pm.density || (pm.layout === 'fps' ? 'compact' : 'standard');
   const pos = pm.position || 'top';
   const compact = pm.minimised || density === 'compact';
-  const preview = h('div', { class: 'perf-preview hud ' + pos + (compact ? ' fps' : '') + (density === 'detailed' && !compact ? ' detailed' : ''), title: pos === 'float' ? 'Drag to move it; double-click for the frame rate only' : '', style: { '--hud-bg': `rgba(14,15,18,${(pm.opacity || 80) / 100})`, fontSize: `${(pm.scale || 100) / 100}em` } }, 'Measuring\u2026');
+  const preview = h('div', { class: 'perf-preview hud ' + pos + (compact ? ' fps' : '') + (density === 'detailed' && !compact ? ' detailed' : '') + (pm.shape === 'square' && !compact ? ' square' : ''), title: pos === 'float' ? 'Drag to move it; double-click for the frame rate only' : '', style: { '--hud-bg': `rgba(14,15,18,${(pm.opacity || 80) / 100})`, fontSize: `${(pm.scale || 100) / 100}em` } }, 'Measuring\u2026');
   const stage = h('div', { class: 'perf-stage pic' }, preview);
   p.append(stage);
   const save = async patch => { await saveSettings({ perfMonitor: patch }); rebuildPanel(); };
@@ -4598,6 +4604,7 @@ async function renderPerfSettings(p) {
     const cur = corners.find(c => c.v === `${pm.floatX},${pm.floatY}`)?.v || '';
     p.append(rowChoice('Move it to', cur ? corners : [{ v: '', l: 'Where you dragged it' }, ...corners], cur, v => { if (!v) return; const [x, y] = v.split(',').map(Number); save({ floatX: x, floatY: y }); }));
   }
+  p.append(changedMark(rowChoice('Shape', [{ v: 'strip', l: 'Strip: the readings in one row' }, { v: 'square', l: 'Square: one reading per line, in a box in the corner' }], pm.shape === 'square' ? 'square' : 'strip', v => save({ shape: v === 'square' ? 'square' : '' })), 'perfMonitor.shape'));
   p.append(changedMark(rowChoice('Detail', [{ v: 'compact', l: 'Compact: frame rate only' }, { v: 'standard', l: 'Standard: the readings below' }, { v: 'detailed', l: 'Detailed: also average, 1% low and a frame-time graph' }], density, v => save({ density: v, layout: '' })), 'perfMonitor.density'));
   p.append(changedMark(rowToggle('Minimised', !!pm.minimised, v => save({ minimised: v }), 'Only the frame rate, whatever the detail. Double-click the floating box to switch.'), 'perfMonitor.minimised'));
   p.append(changedMark(rowRange('Background opacity', { min: 30, max: 100, step: 5, value: pm.opacity || 80, fmt: v => v + '%', onChange: v => saveSettings({ perfMonitor: { opacity: v } }).then(() => preview.style.setProperty('--hud-bg', `rgba(14,15,18,${v / 100})`)) }), 'perfMonitor.opacity'));

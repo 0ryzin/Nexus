@@ -50,7 +50,7 @@ async def main():
         await pg.wait_for_timeout(400)
         await press(pg, DOWN)
         labels = await pg.evaluate("[...document.querySelectorAll('#dock .dock-btn')].map(b => b.getAttribute('aria-label'))")
-        check(labels[:2] == ["Library", "Users"] and "Personalisation" in labels and not any(x in labels for x in ["Shaders", "Performance", "Graphics & Emulation", "Themes", "Home screen"]),
+        check(labels[:1] == ["Library"] and "Users" not in labels and "Personalisation" in labels and not any(x in labels for x in ["Shaders", "Performance", "Graphics & Emulation", "Themes", "Home screen"]),
               f"Home shortcuts {labels}")
         for i, label in enumerate(labels):
             # reach the shortcut with the D-pad: down to the dock, then left as far as it goes, then right i times

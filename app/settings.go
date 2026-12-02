@@ -411,6 +411,9 @@ type PerfMonitorSettings struct {
 	// ShadersOffered: the shader reading (0.8.0) was added to these metrics once; removing it
 	// afterwards is respected
 	ShadersOffered bool `json:"shadersOffered,omitempty"`
+	// Shape (0.9.9): "" or "strip" (one row of readings), "square" (one reading per line in a
+	// box in the corner)
+	Shape string `json:"shape,omitempty"`
 }
 
 // PerfMonitorFor: whether the overlay shows for this game.

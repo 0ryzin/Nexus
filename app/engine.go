@@ -550,6 +550,25 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 	}
 	_ = os.MkdirAll(e.DataDir(), 0o755)
 	e.app.Log.Printf("engine: start %s (%s)", g.Title, g.Path)
+	// diagnostics (0.9.9): which release, which renderer and which input devices this session has
+	{
+		cfgVals, _ := LoadIni(cfg)
+		backend := ""
+		if cfgVals != nil {
+			backend, _ = cfgVals.GetSetting("Renderer", "backend")
+		}
+		pads := []string{}
+		if e.app.Controllers != nil {
+			e.app.Controllers.mu.Lock()
+			for _, p := range e.app.Controllers.last {
+				pads = append(pads, p.Name)
+			}
+			e.app.Controllers.mu.Unlock()
+		}
+		e.app.Log.Printf("engine: session %s %s, renderer %s, %d chosen controller(s) for players, connected: %s; keyboard and mouse %s",
+			firstNonEmpty(g.TitleID, "-"), firstNonEmpty(g.Version, "version unknown"), map[string]string{"0": "OpenGL", "1": "Vulkan", "3": "OpenGL (GLASM)", "4": "OpenGL (SPIR-V)"}[backend],
+			len(req.Controllers), firstNonEmpty(strings.Join(pads, ", "), "none"), map[bool]string{true: "on (player 1 follows the last device used)", false: "set by an input profile"}[req.AutoMapController])
+	}
 	if pr != nil {
 		// the engine reads and writes each game's save directly in the user's game folders
 		e.app.Saves.Tidy(profileID)
@@ -993,8 +1012,17 @@ func (e *Emulator) monitor(host EngineHost, st RunState, frameGenOn bool) {
 		// the game's build and which mods applied, for Manage Mods (mods.go)
 		e.app.Content.LearnFromEngineLog(g.TitleID, filepath.Join(e.DataDir(), "log", "eden_log.txt"))
 	}
-	e.app.Log.Printf("engine: session ended state=%s code=%s after %s (played %ds)", final.State, final.Code,
-		time.Since(start).Round(time.Second), secs)
+	how := "the game closed itself"
+	switch {
+	case crashed:
+		how = "the engine stopped with an error"
+	case e.closeAsked.Load() && !sawGame:
+		how = "cancelled before the game started"
+	case e.closeAsked.Load():
+		how = "closed by the user"
+	}
+	e.app.Log.Printf("engine: session ended state=%s code=%s after %s (played %ds): %s", final.State, final.Code,
+		time.Since(start).Round(time.Second), secs, how)
 	result := map[string]any{"gameKey": st.GameKey, "title": st.Title, "seconds": secs, "mode": firstNonEmpty(st.Mode, "game"), "emulator": engineID}
 	if crashed {
 		tail := tailFile(filepath.Join(e.DataDir(), "log", "eden_log.txt"), 12, func(l string) bool {

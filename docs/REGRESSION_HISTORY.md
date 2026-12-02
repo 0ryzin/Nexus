@@ -554,3 +554,18 @@ Earlier fixes: see `CHANGELOG.md` and `docs/SOURCE_AUDIT.md`.
    resumes it and the Home banner offers Close game.
 4. **Tested:** UI logic only (headless); not yet with a game.
 5. **Recognise it:** a screen with game art and Resume/Close buttons appears where Home was expected.
+
+## 0.9.9 (from real 0.9.8 testing)
+
+- Closing a game paused on NEXUS Home crashed in the NVIDIA driver (BeginRenderPass on the
+  VulkanWorker): renderer members destroyed before the scheduler's worker ran recorded work.
+  Engine 0061 drains the worker in `~RendererVulkan`. Do not reorder the renderer's members or
+  remove the drain.
+- NEXUS exited with the game running inside it (main.go): saves cut off, shader cache boot marker
+  left. `Emulator.StopAndWait` before exit.
+- Keyboard dead while a controller was connected: AutoMapController gave player 1 to the
+  controller. Engine 0062: player 1 follows the last device used.
+- One Xbox controller listed twice (XInput + WGI). Engine 0062 `UseNexusPadHints`; NEXUS
+  `dedupePads` (controllers.go).
+- GameBanana showed the 1998 Ocarina of Time's mods for the Switch 2 remake (same name):
+  `gbKnownGames` and the "(Switch 2)" lookup (gamebanana.go).

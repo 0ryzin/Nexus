@@ -34,7 +34,7 @@ static double hud_col[HUD_MAX][3];
 // a frame-time graph instead of a value (0.9.8): its points, ms
 static double *hud_graph[HUD_MAX];
 static int hud_gn[HUD_MAX];
-static int hud_n, hud_fit, hud_h;
+static int hud_n, hud_fit, hud_h, hud_rows; // hud_rows (0.9.9): the square shape, one reading per line
 static double hud_alpha;
 
 static gboolean hud_draw(GtkWidget *w, cairo_t *cr, gpointer d) {
@@ -43,7 +43,7 @@ static gboolean hud_draw(GtkWidget *w, cairo_t *cr, gpointer d) {
 	cairo_set_source_rgba(cr, 0, 0, 0, 0);
 	cairo_paint(cr);
 	cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-	double r = hud_fit ? H / 4.0 : 0;
+	double r = hud_rows ? hud_h / 3.0 : hud_fit ? H / 4.0 : 0;
 	cairo_new_sub_path(cr);
 	cairo_arc(cr, W - r, r, r, -G_PI / 2, 0);
 	cairo_arc(cr, W - r, H - r, r, 0, G_PI / 2);
@@ -54,6 +54,50 @@ static gboolean hud_draw(GtkWidget *w, cairo_t *cr, gpointer d) {
 	cairo_fill(cr);
 	PangoLayout *pl = pango_cairo_create_layout(cr);
 	char font[64];
+	if (hud_rows) {
+		int R = hud_h; // one line's height
+		double labw = 0;
+		for (int pass = 0; pass < 2; pass++) {
+			for (int i = 0; i < hud_n; i++) {
+				double top = R * 0.22 + (double)R * i, x = R * 0.45;
+				const char *parts[3] = {hud_lab[i], hud_val[i], hud_unit[i]};
+				for (int k = 0; k < 3; k++) {
+					if (k == 1) x = R * 0.45 + labw + R * 0.6;
+					if (k == 1 && hud_gn[i] >= 2) {
+						if (pass == 0) continue;
+						double gw = R * 4.0, gh = R * 0.7, tp = 33.3;
+						for (int j = 0; j < hud_gn[i]; j++) if (hud_graph[i][j] > tp) tp = hud_graph[i][j];
+						cairo_set_source_rgb(cr, hud_col[i][0], hud_col[i][1], hud_col[i][2]);
+						cairo_set_line_width(cr, R > 30 ? 2 : 1.5);
+						for (int j = 0; j < hud_gn[i]; j++) {
+							double gx = x + gw * j / (hud_gn[i] - 1), v = hud_graph[i][j] / tp;
+							double gy = top + (R - gh) / 2 + gh * (1 - (v > 1 ? 1 : v));
+							if (j == 0) cairo_move_to(cr, gx, gy); else cairo_line_to(cr, gx, gy);
+						}
+						cairo_stroke(cr);
+						continue;
+					}
+					if (!parts[k] || !*parts[k]) continue;
+					snprintf(font, sizeof font, "Sans Bold %dpx", (int)(k == 1 ? R * 0.52 : R * 0.34));
+					PangoFontDescription *fd = pango_font_description_from_string(font);
+					pango_layout_set_font_description(pl, fd);
+					pango_font_description_free(fd);
+					pango_layout_set_text(pl, parts[k], -1);
+					int tw, th;
+					pango_layout_get_pixel_size(pl, &tw, &th);
+					if (pass == 0) { if (k == 0 && tw > labw) labw = tw; continue; }
+					if (k == 0) cairo_set_source_rgb(cr, hud_col[i][0], hud_col[i][1], hud_col[i][2]);
+					else if (k == 1) cairo_set_source_rgb(cr, 1, 1, 1);
+					else cairo_set_source_rgb(cr, 0.62, 0.62, 0.66);
+					cairo_move_to(cr, x, top + (R - th) / 2.0);
+					pango_cairo_show_layout(cr, pl);
+					x += tw + R * 0.12;
+				}
+			}
+		}
+		g_object_unref(pl);
+		return TRUE;
+	}
 	double x = H * 0.5;
 	for (int i = 0; i < hud_n; i++) {
 		const char *parts[3] = {hud_lab[i], hud_val[i], hud_unit[i]};
@@ -91,6 +135,36 @@ static gboolean hud_draw(GtkWidget *w, cairo_t *cr, gpointer d) {
 	}
 	g_object_unref(pl);
 	return TRUE;
+}
+
+static int hud_measure(int H);
+// the square shape's width: the widest label, then the widest value and unit (0.9.9)
+static int hud_measure_rows(int R) {
+	PangoFontMap *fm = pango_cairo_font_map_get_default();
+	PangoContext *pc = pango_font_map_create_context(fm);
+	PangoLayout *pl = pango_layout_new(pc);
+	char font[64];
+	double labw = 0, valw = 0;
+	for (int i = 0; i < hud_n; i++) {
+		const char *parts[3] = {hud_lab[i], hud_val[i], hud_unit[i]};
+		double vw = 0;
+		for (int k = 0; k < 3; k++) {
+			if (k == 1 && hud_gn[i] >= 2) { vw += R * 4.0; continue; }
+			if (!parts[k] || !*parts[k]) continue;
+			snprintf(font, sizeof font, "Sans Bold %dpx", (int)(k == 1 ? R * 0.52 : R * 0.34));
+			PangoFontDescription *fd = pango_font_description_from_string(font);
+			pango_layout_set_font_description(pl, fd);
+			pango_font_description_free(fd);
+			pango_layout_set_text(pl, parts[k], -1);
+			int tw, th;
+			pango_layout_get_pixel_size(pl, &tw, &th);
+			if (k == 0) { if (tw > labw) labw = tw; } else vw += tw + R * 0.12;
+		}
+		if (vw > valw) valw = vw;
+	}
+	g_object_unref(pl);
+	g_object_unref(pc);
+	return (int)(R * 0.45 + labw + R * 0.6 + valw + R * 0.45);
 }
 
 // the width the segments need (for the compact layout)
@@ -183,9 +257,24 @@ static void hud_monitor(int *x, int *y, int *w, int *h) {
 	*x = r.x; *y = r.y; *w = r.width; *h = r.height;
 }
 
+static void hud_show_rows(int x, int y, int w, int h, int rows, int bottom, double anchor, double alpha) {
+	if (!hud) return;
+	hud_fit = 1; hud_h = h; hud_alpha = alpha; hud_rows = 1;
+	int tw = hud_measure_rows(h);
+	if (w > tw) x += (int)(anchor * (w - tw));
+	if (bottom && rows > hud_n) y += (rows - hud_n) * h;
+	int th = hud_n * h + (int)(h * 0.44);
+	gtk_window_resize(GTK_WINDOW(hud), tw, th);
+	gtk_window_move(GTK_WINDOW(hud), x, y);
+	if (!gtk_widget_get_visible(hud)) gtk_widget_show(hud);
+	GdkWindow *gw = gtk_widget_get_window(hud);
+	if (gw) gdk_window_raise(gw);
+	gtk_widget_queue_draw(hud);
+}
+
 static void hud_show(int x, int y, int w, int h, int fit, double anchor, double alpha) {
 	if (!hud) return;
-	hud_fit = fit; hud_h = h; hud_alpha = alpha;
+	hud_fit = fit; hud_h = h; hud_alpha = alpha; hud_rows = 0;
 	if (fit) {
 		int tw = hud_measure(h);
 		if (w > tw) x += (int)(anchor * (w - tw)); // at its place in the free space
@@ -275,7 +364,11 @@ func (o *linuxHUD) loop(a *App) {
 				C.hud_monitor(&mx, &my, &mw, &mh)
 				img := gameImageRect(pxRect{int32(mx), int32(my), int32(mx + mw), int32(my + mh)}, hudAspect(a, st.GameKey))
 				b := hudPlace(img, cfg)
-				C.hud_show(C.int(b.X), C.int(b.Y), C.int(b.W), C.int(b.H), C.int(gtkBool(b.Fit)), C.double(b.Anchor), C.double(clampF(float64(cfg.Opacity), 30, 100)/100))
+				if b.Rows > 0 {
+					C.hud_show_rows(C.int(b.X), C.int(b.Y), C.int(b.W), C.int(b.H), C.int(b.Rows), C.int(gtkBool(b.Bottom)), C.double(b.Anchor), C.double(clampF(float64(cfg.Opacity), 30, 100)/100))
+				} else {
+					C.hud_show(C.int(b.X), C.int(b.Y), C.int(b.W), C.int(b.H), C.int(gtkBool(b.Fit)), C.double(b.Anchor), C.double(clampF(float64(cfg.Opacity), 30, 100)/100))
+				}
 			})
 			shown = true
 			time.Sleep(500 * time.Millisecond)

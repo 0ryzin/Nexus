@@ -16,7 +16,8 @@ preview or test build.
 | 0.8.1, 0.9.2 | Private test builds |
 | 0.9.0, 0.9.1 | Not used |
 | 0.9.3 | Private test build (Windows x64, Linux x64) |
-| **0.9.8** | **Current private test build** (Windows AMD64; Linux AMD64 AppImage and tar.gz; the Steam Deck uses the Linux AMD64 build). Not published. |
+| **0.9.9** | **In development** (private test builds: Windows AMD64; Linux AMD64 AppImage and tar.gz; the Steam Deck uses the Linux AMD64 build). Not published. |
+| **0.9.8** | **Private test build** (Windows AMD64; Linux AMD64 AppImage and tar.gz; the Steam Deck uses the Linux AMD64 build). Not published. |
 | 1.0.0 | Future stable milestone — not released |
 
 The authoritative history is [CHANGELOG.md](CHANGELOG.md). Private test builds are built by CI

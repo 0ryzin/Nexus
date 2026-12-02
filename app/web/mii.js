@@ -72,7 +72,7 @@ const MiiUI = {
       try { d = await api(`/api/profiles/${profileId}/miis`); } catch (e) { body.append(h('p', { class: 'note' }, e.message)); return; }
       this.meta = d;
       const c = d.collection;
-      body.append(h('p', { class: 'note' }, `Open the Mii Maker for the Switch’s own editor, with Miis in 3D (it comes with the Switch firmware you added to NEXUS). When you close it, the Miis there become ${pr?.name}’s Miis. Or edit them here, field by field.`));
+      body.append(h('p', { class: 'note' }, `Create and edit Miis here in the NEXUS Mii Maker, with a controller, keyboard or mouse. The Switch’s own Mii Maker, with its 3D Miis, can also be opened from the firmware you added to NEXUS; when you close it, the Miis there become ${pr?.name}’s Miis.`));
       body.append(h('p', { class: 'note' }, `${pr?.name}’s own Miis, in the Switch’s Mii format. When ${pr?.name} starts a game, NEXUS puts these into the game’s Mii list, the default first, so games that use Miis (Mario Kart 8 Deluxe’s Mii racer, for example) offer them. Other users’ Miis are kept separately. The picture is a simplified drawing; games show the real Mii.`));
       const acts = h('div', { class: 'sd-actions', 'data-row': 'strict' });
       const add = (label, fn) => { const b = h('button', { class: 'btn', 'data-nav': true }, label); b.addEventListener('click', fn); acts.append(b); };
@@ -80,7 +80,7 @@ const MiiUI = {
         const g = await dialog({ title: 'New Mii', text: 'Start from:', buttons: [{ label: 'Cancel', value: null }, { label: 'Female base', value: 'female' }, { label: 'Male base', value: 'male', primary: true }], cancelValue: null });
         if (g) this.editor(profileId, { id: '', name: '', fields: { ...d.base[g] } }, rebuild);
       });
-      add('Open the Mii Maker', async () => {
+      add('Switch Mii Maker (from your firmware)', async () => {
         // the Switch's own Mii Maker from your firmware: the real editor with 3D Miis
         try { await api(`/api/profiles/${profileId}/miis/maker`, { body: {} }); MiiUI.makerFor = profileId; this.layer?.close?.(); }
         catch (e) { alertDlg(e.message, e.detail || ''); }
@@ -113,44 +113,58 @@ const MiiUI = {
     }
   },
 
-  // the editor: one row per part, each a left/right choice or slider (controller), with the drawing
+  // the NEXUS Mii Maker (0.9.9): the Mii always in view, one category at a time (tabs, LB/RB on a
+  // controller), every part a left/right choice or slider, the name on the on-screen keyboard.
+  // It edits this user's Miis only; the Switch's own Mii Maker stays available from the Miis page.
   editor(profileId, m, done) {
     const lim = this.meta.limits, f = m.fields;
     const pic = h('div', { class: 'mii-preview' });
-    const paint = () => { pic.innerHTML = this.face(f, 140); };
+    const paint = () => { pic.innerHTML = this.face(f, 170); };
     const num = (key, label, from = 1) => rowRange(label, { min: 0, max: lim[key], step: 1, value: f[key], fmt: v => String(v + from), onChange: v => { f[key] = v; paint(); } });
     const pick = (key, label, names) => rowChoice(label, names.map((n, i) => ({ v: i, l: n })), f[key], v => { f[key] = v; paint(); });
     const pickN = (key, label, word) => rowChoice(label, Array.from({ length: lim[key] + 1 }, (_, i) => ({ v: i, l: `${word} ${i + 1}` })), f[key], v => { f[key] = v; paint(); });
     const col = (key, label, list) => rowChoice(label, list.map(c => ({ v: c[0], l: c[1] })), list.some(c => c[0] === f[key]) ? f[key] : list[0][0], v => { f[key] = v; paint(); });
-    const l = sheet(m.id ? `Edit ${m.name}` : 'New Mii', (body, layer) => {
-      paint();
-      body.append(h('div', { class: 'mii-edit-top' }, pic, h('div', {},
+    const TABS = [
+      ['Profile', () => [
         rowButton('Name', { value: m.name || 'Choose…', onClick: async () => {
           const n = await dialog({ title: 'Mii name', text: `Up to ${this.meta.nameMax} characters.`, input: { value: m.name, max: this.meta.nameMax }, buttons: [{ label: 'Cancel', value: null }, { label: 'OK', value: true, primary: true }] });
-          if (n != null && n.trim()) { m.name = n.trim(); layer.rebuild(); }
+          if (n != null && n.trim()) { m.name = n.trim(); l.rebuild(); }
         } }),
         pick('gender', 'Gender', ['Male', 'Female']),
-        rowChoice('Favourite colour', this.FAV.map((c, i) => ({ v: i, l: c[0] })), f.favoriteColor, v => { f.favoriteColor = v; paint(); }))));
-      const sect = t => body.append(h('h3', {}, t));
-      sect('Body'); body.append(num('height', 'Height'), num('build', 'Build'));
-      sect('Face'); body.append(pick('facelineType', 'Face shape', this.FACE_SHAPES), pick('facelineColor', 'Skin tone', this.SKIN_NAMES), pick('facelineWrinkle', 'Lines', this.WRINKLES), pick('facelineMake', 'Make-up', this.MAKEUP));
-      sect('Hair'); body.append(pickN('hairType', 'Hairstyle', 'Style'), col('hairColor', 'Hair colour', this.HAIR), pick('hairFlip', 'Parting', ['Left', 'Right']));
-      sect('Eyebrows'); body.append(pickN('eyebrowType', 'Eyebrows', 'Type'), col('eyebrowColor', 'Colour', this.HAIR), num('eyebrowScale', 'Size'), num('eyebrowAspect', 'Thickness'), num('eyebrowRotate', 'Angle'), num('eyebrowX', 'Spacing'), num('eyebrowY', 'Height'));
-      sect('Eyes'); body.append(pickN('eyeType', 'Eyes', 'Type'), col('eyeColor', 'Colour', this.EYE), num('eyeScale', 'Size'), num('eyeAspect', 'Shape'), num('eyeRotate', 'Angle'), num('eyeX', 'Spacing'), num('eyeY', 'Height'));
-      sect('Nose'); body.append(pickN('noseType', 'Nose', 'Type'), num('noseScale', 'Size'), num('noseY', 'Height'));
-      sect('Mouth'); body.append(pickN('mouthType', 'Mouth', 'Type'), col('mouthColor', 'Colour', this.MOUTH), num('mouthScale', 'Size'), num('mouthAspect', 'Shape'), num('mouthY', 'Height'));
-      sect('Facial hair'); body.append(pick('beardType', 'Beard', this.BEARDS), pick('mustacheType', 'Moustache', this.MUSTACHES), col('beardColor', 'Colour', this.HAIR), num('mustacheScale', 'Moustache size'), num('mustacheY', 'Moustache height'));
-      sect('Glasses'); body.append(pick('glassType', 'Glasses', this.GLASSES), col('glassColor', 'Colour', this.GLASS), num('glassScale', 'Size'), num('glassY', 'Height'));
-      sect('Mole'); body.append(pick('moleType', 'Mole', ['None', 'Yes']), num('moleScale', 'Size'), num('moleX', 'Across'), num('moleY', 'Down'));
+        rowChoice('Favourite colour', this.FAV.map((c, i) => ({ v: i, l: c[0] })), f.favoriteColor, v => { f.favoriteColor = v; paint(); }),
+        num('height', 'Height'), num('build', 'Build')]],
+      ['Face', () => [pick('facelineType', 'Face shape', this.FACE_SHAPES), pick('facelineColor', 'Skin tone', this.SKIN_NAMES), pick('facelineWrinkle', 'Lines', this.WRINKLES), pick('facelineMake', 'Make-up', this.MAKEUP)]],
+      ['Hair', () => [pickN('hairType', 'Hairstyle', 'Style'), col('hairColor', 'Hair colour', this.HAIR), pick('hairFlip', 'Parting', ['Left', 'Right'])]],
+      ['Eyebrows', () => [pickN('eyebrowType', 'Eyebrows', 'Type'), col('eyebrowColor', 'Colour', this.HAIR), num('eyebrowScale', 'Size'), num('eyebrowAspect', 'Thickness'), num('eyebrowRotate', 'Angle'), num('eyebrowX', 'Spacing'), num('eyebrowY', 'Height')]],
+      ['Eyes', () => [pickN('eyeType', 'Eyes', 'Type'), col('eyeColor', 'Colour', this.EYE), num('eyeScale', 'Size'), num('eyeAspect', 'Shape'), num('eyeRotate', 'Angle'), num('eyeX', 'Spacing'), num('eyeY', 'Height')]],
+      ['Nose', () => [pickN('noseType', 'Nose', 'Type'), num('noseScale', 'Size'), num('noseY', 'Height')]],
+      ['Mouth', () => [pickN('mouthType', 'Mouth', 'Type'), col('mouthColor', 'Colour', this.MOUTH), num('mouthScale', 'Size'), num('mouthAspect', 'Shape'), num('mouthY', 'Height')]],
+      ['Facial hair', () => [pick('beardType', 'Beard', this.BEARDS), pick('mustacheType', 'Moustache', this.MUSTACHES), col('beardColor', 'Colour', this.HAIR), num('mustacheScale', 'Moustache size'), num('mustacheY', 'Moustache height')]],
+      ['Glasses', () => [pick('glassType', 'Glasses', this.GLASSES), col('glassColor', 'Colour', this.GLASS), num('glassScale', 'Size'), num('glassY', 'Height')]],
+      ['Mole', () => [pick('moleType', 'Mole', ['None', 'Yes']), num('moleScale', 'Size'), num('moleX', 'Across'), num('moleY', 'Down')]],
+    ];
+    let tab = 0;
+    const l = sheet(m.id ? `Mii Maker — ${m.name}` : 'Mii Maker — new Mii', (body, layer) => {
+      paint();
+      const tabs = h('div', { class: 'mii-tabs', role: 'tablist', 'data-row': 'strict' });
+      TABS.forEach(([name], i) => {
+        const b = h('button', { class: 'mii-tab' + (i === tab ? ' on' : ''), role: 'tab', 'aria-selected': String(i === tab), 'data-nav': true }, name);
+        b.addEventListener('click', () => show(i));
+        tabs.append(b);
+      });
+      const rows = h('div', { class: 'mii-rows' }, ...TABS[tab][1]());
       const save = h('button', { class: 'btn primary', 'data-nav': true }, 'Save Mii');
       save.addEventListener('click', async () => {
-        if (!m.name) { alertDlg('Name needed', 'Give the Mii a name first.'); return; }
+        if (!m.name) { tab = 0; layer.rebuild(); alertDlg('Name needed', 'Give the Mii a name first (Profile).'); return; }
         try { await api(`/api/profiles/${profileId}/miis`, { body: m }); toast(`${m.name} saved`, I.check); layer.close(); done && done(); }
         catch (e) { alertDlg('Not saved', e.message); }
       });
-      body.append(h('div', { class: 'sd-actions', 'data-row': 'strict' }, save));
-      body.append(h('p', { class: 'note' }, 'Hairstyles, eyes, eyebrows, noses and mouths are numbered in the order the Switch stores them; games draw them, the picture above does not.'));
+      body.append(tabs, h('div', { class: 'mii-maker' }, h('div', { class: 'mii-stage' }, pic, h('b', {}, m.name || 'New Mii'), save), rows));
+      body.append(h('p', { class: 'note' }, 'LB / RB change the category. Hairstyles, eyes, eyebrows, noses and mouths are numbered in the order the Switch stores them; the picture is NEXUS’s own simplified drawing (NEXUS ships no Nintendo Mii parts), and games draw the real Mii in 3D.'));
     });
+    // a new category: its first part has the focus
+    const show = i => { tab = i; l.rebuild(); const first = Nav.items($('.mii-rows'))[0]; if (first) Nav.setFocus(first, { silent: true }); };
+    l.onTab = d => show((tab + d + TABS.length) % TABS.length);
     return l;
   },
 };

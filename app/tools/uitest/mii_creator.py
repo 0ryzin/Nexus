@@ -14,7 +14,7 @@ def check(ok, msg):
     print(("PASS " if ok else "FAIL ") + msg)
     if not ok: fails.append(msg)
 
-A, B, UP, DOWN, LEFT, RIGHT = 0, 1, 12, 13, 14, 15
+A, B, LB, RB, UP, DOWN, LEFT, RIGHT = 0, 1, 4, 5, 12, 13, 14, 15
 
 async def press(pg, b, n=1):
     for _ in range(n):
@@ -33,18 +33,22 @@ async def new_mii(pg, name, hair_steps):
     await press(pg, A)  # the dialog's primary: Male base
     await pg.wait_for_timeout(500)
     check(await pg.evaluate("!!document.querySelector('.mii-preview svg')"), f"{name}: the editor opens with a drawing")
+    # 0.9.9: categories are tabs; RB twice: Profile -> Face -> Hair
+    await press(pg, RB, 2)
+    check(await pg.evaluate("document.querySelector('.mii-tab.on')?.textContent") == "Hair", f"{name}: RB reaches the Hair tab")
     check(await focus_to(pg, "Hairstyle"), f"{name}: D-pad reaches Hairstyle")
     before = await pg.evaluate("Nav.cur.textContent")
     await press(pg, RIGHT, hair_steps)
     check(await pg.evaluate("Nav.cur.textContent") != before, f"{name}: right changes the hairstyle")
     await press(pg, DOWN)
     await press(pg, RIGHT, 2)  # hair colour
+    await press(pg, LB, 2)  # back to Profile
     check(await focus_to(pg, "Name", UP), f"{name}: back up to Name")
     await press(pg, A); await pg.wait_for_timeout(300)
     await pg.evaluate(f"(i => {{ i.value = {name!r}; }})(document.querySelector('.dialog input'))")
     await pg.evaluate("[...document.querySelectorAll('.dialog button')].find(b => b.textContent === 'OK').click()")
     await pg.wait_for_timeout(400)
-    check(await focus_to(pg, "Save Mii"), f"{name}: D-pad reaches Save Mii")
+    check(await focus_to(pg, "Save Mii", LEFT, 8) or await focus_to(pg, "Save Mii", DOWN), f"{name}: D-pad reaches Save Mii")
     await press(pg, A); await pg.wait_for_timeout(700)
 
 async def main():

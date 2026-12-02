@@ -421,6 +421,16 @@ type hudBox struct {
 	X, Y, W, H int32
 	Fit        bool
 	Anchor     float64
+	// Rows (0.9.9, the square shape): the readings one per line, each line H high; the box is
+	// Rows×H high and as wide as its widest line
+	Rows   int32
+	Bottom bool // at the bottom: fewer lines than Rows move down, so the box keeps its bottom edge
+}
+
+// hudSquare: the square shape (one reading per line), not for the compact density, which is
+// two short readings.
+func hudSquare(cfg PerfMonitorSettings) bool {
+	return cfg.Shape == "square" && !(cfg.Minimised || cfg.Density == "compact" || cfg.Layout == "fps" && cfg.Density == "")
 }
 
 // hudPlace: the strip at the top or bottom of the game's picture, the compact box in its corner,
@@ -429,6 +439,19 @@ type hudBox struct {
 func hudPlace(img pxRect, cfg PerfMonitorSettings) hudBox {
 	h := hudBarHeight(img, cfg.Scale)
 	compact := cfg.Minimised || cfg.Density == "compact" || cfg.Layout == "fps" && cfg.Density == ""
+	if hudSquare(cfg) && cfg.Position != "float" {
+		m := h / 3
+		y := img.T + m
+		if cfg.Position == "bottom" {
+			y = img.B - rows(cfg)*h - m
+		}
+		return hudBox{X: img.L + m, Y: y, W: img.W() - 2*m, H: h, Fit: true, Rows: rows(cfg), Bottom: cfg.Position == "bottom"}
+	}
+	if hudSquare(cfg) {
+		fy := clampF(cfg.FloatY, 0, 1)
+		y := img.T + int32(fy*float64(max(0, img.H()-rows(cfg)*h)))
+		return hudBox{X: img.L, Y: y, W: img.W(), H: h, Fit: true, Anchor: clampF(cfg.FloatX, 0, 1), Rows: rows(cfg)}
+	}
 	switch {
 	case cfg.Position == "float":
 		fy := clampF(cfg.FloatY, 0, 1)
@@ -447,6 +470,11 @@ func hudPlace(img pxRect, cfg PerfMonitorSettings) hudBox {
 		y = img.B - h
 	}
 	return hudBox{X: img.L, Y: y, W: img.W(), H: h}
+}
+
+// rows: how many lines the square shape has (one per reading of the density).
+func rows(cfg PerfMonitorSettings) int32 {
+	return int32(max(1, len(hudSegments(PerfSample{}, cfg))))
 }
 
 // hudFloatAt: the floating box's place as fractions, from where it was dropped (box x, y, w, h on

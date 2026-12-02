@@ -40,3 +40,19 @@ Each needs an engine build and game tests; listed so a later rebase can check th
 Its AMD/Intel tuning (occlusion variants, "cold sweep", SEAM, recommended-settings revision 15)
 changes rendering for every game and is tied to Fritchii's own settings model; NEXUS keeps its own
 defaults. Its Intel hybrid-CPU fix (6.2) removes a Fritchii-only workaround.
+
+## NEXUS 0.9.9: ported from Lichii build-457 (December 2026)
+
+Lichii build-453..build-457 has 27 commits; none adds multiplayer (LAN play is Lichii #1359,
+`d5bb40ad4`, already in the NEXUS engine). Ported, cherry-picked with `-x` (GPL-3.0-or-later,
+upstream copyright kept), for the "save reported, progress lost" reports:
+
+| NEXUS patch | Lichii commit | What |
+|---|---|---|
+| 0063 | `4ba3257f2` (#2420) | vfs: close cached Windows handles before replacing files; reopen renamed files at their new path on POSIX |
+| 0064 | `af447134e` (#2726) | fs: report buffered save write failures at commit |
+| 0065 | `15fe66277` (#2739) | fs: honor guest file flush requests |
+
+Not ported (conflicts with NEXUS's tree, left for a later version): `5595c6ae1` (recover from
+running out of memory at present, #2749) and `644a826d5` (cancel sync requests when GPU work
+throws, #2731).

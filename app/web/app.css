@@ -1173,3 +1173,26 @@ body.glass-nav .hints,body.glass-nav #home.hl-classic .dock{
 body.glass-nav.theme-dark .hints{text-shadow:0 1px 3px rgba(0,0,0,.55)}
 body.glass-nav.theme-light .hints{text-shadow:0 1px 2px rgba(255,255,255,.75);border-top-color:rgba(0,0,0,.08)}
 body.glass-nav #home.hl-classic .dock{border-radius:calc(var(--u)*1.6);border:1px solid rgba(255,255,255,.14)}
+
+/* performance monitor preview, square shape (0.9.9): one reading per line */
+.perf-preview.hud.square{display:inline-flex;flex-direction:column;align-items:stretch;width:auto;max-width:max-content;border-radius:.6em}
+.perf-preview.hud.square > *{display:flex;justify-content:space-between;gap:1.2em}
+
+/* NEXUS Mii Maker (0.9.9): categories as tabs, the Mii always in view */
+.mii-tabs{display:flex;flex-wrap:wrap;gap:.4em;margin:.2em 0 1em}
+.mii-tab{border:none;border-radius:999px;padding:.45em 1em;background:color-mix(in srgb,var(--text) 8%,transparent);color:var(--text);font:inherit;cursor:pointer}
+.mii-tab.on{background:var(--accent,#0a84ff);color:#fff}
+.mii-tab.focus{outline:2px solid color-mix(in srgb,var(--text) 60%,transparent);outline-offset:2px}
+.mii-maker{display:grid;grid-template-columns:minmax(12em,16em) 1fr;gap:1.4em;align-items:start}
+.mii-stage{position:sticky;top:0;display:flex;flex-direction:column;align-items:center;gap:.7em;padding:1em;border-radius:1em;background:color-mix(in srgb,var(--text) 6%,transparent)}
+.mii-rows{min-width:0}
+@media (max-width:700px){.mii-maker{grid-template-columns:1fr}.mii-stage{position:static}}
+
+/* amiibo readiness (0.9.9) */
+.am-checks{display:grid;gap:.5em;margin:.6em 0 1em}
+.am-check{display:flex;gap:.8em;align-items:flex-start;padding:.7em .9em;border-radius:.8em;background:color-mix(in srgb,var(--text) 6%,transparent)}
+.am-check svg{width:1.3em;height:1.3em;flex:none;fill:currentColor}
+.am-check.ok svg{fill:var(--ok,#30d158)}
+.am-check.todo svg{fill:var(--warn,#ff9f0a)}
+.am-check div{display:flex;flex-direction:column;gap:.15em}
+.am-check span{opacity:.8;font-size:.92em}

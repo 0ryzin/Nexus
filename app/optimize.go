@@ -21,6 +21,10 @@ const (
 	OptPerformance OptProfile = "performance"
 	OptBalanced    OptProfile = "balanced"
 	OptQuality     OptProfile = "quality"
+	// OptUltra (0.9.9): the most the PC can show: Quality's settings one step higher on a
+	// high-end GPU, supersampling up to twice the display, HDR when the display and driver
+	// report it (the engine's "auto"). On a GPU below high-end it is the same as Quality.
+	OptUltra OptProfile = "ultra"
 )
 
 // DeviceClass is how NEXUS rates this PC for Switch emulation.
@@ -161,6 +165,10 @@ func recommend(h Hardware, c DeviceClass, p OptProfile, demand string) (map[stri
 	v, why := map[string]string{}, map[string]string{}
 	set := func(id, val, reason string) { v[id], why[id] = val, reason }
 	t := c.GPUTier
+	ultra := p == OptUltra
+	if ultra {
+		p = OptQuality // Ultra starts from Quality
+	}
 	dispH := 1080
 	refresh := 60
 	if d := h.PrimaryDisplay(); d != nil && d.Height > 0 {
@@ -189,6 +197,9 @@ func recommend(h Hardware, c DeviceClass, p OptProfile, demand string) (map[stri
 		OptQuality:     {"1", "1.25", "1.5", "2", "3"},
 	}[p][t]
 	scale := base
+	if ultra && t >= 3 {
+		scale = scaleStep(scale, 1)
+	}
 	if demand == "heavy" && p != OptQuality {
 		scale = scaleStep(scale, -1)
 	}
@@ -197,7 +208,11 @@ func recommend(h Hardware, c DeviceClass, p OptProfile, demand string) (map[stri
 	if docked == "handheld" {
 		baseH = 720
 	}
-	for scale != "0.5" && float64(baseH)*atofSafe(scale) > float64(dispH)*1.5+1 && !(p == OptQuality && t >= 4) {
+	capF := 1.5
+	if ultra {
+		capF = 2 // supersampling up to twice the display height
+	}
+	for scale != "0.5" && float64(baseH)*atofSafe(scale) > float64(dispH)*capF+1 && !(p == OptQuality && t >= 4 && !ultra) {
 		scale = scaleStep(scale, -1)
 	}
 	render := int(float64(baseH) * atofSafe(scale))
@@ -243,6 +258,13 @@ func recommend(h Hardware, c DeviceClass, p OptProfile, demand string) (map[stri
 		set("graphics.vsync", "mailbox", fmt.Sprintf("Your %d Hz display is faster than the games' 30/60 fps; mailbox presents frames without waiting.", refresh))
 	default:
 		set("graphics.vsync", "fifo", "Standard VSync gives the most even frame pacing on a 60 Hz display.")
+	}
+
+	if ultra {
+		set("graphics.hdr", "auto", "HDR is used when your display and graphics driver report it; otherwise the picture stays SDR.")
+		if t < 3 {
+			why["graphics.scale"] += " Ultra needs a high-end graphics card for more; on this one it matches Quality."
+		}
 	}
 
 	// Shaders
@@ -379,7 +401,7 @@ func atofSafe(s string) float64 {
 
 // Plan builds the recommendation for global settings (gameKey == "") or for one game.
 func (e *Emulator) Plan(p OptProfile, gameKey string) (OptPlan, error) {
-	if p != OptPerformance && p != OptBalanced && p != OptQuality {
+	if p != OptPerformance && p != OptBalanced && p != OptQuality && p != OptUltra {
 		return OptPlan{}, errors.New("profile must be performance, balanced or quality")
 	}
 	h := e.app.DetectHardware(false)
