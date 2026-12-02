@@ -154,38 +154,68 @@ func gbNorm(s string) string {
 	return strings.Trim(reNonWord.ReplaceAllString(strings.ToLower(s), " "), " ")
 }
 
-// GameFor finds the GameBanana game for a library title (remembered for the session).
-func (gb *gameBanana) GameFor(title string) (gbGame, error) {
+// gbKnownGames: GameBanana games for title IDs whose name is shared with another release (NEXUS
+// 0.9.9). The Switch 2 remake of Ocarina of Time is called "The Legend of Zelda: Ocarina of
+// Time", the name of the 1998 original, so a name search found the original's mods. On
+// GameBanana the remake is "The Legend of Zelda: Ocarina of Time (Switch 2)", game 26242.
+var gbKnownGames = map[string]gbGame{
+	"0400486024DEC000": {26242, "The Legend of Zelda: Ocarina of Time (Switch 2)"},
+}
+
+// GameFor finds the GameBanana game for a library game (remembered for the session). The title
+// ID decides first; for a Switch 2 game the "(Switch 2)" page GameBanana keeps for such games is
+// tried before the plain name, and the plain name is used only when GameBanana has exactly that
+// name, so a game shared by name with another release is never silently given its mods.
+func (gb *gameBanana) GameFor(title, titleID string) (gbGame, error) {
+	titleID = strings.ToUpper(baseTitleOf(titleID))
+	if g, ok := gbKnownGames[titleID]; ok {
+		return g, nil
+	}
+	key := titleID + "|" + title
 	gb.mu.Lock()
-	if g, ok := gb.games[title]; ok {
+	if g, ok := gb.games[key]; ok {
 		gb.mu.Unlock()
 		return g, nil
 	}
 	gb.mu.Unlock()
-	var r struct {
-		Records []struct {
-			ID   int64  `json:"_idRow"`
-			Name string `json:"_sName"`
-		} `json:"_aRecords"`
-	}
 	q := strings.TrimSpace(regexp.MustCompile(`\s*[\[(].*$`).ReplaceAllString(title, ""))
-	if err := gb.getJSON(gbAPI+"/Util/Game/NameMatch?_sName="+url.QueryEscape(q), &r); err != nil {
-		return gbGame{}, err
+	names := []string{q}
+	if isSwitch2Title(titleID) {
+		names = []string{q + " (Switch 2)", q}
 	}
-	if len(r.Records) == 0 {
-		return gbGame{}, fmt.Errorf("GameBanana has no game called %q.", q)
-	}
-	want := gbNorm(q)
-	best := r.Records[0]
-	for _, x := range r.Records {
-		if gbNorm(x.Name) == want {
-			best = x
+	var g gbGame
+	found := false
+	for i, name := range names {
+		var r struct {
+			Records []struct {
+				ID   int64  `json:"_idRow"`
+				Name string `json:"_sName"`
+			} `json:"_aRecords"`
+		}
+		if err := gb.getJSON(gbAPI+"/Util/Game/NameMatch?_sName="+url.QueryEscape(name), &r); err != nil {
+			return gbGame{}, err
+		}
+		want := gbNorm(name)
+		for _, x := range r.Records {
+			if gbNorm(x.Name) == want {
+				g, found = gbGame{x.ID, x.Name}, true
+				break
+			}
+		}
+		if found {
 			break
 		}
+		// no exact name: the closest match only for the last name tried and only for a game
+		// that is not a Switch 2 release (its plain name is often the original's)
+		if i == len(names)-1 && len(r.Records) > 0 && !isSwitch2Title(titleID) {
+			g, found = gbGame{r.Records[0].ID, r.Records[0].Name}, true
+		}
 	}
-	g := gbGame{best.ID, best.Name}
+	if !found {
+		return gbGame{}, fmt.Errorf("GameBanana has no page NEXUS can tell is %q. Use Browse on gamebanana.com to find its mods.", q)
+	}
 	gb.mu.Lock()
-	gb.games[title] = g
+	gb.games[key] = g
 	gb.mu.Unlock()
 	return g, nil
 }
@@ -236,8 +266,8 @@ func (r gbRecord) mod() GBMod {
 }
 
 // Search lists a game's mods on GameBanana (query optional), 15 a page.
-func (gb *gameBanana) Search(title, query string, page int) (GBSearch, error) {
-	g, err := gb.GameFor(title)
+func (gb *gameBanana) Search(title, titleID, query string, page int) (GBSearch, error) {
+	g, err := gb.GameFor(title, titleID)
 	if err != nil {
 		return GBSearch{}, err
 	}

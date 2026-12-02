@@ -1,0 +1,37 @@
+From 9b6e854394c91e2329cd035b0d87959eb0e6db88 Mon Sep 17 00:00:00 2001
+From: NEXUS <nexus@localhost>
+Date: Wed, 2 Dec 2026 01:50:05 +0000
+Subject: [PATCH 61/65] NEXUS: run recorded GPU work before the renderer's
+ passes are destroyed (closing a paused game crashed in BeginRenderPass)
+
+The Vulkan renderer destroyed its blit passes and present frames before its scheduler,
+whose worker could still run work recorded while the game was paused (an applet capture or a
+present). Two NEXUS 0.9.8 crash reports on an RTX 4060 show exactly that: the game closed from
+NEXUS Home, VulkanWorker in WindowAdaptPass::Draw -> BeginRenderPass, an access violation in
+the driver. The destructor now waits for the worker first.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01X7yw1ZJY9GYi2KYHfiXxvY
+---
+ src/video_core/renderer_vulkan/renderer_vulkan.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.cpp b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+index f03efbe22..794c2c5d2 100644
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+@@ -274,6 +274,11 @@ try
+ 
+ RendererVulkan::~RendererVulkan() {
+     scheduler.RegisterOnSubmit([] {});
++    // NEXUS: work recorded but not yet run (an applet capture or a present recorded while the game
++    // was paused) runs now, while the passes and frames it uses still exist. Otherwise the worker
++    // ran it after they were destroyed (members go before the scheduler): a driver crash in
++    // BeginRenderPass when a paused game was closed.
++    scheduler.WaitWorker();
+     void(device.GetLogical().WaitIdle());
+ }
+ 
+-- 
+2.43.0
+

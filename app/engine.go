@@ -489,6 +489,9 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 	if err != nil {
 		return &LaunchError{Code: "no-engine", Message: "The NEXUS engine could not be loaded.", Detail: err.Error()}
 	}
+	if err := engineFree(host); err != nil {
+		return err
+	}
 	var pr *Profile
 	if p, ok := e.app.Profiles.Get(profileID); ok {
 		pr = &p
@@ -550,6 +553,9 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 	if pr != nil {
 		// the engine reads and writes each game's save directly in the user's game folders
 		e.app.Saves.Tidy(profileID)
+		// a copy of the save as it is before this session (0.9.9): progress a game loses or
+		// overwrites can be restored from Saves › Backups
+		e.app.Saves.BackupBeforePlay(profileID, g.TitleID)
 		req.SaveFolders = e.app.Saves.SaveFolders(profileID)
 	}
 	st := RunState{Running: true, Phase: "starting", Stage: "preparing", Started: nowUnix(), ProfileID: profileID, Mode: "game",
@@ -557,6 +563,18 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 	e.crash.begin(sessionRecord{Game: g.Title, GameKey: g.Key, TitleID: g.TitleID, Phase: st.Phase, Stage: st.Stage,
 		Engine: e.Builds.ActiveVersionLabel(), EngineDir: e.Builds.ActiveDir(), EngineSHA: engineDLLHash(e.Builds.ActiveDir()),
 		Commit: engineCommit(e.Builds.ActiveDir()), Settings: sessionSettings(cfg)})
+	if g.TitleID != "" {
+		go func() { // what the shader cache really holds for this game, for the loading screen (0.9.9)
+			if t, ok := e.GameShaderCache(g.TitleID); ok {
+				e.app.Log.Printf("shaders: %s: %d graphics and %d compute pipelines, %d programs in the cache (%d KiB)%s",
+					g.TitleID, t.Graphics, t.Compute, t.Programs, t.Bytes/1024, map[bool]string{true: "; the last start stopped while loading them, so this start builds none", false: ""}[t.StoppedLoading])
+				e.app.Events.Emit("launch.cache", map[string]any{"gameKey": g.Key, "pipelines": t.Graphics + t.Compute,
+					"programs": t.Programs, "bytes": t.Bytes, "stoppedLoading": t.StoppedLoading})
+			} else {
+				e.app.Events.Emit("launch.cache", map[string]any{"gameKey": g.Key, "pipelines": 0, "bytes": 0})
+			}
+		}()
+	}
 	go func() { // hardware detection can take a moment when not cached: never on the launch path
 		hw := e.app.DetectHardware(false)
 		if p := hw.PrimaryGPU(); p != nil {
@@ -578,6 +596,25 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 	return nil
 }
 
+// engineFree: the engine has no session (a game that was closed may still be shutting down
+// inside the engine after NEXUS showed the library again; starting another then failed with a
+// generic error). Waits up to 15 s for a session that is stopping.
+func engineFree(host EngineHost) *LaunchError {
+	for i := 0; ; i++ {
+		switch host.Status().State {
+		case "starting", "running":
+			return &LaunchError{Code: "busy", Message: "A game is already running."}
+		case "stopping":
+			if i < 300 {
+				time.Sleep(50 * time.Millisecond)
+				continue
+			}
+			return &LaunchError{Code: "busy", Message: "The last game is still closing.", Detail: "Try again in a moment."}
+		}
+		return nil
+	}
+}
+
 // miiMakerTitleID: the firmware's Mii Maker (the MiiEdit library applet).
 const miiMakerTitleID = "0100000000001009"
 
@@ -596,6 +633,9 @@ func (e *Emulator) LaunchMiiMaker(profileID string) error {
 	host, err := e.Host()
 	if err != nil {
 		return &LaunchError{Code: "no-engine", Message: "The NEXUS engine could not be loaded.", Detail: err.Error()}
+	}
+	if err := engineFree(host); err != nil {
+		return err
 	}
 	if !e.FirmwarePresent() {
 		return &LaunchError{Code: "firmware", Message: "The Mii Maker is part of the Switch firmware.", Detail: "Add your firmware in Settings › System files, then try again."}
@@ -898,10 +938,17 @@ func (e *Emulator) monitor(host EngineHost, st RunState, frameGenOn bool) {
 			e.app.Events.Emit("recording.failed", map[string]any{"error": err.Error()})
 		}
 	}
-	// wait for the engine to finish shutting the game down
-	for i := 0; i < 400 && final.State == "stopping"; i++ {
+	// wait for the engine to finish shutting the game down (a big game can take a while to
+	// flush its saves and shader cache); the next launch waits for the same (engineFree)
+	stopWait := time.Now()
+	for i := 0; i < 1200 && final.State == "stopping"; i++ {
 		time.Sleep(50 * time.Millisecond)
 		final = host.Status()
+	}
+	if final.State == "stopping" {
+		e.app.Log.Printf("engine: still shutting %s down after %s", st.Title, time.Since(stopWait).Round(time.Second))
+	} else if d := time.Since(stopWait); d > 2*time.Second {
+		e.app.Log.Printf("engine: shutting %s down took %s", st.Title, d.Round(100*time.Millisecond))
 	}
 	// the NEXUS window goes back to how it was before the game (full screen or not)
 	e.mu.Lock()
@@ -985,6 +1032,35 @@ func (e *Emulator) Stop(force bool) error {
 	e.closeAsked.Store(true)
 	h.Stop(force)
 	return nil
+}
+
+// StopAndWait closes the running game and waits until its session has ended (the engine has
+// shut the game down, its saves are flushed and its shader cache closed). NEXUS 0.9.9: used when
+// NEXUS itself closes, which before exited with the game still running inside it, cutting off
+// save writes and leaving the shader cache's boot marker behind (the next start then built
+// nothing from the cache). After timeout a forced stop is asked for; false: still running.
+func (e *Emulator) StopAndWait(timeout time.Duration) bool {
+	if !e.State().Running {
+		return true
+	}
+	wait := func(d time.Duration) bool {
+		deadline := time.Now().Add(d)
+		for time.Now().Before(deadline) {
+			if !e.State().Running {
+				e.WaitMonitors()
+				return true
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		return false
+	}
+	_ = e.Stop(false)
+	if wait(timeout) {
+		return true
+	}
+	e.app.Log.Printf("engine: the game did not close within %s; forcing it", timeout)
+	_ = e.Stop(true)
+	return wait(5 * time.Second)
 }
 
 // Suspend shows NEXUS Home while the game stays loaded (on=true), or returns to the game.

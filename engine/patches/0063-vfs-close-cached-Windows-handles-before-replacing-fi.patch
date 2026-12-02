@@ -1,0 +1,749 @@
+From f8d5d9243e2695052508c7380014f3813bec936c Mon Sep 17 00:00:00 2001
+From: Zortos <zortosdev@proton.me>
+Date: Sun, 22 Nov 2026 08:59:29 +0100
+Subject: [PATCH 63/65] vfs: close cached Windows handles before replacing
+ files (#2420)
+
+* vfs: close cached Windows handles before replacing files
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+
+* vfs: reopen renamed files at their new path on POSIX
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+
+---------
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+(cherry picked from commit 4ba3257f241d93e47eec810b60590b2eae728946)
+---
+ src/common/fs/fs.cpp                          |  22 +-
+ src/common/fs/fs.h                            |   1 +
+ src/core/file_sys/vfs/vfs.cpp                 |   5 +
+ src/core/file_sys/vfs/vfs.h                   |   3 +
+ src/core/file_sys/vfs/vfs_real.cpp            | 221 ++++++++++++------
+ src/core/file_sys/vfs/vfs_real.h              |  28 ++-
+ .../hle/service/filesystem/filesystem.cpp     |  14 +-
+ src/tests/CMakeLists.txt                      |   1 +
+ src/tests/core/vfs_real.cpp                   |  93 ++++++++
+ 9 files changed, 292 insertions(+), 96 deletions(-)
+ create mode 100644 src/tests/core/vfs_real.cpp
+
+diff --git a/src/common/fs/fs.cpp b/src/common/fs/fs.cpp
+index cbbf4a603..a55095d3b 100644
+--- a/src/common/fs/fs.cpp
++++ b/src/common/fs/fs.cpp
+@@ -57,25 +57,39 @@ bool NewFile(const fs::path& path, u64 size) {
+ }
+ 
+ bool RemoveFile(const fs::path& path) {
++    std::error_code ec;
++    return RemoveFile(path, ec);
++}
++
++bool RemoveFile(const fs::path& path, std::error_code& ec) {
++    ec.clear();
+     if (!ValidatePath(path)) {
++        ec = std::make_error_code(std::errc::invalid_argument);
+         LOG_ERROR(Common_Filesystem, "Input path is not valid, path={}", PathToUTF8String(path));
+         return false;
+     }
+ 
+-    if (!Exists(path)) {
++    const auto status = fs::status(path, ec);
++    if (status.type() == fs::file_type::not_found) {
++        ec.clear();
+         LOG_DEBUG(Common_Filesystem, "Filesystem object at path={} does not exist",
+                   PathToUTF8String(path));
+         return true;
+     }
+ 
+-    if (!IsFile(path)) {
++    if (ec) {
++        LOG_ERROR(Common_Filesystem, "Failed to check the file at path={}, ec_message={}",
++                  PathToUTF8String(path), ec.message());
++        return false;
++    }
++    if (!fs::is_regular_file(status)) {
++        ec = std::make_error_code(fs::is_directory(status) ? std::errc::is_a_directory
++                                                          : std::errc::invalid_argument);
+         LOG_ERROR(Common_Filesystem, "Filesystem object at path={} is not a file",
+                   PathToUTF8String(path));
+         return false;
+     }
+ 
+-    std::error_code ec;
+-
+     fs::remove(path, ec);
+ 
+     if (ec) {
+diff --git a/src/common/fs/fs.h b/src/common/fs/fs.h
+index ce3eb309a..624d1e1e7 100644
+--- a/src/common/fs/fs.h
++++ b/src/common/fs/fs.h
+@@ -55,6 +55,7 @@ template <typename Path>
+  * @returns True if file removal succeeds or file does not exist, false otherwise.
+  */
+ bool RemoveFile(const std::filesystem::path& path);
++bool RemoveFile(const std::filesystem::path& path, std::error_code& ec);
+ 
+ #ifdef _WIN32
+ template <typename Path>
+diff --git a/src/core/file_sys/vfs/vfs.cpp b/src/core/file_sys/vfs/vfs.cpp
+index 7d10b7fd5..c33a3e9b9 100644
+--- a/src/core/file_sys/vfs/vfs.cpp
++++ b/src/core/file_sys/vfs/vfs.cpp
+@@ -9,6 +9,7 @@
+ #include <string>
+ #include "common/fs/path_util.h"
+ #include "core/file_sys/vfs/vfs.h"
++#include "core/hle/result.h"
+ 
+ namespace FileSys {
+ 
+@@ -165,6 +166,10 @@ std::string VfsFile::GetExtension() const {
+ 
+ VfsDirectory::~VfsDirectory() = default;
+ 
++Result VfsDirectory::DeleteFileWithResult(std::string_view name) {
++    return DeleteFile(name) ? ResultSuccess : ResultUnknown;
++}
++
+ std::optional<u8> VfsFile::ReadByte(std::size_t offset) const {
+     u8 out{};
+     const std::size_t size = Read(&out, sizeof(u8), offset);
+diff --git a/src/core/file_sys/vfs/vfs.h b/src/core/file_sys/vfs/vfs.h
+index df7b13ee4..6343c6dcf 100644
+--- a/src/core/file_sys/vfs/vfs.h
++++ b/src/core/file_sys/vfs/vfs.h
+@@ -25,6 +25,8 @@
+ #undef DeleteFile
+ #undef CreateDirectory
+ 
++union Result;
++
+ namespace FileSys {
+ 
+ // An enumeration representing what can be at the end of a path in a VfsFilesystem
+@@ -279,6 +281,7 @@ public:
+ 
+     // Returns whether or not the file with name name was deleted successfully.
+     virtual bool DeleteFile(std::string_view name) = 0;
++    virtual Result DeleteFileWithResult(std::string_view name);
+ 
+     // Returns whether or not this directory was renamed to name.
+     virtual bool Rename(std::string_view name) = 0;
+diff --git a/src/core/file_sys/vfs/vfs_real.cpp b/src/core/file_sys/vfs/vfs_real.cpp
+index 7cc5315a7..36b1e76a0 100644
+--- a/src/core/file_sys/vfs/vfs_real.cpp
++++ b/src/core/file_sys/vfs/vfs_real.cpp
+@@ -8,11 +8,15 @@
+ #include <cstddef>
+ #include <iterator>
+ #include <utility>
++#ifdef _WIN32
++#include <windows.h>
++#endif
+ #include "common/assert.h"
+ #include "common/fs/file.h"
+ #include "common/fs/fs.h"
+ #include "common/fs/path_util.h"
+ #include "common/logging.h"
++#include "core/file_sys/errors.h"
+ #include "core/file_sys/vfs/vfs.h"
+ #include "core/file_sys/vfs/vfs_real.h"
+ 
+@@ -117,11 +121,17 @@ VirtualFile RealVfsFilesystem::OpenFileFromEntry(std::string_view path_, std::op
+                                                  OpenMode perms) {
+     const auto path = FS::SanitizePath(path_, FS::DirectorySeparator::PlatformDefault);
+     std::scoped_lock lk{list_lock};
++    return OpenFileLocked(path, size, perms);
++}
+ 
++VirtualFile RealVfsFilesystem::OpenFileLocked(const std::string& path, std::optional<u64> size,
++                                              OpenMode perms) {
+     if (auto it = cache.find(path); it != cache.end()) {
+-        if (auto file = it->second.lock(); file) {
++        if (auto file = it->second.file.lock(); file) {
+             return file;
+         }
++        CloseReferenceLocked(*it->second.reference);
++        DetachReferenceLocked(it);
+     }
+ 
+     if (!size && !FS::IsFile(path)) {
+@@ -129,10 +139,11 @@ VirtualFile RealVfsFilesystem::OpenFileFromEntry(std::string_view path_, std::op
+     }
+ 
+     auto reference = std::make_unique<FileReference>();
+-    this->InsertReferenceIntoListLocked(*reference);
+-
+-    auto file = std::make_shared<RealVfsFile>(*this, std::move(reference), path, perms, size);
+-    cache[path] = file;
++    reference->path = path;
++    reference->size = size;
++    auto file = std::make_shared<RealVfsFile>(*this, std::move(reference), perms);
++    InsertReferenceIntoListLocked(*file->reference);
++    cache[path] = {file, file->reference.get()};
+ 
+     return file;
+ }
+@@ -143,10 +154,13 @@ VirtualFile RealVfsFilesystem::OpenFile(std::string_view path_, OpenMode perms)
+ 
+ VirtualFile RealVfsFilesystem::CreateFile(std::string_view path_, OpenMode perms) {
+     const auto path = FS::SanitizePath(path_, FS::DirectorySeparator::PlatformDefault);
+-    {
+-        std::scoped_lock lk{list_lock};
+-        cache.erase(path);
++    std::scoped_lock lk{list_lock};
++    const auto entry = cache.find(path);
++#ifdef _WIN32
++    if (entry != cache.end()) {
++        CloseReferenceLocked(*entry->second.reference);
+     }
++#endif
+ 
+     // Current usages of CreateFile expect to delete the contents of an existing file.
+     if (FS::IsFile(path)) {
+@@ -155,17 +169,15 @@ VirtualFile RealVfsFilesystem::CreateFile(std::string_view path_, OpenMode perms
+         if (!temp.IsOpen()) {
+             return nullptr;
+         }
+-
+-        temp.Close();
+-
+-        return OpenFile(path, perms);
+-    }
+-
+-    if (!FS::NewFile(path)) {
++    } else if (!FS::NewFile(path)) {
+         return nullptr;
+     }
+ 
+-    return OpenFile(path, perms);
++    if (entry != cache.end()) {
++        entry->second.reference->size.reset();
++        DetachReferenceLocked(entry);
++    }
++    return OpenFileLocked(path, {}, perms);
+ }
+ 
+ VirtualFile RealVfsFilesystem::CopyFile(std::string_view old_path_, std::string_view new_path_) {
+@@ -176,24 +188,75 @@ VirtualFile RealVfsFilesystem::CopyFile(std::string_view old_path_, std::string_
+ VirtualFile RealVfsFilesystem::MoveFile(std::string_view old_path_, std::string_view new_path_) {
+     const auto old_path = FS::SanitizePath(old_path_, FS::DirectorySeparator::PlatformDefault);
+     const auto new_path = FS::SanitizePath(new_path_, FS::DirectorySeparator::PlatformDefault);
+-    {
+-        std::scoped_lock lk{list_lock};
+-        cache.erase(old_path);
+-        cache.erase(new_path);
++    std::scoped_lock lk{list_lock};
++    if (!RenameFileLocked(old_path, new_path)) {
++        return nullptr;
++    }
++    return OpenFileLocked(new_path, {}, OpenMode::ReadWrite);
++}
++
++bool RealVfsFilesystem::RenameFileLocked(const std::string& old_path, const std::string& new_path) {
++    if (old_path == new_path) {
++        return false;
+     }
++    const auto source = cache.find(old_path);
++#ifdef _WIN32
++    if (source != cache.end()) {
++        CloseReferenceLocked(*source->second.reference);
++    }
++#endif
+     if (!FS::RenameFile(old_path, new_path)) {
+-        return nullptr;
++        return false;
++    }
++
++    if (auto destination = cache.find(new_path); destination != cache.end()) {
++        DetachReferenceLocked(destination);
+     }
+-    return OpenFile(new_path, OpenMode::ReadWrite);
++    if (source != cache.end()) {
++#ifndef _WIN32
++        CloseReferenceLocked(*source->second.reference);
++#endif
++        auto entry = cache.extract(source);
++        entry.key() = new_path;
++        entry.mapped().reference->path = new_path;
++        cache.insert(std::move(entry));
++    }
++    return true;
+ }
+ 
+ bool RealVfsFilesystem::DeleteFile(std::string_view path_) {
++    return DeleteFileWithResult(path_).IsSuccess();
++}
++
++Result RealVfsFilesystem::DeleteFileWithResult(std::string_view path_) {
+     const auto path = FS::SanitizePath(path_, FS::DirectorySeparator::PlatformDefault);
+-    {
+-        std::scoped_lock lk{list_lock};
+-        cache.erase(path);
++    std::scoped_lock lk{list_lock};
++    const auto entry = cache.find(path);
++#ifdef _WIN32
++    if (entry != cache.end()) {
++        CloseReferenceLocked(*entry->second.reference);
++    }
++#endif
++    std::error_code ec;
++    if (!FS::RemoveFile(std::filesystem::path{FS::ToU8String(path)}, ec)) {
++#ifdef _WIN32
++        if (ec == std::error_code{ERROR_SHARING_VIOLATION, std::system_category()} ||
++            ec == std::error_code{ERROR_LOCK_VIOLATION, std::system_category()}) {
++            return ResultTargetLocked;
++        }
++#endif
++        if (ec == std::errc::permission_denied || ec == std::errc::read_only_file_system) {
++            return ResultPermissionDenied;
++        }
++        if (ec == std::errc::invalid_argument || ec == std::errc::is_a_directory) {
++            return ResultInvalidPath;
++        }
++        return ResultUnknown;
++    }
++    if (entry != cache.end()) {
++        DetachReferenceLocked(entry);
+     }
+-    return FS::RemoveFile(path);
++    return ResultSuccess;
+ }
+ 
+ VirtualDir RealVfsFilesystem::OpenDirectory(std::string_view path_, OpenMode perms) {
+@@ -231,20 +294,16 @@ bool RealVfsFilesystem::DeleteDirectory(std::string_view path_) {
+     return FS::RemoveDirRecursively(path);
+ }
+ 
+-std::unique_lock<std::mutex> RealVfsFilesystem::RefreshReference(const std::string& path,
+-                                                                 OpenMode perms,
+-                                                                 FileReference& reference) {
+-    std::unique_lock lk{list_lock};
+-
++void RealVfsFilesystem::RefreshReferenceLocked(FileReference& reference, OpenMode perms) {
+     // Temporarily remove from list.
+     this->RemoveReferenceFromListLocked(reference);
+ 
+     // Restore file if needed.
+-    if (!reference.file) {
++    if (!reference.file && !reference.detached) {
+         this->EvictSingleReferenceLocked();
+ 
+-        reference.file =
+-            FS::FileOpen(path, ModeFlagsToFileAccessMode(perms), FS::FileType::BinaryFile);
++        reference.file = FS::FileOpen(reference.path, ModeFlagsToFileAccessMode(perms),
++                                      FS::FileType::BinaryFile);
+         if (reference.file) {
+             num_open_files++;
+         }
+@@ -252,49 +311,49 @@ std::unique_lock<std::mutex> RealVfsFilesystem::RefreshReference(const std::stri
+ 
+     // Reinsert into list.
+     this->InsertReferenceIntoListLocked(reference);
+-
+-    return lk;
+ }
+ 
+-void RealVfsFilesystem::DropReference(std::unique_ptr<FileReference>&& reference,
+-                                      const std::string& path) {
++void RealVfsFilesystem::DropReference(FileReference& reference) {
+     if (in_dtor)
+         return;
+ 
+     std::scoped_lock lk{list_lock};
+ 
+     // Remove from list.
+-    this->RemoveReferenceFromListLocked(*reference);
+-
+-    // Forget the path, unless it was opened again since this file's last reference went away.
+-    if (const auto it = cache.find(path); it != cache.end() && it->second.expired()) {
++    this->RemoveReferenceFromListLocked(reference);
++    if (const auto it = cache.find(reference.path);
++        it != cache.end() && it->second.reference == &reference) {
+         cache.erase(it);
+     }
+ 
+     // Close the file.
+-    if (reference->file) {
+-        reference->file.reset();
++    if (reference.file) {
++        reference.file.reset();
+         num_open_files--;
+     }
+ }
+ 
+-void RealVfsFilesystem::EvictSingleReferenceLocked() {
+-    if (num_open_files < MaxOpenFiles() || open_references.empty()) {
++void RealVfsFilesystem::DetachReferenceLocked(FileCache::iterator entry) {
++    entry->second.reference->detached = true;
++    cache.erase(entry);
++}
++
++void RealVfsFilesystem::CloseReferenceLocked(FileReference& reference) {
++    if (!reference.file) {
+         return;
+     }
++    RemoveReferenceFromListLocked(reference);
++    reference.file.reset();
++    num_open_files--;
++    InsertReferenceIntoListLocked(reference);
++}
+ 
+-    // Get and remove from list.
+-    auto& reference = open_references.back();
+-    this->RemoveReferenceFromListLocked(reference);
+-
+-    // Close the file.
+-    if (reference.file) {
+-        reference.file.reset();
+-        num_open_files--;
++void RealVfsFilesystem::EvictSingleReferenceLocked() {
++    if (num_open_files < MaxOpenFiles() || open_references.empty()) {
++        return;
+     }
+ 
+-    // Reinsert into closed list.
+-    this->InsertReferenceIntoListLocked(reference);
++    CloseReferenceLocked(open_references.back());
+ }
+ 
+ void RealVfsFilesystem::InsertReferenceIntoListLocked(FileReference& reference) {
+@@ -314,14 +373,16 @@ void RealVfsFilesystem::RemoveReferenceFromListLocked(FileReference& reference)
+ }
+ 
+ RealVfsFile::RealVfsFile(RealVfsFilesystem& base_, std::unique_ptr<FileReference> reference_,
+-                         const std::string& path_, OpenMode perms_, std::optional<u64> size_)
+-    : base(base_), reference(std::move(reference_)), path(path_), size(size_), perms(perms_) {}
++                         OpenMode perms_)
++    : base(base_), reference(std::move(reference_)), perms(perms_) {}
+ 
+ RealVfsFile::~RealVfsFile() {
+-    base.DropReference(std::move(reference), path);
++    base.DropReference(*reference);
+ }
+ 
+ std::string RealVfsFile::GetName() const {
++    std::scoped_lock lk{base.list_lock};
++    const auto& path = reference->path;
+ #ifdef __ANDROID__
+     if (path[0] != '/') {
+         return FS::Android::GetFilename(path);
+@@ -338,21 +399,28 @@ std::string RealVfsFile::GetName() const {
+ }
+ 
+ std::size_t RealVfsFile::GetSize() const {
+-    if (size) {
+-        return *size;
++    std::scoped_lock lk{base.list_lock};
++    if (reference->size && !reference->detached) {
++        return *reference->size;
+     }
+-    auto lk = base.RefreshReference(path, perms, *reference);
++    base.RefreshReferenceLocked(*reference, perms);
+     return reference->file ? reference->file->GetSize() : 0;
+ }
+ 
+ bool RealVfsFile::Resize(std::size_t new_size) {
+-    size.reset();
+-    auto lk = base.RefreshReference(path, perms, *reference);
++    std::scoped_lock lk{base.list_lock};
++    reference->size.reset();
++    base.RefreshReferenceLocked(*reference, perms);
+     return reference->file ? reference->file->SetSize(new_size) : false;
+ }
+ 
+ VirtualDir RealVfsFile::GetContainingDirectory() const {
+-    return base.OpenDirectory(FS::GetParentPath(path), perms);
++    std::string parent;
++    {
++        std::scoped_lock lk{base.list_lock};
++        parent = FS::GetParentPath(reference->path);
++    }
++    return base.OpenDirectory(parent, perms);
+ }
+ 
+ bool RealVfsFile::IsWritable() const {
+@@ -364,7 +432,8 @@ bool RealVfsFile::IsReadable() const {
+ }
+ 
+ std::size_t RealVfsFile::Read(u8* data, std::size_t length, std::size_t offset) const {
+-    auto lk = base.RefreshReference(path, perms, *reference);
++    std::scoped_lock lk{base.list_lock};
++    base.RefreshReferenceLocked(*reference, perms);
+     if (!reference->file || !reference->file->Seek(static_cast<s64>(offset))) {
+         return 0;
+     }
+@@ -372,8 +441,9 @@ std::size_t RealVfsFile::Read(u8* data, std::size_t length, std::size_t offset)
+ }
+ 
+ std::size_t RealVfsFile::Write(const u8* data, std::size_t length, std::size_t offset) {
+-    size.reset();
+-    auto lk = base.RefreshReference(path, perms, *reference);
++    std::scoped_lock lk{base.list_lock};
++    reference->size.reset();
++    base.RefreshReferenceLocked(*reference, perms);
+     if (!reference->file || !reference->file->Seek(static_cast<s64>(offset))) {
+         return 0;
+     }
+@@ -381,7 +451,14 @@ std::size_t RealVfsFile::Write(const u8* data, std::size_t length, std::size_t o
+ }
+ 
+ bool RealVfsFile::Rename(std::string_view name) {
+-    return base.MoveFile(path, FS::GetParentPath(path) + '/' + std::string(name)) != nullptr;
++    std::scoped_lock lk{base.list_lock};
++    if (reference->detached) {
++        return false;
++    }
++    const auto& path = reference->path;
++    const auto new_path = FS::SanitizePath(FS::GetParentPath(path) + '/' + std::string(name),
++                                           FS::DirectorySeparator::PlatformDefault);
++    return base.RenameFileLocked(path, new_path);
+ }
+ 
+ // TODO(DarkLordZach): MSVC would not let me combine the following two functions using 'if
+@@ -553,8 +630,12 @@ bool RealVfsDirectory::DeleteSubdirectory(std::string_view name) {
+ }
+ 
+ bool RealVfsDirectory::DeleteFile(std::string_view name) {
++    return DeleteFileWithResult(name).IsSuccess();
++}
++
++Result RealVfsDirectory::DeleteFileWithResult(std::string_view name) {
+     const std::string file_path = (path + '/').append(name);
+-    return base.DeleteFile(file_path);
++    return base.DeleteFileWithResult(file_path);
+ }
+ 
+ bool RealVfsDirectory::Rename(std::string_view name) {
+diff --git a/src/core/file_sys/vfs/vfs_real.h b/src/core/file_sys/vfs/vfs_real.h
+index 2df125b7e..c5e94cfe8 100644
+--- a/src/core/file_sys/vfs/vfs_real.h
++++ b/src/core/file_sys/vfs/vfs_real.h
+@@ -21,7 +21,10 @@ class IOFile;
+ namespace FileSys {
+ 
+ struct FileReference : public Common::IntrusiveListBaseNode<FileReference> {
++    std::string path;
++    std::optional<u64> size;
+     std::shared_ptr<Common::FS::IOFile> file{};
++    bool detached{};
+ };
+ 
+ class RealVfsFile;
+@@ -50,7 +53,12 @@ public:
+ 
+ private:
+     using ReferenceListType = Common::IntrusiveListBaseTraits<FileReference>::ListType;
+-    std::map<std::string, std::weak_ptr<VfsFile>, std::less<>> cache;
++    struct CacheEntry {
++        std::weak_ptr<VfsFile> file;
++        FileReference* reference;
++    };
++    using FileCache = std::map<std::string, CacheEntry, std::less<>>;
++    FileCache cache;
+     ReferenceListType open_references;
+     ReferenceListType closed_references;
+     std::mutex list_lock;
+@@ -60,9 +68,8 @@ private:
+ 
+ private:
+     friend class RealVfsFile;
+-    std::unique_lock<std::mutex> RefreshReference(const std::string& path, OpenMode perms,
+-                                                  FileReference& reference);
+-    void DropReference(std::unique_ptr<FileReference>&& reference, const std::string& path);
++    void RefreshReferenceLocked(FileReference& reference, OpenMode perms);
++    void DropReference(FileReference& reference);
+ 
+ private:
+     friend class RealVfsDirectory;
+@@ -70,6 +77,11 @@ private:
+                                   OpenMode perms = OpenMode::Read);
+ 
+ private:
++    VirtualFile OpenFileLocked(const std::string& path, std::optional<u64> size, OpenMode perms);
++    bool RenameFileLocked(const std::string& old_path, const std::string& new_path);
++    Result DeleteFileWithResult(std::string_view path);
++    void DetachReferenceLocked(FileCache::iterator entry);
++    void CloseReferenceLocked(FileReference& reference);
+     void EvictSingleReferenceLocked();
+     void InsertReferenceIntoListLocked(FileReference& reference);
+     void RemoveReferenceFromListLocked(FileReference& reference);
+@@ -81,9 +93,7 @@ class RealVfsFile : public VfsFile {
+     friend class RealVfsFilesystem;
+ 
+ public:
+-    RealVfsFile(RealVfsFilesystem& base, std::unique_ptr<FileReference> reference,
+-                const std::string& path, OpenMode perms = OpenMode::Read,
+-                std::optional<u64> size = {});
++    RealVfsFile(RealVfsFilesystem& base, std::unique_ptr<FileReference> reference, OpenMode perms);
+     ~RealVfsFile() override;
+ 
+     std::string GetName() const override;
+@@ -100,9 +110,6 @@ private:
+ 
+     RealVfsFilesystem& base;
+     std::unique_ptr<FileReference> reference;
+-    // Only the path: a loose RomFS keeps one of these per file (title 1: 206k).
+-    std::string path;
+-    std::optional<u64> size;
+     OpenMode perms;
+ };
+ 
+@@ -133,6 +140,7 @@ public:
+     VirtualFile CreateFile(std::string_view name) override;
+     bool DeleteSubdirectory(std::string_view name) override;
+     bool DeleteFile(std::string_view name) override;
++    Result DeleteFileWithResult(std::string_view name) override;
+     bool Rename(std::string_view name) override;
+     std::string GetFullPath() const override;
+     std::map<std::string, VfsEntryType, std::less<>> GetEntries() const override;
+diff --git a/src/core/hle/service/filesystem/filesystem.cpp b/src/core/hle/service/filesystem/filesystem.cpp
+index 882bcdbf7..932d5639d 100644
+--- a/src/core/hle/service/filesystem/filesystem.cpp
++++ b/src/core/hle/service/filesystem/filesystem.cpp
+@@ -103,12 +103,7 @@ Result VfsDirectoryServiceWrapper::DeleteFile(const std::string& path_) const {
+     if (filename.empty() || dir == nullptr || dir->GetFile(filename) == nullptr) {
+         return FileSys::ResultPathNotFound;
+     }
+-    if (!dir->DeleteFile(filename)) {
+-        // TODO(DarkLordZach): Find a better error code for this
+-        return ResultUnknown;
+-    }
+-
+-    return ResultSuccess;
++    return dir->DeleteFileWithResult(filename);
+ }
+ 
+ Result VfsDirectoryServiceWrapper::CreateDirectory(const std::string& path_) const {
+@@ -223,12 +218,7 @@ Result VfsDirectoryServiceWrapper::RenameFile(const std::string& src_path_,
+         return FileSys::ResultNotEnoughFreeSpace;
+     }
+ 
+-    if (!src->GetContainingDirectory()->DeleteFile(Common::FS::GetFilename(src_path))) {
+-        // TODO(DarkLordZach): Find a better error code for this
+-        return ResultUnknown;
+-    }
+-
+-    return ResultSuccess;
++    return src->GetContainingDirectory()->DeleteFileWithResult(Common::FS::GetFilename(src_path));
+ }
+ 
+ Result VfsDirectoryServiceWrapper::RenameDirectory(const std::string& src_path_,
+diff --git a/src/tests/CMakeLists.txt b/src/tests/CMakeLists.txt
+index 562101416..201ba1c7c 100644
+--- a/src/tests/CMakeLists.txt
++++ b/src/tests/CMakeLists.txt
+@@ -89,6 +89,7 @@ add_executable(tests
+     core/nx_archive.cpp
+     frontend_common/nx_archive.cpp
+     core/vfs_vector.cpp
++    core/vfs_real.cpp
+     core/kip_ini.cpp
+     core/add_on_application_id.cpp
+     core/ncz_cache.cpp
+diff --git a/src/tests/core/vfs_real.cpp b/src/tests/core/vfs_real.cpp
+new file mode 100644
+index 000000000..118b88e45
+--- /dev/null
++++ b/src/tests/core/vfs_real.cpp
+@@ -0,0 +1,93 @@
++// SPDX-FileCopyrightText: Copyright 2026 Lichii Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#include <catch2/catch_test_macros.hpp>
++#include "common/fs/file.h"
++#include "common/fs/path_util.h"
++#include "core/file_sys/errors.h"
++#include "core/file_sys/vfs/vfs_real.h"
++#include "tests/common/temp_dir.h"
++
++TEST_CASE("Real VFS can replace a file while its old reference is live", "[core][vfs]") {
++    const Tests::TempDir temp{"lichii-vfs"};
++    const auto path = Common::FS::PathToUTF8String(temp / "trial.ghost");
++    FileSys::RealVfsFilesystem fs;
++    const auto ghost = fs.CreateFile(path);
++    REQUIRE(ghost);
++    REQUIRE(ghost->WriteByte(0x42));
++    REQUIRE(ghost->ReadByte(0) == 0x42);
++
++    REQUIRE(fs.DeleteFile(path));
++    REQUIRE_FALSE(fs.OpenFile(path));
++    const auto replacement = fs.CreateFile(path);
++    REQUIRE(replacement);
++    REQUIRE(replacement->WriteByte(0x24));
++    CHECK(replacement->ReadByte(0) == 0x24);
++#ifdef _WIN32
++    CHECK_FALSE(ghost->ReadByte(0));
++    CHECK_FALSE(ghost->WriteByte(0x55));
++#else
++    CHECK(ghost->ReadByte(0) == 0x42);
++    REQUIRE(ghost->WriteByte(0x55));
++#endif
++    CHECK(replacement->ReadByte(0) == 0x24);
++}
++
++TEST_CASE("Real VFS can rename a file while its reference is live", "[core][vfs]") {
++    const Tests::TempDir temp{"lichii-vfs"};
++    const auto old_path = Common::FS::PathToUTF8String(temp / "old.ghost");
++    const auto new_path = Common::FS::PathToUTF8String(temp / "new.ghost");
++    FileSys::RealVfsFilesystem fs;
++    const auto ghost = fs.CreateFile(old_path);
++    REQUIRE(ghost);
++    REQUIRE(ghost->WriteByte(0x42));
++
++    {
++        const auto other = fs.CreateFile(new_path);
++        REQUIRE(other);
++        REQUIRE(other->WriteByte(0x24));
++        CHECK_FALSE(ghost->Rename("new.ghost"));
++        CHECK(ghost->ReadByte(0) == 0x42);
++        CHECK(other->ReadByte(0) == 0x24);
++        REQUIRE(fs.DeleteFile(new_path));
++    }
++    REQUIRE(ghost->Rename("new.ghost"));
++    REQUIRE_FALSE(fs.OpenFile(old_path));
++    const auto renamed = fs.OpenFile(new_path);
++    REQUIRE(renamed);
++    CHECK(renamed == ghost);
++    CHECK(renamed->GetSize() == 1);
++    CHECK(renamed->ReadAllBytes() == std::vector<u8>{0x42});
++    const auto replacement = fs.CreateFile(old_path);
++    REQUIRE(replacement);
++    REQUIRE(replacement->Resize(2));
++    CHECK(renamed->GetSize() == 1);
++    CHECK(renamed->ReadByte(0) == 0x42);
++}
++
++#ifdef _WIN32
++TEST_CASE("Real VFS reports a genuinely locked delete", "[core][vfs]") {
++    const Tests::TempDir temp{"lichii-vfs"};
++    const auto path = temp / "trial.ghost";
++    FileSys::RealVfsFilesystem fs;
++    const auto dir = fs.OpenDirectory(Common::FS::PathToUTF8String(temp.Path()));
++    {
++        const auto seed = fs.CreateFile(Common::FS::PathToUTF8String(path));
++        REQUIRE(seed);
++        REQUIRE(seed->WriteByte('a'));
++    }
++    const auto ghost = dir->GetFile("trial.ghost");
++    REQUIRE(ghost);
++    REQUIRE(ghost->ReadByte(0) == 'a');
++    Common::FS::IOFile external{path, Common::FS::FileAccessMode::Read};
++    REQUIRE(external.IsOpen());
++
++    CHECK(dir->DeleteFileWithResult("trial.ghost") == FileSys::ResultTargetLocked);
++    CHECK(std::filesystem::exists(path));
++    CHECK(dir->GetFile("trial.ghost") == ghost);
++    CHECK(ghost->ReadByte(0) == 'a');
++    external.Close();
++    CHECK(dir->DeleteFileWithResult("trial.ghost") == ResultSuccess);
++    CHECK_FALSE(std::filesystem::exists(path));
++}
++#endif
+-- 
+2.43.0
+

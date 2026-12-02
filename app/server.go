@@ -2186,7 +2186,7 @@ func (s *Server) routes() {
 			return
 		}
 		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-		res, err := a.GameBanana.Search(g.Title, r.URL.Query().Get("q"), page)
+		res, err := a.GameBanana.Search(g.Title, g.TitleID, r.URL.Query().Get("q"), page)
 		if err != nil {
 			writeErr(w, 502, err)
 			return

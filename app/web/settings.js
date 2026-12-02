@@ -213,7 +213,7 @@ Object.assign(Panels, {
     p.append(h('h2', {}, 'Shader management'), h('p', { class: 'note' }, 'Shaders are the small programs a game’s graphics are drawn with. NEXUS prepares them so games do not stutter the first time an effect appears.'));
     p.append(h('h3', {}, 'Before playing'));
     p.append(changedMark(rowToggle('Prepare shaders before playing', es.prepareShaders !== false, v => saveSettings({ emulator: { prepareShaders: v } }),
-      'Before a game starts, NEXUS finds the shader programs in the game’s own files and compiles them, so they do not stutter the first time they appear. The first start of a game takes longer (once per game, and again after a graphics driver update); later starts are quick. Graphics effects the game has never shown on any of your devices are still compiled the first time they appear, and then kept.'), 'emulator.prepareShaders'));
+      'On: before a game starts, NEXUS loads the shaders already in the cache and compiles the missing ones it finds in the game’s files, with their progress on the loading screen; the game starts when that is done. Off: the game starts as soon as it is ready, and missing shaders are compiled in the background while you play, so the first time an effect appears it can stutter. Either way, compiled shaders are kept and reused on the next start. On the loading screen, Start now switches to the second behaviour for one launch.'), 'emulator.prepareShaders'));
     const sc = h('div'); p.append(sc); await sharedCachePanel(sc);
     p.append(h('h3', {}, 'For one game'));
     p.append(h('p', { class: 'note' }, 'A game’s own shader cache and its preparation progress are in the game’s Options › Shader cache, on Home or in the Library.'));

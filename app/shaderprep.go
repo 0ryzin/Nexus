@@ -30,6 +30,7 @@ type shaderPrep struct {
 	mu       sync.Mutex
 	key      string // game being prepared, "" when none
 	cancel   bool
+	startNow bool                  // the loading screen's "Start now" during the preparation (0.9.9)
 	lastByID map[string]PrepStatus // last result per title id, for the interface
 }
 
@@ -171,11 +172,33 @@ func (e *Emulator) LastPrep(titleID string) (PrepStatus, bool) {
 	return p, ok
 }
 
-// SkipPrecache: the loading screen's "Start now" while the boot precache runs.
+// SkipPrecache: the loading screen's "Start now". While NEXUS prepares the game's shaders
+// (0.9.9) the preparation stops and the game starts at once; while the engine's boot precache
+// runs, the rest of it is skipped. Either way the shaders not built yet are compiled in the
+// background as the game needs them (they can stutter once) and kept for the next start.
 func (e *Emulator) SkipPrecache() {
-	if sp, _, ok := e.preparer(); ok {
-		sp.SkipPrecache()
+	sp, _, ok := e.preparer()
+	if !ok {
+		return
 	}
+	if st := e.State(); st.Running && st.Stage == "prepare" {
+		e.prep.mu.Lock()
+		if e.prep.key != "" {
+			e.prep.startNow, e.prep.cancel = true, true
+		}
+		e.prep.mu.Unlock()
+		e.app.Log.Printf("shaders: Start now during the preparation: the game starts, the rest is compiled while playing")
+	}
+	sp.SkipPrecache() // also the boot precache that follows
+}
+
+// takeStartNow: whether "Start now" ended the preparation (cleared when read).
+func (e *Emulator) takeStartNow() bool {
+	e.prep.mu.Lock()
+	defer e.prep.mu.Unlock()
+	v := e.prep.startNow
+	e.prep.startNow = false
+	return v
 }
 
 // prepareThenStart is Launch with shader preparation first: the loading screen shows the
@@ -189,6 +212,10 @@ func (e *Emulator) prepareThenStart(host EngineHost, sp ShaderPreparer, g *Game,
 		st.Stage, st.Prep, st.LoadDone, st.LoadTotal = "prepare", &p, p.Done, p.Total
 		e.setState(st)
 	})
+	startNow := e.takeStartNow()
+	if startNow && e.State().Running {
+		final.State = "skipped"
+	}
 	if final.State == "stopped" || !e.State().Running {
 		e.app.Log.Printf("engine: launch of %s cancelled while preparing shaders", g.Title)
 		e.setState(RunState{Volume: e.Volume()})

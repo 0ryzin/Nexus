@@ -13,11 +13,42 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 )
+
+// dedupePads removes second copies of one physical controller (NEXUS 0.9.9). On Windows every
+// Xbox controller is an XInput device ("XInput#n"); an older engine also listed it through
+// Windows.Gaming.Input or raw input as a Microsoft device with its own GUID ("Xbox Series X
+// Controller" next to "Xbox 360 Controller"). Such a copy is dropped for each XInput device. Two
+// real controllers of the same model stay two: each has its own XInput slot. Other platforms
+// list each device once and are left as they are.
+func dedupePads(pads []PadInfo, goos string) []PadInfo {
+	if goos != "windows" {
+		return pads
+	}
+	xinput := 0
+	for _, p := range pads {
+		if strings.HasPrefix(strings.ToLower(p.Path), "xinput") {
+			xinput++
+		}
+	}
+	if xinput == 0 {
+		return pads
+	}
+	out := make([]PadInfo, 0, len(pads))
+	for _, p := range pads {
+		if xinput > 0 && p.Vendor == 0x045e && !strings.HasPrefix(strings.ToLower(p.Path), "xinput") {
+			xinput--
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
 
 type KnownPad struct {
 	Key       string      `json:"key"`
@@ -152,6 +183,7 @@ func (c *ControllerStore) Detect() ([]PadInfo, error) {
 	if err == nil {
 		pads, err = host.Controllers()
 	}
+	pads = dedupePads(pads, runtime.GOOS)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err != nil {

@@ -1,0 +1,368 @@
+From 308d177373f7fc390ac86c8e44bb901fd6849133 Mon Sep 17 00:00:00 2001
+From: Zortos <zortosdev@proton.me>
+Date: Tue, 1 Dec 2026 17:17:36 +0100
+Subject: [PATCH 64/65] fs: report buffered save write failures at commit
+ (#2726)
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+(cherry picked from commit af447134eb23c97664b7a53553515b5c926fc5ed)
+---
+ src/common/fs/file.cpp                        |  4 ++
+ src/common/fs/file.h                          |  1 +
+ src/core/file_sys/fsa/fs_i_filesystem.h       |  8 ++-
+ src/core/file_sys/vfs/vfs.h                   |  5 ++
+ src/core/file_sys/vfs/vfs_real.cpp            | 35 +++++++++--
+ src/core/file_sys/vfs/vfs_real.h              |  9 +++
+ .../filesystem/fsp/fs_i_filesystem.cpp        | 12 ++--
+ .../service/filesystem/fsp/fs_i_filesystem.h  |  3 +-
+ .../hle/service/filesystem/fsp/fsp_srv.cpp    |  8 +--
+ src/tests/core/vfs_real.cpp                   | 63 +++++++++++++++++++
+ 10 files changed, 131 insertions(+), 17 deletions(-)
+
+diff --git a/src/common/fs/file.cpp b/src/common/fs/file.cpp
+index 509c13790..5b74a63b4 100644
+--- a/src/common/fs/file.cpp
++++ b/src/common/fs/file.cpp
+@@ -310,6 +310,10 @@ bool IOFile::IsOpen() const {
+     return file != nullptr;
+ }
+ 
++bool IOFile::HasError() const {
++    return IsOpen() && std::ferror(file) != 0;
++}
++
+ std::string IOFile::ReadString(size_t length) const {
+     std::vector<char> string_buffer(length);
+ 
+diff --git a/src/common/fs/file.h b/src/common/fs/file.h
+index 204a4c3e3..930803610 100644
+--- a/src/common/fs/file.h
++++ b/src/common/fs/file.h
+@@ -210,6 +210,7 @@ public:
+      * @returns True if the file is open, false otherwise.
+      */
+     [[nodiscard]] bool IsOpen() const;
++    [[nodiscard]] bool HasError() const;
+ 
+     /**
+      * Helper function which deduces the value type of a contiguous STL container used in ReadSpan.
+diff --git a/src/core/file_sys/fsa/fs_i_filesystem.h b/src/core/file_sys/fsa/fs_i_filesystem.h
+index 8172190f4..d353e0d1f 100644
+--- a/src/core/file_sys/fsa/fs_i_filesystem.h
++++ b/src/core/file_sys/fsa/fs_i_filesystem.h
+@@ -24,7 +24,9 @@ enum class QueryId : u32 {
+ 
+ class IFileSystem {
+ public:
+-    explicit IFileSystem(VirtualDir backend_) : backend{std::move(backend_)} {}
++    explicit IFileSystem(VirtualDir backend_, bool is_save_data = false)
++        : writeback_failed{is_save_data ? backend_->WatchWritebackErrors() : nullptr},
++          backend{std::move(backend_)} {}
+     virtual ~IFileSystem() {}
+ 
+     Result CreateFile(const Path& path, s64 size, CreateOption option) {
+@@ -163,7 +165,8 @@ private:
+     }
+ 
+     Result DoCommit() {
+-        R_THROW(ResultNotImplemented);
++        R_UNLESS(!writeback_failed || !writeback_failed->load(), ResultUnknown);
++        R_SUCCEED();
+     }
+ 
+     Result DoGetFreeSpaceSize(s64* out, const Path& path) {
+@@ -200,6 +203,7 @@ private:
+         R_THROW(ResultNotImplemented);
+     }
+ 
++    const std::shared_ptr<const std::atomic_bool> writeback_failed;
+     Service::FileSystem::VfsDirectoryServiceWrapper backend;
+ };
+ 
+diff --git a/src/core/file_sys/vfs/vfs.h b/src/core/file_sys/vfs/vfs.h
+index 6343c6dcf..ef8c5165d 100644
+--- a/src/core/file_sys/vfs/vfs.h
++++ b/src/core/file_sys/vfs/vfs.h
+@@ -6,6 +6,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <functional>
+ #include <map>
+ #include <memory>
+@@ -201,6 +202,10 @@ public:
+     VfsDirectory() = default;
+     virtual ~VfsDirectory();
+ 
++    virtual std::shared_ptr<const std::atomic_bool> WatchWritebackErrors() {
++        return {};
++    }
++
+     // Retrieves the file located at path as if the current directory was root. Returns nullptr if
+     // not found.
+     virtual VirtualFile GetFileRelative(std::string_view path) const;
+diff --git a/src/core/file_sys/vfs/vfs_real.cpp b/src/core/file_sys/vfs/vfs_real.cpp
+index 36b1e76a0..131be0558 100644
+--- a/src/core/file_sys/vfs/vfs_real.cpp
++++ b/src/core/file_sys/vfs/vfs_real.cpp
+@@ -328,8 +328,7 @@ void RealVfsFilesystem::DropReference(FileReference& reference) {
+ 
+     // Close the file.
+     if (reference.file) {
+-        reference.file.reset();
+-        num_open_files--;
++        CloseFileLocked(reference);
+     }
+ }
+ 
+@@ -343,9 +342,26 @@ void RealVfsFilesystem::CloseReferenceLocked(FileReference& reference) {
+         return;
+     }
+     RemoveReferenceFromListLocked(reference);
++    CloseFileLocked(reference);
++    InsertReferenceIntoListLocked(reference);
++}
++
++void RealVfsFilesystem::CloseFileLocked(FileReference& reference) {
++    if (reference.wrote && !writeback_observers.empty()) {
++        const bool had_error = reference.file->HasError();
++        if (!reference.file->Close() || had_error) {
++            for (const auto& observer : writeback_observers) {
++                if (IsWithinRoot(observer.path, reference.path)) {
++                    if (const auto failed = observer.failed.lock()) {
++                        failed->store(true);
++                    }
++                }
++            }
++        }
++    }
+     reference.file.reset();
++    reference.wrote = false;
+     num_open_files--;
+-    InsertReferenceIntoListLocked(reference);
+ }
+ 
+ void RealVfsFilesystem::EvictSingleReferenceLocked() {
+@@ -447,7 +463,9 @@ std::size_t RealVfsFile::Write(const u8* data, std::size_t length, std::size_t o
+     if (!reference->file || !reference->file->Seek(static_cast<s64>(offset))) {
+         return 0;
+     }
+-    return reference->file->WriteSpan(std::span{data, length});
++    const auto written = reference->file->WriteSpan(std::span{data, length});
++    reference->wrote |= written != 0;
++    return written;
+ }
+ 
+ bool RealVfsFile::Rename(std::string_view name) {
+@@ -519,6 +537,15 @@ RealVfsDirectory::RealVfsDirectory(RealVfsFilesystem& base_, const std::string&
+ 
+ RealVfsDirectory::~RealVfsDirectory() = default;
+ 
++std::shared_ptr<const std::atomic_bool> RealVfsDirectory::WatchWritebackErrors() {
++    auto failed = std::make_shared<std::atomic_bool>(false);
++    std::scoped_lock lk{base.list_lock};
++    std::erase_if(base.writeback_observers,
++                  [](const auto& observer) { return observer.failed.expired(); });
++    base.writeback_observers.push_back({path, failed});
++    return failed;
++}
++
+ VirtualFile RealVfsDirectory::GetFileRelative(std::string_view relative_path) const {
+     const auto full_path = FS::SanitizePath(path + '/' + std::string(relative_path));
+     if (!FS::Exists(full_path) || FS::IsDir(full_path)
+diff --git a/src/core/file_sys/vfs/vfs_real.h b/src/core/file_sys/vfs/vfs_real.h
+index c5e94cfe8..58ee63014 100644
+--- a/src/core/file_sys/vfs/vfs_real.h
++++ b/src/core/file_sys/vfs/vfs_real.h
+@@ -25,6 +25,7 @@ struct FileReference : public Common::IntrusiveListBaseNode<FileReference> {
+     std::optional<u64> size;
+     std::shared_ptr<Common::FS::IOFile> file{};
+     bool detached{};
++    bool wrote{};
+ };
+ 
+ class RealVfsFile;
+@@ -59,6 +60,11 @@ private:
+     };
+     using FileCache = std::map<std::string, CacheEntry, std::less<>>;
+     FileCache cache;
++    struct WritebackObserver {
++        std::string path;
++        std::weak_ptr<std::atomic_bool> failed;
++    };
++    std::vector<WritebackObserver> writeback_observers;
+     ReferenceListType open_references;
+     ReferenceListType closed_references;
+     std::mutex list_lock;
+@@ -82,6 +88,7 @@ private:
+     Result DeleteFileWithResult(std::string_view path);
+     void DetachReferenceLocked(FileCache::iterator entry);
+     void CloseReferenceLocked(FileReference& reference);
++    void CloseFileLocked(FileReference& reference);
+     void EvictSingleReferenceLocked();
+     void InsertReferenceIntoListLocked(FileReference& reference);
+     void RemoveReferenceFromListLocked(FileReference& reference);
+@@ -122,6 +129,8 @@ public:
+                      OpenMode perms = OpenMode::Read);
+     ~RealVfsDirectory() override;
+ 
++    std::shared_ptr<const std::atomic_bool> WatchWritebackErrors() override;
++
+     VirtualFile GetFileRelative(std::string_view relative_path) const override;
+     VirtualDir GetDirectoryRelative(std::string_view relative_path) const override;
+     VirtualFile GetFile(std::string_view name) const override;
+diff --git a/src/core/hle/service/filesystem/fsp/fs_i_filesystem.cpp b/src/core/hle/service/filesystem/fsp/fs_i_filesystem.cpp
+index edd381f57..e32946739 100644
+--- a/src/core/hle/service/filesystem/fsp/fs_i_filesystem.cpp
++++ b/src/core/hle/service/filesystem/fsp/fs_i_filesystem.cpp
+@@ -13,9 +13,10 @@
+ 
+ namespace Service::FileSystem {
+ 
+-IFileSystem::IFileSystem(Core::System& system_, FileSys::VirtualDir dir_, SizeGetter size_getter_)
+-    : ServiceFramework{system_, "IFileSystem"}, backend{std::make_unique<FileSys::Fsa::IFileSystem>(
+-                                                    dir_)},
++IFileSystem::IFileSystem(Core::System& system_, FileSys::VirtualDir dir_, SizeGetter size_getter_,
++                         bool is_save_data)
++    : ServiceFramework{system_, "IFileSystem"},
++      backend{std::make_unique<FileSys::Fsa::IFileSystem>(dir_, is_save_data)},
+       size_getter{std::move(size_getter_)} {
+     static const FunctionInfo functions[] = {
+         {0, D<&IFileSystem::CreateFile>, "CreateFile"},
+@@ -135,9 +136,8 @@ Result IFileSystem::GetEntryType(
+ }
+ 
+ Result IFileSystem::Commit() {
+-    LOG_WARNING(Service_FS, "(STUBBED) called");
+-
+-    R_SUCCEED();
++    LOG_DEBUG(Service_FS, "called");
++    R_RETURN(backend->Commit());
+ }
+ 
+ Result IFileSystem::GetFreeSpaceSize(
+diff --git a/src/core/hle/service/filesystem/fsp/fs_i_filesystem.h b/src/core/hle/service/filesystem/fsp/fs_i_filesystem.h
+index ed03c3ef8..63a43ace2 100644
+--- a/src/core/hle/service/filesystem/fsp/fs_i_filesystem.h
++++ b/src/core/hle/service/filesystem/fsp/fs_i_filesystem.h
+@@ -26,7 +26,8 @@ class IDirectory;
+ 
+ class IFileSystem final : public ServiceFramework<IFileSystem> {
+ public:
+-    explicit IFileSystem(Core::System& system_, FileSys::VirtualDir dir_, SizeGetter size_getter_);
++    explicit IFileSystem(Core::System& system_, FileSys::VirtualDir dir_, SizeGetter size_getter_,
++                         bool is_save_data = false);
+ 
+     Result CreateFile(const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path, s32 option,
+                       s64 size);
+diff --git a/src/core/hle/service/filesystem/fsp/fsp_srv.cpp b/src/core/hle/service/filesystem/fsp/fsp_srv.cpp
+index 58303a0bd..351860a32 100644
+--- a/src/core/hle/service/filesystem/fsp/fsp_srv.cpp
++++ b/src/core/hle/service/filesystem/fsp/fsp_srv.cpp
+@@ -301,8 +301,8 @@ Result FSP_SRV::OpenSaveDataFileSystem(OutInterface<IFileSystem> out_interface,
+         break;
+     }
+ 
+-    *out_interface =
+-        std::make_shared<IFileSystem>(system, std::move(dir), SizeGetter::FromStorageId(fsc, id));
++    *out_interface = std::make_shared<IFileSystem>(system, std::move(dir),
++                                                   SizeGetter::FromStorageId(fsc, id), true);
+ 
+     R_SUCCEED();
+ }
+@@ -347,8 +347,8 @@ Result FSP_SRV::OpenSaveDataFileSystemBySystemSaveDataId(OutInterface<IFileSyste
+         break;
+     }
+ 
+-    *out_interface =
+-        std::make_shared<IFileSystem>(system, std::move(dir), SizeGetter::FromStorageId(fsc, id));
++    *out_interface = std::make_shared<IFileSystem>(system, std::move(dir),
++                                                   SizeGetter::FromStorageId(fsc, id), true);
+ 
+     R_SUCCEED();
+ }
+diff --git a/src/tests/core/vfs_real.cpp b/src/tests/core/vfs_real.cpp
+index 118b88e45..f9a319ee5 100644
+--- a/src/tests/core/vfs_real.cpp
++++ b/src/tests/core/vfs_real.cpp
+@@ -1,13 +1,76 @@
+ // SPDX-FileCopyrightText: Copyright 2026 Lichii Emulator Project
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
++#include <array>
++
+ #include <catch2/catch_test_macros.hpp>
+ #include "common/fs/file.h"
+ #include "common/fs/path_util.h"
++#include "common/scope_exit.h"
+ #include "core/file_sys/errors.h"
++#include "core/file_sys/fsa/fs_i_filesystem.h"
+ #include "core/file_sys/vfs/vfs_real.h"
+ #include "tests/common/temp_dir.h"
+ 
++TEST_CASE("Closing and committing a save keeps its bytes unchanged", "[core][vfs]") {
++    const Tests::TempDir temp{"lichii-save-close"};
++    FileSys::RealVfsFilesystem real;
++    const auto root = real.OpenDirectory(Common::FS::PathToUTF8String(temp.Path()),
++                                         FileSys::OpenMode::ReadWrite);
++    FileSys::Fsa::IFileSystem save{root, true};
++    const std::array<u8, 5> data{0x42, 0, 0x0a, 0x0d, 0xff};
++    {
++        const auto file = root->CreateFile("game_data.sav");
++        REQUIRE(file);
++        REQUIRE(file->Write(data.data(), data.size(), 0) == data.size());
++    }
++    CHECK(save.Commit() == ResultSuccess);
++    const Common::FS::IOFile file{temp / "game_data.sav", Common::FS::FileAccessMode::Read};
++    REQUIRE(file.IsOpen());
++    CHECK(file.GetSize() == data.size());
++    std::array<u8, data.size()> stored{};
++    REQUIRE(file.ReadSpan(std::span<u8>{stored}) == data.size());
++    CHECK(stored == data);
++}
++
++#ifdef __linux__
++#include <csignal>
++#include <sys/resource.h>
++
++TEST_CASE("Save commit reports a buffered write that failed on close", "[core][vfs]") {
++    const Tests::TempDir temp{"lichii-save-close"};
++    FileSys::RealVfsFilesystem real;
++    const auto root = real.OpenDirectory(Common::FS::PathToUTF8String(temp.Path()),
++                                         FileSys::OpenMode::ReadWrite);
++    FileSys::Fsa::IFileSystem save{root, true};
++    const auto nested = root->CreateSubdirectory("second_save");
++    REQUIRE(nested);
++    FileSys::Fsa::IFileSystem other_save{nested, true};
++    auto file = root->CreateFile("game_data.sav");
++    REQUIRE(file);
++
++    struct rlimit previous_limit {};
++    REQUIRE(getrlimit(RLIMIT_FSIZE, &previous_limit) == 0);
++    const auto previous_handler = std::signal(SIGXFSZ, SIG_IGN);
++    REQUIRE(previous_handler != SIG_ERR);
++    SCOPE_EXIT { std::signal(SIGXFSZ, previous_handler); };
++    const struct rlimit blocked_limit {0, previous_limit.rlim_max};
++    REQUIRE(setrlimit(RLIMIT_FSIZE, &blocked_limit) == 0);
++    SCOPE_EXIT { setrlimit(RLIMIT_FSIZE, &previous_limit); };
++
++    REQUIRE(file->WriteByte(0x42));
++    SECTION("the pending bytes are flushed by close") {}
++    SECTION("a size query already tried to flush the pending bytes") {
++        CHECK(file->GetSize() == 0);
++    }
++    file.reset();
++    CHECK(std::filesystem::file_size(temp / "game_data.sav") == 0);
++    CHECK(save.Commit() == ResultUnknown);
++    CHECK(save.Commit() == ResultUnknown);
++    CHECK(other_save.Commit() == ResultSuccess);
++}
++#endif
++
+ TEST_CASE("Real VFS can replace a file while its old reference is live", "[core][vfs]") {
+     const Tests::TempDir temp{"lichii-vfs"};
+     const auto path = Common::FS::PathToUTF8String(temp / "trial.ghost");
+-- 
+2.43.0
+

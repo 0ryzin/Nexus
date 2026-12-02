@@ -19,7 +19,7 @@ const (
 )
 
 // AppVersion is overridden at build time with -ldflags "-X main.AppVersion=..."
-var AppVersion = "0.9.8-dev"
+var AppVersion = "0.9.9-dev"
 
 // AppCommit: the NEXUS source commit of this build (set by CI with -ldflags -X main.AppCommit)
 var AppCommit = "" // release builds set it from VERSION (-ldflags -X main.AppVersion)
@@ -144,8 +144,8 @@ func (p *Paths) Ensure() error {
 
 // App wires every subsystem together.
 type App struct {
-	launchReqMu sync.Mutex
-	launchReq   string // a game asked for with --game, not started yet (steam_game.go)
+	launchReqMu      sync.Mutex
+	launchReq        string // a game asked for with --game, not started yet (steam_game.go)
 	saveMigrationErr string // shown in Save Data when the 0.3.0 save conversion could not run
 	updateFailed     string // an update was rolled back (shown once in Settings › Updates)
 	crashMu          sync.Mutex

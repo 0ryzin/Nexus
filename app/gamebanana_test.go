@@ -75,7 +75,7 @@ func TestGameBananaInstall(t *testing.T) {
 	g, _ := a.Library.Get("t-0100aaaa00010000")
 	a.GameBanana.client.Transport = srv.Client().Transport
 
-	res, err := a.GameBanana.Search(g.Title, "", 1)
+	res, err := a.GameBanana.Search(g.Title, g.TitleID, "", 1)
 	if err != nil || res.GameID != 7 || len(res.Mods) != 1 || res.Mods[0].Name != "Better Text" {
 		t.Fatalf("search %+v %v", res, err)
 	}
@@ -112,5 +112,15 @@ func TestGameBananaInstall(t *testing.T) {
 	}
 	if _, err := a.GameBanana.Install(g.Key, 100, 1); err == nil || !strings.Contains(err.Error(), "already installed") {
 		t.Fatalf("installed twice: %v", err)
+	}
+}
+
+// NEXUS 0.9.9: the Ocarina of Time remake shares its name with the 1998 original; its mods are
+// on GameBanana's "(Switch 2)" page, found by its title ID, never the original's.
+func TestGameBananaRemakeIdentity(t *testing.T) {
+	a, _ := newTestApp(t, "")
+	g, err := a.GameBanana.GameFor("The Legend of Zelda: Ocarina of Time", "0400486024DEC000")
+	if err != nil || g.ID != 26242 {
+		t.Fatalf("remake: %+v %v", g, err)
 	}
 }

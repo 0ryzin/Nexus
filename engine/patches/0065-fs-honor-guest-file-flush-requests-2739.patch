@@ -1,0 +1,305 @@
+From 7fc048fc679e7c981a0e80f5a027d6d3ee84d371 Mon Sep 17 00:00:00 2001
+From: Zortos <zortosdev@proton.me>
+Date: Tue, 1 Dec 2026 17:41:17 +0100
+Subject: [PATCH 65/65] fs: honor guest file flush requests (#2739)
+
+* fs: honor guest file flush requests
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+
+* fs: report prior stream errors on guest flush retries
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+
+* fs: report failed evicted writes on the next guest flush
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+
+---------
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+(cherry picked from commit 15fe6627796cd83dcf51fba0e4ed4d2ffb58cc58)
+---
+ src/core/file_sys/fsa/fs_i_file.h    |  5 +-
+ src/core/file_sys/vfs/vfs.h          |  3 +
+ src/core/file_sys/vfs/vfs_offset.cpp |  4 ++
+ src/core/file_sys/vfs/vfs_offset.h   |  1 +
+ src/core/file_sys/vfs/vfs_real.cpp   | 21 +++++-
+ src/core/file_sys/vfs/vfs_real.h     |  4 ++
+ src/tests/CMakeLists.txt             |  1 +
+ src/tests/core/vfs_file_flush.cpp    | 96 ++++++++++++++++++++++++++++
+ 8 files changed, 131 insertions(+), 4 deletions(-)
+ create mode 100644 src/tests/core/vfs_file_flush.cpp
+
+diff --git a/src/core/file_sys/fsa/fs_i_file.h b/src/core/file_sys/fsa/fs_i_file.h
+index c60c631a6..508849485 100644
+--- a/src/core/file_sys/fsa/fs_i_file.h
++++ b/src/core/file_sys/fsa/fs_i_file.h
+@@ -141,7 +141,7 @@ private:
+     }
+ 
+     Result DoFlush() {
+-        // Exists for SDK compatibiltity -- No need to flush file.
++        R_UNLESS(backend->Flush(), ResultUnknown);
+         R_SUCCEED();
+     }
+ 
+@@ -159,6 +159,9 @@ private:
+                      ResultNotEnoughFreeSpace);
+             R_THROW(ResultUnknown);
+         }
++        if (option.HasFlushFlag()) {
++            R_RETURN(this->DoFlush());
++        }
+         R_SUCCEED();
+     }
+ 
+diff --git a/src/core/file_sys/vfs/vfs.h b/src/core/file_sys/vfs/vfs.h
+index ef8c5165d..3386dbc1d 100644
+--- a/src/core/file_sys/vfs/vfs.h
++++ b/src/core/file_sys/vfs/vfs.h
+@@ -121,6 +121,9 @@ public:
+     // The primary method of writing to the file. Writes length bytes from data starting at offset
+     // into file. Returns number of bytes successfully written.
+     virtual std::size_t Write(const u8* data, std::size_t length, std::size_t offset = 0) = 0;
++    virtual bool Flush() {
++        return true;
++    }
+ 
+     // Reads exactly one byte at the offset provided, returning std::nullopt on error.
+     virtual std::optional<u8> ReadByte(std::size_t offset = 0) const;
+diff --git a/src/core/file_sys/vfs/vfs_offset.cpp b/src/core/file_sys/vfs/vfs_offset.cpp
+index 6b51ed3eb..aa6275efc 100644
+--- a/src/core/file_sys/vfs/vfs_offset.cpp
++++ b/src/core/file_sys/vfs/vfs_offset.cpp
+@@ -55,6 +55,10 @@ std::size_t OffsetVfsFile::Write(const u8* data, std::size_t length, std::size_t
+     return file->Write(data, TrimToFit(length, r_offset), offset + r_offset);
+ }
+ 
++bool OffsetVfsFile::Flush() {
++    return file->Flush();
++}
++
+ std::optional<u8> OffsetVfsFile::ReadByte(std::size_t r_offset) const {
+     if (r_offset >= size) {
+         return std::nullopt;
+diff --git a/src/core/file_sys/vfs/vfs_offset.h b/src/core/file_sys/vfs/vfs_offset.h
+index 9800b4fd0..71c4b8545 100644
+--- a/src/core/file_sys/vfs/vfs_offset.h
++++ b/src/core/file_sys/vfs/vfs_offset.h
+@@ -27,6 +27,7 @@ public:
+     bool IsReadable() const override;
+     std::size_t Read(u8* data, std::size_t length, std::size_t offset) const override;
+     std::size_t Write(const u8* data, std::size_t length, std::size_t offset) override;
++    bool Flush() override;
+     std::optional<u8> ReadByte(std::size_t offset) const override;
+     std::vector<u8> ReadBytes(std::size_t size, std::size_t offset) const override;
+     std::vector<u8> ReadAllBytes() const override;
+diff --git a/src/core/file_sys/vfs/vfs_real.cpp b/src/core/file_sys/vfs/vfs_real.cpp
+index 131be0558..c265967fb 100644
+--- a/src/core/file_sys/vfs/vfs_real.cpp
++++ b/src/core/file_sys/vfs/vfs_real.cpp
+@@ -88,7 +88,11 @@ constexpr FS::FileAccessMode ModeFlagsToFileAccessMode(OpenMode mode) {
+ 
+ } // Anonymous namespace
+ 
+-RealVfsFilesystem::RealVfsFilesystem() : VfsFilesystem(nullptr) {}
++RealVfsFilesystem::RealVfsFilesystem() : RealVfsFilesystem(MaxOpenFiles()) {}
++
++RealVfsFilesystem::RealVfsFilesystem(std::size_t max_open_files_)
++    : VfsFilesystem(nullptr), max_open_files(max_open_files_) {}
++
+ RealVfsFilesystem::~RealVfsFilesystem() {
+     in_dtor = true;
+ }
+@@ -347,9 +351,10 @@ void RealVfsFilesystem::CloseReferenceLocked(FileReference& reference) {
+ }
+ 
+ void RealVfsFilesystem::CloseFileLocked(FileReference& reference) {
+-    if (reference.wrote && !writeback_observers.empty()) {
++    if (reference.wrote) {
+         const bool had_error = reference.file->HasError();
+         if (!reference.file->Close() || had_error) {
++            reference.pending_close_error = true;
+             for (const auto& observer : writeback_observers) {
+                 if (IsWithinRoot(observer.path, reference.path)) {
+                     if (const auto failed = observer.failed.lock()) {
+@@ -365,7 +370,7 @@ void RealVfsFilesystem::CloseFileLocked(FileReference& reference) {
+ }
+ 
+ void RealVfsFilesystem::EvictSingleReferenceLocked() {
+-    if (num_open_files < MaxOpenFiles() || open_references.empty()) {
++    if (num_open_files < max_open_files || open_references.empty()) {
+         return;
+     }
+ 
+@@ -468,6 +473,16 @@ std::size_t RealVfsFile::Write(const u8* data, std::size_t length, std::size_t o
+     return written;
+ }
+ 
++bool RealVfsFile::Flush() {
++    if (!IsWritable()) {
++        return true;
++    }
++    std::scoped_lock lk{base.list_lock};
++    const bool close_failed = std::exchange(reference->pending_close_error, false);
++    const bool flushed = !reference->file || (reference->file->Flush() && !reference->file->HasError());
++    return flushed && !close_failed;
++}
++
+ bool RealVfsFile::Rename(std::string_view name) {
+     std::scoped_lock lk{base.list_lock};
+     if (reference->detached) {
+diff --git a/src/core/file_sys/vfs/vfs_real.h b/src/core/file_sys/vfs/vfs_real.h
+index 58ee63014..9f97e0f73 100644
+--- a/src/core/file_sys/vfs/vfs_real.h
++++ b/src/core/file_sys/vfs/vfs_real.h
+@@ -24,6 +24,7 @@ struct FileReference : public Common::IntrusiveListBaseNode<FileReference> {
+     std::string path;
+     std::optional<u64> size;
+     std::shared_ptr<Common::FS::IOFile> file{};
++    bool pending_close_error{};
+     bool detached{};
+     bool wrote{};
+ };
+@@ -34,6 +35,7 @@ class RealVfsDirectory;
+ class RealVfsFilesystem : public VfsFilesystem {
+ public:
+     RealVfsFilesystem();
++    explicit RealVfsFilesystem(std::size_t max_open_files_);
+     ~RealVfsFilesystem() override;
+ 
+     std::string GetName() const override;
+@@ -68,6 +70,7 @@ private:
+     ReferenceListType open_references;
+     ReferenceListType closed_references;
+     std::mutex list_lock;
++    const std::size_t max_open_files;
+     size_t num_open_files{};
+     // TODO: Workaround for improper dtor() ordering on clang + FreeBSD
+     bool in_dtor = false;
+@@ -111,6 +114,7 @@ public:
+     bool IsReadable() const override;
+     std::size_t Read(u8* data, std::size_t length, std::size_t offset) const override;
+     std::size_t Write(const u8* data, std::size_t length, std::size_t offset) override;
++    bool Flush() override;
+     bool Rename(std::string_view name) override;
+ 
+ private:
+diff --git a/src/tests/CMakeLists.txt b/src/tests/CMakeLists.txt
+index 201ba1c7c..aaf63a005 100644
+--- a/src/tests/CMakeLists.txt
++++ b/src/tests/CMakeLists.txt
+@@ -90,6 +90,7 @@ add_executable(tests
+     frontend_common/nx_archive.cpp
+     core/vfs_vector.cpp
+     core/vfs_real.cpp
++    core/vfs_file_flush.cpp
+     core/kip_ini.cpp
+     core/add_on_application_id.cpp
+     core/ncz_cache.cpp
+diff --git a/src/tests/core/vfs_file_flush.cpp b/src/tests/core/vfs_file_flush.cpp
+new file mode 100644
+index 000000000..c8f2dff06
+--- /dev/null
++++ b/src/tests/core/vfs_file_flush.cpp
+@@ -0,0 +1,96 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#include <filesystem>
++
++#ifdef __linux__
++#include <csignal>
++#include <sys/resource.h>
++#endif
++
++#include <catch2/catch_test_macros.hpp>
++
++#include "common/fs/path_util.h"
++#include "common/scope_exit.h"
++#include "core/file_sys/fsa/fs_i_file.h"
++#include "core/file_sys/vfs/vfs_real.h"
++#include "tests/common/temp_dir.h"
++
++TEST_CASE("A guest flush writes buffered bytes while the file is still open",
++          "[core][vfs][guest_flush]") {
++    const Tests::TempDir temp{"lichii-save-flush"};
++    const auto path = temp / "save.bin";
++    FileSys::RealVfsFilesystem real{1};
++    const auto backend = real.CreateFile(Common::FS::PathToUTF8String(path));
++    REQUIRE(backend);
++    FileSys::Fsa::IFile file{backend};
++    constexpr u8 byte = 0x42;
++
++    SECTION("explicit flush") {
++        REQUIRE(file.Write(0, &byte, sizeof(byte), FileSys::WriteOption::None) == ResultSuccess);
++        REQUIRE(file.Flush() == ResultSuccess);
++    }
++    SECTION("nonempty write with the flush flag") {
++        REQUIRE(file.Write(0, &byte, sizeof(byte), FileSys::WriteOption::Flush) == ResultSuccess);
++    }
++    SECTION("a healthy eviction writes the pending bytes before the guest flush") {
++        const auto other = real.CreateFile(Common::FS::PathToUTF8String(temp / "other.bin"));
++        REQUIRE(other);
++        REQUIRE(file.Write(0, &byte, sizeof(byte), FileSys::WriteOption::None) == ResultSuccess);
++        REQUIRE(std::filesystem::file_size(path) == 0);
++        CHECK(other->GetSize() == 0);
++    }
++    CHECK(std::filesystem::file_size(path) == sizeof(byte));
++    CHECK(file.Flush() == ResultSuccess);
++}
++
++#ifdef __linux__
++TEST_CASE("A guest flush reports a buffered write that the host rejected",
++          "[core][vfs][guest_flush]") {
++    const Tests::TempDir temp{"lichii-save-flush"};
++    const auto path = temp / "save.bin";
++    FileSys::RealVfsFilesystem real{1};
++    const auto backend = real.CreateFile(Common::FS::PathToUTF8String(path));
++    REQUIRE(backend);
++    FileSys::Fsa::IFile file{backend};
++    constexpr u8 byte = 0x42;
++
++    struct rlimit previous_limit {};
++    REQUIRE(getrlimit(RLIMIT_FSIZE, &previous_limit) == 0);
++    const auto previous_handler = std::signal(SIGXFSZ, SIG_IGN);
++    REQUIRE(previous_handler != SIG_ERR);
++    SCOPE_EXIT { std::signal(SIGXFSZ, previous_handler); };
++    const struct rlimit blocked_limit {0, previous_limit.rlim_max};
++    REQUIRE(setrlimit(RLIMIT_FSIZE, &blocked_limit) == 0);
++    SCOPE_EXIT { setrlimit(RLIMIT_FSIZE, &previous_limit); };
++
++    SECTION("the first guest flush fails while the stream is open") {
++        SECTION("explicit flush after a successful buffered write") {
++            REQUIRE(file.Write(0, &byte, sizeof(byte), FileSys::WriteOption::None) == ResultSuccess);
++            CHECK(file.Flush() == ResultUnknown);
++        }
++        SECTION("nonempty write with the flush flag") {
++            CHECK(file.Write(0, &byte, sizeof(byte), FileSys::WriteOption::Flush) == ResultUnknown);
++        }
++        REQUIRE(setrlimit(RLIMIT_FSIZE, &previous_limit) == 0);
++        CHECK(file.Flush() == ResultUnknown);
++        CHECK(std::filesystem::file_size(path) == 0);
++    }
++    SECTION("closing the evicted stream fails before any guest flush") {
++        const auto other = real.CreateFile(Common::FS::PathToUTF8String(temp / "other.bin"));
++        REQUIRE(other);
++        REQUIRE(file.Write(0, &byte, sizeof(byte), FileSys::WriteOption::None) == ResultSuccess);
++        CHECK(other->GetSize() == 0);
++        REQUIRE(setrlimit(RLIMIT_FSIZE, &previous_limit) == 0);
++        CHECK(std::filesystem::file_size(path) == 0);
++        SECTION("explicit flush reports the lost write once") {
++            CHECK(file.Flush() == ResultUnknown);
++            CHECK(file.Flush() == ResultSuccess);
++        }
++        SECTION("a write with the flush flag reports the lost write once after reopening") {
++            CHECK(file.Write(0, &byte, sizeof(byte), FileSys::WriteOption::Flush) == ResultUnknown);
++            CHECK(std::filesystem::file_size(path) == sizeof(byte));
++            CHECK(file.Flush() == ResultSuccess);
++        }
++    }
++}
++#endif
+-- 
+2.43.0
+

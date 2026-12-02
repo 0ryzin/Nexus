@@ -94,6 +94,8 @@ body:not(.booting) #boot{display:none}
 /* the current user: a thin ring in the text colour (white on dark themes, black on light ones),
    never the user's colour (it clashed with pictures of the same colour) and never larger */
 .avatar.active{box-shadow:0 0 0 2px var(--bg),0 0 0 4px var(--text),0 2px 6px rgba(0,0,0,.25)}
+.tb-left .tb-add{--c:color-mix(in srgb,var(--text) 14%,transparent);box-shadow:inset 0 0 0 2px color-mix(in srgb,var(--text) 35%,transparent)}
+.tb-left .tb-add svg{fill:var(--text);width:52%;height:52%}
 .tb-left .avatar{transition:transform calc(.18s*var(--t)) var(--ease),filter calc(.18s*var(--t)) var(--ease)}
 /* focus (controller / keyboard): a lift and a soft ring, distinct from the current user's ring */
 .tb-left .avatar.focus{transform:translateY(-2px);outline:2px solid color-mix(in srgb,var(--text) 55%,transparent);outline-offset:4px}

@@ -543,7 +543,9 @@ const Pad = {
       }
       if (edge('prevTab')) Nav.tab(-1);
       if (edge('nextTab')) Nav.tab(1);
-      if (edge('menu')) { if (!Nav.top()?.dialog) openPower(); }
+      // Menu / Options / + (0.9.9): on a game, that game's menu (settings, mods, updates, saves…);
+      // anywhere else the power menu. Its button is the "menu" action of the controller mapping.
+      if (edge('menu')) { if (!Nav.top()?.dialog) { const gm = focusedGameMenu(Nav.cur); if (gm) { Sound.play('select'); gm(); } else openPower(); } }
       if (edge('home')) goHome({ button: true });
       this.prev[key] = state;
       Controllers.liveUpdate(p);
@@ -1099,9 +1101,10 @@ function renderHints() {
   // controller prompts show the active controller's own buttons (web/pads.js)
   const k = (padIdx, kb) => pad ? PadInfo.glyph(padIdx) : h('span', { class: 'key kb' }, kb);
   if (resetTarget(Nav.cur)) items.push([k(map.options, 'X'), 'Reset to default', () => Nav.options()]);
+  else if (pad && focusedGameMenu(Nav.cur)) items.push([PadInfo.glyph(map.menu), 'Game menu', () => focusedGameMenu(Nav.cur)?.()]);
   else if (homeContextMenu(Nav.cur)) items.push([pad ? PadInfo.glyph(map.search) : h('span', { class: 'key kb' }, 'X'), 'Game menu', () => homeContextMenu(Nav.cur)?.()]);
   else if (l?.onOptions) items.push([k(map.options, 'X'), 'Options', () => Nav.options()]);
-  if (S.screen === 'home' && !l?.dialog) items.push([k(map.menu, 'Esc'), 'Power', () => openPower()]);
+  if (S.screen === 'home' && !l?.dialog && !(pad && focusedGameMenu(Nav.cur))) items.push([k(map.menu, 'Esc'), 'Power', () => openPower()]);
   if (l?.onBack && (l.dialog || S.screen !== 'home')) items.push([k(map.back, 'Esc'), 'Back', () => Nav.back()]);
   items.push([k(map.confirm, 'Enter'), 'OK', () => Nav.activate()]);
   list.innerHTML = '';
@@ -1710,6 +1713,13 @@ function renderTopbar() {
     b.addEventListener('click', () => profilePage(p.id));
     left.append(b);
   });
+  // 0.9.9: "+" next to the users adds one (it replaced the Users button of the dock); Who's
+  // playing stays where it was (Power › Switch User), and each user's page manages that user
+  if (S.profiles.length < (S.maxProfiles || 8)) {
+    const add = h('button', { class: 'avatar tb-add', style: { '--i': ordered.length }, 'data-nav': true, 'aria-label': 'Add user' }, svg(I.plus));
+    add.addEventListener('click', () => createProfileFlow());
+    left.append(add);
+  }
   const sys = S.system || {};
   const pads = $('#tb-pads'); pads.innerHTML = ''; if (S.pads.length) pads.append(svg(I.pad), String(S.pads.length));
   const net = $('#tb-net'); net.innerHTML = ''; net.append(svg(sys.online === false ? I.nowifi : I.wifi));
@@ -1743,7 +1753,7 @@ function markTopFocus() { if (Nav.cur && Nav.cur.closest('#tb-profiles')) { cons
 
 // ---------- home
 function gameTile(g, extraClass = '') {
-  const t = h('button', { class: 'tile ' + extraClass, 'data-nav': true, role: 'listitem', title: g.title });
+  const t = h('button', { class: 'tile ' + extraClass, 'data-nav': true, role: 'listitem', 'aria-label': g.title });
   const art = h('div', { class: 'art' });
   const ph = h('div', { class: 'ph' }, svg(I.pad, 'ph-ic'), h('div', { class: 'ph-title' }, g.title));
   art.append(ph);
@@ -1829,7 +1839,6 @@ function renderHome() {
 function homeDockItems() {
   return [
     { id: 'library', label: 'Library', icon: I.grid, color: '#ff4f4f', run: () => showLibrary() },
-    { id: 'users', label: 'Users', icon: I.person, color: '#ff9f0a', run: () => showWho() },
     { id: 'account', label: 'NEXUS Account', icon: I.cloud, color: '#0a84ff', run: () => showSettings('account') },
     { id: 'media', label: 'Media', icon: I.media, color: '#ffd60a', run: () => Media.show() },
     { id: 'controllers', label: 'Controllers', icon: I.pad, color: '#30d158', run: () => Controllers.show() },
@@ -1912,6 +1921,15 @@ function updateSelLabel(g) {
   if (st?.seconds) bits.push(fmtPlay(st.seconds));
   if (st?.lastPlayed) bits.push('Last played ' + fmtAgo(st.lastPlayed));
   l.querySelector('.sel-meta').textContent = bits.join(' · ');
+}
+
+// The game menu for the focused game on Home or in the library (the Menu button, 0.9.9); null
+// when no game is focused.
+function focusedGameMenu(cur) {
+  if (!cur || Nav.top()?.dialog || (S.screen !== 'home' && S.screen !== 'library')) return null;
+  if (cur._game) return () => gameMenu(cur._game.key);
+  if (cur._menuGame) return () => gameMenu(cur._menuGame);
+  return null;
 }
 
 // The menu a right-click opens on a Home tile, for the focused element (a game, a folder, or the
@@ -2233,6 +2251,7 @@ function gameMenu(key, view = 'main') {
     ['Game', [
       isPlayable(g) ? ['config', 'Game Settings', I.gear, 'Graphics, controls, updates and per-game options'] : null,
       isPlayable(g) && g.titleId && g.kind !== 'homebrew' ? ['mods', 'Manage Mods', I.puzzle, modsSummary(g)] : null,
+      isPlayable(g) && g.titleId && g.kind !== 'homebrew' ? ['gbbrowse', 'Browse Mods', I.puzzle, 'Find, download and install mods from GameBanana'] : null,
       ['organise', 'Organise', I.grid, homePrefs().favorites.includes(key) ? 'Favourite · folders, pages, order, hide from Home' : 'Favourites, folders, pages, order, hide from Home'],
       ['saves', 'Save Data', I.folder, 'View, back up, import or restore saves'],
       ['info', 'Game Information', I.info],
@@ -2265,6 +2284,7 @@ function gameMenu(key, view = 'main') {
       case 'close': closeRunningGame(); break;
       case 'config': gameConfig(key); break;
       case 'mods': ModsUI.open(key); break;
+      case 'gbbrowse': GBBrowser.open(key, () => { }); break;
       case 'organise': homeOrganise(key); break;
       case 'saves': saveDataPage(S.profile?.id); break;
       case 'more': gameMenu(key, 'more'); break;
@@ -2907,7 +2927,7 @@ const Launch = {
     const skip = h('button', { class: 'btn lx-skip', 'data-nav': true, hidden: true, title: 'The shaders not compiled yet are compiled when the game first uses them (they may stutter once). The next start finishes them.' }, 'Start now');
     skip.addEventListener('click', () => { skip.disabled = true; api('/api/emulator/skip-precache', { body: {} }).catch(() => { }); });
     el.append(skip, cancel);
-    document.body.append(el); this.el = el;
+    document.body.append(el); this.el = el; this.cache = null; this.lastShaders = null;
     // the loading screen takes the controls while it is up (nothing behind it reacts)
     // close: goHome closes every dialog layer, the loading screen included (it had none: goHome threw)
     this.layer = { root: el, dialog: true, name: 'launch', onBack: () => this.cancel(), initial: cancel, close: () => this.close() };
@@ -2924,7 +2944,7 @@ const Launch = {
     // a determinate bar only when the engine measures progress (a count with a known total);
     // never invented: reading the game's files has no total, so it shows no bar
     const measured = (st.stage === 'shaders' || st.stage === 'precache' || st.stage === 'prepare') && st.loadTotal > 0;
-    const skip = $('.lx-skip', el); if (skip) skip.hidden = st.stage !== 'precache';
+    const skip = $('.lx-skip', el); if (skip) skip.hidden = st.stage !== 'precache' && st.stage !== 'prepare';
     $('.lx-status', el).textContent = measured ? `${label}: ${(st.loadDone || 0).toLocaleString()} of ${st.loadTotal.toLocaleString()}` : label + '…';
     const bar = $('.lx-bar', el); bar.classList.toggle('measured', measured);
     if (measured) bar.firstChild.style.width = `${Math.min(100, Math.round((st.loadDone || 0) / st.loadTotal * 100))}%`; else bar.firstChild.style.width = '';
@@ -2956,15 +2976,22 @@ const Launch = {
   // Counts only; shaders the game has not asked for yet are unknown, so no percentage here.
   shaders(sh) {
     const box = this.el && $('.lx-shaders', this.el); if (!box) return;
-    if (!sh) { box.replaceChildren(); return; }
+    this.lastShaders = sh;
     const n = v => Number(v || 0).toLocaleString();
+    // what is saved on disk for this game (0.9.9): read from the cache file, not this session's counts
+    const c = this.cache, saved = [];
+    if (c) {
+      saved.push(h('span', {}, h('b', {}, n(c.pipelines)), ` saved in the cache (${fmtBytes(c.bytes || 0)})`));
+      if (c.stoppedLoading) saved.push(h('span', { class: 'busy' }, 'The last start stopped while loading them, so this start compiles them again'));
+    }
+    if (!sh) { box.replaceChildren(...saved); return; }
     const building = sh.queued == null ? null : Math.max(0, sh.queued + (sh.running || 0) - (sh.backgroundQueued || 0));
     const items = [h('span', {}, h('b', {}, n(sh.fromCache + (sh.fromPrebuild || 0))), ' ready from the shader cache')];
     if (building) items.push(h('span', { class: 'busy' }, h('b', {}, n(building)), ' compiling'));
     if (sh.backgroundQueued) items.push(h('span', {}, h('b', {}, n(sh.backgroundQueued)), ' more preparing in the background'));
     if (sh.compiled) items.push(h('span', {}, h('b', {}, n(sh.compiled)), ' new this session'));
     if (sh.failed) items.push(h('span', { class: 'busy' }, h('b', {}, n(sh.failed)), ' could not be built'));
-    box.replaceChildren(...items);
+    box.replaceChildren(...saved, ...items);
   },
   // Stage D: the engine shows the game — the loading screen fades and NEXUS steps aside
   // The game's first frame is ready: the loading screen's content fades out over the artwork
@@ -4982,7 +5009,7 @@ const Controllers = {
       const m = { ...c.mapping }; if (v === 'east') { m.confirm = 1; m.back = 0; } else { m.confirm = 0; m.back = 1; }
       ctlPatch({ confirmButton: v, mapping: m });
     }), 'profile:controls.confirmButton'));
-    const ACT = [['confirm', 'OK / Select'], ['back', 'Back'], ['options', 'Options'], ['search', 'Search'], ['prevTab', 'Previous tab'], ['nextTab', 'Next tab'], ['menu', 'Power menu'], ['home', 'Home']];
+    const ACT = [['confirm', 'OK / Select'], ['back', 'Back'], ['options', 'Options'], ['search', 'Search'], ['prevTab', 'Previous tab'], ['nextTab', 'Next tab'], ['menu', 'Game menu (on a game) / power menu'], ['home', 'Home']];
     // a button's default follows the confirm-button choice (Right swaps OK and Back)
     const defIdx = a => { const d = { confirm: 0, back: 1, options: 3, search: 2, prevTab: 4, nextTab: 5, menu: 9, home: 16, view: 8 }; if (c.confirmButton === 'east') { d.confirm = 1; d.back = 0; } return d[a]; };
     for (const [a, l] of ACT) {
@@ -5164,6 +5191,8 @@ function connectEvents() {
         if (!Launch.el) goHome({ button: true });
         break;
       case 'launch.reveal': if (Launch.el) Launch.enter(); break;
+      case 'saves.othercopy': toast(`${m.data.title || m.data.titleId}: a second save was found and kept as “${m.data.folder}”. If your latest progress is missing, open Saves and choose it.`, I.warn, 15000); break;
+      case 'launch.cache': if (Launch.el) { Launch.cache = m.data; Launch.shaders(Launch.lastShaders); } break;
       case 'launch.warning': Launch.prepFailed = true; toast(m.data.message, I.warn, 9000); break;
       case 'shaders.prepare': onShaderPrep(m.data); break;
       case 'media.added':

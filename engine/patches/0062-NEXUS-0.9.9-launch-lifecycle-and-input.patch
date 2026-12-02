@@ -1,0 +1,292 @@
+From cf2e3e7356974746077fffb86e41dfecbe3393c6 Mon Sep 17 00:00:00 2001
+From: NEXUS <nexus@localhost>
+Date: Wed, 2 Dec 2026 01:50:05 +0000
+Subject: [PATCH 62/65] NEXUS 0.9.9: launch lifecycle and input
+
+- A stop during loading reaches the disk shader cache load (it could take minutes before) and
+  the game is not started after a cancelled launch; the cache's boot marker is then removed
+  as after any complete load.
+- Player 1 follows the device used last: a game key gives it the keyboard layout, a button or
+  stick on the player-1 controller gives it the controller. Before, a connected controller
+  took player 1 and the keyboard did nothing in the game. A second player's controller never
+  takes player 1.
+- Shortcut keys are freed from the keyboard layout before controllers are mapped, so the
+  keyboard layout kept for player 1 is the one with them freed.
+- One physical controller is one device: Windows.Gaming.Input and raw input are off, so an Xbox
+  controller is no longer listed twice (XInput and WGI); NEXUS's controller list uses the same
+  hints as the session.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01X7yw1ZJY9GYi2KYHfiXxvY
+---
+ src/nexus_engine/nexus_engine.cpp | 124 ++++++++++++++++++++++++++----
+ 1 file changed, 108 insertions(+), 16 deletions(-)
+
+diff --git a/src/nexus_engine/nexus_engine.cpp b/src/nexus_engine/nexus_engine.cpp
+index dc95a79ed..f6eb157bc 100644
+--- a/src/nexus_engine/nexus_engine.cpp
++++ b/src/nexus_engine/nexus_engine.cpp
+@@ -183,6 +183,9 @@ struct Engine {
+     std::thread thread;
+     std::atomic<State> state{State::Idle};
+     std::atomic<bool> stop_requested{false};
++    // NEXUS 0.9.9: a stop asked for while the game loads (the disk shader cache and its boot
++    // precache can take minutes) ends the loading too, not only the running game
++    std::stop_source load_stop;
+     std::atomic<int> suspend_request{-1}; // -1 none, 0 resume, 1 pause+hide, 2 hide and keep running (engine thread)
+     std::atomic<bool> suspended{false};
+     std::atomic<bool> force_stop{false};
+@@ -333,6 +336,21 @@ const char* LoadErrorMessage(Core::SystemResultStatus r, const char** code) {
+     }
+ }
+ 
++/// NEXUS 0.9.9: one physical controller is one device. On Windows an Xbox controller (above all
++/// over Bluetooth) was listed twice, once through XInput ("Xbox 360 Controller") and once through
++/// Windows.Gaming.Input ("Xbox Series X Controller"), and the session could map player 1 to the
++/// copy that gets no input while the game window is not the foreground window. XInput alone sees
++/// every Xbox controller; other controllers come through HIDAPI or DirectInput as before. The
++/// listing NEXUS shows uses the same hints as the session, so both see the same devices.
++void UseNexusPadHints() {
++#ifdef _WIN32
++    SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_WGI, "0", SDL_HINT_OVERRIDE);
++    SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_RAWINPUT, "0", SDL_HINT_OVERRIDE);
++#endif
++    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_XBOX, "0");
++    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
++}
++
+ std::unique_ptr<EmuWindow_SDL3> MakeWindow(InputCommon::InputSubsystem& input, Core::System& system,
+                                            bool fullscreen) {
+     switch (Settings::values.renderer_backend.GetValue()) {
+@@ -477,6 +495,7 @@ void SyncEmbeddedSize(SDL_Window* window) {
+ /// button there) moves to a free key, so the shortcut works for keyboard players too. Bindings
+ /// the user chose themselves are never changed.
+ bool KeyUsedByGameControls(SDL_Scancode key);
++bool KeyInPlayer(const Settings::PlayerInput& player, SDL_Scancode key);
+ 
+ std::string FreeShortcutKeys(const std::vector<SDL_Scancode>& reserved) {
+     auto& player = Settings::values.players.GetValue()[0];
+@@ -643,7 +662,8 @@ void MapPlayer(InputCommon::InputSubsystem& input, std::size_t index, const Comm
+ 
+ /// Maps players to game controllers: the controllers NEXUS chose (by GUID and port), in player
+ /// order, or the first connected controller for player 1.
+-void AutoMapController(InputCommon::InputSubsystem& input, Core::System& system,
++/// Returns true when player 1 got a controller.
++bool AutoMapController(InputCommon::InputSubsystem& input, Core::System& system,
+                        const std::map<std::string, std::string>& button_map,
+                        const std::string& controller_type,
+                        const std::vector<std::pair<std::string, int>>& wanted, std::size_t first = 0) {
+@@ -670,7 +690,7 @@ void AutoMapController(InputCommon::InputSubsystem& input, Core::System& system,
+     }
+     if (pads.empty()) {
+         LOG_INFO(Frontend, "NEXUS: no game controller connected, keeping the keyboard mapping");
+-        return;
++        return false;
+     }
+     // one controller plays one player (0.9.8): a pad already given to a player is never given to
+     // another, also when two identical controllers share a GUID and one is missing
+@@ -715,6 +735,7 @@ void AutoMapController(InputCommon::InputSubsystem& input, Core::System& system,
+     system.HIDCore().ReloadInputDevices();
+     std::scoped_lock lk{E().mutex};
+     E().mapped = std::move(mapped);
++    return first == 0;
+ }
+ 
+ /// The game's controller applet (the Switch's "connect controllers" screen): NEXUS records how many
+@@ -945,8 +966,7 @@ void RegisterExternalContent(FileSys::ManualContentProvider& provider, Core::Sys
+ // Whether a keyboard key is bound to any of player 1's controls (buttons, sticks, motion), so
+ // NEXUS never takes a key the game needs. Keyboard bindings are "engine:keyboard,code:<scancode>";
+ // stick bindings nest them as "code$0<scancode>".
+-bool KeyUsedByGameControls(SDL_Scancode key) {
+-    const auto& player = Settings::values.players.GetValue()[0];
++bool KeyInPlayer(const Settings::PlayerInput& player, SDL_Scancode key) {
+     const std::string code = std::to_string(static_cast<int>(key));
+     const auto uses = [&](const std::string& param) {
+         if (param.find("keyboard") == std::string::npos) {
+@@ -985,6 +1005,10 @@ bool KeyUsedByGameControls(SDL_Scancode key) {
+     return false;
+ }
+ 
++bool KeyUsedByGameControls(SDL_Scancode key) {
++    return KeyInPlayer(Settings::values.players.GetValue()[0], key);
++}
++
+ void RunSession(Request req) {
+     Engine& e = E();
+     e.frames = 0;
+@@ -1043,6 +1067,7 @@ void RunSession(Request req) {
+             SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11,wayland");
+         }
+ #endif
++        UseNexusPadHints();
+         std::unique_ptr<EmuWindow_SDL3> window = MakeWindow(input, system, req.fullscreen && !req.embed);
+ #ifdef _WIN32
+         Common::Windows::SetCurrentTimerResolutionToMaximum();
+@@ -1055,13 +1080,6 @@ void RunSession(Request req) {
+         system.SetFilesystem(std::make_shared<FileSys::RealVfsFilesystem>());
+         system.GetFileSystemController().CreateFactories(*system.GetFilesystem());
+         RegisterExternalContent(manual_provider, system, req.game, req.contents);
+-        // player 1's keyboard layout, to go back to when the last controller is disconnected
+-        const auto keyboard_player = Settings::values.players.GetValue()[0];
+-        if (req.auto_map_controller) {
+-            AutoMapController(input, system, req.button_map, req.controller_type, req.controllers,
+-                              req.kbm.player1 ? 1 : 0);
+-        }
+-        ReserveSystemButtons(system, req.home_button, req.capture_button);
+         {
+             // NEXUS shortcuts before the default keyboard layout (H, F11, F12 …)
+             std::vector<SDL_Scancode> reserved;
+@@ -1078,6 +1096,18 @@ void RunSession(Request req) {
+             std::scoped_lock lk{e.mutex};
+             e.keyboard_moves = moves;
+         }
++        // player 1's keyboard layout (shortcut keys already freed), to go back to when the last
++        // controller is disconnected or when the player uses the keyboard (NEXUS 0.9.9)
++        const auto keyboard_player = Settings::values.players.GetValue()[0];
++        // NEXUS 0.9.9: player 1 follows the last device used. Before, a connected controller
++        // took player 1 and the keyboard did nothing at all in the game.
++        bool p1_keyboard = true;
++        const bool p1_follows_input = req.auto_map_controller && !req.kbm.player1;
++        if (req.auto_map_controller) {
++            p1_keyboard = !AutoMapController(input, system, req.button_map, req.controller_type,
++                                             req.controllers, req.kbm.player1 ? 1 : 0);
++        }
++        ReserveSystemButtons(system, req.home_button, req.capture_button);
+         FileSys::NexusSaveFolders() = req.save_folders;
+         system.GetUserChannel().clear();
+ 
+@@ -1146,7 +1176,7 @@ void RunSession(Request req) {
+         system.GetCpuManager().OnGpuReady();
+         if (Settings::values.use_disk_shader_cache.GetValue()) {
+             system.Renderer().ReadRasterizer()->LoadDiskResources(
+-                system.GetApplicationProcessProgramID(), std::stop_token{},
++                system.GetApplicationProcessProgramID(), e.load_stop.get_token(),
+                 [](VideoCore::LoadCallbackStage stage, size_t done, size_t total) {
+                     // real progress for the NEXUS loading screen
+                     // NEXUS: the boot precache (compute programs found in the game files, built
+@@ -1163,7 +1193,11 @@ void RunSession(Request req) {
+ 
+         AttachToOwner(window->GetSDLWindow(), req.owner_window);
+         const std::uint64_t presents_at_start = Core::g_nx2_present_count.load();
+-        void(system.Run());
++        if (e.stop_requested) {
++            LOG_INFO(Frontend, "NEXUS Engine: the launch was cancelled while loading");
++        } else {
++            void(system.Run());
++        }
+         e.state = State::Running;
+         const auto running_since = std::chrono::steady_clock::now();
+ 
+@@ -1249,6 +1283,28 @@ void RunSession(Request req) {
+             }
+             LOG_INFO(Frontend, "NEXUS Engine: mouse camera {}", on ? "captured" : "released");
+         };
++        // the controller that plays player 1 when the keyboard does not: the first one mapped (the
++        // keyboard player's controllers start at player 2), or with none mapped, any controller.
++        // A friend's controller (player 2 and up in a game with several) never takes player 1.
++        const auto first_pad = [&](SDL_JoystickID id) {
++            const SDL_GUID guid = SDL_GetJoystickGUIDForID(id);
++            Common::UUID uuid{};
++            std::memcpy(uuid.uuid.data(), guid.data, sizeof(guid.data));
++            const std::string g = uuid.RawString();
++            std::scoped_lock lk{e.mutex};
++            if (e.mapped.empty()) {
++                return true;
++            }
++            int lowest = 99;
++            std::string lowest_guid;
++            for (const auto& m : e.mapped) {
++                if (m.player < lowest) {
++                    lowest = m.player;
++                    lowest_guid = m.guid;
++                }
++            }
++            return lowest_guid == g;
++        };
+         // Event loop: input, window events, live volume, stop requests.
+         int applied_volume = e.volume.load();
+         while (!e.stop_requested && window->IsOpen()) {
+@@ -1411,6 +1467,30 @@ void RunSession(Request req) {
+                         }
+                         continue;
+                     }
++                    // player 1 follows the device used last (0.9.9): a game key on the keyboard
++                    // gives player 1 the keyboard layout, a controller button or stick gives it
++                    // the controller again. The press itself still reaches the game.
++                    if (p1_follows_input) {
++                        if (!p1_keyboard && key_down && KeyInPlayer(keyboard_player, event.key.scancode)) {
++                            Settings::values.players.GetValue()[0] = keyboard_player;
++                            Settings::values.players.GetValue()[0].connected = true;
++                            system.HIDCore().ReloadInputDevices();
++                            ReserveSystemButtons(system, req.home_button, req.capture_button);
++                            p1_keyboard = true;
++                            LOG_INFO(Frontend, "NEXUS: player 1 uses the keyboard");
++                        } else if (p1_keyboard && !e.suspended &&
++                                   ((pad_down && first_pad(event.gbutton.which)) ||
++                                    (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION &&
++                                     std::abs(static_cast<int>(event.gaxis.value)) > 20000 &&
++                                     first_pad(event.gaxis.which)))) {
++                            p1_keyboard = !AutoMapController(input, system, req.button_map, req.controller_type,
++                                                             req.controllers, 0);
++                            ReserveSystemButtons(system, req.home_button, req.capture_button);
++                            if (!p1_keyboard) {
++                                LOG_INFO(Frontend, "NEXUS: player 1 uses the controller");
++                            }
++                        }
++                    }
+                     window->OnEvent(event);
+                     if (req.auto_map_controller &&
+                         (event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED)) {
+@@ -1466,13 +1546,20 @@ void RunSession(Request req) {
+                     const auto engine = d.Get("engine", "");
+                     return engine == "sdl" || engine == "joycon" || engine == "gcpad";
+                 });
+-                if (any_pad) {
+-                    AutoMapController(input, system, req.button_map, req.controller_type, req.controllers,
+-                              req.kbm.player1 ? 1 : 0);
++                if (any_pad && (!p1_follows_input || !p1_keyboard)) {
++                    p1_keyboard = !AutoMapController(input, system, req.button_map, req.controller_type,
++                                                     req.controllers, req.kbm.player1 ? 1 : 0);
++                } else if (any_pad) {
++                    // the keyboard plays player 1 now: controllers keep players 2 and up until one is used
++                    AutoMapController(input, system, req.button_map, req.controller_type, req.controllers, 1);
++                    Settings::values.players.GetValue()[0] = keyboard_player;
++                    Settings::values.players.GetValue()[0].connected = true;
++                    system.HIDCore().ReloadInputDevices();
+                 } else {
+                     Settings::values.players.GetValue()[0] = keyboard_player;
+                     Settings::values.players.GetValue()[0].connected = true;
+                     system.HIDCore().ReloadInputDevices();
++                    p1_keyboard = true;
+                     LOG_INFO(Frontend, "NEXUS: no controller left, player 1 uses the keyboard again");
+                     std::scoped_lock lk{e.mutex};
+                     e.mapped.clear();
+@@ -1915,6 +2002,7 @@ NEXUS_API int32_t nexus_engine_start(const char* request_json) {
+     e.volume = std::clamp(req.volume, 0, 200);
+     e.stop_requested = false;
+     e.force_stop = false;
++    e.load_stop = std::stop_source{};
+     e.state = State::Starting;
+     e.thread = std::thread([req] {
+         try {
+@@ -2159,6 +2247,7 @@ NEXUS_API int32_t nexus_engine_stop(int32_t force) {
+     Engine& e = E();
+     e.force_stop = force != 0;
+     e.stop_requested = true;
++    e.load_stop.request_stop(); // also while the game is still loading
+     SDL_Event quit{};
+     quit.type = SDL_EVENT_QUIT;
+     SDL_PushEvent(&quit); // wakes the session's event loop
+@@ -2224,6 +2313,9 @@ NEXUS_API int32_t nexus_engine_controllers(char* buf, int32_t buf_len) {
+     const bool session = s == State::Starting || s == State::Running || s == State::Stopping;
+     // outside a session SDL's game controller subsystem is opened just for the listing
+     // (reference-counted; the session's input layer starts its own afterwards)
++    if (!session) {
++        UseNexusPadHints();
++    }
+     if (!session && SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+         for (int i = 0; i < 3; ++i) {
+             SDL_UpdateGamepads();
+-- 
+2.43.0
+

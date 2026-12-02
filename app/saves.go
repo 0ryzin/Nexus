@@ -345,6 +345,11 @@ func (o *SaveOrganizer) placeGameSave(dir, src, titleID, title string, device bo
 		name = otherCopyName(dir, name)
 		dst = filepath.Join(dir, name)
 		o.app.Log.Printf("saves: %s already has data; the other save is kept as %q", filepath.Base(filepath.Join(dir, gameDir(dir, titleID, device))), name)
+		// 0.9.9: never silent. This copy may be the newer progress (a game saved outside its
+		// NEXUS folder); the user is told so they can choose it in Saves
+		if o.app.Events != nil {
+			o.app.Events.Emit("saves.othercopy", map[string]any{"titleId": titleID, "title": title, "folder": name})
+		}
 	} else if dirExists(dst) {
 		if err := os.RemoveAll(dst); err != nil { // empty (no save files): safe to replace
 			return "", err
@@ -1867,4 +1872,47 @@ func (o *SaveOrganizer) SharedEngineSaves() string {
 		return p
 	}
 	return ""
+}
+
+// beforePlayKeep: automatic backups kept per game save folder (NEXUS 0.9.9).
+const beforePlayKeep = 5
+
+// BackupBeforePlay zips a game's save folders (account and device) before the game starts, so a
+// game that loses or overwrites its progress can be restored from the save as it was before that
+// session. A folder unchanged since its last automatic backup is not zipped again; the newest
+// five automatic backups of each folder are kept (manual and other backups are never removed).
+func (o *SaveOrganizer) BackupBeforePlay(profileID, titleID string) {
+	if titleID == "" || profileID == "" {
+		return
+	}
+	folders := o.SaveFolders(profileID)[strings.ToUpper(baseTitleOf(titleID))]
+	dir := o.ProfileDir(profileID)
+	for _, kind := range []string{"account", "device"} {
+		name := folders[kind]
+		if name == "" {
+			continue
+		}
+		p := filepath.Join(dir, name)
+		if !dirExists(p) || !hasSaveData(p) {
+			continue
+		}
+		_, _, modified := dirStat(p)
+		var auto []SaveBackup
+		for _, b := range o.Backups(profileID, "") {
+			if b.Reason == "before-play" && strings.HasSuffix(b.File, " - "+safeFolderName(name)+".zip") {
+				auto = append(auto, b)
+			}
+		}
+		if len(auto) > 0 && auto[0].Created >= modified { // newest first: unchanged since then
+			continue
+		}
+		if _, err := o.Backup(profileID, name, "before-play"); err != nil {
+			o.app.Log.Printf("saves: no backup of %s before playing: %v", name, err)
+			continue
+		}
+		bdir := filepath.Join(o.backupsRoot(), filepath.Base(dir))
+		for i := beforePlayKeep - 1; i < len(auto); i++ { // the new one plus the four newest stay
+			_ = os.Remove(filepath.Join(bdir, auto[i].File))
+		}
+	}
 }

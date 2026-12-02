@@ -193,7 +193,7 @@ function homeWidgets() {
   if (!show) return;
   const card = (title, ...body) => h('div', { class: 'widget' }, h('small', {}, title), ...body);
   const mini = g => {
-    const b = h('button', { class: 'w-game', 'data-nav': true, title: g.title });
+    const b = h('button', { class: 'w-game', 'data-nav': true, 'aria-label': g.title });
     if (g.artSource) b.append(h('img', { src: `/art/${g.key}?v=${g.artRev || 0}&w=128`, alt: '', loading: 'lazy' }));
     b.append(h('span', {}, g.title)); b.addEventListener('click', () => launchGame(g.key)); return b;
   };

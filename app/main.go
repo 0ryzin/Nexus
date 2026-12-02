@@ -63,9 +63,15 @@ func main() {
 	go app.refreshSteamArtwork()   // Linux: NEXUS's own Steam entries get this version's artwork
 	app.gameRequestsReady(os.Args) // --game from a game's Steam entry (steam_game.go)
 	runUI(app, url)
-	// make sure a running game isn't orphaned silently
+	// the game runs inside NEXUS: close it properly first, so its saves and shader cache are
+	// written completely (0.9.9; before, NEXUS exited with the game still running)
 	if st := app.Emu.State(); st.Running {
-		app.Log.Printf("NEXUS closed while %q was running; the emulator keeps running", st.Title)
+		app.Log.Printf("NEXUS is closing while %q runs: closing the game first", st.Title)
+		if app.Emu.StopAndWait(20 * time.Second) {
+			app.Log.Printf("engine: %q closed before NEXUS exited", st.Title)
+		} else {
+			app.Log.Printf("engine: %q did not close in time; NEXUS exits anyway", st.Title)
+		}
 		app.Emu.crash.end() // closed on purpose: not a crash
 	}
 	app.Log.Printf("NEXUS exited")
