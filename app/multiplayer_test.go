@@ -214,3 +214,37 @@ func TestMultiplayerValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestMultiplayerNicknames(t *testing.T) {
+	for in, want := range map[string]string{"Tom": "Tom_", "": "Player", "José": "Jose", "Ann Marie": "Ann Marie", "Zoë 🎮": "Zoe_", "ab": "ab__", "a very long profile name here": "a very long profile"} {
+		if got := roomNickname(in); got != want || !fakeNickRE.MatchString(got) {
+			t.Errorf("roomNickname(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if n := suffixedNick("a very long profile", 2); len(n) > 20 || !fakeNickRE.MatchString(n) {
+		t.Errorf("suffix %q", n)
+	}
+}
+
+// The 0.9.10 bug: a short or accented profile name was refused by the room as "name already used";
+// and two players with the same name now both get in.
+func TestMultiplayerSameAndShortNames(t *testing.T) {
+	host, key := mpApp(t)
+	guest, _ := mpApp(t)
+	if _, err := host.MP.Host(MPHostOptions{Name: "Names", GameKey: key, Nickname: "Tom"}); err != nil {
+		t.Fatal(err)
+	}
+	defer host.MP.Leave()
+	defer guest.MP.Leave()
+	if _, err := guest.MP.Join(MPJoinOptions{Address: "127.0.0.1", Nickname: "Tom"}); err != nil {
+		t.Fatal(err)
+	}
+	mpWait(t, "connected despite the same name", func() bool { return guest.MP.Status().State == "connected" })
+	names := map[string]bool{}
+	for _, m := range guest.MP.Status().Members {
+		names[m.Nickname] = true
+	}
+	if len(names) != 2 || !names["Tom_"] || !names["Tom_ 2"] {
+		t.Fatalf("members %v", names)
+	}
+}

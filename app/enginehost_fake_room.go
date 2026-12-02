@@ -1,8 +1,8 @@
 package main
 
 import (
+	"regexp"
 	"strconv"
-	"strings"
 	"sync"
 )
 
@@ -80,8 +80,12 @@ func (f *fakeEngine) Room(req RoomRequest) int {
 	case len(room.members) >= room.req.MaxMembers:
 		rs.state, rs.errCode = "idle", "room-full"
 	case func() bool {
+		// the engine's own rule (Room::IsValidNickname): 4-20 of [ a-zA-Z0-9._-], and not taken
+		if !fakeNickRE.MatchString(req.Nickname) {
+			return true
+		}
 		for _, m := range room.members {
-			if strings.EqualFold(m.Nickname, req.Nickname) {
+			if m.Nickname == req.Nickname {
 				return true
 			}
 		}
@@ -149,3 +153,6 @@ func (f *fakeEngine) RoomStatus() RoomStatus {
 	}
 	return st
 }
+
+// fakeNickRE is the engine room's nickname rule.
+var fakeNickRE = regexp.MustCompile(`^[ a-zA-Z0-9._-]{4,20}$`)

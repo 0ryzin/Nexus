@@ -239,6 +239,12 @@ const Nav = {
     el.dispatchEvent(new CustomEvent('navfocus'));
     if (!silent) Sound.play('move', .8);
   },
+  // the short bump on a chosen element; restarts cleanly and ends by itself
+  bump(el) {
+    if (!el || document.body.classList.contains('anim-off')) return;
+    el.classList.remove('bump'); void el.offsetWidth; el.classList.add('bump');
+    el.addEventListener('animationend', () => el.classList.remove('bump'), { once: true });
+  },
   move(dir) {
     const layer = this.top(); if (!layer) return;
     const items = this.items(layer.root);
@@ -374,11 +380,38 @@ document.addEventListener('keydown', e => {
 });
 document.addEventListener('wheel', e => { if (e.ctrlKey) e.preventDefault(); }, { passive: false });
 document.addEventListener('contextmenu', e => e.preventDefault());
-document.addEventListener('mousemove', () => { setInputMode('mouse'); }, { passive: true });
+// A mouseover that arrives with the first mouse movement (the input mode is still the
+// keyboard/controller's) is kept for a moment and used when that movement switches the mode;
+// a mouseover caused only by the layout changing under a resting pointer is dropped.
+let pendingOver = null;
+document.addEventListener('mousemove', () => {
+  const was = S.lastInput;
+  setInputMode('mouse');
+  if (was !== 'mouse' && pendingOver && performance.now() - pendingOver.t < 80) hoverEnter(pendingOver.el, pendingOver.related);
+  pendingOver = null;
+}, { passive: true });
+function hoverEnter(el, related) {
+  if (!el || !Nav.top()?.root.contains(el) || el === Nav.hover) return;
+  if (el.contains(related)) { Nav.hover = el; if (el !== Nav.cur) Nav.setFocus(el, { silent: true, scroll: false }); return; }
+  Nav.hover = el; // really entered (not moved between its own children): sound and bump, once
+  Nav.setFocus(el, { scroll: false });
+  Nav.bump(el);
+}
+// Mouse hover uses the same path as the keyboard: Nav.setFocus plays the move sound and marks the
+// element, and in mouse mode (where the focus ring/scale is replaced by the hover look) the same
+// short "bump" plays. It fires once per element entered (Nav.hover), not while the pointer moves
+// inside it or over its children.
 document.addEventListener('mouseover', e => {
+  const el = e.target.closest?.('[data-nav]');
+  if (S.lastInput !== 'mouse') { pendingOver = el ? { el, related: e.relatedTarget, t: performance.now() } : null; return; }
+  hoverEnter(el, e.relatedTarget);
+});
+// leaving every item returns the element to its normal look (Nav.cur is kept, so the keyboard
+// carries on from where it was)
+document.addEventListener('mouseout', e => {
   if (S.lastInput !== 'mouse') return;
-  const el = e.target.closest('[data-nav]');
-  if (el && Nav.top()?.root.contains(el) && el !== Nav.cur) Nav.setFocus(el, { silent: true, scroll: false });
+  const el = e.target.closest?.('[data-nav]');
+  if (el && !el.contains(e.relatedTarget) && !e.relatedTarget?.closest?.('[data-nav]')) { el.classList.remove('focus', 'bump'); if (Nav.hover === el) Nav.hover = null; }
 });
 document.addEventListener('click', e => { if (document.body.classList.contains('booting')) Boot.skip(); });
 // a text field tapped or clicked on a Steam Deck (touch screen, trackpad) opens the keyboard
@@ -1360,7 +1393,7 @@ async function profilePage(id) {
     icon.addEventListener('click', () => pickCharacter(id, () => build()));
     const close = h('button', { class: 'chip', 'data-nav': true }, 'Close');
     close.addEventListener('click', () => layer.close());
-    const playAs = id !== S.profile?.id ? h('button', { class: 'chip', 'data-nav': true }, `Play as ${pr.name}`) : null;
+    const playAs = id !== S.profile?.id ? h('button', { class: 'chip', 'data-nav': true }, 'Play as this user') : null;
     playAs?.addEventListener('click', async () => { layer.close(); await switchProfile(id); });
     head.append(h('div', { class: 'pp-actions', 'data-row': 'strict' }, edit, icon, ...(playAs ? [playAs] : []), close));
     root.append(head);

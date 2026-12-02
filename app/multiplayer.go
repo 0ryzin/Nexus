@@ -183,6 +183,7 @@ type joinRequest struct {
 	nick, addr, password string
 	port                 int
 	sessionID, title     string
+	nameTry              int // how many times the nickname was changed because the room said it was taken
 }
 
 type foundSession struct {
@@ -433,7 +434,62 @@ func roomResultError(r int) error {
 	return errors.New("The engine refused the session.")
 }
 
+// roomNickname makes a name the engine's room accepts. The room allows only 4-20 characters of
+// letters, digits, space, dot, underscore and hyphen, and answers anything else (a short name like
+// "Tom", an accent, an emoji) with its "name already used" error: that is what 0.9.10 showed as
+// "Someone ... already uses that name" although nobody did.
+func roomNickname(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-', r == ' ':
+			b.WriteRune(r)
+		default:
+			if rs := []rune(strings.TrimSpace(foldASCII(r))); len(rs) > 0 {
+				b.WriteString(string(rs))
+			}
+		}
+	}
+	out := strings.TrimSpace(strings.Join(strings.Fields(b.String()), " "))
+	if len(out) > 20 {
+		out = strings.TrimSpace(out[:20])
+	}
+	if out == "" {
+		out = "Player"
+	}
+	for len(out) < 4 {
+		out += "_"
+	}
+	return out
+}
+
+// foldASCII maps the common accented letters to plain ones; anything else is dropped.
+func foldASCII(r rune) string {
+	const from = "àáâãäåèéêëìíîïòóôõöùúûüýÿñçÀÁÂÃÄÅÈÉÊËÌÍÎÏÒÓÔÕÖÙÚÛÜÝÑÇ"
+	const to = "aaaaaaeeeeiiiiooooouuuuyyncAAAAAAEEEEIIIIOOOOOUUUUYNC"
+	fr, tr := []rune(from), []rune(to)
+	for i, c := range fr {
+		if c == r {
+			return string(tr[i])
+		}
+	}
+	return ""
+}
+
+// suffixedNick returns the nickname with " 2", " 3"... added, still within the room's 20 characters.
+func suffixedNick(nick string, n int) string {
+	suf := " " + itoa(n)
+	if len(nick)+len(suf) > 20 {
+		nick = strings.TrimSpace(nick[:20-len(suf)])
+	}
+	return nick + suf
+}
+
 func (m *Multiplayer) nickname(opt string) string {
+	return roomNickname(m.rawNickname(opt))
+}
+
+func (m *Multiplayer) rawNickname(opt string) string {
 	if n := cleanLabel(opt, 32); n != "" {
 		return n
 	}
@@ -628,6 +684,14 @@ func (m *Multiplayer) monitor(stop chan struct{}) {
 			case st.State == "joined":
 				m.state = "connected"
 				m.app.Log.Printf("multiplayer: joined %q", m.session.Name)
+			case st.Error == "name-taken" && m.lastJoin != nil && m.lastJoin.nameTry < 3:
+				// the nickname is valid (roomNickname) so somebody really has it: try " 2", " 3"
+				m.lastJoin.nameTry++
+				m.lastJoin.nick = suffixedNick(roomNickname(m.lastJoin.nick), m.lastJoin.nameTry+1)
+				m.app.Log.Printf("multiplayer: the nickname is taken in that session, trying %q", m.lastJoin.nick)
+				rh.Room(RoomRequest{Action: "leave"})
+				rh.Room(RoomRequest{Action: "join", Nickname: m.lastJoin.nick, Address: m.lastJoin.addr, Port: m.lastJoin.port, Password: m.lastJoin.password})
+				joinStart = time.Now()
 			case st.Error != "":
 				m.failLocked(rh, st.Error)
 			case time.Since(joinStart) > mpJoinTimeout:
