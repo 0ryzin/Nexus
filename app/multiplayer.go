@@ -711,8 +711,16 @@ func (m *Multiplayer) Status() MPStatus {
 					if rs.Room.Name != "" {
 						s.Name = rs.Room.Name
 					}
-					if rs.Room.Game.Name != "" {
-						s.Title, s.TitleID, s.Version = rs.Room.Game.Name, strings.ToUpper(rs.Room.Game.ID), rs.Room.Game.Version
+					// the room announces the game's name only; the title ID and version come from the
+					// members who started the game, and what the beacon or invite said stays otherwise
+					if s.Title == "" {
+						s.Title = rs.Room.Game.Name
+					}
+					for _, mem := range rs.Members {
+						if id := strings.ToUpper(strings.TrimLeft(mem.Game.ID, "0")); id != "" {
+							s.TitleID, s.Version = strings.ToUpper(mem.Game.ID), firstNonEmpty(mem.Game.Version, s.Version)
+							break
+						}
 					}
 				}
 				m.compat(&s)

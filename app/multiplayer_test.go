@@ -63,7 +63,7 @@ func TestMultiplayerHostJoinLeave(t *testing.T) {
 	}
 	mpWait(t, "connected", func() bool { return guest.MP.Status().State == "connected" })
 	gs := guest.MP.Status()
-	if len(gs.Members) != 2 || gs.Session.Compat != "ok" {
+	if len(gs.Members) != 2 || gs.Session.Compat != "unknown" {
 		t.Fatalf("guest status %+v", gs)
 	}
 	guest.MP.Leave()
