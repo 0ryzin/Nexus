@@ -52,6 +52,7 @@ upstream copyright kept), for the "save reported, progress lost" reports:
 | 0063 | `4ba3257f2` (#2420) | vfs: close cached Windows handles before replacing files; reopen renamed files at their new path on POSIX |
 | 0064 | `af447134e` (#2726) | fs: report buffered save write failures at commit |
 | 0065 | `15fe66277` (#2739) | fs: honor guest file flush requests |
+| 0066 | `b95a089a4` | tests: the TempDir helper the ported tests use |
 
 Not ported (conflicts with NEXUS's tree, left for a later version): `5595c6ae1` (recover from
 running out of memory at present, #2749) and `644a826d5` (cancel sync requests when GPU work
