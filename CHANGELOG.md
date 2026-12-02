@@ -2,7 +2,25 @@
 
 All notable NEXUS changes will be recorded here.
 
-NEXUS is in preview. **0.9.9** is the latest private test build; **0.9.10** is in development; **1.0.0** is a future milestone and has not been released. Version history: [VERSIONING.md](VERSIONING.md).
+NEXUS is in preview. **0.9.10** is the latest private test build; **0.9.11** is in development; **1.0.0** is a future milestone and has not been released. Version history: [VERSIONING.md](VERSIONING.md).
+
+## 0.9.11 — in development (not released)
+
+Nothing below has been run on real hardware or with a real game by the author.
+
+- **Multiplayer "name already used".** Root cause: the engine room only accepts nicknames of 4-20 characters
+  from `[ a-zA-Z0-9._-]` and reports anything else as a name clash. NEXUS now converts the profile name to a valid
+  one and retries with "Name 2", "Name 3" if it really is taken. Tested with the in-memory room (Go tests). Two real
+  PCs on a LAN and remote play are **not verified**.
+- **Mouse hover now matches keyboard navigation**: one move sound and one bounce per entered item, no repeat, clean
+  return on leaving. Tested in the browser UI tests (`hover.py`).
+- **Profiles**: "Play as this user" keeps each user's theme, home layout and backgrounds separate and across restarts
+  (tests: `TestProfileCustomisationIsolation`, `profile_switch.py`).
+- **Frame generation**: the engine's built-in method was removed from the NEXUS interface; a saved use of it is
+  switched off at launch. Lossless Scaling and NVIDIA Smooth Motion are unchanged. A NEXUS-owned generator is a
+  design only (see docs/RESEARCH-0.9.11.md).
+- **New setting** "Present frames on a separate thread" (Vulkan). No performance claim is made; not measured.
+- **Not done in this update**: XeSS (cannot work without game motion vectors; see research notes) and a 3D Mii viewer.
 
 ## 0.9.10 — private test build (not released)
 

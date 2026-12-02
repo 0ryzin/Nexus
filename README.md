@@ -103,7 +103,7 @@ An empty portable.txt beside NEXUS.exe enables portable mode, keeping applicatio
 
 ## Versioning
 
-NEXUS is in preview: the latest private test build is **0.9.9**, **0.9.10** is in development, and **1.0.0** is a future milestone that has not been released. The full history is in [VERSIONING.md](VERSIONING.md) and [CHANGELOG.md](CHANGELOG.md).
+NEXUS is in preview: the latest private test build is **0.9.10**, **0.9.11** is in development, and **1.0.0** is a future milestone that has not been released. The full history is in [VERSIONING.md](VERSIONING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 NEXUS application versions and NEXUS Engine build versions are tracked separately. See [VERSIONING.md](VERSIONING.md).
 
