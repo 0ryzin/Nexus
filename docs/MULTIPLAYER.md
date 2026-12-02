@@ -70,3 +70,14 @@ game. What travels between PCs is the traffic of the game's local-wireless / loc
   It is compiled and run by CI; check the CI log.
 - **Not tested:** two real PCs, a real game's local-wireless mode, routers/NAT, latency under real load, a real
   `lichii-room` relay, Linux/Windows interop. Do not read "implemented" as "works with game X".
+
+## 0.9.11: the "name already used" / "Could not connect" bug
+
+The engine's room accepts nicknames of 4–20 characters from `[ a-zA-Z0-9._-]` only, and answers any other
+name (a 3-letter name such as "Tom", an accented letter, an emoji) with the same reply as a real name clash.
+0.9.10 passed the profile name through unchanged, so those users saw "someone already uses that name" with
+nobody else present. 0.9.11 turns the name into one the room accepts ("Tom" becomes "Tom_") and, when the name
+really is taken (two PCs with the same user name), retries as "Name 2", "Name 3". The fake room used by the
+tests now enforces the engine's rule, so the case is covered by `TestMultiplayerSameAndShortNames`.
+Tested with the in-memory test room and loopback sockets only. **LAN with two real PCs and remote play remain
+unverified.**

@@ -183,7 +183,7 @@ func (e *Emulator) applyHardwareCaps(caps map[string]Support) {
 	} else {
 		// the methods this PC can use, always listed explicitly
 		c := caps["enhance.framegen_type"]
-		c.Choices = []string{"fsr3"}
+		c.Choices = []string{} // 0.9.11: the engine's built-in method ("fsr3", Lichii Optical Flow) is gone
 		var notes []string
 		if en.Lossless.Ready {
 			c.Choices = append(c.Choices, "lsfg")
@@ -195,6 +195,10 @@ func (e *Emulator) applyHardwareCaps(caps map[string]Support) {
 		}
 		c.Note = strings.Join(notes, " ")
 		caps["enhance.framegen_type"] = c
+		if len(c.Choices) == 0 {
+			off([]string{"enhance.framegen", "enhance.framegen_type", "enhance.framegen_mult", "enhance.framegen_target"},
+				"No frame generation method is available on this PC. NEXUS 0.9.11 removed the engine's built-in method (it did not work as intended); Lossless Scaling needs your own Lossless.dll, and NVIDIA Smooth Motion needs a supported RTX GPU on Linux. A NEXUS-owned method is still in development.")
+		}
 	}
 	if !en.DLSS.Supported {
 		off([]string{"enhance.dlss", "enhance.dlss_quality", "enhance.dlss_model"}, en.DLSS.Why)

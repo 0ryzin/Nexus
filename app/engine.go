@@ -299,6 +299,13 @@ func (e *Emulator) writeSessionConfig(g *Game, pr *Profile) (string, error) {
 			fgType = v
 		}
 	}
+	// 0.9.11: the engine's own frame generation (type "fsr3", Lichii Optical Flow, and an old
+	// setting with no method) is not used any more; only Lossless Scaling and Smooth Motion remain
+	if fg == "true" && fgType != "lsfg" && fgType != "nvsm" {
+		e.app.Log.Printf("engine: frame generation was set to the removed built-in method (%q): left off for this session", fgType)
+		fg = "false"
+		ini.SetSetting("Renderer", "frame_gen", "false")
+	}
 	smooth := fg == "true" && fgType == "nvsm"
 	if smooth {
 		if ok, _ := smoothMotionSupport(e.app.DetectHardware(false)); !ok {

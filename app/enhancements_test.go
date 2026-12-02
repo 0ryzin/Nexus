@@ -41,14 +41,16 @@ func TestGPUFeatureDetection(t *testing.T) {
 func TestEnhancementSettings(t *testing.T) {
 	withWindowsUpscalers(t)
 	app, _ := testNewApp(t, t.TempDir())
-	// a GTX card: DLSS not offered, frame generation (FSR 3) offered, Lossless needs its file
+	// a GTX card: DLSS not offered, no frame generation method until Lossless.dll is set up
 	withHardware(t, Hardware{GPUs: []GPUInfo{{VendorID: vendorNVIDIA, Vendor: "NVIDIA", Model: "NVIDIA GeForce GTX 1660", Kind: "discrete", Primary: true, VulkanAPI: "1.3"}}, Vulkan: VulkanInfo{Available: true}})
 	caps := app.Emu.hardwareCaps()
 	if caps["enhance.dlss"].Available || caps["enhance.dlss"].Note == "" {
 		t.Fatalf("DLSS must not be offered on a GTX card: %+v", caps["enhance.dlss"])
 	}
-	if !caps["enhance.framegen"].Available || len(caps["enhance.framegen_type"].Choices) != 1 {
-		t.Fatalf("FSR 3 frame generation only, until Lossless.dll is there: %+v", caps["enhance.framegen_type"])
+	// 0.9.11: the engine's built-in method is gone, so with no Lossless.dll and no Smooth Motion
+	// nothing is offered, and the reason says so
+	if caps["enhance.framegen"].Available || len(caps["enhance.framegen_type"].Choices) != 0 || !strings.Contains(caps["enhance.framegen"].Note, "removed") {
+		t.Fatalf("no frame generation method until Lossless.dll is there: %+v", caps["enhance.framegen"])
 	}
 	// an RTX card: DLSS offered (Streamline still missing -> not ready)
 	withHardware(t, Hardware{GPUs: []GPUInfo{{VendorID: vendorNVIDIA, Vendor: "NVIDIA", Model: "NVIDIA GeForce RTX 3060", Kind: "discrete", Primary: true, VulkanAPI: "1.3"}}, Vulkan: VulkanInfo{Available: true}})
@@ -76,8 +78,8 @@ func TestEnhancementSettings(t *testing.T) {
 	if _, err := app.Emu.SetupLossless(src, false); err != nil || !app.Emu.Enhancements().Lossless.Ready {
 		t.Fatalf("import: %v", err)
 	}
-	if c := app.Emu.hardwareCaps()["enhance.framegen_type"]; len(c.Choices) != 2 {
-		t.Fatalf("both methods after import: %+v", c)
+	if c := app.Emu.hardwareCaps()["enhance.framegen_type"]; len(c.Choices) != 1 || c.Choices[0] != "lsfg" {
+		t.Fatalf("Lossless Scaling after import (the built-in method is gone): %+v", c)
 	}
 	// the settings reach the engine configuration
 	out := engineProject(map[string]string{"enhance.framegen": "true", "enhance.framegen_type": "lsfg", "enhance.framegen_mult": "3",
