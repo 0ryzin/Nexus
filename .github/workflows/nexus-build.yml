@@ -68,6 +68,7 @@ jobs:
           NEXUS_HARDWARE= timeout 300 python3 tools/uitest/multiplayer.py "$RUNNER_TEMP/nexus-ui" "$RUNNER_TEMP/uifix"
           NEXUS_HARDWARE= timeout 300 python3 tools/uitest/hover.py "$RUNNER_TEMP/nexus-ui" "$RUNNER_TEMP/uifix"
           NEXUS_HARDWARE= timeout 300 python3 tools/uitest/profile_switch.py "$RUNNER_TEMP/nexus-ui" "$RUNNER_TEMP/uifix"
+          NEXUS_HARDWARE= timeout 300 python3 tools/uitest/profile_independence.py "$RUNNER_TEMP/nexus-ui"
           NEXUS_HARDWARE= timeout 300 python3 tools/uitest/deck_desktop_keys.py "$RUNNER_TEMP/nexus-ui" "$RUNNER_TEMP/uifix"
           mkdir -p "$RUNNER_TEMP/shfix" && NEXUS_SHADER_FIXTURE="$RUNNER_TEMP/shfix" go test -count=1 -run 'TestMakeShaderFixture$' .
           NEXUS_HARDWARE= timeout 300 python3 tools/uitest/shader_data.py "$RUNNER_TEMP/nexus-ui" "$RUNNER_TEMP/uifix" "$RUNNER_TEMP/shfix"
