@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS guest memory manager (Stage 2). Original NEXUS code: not derived from yuzu, Eden or Lichii.
+//
+// An AddressSpace is a guest virtual address space: a sparse, page-granular map from guest
+// addresses to host-backed MemoryBlocks, with per-page permissions and a user tag. It implements
+// the GuestMemory interface the CPU uses, and it is meant to be shared with the future kernel
+// (svc memory calls), the GPU (DMA through host spans), and services (process memory access).
+//
+//  * Blocks are separate from mappings, so the same bytes can be mapped at several addresses
+//    (shared memory, mirrored code, alias mappings) and outlive any one mapping.
+//  * Map/Unmap/Protect are all-or-nothing: a failed call changes nothing.
+//  * Accesses are all-or-nothing too: if any byte would fault, nothing is transferred, and the
+//    first faulting address, the reason and the access kind are available from LastFault().
+//  * Thread safety: accesses take a shared lock, mapping changes an exclusive lock, so several
+//    guest cores may run while the kernel remaps. Write observers run after the access, outside
+//    the lock, on the writing thread.
+#pragma once
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <span>
+#include <vector>
+
+#include "common/guest_memory.h"
+
+namespace nexus::mem {
+
+constexpr u64 kPageShift = 12;
+constexpr u64 kPageSize = u64{1} << kPageShift;
+constexpr u64 kPageMask = kPageSize - 1;
+
+enum Perm : u8 { PermNone = 0, PermR = 1, PermW = 2, PermX = 4, PermRW = 3, PermRX = 5, PermRWX = 7 };
+
+// Host-backed storage that can be mapped (fully or partly, once or many times) into address spaces.
+// Zero-filled on creation. Size is a whole number of pages.
+class MemoryBlock {
+public:
+    explicit MemoryBlock(u64 size);
+    u64 size() const { return size_; }
+    u8* data() { return data_.get(); }
+    const u8* data() const { return data_.get(); }
+
+private:
+    u64 size_;
+    std::unique_ptr<u8[]> data_;
+};
+using BlockPtr = std::shared_ptr<MemoryBlock>;
+
+enum class Result : u8 {
+    Ok,
+    Misaligned,  // address, size or block offset not page aligned, or size is zero
+    OutOfRange,  // outside the address space, wraps around, or beyond the end of the block
+    Overlap,     // Map: some page in the range is already mapped
+    NotMapped,   // Unmap/Protect: some page in the range is not mapped
+};
+
+struct FaultInfo {
+    u64 addr = 0;                // the first guest address that could not be accessed
+    Access access = Access::Read;
+    MemFault reason = MemFault::None;
+};
+
+// What QueryRegion reports: the maximal run of pages around an address that share the same state
+// (mapped with identical permission and tag, or unmapped).
+struct RegionInfo {
+    u64 base = 0;
+    u64 size = 0;
+    bool mapped = false;
+    u8 perm = PermNone;
+    u32 tag = 0;
+};
+
+class WriteObserver {
+public:
+    virtual ~WriteObserver() = default;
+    // Called after bytes [addr, addr+n) were successfully written through Write(). (Direct writes
+    // through a host span are the caller's responsibility to report with NotifyWrite().)
+    virtual void OnGuestWrite(u64 addr, size_t n) = 0;
+};
+
+// Writer-preferring reader/writer lock. Guest cores take it shared on every access; the kernel
+// takes it exclusive to remap. A reader-preferring lock (the default on glibc) lets cores that never
+// stop starve a Map/Unmap call indefinitely, which the concurrency test demonstrated (30 s).
+class RwLock {
+public:
+    void lock_shared() {
+        for (;;) {
+            while (writer_.load()) std::this_thread::yield();
+            readers_.fetch_add(1);
+            if (!writer_.load()) return;
+            readers_.fetch_sub(1);
+        }
+    }
+    void unlock_shared() { readers_.fetch_sub(1); }
+    void lock() {
+        wm_.lock();
+        writer_.store(true);
+        while (readers_.load() != 0) std::this_thread::yield();
+    }
+    void unlock() {
+        writer_.store(false);
+        wm_.unlock();
+    }
+
+private:
+    std::atomic<int> readers_{0};
+    std::atomic<bool> writer_{false};
+    std::mutex wm_;
+};
+
+class AddressSpace final : public GuestMemory {
+public:
+    // address_bits: size of the virtual address space (the Switch uses 36 or 39). 12 < bits <= 48.
+    explicit AddressSpace(unsigned address_bits = 39);
+    ~AddressSpace() override;
+    AddressSpace(const AddressSpace&) = delete;
+    AddressSpace& operator=(const AddressSpace&) = delete;
+
+    unsigned address_bits() const { return bits_; }
+    u64 limit() const { return u64{1} << bits_; } // first address outside the space
+
+    // ---- mapping (kernel-side operations) ----
+    // Map `size` bytes of `block`, starting at `block_offset`, at guest address `addr`.
+    Result Map(u64 addr, u64 size, BlockPtr block, u64 block_offset, u8 perm, u32 tag = 0);
+    // Convenience: allocate a fresh zeroed block and map it.
+    Result MapNew(u64 addr, u64 size, u8 perm, u32 tag = 0, BlockPtr* out_block = nullptr);
+    Result Unmap(u64 addr, u64 size);
+    Result Protect(u64 addr, u64 size, u8 perm);
+    Result Retag(u64 addr, u64 size, u32 tag);
+
+    RegionInfo QueryRegion(u64 addr) const;
+    bool IsMapped(u64 addr, u64 size) const;
+    u64 MappedPages() const;
+
+    // ---- access (CPU, services) ----
+    MemFault Read(u64 addr, void* dst, size_t n, Access kind = Access::Read) override;
+    MemFault Write(u64 addr, const void* src, size_t n) override;
+    // Fault details of the calling thread's most recent failed Read/Write on any AddressSpace.
+    static const FaultInfo& LastFault();
+
+    // ---- host views (GPU DMA, services) ----
+    // If [addr, addr+size) is one contiguous run of a single block with at least `need` permissions,
+    // returns a host span over it. The span stays valid while the mapping and the block exist; the
+    // caller must not use it after Unmap/Protect of the range. Empty span on failure.
+    std::span<u8> HostSpan(u64 addr, u64 size, u8 need);
+
+    void AddWriteObserver(WriteObserver* o);
+    void RemoveWriteObserver(WriteObserver* o);
+    void NotifyWrite(u64 addr, size_t n);
+
+private:
+    struct Page {
+        BlockPtr block;      // null = unmapped
+        u64 offset = 0;      // byte offset of this page within the block
+        u32 tag = 0;
+        u8 perm = PermNone;
+    };
+    struct Node;
+
+    Page* Lookup(u64 pn) const;       // nullptr if its leaf does not exist
+    void SetPage(u64 pn, Page p);     // creates nodes as needed
+    void ClearPage(u64 pn);           // clears the page, prunes empty nodes
+    bool NextMappedIn(const Node* n, unsigned level, u64 base, u64 from, u64& out) const;
+    bool PrevMappedIn(const Node* n, unsigned level, u64 base, u64 from, u64& out) const;
+    bool RangeOk(u64 addr, u64 size) const;
+    bool NextMapped(u64 from_pn, u64& out_pn) const;  // first mapped page >= from_pn
+    bool PrevMapped(u64 from_pn, u64& out_pn) const;  // last mapped page <= from_pn
+    MemFault Transfer(u64 addr, void* host, size_t n, Access kind, bool is_write);
+
+    unsigned bits_;
+    unsigned levels_;
+    u64 mapped_pages_ = 0;
+    std::unique_ptr<Node> root_;
+    mutable RwLock lock_;
+    std::mutex observer_lock_;
+    std::atomic<unsigned> observer_count_{0};
+    std::vector<WriteObserver*> observers_;
+};
+
+} // namespace nexus::mem

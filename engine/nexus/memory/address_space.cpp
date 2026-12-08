@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS guest memory manager. Original NEXUS code: not derived from yuzu, Eden or Lichii.
+#include "memory/address_space.h"
+
+#include <algorithm>
+#include <cstring>
+#include <shared_mutex>
+#include <stdexcept>
+
+namespace nexus::mem {
+
+namespace {
+constexpr unsigned kLevelBits = 9;
+constexpr unsigned kFanout = 1u << kLevelBits;
+thread_local FaultInfo g_last_fault;
+
+u8 NeedBit(Access k) {
+    switch (k) {
+    case Access::Read: return PermR;
+    case Access::Write: return PermW;
+    default: return PermX;
+    }
+}
+} // namespace
+
+MemoryBlock::MemoryBlock(u64 size)
+    : size_((size + kPageMask) & ~kPageMask), data_(new u8[size_]()) {}
+
+// A radix-tree node: inner nodes hold children, the last level holds pages. `used` counts the
+// non-empty entries so that empty nodes can be freed and so the walkers can skip nothing cheaply.
+struct AddressSpace::Node {
+    std::vector<std::unique_ptr<Node>> kids;
+    std::vector<Page> pages;
+    unsigned used = 0;
+};
+
+AddressSpace::AddressSpace(unsigned address_bits) : bits_(address_bits) {
+    if (bits_ <= kPageShift || bits_ > 48) throw std::invalid_argument("address_bits must be in 13..48");
+    levels_ = (bits_ - kPageShift + kLevelBits - 1) / kLevelBits;
+    root_ = std::make_unique<Node>();
+    if (levels_ == 1) root_->pages.resize(kFanout); else root_->kids.resize(kFanout);
+}
+AddressSpace::~AddressSpace() = default;
+
+AddressSpace::Page* AddressSpace::Lookup(u64 pn) const {
+    if (pn >> (bits_ - kPageShift)) return nullptr;
+    const Node* n = root_.get();
+    for (unsigned l = 0; l + 1 < levels_; ++l) {
+        const unsigned idx = (pn >> (kLevelBits * (levels_ - 1 - l))) & (kFanout - 1);
+        n = n->kids[idx].get();
+        if (!n) return nullptr;
+    }
+    return const_cast<Page*>(&n->pages[pn & (kFanout - 1)]);
+}
+
+void AddressSpace::SetPage(u64 pn, Page p) {
+    Node* n = root_.get();
+    for (unsigned l = 0; l + 1 < levels_; ++l) {
+        const unsigned idx = (pn >> (kLevelBits * (levels_ - 1 - l))) & (kFanout - 1);
+        auto& child = n->kids[idx];
+        if (!child) {
+            child = std::make_unique<Node>();
+            if (l + 2 == levels_) child->pages.resize(kFanout); else child->kids.resize(kFanout);
+            ++n->used;
+        }
+        n = child.get();
+    }
+    Page& slot = n->pages[pn & (kFanout - 1)];
+    if (!slot.block) { ++n->used; ++mapped_pages_; }
+    slot = std::move(p);
+}
+
+void AddressSpace::ClearPage(u64 pn) {
+    Node* path[8];
+    unsigned idxs[8];
+    Node* n = root_.get();
+    for (unsigned l = 0; l + 1 < levels_; ++l) {
+        path[l] = n;
+        idxs[l] = (pn >> (kLevelBits * (levels_ - 1 - l))) & (kFanout - 1);
+        n = n->kids[idxs[l]].get();
+        if (!n) return;
+    }
+    Page& slot = n->pages[pn & (kFanout - 1)];
+    if (!slot.block) return;
+    slot = Page{};
+    --n->used;
+    --mapped_pages_;
+    // prune empty nodes bottom-up
+    for (unsigned l = levels_ - 1; l > 0 && n->used == 0; --l) {
+        Node* parent = path[l - 1];
+        parent->kids[idxs[l - 1]].reset();
+        --parent->used;
+        n = parent;
+    }
+}
+
+bool AddressSpace::RangeOk(u64 addr, u64 size) const {
+    return size != 0 && addr < limit() && size <= limit() - addr;
+}
+
+Result AddressSpace::Map(u64 addr, u64 size, BlockPtr block, u64 block_offset, u8 perm, u32 tag) {
+    if ((addr | size | block_offset) & kPageMask || size == 0) return Result::Misaligned;
+    if (!block || !RangeOk(addr, size)) return Result::OutOfRange;
+    if (block_offset > block->size() || size > block->size() - block_offset) return Result::OutOfRange;
+    std::unique_lock<RwLock> lk(lock_);
+    const u64 first = addr >> kPageShift, count = size >> kPageShift;
+    for (u64 i = 0; i < count; ++i) {
+        const Page* p = Lookup(first + i);
+        if (p && p->block) return Result::Overlap;
+    }
+    for (u64 i = 0; i < count; ++i)
+        SetPage(first + i, Page{block, block_offset + (i << kPageShift), tag, static_cast<u8>(perm & 7)});
+    return Result::Ok;
+}
+
+Result AddressSpace::MapNew(u64 addr, u64 size, u8 perm, u32 tag, BlockPtr* out_block) {
+    if ((addr | size) & kPageMask || size == 0) return Result::Misaligned;
+    if (!RangeOk(addr, size)) return Result::OutOfRange;
+    auto block = std::make_shared<MemoryBlock>(size);
+    const Result r = Map(addr, size, block, 0, perm, tag);
+    if (r == Result::Ok && out_block) *out_block = std::move(block);
+    return r;
+}
+
+Result AddressSpace::Unmap(u64 addr, u64 size) {
+    if ((addr | size) & kPageMask || size == 0) return Result::Misaligned;
+    if (!RangeOk(addr, size)) return Result::OutOfRange;
+    std::unique_lock<RwLock> lk(lock_);
+    const u64 first = addr >> kPageShift, count = size >> kPageShift;
+    for (u64 i = 0; i < count; ++i) {
+        const Page* p = Lookup(first + i);
+        if (!p || !p->block) return Result::NotMapped;
+    }
+    for (u64 i = 0; i < count; ++i) ClearPage(first + i);
+    return Result::Ok;
+}
+
+Result AddressSpace::Protect(u64 addr, u64 size, u8 perm) {
+    if ((addr | size) & kPageMask || size == 0) return Result::Misaligned;
+    if (!RangeOk(addr, size)) return Result::OutOfRange;
+    std::unique_lock<RwLock> lk(lock_);
+    const u64 first = addr >> kPageShift, count = size >> kPageShift;
+    for (u64 i = 0; i < count; ++i) {
+        const Page* p = Lookup(first + i);
+        if (!p || !p->block) return Result::NotMapped;
+    }
+    for (u64 i = 0; i < count; ++i) Lookup(first + i)->perm = perm & 7;
+    return Result::Ok;
+}
+
+Result AddressSpace::Retag(u64 addr, u64 size, u32 tag) {
+    if ((addr | size) & kPageMask || size == 0) return Result::Misaligned;
+    if (!RangeOk(addr, size)) return Result::OutOfRange;
+    std::unique_lock<RwLock> lk(lock_);
+    const u64 first = addr >> kPageShift, count = size >> kPageShift;
+    for (u64 i = 0; i < count; ++i) {
+        const Page* p = Lookup(first + i);
+        if (!p || !p->block) return Result::NotMapped;
+    }
+    for (u64 i = 0; i < count; ++i) Lookup(first + i)->tag = tag;
+    return Result::Ok;
+}
+
+bool AddressSpace::NextMappedIn(const Node* n, unsigned level, u64 base, u64 from, u64& out) const {
+    const unsigned shift = kLevelBits * (levels_ - 1 - level);
+    unsigned idx = from > base ? static_cast<unsigned>(std::min<u64>((from - base) >> shift, kFanout)) : 0;
+    for (; idx < kFanout; ++idx) {
+        const u64 cb = base + (u64{idx} << shift);
+        if (level + 1 == levels_) {
+            if (n->pages[idx].block && cb >= from) { out = cb; return true; }
+        } else if (const Node* k = n->kids[idx].get()) {
+            if (NextMappedIn(k, level + 1, cb, from, out)) return true;
+        }
+    }
+    return false;
+}
+
+bool AddressSpace::PrevMappedIn(const Node* n, unsigned level, u64 base, u64 from, u64& out) const {
+    if (from < base) return false;
+    const unsigned shift = kLevelBits * (levels_ - 1 - level);
+    int idx = static_cast<int>(std::min<u64>((from - base) >> shift, kFanout - 1));
+    for (; idx >= 0; --idx) {
+        const u64 cb = base + (u64{static_cast<unsigned>(idx)} << shift);
+        if (level + 1 == levels_) {
+            if (n->pages[idx].block && cb <= from) { out = cb; return true; }
+        } else if (const Node* k = n->kids[idx].get()) {
+            if (PrevMappedIn(k, level + 1, cb, from, out)) return true;
+        }
+    }
+    return false;
+}
+
+bool AddressSpace::NextMapped(u64 from_pn, u64& out_pn) const {
+    return NextMappedIn(root_.get(), 0, 0, from_pn, out_pn);
+}
+bool AddressSpace::PrevMapped(u64 from_pn, u64& out_pn) const {
+    return PrevMappedIn(root_.get(), 0, 0, from_pn, out_pn);
+}
+
+RegionInfo AddressSpace::QueryRegion(u64 addr) const {
+    std::shared_lock<RwLock> lk(lock_);
+    RegionInfo r;
+    if (addr >= limit()) { r.base = limit(); return r; }
+    const u64 pn = addr >> kPageShift, total = limit() >> kPageShift;
+    const Page* p = Lookup(pn);
+    if (p && p->block) {
+        const u8 perm = p->perm;
+        const u32 tag = p->tag;
+        auto same = [&](u64 q) {
+            const Page* x = Lookup(q);
+            return x && x->block && x->perm == perm && x->tag == tag;
+        };
+        u64 lo = pn, hi = pn + 1;
+        while (lo > 0 && same(lo - 1)) --lo;
+        while (hi < total && same(hi)) ++hi;
+        r.base = lo << kPageShift; r.size = (hi - lo) << kPageShift;
+        r.mapped = true; r.perm = perm; r.tag = tag;
+        return r;
+    }
+    u64 prev = 0, next = 0;
+    const u64 lo = PrevMapped(pn, prev) ? prev + 1 : 0;
+    const u64 hi = NextMapped(pn, next) ? next : total;
+    r.base = lo << kPageShift; r.size = (hi - lo) << kPageShift;
+    return r;
+}
+
+bool AddressSpace::IsMapped(u64 addr, u64 size) const {
+    std::shared_lock<RwLock> lk(lock_);
+    if (!RangeOk(addr, size)) return false;
+    for (u64 pn = addr >> kPageShift; pn <= (addr + size - 1) >> kPageShift; ++pn) {
+        const Page* p = Lookup(pn);
+        if (!p || !p->block) return false;
+    }
+    return true;
+}
+
+u64 AddressSpace::MappedPages() const {
+    std::shared_lock<RwLock> lk(lock_);
+    return mapped_pages_;
+}
+
+const FaultInfo& AddressSpace::LastFault() { return g_last_fault; }
+
+MemFault AddressSpace::Transfer(u64 addr, void* host, size_t n, Access kind, bool is_write) {
+    if (n == 0) return MemFault::None;
+    const u8 need = NeedBit(kind);
+    std::shared_lock<RwLock> lk(lock_);
+    // pass 1: every page must be mapped with the permission; report the first failing address
+    u64 cur = addr;
+    size_t left = n;
+    while (left) {
+        MemFault f = MemFault::None;
+        if (cur >= limit()) f = MemFault::Unmapped;
+        else {
+            const Page* p = Lookup(cur >> kPageShift);
+            if (!p || !p->block) f = MemFault::Unmapped;
+            else if (!(p->perm & need)) f = MemFault::Permission;
+        }
+        if (f != MemFault::None) { g_last_fault = {cur, kind, f}; return f; }
+        const size_t chunk = std::min<u64>(left, kPageSize - (cur & kPageMask));
+        cur += chunk; left -= chunk;
+    }
+    // pass 2: copy (the shared lock keeps the mappings stable between the passes)
+    cur = addr; left = n;
+    u8* h = static_cast<u8*>(host);
+    while (left) {
+        const Page* p = Lookup(cur >> kPageShift);
+        const size_t chunk = std::min<u64>(left, kPageSize - (cur & kPageMask));
+        u8* g = p->block->data() + p->offset + (cur & kPageMask);
+        if (is_write) std::memcpy(g, h, chunk); else std::memcpy(h, g, chunk);
+        cur += chunk; h += chunk; left -= chunk;
+    }
+    return MemFault::None;
+}
+
+MemFault AddressSpace::Read(u64 addr, void* dst, size_t n, Access kind) {
+    return Transfer(addr, dst, n, kind, false);
+}
+
+MemFault AddressSpace::Write(u64 addr, const void* src, size_t n) {
+    const MemFault f = Transfer(addr, const_cast<void*>(src), n, Access::Write, true);
+    if (f == MemFault::None && n) NotifyWrite(addr, n);
+    return f;
+}
+
+std::span<u8> AddressSpace::HostSpan(u64 addr, u64 size, u8 need) {
+    std::shared_lock<RwLock> lk(lock_);
+    if (!RangeOk(addr, size)) return {};
+    const u64 first = addr >> kPageShift, last = (addr + size - 1) >> kPageShift;
+    const Page* p0 = Lookup(first);
+    if (!p0 || !p0->block) return {};
+    for (u64 pn = first; pn <= last; ++pn) {
+        const Page* p = Lookup(pn);
+        if (!p || !p->block || p->block != p0->block) return {};
+        if (p->offset != p0->offset + ((pn - first) << kPageShift)) return {};
+        if ((p->perm & need) != need) return {};
+    }
+    return {p0->block->data() + p0->offset + (addr & kPageMask), static_cast<size_t>(size)};
+}
+
+void AddressSpace::AddWriteObserver(WriteObserver* o) {
+    std::lock_guard g(observer_lock_);
+    observers_.push_back(o);
+    observer_count_.store(static_cast<unsigned>(observers_.size()));
+}
+void AddressSpace::RemoveWriteObserver(WriteObserver* o) {
+    std::lock_guard g(observer_lock_);
+    observers_.erase(std::remove(observers_.begin(), observers_.end(), o), observers_.end());
+    observer_count_.store(static_cast<unsigned>(observers_.size()));
+}
+void AddressSpace::NotifyWrite(u64 addr, size_t n) {
+    if (observer_count_.load() == 0) return;
+    std::vector<WriteObserver*> copy;
+    { std::lock_guard g(observer_lock_); copy = observers_; }
+    for (auto* o : copy) o->OnGuestWrite(addr, n);
+}
+
+} // namespace nexus::mem

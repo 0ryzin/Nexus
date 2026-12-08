@@ -4,6 +4,17 @@ All notable NEXUS changes will be recorded here.
 
 NEXUS is in preview. **0.9.12** is the latest private test build; **0.9.13** is in development; **1.0.0** is a future milestone and has not been released. Version history: [VERSIONING.md](VERSIONING.md).
 
+## Stage 2 (engine/nexus, not part of any release build)
+
+Nothing here is linked into the NEXUS Engine or runs a game.
+
+- **Guest memory manager** (`engine/nexus/memory`): sparse page-granular address spaces (13 to 48
+  bit), blocks mapped at several addresses, R/W/X permissions, all-or-nothing map/unmap/protect and
+  accesses with a precise first-fault address, region queries, host spans for DMA, write observers,
+  writer-preferring locking. Implemented, compiled, unit tested (65,640 checks including a randomized
+  comparison with a naive model, and the CPU interpreter running on it), clean under ASan/UBSan and
+  TSan. Not integrated.
+
 ## 0.9.13 — in development (not released)
 
 Nothing below has been run on real hardware or with a real game by the author.

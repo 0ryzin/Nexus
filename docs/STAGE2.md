@@ -18,7 +18,7 @@ by a game.
 | AArch64 reference interpreter (`a64_interp.*`) | yes | yes | yes | yes | yes | no | no | Integer data processing, branches, loads/stores (incl. pairs, register offsets, exclusives), a few system registers; stops with a precise reason on anything else |
 | Dynamic recompiler | yes | partly | no | no | no | no | no | Not started |
 | SIMD / floating point (the biggest missing piece of the CPU) | yes | partly | no | no | no | no | no | Not started; the interpreter halts with "SIMD and floating point" |
-| Memory manager (page tables, permissions) | partly | partly | no | no | no | no | no | Only the interface and a flat test memory |
+| Memory manager (`engine/nexus/memory`) | yes | yes | yes | yes | yes | no | no | `AddressSpace`: sparse page tables, blocks and aliases, R/W/X, atomic map/unmap/protect and accesses, fault info, region queries, host spans, write observers. Not yet: Horizon memory-state rules (kernel layer), device/uncached attributes, exclusive monitor across cores |
 | GPU (Maxwell command processing, state, textures, Vulkan backend) | partly | partly | no | no | no | no | no | Not started |
 | Shader decoder / IR / SPIR-V backend / cache | partly | partly | no | no | no | no | no | Not started |
 | Audio renderer and services | partly | partly | no | no | no | no | no | Not started |

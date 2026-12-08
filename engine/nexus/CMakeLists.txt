@@ -13,6 +13,12 @@ add_library(nexus_cpu STATIC cpu/a64_decode.cpp cpu/a64_interp.cpp)
 target_include_directories(nexus_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_cpu PRIVATE -Wall -Wextra)
 
+add_library(nexus_memory STATIC memory/address_space.cpp)
+target_include_directories(nexus_memory PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(nexus_memory PRIVATE -Wall -Wextra)
+find_package(Threads REQUIRED)
+target_link_libraries(nexus_memory PUBLIC Threads::Threads)
+
 add_executable(decode_dump tools/decode_dump.cpp)
 target_link_libraries(decode_dump PRIVATE nexus_cpu)
 
@@ -20,6 +26,10 @@ add_executable(test_cpu tests/test_cpu.cpp)
 target_include_directories(test_cpu PRIVATE tests)
 target_link_libraries(test_cpu PRIVATE nexus_cpu)
 add_test(NAME cpu COMMAND test_cpu)
+
+add_executable(test_memory tests/test_memory.cpp)
+target_link_libraries(test_memory PRIVATE nexus_memory nexus_cpu)
+add_test(NAME memory COMMAND test_memory)
 
 find_program(LLVM_MC llvm-mc)
 find_package(Python3 COMPONENTS Interpreter)

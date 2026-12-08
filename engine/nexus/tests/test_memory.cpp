@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Tests for the NEXUS guest memory manager. The randomized test checks AddressSpace against a
+// deliberately naive model (one byte map per page, written separately from the implementation).
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <random>
+#include <thread>
+#include <vector>
+
+#include "cpu/a64_interp.h"
+#include "memory/address_space.h"
+
+using namespace nexus;
+using namespace nexus::mem;
+
+namespace {
+int g_fail = 0, g_checks = 0;
+#define CHECK(cond, ...)                                     \
+    do {                                                     \
+        ++g_checks;                                          \
+        if (!(cond)) {                                       \
+            ++g_fail;                                        \
+            std::printf("FAIL %s:%d  ", __FILE__, __LINE__); \
+            std::printf(__VA_ARGS__);                        \
+            std::printf("\n");                               \
+        }                                                    \
+    } while (0)
+
+u8 Fill(u64 a) { return static_cast<u8>((a * 131) ^ (a >> 7) ^ 0x5A); }
+
+void TestBasics() {
+    AddressSpace as(39);
+    CHECK(as.MapNew(0x10000, 0x3000, PermRW) == Result::Ok, "map");
+    u8 in[0x3000], out[0x3000] = {};
+    for (u64 i = 0; i < sizeof in; ++i) in[i] = Fill(i);
+    CHECK(as.Write(0x10000, in, sizeof in) == MemFault::None, "write all");
+    CHECK(as.Read(0x10000, out, sizeof out) == MemFault::None && !std::memcmp(in, out, sizeof in), "read back");
+    // unaligned access crossing a page boundary
+    u64 v = 0x1122334455667788ull, r = 0;
+    CHECK(as.WriteValue<u64>(0x10FFC, v) == MemFault::None, "cross-page write");
+    CHECK(as.ReadValue<u64>(0x10FFC, r) == MemFault::None && r == v, "cross-page read");
+    CHECK(as.MappedPages() == 3, "3 pages mapped");
+    // permissions: execute on a non-executable page, write on read-only
+    u32 w = 0;
+    CHECK(as.ReadValue<u32>(0x10000, w, Access::Execute) == MemFault::Permission, "no X");
+    CHECK(AddressSpace::LastFault().addr == 0x10000 && AddressSpace::LastFault().access == Access::Execute &&
+              AddressSpace::LastFault().reason == MemFault::Permission, "fault info (execute)");
+    CHECK(as.Protect(0x11000, 0x1000, PermR) == Result::Ok, "protect");
+    CHECK(as.WriteValue<u32>(0x11000, 1) == MemFault::Permission, "write to R page");
+    CHECK(as.Protect(0x12000, 0x1000, PermX) == Result::Ok, "protect X only");
+    CHECK(as.ReadValue<u32>(0x12000, w, Access::Execute) == MemFault::None, "execute-only fetch ok");
+    CHECK(as.ReadValue<u32>(0x12000, w) == MemFault::Permission, "execute-only: data read denied");
+    // unmapped
+    CHECK(as.ReadValue<u32>(0x13000, w) == MemFault::Unmapped, "after the end");
+    CHECK(AddressSpace::LastFault().addr == 0x13000, "fault address");
+    CHECK(as.ReadValue<u32>(0xFFC, w) == MemFault::Unmapped, "before the start");
+    // beyond the address space and wrap-around
+    CHECK(as.Read(as.limit(), &w, 4) == MemFault::Unmapped, "at limit");
+    CHECK(as.Read(~0ull - 1, &w, 4) == MemFault::Unmapped, "wraps 2^64");
+    CHECK(as.Read(0x10000, &w, 0) == MemFault::None, "zero-length");
+}
+
+void TestAtomicAccess() {
+    AddressSpace as(39);
+    as.MapNew(0x20000, 0x1000, PermRW);
+    as.MapNew(0x21000, 0x1000, PermR); // read-only second page
+    u8 pat[16];
+    std::memset(pat, 0xAB, sizeof pat);
+    // a write that starts on a writable page and runs into a read-only page must write nothing
+    CHECK(as.Write(0x20FF8, pat, 16) == MemFault::Permission, "partial write denied");
+    CHECK(AddressSpace::LastFault().addr == 0x21000, "reports first failing address");
+    u8 chk[8];
+    as.Read(0x20FF8, chk, 8);
+    u8 zero[8] = {};
+    CHECK(!std::memcmp(chk, zero, 8), "nothing was written");
+    // a read that runs off the end must leave the destination untouched
+    u8 dst[16];
+    std::memset(dst, 0xCC, sizeof dst);
+    CHECK(as.Read(0x21FF8, dst, 16) == MemFault::Unmapped, "partial read denied");
+    bool untouched = true;
+    for (u8 b : dst) untouched &= b == 0xCC;
+    CHECK(untouched, "destination untouched");
+}
+
+void TestMapRules() {
+    AddressSpace as(36);
+    CHECK(as.MapNew(0x1001, 0x1000, PermRW) == Result::Misaligned, "addr misaligned");
+    CHECK(as.MapNew(0x1000, 0x1001, PermRW) == Result::Misaligned, "size misaligned");
+    CHECK(as.MapNew(0x1000, 0, PermRW) == Result::Misaligned, "zero size");
+    CHECK(as.MapNew(as.limit(), 0x1000, PermRW) == Result::OutOfRange, "outside space");
+    CHECK(as.MapNew(as.limit() - 0x1000, 0x2000, PermRW) == Result::OutOfRange, "runs past the end");
+    CHECK(as.MapNew(~0ull & ~kPageMask, 0x1000, PermRW) == Result::OutOfRange, "wraps");
+    CHECK(as.MapNew(as.limit() - 0x1000, 0x1000, PermRW) == Result::Ok, "last page maps");
+    CHECK(as.MapNew(0x4000, 0x4000, PermRW) == Result::Ok, "map");
+    // overlap leaves everything unchanged, including the non-overlapping prefix
+    CHECK(as.MapNew(0x2000, 0x3000, PermRW) == Result::Overlap, "overlap");
+    CHECK(!as.IsMapped(0x2000, 0x1000), "failed Map changed nothing");
+    // unmap/protect of a range with a hole fails without effect
+    CHECK(as.Unmap(0x3000, 0x2000) == Result::NotMapped, "unmap with hole");
+    CHECK(as.IsMapped(0x4000, 0x4000), "still mapped");
+    CHECK(as.Protect(0x7000, 0x2000, PermR) == Result::NotMapped, "protect with hole");
+    CHECK(as.QueryRegion(0x7000).perm == PermRW, "perm unchanged");
+    CHECK(as.Unmap(0x4000, 0x4000) == Result::Ok, "unmap");
+    CHECK(as.MappedPages() == 1, "only the last page remains");
+    CHECK(as.MapNew(0x4000, 0x1000, PermRW) == Result::Ok, "remap after unmap");
+    // block bounds
+    auto blk = std::make_shared<MemoryBlock>(0x2000);
+    CHECK(as.Map(0x100000, 0x3000, blk, 0, PermRW) == Result::OutOfRange, "beyond block");
+    CHECK(as.Map(0x100000, 0x1000, blk, 0x2000, PermRW) == Result::OutOfRange, "offset at end");
+    CHECK(as.Map(0x100000, 0x1000, blk, 0x1800, PermRW) == Result::Misaligned, "offset misaligned");
+    CHECK(as.Map(0x100000, 0x1000, nullptr, 0, PermRW) == Result::OutOfRange, "null block");
+}
+
+void TestAliasing() {
+    AddressSpace as(39);
+    auto blk = std::make_shared<MemoryBlock>(0x2000);
+    CHECK(as.Map(0x10000, 0x2000, blk, 0, PermRW) == Result::Ok, "map 1");
+    CHECK(as.Map(0x80000, 0x1000, blk, 0x1000, PermR) == Result::Ok, "alias second page, read-only");
+    as.WriteValue<u32>(0x11000, 0xCAFEF00D);
+    u32 v = 0;
+    as.ReadValue(0x80000, v);
+    CHECK(v == 0xCAFEF00D, "alias sees the write");
+    CHECK(as.WriteValue<u32>(0x80000, 1) == MemFault::Permission, "alias is read-only");
+    // the block survives the first mapping
+    CHECK(as.Unmap(0x10000, 0x2000) == Result::Ok, "unmap original");
+    v = 0;
+    as.ReadValue(0x80000, v);
+    CHECK(v == 0xCAFEF00D, "data still there");
+    CHECK(blk.use_count() == 2, "block held by the remaining mapping page (and the test)");
+    // contiguous mapping assembled from two blocks is not a single host span
+    auto b2 = std::make_shared<MemoryBlock>(0x1000);
+    as.Map(0x81000, 0x1000, b2, 0, PermR);
+    CHECK(as.HostSpan(0x80000, 0x2000, PermR).empty(), "spans two blocks");
+    CHECK(as.HostSpan(0x80000, 0x1000, PermR).size() == 0x1000, "one block ok");
+    CHECK(as.HostSpan(0x80000, 0x1000, PermW).empty(), "needs W: denied");
+}
+
+void TestQueryRegion() {
+    AddressSpace as(39);
+    as.MapNew(0x10000, 0x3000, PermRW, 7);
+    as.MapNew(0x13000, 0x2000, PermRW, 8);  // adjacent, different tag
+    as.MapNew(0x15000, 0x1000, PermR, 8);   // adjacent, different permission
+    as.MapNew(0x20000, 0x1000, PermRX, 1);
+    auto r = as.QueryRegion(0x11800);
+    CHECK(r.mapped && r.base == 0x10000 && r.size == 0x3000 && r.perm == PermRW && r.tag == 7, "region 1");
+    r = as.QueryRegion(0x14000);
+    CHECK(r.mapped && r.base == 0x13000 && r.size == 0x2000 && r.tag == 8, "region 2");
+    r = as.QueryRegion(0x15000);
+    CHECK(r.mapped && r.base == 0x15000 && r.size == 0x1000 && r.perm == PermR, "region 3");
+    r = as.QueryRegion(0x18000);
+    CHECK(!r.mapped && r.base == 0x16000 && r.size == 0x20000 - 0x16000, "gap between regions");
+    r = as.QueryRegion(0x5000);
+    CHECK(!r.mapped && r.base == 0 && r.size == 0x10000, "gap before the first");
+    r = as.QueryRegion(0x30000);
+    CHECK(!r.mapped && r.base == 0x21000 && r.base + r.size == as.limit(), "gap to the end");
+    CHECK(as.Retag(0x10000, 0x1000, 9) == Result::Ok, "retag");
+    r = as.QueryRegion(0x10000);
+    CHECK(r.size == 0x1000 && r.tag == 9, "retag splits region");
+}
+
+struct Obs : WriteObserver {
+    std::vector<std::pair<u64, size_t>> seen;
+    void OnGuestWrite(u64 a, size_t n) override { seen.push_back({a, n}); }
+};
+
+void TestObserver() {
+    AddressSpace as(39);
+    as.MapNew(0x1000, 0x2000, PermRW);
+    Obs o;
+    as.AddWriteObserver(&o);
+    as.WriteValue<u32>(0x1004, 1);
+    as.WriteValue<u32>(0x5000, 1); // fails: no notification
+    as.RemoveWriteObserver(&o);
+    as.WriteValue<u32>(0x1008, 1); // removed: no notification
+    CHECK(o.seen.size() == 1 && o.seen[0].first == 0x1004 && o.seen[0].second == 4, "observer calls");
+}
+
+void TestHighAddressesAndPruning() {
+    for (unsigned bits : {13u, 20u, 36u, 39u, 48u}) {
+        AddressSpace as(bits);
+        const u64 top = as.limit() - kPageSize;
+        CHECK(as.MapNew(top, kPageSize, PermRW) == Result::Ok, "top page bits=%u", bits);
+        CHECK(as.MapNew(0, kPageSize, PermRW) == Result::Ok, "page 0 bits=%u", bits);
+        as.WriteValue<u64>(top + 8, 0x1234);
+        u64 v = 0;
+        as.ReadValue(top + 8, v);
+        CHECK(v == 0x1234, "read top bits=%u", bits);
+        CHECK(as.MappedPages() == 2, "pages");
+        CHECK(as.Unmap(top, kPageSize) == Result::Ok && as.Unmap(0, kPageSize) == Result::Ok, "unmap");
+        CHECK(as.MappedPages() == 0, "none left");
+        CHECK(as.QueryRegion(0).size == as.limit(), "empty space is one gap, bits=%u", bits);
+    }
+    bool threw = false;
+    try { AddressSpace bad(12); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw, "12 bits rejected");
+    threw = false;
+    try { AddressSpace bad(49); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw, "49 bits rejected");
+}
+
+// ---- randomized comparison with a naive model ----
+struct ModelPage { u8 perm; u32 tag; std::vector<u8> bytes; };
+
+void TestRandomVsModel(unsigned seed) {
+    constexpr unsigned kBits = 30;
+    AddressSpace as(kBits);
+    std::map<u64, ModelPage> model; // page number -> page
+    std::mt19937_64 rng(seed);
+    auto pick_page = [&] {
+        // a few hot windows spread over the space so that several radix nodes are involved
+        static const u64 bases[] = {0, 0x200, 0x3FF00, 0x40000 - 64}; // 2^18 pages in the space
+        return bases[rng() % 4] + rng() % 48;
+    };
+    auto range = [&](u64& addr, u64& size) {
+        addr = pick_page() << kPageShift;
+        size = (1 + rng() % 6) << kPageShift;
+        if (addr + size > as.limit()) size = as.limit() - addr;
+    };
+    for (int step = 0; step < 6000; ++step) {
+        u64 addr, size;
+        range(addr, size);
+        const u64 first = addr >> kPageShift, count = size >> kPageShift;
+        switch (rng() % 6) {
+        case 0: { // map
+            const u8 perm = rng() & 7;
+            const u32 tag = rng() % 3;
+            bool overlap = false;
+            for (u64 i = 0; i < count; ++i) overlap |= model.count(first + i) != 0;
+            const Result r = as.MapNew(addr, size, perm, tag);
+            CHECK(r == (overlap ? Result::Overlap : Result::Ok), "step %d map result", step);
+            if (!overlap) for (u64 i = 0; i < count; ++i) model[first + i] = {perm, tag, std::vector<u8>(kPageSize, 0)};
+            break;
+        }
+        case 1: { // unmap
+            bool all = true;
+            for (u64 i = 0; i < count; ++i) all &= model.count(first + i) != 0;
+            const Result r = as.Unmap(addr, size);
+            CHECK(r == (all ? Result::Ok : Result::NotMapped), "step %d unmap result", step);
+            if (all) for (u64 i = 0; i < count; ++i) model.erase(first + i);
+            break;
+        }
+        case 2: { // protect
+            const u8 perm = rng() & 7;
+            bool all = true;
+            for (u64 i = 0; i < count; ++i) all &= model.count(first + i) != 0;
+            const Result r = as.Protect(addr, size, perm);
+            CHECK(r == (all ? Result::Ok : Result::NotMapped), "step %d protect result", step);
+            if (all) for (u64 i = 0; i < count; ++i) model[first + i].perm = perm;
+            break;
+        }
+        case 3: case 4: { // write at a random (possibly unaligned, page-crossing) offset
+            const u64 a = addr + rng() % kPageSize;
+            const size_t n = 1 + rng() % 200;
+            std::vector<u8> data(n);
+            for (auto& b : data) b = static_cast<u8>(rng());
+            // model: first failing byte
+            MemFault expect = MemFault::None;
+            u64 fa = 0;
+            for (u64 x = a; x < a + n && expect == MemFault::None; ++x) {
+                auto it = model.find(x >> kPageShift);
+                if (it == model.end()) { expect = MemFault::Unmapped; fa = x; }
+                else if (!(it->second.perm & PermW)) { expect = MemFault::Permission; fa = x; }
+            }
+            const MemFault got = as.Write(a, data.data(), n);
+            CHECK(got == expect, "step %d write result", step);
+            if (expect != MemFault::None) CHECK(AddressSpace::LastFault().addr == fa, "step %d fault addr", step);
+            else for (size_t i = 0; i < n; ++i) model[(a + i) >> kPageShift].bytes[(a + i) & kPageMask] = data[i];
+            break;
+        }
+        default: { // read, compare bytes
+            const u64 a = addr + rng() % kPageSize;
+            const size_t n = 1 + rng() % 200;
+            const Access kind = static_cast<Access>(rng() % 3);
+            const u8 need = kind == Access::Read ? PermR : kind == Access::Write ? PermW : PermX;
+            if (kind == Access::Write) break;
+            MemFault expect = MemFault::None;
+            u64 fa = 0;
+            for (u64 x = a; x < a + n && expect == MemFault::None; ++x) {
+                auto it = model.find(x >> kPageShift);
+                if (it == model.end()) { expect = MemFault::Unmapped; fa = x; }
+                else if (!(it->second.perm & need)) { expect = MemFault::Permission; fa = x; }
+            }
+            std::vector<u8> got(n, 0xEE);
+            const MemFault f = as.Read(a, got.data(), n, kind);
+            CHECK(f == expect, "step %d read result", step);
+            if (expect != MemFault::None) CHECK(AddressSpace::LastFault().addr == fa, "step %d read fault addr", step);
+            else for (size_t i = 0; i < n; ++i)
+                if (got[i] != model[(a + i) >> kPageShift].bytes[(a + i) & kPageMask]) {
+                    CHECK(false, "step %d byte %zu differs", step, i);
+                    break;
+                }
+            break;
+        }
+        }
+        if (step % 500 == 0) {
+            CHECK(as.MappedPages() == model.size(), "step %d page count %llu vs %zu", step,
+                  static_cast<unsigned long long>(as.MappedPages()), model.size());
+            // region query against the model for a few random pages
+            for (int q = 0; q < 8; ++q) {
+                const u64 pn = pick_page();
+                const RegionInfo ri = as.QueryRegion(pn << kPageShift);
+                auto it = model.find(pn);
+                CHECK(ri.mapped == (it != model.end()), "step %d query mapped", step);
+                CHECK(ri.base <= (pn << kPageShift) && (pn << kPageShift) < ri.base + ri.size, "step %d query contains", step);
+                if (it != model.end()) {
+                    // every page of the reported region must match; both neighbours must differ
+                    bool ok = true;
+                    for (u64 p = ri.base >> kPageShift; p < (ri.base + ri.size) >> kPageShift; ++p) {
+                        auto jt = model.find(p);
+                        ok &= jt != model.end() && jt->second.perm == it->second.perm && jt->second.tag == it->second.tag;
+                    }
+                    CHECK(ok, "step %d region uniform", step);
+                    auto edge = [&](u64 p) {
+                        auto jt = model.find(p);
+                        return jt != model.end() && jt->second.perm == it->second.perm && jt->second.tag == it->second.tag;
+                    };
+                    CHECK(!(ri.base > 0 && edge((ri.base >> kPageShift) - 1)), "step %d region maximal below", step);
+                    CHECK(!edge((ri.base + ri.size) >> kPageShift), "step %d region maximal above", step);
+                } else {
+                    auto lo = model.lower_bound(ri.base >> kPageShift);
+                    CHECK(lo == model.end() || lo->first >= (ri.base + ri.size) >> kPageShift, "step %d gap empty", step);
+                    CHECK(ri.base == 0 || model.count((ri.base >> kPageShift) - 1), "step %d gap maximal below", step);
+                    CHECK(ri.base + ri.size == as.limit() || model.count((ri.base + ri.size) >> kPageShift), "step %d gap maximal above", step);
+                }
+            }
+        }
+    }
+}
+
+void TestConcurrency() {
+    AddressSpace as(39);
+    as.MapNew(0x10000, 0x10000, PermRW);
+    std::atomic<bool> stop{false};
+    std::atomic<int> errors{0};
+    auto reader = [&](int id) {
+        std::mt19937 rng(id);
+        while (!stop) {
+            const u64 a = 0x10000 + id * 0x4000 + (rng() % (0x4000 - 8)); // each reader owns a slice: guest data races are the guest's own business
+            u64 v;
+            if (as.ReadValue(a, v) != MemFault::None) ++errors; // this range is never remapped
+            if (as.WriteValue<u64>(a & ~7ull, 0) != MemFault::None) ++errors;
+        }
+    };
+    auto mapper = [&] {
+        for (int i = 0; i < 3000; ++i) {
+            const u64 a = 0x100000 + (u64(i % 64) << kPageShift);
+            as.MapNew(a, kPageSize, PermRW);
+            as.Protect(a, kPageSize, PermR);
+            as.Unmap(a, kPageSize);
+        }
+    };
+    std::vector<std::thread> ts;
+    for (int i = 0; i < 3; ++i) ts.emplace_back(reader, i);
+    std::thread m(mapper);
+    m.join();
+    stop = true;
+    for (auto& t : ts) t.join();
+    CHECK(errors == 0, "concurrent access errors: %d", errors.load());
+    CHECK(as.MappedPages() == 16, "back to the original mapping");
+}
+
+// The CPU interpreter running on the real memory manager: fetch/load/store permission faults.
+void TestWithInterpreter() {
+    using namespace nexus::cpu;
+    const u32 STR_X0_X1 = 0xF9000020, LDR_X2_X3 = 0xF9400062, SVC0 = 0xD4000001; // from llvm-mc
+    AddressSpace as(39);
+    as.MapNew(0x400000, 0x1000, PermRX);   // code
+    as.MapNew(0x500000, 0x1000, PermRW);   // data
+    as.MapNew(0x600000, 0x1000, PermRW);   // read-only data (filled while writable below)
+    const u32 prog[] = {STR_X0_X1, LDR_X2_X3, SVC0};
+    // The loader writes code while the page is still writable.
+    as.Protect(0x400000, 0x1000, PermRW);
+    for (int i = 0; i < 3; ++i) as.WriteValue<u32>(0x400000 + 4 * i, prog[i]);
+    as.Protect(0x400000, 0x1000, PermRX);
+    as.WriteValue<u64>(0x600000, 0x0123456789ABCDEFull);
+    as.Protect(0x600000, 0x1000, PermR);
+
+    Interpreter cpu(as);
+    auto& s = cpu.state();
+    s.pc = 0x400000; s.x[0] = 0xDEAD; s.x[1] = 0x500008; s.x[3] = 0x600000;
+    HaltInfo h = cpu.Run(10);
+    CHECK(h.reason == Halt::Svc && s.x[2] == 0x0123456789ABCDEFull, "store, load and svc through AddressSpace");
+    u64 v = 0;
+    as.ReadValue(0x500008, v);
+    CHECK(v == 0xDEAD, "store landed");
+
+    s.pc = 0x400000; s.x[1] = 0x600000; // store into the read-only page
+    h = cpu.Run(10);
+    CHECK(h.reason == Halt::MemoryFault && h.fault == MemFault::Permission && h.access == Access::Write &&
+              h.addr == 0x600000 && s.pc == 0x400000, "write to read-only data faults at the instruction");
+
+    s.pc = 0x400000; s.x[1] = 0x500000 + 0x1000 - 4; // store crosses into an unmapped page
+    h = cpu.Run(10);
+    CHECK(h.reason == Halt::MemoryFault && h.fault == MemFault::Unmapped, "store across the end of the mapping faults");
+    CHECK(AddressSpace::LastFault().addr == 0x501000, "precise fault address is the first unmapped byte");
+    s.x[1] = 0x500000 + 0x1000 - 4;
+    u32 tail = 0xFFFFFFFF;
+    as.ReadValue(0x500000 + 0x1000 - 4, tail); // nothing was partly written
+    CHECK(tail == 0, "no partial store");
+
+    s.pc = 0x500000; // fetch from a data page without X
+    h = cpu.Run(10);
+    CHECK(h.reason == Halt::MemoryFault && h.access == Access::Execute && h.fault == MemFault::Permission, "fetch from non-executable page");
+    s.pc = 0x700000; // fetch from nothing
+    h = cpu.Run(10);
+    CHECK(h.reason == Halt::MemoryFault && h.access == Access::Execute && h.fault == MemFault::Unmapped, "fetch from unmapped memory");
+}
+} // namespace
+
+struct Timed {
+    const char* name; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    explicit Timed(const char* n) : name(n) {}
+    ~Timed() {
+        if (std::getenv("NEXUS_TEST_TIMING"))
+            std::printf("  %-12s %.2fs\n", name, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+};
+
+int main() {
+    TestBasics();
+    TestAtomicAccess();
+    TestMapRules();
+    TestAliasing();
+    TestQueryRegion();
+    TestObserver();
+    TestHighAddressesAndPruning();
+    { Timed t("random"); for (unsigned seed = 1; seed <= 8; ++seed) TestRandomVsModel(seed); }
+    { Timed t("concurrency"); TestConcurrency(); }
+    TestWithInterpreter();
+    std::printf("memory: %d checks, %d failures\n", g_checks, g_fail);
+    return g_fail ? 1 : 0;
+}
