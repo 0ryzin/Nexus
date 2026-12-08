@@ -31,7 +31,10 @@ async def main():
         b = await pw.chromium.launch(executable_path="/usr/bin/google-chrome")
         pg = await b.new_page(viewport={"width": 1280, "height": 800})
         pg.on("pageerror", lambda e: errs.append(str(e)))
-        await pg.route("https://images.gamebanana.com/**", lambda r: r.fulfill(status=200, content_type="image/svg+xml", body='<svg xmlns="http://www.w3.org/2000/svg" width="16" height="9"/>'))
+        # 0.9.12: pictures come through NEXUS (/api/gamebanana/img, gamebanana_img.go; tested in Go);
+        # here the relay answers with a stand-in picture, and a direct load from GameBanana would fail
+        await pg.route("**/api/gamebanana/img?*", lambda r: r.fulfill(status=200, content_type="image/svg+xml", body='<svg xmlns="http://www.w3.org/2000/svg" width="16" height="9"/>'))
+        await pg.route("https://images.gamebanana.com/**", lambda r: r.abort())
         await pg.route("**/api/games/*/gamebanana?*", lambda r: r.fulfill(status=200, content_type="application/json", body=json.dumps(
             {"gameId": 7, "gameName": "Alpha Quest", "complete": True, "mods": MODS})))
         await pg.route("**/api/gamebanana/mod/100*", lambda r: r.fulfill(status=200, content_type="application/json", body=json.dumps(PAGE)))
