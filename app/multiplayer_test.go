@@ -248,3 +248,48 @@ func TestMultiplayerSameAndShortNames(t *testing.T) {
 		t.Fatalf("members %v", names)
 	}
 }
+
+// 0.9.12: "Could not connect" says which part did not answer: NEXUS on the host answered but the
+// game connection did not (a firewall on the session port), or the host could not be reached.
+func TestMultiplayerNoAnswerExplained(t *testing.T) {
+	host, key := mpApp(t)
+	guest, _ := mpApp(t)
+	for _, a := range []*App{host, guest} {
+		a.MP.beaconPort = 24994
+	}
+	host.MP.targets = []string{"127.0.0.1"}
+	if err := guest.MP.Scan(10 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.MP.Host(MPHostOptions{Name: "Blocked", GameKey: key, Visible: true, Nickname: "Ann1"}); err != nil {
+		t.Fatal(err)
+	}
+	mpWait(t, "session discovered", func() bool { return len(guest.MP.Status().Discovered) == 1 })
+	d := guest.MP.Status().Discovered[0]
+	if ms, err := guest.MP.MeasureLatency(d.ID); err != nil {
+		t.Fatalf("echo before: %d %v", ms, err)
+	}
+	// the game connection is blocked: the session port does not answer (here: the guest is
+	// pointed at a port nobody serves), while NEXUS on the host still answers the echo
+	guest.MP.mu.Lock()
+	guest.MP.found[d.ID].s.Port = 25998
+	guest.MP.mu.Unlock()
+	if _, err := guest.MP.Join(MPJoinOptions{SessionID: d.ID, Nickname: "Bob1"}); err != nil {
+		t.Fatal(err)
+	}
+	mpWait(t, "join failed", func() bool { return guest.MP.Status().State == "error" })
+	if e := guest.MP.Status().Error; !strings.Contains(e, "answered, but the game connection") || !strings.Contains(e, "firewall") {
+		t.Fatalf("blocked port: %q (host %+v)", e, host.MP.Status())
+	}
+	// the host is gone altogether (its NEXUS no longer answers): not reachable
+	host.MP.Leave()
+	if _, err := guest.MP.Join(MPJoinOptions{SessionID: d.ID, Nickname: "Bob1"}); err != nil {
+		t.Fatal(err)
+	}
+	mpWait(t, "join failed again", func() bool { s := guest.MP.Status(); return s.State == "error" && strings.Contains(s.Error, "could not be reached") })
+	// a session typed in by address keeps the general explanation
+	if _, err := guest.MP.Join(MPJoinOptions{Address: "127.0.0.1", Port: 25999, Nickname: "Bob1"}); err != nil {
+		t.Fatal(err)
+	}
+	mpWait(t, "manual join failed", func() bool { s := guest.MP.Status(); return s.State == "error" && strings.Contains(s.Error, "did not answer") })
+}

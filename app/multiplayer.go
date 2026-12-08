@@ -692,10 +692,21 @@ func (m *Multiplayer) monitor(stop chan struct{}) {
 				rh.Room(RoomRequest{Action: "leave"})
 				rh.Room(RoomRequest{Action: "join", Nickname: m.lastJoin.nick, Address: m.lastJoin.addr, Port: m.lastJoin.port, Password: m.lastJoin.password})
 				joinStart = time.Now()
+			case st.Error == "no-answer" || st.Error == "" && time.Since(joinStart) > mpJoinTimeout:
+				// say which part did not answer (0.9.12): NEXUS on the host (the echo) or only
+				// the game connection. The check runs without the lock.
+				sess := m.session
+				m.mu.Unlock()
+				why := m.diagnoseNoAnswer(sess)
+				m.mu.Lock()
+				if m.role == "guest" && m.state == "joining" {
+					m.failLocked(rh, "no-answer")
+					if why != "" {
+						m.errText = why
+					}
+				}
 			case st.Error != "":
 				m.failLocked(rh, st.Error)
-			case time.Since(joinStart) > mpJoinTimeout:
-				m.failLocked(rh, "no-answer")
 			}
 		case m.state == "connected" && st.State != "joined":
 			code := firstNonEmpty(st.Error, "lost-connection")
@@ -728,6 +739,27 @@ func (m *Multiplayer) reconnectsNow() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.reconns
+}
+
+// diagnoseNoAnswer explains a join that got no answer. A session found on the local network
+// came with its host's echo running: if NEXUS on the host answers the echo but the game
+// connection did not, the session port is blocked or the session closed; if nothing answers, the
+// host cannot be reached from here. Sessions joined by address or invite have no echo to ask.
+func (m *Multiplayer) diagnoseNoAnswer(s *MPSession) string {
+	if s == nil || s.ID == "manual" || s.ID == "" {
+		return ""
+	}
+	m.mu.Lock()
+	_, discovered := m.found[s.ID]
+	port := m.beaconPort + 1
+	m.mu.Unlock()
+	if !discovered {
+		return ""
+	}
+	if _, err := Ping(s.Address, port, 900*time.Millisecond); err == nil {
+		return fmt.Sprintf("NEXUS on %s answered, but the game connection (UDP port %d) did not. Usually the host's firewall blocks the NEXUS Engine: on the host, allow it through the firewall for private networks (Windows asks the first time a session is opened), or check that the session is still open.", s.Address, s.Port)
+	}
+	return fmt.Sprintf("The host at %s could not be reached. Check that both devices are on the same network (guest Wi-Fi and some routers keep devices apart) and that the host's firewall allows NEXUS.", s.Address)
 }
 
 // failLocked ends the session with the reason in words (the monitor holds m.mu).
