@@ -121,6 +121,65 @@ Inst DecodeExtract(u32 w) {
     return Ok(w, "ext", VClass::Extract);
 }
 
+
+// 0 Q U 01110 size 10000 opcode 10 Rn Rd
+Inst DecodeTwoRegMisc(u32 w) {
+    const bool q = Bit(w, 30), u = Bit(w, 29);
+    const u32 size = Bits(w, 23, 22), opcode = Bits(w, 16, 12);
+    const bool sz = size & 1, hi = size >> 1;
+    const char* name = "simd two-register misc";
+    auto any = [&] { return size != 3 || q; };
+    auto fpok = [&] { return !(sz && !q); }; // double precision needs the 128-bit form
+    bool ok = false;
+    switch (opcode) {
+    case 0: ok = u ? size <= 1 : size <= 2; break;               // REV32 / REV64
+    case 1: ok = !u && size == 0; break;                         // REV16
+    case 2: ok = size <= 2; break;                               // SADDLP / UADDLP
+    case 3: ok = any(); break;                                   // SUQADD / USQADD
+    case 4: ok = size <= 2; break;                               // CLS / CLZ
+    case 5: ok = !u ? size == 0 : size <= 1; break;              // CNT ; NOT / RBIT
+    case 6: ok = size <= 2; break;                               // SADALP / UADALP
+    case 7: ok = any(); break;                                   // SQABS / SQNEG
+    case 8: case 9: ok = any(); break;                           // CMGT/CMGE, CMEQ/CMLE (zero)
+    case 10: ok = !u && any(); break;                            // CMLT (zero)
+    case 11: ok = any(); break;                                  // ABS / NEG
+    case 12: case 13: ok = hi && fpok(); break;                  // FCMGT/FCMGE, FCMEQ/FCMLE (zero)
+    case 14: ok = !u && hi && fpok(); break;                     // FCMLT (zero)
+    case 15: ok = hi && fpok(); break;                           // FABS / FNEG
+    case 18: ok = size <= 2; break;                              // XTN / SQXTUN
+    case 19: ok = u && size <= 2; break;                         // SHLL
+    case 20: ok = size <= 2; break;                              // SQXTN / UQXTN
+    case 22: ok = u ? size == 1 : size <= 1; break;              // FCVTXN ; FCVTN
+    case 23: ok = !u && !hi; break;                              // FCVTL
+    case 24: ok = (u ? !hi : true) && fpok(); break;             // FRINTN/FRINTP ; FRINTA
+    case 25: case 26: case 27: ok = fpok(); break;               // FRINTM/Z/X/I, FCVTxx
+    case 28: ok = hi ? (size == 2) : fpok(); break;              // FCVTAx ; URECPE / URSQRTE
+    case 29: ok = fpok(); break;                                 // SCVTF/UCVTF, FRECPE/FRSQRTE
+    case 30: case 31:
+        if (!hi && fpok()) return Unsup(w, "FRINT32/64 (FEAT_FRINTTS)");
+        if (opcode == 31 && u && hi && fpok()) ok = true;        // FSQRT
+        break;
+    default: ok = false;
+    }
+    return ok ? Ok(w, name, VClass::TwoRegMisc) : Undef(w);
+}
+
+// 0 Q U 01110 size 11000 opcode 10 Rn Rd
+Inst DecodeAcrossLanes(u32 w) {
+    const bool q = Bit(w, 30), u = Bit(w, 29);
+    const u32 size = Bits(w, 23, 22), opcode = Bits(w, 16, 12);
+    bool ok;
+    switch (opcode) {
+    case 0x03: case 0x0A: case 0x1A: ok = size <= 2 && !(size == 2 && !q); break;
+    case 0x1B: ok = !u && size <= 2 && !(size == 2 && !q); break;
+    case 0x0C: case 0x0F:
+        if (!u) return (size & 1) ? Undef(w) : Unsup(w, "half-precision across lanes (FEAT_FP16)");
+        ok = !(size & 1) && q; break;   // FMAXNMV/FMINNMV/FMAXV/FMINV: 4S only
+    default: ok = false;
+    }
+    return ok ? Ok(w, "simd across lanes", VClass::AcrossLanes) : Undef(w);
+}
+
 } // namespace
 
 Inst DecodeSimd(u32 w) {
@@ -152,8 +211,8 @@ Inst DecodeSimd(u32 w) {
         if (M(op1, "0x") && M(op2, "10xx") && M(op3, "xxx00xxx1")) return Unsup(w, "Advanced SIMD three same FP16");
         if (M(op1, "0x") && M(op2, "1111") && M(op3, "00xxxxx10")) return Unsup(w, "Advanced SIMD two-register misc FP16");
         if (M(op1, "0x") && M(op2, "x0xx") && M(op3, "xxx1xxxx1")) return Unsup(w, "Advanced SIMD three-register extension");
-        if (M(op1, "0x") && M(op2, "x100") && M(op3, "00xxxxx10")) return Unsup(w, "Advanced SIMD two-register misc");
-        if (M(op1, "0x") && M(op2, "x110") && M(op3, "00xxxxx10")) return Unsup(w, "Advanced SIMD across lanes");
+        if (M(op1, "0x") && M(op2, "x100") && M(op3, "00xxxxx10")) return DecodeTwoRegMisc(w);
+        if (M(op1, "0x") && M(op2, "x110") && M(op3, "00xxxxx10")) return DecodeAcrossLanes(w);
         if (M(op1, "0x") && M(op2, "x1xx") && M(op3, "xxxxxxx00")) return Unsup(w, "Advanced SIMD three different");
         if (M(op1, "0x") && M(op2, "x1xx") && M(op3, "xxxxxxxx1")) return DecodeThreeSame(w);
         if (M(op1, "10") && M(op2, "0000") && M(op3, "xxxxxxxx1")) return DecodeModImm(w);

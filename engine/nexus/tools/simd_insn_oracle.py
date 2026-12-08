@@ -112,6 +112,17 @@ def expect(word, text, fpcr, x1, n, m, d):
     ops = [o.strip() for o in re.split(r",\s*(?![^\[]*\])", rest)]
     q = (word >> 30) & 1
     v0, x0, fpsr = None, X0_INIT, 0
+    r2 = None
+    if re.match(r"v\d+\.", ops[0]) and len(ops) >= 2 and re.match(r"v\d+\.\d+[bhsd]$", ops[1]) and mn not in ('mov', 'dup', 'orr', 'bic', 'movi', 'mvni', 'fmov') and (len(ops) == 2 or ops[2].startswith('#0') or mn.startswith('shll')):
+        if mn.startswith('shll'): ops = ops[:2]
+        t = two_reg(mn, ops, word, fpcr, n, d)
+        if t is None: return None
+        v, fl = t
+        return v, x0, fl
+    if len(ops) == 2 and re.match(r"[bhsd]0$", ops[0]) and re.match(r"v\d+\.\d+[bhsd]$", ops[1]) and mn.endswith('v'):
+        t = across(mn, ops, word, fpcr, n)
+        if t is None: return None
+        return t[0], x0, t[1]
     # ---- three-register, same arrangement
     if len(ops) == 3 and all(re.match(r"v\d+\.\d+[bhsd]$", o) for o in ops) and mn not in ('zip1', 'zip2', 'uzp1', 'uzp2', 'trn1', 'trn2'):
         cnt, bits = parse_vec(ops[0])
@@ -227,6 +238,142 @@ def expect(word, text, fpcr, x1, n, m, d):
         return r & ((1 << total) - 1), x0, 0
     return None
 
+
+def clz(x, bits):
+    n = 0
+    for b in range(bits - 1, -1, -1):
+        if (x >> b) & 1: break
+        n += 1
+    return n
+
+def cls(x, bits):
+    top = (x >> (bits - 1)) & 1
+    n = 0
+    for b in range(bits - 2, -1, -1):
+        if ((x >> b) & 1) != top: break
+        n += 1
+    return n
+
+def two_reg(mn, ops, word, fpcr, n, d):
+    """-> (v0, flags) or None"""
+    q = (word >> 30) & 1
+    if not (len(ops) >= 2 and ops[0].startswith('v') and ops[1].startswith('v')): return None
+    dcnt, dbits = parse_vec(ops[0]); scnt, sbits = parse_vec(ops[1])
+    nl = lanes_of(n, scnt, sbits)
+    total_bits = 64 * (1 + q)
+    mask128 = (1 << 128) - 1
+    qc = False
+    res = None
+    f = 's' if sbits == 32 and mn.startswith('f') or mn in ('scvtf', 'ucvtf') and sbits == 32 else ('d' if sbits == 64 else None)
+    one = lambda x: x
+    if mn in ('rev64', 'rev32', 'rev16'):
+        cont = int(mn[3:]) // sbits
+        res = [nl[(k // cont) * cont + (cont - 1 - k % cont)] for k in range(scnt)]
+    elif mn in ('saddlp', 'uaddlp', 'sadalp', 'uadalp'):
+        dl = lanes_of(d, dcnt, dbits)
+        res = []
+        for k in range(dcnt):
+            x, y = nl[2 * k], nl[2 * k + 1]
+            if mn[0] == 's': x, y = sgn(x, sbits), sgn(y, sbits)
+            t = x + y
+            if 'alp' in mn: t += sgn(dl[k], dbits) if mn[0] == 's' else dl[k]
+            res.append(t)
+        return join(res, dbits), 0
+    elif mn in ('suqadd', 'usqadd'):
+        dl = lanes_of(d, scnt, sbits)
+        res = []
+        for k in range(scnt):
+            if mn == 'suqadd': t, sa = sat(sgn(dl[k], sbits) + nl[k], sbits, True)
+            else: t, sa = sat(dl[k] + sgn(nl[k], sbits), sbits, False)
+            qc |= sa; res.append(t)
+        return join(res, sbits), QC if qc else 0
+    elif mn == 'cls': res = [cls(x, sbits) for x in nl]
+    elif mn == 'clz': res = [clz(x, sbits) for x in nl]
+    elif mn == 'cnt': res = [bin(x).count('1') for x in nl]
+    elif mn == 'mvn': res = [~x for x in nl]
+    elif mn == 'rbit': res = [int(format(x, '08b')[::-1], 2) for x in nl]
+    elif mn in ('sqabs', 'sqneg'):
+        res = []
+        for x in nl:
+            t, sa = sat(abs(sgn(x, sbits)) if mn == 'sqabs' else -sgn(x, sbits), sbits, True); qc |= sa; res.append(t)
+        return join(res, sbits), QC if qc else 0
+    elif mn in ('cmgt', 'cmge', 'cmeq', 'cmle', 'cmlt') and ops[2] == '#0':
+        t = {'cmgt': lambda x: x > 0, 'cmge': lambda x: x >= 0, 'cmeq': lambda x: x == 0, 'cmle': lambda x: x <= 0, 'cmlt': lambda x: x < 0}[mn]
+        res = [-1 if t(sgn(x, sbits)) else 0 for x in nl]
+    elif mn == 'abs': res = [abs(sgn(x, sbits)) for x in nl]
+    elif mn == 'neg': res = [-sgn(x, sbits) for x in nl]
+    elif mn in ('xtn', 'xtn2', 'sqxtn', 'sqxtn2', 'uqxtn', 'uqxtn2', 'sqxtun', 'sqxtun2'):
+        out = []
+        for x in nl:
+            if mn.startswith('xtn'): out.append(x)
+            elif mn.startswith('sqxtun'): t, sa = sat(sgn(x, sbits), sbits // 2, False); qc |= sa; out.append(t)
+            elif mn.startswith('sqxtn'): t, sa = sat(sgn(x, sbits), sbits // 2, True); qc |= sa; out.append(t)
+            else: t, sa = sat(x, sbits // 2, False); qc |= sa; out.append(t)
+        low = join(out, sbits // 2)
+        if mn.endswith('2'): v = (d & ((1 << 64) - 1)) | (low << 64)
+        else: v = low
+        return v, QC if qc else 0
+    elif mn in ('shll', 'shll2'):
+        src = nl[scnt // 2:] if mn.endswith('2') else nl[:scnt // 2] if scnt > 8 else nl
+        src = nl[:dcnt] if not mn.endswith('2') else nl[dcnt:]
+        return join([x << sbits for x in src], dbits), 0
+    elif mn in ('fabs', 'fneg'):
+        sb = 1 << (sbits - 1)
+        res = [(x & ~sb) if mn == 'fabs' else (x ^ sb) for x in nl]
+    elif mn == 'fsqrt' and f:
+        res, fl = zip(*[O.op_sqrt(f, x, fpcr) for x in nl]); return join(list(res), sbits), functools_or(fl)
+    elif mn in ('frintn', 'frintp', 'frintm', 'frintz', 'frinta', 'frintx', 'frinti') and f:
+        rm = {'frintn': 0, 'frintp': 1, 'frintm': 2, 'frintz': 3, 'frinta': 4, 'frintx': O.rmode(fpcr), 'frinti': O.rmode(fpcr)}[mn]
+        res, fl = zip(*[O.op_roundint(f, x, fpcr, rm, mn == 'frintx') for x in nl]); return join(list(res), sbits), functools_or(fl)
+    elif re.match(r"fcvt[nmpza][su]$", mn) and f:
+        rm = {'n': 0, 'p': 1, 'm': 2, 'z': 3, 'a': 4}[mn[4]]
+        res, fl = zip(*[O.op_tofixed(f, x, fpcr, 0, mn[5] == 'u', sbits, rm) for x in nl]); return join(list(res), sbits), functools_or(fl)
+    elif mn in ('scvtf', 'ucvtf') and f:
+        res, fl = zip(*[O.op_fromfixed(f, x, fpcr, 0, mn == 'ucvtf', sbits, O.rmode(fpcr)) for x in nl]); return join(list(res), sbits), functools_or(fl)
+    elif mn in ('fcmgt', 'fcmge', 'fcmeq', 'fcmle', 'fcmlt') and f and ops[2].startswith('#0'):
+        res, fl = [], []
+        for x in nl:
+            c, fx = O.op_compare(f, x, 0, fpcr, mn != 'fcmeq')
+            t = {'fcmgt': c == 2, 'fcmge': c in (6, 2), 'fcmeq': c == 6, 'fcmle': c in (6, 8), 'fcmlt': c == 8}[mn]
+            res.append(-1 if t else 0); fl.append(fx)
+        return join(res, sbits), functools_or(fl)
+    elif mn in ('fcvtn', 'fcvtn2'):
+        g = 'h' if dbits == 16 else 's'
+        out, fl = zip(*[O.op_convert(f if sbits != 16 else 'h', g, x, fpcr) for x in nl])
+        low = join(list(out), dbits)
+        return ((d & ((1 << 64) - 1)) | (low << 64) if mn.endswith('2') else low), functools_or(fl)
+    elif mn in ('fcvtl', 'fcvtl2'):
+        src = nl[dcnt:] if mn.endswith('2') else nl[:dcnt]
+        g = 's' if dbits == 32 else 'd'
+        fsrc = 'h' if sbits == 16 else 's'
+        out, fl = zip(*[O.op_convert(fsrc, g, x, fpcr) for x in src])
+        return join(list(out), dbits), functools_or(fl)
+    if res is None: return None
+    return join(res, sbits), 0
+
+def functools_or(fl):
+    r = 0
+    for x in fl: r |= x
+    return r
+
+def across(mn, ops, word, fpcr, n):
+    if not re.match(r"[bhsd]0$", ops[0]): return None
+    cnt, bits = parse_vec(ops[1])
+    nl = lanes_of(n, cnt, bits)
+    if mn in ('fmaxnmv', 'fminnmv', 'fmaxv', 'fminv'):
+        if bits == 16: return None
+        num = 'nm' in mn; mx = mn.startswith('fmax')
+        g = lambda x, y: O.op_maxmin('s', x, y, fpcr, mx, num)
+        r1, f1 = g(nl[0], nl[1]); r2, f2 = g(nl[2], nl[3]); r, f3 = g(r1, r2)
+        return r, f1 | f2 | f3
+    uns = mn[0] == 'u'
+    vals = [x if uns else sgn(x, bits) for x in nl]
+    if mn in ('saddlv', 'uaddlv'): return sum(vals) & ((1 << (2 * bits)) - 1), 0
+    if mn == 'addv': return sum(vals) & ((1 << bits) - 1), 0
+    if mn in ('smaxv', 'umaxv'): return max(vals) & ((1 << bits) - 1), 0
+    if mn in ('sminv', 'uminv'): return min(vals) & ((1 << bits) - 1), 0
+    return None
+
 def rand_int(rnd, bits):
     k = rnd.randrange(8)
     mk = (1 << bits) - 1
@@ -248,7 +395,7 @@ def rand_vec(rnd, fp=None):
 def words(rnd, count):
     ws = []
     for _ in range(count):
-        c = rnd.randrange(10)
+        c = rnd.randrange(14)
         q = rnd.getrandbits(1); u = rnd.getrandbits(1)
         if c < 5:
             ws.append(0x0E200400 | q << 30 | u << 29 | rnd.getrandbits(2) << 22 | 2 << 16 | rnd.randrange(32) << 11 | 1 << 5)
@@ -258,6 +405,10 @@ def words(rnd, count):
             ws.append(0x0F000400 | q << 30 | u << 29 | rnd.randrange(8) << 16 | rnd.randrange(16) << 12 | rnd.getrandbits(1) << 11 | rnd.randrange(32) << 5)
         elif c == 8:
             ws.append(0x0E000800 | q << 30 | rnd.getrandbits(2) << 22 | 2 << 16 | rnd.randrange(8) << 12 | 1 << 5)
+        elif c in (10, 11):
+            ws.append(0x0E200800 | q << 30 | u << 29 | rnd.getrandbits(2) << 22 | rnd.randrange(32) << 12 | 1 << 5)
+        elif c == 12:
+            ws.append(0x0E300800 | q << 30 | u << 29 | rnd.getrandbits(2) << 22 | rnd.randrange(32) << 12 | 1 << 5)
         else:
             ws.append(0x2E000000 | q << 30 | 2 << 16 | rnd.randrange(16) << 11 | 1 << 5)
     return sorted(set(ws))
