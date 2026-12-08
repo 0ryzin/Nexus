@@ -19,7 +19,7 @@ const (
 )
 
 // AppVersion is overridden at build time with -ldflags "-X main.AppVersion=..."
-var AppVersion = "0.9.11-dev"
+var AppVersion = "0.9.12-dev"
 
 // AppCommit: the NEXUS source commit of this build (set by CI with -ldflags -X main.AppCommit)
 var AppCommit = "" // release builds set it from VERSION (-ldflags -X main.AppVersion)

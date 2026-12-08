@@ -2,9 +2,28 @@
 
 All notable NEXUS changes will be recorded here.
 
-NEXUS is in preview. **0.9.10** is the latest private test build; **0.9.11** is in development; **1.0.0** is a future milestone and has not been released. Version history: [VERSIONING.md](VERSIONING.md).
+NEXUS is in preview. **0.9.11** is the latest private test build; **0.9.12** is in development; **1.0.0** is a future milestone and has not been released. Version history: [VERSIONING.md](VERSIONING.md).
 
-## 0.9.11 — in development (not released)
+## 0.9.12 — in development (not released)
+
+Nothing below has been run on real hardware or with a real game by the author.
+
+- **Independent profiles verified**: a two-profile test on an isolated folder (customise A, B keeps
+  the default, restart, a new user gets the default) passes (`profile_independence.py`).
+- **Cloud sync false conflict (Steam Deck)**: a user's chosen controller and engine input profile
+  are no longer synchronised; stale conflicts clear themselves; real ones are kept. Each conflict
+  logs its reason.
+- **Linux AppImage: GameBanana pictures** load (fetched by NEXUS); the AppImage bundles GLib's TLS
+  module so its web view has HTTPS on SteamOS.
+- **Game version** shows the installed update's version ("1.0.1 (update; game 1.0.0)").
+- **Multiplayer "Could not connect"** says whether the host was unreachable or its game port blocked.
+- **Benchmark recorder** (Performance monitor): sustained runs with per-frame times, 1%/0.1% lows,
+  hitches, CPU/GPU/RAM; saved as files for A B B A comparisons. No benchmark numbers yet.
+- **NEXUS 3D Mii**: Miis drawn in 3D with NEXUS's own models in the editor and "View in 3D".
+- **UI test harness** refuses non-portable data folders (the cause of the four "local failures").
+- Research: docs/RESEARCH-0.9.12.md (Longshot, Savage Wind, TotK Recomp; XeSS route; frame limits).
+
+## 0.9.11 — private test build (not published)
 
 Nothing below has been run on real hardware or with a real game by the author.
 

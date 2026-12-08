@@ -286,10 +286,16 @@ func TestMultiplayerNoAnswerExplained(t *testing.T) {
 	if _, err := guest.MP.Join(MPJoinOptions{SessionID: d.ID, Nickname: "Bob1"}); err != nil {
 		t.Fatal(err)
 	}
-	mpWait(t, "join failed again", func() bool { s := guest.MP.Status(); return s.State == "error" && strings.Contains(s.Error, "could not be reached") })
+	mpWait(t, "join failed again", func() bool {
+		s := guest.MP.Status()
+		return s.State == "error" && strings.Contains(s.Error, "could not be reached")
+	})
 	// a session typed in by address keeps the general explanation
 	if _, err := guest.MP.Join(MPJoinOptions{Address: "127.0.0.1", Port: 25999, Nickname: "Bob1"}); err != nil {
 		t.Fatal(err)
 	}
-	mpWait(t, "manual join failed", func() bool { s := guest.MP.Status(); return s.State == "error" && strings.Contains(s.Error, "did not answer") })
+	mpWait(t, "manual join failed", func() bool {
+		s := guest.MP.Status()
+		return s.State == "error" && strings.Contains(s.Error, "did not answer")
+	})
 }
