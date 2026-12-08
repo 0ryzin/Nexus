@@ -2197,6 +2197,16 @@ func (s *Server) routes() {
 		}
 		writeJSON(w, res)
 	})
+	// GameBanana pictures through NEXUS (gamebanana_img.go: the Linux web view cannot rely on its own HTTPS)
+	m.HandleFunc("GET /api/gamebanana/img", func(w http.ResponseWriter, r *http.Request) {
+		p, err := a.GameBanana.Image(r.URL.Query().Get("u"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Cache-Control", "max-age=604800")
+		http.ServeFile(w, r, p)
+	})
 	m.HandleFunc("GET /api/gamebanana/mod/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := atoi64(r.PathValue("id"))
 		if id <= 0 {

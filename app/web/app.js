@@ -4046,7 +4046,7 @@ const GBBrowser = {
     this.el.replaceChildren(this.head(`GameBanana: ${g?.title || ''}`, this.gameName ? `GameBanana game: ${this.gameName}` : ''), h('div', { class: 'gbx-bar' }, search), scroller);
     const card = m => {
       const c = h('button', { 'data-nav': true, class: 'gbx-card' },
-        h('div', { class: 'gbx-thumb' }, m.thumb ? h('img', { src: m.thumb, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }) : h('span', {}, m.name.slice(0, 1))),
+        h('div', { class: 'gbx-thumb' }, m.thumb ? h('img', { src: gbImg(m.thumb), alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }) : h('span', {}, m.name.slice(0, 1))),
         h('div', { class: 'gbx-meta' }, h('b', {}, m.name), h('span', {}, [m.author && 'by ' + m.author, m.category].filter(Boolean).join(' · ')),
           h('span', { class: 'gbx-stats' }, [m.likes ? `♥ ${m.likes}` : '', m.updated ? new Date(m.updated * 1000).toLocaleDateString() : ''].filter(Boolean).join('   ')),
           m.installed ? h('em', { class: 'gbx-inst' }, 'Installed') : ''));
@@ -4083,12 +4083,12 @@ const GBBrowser = {
     catch (e) { this.el.replaceChildren(this.head('GameBanana'), h('p', { class: 'note warn', style: 'padding:2em' }, e.message)); Nav.setFocus($('.gbx-back', this.el), { silent: true }); return; }
     const facts = [['Author', p.author], ['Version', p.version], ['Category', [p.category, p.subCategory].filter(Boolean).join(' › ')], ['Game', p.game],
       ['Updated', p.updated ? new Date(p.updated * 1000).toLocaleDateString() : ''], ['Likes', p.likes], ['Downloads', p.downloads]].filter(x => x[1]);
-    const hero = h('div', { class: 'gbx-hero' }, p.images?.[0] ? h('img', { src: p.images[0].full, alt: '', referrerpolicy: 'no-referrer' }) : '');
+    const hero = h('div', { class: 'gbx-hero' }, p.images?.[0] ? h('img', { src: gbImg(p.images[0].full), alt: '', referrerpolicy: 'no-referrer' }) : '');
     const gallery = h('div', { class: 'gbx-gallery', 'data-row': 'strict' });
     (p.images || []).forEach((im, i) => {
-      const b = h('button', { 'data-nav': true, class: 'gbx-shot' + (i === 0 ? ' sel' : ''), title: im.caption || '' }, h('img', { src: im.thumb, alt: im.caption || '', loading: 'lazy', referrerpolicy: 'no-referrer' }));
-      b.addEventListener('click', () => { $('img', hero)?.setAttribute('src', im.full); $$('.gbx-shot', gallery).forEach(x => x.classList.toggle('sel', x === b)); });
-      b.addEventListener('focus', () => { $('img', hero)?.setAttribute('src', im.full); $$('.gbx-shot', gallery).forEach(x => x.classList.toggle('sel', x === b)); });
+      const b = h('button', { 'data-nav': true, class: 'gbx-shot' + (i === 0 ? ' sel' : ''), title: im.caption || '' }, h('img', { src: gbImg(im.thumb), alt: im.caption || '', loading: 'lazy', referrerpolicy: 'no-referrer' }));
+      b.addEventListener('click', () => { $('img', hero)?.setAttribute('src', gbImg(im.full)); $$('.gbx-shot', gallery).forEach(x => x.classList.toggle('sel', x === b)); });
+      b.addEventListener('focus', () => { $('img', hero)?.setAttribute('src', gbImg(im.full)); $$('.gbx-shot', gallery).forEach(x => x.classList.toggle('sel', x === b)); });
       gallery.append(b);
     });
     const files = h('div', { class: 'gbx-files' });
@@ -5101,6 +5101,9 @@ const Controllers = {
   },
 };
 Screens.controllers = { onBack: () => goHome() };
+// GameBanana pictures come through NEXUS (gamebanana_img.go): the Linux web view (WebKitGTK in the
+// AppImage) could not load https:// pictures itself on SteamOS.
+function gbImg(u) { return u ? '/api/gamebanana/img?u=' + encodeURIComponent(u) : u; }
 async function ctlPatch(patch) { if (!S.profile) return; await patchProfile(S.profile.id, { controls: patch }); if (S.screen === 'controllers' && !Mapper.listening) Controllers.refreshList(); renderHints(); }
 
 // ---------- controller layout for games (Switch button -> physical position)

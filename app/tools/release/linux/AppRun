@@ -21,6 +21,9 @@ export GST_PLUGIN_SCANNER="$HERE/usr/lib/gstreamer-1.0/gst-plugin-scanner"
 # a registry of the bundled plugins only, per NEXUS version (a cache; rebuilt when missing)
 export GST_REGISTRY="${XDG_CACHE_HOME:-$HOME/.cache}/nexus/gstreamer-registry-$(basename "$(readlink -f "${APPIMAGE:-$0}")" | tr -c 'A-Za-z0-9._-' '_').bin"
 mkdir -p "$(dirname "$GST_REGISTRY")" 2>/dev/null
+# GLib's TLS module from the image (HTTPS in the web view; the system's may be elsewhere or a
+# different GLib version)
+[ -d "$HERE/usr/lib/gio/modules" ] && export GIO_MODULE_DIR="$HERE/usr/lib/gio/modules"
 export GDK_PIXBUF_MODULE_FILE="${GDK_PIXBUF_MODULE_FILE:-$HERE/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache}"
 export GSETTINGS_SCHEMA_DIR="$HERE/usr/share/glib-2.0/schemas${GSETTINGS_SCHEMA_DIR:+:$GSETTINGS_SCHEMA_DIR}"
 case ":$XDG_DATA_DIRS:" in *":$HERE/usr/share:"*) ;; *) export XDG_DATA_DIRS="$HERE/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" ;; esac

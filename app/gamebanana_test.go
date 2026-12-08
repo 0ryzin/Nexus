@@ -52,6 +52,11 @@ func TestGameBananaInstall(t *testing.T) {
 				{"_idRow": 5, "_sFile": "elsewhere.zip", "_nFilesize": 10, "_sDownloadUrl": base + "/dl/5"},
 				{"_idRow": 6, "_sFile": "http.zip", "_nFilesize": 10, "_sDownloadUrl": "http://gamebanana.com/dl/6"},
 			}})
+		case r.URL.Path == "/img/thumb.png":
+			w.Header().Set("Content-Type", "image/png")
+			w.Write([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"))
+		case r.URL.Path == "/img/page.html":
+			w.Write([]byte("<html>not a picture</html>"))
 		case r.URL.Path == "/dl/1":
 			w.Write(good)
 		case r.URL.Path == "/dl/7":
@@ -74,6 +79,18 @@ func TestGameBananaInstall(t *testing.T) {
 	a.Library.Scan()
 	g, _ := a.Library.Get("t-0100aaaa00010000")
 	a.GameBanana.client.Transport = srv.Client().Transport
+
+	// pictures are fetched by NEXUS (0.9.12), GameBanana only, pictures only, cached
+	if p, err := a.GameBanana.Image(srv.URL + "/img/thumb.png"); err != nil {
+		t.Fatalf("picture: %v", err)
+	} else if b, _ := os.ReadFile(p); !bytes.HasPrefix(b, []byte("\x89PNG")) {
+		t.Fatal("picture not cached")
+	}
+	for _, bad := range []string{srv.URL + "/img/page.html", "https://evil.example.org/x.png", "http://gamebanana.com/x.png", "file:///etc/passwd"} {
+		if _, err := a.GameBanana.Image(bad); err == nil {
+			t.Fatalf("%s accepted", bad)
+		}
+	}
 
 	res, err := a.GameBanana.Search(g.Title, g.TitleID, "", 1)
 	if err != nil || res.GameID != 7 || len(res.Mods) != 1 || res.Mods[0].Name != "Better Text" {

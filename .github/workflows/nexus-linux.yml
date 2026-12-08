@@ -294,7 +294,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev libgtk-3-dev patchelf file desktop-file-utils xvfb xauth imagemagick \
+            libwebkit2gtk-4.1-dev libgtk-3-dev glib-networking patchelf file desktop-file-utils xvfb xauth imagemagick \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-pulseaudio gstreamer1.0-tools \
             libfuse2t64 squashfs-tools zsync
           mkdir -p "$RUNNER_TEMP/tools"; cd "$RUNNER_TEMP/tools"
@@ -359,6 +359,10 @@ jobs:
           set -euo pipefail
           ai=$(ls out/NEXUS-*-Linux-${{ matrix.arch }}.AppImage)
           test -x "$ai"; file "$ai"
+          # HTTPS in the web view: GLib's TLS module is in the image and loads with its libraries
+          (cd "$RUNNER_TEMP" && rm -rf tlscheck && mkdir tlscheck && cd tlscheck && "$GITHUB_WORKSPACE/$ai" --appimage-extract >/dev/null \
+            && test -f squashfs-root/usr/lib/gio/modules/libgiognutls.so \
+            && ! LD_LIBRARY_PATH=squashfs-root/usr/lib ldd squashfs-root/usr/lib/gio/modules/libgiognutls.so | grep "not found")
           "$PWD/$ai" --engine-check "$RUNNER_TEMP/ai-check.json" || true
           cat "$RUNNER_TEMP/ai-check.json"
           python3 -c "import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r.get('ready') else 1)" "$RUNNER_TEMP/ai-check.json"

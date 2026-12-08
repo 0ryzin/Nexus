@@ -285,7 +285,17 @@ def make_appimage(st, root, out, name, arch, tools):
     # WebKitGTK and its helpers: deployed with their dependencies, then pointed at the image
     for lib in glob.glob(f"/usr/lib/{triple}/webkit2gtk-4.1/injected-bundle/*.so"):
         cmd += ["--library", lib]
+    # GLib's TLS module (glib-networking), for HTTPS inside the web view. Without it the bundled
+    # GLib looked where Ubuntu keeps the module; SteamOS / Arch keep it elsewhere, so WebKitGTK
+    # had no TLS there (0.9.12). AppRun points GIO_MODULE_DIR at the bundled copy.
+    tls = glob.glob(f"/usr/lib/{triple}/gio/modules/libgiognutls.so")
+    if not tls:
+        sys.exit("glib-networking is not installed: the AppImage would have no HTTPS in its web view")
+    cmd += ["--library", tls[0]]
     run(*cmd, env=env)
+    gio = os.path.join(appdir, "usr", "lib", "gio", "modules")
+    os.makedirs(gio, exist_ok=True)
+    shutil.copy2(tls[0], os.path.join(gio, "libgiognutls.so"))
     appimage_webkit(appdir, triple)
     for helper in glob.glob(os.path.join(appdir, "usr", "lib", triple, "webkit2gtk-4.1", "WebKit*Process")):
         run(tools["linuxdeploy"], "--appdir", appdir, "--executable", helper, env=env)
