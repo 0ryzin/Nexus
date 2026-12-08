@@ -124,7 +124,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
     ReadVBytes(i.rn, 16, a);
     ReadVBytes(i.rm, 16, b);
     ReadVBytes(i.rd, 16, d);
-    if (!q && i.vclass != VClass::Copy && i.vclass != VClass::TwoRegMisc && i.vclass != VClass::AcrossLanes) { std::memset(a + 8, 0, 8); std::memset(b + 8, 0, 8); }
+    if (!q && i.vclass != VClass::Copy && i.vclass != VClass::TwoRegMisc && i.vclass != VClass::AcrossLanes && i.vclass != VClass::ThreeDifferent && i.vclass != VClass::ShiftImm) { std::memset(a + 8, 0, 8); std::memset(b + 8, 0, 8); }
     u8 r[16] = {};
     bool write_dest = true;
 
@@ -513,6 +513,148 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
             else SetLane(acc, eb, 0, static_cast<u64>(best) & Mask(bits));
         }
         std::memcpy(r, acc, 16);
+        break;
+    }
+    case VClass::ThreeDifferent: {
+        const unsigned opcode = (w >> 12) & 15;
+        const unsigned eb = 1u << size, bits = eb * 8, n = 8 / eb; // n source lanes per 64 bits
+        const u8* an = q ? a + 8 : a;
+        const u8* bm = q ? b + 8 : b;
+        if (opcode == 4 || opcode == 6) { // ADDHN/RADDHN, SUBHN/RSUBHN (narrow to the high half of the sum)
+            u8 tmp[8] = {};
+            for (unsigned k = 0; k < n; ++k) {
+                const i128 x = Val(GetLane(a, 2 * eb, k), 2 * bits, false), y = Val(GetLane(b, 2 * eb, k), 2 * bits, false);
+                i128 t = opcode == 4 ? x + y : x - y;
+                if (u) t += static_cast<i128>(1) << (bits - 1);
+                SetLane(tmp, eb, k, static_cast<u64>(t >> bits) & Mask(bits));
+            }
+            if (q) { std::memcpy(r, d, 8); std::memcpy(r + 8, tmp, 8); } else std::memcpy(r, tmp, 8);
+            break;
+        }
+        if (opcode == 14) { // PMULL (8-bit)
+            for (unsigned k = 0; k < 8; ++k) {
+                const u64 x = an[k], y = bm[k];
+                u64 acc = 0;
+                for (unsigned t = 0; t < 8; ++t) if ((y >> t) & 1) acc ^= x << t;
+                SetLane(r, 2, k, acc & 0xFFFF);
+            }
+            break;
+        }
+        const unsigned wb = 2 * bits;
+        for (unsigned k = 0; k < n; ++k) {
+            const bool sg = !u;
+            const u64 wide_n = GetLane(a, 2 * eb, k), dd = GetLane(d, 2 * eb, k);
+            const i128 x = (opcode == 1 || opcode == 3) ? Val(wide_n, wb, sg) : Val(GetLane(an, eb, k), bits, sg);
+            const i128 y = Val(GetLane(bm, eb, k), bits, sg);
+            const i128 acc = Val(dd, wb, sg);
+            u64 v;
+            switch (opcode) {
+            case 0: case 1: v = static_cast<u64>(x + y); break;                          // ADDL, ADDW
+            case 2: case 3: v = static_cast<u64>(x - y); break;                          // SUBL, SUBW
+            case 5: v = static_cast<u64>(acc + (x > y ? x - y : y - x)); break;          // ABAL
+            case 7: v = static_cast<u64>(x > y ? x - y : y - x); break;                  // ABDL
+            case 8: v = static_cast<u64>(acc + x * y); break;                            // MLAL
+            case 10: v = static_cast<u64>(acc - x * y); break;                           // MLSL
+            case 12: v = static_cast<u64>(x * y); break;                                 // MULL
+            default: {                                                                  // 9, 11, 13: SQDMLAL, SQDMLSL, SQDMULL
+                bool sq1 = false;
+                const u64 prod = Sat(2 * x * y, wb, true, sq1);
+                if (sq1) qc = true;
+                if (opcode == 13) { v = prod; break; }
+                const i128 pv = SExt(prod, wb);
+                v = Sat(opcode == 9 ? SExt(dd, wb) + pv : SExt(dd, wb) - pv, wb, true, qc);
+            }
+            }
+            SetLane(r, 2 * eb, k, v & Mask(wb));
+        }
+        break;
+    }
+    case VClass::ShiftImm: {
+        const unsigned opcode = (w >> 11) & 31;
+        const unsigned immh = (w >> 19) & 15, immhb = (w >> 16) & 127;
+        const unsigned hs = 31 - __builtin_clz(immh); // log2 of the element size in bytes
+        const unsigned eb = 1u << hs, bits = eb * 8, lanes = total / eb;
+        const unsigned rshift = 2 * bits - immhb, lshift = immhb - bits;
+        const bool sg = !u;
+        switch (opcode) {
+        case 0x00: case 0x02: case 0x04: case 0x06: { // SHR, SRA, RSHR, RSRA
+            const bool acc = opcode & 2, rnd = opcode & 4;
+            for (unsigned k = 0; k < lanes; ++k) {
+                i128 v = Val(GetLane(a, eb, k), bits, sg);
+                if (rnd) v += static_cast<i128>(1) << (rshift - 1);
+                v >>= rshift;
+                u64 out = static_cast<u64>(v);
+                if (acc) out += GetLane(d, eb, k);
+                SetLane(r, eb, k, out & Mask(bits));
+            }
+            break;
+        }
+        case 0x08: // SRI
+            for (unsigned k = 0; k < lanes; ++k) {
+                const u64 m = rshift >= bits ? 0 : Mask(bits) >> rshift;
+                const u64 x = GetLane(a, eb, k), dd = GetLane(d, eb, k);
+                SetLane(r, eb, k, (dd & ~m & Mask(bits)) | ((rshift >= bits ? 0 : x >> rshift) & m));
+            }
+            break;
+        case 0x0A: // SHL / SLI
+            for (unsigned k = 0; k < lanes; ++k) {
+                const u64 x = GetLane(a, eb, k);
+                u64 v = (x << lshift) & Mask(bits);
+                if (u) v |= GetLane(d, eb, k) & ((u64{1} << lshift) - 1);
+                SetLane(r, eb, k, v);
+            }
+            break;
+        case 0x0C: case 0x0E: // SQSHLU ; SQSHL / UQSHL (immediate)
+            for (unsigned k = 0; k < lanes; ++k) {
+                const u64 x = GetLane(a, eb, k);
+                const bool in_signed = opcode == 0x0C || !u;
+                const i128 v = Val(x, bits, in_signed) << lshift;
+                SetLane(r, eb, k, Sat(v, bits, opcode == 0x0E && !u, qc));
+            }
+            break;
+        case 0x10: case 0x11: case 0x12: case 0x13: { // narrowing right shifts
+            u8 tmp[8] = {};
+            const bool rnd = opcode & 1;
+            const unsigned n = 8 / eb;
+            for (unsigned k = 0; k < n; ++k) {
+                const u64 x = GetLane(a, 2 * eb, k);
+                // source signedness: SHRN/RSHRN unsigned (plain truncation); SQSHRUN/SQRSHRUN signed;
+                // SQSHRN/SQRSHRN signed; UQSHRN/UQRSHRN unsigned
+                const bool src_signed = opcode < 0x12 ? u : !u;
+                i128 v = Val(x, 2 * bits, src_signed);
+                if (rnd) v += static_cast<i128>(1) << (rshift - 1);
+                v >>= rshift;
+                u64 out;
+                if (opcode < 0x12) out = u ? Sat(v, bits, false, qc) : static_cast<u64>(v) & Mask(bits);
+                else out = Sat(v, bits, sg, qc);
+                SetLane(tmp, eb, k, out);
+            }
+            if (q) { std::memcpy(r, d, 8); std::memcpy(r + 8, tmp, 8); } else std::memcpy(r, tmp, 8);
+            break;
+        }
+        case 0x14: { // SSHLL / USHLL
+            const u8* src = q ? a + 8 : a;
+            const unsigned n = 8 / eb;
+            for (unsigned k = 0; k < n; ++k)
+                SetLane(r, 2 * eb, k, static_cast<u64>(Val(GetLane(src, eb, k), bits, sg) << lshift) & Mask(2 * bits));
+            break;
+        }
+        case 0x1C: case 0x1F: { // fixed-point SCVTF/UCVTF, FCVTZS/FCVTZU
+            const bool dbl = immh >> 3;
+            const Fmt f = dbl ? Fmt::Double : Fmt::Single;
+            const unsigned fb = dbl ? 8 : 4, n = total / fb, ib = fb * 8, fbits = 2 * ib - immhb;
+            Ctx c;
+            c.fpcr = s_.fpcr;
+            for (unsigned k = 0; k < n; ++k) {
+                const u64 x = GetLane(a, fb, k);
+                SetLane(r, fb, k, opcode == 0x1C ? fp::FromFixed(f, x, fbits, u, ib, c.rmode(), c)
+                                                  : fp::ToFixed(f, x, fbits, u, ib, fp::Rnd::Zero, c));
+            }
+            flags = c.flags;
+            break;
+        }
+        default: return halt(Halt::Unsupported, i.name);
+        }
         break;
     }
     default:

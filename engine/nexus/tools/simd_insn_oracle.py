@@ -112,6 +112,16 @@ def expect(word, text, fpcr, x1, n, m, d):
     ops = [o.strip() for o in re.split(r",\s*(?![^\[]*\])", rest)]
     q = (word >> 30) & 1
     v0, x0, fpsr = None, X0_INIT, 0
+    TD = ('saddl','uaddl','saddw','uaddw','ssubl','usubl','ssubw','usubw','addhn','raddhn','subhn','rsubhn','sabal','uabal','sabdl','uabdl','smlal','umlal','smlsl','umlsl','smull','umull','sqdmlal','sqdmlsl','sqdmull','pmull')
+    base_mn = mn[:-1] if mn.endswith('2') and mn[:-1] in TD else mn
+    if base_mn in TD and len(ops) == 3:
+        t = three_diff(mn, ops, word, n, m, d)
+        return None if t is None else (t[0], x0, t[1])
+    SHI = ('sshr','ushr','ssra','usra','srshr','urshr','srsra','ursra','sri','shl','sli','sqshlu','sqshl','uqshl','shrn','rshrn','sqshrun','sqrshrun','sqshrn','uqshrn','sqrshrn','uqrshrn','sshll','ushll','sxtl','uxtl','scvtf','ucvtf','fcvtzs','fcvtzu')
+    base_mn = mn[:-1] if mn.endswith('2') and mn[:-1] in SHI else mn
+    if base_mn in SHI and len(ops) in (2, 3) and re.match(r"v\d+\.\d+[bhsd]$", ops[0]) and (len(ops) == 2 or ops[2].startswith('#')):
+        t = shift_imm(mn, ops, word, fpcr, n, d)
+        return None if t is None else (t[0], x0, t[1])
     r2 = None
     if re.match(r"v\d+\.", ops[0]) and len(ops) >= 2 and re.match(r"v\d+\.\d+[bhsd]$", ops[1]) and mn not in ('mov', 'dup', 'orr', 'bic', 'movi', 'mvni', 'fmov') and (len(ops) == 2 or ops[2].startswith('#0') or mn.startswith('shll')):
         if mn.startswith('shll'): ops = ops[:2]
@@ -374,6 +384,126 @@ def across(mn, ops, word, fpcr, n):
     if mn in ('sminv', 'uminv'): return min(vals) & ((1 << bits) - 1), 0
     return None
 
+def three_diff(mn, ops, word, n, m, d):
+    p2 = mn.endswith('2')
+    b = mn[:-1] if p2 else mn
+    dcnt, dbits = parse_vec(ops[0]); ncnt, nbits = parse_vec(ops[1]); mcnt, mbits = parse_vec(ops[2])
+    uns = b[0] == 'u' or b in ('addhn', 'raddhn', 'subhn', 'rsubhn') and b[0] == 'r' and False
+    if b in ('addhn', 'subhn'): uns = True
+    if b in ('raddhn', 'rsubhn'): uns = True
+    if b == 'pmull':
+        src = lambda v, c, bt: lanes_of(v, 128 // bt, bt)[c:c + dcnt]
+        off = dcnt if p2 else 0
+        xs, ys = src(n, off, nbits), src(m, off, mbits)
+        out = []
+        for x, y in zip(xs, ys):
+            acc = 0
+            for k in range(8):
+                if (y >> k) & 1: acc ^= x << k
+            out.append(acc)
+        return join(out, 16), 0
+    if b in ('addhn', 'raddhn', 'subhn', 'rsubhn'):
+        nl, ml = lanes_of(n, ncnt, nbits), lanes_of(m, mcnt, mbits)
+        out = []
+        for x, y in zip(nl, ml):
+            t = x + y if 'add' in b else x - y
+            if b[0] == 'r': t += 1 << (dbits - 1)
+            out.append((t >> dbits) & ((1 << dbits) - 1))
+        low = join(out, dbits)
+        return ((d & ((1 << 64) - 1)) | (low << 64) if p2 else low), 0
+    off = dcnt if p2 else 0
+    ys = lanes_of(m, 128 // mbits, mbits)[off:off + dcnt]
+    if b in ('saddw', 'uaddw', 'ssubw', 'usubw'): xs = lanes_of(n, dcnt, dbits)
+    else: xs = lanes_of(n, 128 // nbits, nbits)[off:off + dcnt]
+    dl = lanes_of(d, dcnt, dbits)
+    sb = nbits if b not in ('saddw', 'uaddw', 'ssubw', 'usubw') else dbits
+    out, qc = [], False
+    for k in range(dcnt):
+        X = xs[k] if uns else sgn(xs[k], sb) if b[0] == 's' and b not in ('smull',) or True else xs[k]
+        X = xs[k] if b[0] == 'u' else sgn(xs[k], sb)
+        Y = ys[k] if b[0] == 'u' else sgn(ys[k], mbits)
+        D = dl[k] if b[0] == 'u' else sgn(dl[k], dbits)
+        if b[1:] in ('addl', 'addw'): r = X + Y
+        elif b[1:] in ('subl', 'subw'): r = X - Y
+        elif b[1:] == 'abal': r = D + abs(X - Y)
+        elif b[1:] == 'abdl': r = abs(X - Y)
+        elif b[1:] == 'mlal': r = D + X * Y
+        elif b[1:] == 'mlsl': r = D - X * Y
+        elif b[1:] == 'mull': r = X * Y
+        elif b in ('sqdmlal', 'sqdmlsl', 'sqdmull'):
+            pr, s1 = sat(2 * X * Y, dbits, True); qc |= s1
+            if b == 'sqdmull': r = pr
+            else:
+                r, s2 = sat(D + pr if b == 'sqdmlal' else D - pr, dbits, True); qc |= s2
+        else: return None
+        out.append(r)
+    return join(out, dbits), (QC if qc else 0)
+
+def shift_imm(mn, ops, word, fpcr, n, d):
+    q = (word >> 30) & 1
+    dcnt, dbits = parse_vec(ops[0]); scnt, sbits = parse_vec(ops[1])
+    sh = int(ops[2].lstrip('#'), 0) if len(ops) > 2 else 0
+    nl = lanes_of(n, scnt, sbits); dl = lanes_of(d, dcnt, dbits)
+    m = (1 << sbits) - 1
+    qc = False
+    def sg(x, b=None): return sgn(x, b or sbits)
+    if mn in ('sshr', 'ushr', 'ssra', 'usra', 'srshr', 'urshr', 'srsra', 'ursra'):
+        out = []
+        for k, x in enumerate(nl):
+            v = x if mn[0] == 'u' else sg(x)
+            if 'r' in mn[1:4] and mn[1:3] in ('rs', 'rs') or mn[1] == 'r': v += 1 << (sh - 1)
+            v >>= sh
+            if mn[1:3] in ('sr',) and mn[2] == 'r' and mn[1] == 's' and 'a' in mn: pass
+            if mn in ('ssra', 'usra', 'srsra', 'ursra'): v += dl[k] if mn[0] == 'u' else sg(dl[k])
+            out.append(v)
+        return join(out, sbits), 0
+    if mn == 'sri':
+        out = []
+        for k, x in enumerate(nl):
+            msk = m >> sh
+            out.append((dl[k] & ~msk) | ((x >> sh) & msk))
+        return join(out, sbits), 0
+    if mn in ('shl', 'sli'):
+        out = []
+        for k, x in enumerate(nl):
+            v = (x << sh) & m
+            if mn == 'sli': v |= dl[k] & ((1 << sh) - 1)
+            out.append(v)
+        return join(out, sbits), 0
+    if mn in ('sqshlu', 'sqshl', 'uqshl'):
+        out = []
+        for x in nl:
+            v = (sg(x) if mn != 'uqshl' else x) << sh
+            r, s1 = sat(v, sbits, mn == 'sqshl'); qc |= s1; out.append(r)
+        return join(out, sbits), QC if qc else 0
+    if mn in ('shrn', 'rshrn', 'sqshrun', 'sqrshrun', 'sqshrn', 'sqrshrn', 'uqshrn', 'uqrshrn') or mn in ('shrn2', 'rshrn2', 'sqshrun2', 'sqrshrun2', 'sqshrn2', 'sqrshrn2', 'uqshrn2', 'uqrshrn2'):
+        p2 = mn.endswith('2'); b = mn[:-1] if p2 else mn
+        out = []
+        for x in nl:
+            v = x if b in ('shrn', 'rshrn', 'uqshrn', 'uqrshrn') else sg(x)
+            if 'rshrn' in b or 'qrshr' in b: v += 1 << (sh - 1)
+            v >>= sh
+            if b in ('shrn', 'rshrn'): out.append(v & ((1 << dbits) - 1))
+            elif b in ('sqshrun', 'sqrshrun'): r, s1 = sat(v, dbits, False); qc |= s1; out.append(r)
+            elif b[0] == 's': r, s1 = sat(v, dbits, True); qc |= s1; out.append(r)
+            else: r, s1 = sat(v, dbits, False); qc |= s1; out.append(r)
+        low = join(out, dbits)
+        return ((d & ((1 << 64) - 1)) | (low << 64) if p2 else low), QC if qc else 0
+    if mn in ('sshll', 'ushll', 'sshll2', 'ushll2', 'sxtl', 'uxtl', 'sxtl2', 'uxtl2'):
+        p2 = mn.endswith('2')
+        src = lanes_of(n, 128 // sbits, sbits)[dcnt:] if p2 else lanes_of(n, 128 // sbits, sbits)[:dcnt]
+        return join([((x if mn[0] == 'u' else sg(x)) << sh) for x in src], dbits), 0
+    fb = {'s': 32, 'd': 64}.get(ops[0].split('.')[1][-1])
+    if mn in ('scvtf', 'ucvtf', 'fcvtzs', 'fcvtzu') and fb:
+        f = 's' if fb == 32 else 'd'
+        out, fl = [], 0
+        for x in nl:
+            if mn in ('scvtf', 'ucvtf'): r, f1 = O.op_fromfixed(f, x, fpcr, sh, mn == 'ucvtf', fb, O.rmode(fpcr))
+            else: r, f1 = O.op_tofixed(f, x, fpcr, sh, mn == 'fcvtzu', fb, 3)
+            out.append(r); fl |= f1
+        return join(out, fb), fl
+    return None
+
 def rand_int(rnd, bits):
     k = rnd.randrange(8)
     mk = (1 << bits) - 1
@@ -395,7 +525,7 @@ def rand_vec(rnd, fp=None):
 def words(rnd, count):
     ws = []
     for _ in range(count):
-        c = rnd.randrange(14)
+        c = rnd.randrange(18)
         q = rnd.getrandbits(1); u = rnd.getrandbits(1)
         if c < 5:
             ws.append(0x0E200400 | q << 30 | u << 29 | rnd.getrandbits(2) << 22 | 2 << 16 | rnd.randrange(32) << 11 | 1 << 5)
@@ -407,6 +537,10 @@ def words(rnd, count):
             ws.append(0x0E000800 | q << 30 | rnd.getrandbits(2) << 22 | 2 << 16 | rnd.randrange(8) << 12 | 1 << 5)
         elif c in (10, 11):
             ws.append(0x0E200800 | q << 30 | u << 29 | rnd.getrandbits(2) << 22 | rnd.randrange(32) << 12 | 1 << 5)
+        elif c in (14, 15):
+            ws.append(0x0E200000 | q << 30 | u << 29 | rnd.getrandbits(2) << 22 | 2 << 16 | rnd.randrange(16) << 12 | 1 << 5)
+        elif c in (16, 17):
+            ws.append(0x0F000400 | q << 30 | u << 29 | rnd.randrange(1, 16) << 19 | rnd.randrange(8) << 16 | rnd.randrange(32) << 11 | 1 << 5)
         elif c == 12:
             ws.append(0x0E300800 | q << 30 | u << 29 | rnd.getrandbits(2) << 22 | rnd.randrange(32) << 12 | 1 << 5)
         else:

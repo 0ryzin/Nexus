@@ -180,6 +180,43 @@ Inst DecodeAcrossLanes(u32 w) {
     return ok ? Ok(w, "simd across lanes", VClass::AcrossLanes) : Undef(w);
 }
 
+// 0 Q U 01110 size 1 Rm opcode 00 Rn Rd
+Inst DecodeThreeDifferent(u32 w) {
+    const bool u = Bit(w, 29);
+    const u32 size = Bits(w, 23, 22), opcode = Bits(w, 15, 12);
+    if (opcode == 14) { // PMULL
+        if (u) return Undef(w);
+        if (size == 0) return Ok(w, "simd three different", VClass::ThreeDifferent);
+        return size == 3 ? Unsup(w, "PMULL (64-bit polynomial, crypto extension)") : Undef(w);
+    }
+    if (opcode > 14 || size == 3) return Undef(w);
+    if ((opcode == 9 || opcode == 11 || opcode == 13) && (u || size == 0)) return Undef(w);
+    return Ok(w, "simd three different", VClass::ThreeDifferent);
+}
+
+// 0 Q U 011110 immh immb opcode 1 Rn Rd, immh != 0
+Inst DecodeShiftImm(u32 w) {
+    const bool q = Bit(w, 30), u = Bit(w, 29);
+    const u32 immh = Bits(w, 22, 19), opcode = Bits(w, 15, 11);
+    const bool d64 = immh >> 3;
+    bool ok;
+    switch (opcode) {
+    case 0x00: case 0x02: case 0x04: case 0x06: case 0x0E: ok = !(d64 && !q); break;
+    case 0x08: ok = u && !(d64 && !q); break;                    // SRI
+    case 0x0A: ok = !(d64 && !q); break;                         // SHL / SLI
+    case 0x0C: ok = u && !(d64 && !q); break;                    // SQSHLU
+    case 0x10: case 0x11: ok = !d64; break;                      // SHRN / SQSHRUN, RSHRN / SQRSHRUN
+    case 0x12: case 0x13: ok = !d64; break;                      // SQSHRN / UQSHRN, ...
+    case 0x14: ok = !d64; break;                                 // SSHLL / USHLL
+    case 0x1C: case 0x1F:                                        // SCVTF/UCVTF, FCVTZS/FCVTZU fixed-point
+        if ((immh >> 2) == 0) return (immh >> 1) ? Unsup(w, "half-precision fixed-point convert (FEAT_FP16)") : Undef(w);
+        ok = !(d64 && !q);
+        break;
+    default: ok = false;
+    }
+    return ok ? Ok(w, "simd shift by immediate", VClass::ShiftImm) : Undef(w);
+}
+
 } // namespace
 
 Inst DecodeSimd(u32 w) {
@@ -213,10 +250,10 @@ Inst DecodeSimd(u32 w) {
         if (M(op1, "0x") && M(op2, "x0xx") && M(op3, "xxx1xxxx1")) return Unsup(w, "Advanced SIMD three-register extension");
         if (M(op1, "0x") && M(op2, "x100") && M(op3, "00xxxxx10")) return DecodeTwoRegMisc(w);
         if (M(op1, "0x") && M(op2, "x110") && M(op3, "00xxxxx10")) return DecodeAcrossLanes(w);
-        if (M(op1, "0x") && M(op2, "x1xx") && M(op3, "xxxxxxx00")) return Unsup(w, "Advanced SIMD three different");
+        if (M(op1, "0x") && M(op2, "x1xx") && M(op3, "xxxxxxx00")) return DecodeThreeDifferent(w);
         if (M(op1, "0x") && M(op2, "x1xx") && M(op3, "xxxxxxxx1")) return DecodeThreeSame(w);
         if (M(op1, "10") && M(op2, "0000") && M(op3, "xxxxxxxx1")) return DecodeModImm(w);
-        if (M(op1, "10") && !M(op2, "0000") && M(op3, "xxxxxxxx1")) return Unsup(w, "Advanced SIMD shift by immediate");
+        if (M(op1, "10") && !M(op2, "0000") && M(op3, "xxxxxxxx1")) return DecodeShiftImm(w);
         if (M(op1, "1x") && M(op3, "xxxxxxxx0")) return Unsup(w, "Advanced SIMD vector x indexed element");
         return Undef(w);
     }
