@@ -267,7 +267,8 @@ progs["fault_fetch"] = """
 """
 progs["simd_unsupported"] = """
     mov x0, #1
-    addv s0, v1.4s
+    .arch_extension aes
+    aese v0.16b, v1.16b
     mov x0, #2
 """
 progs["brk"] = """
