@@ -3,6 +3,28 @@
 Each entry: problem · diagnosis · cause · files · fix · test · how to recognise it again.
 Newest first.
 
+## 0.9.12 (in development)
+
+- **Cloud sync "Conflict needs attention" on the Steam Deck while Windows said "Synced".** A user's
+  chosen menu controller (the Deck's built-in pad), its name, the engine input profile and user slot
+  were synchronised as part of the user, so picking a controller on both devices made the user
+  "changed on two devices" at every sync. These fields stay on each device now; waiting conflicts
+  whose two versions hold the same content clear themselves; each conflict logs its reason.
+  `TestAccountDeviceLocalControlsNoConflict` fails on the old code. Not verified on the user's Deck.
+- **Linux AppImage: no GameBanana thumbnails in the mod menu.** The AppImage carried its own GLib
+  but not glib-networking's TLS module, and the bundled GLib looked for it in Ubuntu's folder, so on
+  SteamOS WebKitGTK had no HTTPS. GameBanana pictures now come through NEXUS (Go TLS, cached);
+  the AppImage bundles libgiognutls.so with GIO_MODULE_DIR set in AppRun; CI checks it.
+- **Game version stayed at the game file's version after an update.** The library now shows the
+  newest update that applies (managed or in the games folder): `TestGameVersionFollowsUpdates`.
+- **"Could not connect" said nothing about why.** A discovered session's host echo now tells a
+  blocked game port (firewall) from an unreachable host: `TestMultiplayerNoAnswerExplained`.
+- **UI tests controller_robust, profile_delete, game_request and shader_data "failing locally".**
+  Not application bugs: the local runs used a fixture folder without `portable.txt`, so NEXUS used
+  the test machine's own shared data folder (8 users left by earlier runs, old logs), unlike CI.
+  With a portable fixture all four pass locally, as in CI. The test harness now refuses a data folder
+  without `portable.txt`, which also keeps tests away from a real user's data.
+
 ## 0.9.8 (in development)
 
 ### Save lost when the disk was full (engine, from Lichii, patch 0056)

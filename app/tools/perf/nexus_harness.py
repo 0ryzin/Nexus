@@ -1,12 +1,17 @@
 # Shared by the NEXUS developer tools in tools/perf and tools/uitest: start a NEXUS build
 # (Linux, stand-in engine) on a portable data folder, talk to its API, and a scripted controller
 # for the Gamepad API (standard mapping) so the interface's real input path is used.
-import json, os, shutil, subprocess, time, urllib.request
+import json, os, shutil, subprocess, sys, time, urllib.request
 
 BIN = D = None  # set with configure()
 
 def configure(binary, data):
     global BIN, D
+    # 0.9.12: the data folder must be a portable test folder. Without portable.txt NEXUS uses the
+    # computer's own NEXUS data (the user's profiles and saves on a real PC; on a test machine a
+    # folder shared by every run), and tests fail on whatever earlier runs left there.
+    if not os.path.isfile(os.path.join(data, "portable.txt")):
+        sys.exit(f"{data} is not a portable test folder (no portable.txt): refusing to run against this computer's own NEXUS data")
     BIN, D = binary, data
 PORT = "8774"
 HZ = os.sysconf("SC_CLK_TCK")
