@@ -579,13 +579,4 @@ func (s *MiiStore) SyncFromMiiMaker(profileID string) (int, error) {
 	return len(next), s.putLocked(profileID, c)
 }
 
-// miiJSON is used by the API to pass a collection plus the field limits to the interface.
-func miiLimits() map[string]uint32 {
-	out := map[string]uint32{}
-	for _, f := range miiFields {
-		out[f.Key] = f.Max
-	}
-	return out
-}
-
 var _ = json.Marshal

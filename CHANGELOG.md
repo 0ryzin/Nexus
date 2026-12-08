@@ -2,9 +2,29 @@
 
 All notable NEXUS changes will be recorded here.
 
-NEXUS is in preview. **0.9.11** is the latest private test build; **0.9.12** is in development; **1.0.0** is a future milestone and has not been released. Version history: [VERSIONING.md](VERSIONING.md).
+NEXUS is in preview. **0.9.12** is the latest private test build; **0.9.13** is in development; **1.0.0** is a future milestone and has not been released. Version history: [VERSIONING.md](VERSIONING.md).
 
-## 0.9.12 — in development (not released)
+## 0.9.13 — in development (not released)
+
+Nothing below has been run on real hardware or with a real game by the author.
+
+- **NEXUS's own Mii Maker removed.** The NEXUS Mii editor, its 3D figure and viewer, the 2D face
+  drawing and their styles and tests are gone. NEXUS will not have a Mii Maker of its own: Miis are
+  made in the Switch's own Mii Maker, from the firmware you added. Settings › Users › a user › Miis
+  is now only: open the firmware Mii Maker, import a Mii database, make a Mii the default, delete
+  one. Games still get the user's Miis at launch; the Miis you already have are untouched (the
+  Mii files and format did not change).
+- **"OOT Launch" startup animation removed**, with its sound, script, styles and the "OOT Launch
+  background on Home" option. The NEXUS startup animation is unchanged and is the only one.
+  Settings › General › Startup animation keeps Length, sound, colour and Preview.
+  If you had chosen OOT Launch, the next start keeps your other startup choices, plays the NEXUS
+  animation, and rewrites `settings.json` without the two removed keys (the old file is kept once as
+  `settings.json.before-oot-removal`). Nothing else in your data is changed.
+- Tests: `mii_removed.py`, `startup_animation.py` (new); `oot_menu.py` is now `game_menu_pad.py`
+  (the OOT parts removed, the game-menu checks unchanged); `mii_creator.py` and `mii_3d.py` removed
+  with the feature; Go `TestStartupAnimationMigration`.
+
+## 0.9.12 — private test build (not published)
 
 Nothing below has been run on real hardware or with a real game by the author.
 

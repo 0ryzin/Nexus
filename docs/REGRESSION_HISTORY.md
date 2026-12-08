@@ -3,7 +3,16 @@
 Each entry: problem · diagnosis · cause · files · fix · test · how to recognise it again.
 Newest first.
 
-## 0.9.12 (in development)
+## 0.9.13 (in development)
+
+- **Removed on purpose, do not bring back**: NEXUS's own Mii editor / 3D Mii (`web/mii3d.js`, the
+  basic editor, `POST /api/profiles/{id}/miis`) and the "OOT Launch" startup animation
+  (`web/bootoot.js`, `startup.animation`, `startup.ootHome`). The firmware Mii Maker launcher,
+  Mii import, default/delete and the engine's Mii database hand-off (`mii.go`, `engine.go`) stay.
+  Old `settings.json` files with the OOT keys are backed up once and rewritten without them
+  (`dropRemovedStartupKeys`); guarded by `TestStartupAnimationMigration` and `startup_animation.py`.
+
+## 0.9.12 (delivered as a private test build)
 
 - **Cloud sync "Conflict needs attention" on the Steam Deck while Windows said "Synced".** A user's
   chosen menu controller (the Deck's built-in pad), its name, the engine input profile and user slot

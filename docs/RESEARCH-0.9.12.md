@@ -79,7 +79,7 @@ assumption here). It is a large engine project with game-specific failure modes 
 change between frames), and it cannot be verified without GPUs and games. **No XeSS option is
 shown**; this is the route to evaluate next if XeSS is still wanted.
 
-## 5. 3D Mii
+## 5. 3D Mii (removed again in 0.9.13: NEXUS has no Mii Maker of its own)
 
 **Implemented:** NEXUS draws Miis in 3D from their Switch Mii fields with its own models
 (`web/mii3d.js`), in the Mii editor and in "View in 3D". It reads, edits and saves the same

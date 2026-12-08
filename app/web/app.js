@@ -539,9 +539,6 @@ const Pad = {
     for (const p of use) {
       const b = i => !!(p.buttons[i] && (p.buttons[i].pressed || p.buttons[i].value > .6));
       const ax = p.axes[0] || 0, ay = p.axes[1] || 0;
-      // the right stick turns a 3D Mii on screen (mii3d.js)
-      { const rx = p.axes[2] || 0, ry = p.axes[3] || 0;
-        if ((Math.abs(rx) > .25 || Math.abs(ry) > .25) && Math.abs(rx) <= 1.01 && Math.abs(ry) <= 1.01) { const c = $('canvas.mii-3d'); if (c && c._mii3d) c._mii3d.rotate(rx * .06, ry * .04); } }
       this.diag(p); this.rawPrev = this.rawPrev || {}; this.rawPrev[p.index] = this.diagPress(p, this.rawPrev[p.index]);
       if (b(12) || b(13) || b(14) || b(15)) XAssist.browserSaw();
       const hat = this.hat(p) || {};
@@ -868,15 +865,11 @@ const Wall = {
     const b = document.body, box = $('#wallpaper .wp-img');
     const anim = this.wp.use === 'animated' && this.wp.animated;
     const still = anim ? this.wp.poster : this.wp.file;
-    // no picture of the user's own: the OOT Launch background, when that animation is chosen
-    const oot = !anim && !this.wp.file && typeof ootHomeWallpaper === 'function' ? ootHomeWallpaper() : '';
-    b.classList.toggle('has-wp', !!(anim || this.wp.file || oot));
-    b.classList.toggle('oot-wp', !!oot);
-    box.style.backgroundImage = still ? `url("${this.url(still)}")` : oot ? `url("${oot}")` : '';
+    b.classList.toggle('has-wp', !!(anim || this.wp.file));
+    box.style.backgroundImage = still ? `url("${this.url(still)}")` : '';
     const fit = { cover: ['cover', 'no-repeat'], contain: ['contain', 'no-repeat'], stretch: ['100% 100%', 'no-repeat'], center: ['auto', 'no-repeat'], tile: ['auto', 'repeat'] }[this.wp.fit || 'cover'];
     box.style.backgroundSize = fit[0]; box.style.backgroundRepeat = fit[1];
-    if (oot) { box.style.filter = ''; box.style.inset = '0'; box.style.backgroundSize = 'cover'; }
-    else if (anim || this.wp.file) {
+    if (anim || this.wp.file) {
       box.style.filter = `blur(${this.wp.blur || 0}px) brightness(${this.wp.brightness ?? .55})`;
       box.style.inset = this.wp.blur ? `-${Math.ceil(this.wp.blur * 2 + 10)}px` : '0';
     } else { box.style.filter = ''; box.style.inset = '0'; }
@@ -954,9 +947,7 @@ const Boot = {
     logo.replaceChildren(el.el, el.er, el.wn, el.ws, el.shine);
     return el;
   },
-  async preview(kind) {
-    this.previewKind = kind || S.settings.startup?.animation || 'nexus';
-    if (this.previewKind === 'oot' && !Sound.buf.oot_launch) await Sound.load(['oot_launch']);
+  async preview() {
     if (!$('#boot')) document.body.prepend(h('section', { id: 'boot', 'aria-label': 'NEXUS startup' }, h('div', { id: 'boot-logo', 'aria-hidden': 'true' })));
     Object.assign(this, { done: false, skipping: false, resolve: null, anims: [] });
     document.body.classList.add('booting');
@@ -981,11 +972,6 @@ const Boot = {
     const T = short ? .7 : 1;
     const reduced = S.anim === 'off';
     const E = (n, kf, o) => { const a = n.animate(kf, { fill: 'both', ...o }); this.anims.push(a); return a; };
-    // the special-edition animation (web/bootoot.js); its sound is one track timed to it
-    if ((force && this.previewKind ? this.previewKind : st.animation) === 'oot' && this.goOOT) {
-      await new Promise(r => { this.resolve = r; this.goOOT(boot, reduced, E); });
-      return;
-    }
     [el.el, el.er, el.wn, el.ws].forEach(e => e.style.opacity = 0);
     await new Promise(r => { this.resolve = r; this.go(boot, color, T, reduced, E, { ...el, short, logo }); });
   },
@@ -1369,7 +1355,7 @@ function editProfile(id) {
     body.append(h('h3', {}, 'NEXUS Account'));
     body.append(AccountUI.row());
     body.append(h('h3', {}, 'Miis'));
-    body.append(rowButton('Miis…', { sub: 'Create and edit this user’s Miis. Games that use Miis get them when this user plays.', onClick: () => MiiUI.page(id) }));
+    body.append(rowButton('Miis…', { sub: 'Open the Switch’s own Mii Maker (from your firmware), import Miis and choose this user’s default Mii. Games that use Miis get them when this user plays.', onClick: () => MiiUI.page(id) }));
     body.append(h('h3', {}, 'Save data'));
     body.append(rowButton('Save Data…', { sub: 'This user’s saves: view slots, import from a folder or ZIP, export, back up, restore or delete.', onClick: () => saveDataPage(id) }));
     body.append(h('h3', {}, ''));
@@ -4217,24 +4203,19 @@ function steamRows(p) {
 }
 function startupRows(p) {
   const st = S.settings.startup || {};
-  const oot = st.animation === 'oot';
-  const secs = oot ? 'about 6.5' : st.style === 'short' ? 'about 3' : 'about 4';
+  const secs = st.style === 'short' ? 'about 3' : 'about 4';
   p.append(h('p', { class: 'note' }, st.enabled ? `The power-on animation when NEXUS starts lasts ${secs} seconds; Home is prepared meanwhile. Press any key or button to skip it.` : 'No power-on animation: Home appears as soon as NEXUS has loaded.'));
   p.append(changedMark(rowToggle('Play startup animation', st.enabled, v => saveSettings({ startup: { enabled: v } }).then(rebuildPanel), 'Off: Home appears as soon as NEXUS has loaded.'), 'startup.enabled'));
   if (st.enabled) {
-    p.append(changedMark(rowChoice('Startup animation', [{ v: 'nexus', l: 'NEXUS (standard)' }, { v: 'oot', l: 'OOT Launch' }], st.animation || 'nexus', v => saveSettings({ startup: { animation: v } }).then(() => { applyTheme(); rebuildPanel(); }),
-      'OOT Launch: a special-edition launch in gold — a pixel emblem, a green and gold crest over a mosaic, a flash of white and gold, then Home.'), 'startup.animation'));
-    if (oot) p.append(changedMark(rowToggle('OOT Launch background on Home', st.ootHome !== false, v => saveSettings({ startup: { ootHome: v } }).then(() => { applyTheme(); rebuildPanel(); }),
-      'The dark gold pattern the animation ends on stays behind the Home screen. A wallpaper you chose in Appearance is used instead.'), 'startup.ootHome'));
-    if (!oot) p.append(changedMark(rowChoice('Length', [{ v: 'standard', l: 'Standard' }, { v: 'short', l: 'Short' }], st.style, v => saveSettings({ startup: { style: v } }).then(rebuildPanel)), 'startup.style'));
+    p.append(changedMark(rowChoice('Length', [{ v: 'standard', l: 'Standard' }, { v: 'short', l: 'Short' }], st.style, v => saveSettings({ startup: { style: v } }).then(rebuildPanel)), 'startup.style'));
     p.append(changedMark(rowToggle('Startup sound', st.sound, v => saveSettings({ startup: { sound: v } }).then(rebuildPanel)), 'startup.sound'));
-    if (!oot) {
+    {
       p.append(changedMark(rowSwatches('Background colour', BOOT_COLORS, st.color, c => saveSettings({ startup: { color: c } }).then(rebuildPanel)), 'startup.color'));
       const prev = h('div', { class: 'boot-preview', style: { background: st.color } });
       prev.append(h('div', { class: 'bp-logo', style: { background: luminance(st.color) > .55 ? '#141414' : '#fff' } })); p.append(prev);
     }
   }
-  p.append(rowButton('Preview startup animation', { sub: st.enabled ? '' : 'Shows the chosen animation once.', onClick: () => setTimeout(() => Boot.preview(st.animation || 'nexus'), 300) }));
+  p.append(rowButton('Preview startup animation', { sub: st.enabled ? '' : 'Shows the animation once.', onClick: () => setTimeout(() => Boot.preview(), 300) }));
   p.append(changedMark(rowToggle('Choose the user when NEXUS starts', S.settings.askProfileOnStart, v => saveSettings({ askProfileOnStart: v }).then(rebuildPanel), 'On: “Who’s playing?” at every start. Off: NEXUS opens with the last user.'), 'askProfileOnStart'));
 }
 Object.assign(Panels, {
@@ -6042,8 +6023,7 @@ function markStartup(name, detail) {
   }
   const gamesLoad = bootGames && S.profile && bootGames.profile === S.profile.id ? Promise.resolve(markStartup('library available', S.games.length + ' games')) : S.profile ? loadGames().then(() => markStartup('library available', (S.games || []).length + ' games')).catch(() => { }) : Promise.resolve();
   const crashLoad = api('/api/crash/last').catch(() => null);
-  const soundLoad = Sound.load(['boot_power', 'boot_whoosh', 'boot_snap', 'boot_draw', 'boot_sparkle', 'boot_chime', 'boot_outro', 'home_pop', 'move', 'select', 'back', 'launch', 'error', 'connect',
-    ...(S.settings.startup?.enabled && S.settings.startup?.animation === 'oot' ? ['oot_launch'] : [])]);
+  const soundLoad = Sound.load(['boot_power', 'boot_whoosh', 'boot_snap', 'boot_draw', 'boot_sparkle', 'boot_chime', 'boot_outro', 'home_pop', 'move', 'select', 'back', 'launch', 'error', 'connect']);
   // the startup animation's sounds are timed to it, so it waits for them (up to 0.6 s); without
   // the animation (or its sound) nothing needs to wait: sounds finish loading in the background
   const bootSt = S.settings.startup || {};

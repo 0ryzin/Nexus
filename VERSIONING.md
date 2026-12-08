@@ -16,7 +16,8 @@ preview or test build.
 | 0.8.1, 0.9.2 | Private test builds |
 | 0.9.0, 0.9.1 | Not used |
 | 0.9.3 | Private test build (Windows x64, Linux x64) |
-| **0.9.12** | **In development** (private test builds, same platforms). Not published. |
+| **0.9.13** | **In development** (private test builds, same platforms). Not published. |
+| 0.9.12 | Private test build (delivered, not published) |
 | 0.9.11 | Private test build (delivered, not published) |
 | 0.9.10 | Private test build (delivered, not published) |
 | **0.9.9** | Private test build (Windows AMD64; Linux AMD64 AppImage and tar.gz). Not published. |

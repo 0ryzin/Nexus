@@ -2380,22 +2380,8 @@ func (s *Server) routes() {
 			writeErr(w, 404, err)
 			return
 		}
-		writeJSON(w, map[string]any{"collection": a.Miis.Get(r.PathValue("id")), "limits": miiLimits(),
-			"base": map[string]any{"male": baseMiiFields(false), "female": baseMiiFields(true)}, "nameMax": miiNameMax, "max": miiMaxInDB,
+		writeJSON(w, map[string]any{"collection": a.Miis.Get(r.PathValue("id")), "max": miiMaxInDB,
 			"engineHasDatabase": fileExists(a.Miis.engineDBPath())})
-	})
-	m.HandleFunc("POST /api/profiles/{id}/miis", func(w http.ResponseWriter, r *http.Request) {
-		var b Mii
-		if err := readBody(r, &b); err != nil {
-			writeErr(w, 400, err)
-			return
-		}
-		saved, err := a.Miis.Save(r.PathValue("id"), b)
-		if err != nil {
-			writeErr(w, 400, err)
-			return
-		}
-		writeJSON(w, saved)
 	})
 	m.HandleFunc("POST /api/profiles/{id}/miis/delete", func(w http.ResponseWriter, r *http.Request) {
 		var b struct{ ID string }

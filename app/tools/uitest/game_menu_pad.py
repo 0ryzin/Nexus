@@ -1,7 +1,7 @@
-# UI test (CI): the Home game menu with a controller, and the "OOT Launch" startup animation.
+# UI test (CI): the Home game menu with a controller.
 # Runs a NEXUS build (Linux, stand-in engine) in Chrome; the controller is scripted through the
 # Gamepad API (Pad.poll -> Nav), so it uses the same path as a real pad.
-#   python3 oot_menu.py <NEXUS binary> <portable data folder>
+#   python3 game_menu_pad.py <NEXUS binary> <portable data folder>
 import asyncio, json, os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "perf"))
 import nexus_harness as H
@@ -90,55 +90,7 @@ async def main():
         await close_layers(pg)
         await pg.evaluate("homePatch({ layout: 'classic' })"); await pg.wait_for_timeout(400)
 
-        # ---- OOT Launch: choose it in Settings (controller), it is saved
-        await pg.evaluate("saveSettings({ startup: { enabled: true } })")
-        await pg.evaluate("showSettings('general')"); await pg.wait_for_timeout(700)
-        await pg.evaluate("Nav.setFocus([...document.querySelectorAll('#set-panel .row')].find(r => r.textContent.startsWith('Startup animation')))")
-        await press(pg, A, 500)  # the list
-        for _ in range(3):
-            if await pg.evaluate("Nav.cur.textContent.trim().startsWith('OOT Launch')"): break
-            await press(pg, DOWN, 250)
-        await press(pg, A, 800)
-        s = H.api("/api/state")["settings"]["startup"]
-        check(s["animation"] == "oot", f"OOT Launch chosen with the controller is saved ({s['animation']})")
-        rows = await pg.evaluate("[...document.querySelectorAll('#set-panel .row')].map(r => r.querySelector('.rl > span')?.firstChild?.textContent)")
-        check("Length" not in rows and "Startup sound" in rows, "settings that do not apply to OOT Launch are hidden; sound stays")
-        # an unknown value is refused
-        H.api("/api/settings", {"startup": {"animation": "something"}})
-        check(H.api("/api/state")["settings"]["startup"]["animation"] == "nexus", "an unknown animation falls back to the standard one")
-        H.api("/api/settings", {"startup": {"animation": "oot"}})
-        await ctx.close()
-
-        # ---- restart: OOT Launch plays at startup, then Home
-        p.terminate(); p.wait()
-        p, _ = H.start()
-        H.api("/api/settings", {"startup": {"enabled": True}})  # H.start switches it off for other tests
-        ctx = await b.new_context(viewport={"width": 1280, "height": 720})
-        pg = await ctx.new_page()
-        pg.on("pageerror", lambda e: errs.append(str(e)))
-        await pg.goto(f"http://localhost:{H.PORT}/")
-        await pg.wait_for_function("document.querySelector('#boot.oot')", timeout=10000)
-        t0 = await pg.evaluate("performance.now()")
-        await pg.wait_for_timeout(900)
-        state = await pg.evaluate("({ sound: !!Sound.buf.oot_launch, pixel: getComputedStyle(document.querySelector('#boot .oot-pixel')).opacity })")
-        check(state["sound"] and float(state["pixel"]) > .5, f"after a restart OOT Launch plays (its sound is loaded, the pixel emblem shows) {state}")
-        await pg.wait_for_timeout(3300)
-        crest = await pg.evaluate("document.querySelector('#boot .oot-crest')?.classList.contains('full')")
-        check(crest, "the crest is complete at about 4 s")
-        await pg.wait_for_function("!document.querySelector('#boot')", timeout=8000)
-        bg = await pg.evaluate("document.body.classList.contains('oot-wp') && getComputedStyle(document.querySelector('#wallpaper .wp-img')).backgroundImage.startsWith('url(\"data:image/jpeg')")
-        check(bg, "Home keeps the OOT Launch gold background behind it")
-        took = (await pg.evaluate("performance.now()") - t0) / 1000
-        await pg.wait_for_timeout(500)
-        check(await pg.evaluate("S.screen") in ("home", "who") and 6.0 < took + .2 < 8.0, f"it ends in Home after about 6.7 s ({took + .2:.1f} s)")
-        # skipping
-        await pg.goto(f"http://localhost:{H.PORT}/")
-        await pg.wait_for_function("document.querySelector('#boot.oot')", timeout=10000)
-        await pg.wait_for_timeout(1500); await pg.keyboard.press("Space")
-        await pg.wait_for_function("!document.querySelector('#boot')", timeout=3000)
-        check(True, "any key skips it")
         await ctx.close(); await b.close()
-    H.api("/api/settings", {"startup": {"animation": "nexus", "enabled": False}})
     p.terminate()
     check(not errs, f"no script errors {errs}")
     sys.exit(1 if fails else 0)

@@ -45,13 +45,7 @@ type GlobalSettings struct {
 		Enabled bool   `json:"enabled"`
 		Color   string `json:"color"`
 		Style   string `json:"style"` // standard | short (the NEXUS animation)
-		// Animation: which startup animation plays: "nexus" (the standard one) or "oot"
-		// ("OOT Launch", web/bootoot.js)
-		Animation string `json:"animation"`
-		// OOTHome: with "oot", its gold pattern is Home's background (unless the user chose a
-		// wallpaper)
-		OOTHome bool `json:"ootHome"`
-		Sound   bool `json:"sound"`
+		Sound   bool   `json:"sound"`
 	} `json:"startup"`
 
 	Sound struct {
@@ -168,9 +162,7 @@ func DefaultSettings() GlobalSettings {
 	s.Startup.Enabled = true
 	s.Startup.Color = "#e60012"
 	s.Startup.Style = "standard"
-	s.Startup.Animation = "nexus"
 	s.Input.Keyboard = "auto"
-	s.Startup.OOTHome = true
 	s.Startup.Sound = true
 	s.Sound.Enabled = true
 	s.Sound.Volume = 0.7
@@ -228,6 +220,7 @@ func LoadSettings(p *Paths) (*SettingsStore, error) {
 		st.s = DefaultSettings()
 		return st, err
 	}
+	removedAnim := dropRemovedStartupKeys(st.path)
 	if st.s.Emulator.Overrides == nil {
 		st.s.Emulator.Overrides = map[string]string{}
 	}
@@ -240,7 +233,7 @@ func LoadSettings(p *Paths) (*SettingsStore, error) {
 	if st.s.Engine == nil {
 		st.s.Engine = map[string]string{}
 	}
-	changed := migrateGlobalSettings(&st.s)
+	changed := migrateGlobalSettings(&st.s) || removedAnim
 	if st.s.KeysVersion < 2 {
 		// 0.4.0: F12 starts and stops recording; screenshots move from F12 to Alt+F12
 		if st.s.Emulator.ScreenshotKey == "F12" {
@@ -344,9 +337,6 @@ func (st *SettingsStore) Patch(raw json.RawMessage) (GlobalSettings, error) {
 		st.mu.Unlock()
 		return st.Get(), err
 	}
-	if next.Startup.Animation != "oot" { // only the two animations NEXUS has
-		next.Startup.Animation = "nexus"
-	}
 	switch next.Input.Keyboard {
 	case "auto", "always", "controller", "steam":
 	default:
@@ -429,4 +419,33 @@ func (p PerfMonitorSettings) For(gameKey string) bool {
 		}
 	}
 	return false
+}
+
+// dropRemovedStartupKeys: 0.9.13 removed the "OOT Launch" startup animation, so the settings keys
+// that belonged to it ("startup.animation" and "startup.ootHome") are no longer read. A file that
+// still has them is kept once as settings.json.before-oot-removal (the startup block's other
+// values, such as the colour and length, are untouched) and then rewritten without them: the
+// remaining animation is the NEXUS one, whatever was chosen before. It reports whether the file
+// had those keys.
+func dropRemovedStartupKeys(path string) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var probe struct {
+		Startup map[string]json.RawMessage `json:"startup"`
+	}
+	if json.Unmarshal(raw, &probe) != nil {
+		return false
+	}
+	_, a := probe.Startup["animation"]
+	_, o := probe.Startup["ootHome"]
+	if !a && !o {
+		return false
+	}
+	bak := path + ".before-oot-removal"
+	if _, err := os.Stat(bak); errors.Is(err, os.ErrNotExist) {
+		_ = os.WriteFile(bak, raw, 0o644)
+	}
+	return true
 }
