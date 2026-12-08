@@ -20,7 +20,10 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   executed: FADD/FSUB/FMUL/FDIV/FNMUL, FMADD family, FSQRT, FABS/FNEG/FMOV, FMAX/FMIN/FMAXNM/FMINNM,
   FRINT[NPMZAXI], FCMP/FCMPE/FCCMP/FCCMPE, FCSEL, FMOV immediate and general-register forms, FCVT
   between precisions, all FCVT[NPMZA][SU], SCVTF/UCVTF (integer and fixed point), and the SIMD&FP
-  loads and stores (B/H/S/D/Q registers). Not yet: Advanced SIMD (NEON), FRINT32/64, FJCVTZS, BFCVT.
+  loads and stores (B/H/S/D/Q registers). Not yet: FRINT32/64, FJCVTZS, BFCVT.
+- NEXUS CPU: first Advanced SIMD (NEON) groups (three-same integer and FP, copy, modified immediate,
+  permutes, EXT) with a decoder checked against LLVM and about 17,000 executed instructions per run
+  checked against an independent Python oracle; remaining NEON classes still halt as Unsupported.
   Tests: 2.5 million exact-rational oracle vectors and 3 million host-FPU comparisons for the
   arithmetic, about 30,000 executed instructions (words from LLVM) checked in full, decoder versus LLVM
   on 2 million more random words; clean under ASan and UBSan. Not integrated; no game involved.
