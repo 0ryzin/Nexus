@@ -54,6 +54,10 @@ for k in range(0, len(words), 20000):
         cls, name = mine[w]
         stats[cls] += 1
         text, unpred = lv[w]
+        # SMULH/UMULH with Ra != 11111: "should be one" field; LLVM versions differ on whether this is
+        # an error, a warning or accepted. NEXUS rejects it (the architecture's rule); not compared.
+        if name in ("smulh", "umulh") or (text or "").startswith(("smulh", "umulh")):
+            if (w >> 10) & 31 != 31: continue
         ok = text is not None
         if cls == "ok" and not ok:
             key = ("NEXUS accepts, LLVM rejects", name)

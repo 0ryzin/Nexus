@@ -406,9 +406,9 @@ Inst DecodeDpReg(u32 w) {
             switch (op31) {
             case 0: i.name = o0 ? "msub" : "madd"; break;
             case 1: if (!i.sf) return Undef(w); i.name = o0 ? "smsubl" : "smaddl"; break;
-            case 2: if (!i.sf || o0) return Undef(w); i.name = "smulh"; break;
+            case 2: if (!i.sf || o0 || i.ra != 31) return Undef(w); i.name = "smulh"; break; // Ra is "should be one"
             case 5: if (!i.sf) return Undef(w); i.name = o0 ? "umsubl" : "umaddl"; break;
-            case 6: if (!i.sf || o0) return Undef(w); i.name = "umulh"; break;
+            case 6: if (!i.sf || o0 || i.ra != 31) return Undef(w); i.name = "umulh"; break;
             default: return Undef(w);
             }
             return i;
