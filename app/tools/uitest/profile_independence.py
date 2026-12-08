@@ -33,12 +33,12 @@ def png(rgb):  # a real 8x8 PNG of one colour
     chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 8, 8, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
 
-def gif2():  # a real two-frame animated GIF
-    import io
-    from PIL import Image
-    fr = [Image.new("RGB", (8, 8), c) for c in ((255, 0, 0), (0, 0, 255))]
-    out = io.BytesIO(); fr[0].save(out, "GIF", save_all=True, append_images=fr[1:], duration=100, loop=0)
-    return out.getvalue()
+def gif2():  # a real two-frame animated GIF, written by hand (no imaging library on CI)
+    frame = (b"\x21\xf9\x04\x00\x0a\x00\x00\x00"            # graphic control: 100 ms
+             b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00"    # image descriptor 1x1
+             b"\x02\x02\x44\x01\x00")                         # LZW data: one pixel
+    return (b"GIF89a\x01\x00\x01\x00\x80\x00\x00" b"\xff\x00\x00\x00\x00\xff"
+            b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00" + frame + frame + b"\x3b")
 GIF = gif2()
 
 LOOK_KEYS = ("theme", "home")
