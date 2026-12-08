@@ -1476,6 +1476,43 @@ func (ac *Account) Sync() (SyncSummary, error) {
 	return sum, err
 }
 
+// sameItem: two versions of an item say the same thing once device-local parts are left out
+// (0.9.12: a user's chosen controller, engine input profile and engine user slot).
+func sameItem(key string, a, b []byte) bool {
+	if bytes.Equal(a, b) {
+		return true
+	}
+	if keyCategory(key) != "profile" || a == nil || b == nil {
+		return false
+	}
+	var x, y syncProfile
+	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil {
+		return false
+	}
+	x.Controls, y.Controls = sharedControls(x.Controls), sharedControls(y.Controls)
+	x.Avatar.Rev, y.Avatar.Rev = 0, 0
+	return bytes.Equal(canon(x), canon(y))
+}
+
+// dropStaleConflicts removes waiting conflicts that are no longer conflicts: both devices now
+// hold the same content (the same change was made on both, or the difference was only in
+// device-local fields that are no longer synchronised). Real differences are kept.
+func (ac *Account) dropStaleConflicts(local map[string][]byte) {
+	ac.mu.Lock()
+	defer ac.mu.Unlock()
+	keep := ac.st.Conflicts[:0]
+	for _, c := range ac.st.Conflicts {
+		lb, ok := local[c.Key]
+		if ok && !c.RemoteDel && c.Remote != nil && sameItem(c.Key, lb, c.Remote) {
+			ac.st.Base[c.Key] = syncBase{c.RemoteVer, hashBytes(lb)}
+			ac.app.Log.Printf("account: conflict on %s cleared: both devices hold the same content", c.Key)
+			continue
+		}
+		keep = append(keep, c)
+	}
+	ac.st.Conflicts = keep
+}
+
 func (ac *Account) conflicted(key string) bool {
 	ac.mu.Lock()
 	defer ac.mu.Unlock()
@@ -1628,6 +1665,7 @@ func (ac *Account) syncOnce(cursor int64, sum *SyncSummary) error {
 	}
 	_, pm, base := ac.snapshot()
 	local := ac.localItems(cats, pm)
+	ac.dropStaleConflicts(local)
 
 	for _, k := range keys {
 		it := remote[k]
@@ -1667,7 +1705,7 @@ func (ac *Account) syncOnce(cursor int64, sum *SyncSummary) error {
 			continue
 		}
 		switch {
-		case !localChanged || haveLocal && !it.Deleted && hashBytes(lb) == hashBytes(it.Data):
+		case !localChanged || haveLocal && !it.Deleted && sameItem(k, lb, it.Data):
 			if err := ac.applyItem(k, it.Data, it.Deleted, it.DeviceName); err != nil {
 				if keyCategory(k) == "profile" {
 					ac.addConflict(AccountConflict{Key: k, Kind: "user", Title: itemTitle(k, it.Data), Remote: it.Data, RemoteVer: it.Version, RemoteFrom: it.DeviceName})
@@ -1681,6 +1719,7 @@ func (ac *Account) syncOnce(cursor int64, sum *SyncSummary) error {
 			local[k] = now
 			sum.Downloaded++
 		default:
+			ac.app.Log.Printf("account: conflict on %s: changed here (last synchronised %s, now %s) and on %q (version %d)", k, b.Hash, hashBytes(lb), it.DeviceName, it.Version)
 			ac.addConflict(AccountConflict{Key: k, Kind: "change", Title: itemTitle(k, firstBytes(lb, it.Data)), Local: lb, Remote: it.Data, RemoteVer: it.Version, RemoteDel: it.Deleted, RemoteFrom: it.DeviceName})
 			sum.Conflicts++
 			ac.applyItemArt(k, it)
@@ -1712,7 +1751,12 @@ func (ac *Account) syncOnce(cursor int64, sum *SyncSummary) error {
 			ac.setBase(k, syncBase{cur.Version, hashBytes(cur.Data)})
 			continue
 		}
+		if cur != nil && !cur.Deleted && sameItem(k, data, cur.Data) {
+			ac.setBase(k, syncBase{cur.Version, hashBytes(data)}) // the same content was already there
+			continue
+		}
 		if cur != nil {
+			ac.app.Log.Printf("account: conflict on %s: changed here and on %q since the last synchronisation (sending)", k, cur.DeviceName)
 			ac.addConflict(AccountConflict{Key: k, Kind: "change", Title: itemTitle(k, firstBytes(data, cur.Data)), Local: data, Remote: cur.Data, RemoteVer: cur.Version, RemoteDel: cur.Deleted, RemoteFrom: cur.DeviceName})
 			sum.Conflicts++
 			continue

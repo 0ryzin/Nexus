@@ -60,7 +60,23 @@ func profileExport(p Profile) ProfileExport {
 	av.Rev = 0 // revision numbers are local
 	th := p.Theme
 	th.Wallpaper = Wallpaper{} // wallpapers are files of this PC
-	return ProfileExport{ID: p.ID, Name: p.Name, CreatedAt: p.CreatedAt, Avatar: av, Theme: th, Controls: p.Controls}
+	return ProfileExport{ID: p.ID, Name: p.Name, CreatedAt: p.CreatedAt, Avatar: av, Theme: th, Controls: sharedControls(p.Controls)}
+}
+
+// sharedControls (0.9.12): the part of a user's controller settings that means the same on every
+// device. The chosen menu controller (a key naming one physical pad on this computer, e.g. the
+// Steam Deck's built-in controller), its name, the engine input profile and the engine user slot
+// belong to this device: synchronising them made a user who picked a controller on both the PC
+// and the Deck look "changed on two devices" at every synchronisation (a false conflict).
+func sharedControls(c Controls) Controls {
+	c.PreferredPad, c.PreferredName, c.EmuInput, c.EmuUser = "", "", "", -1
+	return c
+}
+
+// withLocalControls keeps this device's own controller fields when another device's are applied.
+func withLocalControls(in, cur Controls) Controls {
+	in.PreferredPad, in.PreferredName, in.EmuInput, in.EmuUser = cur.PreferredPad, cur.PreferredName, cur.EmuInput, cur.EmuUser
+	return in
 }
 
 // ImportLinked creates (or updates) a user that was linked from another device, keeping its id.
@@ -86,7 +102,7 @@ func (st *ProfileStore) ImportLinked(x ProfileExport) error {
 		st.mu.Unlock()
 		return fmt.Errorf("NEXUS supports up to %d users. Delete a user on this device to make room.", MaxProfiles)
 	}
-	pr := &Profile{ID: x.ID, Name: x.Name, CreatedAt: x.CreatedAt, Avatar: x.Avatar, Theme: x.Theme, Controls: x.Controls, Sort: "recent"}
+	pr := &Profile{ID: x.ID, Name: x.Name, CreatedAt: x.CreatedAt, Avatar: x.Avatar, Theme: x.Theme, Controls: withLocalControls(x.Controls, DefaultControls()), Sort: "recent"}
 	if pr.Avatar.Kind == "image" {
 		pr.Avatar = Avatar{Kind: "preset", Preset: "star", Color: "#0a84ff"} // the picture arrives with the first sync
 	}
@@ -114,7 +130,7 @@ func (st *ProfileStore) applyExport(x ProfileExport) error {
 	}
 	th := x.Theme
 	th.Wallpaper = cur.Theme.Wallpaper
-	patch, _ := json.Marshal(map[string]any{"name": x.Name, "avatar": av, "theme": th, "controls": x.Controls})
+	patch, _ := json.Marshal(map[string]any{"name": x.Name, "avatar": av, "theme": th, "controls": withLocalControls(x.Controls, cur.Controls)})
 	_, err := st.Update(x.ID, patch)
 	return err
 }
