@@ -1,0 +1,32 @@
+# NEXUS-owned engine components (engine/nexus): build, unit tests, decoder differential test against
+# LLVM, and a sanitizer run. Independent of the engine build (nexus-build.yml).
+name: nexus-core
+on:
+  push:
+    paths: ['engine/nexus/**', '.github/workflows/nexus-core.yml']
+  workflow_dispatch:
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm ninja-build cmake
+          echo "$(ls -d /usr/lib/llvm-*/bin | sort -V | tail -1)" >> "$GITHUB_PATH"
+      - name: Generated test files are up to date
+        run: |
+          cd engine/nexus/tests && python3 gen_encodings.py
+          git diff --exit-code -- encodings.inc kinds.inc
+      - name: Build and test
+        run: |
+          cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+      - name: Sanitizers
+        run: |
+          g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra \
+            -Iengine/nexus -Iengine/nexus/tests engine/nexus/cpu/a64_decode.cpp engine/nexus/cpu/a64_interp.cpp \
+            engine/nexus/tests/test_cpu.cpp -o test_cpu_san
+          ./test_cpu_san

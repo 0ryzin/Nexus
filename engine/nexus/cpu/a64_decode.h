@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS AArch64 (Armv8-A, A64) instruction decoder. Written from the Arm Architecture Reference
+// Manual's encoding tables; original NEXUS code.
+//
+// Scope (Stage 2, milestone 2): the base integer instruction set. SIMD/FP, atomics beyond
+// exclusives and system instructions beyond a few registers are classified as Unsupported (a
+// valid encoding NEXUS does not execute yet) so they are reported, never silently skipped.
+#pragma once
+#include "common/types.h"
+
+namespace nexus::cpu {
+
+enum class Op : u8 {
+    Undefined,    // an unallocated or reserved encoding
+    Unsupported,  // a valid encoding outside the implemented scope (SIMD/FP, atomics, ...)
+    PcRel,        // ADR, ADRP
+    AddSubImm,    // ADD, ADDS, SUB, SUBS (immediate)
+    LogicalImm,   // AND, ORR, EOR, ANDS (immediate)
+    MoveWide,     // MOVN, MOVZ, MOVK
+    Bitfield,     // SBFM, BFM, UBFM
+    Extract,      // EXTR
+    LogicalShift, // AND, BIC, ORR, ORN, EOR, EON, ANDS, BICS (shifted register)
+    AddSubShift,  // ADD, ADDS, SUB, SUBS (shifted register)
+    AddSubExt,    // ADD, ADDS, SUB, SUBS (extended register)
+    AddSubCarry,  // ADC, ADCS, SBC, SBCS
+    CondCompare,  // CCMN, CCMP (register and immediate)
+    CondSelect,   // CSEL, CSINC, CSINV, CSNEG
+    DataProc1,    // RBIT, REV16, REV32, REV, CLZ, CLS
+    DataProc2,    // UDIV, SDIV, LSLV, LSRV, ASRV, RORV
+    DataProc3,    // MADD, MSUB, SMADDL, SMSUBL, SMULH, UMADDL, UMSUBL, UMULH
+    Branch,       // B, BL
+    BranchCond,   // B.cond
+    CompareBranch,// CBZ, CBNZ
+    TestBranch,   // TBZ, TBNZ
+    BranchReg,    // BR, BLR, RET
+    Svc,          // SVC #imm16
+    Brk,          // BRK #imm16
+    Hint,         // NOP and the other hints (all execute as no-ops here)
+    Barrier,      // DMB, DSB, ISB
+    ClearExcl,    // CLREX
+    Mrs,          // MRS (a few registers)
+    Msr,          // MSR register (a few registers)
+    LoadLiteral,  // LDR (literal), LDRSW (literal), PRFM (literal)
+    LoadStorePair,// STP, LDP, LDPSW, STNP, LDNP
+    LoadStoreImm, // STR/LDR/STUR/LDUR families with an immediate offset (all index modes)
+    LoadStoreReg, // STR/LDR with a register offset
+    LoadStoreExcl,// STXR, LDXR, STLXR, LDAXR, STLR, LDAR (single register)
+};
+
+enum class Index : u8 { Offset, PostIndex, PreIndex };
+
+// Everything the interpreter needs, extracted once. Fields not used by an Op are zero.
+struct Inst {
+    Op op = Op::Undefined;
+    u32 raw = 0;
+    bool sf = false;       // 64-bit operation
+    u8 opc = 0;            // meaning depends on op (see a64_decode.cpp)
+    bool set_flags = false;
+    bool sub = false;      // subtract / invert-flavoured variant
+    u8 rd = 0, rn = 0, rm = 0, ra = 0, rt2 = 0;
+    u8 cond = 0;
+    u8 shift = 0;          // 0 LSL, 1 LSR, 2 ASR, 3 ROR; or the extend option for AddSubExt/LoadStoreReg
+    u8 amount = 0;         // shift amount / immr / bit position / extend shift
+    u8 imms = 0;
+    bool n = false;        // the N bit of bitmask immediates, or the "invert" bit of logical shift
+    i64 imm = 0;           // immediate or branch/offset (already scaled to bytes)
+    u64 wmask = 0, tmask = 0; // bitmask immediate and bitfield masks
+    u8 size = 0;           // load/store: log2 of the access size in bytes
+    bool load = false;
+    bool sign_extend = false; // a signed load
+    bool to_64 = false;    // a signed load that sign-extends into a 64-bit register
+    Index index = Index::Offset;
+    const char* name = "";  // the canonical mnemonic family, for diagnostics and decoder tests
+};
+
+// Decode one 32-bit instruction word. Never fails: unallocated encodings give Op::Undefined.
+Inst Decode(u32 word);
+
+// DecodeBitMasks from the Arm ARM (AArch64.DecodeBitMasks): the wmask/tmask of a bitmask immediate
+// or bitfield instruction. Returns false for a reserved combination.
+bool DecodeBitMasks(bool n, u8 imms, u8 immr, bool immediate, unsigned datasize, u64& wmask, u64& tmask);
+
+} // namespace nexus::cpu

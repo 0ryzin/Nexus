@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS AArch64 reference interpreter. Its job is correctness: it executes the instructions NEXUS
+// has implemented exactly as the Arm architecture describes, one at a time, and stops with a precise
+// reason on anything it does not implement. It is the baseline that a later dynamic recompiler is
+// tested against; it is not meant to be fast.
+#pragma once
+#include "common/guest_memory.h"
+#include "cpu/a64_decode.h"
+
+namespace nexus::cpu {
+
+struct State {
+    u64 x[31] = {};   // X0..X30
+    u64 sp = 0;
+    u64 pc = 0;
+    bool n = false, z = false, c = false, v = false; // PSTATE.NZCV
+    u64 tpidr_el0 = 0;      // thread pointer (read-write at EL0)
+    u64 tpidrro_el0 = 0;    // read-only thread pointer, set by the kernel layer
+    u64 cntvct_el0 = 0;     // virtual counter: set by the host/kernel timing layer, never invented here
+    u64 cntfrq_el0 = 19'200'000; // the Switch's counter frequency
+    u32 fpcr = 0, fpsr = 0; // stored; no floating-point instruction is executed yet
+    // local exclusive monitor (single core): armed by LDXR/LDAXR
+    bool excl_valid = false;
+    u64 excl_addr = 0;
+    u8 excl_size = 0;
+};
+
+enum class Halt : u8 {
+    None,         // Step() executed an instruction and can continue
+    Svc,          // SVC executed; info.imm is the immediate, pc is already the next instruction
+    Brk,          // BRK executed; pc is the BRK instruction
+    Undefined,    // an undefined / unpredictable encoding; pc is that instruction
+    Unsupported,  // a valid instruction NEXUS does not implement yet; info.what names it
+    MemoryFault,  // a load/store/fetch failed; info.addr, info.fault and info.access say what
+    StepLimit,    // Run() reached its step budget
+};
+
+struct HaltInfo {
+    Halt reason = Halt::None;
+    u32 word = 0;        // the instruction word involved
+    u32 imm = 0;         // SVC / BRK immediate
+    u64 addr = 0;        // faulting address
+    MemFault fault = MemFault::None;
+    Access access = Access::Read;
+    const char* what = ""; // mnemonic or a description of what is not implemented
+};
+
+class Interpreter {
+public:
+    explicit Interpreter(GuestMemory& mem) : mem_(mem) {}
+    State& state() { return s_; }
+    const State& state() const { return s_; }
+    u64 instructions() const { return count_; }
+
+    // Execute one instruction.
+    HaltInfo Step();
+    // Execute until something other than a normal instruction happens, or max_steps instructions.
+    HaltInfo Run(u64 max_steps);
+
+private:
+    u64 ReadX(unsigned r) const { return r == 31 ? 0 : s_.x[r]; }
+    u64 ReadSP(unsigned r) const { return r == 31 ? s_.sp : s_.x[r]; }
+    void WriteX(unsigned r, u64 v, bool sf) {
+        if (r != 31) s_.x[r] = sf ? v : (v & 0xFFFFFFFFull);
+    }
+    void WriteSP(unsigned r, u64 v, bool sf) {
+        const u64 t = sf ? v : (v & 0xFFFFFFFFull);
+        if (r == 31) s_.sp = t; else s_.x[r] = t;
+    }
+    bool CondHolds(unsigned cond) const;
+    HaltInfo Fault(const Inst& i, MemFault f, u64 addr, Access a);
+    HaltInfo Exec(const Inst& i);
+    HaltInfo ExecLoadStore(const Inst& i);
+
+    GuestMemory& mem_;
+    State s_;
+    u64 count_ = 0;
+};
+
+} // namespace nexus::cpu

@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# NEXUS-owned engine components (Stage 2). Standalone: no dependency on the upstream-derived engine
+# tree, so each component can be built and tested on its own. They are not yet linked into
+# nexus_engine; see docs/STAGE2.md for the plan and the current status.
+cmake_minimum_required(VERSION 3.20)
+project(nexus_core LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+include(CTest)
+
+add_library(nexus_cpu STATIC cpu/a64_decode.cpp cpu/a64_interp.cpp)
+target_include_directories(nexus_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(nexus_cpu PRIVATE -Wall -Wextra)
+
+add_executable(decode_dump tools/decode_dump.cpp)
+target_link_libraries(decode_dump PRIVATE nexus_cpu)
+
+add_executable(test_cpu tests/test_cpu.cpp)
+target_include_directories(test_cpu PRIVATE tests)
+target_link_libraries(test_cpu PRIVATE nexus_cpu)
+add_test(NAME cpu COMMAND test_cpu)
+
+find_program(LLVM_MC llvm-mc)
+find_package(Python3 COMPONENTS Interpreter)
+if(LLVM_MC AND Python3_FOUND)
+  # differential test of the decoder against LLVM's AArch64 disassembler
+  add_test(NAME decode_vs_llvm COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/decode_check.py $<TARGET_FILE:decode_dump> 150000 1)
+endif()
