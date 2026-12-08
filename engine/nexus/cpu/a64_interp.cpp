@@ -142,6 +142,7 @@ HaltInfo Interpreter::Exec(const Inst& i) {
     switch (i.op) {
     case Op::Undefined: return halt(Halt::Undefined, i.name);
     case Op::Unsupported: return halt(Halt::Unsupported, i.name);
+    case Op::Simd: return halt(Halt::Unsupported, "Advanced SIMD (NEON)"); // decoded, ExecSimd pending
 
     case Op::PcRel: {
         const u64 base = i.opc ? (s_.pc & ~0xFFFull) : s_.pc;

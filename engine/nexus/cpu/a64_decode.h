@@ -55,6 +55,18 @@ enum class Op : u8 {
     FpCondSel,    // FCSEL
     FpData3,      // FMADD, FMSUB, FNMADD, FNMSUB
     FpConv,       // FCVT[NPMZA][SU], SCVTF, UCVTF (integer and fixed-point), FMOV general <-> FP
+    Simd,         // Advanced SIMD (NEON); Inst::vclass says which instruction group
+};
+
+// Advanced SIMD instruction groups, named as in the Arm ARM's encoding index. The interpreter reads
+// the fields it needs (Q, U, size, opcode, ...) from Inst::raw; the decoder has already validated them.
+enum class VClass : u8 {
+    None,
+    ThreeSame, Copy, ModImm, Permute, Extract, TableLookup,
+    TwoRegMisc, AcrossLanes, ThreeDifferent, ShiftImm, IndexedElem,
+    ScalarCopy, ScalarThreeSame, ScalarTwoRegMisc, ScalarPairwise, ScalarThreeDifferent,
+    ScalarShiftImm, ScalarIndexed,
+    LdStMulti, LdStSingle,
 };
 
 enum class Index : u8 { Offset, PostIndex, PreIndex };
@@ -82,9 +94,14 @@ struct Inst {
     Index index = Index::Offset;
     bool vec = false;      // a load/store whose register is a SIMD&FP register (size: log2 bytes, 0..4)
     u8 ftype = 0;          // scalar FP: 0 single, 1 double, 3 half (2: the FMOV Vd.D[1] forms)
+    VClass vclass = VClass::None; // Op::Simd: which group
     u8 fbits = 0;          // FpConv fixed-point: number of fraction bits (0 for integer conversions)
     const char* name = "";  // the canonical mnemonic family, for diagnostics and decoder tests
 };
+
+// Advanced SIMD decoding (a64_decode_simd.cpp): called for every word in the SIMD&FP space that is
+// not scalar floating point.
+Inst DecodeSimd(u32 word);
 
 // Decode one 32-bit instruction word. Never fails: unallocated encodings give Op::Undefined.
 Inst Decode(u32 word);

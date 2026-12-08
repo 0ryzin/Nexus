@@ -634,7 +634,7 @@ Inst Decode(u32 w) {
     if ((op0 & 7) == 5) return DecodeDpReg(w);
     if (op0 == 0 || op0 == 1 || op0 == 3) return Unsup(w, "SVE/SME/reserved");
     if (Bit(w, 28) && !Bit(w, 30)) return DecodeFpScalar(w); // scalar floating point
-    return Unsup(w, "Advanced SIMD (NEON)"); // the rest of x111
+    return DecodeSimd(w); // the rest of x111
 }
 
 } // namespace nexus::cpu

@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS Advanced SIMD (NEON) decoding. Original NEXUS code written from the Arm Architecture
+// Reference Manual's encoding index ("Data Processing -- Scalar Floating-Point and Advanced SIMD").
+// The decoder only classifies and validates; the interpreter re-reads the fields from Inst::raw.
+#include "cpu/a64_decode.h"
+
+namespace nexus::cpu {
+namespace {
+
+constexpr u32 Bits(u32 w, unsigned hi, unsigned lo) { return (w >> lo) & ((1u << (hi - lo + 1)) - 1u); }
+constexpr bool Bit(u32 w, unsigned b) { return (w >> b) & 1u; }
+
+// Match `value` against a pattern written MSB first with '0', '1' and 'x' (don't care).
+bool M(u32 value, const char* pat) {
+    unsigned n = 0;
+    while (pat[n]) ++n;
+    for (unsigned i = 0; i < n; ++i) {
+        const char c = pat[i];
+        if (c == 'x') continue;
+        if (((value >> (n - 1 - i)) & 1u) != static_cast<u32>(c - '0')) return false;
+    }
+    return true;
+}
+
+Inst Base(Op op, u32 w, const char* name, VClass vc) {
+    Inst i;
+    i.op = op;
+    i.raw = w;
+    i.name = name;
+    i.vclass = vc;
+    i.rd = Bits(w, 4, 0);
+    i.rn = Bits(w, 9, 5);
+    i.rm = Bits(w, 20, 16);
+    return i;
+}
+Inst Undef(u32 w) { return Base(Op::Undefined, w, "undefined", VClass::None); }
+Inst Unsup(u32 w, const char* what) { return Base(Op::Unsupported, w, what, VClass::None); }
+Inst Ok(u32 w, const char* name, VClass vc) { return Base(Op::Simd, w, name, vc); }
+
+// 0 Q U 01110 size 1 Rm opcode 1 Rn Rd
+Inst DecodeThreeSame(u32 w) {
+    const bool q = Bit(w, 30), u = Bit(w, 29);
+    const u32 size = Bits(w, 23, 22), opcode = Bits(w, 15, 11);
+    const char* name = "simd three same";
+    auto limited = [&](u32 max_size) { return size <= max_size; };
+    auto any_size = [&] { return size != 3 || q; }; // 64-bit elements need the 128-bit form
+    bool ok;
+    if (opcode < 24) {
+        switch (opcode) {
+        case 0: case 2: case 4: case 12: case 13: case 14: case 15: case 18: case 20: case 21: ok = limited(2); break;
+        case 1: case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 16: case 17: ok = any_size(); break;
+        case 3: ok = true; break;            // AND/BIC/ORR/ORN/EOR/BSL/BIT/BIF
+        case 19: ok = u ? size == 0 : limited(2); break; // PMUL / MUL
+        case 22: ok = size == 1 || size == 2; break;      // SQDMULH / SQRDMULH
+        default: ok = !u && any_size(); break;            // 23: ADDP
+        }
+        return ok ? Ok(w, name, VClass::ThreeSame) : Undef(w);
+    }
+    // floating point: size<1> selects the second member of a pair, size<0> (sz) the precision
+    const bool sz = size & 1, hi = size >> 1;
+    if (sz && !q) return Undef(w);
+    switch (opcode) {
+    case 24: ok = true; break;                                   // FMAXNM/FMINNM, FMAXNMP/FMINNMP
+    case 25:                                                       // FMLA/FMLS ; U=1 is FMLAL2/FMLSL2 (fp16fml)
+        if (u) return (size == 0 || size == 2) ? Unsup(w, "fmlal2/fmlsl2 (FEAT_FHM)") : Undef(w);
+        ok = true; break;
+    case 26: ok = true; break;                                   // FADD/FSUB, FADDP/FABD
+    case 27: ok = !hi; break;                                    // FMULX, FMUL
+    case 28: ok = u ? true : !hi; break;                         // FCMEQ; FCMGE/FCMGT
+    case 29:
+        if (!u) return (size == 0 || size == 2) ? Unsup(w, "fmlal/fmlsl (FEAT_FHM)") : Undef(w);
+        ok = true; break;                                        // FACGE/FACGT
+    case 30: ok = true; break;                                   // FMAX/FMIN, FMAXP/FMINP
+    default: ok = u ? !hi : true; break;                         // 31: FRECPS/FRSQRTS, FDIV
+    }
+    return ok ? Ok(w, "simd three same fp", VClass::ThreeSame) : Undef(w);
+}
+
+// 0 Q op 01110000 imm5 0 imm4 1 Rn Rd
+Inst DecodeCopy(u32 w) {
+    const bool q = Bit(w, 30), op = Bit(w, 29);
+    const u32 imm5 = Bits(w, 20, 16), imm4 = Bits(w, 14, 11);
+    if ((imm5 & 15) == 0) return Undef(w);
+    const unsigned size = __builtin_ctz(imm5); // 0 B, 1 H, 2 S, 3 D
+    if (op) { // INS (element)
+        if (!q) return Undef(w);
+        if ((imm4 & ((1u << size) - 1)) != 0 && false) return Undef(w);
+        return Ok(w, "ins", VClass::Copy);
+    }
+    switch (imm4) {
+    case 0: return (size == 3 && !q) ? Undef(w) : Ok(w, "dup", VClass::Copy);  // DUP (element)
+    case 1: return (size == 3 && !q) ? Undef(w) : Ok(w, "dup", VClass::Copy);  // DUP (general)
+    case 3: return q ? Ok(w, "ins", VClass::Copy) : Undef(w);                 // INS (general)
+    case 5: return (size == 3 || (!q && size == 2)) ? Undef(w) : Ok(w, "smov", VClass::Copy);
+    case 7: return (q ? size == 3 : size <= 2) ? Ok(w, "umov", VClass::Copy) : Undef(w);
+    default: return Undef(w);
+    }
+}
+
+// 0 Q op 0111100000 abc cmode o2 1 defgh Rd
+Inst DecodeModImm(u32 w) {
+    const bool q = Bit(w, 30), op = Bit(w, 29);
+    const u32 cmode = Bits(w, 15, 12), o2 = Bit(w, 11);
+    if (o2) { // only the half-precision FMOV (immediate) uses o2
+        if (cmode == 15 && !op) return Ok(w, "fmov (vector, half)", VClass::ModImm);
+        return Undef(w);
+    }
+    if (cmode == 15 && op && !q) return Undef(w);
+    return Ok(w, "movi", VClass::ModImm);
+}
+
+Inst DecodePermute(u32 w) {
+    const bool q = Bit(w, 30);
+    const u32 size = Bits(w, 23, 22), opcode = Bits(w, 14, 12);
+    if ((size == 3 && !q) || opcode == 0 || opcode == 4) return Undef(w);
+    return Ok(w, "permute", VClass::Permute);
+}
+
+Inst DecodeExtract(u32 w) {
+    if (!Bit(w, 30) && Bit(w, 14)) return Undef(w); // imm4<3> must be 0 for the 64-bit form
+    return Ok(w, "ext", VClass::Extract);
+}
+
+} // namespace
+
+Inst DecodeSimd(u32 w) {
+    const u32 op0 = Bits(w, 31, 28), op1 = Bits(w, 24, 23), op2 = Bits(w, 22, 19), op3 = Bits(w, 18, 10);
+    // Advanced SIMD scalar groups and cryptography: recognised, not implemented yet
+    if (M(op0, "0100") && M(op1, "0x") && M(op2, "x101") && M(op3, "00xxxxx10")) return Unsup(w, "Cryptographic AES");
+    if (M(op0, "0101") && M(op1, "0x") && M(op2, "x0xx") && M(op3, "xxx0xxx00")) return Unsup(w, "Cryptographic three-register SHA");
+    if (M(op0, "0101") && M(op1, "0x") && M(op2, "x101") && M(op3, "00xxxxx10")) return Unsup(w, "Cryptographic two-register SHA");
+    if (M(op0, "01x1")) {
+        if (M(op1, "00") && M(op2, "00xx") && M(op3, "xxx0xxxx1")) return Unsup(w, "Advanced SIMD scalar copy");
+        if (M(op1, "0x") && M(op2, "10xx") && M(op3, "xxx00xxx1")) return Unsup(w, "Advanced SIMD scalar three same FP16");
+        if (M(op1, "0x") && M(op2, "1111") && M(op3, "00xxxxx10")) return Unsup(w, "Advanced SIMD scalar two-register misc FP16");
+        if (M(op1, "0x") && M(op2, "x0xx") && M(op3, "xxx1xxxx1")) return Unsup(w, "Advanced SIMD scalar three same extra");
+        if (M(op1, "0x") && M(op2, "x100") && M(op3, "00xxxxx10")) return Unsup(w, "Advanced SIMD scalar two-register misc");
+        if (M(op1, "0x") && M(op2, "x110") && M(op3, "00xxxxx10")) return Unsup(w, "Advanced SIMD scalar pairwise");
+        if (M(op1, "0x") && M(op2, "x1xx") && M(op3, "xxxxxxx00")) return Unsup(w, "Advanced SIMD scalar three different");
+        if (M(op1, "0x") && M(op2, "x1xx") && M(op3, "xxxxxxxx1")) return Unsup(w, "Advanced SIMD scalar three same");
+        if (M(op1, "10") && M(op3, "xxxxxxxx1")) return Unsup(w, "Advanced SIMD scalar shift by immediate");
+        if (M(op1, "1x") && M(op3, "xxxxxxxx0")) return Unsup(w, "Advanced SIMD scalar x indexed element");
+        return Undef(w);
+    }
+    if (M(op0, "0x00") && M(op1, "0x") && M(op2, "x0xx") && M(op3, "xxx0xxx00")) return Unsup(w, "Advanced SIMD table lookup");
+    if (M(op0, "0x00") && M(op1, "0x") && M(op2, "x0xx") && M(op3, "xxx0xxx10")) return DecodePermute(w);
+    if (M(op0, "0x10") && M(op1, "0x") && M(op2, "x0xx") && M(op3, "xxx0xxxx0")) {
+        return Bits(w, 23, 22) == 0 ? DecodeExtract(w) : Undef(w);
+    }
+    if (M(op0, "0xx0")) {
+        if (M(op1, "00") && M(op2, "00xx") && M(op3, "xxx0xxxx1")) return DecodeCopy(w);
+        if (M(op1, "0x") && M(op2, "10xx") && M(op3, "xxx00xxx1")) return Unsup(w, "Advanced SIMD three same FP16");
+        if (M(op1, "0x") && M(op2, "1111") && M(op3, "00xxxxx10")) return Unsup(w, "Advanced SIMD two-register misc FP16");
+        if (M(op1, "0x") && M(op2, "x0xx") && M(op3, "xxx1xxxx1")) return Unsup(w, "Advanced SIMD three-register extension");
+        if (M(op1, "0x") && M(op2, "x100") && M(op3, "00xxxxx10")) return Unsup(w, "Advanced SIMD two-register misc");
+        if (M(op1, "0x") && M(op2, "x110") && M(op3, "00xxxxx10")) return Unsup(w, "Advanced SIMD across lanes");
+        if (M(op1, "0x") && M(op2, "x1xx") && M(op3, "xxxxxxx00")) return Unsup(w, "Advanced SIMD three different");
+        if (M(op1, "0x") && M(op2, "x1xx") && M(op3, "xxxxxxxx1")) return DecodeThreeSame(w);
+        if (M(op1, "10") && M(op2, "0000") && M(op3, "xxxxxxxx1")) return DecodeModImm(w);
+        if (M(op1, "10") && !M(op2, "0000") && M(op3, "xxxxxxxx1")) return Unsup(w, "Advanced SIMD shift by immediate");
+        if (M(op1, "1x") && M(op3, "xxxxxxxx0")) return Unsup(w, "Advanced SIMD vector x indexed element");
+        return Undef(w);
+    }
+    return Unsup(w, "Advanced SIMD / cryptographic extension (not implemented)");
+}
+
+} // namespace nexus::cpu
