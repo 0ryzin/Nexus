@@ -316,7 +316,14 @@ func (st *ProfileStore) Update(id string, patch json.RawMessage) (Profile, error
 		if p.ID != id {
 			continue
 		}
-		next := *p
+		// a deep copy: the profile's maps (controller mapping, layouts) are shared with copies
+		// handed out by List/Get, which other goroutines read (account sync) while this merges
+		var next Profile
+		if b, err := json.Marshal(p); err != nil {
+			return *p, err
+		} else if err := json.Unmarshal(b, &next); err != nil {
+			return *p, err
+		}
 		if err := mergeJSON(&next, patch); err != nil {
 			return *p, err
 		}
