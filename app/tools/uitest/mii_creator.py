@@ -32,7 +32,7 @@ async def new_mii(pg, name, hair_steps):
     await pg.wait_for_timeout(400)
     await press(pg, A)  # the dialog's primary: Male base
     await pg.wait_for_timeout(500)
-    check(await pg.evaluate("!!document.querySelector('.mii-preview svg')"), f"{name}: the editor opens with a drawing")
+    check(await pg.evaluate("!!document.querySelector('.mii-preview svg, .mii-preview canvas.mii-3d')"), f"{name}: the editor opens with the Mii (3D, or the 2D drawing without WebGL)")
     # 0.9.9: categories are tabs; RB twice: Profile -> Face -> Hair
     await press(pg, RB, 2)
     check(await pg.evaluate("document.querySelector('.mii-tab.on')?.textContent") == "Hair", f"{name}: RB reaches the Hair tab")

@@ -72,7 +72,7 @@ const MiiUI = {
       try { d = await api(`/api/profiles/${profileId}/miis`); } catch (e) { body.append(h('p', { class: 'note' }, e.message)); return; }
       this.meta = d;
       const c = d.collection;
-      body.append(h('p', { class: 'note' }, `The Mii Maker is the Switch’s own, from the firmware you added to NEXUS: it opens inside this window, and when you finish in it the Miis there become ${pr?.name}’s Miis. The basic editor works without firmware (no 3D Miis).`));
+      body.append(h('p', { class: 'note' }, `The Mii Maker is the Switch’s own, from the firmware you added to NEXUS: it opens inside this window, and when you finish in it the Miis there become ${pr?.name}’s Miis. The NEXUS editor works without firmware and shows a NEXUS-made 3D figure (not the console’s Mii look).`));
       body.append(h('p', { class: 'note' }, `${pr?.name}’s own Miis, in the Switch’s Mii format. When ${pr?.name} starts a game, NEXUS puts these into the game’s Mii list, the default first, so games that use Miis (Mario Kart 8 Deluxe’s Mii racer, for example) offer them. Other users’ Miis are kept separately. The picture is a simplified drawing; games show the real Mii.`));
       const acts = h('div', { class: 'sd-actions', 'data-row': 'strict' });
       const add = (label, fn) => { const b = h('button', { class: 'btn', 'data-nav': true }, label); b.addEventListener('click', fn); acts.append(b); };
@@ -111,12 +111,25 @@ const MiiUI = {
   },
 
   async actions(profileId, m, isDefault, rebuild) {
-    const v = await dialog({ title: m.name, buttons: [{ label: 'Close', value: null }, { label: 'Delete…', value: 'delete', danger: true }, ...(isDefault ? [] : [{ label: 'Make default', value: 'default' }]), { label: 'Edit', value: 'edit', primary: true }], cancelValue: null });
+    const v = await dialog({ title: m.name, buttons: [{ label: 'Close', value: null }, { label: 'Delete…', value: 'delete', danger: true }, ...(isDefault ? [] : [{ label: 'Make default', value: 'default' }]), { label: 'View in 3D', value: 'view' }, { label: 'Edit', value: 'edit', primary: true }], cancelValue: null });
+    if (v === 'view') this.viewer(m);
     if (v === 'edit') this.editor(profileId, JSON.parse(JSON.stringify(m)), rebuild);
     if (v === 'default') { try { await api(`/api/profiles/${profileId}/miis/default`, { body: { id: m.id } }); toast(`${m.name} is the default Mii`, I.check); rebuild(); } catch (e) { alertDlg('Not changed', e.message); } }
     if (v === 'delete' && await confirmDlg(`Delete ${m.name}?`, `${m.name} is removed from this user’s Miis and from the game Mii list the next time this user starts a game. This cannot be undone.`, 'Delete', true)) {
       try { await api(`/api/profiles/${profileId}/miis/delete`, { body: { id: m.id } }); toast('Deleted', I.check); rebuild(); } catch (e) { alertDlg('Not deleted', e.message); }
     }
+  },
+
+  // a Mii in 3D (NEXUS's own figure, mii3d.js): turn it with the mouse, a finger or the right stick
+  viewer(m) {
+    return sheet(`${m.name} in 3D`, body => {
+      const cv = h('canvas', { class: 'mii-3d big', width: 480, height: 560, title: 'Drag to turn' });
+      let v = null;
+      try { v = Mii3D.create(cv); } catch { v = null; }
+      if (!v) { const p = h('div', { class: 'mii-preview' }); p.innerHTML = this.face(m.fields, 240); body.append(p, h('p', { class: 'note' }, 'This device cannot draw 3D here (WebGL is not available); this is the 2D drawing.')); return; }
+      body.append(h('div', { class: 'mii-view' }, cv), h('p', { class: 'note' }, `NEXUS’s own 3D figure from ${m.name}’s Mii choices (no Nintendo Mii parts). Drag, or use the right stick, to turn it.`));
+      v.set(m.fields);
+    });
   },
 
   // the NEXUS Mii Maker (0.9.9): the Mii always in view, one category at a time (tabs, LB/RB on a
@@ -125,7 +138,17 @@ const MiiUI = {
   editor(profileId, m, done) {
     const lim = this.meta.limits, f = m.fields;
     const pic = h('div', { class: 'mii-preview' });
-    const paint = () => { pic.innerHTML = this.face(f, 170); };
+    // the NEXUS 3D figure (mii3d.js); the 2D drawing where WebGL is not available
+    let v3 = null;
+    const paint = () => {
+      if (v3 === null) {
+        const cv = h('canvas', { class: 'mii-3d', width: 340, height: 400, title: 'Drag to turn' });
+        try { v3 = Mii3D.create(cv) || false; } catch { v3 = false; }
+        if (v3) pic.replaceChildren(cv);
+      }
+      if (v3) { try { v3.set(f); return; } catch { v3 = false; } }
+      pic.innerHTML = this.face(f, 170);
+    };
     const num = (key, label, from = 1) => rowRange(label, { min: 0, max: lim[key], step: 1, value: f[key], fmt: v => String(v + from), onChange: v => { f[key] = v; paint(); } });
     const pick = (key, label, names) => rowChoice(label, names.map((n, i) => ({ v: i, l: n })), f[key], v => { f[key] = v; paint(); });
     const pickN = (key, label, word) => rowChoice(label, Array.from({ length: lim[key] + 1 }, (_, i) => ({ v: i, l: `${word} ${i + 1}` })), f[key], v => { f[key] = v; paint(); });
@@ -151,7 +174,8 @@ const MiiUI = {
     ];
     let tab = 0;
     const l = sheet(m.id ? `Mii Maker — ${m.name}` : 'Mii Maker — new Mii', (body, layer) => {
-      paint();
+      if (v3) v3.stop();
+      v3 = null; paint();
       const tabs = h('div', { class: 'mii-tabs', role: 'tablist', 'data-row': 'strict' });
       TABS.forEach(([name], i) => {
         const b = h('button', { class: 'mii-tab' + (i === tab ? ' on' : ''), role: 'tab', 'aria-selected': String(i === tab), 'data-nav': true }, name);
@@ -166,7 +190,7 @@ const MiiUI = {
         catch (e) { alertDlg('Not saved', e.message); }
       });
       body.append(tabs, h('div', { class: 'mii-maker' }, h('div', { class: 'mii-stage' }, pic, h('b', {}, m.name || 'New Mii'), save), rows));
-      body.append(h('p', { class: 'note' }, 'LB / RB change the category. Hairstyles, eyes, eyebrows, noses and mouths are numbered in the order the Switch stores them; the picture is NEXUS’s own simplified drawing (NEXUS ships no Nintendo Mii parts), and games draw the real Mii in 3D.'));
+      body.append(h('p', { class: 'note' }, 'LB / RB change the category; drag the figure to turn it. Hairstyles, eyes, eyebrows, noses and mouths are numbered in the order the Switch stores them. The figure is NEXUS’s own 3D model built from these choices (NEXUS uses and ships no Nintendo Mii parts), so it does not look like the console’s Mii; games draw the real Mii from the same data.'));
     });
     // a new category: its first part has the focus
     const show = i => { tab = i; l.rebuild(); const first = Nav.items($('.mii-rows'))[0]; if (first) Nav.setFocus(first, { silent: true }); };

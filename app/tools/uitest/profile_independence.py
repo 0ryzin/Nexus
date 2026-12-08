@@ -80,7 +80,7 @@ async def main():
 
     async def ui_round(label):
         async with async_playwright() as pw:
-            b = await pw.chromium.launch(channel="chrome", args=["--autoplay-policy=no-user-gesture-required"])
+            b = await pw.chromium.launch(executable_path="/usr/bin/google-chrome", args=["--autoplay-policy=no-user-gesture-required"])
             pg = await b.new_page(viewport={"width": 1280, "height": 800})
             errs = []; pg.on("pageerror", lambda e: errs.append(str(e)))
             await pg.goto(f"http://localhost:{H.PORT}/"); await pg.wait_for_timeout(2500)

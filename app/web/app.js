@@ -539,6 +539,9 @@ const Pad = {
     for (const p of use) {
       const b = i => !!(p.buttons[i] && (p.buttons[i].pressed || p.buttons[i].value > .6));
       const ax = p.axes[0] || 0, ay = p.axes[1] || 0;
+      // the right stick turns a 3D Mii on screen (mii3d.js)
+      { const rx = p.axes[2] || 0, ry = p.axes[3] || 0;
+        if ((Math.abs(rx) > .25 || Math.abs(ry) > .25) && Math.abs(rx) <= 1.01 && Math.abs(ry) <= 1.01) { const c = $('canvas.mii-3d'); if (c && c._mii3d) c._mii3d.rotate(rx * .06, ry * .04); } }
       this.diag(p); this.rawPrev = this.rawPrev || {}; this.rawPrev[p.index] = this.diagPress(p, this.rawPrev[p.index]);
       if (b(12) || b(13) || b(14) || b(15)) XAssist.browserSaw();
       const hat = this.hat(p) || {};
