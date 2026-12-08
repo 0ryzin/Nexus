@@ -4682,6 +4682,35 @@ async function renderPerfSettings(p) {
     setTimeout(tick, 1000);
   };
   tick();
+  renderBenchmark(p);
+}
+
+// Benchmark recording (benchmark.go): a sustained, measured stretch of play saved as a file, to
+// compare a setting with itself switched on and off on this PC (A B B A).
+async function renderBenchmark(p) {
+  const box = h('div', { class: 'bench' });
+  p.append(h('h2', {}, 'Benchmark'), h('p', { class: 'note' }, 'Measures the game that is running: every frame time, average FPS, 1% and 0.1% lows, hitches (frames over twice the usual time and over 34 ms), CPU, GPU and memory. A 10 s warm-up is not counted. Start it, go back to the game and play the same scene for the whole run; pausing ends it without a result. To compare a setting, run A B B A: off, on, on, off. Input latency is not measured. Results are saved in Logs›Benchmarks.'), box);
+  let secs = 120, label = '';
+  const fmt = r => `${r.label} · ${r.game}: ${r.avgFps} fps average, 1% low ${r.low1Fps}, 0.1% low ${r.low01Fps}, p99 ${r.p99Ms} ms, ${r.hitches} hitches (${r.hitchesPerMin}/min)${r.cpuAvg != null ? `, CPU ${r.cpuAvg}%` : ''}${r.gpuAvg != null ? `, GPU ${r.gpuAvg}%` : ''} · ${Math.round(r.seconds)} s, ${r.frames} frames`;
+  const draw = async () => {
+    let d; try { d = await api('/api/benchmark'); } catch { return; }
+    const st = d.status || {};
+    const nameIn = h('input', { type: 'text', value: label, placeholder: 'Label, e.g. "separate thread on"', 'data-nav': true, maxlength: 40 });
+    nameIn.addEventListener('input', () => { label = nameIn.value; });
+    const rows = [h('label', { class: 'row' }, h('span', { class: 'rl' }, h('span', {}, 'Label')), h('span', { class: 'rv' }, nameIn)),
+      rowChoice('Length', [{ v: '60', l: '1 minute' }, { v: '120', l: '2 minutes' }, { v: '300', l: '5 minutes' }, { v: '600', l: '10 minutes' }], String(secs), v => { secs = +v; })];
+    const busy = st.state === 'warmup' || st.state === 'measuring';
+    if (busy) rows.push(h('p', { class: 'note' }, st.state === 'warmup' ? `Warming up (${st.label})… go back to the game.` : `Measuring ${st.label}: ${Math.round(st.elapsed)} of ${st.total} s, ${st.frames} frames`),
+      rowButton('Cancel the benchmark', { danger: true, onClick: async () => { await api('/api/benchmark/cancel', { body: {} }); draw(); } }));
+    else rows.push(rowButton('Start the benchmark', { sub: S.emulator?.running ? 'Then return to the game' : 'Start a game first', disabled: !S.emulator?.running, onClick: async () => {
+      try { await api('/api/benchmark/start', { body: { label, seconds: secs } }); toast('Benchmark started: return to the game', I.info, 4000); draw(); } catch (e) { alertDlg('The benchmark did not start', e.message); }
+    } }));
+    if (st.state === 'error' && st.error) rows.push(h('p', { class: 'note warn' }, 'Last run: ' + st.error));
+    for (const r of (d.results || []).slice(0, 8)) rows.push(h('p', { class: 'note bench-result' }, fmt(r)));
+    box.replaceChildren(...rows);
+    if (busy && box.isConnected) setTimeout(draw, 2000);
+  };
+  draw();
 }
 
 // ---------- NEXUS Sync: experimental Device Linking (only with the feature switched on)

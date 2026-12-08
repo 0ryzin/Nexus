@@ -173,6 +173,7 @@ type App struct {
 	Recorder         *Recorder
 	Controllers      *ControllerStore
 	Content          *GameContent
+	Bench            *Benchmark
 	Updater          *Updater
 	UI               UIHost // platform window (may be a no-op)
 
@@ -221,6 +222,7 @@ func NewAppWithPaths(p *Paths) (*App, error) {
 	a.Recorder = NewRecorder(a)
 	a.Controllers = NewControllerStore(a)
 	a.Content = NewGameContent(a)
+	a.Bench = NewBenchmark(a)
 	a.Updater = NewUpdater(a)
 	a.Avatars = &AvatarSet{app: a}
 	a.Sys = NewSystemFiles(a)

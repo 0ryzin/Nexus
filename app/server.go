@@ -2197,6 +2197,27 @@ func (s *Server) routes() {
 		}
 		writeJSON(w, res)
 	})
+	// benchmark recording (benchmark.go)
+	m.HandleFunc("GET /api/benchmark", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{"status": a.Bench.Status(), "results": a.Bench.Results()})
+	})
+	m.HandleFunc("POST /api/benchmark/start", func(w http.ResponseWriter, r *http.Request) {
+		var b struct {
+			Label   string `json:"label"`
+			Seconds int    `json:"seconds"`
+		}
+		_ = readBody(r, &b)
+		st, err := a.Bench.Start(b.Label, b.Seconds)
+		if err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		writeJSON(w, st)
+	})
+	m.HandleFunc("POST /api/benchmark/cancel", func(w http.ResponseWriter, r *http.Request) {
+		a.Bench.Cancel()
+		writeJSON(w, a.Bench.Status())
+	})
 	// GameBanana pictures through NEXUS (gamebanana_img.go: the Linux web view cannot rely on its own HTTPS)
 	m.HandleFunc("GET /api/gamebanana/img", func(w http.ResponseWriter, r *http.Request) {
 		p, err := a.GameBanana.Image(r.URL.Query().Get("u"))

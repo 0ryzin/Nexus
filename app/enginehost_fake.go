@@ -177,6 +177,18 @@ func (f *fakeEngine) run(req EngineRequest) {
 				continue
 			}
 			f.st.Frames += 3
+			// like the engine's present log: the last frame times (ms, at most 120); every 50th
+			// frame is a 50 ms hitch (benchmark tests)
+			for i := uint64(0); i < 3; i++ {
+				v := 16.7
+				if (f.st.Frames-2+i)%50 == 0 {
+					v = 50
+				}
+				f.st.FrameTimes = append(f.st.FrameTimes, v)
+			}
+			if len(f.st.FrameTimes) > 120 {
+				f.st.FrameTimes = append([]float64(nil), f.st.FrameTimes[len(f.st.FrameTimes)-120:]...)
+			}
 			// like the engine: shaders compiled during the first seconds of play, then ready
 			el := time.Since(playStart).Seconds()
 			cached := uint64(0)
