@@ -14,10 +14,11 @@ by a game.
 | System | R | D | I | C | U | Integrated | G | What exists |
 |---|---|---|---|---|---|---|---|---|
 | Guest memory interface (`engine/nexus/common`) | yes | yes | yes | yes | yes (through the CPU tests) | no | no | `GuestMemory` interface, `FlatMemory` for tests |
-| AArch64 decoder (`engine/nexus/cpu/a64_decode.*`) | yes | yes | yes | yes | yes | no | no | Base integer instruction set; everything else is classified, never skipped |
-| AArch64 reference interpreter (`a64_interp.*`) | yes | yes | yes | yes | yes | no | no | Integer data processing, branches, loads/stores (incl. pairs, register offsets, exclusives), a few system registers; stops with a precise reason on anything else |
+| AArch64 decoder (`engine/nexus/cpu/a64_decode.*`) | yes | yes | yes | yes | yes | no | no | Base integer instruction set and scalar floating point; everything else is classified, never skipped |
+| AArch64 reference interpreter (`a64_interp.*`) | yes | yes | yes | yes | yes | no | no | Integer data processing, scalar floating point, branches, loads/stores (incl. pairs, register offsets, exclusives, SIMD&FP registers), a few system registers; stops with a precise reason on anything else |
 | Dynamic recompiler | yes | partly | no | no | no | no | no | Not started |
-| SIMD / floating point (the biggest missing piece of the CPU) | yes | partly | no | no | no | no | no | Not started; the interpreter halts with "SIMD and floating point" |
+| Scalar floating point and SIMD&FP loads/stores | yes | yes | yes | yes | yes | no | no | Half/single/double: all arithmetic, rounding, conversions, compares, FMOV forms; exact Arm rounding/NaN/flush-to-zero/flag behaviour in a soft-float core (`cpu/softfloat.*`). FPCR trap bits read as zero (as on the Switch's CPU) |
+| Advanced SIMD (NEON) | yes | partly | no | no | no | no | no | Not started; the decoder reports it as Unsupported, the interpreter halts with "Advanced SIMD (NEON)" |
 | Memory manager (`engine/nexus/memory`) | yes | yes | yes | yes | yes | no | no | `AddressSpace`: sparse page tables, blocks and aliases, R/W/X, atomic map/unmap/protect and accesses, fault info, region queries, host spans, write observers. Not yet: Horizon memory-state rules (kernel layer), device/uncached attributes, exclusive monitor across cores |
 | GPU (Maxwell command processing, state, textures, Vulkan backend) | partly | partly | no | no | no | no | no | Not started |
 | Shader decoder / IR / SPIR-V backend / cache | partly | partly | no | no | no | no | no | Not started |

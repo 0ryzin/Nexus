@@ -2,9 +2,10 @@
 // NEXUS AArch64 (Armv8-A, A64) instruction decoder. Written from the Arm Architecture Reference
 // Manual's encoding tables; original NEXUS code.
 //
-// Scope (Stage 2, milestone 2): the base integer instruction set. SIMD/FP, atomics beyond
-// exclusives and system instructions beyond a few registers are classified as Unsupported (a
-// valid encoding NEXUS does not execute yet) so they are reported, never silently skipped.
+// Scope (Stage 2): the base integer instruction set and scalar floating point (half, single, double),
+// with SIMD&FP loads and stores. Advanced SIMD (NEON), atomics beyond exclusives and system
+// instructions beyond a few registers are classified as Unsupported (a valid encoding NEXUS does not
+// execute yet) so they are reported, never silently skipped.
 #pragma once
 #include "common/types.h"
 
@@ -45,6 +46,15 @@ enum class Op : u8 {
     LoadStoreImm, // STR/LDR/STUR/LDUR families with an immediate offset (all index modes)
     LoadStoreReg, // STR/LDR with a register offset
     LoadStoreExcl,// STXR, LDXR, STLXR, LDAXR, STLR, LDAR (single register)
+    // scalar floating point (ftype selects half/single/double; see Inst::ftype)
+    FpData1,      // FMOV, FABS, FNEG, FSQRT, FCVT, FRINT* (one source)
+    FpCompare,    // FCMP, FCMPE (register or zero)
+    FpImm,        // FMOV (immediate)
+    FpCondCmp,    // FCCMP, FCCMPE
+    FpData2,      // FMUL, FDIV, FADD, FSUB, FMAX, FMIN, FMAXNM, FMINNM, FNMUL
+    FpCondSel,    // FCSEL
+    FpData3,      // FMADD, FMSUB, FNMADD, FNMSUB
+    FpConv,       // FCVT[NPMZA][SU], SCVTF, UCVTF (integer and fixed-point), FMOV general <-> FP
 };
 
 enum class Index : u8 { Offset, PostIndex, PreIndex };
@@ -70,6 +80,9 @@ struct Inst {
     bool sign_extend = false; // a signed load
     bool to_64 = false;    // a signed load that sign-extends into a 64-bit register
     Index index = Index::Offset;
+    bool vec = false;      // a load/store whose register is a SIMD&FP register (size: log2 bytes, 0..4)
+    u8 ftype = 0;          // scalar FP: 0 single, 1 double, 3 half (2: the FMOV Vd.D[1] forms)
+    u8 fbits = 0;          // FpConv fixed-point: number of fraction bits (0 for integer conversions)
     const char* name = "";  // the canonical mnemonic family, for diagnostics and decoder tests
 };
 

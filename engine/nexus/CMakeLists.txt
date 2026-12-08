@@ -9,7 +9,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 include(CTest)
 
-add_library(nexus_cpu STATIC cpu/a64_decode.cpp cpu/a64_interp.cpp)
+add_library(nexus_cpu STATIC cpu/a64_decode.cpp cpu/a64_interp.cpp cpu/softfloat.cpp)
 target_include_directories(nexus_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_cpu PRIVATE -Wall -Wextra)
 
@@ -31,9 +31,17 @@ add_executable(test_memory tests/test_memory.cpp)
 target_link_libraries(test_memory PRIVATE nexus_memory nexus_cpu)
 add_test(NAME memory COMMAND test_memory)
 
+add_executable(test_fp tests/test_fp.cpp)
+target_link_libraries(test_fp PRIVATE nexus_cpu)
+add_executable(test_fpinsn tests/test_fpinsn.cpp)
+target_link_libraries(test_fpinsn PRIVATE nexus_cpu)
+
 find_program(LLVM_MC llvm-mc)
 find_package(Python3 COMPONENTS Interpreter)
 if(LLVM_MC AND Python3_FOUND)
   # differential test of the decoder against LLVM's AArch64 disassembler
+  # floating point: oracle vectors (exact rational arithmetic) replayed through the soft-float core and
+  # through real instruction words executed on the interpreter
+  add_test(NAME fp COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_fp_tests.py $<TARGET_FILE:test_fp> $<TARGET_FILE:test_fpinsn> 3000 1)
   add_test(NAME decode_vs_llvm COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/decode_check.py $<TARGET_FILE:decode_dump> 150000 1)
 endif()

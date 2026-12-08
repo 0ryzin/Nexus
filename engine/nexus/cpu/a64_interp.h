@@ -6,6 +6,7 @@
 #pragma once
 #include "common/guest_memory.h"
 #include "cpu/a64_decode.h"
+#include "cpu/softfloat.h"
 
 namespace nexus::cpu {
 
@@ -18,7 +19,8 @@ struct State {
     u64 tpidrro_el0 = 0;    // read-only thread pointer, set by the kernel layer
     u64 cntvct_el0 = 0;     // virtual counter: set by the host/kernel timing layer, never invented here
     u64 cntfrq_el0 = 19'200'000; // the Switch's counter frequency
-    u32 fpcr = 0, fpsr = 0; // stored; no floating-point instruction is executed yet
+    u64 vreg[32][2] = {};   // SIMD&FP registers V0..V31: [0] = bits 63:0, [1] = bits 127:64
+    u32 fpcr = 0, fpsr = 0; // FPCR: AHP DN FZ RMode FZ16 (trap enables are RAZ/WI as on the Switch's CPU)
     // local exclusive monitor (single core): armed by LDXR/LDAXR
     bool excl_valid = false;
     u64 excl_addr = 0;
@@ -45,9 +47,19 @@ struct HaltInfo {
     const char* what = ""; // mnemonic or a description of what is not implemented
 };
 
+// FPCR / FPSR bits that exist on the Switch's Cortex-A57 class core (plus FZ16): the rest read as zero.
+constexpr u32 kFpcrMask = 0x07C80000;
+constexpr u32 kFpsrMask = 0x0800009F;
+
+// Optional architecture features the interpreter can be told to model.
+struct Features {
+    bool fp16 = true; // half-precision arithmetic (Armv8.2 FEAT_FP16). The Switch's CPU only has half-precision conversion.
+};
+
 class Interpreter {
 public:
     explicit Interpreter(GuestMemory& mem) : mem_(mem) {}
+    Features features;
     State& state() { return s_; }
     const State& state() const { return s_; }
     u64 instructions() const { return count_; }
@@ -71,6 +83,9 @@ private:
     HaltInfo Fault(const Inst& i, MemFault f, u64 addr, Access a);
     HaltInfo Exec(const Inst& i);
     HaltInfo ExecLoadStore(const Inst& i);
+    HaltInfo ExecFp(const Inst& i);
+    void ReadVBytes(unsigned r, unsigned bytes, u8* out) const;
+    void WriteVBytes(unsigned r, const u8* in, unsigned bytes);
 
     GuestMemory& mem_;
     State s_;

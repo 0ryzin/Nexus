@@ -14,7 +14,7 @@ rnd = random.Random(seed)
 
 # bias towards the integer classes NEXUS implements (x1x0 loads/stores, 100x, 101x, x101)
 def word():
-    cls = rnd.choice([0b1000, 0b1001, 0b1010, 0b1011, 0b0100, 0b0110, 0b1100, 0b1110, 0b0101, 0b1101])
+    cls = rnd.choice([0b1000, 0b1001, 0b1010, 0b1011, 0b0100, 0b0110, 0b1100, 0b1110, 0b0101, 0b1101, 0b1111, 0b1111, 0b1111, 0b0111])
     w = rnd.getrandbits(32)
     return (w & ~(0b1111 << 25)) | (cls << 25)
 
@@ -58,6 +58,10 @@ for k in range(0, len(words), 20000):
         # an error, a warning or accepted. NEXUS rejects it (the architecture's rule); not compared.
         if name in ("smulh", "umulh") or (text or "").startswith(("smulh", "umulh")):
             if (w >> 10) & 31 != 31: continue
+        # FCMP/FCMPE with #0.0 and Rm != 0: Rm is a "should be zero" field. The architecture allows
+        # UNDEFINED, a NOP or execution as if it were zero; LLVM warns for single/double but silently
+        # accepts half. NEXUS rejects (UNDEFINED); not compared.
+        if re.match(r"fcmpe?\s+\w+, #0\.0", text or "") and (w >> 16) & 31 != 0: continue
         ok = text is not None
         if cls == "ok" and not ok:
             key = ("NEXUS accepts, LLVM rejects", name)

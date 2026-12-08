@@ -181,6 +181,39 @@ Inst DecodeBranchSys(u32 w) {
     return Undef(w);
 }
 
+// SIMD&FP load/store register (V = 1): B, H, S, D and Q registers, all four addressing forms.
+Inst DecodeVecLoadStore(u32 w) {
+    const u32 size = Bits(w, 31, 30), opc = Bits(w, 23, 22);
+    unsigned lg;
+    if (opc >= 2) {
+        if (size != 0) return Undef(w);
+        lg = 4; // 128-bit Q register
+    } else {
+        lg = size;
+    }
+    Inst i = Make(Op::LoadStoreImm, w, (opc & 1) ? "ldr" : "str");
+    i.vec = true;
+    i.sf = false;
+    i.size = static_cast<u8>(lg);
+    i.load = opc & 1;
+    if (Bit(w, 24)) {
+        i.imm = static_cast<i64>(Bits(w, 21, 10)) << lg;
+        i.index = Index::Offset;
+    } else if (!Bit(w, 21)) {
+        const u32 kind = Bits(w, 11, 10); // 00 unscaled, 01 post, 10 unprivileged (no SIMD&FP form), 11 pre
+        if (kind == 2) return Undef(w);
+        i.imm = SignExtend(Bits(w, 20, 12), 9);
+        i.index = kind == 1 ? Index::PostIndex : (kind == 3 ? Index::PreIndex : Index::Offset);
+    } else {
+        if (Bits(w, 11, 10) != 2) return Undef(w);
+        i.op = Op::LoadStoreReg;
+        i.shift = Bits(w, 15, 13);
+        i.amount = Bit(w, 12) ? lg : 0;
+        if (!(i.shift == 2 || i.shift == 3 || i.shift == 6 || i.shift == 7)) return Undef(w);
+    }
+    return i;
+}
+
 Inst DecodeLoadStore(u32 w) {
     const u32 op0 = Bits(w, 31, 28), op1 = Bit(w, 26), op2 = Bits(w, 24, 23);
     const bool v = op1;
@@ -213,7 +246,15 @@ Inst DecodeLoadStore(u32 w) {
     if ((op0 & 3) == 1 && Bits(w, 29, 27) == 3 && !v && Bits(w, 25, 24) == 0 && false) return Undef(w);
     // load register (literal): opc 011 V 00 imm19 Rt
     if ((op0 & 3) == 1 && Bits(w, 29, 27) == 3 && Bits(w, 25, 24) == 0) {
-        if (v) return Unsup(w, "SIMD&FP load literal");
+        if (v) {
+            const u32 vopc = Bits(w, 31, 30);
+            if (vopc == 3) return Undef(w);
+            Inst i = Make(Op::LoadLiteral, w, "ldr (literal)");
+            i.vec = true; i.sf = false; i.load = true;
+            i.size = static_cast<u8>(2 + vopc);
+            i.imm = SignExtend(Bits(w, 23, 5), 19) * 4;
+            return i;
+        }
         Inst i = Make(Op::LoadLiteral, w, "ldr (literal)");
         i.opc = Bits(w, 31, 30);
         i.imm = SignExtend(Bits(w, 23, 5), 19) * 4;
@@ -226,8 +267,20 @@ Inst DecodeLoadStore(u32 w) {
     // load/store pair: opc 101 V type L imm7 Rt2 Rn Rt
     if (Bits(w, 29, 27) == 5) {
         const u32 opc = Bits(w, 31, 30);
-        if (v) return Unsup(w, "SIMD&FP load/store pair");
         if (opc == 3) return Undef(w);
+        if (v) {
+            Inst i = Make(Op::LoadStorePair, w, "pair");
+            i.vec = true; i.sf = false;
+            i.opc = opc;
+            i.load = Bit(w, 22);
+            i.size = static_cast<u8>(2 + opc);
+            i.rt2 = Bits(w, 14, 10);
+            i.imm = SignExtend(Bits(w, 21, 15), 7) * (1 << i.size);
+            i.index = op2 == 1 ? Index::PostIndex : (op2 == 3 ? Index::PreIndex : Index::Offset);
+            if (i.load && i.rd == i.rt2) return Undef(w); // UNPREDICTABLE: LDP with Rt == Rt2
+            i.name = i.load ? (op2 == 0 ? "ldnp" : "ldp") : (op2 == 0 ? "stnp" : "stp");
+            return i;
+        }
         Inst i = Make(Op::LoadStorePair, w, "pair");
         i.opc = opc;
         i.load = Bit(w, 22);
@@ -247,7 +300,7 @@ Inst DecodeLoadStore(u32 w) {
     // load/store register: size 111 V 0x opc ...
     if (Bits(w, 29, 27) == 7) {
         const u32 size = Bits(w, 31, 30), opc = Bits(w, 23, 22);
-        if (v) return Unsup(w, "SIMD&FP load/store");
+        if (v) return DecodeVecLoadStore(w);
         const bool unsigned_offset = Bit(w, 24);
         Inst i = Make(Op::LoadStoreImm, w, "ldst");
         i.size = size;
@@ -416,6 +469,135 @@ Inst DecodeDpReg(u32 w) {
     }
 }
 
+// ---- scalar floating point ----
+bool ValidFtype(u32 ftype) { return ftype == 0 || ftype == 1 || ftype == 3; }
+
+Inst DecodeFpScalar(u32 w) {
+    // callers guarantee bit 28 = 1 and bit 30 = 0; bits 31 (M / sf) and 29 (S) are checked here
+    const bool m = Bit(w, 31), sbit = Bit(w, 29);
+    const u32 ftype = Bits(w, 23, 22);
+    if (Bit(w, 24)) { // data-processing (3 source): M 0 S 11111 ftype o1 Rm o0 Ra Rn Rd
+        if (m || sbit || !ValidFtype(ftype)) return Undef(w);
+        Inst i = Make(Op::FpData3, w, "fmadd");
+        i.ftype = ftype;
+        i.ra = Bits(w, 14, 10);
+        i.opc = (Bit(w, 21) << 1) | Bit(w, 15);
+        static const char* const n[4] = {"fmadd", "fmsub", "fnmadd", "fnmsub"};
+        i.name = n[i.opc];
+        return i;
+    }
+    if (!Bit(w, 21)) { // conversion to/from fixed point: sf 0 S 11110 ftype 0 rmode opcode scale Rn Rd
+        if (sbit || !ValidFtype(ftype)) return Undef(w);
+        const u32 rmode = Bits(w, 20, 19), opcode = Bits(w, 18, 16), scale = Bits(w, 15, 10);
+        const bool to_fp = rmode == 0 && (opcode == 2 || opcode == 3);
+        const bool to_int = rmode == 3 && (opcode == 0 || opcode == 1);
+        if (!to_fp && !to_int) return Undef(w);
+        if (!Bit(w, 31) && !(scale & 32)) return Undef(w);
+        Inst i = Make(Op::FpConv, w, to_fp ? (opcode == 2 ? "scvtf" : "ucvtf") : (opcode == 0 ? "fcvtzs" : "fcvtzu"));
+        i.ftype = ftype;
+        i.opc = (rmode << 3) | opcode;
+        i.fbits = 64 - scale;
+        i.sub = true; // fixed-point form
+        return i;
+    }
+    const u32 b1110 = Bits(w, 11, 10);
+    if (b1110 == 1) { // conditional compare: M 0 S 11110 ftype 1 Rm cond 01 Rn op nzcv
+        if (m || sbit || !ValidFtype(ftype)) return Undef(w);
+        Inst i = Make(Op::FpCondCmp, w, Bit(w, 4) ? "fccmpe" : "fccmp");
+        i.ftype = ftype; i.cond = Bits(w, 15, 12); i.imm = Bits(w, 3, 0); i.n = Bit(w, 4);
+        return i;
+    }
+    if (b1110 == 2) { // data-processing (2 source): M 0 S 11110 ftype 1 Rm opcode 10 Rn Rd
+        if (m || sbit || !ValidFtype(ftype)) return Undef(w);
+        const u32 opcode = Bits(w, 15, 12);
+        if (opcode > 8) return Undef(w);
+        Inst i = Make(Op::FpData2, w, "fp2");
+        i.ftype = ftype; i.opc = opcode;
+        static const char* const n[9] = {"fmul", "fdiv", "fadd", "fsub", "fmax", "fmin", "fmaxnm", "fminnm", "fnmul"};
+        i.name = n[opcode];
+        return i;
+    }
+    if (b1110 == 3) { // conditional select
+        if (m || sbit || !ValidFtype(ftype)) return Undef(w);
+        Inst i = Make(Op::FpCondSel, w, "fcsel");
+        i.ftype = ftype; i.cond = Bits(w, 15, 12);
+        return i;
+    }
+    // bits 11:10 == 00
+    if (Bits(w, 15, 10) == 0) { // conversion between floating point and integer
+        if (sbit) return Undef(w);
+        const u32 rmode = Bits(w, 20, 19), opcode = Bits(w, 18, 16);
+        const bool sf = Bit(w, 31);
+        Inst i = Make(Op::FpConv, w, "fpconv");
+        i.opc = (rmode << 3) | opcode;
+        i.ftype = ftype;
+        if (ftype == 2) { // FMOV Xd, Vn.D[1] / FMOV Vd.D[1], Xn
+            if (!(sf && rmode == 1 && (opcode == 6 || opcode == 7))) return Undef(w);
+            i.name = "fmov";
+            return i;
+        }
+        if (!ValidFtype(ftype)) return Undef(w);
+        switch (rmode) {
+        case 0:
+            switch (opcode) {
+            case 0: i.name = "fcvtns"; break; case 1: i.name = "fcvtnu"; break;
+            case 2: i.name = "scvtf"; break; case 3: i.name = "ucvtf"; break;
+            case 4: i.name = "fcvtas"; break; case 5: i.name = "fcvtau"; break;
+            case 6: case 7: // FMOV between general and FP registers: W<->S, X<->D, W/X<->H
+                if (ftype == 3 || (ftype == 0 && !sf) || (ftype == 1 && sf)) { i.name = "fmov"; break; }
+                return Undef(w);
+            }
+            break;
+        case 1: if (opcode == 0) i.name = "fcvtps"; else if (opcode == 1) i.name = "fcvtpu"; else return Undef(w); break;
+        case 2: if (opcode == 0) i.name = "fcvtms"; else if (opcode == 1) i.name = "fcvtmu"; else return Undef(w); break;
+        default:
+            if (opcode == 0) i.name = "fcvtzs"; else if (opcode == 1) i.name = "fcvtzu";
+            else if (opcode == 6 && !sf && ftype == 1) return Unsup(w, "fjcvtzs");
+            else return Undef(w);
+            break;
+        }
+        return i;
+    }
+    if (Bits(w, 14, 10) == 0x10) { // data-processing (1 source)
+        if (m || sbit || !ValidFtype(ftype)) return Undef(w);
+        const u32 opcode = Bits(w, 20, 15);
+        Inst i = Make(Op::FpData1, w, "fp1");
+        i.ftype = ftype; i.opc = opcode;
+        switch (opcode) {
+        case 0: i.name = "fmov"; break; case 1: i.name = "fabs"; break; case 2: i.name = "fneg"; break;
+        case 3: i.name = "fsqrt"; break;
+        case 4: case 5: case 7: { // FCVT: the opcode low bits name the destination type
+            const u32 dst = opcode & 3;
+            if (dst == ftype) return Undef(w);
+            i.name = "fcvt";
+            return i;
+        }
+        case 8: i.name = "frintn"; break; case 9: i.name = "frintp"; break; case 10: i.name = "frintm"; break;
+        case 11: i.name = "frintz"; break; case 12: i.name = "frinta"; break;
+        case 14: i.name = "frintx"; break; case 15: i.name = "frinti"; break;
+        case 16: case 17: case 18: case 19:
+            if (ftype == 3) return Undef(w);
+            return Unsup(w, "frint32/64 (Armv8.5 FRINTTS)");
+        default: return Undef(w);
+        }
+        return i;
+    }
+    if (Bits(w, 13, 10) == 8) { // compare: M 0 S 11110 ftype 1 Rm op 1000 Rn opcode2
+        if (m || sbit || !ValidFtype(ftype) || Bits(w, 15, 14) != 0 || Bits(w, 2, 0) != 0) return Undef(w);
+        Inst i = Make(Op::FpCompare, w, Bit(w, 4) ? "fcmpe" : "fcmp");
+        i.ftype = ftype; i.n = Bit(w, 4); i.sub = Bit(w, 3); // sub: compare with zero
+        if (i.sub && i.rm != 0) return Undef(w);             // Rm is "should be zero"
+        return i;
+    }
+    if (Bits(w, 12, 10) == 4) { // immediate: M 0 S 11110 ftype 1 imm8 100 imm5 Rd
+        if (m || sbit || !ValidFtype(ftype) || Bits(w, 9, 5) != 0) return Undef(w);
+        Inst i = Make(Op::FpImm, w, "fmov");
+        i.ftype = ftype; i.imm = Bits(w, 20, 13);
+        return i;
+    }
+    return Undef(w);
+}
+
 } // namespace
 
 bool DecodeBitMasks(bool n, u8 imms, u8 immr, bool immediate, unsigned datasize, u64& wmask, u64& tmask) {
@@ -451,7 +633,8 @@ Inst Decode(u32 w) {
     if ((op0 & 5) == 4) return DecodeLoadStore(w);
     if ((op0 & 7) == 5) return DecodeDpReg(w);
     if (op0 == 0 || op0 == 1 || op0 == 3) return Unsup(w, "SVE/SME/reserved");
-    return Unsup(w, "SIMD and floating point"); // x111
+    if (Bit(w, 28) && !Bit(w, 30)) return DecodeFpScalar(w); // scalar floating point
+    return Unsup(w, "Advanced SIMD (NEON)"); // the rest of x111
 }
 
 } // namespace nexus::cpu

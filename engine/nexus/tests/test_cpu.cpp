@@ -346,7 +346,7 @@ void TestPrograms() {
         CHECK(h.reason == Halt::MemoryFault && h.access == Access::Execute && h.addr == (0x7000ull << 16), "fetch fault: reason %d addr %llx", (int)h.reason, (unsigned long long)h.addr); }
     {   Machine m; m.Load(Prog("simd_unsupported").words);
         const auto h = m.cpu.Run(100);
-        CHECK(h.reason == Halt::Unsupported && std::string(h.what) == "SIMD and floating point" && m.cpu.state().x[0] == 1, "SIMD/FP is reported, not skipped: reason %d (%s) x0=%llu", (int)h.reason, h.what, (unsigned long long)m.cpu.state().x[0]); }
+        CHECK(h.reason == Halt::Unsupported && std::string(h.what) == "Advanced SIMD (NEON)" && m.cpu.state().x[0] == 1, "NEON is reported, not skipped: reason %d (%s) x0=%llu", (int)h.reason, h.what, (unsigned long long)m.cpu.state().x[0]); }
     {   Machine m; m.Load(Prog("brk").words);
         const auto h = m.cpu.Run(100);
         CHECK(h.reason == Halt::Brk && h.imm == 0x123, "brk: reason %d imm %x", (int)h.reason, h.imm); }

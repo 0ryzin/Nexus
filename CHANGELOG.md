@@ -14,6 +14,16 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   writer-preferring locking. Implemented, compiled, unit tested (65,640 checks including a randomized
   comparison with a naive model, and the CPU interpreter running on it), clean under ASan/UBSan and
   TSan. Not integrated.
+- **Scalar floating point** (`engine/nexus/cpu/softfloat.*`, decoder and interpreter): half, single
+  and double precision with exact Arm behaviour (all rounding modes, NaN propagation and default NaN,
+  flush-to-zero, tininess before rounding, FPSR flags), implemented in integer arithmetic. Decoded and
+  executed: FADD/FSUB/FMUL/FDIV/FNMUL, FMADD family, FSQRT, FABS/FNEG/FMOV, FMAX/FMIN/FMAXNM/FMINNM,
+  FRINT[NPMZAXI], FCMP/FCMPE/FCCMP/FCCMPE, FCSEL, FMOV immediate and general-register forms, FCVT
+  between precisions, all FCVT[NPMZA][SU], SCVTF/UCVTF (integer and fixed point), and the SIMD&FP
+  loads and stores (B/H/S/D/Q registers). Not yet: Advanced SIMD (NEON), FRINT32/64, FJCVTZS, BFCVT.
+  Tests: 2.5 million exact-rational oracle vectors and 3 million host-FPU comparisons for the
+  arithmetic, about 30,000 executed instructions (words from LLVM) checked in full, decoder versus LLVM
+  on 2 million more random words; clean under ASan and UBSan. Not integrated; no game involved.
 
 ## 0.9.13 — in development (not released)
 

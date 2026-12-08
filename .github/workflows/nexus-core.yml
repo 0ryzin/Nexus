@@ -1,5 +1,5 @@
 # NEXUS-owned engine components (engine/nexus): build, unit tests, decoder differential test against
-# LLVM, and a sanitizer run. Independent of the engine build (nexus-build.yml).
+# LLVM, floating-point oracle tests, and sanitizer runs. Independent of the engine build (nexus-build.yml).
 name: nexus-core
 on:
   push:
@@ -13,7 +13,7 @@ jobs:
       - name: Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm ninja-build cmake
+          sudo apt-get install -y llvm ninja-build cmake python3
           echo "$(ls -d /usr/lib/llvm-*/bin | sort -V | tail -1)" >> "$GITHUB_PATH"
       - name: Generated test files are up to date
         run: |
@@ -24,19 +24,14 @@ jobs:
           cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build
           ctest --test-dir build --output-on-failure
-      - name: Sanitizers
+      - name: Whole suite under ASan and UBSan
         run: |
-          g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra \
-            -Iengine/nexus -Iengine/nexus/tests engine/nexus/cpu/a64_decode.cpp engine/nexus/cpu/a64_interp.cpp \
-            engine/nexus/tests/test_cpu.cpp -o test_cpu_san
-          ./test_cpu_san
-      - name: Memory manager under sanitizers
+          cmake -S engine/nexus -B build-san -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all"
+          cmake --build build-san
+          ctest --test-dir build-san --output-on-failure
+      - name: Memory manager under ThreadSanitizer
         run: |
-          g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra \
-            -Iengine/nexus engine/nexus/memory/address_space.cpp engine/nexus/cpu/a64_decode.cpp \
-            engine/nexus/cpu/a64_interp.cpp engine/nexus/tests/test_memory.cpp -o test_memory_asan -pthread
-          ./test_memory_asan
-          g++ -std=c++20 -O1 -g -fsanitize=thread -Wall -Wextra \
-            -Iengine/nexus engine/nexus/memory/address_space.cpp engine/nexus/cpu/a64_decode.cpp \
-            engine/nexus/cpu/a64_interp.cpp engine/nexus/tests/test_memory.cpp -o test_memory_tsan -pthread
-          ./test_memory_tsan
+          cmake -S engine/nexus -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=thread"
+          cmake --build build-tsan --target test_memory
+          ./build-tsan/test_memory

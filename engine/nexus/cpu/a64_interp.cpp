@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "cpu/a64_interp.h"
 
+#include <cstring>
+
 #include <bit>
 
 namespace nexus::cpu {
@@ -405,12 +407,15 @@ HaltInfo Interpreter::Exec(const Inst& i) {
         switch (static_cast<u32>(i.imm)) {
         case kTpidrEl0: s_.tpidr_el0 = v; break;
         case kNzcv: s_.n = v >> 31 & 1; s_.z = v >> 30 & 1; s_.c = v >> 29 & 1; s_.v = v >> 28 & 1; break;
-        case kFpcr: s_.fpcr = static_cast<u32>(v); break;
-        case kFpsr: s_.fpsr = static_cast<u32>(v); break;
+        case kFpcr: s_.fpcr = static_cast<u32>(v) & kFpcrMask; break;
+        case kFpsr: s_.fpsr = static_cast<u32>(v) & kFpsrMask; break;
         default: return halt(Halt::Unsupported, "msr (system register not implemented or read-only at EL0)");
         }
         return done();
     }
+
+    case Op::FpData1: case Op::FpCompare: case Op::FpImm: case Op::FpCondCmp:
+    case Op::FpData2: case Op::FpCondSel: case Op::FpData3: case Op::FpConv: return ExecFp(i);
 
     case Op::LoadLiteral:
     case Op::LoadStorePair:
@@ -434,6 +439,52 @@ HaltInfo Interpreter::ExecLoadStore(const Inst& i) {
         return true;
     };
     HaltInfo err;
+
+    if (i.vec) { // SIMD&FP register transfers (little-endian host assumed)
+        const unsigned bytes = 1u << i.size;
+        u8 buf[2][16] = {};
+        auto vload = [&](u64 addr, u8* out) {
+            if (const auto f = mem_.Read(addr, out, bytes); f != MemFault::None) { err = Fault(i, f, addr, Access::Read); return false; }
+            return true;
+        };
+        auto vstore = [&](u64 addr, const u8* in) {
+            if (const auto f = mem_.Write(addr, in, bytes); f != MemFault::None) { err = Fault(i, f, addr, Access::Write); return false; }
+            return true;
+        };
+        if (i.op == Op::LoadLiteral) {
+            if (!vload(s_.pc + static_cast<u64>(i.imm), buf[0])) return err;
+            WriteVBytes(i.rd, buf[0], bytes);
+            return commit();
+        }
+        if (i.op == Op::LoadStorePair) {
+            const u64 base = ReadSP(i.rn);
+            const u64 addr = i.index == Index::PostIndex ? base : base + static_cast<u64>(i.imm);
+            if (i.load) {
+                if (!vload(addr, buf[0]) || !vload(addr + bytes, buf[1])) return err;
+                WriteVBytes(i.rd, buf[0], bytes);
+                WriteVBytes(i.rt2, buf[1], bytes);
+            } else {
+                ReadVBytes(i.rd, bytes, buf[0]);
+                ReadVBytes(i.rt2, bytes, buf[1]);
+                if (!vstore(addr, buf[0]) || !vstore(addr + bytes, buf[1])) return err;
+            }
+            if (i.index != Index::Offset) WriteSP(i.rn, base + static_cast<u64>(i.imm), true);
+            return commit();
+        }
+        const u64 base = ReadSP(i.rn);
+        u64 addr;
+        if (i.op == Op::LoadStoreReg) addr = base + ExtendValue(ReadX(i.rm), i.shift == 3 ? 3 : i.shift, i.amount, true);
+        else addr = i.index == Index::PostIndex ? base : base + static_cast<u64>(i.imm);
+        if (i.load) {
+            if (!vload(addr, buf[0])) return err;
+            WriteVBytes(i.rd, buf[0], bytes);
+        } else {
+            ReadVBytes(i.rd, bytes, buf[0]);
+            if (!vstore(addr, buf[0])) return err;
+        }
+        if (i.op == Op::LoadStoreImm && i.index != Index::Offset) WriteSP(i.rn, base + static_cast<u64>(i.imm), true);
+        return commit();
+    }
 
     if (i.op == Op::LoadLiteral) {
         const u64 addr = s_.pc + static_cast<u64>(i.imm);
@@ -515,6 +566,160 @@ HaltInfo Interpreter::ExecLoadStore(const Inst& i) {
     }
     if (i.op == Op::LoadStoreImm && i.index != Index::Offset) WriteSP(i.rn, base + static_cast<u64>(i.imm), true);
     return commit();
+}
+
+void Interpreter::ReadVBytes(unsigned r, unsigned bytes, u8* out) const {
+    std::memcpy(out, &s_.vreg[r][0], bytes > 8 ? 8 : bytes);
+    if (bytes > 8) std::memcpy(out + 8, &s_.vreg[r][1], bytes - 8);
+}
+
+// A load into a SIMD&FP register writes the low `bytes` and clears everything above.
+void Interpreter::WriteVBytes(unsigned r, const u8* in, unsigned bytes) {
+    u64 lo = 0, hi = 0;
+    std::memcpy(&lo, in, bytes > 8 ? 8 : bytes);
+    if (bytes > 8) std::memcpy(&hi, in + 8, bytes - 8);
+    s_.vreg[r][0] = lo;
+    s_.vreg[r][1] = hi;
+}
+
+HaltInfo Interpreter::ExecFp(const Inst& i) {
+    using namespace fp;
+    HaltInfo none;
+    auto halt = [&](Halt r, const char* what) {
+        HaltInfo h;
+        h.reason = r;
+        h.word = i.raw;
+        h.what = what;
+        return h;
+    };
+    const bool half = i.ftype == 3;
+    if (half && !features.fp16 && !(i.op == Op::FpData1 && (i.opc == 4 || i.opc == 5 || i.opc == 7)) && i.op != Op::FpConv)
+        return halt(Halt::Undefined, "half-precision arithmetic (FEAT_FP16 not enabled)");
+    const Fmt f = i.ftype == 0 ? Fmt::Single : (i.ftype == 1 ? Fmt::Double : Fmt::Half);
+    const u64 emask = TotalBits(f) == 64 ? ~u64{0} : (u64{1} << TotalBits(f)) - 1;
+    Ctx c;
+    c.fpcr = s_.fpcr;
+    auto rd_ = [&](unsigned r) { return s_.vreg[r][0] & emask; };
+    auto wr = [&](unsigned r, u64 val) { s_.vreg[r][0] = val & emask; s_.vreg[r][1] = 0; };
+    auto finish = [&] {
+        s_.fpsr |= c.flags & kFpsrMask;
+        s_.pc += 4;
+        return none;
+    };
+    auto setnzcv = [&](u8 nzcv) { s_.n = nzcv & 8; s_.z = nzcv & 4; s_.c = nzcv & 2; s_.v = nzcv & 1; };
+    switch (i.op) {
+    case Op::FpData1: {
+        const u64 a = rd_(i.rn);
+        switch (i.opc) {
+        case 0: wr(i.rd, a); break;
+        case 1: wr(i.rd, Abs(f, a)); break;
+        case 2: wr(i.rd, Neg(f, a)); break;
+        case 3: wr(i.rd, Sqrt(f, a, c)); break;
+        case 4: case 5: case 7: {
+            const u32 dst = i.opc & 3;
+            const Fmt to = dst == 0 ? Fmt::Single : (dst == 1 ? Fmt::Double : Fmt::Half);
+            const u64 m = TotalBits(to) == 64 ? ~u64{0} : (u64{1} << TotalBits(to)) - 1;
+            s_.vreg[i.rd][0] = Convert(f, to, a, c) & m;
+            s_.vreg[i.rd][1] = 0;
+            break;
+        }
+        case 8: wr(i.rd, RoundInt(f, a, Rnd::Nearest, false, c)); break;
+        case 9: wr(i.rd, RoundInt(f, a, Rnd::PlusInf, false, c)); break;
+        case 10: wr(i.rd, RoundInt(f, a, Rnd::MinusInf, false, c)); break;
+        case 11: wr(i.rd, RoundInt(f, a, Rnd::Zero, false, c)); break;
+        case 12: wr(i.rd, RoundInt(f, a, Rnd::TieAway, false, c)); break;
+        case 14: wr(i.rd, RoundInt(f, a, c.rmode(), true, c)); break;
+        case 15: wr(i.rd, RoundInt(f, a, c.rmode(), false, c)); break;
+        default: return halt(Halt::Unsupported, i.name);
+        }
+        return finish();
+    }
+    case Op::FpCompare: {
+        const u64 a = rd_(i.rn), b = i.sub ? 0 : rd_(i.rm);
+        setnzcv(Compare(f, a, b, i.n, c));
+        return finish();
+    }
+    case Op::FpCondCmp: {
+        if (CondHolds(i.cond)) setnzcv(Compare(f, rd_(i.rn), rd_(i.rm), i.n, c));
+        else setnzcv(static_cast<u8>(i.imm));
+        return finish();
+    }
+    case Op::FpImm: {
+        const u32 b = static_cast<u32>(i.imm);
+        const u64 sign = b >> 7, b6 = (b >> 6) & 1, hi2 = (b >> 4) & 3, lo4 = b & 15;
+        u64 bits;
+        switch (f) {
+        case Fmt::Half: bits = (sign << 15) | ((b6 ^ 1) << 14) | ((b6 ? 3u : 0u) << 12) | (hi2 << 10) | (lo4 << 6); break;
+        case Fmt::Single: bits = (sign << 31) | ((b6 ^ 1) << 30) | ((b6 ? 31u : 0u) << 25) | (hi2 << 23) | (lo4 << 19); break;
+        default: bits = (sign << 63) | ((b6 ^ 1) << 62) | ((b6 ? 255ull : 0ull) << 54) | (hi2 << 52) | (lo4 << 48); break;
+        }
+        wr(i.rd, bits);
+        return finish();
+    }
+    case Op::FpData2: {
+        const u64 a = rd_(i.rn), b = rd_(i.rm);
+        u64 r;
+        switch (i.opc) {
+        case 0: r = Mul(f, a, b, c); break;
+        case 1: r = Div(f, a, b, c); break;
+        case 2: r = Add(f, a, b, c); break;
+        case 3: r = Sub(f, a, b, c); break;
+        case 4: r = Max(f, a, b, c); break;
+        case 5: r = Min(f, a, b, c); break;
+        case 6: r = MaxNum(f, a, b, c); break;
+        case 7: r = MinNum(f, a, b, c); break;
+        default: r = Neg(f, Mul(f, a, b, c)); break; // FNMUL
+        }
+        wr(i.rd, r);
+        return finish();
+    }
+    case Op::FpCondSel:
+        wr(i.rd, CondHolds(i.cond) ? rd_(i.rn) : rd_(i.rm));
+        return finish();
+    case Op::FpData3: {
+        u64 opa = rd_(i.ra), op1 = rd_(i.rn);
+        const u64 op2 = rd_(i.rm);
+        if (i.opc & 2) opa = Neg(f, opa);                 // FNMADD, FNMSUB: negate the addend
+        if (i.opc == 1 || i.opc == 2) op1 = Neg(f, op1);  // FMSUB, FNMADD: negate the first multiplicand
+        wr(i.rd, MulAdd(f, opa, op1, op2, c));
+        return finish();
+    }
+    case Op::FpConv: {
+        const unsigned intbits = i.sf ? 64 : 32;
+        const unsigned rmode = i.opc >> 3, opcode = i.opc & 7;
+        if (i.ftype == 2) { // FMOV Xd, Vn.D[1] / FMOV Vd.D[1], Xn
+            if (opcode == 6) WriteX(i.rd, s_.vreg[i.rn][1], true);
+            else s_.vreg[i.rd][1] = ReadX(i.rn);
+            return finish();
+        }
+        if (i.sub) { // fixed-point
+            if (rmode == 0) wr(i.rd, FromFixed(f, ReadX(i.rn), i.fbits, opcode == 3, intbits, c.rmode(), c));
+            else WriteX(i.rd, ToFixed(f, rd_(i.rn), i.fbits, opcode == 1, intbits, Rnd::Zero, c), i.sf);
+            return finish();
+        }
+        if (rmode == 0 && opcode == 6) { // FMOV general <- FP: zero-extends the element
+            WriteX(i.rd, rd_(i.rn), i.sf);
+            return finish();
+        }
+        if (rmode == 0 && opcode == 7) { // FMOV FP <- general
+            wr(i.rd, ReadX(i.rn));
+            return finish();
+        }
+        if (rmode == 0 && (opcode == 2 || opcode == 3)) { // SCVTF / UCVTF
+            wr(i.rd, FromFixed(f, ReadX(i.rn), 0, opcode == 3, intbits, c.rmode(), c));
+            return finish();
+        }
+        Rnd mode;
+        bool uns = opcode & 1;
+        if (rmode == 0) mode = opcode >= 4 ? Rnd::TieAway : Rnd::Nearest;
+        else if (rmode == 1) mode = Rnd::PlusInf;
+        else if (rmode == 2) mode = Rnd::MinusInf;
+        else mode = Rnd::Zero;
+        WriteX(i.rd, ToFixed(f, rd_(i.rn), 0, uns, intbits, mode, c), i.sf);
+        return finish();
+    }
+    default: return halt(Halt::Unsupported, "unhandled floating-point op");
+    }
 }
 
 } // namespace nexus::cpu

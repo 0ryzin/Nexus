@@ -267,7 +267,7 @@ progs["fault_fetch"] = """
 """
 progs["simd_unsupported"] = """
     mov x0, #1
-    fmov d0, #1.0
+    add v0.4s, v1.4s, v2.4s
     mov x0, #2
 """
 progs["brk"] = """
