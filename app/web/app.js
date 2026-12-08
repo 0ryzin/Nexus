@@ -2369,7 +2369,7 @@ function gameInfo(key) {
       h('dt', {}, 'Type'), h('dd', {}, kind),
       h('dt', {}, 'Format'), h('dd', {}, `${g.format.toUpperCase()} · ${fmtBytes(g.size)}`),
       g.titleId ? [h('dt', {}, 'Title ID'), h('dd', {}, g.fullId && g.fullId !== g.titleId ? `${g.fullId} (base ${g.titleId})` : g.titleId)] : '',
-      g.version ? [h('dt', {}, 'Version'), h('dd', {}, g.version)] : '',
+      g.version ? [h('dt', {}, 'Version'), h('dd', {}, gameVersionText(g))] : '',
       h('dt', {}, 'Identified by'), h('dd', {}, { nca: 'Game header (prod.keys)', ticket: 'Ticket', filename: 'File name', nro: 'Homebrew metadata', '': 'File name only' }[g.idSource || ''] || g.idSource),
       g.embedName ? [h('dt', {}, 'Name in game'), h('dd', {}, g.embedName)] : '',
       g.publisher ? [h('dt', {}, 'Publisher'), h('dd', {}, g.publisher)] : '',
@@ -2676,7 +2676,7 @@ async function gameConfig(key, startSection = 'general') {
     const n = Object.keys(view.overrides || {}).length + (view.inputProfile ? 1 : 0);
     const close = h('button', { class: 'chip', 'data-nav': true }, 'Done'); close.addEventListener('click', () => layer.close());
     head.replaceChildren(tile, h('div', { class: 'gh-info' }, h('b', {}, g.title),
-      h('span', {}, [g.version ? `Version ${g.version}` : '', g.titleId ? `Title ID ${g.titleId}` : ''].filter(Boolean).join(' · ')),
+      h('span', {}, [g.version ? `Version ${gameVersionText(g)}` : '', g.titleId ? `Title ID ${g.titleId}` : ''].filter(Boolean).join(' · ')),
       h('span', {}, `NEXUS Engine · ${n ? `${n} game-specific setting${n > 1 ? 's' : ''}` : 'Uses global settings'} · changes save automatically`)), close);
   };
   let searchBox = null, ownChip = null;
@@ -2733,7 +2733,7 @@ async function gameConfig(key, startSection = 'general') {
       const kind = { base: 'Game', update: 'Update', dlc: 'DLC', homebrew: 'Homebrew', unknown: 'Unknown' }[g.kind] || g.kind;
       body.append(h('dl', { class: 'kv' },
         h('dt', {}, 'Title'), h('dd', {}, g.title),
-        h('dt', {}, 'Version'), h('dd', {}, g.version || 'Unknown'),
+        h('dt', {}, 'Version'), h('dd', {}, g.version ? gameVersionText(g) : 'Unknown'),
         h('dt', {}, 'Title ID'), h('dd', {}, g.titleId || 'Unknown'),
         h('dt', {}, 'Type'), h('dd', {}, kind),
         h('dt', {}, 'File'), h('dd', {}, `${ext} · ${fmtBytes(g.size)}`)));
@@ -5101,6 +5101,8 @@ const Controllers = {
   },
 };
 Screens.controllers = { onBack: () => goHome() };
+// the version a game runs as: an installed update's, with the game file's own (0.9.12)
+function gameVersionText(g) { return g.updateVersion && g.baseVersion && g.baseVersion !== g.updateVersion ? `${g.updateVersion} (update; game ${g.baseVersion})` : g.version; }
 // GameBanana pictures come through NEXUS (gamebanana_img.go): the Linux web view (WebKitGTK in the
 // AppImage) could not load https:// pictures itself on SteamOS.
 function gbImg(u) { return u ? '/api/gamebanana/img?u=' + encodeURIComponent(u) : u; }
@@ -5267,6 +5269,11 @@ function connectEvents() {
       case 'dlss.job':
         if (!m.data.running) { if (m.data.ok) toast('NVIDIA DLSS installed', I.check, 3000); else if (m.data.error) alertDlg('NVIDIA DLSS was not installed', m.data.error + '\n\nNothing incomplete was kept.'); }
         if (S.screen === 'settings' && curCat === 'emusettings') rebuildPanel();
+        break;
+      case 'library.changed': // a game's shown version changed (an update was added, switched or removed)
+        await loadGames();
+        if (S.screen === 'home') refreshViews();
+        if (S.screen === 'library') renderLibrary();
         break;
       case 'gamecontent.changed':
         if (m.data.error) alertDlg('The update was not added', m.data.error); else toast('Update added', I.check);

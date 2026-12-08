@@ -31,13 +31,16 @@ type Game struct {
 	TitleID    string `json:"titleId,omitempty"`
 	FullID     string `json:"fullId,omitempty"`
 	Kind       string `json:"kind"`
-	Version    string `json:"version,omitempty"`
-	IDSource   string `json:"idSource,omitempty"`
-	ArtSource  string `json:"artSource,omitempty"` // custom | sidecar | artwork-folder | embedded | online | game-list-cache | ""
-	ArtRev     int64  `json:"artRev,omitempty"`
-	ArtPref    string `json:"artPref,omitempty"`
-	ArtFit     string `json:"artFit,omitempty"`
-	HasCustom  bool   `json:"hasCustom,omitempty"`
+	Version    string `json:"version,omitempty"` // the version that runs: the active update's, else the game file's
+	// BaseVersion: the game file's own version; UpdateVersion: the update that applies, "" = none (0.9.12)
+	BaseVersion   string `json:"baseVersion,omitempty"`
+	UpdateVersion string `json:"updateVersion,omitempty"`
+	IDSource      string `json:"idSource,omitempty"`
+	ArtSource     string `json:"artSource,omitempty"` // custom | sidecar | artwork-folder | embedded | online | game-list-cache | ""
+	ArtRev        int64  `json:"artRev,omitempty"`
+	ArtPref       string `json:"artPref,omitempty"`
+	ArtFit        string `json:"artFit,omitempty"`
+	HasCustom     bool   `json:"hasCustom,omitempty"`
 	// Cards layout pictures (modification time, 0 = none): /art/<key>?src=background|logo
 	BgRev     int64  `json:"bgRev,omitempty"`
 	LogoRev   int64  `json:"logoRev,omitempty"`
@@ -86,17 +89,19 @@ type Library struct {
 	acOnce  sync.Once
 	ac      *artCache
 
-	app      *App
-	mu       sync.Mutex
-	doc      libraryDoc
-	games    []Game
-	byKey    map[string]*Game
-	scanning bool
-	lastScan time.Time
-	scanErrs []string
-	path     string
-	GP       *GameProfiles
-	online   *OnlineArtwork
+	app *App
+	// folderUpdates: base title ID -> newest update version found in the game folders
+	folderUpdates map[string]string
+	mu            sync.Mutex
+	doc           libraryDoc
+	games         []Game
+	byKey         map[string]*Game
+	scanning      bool
+	lastScan      time.Time
+	scanErrs      []string
+	path          string
+	GP            *GameProfiles
+	online        *OnlineArtwork
 }
 
 func NewLibrary(a *App) *Library {
@@ -346,7 +351,7 @@ func (l *Library) scan(force bool, onlyPath string) error {
 		key := gameKey(GameInfo{TitleID: ce.TitleID, FullID: ce.FullID, Kind: ce.Kind}, path)
 		ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(path), "."))
 		g := Game{Key: key, Path: path, Dir: filepath.Dir(path), Format: ext, Size: fi.Size(),
-			TitleID: ce.TitleID, FullID: ce.FullID, Kind: ce.Kind, Version: ce.Version, IDSource: ce.Source,
+			TitleID: ce.TitleID, FullID: ce.FullID, Kind: ce.Kind, Version: ce.Version, BaseVersion: ce.Version, IDSource: ce.Source,
 			FileTitle: CleanTitle(path), EmbedName: ce.Name, Publisher: ce.Publisher, LocalWireless: ce.LocalComm, Note: ce.Err, Added: ce.FirstSeen}
 		if g.Kind == "" {
 			g.Kind = "unknown"
@@ -358,6 +363,15 @@ func (l *Library) scan(force bool, onlyPath string) error {
 		byKey[key] = &gc
 	}
 	l.mu.Lock()
+	// updates found in the game folders, by base game (0.9.12: shown as the game's version)
+	l.folderUpdates = map[string]string{}
+	for _, g := range byKey {
+		if g.Kind == "update" && g.TitleID != "" && g.BaseVersion != "" {
+			if cur := l.folderUpdates[strings.ToUpper(g.TitleID)]; cur == "" || versionLess(cur, g.BaseVersion) {
+				l.folderUpdates[strings.ToUpper(g.TitleID)] = g.BaseVersion
+			}
+		}
+	}
 	games := make([]Game, 0, len(byKey))
 	for _, g := range byKey {
 		l.decorateLocked(g)
@@ -392,6 +406,7 @@ func (l *Library) scan(force bool, onlyPath string) error {
 
 // decorateLocked fills the title, artwork and per-game fields from the game's profile.
 func (l *Library) decorateLocked(g *Game) {
+	l.versionLocked(g)
 	p := l.GP.Get(g.Key)
 	g.Hidden = p.Hidden
 	g.ArtPref = p.ArtPreference
@@ -779,4 +794,78 @@ func (l *Library) SetExtraArt(key, kind string, data []byte, ext string) error {
 	})
 	l.redecorate(key)
 	return err
+}
+
+// versionLocked sets the version a game runs as (0.9.12): the newest update the engine gets (a
+// managed update that is switched on, or an update file in the game folders), else the game
+// file's own version. Before, the game file's version was shown even with an update installed.
+func (l *Library) versionLocked(g *Game) {
+	if g.BaseVersion == "" && g.UpdateVersion == "" {
+		g.BaseVersion = g.Version // entries from before 0.9.12
+	}
+	g.Version, g.UpdateVersion = g.BaseVersion, ""
+	if g.TitleID == "" || g.Kind == "update" || g.Kind == "dlc" || g.Kind == "homebrew" {
+		return
+	}
+	best := l.folderUpdates[strings.ToUpper(g.TitleID)]
+	if l.app != nil && l.app.Content != nil {
+		if v := l.app.Content.ActiveUpdateVersion(g.TitleID); v != "" && (best == "" || versionLess(best, v)) {
+			best = v
+		}
+	}
+	if best != "" {
+		g.UpdateVersion, g.Version = best, best
+	}
+}
+
+// versionLess compares display versions ("1.0.1" < "1.0.10"; "v131072" style by number).
+func versionLess(a, b string) bool {
+	pa, pb := versionParts(a), versionParts(b)
+	for i := 0; i < len(pa) || i < len(pb); i++ {
+		var x, y int
+		if i < len(pa) {
+			x = pa[i]
+		}
+		if i < len(pb) {
+			y = pb[i]
+		}
+		if x != y {
+			return x < y
+		}
+	}
+	return a < b
+}
+
+func versionParts(v string) []int {
+	var out []int
+	n, in := 0, false
+	for _, r := range strings.TrimPrefix(strings.ToLower(strings.TrimSpace(v)), "v") {
+		if r >= '0' && r <= '9' {
+			n, in = n*10+int(r-'0'), true
+			continue
+		}
+		if in {
+			out = append(out, n)
+		}
+		n, in = 0, false
+	}
+	if in {
+		out = append(out, n)
+	}
+	return out
+}
+
+// RefreshVersions re-applies installed updates to the shown versions (after an update is
+// added, switched on or off, or removed).
+func (l *Library) RefreshVersions(titleID string) {
+	l.mu.Lock()
+	for i := range l.games {
+		if strings.EqualFold(l.games[i].TitleID, titleID) {
+			l.versionLocked(&l.games[i])
+		}
+	}
+	l.mu.Unlock()
+	if l.app != nil && l.app.Events != nil {
+		l.app.Events.Emit("library.changed", map[string]any{"titleId": titleID})
+	}
 }

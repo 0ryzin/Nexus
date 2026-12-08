@@ -261,6 +261,7 @@ func (c *GameContent) copyUpdate(g Game, u GameUpdate) error {
 		return fmt.Errorf("the update could not be copied: %w", err)
 	}
 	u.File, u.Added = filepath.Base(dst), time.Now().Unix()
+	defer c.app.Library.RefreshVersions(g.TitleID) // after the lock below is released
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	d := c.load(g.TitleID)
@@ -281,6 +282,7 @@ func (c *GameContent) SetUpdateEnabled(key, file string, on bool) error {
 	if err != nil {
 		return err
 	}
+	defer c.app.Library.RefreshVersions(g.TitleID) // after the lock below is released
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	d := c.load(g.TitleID)
@@ -306,6 +308,7 @@ func (c *GameContent) RemoveUpdate(key, file string) error {
 	if err != nil {
 		return err
 	}
+	defer c.app.Library.RefreshVersions(g.TitleID) // after the lock below is released
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	d := c.load(g.TitleID)
@@ -321,6 +324,32 @@ func (c *GameContent) RemoveUpdate(key, file string) error {
 		}
 	}
 	return errors.New("That update is not installed.")
+}
+
+// ActiveUpdateVersion: the version of the managed update the engine gets for a game ("" = none).
+func (c *GameContent) ActiveUpdateVersion(titleID string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	best := ""
+	var bestMeta uint32
+	for _, u := range c.load(titleID).Updates {
+		if !u.Enabled || !fileExists(filepath.Join(c.updatesDir(titleID), u.File)) {
+			continue
+		}
+		v := firstNonEmpty(u.Version, func() string {
+			if u.Meta != 0 {
+				return fmt.Sprintf("v%d", u.Meta)
+			}
+			return ""
+		}())
+		if v == "" {
+			continue
+		}
+		if best == "" || u.Meta > bestMeta || u.Meta == bestMeta && versionLess(best, v) {
+			best, bestMeta = v, u.Meta
+		}
+	}
+	return best
 }
 
 // EnabledUpdateFiles: the managed updates the engine gets for a game.

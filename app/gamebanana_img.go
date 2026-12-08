@@ -25,7 +25,9 @@ import (
 
 const gbImgMax = 8 << 20
 
-func (gb *gameBanana) imageDir() string { return filepath.Join(gb.app.Paths.System, "Cache", "gamebanana-img") }
+func (gb *gameBanana) imageDir() string {
+	return filepath.Join(gb.app.Paths.System, "Cache", "gamebanana-img")
+}
 
 // Image returns the cached file for a GameBanana picture URL, downloading it once.
 func (gb *gameBanana) Image(raw string) (string, error) {
