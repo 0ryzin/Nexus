@@ -729,7 +729,7 @@ HaltInfo A32Exec::Thumb32() {
         return Ok(name);
     }
     if ((op2 & 0x67) == 0x07) return Undef();
-    if ((op2 & 0x71) == 0x10) return Unsup("Advanced SIMD element/structure load/store (AArch32) not implemented yet");
+    if ((op2 & 0x71) == 0x10) return Coproc32(); // Advanced SIMD element/structure load/store
     if ((op2 & 0x70) == 0x20) { // data processing (register) (A6.3.12)
         const unsigned o1 = (h1 >> 4) & 15, o2 = (h2 >> 4) & 15, rn = h1 & 15, rd = (h2 >> 8) & 15, rm = h2 & 15;
         if ((h2 >> 12) != 15) return Undef();
@@ -848,8 +848,12 @@ HaltInfo A32Exec::Thumb32() {
 HaltInfo A32Exec::Coproc32() {
     const u32 h1 = w >> 16;
     const bool T = (h1 >> 12) & 1;
-    if ((h1 & 0xEF00) == 0xEF00) return Unsup("Advanced SIMD (AArch32) not implemented yet");
-    if ((h1 & 0xFF10) == 0xF900) return Unsup("Advanced SIMD element/structure load/store (AArch32) not implemented yet");
+    // Advanced SIMD instructions are unconditional; inside an IT block they are UNPREDICTABLE
+    if (((h1 & 0xEF00) == 0xEF00 || (h1 & 0xFF10) == 0xF900) && InIT()) return Unpred();
+    if ((h1 & 0xEF00) == 0xEF00) // Advanced SIMD data processing: 111U 1111 -> 1111 001U
+        return SubRaw(0xF2000000u | (u32{T} << 24) | (w & 0x00FFFFFF), &A32Exec::Neon);
+    if ((h1 & 0xFF10) == 0xF900) // element / structure load/store: 1111 1001 xxx0 -> 1111 0100 xxx0
+        return SubRaw(0xF4000000u | (w & 0x00FFFFFF), &A32Exec::NeonLdSt);
     const u32 a32 = ((T ? 0xFu : 0xEu) << 28) | (w & 0x0FFFFFFF);
     return SubRaw(a32, T ? &A32Exec::Unconditional : &A32Exec::Coproc);
 }

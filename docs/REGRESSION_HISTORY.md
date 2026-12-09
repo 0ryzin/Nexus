@@ -5,6 +5,11 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+- **AArch32 NEON: 64-bit VQSHL/VQRSHL (register) by 64 or more gave wrong saturation** (found
+  before commit by `neon_vs_a64`). The shift was clamped to 65 and applied to a 128-bit
+  intermediate, which overflows for 64-bit elements. Shifts of at least the element width now
+  saturate directly (any non-zero value). Recognise it: a 64-bit saturating shift returning 0 or
+  the opposite-signed limit.
 - **CI only: `gen_a32_programs.py` failed with newer ld.lld** ("section '.text' address (0x1000)
   is smaller than image base"). LLD 18 accepted linking `.text` at 0x1000; newer LLD needs an
   explicit `--image-base`. Fixed by passing `--image-base=0`; the generated words are unchanged.

@@ -176,6 +176,11 @@ struct A32Exec {
     HaltInfo VfpDataProc();
     HaltInfo VfpTransfer();
     HaltInfo VfpLoadStore();
+    // Advanced SIMD (a32_neon.cpp, a32_neon_ldst.cpp)
+    HaltInfo Neon();
+    HaltInfo NeonOther();
+    HaltInfo NeonMisc();
+    HaltInfo NeonLdSt();
 };
 
 

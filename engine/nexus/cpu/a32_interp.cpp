@@ -846,8 +846,8 @@ HaltInfo A32Exec::Unconditional() {
         return Ok("blx");
     }
     if (P(w, "1111 100x x1x0 xxxx xxxx xxxx xxxx xxxx") || P(w, "1111 100x x0x1 xxxx xxxx xxxx xxxx xxxx")) return Unsup("SRS/RFE");
-    if (P(w, "1111 001x xxxx xxxx xxxx xxxx xxxx xxxx") || P(w, "1111 0100 xxx0 xxxx xxxx xxxx xxxx xxxx"))
-        return Unsup("Advanced SIMD (AArch32) not implemented yet");
+    if (P(w, "1111 001x xxxx xxxx xxxx xxxx xxxx xxxx")) return Neon();
+    if (P(w, "1111 0100 xxx0 xxxx xxxx xxxx xxxx xxxx")) return NeonLdSt();
     if (P(w, "1111 1110 xxxx xxxx xxxx 101x xxx0 xxxx")) return VfpUncond();
     return Undef();
 }

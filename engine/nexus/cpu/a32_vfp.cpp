@@ -8,7 +8,8 @@
 // Register file: S2n and S2n+1 are the low and high words of Dn; D2k and D2k+1 are the low and high
 // halves of V k (State::vreg), as the architecture maps AArch32 onto AArch64. FPSCR is
 // State::fpcr | State::fpsr, with FPSCR.NZCV in fpsr bits 31:28. Short vectors (FPSCR.Len/Stride)
-// are not supported (Cortex-A57 MVFR0.ShortVectors = 0), so those fields are RES0.
+// are not implemented: Arm's AArch32 MVFR0 description (system register XML, 2026-03) permits only
+// FPShVec = 0b0000 in Armv8, so those fields are RES0.
 #include "cpu/a32_exec.h"
 #include "cpu/softfloat.h"
 

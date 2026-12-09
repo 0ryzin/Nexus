@@ -67,6 +67,8 @@ while len(wide) < count32:
     i = (rnd.randrange(0xE800, 0x10000) << 16) | rnd.getrandbits(16)
     if rnd.random() < 0.15:  # extra weight on floating point: hw1 111T 11xx, hw2 xxxx 101x
         i = (i & ~0x0E00) | 0xEC000A00 | ((i >> 28 & 1) << 28)
+    elif rnd.random() < 0.2:  # Advanced SIMD: data processing 111U 1111, element/structure load/store 1111 1001 xxx0
+        i = (0xEF000000 | (i & 0x10FFFFFF)) if rnd.random() < 0.7 else (0xF9000000 | (i & 0x00EFFFFF))
     wide.add(i)
 insns += sorted(wide)
 

@@ -8,6 +8,9 @@ NEXUS is in preview. **0.9.12** is the latest private test build; **0.9.13** is 
 
 Nothing here is linked into the NEXUS Engine or runs a game.
 
+- **CPU: AArch32 Advanced SIMD (NEON).** All vector instructions of the A57's 32-bit mode,
+  including structure loads/stores and the AES/SHA instructions, checked against the
+  hardware-verified AArch64 vector unit. The kernel cannot run 32-bit programs yet.
 - **CPU: AArch32 floating point (VFP).** VFPv4 and the ARMv8 additions, in ARM and Thumb code,
   checked against equivalent instruction sequences on the hardware-verified AArch64 floating point.
 - **CPU: AArch32 integer instruction sets (A32 and T32).** `engine/nexus/cpu` now interprets

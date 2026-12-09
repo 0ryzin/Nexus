@@ -12,7 +12,7 @@ that runs games. It is not modified by this programme until a replacement assess
 ## Current position
 
 - **Branch** `android-dev`. Programme started at `672787f` (2026-12-09).
-- **Current step:** 2, AArch32 interpreter: A32/T32 integer and VFP done; Advanced SIMD (AArch32) next.
+- **Current step:** 2, AArch32: interpreter complete (integer, VFP, Advanced SIMD); next: kernel 32-bit processes + SVC32 ABI, then a 32-bit guest program.
 - **Next files and tasks:** see "Step 2".
 
 ## Order of work
@@ -101,7 +101,7 @@ Done (unit-tested, not yet guest-execution-tested):
   conversions incl. fixed point and half, VRINT*, VSEL, VMAXNM), VMOV core/S/D/scalar, VDUP,
   VMRS/VMSR (FPSCR; FPSID/MVFR/FPEXC are not accessible at EL0), VLDR/VSTR/VLDM/VSTM/VPUSH/VPOP.
   T32 coprocessor space routed to the A32 handlers (`Coproc32`). FPSCR = fpcr | fpsr (NZCV in
-  fpsr 31:28); Len/Stride RES0 (A57 MVFR0.ShortVectors = 0, to be re-checked against the TRM).
+  fpsr 31:28); Len/Stride RES0 (Arm's AArch32 MVFR0 description, 2026-03 XML: Armv8 permits only FPShVec = 0).
 - [x] `tools/vfp_equiv_check.py` + `vfp_vs_a64.cpp`: 182 VFP forms vs equivalent A64 sequences on
   the hardware-verified A64 interpreter, 300-500 random states each incl. NaN/inf/denormal
   operands and random DN/FZ/AHP/RMode: 0 mismatches over 3 seeds; 9 of 9 mutations caught.
@@ -129,6 +129,8 @@ and an AArch32 guest test program (clang `--target=armv7a-none-eabi`/`thumbv7`).
 
 ## Tests run (latest)
 
+- Step 2, NEON (local): 16/16 ctest Release; 15/15 ASan+UBSan (GCC). CI for `2073a68` (VFP):
+  Linux, Windows, arm64 passed.
 - Step 2, VFP (local): 15/15 ctest Release (clang); 14/14 ASan+UBSan (GCC, t32_vs_a32 run
   separately earlier). CI for the T32 commit `904a2a0`: Linux, Windows, arm64 passed.
 - Step 2, T32 (local): 14/14 ctest Release (clang) and 14/14 Debug with ASan+UBSan (GCC); no

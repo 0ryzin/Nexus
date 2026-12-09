@@ -380,6 +380,42 @@ progs["vfp_mem"] = """
 lit: .double 3.0
 """
 
+NEON = """
+    movw r0, #0x2000
+    adr r6, ndata
+    vld1.8 {d0-d3}, [r6]
+    vst1.8 {d0-d3}, [r0]!
+    vld2.8 {d4, d5}, [r6]
+    vld4.16 {d8, d9, d10, d11}, [r6]
+    vmov.i8 d12, #0xff
+    vld1.32 {d12[1]}, [r6]
+    vld1.16 {d13[]}, [r6]
+    vld3.8 {d16, d17, d18}, [r6]
+    vst4.8 {d0, d1, d2, d3}, [r0]
+    vld1.8 {d20}, [r0]
+    movw r1, #0
+    movt r1, #0x7f80
+    movw r2, #0
+    movt r2, #0x4000
+    vmov d23, r1, r2
+    movw r1, #0
+    movw r2, #0
+    movt r2, #0x3f00
+    vmov d24, r1, r2
+    vrecps.f32 d22, d23, d24
+    vrsqrts.f32 d25, d23, d24
+"""
+progs["neon_mem"] = NEON + """
+    svc #23
+    .align 3
+ndata:
+""" + "".join("    .byte %d\n" % i for i in range(32))
+progs["t_neon"] = T32 + NEON + """
+    svc #24
+    .align 3
+ndata:
+""" + "".join("    .byte %d\n" % i for i in range(32))
+
 def assemble(src):
     with tempfile.TemporaryDirectory() as d:
         s, o, e, b = (os.path.join(d, n) for n in ("a.s", "a.o", "a.elf", "a.bin"))

@@ -15,7 +15,7 @@ else()
   set(NEXUS_WARNINGS -Wall -Wextra)
 endif()
 
-add_library(nexus_cpu STATIC cpu/a64_decode.cpp cpu/a64_decode_simd.cpp cpu/a64_interp.cpp cpu/a64_simd.cpp cpu/a64_crypto.cpp cpu/softfloat.cpp cpu/a32_interp.cpp cpu/a32_thumb.cpp cpu/a32_vfp.cpp)
+add_library(nexus_cpu STATIC cpu/a64_decode.cpp cpu/a64_decode_simd.cpp cpu/a64_interp.cpp cpu/a64_simd.cpp cpu/a64_crypto.cpp cpu/softfloat.cpp cpu/a32_interp.cpp cpu/a32_thumb.cpp cpu/a32_vfp.cpp cpu/a32_neon.cpp cpu/a32_neon_ldst.cpp)
 target_include_directories(nexus_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_cpu PRIVATE ${NEXUS_WARNINGS})
 
@@ -101,6 +101,8 @@ if(LLVM_MC AND Python3_FOUND)
   add_test(NAME a32 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_a32_tests.py $<TARGET_FILE:test_a32> 40 2)
   # AArch32 VFP vs the hardware-verified A64 floating point (equivalent instruction sequences)
   add_test(NAME vfp_vs_a64 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/vfp_equiv_check.py $<TARGET_FILE:vfp_vs_a64> 300 1)
+  # AArch32 Advanced SIMD vs the hardware-verified A64 Advanced SIMD (751 equivalent pairs)
+  add_test(NAME neon_vs_a64 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/neon_equiv_check.py $<TARGET_FILE:vfp_vs_a64> 200)
   add_test(NAME a32_decode_vs_llvm COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/a32_decode_check.py $<TARGET_FILE:a32_dump> 150000 1)
   # T32: decoder vs LLVM (all 16-bit encodings + random 32-bit), and execution vs the A32 interpreter
   # on the A32 encoding of the same text (LLVM-made pairs). Both need libLLVM (exit 77 = skipped).

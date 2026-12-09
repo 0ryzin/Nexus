@@ -147,6 +147,28 @@ int main() {
         CHECK(m.X(4) == 0 && m.X(5) == 0x40080000, "vldr literal %x %x", m.X(4), m.X(5));
         CHECK(m.X(7) == 160 && m.X(8) == 0xBF800000, "16-bit fixed point vcvt %u %x", m.X(7), m.X(8));
         CHECK(m.X(11) == 0x03000000 && m.s.fpcr == 0x03000000, "vmsr/vmrs fpscr %x %x", m.X(11), m.s.fpcr); }
+    // ---- Advanced SIMD loads/stores and the AArch32 (non-fused) VRECPS/VRSQRTS ----
+    for (const char* prog : {"neon_mem", "t_neon"}) {
+        M m(prog);
+        auto D = [](M& mm, unsigned k) { return mm.s.vreg[k >> 1][k & 1]; };
+        auto h = m.Run();
+        CHECK(h.reason == Halt::Svc && h.imm == (prog[0] == 't' ? 24u : 23u), "%s svc %d %s", prog, (int)h.reason, h.what);
+        CHECK(D(m, 4) == 0x0e0c0a0806040200ull, "%s d4 %016llx", prog, (unsigned long long)D(m, 4));
+        CHECK(D(m, 5) == 0x0f0d0b0907050301ull, "%s d5 %016llx", prog, (unsigned long long)D(m, 5));
+        CHECK(D(m, 8) == 0x1918111009080100ull, "%s d8 %016llx", prog, (unsigned long long)D(m, 8));
+        CHECK(D(m, 9) == 0x1b1a13120b0a0302ull, "%s d9 %016llx", prog, (unsigned long long)D(m, 9));
+        CHECK(D(m, 10) == 0x1d1c15140d0c0504ull, "%s d10 %016llx", prog, (unsigned long long)D(m, 10));
+        CHECK(D(m, 11) == 0x1f1e17160f0e0706ull, "%s d11 %016llx", prog, (unsigned long long)D(m, 11));
+        CHECK(D(m, 12) == 0x03020100ffffffffull, "%s d12 %016llx", prog, (unsigned long long)D(m, 12));
+        CHECK(D(m, 13) == 0x0100010001000100ull, "%s d13 %016llx", prog, (unsigned long long)D(m, 13));
+        CHECK(D(m, 16) == 0x15120f0c09060300ull, "%s d16 %016llx", prog, (unsigned long long)D(m, 16));
+        CHECK(D(m, 17) == 0x1613100d0a070401ull, "%s d17 %016llx", prog, (unsigned long long)D(m, 17));
+        CHECK(D(m, 18) == 0x1714110e0b080502ull, "%s d18 %016llx", prog, (unsigned long long)D(m, 18));
+        CHECK(D(m, 20) == 0x1911090118100800ull, "%s d20 %016llx", prog, (unsigned long long)D(m, 20));
+        CHECK(D(m, 22) == 0x3f80000040000000ull, "%s d22 %016llx", prog, (unsigned long long)D(m, 22));
+        CHECK(D(m, 25) == 0x3f8000003fc00000ull, "%s d25 %016llx", prog, (unsigned long long)D(m, 25));
+        CHECK(m.X(0) == 0x2020, "%s vst1 writeback %x", prog, m.X(0));
+    }
     std::printf("a32 programs: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

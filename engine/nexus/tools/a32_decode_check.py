@@ -24,6 +24,8 @@ def word():
         w = (w & ~0x0E000E00) | 0x0C000A00 | (rnd.randrange(2) << 25)
     elif r > 0.95: # ARMv8 unconditional VFP (VSEL, VMAXNM, VRINT*, VCVT*)
         w = (w & 0x00FFFFFF & ~0xE00) | 0xFE000A00
+    elif r > 0.80: # Advanced SIMD: data processing 1111 001x, element/structure load/store 1111 0100 xxx0
+        w = (0xF2000000 | (w & 0x01FFFFFF)) if r > 0.86 else (0xF4000000 | (w & 0x00EFFFFF))
     return w
 
 words = sorted({word() for _ in range(count)})
