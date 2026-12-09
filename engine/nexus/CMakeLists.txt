@@ -25,6 +25,11 @@ target_compile_options(nexus_memory PRIVATE ${NEXUS_WARNINGS})
 find_package(Threads REQUIRED)
 target_link_libraries(nexus_memory PUBLIC Threads::Threads)
 
+add_library(nexus_kernel STATIC kernel/handle_table.cpp kernel/svc.cpp kernel/cpu_bridge.cpp kernel/hipc.cpp)
+target_include_directories(nexus_kernel PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(nexus_kernel PRIVATE ${NEXUS_WARNINGS})
+target_link_libraries(nexus_kernel PUBLIC nexus_cpu nexus_memory)
+
 add_executable(decode_dump tools/decode_dump.cpp)
 target_link_libraries(decode_dump PRIVATE nexus_cpu)
 
@@ -36,6 +41,11 @@ add_test(NAME cpu COMMAND test_cpu)
 add_executable(test_memory tests/test_memory.cpp)
 target_link_libraries(test_memory PRIVATE nexus_memory nexus_cpu)
 add_test(NAME memory COMMAND test_memory)
+
+add_executable(test_kernel tests/test_kernel.cpp)
+target_include_directories(test_kernel PRIVATE tests)
+target_link_libraries(test_kernel PRIVATE nexus_kernel)
+add_test(NAME kernel COMMAND test_kernel)
 
 add_executable(test_fp tests/test_fp.cpp)
 target_link_libraries(test_fp PRIVATE nexus_cpu)

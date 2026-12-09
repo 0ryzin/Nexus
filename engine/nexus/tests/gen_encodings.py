@@ -329,6 +329,28 @@ progs["simd_unsupported"] = """
     aese v0.16b, v1.16b
     mov x0, #2
 """
+# kernel layer tests (tests/test_kernel.cpp)
+progs["kernel_svc"] = """
+    mov x0, #5
+    mov x1, #7
+    svc #0x29
+    mov x2, x1
+    mrs x3, cntvct_el0
+    svc #0x1e
+    svc #0x7
+"""
+progs["kernel_faults"] = """
+    movz x1, #0x9000
+    ldr x0, [x1]
+    str x0, [x1]
+    br x1
+"""
+progs["kernel_insn"] = """
+    udf #1
+    .arch_extension aes
+    aese v0.16b, v1.16b
+    brk #0x55
+"""
 progs["brk"] = """
     mov x0, #1
     brk #0x123

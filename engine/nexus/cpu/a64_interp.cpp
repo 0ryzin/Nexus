@@ -428,7 +428,7 @@ HaltInfo Interpreter::Exec(const Inst& i) {
         case kTpidrEl0: v = s_.tpidr_el0; break;
         case kTpidrroEl0: v = s_.tpidrro_el0; break;
         case kCntfrqEl0: v = s_.cntfrq_el0; break;
-        case kCntvctEl0: v = s_.cntvct_el0; break;
+        case kCntvctEl0: v = read_counter ? read_counter() : s_.cntvct_el0; break;
         case kNzcv: v = (static_cast<u64>(s_.n) << 31) | (static_cast<u64>(s_.z) << 30) | (static_cast<u64>(s_.c) << 29) | (static_cast<u64>(s_.v) << 28); break;
         case kFpcr: v = s_.fpcr; break;
         case kFpsr: v = s_.fpsr; break;

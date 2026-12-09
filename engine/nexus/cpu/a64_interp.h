@@ -68,6 +68,9 @@ public:
     // Called for IC IVAU (instruction cache invalidate by address): lets a recompiler or tracer drop
     // translations. Not set by default; the interpreter itself reads instructions from memory each time.
     std::function<void(u64 addr)> on_icache_invalidate;
+    // If set, MRS CNTVCT_EL0 reads the guest virtual counter from here (the kernel's clock), so time
+    // advances within a slice; otherwise it reads State::cntvct_el0.
+    std::function<u64()> read_counter;
     State& state() { return s_; }
     const State& state() const { return s_; }
     u64 instructions() const { return count_; }

@@ -571,5 +571,8 @@ static const ProgCase kProgs[] = {
     {"fault_store", {0xd2ae0009, 0xd2800021, 0xf9000521, 0xd4000161}},
     {"fault_fetch", {0xd2ae0009, 0xd61f0120}},
     {"simd_unsupported", {0xd2800020, 0x4e284820, 0xd2800040}},
+    {"kernel_svc", {0xd28000a0, 0xd28000e1, 0xd4000521, 0xaa0103e2, 0xd53be043, 0xd40003c1, 0xd40000e1}},
+    {"kernel_faults", {0xd2920001, 0xf9400020, 0xf9000020, 0xd61f0020}},
+    {"kernel_insn", {0x00000001, 0x4e284820, 0xd4200aa0}},
     {"brk", {0xd2800020, 0xd4202460}},
 };
