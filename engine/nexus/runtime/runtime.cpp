@@ -20,6 +20,7 @@ constexpr u64 kTotalMemory = 0xC0000000;    // 3 GiB budget for svcGetInfo Total
 Runtime::Runtime(const LaunchOptions& opt) {
     kernel::KernelOptions ko;
     ko.slice_instructions = opt.slice_instructions;
+    ko.use_jit = opt.use_jit;
     ko.random_seed = opt.random_seed ? opt.random_seed : (static_cast<u64>(std::random_device{}()) << 32) ^ std::random_device{}();
     kernel_ = std::make_unique<kernel::Kernel>(ko);
     horizon::RegisterServices(*kernel_);

@@ -29,7 +29,7 @@ add_library(nexus_kernel STATIC kernel/handle_table.cpp kernel/svc.cpp kernel/cp
   kernel/kernel.cpp kernel/svc32.cpp kernel/svc_impl.cpp kernel/ipc.cpp horizon/sm.cpp horizon/csrng.cpp)
 target_include_directories(nexus_kernel PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_kernel PRIVATE ${NEXUS_WARNINGS})
-target_link_libraries(nexus_kernel PUBLIC nexus_cpu nexus_memory)
+target_link_libraries(nexus_kernel PUBLIC nexus_cpu nexus_memory nexus_jit)
 
 add_library(nexus_runtime STATIC loader/nro.cpp runtime/runtime.cpp)
 target_include_directories(nexus_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -38,6 +38,22 @@ target_link_libraries(nexus_runtime PUBLIC nexus_kernel)
 add_executable(nexus_run tools/nexus_run.cpp)
 target_link_libraries(nexus_run PRIVATE nexus_runtime)
 
+# NEXUS dynamic recompiler (x86-64 host)
+add_library(nexus_jit STATIC jit/x64_emit.cpp jit/exec_mem.cpp jit/ir.cpp jit/ir_opt.cpp jit/a64_translate.cpp jit/x64_backend.cpp jit/jit.cpp)
+target_include_directories(nexus_jit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(nexus_jit PUBLIC nexus_cpu)
+add_executable(test_jit tests/test_jit.cpp)
+target_link_libraries(test_jit PRIVATE nexus_jit)
+add_test(NAME jit COMMAND test_jit)
+add_test(NAME jit_vs_interpreter COMMAND jit_check 4000 1)
+set_tests_properties(jit jit_vs_interpreter PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(jit_bench tools/jit_bench.cpp)
+target_include_directories(jit_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+target_link_libraries(jit_bench PRIVATE nexus_jit)
+add_executable(jit_check tools/jit_check.cpp)
+target_link_libraries(jit_check PRIVATE nexus_jit)
+add_executable(x64_dump tools/x64_dump.cpp)
+target_link_libraries(x64_dump PRIVATE nexus_jit)
 add_executable(vfp_vs_a64 tools/vfp_vs_a64.cpp)
 target_link_libraries(vfp_vs_a64 PRIVATE nexus_cpu)
 add_executable(t32_vs_a32 tools/t32_vs_a32.cpp)
@@ -103,6 +119,7 @@ if(LLVM_MC AND Python3_FOUND)
   add_test(NAME vfp_vs_a64 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/vfp_equiv_check.py $<TARGET_FILE:vfp_vs_a64> 300 1)
   # AArch32 Advanced SIMD vs the hardware-verified A64 Advanced SIMD (751 equivalent pairs)
   add_test(NAME neon_vs_a64 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/neon_equiv_check.py $<TARGET_FILE:vfp_vs_a64> 200)
+  add_test(NAME x64_encoder_vs_llvm COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/x64_check.py $<TARGET_FILE:x64_dump>)
   add_test(NAME a32_decode_vs_llvm COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/a32_decode_check.py $<TARGET_FILE:a32_dump> 150000 1)
   # T32: decoder vs LLVM (all 16-bit encodings + random 32-bit), and execution vs the A32 interpreter
   # on the A32 encoding of the same text (LLVM-made pairs). Both need libLLVM (exit 77 = skipped).
@@ -153,6 +170,13 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
       VERBATIM)
   endforeach()
   add_custom_target(guest_programs ALL DEPENDS ${GUEST_OUT}/kernel_test.nro ${GUEST_OUT}/kernel_test_arm.nro ${GUEST_OUT}/kernel_test_thumb.nro)
+  # the 64-bit guest program on the recompiler (same expectations as on the interpreter)
+  add_test(NAME guest_kernel_jit COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
+           $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro 41 --jit
+           ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress
+           CancelSynchronization CreateThread SendSyncRequest ConnectToNamedPort MapMemory SetHeapSize)
+  add_test(NAME guest_jit_same_as_interpreter COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/compare_runs.py
+           $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro --jit)
   foreach(isa arm thumb)
     add_test(NAME guest_kernel_${isa} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
              $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test_${isa}.nro 41 --aarch32

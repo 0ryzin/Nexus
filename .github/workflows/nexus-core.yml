@@ -19,6 +19,7 @@ jobs:
         run: |
           cd engine/nexus/tests && python3 gen_encodings.py && python3 gen_a32_programs.py
           git diff --exit-code -- encodings.inc kinds.inc a32_programs.inc
+          cd ../tools && python3 gen_jit_bench.py && git diff --exit-code -- jit_bench_programs.inc
       - name: Build and test
         run: |
           cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release

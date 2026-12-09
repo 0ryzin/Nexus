@@ -13,6 +13,7 @@ namespace nexus::runtime {
 struct LaunchOptions {
     u64 random_seed = 0; // 0: seed from the host (as on hardware, random); tests pass a fixed seed
     u64 slice_instructions = 20000;
+    bool use_jit = false; // AArch64 code on the NEXUS recompiler instead of the interpreter
 };
 
 class Runtime {

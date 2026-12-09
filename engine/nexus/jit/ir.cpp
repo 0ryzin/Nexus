@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS recompiler IR: names, validation, printing, condition table.
+#include "jit/ir.h"
+
+#include <cstdio>
+
+namespace nexus::jit {
+
+namespace {
+bool CondFromNzcv(unsigned cond, unsigned nzcv) {
+    const bool n = nzcv & 8, z = nzcv & 4, c = nzcv & 2, v = nzcv & 1;
+    bool r;
+    switch (cond >> 1) {
+    case 0: r = z; break;
+    case 1: r = c; break;
+    case 2: r = n; break;
+    case 3: r = v; break;
+    case 4: r = c && !z; break;
+    case 5: r = n == v; break;
+    case 6: r = n == v && !z; break;
+    default: r = true; break;
+    }
+    return (cond & 1) && cond != 15 ? !r : r;
+}
+struct TableInit {
+    u16 t[16];
+    TableInit() {
+        for (unsigned c = 0; c < 16; ++c) {
+            t[c] = 0;
+            for (unsigned f = 0; f < 16; ++f) if (CondFromNzcv(c, f)) t[c] |= static_cast<u16>(1u << f);
+        }
+    }
+};
+const TableInit kInit;
+} // namespace
+
+const u16 kCondTable[16] = {kInit.t[0], kInit.t[1], kInit.t[2], kInit.t[3], kInit.t[4], kInit.t[5], kInit.t[6], kInit.t[7],
+                            kInit.t[8], kInit.t[9], kInit.t[10], kInit.t[11], kInit.t[12], kInit.t[13], kInit.t[14], kInit.t[15]};
+
+const char* OpcName(Opc o) {
+    static const char* const n[] = {"guest_inst", "const", "get_x", "set_x", "get_sp", "set_sp", "get_nzcv", "set_nzcv", "set_pc",
+                                    "add", "sub", "and", "or", "xor", "and_not", "not", "neg", "mul", "shl", "lshr", "ashr", "ror",
+                                    "umulhi", "smulhi", "udiv", "sdiv", "sext8", "sext16", "sext32", "zext8", "zext16", "zext32",
+                                    "add.f", "sub.f", "adc.f", "sbc.f", "logic.f", "nzcv", "cond", "select", "load", "store", "interp", "exit"};
+    return n[static_cast<unsigned>(o)];
+}
+
+bool HasValue(Opc o) {
+    switch (o) {
+    case Opc::GuestInst: case Opc::SetX: case Opc::SetSP: case Opc::SetNZCV: case Opc::SetPC:
+    case Opc::Store: case Opc::Interp: case Opc::Exit: return false;
+    default: return true;
+    }
+}
+
+bool HasSideEffects(Opc o) {
+    switch (o) {
+    case Opc::GuestInst: case Opc::SetX: case Opc::SetSP: case Opc::SetNZCV: case Opc::SetPC:
+    case Opc::Load: case Opc::Store: case Opc::Interp: case Opc::Exit: return true;
+    default: return false;
+    }
+}
+
+namespace {
+int NumOperands(Opc o) {
+    switch (o) {
+    case Opc::GuestInst: case Opc::Const: case Opc::GetX: case Opc::GetSP: case Opc::GetNZCV: case Opc::Interp: case Opc::Exit: return 0;
+    case Opc::SetX: case Opc::SetSP: case Opc::SetNZCV: case Opc::SetPC: case Opc::Not: case Opc::Neg:
+    case Opc::SExt8: case Opc::SExt16: case Opc::SExt32: case Opc::ZExt8: case Opc::ZExt16: case Opc::ZExt32:
+    case Opc::LogicF: case Opc::Nzcv: case Opc::CondHolds: case Opc::Load: return 1;
+    case Opc::AdcF: case Opc::SbcF: case Opc::Select: return 3;
+    default: return 2;
+    }
+}
+} // namespace
+
+std::string Validate(const Block& b) {
+    char t[160];
+    if (b.code.empty() || b.code.back().op != Opc::Exit) return "block does not end with exit";
+    if (b.guest_insts == 0) return "block covers no guest instruction"; // it could never make progress
+    bool seen_inst = false;
+    for (u32 i = 0; i < b.code.size(); ++i) {
+        const Inst& x = b.code[i];
+        if (x.op == Opc::GuestInst) seen_inst = true;
+        if ((x.op == Opc::Load || x.op == Opc::Store || x.op == Opc::Interp) && !seen_inst) {
+            std::snprintf(t, sizeof t, "%u: %s before any guest_inst", i, OpcName(x.op));
+            return t;
+        }
+        const u32 ops[3] = {x.a, x.b, x.c};
+        for (int k = 0; k < NumOperands(x.op); ++k) {
+            if (ops[k] >= i) { std::snprintf(t, sizeof t, "%u: %s uses %u, not defined before it", i, OpcName(x.op), ops[k]); return t; }
+            if (!HasValue(b.code[ops[k]].op)) { std::snprintf(t, sizeof t, "%u: %s uses %u (%s), which has no value", i, OpcName(x.op), ops[k], OpcName(b.code[ops[k]].op)); return t; }
+        }
+        if (x.op == Opc::Nzcv) {
+            const Opc p = b.code[x.a].op;
+            if (p != Opc::AddF && p != Opc::SubF && p != Opc::AdcF && p != Opc::SbcF && p != Opc::LogicF) {
+                std::snprintf(t, sizeof t, "%u: nzcv of %s", i, OpcName(p));
+                return t;
+            }
+        }
+        if ((x.op == Opc::SetX || x.op == Opc::GetX) && x.aux > 30) { std::snprintf(t, sizeof t, "%u: register %u", i, x.aux); return t; }
+        if ((x.op == Opc::Load || x.op == Opc::Store) && x.aux > 3) { std::snprintf(t, sizeof t, "%u: access size", i); return t; }
+        if (HasValue(x.op) && x.ty == Ty::Void) { std::snprintf(t, sizeof t, "%u: %s has no type", i, OpcName(x.op)); return t; }
+        if (x.op == Opc::Exit && i + 1 != b.code.size()) { std::snprintf(t, sizeof t, "%u: exit before the end", i); return t; }
+        if ((x.op == Opc::UMulHi || x.op == Opc::SMulHi) && x.ty != Ty::I64) { std::snprintf(t, sizeof t, "%u: mulhi must be I64", i); return t; }
+    }
+    return "";
+}
+
+std::string Print(const Block& b) {
+    static const char* const ty[] = {"", "i1", "i8", "i16", "i32", "i64"};
+    std::string s;
+    char t[160];
+    std::snprintf(t, sizeof t, "block 0x%llx (%u guest instructions, %u interpreted)\n", (unsigned long long)b.pc, b.guest_insts, b.interp_fallbacks);
+    s += t;
+    for (u32 i = 0; i < b.code.size(); ++i) {
+        const Inst& x = b.code[i];
+        if (x.op == Opc::GuestInst) { std::snprintf(t, sizeof t, "  ; [%u] pc 0x%llx\n", x.aux, (unsigned long long)x.imm); s += t; continue; }
+        int n = HasValue(x.op) ? std::snprintf(t, sizeof t, "  v%u:%s = %s", i, ty[static_cast<int>(x.ty)], OpcName(x.op))
+                               : std::snprintf(t, sizeof t, "  %s", OpcName(x.op));
+        const u32 ops[3] = {x.a, x.b, x.c};
+        for (int k = 0; k < NumOperands(x.op); ++k) n += std::snprintf(t + n, sizeof t - n, " v%u", ops[k]);
+        if (x.op == Opc::Const) n += std::snprintf(t + n, sizeof t - n, " 0x%llx", (unsigned long long)x.imm);
+        if (x.op == Opc::GetX || x.op == Opc::SetX) n += std::snprintf(t + n, sizeof t - n, " x%u", x.aux);
+        if (x.op == Opc::CondHolds) n += std::snprintf(t + n, sizeof t - n, " cond=%u", x.aux);
+        if (x.op == Opc::Load || x.op == Opc::Store) n += std::snprintf(t + n, sizeof t - n, " size=%u", 1u << x.aux);
+        s += t;
+        s += "\n";
+    }
+    return s;
+}
+
+} // namespace nexus::jit

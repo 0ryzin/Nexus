@@ -12,7 +12,7 @@ that runs games. It is not modified by this programme until a replacement assess
 ## Current position
 
 - **Branch** `android-dev`. Programme started at `672787f` (2026-12-09).
-- **Current step:** 3, dynamic recompiler (step 2, AArch32, done: interpreter, 32-bit processes, guest-execution-tested).
+- **Current step:** 3, dynamic recompiler: milestone 1 done (AArch64 integer/branch/load-store JIT, x86-64, W^X cache, SMC, kernel integration, differential + mutation tested, benchmarked). Next: register allocation and memory fast path, native FP/SIMD, then the AArch32 front end.
 - **Next files and tasks:** see "Step 2".
 
 ## Order of work
@@ -153,7 +153,33 @@ Plan (pipeline: guest -> decoder -> NEXUS IR -> passes -> x86-64 -> code cache):
 6. Then A64 FP/SIMD in the JIT (helpers first, native later), then the AArch32 front end on
    the same IR.
 
+## Step 3 progress
+
+- [x] Milestone 1 (see docs/stage2/JIT.md):
+  - `jit/`: x86-64 encoder (42,706 forms byte-identical to LLVM), W^X `ExecArena`, IR with
+    validator and three passes, AArch64 front end (integer, branches, loads/stores; the rest via
+    in-block interpreter fallback), x86-64 back end (Windows x64 + System V), block cache with
+    page-indexed invalidation, self-modifying-code handling (watched writes + IC IVAU + address
+    space observer for kernel writes, unmap, protect).
+  - Kernel `use_jit` (one Jit per process), `nexus_run --jit`.
+  - Tests: `jit_vs_interpreter` (random differential, 3 modes), `jit` (edge operands, SMC,
+    budgets), `x64_encoder_vs_llvm`, `guest_kernel_jit`, `guest_jit_same_as_interpreter` (the
+    whole guest run is identical to the interpreter's). Mutation-checked 10/10.
+  - Benchmarks: docs/PERFORMANCE.md (7.9x ALU, 3.2x memory, 3.4x branchy, 1.4x FP-mixed on the
+    dev container).
+- [ ] Register allocation (linear scan over the block), inline memory fast path (host spans with
+  a guard), block linking.
+- [ ] Native FP/SIMD (scalar FP first, then common NEON), FP16 conversions via helpers.
+- [ ] Persistent translation cache (versioned, checksummed), multi-core execution (one Jit per core
+  with shared invalidation) once the kernel runs cores on host threads.
+- [ ] AArch32 front end on the same IR (ARM, Thumb, IT, interworking).
+
 ## Decisions taken (and why)
+
+- Recompiler: one Jit per process under the single-host-thread kernel (one code cache sees every
+  write); exact instruction counting (blocks are skipped when the slice budget is smaller than
+  the block) so runs stay identical to the interpreter's; translations always follow the current
+  code (stricter than the A57's incoherent I-cache, never less correct).
 
 - Test homebrew uses NEXUS's own freestanding runtime (clang + lld, no libnx): devkitPro is not
   available offline in the development sandbox, and this keeps the test fully reviewable.

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // nexus_run: runs a guest program (NRO) on NEXUS's own CPU interpreter, kernel and services, with
 // no upstream-derived code involved. Prints the guest's debug output (svcOutputDebugString) and
-// why the run ended. Usage: nexus_run <file.nro> [--trace] [--stats] [--seed N] [--max-instructions N] [--aarch32]
+// why the run ended. Usage: nexus_run <file.nro> [--trace] [--stats] [--seed N] [--max-instructions N] [--aarch32] [--jit]
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,7 +14,7 @@
 int main(int argc, char** argv) {
     bool aarch32 = false;
     if (argc < 2) {
-        std::fprintf(stderr, "usage: nexus_run <file.nro> [--trace] [--stats] [--seed N] [--max-instructions N] [--aarch32]\n");
+        std::fprintf(stderr, "usage: nexus_run <file.nro> [--trace] [--stats] [--seed N] [--max-instructions N] [--aarch32] [--jit]\n");
         return 2;
     }
     bool trace = false, stats = false;
@@ -26,6 +26,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--seed") && i + 1 < argc) opt.random_seed = std::strtoull(argv[++i], nullptr, 0);
         else if (!std::strcmp(argv[i], "--max-instructions") && i + 1 < argc) max = std::strtoull(argv[++i], nullptr, 0);
         else if (!std::strcmp(argv[i], "--aarch32")) aarch32 = true;
+        else if (!std::strcmp(argv[i], "--jit")) opt.use_jit = true;
     }
     std::ifstream f(argv[1], std::ios::binary);
     if (!f) { std::fprintf(stderr, "cannot open %s\n", argv[1]); return 2; }

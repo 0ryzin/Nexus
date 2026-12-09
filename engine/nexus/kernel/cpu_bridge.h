@@ -20,6 +20,7 @@
 #pragma once
 #include "cpu/a32_interp.h"
 #include "cpu/a64_interp.h"
+#include "jit/jit.h"
 
 namespace nexus::kernel {
 
@@ -48,5 +49,6 @@ GuestExit Classify(const cpu::HaltInfo& h);
 // load-exclusive from another thread. Guest code retries a failed store-exclusive, so this is safe.
 GuestExit RunSlice(cpu::Interpreter& core, cpu::State& context, u64 budget);
 GuestExit RunSlice(cpu::A32Interpreter& core, cpu::State& context, u64 budget); // AArch32 threads
+GuestExit RunSlice(jit::Jit& core, cpu::State& context, u64 budget);             // AArch64 threads on the recompiler
 
 } // namespace nexus::kernel

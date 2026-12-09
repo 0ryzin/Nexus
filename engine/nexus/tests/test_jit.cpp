@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Directed tests of the NEXUS recompiler against the reference interpreter (tools/jit_check.cpp is
+// the random counterpart):
+//  * edge operands: every natively translated instruction class with operand pairs drawn only from
+//    edge values (0, 1, -1, INT_MIN, INT_MAX, 32-bit boundaries...), all compared with the interpreter;
+//  * self-modifying code: a store into a later instruction of the running block, into another
+//    block, through an interpreter-fallback store, and through IC IVAU;
+//  * budget boundaries: Run(n) stops after exactly n instructions, inside blocks and at their ends.
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "cpu/a64_decode.h"
+#include "jit/jit.h"
+
+using namespace nexus;
+using namespace nexus::cpu;
+
+namespace {
+int failures = 0, checks = 0;
+#define CHECK(c, ...) do { ++checks; if (!(c)) { ++failures; std::printf("FAIL " __VA_ARGS__); std::printf("\n"); } } while (0)
+
+constexpr u64 kBase = 0x10000, kSize = 0x10000;
+
+struct Pair {
+    FlatMemory mi{kBase, kSize}, mj{kBase, kSize};
+    Interpreter ref{mi};
+    jit::Jit j;
+    explicit Pair(const jit::JitOptions& o = {}) : j(mj, o) {}
+    void Load(const std::vector<u32>& code, u64 at = kBase) {
+        mi.Write(at, code.data(), code.size() * 4);
+        mj.Write(at, code.data(), code.size() * 4);
+    }
+    void Set(const State& s) { ref.state() = s; j.state() = s; }
+    // runs both for `budget` instructions; returns "" or the first difference
+    std::string Run(u64 budget) {
+        const HaltInfo a = ref.Run(budget), b = j.Run(budget);
+        if (a.reason != b.reason) return "halt " + std::to_string(int(a.reason)) + " vs " + std::to_string(int(b.reason));
+        if (a.reason == Halt::MemoryFault && (a.addr != b.addr || a.access != b.access)) return "fault";
+        if (ref.instructions() != j.instructions()) return "count " + std::to_string(ref.instructions()) + " vs " + std::to_string(j.instructions());
+        const State &x = ref.state(), &y = j.state();
+        for (int i = 0; i < 31; ++i) if (x.x[i] != y.x[i]) { char t[96]; std::snprintf(t, sizeof t, "x%d %llx vs %llx", i, (unsigned long long)x.x[i], (unsigned long long)y.x[i]); return t; }
+        if (x.sp != y.sp || x.pc != y.pc) return "sp/pc";
+        if (x.n != y.n || x.z != y.z || x.c != y.c || x.v != y.v) return "nzcv";
+        std::vector<u8> m1(kSize), m2(kSize);
+        mi.Read(kBase, m1.data(), kSize, Access::Read);
+        mj.Read(kBase, m2.data(), kSize, Access::Read);
+        if (m1 != m2) return "memory";
+        return "";
+    }
+};
+
+const u64 kEdge[] = {0, 1, 2, ~0ull, ~0ull - 1, 0x8000000000000000ull, 0x7FFFFFFFFFFFFFFFull, 0x80000000ull, 0x7FFFFFFFull,
+                     0xFFFFFFFFull, 0x100000000ull, 0xFFFFFFFF80000000ull, 0x8000000080000000ull, 63, 64, 31, 32, 0x55AA55AA55AA55AAull};
+
+// one-instruction programs over all pairs of edge values in x1, x2 (x3 also set), every flag state
+void EdgeTests() {
+    // representative encodings of each natively translated class (32- and 64-bit forms; every word
+    // checked against llvm-mc -triple=aarch64); the
+    // operand registers are x1/w1, x2/w2 (and x3 for the accumulators), the result goes to x0
+    struct T { u32 word; const char* name; };
+    const T tests[] = {
+        {0x9AC20C20, "sdiv x0, x1, x2"}, {0x1AC20C20, "sdiv w0, w1, w2"}, {0x9AC20820, "udiv x0, x1, x2"}, {0x1AC20820, "udiv w0, w1, w2"},
+        {0x9AC22020, "lslv x0, x1, x2"}, {0x1AC22420, "lsrv w0, w1, w2"}, {0x9AC22820, "asrv x0, x1, x2"}, {0x1AC22C20, "rorv w0, w1, w2"},
+        {0xAB020020, "adds x0, x1, x2"}, {0x2B020020, "adds w0, w1, w2"}, {0xEB020020, "subs x0, x1, x2"}, {0x6B020020, "subs w0, w1, w2"},
+        {0xBA020020, "adcs x0, x1, x2"}, {0x3A020020, "adcs w0, w1, w2"}, {0xFA020020, "sbcs x0, x1, x2"}, {0x7A020020, "sbcs w0, w1, w2"},
+        {0xEA020020, "ands x0, x1, x2"}, {0x6A420820, "ands w0, w1, w2, lsr #2"}, {0xAB423C20, "adds x0, x1, x2, lsr #15"},
+        {0x2B821020, "adds w0, w1, w2, asr #4"}, {0x8B22C020, "add x0, x1, w2, sxtw"}, {0xCB222820, "sub x0, x1, w2, uxth #2"},
+        {0x9B020C20, "madd x0, x1, x2, x3"}, {0x1B028C20, "msub w0, w1, w2, w3"}, {0x9B220C20, "smaddl x0, w1, w2, x3"},
+        {0x9BA28C20, "umsubl x0, w1, w2, x3"}, {0x9B427C20, "smulh x0, x1, x2"}, {0x9BC27C20, "umulh x0, x1, x2"},
+        {0x9A821020, "csel x0, x1, x2, ne"}, {0x1A82B420, "csinc w0, w1, w2, lt"}, {0xDA82D020, "csinv x0, x1, x2, le"}, {0x5A828420, "csneg w0, w1, w2, hi"},
+        {0xFA421024, "ccmp x1, x2, #4, ne"}, {0x3A42D025, "ccmn w1, w2, #5, le"}, {0xFA4AB82A, "ccmp x1, #10, #10, lt"},
+        {0x93407C20, "sxtw x0, w1"}, {0x13001C20, "sxtb w0, w1"}, {0xD3443C20, "ubfx x0, x1, #4, #12"}, {0x937F7820, "sbfiz x0, x1, #1, #31"},
+        {0x33181C20, "bfi w0, w1, #8, #8"}, {0x93C21020, "extr x0, x1, x2, #4"}, {0x13827C20, "extr w0, w1, w2, #31"},
+        {0xF2400420, "ands x0, x1, #3"}, {0x121F7820, "and w0, w1, #0xfffffffe"}, {0xB100A420, "adds x0, x1, #41"}, {0x7100A43F, "cmp w1, #41"},
+        {0xAA2203E0, "mvn x0, x2"}, {0xCB0203E0, "neg x0, x2"}, {0x4A220820, "eon w0, w1, w2, lsl #2"},
+    };
+    for (const T& t : tests) {
+        int bad = 0;
+        for (u64 a : kEdge)
+            for (u64 b : kEdge)
+                for (unsigned f = 0; f < 16; f += 5) {
+                    Pair p;
+                    p.Load({t.word, 0xD4200000u});
+                    State s;
+                    s.x[0] = 0x1234; s.x[1] = a; s.x[2] = b; s.x[3] = a ^ b;
+                    s.n = f & 8; s.z = f & 4; s.c = f & 2; s.v = f & 1;
+                    s.pc = kBase;
+                    p.Set(s);
+                    const std::string d = p.Run(4);
+                    if (!d.empty() && bad++ == 0) std::printf("FAIL %s with x1=%llx x2=%llx nzcv=%x: %s\n", t.name, (unsigned long long)a, (unsigned long long)b, f, d.c_str());
+                }
+        ++checks;
+        if (bad) ++failures;
+        if (Decode(t.word).op == Op::Undefined) { ++failures; std::printf("FAIL test encoding %08x (%s) does not decode\n", t.word, t.name); }
+    }
+}
+
+void SmcTests() {
+    // 1. same block: the store rewrites the instruction after it (add x0,x0,#1 -> add x0,x0,#2)
+    //   x2 = address of slot 2; w1 = new instruction
+    {
+        Pair p;
+        p.Load({0xB9000041 /* str w1, [x2] */, 0xD503201F /* nop */, 0x91000400 /* add x0, x0, #1 */, 0xD4200000});
+        State s; s.pc = kBase; s.x[1] = 0x91000800 /* add x0, x0, #2 */; s.x[2] = kBase + 8;
+        p.Set(s);
+        CHECK(p.Run(10).empty() && p.j.state().x[0] == 2, "SMC: store into the running block (x0 = %llu)", (unsigned long long)p.j.state().x[0]);
+        CHECK(p.j.stats().code_writes >= 1, "SMC: the write was recognised as a code write");
+    }
+    // 2. another block, already translated and run once: a loop body is patched between iterations
+    {
+        Pair p;
+        // 0: bl 4 (body at +16) ; 4: str w1, [x2] ; 8: bl body ; c: brk ; 10: add x0, x0, #1 ; 14: ret
+        p.Load({0x94000004, 0xB9000041, 0x94000002, 0xD4200000, 0x91000400, 0xD65F03C0});
+        State s; s.pc = kBase; s.x[1] = 0x91002800 /* add x0, x0, #10 */; s.x[2] = kBase + 16;
+        p.Set(s);
+        CHECK(p.Run(20).empty() && p.j.state().x[0] == 11, "SMC: patched function re-translated (x0 = %llu)", (unsigned long long)p.j.state().x[0]);
+    }
+    // 3. through an interpreter fallback: a SIMD store (STR s1, not natively translated) patches code
+    {
+        Pair p;
+        // str s1, [x2] ; nop ; add x0, x0, #1 ; brk     (s1 holds the new instruction add x0, x0, #3)
+        p.Load({0xBD000041, 0xD503201F, 0x91000400, 0xD4200000});
+        State s; s.pc = kBase; s.x[2] = kBase + 8; s.vreg[1][0] = 0x91000C00;
+        p.Set(s);
+        CHECK(p.Run(10).empty() && p.j.state().x[0] == 3, "SMC: patched through an interpreted store (x0 = %llu)", (unsigned long long)p.j.state().x[0]);
+    }
+    // 4. IC IVAU: the Jit drops the line's translations (code changed behind its back first)
+    {
+        Pair p;
+        p.Load({0x91000400 /* add x0, x0, #1 */, 0xD65F03C0 /* ret */});
+        State s; s.pc = kBase; s.x[30] = kBase + 0x100; s.x[2] = kBase;
+        p.mi.WriteValue<u32>(kBase + 0x100, 0xD4200000); p.mj.WriteValue<u32>(kBase + 0x100, 0xD4200000);
+        p.Set(s);
+        p.Run(10); // translates and runs add/ret once
+        // host-side code change (as a kernel or loader would make), then the guest's IC IVAU
+        p.mi.WriteValue<u32>(kBase, 0x91001400); p.mj.WriteValue<u32>(kBase, 0x91001400); // add x0, x0, #5
+        p.mi.WriteValue<u32>(kBase + 0x100, 0xD50B7522); p.mj.WriteValue<u32>(kBase + 0x100, 0xD50B7522); // ic ivau, x2
+        p.mi.WriteValue<u32>(kBase + 0x104, 0xD5033FDF); p.mj.WriteValue<u32>(kBase + 0x104, 0xD5033FDF); // isb
+        p.mi.WriteValue<u32>(kBase + 0x108, 0xD63F0040); p.mj.WriteValue<u32>(kBase + 0x108, 0xD63F0040); // blr x2
+        p.mi.WriteValue<u32>(kBase + 0x10C, 0xD4200000); p.mj.WriteValue<u32>(kBase + 0x10C, 0xD4200000);
+        State t2 = p.ref.state(); t2.pc = kBase + 0x100; p.ref.state() = t2; p.j.state() = t2;
+        CHECK(p.Run(10).empty() && p.j.state().x[0] == 6, "SMC: IC IVAU makes the new code run (x0 = %llu)", (unsigned long long)p.j.state().x[0]);
+    }
+}
+
+void BudgetTests() {
+    std::mt19937_64 r(5);
+    // a straight-line block of 20 adds, then a loop: every budget from 1 to 60 stops at the same place
+    std::vector<u32> code;
+    for (int k = 0; k < 20; ++k) code.push_back(0x91000400 + static_cast<u32>(k % 3)); // add x0, x0, #1 (varied rd field bits)
+    code.push_back(0xF1000421); // subs x1, x1, #1
+    code.push_back(0x54FFFFE1); // b.ne -1
+    code.push_back(0xD4200000);
+    for (u64 budget = 1; budget <= 60; ++budget) {
+        Pair p;
+        p.Load(code);
+        State s; s.pc = kBase; s.x[1] = 10;
+        p.Set(s);
+        const std::string d = p.Run(budget);
+        CHECK(d.empty(), "budget %llu: %s", (unsigned long long)budget, d.c_str());
+    }
+    (void)r;
+}
+} // namespace
+
+int main() {
+    if (!jit::Jit::HostSupported()) { std::printf("SKIP: no recompiler back end for this host\n"); return 77; }
+    EdgeTests();
+    SmcTests();
+    BudgetTests();
+    std::printf("jit directed tests: %d checks, %d failed\n", checks, failures);
+    return failures ? 1 : 0;
+}

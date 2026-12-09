@@ -10,6 +10,7 @@
 // priority thread always runs first. The same inputs always give the same execution.
 #pragma once
 #include "cpu/a32_interp.h"
+#include "jit/jit.h"
 #include <array>
 #include <functional>
 #include <map>
@@ -33,6 +34,7 @@ constexpr u32 kMutexHasWaiters = 0x40000000; // waiter flag in a user-space mute
 struct KernelOptions {
     u64 slice_instructions = 20000;
     u64 random_seed = 0x4E455855535345ull; // svcGetInfo RandomEntropy and csrng draw from this (deterministic runs)
+    bool use_jit = false; // AArch64 threads run on the NEXUS recompiler (one per process) instead of the interpreter
 };
 
 struct RunResult {
@@ -105,6 +107,9 @@ private:
     std::map<std::string, ServiceFactory> named_ports_, services_;
     std::map<const Process*, std::array<std::unique_ptr<cpu::Interpreter>, kCoreCount>> cores_;
     std::map<const Process*, std::array<std::unique_ptr<cpu::A32Interpreter>, kCoreCount>> cores32_;
+    struct JitSlot; // a process's recompiler and its memory observer (kernel.cpp)
+    std::map<const Process*, std::unique_ptr<JitSlot>> jits_;
+    jit::Jit& JitFor(Process& p);
     u64 cycles_ = 0;          // virtual CPU cycles (1020 MHz)
     u64 slice_start_ = 0;     // interpreter instruction count at the start of the current slice
     std::function<u64()> running_; // instruction count of the interpreter running a slice

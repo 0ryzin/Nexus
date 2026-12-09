@@ -153,6 +153,8 @@ Result AddressSpace::Unmap(u64 addr, u64 size) {
         if (!p || !p->block) return Result::NotMapped;
     }
     for (u64 i = 0; i < count; ++i) ClearPage(first + i);
+    lk.unlock();
+    NotifyWrite(addr, size); // the range's contents changed (for observers such as a code cache)
     return Result::Ok;
 }
 
@@ -166,6 +168,8 @@ Result AddressSpace::Protect(u64 addr, u64 size, u8 perm) {
         if (!p || !p->block) return Result::NotMapped;
     }
     for (u64 i = 0; i < count; ++i) Lookup(first + i)->perm = perm & 7;
+    lk.unlock();
+    NotifyWrite(addr, size); // permissions changed: translated code from this range must be re-checked
     return Result::Ok;
 }
 

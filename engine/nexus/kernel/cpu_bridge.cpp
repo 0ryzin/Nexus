@@ -50,4 +50,12 @@ GuestExit RunSlice(cpu::A32Interpreter& core, cpu::State& context, u64 budget) {
     return Classify(h);
 }
 
+GuestExit RunSlice(jit::Jit& core, cpu::State& context, u64 budget) {
+    core.state() = context;
+    core.state().excl_valid = false;
+    const cpu::HaltInfo h = core.Run(budget);
+    context = core.state();
+    return Classify(h);
+}
+
 } // namespace nexus::kernel

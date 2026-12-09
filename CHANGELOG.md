@@ -8,6 +8,11 @@ NEXUS is in preview. **0.9.12** is the latest private test build; **0.9.13** is 
 
 Nothing here is linked into the NEXUS Engine or runs a game.
 
+- **NEXUS's own recompiler (first version).** 64-bit ARM code can now be translated to x86-64
+  machine code instead of being interpreted: 3-8x faster on integer, memory and branch-heavy code
+  in the first measurements, with results identical to the interpreter (checked on random
+  programs, edge cases, self-modifying code and NEXUS's test program). Floating point still runs
+  through the interpreter, and nothing in the NEXUS app uses this yet.
 - **First 32-bit program runs on NEXUS's own engine.** The kernel now runs 32-bit processes and
   their system calls; NEXUS's 32-bit test program (as ARM and as Thumb code) passes all its checks
   on the independent CPU and kernel. Commercial games still use the existing engine.

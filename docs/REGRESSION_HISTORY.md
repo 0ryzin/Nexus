@@ -5,6 +5,15 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+- **Recompiler (found before commit by `jit_check`), three bugs:**
+  - **Dead-store pass:** it removed a `SetX` that a later `GetX` of the same register still read
+    from the State.
+  - **Unaligned PC near a page end:** a `RET` to an unaligned PC near the end of a page produced
+    an empty block, so `Run` spun forever. The validator now rejects empty blocks; such PCs are
+    a one-instruction interpreter block.
+  - **Stale translation:** a store into the running block's own later instructions ran the old
+    translation. Writes are now watched and the block leaves at the next boundary.
+  - **Regression tests:** `test_jit` (SMC cases, budgets, edge operands) and `jit_check`.
 - **AArch32 NEON: 64-bit VQSHL/VQRSHL (register) by 64 or more gave wrong saturation** (found
   before commit by `neon_vs_a64`). The shift was clamped to 65 and applied to a 128-bit
   intermediate, which overflows for 64-bit elements. Shifts of at least the element width now

@@ -291,3 +291,33 @@ Report a change only with numbers from this method:
 - Candidates once measured: texture-cache ceiling and render-target collection (shared memory),
   resolution 0.75× with FSR, Mailbox or a 40 fps limit on 40 Hz displays, shader cache on
   internal storage.
+
+
+# NEXUS recompiler (engine/nexus/jit), first version
+
+**Setup.**
+- Tool: `tools/jit_bench` (workloads in `tools/gen_jit_bench.py`, assembled by llvm-mc).
+- Each workload runs to its end on the interpreter and on the JIT from the same state. The final
+  states must match, or the timing is discarded.
+- Each figure is the best of 3 runs, 2,000,000 loop iterations.
+- Host: the 2-vCPU x86-64 Linux development container (AVX2). These are not Switch, Windows or
+  Steam Deck numbers.
+- Release build, clang.
+
+| workload | interpreter (guest MIPS) | JIT (guest MIPS) | speed-up | guest instructions | blocks | translation time | interpreted fallbacks |
+|---|---|---|---|---|---|---|---|
+| integer ALU loop | 81.8 | 643.2 | 7.9x | 20,000,000 | 2 | 0.13 ms | 0% |
+| memory loop (LDP/STR/LDR/STRB, post-index) | 64.7 | 206.9 | 3.2x | 18,015,626 | 5 | 0.13 ms | 0% |
+| branchy (B.cond, TBZ, CBZ, BL/RET) | 87.6 | 298.4 | 3.4x | 22,000,000 | 9 | 0.11 ms | 0% |
+| FP mixed (FADD/FMUL/FCVTZS + integer) | 50.0 | 68.8 | 1.4x | 14,000,000 | 2 | 0.08 ms | 42.9% |
+
+**Code size and cache.**
+- Code size: about 100–130 host bytes per guest instruction. Every IR value goes through a stack
+  slot in this version.
+- Translation rate: 15,000–80,000 blocks/s.
+- Cache hit rate: above 99.99% in these loops.
+
+**Why the gains are uneven.**
+- **Memory-heavy code:** every access is a helper call.
+- **FP code:** FP instructions are interpreted.
+- Register allocation, inline memory fast paths and native FP are the next steps.

@@ -75,8 +75,9 @@ struct RegionInfo {
 class WriteObserver {
 public:
     virtual ~WriteObserver() = default;
-    // Called after bytes [addr, addr+n) were successfully written through Write(). (Direct writes
-    // through a host span are the caller's responsibility to report with NotifyWrite().)
+    // Called after bytes [addr, addr+n) were successfully written through Write(), and after
+    // Unmap/Protect of a range (its contents or permissions changed). Direct writes through a host span
+    // are the caller's responsibility to report with NotifyWrite().
     virtual void OnGuestWrite(u64 addr, size_t n) = 0;
 };
 

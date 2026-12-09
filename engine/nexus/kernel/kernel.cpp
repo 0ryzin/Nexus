@@ -264,6 +264,28 @@ cpu::Interpreter& Kernel::InterpreterFor(Process& p, u32 core) {
     return *slots[core];
 }
 
+// One recompiler per process: all of its threads run on it (the scheduler is single host thread), so
+// every guest write is seen by the one code cache. Kernel-side writes, unmaps and permission changes
+// reach it through the address space's write observer.
+struct Kernel::JitSlot final : mem::WriteObserver {
+    std::shared_ptr<mem::AddressSpace> memory;
+    std::unique_ptr<jit::Jit> jit;
+    void OnGuestWrite(u64 addr, size_t n) override { jit->InvalidateRange(addr, n); }
+    ~JitSlot() override { memory->RemoveWriteObserver(this); }
+};
+
+jit::Jit& Kernel::JitFor(Process& p) {
+    auto& slot = jits_[&p];
+    if (!slot) {
+        slot = std::make_unique<JitSlot>();
+        slot->memory = p.memory;
+        slot->jit = std::make_unique<jit::Jit>(*p.memory);
+        slot->jit->read_counter = [this] { return Ticks(); };
+        p.memory->AddWriteObserver(slot.get());
+    }
+    return *slot->jit;
+}
+
 cpu::A32Interpreter& Kernel::Interpreter32For(Process& p, u32 core) {
     auto& slots = cores32_[&p];
     if (!slots[core]) {
@@ -339,6 +361,12 @@ RunResult Kernel::Run(u64 max_instructions) {
             running_core_ = core;
             if (t->context.aarch32) {
                 cpu::A32Interpreter& cpu = Interpreter32For(*p, core);
+                running_ = [&cpu] { return cpu.instructions(); };
+                slice_start_ = cpu.instructions();
+                e = RunSlice(cpu, t->context, budget);
+                n = cpu.instructions() - slice_start_;
+            } else if (opt_.use_jit) {
+                jit::Jit& cpu = JitFor(*p);
                 running_ = [&cpu] { return cpu.instructions(); };
                 slice_start_ = cpu.instructions();
                 e = RunSlice(cpu, t->context, budget);
