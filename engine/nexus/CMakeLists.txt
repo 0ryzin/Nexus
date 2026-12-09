@@ -60,6 +60,13 @@ target_link_libraries(test_simd PRIVATE nexus_cpu)
 
 add_test(NAME recip COMMAND test_recip)
 
+# Hardware differential check: same instruction word on the host Arm CPU and on the interpreter.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+  add_executable(hw_check_a64 tools/hw_check_a64.cpp)
+  target_link_libraries(hw_check_a64 PRIVATE nexus_cpu)
+  add_test(NAME hw_vs_nexus COMMAND hw_check_a64 200000 1)
+endif()
+
 find_program(LLVM_MC llvm-mc)
 find_package(Python3 COMPONENTS Interpreter)
 if(LLVM_MC AND Python3_FOUND)

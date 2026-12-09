@@ -60,3 +60,23 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           ctest --test-dir build --output-on-failure
           if ($LASTEXITCODE) { exit 1 }
+
+  # Real Arm hardware as an independent oracle (tools/hw_check_a64.cpp), plus the whole suite on an
+  # AArch64 host.
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm ninja-build cmake python3
+          echo "$(ls -d /usr/lib/llvm-*/bin | sort -V | tail -1)" >> "$GITHUB_PATH"
+      - name: Host CPU
+        run: lscpu | head -20
+      - name: Build and test (includes hardware vs NEXUS)
+        run: |
+          cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+          ./build/hw_check_a64 200000 2

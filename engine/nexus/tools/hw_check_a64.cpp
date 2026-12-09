@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Hardware differential check (built and run only on an AArch64 host, e.g. the arm64 CI runner).
+//
+// Executes the SAME instruction word on the host's Arm CPU and on the NEXUS interpreter with the
+// same inputs and the same FPCR, and compares the whole destination register (including the zeroed
+// upper half for scalar forms) and the FPSR cumulative flags. The hardware shares nothing with
+// NEXUS's code, so this is an independent oracle for every instruction listed below. It is the
+// check that closes the gap for FRECPE/FRSQRTE/URECPE/URSQRTE (whose tables NEXUS implements from
+// pseudocode) and FRSQRTS (whose Python oracle shares NEXUS's formulation).
+//
+// Why another Arm core is a valid reference for the Switch's Cortex-A57: the results of these
+// instructions are fully defined by the Arm architecture for FPCR.AH = 0 (the only setting the
+// A57 has). Later extensions that change them (FEAT_AFP, FEAT_RPRES) only apply with FPCR.AH = 1,
+// which this tool never sets. What this check cannot cover: implementation-defined values such as
+// CTR_EL0, which differ between cores.
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "cpu/a64_interp.h"
+
+using namespace nexus;
+
+#if !defined(__aarch64__)
+#error "hw_check_a64 runs instructions natively: build it on an AArch64 host"
+#endif
+
+namespace {
+
+struct Out {
+    u64 lo = 0, hi = 0;
+    u32 fpsr = 0;
+};
+using NativeFn = Out (*)(u64, u64, u64, u32);
+
+// Runs `.inst WORD` with V1, V2, V3 = inputs (upper halves zero), V0 = all ones beforehand.
+#define NATIVE(WORD)                                                                                  \
+    [](u64 a, u64 b, u64 c, u32 fpcr) -> Out {                                                       \
+        Out o;                                                                                        \
+        u64 s = 0;                                                                                    \
+        asm volatile("msr fpcr, %[fc]\n\tmsr fpsr, xzr\n\t"                                           \
+                     "fmov d1, %[a]\n\tfmov d2, %[b]\n\tfmov d3, %[c]\n\t"                            \
+                     "movi v0.2d, #0xffffffffffffffff\n\t"                                            \
+                     ".inst " #WORD "\n\t"                                                            \
+                     "mrs %[s], fpsr\n\tmsr fpcr, xzr\n\t"                                            \
+                     "fmov %[lo], d0\n\tmov %[hi], v0.d[1]\n\t"                                       \
+                     : [lo] "=&r"(o.lo), [hi] "=&r"(o.hi), [s] "=&r"(s)                               \
+                     : [a] "r"(a), [b] "r"(b), [c] "r"(c), [fc] "r"(u64{fpcr})                        \
+                     : "v0", "v1", "v2", "v3", "memory");                                             \
+        o.fpsr = static_cast<u32>(s);                                                                 \
+        return o;                                                                                     \
+    }
+
+enum class In : u8 { H, S, D, S2, U2 }; // input element format (S2: two single lanes, U2: two u32)
+
+struct Case {
+    const char* name;
+    u32 word;
+    In in;
+    int nsrc;
+    bool estimate; // gets the structured exponent x mantissa-top-bits sweep
+    NativeFn native;
+};
+
+// Words from llvm-mc for the mnemonic in the name column; the same word is used on both sides.
+const Case kCases[] = {
+    {"frecpe s0, s1", 0x5ea1d820, In::S, 1, true, NATIVE(0x5ea1d820)},
+    {"frecpe d0, d1", 0x5ee1d820, In::D, 1, true, NATIVE(0x5ee1d820)},
+    {"frsqrte s0, s1", 0x7ea1d820, In::S, 1, true, NATIVE(0x7ea1d820)},
+    {"frsqrte d0, d1", 0x7ee1d820, In::D, 1, true, NATIVE(0x7ee1d820)},
+    {"frecpe v0.2s, v1.2s", 0x0ea1d820, In::S2, 1, false, NATIVE(0x0ea1d820)},
+    {"urecpe v0.2s, v1.2s", 0x0ea1c820, In::U2, 1, false, NATIVE(0x0ea1c820)},
+    {"ursqrte v0.2s, v1.2s", 0x2ea1c820, In::U2, 1, false, NATIVE(0x2ea1c820)},
+    {"frecps s0, s1, s2", 0x5e22fc20, In::S, 2, false, NATIVE(0x5e22fc20)},
+    {"frecps d0, d1, d2", 0x5e62fc20, In::D, 2, false, NATIVE(0x5e62fc20)},
+    {"frsqrts s0, s1, s2", 0x5ea2fc20, In::S, 2, false, NATIVE(0x5ea2fc20)},
+    {"frsqrts d0, d1, d2", 0x5ee2fc20, In::D, 2, false, NATIVE(0x5ee2fc20)},
+    {"frsqrts v0.2s, v1.2s, v2.2s", 0x0ea2fc20, In::S2, 2, false, NATIVE(0x0ea2fc20)},
+    {"fadd s0, s1, s2", 0x1e222820, In::S, 2, false, NATIVE(0x1e222820)},
+    {"fadd d0, d1, d2", 0x1e622820, In::D, 2, false, NATIVE(0x1e622820)},
+    {"fsub d0, d1, d2", 0x1e623820, In::D, 2, false, NATIVE(0x1e623820)},
+    {"fmul s0, s1, s2", 0x1e220820, In::S, 2, false, NATIVE(0x1e220820)},
+    {"fmul d0, d1, d2", 0x1e620820, In::D, 2, false, NATIVE(0x1e620820)},
+    {"fdiv s0, s1, s2", 0x1e221820, In::S, 2, false, NATIVE(0x1e221820)},
+    {"fdiv d0, d1, d2", 0x1e621820, In::D, 2, false, NATIVE(0x1e621820)},
+    {"fsqrt s0, s1", 0x1e21c020, In::S, 1, false, NATIVE(0x1e21c020)},
+    {"fsqrt d0, d1", 0x1e61c020, In::D, 1, false, NATIVE(0x1e61c020)},
+    {"fmadd s0, s1, s2, s3", 0x1f020c20, In::S, 3, false, NATIVE(0x1f020c20)},
+    {"fmadd d0, d1, d2, d3", 0x1f420c20, In::D, 3, false, NATIVE(0x1f420c20)},
+    {"fmulx d0, d1, d2", 0x5e62dc20, In::D, 2, false, NATIVE(0x5e62dc20)},
+    {"fmaxnm d0, d1, d2", 0x1e626820, In::D, 2, false, NATIVE(0x1e626820)},
+    {"fmin s0, s1, s2", 0x1e225820, In::S, 2, false, NATIVE(0x1e225820)},
+    {"frintx d0, d1", 0x1e674020, In::D, 1, false, NATIVE(0x1e674020)},
+    {"frinti s0, s1", 0x1e27c020, In::S, 1, false, NATIVE(0x1e27c020)},
+    {"fcvt s0, d1", 0x1e624020, In::D, 1, false, NATIVE(0x1e624020)},
+    {"fcvt d0, s1", 0x1e22c020, In::S, 1, false, NATIVE(0x1e22c020)},
+    {"fcvt h0, s1", 0x1e23c020, In::S, 1, false, NATIVE(0x1e23c020)},
+    {"fcvt s0, h1", 0x1ee24020, In::H, 1, false, NATIVE(0x1ee24020)},
+    {"fcvt h0, d1", 0x1e63c020, In::D, 1, false, NATIVE(0x1e63c020)},
+    {"fcvtxn s0, d1", 0x7e616820, In::D, 1, false, NATIVE(0x7e616820)},
+};
+
+// FPCR fields the Switch's CPU has: AHP (26), DN (25), FZ (24), RMode (23-22). FZ16 is left 0:
+// the A57 has no half-precision arithmetic.
+u32 RandomFpcr(std::mt19937_64& r) {
+    return static_cast<u32>(r() & (0x7u << 24)) | static_cast<u32>((r() & 3) << 22);
+}
+
+// Random value of a float format, biased towards the interesting classes.
+u64 RandomFloat(std::mt19937_64& r, unsigned bits) {
+    const unsigned eb = bits == 16 ? 5 : bits == 32 ? 8 : 11, fb = bits - 1 - eb;
+    const u64 sign = (r() & 1) << (bits - 1), emax = (u64{1} << eb) - 1, fmask = (u64{1} << fb) - 1;
+    u64 e, f = r() & fmask;
+    switch (r() % 10) {
+    case 0: e = 0; break;                                  // zero / subnormal
+    case 1: e = emax; f = (r() & 1) ? 0 : f; break;        // inf / NaN (quiet or signalling)
+    case 2: e = 1 + r() % 3; break;                        // near the subnormal boundary
+    case 3: e = emax - 1 - r() % 3; break;                 // near overflow
+    case 4: f &= ~u64{0} << (fb > 4 ? fb - 4 : 0); e = (emax >> 1) + r() % 5 - 2; break; // short mantissas near 1
+    case 5: e = 0; f = r() & 0xF; break;                   // tiny subnormals
+    default: e = r() & emax; break;
+    }
+    return sign | (e << fb) | f;
+}
+
+u64 Pack(In in, std::mt19937_64& r) {
+    switch (in) {
+    case In::H: return RandomFloat(r, 16);
+    case In::S: return RandomFloat(r, 32);
+    case In::D: return RandomFloat(r, 64);
+    case In::S2: return RandomFloat(r, 32) | (RandomFloat(r, 32) << 32);
+    case In::U2: {
+        auto u = [&]() -> u64 { return (r() & 3) ? (r() & 0xFFFFFFFFull) : ((r() & 1) ? 0xFFFFFFFFull >> (r() % 32) : u64{1} << (r() % 32)); };
+        return u() | (u() << 32);
+    }
+    }
+    return 0;
+}
+
+struct Nexus {
+    FlatMemory mem{0x1000, 0x1000};
+    cpu::Interpreter cpu{mem};
+    Nexus() { cpu.features.fp16 = false; } // Cortex-A57: no half-precision arithmetic
+    Out Run(u32 word, u64 a, u64 b, u64 c, u32 fpcr) {
+        mem.WriteValue<u32>(0x1000, word);
+        auto& s = cpu.state();
+        s.pc = 0x1000;
+        s.vreg[0][0] = s.vreg[0][1] = ~u64{0};
+        s.vreg[1][0] = a; s.vreg[1][1] = 0;
+        s.vreg[2][0] = b; s.vreg[2][1] = 0;
+        s.vreg[3][0] = c; s.vreg[3][1] = 0;
+        s.fpcr = fpcr;
+        s.fpsr = 0;
+        const auto h = cpu.Step();
+        Out o;
+        if (h.reason != cpu::Halt::None) { o.fpsr = 0xFFFFFFFF; return o; } // cannot match hardware
+        o.lo = s.vreg[0][0];
+        o.hi = s.vreg[0][1];
+        o.fpsr = s.fpsr;
+        return o;
+    }
+};
+
+constexpr u32 kFpsrCompare = 0x0800009F; // QC, IDC, IXC, UFC, OFC, DZC, IOC
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const long per_case = argc > 1 ? std::atol(argv[1]) : 200000;
+    const u64 seed = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 1;
+    std::mt19937_64 rng(seed);
+    Nexus nx;
+    long total = 0, total_bad = 0;
+    for (const Case& k : kCases) {
+        long n = 0, bad = 0;
+        auto one = [&](u64 a, u64 b, u64 c, u32 fpcr) {
+            const Out hw = k.native(a, b, c, fpcr);
+            const Out me = nx.Run(k.word, a, b, c, fpcr);
+            ++n;
+            if (hw.lo != me.lo || hw.hi != me.hi || (hw.fpsr & kFpsrCompare) != (me.fpsr & kFpsrCompare)) {
+                if (++bad <= 6)
+                    std::printf("MISMATCH %-28s in %016llx %016llx %016llx fpcr %08x | hw %016llx:%016llx fpsr %08x | nexus %016llx:%016llx fpsr %08x\n",
+                                k.name, (unsigned long long)a, (unsigned long long)b, (unsigned long long)c, fpcr,
+                                (unsigned long long)hw.hi, (unsigned long long)hw.lo, hw.fpsr & kFpsrCompare,
+                                (unsigned long long)me.hi, (unsigned long long)me.lo, me.fpsr & kFpsrCompare);
+            }
+        };
+        if (k.estimate) {
+            // Every sign x exponent x top 9 fraction bits (the bits the estimate tables read), with
+            // the low fraction bits zero and random, under the default FPCR and with FZ set.
+            const unsigned bits = k.in == In::S ? 32 : 64, eb = bits == 32 ? 8 : 11, fb = bits - 1 - eb;
+            for (u64 sign = 0; sign < 2; ++sign)
+                for (u64 e = 0; e < (u64{1} << eb); e += (bits == 64 ? 3 : 1))
+                    for (u64 top = 0; top < 512; ++top)
+                        for (u32 fpcr : {0u, 1u << 24}) {
+                            const u64 base = (sign << (bits - 1)) | (e << fb) | (top << (fb - 9));
+                            one(base, 0, 0, fpcr);
+                            one(base | (rng() & ((u64{1} << (fb - 9)) - 1)), 0, 0, fpcr);
+                        }
+        }
+        if (k.in == In::U2) // URECPE/URSQRTE read the top 9 bits: all of them, both lanes
+            for (u64 top = 0; top < 512; ++top) {
+                const u64 lane = (top << 23) | (rng() & 0x7FFFFF);
+                one(lane | ((top << 23) << 32), 0, 0, 0);
+            }
+        for (long i = 0; i < per_case; ++i) one(Pack(k.in, rng), Pack(k.in, rng), Pack(k.in, rng), RandomFpcr(rng));
+        std::printf("%-28s %9ld checked, %ld mismatches\n", k.name, n, bad);
+        total += n;
+        total_bad += bad;
+    }
+    std::printf("hardware vs NEXUS: %ld executions, %ld mismatches\n", total, total_bad);
+    return total_bad ? 1 : 0;
+}
