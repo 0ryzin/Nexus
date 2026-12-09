@@ -23,6 +23,11 @@ public:
     // written to the guest and `fault` says why.
     virtual MemFault Read(u64 addr, void* dst, size_t n, Access kind = Access::Read) = 0;
     virtual MemFault Write(u64 addr, const void* src, size_t n) = 0;
+    // Optional fast path for a recompiler: the host address of the 4 KiB guest page at `page` (page
+    // aligned) if it is mapped with read (and, if `write`, write) permission and backed by one host
+    // allocation, else nullptr. The pointer stays valid until the page is unmapped or reprotected;
+    // implementations that can remap report that through their own notification mechanism.
+    virtual u8* HostPage(u64 page, bool write) { (void)page; (void)write; return nullptr; }
 
     template <typename T>
     MemFault ReadValue(u64 addr, T& out, Access kind = Access::Read) {
@@ -44,6 +49,7 @@ public:
         std::memcpy(dst, bytes_.data() + (addr - base_), n);
         return MemFault::None;
     }
+    u8* HostPage(u64 page, bool) override { return InRange(page, 0x1000) ? bytes_.data() + (page - base_) : nullptr; }
     MemFault Write(u64 addr, const void* src, size_t n) override {
         if (!InRange(addr, n)) return MemFault::Unmapped;
         std::memcpy(bytes_.data() + (addr - base_), src, n);

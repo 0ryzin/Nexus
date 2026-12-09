@@ -38,7 +38,7 @@ const u16 kCondTable[16] = {kInit.t[0], kInit.t[1], kInit.t[2], kInit.t[3], kIni
                             kInit.t[8], kInit.t[9], kInit.t[10], kInit.t[11], kInit.t[12], kInit.t[13], kInit.t[14], kInit.t[15]};
 
 const char* OpcName(Opc o) {
-    static const char* const n[] = {"guest_inst", "const", "get_x", "set_x", "get_sp", "set_sp", "get_nzcv", "set_nzcv", "set_pc",
+    static const char* const n[] = {"guest_inst", "const", "get_x", "set_x", "get_sp", "set_sp", "get_nzcv", "set_nzcv", "set_pc", "get_v", "set_v",
                                     "add", "sub", "and", "or", "xor", "and_not", "not", "neg", "mul", "shl", "lshr", "ashr", "ror",
                                     "umulhi", "smulhi", "udiv", "sdiv", "sext8", "sext16", "sext32", "zext8", "zext16", "zext32",
                                     "add.f", "sub.f", "adc.f", "sbc.f", "logic.f", "nzcv", "cond", "select", "load", "store", "interp", "exit"};
@@ -47,7 +47,7 @@ const char* OpcName(Opc o) {
 
 bool HasValue(Opc o) {
     switch (o) {
-    case Opc::GuestInst: case Opc::SetX: case Opc::SetSP: case Opc::SetNZCV: case Opc::SetPC:
+    case Opc::GuestInst: case Opc::SetX: case Opc::SetSP: case Opc::SetNZCV: case Opc::SetPC: case Opc::SetV:
     case Opc::Store: case Opc::Interp: case Opc::Exit: return false;
     default: return true;
     }
@@ -55,24 +55,22 @@ bool HasValue(Opc o) {
 
 bool HasSideEffects(Opc o) {
     switch (o) {
-    case Opc::GuestInst: case Opc::SetX: case Opc::SetSP: case Opc::SetNZCV: case Opc::SetPC:
+    case Opc::GuestInst: case Opc::SetX: case Opc::SetSP: case Opc::SetNZCV: case Opc::SetPC: case Opc::SetV:
     case Opc::Load: case Opc::Store: case Opc::Interp: case Opc::Exit: return true;
     default: return false;
     }
 }
 
-namespace {
 int NumOperands(Opc o) {
     switch (o) {
-    case Opc::GuestInst: case Opc::Const: case Opc::GetX: case Opc::GetSP: case Opc::GetNZCV: case Opc::Interp: case Opc::Exit: return 0;
-    case Opc::SetX: case Opc::SetSP: case Opc::SetNZCV: case Opc::SetPC: case Opc::Not: case Opc::Neg:
+    case Opc::GuestInst: case Opc::Const: case Opc::GetX: case Opc::GetSP: case Opc::GetNZCV: case Opc::GetV: case Opc::Interp: case Opc::Exit: return 0;
+    case Opc::SetX: case Opc::SetSP: case Opc::SetNZCV: case Opc::SetPC: case Opc::SetV: case Opc::Not: case Opc::Neg:
     case Opc::SExt8: case Opc::SExt16: case Opc::SExt32: case Opc::ZExt8: case Opc::ZExt16: case Opc::ZExt32:
     case Opc::LogicF: case Opc::Nzcv: case Opc::CondHolds: case Opc::Load: return 1;
     case Opc::AdcF: case Opc::SbcF: case Opc::Select: return 3;
     default: return 2;
     }
 }
-} // namespace
 
 std::string Validate(const Block& b) {
     char t[160];
@@ -98,6 +96,7 @@ std::string Validate(const Block& b) {
                 return t;
             }
         }
+        if ((x.op == Opc::GetV || x.op == Opc::SetV) && (x.aux > 31 || x.imm > 1)) { std::snprintf(t, sizeof t, "%u: vector register", i); return t; }
         if ((x.op == Opc::SetX || x.op == Opc::GetX) && x.aux > 30) { std::snprintf(t, sizeof t, "%u: register %u", i, x.aux); return t; }
         if ((x.op == Opc::Load || x.op == Opc::Store) && x.aux > 3) { std::snprintf(t, sizeof t, "%u: access size", i); return t; }
         if (HasValue(x.op) && x.ty == Ty::Void) { std::snprintf(t, sizeof t, "%u: %s has no type", i, OpcName(x.op)); return t; }

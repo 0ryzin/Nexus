@@ -81,6 +81,20 @@ and REV forms. Not translating them is a performance gap, not a correctness gap.
 **Encoder.** NEXUS's own. Every encoding (42,706 forms) is compared byte-for-byte with LLVM's
 assembler (`tools/x64_check.py`, ctest `x64_encoder_vs_llvm`).
 
+**Optimisations since version 1.**
+- **Register allocation:** a linear scan per block. Values live across a possible helper call get
+  RBP/R13–R15, others may also use R10/R11; the rest stay in stack slots.
+- **Inline software TLB** (256 read + 256 write entries in `JitContext`), filled by the helpers
+  from `GuestMemory::HostPage`. A page with translated code never gets a write entry, so stores
+  to code stay on the watched path. Translating code on a page drops the page's write entry, and
+  invalidation, unmap and protect flush the page's entries.
+- **Direct-mapped block lookup cache.**
+- **Pre-decoded fallbacks:** interpreter fallbacks run the instruction decoded at translation
+  time (`Interpreter::ExecuteDecoded`). The decoded forms live in a pool that is freed only with
+  the code arena.
+- **Native SIMD&FP loads and stores:** B/H/S/D register loads/stores, single and pair. Q forms
+  stay on the interpreter because a 16-byte access is all-or-nothing.
+
 **Version 1 code shape.**
 - Every IR value lives in a stack slot; operations use RAX/RCX/RDX/R8-R9.
 - Guest state is addressed through RBX, the `JitContext` through R12.
@@ -147,8 +161,6 @@ Measured numbers are in docs/PERFORMANCE.md (`jit_bench`).
 
 ## Next
 
-- Register allocation: values in host registers instead of slots.
-- Inline guest memory fast paths through `AddressSpace` host spans.
 - Block linking.
 - Native FP/SIMD.
 - A persistent cache.

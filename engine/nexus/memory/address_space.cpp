@@ -308,6 +308,11 @@ MemFault AddressSpace::Write(u64 addr, const void* src, size_t n) {
     return f;
 }
 
+u8* AddressSpace::HostPage(u64 page, bool write) {
+    const std::span<u8> s = HostSpan(page, kPageSize, write ? PermRW : PermR);
+    return s.empty() ? nullptr : s.data();
+}
+
 std::span<u8> AddressSpace::HostSpan(u64 addr, u64 size, u8 need) {
     std::shared_lock<RwLock> lk(lock_);
     if (!RangeOk(addr, size)) return {};

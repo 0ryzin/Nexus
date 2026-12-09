@@ -142,6 +142,7 @@ public:
     // ---- access (CPU, services) ----
     MemFault Read(u64 addr, void* dst, size_t n, Access kind = Access::Read) override;
     MemFault Write(u64 addr, const void* src, size_t n) override;
+    u8* HostPage(u64 page, bool write) override; // valid until Unmap/Protect, which notify observers
     // Fault details of the calling thread's most recent failed Read/Write on any AddressSpace.
     static const FaultInfo& LastFault();
 

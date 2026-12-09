@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "common/types.h"
+#include "cpu/a64_decode.h"
 
 namespace nexus::jit {
 
@@ -30,6 +31,7 @@ enum class Opc : u8 {
     GetSP, SetSP,
     GetNZCV, SetNZCV, // packed NZCV in bits 3..0 (N = bit 3)
     SetPC,      // a = target
+    GetV, SetV, // SIMD&FP register V[aux], 64-bit half imm (0 = bits 63:0, 1 = bits 127:64); SetV: a = value
     // integer arithmetic; type I32 or I64 (the operation width)
     Add, Sub, And, Or, Xor, AndNot /* a & ~b */, Not, Neg, Mul,
     Shl, Lshr, Ashr, Ror, // b = amount, already reduced modulo the width by the front end
@@ -46,7 +48,8 @@ enum class Opc : u8 {
     Load,       // aux = log2 size (0..3), a = address; zero-extended
     Store,      // aux = log2 size, a = address, b = value
     // leaving the block / calling the interpreter
-    Interp,     // run the current guest instruction (GuestInst) on the interpreter
+    Interp,     // run the current guest instruction (GuestInst) on the interpreter; imm = 1 + index into
+                // Block::decoded (its decoded form), or 0 to fetch and decode it again
     Exit,       // end of block: SetPC has been done; aux = 0 normal
 };
 
@@ -63,6 +66,7 @@ struct Block {
     u32 guest_insts = 0;     // number of guest instructions covered
     u32 interp_fallbacks = 0;
     std::vector<Inst> code;
+    std::vector<cpu::Inst> decoded; // decoded forms of the interpreted instructions (see Opc::Interp)
 
     u32 Emit(const Inst& i) { code.push_back(i); return static_cast<u32>(code.size() - 1); }
 };
@@ -75,6 +79,7 @@ std::string Print(const Block& b);
 const char* OpcName(Opc o);
 bool HasValue(Opc o);
 bool HasSideEffects(Opc o); // anything that must not be removed or reordered
+int NumOperands(Opc o);     // value operands used (a, then b, then c)
 
 // Optimisation passes (ir_opt.cpp). Each keeps the guest-visible behaviour identical.
 void FoldConstants(Block& b);       // constant folding and algebraic identities

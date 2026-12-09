@@ -61,6 +61,11 @@ struct Tr {
         SetNZCV(Nzcv(r));
         return r;
     }
+    u32 GetV(unsigned r, unsigned half) { Inst x{Opc::GetV, Ty::I64}; x.aux = static_cast<u8>(r); x.imm = half; return b.Emit(x); }
+    void SetV(unsigned r, u32 lo) { // a scalar SIMD&FP load: the value, upper bits of the register cleared
+        Inst x{Opc::SetV}; x.aux = static_cast<u8>(r); x.a = lo; x.imm = 0; b.Emit(x);
+        Inst y{Opc::SetV}; y.aux = static_cast<u8>(r); y.a = C(0); y.imm = 1; b.Emit(y);
+    }
     u32 Load(u32 addr, unsigned log2) { Inst x{Opc::Load, Ty::I64}; x.aux = static_cast<u8>(log2); x.a = addr; return b.Emit(x); }
     void Store(u32 addr, unsigned log2, u32 v) { Inst x{Opc::Store}; x.aux = static_cast<u8>(log2); x.a = addr; x.b = v; b.Emit(x); }
 };
@@ -258,7 +263,11 @@ Result TranslateOne(Tr& t, const cpu::Inst& i) {
     case Op::Hint:
     case Op::Barrier: return Result::Continue;
     case Op::LoadLiteral: {
-        if (i.vec) return Result::Fallback;
+        if (i.vec) {
+            if (i.size > 3) return Result::Fallback; // Q: one 16-byte access (all-or-nothing)
+            t.SetV(i.rd, t.Load(t.C(t.pc + static_cast<u64>(i.imm)), i.size));
+            return Result::Continue;
+        }
         if (i.opc == 3) return Result::Continue; // PRFM (literal)
         const u32 addr = t.C(t.pc + static_cast<u64>(i.imm));
         const u32 v = t.Load(addr, i.opc == 1 ? 3 : 2);
@@ -267,12 +276,22 @@ Result TranslateOne(Tr& t, const cpu::Inst& i) {
         return Result::Continue;
     }
     case Op::LoadStorePair: {
-        if (i.vec) return Result::Fallback;
+        if (i.vec && i.size > 3) return Result::Fallback;
         const unsigned bytes = 1u << i.size;
         const u32 base = t.XSP(i.rn);
         const u32 addr = i.index == Index::PostIndex ? base : t.Op2(Opc::Add, Ty::I64, base, t.C(static_cast<u64>(i.imm)));
         const u32 addr2 = t.Op2(Opc::Add, Ty::I64, addr, t.C(bytes));
-        if (i.load) {
+        if (i.vec) { // S or D pair
+            if (i.load) {
+                const u32 a = t.Load(addr, i.size), c = t.Load(addr2, i.size);
+                t.SetV(i.rd, a);
+                t.SetV(i.rt2, c);
+            } else {
+                const u32 a = t.GetV(i.rd, 0), c = t.GetV(i.rt2, 0);
+                t.Store(addr, i.size, a);
+                t.Store(addr2, i.size, c);
+            }
+        } else if (i.load) {
             u32 a = t.Load(addr, i.size), c = t.Load(addr2, i.size);
             if (i.sign_extend) { a = t.Op1(Opc::SExt32, Ty::I64, a); c = t.Op1(Opc::SExt32, Ty::I64, c); }
             t.SetX(i.rd, a);
@@ -287,13 +306,16 @@ Result TranslateOne(Tr& t, const cpu::Inst& i) {
     }
     case Op::LoadStoreImm:
     case Op::LoadStoreReg: {
-        if (i.vec) return Result::Fallback;
+        if (i.vec && i.size > 3) return Result::Fallback;
         const unsigned bytes = 1u << i.size;
         const u32 base = t.XSP(i.rn);
         u32 addr;
         if (i.op == Op::LoadStoreReg) addr = t.Op2(Opc::Add, Ty::I64, base, t.Extend(t.X(i.rm), i.shift == 3 ? 3 : i.shift, i.amount, true));
         else addr = i.index == Index::PostIndex ? base : t.Op2(Opc::Add, Ty::I64, base, t.C(static_cast<u64>(i.imm)));
-        if (i.load) {
+        if (i.vec) {
+            if (i.load) t.SetV(i.rd, t.Load(addr, i.size));
+            else t.Store(addr, i.size, t.GetV(i.rd, 0));
+        } else if (i.load) {
             u32 v = t.Load(addr, i.size);
             if (i.sign_extend) {
                 static const Opc sx[3] = {Opc::SExt8, Opc::SExt16, Opc::SExt32};
@@ -361,7 +383,10 @@ Block TranslateA64(GuestMemory& mem, u64 pc, const TranslateOptions& opt) {
         const Result r = opt.interp_only ? Result::Fallback : TranslateOne(t, i);
         if (r == Result::EndBlock) return b;
         if (r == Result::Fallback) {
-            b.Emit(Inst{Opc::Interp});
+            b.decoded.push_back(i);
+            Inst f{Opc::Interp};
+            f.imm = b.decoded.size(); // 1 + index
+            b.Emit(f);
             ++b.interp_fallbacks;
             if (EndsBlockWhenInterpreted(i.op)) {
                 // the interpreter has set the PC; the block just leaves

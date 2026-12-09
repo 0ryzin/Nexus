@@ -118,6 +118,12 @@ HaltInfo Interpreter::Step() {
     return h;
 }
 
+HaltInfo Interpreter::ExecuteDecoded(const Inst& i) {
+    HaltInfo h = Exec(i);
+    if (h.reason == Halt::None || h.reason == Halt::Svc) ++count_;
+    return h;
+}
+
 HaltInfo Interpreter::Run(u64 max_steps) {
     for (u64 n = 0; n < max_steps; ++n) {
         HaltInfo h = Step();

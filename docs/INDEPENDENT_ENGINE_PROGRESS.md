@@ -167,8 +167,9 @@ Plan (pipeline: guest -> decoder -> NEXUS IR -> passes -> x86-64 -> code cache):
     whole guest run is identical to the interpreter's). Mutation-checked 10/10.
   - Benchmarks: docs/PERFORMANCE.md (7.9x ALU, 3.2x memory, 3.4x branchy, 1.4x FP-mixed on the
     dev container).
-- [ ] Register allocation (linear scan over the block), inline memory fast path (host spans with
-  a guard), block linking.
+- [x] Optimisation round 1: register allocation, inline TLB memory path, lookup cache, pre-decoded
+  fallbacks, native SIMD&FP loads/stores (8.4x ALU, 8.1x memory, 4.2x branchy, 1.8x FP-mixed).
+- [ ] Block linking (dispatch now dominates the ALU/branchy loops).
 - [ ] Native FP/SIMD (scalar FP first, then common NEON), FP16 conversions via helpers.
 - [ ] Persistent translation cache (versioned, checksummed), multi-core execution (one Jit per core
   with shared invalidation) once the kernel runs cores on host threads.

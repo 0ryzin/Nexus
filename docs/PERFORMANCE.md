@@ -321,3 +321,24 @@ Report a change only with numbers from this method:
 - **Memory-heavy code:** every access is a helper call.
 - **FP code:** FP instructions are interpreted.
 - Register allocation, inline memory fast paths and native FP are the next steps.
+
+## Recompiler optimisation round 1 (same host and method)
+
+**Changes, in order.**
+1. Inline software TLB for guest loads and stores.
+2. Linear-scan register allocation.
+3. A direct-mapped block lookup cache.
+4. Interpreter fallbacks that use the instruction decoded at translation time.
+5. Native FP/SIMD register loads and stores (B/H/S/D, single and pair).
+
+| workload | interpreter (guest MIPS) | JIT before (MIPS) | JIT now (MIPS) | speed-up now |
+|---|---|---|---|---|
+| integer ALU loop | 78.6 | 643.2 | 659.0 | 8.4x |
+| memory loop | 66.4 | 206.9 | 538.8 | 8.1x |
+| branchy | 84.9 | 298.4 | 355.9 | 4.2x |
+| FP mixed | 51.1 | 68.8 | 91.9 | 1.8x |
+
+**What remains.**
+- **Per-block dispatch** (the prologue/epilogue and the return to `Run`) now limits the ALU and
+  branchy loops. Block linking is the next step there.
+- **FP arithmetic** still runs on the interpreter (from pre-decoded instructions).

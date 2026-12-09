@@ -26,6 +26,7 @@ constexpr i32 kShadow = 32;
 
 i32 XOff(unsigned r) { return static_cast<i32>(offsetof(State, x) + 8 * r); }
 constexpr i32 kSpOff = static_cast<i32>(offsetof(State, sp));
+i32 VOff(unsigned r, u64 half) { return static_cast<i32>(offsetof(State, vreg) + 16 * r + 8 * half); }
 constexpr i32 kPcOff = static_cast<i32>(offsetof(State, pc));
 constexpr i32 kNOff = static_cast<i32>(offsetof(State, n));
 constexpr i32 kZOff = static_cast<i32>(offsetof(State, z));
@@ -33,16 +34,68 @@ constexpr i32 kCOff = static_cast<i32>(offsetof(State, c));
 constexpr i32 kVOff = static_cast<i32>(offsetof(State, v));
 constexpr i32 kCurPc = static_cast<i32>(offsetof(JitContext, cur_pc));
 constexpr i32 kStop = static_cast<i32>(offsetof(JitContext, stop));
+constexpr i32 kCurInst = static_cast<i32>(offsetof(JitContext, cur_inst));
+constexpr i32 kTlbRead = static_cast<i32>(offsetof(JitContext, tlb_read));
+constexpr i32 kTlbWrite = static_cast<i32>(offsetof(JitContext, tlb_write));
 constexpr i32 kCodeWritten = static_cast<i32>(offsetof(JitContext, code_written));
+
+// Linear-scan register assignment over one block. A value lives from its definition to its last
+// use. Values live across a possible helper call (Load/Store slow path, Interp) need a callee-saved
+// register (RBP, R13-R15; pushed by the prologue); others may also use R10/R11, which no scratch
+// sequence touches. Values that get no register stay in their stack slot.
+constexpr Reg kNoReg = static_cast<Reg>(0xFF);
+std::vector<Reg> AssignRegisters(const Block& blk) {
+    const u32 n = static_cast<u32>(blk.code.size());
+    std::vector<u32> last(n, 0);
+    for (u32 i = 0; i < n; ++i) {
+        const Inst& x = blk.code[i];
+        const u32 ops[3] = {x.a, x.b, x.c};
+        for (int k = 0; k < NumOperands(x.op); ++k) last[ops[k]] = i;
+    }
+    std::vector<u32> calls; // positions of instructions that may call a helper
+    for (u32 i = 0; i < n; ++i) {
+        const Opc o = blk.code[i].op;
+        if (o == Opc::Load || o == Opc::Store || o == Opc::Interp) calls.push_back(i);
+    }
+    auto crosses_call = [&](u32 def, u32 end) {
+        for (u32 c : calls) if (c > def && c < end) return true; // used after a call that runs while it is live
+        return false;
+    };
+    std::vector<Reg> loc(n, kNoReg);
+    const Reg saved[] = {RBP, R13, R14, R15}, scratch[] = {R10, R11};
+    std::vector<std::pair<u32, Reg>> active; // (last use, register)
+    std::vector<Reg> free_saved(std::begin(saved), std::end(saved)), free_scratch(std::begin(scratch), std::end(scratch));
+    for (u32 i = 0; i < n; ++i) {
+        // release registers whose value is dead before this instruction defines a new one
+        for (size_t k = 0; k < active.size();) {
+            if (active[k].first < i) {
+                const Reg r = active[k].second;
+                (r == R10 || r == R11 ? free_scratch : free_saved).push_back(r);
+                active.erase(active.begin() + static_cast<long>(k));
+            } else ++k;
+        }
+        const Inst& x = blk.code[i];
+        if (!HasValue(x.op) || last[i] <= i) continue; // no value, or never used
+        const bool call = crosses_call(i, last[i]);
+        Reg r = kNoReg;
+        if (!call && !free_scratch.empty()) { r = free_scratch.back(); free_scratch.pop_back(); }
+        else if (!free_saved.empty()) { r = free_saved.back(); free_saved.pop_back(); }
+        if (r == kNoReg) continue;
+        loc[i] = r;
+        active.push_back({last[i], r});
+    }
+    return loc;
+}
 
 struct Gen {
     const Block& b;
     const Helpers& h;
     Emitter& e;
+    std::vector<Reg> loc;
     Mem Slot(u32 v) const { return Mem{RSP, kShadow + 16 * static_cast<i32>(v)}; }
     Mem Aux(u32 v) const { return Mem{RSP, kShadow + 16 * static_cast<i32>(v) + 8}; }
-    void Ld(Reg r, u32 v) { e.Load(r, Slot(v), 8); }
-    void St(u32 v, Reg r) { e.Store(Slot(v), r, 8); }
+    void Ld(Reg r, u32 v) { if (loc[v] != kNoReg) { if (loc[v] != r) e.MovRR(r, loc[v]); } else e.Load(r, Slot(v), 8); }
+    void St(u32 v, Reg r) { if (loc[v] != kNoReg) { if (loc[v] != r) e.MovRR(loc[v], r); } else e.Store(Slot(v), r, 8); }
 
     // packs the x86 flags of the last arithmetic op into an ARM NZCV nibble in ECX (RDX, R8, R9 clobbered)
     void PackFlags(bool carry_is_cf, bool logic) {
@@ -70,7 +123,7 @@ struct Gen {
 } // namespace
 
 std::string CompileX64(const Block& blk, const Helpers& helpers, Emitter& e) {
-    Gen g{blk, helpers, e};
+    Gen g{blk, helpers, e, AssignRegisters(blk)};
     const u32 nvals = static_cast<u32>(blk.code.size());
     // frame: 6 pushes + return address = 56 bytes; keep RSP 16-byte aligned at calls
     i64 frame = kShadow + 16 * static_cast<i64>(nvals);
@@ -113,6 +166,8 @@ std::string CompileX64(const Block& blk, const Helpers& helpers, Emitter& e) {
         case Opc::GetX: e.Load(RAX, Mem{RBX, XOff(x.aux)}, 8); g.St(i, RAX); break;
         case Opc::SetX: g.Ld(RAX, x.a); e.Store(Mem{RBX, XOff(x.aux)}, RAX, 8); break;
         case Opc::GetSP: e.Load(RAX, Mem{RBX, kSpOff}, 8); g.St(i, RAX); break;
+        case Opc::GetV: e.Load(RAX, Mem{RBX, VOff(x.aux, x.imm)}, 8); g.St(i, RAX); break;
+        case Opc::SetV: g.Ld(RAX, x.a); e.Store(Mem{RBX, VOff(x.aux, x.imm)}, RAX, 8); break;
         case Opc::SetSP: g.Ld(RAX, x.a); e.Store(Mem{RBX, kSpOff}, RAX, 8); break;
         case Opc::SetPC: g.Ld(RAX, x.a); e.Store(Mem{RBX, kPcOff}, RAX, 8); break;
         case Opc::GetNZCV:
@@ -225,16 +280,47 @@ std::string CompileX64(const Block& blk, const Helpers& helpers, Emitter& e) {
             break;
         case Opc::Load: case Opc::Store: case Opc::Interp: {
             if (x.op != Opc::Load) wrote = true;
-            e.MovRI(RAX, cur_pc);
-            e.Store(Mem{R12, kCurPc}, RAX, 8);
-            e.MovRR(kArg[0], R12);
             if (x.op == Opc::Interp) {
+                e.MovRI(RAX, cur_pc);
+                e.Store(Mem{R12, kCurPc}, RAX, 8);
+                e.MovRI(RAX, x.imm); // by now the host address of the decoded instruction (or 0)
+                e.Store(Mem{R12, kCurInst}, RAX, 8);
+                e.MovRR(kArg[0], R12);
                 g.Call(reinterpret_cast<const void*>(helpers.interp));
                 e.Test(RAX, RAX);
                 e.Jcc(Cond::NE, interp_stop_at[cur]);
                 used_interp[cur] = true;
                 break;
             }
+            // inline TLB fast path: hit if the page matches and the access stays inside the page
+            Label slow, done;
+            {
+                const unsigned size = 1u << x.aux;
+                g.Ld(RCX, x.a);                                   // guest address
+                e.MovRR(RDX, RCX);
+                e.ShiftI(Shift::Shr, RDX, 12);
+                e.AluRI(Alu::And, RDX, kTlbEntries - 1, false);
+                e.ShiftI(Shift::Shl, RDX, 4, false);             // 16-byte entries
+                e.AluRR(Alu::Add, RDX, R12);
+                e.MovRR(R8, RCX);
+                e.AluRI(Alu::And, R8, -4096);
+                const i32 tlb = x.op == Opc::Load ? kTlbRead : kTlbWrite;
+                e.AluRM(Alu::Cmp, R8, Mem{RDX, tlb});
+                e.Jcc(Cond::NE, slow);
+                e.MovRR(R9, RCX, false);
+                e.AluRI(Alu::And, R9, 0xFFF, false);
+                e.AluRI(Alu::Cmp, R9, static_cast<i32>(4096 - size), false);
+                e.Jcc(Cond::A, slow);                            // crosses into the next page
+                e.Load(R8, Mem{RDX, tlb + 8}, 8);
+                e.AluRR(Alu::Add, R8, R9);
+                if (x.op == Opc::Load) { e.Load(RAX, Mem{R8, 0}, size); g.St(i, RAX); }
+                else { g.Ld(RAX, x.b); e.Store(Mem{R8, 0}, RAX, size); }
+                e.Jmp(done);
+                e.Bind(slow);
+            }
+            e.MovRI(RAX, cur_pc);
+            e.Store(Mem{R12, kCurPc}, RAX, 8);
+            e.MovRR(kArg[0], R12);
             g.Ld(kArg[1], x.a);
             if (x.op == Opc::Load) {
                 e.MovRI(kArg[2], x.aux);
@@ -249,6 +335,7 @@ std::string CompileX64(const Block& blk, const Helpers& helpers, Emitter& e) {
             e.Jcc(Cond::NE, stop_at[cur]);
             used_stop[cur] = true;
             if (x.op == Opc::Load) g.St(i, RAX);
+            e.Bind(done);
             break;
         }
         case Opc::Exit:

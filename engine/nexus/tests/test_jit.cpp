@@ -135,15 +135,32 @@ void SmcTests() {
         p.mi.WriteValue<u32>(kBase + 0x100, 0xD4200000); p.mj.WriteValue<u32>(kBase + 0x100, 0xD4200000);
         p.Set(s);
         p.Run(10); // translates and runs add/ret once
-        // host-side code change (as a kernel or loader would make), then the guest's IC IVAU
+        // host-side change of the function's code (no notification: only the guest's IC IVAU tells
+        // the Jit), then a trampoline at a fresh, never translated address: ic ivau x2; isb; blr x2; brk
         p.mi.WriteValue<u32>(kBase, 0x91001400); p.mj.WriteValue<u32>(kBase, 0x91001400); // add x0, x0, #5
-        p.mi.WriteValue<u32>(kBase + 0x100, 0xD50B7522); p.mj.WriteValue<u32>(kBase + 0x100, 0xD50B7522); // ic ivau, x2
-        p.mi.WriteValue<u32>(kBase + 0x104, 0xD5033FDF); p.mj.WriteValue<u32>(kBase + 0x104, 0xD5033FDF); // isb
-        p.mi.WriteValue<u32>(kBase + 0x108, 0xD63F0040); p.mj.WriteValue<u32>(kBase + 0x108, 0xD63F0040); // blr x2
-        p.mi.WriteValue<u32>(kBase + 0x10C, 0xD4200000); p.mj.WriteValue<u32>(kBase + 0x10C, 0xD4200000);
-        State t2 = p.ref.state(); t2.pc = kBase + 0x100; p.ref.state() = t2; p.j.state() = t2;
+        const u32 tramp[] = {0xD50B7522, 0xD5033FDF, 0xD63F0040, 0xD4200000};
+        p.mi.Write(kBase + 0x200, tramp, sizeof tramp); p.mj.Write(kBase + 0x200, tramp, sizeof tramp);
+        State t2 = p.ref.state(); t2.pc = kBase + 0x200; p.ref.state() = t2; p.j.state() = t2;
         CHECK(p.Run(10).empty() && p.j.state().x[0] == 6, "SMC: IC IVAU makes the new code run (x0 = %llu)", (unsigned long long)p.j.state().x[0]);
     }
+}
+
+// 5. the write fast path (TLB) of a page must be revoked when code on that page is translated:
+//    a loop writes data into page B (filling the write TLB), then calls code on page B, then
+//    patches that code through the same store instruction, then calls it again
+void SmcAfterTlbTest() {
+    Pair p;
+    const u64 B = kBase + 0x2000;
+    // page A: 0: str w1, [x2]   4: blr x3   8: str w4, [x5]   c: blr x3   10: brk
+    p.Load({0xB9000041, 0xD63F0060, 0xB90000A4, 0xD63F0060, 0xD4200000});
+    // page B: add x0, x0, #1 ; ret
+    p.Load({0x91000400, 0xD65F03C0}, B);
+    State s; s.pc = kBase;
+    s.x[1] = 0x12345678; s.x[2] = B + 0x800;  // data write into page B first
+    s.x[3] = B;                               // then call the code on page B
+    s.x[4] = 0x91002800; s.x[5] = B;          // then patch it to add x0, x0, #10 and call again
+    p.Set(s);
+    CHECK(p.Run(20).empty() && p.j.state().x[0] == 11, "SMC: write fast path revoked once the page holds code (x0 = %llu)", (unsigned long long)p.j.state().x[0]);
 }
 
 void BudgetTests() {
@@ -170,6 +187,7 @@ int main() {
     if (!jit::Jit::HostSupported()) { std::printf("SKIP: no recompiler back end for this host\n"); return 77; }
     EdgeTests();
     SmcTests();
+    SmcAfterTlbTest();
     BudgetTests();
     std::printf("jit directed tests: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

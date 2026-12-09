@@ -8,6 +8,7 @@
 #pragma once
 #include <functional>
 #include <memory>
+#include <deque>
 #include <unordered_map>
 #include <vector>
 
@@ -67,6 +68,8 @@ private:
     };
     struct Compiled { BlockFn fn; u32 insts; };
     const Compiled* Lookup(u64 pc);
+    void FillTlb(u64 addr, bool write);
+    void FlushTlbPage(u64 page);
     static u64 HLoad(JitContext*, u64, u64);
     static void HStore(JitContext*, u64, u64, u64);
     static u64 HInterp(JitContext*);
@@ -76,7 +79,12 @@ private:
     Watch watch_{*this};
     cpu::Interpreter interp_;
     ExecArena arena_;
+    std::deque<cpu::Inst> decoded_pool_; // decoded fallback instructions; freed only with the arena
     std::unordered_map<u64, Compiled> cache_;
+    // direct-mapped front for cache_ (guest PC -> entry); cleared with any invalidation
+    struct FastEntry { u64 pc = ~u64{0}; const Compiled* c = nullptr; };
+    static constexpr unsigned kFast = 4096;
+    std::vector<FastEntry> fast_ = std::vector<FastEntry>(kFast);
     std::unordered_map<u64, std::vector<u64>> by_page_; // guest page -> block PCs
     JitContext ctx_;
     JitStats stats_;

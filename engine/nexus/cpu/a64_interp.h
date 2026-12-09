@@ -89,6 +89,10 @@ public:
     HaltInfo Step();
     // Execute until something other than a normal instruction happens, or max_steps instructions.
     HaltInfo Run(u64 max_steps);
+    // Execute an already decoded instruction as if fetched at State::pc (for a recompiler that keeps
+    // the decoded form of the instructions it hands back to the interpreter; the caller guarantees
+    // that the code at pc has not changed since it was decoded).
+    HaltInfo ExecuteDecoded(const Inst& i);
 
 private:
     u64 ReadX(unsigned r) const { return r == 31 ? 0 : s_.x[r]; }
