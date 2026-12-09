@@ -278,6 +278,95 @@ void Svc(const char* prog, Machine& m, u32 imm, u64 steps = 10000) {
     CHECK(h.reason == Halt::Svc && h.imm == imm, "%s: reason %d imm %u at pc %llx (%s) addr %llx", prog, (int)h.reason, h.imm, (unsigned long long)m.cpu.state().pc, h.what, (unsigned long long)h.addr);
 }
 
+
+// ---- Cryptography Extension: known-answer tests (FIPS-197 C.1, FIPS 180 "abc") ----
+// Expected outputs are the published values; everything the guest program needs (round keys, SHA
+// constants) is computed here independently of NEXUS's crypto code, so a mistake anywhere shows up
+// as a wrong ciphertext or digest.
+static u64 IRoot(unsigned __int128 v, int k) { // floor(v^(1/k)) for k = 2 or 3
+    u64 lo = 0, hi = u64{1} << (k == 2 ? 63 : 43);
+    while (lo < hi) {
+        const u64 mid = lo + (hi - lo + 1) / 2;
+        unsigned __int128 p = mid;
+        for (int i = 1; i < k; ++i) p *= mid;
+        if (p <= v) lo = mid; else hi = mid - 1;
+    }
+    return lo;
+}
+static void TestCrypto() {
+    std::vector<unsigned> primes;
+    for (unsigned n = 2; primes.size() < 64; ++n) {
+        bool pr = true;
+        for (unsigned d : primes) if (n % d == 0) { pr = false; break; }
+        if (pr) primes.push_back(n);
+    }
+    u8 block[64] = {'a', 'b', 'c', 0x80}; // "abc" padded; the last byte is the length, 24 bits
+    block[63] = 24;
+    {   // SHA-256: H0 = frac(sqrt(p)), K = frac(cbrt(p)), first 32 bits
+        Machine m;
+        for (int i = 0; i < 8; ++i) m.mem.WriteValue<u32>(0x2000 + 4 * i, static_cast<u32>(IRoot(static_cast<unsigned __int128>(primes[i]) << 64, 2)));
+        for (int i = 0; i < 64; ++i) m.mem.WriteValue<u32>(0x2200 + 4 * i, static_cast<u32>(IRoot(static_cast<unsigned __int128>(primes[i]) << 96, 3)));
+        for (int i = 0; i < 64; ++i) m.mem.WriteValue<u8>(0x2100 + i, block[i]);
+        m.cpu.state().x[1] = 0x2000; m.cpu.state().x[2] = 0x2100; m.cpu.state().x[3] = 0x2200;
+        Svc("crypto_sha256", m, 21);
+        const u32 want[8] = {0xba7816bf, 0x8f01cfea, 0x414140de, 0x5dae2223, 0xb00361a3, 0x96177a9c, 0xb410ff61, 0xf20015ad};
+        for (int i = 0; i < 8; ++i) { u32 v = 0; m.mem.ReadValue(0x2000 + 4 * i, v); CHECK(v == want[i], "sha256(abc) word %d: %08x vs %08x", i, v, want[i]); }
+    }
+    {   // SHA-1
+        Machine m;
+        const u32 h0[5] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0};
+        const u32 k[4] = {0x5a827999, 0x6ed9eba1, 0x8f1bbcdc, 0xca62c1d6};
+        for (int i = 0; i < 5; ++i) m.mem.WriteValue<u32>(0x2000 + 4 * i, h0[i]);
+        for (int i = 0; i < 4; ++i) m.mem.WriteValue<u32>(0x2200 + 4 * i, k[i]);
+        for (int i = 0; i < 64; ++i) m.mem.WriteValue<u8>(0x2100 + i, block[i]);
+        m.cpu.state().x[1] = 0x2000; m.cpu.state().x[2] = 0x2100; m.cpu.state().x[3] = 0x2200;
+        Svc("crypto_sha1", m, 22);
+        const u32 want[5] = {0xa9993e36, 0x4706816a, 0xba3e2571, 0x7850c26c, 0x9cd0d89d};
+        for (int i = 0; i < 5; ++i) { u32 v = 0; m.mem.ReadValue(0x2000 + 4 * i, v); CHECK(v == want[i], "sha1(abc) word %d: %08x vs %08x", i, v, want[i]); }
+    }
+    {   // AES-128, FIPS-197 Appendix C.1: key 00..0f, plaintext 00112233..ff -> 69c4e0d8...
+        u8 sbox[256];
+        for (int x = 0; x < 256; ++x) {
+            auto mul = [](u8 a, u8 b) { u8 r = 0; while (b) { if (b & 1) r ^= a; a = static_cast<u8>((a << 1) ^ ((a & 0x80) ? 0x1B : 0)); b >>= 1; } return r; };
+            u8 inv = 0;
+            for (int y = 1; x && y < 256; ++y) if (mul(static_cast<u8>(x), static_cast<u8>(y)) == 1) { inv = static_cast<u8>(y); break; }
+            u8 r = 0x63;
+            for (int bit = 0; bit < 8; ++bit) {
+                const int v = ((inv >> bit) ^ (inv >> ((bit + 4) % 8)) ^ (inv >> ((bit + 5) % 8)) ^ (inv >> ((bit + 6) % 8)) ^ (inv >> ((bit + 7) % 8))) & 1;
+                r ^= static_cast<u8>(v << bit);
+            }
+            sbox[x] = r;
+        }
+        CHECK(sbox[0] == 0x63 && sbox[0x53] == 0xed, "test's own S-box (FIPS-197 5.1.1 example: S(53) = ed)");
+        u8 key[176];
+        for (int i = 0; i < 16; ++i) key[i] = static_cast<u8>(i);
+        u8 rcon = 1;
+        for (int i = 16; i < 176; i += 4) {
+            u8 t[4] = {key[i - 4], key[i - 3], key[i - 2], key[i - 1]};
+            if (i % 16 == 0) {
+                const u8 t0 = t[0];
+                t[0] = static_cast<u8>(sbox[t[1]] ^ rcon); t[1] = sbox[t[2]]; t[2] = sbox[t[3]]; t[3] = sbox[t0];
+                rcon = static_cast<u8>((rcon << 1) ^ ((rcon & 0x80) ? 0x1B : 0));
+            }
+            for (int j = 0; j < 4; ++j) key[i + j] = static_cast<u8>(key[i - 16 + j] ^ t[j]);
+        }
+        Machine m;
+        for (int i = 0; i < 176; ++i) m.mem.WriteValue<u8>(0x2000 + i, key[i]);
+        for (int i = 0; i < 16; ++i) m.mem.WriteValue<u8>(0x2400 + i, static_cast<u8>(i * 0x11));
+        m.cpu.state().x[9] = 0x2400;
+        Svc("crypto_aes128", m, 20);
+        const u8 want[16] = {0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a};
+        auto& v = m.cpu.state().vreg;
+        bool enc = true, dec = true;
+        for (int i = 0; i < 16; ++i) {
+            enc &= static_cast<u8>(v[0][i / 8] >> (8 * (i % 8))) == want[i];
+            dec &= static_cast<u8>(v[1][i / 8] >> (8 * (i % 8))) == static_cast<u8>(i * 0x11);
+        }
+        CHECK(enc, "AES-128 FIPS-197 C.1 ciphertext: %016llx %016llx", (unsigned long long)v[0][0], (unsigned long long)v[0][1]);
+        CHECK(dec, "AESD/AESIMC decrypt back to the plaintext: %016llx %016llx", (unsigned long long)v[1][0], (unsigned long long)v[1][1]);
+    }
+}
+
 void TestPrograms() {
     {   Machine m; Svc("sum_loop", m, 7);
         CHECK(m.cpu.state().x[0] == 55 && m.cpu.state().x[1] == 0, "sum 1..10 = %llu", (unsigned long long)m.cpu.state().x[0]);
@@ -363,7 +452,7 @@ void TestPrograms() {
         CHECK(h.reason == Halt::MemoryFault && h.access == Access::Execute && h.addr == (0x7000ull << 16), "fetch fault: reason %d addr %llx", (int)h.reason, (unsigned long long)h.addr); }
     {   Machine m; m.Load(Prog("simd_unsupported").words);
         const auto h = m.cpu.Run(100);
-        CHECK(h.reason == Halt::Unsupported && std::string(h.what).rfind("Cryptographic", 0) == 0 && m.cpu.state().x[0] == 1, "unsupported SIMD-space instruction is reported, not skipped: reason %d (%s) x0=%llu", (int)h.reason, h.what, (unsigned long long)m.cpu.state().x[0]); }
+        CHECK(h.reason == Halt::Unsupported && std::string(h.what).find("three-register extension") != std::string::npos && m.cpu.state().x[0] == 1, "unsupported SIMD-space instruction is reported, not skipped: reason %d (%s) x0=%llu", (int)h.reason, h.what, (unsigned long long)m.cpu.state().x[0]); }
     {   Machine m; m.Load(Prog("brk").words);
         const auto h = m.cpu.Run(100);
         CHECK(h.reason == Halt::Brk && h.imm == 0x123, "brk: reason %d imm %x", (int)h.reason, h.imm); }
@@ -384,6 +473,7 @@ void TestPrograms() {
 int main() {
     TestBitmaskImmediates();
     TestAlu();
+    TestCrypto();
     TestPrograms();
     std::printf("%d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

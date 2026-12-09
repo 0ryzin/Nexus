@@ -69,6 +69,7 @@ enum class VClass : u8 {
     ScalarCopy, ScalarThreeSame, ScalarTwoRegMisc, ScalarPairwise, ScalarThreeDifferent,
     ScalarShiftImm, ScalarIndexed,
     LdStMulti, LdStSingle,
+    CryptoAES, CryptoSHA3, CryptoSHA2, // Cryptography Extension (present on the Switch's Cortex-A57)
 };
 
 enum class Index : u8 { Offset, PostIndex, PreIndex };

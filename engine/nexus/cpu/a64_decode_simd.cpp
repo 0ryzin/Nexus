@@ -187,7 +187,7 @@ Inst DecodeThreeDifferent(u32 w) {
     if (opcode == 14) { // PMULL
         if (u) return Undef(w);
         if (size == 0) return Ok(w, "simd three different", VClass::ThreeDifferent);
-        return size == 3 ? Unsup(w, "PMULL (64-bit polynomial, crypto extension)") : Undef(w);
+        return size == 3 ? Ok(w, "simd three different", VClass::ThreeDifferent) : Undef(w); // 64-bit: Cryptography Extension
     }
     if (opcode > 14 || size == 3) return Undef(w);
     if ((opcode == 9 || opcode == 11 || opcode == 13) && (u || size == 0)) return Undef(w);
@@ -425,9 +425,25 @@ Inst DecodeSimdLdSt(u32 w) { return DecodeSimdLdStImpl(w); }
 Inst DecodeSimd(u32 w) {
     const u32 op0 = Bits(w, 31, 28), op1 = Bits(w, 24, 23), op2 = Bits(w, 22, 19), op3 = Bits(w, 18, 10);
     // Advanced SIMD scalar groups and cryptography: recognised, not implemented yet
-    if (M(op0, "0100") && M(op1, "0x") && M(op2, "x101") && M(op3, "00xxxxx10")) return Unsup(w, "Cryptographic AES");
-    if (M(op0, "0101") && M(op1, "0x") && M(op2, "x0xx") && M(op3, "xxx0xxx00")) return Unsup(w, "Cryptographic three-register SHA");
-    if (M(op0, "0101") && M(op1, "0x") && M(op2, "x101") && M(op3, "00xxxxx10")) return Unsup(w, "Cryptographic two-register SHA");
+    // Cryptography Extension (Arm ARM C4.1.95-97): size must be 00; unallocated opcodes are undefined.
+    if (M(op0, "0100") && M(op1, "0x") && M(op2, "x101") && M(op3, "00xxxxx10")) {
+        const u32 opc = Bits(w, 16, 12);
+        if (Bits(w, 23, 22) != 0 || opc < 4 || opc > 7) return Undef(w);
+        static const char* const n[] = {"aese", "aesd", "aesmc", "aesimc"};
+        return Ok(w, n[opc - 4], VClass::CryptoAES);
+    }
+    if (M(op0, "0101") && M(op1, "0x") && M(op2, "x0xx") && M(op3, "xxx0xxx00")) {
+        const u32 opc = Bits(w, 14, 12);
+        if (Bits(w, 23, 22) != 0 || opc == 7) return Undef(w);
+        static const char* const n[] = {"sha1c", "sha1p", "sha1m", "sha1su0", "sha256h", "sha256h2", "sha256su1"};
+        return Ok(w, n[opc], VClass::CryptoSHA3);
+    }
+    if (M(op0, "0101") && M(op1, "0x") && M(op2, "x101") && M(op3, "00xxxxx10")) {
+        const u32 opc = Bits(w, 16, 12);
+        if (Bits(w, 23, 22) != 0 || opc > 2) return Undef(w);
+        static const char* const n[] = {"sha1h", "sha1su1", "sha256su0"};
+        return Ok(w, n[opc], VClass::CryptoSHA2);
+    }
     if (M(op0, "01x1")) {
         if (M(op1, "00") && M(op2, "00xx") && M(op3, "xxx0xxxx1")) return DecodeScalarCopy(w);
         if (M(op1, "0x") && M(op2, "10xx") && M(op3, "xxx00xxx1")) return Unsup(w, "Advanced SIMD scalar three same FP16");

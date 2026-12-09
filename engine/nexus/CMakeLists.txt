@@ -15,7 +15,7 @@ else()
   set(NEXUS_WARNINGS -Wall -Wextra)
 endif()
 
-add_library(nexus_cpu STATIC cpu/a64_decode.cpp cpu/a64_decode_simd.cpp cpu/a64_interp.cpp cpu/a64_simd.cpp cpu/softfloat.cpp)
+add_library(nexus_cpu STATIC cpu/a64_decode.cpp cpu/a64_decode_simd.cpp cpu/a64_interp.cpp cpu/a64_simd.cpp cpu/a64_crypto.cpp cpu/softfloat.cpp)
 target_include_directories(nexus_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_cpu PRIVATE ${NEXUS_WARNINGS})
 

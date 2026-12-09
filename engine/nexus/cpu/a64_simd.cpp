@@ -4,6 +4,7 @@
 // single/double FP), copy (DUP/INS/SMOV/UMOV), modified immediate, permute (ZIP/UZP/TRN), EXT.
 // Anything the decoder accepts but this file does not implement yet halts as Unsupported.
 #include "cpu/a64_interp.h"
+#include "cpu/a64_crypto.h"
 #include "cpu/softfloat.h"
 #include <cstring>
 
@@ -143,6 +144,34 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
     bool write_dest = true;
 
     switch (vc) {
+    case VClass::CryptoAES: {
+        std::memcpy(r, d, 16);
+        switch ((w >> 12) & 31) {
+        case 4: crypto::Aese(r, a); break;
+        case 5: crypto::Aesd(r, a); break;
+        case 6: crypto::Aesmc(r, a); break;
+        default: crypto::Aesimc(r, a); break;
+        }
+        break;
+    }
+    case VClass::CryptoSHA3: {
+        std::memcpy(r, d, 16);
+        const unsigned opc = (w >> 12) & 7;
+        if (opc <= 2) crypto::Sha1Hash(static_cast<int>(opc), r, a, b);
+        else if (opc == 3) crypto::Sha1Su0(r, a, b);
+        else if (opc == 6) crypto::Sha256Su1(r, a, b);
+        else crypto::Sha256H(r, a, b, opc == 4);
+        break;
+    }
+    case VClass::CryptoSHA2: {
+        std::memcpy(r, d, 16);
+        switch ((w >> 12) & 31) {
+        case 0: crypto::Sha1H(r, a); break;
+        case 1: crypto::Sha1Su1(r, a); break;
+        default: crypto::Sha256Su0(r, a); break;
+        }
+        break;
+    }
     case VClass::ThreeSame: {
         const unsigned opcode = (w >> 11) & 31;
         if (opcode == 3) { // logical; Q selects 8B/16B
@@ -573,6 +602,13 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
                 SetLane(tmp, eb, k, static_cast<u64>(t >> bits) & Mask(bits));
             }
             if (q) { std::memcpy(r, d, 8); std::memcpy(r + 8, tmp, 8); } else std::memcpy(r, tmp, 8);
+            break;
+        }
+        if (opcode == 14 && size == 3) { // PMULL/PMULL2 .1Q (Cryptography Extension)
+            u64 x, y;
+            std::memcpy(&x, an, 8);
+            std::memcpy(&y, bm, 8);
+            crypto::Pmull64(r, x, y);
             break;
         }
         if (opcode == 14) { // PMULL (8-bit)

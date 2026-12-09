@@ -237,7 +237,7 @@ static void TestClassify() {
     CHECK(e.event == GuestEvent::UndefinedInstruction && c.pc == 0x1000, "udf");
     c.pc += 4;
     e = RunSlice(core, c, 100);
-    CHECK(e.event == GuestEvent::NotImplementedInstruction && c.pc == 0x1004, "unimplemented (crypto) is a NEXUS gap");
+    CHECK(e.event == GuestEvent::NotImplementedInstruction && c.pc == 0x1004, "unimplemented (an LSE atomic) is a NEXUS gap");
     c.pc += 4;
     e = RunSlice(core, c, 100);
     CHECK(e.event == GuestEvent::Breakpoint && e.halt.imm == 0x55, "brk");

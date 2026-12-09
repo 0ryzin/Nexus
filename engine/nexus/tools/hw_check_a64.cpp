@@ -34,28 +34,35 @@ struct Out {
     u64 lo = 0, hi = 0;
     u32 fpsr = 0;
 };
-using NativeFn = Out (*)(u64, u64, u64, u32);
 
 // Runs `.inst WORD` with V1, V2, V3 = inputs (upper halves zero), V0 = all ones beforehand.
+using NativeFn = Out (*)(const u64* in, u32 fpcr);
+
+// Runs `.inst WORD` with V1, V2, V3 = in[0..5] (low, high) and V0 = in[6..7] beforehand.
 #define NATIVE(WORD)                                                                                  \
-    [](u64 a, u64 b, u64 c, u32 fpcr) -> Out {                                                       \
+    [](const u64* in, u32 fpcr) -> Out {                                                              \
         Out o;                                                                                        \
         u64 s = 0;                                                                                    \
         asm volatile("msr fpcr, %[fc]\n\tmsr fpsr, xzr\n\t"                                           \
-                     "fmov d1, %[a]\n\tfmov d2, %[b]\n\tfmov d3, %[c]\n\t"                            \
-                     "movi v0.2d, #0xffffffffffffffff\n\t"                                            \
+                     "fmov d1, %[a0]\n\tmov v1.d[1], %[a1]\n\t"                                       \
+                     "fmov d2, %[b0]\n\tmov v2.d[1], %[b1]\n\t"                                       \
+                     "fmov d3, %[c0]\n\tmov v3.d[1], %[c1]\n\t"                                       \
+                     "fmov d0, %[z0]\n\tmov v0.d[1], %[z1]\n\t"                                       \
                      ".inst " #WORD "\n\t"                                                            \
                      "mrs %[s], fpsr\n\tmsr fpcr, xzr\n\t"                                            \
                      "fmov %[lo], d0\n\tmov %[hi], v0.d[1]\n\t"                                       \
                      : [lo] "=&r"(o.lo), [hi] "=&r"(o.hi), [s] "=&r"(s)                               \
-                     : [a] "r"(a), [b] "r"(b), [c] "r"(c), [fc] "r"(u64{fpcr})                        \
+                     : [a0] "r"(in[0]), [a1] "r"(in[1]), [b0] "r"(in[2]), [b1] "r"(in[3]),            \
+                       [c0] "r"(in[4]), [c1] "r"(in[5]), [z0] "r"(in[6]), [z1] "r"(in[7]),            \
+                       [fc] "r"(u64{fpcr})                                                            \
                      : "v0", "v1", "v2", "v3", "memory");                                             \
         o.fpsr = static_cast<u32>(s);                                                                 \
         return o;                                                                                     \
     }
 
-enum class In : u8 { H, S, D, S2, U2, B }; // input element format (S2: two single lanes, U2: two u32,
-                                            // B: 64 integer bits with lane-boundary values mixed in)
+enum class In : u8 { H, S, D, S2, U2, B, Q }; // input element format (S2: two single lanes, U2: two u32,
+                                            // B: 64 integer bits with lane-boundary values mixed in,
+                                            // Q: 128 random bits, destination random too)
 
 struct Case {
     const char* name;
@@ -102,6 +109,23 @@ const Case kCases[] = {
     {"fcvt s0, h1", 0x1ee24020, In::H, 1, false, NATIVE(0x1ee24020)},
     {"fcvt h0, d1", 0x1e63c020, In::D, 1, false, NATIVE(0x1e63c020)},
     {"fcvtxn s0, d1", 0x7e616820, In::D, 1, false, NATIVE(0x7e616820)},
+    // Cryptography Extension (128-bit operands; these also read the destination)
+    {"aese v0.16b, v1.16b", 0x4e284820, In::Q, 3, false, NATIVE(0x4e284820)},
+    {"aesd v0.16b, v1.16b", 0x4e285820, In::Q, 3, false, NATIVE(0x4e285820)},
+    {"aesmc v0.16b, v1.16b", 0x4e286820, In::Q, 3, false, NATIVE(0x4e286820)},
+    {"aesimc v0.16b, v1.16b", 0x4e287820, In::Q, 3, false, NATIVE(0x4e287820)},
+    {"sha1c q0, s1, v2.4s", 0x5e020020, In::Q, 3, false, NATIVE(0x5e020020)},
+    {"sha1p q0, s1, v2.4s", 0x5e021020, In::Q, 3, false, NATIVE(0x5e021020)},
+    {"sha1m q0, s1, v2.4s", 0x5e022020, In::Q, 3, false, NATIVE(0x5e022020)},
+    {"sha1su0 v0.4s, v1.4s, v2.4s", 0x5e023020, In::Q, 3, false, NATIVE(0x5e023020)},
+    {"sha1h s0, s1", 0x5e280820, In::Q, 3, false, NATIVE(0x5e280820)},
+    {"sha1su1 v0.4s, v1.4s", 0x5e281820, In::Q, 3, false, NATIVE(0x5e281820)},
+    {"sha256h q0, q1, v2.4s", 0x5e024020, In::Q, 3, false, NATIVE(0x5e024020)},
+    {"sha256h2 q0, q1, v2.4s", 0x5e025020, In::Q, 3, false, NATIVE(0x5e025020)},
+    {"sha256su0 v0.4s, v1.4s", 0x5e282820, In::Q, 3, false, NATIVE(0x5e282820)},
+    {"sha256su1 v0.4s, v1.4s, v2.4s", 0x5e026020, In::Q, 3, false, NATIVE(0x5e026020)},
+    {"pmull v0.1q, v1.1d, v2.1d", 0x0ee2e020, In::Q, 3, false, NATIVE(0x0ee2e020)},
+    {"pmull2 v0.1q, v1.2d, v2.2d", 0x4ee2e020, In::Q, 3, false, NATIVE(0x4ee2e020)},
     // Advanced SIMD and further FP: conversions, rounding, pairwise, saturating integer, permutes.
     {"fcvtn v0.4h, v1.4s", 0x0e216820, In::S2, 3, false, NATIVE(0x0e216820)},
     {"fcvtl v0.2d, v1.2s", 0x0e617820, In::S2, 3, false, NATIVE(0x0e617820)},
@@ -213,6 +237,7 @@ u64 Pack(In in, std::mt19937_64& r) {
     case In::S: return RandomFloat(r, 32);
     case In::D: return RandomFloat(r, 64);
     case In::S2: return RandomFloat(r, 32) | (RandomFloat(r, 32) << 32);
+    case In::Q: return r();
     case In::B: {
         static const u8 edge[] = {0x00, 0x01, 0x7F, 0x80, 0x81, 0xFE, 0xFF};
         u64 v = r();
@@ -232,14 +257,12 @@ struct Nexus {
     FlatMemory mem{0x1000, 0x1000};
     cpu::Interpreter cpu{mem};
     Nexus() { cpu.features.fp16 = false; } // Cortex-A57: no half-precision arithmetic
-    Out Run(u32 word, u64 a, u64 b, u64 c, u32 fpcr) {
+    Out Run(u32 word, const u64* in, u32 fpcr) {
         mem.WriteValue<u32>(0x1000, word);
         auto& s = cpu.state();
         s.pc = 0x1000;
-        s.vreg[0][0] = s.vreg[0][1] = ~u64{0};
-        s.vreg[1][0] = a; s.vreg[1][1] = 0;
-        s.vreg[2][0] = b; s.vreg[2][1] = 0;
-        s.vreg[3][0] = c; s.vreg[3][1] = 0;
+        for (int k = 0; k < 3; ++k) { s.vreg[k + 1][0] = in[2 * k]; s.vreg[k + 1][1] = in[2 * k + 1]; }
+        s.vreg[0][0] = in[6]; s.vreg[0][1] = in[7];
         s.fpcr = fpcr;
         s.fpsr = 0;
         const auto h = cpu.Step();
@@ -265,13 +288,17 @@ int main(int argc, char** argv) {
     for (const Case& k : kCases) {
         long n = 0, bad = 0;
         auto one = [&](u64 a, u64 b, u64 c, u32 fpcr) {
-            const Out hw = k.native(a, b, c, fpcr);
-            const Out me = nx.Run(k.word, a, b, c, fpcr);
+            // 64-bit operands (upper halves zero, destination all ones) unless the case is 128-bit
+            u64 in[8] = {a, 0, b, 0, c, 0, ~u64{0}, ~u64{0}};
+            if (k.in == In::Q) for (u64& x : in) x = rng();
+            const Out hw = k.native(in, fpcr);
+            const Out me = nx.Run(k.word, in, fpcr);
             ++n;
             if (hw.lo != me.lo || hw.hi != me.hi || (hw.fpsr & kFpsrCompare) != (me.fpsr & kFpsrCompare)) {
                 if (++bad <= 6)
-                    std::printf("MISMATCH %-28s in %016llx %016llx %016llx fpcr %08x | hw %016llx:%016llx fpsr %08x | nexus %016llx:%016llx fpsr %08x\n",
-                                k.name, (unsigned long long)a, (unsigned long long)b, (unsigned long long)c, fpcr,
+                    std::printf("MISMATCH %-28s in %016llx:%016llx %016llx:%016llx %016llx:%016llx d %016llx:%016llx fpcr %08x | hw %016llx:%016llx fpsr %08x | nexus %016llx:%016llx fpsr %08x\n",
+                                k.name, (unsigned long long)in[1], (unsigned long long)in[0], (unsigned long long)in[3], (unsigned long long)in[2],
+                                (unsigned long long)in[5], (unsigned long long)in[4], (unsigned long long)in[7], (unsigned long long)in[6], fpcr,
                                 (unsigned long long)hw.hi, (unsigned long long)hw.lo, hw.fpsr & kFpsrCompare,
                                 (unsigned long long)me.hi, (unsigned long long)me.lo, me.fpsr & kFpsrCompare);
             }

@@ -323,10 +323,303 @@ progs["fault_fetch"] = """
     movz x9, #0x7000, lsl #16
     br x9
 """
+progs["crypto_aes128"] = """
+    // FIPS-197 Appendix C.1 (AES-128): plaintext in v0, round keys at x1 (11 x 16 bytes)
+    .arch_extension aes
+    movz x1, #0x2000
+    ld1 {v0.16b}, [x9]
+    ld1 {v16.16b, v17.16b, v18.16b, v19.16b}, [x1], #64
+    ld1 {v20.16b, v21.16b, v22.16b, v23.16b}, [x1], #64
+    ld1 {v24.16b, v25.16b, v26.16b}, [x1]
+    aese v0.16b, v16.16b
+    aesmc v0.16b, v0.16b
+    aese v0.16b, v17.16b
+    aesmc v0.16b, v0.16b
+    aese v0.16b, v18.16b
+    aesmc v0.16b, v0.16b
+    aese v0.16b, v19.16b
+    aesmc v0.16b, v0.16b
+    aese v0.16b, v20.16b
+    aesmc v0.16b, v0.16b
+    aese v0.16b, v21.16b
+    aesmc v0.16b, v0.16b
+    aese v0.16b, v22.16b
+    aesmc v0.16b, v0.16b
+    aese v0.16b, v23.16b
+    aesmc v0.16b, v0.16b
+    aese v0.16b, v24.16b
+    aesmc v0.16b, v0.16b
+    aese v0.16b, v25.16b
+    eor v0.16b, v0.16b, v26.16b
+    // decrypt again (equivalent inverse cipher: AESIMC applied to round keys 1-9)
+    mov v1.16b, v0.16b
+    aesd v1.16b, v26.16b
+    aesimc v1.16b, v1.16b
+    aesimc v27.16b, v25.16b
+    aesd v1.16b, v27.16b
+    aesimc v1.16b, v1.16b
+    aesimc v27.16b, v24.16b
+    aesd v1.16b, v27.16b
+    aesimc v1.16b, v1.16b
+    aesimc v27.16b, v23.16b
+    aesd v1.16b, v27.16b
+    aesimc v1.16b, v1.16b
+    aesimc v27.16b, v22.16b
+    aesd v1.16b, v27.16b
+    aesimc v1.16b, v1.16b
+    aesimc v27.16b, v21.16b
+    aesd v1.16b, v27.16b
+    aesimc v1.16b, v1.16b
+    aesimc v27.16b, v20.16b
+    aesd v1.16b, v27.16b
+    aesimc v1.16b, v1.16b
+    aesimc v27.16b, v19.16b
+    aesd v1.16b, v27.16b
+    aesimc v1.16b, v1.16b
+    aesimc v27.16b, v18.16b
+    aesd v1.16b, v27.16b
+    aesimc v1.16b, v1.16b
+    aesimc v27.16b, v17.16b
+    aesd v1.16b, v27.16b
+    eor v1.16b, v1.16b, v16.16b
+    svc #20
+"""
+progs["crypto_sha256"] = """
+    .arch_extension sha2
+    ld1 {v0.4s, v1.4s}, [x1]
+    ld1 {v16.16b, v17.16b, v18.16b, v19.16b}, [x2]
+    rev32 v16.16b, v16.16b
+    rev32 v17.16b, v17.16b
+    rev32 v18.16b, v18.16b
+    rev32 v19.16b, v19.16b
+    mov v2.16b, v0.16b
+    mov v3.16b, v1.16b
+    ld1 {v4.4s}, [x3], #16
+    add v5.4s, v16.4s, v4.4s
+    mov v6.16b, v0.16b
+    sha256h q0, q1, v5.4s
+    sha256h2 q1, q6, v5.4s
+    sha256su0 v16.4s, v17.4s
+    sha256su1 v16.4s, v18.4s, v19.4s
+    ld1 {v4.4s}, [x3], #16
+    add v5.4s, v17.4s, v4.4s
+    mov v6.16b, v0.16b
+    sha256h q0, q1, v5.4s
+    sha256h2 q1, q6, v5.4s
+    sha256su0 v17.4s, v18.4s
+    sha256su1 v17.4s, v19.4s, v16.4s
+    ld1 {v4.4s}, [x3], #16
+    add v5.4s, v18.4s, v4.4s
+    mov v6.16b, v0.16b
+    sha256h q0, q1, v5.4s
+    sha256h2 q1, q6, v5.4s
+    sha256su0 v18.4s, v19.4s
+    sha256su1 v18.4s, v16.4s, v17.4s
+    ld1 {v4.4s}, [x3], #16
+    add v5.4s, v19.4s, v4.4s
+    mov v6.16b, v0.16b
+    sha256h q0, q1, v5.4s
+    sha256h2 q1, q6, v5.4s
+    sha256su0 v19.4s, v16.4s
+    sha256su1 v19.4s, v17.4s, v18.4s
+    ld1 {v4.4s}, [x3], #16
+    add v5.4s, v16.4s, v4.4s
+    mov v6.16b, v0.16b
+    sha256h q0, q1, v5.4s
+    sha256h2 q1, q6, v5.4s
+    sha256su0 v16.4s, v17.4s
+    sha256su1 v16.4s, v18.4s, v19.4s
+    ld1 {v4.4s}, [x3], #16
+    add v5.4s, v17.4s, v4.4s
+    mov v6.16b, v0.16b
+    sha256h q0, q1, v5.4s
+    sha256h2 q1, q6, v5.4s
+    sha256su0 v17.4s, v18.4s
+    sha256su1 v17.4s, v19.4s, v16.4s
+    ld1 {v4.4s}, [x3], #16
+    add v5.4s, v18.4s, v4.4s
+    mov v6.16b, v0.16b
+    sha256h q0, q1, v5.4s
+    sha256h2 q1, q6, v5.4s
+    sha256su0 v18.4s, v19.4s
+    sha256su1 v18.4s, v16.4s, v17.4s
+    ld1 {v4.4s}, [x3], #16
+    add v5.4s, v19.4s, v4.4s
+    mov v6.16b, v0.16b
+    sha256h q0, q1, v5.4s
+    sha256h2 q1, q6, v5.4s
+    sha256su0 v19.4s, v16.4s
+    sha256su1 v19.4s, v17.4s, v18.4s
+    ld1 {v4.4s}, [x3], #16
+    add v5.4s, v16.4s, v4.4s
+    mov v6.16b, v0.16b
+    sha256h q0, q1, v5.4s
+    sha256h2 q1, q6, v5.4s
+    sha256su0 v16.4s, v17.4s
+    sha256su1 v16.4s, v18.4s, v19.4s
+    ld1 {v4.4s}, [x3], #16
+    add v5.4s, v17.4s, v4.4s
+    mov v6.16b, v0.16b
+    sha256h q0, q1, v5.4s
+    sha256h2 q1, q6, v5.4s
+    sha256su0 v17.4s, v18.4s
+    sha256su1 v17.4s, v19.4s, v16.4s
+    ld1 {v4.4s}, [x3], #16
+    add v5.4s, v18.4s, v4.4s
+    mov v6.16b, v0.16b
+    sha256h q0, q1, v5.4s
+    sha256h2 q1, q6, v5.4s
+    sha256su0 v18.4s, v19.4s
+    sha256su1 v18.4s, v16.4s, v17.4s
+    ld1 {v4.4s}, [x3], #16
+    add v5.4s, v19.4s, v4.4s
+    mov v6.16b, v0.16b
+    sha256h q0, q1, v5.4s
+    sha256h2 q1, q6, v5.4s
+    sha256su0 v19.4s, v16.4s
+    sha256su1 v19.4s, v17.4s, v18.4s
+    ld1 {v4.4s}, [x3], #16
+    add v5.4s, v16.4s, v4.4s
+    mov v6.16b, v0.16b
+    sha256h q0, q1, v5.4s
+    sha256h2 q1, q6, v5.4s
+    ld1 {v4.4s}, [x3], #16
+    add v5.4s, v17.4s, v4.4s
+    mov v6.16b, v0.16b
+    sha256h q0, q1, v5.4s
+    sha256h2 q1, q6, v5.4s
+    ld1 {v4.4s}, [x3], #16
+    add v5.4s, v18.4s, v4.4s
+    mov v6.16b, v0.16b
+    sha256h q0, q1, v5.4s
+    sha256h2 q1, q6, v5.4s
+    ld1 {v4.4s}, [x3], #16
+    add v5.4s, v19.4s, v4.4s
+    mov v6.16b, v0.16b
+    sha256h q0, q1, v5.4s
+    sha256h2 q1, q6, v5.4s
+    add v0.4s, v0.4s, v2.4s
+    add v1.4s, v1.4s, v3.4s
+    st1 {v0.4s, v1.4s}, [x1]
+    svc #21
+"""
+progs["crypto_sha1"] = """
+    .arch_extension sha2
+    ld1 {v0.4s}, [x1]
+    ldr s1, [x1, #16]
+    ld1 {v16.16b, v17.16b, v18.16b, v19.16b}, [x2]
+    rev32 v16.16b, v16.16b
+    rev32 v17.16b, v17.16b
+    rev32 v18.16b, v18.16b
+    rev32 v19.16b, v19.16b
+    ld1r {v20.4s}, [x3], #4
+    ld1r {v21.4s}, [x3], #4
+    ld1r {v22.4s}, [x3], #4
+    ld1r {v23.4s}, [x3], #4
+    mov v2.16b, v0.16b
+    mov v3.16b, v1.16b
+    add v5.4s, v16.4s, v20.4s
+    sha1h s7, s0
+    sha1c q0, s1, v5.4s
+    sha1su0 v16.4s, v17.4s, v18.4s
+    sha1su1 v16.4s, v19.4s
+    add v5.4s, v17.4s, v20.4s
+    sha1h s1, s0
+    sha1c q0, s7, v5.4s
+    sha1su0 v17.4s, v18.4s, v19.4s
+    sha1su1 v17.4s, v16.4s
+    add v5.4s, v18.4s, v20.4s
+    sha1h s7, s0
+    sha1c q0, s1, v5.4s
+    sha1su0 v18.4s, v19.4s, v16.4s
+    sha1su1 v18.4s, v17.4s
+    add v5.4s, v19.4s, v20.4s
+    sha1h s1, s0
+    sha1c q0, s7, v5.4s
+    sha1su0 v19.4s, v16.4s, v17.4s
+    sha1su1 v19.4s, v18.4s
+    add v5.4s, v16.4s, v20.4s
+    sha1h s7, s0
+    sha1c q0, s1, v5.4s
+    sha1su0 v16.4s, v17.4s, v18.4s
+    sha1su1 v16.4s, v19.4s
+    add v5.4s, v17.4s, v21.4s
+    sha1h s1, s0
+    sha1p q0, s7, v5.4s
+    sha1su0 v17.4s, v18.4s, v19.4s
+    sha1su1 v17.4s, v16.4s
+    add v5.4s, v18.4s, v21.4s
+    sha1h s7, s0
+    sha1p q0, s1, v5.4s
+    sha1su0 v18.4s, v19.4s, v16.4s
+    sha1su1 v18.4s, v17.4s
+    add v5.4s, v19.4s, v21.4s
+    sha1h s1, s0
+    sha1p q0, s7, v5.4s
+    sha1su0 v19.4s, v16.4s, v17.4s
+    sha1su1 v19.4s, v18.4s
+    add v5.4s, v16.4s, v21.4s
+    sha1h s7, s0
+    sha1p q0, s1, v5.4s
+    sha1su0 v16.4s, v17.4s, v18.4s
+    sha1su1 v16.4s, v19.4s
+    add v5.4s, v17.4s, v21.4s
+    sha1h s1, s0
+    sha1p q0, s7, v5.4s
+    sha1su0 v17.4s, v18.4s, v19.4s
+    sha1su1 v17.4s, v16.4s
+    add v5.4s, v18.4s, v22.4s
+    sha1h s7, s0
+    sha1m q0, s1, v5.4s
+    sha1su0 v18.4s, v19.4s, v16.4s
+    sha1su1 v18.4s, v17.4s
+    add v5.4s, v19.4s, v22.4s
+    sha1h s1, s0
+    sha1m q0, s7, v5.4s
+    sha1su0 v19.4s, v16.4s, v17.4s
+    sha1su1 v19.4s, v18.4s
+    add v5.4s, v16.4s, v22.4s
+    sha1h s7, s0
+    sha1m q0, s1, v5.4s
+    sha1su0 v16.4s, v17.4s, v18.4s
+    sha1su1 v16.4s, v19.4s
+    add v5.4s, v17.4s, v22.4s
+    sha1h s1, s0
+    sha1m q0, s7, v5.4s
+    sha1su0 v17.4s, v18.4s, v19.4s
+    sha1su1 v17.4s, v16.4s
+    add v5.4s, v18.4s, v22.4s
+    sha1h s7, s0
+    sha1m q0, s1, v5.4s
+    sha1su0 v18.4s, v19.4s, v16.4s
+    sha1su1 v18.4s, v17.4s
+    add v5.4s, v19.4s, v23.4s
+    sha1h s1, s0
+    sha1p q0, s7, v5.4s
+    sha1su0 v19.4s, v16.4s, v17.4s
+    sha1su1 v19.4s, v18.4s
+    add v5.4s, v16.4s, v23.4s
+    sha1h s7, s0
+    sha1p q0, s1, v5.4s
+    add v5.4s, v17.4s, v23.4s
+    sha1h s1, s0
+    sha1p q0, s7, v5.4s
+    add v5.4s, v18.4s, v23.4s
+    sha1h s7, s0
+    sha1p q0, s1, v5.4s
+    add v5.4s, v19.4s, v23.4s
+    sha1h s1, s0
+    sha1p q0, s7, v5.4s
+    add v0.4s, v0.4s, v2.4s
+    add v1.4s, v1.4s, v3.4s
+    st1 {v0.4s}, [x1]
+    str s1, [x1, #16]
+    svc #22
+"""
 progs["simd_unsupported"] = """
     mov x0, #1
-    .arch_extension aes
-    aese v0.16b, v1.16b
+    .arch_extension dotprod
+    sdot v0.4s, v1.16b, v2.16b
     mov x0, #2
 """
 # kernel layer tests (tests/test_kernel.cpp)
@@ -347,8 +640,8 @@ progs["kernel_faults"] = """
 """
 progs["kernel_insn"] = """
     udf #1
-    .arch_extension aes
-    aese v0.16b, v1.16b
+    .arch_extension lse
+    ldadd w0, w1, [x2]
     brk #0x55
 """
 progs["brk"] = """

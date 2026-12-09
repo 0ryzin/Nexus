@@ -18,7 +18,13 @@ def word():
     w = rnd.getrandbits(32)
     return (w & ~(0b1111 << 25)) | (cls << 25)
 
-words = sorted({word() for _ in range(count)})
+words = {word() for _ in range(count)}
+# Exhaustive over bits 23-10 for the top bytes holding the Cryptography Extension (AES 0x4E, SHA
+# 0x5E) and PMULL .1Q (0x0E/0x4E), which random words almost never reach; register fields random.
+for top in (0x0E, 0x4E, 0x5E):
+    for mid in range(1 << 14):
+        words.add((top << 24) | (mid << 10) | rnd.getrandbits(10))
+words = sorted(words)
 inp = "\n".join("%08x" % w for w in words) + "\n"
 mine = {}
 for l in subprocess.run([binary], input=inp, capture_output=True, text=True, check=True).stdout.splitlines():
@@ -28,7 +34,7 @@ for l in subprocess.run([binary], input=inp, capture_output=True, text=True, che
 def llvm_valid(batch):
     """word -> (disassembly or None if invalid, unpredictable flag)"""
     src = "\n".join(" ".join("0x%02x" % ((w >> (8 * k)) & 255) for k in range(4)) for w in batch) + "\n"
-    r = subprocess.run(["llvm-mc", "-triple=aarch64", "-mattr=+v8.5a,+crc,+lse,+rcpc,+fullfp16,+sve", "--disassemble"],
+    r = subprocess.run(["llvm-mc", "-triple=aarch64", "-mattr=+v8.5a,+crc,+lse,+rcpc,+fullfp16,+sve,+aes,+sha2", "--disassemble"],
                        input=src, capture_output=True, text=True)
     insn = [l.strip() for l in r.stdout.splitlines() if l.strip() and not l.strip().startswith(".text")]
     bad, unpred = set(), set()
