@@ -12,7 +12,7 @@ that runs games. It is not modified by this programme until a replacement assess
 ## Current position
 
 - **Branch** `android-dev`. Programme started at `672787f` (2026-12-09).
-- **Current step:** 3, dynamic recompiler, at its first stopping point: AArch64 and AArch32 front ends, register allocation, TLB memory path, kernel integration for both states; differential and mutation tested and benchmarked. Native FP/SIMD, block linking and the persistent cache are deferred (see Decisions). Next: step 4, Horizon services/IPC.
+- **Current step:** 3, dynamic recompiler, at its first stopping point: AArch64 and AArch32 front ends, register allocation, TLB memory path, kernel integration for both states; differential and mutation tested and benchmarked. Native FP/SIMD, block linking and the persistent cache are deferred (see Decisions). Now: step 4 (services, filesystem, loaders).
 - **Next files and tasks:** see "Step 2".
 
 ## Order of work
@@ -177,6 +177,25 @@ Plan (pipeline: guest -> decoder -> NEXUS IR -> passes -> x86-64 -> code cache):
   BX/BLX via the A32 interpreter): one Jit per process for both states, random differential tests
   (`jit_a32/t32_vs_interpreter`), 32-bit guest suite identical on the JIT; 2.6x to 12.1x over the
   A32 interpreter (docs/PERFORMANCE.md). Mutation-checked 16/16.
+
+## Step 4 (current): Horizon services, filesystem and loaders
+
+ETA given at the start (09 Dec 2026), in session time, rough:
+| Part | ETA |
+|---|---|
+| IPC completion (domains, TIPC, control) | ~2 h |
+| NSO/NPDM loading and an NSO guest test | ~3 h |
+| fsp-srv with SD card, RomFS and save data (backup rules apply) | ~6 h |
+| PFS0/HFS0/RomFS/NCA parsing and NCA crypto, with the user's keys at runtime and synthetic keys in tests | ~8 h |
+| NSP/XCI containers and updates/DLC layering | ~4 h |
+| The system services a commercial title asks for first (set, apm, am/applet, acc, time, hid stub-free subset, ...), driven by the gaps a real title reports | open-ended |
+
+**Blocker for commercial titles.** Games, keys and firmware stay on the user's computer, so
+commercial boot attempts must run there (or with files the user provides locally). This cloud
+workspace has none.
+
+- [x] IPC: CMIF domains (requests, input/output objects, Release), control commands 0-4, TIPC;
+  differentially tested against libnx (ctest `ipc_vs_libnx`, 21 checks, mutation-checked).
 
 ## Decisions taken (and why)
 

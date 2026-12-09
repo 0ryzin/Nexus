@@ -37,6 +37,53 @@ bool CmifContext::WriteOutBuffer(unsigned index, const void* data, size_t n, siz
     return true;
 }
 
+namespace {
+// Sends the reply: handles first (sessions are moved, kernel objects copied), then the raw data.
+// For CMIF, `raw_payload` is placed at the first 16-byte boundary (16 bytes of padding in total);
+// for TIPC it starts right after the header and handle descriptor.
+HandlerStatus Reply(Kernel& k, Process& p, Thread& t, const CmifContext& ctx, const std::vector<u8>& raw_payload, bool cmif,
+                    const std::vector<std::shared_ptr<ServiceObject>>& move_sessions, std::string& gap, const char* name) {
+    cpu::State& regs = t.context;
+    hipc::Message reply;
+    reply.type = hipc::MessageType::Invalid;
+    for (auto& o : ctx.out_copy) {
+        Handle nh = 0;
+        if (!p.handles.Add(o, &nh).ok()) { regs.x[0] = result::OutOfHandles.raw(); return HandlerStatus::Replied; }
+        reply.copy_handles.push_back(nh);
+    }
+    for (auto& s : move_sessions) {
+        const Handle nh = k.AddSessionHandle(p, s);
+        if (!nh) { regs.x[0] = result::OutOfHandles.raw(); return HandlerStatus::Replied; }
+        reply.move_handles.push_back(nh);
+    }
+    std::vector<u8> raw;
+    if (cmif) {
+        const u32 header_words = 2 + ((!reply.copy_handles.empty() || !reply.move_handles.empty())
+                                          ? 1 + static_cast<u32>(reply.copy_handles.size() + reply.move_handles.size()) : 0);
+        const u32 start = header_words * 4, aligned = (start + 15) & ~15u;
+        raw.assign(aligned - start, 0);
+        raw.insert(raw.end(), raw_payload.begin(), raw_payload.end());
+        raw.resize(raw.size() + (16 - (aligned - start)), 0);
+    } else {
+        raw = raw_payload;
+    }
+    raw.resize((raw.size() + 3) & ~size_t{3}, 0);
+    reply.raw.resize(raw.size() / 4);
+    if (!raw.empty()) std::memcpy(reply.raw.data(), raw.data(), raw.size());
+    u32 out[kIpcBufferSize / 4] = {};
+    u32 used = 0;
+    if (hipc::Build(reply, out, &used) != hipc::Error::None) {
+        gap = std::string("reply from ") + name + " does not fit the IPC buffer";
+        return HandlerStatus::NotImplemented;
+    }
+    p.memory->Write(t.tls_address, out, used * 4);
+    regs.x[0] = result::Success.raw();
+    return HandlerStatus::Replied;
+}
+
+void Append(std::vector<u8>& v, const void* d, size_t n) { v.insert(v.end(), static_cast<const u8*>(d), static_cast<const u8*>(d) + n); }
+} // namespace
+
 // Returns NotImplemented (with `gap`) when the request needs something NEXUS does not implement;
 // otherwise the reply is in the client's TLS buffer and W0 holds the SVC result.
 HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::string& gap) {
@@ -60,87 +107,166 @@ HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::s
         gap = "malformed HIPC message to " + std::string(session->service->Name());
         return HandlerStatus::NotImplemented;
     }
-    ServiceObject& svc = *session->service;
-    if (msg.type == hipc::MessageType::Close) {
-        k.Trace(std::string("ipc: session to ") + svc.Name() + " closed by the client");
+    ServiceObject& root = *session->service;
+    const u16 type = static_cast<u16>(msg.type);
+    if (msg.type == hipc::MessageType::Close || type == 15 /* TIPC close */) {
+        k.Trace(std::string("ipc: session to ") + root.Name() + " closed by the client");
         session->service.reset();
+        session->domain.reset();
         regs.x[0] = result::Success.raw();
         return HandlerStatus::Replied;
     }
+    const u8* bytes = reinterpret_cast<const u8*>(words);
+    const u32 raw_byte = msg.raw_offset * 4, raw_end = raw_byte + static_cast<u32>(msg.raw.size()) * 4;
+
+    // ---- TIPC: type = 16 + command, raw data = arguments; reply raw = result, output ----
+    if (type >= 16) {
+        CmifContext ctx(k, p, t, msg);
+        ctx.command = type - 16u;
+        ctx.tipc = true;
+        ctx.in.assign(bytes + raw_byte, bytes + raw_end);
+        ctx.client_pid = msg.send_pid ? p.process_id : 0;
+        if (root.Dispatch(ctx) == HandlerStatus::NotImplemented) {
+            gap = std::string(root.Name()) + " TIPC command " + std::to_string(ctx.command) + " is not implemented in NEXUS" +
+                  (ctx.gap.empty() ? "" : ": " + ctx.gap);
+            return HandlerStatus::NotImplemented;
+        }
+        k.Trace(std::string("ipc: ") + root.Name() + " TIPC command " + std::to_string(ctx.command) + " -> " + Hex(ctx.result.raw()));
+        std::vector<u8> raw;
+        const u32 rc = ctx.result.raw();
+        Append(raw, &rc, 4);
+        Append(raw, ctx.out.data(), ctx.out.size());
+        return Reply(k, p, t, ctx, raw, false, ctx.out_objects, gap, root.Name());
+    }
+
     const bool request = msg.type == hipc::MessageType::Request || msg.type == hipc::MessageType::RequestWithContext;
     const bool control = msg.type == hipc::MessageType::Control || msg.type == hipc::MessageType::ControlWithContext;
     if (!request && !control) {
-        gap = "HIPC message type " + std::to_string(static_cast<int>(msg.type)) + " to " + svc.Name();
+        gap = "HIPC message type " + std::to_string(type) + " to " + root.Name();
         return HandlerStatus::NotImplemented;
     }
-    // CMIF header: at the first 16-byte boundary of the raw data (relative to the message start).
-    const u32 raw_byte = msg.raw_offset * 4, raw_end = raw_byte + static_cast<u32>(msg.raw.size()) * 4;
-    const u32 cmif = (raw_byte + 15) & ~15u;
-    if (cmif + 16 > raw_end) {
-        gap = std::string("CMIF header missing in a message to ") + svc.Name();
+    // CMIF data: at the first 16-byte boundary of the raw data (relative to the message start).
+    u32 cmif = (raw_byte + 15) & ~15u;
+    u32 cmif_end = raw_end;
+    const bool domain_msg = request && session->domain;
+    ServiceObject* target = &root;
+    std::shared_ptr<ServiceObject> target_ref;
+    u32 domain_object = 0;
+    std::vector<std::shared_ptr<ServiceObject>> in_objects;
+    if (domain_msg) {
+        if (cmif + 16 > raw_end) { gap = std::string("domain header missing in a message to ") + root.Name(); return HandlerStatus::NotImplemented; }
+        const u8 kind = bytes[cmif], in_count = bytes[cmif + 1];
+        u16 payload = 0;
+        std::memcpy(&payload, bytes + cmif + 2, 2);
+        std::memcpy(&domain_object, bytes + cmif + 4, 4);
+        Domain& d = *session->domain;
+        auto it = d.objects.find(domain_object);
+        if (kind == 2) { // Release (close) one object of the domain; no reply data
+            if (it == d.objects.end()) {
+                gap = "domain Release of unknown object " + std::to_string(domain_object) + " on " + root.Name();
+                return HandlerStatus::NotImplemented;
+            }
+            k.Trace(std::string("ipc: domain object ") + std::to_string(domain_object) + " (" + it->second->Name() + ") released");
+            d.objects.erase(it);
+            CmifContext ctx(k, p, t, msg);
+            return Reply(k, p, t, ctx, std::vector<u8>(16, 0), true, {}, gap, root.Name());
+        }
+        if (kind != 1) { gap = "domain request kind " + std::to_string(kind) + " to " + root.Name(); return HandlerStatus::NotImplemented; }
+        if (it == d.objects.end()) {
+            gap = "domain request to unknown object " + std::to_string(domain_object) + " on " + root.Name();
+            return HandlerStatus::NotImplemented;
+        }
+        target_ref = it->second;
+        target = target_ref.get();
+        const u32 ids = cmif + 16 + payload;
+        if (ids + 4u * in_count > raw_end) { gap = std::string("domain message to ") + root.Name() + " larger than its raw data"; return HandlerStatus::NotImplemented; }
+        for (u32 i = 0; i < in_count; ++i) {
+            u32 id = 0;
+            std::memcpy(&id, bytes + ids + 4 * i, 4);
+            auto o = d.objects.find(id);
+            if (o == d.objects.end()) { gap = "domain input object " + std::to_string(id) + " unknown on " + root.Name(); return HandlerStatus::NotImplemented; }
+            in_objects.push_back(o->second);
+        }
+        cmif += 16;
+        cmif_end = cmif + payload;
+    }
+    if (cmif + 16 > cmif_end) {
+        gap = std::string("CMIF header missing in a message to ") + root.Name();
         return HandlerStatus::NotImplemented;
     }
-    const u8* bytes = reinterpret_cast<const u8*>(words);
     u32 magic, cmd;
     std::memcpy(&magic, bytes + cmif, 4);
     std::memcpy(&cmd, bytes + cmif + 8, 4);
     if (magic != kSfci) {
-        gap = std::string("message to ") + svc.Name() + " without the SFCI magic (domain messages are not implemented yet)";
+        gap = std::string("message to ") + target->Name() + " without the SFCI magic";
         return HandlerStatus::NotImplemented;
     }
     CmifContext ctx(k, p, t, msg);
     ctx.command = cmd;
-    ctx.in.assign(bytes + cmif + 16, bytes + raw_end);
+    ctx.in.assign(bytes + cmif + 16, bytes + cmif_end);
     ctx.client_pid = msg.send_pid ? p.process_id : 0; // the kernel fills in the real sender's pid
+    ctx.in_objects = std::move(in_objects);
+    std::vector<std::shared_ptr<ServiceObject>> move_sessions;
     if (control) {
-        if (cmd != 3) {
-            gap = "CMIF control command " + std::to_string(cmd) + " (domains, cloning) on " + svc.Name();
+        switch (cmd) {
+        case 0: // ConvertCurrentObjectToDomain -> object id
+            if (!session->domain) {
+                session->domain = std::make_shared<Domain>();
+                ctx.Out<u32>(session->domain->Add(session->service));
+            } else {
+                // already a domain: the root object's id
+                u32 id = 0;
+                for (auto& [i, o] : session->domain->objects) if (o == session->service) { id = i; break; }
+                ctx.Out<u32>(id);
+            }
+            break;
+        case 1: { // CopyFromCurrentDomain(object id) -> moved session handle to that object
+            u32 id = 0;
+            if (!session->domain || !ctx.In(0, id) || !session->domain->objects.count(id)) {
+                gap = "CopyFromCurrentDomain on " + std::string(root.Name()) + " without that domain object";
+                return HandlerStatus::NotImplemented;
+            }
+            move_sessions.push_back(session->domain->objects[id]);
+            break;
+        }
+        case 2: // CloneCurrentObject -> moved session handle to the same object
+        case 4: // CloneCurrentObjectEx(u32 tag)
+            move_sessions.push_back(session->service);
+            break;
+        case 3: ctx.Out<u16>(kHostPointerBufferSize); break; // QueryPointerBufferSize
+        default:
+            gap = "CMIF control command " + std::to_string(cmd) + " on " + root.Name();
             return HandlerStatus::NotImplemented;
         }
-        ctx.Out<u16>(kHostPointerBufferSize); // QueryPointerBufferSize
+        k.Trace(std::string("ipc: ") + root.Name() + " control " + std::to_string(cmd));
     } else {
-        if (svc.Dispatch(ctx) == HandlerStatus::NotImplemented) {
-            gap = std::string(svc.Name()) + " command " + std::to_string(cmd) + " is not implemented in NEXUS" +
+        if (target->Dispatch(ctx) == HandlerStatus::NotImplemented) {
+            gap = std::string(target->Name()) + " command " + std::to_string(cmd) + " is not implemented in NEXUS" +
                   (ctx.gap.empty() ? "" : ": " + ctx.gap);
             return HandlerStatus::NotImplemented;
         }
-        k.Trace(std::string("ipc: ") + svc.Name() + " command " + std::to_string(cmd) + " -> " + Hex(ctx.result.raw()));
+        k.Trace(std::string("ipc: ") + target->Name() + " command " + std::to_string(cmd) + " -> " + Hex(ctx.result.raw()));
     }
 
-    // Reply: handles first (sessions are moved, kernel objects copied), then the CMIF output.
-    hipc::Message reply;
-    reply.type = hipc::MessageType::Invalid;
-    for (auto& o : ctx.out_copy) {
-        Handle nh = 0;
-        if (!p.handles.Add(o, &nh).ok()) { regs.x[0] = result::OutOfHandles.raw(); return HandlerStatus::Replied; }
-        reply.copy_handles.push_back(nh);
+    // Raw payload: [domain out header] SFCO header, output, [domain output object ids]
+    std::vector<u8> payload;
+    if (domain_msg) {
+        const u32 dh[4] = {ctx.result.ok() ? static_cast<u32>(ctx.out_objects.size()) : 0u, 0, 0, 0};
+        Append(payload, dh, 16);
     }
-    for (auto& s : ctx.out_objects) {
-        const Handle nh = k.AddSessionHandle(p, s);
-        if (!nh) { regs.x[0] = result::OutOfHandles.raw(); return HandlerStatus::Replied; }
-        reply.move_handles.push_back(nh);
-    }
-    // Raw data: 16 bytes of alignment padding in total, the SFCO header, the output.
-    const u32 header_words = 2 + ((!reply.copy_handles.empty() || !reply.move_handles.empty())
-                                      ? 1 + static_cast<u32>(reply.copy_handles.size() + reply.move_handles.size()) : 0);
-    const u32 start = header_words * 4, aligned = (start + 15) & ~15u;
-    std::vector<u8> raw(aligned - start, 0);
     const u32 hdr[4] = {kSfco, 0, ctx.result.raw(), 0};
-    raw.insert(raw.end(), reinterpret_cast<const u8*>(hdr), reinterpret_cast<const u8*>(hdr) + 16);
-    raw.insert(raw.end(), ctx.out.begin(), ctx.out.end());
-    raw.resize(raw.size() + (16 - (aligned - start)), 0);
-    raw.resize((raw.size() + 3) & ~size_t{3}, 0);
-    reply.raw.resize(raw.size() / 4);
-    std::memcpy(reply.raw.data(), raw.data(), raw.size());
-    u32 out[kIpcBufferSize / 4] = {};
-    u32 used = 0;
-    if (hipc::Build(reply, out, &used) != hipc::Error::None) {
-        gap = std::string("reply from ") + svc.Name() + " does not fit the IPC buffer";
-        return HandlerStatus::NotImplemented;
+    Append(payload, hdr, 16);
+    if (ctx.result.ok()) {
+        Append(payload, ctx.out.data(), ctx.out.size());
+        if (domain_msg) {
+            for (auto& o : ctx.out_objects) { const u32 id = session->domain->Add(o); Append(payload, &id, 4); }
+        } else {
+            for (auto& o : ctx.out_objects) move_sessions.push_back(o);
+        }
+    } else {
+        ctx.out_copy.clear(); // a failed command returns no data, objects or handles
     }
-    p.memory->Write(t.tls_address, out, used * 4);
-    regs.x[0] = result::Success.raw();
-    return HandlerStatus::Replied;
+    return Reply(k, p, t, ctx, payload, true, move_sessions, gap, target->Name());
 }
 
 } // namespace nexus::kernel

@@ -8,6 +8,10 @@ NEXUS is in preview. **0.9.12** is the latest private test build; **0.9.13** is 
 
 Nothing here is linked into the NEXUS Engine or runs a game.
 
+- **NEXUS's kernel speaks the full IPC protocol games use.** It now handles service "domains"
+  (many service objects over one connection), the newer TIPC protocol and session cloning, and is
+  checked against libnx, an independent implementation of the protocol.
+
 - **NEXUS's recompiler now runs 32-bit code too.** ARM and Thumb code is translated to x86-64:
   2.6-12x faster than NEXUS's 32-bit interpreter in the first measurements, with results
   identical to it (random programs, ARM/Thumb switching, self-modifying code and the 32-bit test

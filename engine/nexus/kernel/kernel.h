@@ -61,6 +61,7 @@ public:
     void RegisterNamedPort(const std::string& name, ServiceFactory f);
     void RegisterService(const std::string& name, ServiceFactory f);
     ServiceFactory FindService(const std::string& name) const;
+    ServiceFactory FindNamedPort(const std::string& name) const;
 
     // ---- execution ----
     RunResult Run(u64 max_instructions);

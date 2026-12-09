@@ -255,10 +255,31 @@ services:
 as the switchbrew table gives it. The tests check words built by hand from that table, truncation
 at every length, 20 000 random round trips, refusal of values that cannot be represented, and that
 mutations of the bit packing are caught. **Limit:** the reference and the implementation both come
-from the same reading of one table, so a misreading would be consistent in both and pass. It is
-confirmed for real when messages from real guest code (libnx-built homebrew is the obvious first
-source) parse correctly. Until then, this part counts as implemented and unit-tested, not
-verified.
+from the same reading of one table, so a misreading would be consistent in both and pass.
+
+**Update (09 Dec 2026).** This is now checked against an independent implementation.
+`tests/test_ipc.c` (ctest `ipc_vs_libnx`) builds every message with libnx's own client code: its
+`sf/hipc.h`, `cmif.h`, `tipc.h` and `service.h`, unmodified, in `tests/third_party/libnx`. libnx
+also parses every NEXUS reply.
+
+What it covers:
+- sm: over TIPC and over CMIF (RegisterClient with the PID, GetServiceHandle moving a handle);
+- CMIF input/output, B buffers and pointer-buffer size;
+- CloneCurrentObject(Ex) and CopyFromCurrentDomain;
+- ConvertCurrentObjectToDomain, domain requests to root and sub-objects, domain input objects,
+  output objects as ids, failing commands, and domain Release and session Close;
+- TIPC with output data.
+
+Mutation checks: 5 of 7 planted IPC layout bugs were caught. The two misses:
+- extra bytes taken as domain input, which no command can observe;
+- the output object count in the domain response header, which libnx does not read. It
+  addresses the objects by position.
+
+The test is GNU C, so it is built with GCC/Clang only; the Windows clang-cl build skips it.
+
+**Status.** HIPC and CMIF are differentially tested against libnx. Domains and TIPC are
+implemented in `kernel/ipc.cpp` for host services. Guest-code servers (svcReplyAndReceive) are not
+implemented yet.
 
 ## 8. Guest memory mapping and permissions
 

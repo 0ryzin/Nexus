@@ -78,6 +78,17 @@ add_executable(test_kernel tests/test_kernel.cpp)
 target_include_directories(test_kernel PRIVATE tests)
 target_link_libraries(test_kernel PRIVATE nexus_kernel)
 add_test(NAME kernel COMMAND test_kernel)
+# Kernel IPC against libnx's client code (tests/third_party/libnx). The libnx headers are GNU C
+# (statement expressions, __builtin_types_compatible_p), so this test is built with GCC/Clang only;
+# the IPC code it checks is the same on every platform.
+if(NOT MSVC)
+  enable_language(C)
+  add_executable(test_ipc tests/test_ipc.c tests/test_ipc_harness.cpp)
+  set_source_files_properties(tests/test_ipc.c PROPERTIES COMPILE_OPTIONS "-std=gnu2x")
+  target_include_directories(test_ipc PRIVATE tests/third_party/libnx)
+  target_link_libraries(test_ipc PRIVATE nexus_runtime)
+  add_test(NAME ipc_vs_libnx COMMAND test_ipc)
+endif()
 
 add_executable(test_a32 tests/test_a32.cpp)
 target_link_libraries(test_a32 PRIVATE nexus_cpu)

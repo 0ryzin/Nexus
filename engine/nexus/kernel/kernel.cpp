@@ -146,6 +146,11 @@ ServiceFactory Kernel::FindService(const std::string& name) const {
     return it == services_.end() ? ServiceFactory{} : it->second;
 }
 
+ServiceFactory Kernel::FindNamedPort(const std::string& name) const {
+    auto it = named_ports_.find(name);
+    return it == named_ports_.end() ? ServiceFactory{} : it->second;
+}
+
 Handle Kernel::AddSessionHandle(Process& p, std::shared_ptr<ServiceObject> s) {
     auto cs = std::make_shared<ClientSession>();
     cs->service = std::move(s);

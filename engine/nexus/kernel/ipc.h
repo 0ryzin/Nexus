@@ -8,12 +8,22 @@
 // written from public documentation. Guest-code servers (real system modules, svcReplyAndReceive)
 // will sit behind the same ClientSession later.
 //
+// Protocols (layouts from switchbrew's HIPC page and cross-checked against libnx's sf/cmif.h and
+// sf/tipc.h by tests/test_ipc.cpp, which drives these paths with libnx's own message code):
+//  * CMIF requests and control messages ("SFCI"/"SFCO"), including domains: after
+//    ConvertCurrentObjectToDomain a session multiplexes objects by id; requests carry a 16-byte
+//    domain header (kind, input object count, payload size, target object id, token), responses a
+//    16-byte header with the output object count, and output object ids follow the output data.
+//  * TIPC (used by sm: since 12.0.0): the HIPC type is 16 + the command id, the raw data is the
+//    arguments with no header, and the response raw data is the result followed by the output.
+//
 // No placeholder services: a service is registered only when it is implemented. A command a
 // service does not implement returns HandlerStatus::NotImplemented and the client process is stopped
 // with the service and command named; nothing invents a result.
 #pragma once
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -50,6 +60,8 @@ struct CmifContext {
     std::vector<u8> out;            // raw output after the CMIF header
     std::vector<std::shared_ptr<ServiceObject>> out_objects; // new sessions, moved to the client
     std::vector<ObjectPtr> out_copy; // kernel objects whose handles are copied to the client
+    std::vector<std::shared_ptr<ServiceObject>> in_objects; // domain input objects (in the order sent)
+    bool tipc = false;              // the request came as TIPC
     std::string gap;                // set with NotImplemented: what is missing
 
     template <typename T> bool In(size_t off, T& v) const {
@@ -76,12 +88,20 @@ public:
 };
 using ServiceFactory = std::function<std::shared_ptr<ServiceObject>()>;
 
+// The objects of a session converted to a CMIF domain, by object id.
+struct Domain {
+    std::map<u32, std::shared_ptr<ServiceObject>> objects;
+    u32 next_id = 1;
+    u32 Add(std::shared_ptr<ServiceObject> o) { objects[next_id] = std::move(o); return next_id++; }
+};
+
 // The client end of a session to a host service.
 class ClientSession final : public KObject {
 public:
     static constexpr ObjectType kType = ObjectType::ClientSession;
     ObjectType type() const override { return kType; }
-    std::shared_ptr<ServiceObject> service;
+    std::shared_ptr<ServiceObject> service; // the session's object (null once closed)
+    std::shared_ptr<Domain> domain;         // set by ConvertCurrentObjectToDomain
 };
 
 // Pointer-buffer size NEXUS host services report through the CMIF control command
