@@ -72,7 +72,58 @@ int main() {
         m.s.pc += 4; h = m.Run();
         CHECK(h.reason == Halt::Undefined, "udf"); }
     {   M m("thumbswitch"); auto h = m.Run();
-        CHECK(m.s.thumb && m.s.pc == 0x1004 && h.reason == Halt::Unsupported, "blx imm switches to Thumb at %llx (%s)", (unsigned long long)m.s.pc, h.what); }
+        CHECK(h.reason == Halt::Svc && h.imm == 9 && m.s.thumb && m.X(0) == 42 && m.s.pc == 0x1008, "blx imm switches to Thumb (%s, pc %llx)", h.what, (unsigned long long)m.s.pc); }
+    // ---- T32 ----
+    {   M m("t_basic"); auto h = m.Run();
+        CHECK(h.reason == Halt::Svc && h.imm == 10 && m.s.thumb && m.s.pc == 0x102e, "t_basic svc %d %s pc %llx", (int)h.reason, h.what, (unsigned long long)m.s.pc);
+        CHECK(m.X(2) == 8 && m.X(3) == 0xFFFFFFFE, "16-bit adds/subs %x %x", m.X(2), m.X(3));
+        CHECK(m.X(4) == 1 && m.X(5) == 0, "ite gt / itt eq %u %u", m.X(4), m.X(5));
+        CHECK(m.X(6) == 80 && m.X(7) == 0xFFFFFFFC && m.X(0) == 15, "lsls/mvns/muls %u %x %u", m.X(6), m.X(7), m.X(0));
+        CHECK(m.X(8) == 76, "high-register mov/add %u", m.X(8));
+        CHECK(m.X(9) == 0xFFFFFFFE && m.s.n && !m.s.z && m.s.c, "rsbs.w / asrs.w and flags %x n%d z%d c%d", m.X(9), m.s.n, m.s.z, m.s.c);
+        CHECK(m.s.itstate == 0, "ITSTATE cleared %x", m.s.itstate); }
+    {   M m("t_wide"); auto h = m.Run();
+        CHECK(h.reason == Halt::Svc && h.imm == 11, "t_wide svc %d %s", (int)h.reason, h.what);
+        CHECK(m.X(0) == 0xABCD1234 && m.X(1) == 0xFF00FF00, "movw/movt, modified immediate %x %x", m.X(0), m.X(1));
+        CHECK(m.X(2) == 0xAB001200 && m.X(3) == 0xFFFFFF00, "and.w / orn %x %x", m.X(2), m.X(3));
+        CHECK(m.X(4) == 0x12 && m.X(5) == 0xFFFFFFFA && m.X(6) == 0x340, "ubfx/sbfx/bfi %x %x %x", m.X(4), m.X(5), m.X(6));
+        CHECK(m.X(7) == 0x3412CDAB && m.X(8) == 0, "rev/clz %x %u", m.X(7), m.X(8));
+        CHECK(m.X(9) == 0x0367369C, "add.w shifted register %x", m.X(9));
+        CHECK(m.X(10) == 0xFFFFFFFE && m.X(12) == 0x39445B66, "sdiv/udiv %x %x", m.X(10), m.X(12)); }
+    {   M m("t_mul"); auto h = m.Run();
+        CHECK(h.reason == Halt::Svc && h.imm == 12, "t_mul svc %d %s", (int)h.reason, h.what);
+        CHECK(m.X(2) == 0xFFFFFFF2 && m.X(3) == 6, "umull %x %x", m.X(2), m.X(3));
+        CHECK(m.X(4) == 0xFFFFFFF2 && m.X(5) == 0xFFFFFFFF, "smull %x %x", m.X(4), m.X(5));
+        CHECK(m.X(6) == 0xFFFFFFCD && m.X(7) == 0xFFFFFFF2, "mls/smulbb %x %x", m.X(6), m.X(7));
+        CHECK(m.X(8) == 0 && m.X(9) == 7 && m.s.q, "usat/ssat and Q %u %u q%d", m.X(8), m.X(9), m.s.q);
+        CHECK(m.X(10) == 0xFE && m.X(11) == 0xFFFFFFFE && m.X(12) == 14, "uxtb/sxth/qadd %x %x %u", m.X(10), m.X(11), m.X(12)); }
+    {   M m("t_mem"); auto h = m.Run();
+        CHECK(h.reason == Halt::Svc && h.imm == 13 && !m.s.thumb && m.s.pc == 0x105c, "t_mem ends in ARM state via blx imm %d %s thumb%d pc %llx", (int)h.reason, h.what, m.s.thumb, (unsigned long long)m.s.pc);
+        CHECK(m.X(1) == 0xDEADBEEF && m.X(13) == 0x3000, "ldr literal / sp %x %x", m.X(1), m.X(13));
+        CHECK(m.X(2) == 1 && m.X(3) == 2 && m.X(0) == 0x2000, "strd pre-index wb / ldrd post-index %u %u %x", m.X(2), m.X(3), m.X(0));
+        CHECK(m.X(8) == 1 && m.X(9) == 2 && m.X(10) == 1, "stm!/ldmdb! %u %u %u", m.X(8), m.X(9), m.X(10));
+        CHECK(m.X(11) == 0xDE && m.X(12) == 0xFFFFDEAD, "ldrb.w / ldrsh.w %x %x", m.X(11), m.X(12));
+        CHECK(m.X(5) == 12, "tbb case 2 %u", m.X(5));
+        CHECK(m.X(7) == 2 && m.X(6) == 6, "push/pop, cbnz taken, bl + bx lr %u %u", m.X(7), m.X(6));
+        CHECK(m.X(14) == 0x1051, "blx imm return address keeps Thumb bit %x", m.X(14)); }
+    {   M m("t_itcond"); auto h = m.Run();
+        CHECK(h.reason == Halt::Svc && h.imm == 14, "t_itcond svc %d %s", (int)h.reason, h.what);
+        CHECK(m.X(4) == 0, "strne skipped (condition failed in IT) %x", m.X(4));
+        CHECK(m.X(3) == 2, "itete else-slots %u", m.X(3));
+        CHECK(m.X(1) == 0x101 && m.X(5) == 0x101, "32-bit addeq in IT, 16-bit add in IT keeps flags %x %x", m.X(1), m.X(5));
+        CHECK(!m.s.z && m.s.itstate == 0, "adds outside IT sets flags z%d it%x", m.s.z, m.s.itstate); }
+    {   M m("t_mem2"); auto h = m.Run();
+        CHECK(h.reason == Halt::Svc && h.imm == 15, "t_mem2 svc %d %s", (int)h.reason, h.what);
+        CHECK(m.X(3) == 0x56781234 && m.X(4) == 7, "strd/ldrd with a 10-bit offset %x %x", m.X(3), m.X(4));
+        CHECK(m.X(5) == 0x1234 && m.X(6) == 0x56, "strh.w/ldrh.w imm12, ldrsb.w %x %x", m.X(5), m.X(6));
+        CHECK(m.X(8) == 0 && m.X(9) == 0 && m.X(10) == 7, "ldrex/strex with offset %x %u %u", m.X(8), m.X(9), m.X(10));
+        CHECK(m.X(11) == 0x56 && m.X(12) == 0x1234, "strt/ldrbt/ldrht %x %x", m.X(11), m.X(12)); }
+    {   M m("t_branch"); auto h = m.Run();
+        CHECK(h.reason == Halt::Svc && h.imm == 16 && m.s.thumb, "t_branch svc %d %s", (int)h.reason, h.what);
+        CHECK(m.X(0) == 6, "b<c> loop, beq.w, b.w %u", m.X(0));
+        CHECK(m.X(3) == 11, "tbh case 1 %u", m.X(3));
+        CHECK(m.X(5) == 112, "blx reg to ARM, bx lr back; blx reg to Thumb, pop {pc} back %u", m.X(5));
+        CHECK(m.X(13) == 0x3000, "sp balanced %x", m.X(13)); }
     std::printf("a32 programs: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

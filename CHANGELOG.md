@@ -8,6 +8,12 @@ NEXUS is in preview. **0.9.12** is the latest private test build; **0.9.13** is 
 
 Nothing here is linked into the NEXUS Engine or runs a game.
 
+- **CPU: AArch32 integer instruction sets (A32 and T32).** `engine/nexus/cpu` now interprets
+  32-bit ARM and Thumb/Thumb-2 integer code as the Switch's A57 runs it at EL0: data processing,
+  multiplies incl. DSP forms, division, saturation, parallel arithmetic, loads/stores, exclusives,
+  IT blocks and ARM/Thumb interworking. Checked against LLVM's decoders, an independent oracle,
+  A32-vs-T32 execution on random states and assembled test programs. VFP/Advanced SIMD in AArch32
+  and 32-bit processes are not done yet, so no 32-bit program runs on NEXUS's engine yet.
 - **First guest execution on NEXUS's own engine.** A purpose-built AArch64 test program
   (`engine/nexus/guest`, source included) runs as guest code on the NEXUS CPU interpreter, a new
   NEXUS kernel and NEXUS services through `nexus_run`: processes, threads, a deterministic

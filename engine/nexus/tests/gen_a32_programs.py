@@ -109,16 +109,211 @@ progs["thumbswitch"] = """
     .thumb
     .type tgt, %function
     .thumb_func
-tgt: nop
+tgt: movs r0, #42
+    svc #9
+"""
+# T32 programs: entered from ARM state with BLX (immediate)
+T32 = """
+    blx tstart
+    .thumb
+    .type tstart, %function
+    .thumb_func
+tstart:
+"""
+progs["t_basic"] = T32 + """
+    movs r0, #5
+    movs r1, #3
+    adds r2, r0, r1
+    subs r3, r1, r0
+    cmp r0, r1
+    ite gt
+    movgt r4, #1
+    movle r4, #2
+    itt eq
+    moveq r5, #7
+    addeq r5, #1
+    lsls r6, r0, #4
+    mvns r7, r1
+    muls r0, r1, r0
+    mov r8, r6
+    add r8, r7
+    negs r9, r1
+    asrs r9, r9, #1
+    svc #10
+"""
+progs["t_wide"] = T32 + """
+    movw r0, #0x1234
+    movt r0, #0xabcd
+    mov.w r1, #0xff00ff00
+    and.w r2, r0, r1
+    orn r3, r2, #0xff
+    ubfx r4, r0, #8, #8
+    sbfx r5, r0, #28, #4
+    movs r6, #0
+    bfi r6, r0, #4, #8
+    rev r7, r0
+    clz r8, r2
+    add.w r9, r0, r0, lsl #1
+    movs r11, #3
+    sdiv r10, r5, r11
+    udiv r12, r0, r11
+    svc #11
+"""
+progs["t_mul"] = T32 + """
+    movw r0, #0xfffe
+    movt r0, #0xffff
+    movs r1, #7
+    umull r2, r3, r0, r1
+    smull r4, r5, r0, r1
+    mls r6, r1, r1, r0
+    smulbb r7, r0, r1
+    usat r8, #8, r0
+    ssat r9, #4, r1
+    uxtb r10, r0
+    sxth r11, r0
+    qadd r12, r1, r1
+    svc #12
+"""
+progs["t_mem"] = T32 + """
+    ldr r1, lit
+    movw r2, #0x3000
+    mov sp, r2
+    movs r4, #1
+    movs r5, #2
+    push {r4, r5}
+    pop {r6, r7}
+    movw r0, #0x2000
+    strd r4, r5, [r0, #8]!
+    ldrd r2, r3, [r0], #-8
+    stm r0!, {r4, r5, r6}
+    ldmdb r0!, {r8, r9, r10}
+    str r1, [r0, #12]
+    ldrb.w r11, [r0, #15]
+    ldrsh r12, [r0, #14]
+    movs r3, #2
+    tbb [pc, r3]
+tbl:
+    .byte (c0 - tbl) / 2
+    .byte (c1 - tbl) / 2
+    .byte (c2 - tbl) / 2
+    .byte 0
+c0: movs r5, #10
+    b.n done
+c1: movs r5, #11
+    b.n done
+c2: movs r5, #12
+done:
+    cbnz r6, skip
+    movs r7, #99
+skip:
+    bl func
+    blx armpart
+    .align 2
+lit: .word 0xdeadbeef
+    .type func, %function
+    .thumb_func
+func:
+    adds r6, #5
+    bx lr
+    .arm
+    .align 2
+armpart:
+    svc #13
+"""
+progs["t_itcond"] = T32 + """
+    movw r0, #0x2000
+    movs r1, #0
+    movs r2, #7
+    cmp r1, #0
+    itete ne
+    strne r2, [r0]
+    addeq.w r1, r1, #0x100
+    movne r3, #1
+    moveq r3, #2
+    ldr r4, [r0]
+    it eq
+    addeq r1, r1, #1
+    adds r5, r1, #0
+    svc #14
+"""
+
+progs["t_mem2"] = T32 + """
+    movw r0, #0x2000
+    movw r1, #0x1234
+    movt r1, #0x5678
+    movs r2, #7
+    strd r1, r2, [r0, #0x3f0]
+    ldrd r3, r4, [r0, #0x3f0]
+    strh.w r1, [r0, #0x802]
+    ldrh.w r5, [r0, #0x802]
+    ldrsb.w r6, [r0, #0x3f3]
+    add.w r7, r0, #0x100
+    ldrex r8, [r7, #16]
+    strex r9, r2, [r7, #16]
+    ldr r10, [r7, #16]
+    strt r1, [r0, #4]
+    ldrbt r11, [r0, #7]
+    ldrht r12, [r0, #4]
+    svc #15
+"""
+progs["t_branch"] = T32 + """
+    movw r0, #0x3000
+    mov sp, r0
+    movs r0, #0
+    movs r1, #3
+loop:
+    adds r0, r0, r1
+    subs r1, #1
+    bne loop
+    cmp r0, #6
+    beq.w far1
+    movs r0, #99
+far1:
+    b.w far2
+    movs r0, #98
+far2:
+    movs r2, #1
+    tbh [pc, r2, lsl #1]
+htab:
+    .short (h0 - htab) / 2
+    .short (h1 - htab) / 2
+h0: movs r3, #10
+    b.n hdone
+h1: movs r3, #11
+hdone:
+    adr r4, armfn
+    blx r4
+    ldr r6, =tfn
+    blx r6
+    ldr r7, =after
+    push {r7}
+    pop {pc}
+    movs r0, #97
+    .type after, %function
+    .thumb_func
+after:
+    svc #16
+    .ltorg
+    .type tfn, %function
+    .thumb_func
+tfn:
+    push {lr}
+    adds r5, #1
+    pop {pc}
+    .arm
+    .align 2
+armfn:
+    add r5, r3, #100
+    bx lr
 """
 
 def assemble(src):
     with tempfile.TemporaryDirectory() as d:
         s, o, e, b = (os.path.join(d, n) for n in ("a.s", "a.o", "a.elf", "a.bin"))
-        open(s, "w").write(".syntax unified\n.arm\n" + textwrap.dedent(src))
+        open(s, "w").write(".syntax unified\n.arch armv8-a\n.arm\n" + textwrap.dedent(src))
         subprocess.run(["llvm-mc", "-triple=armv8a-none-eabi", "-filetype=obj", s, "-o", o], check=True)
         # link at the load address so BL/BLX to labels (emitted as relocations) are resolved
-        subprocess.run(["ld.lld", "--section-start=.text=0x1000", "-e", "0x1000", o, "-o", e], check=True)
+        subprocess.run(["ld.lld", "--image-base=0", "--section-start=.text=0x1000", "-e", "0x1000", o, "-o", e], check=True)
         subprocess.run(["llvm-objcopy", "-O", "binary", "--only-section=.text", e, b], check=True)
         data = open(b, "rb").read()
     data += bytes(-len(data) % 4)

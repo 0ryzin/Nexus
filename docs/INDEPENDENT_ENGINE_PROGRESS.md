@@ -12,7 +12,7 @@ that runs games. It is not modified by this programme until a replacement assess
 ## Current position
 
 - **Branch** `android-dev`. Programme started at `672787f` (2026-12-09).
-- **Current step:** 2, AArch32 interpreter: A32 integer done; T32 next (step 1 done).
+- **Current step:** 2, AArch32 interpreter: A32 and T32 integer done; AArch32 VFP next (step 1 done).
 - **Next files and tasks:** see "Step 2".
 
 ## Order of work
@@ -52,7 +52,7 @@ to a first commercial boot 300 to 600 h; GPU and shaders to a first correct comm
 - [x] Runtime + `nexus_run` (`--trace`, `--stats`)
 - [x] Guest test program `engine/nexus/guest/kernel_test.c` (clang + lld, freestanding), built by CMake
 - [x] Guest-execution test `guest_kernel` in ctest (41 checks, SVC coverage enforced, mutation-checked)
-- [ ] CI result on Linux, Windows, arm64 for the step-1 commit (check `gh run list --workflow nexus-core.yml`)
+- [x] CI result on Linux, Windows, arm64 for the step-1 commit (`173391e`: all three passed)
 
 Step 1 result: guest-execution-tested (not integrated into the app, no game).
 
@@ -73,10 +73,31 @@ Done (unit-tested, not yet guest-execution-tested):
   Python oracle, crossed edge values; mutation-checked.
 - [x] `tests/test_a32_prog.cpp`: LLVM-assembled and linked programs: load/store forms, LDM/STM,
   calls/interworking, exclusives, CP15, faults.
-- No native AArch32 hardware oracle: GitHub's arm64 runners (Neoverse-N2/V3) are AArch64-only.
+- [x] `cpu/a32_thumb.cpp` (+ `a32_exec.h`, the shared execution context): T32 16-bit and 32-bit
+  integer instructions, IT blocks (ITSTATE advance, failed conditions validated then skipped,
+  flag setting of 16-bit forms only outside IT), ThumbExpandImm, interworking (BX/BLX register and
+  immediate, POP/LDM/LDR to PC). Register-only operations identical to an A32 instruction are
+  re-encoded and run by the tested A32 handler.
+- [x] `tools/t32_decode_check.py`: decoder vs LLVM thumbv8a: every 16-bit encoding (except IT)
+  plus 200 000 random 32-bit ones per CI run (300 000 x 3 seeds locally): no disagreement apart
+  from UNPREDICTABLE encodings LLVM does not check, and the unallocated memory hints the Arm ARM
+  says to treat as NOP (LLVM rejects them). Uses libLLVM through ctypes for per-instruction
+  decoding (llvm-mc's byte stream loses alignment after an invalid 32-bit encoding).
+- [x] `tools/t32_equiv_check.py` + `tools/t32_vs_a32.cpp`: each implemented T32 instruction that
+  has an A32 encoding of the same LLVM text (about 55 000 per seed) runs against the A32
+  interpreter on 20 to 30 random states: registers, flags, Q/GE, monitor, memory, faults: 0
+  mismatches over 4 seeds.
+- [x] `tools/t32_oracle.py`: the T32-only forms (modified immediates incl. replicated patterns and
+  their carry rule, ORN/ORNS, ADDW/SUBW, 16-bit flag-setting forms) on the independent oracle;
+  mutation-checked (carry, ORN, pattern, ADDW i bit all caught).
+- [x] Programs (`tests/test_a32_prog.cpp`, 71 checks): Thumb arithmetic, IT blocks with failed
+  conditions incl. a skipped store, Thumb-2 wide forms, multiplies/saturation, memory forms
+  without an A32 equivalent (LDRD/STRD 10-bit offsets, imm12 halfword forms, LDREX/STREX offsets,
+  LDRT/STRT), TBB/TBH, B<c>.W/B.W, CBNZ, ARM <-> Thumb calls in both directions.
+- No native AArch32 hardware oracle: GitHub's arm64 runners are AArch64-only (the runner changed
+  from Neoverse-N2 to Neoverse-V3 during step 1; neither supports AArch32 at EL0).
 
 Next:
-- [ ] T32 (Thumb/Thumb-2) decoder + interpreter, IT blocks; LLVM check with thumbv8a
 - [ ] VFP (AArch32) on the shared soft-float core; cross-check with the A64 interpreter
 - [ ] Advanced SIMD (AArch32), incl. crypto
 - [ ] Kernel: 32-bit processes (address space, 32-bit SVC ABI from switchbrew's Argument32 columns)
@@ -96,6 +117,9 @@ and an AArch32 guest test program (clang `--target=armv7a-none-eabi`/`thumbv7`).
 
 ## Tests run (latest)
 
+- Step 2, T32 (local): 14/14 ctest Release (clang) and 14/14 Debug with ASan+UBSan (GCC); no
+  warnings. CI for the A32 commit `bbf5835`: Windows and arm64 passed, Linux failed at the
+  generated-files check (newer ld.lld needs `--image-base`; fixed in the T32 commit).
 - Step 1 (local): 9/9 ctest (Release; ASan+UBSan; clang), guest_kernel 41/41, no warnings GCC/clang.
 
 - At `672787f`: 8/8 ctest local (Release, ASan+UBSan, clang), TSan memory+kernel, CI Linux/Windows/arm64 green.

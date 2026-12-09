@@ -30,10 +30,14 @@ public:
     // Decode-only classification of an A32 word: reason None if NEXUS implements it (h.what is the
     // mnemonic), Undefined or Unsupported otherwise. No state or memory is touched.
     static HaltInfo ClassifyArm(u32 word);
+    // Same for T32: a 16-bit instruction in the low halfword (high halfword zero), or a 32-bit one as
+    // hw1 << 16 | hw2. Classified outside an IT block.
+    static HaltInfo ClassifyThumb(u32 insn);
 
 private:
     friend struct A32Exec;
     HaltInfo ExecArm(u32 w);
+    HaltInfo ExecThumb(u32 w, unsigned size);
 
     GuestMemory& mem_;
     State s_;

@@ -361,4 +361,5 @@ def main():
             fl = (rnd.getrandbits(5) << 27) | (rnd.getrandbits(4) << 16)
             out = fn(r1, r2, r3, r0, fl)
             print("%08x %08x %08x %08x %08x %08x -> %08x %08x %08x  %s" % (w, r1, r2, r3, r0, fl, out[0] & M32, out[1] & M32, out[2], asm))
-main()
+if __name__ == "__main__":
+    main()

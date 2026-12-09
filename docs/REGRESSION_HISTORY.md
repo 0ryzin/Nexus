@@ -5,6 +5,18 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+- **CI only: `gen_a32_programs.py` failed with newer ld.lld** ("section '.text' address (0x1000)
+  is smaller than image base"). LLD 18 accepted linking `.text` at 0x1000; newer LLD needs an
+  explicit `--image-base`. Fixed by passing `--image-base=0`; the generated words are unchanged.
+  Recognise it: the Linux job's "Generated test files are up to date" step fails in `ld.lld`.
+- **Thumb: BX/BLX to an ARM address stayed in Thumb state** (found before commit by the T32
+  program tests). `BXWritePC` set the T bit for odd targets but never cleared it for even ones;
+  ARM-state code could not notice. Recognise it: ARM code executed as Thumb right after a BX/BLX.
+- **Thumb: LDM/STM/PUSH/POP accepted unaligned addresses** (found before commit by
+  `t32_equiv_check.py`); block transfers always need word alignment, as the A32 handler already
+  enforced. Other decode errors found before commit by `t32_decode_check.py`: should-be-zero bits
+  treated as UNDEFINED instead of UNPREDICTABLE, multiply bits 7:6 not checked, stores with Rt = PC
+  accepted, SETEND mis-decoded, ADDW/SUBW SP, SP rejected, SEL rejected when Rn != Rm.
 - **FCVT to half precision with FPCR.AHP = 1 lost the sign of a NaN input.** Found by the new
   hardware differential check (`tools/hw_check_a64.cpp`, arm64 CI runner): hardware returns
   0x8000 for a negative NaN, NEXUS returned 0x0000. Cause: `ConvertMode` returned `Zero(to, false)`;
