@@ -253,7 +253,65 @@ Inst DecodeIndexed(u32 w) {
     }
 }
 
+Inst DecodeSimdLdStImpl(u32 w) {
+    const bool q = Bit(w, 30), l = Bit(w, 22), post = Bit(w, 23);
+    Inst i = Base(Op::VecLdSt, w, l ? "ld (structure)" : "st (structure)", VClass::None);
+    i.rd = Bits(w, 4, 0);
+    i.rn = Bits(w, 9, 5);
+    i.rm = Bits(w, 20, 16);
+    i.load = l;
+    i.index = post ? Index::PostIndex : Index::Offset;
+    if (!post && i.rm != 0) return Undef(w);
+    const u32 size = Bits(w, 11, 10);
+    if (!Bit(w, 24)) { // multiple structures
+        if (Bit(w, 21)) return Undef(w);
+        const u32 opcode = Bits(w, 15, 12);
+        unsigned regs, il;
+        switch (opcode) {
+        case 0x0: regs = 4; il = 4; break;   // LD4 / ST4
+        case 0x2: regs = 4; il = 1; break;   // LD1 (four registers)
+        case 0x4: regs = 3; il = 3; break;   // LD3
+        case 0x6: regs = 3; il = 1; break;   // LD1 (three registers)
+        case 0x7: regs = 1; il = 1; break;   // LD1 (one register)
+        case 0x8: regs = 2; il = 2; break;   // LD2
+        case 0xA: regs = 2; il = 1; break;   // LD1 (two registers)
+        default: return Undef(w);
+        }
+        if (size == 3 && !q && il != 1) return Undef(w); // 1D arrangement exists only for LD1/ST1
+        i.opc = static_cast<u8>(regs);
+        i.imms = static_cast<u8>(il);
+        i.size = static_cast<u8>(size);
+        i.n = false;
+        return i;
+    }
+    // single structure
+    if (Bit(w, 21) && false) return Undef(w);
+    const u32 opcode = Bits(w, 15, 13), s = Bit(w, 12), r = Bit(w, 21);
+    const unsigned selem = (((opcode & 1) << 1) | r) + 1;
+    i.n = true;
+    i.opc = static_cast<u8>(selem);
+    switch (opcode >> 1) {
+    case 0: i.size = 0; i.amount = static_cast<u8>((q << 3) | (s << 2) | size); break;
+    case 1:
+        if (size & 1) return Undef(w);
+        i.size = 1; i.amount = static_cast<u8>((q << 2) | (s << 1) | (size >> 1)); break;
+    case 2:
+        if (size == 0) { i.size = 2; i.amount = static_cast<u8>((q << 1) | s); }
+        else if (size == 1) { if (s) return Undef(w); i.size = 3; i.amount = static_cast<u8>(q); }
+        else return Undef(w);
+        break;
+    default: // load and replicate
+        if (!l || s) return Undef(w);
+        i.sub = true;
+        i.size = static_cast<u8>(size);
+        break;
+    }
+    return i;
+}
+
 } // namespace
+
+Inst DecodeSimdLdSt(u32 w) { return DecodeSimdLdStImpl(w); }
 
 Inst DecodeSimd(u32 w) {
     const u32 op0 = Bits(w, 31, 28), op1 = Bits(w, 24, 23), op2 = Bits(w, 22, 19), op3 = Bits(w, 18, 10);

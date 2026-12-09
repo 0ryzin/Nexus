@@ -56,6 +56,7 @@ enum class Op : u8 {
     FpData3,      // FMADD, FMSUB, FNMADD, FNMSUB
     FpConv,       // FCVT[NPMZA][SU], SCVTF, UCVTF (integer and fixed-point), FMOV general <-> FP
     Simd,         // Advanced SIMD (NEON); Inst::vclass says which instruction group
+    VecLdSt,      // LD1-LD4 / ST1-ST4 (multiple and single structure) and LD1R-LD4R; see DecodeSimdLdSt
 };
 
 // Advanced SIMD instruction groups, named as in the Arm ARM's encoding index. The interpreter reads
@@ -102,6 +103,11 @@ struct Inst {
 // Advanced SIMD decoding (a64_decode_simd.cpp): called for every word in the SIMD&FP space that is
 // not scalar floating point.
 Inst DecodeSimd(u32 word);
+// Advanced SIMD load/store structures (called from the load/store decoder).
+// Inst fields: opc = number of structure elements (1-4) for single structure, number of registers for
+// multiple; imms = interleave factor (multiple structures); size = log2 element bytes; amount = element
+// index (single structure); sub = load-and-replicate; n = single structure form; load; index/rm = post-index.
+Inst DecodeSimdLdSt(u32 word);
 
 // Decode one 32-bit instruction word. Never fails: unallocated encodings give Op::Undefined.
 Inst Decode(u32 word);

@@ -730,4 +730,62 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
     return HaltInfo{};
 }
 
+HaltInfo Interpreter::ExecVecLdSt(const Inst& i) {
+    const u32 w = i.raw;
+    const bool q = (w >> 30) & 1;
+    const unsigned total = q ? 16 : 8, eb = 1u << i.size;
+    const u64 base = ReadSP(i.rn);
+    u8 buf[64] = {};
+    unsigned nbytes;
+    HaltInfo none;
+    auto fault = [&](MemFault f, Access a) { return Fault(i, f, base, a); };
+    if (!i.n) { // multiple structures
+        const unsigned regs = i.opc, il = i.imms, lanes = total / eb;
+        nbytes = regs * total;
+        auto offset = [&](unsigned j, unsigned k) { return il == 1 ? j * total + k * eb : (k * il + j) * eb; };
+        if (i.load) {
+            if (const auto f = mem_.Read(base, buf, nbytes); f != MemFault::None) return fault(f, Access::Read);
+            for (unsigned j = 0; j < regs; ++j) {
+                u8 reg[16] = {};
+                for (unsigned k = 0; k < lanes; ++k) std::memcpy(reg + k * eb, buf + offset(j, k), eb);
+                WriteVBytes((i.rd + j) & 31, reg, 16);
+            }
+        } else {
+            for (unsigned j = 0; j < regs; ++j) {
+                u8 reg[16];
+                ReadVBytes((i.rd + j) & 31, 16, reg);
+                for (unsigned k = 0; k < lanes; ++k) std::memcpy(buf + offset(j, k), reg + k * eb, eb);
+            }
+            if (const auto f = mem_.Write(base, buf, nbytes); f != MemFault::None) return fault(f, Access::Write);
+        }
+    } else {
+        const unsigned selem = i.opc;
+        nbytes = selem * eb;
+        if (i.load) {
+            if (const auto f = mem_.Read(base, buf, nbytes); f != MemFault::None) return fault(f, Access::Read);
+            for (unsigned j = 0; j < selem; ++j) {
+                u8 reg[16] = {};
+                const unsigned r = (i.rd + j) & 31;
+                if (i.sub) {
+                    for (unsigned k = 0; k < total / eb; ++k) std::memcpy(reg + k * eb, buf + j * eb, eb);
+                } else {
+                    ReadVBytes(r, 16, reg);
+                    std::memcpy(reg + i.amount * eb, buf + j * eb, eb);
+                }
+                WriteVBytes(r, reg, 16);
+            }
+        } else {
+            for (unsigned j = 0; j < selem; ++j) {
+                u8 reg[16];
+                ReadVBytes((i.rd + j) & 31, 16, reg);
+                std::memcpy(buf + j * eb, reg + i.amount * eb, eb);
+            }
+            if (const auto f = mem_.Write(base, buf, nbytes); f != MemFault::None) return fault(f, Access::Write);
+        }
+    }
+    if (i.index == Index::PostIndex) WriteSP(i.rn, base + (i.rm == 31 ? nbytes : ReadX(i.rm)), true);
+    s_.pc += 4;
+    return none;
+}
+
 } // namespace nexus::cpu

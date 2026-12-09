@@ -143,6 +143,7 @@ HaltInfo Interpreter::Exec(const Inst& i) {
     case Op::Undefined: return halt(Halt::Undefined, i.name);
     case Op::Unsupported: return halt(Halt::Unsupported, i.name);
     case Op::Simd: return ExecSimd(i);
+    case Op::VecLdSt: return ExecVecLdSt(i);
 
     case Op::PcRel: {
         const u64 base = i.opc ? (s_.pc & ~0xFFFull) : s_.pc;

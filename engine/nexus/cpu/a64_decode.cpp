@@ -215,6 +215,8 @@ Inst DecodeVecLoadStore(u32 w) {
 }
 
 Inst DecodeLoadStore(u32 w) {
+    // Advanced SIMD load/store structures: 0 Q 0011 0 ... (bit 31 clear, bits 29:25 = 00110)
+    if (Bit(w, 31) == 0 && Bits(w, 29, 25) == 0b00110) return DecodeSimdLdSt(w);
     const u32 op0 = Bits(w, 31, 28), op1 = Bit(w, 26), op2 = Bits(w, 24, 23);
     const bool v = op1;
     // exclusive and ordered: xx00 1000

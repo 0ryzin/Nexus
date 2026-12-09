@@ -85,6 +85,7 @@ private:
     HaltInfo ExecLoadStore(const Inst& i);
     HaltInfo ExecFp(const Inst& i);
     HaltInfo ExecSimd(const Inst& i);
+    HaltInfo ExecVecLdSt(const Inst& i);
     void ReadVBytes(unsigned r, unsigned bytes, u8* out) const;
     void WriteVBytes(unsigned r, const u8* in, unsigned bytes);
 
