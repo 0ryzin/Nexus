@@ -35,3 +35,25 @@ jobs:
           cmake -S engine/nexus -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=thread"
           cmake --build build-tsan --target test_memory
           ./build-tsan/test_memory
+
+  # The Windows engine is built with clang-cl (nexus-build.yml), so engine/nexus is checked with the
+  # same compiler: build, and every test whose tools exist on the runner (the oracle and LLVM
+  # differential tests need llvm-mc and Python; CMake skips them, and this step says so, if absent).
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Build and test (clang-cl)
+        shell: pwsh
+        run: |
+          $llvm = "C:\Program Files\LLVM\bin"
+          $env:PATH = "$llvm;$env:PATH"
+          & "$llvm\clang-cl.exe" --version
+          if (Get-Command llvm-mc -ErrorAction SilentlyContinue) { "llvm-mc: found" } else { "llvm-mc: NOT found, oracle and decoder differential tests skipped on Windows" }
+          cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang-cl
+          if ($LASTEXITCODE) { exit 1 }
+          cmake --build build
+          if ($LASTEXITCODE) { exit 1 }
+          ctest --test-dir build --output-on-failure
+          if ($LASTEXITCODE) { exit 1 }
