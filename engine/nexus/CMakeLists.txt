@@ -15,7 +15,7 @@ else()
   set(NEXUS_WARNINGS -Wall -Wextra)
 endif()
 
-add_library(nexus_cpu STATIC cpu/a64_decode.cpp cpu/a64_decode_simd.cpp cpu/a64_interp.cpp cpu/a64_simd.cpp cpu/a64_crypto.cpp cpu/softfloat.cpp cpu/a32_interp.cpp cpu/a32_thumb.cpp)
+add_library(nexus_cpu STATIC cpu/a64_decode.cpp cpu/a64_decode_simd.cpp cpu/a64_interp.cpp cpu/a64_simd.cpp cpu/a64_crypto.cpp cpu/softfloat.cpp cpu/a32_interp.cpp cpu/a32_thumb.cpp cpu/a32_vfp.cpp)
 target_include_directories(nexus_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_cpu PRIVATE ${NEXUS_WARNINGS})
 
@@ -38,6 +38,8 @@ target_link_libraries(nexus_runtime PUBLIC nexus_kernel)
 add_executable(nexus_run tools/nexus_run.cpp)
 target_link_libraries(nexus_run PRIVATE nexus_runtime)
 
+add_executable(vfp_vs_a64 tools/vfp_vs_a64.cpp)
+target_link_libraries(vfp_vs_a64 PRIVATE nexus_cpu)
 add_executable(t32_vs_a32 tools/t32_vs_a32.cpp)
 target_link_libraries(t32_vs_a32 PRIVATE nexus_cpu)
 add_executable(a32_dump tools/a32_dump.cpp)
@@ -97,6 +99,8 @@ if(LLVM_MC AND Python3_FOUND)
   add_test(NAME simd COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_simd_tests.py $<TARGET_FILE:test_simd> 20000 1)
   add_test(NAME simdmem COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_simdmem_tests.py $<TARGET_FILE:test_simdmem> 3000 1)
   add_test(NAME a32 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_a32_tests.py $<TARGET_FILE:test_a32> 40 2)
+  # AArch32 VFP vs the hardware-verified A64 floating point (equivalent instruction sequences)
+  add_test(NAME vfp_vs_a64 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/vfp_equiv_check.py $<TARGET_FILE:vfp_vs_a64> 300 1)
   add_test(NAME a32_decode_vs_llvm COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/a32_decode_check.py $<TARGET_FILE:a32_dump> 150000 1)
   # T32: decoder vs LLVM (all 16-bit encodings + random 32-bit), and execution vs the A32 interpreter
   # on the A32 encoding of the same text (LLVM-made pairs). Both need libLLVM (exit 77 = skipped).

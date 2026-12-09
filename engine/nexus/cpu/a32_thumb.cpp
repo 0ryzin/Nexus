@@ -37,6 +37,11 @@ HaltInfo A32Exec::Sub(u32 a32word, HaltInfo (A32Exec::*fn)()) {
     return (e.*fn)();
 }
 
+HaltInfo A32Exec::SubRaw(u32 a32word, HaltInfo (A32Exec::*fn)()) {
+    A32Exec e(I, a32word, 4);
+    return (e.*fn)();
+}
+
 HaltInfo A32Exec::LoadWritePC(u32 v) {
     if (!BXWritePC(v)) return Unsup("load to PC of an ARM address with bit 1 set (UNPREDICTABLE)");
     return Ok("ldr");
@@ -523,7 +528,7 @@ HaltInfo A32Exec::Thumb32() {
             const u32 opnd = exec ? ImmShiftC(R(rm), type, imm5, c) : 0;
             return dp(op, S, rn, rd, opnd, c, false, type, imm5);
         }
-        return Unsup("coprocessor / VFP / Advanced SIMD (AArch32) not implemented yet");
+        return Coproc32(); // op2 = 1xxxxxx
     }
 
     if (op1 == 2 && !(h2 >> 15)) {
@@ -833,7 +838,20 @@ HaltInfo A32Exec::Thumb32() {
         default: return Undef();
         }
     }
-    return Unsup("coprocessor / VFP / Advanced SIMD (AArch32) not implemented yet");
+    return Coproc32(); // op2 = 1xxxxxx
+}
+
+// Coprocessor, floating-point and Advanced SIMD space (A6.3.18). These T32 encodings are the A32 ones
+// with the condition field replaced: hw1 111T 11xx is A32 cond 111T (T = 1: the unconditional
+// space), except Advanced SIMD data processing (T32 111U 1111 = A32 1111 001U) and element /
+// structure loads and stores (T32 1111 1001 xxx0 = A32 1111 0100 xxx0).
+HaltInfo A32Exec::Coproc32() {
+    const u32 h1 = w >> 16;
+    const bool T = (h1 >> 12) & 1;
+    if ((h1 & 0xEF00) == 0xEF00) return Unsup("Advanced SIMD (AArch32) not implemented yet");
+    if ((h1 & 0xFF10) == 0xF900) return Unsup("Advanced SIMD element/structure load/store (AArch32) not implemented yet");
+    const u32 a32 = ((T ? 0xFu : 0xEu) << 28) | (w & 0x0FFFFFFF);
+    return SubRaw(a32, T ? &A32Exec::Unconditional : &A32Exec::Coproc);
 }
 
 } // namespace nexus::cpu

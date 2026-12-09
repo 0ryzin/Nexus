@@ -64,7 +64,10 @@ def is_it(i): return i <= 0xFFFF and (i & 0xFF00) == 0xBF00 and (i & 0xF) != 0
 insns = [h for h in range(0x10000) if (h >> 11) < 0x1D and not is_it(h)]
 wide = set()
 while len(wide) < count32:
-    wide.add((rnd.randrange(0xE800, 0x10000) << 16) | rnd.getrandbits(16))
+    i = (rnd.randrange(0xE800, 0x10000) << 16) | rnd.getrandbits(16)
+    if rnd.random() < 0.15:  # extra weight on floating point: hw1 111T 11xx, hw2 xxxx 101x
+        i = (i & ~0x0E00) | 0xEC000A00 | ((i >> 28 & 1) << 28)
+    wide.add(i)
 insns += sorted(wide)
 
 mine = {}

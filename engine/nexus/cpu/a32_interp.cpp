@@ -769,14 +769,14 @@ HaltInfo A32Exec::Coproc() {
         return h;
     }
     const unsigned cp = Bits(w, 11, 8);
-    if ((cp & 0xE) == 0xA) return Unsup("VFP / Advanced SIMD (AArch32) not implemented yet");
+    if ((cp & 0xE) == 0xA) return Vfp();
     if (cp == 15) {
         const unsigned rt = Bits(w, 15, 12);
         if (Bits(w, 27, 24) == 14 && Bit(w, 4)) { // MRC / MCR
             const bool L = Bit(w, 20);
             const unsigned opc1 = Bits(w, 23, 21), crn = Bits(w, 19, 16), opc2 = Bits(w, 7, 5), crm = Bits(w, 3, 0);
             if (crn == 13 && opc1 == 0 && crm == 0 && (opc2 == 2 || opc2 == 3)) { // TPIDRURW / TPIDRURO
-                if (rt == 15) return Unpred();
+                if (rt == 15 || (thumb && rt == 13)) return Unpred();
                 if (!L && opc2 == 3) return Undef(); // TPIDRURO is read-only at EL0
                 const char* name = L ? "mrc" : "mcr";
                 if (!exec) return Ok(name);
@@ -786,7 +786,7 @@ HaltInfo A32Exec::Coproc() {
                 return Ok(name);
             }
             if (L && crn == 14 && opc1 == 0 && crm == 0 && opc2 == 0) { // CNTFRQ
-                if (rt == 15) return Unpred();
+                if (rt == 15 || (thumb && rt == 13)) return Unpred();
                 if (!exec) return Ok("mrc");
                 W(rt, static_cast<u32>(s.cntfrq_el0));
                 return Ok("mrc");
@@ -797,7 +797,7 @@ HaltInfo A32Exec::Coproc() {
             const bool L = Bit(w, 20);
             const unsigned rt2 = Bits(w, 19, 16), opc1 = Bits(w, 7, 4), crm = Bits(w, 3, 0);
             if (L && opc1 == 1 && crm == 14) { // CNTVCT
-                if (rt == 15 || rt2 == 15 || rt == rt2) return Unpred();
+                if (rt == 15 || rt2 == 15 || rt == rt2 || (thumb && (rt == 13 || rt2 == 13))) return Unpred();
                 if (!exec) return Ok("mrrc");
                 const u64 v = I.read_counter ? I.read_counter() : s.cntvct_el0;
                 W(rt, static_cast<u32>(v));
@@ -848,8 +848,7 @@ HaltInfo A32Exec::Unconditional() {
     if (P(w, "1111 100x x1x0 xxxx xxxx xxxx xxxx xxxx") || P(w, "1111 100x x0x1 xxxx xxxx xxxx xxxx xxxx")) return Unsup("SRS/RFE");
     if (P(w, "1111 001x xxxx xxxx xxxx xxxx xxxx xxxx") || P(w, "1111 0100 xxx0 xxxx xxxx xxxx xxxx xxxx"))
         return Unsup("Advanced SIMD (AArch32) not implemented yet");
-    if (P(w, "1111 1110 xxxx xxxx xxxx 101x xxxx xxxx") || P(w, "1111 1100 1x11 xxxx xxxx 101x xxxx xxxx"))
-        return Unsup("VFP (ARMv8 unconditional forms) not implemented yet");
+    if (P(w, "1111 1110 xxxx xxxx xxxx 101x xxx0 xxxx")) return VfpUncond();
     return Undef();
 }
 

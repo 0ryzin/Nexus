@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Runs pairs of equivalent instructions, a T32 encoding and the A32 encoding of the same assembly
 // text (pairs made by t32_equiv_check.py with LLVM), on identical random states and reports any
-// difference in registers, flags, Q/GE, the exclusive monitor, memory or the halt. The A32
+// difference in registers (core, FP/SIMD, FPSCR), flags, Q/GE, the exclusive monitor, memory or
+// the halt. The A32
 // interpreter is verified against an independent oracle (a32_oracle.py), so this checks the T32
 // decoder and its execution, including the T32 -> A32 re-encodings, through a mapping NEXUS did
 // not write. Input lines: "<t32 hex> <a32 hex> <text>"; output: one line per mismatching pair.
@@ -59,6 +60,9 @@ int main(int argc, char** argv) {
             st.excl_addr = st.x[rng() % 15];
             st.excl_size = static_cast<u8>(1u << (rng() % 4));
             st.tpidr_el0 = rng(); st.tpidrro_el0 = rng();
+            for (auto& v : st.vreg) { v[0] = rng(); v[1] = rng(); }
+            st.fpcr = static_cast<u32>(rng()) & 0x07C00000;
+            st.fpsr = static_cast<u32>(rng()) & 0xF800009F;
             for (size_t b = 0; b < init.size(); b += 8) { const u64 v = rng(); std::memcpy(&init[b], &v, 8); }
             T.mem.Write(kData, init.data(), init.size());
             A.mem.Write(kData, init.data(), init.size());
@@ -81,6 +85,9 @@ int main(int argc, char** argv) {
                 if (why.empty() && (ts.q != as.q || ts.ge != as.ge)) why = "q/ge";
                 if (why.empty() && (ts.excl_valid != as.excl_valid || (ts.excl_valid && (ts.excl_addr != as.excl_addr || ts.excl_size != as.excl_size)))) why = "exclusive monitor";
                 if (why.empty() && ts.tpidr_el0 != as.tpidr_el0) why = "tpidr";
+                for (int v = 0; v < 32 && why.empty(); ++v)
+                    if (ts.vreg[v][0] != as.vreg[v][0] || ts.vreg[v][1] != as.vreg[v][1]) why = "V" + std::to_string(v);
+                if (why.empty() && (ts.fpcr != as.fpcr || ts.fpsr != as.fpsr)) why = "fpscr";
                 if (why.empty() && (ts.pc != kCode + (wide ? 4 : 2) || as.pc != kCode + 4 || !ts.thumb || as.thumb)) why = "pc/state";
                 if (why.empty()) {
                     static std::vector<u8> tb(kDataSize), ab(kDataSize);

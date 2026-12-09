@@ -20,6 +20,10 @@ def word():
     r = rnd.random()
     if r < 0.75:   # mostly conditional instructions with a valid condition
         w = (w & 0x0FFFFFFF) | (rnd.randrange(15) << 28)
+    if r < 0.15:   # extra weight on the VFP / Advanced SIMD transfer spaces (coprocessors 10 and 11)
+        w = (w & ~0x0E000E00) | 0x0C000A00 | (rnd.randrange(2) << 25)
+    elif r > 0.95: # ARMv8 unconditional VFP (VSEL, VMAXNM, VRINT*, VCVT*)
+        w = (w & 0x00FFFFFF & ~0xE00) | 0xFE000A00
     return w
 
 words = sorted({word() for _ in range(count)})

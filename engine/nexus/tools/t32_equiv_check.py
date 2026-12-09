@@ -21,7 +21,10 @@ rnd = random.Random(seed)
 cands = [h for h in range(0x10000) if (h >> 11) < 0x1D]
 wide = set()
 while len(wide) < count32:
-    wide.add((rnd.randrange(0xE800, 0x10000) << 16) | rnd.getrandbits(16))
+    i = (rnd.randrange(0xE800, 0x10000) << 16) | rnd.getrandbits(16)
+    if rnd.random() < 0.3:  # extra weight on floating point (hw1 111T 11xx, hw2 xxxx 101x)
+        i = (i & ~0x0E00) | 0xEC000A00 | ((i >> 28 & 1) << 28)
+    wide.add(i)
 cands += sorted(wide)
 out = subprocess.run([dump, "-t"], input="\n".join("%x" % i for i in cands) + "\n", capture_output=True, text=True, check=True).stdout
 ok = [int(l.split()[0], 16) for l in out.splitlines() if l.split()[1] == "ok"]
@@ -57,6 +60,7 @@ for k, e in zip(good, encs):
     if a32 >> 28 != 0xE: continue  # only unconditional (AL) A32 forms
     lines.append("%x %08x %s" % (pairs[k], a32, texts[k]))
 print("no A32 equivalent (not covered here, by mnemonic):", dict(uncovered.most_common(40)))
+print("floating-point pairs:", sum(1 for l in lines if l.split()[2].startswith("v")))
 print("T32 implemented:", len(ok), " comparable (no PC/branch):", len(pairs), " with an A32 equivalent:", len(lines))
 res = subprocess.run([runner, states], input="\n".join(lines) + "\n", capture_output=True, text=True)
 mism = [l for l in res.stdout.splitlines() if l.startswith("MISMATCH")]

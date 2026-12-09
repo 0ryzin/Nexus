@@ -167,7 +167,15 @@ struct A32Exec {
     bool InIT() const { return (s.itstate & 0xF) != 0; }
     bool LastInIT() const { return (s.itstate & 0xF) == 8; }
     HaltInfo LoadWritePC(u32 v);
+    HaltInfo Coproc32();
     HaltInfo Sub(u32 a32word, HaltInfo (A32Exec::*fn)()); // run an A32 handler on an equivalent A32 encoding
+    HaltInfo SubRaw(u32 a32word, HaltInfo (A32Exec::*fn)()); // same, keeping the word's condition field
+    // VFP (a32_vfp.cpp): coprocessor 10/11 instructions, conditional and ARMv8 unconditional forms
+    HaltInfo Vfp();
+    HaltInfo VfpUncond();
+    HaltInfo VfpDataProc();
+    HaltInfo VfpTransfer();
+    HaltInfo VfpLoadStore();
 };
 
 

@@ -307,6 +307,79 @@ armfn:
     bx lr
 """
 
+XFER = """
+    movw r9, #0x2000
+    movw r0, #0x0000
+    movt r0, #0x3fc0
+    vmov s0, r0
+    vmov.f32 s1, #2.0
+    vadd.f32 s2, s0, s1
+    vmov r1, s2
+    vstr s2, [r9]
+    vldr s3, [r9]
+    vmov r2, s3
+    vmov r3, r4, d1
+    movw r5, #0x5678
+    movt r5, #0x1234
+    vmov d5, r5, r9
+    vmov.32 r6, d5[1]
+    vmov.u8 r7, d5[0]
+    vmov.s16 r8, d5[0]
+    vdup.8 d6, r5
+    vmov r10, r11, d6
+    vcmp.f32 s0, s1
+    vmrs APSR_nzcv, fpscr
+"""
+progs["vfp_xfer"] = XFER + """
+    movlt r12, #1
+    movge r12, #2
+    vmrs r0, fpscr
+    svc #20
+"""
+progs["t_vfp"] = T32 + XFER + """
+    ite lt
+    movlt r12, #1
+    movge r12, #2
+    vmrs r0, fpscr
+    vselgt.f32 s5, s0, s1
+    vmov r1, s5
+    vcvta.s32.f32 s6, s0
+    vmov r2, s6
+    mrc p15, 0, r3, c13, c0, 3
+    svc #22
+"""
+progs["vfp_mem"] = """
+    movw sp, #0x3000
+    vmov.f64 d0, #1.0
+    vmov.f64 d1, #-2.0
+    vpush {d0, d1}
+    vpop {d2, d3}
+    vmov r12, lr, d3
+    movw r9, #0x2000
+    vstmia r9!, {d0-d1}
+    vldmdb r9!, {s8-s11}
+    vmov r0, r1, d4
+    vmov r2, r3, d5
+    vldr d6, lit
+    vmov r4, r5, d6
+    movw r6, #0
+    movt r6, #0x4120
+    vmov s14, r6
+    vcvt.s16.f32 s14, s14, #4
+    vmov r7, s14
+    movw r6, #0xfff0
+    movt r6, #0x1234
+    vmov s15, r6
+    vcvt.f32.s16 s15, s15, #4
+    vmov r8, s15
+    mov r10, #0x03000000
+    vmsr fpscr, r10
+    vmrs r11, fpscr
+    svc #21
+    .align 3
+lit: .double 3.0
+"""
+
 def assemble(src):
     with tempfile.TemporaryDirectory() as d:
         s, o, e, b = (os.path.join(d, n) for n in ("a.s", "a.o", "a.elf", "a.bin"))

@@ -124,6 +124,29 @@ int main() {
         CHECK(m.X(3) == 11, "tbh case 1 %u", m.X(3));
         CHECK(m.X(5) == 112, "blx reg to ARM, bx lr back; blx reg to Thumb, pop {pc} back %u", m.X(5));
         CHECK(m.X(13) == 0x3000, "sp balanced %x", m.X(13)); }
+    // ---- VFP ----
+    for (const char* prog : {"vfp_xfer", "t_vfp"}) {
+        M m(prog);
+        m.s.tpidrro_el0 = 0xABCD0000;
+        const bool t = prog[0] == 't';
+        auto h = m.Run();
+        CHECK(h.reason == Halt::Svc && h.imm == (t ? 22u : 20u), "%s svc %d %s", prog, (int)h.reason, h.what);
+        if (!t) CHECK(m.X(1) == 0x40600000 && m.X(2) == 0x40600000, "vmov core<->S, vadd, vstr/vldr %x %x", m.X(1), m.X(2));
+        CHECK(m.X(3 + 0 * t) == (t ? 0xABCD0000u : 0x40600000u) && m.X(4) == 0x40600000, "%s vmov r,r,d1 / mrc TPIDRURO %x %x", prog, m.X(3), m.X(4));
+        CHECK(m.X(6) == 0x2000 && m.X(7) == 0x78 && m.X(8) == 0x5678, "%s vmov d,r,r and lane reads %x %x %x", prog, m.X(6), m.X(7), m.X(8));
+        CHECK(m.X(10) == 0x78787878 && m.X(11) == 0x78787878, "%s vdup.8 %x %x", prog, m.X(10), m.X(11));
+        CHECK(m.X(12) == 1 && m.s.n && !m.s.z && !m.s.c && !m.s.v, "%s vcmp + vmrs APSR_nzcv %u", prog, m.X(12));
+        CHECK(m.X(0) == 0x80000000, "%s vmrs fpscr %x", prog, m.X(0));
+        if (t) CHECK(m.X(1) == 0x40000000 && m.X(2) == 2, "t_vfp vselgt / vcvta (1.5 -> 2) %x %u", m.X(1), m.X(2));
+    }
+    {   M m("vfp_mem"); auto h = m.Run();
+        CHECK(h.reason == Halt::Svc && h.imm == 21, "vfp_mem svc %d %s", (int)h.reason, h.what);
+        CHECK(m.X(12) == 0 && m.X(14) == 0xC0000000 && m.X(13) == 0x3000, "vpush/vpop %x %x sp %x", m.X(12), m.X(14), m.X(13));
+        CHECK(m.X(0) == 0 && m.X(1) == 0x3FF00000 && m.X(2) == 0 && m.X(3) == 0xC0000000, "vstmia! d / vldmdb! s %x %x %x %x", m.X(0), m.X(1), m.X(2), m.X(3));
+        CHECK(m.X(9) == 0x2000, "vldmdb writeback %x", m.X(9));
+        CHECK(m.X(4) == 0 && m.X(5) == 0x40080000, "vldr literal %x %x", m.X(4), m.X(5));
+        CHECK(m.X(7) == 160 && m.X(8) == 0xBF800000, "16-bit fixed point vcvt %u %x", m.X(7), m.X(8));
+        CHECK(m.X(11) == 0x03000000 && m.s.fpcr == 0x03000000, "vmsr/vmrs fpscr %x %x", m.X(11), m.s.fpcr); }
     std::printf("a32 programs: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
