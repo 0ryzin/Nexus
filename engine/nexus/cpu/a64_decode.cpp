@@ -156,7 +156,12 @@ Inst DecodeBranchSys(u32 w) {
                 }
                 return Undef(w);
             }
-            if (op0s == 1) return Unsup(w, "SYS / SYSL (cache and TLB maintenance)");
+            if (op0s == 1) {
+                if (l) return Unsup(w, "SYSL");
+                Inst i = Make(Op::Sys, w, "sys");
+                i.imm = (static_cast<i64>(op1s) << 11) | (crn << 7) | (crm << 3) | op2s;
+                return i;
+            }
             if (op0s >= 2) { // MRS / MSR (register): op0 is 2 or 3
                 Inst i = Make(l ? Op::Mrs : Op::Msr, w, l ? "mrs" : "msr");
                 // pack op0:op1:CRn:CRm:op2 into imm so the interpreter can match registers by value
@@ -229,7 +234,14 @@ Inst DecodeLoadStore(u32 w) {
         const bool o2 = Bit(w, 23), o1 = Bit(w, 21), o0 = Bit(w, 15);
         i.rt2 = Bits(w, 14, 10);
         i.opc = (o2 << 2) | (o1 << 1) | o0;
-        if (o1) return Unsup(w, "exclusive pair / compare-and-swap-pair");
+        if (o1) {
+            if (o2) return Unsup(w, "compare-and-swap (FEAT_LSE)");
+            if (i.size < 2) return Unsup(w, "compare-and-swap pair (FEAT_LSE)");
+            i.sub = true; // exclusive pair: LDXP, LDAXP, STXP, STLXP
+            if (i.load && i.rd == i.rt2) return Undef(w); // UNPREDICTABLE: Rt == Rt2
+            i.name = i.load ? (o0 ? "ldaxp" : "ldxp") : (o0 ? "stlxp" : "stxp");
+            return i;
+        }
         // Rt2 is a "should be one" field everywhere, Rs too except for the status register of STXR/STLXR.
         // A load or an ordered load/store with them not 11111 is UNPREDICTABLE: reported as undefined.
         // (STXR/STLXR with Rt2 != 11111 is accepted, as the common disassemblers do.)
@@ -445,7 +457,13 @@ Inst DecodeDpReg(u32 w) {
         case 9: i.name = "lsrv"; break;
         case 10: i.name = "asrv"; break;
         case 11: i.name = "rorv"; break;
-        default: return opcode == 0 || opcode == 1 || opcode >= 4 ? Unsup(w, "dp2 (other: crc, subp, irg, ...)") : Undef(w);
+        case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: { // CRC32[C] B/H/W/X
+            if (i.sf != ((opcode & 3) == 3)) return Undef(w); // the 64-bit form takes a doubleword, the others a 32-bit register
+            static const char* const crc[] = {"crc32b", "crc32h", "crc32w", "crc32x", "crc32cb", "crc32ch", "crc32cw", "crc32cx"};
+            i.name = crc[opcode - 16];
+            break;
+        }
+        default: return opcode == 0 || opcode == 1 || opcode >= 4 ? Unsup(w, "dp2 (other: subp, irg, ...)") : Undef(w);
         }
         return i;
     }

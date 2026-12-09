@@ -8,6 +8,11 @@ NEXUS is in preview. **0.9.12** is the latest private test build; **0.9.13** is 
 
 Nothing here is linked into the NEXUS Engine or runs a game.
 
+- **CPU: CRC32/CRC32C, exclusive pairs, EL0 cache ops** (`engine/nexus/cpu`): CRC32{B,H,W,X} and
+  CRC32C{B,H,W,X}; LDXP/LDAXP/STXP/STLXP; `DC ZVA`, `DC CVAC/CVAU/CIVAC`, `IC IVAU` (with an
+  invalidate hook for a future code cache); `MRS CTR_EL0` / `DCZID_EL0` (CTR value is the commonly
+  documented Cortex-A57 one, unverified). Unit-tested only. Deliberately not implemented because
+  the A57 lacks them: LSE atomics, RCpc, pointer authentication, RMIF/SETF.
 - **Guest memory manager** (`engine/nexus/memory`): sparse page-granular address spaces (13 to 48
   bit), blocks mapped at several addresses, R/W/X permissions, all-or-nothing map/unmap/protect and
   accesses with a precise first-fault address, region queries, host spans for DMA, write observers,

@@ -39,6 +39,7 @@ enum class Op : u8 {
     Hint,         // NOP and the other hints (all execute as no-ops here)
     Barrier,      // DMB, DSB, ISB
     ClearExcl,    // CLREX
+    Sys,          // SYS: the EL0-accessible cache maintenance operations (DC ZVA/CVAC/CVAU/CIVAC, IC IVAU)
     Mrs,          // MRS (a few registers)
     Msr,          // MSR register (a few registers)
     LoadLiteral,  // LDR (literal), LDRSW (literal), PRFM (literal)

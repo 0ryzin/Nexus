@@ -332,6 +332,23 @@ void TestPrograms() {
         CHECK(x[5] == 1 && x[6] == 6, "a second stxr without ldxr fails and writes nothing (status %llu, value %llu)", (unsigned long long)x[5], (unsigned long long)x[6]);
         CHECK(x[8] == 1 && x[10] == 6, "clrex clears the monitor (status %llu, value %llu)", (unsigned long long)x[8], (unsigned long long)x[10]);
         CHECK(x[11] == 6 && x[12] == 5, "ldar/stlr behave as plain accesses (%llu %llu)", (unsigned long long)x[11], (unsigned long long)x[12]); }
+    {   Machine m; Svc("crc", m, 11);
+        auto& x = m.cpu.state().x;
+        const u64 exp[8] = {0xbdbdf21c, 0xc0136dbe, 0x1ef2778b, 0xdc143efb, 0xf36e6f75, 0xe69501f6, 0x79e2e1de, 0x39fd25ba}; // zlib and a bitwise MSB-first CRC32C (check value e3069283 for "123456789")
+        const int reg[8] = {2, 3, 4, 5, 6, 7, 8, 10};
+        for (int k = 0; k < 8; ++k) CHECK(x[reg[k]] == exp[k], "crc32 step %d: %llx vs %llx", k, (unsigned long long)x[reg[k]], (unsigned long long)exp[k]); }
+    {   Machine m; Svc("excl_pair", m, 12);
+        auto& x = m.cpu.state().x;
+        CHECK(x[3] == 15 && x[4] == 26 && x[5] == 0 && x[6] == 15 && x[7] == 26, "stxp succeeds after ldxp");
+        CHECK(x[8] == 1, "stxp without a monitor fails (%llu)", (unsigned long long)x[8]);
+        CHECK(x[10] == 15 && x[11] == 0, "ldxp of two 32-bit registers reads 8 bytes: %llx %llx", (unsigned long long)x[10], (unsigned long long)x[11]);
+        CHECK(x[12] == 15 && x[13] == 26 && x[14] == 0 && x[15] == 5 && x[16] == 6, "ldaxp re-arms the 16-byte monitor and stlxp succeeds (status %llu)", (unsigned long long)x[14]); }
+    {   Machine m; u64 inval = 0; m.cpu.on_icache_invalidate = [&](u64 a) { inval = a; };
+        Svc("cache_ops", m, 13);
+        auto& x = m.cpu.state().x;
+        CHECK(x[2] == ~0ull && x[3] == 0 && x[4] == 0, "dc zva zeroes exactly the 64-byte block (%llx %llx %llx)", (unsigned long long)x[2], (unsigned long long)x[3], (unsigned long long)x[4]);
+        CHECK(inval == 0x2000, "ic ivau reports the address (%llx)", (unsigned long long)inval);
+        CHECK(x[5] == 0x8444C004 && x[6] == 4, "ctr_el0 / dczid_el0 defaults"); }
     {   Machine m; m.cpu.state().tpidrro_el0 = 0xCAFE; m.cpu.state().cntvct_el0 = 424242; Svc("sysregs", m, 10);
         auto& x = m.cpu.state().x;
         CHECK(m.cpu.state().tpidr_el0 == 0x1234 && x[2] == 0x1234 && x[3] == 0xCAFE, "tpidr_el0 / tpidrro_el0");

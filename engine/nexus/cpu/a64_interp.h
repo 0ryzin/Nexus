@@ -4,6 +4,7 @@
 // reason on anything it does not implement. It is the baseline that a later dynamic recompiler is
 // tested against; it is not meant to be fast.
 #pragma once
+#include <functional>
 #include "common/guest_memory.h"
 #include "cpu/a64_decode.h"
 #include "cpu/softfloat.h"
@@ -19,6 +20,10 @@ struct State {
     u64 tpidrro_el0 = 0;    // read-only thread pointer, set by the kernel layer
     u64 cntvct_el0 = 0;     // virtual counter: set by the host/kernel timing layer, never invented here
     u64 cntfrq_el0 = 19'200'000; // the Switch's counter frequency
+    // Cache identification, readable at EL0. The defaults are the commonly documented Cortex-A57 values
+    // and have not been checked against a console; the kernel layer may override them.
+    u64 ctr_el0 = 0x8444C004;
+    u64 dczid_el0 = 4;           // DC ZVA block size 2^4 words = 64 bytes, not prohibited
     u64 vreg[32][2] = {};   // SIMD&FP registers V0..V31: [0] = bits 63:0, [1] = bits 127:64
     u32 fpcr = 0, fpsr = 0; // FPCR: AHP DN FZ RMode FZ16 (trap enables are RAZ/WI as on the Switch's CPU)
     // local exclusive monitor (single core): armed by LDXR/LDAXR
@@ -60,6 +65,9 @@ class Interpreter {
 public:
     explicit Interpreter(GuestMemory& mem) : mem_(mem) {}
     Features features;
+    // Called for IC IVAU (instruction cache invalidate by address): lets a recompiler or tracer drop
+    // translations. Not set by default; the interpreter itself reads instructions from memory each time.
+    std::function<void(u64 addr)> on_icache_invalidate;
     State& state() { return s_; }
     const State& state() const { return s_; }
     u64 instructions() const { return count_; }

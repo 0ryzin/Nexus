@@ -236,6 +236,64 @@ progs["exclusive"] = """
     ldr x12, [x9]
     svc #9
 """
+progs["crc"] = """
+    .arch_extension crc
+    movz x1, #0xdef0
+    movk x1, #0x9abc, lsl #16
+    movk x1, #0x5678, lsl #32
+    movk x1, #0x1234, lsl #48
+    mov w0, #0
+    crc32b w2, w0, w1
+    crc32h w3, w2, w1
+    crc32w w4, w3, w1
+    crc32x w5, w4, x1
+    crc32cb w6, w0, w1
+    crc32ch w7, w6, w1
+    crc32cw w8, w7, w1
+    crc32cx w10, w8, x1
+    svc #11
+"""
+progs["excl_pair"] = """
+    movz x9, #0x2000
+    mov x1, #5
+    mov x2, #6
+    stp x1, x2, [x9]
+    ldxp x3, x4, [x9]
+    add x3, x3, #10
+    add x4, x4, #20
+    stxp w5, x3, x4, [x9]
+    ldp x6, x7, [x9]
+    stxp w8, x3, x4, [x9]
+    ldxp w10, w11, [x9]
+    ldaxp x12, x13, [x9]
+    stlxp w14, x1, x2, [x9]
+    ldp x15, x16, [x9]
+    svc #12
+"""
+progs["cache_ops"] = """
+    movz x9, #0x2000
+    movn x1, #0
+    stp x1, x1, [x9]
+    stp x1, x1, [x9, #16]
+    stp x1, x1, [x9, #32]
+    stp x1, x1, [x9, #48]
+    stp x1, x1, [x9, #64]
+    stp x1, x1, [x9, #80]
+    stp x1, x1, [x9, #96]
+    stp x1, x1, [x9, #112]
+    add x10, x9, #70
+    dc zva, x10
+    ldr x2, [x9, #56]
+    ldr x3, [x9, #64]
+    ldr x4, [x9, #120]
+    dc cvac, x9
+    dc civac, x9
+    dc cvau, x9
+    ic ivau, x9
+    mrs x5, ctr_el0
+    mrs x6, dczid_el0
+    svc #13
+"""
 progs["sysregs"] = """
     mov x1, #0x1234
     msr tpidr_el0, x1

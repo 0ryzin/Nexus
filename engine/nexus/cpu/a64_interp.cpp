@@ -67,6 +67,8 @@ constexpr u32 kTpidrEl0 = SysReg(3, 3, 13, 0, 2);
 constexpr u32 kTpidrroEl0 = SysReg(3, 3, 13, 0, 3);
 constexpr u32 kCntfrqEl0 = SysReg(3, 3, 14, 0, 0);
 constexpr u32 kCntvctEl0 = SysReg(3, 3, 14, 0, 2);
+constexpr u32 kCtrEl0 = SysReg(3, 3, 0, 0, 1);
+constexpr u32 kDczidEl0 = SysReg(3, 3, 0, 0, 7);
 constexpr u32 kNzcv = SysReg(3, 3, 4, 2, 0);
 constexpr u32 kFpcr = SysReg(3, 3, 4, 4, 0);
 constexpr u32 kFpsr = SysReg(3, 3, 4, 4, 1);
@@ -309,7 +311,21 @@ HaltInfo Interpreter::Exec(const Inst& i) {
         WriteX(i.rd, r, sf);
         return done();
     }
-    case Op::DataProc2: {
+    case Op::DataProc2:
+        if (i.opc >= 16) { // CRC32 / CRC32C: bitwise reflected CRC, no inversion of the accumulator
+            const unsigned bytes = 1u << (i.opc & 3);
+            const u32 poly = (i.opc & 4) ? 0x82F63B78u : 0xEDB88320u;
+            u32 acc = static_cast<u32>(ReadX(i.rn));
+            u64 data = ReadX(i.rm);
+            for (unsigned k = 0; k < bytes; ++k) {
+                acc ^= static_cast<u32>(data & 0xFF);
+                data >>= 8;
+                for (int b = 0; b < 8; ++b) acc = (acc >> 1) ^ ((acc & 1) ? poly : 0);
+            }
+            WriteX(i.rd, acc, false);
+            return done();
+        }
+        {
         const u64 a = ReadX(i.rn) & Mask(sf), b = ReadX(i.rm) & Mask(sf);
         const unsigned bits = sf ? 64 : 32;
         u64 r = 0;
@@ -389,6 +405,23 @@ HaltInfo Interpreter::Exec(const Inst& i) {
     case Op::Hint:
     case Op::Barrier: return done(); // no other thread can observe ordering in this interpreter
     case Op::ClearExcl: s_.excl_valid = false; return done();
+    case Op::Sys: { // imm = op1:CRn:CRm:op2
+        const u32 key = static_cast<u32>(i.imm);
+        const u64 addr = ReadX(i.rd);
+        constexpr u32 K = 3u << 11 | 7u << 7; // op1 = 3, CRn = 7
+        if (key == (K | 4u << 3 | 1)) { // DC ZVA: zero the 64-byte block containing the address
+            const u64 base = addr & ~u64{63};
+            u8 zeros[64] = {};
+            if (const auto f = mem_.Write(base, zeros, 64); f != MemFault::None) return Fault(i, f, base, Access::Write);
+            return done();
+        }
+        if (key == (K | 10u << 3 | 1) || key == (K | 11u << 3 | 1) || key == (K | 14u << 3 | 1)) return done(); // DC CVAC / CVAU / CIVAC
+        if (key == (K | 5u << 3 | 1)) { // IC IVAU
+            if (on_icache_invalidate) on_icache_invalidate(addr);
+            return done();
+        }
+        return halt(Halt::Unsupported, "SYS (operation needs EL1)");
+    }
     case Op::Mrs: {
         u64 v;
         switch (static_cast<u32>(i.imm)) {
@@ -399,6 +432,8 @@ HaltInfo Interpreter::Exec(const Inst& i) {
         case kNzcv: v = (static_cast<u64>(s_.n) << 31) | (static_cast<u64>(s_.z) << 30) | (static_cast<u64>(s_.c) << 29) | (static_cast<u64>(s_.v) << 28); break;
         case kFpcr: v = s_.fpcr; break;
         case kFpsr: v = s_.fpsr; break;
+        case kCtrEl0: v = s_.ctr_el0; break;
+        case kDczidEl0: v = s_.dczid_el0; break;
         default: return halt(Halt::Unsupported, "mrs (system register not implemented)");
         }
         WriteX(i.rd, v, true);
@@ -496,6 +531,33 @@ HaltInfo Interpreter::ExecLoadStore(const Inst& i) {
         if (!load(addr, bytes, v, err)) return err;
         if (i.opc == 2) { WriteX(i.rd, static_cast<u64>(SExt(v, 32)), true); }
         else WriteX(i.rd, v, i.opc == 1);
+        return commit();
+    }
+
+    if (i.op == Op::LoadStoreExcl && i.sub) { // exclusive pairs
+        const unsigned eb = 1u << i.size, bytes = 2 * eb;
+        const bool wide = i.size == 3;
+        const u64 addr = ReadSP(i.rn);
+        u8 buf[16] = {};
+        if (i.load) {
+            if (const auto f = mem_.Read(addr, buf, bytes); f != MemFault::None) return Fault(i, f, addr, Access::Read);
+            u64 a = 0, b = 0;
+            std::memcpy(&a, buf, eb);
+            std::memcpy(&b, buf + eb, eb);
+            WriteX(i.rd, a, wide);
+            WriteX(i.rt2, b, wide);
+            s_.excl_valid = true; s_.excl_addr = addr; s_.excl_size = static_cast<u8>(bytes);
+            return commit();
+        }
+        const bool ok = s_.excl_valid && s_.excl_addr == addr && s_.excl_size == bytes;
+        if (ok) {
+            const u64 a = ReadX(i.rd), b = ReadX(i.rt2);
+            std::memcpy(buf, &a, eb);
+            std::memcpy(buf + eb, &b, eb);
+            if (const auto f = mem_.Write(addr, buf, bytes); f != MemFault::None) return Fault(i, f, addr, Access::Write);
+        }
+        s_.excl_valid = false;
+        WriteX(i.rm, ok ? 0 : 1, false);
         return commit();
     }
 
