@@ -12,7 +12,7 @@ that runs games. It is not modified by this programme until a replacement assess
 ## Current position
 
 - **Branch** `android-dev`. Programme started at `672787f` (2026-12-09).
-- **Current step:** 2, AArch32 interpreter (step 1 done: first independent guest execution).
+- **Current step:** 2, AArch32 interpreter: A32 integer done; T32 next (step 1 done).
 - **Next files and tasks:** see "Step 2".
 
 ## Order of work
@@ -56,7 +56,31 @@ to a first commercial boot 300 to 600 h; GPU and shaders to a first correct comm
 
 Step 1 result: guest-execution-tested (not integrated into the app, no game).
 
-## Step 2 (next): AArch32 interpreter
+## Step 2 (in progress): AArch32 interpreter
+
+Done (unit-tested, not yet guest-execution-tested):
+- [x] `cpu/a32_interp.*`: A32 (ARM state) integer instruction set of the A57 at EL0: data processing
+  (all shifts, RRX, register shifts), multiplies incl. DSP halfword/dual/most-significant forms,
+  SDIV/UDIV, saturation, parallel add/sub with GE, SEL, USAD8, packing/extension/reversal,
+  bitfields, CRC32/CRC32C, all load/store forms, LDM/STM, exclusives incl. LDREXD/STREXD and the
+  ARMv8 LDA/STL/LDAEX/STLEX forms, B/BL/BX/BLX/BXJ and interworking loads, MRS/MSR (APSR),
+  barriers, hints, PLD/PLI, SETEND LE, BKPT, SVC, CP15 TPIDRURO/TPIDRURW/CNTFRQ/CNTVCT.
+  Shares cpu::State with A64 (architectural register mapping).
+- [x] `tools/a32_decode_check.py`: decoder vs LLVM armv8a on 150 000 random words per seed: no
+  disagreement except UNPREDICTABLE encodings LLVM does not check (counted by mnemonic) and one
+  documented LLVM quirk (STRD immediate with imm4L = 1111).
+- [x] `tools/a32_oracle.py` + `tests/test_a32.cpp`: about 1 000 instruction forms, independent
+  Python oracle, crossed edge values; mutation-checked.
+- [x] `tests/test_a32_prog.cpp`: LLVM-assembled and linked programs: load/store forms, LDM/STM,
+  calls/interworking, exclusives, CP15, faults.
+- No native AArch32 hardware oracle: GitHub's arm64 runners (Neoverse-N2/V3) are AArch64-only.
+
+Next:
+- [ ] T32 (Thumb/Thumb-2) decoder + interpreter, IT blocks; LLVM check with thumbv8a
+- [ ] VFP (AArch32) on the shared soft-float core; cross-check with the A64 interpreter
+- [ ] Advanced SIMD (AArch32), incl. crypto
+- [ ] Kernel: 32-bit processes (address space, 32-bit SVC ABI from switchbrew's Argument32 columns)
+- [ ] AArch32 guest test program
 
 Plan: `engine/nexus/cpu/a32_*` (decoder A32 + T32, interpreter sharing `softfloat` and
 `a64_crypto`), CPSR/ITSTATE, interworking (BX/BLX/LDR pc), VFP/AdvSIMD (AArch32), LDREX/STREX,

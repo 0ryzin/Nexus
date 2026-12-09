@@ -14,7 +14,7 @@ enum class Access : u8 { Read, Write, Execute };
 
 // Why an access failed. The CPU turns these into the architectural data/instruction abort that the
 // kernel layer handles; the memory implementation only reports what happened.
-enum class MemFault : u8 { None, Unmapped, Permission };
+enum class MemFault : u8 { None, Unmapped, Permission, Alignment }; // Alignment: raised by the CPU, not by memory
 
 class GuestMemory {
 public:

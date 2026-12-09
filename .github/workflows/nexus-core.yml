@@ -17,8 +17,8 @@ jobs:
           echo "$(ls -d /usr/lib/llvm-*/bin | sort -V | tail -1)" >> "$GITHUB_PATH"
       - name: Generated test files are up to date
         run: |
-          cd engine/nexus/tests && python3 gen_encodings.py
-          git diff --exit-code -- encodings.inc kinds.inc
+          cd engine/nexus/tests && python3 gen_encodings.py && python3 gen_a32_programs.py
+          git diff --exit-code -- encodings.inc kinds.inc a32_programs.inc
       - name: Build and test
         run: |
           cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release

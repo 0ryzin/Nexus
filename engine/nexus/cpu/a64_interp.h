@@ -28,6 +28,14 @@ struct State {
     u64 dczid_el0 = 4;           // DC ZVA block size 2^4 words = 64 bytes, not prohibited
     u64 vreg[32][2] = {};   // SIMD&FP registers V0..V31: [0] = bits 63:0, [1] = bits 127:64
     u32 fpcr = 0, fpsr = 0; // FPCR: AHP DN FZ RMode FZ16 (trap enables are RAZ/WI as on the Switch's CPU)
+    // AArch32 execution state (used by A32Interpreter, a32_interp.h). As the architecture maps them,
+    // R0-R14 are the low halves of x[0..14] and the PC is pc; D0-D31 overlay vreg (D2n = V n bits 63:0,
+    // D2n+1 = V n bits 127:64); FPSCR is fpcr | fpsr. Only the user-visible CPSR bits exist here.
+    bool aarch32 = false;
+    bool thumb = false;      // CPSR.T
+    u8 itstate = 0;          // CPSR.IT[7:0] (Thumb IT blocks)
+    bool q = false;          // CPSR.Q (sticky saturation)
+    u8 ge = 0;               // CPSR.GE[3:0]
     // local exclusive monitor (single core): armed by LDXR/LDAXR
     bool excl_valid = false;
     u64 excl_addr = 0;

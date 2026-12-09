@@ -15,7 +15,7 @@ else()
   set(NEXUS_WARNINGS -Wall -Wextra)
 endif()
 
-add_library(nexus_cpu STATIC cpu/a64_decode.cpp cpu/a64_decode_simd.cpp cpu/a64_interp.cpp cpu/a64_simd.cpp cpu/a64_crypto.cpp cpu/softfloat.cpp)
+add_library(nexus_cpu STATIC cpu/a64_decode.cpp cpu/a64_decode_simd.cpp cpu/a64_interp.cpp cpu/a64_simd.cpp cpu/a64_crypto.cpp cpu/softfloat.cpp cpu/a32_interp.cpp)
 target_include_directories(nexus_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_cpu PRIVATE ${NEXUS_WARNINGS})
 
@@ -38,6 +38,8 @@ target_link_libraries(nexus_runtime PUBLIC nexus_kernel)
 add_executable(nexus_run tools/nexus_run.cpp)
 target_link_libraries(nexus_run PRIVATE nexus_runtime)
 
+add_executable(a32_dump tools/a32_dump.cpp)
+target_link_libraries(a32_dump PRIVATE nexus_cpu)
 add_executable(decode_dump tools/decode_dump.cpp)
 target_link_libraries(decode_dump PRIVATE nexus_cpu)
 
@@ -54,6 +56,14 @@ add_executable(test_kernel tests/test_kernel.cpp)
 target_include_directories(test_kernel PRIVATE tests)
 target_link_libraries(test_kernel PRIVATE nexus_kernel)
 add_test(NAME kernel COMMAND test_kernel)
+
+add_executable(test_a32 tests/test_a32.cpp)
+target_link_libraries(test_a32 PRIVATE nexus_cpu)
+
+add_executable(test_a32_prog tests/test_a32_prog.cpp)
+target_include_directories(test_a32_prog PRIVATE tests)
+target_link_libraries(test_a32_prog PRIVATE nexus_cpu)
+add_test(NAME a32_programs COMMAND test_a32_prog)
 
 add_executable(test_fp tests/test_fp.cpp)
 target_link_libraries(test_fp PRIVATE nexus_cpu)
@@ -84,6 +94,8 @@ if(LLVM_MC AND Python3_FOUND)
   add_test(NAME fp COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_fp_tests.py $<TARGET_FILE:test_fp> $<TARGET_FILE:test_fpinsn> 3000 1)
   add_test(NAME simd COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_simd_tests.py $<TARGET_FILE:test_simd> 20000 1)
   add_test(NAME simdmem COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_simdmem_tests.py $<TARGET_FILE:test_simdmem> 3000 1)
+  add_test(NAME a32 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_a32_tests.py $<TARGET_FILE:test_a32> 40 2)
+  add_test(NAME a32_decode_vs_llvm COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/a32_decode_check.py $<TARGET_FILE:a32_dump> 150000 1)
   add_test(NAME decode_vs_llvm COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/decode_check.py $<TARGET_FILE:decode_dump> 150000 1)
 endif()
 
