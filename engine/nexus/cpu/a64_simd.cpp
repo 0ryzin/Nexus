@@ -115,20 +115,34 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
         return h;
     };
     const u32 w = i.raw;
-    const bool q = (w >> 30) & 1, u = (w >> 29) & 1;
+    const bool scalar = i.vclass >= VClass::ScalarCopy && i.vclass <= VClass::ScalarIndexed;
+    const bool q = scalar ? false : (w >> 30) & 1;
+    const bool u = (w >> 29) & 1;
     const unsigned size = (w >> 22) & 3;
     const unsigned total = q ? 16 : 8;
+    // Scalar forms operate on lane 0 only: element counts collapse to one.
+    auto LN = [&](unsigned eb_) { return scalar ? 1u : total / eb_; };
+    auto NL = [&](unsigned eb_) { return scalar ? 1u : 8 / eb_; };
+    VClass vc = i.vclass;
+    switch (i.vclass) {
+    case VClass::ScalarThreeSame: vc = VClass::ThreeSame; break;
+    case VClass::ScalarTwoRegMisc: vc = VClass::TwoRegMisc; break;
+    case VClass::ScalarShiftImm: vc = VClass::ShiftImm; break;
+    case VClass::ScalarIndexed: vc = VClass::IndexedElem; break;
+    case VClass::ScalarThreeDifferent: vc = VClass::ThreeDifferent; break;
+    default: break;
+    }
     u8 a[16] = {}, b[16] = {}, d[16] = {};
     bool qc = false;
     u32 flags = 0;
     ReadVBytes(i.rn, 16, a);
     ReadVBytes(i.rm, 16, b);
     ReadVBytes(i.rd, 16, d);
-    if (!q && i.vclass != VClass::Copy && i.vclass != VClass::TwoRegMisc && i.vclass != VClass::AcrossLanes && i.vclass != VClass::ThreeDifferent && i.vclass != VClass::ShiftImm && i.vclass != VClass::IndexedElem) { std::memset(a + 8, 0, 8); std::memset(b + 8, 0, 8); }
+    if (!q && i.vclass != VClass::Copy && i.vclass != VClass::ScalarCopy && i.vclass != VClass::ScalarPairwise && i.vclass != VClass::TwoRegMisc && i.vclass != VClass::AcrossLanes && i.vclass != VClass::ThreeDifferent && i.vclass != VClass::ShiftImm && i.vclass != VClass::IndexedElem) { std::memset(a + 8, 0, 8); std::memset(b + 8, 0, 8); }
     u8 r[16] = {};
     bool write_dest = true;
 
-    switch (i.vclass) {
+    switch (vc) {
     case VClass::ThreeSame: {
         const unsigned opcode = (w >> 11) & 31;
         if (opcode == 3) { // logical; Q selects 8B/16B
@@ -149,7 +163,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
             // floating point
             const bool sz = size & 1, hi = size >> 1;
             const Fmt f = sz ? Fmt::Double : Fmt::Single;
-            const unsigned eb = sz ? 8 : 4, lanes = total / eb;
+            const unsigned eb = sz ? 8 : 4, lanes = LN(eb);
             Ctx c;
             c.fpcr = s_.fpcr;
             auto cmp = [&](u64 x, u64 y, bool signalling) { return fp::Compare(f, x, y, signalling, c); };
@@ -198,7 +212,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
             break;
         }
         // integer
-        const unsigned eb = 1u << size, bits = eb * 8, lanes = total / eb;
+        const unsigned eb = 1u << size, bits = eb * 8, lanes = LN(eb);
         if (opcode == 23 || opcode == 20 || opcode == 21) { // ADDP / SMAXP,UMAXP / SMINP,UMINP
             u8 cat[32];
             std::memcpy(cat, a, 16);
@@ -232,7 +246,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
         switch (imm4) {
         case 0: case 1: { // DUP element / general
             const u64 v = imm4 == 0 ? GetLane(a, eb, dst_idx) : ReadX(i.rn);
-            const unsigned lanes = total / eb;
+            const unsigned lanes = LN(eb);
             std::memset(r, 0, 16);
             for (unsigned k = 0; k < lanes; ++k) SetLane(r, eb, k, v & Mask(eb * 8));
             break;
@@ -297,7 +311,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
         break;
     }
     case VClass::Permute: {
-        const unsigned opcode = (w >> 12) & 7, eb = 1u << size, lanes = total / eb, part = opcode >> 2;
+        const unsigned opcode = (w >> 12) & 7, eb = 1u << size, lanes = LN(eb), part = opcode >> 2;
         const unsigned kind = opcode & 3; // 1 UZP, 2 TRN, 3 ZIP
         u8 cat[32];
         std::memcpy(cat, a, 8);
@@ -329,7 +343,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
     case VClass::TwoRegMisc: {
         const unsigned opcode = (w >> 12) & 31;
         const bool hi = size >> 1, sz = size & 1;
-        const unsigned eb = 1u << size, bits = eb * 8, lanes = total / eb;
+        const unsigned eb = 1u << size, bits = eb * 8, lanes = LN(eb);
         auto zero_upper = [&] { if (!q) std::memset(r + 8, 0, 8); };
         if (opcode == 0 && !false) { // REV64 / REV32
             const unsigned cb = u ? 4 : 8, per = cb / eb;
@@ -397,9 +411,8 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
             break;
         }
         if (opcode == 18 || opcode == 20) { // XTN/SQXTUN, SQXTN/UQXTN
-            const unsigned nl = 8 / (eb * 2) * 2 * 1; (void)nl;
             const unsigned src_lanes = 16 / (2 * eb) * 1; (void)src_lanes;
-            const unsigned n = 8 / eb; // narrow lanes in the 64-bit destination half, of size eb
+            const unsigned n = NL(eb); // narrow lanes in the 64-bit destination half, of size eb
             u8 tmp[8] = {};
             for (unsigned k = 0; k < n; ++k) {
                 const unsigned sb = 2 * bits;
@@ -415,7 +428,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
             break;
         }
         if (opcode == 19) { // SHLL
-            const unsigned n = 8 / eb;
+            const unsigned n = NL(eb);
             const u8* src = q ? a + 8 : a;
             for (unsigned k = 0; k < n; ++k) SetLane(r, 2 * eb, k, (GetLane(src, eb, k) << bits) & Mask(2 * bits));
             break;
@@ -427,7 +440,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
         if (opcode == 22 || opcode == 23) {
             if (opcode == 22 && u) { // FCVTXN: double -> single, round to odd
                 u8 tmp[8] = {};
-                for (unsigned k = 0; k < 2; ++k) SetLane(tmp, 4, k, fp::ConvertOdd(Fmt::Double, Fmt::Single, GetLane(a, 8, k), c));
+                for (unsigned k = 0; k < (scalar ? 1u : 2u); ++k) SetLane(tmp, 4, k, fp::ConvertOdd(Fmt::Double, Fmt::Single, GetLane(a, 8, k), c));
                 if (q) { std::memcpy(r, d, 8); std::memcpy(r + 8, tmp, 8); } else std::memcpy(r, tmp, 8);
                 flags = c.flags;
                 break;
@@ -448,7 +461,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
             break;
         }
         const Fmt f = F(sz);
-        const unsigned fb = sz ? 8 : 4, fl = total / fb;
+        const unsigned fb = sz ? 8 : 4, fl = LN(fb);
         const u64 full = Mask(fb * 8);
         const unsigned intbits = fb * 8;
         for (unsigned k = 0; k < fl; ++k) {
@@ -481,7 +494,10 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
                 if (hi) { v = u ? fp::RSqrtEstimate(f, x, c) : fp::RecipEstimate(f, x, c); break; }
                 v = fp::FromFixed(f, x, 0, u, intbits, c.rmode(), c);
                 break;
-            case 31: v = fp::Sqrt(f, x, c); break;
+            case 31:
+                if (!u) return halt(Halt::Unsupported, "FRECPX not implemented");
+                v = fp::Sqrt(f, x, c);
+                break;
             default: return halt(Halt::Unsupported, i.name);
             }
             SetLane(r, fb, k, v);
@@ -490,9 +506,32 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
         zero_upper();
         break;
     }
+    case VClass::ScalarCopy: { // DUP (element) to a scalar register
+        const u32 imm5 = (w >> 16) & 31;
+        const unsigned es = __builtin_ctz(imm5), eb = 1u << es;
+        SetLane(r, eb, 0, GetLane(a, eb, imm5 >> (es + 1)));
+        break;
+    }
+    case VClass::ScalarPairwise: { // ADDP, FADDP, FMAXP, FMINP, FMAXNMP, FMINNMP on a two-element vector
+        const unsigned opcode = (w >> 12) & 31;
+        if (opcode == 0x1B) { SetLane(r, 8, 0, GetLane(a, 8, 0) + GetLane(a, 8, 1)); break; }
+        const bool sz = size & 1, hi = size >> 1;
+        const Fmt f = sz ? Fmt::Double : Fmt::Single;
+        const unsigned eb = sz ? 8 : 4;
+        Ctx c;
+        c.fpcr = s_.fpcr;
+        const u64 x = GetLane(a, eb, 0), y = GetLane(a, eb, 1);
+        u64 v;
+        if (opcode == 0x0D) v = fp::Add(f, x, y, c);
+        else if (opcode == 0x0C) v = hi ? fp::MinNum(f, x, y, c) : fp::MaxNum(f, x, y, c);
+        else v = hi ? fp::Min(f, x, y, c) : fp::Max(f, x, y, c);
+        SetLane(r, eb, 0, v);
+        flags = c.flags;
+        break;
+    }
     case VClass::AcrossLanes: {
         const unsigned opcode = (w >> 12) & 31;
-        const unsigned eb = 1u << size, bits = eb * 8, lanes = total / eb;
+        const unsigned eb = 1u << size, bits = eb * 8, lanes = LN(eb);
         u8 acc[16] = {};
         if (opcode == 0x0C || opcode == 0x0F) {
             Ctx c;
@@ -523,7 +562,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
     }
     case VClass::ThreeDifferent: {
         const unsigned opcode = (w >> 12) & 15;
-        const unsigned eb = 1u << size, bits = eb * 8, n = 8 / eb; // n source lanes per 64 bits
+        const unsigned eb = 1u << size, bits = eb * 8, n = NL(eb); // n source lanes per 64 bits
         const u8* an = q ? a + 8 : a;
         const u8* bm = q ? b + 8 : b;
         if (opcode == 4 || opcode == 6) { // ADDHN/RADDHN, SUBHN/RSUBHN (narrow to the high half of the sum)
@@ -579,7 +618,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
         const unsigned opcode = (w >> 11) & 31;
         const unsigned immh = (w >> 19) & 15, immhb = (w >> 16) & 127;
         const unsigned hs = 31 - __builtin_clz(immh); // log2 of the element size in bytes
-        const unsigned eb = 1u << hs, bits = eb * 8, lanes = total / eb;
+        const unsigned eb = 1u << hs, bits = eb * 8, lanes = LN(eb);
         const unsigned rshift = 2 * bits - immhb, lshift = immhb - bits;
         const bool sg = !u;
         switch (opcode) {
@@ -621,7 +660,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
         case 0x10: case 0x11: case 0x12: case 0x13: { // narrowing right shifts
             u8 tmp[8] = {};
             const bool rnd = opcode & 1;
-            const unsigned n = 8 / eb;
+            const unsigned n = NL(eb);
             for (unsigned k = 0; k < n; ++k) {
                 const u64 x = GetLane(a, 2 * eb, k);
                 // source signedness: SHRN/RSHRN unsigned (plain truncation); SQSHRUN/SQRSHRUN signed;
@@ -640,7 +679,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
         }
         case 0x14: { // SSHLL / USHLL
             const u8* src = q ? a + 8 : a;
-            const unsigned n = 8 / eb;
+            const unsigned n = NL(eb);
             for (unsigned k = 0; k < n; ++k)
                 SetLane(r, 2 * eb, k, static_cast<u64>(Val(GetLane(src, eb, k), bits, sg) << lshift) & Mask(2 * bits));
             break;
@@ -648,7 +687,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
         case 0x1C: case 0x1F: { // fixed-point SCVTF/UCVTF, FCVTZS/FCVTZU
             const bool dbl = immh >> 3;
             const Fmt f = dbl ? Fmt::Double : Fmt::Single;
-            const unsigned fb = dbl ? 8 : 4, n = total / fb, ib = fb * 8, fbits = 2 * ib - immhb;
+            const unsigned fb = dbl ? 8 : 4, n = LN(fb), ib = fb * 8, fbits = 2 * ib - immhb;
             Ctx c;
             c.fpcr = s_.fpcr;
             for (unsigned k = 0; k < n; ++k) {
@@ -674,7 +713,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
         if (opcode == 0x1 || opcode == 0x5 || opcode == 0x9) { // FMLA, FMLS, FMUL, FMULX
             const bool dbl = size == 3;
             const Fmt f = dbl ? Fmt::Double : Fmt::Single;
-            const unsigned eb = dbl ? 8 : 4, lanes = total / eb;
+            const unsigned eb = dbl ? 8 : 4, lanes = LN(eb);
             const u64 m = GetLane(e, eb, idx);
             Ctx c;
             c.fpcr = s_.fpcr;
@@ -691,7 +730,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
         const unsigned eb = 1u << size, bits = eb * 8;
         const u64 m = GetLane(e, eb, idx);
         if (opcode == 0x0 || opcode == 0x4 || opcode == 0x8 || opcode == 0xC || opcode == 0xD) {
-            const unsigned lanes = total / eb;
+            const unsigned lanes = LN(eb);
             for (unsigned k = 0; k < lanes; ++k) {
                 const u64 x = GetLane(a, eb, k);
                 u64 v;
@@ -707,7 +746,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
         }
         // long forms: SMLAL, SMLSL, SMULL, SQDMLAL, SQDMLSL, SQDMULL
         const u8* an = q ? a + 8 : a;
-        const unsigned n = 8 / eb, wb = 2 * bits;
+        const unsigned n = NL(eb), wb = 2 * bits;
         for (unsigned k = 0; k < n; ++k) {
             const bool sg = !u;
             const i128 x = Val(GetLane(an, eb, k), bits, sg), y = Val(m, bits, sg);

@@ -21,7 +21,7 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   FRINT[NPMZAXI], FCMP/FCMPE/FCCMP/FCCMPE, FCSEL, FMOV immediate and general-register forms, FCVT
   between precisions, all FCVT[NPMZA][SU], SCVTF/UCVTF (integer and fixed point), and the SIMD&FP
   loads and stores (B/H/S/D/Q registers). Not yet: FRINT32/64, FJCVTZS, BFCVT.
-- NEXUS CPU: first Advanced SIMD (NEON) groups (three-same integer and FP, copy, modified immediate,
+- NEXUS CPU: Advanced SIMD (NEON) for the Cortex-A57 feature set (crypto, FP16 vector arithmetic and later extensions stay Unsupported); first groups (three-same integer and FP, copy, modified immediate,
   permutes, EXT) with a decoder checked against LLVM and about 17,000 executed instructions per run
   checked against an independent Python oracle; remaining NEON classes still halt as Unsupported.
   Tests: 2.5 million exact-rational oracle vectors and 3 million host-FPU comparisons for the

@@ -12,7 +12,7 @@ import fp_oracle as O
 
 QC = 1 << 27
 X0_INIT = 0x1122334455667788
-ARR = {'8b': (8, 8), '16b': (16, 8), '4h': (4, 16), '8h': (8, 16), '2s': (2, 32), '4s': (4, 32), '2d': (2, 64), '1d': (1, 64)}
+ARR = {'1b': (1, 8), '1h': (1, 16), '1s': (1, 32), '8b': (8, 8), '16b': (16, 8), '4h': (4, 16), '8h': (8, 16), '2s': (2, 32), '4s': (4, 32), '2d': (2, 64), '1d': (1, 64)}
 
 def lanes_of(v, n, bits):  # v: 128-bit int
     return [(v >> (i * bits)) & ((1 << bits) - 1) for i in range(n)]
@@ -133,10 +133,37 @@ def fp_lane(mn, f, a, b, d, fpcr):
 PAIRWISE = {'addp', 'smaxp', 'umaxp', 'sminp', 'uminp', 'faddp', 'fmaxp', 'fminp', 'fmaxnmp', 'fminnmp'}
 IMPLEMENTED_FP = {'frecps', 'frsqrts', 'fmulx', 'fadd', 'fsub', 'fmul', 'fdiv', 'fmla', 'fmls', 'fabd', 'fmax', 'fmin', 'fmaxnm', 'fminnm', 'faddp', 'fmaxp', 'fminp', 'fmaxnmp', 'fminnmp', 'fcmeq', 'fcmge', 'fcmgt', 'facge', 'facgt'}
 
+def scalar_expect(word, mn, rest, fpcr, n, m, d):
+    """Scalar Advanced SIMD forms are lane 0 of the vector semantics with a one-element arrangement.
+    Returns False if the text is not a scalar form."""
+    ops = [o.strip() for o in re.split(r",\s*(?![^\[]*\])", rest)]
+    if not ops or not re.match(r"[bhsd]\d+$", ops[0]): return False
+    if mn in ('fmov', 'ldr', 'str', 'mov') and not (mn == 'mov' and len(ops) == 2 and ops[1].startswith('v') and '[' in ops[1]): return False
+    if mn in ('fcvtzs', 'fcvtzu', 'scvtf', 'ucvtf', 'fcvtns', 'fcvtnu', 'fcvtms', 'fcvtmu', 'fcvtas', 'fcvtau', 'fcvtps', 'fcvtpu') and len(ops) >= 2 and re.match(r"[wx]\d+$", ops[1]): return False
+    x0 = X0_INIT
+    if mn in ('addp', 'faddp', 'fmaxp', 'fminp', 'fmaxnmp', 'fminnmp') and ops[1].startswith('v'):
+        if ops[1].endswith('.2h'): return None
+        cnt, bits = parse_vec(ops[1])
+        l = lanes_of(n, cnt, bits)
+        if mn == 'addp': return (l[0] + l[1]) & ((1 << 64) - 1), x0, 0
+        f = 's' if bits == 32 else 'd'
+        if bits == 16: return None
+        if mn == 'faddp': r, fl = O.op_add(f, l[0], l[1], fpcr)
+        else: r, fl = O.op_maxmin(f, l[0], l[1], fpcr, 'max' in mn, 'nm' in mn)
+        return r, x0, fl
+    def conv(o):
+        mm = re.match(r"([bhsd])(\d+)$", o)
+        return "v%s.1%s" % (mm.group(2), mm.group(1)) if mm else o
+    mn2 = 'dup' if mn == 'mov' else mn
+    ops2 = [conv(o) for o in ops]
+    return expect(word, mn2 + ' ' + ", ".join(ops2), fpcr, 0, n, m, d)
+
 def expect(word, text, fpcr, x1, n, m, d):
     """-> (v0, x0, fpsr) or None if this text is not covered"""
     text = text.replace('\t', ' ').strip()
     mn, _, rest = text.partition(' ')
+    t0 = scalar_expect(word, mn, rest, fpcr, n, m, d)
+    if t0 is not False: return t0
     ops = [o.strip() for o in re.split(r",\s*(?![^\[]*\])", rest)]
     q = (word >> 30) & 1
     v0, x0, fpsr = None, X0_INIT, 0
@@ -623,7 +650,7 @@ def rand_vec(rnd, fp=None):
 def words(rnd, count):
     ws = []
     for _ in range(count):
-        c = rnd.randrange(24)
+        c = rnd.randrange(32)
         q = rnd.getrandbits(1); u = rnd.getrandbits(1)
         if c < 5:
             ws.append(0x0E200400 | q << 30 | u << 29 | rnd.getrandbits(2) << 22 | 2 << 16 | rnd.randrange(32) << 11 | 1 << 5)
@@ -645,6 +672,21 @@ def words(rnd, count):
             ws.append(0x0F000000 | q << 30 | u << 29 | sz << 22 | rnd.getrandbits(1) << 21 | mbit << 20 | 2 << 16 | rnd.randrange(16) << 12 | rnd.getrandbits(1) << 11 | 1 << 5)
         elif c in (22, 23):
             ws.append(0x0E000000 | q << 30 | rnd.choice([0, 2]) << 16 | rnd.getrandbits(2) << 13 | rnd.getrandbits(1) << 12 | 1 << 5)
+        elif c == 24:
+            ws.append(0x5E200400 | u << 29 | rnd.getrandbits(2) << 22 | 2 << 16 | rnd.randrange(32) << 11 | 1 << 5)
+        elif c == 25:
+            ws.append(0x5E200800 | u << 29 | rnd.getrandbits(2) << 22 | rnd.randrange(32) << 12 | 1 << 5)
+        elif c == 26:
+            ws.append(0x5E300800 | u << 29 | rnd.getrandbits(2) << 22 | rnd.randrange(32) << 12 | 1 << 5)
+        elif c == 27:
+            ws.append(0x5E000400 | rnd.randrange(32) << 16 | 1 << 5)
+        elif c == 28:
+            ws.append(0x5E200000 | u << 29 | rnd.getrandbits(2) << 22 | 2 << 16 | rnd.randrange(16) << 12 | 1 << 5)
+        elif c in (29, 30):
+            ws.append(0x5F000400 | u << 29 | rnd.randrange(1, 16) << 19 | rnd.randrange(8) << 16 | rnd.randrange(32) << 11 | 1 << 5)
+        elif c == 31:
+            sz = rnd.getrandbits(2)
+            ws.append(0x5F000000 | u << 29 | sz << 22 | rnd.getrandbits(1) << 21 | (0 if sz >= 2 else rnd.getrandbits(1)) << 20 | 2 << 16 | rnd.randrange(16) << 12 | rnd.getrandbits(1) << 11 | 1 << 5)
         elif c == 12:
             ws.append(0x0E300800 | q << 30 | u << 29 | rnd.getrandbits(2) << 22 | rnd.randrange(32) << 12 | 1 << 5)
         else:

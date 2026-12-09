@@ -309,6 +309,115 @@ Inst DecodeSimdLdStImpl(u32 w) {
     return i;
 }
 
+// ---- scalar Advanced SIMD classes (bit 30 set, bit 31 clear)
+// 01 U 11110 size 1 Rm opcode 1 Rn Rd
+Inst DecodeScalarThreeSame(u32 w) {
+    const bool u = Bit(w, 29);
+    const u32 size = Bits(w, 23, 22), opcode = Bits(w, 15, 11);
+    const bool hi = size >> 1;
+    bool ok;
+    switch (opcode) {
+    case 1: case 5: case 9: case 11: ok = true; break;          // SQADD, SQSUB, SQSHL, SQRSHL (all sizes)
+    case 6: case 7: case 8: case 10: case 16: case 17: ok = size == 3; break;
+    case 22: ok = !u ? (size == 1 || size == 2) : (size == 1 || size == 2); break;
+    case 27: ok = !u && !hi; break;                              // FMULX
+    case 28: ok = u ? true : !hi; break;                         // FCMEQ ; FCMGE / FCMGT
+    case 29: ok = u; break;                                      // FACGE / FACGT
+    case 26: ok = u && hi; break;                                // FABD
+    case 31: ok = !u; break;                                     // FRECPS / FRSQRTS
+    default: ok = false;
+    }
+    return ok ? Ok(w, "simd scalar three same", VClass::ScalarThreeSame) : Undef(w);
+}
+
+Inst DecodeScalarTwoRegMisc(u32 w) {
+    const bool u = Bit(w, 29);
+    const u32 size = Bits(w, 23, 22), opcode = Bits(w, 16, 12);
+    const bool hi = size >> 1;
+    bool ok;
+    switch (opcode) {
+    case 3: case 7: ok = true; break;
+    case 8: case 9: case 11: ok = size == 3; break;
+    case 10: ok = !u && size == 3; break;
+    case 12: case 13: ok = hi; break;
+    case 14: ok = !u && hi; break;
+    case 18: ok = u && size <= 2; break;                         // SQXTUN
+    case 20: ok = size <= 2; break;                              // SQXTN / UQXTN
+    case 22: ok = u && size == 1; break;                         // FCVTXN
+    case 26: case 27: ok = true; break;
+    case 28: ok = !hi; break;
+    case 29: ok = true; break;                                   // SCVTF/UCVTF ; FRECPE/FRSQRTE
+    case 31: ok = !u && hi; break;                               // FRECPX
+    default: ok = false;
+    }
+    return ok ? Ok(w, "simd scalar two-register misc", VClass::ScalarTwoRegMisc) : Undef(w);
+}
+
+Inst DecodeScalarPairwise(u32 w) {
+    const bool u = Bit(w, 29);
+    const u32 size = Bits(w, 23, 22), opcode = Bits(w, 16, 12);
+    if (opcode == 0x1B) return (!u && size == 3) ? Ok(w, "addp (scalar)", VClass::ScalarPairwise) : Undef(w);
+    if (opcode == 0x0C || opcode == 0x0D || opcode == 0x0F) {
+        if (!u) return (size & 1) ? Undef(w) : Unsup(w, "half-precision scalar pairwise (FEAT_FP16)");
+        if (opcode == 0x0D && (size >> 1)) return Undef(w);
+        return Ok(w, "fp pairwise (scalar)", VClass::ScalarPairwise);
+    }
+    return Undef(w);
+}
+
+Inst DecodeScalarCopy(u32 w) {
+    const u32 imm5 = Bits(w, 20, 16), imm4 = Bits(w, 14, 11);
+    if (Bit(w, 29) || imm4 != 0 || (imm5 & 15) == 0) return Undef(w);
+    return Ok(w, "dup (scalar)", VClass::ScalarCopy);
+}
+
+Inst DecodeScalarThreeDifferent(u32 w) {
+    const bool u = Bit(w, 29);
+    const u32 size = Bits(w, 23, 22), opcode = Bits(w, 15, 12);
+    if (u || (opcode != 9 && opcode != 11 && opcode != 13) || (size != 1 && size != 2)) return Undef(w);
+    return Ok(w, "simd scalar three different", VClass::ScalarThreeDifferent);
+}
+
+Inst DecodeScalarShiftImm(u32 w) {
+    if (Bits(w, 22, 19) == 0) return Undef(w);
+    const bool u = Bit(w, 29);
+    const u32 immh = Bits(w, 22, 19), opcode = Bits(w, 15, 11);
+    const bool d64 = immh >> 3;
+    bool ok;
+    switch (opcode) {
+    case 0x00: case 0x02: case 0x04: case 0x06: case 0x0A: ok = d64; break;
+    case 0x08: ok = u && d64; break;
+    case 0x0C: ok = u; break;
+    case 0x0E: ok = true; break;
+    case 0x10: case 0x11: ok = u && !d64; break;
+    case 0x12: case 0x13: ok = !d64; break;
+    case 0x1C: case 0x1F:
+        if ((immh >> 2) == 0) return (immh >> 1) ? Unsup(w, "half-precision fixed-point convert (FEAT_FP16)") : Undef(w);
+        ok = true;
+        break;
+    default: ok = false;
+    }
+    return ok ? Ok(w, "simd scalar shift by immediate", VClass::ScalarShiftImm) : Undef(w);
+}
+
+Inst DecodeScalarIndexed(u32 w) {
+    const bool u = Bit(w, 29), l = Bit(w, 21);
+    const u32 size = Bits(w, 23, 22), opcode = Bits(w, 15, 12);
+    const bool hw = size == 1 || size == 2;
+    const char* name = "simd scalar indexed element";
+    switch (opcode) {
+    case 0x1: case 0x5: case 0x9:
+        if (u && opcode != 0x9) return Undef(w);
+        if (size == 0) return Unsup(w, "half-precision scalar by element (FEAT_FP16)");
+        if (size == 1 || (size == 3 && l)) return Undef(w);
+        return Ok(w, name, VClass::ScalarIndexed);
+    case 0x3: case 0x7: case 0xB: case 0xC: return (!u && hw) ? Ok(w, name, VClass::ScalarIndexed) : Undef(w);
+    case 0xD: return hw ? (u ? Unsup(w, "sqrdmlah by element (FEAT_RDM)") : Ok(w, name, VClass::ScalarIndexed)) : Undef(w);
+    case 0xF: return (u && hw) ? Unsup(w, "sqrdmlsh by element (FEAT_RDM)") : Undef(w);
+    default: return Undef(w);
+    }
+}
+
 } // namespace
 
 Inst DecodeSimdLdSt(u32 w) { return DecodeSimdLdStImpl(w); }
@@ -320,16 +429,16 @@ Inst DecodeSimd(u32 w) {
     if (M(op0, "0101") && M(op1, "0x") && M(op2, "x0xx") && M(op3, "xxx0xxx00")) return Unsup(w, "Cryptographic three-register SHA");
     if (M(op0, "0101") && M(op1, "0x") && M(op2, "x101") && M(op3, "00xxxxx10")) return Unsup(w, "Cryptographic two-register SHA");
     if (M(op0, "01x1")) {
-        if (M(op1, "00") && M(op2, "00xx") && M(op3, "xxx0xxxx1")) return Unsup(w, "Advanced SIMD scalar copy");
+        if (M(op1, "00") && M(op2, "00xx") && M(op3, "xxx0xxxx1")) return DecodeScalarCopy(w);
         if (M(op1, "0x") && M(op2, "10xx") && M(op3, "xxx00xxx1")) return Unsup(w, "Advanced SIMD scalar three same FP16");
         if (M(op1, "0x") && M(op2, "1111") && M(op3, "00xxxxx10")) return Unsup(w, "Advanced SIMD scalar two-register misc FP16");
         if (M(op1, "0x") && M(op2, "x0xx") && M(op3, "xxx1xxxx1")) return Unsup(w, "Advanced SIMD scalar three same extra");
-        if (M(op1, "0x") && M(op2, "x100") && M(op3, "00xxxxx10")) return Unsup(w, "Advanced SIMD scalar two-register misc");
-        if (M(op1, "0x") && M(op2, "x110") && M(op3, "00xxxxx10")) return Unsup(w, "Advanced SIMD scalar pairwise");
-        if (M(op1, "0x") && M(op2, "x1xx") && M(op3, "xxxxxxx00")) return Unsup(w, "Advanced SIMD scalar three different");
-        if (M(op1, "0x") && M(op2, "x1xx") && M(op3, "xxxxxxxx1")) return Unsup(w, "Advanced SIMD scalar three same");
-        if (M(op1, "10") && M(op3, "xxxxxxxx1")) return Unsup(w, "Advanced SIMD scalar shift by immediate");
-        if (M(op1, "1x") && M(op3, "xxxxxxxx0")) return Unsup(w, "Advanced SIMD scalar x indexed element");
+        if (M(op1, "0x") && M(op2, "x100") && M(op3, "00xxxxx10")) return DecodeScalarTwoRegMisc(w);
+        if (M(op1, "0x") && M(op2, "x110") && M(op3, "00xxxxx10")) return DecodeScalarPairwise(w);
+        if (M(op1, "0x") && M(op2, "x1xx") && M(op3, "xxxxxxx00")) return DecodeScalarThreeDifferent(w);
+        if (M(op1, "0x") && M(op2, "x1xx") && M(op3, "xxxxxxxx1")) return DecodeScalarThreeSame(w);
+        if (M(op1, "10") && M(op3, "xxxxxxxx1")) return DecodeScalarShiftImm(w);
+        if (M(op1, "1x") && M(op3, "xxxxxxxx0")) return DecodeScalarIndexed(w);
         return Undef(w);
     }
     if (M(op0, "0x00") && M(op1, "0x") && M(op2, "x0xx") && M(op3, "xxx0xxx00")) return Bits(w, 23, 22) == 0 ? Ok(w, "simd table lookup", VClass::TableLookup) : Undef(w);
