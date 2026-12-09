@@ -8,10 +8,31 @@ NEXUS is in preview. **0.9.12** is the latest private test build; **0.9.13** is 
 
 Nothing here is linked into the NEXUS Engine or runs a game.
 
+- **Kernel foundation** (`engine/nexus/kernel`, design in `docs/stage2/KERNEL.md`): Horizon result
+  codes, a generation-checked handle table, SVC dispatch with the SVC name table and no default
+  handler (an unimplemented SVC stops the process instead of answering), the CPU-to-kernel boundary
+  (`RunSlice`/`Classify`: SVC, aborts, undefined, not-implemented, BRK, slice end), and the HIPC
+  message layout (parse/build). Interfaces only for threads, processes, the scheduler and
+  ports/sessions/services. Unit-tested and mutation-checked; no SVC is implemented and no guest
+  software runs on it.
+- **CPU: Cryptography Extension and FRECPX.** AES, SHA-1, SHA-256 and PMULL .1Q, which the Switch's
+  Cortex-A57 has. Earlier notes wrongly said it lacks them. FRECPX is implemented too. Tested with
+  FIPS-197/FIPS 180 known answers run as guest code, and against Arm hardware.
+- **CPU verification against Arm hardware**: a new CI job on an arm64 runner executes 129
+  instructions natively and on the NEXUS interpreter with identical inputs and FPCR and compares
+  every result bit and flag (about 30 million executions per run). The reciprocal estimate tables
+  and FRSQRTS, previously only partly verified, now match hardware.
+- **Fixes**: FCVT to half precision with FPCR.AHP = 1 now keeps a NaN's sign (found on hardware; the
+  Python oracle had the same mistake and is fixed). FDIV no longer needs a 128-bit division runtime
+  helper, which broke linking with clang-cl on Windows. LDXP/LDAXP reject Rs != 11111. Without
+  FEAT_FP16 (the default, as on the A57), half-precision SCVTF/FCVT*/FMOV forms are undefined, like
+  the arithmetic.
+- **CI**: `nexus-core` now also builds and tests `engine/nexus` on Windows with clang-cl, the
+  toolchain of the Windows engine build.
 - **CPU: CRC32/CRC32C, exclusive pairs, EL0 cache ops** (`engine/nexus/cpu`): CRC32{B,H,W,X} and
   CRC32C{B,H,W,X}; LDXP/LDAXP/STXP/STLXP; `DC ZVA`, `DC CVAC/CVAU/CIVAC`, `IC IVAU` (with an
-  invalidate hook for a future code cache); `MRS CTR_EL0` / `DCZID_EL0` (CTR value is the commonly
-  documented Cortex-A57 one, unverified). Unit-tested only. Deliberately not implemented because
+  invalidate hook for a future code cache); `MRS CTR_EL0` / `DCZID_EL0` (values from the Cortex-A57
+  TRM r1p0; not read from a console). Unit-tested only. Deliberately not implemented because
   the A57 lacks them: LSE atomics, RCpc, pointer authentication, RMIF/SETF.
 - **Guest memory manager** (`engine/nexus/memory`): sparse page-granular address spaces (13 to 48
   bit), blocks mapped at several addresses, R/W/X permissions, all-or-nothing map/unmap/protect and
@@ -26,7 +47,7 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   FRINT[NPMZAXI], FCMP/FCMPE/FCCMP/FCCMPE, FCSEL, FMOV immediate and general-register forms, FCVT
   between precisions, all FCVT[NPMZA][SU], SCVTF/UCVTF (integer and fixed point), and the SIMD&FP
   loads and stores (B/H/S/D/Q registers). Not yet: FRINT32/64, FJCVTZS, BFCVT.
-- NEXUS CPU: Advanced SIMD (NEON) for the Cortex-A57 feature set (crypto, FP16 vector arithmetic and later extensions stay Unsupported); first groups (three-same integer and FP, copy, modified immediate,
+- NEXUS CPU: Advanced SIMD (NEON) for the Cortex-A57 feature set (FP16 vector arithmetic and later extensions stay Unsupported; the crypto instructions were wrongly listed here as absent from the Switch's CPU and are now implemented, see above); first groups (three-same integer and FP, copy, modified immediate,
   permutes, EXT) with a decoder checked against LLVM and about 17,000 executed instructions per run
   checked against an independent Python oracle; remaining NEON classes still halt as Unsupported.
   Tests: 2.5 million exact-rational oracle vectors and 3 million host-FPU comparisons for the

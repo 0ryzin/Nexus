@@ -6,6 +6,8 @@
 #include "cpu/a64_interp.h"
 #include "cpu/a64_crypto.h"
 #include "cpu/softfloat.h"
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace nexus::cpu {
@@ -17,12 +19,22 @@ typedef unsigned __int128 u128;
 
 constexpr u32 kQC = 1u << 27;
 
+// A lane is at most 8 bytes. A larger request is an internal NEXUS bug: stop at once rather than
+// overrun the 8-byte value (and say so plainly to anyone reading a crash report).
+[[noreturn]] void LaneSizeBug() {
+    std::fputs("NEXUS internal error: SIMD lane wider than 8 bytes\n", stderr);
+    std::abort();
+}
 u64 GetLane(const u8* v, unsigned bytes, unsigned idx) {
+    if (bytes > 8) LaneSizeBug();
     u64 r = 0;
     std::memcpy(&r, v + idx * bytes, bytes);
     return r;
 }
-void SetLane(u8* v, unsigned bytes, unsigned idx, u64 val) { std::memcpy(v + idx * bytes, &val, bytes); }
+void SetLane(u8* v, unsigned bytes, unsigned idx, u64 val) {
+    if (bytes > 8) LaneSizeBug();
+    std::memcpy(v + idx * bytes, &val, bytes);
+}
 
 u64 Mask(unsigned bits) { return bits == 64 ? ~u64{0} : (u64{1} << bits) - 1; }
 i128 SExt(u64 v, unsigned bits) {
@@ -384,6 +396,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
             break;
         }
         if (opcode == 2 || opcode == 6) { // SADDLP/UADDLP, SADALP/UADALP
+            if (eb > 4) return halt(Halt::Undefined, "xADDLP/xADALP with 64-bit lanes"); // the decoder already rejects size 3
             const unsigned dl = lanes / 2;
             for (unsigned k = 0; k < dl; ++k) {
                 i128 sum = Val(GetLane(a, eb, 2 * k), bits, !u) + Val(GetLane(a, eb, 2 * k + 1), bits, !u);

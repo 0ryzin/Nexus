@@ -19,6 +19,7 @@ int main(int argc, char** argv) {
     if (!in) { std::printf("cannot open %s\n", argv[1]); return 2; }
     FlatMemory mem(0x1000, 0x1000);
     Interpreter cpu(mem);
+    cpu.features.fp16 = true; // the oracle vectors include FEAT_FP16 arithmetic (optional, off by default)
     std::string line;
     long n = 0, fails = 0;
     while (std::getline(in, line)) {

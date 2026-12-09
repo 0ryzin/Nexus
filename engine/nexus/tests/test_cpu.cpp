@@ -293,6 +293,27 @@ static u64 IRoot(unsigned __int128 v, int k) { // floor(v^(1/k)) for k = 2 or 3
     }
     return lo;
 }
+static void TestFp16Gate() {
+    // Default features model the Switch's Cortex-A57: no FEAT_FP16. Half-precision arithmetic and
+    // integer/immediate forms are undefined there; FCVT to/from half is base Armv8 and executes.
+    struct W { u32 word; const char* name; bool base; };
+    const W ws[] = {{0x1ee22820, "fadd h0, h1, h2", false}, {0x1ee20020, "scvtf h0, w1", false},
+                    {0x1ef80020, "fcvtzs w0, h1", false}, {0x1ee60020, "fmov w0, h1", false},
+                    {0x1eee1000, "fmov h0, #1.0", false}, {0x1e23c020, "fcvt h0, s1", true},
+                    {0x1ee2c020, "fcvt d0, h1", true}};
+    for (const W& x : ws) {
+        for (bool fp16 : {false, true}) {
+            Machine m;
+            m.cpu.features.fp16 = fp16;
+            m.Load({x.word});
+            const auto h = m.cpu.Step();
+            const bool runs = h.reason == Halt::None;
+            CHECK(runs == (x.base || fp16), "%s with fp16=%d: reason %d", x.name, (int)fp16, (int)h.reason);
+            if (!runs) CHECK(h.reason == Halt::Undefined, "%s: undefined, as on the A57", x.name);
+        }
+    }
+}
+
 static void TestCrypto() {
     std::vector<unsigned> primes;
     for (unsigned n = 2; primes.size() < 64; ++n) {
@@ -473,6 +494,7 @@ void TestPrograms() {
 int main() {
     TestBitmaskImmediates();
     TestAlu();
+    TestFp16Gate();
     TestCrypto();
     TestPrograms();
     std::printf("%d checks, %d failed\n", g_checks, g_fail);

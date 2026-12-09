@@ -657,7 +657,9 @@ HaltInfo Interpreter::ExecFp(const Inst& i) {
         return h;
     };
     const bool half = i.ftype == 3;
-    if (half && !features.fp16 && !(i.op == Op::FpData1 && (i.opc == 4 || i.opc == 5 || i.opc == 7)) && i.op != Op::FpConv)
+    // Without FEAT_FP16 (the Switch's A57) the only half-precision data-processing instructions are
+    // FCVT to/from half; SCVTF/UCVTF/FCVT*/FMOV with a half operand are FEAT_FP16 too.
+    if (half && !features.fp16 && !(i.op == Op::FpData1 && (i.opc == 4 || i.opc == 5 || i.opc == 7)))
         return halt(Halt::Undefined, "half-precision arithmetic (FEAT_FP16 not enabled)");
     const Fmt f = i.ftype == 0 ? Fmt::Single : (i.ftype == 1 ? Fmt::Double : Fmt::Half);
     const u64 emask = TotalBits(f) == 64 ? ~u64{0} : (u64{1} << TotalBits(f)) - 1;

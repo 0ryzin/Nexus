@@ -14,21 +14,88 @@ by a game.
 | System | R | D | I | C | U | Integrated | G | What exists |
 |---|---|---|---|---|---|---|---|---|
 | Guest memory interface (`engine/nexus/common`) | yes | yes | yes | yes | yes (through the CPU tests) | no | no | `GuestMemory` interface, `FlatMemory` for tests |
-| AArch64 decoder (`engine/nexus/cpu/a64_decode.*`) | yes | yes | yes | yes | yes | no | no | Base integer instruction set and scalar floating point; everything else is classified, never skipped |
-| AArch64 reference interpreter (`a64_interp.*`) | yes | yes | yes | yes | yes | no | no | Integer data processing, scalar floating point, branches, loads/stores (incl. pairs, register offsets, exclusives, SIMD&FP registers), a few system registers; stops with a precise reason on anything else |
+| AArch64 decoder (`engine/nexus/cpu/a64_decode*`) | yes | yes | yes | yes | yes | no | no | The A64 instruction set of the Switch's Cortex-A57 (Armv8.0-A with CRC32 and the Cryptography Extension): integer, scalar FP, Advanced SIMD, crypto, system. Everything else is classified (undefined, or a named unsupported extension), never skipped. Checked against LLVM on about 200 000 words per CI run, including an exhaustive sweep of the crypto encoding space |
+| AArch64 reference interpreter (`a64_interp.*`, `a64_simd.cpp`, `a64_crypto.cpp`) | yes | yes | yes | yes | yes | no | no | Executes every A64 instruction the A57 offers at EL0, except AArch32 (see "Instructions not executed"): integer, CRC32, exclusives (incl. pairs), scalar FP, NEON, crypto, EL0 cache maintenance (DC ZVA/CVAC/CVAU/CIVAC, IC IVAU), EL0 system registers (TPIDR, TPIDRRO, CNTFRQ, CNTVCT, CTR, DCZID, NZCV, FPCR, FPSR). Stops with a precise reason on anything else. The correctness baseline for the future recompiler |
 | Dynamic recompiler | yes | partly | no | no | no | no | no | Not started |
-| Scalar floating point and SIMD&FP loads/stores | yes | yes | yes | yes | yes | no | no | Half/single/double: all arithmetic, rounding, conversions, compares, FMOV forms; exact Arm rounding/NaN/flush-to-zero/flag behaviour in a soft-float core (`cpu/softfloat.*`). FPCR trap bits read as zero (as on the Switch's CPU) |
-| Advanced SIMD (NEON) | yes | yes | yes | yes | no | no | no | Implemented, compiled and unit-tested for the Cortex-A57 feature set: vector and scalar forms of three-same, three-different, two-register misc, across lanes, shift by immediate, by element, copy, modified immediate, permute, EXT, TBL/TBX, pairwise, and LD1-LD4/ST1-ST4 structure loads/stores. Tested against LLVM (decoder) and an independent Python oracle (about 30k executed instructions per run). Only partly verified: FRECPE/FRSQRTE/URECPE/URSQRTE (known results and accuracy bound; no independent oracle for the tables). Deliberately Unsupported (not on the Switch CPU): crypto (AES/SHA/PMULL64), half-precision vector arithmetic (FEAT_FP16), FHM, DotProd, RDM, FCMA, FRINT32/64, BF16; FRECPX not implemented. |
+| Scalar floating point and SIMD&FP loads/stores | yes | yes | yes | yes | yes | no | no | Single/double: all arithmetic, rounding, conversions, compares, FMOV forms; half precision: conversions (FCVT), plus FEAT_FP16 arithmetic only when `Features::fp16` is enabled (off by default, as on the A57, where it is undefined). Exact Arm rounding/NaN/flush-to-zero/flag behaviour in a soft-float core (`cpu/softfloat.*`). FPCR trap bits read as zero (as on the Switch's CPU). Verified against Arm hardware (see below) |
+| Advanced SIMD (NEON) | yes | yes | yes | yes | yes | no | no | All Advanced SIMD instructions of the A57 (Armv8.0): vector and scalar three-same, three-different, two-register misc, across lanes, shift by immediate, by element, copy, modified immediate, permute, EXT, TBL/TBX, pairwise, FRECPX, and LD1-LD4/ST1-ST4 structure loads/stores. Tested against LLVM (decoder), an independent Python oracle (about 30 000 executed instructions per run) and Arm hardware (79 NEON/FP instructions in the hardware check) |
+| Cryptography Extension | yes | yes | yes | yes | yes | no | no | AESE/AESD/AESMC/AESIMC, SHA1C/P/M/H/SU0/SU1, SHA256H/H2/SU0/SU1, PMULL/PMULL2 .1Q. On the Switch's A57 (its Linux feature list reports `aes pmull sha1 sha2 crc32`). Tested with FIPS-197 and FIPS 180 known answers computed by guest code, mutation checks, the decoder sweep, and Arm hardware |
 | Memory manager (`engine/nexus/memory`) | yes | yes | yes | yes | yes | no | no | `AddressSpace`: sparse page tables, blocks and aliases, R/W/X, atomic map/unmap/protect and accesses, fault info, region queries, host spans, write observers. Not yet: Horizon memory-state rules (kernel layer), device/uncached attributes, exclusive monitor across cores |
 | GPU (Maxwell command processing, state, textures, Vulkan backend) | partly | partly | no | no | no | no | no | Not started |
 | Shader decoder / IR / SPIR-V backend / cache | partly | partly | no | no | no | no | no | Not started |
 | Audio renderer and services | partly | partly | no | no | no | no | no | Not started |
 | HID / input services | partly | partly | no | no | no | no | no | Not started (the physical-controller side is NEXUS's existing code) |
-| Horizon kernel, IPC, services | partly | partly | no | no | no | no | no | Not started |
+| Horizon kernel foundation (`engine/nexus/kernel`) | yes | yes | partly | yes | partly | no | no | Design: [docs/stage2/KERNEL.md](stage2/KERNEL.md). Implemented and unit-tested: result codes, handle table, SVC dispatch (no default handler), CPU-to-kernel boundary (`RunSlice`), HIPC message layout. Interfaces only: threads, processes, scheduler, ports/sessions/services. No SVC is implemented; nothing runs guest software |
+| Horizon services | partly | partly | no | no | no | no | no | Not started (policy: no placeholder services, see KERNEL.md section 7.3) |
 
 The engine that runs games today is still the upstream-derived one (yuzu → Eden → Lichii) with the
 NEXUS patches. Nothing in `engine/nexus` is linked into it, and nothing here has been compared
 with it on a real workload. No performance claim is made.
+
+## CPU verification status
+
+How each part of the CPU is checked, and what each check can and cannot show. "Verified" is used
+only where the reference shares no logic with NEXUS.
+
+| Check | Reference | Independent of NEXUS? | Covers |
+|---|---|---|---|
+| Decoder vs LLVM (`tools/decode_check.py`) | LLVM's AArch64 disassembler | yes | Which words are valid, undefined or a named extension: about 200 000 words per run (random plus an exhaustive crypto/PMULL sweep), several seeds locally |
+| Integer and program tests (`tests/test_cpu.cpp`) | host arithmetic written separately; LLVM-assembled words | yes | 552 instruction forms over edge-case operands (453 096 executions), 23 guest programs |
+| FP and NEON oracle (`tools/fp_oracle.py`, `simd_insn_oracle.py`) | Python with exact rational arithmetic, written from the Arm ARM | **partly**: same manual, same reader. A misreading shared by both passes (this happened once: see the FCVT/AHP entry in REGRESSION_HISTORY) | All FP and NEON instruction classes, random and edge operands, all FPCR modes |
+| **Hardware differential** (`tools/hw_check_a64.cpp`, arm64 CI job) | the host's Arm CPU (Neoverse-N2 on GitHub's arm64 runners) | **yes** | 129 instructions, about 30 million executions per run: all reciprocal/rsqrt estimates and steps (full exponent × table-index sweeps), core FP arithmetic and conversions in every FPCR mode, 79 NEON/FP instructions, all 16 crypto instructions with random 128-bit operands. Valid because these results are architecturally defined for FPCR.AH = 0, the only mode the A57 has |
+| Known answers | FIPS-197 (AES), FIPS 180 (SHA-1/SHA-256), Arm-documented values | yes | Crypto; FRECPE/FRSQRTE spot values; CRC32/CRC32C ("123456789" check value) |
+| Mutation checks | deliberately broken copies of the code | n/a | That the tests above fail when the implementation is wrong |
+
+Items that are **not** fully verified:
+
+* **CTR_EL0 = 0x8444C004, DCZID_EL0 = 4.** Implementation-defined, so other Arm hardware cannot
+  confirm them. Source: the Cortex-A57 MPCore TRM r1p0 (ARM DDI 0488C) field values (CWG 4, ERG
+  4, DminLine 4, L1Ip PIPT, IminLine 4; DCZID BS 4, DZP 0). The Switch's cores report revision
+  r1p1; no value was read from a console.
+* **The hardware check cannot judge FEAT_FP16 behaviour.** The runner's CPU has FP16 and the A57
+  does not, so the "undefined on the A57" behaviour is covered only by unit tests
+  (`TestFp16Gate`).
+* **FRSQRTS's Python oracle** shares NEXUS's formulation, `1.5 + a·(b/2)` rounded once. Hardware
+  now verifies FRSQRTS directly (0 mismatches), so the oracle is no longer what the claim rests on.
+* **The hardware check runs only on CI** (the sandbox is x86-64). Its result is read from the CI
+  log for each commit.
+
+## Instructions not executed
+
+### Not present on the Switch's CPU (UNDEFINED on the console)
+
+The A57 implements Armv8.0-A with CRC32 and the Cryptography Extension. Later extensions are not
+there: a game built for the Switch cannot use them, and on the console they raise an
+undefined-instruction exception. The decoder names them, and the interpreter stops with
+`Halt::Unsupported` and the extension's name.
+
+* FEAT_LSE atomics (CAS, CASP, SWP, LDADD and the other atomic memory operations), FEAT_LRCPC/LRCPC2
+  (LDAPR, LDAPUR, STLUR), pointer authentication (PAC*, AUT*, XPAC*, LDRAA/LDRAB, BRAA…),
+  FEAT_FlagM (RMIF, SETF8/16), FEAT_JSCVT (FJCVTZS), FEAT_FRINTTS (FRINT32/64), FEAT_MTE (IRG,
+  SUBP…), SVE/SME.
+* FEAT_FP16 arithmetic, scalar and vector (incl. FHM FMLAL/FMLSL), FEAT_DotProd, FEAT_RDM
+  (SQRDMLAH/SQRDMLSH), FEAT_FCMA, BF16, I8MM, SHA3/SHA512/SM3/SM4.
+
+Scalar FP16 arithmetic is implemented behind `Features::fp16`. It is off by default and raises
+`Halt::Undefined`, exactly as on the A57. Vector FP16 and the other extensions above report
+`Unsupported`. On the console they are undefined. Both stop the guest today. The difference
+matters once the kernel delivers undefined-instruction exceptions to guest handlers (KERNEL.md
+3.2). Before that, these will be reported as `Undefined` when the feature is disabled.
+
+### Present on the Switch's CPU but not executed by NEXUS (NEXUS gaps)
+
+* **AArch32 (A32/T32 instruction sets).** The A57 runs 32-bit code at EL0, and Horizon supports
+  32-bit processes. NEXUS's CPU is A64-only. A 32-bit title cannot run on it until an A32/T32
+  decoder and interpreter exist. This is the largest remaining CPU gap.
+* **Privileged and debug instructions at EL0**: HVC, SMC, HLT, DCPS, ERET, DRPS, SYSL, and SYS/MSR/MRS
+  forms that need EL1. On the console these are UNDEFINED from user code (or trap to the kernel).
+  NEXUS stops with `Unsupported` and names them. Guest code does not use them.
+* **System registers not modelled**: an MRS/MSR of any EL0-accessible register other than those
+  listed in the interpreter row stops with `Unsupported` and the register encoding.
+
+Nothing else in the A57's A64 user-mode instruction set is known to be missing. The LLVM sweep
+reports no word that LLVM accepts for Armv8.0+CRC+crypto and NEXUS rejects, but that is evidence,
+not proof.
 
 ## 1. Technical assessment of the existing engine
 
@@ -162,11 +229,14 @@ with what was actually measured.
   * 552 assembled instruction forms executed 453 096 times over edge-case and random operands,
     including flags, with expectations from host arithmetic;
   * all 7680 valid logical-immediate encodings (5334 distinct values) checked for structure;
-  * 14 assembled programs (loops, calls, loads/stores, pairs, exclusives, system registers,
-    faults, halting on unsupported SIMD, BRK/UDF);
+  * 23 assembled programs (loops, calls, loads/stores, pairs, exclusives and exclusive pairs, CRC,
+    cache maintenance, system registers, faults, AES-128 and SHA-1/SHA-256 known answers,
+    halting on unsupported SIMD, BRK/UDF, SVC dispatch through the kernel layer);
   * the whole suite also runs clean under AddressSanitizer and UndefinedBehaviorSanitizer.
-* **Still missing:** differential execution against another implementation (no AArch64 emulator
-  is available in the sandbox), SIMD/FP, anything involving a game.
+* **Hardware differential execution** now runs on every CI run (see "CPU verification status").
+  CI also builds and tests on Windows with clang-cl, the Windows engine toolchain.
+* **Still missing:** anything involving a game; differential execution of whole programs (the
+  hardware check runs one instruction at a time); AArch32.
 * **Never in the repository or CI:** games, firmware, keys. Homebrew and the user's own files
   are used locally only.
 
@@ -184,10 +254,13 @@ with what was actually measured.
 
 ## 6. Next steps
 
-1. Integrate the memory interface and CPU interface with a first runner: load a public-domain
-   homebrew NRO, execute it on the NEXUS interpreter, answer a small set of SVCs.
-2. SIMD/FP in the interpreter, with host-FPU-independent soft-float where rounding rules require.
-3. Begin the Horizon kernel object model and HIPC framing behind the SVC boundary.
-4. The first GPU/shader groundwork: a Maxwell shader instruction decoder tested the same way (an
-   independent oracle is `nvdisasm`-style output, which is not available here; this needs a
-   source of known-good shader binaries from the user or from homebrew).
+1. Kernel phase 1, in the order of [KERNEL.md section 10](stage2/KERNEL.md): homebrew loader,
+   deterministic scheduler and clock, thread and event SVCs, memory SVCs, address arbitration,
+   sessions and HIPC translation, and `sm:` as the first host service. The first end-to-end test
+   is a purpose-built homebrew program with its source in the repository.
+2. CPU: AArch32 (A32/T32) decoder and interpreter, tested the same way (LLVM decoder sweep,
+   hardware check on an arm64 runner that supports AArch32 at EL0, if one is available). Report
+   disabled-extension instructions as `Undefined`.
+3. Recompiler design, with the interpreter as its per-slice reference (`RunSlice` contract).
+4. GPU/shader groundwork: a Maxwell shader instruction decoder. It needs a source of known-good
+   shader binaries; none is available in the repository.

@@ -60,7 +60,7 @@ constexpr u32 kFpsrMask = 0x0800009F;
 
 // Optional architecture features the interpreter can be told to model.
 struct Features {
-    bool fp16 = true; // half-precision arithmetic (Armv8.2 FEAT_FP16). The Switch's CPU only has half-precision conversion.
+    bool fp16 = false; // half-precision arithmetic (Armv8.2 FEAT_FP16). The Switch's CPU only has half-precision conversion.
 };
 
 class Interpreter {
