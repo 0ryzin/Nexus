@@ -31,10 +31,13 @@ target_include_directories(nexus_kernel PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_kernel PRIVATE ${NEXUS_WARNINGS})
 target_link_libraries(nexus_kernel PUBLIC nexus_cpu nexus_memory nexus_jit)
 
-add_library(nexus_runtime STATIC common/sha256.cpp loader/lz4.cpp loader/nso.cpp loader/npdm.cpp loader/nro.cpp runtime/runtime.cpp)
+add_library(nexus_fs STATIC common/sha256.cpp common/aes.cpp fs/storage.cpp fs/keys.cpp fs/partition.cpp fs/romfs.cpp fs/nca.cpp)
+target_include_directories(nexus_fs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(nexus_fs PRIVATE ${NEXUS_WARNINGS})
+add_library(nexus_runtime STATIC loader/lz4.cpp loader/nso.cpp loader/npdm.cpp loader/nro.cpp runtime/runtime.cpp)
 target_include_directories(nexus_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_runtime PRIVATE ${NEXUS_WARNINGS})
-target_link_libraries(nexus_runtime PUBLIC nexus_kernel)
+target_link_libraries(nexus_runtime PUBLIC nexus_kernel nexus_fs)
 add_executable(nexus_run tools/nexus_run.cpp)
 target_link_libraries(nexus_run PRIVATE nexus_runtime)
 
@@ -78,6 +81,8 @@ add_executable(test_kernel tests/test_kernel.cpp)
 target_include_directories(test_kernel PRIVATE tests)
 target_link_libraries(test_kernel PRIVATE nexus_kernel)
 add_test(NAME kernel COMMAND test_kernel)
+add_executable(test_fs tests/test_fs.cpp)
+target_link_libraries(test_fs PRIVATE nexus_fs)
 add_executable(test_loader tests/test_loader.cpp)
 target_link_libraries(test_loader PRIVATE nexus_runtime)
 add_test(NAME loader COMMAND test_loader)
@@ -209,6 +214,27 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
     list(APPEND GUEST_EXEFS ${d}/main ${d}/main.npdm)
   endforeach()
   add_custom_target(guest_programs ALL DEPENDS ${GUEST_OUT}/kernel_test.nro ${GUEST_OUT}/kernel_test_arm.nro ${GUEST_OUT}/kernel_test_thumb.nro ${GUEST_EXEFS})
+  # Packaged content (NCA, NSP) built from the 64-bit ExeFS with SYNTHETIC keys by tools/mknca.py,
+  # which encrypts with Python's "cryptography" package (independent of NEXUS's AES). Skipped,
+  # and said so, when that package is missing.
+  execute_process(COMMAND ${Python3_EXECUTABLE} -c "import cryptography" RESULT_VARIABLE NEXUS_PY_CRYPTO OUTPUT_QUIET ERROR_QUIET)
+  if(NEXUS_PY_CRYPTO EQUAL 0)
+    set(CONTENT_OUT ${GUEST_OUT}/content)
+    add_custom_command(
+      OUTPUT ${CONTENT_OUT}/program.nca ${CONTENT_OUT}/game.nsp ${CONTENT_OUT}/test.keys
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknca.py ${GUEST_OUT}/exefs_64 ${CONTENT_OUT}
+      DEPENDS ${GUEST_OUT}/exefs_64/main ${GUEST_OUT}/exefs_64/main.npdm ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknca.py
+      VERBATIM)
+    add_custom_target(guest_content ALL DEPENDS ${CONTENT_OUT}/program.nca)
+    add_test(NAME fs COMMAND test_fs ${CONTENT_OUT})
+    foreach(c program.nca game.nsp)
+      add_test(NAME guest_content_${c} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
+               $<TARGET_FILE:nexus_run> ${CONTENT_OUT}/${c} 42 --keys=${CONTENT_OUT}/test.keys SendSyncRequest CreateThread)
+    endforeach()
+  else()
+    message(STATUS "Python 'cryptography' missing: NCA/NSP content tests use AES vectors only (test_fs without fixtures)")
+    add_test(NAME fs COMMAND test_fs)
+  endif()
   # ExeFS runs: same expectations as the NRO runs
   foreach(v 64 arm thumb)
     add_test(NAME guest_exefs_${v} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py

@@ -13,7 +13,7 @@ jobs:
       - name: Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm clang lld ninja-build cmake python3
+          sudo apt-get install -y llvm clang lld ninja-build cmake python3 python3-cryptography
           echo "$(ls -d /usr/lib/llvm-*/bin | sort -V | tail -1)" >> "$GITHUB_PATH"
       - name: Generated test files are up to date
         run: |
@@ -71,7 +71,7 @@ jobs:
       - name: Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm clang lld ninja-build cmake python3
+          sudo apt-get install -y llvm clang lld ninja-build cmake python3 python3-cryptography
           echo "$(ls -d /usr/lib/llvm-*/bin | sort -V | tail -1)" >> "$GITHUB_PATH"
       - name: Host CPU
         run: lscpu | head -20

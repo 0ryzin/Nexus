@@ -200,6 +200,10 @@ workspace has none.
   process creation from NPDM; `nexus_run <exefs-dir>`; guest test program as ExeFS (64-bit, ARM,
   Thumb) passes 42/42; `test_loader`. See docs/stage2/LOADERS.md. zstd NSOs and 36/42-bit address
   spaces are reported as gaps.
+- [x] Content: AES/CTR/XTS, user key files, PFS0/HFS0, RomFS, NCA3 (key area and rights id with
+  tickets, CTR sections, ExeFS hash verification), NSP and XCI launching (`nexus_run game.nsp --keys
+  prod.keys`). Synthetic-key fixtures, accepted by hactool; the guest program runs from inside an
+  encrypted NCA and NSP. Not yet: updates/DLC (BKTR), IVFC verification, NCA2/NCA0, XTS sections.
 
 ## Decisions taken (and why)
 

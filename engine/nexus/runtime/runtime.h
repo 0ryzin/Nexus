@@ -8,6 +8,8 @@
 #include <span>
 #include <string>
 
+#include "fs/keys.h"
+#include "fs/storage.h"
 #include "kernel/kernel.h"
 
 namespace nexus::runtime {
@@ -34,6 +36,12 @@ public:
     // address space, the main thread's priority, core and stack size, and the SVCs and priorities
     // the process may use. "" on success.
     std::string LoadExeFs(const std::map<std::string, std::vector<u8>>& files, const std::string& name);
+    // Loads packaged content with the user's keys: a program NCA, an NSP (its tickets' title keys
+    // are added to `keys`; the program NCA is the one launched) or an XCI (its secure partition).
+    // The program's ExeFS (section 0) goes through LoadExeFs; its RomFS (section 1), if any, is
+    // kept for the file-system services (romfs()). "" on success.
+    std::string LoadContent(fs::StoragePtr file, fs::KeySet& keys, const std::string& name);
+    fs::StoragePtr romfs() const { return romfs_; }
     kernel::RunResult Run(u64 max_instructions) { return kernel_->Run(max_instructions); }
 
     // Process layout NEXUS uses for programs without NPDM metadata (NRO). See KERNEL.md section 4.
@@ -47,6 +55,7 @@ private:
     std::string StartMainThread(u64 entry, u64 stack_size, i32 priority, i32 core);
     std::unique_ptr<kernel::Kernel> kernel_;
     std::shared_ptr<kernel::Process> process_;
+    fs::StoragePtr romfs_;
 };
 
 } // namespace nexus::runtime

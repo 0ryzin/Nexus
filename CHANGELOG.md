@@ -11,7 +11,11 @@ Nothing here is linked into the NEXUS Engine or runs a game.
 - **NEXUS's engine loads programs the way games are packaged.** It reads the compressed NSO
   executables and the NPDM metadata (permissions, priorities, memory layout) from a game's ExeFS
   and starts the program from them. NEXUS's test program runs this way as 64-bit, ARM and Thumb
-  code. Encrypted game files (NCA/NSP/XCI) are next.
+  code.
+- **NEXUS's engine opens encrypted game packages (NSP, XCI, NCA) with your own keys file.** It
+  decrypts them and starts the program inside, and keeps the game's data (RomFS) ready for the
+  file-system services. Keys are only read from your file, never stored or shown. Game updates and
+  DLC are not supported yet, and no commercial game has been tried on NEXUS's engine yet.
 
 - **NEXUS's kernel speaks the full IPC protocol games use.** It now handles service "domains"
   (many service objects over one connection), the newer TIPC protocol and session cloning, and is

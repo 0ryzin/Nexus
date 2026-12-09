@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 # Runs a purpose-built guest program on NEXUS (tools/nexus_run) and checks the result:
-#   run_guest_tests.py <nexus_run> <program.nro> <expected passes> [--aarch32] [--jit] [SVC names that must have run...]
+#   run_guest_tests.py <nexus_run> <program.nro | exefs-dir | content> <expected passes> [--aarch32] [--jit] [--keys=FILE]
+#                      [SVC names that must have run...]
 # The program's own checks print "ok"/"FAIL" lines and a final "NEXUS-GUEST-TEST passed=N failed=M".
 import re, subprocess, sys
 
 runner, nro, expected = sys.argv[1], sys.argv[2], int(sys.argv[3])
 flags = ("--aarch32", "--jit")
-required = [a for a in sys.argv[4:] if a not in flags]
+required = [a for a in sys.argv[4:] if a not in flags and not a.startswith("--keys=")]
 extra = [a for a in sys.argv[4:] if a in flags]
+for a in sys.argv[4:]:
+    if a.startswith("--keys="): extra += ["--keys", a[len("--keys="):]]
 r = subprocess.run([runner, nro, "--seed", "7", "--stats"] + extra, capture_output=True, text=True, timeout=600)
 out, err = r.stdout, r.stderr
 for l in out.splitlines():

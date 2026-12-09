@@ -11,7 +11,13 @@ and from the format specifications named in each file.
 | NSO | `loader/nso.*`, `loader/lz4.*` | Implemented, unit-tested, guest-execution-tested (`guest_exefs_*`) |
 | NPDM | `loader/npdm.*` | Implemented, unit-tested, guest-execution-tested |
 | ExeFS (process from NPDM + NSOs) | `runtime/runtime.cpp` `LoadExeFs` | Implemented, guest-execution-tested |
-| PFS0 / HFS0 / RomFS / NCA / NSP / XCI | — | Next |
+| AES-128, CTR, XTS (Nintendo tweak) | `common/aes.*` | Implemented, tested against published vectors and Python `cryptography` |
+| Keys (user's prod.keys / title.keys) | `fs/keys.*` | Implemented, unit-tested |
+| PFS0 / HFS0 | `fs/partition.*` | Implemented, fixture-tested |
+| RomFS (IVFC data level) | `fs/romfs.*` | Implemented, fixture-tested |
+| NCA3 (header, key area, rights id, CTR sections, HierarchicalSha256 verification) | `fs/nca.*` | Implemented, fixture-tested, guest-execution-tested |
+| NSP (PFS0 + common tickets), XCI (secure HFS0 partition) | `runtime/runtime.cpp` `LoadContent` | NSP guest-execution-tested; XCI implemented, untested (no fixture yet) |
+| Updates (BKTR / AesCtrEx), NCA2/NCA0, XTS sections, personalized tickets, IVFC verification | — | Reported as not implemented |
 
 **NSO.**
 - LZ4 block decompression, and the SHA-256 check of each decompressed segment when its flag is
@@ -39,6 +45,24 @@ and from the format specifications named in each file.
   - the address space: 39-bit and 32-bit are implemented; 36-bit and 42-bit are reported as not
     implemented.
 
+## Keys and content
+
+- **Where keys come from.** Keys come only from the user's own files, named on the command line
+  (`nexus_run game.nsp --keys prod.keys [--title-keys title.keys]`). NEXUS never bundles, logs or
+  prints a key. Error messages name a missing key, never a value; `test_fs` checks this.
+- **Key selection.** The key generation is max(old, new) and the master key index is
+  generation - 1.
+  - The key area is decrypted with `key_area_key_{application,ocean,system}_XX`; key 2 is the
+    section CTR key.
+  - With a rights id, the title key comes from the package's common ticket (or title.keys) and is
+    decrypted with `titlekek_XX`.
+  - Deriving these keys from master keys and sources is not implemented, because the usual
+    prod.keys files contain the derived keys.
+- **What launching does.**
+  - The program NCA's ExeFS (section 0) is fully hash-verified, then started through
+    `LoadExeFs`.
+  - Its RomFS (section 1) is kept for the file-system services.
+
 ## Verification
 
 - **`test_loader` (ctest `loader`):**
@@ -57,6 +81,21 @@ and from the format specifications named in each file.
   permissions.
 - **Mutation checks:** 7 of 7 planted loader bugs were caught. One (rodata mapped R-X) was caught
   only after the read-only-data guest check was added.
+
+- **Content (`test_fs`, `guest_content_program.nca`, `guest_content_game.nsp`).**
+  `tools/mknca.py` builds a program NCA and an NSP with a rights-id NCA and a common ticket.
+  - It uses SYNTHETIC random keys, and encrypts with Python's `cryptography`, an AES
+    independent of NEXUS's own.
+  - hactool (SciresM, built locally from source; not part of the repository or CI) accepts the
+    output with every hash GOOD. It decrypts the same ExeFS and RomFS, and the same NSP through
+    its ticket.
+  - The guest test program runs from inside both encrypted packages: 42/42 checks.
+  - `test_fs` covers AES vectors, the header and key area, ExeFS verification, the RomFS tree,
+    corruption, wrong or missing keys, and title keys from tickets.
+  - Mutation checks: 9 of 9 planted bugs were caught. One (the RomFS sibling link) was caught
+    only after the fixture gained sibling directories.
+  - hactool's LZ4 decoder (liblz4's) decodes `mknso.py`'s output to the same segments, which
+    independently confirms the compressor and the format.
 
 **Limit.** There is no independent LZ4 encoder in the workspace, and none can be installed. The
 decoder is therefore checked against hand-written blocks and NEXUS's own Python encoder, not
