@@ -71,6 +71,9 @@ u64 RecipStep(Fmt f, u64 a, u64 b, Ctx& c);
 u64 RSqrtStep(Fmt f, u64 a, u64 b, Ctx& c);
 // FRECPE / FRSQRTE (single and double precision only) and the integer URECPE / URSQRTE
 u64 RecipEstimate(Fmt f, u64 a, Ctx& c);
+// FRECPX: reciprocal exponent (Arm ARM FPRecpX): NaNs processed, otherwise sign kept, fraction zero,
+// exponent field inverted (or the largest finite exponent when the field is zero).
+u64 RecipExponent(Fmt f, u64 a, Ctx& c);
 u64 RSqrtEstimate(Fmt f, u64 a, Ctx& c);
 u32 URecipEstimate(u32 v);
 u32 URSqrtEstimate(u32 v);

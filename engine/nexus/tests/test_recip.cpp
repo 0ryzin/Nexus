@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Checks FRECPE / FRSQRTE / URECPE / URSQRTE. There is no independent oracle for the estimate tables
+// Checks FRECPE / FRSQRTE / URECPE / URSQRTE / FRECPX. (Independent check: tools/hw_check_a64.cpp on Arm hardware.) There is no independent oracle for the estimate tables
 // (they are defined by pseudocode), so this checks (1) known architectural results and (2) the
 // architectural accuracy bound: the estimate is within 2^-8 relative error of the exact value.
 #include <cmath>
@@ -31,6 +31,16 @@ int main() {
     check(RecipEstimate(Fmt::Single, 0, c) == 0x7F800000 && (c.flags & kDZC), "frecpe(+0) = +inf, DZC");
     c = Ctx{};
     check(RSqrtEstimate(Fmt::Single, Bits(-4.0f), c) == 0x7FC00000 && (c.flags & kIOC), "frsqrte(<0) = default NaN, IOC");
+    // FRECPX (FPRecpX): exponent field inverted, fraction cleared; zero exponent -> largest finite.
+    c = Ctx{};
+    check(RecipExponent(Fmt::Single, Bits(1.0f), c) == Bits(2.0f), "frecpx(1.0) = 2.0");
+    check(RecipExponent(Fmt::Single, Bits(-3.0f), c) == Bits(-1.0f), "frecpx(-3.0) = -1.0");
+    check(RecipExponent(Fmt::Single, 0, c) == 0x7F000000u, "frecpx(+0) = max finite exponent");
+    check(RecipExponent(Fmt::Single, 0x7F800000u, c) == 0, "frecpx(+inf) = +0");
+    check(RecipExponent(Fmt::Double, Bits(0.25), c) == Bits(8.0), "frecpx(0.25) = 8.0 (double)");
+    check(c.flags == 0, "frecpx sets no flags on these");
+    c = Ctx{};
+    check(RecipExponent(Fmt::Single, 0x7F800001u, c) == 0x7FC00001u && (c.flags & kIOC), "frecpx(sNaN) quiets, IOC");
     std::mt19937_64 rng(7);
     long n = 0;
     for (int i = 0; i < 2000000; ++i) {

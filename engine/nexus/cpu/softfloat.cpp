@@ -507,7 +507,7 @@ u64 ConvertMode(Fmt from, Fmt to, u64 a, Ctx& c, Rnd mode) {
     switch (x.k) {
     case K::QNaN: case K::SNaN: {
         if (x.k == K::SNaN) c.flags |= kIOC;
-        if (to_ahp) { c.flags |= kIOC; return Zero(to, false); }
+        if (to_ahp) { c.flags |= kIOC; return Zero(to, x.sign); } // FPConvert: FPZero(sign), sign kept
         if (c.dn()) return DefaultNaN(to);
         u64 frac = (a & ((u64{1} << fs.F) - 1)) | (u64{1} << (fs.F - 1));
         frac = fd.F >= fs.F ? frac << (fd.F - fs.F) : frac >> (fs.F - fd.F);
@@ -622,6 +622,16 @@ u64 RSqrtStep(Fmt f, u64 a, u64 b, Ctx& c) {
     if (halvable(b)) return MulAdd(f, onep5, a, b - one_exp, c);
     if (halvable(a)) return MulAdd(f, onep5, a - one_exp, b, c);
     return MulAdd(f, onep5, a, b, c);
+}
+
+u64 RecipExponent(Fmt f, u64 a, Ctx& c) {
+    const Info fi = Inf(f);
+    const Un x = Unpack(f, a, c); // for its side effects: IDC when a denormal is flushed
+    if (x.k == K::QNaN || x.k == K::SNaN) return ProcessNaN(f, x.k, a, c);
+    const u64 sign = (a >> (fi.F + fi.E)) & 1;
+    const u64 exp = (a >> fi.F) & fi.maxfield; // the raw exponent field, as the pseudocode reads it
+    const u64 out_exp = exp == 0 ? fi.maxfield - 1 : (~exp & fi.maxfield);
+    return (sign << (fi.F + fi.E)) | (out_exp << fi.F);
 }
 
 u64 RecipEstimate(Fmt f, u64 op, Ctx& c) {

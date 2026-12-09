@@ -271,7 +271,7 @@ def op_convert(f, g, a, fpcr):  # f -> g
     to_ahp = g == 'h' and ahp_on(fpcr)
     if ta[0] in ('qnan', 'snan'):
         fl = fa | (IOC if ta[0] == 'snan' else 0)
-        if to_ahp: return zero(g, 0), fl | IOC
+        if to_ahp: return zero(g, ta[1]), fl | IOC  # FPConvert: FPZero(sign)
         if dn_on(fpcr): return default_nan(g), fl
         frac = (a & (2 ** F - 1)) | (1 << (F - 1))
         frac = frac << (F2 - F) if F2 >= F else frac >> (F - F2)

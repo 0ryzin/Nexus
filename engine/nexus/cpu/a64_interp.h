@@ -20,8 +20,10 @@ struct State {
     u64 tpidrro_el0 = 0;    // read-only thread pointer, set by the kernel layer
     u64 cntvct_el0 = 0;     // virtual counter: set by the host/kernel timing layer, never invented here
     u64 cntfrq_el0 = 19'200'000; // the Switch's counter frequency
-    // Cache identification, readable at EL0. The defaults are the commonly documented Cortex-A57 values
-    // and have not been checked against a console; the kernel layer may override them.
+    // Cache identification, readable at EL0. Values from the Cortex-A57 MPCore TRM r1p0 (ARM DDI 0488C):
+    // CTR reset value 0x8444C004 (CWG 4, ERG 4, DminLine 4, L1Ip PIPT, IminLine 4: 64-byte lines) and
+    // DCZID_EL0 BS = 4 (64-byte DC ZVA block), DZP = 0. Not read from a Switch console (its Tegra X1
+    // uses an A57 revision the r1p0 manual may not match exactly); the kernel layer may override them.
     u64 ctr_el0 = 0x8444C004;
     u64 dczid_el0 = 4;           // DC ZVA block size 2^4 words = 64 bytes, not prohibited
     u64 vreg[32][2] = {};   // SIMD&FP registers V0..V31: [0] = bits 63:0, [1] = bits 127:64

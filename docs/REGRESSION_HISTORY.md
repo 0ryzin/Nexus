@@ -3,6 +3,23 @@
 Each entry: problem · diagnosis · cause · files · fix · test · how to recognise it again.
 Newest first.
 
+## Stage 2 (engine/nexus, not in any release build)
+
+- **FCVT to half precision with FPCR.AHP = 1 lost the sign of a NaN input.** Found by the new
+  hardware differential check (`tools/hw_check_a64.cpp`, arm64 CI runner): hardware returns
+  0x8000 for a negative NaN, NEXUS returned 0x0000. Cause: `ConvertMode` returned `Zero(to, false)`;
+  the Arm ARM's FPConvert returns `FPZero(sign)`. The Python oracle (`tools/fp_oracle.py`) had the
+  same misreading, which is why the oracle tests passed: both were fixed. Recognise it: a
+  NEXUS-vs-hardware mismatch whose fpcr has bit 26 set. Lesson: an oracle written from the same
+  reading of the manual as the code cannot catch that reading; the hardware check can.
+- **Windows (clang-cl) link failure: `__udivti3`/`__umodti3` undefined.** FDIV used 128-bit
+  division, which needs a compiler-rt helper that the MSVC runtime lacks. Found by the new Windows
+  job in `nexus-core.yml`. Fixed with an explicit restoring division in `softfloat.cpp`; Linux CI now
+  rejects any object that references these helpers.
+- **CI only (LLVM 21): LDXP/LDAXP with Rs != 11111 accepted.** Rs is a should-be-one field; NEXUS
+  now rejects it as it already did for LDXR. LLVM 18 accepts these words and LLVM 21 flags them,
+  so `decode_check.py` skips only that version-dependent direction.
+
 ## 0.9.13 (in development)
 
 - **Removed on purpose, do not bring back**: NEXUS's own Mii editor / 3D Mii (`web/mii3d.js`, the

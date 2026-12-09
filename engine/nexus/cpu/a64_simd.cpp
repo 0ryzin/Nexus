@@ -495,8 +495,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
                 v = fp::FromFixed(f, x, 0, u, intbits, c.rmode(), c);
                 break;
             case 31:
-                if (!u) return halt(Halt::Unsupported, "FRECPX not implemented");
-                v = fp::Sqrt(f, x, c);
+                v = u ? fp::Sqrt(f, x, c) : fp::RecipExponent(f, x, c);
                 break;
             default: return halt(Halt::Unsupported, i.name);
             }
