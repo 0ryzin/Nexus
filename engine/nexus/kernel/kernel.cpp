@@ -2,6 +2,7 @@
 // NEXUS kernel (Stage 2): processes, threads, the deterministic scheduler and the run loop.
 // Original NEXUS code; design in docs/stage2/KERNEL.md.
 #include "kernel/kernel.h"
+#include "kernel/svc32.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -43,7 +44,7 @@ u64 Kernel::NextRandom() { // xorshift64*: deterministic for a given seed
 
 u64 Kernel::Ticks() const {
     u64 c = cycles_;
-    if (running_) c += running_->instructions() - slice_start_;
+    if (running_) c += running_() - slice_start_;
     return CyclesToTicks(c);
 }
 
@@ -104,9 +105,16 @@ Result Kernel::CreateThread(Process& p, u64 entry, u64 arg, u64 stack_top, i32 p
     auto t = std::make_shared<Thread>();
     t->thread_id = next_tid_++;
     t->owner = std::static_pointer_cast<Process>(p.shared_from_this());
-    t->context.pc = entry;
     t->context.x[0] = arg;
-    t->context.sp = stack_top;
+    if (p.layout.address_bits == 32) { // AArch32 thread: SP is R13, bit 0 of the entry selects Thumb
+        t->context.aarch32 = true;
+        t->context.thumb = entry & 1;
+        t->context.pc = entry & ~u64{1};
+        t->context.x[13] = static_cast<u32>(stack_top);
+    } else {
+        t->context.pc = entry;
+        t->context.sp = stack_top;
+    }
     t->context.tpidrro_el0 = tls;
     t->tls_address = tls;
     t->priority = priority;
@@ -256,6 +264,15 @@ cpu::Interpreter& Kernel::InterpreterFor(Process& p, u32 core) {
     return *slots[core];
 }
 
+cpu::A32Interpreter& Kernel::Interpreter32For(Process& p, u32 core) {
+    auto& slots = cores32_[&p];
+    if (!slots[core]) {
+        slots[core] = std::make_unique<cpu::A32Interpreter>(*p.memory);
+        slots[core]->read_counter = [this] { return Ticks(); };
+    }
+    return *slots[core];
+}
+
 void Kernel::HandleExit(const std::shared_ptr<Thread>& t, Process& p, const GuestExit& e, u32 core) {
     (void)core;
     switch (e.event) {
@@ -269,9 +286,13 @@ void Kernel::HandleExit(const std::shared_ptr<Thread>& t, Process& p, const Gues
             return;
         }
         ++svc_counts_[id];
+        const bool a32 = t->context.aarch32;
+        Svc32Saved saved;
+        if (a32) Svc32Enter(id, t->context, saved);
         SvcCall call(id, t->context, t.get());
         svc_gap_.clear();
         const SvcStatus st = svcs_.Dispatch(call);
+        if (a32) Svc32Leave(id, t->context, saved);
         switch (st) {
         case SvcStatus::Done:
         case SvcStatus::Blocked: return;
@@ -313,12 +334,22 @@ RunResult Kernel::Run(u64 max_instructions) {
                 if (dc > cycles_) budget = std::min(budget, dc - cycles_);
             }
             if (budget == 0) budget = 1;
-            cpu::Interpreter& cpu = InterpreterFor(*p, core);
-            running_ = &cpu;
+            GuestExit e;
+            u64 n;
             running_core_ = core;
-            slice_start_ = cpu.instructions();
-            const GuestExit e = RunSlice(cpu, t->context, budget);
-            const u64 n = cpu.instructions() - slice_start_;
+            if (t->context.aarch32) {
+                cpu::A32Interpreter& cpu = Interpreter32For(*p, core);
+                running_ = [&cpu] { return cpu.instructions(); };
+                slice_start_ = cpu.instructions();
+                e = RunSlice(cpu, t->context, budget);
+                n = cpu.instructions() - slice_start_;
+            } else {
+                cpu::Interpreter& cpu = InterpreterFor(*p, core);
+                running_ = [&cpu] { return cpu.instructions(); };
+                slice_start_ = cpu.instructions();
+                e = RunSlice(cpu, t->context, budget);
+                n = cpu.instructions() - slice_start_;
+            }
             running_ = nullptr;
             // SVC handlers run "at" the end of this slice: let Ticks() include it while they run.
             const u64 saved = cycles_;

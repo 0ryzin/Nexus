@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Packs a guest test ELF (linked by guest/link.ld: text R-X, rodata R--, data+bss RW-, page aligned,
+# Packs a guest test ELF (64- or 32-bit, linked by guest/link.ld or link32.ld: text R-X, rodata R--, data+bss RW-, page aligned,
 # base 0) into an NRO (layout: https://switchbrew.org/wiki/NRO). Original NEXUS tool.
 #   mknro.py <in.elf> <out.nro>
 import hashlib, struct, sys
@@ -8,12 +8,16 @@ PAGE = 0x1000
 def align(v): return (v + PAGE - 1) & ~(PAGE - 1)
 
 elf = open(sys.argv[1], "rb").read()
-assert elf[:4] == b"\x7fELF" and elf[4] == 2 and elf[5] == 1, "64-bit little-endian ELF expected"
-phoff, = struct.unpack_from("<Q", elf, 0x20)
-phentsize, phnum = struct.unpack_from("<HH", elf, 0x36)
+assert elf[:4] == b"\x7fELF" and elf[4] in (1, 2) and elf[5] == 1, "little-endian ELF expected"
+is64 = elf[4] == 2  # ELFCLASS64 (AArch64 guests) or ELFCLASS32 (AArch32 guests)
+phoff, = struct.unpack_from("<Q" if is64 else "<I", elf, 0x20 if is64 else 0x1C)
+phentsize, phnum = struct.unpack_from("<HH", elf, 0x36 if is64 else 0x2A)
 loads = []
 for i in range(phnum):
-    p_type, p_flags, p_offset, p_vaddr, _, p_filesz, p_memsz, _ = struct.unpack_from("<IIQQQQQQ", elf, phoff + i * phentsize)
+    if is64:
+        p_type, p_flags, p_offset, p_vaddr, _, p_filesz, p_memsz, _ = struct.unpack_from("<IIQQQQQQ", elf, phoff + i * phentsize)
+    else:
+        p_type, p_offset, p_vaddr, _, p_filesz, p_memsz, p_flags, _ = struct.unpack_from("<IIIIIIII", elf, phoff + i * phentsize)
     if p_type == 1:
         loads.append((p_vaddr, p_offset, p_filesz, p_memsz, p_flags))
 loads.sort()

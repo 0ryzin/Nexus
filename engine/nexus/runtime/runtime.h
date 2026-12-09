@@ -22,11 +22,17 @@ public:
     std::shared_ptr<kernel::Process> process() const { return process_; }
 
     // Creates the process, maps the NRO and creates and starts its main thread. "" on success.
-    std::string LoadNro(std::span<const u8> file, const std::string& name);
+    // aarch32: the NRO holds 32-bit (A32/T32) code and runs in a 32-bit process (the NRO format
+    // itself does not say which).
+    std::string LoadNro(std::span<const u8> file, const std::string& name, bool aarch32 = false);
     kernel::RunResult Run(u64 max_instructions) { return kernel_->Run(max_instructions); }
 
     // Process layout NEXUS uses for programs without NPDM metadata (NRO). See KERNEL.md section 4.
     static kernel::Layout DefaultLayout39();
+    // 32-bit process (AArch32 code): alias (map) region 0x40000000 and heap region 0x80000000, each
+    // 0x40000000 bytes, as the kernel places them without ASLR (switchbrew Memory layout); code at
+    // 0x200000 and stack/TLS above the heap are NEXUS's choice.
+    static kernel::Layout DefaultLayout32();
 
 private:
     std::unique_ptr<kernel::Kernel> kernel_;

@@ -26,7 +26,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(nexus_memory PUBLIC Threads::Threads)
 
 add_library(nexus_kernel STATIC kernel/handle_table.cpp kernel/svc.cpp kernel/cpu_bridge.cpp kernel/hipc.cpp
-  kernel/kernel.cpp kernel/svc_impl.cpp kernel/ipc.cpp horizon/sm.cpp horizon/csrng.cpp)
+  kernel/kernel.cpp kernel/svc32.cpp kernel/svc_impl.cpp kernel/ipc.cpp horizon/sm.cpp horizon/csrng.cpp)
 target_include_directories(nexus_kernel PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_kernel PRIVATE ${NEXUS_WARNINGS})
 target_link_libraries(nexus_kernel PUBLIC nexus_cpu nexus_memory)
@@ -133,7 +133,33 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
     DEPENDS ${GUEST_DIR}/crt0.S ${GUEST_DIR}/svc.S ${GUEST_DIR}/kernel_test.c ${GUEST_DIR}/nx.h ${GUEST_DIR}/link.ld
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py
     VERBATIM)
-  add_custom_target(guest_programs ALL DEPENDS ${GUEST_OUT}/kernel_test.nro)
+  # The same program as AArch32 code (ARM, and Thumb-2 for the C part), run in a 32-bit process:
+  # exercises the AArch32 interpreter, ARM/Thumb interworking and the 32-bit SVC convention.
+  set(GUEST32_CFLAGS --target=armv8a-none-eabi -mfloat-abi=soft -O2 -ffreestanding -fPIE -fvisibility=hidden
+      -fno-stack-protector -fno-exceptions -fno-asynchronous-unwind-tables -fno-unwind-tables -nostdlib -Wall -Wextra -Werror)
+  foreach(isa arm thumb)
+    set(o ${GUEST_OUT}/${isa})
+    add_custom_command(
+      OUTPUT ${GUEST_OUT}/kernel_test_${isa}.nro
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${o}
+      COMMAND ${GUEST_CLANG} ${GUEST32_CFLAGS} -marm -c ${GUEST_DIR}/crt0_32.S -o ${o}/crt0.o
+      COMMAND ${GUEST_CLANG} ${GUEST32_CFLAGS} -marm -c ${GUEST_DIR}/svc32.S -o ${o}/svc.o
+      COMMAND ${GUEST_CLANG} ${GUEST32_CFLAGS} -m${isa} -c ${GUEST_DIR}/kernel_test.c -o ${o}/kernel_test.o
+      COMMAND ${GUEST_LLD} -pie --no-dynamic-linker -z text -z norelro --hash-style=sysv -T ${GUEST_DIR}/link32.ld
+              ${o}/crt0.o ${o}/svc.o ${o}/kernel_test.o -o ${o}/kernel_test.elf
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py ${o}/kernel_test.elf ${GUEST_OUT}/kernel_test_${isa}.nro
+      DEPENDS ${GUEST_DIR}/crt0_32.S ${GUEST_DIR}/svc32.S ${GUEST_DIR}/kernel_test.c ${GUEST_DIR}/nx.h ${GUEST_DIR}/link32.ld
+              ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py
+      VERBATIM)
+  endforeach()
+  add_custom_target(guest_programs ALL DEPENDS ${GUEST_OUT}/kernel_test.nro ${GUEST_OUT}/kernel_test_arm.nro ${GUEST_OUT}/kernel_test_thumb.nro)
+  foreach(isa arm thumb)
+    add_test(NAME guest_kernel_${isa} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
+             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test_${isa}.nro 41 --aarch32
+             ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress
+             CancelSynchronization CreateThread SendSyncRequest ConnectToNamedPort MapMemory SetHeapSize
+             WaitSynchronization GetInfo GetThreadId GetSystemTick)
+  endforeach()
   add_test(NAME guest_kernel COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
            $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro 41
            ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress

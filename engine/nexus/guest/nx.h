@@ -9,7 +9,9 @@ typedef int s32;
 typedef long long s64;
 typedef u32 Handle;
 typedef u32 Result;
-typedef unsigned long size_t;
+typedef __SIZE_TYPE__ size_t;
+typedef __UINTPTR_TYPE__ uptr;
+#define U64(p) ((u64)(uptr)(p)) // pointer -> u64 on both 32- and 64-bit guests
 
 typedef struct {
     u64 addr, size;
@@ -53,9 +55,15 @@ Result svcCreateEvent(Handle* writable, Handle* readable);
 #define CUR_PROCESS 0xFFFF8001u
 #define CUR_THREAD 0xFFFF8000u
 
+#if defined(__aarch64__)
 static inline void* tls(void) { void* p; __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(p)); return p; }
 static inline Handle self_handle(void) { u64 v; __asm__ volatile("mrs %0, tpidr_el0" : "=r"(v)); return (Handle)v; }
 static inline void set_self_handle(Handle h) { __asm__ volatile("msr tpidr_el0, %0" ::"r"((u64)h)); }
+#else // AArch32: TPIDRURO / TPIDRURW (CP15 c13)
+static inline void* tls(void) { void* p; __asm__ volatile("mrc p15, 0, %0, c13, c0, 3" : "=r"(p)); return p; }
+static inline Handle self_handle(void) { u32 v; __asm__ volatile("mrc p15, 0, %0, c13, c0, 2" : "=r"(v)); return v; }
+static inline void set_self_handle(Handle h) { __asm__ volatile("mcr p15, 0, %0, c13, c0, 2" ::"r"(h)); }
+#endif
 
 void* memset(void* d, int c, size_t n);
 void* memcpy(void* d, const void* s, size_t n);

@@ -335,3 +335,18 @@ Built on the existing `mem::AddressSpace` (implemented and tested in an earlier 
   descriptor modes, buffer permissions; read 2026-12-09, page revisions as cited in `hipc.h`).
 - Arm Architecture Reference Manual for A-profile (exception model, exclusive monitors), as for the
   CPU work.
+
+## 32-bit processes (AArch32)
+
+A process whose layout has `address_bits == 32` runs AArch32 threads: `CreateThread` sets
+`State::aarch32`, takes SP from R13 and selects Thumb from bit 0 of the entry address, and the
+scheduler runs such threads on a per-core `A32Interpreter` (`Kernel::Interpreter32For`). Layout
+(`Runtime::DefaultLayout32`): alias (map) region 0x40000000 and heap region 0x80000000, each
+0x40000000 bytes, as switchbrew's Memory layout gives for the 32-bit default branch without ASLR;
+code at 0x200000 and stack/TLS above the heap are NEXUS choices.
+
+SVCs from a 32-bit thread go through `kernel/svc32.cpp`: `Svc32Enter` builds the 64-bit register
+view from the "Argument32" table of https://switchbrew.org/wiki/SVC (64-bit values split across two
+registers, moved arguments), the shared SVC implementation runs, and `Svc32Leave` maps the outputs
+back and restores every other register. SVCs not in the table use Rn for Xn. Blocking SVCs need no
+special case: their late results are R0/R1 in both conventions.

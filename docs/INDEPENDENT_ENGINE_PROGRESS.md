@@ -12,7 +12,7 @@ that runs games. It is not modified by this programme until a replacement assess
 ## Current position
 
 - **Branch** `android-dev`. Programme started at `672787f` (2026-12-09).
-- **Current step:** 2, AArch32: interpreter complete (integer, VFP, Advanced SIMD); next: kernel 32-bit processes + SVC32 ABI, then a 32-bit guest program.
+- **Current step:** 3, dynamic recompiler (step 2, AArch32, done: interpreter, 32-bit processes, guest-execution-tested).
 - **Next files and tasks:** see "Step 2".
 
 ## Order of work
@@ -56,7 +56,7 @@ to a first commercial boot 300 to 600 h; GPU and shaders to a first correct comm
 
 Step 1 result: guest-execution-tested (not integrated into the app, no game).
 
-## Step 2 (in progress): AArch32 interpreter
+## Step 2 (done): AArch32
 
 Done (unit-tested, not yet guest-execution-tested):
 - [x] `cpu/a32_interp.*`: A32 (ARM state) integer instruction set of the A57 at EL0: data processing
@@ -110,16 +110,48 @@ Done (unit-tested, not yet guest-execution-tested):
 - [x] Programs: core/VFP transfers, lanes, VDUP, VMRS/VMSR, VLDR literal, VLDM/VSTM/VPUSH/VPOP,
   16-bit fixed point, the same from Thumb incl. VSEL/VCVTA (T=1) and MRC TPIDRURO (92 checks).
 
-Next:
-- [ ] Advanced SIMD (AArch32), incl. crypto
-- [ ] Kernel: 32-bit processes (address space, 32-bit SVC ABI from switchbrew's Argument32 columns)
-- [ ] AArch32 guest test program
+- [x] `cpu/a32_neon.cpp`, `a32_neon_ldst.cpp`: Advanced SIMD data processing (three-same,
+  three-different, by-scalar, shifts, modified immediate, two-register misc,
+  VEXT/VTBL/VTBX/VDUP, AES/SHA/VMULL.P64), VLD1-4/VST1-4 (multiple, single lane, all lanes,
+  alignment faults). Float uses the standard FPSCR value (FZ, DN, RN; AHP from FPSCR);
+  VRECPS/VRSQRTS are non-fused as AArch32 defines them.
+- [x] `tools/neon_equiv_check.py`: 751 forms vs the hardware-verified A64 Advanced SIMD, 1 500
+  random states each: 0 mismatches; 7 of 7 mutations caught. Decoder vs LLVM covers the
+  Advanced SIMD spaces (A32 and T32); T32 NEON vs A32 NEON through `t32_vs_a32`.
+- [x] Programs: structure loads/stores of every type, lane/all-lane forms, VRECPS/VRSQRTS inf*0,
+  in ARM and Thumb (124 checks in total).
+- [x] Kernel 32-bit processes: AArch32 threads (SP = R13, Thumb from entry bit 0), per-core
+  `A32Interpreter` (`Kernel::Interpreter32For`), `kernel/svc32.cpp` (switchbrew Argument32 table:
+  64-bit view built before dispatch, outputs mapped back, other registers restored),
+  `Runtime::DefaultLayout32`, `nexus_run --aarch32`. Design notes in docs/stage2/KERNEL.md.
+- [x] Guest: `guest/crt0_32.S`, `svc32.S` (AAPCS32 -> Argument32), `link32.ld`; `kernel_test.c`
+  made portable (REL relocations, pointer widths); `mknro.py` reads ELF32. ctests
+  `guest_kernel_arm` and `guest_kernel_thumb`: 41/41 each (guest-execution-tested). The SVC32
+  table is mutation-checked (5/5) after the 2 ms timeout check gained an upper bound.
 
-Plan: `engine/nexus/cpu/a32_*` (decoder A32 + T32, interpreter sharing `softfloat` and
-`a64_crypto`), CPSR/ITSTATE, interworking (BX/BLX/LDR pc), VFP/AdvSIMD (AArch32), LDREX/STREX,
-SVC to the kernel with the 32-bit SVC ABI (switchbrew lists the 32-bit register convention
-separately; research it first), decoder differential test against LLVM (`-triple=armv7`/`thumbv7`),
-and an AArch32 guest test program (clang `--target=armv7a-none-eabi`/`thumbv7`).
+Step 2 is complete. Not done (recorded, not blocking): AArch32 hardware oracle (none available);
+AArch32 exception entry beyond SVC/UDF/aborts (EL0 has no other way in); NSO/NPDM loading for
+32-bit titles (step 4, with the loaders).
+
+## Step 3 (next): NEXUS dynamic recompiler
+
+Plan (pipeline: guest -> decoder -> NEXUS IR -> passes -> x86-64 -> code cache):
+1. `engine/nexus/jit/ir.*`: typed SSA IR per basic block (values u1/u8/u16/u32/u64/u128,
+   get/set guest register, flags as explicit values, memory ops with access size and ordering,
+   calls to helpers, exits with a reason). Document in docs/stage2/JIT.md.
+2. A64 front end first (integer, branches, loads/stores), translating from the same decoded
+   `Inst` the interpreter uses; anything not translated ends the block and falls back to the
+   interpreter for one instruction (counted in diagnostics).
+3. Passes: constant folding/propagation, dead-flag and dead-code elimination, redundant
+   get/set elimination; a linear-scan register allocator.
+4. x86-64 back end (System V and Windows x64 calling conventions), own encoder (no upstream JIT);
+   executable memory with W^X (mmap/VirtualAlloc, separate RW/RX views or protect flips), code
+   cache keyed by (pc, ISA state, translation version), invalidation on guest code writes.
+5. Equivalence: every translated block runs against the interpreter on random states and on the
+   guest programs (registers, flags, FP/SIMD, memory, exits); the kernel selects interpreter or
+   JIT per process (`KernelOptions`), with per-instruction fallback visible in `--stats`.
+6. Then A64 FP/SIMD in the JIT (helpers first, native later), then the AArch32 front end on
+   the same IR.
 
 ## Decisions taken (and why)
 
@@ -129,6 +161,7 @@ and an AArch32 guest test program (clang `--target=armv7a-none-eabi`/`thumbv7`).
 
 ## Tests run (latest)
 
+- Step 2, 32-bit processes (local): 18/18 ctest Release; 17/17 ASan+UBSan. CI `a56f011` green.
 - Step 2, NEON (local): 16/16 ctest Release; 15/15 ASan+UBSan (GCC). CI for `2073a68` (VFP):
   Linux, Windows, arm64 passed.
 - Step 2, VFP (local): 15/15 ctest Release (clang); 14/14 ASan+UBSan (GCC, t32_vs_a32 run

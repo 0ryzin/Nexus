@@ -18,6 +18,7 @@
 // RunSlice runs one thread's context for at most `budget` instructions on an interpreter and copies
 // the registers back, so the thread's saved State is always current when the kernel looks at it.
 #pragma once
+#include "cpu/a32_interp.h"
 #include "cpu/a64_interp.h"
 
 namespace nexus::kernel {
@@ -46,5 +47,6 @@ GuestExit Classify(const cpu::HaltInfo& h);
 // hardware, where an OS clears the monitor (CLREX) so a store-exclusive cannot pair with a
 // load-exclusive from another thread. Guest code retries a failed store-exclusive, so this is safe.
 GuestExit RunSlice(cpu::Interpreter& core, cpu::State& context, u64 budget);
+GuestExit RunSlice(cpu::A32Interpreter& core, cpu::State& context, u64 budget); // AArch32 threads
 
 } // namespace nexus::kernel

@@ -9,6 +9,7 @@
 // CNTVCT_EL0 (19.2 MHz). Equal-priority threads on a core are time-sliced round-robin; a higher
 // priority thread always runs first. The same inputs always give the same execution.
 #pragma once
+#include "cpu/a32_interp.h"
 #include <array>
 #include <functional>
 #include <map>
@@ -90,6 +91,7 @@ private:
     void StopProcess(Process& p, const std::string& why);
     void FinishProcess(Process& p);
     cpu::Interpreter& InterpreterFor(Process& p, u32 core);
+    cpu::A32Interpreter& Interpreter32For(Process& p, u32 core);
     void HandleExit(const std::shared_ptr<Thread>& t, Process& p, const GuestExit& e, u32 core);
     u64 DeadlineAfterNs(i64 ns) const;
 
@@ -102,9 +104,10 @@ private:
     std::vector<std::shared_ptr<Process>> processes_;
     std::map<std::string, ServiceFactory> named_ports_, services_;
     std::map<const Process*, std::array<std::unique_ptr<cpu::Interpreter>, kCoreCount>> cores_;
+    std::map<const Process*, std::array<std::unique_ptr<cpu::A32Interpreter>, kCoreCount>> cores32_;
     u64 cycles_ = 0;          // virtual CPU cycles (1020 MHz)
     u64 slice_start_ = 0;     // interpreter instruction count at the start of the current slice
-    cpu::Interpreter* running_ = nullptr;
+    std::function<u64()> running_; // instruction count of the interpreter running a slice
     u32 running_core_ = 0;
     u64 seq_ = 0, next_pid_ = 0x51, next_tid_ = 0x100;
     u64 rng_;

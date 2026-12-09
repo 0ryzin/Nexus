@@ -39,12 +39,23 @@ kernel::Layout Runtime::DefaultLayout39() {
     return l;
 }
 
-std::string Runtime::LoadNro(std::span<const u8> file, const std::string& name) {
+kernel::Layout Runtime::DefaultLayout32() {
+    kernel::Layout l;
+    l.address_bits = 32;
+    l.code = {0x00200000, 0x3FE00000};
+    l.alias = {0x40000000, 0x40000000};
+    l.heap = {0x80000000, 0x40000000};
+    l.stack = {0xC0000000, 0x20000000};
+    l.tls = {0xE0000000, 0x01000000};
+    return l;
+}
+
+std::string Runtime::LoadNro(std::span<const u8> file, const std::string& name, bool aarch32) {
     loader::NroInfo nro;
     if (std::string e = loader::ParseNro(file, nro); !e.empty()) return "NRO: " + e;
     kernel::Capabilities caps;
     caps.allowed_svcs.set(); // homebrew: no NPDM to restrict it
-    const kernel::Layout layout = DefaultLayout39();
+    const kernel::Layout layout = aarch32 ? DefaultLayout32() : DefaultLayout39();
     process_ = kernel_->CreateProcess(name, layout, caps, 0, kTotalMemory);
     auto& k = *kernel_;
     auto& p = *process_;
@@ -62,7 +73,7 @@ std::string Runtime::LoadNro(std::span<const u8> file, const std::string& name) 
         if (file_bytes) p.memory->Write(base + s.off, file.data() + s.off, file_bytes);
         p.memory->Protect(base + s.off, s.size, s.perm);
     }
-    // Main thread: stack at the top of a 1 MiB Stack mapping; X0 = 0, X1 = its own handle.
+    // Main thread: stack at the top of a 1 MiB Stack mapping; X0/R0 = 0, X1/R1 = its own handle.
     const u64 stack_base = layout.stack.base;
     if (!k.MapNew(p, stack_base, kMainStackSize, ms::Stack, mem::PermRW).ok()) return "mapping the main stack failed";
     std::shared_ptr<kernel::Thread> t;

@@ -10,6 +10,7 @@ void* memset(void* d, int c, size_t n) { u8* p = d; while (n--) *p++ = (u8)c; re
 void* memcpy(void* d, const void* s, size_t n) { u8* a = d; const u8* b = s; while (n--) *a++ = *b++; return d; }
 size_t nx_strlen(const char* s) { size_t n = 0; while (s[n]) ++n; return n; }
 
+#if defined(__aarch64__)
 typedef struct { u64 r_offset, r_info; s64 r_addend; } Rela;
 typedef struct { s64 tag; u64 val; } Dyn;
 void nx_relocate(u64 base, const Dyn* dyn) {
@@ -24,6 +25,22 @@ void nx_relocate(u64 base, const Dyn* dyn) {
         *(u64*)(base + rela[i].r_offset) = base + (u64)rela[i].r_addend;
     }
 }
+#else // AArch32: REL relocations, addend in place
+typedef struct { u32 r_offset, r_info; } Rel;
+typedef struct { s32 tag; u32 val; } Dyn;
+void nx_relocate(u32 base, const Dyn* dyn) {
+    const Rel* rel = 0;
+    u32 relsz = 0;
+    for (; dyn->tag; ++dyn) {
+        if (dyn->tag == 17) rel = (const Rel*)(uptr)(base + dyn->val); // DT_REL
+        if (dyn->tag == 18) relsz = dyn->val;                         // DT_RELSZ
+    }
+    for (u32 i = 0; rel && i < relsz / sizeof(Rel); ++i) {
+        if ((rel[i].r_info & 0xFF) != 23) svcBreak(0, 0xBAD0, rel[i].r_info); // only R_ARM_RELATIVE expected
+        *(u32*)(uptr)(base + rel[i].r_offset) += base;
+    }
+}
+#endif
 
 static char line[256];
 static u32 pos;
@@ -180,13 +197,13 @@ static Result ipc(Handle session, u32 type, u32 cmd, const void* args, u32 args_
     m[1] = raw_words | (send_pid ? 0x80000000u : 0);
     if (send_pid) { m[w++] = 1; w += 2; } // send pid; the kernel fills the pid words
     if (nb) {
-        u64 a = (u64)bbuf;
+        u64 a = U64(bbuf);
         m[w++] = bsize;
         m[w++] = (u32)a;
         m[w++] = (u32)(((a >> 32) & 0xF) << 28) | (u32)(((a >> 36) & 7) << 2);
     }
     u8* raw = (u8*)m + w * 4;
-    u8* cmif = (u8*)(((u64)raw + 15) & ~15ull);
+    u8* cmif = (u8*)(uptr)((U64(raw) + 15) & ~15ull);
     u32* h = (u32*)cmif;
     h[0] = 0x49434653; h[1] = 0; h[2] = cmd; h[3] = 0;
     memcpy(cmif + 16, args, args_len);
@@ -202,7 +219,7 @@ static Result ipc(Handle session, u32 type, u32 cmd, const void* args, u32 args_
         if (nmove && moved) *moved = m[rw];
         rw += nmove;
     }
-    u8* rc = (u8*)(((u64)((u8*)m + rw * 4) + 15) & ~15ull);
+    u8* rc = (u8*)(uptr)((U64((u8*)m + rw * 4) + 15) & ~15ull);
     u32* rh = (u32*)rc;
     if (rh[0] != 0x4F434653) return 0xDEAD;
     memcpy(out, rc + 16, out_len);
@@ -215,7 +232,7 @@ int nx_main(Handle main_thread) {
 
     // ---- memory ----
     MemoryInfo mi; u32 pi = 0;
-    Result r = svcQueryMemory(&mi, &pi, (u64)&nx_main);
+    Result r = svcQueryMemory(&mi, &pi, U64(&nx_main));
     CHECK(r == 0 && mi.type == 3 && mi.perm == 5, "QueryMemory: own code is Code, R-X", mi.type, mi.perm);
     u64 heap_region = 0, heap_region_size = 0, total = 0, used = 0;
     svcGetInfo(&heap_region, 4, CUR_PROCESS, 0);
@@ -225,7 +242,7 @@ int nx_main(Handle main_thread) {
     u64 heap_addr = 0;
     r = svcSetHeapSize(&heap_addr, 0x400000);
     CHECK(r == 0 && heap_addr == heap_region, "SetHeapSize 4 MiB at the heap region", r, heap_addr);
-    heap = (u8*)heap_addr;
+    heap = (u8*)(uptr)heap_addr;
     for (u32 i = 0; i < 0x400000; i += 0x1000) heap[i] = (u8)(i >> 12);
     int good = 1;
     for (u32 i = 0; i < 0x400000; i += 0x1000) good &= heap[i] == (u8)(i >> 12);
@@ -273,7 +290,9 @@ int nx_main(Handle main_thread) {
     const u64 t0 = svcGetSystemTick();
     r = svcWaitSynchronization(&idx, &r2, 1, 2000000); // 2 ms
     const u64 t1 = svcGetSystemTick();
-    CHECK(r == TIMED_OUT && t1 - t0 >= 38400, "timeout: TimedOut after at least 2 ms of ticks", r, t1 - t0);
+    // upper bound too: virtual time skips to the next deadline, so a wrong (huge) timeout would also
+    // "time out" at once; 1 s of ticks is far beyond 2 ms plus scheduling
+    CHECK(r == TIMED_OUT && t1 - t0 >= 38400 && t1 - t0 < 19200000, "timeout: TimedOut after 2 ms of ticks", r, t1 - t0);
     CHECK(svcWaitSynchronization(&idx, &r2, 1, 0) == TIMED_OUT, "timeout 0 polls", 0, 0);
     CHECK(svcResetSignal(r2) == 0xFA01, "ResetSignal on an unsignaled event is InvalidState", 0, 0);
     Handle bogus = 0x7FFF;
