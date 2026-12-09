@@ -8,6 +8,11 @@ NEXUS is in preview. **0.9.12** is the latest private test build; **0.9.13** is 
 
 Nothing here is linked into the NEXUS Engine or runs a game.
 
+- **NEXUS's engine loads programs the way games are packaged.** It reads the compressed NSO
+  executables and the NPDM metadata (permissions, priorities, memory layout) from a game's ExeFS
+  and starts the program from them. NEXUS's test program runs this way as 64-bit, ARM and Thumb
+  code. Encrypted game files (NCA/NSP/XCI) are next.
+
 - **NEXUS's kernel speaks the full IPC protocol games use.** It now handles service "domains"
   (many service objects over one connection), the newer TIPC protocol and session cloning, and is
   checked against libnx, an independent implementation of the protocol.

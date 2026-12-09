@@ -7,7 +7,9 @@
 
 #include "horizon/services.h"
 #include "kernel/memory_state.h"
+#include "loader/npdm.h"
 #include "loader/nro.h"
+#include "loader/nso.h"
 
 namespace nexus::runtime {
 
@@ -87,6 +89,83 @@ std::string Runtime::LoadNro(std::span<const u8> file, const std::string& name, 
             " (text " + std::to_string(nro.text_size) + ", ro " + std::to_string(nro.ro_size) + ", data " +
             std::to_string(nro.data_size) + ", bss " + std::to_string(nro.bss_size) + " bytes)");
     return "";
+}
+
+namespace {
+std::string Hex(u64 v) { char b[24]; std::snprintf(b, sizeof b, "0x%llx", static_cast<unsigned long long>(v)); return b; }
+} // namespace
+
+std::string Runtime::StartMainThread(u64 entry, u64 stack_size, i32 priority, i32 core) {
+    auto& k = *kernel_;
+    auto& p = *process_;
+    namespace ms = kernel::memstate;
+    u64 sp = 0; // NPDM stack size 0: the kernel starts the thread with sp = 0 (switchbrew NPDM)
+    if (stack_size) {
+        const u64 stack_base = p.layout.stack.base;
+        if (!k.MapNew(p, stack_base, stack_size, ms::Stack, mem::PermRW).ok()) return "mapping the main stack failed";
+        sp = stack_base + stack_size;
+    }
+    std::shared_ptr<kernel::Thread> t;
+    kernel::Handle h = 0;
+    if (kernel::Result r = k.CreateThread(p, entry, 0, sp, priority, core, &t, &h); !r.ok()) return "creating the main thread failed";
+    t->context.x[1] = h;
+    k.StartThread(*t);
+    return "";
+}
+
+std::string Runtime::LoadExeFs(const std::map<std::string, std::vector<u8>>& files, const std::string& name) {
+    auto npdm_file = files.find("main.npdm");
+    if (npdm_file == files.end()) return "ExeFS without main.npdm";
+    loader::Npdm npdm;
+    if (std::string e = loader::ParseNpdm(npdm_file->second, npdm); !e.empty()) return "main.npdm: " + e;
+    kernel::Layout layout;
+    switch (npdm.address_space) {
+    case 3: layout = DefaultLayout39(); break;
+    case 0: case 2: layout = DefaultLayout32(); break; // (the "no reserved" variant differs only above 0x40000000 in Horizon's map)
+    default: return "process address space type " + std::to_string(npdm.address_space) + " is not implemented in NEXUS yet";
+    }
+    if (!npdm.is_64bit && layout.address_bits != 32) return "a 32-bit program in a 64-bit address space";
+    kernel::Capabilities caps;
+    caps.allowed_svcs = npdm.svcs;
+    if (npdm.has_thread_info) {
+        caps.highest_priority = npdm.highest_priority;
+        caps.lowest_priority = npdm.lowest_priority;
+        u64 mask = 0;
+        for (u32 c = npdm.min_core; c <= npdm.max_core && c < 64; ++c) mask |= u64{1} << c;
+        caps.core_mask = mask;
+    }
+    if (npdm.handle_table_size) caps.handle_table_size = npdm.handle_table_size;
+    caps.default_core = npdm.main_core;
+    process_ = kernel_->CreateProcess(name.empty() ? npdm.name : name, layout, caps, npdm.program_id, kTotalMemory);
+    auto& k = *kernel_;
+    auto& p = *process_;
+    namespace ms = kernel::memstate;
+    static const char* const kOrder[] = {"rtld", "main", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "subsdk4",
+                                         "subsdk5", "subsdk6", "subsdk7", "subsdk8", "subsdk9", "sdk"};
+    if (!files.count("main")) return "ExeFS without a main module";
+    u64 at = layout.code.base, entry = 0;
+    for (const char* mod : kOrder) {
+        auto f = files.find(mod);
+        if (f == files.end()) continue;
+        loader::NsoImage img;
+        if (std::string e = loader::LoadNso(f->second, img); !e.empty()) return std::string(mod) + ": " + e;
+        const u64 size = img.ImageSize();
+        if (!layout.code.Contains(at, size)) return std::string(mod) + ": does not fit the code region";
+        const u64 ro = img.ro.memory_offset, data = img.data.memory_offset;
+        struct Range { u64 off, size; u32 state; u8 perm; const loader::NsoSegment* seg; };
+        const Range ranges[3] = {{0, ro, ms::Code, mem::PermRX, &img.text}, {ro, data - ro, ms::Code, mem::PermR, &img.ro},
+                                 {data, size - data, ms::CodeData, mem::PermRW, &img.data}};
+        for (const Range& r : ranges) {
+            if (!r.size) continue;
+            if (!k.MapNew(p, at + r.off, r.size, r.state, mem::PermRW).ok()) return std::string(mod) + ": mapping failed";
+            p.memory->Write(at + r.off, r.seg->data.data(), r.seg->data.size());
+            p.memory->Protect(at + r.off, r.size, r.perm);
+        }
+        k.Trace(std::string("loader: ") + mod + " loaded at " + Hex(at) + " (" + Hex(size) + " bytes)");
+        if (!entry) entry = at;
+        at += size;
+    }
+    return StartMainThread(entry, npdm.main_stack_size, npdm.main_priority, npdm.main_core);
 }
 
 } // namespace nexus::runtime

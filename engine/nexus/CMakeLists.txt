@@ -31,7 +31,7 @@ target_include_directories(nexus_kernel PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_kernel PRIVATE ${NEXUS_WARNINGS})
 target_link_libraries(nexus_kernel PUBLIC nexus_cpu nexus_memory nexus_jit)
 
-add_library(nexus_runtime STATIC loader/nro.cpp runtime/runtime.cpp)
+add_library(nexus_runtime STATIC common/sha256.cpp loader/lz4.cpp loader/nso.cpp loader/npdm.cpp loader/nro.cpp runtime/runtime.cpp)
 target_include_directories(nexus_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_runtime PRIVATE ${NEXUS_WARNINGS})
 target_link_libraries(nexus_runtime PUBLIC nexus_kernel)
@@ -78,6 +78,9 @@ add_executable(test_kernel tests/test_kernel.cpp)
 target_include_directories(test_kernel PRIVATE tests)
 target_link_libraries(test_kernel PRIVATE nexus_kernel)
 add_test(NAME kernel COMMAND test_kernel)
+add_executable(test_loader tests/test_loader.cpp)
+target_link_libraries(test_loader PRIVATE nexus_runtime)
+add_test(NAME loader COMMAND test_loader)
 # Kernel IPC against libnx's client code (tests/third_party/libnx). The libnx headers are GNU C
 # (statement expressions, __builtin_types_compatible_p), so this test is built with GCC/Clang only;
 # the IPC code it checks is the same on every platform.
@@ -182,24 +185,54 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
               ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py
       VERBATIM)
   endforeach()
-  add_custom_target(guest_programs ALL DEPENDS ${GUEST_OUT}/kernel_test.nro ${GUEST_OUT}/kernel_test_arm.nro ${GUEST_OUT}/kernel_test_thumb.nro)
+  # The same programs as ExeFS directories (main.npdm + an LZ4-compressed, hash-checked "main"
+  # NSO): exercises the NSO and NPDM loaders and the capabilities an NPDM grants.
+  set(GUEST_EXEFS)
+  foreach(v 64 arm thumb)
+    if(v STREQUAL "64")
+      set(elf ${GUEST_OUT}/kernel_test.elf)
+      set(npdm_flags)
+      set(dep ${GUEST_OUT}/kernel_test.nro)
+    else()
+      set(elf ${GUEST_OUT}/${v}/kernel_test.elf)
+      set(npdm_flags --32)
+      set(dep ${GUEST_OUT}/kernel_test_${v}.nro)
+    endif()
+    set(d ${GUEST_OUT}/exefs_${v})
+    add_custom_command(
+      OUTPUT ${d}/main ${d}/main.npdm
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${d}
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknso.py ${elf} ${d}/main
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknpdm.py ${d}/main.npdm ${npdm_flags} --services sm:,csrng
+      DEPENDS ${dep} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknso.py ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknpdm.py
+      VERBATIM)
+    list(APPEND GUEST_EXEFS ${d}/main ${d}/main.npdm)
+  endforeach()
+  add_custom_target(guest_programs ALL DEPENDS ${GUEST_OUT}/kernel_test.nro ${GUEST_OUT}/kernel_test_arm.nro ${GUEST_OUT}/kernel_test_thumb.nro ${GUEST_EXEFS})
+  # ExeFS runs: same expectations as the NRO runs
+  foreach(v 64 arm thumb)
+    add_test(NAME guest_exefs_${v} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
+             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/exefs_${v} 42
+             ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress
+             CancelSynchronization CreateThread SendSyncRequest ConnectToNamedPort MapMemory SetHeapSize)
+  endforeach()
   # the 64-bit guest program on the recompiler (same expectations as on the interpreter)
   add_test(NAME guest_kernel_jit COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
-           $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro 41 --jit
+           $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro 42 --jit
            ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress
            CancelSynchronization CreateThread SendSyncRequest ConnectToNamedPort MapMemory SetHeapSize)
   add_test(NAME guest_jit_same_as_interpreter COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/compare_runs.py
            $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro --jit)
   foreach(isa arm thumb)
     add_test(NAME guest_kernel_${isa} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
-             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test_${isa}.nro 41 --aarch32
+             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test_${isa}.nro 42 --aarch32
              ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress
              CancelSynchronization CreateThread SendSyncRequest ConnectToNamedPort MapMemory SetHeapSize
              WaitSynchronization GetInfo GetThreadId GetSystemTick)
     # the same 32-bit program on the recompiler's AArch32 front end: same results, and identical to
     # the interpreter run (guest output, kernel statistics, instruction count)
     add_test(NAME guest_kernel_${isa}_jit COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
-             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test_${isa}.nro 41 --aarch32 --jit
+             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test_${isa}.nro 42 --aarch32 --jit
              ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress
              CancelSynchronization CreateThread SendSyncRequest ConnectToNamedPort MapMemory SetHeapSize
              WaitSynchronization GetInfo GetThreadId GetSystemTick)
@@ -207,7 +240,7 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
              $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test_${isa}.nro --aarch32 --jit)
   endforeach()
   add_test(NAME guest_kernel COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
-           $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro 41
+           $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro 42
            ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress
            CancelSynchronization CreateThread SendSyncRequest ConnectToNamedPort MapMemory SetHeapSize)
 else()

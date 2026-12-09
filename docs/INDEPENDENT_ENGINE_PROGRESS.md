@@ -196,6 +196,10 @@ workspace has none.
 
 - [x] IPC: CMIF domains (requests, input/output objects, Release), control commands 0-4, TIPC;
   differentially tested against libnx (ctest `ipc_vs_libnx`, 21 checks, mutation-checked).
+- [x] NSO (LZ4, segment hashes), NPDM (META, ACI0 kernel capabilities, service access), ExeFS
+  process creation from NPDM; `nexus_run <exefs-dir>`; guest test program as ExeFS (64-bit, ARM,
+  Thumb) passes 42/42; `test_loader`. See docs/stage2/LOADERS.md. zstd NSOs and 36/42-bit address
+  spaces are reported as gaps.
 
 ## Decisions taken (and why)
 

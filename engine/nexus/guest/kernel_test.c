@@ -234,6 +234,9 @@ int nx_main(Handle main_thread) {
     MemoryInfo mi; u32 pi = 0;
     Result r = svcQueryMemory(&mi, &pi, U64(&nx_main));
     CHECK(r == 0 && mi.type == 3 && mi.perm == 5, "QueryMemory: own code is Code, R-X", mi.type, mi.perm);
+    static const char ro_marker[] = "read-only data";
+    r = svcQueryMemory(&mi, &pi, U64(ro_marker));
+    CHECK(r == 0 && mi.type == 3 && mi.perm == 1 && ro_marker[0] == 'r', "QueryMemory: read-only data is Code, R--", mi.type, mi.perm);
     u64 heap_region = 0, heap_region_size = 0, total = 0, used = 0;
     svcGetInfo(&heap_region, 4, CUR_PROCESS, 0);
     svcGetInfo(&heap_region_size, 5, CUR_PROCESS, 0);

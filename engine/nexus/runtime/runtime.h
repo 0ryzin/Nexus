@@ -2,7 +2,9 @@
 // NEXUS runtime (Stage 2): loads a guest program into the NEXUS kernel and runs it on the NEXUS
 // CPU. Original NEXUS code. Nothing here uses the upstream-derived engine.
 #pragma once
+#include <map>
 #include <memory>
+#include <vector>
 #include <span>
 #include <string>
 
@@ -26,6 +28,12 @@ public:
     // aarch32: the NRO holds 32-bit (A32/T32) code and runs in a 32-bit process (the NRO format
     // itself does not say which).
     std::string LoadNro(std::span<const u8> file, const std::string& name, bool aarch32 = false);
+    // Loads an ExeFS: "main.npdm" plus the NSO modules "rtld", "main", "subsdk0".."subsdk9" and
+    // "sdk" (each optional except main), placed one after another from the start of the code
+    // region in that order; the first one present is the entry point. The NPDM decides the
+    // address space, the main thread's priority, core and stack size, and the SVCs and priorities
+    // the process may use. "" on success.
+    std::string LoadExeFs(const std::map<std::string, std::vector<u8>>& files, const std::string& name);
     kernel::RunResult Run(u64 max_instructions) { return kernel_->Run(max_instructions); }
 
     // Process layout NEXUS uses for programs without NPDM metadata (NRO). See KERNEL.md section 4.
@@ -36,6 +44,7 @@ public:
     static kernel::Layout DefaultLayout32();
 
 private:
+    std::string StartMainThread(u64 entry, u64 stack_size, i32 priority, i32 core);
     std::unique_ptr<kernel::Kernel> kernel_;
     std::shared_ptr<kernel::Process> process_;
 };
