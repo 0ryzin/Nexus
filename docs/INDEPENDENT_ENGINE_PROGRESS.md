@@ -1,0 +1,82 @@
+# Independent NEXUS engine: programme progress (resume point)
+
+This file is the checkpoint for the long-running programme that builds NEXUS's own emulation
+engine (`engine/nexus`). A new session resumes from here and from the repository. Do not repeat
+the audit; do not rewrite completed work. Status words: researched, designed, implemented,
+compiled, unit-tested, differentially tested, integration-tested, guest-execution-tested,
+hardware-verified, performance-benchmarked. Nothing else counts as "done".
+
+The production engine (Lichii-derived, `engine/patches`, `nexus_engine` C interface) stays the one
+that runs games. It is not modified by this programme until a replacement assessment says so.
+
+## Current position
+
+- **Branch** `android-dev`. Programme started at `672787f` (2026-12-09).
+- **Current step:** 2, AArch32 interpreter (step 1 done: first independent guest execution).
+- **Next files and tasks:** see "Step 2".
+
+## Order of work
+
+1. First guest execution: kernel phase 1, NRO loader, runtime, purpose-built AArch64 homebrew.
+2. AArch32 interpreter (A32, T32/Thumb-2, VFP/NEON, exclusives, interworking) + AArch32 homebrew.
+3. Recompiler: NEXUS IR, passes, x86-64 backend, executable memory, translation cache,
+   invalidation; differential testing against the interpreter; A64 first, then A32.
+4. Horizon services and filesystem; NSO/NPDM; NCA/NSP/XCI with the user's local keys only.
+5. GPU: nvservices, GPFIFO, Maxwell engines, Vulkan backend, presentation.
+6. Shaders: Maxwell decoder, IR, SPIR-V, caches.
+7. Audio renderer and output; HID and NEXUS controller integration.
+8. Runtime integration in the app behind a developer setting; compatibility; performance;
+   replacement assessment.
+
+## Overall ETA (revised each report)
+
+Roughly 1,200 to 2,500+ hours of focused session time for the whole programme (estimate at
+start, not measured). Step estimates: AArch32 40 to 80 h; JIT 150 to 300 h; kernel, services and FS
+to a first commercial boot 300 to 600 h; GPU and shaders to a first correct commercial frame 600 to
+1,200 h; audio and input 100 to 200 h; integration open-ended.
+
+## Done before the programme started (see docs/STAGE2.md)
+
+- AArch64 interpreter for the A57's user-mode A64 set: hardware-verified (129 instructions,
+  33.5M executions, 0 mismatches), LLVM decoder-checked, unit-tested.
+- Guest memory manager (`memory/AddressSpace`): unit-tested, TSan-clean.
+- Kernel foundation: results, handle table, SVC dispatch, `RunSlice`, HIPC layout: unit-tested.
+
+## Step 1 checklist
+
+- [x] Kernel: virtual clock, deterministic scheduler, threads, events, waits, sleep/yield
+- [x] Kernel: memory SVCs (SetHeapSize, QueryMemory, SetMemoryPermission, MapMemory/UnmapMemory)
+- [x] Kernel: mutex/condvar arbitration, WaitForAddress/SignalToAddress, GetInfo, GetSystemTick, Break, OutputDebugString
+- [x] IPC: HIPC + CMIF for host services, handle moves, `sm:` (RegisterClient, GetServiceHandle), `csrng`
+- [x] Loader: NRO
+- [x] Runtime + `nexus_run` (`--trace`, `--stats`)
+- [x] Guest test program `engine/nexus/guest/kernel_test.c` (clang + lld, freestanding), built by CMake
+- [x] Guest-execution test `guest_kernel` in ctest (41 checks, SVC coverage enforced, mutation-checked)
+- [ ] CI result on Linux, Windows, arm64 for the step-1 commit (check `gh run list --workflow nexus-core.yml`)
+
+Step 1 result: guest-execution-tested (not integrated into the app, no game).
+
+## Step 2 (next): AArch32 interpreter
+
+Plan: `engine/nexus/cpu/a32_*` (decoder A32 + T32, interpreter sharing `softfloat` and
+`a64_crypto`), CPSR/ITSTATE, interworking (BX/BLX/LDR pc), VFP/AdvSIMD (AArch32), LDREX/STREX,
+SVC to the kernel with the 32-bit SVC ABI (switchbrew lists the 32-bit register convention
+separately; research it first), decoder differential test against LLVM (`-triple=armv7`/`thumbv7`),
+and an AArch32 guest test program (clang `--target=armv7a-none-eabi`/`thumbv7`).
+
+## Decisions taken (and why)
+
+- Test homebrew uses NEXUS's own freestanding runtime (clang + lld, no libnx): devkitPro is not
+  available offline in the development sandbox, and this keeps the test fully reviewable.
+- Scheduler phase 1 is deterministic and single host thread (KERNEL.md section 9).
+
+## Tests run (latest)
+
+- Step 1 (local): 9/9 ctest (Release; ASan+UBSan; clang), guest_kernel 41/41, no warnings GCC/clang.
+
+- At `672787f`: 8/8 ctest local (Release, ASan+UBSan, clang), TSan memory+kernel, CI Linux/Windows/arm64 green.
+
+## Open bugs and blockers
+
+- None blocking step 1. Environment limits: no GPU/audio device in the sandbox; no Steam Deck;
+  Windows only through CI; commercial content only on the user's computer.

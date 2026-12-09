@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// "sm:" (nn::sm::detail::IUserInterface), the service manager. Original NEXUS code.
+// Commands from https://switchbrew.org/wiki/Services_API: 0 RegisterClient (PID descriptor + reserved
+// u64), 1 GetServiceHandle (service name as a zero-padded u64 -> session handle). RegisterService and
+// UnregisterService (2, 3) serve guest-code servers and are not implemented yet.
+#include "horizon/services.h"
+
+namespace nexus::horizon {
+
+namespace {
+
+class SmUser final : public kernel::ServiceObject {
+public:
+    const char* Name() const override { return "sm:"; }
+    kernel::HandlerStatus Dispatch(kernel::CmifContext& c) override {
+        switch (c.command) {
+        case 0: // RegisterClient
+            if (!c.request.send_pid) return c.Gap("RegisterClient without a PID descriptor");
+            registered_ = true;
+            return kernel::HandlerStatus::Replied;
+        case 1: { // GetServiceHandle
+            u64 raw = 0;
+            if (!c.In(0, raw)) return c.Gap("GetServiceHandle without a service name");
+            std::string name;
+            for (int i = 0; i < 8 && ((raw >> (8 * i)) & 0xFF); ++i) name += static_cast<char>((raw >> (8 * i)) & 0xFF);
+            // Real sm: refuses clients that did not register; the exact result is not documented on
+            // switchbrew, so NEXUS reports the situation instead of inventing one.
+            if (!registered_) return c.Gap("GetServiceHandle(\"" + name + "\") before RegisterClient");
+            auto f = c.kernel.FindService(name);
+            if (!f) return c.Gap("service \"" + name + "\" is not implemented in NEXUS");
+            c.out_objects.push_back(f());
+            c.kernel.Trace("sm: handed out a session to \"" + name + "\"");
+            return kernel::HandlerStatus::Replied;
+        }
+        default: return kernel::HandlerStatus::NotImplemented;
+        }
+    }
+
+private:
+    bool registered_ = false;
+};
+
+} // namespace
+
+std::shared_ptr<kernel::ServiceObject> MakeCsrng(); // csrng.cpp
+
+void RegisterServices(kernel::Kernel& k) {
+    k.RegisterNamedPort("sm:", [] { return std::make_shared<SmUser>(); });
+    k.RegisterService("csrng", [] { return MakeCsrng(); });
+}
+
+} // namespace nexus::horizon

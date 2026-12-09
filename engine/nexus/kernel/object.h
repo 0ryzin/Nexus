@@ -48,7 +48,7 @@ class Thread;
 
 // An object a thread can wait on with svcWaitSynchronization / svcReplyAndReceive (process, thread,
 // readable event, ports, sessions, interrupt event, debug). Signal state and the waiter list are
-// changed only with the scheduler lock held (see scheduler.h); the object only answers whether it is
+// changed only by the kernel (kernel.cpp); the object only answers whether it is
 // signaled and tells the scheduler when that may have changed.
 class SyncObject : public KObject {
 public:

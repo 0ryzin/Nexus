@@ -1,0 +1,590 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS kernel (Stage 2): SVC implementations (threads, synchronisation, memory, information,
+// debug). Original NEXUS code. Register usage per SVC follows https://switchbrew.org/wiki/SVC; result
+// codes follow https://switchbrew.org/wiki/Error_codes. Behaviour that the documentation does not pin
+// down is marked "NEXUS choice" and listed in docs/stage2/KERNEL.md.
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+#include "kernel/kernel.h"
+#include "kernel/memory_state.h"
+
+namespace nexus::kernel {
+
+HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::string& gap); // ipc.cpp
+
+struct SvcImpl {
+    Kernel& k;
+
+    static Thread& T(SvcCall& c) { return *c.thread(); }
+    static Process& P(SvcCall& c) { return *c.thread()->owner.lock(); }
+
+    SvcStatus Gap(std::string what) {
+        k.svc_gap_ = std::move(what);
+        return SvcStatus::NotImplemented;
+    }
+    static SvcStatus Done(SvcCall& c, Result r) {
+        c.SetResult(r);
+        return SvcStatus::Done;
+    }
+    static std::string Hex(u64 v) {
+        char b[24];
+        std::snprintf(b, sizeof b, "0x%llx", static_cast<unsigned long long>(v));
+        return b;
+    }
+
+    // Handle lookup with the pseudo-handles of the calling thread.
+    template <typename X>
+    static std::shared_ptr<X> Get(SvcCall& c, Handle h) {
+        if constexpr (std::is_same_v<X, Thread>) {
+            if (h == kCurrentThreadPseudoHandle) return std::static_pointer_cast<Thread>(T(c).shared_from_this());
+        }
+        if constexpr (std::is_same_v<X, Process>) {
+            if (h == kCurrentProcessPseudoHandle) return std::static_pointer_cast<Process>(P(c).shared_from_this());
+        }
+        return P(c).handles.GetAs<X>(h);
+    }
+
+    bool Read32(Process& p, u64 a, u32& v) { return p.memory->ReadValue(a, v) == MemFault::None; }
+    bool Write32(Process& p, u64 a, u32 v) { return p.memory->WriteValue(a, v) == MemFault::None; }
+
+    // ---------------- threads ----------------
+    SvcStatus CreateThread(SvcCall& c) {
+        std::shared_ptr<Thread> t;
+        Handle h = 0;
+        const Result r = k.CreateThread(P(c), c.X(1), c.X(2), c.X(3), static_cast<i32>(c.W(4)), static_cast<i32>(c.W(5)), &t, &h);
+        c.SetResult(r);
+        if (r.ok()) c.OutW(1, h);
+        return SvcStatus::Done;
+    }
+    SvcStatus StartThread(SvcCall& c) {
+        auto t = Get<Thread>(c, c.W(0));
+        if (!t) return Done(c, result::InvalidHandle);
+        if (t->state != ThreadState::Created) return Done(c, result::InvalidState);
+        k.StartThread(*t);
+        return Done(c, result::Success);
+    }
+    SvcStatus SleepThread(SvcCall& c) {
+        const i64 ns = c.S64(0);
+        if (ns > 0) {
+            k.Block(T(c), WaitKind::Sleep, ns);
+            return SvcStatus::Blocked;
+        }
+        if (ns == 0 || ns == -1 || ns == -2) { // the three documented yield forms
+            k.Requeue(T(c));
+            return SvcStatus::Done;
+        }
+        return Gap("svcSleepThread with timeout " + std::to_string(ns) + " (undocumented negative value)");
+    }
+    SvcStatus GetThreadPriority(SvcCall& c) {
+        auto t = Get<Thread>(c, c.W(1));
+        if (!t) return Done(c, result::InvalidHandle);
+        c.SetResult(result::Success);
+        c.OutW(1, static_cast<u32>(t->priority));
+        return SvcStatus::Done;
+    }
+    SvcStatus SetThreadPriority(SvcCall& c) {
+        auto t = Get<Thread>(c, c.W(0));
+        const i32 prio = static_cast<i32>(c.W(1));
+        if (!t) return Done(c, result::InvalidHandle);
+        const Capabilities& caps = P(c).caps;
+        if (prio < 0 || prio > 63 || prio < caps.highest_priority || prio > caps.lowest_priority) return Done(c, result::InvalidPriority);
+        t->priority = prio;
+        return Done(c, result::Success);
+    }
+    SvcStatus GetThreadCoreMask(SvcCall& c) {
+        auto t = Get<Thread>(c, c.W(2));
+        if (!t) return Done(c, result::InvalidHandle);
+        c.SetResult(result::Success);
+        c.OutW(1, static_cast<u32>(t->ideal_core));
+        c.OutX(2, t->affinity_mask);
+        return SvcStatus::Done;
+    }
+    SvcStatus SetThreadCoreMask(SvcCall& c) {
+        auto t = Get<Thread>(c, c.W(0));
+        const i32 core = static_cast<i32>(c.W(1));
+        const u64 mask = c.X(2);
+        if (!t) return Done(c, result::InvalidHandle);
+        if (core < 0) return Gap("svcSetThreadCoreMask with a negative core id (" + std::to_string(core) + ")");
+        if (core >= static_cast<i32>(kCoreCount) || (mask & ~P(c).caps.core_mask) || mask == 0) return Done(c, result::InvalidCoreId);
+        if (!((mask >> core) & 1)) return Done(c, result::InvalidCombination);
+        t->ideal_core = core;
+        t->affinity_mask = mask;
+        return Done(c, result::Success);
+    }
+    SvcStatus GetCurrentProcessorNumber(SvcCall& c) {
+        c.OutX(0, k.running_core_);
+        return SvcStatus::Done;
+    }
+    SvcStatus GetThreadId(SvcCall& c) {
+        auto t = Get<Thread>(c, c.W(1));
+        if (!t) return Done(c, result::InvalidHandle);
+        c.SetResult(result::Success);
+        c.OutX(1, t->thread_id);
+        return SvcStatus::Done;
+    }
+    SvcStatus GetProcessId(SvcCall& c) {
+        const Handle h = c.W(1);
+        u64 pid;
+        if (auto p = Get<Process>(c, h)) pid = p->process_id;
+        else if (auto t = Get<Thread>(c, h)) pid = t->owner.lock()->process_id;
+        else return Done(c, result::InvalidHandle);
+        c.SetResult(result::Success);
+        c.OutX(1, pid);
+        return SvcStatus::Done;
+    }
+
+    // ---------------- handles, events, waiting ----------------
+    SvcStatus CloseHandle(SvcCall& c) { return Done(c, P(c).handles.Close(c.W(0))); }
+
+    SvcStatus CreateEvent(SvcCall& c) {
+        auto r = std::make_shared<ReadableEvent>();
+        auto w = std::make_shared<WritableEvent>();
+        w->readable = r;
+        Handle hw = 0, hr = 0;
+        Process& p = P(c);
+        if (Result e = p.handles.Add(w, &hw); !e.ok()) return Done(c, e);
+        if (Result e = p.handles.Add(r, &hr); !e.ok()) {
+            p.handles.Close(hw);
+            return Done(c, e);
+        }
+        c.SetResult(result::Success);
+        c.OutW(1, hw);
+        c.OutW(2, hr);
+        return SvcStatus::Done;
+    }
+    SvcStatus SignalEvent(SvcCall& c) {
+        auto w = Get<WritableEvent>(c, c.W(0));
+        if (!w) return Done(c, result::InvalidHandle);
+        w->readable->signaled = true;
+        k.Notify(*w->readable);
+        return Done(c, result::Success);
+    }
+    SvcStatus ClearEvent(SvcCall& c) {
+        if (auto w = Get<WritableEvent>(c, c.W(0))) { w->readable->signaled = false; return Done(c, result::Success); }
+        if (auto r = Get<ReadableEvent>(c, c.W(0))) { r->signaled = false; return Done(c, result::Success); }
+        return Done(c, result::InvalidHandle);
+    }
+    SvcStatus ResetSignal(SvcCall& c) {
+        if (auto r = Get<ReadableEvent>(c, c.W(0))) {
+            if (!r->signaled) return Done(c, result::InvalidState);
+            r->signaled = false;
+            return Done(c, result::Success);
+        }
+        if (auto p = Get<Process>(c, c.W(0))) {
+            if (!p->state_changed) return Done(c, result::InvalidState);
+            p->state_changed = false;
+            return Done(c, result::Success);
+        }
+        return Done(c, result::InvalidHandle);
+    }
+    SvcStatus WaitSynchronization(SvcCall& c) {
+        const u64 ptr = c.X(1);
+        const i32 n = static_cast<i32>(c.W(2));
+        const i64 timeout = c.S64(3);
+        Thread& t = T(c);
+        Process& p = P(c);
+        if (n < 0 || n > 0x40) return Done(c, result::OutOfRange);
+        std::vector<std::shared_ptr<SyncObject>> objs;
+        for (i32 i = 0; i < n; ++i) {
+            u32 h = 0;
+            if (!Read32(p, ptr + 4u * static_cast<u64>(i), h)) return Done(c, result::InvalidPointer);
+            // Pseudo-handles are not accepted here (switchbrew); the handle table never returns them.
+            auto o = std::dynamic_pointer_cast<SyncObject>(p.handles.Get(h));
+            if (!o) return Done(c, result::InvalidHandle);
+            objs.push_back(std::move(o));
+        }
+        if (t.wait.cancel_pending) {
+            t.wait.cancel_pending = false;
+            return Done(c, result::Cancelled);
+        }
+        for (size_t i = 0; i < objs.size(); ++i)
+            if (objs[i]->IsSignaled()) {
+                c.SetResult(result::Success);
+                c.OutW(1, static_cast<u32>(i));
+                return SvcStatus::Done;
+            }
+        if (timeout == 0) return Done(c, result::TimedOut);
+        t.wait.objects = std::move(objs);
+        k.Block(t, WaitKind::Sync, timeout);
+        return SvcStatus::Blocked;
+    }
+    SvcStatus CancelSynchronization(SvcCall& c) {
+        auto t = Get<Thread>(c, c.W(0));
+        if (!t) return Done(c, result::InvalidHandle);
+        if (t->state == ThreadState::Waiting && t->wait.kind == WaitKind::Sync) k.Wake(*t, result::Cancelled);
+        else t->wait.cancel_pending = true;
+        return Done(c, result::Success);
+    }
+
+    // ---------------- user-space mutexes and condition variables ----------------
+    // A mutex word holds the owner's handle, with kMutexHasWaiters set while threads wait in the
+    // kernel. ArbitrateLock waits for the owner to release; ArbitrateUnlock hands the lock to the
+    // highest-priority waiter (FIFO among equals) and keeps the waiter flag if more remain.
+    SvcStatus ArbitrateLock(SvcCall& c) {
+        const Handle owner = c.W(0);
+        const u64 addr = c.X(1);
+        const u32 tag = c.W(2);
+        Process& p = P(c);
+        if (addr & 3) return Done(c, result::InvalidAddress);
+        u32 v = 0;
+        if (!Read32(p, addr, v)) return Done(c, result::InvalidCurrentMemory);
+        if (v != (owner | kMutexHasWaiters)) return Done(c, result::Success); // released meanwhile: retry in user space
+        if (!Get<Thread>(c, owner)) return Done(c, result::InvalidHandle);
+        Thread& t = T(c);
+        t.wait.address = addr;
+        t.wait.tag = tag;
+        k.Block(t, WaitKind::Mutex, -1);
+        return SvcStatus::Blocked;
+    }
+    SvcStatus ArbitrateUnlock(SvcCall& c) {
+        const u64 addr = c.X(0);
+        if (addr & 3) return Done(c, result::InvalidAddress);
+        u32 v = 0;
+        if (!Read32(P(c), addr, v)) return Done(c, result::InvalidCurrentMemory);
+        k.ReleaseMutex(P(c), addr);
+        return Done(c, result::Success);
+    }
+    SvcStatus WaitProcessWideKeyAtomic(SvcCall& c) {
+        const u64 mutex = c.X(0), key = c.X(1);
+        const u32 tag = c.W(2);
+        const i64 timeout = c.S64(3);
+        Process& p = P(c);
+        if (mutex & 3) return Done(c, result::InvalidAddress);
+        u32 v = 0;
+        if (!Read32(p, mutex, v) || !Write32(p, key, 1)) return Done(c, result::InvalidCurrentMemory);
+        k.ReleaseMutex(p, mutex);
+        Thread& t = T(c);
+        t.wait.address = key;
+        t.wait.mutex_address = mutex;
+        t.wait.tag = tag;
+        k.Block(t, WaitKind::CondVar, timeout < 0 ? -1 : timeout); // 0: times out at the next round
+        return SvcStatus::Blocked;
+    }
+    SvcStatus SignalProcessWideKey(SvcCall& c) {
+        const u64 key = c.X(0);
+        const i32 count = static_cast<i32>(c.W(1));
+        Process& p = P(c);
+        auto waiters = k.Waiters(p, WaitKind::CondVar, key);
+        size_t n = count <= 0 ? waiters.size() : std::min<size_t>(waiters.size(), static_cast<size_t>(count));
+        for (size_t i = 0; i < n; ++i) {
+            Thread& w = *waiters[i];
+            // The woken thread must own its mutex again before it returns.
+            u32 mv = 0;
+            if (!Read32(p, w.wait.mutex_address, mv)) { k.Wake(w, result::InvalidCurrentMemory); continue; }
+            if (mv == 0) {
+                Write32(p, w.wait.mutex_address, w.wait.tag);
+                k.Wake(w, result::Success);
+            } else {
+                Write32(p, w.wait.mutex_address, mv | kMutexHasWaiters);
+                w.wait.kind = WaitKind::Mutex;
+                w.wait.address = w.wait.mutex_address;
+                w.wait.deadline = 0;
+            }
+        }
+        if (n == waiters.size()) Write32(p, key, 0);
+        return SvcStatus::Done; // void SVC
+    }
+    SvcStatus WaitForAddress(SvcCall& c) {
+        const u64 addr = c.X(0);
+        const u32 type = c.W(1);
+        const i32 value = static_cast<i32>(c.W(2));
+        const i64 timeout = c.S64(3);
+        Process& p = P(c);
+        if (addr & 3) return Done(c, result::InvalidAddress);
+        u32 cur = 0;
+        if (!Read32(p, addr, cur)) return Done(c, result::InvalidCurrentMemory);
+        const i32 sc = static_cast<i32>(cur);
+        switch (type) {
+        case 0: if (!(sc < value)) return Done(c, result::InvalidState); break;           // WaitIfLessThan
+        case 1:                                                                           // DecrementAndWaitIfLessThan
+            if (!(sc < value)) return Done(c, result::InvalidState);
+            if (timeout != 0) Write32(p, addr, cur - 1);
+            break;
+        case 2: if (sc != value) return Done(c, result::InvalidState); break;            // WaitIfEqual
+        default: return Gap("svcWaitForAddress arbitration type " + std::to_string(type));
+        }
+        if (timeout == 0) return Done(c, result::TimedOut);
+        Thread& t = T(c);
+        t.wait.address = addr;
+        k.Block(t, WaitKind::Address, timeout);
+        return SvcStatus::Blocked;
+    }
+    SvcStatus SignalToAddress(SvcCall& c) {
+        const u64 addr = c.X(0);
+        const u32 type = c.W(1);
+        const i32 value = static_cast<i32>(c.W(2));
+        const i32 count = static_cast<i32>(c.W(3));
+        Process& p = P(c);
+        if (addr & 3) return Done(c, result::InvalidAddress);
+        if (type == 1) { // SignalAndIncrementIfEqual
+            u32 cur = 0;
+            if (!Read32(p, addr, cur)) return Done(c, result::InvalidCurrentMemory);
+            if (static_cast<i32>(cur) != value) return Done(c, result::InvalidState);
+            Write32(p, addr, cur + 1);
+        } else if (type != 0) {
+            return Gap("svcSignalToAddress signal type " + std::to_string(type));
+        }
+        auto waiters = k.Waiters(p, WaitKind::Address, addr);
+        const size_t n = count <= 0 ? waiters.size() : std::min<size_t>(waiters.size(), static_cast<size_t>(count));
+        for (size_t i = 0; i < n; ++i) k.Wake(*waiters[i], result::Success);
+        return Done(c, result::Success);
+    }
+
+    // ---------------- memory ----------------
+    // Uniform state check over a range: every page mapped (or not) with one state, attributes and permission.
+    bool RangeState(Process& p, u64 addr, u64 size, mem::RegionInfo& out) {
+        out = p.memory->QueryRegion(addr);
+        return out.base <= addr && size <= out.size && addr - out.base <= out.size - size;
+    }
+    SvcStatus SetHeapSize(SvcCall& c) {
+        const u64 size = c.X(1);
+        Process& p = P(c);
+        const Region& heap = p.layout.heap;
+        if (size % 0x200000 || size > (u64{1} << 32)) return Done(c, result::InvalidSize);
+        if (size > heap.size) return Done(c, result::OutOfMemory);
+        if (size > p.heap_size) {
+            const u64 grow = size - p.heap_size;
+            if (p.used_memory + grow > p.total_memory) return Done(c, result::LimitReached);
+            if (Result r = k.MapNew(p, heap.base + p.heap_size, grow, memstate::Normal, mem::PermRW); !r.ok())
+                return Done(c, result::InvalidCurrentMemory);
+        } else if (size < p.heap_size) {
+            const u64 at = heap.base + size, len = p.heap_size - size;
+            mem::RegionInfo ri;
+            if (!RangeState(p, at, len, ri) || memstate::StateOf(ri.tag) != memstate::Normal || memstate::AttrOf(ri.tag))
+                return Done(c, result::InvalidCurrentMemory);
+            p.memory->Unmap(at, len);
+            p.used_memory -= len;
+        }
+        p.heap_size = size;
+        c.SetResult(result::Success);
+        c.OutX(1, heap.base);
+        return SvcStatus::Done;
+    }
+    SvcStatus QueryMemory(SvcCall& c) {
+        const u64 out = c.X(0), addr = c.X(2);
+        Process& p = P(c);
+        memstate::MemoryInfo mi{};
+        const u64 limit = p.memory->limit();
+        if (addr >= limit) {
+            // NEXUS choice (undocumented): everything above the address space is one Inaccessible region.
+            mi.base_address = limit;
+            mi.size = 0 - limit;
+            mi.type = memstate::Inaccessible & 0xFF;
+        } else {
+            const mem::RegionInfo r = p.memory->QueryRegion(addr);
+            mi.base_address = r.base;
+            mi.size = r.size;
+            if (r.mapped) {
+                mi.type = memstate::StateOf(r.tag) & 0xFF;
+                mi.attribute = memstate::AttrOf(r.tag);
+                mi.permission = r.perm;
+            }
+        }
+        if (p.memory->Write(out, &mi, sizeof mi) != MemFault::None) return Done(c, result::InvalidPointer);
+        c.SetResult(result::Success);
+        c.OutW(1, 0); // PageInfo
+        return SvcStatus::Done;
+    }
+    SvcStatus SetMemoryPermission(SvcCall& c) {
+        const u64 addr = c.X(0), size = c.X(1);
+        const u32 perm = c.W(2);
+        Process& p = P(c);
+        if (addr & mem::kPageMask) return Done(c, result::InvalidAddress);
+        if (size == 0 || (size & mem::kPageMask)) return Done(c, result::InvalidSize);
+        if (perm != 0 && perm != mem::PermR && perm != mem::PermRW) return Done(c, result::InvalidNewMemoryPermission);
+        mem::RegionInfo ri;
+        if (!RangeState(p, addr, size, ri) || !ri.mapped || !(memstate::StateOf(ri.tag) & memstate::FlagCanReprotect))
+            return Done(c, result::InvalidCurrentMemory);
+        p.memory->Protect(addr, size, static_cast<u8>(perm));
+        return Done(c, result::Success);
+    }
+    // svcMapMemory: maps the source pages again in the stack region (state Stack, RW) and locks the
+    // source (attribute Locked, no access) until svcUnmapMemory. The source permission change is a
+    // NEXUS choice from public descriptions of the kernel; switchbrew documents the Locked attribute.
+    SvcStatus MapMemory(SvcCall& c) {
+        const u64 dst = c.X(0), src = c.X(1), size = c.X(2);
+        Process& p = P(c);
+        if ((dst | src) & mem::kPageMask) return Done(c, result::InvalidAddress);
+        if (size == 0 || (size & mem::kPageMask)) return Done(c, result::InvalidSize);
+        if (!p.layout.stack.Contains(dst, size)) return Done(c, result::InvalidMemoryRegion);
+        mem::RegionInfo d, s;
+        if (!RangeState(p, dst, size, d) || d.mapped) return Done(c, result::InvalidCurrentMemory);
+        if (!RangeState(p, src, size, s) || !s.mapped || !(memstate::StateOf(s.tag) & memstate::FlagCanAlias) ||
+            memstate::AttrOf(s.tag) || s.perm != mem::PermRW)
+            return Done(c, result::InvalidCurrentMemory);
+        if (p.memory->Alias(dst, src, size, mem::PermRW, memstate::TagOf(memstate::Stack, 0)) != mem::Result::Ok)
+            return Done(c, result::InvalidCurrentMemory);
+        p.memory->Retag(src, size, memstate::TagOf(memstate::StateOf(s.tag), memstate::AttrLocked));
+        p.memory->Protect(src, size, mem::PermNone);
+        return Done(c, result::Success);
+    }
+    SvcStatus UnmapMemory(SvcCall& c) {
+        const u64 dst = c.X(0), src = c.X(1), size = c.X(2);
+        Process& p = P(c);
+        if ((dst | src) & mem::kPageMask) return Done(c, result::InvalidAddress);
+        if (size == 0 || (size & mem::kPageMask)) return Done(c, result::InvalidSize);
+        if (!p.layout.stack.Contains(dst, size)) return Done(c, result::InvalidMemoryRegion);
+        mem::RegionInfo d, s;
+        if (!RangeState(p, dst, size, d) || !d.mapped || memstate::StateOf(d.tag) != memstate::Stack ||
+            !RangeState(p, src, size, s) || !s.mapped || memstate::AttrOf(s.tag) != memstate::AttrLocked)
+            return Done(c, result::InvalidCurrentMemory);
+        p.memory->Unmap(dst, size);
+        p.memory->Retag(src, size, memstate::TagOf(memstate::StateOf(s.tag), 0));
+        p.memory->Protect(src, size, mem::PermRW);
+        return Done(c, result::Success);
+    }
+
+    // ---------------- information, debug, process ----------------
+    SvcStatus GetSystemTick(SvcCall& c) {
+        c.OutX(0, k.Ticks());
+        return SvcStatus::Done;
+    }
+    SvcStatus OutputDebugString(SvcCall& c) {
+        const u64 ptr = c.X(0), size = c.X(1);
+        Process& p = P(c);
+        if (size > 0x10000) return Gap("svcOutputDebugString of " + std::to_string(size) + " bytes");
+        std::string s(size, '\0');
+        if (size && p.memory->Read(ptr, s.data(), size) != MemFault::None) return Done(c, result::InvalidPointer);
+        if (k.on_debug_output) k.on_debug_output(p, s);
+        return Done(c, result::Success);
+    }
+    SvcStatus Break(SvcCall& c) {
+        const u64 reason = c.X(0);
+        if (reason & 0x80000000) { // notification only (switchbrew): the call returns 0
+            k.Trace("kernel: svcBreak notification " + Hex(reason));
+            return Done(c, result::Success);
+        }
+        k.svc_gap_ = "svcBreak (reason " + Hex(reason) + ", " + Hex(c.X(1)) + ", " + Hex(c.X(2)) + ")";
+        return SvcStatus::Break;
+    }
+    SvcStatus GetInfo(SvcCall& c) {
+        const u32 type = c.W(1);
+        const Handle h = c.W(2);
+        const u64 sub = c.X(3);
+        Process& self = P(c);
+        auto out = [&](u64 v) { c.SetResult(result::Success); c.OutX(1, v); return SvcStatus::Done; };
+        if (type == 11) { // RandomEntropy: handle must be 0, sub-type 0..3
+            if (h != 0) return Done(c, result::InvalidHandle);
+            if (sub > 3) return Done(c, result::OutOfRange);
+            return out(k.NextRandom());
+        }
+        std::shared_ptr<Process> p = Get<Process>(c, h);
+        if (!p) return Done(c, result::InvalidHandle);
+        if (sub != 0) return Gap("svcGetInfo type " + std::to_string(type) + " with sub-type " + Hex(sub));
+        const Layout& l = p->layout;
+        switch (type) {
+        case 0: return out(p->caps.core_mask);
+        case 1: {
+            u64 m = 0;
+            for (i32 i = p->caps.highest_priority; i <= p->caps.lowest_priority; ++i) m |= u64{1} << i;
+            return out(m);
+        }
+        case 2: return out(l.alias.base);
+        case 3: return out(l.alias.size);
+        case 4: return out(l.heap.base);
+        case 5: return out(l.heap.size);
+        case 6: case 21: return out(p->total_memory);    // no system resource: non-system == total
+        case 7: case 22: return out(p->used_memory);
+        case 8: return out(0);                           // no debugger
+        case 12: return out(l.code.base);                // ASLR region: from the code base to the end
+        case 13: return out(p->memory->limit() - l.code.base);
+        case 14: return out(l.stack.base);
+        case 15: return out(l.stack.size);
+        case 18: return out(p->program_id);
+        default: (void)self; return Gap("svcGetInfo type " + std::to_string(type));
+        }
+    }
+    SvcStatus ConnectToNamedPort(SvcCall& c) {
+        Process& p = P(c);
+        char name[13] = {};
+        for (int i = 0; i < 12; ++i) {
+            if (p.memory->Read(c.X(1) + static_cast<u64>(i), &name[i], 1) != MemFault::None) return Done(c, result::InvalidPointer);
+            if (!name[i]) break;
+        }
+        if (name[11] && name[12] == 0 && std::strlen(name) > 11) return Done(c, result::OutOfRange);
+        auto it = k.named_ports_.find(name);
+        if (it == k.named_ports_.end()) {
+            k.Trace(std::string("kernel: named port '") + name + "' does not exist in NEXUS");
+            return Done(c, result::NotFound);
+        }
+        const Handle h = k.AddSessionHandle(p, it->second());
+        if (!h) return Done(c, result::OutOfHandles);
+        k.Trace(std::string("kernel: connected to named port '") + name + "'");
+        c.SetResult(result::Success);
+        c.OutW(1, h);
+        return SvcStatus::Done;
+    }
+    SvcStatus SendSync(SvcCall& c) {
+        std::string gap;
+        if (SendSyncRequest(k, P(c), T(c), c.W(0), gap) == HandlerStatus::NotImplemented) return Gap(gap);
+        return SvcStatus::Done; // W0 written by SendSyncRequest
+    }
+};
+
+void Kernel::ReleaseMutex(Process& p, u64 addr) {
+    auto ws = Waiters(p, WaitKind::Mutex, addr);
+    if (ws.empty()) {
+        p.memory->WriteValue<u32>(addr, 0);
+        return;
+    }
+    Thread& next = *ws.front();
+    p.memory->WriteValue<u32>(addr, next.wait.tag | (ws.size() > 1 ? kMutexHasWaiters : 0));
+    Wake(next, result::Success);
+}
+
+std::vector<std::shared_ptr<Thread>> Kernel::Waiters(Process& p, WaitKind kind, u64 address) {
+    std::vector<std::shared_ptr<Thread>> v;
+    for (auto& t : p.threads)
+        if (t->state == ThreadState::Waiting && t->wait.kind == kind && t->wait.address == address) v.push_back(t);
+    std::stable_sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
+        return a->priority != b->priority ? a->priority < b->priority : a->enqueue_seq < b->enqueue_seq;
+    });
+    return v;
+}
+
+void RegisterSvcs(Kernel& k, SvcTable& t) {
+    auto impl = std::make_shared<SvcImpl>(SvcImpl{k});
+    auto reg = [&](u32 id, SvcStatus (SvcImpl::*fn)(SvcCall&)) {
+        t.Register(id, [impl, fn](SvcCall& c) { return ((*impl).*fn)(c); });
+    };
+    reg(0x01, &SvcImpl::SetHeapSize);
+    reg(0x02, &SvcImpl::SetMemoryPermission);
+    reg(0x04, &SvcImpl::MapMemory);
+    reg(0x05, &SvcImpl::UnmapMemory);
+    reg(0x06, &SvcImpl::QueryMemory);
+    t.Register(0x07, [](SvcCall&) { return SvcStatus::ExitProcess; });
+    reg(0x08, &SvcImpl::CreateThread);
+    reg(0x09, &SvcImpl::StartThread);
+    t.Register(0x0A, [](SvcCall&) { return SvcStatus::ExitThread; });
+    reg(0x0B, &SvcImpl::SleepThread);
+    reg(0x0C, &SvcImpl::GetThreadPriority);
+    reg(0x0D, &SvcImpl::SetThreadPriority);
+    reg(0x0E, &SvcImpl::GetThreadCoreMask);
+    reg(0x0F, &SvcImpl::SetThreadCoreMask);
+    reg(0x10, &SvcImpl::GetCurrentProcessorNumber);
+    reg(0x11, &SvcImpl::SignalEvent);
+    reg(0x12, &SvcImpl::ClearEvent);
+    reg(0x16, &SvcImpl::CloseHandle);
+    reg(0x17, &SvcImpl::ResetSignal);
+    reg(0x18, &SvcImpl::WaitSynchronization);
+    reg(0x19, &SvcImpl::CancelSynchronization);
+    reg(0x1A, &SvcImpl::ArbitrateLock);
+    reg(0x1B, &SvcImpl::ArbitrateUnlock);
+    reg(0x1C, &SvcImpl::WaitProcessWideKeyAtomic);
+    reg(0x1D, &SvcImpl::SignalProcessWideKey);
+    reg(0x1E, &SvcImpl::GetSystemTick);
+    reg(0x1F, &SvcImpl::ConnectToNamedPort);
+    reg(0x21, &SvcImpl::SendSync);
+    reg(0x24, &SvcImpl::GetProcessId);
+    reg(0x25, &SvcImpl::GetThreadId);
+    reg(0x26, &SvcImpl::Break);
+    reg(0x27, &SvcImpl::OutputDebugString);
+    reg(0x29, &SvcImpl::GetInfo);
+    reg(0x34, &SvcImpl::WaitForAddress);
+    reg(0x35, &SvcImpl::SignalToAddress);
+    reg(0x45, &SvcImpl::CreateEvent);
+}
+
+} // namespace nexus::kernel

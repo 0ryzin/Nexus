@@ -8,6 +8,13 @@ NEXUS is in preview. **0.9.12** is the latest private test build; **0.9.13** is 
 
 Nothing here is linked into the NEXUS Engine or runs a game.
 
+- **First guest execution on NEXUS's own engine.** A purpose-built AArch64 test program
+  (`engine/nexus/guest`, source included) runs as guest code on the NEXUS CPU interpreter, a new
+  NEXUS kernel and NEXUS services through `nexus_run`: processes, threads, a deterministic
+  scheduler, 37 SVCs (memory, threads, events, waits, mutexes, condition variables, address
+  arbitration, IPC), HIPC/CMIF IPC with `sm:` and `csrng`, and an NRO loader. 41 checks pass in
+  the program; ctest enforces them and the SVCs they exercise. Not integrated into the app; no game
+  runs on it.
 - **Kernel foundation** (`engine/nexus/kernel`, design in `docs/stage2/KERNEL.md`): Horizon result
   codes, a generation-checked handle table, SVC dispatch with the SVC name table and no default
   handler (an unimplemented SVC stops the process instead of answering), the CPU-to-kernel boundary

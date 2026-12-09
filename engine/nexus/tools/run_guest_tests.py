@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+# Runs a purpose-built guest program on NEXUS (tools/nexus_run) and checks the result:
+#   run_guest_tests.py <nexus_run> <program.nro> <expected passes> [SVC names that must have run...]
+# The program's own checks print "ok"/"FAIL" lines and a final "NEXUS-GUEST-TEST passed=N failed=M".
+import re, subprocess, sys
+
+runner, nro, expected = sys.argv[1], sys.argv[2], int(sys.argv[3])
+required = sys.argv[4:]
+r = subprocess.run([runner, nro, "--seed", "7", "--stats"], capture_output=True, text=True, timeout=600)
+out, err = r.stdout, r.stderr
+for l in out.splitlines():
+    if l.startswith("FAIL"):
+        print(l)
+m = re.search(r"NEXUS-GUEST-TEST passed=(\d+) failed=(\d+)", out)
+ok = True
+if not m:
+    print("no final result line; guest output tail:\n" + "\n".join(out.splitlines()[-10:]))
+    ok = False
+else:
+    passed, failed = int(m.group(1)), int(m.group(2))
+    print("guest checks: %d passed, %d failed (expected %d passed)" % (passed, failed, expected))
+    ok &= failed == 0 and passed == expected
+if "all processes exited" not in err:
+    print("the process did not exit normally:", err.strip().splitlines()[-1] if err.strip() else "(no runner output)")
+    ok = False
+counts = dict((name, int(n)) for name, n in re.findall(r"svc 0x[0-9a-f]+ (\S+)\s+(\d+)", err))
+for name in required:
+    if counts.get(name, 0) == 0:
+        print("SVC %s was never called: the path it guards was not exercised" % name)
+        ok = False
+print(err.strip().splitlines()[-1] if err.strip() else "")
+sys.exit(0 if ok and r.returncode == 0 else 1)

@@ -122,6 +122,27 @@ Result AddressSpace::MapNew(u64 addr, u64 size, u8 perm, u32 tag, BlockPtr* out_
     return r;
 }
 
+Result AddressSpace::Alias(u64 dst, u64 src, u64 size, u8 perm, u32 tag) {
+    if ((dst | src | size) & kPageMask || size == 0) return Result::Misaligned;
+    if (!RangeOk(dst, size) || !RangeOk(src, size)) return Result::OutOfRange;
+    std::unique_lock<RwLock> lk(lock_);
+    const u64 s0 = src >> kPageShift, d0 = dst >> kPageShift, count = size >> kPageShift;
+    std::vector<Page> pages;
+    pages.reserve(count);
+    for (u64 i = 0; i < count; ++i) {
+        const Page* p = Lookup(s0 + i);
+        if (!p || !p->block) return Result::NotMapped;
+        pages.push_back(*p);
+    }
+    for (u64 i = 0; i < count; ++i) {
+        const Page* p = Lookup(d0 + i);
+        if (p && p->block) return Result::Overlap;
+    }
+    for (u64 i = 0; i < count; ++i)
+        SetPage(d0 + i, Page{pages[i].block, pages[i].offset, tag, static_cast<u8>(perm & 7)});
+    return Result::Ok;
+}
+
 Result AddressSpace::Unmap(u64 addr, u64 size) {
     if ((addr | size) & kPageMask || size == 0) return Result::Misaligned;
     if (!RangeOk(addr, size)) return Result::OutOfRange;

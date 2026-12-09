@@ -11,19 +11,39 @@ derived from the upstream kernel code.
 
 ## 0. What exists today
 
-| Part | Designed | Implemented | Unit-tested | File |
-|---|---|---|---|---|
-| Result codes | yes | yes (only documented codes) | yes (raw values against the switchbrew lists) | `kernel/result.h` |
-| Kernel objects, lifetimes | yes | base classes only | through handle tests | `kernel/object.h` |
-| Handle table | yes | yes | yes (incl. stale handles, wraparound, shared ownership, mutation-checked) | `kernel/handle_table.*` |
-| SVC dispatch | yes | yes (table, names, no default handler) | yes (guest code issues SVCs through the interpreter) | `kernel/svc.*` |
-| CPU-to-kernel boundary | yes | yes (`RunSlice`, `Classify`, CNTVCT hook) | yes (SVC, faults, undefined, unimplemented, BRK, slice end) | `kernel/cpu_bridge.*` |
-| HIPC message layout | yes | yes (parse and build) | yes, against hand-built words and round trips (**see 7.4 for the verification limit**) | `kernel/hipc.*` |
-| Threads, processes | yes | data layout only | shape only | `kernel/thread.h`, `kernel/process.h` |
-| Scheduler, clock | yes | interface only | no | `kernel/scheduler.h` |
-| Ports, sessions, services | yes | interface only | no | `kernel/ipc.h` |
-| SVC implementations (heap, threads, waits, IPC…) | yes (this document) | **no** | no | |
-| Loader (NSO/NPDM), process creation | outlined | **no** | no | |
+| Part | Status | File |
+|---|---|---|
+| Result codes | implemented, unit-tested (values from switchbrew's Error codes page) | `kernel/result.h` |
+| Handle table | implemented, unit-tested, mutation-checked | `kernel/handle_table.*` |
+| SVC dispatch, CPU-to-kernel boundary | implemented, unit-tested | `kernel/svc.*`, `kernel/cpu_bridge.*` |
+| HIPC layout | implemented, unit-tested; now also used by real guest IPC | `kernel/hipc.*` |
+| Processes, threads, deterministic scheduler, virtual clock | implemented, **guest-execution-tested** | `kernel/kernel.*`, `kernel/process.h`, `kernel/thread.h` |
+| SVCs (37): heap, QueryMemory, SetMemoryPermission, Map/UnmapMemory, threads, priorities, core masks, events, WaitSynchronization, CancelSynchronization, ArbitrateLock/Unlock, condition variables, WaitForAddress/SignalToAddress (types 0-2 / 0-1), GetSystemTick, GetInfo (documented types used by programs), OutputDebugString, Break, ConnectToNamedPort, SendSyncRequest, ExitThread/ExitProcess | implemented, **guest-execution-tested** (each one called by `guest/kernel_test.c`, counted by the test) | `kernel/svc_impl.cpp` |
+| IPC to host services: HIPC parse, CMIF framing, move/copy handles, B/C output buffers, CMIF control QueryPointerBufferSize | implemented, guest-execution-tested | `kernel/ipc.*` |
+| Services: `sm:` (RegisterClient, GetServiceHandle), `csrng` (GenerateRandomBytes) | implemented, guest-execution-tested | `horizon/` |
+| NRO loader, runtime, `nexus_run` | implemented, guest-execution-tested | `loader/`, `runtime/`, `tools/nexus_run.cpp` |
+| Not yet | domains, guest-code servers (svcReplyAndReceive, ports), shared/transfer/code memory, resource limits, NSO/NPDM, multi-threaded scheduling, exception delivery to guest handlers | |
+
+**Guest execution (2026-12-09):** `guest/kernel_test.c` is a purpose-built AArch64 program
+(source in the repository; freestanding; clang + lld). It runs as guest code on the NEXUS CPU
+interpreter, kernel and services (`nexus_run`), executes about 85 000 guest instructions, and
+passes 41 of its own checks. The `guest_kernel` ctest requires all of them, a normal process
+exit, and that each listed SVC was actually called (for example ArbitrateLock about 1 400 times).
+Mutating the kernel (mutex hand-off, ArbitrateLock tag check, timeouts, condition key, csrng,
+cancellation) makes that test fail. This is the first software that runs on NEXUS's own
+implementation; it is not a game and says nothing about game compatibility.
+
+### NEXUS choices (not pinned down by documentation; to verify against real software)
+
+* Process layout for programs without NPDM (`Runtime::DefaultLayout39`), main thread stack 1 MiB,
+  priority 44, total memory 3 GiB.
+* svcMapMemory also removes access to the source pages (switchbrew documents only the Locked
+  attribute).
+* svcQueryMemory above the address space reports one Inaccessible region.
+* A condition-variable wait that times out returns TimedOut without reacquiring the mutex.
+* sm: GetServiceHandle before RegisterClient, and requests for services NEXUS does not implement,
+  stop the process as NEXUS gaps (the console's results are not documented).
+* Virtual time: 1 instruction = 1 cycle at 1020 MHz; equal-priority threads are time-sliced.
 
 ## 1. Principles
 

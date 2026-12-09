@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS guest test runtime: SVC prototypes and a tiny freestanding support library.
+#pragma once
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef unsigned long long u64;
+typedef int s32;
+typedef long long s64;
+typedef u32 Handle;
+typedef u32 Result;
+typedef unsigned long size_t;
+
+typedef struct {
+    u64 addr, size;
+    u32 type, attr, perm, ipc_refcount, device_refcount, padding;
+} MemoryInfo;
+
+Result svcSetHeapSize(u64* out_addr, u64 size);
+Result svcSetMemoryPermission(u64 addr, u64 size, u32 perm);
+Result svcMapMemory(u64 dst, u64 src, u64 size);
+Result svcUnmapMemory(u64 dst, u64 src, u64 size);
+Result svcQueryMemory(MemoryInfo* info, u32* page_info, u64 addr);
+void svcExitProcess(void);
+Result svcCreateThread(Handle* out, void (*entry)(void*), void* arg, void* stack_top, s32 prio, s32 core);
+Result svcStartThread(Handle h);
+void svcExitThread(void);
+void svcSleepThread(s64 ns);
+Result svcGetThreadPriority(s32* out, Handle h);
+Result svcSetThreadPriority(Handle h, s32 prio);
+s32 svcGetCurrentProcessorNumber(void);
+Result svcSignalEvent(Handle h);
+Result svcClearEvent(Handle h);
+Result svcCloseHandle(Handle h);
+Result svcResetSignal(Handle h);
+Result svcWaitSynchronization(s32* index, const Handle* handles, s32 count, s64 timeout);
+Result svcCancelSynchronization(Handle h);
+Result svcArbitrateLock(Handle owner, u32* addr, u32 tag);
+Result svcArbitrateUnlock(u32* addr);
+Result svcWaitProcessWideKeyAtomic(u32* mutex, u32* key, u32 tag, s64 timeout);
+void svcSignalProcessWideKey(u32* key, s32 count);
+u64 svcGetSystemTick(void);
+Result svcConnectToNamedPort(Handle* out, const char* name);
+Result svcSendSyncRequest(Handle h);
+Result svcGetThreadId(u64* out, Handle h);
+Result svcBreak(u32 reason, u64 a, u64 b);
+Result svcOutputDebugString(const char* s, u64 n);
+Result svcGetInfo(u64* out, u32 type, Handle h, u64 sub);
+Result svcWaitForAddress(u32* addr, u32 type, s32 value, s64 timeout);
+Result svcSignalToAddress(u32* addr, u32 type, s32 value, s32 count);
+Result svcCreateEvent(Handle* writable, Handle* readable);
+
+#define CUR_PROCESS 0xFFFF8001u
+#define CUR_THREAD 0xFFFF8000u
+
+static inline void* tls(void) { void* p; __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(p)); return p; }
+static inline Handle self_handle(void) { u64 v; __asm__ volatile("mrs %0, tpidr_el0" : "=r"(v)); return (Handle)v; }
+static inline void set_self_handle(Handle h) { __asm__ volatile("msr tpidr_el0, %0" ::"r"((u64)h)); }
+
+void* memset(void* d, int c, size_t n);
+void* memcpy(void* d, const void* s, size_t n);
+size_t nx_strlen(const char* s);

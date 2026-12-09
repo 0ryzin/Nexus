@@ -1,0 +1,364 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS kernel (Stage 2): processes, threads, the deterministic scheduler and the run loop.
+// Original NEXUS code; design in docs/stage2/KERNEL.md.
+#include "kernel/kernel.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <limits>
+
+#include "kernel/memory_state.h"
+
+namespace nexus::kernel {
+
+namespace {
+// Virtual time: the A57 runs at a nominal 1020 MHz; CNTVCT_EL0 counts at 19.2 MHz.
+// ticks = cycles * 19.2 / 1020 = cycles * 8 / 425;  ticks = ns * 19.2 / 1000 = ns * 12 / 625.
+constexpr u64 kNoDeadline = std::numeric_limits<u64>::max();
+u64 CyclesToTicks(u64 c) { return c / 425 * 8 + (c % 425) * 8 / 425; }
+u64 TicksToCyclesCeil(u64 t) {
+    if (t > kNoDeadline / 425) return kNoDeadline;
+    return (t * 425 + 7) / 8;
+}
+std::string Hex(u64 v) {
+    char b[24];
+    std::snprintf(b, sizeof b, "0x%llx", static_cast<unsigned long long>(v));
+    return b;
+}
+} // namespace
+
+void RegisterSvcs(Kernel& k, SvcTable& t); // svc_impl.cpp
+
+struct SvcImpl; // friend, defined in svc_impl.cpp
+
+Kernel::Kernel(KernelOptions opt) : opt_(opt), rng_(opt.random_seed ? opt.random_seed : 1) { RegisterSvcs(*this, svcs_); }
+Kernel::~Kernel() = default;
+
+u64 Kernel::NextRandom() { // xorshift64*: deterministic for a given seed
+    rng_ ^= rng_ >> 12;
+    rng_ ^= rng_ << 25;
+    rng_ ^= rng_ >> 27;
+    return rng_ * 0x2545F4914F6CDD1Dull;
+}
+
+u64 Kernel::Ticks() const {
+    u64 c = cycles_;
+    if (running_) c += running_->instructions() - slice_start_;
+    return CyclesToTicks(c);
+}
+
+u64 Kernel::DeadlineAfterNs(i64 ns) const {
+    if (ns < 0) return 0;
+    const u64 un = static_cast<u64>(ns);
+    if (un > (kNoDeadline - 624) / 12) return kNoDeadline; // effectively never
+    return Ticks() + (un * 12 + 624) / 625;
+}
+
+std::shared_ptr<Process> Kernel::CreateProcess(std::string name, const Layout& layout, const Capabilities& caps,
+                                               u64 program_id, u64 total_memory) {
+    auto p = std::make_shared<Process>(caps.handle_table_size);
+    p->name = std::move(name);
+    p->process_id = next_pid_++;
+    p->program_id = program_id;
+    p->layout = layout;
+    p->caps = caps;
+    p->memory = std::make_shared<mem::AddressSpace>(layout.address_bits);
+    p->total_memory = total_memory;
+    p->tls_next = layout.tls.base;
+    processes_.push_back(p);
+    Trace("kernel: created process " + p->name + " pid " + std::to_string(p->process_id));
+    return p;
+}
+
+Result Kernel::MapNew(Process& p, u64 addr, u64 size, u32 state, u8 perm) {
+    switch (p.memory->MapNew(addr, size, perm, memstate::TagOf(state, 0))) {
+    case mem::Result::Ok: p.used_memory += size; return result::Success;
+    case mem::Result::Misaligned: return result::InvalidAddress;
+    case mem::Result::OutOfRange: return result::InvalidMemoryRegion;
+    default: return result::InvalidCurrentMemory;
+    }
+}
+
+Result Kernel::CreateThread(Process& p, u64 entry, u64 arg, u64 stack_top, i32 priority, i32 core,
+                            std::shared_ptr<Thread>* out, Handle* out_handle) {
+    if (priority < 0 || priority > 63 || priority < p.caps.highest_priority || priority > p.caps.lowest_priority)
+        return result::InvalidPriority;
+    if (core == -2) core = p.caps.default_core;
+    if (core < 0 || core >= static_cast<i32>(kCoreCount) || !((p.caps.core_mask >> core) & 1)) return result::InvalidCoreId;
+    // Thread-local storage: 0x200-byte slots carved from ThreadLocal pages in the TLS region.
+    u64 tls;
+    if (!p.tls_free.empty()) {
+        tls = p.tls_free.back();
+        p.tls_free.pop_back();
+        const u8 zero[kTlsSize] = {};
+        p.memory->Write(tls, zero, kTlsSize);
+    } else {
+        if (!p.layout.tls.Contains(p.tls_next, kTlsSize)) return result::OutOfResource;
+        if ((p.tls_next & mem::kPageMask) == 0) {
+            const Result r = MapNew(p, p.tls_next, mem::kPageSize, memstate::ThreadLocal, mem::PermRW);
+            if (!r.ok()) return result::OutOfMemory;
+        }
+        tls = p.tls_next;
+        p.tls_next += kTlsSize;
+    }
+    auto t = std::make_shared<Thread>();
+    t->thread_id = next_tid_++;
+    t->owner = std::static_pointer_cast<Process>(p.shared_from_this());
+    t->context.pc = entry;
+    t->context.x[0] = arg;
+    t->context.sp = stack_top;
+    t->context.tpidrro_el0 = tls;
+    t->tls_address = tls;
+    t->priority = priority;
+    t->ideal_core = core;
+    t->affinity_mask = u64{1} << core;
+    Handle h = 0;
+    if (const Result r = p.handles.Add(t, &h); !r.ok()) {
+        p.tls_free.push_back(tls);
+        return r;
+    }
+    p.threads.push_back(t);
+    if (out) *out = t;
+    if (out_handle) *out_handle = h;
+    Trace("kernel: thread " + std::to_string(t->thread_id) + " created (entry " + Hex(entry) + ", priority " +
+          std::to_string(priority) + ", core " + std::to_string(core) + ")");
+    return result::Success;
+}
+
+void Kernel::StartThread(Thread& t) {
+    t.state = ThreadState::Runnable;
+    Requeue(t);
+    if (auto p = t.owner.lock(); p && p->state == ProcessState::Created) p->state = ProcessState::Running;
+}
+
+void Kernel::RegisterNamedPort(const std::string& name, ServiceFactory f) { named_ports_[name] = std::move(f); }
+void Kernel::RegisterService(const std::string& name, ServiceFactory f) { services_[name] = std::move(f); }
+ServiceFactory Kernel::FindService(const std::string& name) const {
+    auto it = services_.find(name);
+    return it == services_.end() ? ServiceFactory{} : it->second;
+}
+
+Handle Kernel::AddSessionHandle(Process& p, std::shared_ptr<ServiceObject> s) {
+    auto cs = std::make_shared<ClientSession>();
+    cs->service = std::move(s);
+    Handle h = 0;
+    return p.handles.Add(cs, &h).ok() ? h : 0;
+}
+
+// ---- scheduling ----
+
+std::shared_ptr<Thread> Kernel::Pick(u32 core) {
+    std::shared_ptr<Thread> best;
+    for (auto& p : processes_) {
+        if (p->state != ProcessState::Running) continue;
+        for (auto& t : p->threads) {
+            if (t->state != ThreadState::Runnable || t->ideal_core != static_cast<i32>(core)) continue;
+            if (!best || t->priority < best->priority ||
+                (t->priority == best->priority && t->enqueue_seq < best->enqueue_seq))
+                best = t;
+        }
+    }
+    return best;
+}
+
+void Kernel::Block(Thread& t, WaitKind kind, i64 timeout_ns) {
+    t.state = ThreadState::Waiting;
+    t.wait.kind = kind;
+    t.wait.deadline = timeout_ns < 0 ? 0 : DeadlineAfterNs(timeout_ns);
+    if (kind == WaitKind::Sync) {
+        auto self = std::static_pointer_cast<Thread>(t.shared_from_this());
+        for (auto& o : t.wait.objects) o->waiters.push_back(self);
+    }
+}
+
+void Kernel::Wake(Thread& t, Result r, int index, bool write_result) {
+    if (write_result) {
+        t.context.x[0] = r.raw();
+        if (index >= 0) t.context.x[1] = static_cast<u32>(index);
+    }
+    t.state = ThreadState::Runnable;
+    t.wait.kind = WaitKind::None;
+    t.wait.objects.clear();
+    t.wait.deadline = 0;
+    Requeue(t);
+}
+
+void Kernel::Notify(SyncObject& o) {
+    if (!o.IsSignaled()) return;
+    auto list = std::move(o.waiters);
+    o.waiters.clear();
+    for (auto& w : list) {
+        auto t = w.lock();
+        if (!t || t->state != ThreadState::Waiting || t->wait.kind != WaitKind::Sync) continue;
+        for (size_t i = 0; i < t->wait.objects.size(); ++i)
+            if (t->wait.objects[i].get() == &o) {
+                Wake(*t, result::Success, static_cast<int>(i));
+                break;
+            }
+    }
+}
+
+u64 Kernel::NextDeadline() const {
+    u64 d = kNoDeadline;
+    for (auto& p : processes_)
+        for (auto& t : p->threads)
+            if (t->state == ThreadState::Waiting && t->wait.deadline) d = std::min(d, t->wait.deadline);
+    return d;
+}
+
+void Kernel::WakeExpired() {
+    const u64 now = Ticks();
+    for (auto& p : processes_)
+        for (auto& t : p->threads) {
+            if (t->state != ThreadState::Waiting || !t->wait.deadline || t->wait.deadline > now) continue;
+            // SleepThread returns nothing; every other timed wait returns TimedOut.
+            Wake(*t, result::TimedOut, -1, t->wait.kind != WaitKind::Sleep);
+        }
+}
+
+void Kernel::ExitThread(Thread& t) {
+    t.state = ThreadState::Terminated;
+    t.wait = {};
+    auto p = t.owner.lock();
+    if (p) p->tls_free.push_back(t.tls_address);
+    Trace("kernel: thread " + std::to_string(t.thread_id) + " exited");
+    Notify(t);
+    if (p) {
+        bool live = false;
+        for (auto& o : p->threads) live |= o->state == ThreadState::Runnable || o->state == ThreadState::Waiting;
+        if (!live) FinishProcess(*p);
+    }
+}
+
+void Kernel::FinishProcess(Process& p) {
+    if (p.state == ProcessState::Exited) return;
+    for (auto& t : p.threads)
+        if (t->state != ThreadState::Terminated) { t->state = ThreadState::Terminated; t->wait = {}; }
+    for (auto& t : p.threads) Notify(*t);
+    p.state = ProcessState::Exited;
+    p.state_changed = true;
+    Trace("kernel: process " + p.name + " exited");
+    Notify(p);
+}
+
+void Kernel::StopProcess(Process& p, const std::string& why) {
+    if (!stopped_) stop_message_ = "process " + p.name + ": " + why;
+    stopped_ = true;
+    FinishProcess(p);
+}
+
+cpu::Interpreter& Kernel::InterpreterFor(Process& p, u32 core) {
+    auto& slots = cores_[&p];
+    if (!slots[core]) {
+        slots[core] = std::make_unique<cpu::Interpreter>(*p.memory);
+        slots[core]->read_counter = [this] { return Ticks(); };
+    }
+    return *slots[core];
+}
+
+void Kernel::HandleExit(const std::shared_ptr<Thread>& t, Process& p, const GuestExit& e, u32 core) {
+    (void)core;
+    switch (e.event) {
+    case GuestEvent::SliceEnd:
+        Requeue(*t); // round-robin among equal priorities
+        return;
+    case GuestEvent::Svc: {
+        const u32 id = e.halt.imm;
+        if (id >= SvcTable::kCount || !p.caps.allowed_svcs.test(id)) {
+            StopProcess(p, "SVC " + Hex(id) + " is not permitted by the process capabilities (pc " + Hex(t->context.pc - 4) + ")");
+            return;
+        }
+        ++svc_counts_[id];
+        SvcCall call(id, t->context, t.get());
+        svc_gap_.clear();
+        const SvcStatus st = svcs_.Dispatch(call);
+        switch (st) {
+        case SvcStatus::Done:
+        case SvcStatus::Blocked: return;
+        case SvcStatus::ExitThread: ExitThread(*t); return;
+        case SvcStatus::ExitProcess: FinishProcess(p); return;
+        case SvcStatus::Break: StopProcess(p, svc_gap_); return;
+        case SvcStatus::NotImplemented:
+            StopProcess(p, svc_gap_.empty() ? "SVC " + Hex(id) + " (" + SvcName(id) + ") is not implemented in NEXUS"
+                                            : svc_gap_);
+            return;
+        }
+        return;
+    }
+    default:
+        StopProcess(p, std::string(GuestEventName(e.event)) + " at pc " + Hex(t->context.pc) +
+                           (e.event == GuestEvent::DataAbort || e.event == GuestEvent::InstructionAbort
+                                ? ", address " + Hex(e.halt.addr)
+                                : "") +
+                           (e.halt.what && *e.halt.what ? std::string(" (") + e.halt.what + ")" : ""));
+        return;
+    }
+}
+
+RunResult Kernel::Run(u64 max_instructions) {
+    RunResult res;
+    stopped_ = false;
+    stop_message_.clear();
+    while (res.instructions < max_instructions) {
+        WakeExpired();
+        u64 round_max = 0;
+        bool ran = false;
+        for (u32 core = 0; core < kCoreCount && !stopped_; ++core) {
+            auto t = Pick(core);
+            if (!t) continue;
+            auto p = t->owner.lock();
+            u64 budget = std::min(opt_.slice_instructions, max_instructions - res.instructions);
+            if (const u64 d = NextDeadline(); d != kNoDeadline) {
+                const u64 dc = TicksToCyclesCeil(d);
+                if (dc > cycles_) budget = std::min(budget, dc - cycles_);
+            }
+            if (budget == 0) budget = 1;
+            cpu::Interpreter& cpu = InterpreterFor(*p, core);
+            running_ = &cpu;
+            running_core_ = core;
+            slice_start_ = cpu.instructions();
+            const GuestExit e = RunSlice(cpu, t->context, budget);
+            const u64 n = cpu.instructions() - slice_start_;
+            running_ = nullptr;
+            // SVC handlers run "at" the end of this slice: let Ticks() include it while they run.
+            const u64 saved = cycles_;
+            cycles_ += n;
+            HandleExit(t, *p, e, core);
+            cycles_ = saved;
+            res.instructions += n;
+            round_max = std::max(round_max, n);
+            ran = true;
+        }
+        if (stopped_) {
+            res.kind = RunResult::Stopped;
+            res.message = stop_message_;
+            return res;
+        }
+        if (ran) {
+            cycles_ += round_max;
+            continue;
+        }
+        bool live = false;
+        for (auto& p : processes_) live |= p->state == ProcessState::Running;
+        if (!live) {
+            res.kind = RunResult::AllExited;
+            return res;
+        }
+        const u64 d = NextDeadline();
+        if (d == kNoDeadline) {
+            res.kind = RunResult::Deadlock;
+            res.message = "every thread is waiting with no timeout:";
+            for (auto& p : processes_)
+                for (auto& t : p->threads)
+                    if (t->state == ThreadState::Waiting)
+                        res.message += " thread " + std::to_string(t->thread_id) + " (wait kind " +
+                                       std::to_string(static_cast<int>(t->wait.kind)) + ", pc " + Hex(t->context.pc) + ")";
+            return res;
+        }
+        cycles_ = std::max(cycles_, TicksToCyclesCeil(d)); // idle: jump to the next timer
+    }
+    res.kind = RunResult::InstructionLimit;
+    return res;
+}
+
+} // namespace nexus::kernel

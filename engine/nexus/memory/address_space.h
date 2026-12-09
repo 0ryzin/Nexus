@@ -127,6 +127,10 @@ public:
     // Convenience: allocate a fresh zeroed block and map it.
     Result MapNew(u64 addr, u64 size, u8 perm, u32 tag = 0, BlockPtr* out_block = nullptr);
     Result Unmap(u64 addr, u64 size);
+    // Map the pages currently mapped at [src, src+size) a second time at dst, sharing their backing
+    // (no copy), with the given permissions and tag. All-or-nothing: NotMapped if any source page
+    // is unmapped, Overlap if any destination page is mapped. The source mapping is unchanged.
+    Result Alias(u64 dst, u64 src, u64 size, u8 perm, u32 tag);
     Result Protect(u64 addr, u64 size, u8 perm);
     Result Retag(u64 addr, u64 size, u32 tag);
 

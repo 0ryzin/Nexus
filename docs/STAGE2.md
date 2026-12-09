@@ -25,8 +25,9 @@ by a game.
 | Shader decoder / IR / SPIR-V backend / cache | partly | partly | no | no | no | no | no | Not started |
 | Audio renderer and services | partly | partly | no | no | no | no | no | Not started |
 | HID / input services | partly | partly | no | no | no | no | no | Not started (the physical-controller side is NEXUS's existing code) |
-| Horizon kernel foundation (`engine/nexus/kernel`) | yes | yes | partly | yes | partly | no | no | Design: [docs/stage2/KERNEL.md](stage2/KERNEL.md). Implemented and unit-tested: result codes, handle table, SVC dispatch (no default handler), CPU-to-kernel boundary (`RunSlice`), HIPC message layout. Interfaces only: threads, processes, scheduler, ports/sessions/services. No SVC is implemented; nothing runs guest software |
-| Horizon services | partly | partly | no | no | no | no | no | Not started (policy: no placeholder services, see KERNEL.md section 7.3) |
+| Horizon kernel (`engine/nexus/kernel`) | yes | yes | partly | yes | yes | no | no | Processes, threads, deterministic scheduler, 37 SVCs, IPC to host services; guest-execution-tested by a purpose-built AArch64 program (41 checks, about 85 000 instructions). Details and gaps: [docs/stage2/KERNEL.md](stage2/KERNEL.md) |
+| Horizon services (`engine/nexus/horizon`) | partly | yes | partly | yes | yes | no | no | `sm:` and `csrng` only, guest-execution-tested. No placeholder services (KERNEL.md 7.3) |
+| Loader and runtime (`engine/nexus/loader`, `runtime`) | yes | yes | partly | yes | yes | no | no | NRO only; `nexus_run` runs an NRO on NEXUS's CPU, kernel and services with no upstream code |
 
 The engine that runs games today is still the upstream-derived one (yuzu → Eden → Lichii) with the
 NEXUS patches. Nothing in `engine/nexus` is linked into it, and nothing here has been compared

@@ -29,21 +29,31 @@ constexpr u32 kModuleKernel = 1;
 
 namespace result {
 constexpr Result Success{};
-// Meanings from the result-code lists on https://switchbrew.org/wiki/SVC (checked 2026-12-09).
-constexpr Result TerminationRequested{kModuleKernel, 59};  // 0x7601: thread termination requested
-constexpr Result InvalidSize{kModuleKernel, 101};          // 0xCA01
-constexpr Result InvalidAddress{kModuleKernel, 102};       // 0xCC01: unaligned address
-constexpr Result InvalidMemoryRegion{kModuleKernel, 110};  // 0xDC01: invalid memory range
-constexpr Result InvalidHandle{kModuleKernel, 114};        // 0xE401: no such handle, or wrong object type
-constexpr Result InvalidPointer{kModuleKernel, 115};       // 0xE601: invalid (user) address
-constexpr Result TimedOut{kModuleKernel, 117};             // 0xEA01
-constexpr Result Cancelled{kModuleKernel, 118};            // 0xEC01: CancelSynchronization
-constexpr Result OutOfRange{kModuleKernel, 119};           // 0xEE01: e.g. more than 0x40 handles to wait on
-constexpr Result NotFound{kModuleKernel, 121};             // 0xF201: e.g. no session waiting to be accepted
-constexpr Result SessionClosed{kModuleKernel, 123};        // 0xF601: port/session remote dead
-constexpr Result InvalidState{kModuleKernel, 125};         // 0xFA01
-// UNVERIFIED (recalled, not yet found in a source): handle table full.
-constexpr Result OutOfHandles{kModuleKernel, 105};         // 0xD201
+// Kernel (module 1) codes and names from https://switchbrew.org/wiki/Error_codes and the result
+// lists on https://switchbrew.org/wiki/SVC (both read 2026-12-09).
+constexpr Result OutOfSessions{kModuleKernel, 7};               // 0x0E01
+constexpr Result NotImplemented{kModuleKernel, 33};             // 0x4201 (the console's own code; NEXUS never returns it for its own gaps)
+constexpr Result TerminationRequested{kModuleKernel, 59};       // 0x7601
+constexpr Result InvalidSize{kModuleKernel, 101};               // 0xCA01
+constexpr Result InvalidAddress{kModuleKernel, 102};            // 0xCC01
+constexpr Result OutOfResource{kModuleKernel, 103};             // 0xCE01
+constexpr Result OutOfMemory{kModuleKernel, 104};               // 0xD001
+constexpr Result OutOfHandles{kModuleKernel, 105};              // 0xD201
+constexpr Result InvalidCurrentMemory{kModuleKernel, 106};      // 0xD401
+constexpr Result InvalidNewMemoryPermission{kModuleKernel, 108};// 0xD801
+constexpr Result InvalidMemoryRegion{kModuleKernel, 110};       // 0xDC01
+constexpr Result InvalidPriority{kModuleKernel, 112};           // 0xE001
+constexpr Result InvalidCoreId{kModuleKernel, 113};             // 0xE201
+constexpr Result InvalidHandle{kModuleKernel, 114};             // 0xE401
+constexpr Result InvalidPointer{kModuleKernel, 115};            // 0xE601
+constexpr Result InvalidCombination{kModuleKernel, 116};        // 0xE801
+constexpr Result TimedOut{kModuleKernel, 117};                  // 0xEA01
+constexpr Result Cancelled{kModuleKernel, 118};                 // 0xEC01
+constexpr Result OutOfRange{kModuleKernel, 119};                // 0xEE01
+constexpr Result NotFound{kModuleKernel, 121};                  // 0xF201
+constexpr Result SessionClosed{kModuleKernel, 123};             // 0xF601
+constexpr Result InvalidState{kModuleKernel, 125};              // 0xFA01
+constexpr Result LimitReached{kModuleKernel, 132};              // 0x10801 (SetHeapSize: memory resource limit reached)
 } // namespace result
 
 } // namespace nexus::kernel

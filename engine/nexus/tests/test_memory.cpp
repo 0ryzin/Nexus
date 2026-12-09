@@ -139,6 +139,26 @@ void TestAliasing() {
     CHECK(as.HostSpan(0x80000, 0x1000, PermW).empty(), "needs W: denied");
 }
 
+void TestAliasApi() {
+    AddressSpace as(39);
+    BlockPtr blk;
+    CHECK(as.MapNew(0x100000, 0x3000, PermRW, 7, &blk) == Result::Ok, "map source");
+    const u32 v = 0xA1B2C3D4;
+    CHECK(as.Write(0x101000, &v, 4) == MemFault::None, "write source");
+    CHECK(as.Alias(0x200000, 0x101000, 0x2000, PermR, 9) == Result::Ok, "alias two pages");
+    u32 r = 0;
+    CHECK(as.Read(0x200000, &r, 4) == MemFault::None && r == v, "alias sees source bytes");
+    CHECK(as.Write(0x200000, &v, 4) == MemFault::Permission, "alias has its own permission");
+    const u32 w = 0x55667788;
+    CHECK(as.Write(0x102000, &w, 4) == MemFault::None && as.Read(0x201000, &r, 4) == MemFault::None && r == w, "shared backing, no copy");
+    CHECK(as.QueryRegion(0x200000).tag == 9 && as.QueryRegion(0x100000).tag == 7, "own tag");
+    CHECK(as.Alias(0x300000, 0x102000, 0x2000, PermR, 0) == Result::NotMapped && !as.IsMapped(0x300000, 0x1000), "unmapped source: nothing mapped");
+    CHECK(as.Alias(0x1FF000, 0x100000, 0x2000, PermR, 0) == Result::Overlap && !as.IsMapped(0x1FF000, 0x1000), "overlap: nothing mapped");
+    CHECK(as.Alias(0x300001, 0x100000, 0x1000, PermR, 0) == Result::Misaligned, "misaligned");
+    CHECK(as.Unmap(0x100000, 0x3000) == Result::Ok && as.Read(0x201000, &r, 4) == MemFault::None && r == w, "alias keeps the block alive after the source is unmapped");
+    CHECK(as.MappedPages() == 2, "page count %llu", (unsigned long long)as.MappedPages());
+}
+
 void TestQueryRegion() {
     AddressSpace as(39);
     as.MapNew(0x10000, 0x3000, PermRW, 7);
@@ -425,6 +445,7 @@ int main() {
     TestAtomicAccess();
     TestMapRules();
     TestAliasing();
+    TestAliasApi();
     TestQueryRegion();
     TestObserver();
     TestHighAddressesAndPruning();

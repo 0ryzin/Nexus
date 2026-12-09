@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS step-1 guest test. Runs as guest code on NEXUS's CPU interpreter, kernel and host services.
+// Every check prints "ok <name>" or "FAIL <name> ..." through svcOutputDebugString; the last line is
+// "NEXUS-GUEST-TEST passed=<n> failed=<m>". The host test (tests/run_guest_tests.py) requires
+// failed=0, the expected pass count, and a normal process exit.
+#include "nx.h"
+
+// ---------------- tiny runtime ----------------
+void* memset(void* d, int c, size_t n) { u8* p = d; while (n--) *p++ = (u8)c; return d; }
+void* memcpy(void* d, const void* s, size_t n) { u8* a = d; const u8* b = s; while (n--) *a++ = *b++; return d; }
+size_t nx_strlen(const char* s) { size_t n = 0; while (s[n]) ++n; return n; }
+
+typedef struct { u64 r_offset, r_info; s64 r_addend; } Rela;
+typedef struct { s64 tag; u64 val; } Dyn;
+void nx_relocate(u64 base, const Dyn* dyn) {
+    const Rela* rela = 0;
+    u64 relasz = 0;
+    for (; dyn->tag; ++dyn) {
+        if (dyn->tag == 7) rela = (const Rela*)(base + dyn->val);
+        if (dyn->tag == 8) relasz = dyn->val;
+    }
+    for (u64 i = 0; rela && i < relasz / sizeof(Rela); ++i) {
+        if ((u32)rela[i].r_info != 1027) svcBreak(0, 0xBAD0, rela[i].r_info); // only R_AARCH64_RELATIVE expected
+        *(u64*)(base + rela[i].r_offset) = base + (u64)rela[i].r_addend;
+    }
+}
+
+static char line[256];
+static u32 pos;
+static void put(const char* s) { while (*s && pos < sizeof line - 1) line[pos++] = *s++; }
+static void put_hex(u64 v) {
+    char b[19]; b[0] = '0'; b[1] = 'x';
+    int n = 0; char t[16];
+    do { t[n++] = "0123456789abcdef"[v & 15]; v >>= 4; } while (v);
+    for (int i = 0; i < n; ++i) b[2 + i] = t[n - 1 - i];
+    b[2 + n] = 0;
+    put(b);
+}
+static void put_dec(u64 v) { char t[21]; int n = 0; do { t[n++] = (char)('0' + v % 10); v /= 10; } while (v); while (n) { char c[2] = {t[--n], 0}; put(c); } }
+static void flush(void) { line[pos++] = '\n'; svcOutputDebugString(line, pos); pos = 0; }
+
+static u32 passed, failed;
+static void check(int ok, const char* name, u64 a, u64 b) {
+    if (ok) { ++passed; put("ok "); put(name); }
+    else { ++failed; put("FAIL "); put(name); put(" "); put_hex(a); put(" "); put_hex(b); }
+    flush();
+}
+#define CHECK(c, name, a, b) check((c), (name), (u64)(a), (u64)(b))
+
+#define TIMED_OUT 0xEA01u
+#define CANCELLED 0xEC01u
+#define INVALID_HANDLE 0xE401u
+#define INVALID_SIZE 0xCA01u
+#define INVALID_PRIORITY 0xE001u
+#define NOT_FOUND 0xF201u
+#define WAIT_MASK 0x40000000u
+
+// ---------------- user-space mutex / condvar (as Horizon software uses the arbitration SVCs) --------
+static void mutex_lock(u32* m) {
+    const u32 self = self_handle();
+    for (;;) {
+        u32 v = __atomic_load_n(m, __ATOMIC_ACQUIRE);
+        if (v == 0) {
+            if (__atomic_compare_exchange_n(m, &v, self, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+            continue;
+        }
+        if (!(v & WAIT_MASK)) {
+            u32 want = v | WAIT_MASK;
+            if (!__atomic_compare_exchange_n(m, &v, want, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
+            v = want;
+        }
+        svcArbitrateLock(v & ~WAIT_MASK, m, self);
+        if ((__atomic_load_n(m, __ATOMIC_ACQUIRE) & ~WAIT_MASK) == self) return;
+    }
+}
+static u32 arbitrate_returns;
+static void mutex_lock_counted(u32* m) {
+    const u32 self = self_handle();
+    for (;;) {
+        u32 v = __atomic_load_n(m, __ATOMIC_ACQUIRE);
+        if (v == 0) {
+            if (__atomic_compare_exchange_n(m, &v, self, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+            continue;
+        }
+        if (!(v & WAIT_MASK)) {
+            u32 want = v | WAIT_MASK;
+            if (!__atomic_compare_exchange_n(m, &v, want, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
+            v = want;
+        }
+        svcArbitrateLock(v & ~WAIT_MASK, m, self);
+        ++arbitrate_returns;
+        if ((__atomic_load_n(m, __ATOMIC_ACQUIRE) & ~WAIT_MASK) == self) return;
+    }
+}
+static void mutex_unlock(u32* m) {
+    u32 v = self_handle();
+    if (__atomic_compare_exchange_n(m, &v, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
+    svcArbitrateUnlock(m);
+}
+
+// ---------------- worker threads ----------------
+typedef struct {
+    Handle self;
+    int kind;
+    Handle ev_in, ev_out;
+    u32* mutex;
+    u32* counter;
+    u32* cv;
+    u32* addr;
+    volatile u32 result;
+    volatile u32 progress;
+} Work;
+
+static void worker(void* arg) {
+    Work* w = arg;
+    set_self_handle(w->self);
+    s32 idx = -1;
+    switch (w->kind) {
+    case 0: // wait for an event, then signal back
+        w->result = svcWaitSynchronization(&idx, &w->ev_in, 1, -1);
+        w->progress = (u32)idx + 1;
+        svcSignalEvent(w->ev_out);
+        break;
+    case 1: // contended mutex: 500 increments, yielding inside the critical section
+        for (int i = 0; i < 500; ++i) {
+            mutex_lock(w->mutex);
+            u32 c = *w->counter;
+            if ((i & 15) == 0) svcSleepThread(0);
+            *w->counter = c + 1;
+            mutex_unlock(w->mutex);
+        }
+        break;
+    case 2: // consumer: wait on the condition variable until the counter is non-zero
+        mutex_lock(w->mutex);
+        while (*w->counter == 0) svcWaitProcessWideKeyAtomic(w->mutex, w->cv, w->self, -1);
+        w->progress = *w->counter;
+        *w->counter = 0;
+        mutex_unlock(w->mutex);
+        break;
+    case 3: // wait forever on an event: CancelSynchronization ends it
+        w->result = svcWaitSynchronization(&idx, &w->ev_in, 1, -1);
+        break;
+    case 5: // blocks on a held mutex: the kernel must put it to sleep, not let it spin
+        mutex_lock_counted(w->mutex);
+        w->progress = 1;
+        mutex_unlock(w->mutex);
+        break;
+    case 4: // address arbitration: wait while *addr == 0
+        w->result = svcWaitForAddress(w->addr, 2 /* WaitIfEqual */, 0, -1);
+        w->progress = *w->addr;
+        break;
+    }
+    svcExitThread();
+}
+
+static u8* heap;
+static u64 heap_used;
+static void* alloc(u64 n) { void* p = heap + heap_used; heap_used += (n + 15) & ~15ull; return p; }
+
+static Handle start_worker(Work* w, int core) {
+    Handle h = 0;
+    u8* stack = alloc(0x10000);
+    Result r = svcCreateThread(&h, worker, w, stack + 0x10000, 44, core);
+    if (r) { CHECK(0, "create worker", r, core); return 0; }
+    w->self = h;
+    svcStartThread(h);
+    return h;
+}
+
+// ---------------- IPC (HIPC + CMIF, written by hand) ----------------
+// Builds a CMIF request in TLS: [hdr0 hdr1 (handle desc + pid)] [B desc] raw{pad SFCI ver cmd token args}
+static Result ipc(Handle session, u32 type, u32 cmd, const void* args, u32 args_len, int send_pid,
+                  void* bbuf, u32 bsize, void* out, u32 out_len, Handle* moved) {
+    u32* m = tls();
+    memset(m, 0, 0x100);
+    u32 w = 2;
+    const u32 nb = bbuf ? 1 : 0;
+    const u32 raw_words = (16 + 16 + args_len + 3) / 4;
+    m[0] = type | (nb << 24);
+    m[1] = raw_words | (send_pid ? 0x80000000u : 0);
+    if (send_pid) { m[w++] = 1; w += 2; } // send pid; the kernel fills the pid words
+    if (nb) {
+        u64 a = (u64)bbuf;
+        m[w++] = bsize;
+        m[w++] = (u32)a;
+        m[w++] = (u32)(((a >> 32) & 0xF) << 28) | (u32)(((a >> 36) & 7) << 2);
+    }
+    u8* raw = (u8*)m + w * 4;
+    u8* cmif = (u8*)(((u64)raw + 15) & ~15ull);
+    u32* h = (u32*)cmif;
+    h[0] = 0x49434653; h[1] = 0; h[2] = cmd; h[3] = 0;
+    memcpy(cmif + 16, args, args_len);
+    Result r = svcSendSyncRequest(session);
+    if (r) return r;
+    // reply: [hdr0 hdr1 (handle desc, handles)] raw{pad SFCO ver result token out}
+    u32 rw = 2;
+    if (m[1] & 0x80000000u) {
+        u32 hd = m[rw++];
+        u32 ncopy = (hd >> 1) & 15, nmove = (hd >> 5) & 15;
+        if (hd & 1) rw += 2;
+        rw += ncopy;
+        if (nmove && moved) *moved = m[rw];
+        rw += nmove;
+    }
+    u8* rc = (u8*)(((u64)((u8*)m + rw * 4) + 15) & ~15ull);
+    u32* rh = (u32*)rc;
+    if (rh[0] != 0x4F434653) return 0xDEAD;
+    memcpy(out, rc + 16, out_len);
+    return rh[2];
+}
+
+int nx_main(Handle main_thread) {
+    put("NEXUS guest test: hello from guest code, main thread handle "); put_hex(main_thread); flush();
+    CHECK(main_thread != 0 && main_thread != CUR_THREAD, "main thread handle", main_thread, 0);
+
+    // ---- memory ----
+    MemoryInfo mi; u32 pi = 0;
+    Result r = svcQueryMemory(&mi, &pi, (u64)&nx_main);
+    CHECK(r == 0 && mi.type == 3 && mi.perm == 5, "QueryMemory: own code is Code, R-X", mi.type, mi.perm);
+    u64 heap_region = 0, heap_region_size = 0, total = 0, used = 0;
+    svcGetInfo(&heap_region, 4, CUR_PROCESS, 0);
+    svcGetInfo(&heap_region_size, 5, CUR_PROCESS, 0);
+    svcGetInfo(&total, 6, CUR_PROCESS, 0);
+    CHECK(heap_region && heap_region_size >= 0x200000 && total > 0, "GetInfo heap region and total memory", heap_region, total);
+    u64 heap_addr = 0;
+    r = svcSetHeapSize(&heap_addr, 0x400000);
+    CHECK(r == 0 && heap_addr == heap_region, "SetHeapSize 4 MiB at the heap region", r, heap_addr);
+    heap = (u8*)heap_addr;
+    for (u32 i = 0; i < 0x400000; i += 0x1000) heap[i] = (u8)(i >> 12);
+    int good = 1;
+    for (u32 i = 0; i < 0x400000; i += 0x1000) good &= heap[i] == (u8)(i >> 12);
+    CHECK(good, "heap reads back what was written", 0, 0);
+    r = svcQueryMemory(&mi, &pi, heap_addr);
+    CHECK(r == 0 && mi.type == 5 && mi.perm == 3 && mi.addr == heap_addr && mi.size == 0x400000, "QueryMemory: heap is Normal, RW-", mi.type, mi.size);
+    u64 ignored = 0;
+    CHECK(svcSetHeapSize(&ignored, 0x100000) == INVALID_SIZE, "SetHeapSize rejects a size that is not 2 MiB aligned", 0, 0);
+    svcGetInfo(&used, 7, CUR_PROCESS, 0);
+    CHECK(used >= 0x400000, "GetInfo used memory includes the heap", used, 0);
+    u64 bad = 0;
+    CHECK(svcGetInfo(&bad, 4, 0x1234, 0) == INVALID_HANDLE, "GetInfo with a bad handle", 0, 0);
+    r = svcSetMemoryPermission(heap_addr + 0x3FF000, 0x1000, 1);
+    svcQueryMemory(&mi, &pi, heap_addr + 0x3FF000);
+    CHECK(r == 0 && mi.perm == 1 && mi.addr == heap_addr + 0x3FF000, "SetMemoryPermission makes a heap page read-only", r, mi.perm);
+    svcSetMemoryPermission(heap_addr + 0x3FF000, 0x1000, 3);
+    // svcMapMemory into the stack region, write through the alias, read back after unmapping
+    u64 stack_region = 0;
+    svcGetInfo(&stack_region, 14, CUR_PROCESS, 0);
+    const u64 alias = stack_region + 0x1000000;
+    r = svcMapMemory(alias, heap_addr + 0x200000, 0x10000);
+    svcQueryMemory(&mi, &pi, heap_addr + 0x200000);
+    CHECK(r == 0 && (mi.attr & 1), "MapMemory locks the source", r, mi.attr);
+    *(volatile u32*)(alias + 0x40) = 0xC0FFEE;
+    r = svcUnmapMemory(alias, heap_addr + 0x200000, 0x10000);
+    CHECK(r == 0 && *(volatile u32*)(heap_addr + 0x200040) == 0xC0FFEE, "UnmapMemory: source sees the alias's write", r, *(volatile u32*)(heap_addr + 0x200040));
+    heap_used = 0x10000;
+
+    // ---- threads, events, waits ----
+    Handle w1 = 0, r1 = 0, w2 = 0, r2 = 0;
+    CHECK(svcCreateEvent(&w1, &r1) == 0 && svcCreateEvent(&w2, &r2) == 0, "CreateEvent", 0, 0);
+    Work* a = alloc(sizeof(Work));
+    memset(a, 0, sizeof *a);
+    a->kind = 0; a->ev_in = r1; a->ev_out = w2;
+    Handle ta = start_worker(a, 1);
+    svcSleepThread(1000000);
+    CHECK(a->progress == 0, "worker is still blocked before the event is signaled", a->progress, 0);
+    svcSignalEvent(w1);
+    s32 idx = -1;
+    r = svcWaitSynchronization(&idx, &r2, 1, 1000000000);
+    CHECK(r == 0 && idx == 0 && a->result == 0 && a->progress == 1, "event round trip between two threads", r, a->result);
+    r = svcWaitSynchronization(&idx, &ta, 1, 1000000000);
+    CHECK(r == 0, "waiting on a thread handle returns when it exits", r, 0);
+    svcClearEvent(w2);
+    const u64 t0 = svcGetSystemTick();
+    r = svcWaitSynchronization(&idx, &r2, 1, 2000000); // 2 ms
+    const u64 t1 = svcGetSystemTick();
+    CHECK(r == TIMED_OUT && t1 - t0 >= 38400, "timeout: TimedOut after at least 2 ms of ticks", r, t1 - t0);
+    CHECK(svcWaitSynchronization(&idx, &r2, 1, 0) == TIMED_OUT, "timeout 0 polls", 0, 0);
+    CHECK(svcResetSignal(r2) == 0xFA01, "ResetSignal on an unsignaled event is InvalidState", 0, 0);
+    Handle bogus = 0x7FFF;
+    CHECK(svcWaitSynchronization(&idx, &bogus, 1, 0) == INVALID_HANDLE, "waiting on a bad handle", 0, 0);
+    s32 prio = 0;
+    CHECK(svcGetThreadPriority(&prio, CUR_THREAD) == 0 && prio == 44, "GetThreadPriority", prio, 0);
+    Handle dummy;
+    CHECK(svcCreateThread(&dummy, worker, 0, heap + 0x8000, 64, 0) == INVALID_PRIORITY, "CreateThread rejects priority 64", 0, 0);
+    u64 tid = 0;
+    CHECK(svcGetThreadId(&tid, CUR_THREAD) == 0 && tid != 0, "GetThreadId", tid, 0);
+
+    // ---- contended user-space mutex across three cores ----
+    static u32 mutex, counter;
+    Work m1, m2;
+    memset(&m1, 0, sizeof m1); memset(&m2, 0, sizeof m2);
+    m1.kind = m2.kind = 1;
+    m1.mutex = m2.mutex = &mutex; m1.counter = m2.counter = &counter;
+    Handle tm1 = start_worker(&m1, 1), tm2 = start_worker(&m2, 2);
+    for (int i = 0; i < 500; ++i) {
+        mutex_lock(&mutex);
+        u32 c = counter;
+        if ((i & 15) == 0) svcSleepThread(0);
+        counter = c + 1;
+        mutex_unlock(&mutex);
+    }
+    Handle both[2] = {tm1, tm2};
+    svcWaitSynchronization(&idx, &both[0], 1, -1);
+    svcWaitSynchronization(&idx, &both[1], 1, -1);
+    CHECK(counter == 1500 && mutex == 0, "mutex: 3 threads x 500 increments, no lost update", counter, mutex);
+
+    // ---- a contended lock sleeps in the kernel until the owner releases it ----
+    static u32 held;
+    Work b1; memset(&b1, 0, sizeof b1);
+    b1.kind = 5; b1.mutex = &held;
+    mutex_lock(&held);
+    Handle tb = start_worker(&b1, 1);
+    svcSleepThread(5000000); // 5 ms with the lock held
+    CHECK(b1.progress == 0 && (held & WAIT_MASK), "a waiter sets the waiter flag and does not get the lock", b1.progress, held);
+    mutex_unlock(&held);
+    svcWaitSynchronization(&idx, &tb, 1, -1);
+    CHECK(b1.progress == 1 && arbitrate_returns == 1 && held == 0, "ArbitrateLock slept once and handed the lock over", arbitrate_returns, held);
+
+    // ---- condition variable ----
+    static u32 cv, cmutex, value;
+    Work c1; memset(&c1, 0, sizeof c1);
+    c1.kind = 2; c1.mutex = &cmutex; c1.counter = &value; c1.cv = &cv;
+    Handle tc = start_worker(&c1, 1);
+    svcSleepThread(1000000);
+    CHECK(cv == 1, "condition key is set while a thread waits", cv, 0);
+    mutex_lock(&cmutex);
+    value = 42;
+    svcSignalProcessWideKey(&cv, 1);
+    mutex_unlock(&cmutex);
+    svcWaitSynchronization(&idx, &tc, 1, -1);
+    CHECK(c1.progress == 42 && value == 0, "condition variable: consumer woke and saw the value", c1.progress, value);
+    CHECK(cv == 0, "condition key cleared when no waiter is left", cv, 0);
+
+    // ---- CancelSynchronization ----
+    Handle w3, r3;
+    svcCreateEvent(&w3, &r3);
+    Work k1; memset(&k1, 0, sizeof k1);
+    k1.kind = 3; k1.ev_in = r3; k1.result = 1;
+    Handle tk = start_worker(&k1, 2);
+    svcSleepThread(1000000);
+    svcCancelSynchronization(tk);
+    svcWaitSynchronization(&idx, &tk, 1, -1);
+    CHECK(k1.result == CANCELLED, "CancelSynchronization interrupts a wait", k1.result, 0);
+
+    // ---- address arbitration ----
+    static u32 word;
+    Work d1; memset(&d1, 0, sizeof d1);
+    d1.kind = 4; d1.addr = &word; d1.result = 1;
+    Handle td = start_worker(&d1, 1);
+    svcSleepThread(1000000);
+    word = 7;
+    svcSignalToAddress(&word, 0, 0, 1);
+    svcWaitSynchronization(&idx, &td, 1, -1);
+    CHECK(d1.result == 0 && d1.progress == 7, "WaitForAddress woken by SignalToAddress", d1.result, d1.progress);
+
+    // ---- handles ----
+    CHECK(svcCloseHandle(w3) == 0 && svcCloseHandle(w3) == INVALID_HANDLE, "CloseHandle, then the handle is invalid", 0, 0);
+    CHECK(svcSignalEvent(w3) == INVALID_HANDLE, "a closed event handle cannot be signaled", 0, 0);
+
+    // ---- IPC: sm: and csrng ----
+    Handle sm = 0;
+    r = svcConnectToNamedPort(&sm, "sm:");
+    CHECK(r == 0 && sm, "ConnectToNamedPort(\"sm:\")", r, sm);
+    Handle nope = 0;
+    CHECK(svcConnectToNamedPort(&nope, "nexus-nope") == NOT_FOUND, "ConnectToNamedPort of an unknown name is NotFound", 0, 0);
+    u64 reserved = 0;
+    u32 dummy_out;
+    r = ipc(sm, 4, 0, &reserved, 8, 1, 0, 0, &dummy_out, 0, 0);
+    CHECK(r == 0, "sm: RegisterClient", r, 0);
+    u16 pbs = 0;
+    r = ipc(sm, 5, 3, 0, 0, 0, 0, 0, &pbs, 2, 0);
+    CHECK(r == 0 && pbs != 0, "CMIF control QueryPointerBufferSize", r, pbs);
+    u64 name = 0;
+    memcpy(&name, "csrng", 5);
+    Handle rng = 0;
+    r = ipc(sm, 4, 1, &name, 8, 0, 0, 0, &dummy_out, 0, &rng);
+    CHECK(r == 0 && rng, "sm: GetServiceHandle(\"csrng\") moves a session handle", r, rng);
+    u8* buf = alloc(64);
+    memset(buf, 0, 64);
+    r = ipc(rng, 4, 0, 0, 0, 0, buf, 64, &dummy_out, 0, 0);
+    u32 nonzero = 0;
+    for (int i = 0; i < 64; ++i) nonzero += buf[i] != 0;
+    CHECK(r == 0 && nonzero > 32, "csrng GenerateRandomBytes fills a B buffer", r, nonzero);
+    CHECK(svcCloseHandle(rng) == 0 && svcCloseHandle(sm) == 0, "close service sessions", 0, 0);
+
+    const u64 t2 = svcGetSystemTick();
+    CHECK(t2 > t1, "GetSystemTick is monotonic", t1, t2);
+    put("NEXUS-GUEST-TEST passed="); put_dec(passed); put(" failed="); put_dec(failed); flush();
+    return 0;
+}

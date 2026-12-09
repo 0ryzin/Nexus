@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+# Packs a guest test ELF (linked by guest/link.ld: text R-X, rodata R--, data+bss RW-, page aligned,
+# base 0) into an NRO (layout: https://switchbrew.org/wiki/NRO). Original NEXUS tool.
+#   mknro.py <in.elf> <out.nro>
+import hashlib, struct, sys
+
+PAGE = 0x1000
+def align(v): return (v + PAGE - 1) & ~(PAGE - 1)
+
+elf = open(sys.argv[1], "rb").read()
+assert elf[:4] == b"\x7fELF" and elf[4] == 2 and elf[5] == 1, "64-bit little-endian ELF expected"
+phoff, = struct.unpack_from("<Q", elf, 0x20)
+phentsize, phnum = struct.unpack_from("<HH", elf, 0x36)
+loads = []
+for i in range(phnum):
+    p_type, p_flags, p_offset, p_vaddr, _, p_filesz, p_memsz, _ = struct.unpack_from("<IIQQQQQQ", elf, phoff + i * phentsize)
+    if p_type == 1:
+        loads.append((p_vaddr, p_offset, p_filesz, p_memsz, p_flags))
+loads.sort()
+assert [l[4] for l in loads] == [5, 4, 6], "expected text (R-X), rodata (R--), data (RW-) segments, got %r" % loads
+image = bytearray()
+segs = []
+for vaddr, off, filesz, memsz, flags in loads:
+    assert vaddr == len(image), "segment at 0x%x, expected 0x%x" % (vaddr, len(image))
+    data = elf[off:off + filesz]
+    if flags == 6:
+        size = align(filesz)
+        bss = align(vaddr + memsz) - (vaddr + size)
+        image += data + bytes(size - filesz)
+        segs.append((vaddr, size))
+    else:
+        size = align(memsz)
+        image += data + bytes(size - filesz)
+        segs.append((vaddr, size))
+module_id = hashlib.sha256(bytes(image)).digest()[:32]
+hdr = struct.pack("<4sIII", b"NRO0", 0, len(image), 0)
+for v, s in segs:
+    hdr += struct.pack("<II", v, s)
+hdr += struct.pack("<II", bss, 0) + module_id + bytes(0x80 - 0x60)
+assert len(hdr) == 0x70
+assert image[0x10:0x80] == bytes(0x70), "crt0 must reserve 0x10..0x80 for the NRO header"
+image[0x10:0x80] = hdr
+open(sys.argv[2], "wb").write(image)
+print("%s: text 0x%x ro 0x%x data 0x%x bss 0x%x" % (sys.argv[2], segs[0][1], segs[1][1], segs[2][1], bss))

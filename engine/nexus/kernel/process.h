@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// NEXUS kernel (Stage 2): guest processes (interface). Original NEXUS code.
+// NEXUS kernel (Stage 2): guest processes. Original NEXUS code.
 //
 // A process owns one guest address space (mem::AddressSpace, the same object the CPU reads and
-// writes through GuestMemory), one handle table, its threads, and the limits its NPDM grants it.
-// Nothing about a process is invented: layout and capabilities come from the loader reading the
-// game's own NPDM/NSO metadata, which is not implemented yet.
-//
-// Status: interface and data layout only.
+// writes through GuestMemory), one handle table, its threads, and the limits its metadata grants
+// it. Layout and capabilities come from the loader (NPDM for titles; documented defaults for NRO).
 #pragma once
 #include <bitset>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "kernel/handle_table.h"
@@ -18,39 +16,35 @@
 
 namespace nexus::kernel {
 
-enum class ProcessState : u8 { Created, Running, Exiting, Exited };
+enum class ProcessState : u8 { Created, Running, Exited };
 
-// What the process's NPDM kernel capabilities allow (filled by the loader).
 struct Capabilities {
-    u64 core_mask = 0;
+    u64 core_mask = 0xF;
     i32 highest_priority = 0;  // numerically lowest allowed
     i32 lowest_priority = 63;
     std::bitset<128> allowed_svcs; // an SVC outside this set is refused before dispatch
     u32 handle_table_size = HandleTable::kMaxCapacity;
+    i32 default_core = 0;          // svcCreateThread core -2
 };
 
-// Address-space regions. Their sizes and bases depend on the address-space width (32, 36 or 39 bit)
-// and ASLR flags in the NPDM; the loader computes them. Stored per process so svcGetInfo and
-// svcQueryMemory answer from the same numbers the mapping code uses.
 struct Region {
     u64 base = 0, size = 0;
+    bool Contains(u64 addr, u64 len) const { return addr >= base && len <= size && addr - base <= size - len; }
 };
 struct Layout {
     unsigned address_bits = 39;
-    Region code, alias, heap, stack, tls_io;
+    Region code, alias, heap, stack, tls;
 };
-
-// Horizon memory states for svcQueryMemory are kept in AddressSpace's per-page tag, so one map
-// carries both the host backing and the guest-visible state. The numeric values follow the
-// MemoryState documentation on switchbrew and are added together with the memory SVCs.
 
 class Process final : public SyncObject {
 public:
     static constexpr ObjectType kType = ObjectType::Process;
+    explicit Process(u32 handle_capacity = HandleTable::kMaxCapacity) : handles(handle_capacity) {}
     ObjectType type() const override { return kType; }
     // Waiters are woken when the process changes state (documented for svcWaitSynchronization).
     bool IsSignaled() const override { return state_changed; }
 
+    std::string name;
     u64 process_id = 0;
     u64 program_id = 0;
     ProcessState state = ProcessState::Created;
@@ -60,6 +54,12 @@ public:
     std::shared_ptr<mem::AddressSpace> memory;
     HandleTable handles;
     std::vector<std::shared_ptr<Thread>> threads;
+
+    u64 heap_size = 0;
+    u64 used_memory = 0;    // bytes mapped for the process by the kernel (aliases not counted)
+    u64 total_memory = 0;   // svcGetInfo TotalMemorySize
+    u64 tls_next = 0;       // next free TLS slot address in the tls region
+    std::vector<u64> tls_free;
 };
 
 } // namespace nexus::kernel

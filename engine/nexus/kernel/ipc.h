@@ -1,32 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// NEXUS kernel (Stage 2): ports, sessions and the service boundary (interface). Original NEXUS code.
+// NEXUS kernel (Stage 2): sessions and the host-service boundary. Original NEXUS code.
 //
-// Model (as on Horizon): a server owns a ServerPort; a client connects (svcConnectToNamedPort /
-// svcConnectToPort) and gets a ClientSession whose other end is a ServerSession. The client calls
-// svcSendSyncRequest with a message in its TLS buffer and blocks; the kernel parses the message
-// (hipc.h), translates handles (copy: new handle to the same object in the server's table; move:
-// transferred) and buffers (X into the server's receive list, A/B/W mapped into the server's address
-// space with the documented permissions: A read-only, B read-write), and delivers it when the server
-// is in svcReplyAndReceive. The reply travels back the same way and wakes the client.
+// A client gets a ClientSession from svcConnectToNamedPort or from a service reply. svcSendSyncRequest
+// reads the HIPC message from the client's TLS buffer (hipc.h), and the CMIF layer (the raw-data
+// protocol inside HIPC: "SFCI" request / "SFCO" response, command id, arguments) dispatches it to a
+// ServiceObject. A ServiceObject is NEXUS's own implementation of a Horizon service interface,
+// written from public documentation. Guest-code servers (real system modules, svcReplyAndReceive)
+// will sit behind the same ClientSession later.
 //
-// A server is either
-//   * guest code (a real system module running on the NEXUS CPU), which receives through
-//     svcReplyAndReceive like on hardware, or
-//   * host code implementing ServiceHandler: a NEXUS implementation of a Horizon service, written
-//     from public documentation and behaving like the real one for every command it accepts.
-// Both sit behind the same ServerSession, so the client cannot tell them apart and a host service
-// can later be replaced by the real module without changing the kernel.
-//
-// No placeholder services: a port is registered only when a real implementation exists. Connecting
-// to a name nobody registered fails with an error result (which one the real kernel returns is to be
-// confirmed from the documentation when ConnectToNamedPort is implemented), and a host service that
-// receives a command it does not implement reports it as a NEXUS gap (the process is stopped with the
-// service and command named), instead of answering with an invented success.
-//
-// Status: interface only. Message translation, ports and sessions are not implemented yet.
+// No placeholder services: a service is registered only when it is implemented. A command a
+// service does not implement returns HandlerStatus::NotImplemented and the client process is stopped
+// with the service and command named; nothing invents a result.
 #pragma once
+#include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "kernel/hipc.h"
 #include "kernel/object.h"
@@ -36,35 +26,67 @@ namespace nexus::kernel {
 
 class Process;
 class Thread;
-
-// A request as the server sees it, after the kernel translated it into the server's terms.
-struct IpcRequest {
-    hipc::Message message;              // handles already translated into the server's table
-    std::shared_ptr<Process> client;    // for buffer access and the client process id
-    std::shared_ptr<Thread> client_thread;
-};
+class Kernel;
+class ServiceObject;
 
 enum class HandlerStatus : u8 {
-    Replied,         // `reply` holds the response; the kernel delivers it and wakes the client
-    Deferred,        // reply later (the service keeps the request and answers via ServerSession)
+    Replied,         // reply filled in
     NotImplemented,  // NEXUS gap: stop the client process, name the service and command
 };
 
-class ServiceHandler {
-public:
-    virtual ~ServiceHandler() = default;
-    virtual const char* ServiceName() const = 0;
-    virtual HandlerStatus Handle(IpcRequest& request, hipc::Message& reply) = 0;
+// One CMIF request as a host service sees it.
+struct CmifContext {
+    CmifContext(Kernel& k, Process& p, Thread& t, const hipc::Message& m) : kernel(k), client(p), client_thread(t), request(m) {}
+    Kernel& kernel;
+    Process& client;
+    Thread& client_thread;
+    const hipc::Message& request;   // descriptors as the client sent them (client addresses)
+    u32 command = 0;
+    std::vector<u8> in;             // raw arguments after the 16-byte CMIF header
+    u64 client_pid = 0;             // valid when request.send_pid
+
+    // ---- reply ----
+    Result result = result::Success;
+    std::vector<u8> out;            // raw output after the CMIF header
+    std::vector<std::shared_ptr<ServiceObject>> out_objects; // new sessions, moved to the client
+    std::vector<ObjectPtr> out_copy; // kernel objects whose handles are copied to the client
+    std::string gap;                // set with NotImplemented: what is missing
+
+    template <typename T> bool In(size_t off, T& v) const {
+        if (off + sizeof(T) > in.size()) return false;
+        std::memcpy(&v, in.data() + off, sizeof(T));
+        return true;
+    }
+    template <typename T> void Out(const T& v) {
+        const size_t o = out.size();
+        out.resize(o + sizeof(T));
+        std::memcpy(out.data() + o, &v, sizeof(T));
+    }
+    // Writes to the index-th output buffer the client described: B (receive) descriptors first,
+    // then C (receive list) entries. Returns false if there is no such buffer or it is not writable.
+    bool WriteOutBuffer(unsigned index, const void* data, size_t n, size_t* written);
+    HandlerStatus Gap(std::string what) { gap = std::move(what); return HandlerStatus::NotImplemented; }
 };
 
-// Named ports (svcConnectToNamedPort "sm:" and friends) and the service manager's registry are kept
-// by the kernel and the sm implementation; both register only implemented services.
-class PortRegistry {
+class ServiceObject : public std::enable_shared_from_this<ServiceObject> {
 public:
-    virtual ~PortRegistry() = default;
-    virtual Result RegisterNamedPort(const std::string& name, std::shared_ptr<ServiceHandler> handler) = 0;
-    // An error result if nothing is registered under `name` (exact code: see the note above).
-    virtual Result ConnectNamed(const std::string& name, Process& client, u32* out_handle) = 0;
+    virtual ~ServiceObject() = default;
+    virtual const char* Name() const = 0;
+    virtual HandlerStatus Dispatch(CmifContext& ctx) = 0;
 };
+using ServiceFactory = std::function<std::shared_ptr<ServiceObject>()>;
+
+// The client end of a session to a host service.
+class ClientSession final : public KObject {
+public:
+    static constexpr ObjectType kType = ObjectType::ClientSession;
+    ObjectType type() const override { return kType; }
+    std::shared_ptr<ServiceObject> service;
+};
+
+// Pointer-buffer size NEXUS host services report through the CMIF control command
+// QueryPointerBufferSize. Host services read X data straight from client memory, so this only
+// steers clients that choose between X and A buffers by size.
+constexpr u16 kHostPointerBufferSize = 0x8000;
 
 } // namespace nexus::kernel

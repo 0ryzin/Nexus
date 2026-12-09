@@ -25,10 +25,18 @@ target_compile_options(nexus_memory PRIVATE ${NEXUS_WARNINGS})
 find_package(Threads REQUIRED)
 target_link_libraries(nexus_memory PUBLIC Threads::Threads)
 
-add_library(nexus_kernel STATIC kernel/handle_table.cpp kernel/svc.cpp kernel/cpu_bridge.cpp kernel/hipc.cpp)
+add_library(nexus_kernel STATIC kernel/handle_table.cpp kernel/svc.cpp kernel/cpu_bridge.cpp kernel/hipc.cpp
+  kernel/kernel.cpp kernel/svc_impl.cpp kernel/ipc.cpp horizon/sm.cpp horizon/csrng.cpp)
 target_include_directories(nexus_kernel PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_kernel PRIVATE ${NEXUS_WARNINGS})
 target_link_libraries(nexus_kernel PUBLIC nexus_cpu nexus_memory)
+
+add_library(nexus_runtime STATIC loader/nro.cpp runtime/runtime.cpp)
+target_include_directories(nexus_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(nexus_runtime PRIVATE ${NEXUS_WARNINGS})
+target_link_libraries(nexus_runtime PUBLIC nexus_kernel)
+add_executable(nexus_run tools/nexus_run.cpp)
+target_link_libraries(nexus_run PRIVATE nexus_runtime)
 
 add_executable(decode_dump tools/decode_dump.cpp)
 target_link_libraries(decode_dump PRIVATE nexus_cpu)
@@ -77,4 +85,34 @@ if(LLVM_MC AND Python3_FOUND)
   add_test(NAME simd COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_simd_tests.py $<TARGET_FILE:test_simd> 20000 1)
   add_test(NAME simdmem COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_simdmem_tests.py $<TARGET_FILE:test_simdmem> 3000 1)
   add_test(NAME decode_vs_llvm COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/decode_check.py $<TARGET_FILE:decode_dump> 150000 1)
+endif()
+
+# Purpose-built guest programs (engine/nexus/guest): built with clang + ld.lld for aarch64-none-elf,
+# packed into NROs, executed as guest code by nexus_run. Skipped (with a message) if the tools are absent.
+find_program(GUEST_CLANG NAMES clang)
+find_program(GUEST_LLD NAMES ld.lld)
+if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
+  set(GUEST_DIR ${CMAKE_CURRENT_SOURCE_DIR}/guest)
+  set(GUEST_OUT ${CMAKE_CURRENT_BINARY_DIR}/guest)
+  set(GUEST_CFLAGS --target=aarch64-none-elf -march=armv8-a+crc -O2 -ffreestanding -fPIE -fvisibility=hidden
+      -fno-stack-protector -fno-exceptions -fno-asynchronous-unwind-tables -nostdlib -Wall -Wextra -Werror)
+  add_custom_command(
+    OUTPUT ${GUEST_OUT}/kernel_test.nro
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${GUEST_OUT}
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -c ${GUEST_DIR}/crt0.S -o ${GUEST_OUT}/crt0.o
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -c ${GUEST_DIR}/svc.S -o ${GUEST_OUT}/svc.o
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -c ${GUEST_DIR}/kernel_test.c -o ${GUEST_OUT}/kernel_test.o
+    COMMAND ${GUEST_LLD} -pie --no-dynamic-linker -z text -z norelro --hash-style=sysv -T ${GUEST_DIR}/link.ld
+            ${GUEST_OUT}/crt0.o ${GUEST_OUT}/svc.o ${GUEST_OUT}/kernel_test.o -o ${GUEST_OUT}/kernel_test.elf
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py ${GUEST_OUT}/kernel_test.elf ${GUEST_OUT}/kernel_test.nro
+    DEPENDS ${GUEST_DIR}/crt0.S ${GUEST_DIR}/svc.S ${GUEST_DIR}/kernel_test.c ${GUEST_DIR}/nx.h ${GUEST_DIR}/link.ld
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py
+    VERBATIM)
+  add_custom_target(guest_programs ALL DEPENDS ${GUEST_OUT}/kernel_test.nro)
+  add_test(NAME guest_kernel COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
+           $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro 41
+           ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress
+           CancelSynchronization CreateThread SendSyncRequest ConnectToNamedPort MapMemory SetHeapSize)
+else()
+  message(STATUS "guest programs not built (clang, ld.lld or Python missing): guest_kernel test skipped")
 endif()
