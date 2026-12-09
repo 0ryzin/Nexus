@@ -24,6 +24,9 @@ jobs:
           cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build
           ctest --test-dir build --output-on-failure
+      - name: No 128-bit division runtime helpers (absent on the Windows clang-cl toolchain)
+        run: |
+          if find build -name '*.o' -exec nm {} + | grep -E ' U __(u?div|u?mod)ti3'; then exit 1; fi
       - name: Whole suite under ASan and UBSan
         run: |
           cmake -S engine/nexus -B build-san -G Ninja -DCMAKE_BUILD_TYPE=Debug \

@@ -27,6 +27,23 @@ Info Inf(Fmt f) {
     }
 }
 
+// Unsigned 128-bit division by restoring shift-and-subtract. Written out because the compiler's 128-bit
+// division calls a runtime helper (__udivti3/__umodti3) that the Windows engine toolchain (clang-cl
+// with the MSVC runtime) does not provide. d != 0.
+u128 DivMod(u128 n, u128 d, u128& rem) {
+    u128 q = 0, r = 0;
+    for (int i = 127; i >= 0; --i) {
+        const bool top = (r >> 127) != 0;
+        r = (r << 1) | ((n >> i) & 1);
+        if (top || r >= d) {
+            r -= d;
+            q |= u128{1} << i;
+        }
+    }
+    rem = r;
+    return q;
+}
+
 int Msb(u128 v) { // index of the highest set bit; v != 0
     const u64 hi = static_cast<u64>(v >> 64);
     return hi ? 127 - __builtin_clzll(hi) : 63 - __builtin_clzll(static_cast<u64>(v));
@@ -386,7 +403,8 @@ u64 Div(Fmt f, u64 a, u64 b, Ctx& c) {
     if (xz || yi) return Zero(f, sign);
     constexpr int S = 62;
     const u128 num = x.m << S;
-    const u128 q = num / y.m, r = num % y.m;
+    u128 r = 0;
+    const u128 q = DivMod(num, y.m, r);
     return RoundPack(f, sign, q, x.e - y.e - S, r != 0, c.rmode(), c);
 }
 
