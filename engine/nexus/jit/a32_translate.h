@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS recompiler: AArch32 (A32 and T32) guest instructions -> NEXUS IR, the shared IR the AArch64
+// front end also produces, so the passes, the x86-64 back end, the block cache and the TLB are
+// common. Original NEXUS code; the semantics mirror cpu/a32_interp.cpp and cpu/a32_thumb.cpp.
+//
+// Every instruction is first classified by the reference interpreter (A32Interpreter::ClassifyArm /
+// ClassifyThumb); only encodings it accepts are considered for native translation, so UNDEFINED and
+// UNPREDICTABLE handling is exactly the interpreter's. Anything without a native translation (and
+// every conditional load/store, write to the PC other than a plain branch, interworking branch,
+// IT instruction, ...) becomes an Interp of that one instruction, run by the A32 interpreter from
+// inside the block. Blocks are only entered outside IT blocks (CPSR.IT == 0); an instruction that
+// starts an IT block ends the block.
+#pragma once
+#include "common/guest_memory.h"
+#include "jit/a64_translate.h"
+#include "jit/ir.h"
+
+namespace nexus::jit {
+
+// Interp immediates of AArch32 blocks: the instruction size in bits 7..0 and the execution state
+// (1 = Thumb) in bit 8; the Jit's fallback helper uses them to tell whether execution simply
+// continued with the next instruction.
+constexpr u64 kA32InterpThumb = 0x100;
+
+Block TranslateA32(GuestMemory& mem, u32 pc, bool thumb, const TranslateOptions& opt = {});
+
+} // namespace nexus::jit

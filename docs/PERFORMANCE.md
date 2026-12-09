@@ -342,3 +342,30 @@ Report a change only with numbers from this method:
 - **Per-block dispatch** (the prologue/epilogue and the return to `Run`) now limits the ALU and
   branchy loops. Block linking is the next step there.
 - **FP arithmetic** still runs on the interpreter (from pre-decoded instructions).
+
+## AArch32 recompiler (same host and method)
+
+**Setup.** `jit_bench` now also runs A32 and T32 builds of the ALU, memory and branchy workloads
+(`tools/gen_jit_bench.py`, assembled and linked by llvm-mc/ld.lld). Guest instructions per second
+are compared with `cpu::A32Interpreter` (dev container, best of 3, 2,000,000 iterations).
+
+| workload | interpreter (MIPS) | JIT (MIPS) | speed-up | fallbacks |
+|---|---|---|---|---|
+| A32 ALU | 67.0 | 541.2 | 8.1x | 0% |
+| T32 ALU | 39.9 | 183.1 | 4.6x | 9.1% (IT) |
+| A32 memory | 65.2 | 424.3 | 6.5x | 0% |
+| T32 memory | 35.9 | 433.7 | 12.1x | 0% |
+| A32 branchy | 64.4 | 168.7 | 2.6x | 8.6% (BX LR) |
+| T32 branchy | 37.3 | 182.9 | 4.9x | 8.6% (BX LR) |
+
+The A32 ALU and T32 ALU rows were measured after native UBFX/SBFX; the other four rows come from
+the run before that change, which does not affect them.
+
+**Translation cost.** 12k to 34k blocks per second; 87 to 178 host bytes per guest instruction.
+T32 code is larger because each Thumb instruction reads PC-relative values as constants and
+classification is per instruction.
+
+**Remaining costs.**
+- IT blocks and BX/BLX are interpreter fallbacks.
+- The T32 interpreter is slower than the A32 one (the decode is longer), so T32 speed-ups look
+  better than A32 ones for the same JIT code.

@@ -5,13 +5,16 @@
 //    edge values (0, 1, -1, INT_MIN, INT_MAX, 32-bit boundaries...), all compared with the interpreter;
 //  * self-modifying code: a store into a later instruction of the running block, into another
 //    block, through an interpreter-fallback store, and through IC IVAU;
-//  * budget boundaries: Run(n) stops after exactly n instructions, inside blocks and at their ends.
+//  * budget boundaries: Run(n) stops after exactly n instructions, inside blocks and at their ends;
+//  * AArch32: A32/T32 interworking in one Jit (the same bytes run in both states), IT blocks at
+//    every budget boundary, self-modifying A32 code, and AArch64 PCs that would alias AArch32 keys.
 #include <cstdio>
 #include <cstring>
 #include <random>
 #include <string>
 #include <vector>
 
+#include "cpu/a32_interp.h"
 #include "cpu/a64_decode.h"
 #include "jit/jit.h"
 
@@ -181,6 +184,81 @@ void BudgetTests() {
     }
     (void)r;
 }
+// A PC with bit 62 set (a 64-bit return to a wild address) must not be taken for an AArch32 block key.
+void HighPcTest() {
+    Pair p;
+    p.Load({0xD65F03C0}); // ret
+    State s; s.pc = kBase; s.x[30] = (u64{1} << 62) | kBase;
+    p.Set(s);
+    const std::string d = p.Run(5);
+    CHECK(d.empty(), "AArch64 PC 0x%llx: %s", (unsigned long long)s.x[30], d.c_str());
+}
+
+struct Pair32 {
+    FlatMemory mi{kBase, kSize}, mj{kBase, kSize};
+    A32Interpreter ref{mi};
+    jit::Jit j{mj};
+    void Load(const void* code, size_t n, u64 at = kBase) { mi.Write(at, code, n); mj.Write(at, code, n); }
+    void Set(const State& s) { ref.state() = s; j.state() = s; }
+    std::string Run(u64 budget) {
+        const HaltInfo a = ref.Run(budget), b = j.Run(budget);
+        if (a.reason != b.reason) return "halt " + std::to_string(int(a.reason)) + " vs " + std::to_string(int(b.reason));
+        if (a.reason == Halt::MemoryFault && (a.addr != b.addr || a.access != b.access || a.word != b.word)) return "fault";
+        if (ref.instructions() != j.instructions()) return "count " + std::to_string(ref.instructions()) + " vs " + std::to_string(j.instructions());
+        const State &x = ref.state(), &y = j.state();
+        for (int i = 0; i < 15; ++i) if (x.x[i] != y.x[i]) { char t[96]; std::snprintf(t, sizeof t, "r%d %llx vs %llx", i, (unsigned long long)x.x[i], (unsigned long long)y.x[i]); return t; }
+        if (x.pc != y.pc || x.thumb != y.thumb || x.itstate != y.itstate) return "pc/T/IT";
+        if (x.n != y.n || x.z != y.z || x.c != y.c || x.v != y.v) return "nzcv";
+        std::vector<u8> m1(kSize), m2(kSize);
+        mi.Read(kBase, m1.data(), kSize, Access::Read);
+        mj.Read(kBase, m2.data(), kSize, Access::Read);
+        if (m1 != m2) return "memory";
+        return "";
+    }
+};
+
+void A32Tests() {
+    { // the same bytes executed as A32 and then as T32 must use separate translations
+        Pair32 p;
+        const u32 code[] = {0xE2811001, 0xE2811001, 0xE1200070}; // add r1, r1, #1 (x2); bkpt
+        p.Load(code, sizeof code);
+        State s; s.aarch32 = true; s.pc = kBase;
+        p.Set(s);
+        std::string d = p.Run(2);
+        CHECK(d.empty(), "A32 pass: %s", d.c_str());
+        p.ref.state().pc = kBase; p.ref.state().thumb = true;
+        p.j.state().pc = kBase; p.j.state().thumb = true;
+        d = p.Run(3);
+        CHECK(d.empty(), "same bytes as T32: %s", d.c_str());
+    }
+    { // A32 -> T32 -> A32 through BX/BLX, then a T32 IT block; every budget
+        // A32 at kBase: blx r0 ; add r2, r2, #5 ; bkpt
+        // T32 at kBase+0x100: adds r1, #1 ; cmp r1, #2 ; ite eq ; moveq r3, #7 ; movne r3, #9 ; adds r3, #1 ; bx lr
+        const u32 a32[] = {0xE12FFF30, 0xE2822005, 0xE1200070};
+        const u16 t32[] = {0x3101, 0x2902, 0xBF0C, 0x2307, 0x2309, 0x3301, 0x4770};
+        for (u64 budget = 1; budget <= 14; ++budget) {
+            for (u32 r1 : {0u, 1u}) {
+                Pair32 p;
+                p.Load(a32, sizeof a32);
+                p.Load(t32, sizeof t32, kBase + 0x100);
+                State s; s.aarch32 = true; s.pc = kBase; s.x[0] = kBase + 0x101; s.x[1] = r1;
+                p.Set(s);
+                const std::string d = p.Run(budget);
+                CHECK(d.empty(), "interworking/IT, r1=%u, budget %llu: %s", r1, (unsigned long long)budget, d.c_str());
+            }
+        }
+    }
+    { // A32 self-modifying code: the block patches its own next instruction
+        // str r1, [r2] ; add r0, r0, #1 (patched to add r0, r0, #10) ; bkpt
+        const u32 code[] = {0xE5821000, 0xE2800001, 0xE1200070};
+        Pair32 p;
+        p.Load(code, sizeof code);
+        State s; s.aarch32 = true; s.pc = kBase; s.x[1] = 0xE280000A; s.x[2] = kBase + 4;
+        p.Set(s);
+        const std::string d = p.Run(10);
+        CHECK(d.empty() && p.j.state().x[0] == 10, "A32 SMC: %s (r0 = %llu)", d.c_str(), (unsigned long long)p.j.state().x[0]);
+    }
+}
 } // namespace
 
 int main() {
@@ -189,6 +267,8 @@ int main() {
     SmcTests();
     SmcAfterTlbTest();
     BudgetTests();
+    HighPcTest();
+    A32Tests();
     std::printf("jit directed tests: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

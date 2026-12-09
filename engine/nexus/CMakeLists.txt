@@ -39,14 +39,16 @@ add_executable(nexus_run tools/nexus_run.cpp)
 target_link_libraries(nexus_run PRIVATE nexus_runtime)
 
 # NEXUS dynamic recompiler (x86-64 host)
-add_library(nexus_jit STATIC jit/x64_emit.cpp jit/exec_mem.cpp jit/ir.cpp jit/ir_opt.cpp jit/a64_translate.cpp jit/x64_backend.cpp jit/jit.cpp)
+add_library(nexus_jit STATIC jit/x64_emit.cpp jit/exec_mem.cpp jit/ir.cpp jit/ir_opt.cpp jit/a64_translate.cpp jit/a32_translate.cpp jit/x64_backend.cpp jit/jit.cpp)
 target_include_directories(nexus_jit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(nexus_jit PUBLIC nexus_cpu)
 add_executable(test_jit tests/test_jit.cpp)
 target_link_libraries(test_jit PRIVATE nexus_jit)
 add_test(NAME jit COMMAND test_jit)
 add_test(NAME jit_vs_interpreter COMMAND jit_check 4000 1)
-set_tests_properties(jit jit_vs_interpreter PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME jit_a32_vs_interpreter COMMAND jit_check --a32 4000 1)
+add_test(NAME jit_t32_vs_interpreter COMMAND jit_check --t32 4000 1)
+set_tests_properties(jit jit_vs_interpreter jit_a32_vs_interpreter jit_t32_vs_interpreter PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(jit_bench tools/jit_bench.cpp)
 target_include_directories(jit_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
 target_link_libraries(jit_bench PRIVATE nexus_jit)
@@ -183,6 +185,15 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
              ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress
              CancelSynchronization CreateThread SendSyncRequest ConnectToNamedPort MapMemory SetHeapSize
              WaitSynchronization GetInfo GetThreadId GetSystemTick)
+    # the same 32-bit program on the recompiler's AArch32 front end: same results, and identical to
+    # the interpreter run (guest output, kernel statistics, instruction count)
+    add_test(NAME guest_kernel_${isa}_jit COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
+             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test_${isa}.nro 41 --aarch32 --jit
+             ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress
+             CancelSynchronization CreateThread SendSyncRequest ConnectToNamedPort MapMemory SetHeapSize
+             WaitSynchronization GetInfo GetThreadId GetSystemTick)
+    add_test(NAME guest_${isa}_jit_same_as_interpreter COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/compare_runs.py
+             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test_${isa}.nro --aarch32 --jit)
   endforeach()
   add_test(NAME guest_kernel COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
            $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro 41

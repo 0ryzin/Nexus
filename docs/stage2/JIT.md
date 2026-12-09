@@ -76,6 +76,73 @@ back end never executes an x86 division that would trap.
 Everything else runs through `Interp`: FP/SIMD, exclusives, system registers, CRC32, CLZ/CLS/RBIT
 and REV forms. Not translating them is a performance gap, not a correctness gap.
 
+## AArch32 front end (`jit/a32_translate.cpp`)
+
+A32 and T32 code is translated into the same IR, so the passes, back end, TLB and block cache are
+shared. One `Jit` per process serves both execution states: it owns the A64 interpreter and an
+`A32Interpreter` that work on one shared `State`, and picks the front end from `State::aarch32`
+and `State::thumb` at every block boundary.
+
+**Validity.** Every instruction is first classified by the reference interpreter (`ClassifyArm` /
+`ClassifyThumb`). Only encodings it accepts are translated natively, so UNDEFINED and
+UNPREDICTABLE handling is exactly the interpreter's.
+
+**Native forms.**
+- **A32:**
+  - data processing (immediate, and register with an immediate shift, including RRX);
+  - MOVW/MOVT, MUL/MLA, UBFX/SBFX;
+  - LDR/STR/LDRB/STRB (immediate and register offsets);
+  - LDRH/STRH/LDRSB/LDRSH;
+  - B/BL.
+
+  Conditional instructions use `Select` on every state write. Conditional loads/stores fall back.
+- **T32 16-bit:**
+  - shifts by immediate, ADD/SUB (register and immediate), MOV/CMP/ADD/SUB with an 8-bit
+    immediate;
+  - the ALU group, except register-controlled shifts;
+  - high-register ADD/CMP/MOV;
+  - all single loads/stores, including literal and SP-relative;
+  - ADR, ADD/SUB SP, SXT/UXT;
+  - B, B<c>, CBZ/CBNZ.
+- **T32 32-bit:**
+  - data processing with a modified immediate (ThumbExpandImm_C) or a shifted register,
+    including ORN;
+  - ADDW/SUBW/ADR, MOVW/MOVT, UBFX/SBFX;
+  - single loads/stores in every addressing form except unprivileged;
+  - MUL/MLA;
+  - BL, B.W, B<c>.W.
+
+**Fallbacks.** Everything else runs on the A32 interpreter from inside the block. Examples:
+LDM/STM/PUSH/POP, BX/BLX (they change the T bit), VFP/NEON, and writes to the PC other than plain
+branches. After a fallback the block continues only when the PC is the next instruction, the
+state is unchanged and CPSR.IT is 0; otherwise it leaves.
+
+**IT blocks.** Blocks are entered only outside IT blocks. An IT instruction is a fallback and ends
+the block; the instructions inside the IT block are interpreted.
+
+**Block keys.** AArch32 keys are the PC plus bit 62 (AArch32) and bit 61 (Thumb), so the same
+bytes executed as A32 and as T32 have separate translations. An AArch64 PC with any of bits 63..61
+set is never looked up; the interpreter reports the fetch fault.
+
+**Verification.**
+- `jit_check --a32` / `--t32` (ctests `jit_a32_vs_interpreter`, `jit_t32_vs_interpreter`) run
+  random classifier-validated programs: branches, IT blocks, interworking returns and every
+  instruction class. They compare halts, State (including T/IT/Q/GE), instruction counts and
+  memory in all 3 modes.
+- `test_jit` has A32/T32 interworking with the same bytes in both states, IT blocks at every
+  budget, and A32 self-modifying code.
+- The guest suite runs on the JIT (`guest_kernel_{arm,thumb}_jit`) and is identical to the
+  interpreter run (`guest_{arm,thumb}_jit_same_as_interpreter`).
+- Mutation checks: 16 of 16 planted front-end bugs were caught. Two of them (ThumbExpandImm) were
+  first missed because the random T32 generator never produced `11110` first halfwords; the
+  generator was fixed.
+
+**Not yet native.**
+- BX/BLX need a T-bit write op.
+- IT blocks would need static IT tracking within blocks plus an IT-state write op.
+- LDM/STM/PUSH/POP, register-controlled shifts, multiplies that set flags, the other media
+  instructions, and VFP/NEON are all fallbacks.
+
 ## x86-64 back end (`jit/x64_backend.cpp`, `jit/x64_emit.cpp`)
 
 **Encoder.** NEXUS's own. Every encoding (42,706 forms) is compared byte-for-byte with LLVM's
@@ -117,7 +184,7 @@ an ARM64 back end would implement the same `CompileX64`-style entry point.
 - On Windows, `FlushInstructionCache` runs after each change.
 - `Reset()` happens only between blocks, when the arena fills or after `InvalidateAll`.
 
-**Block cache.** Keyed by guest PC. Blocks never cross a 4 KiB guest page, and an index by page
+**Block cache.** Keyed by guest PC (with the AArch32/Thumb bits for 32-bit code). Blocks never cross a 4 KiB guest page, and an index by page
 supports invalidation.
 
 **Invalidation.**

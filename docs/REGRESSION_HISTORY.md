@@ -5,6 +5,19 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+- **Recompiler: an AArch64 PC with bit 62 set was taken for an AArch32 block** (found before
+  commit by `jit_vs_interpreter`, which crashed). Adding AArch32 blocks made the cache key "PC |
+  bit 62 (| bit 61 for Thumb)". A random 64-bit `RET` target with bit 62 set then looked up, and
+  translated, an AArch32 block. Its fallback immediate was read as a decoded-instruction
+  pointer, and the program crashed.
+  - **Fix:** AArch64 PCs with any of bits 63..61 set are never looked up; such PCs are never
+    mapped, and the interpreter reports the fault.
+  - **Regression test:** `test_jit` HighPcTest.
+  - **Recognise it:** a crash in the Jit after a branch to a wild address.
+- **Benchmark only: the A32/T32 branchy workload looped forever.** llvm-mc leaves `BL` to a local
+  label as a relocation (BL to itself) in an unlinked object. `gen_jit_bench.py` now links with
+  ld.lld before extracting the code; the AArch64 words are unchanged.
+
 - **Recompiler (found before commit by `jit_check`), three bugs:**
   - **Dead-store pass:** it removed a `SetX` that a later `GetX` of the same register still read
     from the State.

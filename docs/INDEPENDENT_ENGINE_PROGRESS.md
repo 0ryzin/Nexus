@@ -12,7 +12,7 @@ that runs games. It is not modified by this programme until a replacement assess
 ## Current position
 
 - **Branch** `android-dev`. Programme started at `672787f` (2026-12-09).
-- **Current step:** 3, dynamic recompiler: milestone 1 done (AArch64 integer/branch/load-store JIT, x86-64, W^X cache, SMC, kernel integration, differential + mutation tested, benchmarked). Next: register allocation and memory fast path, native FP/SIMD, then the AArch32 front end.
+- **Current step:** 3, dynamic recompiler, at its first stopping point: AArch64 and AArch32 front ends, register allocation, TLB memory path, kernel integration for both states; differential and mutation tested and benchmarked. Native FP/SIMD, block linking and the persistent cache are deferred (see Decisions). Next: step 4, Horizon services/IPC.
 - **Next files and tasks:** see "Step 2".
 
 ## Order of work
@@ -173,9 +173,22 @@ Plan (pipeline: guest -> decoder -> NEXUS IR -> passes -> x86-64 -> code cache):
 - [ ] Native FP/SIMD (scalar FP first, then common NEON), FP16 conversions via helpers.
 - [ ] Persistent translation cache (versioned, checksummed), multi-core execution (one Jit per core
   with shared invalidation) once the kernel runs cores on host threads.
-- [ ] AArch32 front end on the same IR (ARM, Thumb, IT, interworking).
+- [x] AArch32 front end on the same IR (A32 and T32 integer, branches, loads/stores; IT blocks and
+  BX/BLX via the A32 interpreter): one Jit per process for both states, random differential tests
+  (`jit_a32/t32_vs_interpreter`), 32-bit guest suite identical on the JIT; 2.6x to 12.1x over the
+  A32 interpreter (docs/PERFORMANCE.md). Mutation-checked 16/16.
 
 ## Decisions taken (and why)
+
+- Recompiler stopping point (09 Dec 2026), following the instruction to balance CPU work against
+  the unimplemented systems:
+  - **Native FP/SIMD arithmetic is deferred.** Pre-decoded interpreter fallbacks keep it exact,
+    and FP-mixed code already runs 1.8x faster.
+  - **The persistent translation cache is deferred.** Compiling costs about 0.03 to 0.1 ms per
+    block, and a versioned on-disk format is premature while the IR is still changing.
+  - **Block linking and native IT/BX are deferred.** Each is a measured but bounded cost.
+
+  All of these come back once real titles can be profiled.
 
 - Recompiler: one Jit per process under the single-host-thread kernel (one code cache sees every
   write); exact instruction counting (blocks are skipped when the slice budget is smaller than

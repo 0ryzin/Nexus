@@ -2,6 +2,7 @@
 // NEXUS dynamic recompiler (see jit.h).
 #include "jit/jit.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -35,6 +36,8 @@ Jit::Jit(GuestMemory& mem, const JitOptions& opt) : mem_(mem), opt_(opt), interp
         InvalidateRange(addr & ~u64{63}, 64); // IC IVAU works on one cache line (64 bytes on the A57)
         if (on_icache_invalidate) on_icache_invalidate(addr);
     };
+    a32_.read_counter = interp_.read_counter;
+    a32_.on_icache_invalidate = interp_.on_icache_invalidate; // ICIMVAU
 }
 
 Jit::~Jit() = default;
@@ -68,12 +71,34 @@ void Jit::FillTlb(u64 addr, bool write) {
     e.host = host;
 }
 
+cpu::HaltInfo Jit::MakeFault(u64 pc, MemFault f, u64 addr, Access a) {
+    if (!state().aarch32) return FaultInfo(mem_, pc, f, addr, a);
+    // as A32Exec::Fault: the instruction word (T32 32-bit: hw1 << 16 | hw2), "load" or "store"
+    u32 word = 0;
+    if (state().thumb) {
+        u16 h1 = 0, h2 = 0;
+        mem_.ReadValue(pc, h1, Access::Execute);
+        word = h1;
+        if ((h1 >> 11) >= 0x1D) { mem_.ReadValue(pc + 2, h2, Access::Execute); word = (u32{h1} << 16) | h2; }
+    } else {
+        mem_.ReadValue(pc, word, Access::Execute);
+    }
+    cpu::HaltInfo h;
+    h.reason = cpu::Halt::MemoryFault;
+    h.word = word;
+    h.addr = addr;
+    h.fault = f;
+    h.access = a;
+    h.what = a == Access::Write ? "store" : "load";
+    return h;
+}
+
 u64 Jit::HLoad(JitContext* c, u64 addr, u64 log2) {
     Jit& j = *static_cast<Jit*>(c->owner);
     u64 v = 0;
     if (const auto f = j.watch_.Read(addr, &v, size_t{1} << log2, Access::Read); f != MemFault::None) {
         c->stop = 1;
-        c->halt = FaultInfo(j.mem_, c->cur_pc, f, addr, Access::Read);
+        c->halt = j.MakeFault(c->cur_pc, f, addr, Access::Read);
         j.state().pc = c->cur_pc;
         return 0;
     }
@@ -85,7 +110,7 @@ void Jit::HStore(JitContext* c, u64 addr, u64 value, u64 log2) {
     Jit& j = *static_cast<Jit*>(c->owner);
     if (const auto f = j.watch_.Write(addr, &value, size_t{1} << log2); f != MemFault::None) {
         c->stop = 1;
-        c->halt = FaultInfo(j.mem_, c->cur_pc, f, addr, Access::Write);
+        c->halt = j.MakeFault(c->cur_pc, f, addr, Access::Write);
         j.state().pc = c->cur_pc;
         return;
     }
@@ -97,6 +122,20 @@ u64 Jit::HInterp(JitContext* c) {
     cpu::State& s = j.state();
     s.pc = c->cur_pc;
     ++j.stats_.interp_fallback_insts;
+    if (s.aarch32) {
+        // Interp immediate: instruction size | kA32InterpThumb (see a32_translate.h)
+        const u64 arg = reinterpret_cast<u64>(c->cur_inst);
+        const bool thumb = (arg & kA32InterpThumb) != 0;
+        const cpu::HaltInfo h = j.a32_.Step();
+        if (h.reason == cpu::Halt::None) {
+            // continue only if execution simply moved on, in the same state and outside an IT block
+            if (s.pc == ((c->cur_pc + (arg & 0xFF)) & 0xFFFFFFFFu) && s.thumb == thumb && s.itstate == 0) return 0;
+            c->halt = h;
+            return 2;
+        }
+        c->halt = h;
+        return h.reason == cpu::Halt::Svc ? 2 : 1;
+    }
     const cpu::HaltInfo h = c->cur_inst ? j.interp_.ExecuteDecoded(*c->cur_inst) : j.interp_.Step();
     if (h.reason == cpu::Halt::None) {
         if (s.pc == c->cur_pc + 4) return 0; // continue with the next instruction of the block
@@ -115,14 +154,16 @@ bool Jit::HostSupported() {
 #endif
 }
 
-const Jit::Compiled* Jit::Lookup(u64 pc) {
+const Jit::Compiled* Jit::Lookup(u64 key) {
     if (!HostSupported()) return nullptr;
-    FastEntry& fe = fast_[(pc >> 2) & (kFast - 1)];
-    if (fe.c && fe.pc == pc) { ++stats_.cache_hits; return fe.c; } // (an empty entry may carry any pc)
-    if (auto it = cache_.find(pc); it != cache_.end()) { ++stats_.cache_hits; fe = {pc, &it->second}; return &it->second; }
+    FastEntry& fe = fast_[FastIndex(key)];
+    if (fe.c && fe.pc == key) { ++stats_.cache_hits; return fe.c; } // (an empty entry may carry any key)
+    if (auto it = cache_.find(key); it != cache_.end()) { ++stats_.cache_hits; fe = {key, &it->second}; return &it->second; }
     ++stats_.cache_misses;
     const auto t0 = std::chrono::steady_clock::now();
-    Block b = TranslateA64(mem_, pc, opt_.translate);
+    const bool a32 = (key >> 62) & 1;
+    const u64 pc = a32 ? key & 0xFFFFFFFFu : key;
+    Block b = a32 ? TranslateA32(mem_, static_cast<u32>(pc), (key >> 61) & 1, opt_.translate) : TranslateA64(mem_, pc, opt_.translate);
     if (opt_.optimize) {
         FoldConstants(b);
         RemoveRedundantState(b);
@@ -136,7 +177,7 @@ const Jit::Compiled* Jit::Lookup(u64 pc) {
     // decoded fallback instructions move to storage that lives as long as the code (until the arena
     // resets): a block invalidated while it runs may still call the interpreter for them
     for (Inst& x : b.code)
-        if (x.op == Opc::Interp && x.imm) {
+        if (!a32 && x.op == Opc::Interp && x.imm) {
             decoded_pool_.push_back(b.decoded[x.imm - 1]);
             x.imm = reinterpret_cast<u64>(&decoded_pool_.back());
         }
@@ -154,11 +195,15 @@ const Jit::Compiled* Jit::Lookup(u64 pc) {
     stats_.host_bytes += e.code().size();
     stats_.compile_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     Compiled c{reinterpret_cast<BlockFn>(const_cast<void*>(code)), b.guest_insts};
-    by_page_[pc >> 12].push_back(pc);
-    fast_[(pc >> 2) & (kFast - 1)] = {pc, nullptr}; // filled below
-    FlushTlbPage(pc & ~u64{0xFFF}); // the page now holds code: drop its write fast path
-    const Compiled* stored = &cache_.emplace(pc, c).first->second;
-    fast_[(pc >> 2) & (kFast - 1)] = {pc, stored};
+    // A block never crosses a page, except an AArch32 block's first instruction when it straddles
+    // one (run by the interpreter): register every page the block's bytes touch.
+    const u64 last = a32 ? std::min<u64>(pc + 3, 0xFFFFFFFFu) : pc;
+    for (u64 p = pc >> 12; p <= last >> 12; ++p) {
+        by_page_[p].push_back(key);
+        FlushTlbPage(p << 12); // the page now holds code: drop its write fast path
+    }
+    const Compiled* stored = &cache_.emplace(key, c).first->second;
+    fast_[FastIndex(key)] = {key, stored};
     return stored;
 }
 
@@ -169,10 +214,10 @@ void Jit::InvalidateRange(u64 addr, u64 size) {
         FlushTlbPage(p << 12); // unmapped / reprotected / rewritten: the host pointer must be re-checked
         auto it = by_page_.find(p);
         if (it == by_page_.end()) continue;
-        for (u64 pc : it->second) {
-            cache_.erase(pc);
-            FastEntry& fe = fast_[(pc >> 2) & (kFast - 1)];
-            if (fe.pc == pc) fe = FastEntry{};
+        for (u64 key : it->second) {
+            cache_.erase(key);
+            FastEntry& fe = fast_[FastIndex(key)];
+            if (fe.pc == key) fe = FastEntry{};
         }
         stats_.invalidations += it->second.size();
         by_page_.erase(it);
@@ -189,7 +234,7 @@ void Jit::InvalidateAll() {
 }
 
 cpu::HaltInfo Jit::Step() {
-    const cpu::HaltInfo h = interp_.Step();
+    const cpu::HaltInfo h = state().aarch32 ? a32_.Step() : interp_.Step();
     if (h.reason == cpu::Halt::None || h.reason == cpu::Halt::Svc) ++count_;
     ++stats_.interp_steps;
     return h;
@@ -207,7 +252,12 @@ cpu::HaltInfo Jit::Run(u64 max_steps) {
             ++stats_.arena_resets;
             reset_pending_ = false;
         }
-        const Compiled* c = Lookup(state().pc);
+        const cpu::State& st = state();
+        // AArch32 blocks are only entered outside IT blocks (their translation assumes CPSR.IT == 0).
+        // An AArch64 PC with any of bits 63..61 set cannot be a key (and cannot be fetched: those are
+        // never mapped); the interpreter reports it.
+        const bool enter = st.aarch32 ? st.itstate == 0 : (st.pc >> 61) == 0;
+        const Compiled* c = enter ? Lookup(Key(st)) : nullptr;
         if (!c || c->insts > left) { // no translation, or not enough budget left for the whole block
             const cpu::HaltInfo h = Step();
             if (h.reason != cpu::Halt::None) return h;

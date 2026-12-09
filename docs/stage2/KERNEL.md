@@ -350,3 +350,8 @@ view from the "Argument32" table of https://switchbrew.org/wiki/SVC (64-bit valu
 registers, moved arguments), the shared SVC implementation runs, and `Svc32Leave` maps the outputs
 back and restores every other register. SVCs not in the table use Rn for Xn. Blocking SVCs need no
 special case: their late results are R0/R1 in both conventions.
+
+**On the recompiler.** With `KernelOptions::use_jit`, 32-bit threads use the process's `jit::Jit`
+as 64-bit threads do; the Jit follows `State::aarch32`/`thumb` per block. `nexus_run --aarch32 --jit`
+produces exactly the same guest output, kernel statistics and instruction count as the A32
+interpreter (ctests `guest_{arm,thumb}_jit_same_as_interpreter`).

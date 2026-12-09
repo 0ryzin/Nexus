@@ -34,7 +34,7 @@ constexpr u32 kMutexHasWaiters = 0x40000000; // waiter flag in a user-space mute
 struct KernelOptions {
     u64 slice_instructions = 20000;
     u64 random_seed = 0x4E455855535345ull; // svcGetInfo RandomEntropy and csrng draw from this (deterministic runs)
-    bool use_jit = false; // AArch64 threads run on the NEXUS recompiler (one per process) instead of the interpreter
+    bool use_jit = false; // threads (AArch64 and AArch32) run on the NEXUS recompiler (one per process) instead of the interpreters
 };
 
 struct RunResult {

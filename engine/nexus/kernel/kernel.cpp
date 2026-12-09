@@ -359,7 +359,7 @@ RunResult Kernel::Run(u64 max_instructions) {
             GuestExit e;
             u64 n;
             running_core_ = core;
-            if (t->context.aarch32) {
+            if (t->context.aarch32 && !opt_.use_jit) {
                 cpu::A32Interpreter& cpu = Interpreter32For(*p, core);
                 running_ = [&cpu] { return cpu.instructions(); };
                 slice_start_ = cpu.instructions();

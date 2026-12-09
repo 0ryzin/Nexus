@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// NEXUS dynamic recompiler for AArch64 guests on x86-64 hosts. A drop-in alternative to
-// cpu::Interpreter: same State, same Run/Step contract, same instruction counts and halts. Guest
+// NEXUS dynamic recompiler for AArch64 and AArch32 guests on x86-64 hosts. A drop-in alternative to
+// cpu::Interpreter / cpu::A32Interpreter: same State, same Run/Step contract, same instruction
+// counts and halts. The execution state comes from State::aarch32 (and State::thumb) at every
+// block boundary, so one Jit serves a process whatever its threads run. Guest
 // code is translated per block (decoder -> IR -> passes -> x86-64) into a W^X code arena and cached
 // by guest PC. Instructions without a native translation run on the embedded interpreter from
 // inside the block (counted in Stats). Code changes are picked up through InvalidateRange (called
@@ -12,7 +14,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include "cpu/a32_interp.h"
 #include "cpu/a64_interp.h"
+#include "jit/a32_translate.h"
 #include "jit/a64_translate.h"
 #include "jit/exec_mem.h"
 #include "jit/x64_backend.h"
@@ -67,7 +71,12 @@ private:
         Jit& j_;
     };
     struct Compiled { BlockFn fn; u32 insts; };
-    const Compiled* Lookup(u64 pc);
+    // Block cache key: the guest PC, with bit 62 set for AArch32 blocks and bit 61 for Thumb ones
+    // (AArch64 PCs never use those bits).
+    static u64 Key(const cpu::State& s) { return s.aarch32 ? (s.pc & 0xFFFFFFFFu) | (u64{1} << 62) | (u64{s.thumb} << 61) : s.pc; }
+    static unsigned FastIndex(u64 key) { return static_cast<unsigned>(key >> ((key >> 62) ? 1 : 2)) & (kFast - 1); }
+    const Compiled* Lookup(u64 key);
+    cpu::HaltInfo MakeFault(u64 pc, MemFault f, u64 addr, Access a);
     void FillTlb(u64 addr, bool write);
     void FlushTlbPage(u64 page);
     static u64 HLoad(JitContext*, u64, u64);
@@ -78,6 +87,7 @@ private:
     JitOptions opt_;
     Watch watch_{*this};
     cpu::Interpreter interp_;
+    cpu::A32Interpreter a32_{watch_, interp_.state()}; // shares the State
     ExecArena arena_;
     std::deque<cpu::Inst> decoded_pool_; // decoded fallback instructions; freed only with the arena
     std::unordered_map<u64, Compiled> cache_;

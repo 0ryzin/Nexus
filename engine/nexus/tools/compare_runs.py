@@ -2,10 +2,11 @@
 # Runs a guest program twice with nexus_run (e.g. interpreter vs --jit) and requires identical guest
 # output, kernel statistics and instruction count: with the deterministic scheduler and exact
 # instruction counting, every scheduling decision must be the same too.
-#   compare_runs.py <nexus_run> <program.nro> <flags for run B...>
+#   compare_runs.py <nexus_run> <program.nro> <flags for run B...>   (--aarch32 applies to both runs)
 import subprocess, sys
 runner, nro, flags = sys.argv[1], sys.argv[2], sys.argv[3:]
-a = subprocess.run([runner, nro, "--seed", "7", "--stats"], capture_output=True, text=True, timeout=600)
+common = [f for f in flags if f == "--aarch32"] # needed by both runs
+a = subprocess.run([runner, nro, "--seed", "7", "--stats"] + common, capture_output=True, text=True, timeout=600)
 b = subprocess.run([runner, nro, "--seed", "7", "--stats"] + flags, capture_output=True, text=True, timeout=600)
 ok = a.stdout == b.stdout and a.stderr == b.stderr and a.returncode == b.returncode
 print("identical" if ok else "DIFFERENT")

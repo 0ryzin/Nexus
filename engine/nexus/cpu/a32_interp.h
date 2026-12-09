@@ -18,6 +18,11 @@ namespace nexus::cpu {
 class A32Interpreter {
 public:
     explicit A32Interpreter(GuestMemory& mem) : mem_(mem) { s_.aarch32 = true; }
+    // Runs on a State owned elsewhere (the recompiler shares one State between its A64 and A32
+    // interpreters); the caller sets aarch32.
+    A32Interpreter(GuestMemory& mem, State& external) : mem_(mem), s_(external) {}
+    A32Interpreter(const A32Interpreter&) = delete;
+    A32Interpreter& operator=(const A32Interpreter&) = delete;
     std::function<void(u64 addr)> on_icache_invalidate;
     std::function<u64()> read_counter; // CNTVCT (MRRC p15, 1, c14)
     State& state() { return s_; }
@@ -40,7 +45,8 @@ private:
     HaltInfo ExecThumb(u32 w, unsigned size);
 
     GuestMemory& mem_;
-    State s_;
+    State own_;
+    State& s_ = own_;
     u64 count_ = 0;
     bool exec_ = true; // false while classifying
 };

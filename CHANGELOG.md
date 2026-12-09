@@ -8,6 +8,15 @@ NEXUS is in preview. **0.9.12** is the latest private test build; **0.9.13** is 
 
 Nothing here is linked into the NEXUS Engine or runs a game.
 
+- **NEXUS's recompiler now runs 32-bit code too.** ARM and Thumb code is translated to x86-64:
+  2.6-12x faster than NEXUS's 32-bit interpreter in the first measurements, with results
+  identical to it (random programs, ARM/Thumb switching, self-modifying code and the 32-bit test
+  program). Floating point, vector code and some instructions (Thumb IT blocks, BX) still go
+  through the interpreter.
+- **Recompiler optimisations.** Direct guest-memory access, register allocation and faster block
+  lookup: 64-bit code now runs 4-8x faster than the interpreter (memory-heavy code went from 3.2x
+  to 8.1x).
+
 - **NEXUS's own recompiler (first version).** 64-bit ARM code can now be translated to x86-64
   machine code instead of being interpreted: 3-8x faster on integer, memory and branch-heavy code
   in the first measurements, with results identical to the interpreter (checked on random
