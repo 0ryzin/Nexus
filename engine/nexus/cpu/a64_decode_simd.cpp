@@ -332,7 +332,7 @@ Inst DecodeSimd(u32 w) {
         if (M(op1, "1x") && M(op3, "xxxxxxxx0")) return Unsup(w, "Advanced SIMD scalar x indexed element");
         return Undef(w);
     }
-    if (M(op0, "0x00") && M(op1, "0x") && M(op2, "x0xx") && M(op3, "xxx0xxx00")) return Unsup(w, "Advanced SIMD table lookup");
+    if (M(op0, "0x00") && M(op1, "0x") && M(op2, "x0xx") && M(op3, "xxx0xxx00")) return Bits(w, 23, 22) == 0 ? Ok(w, "simd table lookup", VClass::TableLookup) : Undef(w);
     if (M(op0, "0x00") && M(op1, "0x") && M(op2, "x0xx") && M(op3, "xxx0xxx10")) return DecodePermute(w);
     if (M(op0, "0x10") && M(op1, "0x") && M(op2, "x0xx") && M(op3, "xxx0xxxx0")) {
         return Bits(w, 23, 22) == 0 ? DecodeExtract(w) : Undef(w);

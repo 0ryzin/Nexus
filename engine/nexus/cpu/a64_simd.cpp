@@ -164,7 +164,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
                 case 28: { const u8 n = cmp(x, y, u); return boolmask(u ? (hi ? n == 2 : (n == 6 || n == 2)) : n == 6); }
                 case 29: { const u8 n = cmp(fp::Abs(f, x), fp::Abs(f, y), true); return boolmask(hi ? n == 2 : (n == 6 || n == 2)); }
                 case 30: return hi ? fp::Min(f, x, y, c) : fp::Max(f, x, y, c);
-                case 31: if (u) return fp::Div(f, x, y, c); ok = false; return 0;
+                case 31: if (u) return fp::Div(f, x, y, c); return hi ? fp::RSqrtStep(f, x, y, c) : fp::RecipStep(f, x, y, c);
                 }
                 ok = false;
                 return 0;
@@ -425,7 +425,13 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
         c.fpcr = s_.fpcr;
         auto F = [&](bool dbl) { return dbl ? Fmt::Double : Fmt::Single; };
         if (opcode == 22 || opcode == 23) {
-            if (opcode == 22 && u) return halt(Halt::Unsupported, "FCVTXN (round-to-odd) not implemented");
+            if (opcode == 22 && u) { // FCVTXN: double -> single, round to odd
+                u8 tmp[8] = {};
+                for (unsigned k = 0; k < 2; ++k) SetLane(tmp, 4, k, fp::ConvertOdd(Fmt::Double, Fmt::Single, GetLane(a, 8, k), c));
+                if (q) { std::memcpy(r, d, 8); std::memcpy(r + 8, tmp, 8); } else std::memcpy(r, tmp, 8);
+                flags = c.flags;
+                break;
+            }
             if (opcode == 22) { // FCVTN: size 0 single->half, 1 double->single
                 const Fmt from = sz ? Fmt::Double : Fmt::Single, to = sz ? Fmt::Single : Fmt::Half;
                 const unsigned sb = sz ? 8 : 4, db = sz ? 4 : 2, n = 8 / db;
@@ -468,11 +474,11 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
             case 26: v = fp::ToFixed(f, x, 0, u, intbits, hi ? fp::Rnd::PlusInf : fp::Rnd::Nearest, c); break;
             case 27: v = fp::ToFixed(f, x, 0, u, intbits, hi ? fp::Rnd::Zero : fp::Rnd::MinusInf, c); break;
             case 28:
-                if (hi) return halt(Halt::Unsupported, "URECPE/URSQRTE not implemented");
+                if (hi) { v = u ? fp::URSqrtEstimate(static_cast<u32>(x)) : fp::URecipEstimate(static_cast<u32>(x)); break; }
                 v = fp::ToFixed(f, x, 0, u, intbits, fp::Rnd::TieAway, c);
                 break;
             case 29:
-                if (hi) return halt(Halt::Unsupported, "FRECPE/FRSQRTE not implemented");
+                if (hi) { v = u ? fp::RSqrtEstimate(f, x, c) : fp::RecipEstimate(f, x, c); break; }
                 v = fp::FromFixed(f, x, 0, u, intbits, c.rmode(), c);
                 break;
             case 31: v = fp::Sqrt(f, x, c); break;
@@ -719,6 +725,15 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
             }
             SetLane(r, 2 * eb, k, v & Mask(wb));
         }
+        break;
+    }
+    case VClass::TableLookup: {
+        const unsigned len = (w >> 13) & 3;
+        const bool tbx = (w >> 12) & 1;
+        u8 tab[64];
+        for (unsigned k = 0; k <= len; ++k) ReadVBytes((i.rn + k) & 31, 16, tab + 16 * k);
+        const unsigned limit = 16 * (len + 1);
+        for (unsigned k = 0; k < total; ++k) r[k] = b[k] < limit ? tab[b[k]] : (tbx ? d[k] : 0);
         break;
     }
     default:

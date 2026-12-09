@@ -64,4 +64,15 @@ u64 ToFixed(Fmt f, u64 a, unsigned fbits, bool is_unsigned, unsigned intbits, Rn
 // SCVTF/UCVTF: integer (the low `intbits` bits of `raw`) to float.
 u64 FromFixed(Fmt f, u64 raw, unsigned fbits, bool is_unsigned, unsigned intbits, Rnd mode, Ctx& c);
 
+// FCVTXN: double to single with round-to-odd
+u64 ConvertOdd(Fmt from, Fmt to, u64 a, Ctx& c);
+// FRECPS / FRSQRTS: fused Newton-Raphson steps (2 - a*b) and (3 - a*b) / 2
+u64 RecipStep(Fmt f, u64 a, u64 b, Ctx& c);
+u64 RSqrtStep(Fmt f, u64 a, u64 b, Ctx& c);
+// FRECPE / FRSQRTE (single and double precision only) and the integer URECPE / URSQRTE
+u64 RecipEstimate(Fmt f, u64 a, Ctx& c);
+u64 RSqrtEstimate(Fmt f, u64 a, Ctx& c);
+u32 URecipEstimate(u32 v);
+u32 URSqrtEstimate(u32 v);
+
 } // namespace nexus::cpu::fp

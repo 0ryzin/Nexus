@@ -86,11 +86,29 @@ def op_mulx(f, a, b, fpcr):
         return (sign << (E + F)) | ((bias + 1) << F), fa | fb
     return O.op_mul(f, a, b, fpcr)
 
+def op_step(mn, f, a, b, fpcr):
+    E, F, bias, _ = O.info(f)
+    sb = 1 << (E + F)
+    a2 = a ^ sb
+    ta, fa = O.unpack(f, a2, fpcr); tb, fb = O.unpack(f, b, fpcr)
+    kinds = {ta[0], tb[0]}
+    if kinds & {'qnan', 'snan'}: return O.op_mul(f, a2, b, fpcr)
+    if kinds == {'inf', 'zero'} and ta[0] != tb[0]:
+        c = 1 << (F - 1)
+        return ((bias + 1) << F, fa | fb) if mn == 'frecps' else ((bias << F) | c, fa | fb)
+    if 'inf' in kinds: return ((ta[1] ^ tb[1]) << (E + F)) | (((1 << E) - 1) << F), fa | fb
+    if mn == 'frecps': return O.op_fma(f, (bias + 1) << F, a2, b, fpcr)
+    # (3 + a*b)/2 == 1.5 + a*(b/2); b/2 is exact when b is a normal number with exponent field > 1
+    ex = (b >> F) & ((1 << E) - 1)
+    if ex <= 1 or ex == (1 << E) - 1: return None
+    return O.op_fma(f, (bias << F) | (1 << (F - 1)), a2, b - (1 << F), fpcr)
+
 def fp_lane(mn, f, a, b, d, fpcr):
     if mn == 'fadd': return O.op_add(f, a, b, fpcr)
     if mn == 'fsub': return O.op_add(f, a, b, fpcr, sub=True)
     if mn == 'fmul': return O.op_mul(f, a, b, fpcr)
     if mn == 'fmulx': return op_mulx(f, a, b, fpcr)
+    if mn in ('frecps', 'frsqrts'): return op_step(mn, f, a, b, fpcr)
     if mn == 'fdiv': return O.op_div(f, a, b, fpcr)
     if mn == 'fmla': return O.op_fma(f, d, a, b, fpcr)
     if mn == 'fmls': return O.op_fma(f, d, a ^ (1 << (O.info(f)[0] + O.info(f)[1])), b, fpcr)
@@ -113,7 +131,7 @@ def fp_lane(mn, f, a, b, d, fpcr):
     raise KeyError(mn)
 
 PAIRWISE = {'addp', 'smaxp', 'umaxp', 'sminp', 'uminp', 'faddp', 'fmaxp', 'fminp', 'fmaxnmp', 'fminnmp'}
-IMPLEMENTED_FP = {'fmulx', 'fadd', 'fsub', 'fmul', 'fdiv', 'fmla', 'fmls', 'fabd', 'fmax', 'fmin', 'fmaxnm', 'fminnm', 'faddp', 'fmaxp', 'fminp', 'fmaxnmp', 'fminnmp', 'fcmeq', 'fcmge', 'fcmgt', 'facge', 'facgt'}
+IMPLEMENTED_FP = {'frecps', 'frsqrts', 'fmulx', 'fadd', 'fsub', 'fmul', 'fdiv', 'fmla', 'fmls', 'fabd', 'fmax', 'fmin', 'fmaxnm', 'fminnm', 'faddp', 'fmaxp', 'fminp', 'fmaxnmp', 'fminnmp', 'fcmeq', 'fcmge', 'fcmgt', 'facge', 'facgt'}
 
 def expect(word, text, fpcr, x1, n, m, d):
     """-> (v0, x0, fpsr) or None if this text is not covered"""
@@ -158,7 +176,6 @@ def expect(word, text, fpcr, x1, n, m, d):
                  'bsl': (n & d) | (m & ~d), 'bit': (n & m) | (d & ~m), 'bif': (n & ~m) | (d & m)}[mn]
             return r & mask, x0, 0
         if mn in IMPLEMENTED_FP or mn in ('fmulx', 'frecps', 'frsqrts'):
-            if mn in ('frecps', 'frsqrts'): return None
             f = fmt_of(ops[0].split('.')[1])
             nl, ml, dl = lanes_of(n, cnt, bits), lanes_of(m, cnt, bits), lanes_of(d, cnt, bits)
             fl_all = 0
@@ -169,7 +186,9 @@ def expect(word, text, fpcr, x1, n, m, d):
                     r, fl = fp_lane(mn, f, cat[2 * k], cat[2 * k + 1], 0, fpcr); res.append(r); fl_all |= fl
             else:
                 for k in range(cnt):
-                    r, fl = fp_lane(mn, f, nl[k], ml[k], dl[k], fpcr); res.append(r); fl_all |= fl
+                    t = fp_lane(mn, f, nl[k], ml[k], dl[k], fpcr)
+                    if t is None: return None
+                    r, fl = t; res.append(r); fl_all |= fl
             return join(res, bits), x0, fl_all
         nl, ml, dl = lanes_of(n, cnt, bits), lanes_of(m, cnt, bits), lanes_of(d, cnt, bits)
         qc = False
@@ -189,6 +208,19 @@ def expect(word, text, fpcr, x1, n, m, d):
                 except KeyError: return None
                 res.append(r); qc |= s
         return join(res, bits), x0, QC if qc else 0
+    if mn in ('tbl', 'tbx'):
+        m_ = re.search(r"\{ *([^}]*)\}", rest)
+        names = [x.strip() for x in m_.group(1).split(',')]
+        first = int(re.match(r"v(\d+)", names[0]).group(1))
+        idxreg = int(re.search(r"v(\d+)\.\d+b$", rest.strip()).group(1))
+        if first != 1 or len(names) > 2 or idxreg not in (0, 2): return None
+        regs_ = {1: n, 2: m, 0: d}
+        cnt = 8 << q
+        idxv = regs_[idxreg]
+        idx = lanes_of(idxv, 16, 8)[:cnt]
+        tab = lanes_of(n, 16, 8) + (lanes_of(m, 16, 8) if len(names) == 2 else [])
+        dd = lanes_of(d, 16, 8)
+        return join([tab[x] if x < len(tab) else (dd[k] if mn == 'tbx' else 0) for k, x in enumerate(idx)], 8), x0, 0
     # ---- permutes
     if mn in ('zip1', 'zip2', 'uzp1', 'uzp2', 'trn1', 'trn2'):
         cnt, bits = parse_vec(ops[0])
@@ -591,7 +623,7 @@ def rand_vec(rnd, fp=None):
 def words(rnd, count):
     ws = []
     for _ in range(count):
-        c = rnd.randrange(22)
+        c = rnd.randrange(24)
         q = rnd.getrandbits(1); u = rnd.getrandbits(1)
         if c < 5:
             ws.append(0x0E200400 | q << 30 | u << 29 | rnd.getrandbits(2) << 22 | 2 << 16 | rnd.randrange(32) << 11 | 1 << 5)
@@ -611,6 +643,8 @@ def words(rnd, count):
             sz = rnd.getrandbits(2)
             mbit = 0 if sz >= 2 else rnd.getrandbits(1)
             ws.append(0x0F000000 | q << 30 | u << 29 | sz << 22 | rnd.getrandbits(1) << 21 | mbit << 20 | 2 << 16 | rnd.randrange(16) << 12 | rnd.getrandbits(1) << 11 | 1 << 5)
+        elif c in (22, 23):
+            ws.append(0x0E000000 | q << 30 | rnd.choice([0, 2]) << 16 | rnd.getrandbits(2) << 13 | rnd.getrandbits(1) << 12 | 1 << 5)
         elif c == 12:
             ws.append(0x0E300800 | q << 30 | u << 29 | rnd.getrandbits(2) << 22 | rnd.randrange(32) << 12 | 1 << 5)
         else:

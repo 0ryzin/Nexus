@@ -482,7 +482,7 @@ u64 RoundInt(Fmt f, u64 a, Rnd mode, bool exact, Ctx& c) {
     return r;
 }
 
-u64 Convert(Fmt from, Fmt to, u64 a, Ctx& c) {
+u64 ConvertMode(Fmt from, Fmt to, u64 a, Ctx& c, Rnd mode) {
     const Un x = Unpack(from, a, c, true);
     const bool to_ahp = to == Fmt::Half && c.ahp();
     const Info fs = Inf(from), fd = Inf(to);
@@ -499,9 +499,12 @@ u64 Convert(Fmt from, Fmt to, u64 a, Ctx& c) {
         if (to_ahp) { c.flags |= kIOC; return Pack(to, x.sign, 31, (u64{1} << 10) - 1); }
         return Infinity(to, x.sign);
     case K::Zero: return Zero(to, x.sign);
-    default: return RoundPack(to, x.sign, x.m, x.e, false, c.rmode(), c, to_ahp);
+    default: return RoundPack(to, x.sign, x.m, x.e, false, mode, c, to_ahp);
     }
 }
+
+u64 Convert(Fmt from, Fmt to, u64 a, Ctx& c) { return ConvertMode(from, to, a, c, c.rmode()); }
+u64 ConvertOdd(Fmt from, Fmt to, u64 a, Ctx& c) { return ConvertMode(from, to, a, c, Rnd::Odd); }
 
 u64 ToFixed(Fmt f, u64 a, unsigned fbits, bool is_unsigned, unsigned intbits, Rnd mode, Ctx& c) {
     const Un x = Unpack(f, a, c);
@@ -552,5 +555,119 @@ u64 FromFixed(Fmt f, u64 raw, unsigned fbits, bool is_unsigned, unsigned intbits
     if (mag == 0) return Zero(f, false);
     return RoundPack(f, sign, mag, -static_cast<i32>(fbits), false, mode, c);
 }
+
+// ---- reciprocal and reciprocal square root: steps and estimates (single and double precision) ----
+namespace {
+u64 TwoOf(Fmt f) { return Pack(f, false, Inf(f).bias + 1, 0); }
+u64 OnePointFiveOf(Fmt f) { return Pack(f, false, Inf(f).bias - 1 + 1, u64{1} << (Inf(f).F - 1)); }
+
+unsigned RecipEstimateTable(unsigned a) { // a in 256..511 -> 256..511
+    a = a * 2 + 1;
+    const unsigned b = (1u << 19) / a;
+    return (b + 1) / 2;
+}
+unsigned RecipSqrtEstimateTable(unsigned a) { // a in 128..511 -> 256..511
+    if (a < 256) a = a * 2 + 1;
+    else { a = (a >> 1) << 1; a = (a + 1) * 2; }
+    u64 b = 512;
+    while (static_cast<u64>(a) * (b + 1) * (b + 1) < (u64{1} << 28)) ++b;
+    return static_cast<unsigned>((b + 1) / 2);
+}
+} // namespace
+
+u64 RecipStep(Fmt f, u64 a, u64 b, Ctx& c) {
+    a = Neg(f, a);
+    const Un x = Unpack(f, a, c), y = Unpack(f, b, c);
+    u64 out;
+    if (Nans(f, x, a, y, b, c, out)) return out;
+    const bool xi = x.k == K::Inf, yi = y.k == K::Inf, xz = x.k == K::Zero, yz = y.k == K::Zero;
+    if ((xi && yz) || (xz && yi)) return TwoOf(f);
+    if (xi || yi) return Infinity(f, x.sign != y.sign);
+    return MulAdd(f, TwoOf(f), a, b, c);
+}
+
+u64 RSqrtStep(Fmt f, u64 a, u64 b, Ctx& c) {
+    a = Neg(f, a);
+    const Un x = Unpack(f, a, c), y = Unpack(f, b, c);
+    u64 out;
+    if (Nans(f, x, a, y, b, c, out)) return out;
+    const bool xi = x.k == K::Inf, yi = y.k == K::Inf, xz = x.k == K::Zero, yz = y.k == K::Zero;
+    if ((xi && yz) || (xz && yi)) return OnePointFiveOf(f);
+    if (xi || yi) return Infinity(f, x.sign != y.sign);
+    // (3 + a*b) / 2 == 1.5 + a * (b / 2), rounded once. Halve whichever operand is a normal number
+    // with room to spare (exact). If neither is, a*b is below 2^-200 and cannot change the result
+    // beyond the rounding of 1.5 itself, so the plain product is used.
+    const Info fi = Inf(f);
+    const u64 onep5 = OnePointFiveOf(f);
+    const u64 one_exp = u64{1} << fi.F;
+    auto halvable = [&](u64 v) { const u64 e = (v >> fi.F) & fi.maxfield; return e > 1 && e < fi.maxfield; };
+    if (halvable(b)) return MulAdd(f, onep5, a, b - one_exp, c);
+    if (halvable(a)) return MulAdd(f, onep5, a - one_exp, b, c);
+    return MulAdd(f, onep5, a, b, c);
+}
+
+u64 RecipEstimate(Fmt f, u64 op, Ctx& c) {
+    const Un x = Unpack(f, op, c);
+    const Info fi = Inf(f);
+    const bool sign = (op >> (fi.F + fi.E)) & 1;
+    if (IsNaN(x.k)) return ProcessNaN(f, x.k, op, c);
+    if (x.k == K::Inf) return Zero(f, sign);
+    if (x.k == K::Zero) { c.flags |= kDZC; return Infinity(f, sign); }
+    const int uexp = x.e + 63; // floor(log2 |value|)
+    const int half_range = 1 << (fi.E - 1);
+    if (uexp < -half_range) {
+        bool to_inf;
+        switch (c.rmode()) {
+        case Rnd::Nearest: to_inf = true; break;
+        case Rnd::PlusInf: to_inf = !sign; break;
+        case Rnd::MinusInf: to_inf = sign; break;
+        default: to_inf = false;
+        }
+        c.flags |= kOFC | kIXC;
+        return to_inf ? Infinity(f, sign) : MaxNormal(f, sign);
+    }
+    if (c.fz(f) && uexp >= half_range - 2) { c.flags |= kUFC; return Zero(f, sign); }
+    i64 exp = (op >> fi.F) & fi.maxfield;
+    u64 frac = (op & ((u64{1} << fi.F) - 1)) << (52 - fi.F);
+    const u64 m52 = (u64{1} << 52) - 1;
+    if (exp == 0) {
+        if (!((frac >> 51) & 1)) { exp = -1; frac = (frac << 2) & m52; }
+        else frac = (frac << 1) & m52;
+    }
+    const unsigned scaled = 256 | static_cast<unsigned>((frac >> 44) & 0xFF);
+    i64 result_exp = 2 * static_cast<i64>(fi.bias) - 1 - exp;
+    const unsigned est = RecipEstimateTable(scaled);
+    u64 rf = static_cast<u64>(est & 0xFF) << 44;
+    if (result_exp == 0) rf = (u64{1} << 51) | (rf >> 1);
+    else if (result_exp == -1) { rf = (u64{1} << 50) | (rf >> 2); result_exp = 0; }
+    return Pack(f, sign, static_cast<u64>(result_exp), rf >> (52 - fi.F));
+}
+
+u64 RSqrtEstimate(Fmt f, u64 op, Ctx& c) {
+    const Un x = Unpack(f, op, c);
+    const Info fi = Inf(f);
+    const bool sign = (op >> (fi.F + fi.E)) & 1;
+    if (IsNaN(x.k)) return ProcessNaN(f, x.k, op, c);
+    if (x.k == K::Zero) { c.flags |= kDZC; return Infinity(f, sign); }
+    if (sign) { c.flags |= kIOC; return DefaultNaN(f); }
+    if (x.k == K::Inf) return Zero(f, false);
+    i64 exp = (op >> fi.F) & fi.maxfield;
+    u64 frac = (op & ((u64{1} << fi.F) - 1)) << (52 - fi.F);
+    const u64 m52 = (u64{1} << 52) - 1;
+    if (exp == 0) {
+        while (!((frac >> 51) & 1)) { frac = (frac << 1) & m52; --exp; }
+        frac = (frac << 1) & m52;
+    }
+    unsigned scaled;
+    if (!(exp & 1)) scaled = 256 | static_cast<unsigned>((frac >> 44) & 0xFF);
+    else scaled = 128 | static_cast<unsigned>((frac >> 45) & 0x7F);
+    const i64 result_exp = (3 * static_cast<i64>(fi.bias) - 1 - exp) / 2; // (380 - exp) / 2 for single
+    const unsigned est = RecipSqrtEstimateTable(scaled);
+    return Pack(f, false, static_cast<u64>(result_exp), static_cast<u64>(est & 0xFF) << (fi.F - 8));
+}
+
+// URECPE / URSQRTE on one 32-bit element
+u32 URecipEstimate(u32 v) { return (v >> 31) ? (RecipEstimateTable(v >> 23) & 0x1FF) << 23 : 0xFFFFFFFFu; }
+u32 URSqrtEstimate(u32 v) { return (v >> 30) ? (RecipSqrtEstimateTable(v >> 23) & 0x1FF) << 23 : 0xFFFFFFFFu; }
 
 } // namespace nexus::cpu::fp
