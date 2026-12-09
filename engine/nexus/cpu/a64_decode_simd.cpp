@@ -217,6 +217,42 @@ Inst DecodeShiftImm(u32 w) {
     return ok ? Ok(w, "simd shift by immediate", VClass::ShiftImm) : Undef(w);
 }
 
+// 0 Q U 01111 size L M Rm opcode H 0 Rn Rd
+Inst DecodeIndexed(u32 w) {
+    const bool q = Bit(w, 30), u = Bit(w, 29), l = Bit(w, 21);
+    const u32 size = Bits(w, 23, 22), opcode = Bits(w, 15, 12);
+    const char* name = "simd indexed element";
+    const bool hw = size == 1 || size == 2;
+    switch (opcode) {
+    case 0x0: case 0x4: // MLA / MLS (U=1); FMLAL / FMLSL (FEAT_FHM, U=0, size 2)
+        if (u) return hw ? Ok(w, name, VClass::IndexedElem) : Undef(w);
+        return size == 2 ? Unsup(w, "fmlal/fmlsl by element (FEAT_FHM)") : Undef(w);
+    case 0x8: // MUL (U=0); FMLAL2 (U=1, size 2)
+        if (!u) return hw ? Ok(w, name, VClass::IndexedElem) : Undef(w);
+        return size == 2 ? Unsup(w, "fmlal2 by element (FEAT_FHM)") : Undef(w);
+    case 0xC: // SQDMULH (U=0); FMLSL2 (U=1, size 2)
+        if (!u) return hw ? Ok(w, name, VClass::IndexedElem) : Undef(w);
+        return size == 2 ? Unsup(w, "fmlsl2 by element (FEAT_FHM)") : Undef(w);
+    case 0x1: case 0x5: case 0x9: { // FMLA / FMLS / FMUL(X); FCMLA by element for U=1 (0x1)
+        if (u && opcode != 0x9) return hw ? Unsup(w, "fcmla by element (FEAT_FCMA)") : Undef(w);
+        if (size == 0) return Unsup(w, "half-precision by element (FEAT_FP16)");
+        if (size == 1) return Undef(w);
+        if (size == 3 && (l || !q)) return Undef(w);
+        return Ok(w, name, VClass::IndexedElem);
+    }
+    case 0x3: case 0x7: case 0xB: // SQDMLAL, SQDMLSL, SQDMULL (U=0); FCMLA for U=1 (0x3, 0x7)
+        if (u) return (opcode != 0xB && hw) ? Unsup(w, "fcmla by element (FEAT_FCMA)") : Undef(w);
+        return hw ? Ok(w, name, VClass::IndexedElem) : Undef(w);
+    case 0x2: case 0x6: case 0xA: return hw ? Ok(w, name, VClass::IndexedElem) : Undef(w);
+    case 0xD: // SQRDMULH (U=0); SQRDMLAH (U=1)
+        if (!u) return hw ? Ok(w, name, VClass::IndexedElem) : Undef(w);
+        return hw ? Unsup(w, "sqrdmlah by element (FEAT_RDM)") : Undef(w);
+    case 0xF: return (u && hw) ? Unsup(w, "sqrdmlsh by element (FEAT_RDM)") : Undef(w);
+    case 0xE: return (size == 2) ? Unsup(w, "sdot/udot by element (FEAT_DotProd)") : Undef(w);
+    default: return Undef(w);
+    }
+}
+
 } // namespace
 
 Inst DecodeSimd(u32 w) {
@@ -254,7 +290,7 @@ Inst DecodeSimd(u32 w) {
         if (M(op1, "0x") && M(op2, "x1xx") && M(op3, "xxxxxxxx1")) return DecodeThreeSame(w);
         if (M(op1, "10") && M(op2, "0000") && M(op3, "xxxxxxxx1")) return DecodeModImm(w);
         if (M(op1, "10") && !M(op2, "0000") && M(op3, "xxxxxxxx1")) return DecodeShiftImm(w);
-        if (M(op1, "1x") && M(op3, "xxxxxxxx0")) return Unsup(w, "Advanced SIMD vector x indexed element");
+        if (M(op1, "1x") && M(op3, "xxxxxxxx0")) return DecodeIndexed(w);
         return Undef(w);
     }
     return Unsup(w, "Advanced SIMD / cryptographic extension (not implemented)");

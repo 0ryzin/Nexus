@@ -355,6 +355,23 @@ u64 Mul(Fmt f, u64 a, u64 b, Ctx& c) {
     return RoundPack(f, sign, x.m * y.m, x.e + y.e, false, c.rmode(), c);
 }
 
+// FMULX: like FMUL, except that infinity * zero gives +/-2.0 and raises nothing.
+u64 MulX(Fmt f, u64 a, u64 b, Ctx& c) {
+    const Un x = Unpack(f, a, c), y = Unpack(f, b, c);
+    u64 out;
+    if (Nans(f, x, a, y, b, c, out)) return out;
+    const bool xi = x.k == K::Inf, yi = y.k == K::Inf, xz = x.k == K::Zero, yz = y.k == K::Zero;
+    const bool sign = x.sign != y.sign;
+    if ((xi && yz) || (xz && yi)) {
+        const unsigned fb = FracBits(f), eb = ExpBits(f);
+        const u64 bias = (u64{1} << (eb - 1)) - 1;
+        return (u64{sign} << (fb + eb)) | ((bias + 1) << fb); // 2.0
+    }
+    if (xi || yi) return Infinity(f, sign);
+    if (xz || yz) return Zero(f, sign);
+    return RoundPack(f, sign, x.m * y.m, x.e + y.e, false, c.rmode(), c);
+}
+
 u64 Div(Fmt f, u64 a, u64 b, Ctx& c) {
     const Un x = Unpack(f, a, c), y = Unpack(f, b, c);
     u64 out;

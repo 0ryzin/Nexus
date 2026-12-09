@@ -77,10 +77,20 @@ def parse_vec(t):  # "v0.4s" -> n, bits
 
 def fmt_of(arr): return 's' if arr.endswith('s') else 'd'
 
+def op_mulx(f, a, b, fpcr):
+    ta, fa = O.unpack(f, a, fpcr); tb, fb = O.unpack(f, b, fpcr)
+    kinds = {ta[0], tb[0]}
+    if ('inf' in kinds and 'zero' in kinds and not (kinds & {'qnan', 'snan'})):
+        E, F, bias, _ = O.info(f)
+        sign = ta[1] ^ tb[1]
+        return (sign << (E + F)) | ((bias + 1) << F), fa | fb
+    return O.op_mul(f, a, b, fpcr)
+
 def fp_lane(mn, f, a, b, d, fpcr):
     if mn == 'fadd': return O.op_add(f, a, b, fpcr)
     if mn == 'fsub': return O.op_add(f, a, b, fpcr, sub=True)
     if mn == 'fmul': return O.op_mul(f, a, b, fpcr)
+    if mn == 'fmulx': return op_mulx(f, a, b, fpcr)
     if mn == 'fdiv': return O.op_div(f, a, b, fpcr)
     if mn == 'fmla': return O.op_fma(f, d, a, b, fpcr)
     if mn == 'fmls': return O.op_fma(f, d, a ^ (1 << (O.info(f)[0] + O.info(f)[1])), b, fpcr)
@@ -103,7 +113,7 @@ def fp_lane(mn, f, a, b, d, fpcr):
     raise KeyError(mn)
 
 PAIRWISE = {'addp', 'smaxp', 'umaxp', 'sminp', 'uminp', 'faddp', 'fmaxp', 'fminp', 'fmaxnmp', 'fminnmp'}
-IMPLEMENTED_FP = {'fadd', 'fsub', 'fmul', 'fdiv', 'fmla', 'fmls', 'fabd', 'fmax', 'fmin', 'fmaxnm', 'fminnm', 'faddp', 'fmaxp', 'fminp', 'fmaxnmp', 'fminnmp', 'fcmeq', 'fcmge', 'fcmgt', 'facge', 'facgt'}
+IMPLEMENTED_FP = {'fmulx', 'fadd', 'fsub', 'fmul', 'fdiv', 'fmla', 'fmls', 'fabd', 'fmax', 'fmin', 'fmaxnm', 'fminnm', 'faddp', 'fmaxp', 'fminp', 'fmaxnmp', 'fminnmp', 'fcmeq', 'fcmge', 'fcmgt', 'facge', 'facgt'}
 
 def expect(word, text, fpcr, x1, n, m, d):
     """-> (v0, x0, fpsr) or None if this text is not covered"""
@@ -114,13 +124,18 @@ def expect(word, text, fpcr, x1, n, m, d):
     v0, x0, fpsr = None, X0_INIT, 0
     TD = ('saddl','uaddl','saddw','uaddw','ssubl','usubl','ssubw','usubw','addhn','raddhn','subhn','rsubhn','sabal','uabal','sabdl','uabdl','smlal','umlal','smlsl','umlsl','smull','umull','sqdmlal','sqdmlsl','sqdmull','pmull')
     base_mn = mn[:-1] if mn.endswith('2') and mn[:-1] in TD else mn
-    if base_mn in TD and len(ops) == 3:
+    if base_mn in TD and len(ops) == 3 and '[' not in ops[2]:
         t = three_diff(mn, ops, word, n, m, d)
         return None if t is None else (t[0], x0, t[1])
     SHI = ('sshr','ushr','ssra','usra','srshr','urshr','srsra','ursra','sri','shl','sli','sqshlu','sqshl','uqshl','shrn','rshrn','sqshrun','sqrshrun','sqshrn','uqshrn','sqrshrn','uqrshrn','sshll','ushll','sxtl','uxtl','scvtf','ucvtf','fcvtzs','fcvtzu')
     base_mn = mn[:-1] if mn.endswith('2') and mn[:-1] in SHI else mn
     if base_mn in SHI and len(ops) in (2, 3) and re.match(r"v\d+\.\d+[bhsd]$", ops[0]) and (len(ops) == 2 or ops[2].startswith('#')):
         t = shift_imm(mn, ops, word, fpcr, n, d)
+        return None if t is None else (t[0], x0, t[1])
+    IDX = ('mul','mla','mls','smlal','umlal','smlsl','umlsl','smull','umull','sqdmlal','sqdmlsl','sqdmull','sqdmulh','sqrdmulh','fmla','fmls','fmul','fmulx')
+    base_mn = mn[:-1] if mn.endswith('2') and mn[:-1] in IDX else mn
+    if base_mn in IDX and len(ops) == 3 and re.match(r"v\d+\.\d+[bhsd]$", ops[0]) and '[' in ops[2]:
+        t = indexed(mn, ops, word, fpcr, n, m, d)
         return None if t is None else (t[0], x0, t[1])
     r2 = None
     if re.match(r"v\d+\.", ops[0]) and len(ops) >= 2 and re.match(r"v\d+\.\d+[bhsd]$", ops[1]) and mn not in ('mov', 'dup', 'orr', 'bic', 'movi', 'mvni', 'fmov') and (len(ops) == 2 or ops[2].startswith('#0') or mn.startswith('shll')):
@@ -143,7 +158,7 @@ def expect(word, text, fpcr, x1, n, m, d):
                  'bsl': (n & d) | (m & ~d), 'bit': (n & m) | (d & ~m), 'bif': (n & ~m) | (d & m)}[mn]
             return r & mask, x0, 0
         if mn in IMPLEMENTED_FP or mn in ('fmulx', 'frecps', 'frsqrts'):
-            if mn in ('fmulx', 'frecps', 'frsqrts'): return None
+            if mn in ('frecps', 'frsqrts'): return None
             f = fmt_of(ops[0].split('.')[1])
             nl, ml, dl = lanes_of(n, cnt, bits), lanes_of(m, cnt, bits), lanes_of(d, cnt, bits)
             fl_all = 0
@@ -439,6 +454,57 @@ def three_diff(mn, ops, word, n, m, d):
         out.append(r)
     return join(out, dbits), (QC if qc else 0)
 
+def indexed(mn, ops, word, fpcr, n, m, d):
+    p2 = mn.endswith('2') and mn[:-1] in ('smlal', 'umlal', 'smlsl', 'umlsl', 'smull', 'umull', 'sqdmlal', 'sqdmlsl', 'sqdmull')
+    b = mn[:-1] if p2 else mn
+    me = re.match(r"v(\d+)\.([bhsd])\[(\d+)\]$", ops[2])
+    if not me or me.group(1) != '2': return None
+    ebits = {'h': 16, 's': 32, 'd': 64}[me.group(2)]
+    elem = lanes_of(m, 128 // ebits, ebits)[int(me.group(3))]
+    dcnt, dbits = parse_vec(ops[0]); ncnt, nbits = parse_vec(ops[1])
+    if b[0] == 'f' and dbits == 16: return None
+    nl = lanes_of(n, ncnt, nbits); dl = lanes_of(d, dcnt, dbits)
+    if b in ('fmla', 'fmls', 'fmul', 'fmulx'):
+        f = 's' if dbits == 32 else 'd'
+        out, fl = [], 0
+        for k in range(dcnt):
+            if b == 'fmul': r, f1 = O.op_mul(f, nl[k], elem, fpcr)
+            elif b == 'fmulx': r, f1 = op_mulx(f, nl[k], elem, fpcr)
+            elif b == 'fmla': r, f1 = O.op_fma(f, dl[k], nl[k], elem, fpcr)
+            else: r, f1 = O.op_fma(f, dl[k], nl[k] ^ (1 << (dbits - 1)), elem, fpcr)
+            out.append(r); fl |= f1
+        return join(out, dbits), fl
+    if b in ('mul', 'mla', 'mls'):
+        out = []
+        for k in range(dcnt):
+            p = nl[k] * elem
+            out.append(p if b == 'mul' else dl[k] + p if b == 'mla' else dl[k] - p)
+        return join(out, dbits), 0
+    if b in ('sqdmulh', 'sqrdmulh'):
+        out, qc = [], False
+        for k in range(dcnt):
+            pr = 2 * sgn(nl[k], dbits) * sgn(elem, dbits) + ((1 << (dbits - 1)) if b == 'sqrdmulh' else 0)
+            r, s1 = sat(pr >> dbits, dbits, True); qc |= s1; out.append(r)
+        return join(out, dbits), QC if qc else 0
+    # long forms
+    srcl = lanes_of(n, 128 // nbits, nbits)[dcnt:] if p2 else lanes_of(n, 128 // nbits, nbits)[:dcnt]
+    out, qc = [], False
+    uns = b[0] == 'u'
+    for k in range(dcnt):
+        X = srcl[k] if uns else sgn(srcl[k], nbits)
+        Y = elem if uns else sgn(elem, nbits)
+        D = dl[k] if uns else sgn(dl[k], dbits)
+        if b[1:] == 'mlal': r = D + X * Y
+        elif b[1:] == 'mlsl': r = D - X * Y
+        elif b[1:] == 'mull': r = X * Y
+        elif b in ('sqdmlal', 'sqdmlsl', 'sqdmull'):
+            pr, s1 = sat(2 * X * Y, dbits, True); qc |= s1
+            if b == 'sqdmull': r = pr
+            else: r, s2 = sat(D + pr if b == 'sqdmlal' else D - pr, dbits, True); qc |= s2
+        else: return None
+        out.append(r)
+    return join(out, dbits), QC if qc else 0
+
 def shift_imm(mn, ops, word, fpcr, n, d):
     q = (word >> 30) & 1
     dcnt, dbits = parse_vec(ops[0]); scnt, sbits = parse_vec(ops[1])
@@ -525,7 +591,7 @@ def rand_vec(rnd, fp=None):
 def words(rnd, count):
     ws = []
     for _ in range(count):
-        c = rnd.randrange(18)
+        c = rnd.randrange(22)
         q = rnd.getrandbits(1); u = rnd.getrandbits(1)
         if c < 5:
             ws.append(0x0E200400 | q << 30 | u << 29 | rnd.getrandbits(2) << 22 | 2 << 16 | rnd.randrange(32) << 11 | 1 << 5)
@@ -541,6 +607,10 @@ def words(rnd, count):
             ws.append(0x0E200000 | q << 30 | u << 29 | rnd.getrandbits(2) << 22 | 2 << 16 | rnd.randrange(16) << 12 | 1 << 5)
         elif c in (16, 17):
             ws.append(0x0F000400 | q << 30 | u << 29 | rnd.randrange(1, 16) << 19 | rnd.randrange(8) << 16 | rnd.randrange(32) << 11 | 1 << 5)
+        elif c in (18, 19, 20, 21):
+            sz = rnd.getrandbits(2)
+            mbit = 0 if sz >= 2 else rnd.getrandbits(1)
+            ws.append(0x0F000000 | q << 30 | u << 29 | sz << 22 | rnd.getrandbits(1) << 21 | mbit << 20 | 2 << 16 | rnd.randrange(16) << 12 | rnd.getrandbits(1) << 11 | 1 << 5)
         elif c == 12:
             ws.append(0x0E300800 | q << 30 | u << 29 | rnd.getrandbits(2) << 22 | rnd.randrange(32) << 12 | 1 << 5)
         else:

@@ -124,7 +124,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
     ReadVBytes(i.rn, 16, a);
     ReadVBytes(i.rm, 16, b);
     ReadVBytes(i.rd, 16, d);
-    if (!q && i.vclass != VClass::Copy && i.vclass != VClass::TwoRegMisc && i.vclass != VClass::AcrossLanes && i.vclass != VClass::ThreeDifferent && i.vclass != VClass::ShiftImm) { std::memset(a + 8, 0, 8); std::memset(b + 8, 0, 8); }
+    if (!q && i.vclass != VClass::Copy && i.vclass != VClass::TwoRegMisc && i.vclass != VClass::AcrossLanes && i.vclass != VClass::ThreeDifferent && i.vclass != VClass::ShiftImm && i.vclass != VClass::IndexedElem) { std::memset(a + 8, 0, 8); std::memset(b + 8, 0, 8); }
     u8 r[16] = {};
     bool write_dest = true;
 
@@ -160,7 +160,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
                 case 24: return hi ? fp::MinNum(f, x, y, c) : fp::MaxNum(f, x, y, c);
                 case 25: return fp::MulAdd(f, acc, hi ? fp::Neg(f, x) : x, y, c);
                 case 26: return hi ? (u ? fp::Abs(f, fp::Sub(f, x, y, c)) : fp::Sub(f, x, y, c)) : fp::Add(f, x, y, c);
-                case 27: if (!u) { ok = false; return 0; } return fp::Mul(f, x, y, c);
+                case 27: return u ? fp::Mul(f, x, y, c) : fp::MulX(f, x, y, c);
                 case 28: { const u8 n = cmp(x, y, u); return boolmask(u ? (hi ? n == 2 : (n == 6 || n == 2)) : n == 6); }
                 case 29: { const u8 n = cmp(fp::Abs(f, x), fp::Abs(f, y), true); return boolmask(hi ? n == 2 : (n == 6 || n == 2)); }
                 case 30: return hi ? fp::Min(f, x, y, c) : fp::Max(f, x, y, c);
@@ -654,6 +654,70 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
             break;
         }
         default: return halt(Halt::Unsupported, i.name);
+        }
+        break;
+    }
+    case VClass::IndexedElem: {
+        const unsigned opcode = (w >> 12) & 15;
+        const unsigned hbit = (w >> 11) & 1, lbit = (w >> 21) & 1, mbit = (w >> 20) & 1;
+        unsigned idx, mreg;
+        if (size == 1) { idx = (hbit << 2) | (lbit << 1) | mbit; mreg = (w >> 16) & 15; }
+        else { idx = size == 3 ? hbit : (hbit << 1) | lbit; mreg = (mbit << 4) | ((w >> 16) & 15); }
+        u8 e[16] = {};
+        ReadVBytes(mreg, 16, e);
+        if (opcode == 0x1 || opcode == 0x5 || opcode == 0x9) { // FMLA, FMLS, FMUL, FMULX
+            const bool dbl = size == 3;
+            const Fmt f = dbl ? Fmt::Double : Fmt::Single;
+            const unsigned eb = dbl ? 8 : 4, lanes = total / eb;
+            const u64 m = GetLane(e, eb, idx);
+            Ctx c;
+            c.fpcr = s_.fpcr;
+            for (unsigned k = 0; k < lanes; ++k) {
+                const u64 x = GetLane(a, eb, k);
+                u64 v;
+                if (opcode == 0x9) v = u ? fp::MulX(f, x, m, c) : fp::Mul(f, x, m, c);
+                else v = fp::MulAdd(f, GetLane(d, eb, k), opcode == 0x5 ? fp::Neg(f, x) : x, m, c);
+                SetLane(r, eb, k, v);
+            }
+            flags = c.flags;
+            break;
+        }
+        const unsigned eb = 1u << size, bits = eb * 8;
+        const u64 m = GetLane(e, eb, idx);
+        if (opcode == 0x0 || opcode == 0x4 || opcode == 0x8 || opcode == 0xC || opcode == 0xD) {
+            const unsigned lanes = total / eb;
+            for (unsigned k = 0; k < lanes; ++k) {
+                const u64 x = GetLane(a, eb, k);
+                u64 v;
+                if (opcode == 0xC || opcode == 0xD) v = DoublingMulHigh(x, m, bits, opcode == 0xD, qc);
+                else {
+                    const u64 p = x * m;
+                    const u64 dd = GetLane(d, eb, k);
+                    v = opcode == 0x8 ? p : opcode == 0x0 ? dd + p : dd - p;
+                }
+                SetLane(r, eb, k, v & Mask(bits));
+            }
+            break;
+        }
+        // long forms: SMLAL, SMLSL, SMULL, SQDMLAL, SQDMLSL, SQDMULL
+        const u8* an = q ? a + 8 : a;
+        const unsigned n = 8 / eb, wb = 2 * bits;
+        for (unsigned k = 0; k < n; ++k) {
+            const bool sg = !u;
+            const i128 x = Val(GetLane(an, eb, k), bits, sg), y = Val(m, bits, sg);
+            const u64 dd = GetLane(d, 2 * eb, k);
+            u64 v;
+            if (opcode == 0x2) v = static_cast<u64>(Val(dd, wb, sg) + x * y);
+            else if (opcode == 0x6) v = static_cast<u64>(Val(dd, wb, sg) - x * y);
+            else if (opcode == 0xA) v = static_cast<u64>(x * y);
+            else {
+                bool s1 = false;
+                const u64 prod = Sat(2 * x * y, wb, true, s1);
+                if (s1) qc = true;
+                if (opcode == 0xB) v = prod;
+                else v = Sat(opcode == 0x3 ? SExt(dd, wb) + SExt(prod, wb) : SExt(dd, wb) - SExt(prod, wb), wb, true, qc);
+            }
+            SetLane(r, 2 * eb, k, v & Mask(wb));
         }
         break;
     }

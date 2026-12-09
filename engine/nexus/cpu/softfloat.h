@@ -43,6 +43,8 @@ u64 Add(Fmt f, u64 a, u64 b, Ctx& c);
 u64 Sub(Fmt f, u64 a, u64 b, Ctx& c);
 u64 Mul(Fmt f, u64 a, u64 b, Ctx& c);
 u64 Div(Fmt f, u64 a, u64 b, Ctx& c);
+// FMULX: multiply, except infinity * zero gives +/-2.0
+u64 MulX(Fmt f, u64 a, u64 b, Ctx& c);
 // addend + a * b with a single rounding
 u64 MulAdd(Fmt f, u64 addend, u64 a, u64 b, Ctx& c);
 u64 Sqrt(Fmt f, u64 a, Ctx& c);
