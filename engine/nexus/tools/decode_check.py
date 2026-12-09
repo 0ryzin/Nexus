@@ -62,6 +62,10 @@ for k in range(0, len(words), 20000):
         # UNDEFINED, a NOP or execution as if it were zero; LLVM warns for single/double but silently
         # accepts half. NEXUS rejects (UNDEFINED); not compared.
         if re.match(r"fcmpe?\s+\w+, #0\.0", text or "") and (w >> 16) & 31 != 0: continue
+        # LDXP/LDAXP with Rs != 11111: "should be one" field. LLVM 18 accepts it silently, newer LLVM
+        # warns (UNPREDICTABLE). NEXUS rejects it (the architecture's rule, as for LDXR); only the
+        # version-dependent direction is skipped.
+        if cls == "undefined" and re.match(r"ld(a)?xp\s", text or "") and (w >> 16) & 31 != 31: continue
         ok = text is not None
         if cls == "ok" and not ok:
             key = ("NEXUS accepts, LLVM rejects", name)

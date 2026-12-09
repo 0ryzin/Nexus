@@ -239,6 +239,8 @@ Inst DecodeLoadStore(u32 w) {
             if (i.size < 2) return Unsup(w, "compare-and-swap pair (FEAT_LSE)");
             i.sub = true; // exclusive pair: LDXP, LDAXP, STXP, STLXP
             if (i.load && i.rd == i.rt2) return Undef(w); // UNPREDICTABLE: Rt == Rt2
+            // Rs is a "should be one" field for LDXP/LDAXP: rejected like LDXR (see below).
+            if (i.load && i.rm != 31) return Undef(w);
             i.name = i.load ? (o0 ? "ldaxp" : "ldxp") : (o0 ? "stlxp" : "stxp");
             return i;
         }
