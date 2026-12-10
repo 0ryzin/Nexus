@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS GPU (Stage 2): the state the Tegra X1 GPU driver interface (nvdrv) and the GPU command
+// processor share. Original NEXUS code.
+//
+//  * Syncpoints: host1x counters the GPU increments as it finishes work and the CPU waits on. A
+//    fence is (syncpoint id, value); it is reached once the counter is at or past the value
+//    (compared with wrap-around, as 32-bit counters). Tegra X1's host1x has 192 syncpoints (public
+//    Linux tegra210 host1x description).
+//  * GPU address spaces: GPU virtual addresses (40 bits on GM20B: gpu_va_bit_count 0x28 in the
+//    characteristics switchbrew documents) map to ranges of a process's memory. nvhost-as-gpu
+//    reserves ranges (AllocSpace) and maps nvmap buffers into them (MapBufferEx).
+//  * Channels: a GPFIFO ring per channel, bound to one address space and a syncpoint.
+//
+// The command processor (GPFIFO, pushbuffers, engine methods) is not implemented yet: Submit
+// reports that as a NEXUS gap instead of dropping the commands.
+#pragma once
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "common/guest_memory.h"
+#include "common/types.h"
+
+namespace nexus::gpu {
+
+constexpr u32 kSyncpointCount = 192;
+
+class Syncpoints {
+public:
+    // A free syncpoint id (never 0: NEXUS keeps id 0 unused so 0 can mean "none"), or 0 if all are taken.
+    u32 Allocate();
+    void Free(u32 id);
+    bool Valid(u32 id) const { return id != 0 && id < kSyncpointCount; }
+    u32 Value(u32 id) const { return Valid(id) ? value_[id] : 0; }
+    // The value the last submitted work will leave the syncpoint at.
+    u32 Max(u32 id) const { return Valid(id) ? max_[id] : 0; }
+    u32 ReserveIncrements(u32 id, u32 n) { if (Valid(id)) max_[id] += n; return Max(id); }
+    void Increment(u32 id);
+    static bool ValueReached(u32 value, u32 threshold) { return static_cast<i32>(value - threshold) >= 0; }
+    bool Reached(u32 id, u32 threshold) const { return ValueReached(Value(id), threshold); }
+    // Called after every increment (nvhost-ctrl's asynchronous waits signal their events from it).
+    std::function<void(u32 id, u32 value)> on_increment;
+
+private:
+    u32 value_[kSyncpointCount] = {};
+    u32 max_[kSyncpointCount] = {};
+    bool used_[kSyncpointCount] = {};
+};
+
+// A GPU virtual address space.
+class AddressSpace {
+public:
+    struct Region { u64 base = 0, size = 0; u32 page_size = 0; };
+    struct Mapping { u64 size = 0; std::shared_ptr<GuestMemory> memory; u64 cpu_addr = 0; u32 kind = 0; };
+
+    AddressSpace();
+    // nvhost-as-gpu's two regions: small pages (4 KiB) and big pages (big_page_size).
+    const Region& small() const { return small_; }
+    const Region& big() const { return big_; }
+    u32 big_page_size() const { return big_.page_size; }
+    // Sets the layout (InitializeEx / ALLOC_AS_EX). False if a range is malformed.
+    bool Configure(u32 big_page_size, u64 va_start, u64 va_split, u64 va_end);
+    bool initialized() const { return initialized_; }
+
+    // Reserves `size` bytes. With `fixed`, at `addr`; otherwise the lowest free range aligned to
+    // `align` in the region whose page size is `page_size`. Returns the address, or 0 on failure.
+    u64 Reserve(u64 size, u32 page_size, u64 align, bool fixed, u64 addr);
+    bool Unreserve(u64 addr, u64 size);
+    // Maps [cpu_addr, cpu_addr+size) of `memory` at `gpu_addr` (or a free address). Returns the GPU
+    // address or 0. A fixed mapping must lie inside a reservation; a free one gets its own.
+    u64 Map(std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u64 size, u32 page_size, u32 kind, bool fixed, u64 gpu_addr);
+    bool Unmap(u64 gpu_addr);
+    const Mapping* Find(u64 gpu_addr, u64* base = nullptr) const;
+    // Copies through the mappings. False if part of the range is not mapped.
+    bool Read(u64 gpu_addr, void* dst, size_t n) const;
+    bool Write(u64 gpu_addr, const void* src, size_t n) const;
+
+private:
+    struct Reservation { u64 size = 0; u32 page_size = 0; bool auto_for_map = false; };
+    bool Free(u64 addr, u64 size) const; // no reservation overlaps
+    bool InsideReservation(u64 addr, u64 size) const;
+    Region small_, big_;
+    bool initialized_ = false;
+    std::map<u64, Reservation> reservations_;
+    std::map<u64, Mapping> mappings_;
+};
+
+struct GpfifoEntry {
+    u64 raw = 0;
+    u64 address() const { return raw & 0xFF'FFFF'FFFCull; }  // entry0 = iova low, entry1 bits 7-0 = iova high
+    u32 words() const { return static_cast<u32>(raw >> 42) & 0x1FFFFF; } // entry1 bits 30-10
+    bool allow_flush() const { return (raw >> 40) & 1; }
+    bool is_push_buffer() const { return (raw >> 41) & 1; }
+    bool sync() const { return (raw >> 63) & 1; }
+};
+
+struct Channel {
+    std::shared_ptr<AddressSpace> address_space;
+    u32 syncpoint = 0;
+    u32 gpfifo_entries = 0;    // set by AllocGpfifoEx2; 0 until then
+    std::set<u32> classes;     // AllocObjCtx class numbers
+    u64 user_data = 0;
+    u32 priority = 0;
+    u32 timeout = 0;
+    bool error_notifier = false;
+    u64 zcull_va = 0;
+    u32 zcull_mode = 0;
+};
+
+class Gpu {
+public:
+    Syncpoints syncpoints;
+    // Runs the entries on the channel. Returns false with `gap` set when it meets something NEXUS
+    // does not implement; the caller stops the guest and reports it.
+    bool Submit(Channel& ch, const std::vector<GpfifoEntry>& entries, std::string& gap);
+    std::mutex lock;
+};
+
+} // namespace nexus::gpu

@@ -54,6 +54,8 @@ struct CmifContext {
     u32 command = 0;
     std::vector<u8> in;             // raw arguments after the 16-byte CMIF header
     u64 client_pid = 0;             // valid when request.send_pid
+    std::vector<ObjectPtr> in_copy; // objects behind the client's copied handles (pseudo-handles resolved)
+    std::vector<ObjectPtr> in_move; // objects behind the client's moved handles (closed in the client)
 
     // ---- reply ----
     Result result = result::Success;

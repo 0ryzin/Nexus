@@ -298,6 +298,14 @@ Built on the existing `mem::AddressSpace` (implemented and tested in an earlier 
   into one or more address spaces. Code memory (svcCreateCodeMemory/ControlCodeMemory) maps the
   same block once writable and once executable, and the write side reports to the recompiler
   through write observers.
+- **Transfer memory (implemented)**: svcCreateTransferMemory keeps the pages where they are. The
+  source gets attribute Locked and the permission given (none, R or RW; switchbrew forbids
+  execute) until the TransferMemory object is destroyed, i.e. when its last handle closes,
+  including the copy a host service holds. The checks on the source (a transferable state, no
+  attribute, RW) and their result codes follow svcMapMemory's and are NEXUS choices.
+  svcMapTransferMemory (for guest-code servers) is not implemented yet. Host services receive
+  copied and moved handles of a request as objects (`CmifContext::in_copy`/`in_move`); a handle
+  that is not open fails the request with InvalidHandle (NEXUS choice, not documented).
 - **Permissions**: user permissions map to `PermR/W/X`. Faults come back from the CPU as aborts
   (section 3.2). Combinations Horizon refuses (switchbrew notes that write-only and execute
   permissions are rejected by svcSetMemoryPermission) are refused in the SVC, before reaching

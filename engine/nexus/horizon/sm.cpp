@@ -3,6 +3,7 @@
 // Commands from https://switchbrew.org/wiki/Services_API: 0 RegisterClient (PID descriptor + reserved
 // u64), 1 GetServiceHandle (service name as a zero-padded u64 -> session handle). RegisterService and
 // UnregisterService (2, 3) serve guest-code servers and are not implemented yet.
+#include "gpu/gpu.h"
 #include "horizon/services.h"
 
 namespace nexus::horizon {
@@ -47,6 +48,8 @@ std::shared_ptr<kernel::ServiceObject> MakeFspSrv(std::shared_ptr<HostConfig> cf
 std::shared_ptr<kernel::ServiceObject> MakeAppletOE(std::shared_ptr<HostConfig> cfg); // am.cpp
 std::shared_ptr<kernel::ServiceObject> MakeTime(const std::string& name);               // time_service.cpp
 std::shared_ptr<kernel::ServiceObject> MakeHid(std::shared_ptr<HostConfig> cfg);      // hid.cpp
+std::shared_ptr<void> MakeNvState(std::shared_ptr<gpu::Gpu> gpu);                        // nvdrv.cpp
+std::shared_ptr<kernel::ServiceObject> MakeNvdrv(const std::string& name, std::shared_ptr<void> state);
 std::shared_ptr<kernel::ServiceObject> MakeSystemService(const std::string& name, std::shared_ptr<HostConfig> cfg); // system_services.cpp
 
 void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg) {
@@ -59,6 +62,11 @@ void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg) {
     k.RegisterService("appletOE", [am] { return am; });
     auto hid = MakeHid(cfg); // one controller state per kernel
     k.RegisterService("hid", [hid] { return hid; });
+    // one GPU per kernel; nvdrv sessions of the application share the driver state
+    auto gpu = std::make_shared<gpu::Gpu>();
+    auto nv = MakeNvState(gpu);
+    for (const char* name : {"nvdrv", "nvdrv:a"})
+        k.RegisterService(name, [nv, n = std::string(name)] { return MakeNvdrv(n, nv); });
     for (const char* name : {"time:u", "time:a", "time:s"})
         k.RegisterService(name, [n = std::string(name)] { return MakeTime(n); });
     for (const char* name : {"apm", "set", "lm", "acc:u0"})

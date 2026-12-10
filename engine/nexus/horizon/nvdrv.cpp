@@ -1,0 +1,757 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// "nvdrv" and "nvdrv:a" (nns::nvdrv::INvDrvServices): the Tegra X1 GPU driver interface. Original
+// NEXUS code written from switchbrew's "NV services" page (commands, ioctl numbers, structure
+// layouts, NvError codes, documented values) and checked against libnx's client code (nv.c and
+// nvidia/ioctl/*.c, ISC) by tests/test_nv.c.
+//
+// Commands: 0 Open(path in an A buffer) -> (fd, NvError); 1 Ioctl(fd, request) with HipcAutoSelect
+// in/out buffers -> NvError; 2 Close(fd); 3 Initialize(transfer memory size; process and transfer
+// memory handles); 4 QueryEvent(fd, event id) -> event; 8 SetAruid(aruid, PID); 11 Ioctl2 (an extra
+// input buffer); 12 Ioctl3 (an extra output buffer); 13 SetGraphicsFirmwareMemoryMarginEnabled.
+//
+// An ioctl request is nr (bits 7-0), type (15-8), size (29-16) and direction (31-30: 1 the client
+// writes the argument, 2 it reads it back). Devices: /dev/nvmap (buffers of process memory),
+// /dev/nvhost-as-gpu (GPU address spaces), /dev/nvhost-ctrl (syncpoints and their events),
+// /dev/nvhost-ctrl-gpu (GPU information), /dev/nvhost-gpu (channels). Anything else, and any ioctl
+// or behaviour switchbrew does not document, is a NEXUS gap: the client stops with it named.
+//
+// NEXUS choices where switchbrew gives no value (each is visible to the guest only as an opaque
+// number or as the result of a misuse): file descriptors start at 1; nvmap handles start at 1 and an
+// object's id is its handle; misuse with no documented result (an unknown fd or handle, a bad
+// range) returns BadValue (11); the default GPU address-space layout is gpu.cpp's.
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "gpu/gpu.h"
+#include "horizon/services.h"
+#include "horizon/table_service.h"
+#include "kernel/kernel.h"
+
+namespace nexus::horizon {
+
+namespace {
+
+using kernel::CmifContext;
+using kernel::HandlerStatus;
+
+enum NvError : u32 {
+    NvSuccess = 0, NvNotImplemented = 1, NvNotSupported = 2, NvNotInitialized = 3, NvBadParameter = 4, NvTimeout = 5,
+    NvInsufficientMemory = 6, NvInvalidState = 8, NvInvalidAddress = 9, NvInvalidSize = 10, NvBadValue = 11,
+    NvAlreadyAllocated = 13, NvBusy = 14, NvSharedMemoryTooSmall = 0x1000,
+};
+
+struct NvMapObject {
+    u32 size = 0;
+    u32 align = 0, heap = 0, flags = 0;
+    u8 kind = 0;
+    u64 addr = 0;
+    bool allocated = false;
+    u32 refs = 1;
+    std::shared_ptr<GuestMemory> memory;
+};
+
+constexpr u32 kEventSlots = 64; // nvhost-ctrl event slots 0x00-0x3F (switchbrew)
+
+struct CtrlEvent {
+    bool registered = false;
+    std::shared_ptr<kernel::ReadableEvent> event;
+    bool armed = false;
+    u32 syncpoint = 0, threshold = 0;
+};
+
+// State one application's nvdrv sessions share.
+struct NvState {
+    std::shared_ptr<gpu::Gpu> gpu;
+    kernel::Kernel* kernel = nullptr;
+    std::map<u32, NvMapObject> nvmap;
+    u32 next_handle = 1;
+    CtrlEvent events[kEventSlots];
+    std::shared_ptr<kernel::TransferMemory> transfer_memory;
+    u32 transfer_memory_size = 0;
+    bool initialized = false;
+    bool firmware_margin = false;
+    struct Zbc { u32 color_ds[4], color_l2[4], depth, format, type; };
+    std::vector<Zbc> zbc;
+};
+
+// One ioctl as a device sees it.
+struct Io {
+    CmifContext& c;
+    u32 nr, type, size, dir;
+    std::vector<u8> arg;       // the argument (size bytes): read from the client, written back
+    std::vector<u8> extra_in;  // Ioctl2's extra input
+    std::vector<u8> extra_out; // Ioctl3's extra output (size the client gave)
+    std::string gap;
+    template <typename T> T Get(size_t off) const { T v{}; if (off + sizeof(T) <= arg.size()) std::memcpy(&v, arg.data() + off, sizeof(T)); return v; }
+    template <typename T> void Put(size_t off, T v) { if (off + sizeof(T) <= arg.size()) std::memcpy(arg.data() + off, &v, sizeof(T)); }
+    bool Need(size_t n) const { return arg.size() >= n; }
+};
+// An ioctl result: an NvError, or a NEXUS gap (gap text in Io).
+constexpr u32 kGap = 0xFFFFFFFFu;
+u32 Gap(Io& io, std::string what) { io.gap = std::move(what); return kGap; }
+
+class Device {
+public:
+    virtual ~Device() = default;
+    virtual const char* Path() const = 0;
+    virtual u32 Ioctl(Io& io) = 0;
+    // QueryEvent for this device; null with a gap when the event id is not one NEXUS implements.
+    virtual std::shared_ptr<kernel::ReadableEvent> Event(u32 id, u32& error, std::string& gap) {
+        (void)id; (void)error;
+        gap = std::string("QueryEvent on ") + Path();
+        return nullptr;
+    }
+};
+using DevicePtr = std::shared_ptr<Device>;
+
+std::string IoName(const Io& io) {
+    char b[64];
+    std::snprintf(b, sizeof b, "ioctl 0x%08X (type 0x%02X nr 0x%02X)", (io.dir << 30) | (io.size << 16) | (io.type << 8) | io.nr, io.type, io.nr);
+    return b;
+}
+
+// ---------------- /dev/nvmap ----------------
+class NvMap final : public Device {
+public:
+    explicit NvMap(std::shared_ptr<NvState> s) : s_(std::move(s)) {}
+    const char* Path() const override { return "/dev/nvmap"; }
+    u32 Ioctl(Io& io) override {
+        if (io.type != 0x01) return Gap(io, std::string(Path()) + " " + IoName(io));
+        switch (io.nr) {
+        case 0x01: { // CREATE {in size, out handle}
+            if (!io.Need(8)) return NvInvalidSize;
+            const u32 size = io.Get<u32>(0);
+            if (size == 0) return NvBadValue;
+            const u32 h = s_->next_handle++;
+            s_->nvmap[h].size = size;
+            io.Put<u32>(4, h);
+            return NvSuccess;
+        }
+        case 0x03: { // FROM_ID {in id, out handle}
+            if (!io.Need(8)) return NvInvalidSize;
+            auto it = s_->nvmap.find(io.Get<u32>(0));
+            if (it == s_->nvmap.end()) return NvBadValue;
+            ++it->second.refs;
+            io.Put<u32>(4, it->first);
+            return NvSuccess;
+        }
+        case 0x04: { // ALLOC {handle, heapmask, flags, align (inout), kind u8, pad[7], addr u64}
+            if (!io.Need(0x20)) return NvInvalidSize;
+            auto it = s_->nvmap.find(io.Get<u32>(0));
+            if (it == s_->nvmap.end()) return NvBadValue;
+            NvMapObject& o = it->second;
+            if (o.allocated) return NvAlreadyAllocated;
+            u32 align = io.Get<u32>(0xC);
+            if (align < 0x1000) align = 0x1000;
+            if (align & (align - 1)) return NvBadValue;
+            const u64 addr = io.Get<u64>(0x18);
+            if (addr == 0) return Gap(io, "nvmap ALLOC without a CPU address (memory from the transfer memory)");
+            if (addr % align) return NvBadValue;
+            o.heap = io.Get<u32>(4);
+            o.flags = io.Get<u32>(8);
+            o.align = align;
+            o.kind = io.Get<u8>(0x10);
+            o.addr = addr;
+            o.memory = io.c.client.memory;
+            o.allocated = true;
+            io.Put<u32>(0xC, align);
+            return NvSuccess;
+        }
+        case 0x05: { // FREE {in handle, pad; out address u64 (0 if not freed yet), size, flags}
+            if (!io.Need(0x18)) return NvInvalidSize;
+            auto it = s_->nvmap.find(io.Get<u32>(0));
+            if (it == s_->nvmap.end()) return NvBadValue;
+            NvMapObject& o = it->second;
+            io.Put<u32>(0x10, o.size);
+            io.Put<u32>(0x14, 0); // flags: WAS_UNCACHED is not tracked separately; NEXUS has no CPU cache model
+            if (--o.refs == 0) {
+                io.Put<u64>(8, o.addr);
+                s_->nvmap.erase(it);
+            } else {
+                io.Put<u64>(8, 0);
+            }
+            return NvSuccess;
+        }
+        case 0x09: { // PARAM {handle, param, out result}
+            if (!io.Need(12)) return NvInvalidSize;
+            auto it = s_->nvmap.find(io.Get<u32>(0));
+            if (it == s_->nvmap.end()) return NvBadValue;
+            const u32 param = io.Get<u32>(4);
+            u32 r = 0;
+            switch (param) {
+            case 1: r = it->second.size; break;
+            case 2: r = it->second.align; break;
+            case 4: r = 0x40000000; break; // HEAP: always 0x40000000 (switchbrew)
+            case 5: r = it->second.kind; break;
+            default: return Gap(io, "nvmap PARAM " + std::to_string(param));
+            }
+            io.Put<u32>(8, r);
+            return NvSuccess;
+        }
+        case 0x0E: { // GET_ID {out id, in handle}
+            if (!io.Need(8)) return NvInvalidSize;
+            const u32 h = io.Get<u32>(4);
+            if (!s_->nvmap.count(h)) return NvBadValue;
+            io.Put<u32>(0, h);
+            return NvSuccess;
+        }
+        default: return Gap(io, std::string(Path()) + " " + IoName(io));
+        }
+    }
+
+private:
+    std::shared_ptr<NvState> s_;
+};
+
+// ---------------- /dev/nvhost-gpu (channel) ----------------
+class ChannelDevice final : public Device {
+public:
+    explicit ChannelDevice(std::shared_ptr<NvState> s) : s_(std::move(s)) {}
+    ~ChannelDevice() override { if (ch.syncpoint) s_->gpu->syncpoints.Free(ch.syncpoint); }
+    const char* Path() const override { return "/dev/nvhost-gpu"; }
+    gpu::Channel ch;
+    u32 nvmap_fd = 0;
+
+    u32 Ioctl(Io& io) override {
+        if (io.type == 0x47 && io.nr == 0x14) { // SET_USER_DATA {u64}
+            if (!io.Need(8)) return NvInvalidSize;
+            ch.user_data = io.Get<u64>(0);
+            return NvSuccess;
+        }
+        if (io.type == 0x47 && io.nr == 0x15) { // GET_USER_DATA {out u64}
+            if (!io.Need(8)) return NvInvalidSize;
+            io.Put<u64>(0, ch.user_data);
+            return NvSuccess;
+        }
+        if (io.type != 0x48) return Gap(io, std::string(Path()) + " " + IoName(io));
+        switch (io.nr) {
+        case 0x01: // SET_NVMAP_FD {fd}: checked by the session (it knows the fds)
+            return NvSuccess;
+        case 0x03: // SET_TIMEOUT {timeout}
+            if (!io.Need(4)) return NvInvalidSize;
+            ch.timeout = io.Get<u32>(0);
+            return NvSuccess;
+        case 0x08: return Submit(io, false); // SUBMIT_GPFIFO
+        case 0x1B: return Submit(io, true);  // KICKOFF_PB (entries in Ioctl2's extra buffer)
+        case 0x09: { // ALLOC_OBJ_CTX {class_num, flags, out obj_id u64}
+            if (!io.Need(16)) return NvInvalidSize;
+            const u32 cls = io.Get<u32>(0);
+            static const u32 kClasses[] = {0x902D, 0xB197, 0xB1C0, 0xA140, 0xB0B5, 0xB06F};
+            bool known = false;
+            for (u32 k : kClasses) known |= k == cls;
+            if (!known) return NvBadValue;
+            // "an address space must be bound first" (switchbrew); the error for it is not documented
+            if (!ch.address_space) return Gap(io, "ALLOC_OBJ_CTX before an address space is bound to the channel");
+            if (ch.classes.count(cls)) return NvAlreadyAllocated;
+            ch.classes.insert(cls);
+            io.Put<u64>(8, 0); // obj_id: ignored by clients, freeing is not supported (switchbrew)
+            return NvSuccess;
+        }
+        case 0x0B: // ZCULL_BIND {gpu_va u64, mode, pad}
+            if (!io.Need(16)) return NvInvalidSize;
+            ch.zcull_va = io.Get<u64>(0);
+            ch.zcull_mode = io.Get<u32>(8);
+            return NvSuccess;
+        case 0x0C: // SET_ERROR_NOTIFIER {offset, size (ignored), mem (enable), reserved}
+            if (!io.Need(0x14)) return NvInvalidSize;
+            ch.error_notifier = io.Get<u32>(0x10) != 0;
+            return NvSuccess;
+        case 0x0D: // SET_PRIORITY {priority}
+            if (!io.Need(4)) return NvInvalidSize;
+            ch.priority = io.Get<u32>(0);
+            return NvSuccess;
+        case 0x17: // GET_ERROR_NOTIFICATION {timestamp, info32, info16, status}: no error has happened
+            if (!io.Need(16)) return NvInvalidSize;
+            io.Put<u64>(0, s_->kernel ? s_->kernel->Ticks() : 0);
+            io.Put<u32>(8, 0);
+            io.Put<u16>(12, 0);
+            io.Put<u16>(14, 0xFFFF); // status: always 0xFFFF (switchbrew)
+            return NvSuccess;
+        case 0x1A: { // ALLOC_GPFIFO_EX2 {num_entries, num_jobs, flags, out fence {id, value}, reserved[3]}
+            if (!io.Need(0x20)) return NvInvalidSize;
+            if (ch.gpfifo_entries) return NvAlreadyAllocated;
+            const u32 n = io.Get<u32>(0);
+            if (n == 0) return NvBadValue;
+            if (!ch.syncpoint) ch.syncpoint = s_->gpu->syncpoints.Allocate();
+            if (!ch.syncpoint) return Gap(io, "no free syncpoint for a new channel");
+            ch.gpfifo_entries = n;
+            io.Put<u32>(0xC, ch.syncpoint);
+            io.Put<u32>(0x10, s_->gpu->syncpoints.Max(ch.syncpoint));
+            return NvSuccess;
+        }
+        default: return Gap(io, std::string(Path()) + " " + IoName(io));
+        }
+    }
+    std::shared_ptr<kernel::ReadableEvent> Event(u32 id, u32& error, std::string& gap) override {
+        // 1 SmException_BptIntReport, 2 SmException_BptPauseReport, 3 ErrorNotifierEvent (switchbrew).
+        // NEXUS raises none of these yet: the events exist and stay clear.
+        (void)gap;
+        if (id < 1 || id > 3) { error = NvBadValue; return nullptr; }
+        auto& e = events_[id];
+        if (!e) e = std::make_shared<kernel::ReadableEvent>();
+        return e;
+    }
+
+private:
+    // {gpfifo u64 (ignored), num_entries, flags (bit0 fence_wait, bit1 fence_get, bit2 hw_format,
+    //  bit3 sync_fence, bit4 suppress_wfi, bit5 skip_buffer_refcounting), fence {id, value} inout,
+    //  entries[] (SUBMIT_GPFIFO) }
+    u32 Submit(Io& io, bool kickoff) {
+        if (!io.Need(0x18)) return NvInvalidSize;
+        const u32 n = io.Get<u32>(8), flags = io.Get<u32>(0xC);
+        const std::vector<u8>& src = kickoff ? io.extra_in : io.arg;
+        const size_t off = kickoff ? 0 : 0x18;
+        if (src.size() < off + size_t{8} * n) return NvInvalidSize;
+        if (!ch.gpfifo_entries || !ch.address_space) return Gap(io, "GPFIFO submission on a channel without a GPFIFO or address space");
+        if (flags & ~0x3Fu) return Gap(io, "SUBMIT_GPFIFO flags 0x" + std::to_string(flags));
+        if (flags & (1u << 3)) return Gap(io, "SUBMIT_GPFIFO with sync_fence (fence file descriptors)");
+        if (flags & 1u) { // fence_wait: the work waits for the fence first
+            const u32 id = io.Get<u32>(0x10), value = io.Get<u32>(0x14);
+            if (!s_->gpu->syncpoints.Valid(id)) return NvBadValue;
+            if (!s_->gpu->syncpoints.Reached(id, value))
+                return Gap(io, "GPFIFO submission waits on syncpoint " + std::to_string(id) + " value " + std::to_string(value) +
+                                   " that no pending NEXUS work will reach");
+        }
+        std::vector<gpu::GpfifoEntry> entries(n);
+        for (u32 i = 0; i < n; ++i) std::memcpy(&entries[i].raw, src.data() + off + 8 * i, 8);
+        std::string gap;
+        if (!s_->gpu->Submit(ch, entries, gap)) return Gap(io, gap);
+        if (flags & 2u) { // fence_get: the channel's syncpoint after this work
+            // The driver appends one syncpoint increment after the submitted work (NEXUS executes the
+            // work synchronously, so the increment has happened when the ioctl returns).
+            s_->gpu->syncpoints.ReserveIncrements(ch.syncpoint, 1);
+            s_->gpu->syncpoints.Increment(ch.syncpoint);
+            io.Put<u32>(0x10, ch.syncpoint);
+            io.Put<u32>(0x14, s_->gpu->syncpoints.Max(ch.syncpoint));
+        }
+        return NvSuccess;
+    }
+    std::shared_ptr<NvState> s_;
+    std::shared_ptr<kernel::ReadableEvent> events_[4];
+};
+
+// ---------------- /dev/nvhost-as-gpu ----------------
+class AsGpu final : public Device {
+public:
+    explicit AsGpu(std::shared_ptr<NvState> s) : s_(std::move(s)), as_(std::make_shared<gpu::AddressSpace>()) {}
+    const char* Path() const override { return "/dev/nvhost-as-gpu"; }
+    std::function<ChannelDevice*(u32 fd)> find_channel;
+
+    u32 Ioctl(Io& io) override {
+        if (io.type != 0x41) return Gap(io, std::string(Path()) + " " + IoName(io));
+        switch (io.nr) {
+        case 0x01: { // BIND_CHANNEL {fd}
+            if (!io.Need(4)) return NvInvalidSize;
+            ChannelDevice* ch = find_channel ? find_channel(io.Get<u32>(0)) : nullptr;
+            if (!ch) return NvBadValue;
+            ch->ch.address_space = as_;
+            return NvSuccess;
+        }
+        case 0x02: { // ALLOC_SPACE {pages, page_size, flags (bit0 fixed, bit1 sparse), pad, offset/align u64}
+            if (!io.Need(0x18)) return NvInvalidSize;
+            if (!Init()) return NvNotInitialized;
+            const u32 pages = io.Get<u32>(0), page_size = io.Get<u32>(4), flags = io.Get<u32>(8);
+            if (flags & ~3u) return Gap(io, "ALLOC_SPACE flags " + std::to_string(flags));
+            const u64 at = as_->Reserve(u64{pages} * page_size, page_size, io.Get<u64>(0x10), flags & 1, io.Get<u64>(0x10));
+            if (!at) return NvBadValue;
+            io.Put<u64>(0x10, at);
+            return NvSuccess;
+        }
+        case 0x03: { // FREE_SPACE {offset u64, pages, page_size}
+            if (!io.Need(16)) return NvInvalidSize;
+            return as_->Unreserve(io.Get<u64>(0), u64{io.Get<u32>(8)} * io.Get<u32>(12)) ? NvSuccess : NvBadValue;
+        }
+        case 0x05: // UNMAP_BUFFER {offset u64}
+            if (!io.Need(8)) return NvInvalidSize;
+            return as_->Unmap(io.Get<u64>(0)) ? NvSuccess : NvBadValue;
+        case 0x06: return MapBufferEx(io);
+        case 0x08: { // GET_VA_REGIONS {not_used u64, bufsize (inout), pad, regions[2] {offset u64, page_size, pad, pages u64}}
+            if (!io.Need(0x40)) return NvInvalidSize;
+            if (!Init()) return NvNotInitialized;
+            io.Put<u32>(8, 0x30); // forced to 2 * sizeof(va_region)
+            const gpu::AddressSpace::Region* r[2] = {&as_->small(), &as_->big()};
+            for (int i = 0; i < 2; ++i) {
+                io.Put<u64>(0x10 + 0x18 * i, r[i]->base);
+                io.Put<u32>(0x18 + 0x18 * i, r[i]->page_size);
+                io.Put<u32>(0x1C + 0x18 * i, 0);
+                io.Put<u64>(0x20 + 0x18 * i, r[i]->size / r[i]->page_size);
+            }
+            // Ioctl3 clients take the regions from the extra output buffer
+            if (!io.extra_out.empty()) std::memcpy(io.extra_out.data(), io.arg.data() + 0x10, std::min<size_t>(io.extra_out.size(), 0x30));
+            return NvSuccess;
+        }
+        case 0x09: { // ALLOC_AS_EX / INITIALIZE_EX
+            // switchbrew: {big_page_size, as_fd (ignored), flags, reserved, va_range_start, va_range_end,
+            // va_range_split}. libnx's layout puts flags (1) first and the big page size third; both are
+            // accepted: the first valid big page size of the two words is used, 0 means the default.
+            if (!io.Need(0x28)) return NvInvalidSize;
+            if (as_->initialized()) return NvAlreadyAllocated;
+            const u32 w0 = io.Get<u32>(0), w2 = io.Get<u32>(8);
+            auto valid = [](u32 v) { return v == 0x10000 || v == 0x20000; };
+            u32 big = valid(w0) ? w0 : (w0 <= 1 && (valid(w2) || w2 == 0)) ? w2 : ~0u;
+            if (big == ~0u) return NvBadValue;
+            if (big == 0) big = 0x20000;
+            const u64 start = io.Get<u64>(0x10), end = io.Get<u64>(0x18), split = io.Get<u64>(0x20);
+            bool ok;
+            if (start == 0 && end == 0 && split == 0) ok = as_->Configure(big, as_->small().base, as_->big().base, as_->big().base + as_->big().size);
+            else ok = as_->Configure(big, start, split, end);
+            return ok ? NvSuccess : NvBadValue;
+        }
+        default: return Gap(io, std::string(Path()) + " " + IoName(io));
+        }
+    }
+
+private:
+    bool Init() { return as_->initialized(); }
+    // {flags (bit0 fixed offset, bit2 cacheable, bit8 modify), kind (-1 default), nvmap handle,
+    //  page_size (inout, 0 = don't care), buffer_offset u64, mapping_size u64, offset u64 (inout)}
+    u32 MapBufferEx(Io& io) {
+        if (!io.Need(0x28)) return NvInvalidSize;
+        if (!Init()) return NvNotInitialized;
+        const u32 flags = io.Get<u32>(0), kind = io.Get<u32>(4), handle = io.Get<u32>(8);
+        u32 page_size = io.Get<u32>(0xC);
+        const u64 buffer_offset = io.Get<u64>(0x10);
+        u64 size = io.Get<u64>(0x18);
+        if (flags & 0x100) return Gap(io, "MAP_BUFFER_EX with the modify flag (remapping an existing mapping)");
+        if (flags & ~0x105u) return Gap(io, "MAP_BUFFER_EX flags " + std::to_string(flags));
+        auto it = s_->nvmap.find(handle);
+        if (it == s_->nvmap.end() || !it->second.allocated) return NvBadValue;
+        const NvMapObject& o = it->second;
+        if (size == 0) size = o.size > buffer_offset ? o.size - buffer_offset : 0;
+        if (size == 0 || buffer_offset + size > o.size || buffer_offset + size < buffer_offset) return NvBadValue;
+        if (size & 0xFFF) return Gap(io, "MAP_BUFFER_EX of an unaligned size (the console panics, switchbrew)");
+        if (page_size == 0) page_size = (size % as_->big_page_size()) == 0 ? as_->big_page_size() : 0x1000;
+        if (page_size != 0x1000 && page_size != as_->big_page_size()) return NvBadValue;
+        const u64 at = as_->Map(o.memory, o.addr + buffer_offset, size, page_size, kind == 0xFFFFFFFFu ? o.kind : kind, flags & 1, io.Get<u64>(0x20));
+        if (!at) return NvBadValue;
+        io.Put<u32>(0xC, page_size);
+        io.Put<u64>(0x20, at);
+        return NvSuccess;
+    }
+    std::shared_ptr<NvState> s_;
+    std::shared_ptr<gpu::AddressSpace> as_;
+};
+
+// ---------------- /dev/nvhost-ctrl ----------------
+class Ctrl final : public Device {
+public:
+    explicit Ctrl(std::shared_ptr<NvState> s) : s_(std::move(s)) {}
+    const char* Path() const override { return "/dev/nvhost-ctrl"; }
+    u32 Ioctl(Io& io) override {
+        if (io.type != 0x00) return Gap(io, std::string(Path()) + " " + IoName(io));
+        gpu::Syncpoints& sp = s_->gpu->syncpoints;
+        switch (io.nr) {
+        case 0x14: // SYNCPT_READ {id, out value}
+            if (!io.Need(8)) return NvInvalidSize;
+            if (!sp.Valid(io.Get<u32>(0))) return NvBadValue;
+            io.Put<u32>(4, sp.Value(io.Get<u32>(0)));
+            return NvSuccess;
+        case 0x15: // SYNCPT_INCR {id}
+            if (!io.Need(4)) return NvInvalidSize;
+            if (!sp.Valid(io.Get<u32>(0))) return NvBadValue;
+            sp.Increment(io.Get<u32>(0));
+            return NvSuccess;
+        case 0x16: { // SYNCPT_WAIT {id, thresh, timeout}
+            if (!io.Need(12)) return NvInvalidSize;
+            const u32 id = io.Get<u32>(0), th = io.Get<u32>(4);
+            if (!sp.Valid(id)) return NvBadValue;
+            if (sp.Reached(id, th)) return NvSuccess;
+            if (io.Get<u32>(8) == 0) return NvTimeout;
+            return WouldBlock(io, id, th);
+        }
+        case 0x1C: { // EVENT_SIGNAL {event slot}: completes the slot's pending wait
+            if (!io.Need(4)) return NvInvalidSize;
+            const u32 slot = io.Get<u32>(0) & 0xFF;
+            if (slot >= kEventSlots || !s_->events[slot].registered) return NvBadValue;
+            s_->events[slot].armed = false;
+            s_->kernel->SignalEvent(*s_->events[slot].event);
+            return NvSuccess;
+        }
+        case 0x1D:   // EVENT_WAIT {syncpt id, thresh, timeout (s32), value inout (in: event slot)}
+        case 0x1E: { // EVENT_WAIT_ASYNC {syncpt id, thresh, timeout, event slot}
+            if (!io.Need(16)) return NvInvalidSize;
+            const u32 id = io.Get<u32>(0), th = io.Get<u32>(4);
+            const i32 timeout = io.Get<i32>(8);
+            const u32 slot = io.Get<u32>(12) & 0xFF;
+            if (!sp.Valid(id)) return NvBadValue;
+            if (sp.Reached(id, th)) {
+                io.Put<u32>(12, sp.Value(id));
+                return NvSuccess;
+            }
+            // Not reached. switchbrew: Timeout, with value = slot | (syncpt id & 0xFFF) << 16 | valid << 28.
+            // The asynchronous form arms the slot's event, signaled when the syncpoint gets there.
+            if (io.nr == 0x1E || timeout == 0) {
+                if (slot >= kEventSlots || !s_->events[slot].registered) return NvBadValue;
+                if (io.nr == 0x1E) {
+                    CtrlEvent& e = s_->events[slot];
+                    e.armed = true;
+                    e.syncpoint = id;
+                    e.threshold = th;
+                }
+                if (io.nr == 0x1D) io.Put<u32>(12, slot | ((id & 0xFFF) << 16) | (1u << 28));
+                return NvTimeout;
+            }
+            return WouldBlock(io, id, th);
+        }
+        case 0x1F:   // EVENT_REGISTER {slot}
+        case 0x20: { // EVENT_UNREGISTER {slot}
+            if (!io.Need(4)) return NvInvalidSize;
+            const u32 slot = io.Get<u32>(0);
+            if (slot >= kEventSlots) return NvBadValue;
+            CtrlEvent& e = s_->events[slot];
+            if (io.nr == 0x1F) {
+                if (e.registered) return NvAlreadyAllocated;
+                e = CtrlEvent{};
+                e.registered = true;
+                e.event = std::make_shared<kernel::ReadableEvent>();
+            } else {
+                if (!e.registered) return NvBadValue;
+                if (e.armed) return NvBusy;
+                e = CtrlEvent{};
+            }
+            return NvSuccess;
+        }
+        default: return Gap(io, std::string(Path()) + " " + IoName(io));
+        }
+    }
+    // QueryEvent: (1 << 28) | (syncpoint << 16) | slot (libnx's NV_EVENT_ID_CTRL__SYNCPT)
+    std::shared_ptr<kernel::ReadableEvent> Event(u32 id, u32& error, std::string& gap) override {
+        (void)gap;
+        const u32 slot = id & 0xFFFF;
+        if (!(id >> 28 & 1) || slot >= kEventSlots || !s_->events[slot].registered) { error = NvBadValue; return nullptr; }
+        return s_->events[slot].event;
+    }
+
+private:
+    u32 WouldBlock(Io& io, u32 id, u32 th) {
+        return Gap(io, "a blocking wait for syncpoint " + std::to_string(id) + " to reach " + std::to_string(th) + " (at " +
+                           std::to_string(s_->gpu->syncpoints.Value(id)) + "): no pending NEXUS work will increment it");
+    }
+    std::shared_ptr<NvState> s_;
+};
+
+// ---------------- /dev/nvhost-ctrl-gpu ----------------
+class CtrlGpu final : public Device {
+public:
+    explicit CtrlGpu(std::shared_ptr<NvState> s) : s_(std::move(s)) {}
+    const char* Path() const override { return "/dev/nvhost-ctrl-gpu"; }
+    u32 Ioctl(Io& io) override {
+        if (io.type != 0x47) return Gap(io, std::string(Path()) + " " + IoName(io));
+        switch (io.nr) {
+        case 0x02: { // ZCULL_GET_INFO: the values switchbrew and libnx document for the console
+            if (!io.Need(40)) return NvInvalidSize;
+            const u32 v[10] = {0x20, 0x20, 0x400, 0x800, 0x20, 0x20, 0xC0, 0x20, 0x40, 0x10};
+            for (int i = 0; i < 10; ++i) io.Put<u32>(4 * i, v[i]);
+            return NvSuccess;
+        }
+        case 0x03: { // ZBC_SET_TABLE {color_ds[4], color_l2[4], depth, format, type}: kept for the renderer
+            if (!io.Need(44)) return NvInvalidSize;
+            NvState::Zbc z{};
+            std::memcpy(&z, io.arg.data(), sizeof z);
+            if (z.type != 1 && z.type != 2) return NvBadValue;
+            s_->zbc.push_back(z);
+            return NvSuccess;
+        }
+        case 0x05: { // GET_CHARACTERISTICS {buf_size u64 (inout, set to 0xA0), buf_addr u64, characteristics}
+            if (!io.Need(0x10 + 0xA0)) return NvInvalidSize;
+            io.Put<u64>(0, 0xA0);
+            u8* g = io.arg.data() + 0x10;
+            std::memset(g, 0, 0xA0);
+            auto w32 = [&](size_t o, u32 v) { std::memcpy(g + o, &v, 4); };
+            auto w64 = [&](size_t o, u64 v) { std::memcpy(g + o, &v, 8); };
+            // GM20B values as documented on switchbrew (NVGPU_GPU_IOCTL_GET_CHARACTERISTICS)
+            w32(0x00, 0x120); w32(0x04, 0xB); w32(0x08, 0xA1); w32(0x0C, 1);
+            w64(0x10, 0x40000); w64(0x18, 0);
+            w32(0x20, 2); w32(0x24, 0x20); w32(0x28, 0x20000); w32(0x2C, 0x20000); w32(0x30, 0x1B); w32(0x34, 0x30000);
+            w32(0x38, 1); w32(0x3C, 0x503); w32(0x40, 0x503); w32(0x44, 0x80); w32(0x48, 0x28); w32(0x4C, 0);
+            w64(0x50, 0x55);
+            w32(0x58, 0x902D); w32(0x5C, 0xB197); w32(0x60, 0xB1C0); w32(0x64, 0xB06F); w32(0x68, 0xA140); w32(0x6C, 0xB0B5);
+            w32(0x70, 1); w32(0x74, 0); w32(0x78, 2); w32(0x7C, 1); w32(0x80, 0); w32(0x84, 1); w32(0x88, 0x21D70); w32(0x8C, 0);
+            w64(0x90, 0x6230326D67ull); w64(0x98, 0);
+            if (!io.extra_out.empty()) std::memcpy(io.extra_out.data(), g, std::min<size_t>(io.extra_out.size(), 0xA0));
+            return NvSuccess;
+        }
+        case 0x06: { // GET_TPC_MASKS {mask_buf_size, reserved[3], out mask_buf u64: one u32 TPC mask per GPC}
+            if (!io.Need(0x18)) return NvInvalidSize;
+            // One GPC with two TPCs (num_gpc 1, num_tpc_per_gpc 2 in the characteristics).
+            io.Put<u32>(0x10, 0x3);
+            io.Put<u32>(0x14, 0);
+            if (io.extra_out.size() >= 4) { const u32 m = 0x3; std::memcpy(io.extra_out.data(), &m, 4); }
+            return NvSuccess;
+        }
+        case 0x1C: { // GET_GPU_TIME {out timestamp (PTIMER: 1 tick = 1.625 ns, switchbrew), reserved}
+            if (!io.Need(16)) return NvInvalidSize;
+            // 19.2 MHz system ticks -> ns (x 625/12) -> PTIMER ticks (/ 1.625): x 1250/39
+            const u64 t = s_->kernel->Ticks();
+            io.Put<u64>(0, t / 39 * 1250 + (t % 39) * 1250 / 39);
+            io.Put<u64>(8, 0);
+            return NvSuccess;
+        }
+        default: return Gap(io, std::string(Path()) + " " + IoName(io));
+        }
+    }
+
+private:
+    std::shared_ptr<NvState> s_;
+};
+
+// ---------------- the service ----------------
+class NvDrv final : public kernel::ServiceObject {
+public:
+    NvDrv(std::string name, std::shared_ptr<NvState> s) : name_(std::move(name)), s_(std::move(s)) {}
+    const char* Name() const override { return name_.c_str(); }
+
+    HandlerStatus Dispatch(CmifContext& c) override {
+        if (!s_->kernel) {
+            s_->kernel = &c.kernel;
+            std::weak_ptr<NvState> w = s_;
+            s_->gpu->syncpoints.on_increment = [w](u32 id, u32 value) {
+                auto s = w.lock();
+                if (!s) return;
+                for (CtrlEvent& e : s->events)
+                    if (e.armed && e.syncpoint == id && gpu::Syncpoints::ValueReached(value, e.threshold)) {
+                        e.armed = false;
+                        s->kernel->SignalEvent(*e.event);
+                    }
+            };
+        }
+        switch (c.command) {
+        case 0: return Open(c);
+        case 1: return DoIoctl(c, 0);
+        case 11: return DoIoctl(c, 2);
+        case 12: return DoIoctl(c, 3);
+        case 2: { // Close(fd) -> error
+            u32 fd = 0;
+            if (!c.In(0, fd)) return c.Gap("nvdrv Close without an fd");
+            c.Out<u32>(fds_.erase(fd) ? NvSuccess : NvBadValue);
+            return HandlerStatus::Replied;
+        }
+        case 3: { // Initialize(transfer memory size) + process and transfer memory handles
+            u32 size = 0;
+            if (!c.In(0, size) || c.in_copy.size() != 2) return c.Gap("nvdrv Initialize without its size and two handles");
+            auto tm = std::dynamic_pointer_cast<kernel::TransferMemory>(c.in_copy[1]);
+            if (!tm || c.in_copy[0]->type() != kernel::ObjectType::Process) return c.Gap("nvdrv Initialize: handles are not a process and a transfer memory");
+            if (tm->size < size) return c.Gap("nvdrv Initialize: transfer memory smaller than the size given");
+            s_->transfer_memory = tm;
+            s_->transfer_memory_size = size;
+            s_->initialized = true;
+            c.Out<u32>(NvSuccess);
+            return HandlerStatus::Replied;
+        }
+        case 4: { // QueryEvent(fd, event id) -> copy handle, error
+            u32 fd = 0, id = 0;
+            if (!c.In(0, fd) || !c.In(4, id)) return c.Gap("nvdrv QueryEvent arguments");
+            auto it = fds_.find(fd);
+            if (it == fds_.end()) { c.Out<u32>(NvBadValue); return HandlerStatus::Replied; }
+            u32 error = NvSuccess;
+            std::string gap;
+            auto ev = it->second->Event(id, error, gap);
+            if (!ev && !gap.empty()) return c.Gap(gap);
+            if (ev) c.out_copy.push_back(ev);
+            c.Out<u32>(error);
+            return HandlerStatus::Replied;
+        }
+        case 8: // SetAruid(aruid) with the client's PID
+            if (!c.request.send_pid) return c.Gap("nvdrv SetAruid without a PID descriptor");
+            c.Out<u32>(NvSuccess);
+            return HandlerStatus::Replied;
+        case 13: { // SetGraphicsFirmwareMemoryMarginEnabled(bool)
+            u8 v = 0;
+            if (!c.In(0, v)) return c.Gap("SetGraphicsFirmwareMemoryMarginEnabled argument");
+            s_->firmware_margin = v != 0;
+            return HandlerStatus::Replied;
+        }
+        default: return HandlerStatus::NotImplemented;
+        }
+    }
+
+private:
+    HandlerStatus Open(CmifContext& c) {
+        std::vector<u8> b;
+        if (!c.ReadInBuffer(0, b, true)) return c.Gap("nvdrv Open: the path buffer is not readable");
+        const std::string path(reinterpret_cast<const char*>(b.data()), strnlen(reinterpret_cast<const char*>(b.data()), b.size()));
+        // switchbrew documents no result for Open before Initialize, so NEXUS reports it.
+        if (!s_->initialized) return c.Gap("nvdrv Open(\"" + path + "\") before Initialize");
+        DevicePtr d;
+        if (path == "/dev/nvmap") d = std::make_shared<NvMap>(s_);
+        else if (path == "/dev/nvhost-ctrl") d = std::make_shared<Ctrl>(s_);
+        else if (path == "/dev/nvhost-ctrl-gpu") d = std::make_shared<CtrlGpu>(s_);
+        else if (path == "/dev/nvhost-gpu") d = std::make_shared<ChannelDevice>(s_);
+        else if (path == "/dev/nvhost-as-gpu") {
+            auto as = std::make_shared<AsGpu>(s_);
+            as->find_channel = [this](u32 fd) -> ChannelDevice* {
+                auto it = fds_.find(fd);
+                return it == fds_.end() ? nullptr : dynamic_cast<ChannelDevice*>(it->second.get());
+            };
+            d = as;
+        } else {
+            return c.Gap("nvdrv device \"" + path + "\" is not implemented in NEXUS");
+        }
+        const u32 fd = next_fd_++;
+        fds_[fd] = d;
+        c.Out<u32>(fd);
+        c.Out<u32>(NvSuccess);
+        c.kernel.Trace("nvdrv: opened " + path + " as fd " + std::to_string(fd));
+        return HandlerStatus::Replied;
+    }
+
+    // form 0: Ioctl (in, out); 2: Ioctl2 (in, extra in, out); 3: Ioctl3 (in, out, extra out)
+    HandlerStatus DoIoctl(CmifContext& c, int form) {
+        u32 fd = 0, request = 0;
+        if (!c.In(0, fd) || !c.In(4, request)) return c.Gap("nvdrv Ioctl arguments");
+        Io io{c, request & 0xFF, (request >> 8) & 0xFF, (request >> 16) & 0x3FFF, request >> 30, {}, {}, {}, {}};
+        auto it = fds_.find(fd);
+        if (it == fds_.end()) { c.Out<u32>(NvBadValue); return HandlerStatus::Replied; }
+        io.arg.assign(io.size, 0);
+        if (io.dir & 1) {
+            std::vector<u8> in;
+            if (!c.ReadAutoBuffer(0, in)) return c.Gap("nvdrv Ioctl input buffer not readable");
+            std::memcpy(io.arg.data(), in.data(), std::min(in.size(), io.arg.size()));
+        }
+        if (form == 2 && !c.ReadAutoBuffer(1, io.extra_in)) return c.Gap("nvdrv Ioctl2 extra buffer not readable");
+        if (form == 3) io.extra_out.assign(static_cast<size_t>(std::min<u64>(c.AutoBufferSize(1, true), 1u << 20)), 0);
+        // Ioctl via the cloned session (libnx routes some requests there) reaches the same object
+        if (io.type == 0x48 && io.nr == 0x01) { // SET_NVMAP_FD: the fd must be an nvmap
+            const u32 nfd = io.Get<u32>(0);
+            auto n = fds_.find(nfd);
+            if (n == fds_.end() || !dynamic_cast<NvMap*>(n->second.get())) { c.Out<u32>(NvBadValue); return HandlerStatus::Replied; }
+            if (auto* ch = dynamic_cast<ChannelDevice*>(it->second.get())) ch->nvmap_fd = nfd;
+        }
+        const u32 err = it->second->Ioctl(io);
+        if (err == kGap) return c.Gap(std::string(it->second->Path()) + ": " + io.gap);
+        if (err == NvSuccess) {
+            size_t n = 0;
+            if ((io.dir & 2) && !c.WriteAutoBuffer(0, io.arg.data(), io.arg.size(), &n)) return c.Gap("nvdrv Ioctl output buffer not writable");
+            if (form == 3 && !io.extra_out.empty() && !c.WriteAutoBuffer(1, io.extra_out.data(), io.extra_out.size(), &n))
+                return c.Gap("nvdrv Ioctl3 extra output buffer not writable");
+        } else if ((io.dir & 2) && io.nr == 0x1D && io.type == 0) {
+            size_t n = 0; // EVENT_WAIT's failure value goes back to the client
+            c.WriteAutoBuffer(0, io.arg.data(), io.arg.size(), &n);
+        }
+        c.Out<u32>(err);
+        return HandlerStatus::Replied;
+    }
+
+    std::string name_;
+    std::shared_ptr<NvState> s_;
+    std::map<u32, DevicePtr> fds_;
+    u32 next_fd_ = 1;
+};
+
+} // namespace
+
+std::shared_ptr<void> MakeNvState(std::shared_ptr<gpu::Gpu> gpu) {
+    auto s = std::make_shared<NvState>();
+    s->gpu = std::move(gpu);
+    return s;
+}
+std::shared_ptr<kernel::ServiceObject> MakeNvdrv(const std::string& name, std::shared_ptr<void> state) {
+    return std::make_shared<NvDrv>(name, std::static_pointer_cast<NvState>(state));
+}
+
+} // namespace nexus::horizon

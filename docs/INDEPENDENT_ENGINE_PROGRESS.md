@@ -12,7 +12,7 @@ that runs games. It is not modified by this programme until a replacement assess
 ## Current position
 
 - **Branch** `android-dev`. Programme started at `672787f` (2026-12-09).
-- **Current step:** 3, dynamic recompiler, at its first stopping point: AArch64 and AArch32 front ends, register allocation, TLB memory path, kernel integration for both states; differential and mutation tested and benchmarked. Native FP/SIMD, block linking and the persistent cache are deferred (see Decisions). Now: step 4 (services, filesystem, loaders).
+- **Current step:** 5, GPU. Step 3 (recompiler) is at its first stopping point (native FP/SIMD, block linking and the persistent cache deferred, see Decisions); step 4 (services, filesystem, loaders) has its first commercial-start-up set. Now: step 5a done (nvdrv), 5b next (vi and the buffer queue).
 - **Next files and tasks:** see "Step 2".
 
 ## Order of work
@@ -213,8 +213,27 @@ workspace has none.
   NEXUS, layout checked against libnx's hid.h; connected controller per console state; 5 ms
   updates via kernel host timers; input hook for the front end). Kernel: shared memory objects,
   svcMapSharedMemory/svcUnmapSharedMemory, host timers, host-signalled events.
-- [ ] Next: the GPU path (nvdrv, vi, nvnflinger/IHOSBinderDriver), pl (shared fonts need the user's
-  firmware).
+- [ ] Later: pl (shared fonts need the user's firmware); further services as real titles report
+  them as gaps.
+
+## Step 5 (current): GPU
+
+ETA given 10 Dec 2026 (session time, rough): a. nvdrv and transfer memory ~4-6 h; b. vi and the
+IHOSBinderDriver buffer queue with a 60 Hz vsync ~4-6 h; c. command processor (GPU MMU, GPFIFO and
+pushbuffers, Maxwell 3D state, DMA, inline-to-memory, 2D, semaphores) ~2-3 days; d. Maxwell
+shader compiler to SPIR-V ~1-2 weeks; e. Vulkan renderer, validated in CI with lavapipe and
+spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
+
+- [x] a. Kernel: svcCreateTransferMemory (source locked with the given permission until the last
+  handle closes; guest test, 55/55 on AArch64, ARM and Thumb, interpreter and JIT); requests carry
+  copied and moved handles to host services. `engine/nexus/gpu`: syncpoints, GPU address spaces,
+  channels. nvdrv/nvdrv:a with /dev/nvmap, nvhost-as-gpu, nvhost-ctrl (syncpoints, event slots,
+  asynchronous waits signalled on increment), nvhost-ctrl-gpu (GM20B characteristics), nvhost-gpu
+  (channel set-up, GPFIFO submission with fences). 76 checks through libnx's own ioctl code
+  (`tests/test_nv.c`), 23 in `test_gpu`; mutation-checked. GPFIFO entries are reported as a gap
+  until step c. docs/stage2/GPU.md.
+- [ ] b. vi / IHOSBinderDriver / buffer queue, vsync.
+- [ ] c. command processor.
 
 ## Decisions taken (and why)
 
@@ -238,6 +257,9 @@ workspace has none.
 - Scheduler phase 1 is deterministic and single host thread (KERNEL.md section 9).
 
 ## Tests run (latest)
+
+- Step 5a (local): 38/38 ctest Release (clang), 37/37 ASan+UBSan (GCC, which also builds libnx's
+  nvchannel.c); `ipc_vs_libnx` 247 checks; guest_kernel 55/55 in every mode.
 
 - Step 2, 32-bit processes (local): 18/18 ctest Release; 17/17 ASan+UBSan. CI `a56f011` green.
 - Step 2, NEON (local): 16/16 ctest Release; 15/15 ASan+UBSan (GCC). CI for `2073a68` (VFP):

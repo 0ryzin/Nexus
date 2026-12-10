@@ -473,6 +473,36 @@ struct SvcImpl {
         return Done(c, result::Success);
     }
 
+    // svcCreateTransferMemory(addr, size, perm) -> handle. switchbrew SVC page: the source is
+    // reprotected with `perm` (no execute) and gets attribute bit 0 (Locked) until every handle to the
+    // object is closed. The checks on the source (a state that allows transfer, no attribute, RW) and
+    // the result codes chosen for them are NEXUS choices following svcMapMemory's.
+    SvcStatus CreateTransferMemory(SvcCall& c) {
+        const u64 addr = c.X(1), size = c.X(2);
+        const u32 perm = c.W(3);
+        Process& p = P(c);
+        if (addr & mem::kPageMask) return Done(c, result::InvalidAddress);
+        if (size == 0 || (size & mem::kPageMask) || addr + size < addr) return Done(c, result::InvalidSize);
+        if (perm != mem::PermNone && perm != mem::PermR && perm != mem::PermRW) return Done(c, result::InvalidNewMemoryPermission);
+        mem::RegionInfo r;
+        if (!RangeState(p, addr, size, r) || !r.mapped || !(memstate::StateOf(r.tag) & memstate::FlagCanTransfer) ||
+            memstate::AttrOf(r.tag) || r.perm != mem::PermRW)
+            return Done(c, result::InvalidCurrentMemory);
+        auto tm = std::make_shared<TransferMemory>();
+        tm->owner = std::static_pointer_cast<Process>(p.shared_from_this());
+        tm->address = addr;
+        tm->size = size;
+        tm->perm = static_cast<u8>(perm);
+        tm->state = memstate::StateOf(r.tag);
+        Handle h = 0;
+        if (Result e = p.handles.Add(tm, &h); !e.ok()) return Done(c, e);
+        p.memory->Retag(addr, size, memstate::TagOf(tm->state, memstate::AttrLocked));
+        p.memory->Protect(addr, size, tm->perm);
+        c.SetResult(result::Success);
+        c.OutW(1, h);
+        return SvcStatus::Done;
+    }
+
     // ---------------- information, debug, process ----------------
     SvcStatus GetSystemTick(SvcCall& c) {
         c.OutX(0, k.Ticks());
@@ -605,6 +635,7 @@ void RegisterSvcs(Kernel& k, SvcTable& t) {
     reg(0x12, &SvcImpl::ClearEvent);
     reg(0x13, &SvcImpl::MapSharedMemory);
     reg(0x14, &SvcImpl::UnmapSharedMemory);
+    reg(0x15, &SvcImpl::CreateTransferMemory);
     reg(0x16, &SvcImpl::CloseHandle);
     reg(0x17, &SvcImpl::ResetSignal);
     reg(0x18, &SvcImpl::WaitSynchronization);
@@ -624,6 +655,13 @@ void RegisterSvcs(Kernel& k, SvcTable& t) {
     reg(0x34, &SvcImpl::WaitForAddress);
     reg(0x35, &SvcImpl::SignalToAddress);
     reg(0x45, &SvcImpl::CreateEvent);
+}
+
+TransferMemory::~TransferMemory() {
+    auto p = owner.lock();
+    if (!p || !p->memory) return;
+    p->memory->Retag(address, size, memstate::TagOf(state, 0));
+    p->memory->Protect(address, size, mem::PermRW);
 }
 
 } // namespace nexus::kernel

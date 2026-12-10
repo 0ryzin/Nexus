@@ -7,3 +7,5 @@
 #define MAKERESULT(module, description) ((((module) & 0x1FF)) | ((description) & 0x1FFF) << 9)
 enum { Module_Libnx = 345 };
 enum { LibnxError_InvalidCmifOutHeader = 15 };
+// libnx's LibnxError values used by nvidia/ioctl/*.c (their numbers in libnx's enum)
+enum { LibnxError_OutOfMemory = 2, LibnxError_BadInput = 11, LibnxError_IncompatSysVer = 37 };

@@ -274,6 +274,16 @@ int nx_main(Handle main_thread) {
     *(volatile u32*)(alias + 0x40) = 0xC0FFEE;
     r = svcUnmapMemory(alias, heap_addr + 0x200000, 0x10000);
     CHECK(r == 0 && *(volatile u32*)(heap_addr + 0x200040) == 0xC0FFEE, "UnmapMemory: source sees the alias's write", r, *(volatile u32*)(heap_addr + 0x200040));
+    // svcCreateTransferMemory: the source is locked with the given permission until the handle closes
+    Handle tmem = 0, ignored_h = 0;
+    r = svcCreateTransferMemory(&tmem, heap_addr + 0x210000, 0x10000, 0);
+    svcQueryMemory(&mi, &pi, heap_addr + 0x210000);
+    CHECK(r == 0 && tmem && (mi.attr & 1) && mi.perm == 0 && mi.size == 0x10000, "CreateTransferMemory locks the source with no access", r, mi.perm);
+    CHECK(svcCreateTransferMemory(&ignored_h, heap_addr + 0x210000, 0x10000, 0) == 0xD401, "CreateTransferMemory of lent memory: InvalidCurrentMemory", 0, 0);
+    CHECK(svcCreateTransferMemory(&ignored_h, heap_addr + 0x220000, 0x10000, 2) == 0xD801, "CreateTransferMemory write-only: InvalidNewMemoryPermission", 0, 0);
+    r = svcCloseHandle(tmem);
+    svcQueryMemory(&mi, &pi, heap_addr + 0x210000);
+    CHECK(r == 0 && !(mi.attr & 1) && mi.perm == 3, "closing the transfer memory restores the source", mi.attr, mi.perm);
     heap_used = 0x10000;
 
     // ---- threads, events, waits ----

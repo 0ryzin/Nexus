@@ -36,4 +36,20 @@ public:
     u8 user_perm = mem::PermR; // the most a process may map it with
 };
 
+// svcCreateTransferMemory: a range of the creating process's heap lent to another party (here a
+// host service; libnx's nvdrv Initialize sends one). While the object exists the source pages carry
+// the Locked attribute and the permission given at creation (none or R); destroying the object (the
+// last handle closed, including the copy a service holds) restores them to RW.
+class Process;
+class TransferMemory final : public KObject {
+public:
+    static constexpr ObjectType kType = ObjectType::TransferMemory;
+    ObjectType type() const override { return kType; }
+    ~TransferMemory() override;
+    std::weak_ptr<Process> owner;
+    u64 address = 0, size = 0;
+    u8 perm = 0;  // owner's access while lent
+    u32 state = 0; // the source's MemoryState, restored with the attribute cleared
+};
+
 } // namespace nexus::kernel

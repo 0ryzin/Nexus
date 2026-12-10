@@ -112,7 +112,8 @@ struct World {
         p = k.CreateProcess("ipc-test", l, caps, 0x0100000000001234ull, 64u << 20);
         k.MapNew(*p, l.stack.base, 0x10000, kernel::memstate::Stack, mem::PermRW);
         buffer = l.heap.base;
-        k.MapNew(*p, buffer, 0x10000, kernel::memstate::Normal, mem::PermRW);
+        k.MapNew(*p, buffer, 0x100000, kernel::memstate::Normal, mem::PermRW);
+        k.MapNew(*p, l.heap.base + 0x200000, 0x40000, kernel::memstate::Normal, mem::PermRW); // lent by nx_transfer_memory
         Handle h = 0;
         k.CreateThread(*p, l.code.base, 0, l.stack.base + 0x10000, 44, 0, &t, &h);
     }
@@ -135,6 +136,7 @@ u32 svcSendSyncRequest(Handle session) {
 u32 svcCloseHandle(Handle h) { return g->p->handles.Close(h).raw(); }
 Handle nx_connect_sm(void) { return g->k.AddSessionHandle(*g->p, g->k.FindNamedPort("sm:")()); }
 u64 nx_buffer(void) { return g->buffer; }
+static u64 Runtime_heap() { return g->buffer; }
 void nx_read(u64 addr, void* dst, size_t n) { g->p->memory->Read(addr, dst, n); }
 u64 nx_process_id(void) { return g->p->process_id; }
 void nx_write(u64 addr, const void* src, size_t n) { g->p->memory->Write(addr, src, n); }
@@ -173,17 +175,32 @@ void nx_set_docked(int docked) { g->cfg->docked = docked != 0; }
 void nx_set_input(u64 buttons, i32 lx, i32 ly) {
     g->cfg->input = [buttons, lx, ly](u64& b, i32 st[4]) { b = buttons; st[0] = lx; st[1] = ly; st[2] = st[3] = 0; };
 }
+// A transfer memory object over heap memory, as svcCreateTransferMemory makes it (the SVC itself is
+// checked by the guest kernel test): the source is locked until the object goes away.
+u32 nx_transfer_memory(u64 size) {
+    auto tm = std::make_shared<kernel::TransferMemory>();
+    tm->owner = g->p;
+    tm->address = Runtime_heap() + 0x200000;
+    tm->size = size;
+    tm->state = kernel::memstate::Normal;
+    g->p->memory->Retag(tm->address, size, kernel::memstate::TagOf(kernel::memstate::Normal, kernel::memstate::AttrLocked));
+    g->p->memory->Protect(tm->address, size, mem::PermNone);
+    Handle h = 0;
+    g->p->handles.Add(tm, &h);
+    return h;
+}
 int nx_ipc_tests(void); // test_ipc.c
 int nx_fsp_tests(void); // test_fsp.c
 int nx_boot_tests(void); // test_boot.c
 int nx_hid_tests(void);  // test_hid.c
+int nx_nv_tests(void);   // test_nv.c
 }
 
 int main() {
     World w;
     g = &w;
     const int a = nx_ipc_tests();
-    const int b = nx_fsp_tests() | nx_boot_tests() | nx_hid_tests();
+    const int b = nx_fsp_tests() | nx_boot_tests() | nx_hid_tests() | nx_nv_tests();
     std::error_code ec;
     std::filesystem::remove_all(w.dir, ec);
     return a | b;

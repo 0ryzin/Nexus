@@ -34,6 +34,7 @@ s32 svcGetCurrentProcessorNumber(void);
 Result svcSignalEvent(Handle h);
 Result svcMapSharedMemory(Handle h, uptr addr, uptr size, u32 perm);
 Result svcUnmapSharedMemory(Handle h, uptr addr, uptr size);
+Result svcCreateTransferMemory(Handle* out, uptr addr, uptr size, u32 perm);
 Result svcClearEvent(Handle h);
 Result svcCloseHandle(Handle h);
 Result svcResetSignal(Handle h);

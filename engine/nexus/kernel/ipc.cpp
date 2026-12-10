@@ -127,6 +127,29 @@ bool CmifContext::ReadInString(unsigned index, std::string& out) const {
     return true;
 }
 
+// Resolves the handles a request carries. A handle that is not open fails the request with
+// InvalidHandle before the service sees it (NEXUS choice; the real kernel's code for this case is
+// not documented on switchbrew). Moved handles leave the client's table.
+static bool TakeInHandles(Process& p, Thread& t, const hipc::Message& m, CmifContext& ctx) {
+    auto resolve = [&](Handle h) -> ObjectPtr {
+        if (h == kCurrentProcessPseudoHandle) return p.shared_from_this();
+        if (h == kCurrentThreadPseudoHandle) return t.shared_from_this();
+        return p.handles.Get(h);
+    };
+    for (Handle h : m.copy_handles) {
+        ObjectPtr o = resolve(h);
+        if (!o) return false;
+        ctx.in_copy.push_back(std::move(o));
+    }
+    for (Handle h : m.move_handles) {
+        ObjectPtr o = p.handles.Get(h);
+        if (!o) return false;
+        ctx.in_move.push_back(std::move(o));
+    }
+    for (Handle h : m.move_handles) p.handles.Close(h);
+    return true;
+}
+
 // Returns NotImplemented (with `gap`) when the request needs something NEXUS does not implement;
 // otherwise the reply is in the client's TLS buffer and W0 holds the SVC result.
 HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::string& gap) {
@@ -169,6 +192,7 @@ HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::s
         ctx.tipc = true;
         ctx.in.assign(bytes + raw_byte, bytes + raw_end);
         ctx.client_pid = msg.send_pid ? p.process_id : 0;
+        if (!TakeInHandles(p, t, msg, ctx)) { regs.x[0] = result::InvalidHandle.raw(); return HandlerStatus::Replied; }
         if (root.Dispatch(ctx) == HandlerStatus::NotImplemented) {
             gap = std::string(root.Name()) + " TIPC command " + std::to_string(ctx.command) + " is not implemented in NEXUS" +
                   (ctx.gap.empty() ? "" : ": " + ctx.gap);
@@ -249,6 +273,7 @@ HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::s
     ctx.in.assign(bytes + cmif + 16, bytes + cmif_end);
     ctx.client_pid = msg.send_pid ? p.process_id : 0; // the kernel fills in the real sender's pid
     ctx.in_objects = std::move(in_objects);
+    if (!TakeInHandles(p, t, msg, ctx)) { regs.x[0] = result::InvalidHandle.raw(); return HandlerStatus::Replied; }
     std::vector<std::shared_ptr<ServiceObject>> move_sessions;
     if (control) {
         switch (cmd) {

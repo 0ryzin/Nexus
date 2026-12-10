@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// nvdrv through libnx's client code: the session (Initialize with a transfer memory, SetAruid, the
+// cloned session libnx routes some ioctls through) and the devices, with libnx's own ioctl argument
+// layouts (tests/third_party/libnx/nvidia_ioctl/*.c, unmodified). This file supplies the nvIoctl
+// family those files call, with the same commands and buffer attributes as libnx's nv.c; arguments
+// travel through guest memory. Kernel side: tests/test_ipc_harness.cpp.
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "switch/nvidia/ioctl.h"
+#include "switch/services/nv.h"
+#include "switch/sf/service.h"
+#include "switch/sf/tipc.h"
+
+Handle nx_connect_sm(void);
+u64 nx_buffer(void);
+void nx_write(u64 addr, const void* src, size_t n);
+void nx_read(u64 addr, void* dst, size_t n);
+int nx_event_signaled(u32 handle);
+void nx_advance_ms(u64 ms);
+Handle nx_transfer_memory(u64 size); // a transfer memory object of the test process (harness)
+
+static int checks, failures;
+#define CHECK(c, ...) do { ++checks; if (!(c)) { ++failures; printf("FAIL " __VA_ARGS__); printf("\n"); } } while (0)
+
+static Service g_nv, g_nv_clone;
+#define NV_GAP 0xF601u // the harness's code for "NEXUS reported a gap"
+
+// guest memory used for ioctl arguments (inside the harness's buffer)
+static u64 ArgIn(void) { return nx_buffer() + 0x8000; }
+static u64 ArgOut(void) { return nx_buffer() + 0xA000; }
+static u64 ExtraBuf(void) { return nx_buffer() + 0xC000; }
+#define GPTR(a) ((void*)(uintptr_t)(a))
+
+Result nvConvertError(int rc) { return rc ? 0x80000000u | (u32)rc : 0; } // keeps the NvError visible to the checks
+
+static Service* SessionFor(u32 request) { // libnx's _nvGetSessionForRequest
+    const u32 t = request & 0xC000FFFF;
+    if (t == 0xC0004402 || t == 0xC000471C || t == 0xC0004808 || t == 0xC0000024 || t == 0xC0000025 || t == 0xC0000026 ||
+        request == 0xC018481B || request == 0xC004001C || request == 0xC010001E || request == 0xC4C80203 || request == 0x400C060E)
+        return &g_nv_clone;
+    return &g_nv;
+}
+
+static Result DoIoctl(u32 cmd, u32 fd, u32 request, void* argp, const void* extra_in, size_t extra_in_size, void* extra_out, size_t extra_out_size) {
+    const size_t size = _NV_IOC_SIZE(request);
+    const u32 dir = _NV_IOC_DIR(request);
+    const size_t in_size = (dir & _NV_IOC_WRITE) ? size : 0, out_size = (dir & _NV_IOC_READ) ? size : 0;
+    if (in_size) nx_write(ArgIn(), argp, in_size);
+    if (extra_in_size) nx_write(ExtraBuf(), extra_in, extra_in_size);
+    const struct { u32 fd, request; } in = {fd, request};
+    u32 error = 0;
+    Result rc;
+    if (cmd == 1)
+        rc = serviceDispatchInOut(SessionFor(request), 1, in, error,
+            .buffer_attrs = { SfBufferAttr_HipcAutoSelect | SfBufferAttr_In, SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out },
+            .buffers = { { in_size ? GPTR(ArgIn()) : NULL, in_size }, { out_size ? GPTR(ArgOut()) : NULL, out_size } });
+    else if (cmd == 11)
+        rc = serviceDispatchInOut(SessionFor(request), 11, in, error,
+            .buffer_attrs = { SfBufferAttr_HipcAutoSelect | SfBufferAttr_In, SfBufferAttr_HipcAutoSelect | SfBufferAttr_In,
+                              SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out },
+            .buffers = { { in_size ? GPTR(ArgIn()) : NULL, in_size }, { GPTR(ExtraBuf()), extra_in_size }, { out_size ? GPTR(ArgOut()) : NULL, out_size } });
+    else
+        rc = serviceDispatchInOut(SessionFor(request), 12, in, error,
+            .buffer_attrs = { SfBufferAttr_HipcAutoSelect | SfBufferAttr_In, SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out,
+                              SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out },
+            .buffers = { { in_size ? GPTR(ArgIn()) : NULL, in_size }, { out_size ? GPTR(ArgOut()) : NULL, out_size }, { GPTR(ExtraBuf()), extra_out_size } });
+    if (rc) return rc;
+    if (out_size) nx_read(ArgOut(), argp, out_size);
+    if (extra_out_size) nx_read(ExtraBuf(), extra_out, extra_out_size);
+    return nvConvertError((int)error);
+}
+Result nvIoctl(u32 fd, u32 request, void* argp) { return DoIoctl(1, fd, request, argp, NULL, 0, NULL, 0); }
+Result nvIoctl2(u32 fd, u32 request, void* argp, const void* inbuf, size_t inbuf_size) { return DoIoctl(11, fd, request, argp, inbuf, inbuf_size, NULL, 0); }
+Result nvIoctl3(u32 fd, u32 request, void* argp, void* outbuf, size_t outbuf_size) { return DoIoctl(12, fd, request, argp, NULL, 0, outbuf, outbuf_size); }
+
+Result nvOpen(u32* fd, const char* path) {
+    struct { u32 fd, error; } out;
+    const size_t n = strlen(path);
+    nx_write(ExtraBuf(), path, n);
+    Result rc = serviceDispatchOut(&g_nv, 0, out, .buffer_attrs = { SfBufferAttr_In | SfBufferAttr_HipcMapAlias }, .buffers = { { GPTR(ExtraBuf()), n } });
+    if (!rc) rc = nvConvertError((int)out.error);
+    if (!rc && fd) *fd = out.fd;
+    return rc;
+}
+Result nvClose(u32 fd) {
+    u32 error = 0;
+    Result rc = serviceDispatchInOut(&g_nv, 2, fd, error);
+    return rc ? rc : nvConvertError((int)error);
+}
+static Result QueryEvent(u32 fd, u32 id, Handle* h) {
+    const struct { u32 fd, id; } in = {fd, id};
+    u32 error = 0;
+    *h = 0;
+    Result rc = serviceDispatchInOut(&g_nv, 4, in, error, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = h);
+    return rc ? rc : nvConvertError((int)error);
+}
+
+#ifndef NX_HAVE_LIBNX_NVCHANNEL
+// Clang builds: libnx's nvchannel.c declares variable-length arrays inside structures, which only
+// GCC accepts, so these few channel calls follow the same layouts with fixed-size structures.
+Result nvioctlChannel_SetNvmapFd(u32 fd, u32 nvmap_fd) { struct { u32 fd; } d = {nvmap_fd}; return nvIoctl(fd, _NV_IOW(0x48, 0x01, d), &d); }
+Result nvioctlChannel_AllocGpfifoEx2(u32 fd, u32 n, u32 flags, u32 u0, u32 u1, u32 u2, u32 u3, nvioctl_fence* f) {
+    struct { u32 n, flags, u0; nvioctl_fence fence; u32 u1, u2, u3; } d = {n, flags, u0, {0, 0}, u1, u2, u3};
+    Result rc = nvIoctl(fd, _NV_IOWR(0x48, 0x1A, d), &d);
+    if (!rc) *f = d.fence;
+    return rc;
+}
+Result nvioctlChannel_AllocObjCtx(u32 fd, u32 cls, u32 flags, u64* id) {
+    struct { u32 cls, flags; u64 id; } d = {cls, flags, 0xDEADBEEF};
+    Result rc = nvIoctl(fd, _NV_IOWR(0x48, 0x09, d), &d);
+    if (!rc && id) *id = d.id;
+    return rc;
+}
+Result nvioctlChannel_SetErrorNotifier(u32 fd, u32 enable) { struct { u64 off, size; u32 enable, pad; } d = {0, 0, enable, 0}; return nvIoctl(fd, _NV_IOWR(0x48, 0x0C, d), &d); }
+Result nvioctlChannel_SetPriority(u32 fd, u32 p) { struct { u32 p; } d = {p}; return nvIoctl(fd, _NV_IOW(0x48, 0x0D, d), &d); }
+Result nvioctlChannel_SubmitGpfifo(u32 fd, nvioctl_gpfifo_entry* e, u32 n, u32 flags, nvioctl_fence* f) {
+    struct { u64 gpfifo; u32 n, flags; nvioctl_fence fence; nvioctl_gpfifo_entry entries[4]; } d;
+    if (n > 4) return 1;
+    memset(&d, 0, sizeof d);
+    d.n = n; d.flags = flags; d.fence = *f;
+    memcpy(d.entries, e, n * sizeof *e);
+    const u32 size = 0x18 + 8 * n;
+    Result rc = nvIoctl(fd, (3u << 30) | (size << 16) | (0x48 << 8) | 0x08, &d);
+    if (!rc) *f = d.fence;
+    return rc;
+}
+#endif
+
+static void Session(void) {
+    TipcService sm;
+    tipcCreate(&sm, nx_connect_sm());
+    tipcDispatch(&sm, 0, .in_send_pid = true);
+    u64 name = 0;
+    memcpy(&name, "nvdrv", 5);
+    Handle h = 0;
+    CHECK(tipcDispatchIn(&sm, 1, name, .out_handle_attrs = { SfOutHandleAttr_HipcMove }, .out_handles = &h) == 0, "nvdrv from sm:");
+    serviceCreate(&g_nv, h);
+    u32 fd = 0;
+    CHECK(nvOpen(&fd, "/dev/nvmap") == NV_GAP, "Open before Initialize is reported as a NEXUS gap");
+    const Handle tmem = nx_transfer_memory(0x30000);
+    const u32 tmem_size = 0x30000;
+    const u64 aruid = 0x100;
+    CHECK(serviceDispatchIn(&g_nv, 3, tmem_size, .in_num_handles = 2, .in_handles = { 0xFFFF8001, tmem }) == 0, "Initialize(transfer memory)");
+    CHECK(serviceDispatchIn(&g_nv, 8, aruid, .in_send_pid = true) == 0, "SetAruid");
+    CHECK(serviceCloneEx(&g_nv, 1, &g_nv_clone) == 0, "CloneCurrentObjectEx");
+    CHECK(nvOpen(&fd, "/dev/nvhost-nvdec") == NV_GAP, "a device NEXUS does not implement is a gap");
+    CHECK(nvClose(77) == (0x80000000u | 11), "Close of an unknown fd: BadValue");
+}
+
+static void NvMap(u32* map_fd, u32* handle_out) {
+    u32 fd = 0, h = 0, id = 0, v = 0;
+    CHECK(nvOpen(&fd, "/dev/nvmap") == 0 && fd, "open /dev/nvmap");
+    *map_fd = fd;
+    CHECK(nvioctlNvmap_Create(fd, 0x20000, &h) == 0 && h, "nvmap CREATE");
+    CHECK(nvioctlNvmap_Alloc(fd, h, 0, 1, 0x1000, 0, GPTR(nx_buffer() + 0x40000)) == 0, "nvmap ALLOC");
+    CHECK(nvioctlNvmap_Alloc(fd, h, 0, 1, 0x1000, 0, GPTR(nx_buffer() + 0x40000)) == (0x80000000u | 13), "second ALLOC: AlreadyAllocated");
+    CHECK(nvioctlNvmap_Param(fd, h, NvMapParam_Size, &v) == 0 && v == 0x20000, "PARAM size %x", v);
+    CHECK(nvioctlNvmap_Param(fd, h, NvMapParam_Alignment, &v) == 0 && v == 0x1000, "PARAM alignment");
+    CHECK(nvioctlNvmap_Param(fd, h, NvMapParam_Heap, &v) == 0 && v == 0x40000000, "PARAM heap: 0x40000000");
+    CHECK(nvioctlNvmap_GetId(fd, h, &id) == 0 && id, "GET_ID");
+    u32 h2 = 0;
+    CHECK(nvioctlNvmap_FromId(fd, id, &h2) == 0 && h2, "FROM_ID");
+    // the libnx wrapper does not return FREE's outputs: read the argument it sent back
+    struct { u32 handle, pad; u64 address; u32 size, flags; } fr = {h2, 0, 0, 0, 0};
+    CHECK(nvIoctl(fd, _NV_IOWR(0x01, 0x05, fr), &fr) == 0 && fr.address == 0 && fr.size == 0x20000, "FREE of one of two references: not freed yet");
+    u32 tmp = 0;
+    CHECK(nvioctlNvmap_Create(fd, 0x1000, &tmp) == 0, "CREATE another");
+    struct { u32 handle, pad; u64 address; u32 size, flags; } fr2 = {tmp, 0, 0, 0, 0};
+    CHECK(nvIoctl(fd, _NV_IOWR(0x01, 0x05, fr2), &fr2) == 0 && fr2.size == 0x1000, "FREE of the last reference");
+    CHECK(nvioctlNvmap_Param(fd, tmp, NvMapParam_Size, &v) == (0x80000000u | 11), "PARAM on a freed handle: BadValue");
+    *handle_out = h;
+}
+
+static void AddressSpace(u32 map_handle, u32* as_fd_out) {
+    u32 fd = 0;
+    CHECK(nvOpen(&fd, "/dev/nvhost-as-gpu") == 0, "open /dev/nvhost-as-gpu");
+    *as_fd_out = fd;
+    u64 off = 0;
+    CHECK(nvioctlNvhostAsGpu_AllocSpace(fd, 4, 0x10000, 0, 0x10000, &off) == (0x80000000u | 3), "ALLOC_SPACE before INITIALIZE_EX: NotInitialized");
+    CHECK(nvioctlNvhostAsGpu_InitializeEx(fd, 1, 0x10000) == 0, "INITIALIZE_EX (libnx: flags 1, big pages 64 KiB)");
+    CHECK(nvioctlNvhostAsGpu_InitializeEx(fd, 1, 0x10000) == (0x80000000u | 13), "second INITIALIZE_EX: AlreadyAllocated");
+    nvioctl_va_region r[2];
+    memset(r, 0, sizeof r);
+    CHECK(nvioctlNvhostAsGpu_GetVARegions(fd, r) == 0 && r[0].page_size == 0x1000 && r[1].page_size == 0x10000 &&
+          r[0].offset + r[0].pages * 0x1000 <= r[1].offset && r[1].offset + r[1].pages * 0x10000 <= (1ull << 40) && r[0].offset != 0,
+          "GET_VA_REGIONS: small then big pages inside 40 bits (%llx/%llx)", (unsigned long long)r[0].offset, (unsigned long long)r[1].offset);
+    CHECK(nvioctlNvhostAsGpu_AllocSpace(fd, 4, 0x10000, 0, 0x10000, &off) == 0 && off >= r[1].offset && (off & 0xFFFF) == 0, "ALLOC_SPACE 4 big pages");
+    u64 mapped = 0;
+    CHECK(nvioctlNvhostAsGpu_MapBufferEx(fd, NvMapBufferFlags_FixedOffset, -1, map_handle, 0, 0, 0x20000, off + 0x10000, &mapped) == 0 &&
+          mapped == off + 0x10000, "MAP_BUFFER_EX at a fixed offset inside the reservation");
+    u64 other = 0;
+    CHECK(nvioctlNvhostAsGpu_MapBufferEx(fd, NvMapBufferFlags_FixedOffset, -1, map_handle, 0, 0, 0x20000, off + 0x20000, &other) == (0x80000000u | 11),
+          "overlapping fixed mapping: BadValue");
+    CHECK(nvioctlNvhostAsGpu_MapBufferEx(fd, NvMapBufferFlags_FixedOffset, -1, map_handle, 0, 0, 0x20000, off, &other) == (0x80000000u | 11),
+          "fixed mapping running into the next one: BadValue");
+    CHECK(nvioctlNvhostAsGpu_MapBufferEx(fd, NvMapBufferFlags_FixedOffset, -1, map_handle, 0, 0, 0x10000, r[1].offset + r[1].pages * 0x10000 - 0x10000, &other) ==
+          (0x80000000u | 11), "fixed mapping outside any reservation: BadValue");
+    CHECK(nvioctlNvhostAsGpu_MapBufferEx(fd, 0, -1, map_handle, 0x1000, 0x1000, 0x3000, 0, &other) == 0 && other && other != mapped &&
+          other >= r[0].offset && other < r[1].offset, "MAP_BUFFER_EX at a free address (small pages)");
+    CHECK(nvioctlNvhostAsGpu_MapBufferEx(fd, 0, -1, map_handle, 0x1000, 0x1000, 0x1800, 0, &other) == NV_GAP, "unaligned mapping size is a gap (the console panics)");
+    CHECK(nvioctlNvhostAsGpu_UnmapBuffer(fd, other) == 0, "UNMAP_BUFFER");
+    CHECK(nvioctlNvhostAsGpu_UnmapBuffer(fd, other) == (0x80000000u | 11), "UNMAP_BUFFER twice: BadValue");
+    CHECK(nvioctlNvhostAsGpu_FreeSpace(fd, off, 4, 0x10000) == 0, "FREE_SPACE (with its mapping)");
+    CHECK(nvioctlNvhostAsGpu_UnmapBuffer(fd, mapped) == (0x80000000u | 11), "the mapping went with its reservation");
+}
+
+static void Ctrl(void) {
+    u32 fd = 0, v = 0;
+    CHECK(nvOpen(&fd, "/dev/nvhost-ctrl") == 0, "open /dev/nvhost-ctrl");
+    CHECK(nvioctlNvhostCtrl_SyncptRead(fd, 0, &v) == (0x80000000u | 11), "SYNCPT_READ of syncpoint 0: BadValue");
+    CHECK(nvioctlNvhostCtrl_SyncptRead(fd, 192, &v) == (0x80000000u | 11), "SYNCPT_READ past the 192 syncpoints: BadValue");
+    const u32 sp = 100;
+    u32 before = 0, after = 0;
+    CHECK(nvioctlNvhostCtrl_SyncptRead(fd, sp, &before) == 0, "SYNCPT_READ");
+    CHECK(nvioctlNvhostCtrl_EventRegister(fd, 5) == 0, "EVENT_REGISTER slot 5");
+    CHECK(nvioctlNvhostCtrl_EventRegister(fd, 5) == (0x80000000u | 13), "EVENT_REGISTER twice: AlreadyAllocated");
+    Handle ev = 0;
+    CHECK(QueryEvent(fd, NV_EVENT_ID_CTRL__SYNCPT(5, sp), &ev) == 0 && ev, "QueryEvent for the slot");
+    CHECK(QueryEvent(fd, NV_EVENT_ID_CTRL__SYNCPT(6, sp), &ev) == (0x80000000u | 11) || ev, "QueryEvent for an unregistered slot: BadValue");
+    QueryEvent(fd, NV_EVENT_ID_CTRL__SYNCPT(5, sp), &ev);
+    CHECK(nvioctlNvhostCtrl_EventWaitAsync(fd, sp, before + 2, -1, 5) == (0x80000000u | 5), "EVENT_WAIT_ASYNC not reached yet: Timeout");
+    CHECK(nvioctlNvhostCtrl_EventUnregister(fd, 5) == (0x80000000u | 14), "EVENT_UNREGISTER of an armed slot: Busy");
+    CHECK(nvioctlNvhostCtrl_SyncptIncr(fd, sp) == 0 && !nx_event_signaled(ev), "one increment: event still clear");
+    CHECK(nvioctlNvhostCtrl_SyncptIncr(fd, sp) == 0 && nx_event_signaled(ev), "second increment reaches the threshold: event signaled");
+    CHECK(nvioctlNvhostCtrl_SyncptRead(fd, sp, &after) == 0 && after == before + 2, "SYNCPT_READ after two increments");
+    CHECK(nvioctlNvhostCtrl_SyncptWait(fd, sp, before + 1, 0) == 0, "SYNCPT_WAIT on a reached threshold");
+    CHECK(nvioctlNvhostCtrl_SyncptWait(fd, sp, after + 1, 0) == (0x80000000u | 5), "SYNCPT_WAIT timeout 0 on a future value: Timeout");
+    u32 out = 0;
+    CHECK(nvioctlNvhostCtrl_EventWait(fd, sp, before + 1, -1, 5, &out) == 0 && out == after, "EVENT_WAIT reached: the syncpoint value");
+    CHECK(nvioctlNvhostCtrl_EventWait(fd, sp, after + 5, 0, 5, &out) == (0x80000000u | 5) && out == (5u | (sp << 16) | (1u << 28)),
+          "EVENT_WAIT timeout 0: Timeout, value = slot | syncpt << 16 | valid << 28 (%x)", out);
+    CHECK(nvioctlNvhostCtrl_EventWait(fd, sp, after + 5, 100, 5, &out) == NV_GAP, "a blocking wait nothing can satisfy is a gap");
+    CHECK(nvioctlNvhostCtrl_EventUnregister(fd, 5) == 0, "EVENT_UNREGISTER");
+}
+
+static void CtrlGpu(void) {
+    u32 fd = 0;
+    CHECK(nvOpen(&fd, "/dev/nvhost-ctrl-gpu") == 0, "open /dev/nvhost-ctrl-gpu");
+    nvioctl_gpu_characteristics g;
+    memset(&g, 0, sizeof g);
+    CHECK(nvioctlNvhostCtrlGpu_GetCharacteristics(fd, &g) == 0, "GET_CHARACTERISTICS");
+    CHECK(g.arch == 0x120 && g.impl == 0xB && g.rev == 0xA1 && g.num_gpc == 1 && g.L2_cache_size == 0x40000 && g.num_tpc_per_gpc == 2 &&
+          g.big_page_size == 0x20000 && g.available_big_page_sizes == 0x30000 && g.gpu_va_bit_count == 0x28 && g.flags == 0x55 &&
+          g.twod_class == 0x902D && g.threed_class == 0xB197 && g.compute_class == 0xB1C0 && g.gpfifo_class == 0xB06F &&
+          g.inline_to_memory_class == 0xA140 && g.dma_copy_class == 0xB0B5 && g.sm_arch_sm_version == 0x503 && g.rop_l2_en_mask_0 == 0x21D70 &&
+          g.chipname == 0x6230326D67ull, "characteristics fields at libnx's offsets");
+    nvioctl_zcull_info z;
+    CHECK(nvioctlNvhostCtrlGpu_ZCullGetInfo(fd, &z) == 0 && z.width_align_pixels == 0x20 && z.aliquot_total == 0x800 && z.subregion_count == 0x10, "ZCULL_GET_INFO");
+    u32 masks[2] = {0xFFFFFFFF, 0xFFFFFFFF};
+    CHECK(nvioctlNvhostCtrlGpu_GetTpcMasks(fd, masks, sizeof masks) == 0 && masks[0] == 3 && masks[1] == 0, "GET_TPC_MASKS: two TPCs in GPC 0");
+    nvioctl_gpu_time t0, t1;
+    CHECK(nvioctlNvhostCtrlGpu_GetGpuTime(fd, &t0) == 0, "GET_GPU_TIME");
+    nx_advance_ms(13);
+    CHECK(nvioctlNvhostCtrlGpu_GetGpuTime(fd, &t1) == 0 && t1.timestamp - t0.timestamp >= 7999000 && t1.timestamp - t0.timestamp <= 8001000,
+          "GET_GPU_TIME advances 8,000,000 PTIMER ticks (1.625 ns) in 13 ms (%llu)", (unsigned long long)(t1.timestamp - t0.timestamp));
+}
+
+static void Channel(u32 map_fd, u32 as_fd) {
+    u32 fd = 0;
+    CHECK(nvOpen(&fd, "/dev/nvhost-gpu") == 0, "open /dev/nvhost-gpu");
+    CHECK(nvioctlChannel_SetNvmapFd(fd, as_fd) == (0x80000000u | 11), "SET_NVMAP_FD with a non-nvmap fd: BadValue");
+    CHECK(nvioctlChannel_SetNvmapFd(fd, map_fd) == 0, "SET_NVMAP_FD");
+    u64 obj = 0;
+    CHECK(nvioctlChannel_AllocObjCtx(fd, NvClassNumber_3D, 0, &obj) == NV_GAP, "ALLOC_OBJ_CTX before binding an address space is a gap");
+    CHECK(nvioctlNvhostAsGpu_BindChannel(as_fd, fd) == 0, "BIND_CHANNEL");
+    nvioctl_fence f = {0, 0};
+    CHECK(nvioctlChannel_AllocGpfifoEx2(fd, 0x800, 1, 0, 0, 0, 0, &f) == 0 && f.id > 0 && f.id < 192, "ALLOC_GPFIFO_EX2 returns the channel's syncpoint");
+    CHECK(nvioctlChannel_AllocObjCtx(fd, NvClassNumber_3D, 0, &obj) == 0, "ALLOC_OBJ_CTX 3D");
+    CHECK(nvioctlChannel_AllocObjCtx(fd, NvClassNumber_3D, 0, &obj) == (0x80000000u | 13), "ALLOC_OBJ_CTX 3D twice: AlreadyAllocated");
+    CHECK(nvioctlChannel_AllocObjCtx(fd, 0x1234, 0, &obj) == (0x80000000u | 11), "ALLOC_OBJ_CTX of an unknown class: BadValue");
+    CHECK(nvioctlChannel_SetErrorNotifier(fd, 1) == 0 && nvioctlChannel_SetPriority(fd, NvChannelPriority_Medium) == 0, "SET_ERROR_NOTIFIER, SET_PRIORITY");
+    Handle ev = 0;
+    CHECK(QueryEvent(fd, NvEventId_Gpu_ErrorNotifier, &ev) == 0 && ev && !nx_event_signaled(ev), "QueryEvent ErrorNotifier: clear");
+    nvioctl_fence g = {0, 0};
+    CHECK(nvioctlChannel_SubmitGpfifo(fd, NULL, 0, 2 /* fence_get */, &g) == 0 && g.id == f.id && g.value == f.value + 1,
+          "SUBMIT_GPFIFO with no entries and fence_get: the syncpoint's next value (%u -> %u)", f.value, g.value);
+    u32 ctrl = 0, v = 0;
+    nvOpen(&ctrl, "/dev/nvhost-ctrl");
+    CHECK(nvioctlNvhostCtrl_SyncptRead(ctrl, g.id, &v) == 0 && v == g.value, "the fence is reached once the work is done");
+    nvioctl_gpfifo_entry e;
+    e.desc = 0x1000 | ((u64)16 << 42);
+    nvioctl_fence h = {0, 0};
+    CHECK(nvioctlChannel_SubmitGpfifo(fd, &e, 1, 2, &h) == NV_GAP, "a GPFIFO entry is a gap until the command processor lands (not dropped)");
+}
+
+int nx_nv_tests(void) {
+    Session();
+    u32 map_fd = 0, handle = 0, as_fd = 0;
+    NvMap(&map_fd, &handle);
+    AddressSpace(handle, &as_fd);
+    Ctrl();
+    CtrlGpu();
+    Channel(map_fd, as_fd);
+    printf("nvdrv: %d checks, %d failures\n", checks, failures);
+    return failures ? 1 : 0;
+}

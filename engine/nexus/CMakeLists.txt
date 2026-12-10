@@ -26,10 +26,17 @@ find_package(Threads REQUIRED)
 target_link_libraries(nexus_memory PUBLIC Threads::Threads)
 
 add_library(nexus_kernel STATIC kernel/handle_table.cpp kernel/svc.cpp kernel/cpu_bridge.cpp kernel/hipc.cpp
-  kernel/kernel.cpp kernel/svc32.cpp kernel/svc_impl.cpp kernel/ipc.cpp horizon/sm.cpp horizon/csrng.cpp horizon/host_fs.cpp horizon/fsp_srv.cpp horizon/am.cpp horizon/system_services.cpp horizon/time_service.cpp horizon/hid.cpp)
+  kernel/kernel.cpp kernel/svc32.cpp kernel/svc_impl.cpp kernel/ipc.cpp horizon/sm.cpp horizon/csrng.cpp horizon/host_fs.cpp horizon/fsp_srv.cpp horizon/am.cpp horizon/system_services.cpp horizon/time_service.cpp horizon/hid.cpp horizon/nvdrv.cpp)
 target_include_directories(nexus_kernel PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_kernel PRIVATE ${NEXUS_WARNINGS})
-target_link_libraries(nexus_kernel PUBLIC nexus_cpu nexus_memory nexus_jit nexus_fs)
+target_link_libraries(nexus_kernel PUBLIC nexus_cpu nexus_memory nexus_jit nexus_fs nexus_gpu)
+
+add_library(nexus_gpu STATIC gpu/gpu.cpp)
+target_include_directories(nexus_gpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(nexus_gpu PRIVATE ${NEXUS_WARNINGS})
+add_executable(test_gpu tests/test_gpu.cpp)
+target_link_libraries(test_gpu PRIVATE nexus_gpu)
+add_test(NAME gpu COMMAND test_gpu)
 
 add_library(nexus_fs STATIC common/sha256.cpp common/aes.cpp fs/storage.cpp fs/keys.cpp fs/partition.cpp fs/romfs.cpp fs/nca.cpp)
 target_include_directories(nexus_fs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -91,9 +98,21 @@ add_test(NAME loader COMMAND test_loader)
 # the IPC code it checks is the same on every platform.
 if(NOT MSVC)
   enable_language(C)
-  add_executable(test_ipc tests/test_ipc.c tests/test_fsp.c tests/test_boot.c tests/test_hid.c tests/test_ipc_harness.cpp)
-  set_source_files_properties(tests/test_ipc.c tests/test_fsp.c tests/test_boot.c tests/test_hid.c PROPERTIES COMPILE_OPTIONS "-std=gnu2x")
+  set(NV_IOCTL tests/third_party/libnx/nvidia_ioctl/nvmap.c tests/third_party/libnx/nvidia_ioctl/nvhost-ctrl.c
+      tests/third_party/libnx/nvidia_ioctl/nvhost-ctrl-gpu.c tests/third_party/libnx/nvidia_ioctl/nvhost-as-gpu.c)
+  # nvchannel.c puts variable-length arrays in structures (GNU C that only GCC accepts)
+  if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    list(APPEND NV_IOCTL tests/third_party/libnx/nvidia_ioctl/nvchannel.c)
+  endif()
+  add_executable(test_ipc tests/test_ipc.c tests/test_fsp.c tests/test_boot.c tests/test_hid.c tests/test_nv.c ${NV_IOCTL} tests/test_ipc_harness.cpp)
+  set_source_files_properties(tests/test_ipc.c tests/test_fsp.c tests/test_boot.c tests/test_hid.c tests/test_nv.c ${NV_IOCTL} PROPERTIES COMPILE_OPTIONS "-std=gnu2x")
+  if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    set_source_files_properties(tests/test_nv.c PROPERTIES COMPILE_DEFINITIONS NX_HAVE_LIBNX_NVCHANNEL)
+  endif()
   target_include_directories(test_ipc PRIVATE tests/third_party/libnx)
+  # libnx's sources include their headers relative to switch/ (only these files: the harness's own
+  # kernel/ headers must not be shadowed by the shims)
+  set_property(SOURCE ${NV_IOCTL} tests/test_nv.c APPEND PROPERTY INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/tests/third_party/libnx/switch)
   target_link_libraries(test_ipc PRIVATE nexus_runtime)
   add_test(NAME ipc_vs_libnx COMMAND test_ipc)
 endif()
@@ -229,7 +248,7 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
     add_test(NAME fs COMMAND test_fs ${CONTENT_OUT})
     foreach(c program.nca game.nsp)
       add_test(NAME guest_content_${c} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
-               $<TARGET_FILE:nexus_run> ${CONTENT_OUT}/${c} 51 --keys=${CONTENT_OUT}/test.keys SendSyncRequest CreateThread)
+               $<TARGET_FILE:nexus_run> ${CONTENT_OUT}/${c} 55 --keys=${CONTENT_OUT}/test.keys SendSyncRequest CreateThread)
     endforeach()
   else()
     message(STATUS "Python 'cryptography' missing: NCA/NSP content tests use AES vectors only (test_fs without fixtures)")
@@ -238,27 +257,27 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
   # ExeFS runs: same expectations as the NRO runs
   foreach(v 64 arm thumb)
     add_test(NAME guest_exefs_${v} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
-             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/exefs_${v} 51
+             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/exefs_${v} 55
              ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress
              CancelSynchronization CreateThread SendSyncRequest ConnectToNamedPort MapMemory SetHeapSize)
   endforeach()
   # the 64-bit guest program on the recompiler (same expectations as on the interpreter)
   add_test(NAME guest_kernel_jit COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
-           $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro 51 --jit
+           $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro 55 --jit
            ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress
            CancelSynchronization CreateThread SendSyncRequest ConnectToNamedPort MapMemory SetHeapSize)
   add_test(NAME guest_jit_same_as_interpreter COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/compare_runs.py
            $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro --jit)
   foreach(isa arm thumb)
     add_test(NAME guest_kernel_${isa} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
-             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test_${isa}.nro 51 --aarch32
+             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test_${isa}.nro 55 --aarch32
              ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress
              CancelSynchronization CreateThread SendSyncRequest ConnectToNamedPort MapMemory SetHeapSize
              WaitSynchronization GetInfo GetThreadId GetSystemTick)
     # the same 32-bit program on the recompiler's AArch32 front end: same results, and identical to
     # the interpreter run (guest output, kernel statistics, instruction count)
     add_test(NAME guest_kernel_${isa}_jit COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
-             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test_${isa}.nro 51 --aarch32 --jit
+             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test_${isa}.nro 55 --aarch32 --jit
              ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress
              CancelSynchronization CreateThread SendSyncRequest ConnectToNamedPort MapMemory SetHeapSize
              WaitSynchronization GetInfo GetThreadId GetSystemTick)
@@ -266,7 +285,7 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
              $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test_${isa}.nro --aarch32 --jit)
   endforeach()
   add_test(NAME guest_kernel COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
-           $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro 51
+           $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro 55
            ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress
            CancelSynchronization CreateThread SendSyncRequest ConnectToNamedPort MapMemory SetHeapSize)
 else()
