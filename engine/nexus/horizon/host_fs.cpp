@@ -170,7 +170,9 @@ Result HostFileSystem::GetTimeStamp(const std::string& p, u64& modified) {
     std::error_code ec;
     const auto t = stdfs::last_write_time(Host(p), ec);
     if (ec) return R::PathNotFound;
-    const auto sys = std::chrono::file_clock::to_sys(t);
+    // (portable: the file clock's epoch differs between standard libraries, and not all offer to_sys)
+    const auto sys = std::chrono::system_clock::now() +
+                     std::chrono::duration_cast<std::chrono::system_clock::duration>(t - stdfs::file_time_type::clock::now());
     modified = static_cast<u64>(std::chrono::duration_cast<std::chrono::seconds>(sys.time_since_epoch()).count());
     return kernel::result::Success;
 }

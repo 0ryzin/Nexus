@@ -15,6 +15,7 @@
 // acc:u0: 0 GetUserCount, 1 GetUserExistence, 2 ListAllUsers, 3 ListOpenUsers, 4 GetLastOpenedUser,
 //   5 GetProfile, 50 IsUserRegistrationRequestPermitted, 51 TrySelectUserWithoutInteraction,
 //   100/140 InitializeApplicationInfo. IProfile: 0 Get, 1 GetBase, 10 GetImageSize, 11 LoadImage.
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <map>

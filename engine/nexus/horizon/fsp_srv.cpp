@@ -15,6 +15,7 @@
 // committed tree with it (keeping the previous tree until the swap is done, and restoring it on the
 // next open if the swap was interrupted); closing without Commit discards the changes, as on the
 // console.
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <set>

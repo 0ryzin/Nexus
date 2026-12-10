@@ -3,6 +3,7 @@
 #include "fs/storage.h"
 
 #include <cstring>
+#include <filesystem>
 
 namespace nexus::fs {
 
@@ -13,7 +14,11 @@ bool MemoryStorage::Read(u64 off, void* dst, size_t n) const {
 }
 
 std::shared_ptr<FileStorage> FileStorage::Open(const std::string& path) {
+#if defined(_WIN32)
+    std::FILE* f = _wfopen(std::filesystem::path(path).c_str(), L"rb");
+#else
     std::FILE* f = std::fopen(path.c_str(), "rb");
+#endif
     if (!f) return nullptr;
     auto s = std::shared_ptr<FileStorage>(new FileStorage());
     s->f_ = f;
