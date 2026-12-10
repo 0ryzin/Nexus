@@ -84,6 +84,29 @@ HandlerStatus Reply(Kernel& k, Process& p, Thread& t, const CmifContext& ctx, co
 void Append(std::vector<u8>& v, const void* d, size_t n) { v.insert(v.end(), static_cast<const u8*>(d), static_cast<const u8*>(d) + n); }
 } // namespace
 
+bool CmifContext::ReadInBuffer(unsigned index, std::vector<u8>& out, bool send) const {
+    u64 addr = 0, size = 0;
+    if (send) {
+        if (index >= request.a.size()) return false;
+        addr = request.a[index].address;
+        size = request.a[index].size;
+    } else {
+        if (index >= request.x.size()) return false;
+        addr = request.x[index].address;
+        size = request.x[index].size;
+    }
+    if (size > (256u << 20)) return false;
+    out.resize(static_cast<size_t>(size));
+    return size == 0 || client.memory->Read(addr, out.data(), out.size()) == MemFault::None;
+}
+
+bool CmifContext::ReadInString(unsigned index, std::string& out) const {
+    std::vector<u8> b;
+    if (!ReadInBuffer(index, b)) return false;
+    out.assign(reinterpret_cast<const char*>(b.data()), strnlen(reinterpret_cast<const char*>(b.data()), b.size()));
+    return true;
+}
+
 // Returns NotImplemented (with `gap`) when the request needs something NEXUS does not implement;
 // otherwise the reply is in the client's TLS buffer and W0 holds the SVC result.
 HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::string& gap) {

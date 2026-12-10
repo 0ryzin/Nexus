@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS host-directory file system (see host_fs.h). Original NEXUS code.
+#include "horizon/host_fs.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <system_error>
+
+namespace nexus::horizon {
+
+namespace stdfs = std::filesystem;
+using kernel::Result;
+namespace R = fsresult;
+
+namespace {
+// Horizon paths are UTF-8; host paths are built from and read back as UTF-8 on every platform.
+stdfs::path FromU8(const std::string& s) { return stdfs::path(std::u8string(s.begin(), s.end())); }
+std::string ToU8(const stdfs::path& p) { const auto s = p.u8string(); return std::string(s.begin(), s.end()); }
+} // namespace
+
+Result NormalizePath(const std::string& in, std::string& out) {
+    if (in.size() > 0x300) return R::TooLongPath;
+    if (in.empty() || in[0] != '/') return R::InvalidPathFormat;
+    std::vector<std::string> parts;
+    size_t i = 0;
+    while (i < in.size()) {
+        while (i < in.size() && in[i] == '/') ++i;
+        size_t j = i;
+        while (j < in.size() && in[j] != '/') ++j;
+        const std::string c = in.substr(i, j - i);
+        i = j;
+        if (c.empty() || c == ".") continue;
+        if (c == "..") {
+            if (parts.empty()) return R::DirectoryUnobtainable;
+            parts.pop_back();
+            continue;
+        }
+        for (char ch : c)
+            if (ch == ':' || ch == '*' || ch == '?' || ch == '<' || ch == '>' || ch == '|' || ch == '\\' || static_cast<unsigned char>(ch) < 0x20)
+                return R::InvalidCharacter;
+        parts.push_back(c);
+    }
+    out = "/";
+    for (size_t k = 0; k < parts.size(); ++k) out += (k ? "/" : "") + parts[k];
+    return kernel::result::Success;
+}
+
+stdfs::path HostFileSystem::Host(const std::string& p) const {
+    stdfs::path h = root_;
+    if (p.size() > 1) h /= FromU8(p.substr(1));
+    return h;
+}
+
+bool HostFileSystem::Busy(const std::string& p) const {
+    for (const auto& [k, v] : open_) {
+        if (!v.first && !v.second) continue;
+        if (k == p || (k.size() > p.size() && k.compare(0, p.size(), p) == 0 && (p == "/" || k[p.size()] == '/'))) return true;
+    }
+    return false;
+}
+
+Result HostFileSystem::Acquire(const std::string& p, bool write) {
+    std::lock_guard<std::mutex> l(m_);
+    auto& c = open_[p];
+    if (c.second || (write && c.first)) return R::TargetLocked;
+    (write ? c.second : c.first)++;
+    return kernel::result::Success;
+}
+
+void HostFileSystem::Release(const std::string& p, bool write) {
+    std::lock_guard<std::mutex> l(m_);
+    auto it = open_.find(p);
+    if (it == open_.end()) return;
+    auto& n = write ? it->second.second : it->second.first;
+    if (n) --n;
+    if (!it->second.first && !it->second.second) open_.erase(it);
+}
+
+namespace {
+Result ParentMustBeDir(const stdfs::path& h) {
+    std::error_code ec;
+    return stdfs::is_directory(h.parent_path(), ec) ? kernel::result::Success : R::PathNotFound;
+}
+} // namespace
+
+Result HostFileSystem::CreateFile(const std::string& p, u64 size) {
+    const auto h = Host(p);
+    std::error_code ec;
+    if (p == "/") return R::PathAlreadyExists;
+    if (stdfs::exists(h, ec)) return R::PathAlreadyExists;
+    if (Result r = ParentMustBeDir(h); !r.ok()) return r;
+    {
+        std::FILE* f = nullptr;
+#if defined(_WIN32)
+        f = _wfopen(h.c_str(), L"wb");
+#else
+        f = std::fopen(h.c_str(), "wb");
+#endif
+        if (!f) return R::PathNotFound;
+        std::fclose(f);
+    }
+    stdfs::resize_file(h, size, ec);
+    if (ec) { stdfs::remove(h, ec); return R::NotEnoughFreeSpaceSdCard; }
+    return kernel::result::Success;
+}
+
+Result HostFileSystem::DeleteFile(const std::string& p) {
+    const auto h = Host(p);
+    std::error_code ec;
+    if (!stdfs::is_regular_file(h, ec)) return R::PathNotFound;
+    std::lock_guard<std::mutex> l(m_);
+    if (Busy(p)) return R::TargetLocked;
+    return stdfs::remove(h, ec) ? kernel::result::Success : R::PathNotFound;
+}
+
+Result HostFileSystem::CreateDirectory(const std::string& p) {
+    const auto h = Host(p);
+    std::error_code ec;
+    if (p == "/" || stdfs::exists(h, ec)) return R::PathAlreadyExists;
+    if (Result r = ParentMustBeDir(h); !r.ok()) return r;
+    return stdfs::create_directory(h, ec) ? kernel::result::Success : R::PathNotFound;
+}
+
+Result HostFileSystem::DeleteDirectory(const std::string& p, bool recursive) {
+    const auto h = Host(p);
+    std::error_code ec;
+    if (!stdfs::is_directory(h, ec)) return R::PathNotFound;
+    if (p == "/") return R::DirectoryUnobtainable; // the root itself cannot be deleted
+    std::lock_guard<std::mutex> l(m_);
+    if (Busy(p)) return R::TargetLocked;
+    if (!recursive && !stdfs::is_empty(h, ec)) return R::DirectoryNotEmpty;
+    stdfs::remove_all(h, ec);
+    return ec ? R::PathNotFound : kernel::result::Success;
+}
+
+Result HostFileSystem::CleanDirectory(const std::string& p) {
+    const auto h = Host(p);
+    std::error_code ec;
+    if (!stdfs::is_directory(h, ec)) return R::PathNotFound;
+    std::lock_guard<std::mutex> l(m_);
+    if (Busy(p)) return R::TargetLocked;
+    for (const auto& e : stdfs::directory_iterator(h, ec)) stdfs::remove_all(e.path(), ec);
+    return kernel::result::Success;
+}
+
+Result HostFileSystem::Rename(const std::string& from, const std::string& to, bool directory) {
+    const auto a = Host(from), b = Host(to);
+    std::error_code ec;
+    if (directory ? !stdfs::is_directory(a, ec) : !stdfs::is_regular_file(a, ec)) return R::PathNotFound;
+    if (stdfs::exists(b, ec)) return R::PathAlreadyExists;
+    if (Result r = ParentMustBeDir(b); !r.ok()) return r;
+    if (directory && (to.compare(0, from.size(), from) == 0 && (to.size() == from.size() || to[from.size()] == '/')))
+        return R::DirectoryUnobtainable; // into itself
+    std::lock_guard<std::mutex> l(m_);
+    if (Busy(from)) return R::TargetLocked;
+    stdfs::rename(a, b, ec);
+    return ec ? R::PathNotFound : kernel::result::Success;
+}
+
+Result HostFileSystem::GetEntryType(const std::string& p, u32& type) {
+    const auto h = Host(p);
+    std::error_code ec;
+    if (stdfs::is_directory(h, ec)) { type = 0; return kernel::result::Success; }
+    if (stdfs::is_regular_file(h, ec)) { type = 1; return kernel::result::Success; }
+    return R::PathNotFound;
+}
+
+Result HostFileSystem::GetTimeStamp(const std::string& p, u64& modified) {
+    std::error_code ec;
+    const auto t = stdfs::last_write_time(Host(p), ec);
+    if (ec) return R::PathNotFound;
+    const auto sys = std::chrono::file_clock::to_sys(t);
+    modified = static_cast<u64>(std::chrono::duration_cast<std::chrono::seconds>(sys.time_since_epoch()).count());
+    return kernel::result::Success;
+}
+
+Result HostFileSystem::FreeSpace(u64& out) {
+    std::error_code ec;
+    const auto s = stdfs::space(root_, ec);
+    out = ec ? 0 : s.available;
+    return kernel::result::Success;
+}
+
+Result HostFileSystem::TotalSpace(u64& out) {
+    std::error_code ec;
+    const auto s = stdfs::space(root_, ec);
+    out = ec ? 0 : s.capacity;
+    return kernel::result::Success;
+}
+
+Result HostFileSystem::List(const std::string& p, std::vector<Entry>& out) {
+    const auto h = Host(p);
+    std::error_code ec;
+    if (!stdfs::is_directory(h, ec)) return R::PathNotFound;
+    out.clear();
+    for (const auto& e : stdfs::directory_iterator(h, ec)) {
+        const bool dir = e.is_directory(ec);
+        out.push_back({ToU8(e.path().filename()), dir, dir ? 0 : static_cast<u64>(e.file_size(ec))});
+    }
+    std::sort(out.begin(), out.end(), [](const Entry& x, const Entry& y) { return x.name < y.name; });
+    return kernel::result::Success;
+}
+
+} // namespace nexus::horizon

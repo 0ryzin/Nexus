@@ -16,6 +16,10 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   decrypts them and starts the program inside, and keeps the game's data (RomFS) ready for the
   file-system services. Keys are only read from your file, never stored or shown. Game updates and
   DLC are not supported yet, and no commercial game has been tried on NEXUS's engine yet.
+- **NEXUS's engine has a file system service.** Programs can use an SD card folder, read their game
+  data, and keep save data. Saves are only changed when the game commits them, so a crash
+  mid-save leaves the last committed save intact. The engine keeps its saves in its own folder,
+  apart from the production engine's.
 
 - **NEXUS's kernel speaks the full IPC protocol games use.** It now handles service "domains"
   (many service objects over one connection), the newer TIPC protocol and session cloning, and is

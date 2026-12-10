@@ -42,11 +42,14 @@ private:
 
 } // namespace
 
-std::shared_ptr<kernel::ServiceObject> MakeCsrng(); // csrng.cpp
+std::shared_ptr<kernel::ServiceObject> MakeCsrng();                                // csrng.cpp
+std::shared_ptr<kernel::ServiceObject> MakeFspSrv(std::shared_ptr<HostConfig> cfg); // fsp_srv.cpp
 
-void RegisterServices(kernel::Kernel& k) {
+void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg) {
+    if (!cfg) cfg = std::make_shared<HostConfig>();
     k.RegisterNamedPort("sm:", [] { return std::make_shared<SmUser>(); });
     k.RegisterService("csrng", [] { return MakeCsrng(); });
+    k.RegisterService("fsp-srv", [cfg] { return MakeFspSrv(cfg); });
 }
 
 } // namespace nexus::horizon

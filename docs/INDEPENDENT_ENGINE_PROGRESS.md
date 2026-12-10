@@ -204,6 +204,9 @@ workspace has none.
   tickets, CTR sections, ExeFS hash verification), NSP and XCI launching (`nexus_run game.nsp --keys
   prod.keys`). Synthetic-key fixtures, accepted by hactool; the guest program runs from inside an
   encrypted NCA and NSP. Not yet: updates/DLC (BKTR), IVFC verification, NCA2/NCA0, XTS sections.
+- [x] fsp-srv: SD card, save data (journaled commit, discard on close, interrupted-commit recovery),
+  RomFS IStorage, IFileSystem/IFile/IDirectory with console result codes; 55 checks through libnx's
+  client (docs/stage2/SERVICES.md). `nexus_run --sd DIR --saves DIR`.
 
 ## Decisions taken (and why)
 

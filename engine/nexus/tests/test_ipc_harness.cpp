@@ -4,9 +4,12 @@
 // host "TLS" buffer is copied to the guest thread's TLS, handled by NEXUS's svcSendSyncRequest
 // path (kernel/ipc.cpp), and the reply is copied back for libnx to parse.
 #include <cstdio>
+#include <filesystem>
+#include <system_error>
 #include <cstring>
 #include <string>
 
+#include "fs/storage.h"
 #include "horizon/services.h"
 #include "kernel/kernel.h"
 #include "kernel/memory_state.h"
@@ -76,6 +79,7 @@ public:
     }
 };
 
+struct World;
 struct World {
     Kernel k;
     std::shared_ptr<Process> p;
@@ -83,13 +87,26 @@ struct World {
     alignas(16) u8 tls[kIpcBufferSize] = {};
     std::string gap;
     u64 buffer = 0;
+    std::filesystem::path dir;
     World() {
-        horizon::RegisterServices(k);
+        // a private scratch folder for the SD card and save data
+        dir = std::filesystem::temp_directory_path() / ("nexus-ipc-test-" + std::to_string(reinterpret_cast<uintptr_t>(this)));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+        auto cfg = std::make_shared<horizon::HostConfig>();
+        cfg->sd_root = (dir / "sd").string();
+        cfg->save_root = (dir / "save").string();
+        std::vector<u8> rom(0x3000);
+        for (size_t i = 0; i < rom.size(); ++i) rom[i] = static_cast<u8>(i * 13 + 5);
+        auto rom_storage = std::make_shared<fs::MemoryStorage>(std::move(rom));
+        cfg->romfs = [rom_storage](u64 program_id) -> fs::StoragePtr { return program_id == 0x0100000000001234ull ? rom_storage : nullptr; };
+        horizon::RegisterServices(k, cfg);
         k.RegisterService("nxtest", [] { return std::make_shared<Test>(); });
         const Layout l = runtime::Runtime::DefaultLayout39();
         Capabilities caps;
         caps.allowed_svcs.set();
-        p = k.CreateProcess("ipc-test", l, caps, 0, 64u << 20);
+        p = k.CreateProcess("ipc-test", l, caps, 0x0100000000001234ull, 64u << 20);
         k.MapNew(*p, l.stack.base, 0x10000, kernel::memstate::Stack, mem::PermRW);
         buffer = l.heap.base;
         k.MapNew(*p, buffer, 0x10000, kernel::memstate::Normal, mem::PermRW);
@@ -117,11 +134,27 @@ Handle nx_connect_sm(void) { return g->k.AddSessionHandle(*g->p, g->k.FindNamedP
 u64 nx_buffer(void) { return g->buffer; }
 void nx_read(u64 addr, void* dst, size_t n) { g->p->memory->Read(addr, dst, n); }
 u64 nx_process_id(void) { return g->p->process_id; }
+void nx_write(u64 addr, const void* src, size_t n) { g->p->memory->Write(addr, src, n); }
+// host view of the scratch folder, for checks the guest cannot make (what is on disk)
+int nx_host_exists(const char* rel) { std::error_code ec; return std::filesystem::exists(g->dir / rel, ec) ? 1 : 0; }
+int nx_host_rename(const char* a, const char* b) { std::error_code ec; std::filesystem::rename(g->dir / a, g->dir / b, ec); return ec ? 0 : 1; }
+int nx_host_mkdir(const char* rel) { std::error_code ec; return std::filesystem::create_directories(g->dir / rel, ec) ? 1 : 0; }
+int nx_host_count(const char* rel) {
+    std::error_code ec;
+    int n = 0;
+    for (auto it = std::filesystem::recursive_directory_iterator(g->dir / rel, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) ++n;
+    return n;
+}
 int nx_ipc_tests(void); // test_ipc.c
+int nx_fsp_tests(void); // test_fsp.c
 }
 
 int main() {
     World w;
     g = &w;
-    return nx_ipc_tests();
+    const int a = nx_ipc_tests();
+    const int b = nx_fsp_tests();
+    std::error_code ec;
+    std::filesystem::remove_all(w.dir, ec);
+    return a | b;
 }

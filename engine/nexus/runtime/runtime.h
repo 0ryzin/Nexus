@@ -3,6 +3,7 @@
 // CPU. Original NEXUS code. Nothing here uses the upstream-derived engine.
 #pragma once
 #include <map>
+#include <string>
 #include <memory>
 #include <vector>
 #include <span>
@@ -18,6 +19,8 @@ struct LaunchOptions {
     u64 random_seed = 0; // 0: seed from the host (as on hardware, random); tests pass a fixed seed
     u64 slice_instructions = 20000;
     bool use_jit = false; // AArch64 code on the NEXUS recompiler instead of the interpreter
+    std::string sd_root;   // host folder used as the SD card ("" = no SD card)
+    std::string save_root; // host folder for save data ("" = none); keep separate from the production engine's saves
 };
 
 class Runtime {

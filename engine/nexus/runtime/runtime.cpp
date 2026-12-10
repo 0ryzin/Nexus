@@ -29,7 +29,13 @@ Runtime::Runtime(const LaunchOptions& opt) {
     ko.use_jit = opt.use_jit;
     ko.random_seed = opt.random_seed ? opt.random_seed : (static_cast<u64>(std::random_device{}()) << 32) ^ std::random_device{}();
     kernel_ = std::make_unique<kernel::Kernel>(ko);
-    horizon::RegisterServices(*kernel_);
+    auto cfg = std::make_shared<horizon::HostConfig>();
+    cfg->sd_root = opt.sd_root;
+    cfg->save_root = opt.save_root;
+    cfg->romfs = [this](u64 program_id) -> fs::StoragePtr {
+        return process_ && process_->program_id == program_id ? romfs_ : nullptr;
+    };
+    horizon::RegisterServices(*kernel_, cfg);
 }
 
 // A 39-bit address space with 2 MiB-aligned, non-overlapping regions. Horizon randomises these

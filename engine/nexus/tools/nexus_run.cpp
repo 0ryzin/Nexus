@@ -4,8 +4,8 @@
 // (.nca, .nsp, .xci) decrypted with the user's own keys file (--keys prod.keys, optionally
 // --title-keys title.keys). Prints the guest's debug output (svcOutputDebugString) and why the run
 // ended. Keys are only read, never printed.
-// Usage: nexus_run <file.nro | exefs-dir | file.nca/.nsp/.xci> [--keys F] [--title-keys F] [--trace] [--stats]
-//                  [--seed N] [--max-instructions N] [--aarch32] [--jit]
+// Usage: nexus_run <file.nro | exefs-dir | file.nca/.nsp/.xci> [--keys F] [--title-keys F] [--sd DIR] [--saves DIR] [--trace] [--stats]
+//                  [--seed N] [--max-instructions N] [--aarch32] [--jit] [--sd DIR] [--saves DIR]
 // (--aarch32 applies to NROs; an ExeFS takes the execution state from its NPDM.)
 #include <cctype>
 #include <cstdio>
@@ -22,7 +22,7 @@
 int main(int argc, char** argv) {
     bool aarch32 = false;
     if (argc < 2) {
-        std::fprintf(stderr, "usage: nexus_run <file.nro | exefs-dir | file.nca/.nsp/.xci> [--keys F] [--title-keys F] [--trace] [--stats] [--seed N] [--max-instructions N] [--aarch32] [--jit]\n");
+        std::fprintf(stderr, "usage: nexus_run <file.nro | exefs-dir | file.nca/.nsp/.xci> [--keys F] [--title-keys F] [--sd DIR] [--saves DIR] [--trace] [--stats] [--seed N] [--max-instructions N] [--aarch32] [--jit]\n");
         return 2;
     }
     bool trace = false, stats = false;
@@ -37,6 +37,8 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--aarch32")) aarch32 = true;
         else if (!std::strcmp(argv[i], "--jit")) opt.use_jit = true;
         else if (!std::strcmp(argv[i], "--keys") && i + 1 < argc) keys_path = argv[++i];
+        else if (!std::strcmp(argv[i], "--sd") && i + 1 < argc) opt.sd_root = argv[++i];
+        else if (!std::strcmp(argv[i], "--saves") && i + 1 < argc) opt.save_root = argv[++i];
         else if (!std::strcmp(argv[i], "--title-keys") && i + 1 < argc) title_keys_path = argv[++i];
     }
     auto read = [](const std::filesystem::path& p, std::vector<nexus::u8>& out) {
