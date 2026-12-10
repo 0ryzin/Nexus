@@ -26,6 +26,8 @@
 
 namespace nexus::horizon {
 
+std::string SaveDataPath(const HostConfig& cfg, u8 space, u64 app, const u64 uid[2], u64 system_id, u8 type, u16 index);
+
 namespace {
 namespace stdfs = std::filesystem;
 using kernel::CmifContext;
@@ -375,27 +377,29 @@ public:
     }
 
 private:
-    // <save root>/<space>/<application id>/<type>_<uid>_<system save id>_<index>
     bool SaveDir(CmifContext& c, u8 space, const u8* attr, stdfs::path& out) {
         if (cfg_->save_root.empty()) { c.result = R::TargetNotFound; c.kernel.Trace("fsp-srv: no save folder configured"); return false; }
-        u64 app, uid_lo, uid_hi, sys;
+        u64 app, uid[2], sys;
         std::memcpy(&app, attr, 8);
-        std::memcpy(&uid_lo, attr + 8, 8);
-        std::memcpy(&uid_hi, attr + 16, 8);
+        std::memcpy(uid, attr + 8, 16);
         std::memcpy(&sys, attr + 24, 8);
-        const u8 type = attr[32];
         u16 index;
         std::memcpy(&index, attr + 34, 2);
         if (app == 0) app = c.client.program_id; // the current application's save data
-        char leaf[96];
-        std::snprintf(leaf, sizeof leaf, "%u_%s%s_%s_%u", type, Hex64(uid_hi).c_str(), Hex64(uid_lo).c_str(), Hex64(sys).c_str(), index);
-        out = stdfs::path(cfg_->save_root) / std::to_string(space) / Hex64(app) / leaf;
+        out = SaveDataPath(*cfg_, space, app, uid, sys, attr[32], index);
         return true;
     }
     std::shared_ptr<HostConfig> cfg_;
     u32 log_mode_ = 0;
 };
 } // namespace
+
+// <save root>/<space>/<application id>/<type>_<user id>_<system save id>_<index>
+std::string SaveDataPath(const HostConfig& cfg, u8 space, u64 app, const u64 uid[2], u64 system_id, u8 type, u16 index) {
+    char leaf[96];
+    std::snprintf(leaf, sizeof leaf, "%u_%s%s_%s_%u", type, Hex64(uid[1]).c_str(), Hex64(uid[0]).c_str(), Hex64(system_id).c_str(), index);
+    return (stdfs::path(cfg.save_root) / std::to_string(space) / Hex64(app) / leaf).string();
+}
 
 std::shared_ptr<kernel::ServiceObject> MakeFspSrv(std::shared_ptr<HostConfig> cfg) { return std::make_shared<FspSrv>(std::move(cfg)); }
 

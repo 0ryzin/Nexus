@@ -147,13 +147,14 @@ int nx_host_count(const char* rel) {
 }
 int nx_ipc_tests(void); // test_ipc.c
 int nx_fsp_tests(void); // test_fsp.c
+int nx_boot_tests(void); // test_boot.c
 }
 
 int main() {
     World w;
     g = &w;
     const int a = nx_ipc_tests();
-    const int b = nx_fsp_tests();
+    const int b = nx_fsp_tests() | nx_boot_tests();
     std::error_code ec;
     std::filesystem::remove_all(w.dir, ec);
     return a | b;

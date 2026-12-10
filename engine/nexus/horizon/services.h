@@ -20,7 +20,22 @@ struct HostConfig {
     std::string save_root; // host folder for save data ("" = none); never the production engine's
     std::function<fs::StoragePtr(u64 program_id)> romfs; // the RomFS of a loaded program, if any
     std::set<std::string> open_saves; // (fsp-srv bookkeeping: save data currently mounted)
+
+    // System settings and the console's state as NEXUS presents them (user-configurable choices,
+    // like a console's System Settings; not values read from any real console).
+    std::string language = "en-US"; // set / am GetDesiredLanguage
+    i32 region = 1;                 // set GetRegionCode: 0 Japan, 1 USA, 2 Europe, 3 Australia, 4 HK/TW/KR, 5 China
+    bool docked = false;            // am GetOperationMode / apm GetPerformanceMode
+    // the one user account: id (two u64 halves, never all zero) and nickname
+    u64 user_id[2] = {0x4E4558555345ull, 0x5245525F4E58ull};
+    std::string user_nickname = "NEXUS";
+    bool preselect_user = true;     // offer the user as the launch's preselected account (as when the console picked it)
 };
+
+// Packs a language code ("en-US") into the u64 the settings services use (bytes in order, zero padded).
+u64 LanguageCodeValue(const std::string& code);
+// Creates the account save data of a program for a user if missing (am EnsureSaveData); "" or error.
+std::string EnsureAccountSave(const HostConfig& cfg, u64 program_id, const u64 uid[2]);
 
 // Registers the services implemented so far: the "sm:" named port and the services sm: hands out.
 void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg = nullptr);

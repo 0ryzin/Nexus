@@ -207,6 +207,10 @@ workspace has none.
 - [x] fsp-srv: SD card, save data (journaled commit, discard on close, interrupted-commit recovery),
   RomFS IStorage, IFileSystem/IFile/IDirectory with console result codes; 55 checks through libnx's
   client (docs/stage2/SERVICES.md). `nexus_run --sd DIR --saves DIR`.
+- [x] Start-up services: appletOE (am application side), apm, set, lm, acc:u0 (one configured user,
+  preselected-user launch parameter, EnsureSaveData); 40 checks through libnx's client.
+- [ ] Next: time, hid (shared memory), pl (shared fonts need the user's firmware), then the GPU
+  path (nvdrv, vi, nvnflinger).
 
 ## Decisions taken (and why)
 

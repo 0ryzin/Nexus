@@ -44,12 +44,19 @@ private:
 
 std::shared_ptr<kernel::ServiceObject> MakeCsrng();                                // csrng.cpp
 std::shared_ptr<kernel::ServiceObject> MakeFspSrv(std::shared_ptr<HostConfig> cfg); // fsp_srv.cpp
+std::shared_ptr<kernel::ServiceObject> MakeAppletOE(std::shared_ptr<HostConfig> cfg); // am.cpp
+std::shared_ptr<kernel::ServiceObject> MakeSystemService(const std::string& name, std::shared_ptr<HostConfig> cfg); // system_services.cpp
 
 void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg) {
     if (!cfg) cfg = std::make_shared<HostConfig>();
     k.RegisterNamedPort("sm:", [] { return std::make_shared<SmUser>(); });
     k.RegisterService("csrng", [] { return MakeCsrng(); });
     k.RegisterService("fsp-srv", [cfg] { return MakeFspSrv(cfg); });
+    // am keeps one state per kernel (one application): every session to appletOE sees it
+    auto am = MakeAppletOE(cfg);
+    k.RegisterService("appletOE", [am] { return am; });
+    for (const char* name : {"apm", "set", "lm", "acc:u0"})
+        k.RegisterService(name, [cfg, n = std::string(name)] { return MakeSystemService(n, cfg); });
 }
 
 } // namespace nexus::horizon

@@ -82,6 +82,11 @@ struct CmifContext {
     bool ReadInBuffer(unsigned index, std::vector<u8>& out, bool send = false) const;
     // A zero-terminated string in the index-th X buffer (at most the buffer's size).
     bool ReadInString(unsigned index, std::string& out) const;
+    // HipcAutoSelect buffers: the client sends a map-alias buffer and a pointer buffer for each
+    // argument and uses the one whose size is not zero.
+    bool WriteAutoBuffer(unsigned index, const void* data, size_t n, size_t* written);
+    bool ReadAutoBuffer(unsigned index, std::vector<u8>& out) const;
+    u64 AutoBufferSize(unsigned index, bool out) const;
     HandlerStatus Gap(std::string what) { gap = std::move(what); return HandlerStatus::NotImplemented; }
 };
 

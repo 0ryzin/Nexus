@@ -100,6 +100,26 @@ bool CmifContext::ReadInBuffer(unsigned index, std::vector<u8>& out, bool send) 
     return size == 0 || client.memory->Read(addr, out.data(), out.size()) == MemFault::None;
 }
 
+u64 CmifContext::AutoBufferSize(unsigned index, bool out_dir) const {
+    if (out_dir) {
+        if (index < request.b.size() && request.b[index].size) return request.b[index].size;
+        return index < request.c.size() ? request.c[index].size : 0;
+    }
+    if (index < request.a.size() && request.a[index].size) return request.a[index].size;
+    return index < request.x.size() ? request.x[index].size : 0;
+}
+
+bool CmifContext::WriteAutoBuffer(unsigned index, const void* data, size_t n, size_t* written) {
+    if (index < request.b.size() && request.b[index].size) return WriteOutBuffer(index, data, n, written);
+    // the pointer (C) buffer: WriteOutBuffer numbers B descriptors first, then C entries
+    return WriteOutBuffer(static_cast<unsigned>(request.b.size()) + index, data, n, written);
+}
+
+bool CmifContext::ReadAutoBuffer(unsigned index, std::vector<u8>& out) const {
+    if (index < request.a.size() && request.a[index].size) return ReadInBuffer(index, out, true);
+    return ReadInBuffer(index, out, false);
+}
+
 bool CmifContext::ReadInString(unsigned index, std::string& out) const {
     std::vector<u8> b;
     if (!ReadInBuffer(index, b)) return false;
