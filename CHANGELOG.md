@@ -20,6 +20,11 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   data, and keep save data. Saves are only changed when the game commits them, so a crash
   mid-save leaves the last committed save intact. The engine keeps its saves in its own folder,
   apart from the production engine's.
+- **NEXUS's engine now provides a controller and the clock to games.** A controller is connected the
+  way the console would connect it: handheld Joy-Con, or a Pro Controller when docked. Feeding
+  your real controller in is the next step of the app integration. The clock follows your
+  computer's (UTC). Games also get their start-up services (language, user account, power mode),
+  answered from NEXUS's settings.
 
 - **NEXUS's kernel speaks the full IPC protocol games use.** It now handles service "domains"
   (many service objects over one connection), the newer TIPC protocol and session cloning, and is

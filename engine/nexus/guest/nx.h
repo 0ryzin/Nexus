@@ -32,6 +32,8 @@ Result svcGetThreadPriority(s32* out, Handle h);
 Result svcSetThreadPriority(Handle h, s32 prio);
 s32 svcGetCurrentProcessorNumber(void);
 Result svcSignalEvent(Handle h);
+Result svcMapSharedMemory(Handle h, uptr addr, uptr size, u32 perm);
+Result svcUnmapSharedMemory(Handle h, uptr addr, uptr size);
 Result svcClearEvent(Handle h);
 Result svcCloseHandle(Handle h);
 Result svcResetSignal(Handle h);

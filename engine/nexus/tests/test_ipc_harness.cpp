@@ -10,7 +10,9 @@
 #include <string>
 
 #include "fs/storage.h"
+#include "horizon/hid_layout.h"
 #include "horizon/services.h"
+#include "kernel/event.h"
 #include "kernel/kernel.h"
 #include "kernel/memory_state.h"
 #include "runtime/runtime.h"
@@ -88,13 +90,14 @@ struct World {
     std::string gap;
     u64 buffer = 0;
     std::filesystem::path dir;
+    std::shared_ptr<horizon::HostConfig> cfg;
     World() {
         // a private scratch folder for the SD card and save data
         dir = std::filesystem::temp_directory_path() / ("nexus-ipc-test-" + std::to_string(reinterpret_cast<uintptr_t>(this)));
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
         std::filesystem::create_directories(dir, ec);
-        auto cfg = std::make_shared<horizon::HostConfig>();
+        cfg = std::make_shared<horizon::HostConfig>();
         cfg->sd_root = (dir / "sd").string();
         cfg->save_root = (dir / "save").string();
         std::vector<u8> rom(0x3000);
@@ -145,16 +148,42 @@ int nx_host_count(const char* rel) {
     for (auto it = std::filesystem::recursive_directory_iterator(g->dir / rel, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) ++n;
     return n;
 }
+// HID: NEXUS's layout constants (in the order test_hid.c lists them), shared memory contents,
+// emulated time
+u64 nx_hid_const(int i) {
+    namespace L = horizon::hidlayout;
+    const u64 v[] = {L::kSize, L::kNpad, L::kNpadEntrySize, L::kStyleSet, L::kJoyAssignmentMode, L::kFullKeyColor, L::kJoyColor,
+                     L::kFullKeyLifo, L::kHandheldLifo, L::kJoyDualLifo, L::kJoyLeftLifo, L::kJoyRightLifo, L::kPalmaLifo, L::kSystemExtLifo,
+                     L::kDeviceType, L::kSystemProperties, L::kBatteryLevel, L::kLifoHeaderSize, L::kAtomicStateSize, L::kLifoEntries,
+                     L::kStyleFullKey, L::kStyleHandheld, L::kDeviceFullKey, L::kDeviceHandheldLeft, L::kDeviceHandheldRight};
+    return i >= 0 && i < static_cast<int>(sizeof v / sizeof v[0]) ? v[i] : ~0ull;
+}
+int nx_shared_read(u32 handle, u64 off, void* dst, size_t n) {
+    auto shm = g->p->handles.GetAs<kernel::SharedMemory>(handle);
+    if (!shm || off + n > shm->block->size()) return 0;
+    std::memcpy(dst, shm->block->data() + off, n);
+    return 1;
+}
+int nx_event_signaled(u32 handle) {
+    auto e = g->p->handles.GetAs<kernel::ReadableEvent>(handle);
+    return e && e->signaled ? 1 : 0;
+}
+void nx_advance_ms(u64 ms) { g->k.AdvanceTime(ms * 19200); }
+void nx_set_docked(int docked) { g->cfg->docked = docked != 0; }
+void nx_set_input(u64 buttons, i32 lx, i32 ly) {
+    g->cfg->input = [buttons, lx, ly](u64& b, i32 st[4]) { b = buttons; st[0] = lx; st[1] = ly; st[2] = st[3] = 0; };
+}
 int nx_ipc_tests(void); // test_ipc.c
 int nx_fsp_tests(void); // test_fsp.c
 int nx_boot_tests(void); // test_boot.c
+int nx_hid_tests(void);  // test_hid.c
 }
 
 int main() {
     World w;
     g = &w;
     const int a = nx_ipc_tests();
-    const int b = nx_fsp_tests() | nx_boot_tests();
+    const int b = nx_fsp_tests() | nx_boot_tests() | nx_hid_tests();
     std::error_code ec;
     std::filesystem::remove_all(w.dir, ec);
     return a | b;

@@ -7,6 +7,7 @@
 #include <memory>
 
 #include "kernel/object.h"
+#include "memory/address_space.h"
 
 namespace nexus::kernel {
 
@@ -23,6 +24,16 @@ public:
     static constexpr ObjectType kType = ObjectType::WritableEvent;
     ObjectType type() const override { return kType; }
     std::shared_ptr<ReadableEvent> readable;
+};
+
+// Memory a host service shares with processes (svcMapSharedMemory). The service writes into
+// `block`; every process mapping it sees the same bytes.
+class SharedMemory final : public KObject {
+public:
+    static constexpr ObjectType kType = ObjectType::SharedMemory;
+    ObjectType type() const override { return kType; }
+    mem::BlockPtr block;
+    u8 user_perm = mem::PermR; // the most a process may map it with
 };
 
 } // namespace nexus::kernel

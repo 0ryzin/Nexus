@@ -185,6 +185,7 @@ static Handle start_worker(Work* w, int core) {
 }
 
 // ---------------- IPC (HIPC + CMIF, written by hand) ----------------
+static Handle g_copied; // the first copied handle of the last reply
 // Builds a CMIF request in TLS: [hdr0 hdr1 (handle desc + pid)] [B desc] raw{pad SFCI ver cmd token args}
 static Result ipc(Handle session, u32 type, u32 cmd, const void* args, u32 args_len, int send_pid,
                   void* bbuf, u32 bsize, void* out, u32 out_len, Handle* moved) {
@@ -215,6 +216,7 @@ static Result ipc(Handle session, u32 type, u32 cmd, const void* args, u32 args_
         u32 hd = m[rw++];
         u32 ncopy = (hd >> 1) & 15, nmove = (hd >> 5) & 15;
         if (hd & 1) rw += 2;
+        if (ncopy) g_copied = m[rw];
         rw += ncopy;
         if (nmove && moved) *moved = m[rw];
         rw += nmove;
@@ -403,6 +405,35 @@ int nx_main(Handle main_thread) {
     u32 nonzero = 0;
     for (int i = 0; i < 64; ++i) nonzero += buf[i] != 0;
     CHECK(r == 0 && nonzero > 32, "csrng GenerateRandomBytes fills a B buffer", r, nonzero);
+    // ---- shared memory: hid's, mapped with svcMapSharedMemory ----
+    memcpy(&name, "hid\0\0\0\0\0", 8);
+    Handle hid = 0, res = 0;
+    r = ipc(sm, 4, 1, &name, 8, 0, 0, 0, &dummy_out, 0, &hid);
+    u64 aruid = 0x100;
+    if (r == 0) r = ipc(hid, 4, 0, &aruid, 8, 1, 0, 0, &dummy_out, 0, &res); // CreateAppletResource
+    g_copied = 0;
+    if (r == 0) r = ipc(res, 4, 0, 0, 0, 0, 0, 0, &dummy_out, 0, 0);       // GetSharedMemoryHandle
+    const Handle shm = g_copied;
+    CHECK(r == 0 && shm, "hid shared memory handle (copied)", r, shm);
+    // a free spot outside heap and alias: just below the code region's end would be in use, so use
+    // the stack region's upper part
+    u64 sr_base = 0, sr_size = 0;
+    svcGetInfo(&sr_base, 14, CUR_PROCESS, 0);
+    svcGetInfo(&sr_size, 15, CUR_PROCESS, 0);
+    const uptr at = (uptr)(sr_base + sr_size - 0x100000);
+    CHECK(svcMapSharedMemory(shm, at, 0x1000, 1) == 0xCA01, "MapSharedMemory with the wrong size: InvalidSize", 0, 0);
+    CHECK(svcMapSharedMemory(shm, at, 0x40000, 3) == 0xD801, "MapSharedMemory read-write of read-only memory: InvalidNewMemoryPermission", 0, 0);
+    CHECK(svcMapSharedMemory(shm, (uptr)heap_region, 0x40000, 1) == 0xDC01, "MapSharedMemory into the heap region: InvalidMemoryRegion", 0, 0);
+    r = svcMapSharedMemory(shm, at, 0x40000, 1);
+    CHECK(r == 0, "MapSharedMemory read-only", r, 0);
+    MemoryInfo smi; u32 spi = 0;
+    svcQueryMemory(&smi, &spi, at);
+    CHECK(smi.type == 6 && smi.perm == 1 && smi.size == 0x40000, "shared memory is Shared, R--", smi.type, smi.perm);
+    const volatile u32* npad_style = (const volatile u32*)(at + 0x9A00);
+    CHECK(*npad_style == 0, "npad entry readable (no controller before activation)", *npad_style, 0);
+    CHECK(svcUnmapSharedMemory(shm, at, 0x40000) == 0, "UnmapSharedMemory", 0, 0);
+    CHECK(svcCloseHandle(shm) == 0 && svcCloseHandle(res) == 0 && svcCloseHandle(hid) == 0, "close hid handles", 0, 0);
+
     CHECK(svcCloseHandle(rng) == 0 && svcCloseHandle(sm) == 0, "close service sessions", 0, 0);
 
     const u64 t2 = svcGetSystemTick();

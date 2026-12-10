@@ -12,3 +12,6 @@ typedef u32 Handle;
 #define NX_INLINE __attribute__((always_inline)) static inline
 #define NX_CONSTEXPR static inline
 #define BIT(n) (1U << (n))
+#define BITL(n) (1ULL << (n))
+typedef struct { u8 uuid[0x10]; } Uuid;
+typedef struct { float value[3]; } UtilFloat3;

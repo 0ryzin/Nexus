@@ -42,6 +42,8 @@ SVC_PLAIN svcSetThreadPriority, 0x0D
 SVC_PLAIN svcGetCurrentProcessorNumber, 0x10
 SVC_PLAIN svcSignalEvent, 0x11
 SVC_PLAIN svcClearEvent, 0x12
+SVC_PLAIN svcMapSharedMemory, 0x13
+SVC_PLAIN svcUnmapSharedMemory, 0x14
 SVC_PLAIN svcCloseHandle, 0x16
 SVC_PLAIN svcResetSignal, 0x17
 SVC_OUT1  svcWaitSynchronization, 0x18, "str w1,"

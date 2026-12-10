@@ -211,7 +211,7 @@ void Kernel::Notify(SyncObject& o) {
     }
 }
 
-u64 Kernel::NextDeadline() const {
+u64 Kernel::NextThreadDeadline() const {
     u64 d = kNoDeadline;
     for (auto& p : processes_)
         for (auto& t : p->threads)
@@ -219,8 +219,38 @@ u64 Kernel::NextDeadline() const {
     return d;
 }
 
+u64 Kernel::NextDeadline() const {
+    u64 d = NextThreadDeadline();
+    for (const auto& tm : timers_) d = std::min(d, tm.next);
+    return d;
+}
+
+void Kernel::AddHostTimer(u64 period_ticks, std::function<void()> fn) {
+    timers_.push_back({Ticks() + std::max<u64>(period_ticks, 1), std::max<u64>(period_ticks, 1), std::move(fn)});
+}
+
+void Kernel::FireTimers(u64 now) {
+    for (size_t i = 0; i < timers_.size(); ++i) // (a callback may add timers)
+        while (timers_[i].next <= now) {
+            timers_[i].next += timers_[i].period;
+            auto fn = timers_[i].fn;
+            fn();
+        }
+}
+
+void Kernel::AdvanceTime(u64 ticks) {
+    cycles_ = TicksToCyclesCeil(Ticks() + ticks);
+    WakeExpired();
+}
+
+void Kernel::SignalEvent(ReadableEvent& e) {
+    e.signaled = true;
+    Notify(e);
+}
+
 void Kernel::WakeExpired() {
     const u64 now = Ticks();
+    FireTimers(now);
     for (auto& p : processes_)
         for (auto& t : p->threads) {
             if (t->state != ThreadState::Waiting || !t->wait.deadline || t->wait.deadline > now) continue;
@@ -400,6 +430,7 @@ RunResult Kernel::Run(u64 max_instructions) {
         }
         if (ran) {
             cycles_ += round_max;
+            idle_since_ = kNoDeadline;
             continue;
         }
         bool live = false;
@@ -408,8 +439,12 @@ RunResult Kernel::Run(u64 max_instructions) {
             res.kind = RunResult::AllExited;
             return res;
         }
+        const u64 td = NextThreadDeadline();
+        if (td == kNoDeadline && !timers_.empty() && idle_since_ == kNoDeadline) idle_since_ = Ticks();
+        if (td != kNoDeadline) idle_since_ = kNoDeadline;
+        const bool only_timers = td == kNoDeadline && (timers_.empty() || Ticks() - idle_since_ >= 10ull * 19'200'000ull);
         const u64 d = NextDeadline();
-        if (d == kNoDeadline) {
+        if (only_timers || d == kNoDeadline) {
             res.kind = RunResult::Deadlock;
             res.message = "every thread is waiting with no timeout:";
             for (auto& p : processes_)

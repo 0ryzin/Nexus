@@ -20,6 +20,7 @@ result.
 | `set` | 0-6 | same |
 | `lm` | 0; ILogger 0, 1 (log packets traced raw) | same |
 | `acc:u0` | 0-5, 50, 51, 100, 140; IProfile 0, 1, 10, 11 | same |
+| `hid` | see `hid.cpp`: applet resource and shared memory, npad setup and activation, style-set events, six-axis and vibration settings | `ipc_vs_libnx` (test_hid.c), guest suite (svcMapSharedMemory) |
 | `time:u` / `time:a` / `time:s` | 0-4, 100; ISystemClock 0, 2; ISteadyClock 0; ITimeZoneService 0, 2-4, 100, 101, 201, 202 | same |
 
 ## Start-up services (am, apm, set, lm, acc)
@@ -91,6 +92,35 @@ launched from an NCA/NSP/XCI. Without one it is a NEXUS gap.
 - Save size limits and journal sizes; free space reports the host disk.
 - Timestamps report the host's modification time for created, modified and accessed alike.
 
+## hid
+
+**Shared memory.** NEXUS writes the HID shared memory (0x40000 bytes, mapped read-only with
+`svcMapSharedMemory`, which is now implemented). `tests/test_hid.c` compares every offset and
+constant NEXUS uses with libnx's `hid.h` structures; the copy of `hid.h` is unmodified, in
+`tests/third_party/libnx`.
+
+**The connected controller.** It follows the console state and the application's choices:
+- handheld: the Handheld npad, with Joy-Con attached;
+- docked: a Pro Controller as player 1.
+
+Either is connected only if the application supports that style and id. Connecting or
+disconnecting signals the npad's style-set event.
+
+**Updates.** Every 5 ms of emulated time (a kernel host timer), the npad's lifos advance:
+- 17 entries, and consistent sampling numbers in the storage and the state;
+- the connected style's lifo carries the input;
+- the others report no input.
+
+**Input.** It comes from `HostConfig::input`, to be connected to the NEXUS front end's controller
+mapping (Steam Input, Xbox and Joy-Con support live there). Without it, the controller is
+connected and nothing is pressed. Touch, mouse, keyboard and debug pad stay empty.
+
+**Other commands.**
+- Six-axis and vibration commands store their settings.
+- Six-axis reports the sensor at rest; vibration is not yet played on the host.
+- GetVibrationDeviceInfo reports a linear resonant actuator on the handle's side, with the values
+  from libnx's enums.
+
 ## time
 
 - **Time zone.** The device is located in "UTC". The console's time zone database is firmware data
@@ -104,7 +134,13 @@ launched from an NCA/NSP/XCI. Without one it is a NEXUS gap.
 
 ## Verification
 
-- **`tests/test_boot.c`:** 50 checks, including time. It follows libnx's appletInitialize and accountInitialize
+- **`tests/test_boot.c`:** 50 checks, including time.
+- **`tests/test_hid.c`:** 45 checks: the layout against libnx, activation, the handheld and docked
+  controllers, the lifo over emulated time, host input and events.
+- **Guest suite** (now 51 checks per program): maps hid's shared memory with
+  `svcMapSharedMemory` and checks its result codes. These are InvalidSize, InvalidNewMemoryPermission
+  and InvalidMemoryRegion, plus the memory type and permission and unmapping, as 64-bit, ARM and
+  Thumb code, on the interpreter and the recompiler. It follows libnx's appletInitialize and accountInitialize
   sequences (proxy, sub-interfaces, events, focus, messages, the launch parameter through
   IStorage/IStorageAccessor with auto-select buffers), then acc, set, apm and lm. 6 of 6
   effective planted bugs were caught.

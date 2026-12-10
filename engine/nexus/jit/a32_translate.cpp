@@ -531,8 +531,11 @@ Block TranslateA32(GuestMemory& mem, u32 pc, bool thumb, const TranslateOptions&
             if (n == 0) {
                 interp(at, size, 0);
                 b.guest_insts = 1;
-                Inst p{Opc::Const, Ty::I64}; p.imm = at; const u32 v = b.Emit(p);
-                Inst s{Opc::SetPC}; s.a = v; b.Emit(s); // not reached when it faults; keeps the block well formed
+                // Reached only when the interpreter simply moved on (a T32 instruction straddling a
+                // page boundary executes normally): continue after it. A fault or a change of PC,
+                // state or IT block stops the block inside the helper.
+                Inst p{Opc::Const, Ty::I64}; p.imm = static_cast<u32>(at + size); const u32 v = b.Emit(p);
+                Inst s{Opc::SetPC}; s.a = v; b.Emit(s);
                 b.Emit(Inst{Opc::Exit});
                 return b;
             }

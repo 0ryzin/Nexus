@@ -209,8 +209,12 @@ workspace has none.
   client (docs/stage2/SERVICES.md). `nexus_run --sd DIR --saves DIR`.
 - [x] Start-up services: appletOE (am application side), apm, set, lm, acc:u0 (one configured user,
   preselected-user launch parameter, EnsureSaveData); 40 checks through libnx's client.
-- [ ] Next: time, hid (shared memory), pl (shared fonts need the user's firmware), then the GPU
-  path (nvdrv, vi, nvnflinger).
+- [x] time:u/a/s (UTC device, host clock, calendar conversion); hid (shared memory written by
+  NEXUS, layout checked against libnx's hid.h; connected controller per console state; 5 ms
+  updates via kernel host timers; input hook for the front end). Kernel: shared memory objects,
+  svcMapSharedMemory/svcUnmapSharedMemory, host timers, host-signalled events.
+- [ ] Next: the GPU path (nvdrv, vi, nvnflinger/IHOSBinderDriver), pl (shared fonts need the user's
+  firmware).
 
 ## Decisions taken (and why)
 

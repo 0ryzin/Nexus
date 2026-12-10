@@ -73,6 +73,8 @@ SVC_PLAIN svcSetThreadPriority, 0x0D
 SVC_PLAIN svcGetCurrentProcessorNumber, 0x10
 SVC_PLAIN svcSignalEvent, 0x11
 SVC_PLAIN svcClearEvent, 0x12
+SVC_PLAIN svcMapSharedMemory, 0x13       @ (handle, addr, size, perm): R0-R3 as in AArch64
+SVC_PLAIN svcUnmapSharedMemory, 0x14
 SVC_PLAIN svcCloseHandle, 0x16
 SVC_PLAIN svcResetSignal, 0x17
 FN svcWaitSynchronization           @ (s32* index, handles, count, s64 timeout: [sp]) -> R1, R2, R0+R3 timeout; out R1

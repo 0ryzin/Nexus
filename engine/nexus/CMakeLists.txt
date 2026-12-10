@@ -26,7 +26,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(nexus_memory PUBLIC Threads::Threads)
 
 add_library(nexus_kernel STATIC kernel/handle_table.cpp kernel/svc.cpp kernel/cpu_bridge.cpp kernel/hipc.cpp
-  kernel/kernel.cpp kernel/svc32.cpp kernel/svc_impl.cpp kernel/ipc.cpp horizon/sm.cpp horizon/csrng.cpp horizon/host_fs.cpp horizon/fsp_srv.cpp horizon/am.cpp horizon/system_services.cpp horizon/time_service.cpp)
+  kernel/kernel.cpp kernel/svc32.cpp kernel/svc_impl.cpp kernel/ipc.cpp horizon/sm.cpp horizon/csrng.cpp horizon/host_fs.cpp horizon/fsp_srv.cpp horizon/am.cpp horizon/system_services.cpp horizon/time_service.cpp horizon/hid.cpp)
 target_include_directories(nexus_kernel PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_kernel PRIVATE ${NEXUS_WARNINGS})
 target_link_libraries(nexus_kernel PUBLIC nexus_cpu nexus_memory nexus_jit nexus_fs)
@@ -91,8 +91,8 @@ add_test(NAME loader COMMAND test_loader)
 # the IPC code it checks is the same on every platform.
 if(NOT MSVC)
   enable_language(C)
-  add_executable(test_ipc tests/test_ipc.c tests/test_fsp.c tests/test_boot.c tests/test_ipc_harness.cpp)
-  set_source_files_properties(tests/test_ipc.c tests/test_fsp.c tests/test_boot.c PROPERTIES COMPILE_OPTIONS "-std=gnu2x")
+  add_executable(test_ipc tests/test_ipc.c tests/test_fsp.c tests/test_boot.c tests/test_hid.c tests/test_ipc_harness.cpp)
+  set_source_files_properties(tests/test_ipc.c tests/test_fsp.c tests/test_boot.c tests/test_hid.c PROPERTIES COMPILE_OPTIONS "-std=gnu2x")
   target_include_directories(test_ipc PRIVATE tests/third_party/libnx)
   target_link_libraries(test_ipc PRIVATE nexus_runtime)
   add_test(NAME ipc_vs_libnx COMMAND test_ipc)
@@ -229,7 +229,7 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
     add_test(NAME fs COMMAND test_fs ${CONTENT_OUT})
     foreach(c program.nca game.nsp)
       add_test(NAME guest_content_${c} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
-               $<TARGET_FILE:nexus_run> ${CONTENT_OUT}/${c} 42 --keys=${CONTENT_OUT}/test.keys SendSyncRequest CreateThread)
+               $<TARGET_FILE:nexus_run> ${CONTENT_OUT}/${c} 51 --keys=${CONTENT_OUT}/test.keys SendSyncRequest CreateThread)
     endforeach()
   else()
     message(STATUS "Python 'cryptography' missing: NCA/NSP content tests use AES vectors only (test_fs without fixtures)")
@@ -238,27 +238,27 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
   # ExeFS runs: same expectations as the NRO runs
   foreach(v 64 arm thumb)
     add_test(NAME guest_exefs_${v} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
-             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/exefs_${v} 42
+             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/exefs_${v} 51
              ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress
              CancelSynchronization CreateThread SendSyncRequest ConnectToNamedPort MapMemory SetHeapSize)
   endforeach()
   # the 64-bit guest program on the recompiler (same expectations as on the interpreter)
   add_test(NAME guest_kernel_jit COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
-           $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro 42 --jit
+           $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro 51 --jit
            ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress
            CancelSynchronization CreateThread SendSyncRequest ConnectToNamedPort MapMemory SetHeapSize)
   add_test(NAME guest_jit_same_as_interpreter COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/compare_runs.py
            $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro --jit)
   foreach(isa arm thumb)
     add_test(NAME guest_kernel_${isa} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
-             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test_${isa}.nro 42 --aarch32
+             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test_${isa}.nro 51 --aarch32
              ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress
              CancelSynchronization CreateThread SendSyncRequest ConnectToNamedPort MapMemory SetHeapSize
              WaitSynchronization GetInfo GetThreadId GetSystemTick)
     # the same 32-bit program on the recompiler's AArch32 front end: same results, and identical to
     # the interpreter run (guest output, kernel statistics, instruction count)
     add_test(NAME guest_kernel_${isa}_jit COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
-             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test_${isa}.nro 42 --aarch32 --jit
+             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test_${isa}.nro 51 --aarch32 --jit
              ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress
              CancelSynchronization CreateThread SendSyncRequest ConnectToNamedPort MapMemory SetHeapSize
              WaitSynchronization GetInfo GetThreadId GetSystemTick)
@@ -266,7 +266,7 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
              $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test_${isa}.nro --aarch32 --jit)
   endforeach()
   add_test(NAME guest_kernel COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
-           $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro 42
+           $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro 51
            ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress
            CancelSynchronization CreateThread SendSyncRequest ConnectToNamedPort MapMemory SetHeapSize)
 else()

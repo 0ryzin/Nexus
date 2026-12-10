@@ -46,6 +46,7 @@ std::shared_ptr<kernel::ServiceObject> MakeCsrng();                             
 std::shared_ptr<kernel::ServiceObject> MakeFspSrv(std::shared_ptr<HostConfig> cfg); // fsp_srv.cpp
 std::shared_ptr<kernel::ServiceObject> MakeAppletOE(std::shared_ptr<HostConfig> cfg); // am.cpp
 std::shared_ptr<kernel::ServiceObject> MakeTime(const std::string& name);               // time_service.cpp
+std::shared_ptr<kernel::ServiceObject> MakeHid(std::shared_ptr<HostConfig> cfg);      // hid.cpp
 std::shared_ptr<kernel::ServiceObject> MakeSystemService(const std::string& name, std::shared_ptr<HostConfig> cfg); // system_services.cpp
 
 void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg) {
@@ -56,6 +57,8 @@ void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg) {
     // am keeps one state per kernel (one application): every session to appletOE sees it
     auto am = MakeAppletOE(cfg);
     k.RegisterService("appletOE", [am] { return am; });
+    auto hid = MakeHid(cfg); // one controller state per kernel
+    k.RegisterService("hid", [hid] { return hid; });
     for (const char* name : {"time:u", "time:a", "time:s"})
         k.RegisterService(name, [n = std::string(name)] { return MakeTime(n); });
     for (const char* name : {"apm", "set", "lm", "acc:u0"})

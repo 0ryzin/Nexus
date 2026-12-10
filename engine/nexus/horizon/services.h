@@ -30,6 +30,9 @@ struct HostConfig {
     u64 user_id[2] = {0x4E4558555345ull, 0x5245525F4E58ull};
     std::string user_nickname = "NEXUS";
     bool preselect_user = true;     // offer the user as the launch's preselected account (as when the console picked it)
+    // Controller input for the connected npad (HID): buttons (HidNpadButton bits) and the two
+    // sticks (left x, y, right x, y; -32768..32767). Unset: connected, nothing pressed.
+    std::function<void(u64& buttons, i32 sticks[4])> input;
 };
 
 // Packs a language code ("en-US") into the u64 the settings services use (bytes in order, zero padded).

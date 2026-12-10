@@ -436,6 +436,43 @@ struct SvcImpl {
         return Done(c, result::Success);
     }
 
+    // svcMapSharedMemory(handle, addr, size, perm): maps a shared memory object (made by a host
+    // service) anywhere in the address space outside the heap and alias regions, with at most the
+    // permission the object allows (R or RW). switchbrew SVC page: InvalidHandle, InvalidAddress,
+    // InvalidSize (zero, unaligned, or not the object's size), InvalidNewMemoryPermission,
+    // InvalidMemoryRegion, InvalidCurrentMemory.
+    SvcStatus MapSharedMemory(SvcCall& c) {
+        const u64 addr = c.X(1), size = c.X(2);
+        const u32 perm = c.W(3);
+        Process& p = P(c);
+        auto shm = Get<SharedMemory>(c, c.W(0));
+        if (!shm) return Done(c, result::InvalidHandle);
+        if (addr & mem::kPageMask) return Done(c, result::InvalidAddress);
+        if (size == 0 || (size & mem::kPageMask) || size != shm->block->size()) return Done(c, result::InvalidSize);
+        if ((perm != mem::PermR && perm != mem::PermRW) || (perm & ~shm->user_perm)) return Done(c, result::InvalidNewMemoryPermission);
+        const u64 limit = u64{1} << p.layout.address_bits;
+        if (addr + size < addr || addr + size > limit || p.layout.heap.Contains(addr, 1) || p.layout.alias.Contains(addr, 1) ||
+            (addr < p.layout.heap.base && addr + size > p.layout.heap.base) || (addr < p.layout.alias.base && addr + size > p.layout.alias.base))
+            return Done(c, result::InvalidMemoryRegion);
+        mem::RegionInfo r;
+        if (!RangeState(p, addr, size, r) || r.mapped) return Done(c, result::InvalidCurrentMemory);
+        if (p.memory->Map(addr, size, shm->block, 0, static_cast<u8>(perm), memstate::TagOf(memstate::Shared, 0)) != mem::Result::Ok)
+            return Done(c, result::InvalidCurrentMemory);
+        return Done(c, result::Success);
+    }
+    SvcStatus UnmapSharedMemory(SvcCall& c) {
+        const u64 addr = c.X(1), size = c.X(2);
+        Process& p = P(c);
+        auto shm = Get<SharedMemory>(c, c.W(0));
+        if (!shm) return Done(c, result::InvalidHandle);
+        if (addr & mem::kPageMask) return Done(c, result::InvalidAddress);
+        if (size == 0 || (size & mem::kPageMask) || size != shm->block->size()) return Done(c, result::InvalidSize);
+        mem::RegionInfo r;
+        if (!RangeState(p, addr, size, r) || !r.mapped || memstate::StateOf(r.tag) != memstate::Shared) return Done(c, result::InvalidCurrentMemory);
+        p.memory->Unmap(addr, size);
+        return Done(c, result::Success);
+    }
+
     // ---------------- information, debug, process ----------------
     SvcStatus GetSystemTick(SvcCall& c) {
         c.OutX(0, k.Ticks());
@@ -566,6 +603,8 @@ void RegisterSvcs(Kernel& k, SvcTable& t) {
     reg(0x10, &SvcImpl::GetCurrentProcessorNumber);
     reg(0x11, &SvcImpl::SignalEvent);
     reg(0x12, &SvcImpl::ClearEvent);
+    reg(0x13, &SvcImpl::MapSharedMemory);
+    reg(0x14, &SvcImpl::UnmapSharedMemory);
     reg(0x16, &SvcImpl::CloseHandle);
     reg(0x17, &SvcImpl::ResetSignal);
     reg(0x18, &SvcImpl::WaitSynchronization);

@@ -248,6 +248,17 @@ void A32Tests() {
             }
         }
     }
+    { // a 32-bit T32 instruction straddling a page boundary executes and execution continues after
+      // it (regression: the block jumped back to the instruction, looping forever)
+        // at kBase+0xFFE: mov.w r0, #5 (f04f 0005); at kBase+0x1002: adds r0, #1; bkpt
+        const u16 t[] = {0xF04F, 0x0005, 0x3001, 0xBE00};
+        Pair32 p;
+        p.Load(t, sizeof t, kBase + 0xFFE);
+        State s; s.aarch32 = true; s.thumb = true; s.pc = kBase + 0xFFE;
+        p.Set(s);
+        const std::string d = p.Run(10);
+        CHECK(d.empty() && p.j.state().x[0] == 6, "T32 instruction across a page boundary: %s (r0 = %llu)", d.c_str(), (unsigned long long)p.j.state().x[0]);
+    }
     { // A32 self-modifying code: the block patches its own next instruction
         // str r1, [r2] ; add r0, r0, #1 (patched to add r0, r0, #10) ; bkpt
         const u32 code[] = {0xE5821000, 0xE2800001, 0xE1200070};

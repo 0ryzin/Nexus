@@ -28,6 +28,8 @@
 
 namespace nexus::kernel {
 
+class ReadableEvent;
+
 constexpr u32 kCoreCount = 4;
 constexpr u32 kMutexHasWaiters = 0x40000000; // waiter flag in a user-space mutex word
 
@@ -76,6 +78,15 @@ public:
 
     // ---- used by services (ipc.cpp) ----
     Handle AddSessionHandle(Process& p, std::shared_ptr<ServiceObject> s);
+    // Signals an event from the host side and wakes its waiters.
+    void SignalEvent(ReadableEvent& e);
+    // Calls fn every period_ticks of emulated time (19.2 MHz ticks), from the scheduler, between
+    // guest slices. Timers alone never count as progress: when every thread waits without a
+    // timeout for 10 emulated seconds while only timers run, Run reports a deadlock.
+    void AddHostTimer(u64 period_ticks, std::function<void()> fn);
+    // Advances emulated time by `ticks` with no guest code running and fires the host timers due
+    // (for hosts and tests that drive the kernel without Run).
+    void AdvanceTime(u64 ticks);
     void Trace(std::string_view s) { if (on_trace) on_trace(s); }
 
 private:
@@ -111,6 +122,11 @@ private:
     struct JitSlot; // a process's recompiler and its memory observer (kernel.cpp)
     std::map<const Process*, std::unique_ptr<JitSlot>> jits_;
     jit::Jit& JitFor(Process& p);
+    struct HostTimer { u64 next, period; std::function<void()> fn; };
+    std::vector<HostTimer> timers_;
+    void FireTimers(u64 now);
+    u64 NextThreadDeadline() const;
+    u64 idle_since_ = ~0ull; // when every thread started waiting without a timeout while timers ran
     u64 cycles_ = 0;          // virtual CPU cycles (1020 MHz)
     u64 slice_start_ = 0;     // interpreter instruction count at the start of the current slice
     std::function<u64()> running_; // instruction count of the interpreter running a slice

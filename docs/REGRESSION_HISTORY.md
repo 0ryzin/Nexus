@@ -5,6 +5,20 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+- **Recompiler: a 32-bit Thumb instruction across a page boundary looped forever** (found
+  10 Dec 2026). The guest test program grew, and a `bhi.w` landed at 0x...FFE: its two halfwords
+  were on two pages. The AArch32 front end runs such an instruction through the interpreter as a
+  one-instruction block. That block then set the PC back to the instruction instead of to the one
+  after it, so the thread re-executed it forever (`guest_kernel_thumb_jit` hit its time limit).
+  The AArch64 front end has no such case, because A64 instructions are aligned and cannot
+  straddle.
+  - **Fix:** the block continues at PC + size. A change of PC, state or IT block, or a fault,
+    still stops it inside the helper.
+  - **Regression test:** `test_jit` "T32 instruction across a page boundary". It fails without the
+    fix.
+  - **Recognise it:** a Thumb thread spinning at one PC whose address ends in ...FFE under
+    `--jit`, while the interpreter run is fine.
+
 - **Recompiler: an AArch64 PC with bit 62 set was taken for an AArch32 block** (found before
   commit by `jit_vs_interpreter`, which crashed). Adding AArch32 blocks made the cache key "PC |
   bit 62 (| bit 61 for Thumb)". A random 64-bit `RET` target with bit 62 set then looked up, and
