@@ -20,6 +20,7 @@ result.
 | `set` | 0-6 | same |
 | `lm` | 0; ILogger 0, 1 (log packets traced raw) | same |
 | `acc:u0` | 0-5, 50, 51, 100, 140; IProfile 0, 1, 10, 11 | same |
+| `time:u` / `time:a` / `time:s` | 0-4, 100; ISystemClock 0, 2; ISteadyClock 0; ITimeZoneService 0, 2-4, 100, 101, 201, 202 | same |
 
 ## Start-up services (am, apm, set, lm, acc)
 
@@ -90,9 +91,20 @@ launched from an NCA/NSP/XCI. Without one it is a NEXUS gap.
 - Save size limits and journal sizes; free space reports the host disk.
 - Timestamps report the host's modification time for created, modified and accessed alike.
 
+## time
+
+- **Time zone.** The device is located in "UTC". The console's time zone database is firmware data
+  that NEXUS does not ship; other zones are a reported gap.
+- **Clocks.** The system clocks follow the host's UTC clock. The steady clock counts emulated
+  system ticks (19.2 MHz) since boot, and the clock context is consistent with it.
+- **Calendar conversion.** Calendar times are computed with the standard era-based civil-date
+  algorithm. The checks include a leap day, weekday and day of the year, and dates before 1970.
+- **Not implemented.** `GetSharedMemoryNativeHandle` (20) is a reported gap: the layout of that
+  shared memory is not publicly documented, and NEXUS does not guess it.
+
 ## Verification
 
-- **`tests/test_boot.c`:** 40 checks. It follows libnx's appletInitialize and accountInitialize
+- **`tests/test_boot.c`:** 50 checks, including time. It follows libnx's appletInitialize and accountInitialize
   sequences (proxy, sub-interfaces, events, focus, messages, the launch parameter through
   IStorage/IStorageAccessor with auto-select buffers), then acc, set, apm and lm. 6 of 6
   effective planted bugs were caught.

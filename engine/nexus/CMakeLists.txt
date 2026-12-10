@@ -26,7 +26,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(nexus_memory PUBLIC Threads::Threads)
 
 add_library(nexus_kernel STATIC kernel/handle_table.cpp kernel/svc.cpp kernel/cpu_bridge.cpp kernel/hipc.cpp
-  kernel/kernel.cpp kernel/svc32.cpp kernel/svc_impl.cpp kernel/ipc.cpp horizon/sm.cpp horizon/csrng.cpp horizon/host_fs.cpp horizon/fsp_srv.cpp horizon/am.cpp horizon/system_services.cpp)
+  kernel/kernel.cpp kernel/svc32.cpp kernel/svc_impl.cpp kernel/ipc.cpp horizon/sm.cpp horizon/csrng.cpp horizon/host_fs.cpp horizon/fsp_srv.cpp horizon/am.cpp horizon/system_services.cpp horizon/time_service.cpp)
 target_include_directories(nexus_kernel PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_kernel PRIVATE ${NEXUS_WARNINGS})
 target_link_libraries(nexus_kernel PUBLIC nexus_cpu nexus_memory nexus_jit nexus_fs)

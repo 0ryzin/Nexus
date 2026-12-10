@@ -6,6 +6,7 @@
 // user "NEXUS").
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "switch/sf/service.h"
 #include "switch/sf/tipc.h"
@@ -141,6 +142,40 @@ int nx_boot_tests(void) {
     CHECK(serviceDispatchOut(&set, 4, region) == 0 && region == 1, "GetRegionCode");
     CHECK(get("lm", &lm) == 0 && serviceDispatchIn(&lm, 0, pid_placeholder, .in_send_pid = true, .out_num_objects = 1, .out_objects = &logger) == 0, "lm OpenLogger");
     CHECK(serviceDispatch(&logger, 0, .buffer_attrs = { SfBufferAttr_HipcAutoSelect | SfBufferAttr_In }, .buffers = { { gbuf(0), 32 } }) == 0, "ILogger::Log");
+
+    // ---- time:u (UTC device; clocks follow the host's UTC clock) ----
+    Service tm, uclock, steady, tz;
+    CHECK(get("time:u", &tm) == 0 && session(&tm, 0, &uclock) == 0 && session(&tm, 2, &steady) == 0 && session(&tm, 3, &tz) == 0, "time:u clocks and time zone service");
+    s64 now = 0;
+    const s64 host_now = (s64)time(NULL);
+    CHECK(serviceDispatchOut(&uclock, 0, now) == 0 && now >= host_now - 5 && now <= host_now + 5, "GetCurrentTime follows the host UTC clock");
+    struct { s64 offset; s64 tp; u8 src[16]; } ctx;
+    struct { s64 tp; u8 src[16]; } stp;
+    CHECK(serviceDispatchOut(&uclock, 2, ctx) == 0 && serviceDispatchOut(&steady, 0, stp) == 0 && !memcmp(ctx.src, stp.src, 16) &&
+          ctx.offset + stp.tp >= now - 5 && ctx.offset + stp.tp <= now + 5, "system clock context + steady time point = current time");
+    char loc[0x24] = {0};
+    CHECK(serviceDispatchOut(&tz, 0, loc) == 0 && !strcmp(loc, "UTC"), "GetDeviceLocationName UTC");
+    struct { u16 year; u8 month, day, hour, minute, second, pad; } cal;
+    struct { u32 wday, yday; char name[8]; u32 dst; s32 offset; } info;
+    struct { u8 cal[8]; u8 info[0x18]; } co;
+    s64 leap = 951782400 + 3723; // 2000-02-29 01:02:03 UTC
+    CHECK(serviceDispatchInOut(&tz, 101, leap, co) == 0, "ToCalendarTimeWithMyRule");
+    memcpy(&cal, co.cal, 8);
+    memcpy(&info, co.info, sizeof info);
+    CHECK(cal.year == 2000 && cal.month == 2 && cal.day == 29 && cal.hour == 1 && cal.minute == 2 && cal.second == 3 && info.wday == 2 && info.yday == 59 &&
+          !strcmp(info.name, "UTC") && info.offset == 0, "2000-02-29 01:02:03 Tuesday, day 59 of the year");
+    s64 epoch = -1;
+    CHECK(serviceDispatchInOut(&tz, 101, epoch, co) == 0 && !memcmp(co.cal, "\xb1\x07\x0c\x1f\x17\x3b\x3b", 7), "1969-12-31 23:59:59 for -1");
+    s32 cnt = 0;
+    rc = serviceDispatchInOut(&tz, 202, cal, cnt, .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_Out }, .buffers = { { gbuf(0x3000), 8 } });
+    s64 back = 0;
+    nx_read(nx_buffer() + 0x7000, &back, 8);
+    CHECK(rc == 0 && cnt == 1 && back == leap, "ToPosixTimeWithMyRule round trip (%lld)", (long long)back);
+    char utc[0x24] = "UTC";
+    rc = serviceDispatchIn(&tz, 4, utc, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out }, .buffers = { { gbuf(0x8000), 0x4000 } });
+    CHECK(rc == 0, "LoadTimeZoneRule(UTC)");
+    rc = serviceDispatchInOut(&tz, 100, leap, co, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In }, .buffers = { { gbuf(0x8000), 0x4000 } });
+    CHECK(rc == 0 && !memcmp(co.cal, "\xd0\x07\x02\x1d\x01\x02\x03", 7), "ToCalendarTime with the loaded rule");
 
     printf("start-up services vs libnx client: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
