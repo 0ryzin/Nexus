@@ -31,8 +31,9 @@ pushes and can be started by hand on `engine-dev`.
 
 | Branch | Tip | Finding | Action |
 |---|---|---|---|
-| `android-dev` | `997981b` | Every commit is in `engine-dev` (its tip is an ancestor of `engine-dev`; `engine-dev` CI passed). | Ready to retire. Not deleted yet: deleting remote branches needs the owner's explicit go-ahead. Android work will return on `mobile-dev`. |
-| `tmp-0911-linux` | `c0842f9` | Every commit is in `engine-dev` (it was the 0.9.11 Linux test branch). | Ready to retire, as `android-dev`. |
+| `android-dev` | `997981b` | Every commit is in `engine-dev` (its tip is an ancestor of `engine-dev`; `engine-dev` CI passed). | Deleted 15 Dec 2026 with the owner's approval. Android work will return on `mobile-dev`. |
+| `tmp-0911-linux` | `c0842f9` | Every commit is in `engine-dev` (it was the 0.9.11 Linux test branch). | Deleted 15 Dec 2026 with the owner's approval. |
+| `feature/qemu-mutation-check` | `c02866c` | Temporary: three deliberate AArch32 bugs on top of `engine-dev`, to prove `a32_vs_qemu` catches them. Its test code is identical to `engine-dev`'s; the bugs and the CI results are recorded in `docs/INDEPENDENT_ENGINE_PROGRESS.md`. | Deleted 15 Dec 2026 with the owner's approval. |
 | `crash-symbolize` | `49785ae` | One commit not in any other branch, labelled by its author "throwaway branch, not for merging": it replaces `nexus-linux.yml` with a crash-decoding job. | Kept (unmerged work is not deleted). |
 | `build/engine-integration` | `6809358` (0.0.0) | On the history before the repository was restarted on 11 Nov 2026 (no common ancestor with `main`). Its files are all in `engine-dev` in later versions, except the 0.0.0 release notes. | Notes copied to `docs/releases/archive/`. Branch kept (its commits are not in the current history). |
 | `build/0.1.0` | `80796ea` (0.1.0) | Same old history; superseded except the 0.1.0 release notes. | Same as above. |
@@ -40,6 +41,15 @@ pushes and can be started by hand on `engine-dev`.
 
 The archived notes are outside `docs/releases/v*.md` on purpose: `nexus-build` updates release
 pages from that pattern.
+
+## Cleanup of 15 Dec 2026
+
+Before deleting, each branch was checked: `android-dev` and `tmp-0911-linux` have tips that are
+ancestors of `engine-dev` (`git merge-base --is-ancestor`), so every commit is kept in
+`engine-dev`'s history. `feature/qemu-mutation-check` differed from `engine-dev` only by the three
+planted bugs, which are recorded with the CI runs that caught them. The tips are recorded above,
+so any of them can be restored with `git push origin <sha>:refs/heads/<name>` while GitHub keeps
+the objects.
 
 ## Notes
 
