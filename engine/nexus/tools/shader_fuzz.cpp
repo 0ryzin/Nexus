@@ -256,8 +256,8 @@ int main(int argc, char** argv) {
         std::fclose(g);
         ++written;
     }
-    std::printf("shader_fuzz: %d cases %s, %d not translated, %d skipped (control flow on undefined NaN bits), %lu registers/predicates"
-                " left undefined by NaN bits; optimiser: %lu reads forwarded, %lu writes and values removed, results unchanged\n",
+    std::printf("shader_fuzz: %d cases %s, %d not translated, %d skipped (control flow on undefined bits), %lu registers/predicates"
+                " left undefined (NaN bits, sign of min/max of +0 and -0); optimiser: %lu reads forwarded, %lu writes and values removed, results unchanged\n",
                 written, dir == "-" ? "checked" : "written", refused, undecidable, not_compared, forwarded, dead);
     return refused != 0;
 }

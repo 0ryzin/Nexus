@@ -30,7 +30,7 @@ enum SpvOp : u32 {
 };
 enum : u32 { CapShader = 1, CapDenormPreserve = 4464, CapDenormFlushToZero = 4465, CapSignedZeroInfNanPreserve = 4466,
              ModeDenormPreserve = 4459, ModeDenormFlushToZero = 4460, ModeSignedZeroInfNanPreserve = 4461, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScFunction = 7, ScStorageBuffer = 12,
-             DecBlock = 2, DecArrayStride = 6, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35 };
+             DecBlock = 2, DecArrayStride = 6, DecNoContraction = 42, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35 };
 enum : u32 { GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80 };
 constexpr u32 kExitPc = 0xFFFFFFFFu, kKillPc = 0xFFFFFFFEu;
 
@@ -279,6 +279,7 @@ private:
         b.insert(b.end(), args);
         return id;
     }
+    u32 Exact(u32 id) { m_.Put(m_.decorations, OpDecorate, {id, DecNoContraction}); return id; }
     u32 Ext(u32 fn, u32 type, std::initializer_list<u32> args) {
         const u32 id = m_.Id();
         std::vector<u32>& b = m_.body;
@@ -360,9 +361,11 @@ private:
                 v = Op(OpVectorExtractDynamic, ut, {Op(OpLoad, vec, {ptr}), comp});
                 break;
             }
-            case O::FAdd: v = Op(OpFAdd, ft, {A(0), A(1)}); break;
-            case O::FMul: v = Op(OpFMul, ft, {A(0), A(1)}); break;
-            case O::FFma: v = Ext(GlslFma, ft, {A(0), A(1), A(2)}); break;
+            // NoContraction: each Maxwell operation rounds once, exactly where the program says;
+            // without it drivers may fuse a multiply and an add or reassociate (Mesa's NIR does)
+            case O::FAdd: v = Exact(Op(OpFAdd, ft, {A(0), A(1)})); break;
+            case O::FMul: v = Exact(Op(OpFMul, ft, {A(0), A(1)})); break;
+            case O::FFma: v = Exact(Ext(GlslFma, ft, {A(0), A(1), A(2)})); break;
             case O::FMin: v = Ext(GlslNMin, ft, {A(0), A(1)}); break;
             case O::FMax: v = Ext(GlslNMax, ft, {A(0), A(1)}); break;
             case O::FNeg: v = SignBit(A(0), false); break;
@@ -372,7 +375,7 @@ private:
                 v = Op(OpSelect, ft, {pos, Ext(GlslNMin, ft, {A(0), m.ConstF(1.0f)}), m.ConstF(0.0f)});
                 break;
             }
-            case O::FRcp: v = Op(OpFDiv, ft, {m.ConstF(1.0f), A(0)}); break;
+            case O::FRcp: v = Exact(Op(OpFDiv, ft, {m.ConstF(1.0f), A(0)})); break;
             case O::FRsq: v = Ext(GlslInverseSqrt, ft, {A(0)}); break;
             case O::FLog2: v = Ext(GlslLog2, ft, {A(0)}); break;
             case O::FSqrt: v = Ext(GlslSqrt, ft, {A(0)}); break;

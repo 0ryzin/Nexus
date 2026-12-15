@@ -53,8 +53,12 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
             case Opcode::FAdd: setf(id, f(a0) + f(a1)); break;
             case Opcode::FMul: setf(id, f(a0) * f(a1)); break;
             case Opcode::FFma: setf(id, std::fma(f(a0), f(a1), f(a2))); break;
-            case Opcode::FMin: setf(id, std::fmin(f(a0), f(a1))); break;
-            case Opcode::FMax: setf(id, std::fmax(f(a0), f(a1))); break;
+            case Opcode::FMin: case Opcode::FMax: { // a NaN operand is ignored; written out, as C leaves the sign of zero open
+                const float x = f(a0), y = f(a1);
+                const bool mn = in.op == Opcode::FMin;
+                setf(id, std::isnan(x) ? y : std::isnan(y) ? x : (mn ? (y < x) : (x < y)) ? y : x);
+                break;
+            }
             case Opcode::FNeg: v[id] = v[a0] ^ 0x80000000u; break;
             case Opcode::FAbs: v[id] = v[a0] & 0x7FFFFFFFu; break;
             case Opcode::FSaturate: setf(id, EvalSaturate(f(a0))); break;
@@ -95,6 +99,10 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
             case Opcode::FSqrt: case Opcode::FMin: case Opcode::FMax:
                 // a NaN operand gives a NaN (min/max: the other operand); arbitrary bits stay arbitrary
                 t[id] = worst == Arbitrary ? Arbitrary : nan ? AnyNaN : Exact;
+                // min/max of +0 and -0: which zero is not specified (SPIR-V NMin/NMax)
+                if ((in.op == Opcode::FMin || in.op == Opcode::FMax) && f(a0) == 0.0f && f(a1) == 0.0f &&
+                    std::signbit(f(a0)) != std::signbit(f(a1)))
+                    t[id] = Arbitrary;
                 break;
             case Opcode::FSaturate: case Opcode::FCmp: t[id] = worst == Arbitrary ? Arbitrary : Exact; break; // NaN: 0 / unordered
             case Opcode::FNeg: case Opcode::FAbs: case Opcode::BitcastToF32: case Opcode::BitcastToU32: t[id] = worst; break;

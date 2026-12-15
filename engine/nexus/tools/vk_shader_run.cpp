@@ -4,8 +4,9 @@
 // NEXUS code; only the Vulkan API is used.
 //
 //   vk_shader_run <dir> <cases> [preserve|flush|device-flush]
-// device-flush: the modules request nothing; the device is expected to flush denormals (an
-// observed behaviour, not a guarantee, so the device's report is not checked).
+// device-flush: the modules request nothing, so denormal handling is the device's: lavapipe
+// flushes at run time but its compiler folds constants without flushing. Zero and denormal
+// values therefore all match each other in this mode (and only in it).
 // A NaN matches any NaN (payloads are not specified across implementations); everything else
 // must match bit for bit, except that in flush mode +0 and -0 match (the sign of a minimum or
 // maximum of two flushed zeros is not specified).
@@ -76,10 +77,12 @@ void FreeBuffer(Buffer& b) {
 }
 
 bool g_flush = false;
+bool g_unspecified_denormals = false; // device-flush mode: zero and denormal values all match
 
 bool Same(uint32_t a, uint32_t b) {
     if (a == b) return true;
     if (g_flush && (a & 0x7FFFFFFFu) == 0 && (b & 0x7FFFFFFFu) == 0) return true;
+    if (g_unspecified_denormals && (a & 0x7F800000u) == 0 && (b & 0x7F800000u) == 0) return true;
     float fa, fb;
     std::memcpy(&fa, &a, 4);
     std::memcpy(&fb, &b, 4);
@@ -94,6 +97,7 @@ int main(int argc, char** argv) {
     const int cases = std::atoi(argv[2]);
     const std::string mode = argc > 3 ? argv[3] : "preserve";
     g_flush = mode != "preserve";
+    g_unspecified_denormals = mode == "device-flush";
 
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "nexus-vk-shader-run";
@@ -282,7 +286,7 @@ int main(int argc, char** argv) {
     vkDestroyDescriptorSetLayout(g_dev, set_layout, nullptr);
     vkDestroyDevice(g_dev, nullptr);
     vkDestroyInstance(inst, nullptr);
-    std::printf("vk_shader_run: %d cases run, %d differ from the IR interpreter (%ld registers/predicates not compared: undefined NaN bits)\n",
+    std::printf("vk_shader_run: %d cases run, %d differ from the IR interpreter (%ld registers/predicates not compared: undefined bits)\n",
                 run, mismatched, not_compared);
     return (mismatched != 0 || run + absent != cases || run < cases * 9 / 10) ? 1 : 0;
 }
