@@ -29,6 +29,8 @@ namespace nexus::gpu {
 
 constexpr u32 kSyncpointCount = 192;
 
+struct Fence { u32 id = 0, value = 0; };
+
 class Syncpoints {
 public:
     // A free syncpoint id (never 0: NEXUS keeps id 0 unused so 0 can mean "none"), or 0 if all are taken.
@@ -42,6 +44,8 @@ public:
     void Increment(u32 id);
     static bool ValueReached(u32 value, u32 threshold) { return static_cast<i32>(value - threshold) >= 0; }
     bool Reached(u32 id, u32 threshold) const { return ValueReached(Value(id), threshold); }
+    // A fence of a syncpoint NEXUS never handed out (for example id 0 or -1, "no fence") counts as reached.
+    bool FenceReached(const Fence& f) const { return !Valid(f.id) || Reached(f.id, f.value); }
     // Called after every increment (nvhost-ctrl's asynchronous waits signal their events from it).
     std::function<void(u32 id, u32 value)> on_increment;
 
@@ -111,9 +115,27 @@ struct Channel {
     u32 zcull_mode = 0;
 };
 
+// /dev/nvmap's objects: buffers of process memory, named by handle (and by id, which NEXUS makes
+// the same number). The display service reads presented buffers through them.
+struct NvMapObject {
+    u32 size = 0;
+    u32 align = 0, heap = 0, flags = 0;
+    u8 kind = 0;
+    u64 addr = 0;
+    bool allocated = false;
+    u32 refs = 1;
+    std::shared_ptr<GuestMemory> memory;
+};
+struct NvMap {
+    std::map<u32, NvMapObject> objects;
+    u32 next_handle = 1;
+    const NvMapObject* Find(u32 id) const { auto it = objects.find(id); return it == objects.end() ? nullptr : &it->second; }
+};
+
 class Gpu {
 public:
     Syncpoints syncpoints;
+    NvMap nvmap;
     // Runs the entries on the channel. Returns false with `gap` set when it meets something NEXUS
     // does not implement; the caller stops the guest and reports it.
     bool Submit(Channel& ch, const std::vector<GpfifoEntry>& entries, std::string& gap);

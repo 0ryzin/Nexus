@@ -11,6 +11,10 @@ Nothing here is linked into the NEXUS Engine or runs a game.
 - **NEXUS's engine has started on the GPU.** Games can now open the graphics driver and set it up:
   graphics memory, GPU address spaces, synchronisation and command channels. Drawing is not done
   yet: when a game sends its first drawing commands, the engine stops and says so.
+- **NEXUS's engine now has a display.** Games can open the screen, create their window and hand
+  finished frames to it; the screen refreshes 60 times a second and shows each frame in turn.
+  Frames drawn by the CPU can already be passed on; frames drawn by the GPU wait for the drawing
+  work above.
 - **NEXUS's engine loads programs the way games are packaged.** It reads the compressed NSO
   executables and the NPDM metadata (permissions, priorities, memory layout) from a game's ExeFS
   and starts the program from them. NEXUS's test program runs this way as 64-bit, ARM and Thumb

@@ -8,11 +8,26 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "fs/storage.h"
 #include "kernel/kernel.h"
 
 namespace nexus::horizon {
+
+// A buffer the display showed (vi), for the front end. The pixels are plane 0 as they are in guest
+// memory: `layout` 1 is pitch-linear (pitch bytes per row), 3 is the GPU's block-linear layout
+// (block height 8 << block_height_log2 rows); `color_format` is the NvColorFormat.
+struct PresentedFrame {
+    u64 frame = 0;   // display refresh number
+    u64 layer = 0;
+    u32 width = 0, height = 0, stride = 0, pitch = 0, format = 0;
+    u64 color_format = 0;
+    u32 layout = 0, block_height_log2 = 0;
+    i32 crop[4] = {}; // left, top, right, bottom (0s: whole buffer)
+    u32 transform = 0, swap_interval = 0;
+    std::vector<u8> data;
+};
 
 // Host-side settings the services need.
 struct HostConfig {
@@ -33,6 +48,8 @@ struct HostConfig {
     // Controller input for the connected npad (HID): buttons (HidNpadButton bits) and the two
     // sticks (left x, y, right x, y; -32768..32767). Unset: connected, nothing pressed.
     std::function<void(u64& buttons, i32 sticks[4])> input;
+    // Called at each display refresh that shows a new buffer (vi).
+    std::function<void(const PresentedFrame&)> present;
 };
 
 // Packs a language code ("en-US") into the u64 the settings services use (bytes in order, zero padded).

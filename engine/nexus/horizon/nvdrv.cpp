@@ -45,15 +45,7 @@ enum NvError : u32 {
     NvAlreadyAllocated = 13, NvBusy = 14, NvSharedMemoryTooSmall = 0x1000,
 };
 
-struct NvMapObject {
-    u32 size = 0;
-    u32 align = 0, heap = 0, flags = 0;
-    u8 kind = 0;
-    u64 addr = 0;
-    bool allocated = false;
-    u32 refs = 1;
-    std::shared_ptr<GuestMemory> memory;
-};
+using gpu::NvMapObject;
 
 constexpr u32 kEventSlots = 64; // nvhost-ctrl event slots 0x00-0x3F (switchbrew)
 
@@ -68,8 +60,6 @@ struct CtrlEvent {
 struct NvState {
     std::shared_ptr<gpu::Gpu> gpu;
     kernel::Kernel* kernel = nullptr;
-    std::map<u32, NvMapObject> nvmap;
-    u32 next_handle = 1;
     CtrlEvent events[kEventSlots];
     std::shared_ptr<kernel::TransferMemory> transfer_memory;
     u32 transfer_memory_size = 0;
@@ -127,23 +117,23 @@ public:
             if (!io.Need(8)) return NvInvalidSize;
             const u32 size = io.Get<u32>(0);
             if (size == 0) return NvBadValue;
-            const u32 h = s_->next_handle++;
-            s_->nvmap[h].size = size;
+            const u32 h = s_->gpu->nvmap.next_handle++;
+            s_->gpu->nvmap.objects[h].size = size;
             io.Put<u32>(4, h);
             return NvSuccess;
         }
         case 0x03: { // FROM_ID {in id, out handle}
             if (!io.Need(8)) return NvInvalidSize;
-            auto it = s_->nvmap.find(io.Get<u32>(0));
-            if (it == s_->nvmap.end()) return NvBadValue;
+            auto it = s_->gpu->nvmap.objects.find(io.Get<u32>(0));
+            if (it == s_->gpu->nvmap.objects.end()) return NvBadValue;
             ++it->second.refs;
             io.Put<u32>(4, it->first);
             return NvSuccess;
         }
         case 0x04: { // ALLOC {handle, heapmask, flags, align (inout), kind u8, pad[7], addr u64}
             if (!io.Need(0x20)) return NvInvalidSize;
-            auto it = s_->nvmap.find(io.Get<u32>(0));
-            if (it == s_->nvmap.end()) return NvBadValue;
+            auto it = s_->gpu->nvmap.objects.find(io.Get<u32>(0));
+            if (it == s_->gpu->nvmap.objects.end()) return NvBadValue;
             NvMapObject& o = it->second;
             if (o.allocated) return NvAlreadyAllocated;
             u32 align = io.Get<u32>(0xC);
@@ -164,14 +154,14 @@ public:
         }
         case 0x05: { // FREE {in handle, pad; out address u64 (0 if not freed yet), size, flags}
             if (!io.Need(0x18)) return NvInvalidSize;
-            auto it = s_->nvmap.find(io.Get<u32>(0));
-            if (it == s_->nvmap.end()) return NvBadValue;
+            auto it = s_->gpu->nvmap.objects.find(io.Get<u32>(0));
+            if (it == s_->gpu->nvmap.objects.end()) return NvBadValue;
             NvMapObject& o = it->second;
             io.Put<u32>(0x10, o.size);
             io.Put<u32>(0x14, 0); // flags: WAS_UNCACHED is not tracked separately; NEXUS has no CPU cache model
             if (--o.refs == 0) {
                 io.Put<u64>(8, o.addr);
-                s_->nvmap.erase(it);
+                s_->gpu->nvmap.objects.erase(it);
             } else {
                 io.Put<u64>(8, 0);
             }
@@ -179,8 +169,8 @@ public:
         }
         case 0x09: { // PARAM {handle, param, out result}
             if (!io.Need(12)) return NvInvalidSize;
-            auto it = s_->nvmap.find(io.Get<u32>(0));
-            if (it == s_->nvmap.end()) return NvBadValue;
+            auto it = s_->gpu->nvmap.objects.find(io.Get<u32>(0));
+            if (it == s_->gpu->nvmap.objects.end()) return NvBadValue;
             const u32 param = io.Get<u32>(4);
             u32 r = 0;
             switch (param) {
@@ -196,7 +186,7 @@ public:
         case 0x0E: { // GET_ID {out id, in handle}
             if (!io.Need(8)) return NvInvalidSize;
             const u32 h = io.Get<u32>(4);
-            if (!s_->nvmap.count(h)) return NvBadValue;
+            if (!s_->gpu->nvmap.objects.count(h)) return NvBadValue;
             io.Put<u32>(0, h);
             return NvSuccess;
         }
@@ -419,8 +409,8 @@ private:
         u64 size = io.Get<u64>(0x18);
         if (flags & 0x100) return Gap(io, "MAP_BUFFER_EX with the modify flag (remapping an existing mapping)");
         if (flags & ~0x105u) return Gap(io, "MAP_BUFFER_EX flags " + std::to_string(flags));
-        auto it = s_->nvmap.find(handle);
-        if (it == s_->nvmap.end() || !it->second.allocated) return NvBadValue;
+        auto it = s_->gpu->nvmap.objects.find(handle);
+        if (it == s_->gpu->nvmap.objects.end() || !it->second.allocated) return NvBadValue;
         const NvMapObject& o = it->second;
         if (size == 0) size = o.size > buffer_offset ? o.size - buffer_offset : 0;
         if (size == 0 || buffer_offset + size > o.size || buffer_offset + size < buffer_offset) return NvBadValue;

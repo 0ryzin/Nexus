@@ -1,7 +1,7 @@
 # NEXUS GPU (step 5)
 
-Status: the driver interface (nvdrv) is implemented and tested through libnx's client code. The
-command processor, shader compiler and Vulkan renderer are not written yet: submitted GPU work
+Status: the driver interface (nvdrv) and the display (vi, buffer queue, 60 Hz refresh) are
+implemented and tested through libnx's client code. The command processor, shader compiler and Vulkan renderer are not written yet: submitted GPU work
 stops the program with a NEXUS gap, it is never dropped.
 
 ## Layers
@@ -10,7 +10,7 @@ stops the program with a NEXUS gap, it is never dropped.
 |---|---|---|
 | nvdrv service and devices | `horizon/nvdrv.cpp` | implemented, 76 checks |
 | GPU state: syncpoints, GPU address spaces, channels | `gpu/gpu.{h,cpp}` | implemented, 23 checks |
-| vi, IHOSBinderDriver buffer queue, vsync | | next (5b) |
+| vi, IHOSBinderDriver buffer queue, vsync | `horizon/vi.cpp` | implemented, 51 checks (GCC; 17 with Clang) |
 | Command processor: GPFIFO, pushbuffer methods, Maxwell 3D/2D/DMA/inline-to-memory, semaphores | | 5c |
 | Maxwell shader decoder, IR, SPIR-V | | 5d |
 | Vulkan renderer and presentation | | 5e |
@@ -63,11 +63,50 @@ documented values) and libnx's client (`nv.c`, `nvidia/ioctl/*.c`, ISC).
 - ZCULL_GET_CTX_SIZE, ZBC_GET_ACTIVE_SLOT_MASK, ZBC_QUERY_TABLE, GET_CONFIG: values not documented.
 - Any GPFIFO entry (until the command processor exists).
 
+## vi and the buffer queue
+
+Sources: switchbrew's "VI services" and "Nvnflinger services" pages, and libnx's client
+(`services/vi.c`, `display/binder.c`, `parcel.c`, `buffer_producer.c`, `native_window.c`).
+
+- `vi:u` GetDisplayService(0) -> IApplicationDisplayService; privilege 1 on vi:u, and
+  GetSystemDisplayService / GetManagerDisplayService from it, return 0xA72 (switchbrew). `vi:s`
+  and `vi:m` are not offered yet (asking sm: for them is a gap; libnx's default vi start-up asks
+  for vi:m first, commercial titles use vi:u).
+- IApplicationDisplayService: GetRelayService, OpenDisplay("Default") / OpenDefaultDisplay,
+  CloseDisplay, GetDisplayResolution (1920x1080: switchbrew says "Default" reports 1080p even in
+  handheld mode), OpenLayer (a layer am's CreateManagedDisplayLayer made) and CloseLayer,
+  CreateStrayLayer / DestroyStrayLayer, SetLayerScalingMode, GetDisplayVsyncEvent. The native
+  window parcel is switchbrew's: data {2, PID, binder id, zeros, "dispdrv", zeros}, objects {0}.
+- IHOSBinderDriver: TransactParcel and TransactParcelAuto, AdjustRefcount, GetNativeHandle(0x0F)
+  (the buffer-release event libnx waits on).
+- IGraphicBufferProducer: REQUEST_BUFFER, SET_BUFFER_COUNT, DEQUEUE_BUFFER (least recently released
+  free slot; asynchronous with none free: WOULD_BLOCK), QUEUE_BUFFER (crop, transform, swap interval
+  0 or 1, up to four fences), CANCEL_BUFFER, QUERY (width, height, format), CONNECT, DISCONNECT,
+  SET_PREALLOCATED_BUFFER (GBFR GraphicBuffer holding an NvGraphicBuffer; the field offsets are
+  checked against libnx's structure by the test).
+- Refresh (NEXUS model): a 60 Hz kernel host timer starts when a display is opened. Each refresh
+  shows the oldest queued buffer of each layer, releases the one shown before (signalling the
+  release event) and signals vsync. The shown buffer goes to `HostConfig::present` with plane 0's
+  bytes as they are in guest memory (pitch-linear or block-linear; turning block-linear into
+  pixels is the renderer's job).
+
+### vi: reported as gaps
+
+- Displays other than "Default"; vi:s / vi:m and their sub-services; ListDisplays; indirect layers.
+- A synchronous DEQUEUE_BUFFER that would block; a DEQUEUE_BUFFER of a different size than the
+  preallocated buffer (reallocation); CONNECT with a producer listener; QUERY of anything but
+  width, height and format; swap intervals above 1; DETACH/ATTACH and the other Android calls.
+- A queued buffer whose fence nothing will reach (reported at the refresh, before it is shown).
+
 ## Verification
 
 - `tests/test_nv.c` runs libnx's unmodified `nvidia/ioctl/*.c` against NEXUS through the kernel's
   IPC path (`ipc_vs_libnx`); GCC builds also run libnx's `nvchannel.c` (Clang cannot compile its
   variable-length arrays in structures, so Clang builds use the same layouts in the test).
+- `tests/test_vi.c` runs the vi session as libnx's vi.c does and the buffer queue with libnx's
+  binder.c, parcel.c and (GCC) buffer_producer.c: two pitch-linear buffers are queued, shown at
+  successive refreshes with their pixels, released in order; mutation-checked (release of the
+  previous buffer, queue order, the native window's binder id, the blocking-dequeue gap).
 - `tests/test_gpu.cpp`: syncpoint fences across the 32-bit wrap, reservations, mappings, copies
   spanning mappings.
 - Mutations caught: the transfer-memory permission restore (guest test), the overlap check of fixed

@@ -49,6 +49,7 @@ constexpr u64 kAppletResourceUserId = 0x100; // NEXUS's id for the application a
 
 struct AmState {
     std::shared_ptr<HostConfig> cfg;
+    std::function<u64()> create_layer; // vi's managed layers
     std::deque<u32> messages;
     std::shared_ptr<kernel::ReadableEvent> message_event = std::make_shared<kernel::ReadableEvent>();
     std::shared_ptr<kernel::ReadableEvent> never = std::make_shared<kernel::ReadableEvent>(); // events nothing in NEXUS signals yet
@@ -115,7 +116,7 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
         s->On(0, [](CmifContext& c) { return c.Gap("ISelfController::Exit (application exit is not wired to the front end yet)"); });
         for (u32 cmd : {1u, 2u, 10u, 11u, 12u, 13u, 14u, 16u, 19u, 50u, 62u, 65u, 68u}) s->On(cmd, Ack());
         s->On(9, GivesEvent(st->never));
-        s->On(40, Returns<u64>(1)); // CreateManagedDisplayLayer: NEXUS's layer id
+        s->On(40, [st](CmifContext& c) { c.Out<u64>(st->create_layer()); return kReplied; }); // CreateManagedDisplayLayer -> layer id (vi)
         s->On(63, Returns<u32>(0));
         s->On(69, Returns<u8>(0));
         s->On(90, Returns<u64>(0)); // no suspension so far
@@ -186,9 +187,10 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
 }
 } // namespace
 
-std::shared_ptr<kernel::ServiceObject> MakeAppletOE(std::shared_ptr<HostConfig> cfg) {
+std::shared_ptr<kernel::ServiceObject> MakeAppletOE(std::shared_ptr<HostConfig> cfg, std::function<u64()> create_layer) {
     auto st = std::make_shared<AmState>();
     st->cfg = std::move(cfg);
+    st->create_layer = std::move(create_layer);
     st->messages.push_back(kMsgFocusStateChanged);
     st->Update();
     auto s = std::make_shared<TableService>("appletOE");

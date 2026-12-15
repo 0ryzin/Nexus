@@ -91,6 +91,7 @@ struct World {
     u64 buffer = 0;
     std::filesystem::path dir;
     std::shared_ptr<horizon::HostConfig> cfg;
+    std::vector<horizon::PresentedFrame> frames; // what vi showed
     World() {
         // a private scratch folder for the SD card and save data
         dir = std::filesystem::temp_directory_path() / ("nexus-ipc-test-" + std::to_string(reinterpret_cast<uintptr_t>(this)));
@@ -104,6 +105,7 @@ struct World {
         for (size_t i = 0; i < rom.size(); ++i) rom[i] = static_cast<u8>(i * 13 + 5);
         auto rom_storage = std::make_shared<fs::MemoryStorage>(std::move(rom));
         cfg->romfs = [rom_storage](u64 program_id) -> fs::StoragePtr { return program_id == 0x0100000000001234ull ? rom_storage : nullptr; };
+        cfg->present = [this](const horizon::PresentedFrame& f) { frames.push_back(f); };
         horizon::RegisterServices(k, cfg);
         k.RegisterService("nxtest", [] { return std::make_shared<Test>(); });
         const Layout l = runtime::Runtime::DefaultLayout39();
@@ -170,6 +172,19 @@ int nx_event_signaled(u32 handle) {
     auto e = g->p->handles.GetAs<kernel::ReadableEvent>(handle);
     return e && e->signaled ? 1 : 0;
 }
+void nx_event_clear(u32 handle) {
+    if (auto e = g->p->handles.GetAs<kernel::ReadableEvent>(handle)) e->signaled = false;
+}
+// The display's shown frames: count, and the n-th one's description and first bytes.
+u64 nx_frame_count(void) { return g->frames.size(); }
+int nx_frame(u64 i, u64* layer, u32* w, u32* h, u32* layout, u32* pitch, u8* first, size_t n) {
+    if (i >= g->frames.size()) return 0;
+    const auto& f = g->frames[i];
+    *layer = f.layer; *w = f.width; *h = f.height; *layout = f.layout; *pitch = f.pitch;
+    if (f.data.size() < n) return 0;
+    std::memcpy(first, f.data.data(), n);
+    return 1;
+}
 void nx_advance_ms(u64 ms) { g->k.AdvanceTime(ms * 19200); }
 void nx_set_docked(int docked) { g->cfg->docked = docked != 0; }
 void nx_set_input(u64 buttons, i32 lx, i32 ly) {
@@ -194,13 +209,14 @@ int nx_fsp_tests(void); // test_fsp.c
 int nx_boot_tests(void); // test_boot.c
 int nx_hid_tests(void);  // test_hid.c
 int nx_nv_tests(void);   // test_nv.c
+int nx_vi_tests(void);   // test_vi.c
 }
 
 int main() {
     World w;
     g = &w;
     const int a = nx_ipc_tests();
-    const int b = nx_fsp_tests() | nx_boot_tests() | nx_hid_tests() | nx_nv_tests();
+    const int b = nx_fsp_tests() | nx_boot_tests() | nx_hid_tests() | nx_nv_tests() | nx_vi_tests();
     std::error_code ec;
     std::filesystem::remove_all(w.dir, ec);
     return a | b;

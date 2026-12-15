@@ -12,7 +12,7 @@ that runs games. It is not modified by this programme until a replacement assess
 ## Current position
 
 - **Branch** `android-dev`. Programme started at `672787f` (2026-12-09).
-- **Current step:** 5, GPU. Step 3 (recompiler) is at its first stopping point (native FP/SIMD, block linking and the persistent cache deferred, see Decisions); step 4 (services, filesystem, loaders) has its first commercial-start-up set. Now: step 5a done (nvdrv), 5b next (vi and the buffer queue).
+- **Current step:** 5, GPU. Step 3 (recompiler) is at its first stopping point (native FP/SIMD, block linking and the persistent cache deferred, see Decisions); step 4 (services, filesystem, loaders) has its first commercial-start-up set. Now: steps 5a (nvdrv) and 5b (vi, buffer queue) done, 5c next (command processor).
 - **Next files and tasks:** see "Step 2".
 
 ## Order of work
@@ -232,7 +232,12 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
   (channel set-up, GPFIFO submission with fences). 76 checks through libnx's own ioctl code
   (`tests/test_nv.c`), 23 in `test_gpu`; mutation-checked. GPFIFO entries are reported as a gap
   until step c. docs/stage2/GPU.md.
-- [ ] b. vi / IHOSBinderDriver / buffer queue, vsync.
+- [x] b. vi:u (displays, managed and stray layers, vsync event), IHOSBinderDriver and the
+  IGraphicBufferProducer buffer queue, 60 Hz refresh showing queued buffers in order and handing
+  them to the front end (`HostConfig::present`); am CreateManagedDisplayLayer now makes vi layers.
+  51 checks through libnx's vi/binder/parcel/buffer_producer code (GCC; 17 with Clang, which
+  cannot compile buffer_producer.c), mutation-checked. Shared nvmap registry moved into
+  `gpu::Gpu`. docs/stage2/GPU.md.
 - [ ] c. command processor.
 
 ## Decisions taken (and why)
@@ -258,6 +263,8 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
 
 ## Tests run (latest)
 
+- Step 5b (local): 38/38 ctest Release (clang), 37/37 ASan+UBSan (GCC); `ipc_vs_libnx` 298 checks
+  with GCC. CI for `8e24168` (5a): Linux, Windows, arm64 passed.
 - Step 5a (local): 38/38 ctest Release (clang), 37/37 ASan+UBSan (GCC, which also builds libnx's
   nvchannel.c); `ipc_vs_libnx` 247 checks; guest_kernel 55/55 in every mode.
 

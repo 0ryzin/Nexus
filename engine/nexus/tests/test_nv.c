@@ -97,7 +97,7 @@ static Result QueryEvent(u32 fd, u32 id, Handle* h) {
     return rc ? rc : nvConvertError((int)error);
 }
 
-#ifndef NX_HAVE_LIBNX_NVCHANNEL
+#ifndef NX_GNU_C
 // Clang builds: libnx's nvchannel.c declares variable-length arrays inside structures, which only
 // GCC accepts, so these few channel calls follow the same layouts with fixed-size structures.
 Result nvioctlChannel_SetNvmapFd(u32 fd, u32 nvmap_fd) { struct { u32 fd; } d = {nvmap_fd}; return nvIoctl(fd, _NV_IOW(0x48, 0x01, d), &d); }
@@ -274,7 +274,8 @@ static void Channel(u32 map_fd, u32 as_fd) {
     Handle ev = 0;
     CHECK(QueryEvent(fd, NvEventId_Gpu_ErrorNotifier, &ev) == 0 && ev && !nx_event_signaled(ev), "QueryEvent ErrorNotifier: clear");
     nvioctl_fence g = {0, 0};
-    CHECK(nvioctlChannel_SubmitGpfifo(fd, NULL, 0, 2 /* fence_get */, &g) == 0 && g.id == f.id && g.value == f.value + 1,
+    nvioctl_gpfifo_entry none[1] = {{0}};
+    CHECK(nvioctlChannel_SubmitGpfifo(fd, none, 0, 2 /* fence_get */, &g) == 0 && g.id == f.id && g.value == f.value + 1,
           "SUBMIT_GPFIFO with no entries and fence_get: the syncpoint's next value (%u -> %u)", f.value, g.value);
     u32 ctrl = 0, v = 0;
     nvOpen(&ctrl, "/dev/nvhost-ctrl");
@@ -283,6 +284,15 @@ static void Channel(u32 map_fd, u32 as_fd) {
     e.desc = 0x1000 | ((u64)16 << 42);
     nvioctl_fence h = {0, 0};
     CHECK(nvioctlChannel_SubmitGpfifo(fd, &e, 1, 2, &h) == NV_GAP, "a GPFIFO entry is a gap until the command processor lands (not dropped)");
+}
+
+// For the display test: an nvmap buffer over guest memory at `addr`; returns its id (0 on failure).
+u32 nx_nv_buffer(u32 size, u64 addr) {
+    static u32 fd;
+    if (!fd && nvOpen(&fd, "/dev/nvmap") != 0) return 0;
+    u32 h = 0, id = 0;
+    if (nvioctlNvmap_Create(fd, size, &h) || nvioctlNvmap_Alloc(fd, h, 0, 1, 0x1000, 0, GPTR(addr)) || nvioctlNvmap_GetId(fd, h, &id)) return 0;
+    return id;
 }
 
 int nx_nv_tests(void) {

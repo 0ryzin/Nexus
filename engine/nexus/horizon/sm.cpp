@@ -45,11 +45,14 @@ private:
 
 std::shared_ptr<kernel::ServiceObject> MakeCsrng();                                // csrng.cpp
 std::shared_ptr<kernel::ServiceObject> MakeFspSrv(std::shared_ptr<HostConfig> cfg); // fsp_srv.cpp
-std::shared_ptr<kernel::ServiceObject> MakeAppletOE(std::shared_ptr<HostConfig> cfg); // am.cpp
+std::shared_ptr<kernel::ServiceObject> MakeAppletOE(std::shared_ptr<HostConfig> cfg, std::function<u64()> create_layer); // am.cpp
 std::shared_ptr<kernel::ServiceObject> MakeTime(const std::string& name);               // time_service.cpp
 std::shared_ptr<kernel::ServiceObject> MakeHid(std::shared_ptr<HostConfig> cfg);      // hid.cpp
 std::shared_ptr<void> MakeNvState(std::shared_ptr<gpu::Gpu> gpu);                        // nvdrv.cpp
 std::shared_ptr<kernel::ServiceObject> MakeNvdrv(const std::string& name, std::shared_ptr<void> state);
+std::shared_ptr<void> MakeViState(std::shared_ptr<HostConfig> cfg, std::shared_ptr<gpu::Gpu> gpu); // vi.cpp
+u64 ViCreateManagedLayer(const std::shared_ptr<void>& state);
+std::shared_ptr<kernel::ServiceObject> MakeVi(const std::string& name, std::shared_ptr<void> state);
 std::shared_ptr<kernel::ServiceObject> MakeSystemService(const std::string& name, std::shared_ptr<HostConfig> cfg); // system_services.cpp
 
 void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg) {
@@ -57,16 +60,20 @@ void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg) {
     k.RegisterNamedPort("sm:", [] { return std::make_shared<SmUser>(); });
     k.RegisterService("csrng", [] { return MakeCsrng(); });
     k.RegisterService("fsp-srv", [cfg] { return MakeFspSrv(cfg); });
-    // am keeps one state per kernel (one application): every session to appletOE sees it
-    auto am = MakeAppletOE(cfg);
-    k.RegisterService("appletOE", [am] { return am; });
-    auto hid = MakeHid(cfg); // one controller state per kernel
-    k.RegisterService("hid", [hid] { return hid; });
-    // one GPU per kernel; nvdrv sessions of the application share the driver state
+    // one GPU and one display per kernel; nvdrv sessions of the application share the driver state
     auto gpu = std::make_shared<gpu::Gpu>();
     auto nv = MakeNvState(gpu);
     for (const char* name : {"nvdrv", "nvdrv:a"})
         k.RegisterService(name, [nv, n = std::string(name)] { return MakeNvdrv(n, nv); });
+    auto vi = MakeViState(cfg, gpu);
+    // vi:s and vi:m (system and manager display services) are not implemented, so they are not offered
+    k.RegisterService("vi:u", [vi] { return MakeVi("vi:u", vi); });
+    // am keeps one state per kernel (one application): every session to appletOE sees it; its
+    // CreateManagedDisplayLayer makes the layer vi's OpenLayer then opens
+    auto am = MakeAppletOE(cfg, [vi] { return ViCreateManagedLayer(vi); });
+    k.RegisterService("appletOE", [am] { return am; });
+    auto hid = MakeHid(cfg); // one controller state per kernel
+    k.RegisterService("hid", [hid] { return hid; });
     for (const char* name : {"time:u", "time:a", "time:s"})
         k.RegisterService(name, [n = std::string(name)] { return MakeTime(n); });
     for (const char* name : {"apm", "set", "lm", "acc:u0"})
