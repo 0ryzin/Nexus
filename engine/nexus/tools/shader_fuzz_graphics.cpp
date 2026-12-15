@@ -127,6 +127,9 @@ int main(int argc, char** argv) {
             if (interpolated && nan) un = std::max<u8>(un, ir::AnyNaN);
             if (interpolated && denormal && lavapipe) un = ir::Arbitrary;
             if (interpolated && un == ir::AnyNaN && !nan) un = ir::Arbitrary;
+            // interpolation does not keep the sign of a zero (lavapipe turned -0 into +0, seed 1
+            // case 28; Vulkan does not define it)
+            if (interpolated && (bits & 0x7FFFFFFFu) == 0) un = ir::Arbitrary;
             fs.in_unspec[addr] = un;
         }
         fs.input = [&vs](u32 addr, u32 m) -> u32 {
