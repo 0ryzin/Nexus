@@ -256,7 +256,10 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
     attribute maps (VTG and pixel layouts, interpolation modes, render-target outputs);
     inconsistent headers refused with the reason. 2,607 checks against positions derived
     independently from the specification's tables; four planted offset bugs caught.
-  - [ ] IR, control flow and data flow.
+  - [x] Control flow (15 Dec): basic blocks with the SSY/SYNC and PBK/BRK stack resolved
+    statically; calls, indirect jumps, condition-code branches and stack conflicts refused by
+    name. 23 checks; four planted bugs caught.
+  - [ ] IR and data flow.
   - [ ] SPIR-V generation with spirv-val in CI; untranslated instructions reported.
   - [ ] Optimisation, cache foundations, command-processor integration.
 - [ ] e. Vulkan renderer.

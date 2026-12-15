@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS Maxwell shader control flow: decodes a program into basic blocks and resolves the
+// reconvergence stack statically. Original NEXUS code.
+//
+// Maxwell programs branch with BRA and also through a per-warp call/reconvergence stack: SSY
+// pushes a reconvergence address that SYNC jumps to, PBK pushes a loop exit that BRK jumps to.
+// For one thread these are plain jumps whose targets depend on what was pushed on the path that
+// led there, so the analysis walks the program carrying the stack and gives every block the
+// stack it starts with. SPIR-V invocations are single threads, so the resolved jumps are exact.
+//
+// What is not resolved is reported, never approximated: unknown instruction words, indirect
+// jumps (BRX, JMX), calls and returns (CAL, JCAL, RET, PRET, PCNT, CONT and the long jumps),
+// BRA with a condition-code test other than "always", a block reached with two different stacks,
+// SYNC or BRK with no matching entry, and targets outside the program.
+#pragma once
+
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "gpu/shader/maxwell_isa.h"
+
+namespace nexus::gpu::shader {
+
+struct StackEntry {
+    enum Kind : u8 { Ssy, Pbk } kind;
+    u32 target;
+    bool operator==(const StackEntry&) const = default;
+};
+
+struct Block {
+    u32 begin = 0, end = 0;   // byte offsets of the first instruction and one past the last word
+    std::vector<u32> insns;   // offsets of the block's instructions (scheduling words skipped)
+    // How the block ends. Conditional ends test the guard predicate of the last instruction
+    // (pred, pred_not): taken when it holds, otherwise the block continues at `fallthrough`.
+    enum class End : u8 { Fallthrough, Jump, CondJump, Exit, CondExit, Kill, CondKill } end_kind = End::Fallthrough;
+    u32 target = 0;           // Jump, CondJump: where it goes (BRA, SYNC and BRK resolved)
+    u32 fallthrough = 0;      // Fallthrough and the conditional ends: the next instruction
+    u8 pred = 7;
+    bool pred_not = false;
+    std::vector<StackEntry> stack;    // reconvergence stack on entry
+    std::vector<StackEntry> stack_out_taken, stack_out_next; // after the end, on each edge
+};
+
+struct Cfg {
+    std::vector<Block> blocks;        // sorted by begin (Find(entry) is the entry block)
+    std::string error;                // empty when the whole program was resolved
+    u32 error_offset = 0;
+    u32 instruction_count = 0;
+    int Find(u32 offset) const;       // index of the block starting at offset, or -1
+};
+
+// Reads the 64-bit word at a byte offset of the code (offset 0 is the first scheduling word,
+// the one after the shader program header for graphics programs). Returns false outside the
+// readable range.
+using CodeReader = std::function<bool(u32 offset, u64& word)>;
+
+// Next instruction offset after `offset`, skipping the scheduling word of the next group.
+inline u32 NextInsn(u32 offset) { u32 n = offset + 8; if ((n / 8) % 4 == 0) n += 8; return n; }
+
+Cfg BuildCfg(const CodeReader& read, u32 entry = 8, u32 max_bytes = 0x100000);
+
+} // namespace nexus::gpu::shader

@@ -7,7 +7,8 @@ stages; this file describes what exists, not what is planned, except in "Next".
 |---|---|
 | D1 instruction decoder (`gpu/shader/maxwell_isa.h`, `maxwell_decode.cpp`) | Implemented, unit tested, differential tested against envydis, CI verified |
 | Shader program header (`gpu/shader/shader_header.*`) | Implemented, unit tested |
-| IR, control flow, data flow | Designed |
+| Control flow (`gpu/shader/cfg.*`) | Implemented, unit tested |
+| IR, data flow | Designed |
 | SPIR-V generation, validation, optimisation | Designed |
 | Shader cache foundations, command-processor integration | Designed |
 
@@ -77,6 +78,35 @@ from the specification's tables written as data (field names and widths in table
 each position comes from summing widths and not from the parser's constants. Four planted bugs
 (two attribute-map offsets, a word-4 field width, a word-0 flag position) were each caught.
 
+## Control flow
+
+`BuildCfg` walks a program from its entry and splits it into basic blocks. Maxwell programs
+branch with BRA and also through a per-warp stack: SSY pushes the address where divergent
+threads reconverge (SYNC jumps there), PBK pushes a loop exit (BRK jumps there, dropping any
+SSY entries above it). For one thread these are ordinary jumps whose targets depend on what
+was pushed on the way, so the walk carries the stack and records each block's entry stack and
+the stack on each outgoing edge. SPIR-V invocations are single threads, so the resolved jumps
+give exactly the per-thread behaviour; reconvergence itself only matters for performance and
+for cross-thread operations, which will be handled with those instructions.
+
+A block ends in a fall-through, a jump, a conditional jump (on the guard predicate of its last
+instruction), or an exit or kill (each possibly conditional). Instructions guarded by `!PT`
+never execute and are skipped.
+
+Refused with the reason and the offset, never approximated: unknown words; indirect jumps
+(BRX, JMX); calls, returns and the other stack instructions (CAL, JCAL, RET, PRET, PCNT, CONT,
+the long jumps, PEXIT); BRA, SYNC, BRK, EXIT or KIL with a condition-code test other than
+"always"; constant-buffer branch targets; SYNC or BRK with no matching entry; targets that are
+not instructions (scheduling words, outside the program); and an instruction reached with two
+different stacks. Which of these real game shaders need will decide what is added next.
+
+`tests/test_shader_cfg.cpp` (ctest `shader_cfg`, 23 checks) assembles programs with
+`tests/shader_asm.h`, a small test assembler whose encodings were checked against envydis:
+straight-line code across scheduling words, if/else through SSY/SYNC, a PBK/BRK loop with a
+back edge, BRK through an SSY, never-executed and conditional ends, and each refusal. Four
+planted bugs (SYNC not popping, BRK requiring PBK on top, no stack-conflict check, no
+scheduling-word skip) were each caught.
+
 ## envydis: reference only
 
 [envytools](https://github.com/envytools/envytools) is a set of reverse-engineered tools and
@@ -99,8 +129,8 @@ reference to test NEXUS's decoder against.
 
 ## Next
 
-1. IR and control flow: basic blocks, the SSY/SYNC and PBK/BRK/PCNT/CONT stacks, structured
-   control flow; data flow over registers and predicates.
+1. IR and data flow over registers and predicates; the SPIR-V emitter will start from a
+   dispatch loop over blocks (always valid structured control flow) before a structuriser.
 2. SPIR-V generation for the ALU, memory and texture instructions in the order games need them,
    with `spirv-val` on every generated module in CI; an explicit report for anything not
    translated.

@@ -53,7 +53,7 @@ struct Builder {
             if (n == name) {
                 for (u32 k = 0; k < width; ++k) {
                     const u32 b = pos + k;
-                    w[b / 32] = (w[b / 32] & ~(1u << (b % 32))) | (((value >> k) & 1) << (b % 32));
+                    w[b / 32] = (w[b / 32] & ~(1u << (b % 32))) | ((k < 32 ? (value >> k) & 1 : 0u) << (b % 32));
                 }
                 return;
             }
