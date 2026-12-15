@@ -13,7 +13,7 @@ namespace {
 
 // SPIR-V numbers (specification, unified1 grammar)
 enum SpvOp : u32 {
-    OpDebugName = 5, OpExtInstImport = 11, OpExtInst = 12, OpMemoryModel = 14, OpEntryPoint = 15, OpExecutionMode = 16, OpCapability = 17,
+    OpDebugName = 5, OpExtension = 10, OpExtInstImport = 11, OpExtInst = 12, OpMemoryModel = 14, OpEntryPoint = 15, OpExecutionMode = 16, OpCapability = 17,
     OpTypeVoid = 19, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypeArray = 28, OpTypeStruct = 30,
     OpTypePointer = 32, OpTypeFunction = 33, OpConstantTrue = 41, OpConstantFalse = 42, OpConstant = 43, OpFunction = 54,
     OpFunctionEnd = 56, OpVariable = 59, OpLoad = 61, OpStore = 62, OpAccessChain = 65, OpDecorate = 71, OpMemberDecorate = 72,
@@ -28,7 +28,8 @@ enum SpvOp : u32 {
     OpNot = 200, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249, OpBranchConditional = 250,
     OpSwitch = 251, OpReturn = 253,
 };
-enum : u32 { CapShader = 1, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScFunction = 7, ScStorageBuffer = 12,
+enum : u32 { CapShader = 1, CapDenormPreserve = 4464, CapSignedZeroInfNanPreserve = 4466,
+             ModeDenormPreserve = 4459, ModeSignedZeroInfNanPreserve = 4461, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScFunction = 7, ScStorageBuffer = 12,
              DecBlock = 2, DecArrayStride = 6, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35 };
 enum : u32 { GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80 };
 constexpr u32 kExitPc = 0xFFFFFFFFu, kKillPc = 0xFFFFFFFEu;
@@ -234,10 +235,17 @@ public:
         // header section
         std::vector<u32>& h = m.header_ops;
         m.Put(h, OpCapability, {CapShader});
+        // Maxwell keeps denormals (unless an instruction says .FTZ), signed zeros, infinities and
+        // NaNs; Vulkan leaves both to the implementation unless the module asks (float controls)
+        m.Put(h, OpCapability, {CapDenormPreserve});
+        m.Put(h, OpCapability, {CapSignedZeroInfNanPreserve});
+        m.PutString(h, OpExtension, {}, "SPV_KHR_float_controls", {});
         m.PutString(h, OpExtInstImport, {glsl_}, "GLSL.std.450", {});
         m.Put(h, OpMemoryModel, {0, 1});
         m.PutString(h, OpEntryPoint, {ModelGLCompute, main}, "main", {});
         m.Put(h, OpExecutionMode, {main, ModeLocalSize, 1, 1, 1});
+        m.Put(h, OpExecutionMode, {main, ModeDenormPreserve, 32});
+        m.Put(h, OpExecutionMode, {main, ModeSignedZeroInfNanPreserve, 32});
 
         r.words = {0x07230203u, 0x00010300u, 0x4E580000u /* generator: NEXUS, unregistered */, m.Bound(), 0};
         for (auto* s : {&m.header_ops, &m.decorations, &m.globals, &m.body}) r.words.insert(r.words.end(), s->begin(), s->end());
@@ -432,7 +440,7 @@ std::string CheckSpirvStructure(const std::vector<u32>& w) {
     // opcodes whose result id is operand 0 (types, labels, ext import, decoration-free globals) or operand 1
     static const std::set<u32> result_first = {OpExtInstImport, OpTypeVoid, OpTypeBool, OpTypeInt, OpTypeFloat, OpTypeVector,
                                                OpTypeArray, OpTypeStruct, OpTypePointer, OpTypeFunction, OpLabel};
-    static const std::set<u32> no_result = {OpDebugName, OpMemoryModel, OpEntryPoint, OpExecutionMode, OpCapability, OpFunctionEnd, OpStore,
+    static const std::set<u32> no_result = {OpDebugName, OpExtension, OpMemoryModel, OpEntryPoint, OpExecutionMode, OpCapability, OpFunctionEnd, OpStore,
                                             OpDecorate, OpMemberDecorate, OpLoopMerge, OpSelectionMerge, OpBranch,
                                             OpBranchConditional, OpSwitch, OpReturn};
     std::set<std::vector<u32>> decorations;

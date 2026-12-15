@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
 
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "nexus-vk-shader-run";
-    app.apiVersion = VK_API_VERSION_1_1;
+    app.apiVersion = VK_API_VERSION_1_2; // float controls are core in 1.2
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
     VkInstance inst;
@@ -103,6 +103,18 @@ int main(int argc, char** argv) {
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(g_phys, &props);
     std::printf("device: %s (Vulkan %u.%u, driver 0x%x)\n", props.deviceName, VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion), props.driverVersion);
+    { // the modules ask for denormals and signed zeros, infinities, NaNs to be preserved
+        VkPhysicalDeviceFloatControlsProperties fc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p2.pNext = &fc;
+        vkGetPhysicalDeviceProperties2(g_phys, &p2);
+        std::printf("float controls: denorm preserve f32 %u, signed zero/inf/nan preserve f32 %u\n",
+                    fc.shaderDenormPreserveFloat32, fc.shaderSignedZeroInfNanPreserveFloat32);
+        if (!fc.shaderDenormPreserveFloat32 || !fc.shaderSignedZeroInfNanPreserveFloat32) {
+            std::fprintf(stderr, "this device cannot run NEXUS's modules exactly (float controls missing)\n");
+            return 3;
+        }
+    }
     uint32_t qn = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(g_phys, &qn, nullptr);
     std::vector<VkQueueFamilyProperties> qf(qn);

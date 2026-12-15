@@ -2,7 +2,10 @@
 // NEXUS SPIR-V generation from the shader IR. Original NEXUS code; opcode and enumerant numbers
 // are from the SPIR-V specification (Khronos).
 //
-// Targets SPIR-V 1.3 (Vulkan 1.1). Control flow is a dispatch loop: a `switch` over the block
+// Targets SPIR-V 1.3 (Vulkan 1.1) with SPV_KHR_float_controls: modules ask for denormals,
+// signed zeros, infinities and NaNs to be preserved, as Maxwell does, so the device must report
+// shaderDenormPreserveFloat32 and shaderSignedZeroInfNanPreserveFloat32 (Vulkan 1.2 float
+// controls). lavapipe was found to flush denormals without it. Control flow is a dispatch loop: a `switch` over the block
 // index inside one loop, which is valid structured control flow for any graph the control-flow
 // analysis accepts. A structuriser that turns it into ordinary loops and selections is a later
 // optimisation.
