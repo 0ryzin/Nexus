@@ -70,6 +70,8 @@ add_executable(vfp_vs_a64 tools/vfp_vs_a64.cpp)
 target_link_libraries(vfp_vs_a64 PRIVATE nexus_cpu)
 add_executable(t32_vs_a32 tools/t32_vs_a32.cpp)
 target_link_libraries(t32_vs_a32 PRIVATE nexus_cpu)
+add_executable(a32_flat_run tools/a32_flat_run.cpp)
+target_link_libraries(a32_flat_run PRIVATE nexus_cpu)
 add_executable(a32_dump tools/a32_dump.cpp)
 target_link_libraries(a32_dump PRIVATE nexus_cpu)
 add_executable(decode_dump tools/decode_dump.cpp)
@@ -171,6 +173,23 @@ if(LLVM_MC AND Python3_FOUND)
   add_test(NAME t32_vs_a32 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/t32_equiv_check.py $<TARGET_FILE:a32_dump> $<TARGET_FILE:t32_vs_a32> 100000 1 20)
   set_tests_properties(t32_decode_vs_llvm t32_vs_a32 PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME decode_vs_llvm COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/decode_check.py $<TARGET_FILE:decode_dump> 150000 1)
+  # AArch32 execution vs QEMU (qemu-arm, an independent implementation; installed by CI). Without
+  # QEMU only the NEXUS side of the harness runs. Needs ld.lld and llvm-objcopy to link the program.
+  find_program(QEMU_ARM NAMES qemu-arm qemu-arm-static)
+  find_program(LLD_FOR_TESTS NAMES ld.lld)
+  find_program(OBJCOPY_FOR_TESTS NAMES llvm-objcopy)
+  if(LLD_FOR_TESTS AND OBJCOPY_FOR_TESTS)
+    if(QEMU_ARM)
+      foreach(seed 1 2 3)
+        add_test(NAME a32_vs_qemu_${seed} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/a32_qemu_check.py
+                 $<TARGET_FILE:a32_dump> $<TARGET_FILE:a32_flat_run> ${QEMU_ARM} 4000 ${seed})
+      endforeach()
+    else()
+      message(STATUS "qemu-arm not found: a32_vs_qemu runs the NEXUS side only")
+      add_test(NAME a32_vs_qemu_harness COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/a32_qemu_check.py
+               $<TARGET_FILE:a32_dump> $<TARGET_FILE:a32_flat_run> none 2000 1)
+    endif()
+  endif()
 endif()
 
 # Purpose-built guest programs (engine/nexus/guest): built with clang + ld.lld for aarch64-none-elf,

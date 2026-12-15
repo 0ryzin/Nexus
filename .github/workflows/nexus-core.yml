@@ -13,7 +13,7 @@ jobs:
       - name: Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm clang lld ninja-build cmake python3 python3-cryptography
+          sudo apt-get install -y llvm clang lld ninja-build cmake python3 python3-cryptography qemu-user
           echo "$(ls -d /usr/lib/llvm-*/bin | sort -V | tail -1)" >> "$GITHUB_PATH"
       - name: Generated test files are up to date
         run: |
