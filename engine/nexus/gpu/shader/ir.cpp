@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS shader IR: names and text form. Original NEXUS code.
+#include "gpu/shader/ir.h"
+
+#include <cstdio>
+
+namespace nexus::gpu::shader::ir {
+
+const char* OpcodeName(Opcode op) {
+    switch (op) {
+#define N(x) case Opcode::x: return #x;
+    N(Imm) N(GetReg) N(SetReg) N(GetPred) N(SetPred) N(GetCbuf) N(FAdd) N(FMul) N(FFma) N(FMin) N(FMax) N(FNeg) N(FAbs)
+    N(FSaturate) N(FRcp) N(FRsq) N(FLog2) N(FSqrt) N(FCmp) N(IAdd) N(INeg) N(And) N(Or) N(Xor) N(Not) N(Shl) N(ShrU) N(ShrS)
+    N(ICmp) N(BitcastToF32) N(BitcastToU32) N(Select) N(LAnd) N(LOr) N(LXor) N(LNot)
+#undef N
+    }
+    return "?";
+}
+
+std::string Dump(const Program& p) {
+    static const char* types[] = {"void", "u1", "u32", "f32"};
+    static const char* ends[] = {"fallthrough", "jump", "condjump", "exit", "condexit", "kill", "condkill"};
+    std::string out;
+    char line[160];
+    for (const Block& b : p.blocks) {
+        std::snprintf(line, sizeof line, "block 0x%x:\n", b.begin);
+        out += line;
+        for (u32 id : b.code) {
+            const Inst& in = p.insts[id];
+            int n = std::snprintf(line, sizeof line, "  %%%u = %s.%s", id, OpcodeName(in.op), types[static_cast<int>(in.type)]);
+            for (u8 k = 0; k < in.nargs; ++k) n += std::snprintf(line + n, sizeof line - n, " %%%u", in.args[k]);
+            if (in.op == Opcode::Imm || in.op == Opcode::GetReg || in.op == Opcode::SetReg || in.op == Opcode::GetPred ||
+                in.op == Opcode::SetPred || in.op == Opcode::GetCbuf || in.op == Opcode::FCmp || in.op == Opcode::ICmp)
+                n += std::snprintf(line + n, sizeof line - n, " #0x%x", in.imm);
+            out += line;
+            out += '\n';
+        }
+        std::snprintf(line, sizeof line, "  end %s target 0x%x next 0x%x cond %%%u\n", ends[static_cast<int>(b.end)], b.target, b.fallthrough, b.cond);
+        out += line;
+    }
+    for (const auto& u : p.unsupported) out += "unsupported: " + u.what + "\n";
+    for (const auto& n : p.notes) out += "note: " + n + "\n";
+    return out;
+}
+
+} // namespace nexus::gpu::shader::ir

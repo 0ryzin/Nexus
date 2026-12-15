@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS shader intermediate representation. Original NEXUS code.
+//
+// A program is a list of blocks (one per control-flow block, same order and offsets) holding
+// instructions in SSA form within the block: every instruction defines at most one value, named
+// by its index in Program::insts. Guest registers (R0..R254) and predicates (P0..P6) are not
+// SSA: they are read and written with GetReg/SetReg and GetPred/SetPred, which the emitter maps
+// to variables and the optimiser forwards and removes where data-flow analysis allows. RZ reads
+// as zero and writes to it are dropped; PT reads as true.
+#pragma once
+
+#include <array>
+#include <string>
+#include <vector>
+
+#include "common/types.h"
+#include "gpu/shader/cfg.h"
+#include "gpu/shader/shader_header.h"
+
+namespace nexus::gpu::shader::ir {
+
+enum class Type : u8 { Void, U1, U32, F32 };
+
+enum class Opcode : u16 {
+    // values
+    Imm,              // imm: the 32-bit pattern (U32, F32) or 0/1 (U1)
+    // guest state
+    GetReg, SetReg,   // imm: register index; SetReg args[0] = value (U32 or F32, stored as bits)
+    GetPred, SetPred, // imm: predicate index
+    GetCbuf,          // imm: buffer index; args[0] = byte offset (U32). Reads 32 bits.
+    // float (F32)
+    FAdd, FMul, FFma, FMin, FMax, FNeg, FAbs, FSaturate, FRcp, FRsq, FLog2, FSqrt,
+    FCmp,             // imm: Fcmp condition; result U1
+    // integer (U32)
+    IAdd, INeg, And, Or, Xor, Not, Shl, ShrU, ShrS,
+    ICmp,             // imm: Icmp condition (bit 3: signed); result U1
+    // conversion and selection
+    BitcastToF32, BitcastToU32,
+    Select,           // args: U1 condition, value if true, value if false
+    // logic (U1)
+    LAnd, LOr, LXor, LNot,
+};
+
+// Float comparisons as Maxwell encodes them: the low three bits are the less / equal / greater
+// relations, bit 3 adds "or unordered". 0 = false, 7 = ordered (num), 8 = unordered (nan), 15 = true.
+enum Fcmp : u32 { F_False = 0, F_Lt = 1, F_Eq = 2, F_Le = 3, F_Gt = 4, F_Ne = 5, F_Ge = 6, F_Num = 7,
+                  F_Nan = 8, F_Ltu = 9, F_Equ = 10, F_Leu = 11, F_Gtu = 12, F_Neu = 13, F_Geu = 14, F_True = 15 };
+// Integer comparisons: the same three relation bits, plus kIcmpSigned.
+enum Icmp : u32 { I_False = 0, I_Lt = 1, I_Eq = 2, I_Le = 3, I_Gt = 4, I_Ne = 5, I_Ge = 6, I_True = 7, kIcmpSigned = 8 };
+
+struct Inst {
+    Opcode op = Opcode::Imm;
+    Type type = Type::Void;
+    u32 imm = 0;
+    u8 nargs = 0;
+    std::array<u32, 3> args{};
+    u32 guest_offset = 0; // the Maxwell instruction it came from
+};
+
+struct Block {
+    u32 begin = 0;                       // guest offset (as in the control-flow block)
+    std::vector<u32> code;               // instruction (value) indices, in order
+    shader::Block::End end = shader::Block::End::Exit;
+    u32 target = 0, fallthrough = 0;     // guest offsets
+    u32 cond = 0;                        // U1 value for the conditional ends (already includes any negation)
+};
+
+// One instruction NEXUS cannot translate yet. A program with any of these is not run.
+struct Unsupported {
+    u32 offset;
+    u64 word;
+    std::string what;
+};
+
+struct Program {
+    std::vector<Inst> insts;
+    std::vector<Block> blocks;
+    std::vector<Unsupported> unsupported;
+    // Behaviour that differs from the hardware in a documented, bounded way (for example
+    // denormals not flushed where the shader asked for flush-to-zero). Reported with the program.
+    std::vector<std::string> notes;
+    std::array<bool, 256> regs_used{};
+    std::array<bool, 8> preds_used{};
+    std::array<bool, 18> cbufs_used{};
+
+    bool Translated() const { return unsupported.empty(); }
+};
+
+const char* OpcodeName(Opcode op);
+// Text form of the program, one instruction per line: for tests and debugging.
+std::string Dump(const Program& p);
+
+} // namespace nexus::gpu::shader::ir

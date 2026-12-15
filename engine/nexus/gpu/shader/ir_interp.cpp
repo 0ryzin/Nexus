@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS shader IR interpreter (see ir_interp.h). Original NEXUS code.
+#include "gpu/shader/ir_interp.h"
+
+#include <bit>
+#include <cmath>
+#include <unordered_map>
+#include <vector>
+
+namespace nexus::gpu::shader::ir {
+
+bool EvalFcmp(u32 cond, float a, float b) {
+    if (std::isnan(a) || std::isnan(b)) return cond & 8;
+    const u32 rel = a < b ? 1 : a == b ? 2 : 4;
+    return cond & rel;
+}
+
+bool EvalIcmp(u32 cond, u32 a, u32 b) {
+    const bool lt = (cond & kIcmpSigned) ? static_cast<i32>(a) < static_cast<i32>(b) : a < b;
+    const u32 rel = lt ? 1 : a == b ? 2 : 4;
+    return cond & rel;
+}
+
+// Clamp to [0, 1]; NaN becomes 0 and -0 becomes +0.
+float EvalSaturate(float x) { return x > 0.0f ? (x < 1.0f ? x : 1.0f) : 0.0f; }
+
+RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* error) {
+    if (!p.Translated()) return RunResult::NotTranslated;
+    if (p.blocks.empty()) return RunResult::BadProgram;
+    std::unordered_map<u32, size_t> index;
+    for (size_t k = 0; k < p.blocks.size(); ++k) index[p.blocks[k].begin] = k;
+    std::vector<u32> v(p.insts.size());
+    auto f = [&](u32 id) { return std::bit_cast<float>(v[id]); };
+    auto setf = [&](u32 id, float x) { v[id] = std::bit_cast<u32>(x); };
+    // the entry is the lowest block (programs start at their first instruction)
+    size_t cur = 0;
+    for (u32 step = 0; step < max_blocks; ++step) {
+        const Block& b = p.blocks[cur];
+        for (u32 id : b.code) {
+            const Inst& in = p.insts[id];
+            const u32 a0 = in.args[0], a1 = in.args[1], a2 = in.args[2];
+            switch (in.op) {
+            case Opcode::Imm: v[id] = in.imm; break;
+            case Opcode::GetReg: v[id] = in.imm == 255 ? 0 : s.r[in.imm]; break;
+            case Opcode::SetReg: if (in.imm != 255) s.r[in.imm] = v[a0]; break;
+            case Opcode::GetPred: v[id] = in.imm == 7 ? 1 : s.p[in.imm]; break;
+            case Opcode::SetPred: if (in.imm != 7) s.p[in.imm] = v[a0]; break;
+            case Opcode::GetCbuf: v[id] = s.cbuf ? s.cbuf(in.imm, v[a0]) : 0; break;
+            case Opcode::FAdd: setf(id, f(a0) + f(a1)); break;
+            case Opcode::FMul: setf(id, f(a0) * f(a1)); break;
+            case Opcode::FFma: setf(id, std::fma(f(a0), f(a1), f(a2))); break;
+            case Opcode::FMin: setf(id, std::fmin(f(a0), f(a1))); break;
+            case Opcode::FMax: setf(id, std::fmax(f(a0), f(a1))); break;
+            case Opcode::FNeg: v[id] = v[a0] ^ 0x80000000u; break;
+            case Opcode::FAbs: v[id] = v[a0] & 0x7FFFFFFFu; break;
+            case Opcode::FSaturate: setf(id, EvalSaturate(f(a0))); break;
+            case Opcode::FRcp: setf(id, 1.0f / f(a0)); break;
+            case Opcode::FRsq: setf(id, 1.0f / std::sqrt(f(a0))); break;
+            case Opcode::FLog2: setf(id, std::log2(f(a0))); break;
+            case Opcode::FSqrt: setf(id, std::sqrt(f(a0))); break;
+            case Opcode::FCmp: v[id] = EvalFcmp(in.imm, f(a0), f(a1)); break;
+            case Opcode::IAdd: v[id] = v[a0] + v[a1]; break;
+            case Opcode::INeg: v[id] = 0u - v[a0]; break;
+            case Opcode::And: v[id] = v[a0] & v[a1]; break;
+            case Opcode::Or: v[id] = v[a0] | v[a1]; break;
+            case Opcode::Xor: v[id] = v[a0] ^ v[a1]; break;
+            case Opcode::Not: v[id] = ~v[a0]; break;
+            case Opcode::Shl: v[id] = v[a1] >= 32 ? 0 : v[a0] << v[a1]; break;
+            case Opcode::ShrU: v[id] = v[a1] >= 32 ? 0 : v[a0] >> v[a1]; break;
+            case Opcode::ShrS: v[id] = static_cast<u32>(static_cast<i32>(v[a0]) >> (v[a1] >= 32 ? 31 : v[a1])); break;
+            case Opcode::ICmp: v[id] = EvalIcmp(in.imm, v[a0], v[a1]); break;
+            case Opcode::BitcastToF32: case Opcode::BitcastToU32: v[id] = v[a0]; break;
+            case Opcode::Select: v[id] = v[a0] ? v[a1] : v[a2]; break;
+            case Opcode::LAnd: v[id] = v[a0] && v[a1]; break;
+            case Opcode::LOr: v[id] = v[a0] || v[a1]; break;
+            case Opcode::LXor: v[id] = (v[a0] != 0) != (v[a1] != 0); break;
+            case Opcode::LNot: v[id] = !v[a0]; break;
+            }
+        }
+        u32 next;
+        using E = shader::Block::End;
+        switch (b.end) {
+        case E::Exit: return RunResult::Exit;
+        case E::Kill: return RunResult::Kill;
+        case E::CondExit: if (v[b.cond]) return RunResult::Exit; next = b.fallthrough; break;
+        case E::CondKill: if (v[b.cond]) return RunResult::Kill; next = b.fallthrough; break;
+        case E::Jump: next = b.target; break;
+        case E::CondJump: next = v[b.cond] ? b.target : b.fallthrough; break;
+        default: next = b.fallthrough; break;
+        }
+        auto it = index.find(next);
+        if (it == index.end()) { if (error) *error = "no block at the jump target"; return RunResult::BadProgram; }
+        cur = it->second;
+    }
+    return RunResult::StepLimit;
+}
+
+} // namespace nexus::gpu::shader::ir

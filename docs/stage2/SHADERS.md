@@ -8,7 +8,8 @@ stages; this file describes what exists, not what is planned, except in "Next".
 | D1 instruction decoder (`gpu/shader/maxwell_isa.h`, `maxwell_decode.cpp`) | Implemented, unit tested, differential tested against envydis, CI verified |
 | Shader program header (`gpu/shader/shader_header.*`) | Implemented, unit tested |
 | Control flow (`gpu/shader/cfg.*`) | Implemented, unit tested |
-| IR, data flow | Designed |
+| IR, translation, IR interpreter (`gpu/shader/ir*`, `translate.*`) | Implemented, unit tested; first instruction set (below) |
+| Data flow, optimisation | Designed |
 | SPIR-V generation, validation, optimisation | Designed |
 | Shader cache foundations, command-processor integration | Designed |
 
@@ -107,6 +108,58 @@ back edge, BRK through an SSY, never-executed and conditional ends, and each ref
 planted bugs (SYNC not popping, BRK requiring PBK on top, no stack-conflict check, no
 scheduling-word skip) were each caught.
 
+## IR and translation
+
+The IR (`gpu/shader/ir.h`) keeps the control-flow blocks and holds typed instructions (u1, u32,
+f32) in SSA form within each block. Guest registers and predicates are read and written through
+GetReg/SetReg and GetPred/SetPred; RZ reads as zero and PT as true, and writes to them are
+dropped. An instruction under a guard predicate writes `select(guard, new, old)`, which is
+exact because nothing a translated instruction reads can fault. SSY and PBK disappear (the
+control-flow analysis resolved them); a block's conditional end carries its predicate value.
+
+`Translate` turns each instruction into IR or adds it to `Program::unsupported` with the
+offset, the word and the reason; a program with any unsupported instruction is not run.
+Bounded differences are listed in `Program::notes` (today only flush-to-zero, which is not
+applied: denormals are kept).
+
+`ir::Run` (`ir_interp.*`) executes a program for one thread on the host. It defines the IR's
+semantics in one place and is the reference the generated SPIR-V will be compared against on
+lavapipe. Float comparisons follow Maxwell's encoding (less/equal/greater bits plus an
+"unordered" bit); FMNMX ignores a NaN operand (IEEE minNum/maxNum); saturation clamps to [0, 1]
+with NaN giving 0; MUFU functions are computed exactly (the hardware's are approximations, so
+comparisons with them need a tolerance).
+
+### Instruction coverage
+
+Translated now, with the modifiers listed:
+
+| Instruction | Forms | Modifiers translated | Refused for now |
+|---|---|---|---|
+| FADD, FADD32I | R, C, I, I32 | neg, abs, sat; ftz noted | .CC, rounding modes |
+| FMUL, FMUL32I | R, C, I, I32 | neg, sat; ftz noted | .CC, rounding, FMZ, result scale |
+| FFMA, FFMA32I | R, C, I, RC, I32 | neg (product and addend), sat, fused rounding | .CC, rounding, FMZ |
+| FMNMX | R, C, I | neg, abs, min/max predicate; ftz noted | .CC |
+| MUFU | | RCP, RSQ, LG2, SQRT with neg, abs, sat | SIN, COS, EX2 (need RRO), RCP64H, RSQ64H |
+| FSETP | R, C, I | all 16 comparisons, neg, abs, AND/OR/XOR with a predicate, both outputs | |
+| ISETP | R, C, I | 8 comparisons, signed/unsigned, AND/OR/XOR, both outputs | .X |
+| IADD, IADD32I | R, C, I, I32 | neg of either operand | .CC, .X, .SAT, .PO |
+| MOV, MOV32I, SEL, LOP32I | all | LOP32I AND/OR/XOR/PASS_B with inverts | lane masks, .CC, .X |
+| NOP, BRA, SSY, SYNC, PBK, BRK, EXIT, KIL | | through the control-flow analysis | see "Control flow" |
+
+Everything else is refused with "not translated yet". Next in order: attribute and constant
+buffer loads and stores (ALD, AST, IPA, LDC), the remaining integer and logic instructions
+(LOP, LOP3, SHL, SHR, BFE, BFI, XMAD, IMNMX, I2F, F2I, F2F, I2I), RRO with SIN/COS/EX2, then
+textures (TEX, TEXS, TLD, TLDS, TLD4) and the rest.
+
+`tests/test_shader_translate.cpp` (ctest `shader_translate`, 55 checks) runs one- and
+multi-instruction programs through the interpreter against values computed independently in
+the test, including a fused multiply-add case that differs from multiply-then-add, NaN cases,
+signed and unsigned compares, guard predicates, a PBK/BRK loop and each refusal. Every test word
+was disassembled with envydis to confirm the modifier bits mean what the test intends
+(`NEXUS_DUMP_WORDS=1` prints them). Seven planted translator bugs (operand modifiers swapped,
+RC operand order, predicate outputs swapped, guard ignored, signedness inverted, FFMA split into
+two roundings, FMZ accepted) were each caught.
+
 ## envydis: reference only
 
 [envytools](https://github.com/envytools/envytools) is a set of reverse-engineered tools and
@@ -129,8 +182,9 @@ reference to test NEXUS's decoder against.
 
 ## Next
 
-1. IR and data flow over registers and predicates; the SPIR-V emitter will start from a
-   dispatch loop over blocks (always valid structured control flow) before a structuriser.
+1. Data flow over registers and predicates (liveness, forwarding, dead-write removal), and
+   the SPIR-V emitter, starting from a dispatch loop over blocks (always valid structured
+   control flow) before a structuriser.
 2. SPIR-V generation for the ALU, memory and texture instructions in the order games need them,
    with `spirv-val` on every generated module in CI; an explicit report for anything not
    translated.

@@ -259,7 +259,12 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
   - [x] Control flow (15 Dec): basic blocks with the SSY/SYNC and PBK/BRK stack resolved
     statically; calls, indirect jumps, condition-code branches and stack conflicts refused by
     name. 23 checks; four planted bugs caught.
-  - [ ] IR and data flow.
+  - [x] IR, translator and IR interpreter (15 Dec): first instruction set (float add, multiply,
+    fused multiply-add, min/max, MUFU RCP/RSQ/LG2/SQRT, FSETP, ISETP, IADD, MOV, SEL, LOP32I with
+    their modifiers); unsupported instructions and modifiers refused by name. 55 checks; test
+    encodings checked with envydis; seven planted bugs caught.
+  - [ ] Remaining instructions (memory and attributes next, then integer/logic, then textures).
+  - [ ] Data flow and optimisation.
   - [ ] SPIR-V generation with spirv-val in CI; untranslated instructions reported.
   - [ ] Optimisation, cache foundations, command-processor integration.
 - [ ] e. Vulkan renderer.
