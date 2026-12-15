@@ -11,7 +11,7 @@ that runs games. It is not modified by this programme until a replacement assess
 
 ## Current position
 
-- **Branch** `android-dev`. Programme started at `672787f` (2026-12-09).
+- **Branch** `engine-dev` (from 15 Dec 2026; before that `android-dev`, see docs/BRANCHES.md). Programme started at `672787f` (2026-12-09).
 - **Current step:** 5, GPU. Step 3 (recompiler) is at its first stopping point (native FP/SIMD, block linking and the persistent cache deferred, see Decisions); step 4 (services, filesystem, loaders) has its first commercial-start-up set. Now: steps 5a (nvdrv) and 5b (vi, buffer queue) done, 5c next (command processor).
 - **Next files and tasks:** see "Step 2".
 

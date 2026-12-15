@@ -5,7 +5,7 @@ name: nexus-linux-app
 on:
   workflow_dispatch:
   push:
-    branches: [android-dev, "build/**"]
+    branches: [engine-dev, "build/**"]
     paths: ["app/**", ".github/workflows/nexus-linux-app.yml"]
   pull_request:
     paths: ["app/**", ".github/workflows/nexus-linux-app.yml"]

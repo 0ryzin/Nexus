@@ -6,7 +6,7 @@ name: nexus-android (development check)
 
 on:
   push:
-    branches: [main, "android-dev", "android-dev/**"]
+    branches: [main, engine-dev, "android-dev/**"]
     paths: ["android/**", "app/**", ".github/workflows/nexus-android.yml"]
   pull_request:
     paths: ["android/**", "app/**", ".github/workflows/nexus-android.yml"]
