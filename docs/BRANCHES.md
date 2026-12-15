@@ -31,8 +31,8 @@ pushes and can be started by hand on `engine-dev`.
 
 | Branch | Tip | Finding | Action |
 |---|---|---|---|
-| `android-dev` | `997981b` | Every commit is in `engine-dev`. | Retired once `engine-dev` CI passed; nothing is lost (the tip is an ancestor of `engine-dev`). Android work will return on `mobile-dev`. |
-| `tmp-0911-linux` | `c0842f9` | Every commit is in `engine-dev` (it was the 0.9.11 Linux test branch). | Retired the same way. |
+| `android-dev` | `997981b` | Every commit is in `engine-dev` (its tip is an ancestor of `engine-dev`; `engine-dev` CI passed). | Ready to retire. Not deleted yet: deleting remote branches needs the owner's explicit go-ahead. Android work will return on `mobile-dev`. |
+| `tmp-0911-linux` | `c0842f9` | Every commit is in `engine-dev` (it was the 0.9.11 Linux test branch). | Ready to retire, as `android-dev`. |
 | `crash-symbolize` | `49785ae` | One commit not in any other branch, labelled by its author "throwaway branch, not for merging": it replaces `nexus-linux.yml` with a crash-decoding job. | Kept (unmerged work is not deleted). |
 | `build/engine-integration` | `6809358` (0.0.0) | On the history before the repository was restarted on 11 Nov 2026 (no common ancestor with `main`). Its files are all in `engine-dev` in later versions, except the 0.0.0 release notes. | Notes copied to `docs/releases/archive/`. Branch kept (its commits are not in the current history). |
 | `build/0.1.0` | `80796ea` (0.1.0) | Same old history; superseded except the 0.1.0 release notes. | Same as above. |
