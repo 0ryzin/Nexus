@@ -77,6 +77,8 @@ def usable(w):
 tests = [w for w in cands if usable(w)]
 rnd.shuffle(tests)
 tests = tests[:count]
+STATES = 3  # each instruction runs on this many random states
+tests = [w for w in tests for _ in range(STATES)]
 
 # ---- random states
 SPECIAL64 = [0, 1 << 63, 0x3FF0000000000000, 0xBFF0000000000000, 0x7FF0000000000000, 0xFFF0000000000000,
@@ -84,9 +86,13 @@ SPECIAL64 = [0, 1 << 63, 0x3FF0000000000000, 0xBFF0000000000000, 0x7FF0000000000
              0x41E0000000000000, 0xC1E0000000200000]
 SPECIAL32 = [0, 0x80000000, 0x3F800000, 0xBF800000, 0x7F800000, 0xFF800000, 0x7FC00000, 0x7F800001, 0x00000001,
              0x807FFFFF, 0x00800000, 0x7F7FFFFF, 0x4F000000, 0xCF000001, 0x3F000000]
+NAN64 = [0x7FF8000000000000, 0x7FF0000000000001, 0xFFF4000000000000, 0x7FFFFFFFFFFFFFFF]
+NAN32 = [0x7FC00000, 0x7F800001, 0xFFA00000, 0x7FFFFFFF]
 def rand_d():
     r = rnd.random()
-    if r < 0.15: return rnd.choice(SPECIAL64)
+    if r < 0.08: return rnd.choice(NAN64)
+    if r < 0.12: return rnd.choice(NAN32) | (rnd.choice(NAN32) << 32)
+    if r < 0.25: return rnd.choice(SPECIAL64)
     if r < 0.35: return rnd.choice(SPECIAL32) | (rnd.choice(SPECIAL32) << 32)
     if r < 0.5:  # ordinary floats
         return struct.unpack("<Q", struct.pack("<ff", rnd.uniform(-1000, 1000), rnd.uniform(-4, 4)))[0]
@@ -94,7 +100,8 @@ def rand_d():
     return rnd.getrandbits(64)
 def rand_r():
     r = rnd.random()
-    if r < 0.2: return rnd.choice([0, 1, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x8000, 0xFFFF, 0x7FFF, 0x80, 0xFF])
+    if r < 0.25: return rnd.choice([0, 1, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x8000, 0xFFFF, 0x7FFF, 0x80, 0xFF, 0x7F,
+                                     0x7F7F7F7F, 0x80808080, 0xFFFF8000, 0x00007FFF, 0x80007FFF])
     if r < 0.35: return rnd.randrange(64)
     return rnd.getrandbits(32)
 def rand_state():
@@ -126,7 +133,8 @@ asm += ["movw r1, #:lower16:out_0", "movt r1, #:upper16:out_0", "mov r0, #1",
         "movw r2, #%d" % (OUT_SIZE * len(tests) & 0xFFFF), "movt r2, #%d" % (OUT_SIZE * len(tests) >> 16),
         "mov r7, #4", "svc #0", "mov r0, #0", "mov r7, #1", "svc #0", ".data", ".balign 8"]
 for i, w in enumerate(tests):
-    rnd = random.Random(seed * 0x100000000 + w)  # each test's state depends only on the seed and the word
+    # each test's state depends only on the seed, the word and which of its runs this is
+    rnd = random.Random((seed * 0x100000000 + w) * 8 + i % STATES)
     asm += ["in_%d:" % i, ".byte " + ",".join(str(b) for b in rand_state())]
 for i in range(len(tests)):
     asm += ["out_%d:" % i, ".space %d" % OUT_SIZE]
@@ -142,7 +150,7 @@ with tempfile.TemporaryDirectory() as d:
     n = subprocess.run([runner, img, "%x" % CODE, "%x" % CODE, "0"], capture_output=True)
     if qemu == "none":
         ok = n.returncode == 0 and len(n.stdout) == OUT_SIZE * len(tests)
-        print("NEXUS only (no QEMU): %d instructions, %s" % (len(tests), "ran" if ok else "FAILED: %s" % n.stderr.decode()[:300]))
+        print("NEXUS only (no QEMU): %d runs, %s" % (len(tests), "ran" if ok else "FAILED: %s" % n.stderr.decode()[:300]))
         sys.exit(0 if ok else 1)
     q = subprocess.run([qemu, "-cpu", "max", elf], capture_output=True)
     if q.returncode != 0:
@@ -164,7 +172,7 @@ for i, w in enumerate(tests):
         mn = texts[w].split()[0]
         fails[mn] += 1
         ex.setdefault(mn, (w, texts[w], diff[:4]))
-print("AArch32 vs QEMU: %d instructions (%d distinct mnemonics)" % (len(tests), len({texts[w].split()[0] for w in tests})))
+print("AArch32 vs QEMU: %d runs of %d instructions (%d distinct mnemonics)" % (len(tests), len(tests) // STATES, len({texts[w].split()[0] for w in tests})))
 if not fails:
     print("PASS no difference"); sys.exit(0)
 for mn, n in fails.most_common(60):
