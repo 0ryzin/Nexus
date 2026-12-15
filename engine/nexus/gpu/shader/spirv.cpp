@@ -138,7 +138,7 @@ public:
             const u32 arr = m.Array(m.Vec(u32t, 4), 4096);
             const u32 st = m.Struct({arr}, 1 + i);
             const u32 var = m.Id();
-            m.Put(m.decorations, OpDecorate, {arr, DecArrayStride, 16});
+            if (decorated_.insert(arr).second) m.Put(m.decorations, OpDecorate, {arr, DecArrayStride, 16}); // shared by all buffers
             m.Put(m.decorations, OpDecorate, {st, DecBlock});
             m.Put(m.decorations, OpMemberDecorate, {st, 0, DecOffset, 0});
             m.Put(m.decorations, OpDecorate, {var, DecDescriptorSet, 0});
@@ -249,6 +249,7 @@ private:
     Module m_;
     u32 glsl_ = 0, state_var_ = 0, pc_var_ = 0;
     std::map<u32, u32> reg_var_, pred_var_, cbuf_var_;
+    std::set<u32> decorated_;
     std::unordered_map<u32, u32> block_index_;
     std::unordered_map<u32, u32> val_; // IR value -> SPIR-V id
 
@@ -434,9 +435,14 @@ std::string CheckSpirvStructure(const std::vector<u32>& w) {
     static const std::set<u32> no_result = {OpDebugName, OpMemoryModel, OpEntryPoint, OpExecutionMode, OpCapability, OpFunctionEnd, OpStore,
                                             OpDecorate, OpMemberDecorate, OpLoopMerge, OpSelectionMerge, OpBranch,
                                             OpBranchConditional, OpSwitch, OpReturn};
+    std::set<std::vector<u32>> decorations;
     for (size_t k = 5; k < w.size();) {
         const u32 n = w[k] >> 16, op = w[k] & 0xFFFF;
         if (n == 0 || k + n > w.size()) return "bad instruction length at word " + std::to_string(k);
+        if (op == OpDecorate || op == OpMemberDecorate) { // the same decoration twice on one id (or member) is invalid
+            std::vector<u32> key(w.begin() + static_cast<long>(k), w.begin() + static_cast<long>(k) + (op == OpDecorate ? 3 : 4));
+            if (!decorations.insert(key).second) return "decoration repeated at word " + std::to_string(k);
+        }
         if (!no_result.count(op)) {
             const size_t at = result_first.count(op) ? 1 : 2;
             if (at >= n) return "missing result id at word " + std::to_string(k);

@@ -4,18 +4,23 @@
 // translated, run on the IR interpreter (the expected result) and emitted as SPIR-V. A Vulkan
 // runner (tools/vk_shader_run.cpp) executes the modules, on lavapipe in CI, and compares.
 //
-//   shader_fuzz <out dir> <cases> <seed>
+//   shader_fuzz <out dir | -> <cases> <seed>
+// The expected result is the unoptimised program's; the optimised program must give the same
+// result in the interpreter (checked here) and is the one emitted, so the GPU run covers both.
+// With "-" no files are written (the optimiser check alone, used by ctest).
 // writes case_<n>.spv and case_<n>.bin: u32 words of the initial state (265), constant buffer 0
 // and 1 (64 words each), the expected state (265).
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
 
 #include "../tests/shader_asm.h"
 #include "gpu/shader/ir_interp.h"
+#include "gpu/shader/opt.h"
 #include "gpu/shader/spirv.h"
 #include "gpu/shader/translate.h"
 
@@ -144,6 +149,7 @@ int main(int argc, char** argv) {
     const int cases = std::atoi(argv[2]);
     rng.seed(std::strtoull(argv[3], nullptr, 0));
     int written = 0, refused = 0;
+    unsigned long forwarded = 0, dead = 0;
     for (int c = 0; c < cases; ++c) {
         shader_asm::Asm a;
         int label = 0;
@@ -165,14 +171,42 @@ int main(int argc, char** argv) {
         for (u32 k = 0; k < 256; ++k) s.r[k] = init[k];
         for (u32 k = 0; k < 8; ++k) s.p[k] = init[256 + k];
         s.cbuf = [&cb](u32 i, u32 o) { return i < 2 && o < 256 ? cb[i * 64 + o / 4] : 0u; };
+        ir::ThreadState s_opt = s;
+        const ir::ThreadState init_state = s;
         const ir::RunResult rr = ir::Run(p, s);
+        ir::Program po = p;
+        const ir::OptStats os = ir::Optimize(po, ir::LiveAtExit::All());
+        forwarded += os.forwarded; dead += os.dead_writes + os.dead_values;
+        const ir::RunResult ro = ir::Run(po, s_opt);
+        if (ro != rr || std::memcmp(s.r, s_opt.r, sizeof s.r) != 0 || std::memcmp(s.p, s_opt.p, sizeof s.p) != 0) {
+            std::fprintf(stderr, "case %d: the optimised program differs\n%s\n--- optimised:\n%s", c, ir::Dump(p).c_str(), ir::Dump(po).c_str());
+            return 1;
+        }
         std::vector<u32> expect(265);
         for (u32 k = 0; k < 256; ++k) expect[k] = s.r[k];
         for (u32 k = 0; k < 8; ++k) expect[256 + k] = s.p[k];
         expect[264] = rr == ir::RunResult::Kill ? 2 : 1;
-        const SpirvResult spv = EmitSpirv(p, SpirvStage::TestCompute);
+        { // only some outputs live at exit: those must still match
+            ir::LiveAtExit live;
+            for (u32 k = 0; k < kRegs; ++k) live.regs[k] = Coin(30);
+            for (u32 k = 0; k < 7; ++k) live.preds[k] = Coin(30);
+            ir::Program pl = p;
+            const ir::OptStats ls = ir::Optimize(pl, live);
+            dead += ls.dead_writes;
+            ir::ThreadState s_live = init_state;
+            const ir::RunResult rl = ir::Run(pl, s_live);
+            bool same = rl == rr;
+            for (u32 k = 0; k < kRegs; ++k) same &= !live.regs[k] || s_live.r[k] == s.r[k];
+            for (u32 k = 0; k < 7; ++k) same &= !live.preds[k] || s_live.p[k] == s.p[k];
+            if (!same) {
+                std::fprintf(stderr, "case %d: optimised with partial liveness differs\n%s\n--- optimised:\n%s", c, ir::Dump(p).c_str(), ir::Dump(pl).c_str());
+                return 1;
+            }
+        }
+        const SpirvResult spv = EmitSpirv(po, SpirvStage::TestCompute);
         const std::string err = spv.error.empty() ? CheckSpirvStructure(spv.words) : spv.error;
         if (!err.empty()) { std::fprintf(stderr, "case %d: %s\n", c, err.c_str()); return 1; }
+        if (dir == "-") { ++written; continue; }
         const std::string base = dir + "/case_" + std::to_string(c);
         FILE* f = std::fopen((base + ".spv").c_str(), "wb");
         FILE* g = std::fopen((base + ".bin").c_str(), "wb");
@@ -185,6 +219,7 @@ int main(int argc, char** argv) {
         std::fclose(g);
         ++written;
     }
-    std::printf("shader_fuzz: %d cases written, %d not translated\n", written, refused);
+    std::printf("shader_fuzz: %d cases %s, %d not translated; optimiser: %lu reads forwarded, %lu writes and values removed, results unchanged\n",
+                written, dir == "-" ? "checked" : "written", refused, forwarded, dead);
     return refused != 0;
 }
