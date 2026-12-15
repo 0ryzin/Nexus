@@ -135,8 +135,9 @@ with tempfile.TemporaryDirectory() as d:
     s, o, elf, img = (os.path.join(d, n) for n in ("t.s", "t.o", "t.elf", "t.bin"))
     open(s, "w").write("\n".join(asm) + "\n")
     subprocess.run(["llvm-mc", "-triple=armv8a-linux-gnueabihf", "-mattr=+crc,+crypto", "-filetype=obj", s, "-o", o], check=True)
-    # one RWX segment from CODE, so the flat image is exactly what the ELF loads
-    subprocess.run(["ld.lld", "-static", "--omagic", "-Ttext=0x%x" % CODE, "-e", "_start", o, "-o", elf], check=True)
+    # page-aligned segments (QEMU maps them from the file); the flat image starts at CODE and
+    # objcopy fills the gap before .data with zeros, so both see the same bytes at the same addresses
+    subprocess.run(["ld.lld", "-static", "-z", "max-page-size=4096", "--image-base=0x%x" % (CODE - 0x1000), "-Ttext=0x%x" % CODE, "-e", "_start", o, "-o", elf], check=True)
     subprocess.run(["llvm-objcopy", "-O", "binary", elf, img], check=True)
     n = subprocess.run([runner, img, "%x" % CODE, "%x" % CODE, "0"], capture_output=True)
     if qemu == "none":
