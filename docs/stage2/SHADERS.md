@@ -8,13 +8,12 @@ stages; this file describes what exists, not what is planned, except in "Next".
 | D1 instruction decoder (`gpu/shader/maxwell_isa.h`, `maxwell_decode.cpp`) | Implemented, unit tested, differential tested against envydis, CI verified |
 | Shader program header (`gpu/shader/shader_header.*`) | Implemented, unit tested |
 | Control flow (`gpu/shader/cfg.*`) | Implemented, unit tested |
-| IR, translation, IR interpreter (`gpu/shader/ir*`, `translate.*`) | Implemented, unit tested; first instruction set (below) |
-| Data-flow optimiser (`gpu/shader/opt.*`) | Implemented, tested on random programs |
-| SPIR-V generation (`gpu/shader/spirv.*`), test compute entry point | Implemented; spirv-val and a random-program differential on lavapipe in CI, passing (software rendering) |
-| Vertex and fragment entry points, attributes | Designed (with ALD/AST/IPA) |
-| Shader cache, command-processor integration | Designed |
-| SPIR-V generation, validation, optimisation | Designed |
-| Shader cache foundations, command-processor integration | Designed |
+| IR, translation, IR interpreter (`gpu/shader/ir*`, `translate.*`) | Implemented, unit tested; instruction coverage below |
+| Data-flow optimiser (`gpu/shader/opt.*`) | Implemented; optimised vs unoptimised on random programs (compute and vertex+pixel) |
+| SPIR-V generation (`gpu/shader/spirv.*`): test compute, vertex and fragment entry points | Implemented; spirv-val and random-program differentials on lavapipe in CI, passing (software rendering) |
+| Shader cache (`gpu/shader/cache.*`) | Implemented, unit tested (hits, misses, invalidation, persistence, corrupt/stale files) |
+| Command-processor integration (`gpu/engines.cpp` draw path, `gpu/renderer.h`) | Implemented, integration tested with a recording renderer; the Vulkan renderer (step E) is not written yet |
+| Textures, surfaces, memory (LD/ST/LDG/STG/LDS/STS/LDL/STL), RRO with SIN/COS/EX2, S2R, half precision, XMAD | Not implemented: refused by name |
 
 Nothing here has run a game shader yet, and nothing has run on a GPU.
 
@@ -134,7 +133,7 @@ comparisons with them need a tolerance).
 
 ### Instruction coverage
 
-Translated now, with the modifiers listed:
+Translated now, with the modifiers listed (everything else is refused with the reason):
 
 | Instruction | Forms | Modifiers translated | Refused for now |
 |---|---|---|---|
@@ -148,11 +147,70 @@ Translated now, with the modifiers listed:
 | IADD, IADD32I | R, C, I, I32 | neg of either operand | .CC, .X, .SAT, .PO |
 | MOV, MOV32I, SEL, LOP32I | all | LOP32I AND/OR/XOR/PASS_B with inverts | lane masks, .CC, .X |
 | NOP, BRA, SSY, SYNC, PBK, BRK, EXIT, KIL | | through the control-flow analysis | see "Control flow" |
+| SHL, SHR | R, C, I | .W, signed/unsigned (32 or more: 0 or the sign) | .CC, .X, .BREV |
+| LOP | R, C, I | AND/OR/XOR/PASS_B, inverts, .T/.Z/.NZ predicate | .CC, .X |
+| LOP3 | R | any table, .T/.Z/.NZ predicate | immediate and constant-buffer forms, .X |
+| ISCADD, IMNMX | R, C, I | shift, negates; signed/unsigned min/max | .PO, .XLO/.XMED/.XHI |
+| BFE, BFI | R, C, I (BFI: R, RC) | PTX bfe/bfi semantics, signed BFE | .BREV |
+| POPC, FLO | R, C, I | invert, signed, .SH | |
+| I2F | R, C, I | 8/16/32-bit sources, byte select, signed abs/neg, to f32 | f16/f64, 64-bit sources, rounding modes |
+| F2I | R, C, I | f32 to 8/16/32-bit, round/floor/ceil/trunc, saturating, NaN to 0 | 64-bit, f16/f64 |
+| I2I | R, C, I | to 32 bits; narrower with .SAT | narrowing without .SAT |
+| F2F | R, C, I | f32: round/floor/ceil/trunc, .SAT | other sizes |
+| FSET, ISET, PSETP | R, C, I | all comparisons, .BF, AND/OR/XOR | .CC, .X |
+| ALD, AST | | vertex shaders: generic attributes, vertex/instance id, position, point size, clip distances | indexed, patch, vertex-select, other stages, predicated AST |
+| IPA | | pixel shaders: FragCoord, generic inputs per header interpolation, pass/multiply/constant, centroid, .SAT | .SC, offset, indexed |
+| LDC | | 8/16/32/64-bit, index register, out of range reads 0 | addressing modes IL/IS/ISL |
+| DEPBAR | | (no effect for one thread) | |
 
-Everything else is refused with "not translated yet". Next in order: attribute and constant
-buffer loads and stores (ALD, AST, IPA, LDC), the remaining integer and logic instructions
-(LOP, LOP3, SHL, SHR, BFE, BFI, XMAD, IMNMX, I2F, F2I, F2F, I2I), RRO with SIN/COS/EX2, then
-textures (TEX, TEXS, TLD, TLDS, TLD4) and the rest.
+Next in order: XMAD (and the LOP3 immediate forms), RRO with SIN/COS/EX2, S2R, textures (TEX,
+TEXS, TLD, TLDS, TLD4, TXQ) with samplers, memory instructions, half precision.
+
+### Graphics interface
+
+Attribute addresses (bytes): tessellation factors 0x000 + 4i, primitive id 0x060, layer 0x064,
+viewport 0x068, point size 0x06C, position 0x070-0x07C, generic attribute i at 0x080 + 16i,
+colours 0x280 (back 0x2A0), clip distances 0x2C0-0x2DC, point sprite 0x2E0, fog 0x2E8,
+tessellation coordinate 0x2F0, instance id 0x2F8, vertex id 0x2FC, texture coordinates 0x300 +
+16i, front face 0x3FC (pixel). Derived from the shader program header's attribute order (one bit
+per 32-bit attribute) and confirmed against nouveau's `nvc0_shader_input_address` (Mesa, MIT;
+the facts only).
+
+Pixel inputs: the header gives each generic component's interpolation. Maxwell interpolates
+perspective components as attribute/w in screen space and programs multiply by w themselves
+(IPA.PASS a[0x7C], MUFU.RCP, IPA.MULTIPLY), so NEXUS reads such a component as the Vulkan
+perspective-correct value times FragCoord.w (= 1/w); screen-linear ones as NoPerspective;
+constant ones as Flat bits. This is a derivation from the program pattern, to be confirmed
+against hardware.
+
+Pixel outputs: colour components of render targets with all four components enabled occupy
+consecutive registers from R0, in render-target order, skipping disabled targets (nouveau: the
+hardware skips unallocated slots); the sample mask follows. Depth output and partial component
+masks are refused: their register placement is not confirmed.
+
+## Integration with the command processor
+
+The Maxwell 3D engine handles BEGIN / DRAW_VERTEX_ARRAY / END and the packed
+DRAW_VERTEX_ARRAY_BEGIN_END_INSTANCE_FIRST/SUBSEQUENT draws, and records
+BIND_GROUP_CONSTANT_BUFFER per binding group. On a draw it reads each enabled pipeline stage's
+program from GPU memory (SET_PROGRAM_REGION_A/B plus SET_PIPELINE_PROGRAM(j): the 80-byte
+header, then the code up to the end the control-flow analysis reaches), compiles it through the
+shader cache and passes a `DrawCall` (topology, vertex range, instance, compiled stages, constant
+buffers) to the `Renderer` interface. A program NEXUS cannot translate, vertex program A,
+tessellation and geometry stages, split BEGIN modes, indexed draws and the absence of a renderer
+each stop the channel with a gap naming them. Vertex input and colour output types are passed as
+float until the renderer (step E) supplies them from the vertex and render-target formats.
+
+`tests/test_gpu_draw.cpp` (21 checks) drives this with pushbuffers and a recording renderer.
+
+## Shader cache
+
+Entries are keyed by the exact guest bytes, the stage, the stage interface, the compiler version
+(`kShaderCompilerVersion`), the denormal mode and the device; a hit also compares the stored
+bytes, so a collision costs a miss, never a wrong shader. Refusals are cached with their reason.
+The cache file is versioned and every entry checksummed: a file from another compiler version,
+denormal mode or device is rejected with the reason, and a corrupt or truncated entry stops the
+load. `tests/test_shader_cache.cpp` (22 checks).
 
 `tests/test_shader_translate.cpp` (ctest `shader_translate`, 55 checks) runs one- and
 multi-instruction programs through the interpreter against values computed independently in
@@ -217,6 +275,15 @@ come with the attribute instructions.
 
 Result for `18786d1` (CI run of 15 Dec 2026): 2,941 programs over three seeds, no differences;
 about 1,100 register/predicate values per seed not compared; 8,933 modules valid.
+
+3. `tools/shader_fuzz_graphics` and `tools/vk_graphics_run`: random vertex + pixel shader pairs
+   (two uint4 vertex inputs, three generic varyings through random constant, perspective or
+   screen-linear interpolation, KIL, two uint render targets) drawn as one point through a
+   Vulkan graphics pipeline; the pixels are compared with the interpreter running the pair. A
+   killed pixel must keep the clear value. The first run found nothing in the compiler; its only
+   differences were -0 read through interpolation and returned as +0 (Vulkan does not define the
+   sign there), now not compared. Result for `24cce02`: 934 pairs over two seeds drawn, no
+   differences; all vertex and fragment modules valid.
 
 lavapipe is not a model GPU, and three of its behaviours are left out of the comparison in
 its mode (`shader_fuzz ... lavapipe`), all within what Vulkan allows or observed deviations:

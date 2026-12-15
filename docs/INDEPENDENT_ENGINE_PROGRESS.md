@@ -270,7 +270,14 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
     CI (job shader-vulkan, software rendering): 2,941 random programs agree with the IR
     interpreter on `18786d1`. Found and fixed on the way: a repeated decoration, denormal
     requests, NoContraction, signed-zero min/max in the interpreter, generator reproducibility.
-  - [ ] Vertex/fragment entry points, shader cache, command-processor integration.
+  - [x] Vertex and fragment entry points (attributes, interpolation, LDC, colour outputs, KIL),
+    validated by spirv-val and a vertex+pixel differential on lavapipe (934 pairs, no
+    differences on `24cce02`).
+  - [x] Shader cache (persistence, invalidation) and command-processor integration: draws read,
+    compile and hand programs to the renderer interface (test_gpu_draw, test_shader_cache).
+  - [x] Integer, logic, conversion and set instructions (67 known cases).
+  - [ ] XMAD, RRO + SIN/COS/EX2, S2R, textures, memory instructions, half precision; real-GPU
+    validation. Step D is not complete until textures work.
   - [ ] SPIR-V generation with spirv-val in CI; untranslated instructions reported.
   - [ ] Optimisation, cache foundations, command-processor integration.
 - [ ] e. Vulkan renderer.
