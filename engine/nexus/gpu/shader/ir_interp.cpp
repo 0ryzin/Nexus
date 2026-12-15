@@ -2,6 +2,7 @@
 // NEXUS shader IR interpreter (see ir_interp.h). Original NEXUS code.
 #include "gpu/shader/ir_interp.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <unordered_map>
@@ -30,6 +31,7 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
     std::unordered_map<u32, size_t> index;
     for (size_t k = 0; k < p.blocks.size(); ++k) index[p.blocks[k].begin] = k;
     std::vector<u32> v(p.insts.size());
+    std::vector<u8> t(p.insts.size(), Exact); // Unspec of each value
     const bool ftz = s.flush_denormals;
     auto flush = [](u32 bits) { return (bits & 0x7F800000u) == 0 ? bits & 0x80000000u : bits; };
     auto f = [&](u32 id) { return std::bit_cast<float>(ftz ? flush(v[id]) : v[id]); };
@@ -78,9 +80,33 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
             case Opcode::LXor: v[id] = (v[a0] != 0) != (v[a1] != 0); break;
             case Opcode::LNot: v[id] = !v[a0]; break;
             }
+            // what the IR defines about the result
+            u8 worst = Exact;
+            for (u8 k = 0; k < in.nargs; ++k) worst = std::max(worst, t[in.args[k]]);
+            const bool nan = in.type == Type::F32 && (v[id] & 0x7FFFFFFFu) > 0x7F800000u;
+            switch (in.op) {
+            case Opcode::Imm: t[id] = Exact; break;
+            case Opcode::GetReg: t[id] = in.imm == 255 ? Exact : s.r_unspec[in.imm]; break;
+            case Opcode::GetPred: t[id] = in.imm == 7 ? Exact : s.p_unspec[in.imm]; break;
+            case Opcode::SetReg: if (in.imm != 255) s.r_unspec[in.imm] = t[a0]; break;
+            case Opcode::SetPred: if (in.imm != 7) s.p_unspec[in.imm] = t[a0]; break;
+            case Opcode::GetCbuf: t[id] = worst ? Arbitrary : Exact; break;
+            case Opcode::FAdd: case Opcode::FMul: case Opcode::FFma: case Opcode::FRcp: case Opcode::FRsq: case Opcode::FLog2:
+            case Opcode::FSqrt: case Opcode::FMin: case Opcode::FMax:
+                // a NaN operand gives a NaN (min/max: the other operand); arbitrary bits stay arbitrary
+                t[id] = worst == Arbitrary ? Arbitrary : nan ? AnyNaN : Exact;
+                break;
+            case Opcode::FSaturate: case Opcode::FCmp: t[id] = worst == Arbitrary ? Arbitrary : Exact; break; // NaN: 0 / unordered
+            case Opcode::FNeg: case Opcode::FAbs: case Opcode::BitcastToF32: case Opcode::BitcastToU32: t[id] = worst; break;
+            case Opcode::Select: t[id] = t[a0] == Arbitrary ? Arbitrary : t[v[a0] ? a1 : a2]; break;
+            default: t[id] = worst ? Arbitrary : Exact; break; // integer and logic operations use the bits
+            }
+            if (s.trace) s.trace(id, v[id]);
         }
         u32 next;
         using E = shader::Block::End;
+        if (b.end == E::CondExit || b.end == E::CondKill || b.end == E::CondJump)
+            if (t[b.cond] == Arbitrary) return RunResult::Undecidable;
         switch (b.end) {
         case E::Exit: return RunResult::Exit;
         case E::Kill: return RunResult::Kill;

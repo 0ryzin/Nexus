@@ -12,7 +12,9 @@
 // result in the interpreter (checked here) and is the one emitted, so the GPU run covers both.
 // With "-" no files are written (the optimiser check alone, used by ctest).
 // writes case_<n>.spv and case_<n>.bin: u32 words of the initial state (265), constant buffer 0
-// and 1 (64 words each), the expected state (265).
+// and 1 (64 words each), the expected state (265), and for each of those 265 words what the IR
+// defines (ir::Unspec: exact, any NaN, or not compared). Cases whose control flow depends on
+// undefined bits are skipped and counted.
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -47,8 +49,10 @@ float RandFloat() {
     static const float special[] = {0.0f, -0.0f, 1.0f, -1.0f, 0.5f, 2.0f, 1e30f, -1e30f,
                                     std::bit_cast<float>(0x7F800000u), std::bit_cast<float>(0xFF800000u), std::bit_cast<float>(0x7FC00000u)};
     if (Coin(20)) return special[Rand(sizeof special / sizeof special[0])];
-    std::uniform_real_distribution<float> d(-100.0f, 100.0f);
-    return d(rng);
+    // (-100, 100) from 53 random bits; defined bit for bit on every platform, unlike
+    // std::uniform_real_distribution, so a case seen in CI can be rebuilt anywhere
+    const double unit = static_cast<double>(rng() >> 11) * 0x1.0p-53;
+    return static_cast<float>(unit * 200.0 - 100.0);
 }
 u32 RandWord() { return Coin(60) ? std::bit_cast<u32>(RandFloat()) : Coin(50) ? Rand(64) - 32 : static_cast<u32>(rng()); }
 
@@ -155,7 +159,8 @@ int main(int argc, char** argv) {
     const bool flush = mode != "preserve";
     const DenormMode dm = mode == "preserve" ? DenormMode::Preserve : mode == "flush" ? DenormMode::Flush : DenormMode::Unspecified;
     int written = 0, refused = 0;
-    unsigned long forwarded = 0, dead = 0;
+    unsigned long forwarded = 0, dead = 0, not_compared = 0;
+    int undecidable = 0;
     for (int c = 0; c < cases; ++c) {
         shader_asm::Asm a;
         int label = 0;
@@ -181,6 +186,7 @@ int main(int argc, char** argv) {
         ir::ThreadState s_opt = s;
         const ir::ThreadState init_state = s;
         const ir::RunResult rr = ir::Run(p, s);
+        if (rr == ir::RunResult::Undecidable) { ++undecidable; continue; }
         ir::Program po = p;
         const ir::OptStats os = ir::Optimize(po, ir::LiveAtExit::All());
         forwarded += os.forwarded; dead += os.dead_writes + os.dead_values;
@@ -193,6 +199,9 @@ int main(int argc, char** argv) {
         for (u32 k = 0; k < 256; ++k) expect[k] = s.r[k];
         for (u32 k = 0; k < 8; ++k) expect[256 + k] = s.p[k];
         expect[264] = rr == ir::RunResult::Kill ? 2 : 1;
+        std::vector<u32> defined(265, ir::Exact);
+        for (u32 k = 0; k < 256; ++k) { defined[k] = s.r_unspec[k]; if (s.r_unspec[k] == ir::Arbitrary) ++not_compared; }
+        for (u32 k = 0; k < 8; ++k) { defined[256 + k] = s.p_unspec[k]; if (s.p_unspec[k] == ir::Arbitrary) ++not_compared; }
         { // only some outputs live at exit: those must still match
             ir::LiveAtExit live;
             for (u32 k = 0; k < kRegs; ++k) live.regs[k] = Coin(30);
@@ -210,6 +219,26 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        if (const char* d = std::getenv("NEXUS_FUZZ_DUMP"); d && std::atoi(d) == c) { // one case in detail
+            std::printf("case %d words:", c);
+            for (u64 x : w) std::printf(" 0x%016llx", static_cast<unsigned long long>(x));
+            std::printf("\ninit:");
+            for (u32 k = 0; k < kRegs; ++k) std::printf(" r%u=%08x", k, init[k]);
+            for (u32 k = 0; k < 7; ++k) std::printf(" p%u=%u", k, init[256 + k]);
+            std::printf("\ncbuf:");
+            for (u32 x : cb) std::printf(" %08x", x);
+            std::printf("\n%s--- optimised:\n%s", ir::Dump(p).c_str(), ir::Dump(po).c_str());
+            ir::ThreadState t = init_state; // the optimised program's values, FFMA operands in detail
+            std::vector<u32> val(po.insts.size());
+            t.trace = [&](u32 id, u32 bits) {
+                val[id] = bits;
+                const ir::Inst& in = po.insts[id];
+                std::printf("trace %%%u = %s(", id, ir::OpcodeName(in.op));
+                for (nexus::u8 k = 0; k < in.nargs; ++k) std::printf("%s%08x", k ? ", " : "", val[in.args[k]]);
+                std::printf(") = %08x\n", bits);
+            };
+            ir::Run(po, t);
+        }
         const SpirvResult spv = EmitSpirv(po, SpirvStage::TestCompute, dm);
         const std::string err = spv.error.empty() ? CheckSpirvStructure(spv.words) : spv.error;
         if (!err.empty()) { std::fprintf(stderr, "case %d: %s\n", c, err.c_str()); return 1; }
@@ -222,11 +251,13 @@ int main(int argc, char** argv) {
         std::fwrite(init.data(), 4, init.size(), g);
         std::fwrite(cb.data(), 4, cb.size(), g);
         std::fwrite(expect.data(), 4, expect.size(), g);
+        std::fwrite(defined.data(), 4, defined.size(), g);
         std::fclose(f);
         std::fclose(g);
         ++written;
     }
-    std::printf("shader_fuzz: %d cases %s, %d not translated; optimiser: %lu reads forwarded, %lu writes and values removed, results unchanged\n",
-                written, dir == "-" ? "checked" : "written", refused, forwarded, dead);
+    std::printf("shader_fuzz: %d cases %s, %d not translated, %d skipped (control flow on undefined NaN bits), %lu registers/predicates"
+                " left undefined by NaN bits; optimiser: %lu reads forwarded, %lu writes and values removed, results unchanged\n",
+                written, dir == "-" ? "checked" : "written", refused, undecidable, not_compared, forwarded, dead);
     return refused != 0;
 }

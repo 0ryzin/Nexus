@@ -189,15 +189,19 @@ int main(int argc, char** argv) {
     Buffer cbuf[2] = {MakeBuffer(65536, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT), MakeBuffer(65536, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)};
 
     int run = 0, mismatched = 0, reported = 0;
+    long not_compared = 0;
+    int absent = 0;
     for (int c = 0; c < cases; ++c) {
         const std::string base = dir + "/case_" + std::to_string(c);
         const std::vector<char> spv = ReadFile(base + ".spv"), bin = ReadFile(base + ".bin");
-        if (spv.empty() || bin.size() != (265 + 128 + 265) * 4) continue;
+        if (spv.empty()) { ++absent; continue; } // skipped by the generator
+        if (spv.empty() || bin.size() != (265 + 128 + 265 + 265) * 4) continue;
         const uint32_t* data = reinterpret_cast<const uint32_t*>(bin.data());
         std::memcpy(state.map, data, 265 * 4);
         std::memcpy(cbuf[0].map, data + 265, 64 * 4);
         std::memcpy(cbuf[1].map, data + 265 + 64, 64 * 4);
         const uint32_t* expect = data + 265 + 128;
+        const uint32_t* defined = expect + 265; // 0 exact, 1 any NaN, 2 not defined (not compared)
 
         VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         smi.codeSize = spv.size();
@@ -253,6 +257,7 @@ int main(int argc, char** argv) {
         const uint32_t* got = static_cast<const uint32_t*>(state.map);
         bool bad = false;
         for (int k = 0; k < 265; ++k) {
+            if (defined[k] == 2) { ++not_compared; continue; }
             if (Same(got[k], expect[k])) continue;
             bad = true;
             if (reported < 40) {
@@ -277,6 +282,7 @@ int main(int argc, char** argv) {
     vkDestroyDescriptorSetLayout(g_dev, set_layout, nullptr);
     vkDestroyDevice(g_dev, nullptr);
     vkDestroyInstance(inst, nullptr);
-    std::printf("vk_shader_run: %d cases run, %d differ from the IR interpreter\n", run, mismatched);
-    return (mismatched != 0 || run != cases) ? 1 : 0;
+    std::printf("vk_shader_run: %d cases run, %d differ from the IR interpreter (%ld registers/predicates not compared: undefined NaN bits)\n",
+                run, mismatched, not_compared);
+    return (mismatched != 0 || run + absent != cases || run < cases * 9 / 10) ? 1 : 0;
 }

@@ -15,6 +15,11 @@
 
 namespace nexus::gpu::shader::ir {
 
+// How much of a value's bits the IR defines. A float operation that produces a NaN defines that
+// the result is a NaN but not its sign or payload (as in SPIR-V; Maxwell's own NaN bits are not
+// reproduced). Once an integer operation uses such bits, nothing about the result is defined.
+enum Unspec : u8 { Exact = 0, AnyNaN = 1, Arbitrary = 2 };
+
 struct ThreadState {
     u32 r[256] = {};
     bool p[8] = {};
@@ -23,9 +28,14 @@ struct ThreadState {
     // as on a device running modules emitted with DenormMode::Flush. Bit operations (negate,
     // absolute value), moves and selects are not affected.
     bool flush_denormals = false;
+    std::function<void(u32 value, u32 bits)> trace; // debugging: called for every value defined
+    u8 r_unspec[256] = {}; // per register and predicate: Unspec of its current value
+    u8 p_unspec[8] = {};
 };
 
-enum class RunResult { Exit, Kill, NotTranslated, StepLimit, BadProgram };
+// Undecidable: a branch or exit depended on a predicate whose value the IR does not define (it
+// came from the bits of a NaN); the outcome cannot be compared.
+enum class RunResult { Exit, Kill, NotTranslated, StepLimit, BadProgram, Undecidable };
 
 RunResult Run(const Program& p, ThreadState& s, u32 max_blocks = 100000, std::string* error = nullptr);
 
