@@ -36,14 +36,19 @@ struct Writer {
     std::vector<u8> d;
     void U32(u32 v) { const u8* p = reinterpret_cast<const u8*>(&v); d.insert(d.end(), p, p + 4); }
     void U64(u64 v) { const u8* p = reinterpret_cast<const u8*>(&v); d.insert(d.end(), p, p + 8); }
-    void Bytes(const void* p, size_t n) { const u8* b = static_cast<const u8*>(p); d.insert(d.end(), b, b + n); }
+    void Bytes(const void* p, size_t n) { if (!n) return; const u8* b = static_cast<const u8*>(p); d.insert(d.end(), b, b + n); }
     void Str(const std::string& s) { U32(static_cast<u32>(s.size())); Bytes(s.data(), s.size()); }
 };
 struct Reader {
     const std::vector<u8>& d;
     size_t at = 0;
     bool ok = true;
-    bool Take(void* p, size_t n) { if (!ok || n > d.size() - at) { ok = false; return false; } std::memcpy(p, d.data() + at, n); at += n; return true; }
+    bool Take(void* p, size_t n) {
+        if (!ok || n > d.size() - at) { ok = false; return false; }
+        if (n) std::memcpy(p, d.data() + at, n); // (an empty field: p may be null)
+        at += n;
+        return true;
+    }
     u32 U32() { u32 v = 0; Take(&v, 4); return v; }
     u64 U64() { u64 v = 0; Take(&v, 8); return v; }
     std::string Str(u32 max) { const u32 n = U32(); if (!ok || n > max) { ok = false; return {}; } std::string s(n, '\0'); Take(s.data(), n); return s; }
