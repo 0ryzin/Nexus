@@ -46,6 +46,7 @@ struct ThreadState {
     u8 r_unspec[256] = {}; // per register and predicate: Unspec of its current value
     u8 p_unspec[8] = {};
     std::map<u32, u8> out_unspec; // per output address
+    std::map<u32, u8> in_unspec;  // per input address (e.g. from the previous stage's out_unspec)
 };
 
 // Undecidable: a branch or exit depended on a predicate whose value the IR does not define (it

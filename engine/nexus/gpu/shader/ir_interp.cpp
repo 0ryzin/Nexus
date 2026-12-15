@@ -102,7 +102,7 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
             case Opcode::GetPred: t[id] = in.imm == 7 ? Exact : s.p_unspec[in.imm]; break;
             case Opcode::SetReg: if (in.imm != 255) s.r_unspec[in.imm] = t[a0]; break;
             case Opcode::SetPred: if (in.imm != 7) s.p_unspec[in.imm] = t[a0]; break;
-            case Opcode::GetInput: t[id] = Exact; break;
+            case Opcode::GetInput: { auto it = s.in_unspec.find(in.imm); t[id] = it == s.in_unspec.end() ? Exact : it->second; break; }
             case Opcode::SetOutput: s.out_unspec[in.imm] = t[a0]; break;
             case Opcode::GetCbuf: t[id] = worst ? Arbitrary : Exact; break;
             case Opcode::FAdd: case Opcode::FMul: case Opcode::FFma: case Opcode::FRcp: case Opcode::FRsq: case Opcode::FLog2:
