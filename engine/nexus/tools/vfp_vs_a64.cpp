@@ -86,7 +86,7 @@ int main(int argc, char** argv) {
                 }
             st.n = rng() & 1; st.z = rng() & 1; st.c = rng() & 1; st.v = rng() & 1;
             const bool std_fpscr = rm.find('S') != std::string::npos;
-            const u32 mode = (rm.find('-') != std::string::npos || std_fpscr) ? static_cast<u32>(rng() & 3) : static_cast<u32>(std::atoi(rm.c_str()));
+            const u32 mode = (rm.find('-') != std::string::npos || std_fpscr || rm.find('N') != std::string::npos) ? static_cast<u32>(rng() & 3) : static_cast<u32>(std::atoi(rm.c_str()));
             st.fpcr = (static_cast<u32>(rng()) & 0x07000000) | (mode << 22); // AHP DN FZ random, RMode
             st.fpsr = 0;
             for (int r = 0; r < 31; ++r) st.x[r] = rng();
@@ -103,6 +103,9 @@ int main(int argc, char** argv) {
             State& s64 = c64.state();
             s64 = st; s64.pc = 0x1000;
             if (std_fpscr) s64.fpcr = (st.fpcr & 0x04000000) | 0x03000000;
+            // 'N': the A32 instruction rounds to nearest whatever FPSCR.RMode is (VCVT fixed to float),
+            // so its A64 equivalent runs with RMode forced to nearest and the rest of FPCR unchanged
+            if (rm.find('N') != std::string::npos) s64.fpcr = st.fpcr & ~(3u << 22);
             for (size_t i = 0; i < a64.size(); ++i) m64.WriteValue<u32>(0x1000 + 4 * i, a64[i]);
             HaltInfo h64;
             for (size_t i = 0; i < a64.size() && h64.reason == Halt::None; ++i) h64 = c64.Step();

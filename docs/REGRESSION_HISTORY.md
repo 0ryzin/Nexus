@@ -16,6 +16,17 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+- **AArch32 VCVT fixed to float rounded with FPSCR's mode** (found 15 Dec 2026 by the QEMU
+  differential, `a32_vs_qemu_3`). `VCVT.F32.S32/U32 Sd, Sd, #fbits` (and the F64 forms) always
+  round to nearest even (Arm ARM: FixedToFP with FPRounding_TIEEVEN); NEXUS used FPSCR.RMode, so
+  under the other modes results were one unit in the last place off
+  (`vcvtlo.f32.u32 s12, s12, #12`: QEMU 493d31da, NEXUS 493d31d9; input 0xbd31d9ff, the exact value
+  rounds up to nearest). The `vfp_vs_a64` pairing test had the same mistake: it compared the
+  A32 form with A64 SCVTF/UCVTF under the same FPCR, but those follow FPCR. It now runs the A64
+  side with RMode forced to nearest (mode "N"), and catches the old interpreter code (10 of 182
+  pairs). Lesson: a CI failure went unnoticed for two runs because the result was read from the
+  wrong run list; CI results are now checked per commit before they are recorded.
+
 - **Recompiler: a 32-bit Thumb instruction across a page boundary looped forever** (found
   10 Dec 2026). The guest test program grew, and a `bhi.w` landed at 0x...FFE: its two halfwords
   were on two pages. The AArch32 front end runs such an instruction through the interpreter as a

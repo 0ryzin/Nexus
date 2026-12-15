@@ -171,7 +171,9 @@ HaltInfo A32Exec::VfpDataProc() {
             else r = is_unsigned ? (r & 0xFFFFFFFFu) : static_cast<u64>(static_cast<i64>(static_cast<i32>(r)));
             set(vd, dbl ? r : (r & 0xFFFFFFFFu));
         } else {
-            set(vd, fp::FromFixed(f, get(vd), fbits, is_unsigned, size, fpscr_mode, c));
+            // fixed to float always rounds to nearest even, whatever FPSCR.RMode says (Arm ARM:
+            // FixedToFP(..., FPRounding_TIEEVEN)); only the integer form above follows FPSCR
+            set(vd, fp::FromFixed(f, get(vd), fbits, is_unsigned, size, Rnd::Nearest, c));
         }
         return done("vcvt");
     }

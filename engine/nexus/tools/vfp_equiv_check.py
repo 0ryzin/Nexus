@@ -60,10 +60,12 @@ for u, a in (("s", "s"), ("u", "u")):
     P("vcvt.f64.%s32 d0, s4" % u, ["fmov w9, s1", "%scvtf d0, w9" % a], "D", 0)
     for fb in (1, 7, 16, 31, 32):
         P("vcvt.%s32.f32 s0, s0, #%d" % (u, fb), "fcvtz%s s0, s0, #%d" % (a, fb), "S", 0)
-        P("vcvt.f32.%s32 s0, s0, #%d" % (u, fb), "%scvtf s0, s0, #%d" % (a, fb), "S", 0)
+        # fixed to float rounds to nearest even in A32 whatever FPSCR.RMode is (Arm ARM FixedToFP with
+        # FPRounding_TIEEVEN); A64 SCVTF/UCVTF follow FPCR, so they are compared with RMode nearest ("N")
+        P("vcvt.f32.%s32 s0, s0, #%d" % (u, fb), "%scvtf s0, s0, #%d" % (a, fb), "S", 0, "N")
         ext = "sxtw x9, w9" if u == "s" else "mov w9, w9"
         P("vcvt.%s32.f64 d0, d0, #%d" % (u, fb), ["fcvtz%s w9, d0, #%d" % (a, fb), ext, "fmov d0, x9"], "D", 0)
-        P("vcvt.f64.%s32 d0, d0, #%d" % (u, fb), ["fmov x9, d0", "%scvtf d0, w9, #%d" % (a, fb)], "D", 0)
+        P("vcvt.f64.%s32 d0, d0, #%d" % (u, fb), ["fmov x9, d0", "%scvtf d0, w9, #%d" % (a, fb)], "D", 0, "N")
 # half precision (VCVTB/VCVTT): bottom / top half of an S register
 P("vcvtb.f32.f16 s0, s4", "fcvt s0, h1", "S", 0)
 P("vcvtt.f32.f16 s0, s4", ["mov h3, v1.h[1]", "fcvt s0, h3"], "S", 0)

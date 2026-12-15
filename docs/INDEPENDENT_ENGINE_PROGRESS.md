@@ -282,9 +282,13 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
 - Step 5c (local): 40/40 ctest Release (clang), 39/39 ASan+UBSan (GCC); `ipc_vs_libnx` 303 checks
   with GCC; `gpu_command_processor` 37.
 - CPU (15 Dec): AArch32 vs QEMU 10.2 (`a32_vs_qemu_{1,2,3}`, CI only: QEMU is not in the
-  workspace), 3 x 4000 instructions x 3 states each, no difference; three planted bugs (EOR, SSAT,
+  workspace), 3 x 4000 instructions x 3 states each. **Correction (15 Dec, 15:40):** this was
+  recorded as "no difference", but from the strengthened generator (`3e7433e`) onwards seed 3
+  failed in CI (runs 49541315166 and 49543470581, not noticed at the time): VCVT fixed to float
+  rounded with FPSCR.RMode instead of to nearest. Fixed in the commit after `0b82f94` (see
+  REGRESSION_HISTORY); the CI result of the fix is recorded below when it is in. Three planted bugs (EOR, SSAT,
   VADD NaN operand order) were all caught on a temporary branch (`feature/qemu-mutation-check`,
-  since deleted; CI runs 49540895569 and 49541335985). The planted changes, for repeating the
+  approved for deletion; CI runs 49540895569 and 49541335985). The planted changes, for repeating the
   check: EOR result `^ ((a & 0xFF) == 0x7F)` in `a32_interp.cpp`; SSAT #8 saturating to 7 bits;
   VADD with its operands swapped (`fp::Add(f, m, n, c)`) in `a32_vfp.cpp`. QEMU reported e.g.
   `ssatle r8, #8, r6, lsl #24: r8 qemu ffffff80 nexus ffffffc0` and
