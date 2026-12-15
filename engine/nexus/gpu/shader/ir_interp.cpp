@@ -107,6 +107,8 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
                 t[id] = worst == Arbitrary ? Arbitrary : nan ? AnyNaN : Exact;
                 // min/max of +0 and -0: which zero is not specified (SPIR-V NMin/NMax)
                 if (in.op == Opcode::FFma && s.fma_unspecified) t[id] = Arbitrary;
+                if ((in.op == Opcode::FMin || in.op == Opcode::FMax) && s.minmax_zero_sign_unspecified && (v[id] & 0x7FFFFFFFu) == 0)
+                    t[id] = Arbitrary;
                 if (s.denormals_unspecified && (Denormal(v[id]) || AnyDenormalInput(in, v))) t[id] = Arbitrary;
                 if ((in.op == Opcode::FMin || in.op == Opcode::FMax) && f(a0) == 0.0f && f(a1) == 0.0f &&
                     std::signbit(f(a0)) != std::signbit(f(a1)))

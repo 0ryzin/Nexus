@@ -187,6 +187,7 @@ int main(int argc, char** argv) {
         s.flush_denormals = flush;
         s.fma_unspecified = fma_loose;
         s.denormals_unspecified = mode == "lavapipe";
+        s.minmax_zero_sign_unspecified = mode == "lavapipe";
         s.cbuf = [&cb](u32 i, u32 o) { return i < 2 && o < 256 ? cb[i * 64 + o / 4] : 0u; };
         ir::ThreadState s_opt = s;
         const ir::ThreadState init_state = s;
@@ -262,7 +263,7 @@ int main(int argc, char** argv) {
         ++written;
     }
     std::printf("shader_fuzz: %d cases %s, %d not translated, %d skipped (control flow on undefined bits), %lu registers/predicates"
-                " left undefined (NaN bits, sign of min/max of +0 and -0; lavapipe mode: FFMA, denormals); optimiser: %lu reads forwarded, %lu writes and values removed, results unchanged\n",
+                " left undefined (NaN bits, sign of min/max of +0 and -0; lavapipe mode: FFMA, denormals, sign of zero from min/max); optimiser: %lu reads forwarded, %lu writes and values removed, results unchanged\n",
                 written, dir == "-" ? "checked" : "written", refused, undecidable, not_compared, forwarded, dead);
     return refused != 0;
 }

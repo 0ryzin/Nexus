@@ -35,6 +35,9 @@ struct ThreadState {
     // lavapipe, flushes at run time but not in compile-time folding): a float operation reading
     // or producing a denormal gives an undefined result.
     bool denormals_unspecified = false;
+    // The sign of a zero that min/max returns is not defined (lavapipe returned +0 for
+    // max(-inf, -0) and max(NaN, -0) although SPIR-V gives -0; observed 15 Dec 2026).
+    bool minmax_zero_sign_unspecified = false;
     std::function<void(u32 value, u32 bits)> trace; // debugging: called for every value defined
     u8 r_unspec[256] = {}; // per register and predicate: Unspec of its current value
     u8 p_unspec[8] = {};
