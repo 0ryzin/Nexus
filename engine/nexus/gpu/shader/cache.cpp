@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS shader cache (see cache.h). Original NEXUS code.
+#include "gpu/shader/cache.h"
+
+#include <cstdio>
+#include <cstring>
+
+#include "gpu/shader/opt.h"
+#include "gpu/shader/translate.h"
+
+namespace nexus::gpu::shader {
+
+namespace {
+
+// FNV-1a, 64 bits: a spreading hash, not a security measure (hits compare the bytes).
+struct Hash {
+    u64 h = 0xCBF29CE484222325ull;
+    void Bytes(const void* p, size_t n) { const u8* b = static_cast<const u8*>(p); for (size_t k = 0; k < n; ++k) { h ^= b[k]; h *= 0x100000001B3ull; } }
+    void U32(u32 v) { Bytes(&v, 4); }
+    void Str(const std::string& s) { U32(static_cast<u32>(s.size())); Bytes(s.data(), s.size()); }
+};
+
+void HashIface(Hash& h, const StageInterface& i) {
+    for (AttrType t : i.vertex_input) h.U32(static_cast<u32>(t));
+    for (AttrType t : i.color_output) h.U32(static_cast<u32>(t));
+    h.U32(i.cbuf_binding_base);
+}
+bool SameIface(const StageInterface& a, const StageInterface& b) {
+    return a.vertex_input == b.vertex_input && a.color_output == b.color_output && a.cbuf_binding_base == b.cbuf_binding_base;
+}
+
+constexpr u32 kMagic = 0x4353584E; // "NXSC"
+constexpr u32 kFormat = 1;
+
+struct Writer {
+    std::vector<u8> d;
+    void U32(u32 v) { const u8* p = reinterpret_cast<const u8*>(&v); d.insert(d.end(), p, p + 4); }
+    void U64(u64 v) { const u8* p = reinterpret_cast<const u8*>(&v); d.insert(d.end(), p, p + 8); }
+    void Bytes(const void* p, size_t n) { const u8* b = static_cast<const u8*>(p); d.insert(d.end(), b, b + n); }
+    void Str(const std::string& s) { U32(static_cast<u32>(s.size())); Bytes(s.data(), s.size()); }
+};
+struct Reader {
+    const std::vector<u8>& d;
+    size_t at = 0;
+    bool ok = true;
+    bool Take(void* p, size_t n) { if (!ok || n > d.size() - at) { ok = false; return false; } std::memcpy(p, d.data() + at, n); at += n; return true; }
+    u32 U32() { u32 v = 0; Take(&v, 4); return v; }
+    u64 U64() { u64 v = 0; Take(&v, 8); return v; }
+    std::string Str(u32 max) { const u32 n = U32(); if (!ok || n > max) { ok = false; return {}; } std::string s(n, '\0'); Take(s.data(), n); return s; }
+};
+
+} // namespace
+
+CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, DenormMode denorm) {
+    CompiledShader out;
+    out.stage = stage;
+    out.iface = iface;
+    out.guest = guest;
+    if (guest.size() < ShaderHeader::kSize + 8) { out.error = "program shorter than its header"; return out; }
+    u32 words[20];
+    std::memcpy(words, guest.data(), ShaderHeader::kSize);
+    ShaderHeader header;
+    if (std::string e = ParseShaderHeader(words, header); !e.empty()) { out.error = "shader header: " + e; return out; }
+    const u8* code = guest.data() + ShaderHeader::kSize;
+    const u32 code_size = static_cast<u32>(guest.size() - ShaderHeader::kSize);
+    CodeReader read = [code, code_size](u32 o, u64& w) {
+        if (o + 8 > code_size) return false;
+        std::memcpy(&w, code + o, 8);
+        return true;
+    };
+    ir::Program p = Translate(BuildCfg(read, 8, code_size), read, header);
+    if (!p.Translated()) {
+        out.error = p.unsupported[0].what;
+        if (p.unsupported.size() > 1) out.error += " (and " + std::to_string(p.unsupported.size() - 1) + " more)";
+        return out;
+    }
+    ir::LiveAtExit live; // vertex outputs are stores; pixel outputs are the colour and sample-mask registers
+    for (const auto& t : p.color_reg) for (int r : t) if (r >= 0) live.regs[r] = true;
+    if (p.sample_mask_reg >= 0) live.regs[p.sample_mask_reg] = true;
+    ir::Optimize(p, live);
+    SpirvResult r = EmitSpirv(p, stage, denorm, &iface);
+    if (!r.error.empty()) { out.error = "SPIR-V: " + r.error; return out; }
+    if (std::string e = CheckSpirvStructure(r.words); !e.empty()) { out.error = "SPIR-V structure: " + e; return out; }
+    out.spirv = std::move(r.words);
+    return out;
+}
+
+u64 ShaderCache::Key(const CacheConfig& c, SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface) {
+    Hash h;
+    h.U32(c.compiler_version);
+    h.U32(static_cast<u32>(c.denorm));
+    h.Str(c.device);
+    h.U32(static_cast<u32>(stage));
+    HashIface(h, iface);
+    h.U32(static_cast<u32>(guest.size()));
+    h.Bytes(guest.data(), guest.size());
+    return h.h;
+}
+
+std::shared_ptr<const CompiledShader> ShaderCache::Get(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface) {
+    const u64 key = Key(config_, stage, guest, iface);
+    {
+        std::lock_guard<std::mutex> l(lock_);
+        auto [lo, hi] = entries_.equal_range(key);
+        bool collided = false;
+        for (auto it = lo; it != hi; ++it) {
+            const CompiledShader& e = *it->second;
+            if (e.stage == stage && e.guest == guest && SameIface(e.iface, iface)) { ++stats_.hits; return it->second; }
+            collided = true;
+        }
+        if (collided) ++stats_.collisions;
+        ++stats_.misses;
+    }
+    auto compiled = std::make_shared<const CompiledShader>(CompileGraphics(stage, guest, iface, config_.denorm));
+    std::lock_guard<std::mutex> l(lock_);
+    entries_.emplace(key, compiled);
+    return compiled;
+}
+
+bool ShaderCache::Save(const std::string& path, std::string* error) const {
+    Writer w;
+    w.U32(kMagic);
+    w.U32(kFormat);
+    w.U32(config_.compiler_version);
+    w.U32(static_cast<u32>(config_.denorm));
+    w.Str(config_.device);
+    {
+        std::lock_guard<std::mutex> l(lock_);
+        w.U32(static_cast<u32>(entries_.size()));
+        for (const auto& [key, e] : entries_) {
+            Writer x;
+            x.U32(static_cast<u32>(e->stage));
+            for (AttrType t : e->iface.vertex_input) x.U32(static_cast<u32>(t));
+            for (AttrType t : e->iface.color_output) x.U32(static_cast<u32>(t));
+            x.U32(e->iface.cbuf_binding_base);
+            x.U32(static_cast<u32>(e->guest.size()));
+            x.Bytes(e->guest.data(), e->guest.size());
+            x.U32(static_cast<u32>(e->spirv.size()));
+            x.Bytes(e->spirv.data(), e->spirv.size() * 4);
+            x.Str(e->error);
+            Hash h;
+            h.Bytes(x.d.data(), x.d.size());
+            w.U64(key);
+            w.U32(static_cast<u32>(x.d.size()));
+            w.U64(h.h);
+            w.Bytes(x.d.data(), x.d.size());
+        }
+    }
+    const std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) { if (error) *error = "cannot write " + tmp; return false; }
+    const bool ok = std::fwrite(w.d.data(), 1, w.d.size(), f) == w.d.size();
+    if (std::fclose(f) != 0 || !ok || std::rename(tmp.c_str(), path.c_str()) != 0) { // replaced in one step
+        std::remove(tmp.c_str());
+        if (error) *error = "cannot write " + path;
+        return false;
+    }
+    return true;
+}
+
+bool ShaderCache::Load(const std::string& path, std::string* reason) {
+    auto fail = [&](const std::string& why) {
+        if (reason) *reason = why;
+        std::lock_guard<std::mutex> l(lock_);
+        ++stats_.rejected_files;
+        return false;
+    };
+    std::vector<u8> d;
+    {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) { if (reason) *reason = "no cache file"; return false; }
+        u8 buf[65536];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) d.insert(d.end(), buf, buf + n);
+        std::fclose(f);
+    }
+    Reader r{d};
+    if (r.U32() != kMagic || !r.ok) return fail("not a NEXUS shader cache");
+    if (const u32 v = r.U32(); v != kFormat) return fail("cache format " + std::to_string(v) + ", expected " + std::to_string(kFormat));
+    if (const u32 v = r.U32(); v != config_.compiler_version)
+        return fail("written by compiler version " + std::to_string(v) + ", this is " + std::to_string(config_.compiler_version));
+    if (const u32 v = r.U32(); v != static_cast<u32>(config_.denorm)) return fail("written for another denormal mode");
+    if (const std::string dev = r.Str(4096); !r.ok || dev != config_.device) return fail("written for another device (" + dev + ")");
+    const u32 count = r.U32();
+    if (!r.ok) return fail("truncated header");
+    u32 loaded = 0;
+    std::string stopped;
+    for (u32 k = 0; k < count; ++k) {
+        const u64 key = r.U64();
+        const u32 size = r.U32();
+        const u64 sum = r.U64();
+        if (!r.ok || size > d.size() - r.at) { stopped = "truncated at entry " + std::to_string(k); break; }
+        Hash h;
+        h.Bytes(d.data() + r.at, size);
+        if (h.h != sum) { stopped = "checksum mismatch at entry " + std::to_string(k); break; }
+        std::vector<u8> payload(d.begin() + static_cast<long>(r.at), d.begin() + static_cast<long>(r.at + size));
+        r.at += size;
+        Reader x{payload};
+        auto e = std::make_shared<CompiledShader>();
+        e->stage = static_cast<SpirvStage>(x.U32());
+        for (AttrType& t : e->iface.vertex_input) t = static_cast<AttrType>(x.U32());
+        for (AttrType& t : e->iface.color_output) t = static_cast<AttrType>(x.U32());
+        e->iface.cbuf_binding_base = x.U32();
+        const u32 gn = x.U32();
+        if (!x.ok || gn > payload.size()) { stopped = "bad entry " + std::to_string(k); break; }
+        e->guest.resize(gn);
+        x.Take(e->guest.data(), gn);
+        const u32 sn = x.U32();
+        if (!x.ok || sn > payload.size() / 4) { stopped = "bad entry " + std::to_string(k); break; }
+        e->spirv.resize(sn);
+        x.Take(e->spirv.data(), sn * 4ull);
+        e->error = x.Str(1 << 16);
+        if (!x.ok || x.at != payload.size()) { stopped = "bad entry " + std::to_string(k); break; }
+        // the key must be what this configuration computes for the entry (otherwise it is stale)
+        if (Key(config_, e->stage, e->guest, e->iface) != key) { stopped = "stale key at entry " + std::to_string(k); break; }
+        if (e->Ok() && !CheckSpirvStructure(e->spirv).empty()) { stopped = "invalid SPIR-V at entry " + std::to_string(k); break; }
+        std::lock_guard<std::mutex> l(lock_);
+        bool present = false;
+        auto [lo, hi] = entries_.equal_range(key);
+        for (auto it = lo; it != hi; ++it) present |= it->second->guest == e->guest && it->second->stage == e->stage && SameIface(it->second->iface, e->iface);
+        if (!present) entries_.emplace(key, std::move(e));
+        ++loaded;
+    }
+    {
+        std::lock_guard<std::mutex> l(lock_);
+        stats_.loaded += loaded;
+    }
+    if (!stopped.empty()) { if (reason) *reason = stopped + " (" + std::to_string(loaded) + " entries before it loaded)"; return loaded > 0; }
+    if (reason) *reason = std::to_string(loaded) + " entries loaded";
+    return true;
+}
+
+} // namespace nexus::gpu::shader

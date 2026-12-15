@@ -305,11 +305,11 @@ static void Channel(u32 map_fd, u32 as_fd) {
     nx_read(pbm + 0x1100, i2m, 8);
     CHECK(sem == 0xC0FFEE && i2m[0] == 0x11223344 && i2m[1] == 0x55667788, "the GPU wrote guest memory (semaphore %x, inline data %x %x)", sem, i2m[0], i2m[1]);
     CHECK(nvioctlNvhostCtrl_SyncptRead(ctrl, pf.id, &v) == 0 && v == pf.value, "the submission's fence is reached");
-    // a draw: the command processor stops at the first method that needs the renderer
-    const u32 draw[] = {INC(0, 0x1618, 1), 4};
+    // a draw (BEGIN, DRAW_VERTEX_ARRAY, END) with no shader programs set up stops the channel with a gap
+    const u32 draw[] = {INC(0, 0x1618, 1), 4, INC(0, 0xD78, 1), 3, INC(0, 0x1614, 1), 0};
     nx_write(pbm + 0x200, draw, sizeof draw);
-    pe.desc = ((gva + 0x200) & 0xFFFFFFFC) | ((((gva + 0x200) >> 32) & 0xFF) << 32) | ((u64)2 << 42);
-    CHECK(nvioctlChannel_SubmitGpfifo(fd, &pe, 1, 2, &pf) == NV_GAP, "BEGIN (a draw) is a NEXUS gap until the renderer exists");
+    pe.desc = ((gva + 0x200) & 0xFFFFFFFC) | ((((gva + 0x200) >> 32) & 0xFF) << 32) | ((u64)6 << 42);
+    CHECK(nvioctlChannel_SubmitGpfifo(fd, &pe, 1, 2, &pf) == NV_GAP, "a draw without shader programs is a NEXUS gap");
 #undef INC
 #undef NONINC
     nvioctl_gpfifo_entry e;

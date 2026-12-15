@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS renderer interface: what the Maxwell 3D engine hands over for each draw, after it has read
+// the shader programs from GPU memory and compiled them with NEXUS's shader compiler. The Vulkan
+// renderer (GPU step E) implements it; tests implement it to observe draws. Original NEXUS code.
+#pragma once
+
+#include <array>
+#include <memory>
+#include <string>
+
+#include "common/types.h"
+#include "gpu/shader/cache.h"
+
+namespace nexus::gpu {
+
+class AddressSpace;
+
+struct ConstantBufferBinding {
+    bool valid = false;
+    u64 address = 0; // GPU virtual address
+    u32 size = 0;    // bytes
+};
+
+struct DrawStage {
+    bool enabled = false;
+    shader::SpirvStage stage = shader::SpirvStage::Vertex;
+    u64 program_address = 0;                              // the program's header
+    std::shared_ptr<const shader::CompiledShader> shader; // compiled (Ok()) for every enabled stage
+    u32 binding_group = 0;
+    std::array<ConstantBufferBinding, 18> cbufs{};        // the group's constant buffers by shader slot
+};
+
+struct DrawCall {
+    u32 topology = 0;          // BEGIN_OP / the packed draw's TOPOLOGY (NVB197 numbering)
+    u32 first_vertex = 0, vertex_count = 0;
+    u32 instance = 0;          // instance id of this draw (BEGIN_INSTANCE_ID first/subsequent)
+    std::array<DrawStage, 6> stages{}; // pipeline slots: 0 vertex A, 1 vertex B, 2 tessellation init,
+                                       // 3 tessellation, 4 geometry, 5 pixel
+};
+
+class Renderer {
+public:
+    virtual ~Renderer() = default;
+    // Carries out the draw. Returns an empty string, or what NEXUS cannot do yet (the channel then
+    // stops with that gap).
+    virtual std::string Draw(const DrawCall& draw, AddressSpace& as) = 0;
+};
+
+} // namespace nexus::gpu

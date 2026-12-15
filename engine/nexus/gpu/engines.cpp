@@ -11,6 +11,9 @@
 
 #include "gpu/block_linear.h"
 #include "gpu/gpu.h"
+#include "gpu/renderer.h"
+#include "gpu/shader/cache.h"
+#include "gpu/shader/cfg.h"
 
 namespace nexus::gpu {
 
@@ -320,6 +323,65 @@ public:
     Exec EndOfSegment(Ctx& c) override { return FlushMacro(c); }
 
 private:
+    // A draw: reads the enabled pipeline stages' programs from GPU memory (SET_PROGRAM_REGION_A/B +
+    // SET_PIPELINE_PROGRAM(j): the 80-byte header, then the code), compiles them through the
+    // shader cache and hands the draw to the renderer.
+    Exec Draw(u32 topology, u32 first, u32 count, Ctx& c) {
+        DrawCall d;
+        d.topology = topology;
+        d.first_vertex = first;
+        d.vertex_count = count;
+        d.instance = instance_;
+        if (!c.gpu.shader_cache) c.gpu.shader_cache = std::make_shared<shader::ShaderCache>();
+        const u64 region = (u64{regs_[0x1608 / 4] & 0xFF} << 32) | regs_[0x160C / 4];
+        static const char* kSlot[6] = {"vertex A", "vertex", "tessellation init", "tessellation", "geometry", "pixel"};
+        std::string summary;
+        for (u32 j = 0; j < 6; ++j) {
+            const u32 sh = regs_[(0x2000 + j * 64) / 4]; // SET_PIPELINE_SHADER(j): ENABLE 0:0, TYPE 7:4
+            if (!Bits(sh, 0, 0)) continue;
+            const u32 type = Bits(sh, 7, 4);
+            if (j == 0 || type == 0) return c.Gap("draw: vertex program A (VERTEX_CULL_BEFORE_FETCH) is not supported yet");
+            if (type != 1 && type != 5) return c.Gap(std::string("draw: a ") + kSlot[j] + " program: tessellation and geometry shaders are not translated yet");
+            DrawStage& st = d.stages[j];
+            st.enabled = true;
+            st.stage = type == 1 ? shader::SpirvStage::Vertex : shader::SpirvStage::Fragment;
+            st.program_address = region + regs_[(0x2004 + j * 64) / 4]; // SET_PIPELINE_PROGRAM(j)
+            st.binding_group = Bits(regs_[(0x2010 + j * 64) / 4], 2, 0);   // SET_PIPELINE_BINDING(j)
+            if (st.binding_group >= 5) return c.Gap("GPU channel error: binding group " + std::to_string(st.binding_group));
+            st.cbufs = cbuf_bind_[st.binding_group];
+            std::vector<u8> guest;
+            std::string why;
+            if (!ReadProgram(c.as, st.program_address, guest, why)) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + why);
+            shader::StageInterface iface; // vertex input and colour output types come with the renderer (step E): float for now
+            iface.cbuf_binding_base = j * 18;
+            st.shader = c.gpu.shader_cache->Get(st.stage, guest, iface);
+            if (!st.shader->Ok()) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + st.shader->error);
+            summary += std::string(summary.empty() ? "" : ", ") + kSlot[j] + " " + Hex(st.program_address);
+        }
+        if (!d.stages[1].enabled) return c.Gap("draw without a vertex program");
+        if (!c.gpu.renderer) return c.Gap("draw: shaders compiled (" + summary + "), but no renderer is attached yet (GPU step E)");
+        if (std::string e = c.gpu.renderer->Draw(d, c.as); !e.empty()) return c.Gap("draw: " + e);
+        return Exec::Done;
+    }
+    // The header and the code up to the end of the last instruction the control-flow analysis
+    // reaches (rounded up to a whole scheduling group); at most 1 MiB of code.
+    static bool ReadProgram(AddressSpace& as, u64 addr, std::vector<u8>& out, std::string& why) {
+        shader::CodeReader read = [&as, addr](u32 o, u64& w) { return as.Read(addr + shader::ShaderHeader::kSize + o, &w, 8); };
+        const shader::Cfg cfg = shader::BuildCfg(read, 8, 1u << 20);
+        u32 end = 0;
+        for (const shader::Block& b : cfg.blocks) end = std::max(end, b.end);
+        if (!cfg.error.empty()) end = std::max(end, cfg.error_offset + 8); // the compiler reports the error from these bytes
+        end = (end + 31) & ~31u;
+        out.resize(shader::ShaderHeader::kSize + end);
+        if (!as.Read(addr, out.data(), out.size())) { why = "unmapped GPU memory"; return false; }
+        return true;
+    }
+
+    bool in_draw_ = false;
+    u32 topology_ = 0, instance_ = 0;
+    std::vector<std::pair<u32, u32>> ranges_;
+    std::array<std::array<ConstantBufferBinding, 18>, 5> cbuf_bind_{};
+
     Exec FlushMacro(Ctx& c) {
         if (!pending_) return Exec::Done;
         pending_ = false;
@@ -348,6 +410,41 @@ private:
             return Exec::Done;
         }
         case 0x238C: cb_offset_ = v; return Exec::Done; // LOAD_CONSTANT_BUFFER_OFFSET
+        case 0x1618: // BEGIN: OP 15:0, INSTANCE_ID 27:26 (first, subsequent, unchanged)
+            if (in_draw_) return c.Gap("GPU channel error: BEGIN inside BEGIN/END");
+            in_draw_ = true;
+            topology_ = Bits(v, 15, 0);
+            ranges_.clear();
+            if (Bits(v, 27, 26) == 0) instance_ = 0;
+            else if (Bits(v, 27, 26) == 1) ++instance_;
+            if (Bits(v, 30, 29)) return c.Gap("BEGIN split mode " + std::to_string(Bits(v, 30, 29)) + " (open begin/end)");
+            return Exec::Done;
+        case 0xD78: // DRAW_VERTEX_ARRAY: COUNT, from SET_VERTEX_ARRAY_START
+            if (!in_draw_) return c.Gap("GPU channel error: DRAW_VERTEX_ARRAY outside BEGIN/END");
+            ranges_.push_back({regs_[0xD74 / 4], v});
+            return Exec::Done;
+        case 0x1614: { // END
+            if (!in_draw_) return c.Gap("GPU channel error: END without BEGIN");
+            in_draw_ = false;
+            for (auto [first, count] : ranges_)
+                if (const Exec e = Draw(topology_, first, count, c); e != Exec::Done) return e;
+            return Exec::Done;
+        }
+        case 0x1214: case 0x1218: // DRAW_VERTEX_ARRAY_BEGIN_END_INSTANCE_FIRST / _SUBSEQUENT: START 15:0, COUNT 27:16, TOPOLOGY 31:28
+            instance_ = m == 0x1214 ? 0 : instance_ + 1;
+            return Draw(Bits(v, 31, 28), Bits(v, 15, 0), Bits(v, 27, 16), c);
+        default: break;
+        }
+        if (m >= 0x2410 && m < 0x2410 + 5 * 32 && (m - 0x2410) % 32 == 0) { // BIND_GROUP_CONSTANT_BUFFER(j): VALID 0:0, SHADER_SLOT 8:4
+            const u32 j = (m - 0x2410) / 32, slot = Bits(v, 8, 4);
+            if (slot >= 18) return c.Gap("GPU channel error: constant buffer slot " + std::to_string(slot));
+            ConstantBufferBinding& b = cbuf_bind_[j][slot];
+            b.valid = Bits(v, 0, 0);
+            b.address = (u64{regs_[0x2384 / 4] & 0xFF} << 32) | regs_[0x2388 / 4]; // SET_CONSTANT_BUFFER_SELECTOR_B/C
+            b.size = Bits(regs_[0x2380 / 4], 16, 0);                               // SET_CONSTANT_BUFFER_SELECTOR_A
+            return Exec::Done;
+        }
+        switch (m) {
         case 0x1B0C: return ReportSemaphore(v, c);     // SET_REPORT_SEMAPHORE_D
         default: break;
         }

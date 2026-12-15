@@ -292,11 +292,14 @@ void ThreeD() {
     r.OneInc(0, 0x3800 + 3 * 8, {u32(kData + 0xA8), 1, 2});
     CHECK(!r.Submit(r.ch, gap) && gap.find("parameters unused") != std::string::npos, "unused macro parameters: channel error");
 
-    // drawing stops with a gap that names the method
+    // a draw with no shader program configured stops with a gap that says so (draws with programs:
+    // test_gpu_draw)
     Rig d;
     d.Inc(0, 0x000, {0xB197});
     d.Inc(0, 0x1618, {4}); // BEGIN
-    CHECK(!d.Submit(d.ch, gap) && gap.find("BEGIN") != std::string::npos && gap.find("renderer") != std::string::npos, "BEGIN: gap naming the method");
+    d.Inc(0, 0xD78, {3});  // DRAW_VERTEX_ARRAY
+    d.Inc(0, 0x1614, {0}); // END
+    CHECK(!d.Submit(d.ch, gap) && gap.find("draw without a vertex program") != std::string::npos, "draw without programs: gap (%s)", gap.c_str());
     Rig k;
     k.Inc(0, 0x000, {0xB1C0});
     k.Inc(0, 0x2BC, {1}); // SEND_SIGNALING_PCAS_B (launch)

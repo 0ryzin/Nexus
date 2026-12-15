@@ -25,6 +25,9 @@
 
 #include "common/guest_memory.h"
 #include "common/types.h"
+
+namespace nexus::gpu::shader { class ShaderCache; }
+namespace nexus::gpu { class Renderer; }
 #include "gpu/engines.h"
 
 namespace nexus::gpu {
@@ -183,6 +186,10 @@ public:
     void RemoveChannel(Channel* ch);
     // GPU time in nanoseconds (semaphore timestamps); set by the host.
     std::function<u64()> clock_ns;
+    // Shader compilation for draws (created on first use with the default configuration unless set)
+    // and the renderer draws go to (none: draws stop the channel with a gap naming what is missing).
+    std::shared_ptr<shader::ShaderCache> shader_cache;
+    Renderer* renderer = nullptr;
     std::mutex lock;
 
 private:

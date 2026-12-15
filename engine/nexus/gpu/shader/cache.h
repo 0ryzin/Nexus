@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS shader cache. Original NEXUS code.
+//
+// A compiled shader is identified by everything its SPIR-V depends on:
+//   - the guest program's bytes, exactly (the 80-byte header and the code up to the end of the
+//     last instruction the control-flow analysis reached, rounded to a scheduling group);
+//   - the stage and the StageInterface (vertex input and colour output types, bindings);
+//   - the configuration: compiler version, denormal mode, and the device identity (driver and
+//     device names and versions, as the renderer reports them).
+// The key is a 64-bit hash of all that, but a hit also compares the stored guest bytes and
+// interface, so a collision can only cost a miss, never a wrong shader.
+//
+// Persistence: one file per configuration. The file header holds the format version and the
+// configuration; a file written by another compiler version, denormal mode or device is not
+// loaded (invalidated, with the reason). Each entry carries a checksum; a corrupt or truncated
+// entry stops the load and what follows it is discarded. Shaders the compiler refused are cached
+// too (with their reason), so a game does not pay for the refusal again in the same version.
+#pragma once
+
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "gpu/shader/spirv.h"
+
+namespace nexus::gpu::shader {
+
+// Bump whenever translation, optimisation or emission change what is generated.
+constexpr u32 kShaderCompilerVersion = 1;
+
+struct CompiledShader {
+    SpirvStage stage = SpirvStage::Vertex;
+    StageInterface iface;
+    std::vector<u8> guest;   // header + code, as read from GPU memory
+    std::vector<u32> spirv;  // empty when refused
+    std::string error;       // why the program was refused (empty when compiled)
+    bool Ok() const { return error.empty(); }
+};
+
+struct CacheConfig {
+    u32 compiler_version = kShaderCompilerVersion;
+    DenormMode denorm = DenormMode::Preserve;
+    std::string device; // e.g. "llvmpipe (LLVM 22.1.2) driver 0x6802004"
+};
+
+// Compiles a graphics program (stage, guest bytes: header then code). Exposed for the tools and
+// tests; the cache calls it on a miss.
+CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, DenormMode denorm);
+
+class ShaderCache {
+public:
+    explicit ShaderCache(CacheConfig config = {}) : config_(std::move(config)) {}
+
+    // The compiled shader for these bytes, from the cache or compiled now.
+    std::shared_ptr<const CompiledShader> Get(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface);
+
+    // Persistence. Load returns false (with the reason) when nothing could be used; entries
+    // already in memory stay. Save writes every entry.
+    bool Save(const std::string& path, std::string* error = nullptr) const;
+    bool Load(const std::string& path, std::string* reason = nullptr);
+
+    struct Stats { u64 hits = 0, misses = 0, loaded = 0, rejected_files = 0, collisions = 0; };
+    Stats stats() const { std::lock_guard<std::mutex> l(lock_); return stats_; }
+    size_t size() const { std::lock_guard<std::mutex> l(lock_); return entries_.size(); }
+    const CacheConfig& config() const { return config_; }
+
+    static u64 Key(const CacheConfig& c, SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface);
+
+private:
+    CacheConfig config_;
+    mutable std::mutex lock_;
+    std::multimap<u64, std::shared_ptr<const CompiledShader>> entries_;
+    Stats stats_;
+};
+
+} // namespace nexus::gpu::shader

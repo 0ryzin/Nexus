@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS GPU: draws through the command processor. Pushbuffers set up the program region, the
+// pipeline stages and constant buffers, then draw; the 3D engine reads the programs from GPU
+// memory, compiles them with NEXUS's shader compiler (through the shader cache) and passes the
+// draw to a recording renderer. Everything that cannot be drawn stops the channel with a gap.
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
+#include <memory>
+#include <vector>
+
+#include "gpu/gpu.h"
+#include "gpu/renderer.h"
+#include "shader_programs.h"
+
+using namespace nexus;
+using namespace nexus::gpu;
+
+static int checks, failures;
+#define CHECK(c, ...) do { ++checks; if (!(c)) { ++failures; std::printf("FAIL " __VA_ARGS__); std::printf("\n"); } } while (0)
+
+namespace {
+
+constexpr u64 kCpu = 0x10000000, kSize = 0x100000;
+constexpr u64 kGpu = 0x100000000;
+constexpr u64 kRegion = kGpu + 0x80000; // program region
+constexpr u64 kCbuf = kGpu + 0xC0000;
+
+struct Recorder : Renderer {
+    std::vector<DrawCall> draws;
+    std::string fail;
+    std::string Draw(const DrawCall& d, AddressSpace&) override { draws.push_back(d); return fail; }
+};
+
+struct Rig {
+    std::shared_ptr<FlatMemory> mem = std::make_shared<FlatMemory>(kCpu, kSize);
+    Gpu gpu;
+    Channel ch;
+    u64 pb = kGpu, pb_start = kGpu;
+    std::vector<GpfifoEntry> entries;
+    Recorder rec;
+    Rig() {
+        auto as = std::make_shared<AddressSpace>();
+        as->Configure(0x20000, 0x1000000, 0x100000000, 1ull << 40);
+        as->Reserve(kSize, 0x20000, 0, true, kGpu);
+        as->Map(mem, kCpu, kSize, 0x20000, 0, true, kGpu);
+        ch.address_space = as;
+        ch.classes = {0xB197};
+        gpu.AddChannel(&ch);
+        gpu.clock_ns = [] { return u64{1}; };
+        gpu.renderer = &rec;
+        Inc(0x000, {0xB197});
+    }
+    void W(u32 w) { mem->Write(kCpu + (pb - kGpu), &w, 4); pb += 4; }
+    void Inc(u32 method, std::initializer_list<u32> d) { W((1u << 29) | (u32(d.size()) << 16) | (method / 4)); for (u32 v : d) W(v); }
+    bool Submit(std::string& gap) {
+        const u32 n = static_cast<u32>((pb - pb_start) / 4);
+        GpfifoEntry e;
+        e.raw = (pb_start & 0xFFFFFFFC) | (((pb_start >> 32) & 0xFF) << 32) | (u64{n} << 42);
+        pb_start = pb;
+        std::vector<GpfifoEntry> v{e};
+        return gpu.Submit(ch, v, false, gap) && gpu.Run(gap) && gap.empty();
+    }
+    void Put(u64 gpu_addr, const std::vector<u8>& b) { mem->Write(kCpu + (gpu_addr - kGpu), b.data(), b.size()); }
+    // stage slot j: program at region + offset, binding group
+    void Stage(u32 j, u32 type, u32 offset, u32 group) {
+        Inc(0x2000 + j * 64, {1u | (type << 4)});   // SET_PIPELINE_SHADER: enable, type
+        Inc(0x2004 + j * 64, {offset});             // SET_PIPELINE_PROGRAM
+        Inc(0x2010 + j * 64, {group});              // SET_PIPELINE_BINDING
+    }
+    void BindCbuf(u32 group, u32 slot, u64 addr, u32 size) {
+        Inc(0x2380, {size, u32(addr >> 32), u32(addr)}); // SET_CONSTANT_BUFFER_SELECTOR_A/B/C
+        Inc(0x2410 + group * 32, {1u | (slot << 4)});    // BIND_GROUP_CONSTANT_BUFFER
+    }
+    void Draw(u32 topology, u32 first, u32 count) {
+        Inc(0x1618, {topology}); // BEGIN
+        Inc(0xD74, {first});     // SET_VERTEX_ARRAY_START
+        Inc(0xD78, {count});     // DRAW_VERTEX_ARRAY
+        Inc(0x1614, {0});        // END
+    }
+};
+
+} // namespace
+
+int main() {
+    const auto vs = shader_programs::Vertex(), ps = shader_programs::Pixel();
+    {
+        Rig r;
+        r.Put(kRegion + 0x0, vs);
+        r.Put(kRegion + 0x400, ps);
+        r.Inc(0x1608, {u32(kRegion >> 32), u32(kRegion)}); // SET_PROGRAM_REGION_A/B
+        r.Stage(1, 1, 0x0, 0);                             // vertex, binding group 0
+        r.Stage(5, 5, 0x400, 4);                           // pixel, binding group 4
+        r.BindCbuf(4, 3, kCbuf, 0x100);
+        r.BindCbuf(0, 1, kCbuf + 0x100, 0x40);
+        r.Draw(4, 5, 3);
+        std::string gap;
+        CHECK(r.Submit(gap), "draw: %s", gap.c_str());
+        CHECK(r.rec.draws.size() == 1, "one draw reached the renderer");
+        if (!r.rec.draws.empty()) {
+            const DrawCall& d = r.rec.draws[0];
+            CHECK(d.topology == 4 && d.first_vertex == 5 && d.vertex_count == 3 && d.instance == 0, "draw parameters");
+            CHECK(d.stages[1].enabled && d.stages[1].stage == shader::SpirvStage::Vertex && d.stages[1].program_address == kRegion &&
+                  d.stages[1].shader && d.stages[1].shader->Ok() && !d.stages[1].shader->spirv.empty(), "vertex stage compiled");
+            CHECK(d.stages[5].enabled && d.stages[5].stage == shader::SpirvStage::Fragment && d.stages[5].program_address == kRegion + 0x400 &&
+                  d.stages[5].shader && d.stages[5].shader->Ok(), "pixel stage compiled");
+            CHECK(!d.stages[0].enabled && !d.stages[2].enabled && !d.stages[4].enabled, "other stages off");
+            CHECK(d.stages[5].binding_group == 4 && d.stages[5].cbufs[3].valid && d.stages[5].cbufs[3].address == kCbuf && d.stages[5].cbufs[3].size == 0x100,
+                  "pixel constant buffer 3");
+            CHECK(d.stages[1].cbufs[1].valid && d.stages[1].cbufs[1].address == kCbuf + 0x100 && !d.stages[1].cbufs[3].valid, "vertex constant buffer 1");
+            CHECK(shader::CheckSpirvStructure(d.stages[5].shader->spirv).empty(), "pixel SPIR-V structure");
+        }
+        CHECK(r.gpu.shader_cache && r.gpu.shader_cache->stats().misses == 2, "two programs compiled");
+        // the same draw again: served from the cache; then the packed form, instances first and subsequent
+        r.Draw(4, 0, 6);
+        r.Inc(0x1214, {(5u << 28) | (4u << 16) | 2});
+        r.Inc(0x1218, {(5u << 28) | (4u << 16) | 2});
+        CHECK(r.Submit(gap) && r.rec.draws.size() == 4, "three more draws: %s", gap.c_str());
+        CHECK(r.gpu.shader_cache->stats().misses == 2 && r.gpu.shader_cache->stats().hits == 6, "later draws hit the cache");
+        if (r.rec.draws.size() == 4)
+            CHECK(r.rec.draws[2].topology == 5 && r.rec.draws[2].first_vertex == 2 && r.rec.draws[2].vertex_count == 4 && r.rec.draws[2].instance == 0 &&
+                  r.rec.draws[3].instance == 1, "packed draws and instances");
+        // BEGIN with INSTANCE_ID first, then subsequent: instances 0 and 1
+        r.Inc(0x1618, {4}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0});
+        r.Inc(0x1618, {4 | (1u << 26)}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0});
+        CHECK(r.Submit(gap) && r.rec.draws.size() == 6 && r.rec.draws[4].instance == 0 && r.rec.draws[5].instance == 1, "BEGIN instance ids");
+        // the program changes in memory: recompiled
+        r.Put(kRegion, shader_programs::Vertex(0x77));
+        r.Draw(4, 0, 3);
+        CHECK(r.Submit(gap) && r.gpu.shader_cache->stats().misses == 3, "changed program recompiled: %s", gap.c_str());
+        // the renderer refuses: the channel stops with its reason
+        r.rec.fail = "blending mode 7 is not implemented";
+        r.Draw(4, 0, 3);
+        CHECK(!r.Submit(gap) && gap.find("blending mode 7") != std::string::npos, "renderer gap: %s", gap.c_str());
+    }
+    { // a program NEXUS cannot translate: the gap names the stage, the address and the instruction
+        Rig r;
+        r.Put(kRegion, vs);
+        r.Put(kRegion + 0x400, shader_programs::Pixel(true));
+        r.Inc(0x1608, {u32(kRegion >> 32), u32(kRegion)});
+        r.Stage(1, 1, 0, 0);
+        r.Stage(5, 5, 0x400, 4);
+        r.Draw(4, 0, 3);
+        std::string gap;
+        CHECK(!r.Submit(gap) && gap.find("pixel program at") != std::string::npos && gap.find("TEX.B") != std::string::npos && r.rec.draws.empty(),
+              "untranslatable program: %s", gap.c_str());
+    }
+    { // a geometry stage, and no renderer
+        Rig r;
+        r.Put(kRegion, vs);
+        r.Inc(0x1608, {u32(kRegion >> 32), u32(kRegion)});
+        r.Stage(1, 1, 0, 0);
+        r.Stage(4, 4, 0, 3);
+        r.Draw(4, 0, 3);
+        std::string gap;
+        CHECK(!r.Submit(gap) && gap.find("geometry") != std::string::npos, "geometry stage: %s", gap.c_str());
+        Rig n;
+        n.gpu.renderer = nullptr;
+        n.Put(kRegion, vs);
+        n.Inc(0x1608, {u32(kRegion >> 32), u32(kRegion)});
+        n.Stage(1, 1, 0, 0);
+        n.Draw(4, 0, 3);
+        CHECK(!n.Submit(gap) && gap.find("no renderer is attached") != std::string::npos && gap.find("vertex 0x") != std::string::npos,
+              "no renderer: %s", gap.c_str());
+    }
+    { // protocol errors
+        Rig r;
+        r.Inc(0x1614, {0}); // END without BEGIN
+        std::string gap;
+        CHECK(!r.Submit(gap) && gap.find("END without BEGIN") != std::string::npos, "END without BEGIN");
+        Rig s;
+        s.Inc(0x1618, {4 | (1u << 29)}); // split mode
+        CHECK(!s.Submit(gap) && gap.find("split mode") != std::string::npos, "BEGIN split mode");
+    }
+    std::printf("gpu draw: %d checks, %d failures\n", checks, failures);
+    return failures != 0;
+}
