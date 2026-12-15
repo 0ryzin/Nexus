@@ -4,10 +4,10 @@
 // translated, run on the IR interpreter (the expected result) and emitted as SPIR-V. A Vulkan
 // runner (tools/vk_shader_run.cpp) executes the modules, on lavapipe in CI, and compares.
 //
-//   shader_fuzz <out dir | -> <cases> <seed> [preserve|flush|device-flush]
-// The denormal mode selects the modules' execution mode and the interpreter's behaviour:
-// preserve and flush request that behaviour; device-flush requests nothing and expects the
-// device to flush (lavapipe supports neither request and was observed to flush).
+//   shader_fuzz <out dir | -> <cases> <seed> [preserve|flush|lavapipe]
+// The mode selects the modules' denormal request and the interpreter's behaviour: preserve and
+// flush request that behaviour; lavapipe requests nothing and models what lavapipe was observed
+// to do (denormals flushed at run time; Fma not fused).
 // The expected result is the unoptimised program's; the optimised program must give the same
 // result in the interpreter (checked here) and is the one emitted, so the GPU run covers both.
 // With "-" no files are written (the optimiser check alone, used by ctest).
@@ -158,6 +158,7 @@ int main(int argc, char** argv) {
     const std::string mode = argc > 4 ? argv[4] : "preserve";
     const bool flush = mode != "preserve";
     const DenormMode dm = mode == "preserve" ? DenormMode::Preserve : mode == "flush" ? DenormMode::Flush : DenormMode::Unspecified;
+    const bool unfused = mode == "lavapipe";
     int written = 0, refused = 0;
     unsigned long forwarded = 0, dead = 0, not_compared = 0;
     int undecidable = 0;
@@ -182,6 +183,7 @@ int main(int argc, char** argv) {
         for (u32 k = 0; k < 256; ++k) s.r[k] = init[k];
         for (u32 k = 0; k < 8; ++k) s.p[k] = init[256 + k];
         s.flush_denormals = flush;
+        s.unfused_fma = unfused;
         s.cbuf = [&cb](u32 i, u32 o) { return i < 2 && o < 256 ? cb[i * 64 + o / 4] : 0u; };
         ir::ThreadState s_opt = s;
         const ir::ThreadState init_state = s;

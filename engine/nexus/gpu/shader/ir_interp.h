@@ -28,6 +28,9 @@ struct ThreadState {
     // as on a device running modules emitted with DenormMode::Flush. Bit operations (negate,
     // absolute value), moves and selects are not affected.
     bool flush_denormals = false;
+    // FFma as a rounded multiply then a rounded add, as on devices whose GLSL.std.450 Fma is not
+    // fused (Vulkan allows it; lavapipe does it). Maxwell's FFMA is fused.
+    bool unfused_fma = false;
     std::function<void(u32 value, u32 bits)> trace; // debugging: called for every value defined
     u8 r_unspec[256] = {}; // per register and predicate: Unspec of its current value
     u8 p_unspec[8] = {};
