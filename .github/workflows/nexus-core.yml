@@ -133,9 +133,9 @@ jobs:
       - name: Random programs, spirv-val and lavapipe against the IR interpreter
         run: |
           export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
-          # lavapipe supports neither denormal request for 32-bit floats and does not fuse
-          # GLSL Fma (Vulkan allows both): its modules request nothing and are compared with the
-          # interpreter modelling that (observed behaviour, checked on every run). Preserve- and
+          # lavapipe supports neither denormal request for 32-bit floats and fuses GLSL Fma only
+          # sometimes (Vulkan allows both): its modules request nothing; denormals are modelled
+          # as flushed, and FFMA results (and what depends on them) are not compared there. Preserve- and
           # flush-mode modules, which GPUs run, are validated with spirv-val too.
           for seed in 1 2 3; do
             rm -rf fz fzp fzf && mkdir fz fzp fzf

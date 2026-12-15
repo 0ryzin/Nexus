@@ -52,14 +52,7 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
             case Opcode::GetCbuf: v[id] = s.cbuf ? s.cbuf(in.imm, v[a0]) : 0; break;
             case Opcode::FAdd: setf(id, f(a0) + f(a1)); break;
             case Opcode::FMul: setf(id, f(a0) * f(a1)); break;
-            case Opcode::FFma:
-                if (s.unfused_fma) {
-                    setf(id, f(a0) * f(a1));          // rounded (and flushed) product
-                    setf(id, f(id) + f(a2));
-                } else {
-                    setf(id, std::fma(f(a0), f(a1), f(a2)));
-                }
-                break;
+            case Opcode::FFma: setf(id, std::fma(f(a0), f(a1), f(a2))); break;
             case Opcode::FMin: case Opcode::FMax: { // a NaN operand is ignored; written out, as C leaves the sign of zero open
                 const float x = f(a0), y = f(a1);
                 const bool mn = in.op == Opcode::FMin;
@@ -107,6 +100,7 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
                 // a NaN operand gives a NaN (min/max: the other operand); arbitrary bits stay arbitrary
                 t[id] = worst == Arbitrary ? Arbitrary : nan ? AnyNaN : Exact;
                 // min/max of +0 and -0: which zero is not specified (SPIR-V NMin/NMax)
+                if (in.op == Opcode::FFma && s.fma_unspecified) t[id] = Arbitrary;
                 if ((in.op == Opcode::FMin || in.op == Opcode::FMax) && f(a0) == 0.0f && f(a1) == 0.0f &&
                     std::signbit(f(a0)) != std::signbit(f(a1)))
                     t[id] = Arbitrary;
