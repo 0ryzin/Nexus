@@ -267,8 +267,9 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
   - [x] Data-flow optimiser (forwarding, liveness, dead writes and values): 20,000 random
     programs give identical interpreter results; four planted bugs caught.
   - [x] SPIR-V generation (test compute entry point), spirv-val and a lavapipe differential in
-    CI (job shader-vulkan, software rendering). Found and fixed: a repeated decoration, and
-    lavapipe flushing denormals (modules now request preservation).
+    CI (job shader-vulkan, software rendering): 2,941 random programs agree with the IR
+    interpreter on `18786d1`. Found and fixed on the way: a repeated decoration, denormal
+    requests, NoContraction, signed-zero min/max in the interpreter, generator reproducibility.
   - [ ] Vertex/fragment entry points, shader cache, command-processor integration.
   - [ ] SPIR-V generation with spirv-val in CI; untranslated instructions reported.
   - [ ] Optimisation, cache foundations, command-processor integration.

@@ -16,6 +16,18 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+- **Shader compiler output differed from the IR on Vulkan** (15 Dec 2026, CI job shader-vulkan,
+  lavapipe). Found, in order: (1) an array type shared by two constant buffers decorated twice
+  (spirv-val); (2) no denormal request, so the driver flushed denormals that Maxwell keeps;
+  (3) float operations without `NoContraction`, which drivers may reassociate or fuse (case 476:
+  IEEE `c2ec4c46`, lavapipe `c2ec4c48`); (4) the interpreter's `fmin`/`fmax` left the sign of
+  zero to the C library, so its own results differed between GCC builds; (5) the random-program
+  generator was not reproducible across compilers (unspecified evaluation order,
+  `std::uniform_real_distribution`, floating-point contraction), which hid what CI saw. Each is
+  fixed; lavapipe's own behaviours outside the specification are listed in
+  `docs/stage2/SHADERS.md`. Lesson: a NaN- or zero-sign-sensitive comparison needs the IR to say
+  which bits it defines; the interpreter now tracks that per value.
+
 - **AArch32 VCVT fixed to float rounded with FPSCR's mode** (found 15 Dec 2026 by the QEMU
   differential, `a32_vs_qemu_3`). `VCVT.F32.S32/U32 Sd, Sd, #fbits` (and the F64 forms) always
   round to nearest even (Arm ARM: FixedToFP with FPRounding_TIEEVEN); NEXUS used FPSCR.RMode, so

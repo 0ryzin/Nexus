@@ -10,7 +10,7 @@ stages; this file describes what exists, not what is planned, except in "Next".
 | Control flow (`gpu/shader/cfg.*`) | Implemented, unit tested |
 | IR, translation, IR interpreter (`gpu/shader/ir*`, `translate.*`) | Implemented, unit tested; first instruction set (below) |
 | Data-flow optimiser (`gpu/shader/opt.*`) | Implemented, tested on random programs |
-| SPIR-V generation (`gpu/shader/spirv.*`), test compute entry point | Implemented, spirv-val in CI; differential on lavapipe in CI (see below for status) |
+| SPIR-V generation (`gpu/shader/spirv.*`), test compute entry point | Implemented; spirv-val and a random-program differential on lavapipe in CI, passing (software rendering) |
 | Vertex and fragment entry points, attributes | Designed (with ALD/AST/IPA) |
 | Shader cache, command-processor integration | Designed |
 | SPIR-V generation, validation, optimisation | Designed |
@@ -191,7 +191,14 @@ infinities and NaNs to be preserved (`SPV_KHR_float_controls`), as Maxwell does:
 report `shaderDenormPreserveFloat32` and `shaderSignedZeroInfNanPreserveFloat32`.
 
 One looseness remains: `GLSL.std.450 Fma` need not round once. GPUs implement it as a fused
-operation, as Maxwell's FFMA is; a device that does not would differ in the last bit.
+operation, as Maxwell's FFMA is; lavapipe fuses it only in some programs. Emulating a fused
+operation on such devices is an open item for the renderer.
+
+Every float add, multiply, fma, divide and min/max carries `NoContraction`, so drivers neither
+fuse a Maxwell FMUL with a following FADD nor reassociate. `EmitSpirv` takes a `DenormMode`:
+`Preserve` (the default, Maxwell's behaviour), `Flush` (for devices that can only flush), or
+`Unspecified` (devices supporting neither request; then denormal behaviour is the driver's, a
+difference the renderer must report).
 
 The only entry point so far is a test compute shader: binding 0 is a storage buffer holding
 the 256 registers, 8 predicates and an exit word, which the module loads, runs and writes back;
@@ -200,17 +207,39 @@ come with the attribute instructions.
 
 ### Validation on Vulkan (CI job `shader-vulkan`; software rendering, not GPU hardware)
 
-1. `spirv-val --target-env vulkan1.1` on every module the unit test writes and on 3 × 1,000
-   random programs from `tools/shader_fuzz`.
-2. `tools/vk_shader_run` runs each random program on Mesa lavapipe (llvmpipe) and compares the
-   registers, predicates and exit kind with the IR interpreter's (a NaN matches any NaN).
+1. `spirv-val --target-env vulkan1.1` on every module the unit test writes and on 3 × 3,000
+   random-program modules from `tools/shader_fuzz` (preserve, flush and lavapipe modes).
+2. `tools/vk_shader_run` runs the random programs on Mesa lavapipe (llvmpipe) and compares
+   registers, predicates and exit kind with the IR interpreter, bit for bit (a NaN matches a
+   NaN). Values the IR leaves undefined are not compared and are counted: NaN bits used by
+   integer operations, and the sign of min/max of +0 and -0. A case whose control flow depends
+   on such a value is skipped and counted.
 
-First run (15 Dec, commit `1b5d951`): `spirv-val` found the array type shared by two constant
-buffers decorated twice (fixed; the structural self-check now rejects repeated decorations).
-Second run (`b14a076`): all 1,000 modules valid; on lavapipe, results differed in a number of
-programs, every difference traced to denormals being flushed by the driver (denormal results
-read as zero, comparisons against flushed values, infinity times a flushed denormal giving NaN).
-Fixed by the float-controls execution modes (`4c9fe81`).
+Result for `18786d1` (CI run of 15 Dec 2026): 2,941 programs over three seeds, no differences;
+about 1,100 register/predicate values per seed not compared; 8,933 modules valid.
+
+lavapipe is not a model GPU, and three of its behaviours are left out of the comparison in
+its mode (`shader_fuzz ... lavapipe`), all within what Vulkan allows or observed deviations:
+
+- It supports neither denormal request for 32-bit floats; it flushes at run time but its
+  constant folding keeps denormals. Its modules request nothing, and float operations that read
+  or produce denormals are not compared there.
+- Its `GLSL.std.450 Fma` is fused in some programs and not in others (Vulkan allows either), so
+  FFMA results are not compared there.
+- It returned +0 for max(-inf, -0) and max(NaN, -0), where SPIR-V gives -0, even with the
+  operations marked exact; zero results of min/max are not compared there (to investigate).
+
+What these runs found in NEXUS's compiler, in order: a repeated ArrayStride decoration; no
+denormal request (Maxwell keeps denormals, drivers may flush: modules now request
+preservation, or flushing on devices that only support that); missing `NoContraction` (drivers
+may fuse or reassociate float operations: every float operation now carries it); and the
+interpreter's own `fmin`/`fmax` leaving the sign of zero to the C library. The random-program
+generator was also made reproducible across C++ libraries and compilers (cases seen in CI can
+be rebuilt locally; `NEXUS_FUZZ_DUMP=<case>` prints one in detail).
+
+Not yet validated, and needing real GPUs: that GPU drivers fuse `Fma` as Maxwell's FFMA does;
+denormal preservation where the driver reports it; the approximate MUFU functions compared with
+the hardware's.
 
 ## envydis: reference only
 

@@ -12,6 +12,11 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   recognises every instruction of the Switch's graphics chip and its operands. It is checked
   against an independent disassembler on hundreds of thousands of instructions. Turning shaders
   into code a PC graphics card runs is the next part.
+- **NEXUS's shader compiler now produces Vulkan shaders.** For the first group of instructions
+  (floating-point and integer arithmetic, comparisons, moves, branches and loops), NEXUS turns
+  Switch shader code into Vulkan's shader format. Thousands of random test programs give the
+  same results in a software Vulkan driver as in NEXUS's own reference. This is not yet tested
+  on a graphics card, and no game shader runs yet.
 
 - **NEXUS's engine has started on the GPU.** Games can now open the graphics driver and set it up:
   graphics memory, GPU address spaces, synchronisation and command channels. Drawing is not done
