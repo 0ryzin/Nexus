@@ -31,9 +31,9 @@ pushes and can be started by hand on `engine-dev`.
 
 | Branch | Tip | Finding | Action |
 |---|---|---|---|
-| `android-dev` | `997981b` | Every commit is in `engine-dev` (its tip is an ancestor of `engine-dev`; `engine-dev` CI passed). | Deleted 15 Dec 2026 with the owner's approval. Android work will return on `mobile-dev`. |
-| `tmp-0911-linux` | `c0842f9` | Every commit is in `engine-dev` (it was the 0.9.11 Linux test branch). | Deleted 15 Dec 2026 with the owner's approval. |
-| `feature/qemu-mutation-check` | `c02866c` | Temporary: three deliberate AArch32 bugs on top of `engine-dev`, to prove `a32_vs_qemu` catches them. Its test code is identical to `engine-dev`'s; the bugs and the CI results are recorded in `docs/INDEPENDENT_ENGINE_PROGRESS.md`. | Deleted 15 Dec 2026 with the owner's approval. |
+| `android-dev` | `997981b` | Every commit is in `engine-dev` (its tip is an ancestor of `engine-dev`; `engine-dev` CI passed). | Approved for deletion 15 Dec 2026; **not yet deleted** (see below). Android work will return on `mobile-dev`. |
+| `tmp-0911-linux` | `c0842f9` | Every commit is in `engine-dev` (it was the 0.9.11 Linux test branch). | Approved for deletion 15 Dec 2026; **not yet deleted** (see below). |
+| `feature/qemu-mutation-check` | `c02866c` | Temporary: three deliberate AArch32 bugs on top of `engine-dev`, to prove `a32_vs_qemu` catches them. Its test code is identical to `engine-dev`'s; the bugs and the CI results are recorded in `docs/INDEPENDENT_ENGINE_PROGRESS.md`. | Approved for deletion 15 Dec 2026; **not yet deleted** (see below). |
 | `crash-symbolize` | `49785ae` | One commit not in any other branch, labelled by its author "throwaway branch, not for merging": it replaces `nexus-linux.yml` with a crash-decoding job. | Kept (unmerged work is not deleted). |
 | `build/engine-integration` | `6809358` (0.0.0) | On the history before the repository was restarted on 11 Nov 2026 (no common ancestor with `main`). Its files are all in `engine-dev` in later versions, except the 0.0.0 release notes. | Notes copied to `docs/releases/archive/`. Branch kept (its commits are not in the current history). |
 | `build/0.1.0` | `80796ea` (0.1.0) | Same old history; superseded except the 0.1.0 release notes. | Same as above. |
@@ -44,7 +44,14 @@ pages from that pattern.
 
 ## Cleanup of 15 Dec 2026
 
-Before deleting, each branch was checked: `android-dev` and `tmp-0911-linux` have tips that are
+The owner approved deleting `android-dev`, `tmp-0911-linux` and `feature/qemu-mutation-check`.
+The development session's attempt (`git push origin --delete ...`) was refused with HTTP 403 by
+the network proxy the session runs behind: branch deletion is not allowed from there, and the
+refusal was not worked around. **The three branches still exist.** The owner can delete them on
+GitHub (Branches page, or `git push origin --delete android-dev tmp-0911-linux
+feature/qemu-mutation-check` from their own clone); this table will then be updated to "Deleted".
+
+Before the attempt, each branch was checked: `android-dev` and `tmp-0911-linux` have tips that are
 ancestors of `engine-dev` (`git merge-base --is-ancestor`), so every commit is kept in
 `engine-dev`'s history. `feature/qemu-mutation-check` differed from `engine-dev` only by the three
 planted bugs, which are recorded with the CI runs that caught them. The tips are recorded above,
