@@ -366,13 +366,13 @@ private:
             case O::FAdd: v = Exact(Op(OpFAdd, ft, {A(0), A(1)})); break;
             case O::FMul: v = Exact(Op(OpFMul, ft, {A(0), A(1)})); break;
             case O::FFma: v = Exact(Ext(GlslFma, ft, {A(0), A(1), A(2)})); break;
-            case O::FMin: v = Ext(GlslNMin, ft, {A(0), A(1)}); break;
-            case O::FMax: v = Ext(GlslNMax, ft, {A(0), A(1)}); break;
+            case O::FMin: v = Exact(Ext(GlslNMin, ft, {A(0), A(1)})); break; // exact: keeps signed zeros through driver optimisation
+            case O::FMax: v = Exact(Ext(GlslNMax, ft, {A(0), A(1)})); break;
             case O::FNeg: v = SignBit(A(0), false); break;
             case O::FAbs: v = SignBit(A(0), true); break;
             case O::FSaturate: {
                 const u32 pos = Op(OpFOrdGreaterThan, bt, {A(0), m.ConstF(0.0f)});
-                v = Op(OpSelect, ft, {pos, Ext(GlslNMin, ft, {A(0), m.ConstF(1.0f)}), m.ConstF(0.0f)});
+                v = Op(OpSelect, ft, {pos, Exact(Ext(GlslNMin, ft, {A(0), m.ConstF(1.0f)})), m.ConstF(0.0f)});
                 break;
             }
             case O::FRcp: v = Exact(Op(OpFDiv, ft, {m.ConstF(1.0f), A(0)})); break;
