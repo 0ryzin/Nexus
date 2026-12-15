@@ -85,6 +85,30 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
             case Opcode::ShrU: v[id] = v[a1] >= 32 ? 0 : v[a0] >> v[a1]; break;
             case Opcode::ShrS: v[id] = static_cast<u32>(static_cast<i32>(v[a0]) >> (v[a1] >= 32 ? 31 : v[a1])); break;
             case Opcode::ICmp: v[id] = EvalIcmp(in.imm, v[a0], v[a1]); break;
+            case Opcode::IMul: v[id] = v[a0] * v[a1]; break;
+            case Opcode::Popc: v[id] = static_cast<u32>(std::popcount(v[a0])); break;
+            case Opcode::FindMsb: {
+                const u32 x = (in.imm && static_cast<i32>(v[a0]) < 0) ? ~v[a0] : v[a0];
+                v[id] = x ? 31u - static_cast<u32>(std::countl_zero(x)) : 0xFFFFFFFFu;
+                break;
+            }
+            case Opcode::CvtSToF: setf(id, static_cast<float>(static_cast<i32>(v[a0]))); break;
+            case Opcode::CvtUToF: setf(id, static_cast<float>(v[a0])); break;
+            case Opcode::CvtFToS: {
+                const float x = f(a0);
+                v[id] = std::isnan(x) ? 0u : x >= 2147483648.0f ? 0x7FFFFFFFu : x < -2147483648.0f ? 0x80000000u : static_cast<u32>(static_cast<i32>(x));
+                break;
+            }
+            case Opcode::CvtFToU: {
+                const float x = f(a0);
+                v[id] = std::isnan(x) || x <= -1.0f ? 0u : x >= 4294967296.0f ? 0xFFFFFFFFu : x < 0.0f ? 0u : static_cast<u32>(x);
+                break;
+            }
+            case Opcode::FRound: {
+                const float x = f(a0);
+                setf(id, in.imm == 0 ? std::nearbyint(x) : in.imm == 1 ? std::floor(x) : in.imm == 2 ? std::ceil(x) : std::trunc(x));
+                break;
+            }
             case Opcode::BitcastToF32: case Opcode::BitcastToU32: v[id] = v[a0]; break;
             case Opcode::Select: v[id] = v[a0] ? v[a1] : v[a2]; break;
             case Opcode::LAnd: v[id] = v[a0] && v[a1]; break;
@@ -106,19 +130,20 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
             case Opcode::SetOutput: s.out_unspec[in.imm] = t[a0]; break;
             case Opcode::GetCbuf: t[id] = worst ? Arbitrary : Exact; break;
             case Opcode::FAdd: case Opcode::FMul: case Opcode::FFma: case Opcode::FRcp: case Opcode::FRsq: case Opcode::FLog2:
-            case Opcode::FSqrt: case Opcode::FMin: case Opcode::FMax:
+            case Opcode::FSqrt: case Opcode::FMin: case Opcode::FMax: case Opcode::FRound: case Opcode::CvtSToF: case Opcode::CvtUToF:
                 // a NaN operand gives a NaN (min/max: the other operand); arbitrary bits stay arbitrary
                 t[id] = worst == Arbitrary ? Arbitrary : nan ? AnyNaN : Exact;
                 // min/max of +0 and -0: which zero is not specified (SPIR-V NMin/NMax)
                 if (in.op == Opcode::FFma && s.fma_unspecified) t[id] = Arbitrary;
                 if ((in.op == Opcode::FMin || in.op == Opcode::FMax) && s.minmax_zero_sign_unspecified && (v[id] & 0x7FFFFFFFu) == 0)
                     t[id] = Arbitrary;
-                if (s.denormals_unspecified && (Denormal(v[id]) || AnyDenormalInput(in, v))) t[id] = Arbitrary;
+                if (s.denormals_unspecified && in.op != Opcode::CvtSToF && in.op != Opcode::CvtUToF && (Denormal(v[id]) || AnyDenormalInput(in, v)))
+                    t[id] = Arbitrary; // (integer-to-float conversions read integers)
                 if ((in.op == Opcode::FMin || in.op == Opcode::FMax) && f(a0) == 0.0f && f(a1) == 0.0f &&
                     std::signbit(f(a0)) != std::signbit(f(a1)))
                     t[id] = Arbitrary;
                 break;
-            case Opcode::FSaturate: case Opcode::FCmp:
+            case Opcode::FSaturate: case Opcode::FCmp: case Opcode::CvtFToS: case Opcode::CvtFToU: // NaN gives a defined result
                 t[id] = worst == Arbitrary ? Arbitrary : Exact; // NaN: 0 / unordered
                 if (s.denormals_unspecified && AnyDenormalInput(in, v)) t[id] = Arbitrary;
                 break;

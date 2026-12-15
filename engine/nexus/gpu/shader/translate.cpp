@@ -266,6 +266,231 @@ public:
         return true;
     }
 
+    // ---- integer, logic and conversion instructions ----------------------------------------------
+    u32 U(Opcode op, std::initializer_list<u32> args, u32 imm = 0) { return Emit(op, Type::U32, args, imm); }
+    u32 Cmp(u32 cond, u32 a, u32 b) { return Emit(Opcode::ICmp, Type::U1, {a, b}, cond); }
+    u32 Sel(u32 c, u32 a, u32 b) { return Emit(Opcode::Select, Type::U32, {c, a, b}); }
+    // (1 << len) - 1, all ones for len >= 32
+    u32 LowMask(u32 len) {
+        return Sel(Cmp(I_Ge, len, ImmU(32)), ImmU(0xFFFFFFFF), U(Opcode::IAdd, {U(Opcode::Shl, {ImmU(1), len}), ImmU(0xFFFFFFFF)}));
+    }
+    bool NoCcNoX(unsigned x_bit) { return RejectBit(47, "condition-code write") && (x_bit == 0 || RejectBit(x_bit, "extended (.X)")); }
+    bool Shl() {
+        if (!NoCcNoX(43)) return false;
+        u32 n = SrcB(false);
+        if (insn_.Bit(39)) n = U(Opcode::And, {n, ImmU(31)}); // .W: the amount wraps
+        SetReg(insn_.rd, U(Opcode::Shl, {Reg(insn_.ra), n}));  // otherwise 32 and more give 0
+        return true;
+    }
+    bool Shr() {
+        if (!RejectBit(47, "condition-code write") || !RejectBit(44, "extended (.X)") || !RejectBit(40, "bit reversal (.BREV)")) return false;
+        u32 n = SrcB(false);
+        if (insn_.Bit(39)) n = U(Opcode::And, {n, ImmU(31)});
+        SetReg(insn_.rd, U(insn_.Bit(48) ? Opcode::ShrS : Opcode::ShrU, {Reg(insn_.ra), n}));
+        return true;
+    }
+    // The .T/.Z/.NZ predicate result of LOP and LOP3 (into the predicate in bits 48..50).
+    void LogicPredicate(u32 mode, u32 r) {
+        if (mode == 0) return;
+        const u32 v = mode == 1 ? ImmB(true) : Cmp(mode == 2 ? I_Eq : I_Ne, r, ImmU(0));
+        SetPred(insn_.Bits(48, 3), v);
+    }
+    bool Lop() {
+        if (!NoCcNoX(43)) return false;
+        u32 a = Reg(insn_.ra), b = SrcB(false);
+        if (insn_.Bit(39)) a = U(Opcode::Not, {a});
+        if (insn_.Bit(40)) b = U(Opcode::Not, {b});
+        const u32 op = insn_.Bits(41, 2);
+        const u32 r = op == 3 ? b : U(op == 0 ? Opcode::And : op == 1 ? Opcode::Or : Opcode::Xor, {a, b});
+        SetReg(insn_.rd, r);
+        LogicPredicate(insn_.Bits(44, 2), r);
+        return true;
+    }
+    bool Lop3() {
+        if (insn_.form != Form::Reg) return Unsupported("LOP3 with a constant-buffer or immediate operand (field layout unconfirmed)");
+        if (!NoCcNoX(38)) return false;
+        const u32 lut = insn_.Bits(28, 8);
+        const u32 a = Reg(insn_.ra), b = Reg(insn_.rb), c = Reg(insn_.rc);
+        const u32 na = U(Opcode::Not, {a}), nb = U(Opcode::Not, {b}), nc = U(Opcode::Not, {c});
+        u32 r = ImmU(0);
+        for (u32 i = 0; i < 8; ++i) // bit i of the table: a = bit 2, b = bit 1, c = bit 0 of i
+            if (lut >> i & 1) r = U(Opcode::Or, {r, U(Opcode::And, {U(Opcode::And, {i & 4 ? a : na, i & 2 ? b : nb}), i & 1 ? c : nc})});
+        SetReg(insn_.rd, r);
+        LogicPredicate(insn_.Bits(36, 2), r);
+        return true;
+    }
+    bool Iscadd() {
+        if (!RejectBit(47, "condition-code write")) return false;
+        if (insn_.Bit(48) && insn_.Bit(49)) return Unsupported("both operands negated (.PO)");
+        u32 a = Reg(insn_.ra), b = SrcB(false);
+        if (insn_.Bit(49)) a = U(Opcode::INeg, {a});
+        if (insn_.Bit(48)) b = U(Opcode::INeg, {b});
+        SetReg(insn_.rd, U(Opcode::IAdd, {U(Opcode::Shl, {a, ImmU(insn_.Bits(39, 5))}), b}));
+        return true;
+    }
+    bool Imnmx() {
+        if (!RejectBit(47, "condition-code write")) return false;
+        if (insn_.Bits(43, 2)) return Unsupported("extended IMNMX (.XLO/.XMED/.XHI)");
+        const u32 a = Reg(insn_.ra), b = SrcB(false);
+        const u32 lt = Cmp(I_Lt | (insn_.Bit(48) ? kIcmpSigned : 0u), a, b);
+        const u32 mn = Sel(lt, a, b), mx = Sel(lt, b, a);
+        SetReg(insn_.rd, Sel(Pred(insn_.Bits(39, 3), insn_.Bit(42)), mn, mx)); // predicate true: minimum
+        return true;
+    }
+    // BFE: bits pos.. of a, pos = b[7:0], len = b[15:8]; signed: filled with the field's top bit
+    // (PTX bfe semantics; len 0 gives 0)
+    bool Bfe() {
+        if (!RejectBit(47, "condition-code write") || !RejectBit(40, "bit reversal (.BREV)")) return false;
+        const u32 a = Reg(insn_.ra), b = SrcB(false);
+        const u32 pos = U(Opcode::And, {b, ImmU(0xFF)}), len = U(Opcode::And, {U(Opcode::ShrU, {b, ImmU(8)}), ImmU(0xFF)});
+        u32 r = U(Opcode::And, {U(Opcode::ShrU, {a, pos}), LowMask(len)});
+        if (insn_.Bit(48)) {
+            // top bit of the field: a[min(pos + len - 1, 31)]; bits from min(len, 32 - pos) up copy it
+            const u32 top = U(Opcode::IAdd, {U(Opcode::IAdd, {pos, len}), ImmU(0xFFFFFFFF)});
+            const u32 m = Sel(Cmp(I_Gt, top, ImmU(31)), ImmU(31), top);
+            const u32 sign = U(Opcode::And, {U(Opcode::ShrU, {a, m}), ImmU(1)});
+            const u32 room = Sel(Cmp(I_Ge, pos, ImmU(32)), ImmU(0), U(Opcode::IAdd, {ImmU(32), U(Opcode::INeg, {pos})}));
+            const u32 eff = Sel(Cmp(I_Lt, len, room), len, room);
+            const u32 fill = U(Opcode::Not, {LowMask(eff)});
+            r = Sel(Cmp(I_Ne, sign, ImmU(0)), U(Opcode::Or, {r, fill}), r);
+            r = Sel(Cmp(I_Eq, len, ImmU(0)), ImmU(0), r);
+        }
+        SetReg(insn_.rd, r);
+        return true;
+    }
+    // BFI: a inserted into c at pos = b[7:0], len = b[15:8] (PTX bfi semantics)
+    bool Bfi() {
+        if (!RejectBit(47, "condition-code write")) return false;
+        u32 b, c;
+        if (insn_.form == Form::RegCbuf) { b = Reg(insn_.rb); c = Cbuf(insn_.cbuf_index, insn_.cbuf_offset); }
+        else { b = SrcB(false); c = Reg(insn_.rc); }
+        const u32 a = Reg(insn_.ra);
+        const u32 pos = U(Opcode::And, {b, ImmU(0xFF)}), len = U(Opcode::And, {U(Opcode::ShrU, {b, ImmU(8)}), ImmU(0xFF)});
+        const u32 mask = U(Opcode::Shl, {LowMask(len), pos});
+        SetReg(insn_.rd, U(Opcode::Or, {U(Opcode::And, {c, U(Opcode::Not, {mask})}), U(Opcode::And, {U(Opcode::Shl, {a, pos}), mask})}));
+        return true;
+    }
+    bool Popc() {
+        u32 b = SrcB(false);
+        if (insn_.Bit(40)) b = U(Opcode::Not, {b});
+        SetReg(insn_.rd, U(Opcode::Popc, {b}));
+        return true;
+    }
+    bool Flo() {
+        if (!RejectBit(47, "condition-code write")) return false;
+        u32 b = SrcB(false);
+        if (insn_.Bit(40)) b = U(Opcode::Not, {b});
+        u32 r = U(Opcode::FindMsb, {b}, insn_.Bit(48));
+        if (insn_.Bit(41)) r = Sel(Cmp(I_Eq, r, ImmU(0xFFFFFFFF)), r, U(Opcode::IAdd, {ImmU(31), U(Opcode::INeg, {r})})); // .SH: as a shift
+        SetReg(insn_.rd, r);
+        return true;
+    }
+    // The integer operand of I2F/I2I: size (0 8-bit, 1 16-bit, 2 32-bit), signed, byte/half select.
+    bool IntSource(u32 size, bool sign, u32& v) {
+        if (size == 3) return Unsupported("64-bit integer operand");
+        const u32 sel = insn_.Bits(41, 2);
+        v = SrcB(false);
+        if (size == 2) return sel == 0 ? true : Unsupported("byte select on a 32-bit operand");
+        if (size == 1 && sel % 2) return Unsupported("16-bit operand at an odd byte");
+        const u32 bits = size == 0 ? 8 : 16;
+        v = U(Opcode::Shl, {v, ImmU(32 - bits - 8 * sel)});
+        v = U(sign ? Opcode::ShrS : Opcode::ShrU, {v, ImmU(32 - bits)});
+        return true;
+    }
+    bool I2f() {
+        if (!RejectBit(47, "condition-code write") || !RoundingDefault(39)) return false;
+        if (insn_.Bits(8, 2) != 2) return Unsupported("I2F to a float other than 32-bit");
+        const bool sign = insn_.Bit(13);
+        u32 v;
+        if (!IntSource(insn_.Bits(10, 2), sign, v)) return false;
+        if ((insn_.Bit(45) || insn_.Bit(49)) && !sign) return Unsupported("negate or absolute value of an unsigned operand");
+        if (insn_.Bit(49)) v = Sel(Cmp(I_Lt | kIcmpSigned, v, ImmU(0)), U(Opcode::INeg, {v}), v);
+        if (insn_.Bit(45)) v = U(Opcode::INeg, {v});
+        SetReg(insn_.rd, Emit(sign ? Opcode::CvtSToF : Opcode::CvtUToF, Type::F32, {v}));
+        return true;
+    }
+    // Clamps a 32-bit integer (signed or not) to the range of a narrower integer type.
+    u32 Clamp(u32 v, bool src_signed, u32 size, bool dst_signed) {
+        if (size == 2) {
+            if (src_signed == dst_signed) return v;
+            // u32 -> s32: at most 0x7FFFFFFF; s32 -> u32: at least 0
+            return src_signed ? Sel(Cmp(I_Lt | kIcmpSigned, v, ImmU(0)), ImmU(0), v) : Sel(Cmp(I_Gt, v, ImmU(0x7FFFFFFF)), ImmU(0x7FFFFFFF), v);
+        }
+        const u32 bits = size == 0 ? 8 : 16;
+        const u32 hi = dst_signed ? (1u << (bits - 1)) - 1 : (1u << bits) - 1;
+        const u32 lo = dst_signed ? static_cast<u32>(-(1 << (bits - 1))) : 0;
+        const u32 cs = src_signed ? kIcmpSigned : 0u;
+        v = Sel(Cmp(I_Gt | cs, v, ImmU(hi)), ImmU(hi), v);
+        if (src_signed) v = Sel(Cmp(I_Lt | kIcmpSigned, v, ImmU(lo)), ImmU(lo), v);
+        return v;
+    }
+    bool F2i() {
+        if (!RejectBit(47, "condition-code write")) return false;
+        if (insn_.Bits(10, 2) != 2) return Unsupported("F2I from a float other than 32-bit");
+        const u32 size = insn_.Bits(8, 2);
+        const bool sign = insn_.Bit(12);
+        if (size == 3) return Unsupported("F2I to a 64-bit integer");
+        Ftz(44);
+        u32 x = FMod(SrcB(true), insn_.Bit(49), insn_.Bit(45));
+        static const u32 round_mode[4] = {0, 1, 2, 3}; // round (to nearest even), floor, ceil, trunc
+        x = Emit(Opcode::FRound, Type::F32, {x}, round_mode[insn_.Bits(39, 2)]);
+        u32 v = U(sign ? Opcode::CvtFToS : Opcode::CvtFToU, {x});
+        SetReg(insn_.rd, Clamp(v, sign, size, sign));
+        return true;
+    }
+    bool I2i() {
+        if (!RejectBit(47, "condition-code write")) return false;
+        const u32 dsize = insn_.Bits(8, 2), ssize = insn_.Bits(10, 2);
+        const bool dsign = insn_.Bit(12), ssign = insn_.Bit(13), sat = insn_.Bit(50);
+        if (dsize == 3) return Unsupported("I2I to a 64-bit integer");
+        if (dsize != 2 && !sat) return Unsupported("I2I to a narrower type without saturation (wrapping semantics unconfirmed)");
+        u32 v;
+        if (!IntSource(ssize, ssign, v)) return false;
+        if ((insn_.Bit(45) || insn_.Bit(49)) && !ssign) return Unsupported("negate or absolute value of an unsigned operand");
+        if (insn_.Bit(49)) v = Sel(Cmp(I_Lt | kIcmpSigned, v, ImmU(0)), U(Opcode::INeg, {v}), v);
+        if (insn_.Bit(45)) v = U(Opcode::INeg, {v});
+        SetReg(insn_.rd, sat ? Clamp(v, ssign, dsize, dsign) : v);
+        return true;
+    }
+    bool F2f() {
+        if (!RejectBit(47, "condition-code write")) return false;
+        if (insn_.Bits(8, 2) != 2 || insn_.Bits(10, 2) != 2) return Unsupported("F2F between float sizes other than 32-bit");
+        Ftz(44);
+        u32 x = FMod(SrcB(true), insn_.Bit(49), insn_.Bit(45));
+        const u32 r = insn_.Bits(39, 2);
+        if (insn_.Bit(42)) x = Emit(Opcode::FRound, Type::F32, {x}, r); // ROUND, FLOOR, CEIL, TRUNC
+        else if (r == 1 || r == 2) return Unsupported("F2F rounding mode for a same-size conversion");
+        SetReg(insn_.rd, Sat(x, insn_.Bit(50)));
+        return true;
+    }
+    bool Fset() {
+        if (!RejectBit(47, "condition-code write")) return false;
+        const u32 bop = insn_.Bits(45, 2);
+        if (bop == 3) return Unsupported("combining operation 3");
+        Ftz(55);
+        const u32 a = FMod(Reg(insn_.ra), insn_.Bit(54), insn_.Bit(43));
+        const u32 b = FMod(SrcB(true), insn_.Bit(44), insn_.Bit(53));
+        const u32 r = Logic(bop, Emit(Opcode::FCmp, Type::U1, {a, b}, insn_.Bits(48, 4)), Pred(insn_.Bits(39, 3), insn_.Bit(42)));
+        SetReg(insn_.rd, Sel(r, ImmU(insn_.Bit(52) ? 0x3F800000u : 0xFFFFFFFFu), ImmU(0))); // .BF: 1.0
+        return true;
+    }
+    bool Iset() {
+        if (!NoCcNoX(43)) return false;
+        const u32 bop = insn_.Bits(45, 2);
+        if (bop == 3) return Unsupported("combining operation 3");
+        const u32 cond = insn_.Bits(49, 3) | (insn_.Bit(48) ? kIcmpSigned : 0u);
+        const u32 r = Logic(bop, Cmp(cond, Reg(insn_.ra), SrcB(false)), Pred(insn_.Bits(39, 3), insn_.Bit(42)));
+        SetReg(insn_.rd, Sel(r, ImmU(insn_.Bit(44) ? 0x3F800000u : 0xFFFFFFFFu), ImmU(0)));
+        return true;
+    }
+    bool Psetp() {
+        const u32 op = insn_.Bits(24, 2), bop = insn_.Bits(45, 2);
+        if (op == 3 || bop == 3) return Unsupported("combining operation 3");
+        const u32 a = Pred(insn_.Bits(12, 3), insn_.Bit(15)), b = Pred(insn_.Bits(29, 3), insn_.Bit(32));
+        Setp(Logic(op, a, b), bop);
+        return true;
+    }
+
     // ---- attributes and constant buffers -------------------------------------------------------
     ShaderType Stage() const { return hdr_ ? hdr_->shader_type : ShaderType::Invalid; }
     static bool Generic(u32 a) { return a >= 0x80 && a < 0x280; }
@@ -396,6 +621,24 @@ public:
         case Op::MOV32I: return Mov32i();
         case Op::SEL: return Sel();
         case Op::LOP32I: return Lop32i();
+        case Op::SHL: return Shl();
+        case Op::SHR: return Shr();
+        case Op::LOP: return Lop();
+        case Op::LOP3: return Lop3();
+        case Op::ISCADD: return Iscadd();
+        case Op::IMNMX: return Imnmx();
+        case Op::BFE: return Bfe();
+        case Op::BFI: return Bfi();
+        case Op::POPC: return Popc();
+        case Op::FLO: return Flo();
+        case Op::I2F: return I2f();
+        case Op::F2I: return F2i();
+        case Op::I2I: return I2i();
+        case Op::F2F: return F2f();
+        case Op::FSET: return Fset();
+        case Op::ISET: return Iset();
+        case Op::PSETP: return Psetp();
+        case Op::DEPBAR: return true; // waits for outstanding loads: nothing to wait for in one thread
         case Op::ALD: return Ald();
         case Op::AST: return Ast();
         case Op::IPA: return Ipa();

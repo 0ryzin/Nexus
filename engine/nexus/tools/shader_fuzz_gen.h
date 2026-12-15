@@ -54,7 +54,7 @@ inline u64 SrcB(u32 reg_top, u32 cb_top, u32 imm_top, bool is_float, u64& top) {
 
 inline u64 RandInsn() {
     u64 top = 0, w = 0;
-    switch (Rand(16)) {
+    switch (Rand(34)) {
     case 0: // FADD
         w = SrcB(0x5c58, 0x4c58, 0x3858, true, top) | Reg() | (u64{Reg()} << 8) | Guard();
         for (unsigned b : {45u, 46u, 48u, 49u, 50u}) if (Coin(25)) w |= Bit(b);
@@ -106,6 +106,149 @@ inline u64 RandInsn() {
     case 13: return SrcB(0x5ca0, 0x4ca0, 0x38a0, false, top) | Reg() | (u64{Reg()} << 8) | Guard() | (u64{Pred()} << 39) | (Coin(50) ? Bit(42) : 0) | top;
     case 14: return Top(0x0400) | Reg() | (u64{Reg()} << 8) | (u64{static_cast<u32>(rng())} << 20) | Guard() | (u64{Rand(4)} << 53) |
                     (Coin(25) ? Bit(55) : 0) | (Coin(25) ? Bit(56) : 0);
+    // integer, logic and conversion instructions (each field drawn in its own statement)
+    case 16: case 17: { // SHL / SHR
+        const bool shl = Rand(2);
+        w = shl ? SrcB(0x5c48, 0x4c48, 0x3848, false, top) : SrcB(0x5c28, 0x4c28, 0x3828, false, top);
+        w |= Reg(); w |= u64{Reg()} << 8; w |= Guard();
+        if (Coin(30)) w |= Bit(39);
+        if (!shl && Coin(50)) w |= Bit(48);
+        return top | w;
+    }
+    case 18: { // LOP with an optional predicate result
+        w = SrcB(0x5c40, 0x4c40, 0x3840, false, top);
+        w |= Reg(); w |= u64{Reg()} << 8; w |= Guard();
+        w |= u64{Rand(4)} << 41;
+        if (Coin(25)) w |= Bit(39);
+        if (Coin(25)) w |= Bit(40);
+        if (Coin(30)) { w |= u64{1 + Rand(3)} << 44; w |= u64{Rand(7)} << 48; }
+        return top | w;
+    }
+    case 19: { // LOP3, register form
+        w = Top(0x5be0); w |= Reg(); w |= u64{Reg()} << 8; w |= u64{Reg()} << 20; w |= u64{Reg()} << 39; w |= Guard();
+        w |= u64{Rand(256)} << 28;
+        if (Coin(30)) { w |= u64{1 + Rand(3)} << 36; w |= u64{Rand(7)} << 48; }
+        return w;
+    }
+    case 20: { // ISCADD
+        w = SrcB(0x5c18, 0x4c18, 0x3818, false, top);
+        w |= Reg(); w |= u64{Reg()} << 8; w |= Guard();
+        w |= u64{Rand(32)} << 39;
+        if (Coin(25)) w |= Bit(Coin(50) ? 48 : 49);
+        return top | w;
+    }
+    case 21: { // IMNMX
+        w = SrcB(0x5c20, 0x4c20, 0x3820, false, top);
+        w |= Reg(); w |= u64{Reg()} << 8; w |= Guard();
+        w |= u64{Pred()} << 39;
+        if (Coin(50)) w |= Bit(42);
+        if (Coin(50)) w |= Bit(48);
+        return top | w;
+    }
+    case 22: { // BFE (bit-field from a register: random positions and lengths)
+        w = SrcB(0x5c00, 0x4c00, 0x3800, false, top);
+        w |= Reg(); w |= u64{Reg()} << 8; w |= Guard();
+        if (Coin(50)) w |= Bit(48);
+        return top | w;
+    }
+    case 23: { // BFI, register form
+        w = Top(0x5bf0); w |= Reg(); w |= u64{Reg()} << 8; w |= u64{Reg()} << 20; w |= u64{Reg()} << 39; w |= Guard();
+        return w;
+    }
+    case 24: { // POPC, FLO
+        const bool popc = Rand(2);
+        w = popc ? SrcB(0x5c08, 0x4c08, 0x3808, false, top) : SrcB(0x5c30, 0x4c30, 0x3830, false, top);
+        w |= Reg(); w |= Guard();
+        if (Coin(30)) w |= Bit(40);
+        if (!popc && Coin(50)) w |= Bit(48);
+        if (!popc && Coin(30)) w |= Bit(41);
+        return top | w;
+    }
+    case 25: { // I2F to f32
+        w = SrcB(0x5cb8, 0x4cb8, 0x38b8, false, top);
+        w |= Reg(); w |= Guard();
+        w |= u64{2} << 8;
+        const u32 size = Rand(3);
+        w |= u64{size} << 10;
+        const bool sign = Rand(2);
+        if (sign) w |= Bit(13);
+        if (size == 0) w |= u64{Rand(4)} << 41;
+        if (size == 1) w |= u64{2 * Rand(2)} << 41;
+        if (sign && Coin(20)) w |= Bit(45);
+        if (sign && Coin(20)) w |= Bit(49);
+        return top | w;
+    }
+    case 26: case 27: { // F2I from f32
+        w = SrcB(0x5cb0, 0x4cb0, 0x38b0, true, top);
+        w |= Reg(); w |= Guard();
+        w |= u64{2} << 10;
+        w |= u64{Rand(3)} << 8;
+        if (Coin(50)) w |= Bit(12);
+        w |= u64{Rand(4)} << 39;
+        if (Coin(20)) w |= Bit(45);
+        if (Coin(20)) w |= Bit(49);
+        return top | w;
+    }
+    case 28: { // I2I: 32-bit destination, or saturated
+        w = SrcB(0x5ce0, 0x4ce0, 0x38e0, false, top);
+        w |= Reg(); w |= Guard();
+        const u32 dsize = Rand(3), ssize = Rand(3);
+        w |= u64{dsize} << 8;
+        w |= u64{ssize} << 10;
+        if (Coin(50)) w |= Bit(12);
+        const bool ssign = Rand(2);
+        if (ssign) w |= Bit(13);
+        if (dsize != 2 || Coin(50)) w |= Bit(50);
+        if (ssize == 0) w |= u64{Rand(4)} << 41;
+        if (ssize == 1) w |= u64{2 * Rand(2)} << 41;
+        if (ssign && Coin(20)) w |= Bit(45);
+        return top | w;
+    }
+    case 29: { // F2F f32 -> f32 with rounding
+        w = SrcB(0x5ca8, 0x4ca8, 0x38a8, true, top);
+        w |= Reg(); w |= Guard();
+        w |= u64{2} << 8;
+        w |= u64{2} << 10;
+        if (Coin(70)) { w |= Bit(42); w |= u64{Rand(4)} << 39; }
+        if (Coin(20)) w |= Bit(50);
+        if (Coin(20)) w |= Bit(45);
+        if (Coin(20)) w |= Bit(49);
+        return top | w;
+    }
+    case 30: { // FSET
+        w = SrcB(0x5800, 0x4800, 0x3000, true, top);
+        w |= Reg(); w |= u64{Reg()} << 8; w |= Guard();
+        w |= u64{Rand(16)} << 48;
+        w |= u64{Rand(3)} << 45;
+        w |= u64{Pred()} << 39;
+        if (Coin(30)) w |= Bit(42);
+        if (Coin(50)) w |= Bit(52);
+        for (unsigned b : {43u, 44u, 53u, 54u}) if (Coin(20)) w |= Bit(b);
+        return top | w;
+    }
+    case 31: { // ISET
+        w = SrcB(0x5b50, 0x4b50, 0x3650, false, top);
+        w |= Reg(); w |= u64{Reg()} << 8; w |= Guard();
+        w |= u64{Rand(8)} << 49;
+        if (Coin(50)) w |= Bit(48);
+        w |= u64{Rand(3)} << 45;
+        w |= u64{Pred()} << 39;
+        if (Coin(30)) w |= Bit(42);
+        if (Coin(50)) w |= Bit(44);
+        return top | w;
+    }
+    case 32: { // PSETP
+        w = Top(0x5090); w |= u64{Rand(7)} << 3; w |= Rand(8); w |= Guard();
+        w |= u64{Pred()} << 12;
+        if (Coin(30)) w |= Bit(15);
+        w |= u64{Pred()} << 29;
+        if (Coin(30)) w |= Bit(32);
+        w |= u64{Rand(3)} << 24;
+        w |= u64{Rand(3)} << 45;
+        w |= u64{Pred()} << 39;
+        if (Coin(30)) w |= Bit(42);
+        return w;
+    }
     default: return 0x50b0000000070f00ull; // NOP
     }
 }

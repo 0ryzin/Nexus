@@ -40,7 +40,14 @@ enum class Opcode : u16 {
     // integer (U32)
     IAdd, INeg, And, Or, Xor, Not, Shl, ShrU, ShrS,
     ICmp,             // imm: Icmp condition (bit 3: signed); result U1
+    // more integer (U32)
+    IMul,             // low 32 bits of the product
+    Popc,             // number of set bits
+    FindMsb,          // imm: 1 signed. Index of the highest bit that differs from the sign (signed) or is set; 0xFFFFFFFF if none
     // conversion and selection
+    CvtSToF, CvtUToF, // 32-bit integer to float, rounded to nearest even
+    CvtFToS, CvtFToU, // float to 32-bit integer, towards zero, saturating; NaN gives 0
+    FRound,           // F32; imm: 0 to nearest even, 1 floor, 2 ceil, 3 towards zero
     BitcastToF32, BitcastToU32,
     Select,           // args: U1 condition, value if true, value if false
     // logic (U1)

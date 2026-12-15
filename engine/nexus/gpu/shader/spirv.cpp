@@ -17,6 +17,7 @@ enum SpvOp : u32 {
     OpTypeVoid = 19, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypeArray = 28, OpTypeStruct = 30,
     OpTypePointer = 32, OpTypeFunction = 33, OpConstantTrue = 41, OpConstantFalse = 42, OpConstant = 43, OpFunction = 54,
     OpFunctionEnd = 56, OpVariable = 59, OpLoad = 61, OpStore = 62, OpAccessChain = 65, OpDecorate = 71, OpMemberDecorate = 72,
+    OpConvertFToU = 109, OpConvertFToS = 110, OpConvertSToF = 111, OpConvertUToF = 112, OpIMul = 132, OpBitCount = 205,
     OpVectorExtractDynamic = 77, OpCompositeConstruct = 80, OpCompositeExtract = 81, OpBitcast = 124, OpSNegate = 126, OpIAdd = 128, OpFAdd = 129, OpFMul = 133, OpFDiv = 136,
     OpIsNan = 156, OpLogicalNotEqual = 165, OpLogicalOr = 166, OpLogicalAnd = 167, OpLogicalNot = 168, OpSelect = 169,
     OpIEqual = 170, OpINotEqual = 171, OpUGreaterThan = 172, OpSGreaterThan = 173, OpUGreaterThanEqual = 174,
@@ -34,7 +35,7 @@ enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment
              BuiltInFragCoord = 15, BuiltInSampleMask = 20, BuiltInVertexIndex = 42, BuiltInInstanceIndex = 43, CapDenormPreserve = 4464, CapDenormFlushToZero = 4465, CapSignedZeroInfNanPreserve = 4466,
              ModeDenormPreserve = 4459, ModeDenormFlushToZero = 4460, ModeSignedZeroInfNanPreserve = 4461, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScFunction = 7, ScStorageBuffer = 12,
              DecBlock = 2, DecArrayStride = 6, DecNoContraction = 42, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35 };
-enum : u32 { GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80 };
+enum : u32 { GlslRoundEven = 2, GlslTrunc = 3, GlslFloor = 8, GlslCeil = 9, GlslFindSMsb = 74, GlslFindUMsb = 75, GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80 };
 constexpr u32 kExitPc = 0xFFFFFFFFu, kKillPc = 0xFFFFFFFEu;
 
 class Module {
@@ -577,6 +578,32 @@ private:
             case O::ShrU: v = Shift(OpShiftRightLogical, A(0), A(1)); break;
             case O::ShrS: v = Shift(OpShiftRightArithmetic, A(0), A(1)); break;
             case O::ICmp: v = Icmp(in.imm, A(0), A(1)); break;
+            case O::IMul: v = Op(OpIMul, ut, {A(0), A(1)}); break;
+            case O::Popc: v = Op(OpBitCount, ut, {A(0)}); break;
+            case O::FindMsb: v = Op(OpBitcast, ut, {Ext(in.imm ? GlslFindSMsb : GlslFindUMsb, m.I32(), {Op(OpBitcast, m.I32(), {A(0)})})}); break;
+            case O::CvtSToF: v = Op(OpConvertSToF, ft, {Op(OpBitcast, m.I32(), {A(0)})}); break;
+            case O::CvtUToF: v = Op(OpConvertUToF, ft, {A(0)}); break;
+            case O::CvtFToS: { // saturating, NaN -> 0 (SPIR-V's conversion is undefined out of range)
+                const u32 x = A(0);
+                const u32 cl = Exact(Ext(GlslNMin, ft, {Exact(Ext(GlslNMax, ft, {x, m.ConstF(-2147483648.0f)})), m.ConstF(2147483520.0f)}));
+                const u32 c = Op(OpBitcast, ut, {Op(OpConvertFToS, m.I32(), {cl})});
+                const u32 hi = Op(OpSelect, ut, {Op(OpFOrdGreaterThanEqual, bt, {x, m.ConstF(2147483648.0f)}), m.ConstU(0x7FFFFFFF), c});
+                v = Op(OpSelect, ut, {Op(OpIsNan, bt, {x}), m.ConstU(0), hi});
+                break;
+            }
+            case O::CvtFToU: {
+                const u32 x = A(0);
+                const u32 cl = Exact(Ext(GlslNMin, ft, {Exact(Ext(GlslNMax, ft, {x, m.ConstF(0.0f)})), m.ConstF(4294967040.0f)}));
+                const u32 c = Op(OpConvertFToU, ut, {cl});
+                const u32 hi = Op(OpSelect, ut, {Op(OpFOrdGreaterThanEqual, bt, {x, m.ConstF(4294967296.0f)}), m.ConstU(0xFFFFFFFF), c});
+                v = Op(OpSelect, ut, {Op(OpIsNan, bt, {x}), m.ConstU(0), hi});
+                break;
+            }
+            case O::FRound: {
+                static const u32 fn[4] = {GlslRoundEven, GlslFloor, GlslCeil, GlslTrunc};
+                v = Exact(Ext(fn[in.imm & 3], ft, {A(0)}));
+                break;
+            }
             case O::BitcastToF32: v = Op(OpBitcast, ft, {A(0)}); break;
             case O::BitcastToU32: v = Op(OpBitcast, ut, {A(0)}); break;
             case O::Select: v = Op(OpSelect, t, {A(0), A(1), A(2)}); break;
