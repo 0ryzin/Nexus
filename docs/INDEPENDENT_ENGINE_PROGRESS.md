@@ -250,8 +250,13 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
     unknown words are Invalid). 185 known-case checks; random differential against envydis
     (envytools, MIT, built only as a test reference): 3 × 200,000 words, no differences, with
     operands compared on ~65,000 words and branch targets on ~140 per run; three planted bugs
-    caught. CI job `shader-reference` added (first run pending).
-  - [ ] Shader program header, IR, control flow and data flow.
+    caught. CI job `shader-reference`: passed on `0b82f94` and `598c8d4` (4 seeds x 200,000 words,
+    envydis built in CI from the pinned commit).
+  - [x] Shader program header parser (15 Dec): stage, local memory, call stack, geometry output,
+    attribute maps (VTG and pixel layouts, interpolation modes, render-target outputs);
+    inconsistent headers refused with the reason. 2,607 checks against positions derived
+    independently from the specification's tables; four planted offset bugs caught.
+  - [ ] IR, control flow and data flow.
   - [ ] SPIR-V generation with spirv-val in CI; untranslated instructions reported.
   - [ ] Optimisation, cache foundations, command-processor integration.
 - [ ] e. Vulkan renderer.
@@ -285,8 +290,9 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
   workspace), 3 x 4000 instructions x 3 states each. **Correction (15 Dec, 15:40):** this was
   recorded as "no difference", but from the strengthened generator (`3e7433e`) onwards seed 3
   failed in CI (runs 49541315166 and 49543470581, not noticed at the time): VCVT fixed to float
-  rounded with FPSCR.RMode instead of to nearest. Fixed in the commit after `0b82f94` (see
-  REGRESSION_HISTORY); the CI result of the fix is recorded below when it is in. Three planted bugs (EOR, SSAT,
+  rounded with FPSCR.RMode instead of to nearest. Fixed in `598c8d4` (see REGRESSION_HISTORY);
+  CI run 49563665026 for `598c8d4`: all jobs passed (Linux including `a32_vs_qemu_{1,2,3}` and
+  the ASan/UBSan suite, Windows, arm64 hardware, shader-reference). Three planted bugs (EOR, SSAT,
   VADD NaN operand order) were all caught on a temporary branch (`feature/qemu-mutation-check`,
   approved for deletion; CI runs 49540895569 and 49541335985). The planted changes, for repeating the
   check: EOR result `^ ((a & 0xFF) == 0x7F)` in `a32_interp.cpp`; SSAT #8 saturating to 7 bits;

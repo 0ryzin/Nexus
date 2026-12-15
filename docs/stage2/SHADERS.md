@@ -5,8 +5,9 @@ stages; this file describes what exists, not what is planned, except in "Next".
 
 | Part | Status |
 |---|---|
-| D1 instruction decoder (`gpu/shader/maxwell_isa.h`, `maxwell_decode.cpp`) | Implemented, unit tested, differential tested against envydis (CI job added, first run pending) |
-| Shader program header, IR, control flow, data flow | Designed |
+| D1 instruction decoder (`gpu/shader/maxwell_isa.h`, `maxwell_decode.cpp`) | Implemented, unit tested, differential tested against envydis, CI verified |
+| Shader program header (`gpu/shader/shader_header.*`) | Implemented, unit tested |
+| IR, control flow, data flow | Designed |
 | SPIR-V generation, validation, optimisation | Designed |
 | Shader cache foundations, command-processor integration | Designed |
 
@@ -60,6 +61,22 @@ Differences from envydis's printing that the check accounts for, with the reason
 - Float immediates are printed as the 32-bit (or, for doubles, 64-bit) value whose top bits the
   instruction encodes.
 
+## Shader program header
+
+Every graphics program starts with an 80-byte header (NVIDIA's "Shader Program Header
+Specification", open-gpu-doc, MIT; the parser is NEXUS's own): the stage, local memory and
+call-stack sizes, geometry shader output topology and vertex count, and which attributes the
+program reads and writes. Vertex, tessellation and geometry programs (header type 1) have a
+component mask for each input and output attribute vector; pixel programs (type 2) have an
+interpolation mode per input component (constant, perspective, screen-linear) and a component
+mask per render target, plus sample-mask and depth outputs. A header whose type does not match
+its stage, or with an unknown type or geometry topology, is refused with the reason.
+
+`tests/test_shader_header.cpp` (ctest `shader_header`, 2,607 checks) builds random headers
+from the specification's tables written as data (field names and widths in table order), so
+each position comes from summing widths and not from the parser's constants. Four planted bugs
+(two attribute-map offsets, a word-4 field width, a word-0 flag position) were each caught.
+
 ## envydis: reference only
 
 [envytools](https://github.com/envytools/envytools) is a set of reverse-engineered tools and
@@ -82,14 +99,12 @@ reference to test NEXUS's decoder against.
 
 ## Next
 
-1. Shader program header (the 20-word header before vertex and fragment programs: stage,
-   outputs, attributes used, local memory size).
-2. IR and control flow: basic blocks, the SSY/SYNC and PBK/BRK/PCNT/CONT stacks, structured
+1. IR and control flow: basic blocks, the SSY/SYNC and PBK/BRK/PCNT/CONT stacks, structured
    control flow; data flow over registers and predicates.
-3. SPIR-V generation for the ALU, memory and texture instructions in the order games need them,
+2. SPIR-V generation for the ALU, memory and texture instructions in the order games need them,
    with `spirv-val` on every generated module in CI; an explicit report for anything not
    translated.
-4. Optimisation passes, the shader cache keyed by code and state, and the hook from the command
+3. Optimisation passes, the shader cache keyed by code and state, and the hook from the command
    processor's draw path.
 
 ETA for step D as a whole: about one to two weeks of session time, with differential and
