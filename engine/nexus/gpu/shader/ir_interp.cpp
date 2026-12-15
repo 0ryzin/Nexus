@@ -55,7 +55,9 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
             case Opcode::SetReg: if (in.imm != 255) s.r[in.imm] = v[a0]; break;
             case Opcode::GetPred: v[id] = in.imm == 7 ? 1 : s.p[in.imm]; break;
             case Opcode::SetPred: if (in.imm != 7) s.p[in.imm] = v[a0]; break;
-            case Opcode::GetCbuf: v[id] = s.cbuf ? s.cbuf(in.imm, v[a0]) : 0; break;
+            case Opcode::GetCbuf: v[id] = s.cbuf && v[a0] < 0x10000 ? s.cbuf(in.imm, v[a0] & ~3u) : 0; break;
+            case Opcode::GetInput: v[id] = s.input ? s.input(in.imm, in.aux) : 0; break;
+            case Opcode::SetOutput: s.outputs[in.imm] = v[a0]; break;
             case Opcode::FAdd: setf(id, f(a0) + f(a1)); break;
             case Opcode::FMul: setf(id, f(a0) * f(a1)); break;
             case Opcode::FFma: setf(id, std::fma(f(a0), f(a1), f(a2))); break;
@@ -100,6 +102,8 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
             case Opcode::GetPred: t[id] = in.imm == 7 ? Exact : s.p_unspec[in.imm]; break;
             case Opcode::SetReg: if (in.imm != 255) s.r_unspec[in.imm] = t[a0]; break;
             case Opcode::SetPred: if (in.imm != 7) s.p_unspec[in.imm] = t[a0]; break;
+            case Opcode::GetInput: t[id] = Exact; break;
+            case Opcode::SetOutput: s.out_unspec[in.imm] = t[a0]; break;
             case Opcode::GetCbuf: t[id] = worst ? Arbitrary : Exact; break;
             case Opcode::FAdd: case Opcode::FMul: case Opcode::FFma: case Opcode::FRcp: case Opcode::FRsq: case Opcode::FLog2:
             case Opcode::FSqrt: case Opcode::FMin: case Opcode::FMax:

@@ -9,7 +9,7 @@ namespace nexus::gpu::shader::ir {
 const char* OpcodeName(Opcode op) {
     switch (op) {
 #define N(x) case Opcode::x: return #x;
-    N(Imm) N(GetReg) N(SetReg) N(GetPred) N(SetPred) N(GetCbuf) N(FAdd) N(FMul) N(FFma) N(FMin) N(FMax) N(FNeg) N(FAbs)
+    N(Imm) N(GetReg) N(SetReg) N(GetPred) N(SetPred) N(GetCbuf) N(GetInput) N(SetOutput) N(FAdd) N(FMul) N(FFma) N(FMin) N(FMax) N(FNeg) N(FAbs)
     N(FSaturate) N(FRcp) N(FRsq) N(FLog2) N(FSqrt) N(FCmp) N(IAdd) N(INeg) N(And) N(Or) N(Xor) N(Not) N(Shl) N(ShrU) N(ShrS)
     N(ICmp) N(BitcastToF32) N(BitcastToU32) N(Select) N(LAnd) N(LOr) N(LXor) N(LNot)
 #undef N
@@ -30,8 +30,8 @@ std::string Dump(const Program& p) {
             int n = std::snprintf(line, sizeof line, "  %%%u = %s.%s", id, OpcodeName(in.op), types[static_cast<int>(in.type)]);
             for (u8 k = 0; k < in.nargs; ++k) n += std::snprintf(line + n, sizeof line - n, " %%%u", in.args[k]);
             if (in.op == Opcode::Imm || in.op == Opcode::GetReg || in.op == Opcode::SetReg || in.op == Opcode::GetPred ||
-                in.op == Opcode::SetPred || in.op == Opcode::GetCbuf || in.op == Opcode::FCmp || in.op == Opcode::ICmp)
-                n += std::snprintf(line + n, sizeof line - n, " #0x%x", in.imm);
+                in.op == Opcode::SetPred || in.op == Opcode::GetCbuf || in.op == Opcode::GetInput || in.op == Opcode::SetOutput || in.op == Opcode::FCmp || in.op == Opcode::ICmp)
+                n += std::snprintf(line + n, sizeof line - n, in.op == Opcode::GetInput ? " #0x%x mode %u" : " #0x%x", in.imm, in.aux);
             out += line;
             out += '\n';
         }

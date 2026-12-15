@@ -9,6 +9,7 @@
 #pragma once
 
 #include <functional>
+#include <map>
 #include <string>
 
 #include "gpu/shader/ir.h"
@@ -24,6 +25,9 @@ struct ThreadState {
     u32 r[256] = {};
     bool p[8] = {};
     std::function<u32(u32 index, u32 offset)> cbuf; // 32-bit read; unset reads as 0
+    // Stage inputs (address, InputMode) -> bits; unset reads as 0. Outputs written (address -> bits).
+    std::function<u32(u32 address, u32 mode)> input;
+    std::map<u32, u32> outputs;
     // Denormal inputs and results of float arithmetic and comparisons become zero (sign kept),
     // as on a device running modules emitted with DenormMode::Flush. Bit operations (negate,
     // absolute value), moves and selects are not affected.
@@ -41,6 +45,7 @@ struct ThreadState {
     std::function<void(u32 value, u32 bits)> trace; // debugging: called for every value defined
     u8 r_unspec[256] = {}; // per register and predicate: Unspec of its current value
     u8 p_unspec[8] = {};
+    std::map<u32, u8> out_unspec; // per output address
 };
 
 // Undecidable: a branch or exit depended on a predicate whose value the IR does not define (it

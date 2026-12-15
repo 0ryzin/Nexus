@@ -57,6 +57,9 @@ add_test(NAME shader_translate COMMAND test_shader_translate)
 add_executable(test_shader_spirv tests/test_shader_spirv.cpp)
 target_link_libraries(test_shader_spirv PRIVATE nexus_gpu)
 add_test(NAME shader_spirv COMMAND test_shader_spirv)
+add_executable(test_shader_graphics tests/test_shader_graphics.cpp)
+target_link_libraries(test_shader_graphics PRIVATE nexus_gpu)
+add_test(NAME shader_graphics COMMAND test_shader_graphics)
 # The shader IR interpreter and the random-program generator must compute the same floats with
 # every compiler: no contraction of a*b+c into fused operations.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

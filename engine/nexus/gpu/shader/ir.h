@@ -10,6 +10,8 @@
 #pragma once
 
 #include <array>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -27,7 +29,11 @@ enum class Opcode : u16 {
     // guest state
     GetReg, SetReg,   // imm: register index; SetReg args[0] = value (U32 or F32, stored as bits)
     GetPred, SetPred, // imm: predicate index
-    GetCbuf,          // imm: buffer index; args[0] = byte offset (U32). Reads 32 bits.
+    GetCbuf,          // imm: buffer index; args[0] = byte offset (U32). Reads the aligned 32 bits
+                      // containing it (low two bits ignored); offsets of 0x10000 and above read 0.
+    // stage inputs and outputs, by Maxwell attribute address (bytes; see docs/stage2/SHADERS.md)
+    GetInput,         // imm: address; aux: InputMode. U32 (Raw) or F32 (the others)
+    SetOutput,        // imm: address; args[0] = value (U32 bits)
     // float (F32)
     FAdd, FMul, FFma, FMin, FMax, FNeg, FAbs, FSaturate, FRcp, FRsq, FLog2, FSqrt,
     FCmp,             // imm: Fcmp condition; result U1
@@ -40,6 +46,12 @@ enum class Opcode : u16 {
     // logic (U1)
     LAnd, LOr, LXor, LNot,
 };
+
+// How a stage input is read. Raw: the 32-bit value (vertex inputs; flat pixel inputs).
+// Perspective: the perspective-correct interpolation of a pixel input. ScreenLinear: its
+// screen-space linear interpolation. FragCoord: the pixel shader's position input (0x70..0x7c:
+// x, y, z and 1/w). Centroid can be added to the interpolated modes.
+enum InputMode : u32 { InRaw = 0, InPerspective = 1, InScreenLinear = 2, InFragCoord = 3, InCentroid = 0x10 };
 
 // Float comparisons as Maxwell encodes them: the low three bits are the less / equal / greater
 // relations, bit 3 adds "or unordered". 0 = false, 7 = ordered (num), 8 = unordered (nan), 15 = true.
@@ -54,6 +66,7 @@ struct Inst {
     u32 imm = 0;
     u8 nargs = 0;
     std::array<u32, 3> args{};
+    u32 aux = 0;          // second immediate (GetInput: InputMode)
     u32 guest_offset = 0; // the Maxwell instruction it came from
 };
 
@@ -82,6 +95,16 @@ struct Program {
     std::array<bool, 256> regs_used{};
     std::array<bool, 8> preds_used{};
     std::array<bool, 18> cbufs_used{};
+    // Graphics stages: the shader program header, and the attributes the program reads (with
+    // their InputMode) and writes. Compute and test programs have no header.
+    bool has_header = false;
+    ShaderHeader header;
+    std::map<u32, u32> inputs;   // address -> InputMode
+    std::set<u32> outputs;       // addresses
+    // Pixel shaders: where each output is when the program exits (from the header): the
+    // register of render target t's component c, of the sample mask (or -1).
+    std::array<std::array<int, 4>, 8> color_reg{};
+    int sample_mask_reg = -1;
 
     bool Translated() const { return unsupported.empty(); }
 };

@@ -9,9 +9,15 @@
 
 #include "gpu/shader/cfg.h"
 #include "gpu/shader/ir.h"
+#include "gpu/shader/shader_header.h"
 
 namespace nexus::gpu::shader {
 
+// Compute and test programs: no shader program header.
 ir::Program Translate(const Cfg& cfg, const CodeReader& read);
+// Graphics programs: the header decides the stage, the attribute interface and (pixel shaders)
+// where the outputs are. An inconsistent header, or an interface NEXUS does not handle yet,
+// makes the program unsupported with the reason.
+ir::Program Translate(const Cfg& cfg, const CodeReader& read, const ShaderHeader& header);
 
 } // namespace nexus::gpu::shader

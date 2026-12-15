@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS shader compiler, graphics stages: vertex and pixel programs with shader program headers
+// (attribute loads and stores, interpolation, constant buffers, colour outputs, KIL), run on the
+// IR interpreter against values computed here, emitted as vertex and fragment SPIR-V (structure
+// checked; written out with NEXUS_SPIRV_OUT for spirv-val in CI), and the interfaces NEXUS does
+// not handle yet refused by name. NEXUS_DUMP_WORDS=1 prints the words for envydis.
+#include <bit>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+#include "gpu/shader/ir_interp.h"
+#include "gpu/shader/opt.h"
+#include "gpu/shader/spirv.h"
+#include "gpu/shader/translate.h"
+#include "shader_asm.h"
+
+using namespace nexus::gpu::shader;
+using nexus::u32;
+using nexus::u64;
+using shader_asm::Asm;
+
+static int checks, failures;
+#define CHECK(c, ...) do { ++checks; if (!(c)) { ++failures; std::printf("FAIL " __VA_ARGS__); std::printf("\n"); } } while (0)
+
+static u32 B(float f) { return std::bit_cast<u32>(f); }
+static u64 Top(u32 t) { return u64{t} << 48; }
+static constexpr u64 PT = u64{7} << 16;
+// ALD/AST: rd, no index (RZ), address, words, no vertex register (RZ)
+static u64 Ald(u32 rd, u32 addr, u32 words) { return Top(0xefd8) | rd | (u64{0xFF} << 8) | (u64{addr} << 20) | (u64{words - 1} << 47) | (u64{0xFF} << 39) | PT; }
+static u64 Ast(u32 rs, u32 addr, u32 words) { return Top(0xeff0) | rs | (u64{0xFF} << 8) | (u64{addr} << 20) | (u64{words - 1} << 47) | (u64{0xFF} << 39) | PT; }
+// IPA: rd, address, mode (0 pass, 1 multiply, 2 constant), multiplier register
+static u64 Ipa(u32 rd, u32 addr, u32 mode, u32 rb = 0xFF) {
+    return Top(0xe000) | rd | (u64{0xFF} << 8) | (u64{addr} << 28) | (u64{rb} << 20) | (u64{0xFF} << 39) | (u64{mode} << 54) | (u64{7} << 47) | PT;
+}
+// LDC: rd, index register, constant buffer, signed offset, size (4 = 32 bits, 5 = 64 bits)
+static u64 Ldc(u32 rd, u32 ra, u32 cb, int off, u32 size = 4) {
+    return Top(0xef90) | rd | (u64{ra} << 8) | (u64{static_cast<u32>(off) & 0xFFFF} << 20) | (u64{cb} << 36) | (u64{size} << 48) | PT;
+}
+static u64 Fmul(u32 rd, u32 ra, u32 rb) { return Top(0x5c68) | rd | (u64{ra} << 8) | (u64{rb} << 20) | PT; }
+static u64 Rcp(u32 rd, u32 ra) { return Top(0x5080) | rd | (u64{ra} << 8) | (u64{4} << 20) | PT; }
+static u64 Iadd(u32 rd, u32 ra, u32 rb) { return Top(0x5c10) | rd | (u64{ra} << 8) | (u64{rb} << 20) | PT; }
+
+struct Header {
+    u32 w[20] = {};
+    void Set(u32 bit, u32 width, u32 v) { for (u32 k = 0; k < width; ++k) { const u32 b = bit + k; w[b / 32] = (w[b / 32] & ~(1u << (b % 32))) | (((v >> k) & 1) << (b % 32)); } }
+};
+static Header VertexHeader(u32 in_slots, u32 out_slots, bool position) {
+    Header h;
+    h.Set(0, 5, 1); h.Set(5, 5, 3); h.Set(10, 4, 1);
+    for (u32 i = 0; i < 32; ++i) if (in_slots >> i & 1) h.Set(192 + 4 * i, 4, 0xF);
+    for (u32 i = 0; i < 32; ++i) if (out_slots >> i & 1) h.Set(432 + 4 * i, 4, 0xF);
+    if (position) h.Set(424 + 4, 4, 0xF);
+    return h;
+}
+static Header PixelHeader(u32 slot_modes /* 2 bits per slot (all four components) */, u32 targets) {
+    Header h;
+    h.Set(0, 5, 2); h.Set(5, 5, 3); h.Set(10, 4, 5);
+    for (u32 i = 0; i < 8; ++i) { const u32 m = slot_modes >> (2 * i) & 3; for (u32 c = 0; c < 4; ++c) h.Set(192 + 8 * i + 2 * c, 2, m); }
+    for (u32 t = 0; t < 8; ++t) if (targets >> t & 1) h.Set(576 + 4 * t, 4, 0xF);
+    return h;
+}
+
+static bool g_dump = std::getenv("NEXUS_DUMP_WORDS") != nullptr;
+
+static ir::Program Build(Asm& a, const Header& h) {
+    const auto w = a.Finish();
+    if (g_dump) { for (u64 x : w) std::printf("0x%016llx ", static_cast<unsigned long long>(x)); std::printf("\n"); }
+    auto read = [w](u32 o, u64& v) { if (o / 8 >= w.size()) return false; v = w[o / 8]; return true; };
+    ShaderHeader sh;
+    const std::string err = ParseShaderHeader(h.w, sh);
+    if (!err.empty()) std::printf("header: %s\n", err.c_str());
+    return Translate(BuildCfg(read, 8, static_cast<u32>(w.size() * 8)), read, sh);
+}
+static void Spirv(const char* name, const ir::Program& p, SpirvStage stage) {
+    const SpirvResult r = EmitSpirv(p, stage);
+    CHECK(r.error.empty(), "%s: %s", name, r.error.c_str());
+    const std::string st = CheckSpirvStructure(r.words);
+    CHECK(st.empty(), "%s structure: %s", name, st.c_str());
+    if (const char* dir = std::getenv("NEXUS_SPIRV_OUT")) {
+        const std::string path = std::string(dir) + "/" + name + ".spv";
+        if (FILE* f = std::fopen(path.c_str(), "wb")) { std::fwrite(r.words.data(), 4, r.words.size(), f); std::fclose(f); }
+    }
+}
+static bool Refused(const ir::Program& p, const char* what) {
+    const bool ok = !p.Translated() && p.unsupported[0].what.find(what) != std::string::npos;
+    if (!ok) std::printf("expected refusal '%s', got: %s\n", what, p.Translated() ? "(translated)" : p.unsupported[0].what.c_str());
+    return ok;
+}
+
+int main() {
+    { // vertex shader: position = attribute 0 scaled by cbuf0[4]; attribute 1 passed on; vertex id + 1 to output 2.x
+        Asm a;
+        a.Emit(Ald(0, 0x80, 4));          // r0..r3 = attribute 0
+        a.Emit(Ldc(8, 0xFF, 0, 0x10));    // r8 = c0[0x10]
+        for (u32 k = 0; k < 3; ++k) a.Emit(Fmul(k, k, 8));
+        a.Emit(Ast(0, 0x70, 4));          // position
+        a.Emit(Ald(4, 0x90, 4));          // r4..r7 = attribute 1
+        a.Emit(Ast(4, 0x80, 4));          // output 0
+        a.Emit(Ald(9, 0x2FC, 1));         // r9 = vertex id
+        a.Mov32i(10, 1);
+        a.Emit(Iadd(9, 9, 10));
+        a.Emit(Ast(9, 0x90, 1));          // output 1.x
+        a.Exit();
+        ir::Program p = Build(a, VertexHeader(0x3, 0x3, true));
+        CHECK(p.Translated(), "vertex shader: %s", p.Translated() ? "" : p.unsupported[0].what.c_str());
+        ir::ThreadState s;
+        s.input = [](u32 addr, u32 mode) -> u32 {
+            if (mode != ir::InRaw) return 0xDEAD;
+            if (addr >= 0x80 && addr < 0x90) return B(1.0f + (addr - 0x80) / 4);  // 1, 2, 3, 4
+            if (addr >= 0x90 && addr < 0xA0) return 100 + (addr - 0x90) / 4;
+            if (addr == 0x2FC) return 41;
+            return 0;
+        };
+        s.cbuf = [](u32 i, u32 o) { return i == 0 && o == 0x10 ? B(0.5f) : 0u; };
+        CHECK(ir::Run(p, s) == ir::RunResult::Exit, "vertex shader runs");
+        CHECK(s.outputs[0x70] == B(0.5f) && s.outputs[0x74] == B(1.0f) && s.outputs[0x78] == B(1.5f) && s.outputs[0x7C] == B(4.0f), "position");
+        CHECK(s.outputs[0x80] == 100 && s.outputs[0x8C] == 103 && s.outputs[0x90] == 42, "generic outputs and vertex id");
+        Spirv("vertex_basic", p, SpirvStage::Vertex);
+        ir::Program po = p;
+        ir::Optimize(po, ir::LiveAtExit{});
+        ir::ThreadState so = s;
+        so.outputs.clear();
+        CHECK(ir::Run(po, so) == ir::RunResult::Exit && so.outputs == s.outputs, "vertex shader optimised: same outputs");
+        Spirv("vertex_basic_opt", po, SpirvStage::Vertex);
+    }
+    { // pixel shader: perspective input through the usual 1/w multiply, a flat input, a screen-linear
+      // input, colour = (persp, flat bits + 1, linear * c1[8], FragCoord.x); KIL when flat == 7
+        Asm b; // ISETP P0 = r1 == 8 (flat 7 + 1), then @P0 KIL
+        b.Emit(Ipa(9, 0x7C, 0)); b.Emit(Rcp(9, 9)); b.Emit(Ipa(0, 0x80, 1, 9)); b.Emit(Ipa(1, 0x90, 0));
+        b.Mov32i(10, 1); b.Emit(Iadd(1, 1, 10)); b.Emit(Ipa(2, 0xA0, 0)); b.Emit(Ldc(11, 0xFF, 1, 8)); b.Emit(Fmul(2, 2, 11));
+        b.Emit(Ipa(3, 0x70, 0));
+        b.Emit(Top(0x3660) | (u64{0} << 3) | 7 | (u64{1} << 8) | (u64{1} << 48) | (u64{2} << 49) | (u64{8} << 20) | (u64{7} << 39) | PT); // P0 = r1 == 8
+        b.Kil(0);
+        b.Exit();
+        // slot 0 perspective (2), slot 1 constant (1), slot 2 screen-linear (3)
+        ir::Program p = Build(b, PixelHeader(2 | (1 << 2) | (3 << 4), 0x1));
+        CHECK(p.Translated(), "pixel shader: %s", p.Translated() ? "" : p.unsupported[0].what.c_str());
+        CHECK(p.color_reg[0][0] == 0 && p.color_reg[0][3] == 3 && p.color_reg[1][0] == -1, "colour registers from the header");
+        auto inputs = [](u32 flat) {
+            return [flat](u32 addr, u32 mode) -> u32 {
+                if ((mode & 0xF) == ir::InFragCoord) return addr == 0x7C ? B(0.25f) : addr == 0x70 ? B(10.5f) : 0u;
+                if (addr == 0x80 && (mode & 0xF) == ir::InPerspective) return B(3.0f);
+                if (addr == 0x90 && (mode & 0xF) == ir::InRaw) return flat;
+                if (addr == 0xA0 && (mode & 0xF) == ir::InScreenLinear) return B(6.0f);
+                return 0xBAD;
+            };
+        };
+        ir::ThreadState s;
+        s.input = inputs(5);
+        s.cbuf = [](u32 i, u32 o) { return i == 1 && o == 8 ? B(0.5f) : 0u; };
+        CHECK(ir::Run(p, s) == ir::RunResult::Exit, "pixel shader runs");
+        // perspective: 3.0 * (1/w = 0.25) * (w = 4) = 3.0
+        CHECK(s.r[0] == B(3.0f) && s.r[1] == 6 && s.r[2] == B(3.0f) && s.r[3] == B(10.5f), "colour %08x %08x %08x %08x", s.r[0], s.r[1], s.r[2], s.r[3]);
+        ir::ThreadState k;
+        k.input = inputs(7);
+        k.cbuf = s.cbuf;
+        CHECK(ir::Run(p, k) == ir::RunResult::Kill, "pixel shader kills");
+        Spirv("fragment_basic", p, SpirvStage::Fragment);
+        ir::Program po = p;
+        ir::LiveAtExit live;
+        for (u32 c = 0; c < 4; ++c) live.regs[c] = true;
+        ir::Optimize(po, live);
+        ir::ThreadState so;
+        so.input = inputs(5);
+        so.cbuf = s.cbuf;
+        CHECK(ir::Run(po, so) == ir::RunResult::Exit && so.r[0] == s.r[0] && so.r[1] == s.r[1] && so.r[2] == s.r[2] && so.r[3] == s.r[3], "pixel shader optimised");
+        Spirv("fragment_basic_opt", po, SpirvStage::Fragment);
+    }
+    { // LDC: 64-bit, index register, 8/16-bit forms, out of range
+        Asm a;
+        a.Mov32i(1, 4);
+        a.Emit(Ldc(2, 1, 0, 0x8, 5));     // r2, r3 = c0[0xc], c0[0x10]
+        a.Emit(Ldc(4, 0xFF, 0, 0x11, 0)); // u8 at 0x11
+        a.Emit(Ldc(5, 0xFF, 0, 0x12, 3)); // s16 at 0x12
+        a.Emit(Ldc(6, 1, 0, -8, 4));      // index 4 - 8 = -4: out of range, 0
+        a.Exit();
+        ir::Program p = Build(a, VertexHeader(0, 0, false));
+        ir::ThreadState s;
+        s.cbuf = [](u32 i, u32 o) { return i == 0 && o == 0xC ? 0x11111111u : i == 0 && o == 0x10 ? 0x80F1A2B3u : 0x55555555u; };
+        CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit, "ldc runs");
+        CHECK(s.r[2] == 0x11111111u && s.r[3] == 0x80F1A2B3u, "ldc 64-bit with index");
+        CHECK(s.r[4] == 0xA2u && s.r[5] == 0xFFFF80F1u && s.r[6] == 0, "ldc u8 %08x, s16 %08x, out of range %08x", s.r[4], s.r[5], s.r[6]);
+        Spirv("vertex_ldc", p, SpirvStage::Vertex);
+    }
+    // refusals
+    { Asm a; a.Exit(); Header h = PixelHeader(0, 1); h.Set(609, 1, 1); CHECK(Refused(Build(a, h), "depth output"), "depth"); }
+    { Asm a; a.Exit(); Header h = PixelHeader(0, 0); h.Set(576, 4, 0x3); CHECK(Refused(Build(a, h), "partial component mask"), "partial mask"); }
+    { Asm a; a.Exit(); Header h = VertexHeader(0, 0, false); h.Set(10, 4, 4); h.Set(96 + 24, 4, 7); /* geometry, triangle strip */ CHECK(Refused(Build(a, h), "not translated yet"), "geometry stage"); }
+    { Asm a; a.Emit(Ipa(0, 0x80, 3)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(2, 1)), "IPA.SC"), "ipa sc"); }
+    { Asm a; a.Emit(Ipa(0, 0x80, 0)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(0, 1)), "does not declare"), "ipa undeclared"); }
+    { Asm a; a.Emit(Ald(0, 0x80, 1) & ~(u64{0xFF} << 8) | (u64{3} << 8)); a.Exit(); CHECK(Refused(Build(a, VertexHeader(1, 0, false)), "indexed"), "indexed ald"); }
+    { Asm a; a.Emit((Ast(0, 0x80, 1) & ~(u64{0xF} << 16)) | (u64{1} << 16)); a.Exit(); CHECK(Refused(Build(a, VertexHeader(0, 1, false)), "predicated"), "predicated ast"); }
+    { Asm a; a.Emit(Ald(0, 0x80, 1)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(2, 1)), "outside a vertex shader"), "ald in a pixel shader"); }
+    { Asm a; a.Kil(); CHECK(Refused(Build(a, VertexHeader(0, 0, false)), "KIL outside a pixel shader"), "kil in a vertex shader"); }
+    { Asm a; a.Emit(Ast(0, 0x64, 1)); a.Exit(); CHECK(Refused(Build(a, VertexHeader(0, 0, false)), "vertex output attribute"), "layer output"); }
+    std::printf("shader graphics: %d checks, %d failures\n", checks, failures);
+    return failures != 0;
+}

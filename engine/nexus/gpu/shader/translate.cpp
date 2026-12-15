@@ -18,14 +18,15 @@ std::string Hex(u64 v) { char b[24]; std::snprintf(b, sizeof b, "0x%llx", static
 
 class Translator {
 public:
-    Translator(Program& p) : p_(p) {}
+    Translator(Program& p, const ShaderHeader* hdr = nullptr) : p_(p), hdr_(hdr) {}
 
     // ---- emission ------------------------------------------------------------------------------
-    u32 Emit(Opcode op, Type t, std::initializer_list<u32> args = {}, u32 imm = 0) {
+    u32 Emit(Opcode op, Type t, std::initializer_list<u32> args = {}, u32 imm = 0, u32 aux = 0) {
         Inst in;
         in.op = op;
         in.type = t;
         in.imm = imm;
+        in.aux = aux;
         in.guest_offset = offset_;
         for (u32 a : args) in.args[in.nargs++] = a;
         p_.insts.push_back(in);
@@ -265,6 +266,117 @@ public:
         return true;
     }
 
+    // ---- attributes and constant buffers -------------------------------------------------------
+    ShaderType Stage() const { return hdr_ ? hdr_->shader_type : ShaderType::Invalid; }
+    static bool Generic(u32 a) { return a >= 0x80 && a < 0x280; }
+    u32 Input(u32 addr, u32 mode, Type t) {
+        auto [it, fresh] = p_.inputs.emplace(addr, mode);
+        if (!fresh && it->second != mode) { Unsupported("attribute " + Hex(addr) + " read with two interpolation modes"); }
+        return Emit(Opcode::GetInput, t, {}, addr, mode);
+    }
+    bool AttributeCommon(bool store) {
+        if (insn_.ra != 255) return Unsupported("indexed attribute access");
+        if (insn_.Bit(31)) return Unsupported("patch attributes");
+        if (!store && insn_.Bit(32)) return Unsupported("reading output attributes");
+        if (insn_.Bits(39, 8) != 255) return Unsupported("vertex-select register (tessellation, geometry)"); // (no operand form: read the field)
+        if (insn_.Bits(20, 10) % 4) return Unsupported("unaligned attribute address");
+        return true;
+    }
+    bool Ald() {
+        if (Stage() != ShaderType::Vertex) return Unsupported("ALD outside a vertex shader is not translated yet");
+        if (!AttributeCommon(false)) return false;
+        const u32 n = insn_.Bits(47, 2) + 1, base = insn_.Bits(20, 10);
+        for (u32 k = 0; k < n; ++k) {
+            const u32 a = base + 4 * k;
+            if (!Generic(a) && a != 0x2F8 && a != 0x2FC) return Unsupported("vertex input attribute " + Hex(a));
+        }
+        for (u32 k = 0; k < n; ++k) {
+            const u32 v = Input(base + 4 * k, InRaw, Type::U32);
+            if (insn_.rd != 255) SetReg(insn_.rd + k <= 254 ? insn_.rd + k : 255, v);
+        }
+        return true;
+    }
+    bool Ast() {
+        if (Stage() != ShaderType::Vertex) return Unsupported("AST outside a vertex shader is not translated yet");
+        if (!AttributeCommon(true)) return false;
+        if (guard_) return Unsupported("predicated attribute store");
+        const u32 n = insn_.Bits(47, 2) + 1, base = insn_.Bits(20, 10);
+        for (u32 k = 0; k < n; ++k) {
+            const u32 a = base + 4 * k;
+            if (!Generic(a) && !(a >= 0x6C && a < 0x80) && !(a >= 0x2C0 && a < 0x2E0))
+                return Unsupported("vertex output attribute " + Hex(a));
+        }
+        for (u32 k = 0; k < n; ++k) {
+            const u32 r = insn_.rd == 255 ? 255 : insn_.rd + k;
+            p_.outputs.insert(base + 4 * k);
+            Emit(Opcode::SetOutput, Type::Void, {Reg(r <= 254 ? r : 255)}, base + 4 * k);
+        }
+        return true;
+    }
+    bool Ipa() {
+        if (Stage() != ShaderType::Pixel) return Unsupported("IPA outside a pixel shader");
+        if (insn_.Bit(38)) return Unsupported("indexed IPA");
+        const u32 mode = insn_.Bits(54, 2), sample = insn_.Bits(52, 2);
+        if (mode == 3) return Unsupported("IPA.SC mode");
+        if (sample == 2) return Unsupported("IPA at an offset");
+        if (sample == 3) return Unsupported("IPA sample mode 3");
+        if (insn_.Bits(47, 3) != 7 || insn_.Bit(50)) return Unsupported("IPA with a predicate operand other than PT");
+        const u32 addr = insn_.Bits(28, 10);
+        const u32 centroid = sample == 1 ? InCentroid : 0;
+        u32 v;
+        if (addr >= 0x70 && addr < 0x80 && addr % 4 == 0) {
+            v = Input(addr, InFragCoord, Type::F32);
+        } else if (Generic(addr) && addr % 4 == 0) {
+            const u32 slot = (addr - 0x80) / 16, comp = (addr % 16) / 4;
+            const PixelImap m = hdr_->pixel_input_mode[slot][comp];
+            if (mode == 2 || m == PixelImap::Constant) {
+                v = F(Input(addr, InRaw, Type::U32));
+            } else if (m == PixelImap::Perspective) {
+                // Maxwell interpolates attribute / w linearly in screen space (programs multiply by
+                // w themselves): the perspective-correct value times FragCoord.w (= 1/w)
+                const u32 pc = Input(addr, InPerspective | centroid, Type::F32);
+                v = Emit(Opcode::FMul, Type::F32, {pc, Input(0x7C, InFragCoord, Type::F32)});
+            } else if (m == PixelImap::ScreenLinear) {
+                v = Input(addr, InScreenLinear | centroid, Type::F32);
+            } else {
+                return Unsupported("IPA of attribute " + Hex(addr) + ", which the header does not declare");
+            }
+        } else {
+            return Unsupported("pixel input attribute " + Hex(addr));
+        }
+        if (mode == 1) v = Emit(Opcode::FMul, Type::F32, {v, F(Reg(insn_.Bits(20, 8)))}); // multiply mode (multiplier in bits 20..27)
+        SetReg(insn_.rd, Sat(v, insn_.Bit(51)));
+        return true;
+    }
+    bool Ldc() {
+        if (insn_.Bits(44, 2)) return Unsupported("LDC addressing mode " + std::to_string(insn_.Bits(44, 2)));
+        const u32 size = insn_.Bits(48, 3);
+        if (size > 5) return Unsupported("LDC size " + std::to_string(size));
+        const u32 index = insn_.Bits(36, 5);
+        const u32 off = static_cast<u32>(static_cast<i32>(insn_.Bits(20, 16) << 16) >> 16);
+        u32 addr = ImmU(off);
+        if (insn_.ra != 255) addr = Emit(Opcode::IAdd, Type::U32, {Reg(insn_.ra), addr});
+        p_.cbufs_used[index] = true;
+        auto word = [&](u32 a) { return Emit(Opcode::GetCbuf, Type::U32, {a}, index); };
+        if (size == 4) { SetReg(insn_.rd, word(addr)); return true; }
+        if (size == 5) {
+            if (insn_.rd % 2 && insn_.rd != 255) return Unsupported("64-bit LDC to an odd register");
+            const u32 lo = word(addr), hi = word(Emit(Opcode::IAdd, Type::U32, {addr, ImmU(4)}));
+            SetReg(insn_.rd, lo);
+            SetReg(insn_.rd == 255 ? 255 : insn_.rd + 1, hi);
+            return true;
+        }
+        // 8 and 16 bits: from the aligned word, at the byte (u8/s8) or halfword (u16/s16) offset
+        const bool half = size >= 2, sign = size % 2;
+        const u32 w = word(addr);
+        const u32 byte = Emit(Opcode::And, Type::U32, {addr, ImmU(half ? 2u : 3u)});
+        const u32 sh = Emit(Opcode::Shl, Type::U32, {byte, ImmU(3)});
+        const u32 up = Emit(Opcode::Shl, Type::U32, {w, Emit(Opcode::IAdd, Type::U32, {ImmU(half ? 16u : 24u), Emit(Opcode::INeg, Type::U32, {sh})})});
+        const u32 v = Emit(sign ? Opcode::ShrS : Opcode::ShrU, Type::U32, {up, ImmU(half ? 16u : 24u)});
+        SetReg(insn_.rd, v);
+        return true;
+    }
+
     bool One() {
         switch (insn_.op) {
         case Op::NOP: return true;
@@ -284,6 +396,10 @@ public:
         case Op::MOV32I: return Mov32i();
         case Op::SEL: return Sel();
         case Op::LOP32I: return Lop32i();
+        case Op::ALD: return Ald();
+        case Op::AST: return Ast();
+        case Op::IPA: return Ipa();
+        case Op::LDC: return Ldc();
         default: return Unsupported("not translated yet");
         }
     }
@@ -310,6 +426,13 @@ public:
                 One();
             }
             guard_.reset();
+            if ((b.end_kind == shader::Block::End::Kill || b.end_kind == shader::Block::End::CondKill) && hdr_ &&
+                hdr_->shader_type != ShaderType::Pixel) {
+                offset_ = b.insns.back();
+                insn_ = Insn{};
+                insn_.op = Op::KIL;
+                Unsupported("KIL outside a pixel shader");
+            }
             switch (b.end_kind) {
             case shader::Block::End::CondJump: case shader::Block::End::CondExit: case shader::Block::End::CondKill:
                 offset_ = b.insns.back();
@@ -322,6 +445,7 @@ public:
 
 private:
     Program& p_;
+    const ShaderHeader* hdr_;
     ir::Block* block_ = nullptr;
     u32 offset_ = 0;
     Insn insn_;
@@ -329,6 +453,33 @@ private:
 };
 
 } // namespace
+
+ir::Program Translate(const Cfg& cfg, const CodeReader& read, const ShaderHeader& header) {
+    Program p;
+    p.has_header = true;
+    p.header = header;
+    auto refuse = [&](const std::string& why) { p.unsupported.push_back({0, 0, "shader header: " + why}); return p; };
+    if (header.shader_type != ShaderType::Vertex && header.shader_type != ShaderType::Pixel)
+        return refuse("stage " + std::to_string(static_cast<int>(header.shader_type)) + " (tessellation, geometry) is not translated yet");
+    if (header.shader_type == ShaderType::Pixel) {
+        for (auto& t : p.color_reg) t.fill(-1);
+        int next = 0;
+        for (u32 t = 0; t < 8; ++t) {
+            const u8 m = header.omap_target[t];
+            if (m == 0) continue;
+            if (m != 0xF) return refuse("render target " + std::to_string(t) + " with a partial component mask (register packing unconfirmed)");
+            for (u32 c = 0; c < 4; ++c) { p.color_reg[t][c] = next; p.regs_used[next] = true; ++next; }
+        }
+        if (header.omap_sample_mask) { p.sample_mask_reg = next; p.regs_used[next] = true; ++next; }
+        if (header.omap_depth) return refuse("depth output (its register is unconfirmed)");
+    }
+    if (!cfg.error.empty()) {
+        p.unsupported.push_back({cfg.error_offset, 0, "control flow: " + cfg.error});
+        return p;
+    }
+    Translator(p, &p.header).Run(cfg, read);
+    return p;
+}
 
 ir::Program Translate(const Cfg& cfg, const CodeReader& read) {
     Program p;

@@ -19,6 +19,7 @@
 // differ in the last bit.
 #pragma once
 
+#include <array>
 #include <string>
 #include <vector>
 
@@ -26,12 +27,31 @@
 
 namespace nexus::gpu::shader {
 
+// Numeric type of a vertex input or colour output (the vertex attribute or render-target format
+// decides it at draw time; Vulkan requires the shader to match).
+enum class AttrType : u8 { Float, Sint, Uint };
+
+// What the renderer tells the compiler about a graphics stage's surroundings.
+struct StageInterface {
+    std::array<AttrType, 32> vertex_input{};   // generic vertex inputs 0..31
+    std::array<AttrType, 8> color_output{};    // render targets 0..7
+    u32 cbuf_binding_base = 0;                 // constant buffer i at binding base + i (set 0)
+};
+
 enum class SpirvStage {
     // Test entry point: a compute shader with one invocation. Binding 0 (set 0) is a storage
     // buffer { uint r[256]; uint p[8]; uint result; }: registers and predicates are loaded from
     // it, the program runs, and they are written back with result = 1 (exit) or 2 (kill).
     // Constant buffer i is a uniform buffer { uvec4 data[4096]; } at binding 1 + i.
     TestCompute,
+    // Vertex shader: generic inputs at Location = attribute slot (vec4 of StageInterface type),
+    // vertex and instance index; outputs Position, PointSize, ClipDistance[8] and each generic
+    // output component as a float at Location = slot, Component = component.
+    Vertex,
+    // Pixel shader: FragCoord, generic input components as floats at Location/Component with the
+    // header's interpolation (Flat for constant, NoPerspective, Centroid); colour outputs at
+    // Location = render target; SampleMask. KIL becomes OpKill.
+    Fragment,
 };
 
 enum class DenormMode {
@@ -45,7 +65,8 @@ struct SpirvResult {
     std::string error; // non-empty: no module (the program was not translated, or a bad target)
 };
 
-SpirvResult EmitSpirv(const ir::Program& p, SpirvStage stage, DenormMode denorm = DenormMode::Preserve);
+SpirvResult EmitSpirv(const ir::Program& p, SpirvStage stage, DenormMode denorm = DenormMode::Preserve,
+                      const StageInterface* iface = nullptr);
 
 // Structural self-check of a module (header, instruction lengths, every result id defined once
 // and within the bound). Not a substitute for spirv-val, which CI runs on generated modules.
