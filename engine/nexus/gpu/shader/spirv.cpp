@@ -1,0 +1,452 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS SPIR-V generation (see spirv.h). Original NEXUS code.
+#include "gpu/shader/spirv.h"
+
+#include <bit>
+#include <map>
+#include <set>
+#include <unordered_map>
+
+namespace nexus::gpu::shader {
+
+namespace {
+
+// SPIR-V numbers (specification, unified1 grammar)
+enum SpvOp : u32 {
+    OpDebugName = 5, OpExtInstImport = 11, OpExtInst = 12, OpMemoryModel = 14, OpEntryPoint = 15, OpExecutionMode = 16, OpCapability = 17,
+    OpTypeVoid = 19, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypeArray = 28, OpTypeStruct = 30,
+    OpTypePointer = 32, OpTypeFunction = 33, OpConstantTrue = 41, OpConstantFalse = 42, OpConstant = 43, OpFunction = 54,
+    OpFunctionEnd = 56, OpVariable = 59, OpLoad = 61, OpStore = 62, OpAccessChain = 65, OpDecorate = 71, OpMemberDecorate = 72,
+    OpVectorExtractDynamic = 77, OpBitcast = 124, OpSNegate = 126, OpIAdd = 128, OpFAdd = 129, OpFMul = 133, OpFDiv = 136,
+    OpIsNan = 156, OpLogicalNotEqual = 165, OpLogicalOr = 166, OpLogicalAnd = 167, OpLogicalNot = 168, OpSelect = 169,
+    OpIEqual = 170, OpINotEqual = 171, OpUGreaterThan = 172, OpSGreaterThan = 173, OpUGreaterThanEqual = 174,
+    OpSGreaterThanEqual = 175, OpULessThan = 176, OpSLessThan = 177, OpULessThanEqual = 178, OpSLessThanEqual = 179,
+    OpFOrdEqual = 180, OpFUnordEqual = 181, OpFOrdNotEqual = 182, OpFUnordNotEqual = 183, OpFOrdLessThan = 184,
+    OpFUnordLessThan = 185, OpFOrdGreaterThan = 186, OpFUnordGreaterThan = 187, OpFOrdLessThanEqual = 188,
+    OpFUnordLessThanEqual = 189, OpFOrdGreaterThanEqual = 190, OpFUnordGreaterThanEqual = 191, OpShiftRightLogical = 194,
+    OpShiftRightArithmetic = 195, OpShiftLeftLogical = 196, OpBitwiseOr = 197, OpBitwiseXor = 198, OpBitwiseAnd = 199,
+    OpNot = 200, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249, OpBranchConditional = 250,
+    OpSwitch = 251, OpReturn = 253,
+};
+enum : u32 { CapShader = 1, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScFunction = 7, ScStorageBuffer = 12,
+             DecBlock = 2, DecArrayStride = 6, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35 };
+enum : u32 { GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80 };
+constexpr u32 kExitPc = 0xFFFFFFFFu, kKillPc = 0xFFFFFFFEu;
+
+class Module {
+public:
+    u32 Id() { return next_id_++; }
+    u32 Bound() const { return next_id_; }
+    static void Put(std::vector<u32>& s, u32 op, std::initializer_list<u32> operands) {
+        s.push_back((static_cast<u32>(operands.size() + 1) << 16) | op);
+        s.insert(s.end(), operands);
+    }
+    static void PutString(std::vector<u32>& s, u32 op, std::initializer_list<u32> before, const std::string& str, std::initializer_list<u32> after) {
+        std::vector<u32> lit((str.size() + 4) / 4, 0);
+        for (size_t k = 0; k < str.size(); ++k) lit[k / 4] |= static_cast<u32>(static_cast<unsigned char>(str[k])) << (8 * (k % 4));
+        s.push_back((static_cast<u32>(before.size() + lit.size() + after.size() + 1) << 16) | op);
+        s.insert(s.end(), before);
+        s.insert(s.end(), lit.begin(), lit.end());
+        s.insert(s.end(), after);
+    }
+
+    // types and constants, created once
+    u32 Type(const std::vector<u32>& key, u32 op) {
+        auto it = types_.find(key);
+        if (it != types_.end()) return it->second;
+        const u32 id = Id();
+        // opcode word, result id, then the key's operands (key[0] is the opcode)
+        globals.push_back((static_cast<u32>(key.size()) + 1) << 16 | op);
+        globals.push_back(id);
+        globals.insert(globals.end(), key.begin() + 1, key.end());
+        types_[key] = id;
+        return id;
+    }
+    u32 Void() { return Type({OpTypeVoid}, OpTypeVoid); }
+    u32 Bool() { return Type({OpTypeBool}, OpTypeBool); }
+    u32 U32() { return Type({OpTypeInt, 32, 0}, OpTypeInt); }
+    u32 F32() { return Type({OpTypeFloat, 32}, OpTypeFloat); }
+    u32 Vec(u32 elem, u32 n) { return Type({OpTypeVector, elem, n}, OpTypeVector); }
+    u32 Ptr(u32 sc, u32 t) { return Type({OpTypePointer, sc, t}, OpTypePointer); }
+    u32 Fn(u32 ret) { return Type({OpTypeFunction, ret}, OpTypeFunction); }
+    u32 Array(u32 elem, u32 n) { return Type({OpTypeArray, elem, ConstU(n)}, OpTypeArray); }
+    u32 Struct(std::initializer_list<u32> members, u32 tag) { // tag keeps structs with equal members apart
+        std::vector<u32> key{OpTypeStruct};
+        key.insert(key.end(), members);
+        auto it = structs_.find({key, tag});
+        if (it != structs_.end()) return it->second;
+        const u32 id = Id();
+        globals.push_back((static_cast<u32>(key.size()) + 1) << 16 | OpTypeStruct);
+        globals.push_back(id);
+        globals.insert(globals.end(), key.begin() + 1, key.end());
+        structs_[{key, tag}] = id;
+        return id;
+    }
+    u32 Const(u32 type, u32 bits) {
+        auto it = consts_.find({type, bits});
+        if (it != consts_.end()) return it->second;
+        const u32 id = Id();
+        Put(globals, OpConstant, {type, id, bits});
+        consts_[{type, bits}] = id;
+        return id;
+    }
+    u32 ConstU(u32 v) { return Const(U32(), v); }
+    u32 ConstF(float f) { return Const(F32(), std::bit_cast<u32>(f)); }
+    u32 ConstB(bool b) {
+        u32& id = b ? true_ : false_;
+        if (!id) { id = Id(); Put(globals, b ? OpConstantTrue : OpConstantFalse, {Bool(), id}); }
+        return id;
+    }
+
+    std::vector<u32> header_ops, decorations, globals, body;
+
+private:
+    u32 next_id_ = 1;
+    std::map<std::vector<u32>, u32> types_;
+    std::map<std::pair<std::vector<u32>, u32>, u32> structs_;
+    std::map<std::pair<u32, u32>, u32> consts_;
+    u32 true_ = 0, false_ = 0;
+};
+
+class Emitter {
+public:
+    Emitter(const ir::Program& p) : p_(p) {}
+
+    SpirvResult Run() {
+        SpirvResult r;
+        for (size_t k = 0; k < p_.blocks.size(); ++k) block_index_[p_.blocks[k].begin] = static_cast<u32>(k);
+        Module& m = m_;
+        glsl_ = m.Id();
+        const u32 main = m.Id();
+        // state buffer
+        const u32 u32t = m.U32(), boolt = m.Bool(), f32t = m.F32();
+        const u32 regs_t = m.Array(u32t, 256), preds_t = m.Array(u32t, 8);
+        const u32 state_t = m.Struct({regs_t, preds_t, u32t}, 0);
+        state_var_ = m.Id();
+        m.Put(m.decorations, OpDecorate, {regs_t, DecArrayStride, 4});
+        m.Put(m.decorations, OpDecorate, {preds_t, DecArrayStride, 4});
+        m.Put(m.decorations, OpDecorate, {state_t, DecBlock});
+        m.Put(m.decorations, OpMemberDecorate, {state_t, 0, DecOffset, 0});
+        m.Put(m.decorations, OpMemberDecorate, {state_t, 1, DecOffset, 1024});
+        m.Put(m.decorations, OpMemberDecorate, {state_t, 2, DecOffset, 1056});
+        m.Put(m.decorations, OpDecorate, {state_var_, DecDescriptorSet, 0});
+        m.Put(m.decorations, OpDecorate, {state_var_, DecBinding, 0});
+        m.Put(m.globals, OpVariable, {m.Ptr(ScStorageBuffer, state_t), state_var_, ScStorageBuffer});
+        // constant buffers
+        for (u32 i = 0; i < p_.cbufs_used.size(); ++i) {
+            if (!p_.cbufs_used[i]) continue;
+            const u32 arr = m.Array(m.Vec(u32t, 4), 4096);
+            const u32 st = m.Struct({arr}, 1 + i);
+            const u32 var = m.Id();
+            m.Put(m.decorations, OpDecorate, {arr, DecArrayStride, 16});
+            m.Put(m.decorations, OpDecorate, {st, DecBlock});
+            m.Put(m.decorations, OpMemberDecorate, {st, 0, DecOffset, 0});
+            m.Put(m.decorations, OpDecorate, {var, DecDescriptorSet, 0});
+            m.Put(m.decorations, OpDecorate, {var, DecBinding, 1 + i});
+            m.Put(m.globals, OpVariable, {m.Ptr(ScUniform, st), var, ScUniform});
+            cbuf_var_[i] = var;
+        }
+
+        // function
+        std::vector<u32>& b = m.body;
+        m.Put(b, OpFunction, {m.Void(), main, 0, m.Fn(m.Void())});
+        const u32 entry = m.Id(), header = m.Id(), dispatch = m.Id(), sel_merge = m.Id(), cont = m.Id(), merge = m.Id(), def = m.Id();
+        std::vector<u32> labels(p_.blocks.size());
+        for (u32& l : labels) l = m.Id();
+        m.Put(b, OpLabel, {entry});
+        pc_var_ = m.Id();
+        m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), pc_var_, ScFunction});
+        for (u32 k = 0; k < 256; ++k)
+            if (p_.regs_used[k]) { reg_var_[k] = m.Id(); m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), reg_var_[k], ScFunction}); }
+        for (u32 k = 0; k < 7; ++k)
+            if (p_.preds_used[k]) { pred_var_[k] = m.Id(); m.Put(b, OpVariable, {m.Ptr(ScFunction, boolt), pred_var_[k], ScFunction}); }
+        // load the state
+        for (auto [k, var] : reg_var_) {
+            const u32 ptr = m.Id(), v = m.Id();
+            m.Put(b, OpAccessChain, {m.Ptr(ScStorageBuffer, u32t), ptr, state_var_, m.ConstU(0), m.ConstU(k)});
+            m.Put(b, OpLoad, {u32t, v, ptr});
+            m.Put(b, OpStore, {var, v});
+        }
+        for (auto [k, var] : pred_var_) {
+            const u32 ptr = m.Id(), v = m.Id(), t = m.Id();
+            m.Put(b, OpAccessChain, {m.Ptr(ScStorageBuffer, u32t), ptr, state_var_, m.ConstU(1), m.ConstU(k)});
+            m.Put(b, OpLoad, {u32t, v, ptr});
+            m.Put(b, OpINotEqual, {boolt, t, v, m.ConstU(0)});
+            m.Put(b, OpStore, {var, t});
+        }
+        m.Put(b, OpStore, {pc_var_, m.ConstU(0)});
+        m.Put(b, OpBranch, {header});
+        // loop header and dispatch
+        m.Put(b, OpLabel, {header});
+        m.Put(b, OpLoopMerge, {merge, cont, 0});
+        m.Put(b, OpBranch, {dispatch});
+        m.Put(b, OpLabel, {dispatch});
+        const u32 pcv = m.Id();
+        m.Put(b, OpLoad, {u32t, pcv, pc_var_});
+        m.Put(b, OpSelectionMerge, {sel_merge, 0});
+        b.push_back(((3 + 2 * static_cast<u32>(p_.blocks.size())) << 16) | OpSwitch);
+        b.push_back(pcv);
+        b.push_back(def);
+        for (u32 k = 0; k < p_.blocks.size(); ++k) { b.push_back(k); b.push_back(labels[k]); }
+        // blocks
+        for (u32 k = 0; k < p_.blocks.size(); ++k) {
+            m.Put(b, OpLabel, {labels[k]});
+            if (!Block(p_.blocks[k], r.error)) return r;
+            m.Put(b, OpBranch, {sel_merge});
+        }
+        m.Put(b, OpLabel, {def});
+        m.Put(b, OpStore, {pc_var_, m.ConstU(kExitPc)});
+        m.Put(b, OpBranch, {sel_merge});
+        m.Put(b, OpLabel, {sel_merge});
+        m.Put(b, OpBranch, {cont});
+        m.Put(b, OpLabel, {cont});
+        const u32 pc2 = m.Id(), done = m.Id();
+        m.Put(b, OpLoad, {u32t, pc2, pc_var_});
+        m.Put(b, OpUGreaterThanEqual, {boolt, done, pc2, m.ConstU(kKillPc)});
+        m.Put(b, OpBranchConditional, {done, merge, header});
+        // write the state back
+        m.Put(b, OpLabel, {merge});
+        for (auto [k, var] : reg_var_) {
+            const u32 ptr = m.Id(), v = m.Id();
+            m.Put(b, OpLoad, {u32t, v, var});
+            m.Put(b, OpAccessChain, {m.Ptr(ScStorageBuffer, u32t), ptr, state_var_, m.ConstU(0), m.ConstU(k)});
+            m.Put(b, OpStore, {ptr, v});
+        }
+        for (auto [k, var] : pred_var_) {
+            const u32 ptr = m.Id(), v = m.Id(), t = m.Id();
+            m.Put(b, OpLoad, {boolt, v, var});
+            m.Put(b, OpSelect, {u32t, t, v, m.ConstU(1), m.ConstU(0)});
+            m.Put(b, OpAccessChain, {m.Ptr(ScStorageBuffer, u32t), ptr, state_var_, m.ConstU(1), m.ConstU(k)});
+            m.Put(b, OpStore, {ptr, t});
+        }
+        {
+            const u32 pc3 = m.Id(), killed = m.Id(), res = m.Id(), ptr = m.Id();
+            m.Put(b, OpLoad, {u32t, pc3, pc_var_});
+            m.Put(b, OpIEqual, {boolt, killed, pc3, m.ConstU(kKillPc)});
+            m.Put(b, OpSelect, {u32t, res, killed, m.ConstU(2), m.ConstU(1)});
+            m.Put(b, OpAccessChain, {m.Ptr(ScStorageBuffer, u32t), ptr, state_var_, m.ConstU(2)});
+            m.Put(b, OpStore, {ptr, res});
+        }
+        m.Put(b, OpReturn, {});
+        m.Put(b, OpFunctionEnd, {});
+        (void)f32t;
+
+        // header section
+        std::vector<u32>& h = m.header_ops;
+        m.Put(h, OpCapability, {CapShader});
+        m.PutString(h, OpExtInstImport, {glsl_}, "GLSL.std.450", {});
+        m.Put(h, OpMemoryModel, {0, 1});
+        m.PutString(h, OpEntryPoint, {ModelGLCompute, main}, "main", {});
+        m.Put(h, OpExecutionMode, {main, ModeLocalSize, 1, 1, 1});
+
+        r.words = {0x07230203u, 0x00010300u, 0x4E580000u /* generator: NEXUS, unregistered */, m.Bound(), 0};
+        for (auto* s : {&m.header_ops, &m.decorations, &m.globals, &m.body}) r.words.insert(r.words.end(), s->begin(), s->end());
+        return r;
+    }
+
+private:
+    const ir::Program& p_;
+    Module m_;
+    u32 glsl_ = 0, state_var_ = 0, pc_var_ = 0;
+    std::map<u32, u32> reg_var_, pred_var_, cbuf_var_;
+    std::unordered_map<u32, u32> block_index_;
+    std::unordered_map<u32, u32> val_; // IR value -> SPIR-V id
+
+    u32 TypeOf(ir::Type t) {
+        switch (t) {
+        case ir::Type::U1: return m_.Bool();
+        case ir::Type::U32: return m_.U32();
+        case ir::Type::F32: return m_.F32();
+        default: return m_.Void();
+        }
+    }
+    u32 Op(u32 op, u32 type, std::initializer_list<u32> args) {
+        const u32 id = m_.Id();
+        std::vector<u32>& b = m_.body;
+        b.push_back((static_cast<u32>(args.size()) + 3) << 16 | op);
+        b.push_back(type);
+        b.push_back(id);
+        b.insert(b.end(), args);
+        return id;
+    }
+    u32 Ext(u32 fn, u32 type, std::initializer_list<u32> args) {
+        const u32 id = m_.Id();
+        std::vector<u32>& b = m_.body;
+        b.push_back((static_cast<u32>(args.size()) + 5) << 16 | OpExtInst);
+        b.push_back(type);
+        b.push_back(id);
+        b.push_back(glsl_);
+        b.push_back(fn);
+        b.insert(b.end(), args);
+        return id;
+    }
+    u32 SignBit(u32 v, bool abs) { // exact negate / absolute value on the bit pattern
+        const u32 u = Op(OpBitcast, m_.U32(), {v});
+        const u32 w = abs ? Op(OpBitwiseAnd, m_.U32(), {u, m_.ConstU(0x7FFFFFFFu)}) : Op(OpBitwiseXor, m_.U32(), {u, m_.ConstU(0x80000000u)});
+        return Op(OpBitcast, m_.F32(), {w});
+    }
+    u32 Fcmp(u32 cond, u32 a, u32 b) {
+        const u32 bt = m_.Bool();
+        static const u32 ordered[] = {0, OpFOrdLessThan, OpFOrdEqual, OpFOrdLessThanEqual, OpFOrdGreaterThan, OpFOrdNotEqual, OpFOrdGreaterThanEqual};
+        static const u32 unordered[] = {0, OpFUnordLessThan, OpFUnordEqual, OpFUnordLessThanEqual, OpFUnordGreaterThan, OpFUnordNotEqual, OpFUnordGreaterThanEqual};
+        if (cond == ir::F_False) return m_.ConstB(false);
+        if (cond == ir::F_True) return m_.ConstB(true);
+        if (cond == ir::F_Num || cond == ir::F_Nan) {
+            const u32 nan = Op(OpLogicalOr, bt, {Op(OpIsNan, bt, {a}), Op(OpIsNan, bt, {b})});
+            return cond == ir::F_Nan ? nan : Op(OpLogicalNot, bt, {nan});
+        }
+        return Op(cond & 8 ? unordered[cond & 7] : ordered[cond & 7], bt, {a, b});
+    }
+    u32 Icmp(u32 cond, u32 a, u32 b) {
+        const bool s = cond & ir::kIcmpSigned;
+        static const u32 un[] = {0, OpULessThan, OpIEqual, OpULessThanEqual, OpUGreaterThan, OpINotEqual, OpUGreaterThanEqual};
+        static const u32 sg[] = {0, OpSLessThan, OpIEqual, OpSLessThanEqual, OpSGreaterThan, OpINotEqual, OpSGreaterThanEqual};
+        const u32 rel = cond & 7;
+        if (rel == 0) return m_.ConstB(false);
+        if (rel == 7) return m_.ConstB(true);
+        return Op(s ? sg[rel] : un[rel], m_.Bool(), {a, b});
+    }
+    u32 Shift(u32 op, u32 a, u32 n) { // counts of 32 or more: 0, or the sign for arithmetic shifts
+        const u32 ut = m_.U32();
+        const u32 big = Op(OpUGreaterThanEqual, m_.Bool(), {n, m_.ConstU(32)});
+        if (op == OpShiftRightArithmetic) {
+            const u32 c = Op(OpSelect, ut, {big, m_.ConstU(31), n});
+            return Op(op, ut, {a, c});
+        }
+        const u32 safe = Op(OpSelect, ut, {big, m_.ConstU(0), n});
+        return Op(OpSelect, ut, {big, m_.ConstU(0), Op(op, ut, {a, safe})});
+    }
+
+    bool Block(const ir::Block& blk, std::string& error) {
+        Module& m = m_;
+        const u32 ut = m.U32(), ft = m.F32(), bt = m.Bool();
+        for (u32 id : blk.code) {
+            const ir::Inst& in = p_.insts[id];
+            auto A = [&](int k) { return val_.at(in.args[k]); };
+            const u32 t = TypeOf(in.type);
+            u32 v = 0;
+            using O = ir::Opcode;
+            switch (in.op) {
+            case O::Imm:
+                v = in.type == ir::Type::U1 ? m.ConstB(in.imm != 0) : m.Const(t, in.imm);
+                break;
+            case O::GetReg:
+                v = in.imm == 255 ? m.ConstU(0) : Op(OpLoad, ut, {reg_var_.at(in.imm)});
+                break;
+            case O::SetReg:
+                if (in.imm != 255) m.Put(m.body, OpStore, {reg_var_.at(in.imm), A(0)});
+                break;
+            case O::GetPred:
+                v = in.imm == 7 ? m.ConstB(true) : Op(OpLoad, bt, {pred_var_.at(in.imm)});
+                break;
+            case O::SetPred:
+                if (in.imm != 7) m.Put(m.body, OpStore, {pred_var_.at(in.imm), A(0)});
+                break;
+            case O::GetCbuf: {
+                const u32 idx = Op(OpShiftRightLogical, ut, {A(0), m.ConstU(4)});
+                const u32 comp = Op(OpBitwiseAnd, ut, {Op(OpShiftRightLogical, ut, {A(0), m.ConstU(2)}), m.ConstU(3)});
+                const u32 vec = m.Vec(ut, 4);
+                const u32 ptr = Op(OpAccessChain, m.Ptr(ScUniform, vec), {cbuf_var_.at(in.imm), m.ConstU(0), idx});
+                v = Op(OpVectorExtractDynamic, ut, {Op(OpLoad, vec, {ptr}), comp});
+                break;
+            }
+            case O::FAdd: v = Op(OpFAdd, ft, {A(0), A(1)}); break;
+            case O::FMul: v = Op(OpFMul, ft, {A(0), A(1)}); break;
+            case O::FFma: v = Ext(GlslFma, ft, {A(0), A(1), A(2)}); break;
+            case O::FMin: v = Ext(GlslNMin, ft, {A(0), A(1)}); break;
+            case O::FMax: v = Ext(GlslNMax, ft, {A(0), A(1)}); break;
+            case O::FNeg: v = SignBit(A(0), false); break;
+            case O::FAbs: v = SignBit(A(0), true); break;
+            case O::FSaturate: {
+                const u32 pos = Op(OpFOrdGreaterThan, bt, {A(0), m.ConstF(0.0f)});
+                v = Op(OpSelect, ft, {pos, Ext(GlslNMin, ft, {A(0), m.ConstF(1.0f)}), m.ConstF(0.0f)});
+                break;
+            }
+            case O::FRcp: v = Op(OpFDiv, ft, {m.ConstF(1.0f), A(0)}); break;
+            case O::FRsq: v = Ext(GlslInverseSqrt, ft, {A(0)}); break;
+            case O::FLog2: v = Ext(GlslLog2, ft, {A(0)}); break;
+            case O::FSqrt: v = Ext(GlslSqrt, ft, {A(0)}); break;
+            case O::FCmp: v = Fcmp(in.imm, A(0), A(1)); break;
+            case O::IAdd: v = Op(OpIAdd, ut, {A(0), A(1)}); break;
+            case O::INeg: v = Op(OpSNegate, ut, {A(0)}); break;
+            case O::And: v = Op(OpBitwiseAnd, ut, {A(0), A(1)}); break;
+            case O::Or: v = Op(OpBitwiseOr, ut, {A(0), A(1)}); break;
+            case O::Xor: v = Op(OpBitwiseXor, ut, {A(0), A(1)}); break;
+            case O::Not: v = Op(OpNot, ut, {A(0)}); break;
+            case O::Shl: v = Shift(OpShiftLeftLogical, A(0), A(1)); break;
+            case O::ShrU: v = Shift(OpShiftRightLogical, A(0), A(1)); break;
+            case O::ShrS: v = Shift(OpShiftRightArithmetic, A(0), A(1)); break;
+            case O::ICmp: v = Icmp(in.imm, A(0), A(1)); break;
+            case O::BitcastToF32: v = Op(OpBitcast, ft, {A(0)}); break;
+            case O::BitcastToU32: v = Op(OpBitcast, ut, {A(0)}); break;
+            case O::Select: v = Op(OpSelect, t, {A(0), A(1), A(2)}); break;
+            case O::LAnd: v = Op(OpLogicalAnd, bt, {A(0), A(1)}); break;
+            case O::LOr: v = Op(OpLogicalOr, bt, {A(0), A(1)}); break;
+            case O::LXor: v = Op(OpLogicalNotEqual, bt, {A(0), A(1)}); break;
+            case O::LNot: v = Op(OpLogicalNot, bt, {A(0)}); break;
+            }
+            if (v) val_[id] = v;
+        }
+        // the next block index
+        auto index = [&](u32 offset, u32& out) {
+            auto it = block_index_.find(offset);
+            if (it == block_index_.end()) { error = "no block at offset " + std::to_string(offset); return false; }
+            out = m.ConstU(it->second);
+            return true;
+        };
+        using E = shader::Block::End;
+        u32 next = 0, taken = 0;
+        switch (blk.end) {
+        case E::Exit: next = m.ConstU(kExitPc); break;
+        case E::Kill: next = m.ConstU(kKillPc); break;
+        case E::Jump: if (!index(blk.target, next)) return false; break;
+        case E::Fallthrough: if (!index(blk.fallthrough, next)) return false; break;
+        case E::CondJump: case E::CondExit: case E::CondKill: {
+            u32 other;
+            if (!index(blk.fallthrough, other)) return false;
+            if (blk.end == E::CondJump) { if (!index(blk.target, taken)) return false; }
+            else taken = m.ConstU(blk.end == E::CondExit ? kExitPc : kKillPc);
+            next = Op(OpSelect, ut, {val_.at(blk.cond), taken, other});
+            break;
+        }
+        }
+        m.Put(m.body, OpStore, {pc_var_, next});
+        return true;
+    }
+};
+
+} // namespace
+
+SpirvResult EmitSpirv(const ir::Program& p, SpirvStage stage) {
+    if (!p.Translated()) return {{}, "the program was not translated: " + p.unsupported[0].what};
+    if (p.blocks.empty()) return {{}, "empty program"};
+    (void)stage;
+    return Emitter(p).Run();
+}
+
+std::string CheckSpirvStructure(const std::vector<u32>& w) {
+    if (w.size() < 5 || w[0] != 0x07230203u) return "bad header";
+    const u32 bound = w[3];
+    std::set<u32> defined;
+    // opcodes whose result id is operand 0 (types, labels, ext import, decoration-free globals) or operand 1
+    static const std::set<u32> result_first = {OpExtInstImport, OpTypeVoid, OpTypeBool, OpTypeInt, OpTypeFloat, OpTypeVector,
+                                               OpTypeArray, OpTypeStruct, OpTypePointer, OpTypeFunction, OpLabel};
+    static const std::set<u32> no_result = {OpDebugName, OpMemoryModel, OpEntryPoint, OpExecutionMode, OpCapability, OpFunctionEnd, OpStore,
+                                            OpDecorate, OpMemberDecorate, OpLoopMerge, OpSelectionMerge, OpBranch,
+                                            OpBranchConditional, OpSwitch, OpReturn};
+    for (size_t k = 5; k < w.size();) {
+        const u32 n = w[k] >> 16, op = w[k] & 0xFFFF;
+        if (n == 0 || k + n > w.size()) return "bad instruction length at word " + std::to_string(k);
+        if (!no_result.count(op)) {
+            const size_t at = result_first.count(op) ? 1 : 2;
+            if (at >= n) return "missing result id at word " + std::to_string(k);
+            const u32 id = w[k + at];
+            if (id == 0 || id >= bound) return "result id out of bound at word " + std::to_string(k);
+            if (!defined.insert(id).second) return "result id " + std::to_string(id) + " defined twice";
+        }
+        k += n;
+    }
+    return {};
+}
+
+} // namespace nexus::gpu::shader

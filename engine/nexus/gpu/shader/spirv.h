@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS SPIR-V generation from the shader IR. Original NEXUS code; opcode and enumerant numbers
+// are from the SPIR-V specification (Khronos).
+//
+// Targets SPIR-V 1.3 (Vulkan 1.1). Control flow is a dispatch loop: a `switch` over the block
+// index inside one loop, which is valid structured control flow for any graph the control-flow
+// analysis accepts. A structuriser that turns it into ordinary loops and selections is a later
+// optimisation.
+//
+// Semantics that SPIR-V leaves looser than the IR are made exact: negate and absolute value
+// operate on the sign bit, shifts by 32 or more give 0 (arithmetic: the sign), saturation maps
+// NaN and -0 to +0, min/max ignore a NaN operand (NMin/NMax). One difference remains: GLSL.std.450
+// Fma is not required to round once. On GPUs it is a fused operation; on others the result may
+// differ in the last bit.
+#pragma once
+
+#include <string>
+#include <vector>
+
+#include "gpu/shader/ir.h"
+
+namespace nexus::gpu::shader {
+
+enum class SpirvStage {
+    // Test entry point: a compute shader with one invocation. Binding 0 (set 0) is a storage
+    // buffer { uint r[256]; uint p[8]; uint result; }: registers and predicates are loaded from
+    // it, the program runs, and they are written back with result = 1 (exit) or 2 (kill).
+    // Constant buffer i is a uniform buffer { uvec4 data[4096]; } at binding 1 + i.
+    TestCompute,
+};
+
+struct SpirvResult {
+    std::vector<u32> words;
+    std::string error; // non-empty: no module (the program was not translated, or a bad target)
+};
+
+SpirvResult EmitSpirv(const ir::Program& p, SpirvStage stage);
+
+// Structural self-check of a module (header, instruction lengths, every result id defined once
+// and within the bound). Not a substitute for spirv-val, which CI runs on generated modules.
+std::string CheckSpirvStructure(const std::vector<u32>& words);
+
+} // namespace nexus::gpu::shader
