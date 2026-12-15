@@ -19,6 +19,10 @@ struct ThreadState {
     u32 r[256] = {};
     bool p[8] = {};
     std::function<u32(u32 index, u32 offset)> cbuf; // 32-bit read; unset reads as 0
+    // Denormal inputs and results of float arithmetic and comparisons become zero (sign kept),
+    // as on a device running modules emitted with DenormMode::Flush. Bit operations (negate,
+    // absolute value), moves and selects are not affected.
+    bool flush_denormals = false;
 };
 
 enum class RunResult { Exit, Kill, NotTranslated, StepLimit, BadProgram };

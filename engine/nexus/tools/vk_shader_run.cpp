@@ -3,9 +3,10 @@
 // compares the registers, predicates and exit kind with the IR interpreter's results. Original
 // NEXUS code; only the Vulkan API is used.
 //
-//   vk_shader_run <dir> <cases>
+//   vk_shader_run <dir> <cases> [preserve|flush]
 // A NaN matches any NaN (payloads are not specified across implementations); everything else
-// must match bit for bit.
+// must match bit for bit, except that in flush mode +0 and -0 match (the sign of a minimum or
+// maximum of two flushed zeros is not specified).
 #include <vulkan/vulkan.h>
 
 #include <cmath>
@@ -72,8 +73,11 @@ void FreeBuffer(Buffer& b) {
     vkFreeMemory(g_dev, b.memory, nullptr);
 }
 
+bool g_flush = false;
+
 bool Same(uint32_t a, uint32_t b) {
     if (a == b) return true;
+    if (g_flush && (a & 0x7FFFFFFFu) == 0 && (b & 0x7FFFFFFFu) == 0) return true;
     float fa, fb;
     std::memcpy(&fa, &a, 4);
     std::memcpy(&fb, &b, 4);
@@ -86,6 +90,7 @@ int main(int argc, char** argv) {
     if (argc < 3) { std::fprintf(stderr, "usage: vk_shader_run <dir> <cases>\n"); return 2; }
     const std::string dir = argv[1];
     const int cases = std::atoi(argv[2]);
+    g_flush = argc > 3 && std::string(argv[3]) == "flush";
 
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "nexus-vk-shader-run";
@@ -108,9 +113,10 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         p2.pNext = &fc;
         vkGetPhysicalDeviceProperties2(g_phys, &p2);
-        std::printf("float controls: denorm preserve f32 %u, signed zero/inf/nan preserve f32 %u\n",
-                    fc.shaderDenormPreserveFloat32, fc.shaderSignedZeroInfNanPreserveFloat32);
-        if (!fc.shaderDenormPreserveFloat32 || !fc.shaderSignedZeroInfNanPreserveFloat32) {
+        std::printf("float controls: denorm preserve f32 %u, denorm flush f32 %u, signed zero/inf/nan preserve f32 %u; mode %s\n",
+                    fc.shaderDenormPreserveFloat32, fc.shaderDenormFlushToZeroFloat32, fc.shaderSignedZeroInfNanPreserveFloat32,
+                    g_flush ? "flush" : "preserve");
+        if (!(g_flush ? fc.shaderDenormFlushToZeroFloat32 : fc.shaderDenormPreserveFloat32) || !fc.shaderSignedZeroInfNanPreserveFloat32) {
             std::fprintf(stderr, "this device cannot run NEXUS's modules exactly (float controls missing)\n");
             return 3;
         }

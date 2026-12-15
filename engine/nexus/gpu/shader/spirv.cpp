@@ -28,8 +28,8 @@ enum SpvOp : u32 {
     OpNot = 200, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249, OpBranchConditional = 250,
     OpSwitch = 251, OpReturn = 253,
 };
-enum : u32 { CapShader = 1, CapDenormPreserve = 4464, CapSignedZeroInfNanPreserve = 4466,
-             ModeDenormPreserve = 4459, ModeSignedZeroInfNanPreserve = 4461, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScFunction = 7, ScStorageBuffer = 12,
+enum : u32 { CapShader = 1, CapDenormPreserve = 4464, CapDenormFlushToZero = 4465, CapSignedZeroInfNanPreserve = 4466,
+             ModeDenormPreserve = 4459, ModeDenormFlushToZero = 4460, ModeSignedZeroInfNanPreserve = 4461, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScFunction = 7, ScStorageBuffer = 12,
              DecBlock = 2, DecArrayStride = 6, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35 };
 enum : u32 { GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80 };
 constexpr u32 kExitPc = 0xFFFFFFFFu, kKillPc = 0xFFFFFFFEu;
@@ -111,7 +111,7 @@ private:
 
 class Emitter {
 public:
-    Emitter(const ir::Program& p) : p_(p) {}
+    Emitter(const ir::Program& p, DenormMode d) : p_(p), denorm_(d) {}
 
     SpirvResult Run() {
         SpirvResult r;
@@ -237,14 +237,14 @@ public:
         m.Put(h, OpCapability, {CapShader});
         // Maxwell keeps denormals (unless an instruction says .FTZ), signed zeros, infinities and
         // NaNs; Vulkan leaves both to the implementation unless the module asks (float controls)
-        m.Put(h, OpCapability, {CapDenormPreserve});
+        m.Put(h, OpCapability, {denorm_ == DenormMode::Preserve ? CapDenormPreserve : CapDenormFlushToZero});
         m.Put(h, OpCapability, {CapSignedZeroInfNanPreserve});
         m.PutString(h, OpExtension, {}, "SPV_KHR_float_controls", {});
         m.PutString(h, OpExtInstImport, {glsl_}, "GLSL.std.450", {});
         m.Put(h, OpMemoryModel, {0, 1});
         m.PutString(h, OpEntryPoint, {ModelGLCompute, main}, "main", {});
         m.Put(h, OpExecutionMode, {main, ModeLocalSize, 1, 1, 1});
-        m.Put(h, OpExecutionMode, {main, ModeDenormPreserve, 32});
+        m.Put(h, OpExecutionMode, {main, denorm_ == DenormMode::Preserve ? ModeDenormPreserve : ModeDenormFlushToZero, 32});
         m.Put(h, OpExecutionMode, {main, ModeSignedZeroInfNanPreserve, 32});
 
         r.words = {0x07230203u, 0x00010300u, 0x4E580000u /* generator: NEXUS, unregistered */, m.Bound(), 0};
@@ -254,6 +254,7 @@ public:
 
 private:
     const ir::Program& p_;
+    DenormMode denorm_;
     Module m_;
     u32 glsl_ = 0, state_var_ = 0, pc_var_ = 0;
     std::map<u32, u32> reg_var_, pred_var_, cbuf_var_;
@@ -426,11 +427,11 @@ private:
 
 } // namespace
 
-SpirvResult EmitSpirv(const ir::Program& p, SpirvStage stage) {
+SpirvResult EmitSpirv(const ir::Program& p, SpirvStage stage, DenormMode denorm) {
     if (!p.Translated()) return {{}, "the program was not translated: " + p.unsupported[0].what};
     if (p.blocks.empty()) return {{}, "empty program"};
     (void)stage;
-    return Emitter(p).Run();
+    return Emitter(p, denorm).Run();
 }
 
 std::string CheckSpirvStructure(const std::vector<u32>& w) {

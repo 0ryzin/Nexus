@@ -5,7 +5,9 @@
 // Targets SPIR-V 1.3 (Vulkan 1.1) with SPV_KHR_float_controls: modules ask for denormals,
 // signed zeros, infinities and NaNs to be preserved, as Maxwell does, so the device must report
 // shaderDenormPreserveFloat32 and shaderSignedZeroInfNanPreserveFloat32 (Vulkan 1.2 float
-// controls). lavapipe was found to flush denormals without it. Control flow is a dispatch loop: a `switch` over the block
+// controls). lavapipe was found to flush denormals without it, and cannot preserve them at all:
+// DenormMode::Flush asks for flushing explicitly (DenormFlushToZero) on such devices, so the
+// behaviour is defined, and the IR interpreter has the same mode for comparisons. Control flow is a dispatch loop: a `switch` over the block
 // index inside one loop, which is valid structured control flow for any graph the control-flow
 // analysis accepts. A structuriser that turns it into ordinary loops and selections is a later
 // optimisation.
@@ -32,12 +34,17 @@ enum class SpirvStage {
     TestCompute,
 };
 
+enum class DenormMode {
+    Preserve, // Maxwell's behaviour (instructions without .FTZ); needs shaderDenormPreserveFloat32
+    Flush,    // for devices that cannot preserve: denormals become zero, a declared difference
+};
+
 struct SpirvResult {
     std::vector<u32> words;
     std::string error; // non-empty: no module (the program was not translated, or a bad target)
 };
 
-SpirvResult EmitSpirv(const ir::Program& p, SpirvStage stage);
+SpirvResult EmitSpirv(const ir::Program& p, SpirvStage stage, DenormMode denorm = DenormMode::Preserve);
 
 // Structural self-check of a module (header, instruction lengths, every result id defined once
 // and within the bound). Not a substitute for spirv-val, which CI runs on generated modules.

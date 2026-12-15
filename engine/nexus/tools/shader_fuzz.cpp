@@ -4,7 +4,9 @@
 // translated, run on the IR interpreter (the expected result) and emitted as SPIR-V. A Vulkan
 // runner (tools/vk_shader_run.cpp) executes the modules, on lavapipe in CI, and compares.
 //
-//   shader_fuzz <out dir | -> <cases> <seed>
+//   shader_fuzz <out dir | -> <cases> <seed> [preserve|flush]
+// The denormal mode selects both the modules' execution mode and the interpreter's behaviour
+// (flush: for devices without shaderDenormPreserveFloat32, such as lavapipe).
 // The expected result is the unoptimised program's; the optimised program must give the same
 // result in the interpreter (checked here) and is the one emitted, so the GPU run covers both.
 // With "-" no files are written (the optimiser check alone, used by ctest).
@@ -148,6 +150,7 @@ int main(int argc, char** argv) {
     const std::string dir = argv[1];
     const int cases = std::atoi(argv[2]);
     rng.seed(std::strtoull(argv[3], nullptr, 0));
+    const bool flush = argc > 4 && std::string(argv[4]) == "flush";
     int written = 0, refused = 0;
     unsigned long forwarded = 0, dead = 0;
     for (int c = 0; c < cases; ++c) {
@@ -170,6 +173,7 @@ int main(int argc, char** argv) {
         ir::ThreadState s;
         for (u32 k = 0; k < 256; ++k) s.r[k] = init[k];
         for (u32 k = 0; k < 8; ++k) s.p[k] = init[256 + k];
+        s.flush_denormals = flush;
         s.cbuf = [&cb](u32 i, u32 o) { return i < 2 && o < 256 ? cb[i * 64 + o / 4] : 0u; };
         ir::ThreadState s_opt = s;
         const ir::ThreadState init_state = s;
@@ -203,7 +207,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        const SpirvResult spv = EmitSpirv(po, SpirvStage::TestCompute);
+        const SpirvResult spv = EmitSpirv(po, SpirvStage::TestCompute, flush ? DenormMode::Flush : DenormMode::Preserve);
         const std::string err = spv.error.empty() ? CheckSpirvStructure(spv.words) : spv.error;
         if (!err.empty()) { std::fprintf(stderr, "case %d: %s\n", c, err.c_str()); return 1; }
         if (dir == "-") { ++written; continue; }

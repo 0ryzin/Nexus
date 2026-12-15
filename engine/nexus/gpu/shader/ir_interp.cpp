@@ -30,8 +30,10 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
     std::unordered_map<u32, size_t> index;
     for (size_t k = 0; k < p.blocks.size(); ++k) index[p.blocks[k].begin] = k;
     std::vector<u32> v(p.insts.size());
-    auto f = [&](u32 id) { return std::bit_cast<float>(v[id]); };
-    auto setf = [&](u32 id, float x) { v[id] = std::bit_cast<u32>(x); };
+    const bool ftz = s.flush_denormals;
+    auto flush = [](u32 bits) { return (bits & 0x7F800000u) == 0 ? bits & 0x80000000u : bits; };
+    auto f = [&](u32 id) { return std::bit_cast<float>(ftz ? flush(v[id]) : v[id]); };
+    auto setf = [&](u32 id, float x) { const u32 b = std::bit_cast<u32>(x); v[id] = ftz ? flush(b) : b; };
     // the entry is the lowest block (programs start at their first instruction)
     size_t cur = 0;
     for (u32 step = 0; step < max_blocks; ++step) {

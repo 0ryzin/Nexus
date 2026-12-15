@@ -9,7 +9,10 @@ stages; this file describes what exists, not what is planned, except in "Next".
 | Shader program header (`gpu/shader/shader_header.*`) | Implemented, unit tested |
 | Control flow (`gpu/shader/cfg.*`) | Implemented, unit tested |
 | IR, translation, IR interpreter (`gpu/shader/ir*`, `translate.*`) | Implemented, unit tested; first instruction set (below) |
-| Data flow, optimisation | Designed |
+| Data-flow optimiser (`gpu/shader/opt.*`) | Implemented, tested on random programs |
+| SPIR-V generation (`gpu/shader/spirv.*`), test compute entry point | Implemented, spirv-val in CI; differential on lavapipe in CI (see below for status) |
+| Vertex and fragment entry points, attributes | Designed (with ALD/AST/IPA) |
+| Shader cache, command-processor integration | Designed |
 | SPIR-V generation, validation, optimisation | Designed |
 | Shader cache foundations, command-processor integration | Designed |
 
@@ -160,6 +163,55 @@ was disassembled with envydis to confirm the modifier bits mean what the test in
 RC operand order, predicate outputs swapped, guard ignored, signedness inverted, FFMA split into
 two roundings, FMZ accepted) were each caught.
 
+## Optimisation and data flow
+
+`ir::Optimize` (`opt.*`) runs three passes: forwarding of register and predicate values within
+a block; liveness of every register and predicate over the control-flow graph (a backward
+fixed point, with the stage's outputs live where the program exits) followed by removal of
+writes no path reads; and removal of unused values. Exit and kill both keep the outputs live,
+which is always correct.
+
+It is checked on random programs (`shader_fuzz -`, ctest `shader_opt_vs_unoptimised`, 20,000
+programs): the optimised program must give the interpreter the same registers, predicates and
+exit kind as the unoptimised one, with every output live and again with a random subset live
+(comparing only those). Four planted bugs (forwarded values not replaced on a write, successors
+ignored in liveness, outputs ignored at exit, a conditional branch's target ignored) were each
+caught; two further mutants change only how much is optimised, not the results.
+
+## SPIR-V
+
+`EmitSpirv` (`spirv.*`) writes SPIR-V 1.3 directly (opcode numbers from the specification).
+Control flow is a dispatch loop: one loop around a `switch` on the block index, which is valid
+structured control flow for every graph the analysis accepts; turning it into ordinary
+`if`/loop constructs is a later optimisation. The values the IR defines more tightly than
+SPIR-V are made exact in the module: negate and absolute value change only the sign bit, shift
+counts of 32 or more give 0 (or the sign bit for arithmetic shifts), saturation maps NaN and -0
+to +0, and minimum/maximum ignore a NaN operand. The modules ask for denormals, signed zeros,
+infinities and NaNs to be preserved (`SPV_KHR_float_controls`), as Maxwell does: a device must
+report `shaderDenormPreserveFloat32` and `shaderSignedZeroInfNanPreserveFloat32`.
+
+One looseness remains: `GLSL.std.450 Fma` need not round once. GPUs implement it as a fused
+operation, as Maxwell's FFMA is; a device that does not would differ in the last bit.
+
+The only entry point so far is a test compute shader: binding 0 is a storage buffer holding
+the 256 registers, 8 predicates and an exit word, which the module loads, runs and writes back;
+constant buffer *i* is a uniform buffer at binding 1 + *i*. Vertex and fragment entry points
+come with the attribute instructions.
+
+### Validation on Vulkan (CI job `shader-vulkan`; software rendering, not GPU hardware)
+
+1. `spirv-val --target-env vulkan1.1` on every module the unit test writes and on 3 × 1,000
+   random programs from `tools/shader_fuzz`.
+2. `tools/vk_shader_run` runs each random program on Mesa lavapipe (llvmpipe) and compares the
+   registers, predicates and exit kind with the IR interpreter's (a NaN matches any NaN).
+
+First run (15 Dec, commit `1b5d951`): `spirv-val` found the array type shared by two constant
+buffers decorated twice (fixed; the structural self-check now rejects repeated decorations).
+Second run (`b14a076`): all 1,000 modules valid; on lavapipe, results differed in a number of
+programs, every difference traced to denormals being flushed by the driver (denormal results
+read as zero, comparisons against flushed values, infinity times a flushed denormal giving NaN).
+Fixed by the float-controls execution modes (`4c9fe81`).
+
 ## envydis: reference only
 
 [envytools](https://github.com/envytools/envytools) is a set of reverse-engineered tools and
@@ -182,14 +234,11 @@ reference to test NEXUS's decoder against.
 
 ## Next
 
-1. Data flow over registers and predicates (liveness, forwarding, dead-write removal), and
-   the SPIR-V emitter, starting from a dispatch loop over blocks (always valid structured
-   control flow) before a structuriser.
-2. SPIR-V generation for the ALU, memory and texture instructions in the order games need them,
-   with `spirv-val` on every generated module in CI; an explicit report for anything not
-   translated.
-3. Optimisation passes, the shader cache keyed by code and state, and the hook from the command
-   processor's draw path.
+1. Attribute and constant-buffer instructions (ALD, AST, IPA, LDC) with vertex and fragment
+   entry points.
+2. The remaining integer, logic and conversion instructions; RRO with SIN/COS/EX2; textures.
+3. The shader cache keyed by code and state, and the hook from the command processor's draw
+   path; a structuriser in place of the dispatch loop.
 
 ETA for step D as a whole: about one to two weeks of session time, with differential and
 mutation testing at each stage.

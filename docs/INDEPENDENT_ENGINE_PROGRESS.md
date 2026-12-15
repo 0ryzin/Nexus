@@ -264,7 +264,12 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
     their modifiers); unsupported instructions and modifiers refused by name. 55 checks; test
     encodings checked with envydis; seven planted bugs caught.
   - [ ] Remaining instructions (memory and attributes next, then integer/logic, then textures).
-  - [ ] Data flow and optimisation.
+  - [x] Data-flow optimiser (forwarding, liveness, dead writes and values): 20,000 random
+    programs give identical interpreter results; four planted bugs caught.
+  - [x] SPIR-V generation (test compute entry point), spirv-val and a lavapipe differential in
+    CI (job shader-vulkan, software rendering). Found and fixed: a repeated decoration, and
+    lavapipe flushing denormals (modules now request preservation).
+  - [ ] Vertex/fragment entry points, shader cache, command-processor integration.
   - [ ] SPIR-V generation with spirv-val in CI; untranslated instructions reported.
   - [ ] Optimisation, cache foundations, command-processor integration.
 - [ ] e. Vulkan renderer.

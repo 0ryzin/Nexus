@@ -133,10 +133,14 @@ jobs:
       - name: Random programs, spirv-val and lavapipe against the IR interpreter
         run: |
           export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          # lavapipe cannot preserve 32-bit denormals: the modules run in flush mode there (a
+          # declared difference from Maxwell), against the interpreter in the same mode. The
+          # preserve-mode modules are still validated.
           for seed in 1 2 3; do
-            rm -rf fz && mkdir fz
-            build/shader_fuzz fz 1000 $seed
-            n=0; for f in fz/*.spv; do spirv-val --target-env vulkan1.1 "$f" || { echo "invalid: $f"; exit 1; }; n=$((n+1)); done
+            rm -rf fz fzp && mkdir fz fzp
+            build/shader_fuzz fzp 1000 $seed preserve
+            build/shader_fuzz fz 1000 $seed flush
+            n=0; for f in fzp/*.spv fz/*.spv; do spirv-val --target-env vulkan1.1 "$f" || { echo "invalid: $f"; exit 1; }; n=$((n+1)); done
             echo "seed $seed: $n modules valid"
-            build/vk_shader_run fz 1000
+            build/vk_shader_run fz 1000 flush
           done
