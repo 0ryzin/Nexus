@@ -3,7 +3,9 @@
 // compares the registers, predicates and exit kind with the IR interpreter's results. Original
 // NEXUS code; only the Vulkan API is used.
 //
-//   vk_shader_run <dir> <cases> [preserve|flush]
+//   vk_shader_run <dir> <cases> [preserve|flush|device-flush]
+// device-flush: the modules request nothing; the device is expected to flush denormals (an
+// observed behaviour, not a guarantee, so the device's report is not checked).
 // A NaN matches any NaN (payloads are not specified across implementations); everything else
 // must match bit for bit, except that in flush mode +0 and -0 match (the sign of a minimum or
 // maximum of two flushed zeros is not specified).
@@ -90,7 +92,8 @@ int main(int argc, char** argv) {
     if (argc < 3) { std::fprintf(stderr, "usage: vk_shader_run <dir> <cases>\n"); return 2; }
     const std::string dir = argv[1];
     const int cases = std::atoi(argv[2]);
-    g_flush = argc > 3 && std::string(argv[3]) == "flush";
+    const std::string mode = argc > 3 ? argv[3] : "preserve";
+    g_flush = mode != "preserve";
 
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "nexus-vk-shader-run";
@@ -115,8 +118,9 @@ int main(int argc, char** argv) {
         vkGetPhysicalDeviceProperties2(g_phys, &p2);
         std::printf("float controls: denorm preserve f32 %u, denorm flush f32 %u, signed zero/inf/nan preserve f32 %u; mode %s\n",
                     fc.shaderDenormPreserveFloat32, fc.shaderDenormFlushToZeroFloat32, fc.shaderSignedZeroInfNanPreserveFloat32,
-                    g_flush ? "flush" : "preserve");
-        if (!(g_flush ? fc.shaderDenormFlushToZeroFloat32 : fc.shaderDenormPreserveFloat32) || !fc.shaderSignedZeroInfNanPreserveFloat32) {
+                    mode.c_str());
+        const bool denorm_ok = mode == "device-flush" || (mode == "flush" ? fc.shaderDenormFlushToZeroFloat32 : fc.shaderDenormPreserveFloat32);
+        if (!denorm_ok || !fc.shaderSignedZeroInfNanPreserveFloat32) {
             std::fprintf(stderr, "this device cannot run NEXUS's modules exactly (float controls missing)\n");
             return 3;
         }

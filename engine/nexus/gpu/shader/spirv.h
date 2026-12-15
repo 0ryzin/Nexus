@@ -36,7 +36,8 @@ enum class SpirvStage {
 
 enum class DenormMode {
     Preserve, // Maxwell's behaviour (instructions without .FTZ); needs shaderDenormPreserveFloat32
-    Flush,    // for devices that cannot preserve: denormals become zero, a declared difference
+    Flush,    // denormals become zero (needs shaderDenormFlushToZeroFloat32), a declared difference
+    Unspecified, // no request: the device decides (lavapipe supports neither mode and flushes)
 };
 
 struct SpirvResult {

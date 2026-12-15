@@ -237,14 +237,14 @@ public:
         m.Put(h, OpCapability, {CapShader});
         // Maxwell keeps denormals (unless an instruction says .FTZ), signed zeros, infinities and
         // NaNs; Vulkan leaves both to the implementation unless the module asks (float controls)
-        m.Put(h, OpCapability, {denorm_ == DenormMode::Preserve ? CapDenormPreserve : CapDenormFlushToZero});
+        if (denorm_ != DenormMode::Unspecified) m.Put(h, OpCapability, {denorm_ == DenormMode::Preserve ? CapDenormPreserve : CapDenormFlushToZero});
         m.Put(h, OpCapability, {CapSignedZeroInfNanPreserve});
         m.PutString(h, OpExtension, {}, "SPV_KHR_float_controls", {});
         m.PutString(h, OpExtInstImport, {glsl_}, "GLSL.std.450", {});
         m.Put(h, OpMemoryModel, {0, 1});
         m.PutString(h, OpEntryPoint, {ModelGLCompute, main}, "main", {});
         m.Put(h, OpExecutionMode, {main, ModeLocalSize, 1, 1, 1});
-        m.Put(h, OpExecutionMode, {main, denorm_ == DenormMode::Preserve ? ModeDenormPreserve : ModeDenormFlushToZero, 32});
+        if (denorm_ != DenormMode::Unspecified) m.Put(h, OpExecutionMode, {main, denorm_ == DenormMode::Preserve ? ModeDenormPreserve : ModeDenormFlushToZero, 32});
         m.Put(h, OpExecutionMode, {main, ModeSignedZeroInfNanPreserve, 32});
 
         r.words = {0x07230203u, 0x00010300u, 0x4E580000u /* generator: NEXUS, unregistered */, m.Bound(), 0};
