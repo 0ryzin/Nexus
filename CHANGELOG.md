@@ -8,6 +8,11 @@ NEXUS is in preview. **0.9.12** is the latest private test build; **0.9.13** is 
 
 Nothing here is linked into the NEXUS Engine or runs a game.
 
+- **NEXUS's engine can now read GPU shader code.** The first part of NEXUS's own shader compiler
+  recognises every instruction of the Switch's graphics chip and its operands. It is checked
+  against an independent disassembler on hundreds of thousands of instructions. Turning shaders
+  into code a PC graphics card runs is the next part.
+
 - **NEXUS's engine has started on the GPU.** Games can now open the graphics driver and set it up:
   graphics memory, GPU address spaces, synchronisation and command channels. Drawing is not done
   yet: when a game sends its first drawing commands, the engine stops and says so.

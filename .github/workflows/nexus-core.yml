@@ -82,3 +82,30 @@ jobs:
           cmake --build build
           ctest --test-dir build --output-on-failure
           ./build/hw_check_a64 200000 2
+
+  # Maxwell shader decoder against envydis (envytools, MIT): an independent disassembler built here only
+  # as a test reference, pinned to a reviewed commit; nothing from it is compiled into NEXUS.
+  shader-reference:
+    runs-on: ubuntu-latest
+    env:
+      ENVYTOOLS_COMMIT: f102b82381f3f11cee113d16374c87091db039d9
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build cmake python3 python3-cryptography flex bison libxml2-dev pkg-config
+      - name: Build envydis (reference only)
+        run: |
+          git init envytools && cd envytools
+          git fetch --depth 1 https://github.com/envytools/envytools.git "$ENVYTOOLS_COMMIT"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$ENVYTOOLS_COMMIT"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target envydis
+      - name: Decoder known cases and differential
+        run: |
+          cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DNEXUS_ENVYDIS="$PWD/envytools/build/envydis/envydis"
+          cmake --build build --target shader_dump test_shader_decode
+          ctest --test-dir build -R shader_decode --output-on-failure
+          for seed in 2 3 4; do python3 engine/nexus/tools/shader_decode_check.py build/shader_dump envytools/build/envydis/envydis 200000 $seed; done

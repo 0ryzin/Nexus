@@ -12,7 +12,7 @@ that runs games. It is not modified by this programme until a replacement assess
 ## Current position
 
 - **Branch** `engine-dev` (from 15 Dec 2026; before that `android-dev`, see docs/BRANCHES.md). Programme started at `672787f` (2026-12-09).
-- **Current step:** 5, GPU. Step 3 (recompiler) is at its first stopping point (native FP/SIMD, block linking and the persistent cache deferred, see Decisions); step 4 (services, filesystem, loaders) has its first commercial-start-up set. Now: steps 5a (nvdrv), 5b (vi, buffer queue) and 5c (command processor) done; 5d (shader compiler) next.
+- **Current step:** 5, GPU. Step 3 (recompiler) is at its first stopping point (native FP/SIMD, block linking and the persistent cache deferred, see Decisions); step 4 (services, filesystem, loaders) has its first commercial-start-up set. Now: steps 5a (nvdrv), 5b (vi, buffer queue) and 5c (command processor) done; 5d (shader compiler) in progress (D1 decoder done).
 - **Next files and tasks:** see "Step 2".
 
 ## Order of work
@@ -244,7 +244,16 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
   draws, clears, blits and compute launches are gaps naming the method. Method tables generated
   from NVIDIA's open-gpu-doc headers. 37 command-processor checks + 5 through nvdrv with a real
   pushbuffer in guest memory; mutation-checked. docs/stage2/GPU.md.
-- [ ] d. Maxwell shader decoder, IR, SPIR-V.
+- [ ] d. Maxwell shader compiler (ETA restated 15 Dec: 1-2 weeks). docs/stage2/SHADERS.md.
+  - [x] D1 instruction decoder (15 Dec): NEXUS's own opcode table for every GM20B encoding
+    (operation, operand form, predicate, registers, constant buffer, immediates, branch targets;
+    unknown words are Invalid). 185 known-case checks; random differential against envydis
+    (envytools, MIT, built only as a test reference): 3 × 200,000 words, no differences, with
+    operands compared on ~65,000 words and branch targets on ~140 per run; three planted bugs
+    caught. CI job `shader-reference` added (first run pending).
+  - [ ] Shader program header, IR, control flow and data flow.
+  - [ ] SPIR-V generation with spirv-val in CI; untranslated instructions reported.
+  - [ ] Optimisation, cache foundations, command-processor integration.
 - [ ] e. Vulkan renderer.
 
 ## Decisions taken (and why)

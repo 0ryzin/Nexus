@@ -48,6 +48,11 @@ It was written with reference to documentation that is not copied into the repos
 (protocols), envytools (MIT; macro processor and surface layout descriptions), the Arm
 Architecture Reference Manual, and the NVIDIA Tegra X1 Technical Reference Manual.
 
+envytools' disassembler, envydis (MIT, commit `f102b82381f3f11cee113d16374c87091db039d9`), is
+built by the `nexus-core` CI workflow and in development workspaces only to test NEXUS's Maxwell
+instruction decoder against. It is not part of the repository or of any NEXUS build, and no
+envytools code is included, linked or wrapped (details in `docs/stage2/SHADERS.md`).
+
 ## NEXUS screen-recording module (`nexus_capture.dll`)
 
 Original NEXUS code (`capture/`, GPL-3.0-or-later). It uses only operating-system components of
