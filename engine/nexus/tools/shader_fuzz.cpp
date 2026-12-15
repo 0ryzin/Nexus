@@ -6,9 +6,10 @@
 //
 //   shader_fuzz <out dir | -> <cases> <seed> [preserve|flush|lavapipe]
 // The mode selects the modules' denormal request and the interpreter's behaviour: preserve and
-// flush request that behaviour; lavapipe requests nothing and models what lavapipe was observed
-// to do (denormals flushed at run time; Fma fused or not, case by case, so FFMA results and
-// what depends on them are not compared there).
+// flush request that behaviour; lavapipe requests nothing, and what lavapipe does inconsistently
+// is left undefined: operations reading or producing denormals (flushed at run time, kept by its
+// constant folding) and FFMA results (fused or not, case by case). Those values, and what
+// depends on them, are not compared there.
 // The expected result is the unoptimised program's; the optimised program must give the same
 // result in the interpreter (checked here) and is the one emitted, so the GPU run covers both.
 // With "-" no files are written (the optimiser check alone, used by ctest).
@@ -157,7 +158,7 @@ int main(int argc, char** argv) {
     const int cases = std::atoi(argv[2]);
     rng.seed(std::strtoull(argv[3], nullptr, 0));
     const std::string mode = argc > 4 ? argv[4] : "preserve";
-    const bool flush = mode != "preserve";
+    const bool flush = mode == "flush";
     const DenormMode dm = mode == "preserve" ? DenormMode::Preserve : mode == "flush" ? DenormMode::Flush : DenormMode::Unspecified;
     const bool fma_loose = mode == "lavapipe";
     int written = 0, refused = 0;
@@ -185,6 +186,7 @@ int main(int argc, char** argv) {
         for (u32 k = 0; k < 8; ++k) s.p[k] = init[256 + k];
         s.flush_denormals = flush;
         s.fma_unspecified = fma_loose;
+        s.denormals_unspecified = mode == "lavapipe";
         s.cbuf = [&cb](u32 i, u32 o) { return i < 2 && o < 256 ? cb[i * 64 + o / 4] : 0u; };
         ir::ThreadState s_opt = s;
         const ir::ThreadState init_state = s;
@@ -260,7 +262,7 @@ int main(int argc, char** argv) {
         ++written;
     }
     std::printf("shader_fuzz: %d cases %s, %d not translated, %d skipped (control flow on undefined bits), %lu registers/predicates"
-                " left undefined (NaN bits, sign of min/max of +0 and -0, FFMA in lavapipe mode); optimiser: %lu reads forwarded, %lu writes and values removed, results unchanged\n",
+                " left undefined (NaN bits, sign of min/max of +0 and -0; lavapipe mode: FFMA, denormals); optimiser: %lu reads forwarded, %lu writes and values removed, results unchanged\n",
                 written, dir == "-" ? "checked" : "written", refused, undecidable, not_compared, forwarded, dead);
     return refused != 0;
 }

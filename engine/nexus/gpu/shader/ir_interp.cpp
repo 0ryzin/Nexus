@@ -25,6 +25,12 @@ bool EvalIcmp(u32 cond, u32 a, u32 b) {
 // Clamp to [0, 1]; NaN becomes 0 and -0 becomes +0.
 float EvalSaturate(float x) { return x > 0.0f ? (x < 1.0f ? x : 1.0f) : 0.0f; }
 
+static bool Denormal(u32 bits) { return (bits & 0x7F800000u) == 0 && (bits & 0x007FFFFFu) != 0; }
+static bool AnyDenormalInput(const Inst& in, const std::vector<u32>& v) {
+    for (u8 k = 0; k < in.nargs; ++k) if (Denormal(v[in.args[k]])) return true;
+    return false;
+}
+
 RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* error) {
     if (!p.Translated()) return RunResult::NotTranslated;
     if (p.blocks.empty()) return RunResult::BadProgram;
@@ -101,11 +107,15 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
                 t[id] = worst == Arbitrary ? Arbitrary : nan ? AnyNaN : Exact;
                 // min/max of +0 and -0: which zero is not specified (SPIR-V NMin/NMax)
                 if (in.op == Opcode::FFma && s.fma_unspecified) t[id] = Arbitrary;
+                if (s.denormals_unspecified && (Denormal(v[id]) || AnyDenormalInput(in, v))) t[id] = Arbitrary;
                 if ((in.op == Opcode::FMin || in.op == Opcode::FMax) && f(a0) == 0.0f && f(a1) == 0.0f &&
                     std::signbit(f(a0)) != std::signbit(f(a1)))
                     t[id] = Arbitrary;
                 break;
-            case Opcode::FSaturate: case Opcode::FCmp: t[id] = worst == Arbitrary ? Arbitrary : Exact; break; // NaN: 0 / unordered
+            case Opcode::FSaturate: case Opcode::FCmp:
+                t[id] = worst == Arbitrary ? Arbitrary : Exact; // NaN: 0 / unordered
+                if (s.denormals_unspecified && AnyDenormalInput(in, v)) t[id] = Arbitrary;
+                break;
             case Opcode::FNeg: case Opcode::FAbs: case Opcode::BitcastToF32: case Opcode::BitcastToU32: t[id] = worst; break;
             case Opcode::Select: t[id] = t[a0] == Arbitrary ? Arbitrary : t[v[a0] ? a1 : a2]; break;
             default: t[id] = worst ? Arbitrary : Exact; break; // integer and logic operations use the bits

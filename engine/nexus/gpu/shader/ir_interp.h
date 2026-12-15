@@ -31,6 +31,10 @@ struct ThreadState {
     // FFma results not defined bit for bit: for devices whose GLSL.std.450 Fma is sometimes fused
     // and sometimes not (Vulkan allows either; lavapipe does both). Maxwell's FFMA is fused.
     bool fma_unspecified = false;
+    // Denormal handling not defined (modules with DenormMode::Unspecified on a device that, like
+    // lavapipe, flushes at run time but not in compile-time folding): a float operation reading
+    // or producing a denormal gives an undefined result.
+    bool denormals_unspecified = false;
     std::function<void(u32 value, u32 bits)> trace; // debugging: called for every value defined
     u8 r_unspec[256] = {}; // per register and predicate: Unspec of its current value
     u8 p_unspec[8] = {};
