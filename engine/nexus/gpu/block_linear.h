@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The Tegra X1 GPU's block-linear surface layout. Original NEXUS code.
+//
+// Sources:
+//  * envytools, docs/hw/memory/g80-surface.rst (MIT): a surface is cut into blocks of
+//    (1 << block_width) x (1 << block_height) x (1 << block_depth) GOBs, blocks are stored x-major
+//    then y then z, GOBs inside a block likewise.
+//  * GOB size on Fermi and later, and so the Tegra X1: 64 bytes x 8 rows (512 bytes).
+//  * Byte order inside a GOB, as the CPU sees it on Tegra (no VRAM storage types to hide it): the
+//    NVIDIA Tegra X1 Technical Reference Manual's block-linear section gives
+//      offset = (x % 64 / 32) * 256 + (y % 8 / 2) * 64 + (x % 32 / 16) * 32 + (y % 2) * 16 + x % 16
+//    for byte column x and row y. tests/test_gpu.cpp checks this against the independent pixel-index
+//    form in ChromiumOS minigbm's tegra.c (BSD).
+#pragma once
+#include "common/types.h"
+
+namespace nexus::gpu {
+
+constexpr u32 kGobWidth = 64, kGobHeight = 8, kGobBytes = 512;
+
+constexpr u32 GobOffset(u32 x_bytes, u32 y) {
+    return (x_bytes % 64 / 32) * 256 + (y % 8 / 2) * 64 + (x_bytes % 32 / 16) * 32 + (y % 2) * 16 + x_bytes % 16;
+}
+
+// A block-linear surface: width in bytes of one row (width * bytes per element), height and depth
+// in rows and slices, block size as log2 of GOBs per block in each direction. Block width other
+// than 0 (one GOB) is not used by Maxwell surfaces.
+struct BlockLinear {
+    u32 width_bytes = 0, height = 0, depth = 1;
+    u32 block_height_log2 = 0, block_depth_log2 = 0;
+
+    u32 block_rows() const { return kGobHeight << block_height_log2; }
+    u32 block_slices() const { return 1u << block_depth_log2; }
+    u32 blocks_x() const { return (width_bytes + kGobWidth - 1) / kGobWidth; }
+    u32 blocks_y() const { return (height + block_rows() - 1) / block_rows(); }
+    u64 block_bytes() const { return u64{kGobBytes} << (block_height_log2 + block_depth_log2); }
+    // Bytes from the start of the surface to the start of slice z's block row 0 (one layer).
+    u64 size() const { return block_bytes() * blocks_x() * blocks_y() * ((depth + block_slices() - 1) / block_slices()); }
+
+    // Byte offset of byte column x (in bytes), row y, slice z.
+    u64 Offset(u32 x, u32 y, u32 z = 0) const {
+        const u64 block = (u64{z} / block_slices() * blocks_y() + y / block_rows()) * blocks_x() + x / kGobWidth;
+        const u32 y_in_block = y % block_rows();
+        const u32 z_in_block = z % block_slices();
+        const u64 gob = (u64{z_in_block} << block_height_log2) + y_in_block / kGobHeight; // GOBs ordered y then z
+        return block * block_bytes() + gob * kGobBytes + GobOffset(x % kGobWidth, y_in_block % kGobHeight);
+    }
+};
+
+} // namespace nexus::gpu

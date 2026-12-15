@@ -257,6 +257,8 @@ static void CtrlGpu(void) {
           "GET_GPU_TIME advances 8,000,000 PTIMER ticks (1.625 ns) in 13 ms (%llu)", (unsigned long long)(t1.timestamp - t0.timestamp));
 }
 
+u32 nx_nv_buffer(u32 size, u64 addr);
+
 static void Channel(u32 map_fd, u32 as_fd) {
     u32 fd = 0;
     CHECK(nvOpen(&fd, "/dev/nvhost-gpu") == 0, "open /dev/nvhost-gpu");
@@ -280,10 +282,40 @@ static void Channel(u32 map_fd, u32 as_fd) {
     u32 ctrl = 0, v = 0;
     nvOpen(&ctrl, "/dev/nvhost-ctrl");
     CHECK(nvioctlNvhostCtrl_SyncptRead(ctrl, g.id, &v) == 0 && v == g.value, "the fence is reached once the work is done");
+    // A real submission: a pushbuffer in guest memory, mapped into the channel's address space,
+    // run by the command processor. It binds the 3D class, releases a host semaphore and writes eight
+    // bytes with inline-to-memory (pushbuffer format: clb06f.h NVB06F_DMA_*).
+    const u64 pbm = nx_buffer() + 0x50000;
+    const u32 id = nx_nv_buffer(0x2000, pbm);
+    u64 gva = 0;
+    CHECK(id && nvioctlNvhostAsGpu_MapBufferEx(as_fd, 0, -1, id, 0x1000, 0, 0x2000, 0, &gva) == 0 && gva, "map the pushbuffer into the GPU address space");
+#define INC(sub, m, n) ((1u << 29) | ((u32)(n) << 16) | ((sub) << 13) | ((m) / 4))
+#define NONINC(sub, m, n) ((3u << 29) | ((u32)(n) << 16) | ((sub) << 13) | ((m) / 4))
+    const u32 hi = (u32)(gva >> 32), lo = (u32)gva;
+    const u32 pbw[] = {INC(0, 0x000, 1), NvClassNumber_3D,
+                       INC(0, 0x010, 3), hi, lo + 0x1000, 0xC0FFEE, INC(0, 0x01C, 1), 2u | (1u << 24),
+                       INC(0, 0x180, 5), 8, 1, hi, lo + 0x1100, 0, INC(0, 0x1B0, 1), 1, NONINC(0, 0x1B4, 2), 0x11223344, 0x55667788};
+    nx_write(pbm, pbw, sizeof pbw);
+    nvioctl_gpfifo_entry pe;
+    pe.desc = (gva & 0xFFFFFFFC) | (((gva >> 32) & 0xFF) << 32) | ((u64)(sizeof pbw / 4) << 42);
+    nvioctl_fence pf = {0, 0};
+    CHECK(nvioctlChannel_SubmitGpfifo(fd, &pe, 1, 2, &pf) == 0 && pf.id == f.id && pf.value == g.value + 1, "SUBMIT_GPFIFO of a real pushbuffer, fence_get");
+    u32 sem = 0, i2m[2] = {0, 0};
+    nx_read(pbm + 0x1000, &sem, 4);
+    nx_read(pbm + 0x1100, i2m, 8);
+    CHECK(sem == 0xC0FFEE && i2m[0] == 0x11223344 && i2m[1] == 0x55667788, "the GPU wrote guest memory (semaphore %x, inline data %x %x)", sem, i2m[0], i2m[1]);
+    CHECK(nvioctlNvhostCtrl_SyncptRead(ctrl, pf.id, &v) == 0 && v == pf.value, "the submission's fence is reached");
+    // a draw: the command processor stops at the first method that needs the renderer
+    const u32 draw[] = {INC(0, 0x1618, 1), 4};
+    nx_write(pbm + 0x200, draw, sizeof draw);
+    pe.desc = ((gva + 0x200) & 0xFFFFFFFC) | ((((gva + 0x200) >> 32) & 0xFF) << 32) | ((u64)2 << 42);
+    CHECK(nvioctlChannel_SubmitGpfifo(fd, &pe, 1, 2, &pf) == NV_GAP, "BEGIN (a draw) is a NEXUS gap until the renderer exists");
+#undef INC
+#undef NONINC
     nvioctl_gpfifo_entry e;
     e.desc = 0x1000 | ((u64)16 << 42);
     nvioctl_fence h = {0, 0};
-    CHECK(nvioctlChannel_SubmitGpfifo(fd, &e, 1, 2, &h) == NV_GAP, "a GPFIFO entry is a gap until the command processor lands (not dropped)");
+    CHECK(nvioctlChannel_SubmitGpfifo(fd, &e, 1, 2, &h) == NV_GAP, "after a stop, further work on the channel is refused (reported, not silently queued)");
 }
 
 // For the display test: an nvmap buffer over guest memory at `addr`; returns its id (0 on failure).

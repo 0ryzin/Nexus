@@ -12,7 +12,7 @@ that runs games. It is not modified by this programme until a replacement assess
 ## Current position
 
 - **Branch** `engine-dev` (from 15 Dec 2026; before that `android-dev`, see docs/BRANCHES.md). Programme started at `672787f` (2026-12-09).
-- **Current step:** 5, GPU. Step 3 (recompiler) is at its first stopping point (native FP/SIMD, block linking and the persistent cache deferred, see Decisions); step 4 (services, filesystem, loaders) has its first commercial-start-up set. Now: steps 5a (nvdrv) and 5b (vi, buffer queue) done, 5c next (command processor).
+- **Current step:** 5, GPU. Step 3 (recompiler) is at its first stopping point (native FP/SIMD, block linking and the persistent cache deferred, see Decisions); step 4 (services, filesystem, loaders) has its first commercial-start-up set. Now: steps 5a (nvdrv), 5b (vi, buffer queue) and 5c (command processor) done; 5d (shader compiler) next.
 - **Next files and tasks:** see "Step 2".
 
 ## Order of work
@@ -238,7 +238,14 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
   51 checks through libnx's vi/binder/parcel/buffer_producer code (GCC; 17 with Clang, which
   cannot compile buffer_producer.c), mutation-checked. Shared nvmap registry moved into
   `gpu::Gpu`. docs/stage2/GPU.md.
-- [ ] c. command processor.
+- [x] c. command processor (15 Dec): GPFIFO queues per channel, pushbuffer decoding, host
+  methods (semaphores, syncpoints), 3D state with macros, constant-buffer loads and report
+  semaphores, copy engine (pitch/block-linear, remap), inline-to-memory, 2D and compute state;
+  draws, clears, blits and compute launches are gaps naming the method. Method tables generated
+  from NVIDIA's open-gpu-doc headers. 37 command-processor checks + 5 through nvdrv with a real
+  pushbuffer in guest memory; mutation-checked. docs/stage2/GPU.md.
+- [ ] d. Maxwell shader decoder, IR, SPIR-V.
+- [ ] e. Vulkan renderer.
 
 ## Decisions taken (and why)
 
@@ -262,6 +269,12 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
 - Scheduler phase 1 is deterministic and single host thread (KERNEL.md section 9).
 
 ## Tests run (latest)
+
+- Step 5c (local): 40/40 ctest Release (clang), 39/39 ASan+UBSan (GCC); `ipc_vs_libnx` 303 checks
+  with GCC; `gpu_command_processor` 37.
+- CPU (15 Dec): AArch32 vs QEMU 10.2 (`a32_vs_qemu_{1,2,3}`, CI only: QEMU is not in the
+  workspace), 3 x 4000 instructions x 3 states each, no difference; three planted bugs (EOR, SSAT,
+  VADD NaN operand order) were all caught on a temporary branch.
 
 - Step 5b (local): 38/38 ctest Release (clang), 37/37 ASan+UBSan (GCC); `ipc_vs_libnx` 298 checks
   with GCC. CI for `8e24168` (5a): Linux, Windows, arm64 passed.

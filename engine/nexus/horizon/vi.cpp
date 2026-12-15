@@ -145,6 +145,10 @@ struct ViState {
     }
     void Refresh() {
         ++frames;
+        if (pending_gap.empty()) { // GPU work that was waiting may be able to finish now
+            std::string gap;
+            if (!gpu->Run(gap)) pending_gap = gap;
+        }
         for (auto& [id, l] : layers) {
             if (l.queued.empty()) continue;
             const int next = l.queued.front();
@@ -153,7 +157,7 @@ struct ViState {
                 if (!gpu->syncpoints.FenceReached(s.input.fences[i])) {
                     if (pending_gap.empty())
                         pending_gap = "presenting a buffer whose fence (syncpoint " + std::to_string(s.input.fences[i].id) + " value " +
-                                      std::to_string(s.input.fences[i].value) + ") no pending NEXUS work will reach";
+                                      std::to_string(s.input.fences[i].value) + ") that no queued GPU work can reach";
                     goto next_layer;
                 }
             l.queued.pop_front();

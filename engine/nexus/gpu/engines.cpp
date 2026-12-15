@@ -1,0 +1,584 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS GPU engines (Stage 2). Original NEXUS code written from NVIDIA's open-gpu-doc class headers
+// (clb197.h MAXWELL_B, clb0b5.h MAXWELL_DMA_COPY_A, cla140.h KEPLER_INLINE_TO_MEMORY_B, cl902d.h
+// FERMI_TWOD_A, clb1c0.h MAXWELL_COMPUTE_B: method offsets and fields) and envytools (MIT):
+// envydis/macro.c for the macro processor's instruction set, docs/hw/memory/g80-surface.rst for
+// block-linear surfaces.
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+
+#include "gpu/block_linear.h"
+#include "gpu/gpu.h"
+
+namespace nexus::gpu {
+
+#include "gpu/method_tables.inc"
+
+namespace {
+
+std::string Hex(u64 v) {
+    char b[24];
+    std::snprintf(b, sizeof b, "0x%llx", static_cast<unsigned long long>(v));
+    return b;
+}
+u32 Bits(u32 v, unsigned hi, unsigned lo) { return (v >> lo) & ((hi - lo == 31) ? ~0u : ((1u << (hi - lo + 1)) - 1)); }
+
+template <size_t N> const char* Lookup(const MethodName (&t)[N], u32 m) {
+    const char* best = nullptr;
+    u32 best_base = 0;
+    for (const MethodName& e : t) {
+        if (e.stride == 0 && e.offset == m) return e.name;
+        if (e.stride && m >= e.offset && (m - e.offset) % e.stride == 0 && e.offset >= best_base) { best = e.name; best_base = e.offset; }
+    }
+    return best ? best : "?";
+}
+} // namespace
+
+const char* MethodNameOf(u32 cls, u32 m) {
+    switch (cls) {
+    case 0xB197: return Lookup(kMaxwell3DMethods, m);
+    case 0xB0B5: return Lookup(kDmaCopyMethods, m);
+    case 0xA140: return Lookup(kInlineToMemoryMethods, m);
+    case 0x902D: return Lookup(kTwoDMethods, m);
+    case 0xB1C0: return Lookup(kComputeMethods, m);
+    case 0xB06F: return Lookup(kGpfifoMethods, m);
+    default: return "?";
+    }
+}
+
+// ---------------- semaphores ----------------
+namespace semaphore {
+bool Reduce(AddressSpace& as, u64 addr, u32 payload, u32 op, bool is_signed) {
+    u32 cur = 0;
+    if (!as.Read(addr, &cur, 4)) return false;
+    u32 r = cur;
+    switch (op) {
+    case 0: r = is_signed ? static_cast<u32>(std::min(static_cast<i32>(cur), static_cast<i32>(payload))) : std::min(cur, payload); break;
+    case 1: r = is_signed ? static_cast<u32>(std::max(static_cast<i32>(cur), static_cast<i32>(payload))) : std::max(cur, payload); break;
+    case 2: r = cur ^ payload; break;
+    case 3: r = cur & payload; break;
+    case 4: r = cur | payload; break;
+    case 5: r = cur + payload; break;
+    case 6: r = cur >= payload ? 0 : cur + 1; break;            // INC: wraps to 0 at the payload
+    case 7: r = (cur == 0 || cur > payload) ? payload : cur - 1; break; // DEC: wraps to the payload
+    default: return false;
+    }
+    return as.Write(addr, &r, 4);
+}
+bool Release(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, bool four_words) {
+    if (!four_words) return as.Write(addr, &payload, 4);
+    const u64 t = gpu.clock_ns ? gpu.clock_ns() : 0;
+    const u32 w[4] = {payload, 0, static_cast<u32>(t), static_cast<u32>(t >> 32)};
+    return as.Write(addr, w, sizeof w);
+}
+} // namespace semaphore
+
+// ---------------- inline to memory (3D, compute and KEPLER_INLINE_TO_MEMORY_B) ----------------
+Exec InlineToMemory::Write(u32 method, u32 value, const std::array<u32, 0x1000>& regs, Ctx& c) {
+    if (method == 0x1B0) { // LAUNCH_DMA
+        const u64 n = u64{regs[0x180 / 4]} * std::max<u32>(regs[0x184 / 4], 1);
+        if (regs[0x184 / 4] == 0 || regs[0x180 / 4] == 0) return c.Gap("inline-to-memory LAUNCH_DMA with an empty transfer");
+        if (n > (64u << 20)) return c.Gap("inline-to-memory transfer of " + std::to_string(n) + " bytes");
+        data_.clear();
+        expected_ = n;
+        active_ = true;
+        return Exec::Done;
+    }
+    if (method == 0x1B4) { // LOAD_INLINE_DATA
+        if (!active_) return c.Gap("GPU channel error: LOAD_INLINE_DATA without LAUNCH_DMA");
+        for (int i = 0; i < 4 && data_.size() < expected_; ++i) data_.push_back(static_cast<u8>(value >> (8 * i)));
+        if (data_.size() >= expected_) return Flush(regs, c);
+        return Exec::Done;
+    }
+    return Exec::Done; // the parameter methods are recorded by the caller
+}
+
+Exec InlineToMemory::Flush(const std::array<u32, 0x1000>& regs, Ctx& c) {
+    active_ = false;
+    auto R = [&](u32 m) { return regs[m / 4]; };
+    const u32 launch = R(0x1B0);
+    const u32 line = R(0x180), lines = R(0x184);
+    const u64 dst = (u64{R(0x188) & 0xFF} << 32) | R(0x18C);
+    if (Bits(launch, 0, 0)) { // pitch
+        for (u32 y = 0; y < lines; ++y)
+            if (!c.as.Write(dst + u64{y} * R(0x190), data_.data() + u64{y} * line, line))
+                return c.Gap("GPU channel error: inline-to-memory write to unmapped GPU address " + Hex(dst + u64{y} * R(0x190)));
+    } else { // block linear
+        const u32 bs = R(0x194);
+        if (Bits(bs, 3, 0) != 0) return c.Gap("inline-to-memory block width other than one GOB");
+        BlockLinear s;
+        s.width_bytes = R(0x198);
+        s.height = R(0x19C);
+        s.depth = std::max<u32>(R(0x1A0), 1);
+        s.block_height_log2 = Bits(bs, 7, 4);
+        s.block_depth_log2 = Bits(bs, 11, 8);
+        const u32 x0 = R(0x1A8), y0 = R(0x1AC), z = R(0x1A4);
+        for (u32 y = 0; y < lines; ++y)
+            for (u32 x = 0; x < line; ++x) {
+                const u64 a = dst + s.Offset(x0 + x, y0 + y, z);
+                if (!c.as.Write(a, &data_[u64{y} * line + x], 1)) return c.Gap("GPU channel error: inline-to-memory write to unmapped GPU address " + Hex(a));
+            }
+    }
+    // completion: 0 flush disabled, 1 flush only, 2 release the semaphore at SET_I2M_SEMAPHORE_A/B/C
+    const u32 completion = Bits(launch, 5, 4);
+    if (completion == 2) {
+        const u64 sa = (u64{R(0x1DC) & 0xFF} << 32) | R(0x1E0);
+        const bool one_word = Bits(launch, 12, 12);
+        if (Bits(launch, 1, 1)) { // reduction
+            static const u8 map[8] = {5, 0, 1, 6, 7, 3, 4, 2}; // RED_ADD MIN MAX INC DEC AND OR XOR -> Reduce's ops
+            if (!semaphore::Reduce(c.as, sa, R(0x1E4), map[Bits(launch, 15, 13)], Bits(launch, 3, 2) == 1))
+                return c.Gap("GPU channel error: semaphore at unmapped GPU address " + Hex(sa));
+        } else if (!semaphore::Release(c.gpu, c.as, sa, R(0x1E4), !one_word)) {
+            return c.Gap("GPU channel error: semaphore at unmapped GPU address " + Hex(sa));
+        }
+    } else if (completion == 3) {
+        return c.Gap("inline-to-memory completion type 3");
+    }
+    data_.clear();
+    return Exec::Done;
+}
+
+namespace {
+
+// Actions that have no effect in NEXUS's model: caches are coherent, execution is in order, and
+// zcull and performance monitoring are optimisations and counters NEXUS does not have.
+bool NoEffect(const char* n) {
+    static const char* const kNames[] = {
+        "NO_OPERATION", "NOP", "WAIT_FOR_IDLE", "SEND_GO_IDLE", "PM_TRIGGER", "PM_TRIGGER_WFI", "PIPE_NOP", "INVALIDATE_SHADER_CACHES",
+        "INVALIDATE_SHADER_CACHES_NO_WFI", "INVALIDATE_SAMPLER_CACHE", "INVALIDATE_SAMPLER_CACHE_ALL", "INVALIDATE_TEXTURE_HEADER_CACHE",
+        "INVALIDATE_TEXTURE_HEADER_CACHE_ALL", "INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI", "INVALIDATE_TEXTURE_DATA_CACHE",
+        "INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI", "FLUSH_PENDING_WRITES", "FLUSH_AND_INVALIDATE_ROP_MINI_CACHE", "TWOD_INVALIDATE_TEXTURE_DATA_CACHE",
+        "PIXEL_SHADER_BARRIER", "FORCE_HEAVYWEIGHT_METHOD_SYNC", "INVALIDATE_ZCULL", "ZCULL_SYNC", "INVALIDATE_CONSTANT_BUFFER_CACHE_A",
+        "INVALIDATE_CONSTANT_BUFFER_CACHE_B", "INVALIDATE_CONSTANT_BUFFER_CACHE_C", "INVALIDATE_SKED_CACHES", "CHECK_CLASS_VERSION",
+        "CHECK_SPH_VERSION", "CHECK_AAM_VERSION", "CHECK_COMPUTE_CLASS_VERSION", "CHECK_QMD_VERSION", "START_SHADER_PERFORMANCE_COUNTER",
+        "STOP_SHADER_PERFORMANCE_COUNTER", "ACTIVATE_PERF_SETTINGS_FOR_COMPUTE_CONTEXT",
+    };
+    for (const char* k : kNames)
+        if (!std::strcmp(k, n)) return true;
+    return false;
+}
+
+// State methods: recorded, nothing else happens when they are written. Everything named SET_* is,
+// except the ones below that start an operation or reach firmware.
+bool IsState(const char* n) {
+    if (std::strncmp(n, "SET_", 4) != 0) return false;
+    if (!std::strncmp(n, "SET_FALCON", 10)) return false;              // firmware method calls
+    if (!std::strcmp(n, "SET_REPORT_SEMAPHORE_D")) return false;        // performs the report
+    return true;
+}
+
+// ---------------- macro processor (MME) ----------------
+// envytools envydis/macro.c: 32-bit instructions; bits 2:0 operation, 6:4 what is done with the
+// result, 7 exit (with a delay slot), 10:8 destination register, 13:11 and 16:14 sources, 31:14
+// signed immediate. Eight registers, r0 reads as zero; r1 holds the first parameter at launch.
+// Branches have a delay slot unless "annul" (bit 5) is set; exit on a branch happens only if the
+// branch is not taken. A "method address" (bits 11:0 dword address, 17:12 increment) is the target
+// of "send".
+class Mme {
+public:
+    std::array<u32, 0x800> code{};
+    std::array<u32, 0x80> start{};
+
+    using Send = std::function<Exec(u32 method, u32 value)>;
+    using Read = std::function<u32(u32 method)>;
+    Exec Run(u32 macro, const std::vector<u32>& params, const Send& send, const Read& read, Ctx& c) {
+        u32 r[8] = {};
+        r[1] = params[0];
+        size_t next_param = 1;
+        u32 maddr = 0, minc = 0;
+        bool carry = false, carry_from_sub = false;
+        u32 pc = start[macro & 0x7F];
+        bool branch_pending = false, exit_pending = false;
+        u32 branch_target = 0;
+        auto param = [&](u32& out) -> bool {
+            if (next_param >= params.size()) return false;
+            out = params[next_param++];
+            return true;
+        };
+        for (u64 steps = 0;; ++steps) {
+            if (steps > (1u << 22)) return c.Gap("macro " + std::to_string(macro) + " ran more than 4M instructions");
+            const u32 insn = code[pc % code.size()];
+            u32 next = pc + 1;
+            const bool in_delay_slot = branch_pending;
+            const bool exit_after_slot = exit_pending;
+            const u32 op = insn & 7, dmode = Bits(insn, 6, 4), rd = Bits(insn, 10, 8);
+            const u32 a = r[Bits(insn, 13, 11)], b = r[Bits(insn, 16, 14)];
+            const i32 imm = static_cast<i32>(insn) >> 14; // bits 31:14, sign-extended
+            bool exit_now = Bits(insn, 7, 7);
+            if (op == 7) { // branch: bit 4 0 = if zero, 1 = if not zero; bit 5 annul
+                if (in_delay_slot) return c.Gap("GPU channel error: macro branch in a delay slot");
+                const bool taken = Bits(insn, 4, 4) ? a != 0 : a == 0;
+                if (exit_now) exit_now = !taken;
+                if (taken) {
+                    if (Bits(insn, 5, 5)) next = pc + imm;
+                    else { branch_pending = true; branch_target = pc + imm; }
+                }
+            } else {
+                u32 result = 0;
+                switch (op) {
+                case 0: { // ALU, bits 21:17
+                    const u32 sub = Bits(insn, 21, 17);
+                    switch (sub) {
+                    case 0: { const u64 s = u64{a} + b; result = static_cast<u32>(s); carry = s >> 32; carry_from_sub = false; break; }
+                    case 1: {
+                        if (carry_from_sub) return c.Gap("macro ADC after a subtraction (carry meaning not documented)");
+                        const u64 s = u64{a} + b + carry; result = static_cast<u32>(s); carry = s >> 32; break;
+                    }
+                    case 2: result = a - b; carry_from_sub = true; break;
+                    case 3: return c.Gap("macro SBB (borrow semantics not documented)");
+                    case 8: result = a ^ b; break;
+                    case 9: result = a | b; break;
+                    case 10: result = a & b; break;
+                    case 11: result = a & ~b; break;
+                    case 12: result = ~(a & b); break;
+                    default: return c.Gap("GPU channel error: macro ALU operation " + std::to_string(sub));
+                    }
+                    break;
+                }
+                case 1: result = a + static_cast<u32>(imm); break; // add immediate
+                case 2: { // bitfield insert: take r2, replace size bits at dstpos with size bits of r3 at srcpos
+                    const u32 srcpos = Bits(insn, 21, 17), size = Bits(insn, 26, 22), dstpos = Bits(insn, 31, 27);
+                    const u32 mask = size >= 32 ? ~0u : (1u << size) - 1;
+                    result = (a & ~(mask << dstpos)) | (((b >> srcpos) & mask) << dstpos);
+                    break;
+                }
+                case 3: { // size bits of r3 starting at bit r2, shifted left by dstpos
+                    const u32 size = Bits(insn, 26, 22), dstpos = Bits(insn, 31, 27);
+                    const u32 mask = size >= 32 ? ~0u : (1u << size) - 1;
+                    result = ((a < 32 ? b >> a : 0) & mask) << dstpos;
+                    break;
+                }
+                case 4: { // size bits of r3 starting at srcpos, shifted left by r2
+                    const u32 srcpos = Bits(insn, 21, 17), size = Bits(insn, 26, 22);
+                    const u32 mask = size >= 32 ? ~0u : (1u << size) - 1;
+                    result = a < 32 ? ((b >> srcpos) & mask) << a : 0;
+                    break;
+                }
+                case 5: // read a method register: only with the "mov" result mode
+                    if (dmode != 1) return c.Gap("GPU channel error: macro read with result mode " + std::to_string(dmode));
+                    result = read(((a + static_cast<u32>(imm)) & 0xFFF) * 4);
+                    break;
+                default: return c.Gap("GPU channel error: macro operation 6 (illegal)");
+                }
+                auto set_maddr = [&](u32 v) { maddr = v & 0xFFF; minc = (v >> 12) & 0x3F; };
+                auto do_send = [&](u32 v) -> Exec {
+                    const Exec e = send(maddr * 4, v);
+                    maddr = (maddr + minc) & 0xFFF;
+                    return e;
+                };
+                u32 pv = 0;
+                Exec e = Exec::Done;
+                switch (dmode) {
+                case 0: if (!param(pv)) goto too_few; if (rd) r[rd] = pv; break;
+                case 1: if (rd) r[rd] = result; break;
+                case 2: set_maddr(result); if (rd) r[rd] = result; break;
+                case 3: e = do_send(result); if (!param(pv)) goto too_few; if (rd) r[rd] = pv; break;
+                case 4: e = do_send(result); if (rd) r[rd] = result; break;
+                case 5: set_maddr(result); if (!param(pv)) goto too_few; if (rd) r[rd] = pv; break;
+                case 6: set_maddr(result); if (rd) r[rd] = result; if (!param(pv)) goto too_few; e = do_send(pv); break;
+                case 7: set_maddr(result); e = do_send((result >> 12) & 0x3F); if (rd) r[rd] = result; break;
+                }
+                if (e != Exec::Done) return e == Exec::Blocked ? c.Gap("a method sent by macro " + std::to_string(macro) + " waits (semaphore or syncpoint)") : e;
+            }
+            if (exit_now) exit_pending = true;
+            if (in_delay_slot) { branch_pending = false; next = branch_target; }
+            if (exit_after_slot) break;
+            pc = next;
+        }
+        if (next_param < params.size())
+            return c.Gap("GPU channel error: macro " + std::to_string(macro) + " left " + std::to_string(params.size() - next_param) + " parameters unused");
+        return Exec::Done;
+    too_few:
+        return c.Gap("macro " + std::to_string(macro) + " wants more parameters than the pushbuffer segment gave it");
+    }
+};
+
+// ---------------- MAXWELL_B (0xB197) ----------------
+class Maxwell3D final : public Engine {
+public:
+    u32 Class() const override { return 0xB197; }
+
+    Exec Write(u32 m, u32 v, Ctx& c) override {
+        if (m >= 0x3800 && m < 0x3C00) { // CALL_MME_MACRO(j) / CALL_MME_DATA(j)
+            const u32 j = (m - 0x3800) / 8;
+            if ((m & 4) == 0) {
+                if (const Exec e = FlushMacro(c); e != Exec::Done) return e;
+                pending_ = true;
+                pending_macro_ = j;
+                params_.assign(1, v);
+            } else {
+                if (!pending_ || pending_macro_ != j) return c.Gap("GPU channel error: CALL_MME_DATA for macro " + std::to_string(j) + " without its call");
+                params_.push_back(v);
+            }
+            return Exec::Done;
+        }
+        if (const Exec e = FlushMacro(c); e != Exec::Done) return e;
+        return Method(m, v, c);
+    }
+    Exec EndOfSegment(Ctx& c) override { return FlushMacro(c); }
+
+private:
+    Exec FlushMacro(Ctx& c) {
+        if (!pending_) return Exec::Done;
+        pending_ = false;
+        std::vector<u32> params;
+        params.swap(params_);
+        return mme_.Run(pending_macro_, params, [&](u32 m, u32 v) {
+            if (m >= 0x3800) return c.Gap("a macro sent a macro call method " + Hex(m));
+            return Method(m, v, c);
+        }, [&](u32 m) { return regs_[m / 4]; }, c);
+    }
+
+    Exec Method(u32 m, u32 v, Ctx& c) {
+        if (m / 4 >= regs_.size()) return c.Gap("GPU channel error: 3D method " + Hex(m));
+        regs_[m / 4] = v;
+        switch (m) {
+        case 0x114: mme_ptr_ = v; return Exec::Done;                                              // LOAD_MME_INSTRUCTION_RAM_POINTER
+        case 0x118: mme_.code[mme_ptr_++ % mme_.code.size()] = v; return Exec::Done;            // LOAD_MME_INSTRUCTION_RAM
+        case 0x11C: start_ptr_ = v; return Exec::Done;                                            // LOAD_MME_START_ADDRESS_RAM_POINTER
+        case 0x120: mme_.start[start_ptr_++ % mme_.start.size()] = v; return Exec::Done;         // LOAD_MME_START_ADDRESS_RAM
+        case 0x124: // SET_MME_SHADOW_RAM_CONTROL: only METHOD_TRACK (NEXUS's register file is the shadow)
+            return Bits(v, 1, 0) == 0 ? Exec::Done : c.Gap("macro shadow RAM mode " + std::to_string(Bits(v, 1, 0)));
+        case 0x2C8: { // INCREMENT_SYNC_POINT: INDEX 11:0
+            const u32 id = Bits(v, 11, 0);
+            if (!c.gpu.syncpoints.Valid(id)) return c.Gap("GPU channel error: INCREMENT_SYNC_POINT " + std::to_string(id));
+            c.gpu.syncpoints.Increment(id);
+            return Exec::Done;
+        }
+        case 0x238C: cb_offset_ = v; return Exec::Done; // LOAD_CONSTANT_BUFFER_OFFSET
+        case 0x1B0C: return ReportSemaphore(v, c);     // SET_REPORT_SEMAPHORE_D
+        default: break;
+        }
+        if (m >= 0x2390 && m < 0x23D0) { // LOAD_CONSTANT_BUFFER(i): writes at the selected buffer + offset
+            const u32 size = Bits(regs_[0x2380 / 4], 16, 0);
+            const u64 addr = (u64{regs_[0x2384 / 4] & 0xFF} << 32) | regs_[0x2388 / 4];
+            if (cb_offset_ + 4 > size) return c.Gap("GPU channel error: LOAD_CONSTANT_BUFFER past the buffer's size");
+            if (!c.as.Write(addr + cb_offset_, &v, 4)) return c.Gap("GPU channel error: constant buffer at unmapped GPU address " + Hex(addr + cb_offset_));
+            cb_offset_ += 4;
+            regs_[0x238C / 4] = cb_offset_;
+            return Exec::Done;
+        }
+        if (i2m_.Handles(m)) return i2m_.Write(m, v, regs_, c);
+        const char* name = MethodNameOf(0xB197, m);
+        if (IsState(name) || NoEffect(name)) return Exec::Done;
+        if (!std::strcmp(name, "?")) return Exec::Done; // a register the header does not name: recorded
+        return c.Gap(std::string("3D method ") + name + " (" + Hex(m) + "): drawing and the other 3D operations need the renderer");
+    }
+
+    // SET_REPORT_SEMAPHORE_D: OPERATION 1:0 (0 release, 1 acquire, 2 report only, 3 trap), COMPARISON
+    // 16 (0 ==, 1 >=), REPORT 27:23, STRUCTURE_SIZE 28 (0 four words, 1 one word).
+    Exec ReportSemaphore(u32 v, Ctx& c) {
+        const u64 addr = (u64{regs_[0x1B00 / 4] & 0xFF} << 32) | regs_[0x1B04 / 4];
+        const u32 payload = regs_[0x1B08 / 4], op = Bits(v, 1, 0), report = Bits(v, 27, 23);
+        if (op == 0) {
+            if (report != 0) return c.Gap("3D report " + std::to_string(report) + " (rendering counters need the renderer)");
+            if (!semaphore::Release(c.gpu, c.as, addr, payload, !Bits(v, 28, 28)))
+                return c.Gap("GPU channel error: report semaphore at unmapped GPU address " + Hex(addr));
+            return Exec::Done;
+        }
+        if (op == 1) {
+            u32 cur = 0;
+            if (!c.as.Read(addr, &cur, 4)) return c.Gap("GPU channel error: report semaphore at unmapped GPU address " + Hex(addr));
+            const bool ok = Bits(v, 16, 16) ? static_cast<i32>(cur - payload) >= 0 : cur == payload;
+            return ok ? Exec::Done : Exec::Blocked;
+        }
+        return c.Gap("3D report semaphore operation " + std::to_string(op));
+    }
+
+    Mme mme_;
+    u32 mme_ptr_ = 0, start_ptr_ = 0;
+    bool pending_ = false;
+    u32 pending_macro_ = 0;
+    std::vector<u32> params_;
+    u32 cb_offset_ = 0;
+    InlineToMemory i2m_;
+};
+
+// ---------------- KEPLER_INLINE_TO_MEMORY_B (0xA140) ----------------
+class InlineToMemoryClass final : public Engine {
+public:
+    u32 Class() const override { return 0xA140; }
+    Exec Write(u32 m, u32 v, Ctx& c) override {
+        if (m / 4 >= regs_.size()) return c.Gap("GPU channel error: inline-to-memory method " + Hex(m));
+        regs_[m / 4] = v;
+        if (i2m_.Handles(m)) return i2m_.Write(m, v, regs_, c);
+        const char* name = MethodNameOf(0xA140, m);
+        if (IsState(name) || NoEffect(name) || !std::strcmp(name, "?")) return Exec::Done;
+        return c.Gap(std::string("inline-to-memory method ") + name + " (" + Hex(m) + ")");
+    }
+
+private:
+    InlineToMemory i2m_;
+};
+
+// ---------------- MAXWELL_COMPUTE_B (0xB1C0) ----------------
+class Compute final : public Engine {
+public:
+    u32 Class() const override { return 0xB1C0; }
+    Exec Write(u32 m, u32 v, Ctx& c) override {
+        if (m / 4 >= regs_.size()) return c.Gap("GPU channel error: compute method " + Hex(m));
+        regs_[m / 4] = v;
+        if (i2m_.Handles(m)) return i2m_.Write(m, v, regs_, c);
+        const char* name = MethodNameOf(0xB1C0, m);
+        if (IsState(name) || NoEffect(name) || !std::strcmp(name, "?")) return Exec::Done;
+        return c.Gap(std::string("compute method ") + name + " (" + Hex(m) + "): compute launches need the shader compiler and renderer");
+    }
+
+private:
+    InlineToMemory i2m_;
+};
+
+// ---------------- FERMI_TWOD_A (0x902D) ----------------
+class TwoD final : public Engine {
+public:
+    u32 Class() const override { return 0x902D; }
+    Exec Write(u32 m, u32 v, Ctx& c) override {
+        if (m / 4 >= regs_.size()) return c.Gap("GPU channel error: 2D method " + Hex(m));
+        regs_[m / 4] = v;
+        const char* name = MethodNameOf(0x902D, m);
+        if (IsState(name) || NoEffect(name) || !std::strcmp(name, "?")) return Exec::Done;
+        return c.Gap(std::string("2D method ") + name + " (" + Hex(m) + ")");
+    }
+};
+
+// ---------------- MAXWELL_DMA_COPY_A (0xB0B5) ----------------
+class DmaCopy final : public Engine {
+public:
+    u32 Class() const override { return 0xB0B5; }
+    Exec Write(u32 m, u32 v, Ctx& c) override {
+        if (m / 4 >= regs_.size()) return c.Gap("GPU channel error: copy method " + Hex(m));
+        regs_[m / 4] = v;
+        if (m == 0x300) return Launch(v, c);
+        const char* name = MethodNameOf(0xB0B5, m);
+        if (IsState(name) || NoEffect(name) || !std::strcmp(name, "?")) return Exec::Done;
+        if (!std::strncmp(name, "OFFSET_", 7) || !std::strncmp(name, "PITCH_", 6) || !std::strcmp(name, "LINE_LENGTH_IN") || !std::strcmp(name, "LINE_COUNT"))
+            return Exec::Done; // copy parameters
+        return c.Gap(std::string("copy method ") + name + " (" + Hex(m) + ")");
+    }
+
+private:
+    u32 R(u32 m) const { return regs_[m / 4]; }
+
+    struct Surface {
+        bool pitch = true;
+        u64 base = 0;
+        u32 pitch_bytes = 0;
+        BlockLinear bl;
+        u32 x0 = 0, y0 = 0, z = 0; // origin (bytes, rows) and layer
+        u64 Address(u32 x_bytes, u32 y) const {
+            if (pitch) return base + u64{y} * pitch_bytes + x_bytes;
+            return base + bl.Offset(x0 + x_bytes, y0 + y, z);
+        }
+    };
+
+    bool BlockSurface(Surface& s, u32 block_size, u32 width, u32 height, u32 depth, u32 layer, u32 origin, u32 unit, Ctx& c) {
+        if (Bits(block_size, 3, 0) != 0) { c.Gap("copy with a block width other than one GOB"); return false; }
+        if (Bits(block_size, 15, 12) != 1) { c.Gap("copy with Tesla-style 4-row GOBs"); return false; }
+        s.pitch = false;
+        s.bl.width_bytes = width * unit;
+        s.bl.height = height;
+        s.bl.depth = std::max<u32>(depth, 1);
+        s.bl.block_height_log2 = Bits(block_size, 7, 4);
+        s.bl.block_depth_log2 = Bits(block_size, 11, 8);
+        s.x0 = Bits(origin, 15, 0) * unit;
+        s.y0 = Bits(origin, 31, 16);
+        s.z = layer;
+        return true;
+    }
+
+    // LAUNCH_DMA: DATA_TRANSFER_TYPE 1:0, SEMAPHORE_TYPE 4:3, INTERRUPT_TYPE 6:5, SRC/DST_MEMORY_LAYOUT 7/8
+    // (1 pitch), MULTI_LINE_ENABLE 9, REMAP_ENABLE 10, SRC/DST_TYPE 12/13 (1 physical), SEMAPHORE_REDUCTION
+    // 17:14, its SIGN 18 and ENABLE 19.
+    Exec Launch(u32 v, Ctx& c) {
+        if (Bits(v, 12, 12) || Bits(v, 13, 13)) return c.Gap("copy with physical addresses");
+        if (Bits(v, 1, 0) != 0) {
+            const bool remap = Bits(v, 10, 10), multi = Bits(v, 9, 9);
+            const u32 rc = R(0x708);
+            const u32 comp = Bits(rc, 17, 16) + 1, nsrc = Bits(rc, 21, 20) + 1, ndst = Bits(rc, 25, 24) + 1;
+            const u32 src_unit = remap ? comp * nsrc : 1, dst_unit = remap ? comp * ndst : 1;
+            const u32 count = R(0x418);              // bytes, or elements with remap
+            const u32 lines = multi ? R(0x41C) : 1;
+            Surface src, dst;
+            src.base = (u64{R(0x400) & 0xFF} << 32) | R(0x404);
+            dst.base = (u64{R(0x408) & 0xFF} << 32) | R(0x40C);
+            src.pitch_bytes = R(0x410);
+            dst.pitch_bytes = R(0x414);
+            if (!Bits(v, 7, 7) && !BlockSurface(src, R(0x728), R(0x72C), R(0x730), R(0x734), R(0x738), R(0x73C), src_unit, c)) return Exec::Stop;
+            if (!Bits(v, 8, 8) && !BlockSurface(dst, R(0x70C), R(0x710), R(0x714), R(0x718), R(0x71C), R(0x720), dst_unit, c)) return Exec::Stop;
+            if (!multi && (!src.pitch || !dst.pitch)) return c.Gap("single-line copy with a block-linear surface");
+            std::vector<u8> in(u64{count} * src_unit), out(u64{count} * dst_unit);
+            for (u32 y = 0; y < lines; ++y) {
+                if (src.pitch) {
+                    if (!c.as.Read(src.Address(0, y), in.data(), in.size())) return c.Gap("GPU channel error: copy from unmapped GPU address " + Hex(src.Address(0, y)));
+                } else {
+                    for (u32 x = 0; x < in.size(); ++x)
+                        if (!c.as.Read(src.Address(x, y), &in[x], 1)) return c.Gap("GPU channel error: copy from unmapped GPU address " + Hex(src.Address(x, y)));
+                }
+                if (remap) {
+                    // destination component i takes source component (0-3), CONST_A (4), CONST_B (5) or
+                    // is not written (6)
+                    for (u32 x = 0; x < count; ++x)
+                        for (u32 i = 0; i < ndst; ++i) {
+                            const u32 sel = Bits(rc, 4 * i + 2, 4 * i);
+                            u8* d = &out[(u64{x} * ndst + i) * comp];
+                            if (sel <= 3) {
+                                if (sel >= nsrc) return c.Gap("copy remap reading source component " + std::to_string(sel) + " of " + std::to_string(nsrc));
+                                std::memcpy(d, &in[(u64{x} * nsrc + sel) * comp], comp);
+                            } else if (sel == 4 || sel == 5) {
+                                const u32 k = R(sel == 4 ? 0x700 : 0x704);
+                                std::memcpy(d, &k, comp);
+                            } else if (sel == 6) {
+                                // NO_WRITE: keep the destination's bytes
+                                const u64 a = dst.Address((x * ndst + i) * comp, y);
+                                if (!c.as.Read(a, d, comp)) return c.Gap("GPU channel error: copy to unmapped GPU address " + Hex(a));
+                            } else {
+                                return c.Gap("copy remap selector " + std::to_string(sel));
+                            }
+                        }
+                } else {
+                    out = in;
+                }
+                if (dst.pitch) {
+                    if (!c.as.Write(dst.Address(0, y), out.data(), out.size())) return c.Gap("GPU channel error: copy to unmapped GPU address " + Hex(dst.Address(0, y)));
+                } else {
+                    for (u32 x = 0; x < out.size(); ++x)
+                        if (!c.as.Write(dst.Address(x, y), &out[x], 1)) return c.Gap("GPU channel error: copy to unmapped GPU address " + Hex(dst.Address(x, y)));
+                }
+            }
+        }
+        // semaphore after the copy: 1 one word, 2 four words (with a timestamp)
+        const u32 st = Bits(v, 4, 3);
+        if (st == 1 || st == 2) {
+            const u64 sa = (u64{R(0x240) & 0xFF} << 32) | R(0x244);
+            bool ok;
+            if (Bits(v, 19, 19)) {
+                const u32 red = Bits(v, 17, 14);
+                if (red > 7) return c.Gap("copy semaphore reduction " + std::to_string(red));
+                ok = semaphore::Reduce(c.as, sa, R(0x248), red, !Bits(v, 18, 18));
+            } else {
+                ok = semaphore::Release(c.gpu, c.as, sa, R(0x248), st == 2);
+            }
+            if (!ok) return c.Gap("GPU channel error: copy semaphore at unmapped GPU address " + Hex(sa));
+        } else if (st == 3) {
+            return c.Gap("copy semaphore type 3");
+        }
+        return Exec::Done;
+    }
+};
+
+} // namespace
+
+std::unique_ptr<Engine> MakeEngine(u32 cls) {
+    switch (cls) {
+    case 0xB197: return std::make_unique<Maxwell3D>();
+    case 0xB0B5: return std::make_unique<DmaCopy>();
+    case 0xA140: return std::make_unique<InlineToMemoryClass>();
+    case 0x902D: return std::make_unique<TwoD>();
+    case 0xB1C0: return std::make_unique<Compute>();
+    default: return nullptr;
+    }
+}
+
+} // namespace nexus::gpu

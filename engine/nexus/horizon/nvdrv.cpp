@@ -201,8 +201,11 @@ private:
 // ---------------- /dev/nvhost-gpu (channel) ----------------
 class ChannelDevice final : public Device {
 public:
-    explicit ChannelDevice(std::shared_ptr<NvState> s) : s_(std::move(s)) {}
-    ~ChannelDevice() override { if (ch.syncpoint) s_->gpu->syncpoints.Free(ch.syncpoint); }
+    explicit ChannelDevice(std::shared_ptr<NvState> s) : s_(std::move(s)) { s_->gpu->AddChannel(&ch); }
+    ~ChannelDevice() override {
+        s_->gpu->RemoveChannel(&ch);
+        if (ch.syncpoint) s_->gpu->syncpoints.Free(ch.syncpoint);
+    }
     const char* Path() const override { return "/dev/nvhost-gpu"; }
     gpu::Channel ch;
     u32 nvmap_fd = 0;
@@ -303,19 +306,21 @@ private:
         if (flags & 1u) { // fence_wait: the work waits for the fence first
             const u32 id = io.Get<u32>(0x10), value = io.Get<u32>(0x14);
             if (!s_->gpu->syncpoints.Valid(id)) return NvBadValue;
+            std::string run_gap;
+            if (!s_->gpu->Run(run_gap)) return Gap(io, run_gap);
             if (!s_->gpu->syncpoints.Reached(id, value))
                 return Gap(io, "GPFIFO submission waits on syncpoint " + std::to_string(id) + " value " + std::to_string(value) +
-                                   " that no pending NEXUS work will reach");
+                                   ", which is not reached (NEXUS does not queue work behind a fence yet)");
         }
         std::vector<gpu::GpfifoEntry> entries(n);
         for (u32 i = 0; i < n; ++i) std::memcpy(&entries[i].raw, src.data() + off + 8 * i, 8);
+        // fence_get: the driver appends one increment of the channel's syncpoint after the work; the
+        // fence is the value that increment leaves. NEXUS runs the work now, as far as it can.
+        const bool fence = flags & 2u;
+        if (fence) s_->gpu->syncpoints.ReserveIncrements(ch.syncpoint, 1);
         std::string gap;
-        if (!s_->gpu->Submit(ch, entries, gap)) return Gap(io, gap);
-        if (flags & 2u) { // fence_get: the channel's syncpoint after this work
-            // The driver appends one syncpoint increment after the submitted work (NEXUS executes the
-            // work synchronously, so the increment has happened when the ioctl returns).
-            s_->gpu->syncpoints.ReserveIncrements(ch.syncpoint, 1);
-            s_->gpu->syncpoints.Increment(ch.syncpoint);
+        if (!s_->gpu->Submit(ch, entries, fence, gap)) return Gap(io, gap);
+        if (fence) {
             io.Put<u32>(0x10, ch.syncpoint);
             io.Put<u32>(0x14, s_->gpu->syncpoints.Max(ch.syncpoint));
         }
@@ -486,7 +491,9 @@ public:
                 if (io.nr == 0x1D) io.Put<u32>(12, slot | ((id & 0xFFF) << 16) | (1u << 28));
                 return NvTimeout;
             }
-            return WouldBlock(io, id, th);
+            const u32 r = WouldBlock(io, id, th);
+            if (r == NvSuccess) io.Put<u32>(12, sp.Value(id));
+            return r;
         }
         case 0x1F:   // EVENT_REGISTER {slot}
         case 0x20: { // EVENT_UNREGISTER {slot}
@@ -519,8 +526,11 @@ public:
 
 private:
     u32 WouldBlock(Io& io, u32 id, u32 th) {
+        std::string gap; // queued GPU work that can run now may get the syncpoint there
+        if (!s_->gpu->Run(gap)) return Gap(io, gap);
+        if (s_->gpu->syncpoints.Reached(id, th)) return NvSuccess;
         return Gap(io, "a blocking wait for syncpoint " + std::to_string(id) + " to reach " + std::to_string(th) + " (at " +
-                           std::to_string(s_->gpu->syncpoints.Value(id)) + "): no pending NEXUS work will increment it");
+                           std::to_string(s_->gpu->syncpoints.Value(id)) + "): no queued GPU work can get it there");
     }
     std::shared_ptr<NvState> s_;
 };
@@ -600,6 +610,8 @@ public:
         if (!s_->kernel) {
             s_->kernel = &c.kernel;
             std::weak_ptr<NvState> w = s_;
+            kernel::Kernel* k = &c.kernel;
+            s_->gpu->clock_ns = [k] { const u64 t = k->Ticks(); return t / 12 * 625 + t % 12 * 625 / 12; }; // 19.2 MHz ticks -> ns
             s_->gpu->syncpoints.on_increment = [w](u32 id, u32 value) {
                 auto s = w.lock();
                 if (!s) return;

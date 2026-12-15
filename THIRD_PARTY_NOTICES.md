@@ -36,6 +36,18 @@ The supplied engine source package contains licence texts for third-party compon
 
 The exact licence applicable to each component must be checked against that component's own source and notices. Do not infer that every listed licence applies to every dependency.
 
+## NEXUS independent engine (`engine/nexus`)
+
+NEXUS's own engine code is GPL-3.0-or-later. It includes, unmodified and with their licences:
+
+- NVIDIA open-gpu-doc class headers (`engine/nexus/gpu/third_party/open-gpu-doc`), MIT. They are
+  read at development time to generate method tables; they are not compiled into the engine.
+- libnx headers and sources used only by tests (`engine/nexus/tests/third_party/libnx`), ISC.
+
+It was written with reference to documentation that is not copied into the repository: switchbrew
+(protocols), envytools (MIT; macro processor and surface layout descriptions), the Arm
+Architecture Reference Manual, and the NVIDIA Tegra X1 Technical Reference Manual.
+
 ## NEXUS screen-recording module (`nexus_capture.dll`)
 
 Original NEXUS code (`capture/`, GPL-3.0-or-later). It uses only operating-system components of

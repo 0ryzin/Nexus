@@ -1,8 +1,10 @@
 # NEXUS GPU (step 5)
 
-Status: the driver interface (nvdrv) and the display (vi, buffer queue, 60 Hz refresh) are
-implemented and tested through libnx's client code. The command processor, shader compiler and Vulkan renderer are not written yet: submitted GPU work
-stops the program with a NEXUS gap, it is never dropped.
+Status: the driver interface (nvdrv), the display (vi, buffer queue, 60 Hz refresh) and the
+command processor (GPFIFO, pushbuffers, host methods, copies, inline-to-memory, semaphores,
+syncpoints, constant-buffer loads, macros, 3D state) are implemented and tested. The shader
+compiler and the Vulkan renderer are not written yet: a draw, clear, compute launch or 2D blit
+stops the channel with a NEXUS gap that names the method; it is never dropped.
 
 ## Layers
 
@@ -11,7 +13,7 @@ stops the program with a NEXUS gap, it is never dropped.
 | nvdrv service and devices | `horizon/nvdrv.cpp` | implemented, 76 checks |
 | GPU state: syncpoints, GPU address spaces, channels | `gpu/gpu.{h,cpp}` | implemented, 23 checks |
 | vi, IHOSBinderDriver buffer queue, vsync | `horizon/vi.cpp` | implemented, 51 checks (GCC; 17 with Clang) |
-| Command processor: GPFIFO, pushbuffer methods, Maxwell 3D/2D/DMA/inline-to-memory, semaphores | | 5c |
+| Command processor: GPFIFO, pushbuffers, host methods, copy, inline-to-memory, semaphores, syncpoints, macros, 3D state | `gpu/command_processor.cpp`, `gpu/engines.cpp`, `gpu/block_linear.h` | implemented, 37 + 5 checks |
 | Maxwell shader decoder, IR, SPIR-V | | 5d |
 | Vulkan renderer and presentation | | 5e |
 
@@ -61,7 +63,54 @@ documented values) and libnx's client (`nv.c`, `nvidia/ioctl/*.c`, ISC).
 - MAP_BUFFER_EX with the modify flag, or with an unaligned size (the console panics).
 - A blocking syncpoint wait nothing pending can satisfy; a GPFIFO submission waiting on such a fence.
 - ZCULL_GET_CTX_SIZE, ZBC_GET_ACTIVE_SLOT_MASK, ZBC_QUERY_TABLE, GET_CONFIG: values not documented.
-- Any GPFIFO entry (until the command processor exists).
+- GPU work itself is covered in "Command processor" above.
+
+## Command processor
+
+Sources: NVIDIA's open-gpu-doc class headers (MIT, vendored unmodified in
+`gpu/third_party/open-gpu-doc`): clb06f.h (GPFIFO entries, pushbuffer words, host methods),
+cla26f.h (the Tegra SYNCPOINTA/B host methods), clb197.h, clb0b5.h, cla140.h, cl902d.h,
+clb1c0.h (engine methods and fields). envytools (MIT): `envydis/macro.c` for the macro
+processor's instruction set, `docs/hw/memory/g80-surface.rst` for the block-linear arrangement.
+The byte order inside a GOB is the Tegra X1 TRM's formula; the test checks it against ChromiumOS
+minigbm's independent pixel-index form. `tools/gen_gpu_methods.py` turns the headers' method
+names into `gpu/method_tables.inc`.
+
+- **Queues.** Each channel queues GPFIFO entries (and the driver's syncpoint increment after a
+  submission with `fence_get`). Submission runs every channel in turn until each is empty or
+  waiting on a semaphore or syncpoint; waits are retried on the next submission, on a host
+  syncpoint wait and at each display refresh. Work runs on the submitting thread.
+- **Pushbuffers.** Incrementing, non-incrementing, increment-once and immediate headers, NOP words,
+  END_PB_SEGMENT, control GPFIFO entries (NOP). Subdevice masks, the old method formats,
+  conditional fetches and a method's data running past the end of its segment are gaps.
+- **Host methods.** SET_OBJECT (the class must have been allocated on the channel), semaphores
+  (acquire ==, >=, AND; release with one or four words and the GPU timestamp; reductions),
+  SYNCPOINTA/B (increment, wait), SET_REFERENCE, NOP; FB_FLUSH, MEM_OP_C/D (membar, cache and TLB
+  maintenance), WFI, YIELD and NON_STALL_INTERRUPT have no effect in NEXUS's model (coherent
+  memory, in-order execution, no interrupt listener).
+- **3D (MAXWELL_B).** Every method is recorded in the class's register file. Carried out: macro
+  upload and calls (the macro processor: ALU, immediates, bitfield operations, method reads,
+  sends with method-address increments, parameters, branches with delay slots and annulment,
+  exit), LOAD_CONSTANT_BUFFER, inline-to-memory, SET_REPORT_SEMAPHORE_D (release, acquire;
+  REPORT_NONE), INCREMENT_SYNC_POINT, cache invalidations and barriers (no effect). Drawing,
+  clears and the other operations that need the renderer are gaps.
+- **Copy (MAXWELL_DMA_COPY_A).** Pitch and block-linear surfaces in either direction, one or many
+  lines, component remapping (source components, two constants, no-write), semaphore release or
+  reduction afterwards. Physical addresses and quarter-GOB blocks are gaps.
+- **Inline-to-memory (KEPLER_INLINE_TO_MEMORY_B, and inside 3D and compute).** Pitch and
+  block-linear destinations, semaphore release or reduction on completion.
+- **2D and compute.** State is recorded; blits and launches are gaps.
+- **Errors.** A GPU address that is not mapped, a method on an unbound subchannel, SET_OBJECT of a
+  class the channel did not allocate, a macro with unused parameters: the channel stops with a
+  "GPU channel error" report, and later submissions to it are refused with that reason.
+
+NEXUS choices and readings (no documented value):
+- A macro call's parameters are the CALL_MME_DATA writes that follow the call in the same
+  pushbuffer segment; the macro runs when another method arrives or the segment ends. A macro that
+  asks for more is a gap.
+- The macro processor's carry after a subtraction (SBB, ADC after SUB) is not documented: gap.
+- MME shadow RAM modes other than METHOD_TRACK are gaps (NEXUS's register file is the shadow).
+- Copy origins and widths are bytes without remapping and elements with it.
 
 ## vi and the buffer queue
 
@@ -107,6 +156,16 @@ Sources: switchbrew's "VI services" and "Nvnflinger services" pages, and libnx's
   binder.c, parcel.c and (GCC) buffer_producer.c: two pitch-linear buffers are queued, shown at
   successive refreshes with their pixels, released in order; mutation-checked (release of the
   previous buffer, queue order, the native window's binder id, the blocking-dequeue gap).
+- `tests/test_gpu_cp.cpp` (37 checks) builds pushbuffers and checks the memory the GPU wrote:
+  host semaphores and reductions, a channel waiting on another channel's release, syncpoint
+  waits, inline-to-memory in pitch and block-linear layouts (offsets worked by hand), pitch and
+  block-linear copies and their round trip, remapping with constants and no-write, constant
+  buffer loads, report semaphores, two macros (one with a loop and delay slots), and the gaps.
+  Mutation-checked (GOB byte order, branch delay slot, remap no-write, increment-once headers,
+  unused-parameter check).
+- `tests/test_nv.c` submits a real pushbuffer through nvdrv (nvmap buffer, MAP_BUFFER_EX,
+  SUBMIT_GPFIFO with fence_get) and reads back what the GPU wrote; a draw then stops the channel
+  and further submissions are refused with the reason.
 - `tests/test_gpu.cpp`: syncpoint fences across the 32-bit wrap, reservations, mappings, copies
   spanning mappings.
 - Mutations caught: the transfer-memory permission restore (guest test), the overlap check of fixed

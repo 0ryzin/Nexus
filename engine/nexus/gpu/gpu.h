@@ -11,9 +11,10 @@
 //    reserves ranges (AllocSpace) and maps nvmap buffers into them (MapBufferEx).
 //  * Channels: a GPFIFO ring per channel, bound to one address space and a syncpoint.
 //
-// The command processor (GPFIFO, pushbuffers, engine methods) is not implemented yet: Submit
-// reports that as a NEXUS gap instead of dropping the commands.
+// The command processor (command_processor.cpp) decodes GPFIFO entries and pushbuffers and hands
+// methods to the host class or the engine bound to the subchannel (engines.h).
 #pragma once
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -24,6 +25,7 @@
 
 #include "common/guest_memory.h"
 #include "common/types.h"
+#include "gpu/engines.h"
 
 namespace nexus::gpu {
 
@@ -93,26 +95,17 @@ private:
     std::map<u64, Mapping> mappings_;
 };
 
+// A GPFIFO entry (clb06f.h NVB06F_GP_ENTRY0/1): entry0 bit 0 FETCH (conditional), bits 31:2 GET
+// (pushbuffer address bits 31:2); entry1 bits 7:0 GET_HI, bit 8 PRIV, bit 9 LEVEL (subroutine),
+// bits 30:10 LENGTH (words; 0 = a control entry whose OPCODE is entry1 bits 7:0), bit 31 SYNC.
 struct GpfifoEntry {
     u64 raw = 0;
-    u64 address() const { return raw & 0xFF'FFFF'FFFCull; }  // entry0 = iova low, entry1 bits 7-0 = iova high
-    u32 words() const { return static_cast<u32>(raw >> 42) & 0x1FFFFF; } // entry1 bits 30-10
-    bool allow_flush() const { return (raw >> 40) & 1; }
-    bool is_push_buffer() const { return (raw >> 41) & 1; }
+    u64 address() const { return (raw & 0xFFFFFFFCull) | ((raw >> 32 & 0xFF) << 32); }
+    u32 words() const { return static_cast<u32>(raw >> 42) & 0x1FFFFF; }
+    bool conditional() const { return raw & 1; }
+    bool subroutine() const { return (raw >> 41) & 1; }
+    u32 control_opcode() const { return static_cast<u32>(raw >> 32) & 0xFF; }
     bool sync() const { return (raw >> 63) & 1; }
-};
-
-struct Channel {
-    std::shared_ptr<AddressSpace> address_space;
-    u32 syncpoint = 0;
-    u32 gpfifo_entries = 0;    // set by AllocGpfifoEx2; 0 until then
-    std::set<u32> classes;     // AllocObjCtx class numbers
-    u64 user_data = 0;
-    u32 priority = 0;
-    u32 timeout = 0;
-    bool error_notifier = false;
-    u64 zcull_va = 0;
-    u32 zcull_mode = 0;
 };
 
 // /dev/nvmap's objects: buffers of process memory, named by handle (and by id, which NEXUS makes
@@ -132,14 +125,69 @@ struct NvMap {
     const NvMapObject* Find(u32 id) const { auto it = objects.find(id); return it == objects.end() ? nullptr : &it->second; }
 };
 
+class Engine;
+
+// One queued piece of work: a GPFIFO entry, or the syncpoint increment the driver appends after a
+// submission that asked for a fence.
+struct WorkItem {
+    GpfifoEntry entry;
+    u32 increment_syncpoint = 0; // nonzero: this item is that increment
+};
+
+struct Channel {
+    Channel();
+    ~Channel();
+    std::shared_ptr<AddressSpace> address_space;
+    u32 syncpoint = 0;
+    u32 gpfifo_entries = 0;    // set by AllocGpfifoEx2; 0 until then
+    std::set<u32> classes;     // AllocObjCtx class numbers
+    u64 user_data = 0;
+    u32 priority = 0;
+    u32 timeout = 0;
+    bool error_notifier = false;
+    u64 zcull_va = 0;
+    u32 zcull_mode = 0;
+
+    // ---- execution (command_processor.cpp)
+    std::deque<WorkItem> queue;
+    struct Push {               // the pushbuffer segment being decoded
+        bool active = false;
+        u64 addr = 0;           // next word
+        u32 left = 0;           // words left in the segment
+        u32 method = 0;         // method dword address of the next data word
+        u32 subchannel = 0;
+        u32 count = 0;          // data words left for the current header
+        u8 mode = 0;            // 1 incrementing, 2 non-incrementing, 3 increment once
+    } push;
+    std::map<u32, std::unique_ptr<Engine>> engines; // by class
+    Engine* subchannels[8] = {};
+    u32 semaphore_a = 0, semaphore_b = 0, semaphore_c = 0; // host semaphore address and payload
+    u32 syncpoint_payload = 0;
+    u32 reference = 0;
+    std::string error; // set when the channel stopped (a NEXUS gap or a channel error)
+    u64 methods_executed = 0;
+};
+
 class Gpu {
 public:
     Syncpoints syncpoints;
     NvMap nvmap;
-    // Runs the entries on the channel. Returns false with `gap` set when it meets something NEXUS
-    // does not implement; the caller stops the guest and reports it.
-    bool Submit(Channel& ch, const std::vector<GpfifoEntry>& entries, std::string& gap);
+    // Queues the entries on the channel (and, with `fence_syncpoint`, the driver's syncpoint
+    // increment after them) and runs every channel as far as it can. Returns false with `gap` set
+    // when a channel stops on something NEXUS does not implement or on a channel error.
+    bool Submit(Channel& ch, const std::vector<GpfifoEntry>& entries, bool increment_syncpoint, std::string& gap);
+    // Runs queued work on every channel until each is empty or waiting. False with `gap` if one stops.
+    bool Run(std::string& gap);
+    bool Pending(const Channel& ch) const { return !ch.queue.empty() || ch.push.active; }
+    void AddChannel(Channel* ch) { channels_.push_back(ch); }
+    void RemoveChannel(Channel* ch);
+    // GPU time in nanoseconds (semaphore timestamps); set by the host.
+    std::function<u64()> clock_ns;
     std::mutex lock;
+
+private:
+    Exec RunChannel(Channel& ch, std::string& gap, bool& progress);
+    std::vector<Channel*> channels_;
 };
 
 } // namespace nexus::gpu

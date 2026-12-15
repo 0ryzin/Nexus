@@ -158,14 +158,4 @@ bool AddressSpace::Write(u64 gpu_addr, const void* src, size_t n) const {
     return true;
 }
 
-// ---------------- submission ----------------
-bool Gpu::Submit(Channel& ch, const std::vector<GpfifoEntry>& entries, std::string& gap) {
-    (void)ch;
-    if (entries.empty()) return true;
-    gap = "GPU command processing (" + std::to_string(entries.size()) + " GPFIFO entr" + (entries.size() == 1 ? "y" : "ies") +
-          ", first at GPU address 0x" + [&] { char b[24]; std::snprintf(b, sizeof b, "%llx", static_cast<unsigned long long>(entries[0].address())); return std::string(b); }() +
-          ") is not implemented in NEXUS yet";
-    return false;
-}
-
 } // namespace nexus::gpu

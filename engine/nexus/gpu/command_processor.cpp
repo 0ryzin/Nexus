@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS GPU command processor (Stage 2): GPFIFO entries, pushbuffer decoding and the host class's
+// methods. Original NEXUS code written from NVIDIA's open-gpu-doc headers clb06f.h (GPFIFO entry
+// and pushbuffer formats, host methods of MAXWELL_CHANNEL_GPFIFO_A) and cla26f.h (the Tegra
+// SYNCPOINTA/B host methods, which clb06f.h does not list).
+//
+// Model: every channel has a queue. Submission appends to it and then runs all channels in turn
+// until each has finished or waits (a semaphore acquire or syncpoint wait that is not satisfied yet);
+// a waiting channel is retried on the next submission or when a host wait asks for progress.
+// Execution is synchronous with the submitting thread: when Submit returns, everything that could
+// run has run, so a fence whose work did not wait is already reached.
+//
+// Pushbuffer words (clb06f.h NVB06F_DMA_*): bits 31:29 SEC_OP: 1 incrementing method, 3
+// non-incrementing, 4 immediate data (bits 28:16), 5 increment once, 7 end of segment; 0 and 2 use
+// TERT_OP (bits 17:16) for the subdevice-mask and old-format forms, which NEXUS reports as gaps; the
+// word 0 is a NOP. Bits 28:16 COUNT, 15:13 SUBCHANNEL, 11:0 method dword address.
+#include <algorithm>
+#include <cstdio>
+
+#include "gpu/gpu.h"
+
+namespace nexus::gpu {
+
+Channel::Channel() = default;
+Channel::~Channel() = default;
+
+void Gpu::RemoveChannel(Channel* ch) { channels_.erase(std::remove(channels_.begin(), channels_.end(), ch), channels_.end()); }
+
+namespace {
+std::string Hex(u64 v) {
+    char b[24];
+    std::snprintf(b, sizeof b, "0x%llx", static_cast<unsigned long long>(v));
+    return b;
+}
+
+constexpr u32 kHostMethodsEnd = 0x100; // byte offsets below this are the host class's
+
+// The host class's methods (clb06f.h, cla26f.h for SYNCPOINTA/B).
+Exec HostMethod(u32 method, u32 value, Ctx& c) {
+    Channel& ch = c.ch;
+    switch (method) {
+    case 0x000: { // SET_OBJECT: NVCLASS 15:0, ENGINE 20:16 (0x1F: software engine)
+        return c.Gap("SET_OBJECT is handled with the subchannel"); // (not reached: see Dispatch)
+    }
+    case 0x008: return Exec::Done; // NOP
+    case 0x010: ch.semaphore_a = value; return Exec::Done; // SEMAPHOREA: offset upper 7:0
+    case 0x014: ch.semaphore_b = value; return Exec::Done; // SEMAPHOREB: offset lower 31:2
+    case 0x018: ch.semaphore_c = value; return Exec::Done; // SEMAPHOREC: payload
+    case 0x01C: { // SEMAPHORED
+        const u64 addr = (u64{ch.semaphore_a & 0xFF} << 32) | (ch.semaphore_b & ~3u);
+        const u32 op = value & 0x1F, payload = ch.semaphore_c;
+        const bool release_wfi_disabled = (value >> 20) & 1;
+        (void)release_wfi_disabled; // execution is in order: there is nothing to wait for
+        const bool four_byte = (value >> 24) & 1;
+        const u32 reduction = (value >> 27) & 0xF;
+        const bool is_unsigned = (value >> 31) & 1;
+        u32 cur = 0;
+        switch (op) {
+        case 1: case 4: case 8: // ACQUIRE (==), ACQ_GEQ, ACQ_AND
+            if (!c.as.Read(addr, &cur, 4)) return c.Gap("GPU channel error: semaphore acquire at unmapped GPU address " + Hex(addr));
+            if (op == 1) return cur == payload ? Exec::Done : Exec::Blocked;
+            if (op == 4) return static_cast<i32>(cur - payload) >= 0 ? Exec::Done : Exec::Blocked;
+            return (cur & payload) ? Exec::Done : Exec::Blocked;
+        case 2: // RELEASE: 16-byte form {payload, 0, timestamp} unless RELEASE_SIZE is 4 bytes
+            if (!semaphore::Release(c.gpu, c.as, addr, payload, !four_byte))
+                return c.Gap("GPU channel error: semaphore release at unmapped GPU address " + Hex(addr));
+            return Exec::Done;
+        case 16: // REDUCTION
+            if (reduction > 7) return c.Gap("host semaphore reduction " + std::to_string(reduction));
+            if (!semaphore::Reduce(c.as, addr, payload, reduction, !is_unsigned))
+                return c.Gap("GPU channel error: semaphore reduction at unmapped GPU address " + Hex(addr));
+            return Exec::Done;
+        default: return c.Gap("host SEMAPHORED operation " + Hex(op));
+        }
+    }
+    case 0x020: return Exec::Done; // NON_STALL_INTERRUPT: no interrupt listener in NEXUS's driver model
+    case 0x024: return Exec::Done; // FB_FLUSH: memory is coherent
+    case 0x030: return Exec::Done; // MEM_OP_C: operand for MEM_OP_D
+    case 0x034: { // MEM_OP_D: OPERATION 31:27
+        const u32 op = value >> 27;
+        if (op == 5 || op == 9 || op == 0xD || op == 0xE || op == 0xF || op == 0x10) return Exec::Done; // membar, TLB/L2 maintenance: coherent
+        return c.Gap("host MEM_OP_D operation " + Hex(op));
+    }
+    case 0x050: ch.reference = value; return Exec::Done; // SET_REFERENCE
+    case 0x070: ch.syncpoint_payload = value; return Exec::Done; // SYNCPOINTA: payload
+    case 0x074: { // SYNCPOINTB: OPERATION 1:0 (0 wait, 1 incr), WAIT_SWITCH 4, SYNCPT_INDEX 15:8 (cla26f.h)
+        const u32 op = value & 3, id = (value >> 8) & 0xFF;
+        if (!c.gpu.syncpoints.Valid(id)) return c.Gap("GPU channel error: SYNCPOINTB with syncpoint " + std::to_string(id));
+        if (op == 1) { c.gpu.syncpoints.Increment(id); return Exec::Done; }
+        if (op == 0) return c.gpu.syncpoints.Reached(id, ch.syncpoint_payload) ? Exec::Done : Exec::Blocked;
+        return c.Gap("SYNCPOINTB operation " + std::to_string(op) + " (wait base)");
+    }
+    case 0x078: return Exec::Done; // WFI: execution is in order
+    case 0x080: return Exec::Done; // YIELD
+    default: return c.Gap(std::string("host method ") + MethodNameOf(0xB06F, method) + " (" + Hex(method) + ")");
+    }
+}
+
+// One method write from the pushbuffer.
+Exec Dispatch(u32 subchannel, u32 method, u32 value, Ctx& c) {
+    Channel& ch = c.ch;
+    if (method == 0) { // SET_OBJECT binds a class to the subchannel
+        const u32 cls = value & 0xFFFF, engine = (value >> 16) & 0x1F;
+        if (engine == 0x1F) return c.Gap("SET_OBJECT for the software engine");
+        if (!ch.classes.count(cls)) return c.Gap("GPU channel error: SET_OBJECT of class " + Hex(cls) + ", which the channel did not allocate");
+        auto& e = ch.engines[cls];
+        if (!e) e = MakeEngine(cls);
+        if (!e) return c.Gap("GPU class " + Hex(cls));
+        ch.subchannels[subchannel] = e.get();
+        return Exec::Done;
+    }
+    if (method < kHostMethodsEnd) return HostMethod(method, value, c);
+    Engine* e = ch.subchannels[subchannel];
+    if (!e) return c.Gap("GPU channel error: method " + Hex(method) + " on subchannel " + std::to_string(subchannel) + " with no object bound");
+    return e->Write(method, value, c);
+}
+} // namespace
+
+bool Gpu::Submit(Channel& ch, const std::vector<GpfifoEntry>& entries, bool increment_syncpoint, std::string& gap) {
+    if (!ch.error.empty()) { // a stopped channel runs nothing more (on the console it would be in error)
+        gap = "submission to a GPU channel that stopped earlier: " + ch.error;
+        return false;
+    }
+    for (const GpfifoEntry& e : entries) ch.queue.push_back({e, 0});
+    if (increment_syncpoint) {
+        WorkItem w;
+        w.increment_syncpoint = ch.syncpoint;
+        ch.queue.push_back(w);
+    }
+    return Run(gap);
+}
+
+bool Gpu::Run(std::string& gap) {
+    for (bool progress = true; progress;) {
+        progress = false;
+        for (Channel* ch : channels_) {
+            if (!ch->error.empty()) continue;
+            bool p = false;
+            if (RunChannel(*ch, gap, p) == Exec::Stop) {
+                ch->error = gap;
+                return false;
+            }
+            progress |= p;
+        }
+    }
+    return true;
+}
+
+Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
+    if (!ch.address_space) return Exec::Done;
+    Ctx c{*this, ch, *ch.address_space, {}};
+    auto stop = [&](std::string what) { gap = std::move(what); return Exec::Stop; };
+    for (;;) {
+        Channel::Push& p = ch.push;
+        if (!p.active) {
+            if (ch.queue.empty()) return Exec::Done;
+            WorkItem w = ch.queue.front();
+            if (w.increment_syncpoint) {
+                ch.queue.pop_front();
+                syncpoints.Increment(w.increment_syncpoint);
+                progress = true;
+                continue;
+            }
+            const GpfifoEntry& e = w.entry;
+            if (e.conditional()) return stop("conditional GPFIFO fetch");
+            if (e.words() == 0) {
+                if (e.control_opcode() != 0) return stop("GPFIFO control entry opcode " + std::to_string(e.control_opcode()));
+                ch.queue.pop_front();
+                progress = true;
+                continue;
+            }
+            p = {};
+            p.active = true;
+            p.addr = e.address();
+            p.left = e.words();
+            ch.queue.pop_front();
+            progress = true;
+        }
+        // decode the segment
+        while (p.left) {
+            u32 word = 0;
+            if (!c.as.Read(p.addr, &word, 4)) return stop("GPU channel error: pushbuffer read at unmapped GPU address " + Hex(p.addr));
+            if (p.count) { // a data word for the current header
+                const Exec r = Dispatch(p.subchannel, p.method * 4, word, c);
+                if (r == Exec::Blocked) return Exec::Blocked;
+                if (r == Exec::Stop) return stop(c.stop);
+                ++ch.methods_executed;
+                progress = true;
+                --p.count;
+                if (p.mode == 1) ++p.method;
+                else if (p.mode == 3) { ++p.method; p.mode = 2; }
+                p.addr += 4;
+                --p.left;
+                continue;
+            }
+            const u32 sec = word >> 29, count = (word >> 16) & 0x1FFF, sub = (word >> 13) & 7, method = word & 0xFFF;
+            if (word == 0) { // NOP
+            } else if (sec == 1 || sec == 3 || sec == 5) {
+                p.method = method;
+                p.subchannel = sub;
+                p.count = count;
+                p.mode = sec == 1 ? 1 : sec == 3 ? 2 : 3;
+            } else if (sec == 4) { // immediate data
+                const Exec r = Dispatch(sub, method * 4, count, c);
+                if (r == Exec::Blocked) return Exec::Blocked;
+                if (r == Exec::Stop) return stop(c.stop);
+                ++ch.methods_executed;
+            } else if (sec == 7) { // END_PB_SEGMENT
+                p.left = 1;
+            } else {
+                return stop("pushbuffer word " + Hex(word) + " (SEC_OP " + std::to_string(sec) + ", TERT_OP " + std::to_string((word >> 16) & 3) +
+                            ": subdevice masks or the old method formats)");
+            }
+            p.addr += 4;
+            --p.left;
+            progress = true;
+        }
+        if (p.count) return stop("pushbuffer segment ended in the middle of a method's data (" + std::to_string(p.count) + " words missing)");
+        p.active = false;
+        for (auto& [cls, e] : ch.engines) {
+            const Exec r = e->EndOfSegment(c);
+            if (r == Exec::Stop) return stop(c.stop);
+        }
+    }
+}
+
+} // namespace nexus::gpu

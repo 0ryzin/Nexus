@@ -11,6 +11,10 @@ Nothing here is linked into the NEXUS Engine or runs a game.
 - **NEXUS's engine has started on the GPU.** Games can now open the graphics driver and set it up:
   graphics memory, GPU address spaces, synchronisation and command channels. Drawing is not done
   yet: when a game sends its first drawing commands, the engine stops and says so.
+- **NEXUS's engine now runs GPU command streams.** Work a game submits to the graphics chip is
+  now carried out: memory copies, uploads, synchronisation between the CPU and GPU, and the GPU's
+  own small macro programs. Drawing itself still waits for the shader compiler and renderer; when a
+  game reaches its first draw, the engine stops and says which command it was.
 - **NEXUS's engine now has a display.** Games can open the screen, create their window and hand
   finished frames to it; the screen refreshes 60 times a second and shows each frame in turn.
   Frames drawn by the CPU can already be passed on; frames drawn by the GPU wait for the drawing
