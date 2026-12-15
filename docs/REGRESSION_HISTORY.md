@@ -3,6 +3,17 @@
 Each entry: problem · diagnosis · cause · files · fix · test · how to recognise it again.
 Newest first.
 
+## CI and delivery
+
+- **Creating a branch re-ran the private delivery** (15 Dec 2026). Pushing the new `engine-dev`
+  branch started `nexus-deliver`, because GitHub counts every file as changed when a branch is
+  created, so the `.github/deliver-request.json` path filter matched. The workflow replaced the
+  0.9.13 draft with a new draft made from the same two CI runs (the files passed their SHA-256
+  and commit checks; it stayed a draft, no tag, nothing published). The run was cancelled after
+  the upload had finished.
+  - **Fix:** `nexus-deliver` skips pushes whose `before` commit is all zeros (a new branch).
+  - **Recognise it:** a `nexus-deliver` run on a push that did not change the request file.
+
 ## Stage 2 (engine/nexus, not in any release build)
 
 - **Recompiler: a 32-bit Thumb instruction across a page boundary looped forever** (found

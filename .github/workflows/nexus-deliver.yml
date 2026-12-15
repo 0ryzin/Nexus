@@ -20,6 +20,9 @@ permissions:
 
 jobs:
   deliver:
+    # Not when a branch is created: GitHub then treats every file as changed, which would deliver
+    # the last request again (it happened when engine-dev was created on 15 Dec 2026).
+    if: github.event.before != '0000000000000000000000000000000000000000'
     runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}
