@@ -482,6 +482,23 @@ int main() {
         CHECK(run(2, 0.3f) == int(kW * kH), "alpha 0.25 < 0.3 (D3D numbering): every pixel drawn");
     }
 
+    { // 19: a logic operation (XOR) on an A8B8G8R8 target: the pixel's bits XOR the old bytes
+        Rig r(&renderer);
+        const float red[3][4] = {{1, 0, 0, 0}, {1, 0, 0, 0}, {1, 0, 0, 0}};
+        r.Setup(red, 0.25f);
+        r.Target(0xD5, true, kW * 4);
+        std::vector<u8> px0(kW * kH * 4, 0x0F);
+        r.Put(kTarget, px0.data(), px0.size());
+        r.Inc(0x19C4, {1, 0x1506});                                     // SET_LOGIC_OP: XOR
+        r.Draw();
+        CHECK(r.Submit(gap), "logic operation: %s", gap.c_str());
+        const auto px = read_px(r);
+        int bad = 0;
+        const u8 want[4] = {0xFF ^ 0x0F, 0x00 ^ 0x0F, 0x00 ^ 0x0F, 64 ^ 0x0F};
+        for (u32 i = 0; i < kW * kH; ++i) bad += std::memcmp(&px[i * 4], want, 4) != 0;
+        CHECK(bad == 0, "logic operation XOR: %d pixels differ", bad);
+    }
+
     // ---- textures: the pixel program samples handle 3 at the interpolated (u, v) = attribute 1 ----
     const float uv[3][4] = {{0, 0, 0, 0}, {2, 0, 0, 0}, {0, 2, 0, 0}}; // u = (x + 0.5) / width, v = (y + 0.5) / height
     auto texture_rig = [&](Rig& r, const tic_tsc::Words& tic, const tic_tsc::Words& tsc) {

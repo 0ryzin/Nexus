@@ -180,7 +180,6 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     if (reg(0x19BC) & 1) return "renderer: the depth bounds test is not supported yet";
     if ((reg(0x193C) >> 3) & 3) return "renderer: depth clamping (SET_VIEWPORT_CLIP_CONTROL PIXEL_MIN_Z/MAX_Z) is not supported yet";
     if (reg(0x19C0) & 1) return "renderer: SET_BLEND_FLOAT_OPTION ZERO_TIMES_ANYTHING_IS_ZERO is not supported yet";
-    if (reg(0x19C4) & 1) return "renderer: logic operations are not supported yet (GPU step E4)";
     if (reg(0x1534) & 1) return "renderer: multisampling (SET_ANTI_ALIAS_ENABLE) is not supported yet (GPU step E4)";
     if (reg(0x1918) & 1) return "renderer: face culling is not supported yet (GPU step E4: front-face orientation)";
     if (reg(0x15CC) & 0x1FFFF) return "renderer: layered rendering (SET_RT_LAYER) is not supported yet";
@@ -263,6 +262,20 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         if (k == 0 && (reg(0x12EC) & 1) && surf.colors[k].integer) return "renderer: the alpha test with an integer colour target";
         if (k && std::memcmp(&blend[k], &blend[0], sizeof blend[0]) != 0 && !caps.independent_blend)
             return "renderer: different blend state per target (the Vulkan device has no independent blending)";
+    }
+    // ---- logic operation (SET_LOGIC_OP, SET_LOGIC_OP_FUNC 0x1500..0x150F: the OpenGL order, which is Vulkan's) ----
+    const bool logic = reg(0x19C4) & 1;
+    VkLogicOp logic_op = VK_LOGIC_OP_COPY;
+    if (logic) {
+        const u32 fn = reg(0x19C8);
+        if (fn < 0x1500 || fn > 0x150F) return "renderer: logic operation " + Hex(fn);
+        if (!caps.logic_op) return "renderer: logic operations (the Vulkan device has none)";
+        logic_op = static_cast<VkLogicOp>(fn - 0x1500);
+        for (const ColorSurface& c : surf.colors) // Vulkan applies logic operations to integer and normalised formats only
+            if (!c.integer && (c.format == VK_FORMAT_R32G32B32A32_SFLOAT || c.format == VK_FORMAT_R16G16B16A16_SFLOAT || c.format == VK_FORMAT_R32G32_SFLOAT ||
+                               c.format == VK_FORMAT_R16G16_SFLOAT || c.format == VK_FORMAT_R32_SFLOAT || c.format == VK_FORMAT_R16_SFLOAT ||
+                               c.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || c.format == VK_FORMAT_R8G8B8A8_SRGB || c.format == VK_FORMAT_B8G8R8A8_SRGB))
+                return "renderer: a logic operation on a float or sRGB colour target";
     }
     // ---- depth test ----
     const bool depth_test = surf.has_depth && (reg(0x12CC) & 1);  // without a depth target there is nothing to test against (assumed)
@@ -484,6 +497,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         for (u64 w : b) key.push_back(w);
     }
     key.push_back(surf.has_depth ? surf.depth.format : 0);
+    key.push_back(logic ? 0x100u | static_cast<u32>(logic_op) : 0u);
     key.push_back(u64{depth_test} | u64{depth_write} << 1 | u64{static_cast<u32>(depth_op)} << 2 | u64{stencil_test} << 8);
     if (stencil_test) {
         key.push_back(u64{static_cast<u32>(sop.failOp)} | u64{static_cast<u32>(sop.passOp)} << 8 | u64{static_cast<u32>(sop.depthFailOp)} << 16 |
@@ -556,6 +570,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
         cb.attachmentCount = count;
         cb.pAttachments = blend.data();
+        cb.logicOpEnable = logic;
+        cb.logicOp = logic_op;
         const VkDynamicState dyn[3] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS};
         VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
         ds.dynamicStateCount = 3;
