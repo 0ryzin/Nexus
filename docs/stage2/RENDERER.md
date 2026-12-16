@@ -309,7 +309,6 @@ refused, because Vulkan cannot filter integer formats.
 | Depth or stencil clears without a depth target | (guest error or gap; reported) |
 | `SET_WINDOW_ORIGIN` MODE LOWER_LEFT (no source shows its effect); `SET_FRONT_FACE` values other than CW/CCW when facing is used | E4 |
 | Smooth points and lines; point sprite texture coordinates (`SET_POINT_SPRITE_SELECT` TEXTUREn GENERATE); a separate aliased line width that differs; line loops, quads and polygons with flat pixel inputs, primitive restart, or tessellation/geometry programs; points from tessellation or geometry programs are not given a size by NEXUS | E4 |
-| Line loops, quads, quad strips, polygons | needs conversion |
 | Per-instance vertex streams (`SET_VERTEX_STREAM_INSTANCE`), a base instance, `SET_VERTEX_ID_BASE` | E4 |
 | A base vertex with a non-indexed draw | E4 |
 | Primitive restart with list topologies, with a restart index other than all ones, or with inline indices | E4 |
