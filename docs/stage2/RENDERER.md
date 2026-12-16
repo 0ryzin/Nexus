@@ -125,7 +125,29 @@ registers (`DrawCall::regs`). The renderer then carries out these steps for each
     - **Known limitation:** an access more than 64 MiB past its base pointer reads and writes the
       scratch area, not guest memory. This is bounded and documented, but wrong for such
       accesses.
-15. **Clears (E4).** `CLEAR_SURFACE` clears all four components of one colour target (the
+15. **Compute launches (E5).** `SEND_SIGNALING_PCAS_B` on MAXWELL_COMPUTE_B starts the QMD
+    at `SEND_PCAS_A << 8`. Version 01_07 is supported; field positions are from NVIDIA open-gpu-doc
+    `clb1c0qmd.h` (MIT, vendored unmodified in `gpu/third_party/open-gpu-doc`).
+    - The program is at `SET_PROGRAM_REGION` + `PROGRAM_OFFSET`, with no header.
+    - It is compiled as a GLCompute shader. The workgroup size comes from
+      `CTA_THREAD_DIMENSION*`, local memory from `SHADER_LOCAL_MEMORY_LOW_SIZE`, and shared
+      memory from `SHARED_MEMORY_SIZE` (all part of the cache key; cache format 11).
+    - The QMD's eight constant buffers are bound at bindings 0..7, and global memory goes
+      through the same windows as draws (`gpu/vk/global_memory.cpp`).
+    - The grid (`CTA_RASTER_*`) is one `vkCmdDispatch`. The global windows are then written
+      back, and the QMD's semaphore releases 0 and 1 are written (one word, or four words as
+      for the 3D report semaphore).
+    - Refused:
+      - other QMD versions;
+      - `SHADER_LOCAL_MEMORY_HIGH_SIZE`;
+      - textures in compute programs;
+      - constant buffer slots above 7;
+      - grids above 65535 in one dimension;
+      - releases with reductions;
+      - `SEND_PCAS_B` without signalling.
+    - Not checked against the device yet: the workgroup size (up to 1024) and the shared memory
+      size. Vulkan guarantees only 128 invocations and 16 KiB.
+16. **Clears (E4).** `CLEAR_SURFACE` clears all four components of one colour target (the
     MRT_SELECT position) and/or depth and stencil.
     - The values come from `SET_COLOR_CLEAR_VALUE`, `SET_Z_CLEAR_VALUE` and
       `SET_STENCIL_CLEAR_VALUE`.
@@ -301,7 +323,7 @@ positions and checks texture layouts against examples worked by hand from envyto
 - auto-sizing;
 - the refusals.
 
-`tests/test_vk_renderer.cpp`: 78 checks on lavapipe, locally (`VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json`)
+`tests/test_vk_renderer.cpp`: 81 checks on lavapipe, locally (`VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json`)
 and in CI (`shader-vulkan` job). Draws go through pushbuffers into the 3D engine, are compiled by
 NEXUS's compiler and are drawn by the renderer into guest memory. The test then reads guest
 memory back:
@@ -323,6 +345,14 @@ memory back:
   - A draw at z 0.5 with LESS: every pixel is drawn, depth 0.5 is written to within one 24-bit
     step, and the stencil is kept.
   - A draw at z 0.75 changes no pixel.
+- **Compute:** a QMD launch of 64 threads (pushbuffer on the compute subchannel). Each thread:
+  1. loads `in[i]` through a base pointer in constant buffer 0;
+  2. stores it to shared memory;
+  3. waits at BAR.SYNC;
+  4. writes its neighbour's word to `out[i]`. The last thread reads past the declared 256
+     bytes and writes 0.
+
+  Every output word is checked, and so is the QMD's semaphore release.
 - **Global memory:** a pixel program reads its colour through a base pointer in constant buffer
   3 and adds 1 atomically per pixel at base + 16. Every pixel has the colour, and the count that
   comes back to guest memory is exactly the pixel count (2048). `test_shader_ops` checks the

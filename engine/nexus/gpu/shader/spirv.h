@@ -52,6 +52,10 @@ struct StageInterface {
     // .. 7 always; 7: no test).
     u32 alpha_func = 7;
     float alpha_ref = 0.0f;
+    // Compute: threads per block (CTA_THREAD_DIMENSION0..2), local memory per thread and shared
+    // memory per block (the launch's QMD).
+    u32 compute_block[3] = {1, 1, 1};
+    u32 compute_local_bytes = 0, compute_shared_bytes = 0;
 };
 
 enum class SpirvStage {
@@ -81,6 +85,11 @@ enum class SpirvStage {
     // evaluation domain, spacing, winding and point mode come from the draw state (StageInterface).
     TessControl,
     TessEval,
+    // Compute shader (a MAXWELL_COMPUTE_B launch; a program without a header): the workgroup size
+    // and the local and shared memory sizes come from the launch (StageInterface); registers start
+    // at zero; S2R thread and block ids are LocalInvocationId and WorkgroupId; constant buffers,
+    // textures and the global memory table at the interface's bindings, as for graphics.
+    Compute,
 };
 
 enum class DenormMode {

@@ -301,6 +301,20 @@ public:
     }
 };
 
+// A program's bytes: its header (header_bytes: 80 for graphics, 0 for compute) and the code up to
+// the end of what its control flow reaches.
+bool ReadProgramCode(AddressSpace& as, u64 addr, u32 header_bytes, std::vector<u8>& out, std::string& why) {
+    shader::CodeReader read = [&as, addr, header_bytes](u32 o, u64& w) { return as.Read(addr + header_bytes + o, &w, 8); };
+    const shader::Cfg cfg = shader::BuildCfg(read, 8, 1u << 20);
+    u32 end = 0;
+    for (const shader::Block& b : cfg.blocks) end = std::max(end, b.end);
+    if (!cfg.error.empty()) end = std::max(end, cfg.error_offset + 8); // the compiler reports the error from these bytes
+    end = (end + 31) & ~31u;
+    out.resize(header_bytes + end);
+    if (!as.Read(addr, out.data(), out.size())) { why = "unmapped GPU memory"; return false; }
+    return true;
+}
+
 // ---------------- MAXWELL_B (0xB197) ----------------
 class Maxwell3D final : public Engine {
 public:
@@ -431,15 +445,7 @@ private:
     // The header and the code up to the end of the last instruction the control-flow analysis
     // reaches (rounded up to a whole scheduling group); at most 1 MiB of code.
     static bool ReadProgram(AddressSpace& as, u64 addr, std::vector<u8>& out, std::string& why) {
-        shader::CodeReader read = [&as, addr](u32 o, u64& w) { return as.Read(addr + shader::ShaderHeader::kSize + o, &w, 8); };
-        const shader::Cfg cfg = shader::BuildCfg(read, 8, 1u << 20);
-        u32 end = 0;
-        for (const shader::Block& b : cfg.blocks) end = std::max(end, b.end);
-        if (!cfg.error.empty()) end = std::max(end, cfg.error_offset + 8); // the compiler reports the error from these bytes
-        end = (end + 31) & ~31u;
-        out.resize(shader::ShaderHeader::kSize + end);
-        if (!as.Read(addr, out.data(), out.size())) { why = "unmapped GPU memory"; return false; }
-        return true;
+        return ReadProgramCode(as, addr, shader::ShaderHeader::kSize, out, why);
     }
 
     bool in_draw_ = false;
@@ -617,12 +623,69 @@ public:
         if (m / 4 >= regs_.size()) return c.Gap("GPU channel error: compute method " + Hex(m));
         regs_[m / 4] = v;
         if (i2m_.Handles(m)) return i2m_.Write(m, v, regs_, c);
+        if (m == 0x02B4) return Exec::Done;  // SEND_PCAS_A: the QMD address, used by the launch
+        if (m == 0x02BC) return Launch(c); // SEND_SIGNALING_PCAS_B
         const char* name = MethodNameOf(0xB1C0, m);
         if (IsState(name) || NoEffect(name) || !std::strcmp(name, "?")) return Exec::Done;
-        return c.Gap(std::string("compute method ") + name + " (" + Hex(m) + "): compute launches need the shader compiler and renderer");
+        return c.Gap(std::string("compute method ") + name + " (" + Hex(m) + ")");
     }
 
 private:
+    // The launch's QMD (queue meta data), version 01_07, at SEND_PCAS_A << 8 (fields: NVIDIA
+    // open-gpu-doc clb1c0qmd.h, MIT). The program is at SET_PROGRAM_REGION + PROGRAM_OFFSET, with
+    // no header. After the launch, the QMD's semaphore releases (without reductions) are written.
+    Exec Launch(Ctx& c) {
+        if (!c.gpu.renderer) return c.Gap("compute launch: no renderer is attached yet (GPU step E)");
+        if (!c.gpu.shader_cache) c.gpu.shader_cache = std::make_shared<shader::ShaderCache>();
+        const u64 qmd_addr = u64{regs_[0x02B4 / 4]} << 8;
+        u32 q[64];
+        if (!c.as.Read(qmd_addr, q, sizeof q)) return c.Gap("GPU channel error: QMD at unmapped GPU address " + Hex(qmd_addr));
+        auto F = [&q](u32 hi, u32 lo) { return DescriptorBits(q, hi, lo); };
+        const u32 major = F(583, 580), minor = F(579, 576);
+        if (major != 1 || minor != 7) return c.Gap("compute launch: QMD version " + std::to_string(major) + "." + std::to_string(minor) + " (01_07 is supported)");
+        if (F(1495, 1472)) return c.Gap("compute launch: SHADER_LOCAL_MEMORY_HIGH_SIZE (call-return stack memory)");
+        const u64 region = (u64{regs_[0x1608 / 4] & 0xFF} << 32) | regs_[0x160C / 4];
+        const u64 program = region + F(287, 256);
+        std::vector<u8> guest;
+        std::string why;
+        if (!ReadProgramCode(c.as, program, 0, guest, why)) return c.Gap("compute launch: program at " + Hex(program) + ": " + why);
+        shader::StageInterface iface;
+        iface.cbuf_binding_base = 0;
+        iface.texture_binding_base = 18;
+        iface.global_table_binding = 18 + 32;
+        iface.compute_block[0] = F(607, 592);
+        iface.compute_block[1] = F(623, 608);
+        iface.compute_block[2] = F(639, 624);
+        iface.compute_local_bytes = F(1463, 1440);
+        iface.compute_shared_bytes = F(561, 544);
+        ComputeCall call;
+        call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, guest, iface);
+        if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
+        call.grid[0] = F(415, 384);
+        call.grid[1] = F(431, 416);
+        call.grid[2] = F(447, 432);
+        for (u32 i = 0; i < 8; ++i) {
+            ConstantBufferBinding& b = call.cbufs[i];
+            b.valid = F(640 + i, 640 + i);
+            b.address = (u64{F(967 + i * 64, 960 + i * 64)} << 32) | F(959 + i * 64, 928 + i * 64);
+            b.size = F(991 + i * 64, 975 + i * 64);
+        }
+        call.regs = regs_.data();
+        call.sampler_via_header = F(382, 382);
+        if (std::string e = c.gpu.renderer->Dispatch(call, c.as); !e.empty()) return c.Gap("compute launch: " + e);
+        // semaphore releases 0 and 1 (SEMAPHORE_RELEASE_ENABLE0/1)
+        const struct { u32 enable, lo_hi, lo_lo, up_hi, up_lo, pay_hi, pay_lo, red, size; } rel[2] = {
+            {202, 767, 736, 775, 768, 831, 800, 794, 799}, {203, 863, 832, 871, 864, 927, 896, 890, 895}};
+        for (const auto& r : rel) {
+            if (!F(r.enable, r.enable)) continue;
+            if (F(r.red, r.red)) return c.Gap("compute launch: a semaphore release with a reduction");
+            const u64 addr = (u64{F(r.up_hi, r.up_lo)} << 32) | F(r.lo_hi, r.lo_lo);
+            if (!semaphore::Release(c.gpu, c.as, addr, F(r.pay_hi, r.pay_lo), F(r.size, r.size) == 0))
+                return c.Gap("GPU channel error: compute semaphore release at unmapped GPU address " + Hex(addr));
+        }
+        return Exec::Done;
+    }
+
     InlineToMemory i2m_;
 };
 

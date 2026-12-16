@@ -313,7 +313,10 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
     Checked on lavapipe (`test_vk_renderer`, `test_texture`). Done since: cube maps,
     integer textures, global memory (base pointers traced to constant buffers at compile time,
     guest windows mapped through the translation table, written back after stores). Still to
-    do: depth textures and shadow sampling, a texture and surface cache across draws, compute.
+    do: depth textures and shadow sampling, a texture and surface cache across draws.
+  - [ ] E5 compute (in progress): QMD 01_07 launches with constant buffers, global memory,
+    shared memory and barriers, semaphore releases (lavapipe). Still to do: textures in compute,
+    device limits.
   - [ ] E4 (in progress): CLEAR_SURFACE (colour, depth, stencil; clear rectangle, scissor,
     viewport clip), depth targets (Z16, ZF32, S8Z24, Z24S8, X8Z24) with depth test/write/func,
     blending (common and per-target state, separate alpha, constants), one-sided stencil. Still

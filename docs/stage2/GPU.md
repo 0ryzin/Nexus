@@ -109,7 +109,9 @@ names into `gpu/method_tables.inc`.
   - Scaled, filtered and format-converting copies are gaps, and so are ROP/blend operations and
     colour keys.
   - Checked by `test_gpu_cp`: a block-linear source copied to a clipped pitch destination.
-- **Compute.** State is recorded; launches are gaps.
+- **Compute.** Launches (`SEND_SIGNALING_PCAS_B` with a 01_07 QMD) are compiled and run by the
+  renderer, with constant buffers, global and shared memory; textures in compute programs are
+  still a gap. See `RENDERER.md`.
 - **Errors.** A GPU address that is not mapped, a method on an unbound subchannel, SET_OBJECT of a
   class the channel did not allocate, a macro with unused parameters: the channel stops with a
   "GPU channel error" report, and later submissions to it are refused with that reason.

@@ -52,9 +52,22 @@ struct ClearCall {
     const u32* regs = nullptr;
 };
 
+// A MAXWELL_COMPUTE_B launch (SEND_SIGNALING_PCAS_B of a QMD): the compiled program, the grid in
+// thread blocks (CTA_RASTER_*), the QMD's eight constant buffers, and the compute engine's
+// registers (texture pools, bindless texture slot).
+struct ComputeCall {
+    std::shared_ptr<const shader::CompiledShader> shader;
+    u32 grid[3] = {1, 1, 1};
+    std::array<ConstantBufferBinding, 18> cbufs{}; // slots 0..7 from the QMD; the rest not bound
+    const u32* regs = nullptr;
+    bool sampler_via_header = false;               // QMD SAMPLER_INDEX: VIA_HEADER_INDEX
+};
+
 class Renderer {
 public:
     virtual ~Renderer() = default;
+    // Runs a compute launch. Returns an empty string, or what NEXUS cannot do yet.
+    virtual std::string Dispatch(const ComputeCall&, AddressSpace&) { return "this renderer does not run compute launches"; }
     // Clears targets as CLEAR_SURFACE asks. Returns an empty string, or what NEXUS cannot do yet.
     virtual std::string Clear(const ClearCall&, AddressSpace&) { return "this renderer does not clear surfaces"; }
     // Carries out the draw. Returns an empty string, or what NEXUS cannot do yet (the channel then

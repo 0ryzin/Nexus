@@ -17,6 +17,7 @@
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
 #include "gpu/vk/formats.h"
+#include "gpu/vk/global_memory.h"
 #include "gpu/vk/surfaces.h"
 #include "gpu/vk/texture_plan.h"
 
@@ -152,6 +153,7 @@ VkRenderPass VulkanRenderer::RenderPass(const SurfaceSet& s, std::string& why) {
 
 VulkanRenderer::~VulkanRenderer() {
     for (auto& [key, p] : pipelines_) Destroy(p);
+    for (auto& [key, p] : compute_pipelines_) Destroy(p);
     for (auto& [key, smp] : samplers_) dev_.fn().vkDestroySampler(dev_.device(), smp, nullptr);
     for (auto& [key, rp] : render_passes_) dev_.fn().vkDestroyRenderPass(dev_.device(), rp, nullptr);
 }
@@ -492,38 +494,15 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // Each base pointer (a 64-bit word in a constant buffer) names a guest buffer; it is made
     // available from the pointer to the end of its GPU mapping, at most 64 MiB (accesses past that
     // read and write the scratch area: see RENDERER.md). Overlapping windows are merged.
-    struct GlobalRange { u64 base = 0, size = 0; Device::Buffer buf; };
-    std::vector<GlobalRange> granges;
-    bool global_writes = false;
+    GlobalWindows gw(dev_);
     std::vector<std::pair<u32, VkShaderStageFlagBits>> gbindings; // table binding, stage
     for (u32 j : slots) {
         const shader::CompiledShader& sh = *d.stages[j].shader;
         if (!sh.uses_global) continue;
-        global_writes |= sh.global_writes;
         gbindings.push_back({sh.iface.global_table_binding, VkStage(d.stages[j].stage)});
-        for (auto [slot, off] : sh.global_bases) {
-            const ConstantBufferBinding& cb = d.stages[j].cbufs[slot];
-            if (!cb.valid || u64{off} + 8 > cb.size) return "renderer: a global memory base pointer outside its constant buffer (c[" + std::to_string(slot) + "][" + Hex(off) + "])";
-            u64 addr = 0;
-            if (!as.Read(cb.address + off, &addr, 8)) return "renderer: the constant buffer holding a global memory base pointer is in unmapped GPU memory";
-            u64 mbase = 0;
-            const AddressSpace::Mapping* m = as.Find(addr, &mbase);
-            if (!m) return "renderer: a global memory base pointer (" + Hex(static_cast<u32>(addr >> 32)) + ":" + Hex(static_cast<u32>(addr)) + ") into unmapped GPU memory";
-            const u64 size = std::min<u64>(mbase + m->size - addr, 64ull << 20);
-            granges.push_back({addr, size, {}});
-        }
+        if (std::string e = gw.Add(sh, d.stages[j].cbufs.data(), as); !e.empty()) return "renderer: " + e;
     }
-    if (!granges.empty()) { // merge overlapping windows
-        std::sort(granges.begin(), granges.end(), [](const GlobalRange& a, const GlobalRange& b) { return a.base < b.base; });
-        std::vector<GlobalRange> merged;
-        for (const GlobalRange& r : granges) {
-            if (!merged.empty() && r.base < merged.back().base + merged.back().size)
-                merged.back().size = std::max(merged.back().size, r.base + r.size - merged.back().base);
-            else merged.push_back(r);
-        }
-        granges.swap(merged);
-        if (granges.size() > 64) return "renderer: more than 64 global memory buffers in one draw";
-    }
+    const bool global_writes = gw.writes();
 
     // ---- pipeline (cached by everything it is built from) ----
     std::vector<u64> key;
@@ -641,7 +620,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
 
     // ---- per-draw resources ----
     std::string why;
-    Device::Buffer vertices, uniforms, index_buffer, tex_staging, gtable, gscratch;
+    Device::Buffer vertices, uniforms, index_buffer, tex_staging;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     auto cleanup = [&]() {
         if (pool) f.vkDestroyDescriptorPool(device, pool, nullptr);
@@ -650,9 +629,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         dev_.DestroyBuffer(uniforms);
         dev_.DestroyBuffer(index_buffer);
         dev_.DestroyBuffer(tex_staging);
-        dev_.DestroyBuffer(gtable);
-        dev_.DestroyBuffer(gscratch);
-        for (GlobalRange& r : granges) dev_.DestroyBuffer(r.buf);
+        gw.Destroy();
         for (Tex& t : texs) {
             if (t.view) f.vkDestroyImageView(device, t.view, nullptr);
             if (t.image) f.vkDestroyImage(device, t.image, nullptr);
@@ -796,24 +773,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // (guest base, size, host device address), e[192] the scratch area's address
     VkDescriptorBufferInfo table_info{};
     if (!gbindings.empty()) {
-        constexpr VkDeviceSize kTableBytes = 16 + 193 * 8;
-        if (!dev_.CreateBuffer(kTableBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, gtable, why)) return fail(why);
-        if (!dev_.CreateBuffer(64 * 1024, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true, gscratch, why)) return fail(why);
-        std::memset(gtable.map, 0, kTableBytes);
-        std::memset(gscratch.map, 0, gscratch.size);
-        u32 header[4] = {static_cast<u32>(granges.size()), 0, 0, 0};
-        std::memcpy(gtable.map, header, 16);
-        u64* e = reinterpret_cast<u64*>(static_cast<u8*>(gtable.map) + 16);
-        for (size_t k = 0; k < granges.size(); ++k) {
-            GlobalRange& r = granges[k];
-            if (!dev_.CreateBuffer(r.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true, r.buf, why)) return fail(why);
-            if (!as.Read(r.base, r.buf.map, r.size)) return fail("a global memory buffer is in unmapped GPU memory");
-            e[3 * k] = r.base;
-            e[3 * k + 1] = r.size;
-            e[3 * k + 2] = r.buf.address;
-        }
-        e[192] = gscratch.address;
-        table_info = {gtable.buffer, 0, kTableBytes};
+        if (std::string e = gw.Create(as); !e.empty()) return fail(e);
+        table_info = gw.table();
         for (auto [binding, stage] : gbindings) {
             (void)stage;
             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -894,9 +855,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
 
     // ---- tightly packed rows -> guest layout, written back ----
     if (std::string e = surf.WriteBack(as); !e.empty()) return fail(e);
-    if (global_writes) // the programs' stores and atomics, back into guest memory
-        for (const GlobalRange& r : granges)
-            if (!as.Write(r.base, r.buf.map, r.size)) return fail("a global memory buffer could not be written back");
+    if (std::string e = gw.WriteBack(as); !e.empty()) return fail(e); // the programs' stores and atomics
     cleanup();
     ++draws_;
     return {};
@@ -980,6 +939,135 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
     if (!ok) return "renderer: " + why;
     if (std::string e = surf.WriteBack(as); !e.empty()) return "renderer: " + e;
     ++clears_;
+    return {};
+}
+
+// A compute launch: the program's constant buffers (the QMD's eight), its global memory and shared
+// memory (in the program), one vkCmdDispatch of the grid, then the global memory written back.
+std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
+    const Functions& f = dev_.fn();
+    const VkDevice device = dev_.device();
+    const Capabilities& caps = dev_.caps();
+    if (!c.shader || !c.shader->Ok()) return "renderer: a compute launch without a compiled program";
+    const shader::CompiledShader& sh = *c.shader;
+    if (!sh.textures.empty()) return "renderer: textures in compute programs are not supported yet";
+    if (sh.cbufs_used >> 8) return "renderer: a compute program reads a constant buffer slot above 7 (the QMD binds 0..7)";
+    if (sh.uses_global) {
+        if (!sh.global_unresolved.empty()) return "renderer: global memory: " + sh.global_unresolved;
+        if (!caps.buffer_device_address || !caps.int64) return "renderer: global memory needs buffer device addresses and 64-bit integers on the Vulkan device";
+    }
+    for (u32 k = 0; k < 3; ++k)
+        if (c.grid[k] > 65535) return "renderer: a compute grid of more than 65535 blocks in one dimension (Vulkan's guaranteed limit)";
+    if (!c.grid[0] || !c.grid[1] || !c.grid[2]) { ++dispatches_; return {}; } // an empty grid: nothing runs
+
+    // pipeline, cached by program
+    auto it = compute_pipelines_.find(&sh);
+    if (it == compute_pipelines_.end()) {
+        Pipeline p;
+        auto failp = [&](const char* what, VkResult r) { Destroy(p); return std::string("renderer: ") + what + " failed: " + ResultName(r); };
+        std::vector<VkDescriptorSetLayoutBinding> lb;
+        for (u32 i = 0; i < 8; ++i)
+            if (sh.cbufs_used >> i & 1) lb.push_back({sh.iface.cbuf_binding_base + i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        if (sh.uses_global) lb.push_back({sh.iface.global_table_binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        sl.bindingCount = static_cast<u32>(lb.size());
+        sl.pBindings = lb.data();
+        if (VkResult r = f.vkCreateDescriptorSetLayout(device, &sl, nullptr, &p.set_layout); r) return failp("vkCreateDescriptorSetLayout", r);
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pl.setLayoutCount = 1;
+        pl.pSetLayouts = &p.set_layout;
+        if (VkResult r = f.vkCreatePipelineLayout(device, &pl, nullptr, &p.layout); r) return failp("vkCreatePipelineLayout", r);
+        VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        mi.codeSize = sh.spirv.size() * 4;
+        mi.pCode = sh.spirv.data();
+        VkShaderModule m;
+        if (VkResult r = f.vkCreateShaderModule(device, &mi, nullptr, &m); r) return failp("vkCreateShaderModule", r);
+        p.modules.push_back(m);
+        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        ci.stage.module = m;
+        ci.stage.pName = "main";
+        ci.layout = p.layout;
+        if (VkResult r = f.vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &p.pipeline); r) return failp("vkCreateComputePipelines", r);
+        keep_.push_back(c.shader);
+        it = compute_pipelines_.emplace(&sh, p).first;
+    }
+    const Pipeline& pipe = it->second;
+
+    // resources
+    std::string why;
+    GlobalWindows gw(dev_);
+    if (std::string e = gw.Add(sh, c.cbufs.data(), as); !e.empty()) return "renderer: " + e;
+    Device::Buffer uniforms;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    auto cleanup = [&] {
+        if (pool) f.vkDestroyDescriptorPool(device, pool, nullptr);
+        dev_.DestroyBuffer(uniforms);
+        gw.Destroy();
+    };
+    auto fail = [&](const std::string& e) { cleanup(); return "renderer: " + e; };
+    std::vector<u32> slots;
+    for (u32 i = 0; i < 8; ++i) if (sh.cbufs_used >> i & 1) slots.push_back(i);
+    if (!slots.empty()) {
+        if (!dev_.CreateBuffer(VkDeviceSize{kCbufBytes} * slots.size(), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true, uniforms, why)) return fail(why);
+        std::memset(uniforms.map, 0, uniforms.size);
+        for (size_t k = 0; k < slots.size(); ++k) {
+            const ConstantBufferBinding& b = c.cbufs[slots[k]];
+            if (!b.valid) continue; // not bound: reads as zero here
+            const u32 n = std::min(b.size, kCbufBytes);
+            if (n && !as.Read(b.address, static_cast<u8*>(uniforms.map) + k * kCbufBytes, n)) return fail("a compute constant buffer is in unmapped GPU memory");
+        }
+    }
+    if (std::string e = gw.Create(as); !e.empty()) return fail(e);
+    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, std::max<u32>(1, static_cast<u32>(slots.size()))}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pi.maxSets = 1;
+    pi.poolSizeCount = 2;
+    pi.pPoolSizes = ps;
+    if (VkResult r = f.vkCreateDescriptorPool(device, &pi, nullptr, &pool); r) return fail(std::string("vkCreateDescriptorPool failed: ") + ResultName(r));
+    VkDescriptorSet set;
+    VkDescriptorSetAllocateInfo sa{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    sa.descriptorPool = pool;
+    sa.descriptorSetCount = 1;
+    sa.pSetLayouts = &pipe.set_layout;
+    if (VkResult r = f.vkAllocateDescriptorSets(device, &sa, &set); r) return fail(std::string("vkAllocateDescriptorSets failed: ") + ResultName(r));
+    std::vector<VkDescriptorBufferInfo> infos(slots.size() + 1);
+    std::vector<VkWriteDescriptorSet> writes;
+    for (size_t k = 0; k < slots.size(); ++k) {
+        infos[k] = {uniforms.buffer, k * kCbufBytes, kCbufBytes};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = set;
+        w.dstBinding = sh.iface.cbuf_binding_base + slots[k];
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        w.pBufferInfo = &infos[k];
+        writes.push_back(w);
+    }
+    if (sh.uses_global) {
+        infos.back() = gw.table();
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = set;
+        w.dstBinding = sh.iface.global_table_binding;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w.pBufferInfo = &infos.back();
+        writes.push_back(w);
+    }
+    if (!writes.empty()) f.vkUpdateDescriptorSets(device, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
+    const bool ok = dev_.Submit([&](VkCommandBuffer cmd) {
+        f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+        f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &set, 0, nullptr);
+        f.vkCmdDispatch(cmd, c.grid[0], c.grid[1], c.grid[2]);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    }, why);
+    if (!ok) return fail(why);
+    if (std::string e = gw.WriteBack(as); !e.empty()) return fail(e);
+    cleanup();
+    ++dispatches_;
     return {};
 }
 

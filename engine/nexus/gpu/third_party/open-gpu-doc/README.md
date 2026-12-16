@@ -12,6 +12,7 @@ Unmodified copies from NVIDIA's open-gpu-doc (https://github.com/NVIDIA/open-gpu
 | `cla140.h` | KEPLER_INLINE_TO_MEMORY_B (0xA140) | inline-to-memory |
 | `cl902d.h` | FERMI_TWOD_A (0x902D) | the 2D engine |
 | `clb1c0.h` | MAXWELL_COMPUTE_B (0xB1C0) | the compute engine |
+| `clb1c0qmd.h` | MAXWELL_COMPUTE_B queue meta data (QMD) | compute launches (`gpu/engines.cpp`) |
 | `clb197tex.h` | MAXWELL_B texture header (TIC) and sampler (TSC) state | texture and sampler descriptors (`gpu/texture.h`) |
 
 These are the classes the Switch's GPU reports (nvhost-ctrl-gpu GET_CHARACTERISTICS). NEXUS's GPU

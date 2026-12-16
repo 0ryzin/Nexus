@@ -52,7 +52,7 @@ struct Rig {
         as->Reserve(kSize, 0x20000, 0, true, kGpu);
         as->Map(mem, kCpu, kSize, 0x20000, 0, true, kGpu);
         ch.address_space = as;
-        ch.classes = {0xB197};
+        ch.classes = {0xB197, 0xB1C0};
         gpu.AddChannel(&ch);
         gpu.clock_ns = [] { return u64{1}; };
         gpu.renderer = r;
@@ -60,6 +60,7 @@ struct Rig {
     }
     void W(u32 w) { mem->Write(kCpu + (pb - kGpu), &w, 4); pb += 4; }
     void Inc(u32 method, std::initializer_list<u32> d) { W((1u << 29) | (u32(d.size()) << 16) | (method / 4)); for (u32 v : d) W(v); }
+    void IncSub(u32 sub, u32 method, std::initializer_list<u32> d) { W((1u << 29) | (u32(d.size()) << 16) | (sub << 13) | (method / 4)); for (u32 v : d) W(v); }
     void NonInc(u32 method, std::initializer_list<u32> d) { W((3u << 29) | (u32(d.size()) << 16) | (method / 4)); for (u32 v : d) W(v); }
     bool Submit(std::string& gap) {
         const u32 n = static_cast<u32>((pb - pb_start) / 4);
@@ -536,6 +537,63 @@ int main() {
         r.Get(kGlobal + 16, &count, 4);
         CHECK(bad == 0, "colour read through the base pointer: %d components differ", bad);
         CHECK(count == kW * kH, "atomic add per pixel written back: %u of %u", count, kW * kH);
+    }
+
+    { // 21: a compute launch (MAXWELL_COMPUTE_B, QMD 01_07): 64 threads load in[i] through a base pointer in
+      // constant buffer 0, store it to shared memory, wait at BAR.SYNC, and write their neighbour's word
+      // (shared[i + 1]; the last thread reads past the 256 declared bytes: 0) to out[i] = base + 256 + 4i
+        using shader_programs::Top;
+        auto R = [](u32 top, u32 rd, u32 ra, u32 rb) { return Top(top) | rd | (u64{ra} << 8) | (u64{rb} << 20) | (u64{7} << 16); };
+        auto i32 = [](u32 rd, u32 ra, u32 imm) { return Top(0x1c00) | rd | (u64{ra} << 8) | (u64{imm} << 20) | (u64{7} << 16); };
+        auto mem = [](u32 top, u32 r, u32 ra) { return Top(top) | r | (u64{ra} << 8) | (u64{7} << 16); };
+        shader_asm::Asm a;
+        a.Emit(Top(0xf0c8) | 0 | (u64{0x21} << 20) | (u64{7} << 16));         // S2R r0 = tid.x
+        a.Emit(R(0x5c18, 2, 0, 0xFF) | (u64{2} << 39));                       // ISCADD r2 = (r0 << 2) + RZ
+        a.Emit(shader_programs::Ldc(6, 0, 0));
+        a.Emit(shader_programs::Ldc(7, 0, 4));
+        a.Emit(R(0x5c10, 6, 6, 2));                                             // IADD r6 = r6 + r2
+        a.Emit(mem(0xeed4, 3, 6) | (u64{1} << 45));                            // LDG.E.32 r3 = [r6]
+        a.Emit(mem(0xef5c, 3, 2));                                              // STS.32 [r2] = r3
+        a.Emit(0xf0a81b8000070000ull);                                          // BAR.SYNC 0
+        a.Emit(i32(8, 2, 4));                                                   // IADD32I r8 = r2 + 4
+        a.Emit(mem(0xef4c, 9, 8));                                              // LDS.32 r9 = [r8]
+        a.Emit(i32(6, 6, 256));                                                 // IADD32I r6 = r6 + 256
+        a.Emit(mem(0xeedc, 9, 6) | (u64{1} << 45));                            // STG.E.32 [r6] = r9
+        a.Exit();
+        const auto words = a.Finish();
+        constexpr u64 kQmd = kGpu + 0xF9000, kBuf = kGpu + 0xFA000, kSem = kGpu + 0xFB000;
+        Rig r(&renderer);
+        r.Put(kRegion + 0x800, words.data(), words.size() * 8);
+        std::vector<u32> in(64), out(64, 0xDEADBEEF);
+        for (u32 i = 0; i < 64; ++i) in[i] = 0x1000 + i * 7;
+        r.Put(kBuf, in.data(), 256);
+        r.Put(kBuf + 256, out.data(), 256);
+        const u64 ptr = kBuf;
+        r.Put(kCbuf + 0x300, &ptr, 8);
+        u32 qmd[64] = {};
+        auto set = [&qmd](u32 hi, u32 lo, u32 v) { for (u32 b = lo; b <= hi; ++b) { const u32 bit = (v >> (b - lo)) & 1u; qmd[b / 32] = (qmd[b / 32] & ~(1u << (b % 32))) | (bit << (b % 32)); } };
+        set(583, 580, 1); set(579, 576, 7);                                    // QMD 01_07
+        set(287, 256, 0x800);                                                   // PROGRAM_OFFSET
+        set(415, 384, 1); set(431, 416, 1); set(447, 432, 1);                  // grid 1 x 1 x 1
+        set(607, 592, 64); set(623, 608, 1); set(639, 624, 1);                 // 64 x 1 x 1 threads
+        set(561, 544, 256);                                                     // SHARED_MEMORY_SIZE
+        set(640, 640, 1); set(959, 928, u32(kCbuf + 0x300)); set(967, 960, u32((kCbuf + 0x300) >> 32)); set(991, 975, 0x100); // constant buffer 0
+        set(202, 202, 1); set(767, 736, u32(kSem)); set(775, 768, u32(kSem >> 32)); set(831, 800, 0xC0FFEE); set(799, 799, 1); // release 0: one word
+        r.Put(kQmd, qmd, sizeof qmd);
+        const u32 zero = 0;
+        r.Put(kSem, &zero, 4);
+        r.IncSub(1, 0x000, {0xB1C0});
+        r.IncSub(1, 0x1608, {u32(kRegion >> 32), u32(kRegion)});
+        r.IncSub(1, 0x02B4, {u32(kQmd >> 8)});
+        r.IncSub(1, 0x02BC, {3});                                               // SEND_SIGNALING_PCAS_B: launch
+        CHECK(r.Submit(gap), "compute launch: %s", gap.c_str());
+        r.Get(kBuf + 256, out.data(), 256);
+        int bad = 0;
+        for (u32 i = 0; i < 64; ++i) bad += out[i] != (i < 63 ? in[i + 1] : 0u);
+        u32 sem = 0;
+        r.Get(kSem, &sem, 4);
+        CHECK(bad == 0, "compute: neighbour words through shared memory and a barrier (%d differ; out[0] %x)", bad, out[0]);
+        CHECK(sem == 0xC0FFEE && renderer.dispatches() == 1, "compute: QMD semaphore release (%x)", sem);
     }
 
     // ---- textures: the pixel program samples handle 3 at the interpolated (u, v) = attribute 1 ----

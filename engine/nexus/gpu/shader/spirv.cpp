@@ -254,6 +254,8 @@ public:
         m.PutString(h, OpEntryPoint, {model, main_}, "main", {});
         AppendInterface(h); // SPIR-V 1.3: the entry point lists its Input and Output variables
         if (stage_ == SpirvStage::TestCompute) m.Put(h, OpExecutionMode, {main_, ModeLocalSize, 1, 1, 1});
+        if (stage_ == SpirvStage::Compute)
+            m.Put(h, OpExecutionMode, {main_, ModeLocalSize, iface_.compute_block[0], iface_.compute_block[1], iface_.compute_block[2]});
         if (stage_ == SpirvStage::Fragment) m.Put(h, OpExecutionMode, {main_, ModeOriginUpperLeft});
         if (frag_depth_) m.Put(h, OpExecutionMode, {main_, ModeDepthReplacing});
         if (stage_ == SpirvStage::TessControl) m.Put(h, OpExecutionMode, {main_, ModeOutputVertices, p_.header.threads_per_input_primitive});
@@ -1173,8 +1175,12 @@ private:
 SpirvResult EmitSpirv(const ir::Program& p, SpirvStage stage, DenormMode denorm, const StageInterface* iface) {
     if (!p.Translated()) return {{}, "the program was not translated: " + p.unsupported[0].what};
     if (p.blocks.empty()) return {{}, "empty program"};
-    const bool graphics = stage != SpirvStage::TestCompute;
+    const bool graphics = stage != SpirvStage::TestCompute && stage != SpirvStage::Compute;
     if (graphics != p.has_header) return {{}, "stage does not match the program (graphics programs need a shader header)"};
+    if (stage == SpirvStage::Compute && iface) {
+        const u32* b = iface->compute_block;
+        if (!b[0] || !b[1] || !b[2] || u64{b[0]} * b[1] * b[2] > 1024) return {{}, "compute block size"};
+    }
     if (stage == SpirvStage::Vertex && p.header.shader_type != ShaderType::Vertex) return {{}, "not a vertex program"};
     if (stage == SpirvStage::Fragment && p.header.shader_type != ShaderType::Pixel) return {{}, "not a pixel program"};
     if (stage == SpirvStage::Geometry && p.header.shader_type != ShaderType::Geometry) return {{}, "not a geometry program"};

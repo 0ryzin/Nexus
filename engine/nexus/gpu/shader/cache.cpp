@@ -39,18 +39,23 @@ void HashIface(Hash& h, const StageInterface& i) {
     for (auto [handle, kind] : i.texture_kind) { h.U32(handle); h.U32(static_cast<u32>(kind)); }
     h.U32(i.alpha_func);
     h.U32(std::bit_cast<u32>(i.alpha_ref));
+    for (u32 k = 0; k < 3; ++k) h.U32(i.compute_block[k]);
+    h.U32(i.compute_local_bytes);
+    h.U32(i.compute_shared_bytes);
 }
 bool SameIface(const StageInterface& a, const StageInterface& b) {
     return a.vertex_input == b.vertex_input && a.color_output == b.color_output && a.cbuf_binding_base == b.cbuf_binding_base &&
            a.texture_binding_base == b.texture_binding_base && a.y_negate == b.y_negate && a.geometry_input_vertices == b.geometry_input_vertices &&
            a.tess_domain == b.tess_domain && a.tess_spacing == b.tess_spacing && a.tess_cw == b.tess_cw && a.tess_points == b.tess_points &&
            a.global_table_binding == b.global_table_binding && a.texture_kind == b.texture_kind &&
-           a.alpha_func == b.alpha_func && std::bit_cast<u32>(a.alpha_ref) == std::bit_cast<u32>(b.alpha_ref);
+           a.alpha_func == b.alpha_func && std::bit_cast<u32>(a.alpha_ref) == std::bit_cast<u32>(b.alpha_ref) &&
+           std::equal(a.compute_block, a.compute_block + 3, b.compute_block) && a.compute_local_bytes == b.compute_local_bytes &&
+           a.compute_shared_bytes == b.compute_shared_bytes;
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 10; // 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
-                            // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input; 8: integer texture handles; 9: alpha test; 10: global memory base pointers
+constexpr u32 kFormat = 11; // 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
+                            // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input; 8: integer texture handles; 9: alpha test; 10: global memory base pointers; 11: compute
 
 struct Writer {
     std::vector<u8> d;
@@ -89,19 +94,23 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
     out.stage = stage;
     out.iface = iface;
     out.guest = guest;
-    if (guest.size() < ShaderHeader::kSize + 8) { out.error = "program shorter than its header"; return out; }
-    u32 words[20];
-    std::memcpy(words, guest.data(), ShaderHeader::kSize);
+    const bool compute = stage == SpirvStage::Compute; // compute programs have no header
+    if (guest.size() < (compute ? 0u : ShaderHeader::kSize) + 8) { out.error = "program shorter than its header"; return out; }
     ShaderHeader header;
-    if (std::string e = ParseShaderHeader(words, header); !e.empty()) { out.error = "shader header: " + e; return out; }
-    const u8* code = guest.data() + ShaderHeader::kSize;
-    const u32 code_size = static_cast<u32>(guest.size() - ShaderHeader::kSize);
+    if (!compute) {
+        u32 words[20];
+        std::memcpy(words, guest.data(), ShaderHeader::kSize);
+        if (std::string e = ParseShaderHeader(words, header); !e.empty()) { out.error = "shader header: " + e; return out; }
+    }
+    const u8* code = guest.data() + (compute ? 0 : ShaderHeader::kSize);
+    const u32 code_size = static_cast<u32>(guest.size() - (compute ? 0 : ShaderHeader::kSize));
     CodeReader read = [code, code_size](u32 o, u64& w) {
         if (o + 8 > code_size) return false;
         std::memcpy(&w, code + o, 8);
         return true;
     };
-    ir::Program p = Translate(BuildCfg(read, 8, code_size), read, header);
+    ir::Program p = compute ? Translate(BuildCfg(read, 8, code_size), read, iface.compute_local_bytes, iface.compute_shared_bytes)
+                            : Translate(BuildCfg(read, 8, code_size), read, header);
     if (!p.Translated()) {
         out.error = p.unsupported[0].what;
         if (p.unsupported.size() > 1) out.error += " (and " + std::to_string(p.unsupported.size() - 1) + " more)";
@@ -193,6 +202,9 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             for (auto [handle, kind] : e->iface.texture_kind) { x.U32(handle); x.U32(static_cast<u32>(kind)); }
             x.U32(e->iface.alpha_func);
             x.U32(std::bit_cast<u32>(e->iface.alpha_ref));
+            for (u32 k = 0; k < 3; ++k) x.U32(e->iface.compute_block[k]);
+            x.U32(e->iface.compute_local_bytes);
+            x.U32(e->iface.compute_shared_bytes);
             x.U32(static_cast<u32>(e->guest.size()));
             x.Bytes(e->guest.data(), e->guest.size());
             x.U32(static_cast<u32>(e->spirv.size()));
@@ -285,6 +297,9 @@ bool ShaderCache::Load(const std::string& path, std::string* reason) {
         for (u32 i = 0; i < kn; ++i) { const u32 handle = x.U32(); e->iface.texture_kind[handle] = static_cast<AttrType>(x.U32() % 3); }
         e->iface.alpha_func = x.U32() & 7;
         e->iface.alpha_ref = std::bit_cast<float>(x.U32());
+        for (u32 k = 0; k < 3; ++k) e->iface.compute_block[k] = x.U32();
+        e->iface.compute_local_bytes = x.U32();
+        e->iface.compute_shared_bytes = x.U32();
         const u32 gn = x.U32();
         if (!x.ok || gn > payload.size()) { stopped = "bad entry " + std::to_string(k); break; }
         e->guest.resize(gn);

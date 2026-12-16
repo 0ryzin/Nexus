@@ -29,9 +29,11 @@ public:
     ~VulkanRenderer() override;
     std::string Draw(const DrawCall& draw, AddressSpace& as) override;
     std::string Clear(const ClearCall& clear, AddressSpace& as) override;
+    std::string Dispatch(const ComputeCall& call, AddressSpace& as) override;
 
     u64 draws() const { return draws_; }
     u64 clears() const { return clears_; }
+    u64 dispatches() const { return dispatches_; }
     size_t pipelines() const { return pipelines_.size(); }
     size_t samplers() const { return samplers_.size(); }
 
@@ -52,7 +54,8 @@ private:
     VkRenderPass RenderPass(const SurfaceSet& s, std::string& why);
     // what keeps the shaders that a cached pipeline was built from alive (the key holds their addresses)
     std::vector<std::shared_ptr<const shader::CompiledShader>> keep_;
-    u64 draws_ = 0, clears_ = 0;
+    u64 draws_ = 0, clears_ = 0, dispatches_ = 0;
+    std::map<const shader::CompiledShader*, Pipeline> compute_pipelines_;
 };
 
 } // namespace nexus::gpu::vk
