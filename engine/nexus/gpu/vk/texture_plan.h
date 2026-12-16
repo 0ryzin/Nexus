@@ -26,7 +26,8 @@ struct TexturePlan {
 };
 
 // Plans the texture for a shader binding of type `use`. Returns an empty string, or why not.
-std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, const Device& dev, TexturePlan& out);
+// `kind` is how the compiled shader samples it (float, or a signed or unsigned integer type).
+std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, shader::AttrType kind, const Device& dev, TexturePlan& out);
 
 // The sampler for `tsc`, used with a texture planned as `tex`. Returns an empty string, or why not.
 std::string PlanSampler(const u32 tsc[8], const TexturePlan& tex, const Capabilities& caps, VkSamplerCreateInfo& out);

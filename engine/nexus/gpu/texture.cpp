@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <bit>
 
+#include "gpu/gpu.h"
+#include "gpu/renderer.h"
+
 namespace nexus::gpu {
 
 TextureHeader DecodeTic(const u32 w[8]) {
@@ -179,6 +182,29 @@ bool LayoutTexture(const TextureHeader& h, const TextureStorage& s, TextureLayou
     out.layer_stride = block0 ? (offset + block0 - 1) / block0 * block0 : offset;
     out.total_bytes = out.layer_stride * (layers - 1) + offset;
     if (out.total_bytes > (1ull << 30)) { why = "a texture larger than 1 GiB"; return false; }
+    return true;
+}
+
+bool ReadTextureDescriptors(const u32* regs, const ConstantBufferBinding* cbufs, AddressSpace& as, u32 handle, TextureDescriptors& out,
+                            std::string& why) {
+    auto reg = [regs](u32 m) { return regs[m / 4]; };
+    const u32 slot = reg(0x2608) & 0x1F; // SET_BINDLESS_TEXTURE: CONSTANT_BUFFER_SLOT_SELECT
+    if (slot >= 18) { why = "texture handle constant buffer slot " + std::to_string(slot); return false; }
+    const ConstantBufferBinding& cb = cbufs[slot];
+    if (!cb.valid || u64{handle} * 4 + 4 > cb.size) {
+        why = "texture handle " + std::to_string(handle) + " outside the bound texture constant buffer (slot " + std::to_string(slot) + ")";
+        return false;
+    }
+    u32 word = 0;
+    if (!as.Read(cb.address + u64{handle} * 4, &word, 4)) { why = "the texture constant buffer is in unmapped GPU memory"; return false; }
+    out.tic_index = word & 0xFFFFF;
+    out.tsc_index = (reg(0x1234) & 1) ? out.tic_index : word >> 20; // SET_SAMPLER_BINDING
+    const u64 tic_pool = (u64{reg(0x1574) & 0xFF} << 32) | reg(0x1578), tsc_pool = (u64{reg(0x155C) & 0xFF} << 32) | reg(0x1560);
+    const u32 tic_max = reg(0x157C) & 0x3FFFFF, tsc_max = reg(0x1564) & 0xFFFFF;
+    if (out.tic_index > tic_max) { why = "texture header index " + std::to_string(out.tic_index) + " past the pool's maximum " + std::to_string(tic_max); return false; }
+    if (out.tsc_index > tsc_max) { why = "sampler index " + std::to_string(out.tsc_index) + " past the pool's maximum " + std::to_string(tsc_max); return false; }
+    if (!as.Read(tic_pool + u64{out.tic_index} * 32, out.tic, 32)) { why = "the texture header pool is in unmapped GPU memory"; return false; }
+    if (!as.Read(tsc_pool + u64{out.tsc_index} * 32, out.tsc, 32)) { why = "the sampler pool is in unmapped GPU memory"; return false; }
     return true;
 }
 

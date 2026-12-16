@@ -9,7 +9,7 @@
 
 namespace nexus::gpu::vk {
 
-std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, const Device& dev, TexturePlan& out) {
+std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, shader::AttrType kind, const Device& dev, TexturePlan& out) {
     out = TexturePlan{};
     TextureHeader& h = out.header;
     h = DecodeTic(tic);
@@ -18,7 +18,8 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, con
     std::string why;
     out.format = TextureFormat(h, integer, why);
     if (out.format == VK_FORMAT_UNDEFINED) return why;
-    if (integer) return "integer textures (the shader compiler samples every texture as float so far)";
+    const shader::AttrType want = !integer ? shader::AttrType::Float : h.r_type == 3 ? shader::AttrType::Sint : shader::AttrType::Uint;
+    if (want != kind) return "a texture whose integer or float format differs from the type the shader was compiled for";
     if (h.depth_texture) return "depth textures (GPU step E4)";
     if (use.shadow) return "depth-compare (shadow) sampling (GPU step E4)";
     if (!TextureSwizzle(h, out.swizzle)) return "a texture component source the header does not define";

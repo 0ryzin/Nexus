@@ -32,17 +32,19 @@ void HashIface(Hash& h, const StageInterface& i) {
     h.U32(i.tess_cw);
     h.U32(i.tess_points);
     h.U32(i.global_table_binding);
+    h.U32(static_cast<u32>(i.texture_kind.size()));
+    for (auto [handle, kind] : i.texture_kind) { h.U32(handle); h.U32(static_cast<u32>(kind)); }
 }
 bool SameIface(const StageInterface& a, const StageInterface& b) {
     return a.vertex_input == b.vertex_input && a.color_output == b.color_output && a.cbuf_binding_base == b.cbuf_binding_base &&
            a.texture_binding_base == b.texture_binding_base && a.y_negate == b.y_negate && a.geometry_input_vertices == b.geometry_input_vertices &&
            a.tess_domain == b.tess_domain && a.tess_spacing == b.tess_spacing && a.tess_cw == b.tess_cw && a.tess_points == b.tess_points &&
-           a.global_table_binding == b.global_table_binding;
+           a.global_table_binding == b.global_table_binding && a.texture_kind == b.texture_kind;
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 7; // 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
-                            // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input
+constexpr u32 kFormat = 8; // 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
+                            // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input; 8: integer texture handles
 
 struct Writer {
     std::vector<u8> d;
@@ -174,6 +176,8 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             x.U32(e->iface.tess_cw);
             x.U32(e->iface.tess_points);
             x.U32(e->iface.global_table_binding);
+            x.U32(static_cast<u32>(e->iface.texture_kind.size()));
+            for (auto [handle, kind] : e->iface.texture_kind) { x.U32(handle); x.U32(static_cast<u32>(kind)); }
             x.U32(static_cast<u32>(e->guest.size()));
             x.Bytes(e->guest.data(), e->guest.size());
             x.U32(static_cast<u32>(e->spirv.size()));
@@ -257,6 +261,9 @@ bool ShaderCache::Load(const std::string& path, std::string* reason) {
         e->iface.tess_cw = x.U32() != 0;
         e->iface.tess_points = x.U32() != 0;
         e->iface.global_table_binding = x.U32();
+        const u32 kn = x.U32();
+        if (!x.ok || kn > 8192) { stopped = "bad entry " + std::to_string(k); break; }
+        for (u32 i = 0; i < kn; ++i) { const u32 handle = x.U32(); e->iface.texture_kind[handle] = static_cast<AttrType>(x.U32() % 3); }
         const u32 gn = x.U32();
         if (!x.ok || gn > payload.size()) { stopped = "bad entry " + std::to_string(k); break; }
         e->guest.resize(gn);

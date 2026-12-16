@@ -436,31 +436,23 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     };
     std::vector<Tex> texs;
     {
-        const u32 handle_slot = reg(0x2608) & 0x1F;   // SET_BINDLESS_TEXTURE: CONSTANT_BUFFER_SLOT_SELECT
-        const bool via_header = reg(0x1234) & 1;      // SET_SAMPLER_BINDING: VIA_HEADER_BINDING (sampler index = header index)
-        const u64 tic_pool = (u64{reg(0x1574) & 0xFF} << 32) | reg(0x1578), tsc_pool = (u64{reg(0x155C) & 0xFF} << 32) | reg(0x1560);
-        const u32 tic_max = reg(0x157C) & 0x3FFFFF, tsc_max = reg(0x1564) & 0xFFFFF;
         for (u32 j : slots) {
             const shader::CompiledShader& sh = *d.stages[j].shader;
             for (u32 r = 0; r < sh.textures.size(); ++r) {
                 if (r >= 32) return "renderer: more than 32 textures in one stage";
                 const auto& [handle, use] = sh.textures[r];
-                if (handle_slot >= 18) return "renderer: texture handle constant buffer slot " + std::to_string(handle_slot);
-                const ConstantBufferBinding& cb = d.stages[j].cbufs[handle_slot];
-                if (!cb.valid || u64{handle} * 4 + 4 > cb.size)
-                    return "renderer: texture handle " + std::to_string(handle) + " outside the bound texture constant buffer (slot " + std::to_string(handle_slot) + ")";
-                u32 word = 0;
-                if (!as.Read(cb.address + u64{handle} * 4, &word, 4)) return "renderer: the texture constant buffer is in unmapped GPU memory";
-                const u32 tic = word & 0xFFFFF, tsc = via_header ? tic : word >> 20;
-                if (tic > tic_max) return "renderer: texture header index " + std::to_string(tic) + " past the pool's maximum " + std::to_string(tic_max);
-                if (tsc > tsc_max) return "renderer: sampler index " + std::to_string(tsc) + " past the pool's maximum " + std::to_string(tsc_max);
-                u32 tic_w[8], tsc_w[8];
-                if (!as.Read(tic_pool + u64{tic} * 32, tic_w, 32)) return "renderer: the texture header pool is in unmapped GPU memory";
-                if (!as.Read(tsc_pool + u64{tsc} * 32, tsc_w, 32)) return "renderer: the sampler pool is in unmapped GPU memory";
+                TextureDescriptors desc;
+                std::string why_tex;
+                if (!ReadTextureDescriptors(d.regs, d.stages[j].cbufs.data(), as, handle, desc, why_tex)) return "renderer: " + why_tex;
+                const u32 tic = desc.tic_index, tsc = desc.tsc_index;
+                const u32* tic_w = desc.tic;
+                const u32* tsc_w = desc.tsc;
+                const auto kind_it = sh.iface.texture_kind.find(handle);
+                const shader::AttrType kind = kind_it == sh.iface.texture_kind.end() ? shader::AttrType::Float : kind_it->second;
                 Tex t;
                 t.binding = sh.iface.texture_binding_base + r;
                 t.stage = VkStage(d.stages[j].stage);
-                if (std::string e = PlanTexture(tic_w, use, dev_, t.plan); !e.empty())
+                if (std::string e = PlanTexture(tic_w, use, kind, dev_, t.plan); !e.empty())
                     return "renderer: texture " + std::to_string(tic) + " (handle " + std::to_string(handle) + "): " + e;
                 if (std::string e = PlanSampler(tsc_w, t.plan, caps, t.sci); !e.empty())
                     return "renderer: sampler " + std::to_string(tsc) + " (handle " + std::to_string(handle) + "): " + e;

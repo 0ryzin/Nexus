@@ -151,8 +151,11 @@ sample it:
   - ETC2/EAC;
   - all fourteen 2D ASTC block sizes.
 
-Integer (SINT/UINT) textures are refused: the shader compiler samples every texture as float so
-far.
+Integer (SINT/UINT) textures are supported since 16 Dec 2026. The 3D engine reads each texture
+handle's header before the draw, and compiles the program again with those handles sampled as
+signed or unsigned integers (`StageInterface::texture_kind`, part of the cache key; cache format
+8). The texels' bits reach the registers unchanged. Linear filtering of an integer texture is
+refused, because Vulkan cannot filter integer formats.
 
 ## Refused for now (gaps)
 
@@ -161,7 +164,7 @@ far.
 | Global memory | E3 |
 | Cube arrays, 1D arrays, texture buffers; multisampled textures; non-square cube faces | E3 |
 | Linear filtering of a cube map whose TSC interface filtering is USE_WRAP or OVERRIDE_WRAP | E3 |
-| Integer textures; depth textures and depth-compare (shadow) sampling | E3/E4 |
+| Depth textures and depth-compare (shadow) sampling; linear filtering of integer textures | E3/E4 |
 | Unnormalised coordinates (header or sampler); min/max reduction | E3 |
 | OpenGL clamp and mirror-once-to-border addressing; custom and sRGB border colours | E3 |
 | Header level bias or level clamp; a fractional level clamp with integer-only nearest-mip clamping | E3 |
@@ -273,7 +276,7 @@ positions and checks texture layouts against examples worked by hand from envyto
 - auto-sizing;
 - the refusals.
 
-`tests/test_vk_renderer.cpp`: 67 checks on lavapipe, locally (`VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json`)
+`tests/test_vk_renderer.cpp`: 70 checks on lavapipe, locally (`VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json`)
 and in CI (`shader-vulkan` job). Draws go through pushbuffers into the 3D engine, are compiled by
 NEXUS's compiler and are drawn by the renderer into guest memory. The test then reads guest
 memory back:
@@ -315,6 +318,8 @@ memory back:
     at level 1, every pixel equals level 1's texel (x/2, y/2), which checks the level offset and
     the auto-sized block height.
   - A pitch texture with red and blue swapped by the header's sources.
+  - An R32 UINT texture read into an RU32x4 target: the texel bits come through unchanged, as
+    (texel, 0, 0, 1). Linear filtering of it is refused.
   - A 16×16 cube map with one colour per face. A pixel program (TEX.LZ cube) samples it in six
     directions, one per face, and every pixel shows the right face. Because the face order is
     assumed, this checks NEXUS against Vulkan's convention, not against the hardware.

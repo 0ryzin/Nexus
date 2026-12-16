@@ -158,6 +158,11 @@ int main(int argc, char** argv) {
             CHECK(!p->reads_front_face, "no front-face input");
             auto ff = c.Get(SpirvStage::Fragment, shader_programs::PixelFrontFace(), fi);
             CHECK(ff->Ok() && ff->reads_front_face, "front-face input recorded: %s", ff->error.c_str());
+            StageInterface yi = y;
+            yi.texture_kind[3] = AttrType::Uint;
+            auto ui = c.Get(SpirvStage::Fragment, shader_programs::PixelWithTexture(), yi);
+            CHECK(ui->Ok() && ui != e && ui->spirv != e->spirv && ui->iface.texture_kind.at(3) == AttrType::Uint, "an integer texture handle is another entry: %s", ui->error.c_str());
+            CHECK(CheckSpirvStructure(ui->spirv).empty(), "integer-texture SPIR-V structure");
             std::string err;
             CHECK(c.Save(file, &err), "save: %s", err.c_str());
         }

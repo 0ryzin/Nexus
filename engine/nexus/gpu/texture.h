@@ -114,4 +114,19 @@ bool LayoutTexture(const TextureHeader& h, const TextureStorage& s, TextureLayou
 u32 AutoBlockHeight(u32 log2, u32 rows);
 u32 AutoBlockDepth(u32 log2, u32 slices);
 
+struct ConstantBufferBinding;
+class AddressSpace;
+
+// A bound texture handle's descriptors: the word at handle * 4 in the stage's constant buffer that
+// SET_BINDLESS_TEXTURE selects holds the TIC index (19:0) and TSC index (31:20); with
+// SET_SAMPLER_BINDING VIA_HEADER_BINDING the TSC index is the TIC index. The 32-byte TIC and TSC
+// are read from SET_TEX_HEADER_POOL and SET_TEX_SAMPLER_POOL, within the pools' maximum indices.
+// `regs` are the 3D engine's registers. False, with the reason, when they cannot be read.
+struct TextureDescriptors {
+    u32 tic_index = 0, tsc_index = 0;
+    u32 tic[8] = {}, tsc[8] = {};
+};
+bool ReadTextureDescriptors(const u32* regs, const ConstantBufferBinding* stage_cbufs, AddressSpace& as, u32 handle,
+                            TextureDescriptors& out, std::string& why);
+
 } // namespace nexus::gpu

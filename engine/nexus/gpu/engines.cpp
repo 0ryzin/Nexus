@@ -11,6 +11,7 @@
 
 #include "gpu/block_linear.h"
 #include "gpu/formats.h"
+#include "gpu/texture.h"
 #include "gpu/gpu.h"
 #include "gpu/renderer.h"
 #include "gpu/shader/cache.h"
@@ -395,6 +396,21 @@ private:
             }
             st.shader = c.gpu.shader_cache->Get(st.stage, guest, iface);
             if (!st.shader->Ok()) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + st.shader->error);
+            // textures with integer formats are sampled with integer types: compiled again with their handles
+            // (a texture that cannot be read is left to the renderer, which names the reason)
+            for (const auto& [handle, use] : st.shader->textures) {
+                (void)use;
+                TextureDescriptors desc;
+                std::string why_tex;
+                if (!ReadTextureDescriptors(regs_.data(), st.cbufs.data(), c.as, handle, desc, why_tex)) continue;
+                const TextureHeader h = DecodeTic(desc.tic);
+                if (h.r_type == 3) iface.texture_kind[handle] = shader::AttrType::Sint;
+                else if (h.r_type == 4) iface.texture_kind[handle] = shader::AttrType::Uint;
+            }
+            if (!iface.texture_kind.empty()) {
+                st.shader = c.gpu.shader_cache->Get(st.stage, guest, iface);
+                if (!st.shader->Ok()) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + st.shader->error);
+            }
             summary += std::string(summary.empty() ? "" : ", ") + kSlot[j] + " " + Hex(st.program_address);
         }
         if (!d.stages[1].enabled) return c.Gap("draw without a vertex program");

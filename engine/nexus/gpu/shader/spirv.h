@@ -20,6 +20,7 @@
 #pragma once
 
 #include <array>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -42,7 +43,10 @@ struct StageInterface {
     u32 geometry_input_vertices = 3;           // 1 points, 2 lines, 4 lines with adjacency, 3 triangles, 6 with adjacency
     u32 tess_domain = 1;                       // 0 isolines, 1 triangles, 2 quads
     u32 tess_spacing = 0;                      // 0 equal, 1 fractional even, 2 fractional odd
-    bool tess_cw = false, tess_points = false; // winding (else counter-clockwise), point mode                     // S2R Y direction reads -1.0 (else +1.0): viewport state             // the k-th texture handle used (ascending) at base + k (set 0)
+    bool tess_cw = false, tess_points = false; // winding (else counter-clockwise), point mode
+    // Texture handles whose image holds integers (from the bound texture's format): sampled with a
+    // signed or unsigned integer type; the results reach the registers as their bits. Others: float.
+    std::map<u32, AttrType> texture_kind;
 };
 
 enum class SpirvStage {

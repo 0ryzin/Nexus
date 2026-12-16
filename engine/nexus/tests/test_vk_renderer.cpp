@@ -581,6 +581,34 @@ int main() {
             CHECK(bad == 0, "cube face %u: %d pixels differ", f, bad);
         }
     }
+    { // 12c: an integer texture (R32 UINT): the program is compiled again with an unsigned sampled type,
+      // and the texel's bits reach an RU32_GU32_BU32_AU32 target unchanged: (texel, 0, 0, 1)
+        Rig r(&renderer);
+        texture_rig(r, tic_tsc::BlockLinear(0x0f, 4, kTexture, kW, kH, 1, 2), tic_tsc::Sampler(1, 1, 1));
+        r.Target(0xC2, true, kW * 16);
+        const BlockLinear tl{kW * 4, kH, 1, 2, 0};
+        std::vector<u8> mem(tl.size());
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) { const u32 v = 0x80000000u + x * 1000 + y; std::memcpy(&mem[tl.Offset(x * 4, y)], &v, 4); }
+        r.Put(kTexture, mem.data(), mem.size());
+        r.Draw();
+        CHECK(r.Submit(gap), "integer texture: %s", gap.c_str());
+        std::vector<u32> px(kW * kH * 4);
+        r.Get(kTarget, px.data(), px.size() * 4);
+        int bad = 0;
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) {
+                const u32* p = &px[(y * kW + x) * 4];
+                if (p[0] != 0x80000000u + x * 1000 + y || p[1] != 0 || p[2] != 0 || p[3] != 1) ++bad;
+            }
+        CHECK(bad == 0, "integer texture: %d pixels differ", bad);
+        // linear filtering of an integer texture: refused (Vulkan cannot filter integer formats)
+        Rig q(&renderer);
+        texture_rig(q, tic_tsc::BlockLinear(0x0f, 4, kTexture, kW, kH, 1, 2), tic_tsc::Sampler(2, 2, 1));
+        q.Target(0xC2, true, kW * 16);
+        q.Draw();
+        CHECK(!q.Submit(gap) && gap.find("linearly") != std::string::npos, "linear filtering of an integer texture refused: %s", gap.c_str());
+    }
     { // 12: a cube map bound where the shader samples a 2D texture: a gap naming the mismatch
         Rig r(&renderer);
         texture_rig(r, tic_tsc::BlockLinear(0x08, 2, kTexture, 16, 16, 3), tic_tsc::Sampler(1, 1, 1));

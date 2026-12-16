@@ -144,6 +144,11 @@ public:
         if (stage_ == SpirvStage::TestCompute) DeclareState();
         DeclareCbufs();
         DeclareTextures();
+        for (auto [handle, b] : p_.textures)
+            if (b.shadow && iface_.texture_kind.count(handle) && iface_.texture_kind.at(handle) != AttrType::Float) {
+                r.error = "depth-compare sampling of an integer texture";
+                return r;
+            }
         DeclareSpecials();
         if (p_.uses_global) DeclareGlobal();
         if (stage_ == SpirvStage::Vertex && !DeclareVertex(r.error)) return r;
@@ -354,13 +359,16 @@ public:
         u32 index = 0;
         for (auto [handle, b] : p_.textures) {
             static const u32 dims[] = {0, 1, 2, 3}; // SPIR-V Dim: 1D, 2D, 3D, Cube
-            const u32 img = m.Type({OpTypeImage, m.F32(), dims[static_cast<int>(b.dim)], b.shadow ? 1u : 0u, b.array ? 1u : 0u, 0, 1, 0}, OpTypeImage);
+            const auto kind_it = iface_.texture_kind.find(handle);
+            const AttrType kind = kind_it == iface_.texture_kind.end() ? AttrType::Float : kind_it->second;
+            const u32 sampled_t = kind == AttrType::Sint ? m.I32() : kind == AttrType::Uint ? m.U32() : m.F32();
+            const u32 img = m.Type({OpTypeImage, sampled_t, dims[static_cast<int>(b.dim)], b.shadow ? 1u : 0u, b.array ? 1u : 0u, 0, 1, 0}, OpTypeImage);
             const u32 sampled = m.Type({OpTypeSampledImage, img}, OpTypeSampledImage);
             const u32 var = m.Id();
             m.Put(m.decorations, OpDecorate, {var, DecDescriptorSet, 0});
             m.Put(m.decorations, OpDecorate, {var, DecBinding, (stage_ == SpirvStage::TestCompute ? 19u : iface_.texture_binding_base) + index++});
             m.Put(m.globals, OpVariable, {m.Ptr(ScUniformConstant, sampled), var, ScUniformConstant});
-            tex_var_[handle] = {var, img, sampled};
+            tex_var_[handle] = {var, img, sampled, sampled_t, kind != AttrType::Float};
             if (b.dim == ir::TexDim::D1) caps_.insert(CapSampled1D);
             if (b.dim == ir::TexDim::Cube && b.array) caps_.insert(CapSampledCubeArray);
         }
@@ -389,8 +397,13 @@ public:
     u32 Texture(const ir::Inst& in) {
         Module& m = m_;
         const ir::TexInfo& t = p_.tex.at(in.imm);
-        const auto [var, img_t, si_t] = tex_var_.at(t.handle);
+        const auto [var, img_t, si_t, comp_t, integer] = tex_var_.at(t.handle);
         const u32 ft = m.F32(), it = m.I32(), v4f = m.Vec(ft, 4);
+        // an integer image's texels: read as a vector of its component type, kept as bits
+        auto texels = [&](u32 op, const std::vector<u32>& args) {
+            if (!integer) return OpV(op, v4f, args);
+            return Op(OpBitcast, v4f, {OpV(op, m.Vec(comp_t, 4), args)});
+        };
         auto A = [&](int k) { return val_.at(in.args[k]); };
         const u32 si = Op(OpLoad, si_t, {var});
         const u32 nc = ir::TexCoords(t.dim);
@@ -450,7 +463,7 @@ public:
             if (t.offset_const) offset_operand(mask, ops);
             std::vector<u32> args{img, Vector(it, c), mask};
             args.insert(args.end(), ops.begin(), ops.end());
-            return OpV(OpImageFetch, v4f, args);
+            return texels(OpImageFetch, args);
         }
         std::vector<u32> c;
         for (u32 k = 0; k < nc; ++k) c.push_back(A(static_cast<int>(k)));
@@ -462,7 +475,7 @@ public:
             std::vector<u32> ops;
             offset_operand(mask, ops);
             if (mask) { args.push_back(mask); args.insert(args.end(), ops.begin(), ops.end()); }
-            return OpV(t.shadow ? OpImageDrefGather : OpImageGather, v4f, args);
+            return t.shadow ? OpV(OpImageDrefGather, v4f, args) : texels(OpImageGather, args);
         }
         // sampling: implicit level (and bias) only in pixel shaders; elsewhere level 0
         std::vector<u32> args{si, coord};
@@ -488,7 +501,7 @@ public:
             const u32 d = OpV(implicit ? OpImageSampleDrefImplicitLod : OpImageSampleDrefExplicitLod, ft, args);
             return Op(OpCompositeConstruct, v4f, {d, m.ConstF(0.0f), m.ConstF(0.0f), m.ConstF(0.0f)});
         }
-        return OpV(implicit ? OpImageSampleImplicitLod : OpImageSampleExplicitLod, v4f, args);
+        return texels(implicit ? OpImageSampleImplicitLod : OpImageSampleExplicitLod, args);
     }
 
     // ---- global memory ---------------------------------------------------------------------------
@@ -826,7 +839,7 @@ private:
     std::map<u32, u32> patch_var_;
     u32 global_table_ = 0, translate_fn_ = 0;
     std::map<u64, u32> const64_;
-    struct TexVar { u32 var, image_type, sampled_type; };
+    struct TexVar { u32 var, image_type, sampled_type, component_type; bool integer; };
     std::map<u32, TexVar> tex_var_;
     std::set<u32> caps_;
     u32 local_var_ = 0, local_words_ = 0, local_id_ = 0, group_id_ = 0, front_facing_ = 0, primitive_id_ = 0, gs_position_ = 0, invocation_id_ = 0, layer_ = 0, viewport_ = 0;

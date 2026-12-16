@@ -280,8 +280,9 @@ texture constant buffer (TIC and TSC indices), which is the renderer's to resolv
 IR records each operation (kind, dimension, array, depth compare, level mode, handle) and the
 image type each handle needs; a handle used as two different types is refused. In SPIR-V each
 handle is a combined image and sampler at the texture binding base plus its rank among the
-program's handles. Results are four floats: integer-format textures, which would need an integer
-sampled type chosen from the bound image's format, are not distinguished yet.
+program's handles. Results are four floats. For handles that `StageInterface::texture_kind` names as integer (the
+3D engine reads this from the bound texture's header), the image has a signed or unsigned
+integer sampled type, and the integer texels are bitcast into the result registers.
 
 Register layouts. Scalar forms (TEXS, TLDS, TLD4S): sources fill ra; when there are three or
 more, ra and ra+1, then rb and rb+1 (TLDS for 2D arrays: layer in ra, x and y in rb, rb+1). The
