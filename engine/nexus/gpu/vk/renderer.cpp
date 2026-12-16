@@ -153,7 +153,31 @@ VkRenderPass VulkanRenderer::RenderPass(const SurfaceSet& s, std::string& why) {
     return pass;
 }
 
+void VulkanRenderer::Attach(AddressSpace& as) {
+    if (as.access_observer() == this) return;
+    as.SetAccessObserver(this);
+    observed_.insert(&as);
+}
+
+std::string VulkanRenderer::Flush(AddressSpace& as) {
+    if (std::string e = surfaces_.Flush(as); !e.empty()) return "renderer: " + e;
+    return {};
+}
+
+bool VulkanRenderer::BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size) {
+    if (!surfaces_.any_dirty() || surfaces_.flushing()) return true;
+    const u64 end = gpu_addr + size < gpu_addr ? ~u64{0} : gpu_addr + size;
+    flush_error_ = surfaces_.Flush(as, gpu_addr, end);
+    return flush_error_.empty();
+}
+
+void VulkanRenderer::Destroyed(AddressSpace& as) {
+    surfaces_.Forget(as.id());
+    observed_.erase(&as);
+}
+
 VulkanRenderer::~VulkanRenderer() {
+    for (AddressSpace* as : observed_) as->SetAccessObserver(nullptr);
     for (auto& [key, p] : pipelines_) Destroy(p);
     for (auto& [key, p] : compute_pipelines_) Destroy(p);
     for (auto& [key, smp] : samplers_) dev_.fn().vkDestroySampler(dev_.device(), smp, nullptr);
@@ -171,6 +195,7 @@ void VulkanRenderer::Destroy(Pipeline& p) {
 }
 
 std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
+    Attach(as);
     const Functions& f = dev_.fn();
     const VkDevice device = dev_.device();
     const Capabilities& caps = dev_.caps();
@@ -246,9 +271,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     if (tess && (patch_points == 0 || patch_points > 32)) return "renderer: patch size " + std::to_string(patch_points);
 
     // ---- render targets: colour (CT_SELECT) and depth (SET_ZT_SELECT) ----
-    SurfaceSet surf(dev_);
+    SurfaceSet surf(dev_, surfaces_);
     if ((reg(0x121C) & 0xF) == 0) return "renderer: draws without colour targets are not supported yet";
-    if (std::string e = surf.Read(d.regs, as, true, {}, reg(0x1538) & 1); !e.empty()) return "renderer: " + e;
+    if (std::string e = surf.Read(d.regs, true, {}, reg(0x1538) & 1); !e.empty()) return "renderer: " + e;
     const u32 count = static_cast<u32>(surf.colors.size());
     const u32 fb_w = surf.width, fb_h = surf.height;
     // SET_CT_WRITE(i), SET_BLEND(i) and the per-target blend state are read per position in the
@@ -607,7 +632,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     auto fail = [&](const std::string& what) { cleanup(); return "renderer: " + what; };
     auto failr = [&](const char* what, VkResult r) { return fail(std::string(what) + " failed: " + ResultName(r)); };
 
-    if (std::string e = surf.Create(pipe.render_pass); !e.empty()) return fail(e);
+    if (std::string e = surf.Acquire(as, as.id(), pipe.render_pass); !e.empty()) return fail(e);
     if (vertex_bytes) {
         if (!dev_.CreateBuffer(vertex_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true, vertices, why)) return fail(why);
         std::memset(vertices.map, 0, vertex_bytes);
@@ -667,7 +692,11 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // the global memory table (layout in gpu/vk/global_memory.h)
     VkDescriptorBufferInfo table_info{};
     if (!gbindings.empty()) {
-        if (std::string e = gw.Create(as); !e.empty()) return fail(e);
+        if (gw.in_place()) // shaders reach guest memory directly, past the access hook
+            if (std::string e = surfaces_.Flush(as); !e.empty()) return fail(e);
+        if (gw.in_place())
+        if (std::string e = surfaces_.Flush(as); !e.empty()) return fail(e);
+    if (std::string e = gw.Create(as); !e.empty()) return fail(e);
         table_info = gw.table();
         for (auto [binding, stage] : gbindings) {
             (void)stage;
@@ -714,14 +743,15 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             gb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
             f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &gb, 0, nullptr, 0, nullptr);
         }
-        surf.RecordReadback(cmd);
     }, why);
     if (!ok) return fail(why);
 
-    // ---- tightly packed rows -> guest layout, written back ----
-    if (std::string e = surf.WriteBack(as); !e.empty()) return fail(e);
+    // the targets are now newer than guest memory: written back at the next synchronisation point,
+    // or before anything else reads or writes their memory (gpu/vk/surfaces.h)
+    surf.Written();
     if (std::string e = gw.WriteBack(as); !e.empty()) return fail(e); // the programs' stores and atomics
     cleanup();
+    surfaces_.Trim();
     ++draws_;
     return {};
 }
@@ -732,6 +762,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
 // viewport clip 0. Values: SET_COLOR_CLEAR_VALUE(0..3) (floats), SET_Z_CLEAR_VALUE (float),
 // SET_STENCIL_CLEAR_VALUE (7:0).
 std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
+    Attach(as);
     if (!c.regs) return "renderer: the clear carries no 3D engine state";
     auto reg = [&](u32 m) { return c.regs[m / 4]; };
     const u32 v = c.value;
@@ -751,8 +782,8 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
     }
     const bool want_depth = z || st;
     if (want_depth && !(reg(0x1538) & 1)) return "renderer: a depth or stencil clear without a depth target (SET_ZT_SELECT)";
-    SurfaceSet surf(dev_);
-    if (std::string e = surf.Read(c.regs, as, false, pos, want_depth); !e.empty()) return "renderer: " + e;
+    SurfaceSet surf(dev_, surfaces_);
+    if (std::string e = surf.Read(c.regs, false, pos, want_depth); !e.empty()) return "renderer: " + e;
     if (rgba && surf.colors[0].integer) return "renderer: clearing integer colour targets is not supported yet";
 
     int x0 = 0, y0 = 0, x1 = static_cast<int>(surf.width), y1 = static_cast<int>(surf.height);
@@ -772,7 +803,7 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
     std::string why;
     const VkRenderPass pass = RenderPass(surf, why);
     if (!pass) return "renderer: " + why;
-    if (std::string e = surf.Create(pass); !e.empty()) return "renderer: " + e;
+    if (std::string e = surf.Acquire(as, as.id(), pass); !e.empty()) return "renderer: " + e;
     std::vector<VkClearAttachment> atts;
     if (rgba) {
         VkClearAttachment a{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
@@ -799,10 +830,10 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
         f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
         if (!atts.empty()) f.vkCmdClearAttachments(cmd, static_cast<u32>(atts.size()), atts.data(), 1, &rect);
         f.vkCmdEndRenderPass(cmd);
-        surf.RecordReadback(cmd);
     }, why);
     if (!ok) return "renderer: " + why;
-    if (std::string e = surf.WriteBack(as); !e.empty()) return "renderer: " + e;
+    surf.Written();
+    surfaces_.Trim();
     ++clears_;
     return {};
 }
@@ -810,6 +841,7 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
 // A compute launch: the program's constant buffers (the QMD's eight), its global memory and shared
 // memory (in the program), one vkCmdDispatch of the grid, then the global memory written back.
 std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
+    Attach(as);
     const Functions& f = dev_.fn();
     const VkDevice device = dev_.device();
     const Capabilities& caps = dev_.caps();

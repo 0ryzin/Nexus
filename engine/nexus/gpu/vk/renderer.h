@@ -12,25 +12,32 @@
 #pragma once
 
 #include <map>
+#include <set>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "gpu/renderer.h"
+#include "gpu/gpu.h"
 #include "gpu/vk/device.h"
 #include "gpu/vk/global_memory.h"
+#include "gpu/vk/surfaces.h"
 
 namespace nexus::gpu::vk {
 
-class SurfaceSet;
-
-class VulkanRenderer final : public Renderer {
+class VulkanRenderer final : public Renderer, public AccessObserver {
 public:
-    explicit VulkanRenderer(Device& device) : dev_(device), view_(device) {}
+    explicit VulkanRenderer(Device& device) : dev_(device), view_(device), surfaces_(device) {}
     ~VulkanRenderer() override;
     std::string Draw(const DrawCall& draw, AddressSpace& as) override;
     std::string Clear(const ClearCall& clear, AddressSpace& as) override;
     std::string Dispatch(const ComputeCall& call, AddressSpace& as) override;
+    std::string Flush(AddressSpace& as) override;
+    // AccessObserver: render targets that overlap an engine's access are written back first
+    bool BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size) override;
+    void Destroyed(AddressSpace& as) override;
+    const SurfaceCache& surface_cache() const { return surfaces_; }
+    const std::string& last_flush_error() const { return flush_error_; }
 
     u64 draws() const { return draws_; }
     u64 clears() const { return clears_; }
@@ -50,8 +57,12 @@ private:
     };
     void Destroy(Pipeline& p);
 
+    void Attach(AddressSpace& as);
     Device& dev_;
     GuestMemoryView view_;
+    SurfaceCache surfaces_;
+    std::set<AddressSpace*> observed_;
+    std::string flush_error_;
     std::map<std::vector<u64>, Pipeline> pipelines_;
     std::map<std::vector<u32>, VkSampler> samplers_; // by TSC words and image type
     std::map<std::vector<u32>, VkRenderPass> render_passes_; // by attachment formats

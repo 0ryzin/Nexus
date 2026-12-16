@@ -19,11 +19,13 @@ registers (`DrawCall::regs`). The renderer then carries out these steps for each
 2. **Colour targets.**
    - It reads `SET_CT_SELECT` (count and target list) and, for each target, `SET_COLOR_TARGET_*`
      (address, width, height, format, memory layout).
-   - It reads the target's bytes from guest GPU memory, in pitch or block-linear layout
-     (`gpu/block_linear.h`), and uploads them to a Vulkan image. The render pass then loads the
-     image, so pixels the draw does not touch keep their guest values.
-   - After the draw it reads the image back and writes it into guest memory in the target's
-     layout, so the guest finds the pixels where the GPU would have put them.
+   - Each target is a Vulkan image kept by the surface cache (since 16 Dec 2026; see "Surface
+     cache" below). The guest bytes, in pitch or block-linear layout (`gpu/block_linear.h`), are
+     uploaded when the cache does not already hold them. The render pass loads the image, so
+     pixels the draw does not touch keep their values.
+   - The results are written into guest memory in the target's layout at the next
+     synchronisation point, or before anything else reads or writes that memory. The guest
+     finds the pixels where the GPU would have put them whenever it is allowed to look.
 3. **Vertex streams.**
    - For every vertex attribute the vertex program reads (recorded by the compiler as
      `CompiledShader::input_slots`), it reads `SET_VERTEX_ATTRIBUTE_A` and that attribute's
@@ -202,10 +204,44 @@ registers (`DrawCall::regs`). The renderer then carries out these steps for each
     - The renderer clears with `vkCmdClearAttachments` in a render pass, so values are converted
       to the target's format by the Vulkan driver.
 
-This first version uploads and reads back every target, and uploads every texture, on every
-draw and clear, and waits each time.
-That is correct but slow. Keeping surfaces on the GPU between draws belongs to the texture and
-surface cache (E3), and no performance figures are claimed for this version.
+### Surface cache (render targets, since 16 Dec 2026)
+
+`SurfaceCache` (`gpu/vk/surfaces.{h,cpp}`) keeps one Vulkan image per guest surface, identified
+by address space, address, colour or depth, format, size and layout (pitch, or block-linear
+block sizes).
+- **Shadow copy.** It keeps a copy of the guest bytes as NEXUS last uploaded or wrote back.
+- **Clean surfaces** are compared byte for byte with guest memory when used, and uploaded only
+  when they differ. A write by anyone (the CPU, DMA, the 2D engine, shaders writing global
+  memory) is therefore noticed without tracking it.
+- **Dirty surfaces.** After a draw or clear the targets are dirty: the image is newer than guest
+  memory, and nothing is read back. They are written back:
+  - at the GPU's synchronisation points: host and engine semaphore releases, syncpoint
+    increments (host methods, `INCREMENT_SYNC_POINT`, the submission's own increment) and the
+    end of `Gpu::Run`. On the console, too, the CPU sees GPU results only after synchronising
+    with the GPU;
+  - before any engine reads or writes guest memory over them. `gpu::AddressSpace` tells its
+    `AccessObserver` (the renderer) before every `Read`/`Write`, and that covers DMA, 2D,
+    inline-to-memory, semaphores and the renderer's own texture, vertex, index and constant
+    reads;
+  - before work whose shaders use global memory in place (that path does not go through
+    `Read`/`Write`).
+- **Aliasing.** Surfaces at overlapping addresses (another format or size) stay correct: using
+  one reads guest memory, which first writes back the other, and the comparison sees the
+  change.
+- **Kept images** get a barrier between one operation's attachment writes and the next
+  operation's reads and writes.
+- **Framebuffers** are cached by render pass, views and size.
+- **Lifetimes.**
+  - When an address space is destroyed, its surfaces are dropped (dirty ones are lost with it,
+    as the memory is gone).
+  - Clean surfaces not used by the current operation are evicted, least recently used first,
+    while the images exceed 1 GiB.
+  - The renderer detaches from the address spaces when it is destroyed.
+- **Copies.** Block-linear copies move 16-byte runs (contiguous inside a GOB) instead of single
+  pixels.
+- **Not cached yet:** textures (uploaded for every operation), and the operation's own
+  submission and wait (each draw is still one submission).
+- Measured: see `docs/PERFORMANCE.md` ("Surface cache").
 
 The 3D engine now also passes the shader compiler the real types:
 
@@ -441,6 +477,20 @@ memory back:
     - loads without the miss check fail the unmapped read (copies).
   - The compute and graphics shader fuzzers (about 3,000 and 500 random programs) still match
     the IR interpreter with the new table layout.
+- **Surface cache:** in one submission, a red clear of a pitch target; an inline-to-memory
+  write of one pixel into it (the dirty target must first be written back); a green scissored
+  clear (the changed guest bytes must be uploaded). Then, in a second submission, a CPU write of
+  one pixel and a blue scissored clear. Checked:
+  - every pixel region;
+  - one image created and reused;
+  - the write-back and upload counts;
+  - the surfaces dropped with their address space.
+
+  Mutation checks:
+  - an access hook that does not flush fails three checks;
+  - skipping the comparison with guest memory fails four checks, two of them in older tests
+    that rewrite guest memory between draws;
+  - no synchronisation at the end of a run fails most of the suite.
 - **Compute textures:** an 8x4 grid of 8x8 blocks; each thread fetches its texel of a 64x32
   block-linear RGBA8 texture with TLDS.LZ (handle through constant buffer 2 with the bindless
   slot) and stores the four floats with STG.128. Every component is checked. A cube map for

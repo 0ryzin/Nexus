@@ -60,6 +60,17 @@ private:
     bool used_[kSyncpointCount] = {};
 };
 
+class AddressSpace;
+// Told before any engine reads or writes guest memory through an address space (so that a renderer
+// can first write back results it still holds there), and when the address space goes away.
+class AccessObserver {
+public:
+    virtual ~AccessObserver() = default;
+    // False fails the access.
+    virtual bool BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size) = 0;
+    virtual void Destroyed(AddressSpace& as) = 0;
+};
+
 // A GPU virtual address space.
 class AddressSpace {
 public:
@@ -67,6 +78,14 @@ public:
     struct Mapping { u64 size = 0; std::shared_ptr<GuestMemory> memory; u64 cpu_addr = 0; u32 kind = 0; };
 
     AddressSpace();
+    ~AddressSpace();
+    AddressSpace(const AddressSpace&) = delete;
+    AddressSpace& operator=(const AddressSpace&) = delete;
+    // Unique in the process (never reused, unlike the object's address).
+    u64 id() const { return id_; }
+    // One observer (the renderer); null removes it.
+    void SetAccessObserver(AccessObserver* o) { observer_ = o; }
+    AccessObserver* access_observer() const { return observer_; }
     // nvhost-as-gpu's two regions: small pages (4 KiB) and big pages (big_page_size).
     const Region& small() const { return small_; }
     const Region& big() const { return big_; }
@@ -101,6 +120,8 @@ private:
     std::map<u64, Reservation> reservations_;
     std::map<u64, Mapping> mappings_;
     u64 generation_ = NextMapGeneration(); // unique in the process (common/guest_memory.h)
+    u64 id_ = NextMapGeneration();
+    AccessObserver* observer_ = nullptr;
 };
 
 // A GPFIFO entry (clb06f.h NVB06F_GP_ENTRY0/1): entry0 bit 0 FETCH (conditional), bits 31:2 GET
@@ -195,6 +216,8 @@ public:
     // and the renderer draws go to (none: draws stop the channel with a gap naming what is missing).
     std::shared_ptr<shader::ShaderCache> shader_cache;
     Renderer* renderer = nullptr;
+    // A synchronisation point for work in `as`: the renderer writes back what it still holds there.
+    std::string Synchronise(AddressSpace& as);
     std::mutex lock;
 
 private:

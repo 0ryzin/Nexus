@@ -1,10 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The render targets of one draw or clear: colour targets (SET_COLOR_TARGET_*, chosen by
-// SET_CT_SELECT) and the depth/stencil target (SET_ZT_*), read from guest memory into Vulkan
-// images before the operation and written back to guest memory after it, in the guest's layout
-// (pitch or block-linear) and format. Original NEXUS code; register sources in renderer.cpp.
+// Render targets: colour targets (SET_COLOR_TARGET_*, chosen by SET_CT_SELECT) and the
+// depth/stencil target (SET_ZT_*), kept as Vulkan images between operations. Original NEXUS code;
+// register sources in surfaces.cpp.
+//
+// The surface cache (since 16 Dec 2026). A guest surface (address space, address, kind, format,
+// size and layout) keeps one Vulkan image across draws and clears. What NEXUS knows of the guest
+// bytes is kept as a shadow copy:
+// - a surface that is not dirty is compared byte for byte with guest memory when it is used; it is
+//   uploaded only when they differ (any writer, the CPU included, is noticed without being tracked);
+// - after a draw or clear the surface is dirty: the image is newer than guest memory, and it is
+//   written back only when something may look at guest memory: at the GPU's synchronisation points
+//   (semaphore releases, syncpoint increments, the end of a submission's work), and before any
+//   GPU engine or the renderer itself reads or writes guest memory overlapping it (the address
+//   space's access hook, gpu/gpu.h). On the console, too, the CPU sees GPU results only after
+//   synchronising with the GPU.
+// - Two surfaces at overlapping addresses (another format or size) stay correct: using one reads
+//   guest memory, which first writes back the other if it is dirty, and the comparison then sees
+//   the change.
 #pragma once
 
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -27,8 +43,8 @@ struct ColorSurface {
     bool pitch = false;
     u32 pitch_bytes = 0;
     BlockLinear bl;
-    std::vector<u8> guest;
     u64 GuestOffset(u32 x, u32 y) const { return pitch ? u64{y} * pitch_bytes + u64{x} * bpp : bl.Offset(x * bpp, y); }
+    u64 GuestBytes() const { return pitch ? u64{pitch_bytes} * height : bl.size(); }
 };
 
 // Depth formats: the guest packs depth and stencil in one word; Vulkan keeps them as two aspects.
@@ -49,24 +65,96 @@ struct DepthSurface {
     bool z24_as_float = false; // a 24-bit guest depth kept in a 32-bit float image (no D24 on the device)
     u32 bpp = 0, width = 0, height = 0;
     BlockLinear bl;
-    std::vector<u8> guest;
+    u64 GuestBytes() const { return bl.size(); }
 };
 
+// One cached guest surface.
+struct CachedSurface {
+    bool is_depth = false;
+    ColorSurface color;
+    DepthSurface depth;
+    u64 as_id = 0, address = 0, bytes = 0; // guest range
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImageAspectFlags aspect = 0;
+    u32 width = 0, height = 0;
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkDeviceSize image_size = 0;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    std::vector<u8> shadow;  // the guest bytes as NEXUS last uploaded or wrote back
+    bool known = false;      // `shadow` holds them
+    bool dirty = false;      // the image is newer than guest memory
+    u64 last_use = 0;
+    // during one operation
+    bool upload = false;
+    VkDeviceSize staging_offset = 0, stencil_offset = 0;
+};
+
+class SurfaceCache {
+public:
+    explicit SurfaceCache(Device& dev) : dev_(dev) {}
+    ~SurfaceCache();
+    SurfaceCache(const SurfaceCache&) = delete;
+    SurfaceCache& operator=(const SurfaceCache&) = delete;
+
+    // The cached surface for a description in address space `as_id`, created when new.
+    std::string Get(u64 as_id, const ColorSurface& c, CachedSurface*& out);
+    std::string Get(u64 as_id, const DepthSurface& z, CachedSurface*& out);
+    // A framebuffer for `pass` over the surfaces' views (cached).
+    std::string Framebuffer(VkRenderPass pass, const std::vector<CachedSurface*>& s, u32 w, u32 h, VkFramebuffer& out);
+    // Writes back the dirty surfaces of `as` that overlap [lo, hi) (all of them by default).
+    std::string Flush(AddressSpace& as, u64 lo = 0, u64 hi = ~u64{0});
+    bool any_dirty() const { return dirty_count_ != 0; }
+    bool flushing() const { return flushing_; }
+    // Drops every surface of an address space that is going away (dirty ones are lost with it).
+    void Forget(u64 as_id);
+    // Starts an operation: surfaces used from here on are kept from eviction until the next one.
+    void BeginOperation() { ++serial_; }
+    // Evicts the least recently used clean surfaces while the images exceed the budget.
+    void Trim();
+
+    struct Stats {
+        u64 created = 0, reused = 0;          // Get: new images, cache hits
+        u64 uploads = 0, unchanged = 0;       // clean surfaces whose guest bytes differed / matched
+        u64 write_backs = 0, flushes = 0;     // surfaces written back; Flush calls that wrote any
+        u64 evictions = 0;
+        size_t surfaces = 0;
+        u64 image_bytes = 0;
+    };
+    Stats stats() const;
+    void MarkDirty(CachedSurface* s) { if (!s->dirty) { s->dirty = true; ++dirty_count_; } }
+    void CountCompare(bool changed) { changed ? ++stats_.uploads : ++stats_.unchanged; }
+
+    static constexpr u64 kBudget = u64{1} << 30; // image memory kept for clean surfaces (1 GiB)
+
+private:
+    std::string Create(CachedSurface& s);
+    void DestroySurface(CachedSurface& s);
+    Device& dev_;
+    std::map<std::vector<u64>, std::unique_ptr<CachedSurface>> surfaces_;
+    std::map<std::vector<u64>, VkFramebuffer> framebuffers_; // (pass, views..., w, h)
+    u64 serial_ = 0, dirty_count_ = 0, image_bytes_ = 0;
+    bool flushing_ = false;
+    Stats stats_;
+};
+
+// The render targets of one draw or clear.
 class SurfaceSet {
 public:
-    explicit SurfaceSet(Device& dev) : dev_(dev) {}
+    SurfaceSet(Device& dev, SurfaceCache& cache) : dev_(dev), cache_(cache) {}
     ~SurfaceSet() { Destroy(); }
     SurfaceSet(const SurfaceSet&) = delete;
     SurfaceSet& operator=(const SurfaceSet&) = delete;
 
     // Reads the targets the registers describe: colour targets at the CT_SELECT positions in
     // `positions` (all of them when empty and `all_colors`), and the depth target when `depth`.
-    std::string Read(const u32* regs, AddressSpace& as, bool all_colors, const std::vector<u32>& positions, bool depth);
-    // Creates the images, the staging buffer and the framebuffer for `render_pass`.
-    std::string Create(VkRenderPass render_pass);
-    void RecordUpload(VkCommandBuffer cmd);   // staging -> images, then attachment layouts
-    void RecordReadback(VkCommandBuffer cmd); // images -> staging
-    std::string WriteBack(AddressSpace& as);  // staging -> guest memory
+    std::string Read(const u32* regs, bool all_colors, const std::vector<u32>& positions, bool depth);
+    // Finds the cached images, compares clean ones with guest memory and stages the ones that
+    // changed, and gets the framebuffer for `render_pass`.
+    std::string Acquire(AddressSpace& as, u64 as_id, VkRenderPass render_pass);
+    void RecordUpload(VkCommandBuffer cmd);   // changed surfaces uploaded; every surface ready to render to
+    void Written();                           // after the operation: the targets are dirty
     void Destroy();
 
     std::vector<ColorSurface> colors;
@@ -74,16 +162,14 @@ public:
     DepthSurface depth;
     u32 width = 0, height = 0;               // framebuffer: the smallest target
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    u64 uploaded_bytes = 0;                  // this operation's uploads
 
 private:
-    struct Image { VkImage image = VK_NULL_HANDLE; VkDeviceMemory memory = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; };
-    std::string MakeImage(VkFormat format, u32 w, u32 h, VkImageUsageFlags usage, VkImageAspectFlags aspect, Image& out);
     Device& dev_;
-    std::vector<Image> color_images_;
-    Image depth_image_;
+    SurfaceCache& cache_;
+    std::vector<CachedSurface*> color_surfaces_;
+    CachedSurface* depth_surface_ = nullptr;
     Device::Buffer staging_;
-    std::vector<VkDeviceSize> color_offset_;
-    VkDeviceSize depth_offset_ = 0, stencil_offset_ = 0;
 };
 
 } // namespace nexus::gpu::vk

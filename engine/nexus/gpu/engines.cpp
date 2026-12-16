@@ -130,6 +130,7 @@ Exec InlineToMemory::Flush(const std::array<u32, 0x1000>& regs, Ctx& c) {
     // completion: 0 flush disabled, 1 flush only, 2 release the semaphore at SET_I2M_SEMAPHORE_A/B/C
     const u32 completion = Bits(launch, 5, 4);
     if (completion == 2) {
+        if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
         const u64 sa = (u64{R(0x1DC) & 0xFF} << 32) | R(0x1E0);
         const bool one_word = Bits(launch, 12, 12);
         if (Bits(launch, 1, 1)) { // reduction
@@ -479,6 +480,7 @@ private:
         case 0x2C8: { // INCREMENT_SYNC_POINT: INDEX 11:0
             const u32 id = Bits(v, 11, 0);
             if (!c.gpu.syncpoints.Valid(id)) return c.Gap("GPU channel error: INCREMENT_SYNC_POINT " + std::to_string(id));
+            if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
             c.gpu.syncpoints.Increment(id);
             return Exec::Done;
         }
@@ -576,6 +578,7 @@ private:
         const u32 payload = regs_[0x1B08 / 4], op = Bits(v, 1, 0), report = Bits(v, 27, 23);
         if (op == 0) {
             if (report != 0) return c.Gap("3D report " + std::to_string(report) + " (rendering counters need the renderer)");
+            if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
             if (!semaphore::Release(c.gpu, c.as, addr, payload, !Bits(v, 28, 28)))
                 return c.Gap("GPU channel error: report semaphore at unmapped GPU address " + Hex(addr));
             return Exec::Done;
@@ -694,6 +697,7 @@ private:
             if (!F(r.enable, r.enable)) continue;
             if (F(r.red, r.red)) return c.Gap("compute launch: a semaphore release with a reduction");
             const u64 addr = (u64{F(r.up_hi, r.up_lo)} << 32) | F(r.lo_hi, r.lo_lo);
+            if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
             if (!semaphore::Release(c.gpu, c.as, addr, F(r.pay_hi, r.pay_lo), F(r.size, r.size) == 0))
                 return c.Gap("GPU channel error: compute semaphore release at unmapped GPU address " + Hex(addr));
         }
@@ -894,6 +898,7 @@ private:
                 if (red > 7) return c.Gap("copy semaphore reduction " + std::to_string(red));
                 ok = semaphore::Reduce(c.as, sa, R(0x248), red, !Bits(v, 18, 18));
             } else {
+                if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
                 ok = semaphore::Release(c.gpu, c.as, sa, R(0x248), st == 2);
             }
             if (!ok) return c.Gap("GPU channel error: copy semaphore at unmapped GPU address " + Hex(sa));

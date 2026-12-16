@@ -18,6 +18,7 @@
 #include <cstdio>
 
 #include "gpu/gpu.h"
+#include "gpu/renderer.h"
 
 namespace nexus::gpu {
 
@@ -62,6 +63,7 @@ Exec HostMethod(u32 method, u32 value, Ctx& c) {
             if (op == 4) return static_cast<i32>(cur - payload) >= 0 ? Exec::Done : Exec::Blocked;
             return (cur & payload) ? Exec::Done : Exec::Blocked;
         case 2: // RELEASE: 16-byte form {payload, 0, timestamp} unless RELEASE_SIZE is 4 bytes
+            if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
             if (!semaphore::Release(c.gpu, c.as, addr, payload, !four_byte))
                 return c.Gap("GPU channel error: semaphore release at unmapped GPU address " + Hex(addr));
             return Exec::Done;
@@ -86,7 +88,11 @@ Exec HostMethod(u32 method, u32 value, Ctx& c) {
     case 0x074: { // SYNCPOINTB: OPERATION 1:0 (0 wait, 1 incr), WAIT_SWITCH 4, SYNCPT_INDEX 15:8 (cla26f.h)
         const u32 op = value & 3, id = (value >> 8) & 0xFF;
         if (!c.gpu.syncpoints.Valid(id)) return c.Gap("GPU channel error: SYNCPOINTB with syncpoint " + std::to_string(id));
-        if (op == 1) { c.gpu.syncpoints.Increment(id); return Exec::Done; }
+        if (op == 1) {
+            if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
+            c.gpu.syncpoints.Increment(id);
+            return Exec::Done;
+        }
         if (op == 0) return c.gpu.syncpoints.Reached(id, ch.syncpoint_payload) ? Exec::Done : Exec::Blocked;
         return c.Gap("SYNCPOINTB operation " + std::to_string(op) + " (wait base)");
     }
@@ -143,8 +149,18 @@ bool Gpu::Run(std::string& gap) {
             progress |= p;
         }
     }
+    // the end of the submitted work: a synchronisation point for every channel
+    for (Channel* ch : channels_)
+        if (ch->address_space && ch->error.empty())
+            if (std::string e = Synchronise(*ch->address_space); !e.empty()) {
+                gap = e;
+                ch->error = e;
+                return false;
+            }
     return true;
 }
+
+std::string Gpu::Synchronise(AddressSpace& as) { return renderer ? renderer->Flush(as) : std::string(); }
 
 Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
     if (!ch.address_space) return Exec::Done;
@@ -157,6 +173,7 @@ Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
             WorkItem w = ch.queue.front();
             if (w.increment_syncpoint) {
                 ch.queue.pop_front();
+                if (std::string e = Synchronise(*ch.address_space); !e.empty()) return stop(e);
                 syncpoints.Increment(w.increment_syncpoint);
                 progress = true;
                 continue;

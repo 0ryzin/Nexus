@@ -32,7 +32,10 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   compute work that reads textures. Compute work is checked against the graphics card's limits
   before it is sent, and very large grids are split into parts the card accepts. Shaders now
   read and write the game's memory where it is, with no size limit and no copying, on graphics
-  drivers that allow it (others still copy, without the old 64 MiB limit). Culling is
+  drivers that allow it (others still copy, without the old 64 MiB limit). Render targets now
+  stay on the graphics card between draws and are written back only when the game may look at
+  them: 50 draws to a 1280x720 target went from about 19 ms each to about 3 ms on the software
+  driver used for testing. Culling is
   not done yet. Anything the renderer cannot draw yet
   stops with a message naming it. Tested only on a software Vulkan driver.
 

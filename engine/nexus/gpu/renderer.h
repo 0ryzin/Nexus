@@ -73,6 +73,10 @@ public:
     // Carries out the draw. Returns an empty string, or what NEXUS cannot do yet (the channel then
     // stops with that gap).
     virtual std::string Draw(const DrawCall& draw, AddressSpace& as) = 0;
+    // Writes results the renderer still holds (render targets newer than guest memory) to guest
+    // memory. Called at the GPU's synchronisation points: semaphore releases, syncpoint increments
+    // and the end of a submission's work.
+    virtual std::string Flush(AddressSpace& as) { (void)as; return {}; }
 };
 
 } // namespace nexus::gpu

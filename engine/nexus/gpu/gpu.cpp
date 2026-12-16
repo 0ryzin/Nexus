@@ -34,6 +34,9 @@ u64 AlignUp(u64 v, u64 a) { return (v + a - 1) / a * a; }
 // 64 MiB to 16 GiB, big pages (128 KiB, the big_page_size GetCharacteristics reports) from 16 GiB
 // to the 40-bit limit. Address 0 stays unmapped so a null GPU pointer faults.
 AddressSpace::AddressSpace() { Configure(0x20000, 0x0400'0000, 0x4'0000'0000, kVaLimit); initialized_ = false; }
+AddressSpace::~AddressSpace() {
+    if (observer_) observer_->Destroyed(*this);
+}
 
 bool AddressSpace::Configure(u32 big_page_size, u64 va_start, u64 va_split, u64 va_end) {
     if (big_page_size != 0x10000 && big_page_size != 0x20000) return false; // available_big_page_sizes 0x30000
@@ -135,6 +138,7 @@ const AddressSpace::Mapping* AddressSpace::Find(u64 gpu_addr, u64* base) const {
 }
 
 bool AddressSpace::Read(u64 gpu_addr, void* dst, size_t n) const {
+    if (observer_ && n && !observer_->BeforeAccess(const_cast<AddressSpace&>(*this), gpu_addr, n)) return false;
     u8* out = static_cast<u8*>(dst);
     while (n) {
         u64 base = 0;
@@ -148,6 +152,7 @@ bool AddressSpace::Read(u64 gpu_addr, void* dst, size_t n) const {
 }
 
 bool AddressSpace::Write(u64 gpu_addr, const void* src, size_t n) const {
+    if (observer_ && n && !observer_->BeforeAccess(const_cast<AddressSpace&>(*this), gpu_addr, n)) return false;
     const u8* in = static_cast<const u8*>(src);
     while (n) {
         u64 base = 0;

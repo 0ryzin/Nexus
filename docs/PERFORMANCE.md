@@ -389,3 +389,28 @@ classification is per instruction.
   nothing.
 - **Not measured.** A discrete GPU reads imported host memory over PCIe, so shader accesses there
   are slower than to video memory. That trade-off has not been measured on hardware.
+
+## Surface cache (16 Dec 2026, NEXUS's own Vulkan renderer, measured)
+
+- **Setup.** `test_vk_renderer` with `NEXUS_BENCH=1`, three runs each.
+  - Target: 1280x720 block-linear RGBA8 (blocks of 16 GOBs).
+  - Draws: full-screen triangles.
+  - Two measurements: 50 draws in one submission (time per draw), and 20 submissions of one
+    draw each (time per submission).
+- **Machine.** Lavapipe on a 2-core Intel Xeon at 2.1 GHz (Linux container). These are not
+  GPU-hardware numbers.
+
+| | Before (per-draw upload, read-back and write-back) | After (surface cache) |
+|---|---|---|
+| Per draw, 50 draws in one submission | 18.9–19.9 ms | 2.5–3.1 ms |
+| Per submission of one draw | 19.1–26.7 ms | 8.4–9.5 ms |
+
+- **Where the time went before** (temporary timers, one run; not committed), per draw:
+  - 4.4–6.8 ms creating the images and filling the staging buffer, pixel by pixel;
+  - 5.5–5.8 ms in the submission (upload, draw, read-back, wait);
+  - 4.4–6.7 ms writing back pixel by pixel.
+- **After.** Within a submission, a draw costs its own submission and wait. Each submission's
+  end still writes the target back (a synchronisation point), now in 16-byte runs. A clean
+  target whose guest bytes did not change is compared, not uploaded.
+- **Still per operation:** one submission and wait per draw, and texture uploads. Batching draws
+  into one submission is the next step.

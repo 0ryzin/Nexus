@@ -541,6 +541,84 @@ int main() {
         CHECK(count == kW * kH, "atomic add per pixel written back: %u of %u", count, kW * kH);
     }
 
+    { // 25: the surface cache (gpu/vk/surfaces.h). A pitch RGBA8 target, all in one submission: a red clear;
+      // an inline-to-memory write of one pixel into the (dirty) target, which must first write the clear
+      // back; a green clear of a scissored rectangle, which must see the changed guest bytes and upload
+      // them. Then, between submissions, a CPU write of one pixel and a blue scissored clear, which must
+      // keep it. The image is created once and reused; the address space's surfaces go with it.
+        const vk::SurfaceCache::Stats st0 = renderer.surface_cache().stats();
+        vk::SurfaceCache::Stats st2;
+        {
+            Rig r(&renderer);
+            r.Setup(colours, 1.0f);
+            r.Target(0xD5, true, kW * 4);
+            auto clear = [&](float R, float G, float B, int x0 = -1, int x1 = 0) {
+                r.ClearValues(R, G, B, 1, 0, 0);
+                if (x0 >= 0) {
+                    r.Inc(0x0E00, {1});
+                    r.Inc(0x0E04, {u32(x0) | (u32(x1) << 16)});
+                    r.Inc(0x0E08, {0u | (8u << 16)});
+                }
+                r.Inc(0x10F8, {x0 >= 0 ? 0x100u : 0u});
+                r.Inc(0x19D0, {0x3C}); // CLEAR_SURFACE: R, G, B, A of target 0
+            };
+            auto px = [&](u32 x, u32 y) { u32 v = 0; r.Get(kTarget + (u64{y} * kW + x) * 4, &v, 4); return v; };
+            clear(1, 0, 0);
+            r.Inc(0x0180, {4, 1, u32(kTarget >> 32), u32(kTarget), kW * 4}); // inline to memory: 4 bytes at pixel (0, 0)
+            r.Inc(0x01B0, {1});
+            r.Inc(0x01B4, {0x11223344});
+            clear(0, 1, 0, 8, 16);
+            CHECK(r.Submit(gap), "surface cache: clears and an inline write in one submission: %s", gap.c_str());
+            const vk::SurfaceCache::Stats st1 = renderer.surface_cache().stats();
+            CHECK(px(0, 0) == 0x11223344 && px(10, 2) == 0xFF00FF00 && px(30, 20) == 0xFF0000FF && px(10, 20) == 0xFF0000FF,
+                  "surface cache: the inline write kept between two clears (%08x %08x %08x)", px(0, 0), px(10, 2), px(30, 20));
+            CHECK(st1.created == st0.created + 1 && st1.write_backs >= st0.write_backs + 2 && st1.uploads >= st0.uploads + 2,
+                  "surface cache: one image, written back before the inline write and at the end, uploaded again after it (created %llu, write-backs %llu, uploads %llu)",
+                  (unsigned long long)(st1.created - st0.created), (unsigned long long)(st1.write_backs - st0.write_backs), (unsigned long long)(st1.uploads - st0.uploads));
+            const u32 cpu = 0xAABBCCDD;
+            r.Put(kTarget + 4, &cpu, 4);
+            clear(0, 0, 1, 32, 40);
+            CHECK(r.Submit(gap), "surface cache: a second submission: %s", gap.c_str());
+            st2 = renderer.surface_cache().stats();
+            CHECK(px(1, 0) == 0xAABBCCDD && px(34, 2) == 0xFFFF0000 && px(10, 2) == 0xFF00FF00 && px(0, 0) == 0x11223344,
+                  "surface cache: a CPU write between submissions kept (%08x %08x %08x)", px(1, 0), px(34, 2), px(10, 2));
+            CHECK(st2.created == st1.created && st2.reused > st1.reused, "surface cache: the image reused");
+        }
+        CHECK(renderer.surface_cache().stats().surfaces < st2.surfaces, "surface cache: an address space's surfaces dropped with it");
+    }
+
+    // Surface benchmark (NEXUS_BENCH only; printed, not checked): a 1280x720 block-linear RGBA8
+    // target (blocks of 16 GOBs), full-screen triangles: 50 draws in one submission, and 20
+    // submissions of one draw each. Measures what a draw costs with the render target round trip.
+    if (std::getenv("NEXUS_BENCH")) {
+        constexpr u64 kGpu3 = 0x300000000ull, kCpu3 = 0x20000000ull;
+        constexpr u32 W = 1280, H = 720;
+        Rig r(&renderer);
+        r.Setup(colours, 1.0f);
+        auto big = std::make_shared<FlatMemory>(kCpu3, 4u << 20);
+        AddressSpace& as = *r.ch.address_space;
+        as.Reserve(4u << 20, 0x20000, 0, true, kGpu3);
+        as.Map(big, kCpu3, 4u << 20, 0x20000, 0, true, kGpu3);
+        r.Inc(0x121C, {1});
+        r.Inc(0x0800, {u32(kGpu3 >> 32), u32(kGpu3), W, H, 0xD5, 4u << 4});
+        r.Inc(0x0A00, {Fb(W / 2.0f), Fb(H / 2.0f), Fb(1.0f), Fb(W / 2.0f), Fb(H / 2.0f), Fb(0.0f)});
+        r.Inc(0x0FF4, {W << 16, H << 16});
+        CHECK(r.Submit(gap), "bench setup: %s", gap.c_str());
+        auto now = [] { return std::chrono::steady_clock::now(); };
+        auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        const u64 d0 = renderer.draws();
+        auto t0 = now();
+        for (int k = 0; k < 50; ++k) r.Draw();
+        CHECK(r.Submit(gap), "bench: 50 draws: %s", gap.c_str());
+        auto t1 = now();
+        for (int k = 0; k < 20; ++k) { r.Draw(); CHECK(r.Submit(gap), "bench: one draw: %s", gap.c_str()); }
+        auto t2 = now();
+        u32 px = 0;
+        big->Read(kCpu3, &px, 4, Access::Read);
+        std::printf("bench: 1280x720 block-linear RGBA8: %.2f ms per draw (50 in one submission), %.2f ms per submission of one draw (%llu draws; first pixel %08x)\n",
+                    ms(t0, t1) / 50, ms(t1, t2) / 20, (unsigned long long)(renderer.draws() - d0), px);
+    }
+
     { // 21: a compute launch (MAXWELL_COMPUTE_B, QMD 01_07): 64 threads load in[i] through a base pointer in
       // constant buffer 0, store it to shared memory, wait at BAR.SYNC, and write their neighbour's word
       // (shared[i + 1]; the last thread reads past the 256 declared bytes: 0) to out[i] = base + 256 + 4i
