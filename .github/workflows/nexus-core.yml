@@ -123,7 +123,7 @@ jobs:
       - name: Build
         run: |
           cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target test_shader_spirv test_shader_graphics test_shader_textures shader_fuzz shader_fuzz_graphics vk_shader_run vk_graphics_run
+          cmake --build build --target test_shader_spirv test_shader_graphics test_shader_textures shader_tex_fuzz vk_texture_run shader_fuzz shader_fuzz_graphics vk_shader_run vk_graphics_run
       - name: spirv-val on the unit-test modules
         run: |
           mkdir -p spv
@@ -158,6 +158,16 @@ jobs:
             n=0; for f in gzp/*.spv gz/*.spv; do spirv-val --target-env vulkan1.1 "$f" || { echo "invalid: $f"; exit 1; }; n=$((n+1)); done
             echo "seed $seed: $n modules valid"
             build/vk_graphics_run gz 500
+          done
+      - name: Texture instructions on fixture textures, spirv-val and lavapipe against the IR interpreter
+        run: |
+          export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          for seed in 1 2; do
+            rm -rf tx && mkdir tx
+            build/shader_tex_fuzz tx 400 $seed
+            n=0; for f in tx/*.spv; do spirv-val --target-env vulkan1.1 "$f" || { echo "invalid: $f"; exit 1; }; n=$((n+1)); done
+            echo "seed $seed: $n modules valid"
+            build/vk_texture_run tx 400
           done
 
   # Real Maxwell programs from the GLSL samples in tests/shader_samples/glsl, compiled by UAM (the
