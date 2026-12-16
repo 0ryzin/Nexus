@@ -11,14 +11,14 @@ const char* OpcodeName(Opcode op) {
 #define N(x) case Opcode::x: return #x;
     N(Imm) N(GetReg) N(SetReg) N(GetPred) N(SetPred) N(GetCbuf) N(GetInput) N(SetOutput) N(FAdd) N(FMul) N(FFma) N(FMin) N(FMax) N(FNeg) N(FAbs)
     N(FSaturate) N(FRcp) N(FRsq) N(FLog2) N(FSqrt) N(FSin) N(FCos) N(FExp2) N(FCmp) N(IAdd) N(INeg) N(And) N(Or) N(Xor) N(Not) N(Shl) N(ShrU) N(ShrS)
-    N(ICmp) N(IMul) N(Popc) N(FindMsb) N(CvtSToF) N(CvtUToF) N(CvtFToS) N(CvtFToU) N(FRound) N(BitcastToF32) N(BitcastToU32) N(Select) N(LAnd) N(LOr) N(LXor) N(LNot)
+    N(ICmp) N(IMul) N(Popc) N(FindMsb) N(CvtSToF) N(CvtUToF) N(CvtFToS) N(CvtFToU) N(FRound) N(BitcastToF32) N(BitcastToU32) N(Select) N(LAnd) N(LOr) N(LXor) N(LNot) N(Tex) N(TexComp)
 #undef N
     }
     return "?";
 }
 
 std::string Dump(const Program& p) {
-    static const char* types[] = {"void", "u1", "u32", "f32"};
+    static const char* types[] = {"void", "u1", "u32", "f32", "v4"};
     static const char* ends[] = {"fallthrough", "jump", "condjump", "exit", "condexit", "kill", "condkill"};
     std::string out;
     char line[160];

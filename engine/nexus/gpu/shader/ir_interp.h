@@ -8,6 +8,7 @@
 // computed exactly; the hardware's are approximate, so comparisons against them need a tolerance.
 #pragma once
 
+#include <array>
 #include <functional>
 #include <map>
 #include <string>
@@ -28,6 +29,10 @@ struct ThreadState {
     // Stage inputs (address, InputMode) -> bits; unset reads as 0. Outputs written (address -> bits).
     std::function<u32(u32 address, u32 mode)> input;
     std::map<u32, u32> outputs;
+    // Texture operations: the operation and its argument bits (TexInfo gives their meaning) ->
+    // the four result components. Unset returns zeros. Results count as exact unless an argument
+    // is not (a test's texture model decides what the hardware would return).
+    std::function<std::array<u32, 4>(const TexInfo& op, const u32* args)> texture;
     // Denormal inputs and results of float arithmetic and comparisons become zero (sign kept),
     // as on a device running modules emitted with DenormMode::Flush. Bit operations (negate,
     // absolute value), moves and selects are not affected.

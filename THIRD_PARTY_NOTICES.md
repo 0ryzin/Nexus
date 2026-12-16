@@ -55,6 +55,15 @@ built by the `nexus-core` CI workflow and in development workspaces only to test
 instruction decoder against. It is not part of the repository or of any NEXUS build, and no
 envytools code is included, linked or wrapped (details in `docs/stage2/SHADERS.md`).
 
+UAM, devkitPro's deko3d shader compiler (zlib licence for its own code; it contains Mesa's GLSL
+front end and nouveau's code generator under the MIT licence; commit
+`5a5afc2bae8b55409ab36ba45be63fcb73f68993`), is built by the `nexus-core` CI workflow only, to
+compile NEXUS's own GLSL test sources (`engine/nexus/tests/shader_samples/glsl`) into Maxwell
+binaries for regression tests. It is not part of the repository or of any NEXUS build. Its copy
+of nouveau's Maxwell code generator was read for hardware facts (texture operand register
+layouts, the pixel depth output register); no code was copied (details in
+`docs/stage2/SHADERS.md`, "Textures").
+
 ## NEXUS screen-recording module (`nexus_capture.dll`)
 
 Original NEXUS code (`capture/`, GPL-3.0-or-later). It uses only operating-system components of

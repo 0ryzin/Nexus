@@ -36,13 +36,15 @@ struct StageInterface {
     std::array<AttrType, 32> vertex_input{};   // generic vertex inputs 0..31
     std::array<AttrType, 8> color_output{};    // render targets 0..7
     u32 cbuf_binding_base = 0;                 // constant buffer i at binding base + i (set 0)
+    u32 texture_binding_base = 32;             // the k-th texture handle used (ascending) at base + k (set 0)
 };
 
 enum class SpirvStage {
     // Test entry point: a compute shader with one invocation. Binding 0 (set 0) is a storage
     // buffer { uint r[256]; uint p[8]; uint result; }: registers and predicates are loaded from
     // it, the program runs, and they are written back with result = 1 (exit) or 2 (kill).
-    // Constant buffer i is a uniform buffer { uvec4 data[4096]; } at binding 1 + i.
+    // Constant buffer i is a uniform buffer { uvec4 data[4096]; } at binding 1 + i; the k-th
+    // texture handle used (ascending) a combined image and sampler at binding 19 + k.
     TestCompute,
     // Vertex shader: generic inputs at Location = attribute slot (vec4 of StageInterface type),
     // vertex and instance index; outputs Position, PointSize, ClipDistance[8] and each generic
@@ -50,7 +52,7 @@ enum class SpirvStage {
     Vertex,
     // Pixel shader: FragCoord, generic input components as floats at Location/Component with the
     // header's interpolation (Flat for constant, NoPerspective, Centroid); colour outputs at
-    // Location = render target; SampleMask. KIL becomes OpKill.
+    // Location = render target; SampleMask; FragDepth (DepthReplacing). KIL becomes OpKill.
     Fragment,
 };
 

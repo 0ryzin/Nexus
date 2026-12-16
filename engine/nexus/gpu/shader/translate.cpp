@@ -564,7 +564,7 @@ public:
         if (sample == 3) return Unsupported("IPA sample mode 3");
         if (insn_.Bits(47, 3) != 7 || insn_.Bit(50)) return Unsupported("IPA with a predicate operand other than PT");
         const u32 addr = insn_.Bits(28, 10);
-        const u32 centroid = sample == 1 ? InCentroid : 0;
+        const u32 centroid = sample == 1 ? static_cast<u32>(InCentroid) : 0u;
         u32 v;
         if (addr >= 0x70 && addr < 0x80 && addr % 4 == 0) {
             v = Input(addr, InFragCoord, Type::F32);
@@ -617,6 +617,261 @@ public:
         const u32 v = Emit(sign ? Opcode::ShrS : Opcode::ShrU, Type::U32, {up, ImmU(half ? 16u : 24u)});
         SetReg(insn_.rd, v);
         return true;
+    }
+
+
+    // ---- textures -----------------------------------------------------------------------------
+    // Operand and destination layouts are the hardware's (envydis gives the fields; nouveau's
+    // Maxwell code generator, read in UAM's copy of it, how the registers are filled:
+    // docs/stage2/SHADERS.md, "Textures").
+    bool IsPixel() const { return hdr_ && hdr_->shader_type == ShaderType::Pixel; }
+    u32 RegAt(u32 base, u32 k) { return base == 255 || base + k >= 255 ? ImmU(0) : Reg(base + k); }
+    // The first texture use of a handle fixes its image type; a different use is refused.
+    bool UseTexture(const TexInfo& t) {
+        if (t.kind == TexKind::QuerySize) return true; // resolved in Finish()
+        TexBinding b{t.dim, t.array, t.shadow};
+        auto [it, fresh] = p_.textures.emplace(t.handle, b);
+        if (!fresh && (it->second.dim != b.dim || it->second.array != b.array || it->second.shadow != b.shadow))
+            return Unsupported("texture " + std::to_string(t.handle) + " used as two different image types");
+        return true;
+    }
+    // Emits the operation; args: coordinates then the optional ones in TexInfo's order.
+    u32 EmitTex(TexInfo t, const std::vector<u32>& coords, std::optional<u32> layer, std::optional<u32> lod, std::optional<u32> dref) {
+        std::vector<u32> a = coords;
+        if (layer) { t.array_arg = static_cast<i8>(a.size()); a.push_back(U(Emit(Opcode::And, Type::U32, {U(*layer), ImmU(0xFFFF)}))); }
+        if (lod) { t.lod_arg = static_cast<i8>(a.size()); a.push_back(*lod); }
+        if (dref) { t.dref_arg = static_cast<i8>(a.size()); a.push_back(F(*dref)); }
+        p_.tex.push_back(t);
+        Inst in;
+        in.op = Opcode::Tex;
+        in.type = Type::V4;
+        in.imm = static_cast<u32>(p_.tex.size() - 1);
+        in.guest_offset = offset_;
+        for (u32 x : a) in.args[in.nargs++] = x;
+        p_.insts.push_back(in);
+        const u32 id = static_cast<u32>(p_.insts.size() - 1);
+        block_->code.push_back(id);
+        return id;
+    }
+    u32 Comp(u32 tex, u32 c) { return Emit(Opcode::TexComp, Type::U32, {tex}, c); }
+    bool TexCommon(TexInfo& t, bool ndv_bit, bool half_results) {
+        if (half_results) return Unsupported("half-precision results");
+        if (t.lod == TexLod::Bias && !IsPixel()) return Unsupported("LOD bias outside a pixel shader");
+        if (t.lod == TexLod::Implicit && t.kind == TexKind::Sample && !IsPixel())
+            p_.notes.push_back(std::string(OpName(insn_.op)) + " at " + Hex(offset_) + ": implicit LOD outside a pixel shader sampled at level 0");
+        (void)ndv_bit;
+        return UseTexture(t);
+    }
+    // Scalar forms (TEXS, TLDS, TLD4S): sources fill ra (and ra+1 when there are three or more),
+    // then rb, rb+1. Results: the first two components to rd, rd+1, the others to the register at
+    // bits 28..35 and the one after it.
+    std::vector<u32> ScalarSources(u32 n) {
+        const u32 ra = insn_.Bits(8, 8), rb = insn_.Bits(20, 8);
+        if (n == 1) return {RegAt(ra, 0)};
+        if (n == 2) return {RegAt(ra, 0), RegAt(rb, 0)};
+        if (n == 3) return {RegAt(ra, 0), RegAt(ra, 1), RegAt(rb, 0)};
+        return {RegAt(ra, 0), RegAt(ra, 1), RegAt(rb, 0), RegAt(rb, 1)};
+    }
+    void ScalarResults(u32 tex, const std::vector<u32>& comps) {
+        const u32 rd = insn_.Bits(0, 8), rd2 = insn_.Bits(28, 8);
+        std::vector<u32> vals;
+        for (u32 c : comps) vals.push_back(Comp(tex, c)); // all read before any register is written
+        for (size_t k = 0; k < vals.size(); ++k) {
+            const u32 base = k < 2 ? rd : rd2, r = base == 255 ? 255 : base + static_cast<u32>(k % 2);
+            SetReg(r > 255 ? 255 : r, vals[k]);
+        }
+    }
+    // Components of TEXS and TLDS (bits 50..52; the table depends on whether a second
+    // destination is given).
+    bool ScalarMask(std::vector<u32>& comps) {
+        const u32 sel = insn_.Bits(50, 3);
+        static const std::vector<u32> one_two[8] = {{0}, {1}, {2}, {3}, {0, 1}, {0, 3}, {1, 3}, {2, 3}};
+        static const std::vector<u32> three_four[5] = {{0, 1, 2}, {0, 1, 3}, {0, 2, 3}, {1, 2, 3}, {0, 1, 2, 3}};
+        if (insn_.Bits(28, 8) == 255) { comps = one_two[sel]; return true; }
+        if (sel > 4) return Unsupported("component selection " + std::to_string(sel));
+        comps = three_four[sel];
+        return true;
+    }
+    bool Texs() {
+        // bits 53..56: dimension and level mode (and depth compare)
+        struct M { TexDim dim; bool array; TexLod lod; bool dc; };
+        static const M modes[14] = {
+            {TexDim::D1, false, TexLod::Zero, false},     {TexDim::D2, false, TexLod::Implicit, false},
+            {TexDim::D2, false, TexLod::Zero, false},     {TexDim::D2, false, TexLod::Explicit, false},
+            {TexDim::D2, false, TexLod::Implicit, true},  {TexDim::D2, false, TexLod::Explicit, true},
+            {TexDim::D2, false, TexLod::Zero, true},      {TexDim::D2, true, TexLod::Implicit, false},
+            {TexDim::D2, true, TexLod::Zero, false},      {TexDim::D2, true, TexLod::Zero, true},
+            {TexDim::D3, false, TexLod::Implicit, false}, {TexDim::D3, false, TexLod::Zero, false},
+            {TexDim::Cube, false, TexLod::Implicit, false}, {TexDim::Cube, false, TexLod::Explicit, false}};
+        const u32 mode = insn_.Bits(53, 4);
+        if (mode >= 14) return Unsupported("TEXS mode " + std::to_string(mode));
+        const M m = modes[mode];
+        TexInfo t;
+        t.kind = TexKind::Sample; t.dim = m.dim; t.array = m.array; t.shadow = m.dc; t.lod = m.lod; t.handle = insn_.Bits(36, 13);
+        std::vector<u32> comps;
+        if (!ScalarMask(comps)) return false;
+        if (m.dc && comps != std::vector<u32>{0}) return Unsupported("depth-compare results other than the first component");
+        if (!TexCommon(t, false, !insn_.Bit(59))) return false; // bit 59 clear: half-precision results
+        // sources: [layer], coordinates, [level], [depth reference]
+        const u32 nc = TexCoords(m.dim);
+        const u32 n = (m.array ? 1 : 0) + nc + (m.lod == TexLod::Explicit ? 1 : 0) + (m.dc ? 1 : 0);
+        const std::vector<u32> src = ScalarSources(n);
+        size_t k = 0;
+        std::optional<u32> layer, lod, dref;
+        if (m.array) layer = src[k++];
+        std::vector<u32> coords;
+        for (u32 c = 0; c < nc; ++c) coords.push_back(F(src[k++]));
+        if (m.lod == TexLod::Explicit) lod = F(src[k++]);
+        if (m.dc) dref = src[k++];
+        ScalarResults(EmitTex(t, coords, layer, lod, dref), comps);
+        return true;
+    }
+    bool Tlds() {
+        struct M { TexDim dim; bool array; bool ll; bool aoffi; bool ms; };
+        const u32 mode = insn_.Bits(53, 4);
+        static const std::map<u32, M> modes = {
+            {0, {TexDim::D1, false, false, false, false}}, {1, {TexDim::D1, false, true, false, false}},
+            {2, {TexDim::D2, false, false, false, false}}, {4, {TexDim::D2, false, false, true, false}},
+            {5, {TexDim::D2, false, true, false, false}},  {6, {TexDim::D2, false, false, false, true}},
+            {7, {TexDim::D3, false, false, false, false}}, {8, {TexDim::D2, true, false, false, false}},
+            {12, {TexDim::D2, false, true, true, false}}};
+        auto it = modes.find(mode);
+        if (it == modes.end()) return Unsupported("TLDS mode " + std::to_string(mode));
+        const M m = it->second;
+        if (m.aoffi) return Unsupported("texel offsets");
+        if (m.ms) return Unsupported("multisample fetch");
+        TexInfo t;
+        t.kind = TexKind::Fetch; t.dim = m.dim; t.array = m.array; t.lod = m.ll ? TexLod::Explicit : TexLod::Zero; t.handle = insn_.Bits(36, 13);
+        std::vector<u32> comps;
+        if (!ScalarMask(comps) || !TexCommon(t, false, !insn_.Bit(59))) return false;
+        const u32 nc = TexCoords(m.dim);
+        std::vector<u32> src;
+        if (m.array) { // [layer] in ra; x, y in rb, rb+1
+            const u32 ra = insn_.Bits(8, 8), rb = insn_.Bits(20, 8);
+            src = {RegAt(ra, 0), RegAt(rb, 0), RegAt(rb, 1)};
+        } else {
+            src = ScalarSources(nc + (m.ll ? 1 : 0));
+        }
+        size_t k = 0;
+        std::optional<u32> layer, lod;
+        if (m.array) layer = src[k++];
+        std::vector<u32> coords;
+        for (u32 c = 0; c < nc; ++c) coords.push_back(U(src[k++]));
+        if (m.ll) lod = U(src[k++]);
+        ScalarResults(EmitTex(t, coords, layer, lod, std::nullopt), comps);
+        return true;
+    }
+    bool Tld4s() {
+        if (insn_.Bit(51)) return Unsupported("texel offsets");
+        TexInfo t;
+        t.kind = TexKind::Gather; t.dim = TexDim::D2; t.shadow = insn_.Bit(50); t.gather_comp = static_cast<u8>(insn_.Bits(52, 2));
+        t.handle = insn_.Bits(36, 13);
+        if (!TexCommon(t, false, insn_.Bit(55))) return false;
+        const std::vector<u32> src = ScalarSources(t.shadow ? 3 : 2);
+        std::optional<u32> dref;
+        if (t.shadow) dref = src[2];
+        ScalarResults(EmitTex(t, {F(src[0]), F(src[1])}, std::nullopt, std::nullopt, dref), {0, 1, 2, 3});
+        return true;
+    }
+    // Vector forms (TEX, TLD, TLD4, TXQ): ra, ra+1, ... hold [layer] and the coordinates; rb,
+    // rb+1, ... the rest in order (level or bias, then depth reference). Results: the components in
+    // the mask (bits 31..34), in order, to rd, rd+1, ...
+    TexDim VecDim() const { const u32 d = insn_.Bits(29, 2); return d == 0 ? TexDim::D1 : d == 1 ? TexDim::D2 : d == 2 ? TexDim::D3 : TexDim::Cube; }
+    void VectorResults(u32 tex, u32 mask) {
+        std::vector<u32> vals;
+        for (u32 c = 0; c < 4; ++c) if (mask >> c & 1) vals.push_back(Comp(tex, c));
+        const u32 rd = insn_.Bits(0, 8);
+        for (size_t k = 0; k < vals.size(); ++k) SetReg(rd == 255 || rd + k >= 255 ? 255 : rd + static_cast<u32>(k), vals[k]);
+    }
+    bool VectorCommon(TexInfo& t, std::vector<u32>& coords, std::optional<u32>& layer, std::vector<u32>& rest, u32 nrest, bool float_coords) {
+        const u32 ra = insn_.Bits(8, 8), rb = insn_.Bits(20, 8);
+        u32 k = 0;
+        if (t.array) layer = RegAt(ra, k++);
+        for (u32 c = 0; c < TexCoords(t.dim); ++c) { const u32 r = RegAt(ra, k++); coords.push_back(float_coords ? F(r) : U(r)); }
+        for (u32 j = 0; j < nrest; ++j) rest.push_back(RegAt(rb, j));
+        return true;
+    }
+    bool Tex() {
+        if (insn_.Bit(54)) return Unsupported("texel offsets");
+        const u32 lodm = insn_.Bits(55, 3);
+        if (lodm > 3) return Unsupported("LOD mode " + std::to_string(lodm) + " (with clamp)");
+        TexInfo t;
+        t.kind = TexKind::Sample; t.dim = VecDim(); t.array = insn_.Bit(28); t.shadow = insn_.Bit(50);
+        t.lod = lodm == 0 ? TexLod::Implicit : lodm == 1 ? TexLod::Zero : lodm == 2 ? TexLod::Bias : TexLod::Explicit;
+        t.handle = insn_.Bits(36, 13);
+        const u32 mask = insn_.Bits(31, 4);
+        if (t.shadow && mask != 1) return Unsupported("depth-compare results other than the first component");
+        if (t.dim == TexDim::D3 && t.array) return Unsupported("3D array texture");
+        if (!TexCommon(t, insn_.Bit(35), false)) return false;
+        const bool has_lod = t.lod == TexLod::Bias || t.lod == TexLod::Explicit;
+        std::vector<u32> coords, rest;
+        std::optional<u32> layer, lod, dref;
+        VectorCommon(t, coords, layer, rest, (has_lod ? 1 : 0) + (t.shadow ? 1 : 0), true);
+        size_t k = 0;
+        if (has_lod) lod = F(rest[k++]);
+        if (t.shadow) dref = rest[k++];
+        VectorResults(EmitTex(t, coords, layer, lod, dref), mask);
+        return true;
+    }
+    bool Tld() {
+        if (insn_.Bit(35)) return Unsupported("texel offsets");
+        if (insn_.Bit(50)) return Unsupported("multisample fetch");
+        if (insn_.Bit(54)) return Unsupported("TLD.CL");
+        TexInfo t;
+        t.kind = TexKind::Fetch; t.dim = VecDim(); t.array = insn_.Bit(28); t.lod = insn_.Bit(55) ? TexLod::Explicit : TexLod::Zero;
+        t.handle = insn_.Bits(36, 13);
+        if (t.dim == TexDim::Cube) return Unsupported("fetch from a cube texture");
+        if (t.dim == TexDim::D3 && t.array) return Unsupported("3D array texture");
+        if (!TexCommon(t, false, false)) return false;
+        std::vector<u32> coords, rest;
+        std::optional<u32> layer, lod;
+        VectorCommon(t, coords, layer, rest, t.lod == TexLod::Explicit ? 1 : 0, false);
+        if (t.lod == TexLod::Explicit) lod = U(rest[0]);
+        VectorResults(EmitTex(t, coords, layer, lod, std::nullopt), insn_.Bits(31, 4));
+        return true;
+    }
+    bool Tld4() {
+        if (insn_.Bits(54, 2)) return Unsupported("texel offsets");
+        TexInfo t;
+        t.kind = TexKind::Gather; t.dim = VecDim(); t.array = insn_.Bit(28); t.shadow = insn_.Bit(50);
+        t.gather_comp = static_cast<u8>(insn_.Bits(56, 2)); t.handle = insn_.Bits(36, 13);
+        if (t.dim != TexDim::D2 && t.dim != TexDim::Cube) return Unsupported("gather from a 1D or 3D texture");
+        if (!TexCommon(t, insn_.Bit(35), false)) return false;
+        std::vector<u32> coords, rest;
+        std::optional<u32> layer, dref;
+        VectorCommon(t, coords, layer, rest, t.shadow ? 1 : 0, true);
+        if (t.shadow) dref = rest[0];
+        VectorResults(EmitTex(t, coords, layer, std::nullopt, dref), insn_.Bits(31, 4));
+        return true;
+    }
+    bool Txq() {
+        const u32 query = insn_.Bits(22, 6);
+        if (query != 1) return Unsupported("TXQ query " + std::to_string(query) + " (only the dimensions are translated)");
+        TexInfo t;
+        t.kind = TexKind::QuerySize; t.lod = TexLod::Explicit; t.handle = insn_.Bits(36, 13);
+        t.mask = static_cast<u8>(insn_.Bits(31, 4));
+        const u32 lod = RegAt(insn_.Bits(8, 8), 0);
+        VectorResults(EmitTex(t, {}, std::nullopt, lod, std::nullopt), t.mask);
+        return true;
+    }
+    // TXQ does not say which kind of image it asks about: the program's other uses of the handle
+    // do. Components the image does not have (beyond its size's, w = levels) are refused.
+    void Finish() {
+        for (size_t k = 0; k < p_.insts.size(); ++k) {
+            const Inst& in = p_.insts[k];
+            if (in.op != Opcode::Tex) continue;
+            TexInfo& t = p_.tex[in.imm];
+            if (t.kind != TexKind::QuerySize) continue;
+            auto it = p_.textures.find(t.handle);
+            offset_ = in.guest_offset;
+            insn_ = Insn{};
+            insn_.op = Op::TXQ;
+            if (it == p_.textures.end()) { Unsupported("size of texture " + std::to_string(t.handle) + ", which the program does not sample (its kind is unknown)"); continue; }
+            t.dim = it->second.dim; t.array = it->second.array; t.shadow = it->second.shadow;
+            const u32 n = (t.dim == TexDim::Cube ? 2 : TexCoords(t.dim)) + (t.array ? 1 : 0);
+            for (u32 c = n; c < 3; ++c)
+                if (t.mask >> c & 1) { Unsupported("size component " + std::to_string(c) + ", which this kind of texture does not have"); break; }
+        }
     }
 
     bool Rro() {
@@ -715,6 +970,13 @@ public:
         case Op::AST: return Ast();
         case Op::IPA: return Ipa();
         case Op::LDC: return Ldc();
+        case Op::TEXS: return Texs();
+        case Op::TLDS: return Tlds();
+        case Op::TLD4S: return Tld4s();
+        case Op::TEX: return Tex();
+        case Op::TLD: return Tld();
+        case Op::TLD4: return Tld4();
+        case Op::TXQ: return Txq();
         default: return Unsupported("not translated yet");
         }
     }
@@ -757,6 +1019,7 @@ public:
             default: break;
             }
         }
+        Finish();
     }
 
 private:
@@ -788,8 +1051,12 @@ ir::Program Translate(const Cfg& cfg, const CodeReader& read, const ShaderHeader
             if (m != 0xF) return refuse("render target " + std::to_string(t) + " with a partial component mask (register packing unconfirmed)");
             for (u32 c = 0; c < 4; ++c) { p.color_reg[t][c] = next; p.regs_used[next] = true; ++next; }
         }
-        if (header.omap_sample_mask) { p.sample_mask_reg = next; p.regs_used[next] = true; ++next; }
-        if (header.omap_depth) return refuse("depth output (its register is unconfirmed)");
+        // the sample mask follows the colours; depth is always one further (the register after the
+        // sample mask's, whether or not there is one: nouveau's output assignment for Kepler and
+        // later, docs/stage2/SHADERS.md)
+        const int colours_end = next;
+        if (header.omap_sample_mask) { p.sample_mask_reg = next; p.regs_used[next] = true; }
+        if (header.omap_depth) { p.depth_reg = colours_end + 1; p.regs_used[p.depth_reg] = true; }
     }
     if (!cfg.error.empty()) {
         p.unsupported.push_back({cfg.error_offset, 0, "control flow: " + cfg.error});

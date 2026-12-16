@@ -184,7 +184,46 @@ int main() {
         Spirv("vertex_ldc", p, SpirvStage::Vertex);
     }
     // refusals
-    { Asm a; a.Exit(); Header h = PixelHeader(0, 1); h.Set(609, 1, 1); CHECK(Refused(Build(a, h), "depth output"), "depth"); }
+    // textures in the graphics stages: a pixel shader sampling with implicit level and with a bias
+    // (fragment-only), writing the colour; a vertex shader sampling with an implicit level (level 0)
+    {
+        Asm a;
+        a.Emit(Ipa(2, 0x80, 0)); a.Emit(Ipa(3, 0x84, 0));
+        // TEXS 2D rgba: r0, r1 and r2, r3 (handle 0); TEX 2D .LB with bias in r8, mask 1 -> r4
+        a.Emit((u64{0xd8} << 56) | (u64{1} << 53) | (u64{4} << 50) | (u64{2} << 28) | (u64{3} << 20) | (u64{2} << 8) | 0 | PT);
+        a.Mov32i(8, B(1.0f));
+        a.Emit((u64{0xc038} << 48) | (u64{2} << 55) | (u64{1} << 36) | (u64{1} << 31) | (u64{1} << 29) | (u64{8} << 20) | (u64{2} << 8) | 4 | PT);
+        a.Exit();
+        ir::Program p = Build(a, PixelHeader(1, 1));
+        CHECK(p.Translated() && p.textures.size() == 2, "pixel textures translated");
+        if (p.Translated()) Spirv("fragment_textures", p, SpirvStage::Fragment);
+    }
+    {
+        Asm a;
+        a.Emit(Ald(2, 0x80, 2));
+        a.Emit((u64{0xd8} << 56) | (u64{1} << 53) | (u64{4} << 50) | (u64{0xFF} << 28) | (u64{3} << 20) | (u64{2} << 8) | 4 | PT);
+        a.Emit(Ast(4, 0x70, 2)); a.Emit(Ast(4, 0x78, 2));
+        a.Exit();
+        ir::Program p = Build(a, VertexHeader(0x1, 0, true));
+        CHECK(p.Translated() && !p.notes.empty() && p.notes[0].find("level 0") != std::string::npos, "vertex texture: implicit level noted as level 0");
+        if (p.Translated()) Spirv("vertex_textures", p, SpirvStage::Vertex);
+    }
+    // depth output: the register after the sample mask's (4 x colour targets + 1), with or without a mask
+    for (bool mask : {false, true}) {
+        Asm a;
+        a.Mov32i(5, B(0.5f));
+        a.Exit();
+        Header h = PixelHeader(0, 1);
+        h.Set(609, 1, 1);
+        if (mask) h.Set(608, 1, 1);
+        const ir::Program p = Build(a, h);
+        CHECK(p.Translated() && p.depth_reg == 5 && p.sample_mask_reg == (mask ? 4 : -1), "depth register (mask %d): %d", mask, p.depth_reg);
+        if (p.Translated()) {
+            ir::ThreadState s;
+            CHECK(ir::Run(p, s) == ir::RunResult::Exit && s.r[5] == B(0.5f), "depth value");
+            Spirv(mask ? "depth_mask" : "depth", p, SpirvStage::Fragment);
+        }
+    }
     { Asm a; a.Exit(); Header h = PixelHeader(0, 0); h.Set(576, 4, 0x3); CHECK(Refused(Build(a, h), "partial component mask"), "partial mask"); }
     { Asm a; a.Exit(); Header h = VertexHeader(0, 0, false); h.Set(10, 4, 4); h.Set(96 + 24, 4, 7); /* geometry, triangle strip */ CHECK(Refused(Build(a, h), "not translated yet"), "geometry stage"); }
     { Asm a; a.Emit(Ipa(0, 0x80, 3)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(2, 1)), "IPA.SC"), "ipa sc"); }

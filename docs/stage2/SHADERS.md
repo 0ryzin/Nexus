@@ -141,7 +141,9 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | FMUL, FMUL32I | R, C, I, I32 | neg, sat; ftz noted | .CC, rounding, FMZ, result scale |
 | FFMA, FFMA32I | R, C, I, RC, I32 | neg (product and addend), sat, fused rounding | .CC, rounding, FMZ |
 | FMNMX | R, C, I | neg, abs, min/max predicate; ftz noted | .CC |
-| MUFU | | RCP, RSQ, LG2, SQRT with neg, abs, sat | SIN, COS, EX2 (need RRO), RCP64H, RSQ64H |
+| MUFU | | RCP, RSQ, LG2, SQRT with neg, abs, sat; SIN, COS, EX2 fed by RRO (below) | RCP64H, RSQ64H; SIN/COS/EX2 without a matching RRO |
+| RRO | R, C, I | .SINCOS, .EX2, neg, abs: only as the input of a MUFU SIN/COS/EX2 in the same block | any other reader of its result |
+| XMAD | R, I16, C, RC | signed/unsigned halves, .H1 (a, b), .PSL, .MRG, addend .CLO/.CHI/.CBCC | .CSFU, .X, .CC |
 | FSETP | R, C, I | all 16 comparisons, neg, abs, AND/OR/XOR with a predicate, both outputs | |
 | ISETP | R, C, I | 8 comparisons, signed/unsigned, AND/OR/XOR, both outputs | .X |
 | IADD, IADD32I | R, C, I, I32 | neg of either operand | .CC, .X, .SAT, .PO |
@@ -162,9 +164,59 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | IPA | | pixel shaders: FragCoord, generic inputs per header interpolation, pass/multiply/constant, centroid, .SAT | .SC, offset, indexed |
 | LDC | | 8/16/32/64-bit, index register, out of range reads 0 | addressing modes IL/IS/ISL |
 | DEPBAR | | (no effect for one thread) | |
+| TEXS | | 14 modes (1D/2D/3D/cube/2D array, implicit/zero/explicit level, depth compare), component selections, two destinations | half-precision results (bit 59 clear) |
+| TLDS | | 1D/2D/3D, 2D array, level zero or explicit | offsets, multisample |
+| TLD4S | | 2D gather, component, depth compare | offsets, half precision |
+| TEX | | 1D/2D/3D/cube, arrays, implicit/zero/bias/explicit level, depth compare, mask | offsets, level clamp (LBA/LLA), TEX.B (bindless) |
+| TLD | | 1D/2D/3D, arrays, level zero or explicit, mask | offsets, multisample, .CL, cube |
+| TLD4 | | 2D/cube gather, arrays, component, depth compare, mask | offsets (one or four) |
+| TXQ | | dimensions (width, height, depth/layers, levels) of a texture the program also samples | other queries, textures it does not sample, components the texture does not have |
 
-Next in order: XMAD (and the LOP3 immediate forms), RRO with SIN/COS/EX2, S2R, textures (TEX,
-TEXS, TLD, TLDS, TLD4, TXQ) with samplers, memory instructions, half precision.
+Next in order (from the real-sample report, below): FMUL.FMZ, F2F to and from half, derivatives
+(SHFL/FSWZADD), IADD.CC/.X with global and local memory (LDG/STG/LDL/STL), IMAD, PCNT/CONT, TXD,
+texture offsets; then S2R, half-precision arithmetic, the LOP3 immediate forms, tessellation and
+geometry.
+
+RRO with MUFU: RRO's output is a range-reduced value in a format the hardware does not document;
+compilers emit RRO immediately before MUFU.SIN/COS/EX2. NEXUS translates the pair as sin, cos or
+exp2 of RRO's input and refuses a program where anything else reads RRO's result.
+
+### Textures
+
+A texture instruction names a 13-bit handle; the image and sampler behind it come from the
+texture constant buffer (TIC and TSC indices), which is the renderer's to resolve (step E). The
+IR records each operation (kind, dimension, array, depth compare, level mode, handle) and the
+image type each handle needs; a handle used as two different types is refused. In SPIR-V each
+handle is a combined image and sampler at the texture binding base plus its rank among the
+program's handles. Results are four floats: integer-format textures, which would need an integer
+sampled type chosen from the bound image's format, are not distinguished yet.
+
+Register layouts. Scalar forms (TEXS, TLDS, TLD4S): sources fill ra; when there are three or
+more, ra and ra+1, then rb and rb+1 (TLDS for 2D arrays: layer in ra, x and y in rb, rb+1). The
+first two results go to rd, rd+1, the others to the register at bits 28..35 and the next; the
+component tables are envydis's. Vector forms (TEX, TLD, TLD4, TXQ): ra, ra+1, ... hold the layer
+(arrays) and the coordinates; rb, rb+1, ... the level or bias and the depth reference; results
+are the masked components, packed from rd. The layer is an integer in the low 16 bits. These
+layouts come from nouveau's Maxwell code generator (Mesa, MIT; read in UAM's copy at commit
+5a5afc2, `nv50_ir_ra.cpp` `handleScalarTexGM107`, `nv50_ir_lowering_nvc0.cpp` `handleTEX`): its
+register constraints are what the hardware requires; the facts only, no code. Checked: each
+encoding with envydis, the routing by known cases (`test_shader_textures`, 70 checks).
+
+Levels: an implicit level outside pixel shaders (no derivatives) is sampled at level 0 and noted;
+a bias outside pixel shaders is refused. Implicit-level sampling inside the dispatch loop relies
+on all invocations of a quad following the same blocks, as on the hardware.
+
+Depth output: the register after the sample mask's, that is 4 x (enabled colour targets) + 1,
+whether or not the sample mask is written (nouveau's output assignment for Kepler and later, in
+UAM's `compiler_iface.cpp`, which states the rule). Emitted as FragDepth with DepthReplacing.
+
+### Real shader samples (`tests/shader_samples`)
+
+13 GLSL sources written for NEXUS are compiled by UAM (devkitPro's deko3d shader compiler, zlib
+licence, built in CI at commit 5a5afc2) into real Maxwell binaries in the CI job
+`shader-samples`, translated there, and checked against `expected.txt`: a ratchet, failing when
+a program expected to translate does not. No game or firmware code is involved. The compiled
+binaries stay in CI (the development workspace cannot download CI artifacts).
 
 ### Graphics interface
 
@@ -185,8 +237,9 @@ against hardware.
 
 Pixel outputs: colour components of render targets with all four components enabled occupy
 consecutive registers from R0, in render-target order, skipping disabled targets (nouveau: the
-hardware skips unallocated slots); the sample mask follows. Depth output and partial component
-masks are refused: their register placement is not confirmed.
+hardware skips unallocated slots); the sample mask follows, and depth after it (see "Textures").
+Partial component masks are refused: their placement is not confirmed. Depth output: see
+"Textures" below for its register.
 
 ## Integration with the command processor
 

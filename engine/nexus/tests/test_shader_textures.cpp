@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS shader compiler, texture instructions (TEXS, TLDS, TLD4S, TEX, TLD, TLD4, TXQ): which
+// registers each form reads as layer, coordinates, level and depth reference, where its results
+// go, what the IR records about the operation, and SPIR-V for every form (structure checked here;
+// written out with NEXUS_SPIRV_OUT for spirv-val in CI). The texture itself is a test model that
+// records the request, so routing is checked exactly; sampling arithmetic is the GPU's (lavapipe
+// in CI). NEXUS_DUMP_WORDS=1 prints the words for envydis.
+#include <bit>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "gpu/shader/ir_interp.h"
+#include "gpu/shader/spirv.h"
+#include "gpu/shader/translate.h"
+#include "shader_asm.h"
+
+using namespace nexus::gpu::shader;
+using nexus::u32;
+using nexus::u64;
+using shader_asm::Asm;
+
+static int checks, failures;
+#define CHECK(c, ...) do { ++checks; if (!(c)) { ++failures; std::printf("FAIL " __VA_ARGS__); std::printf("\n"); } } while (0)
+
+static u32 B(float f) { return std::bit_cast<u32>(f); }
+static constexpr u64 PT = u64{7} << 16;
+static constexpr u32 RZ = 0xFF;
+static bool g_dump = std::getenv("NEXUS_DUMP_WORDS") != nullptr;
+
+// Encodings (fields as envydis describes them; nouveau's GM107 emitter uses the same)
+static u64 Texs(u32 mode, u32 sel, u32 rd, u32 ra, u32 rb, u32 rd2, u32 h, bool f32 = true) {
+    return (u64{0xd0} << 56) | (u64{f32} << 59) | (u64{mode} << 53) | (u64{sel} << 50) | (u64{h} << 36) | (u64{rd2} << 28) | (u64{rb} << 20) | (u64{ra} << 8) | rd | PT;
+}
+static u64 Tlds(u32 mode, u32 sel, u32 rd, u32 ra, u32 rb, u32 rd2, u32 h) {
+    return (u64{0xd2} << 56) | (u64{1} << 59) | (u64{mode} << 53) | (u64{sel} << 50) | (u64{h} << 36) | (u64{rd2} << 28) | (u64{rb} << 20) | (u64{ra} << 8) | rd | PT;
+}
+static u64 Tld4s(u32 comp, bool dc, u32 rd, u32 ra, u32 rb, u32 rd2, u32 h) {
+    return (u64{0xdf} << 56) | (u64{comp} << 52) | (u64{dc} << 50) | (u64{h} << 36) | (u64{rd2} << 28) | (u64{rb} << 20) | (u64{ra} << 8) | rd | PT;
+}
+// dim: 0 1D, 1 2D, 2 3D, 3 cube
+static u64 TexV(u32 lod, bool dc, u32 mask, u32 dim, bool array, u32 rd, u32 ra, u32 rb, u32 h) {
+    return (u64{0xc038} << 48) | (u64{lod} << 55) | (u64{dc} << 50) | (u64{h} << 36) | (u64{mask} << 31) | (u64{dim} << 29) | (u64{array} << 28) | (u64{rb} << 20) | (u64{ra} << 8) | rd | PT;
+}
+static u64 Tld(bool ll, u32 mask, u32 dim, bool array, u32 rd, u32 ra, u32 rb, u32 h) {
+    return (u64{0xdc38} << 48) | (u64{ll} << 55) | (u64{h} << 36) | (u64{mask} << 31) | (u64{dim} << 29) | (u64{array} << 28) | (u64{rb} << 20) | (u64{ra} << 8) | rd | PT;
+}
+static u64 Tld4(u32 comp, bool dc, u32 mask, u32 dim, bool array, u32 rd, u32 ra, u32 rb, u32 h) {
+    return (u64{0xc838} << 48) | (u64{comp} << 56) | (u64{dc} << 50) | (u64{h} << 36) | (u64{mask} << 31) | (u64{dim} << 29) | (u64{array} << 28) | (u64{rb} << 20) | (u64{ra} << 8) | rd | PT;
+}
+static u64 Txq(u32 query, u32 mask, u32 rd, u32 ra, u32 h) {
+    return (u64{0xdf48} << 48) | (u64{h} << 36) | (u64{mask} << 31) | (u64{query} << 22) | (u64{ra} << 8) | rd | PT;
+}
+
+static ir::Program Build(std::initializer_list<u64> insns) {
+    Asm a;
+    for (u64 w : insns) a.Emit(w);
+    a.Exit();
+    const auto w = a.Finish();
+    if (g_dump) { for (u64 x : w) std::printf("0x%016llx ", static_cast<unsigned long long>(x)); std::printf("\n"); }
+    auto read = [w](u32 o, u64& v) { if (o / 8 >= w.size()) return false; v = w[o / 8]; return true; };
+    return Translate(BuildCfg(read, 8, static_cast<u32>(w.size() * 8)), read);
+}
+
+struct Request { ir::TexInfo info; std::vector<u32> args; };
+// Runs the program with registers r[k] = 0x1000 + k (unless set) and a texture that records
+// each request and returns 0xA0 + component (+ 0x10 per request).
+static bool Run(const ir::Program& p, ir::ThreadState& s, std::vector<Request>& reqs) {
+    s.texture = [&](const ir::TexInfo& t, const u32* args) {
+        Request q{t, {}};
+        u32 n = 0;
+        for (const ir::Inst& in : p.insts) if (in.op == ir::Opcode::Tex && p.tex.data() + in.imm == &t) n = in.nargs;
+        q.args.assign(args, args + n);
+        reqs.push_back(q);
+        const u32 base = 0xA0 + 0x10 * static_cast<u32>(reqs.size() - 1);
+        return std::array<u32, 4>{base, base + 1, base + 2, base + 3};
+    };
+    return p.Translated() && ir::Run(p, s) == ir::RunResult::Exit;
+}
+static void Fill(ir::ThreadState& s) { for (u32 k = 0; k < 255; ++k) s.r[k] = 0x1000 + k; }
+
+static int spirv_count;
+static void Spirv(const char* name, const ir::Program& p, SpirvStage stage = SpirvStage::TestCompute) {
+    const SpirvResult r = EmitSpirv(p, stage);
+    CHECK(r.error.empty(), "%s: %s", name, r.error.c_str());
+    const std::string st = CheckSpirvStructure(r.words);
+    CHECK(st.empty(), "%s structure: %s", name, st.c_str());
+    if (const char* dir = std::getenv("NEXUS_SPIRV_OUT")) {
+        const std::string path = std::string(dir) + "/textures_" + name + ".spv";
+        if (FILE* f = std::fopen(path.c_str(), "wb")) { std::fwrite(r.words.data(), 4, r.words.size(), f); std::fclose(f); }
+    }
+    ++spirv_count;
+}
+static bool Refused(const ir::Program& p, const char* what) {
+    for (const auto& u : p.unsupported) if (u.what.find(what) != std::string::npos) return true;
+    if (!p.unsupported.empty()) std::printf("  (refused for another reason: %s)\n", p.unsupported[0].what.c_str());
+    return false;
+}
+
+int main() {
+    using ir::TexDim; using ir::TexKind; using ir::TexLod;
+    // ---- TEXS ----
+    { // 2D, implicit level: x in ra, y in rb; rgba: r4, r5 and (second destination) r6, r7
+        const ir::Program p = Build({Texs(1, 4, 4, 2, 3, 6, 9)});
+        ir::ThreadState s; Fill(s); std::vector<Request> q;
+        CHECK(Run(p, s, q) && q.size() == 1, "texs 2d runs");
+        if (q.size() == 1) {
+            CHECK(q[0].info.kind == TexKind::Sample && q[0].info.dim == TexDim::D2 && !q[0].info.array && q[0].info.lod == TexLod::Implicit && q[0].info.handle == 9, "texs 2d info");
+            CHECK(q[0].args == (std::vector<u32>{0x1002, 0x1003}), "texs 2d coordinates from ra, rb");
+        }
+        CHECK(s.r[4] == 0xA0 && s.r[5] == 0xA1 && s.r[6] == 0xA2 && s.r[7] == 0xA3, "texs rgba destinations");
+        CHECK(p.textures.size() == 1 && p.textures.count(9), "texs binding recorded");
+        Spirv("texs_2d", p);
+    }
+    { // 2D explicit level: x, y in ra, ra+1; level in rb. rg -> r4, r5 (no second destination)
+        const ir::Program p = Build({Texs(3, 4, 4, 2, 8, RZ, 1)});
+        ir::ThreadState s; Fill(s); std::vector<Request> q;
+        CHECK(Run(p, s, q) && q.size() == 1 && q[0].info.lod == TexLod::Explicit && q[0].info.lod_arg == 2 &&
+              q[0].args == (std::vector<u32>{0x1002, 0x1003, 0x1008}), "texs 2d ll operands");
+        CHECK(s.r[4] == 0xA0 && s.r[5] == 0xA1 && s.r[6] == 0x1006, "texs rg destinations, r6 untouched");
+        Spirv("texs_2d_ll", p);
+    }
+    { // 2D array: layer, x in ra, ra+1; y in rb. Layer: low 16 bits
+        ir::Program p = Build({Texs(7, 0, 4, 2, 8, RZ, 1)});
+        ir::ThreadState s; Fill(s); s.r[2] = 0x70003; std::vector<Request> q;
+        CHECK(Run(p, s, q) && q.size() == 1 && q[0].info.array && q[0].info.array_arg == 2 &&
+              q[0].args == (std::vector<u32>{0x1003, 0x1008, 3}), "texs a2d: x, y, layer (low 16 bits)");
+        CHECK(s.r[4] == 0xA0, "texs r destination");
+        Spirv("texs_a2d", p);
+    }
+    { // cube, explicit level: x, y in ra pair; z, level in rb pair. ga selection
+        const ir::Program p = Build({Texs(13, 6, 4, 2, 8, RZ, 1)});
+        ir::ThreadState s; Fill(s); std::vector<Request> q;
+        CHECK(Run(p, s, q) && q.size() == 1 && q[0].info.dim == TexDim::Cube && q[0].args == (std::vector<u32>{0x1002, 0x1003, 0x1008, 0x1009}), "texs cube ll operands");
+        CHECK(s.r[4] == 0xA1 && s.r[5] == 0xA3, "texs ga destinations");
+        Spirv("texs_cube_ll", p);
+    }
+    { // 2D depth compare: x, y in ra pair; reference in rb
+        const ir::Program p = Build({Texs(4, 0, 4, 2, 8, RZ, 1)});
+        ir::ThreadState s; Fill(s); std::vector<Request> q;
+        CHECK(Run(p, s, q) && q.size() == 1 && q[0].info.shadow && q[0].info.dref_arg == 2 && q[0].args == (std::vector<u32>{0x1002, 0x1003, 0x1008}), "texs 2d dc operands");
+        Spirv("texs_2d_dc", p);
+    }
+    { // 3D: x, y in ra pair, z in rb; 1D lz: x in ra; rba selection
+        const ir::Program p = Build({Texs(10, 2, 4, 2, 8, 6, 1), Texs(0, 3, 10, 12, RZ, RZ, 2)});
+        ir::ThreadState s; Fill(s); std::vector<Request> q;
+        CHECK(Run(p, s, q) && q.size() == 2 && q[0].args == (std::vector<u32>{0x1002, 0x1003, 0x1008}) && q[1].info.dim == TexDim::D1 &&
+              q[1].info.lod == TexLod::Zero && q[1].args == (std::vector<u32>{0x100c}), "texs 3d and 1d operands");
+        CHECK(s.r[4] == 0xA0 && s.r[5] == 0xA2 && s.r[6] == 0xA3 && s.r[10] == 0xB3, "texs rba and a destinations");
+        Spirv("texs_3d_1d", p);
+    }
+    { // a destination overlapping a source: all sources are read first
+        const ir::Program p = Build({Texs(1, 4, 2, 2, 3, RZ, 1)});
+        ir::ThreadState s; Fill(s); std::vector<Request> q;
+        CHECK(Run(p, s, q) && q.size() == 1 && q[0].args == (std::vector<u32>{0x1002, 0x1003}) && s.r[2] == 0xA0 && s.r[3] == 0xA1, "texs in place");
+    }
+    // ---- TLDS ----
+    { // 2D lz: x in ra, y in rb (integers); 2D ll: x, y in ra pair, level in rb; array: layer in ra, x, y in rb pair
+        const ir::Program p = Build({Tlds(2, 0, 4, 2, 3, RZ, 1), Tlds(5, 4, 5, 2, 8, RZ, 1), Tlds(8, 4, 10, 2, 8, RZ, 3)});
+        ir::ThreadState s; Fill(s); std::vector<Request> q;
+        CHECK(Run(p, s, q) && q.size() == 3, "tlds runs");
+        if (q.size() == 3) {
+            CHECK(q[0].info.kind == TexKind::Fetch && q[0].info.lod == TexLod::Zero && q[0].args == (std::vector<u32>{0x1002, 0x1003}), "tlds 2d lz");
+            CHECK(q[1].info.lod == TexLod::Explicit && q[1].args == (std::vector<u32>{0x1002, 0x1003, 0x1008}), "tlds 2d ll");
+            CHECK(q[2].info.array && q[2].args == (std::vector<u32>{0x1008, 0x1009, 0x1002}), "tlds a2d: x, y from rb pair, layer from ra");
+        }
+        CHECK(s.r[4] == 0xA0 && s.r[5] == 0xB0 && s.r[6] == 0xB1 && s.r[10] == 0xC0 && s.r[11] == 0xC1, "tlds destinations");
+        Spirv("tlds", p);
+    }
+    // ---- TLD4S ----
+    { // gather component 2: x in ra, y in rb; four results to r4, r5, r6, r7
+        const ir::Program p = Build({Tld4s(2, false, 4, 2, 3, 6, 1), Tld4s(0, true, 10, 2, 8, RZ, 2)});
+        ir::ThreadState s; Fill(s); std::vector<Request> q;
+        CHECK(Run(p, s, q) && q.size() == 2 && q[0].info.kind == TexKind::Gather && q[0].info.gather_comp == 2 && q[0].args == (std::vector<u32>{0x1002, 0x1003}),
+              "tld4s operands");
+        if (q.size() == 2) CHECK(q[1].info.shadow && q[1].args == (std::vector<u32>{0x1002, 0x1003, 0x1008}), "tld4s dc operands");
+        CHECK(s.r[4] == 0xA0 && s.r[5] == 0xA1 && s.r[6] == 0xA2 && s.r[7] == 0xA3 && s.r[10] == 0xB0 && s.r[11] == 0xB1 && s.r[12] == 0x100c,
+              "tld4s destinations (no second destination: two)");
+        Spirv("tld4s", p);
+    }
+    // ---- TEX ----
+    { // 2D array, explicit level: layer, x, y in ra..ra+2; level in rb. Mask 1011: r4, r5, r6 = c0, c1, c3
+        const ir::Program p = Build({TexV(3, false, 0xB, 1, true, 4, 2, 8, 7)});
+        ir::ThreadState s; Fill(s); std::vector<Request> q;
+        CHECK(Run(p, s, q) && q.size() == 1 && q[0].info.array && q[0].info.lod == TexLod::Explicit &&
+              q[0].args == (std::vector<u32>{0x1003, 0x1004, 0x1002, 0x1008}), "tex a2d ll operands: x, y, layer, level");
+        CHECK(s.r[4] == 0xA0 && s.r[5] == 0xA1 && s.r[6] == 0xA3 && s.r[7] == 0x1007, "tex masked destinations packed");
+        Spirv("tex_a2d_ll", p);
+    }
+    { // cube, depth compare: x, y, z in ra..ra+2; reference in rb. Level zero 3D: x, y, z
+        const ir::Program p = Build({TexV(0, true, 1, 3, false, 20, 2, 8, 1), TexV(1, false, 0xF, 2, false, 10, 2, RZ, 2)});
+        ir::ThreadState s; Fill(s); std::vector<Request> q;
+        CHECK(Run(p, s, q) && q.size() == 2 && q[0].info.shadow && q[0].info.dim == TexDim::Cube && q[0].args == (std::vector<u32>{0x1002, 0x1003, 0x1004, 0x1008}),
+              "tex cube dc operands");
+        if (q.size() == 2) CHECK(q[1].info.lod == TexLod::Zero && q[1].args == (std::vector<u32>{0x1002, 0x1003, 0x1004}), "tex 3d lz operands (lod %d, %zu args, %x)", static_cast<int>(q[1].info.lod), q[1].args.size(), q[1].args.empty() ? 0 : q[1].args[0]);
+        CHECK(s.r[20] == 0xA0 && s.r[10] == 0xB0 && s.r[13] == 0xB3, "tex destinations");
+        Spirv("tex_cube_dc_3d", p);
+    }
+    // ---- TLD, TLD4 ----
+    { // TLD 3D explicit level: x, y, z in ra..; level in rb. TLD4 2D component 1
+        const ir::Program p = Build({Tld(true, 0xF, 2, false, 4, 2, 8, 1), Tld4(1, false, 0xF, 1, false, 10, 2, RZ, 2)});
+        ir::ThreadState s; Fill(s); std::vector<Request> q;
+        CHECK(Run(p, s, q) && q.size() == 2 && q[0].info.kind == TexKind::Fetch && q[0].args == (std::vector<u32>{0x1002, 0x1003, 0x1004, 0x1008}), "tld operands");
+        if (q.size() == 2) CHECK(q[1].info.kind == TexKind::Gather && q[1].info.gather_comp == 1 && q[1].args == (std::vector<u32>{0x1002, 0x1003}), "tld4 operands");
+        CHECK(s.r[7] == 0xA3 && s.r[10] == 0xB0, "tld, tld4 destinations");
+        Spirv("tld_tld4", p);
+    }
+    // ---- TXQ ----
+    { // size of a sampled 2D texture: width, height and levels (mask 1011) at the level in ra
+        const ir::Program p = Build({Texs(1, 0, 20, 2, 3, RZ, 5), Txq(1, 0xB, 4, 9, 5)});
+        ir::ThreadState s; Fill(s); std::vector<Request> q;
+        CHECK(Run(p, s, q) && q.size() == 2 && q[1].info.kind == TexKind::QuerySize && q[1].info.dim == TexDim::D2 && q[1].args == (std::vector<u32>{0x1009}),
+              "txq operands and kind from the sampling");
+        CHECK(s.r[4] == 0xB0 && s.r[5] == 0xB1 && s.r[6] == 0xB3, "txq destinations");
+        Spirv("txq", p);
+        CHECK(Refused(Build({Texs(1, 0, 20, 2, 3, RZ, 5), Txq(1, 0xF, 4, 9, 5)}), "size component 2"), "txq depth of a 2D texture refused");
+        CHECK(Refused(Build({Txq(1, 0x3, 4, 9, 5)}), "does not sample"), "txq of an unsampled texture refused");
+        CHECK(Refused(Build({Texs(1, 0, 20, 2, 3, RZ, 5), Txq(2, 0x1, 4, 9, 5)}), "only the dimensions"), "txq texture type refused");
+    }
+    // ---- refusals ----
+    CHECK(Refused(Build({Texs(1, 0, 4, 2, 3, RZ, 1, false)}), "half-precision"), "texs f16");
+    CHECK(Refused(Build({TexV(0, false, 1, 1, false, 4, 2, 8, 1) | (u64{1} << 54)}), "texel offsets"), "tex aoffi");
+    CHECK(Refused(Build({TexV(6, false, 1, 1, false, 4, 2, 8, 1)}), "with clamp"), "tex lba");
+    CHECK(Refused(Build({TexV(2, false, 1, 1, false, 4, 2, 8, 1)}), "LOD bias outside a pixel shader"), "bias in compute");
+    CHECK(Refused(Build({Tlds(6, 0, 4, 2, 3, RZ, 1)}), "multisample"), "tlds ms");
+    CHECK(Refused(Build({Tlds(4, 0, 4, 2, 3, RZ, 1)}), "texel offsets"), "tlds aoffi");
+    CHECK(Refused(Build({Tld4s(0, false, 4, 2, 3, RZ, 1) | (u64{1} << 51)}), "texel offsets"), "tld4s aoffi");
+    CHECK(Refused(Build({Texs(1, 0, 4, 2, 3, RZ, 1), Texs(10, 0, 4, 2, 3, RZ, 1)}), "two different image types"), "handle used as 2D and 3D");
+    CHECK(Refused(Build({Texs(4, 4, 4, 2, 8, RZ, 1)}), "depth-compare results"), "texs dc rg");
+    CHECK(Refused(Build({Texs(14, 0, 4, 2, 3, RZ, 1)}), "TEXS mode 14"), "texs mode 14");
+
+    std::printf("shader textures: %d checks, %d failures (%d SPIR-V modules)\n", checks, failures, spirv_count);
+    return failures ? 1 : 0;
+}

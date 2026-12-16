@@ -28,7 +28,12 @@ enum SpvOp : u32 {
     OpShiftRightArithmetic = 195, OpShiftLeftLogical = 196, OpBitwiseOr = 197, OpBitwiseXor = 198, OpBitwiseAnd = 199,
     OpNot = 200, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249, OpBranchConditional = 250,
     OpSwitch = 251, OpKill = 252, OpReturn = 253,
+    OpTypeImage = 25, OpTypeSampledImage = 27, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88,
+    OpImageSampleDrefImplicitLod = 89, OpImageSampleDrefExplicitLod = 90, OpImageFetch = 95, OpImageGather = 96,
+    OpImageDrefGather = 97, OpImage = 100, OpImageQuerySizeLod = 103, OpImageQueryLevels = 106,
 };
+enum : u32 { CapSampled1D = 43, CapSampledCubeArray = 45, CapImageQuery = 50, ScUniformConstant = 0, ImgBias = 1, ImgLod = 2,
+             BuiltInFragDepth = 22, ModeDepthReplacing = 12 };
 enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment = 4, ModeOriginUpperLeft = 7,
              ScInput = 1, ScOutput = 3, DecBuiltIn = 11, DecNoPerspective = 13, DecFlat = 14, DecCentroid = 16,
              DecLocation = 30, DecComponent = 31, BuiltInPosition = 0, BuiltInPointSize = 1, BuiltInClipDistance = 3,
@@ -127,6 +132,7 @@ public:
         const u32 u32t = m.U32(), boolt = m.Bool();
         if (stage_ == SpirvStage::TestCompute) DeclareState();
         DeclareCbufs();
+        DeclareTextures();
         if (stage_ == SpirvStage::Vertex && !DeclareVertex(r.error)) return r;
         if (stage_ == SpirvStage::Fragment && !DeclareFragment(r.error)) return r;
 
@@ -187,6 +193,7 @@ public:
         std::vector<u32>& h = m.header_ops;
         m.Put(h, OpCapability, {CapShader});
         if (clip_var_) m.Put(h, OpCapability, {CapClipDistance});
+        for (u32 c : caps_) m.Put(h, OpCapability, {c});
         // Maxwell keeps denormals (unless an instruction says .FTZ), signed zeros, infinities and
         // NaNs; Vulkan leaves both to the implementation unless the module asks (float controls)
         if (denorm_ != DenormMode::Unspecified) m.Put(h, OpCapability, {denorm_ == DenormMode::Preserve ? CapDenormPreserve : CapDenormFlushToZero});
@@ -199,6 +206,7 @@ public:
         AppendInterface(h); // SPIR-V 1.3: the entry point lists its Input and Output variables
         if (stage_ == SpirvStage::TestCompute) m.Put(h, OpExecutionMode, {main_, ModeLocalSize, 1, 1, 1});
         if (stage_ == SpirvStage::Fragment) m.Put(h, OpExecutionMode, {main_, ModeOriginUpperLeft});
+        if (frag_depth_) m.Put(h, OpExecutionMode, {main_, ModeDepthReplacing});
         if (denorm_ != DenormMode::Unspecified)
             m.Put(h, OpExecutionMode, {main_, denorm_ == DenormMode::Preserve ? ModeDenormPreserve : ModeDenormFlushToZero, 32});
         m.Put(h, OpExecutionMode, {main_, ModeSignedZeroInfNanPreserve, 32});
@@ -283,6 +291,97 @@ public:
             cbuf_var_[i] = var;
         }
     }
+    // Each texture handle the program uses: a combined image and sampler (set 0) at the texture
+    // binding base plus its position among the handles (ascending).
+    void DeclareTextures() {
+        Module& m = m_;
+        u32 index = 0;
+        for (auto [handle, b] : p_.textures) {
+            static const u32 dims[] = {0, 1, 2, 3}; // SPIR-V Dim: 1D, 2D, 3D, Cube
+            const u32 img = m.Type({OpTypeImage, m.F32(), dims[static_cast<int>(b.dim)], b.shadow ? 1u : 0u, b.array ? 1u : 0u, 0, 1, 0}, OpTypeImage);
+            const u32 sampled = m.Type({OpTypeSampledImage, img}, OpTypeSampledImage);
+            const u32 var = m.Id();
+            m.Put(m.decorations, OpDecorate, {var, DecDescriptorSet, 0});
+            m.Put(m.decorations, OpDecorate, {var, DecBinding, (stage_ == SpirvStage::TestCompute ? 19u : iface_.texture_binding_base) + index++});
+            m.Put(m.globals, OpVariable, {m.Ptr(ScUniformConstant, sampled), var, ScUniformConstant});
+            tex_var_[handle] = {var, img, sampled};
+            if (b.dim == ir::TexDim::D1) caps_.insert(CapSampled1D);
+            if (b.dim == ir::TexDim::Cube && b.array) caps_.insert(CapSampledCubeArray);
+        }
+        for (const ir::TexInfo& t : p_.tex) if (t.kind == ir::TexKind::QuerySize) caps_.insert(CapImageQuery);
+    }
+    u32 Vector(u32 scalar, const std::vector<u32>& c) {
+        if (c.size() == 1) return c[0];
+        const u32 id = m_.Id();
+        std::vector<u32>& b = m_.body;
+        b.push_back((static_cast<u32>(c.size()) + 3) << 16 | OpCompositeConstruct);
+        b.push_back(m_.Vec(scalar, static_cast<u32>(c.size())));
+        b.push_back(id);
+        b.insert(b.end(), c.begin(), c.end());
+        return id;
+    }
+    u32 OpV(u32 op, u32 type, const std::vector<u32>& args) {
+        const u32 id = m_.Id();
+        std::vector<u32>& b = m_.body;
+        b.push_back((static_cast<u32>(args.size()) + 3) << 16 | op);
+        b.push_back(type);
+        b.push_back(id);
+        b.insert(b.end(), args.begin(), args.end());
+        return id;
+    }
+    // A texture operation: a vec4 of floats (or, for size queries, of integer bits as floats).
+    u32 Texture(const ir::Inst& in) {
+        Module& m = m_;
+        const ir::TexInfo& t = p_.tex.at(in.imm);
+        const auto [var, img_t, si_t] = tex_var_.at(t.handle);
+        const u32 ft = m.F32(), it = m.I32(), v4f = m.Vec(ft, 4);
+        auto A = [&](int k) { return val_.at(in.args[k]); };
+        const u32 si = Op(OpLoad, si_t, {var});
+        const u32 nc = ir::TexCoords(t.dim);
+        const bool frag = stage_ == SpirvStage::Fragment;
+        if (t.kind == ir::TexKind::QuerySize) {
+            const u32 img = Op(OpImage, img_t, {si});
+            const u32 n = (t.dim == ir::TexDim::Cube ? 2 : nc) + (t.array ? 1 : 0);
+            const u32 size = Op(OpImageQuerySizeLod, n == 1 ? it : m.Vec(it, n), {img, Op(OpBitcast, it, {A(t.lod_arg)})});
+            const u32 levels = Op(OpImageQueryLevels, it, {img});
+            u32 c[4];
+            for (u32 k = 0; k < 3; ++k) c[k] = k < n ? (n == 1 ? size : Op(OpCompositeExtract, it, {size, k})) : m.Const(it, 0);
+            c[3] = levels;
+            for (u32& x : c) x = Op(OpBitcast, ft, {x});
+            return Op(OpCompositeConstruct, v4f, {c[0], c[1], c[2], c[3]});
+        }
+        if (t.kind == ir::TexKind::Fetch) {
+            std::vector<u32> c;
+            for (u32 k = 0; k < nc; ++k) c.push_back(Op(OpBitcast, it, {A(static_cast<int>(k))}));
+            if (t.array_arg >= 0) c.push_back(Op(OpBitcast, it, {A(t.array_arg)}));
+            const u32 img = Op(OpImage, img_t, {si});
+            const u32 lod = t.lod_arg >= 0 ? Op(OpBitcast, it, {A(t.lod_arg)}) : m.Const(it, 0);
+            return OpV(OpImageFetch, v4f, {img, Vector(it, c), ImgLod, lod});
+        }
+        std::vector<u32> c;
+        for (u32 k = 0; k < nc; ++k) c.push_back(A(static_cast<int>(k)));
+        if (t.array_arg >= 0) c.push_back(Op(OpConvertUToF, ft, {A(t.array_arg)}));
+        const u32 coord = Vector(ft, c);
+        if (t.kind == ir::TexKind::Gather) {
+            if (t.shadow) return Op(OpImageDrefGather, v4f, {si, coord, A(t.dref_arg)});
+            return Op(OpImageGather, v4f, {si, coord, m.ConstU(t.gather_comp)});
+        }
+        // sampling: implicit level (and bias) only in pixel shaders; elsewhere level 0
+        std::vector<u32> args{si, coord};
+        if (t.shadow) args.push_back(A(t.dref_arg));
+        bool implicit = false;
+        switch (t.lod) {
+        case ir::TexLod::Implicit: if (frag) implicit = true; else { args.push_back(ImgLod); args.push_back(m.ConstF(0.0f)); } break;
+        case ir::TexLod::Zero: args.push_back(ImgLod); args.push_back(m.ConstF(0.0f)); break;
+        case ir::TexLod::Bias: implicit = true; args.push_back(ImgBias); args.push_back(A(t.lod_arg)); break;
+        case ir::TexLod::Explicit: args.push_back(ImgLod); args.push_back(A(t.lod_arg)); break;
+        }
+        if (t.shadow) {
+            const u32 d = OpV(implicit ? OpImageSampleDrefImplicitLod : OpImageSampleDrefExplicitLod, ft, args);
+            return Op(OpCompositeConstruct, v4f, {d, m.ConstF(0.0f), m.ConstF(0.0f), m.ConstF(0.0f)});
+        }
+        return OpV(implicit ? OpImageSampleImplicitLod : OpImageSampleExplicitLod, v4f, args);
+    }
     u32 CbufBinding(u32 i) const { return stage_ == SpirvStage::TestCompute ? 1 + i : iface_.cbuf_binding_base + i; }
 
     // ---- graphics interfaces -------------------------------------------------------------------
@@ -358,6 +457,7 @@ public:
         for (u32 t = 0; t < 8; ++t)
             if (p_.color_reg[t][0] >= 0) color_var_[t] = Var(ScOutput, m.Vec(ScalarOf(iface_.color_output[t]), 4), {{DecLocation, t}});
         if (p_.sample_mask_reg >= 0) sample_mask_ = Var(ScOutput, m.Array(m.I32(), 1), {{DecBuiltIn, BuiltInSampleMask}});
+        if (p_.depth_reg >= 0) frag_depth_ = Var(ScOutput, m.F32(), {{DecBuiltIn, BuiltInFragDepth}});
         return true;
     }
     void FragmentEpilogue() {
@@ -391,6 +491,11 @@ public:
             m.Put(b, OpAccessChain, {m.Ptr(ScOutput, m.I32()), ptr, sample_mask_, m.ConstU(0)});
             m.Put(b, OpStore, {ptr, Op(OpBitcast, m.I32(), {v})});
         }
+        if (frag_depth_) {
+            const u32 v = m.Id();
+            m.Put(b, OpLoad, {u32t, v, reg_var_.at(p_.depth_reg)});
+            m.Put(b, OpStore, {frag_depth_, Op(OpBitcast, m.F32(), {v})});
+        }
         m.Put(b, OpBranch, {end});
         m.Put(b, OpLabel, {end});
     }
@@ -411,7 +516,10 @@ private:
     u32 main_ = 0;
     std::vector<u32> interface_;
     std::map<u32, u32> vin_var_, out_var_, in_var_, color_var_;
-    u32 vertex_id_ = 0, instance_id_ = 0, position_ = 0, point_size_ = 0, clip_var_ = 0, frag_coord_ = 0, sample_mask_ = 0;
+    u32 vertex_id_ = 0, instance_id_ = 0, position_ = 0, point_size_ = 0, clip_var_ = 0, frag_coord_ = 0, sample_mask_ = 0, frag_depth_ = 0;
+    struct TexVar { u32 var, image_type, sampled_type; };
+    std::map<u32, TexVar> tex_var_;
+    std::set<u32> caps_;
     u32 glsl_ = 0, state_var_ = 0, pc_var_ = 0;
     std::map<u32, u32> reg_var_, pred_var_, cbuf_var_;
     std::set<u32> decorated_;
@@ -614,6 +722,8 @@ private:
             case O::LOr: v = Op(OpLogicalOr, bt, {A(0), A(1)}); break;
             case O::LXor: v = Op(OpLogicalNotEqual, bt, {A(0), A(1)}); break;
             case O::LNot: v = Op(OpLogicalNot, bt, {A(0)}); break;
+            case O::Tex: v = Texture(in); break;
+            case O::TexComp: v = Op(OpBitcast, ut, {Op(OpCompositeExtract, ft, {A(0), in.imm & 3})}); break;
             }
             if (v) val_[id] = v;
         }
@@ -663,7 +773,7 @@ std::string CheckSpirvStructure(const std::vector<u32>& w) {
     std::set<u32> defined;
     // opcodes whose result id is operand 0 (types, labels, ext import, decoration-free globals) or operand 1
     static const std::set<u32> result_first = {OpExtInstImport, OpTypeVoid, OpTypeBool, OpTypeInt, OpTypeFloat, OpTypeVector,
-                                               OpTypeArray, OpTypeStruct, OpTypePointer, OpTypeFunction, OpLabel};
+                                               OpTypeArray, OpTypeStruct, OpTypePointer, OpTypeFunction, OpLabel, OpTypeImage, OpTypeSampledImage};
     static const std::set<u32> no_result = {OpDebugName, OpExtension, OpKill, OpMemoryModel, OpEntryPoint, OpExecutionMode, OpCapability, OpFunctionEnd, OpStore,
                                             OpDecorate, OpMemberDecorate, OpLoopMerge, OpSelectionMerge, OpBranch,
                                             OpBranchConditional, OpSwitch, OpReturn};

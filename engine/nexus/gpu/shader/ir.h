@@ -21,7 +21,7 @@
 
 namespace nexus::gpu::shader::ir {
 
-enum class Type : u8 { Void, U1, U32, F32 };
+enum class Type : u8 { Void, U1, U32, F32, V4 }; // V4: four 32-bit components (texture results)
 
 enum class Opcode : u16 {
     // values
@@ -53,6 +53,39 @@ enum class Opcode : u16 {
     Select,           // args: U1 condition, value if true, value if false
     // logic (U1)
     LAnd, LOr, LXor, LNot,
+    // textures
+    Tex,              // V4; imm: index into Program::tex (what and how); args as TexInfo describes
+    TexComp,          // U32 bits of component imm of the V4 args[0]
+};
+
+// Texture operations (Opcode::Tex). The handle is the instruction's 13-bit texture index; which
+// image and sampler it names is the renderer's business (texture constant buffer, TIC and TSC).
+enum class TexDim : u8 { D1, D2, D3, Cube };
+enum class TexKind : u8 {
+    Sample,    // filtered, normalised float coordinates; result: four floats
+    Fetch,     // one texel, integer coordinates and level; result: four floats
+    Gather,    // the gather_comp component of the 2x2 footprint; result: four floats
+    QuerySize, // width, height, depth or layers (integers, as many as the image has), levels in w
+};
+enum class TexLod : u8 { Implicit, Zero, Bias, Explicit };
+struct TexInfo {
+    TexKind kind = TexKind::Sample;
+    TexDim dim = TexDim::D2;
+    bool array = false, shadow = false;
+    TexLod lod = TexLod::Implicit;
+    u32 handle = 0;
+    u8 gather_comp = 0;
+    u8 mask = 0xF; // components the program reads (checked for QuerySize against the image)
+    // Arguments: the coordinates first (F32 for Sample and Gather, U32 integers for Fetch; none for
+    // QuerySize), then, where present, at these positions: the array layer (U32, low 16 bits), the
+    // level or bias (F32; U32 integer for Fetch and QuerySize), the depth reference (F32).
+    i8 array_arg = -1, lod_arg = -1, dref_arg = -1;
+};
+inline u32 TexCoords(TexDim d) { return d == TexDim::D1 ? 1 : d == TexDim::D2 ? 2 : 3; }
+// How the program uses one texture handle (the image type it needs).
+struct TexBinding {
+    TexDim dim = TexDim::D2;
+    bool array = false, shadow = false;
 };
 
 // How a stage input is read. Raw: the 32-bit value (vertex inputs; flat pixel inputs).
@@ -73,7 +106,7 @@ struct Inst {
     Type type = Type::Void;
     u32 imm = 0;
     u8 nargs = 0;
-    std::array<u32, 3> args{};
+    std::array<u32, 8> args{};
     u32 aux = 0;          // second immediate (GetInput: InputMode)
     u32 guest_offset = 0; // the Maxwell instruction it came from
 };
@@ -113,6 +146,10 @@ struct Program {
     // register of render target t's component c, of the sample mask (or -1).
     std::array<std::array<int, 4>, 8> color_reg{};
     int sample_mask_reg = -1;
+    int depth_reg = -1; // pixel shaders writing depth: its register
+    // Texture operations, and the handles used (binding order: ascending handle).
+    std::vector<TexInfo> tex;
+    std::map<u32, TexBinding> textures;
 
     bool Translated() const { return unsupported.empty(); }
 };
