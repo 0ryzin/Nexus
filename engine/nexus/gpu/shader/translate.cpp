@@ -62,6 +62,9 @@ public:
     }
     // Writes honour the instruction's guard: under a guard the old value is kept when it fails.
     void SetReg(u32 r, u32 v) {
+        reg_value_.erase(r);
+        if (r != 255) v = U(v);
+        if (!guard_ && r != 255) reg_value_[r] = v;
         rro_.erase(r);
         shfl_.erase(r);
         laneid_.erase(r);
@@ -823,7 +826,11 @@ public:
         if (layer) { t.array_arg = static_cast<i8>(a.size()); a.push_back(U(Emit(Opcode::And, Type::U32, {U(*layer), ImmU(0xFFFF)}))); }
         if (lod) { t.lod_arg = static_cast<i8>(a.size()); a.push_back(*lod); }
         if (dref) { t.dref_arg = static_cast<i8>(a.size()); a.push_back(F(*dref)); }
-        if (offset) { t.offset_arg = static_cast<i8>(a.size()); a.push_back(U(*offset)); }
+        if (offset) {
+            if (auto c = ConstValue(*offset)) { t.offset_const = true; t.offset_value = *c; }
+            else if (t.kind == TexKind::Sample) { Unsupported("a texel offset that is not a constant (Vulkan allows those only on gathers)"); }
+            else { t.offset_arg = static_cast<i8>(a.size()); a.push_back(U(*offset)); }
+        }
         if (!grads.empty()) { t.grad_arg = static_cast<i8>(a.size()); for (u32 g : grads) a.push_back(F(g)); }
         p_.tex.push_back(t);
         Inst in;
@@ -836,6 +843,24 @@ public:
         const u32 id = static_cast<u32>(p_.insts.size() - 1);
         block_->code.push_back(id);
         return id;
+    }
+    // The constant a value has, when the translator knows it: an immediate, a register set from one
+    // earlier in the block (unguarded), or a shift of such a value by a constant.
+    std::optional<u32> ConstValue(u32 v) const {
+        const Inst& in = p_.insts[v];
+        switch (in.op) {
+        case Opcode::Imm: return in.imm;
+        case Opcode::BitcastToU32: case Opcode::BitcastToF32: return ConstValue(in.args[0]);
+        case Opcode::GetReg: { if (in.imm == 255) return 0u; auto it = reg_value_.find(in.imm); if (it == reg_value_.end()) return std::nullopt; return ConstValue(it->second); }
+        case Opcode::ShrU: case Opcode::Shl: case Opcode::And: {
+            const auto a = ConstValue(in.args[0]), b = ConstValue(in.args[1]);
+            if (!a || !b) return std::nullopt;
+            if (in.op == Opcode::And) return *a & *b;
+            if (*b >= 32) return 0u;
+            return in.op == Opcode::Shl ? *a << *b : *a >> *b;
+        }
+        default: return std::nullopt;
+        }
     }
     u32 Comp(u32 tex, u32 c) { return Emit(Opcode::TexComp, Type::U32, {tex}, c); }
     bool TexCommon(TexInfo& t, bool ndv_bit, bool half_results) {
@@ -1612,6 +1637,7 @@ public:
             shfl_.clear();
             carry_.reset();
             laneid_.clear();
+            reg_value_.clear();
             for (size_t k = 0; k < b.insns.size(); ++k) {
                 offset_ = b.insns[k];
                 u64 w = 0;
@@ -1655,6 +1681,7 @@ private:
     bool fmz_ = false;
     std::optional<u32> carry_; // the carry flag (U1) as last written in this block
     std::set<u32> laneid_;     // tessellation evaluation: registers holding the lane id
+    std::map<u32, u32> reg_value_; // register -> the IR value last written to it in this block (unguarded)
     u32 local_bytes_;          // local memory per thread (header, or the compute launch)
     // SHFL.BFLY results in this block awaiting their FSWZADD: register -> (source register, lane xor)
     std::map<u32, std::pair<u32, u32>> shfl_;

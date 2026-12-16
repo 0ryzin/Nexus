@@ -263,8 +263,10 @@ encoding with envydis, the routing by known cases (`test_shader_textures`, 70 ch
 
 Offsets: one register in the operand list between the level and the depth reference, with
 signed 4-bit fields (x, y, z) or, for gather, 8-bit fields (nouveau's handleTEX); TXD keeps them in
-the upper half of the layer register. SPIR-V: a non-constant Offset operand (capability
-ImageGatherExtended, the device feature shaderImageGatherExtended).
+the upper half of the layer register. Vulkan allows register offsets only on gathers: an offset
+the translator can see was set from a constant earlier in the same block (compilers load it just
+before) becomes ConstOffset; a register offset on a fetch is added to the coordinates; on a gather
+it is the Offset operand (ImageGatherExtended); on sampling it is refused.
 
 Levels: an implicit level outside pixel shaders (no derivatives) is sampled at level 0 and noted;
 a bias outside pixel shaders is refused. Implicit-level sampling inside the dispatch loop relies

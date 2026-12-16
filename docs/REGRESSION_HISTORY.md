@@ -28,6 +28,15 @@ Newest first.
     removing either fix makes it fail.
   - **Recognise it:** a new `StageInterface` field must be added to `HashIface`, `SameIface`,
     `Save` and `Load`; a new pixel output must be added to `LiveOutputs`.
+- **Texture offsets produced invalid SPIR-V for Vulkan** (16 Dec 2026, CI spirv-val on 4217e8f:
+  `VUID-RuntimeSpirv-Offset-10213`, in the unit-test module and in the real sample
+  `tex_gather_offset`). A register offset was emitted as the `Offset` image operand, which Vulkan
+  allows only on gathers.
+  - **Fix:** the translator knows a register's value when it was set from a constant earlier in the
+    same block (`ConstValue`); such offsets become `ConstOffset`. A register offset on a fetch is
+    added to the coordinates; on a gather it stays `Offset`; on sampling it is refused by name.
+  - **Test:** `test_shader_textures` (constant and register offsets, the refusal); the CI texture
+    differential and spirv-val cover the emitted modules.
 - **Branches to a scheduling word refused** (16 Dec 2026, real sample `control.vert` compiled by
   UAM). nouveau's code generator branches to the start of a group (its scheduling word) when a
   block begins a group; the control-flow analysis rejected such targets.

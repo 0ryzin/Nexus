@@ -290,7 +290,7 @@ int main(int argc, char** argv) {
         s.texture = [](const ir::TexInfo& t, const u32* args) { return Evaluate(t, args); };
         if (ir::Run(p, s) != ir::RunResult::Exit) { std::fprintf(stderr, "case %d: did not exit\n", c); return 1; }
         const SpirvResult r = EmitSpirv(p, SpirvStage::TestCompute);
-        if (!r.error.empty() || !CheckSpirvStructure(r.words).empty()) { std::fprintf(stderr, "case %d: SPIR-V: %s\n", c, r.error.c_str()); return 1; }
+        if (!r.error.empty() || !CheckSpirvStructure(r.words).empty()) { std::fprintf(stderr, "case %d: SPIR-V: %s %s\n", c, r.error.c_str(), CheckSpirvStructure(r.words).c_str()); return 1; }
         if (dir != "-") {
             const std::string base = dir + "/case_" + std::to_string(c);
             if (FILE* f = std::fopen((base + ".spv").c_str(), "wb")) { std::fwrite(r.words.data(), 4, r.words.size(), f); std::fclose(f); }

@@ -76,8 +76,8 @@ inline std::array<u32, 4> Evaluate(const ir::TexInfo& t, const u32* a) {
         return r;
     }
     i32 off[3] = {0, 0, 0}; // texel offsets: signed 4-bit fields (8-bit for gather)
-    if (t.offset_arg >= 0) {
-        const u32 bits = t.kind == ir::TexKind::Gather ? 8 : 4, v = a[t.offset_arg];
+    if (t.offset_arg >= 0 || t.offset_const) {
+        const u32 bits = t.kind == ir::TexKind::Gather ? 8 : 4, v = t.offset_const ? t.offset_value : a[t.offset_arg];
         for (u32 k = 0; k < 3; ++k) off[k] = static_cast<i32>(v << (32 - bits * (k + 1))) >> (32 - bits);
     }
     u32 level = 0; // (gradients: the generator passes zero ones, which select level 0)

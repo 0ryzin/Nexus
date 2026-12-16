@@ -104,6 +104,10 @@ struct TexInfo {
     // 8 bits (x 7:0, y 15:8). Gradients (TexLod::Grad): d/dx and d/dy of each coordinate, in the
     // order dx0, dy0, dx1, dy1 (F32).
     i8 offset_arg = -1, grad_arg = -1;
+    // Offsets known when translating (the register was set from a constant in the same block):
+    // Vulkan allows non-constant offsets only on gathers. offset_arg is then -1.
+    bool offset_const = false;
+    u32 offset_value = 0;
 };
 inline u32 TexCoords(TexDim d) { return d == TexDim::D1 ? 1 : d == TexDim::D2 ? 2 : 3; }
 // How the program uses one texture handle (the image type it needs).
