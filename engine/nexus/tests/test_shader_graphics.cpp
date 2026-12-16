@@ -315,6 +315,22 @@ int main() {
             if (const char* dir = std::getenv("NEXUS_SPIRV_OUT"))
                 if (FILE* f = std::fopen((std::string(dir) + "/graphics_geometry.spv").c_str(), "wb")) { std::fwrite(r.words.data(), 4, r.words.size(), f); std::fclose(f); }
         }
+        { // nouveau's handle computation: S2R invocation info, (info & 0xff) * (info >> 16 & 0xff) + k
+            Asm g;
+            g.Emit((u64{0xf0c8} << 48) | 2 | (u64{0x1d} << 20) | PT);                    // S2R r2 = invocation info
+            g.Mov32i(4, 2);                                                              // vertex 2
+            g.Emit((u64{0x5a00} << 48) | 5 | (u64{2} << 8) | (u64{2} << 20) | (u64{4} << 39) | PT); // IMAD r5 = r2 * r2 + r4
+            g.Emit(isberd(5, 5));
+            g.Emit(ald_v(8, 0x80, 1, 5));
+            g.Emit(ast_v(8, 0x80, 1, 0));
+            g.Emit(out(0, 0, 3));
+            g.Exit();
+            ir::Program pg = Build(g, h);
+            ir::ThreadState s;
+            s.vertex_input = [](u32 v, u32 addr) { return B(static_cast<float>(10 * v) + static_cast<float>(addr - 0x70) / 4.0f); };
+            CHECK(pg.Translated() && ir::Run(pg, s) == ir::RunResult::Exit && s.emitted.size() == 1 && s.emitted[0][0x80] == B(24.0f) && !pg.notes.empty(),
+                  "invocation-info handle pattern reads vertex 2 (noted)");
+        }
         Asm b; b.Emit(out(0, 0, 1) | (u64{1} << 20)); b.Exit();
         CHECK(Refused(Build(b, h), "stream 1"), "geometry stream 1 refused");
         Asm c; c.Emit(ald_v(4, 0x80, 1, 0xFF)); c.Exit();

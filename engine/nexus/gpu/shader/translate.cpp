@@ -1216,6 +1216,13 @@ public:
         } else if (sr == 0x12) {
             if (compute) return Unsupported("Y direction in a compute program");
         } else if (sr == 0x11 && (Stage() == ShaderType::Geometry || Stage() == ShaderType::TessellationInit)) {
+        } else if (sr == 0x1d && (Stage() == ShaderType::Geometry || Tess())) {
+            // invocation info: nouveau computes ISBERD's operand as (info & 0xff) * ((info >> 16) &
+            // 0xff) + vertex index. NEXUS models vertex handles as vertex indices, so the info reads
+            // as 0 (documented; a program using it otherwise would be translated wrongly)
+            p_.notes.push_back("S2R at " + Hex(offset_) + ": invocation info read as 0 (vertex handles are modelled as indices)");
+            SetReg(insn_.rd, ImmU(0));
+            return true;
         } else if (sr == 0x00 && Stage() == ShaderType::Tessellation) {
             // nouveau reads the tessellation coordinate as an output attribute with the lane id as
             // its vertex: only that use is allowed (the value itself is not modelled)

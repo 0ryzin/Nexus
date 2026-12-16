@@ -195,7 +195,10 @@ Geometry shaders follow nouveau's code shape: the output handle starts at 0 in a
 are read with ALD giving ISBERD's handle for vertex index k as the vertex register; outputs with
 AST giving the current output handle; OUT.EMIT/CUT return the next handle. NEXUS models a handle
 as the vertex index (inputs) or a counter (outputs), which is exact for programs that only pass
-handles between these instructions. SPIR-V: the Geometry execution model with the input primitive
+handles between these instructions. nouveau computes ISBERD's operand as (invocation info & 0xff)
+x (invocation info >> 16 & 0xff) + vertex index (S2R 0x1d); NEXUS reads the invocation info as 0
+so that this gives the index (noted per program; a program using the info otherwise would be
+translated wrongly). SPIR-V: the Geometry execution model with the input primitive
 from the draw (StageInterface::geometry_input_vertices), output topology, vertex count and
 invocations from the header; per-vertex inputs are arrays (an out-of-range vertex index reads the
 last vertex).
