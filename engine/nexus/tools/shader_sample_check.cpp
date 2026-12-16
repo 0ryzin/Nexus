@@ -121,7 +121,9 @@ int main(int argc, char** argv) {
                 }
             } else {
                 const SpirvStage stage = h.shader_type == ShaderType::Pixel ? SpirvStage::Fragment
-                                         : h.shader_type == ShaderType::Geometry ? SpirvStage::Geometry : SpirvStage::Vertex;
+                                         : h.shader_type == ShaderType::Geometry ? SpirvStage::Geometry
+                                         : h.shader_type == ShaderType::TessellationInit ? SpirvStage::TessControl
+                                         : h.shader_type == ShaderType::Tessellation ? SpirvStage::TessEval : SpirvStage::Vertex;
                 const CompiledShader c = CompileGraphics(stage, p.guest, StageInterface{}, DenormMode::Preserve);
                 if (!c.Ok()) result = "unsupported " + c.error;
                 else {

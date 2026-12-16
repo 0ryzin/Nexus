@@ -33,6 +33,9 @@ struct ThreadState {
     // Geometry: per-vertex inputs (vertex of the primitive, address) -> bits; the vertices emitted
     // (the outputs at each EmitVertex) and, for each EndPrimitive, how many had been emitted.
     std::function<u32(u32 vertex, u32 address)> vertex_input;
+    // Tessellation control: per-vertex outputs ((vertex << 32) | address). Patch attributes are
+    // read and written under address | kPatchKey (input callback and outputs).
+    std::map<u64, u32> vertex_outputs;
     std::vector<std::map<u32, u32>> emitted;
     std::vector<size_t> cuts;
     // Texture operations: the operation and its argument bits (TexInfo gives their meaning) ->

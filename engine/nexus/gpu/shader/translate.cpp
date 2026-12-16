@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <map>
 #include <optional>
+#include <set>
 
 namespace nexus::gpu::shader {
 
@@ -45,6 +46,7 @@ public:
 
     u32 Reg(u32 r) {
         if (r == 255) return ImmU(0);
+        if (laneid_.count(r)) Unsupported("the lane id (R" + std::to_string(r) + ") read other than as the tessellation coordinate's vertex");
         if (shfl_.count(r) && !rro_read_ok_)
             Unsupported("a SHFL result (R" + std::to_string(r) + ") read by something other than the FSWZADD of a derivative");
         if (auto it = rro_.find(r); it != rro_.end() && !rro_read_ok_)
@@ -62,6 +64,7 @@ public:
     void SetReg(u32 r, u32 v) {
         rro_.erase(r);
         shfl_.erase(r);
+        laneid_.erase(r);
         for (auto it = shfl_.begin(); it != shfl_.end();) it = it->second.first == r ? shfl_.erase(it) : std::next(it);
         if (r == 255) return;
         p_.regs_used[r] = true;
@@ -592,12 +595,13 @@ public:
         if (!fresh && it->second != mode) { Unsupported("attribute " + Hex(addr) + " read with two interpolation modes"); }
         return Emit(Opcode::GetInput, t, {}, addr, mode);
     }
+    bool Tess() const { return Stage() == ShaderType::TessellationInit || Stage() == ShaderType::Tessellation; }
     bool AttributeCommon(bool store) {
         if (insn_.ra != 255) return Unsupported("indexed attribute access");
-        if (insn_.Bit(31)) return Unsupported("patch attributes");
-        if (!store && insn_.Bit(32)) return Unsupported("reading output attributes");
-        if (insn_.Bits(39, 8) != 255 && Stage() != ShaderType::Geometry)
-            return Unsupported("vertex-select register (tessellation)"); // (no operand form: read the field)
+        if (insn_.Bit(31) && !Tess()) return Unsupported("patch attributes outside tessellation");
+        if (!store && insn_.Bit(32) && !Tess()) return Unsupported("reading output attributes");
+        if (insn_.Bits(39, 8) != 255 && Stage() != ShaderType::Geometry && !Tess())
+            return Unsupported("vertex-select register in a vertex shader"); // (no operand form: read the field)
         if (insn_.Bits(20, 10) % 4) return Unsupported("unaligned attribute address");
         return true;
     }
@@ -612,7 +616,8 @@ public:
     }
     bool Ald() {
         const ShaderType st = Stage();
-        if (st != ShaderType::Vertex && st != ShaderType::Geometry) return Unsupported("ALD outside a vertex or geometry shader is not translated yet");
+        if (st == ShaderType::TessellationInit || st == ShaderType::Tessellation) return AldTess();
+        if (st != ShaderType::Vertex && st != ShaderType::Geometry) return Unsupported("ALD outside a vertex, geometry or tessellation shader");
         if (!AttributeCommon(false)) return false;
         const u32 n = insn_.Bits(47, 2) + 1, base = insn_.Bits(20, 10), vreg = insn_.Bits(39, 8);
         std::vector<u32> vals;
@@ -634,9 +639,82 @@ public:
             if (insn_.rd != 255) SetReg(insn_.rd + k <= 254 ? insn_.rd + k : 255, vals[k]);
         return true;
     }
+    // Tessellation loads. Control shaders: per-vertex inputs of the input patch (vertex register: an
+    // ISBERD handle), their own per-vertex outputs read back (.O; vertex register: the output vertex
+    // index) and patch outputs read back (.P.O). Evaluation shaders: per-vertex inputs (ISBERD
+    // handle), patch inputs (.P), the tessellation coordinate (.O a[0x2F0], a[0x2F4], whose vertex
+    // register holds the lane id: nouveau's pattern). Both: primitive id.
+    bool AldTess() {
+        if (!AttributeCommon(false)) return false;
+        const bool tcs = Stage() == ShaderType::TessellationInit;
+        const bool patch = insn_.Bit(31), out = insn_.Bit(32);
+        const u32 n = insn_.Bits(47, 2) + 1, base = insn_.Bits(20, 10), vreg = insn_.Bits(39, 8);
+        std::vector<u32> vals;
+        for (u32 k = 0; k < n; ++k) {
+            const u32 a = base + 4 * k;
+            if (patch) {
+                if (tcs && !out) return Unsupported("patch inputs in a tessellation control shader");
+                if (!tcs && out) return Unsupported("patch outputs read in a tessellation evaluation shader");
+                if (a >= 0x220) return Unsupported("patch attribute " + Hex(a));
+                if (out) p_.outputs.insert(a | kPatchKey); // control: its own patch output read back
+                else p_.inputs.emplace(a | kPatchKey, InRaw | InPatch);
+                vals.push_back(Emit(Opcode::GetInput, Type::U32, {}, a, InPatch | (out ? static_cast<u32>(InOutput) : 0u)));
+            } else if (out && tcs) {
+                if (!Generic(a) && !(a >= 0x70 && a < 0x80)) return Unsupported("control output " + Hex(a) + " read back");
+                if (vreg == 255) return Unsupported("control output read back without a vertex");
+                p_.outputs.insert(a);
+                p_.per_vertex_outputs = true;
+                vals.push_back(Emit(Opcode::GetInput, Type::U32, {Reg(vreg)}, a, InOutput));
+            } else if (out) {
+                if (a != 0x2F0 && a != 0x2F4) return Unsupported("evaluation output " + Hex(a) + " read");
+                if (vreg == 255 || !laneid_.count(vreg)) return Unsupported("tessellation coordinate without the lane id as its vertex");
+                vals.push_back(Input(a, InRaw, Type::U32));
+            } else if (a == 0x60) {
+                vals.push_back(Input(a, InRaw, Type::U32));
+            } else if (Generic(a) || (a >= 0x70 && a < 0x80)) {
+                if (vreg == 255) return Unsupported("tessellation input " + Hex(a) + " without a vertex");
+                vals.push_back(VertexInput(a, vreg));
+            } else {
+                return Unsupported("tessellation input attribute " + Hex(a));
+            }
+        }
+        for (u32 k = 0; k < n; ++k)
+            if (insn_.rd != 255) SetReg(insn_.rd + k <= 254 ? insn_.rd + k : 255, vals[k]);
+        return true;
+    }
+    // Tessellation control stores: per-vertex outputs (vertex register: the output vertex index)
+    // and patch outputs (.P: tessellation levels at 0x000..0x014, patch attributes from 0x020).
+    bool AstTcs() {
+        if (!AttributeCommon(true)) return false;
+        if (guard_) return Unsupported("predicated attribute store");
+        const bool patch = insn_.Bit(31);
+        const u32 n = insn_.Bits(47, 2) + 1, base = insn_.Bits(20, 10), vreg = insn_.Bits(39, 8);
+        for (u32 k = 0; k < n; ++k) {
+            const u32 a = base + 4 * k;
+            if (patch ? (a >= 0x220 || (a >= 0x018 && a < 0x020)) : (!Generic(a) && !(a >= 0x70 && a < 0x80)))
+                return Unsupported(std::string(patch ? "patch" : "control") + " output attribute " + Hex(a));
+        }
+        if (!patch && vreg == 255) return Unsupported("control output without a vertex");
+        for (u32 k = 0; k < n; ++k) {
+            const u32 a = base + 4 * k, r = insn_.rd == 255 ? 255 : insn_.rd + k;
+            const u32 v = Reg(r <= 254 ? r : 255);
+            if (patch) {
+                p_.outputs.insert(a | kPatchKey);
+                Emit(Opcode::SetOutput, Type::Void, {v}, a, InPatch);
+            } else {
+                p_.outputs.insert(a);
+                p_.per_vertex_outputs = true;
+                Emit(Opcode::SetOutput, Type::Void, {v, Reg(vreg)}, a);
+            }
+        }
+        return true;
+    }
     bool Ast() {
         const ShaderType st = Stage();
-        if (st != ShaderType::Vertex && st != ShaderType::Geometry) return Unsupported("AST outside a vertex or geometry shader is not translated yet");
+        if (st == ShaderType::TessellationInit) return AstTcs();
+        if (st != ShaderType::Vertex && st != ShaderType::Geometry && st != ShaderType::Tessellation)
+            return Unsupported("AST outside a vertex, geometry or tessellation shader");
+        if (st == ShaderType::Tessellation && (insn_.Bit(31) || insn_.Bits(39, 8) != 255)) return Unsupported("patch or per-vertex store in an evaluation shader");
         if (!AttributeCommon(true)) return false;
         if (guard_) return Unsupported("predicated attribute store");
         // geometry: the vertex register holds the handle of the vertex being built (from OUT); the
@@ -1099,7 +1177,13 @@ public:
             if (!compute) return Unsupported("thread or block index outside a compute program");
         } else if (sr == 0x12) {
             if (compute) return Unsupported("Y direction in a compute program");
-        } else if (sr == 0x11 && Stage() == ShaderType::Geometry) {
+        } else if (sr == 0x11 && (Stage() == ShaderType::Geometry || Stage() == ShaderType::TessellationInit)) {
+        } else if (sr == 0x00 && Stage() == ShaderType::Tessellation) {
+            // nouveau reads the tessellation coordinate as an output attribute with the lane id as
+            // its vertex: only that use is allowed (the value itself is not modelled)
+            SetReg(insn_.rd, ImmU(0));
+            if (insn_.rd != 255) laneid_.insert(insn_.rd);
+            return true;
         } else {
             static const std::map<u32, const char*> names = {{0x00, "lane id"}, {0x11, "invocation id"}, {0x13, "thread kill"}, {0x20, "packed thread id"},
                                                             {0x38, "lane mask"}, {0x39, "lane mask"}, {0x3a, "lane mask"}, {0x3b, "lane mask"}, {0x3c, "lane mask"},
@@ -1223,7 +1307,7 @@ public:
 
     // ---- geometry: ISBERD (vertex handle) and OUT (emit, cut) ----------------------------------
     bool Isberd() {
-        if (Stage() != ShaderType::Geometry) return Unsupported("ISBERD outside a geometry shader");
+        if (Stage() != ShaderType::Geometry && !Tess()) return Unsupported("ISBERD outside a geometry or tessellation shader");
         if (insn_.Bits(31, 17)) return Unsupported("ISBERD with a mode, skew or size");
         SetReg(insn_.rd, Reg(insn_.ra)); // the handle of vertex index ra: modelled as the index
         return true;
@@ -1241,6 +1325,18 @@ public:
         if (mode & 1) Emit(Opcode::EmitVertex, Type::Void, {}, stream);
         if (mode & 2) Emit(Opcode::EndPrimitive, Type::Void, {}, stream);
         SetReg(insn_.rd, Emit(Opcode::IAdd, Type::U32, {Reg(insn_.ra), ImmU(1)})); // the next handle
+        return true;
+    }
+
+
+    bool Bar() {
+        if (Stage() != ShaderType::TessellationInit) return Unsupported("BAR outside a tessellation control shader");
+        if (guard_) return Unsupported("predicated BAR");
+        if (insn_.Bits(32, 8) != 0x80) return Unsupported("BAR other than SYNC");
+        if (!insn_.Bit(43) || insn_.Bits(8, 8) != 0) return Unsupported("BAR with a barrier other than immediate 0");
+        if (insn_.Bit(44) ? insn_.Bits(20, 12) != 0 : insn_.Bits(20, 8) != 255) return Unsupported("BAR with a thread count");
+        if (insn_.Bits(39, 3) != 7 || insn_.Bit(42)) return Unsupported("BAR with a predicate");
+        Emit(Opcode::Barrier, Type::Void, {});
         return true;
     }
 
@@ -1344,6 +1440,7 @@ public:
         case Op::HMUL2: return Hmul2();
         case Op::HFMA2: return Hfma2();
         case Op::ISBERD: return Isberd();
+        case Op::BAR: return Bar();
         case Op::OUT: return Out();
         case Op::SHFL: return Shfl();
         case Op::LDL: return Ldl();
@@ -1374,6 +1471,7 @@ public:
             rro_.clear();
             shfl_.clear();
             carry_.reset();
+            laneid_.clear();
             for (size_t k = 0; k < b.insns.size(); ++k) {
                 offset_ = b.insns[k];
                 u64 w = 0;
@@ -1416,6 +1514,7 @@ private:
     bool rro_read_ok_ = false;
     bool fmz_ = false;
     std::optional<u32> carry_; // the carry flag (U1) as last written in this block
+    std::set<u32> laneid_;     // tessellation evaluation: registers holding the lane id
     u32 local_bytes_;          // local memory per thread (header, or the compute launch)
     // SHFL.BFLY results in this block awaiting their FSWZADD: register -> (source register, lane xor)
     std::map<u32, std::pair<u32, u32>> shfl_;
@@ -1428,8 +1527,9 @@ ir::Program Translate(const Cfg& cfg, const CodeReader& read, const ShaderHeader
     p.has_header = true;
     p.header = header;
     auto refuse = [&](const std::string& why) { p.unsupported.push_back({0, 0, "shader header: " + why}); return p; };
-    if (header.shader_type != ShaderType::Vertex && header.shader_type != ShaderType::Pixel && header.shader_type != ShaderType::Geometry)
-        return refuse("stage " + std::to_string(static_cast<int>(header.shader_type)) + " (tessellation) is not translated yet");
+    if (header.shader_type == ShaderType::Invalid) return refuse("no stage");
+    if (header.shader_type == ShaderType::TessellationInit && header.threads_per_input_primitive == 0)
+        return refuse("tessellation control shader with no output vertices");
     if (header.shader_type == ShaderType::Geometry) {
         if (header.output_topology == OutputTopology::None) return refuse("geometry shader without an output topology");
         if (header.max_output_vertex_count == 0) return refuse("geometry shader with no output vertices");

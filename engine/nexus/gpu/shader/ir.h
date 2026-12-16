@@ -36,7 +36,9 @@ enum class Opcode : u16 {
                       // (geometry): the input of vertex args[0] of the primitive
     EmitVertex,       // geometry: the outputs written so far become a vertex; imm: stream
     EndPrimitive,     // geometry: the strip ends; imm: stream
-    SetOutput,        // imm: address; args[0] = value (U32 bits)
+    Barrier,          // tessellation control: all invocations of the patch reach it before any goes on
+    SetOutput,        // imm: address; args[0] = value (U32 bits); aux InPatch: a patch attribute.
+                      // With args[1] (tessellation control): the output of vertex args[1]
     // float (F32)
     FAdd, FMul, FFma, FMin, FMax, FNeg, FAbs, FSaturate, FRcp, FRsq, FLog2, FSqrt,
     FSin, FCos, FExp2, // radians; MUFU after RRO (see translate.cpp)
@@ -104,7 +106,13 @@ struct TexBinding {
 // Perspective: the perspective-correct interpolation of a pixel input. ScreenLinear: its
 // screen-space linear interpolation. FragCoord: the pixel shader's position input (0x70..0x7c:
 // x, y, z and 1/w). Centroid can be added to the interpolated modes.
-enum InputMode : u32 { InRaw = 0, InPerspective = 1, InScreenLinear = 2, InFragCoord = 3, InCentroid = 0x10 };
+enum InputMode : u32 { InRaw = 0, InPerspective = 1, InScreenLinear = 2, InFragCoord = 3, InCentroid = 0x10,
+                       // tessellation: a per-patch attribute (its own address space), or (control
+                       // shaders) an output read back
+                       InPatch = 0x100, InOutput = 0x200 };
+// Patch attributes are kept apart from per-vertex ones by this bit in Program::inputs/outputs keys
+// and in the interpreter's maps.
+constexpr u32 kPatchKey = 0x10000;
 
 // Float comparisons as Maxwell encodes them: the low three bits are the less / equal / greater
 // relations, bit 3 adds "or unordered". 0 = false, 7 = ordered (num), 8 = unordered (nan), 15 = true.
@@ -154,7 +162,8 @@ struct Program {
     ShaderHeader header;
     std::map<u32, u32> inputs;   // address -> InputMode
     std::set<u32> outputs;       // addresses
-    bool per_vertex_inputs = false; // geometry: inputs read per vertex of the primitive
+    bool per_vertex_inputs = false; // geometry, tessellation: inputs read per vertex of the primitive or patch
+    bool per_vertex_outputs = false; // tessellation control: outputs written per vertex of the patch
     // Pixel shaders: where each output is when the program exits (from the header): the
     // register of render target t's component c, of the sample mask (or -1).
     std::array<std::array<int, 4>, 8> color_reg{};

@@ -112,12 +112,15 @@ int main(int argc, char** argv) {
               k != ShaderCache::Key(cfg, SpirvStage::Fragment, vs, vi), "key covers code, device and stage");
         // every part of the interface (regression: the texture binding base, Y direction and
         // geometry input were missing from the key and the cache file, 16 Dec 2026)
-        StageInterface t = vi, y = vi, g = vi;
+        StageInterface t = vi, y = vi, g = vi, d = vi, sp = vi, cw = vi, pt = vi;
         t.texture_binding_base += 1;
         y.y_negate = true;
         g.geometry_input_vertices = 6;
+        d.tess_domain = 2; sp.tess_spacing = 1; cw.tess_cw = true; pt.tess_points = true;
         CHECK(k != ShaderCache::Key(cfg, SpirvStage::Vertex, vs, t) && k != ShaderCache::Key(cfg, SpirvStage::Vertex, vs, y) &&
               k != ShaderCache::Key(cfg, SpirvStage::Vertex, vs, g), "key covers the texture binding base, Y direction, geometry input");
+        CHECK(k != ShaderCache::Key(cfg, SpirvStage::Vertex, vs, d) && k != ShaderCache::Key(cfg, SpirvStage::Vertex, vs, sp) &&
+              k != ShaderCache::Key(cfg, SpirvStage::Vertex, vs, cw) && k != ShaderCache::Key(cfg, SpirvStage::Vertex, vs, pt), "key covers the tessellation state");
     }
     { // the interface's newer fields survive a save and load
         StageInterface y = fi;

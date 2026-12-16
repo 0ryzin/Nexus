@@ -26,6 +26,7 @@ static int checks, failures;
 static u32 B(float f) { return std::bit_cast<u32>(f); }
 static u64 Top(u32 t) { return u64{t} << 48; }
 static constexpr u64 PT = u64{7} << 16;
+static u64 Bit(unsigned b) { return u64{1} << b; }
 // ALD/AST: rd, no index (RZ), address, words, no vertex register (RZ)
 static u64 Ald(u32 rd, u32 addr, u32 words) { return Top(0xefd8) | rd | (u64{0xFF} << 8) | (u64{addr} << 20) | (u64{words - 1} << 47) | (u64{0xFF} << 39) | PT; }
 static u64 Ast(u32 rs, u32 addr, u32 words) { return Top(0xeff0) | rs | (u64{0xFF} << 8) | (u64{addr} << 20) | (u64{words - 1} << 47) | (u64{0xFF} << 39) | PT; }
@@ -319,6 +320,85 @@ int main() {
         Asm c; c.Emit(ald_v(4, 0x80, 1, 0xFF)); c.Exit();
         CHECK(Refused(Build(c, h), "without a vertex"), "geometry input without a vertex refused");
     }
+    // tessellation (nouveau's code shape)
+    {
+        auto ald = [](u32 rd, u32 addr, u32 words, u32 vreg, bool patch, bool out) {
+            return (u64{0xefd8} << 48) | rd | (u64{0xFF} << 8) | (u64{addr} << 20) | (u64{words - 1} << 47) | (u64{vreg} << 39) | (u64{patch} << 31) | (u64{out} << 32) | PT; };
+        auto ast = [](u32 rs, u32 addr, u32 words, u32 vreg, bool patch) {
+            return (u64{0xeff0} << 48) | rs | (u64{0xFF} << 8) | (u64{addr} << 20) | (u64{words - 1} << 47) | (u64{vreg} << 39) | (u64{patch} << 31) | PT; };
+        auto isberd = [](u32 rd, u32 ra) { return (u64{0xefd0} << 48) | rd | (u64{ra} << 8) | PT; };
+        const u64 bar_sync = (u64{0xf0a8} << 48) | (u64{0x80} << 32) | Bit(43) | Bit(44) | (u64{7} << 39) | PT;
+        // control: copy input vertex [invocation] to output vertex [invocation], levels 2.0, patch attribute 0.x
+        Asm a;
+        a.Emit((u64{0xf0c8} << 48) | 0 | (u64{0x11} << 20) | PT); // S2R r0 = invocation id
+        a.Emit(Top(0x5c98) | 1 | (u64{0} << 20) | (u64{0xF} << 39) | PT); // MOV r1 = r0
+        a.Emit(isberd(1, 1));
+        a.Emit(ald(4, 0x70, 4, 1, false, false));
+        a.Emit(ast(4, 0x70, 4, 0, false));
+        a.Emit(ald(8, 0x80, 1, 1, false, false));
+        a.Emit(ast(8, 0x80, 1, 0, false));
+        for (u32 r = 9; r < 13; ++r) a.Mov32i(r, B(2.0f));
+        a.Emit(ast(9, 0x000, 4, 0xFF, true));   // outer levels
+        a.Emit(ast(9, 0x010, 2, 0xFF, true));   // inner levels
+        a.Emit(ast(8, 0x020, 1, 0xFF, true));   // patch attribute 0.x
+        a.Emit(bar_sync);
+        a.Mov32i(2, 0);
+        a.Emit(ald(10, 0x80, 1, 2, false, true)); // output of vertex 0, read back
+        a.Emit(ald(11, 0x000, 1, 0xFF, true, true)); // outer level 0, read back
+        a.Exit();
+        Header h = VertexHeader(0x1, 0x1, true);
+        h.Set(10, 4, 2);    // tessellation control
+        h.Set(88, 8, 3);    // three output vertices
+        h.Set(192 + 16, 4, 0xF);
+        ir::Program p = Build(a, h);
+        CHECK(p.Translated() && p.per_vertex_outputs && p.per_vertex_inputs, "tessellation control translated");
+        if (p.Translated()) {
+            ir::ThreadState s;
+            s.special = [](u32 sr) { return sr == 0x11 ? 1u : 0u; };
+            s.vertex_input = [](u32 v, u32 addr) { return B(static_cast<float>(100 * v + addr)); };
+            CHECK(ir::Run(p, s) == ir::RunResult::Exit, "control runs");
+            CHECK(s.vertex_outputs[(u64{1} << 32) | 0x74] == B(100.0f + 0x74) && s.vertex_outputs[(u64{1} << 32) | 0x80] == B(100.0f + 0x80), "output vertex 1 = input vertex 1");
+            CHECK(s.outputs[0x0 | ir::kPatchKey] == B(2.0f) && s.outputs[0x14 | ir::kPatchKey] == B(2.0f) && s.outputs[0x20 | ir::kPatchKey] == B(100.0f + 0x80), "patch outputs");
+            CHECK(s.r[10] == 0 && s.r[11] == B(2.0f), "outputs read back (vertex 0 not written by this invocation)");
+            const SpirvResult r = EmitSpirv(p, SpirvStage::TessControl);
+            CHECK(r.error.empty() && CheckSpirvStructure(r.words).empty(), "control module: %s", r.error.c_str());
+            if (const char* dir = std::getenv("NEXUS_SPIRV_OUT"))
+                if (FILE* f = std::fopen((std::string(dir) + "/graphics_tess_control.spv").c_str(), "wb")) { std::fwrite(r.words.data(), 4, r.words.size(), f); std::fclose(f); }
+        }
+        // evaluation: tessellation coordinate (u, v) through the lane id, vertex 0's position, patch attribute 0.x
+        Asm e;
+        e.Emit((u64{0xf0c8} << 48) | 0 | (u64{0x00} << 20) | PT); // S2R r0 = lane id
+        e.Emit(ald(1, 0x2F0, 1, 0, false, true));
+        e.Emit(ald(2, 0x2F4, 1, 0, false, true));
+        e.Mov32i(3, 0);
+        e.Emit(isberd(3, 3));
+        e.Emit(ald(4, 0x70, 4, 3, false, false));
+        e.Emit(ald(8, 0x020, 1, 0xFF, true, false));
+        e.Emit(ast(4, 0x70, 4, 0xFF, false));
+        e.Emit(ast(1, 0x80, 2, 0xFF, false));
+        e.Emit(ast(8, 0x88, 1, 0xFF, false));
+        e.Exit();
+        Header he = VertexHeader(0x1, 0x1, true);
+        he.Set(10, 4, 3);   // tessellation evaluation
+        he.Set(192 + 16, 4, 0xF);
+        ir::Program pe = Build(e, he);
+        CHECK(pe.Translated(), "tessellation evaluation translated");
+        if (pe.Translated()) {
+            ir::ThreadState s;
+            s.input = [](u32 addr, u32) { return addr == 0x2F0 ? B(0.25f) : addr == 0x2F4 ? B(0.5f) : addr == (0x20 | ir::kPatchKey) ? B(7.0f) : 0u; };
+            s.vertex_input = [](u32 v, u32 addr) { return B(static_cast<float>(100 * v + addr)); };
+            CHECK(ir::Run(pe, s) == ir::RunResult::Exit && s.outputs[0x80] == B(0.25f) && s.outputs[0x84] == B(0.5f) && s.outputs[0x88] == B(7.0f) &&
+                  s.outputs[0x70] == B(0x70), "evaluation: coordinate, patch input, vertex 0");
+            StageInterface ti;
+            ti.tess_domain = 1; ti.tess_spacing = 2; ti.tess_cw = true;
+            const SpirvResult r = EmitSpirv(pe, SpirvStage::TessEval, DenormMode::Preserve, &ti);
+            CHECK(r.error.empty() && CheckSpirvStructure(r.words).empty(), "evaluation module: %s", r.error.c_str());
+            if (const char* dir = std::getenv("NEXUS_SPIRV_OUT"))
+                if (FILE* f = std::fopen((std::string(dir) + "/graphics_tess_eval.spv").c_str(), "wb")) { std::fwrite(r.words.data(), 4, r.words.size(), f); std::fclose(f); }
+        }
+        Asm x; x.Emit((u64{0xf0c8} << 48) | 0 | PT); x.Emit(Iadd(1, 0, 0)); x.Exit();
+        CHECK(Refused(Build(x, he), "lane id"), "lane id used as a value refused");
+    }
     // depth output: the register after the sample mask's (4 x colour targets + 1), with or without a mask
     for (bool mask : {false, true}) {
         Asm a;
@@ -337,12 +417,12 @@ int main() {
     }
     { Asm a; a.Exit(); Header h = PixelHeader(0, 0); h.Set(576, 4, 0x3); CHECK(Refused(Build(a, h), "partial component mask"), "partial mask"); }
     { Asm a; a.Exit(); Header h = VertexHeader(0, 0, false); h.Set(10, 4, 4); h.Set(96 + 24, 4, 7); /* geometry, triangle strip, no vertex count */ CHECK(Refused(Build(a, h), "no output vertices"), "geometry stage without a vertex count"); }
-    { Asm a; a.Exit(); Header h = VertexHeader(0, 0, false); h.Set(10, 4, 3); CHECK(Refused(Build(a, h), "(tessellation) is not translated yet"), "tessellation stage"); }
+    { Asm a; a.Exit(); Header h = VertexHeader(0, 0, false); h.Set(10, 4, 2); CHECK(Refused(Build(a, h), "no output vertices"), "tessellation control without output vertices"); }
     { Asm a; a.Emit(Ipa(0, 0x80, 3)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(2, 1)), "IPA.SC"), "ipa sc"); }
     { Asm a; a.Emit(Ipa(0, 0x80, 0)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(0, 1)), "does not declare"), "ipa undeclared"); }
     { Asm a; a.Emit(Ald(0, 0x80, 1) & ~(u64{0xFF} << 8) | (u64{3} << 8)); a.Exit(); CHECK(Refused(Build(a, VertexHeader(1, 0, false)), "indexed"), "indexed ald"); }
     { Asm a; a.Emit((Ast(0, 0x80, 1) & ~(u64{0xF} << 16)) | (u64{1} << 16)); a.Exit(); CHECK(Refused(Build(a, VertexHeader(0, 1, false)), "predicated"), "predicated ast"); }
-    { Asm a; a.Emit(Ald(0, 0x80, 1)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(2, 1)), "outside a vertex or geometry shader"), "ald in a pixel shader"); }
+    { Asm a; a.Emit(Ald(0, 0x80, 1)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(2, 1)), "outside a vertex, geometry or tessellation shader"), "ald in a pixel shader"); }
     { Asm a; a.Kil(); CHECK(Refused(Build(a, VertexHeader(0, 0, false)), "KIL outside a pixel shader"), "kil in a vertex shader"); }
     { Asm a; a.Emit(Ast(0, 0x64, 1)); a.Exit(); CHECK(Refused(Build(a, VertexHeader(0, 0, false)), "output attribute 0x64"), "layer output from a vertex shader"); }
     std::printf("shader graphics: %d checks, %d failures\n", checks, failures);

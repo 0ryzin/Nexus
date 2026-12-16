@@ -27,14 +27,19 @@ void HashIface(Hash& h, const StageInterface& i) {
     h.U32(i.texture_binding_base);
     h.U32(i.y_negate);
     h.U32(i.geometry_input_vertices);
+    h.U32(i.tess_domain);
+    h.U32(i.tess_spacing);
+    h.U32(i.tess_cw);
+    h.U32(i.tess_points);
 }
 bool SameIface(const StageInterface& a, const StageInterface& b) {
     return a.vertex_input == b.vertex_input && a.color_output == b.color_output && a.cbuf_binding_base == b.cbuf_binding_base &&
-           a.texture_binding_base == b.texture_binding_base && a.y_negate == b.y_negate && a.geometry_input_vertices == b.geometry_input_vertices;
+           a.texture_binding_base == b.texture_binding_base && a.y_negate == b.y_negate && a.geometry_input_vertices == b.geometry_input_vertices &&
+           a.tess_domain == b.tess_domain && a.tess_spacing == b.tess_spacing && a.tess_cw == b.tess_cw && a.tess_points == b.tess_points;
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 2; // 2: the interface's texture binding base, Y direction and geometry input
+constexpr u32 kFormat = 3; // 2: texture binding base, Y direction, geometry input; 3: tessellation state
 
 struct Writer {
     std::vector<u8> d;
@@ -150,6 +155,10 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             x.U32(e->iface.texture_binding_base);
             x.U32(e->iface.y_negate);
             x.U32(e->iface.geometry_input_vertices);
+            x.U32(e->iface.tess_domain);
+            x.U32(e->iface.tess_spacing);
+            x.U32(e->iface.tess_cw);
+            x.U32(e->iface.tess_points);
             x.U32(static_cast<u32>(e->guest.size()));
             x.Bytes(e->guest.data(), e->guest.size());
             x.U32(static_cast<u32>(e->spirv.size()));
@@ -221,6 +230,10 @@ bool ShaderCache::Load(const std::string& path, std::string* reason) {
         e->iface.texture_binding_base = x.U32();
         e->iface.y_negate = x.U32() != 0;
         e->iface.geometry_input_vertices = x.U32();
+        e->iface.tess_domain = x.U32();
+        e->iface.tess_spacing = x.U32();
+        e->iface.tess_cw = x.U32() != 0;
+        e->iface.tess_points = x.U32() != 0;
         const u32 gn = x.U32();
         if (!x.ok || gn > payload.size()) { stopped = "bad entry " + std::to_string(k); break; }
         e->guest.resize(gn);

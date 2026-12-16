@@ -166,6 +166,8 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | S2R | | thread and block indices (compute), Y direction (graphics, from the viewport state) | lane id, lane masks, clocks, invocation id, thread kill, others |
 | FSET, ISET, PSETP | R, C, I | all comparisons, .BF, AND/OR/XOR | .CC, .X |
 | ALD, AST | | vertex shaders: generic attributes, vertex/instance id, position, point size, clip distances; geometry shaders: per-vertex inputs (vertex register), primitive id, outputs incl. layer and viewport | indexed, patch, tessellation, predicated AST |
+| ALD/AST (tessellation) | | control: per-vertex inputs (ISBERD handle), per-vertex outputs by output vertex index, patch outputs (levels at 0x000/0x010, attributes from 0x020), outputs read back (.O, .P.O); evaluation: per-vertex and patch inputs, the tessellation coordinate (.O a[0x2F0/0x2F4] with the lane id as vertex) | indexed attributes, patch inputs in control shaders |
+| BAR | | SYNC with barrier 0 and all threads (tessellation control) | other barriers, compute |
 | ISBERD, OUT | | geometry shaders: vertex handles (modelled as the vertex index), emit, cut, emit-then-cut on stream 0 | other streams, register or constant-buffer streams |
 | IPA | | pixel shaders: FragCoord, generic inputs per header interpolation, pass/multiply/constant, centroid, .SAT | .SC, offset, indexed |
 | LDC | | 8/16/32/64-bit, index register, out of range reads 0 | addressing modes IL/IS/ISL |
@@ -195,7 +197,19 @@ as the vertex index (inputs) or a counter (outputs), which is exact for programs
 handles between these instructions. SPIR-V: the Geometry execution model with the input primitive
 from the draw (StageInterface::geometry_input_vertices), output topology, vertex count and
 invocations from the header; per-vertex inputs are arrays (an out-of-range vertex index reads the
-last vertex). Tessellation stages are not translated yet.
+last vertex).
+
+Tessellation also follows nouveau's code shape (Mesa, MIT; read in UAM's copy): control shaders
+read input vertex k through ISBERD's handle, write output vertex k with the index itself as the
+vertex register (normally the invocation id from S2R 0x11), write patch attributes with .P
+(tessellation levels at 0x000-0x014, patch attribute N at 0x020 + 16N, UAM's nv_attributes.h)
+and synchronise with BAR.SYNC; evaluation shaders read the tessellation coordinate as output
+attributes 0x2F0/0x2F4 with the lane id as vertex. NEXUS allows the lane id only in that role.
+SPIR-V: input arrays of 32 (gl_MaxPatchVertices), control outputs as arrays of the header's
+output vertex count, levels as TessLevelOuter/Inner, patch attribute N at Location 31 - N
+(collisions with per-vertex locations are refused). The evaluation domain, spacing, winding and
+point mode are draw state (StageInterface). The IR interpreter runs one invocation at a time
+(a barrier is a no-op there), so reading another invocation's outputs is only checked on a GPU.
 
 Local memory starts at zero in NEXUS (the hardware leaves it undefined); accesses beyond the
 declared size read 0 and are dropped. The front-face input (a[0x3FC]) reads all ones when the

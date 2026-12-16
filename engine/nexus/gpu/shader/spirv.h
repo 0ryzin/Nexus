@@ -38,7 +38,10 @@ struct StageInterface {
     u32 cbuf_binding_base = 0;                 // constant buffer i at binding base + i (set 0)
     u32 texture_binding_base = 32;
     bool y_negate = false;
-    u32 geometry_input_vertices = 3;           // 1 points, 2 lines, 4 lines with adjacency, 3 triangles, 6 with adjacency                     // S2R Y direction reads -1.0 (else +1.0): viewport state             // the k-th texture handle used (ascending) at base + k (set 0)
+    u32 geometry_input_vertices = 3;           // 1 points, 2 lines, 4 lines with adjacency, 3 triangles, 6 with adjacency
+    u32 tess_domain = 1;                       // 0 isolines, 1 triangles, 2 quads
+    u32 tess_spacing = 0;                      // 0 equal, 1 fractional even, 2 fractional odd
+    bool tess_cw = false, tess_points = false; // winding (else counter-clockwise), point mode                     // S2R Y direction reads -1.0 (else +1.0): viewport state             // the k-th texture handle used (ascending) at base + k (set 0)
 };
 
 enum class SpirvStage {
@@ -61,6 +64,13 @@ enum class SpirvStage {
     // ViewportIndex; OUT becomes OpEmitVertex / OpEndPrimitive. The input primitive comes from the
     // draw (StageInterface), the output topology, vertex count and invocations from the header.
     Geometry,
+    // Tessellation control and evaluation shaders. Per-vertex inputs are arrays of 32
+    // (gl_MaxPatchVertices); control outputs per vertex are arrays of the header's output vertex
+    // count, indexed by the AST's vertex register; patch attributes: TessLevelOuter[4] (0x000),
+    // TessLevelInner[2] (0x010), patch attribute N at Location 31 - N (decorated Patch). The
+    // evaluation domain, spacing, winding and point mode come from the draw state (StageInterface).
+    TessControl,
+    TessEval,
 };
 
 enum class DenormMode {

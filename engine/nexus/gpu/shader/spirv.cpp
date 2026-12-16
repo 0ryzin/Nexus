@@ -31,13 +31,15 @@ enum SpvOp : u32 {
     OpTypeImage = 25, OpTypeSampledImage = 27, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88,
     OpImageSampleDrefImplicitLod = 89, OpImageSampleDrefExplicitLod = 90, OpImageFetch = 95, OpImageGather = 96,
     OpImageDrefGather = 97, OpImage = 100, OpImageQuerySizeLod = 103, OpImageQueryLevels = 106,
-    OpConstantNull = 46, OpEmitVertex = 218, OpEndPrimitive = 219, OpUMulExtended = 151, OpSMulExtended = 152, OpDPdxFine = 210, OpDPdyFine = 211,
+    OpConstantNull = 46, OpEmitVertex = 218, OpEndPrimitive = 219, OpControlBarrier = 224, OpUMulExtended = 151, OpSMulExtended = 152, OpDPdxFine = 210, OpDPdyFine = 211,
 };
 enum : u32 { CapSampled1D = 43, CapSampledCubeArray = 45, CapImageQuery = 50, ScUniformConstant = 0, ImgBias = 1, ImgLod = 2,
              BuiltInFragDepth = 22, ModeDepthReplacing = 12, BuiltInWorkgroupId = 26, BuiltInFrontFacing = 17, CapGeometry = 2, ModelGeometry = 3, ModeInvocations = 0, ModeInputPoints = 19,
              ModeInputLines = 20, ModeInputLinesAdjacency = 21, ModeTriangles = 22, ModeInputTrianglesAdjacency = 23, ModeOutputVertices = 26,
              ModeOutputPoints = 27, ModeOutputLineStrip = 28, ModeOutputTriangleStrip = 29, BuiltInPrimitiveId = 7, BuiltInInvocationId = 8,
-             BuiltInLayer = 9, BuiltInViewportIndex = 10, BuiltInLocalInvocationId = 27, CapDerivativeControl = 51, GlslPackHalf2x16 = 58, GlslUnpackHalf2x16 = 62 };
+             BuiltInLayer = 9, BuiltInViewportIndex = 10, CapTessellation = 3, ModelTessControl = 1, ModelTessEval = 2,
+             ModeSpacingEqual = 1, ModeVertexOrderCw = 4, ModeVertexOrderCcw = 5, ModePointMode = 10, ModeQuads = 24, ModeIsolines = 25,
+             BuiltInTessLevelOuter = 11, BuiltInTessLevelInner = 12, BuiltInTessCoord = 13, DecPatch = 15, ScopeWorkgroup = 2, ScopeInvocation = 4, BuiltInLocalInvocationId = 27, CapDerivativeControl = 51, GlslPackHalf2x16 = 58, GlslUnpackHalf2x16 = 62 };
 enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment = 4, ModeOriginUpperLeft = 7,
              ScInput = 1, ScOutput = 3, DecBuiltIn = 11, DecNoPerspective = 13, DecFlat = 14, DecCentroid = 16,
              DecLocation = 30, DecComponent = 31, BuiltInPosition = 0, BuiltInPointSize = 1, BuiltInClipDistance = 3,
@@ -141,6 +143,7 @@ public:
         if (stage_ == SpirvStage::Vertex && !DeclareVertex(r.error)) return r;
         if (stage_ == SpirvStage::Fragment && !DeclareFragment(r.error)) return r;
         if (stage_ == SpirvStage::Geometry && !DeclareGeometry(r.error)) return r;
+        if ((stage_ == SpirvStage::TessControl || stage_ == SpirvStage::TessEval) && !DeclareTess(r.error)) return r;
 
         // function
         std::vector<u32>& b = m.body;
@@ -210,6 +213,7 @@ public:
         std::vector<u32>& h = m.header_ops;
         m.Put(h, OpCapability, {CapShader});
         if (stage_ == SpirvStage::Geometry) m.Put(h, OpCapability, {CapGeometry});
+        if (stage_ == SpirvStage::TessControl || stage_ == SpirvStage::TessEval) m.Put(h, OpCapability, {CapTessellation});
         if (clip_var_) m.Put(h, OpCapability, {CapClipDistance});
         for (u32 c : caps_) m.Put(h, OpCapability, {c});
         // Maxwell keeps denormals (unless an instruction says .FTZ), signed zeros, infinities and
@@ -223,11 +227,20 @@ public:
         if (stage_ == SpirvStage::Vertex) model = ModelVertex;
         if (stage_ == SpirvStage::Fragment) model = ModelFragment;
         if (stage_ == SpirvStage::Geometry) model = ModelGeometry;
+        if (stage_ == SpirvStage::TessControl) model = ModelTessControl;
+        if (stage_ == SpirvStage::TessEval) model = ModelTessEval;
         m.PutString(h, OpEntryPoint, {model, main_}, "main", {});
         AppendInterface(h); // SPIR-V 1.3: the entry point lists its Input and Output variables
         if (stage_ == SpirvStage::TestCompute) m.Put(h, OpExecutionMode, {main_, ModeLocalSize, 1, 1, 1});
         if (stage_ == SpirvStage::Fragment) m.Put(h, OpExecutionMode, {main_, ModeOriginUpperLeft});
         if (frag_depth_) m.Put(h, OpExecutionMode, {main_, ModeDepthReplacing});
+        if (stage_ == SpirvStage::TessControl) m.Put(h, OpExecutionMode, {main_, ModeOutputVertices, p_.header.threads_per_input_primitive});
+        if (stage_ == SpirvStage::TessEval) {
+            m.Put(h, OpExecutionMode, {main_, iface_.tess_domain == 0 ? ModeIsolines : iface_.tess_domain == 2 ? ModeQuads : ModeTriangles});
+            m.Put(h, OpExecutionMode, {main_, ModeSpacingEqual + std::min<u32>(iface_.tess_spacing, 2)});
+            m.Put(h, OpExecutionMode, {main_, iface_.tess_cw ? ModeVertexOrderCw : ModeVertexOrderCcw});
+            if (iface_.tess_points) m.Put(h, OpExecutionMode, {main_, ModePointMode});
+        }
         if (stage_ == SpirvStage::Geometry) {
             const u32 nv = iface_.geometry_input_vertices;
             const u32 in_mode = nv == 1 ? ModeInputPoints : nv == 2 ? ModeInputLines : nv == 4 ? ModeInputLinesAdjacency : nv == 6 ? ModeInputTrianglesAdjacency : ModeTriangles;
@@ -496,6 +509,87 @@ public:
         if (p_.specials.count(0x11)) invocation_id_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInInvocationId}});
         return DeclareOutputs(error);
     }
+    // Tessellation (both stages). kPatchVertices: the input arrays' size (gl_MaxPatchVertices).
+    static constexpr u32 kPatchVertices = 32;
+    u32 PatchLocation(u32 addr) const { return 31 - (addr - 0x20) / 16; }
+    bool DeclareTess(std::string& error) {
+        Module& m = m_;
+        const bool tcs = stage_ == SpirvStage::TessControl;
+        const u32 nout = std::max<u32>(1, p_.header.threads_per_input_primitive);
+        auto patch_var = [&](u32 addr, u32 sc) -> bool {
+            if (addr < 0x10) { if (!tess_outer_[sc == ScOutput]) tess_outer_[sc == ScOutput] = Var(sc, m.Array(m.F32(), 4), {{DecBuiltIn, BuiltInTessLevelOuter}, {DecPatch}}); return true; }
+            if (addr < 0x18) { if (!tess_inner_[sc == ScOutput]) tess_inner_[sc == ScOutput] = Var(sc, m.Array(m.F32(), 2), {{DecBuiltIn, BuiltInTessLevelInner}, {DecPatch}}); return true; }
+            if (addr < 0x20) { error = "patch attribute " + std::to_string(addr); return false; }
+            const u32 loc = PatchLocation(addr), comp = (addr % 16) / 4;
+            if (!patch_var_.count(addr)) patch_var_[addr] = Var(sc, m.F32(), {{DecLocation, loc}, {DecComponent, comp}, {DecPatch}});
+            return true;
+        };
+        for (auto [key, mode] : p_.inputs) {
+            const u32 addr = key & 0xFFFF;
+            if (addr == 0x60 && !(key & ir::kPatchKey)) { primitive_id_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInPrimitiveId}}); continue; }
+            if (key & ir::kPatchKey) { if (tcs) continue; if (!patch_var(addr, ScInput)) return false; continue; }
+            if (!tcs && (addr == 0x2F0 || addr == 0x2F4)) { if (!tess_coord_) tess_coord_ = Var(ScInput, m.Vec(m.F32(), 3), {{DecBuiltIn, BuiltInTessCoord}}); continue; }
+            if (addr >= 0x70 && addr < 0x80) { if (!gs_position_) gs_position_ = Var(ScInput, m.Array(m.Vec(m.F32(), 4), kPatchVertices), {{DecBuiltIn, BuiltInPosition}}); continue; }
+            if (addr < 0x80 || addr >= 0x280) { error = "tessellation input " + std::to_string(addr) + " has no Vulkan equivalent here"; return false; }
+            const u32 slot = (addr - 0x80) / 16, comp = (addr % 16) / 4;
+            in_var_[addr] = Var(ScInput, m.Array(m.F32(), kPatchVertices), {{DecLocation, slot}, {DecComponent, comp}});
+        }
+        if (p_.specials.count(0x11)) invocation_id_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInInvocationId}});
+        if (!tcs) return DeclareOutputs(error);
+        std::set<u32> out_locations;
+        for (u32 key : p_.outputs) {
+            const u32 addr = key & 0xFFFF;
+            if (key & ir::kPatchKey) {
+                if (!patch_var(addr, ScOutput)) return false;
+                if (addr >= 0x20 && !out_locations.insert(PatchLocation(addr) * 4 + (addr % 16) / 4).second) { error = "patch location collision"; return false; }
+                continue;
+            }
+            if (addr >= 0x70 && addr < 0x80) { if (!position_) position_ = Var(ScOutput, m.Array(m.Vec(m.F32(), 4), nout), {{DecBuiltIn, BuiltInPosition}}); continue; }
+            if (addr < 0x80 || addr >= 0x280) { error = "control output " + std::to_string(addr) + " has no Vulkan equivalent here"; return false; }
+            const u32 slot = (addr - 0x80) / 16, comp = (addr % 16) / 4;
+            if (!out_locations.insert(slot * 4 + comp).second) { error = "location collision between a per-vertex and a patch output"; return false; }
+            out_var_[addr] = Var(ScOutput, m.Array(m.F32(), nout), {{DecLocation, slot}, {DecComponent, comp}});
+        }
+        return true;
+    }
+    u32 Clamp(u32 v, u32 n) { Module& m = m_; return Op(OpSelect, m.U32(), {Op(OpULessThan, m.Bool(), {v, m.ConstU(n)}), v, m.ConstU(n - 1)}); }
+    u32 PatchPtr(u32 addr, u32 sc) {
+        Module& m = m_;
+        const u32 fp = m.Ptr(sc, m.F32());
+        const bool out = sc == ScOutput;
+        if (addr < 0x10) return Op(OpAccessChain, fp, {tess_outer_[out], m.ConstU(addr / 4)});
+        if (addr < 0x18) return Op(OpAccessChain, fp, {tess_inner_[out], m.ConstU((addr - 0x10) / 4)});
+        return patch_var_.at(addr);
+    }
+    u32 TessInput(const ir::Inst& in) {
+        Module& m = m_;
+        const u32 addr = in.imm;
+        const bool tcs = stage_ == SpirvStage::TessControl;
+        if (in.aux & ir::InOutput) { // control: an output read back
+            if (!in.nargs) return ToU32(Op(OpLoad, m.F32(), {PatchPtr(addr, ScOutput)}), m.F32());
+            const u32 idx = Clamp(val_.at(in.args[0]), std::max<u32>(1, p_.header.threads_per_input_primitive));
+            const u32 ptr = addr >= 0x70 && addr < 0x80 ? Op(OpAccessChain, m.Ptr(ScOutput, m.F32()), {position_, idx, m.ConstU((addr - 0x70) / 4)})
+                                                        : Op(OpAccessChain, m.Ptr(ScOutput, m.F32()), {out_var_.at(addr), idx});
+            return ToU32(Op(OpLoad, m.F32(), {ptr}), m.F32());
+        }
+        if (in.aux & ir::InPatch) return ToU32(Op(OpLoad, m.F32(), {PatchPtr(addr, ScInput)}), m.F32());
+        if (addr == 0x60) return ToU32(Op(OpLoad, m.I32(), {primitive_id_}), m.I32());
+        if (!tcs && (addr == 0x2F0 || addr == 0x2F4))
+            return ToU32(Op(OpCompositeExtract, m.F32(), {Op(OpLoad, m.Vec(m.F32(), 3), {tess_coord_}), addr == 0x2F0 ? 0u : 1u}), m.F32());
+        const u32 idx = Clamp(val_.at(in.args[0]), kPatchVertices);
+        const u32 ptr = addr >= 0x70 && addr < 0x80 ? Op(OpAccessChain, m.Ptr(ScInput, m.F32()), {gs_position_, idx, m.ConstU((addr - 0x70) / 4)})
+                                                    : Op(OpAccessChain, m.Ptr(ScInput, m.F32()), {in_var_.at(addr), idx});
+        return ToU32(Op(OpLoad, m.F32(), {ptr}), m.F32());
+    }
+    void TessOutput(const ir::Inst& in) {
+        Module& m = m_;
+        const u32 addr = in.imm, f = Op(OpBitcast, m.F32(), {val_.at(in.args[0])});
+        if (in.aux & ir::InPatch) { m.Put(m.body, OpStore, {PatchPtr(addr, ScOutput), f}); return; }
+        const u32 idx = Clamp(val_.at(in.args[1]), std::max<u32>(1, p_.header.threads_per_input_primitive));
+        const u32 ptr = addr >= 0x70 && addr < 0x80 ? Op(OpAccessChain, m.Ptr(ScOutput, m.F32()), {position_, idx, m.ConstU((addr - 0x70) / 4)})
+                                                    : Op(OpAccessChain, m.Ptr(ScOutput, m.F32()), {out_var_.at(addr), idx});
+        m.Put(m.body, OpStore, {ptr, f});
+    }
     bool DeclareFragment(std::string& error) {
         Module& m = m_;
         for (auto [addr, mode] : p_.inputs) {
@@ -586,6 +680,8 @@ private:
     std::vector<u32> interface_;
     std::map<u32, u32> vin_var_, out_var_, in_var_, color_var_;
     u32 vertex_id_ = 0, instance_id_ = 0, position_ = 0, point_size_ = 0, clip_var_ = 0, frag_coord_ = 0, sample_mask_ = 0, frag_depth_ = 0;
+    u32 tess_outer_[2] = {}, tess_inner_[2] = {}, tess_coord_ = 0; // [0] input, [1] output
+    std::map<u32, u32> patch_var_;
     struct TexVar { u32 var, image_type, sampled_type; };
     std::map<u32, TexVar> tex_var_;
     std::set<u32> caps_;
@@ -672,6 +768,7 @@ private:
             const u32 vec = Op(OpLoad, m.Vec(scalar, 4), {vin_var_.at(slot)});
             return ToU32(Op(OpCompositeExtract, scalar, {vec, (addr % 16) / 4}), scalar);
         }
+        if (stage_ == SpirvStage::TessControl || stage_ == SpirvStage::TessEval) return TessInput(in);
         if (stage_ == SpirvStage::Geometry) {
             if (addr == 0x60) return ToU32(Op(OpLoad, m.I32(), {primitive_id_}), m.I32());
             const u32 vtx = val_.at(in.args[0]);
@@ -738,7 +835,11 @@ private:
                 break;
             }
             case O::GetInput: v = Input(in); break;
-            case O::SetOutput: Output(in.imm, A(0)); break;
+            case O::SetOutput:
+                if (stage_ == SpirvStage::TessControl) TessOutput(in);
+                else Output(in.imm, A(0));
+                break;
+            case O::Barrier: m.Put(m.body, OpControlBarrier, {m.ConstU(ScopeWorkgroup), m.ConstU(ScopeInvocation), m.ConstU(0)}); break;
             // NoContraction: each Maxwell operation rounds once, exactly where the program says;
             // without it drivers may fuse a multiply and an add or reassociate (Mesa's NIR does)
             case O::FAdd: v = Exact(Op(OpFAdd, ft, {A(0), A(1)})); break;
@@ -867,6 +968,8 @@ SpirvResult EmitSpirv(const ir::Program& p, SpirvStage stage, DenormMode denorm,
     if (stage == SpirvStage::Vertex && p.header.shader_type != ShaderType::Vertex) return {{}, "not a vertex program"};
     if (stage == SpirvStage::Fragment && p.header.shader_type != ShaderType::Pixel) return {{}, "not a pixel program"};
     if (stage == SpirvStage::Geometry && p.header.shader_type != ShaderType::Geometry) return {{}, "not a geometry program"};
+    if (stage == SpirvStage::TessControl && p.header.shader_type != ShaderType::TessellationInit) return {{}, "not a tessellation control program"};
+    if (stage == SpirvStage::TessEval && p.header.shader_type != ShaderType::Tessellation) return {{}, "not a tessellation evaluation program"};
     return Emitter(p, stage, denorm, iface ? *iface : StageInterface{}).Run();
 }
 
@@ -877,7 +980,7 @@ std::string CheckSpirvStructure(const std::vector<u32>& w) {
     // opcodes whose result id is operand 0 (types, labels, ext import, decoration-free globals) or operand 1
     static const std::set<u32> result_first = {OpExtInstImport, OpTypeVoid, OpTypeBool, OpTypeInt, OpTypeFloat, OpTypeVector,
                                                OpTypeArray, OpTypeStruct, OpTypePointer, OpTypeFunction, OpLabel, OpTypeImage, OpTypeSampledImage};
-    static const std::set<u32> no_result = {OpDebugName, OpExtension, OpKill, OpEmitVertex, OpEndPrimitive, OpMemoryModel, OpEntryPoint, OpExecutionMode, OpCapability, OpFunctionEnd, OpStore,
+    static const std::set<u32> no_result = {OpDebugName, OpExtension, OpKill, OpEmitVertex, OpEndPrimitive, OpControlBarrier, OpMemoryModel, OpEntryPoint, OpExecutionMode, OpCapability, OpFunctionEnd, OpStore,
                                             OpDecorate, OpMemberDecorate, OpLoopMerge, OpSelectionMerge, OpBranch,
                                             OpBranchConditional, OpSwitch, OpReturn};
     std::set<std::vector<u32>> decorations;

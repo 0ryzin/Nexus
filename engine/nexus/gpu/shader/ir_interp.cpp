@@ -85,12 +85,19 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
             case Opcode::SetPred: if (in.imm != 7) s.p[in.imm] = v[a0]; break;
             case Opcode::GetCbuf: v[id] = s.cbuf && v[a0] < 0x10000 ? s.cbuf(in.imm, v[a0] & ~3u) : 0; break;
             case Opcode::GetInput:
-                if (in.nargs) v[id] = s.vertex_input ? s.vertex_input(v[a0], in.imm) : 0;
-                else v[id] = s.input ? s.input(in.imm, in.aux) : 0;
+                if (in.aux & InOutput) { // tessellation control: an output read back
+                    if (in.nargs) { auto it = s.vertex_outputs.find((u64{v[a0]} << 32) | in.imm); v[id] = it == s.vertex_outputs.end() ? 0 : it->second; }
+                    else { auto it = s.outputs.find(in.imm | kPatchKey); v[id] = it == s.outputs.end() ? 0 : it->second; }
+                } else if (in.nargs) v[id] = s.vertex_input ? s.vertex_input(v[a0], in.imm) : 0;
+                else v[id] = s.input ? s.input(in.imm | ((in.aux & InPatch) ? kPatchKey : 0u), in.aux) : 0;
                 break;
             case Opcode::EmitVertex: s.emitted.push_back(s.outputs); break;
             case Opcode::EndPrimitive: s.cuts.push_back(s.emitted.size()); break;
-            case Opcode::SetOutput: s.outputs[in.imm] = v[a0]; break;
+            case Opcode::Barrier: break; // one invocation at a time: callers run the invocations of a patch themselves
+            case Opcode::SetOutput:
+                if (in.nargs > 1) s.vertex_outputs[(u64{v[a1]} << 32) | in.imm] = v[a0];
+                else s.outputs[in.imm | ((in.aux & InPatch) ? kPatchKey : 0u)] = v[a0];
+                break;
             case Opcode::FAdd: setf(id, f(a0) + f(a1)); break;
             case Opcode::FMul: setf(id, f(a0) * f(a1)); break;
             case Opcode::FFma: setf(id, std::fma(f(a0), f(a1), f(a2))); break;

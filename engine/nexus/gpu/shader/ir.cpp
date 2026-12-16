@@ -9,7 +9,7 @@ namespace nexus::gpu::shader::ir {
 const char* OpcodeName(Opcode op) {
     switch (op) {
 #define N(x) case Opcode::x: return #x;
-    N(Imm) N(GetReg) N(SetReg) N(GetPred) N(SetPred) N(GetCbuf) N(GetInput) N(EmitVertex) N(EndPrimitive) N(SetOutput) N(FAdd) N(FMul) N(FFma) N(FMin) N(FMax) N(FNeg) N(FAbs)
+    N(Imm) N(GetReg) N(SetReg) N(GetPred) N(SetPred) N(GetCbuf) N(GetInput) N(EmitVertex) N(EndPrimitive) N(Barrier) N(SetOutput) N(FAdd) N(FMul) N(FFma) N(FMin) N(FMax) N(FNeg) N(FAbs)
     N(FSaturate) N(FRcp) N(FRsq) N(FLog2) N(FSqrt) N(FSin) N(FCos) N(FExp2) N(FCmp) N(IAdd) N(INeg) N(And) N(Or) N(Xor) N(Not) N(Shl) N(ShrU) N(ShrS)
     N(ICmp) N(IMul) N(Popc) N(FindMsb) N(CvtSToF) N(CvtUToF) N(CvtFToS) N(CvtFToU) N(FRound) N(BitcastToF32) N(BitcastToU32) N(Select) N(LAnd) N(LOr) N(LXor) N(LNot) N(HalfToF32) N(F32ToHalf) N(FDeriv) N(IMulHi) N(LoadLocal) N(StoreLocal) N(GetSpecial) N(Tex) N(TexComp)
 #undef N
