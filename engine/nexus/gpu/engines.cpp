@@ -364,6 +364,8 @@ private:
         const u64 region = (u64{regs_[0x1608 / 4] & 0xFF} << 32) | regs_[0x160C / 4];
         static const char* kSlot[6] = {"vertex A", "vertex", "tessellation init", "tessellation", "geometry", "pixel"};
         std::string summary;
+        bool later_vtg = false; // a tessellation or geometry program runs after the vertex program
+        for (u32 j = 2; j < 5; ++j) later_vtg |= Bits(regs_[(0x2000 + j * 64) / 4], 0, 0) != 0;
         for (u32 j = 0; j < 6; ++j) {
             const u32 sh = regs_[(0x2000 + j * 64) / 4]; // SET_PIPELINE_SHADER(j): ENABLE 0:0, TYPE 7:4
             if (!Bits(sh, 0, 0)) continue;
@@ -402,6 +404,18 @@ private:
                 else if (fn >= 1 && fn <= 8) iface.alpha_func = fn - 1;
                 else return c.Gap("draw: alpha function " + Hex(fn));
                 iface.alpha_ref = std::bit_cast<float>(regs_[0x1310 / 4]);
+            }
+            // draws of points: the last program before rasterisation must write PointSize (Vulkan). From
+            // the program when SET_ATTRIBUTE_POINT_SIZE (0x1910) is enabled, else SET_POINT_SIZE (0x1518)
+            // (open-gpu-doc names; deko3d leaves the attribute off and sets the size register)
+            if (st.stage == shader::SpirvStage::Vertex && d.topology == 0 && !later_vtg) {
+                if (regs_[0x1910 / 4] & 1) {
+                    iface.point_size = -1.0f;
+                } else {
+                    const float ps = std::bit_cast<float>(regs_[0x1518 / 4]);
+                    if (!(ps > 0.0f) || ps > 2048.0f) return c.Gap("draw: point size (SET_POINT_SIZE) " + Hex(regs_[0x1518 / 4]));
+                    iface.point_size = ps;
+                }
             }
             // tessellation state (SET_TESSELLATION_PARAMETERS) and the geometry input primitive
             const u32 tp = regs_[0x320 / 4];

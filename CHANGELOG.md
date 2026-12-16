@@ -38,7 +38,8 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   driver used for testing. Back-face culling, two-sided stencil and shaders that ask whether a
   triangle faces the viewer now work, following the rules of two independent Switch graphics
   implementations (not yet checked on a Switch). Shaders can read depth textures and use them
-  for shadow comparisons. Anything the renderer cannot draw yet
+  for shadow comparisons. Points (with their size), lines (with their width), line loops,
+  quads and polygons are drawn. Anything the renderer cannot draw yet
   stops with a message naming it. Tested only on a software Vulkan driver.
 
 - **NEXUS's engine has started on the GPU.** Games can now open the graphics driver and set it up:

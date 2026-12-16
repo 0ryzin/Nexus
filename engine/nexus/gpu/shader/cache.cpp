@@ -42,6 +42,7 @@ void HashIface(Hash& h, const StageInterface& i) {
     for (u32 k = 0; k < 3; ++k) h.U32(i.compute_block[k]);
     h.U32(i.compute_local_bytes);
     h.U32(i.compute_shared_bytes);
+    h.U32(std::bit_cast<u32>(i.point_size));
 }
 bool SameIface(const StageInterface& a, const StageInterface& b) {
     return a.vertex_input == b.vertex_input && a.color_output == b.color_output && a.cbuf_binding_base == b.cbuf_binding_base &&
@@ -50,13 +51,14 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
            a.global_table_binding == b.global_table_binding && a.texture_kind == b.texture_kind &&
            a.alpha_func == b.alpha_func && std::bit_cast<u32>(a.alpha_ref) == std::bit_cast<u32>(b.alpha_ref) &&
            std::equal(a.compute_block, a.compute_block + 3, b.compute_block) && a.compute_local_bytes == b.compute_local_bytes &&
-           a.compute_shared_bytes == b.compute_shared_bytes;
+           a.compute_shared_bytes == b.compute_shared_bytes && std::bit_cast<u32>(a.point_size) == std::bit_cast<u32>(b.point_size);
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 14; // 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
+constexpr u32 kFormat = 15; // 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
                             // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input; 8: integer texture handles; 9: alpha test; 10: global memory base pointers; 11: compute; 12: biased sampling outside pixel programs;
-                            // 13: shared memory of exactly the declared size; 14: a sorted global memory table of any length
+                            // 13: shared memory of exactly the declared size; 14: a sorted global memory table of any length;
+                            // 15: point size for draws of points
 
 struct Writer {
     std::vector<u8> d;
@@ -206,6 +208,7 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             for (u32 k = 0; k < 3; ++k) x.U32(e->iface.compute_block[k]);
             x.U32(e->iface.compute_local_bytes);
             x.U32(e->iface.compute_shared_bytes);
+            x.U32(std::bit_cast<u32>(e->iface.point_size));
             x.U32(static_cast<u32>(e->guest.size()));
             x.Bytes(e->guest.data(), e->guest.size());
             x.U32(static_cast<u32>(e->spirv.size()));
@@ -301,6 +304,7 @@ bool ShaderCache::Load(const std::string& path, std::string* reason) {
         for (u32 k = 0; k < 3; ++k) e->iface.compute_block[k] = x.U32();
         e->iface.compute_local_bytes = x.U32();
         e->iface.compute_shared_bytes = x.U32();
+        e->iface.point_size = std::bit_cast<float>(x.U32());
         const u32 gn = x.U32();
         if (!x.ok || gn > payload.size()) { stopped = "bad entry " + std::to_string(k); break; }
         e->guest.resize(gn);

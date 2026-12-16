@@ -308,7 +308,7 @@ refused, because Vulkan cannot filter integer formats.
 | Clears of some colour components only, of integer targets, of array layers other than 0, with a reordered CT_SELECT list, or stencil clears that respect the stencil mask | E4 |
 | Depth or stencil clears without a depth target | (guest error or gap; reported) |
 | `SET_WINDOW_ORIGIN` MODE LOWER_LEFT (no source shows its effect); `SET_FRONT_FACE` values other than CW/CCW when facing is used | E4 |
-| Points and lines without a geometry/tessellation stage (point size, line width) | E4 |
+| Smooth points and lines; point sprite texture coordinates (`SET_POINT_SPRITE_SELECT` TEXTUREn GENERATE); a separate aliased line width that differs; line loops, quads and polygons with flat pixel inputs, primitive restart, or tessellation/geometry programs; points from tessellation or geometry programs are not given a size by NEXUS | E4 |
 | Line loops, quads, quad strips, polygons | needs conversion |
 | Per-instance vertex streams (`SET_VERTEX_STREAM_INSTANCE`), a base instance, `SET_VERTEX_ID_BASE` | E4 |
 | A base vertex with a non-indexed draw | E4 |
@@ -367,6 +367,48 @@ refused, because Vulkan cannot filter integer formats.
 
 None of this has been checked on a Switch by NEXUS. The lavapipe tests below show that NEXUS
 applies the rule; they cannot show that the rule is the hardware's.
+
+## Points, lines and the other primitive types (since 16 Dec 2026)
+
+- **Points.**
+  - When the vertex program is the last stage before rasterisation, the 3D engine compiles the
+    point size into it (`StageInterface::point_size`, cache format 15). Vulkan needs `PointSize`
+    to be written.
+  - `SET_ATTRIBUTE_POINT_SIZE` (0x1910) off: `SET_POINT_SIZE` (0x1518) is written at the end,
+    in place of anything the program wrote. On: the program's own output a[0x6C], and a program
+    that does not write it is refused.
+  - Register names are from open-gpu-doc. deko3d leaves the attribute off and sets the size
+    register.
+  - Sizes above one pixel need the device's `largePoints`.
+  - Refused: smooth points (0x1658) and generated sprite coordinates (0x1604 bits 3..12).
+- **Lines.**
+  - The width is `SET_LINE_WIDTH_FLOAT` (0x13B0) and is part of the pipeline key. Widths above
+    one pixel need `wideLines`.
+  - With `SET_ALIASED_LINE_WIDTH_ENABLE` (0x20C; rnndb calls it `LINE_WIDTH_SEPARATE`) on and a
+    different `SET_ALIASED_LINE_WIDTH_FLOAT`, which width applies is not confirmed, so the draw
+    is refused. Smooth lines are refused.
+  - Vulkan's line rasterisation (without `strictLines`) may differ from the hardware's in which
+    end pixels are drawn (not checked).
+- **Line loops, quads, quad strips, polygons.**
+  - Line loops become a line strip closed by the first vertex.
+  - Quads (a, b, c, d) become triangles (a, b, c) and (a, c, d).
+  - Quad strip quad k has the outline 2k, 2k+1, 2k+3, 2k+2, split the same way.
+  - Polygons become a triangle fan.
+  - All use a 32-bit index list made from the draw's indices or vertex range (base vertex still
+    applied).
+  - The winding is kept. Vulkan's provoking vertex differs from OpenGL's for these, so pixel
+    programs with flat inputs are refused with them.
+  - The hardware's own split of a quad into triangles is not known. It only matters for
+    non-planar interpolation.
+- **Tests (lavapipe):**
+  - points of size 1 (exactly three pixels) and 3 (two 3x3 squares);
+  - a line strip without the closing edge and a loop with it;
+  - two quads (256 pixels), a quad strip and a polygon (128 each), and an incomplete quad
+    (nothing drawn);
+  - a 3-pixel-wide line;
+  - refusals: flat inputs with quads, a separate aliased width, smooth points.
+  - Mutation checks (a wrong second quad triangle, the size not compiled in, the loop not
+    closed) each fail one check.
 
 ## Depth textures (since 16 Dec 2026)
 

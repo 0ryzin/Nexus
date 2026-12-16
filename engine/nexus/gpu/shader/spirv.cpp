@@ -229,6 +229,8 @@ public:
         m.Put(b, OpLabel, {merge});
         if (stage_ == SpirvStage::TestCompute) StoreState();
         if (stage_ == SpirvStage::Fragment) FragmentEpilogue();
+        if (stage_ == SpirvStage::Vertex && iface_.point_size > 0.0f) // SET_POINT_SIZE, over what the program wrote
+            m.Put(b, OpStore, {point_size_, m.ConstF(iface_.point_size)});
         m.Put(b, OpReturn, {});
         m.Put(b, OpFunctionEnd, {});
         if (translate_fn_) EmitTranslateFunction();
@@ -669,7 +671,7 @@ public:
         const bool gs = stage_ == SpirvStage::Geometry;
         for (u32 addr : p_.outputs) {
             if (addr >= 0x70 && addr < 0x80) { if (!position_) position_ = Var(ScOutput, m.Vec(m.F32(), 4), {{DecBuiltIn, BuiltInPosition}}); }
-            else if (addr == 0x6C) point_size_ = Var(ScOutput, m.F32(), {{DecBuiltIn, BuiltInPointSize}});
+            else if (addr == 0x6C) { if (!point_size_) point_size_ = Var(ScOutput, m.F32(), {{DecBuiltIn, BuiltInPointSize}}); }
             else if (addr >= 0x2C0 && addr < 0x2E0) { if (!clip_var_) clip_var_ = Var(ScOutput, m.Array(m.F32(), 8), {{DecBuiltIn, BuiltInClipDistance}}); }
             else if (gs && addr == 0x64) layer_ = Var(ScOutput, m.I32(), {{DecBuiltIn, BuiltInLayer}});
             else if (gs && addr == 0x68) viewport_ = Var(ScOutput, m.I32(), {{DecBuiltIn, BuiltInViewportIndex}});
@@ -680,6 +682,12 @@ public:
                 error = "output " + std::to_string(addr) + " has no Vulkan equivalent here";
                 return false;
             }
+        }
+        if (stage_ == SpirvStage::Vertex && iface_.point_size > 0.0f && !point_size_) // SET_POINT_SIZE is written at the end
+            point_size_ = Var(ScOutput, m.F32(), {{DecBuiltIn, BuiltInPointSize}});
+        if (stage_ == SpirvStage::Vertex && iface_.point_size < 0.0f && !point_size_) {
+            error = "a draw of points with the point size from the program (SET_ATTRIBUTE_POINT_SIZE), which does not write it";
+            return false;
         }
         return true;
     }

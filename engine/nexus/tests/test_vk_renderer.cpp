@@ -531,6 +531,79 @@ int main() {
         CHECK(value(0x901, true) == 0xFFFFFFFFu, "front-face input: front again with the viewport flipped");
     }
 
+    { // 17c: primitive types. Points (SET_POINT_SIZE 1 and 3), a line strip against a line loop (the closing
+      // edge), quads, a quad strip and a polygon (each a rectangle: the exact pixel count), a wide line,
+      // and refusals (flat inputs with quads, a separate aliased line width, smooth points).
+        const auto& caps = dev->caps();
+        Rig r(&renderer);
+        r.Setup(colours, 1.0f);
+        r.Target(0xD5, true, kW * 4);
+        auto nx = [](float px) { return px / (kW / 2.0f) - 1.0f; };
+        auto ny = [](float py) { return py / (kH / 2.0f) - 1.0f; };
+        std::vector<u8> px(kW * kH * 4);
+        auto prim = [&](Rig& rig, u32 topo, const std::vector<std::array<float, 2>>& pts) {
+            std::vector<u8> zero(kW * kH * 4, 0);
+            rig.Put(kTarget, zero.data(), zero.size());
+            std::vector<float> v;
+            for (auto [x, y] : pts) v.insert(v.end(), {nx(x), ny(y), 0.5f, 1.0f, 1, 1, 1, 1});
+            const u64 bytes = v.size() * 4;
+            rig.Put(kVerts, v.data(), bytes);
+            rig.Inc(0x1F00, {u32((kVerts + bytes - 1) >> 32), u32(kVerts + bytes - 1)});
+            rig.Inc(0x1618, {topo}); rig.Inc(0xD74, {0}); rig.Inc(0xD78, {u32(pts.size())}); rig.Inc(0x1614, {0});
+            if (!rig.Submit(gap)) return -1;
+            rig.Get(kTarget, px.data(), px.size());
+            int n = 0;
+            for (u32 i = 0; i < kW * kH; ++i) n += px[i * 4 + 3] != 0;
+            return n;
+        };
+        auto at = [&](u32 x, u32 y) { return px[(y * kW + x) * 4 + 3] != 0; };
+        r.Inc(0x1518, {Fb(1.0f)});
+        CHECK(prim(r, 0, {{10.5f, 5.5f}, {20.5f, 10.5f}, {40.5f, 20.5f}}) == 3 && at(10, 5) && at(20, 10) && at(40, 20), "points of size 1: %s", gap.c_str());
+        if (caps.large_points) {
+            r.Inc(0x1518, {Fb(3.0f)});
+            CHECK(prim(r, 0, {{10.5f, 5.5f}, {40.5f, 20.5f}}) == 18 && at(9, 4) && at(11, 6) && !at(12, 5), "points of size 3 (SET_POINT_SIZE): %s", gap.c_str());
+            r.Inc(0x1518, {Fb(1.0f)});
+        }
+        r.Inc(0x13B0, {Fb(1.0f)});
+        const std::vector<std::array<float, 2>> tri = {{10.5f, 5.5f}, {50.5f, 5.5f}, {50.5f, 25.5f}};
+        CHECK(prim(r, 3, tri) > 0 && at(30, 5) && at(50, 15) && !at(30, 15), "a line strip: two edges, no closing edge (%s)", gap.c_str());
+        CHECK(prim(r, 2, tri) > 0 && at(30, 5) && at(50, 15) && at(30, 15), "a line loop: the closing edge drawn too (%s)", gap.c_str());
+        // rectangles 16x8 at (8..24, 4..12) and (32..48, 16..24); outlines as the guest gives them
+        const float L = 8, R2 = 24, T = 4, B = 12;
+        CHECK(prim(r, 7, {{L, T}, {R2, T}, {R2, B}, {L, B}, {32, 16}, {48, 16}, {48, 24}, {32, 24}}) == 256, "quads: two rectangles, 256 pixels (%s)", gap.c_str());
+        CHECK(prim(r, 8, {{L, T}, {L, B}, {16, T}, {16, B}, {R2, T}, {R2, B}}) == 128 && at(8, 4) && at(23, 11) && !at(24, 4), "a quad strip: 128 pixels (%s)", gap.c_str());
+        CHECK(prim(r, 9, {{L, T}, {R2, T}, {R2, B}, {L, B}}) == 128, "a polygon: 128 pixels (%s)", gap.c_str());
+        CHECK(prim(r, 7, {{L, T}, {R2, T}, {R2, B}}) == 0, "quads: an incomplete quad draws nothing (%s)", gap.c_str());
+        if (caps.wide_lines) {
+            r.Inc(0x13B0, {Fb(3.0f)});
+            const int n = prim(r, 1, {{10.5f, 15.5f}, {50.5f, 15.5f}});
+            CHECK(n >= 3 * 39 && n <= 3 * 41 && at(30, 14) && at(30, 16) && !at(30, 13), "a line of width 3 (%d pixels): %s", n, gap.c_str());
+            r.Inc(0x13B0, {Fb(1.0f)});
+        }
+        { // refusals, each in its own rig (a refusal stops the channel)
+            Rig q(&renderer);
+            q.Setup(colours, 1.0f);
+            q.Target(0xD5, true, kW * 4);
+            auto ps = shader_programs::Pixel();
+            ps[24] = static_cast<u8>((ps[24] & ~3u) | 1u); // input slot 0, component 0: CONSTANT (header bits 192..193)
+            q.Put(kRegion + 0x400, ps.data(), ps.size());
+            CHECK(prim(q, 7, {{L, T}, {R2, T}, {R2, B}, {L, B}}) == -1 && gap.find("flat") != std::string::npos, "quads with a flat input refused: %s", gap.c_str());
+            Rig q2(&renderer);
+            q2.Setup(colours, 1.0f);
+            q2.Target(0xD5, true, kW * 4);
+            q2.Inc(0x13B0, {Fb(1.0f)});
+            q2.Inc(0x13B4, {Fb(2.0f)});
+            q2.Inc(0x020C, {1});
+            CHECK(prim(q2, 1, {{10.5f, 15.5f}, {50.5f, 15.5f}}) == -1 && gap.find("aliased line width") != std::string::npos, "a separate aliased line width refused: %s", gap.c_str());
+            Rig q3(&renderer);
+            q3.Setup(colours, 1.0f);
+            q3.Target(0xD5, true, kW * 4);
+            q3.Inc(0x1518, {Fb(1.0f)});
+            q3.Inc(0x1658, {1});
+            CHECK(prim(q3, 0, {{10.5f, 5.5f}}) == -1 && gap.find("smooth points") != std::string::npos, "smooth points refused: %s", gap.c_str());
+        }
+    }
+
     { // 18: the alpha test (compiled into the pixel program): alpha 0.25 against GREATER 0.2 (drawn),
       // GREATER 0.3 (killed) and the D3D LESS 0.3 (drawn)
         Rig r(&renderer);

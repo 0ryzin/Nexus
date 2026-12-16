@@ -56,6 +56,10 @@ struct StageInterface {
     // memory per block (the launch's QMD).
     u32 compute_block[3] = {1, 1, 1};
     u32 compute_local_bytes = 0, compute_shared_bytes = 0;
+    // Vertex programs of draws of points (Vulkan needs PointSize written): > 0, PointSize is set to
+    // this value (SET_POINT_SIZE) at the end, in place of anything the program wrote; -1, the
+    // program writes it (SET_ATTRIBUTE_POINT_SIZE), and one that does not is refused; 0, nothing.
+    float point_size = 0.0f;
 };
 
 enum class SpirvStage {

@@ -62,6 +62,20 @@ bool Topology(u32 t, VkPrimitiveTopology& out) {
     return true;
 }
 
+// Whether a pixel program reads an input flat (the header's interpolation mode CONSTANT).
+bool HasFlatInputs(const shader::CompiledShader& ps) {
+    if (ps.guest.size() < shader::ShaderHeader::kSize) return true; // (not expected) taken as having some
+    u32 w[shader::ShaderHeader::kSize / 4];
+    std::memcpy(w, ps.guest.data(), sizeof w);
+    shader::ShaderHeader h;
+    if (!shader::ParseShaderHeader(w, h).empty()) return true;
+    for (u32 slot = 0; slot < 32; ++slot)
+        if (ps.input_slots >> slot & 1)
+            for (u32 c = 0; c < 4; ++c)
+                if (h.pixel_input_mode[slot][c] == shader::PixelImap::Constant) return true;
+    return false;
+}
+
 // SET_DEPTH_FUNC / compare values: OpenGL 0x200..0x207 and D3D 1..8, both in Vulkan's order
 bool CompareOp(u32 v, VkCompareOp& out) {
     if (v >= 0x200 && v <= 0x207) { out = static_cast<VkCompareOp>(v - 0x200); return true; }
@@ -258,12 +272,40 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     if (tess && !caps.tessellation) return "renderer: the Vulkan device has no tessellation shaders";
     if (geometry && !caps.geometry) return "renderer: the Vulkan device has no geometry shaders";
 
+    // ---- primitive type. Line loops, quads and quad strips are drawn from a 32-bit index list (below),
+    // polygons as triangle fans. Vulkan's provoking vertex for these differs from OpenGL's, so pixel
+    // programs with flat (constant) inputs are refused with them.
     VkPrimitiveTopology topology;
-    if (!Topology(d.topology, topology)) return "renderer: topology " + std::to_string(d.topology) + " (line loops, quads, polygons) is not supported yet";
-    if (topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST && !tess && !geometry) return "renderer: points (point size) are not supported yet (GPU step E4)";
+    u32 convert = 0; // 2 line loop, 7 quads, 8 quad strip
+    if (!Topology(d.topology, topology)) {
+        switch (d.topology) {
+        case 2: topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; convert = 2; break;
+        case 7: case 8: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; convert = d.topology; break;
+        case 9: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN; break;
+        default: return "renderer: topology " + std::to_string(d.topology);
+        }
+        if (tess || geometry) return "renderer: line loops, quads or polygons with tessellation or geometry programs";
+        if (HasFlatInputs(*d.stages[5].shader)) return "renderer: line loops, quads or polygons with flat-shaded pixel inputs (the provoking vertex differs)";
+    }
+    // ---- points: the size comes from the vertex program (the 3D engine compiles SET_POINT_SIZE into it
+    // when SET_ATTRIBUTE_POINT_SIZE is off); smooth points and generated texture coordinates are refused
+    if (topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST && !tess && !geometry) {
+        if (reg(0x1658) & 1) return "renderer: smooth points (SET_POINT_SMOOTH) are not supported yet";
+        if (reg(0x1604) & 0x1FF8) return "renderer: point sprite texture coordinates (SET_POINT_SPRITE_SELECT TEXTUREn GENERATE) are not supported yet";
+        const bool program_size = reg(0x1910) & 1;
+        if ((program_size || F(reg(0x1518)) != 1.0f) && !caps.large_points) return "renderer: points larger than one pixel (the Vulkan device has no large points)";
+    }
+    // ---- lines: SET_LINE_WIDTH_FLOAT; with SET_ALIASED_LINE_WIDTH_ENABLE (rnndb LINE_WIDTH_SEPARATE) and a
+    // different aliased width, which width applies is not confirmed (refused); smooth lines are refused
+    float line_width = 1.0f;
     if (topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST || topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
-        topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY || topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY)
-        if (!tess && !geometry) return "renderer: lines (line width) are not supported yet (GPU step E4)";
+        topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY || topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY) {
+        if (reg(0x1570) & 1) return "renderer: smooth lines (SET_ANTI_ALIASED_LINE) are not supported yet";
+        if ((reg(0x020C) & 1) && reg(0x13B4) != reg(0x13B0)) return "renderer: a separate aliased line width (which width applies is not confirmed)";
+        line_width = F(reg(0x13B0));
+        if (!(line_width > 0.0f) || line_width > 64.0f) return "renderer: line width " + Hex(reg(0x13B0));
+        if (line_width != 1.0f && !caps.wide_lines) return "renderer: lines wider than one pixel (the Vulkan device has no wide lines)";
+    }
     if ((topology >= VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY && topology <= VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY) && !caps.geometry)
         return "renderer: adjacency topologies need geometry shaders on the Vulkan device";
     if ((topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) != tess) return "renderer: patch topology and tessellation programs do not match";
@@ -492,6 +534,35 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         // a vertex array with a base vertex: whether the GPU adds it to the vertex index is not confirmed
         return "renderer: SET_GLOBAL_BASE_VERTEX_INDEX with a non-indexed draw is not supported yet";
     }
+    // ---- line loops, quads and quad strips: a 32-bit index list in Vulkan's primitives ----
+    bool indexed = d.indexed;
+    u32 index_size = d.index_size == 1 ? 2 : d.index_size; // (8-bit indices were widened above)
+    u32 draw_count = d.vertex_count, first = d.first_vertex;
+    if (convert) {
+        if (restart) return "renderer: primitive restart with line loops, quads or quad strips is not supported yet";
+        std::vector<u32> src(d.vertex_count), out;
+        for (u32 i = 0; i < d.vertex_count; ++i) {
+            if (!indexed) { src[i] = d.first_vertex + i; continue; }
+            u32 v = 0;
+            std::memcpy(&v, &indices[u64{i} * index_size], index_size);
+            src[i] = v;
+        }
+        const u32 n = d.vertex_count;
+        if (convert == 2 && n >= 2) { // the strip, closed by the first vertex
+            out = src;
+            out.push_back(src[0]);
+        } else if (convert == 7) { // quad (a, b, c, e): triangles (a, b, c) and (a, c, e), the quad's winding
+            for (u32 q = 0; q + 3 < n; q += 4) out.insert(out.end(), {src[q], src[q + 1], src[q + 2], src[q], src[q + 2], src[q + 3]});
+        } else if (convert == 8) { // quad k of the strip has the outline 2k, 2k+1, 2k+3, 2k+2
+            for (u32 q = 0; q + 3 < n; q += 2) out.insert(out.end(), {src[q], src[q + 1], src[q + 3], src[q], src[q + 3], src[q + 2]});
+        }
+        indices.resize(out.size() * 4);
+        if (!out.empty()) std::memcpy(indices.data(), out.data(), indices.size());
+        indexed = true;
+        index_size = 4;
+        draw_count = static_cast<u32>(out.size());
+        first = 0;
+    }
     std::vector<VkVertexInputBindingDescription> bindings;
     VkDeviceSize vertex_bytes = 0;
     for (u32 s = 0; s < 16; ++s) {
@@ -536,6 +607,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     key.push_back(topology);
     key.push_back(tess ? patch_points : 0);
     key.push_back(restart);
+    key.push_back(std::bit_cast<u32>(line_width));
     for (u32 k = 0; k < count; ++k) {
         key.push_back(static_cast<u32>(surf.colors[k].format));
         u64 b[4] = {};
@@ -607,7 +679,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         rs.polygonMode = VK_POLYGON_MODE_FILL;
         rs.cullMode = cull_mode;
         rs.frontFace = front_face;
-        rs.lineWidth = 1.0f;
+        rs.lineWidth = line_width;
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
         ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
         VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
@@ -750,7 +822,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         rb.framebuffer = surf.framebuffer;
         rb.renderArea = {{0, 0}, {fb_w, fb_h}};
         f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
-        if (scissor.extent.width && scissor.extent.height && d.vertex_count) {
+        if (scissor.extent.width && scissor.extent.height && draw_count) {
             f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe.pipeline);
             f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe.layout, 0, 1, &set, 0, nullptr);
             for (u32 s = 0; s < 16; ++s)
@@ -759,11 +831,11 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             f.vkCmdSetScissor(cmd, 0, 1, &scissor);
             const float constants[4] = {F(reg(0x131C)), F(reg(0x1320)), F(reg(0x1324)), F(reg(0x1328))}; // SET_BLEND_CONST_*
             f.vkCmdSetBlendConstants(cmd, constants);
-            if (d.indexed) {
-                f.vkCmdBindIndexBuffer(cmd, index_buffer.buffer, 0, d.index_size == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
-                f.vkCmdDrawIndexed(cmd, d.vertex_count, 1, 0, base_vertex, d.instance);
+            if (indexed) {
+                f.vkCmdBindIndexBuffer(cmd, index_buffer.buffer, 0, index_size == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+                f.vkCmdDrawIndexed(cmd, draw_count, 1, 0, base_vertex, d.instance);
             } else {
-                f.vkCmdDraw(cmd, d.vertex_count, 1, d.first_vertex, d.instance);
+                f.vkCmdDraw(cmd, draw_count, 1, first, d.instance);
             }
         }
         f.vkCmdEndRenderPass(cmd);
