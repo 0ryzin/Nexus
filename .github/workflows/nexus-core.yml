@@ -189,10 +189,8 @@ jobs:
             uam/build/uam -s "$st" -o "dksh/$n.dksh" "$f"
           done
           ls -l dksh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: shader-samples-dksh
-          path: dksh/
+      - name: Print the compiled samples (base64; the development workspace reads job logs, not artifacts)
+        run: for f in dksh/*.dksh; do echo "DKSH $(basename "$f") $(base64 -w0 "$f")"; done
       - name: NEXUS translation report and spirv-val
         run: |
           cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
