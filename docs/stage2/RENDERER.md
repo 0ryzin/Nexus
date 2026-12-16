@@ -91,6 +91,9 @@ registers (`DrawCall::regs`). The renderer then carries out these steps for each
       guest word on write-back. Bits the format does not use are kept.
     - Depth test, depth write and the depth function (`SET_DEPTH_TEST`, `SET_DEPTH_WRITE`,
       `SET_DEPTH_FUNC`, in the OpenGL or D3D numbering) are carried out.
+    - The one-sided stencil test is carried out (`SET_STENCIL_TEST`, `_OP_FAIL/ZFAIL/ZPASS`,
+      `_FUNC`, `_FUNC_REF`, `_FUNC_MASK`, `_MASK`). The same state applies to both faces.
+      Two-sided stencil is accepted only when the back-face state is identical.
 11. **Blending (E4).** `SET_BLEND(i)` per target, with the common state or, with
     `SET_BLEND_STATE_PER_TARGET`, the per-target state. This covers operations, factors and
     separate alpha (without it, alpha blends like colour). Blend constants come from
@@ -161,7 +164,8 @@ far.
 | VCAA magnification filters | E3 |
 | Block-linear textures with a block width, tile width, GOB3D or GOB depth offset | E3 |
 | A shader image type that does not match the header's texture type | (guest error or gap; reported) |
-| Stencil test, alpha test, depth bounds test, depth clamping (`PIXEL_MIN_Z/MAX_Z` clamp) | E4 |
+| Two-sided stencil with a different back face; pixel programs that read the front-face input | E4 (orientation) |
+| Alpha test, depth bounds test, depth clamping (`PIXEL_MIN_Z/MAX_Z` clamp) | E4 |
 | Depth formats ZF32_X24S8, S8, V8Z24 and the coverage formats; depth clear values outside 0..1 | E4 |
 | Dual-source blend factors (SRC1) and D3D's BOTHSRCALPHA pair; blending into integer targets; `SET_BLEND_FLOAT_OPTION` zero-times-anything | E4 |
 | Different blend state per target where the device has no independent blending | (device) |
@@ -194,6 +198,11 @@ Inline indices (`DRAW_INLINE_INDEX*`) are not handled yet; they stop the channel
   Vulkan.
 - Bytes past `SET_VERTEX_STREAM_LIMIT` read as zero.
 - A constant buffer that is not bound reads as zero.
+- **Front-face orientation.** It is not confirmed how `SET_FRONT_FACE` (CW/CCW) and the window
+  origin relate to Vulkan's front face in framebuffer coordinates. Until that is known, face
+  culling, two-sided stencil with differing faces, and pixel programs that read the front-face
+  input (`a[0x3FC]`, Vulkan's FrontFacing) are refused. The shader cache records the
+  front-face read (format 7).
 - Depth formats follow the colour formats' naming, highest component first (S8Z24: stencil in
   bits 31:24). With depth test enabled but no depth target, the test is taken as having nothing
   to test (Vulkan's behaviour).
@@ -233,7 +242,7 @@ positions and checks texture layouts against examples worked by hand from envyto
 - auto-sizing;
 - the refusals.
 
-`tests/test_vk_renderer.cpp`: 47 checks on lavapipe, locally (`VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json`)
+`tests/test_vk_renderer.cpp`: 51 checks on lavapipe, locally (`VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json`)
 and in CI (`shader-vulkan` job). Draws go through pushbuffers into the 3D engine, are compiled by
 NEXUS's compiler and are drawn by the renderer into guest memory. The test then reads guest
 memory back:
@@ -255,6 +264,12 @@ memory back:
   - A draw at z 0.5 with LESS: every pixel is drawn, depth 0.5 is written to within one 24-bit
     step, and the stencil is kept.
   - A draw at z 0.75 changes no pixel.
+- **Stencil:**
+  - A stencil-only clear inside a rectangle, then a draw with EQUAL 0x5A and
+    increment-on-pass: pixels and stencil (0x5B) change inside the rectangle only, and depth is
+    kept.
+  - Two-sided stencil with a different back face is refused, and so is a pixel program that
+    reads the front face.
 - **Indexed draws:**
   - 16-bit indices with a first index of 1 and a base vertex of 2;
   - the 8-bit packed form as a triangle strip with a primitive restart, drawn as instance 0 and

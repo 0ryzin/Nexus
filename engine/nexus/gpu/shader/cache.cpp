@@ -41,8 +41,8 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 6; // 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
-                            // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used
+constexpr u32 kFormat = 7; // 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
+                            // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input
 
 struct Writer {
     std::vector<u8> d;
@@ -108,7 +108,13 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
     out.uses_global = p.uses_global;
     out.local_bytes = p.local_bytes;
     for (u32 i = 0; i < p.cbufs_used.size(); ++i) if (p.cbufs_used[i]) out.cbufs_used |= 1u << i;
-    for (auto [key, mode] : p.inputs) { (void)mode; const u32 a = key & 0xFFFF; if (!(key & ir::kPatchKey) && a >= 0x80 && a < 0x280) out.input_slots |= 1u << ((a - 0x80) / 16); }
+    for (auto [key, mode] : p.inputs) {
+        (void)mode;
+        const u32 a = key & 0xFFFF;
+        if (key & ir::kPatchKey) continue;
+        if (a >= 0x80 && a < 0x280) out.input_slots |= 1u << ((a - 0x80) / 16);
+        if (a == 0x3FC && stage == SpirvStage::Fragment) out.reads_front_face = true;
+    }
     return out;
 }
 
@@ -179,6 +185,7 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             x.U32(e->local_bytes);
             x.U32(e->cbufs_used);
             x.U32(e->input_slots);
+            x.U32(e->reads_front_face);
             Hash h;
             h.Bytes(x.d.data(), x.d.size());
             w.U64(key);
@@ -269,6 +276,7 @@ bool ShaderCache::Load(const std::string& path, std::string* reason) {
         e->local_bytes = x.U32();
         e->cbufs_used = x.U32();
         e->input_slots = x.U32();
+        e->reads_front_face = x.U32() != 0;
         if (!x.ok || x.at != payload.size()) { stopped = "bad entry " + std::to_string(k); break; }
         // the key must be what this configuration computes for the entry (otherwise it is stale)
         if (Key(config_, e->stage, e->guest, e->iface) != key) { stopped = "stale key at entry " + std::to_string(k); break; }

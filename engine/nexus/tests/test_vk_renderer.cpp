@@ -399,6 +399,59 @@ int main() {
         CHECK(read_px(r) == px, "failing depth test (format %x): pixels unchanged", zfmt);
     }
 
+    { // 16: stencil: a stencil-only clear inside a rectangle, then a draw that passes only where the stencil equals 0x5A
+        Rig r(&renderer);
+        r.Setup(colours, 0.25f);
+        r.Target(0xD5, true, kW * 4);
+        r.Depth(0x16, kDepth);
+        std::vector<u8> px0(kW * kH * 4, 0x33);
+        r.Put(kTarget, px0.data(), px0.size());
+        r.ClearValues(0, 0, 0, 0, 1.0f, 0);
+        r.Inc(0x10F8, {0});
+        r.Inc(0x19D0, {0x3});                                           // depth 1.0 and stencil 0 everywhere
+        r.ClearValues(0, 0, 0, 0, 1.0f, 0x5A);
+        r.Inc(0x0D6C, {(50u << 16) | 10u, (30u << 16) | 2u});
+        r.Inc(0x10F8, {0x10});
+        r.Inc(0x19D0, {0x2});                                           // stencil 0x5A inside the rectangle
+        r.Inc(0x1380, {1, 0x1E00, 0x1E00, 0x1E02, 0x202, 0x5A, 0xFF, 0xFF}); // test on: keep, keep, increment (clamped); EQUAL 0x5A
+        r.Draw();
+        CHECK(r.Submit(gap), "stencil draw: %s", gap.c_str());
+        const BlockLinear zl{kW * 4, kH, 1, 0, 0};
+        std::vector<u8> zmem(zl.size());
+        r.Get(kDepth, zmem.data(), zmem.size());
+        auto px = read_px(r);
+        int bad = 0;
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) {
+                const bool in = x >= 10 && x < 50 && y >= 2 && y < 30;
+                u32 w;
+                std::memcpy(&w, &zmem[zl.Offset(x * 4, y)], 4);
+                if ((w >> 24) != (in ? 0x5Bu : 0u) || (w & 0xFFFFFF) != 0xFFFFFF) ++bad;
+                const u8* p = &px[(y * kW + x) * 4];
+                if (in) {
+                    float e[3];
+                    Expected(colours, x, y, e);
+                    for (int c = 0; c < 3; ++c) if (std::fabs(p[c] - e[c] * 255.0f) > 1.01f) ++bad;
+                } else if (p[0] != 0x33 || p[3] != 0x33) {
+                    ++bad;
+                }
+            }
+        CHECK(bad == 0, "stencil test: %d values differ", bad);
+        r.Inc(0x1594, {1, 0x1E00, 0x1E00, 0x1E00, 0x207});              // two-sided with a different back face: refused
+        r.Draw();
+        CHECK(!r.Submit(gap) && gap.find("two-sided") != std::string::npos, "two-sided stencil refused: %s", gap.c_str());
+    }
+
+    { // 17: a pixel program that reads the front-face input: refused (orientation not confirmed)
+        Rig r(&renderer);
+        r.Setup(colours, 0.25f);
+        const auto ps = shader_programs::PixelFrontFace();
+        r.Put(kRegion + 0x400, ps.data(), ps.size());
+        r.Target(0xD5, true, kW * 4);
+        r.Draw();
+        CHECK(!r.Submit(gap) && gap.find("front-face") != std::string::npos, "front-face input refused: %s", gap.c_str());
+    }
+
     // ---- textures: the pixel program samples handle 3 at the interpolated (u, v) = attribute 1 ----
     const float uv[3][4] = {{0, 0, 0, 0}, {2, 0, 0, 0}, {0, 2, 0, 0}}; // u = (x + 0.5) / width, v = (y + 0.5) / height
     auto texture_rig = [&](Rig& r, const tic_tsc::Words& tic, const tic_tsc::Words& tsc) {

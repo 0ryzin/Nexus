@@ -59,6 +59,18 @@ inline std::vector<unsigned char> Pixel(bool with_tex = false) {
     return Bytes(h, a);
 }
 
+// Pixel program: colour 0 = (front-face flag, 0, 0, 0) (reads a[0x3FC]).
+inline std::vector<unsigned char> PixelFrontFace() {
+    Header h;
+    h.Set(0, 5, 2); h.Set(5, 5, 3); h.Set(10, 4, 5);
+    h.Set(576, 4, 0xF);
+    shader_asm::Asm a;
+    a.Emit(Ipa(0, 0x3FC, 2));
+    for (u32 c = 1; c < 4; ++c) a.Mov32i(c, 0);
+    a.Exit();
+    return Bytes(h, a);
+}
+
 // Geometry program: each of the three input vertices' position re-emitted, then a cut.
 inline std::vector<unsigned char> Geometry() {
     Header h;

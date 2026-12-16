@@ -45,6 +45,7 @@ struct CompiledShader {
     u32 local_bytes = 0;
     u32 cbufs_used = 0;      // bit i: constant buffer slot i is read
     u32 input_slots = 0;     // bit i: generic input slot i is read (vertex: the vertex attributes)
+    bool reads_front_face = false; // a pixel program reads the front-face input (a[0x3FC])
     bool Ok() const { return error.empty(); }
 };
 

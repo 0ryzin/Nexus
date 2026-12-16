@@ -66,6 +66,20 @@ bool CompareOp(u32 v, VkCompareOp& out) {
     return false;
 }
 
+bool StencilOp(u32 v, VkStencilOp& out) {
+    switch (v) {
+    case 0x1E00: case 1: out = VK_STENCIL_OP_KEEP; return true;
+    case 0x0000: case 2: out = VK_STENCIL_OP_ZERO; return true;
+    case 0x1E01: case 3: out = VK_STENCIL_OP_REPLACE; return true;
+    case 0x1E02: case 4: out = VK_STENCIL_OP_INCREMENT_AND_CLAMP; return true;
+    case 0x1E03: case 5: out = VK_STENCIL_OP_DECREMENT_AND_CLAMP; return true;
+    case 0x150A: case 6: out = VK_STENCIL_OP_INVERT; return true;
+    case 0x8507: case 7: out = VK_STENCIL_OP_INCREMENT_AND_WRAP; return true;
+    case 0x8508: case 8: out = VK_STENCIL_OP_DECREMENT_AND_WRAP; return true;
+    default: return false;
+    }
+}
+
 bool BlendOp(u32 v, VkBlendOp& out) {
     switch (v) {
     case 0x8006: case 1: out = VK_BLEND_OP_ADD; return true;
@@ -166,7 +180,6 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     if (reg(0x19BC) & 1) return "renderer: the depth bounds test is not supported yet";
     if ((reg(0x193C) >> 3) & 3) return "renderer: depth clamping (SET_VIEWPORT_CLIP_CONTROL PIXEL_MIN_Z/MAX_Z) is not supported yet";
     if (reg(0x19C0) & 1) return "renderer: SET_BLEND_FLOAT_OPTION ZERO_TIMES_ANYTHING_IS_ZERO is not supported yet";
-    if (reg(0x1380) & 1) return "renderer: stencil test is not supported yet (GPU step E4)";
     if (reg(0x12EC) & 1) return "renderer: alpha test is not supported yet (GPU step E4)";
     if (reg(0x19C4) & 1) return "renderer: logic operations are not supported yet (GPU step E4)";
     if (reg(0x1534) & 1) return "renderer: multisampling (SET_ANTI_ALIAS_ENABLE) is not supported yet (GPU step E4)";
@@ -189,6 +202,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     const bool tess = d.stages[2].enabled || d.stages[3].enabled, geometry = d.stages[4].enabled;
     if (!has_vertex) return "renderer: a draw without a vertex program";
     if (!has_pixel) return "renderer: draws without a pixel program are not supported yet";
+    if (d.stages[5].shader->reads_front_face) // Vulkan's FrontFacing follows the pipeline's front face, whose match with SET_FRONT_FACE is not confirmed
+        return "renderer: pixel programs that read the front-face input are not supported yet (front-face orientation not confirmed)";
     if (tess && !(d.stages[2].enabled && d.stages[3].enabled)) return "renderer: tessellation needs both tessellation programs";
     if (tess && !caps.tessellation) return "renderer: the Vulkan device has no tessellation shaders";
     if (geometry && !caps.geometry) return "renderer: the Vulkan device has no geometry shaders";
@@ -254,6 +269,26 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     const bool depth_write = surf.has_depth && (reg(0x12E8) & 1);
     VkCompareOp depth_op = VK_COMPARE_OP_ALWAYS;
     if (depth_test && !CompareOp(reg(0x130C), depth_op)) return "renderer: depth function " + Hex(reg(0x130C));
+    // ---- stencil test (one-sided: the same state for both faces) ----
+    const bool stencil_test = surf.has_depth && surf.depth.stencil && (reg(0x1380) & 1); // no stencil buffer: nothing to test (assumed)
+    VkStencilOpState sop{};
+    if (stencil_test) {
+        auto face = [&](u32 fail, u32 zfail, u32 zpass, u32 func, VkStencilOpState& o) {
+            return StencilOp(reg(fail), o.failOp) && StencilOp(reg(zfail), o.depthFailOp) && StencilOp(reg(zpass), o.passOp) && CompareOp(reg(func), o.compareOp);
+        };
+        if (!face(0x1384, 0x1388, 0x138C, 0x1390, sop))
+            return "renderer: stencil operations " + Hex(reg(0x1384)) + ", " + Hex(reg(0x1388)) + ", " + Hex(reg(0x138C)) + " or function " + Hex(reg(0x1390));
+        sop.reference = reg(0x1394) & 0xFF;
+        sop.compareMask = reg(0x1398) & 0xFF;
+        sop.writeMask = reg(0x139C) & 0xFF;
+        if (reg(0x1594) & 1) { // SET_TWO_SIDED_STENCIL_TEST: back-face state; facing needs the front-face orientation (not confirmed)
+            VkStencilOpState back{};
+            const bool same = face(0x1598, 0x159C, 0x15A0, 0x15A4, back) && (reg(0x0F54) & 0xFF) == sop.reference &&
+                              (reg(0x0F5C) & 0xFF) == sop.compareMask && (reg(0x0F58) & 0xFF) == sop.writeMask &&
+                              back.failOp == sop.failOp && back.depthFailOp == sop.depthFailOp && back.passOp == sop.passOp && back.compareOp == sop.compareOp;
+            if (!same) return "renderer: two-sided stencil with different back-face state is not supported yet (front-face orientation)";
+        }
+    }
 
     // ---- viewport 0 and the scissor rectangle ----
     VkViewport vp{};
@@ -450,7 +485,11 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         for (u64 w : b) key.push_back(w);
     }
     key.push_back(surf.has_depth ? surf.depth.format : 0);
-    key.push_back(u64{depth_test} | u64{depth_write} << 1 | u64{static_cast<u32>(depth_op)} << 2);
+    key.push_back(u64{depth_test} | u64{depth_write} << 1 | u64{static_cast<u32>(depth_op)} << 2 | u64{stencil_test} << 8);
+    if (stencil_test) {
+        key.push_back(u64{static_cast<u32>(sop.failOp)} | u64{static_cast<u32>(sop.passOp)} << 8 | u64{static_cast<u32>(sop.depthFailOp)} << 16 |
+                      u64{static_cast<u32>(sop.compareOp)} << 24 | u64{sop.compareMask} << 32 | u64{sop.writeMask} << 40 | u64{sop.reference} << 48);
+    }
     key.push_back(~0ull);
     for (auto& b : bindings) key.push_back(u64{b.binding} << 32 | b.stride);
     for (auto& a : attrs) key.push_back(u64{a.location} << 48 | u64{a.binding} << 40 | u64{static_cast<u32>(a.format)} << 16 | a.offset);
@@ -513,6 +552,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         dss.depthTestEnable = depth_test;
         dss.depthWriteEnable = depth_write;
         dss.depthCompareOp = depth_op;
+        dss.stencilTestEnable = stencil_test;
+        dss.front = dss.back = sop;
         VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
         cb.attachmentCount = count;
         cb.pAttachments = blend.data();

@@ -155,6 +155,9 @@ int main(int argc, char** argv) {
             CHECK(v->Ok() && v->input_slots == 0x3, "vertex inputs 0 and 1 recorded (%x)", v->input_slots);
             auto p = c.Get(SpirvStage::Fragment, shader_programs::Pixel(), fi);
             CHECK(p->Ok() && p->cbufs_used == (1u << 3), "constant buffer 3 recorded (%x)", p->cbufs_used);
+            CHECK(!p->reads_front_face, "no front-face input");
+            auto ff = c.Get(SpirvStage::Fragment, shader_programs::PixelFrontFace(), fi);
+            CHECK(ff->Ok() && ff->reads_front_face, "front-face input recorded: %s", ff->error.c_str());
             std::string err;
             CHECK(c.Save(file, &err), "save: %s", err.c_str());
         }
