@@ -42,6 +42,9 @@ NEXUS's own engine code is GPL-3.0-or-later. It includes, unmodified and with th
 
 - NVIDIA open-gpu-doc class headers (`engine/nexus/gpu/third_party/open-gpu-doc`), MIT. They are
   read at development time to generate method tables; they are not compiled into the engine.
+  The texture header and sampler layouts (`clb197tex.h`) and the compute QMD layout
+  (`clb1c0qmd.h`) are vendored unmodified too; NEXUS's own code decodes them at those bit
+  positions.
   The Shader Program Header layout follows open-gpu-doc's SPH specification (also MIT); it is
   not copied into the repository.
 - libnx headers and sources used only by tests (`engine/nexus/tests/third_party/libnx`), ISC.
