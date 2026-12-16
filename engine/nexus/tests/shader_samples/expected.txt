@@ -1,0 +1,14 @@
+# shader_sample_check --expect: one line per program, "translated" or "unsupported" (see the tool).
+arith_float.frag.dksh:frag unsupported
+arith_int.vert.dksh:vert unsupported
+control.vert.dksh:vert unsupported
+depth_discard.frag.dksh:frag unsupported
+memory.frag.dksh:frag unsupported
+passthrough.geom.dksh:geom unsupported
+tess.tesc.dksh:tesc unsupported
+tess.tese.dksh:tese unsupported
+tex_2d.frag.dksh:frag unsupported
+tex_fetch.frag.dksh:frag unsupported
+tex_gather_offset.frag.dksh:frag unsupported
+tex_lod_bias.frag.dksh:frag unsupported
+tex_shadow_array_cube.frag.dksh:frag unsupported

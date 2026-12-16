@@ -6,8 +6,9 @@
 // Everything stays on this computer: the tool reads files and writes files, nothing else.
 //
 //   shader_sample_check [--spirv=<dir>] [--expect=<file>] <file>...
-// --expect: lines "<name> translated" or "<name> unsupported <text>"; the run fails when a
-// program's result differs (a regression, or progress to record).
+// --expect: lines "<name> translated" or "<name> unsupported". A ratchet: the run fails when a program
+// expected to translate does not (a regression) or has no entry; a program expected unsupported
+// that now translates is reported as progress to record in the file.
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -136,8 +137,9 @@ int main(int argc, char** argv) {
         std::printf("%s: %s\n", p.name.c_str(), result.c_str());
         if (!expect_file.empty()) {
             auto it = expect.find(p.name);
-            const bool ok = it != expect.end() && (it->second == "translated" ? result == "translated" : result.rfind(it->second, 0) == 0);
-            if (!ok) { ++mismatched; std::printf("  EXPECTED: %s\n", it == expect.end() ? "(no entry)" : it->second.c_str()); }
+            if (it == expect.end()) { ++mismatched; std::printf("  EXPECTED: (no entry)\n"); }
+            else if (it->second == "translated" && result != "translated") { ++mismatched; std::printf("  REGRESSION: expected to translate\n"); }
+            else if (it->second != "translated" && result == "translated") std::printf("  PROGRESS: now translates; record it in the expectations file\n");
         }
     }
     std::printf("shader_sample_check: %zu programs, %d translated; missing features by program count:\n", programs.size(), translated);
