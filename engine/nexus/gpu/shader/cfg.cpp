@@ -41,7 +41,10 @@ public:
         if (error.empty()) { error = std::move(what); error_offset = o; }
         return false;
     }
-    bool ValidTarget(u32 from, i64 t) {
+    // A target on a group's scheduling word means the group's first instruction (nouveau's
+    // generated code branches there when a block starts a group; seen in UAM-compiled loops).
+    bool ValidTarget(u32 from, i64& t) {
+        if (t >= 0 && t % 32 == 0) t += 8;
         if (t < 0 || t >= max_ || t % 8 != 0 || (t / 8) % 4 == 0)
             return Fail(from, "branch at " + Hex(from) + " to " + Hex(static_cast<u64>(t)) + ", which is not an instruction of the program");
         return true;
@@ -97,7 +100,7 @@ private:
             switch (i.op) {
             case Op::SSY: case Op::PBK: case Op::PCNT: {
                 if (i.form == Form::Cbuf) { Fail(o, std::string(OpName(i.op)) + " with a constant-buffer target at " + Hex(o) + " is not supported"); return; }
-                const i64 t = static_cast<i64>(o) + 8 + i.branch;
+                i64 t = static_cast<i64>(o) + 8 + i.branch;
                 if (!ValidTarget(o, t)) return;
                 s.push_back({i.op == Op::SSY ? StackEntry::Ssy : i.op == Op::PBK ? StackEntry::Pbk : StackEntry::Pcnt, static_cast<u32>(t)});
                 o = next;
@@ -106,7 +109,7 @@ private:
             case Op::BRA: {
                 if (i.form == Form::Cbuf) { Fail(o, "BRA with a constant-buffer target at " + Hex(o) + " is not supported"); return; }
                 if (!CcAlways(i)) { Fail(o, "BRA with a condition-code test at " + Hex(o) + " is not supported"); return; }
-                const i64 t = static_cast<i64>(o) + 8 + i.branch;
+                i64 t = static_cast<i64>(o) + 8 + i.branch;
                 if (!ValidTarget(o, t)) return;
                 end(cond ? Block::End::CondJump : Block::End::Jump, static_cast<u32>(t), s);
                 return;

@@ -16,6 +16,24 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+- **Shader cache could serve a shader compiled for another interface; depth writes could be
+  optimised away** (16 Dec 2026, found while adding textures and geometry). The cache key, the
+  identity check on a hit and the cache file covered only the attribute types and the constant
+  buffer binding base, not the texture binding base, the Y direction, the geometry input
+  primitive or (later) the tessellation state. Separately, `CompileGraphics` told the optimiser
+  only about colour and sample-mask registers, so the pixel depth register's write was dead.
+  - **Fix:** `cache.cpp` hashes, compares and stores the whole `StageInterface` (file format 3);
+    `LiveOutputs()` includes the depth register; `kShaderCompilerVersion` 2.
+  - **Tests:** `test_shader_cache` (key per field, save/load of the new fields, `LiveOutputs`);
+    removing either fix makes it fail.
+  - **Recognise it:** a new `StageInterface` field must be added to `HashIface`, `SameIface`,
+    `Save` and `Load`; a new pixel output must be added to `LiveOutputs`.
+- **Branches to a scheduling word refused** (16 Dec 2026, real sample `control.vert` compiled by
+  UAM). nouveau's code generator branches to the start of a group (its scheduling word) when a
+  block begins a group; the control-flow analysis rejected such targets.
+  - **Fix:** `cfg.cpp` treats a target on a scheduling word as the group's first instruction.
+  - **Test:** `test_shader_translate` "branch to a scheduling word" (fails without the fix).
+
 - **Shader compiler output differed from the IR on Vulkan** (15 Dec 2026, CI job shader-vulkan,
   lavapipe). Found, in order: (1) an array type shared by two constant buffers decorated twice
   (spirv-val); (2) no denormal request, so the driver flushed denormals that Maxwell keeps;

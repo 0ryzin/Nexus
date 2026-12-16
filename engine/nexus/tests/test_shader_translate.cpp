@@ -181,6 +181,17 @@ int main() {
         auto r = Go(a, Regs({}));
         CHECK(Ok(r) && r.st.r[0] == 8 && r.st.r[1] == 5, "loop with continue: sum %u", r.st.r[0]);
     }
+    { // a branch to a scheduling word goes to the group's first instruction (regression: the UAM
+      // sample control.vert was refused, 16 Dec 2026)
+        Asm a;
+        a.Emit(0xe24000000000000full | (u64{0x10} << 20) | (u64{7} << 16)); // BRA to 0x20 (scheduling word of the next group)
+        a.Mov32i(1, 1);
+        a.Exit();
+        a.Mov32i(1, 2); // at 0x28
+        a.Exit();
+        auto r = Go(a, Regs({}));
+        CHECK(Ok(r) && r.st.r[1] == 2, "branch to a scheduling word (r1 = %u)", r.st.r[1]);
+    }
     { // CONT without PCNT
         Asm a; a.Cont(); a.Exit();
         auto r = Go(a, Regs({}));
