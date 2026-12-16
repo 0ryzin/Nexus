@@ -210,9 +210,11 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     if ((reg(0x193C) >> 3) & 3) return "renderer: depth clamping (SET_VIEWPORT_CLIP_CONTROL PIXEL_MIN_Z/MAX_Z) is not supported yet";
     if (reg(0x19C0) & 1) return "renderer: SET_BLEND_FLOAT_OPTION ZERO_TIMES_ANYTHING_IS_ZERO is not supported yet";
     if (reg(0x1534) & 1) return "renderer: multisampling (SET_ANTI_ALIAS_ENABLE) is not supported yet (GPU step E4)";
-    if (reg(0x1918) & 1) return "renderer: face culling is not supported yet (GPU step E4: front-face orientation)";
     if (reg(0x15CC) & 0x1FFFF) return "renderer: layered rendering (SET_RT_LAYER) is not supported yet";
-    if (reg(0x13AC) & 0x11) return "renderer: lower-left window origin / Y flip (SET_WINDOW_ORIGIN) is not supported yet";
+    // SET_WINDOW_ORIGIN MODE (bit 0) LOWER_LEFT: no source we have shows what it does to positions and
+    // winding (neither deko3d nor nouveau sets it), so it is refused; FLIP_Y (bit 4) is handled below
+    if (reg(0x13AC) & 1) return "renderer: the lower-left window origin (SET_WINDOW_ORIGIN MODE) is not supported (its effect is not confirmed)";
+    if (reg(0x13AC) & ~0x11u) return "renderer: SET_WINDOW_ORIGIN " + Hex(reg(0x13AC));
     if (!(reg(0x192C) & 1)) return "renderer: draws with the viewport transform disabled are not supported yet";
     if (!(reg(0x193C) & 1)) return "renderer: the -1..1 clip-space depth range (SET_VIEWPORT_CLIP_CONTROL) is not supported yet (GPU step E4)";
 
@@ -252,8 +254,6 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     const bool tess = d.stages[2].enabled || d.stages[3].enabled, geometry = d.stages[4].enabled;
     if (!has_vertex) return "renderer: a draw without a vertex program";
     if (!has_pixel) return "renderer: draws without a pixel program are not supported yet";
-    if (d.stages[5].shader->reads_front_face) // Vulkan's FrontFacing follows the pipeline's front face, whose match with SET_FRONT_FACE is not confirmed
-        return "renderer: pixel programs that read the front-face input are not supported yet (front-face orientation not confirmed)";
     if (tess && !(d.stages[2].enabled && d.stages[3].enabled)) return "renderer: tessellation needs both tessellation programs";
     if (tess && !caps.tessellation) return "renderer: the Vulkan device has no tessellation shaders";
     if (geometry && !caps.geometry) return "renderer: the Vulkan device has no geometry shaders";
@@ -336,7 +336,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     if (depth_test && !CompareOp(reg(0x130C), depth_op)) return "renderer: depth function " + Hex(reg(0x130C));
     // ---- stencil test (one-sided: the same state for both faces) ----
     const bool stencil_test = surf.has_depth && surf.depth.stencil && (reg(0x1380) & 1); // no stencil buffer: nothing to test (assumed)
-    VkStencilOpState sop{};
+    VkStencilOpState sop{}, sop_back{};
     if (stencil_test) {
         auto face = [&](u32 fail, u32 zfail, u32 zpass, u32 func, VkStencilOpState& o) {
             return StencilOp(reg(fail), o.failOp) && StencilOp(reg(zfail), o.depthFailOp) && StencilOp(reg(zpass), o.passOp) && CompareOp(reg(func), o.compareOp);
@@ -346,12 +346,39 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         sop.reference = reg(0x1394) & 0xFF;
         sop.compareMask = reg(0x1398) & 0xFF;
         sop.writeMask = reg(0x139C) & 0xFF;
-        if (reg(0x1594) & 1) { // SET_TWO_SIDED_STENCIL_TEST: back-face state; facing needs the front-face orientation (not confirmed)
-            VkStencilOpState back{};
-            const bool same = face(0x1598, 0x159C, 0x15A0, 0x15A4, back) && (reg(0x0F54) & 0xFF) == sop.reference &&
-                              (reg(0x0F5C) & 0xFF) == sop.compareMask && (reg(0x0F58) & 0xFF) == sop.writeMask &&
-                              back.failOp == sop.failOp && back.depthFailOp == sop.depthFailOp && back.passOp == sop.passOp && back.compareOp == sop.compareOp;
-            if (!same) return "renderer: two-sided stencil with different back-face state is not supported yet (front-face orientation)";
+        sop_back = sop;
+        if (reg(0x1594) & 1) { // SET_TWO_SIDED_STENCIL_TEST: the back face's own state (SET_BACK_STENCIL_*)
+            if (!face(0x1598, 0x159C, 0x15A0, 0x15A4, sop_back))
+                return "renderer: back stencil operations " + Hex(reg(0x1598)) + ", " + Hex(reg(0x159C)) + ", " + Hex(reg(0x15A0)) + " or function " + Hex(reg(0x15A4));
+            sop_back.reference = reg(0x0F54) & 0xFF;
+            sop_back.writeMask = reg(0x0F58) & 0xFF;
+            sop_back.compareMask = reg(0x0F5C) & 0xFF;
+        }
+    }
+    // ---- facing: SET_FRONT_FACE (0x191C, OpenGL's CW 0x900 / CCW 0x901), culling (OGL_SET_CULL 0x1918,
+    // OGL_SET_CULL_FACE 0x1920) and SET_WINDOW_ORIGIN FLIP_Y. The hardware decides facing from the
+    // winding in framebuffer coordinates (+Y down) after the viewport transform, as Vulkan does, and
+    // FLIP_Y reverses it: deko3d (hardware-tested on the Switch) and nouveau's nvc0 driver both write
+    // their API's front face straight to SET_FRONT_FACE with an upper-left origin; see
+    // docs/stage2/RENDERER.md ("Front face") for the sources and what is not confirmed.
+    VkFrontFace front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    VkCullModeFlags cull_mode = VK_CULL_MODE_NONE;
+    {
+        const bool cull = reg(0x1918) & 1;
+        const bool facing_used = cull || d.stages[5].shader->reads_front_face || (stencil_test && (reg(0x1594) & 1));
+        if (facing_used) {
+            const u32 ff = reg(0x191C);
+            if (ff != 0x900 && ff != 0x901) return "renderer: SET_FRONT_FACE " + Hex(ff);
+            const bool ccw = (ff == 0x901) != (((reg(0x13AC) >> 4) & 1) != 0);
+            front_face = ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+        }
+        if (cull) {
+            switch (reg(0x1920)) {
+            case 0x404: cull_mode = VK_CULL_MODE_FRONT_BIT; break;
+            case 0x405: cull_mode = VK_CULL_MODE_BACK_BIT; break;
+            case 0x408: cull_mode = VK_CULL_MODE_FRONT_AND_BACK; break;
+            default: return "renderer: OGL_SET_CULL_FACE " + Hex(reg(0x1920));
+            }
         }
     }
 
@@ -519,9 +546,11 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     key.push_back(logic ? 0x100u | static_cast<u32>(logic_op) : 0u);
     key.push_back(u64{depth_test} | u64{depth_write} << 1 | u64{static_cast<u32>(depth_op)} << 2 | u64{stencil_test} << 8);
     if (stencil_test) {
-        key.push_back(u64{static_cast<u32>(sop.failOp)} | u64{static_cast<u32>(sop.passOp)} << 8 | u64{static_cast<u32>(sop.depthFailOp)} << 16 |
-                      u64{static_cast<u32>(sop.compareOp)} << 24 | u64{sop.compareMask} << 32 | u64{sop.writeMask} << 40 | u64{sop.reference} << 48);
+        for (const VkStencilOpState* o : {&sop, &sop_back})
+            key.push_back(u64{static_cast<u32>(o->failOp)} | u64{static_cast<u32>(o->passOp)} << 8 | u64{static_cast<u32>(o->depthFailOp)} << 16 |
+                          u64{static_cast<u32>(o->compareOp)} << 24 | u64{o->compareMask} << 32 | u64{o->writeMask} << 40 | u64{o->reference} << 48);
     }
+    key.push_back(u64{static_cast<u32>(front_face)} | u64{cull_mode} << 8);
     key.push_back(~0ull);
     for (auto& b : bindings) key.push_back(u64{b.binding} << 32 | b.stride);
     for (auto& a : attrs) key.push_back(u64{a.location} << 48 | u64{a.binding} << 40 | u64{static_cast<u32>(a.format)} << 16 | a.offset);
@@ -576,8 +605,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         vs.scissorCount = 1;
         VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
         rs.polygonMode = VK_POLYGON_MODE_FILL;
-        rs.cullMode = VK_CULL_MODE_NONE;
-        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.cullMode = cull_mode;
+        rs.frontFace = front_face;
         rs.lineWidth = 1.0f;
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
         ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -586,7 +615,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         dss.depthWriteEnable = depth_write;
         dss.depthCompareOp = depth_op;
         dss.stencilTestEnable = stencil_test;
-        dss.front = dss.back = sop;
+        dss.front = sop;
+        dss.back = sop_back;
         VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
         cb.attachmentCount = count;
         cb.pAttachments = blend.data();

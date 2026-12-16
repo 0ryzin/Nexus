@@ -35,8 +35,9 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   drivers that allow it (others still copy, without the old 64 MiB limit). Render targets now
   stay on the graphics card between draws and are written back only when the game may look at
   them: 50 draws to a 1280x720 target went from about 19 ms each to about 3 ms on the software
-  driver used for testing. Culling is
-  not done yet. Anything the renderer cannot draw yet
+  driver used for testing. Back-face culling, two-sided stencil and shaders that ask whether a
+  triangle faces the viewer now work, following the rules of two independent Switch graphics
+  implementations (not yet checked on a Switch). Anything the renderer cannot draw yet
   stops with a message naming it. Tested only on a software Vulkan driver.
 
 - **NEXUS's engine has started on the GPU.** Games can now open the graphics driver and set it up:

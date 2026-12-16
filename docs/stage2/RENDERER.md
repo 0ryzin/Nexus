@@ -300,7 +300,6 @@ refused, because Vulkan cannot filter integer formats.
 | VCAA magnification filters | E3 |
 | Block-linear textures with a block width, tile width, GOB3D or GOB depth offset | E3 |
 | A shader image type that does not match the header's texture type | (guest error or gap; reported) |
-| Two-sided stencil with a different back face; pixel programs that read the front-face input | E4 (orientation) |
 | The alpha test with an integer colour target 0; depth bounds test, depth clamping (`PIXEL_MIN_Z/MAX_Z` clamp) | E4 |
 | Depth formats ZF32_X24S8, S8, V8Z24 and the coverage formats; depth clear values outside 0..1 | E4 |
 | Dual-source blend factors (SRC1) and D3D's BOTHSRCALPHA pair; blending into integer targets; `SET_BLEND_FLOAT_OPTION` zero-times-anything | E4 |
@@ -308,7 +307,7 @@ refused, because Vulkan cannot filter integer formats.
 | Logic operations on float or sRGB targets (Vulkan applies them to integer and normalised formats only), or without device support | (Vulkan) |
 | Clears of some colour components only, of integer targets, of array layers other than 0, with a reordered CT_SELECT list, or stencil clears that respect the stencil mask | E4 |
 | Depth or stencil clears without a depth target | (guest error or gap; reported) |
-| Face culling (the front-face orientation against Vulkan's has to be confirmed first) | E4 |
+| `SET_WINDOW_ORIGIN` MODE LOWER_LEFT (no source shows its effect); `SET_FRONT_FACE` values other than CW/CCW when facing is used | E4 |
 | Points and lines without a geometry/tessellation stage (point size, line width) | E4 |
 | Line loops, quads, quad strips, polygons | needs conversion |
 | Per-instance vertex streams (`SET_VERTEX_STREAM_INSTANCE`), a base instance, `SET_VERTEX_ID_BASE` | E4 |
@@ -325,6 +324,50 @@ refused, because Vulkan cannot filter integer formats.
 | Write masks or blend state that differ between list position and target number in a reordered `CT_SELECT` | E4 |
 
 
+## Front face (since 16 Dec 2026)
+
+**The rule NEXUS applies.**
+- A triangle's facing is decided from its winding in framebuffer coordinates (+Y down) after
+  the viewport transform, including a negative Y scale. This is how Vulkan defines it.
+- `OGL_SET_FRONT_FACE` (0x191C) CCW (0x901) is Vulkan's `VK_FRONT_FACE_COUNTER_CLOCKWISE`, and
+  CW (0x900) is `VK_FRONT_FACE_CLOCKWISE`.
+- `SET_WINDOW_ORIGIN` FLIP_Y (bit 4) reverses this.
+- `OGL_SET_CULL` (0x1918) and `OGL_SET_CULL_FACE` (0x1920: FRONT 0x404, BACK 0x405,
+  FRONT_AND_BACK 0x408) become Vulkan's cull mode.
+- The same facing decides two-sided stencil (`SET_TWO_SIDED_STENCIL_TEST` 0x1594 with
+  `SET_BACK_STENCIL_*` 0x1598–0x15A4 and 0x0F54–0x0F5C) and the pixel front-face input
+  (`a[0x3FC]`: Vulkan's FrontFacing). On Vulkan, both follow the pipeline's front face.
+
+**Sources** (read for facts; no code copied):
+- **deko3d** (devkitPro, fincs; zlib licence; commit `373bfd43d8b2d805fa2eb7d406dbb823032df958`).
+  - It is a graphics API written for, and run on, the Switch's GPU.
+  - Its device code says the rasterizer calculates winding in framebuffer coordinates with
+    +Y down.
+  - It writes its API's front face straight to `SET_FRONT_FACE`, with an upper-left window
+    origin.
+  - It sets `SET_WINDOW_ORIGIN.FLIP_Y` to reverse the winding when images are stored upside
+    down (its lower-left mode). That mode keeps the image upside down through the viewport
+    scale, so FLIP_Y flips the winding, not the pixels' positions.
+  - Files: `source/dk_device.h` (`windingFlip`, `viewportFlipY`),
+    `source/maxwell/gpu_3d_base.cpp`, `source/maxwell/gpu_3d_state.cpp`.
+- **nouveau's nvc0 Gallium driver** (Mesa, MIT; read through a Fuchsia mirror at commit
+  `a9db8ac93508701d5681a7273460084939386ed7`).
+  - `nvc0_rasterizer_state_create` writes Gallium's `front_ccw` straight to `FRONT_FACE`, after
+    `CULL_FACE_ENABLE`, and maps `cull_face` to FRONT/BACK/FRONT_AND_BACK.
+  - Gallium's winding is in window coordinates with the origin at the top-left. Mesa's GL state
+    tracker reverses `front_ccw` for upside-down framebuffers, which places the definition in
+    framebuffer coordinates, as Vulkan does.
+  - Neither the screen setup nor the state validation that could be read writes
+    `WINDOW_ORIGIN`. The fetched pages were cut off before the end, so that is not complete.
+
+**Not confirmed:**
+- what `SET_WINDOW_ORIGIN` MODE (bit 0, LOWER_LEFT) does to positions and winding (refused);
+- that FLIP_Y does not move pixels (deduced from deko3d's use, as above);
+- whether the hardware facing of degenerate (zero-area) triangles matches Vulkan's.
+
+None of this has been checked on a Switch by NEXUS. The lavapipe tests below show that NEXUS
+applies the rule; they cannot show that the rule is the hardware's.
+
 ## Unconfirmed semantics (assumed, to be checked against hardware or documentation)
 
 - Pitch-layout colour targets: NEXUS takes `SET_COLOR_TARGET_WIDTH` to be the pitch in bytes.
@@ -334,11 +377,8 @@ refused, because Vulkan cannot filter integer formats.
   Vulkan.
 - Bytes past `SET_VERTEX_STREAM_LIMIT` read as zero.
 - A constant buffer that is not bound reads as zero.
-- **Front-face orientation.** It is not confirmed how `SET_FRONT_FACE` (CW/CCW) and the window
-  origin relate to Vulkan's front face in framebuffer coordinates. Until that is known, face
-  culling, two-sided stencil with differing faces, and pixel programs that read the front-face
-  input (`a[0x3FC]`, Vulkan's FrontFacing) are refused. The shader cache records the
-  front-face read (format 7).
+- **Front face** (since 16 Dec 2026): sourced from two independent implementations, not
+  verified on hardware by NEXUS. See "Front face" below.
 - Depth formats follow the colour formats' naming, highest component first (S8Z24: stencil in
   bits 31:24). With depth test enabled but no depth target, the test is taken as having nothing
   to test (Vulkan's behaviour).
@@ -491,6 +531,17 @@ memory back:
   - skipping the comparison with guest memory fails four checks, two of them in older tests
     that rewrite guest memory between draws;
   - no synchronisation at the end of a run fails most of the suite.
+- **Facing:** the full-screen triangle winds clockwise in framebuffer coordinates.
+  - CW front with cull back draws it, and CCW front with cull back culls it.
+  - Cull front draws it, and cull front-and-back draws nothing.
+  - A negative viewport Y scale, or FLIP_Y, reverses the result.
+  - The lower-left origin and an unknown front-face value are refused.
+  - Two-sided stencil writes the front reference (0x11) under CW and the back reference (0x22)
+    under CCW.
+  - The front-face input, written to an R32_UINT target, is all ones for front, 0 for back, and
+    all ones again with the viewport flipped.
+  - Mutation checks: ignoring FLIP_Y fails two checks; giving the back face the front's stencil
+    state fails one.
 - **Compute textures:** an 8x4 grid of 8x8 blocks; each thread fetches its texel of a 64x32
   block-linear RGBA8 texture with TLDS.LZ (handle through constant buffer 2 with the bindless
   slot) and stores the four floats with STG.128. Every component is checked. A cube map for

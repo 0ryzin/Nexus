@@ -70,6 +70,15 @@ layouts, the pixel depth output register, and the bound texture handle word: TIC
 19:0, TSC index in bits 31:20). No code was copied. Details are in `docs/stage2/SHADERS.md`,
 "Textures", and `docs/stage2/RENDERER.md`.
 
+For the Vulkan renderer's front-face rule, two further implementations were read for facts, with
+no code copied and nothing included in the repository or any build:
+- deko3d itself (devkitPro, fincs; zlib; commit `373bfd43d8b2d805fa2eb7d406dbb823032df958`): how it sets
+  `SET_FRONT_FACE` and `SET_WINDOW_ORIGIN`, and its notes on winding;
+- Mesa's nouveau nvc0 Gallium driver (MIT; Fuchsia mirror commit
+  `a9db8ac93508701d5681a7273460084939386ed7`): how it writes the front face and cull state.
+
+Details are in `docs/stage2/RENDERER.md`, "Front face".
+
 ## NEXUS screen-recording module (`nexus_capture.dll`)
 
 Original NEXUS code (`capture/`, GPL-3.0-or-later). It uses only operating-system components of

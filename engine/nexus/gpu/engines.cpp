@@ -170,6 +170,8 @@ bool NoEffect(const char* n) {
 // State methods: recorded, nothing else happens when they are written. Everything named SET_* is,
 // except the ones below that start an operation or reach firmware.
 bool IsState(const char* n) {
+    // OGL_SET_CULL, OGL_SET_FRONT_FACE and OGL_SET_CULL_FACE (the only OGL_SET_ methods in clb197.h): state
+    if (!std::strncmp(n, "OGL_SET_", 8)) return true;
     if (std::strncmp(n, "SET_", 4) != 0) return false;
     if (!std::strncmp(n, "SET_FALCON", 10)) return false;              // firmware method calls
     if (!std::strcmp(n, "SET_REPORT_SEMAPHORE_D")) return false;        // performs the report

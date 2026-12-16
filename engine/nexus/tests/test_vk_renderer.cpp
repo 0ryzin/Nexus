@@ -448,19 +448,87 @@ int main() {
                 }
             }
         CHECK(bad == 0, "stencil test: %d values differ", bad);
-        r.Inc(0x1594, {1, 0x1E00, 0x1E00, 0x1E00, 0x207});              // two-sided with a different back face: refused
+        // two-sided: front ALWAYS / REPLACE with 0x11, back (SET_BACK_STENCIL_*) ALWAYS / REPLACE with 0x22. The
+        // triangle winds clockwise in framebuffer coordinates: front-facing under SET_FRONT_FACE CW, back under CCW
+        auto stencil_at = [&](u32 x, u32 y) { u32 w = 0; r.Get(kDepth + zl.Offset(x * 4, y), &w, 4); return w >> 24; };
+        r.Inc(0x1380, {1, 0x1E00, 0x1E00, 0x1E01, 0x207, 0x11, 0xFF, 0xFF});
+        r.Inc(0x0F54, {0x22, 0xFF, 0xFF});
+        r.Inc(0x1594, {1, 0x1E00, 0x1E00, 0x1E01, 0x207});
+        r.Inc(0x191C, {0x900});
         r.Draw();
-        CHECK(!r.Submit(gap) && gap.find("two-sided") != std::string::npos, "two-sided stencil refused: %s", gap.c_str());
+        CHECK(r.Submit(gap) && stencil_at(5, 5) == 0x11 && stencil_at(60, 30) == 0x11, "two-sided stencil, front face (CW): %s (%x)", gap.c_str(), stencil_at(5, 5));
+        r.Inc(0x191C, {0x901});
+        r.Draw();
+        CHECK(r.Submit(gap) && stencil_at(5, 5) == 0x22 && stencil_at(60, 30) == 0x22, "two-sided stencil, back face (CCW): %s (%x)", gap.c_str(), stencil_at(5, 5));
     }
 
-    { // 17: a pixel program that reads the front-face input: refused (orientation not confirmed)
+    { // 17: facing (front face, culling, SET_WINDOW_ORIGIN FLIP_Y, the front-face input). The rule NEXUS applies
+      // (docs/stage2/RENDERER.md, "Front face"): winding in framebuffer coordinates (+Y down) after the viewport
+      // transform, SET_FRONT_FACE CCW = Vulkan's counter-clockwise, FLIP_Y reverses it. These checks show that
+      // NEXUS applies that rule; they cannot confirm the rule itself (lavapipe is not the hardware).
+      // The full-screen triangle (-1,-1), (3,-1), (-1,3) lands at (0,0), (2W,0), (0,2H): clockwise on screen.
         Rig r(&renderer);
-        r.Setup(colours, 0.25f);
+        r.Setup(colours, 1.0f);
+        r.Target(0xD5, true, kW * 4);
+        auto drawn = [&](u32 front, u32 cull_face, u32 origin, bool flip_viewport) {
+            std::vector<u8> zero(kW * kH * 4, 0);
+            r.Put(kTarget, zero.data(), zero.size());
+            r.Inc(0x191C, {front});
+            r.Inc(0x1918, {cull_face ? 1u : 0u});
+            r.Inc(0x1920, {cull_face});
+            r.Inc(0x13AC, {origin});
+            const float sy = flip_viewport ? -(kH / 2.0f) : kH / 2.0f;
+            r.Inc(0x0A00, {Fb(kW / 2.0f), Fb(sy), Fb(1.0f), Fb(kW / 2.0f), Fb(kH / 2.0f), Fb(0.0f)});
+            r.Draw();
+            if (!r.Submit(gap)) return -1;
+            std::vector<u8> px(kW * kH * 4);
+            r.Get(kTarget, px.data(), px.size());
+            int n = 0;
+            for (u32 i = 0; i < kW * kH; ++i) n += px[i * 4 + 3] != 0;
+            return n;
+        };
+        const int all = static_cast<int>(kW * kH);
+        CHECK(drawn(0x900, 0x405, 0, false) == all, "facing: CW front, cull back: the clockwise triangle drawn");
+        CHECK(drawn(0x901, 0x405, 0, false) == 0, "facing: CCW front, cull back: the clockwise triangle culled");
+        CHECK(drawn(0x901, 0x404, 0, false) == all, "facing: CCW front, cull front: drawn");
+        CHECK(drawn(0x901, 0x408, 0, false) == 0, "facing: cull front and back: nothing drawn");
+        CHECK(drawn(0x901, 0x405, 0, true) == all, "facing: a negative viewport Y scale reverses the winding (drawn)");
+        CHECK(drawn(0x901, 0x405, 0x10, false) == all, "facing: SET_WINDOW_ORIGIN FLIP_Y reverses the winding (drawn)");
+        CHECK(drawn(0x900, 0x405, 0x10, false) == 0, "facing: FLIP_Y with CW front: culled");
+        CHECK(drawn(0x900, 0x405, 1, false) == -1 && gap.find("lower-left") != std::string::npos, "facing: the lower-left window origin refused: %s", gap.c_str());
+    }
+    { // 17a: an unknown SET_FRONT_FACE value with culling on: refused (a stopped channel stays stopped, hence its own rig)
+        Rig r(&renderer);
+        r.Setup(colours, 1.0f);
+        r.Target(0xD5, true, kW * 4);
+        r.Inc(0x191C, {0x902});
+        r.Inc(0x1918, {1});
+        r.Inc(0x1920, {0x405});
+        r.Draw();
+        CHECK(!r.Submit(gap) && gap.find("SET_FRONT_FACE") != std::string::npos, "facing: an unknown front face refused: %s", gap.c_str());
+    }
+    { // 17b: the front-face input (a[0x3FC]: all ones when front-facing, zero otherwise) into an R32_UINT target
+        Rig r(&renderer);
+        r.Setup(colours, 1.0f);
         const auto ps = shader_programs::PixelFrontFace();
         r.Put(kRegion + 0x400, ps.data(), ps.size());
-        r.Target(0xD5, true, kW * 4);
-        r.Draw();
-        CHECK(!r.Submit(gap) && gap.find("front-face") != std::string::npos, "front-face input refused: %s", gap.c_str());
+        r.Target(0xE4, true, kW * 4);
+        auto value = [&](u32 front, bool flip_viewport) {
+            r.Inc(0x191C, {front});
+            const float sy = flip_viewport ? -(kH / 2.0f) : kH / 2.0f;
+            r.Inc(0x0A00, {Fb(kW / 2.0f), Fb(sy), Fb(1.0f), Fb(kW / 2.0f), Fb(kH / 2.0f), Fb(0.0f)});
+            const u32 fill = 0x12345678;
+            for (u32 i = 0; i < kW * kH; ++i) r.Put(kTarget + i * 4, &fill, 4);
+            r.Draw();
+            if (!r.Submit(gap)) return 0x0BADu;
+            u32 a = 0, b = 0;
+            r.Get(kTarget, &a, 4);
+            r.Get(kTarget + (u64{kH - 1} * kW + kW - 1) * 4, &b, 4);
+            return a == b ? a : 0x0BAD0u;
+        };
+        CHECK(value(0x900, false) == 0xFFFFFFFFu, "front-face input: front (CW triangle, CW front): %s %x", gap.c_str(), value(0x900, false));
+        CHECK(value(0x901, false) == 0u, "front-face input: back (CCW front)");
+        CHECK(value(0x901, true) == 0xFFFFFFFFu, "front-face input: front again with the viewport flipped");
     }
 
     { // 18: the alpha test (compiled into the pixel program): alpha 0.25 against GREATER 0.2 (drawn),
