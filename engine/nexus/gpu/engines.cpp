@@ -327,11 +327,17 @@ private:
     // A draw: reads the enabled pipeline stages' programs from GPU memory (SET_PROGRAM_REGION_A/B +
     // SET_PIPELINE_PROGRAM(j): the 80-byte header, then the code), compiles them through the
     // shader cache and hands the draw to the renderer.
-    Exec Draw(u32 topology, u32 first, u32 count, Ctx& c) {
+    Exec Draw(u32 topology, u32 first, u32 count, Ctx& c, u32 index_size = 0) {
         DrawCall d;
         d.topology = topology;
         d.first_vertex = first;
         d.vertex_count = count;
+        if (index_size) {
+            d.indexed = true;
+            d.index_size = index_size;
+            d.index_address = (u64{regs_[0x17C8 / 4] & 0xFF} << 32) | regs_[0x17CC / 4]; // SET_INDEX_BUFFER_A/B
+            d.index_limit = (u64{regs_[0x17D0 / 4] & 0xFF} << 32) | regs_[0x17D4 / 4];   // SET_INDEX_BUFFER_C/D
+        }
         d.instance = instance_;
         d.regs = regs_.data();
         if (!c.gpu.shader_cache) c.gpu.shader_cache = std::make_shared<shader::ShaderCache>();
@@ -411,7 +417,8 @@ private:
 
     bool in_draw_ = false;
     u32 topology_ = 0, instance_ = 0;
-    std::vector<std::pair<u32, u32>> ranges_;
+    struct Range { u32 first, count, index_size; }; // index_size 0: a vertex array
+    std::vector<Range> ranges_;
     std::array<std::array<ConstantBufferBinding, 18>, 5> cbuf_bind_{};
 
     Exec FlushMacro(Ctx& c) {
@@ -453,18 +460,31 @@ private:
             return Exec::Done;
         case 0xD78: // DRAW_VERTEX_ARRAY: COUNT, from SET_VERTEX_ARRAY_START
             if (!in_draw_) return c.Gap("GPU channel error: DRAW_VERTEX_ARRAY outside BEGIN/END");
-            ranges_.push_back({regs_[0xD74 / 4], v});
+            ranges_.push_back({regs_[0xD74 / 4], v, 0});
             return Exec::Done;
+        case 0x17E0: { // DRAW_INDEX_BUFFER: COUNT, from SET_INDEX_BUFFER_F with SET_INDEX_BUFFER_E's INDEX_SIZE 1:0
+            if (!in_draw_) return c.Gap("GPU channel error: DRAW_INDEX_BUFFER outside BEGIN/END");
+            const u32 size = Bits(regs_[0x17D8 / 4], 1, 0);
+            if (size > 2) return c.Gap("GPU channel error: index size " + std::to_string(size));
+            ranges_.push_back({regs_[0x17DC / 4], v, 1u << size});
+            return Exec::Done;
+        }
         case 0x1614: { // END
             if (!in_draw_) return c.Gap("GPU channel error: END without BEGIN");
             in_draw_ = false;
-            for (auto [first, count] : ranges_)
-                if (const Exec e = Draw(topology_, first, count, c); e != Exec::Done) return e;
+            for (const Range& r : ranges_)
+                if (const Exec e = Draw(topology_, r.first, r.count, c, r.index_size); e != Exec::Done) return e;
             return Exec::Done;
         }
         case 0x1214: case 0x1218: // DRAW_VERTEX_ARRAY_BEGIN_END_INSTANCE_FIRST / _SUBSEQUENT: START 15:0, COUNT 27:16, TOPOLOGY 31:28
             instance_ = m == 0x1214 ? 0 : instance_ + 1;
             return Draw(Bits(v, 31, 28), Bits(v, 15, 0), Bits(v, 27, 16), c);
+        // DRAW_INDEX_BUFFER{32,16,8}_BEGIN_END_INSTANCE_FIRST / _SUBSEQUENT: FIRST 15:0, COUNT 27:16, TOPOLOGY 31:28
+        case 0x17E4: case 0x17E8: case 0x17EC: case 0x17F0: case 0x17F4: case 0x17F8: {
+            instance_ = m <= 0x17EC ? 0 : instance_ + 1;
+            static const u32 kSize[3] = {4, 2, 1};
+            return Draw(Bits(v, 31, 28), Bits(v, 15, 0), Bits(v, 27, 16), c, kSize[((m - 0x17E4) / 4) % 3]);
+        }
         default: break;
         }
         if (m >= 0x2410 && m < 0x2410 + 5 * 32 && (m - 0x2410) % 32 == 0) { // BIND_GROUP_CONSTANT_BUFFER(j): VALID 0:0, SHADER_SLOT 8:4

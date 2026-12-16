@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <bit>
 #include <cstring>
 
@@ -99,7 +100,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     auto reg = [&](u32 method) { return d.regs[method / 4]; };
 
     // ---- what this renderer does not carry out yet: a gap, never a silent skip ----
-    if (d.instance != 0) return "renderer: instanced draws are not supported yet (GPU step E4)";
+    if (reg(0x1438)) return "renderer: a base instance (SET_GLOBAL_BASE_INSTANCE_INDEX) is not supported yet";
+    if (reg(0x1118)) return "renderer: SET_VERTEX_ID_BASE is not supported yet";
     if (reg(0x037C) & 1) {} else return "renderer: rasterizer discard (SET_RASTER_ENABLE false) is not supported yet";
     if (reg(0x12CC) & 1) return "renderer: depth test is not supported yet (GPU step E4)";
     if (reg(0x1538) & 1) return "renderer: depth/stencil targets (SET_ZT_SELECT) are not supported yet (GPU step E4)";
@@ -249,6 +251,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         if (!st.used) {
             const u32 fmt_reg = reg(0x1C00 + 16 * s);
             if (!(fmt_reg & 0x1000)) return "renderer: a vertex attribute reads disabled stream " + std::to_string(s);
+            if (reg(0x1880 + 4 * s) & 1) return "renderer: per-instance vertex streams (SET_VERTEX_STREAM_INSTANCE) are not supported yet";
             st.used = true;
             st.stride = fmt_reg & 0xFFF;
             if (st.stride > 2048) return "renderer: vertex stride " + std::to_string(st.stride) + " above Vulkan's guaranteed 2048";
@@ -258,13 +261,58 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         st.need = std::max(st.need, offset + VertexFormatBytes(fmt));
         attrs.push_back({i, s, fmt, offset});
     }
+    // ---- indices (indexed draws): read here, so that the vertex streams are read up to the largest index ----
+    std::vector<u8> indices;
+    bool restart = false;
+    const i32 base_vertex = static_cast<i32>(reg(0x1434)); // SET_GLOBAL_BASE_VERTEX_INDEX
+    u64 last_vertex = d.vertex_count ? u64{d.first_vertex} + d.vertex_count - 1 : 0;
+    if (d.indexed) {
+        if (d.index_size != 1 && d.index_size != 2 && d.index_size != 4) return "renderer: index size " + std::to_string(d.index_size);
+        if (reg(0x1644) & 1) { // SET_DA_PRIMITIVE_RESTART
+            const bool strip = topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+                               topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN || topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY ||
+                               topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
+            const u32 all_ones = d.index_size == 4 ? 0xFFFFFFFFu : (1u << (8 * d.index_size)) - 1;
+            if (!strip) return "renderer: primitive restart with list topologies is not supported yet";
+            if (reg(0x1648) != all_ones) return "renderer: primitive restart index " + Hex(reg(0x1648)) + " (only all ones is supported yet)";
+            restart = true;
+        }
+        const u64 start = d.index_address + u64{d.first_vertex} * d.index_size, bytes = u64{d.vertex_count} * d.index_size;
+        if (bytes > (64u << 20)) return "renderer: more than 64 MiB of indices";
+        if (bytes && (start < d.index_address || start + bytes - 1 > d.index_limit))
+            return "renderer: indices past the index buffer's limit (SET_INDEX_BUFFER_C/D)";
+        indices.resize(bytes);
+        if (bytes && !as.Read(start, indices.data(), bytes)) return "renderer: the index buffer is in unmapped GPU memory";
+        const u32 restart_value = d.index_size == 4 ? 0xFFFFFFFFu : (1u << (8 * d.index_size)) - 1;
+        i64 lo = INT64_MAX, hi = -1;
+        for (u32 i = 0; i < d.vertex_count; ++i) {
+            u32 v = 0;
+            std::memcpy(&v, &indices[u64{i} * d.index_size], d.index_size);
+            if (restart && v == restart_value) continue;
+            lo = std::min<i64>(lo, v);
+            hi = std::max<i64>(hi, v);
+        }
+        if (hi >= 0 && lo + base_vertex < 0) return "renderer: a negative vertex index (index + base vertex)";
+        last_vertex = hi >= 0 ? static_cast<u64>(hi + base_vertex) : 0;
+        if (d.index_size == 1) { // Vulkan has no 8-bit indices without VK_EXT_index_type_uint8: widened to 16 bits
+            std::vector<u8> wide(u64{d.vertex_count} * 2);
+            for (u32 i = 0; i < d.vertex_count; ++i) {
+                const u16 v = indices[i] == 0xFF ? (restart ? 0xFFFF : 0xFF) : indices[i];
+                std::memcpy(&wide[u64{i} * 2], &v, 2);
+            }
+            indices.swap(wide);
+        }
+    } else if (base_vertex) {
+        // a vertex array with a base vertex: whether the GPU adds it to the vertex index is not confirmed
+        return "renderer: SET_GLOBAL_BASE_VERTEX_INDEX with a non-indexed draw is not supported yet";
+    }
     std::vector<VkVertexInputBindingDescription> bindings;
     VkDeviceSize vertex_bytes = 0;
     for (u32 s = 0; s < 16; ++s) {
         Stream& st = streams[s];
         if (!st.used) continue;
         bindings.push_back({s, st.stride, VK_VERTEX_INPUT_RATE_VERTEX});
-        const u64 last = d.vertex_count ? u64{d.first_vertex} + d.vertex_count - 1 : 0;
+        const u64 last = last_vertex;
         const u64 need = last * st.stride + st.need;
         if (need > (64u << 20)) return "renderer: a vertex stream of more than 64 MiB";
         st.need = static_cast<u32>(need);
@@ -285,6 +333,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     key.push_back(~0ull);
     key.push_back(topology);
     key.push_back(tess ? patch_points : 0);
+    key.push_back(restart);
     for (u32 k = 0; k < count; ++k) key.push_back(u64{static_cast<u32>(targets[k].format)} << 8 | masks[k]);
     key.push_back(~0ull);
     for (auto& b : bindings) key.push_back(u64{b.binding} << 32 | b.stride);
@@ -345,6 +394,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         vi.pVertexAttributeDescriptions = attrs.data();
         VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
         ia.topology = topology;
+        ia.primitiveRestartEnable = restart ? VK_TRUE : VK_FALSE;
         VkPipelineTessellationStateCreateInfo ts{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
         ts.patchControlPoints = patch_points;
         VkPipelineViewportStateCreateInfo vs{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
@@ -387,7 +437,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
 
     // ---- per-draw resources ----
     std::string why;
-    Device::Buffer staging, vertices, uniforms;
+    Device::Buffer staging, vertices, uniforms, index_buffer;
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     auto cleanup = [&]() {
@@ -401,6 +451,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         dev_.DestroyBuffer(staging);
         dev_.DestroyBuffer(vertices);
         dev_.DestroyBuffer(uniforms);
+        dev_.DestroyBuffer(index_buffer);
     };
     auto fail = [&](const std::string& what) { cleanup(); return "renderer: " + what; };
     auto failr = [&](const char* what, VkResult r) { return fail(std::string(what) + " failed: " + ResultName(r)); };
@@ -453,6 +504,10 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             const u64 n = std::min<u64>(st.need, avail);
             if (n && !as.Read(st.address, static_cast<u8*>(vertices.map) + st.offset, n)) return fail("vertex stream " + std::to_string(s) + " is in unmapped GPU memory");
         }
+    }
+    if (!indices.empty()) {
+        if (!dev_.CreateBuffer(indices.size(), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, true, index_buffer, why)) return fail(why);
+        std::memcpy(index_buffer.map, indices.data(), indices.size());
     }
     if (!cbufs.empty()) {
         if (!dev_.CreateBuffer(VkDeviceSize{kCbufBytes} * cbufs.size(), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true, uniforms, why)) return fail(why);
@@ -545,7 +600,12 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
                 if (streams[s].used) f.vkCmdBindVertexBuffers(cmd, s, 1, &vertices.buffer, &streams[s].offset);
             f.vkCmdSetViewport(cmd, 0, 1, &vp);
             f.vkCmdSetScissor(cmd, 0, 1, &scissor);
-            f.vkCmdDraw(cmd, d.vertex_count, 1, d.first_vertex, 0);
+            if (d.indexed) {
+                f.vkCmdBindIndexBuffer(cmd, index_buffer.buffer, 0, d.index_size == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+                f.vkCmdDrawIndexed(cmd, d.vertex_count, 1, 0, base_vertex, d.instance);
+            } else {
+                f.vkCmdDraw(cmd, d.vertex_count, 1, d.first_vertex, d.instance);
+            }
         }
         f.vkCmdEndRenderPass(cmd);
         for (Target& t : targets) {

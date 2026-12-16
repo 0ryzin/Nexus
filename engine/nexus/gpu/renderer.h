@@ -32,7 +32,10 @@ struct DrawStage {
 
 struct DrawCall {
     u32 topology = 0;          // BEGIN_OP / the packed draw's TOPOLOGY (NVB197 numbering)
-    u32 first_vertex = 0, vertex_count = 0;
+    u32 first_vertex = 0, vertex_count = 0; // indexed: the first index and the index count
+    bool indexed = false;      // DRAW_INDEX_BUFFER* (SET_INDEX_BUFFER_A..F; base vertex in SET_GLOBAL_BASE_VERTEX_INDEX)
+    u32 index_size = 0;        // bytes per index: 1, 2 or 4
+    u64 index_address = 0, index_limit = 0; // SET_INDEX_BUFFER_A/B and C/D (the last byte that may be read)
     u32 instance = 0;          // instance id of this draw (BEGIN_INSTANCE_ID first/subsequent)
     std::array<DrawStage, 6> stages{}; // pipeline slots: 0 vertex A, 1 vertex B, 2 tessellation init,
                                        // 3 tessellation, 4 geometry, 5 pixel

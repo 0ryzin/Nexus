@@ -7,6 +7,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <memory>
@@ -31,6 +32,7 @@ constexpr u64 kRegion = kGpu + 0x80000; // programs
 constexpr u64 kVerts = kGpu + 0xA0000;
 constexpr u64 kCbuf = kGpu + 0xC0000;
 constexpr u64 kTarget = kGpu + 0xD0000;
+constexpr u64 kIndices = kGpu + 0xB0000;
 constexpr u32 kW = 64, kH = 32;
 
 u32 Fb(float f) { return std::bit_cast<u32>(f); }
@@ -229,6 +231,58 @@ int main() {
         r.Target(0xE6, true, kW * 4); // X8R8G8B8
         r.Draw();
         CHECK(!r.Submit(gap) && gap.find("X8R8G8B8") != std::string::npos, "unmapped format refused: %s", gap.c_str());
+    }
+    { // 7: indexed draws (16-bit with a base vertex and a first index; 8-bit strip with primitive restart; instance 1)
+        Rig r(&renderer);
+        const float same[3][4] = {{0.2f, 0.4f, 0.6f, 0}, {0.2f, 0.4f, 0.6f, 0}, {0.2f, 0.4f, 0.6f, 0}};
+        r.Setup(same, 0.25f);
+        r.Target(0xD5, true, kW * 4);
+        // six vertices: two unused, then the corners of the whole viewport
+        const float corner[4][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
+        float v[6][8] = {};
+        for (int i = 0; i < 6; ++i) {
+            v[i][0] = i < 2 ? 0.0f : corner[i - 2][0]; v[i][1] = i < 2 ? 0.0f : corner[i - 2][1];
+            v[i][2] = 0.5f; v[i][3] = 1.0f; v[i][4] = 0.2f; v[i][5] = 0.4f; v[i][6] = 0.6f;
+        }
+        r.Put(kVerts, v, sizeof v);
+        r.Inc(0x1F00, {u32((kVerts + sizeof v - 1) >> 32), u32(kVerts + sizeof v - 1)});
+        auto check = [&](const char* what) {
+            std::vector<u8> px(kW * kH * 4);
+            r.Get(kTarget, px.data(), px.size());
+            int bad = 0;
+            for (u32 i = 0; i < kW * kH; ++i)
+                if (std::abs(px[i * 4] - 51) > 1 || std::abs(px[i * 4 + 1] - 102) > 1 || std::abs(px[i * 4 + 2] - 153) > 1 || px[i * 4 + 3] != 64) ++bad;
+            CHECK(bad == 0, "%s: %d pixels differ", what, bad);
+        };
+        auto clear = [&] { std::vector<u8> z(kW * kH * 4, 0); r.Put(kTarget, z.data(), z.size()); };
+        const u16 idx16[7] = {0x7777, 0, 1, 2, 2, 1, 3};
+        r.Put(kIndices, idx16, sizeof idx16);
+        r.Inc(0x1434, {2});                                                                     // base vertex 2
+        r.Inc(0x17C8, {u32(kIndices >> 32), u32(kIndices), u32((kIndices + 13) >> 32), u32(kIndices + 13), 1, 1}); // 16-bit, first index 1
+        clear();
+        r.Inc(0x1618, {4}); r.Inc(0x17E0, {6}); r.Inc(0x1614, {0});
+        CHECK(r.Submit(gap), "16-bit indexed draw: %s", gap.c_str());
+        check("16-bit indices with a base vertex");
+        // 8-bit packed form, triangle strip 0 1 2 | 1 2 3 with restart (0xFF), the second instance
+        const u8 idx8[7] = {0, 1, 2, 0xFF, 1, 2, 3};
+        r.Put(kIndices, idx8, sizeof idx8);
+        r.Inc(0x1644, {1, 0xFF});                                                               // primitive restart, index 0xFF
+        clear();
+        r.Inc(0x17EC, {(5u << 28) | (7u << 16) | 0});                                          // DRAW_INDEX_BUFFER8 ... INSTANCE_FIRST
+        r.Inc(0x17F8, {(5u << 28) | (7u << 16) | 0});                                          // ... INSTANCE_SUBSEQUENT (instance 1)
+        CHECK(r.Submit(gap), "8-bit indexed strips with restart: %s", gap.c_str());
+        check("8-bit indices with primitive restart");
+        // restart with a list topology, and indices past the limit: gaps
+        r.Inc(0x17EC, {(4u << 28) | (6u << 16) | 0});
+        CHECK(!r.Submit(gap) && gap.find("primitive restart with list") != std::string::npos, "restart with a list refused: %s", gap.c_str());
+    }
+    { // 8: indices past SET_INDEX_BUFFER_C/D: a gap (the channel stops, so a rig of its own)
+        Rig r(&renderer);
+        r.Setup(colours, 0.25f);
+        r.Target(0xD5, true, kW * 4);
+        r.Inc(0x17C8, {u32(kIndices >> 32), u32(kIndices), u32((kIndices + 5) >> 32), u32(kIndices + 5), 0, 0});
+        r.Inc(0x17EC, {(4u << 28) | (16u << 16) | 0});
+        CHECK(!r.Submit(gap) && gap.find("limit") != std::string::npos, "indices past the limit refused: %s", gap.c_str());
     }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

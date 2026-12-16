@@ -48,8 +48,19 @@ registers (`DrawCall::regs`). The renderer then carries out these steps for each
    - the topology and the patch size;
    - the target formats and colour write masks (`SET_CT_WRITE`);
    - the vertex bindings and attributes.
-8. **Draw.** One `vkCmdDraw` with the draw's first vertex and vertex count. The renderer then
-   waits for the GPU.
+8. **Draw.**
+   - Vertex arrays: one `vkCmdDraw` with the draw's first vertex and vertex count.
+   - Indexed draws (`DRAW_INDEX_BUFFER` inside BEGIN/END, and the packed
+     `DRAW_INDEX_BUFFER{32,16,8}_BEGIN_END_INSTANCE_*` forms): the indices are read from
+     `SET_INDEX_BUFFER_A/B` from the first index on, never past the limit in `_C/_D`. The vertex
+     streams are read up to the largest index plus the base vertex
+     (`SET_GLOBAL_BASE_VERTEX_INDEX`), and the draw is one `vkCmdDrawIndexed` with that base
+     vertex. Vulkan has no 8-bit indices without an extension, so these are widened to 16 bits.
+   - Primitive restart (`SET_DA_PRIMITIVE_RESTART`) is carried out for strips and fans with the
+     all-ones index.
+   - Each instance is a draw of its own, as the 3D engine sends it. The instance number is the
+     draw's first instance, so the shader's instance id equals it.
+   - The renderer then waits for the GPU.
 
 This first version uploads and reads back every target on every draw and waits each time.
 That is correct but slow. Keeping surfaces on the GPU between draws belongs to the texture and
@@ -89,7 +100,10 @@ stops with a gap that names the format:
 | Face culling (the front-face orientation against Vulkan's has to be confirmed first) | E4 |
 | Points and lines without a geometry/tessellation stage (point size, line width) | E4 |
 | Line loops, quads, quad strips, polygons | needs conversion |
-| Instanced draws | E4 |
+| Per-instance vertex streams (`SET_VERTEX_STREAM_INSTANCE`), a base instance, `SET_VERTEX_ID_BASE` | E4 |
+| A base vertex with a non-indexed draw | E4 |
+| Primitive restart with list topologies, or with a restart index other than all ones | E4 |
+| Indices past the index buffer's limit | (a guest error or NEXUS gap; reported) |
 | Constant vertex attributes (source inactive) | E4 |
 | Multisampling, layered rendering (`SET_RT_LAYER`), lower-left window origin / Y flip | E4 |
 | The −1..1 clip depth range; depth ranges outside 0..1; non-positive X viewport scale | E4 |
@@ -98,7 +112,7 @@ stops with a gap that names the format:
 | Several targets with `SET_CT_MRT_ENABLE` false | E4 |
 | `SET_CT_WRITE` that differs between list position and target number in a reordered `CT_SELECT` | E4 |
 
-Indexed draws are not passed to the renderer yet: the 3D engine handles only non-indexed draws.
+Inline indices (`DRAW_INLINE_INDEX*`) are not handled yet; they stop the channel with a gap.
 
 ## Unconfirmed semantics (assumed, to be checked against hardware or documentation)
 
@@ -109,10 +123,14 @@ Indexed draws are not passed to the renderer yet: the 3D engine handles only non
   Vulkan.
 - Bytes past `SET_VERTEX_STREAM_LIMIT` read as zero.
 - A constant buffer that is not bound reads as zero.
+- The base vertex is added to each index, as in Vulkan's vertex offset. The shader's vertex id is
+  then index + base vertex.
+- The shader's instance id is the instance counter of BEGIN and the packed draws, with no base
+  instance.
 
 ## Validation
 
-`tests/test_vk_renderer.cpp`: 13 checks on lavapipe, locally (`VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json`)
+`tests/test_vk_renderer.cpp`: 19 checks on lavapipe, locally (`VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json`)
 and in CI (`shader-vulkan` job). Draws go through pushbuffers into the 3D engine, are compiled by
 NEXUS's compiler and are drawn by the renderer into guest memory. The test then reads guest
 memory back:
@@ -124,7 +142,20 @@ memory back:
 - **Colour write mask** with alpha off: the colour is written and alpha keeps its old bytes.
 - **RF32_GF32_BF32_AF32 target:** interpolation within 1e-4.
 - Blending and an unmapped format (X8R8G8B8) are refused with gaps that name them.
+- **Indexed draws:**
+  - 16-bit indices with a first index of 1 and a base vertex of 2;
+  - the 8-bit packed form as a triangle strip with a primitive restart, drawn as instance 0 and
+    then instance 1.
 
-Mutation checks: flipping the viewport's Y direction fails 4 checks, and reading block-linear
-targets as if they had one-GOB blocks fails 3. The test also passes under ASan and UBSan (GCC).
+  Every pixel is checked. A restart with a list topology, and indices past the limit, are
+  refused.
+
+Mutation checks:
+
+- Flipping the viewport's Y direction fails 4 checks.
+- Reading block-linear targets as if they had one-GOB blocks fails 3.
+- Dropping the base vertex fails 2.
+- Turning primitive restart off is **not** caught. Without a restart the strip reads vertex
+  0xFFFF, which lies outside the stream, and that is undefined in Vulkan. The restart test
+  therefore only shows that the strip is drawn correctly with a restart. The test also passes under ASan and UBSan (GCC).
 LeakSanitizer is off for it, because the leaks it reports come from lavapipe's LLVM.

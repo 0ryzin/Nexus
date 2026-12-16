@@ -124,6 +124,20 @@ int main() {
         r.Inc(0x1618, {4}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0});
         r.Inc(0x1618, {4 | (1u << 26)}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0});
         CHECK(r.Submit(gap) && r.rec.draws.size() == 6 && r.rec.draws[4].instance == 0 && r.rec.draws[5].instance == 1, "BEGIN instance ids");
+        // indexed draws: DRAW_INDEX_BUFFER with SET_INDEX_BUFFER_A..F, and the packed 16-bit form
+        r.Inc(0x17C8, {0x1, 0x2345, 0x1, 0x9999, 2, 7}); // address, limit, 4-byte indices, first index 7
+        r.Inc(0x1618, {4}); r.Inc(0x17E0, {9}); r.Inc(0x1614, {0});
+        r.Inc(0x17E8, {(5u << 28) | (4u << 16) | 3});
+        CHECK(r.Submit(gap) && r.rec.draws.size() == 8, "indexed draws: %s", gap.c_str());
+        if (r.rec.draws.size() == 8) {
+            const DrawCall& a = r.rec.draws[6];
+            const DrawCall& b = r.rec.draws[7];
+            CHECK(a.indexed && a.index_size == 4 && a.first_vertex == 7 && a.vertex_count == 9 && a.index_address == 0x100002345ull &&
+                  a.index_limit == 0x100009999ull && a.topology == 4, "DRAW_INDEX_BUFFER parameters");
+            CHECK(b.indexed && b.index_size == 2 && b.first_vertex == 3 && b.vertex_count == 4 && b.topology == 5 && b.instance == 0,
+                  "DRAW_INDEX_BUFFER16_BEGIN_END_INSTANCE_FIRST parameters");
+            CHECK(!r.rec.draws[5].indexed, "vertex arrays are not indexed");
+        }
         // the program changes in memory: recompiled
         r.Put(kRegion, shader_programs::Vertex(0x77));
         r.Draw(4, 0, 3);
