@@ -323,6 +323,27 @@ int main() {
         CHECK(Refused(s2r | (u64{0x00} << 20), "lane id"), "s2r laneid refused");
         CHECK(Refused(s2r | (u64{0x12} << 20), "Y direction in a compute"), "s2r y direction in compute refused");
     }
+    // half-precision pairs: lane 0 = bits 15:0, lane 1 = bits 31:16
+    {
+        const u32 a12 = 0x40003C00u /* (1.0, 2.0) */, b = 0x34003800u /* (0.5, 0.25) */;
+        const u64 hadd2 = R(0x5d10, 3, 1, 2);
+        CHECK(R3(hadd2, {{1, a12}, {2, b}}) == 0x40803E00u, "hadd2 (1.5, 2.25)");
+        CHECK(R3(hadd2 | F(28, 2), {{1, a12}, {2, b}}) == 0x41003E00u, "hadd2 b.h0_h0 (1.5, 2.5)");
+        CHECK(R3(hadd2 | F(28, 3), {{1, a12}, {2, b}}) == 0x40803D00u, "hadd2 b.h1_h1 (1.25, 2.25)");
+        CHECK(R3(hadd2 | F(47, 2), {{1, a12}, {2, b}}) == 0x3D003E00u, "hadd2 a.h0_h0 (1.5, 1.25)");
+        CHECK(R3(hadd2 | F(49, 1), {{1, a12}, {2, b}}) == B(1.5f), "hadd2 .f32 result");
+        CHECK(R3(hadd2 | F(49, 2), {{1, a12}, {2, b}, {3, 0xABCD1234u}}) == 0xABCD3E00u, "hadd2 .mrg_h0");
+        CHECK(R3(hadd2 | F(49, 3), {{1, a12}, {2, b}, {3, 0xABCD1234u}}) == 0x40801234u, "hadd2 .mrg_h1");
+        CHECK(R3(hadd2 | Bit(31), {{1, a12}, {2, b}}) == 0x3F003800u, "hadd2 neg b (0.5, 1.75)");
+        CHECK(R3(hadd2 | Bit(32), {{1, a12}, {2, b}}) == 0x3C003C00u, "hadd2 .sat");
+        CHECK(R3(hadd2, {{1, 0x7B537B53u}, {2, 0x7B537B53u}}) == 0x7C007C00u, "hadd2 overflow to infinity");
+        CHECK(R3(R(0x5d08, 3, 1, 2), {{1, a12}, {2, b}}) == 0x38003800u, "hmul2 (0.5, 0.5)");
+        CHECK(R3(R(0x5d00, 3, 1, 2) | F(39, 4), {{1, a12}, {2, b}, {4, 0x3C003C00u}}) == 0x3E003E00u, "hfma2 (1.5, 1.5)");
+        CHECK(R3(R(0x5d00, 3, 1, 2) | F(39, 4) | Bit(30), {{1, a12}, {2, b}, {4, 0x3C003C00u}}) == 0xB800B800u, "hfma2 neg c (-0.5, -0.5)");
+        CHECK(Refused(hadd2 | F(28, 1), "F32 operand"), "hadd2 f32 operand refused");
+        CHECK(Refused(R(0x5d08, 3, 1, 2) | F(39, 2), "half-precision FMZ"), "hmul2 fmz refused");
+        CHECK(Refused(Top(0x7a00) | 3 | (u64{1} << 8) | (u64{7} << 16), "immediate"), "hadd2 immediate refused");
+    }
     // refusals
     CHECK(Refused(R(0x5c28, 3, 1, 2) | Bit(40), ".BREV"), "shr.brev");
     CHECK(Refused(Top(0x3c00) | 3 | (u64{7} << 16), "LOP3 with a constant-buffer or immediate"), "lop3 immediate");

@@ -1087,6 +1087,114 @@ public:
         return true;
     }
 
+
+    // ---- half-precision pairs (HADD2, HMUL2, HFMA2) -------------------------------------------
+    // A register holds two halves: lane 0 in bits 15:0, lane 1 in bits 31:16. Operand selections
+    // (envydis's names): both lanes as they are, F32, H0_H0 (the low half in both lanes), H1_H1.
+    // Result modes: both lanes, F32 (lane 0 widened to a float), MRG_H0 / MRG_H1 (one half written,
+    // the other kept). Each lane is computed in single precision and rounded once to half (nearest
+    // even): exact for add and multiply; FMA may round twice (docs). F32 operands, immediates and
+    // FMZ are refused. These meanings are from the instruction descriptions (envydis's tables), not
+    // confirmed on hardware.
+    bool HalfOperand(u32 v, u32 sel, bool neg, bool abs, u32 out[2]) {
+        if (sel == 1) return Unsupported("F32 operand of a half-precision instruction");
+        for (u32 k = 0; k < 2; ++k) {
+            const u32 lane = sel == 0 ? k : sel == 2 ? 0 : 1;
+            out[k] = FMod(Emit(Opcode::HalfToF32, Type::F32, {v}, lane), abs, neg);
+        }
+        return true;
+    }
+    void HalfResult(const u32 r[2], u32 mode, bool sat) {
+        u32 h[2];
+        for (u32 k = 0; k < 2; ++k) h[k] = Emit(Opcode::F32ToHalf, Type::U32, {Sat(r[k], sat)});
+        u32 out;
+        switch (mode) {
+        case 0: out = Emit(Opcode::Or, Type::U32, {h[0], Emit(Opcode::Shl, Type::U32, {h[1], ImmU(16)})}); break;
+        case 1: out = U(Emit(Opcode::HalfToF32, Type::F32, {h[0]}, 0)); break;
+        case 2: out = Emit(Opcode::Or, Type::U32, {Emit(Opcode::And, Type::U32, {Emit(Opcode::GetReg, Type::U32, {}, insn_.rd), ImmU(0xFFFF0000u)}), h[0]}); break;
+        default: out = Emit(Opcode::Or, Type::U32, {Emit(Opcode::And, Type::U32, {Emit(Opcode::GetReg, Type::U32, {}, insn_.rd), ImmU(0xFFFFu)}),
+                                                     Emit(Opcode::Shl, Type::U32, {h[1], ImmU(16)})}); break;
+        }
+        if (insn_.rd != 255) p_.regs_used[insn_.rd] = true;
+        SetReg(insn_.rd, out);
+    }
+    bool HalfFlush(u32 mode_bits, bool fmz_possible) {
+        if (fmz_possible && mode_bits == 2) return Unsupported("half-precision FMZ");
+        if (mode_bits == 3) return Unsupported("half-precision multiply mode 3");
+        if (mode_bits == 1) p_.notes.push_back(std::string(OpName(insn_.op)) + " at " + Hex(offset_) + ": flush-to-zero not applied (half denormals kept)");
+        return true;
+    }
+    bool Hadd2() {
+        const u32 top = static_cast<u32>(insn_.raw >> 48);
+        u32 a[2], b[2];
+        bool sat;
+        if ((top & 0xFFF8) == 0x5D10) { // register
+            if (!HalfFlush(insn_.Bit(39), false)) return false;
+            if (!HalfOperand(Reg(insn_.ra), insn_.Bits(47, 2), insn_.Bit(43), insn_.Bit(44), a)) return false;
+            if (!HalfOperand(Reg(insn_.Bits(20, 8)), insn_.Bits(28, 2), insn_.Bit(31), insn_.Bit(30), b)) return false;
+            sat = insn_.Bit(32);
+        } else if ((top & 0xFE80) == 0x7A80) { // constant buffer (both lanes)
+            if (!HalfFlush(insn_.Bit(39), false)) return false;
+            if (!HalfOperand(Reg(insn_.ra), insn_.Bits(47, 2), insn_.Bit(43), insn_.Bit(44), a)) return false;
+            if (!HalfOperand(Cbuf(insn_.Bits(34, 5), insn_.Bits(20, 14) * 4), 0, insn_.Bit(56), insn_.Bit(54), b)) return false;
+            sat = insn_.Bit(52);
+        } else {
+            return Unsupported("HADD2 with an immediate (its packing is unconfirmed)");
+        }
+        const u32 r[2] = {Emit(Opcode::FAdd, Type::F32, {a[0], b[0]}), Emit(Opcode::FAdd, Type::F32, {a[1], b[1]})};
+        HalfResult(r, insn_.Bits(49, 2), sat);
+        return true;
+    }
+    bool Hmul2() {
+        const u32 top = static_cast<u32>(insn_.raw >> 48);
+        u32 a[2], b[2];
+        bool sat;
+        if (!HalfFlush(insn_.Bits(39, 2), true)) return false;
+        if ((top & 0xFFF8) == 0x5D08) {
+            if (!HalfOperand(Reg(insn_.ra), insn_.Bits(47, 2), false, insn_.Bit(44), a)) return false;
+            if (!HalfOperand(Reg(insn_.Bits(20, 8)), insn_.Bits(28, 2), insn_.Bit(31), insn_.Bit(30), b)) return false;
+            sat = insn_.Bit(32);
+        } else if ((top & 0xFE80) == 0x7880) {
+            if (!HalfOperand(Reg(insn_.ra), insn_.Bits(47, 2), insn_.Bit(43), insn_.Bit(44), a)) return false;
+            if (!HalfOperand(Cbuf(insn_.Bits(34, 5), insn_.Bits(20, 14) * 4), 0, false, insn_.Bit(54), b)) return false;
+            sat = insn_.Bit(52);
+        } else {
+            return Unsupported("HMUL2 with an immediate (its packing is unconfirmed)");
+        }
+        const u32 r[2] = {Emit(Opcode::FMul, Type::F32, {a[0], b[0]}), Emit(Opcode::FMul, Type::F32, {a[1], b[1]})};
+        HalfResult(r, insn_.Bits(49, 2), sat);
+        return true;
+    }
+    bool Hfma2() {
+        const u32 top = static_cast<u32>(insn_.raw >> 48);
+        u32 a[2], b[2], c[2];
+        bool sat;
+        if ((top & 0xFFF8) == 0x5D00) {
+            if (!HalfFlush(insn_.Bits(37, 2), true)) return false;
+            if (!HalfOperand(Reg(insn_.ra), insn_.Bits(47, 2), false, false, a)) return false;
+            if (!HalfOperand(Reg(insn_.Bits(20, 8)), insn_.Bits(28, 2), insn_.Bit(31), false, b)) return false;
+            if (!HalfOperand(Reg(insn_.Bits(39, 8)), insn_.Bits(35, 2), insn_.Bit(30), false, c)) return false;
+            sat = insn_.Bit(32);
+        } else if ((top & 0xF880) == 0x7080) { // b from the constant buffer
+            if (!HalfFlush(insn_.Bits(57, 2), true)) return false;
+            if (!HalfOperand(Reg(insn_.ra), insn_.Bits(47, 2), false, false, a)) return false;
+            if (!HalfOperand(Cbuf(insn_.Bits(34, 5), insn_.Bits(20, 14) * 4), 0, insn_.Bit(56), false, b)) return false;
+            if (!HalfOperand(Reg(insn_.Bits(39, 8)), insn_.Bits(53, 2), insn_.Bit(51), false, c)) return false;
+            sat = insn_.Bit(52);
+        } else if ((top & 0xF880) == 0x6080) { // c from the constant buffer
+            if (!HalfFlush(insn_.Bits(57, 2), true)) return false;
+            if (!HalfOperand(Reg(insn_.ra), insn_.Bits(47, 2), false, false, a)) return false;
+            if (!HalfOperand(Reg(insn_.Bits(39, 8)), insn_.Bits(53, 2), insn_.Bit(56), false, b)) return false;
+            if (!HalfOperand(Cbuf(insn_.Bits(34, 5), insn_.Bits(20, 14) * 4), 0, insn_.Bit(51), false, c)) return false;
+            sat = insn_.Bit(52);
+        } else {
+            return Unsupported("HFMA2 with an immediate (its packing is unconfirmed)");
+        }
+        const u32 r[2] = {Emit(Opcode::FFma, Type::F32, {a[0], b[0], c[0]}), Emit(Opcode::FFma, Type::F32, {a[1], b[1], c[1]})};
+        HalfResult(r, insn_.Bits(49, 2), sat);
+        return true;
+    }
+
     bool Rro() {
         if (guard_) return Unsupported("predicated RRO");
         const u32 x = FMod(SrcB(true), insn_.Bit(49), insn_.Bit(45));
@@ -1183,6 +1291,9 @@ public:
         case Op::AST: return Ast();
         case Op::IPA: return Ipa();
         case Op::LDC: return Ldc();
+        case Op::HADD2: return Hadd2();
+        case Op::HMUL2: return Hmul2();
+        case Op::HFMA2: return Hfma2();
         case Op::SHFL: return Shfl();
         case Op::LDL: return Ldl();
         case Op::STL: return Stl();

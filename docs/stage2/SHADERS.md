@@ -161,6 +161,7 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | F2F | R, C, I | f32: round/floor/ceil/trunc, .SAT; f16 to f32 (low or .H1 half); f32 to f16 nearest even | f64, other rounding to f16 |
 | IMAD | R, C, I, RC | low product, .HI with equal signedness | .SAT, .X, .CC, .HI mixed |
 | SHFL + FSWZADD | | the derivative pair (pixel shaders): fine d/dx, d/dy | any other use |
+| HADD2, HMUL2, HFMA2 | R, C (HFMA2: C as b or c) | per-lane operand selection (both, H0_H0, H1_H1), neg, abs, .SAT, result modes (both, F32, MRG_H0, MRG_H1) | immediates, F32 operands, FMZ; HSET2/HSETP2 |
 | LDL, STL | | 8/16 (signed or not)/32/64/128 bits, register + 24-bit offset; size from the header (or the compute launch) | predicated STL, programs declaring no local memory |
 | S2R | | thread and block indices (compute), Y direction (graphics, from the viewport state) | lane id, lane masks, clocks, invocation id, thread kill, others |
 | FSET, ISET, PSETP | R, C, I | all comparisons, .BF, AND/OR/XOR | .CC, .X |
@@ -179,6 +180,12 @@ Translated now, with the modifiers listed (everything else is refused with the r
 Next in order (from the real-sample report, below): global memory (LDG/STG/ATOM: needs the
 renderer's mapping of guest addresses to buffers), TXD, texture offsets, half-precision
 arithmetic (HADD2/HMUL2/HFMA2), the LOP3 immediate forms, tessellation and geometry.
+
+Half-precision pairs: lane 0 is bits 15:0 and lane 1 bits 31:16; each lane is computed in single
+precision and rounded once to half (nearest even), which is exact for add and multiply; for FMA
+it can round twice in rare cases where the hardware rounds once. The operand selections and result
+modes follow envydis's names for the fields and are not confirmed on hardware; immediates (two
+9-bit fields with separate signs) are refused until their packing is confirmed.
 
 Local memory starts at zero in NEXUS (the hardware leaves it undefined); accesses beyond the
 declared size read 0 and are dropped. The front-face input (a[0x3FC]) reads all ones when the
@@ -224,6 +231,15 @@ on all invocations of a quad following the same blocks, as on the hardware.
 Depth output: the register after the sample mask's, that is 4 x (enabled colour targets) + 1,
 whether or not the sample mask is written (nouveau's output assignment for Kepler and later, in
 UAM's `compiler_iface.cpp`, which states the rule). Emitted as FragDepth with DepthReplacing.
+
+Texture differential (CI, `shader-vulkan`): `shader_tex_fuzz` generates programs of texture
+instructions on six fixture textures (2D with levels, 2D array, 3D, cube, depth, 1D;
+`tools/tex_fixture.h`) with coordinates at texel centres and whole levels, runs them on the IR
+interpreter against a model of Vulkan's sampling rules, and `vk_texture_run` runs their SPIR-V on
+lavapipe with real images bound. This checks NEXUS's SPIR-V for textures (bindings, coordinates,
+layers, levels, cube faces, gather order, depth comparison, destinations) on a software
+renderer; filtering, LOD computation from derivatives and formats other than RGBA32F and D32 are
+not covered, and nothing here is GPU hardware.
 
 ### Real shader samples (`tests/shader_samples`)
 

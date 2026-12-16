@@ -54,7 +54,7 @@ inline u64 SrcB(u32 reg_top, u32 cb_top, u32 imm_top, bool is_float, u64& top) {
 
 inline u64 RandInsn() {
     u64 top = 0, w = 0;
-    switch (Rand(38)) {
+    switch (Rand(39)) {
     case 0: // FADD
         w = SrcB(0x5c58, 0x4c58, 0x3858, true, top) | Reg() | (u64{Reg()} << 8) | Guard();
         for (unsigned b : {45u, 46u, 48u, 49u, 50u}) if (Coin(25)) w |= Bit(b);
@@ -297,6 +297,21 @@ inline u64 RandInsn() {
         const u32 fns[] = {3, 4, 5, 8};
         w = Top(0x5080) | Reg() | (u64{Reg()} << 8) | (u64{fns[Rand(4)]} << 20) | Guard();
         for (unsigned b : {46u, 48u, 50u}) if (Coin(20)) w |= Bit(b);
+        return w;
+    }
+    case 38: { // HADD2 / HMUL2 / HFMA2, register forms (operand selections other than F32)
+        const u32 kind = Rand(3), sels[] = {0, 2, 3};
+        const u32 tops[] = {0x5d10, 0x5d08, 0x5d00};
+        w = Top(tops[kind]) | Reg() | (u64{Reg()} << 8) | (u64{Reg()} << 20) | Guard();
+        w |= u64{sels[Rand(3)]} << 47;
+        w |= u64{sels[Rand(3)]} << 28;
+        w |= u64{Rand(4)} << 49; // result mode
+        if (Coin(20)) w |= Bit(32); // sat
+        if (Coin(25)) w |= Bit(31); // neg b
+        if (kind == 0 && Coin(25)) w |= Bit(43);
+        if (kind != 2 && Coin(20)) w |= Bit(44);
+        if (kind != 2 && Coin(20)) w |= Bit(30);
+        if (kind == 2) { w |= u64{Reg()} << 39; w |= u64{sels[Rand(3)]} << 35; if (Coin(25)) w |= Bit(30); }
         return w;
     }
     default: return 0x50b0000000070f00ull; // NOP
