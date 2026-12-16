@@ -123,13 +123,14 @@ jobs:
       - name: Build
         run: |
           cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target test_shader_spirv test_shader_graphics test_shader_textures shader_tex_fuzz vk_texture_run shader_fuzz test_vk_device test_vk_renderer test_ipc shader_fuzz_graphics vk_shader_run vk_graphics_run
+          cmake --build build --target test_shader_spirv test_shader_graphics test_shader_textures test_shader_ops shader_tex_fuzz vk_texture_run shader_fuzz test_vk_device test_vk_renderer test_ipc shader_fuzz_graphics vk_shader_run vk_graphics_run
       - name: spirv-val on the unit-test modules
         run: |
           mkdir -p spv
           NEXUS_SPIRV_OUT=spv build/test_shader_spirv
           NEXUS_SPIRV_OUT=spv build/test_shader_graphics
           NEXUS_SPIRV_OUT=spv build/test_shader_textures
+          NEXUS_SPIRV_OUT=spv build/test_shader_ops
           for f in spv/*.spv; do spirv-val --target-env vulkan1.1 "$f" || { echo "invalid: $f"; exit 1; }; done
           echo "valid: $(ls spv/*.spv | wc -l) modules"
       - name: Random programs, spirv-val and lavapipe against the IR interpreter

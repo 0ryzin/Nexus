@@ -273,6 +273,23 @@ RRO with MUFU: RRO's output is a range-reduced value in a format the hardware do
 compilers emit RRO immediately before MUFU.SIN/COS/EX2. NEXUS translates the pair as sin, cos or
 exp2 of RRO's input and refuses a program where anything else reads RRO's result.
 
+### Shared memory (compute)
+
+LDS, STS and ATOMS (32, 64 and 128-bit loads and stores; atomic add, signed and unsigned
+min/max, and, or, xor and exchange on 32 bits) are translated for compute programs whose
+launch declares shared memory (`Translate(..., shared_memory_bytes)`).
+
+- Encodings: LDS/STS have the size in bits 48..50 and the address as ra plus a 24-bit offset
+  at bit 20. ATOMS has the operation in 52..55, the type in 28..29, the value in rb, and a
+  22-bit offset in words at bit 30.
+- Sources: nouveau's GM107 emitter as copied in UAM, checked with envydis. Facts only, no code.
+- IR: LoadShared, StoreShared and SharedAtomic on byte addresses (32-bit words). Outside the
+  declared size, reads give 0 and writes are dropped.
+- SPIR-V: a Workgroup array with one spare word.
+- BAR.SYNC in compute programs becomes a workgroup barrier with workgroup memory semantics.
+- Refused: 8- and 16-bit LDS/STS, ATOMS increment and decrement (they wrap), 64-bit ATOMS,
+  ATOMS.CAS, and shared memory outside compute.
+
 ### Textures
 
 A texture instruction names a 13-bit handle; the image and sampler behind it come from the

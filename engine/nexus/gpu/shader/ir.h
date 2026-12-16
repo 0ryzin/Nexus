@@ -73,6 +73,11 @@ enum class Opcode : u16 {
     GlobalLoad,       // U32: args addr_lo, addr_hi
     GlobalStore,      // args addr_lo, addr_hi, value
     GlobalAtomic,     // U32 (the old value): args addr_lo, addr_hi, value; imm: GlobalAtomicOp
+    // shared memory (compute: Program::shared_bytes per thread block, zero at the start): byte
+    // addresses, 32-bit words (low two bits ignored); outside the memory: reads 0, writes dropped
+    LoadShared,       // U32: the word at args[0]
+    StoreShared,      // args: address, value
+    SharedAtomic,     // U32 (the old value): args address, value; imm: GlobalAtomicOp
     // textures
     Tex,              // V4; imm: index into Program::tex (what and how); args as TexInfo describes
     TexComp,          // U32 bits of component imm of the V4 args[0]
@@ -187,6 +192,7 @@ struct Program {
     int depth_reg = -1; // pixel shaders writing depth: its register
     // Texture operations, and the handles used (binding order: ascending handle).
     u32 local_bytes = 0;        // local memory per thread
+    u32 shared_bytes = 0;       // compute: shared memory per thread block
     bool uses_global = false;   // global memory accessed
     std::set<u32> specials;     // special registers read
     std::vector<TexInfo> tex;

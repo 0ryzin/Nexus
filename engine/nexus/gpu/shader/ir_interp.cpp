@@ -65,7 +65,9 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
     std::vector<u8> t(p.insts.size(), Exact); // Unspec of each value
     std::unordered_map<u32, std::array<u32, 4>> v4; // texture results
     s.local.assign((p.local_bytes + 3) / 4, 0);
+    s.shared.assign((p.shared_bytes + 3) / 4, 0);
     std::vector<u8> local_t(s.local.size(), Exact);
+    std::vector<u8> shared_t(s.shared.size(), Exact);
     bool global_ok = true; // the last global access hit mapped memory
     std::unordered_map<u64, u8> global_t;
     bool global_all_bad = false;
@@ -175,6 +177,27 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
                                : static_cast<u32>((static_cast<u64>(v[a0]) * v[a1]) >> 32);
                 break;
             case Opcode::LoadLocal: { const u32 w = v[a0] >> 2; v[id] = w < s.local.size() ? s.local[w] : 0; break; }
+            case Opcode::LoadShared: { const u32 w = v[a0] >> 2; v[id] = w < s.shared.size() ? s.shared[w] : 0; break; }
+            case Opcode::StoreShared: { const u32 w = v[a0] >> 2; if (w < s.shared.size()) s.shared[w] = v[a1]; break; }
+            case Opcode::SharedAtomic: {
+                const u32 w = v[a0] >> 2;
+                const u32 old = w < s.shared.size() ? s.shared[w] : 0, b = v[a1];
+                u32 nv = b;
+                switch (in.imm) {
+                case AtomAdd: nv = old + b; break;
+                case AtomSMin: nv = static_cast<i32>(old) < static_cast<i32>(b) ? old : b; break;
+                case AtomUMin: nv = old < b ? old : b; break;
+                case AtomSMax: nv = static_cast<i32>(old) > static_cast<i32>(b) ? old : b; break;
+                case AtomUMax: nv = old > b ? old : b; break;
+                case AtomAnd: nv = old & b; break;
+                case AtomOr: nv = old | b; break;
+                case AtomXor: nv = old ^ b; break;
+                default: break; // exchange
+                }
+                if (w < s.shared.size()) s.shared[w] = nv;
+                v[id] = old;
+                break;
+            }
             case Opcode::StoreLocal: { const u32 w = v[a0] >> 2; if (w < s.local.size()) s.local[w] = v[a1]; break; }
             case Opcode::GetSpecial: v[id] = s.special ? s.special(in.imm) : 0; break;
             case Opcode::GlobalLoad: case Opcode::GlobalStore: case Opcode::GlobalAtomic: {
@@ -284,6 +307,14 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
                 const u32 w = v[a0] >> 2;
                 if (t[a0]) std::fill(local_t.begin(), local_t.end(), static_cast<u8>(Arbitrary));
                 else if (w < local_t.size()) local_t[w] = t[a1];
+                break;
+            }
+            case Opcode::LoadShared: { const u32 w = v[a0] >> 2; t[id] = t[a0] ? static_cast<u8>(Arbitrary) : w < shared_t.size() ? shared_t[w] : static_cast<u8>(Exact); break; }
+            case Opcode::StoreShared: case Opcode::SharedAtomic: {
+                const u32 w = v[a0] >> 2;
+                if (in.op == Opcode::SharedAtomic) t[id] = t[a0] ? static_cast<u8>(Arbitrary) : w < shared_t.size() ? shared_t[w] : static_cast<u8>(Exact);
+                if (t[a0]) std::fill(shared_t.begin(), shared_t.end(), static_cast<u8>(Arbitrary));
+                else if (w < shared_t.size()) shared_t[w] = std::max(t[a1], in.op == Opcode::SharedAtomic ? shared_t[w] : static_cast<u8>(Exact));
                 break;
             }
             case Opcode::FNeg: case Opcode::FAbs: case Opcode::BitcastToF32: case Opcode::BitcastToU32: t[id] = worst; break;

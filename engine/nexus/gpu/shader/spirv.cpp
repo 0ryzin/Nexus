@@ -47,7 +47,7 @@ enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment
              ScInput = 1, ScOutput = 3, DecBuiltIn = 11, DecNoPerspective = 13, DecFlat = 14, DecCentroid = 16,
              DecLocation = 30, DecComponent = 31, BuiltInPosition = 0, BuiltInPointSize = 1, BuiltInClipDistance = 3,
              BuiltInFragCoord = 15, BuiltInSampleMask = 20, BuiltInVertexIndex = 42, BuiltInInstanceIndex = 43, CapDenormPreserve = 4464, CapDenormFlushToZero = 4465, CapSignedZeroInfNanPreserve = 4466,
-             ModeDenormPreserve = 4459, ModeDenormFlushToZero = 4460, ModeSignedZeroInfNanPreserve = 4461, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScFunction = 7, ScStorageBuffer = 12,
+             ModeDenormPreserve = 4459, ModeDenormFlushToZero = 4460, ModeSignedZeroInfNanPreserve = 4461, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScWorkgroup = 4, ScFunction = 7, ScStorageBuffer = 12,
              DecBlock = 2, DecArrayStride = 6, DecNoContraction = 42, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35 };
 enum : u32 { GlslSin = 13, GlslCos = 14, GlslExp2 = 29, GlslRoundEven = 2, GlslTrunc = 3, GlslFloor = 8, GlslCeil = 9, GlslFindSMsb = 74, GlslFindUMsb = 75, GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80 };
 constexpr u32 kExitPc = 0xFFFFFFFFu, kKillPc = 0xFFFFFFFEu;
@@ -142,6 +142,11 @@ public:
         main_ = m.Id();
         const u32 u32t = m.U32(), boolt = m.Bool();
         if (stage_ == SpirvStage::TestCompute) DeclareState();
+        if (p_.shared_bytes) { // shared memory (Workgroup), plus one word where out-of-range stores go (SPIR-V 1.3: not in the interface)
+            shared_words_ = (p_.shared_bytes + 3) / 4;
+            shared_var_ = m.Id();
+            m.Put(m.globals, OpVariable, {m.Ptr(ScWorkgroup, m.Array(u32t, shared_words_ + 1)), shared_var_, ScWorkgroup});
+        }
         DeclareCbufs();
         DeclareTextures();
         for (auto [handle, b] : p_.textures)
@@ -860,6 +865,7 @@ private:
     struct TexVar { u32 var, image_type, sampled_type, component_type; bool integer; };
     std::map<u32, TexVar> tex_var_;
     std::set<u32> caps_;
+    u32 shared_var_ = 0, shared_words_ = 0;
     u32 local_var_ = 0, local_words_ = 0, local_id_ = 0, group_id_ = 0, front_facing_ = 0, primitive_id_ = 0, gs_position_ = 0, invocation_id_ = 0, layer_ = 0, viewport_ = 0;
     u32 glsl_ = 0, state_var_ = 0, pc_var_ = 0;
     std::map<u32, u32> reg_var_, pred_var_, cbuf_var_;
@@ -1014,7 +1020,11 @@ private:
                 if (stage_ == SpirvStage::TessControl) TessOutput(in);
                 else Output(in.imm, A(0));
                 break;
-            case O::Barrier: m.Put(m.body, OpControlBarrier, {m.ConstU(ScopeWorkgroup), m.ConstU(ScopeInvocation), m.ConstU(0)}); break;
+            case O::Barrier:
+                if (stage_ == SpirvStage::TessControl) m.Put(m.body, OpControlBarrier, {m.ConstU(ScopeWorkgroup), m.ConstU(ScopeInvocation), m.ConstU(0)});
+                else // compute (BAR.SYNC): the thread block waits, and its shared memory writes become visible (AcquireRelease | WorkgroupMemory)
+                    m.Put(m.body, OpControlBarrier, {m.ConstU(ScopeWorkgroup), m.ConstU(ScopeWorkgroup), m.ConstU(0x108)});
+                break;
             // NoContraction: each Maxwell operation rounds once, exactly where the program says;
             // without it drivers may fuse a multiply and an add or reassociate (Mesa's NIR does)
             case O::FAdd: v = Exact(Op(OpFAdd, ft, {A(0), A(1)})); break;
@@ -1095,6 +1105,19 @@ private:
                 const u32 ptr = Op(OpAccessChain, m.Ptr(ScFunction, ut), {local_var_, idx});
                 if (in.op == O::StoreLocal) m.Put(m.body, OpStore, {ptr, A(1)});
                 else v = Op(OpSelect, ut, {in_range, Op(OpLoad, ut, {ptr}), m.ConstU(0)});
+                break;
+            }
+            case O::LoadShared: case O::StoreShared: case O::SharedAtomic: {
+                const u32 w = Op(OpShiftRightLogical, ut, {A(0), m.ConstU(2)});
+                const u32 in_range = Op(OpULessThan, bt, {w, m.ConstU(shared_words_)});
+                const u32 idx = Op(OpSelect, ut, {in_range, w, m.ConstU(shared_words_)});
+                const u32 ptr = Op(OpAccessChain, m.Ptr(ScWorkgroup, ut), {shared_var_, idx});
+                if (in.op == O::StoreShared) m.Put(m.body, OpStore, {ptr, A(1)});
+                else if (in.op == O::LoadShared) v = Op(OpSelect, ut, {in_range, Op(OpLoad, ut, {ptr}), m.ConstU(0)});
+                else {
+                    static const u32 ops[] = {OpAtomicIAdd, OpAtomicSMin, OpAtomicUMin, OpAtomicSMax, OpAtomicUMax, OpAtomicAnd, OpAtomicOr, OpAtomicXor, OpAtomicExchange};
+                    v = Op(OpSelect, ut, {in_range, Op(ops[in.imm], ut, {ptr, m.ConstU(ScopeWorkgroup), m.ConstU(0), A(1)}), m.ConstU(0)});
+                }
                 break;
             }
             case O::GetSpecial: v = Special(in.imm); break;

@@ -435,6 +435,36 @@ int main() {
         g = FindGlobalBases(r);
         CHECK(r.Translated() && !g.unresolved.empty(), "an address from S2R: unresolved (%s)", r.Translated() ? g.unresolved.c_str() : r.unsupported[0].what.c_str());
     }
+    { // shared memory (compute): STS, LDS, ATOMS and BAR.SYNC in a launch with 64 bytes of it
+        auto sts = [](u32 rs, u32 ra, u32 off) { return Top(0xef5c) | rs | (u64{ra} << 8) | (u64{off} << 20) | (u64{7} << 16); };
+        auto lds = [](u32 sz, u32 rd, u32 ra, u32 off) { return Top(0xef48 | sz) | rd | (u64{ra} << 8) | (u64{off} << 20) | (u64{7} << 16); };
+        auto atoms = [](u32 op, u32 type, u32 rd, u32 ra, u32 rb, u32 off_words) {
+            return Top(0xec00 | (op << 4)) | rd | (u64{ra} << 8) | (u64{rb} << 20) | (u64{type} << 28) | (u64{off_words} << 30) | (u64{7} << 16); };
+        auto build = [](std::initializer_list<u64> insns, u32 shared) {
+            Asm a;
+            for (u64 w : insns) a.Emit(w);
+            a.Exit();
+            const auto words = a.Finish();
+            auto read = [words](u32 o, u64& v) { if (o / 8 >= words.size()) return false; v = words[o / 8]; return true; };
+            return Translate(BuildCfg(read, 8, static_cast<u32>(words.size() * 8)), read, 0, shared);
+        };
+        const u64 bar = 0xf0a81b8000070000ull; // BAR.SYNC 0 (as envydis decodes it)
+        const ir::Program p = build({sts(0, 0xFF, 8), lds(4, 1, 0xFF, 8), atoms(0, 0, 2, 0xFF, 0, 2), atoms(1, 1, 5, 0xFF, 4, 3), bar, lds(4, 3, 0xFF, 8),
+                                     lds(5, 6, 0xFF, 8), lds(4, 8, 0xFF, 0x100)}, 64);
+        ir::ThreadState s;
+        s.r[0] = 0x11; s.r[4] = 0xFFFFFFF0u;
+        CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit, "shared memory program: %s", p.Translated() ? "" : p.unsupported[0].what.c_str());
+        CHECK(s.r[1] == 0x11 && s.r[2] == 0x11 && s.r[3] == 0x22, "STS, LDS, ATOMS.ADD (old 0x11, new 0x22)");
+        CHECK(s.r[5] == 0 && s.r[7] == 0xFFFFFFF0u && s.r[6] == 0x22, "ATOMS.MIN.S32 at word 3 (old 0, new -16); LDS.64 (%x %x %x)", s.r[5], s.r[6], s.r[7]);
+        CHECK(s.r[8] == 0, "LDS past the declared size reads 0");
+        const SpirvResult r = EmitSpirv(p, SpirvStage::TestCompute);
+        CHECK(r.error.empty() && CheckSpirvStructure(r.words).empty(), "shared memory module: %s", r.error.c_str());
+        if (const char* dir = std::getenv("NEXUS_SPIRV_OUT")) {
+            if (FILE* f = std::fopen((std::string(dir) + "/compute_shared.spv").c_str(), "wb")) { std::fwrite(r.words.data(), 4, r.words.size(), f); std::fclose(f); }
+        }
+        CHECK(!build({sts(0, 0xFF, 8)}, 0).Translated(), "shared memory without a declared size: refused");
+        CHECK(!build({lds(0, 1, 0xFF, 8)}, 64).Translated(), "LDS.U8: refused");
+    }
     std::printf("shader ops: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

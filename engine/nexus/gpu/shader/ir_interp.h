@@ -45,6 +45,7 @@ struct ThreadState {
     // Special registers (S2R numbering); unset reads as 0. Local memory: sized and zeroed by Run.
     std::function<u32(u32 sr)> special;
     std::vector<u32> local;
+    std::vector<u32> shared; // compute: the thread block's shared memory, sized and zeroed by Run (one thread runs)
     // Global memory, 32-bit words at 4-byte aligned guest addresses: unset reads 0 (and results
     // are then not defined), writes go nowhere.
     std::function<bool(u64 addr, u32& value)> global_read;

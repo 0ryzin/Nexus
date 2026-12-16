@@ -20,8 +20,8 @@ std::string Hex(u64 v) { char b[24]; std::snprintf(b, sizeof b, "0x%llx", static
 
 class Translator {
 public:
-    Translator(Program& p, const ShaderHeader* hdr = nullptr, u32 local_bytes = 0)
-        : p_(p), hdr_(hdr), local_bytes_(hdr ? hdr->LocalMemorySize() : local_bytes) {}
+    Translator(Program& p, const ShaderHeader* hdr = nullptr, u32 local_bytes = 0, u32 shared_bytes = 0)
+        : p_(p), hdr_(hdr), local_bytes_(hdr ? hdr->LocalMemorySize() : local_bytes), shared_bytes_(hdr ? 0 : shared_bytes) {}
 
     // ---- emission ------------------------------------------------------------------------------
     u32 Emit(Opcode op, Type t, std::initializer_list<u32> args = {}, u32 imm = 0, u32 aux = 0) {
@@ -1167,6 +1167,67 @@ public:
     }
 
 
+    // ---- shared memory (LDS, STS, ATOMS; compute) -----------------------------------------------
+    // The thread block's memory, the size the launch declares, zero at the start (the hardware
+    // leaves it undefined). LDS/STS: size 48..50 and address ra + 24-bit signed offset at bit 20,
+    // as LDL/STL; ATOMS: operation 52..55, type 28..30, value rb, address ra + 22-bit signed offset
+    // at bit 30 in words (nouveau's GM107 emitter, as copied in UAM: facts only). Outside the
+    // declared size: reads 0, writes dropped.
+    bool SharedCommon() {
+        if (hdr_) return Unsupported("shared memory outside a compute program");
+        if (shared_bytes_ == 0) return Unsupported("shared memory access in a launch that declares none");
+        p_.shared_bytes = shared_bytes_;
+        return true;
+    }
+    bool Lds() {
+        if (!SharedCommon()) return false;
+        const u32 size = insn_.Bits(48, 3);
+        if (size != 4 && size != 5 && size != 6) return Unsupported("LDS of less than 32 bits");
+        const u32 addr = LocalAddress();
+        const u32 n = size == 4 ? 1 : size == 5 ? 2 : 4;
+        if (n > 1 && insn_.rd != 255 && insn_.rd % n) return Unsupported("LDS to a misaligned register");
+        std::vector<u32> v;
+        for (u32 k = 0; k < n; ++k) v.push_back(Emit(Opcode::LoadShared, Type::U32, {k ? Emit(Opcode::IAdd, Type::U32, {addr, ImmU(4 * k)}) : addr}));
+        for (u32 k = 0; k < n; ++k) SetReg(insn_.rd == 255 ? 255 : insn_.rd + k, v[k]);
+        return true;
+    }
+    bool Sts() {
+        if (!SharedCommon()) return false;
+        const u32 size = insn_.Bits(48, 3);
+        if (size != 4 && size != 5 && size != 6) return Unsupported("STS of less than 32 bits");
+        if (guard_) return Unsupported("predicated STS");
+        const u32 addr = LocalAddress();
+        const u32 n = size == 4 ? 1 : size == 5 ? 2 : 4, rs = insn_.rd;
+        if (n > 1 && rs != 255 && rs % n) return Unsupported("STS from a misaligned register");
+        for (u32 k = 0; k < n; ++k)
+            Emit(Opcode::StoreShared, Type::Void, {k ? Emit(Opcode::IAdd, Type::U32, {addr, ImmU(4 * k)}) : addr, rs == 255 ? ImmU(0) : Reg(rs + k)});
+        return true;
+    }
+    bool Atoms() {
+        if (!SharedCommon()) return false;
+        if (guard_) return Unsupported("predicated ATOMS");
+        const u32 op = insn_.Bits(52, 4), type = insn_.Bits(28, 2); // (nouveau writes 3 bits; bit 30 is the offset's lowest, as envydis decodes it)
+        if (type > 1) return Unsupported("ATOMS on 64 bits");
+        u32 aop;
+        switch (op) {
+        case 0: aop = AtomAdd; break;
+        case 1: aop = type ? AtomSMin : AtomUMin; break;
+        case 2: aop = type ? AtomSMax : AtomUMax; break;
+        case 5: aop = AtomAnd; break;
+        case 6: aop = AtomOr; break;
+        case 7: aop = AtomXor; break;
+        case 8: aop = AtomExch; break;
+        default: return Unsupported("ATOMS operation " + std::to_string(op) + " (increment and decrement wrap)");
+        }
+        const u32 off = static_cast<u32>(static_cast<i32>(insn_.Bits(30, 22) << 10) >> 10) * 4;
+        u32 addr = ImmU(off);
+        if (insn_.ra != 255) addr = Emit(Opcode::IAdd, Type::U32, {Reg(insn_.ra), addr});
+        const u32 rb = insn_.Bits(20, 8); // the value register (the decoder's rb is set for other forms)
+        const u32 old = Emit(Opcode::SharedAtomic, Type::U32, {addr, rb == 255 ? ImmU(0) : Reg(rb)}, aop);
+        SetReg(insn_.rd, old);
+        return true;
+    }
+
     // ---- local memory (LDL, STL) and special registers (S2R) ------------------------------------
     // Local memory: per thread, the size the header (or compute launch) declares, zero at the start
     // (the hardware leaves it undefined). Address: register + signed 24-bit offset; 32-bit words;
@@ -1397,7 +1458,7 @@ public:
 
 
     bool Bar() {
-        if (Stage() != ShaderType::TessellationInit) return Unsupported("BAR outside a tessellation control shader");
+        if (hdr_ && Stage() != ShaderType::TessellationInit) return Unsupported("BAR outside a tessellation control or compute shader");
         if (guard_) return Unsupported("predicated BAR");
         if (insn_.Bits(32, 8) != 0x80) return Unsupported("BAR other than SYNC");
         if (!insn_.Bit(43) || insn_.Bits(8, 8) != 0) return Unsupported("BAR with a barrier other than immediate 0");
@@ -1601,6 +1662,9 @@ public:
         case Op::OUT: return Out();
         case Op::SHFL: return Shfl();
         case Op::LDL: return Ldl();
+        case Op::LDS: return Lds();
+        case Op::STS: return Sts();
+        case Op::ATOMS: return Atoms();
         case Op::LDG: return Ldg();
         case Op::STG: return Stg();
         case Op::ATOM: return Atom();
@@ -1680,6 +1744,7 @@ private:
     std::set<u32> laneid_;     // tessellation evaluation: registers holding the lane id
     std::map<u32, u32> reg_value_; // register -> the IR value last written to it in this block (unguarded)
     u32 local_bytes_;          // local memory per thread (header, or the compute launch)
+    u32 shared_bytes_;         // compute: shared memory per thread block (the launch)
     // SHFL.BFLY results in this block awaiting their FSWZADD: register -> (source register, lane xor)
     std::map<u32, std::pair<u32, u32>> shfl_;
 };
@@ -1722,13 +1787,13 @@ ir::Program Translate(const Cfg& cfg, const CodeReader& read, const ShaderHeader
     return p;
 }
 
-ir::Program Translate(const Cfg& cfg, const CodeReader& read, u32 local_memory_bytes) {
+ir::Program Translate(const Cfg& cfg, const CodeReader& read, u32 local_memory_bytes, u32 shared_memory_bytes) {
     Program p;
     if (!cfg.error.empty()) {
         p.unsupported.push_back({cfg.error_offset, 0, "control flow: " + cfg.error});
         return p;
     }
-    Translator(p, nullptr, local_memory_bytes).Run(cfg, read);
+    Translator(p, nullptr, local_memory_bytes, shared_memory_bytes).Run(cfg, read);
     return p;
 }
 

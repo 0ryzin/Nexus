@@ -14,7 +14,7 @@
 namespace nexus::gpu::shader {
 
 // Compute and test programs: no shader program header.
-ir::Program Translate(const Cfg& cfg, const CodeReader& read, u32 local_memory_bytes = 0);
+ir::Program Translate(const Cfg& cfg, const CodeReader& read, u32 local_memory_bytes = 0, u32 shared_memory_bytes = 0);
 // Graphics programs: the header decides the stage, the attribute interface and (pixel shaders)
 // where the outputs are. An inconsistent header, or an interface NEXUS does not handle yet,
 // makes the program unsupported with the reason.
