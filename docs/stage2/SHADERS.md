@@ -322,12 +322,18 @@ BIND_GROUP_CONSTANT_BUFFER per binding group. On a draw it reads each enabled pi
 program from GPU memory (SET_PROGRAM_REGION_A/B plus SET_PIPELINE_PROGRAM(j): the 80-byte
 header, then the code up to the end the control-flow analysis reaches), compiles it through the
 shader cache and passes a `DrawCall` (topology, vertex range, instance, compiled stages, constant
-buffers) to the `Renderer` interface. A program NEXUS cannot translate, vertex program A,
-tessellation and geometry stages, split BEGIN modes, indexed draws and the absence of a renderer
-each stop the channel with a gap naming them. Vertex input and colour output types are passed as
-float until the renderer (step E) supplies them from the vertex and render-target formats.
+buffers) to the `Renderer` interface. All five stage types are compiled: vertex, tessellation
+control and evaluation (domain, spacing, winding and point mode from SET_TESSELLATION_PARAMETERS),
+geometry (its input primitive from the draw's topology, or the evaluation stage's output) and
+pixel. Each compiled shader lists what the renderer must provide: its texture handles with their
+image types, whether it accesses global memory, its local memory. A program NEXUS cannot
+translate, vertex program A, a geometry program on quads, split BEGIN modes, indexed draws and the
+absence of a renderer each stop the channel with a gap naming them. Vertex input and colour output
+types are passed as float until the renderer (step E) supplies them from the vertex and
+render-target formats; texture descriptors (TIC/TSC), the global memory table and the patch size
+are also the renderer's.
 
-`tests/test_gpu_draw.cpp` (21 checks) drives this with pushbuffers and a recording renderer.
+`tests/test_gpu_draw.cpp` (26 checks) drives this with pushbuffers and a recording renderer.
 
 ## Shader cache
 

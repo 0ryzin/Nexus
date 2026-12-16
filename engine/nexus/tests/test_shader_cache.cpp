@@ -143,6 +143,23 @@ int main(int argc, char** argv) {
         CHECK(other != e && c.stats().misses == 1, "a different Y direction is a different entry");
         std::remove(file.c_str());
     }
+    { // the program's resource use is recorded and survives a save and load
+        StageInterface y = fi;
+        y.texture_binding_base = 5;
+        {
+            ShaderCache c(cfg);
+            auto e = c.Get(SpirvStage::Fragment, shader_programs::PixelWithTexture(), y);
+            CHECK(e->Ok() && e->textures.size() == 1 && e->textures[0].first == 3 && e->textures[0].second.dim == ir::TexDim::D2, "texture handle recorded: %s", e->error.c_str());
+            std::string err;
+            CHECK(c.Save(file, &err), "save: %s", err.c_str());
+        }
+        ShaderCache c(cfg);
+        std::string why;
+        CHECK(c.Load(file, &why), "load: %s", why.c_str());
+        auto e = c.Get(SpirvStage::Fragment, shader_programs::PixelWithTexture(), y);
+        CHECK(c.stats().hits == 1 && e->textures.size() == 1 && e->textures[0].first == 3, "texture handle persisted");
+        std::remove(file.c_str());
+    }
     { // the registers live at exit include the depth output (regression: the optimiser could drop
       // the depth write in CompileGraphics, 16 Dec 2026)
         ir::Program p;

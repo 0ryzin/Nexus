@@ -341,10 +341,12 @@ private:
             if (!Bits(sh, 0, 0)) continue;
             const u32 type = Bits(sh, 7, 4);
             if (j == 0 || type == 0) return c.Gap("draw: vertex program A (VERTEX_CULL_BEFORE_FETCH) is not supported yet");
-            if (type != 1 && type != 5) return c.Gap(std::string("draw: a ") + kSlot[j] + " program: tessellation and geometry shaders are not translated yet");
+            if (type > 5) return c.Gap("GPU channel error: pipeline program type " + std::to_string(type));
+            static const shader::SpirvStage kStage[6] = {shader::SpirvStage::Vertex, shader::SpirvStage::Vertex, shader::SpirvStage::TessControl,
+                                                         shader::SpirvStage::TessEval, shader::SpirvStage::Geometry, shader::SpirvStage::Fragment};
             DrawStage& st = d.stages[j];
             st.enabled = true;
-            st.stage = type == 1 ? shader::SpirvStage::Vertex : shader::SpirvStage::Fragment;
+            st.stage = kStage[type];
             st.program_address = region + regs_[(0x2004 + j * 64) / 4]; // SET_PIPELINE_PROGRAM(j)
             st.binding_group = Bits(regs_[(0x2010 + j * 64) / 4], 2, 0);   // SET_PIPELINE_BINDING(j)
             if (st.binding_group >= 5) return c.Gap("GPU channel error: binding group " + std::to_string(st.binding_group));
@@ -354,6 +356,24 @@ private:
             if (!ReadProgram(c.as, st.program_address, guest, why)) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + why);
             shader::StageInterface iface; // vertex input and colour output types come with the renderer (step E): float for now
             iface.cbuf_binding_base = j * 18;
+            // tessellation state (SET_TESSELLATION_PARAMETERS) and the geometry input primitive
+            const u32 tp = regs_[0x320 / 4];
+            iface.tess_domain = Bits(tp, 1, 0);
+            const u32 spacing = Bits(tp, 5, 4);
+            iface.tess_spacing = spacing == 1 ? 2 : spacing == 2 ? 1 : 0; // NV: integer, fractional odd, fractional even
+            const u32 out_prims = Bits(tp, 9, 8);
+            iface.tess_points = out_prims == 0;
+            iface.tess_cw = out_prims == 2;
+            if (st.stage == shader::SpirvStage::Geometry) {
+                u32 nv;
+                if (d.stages[3].enabled) nv = out_prims == 0 ? 1 : out_prims == 1 ? 2 : 3;
+                else {
+                    static const u32 kVerts[16] = {1, 2, 2, 2, 3, 3, 3, 0, 0, 0, 4, 4, 6, 6, 0, 0};
+                    nv = kVerts[topology & 15];
+                }
+                if (nv == 0) return c.Gap("draw: a geometry program with topology " + std::to_string(topology));
+                iface.geometry_input_vertices = nv;
+            }
             st.shader = c.gpu.shader_cache->Get(st.stage, guest, iface);
             if (!st.shader->Ok()) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + st.shader->error);
             summary += std::string(summary.empty() ? "" : ", ") + kSlot[j] + " " + Hex(st.program_address);

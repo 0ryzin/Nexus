@@ -133,6 +133,30 @@ int main() {
         r.Draw(4, 0, 3);
         CHECK(!r.Submit(gap) && gap.find("blending mode 7") != std::string::npos, "renderer gap: %s", gap.c_str());
     }
+    { // a geometry stage: compiled as geometry, its input primitive from the draw's topology
+        Rig r;
+        r.Put(kRegion, vs);
+        r.Put(kRegion + 0x400, ps);
+        r.Put(kRegion + 0x800, shader_programs::Geometry());
+        r.Inc(0x1608, {u32(kRegion >> 32), u32(kRegion)});
+        r.Stage(1, 1, 0x0, 0);
+        r.Stage(4, 4, 0x800, 3);
+        r.Stage(5, 5, 0x400, 4);
+        r.Draw(4, 0, 3);   // triangles
+        r.Draw(12, 0, 6);  // triangles with adjacency
+        r.Draw(1, 0, 2);   // lines
+        std::string gap;
+        CHECK(r.Submit(gap) && r.rec.draws.size() == 3, "geometry draws: %s", gap.c_str());
+        if (r.rec.draws.size() == 3) {
+            const DrawStage& g = r.rec.draws[0].stages[4];
+            CHECK(g.enabled && g.stage == shader::SpirvStage::Geometry && g.shader && g.shader->Ok() && g.shader->iface.geometry_input_vertices == 3, "geometry stage, triangles");
+            CHECK(r.rec.draws[1].stages[4].shader->iface.geometry_input_vertices == 6 && r.rec.draws[2].stages[4].shader->iface.geometry_input_vertices == 2,
+                  "triangles with adjacency: 6 vertices; lines: 2");
+            CHECK(r.gpu.shader_cache->stats().misses == 5, "one geometry compile per input primitive (and vertex, pixel)");
+        }
+        r.Draw(7, 0, 4);   // quads: no geometry input primitive
+        CHECK(!r.Submit(gap) && gap.find("geometry program with topology 7") != std::string::npos, "quads with a geometry program: %s", gap.c_str());
+    }
     { // a program NEXUS cannot translate: the gap names the stage, the address and the instruction
         Rig r;
         r.Put(kRegion, vs);

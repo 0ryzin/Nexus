@@ -41,7 +41,8 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 4; // 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding
+constexpr u32 kFormat = 5; // 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
+                            // 5: the program's textures, global and local memory use
 
 struct Writer {
     std::vector<u8> d;
@@ -103,6 +104,9 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
     if (!r.error.empty()) { out.error = "SPIR-V: " + r.error; return out; }
     if (std::string e = CheckSpirvStructure(r.words); !e.empty()) { out.error = "SPIR-V structure: " + e; return out; }
     out.spirv = std::move(r.words);
+    for (auto [h, b] : p.textures) out.textures.push_back({h, b});
+    out.uses_global = p.uses_global;
+    out.local_bytes = p.local_bytes;
     return out;
 }
 
@@ -167,6 +171,10 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             x.U32(static_cast<u32>(e->spirv.size()));
             x.Bytes(e->spirv.data(), e->spirv.size() * 4);
             x.Str(e->error);
+            x.U32(static_cast<u32>(e->textures.size()));
+            for (auto [h, b] : e->textures) { x.U32(h); x.U32(static_cast<u32>(b.dim)); x.U32(b.array); x.U32(b.shadow); }
+            x.U32(e->uses_global);
+            x.U32(e->local_bytes);
             Hash h;
             h.Bytes(x.d.data(), x.d.size());
             w.U64(key);
@@ -247,6 +255,14 @@ bool ShaderCache::Load(const std::string& path, std::string* reason) {
         e->spirv.resize(sn);
         x.Take(e->spirv.data(), sn * 4ull);
         e->error = x.Str(1 << 16);
+        const u32 nt = x.U32();
+        if (!x.ok || nt > 4096) { stopped = "bad entry " + std::to_string(k); break; }
+        for (u32 t = 0; t < nt; ++t) {
+            const u32 h = x.U32(), dim = x.U32(), array = x.U32(), shadow = x.U32();
+            e->textures.push_back({h, ir::TexBinding{static_cast<ir::TexDim>(dim & 3), array != 0, shadow != 0}});
+        }
+        e->uses_global = x.U32() != 0;
+        e->local_bytes = x.U32();
         if (!x.ok || x.at != payload.size()) { stopped = "bad entry " + std::to_string(k); break; }
         // the key must be what this configuration computes for the entry (otherwise it is stale)
         if (Key(config_, e->stage, e->guest, e->iface) != key) { stopped = "stale key at entry " + std::to_string(k); break; }

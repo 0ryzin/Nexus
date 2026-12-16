@@ -59,4 +59,37 @@ inline std::vector<unsigned char> Pixel(bool with_tex = false) {
     return Bytes(h, a);
 }
 
+// Geometry program: each of the three input vertices' position re-emitted, then a cut.
+inline std::vector<unsigned char> Geometry() {
+    Header h;
+    h.Set(0, 5, 1); h.Set(5, 5, 3); h.Set(10, 4, 4);
+    h.Set(120, 4, 7); h.Set(128, 12, 3); // triangle strip, three vertices
+    h.Set(208, 4, 0xF); h.Set(428, 4, 0xF);
+    shader_asm::Asm a;
+    a.Mov32i(0, 0);
+    for (u32 k = 0; k < 3; ++k) {
+        a.Mov32i(1, k);
+        a.Emit(Top(0xefd0) | 1 | (u64{1} << 8) | kPT);                                               // ISBERD r1 = r1
+        a.Emit(Top(0xefd8) | 4 | (u64{0xFF} << 8) | (u64{0x70} << 20) | (u64{3} << 47) | (u64{1} << 39) | kPT); // ALD position of vertex r1
+        a.Emit(Top(0xeff0) | 4 | (u64{0xFF} << 8) | (u64{0x70} << 20) | (u64{3} << 47) | (u64{0} << 39) | kPT); // AST position
+        a.Emit(Top(0xf6e0) | 0 | (u64{0} << 8) | (u64{1} << 39) | kPT);                              // OUT.EMIT
+    }
+    a.Emit(Top(0xf6e0) | 0 | (u64{0} << 8) | (u64{2} << 39) | kPT);                                  // OUT.CUT
+    a.Exit();
+    return Bytes(h, a);
+}
+// Pixel program sampling texture handle 3 (2D) at input 0's x, y: colour 0 = the texel.
+inline std::vector<unsigned char> PixelWithTexture() {
+    Header h;
+    h.Set(0, 5, 2); h.Set(5, 5, 3); h.Set(10, 4, 5);
+    for (u32 c = 0; c < 2; ++c) h.Set(192 + 2 * c, 2, 2);
+    h.Set(576, 4, 0xF);
+    shader_asm::Asm a;
+    for (u32 c = 0; c < 2; ++c) a.Emit(Ipa(c, 0x80 + 4 * c, 0));
+    // TEXS 2D (implicit level), rgba: r0, r1 and r2, r3; x in r0, y in r1; handle 3
+    a.Emit((0xd8ull << 56) | (1ull << 53) | (4ull << 50) | (3ull << 36) | (2ull << 28) | (1ull << 20) | (0ull << 8) | 0 | (7ull << 16));
+    a.Exit();
+    return Bytes(h, a);
+}
+
 } // namespace shader_programs

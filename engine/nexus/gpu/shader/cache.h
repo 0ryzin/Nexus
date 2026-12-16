@@ -38,6 +38,11 @@ struct CompiledShader {
     std::vector<u8> guest;   // header + code, as read from GPU memory
     std::vector<u32> spirv;  // empty when refused
     std::string error;       // why the program was refused (empty when compiled)
+    // What the renderer must provide (from the translated program): the texture handles in binding
+    // order with their image types, whether global memory is accessed, local memory per thread.
+    std::vector<std::pair<u32, ir::TexBinding>> textures;
+    bool uses_global = false;
+    u32 local_bytes = 0;
     bool Ok() const { return error.empty(); }
 };
 

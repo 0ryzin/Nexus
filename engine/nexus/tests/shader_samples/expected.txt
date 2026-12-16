@@ -1,7 +1,7 @@
 # shader_sample_check --expect: one line per program, "translated" or "unsupported" (see the tool).
 arith_float.frag.dksh:frag translated
 arith_int.vert.dksh:vert translated
-control.vert.dksh:vert unsupported
+control.vert.dksh:vert translated
 depth_discard.frag.dksh:frag translated
 memory.frag.dksh:frag unsupported
 passthrough.geom.dksh:geom unsupported
