@@ -32,7 +32,10 @@ enum class Opcode : u16 {
     GetCbuf,          // imm: buffer index; args[0] = byte offset (U32). Reads the aligned 32 bits
                       // containing it (low two bits ignored); offsets of 0x10000 and above read 0.
     // stage inputs and outputs, by Maxwell attribute address (bytes; see docs/stage2/SHADERS.md)
-    GetInput,         // imm: address; aux: InputMode. U32 (Raw) or F32 (the others)
+    GetInput,         // imm: address; aux: InputMode. U32 (Raw) or F32 (the others). With one argument
+                      // (geometry): the input of vertex args[0] of the primitive
+    EmitVertex,       // geometry: the outputs written so far become a vertex; imm: stream
+    EndPrimitive,     // geometry: the strip ends; imm: stream
     SetOutput,        // imm: address; args[0] = value (U32 bits)
     // float (F32)
     FAdd, FMul, FFma, FMin, FMax, FNeg, FAbs, FSaturate, FRcp, FRsq, FLog2, FSqrt,
@@ -151,6 +154,7 @@ struct Program {
     ShaderHeader header;
     std::map<u32, u32> inputs;   // address -> InputMode
     std::set<u32> outputs;       // addresses
+    bool per_vertex_inputs = false; // geometry: inputs read per vertex of the primitive
     // Pixel shaders: where each output is when the program exits (from the header): the
     // register of render target t's component c, of the sample mask (or -1).
     std::array<std::array<int, 4>, 8> color_reg{};

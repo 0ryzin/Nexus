@@ -266,6 +266,59 @@ int main() {
             Spirv("fragment_local_ydir", p, SpirvStage::Fragment);
         }
     }
+    // geometry shader (nouveau's pattern): handle 0 in r0; for each input vertex k: r1 = k,
+    // ISBERD r1 = handle(r1), ALD position and generic 0.x of vertex r1, AST them (vertex register
+    // r0), OUT.EMIT r0 = next handle; then OUT.CUT; a second invocation's id in r9 goes to 0x64 (layer)
+    {
+        auto ald_v = [](u32 rd, u32 addr, u32 words, u32 vreg) { return (u64{0xefd8} << 48) | rd | (u64{0xFF} << 8) | (u64{addr} << 20) | (u64{words - 1} << 47) | (u64{vreg} << 39) | PT; };
+        auto ast_v = [](u32 rs, u32 addr, u32 words, u32 vreg) { return (u64{0xeff0} << 48) | rs | (u64{0xFF} << 8) | (u64{addr} << 20) | (u64{words - 1} << 47) | (u64{vreg} << 39) | PT; };
+        auto isberd = [](u32 rd, u32 ra) { return (u64{0xefd0} << 48) | rd | (u64{ra} << 8) | PT; };
+        auto out = [](u32 rd, u32 ra, u32 mode) { return (u64{0xf6e0} << 48) | rd | (u64{ra} << 8) | (u64{mode} << 39) | PT; }; // stream 0 (immediate)
+        Asm a;
+        a.Mov32i(0, 0);
+        a.Emit((u64{0xf0c8} << 48) | 9 | (u64{0x11} << 20) | PT); // S2R r9 = invocation id
+        for (u32 k = 0; k < 3; ++k) {
+            a.Mov32i(1, k);
+            a.Emit(isberd(1, 1));
+            a.Emit(ald_v(4, 0x70, 4, 1));  // position
+            a.Emit(ald_v(8, 0x80, 1, 1));  // generic 0.x
+            a.Emit(ast_v(4, 0x70, 4, 0));
+            a.Emit(ast_v(8, 0x80, 1, 0));
+            a.Emit(ast_v(9, 0x64, 1, 0)); // layer
+            a.Emit(out(0, 0, 1));          // emit
+        }
+        a.Emit(out(0, 0, 2));              // cut
+        a.Exit();
+        Header h = VertexHeader(0x1, 0x1, true);
+        h.Set(10, 4, 4);          // geometry
+        h.Set(120, 4, 7);         // triangle strip
+        h.Set(128, 12, 3);        // three vertices
+        h.Set(88, 8, 2);          // two invocations
+        h.Set(424 + 4, 4, 0xF);   // (outputs: position)
+        h.Set(192 + 16, 4, 0xF);  // inputs: position
+        ir::Program p = Build(a, h);
+        CHECK(p.Translated() && p.per_vertex_inputs, "geometry translated");
+        if (p.Translated()) {
+            ir::ThreadState s;
+            s.vertex_input = [](u32 v, u32 addr) { return B(static_cast<float>(10 * v) + static_cast<float>(addr - 0x70) / 4.0f); };
+            s.special = [](u32 sr) { return sr == 0x11 ? 1u : 0u; };
+            CHECK(ir::Run(p, s) == ir::RunResult::Exit && s.emitted.size() == 3 && s.cuts == std::vector<size_t>{3}, "three vertices then a cut");
+            if (s.emitted.size() == 3) {
+                CHECK(s.emitted[1][0x70] == B(10.0f) && s.emitted[1][0x7C] == B(13.0f) && s.emitted[2][0x80] == B(20.0f + 4.0f), "per-vertex inputs to outputs");
+                CHECK(s.emitted[0][0x64] == 1, "layer from the invocation id");
+            }
+            StageInterface gi;
+            gi.geometry_input_vertices = 3;
+            const SpirvResult r = EmitSpirv(p, SpirvStage::Geometry, DenormMode::Preserve, &gi);
+            CHECK(r.error.empty() && CheckSpirvStructure(r.words).empty(), "geometry module: %s", r.error.c_str());
+            if (const char* dir = std::getenv("NEXUS_SPIRV_OUT"))
+                if (FILE* f = std::fopen((std::string(dir) + "/graphics_geometry.spv").c_str(), "wb")) { std::fwrite(r.words.data(), 4, r.words.size(), f); std::fclose(f); }
+        }
+        Asm b; b.Emit(out(0, 0, 1) | (u64{1} << 20)); b.Exit();
+        CHECK(Refused(Build(b, h), "stream 1"), "geometry stream 1 refused");
+        Asm c; c.Emit(ald_v(4, 0x80, 1, 0xFF)); c.Exit();
+        CHECK(Refused(Build(c, h), "without a vertex"), "geometry input without a vertex refused");
+    }
     // depth output: the register after the sample mask's (4 x colour targets + 1), with or without a mask
     for (bool mask : {false, true}) {
         Asm a;
@@ -283,14 +336,15 @@ int main() {
         }
     }
     { Asm a; a.Exit(); Header h = PixelHeader(0, 0); h.Set(576, 4, 0x3); CHECK(Refused(Build(a, h), "partial component mask"), "partial mask"); }
-    { Asm a; a.Exit(); Header h = VertexHeader(0, 0, false); h.Set(10, 4, 4); h.Set(96 + 24, 4, 7); /* geometry, triangle strip */ CHECK(Refused(Build(a, h), "not translated yet"), "geometry stage"); }
+    { Asm a; a.Exit(); Header h = VertexHeader(0, 0, false); h.Set(10, 4, 4); h.Set(96 + 24, 4, 7); /* geometry, triangle strip, no vertex count */ CHECK(Refused(Build(a, h), "no output vertices"), "geometry stage without a vertex count"); }
+    { Asm a; a.Exit(); Header h = VertexHeader(0, 0, false); h.Set(10, 4, 3); CHECK(Refused(Build(a, h), "(tessellation) is not translated yet"), "tessellation stage"); }
     { Asm a; a.Emit(Ipa(0, 0x80, 3)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(2, 1)), "IPA.SC"), "ipa sc"); }
     { Asm a; a.Emit(Ipa(0, 0x80, 0)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(0, 1)), "does not declare"), "ipa undeclared"); }
     { Asm a; a.Emit(Ald(0, 0x80, 1) & ~(u64{0xFF} << 8) | (u64{3} << 8)); a.Exit(); CHECK(Refused(Build(a, VertexHeader(1, 0, false)), "indexed"), "indexed ald"); }
     { Asm a; a.Emit((Ast(0, 0x80, 1) & ~(u64{0xF} << 16)) | (u64{1} << 16)); a.Exit(); CHECK(Refused(Build(a, VertexHeader(0, 1, false)), "predicated"), "predicated ast"); }
-    { Asm a; a.Emit(Ald(0, 0x80, 1)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(2, 1)), "outside a vertex shader"), "ald in a pixel shader"); }
+    { Asm a; a.Emit(Ald(0, 0x80, 1)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(2, 1)), "outside a vertex or geometry shader"), "ald in a pixel shader"); }
     { Asm a; a.Kil(); CHECK(Refused(Build(a, VertexHeader(0, 0, false)), "KIL outside a pixel shader"), "kil in a vertex shader"); }
-    { Asm a; a.Emit(Ast(0, 0x64, 1)); a.Exit(); CHECK(Refused(Build(a, VertexHeader(0, 0, false)), "vertex output attribute"), "layer output"); }
+    { Asm a; a.Emit(Ast(0, 0x64, 1)); a.Exit(); CHECK(Refused(Build(a, VertexHeader(0, 0, false)), "output attribute 0x64"), "layer output from a vertex shader"); }
     std::printf("shader graphics: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

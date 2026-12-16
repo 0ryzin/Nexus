@@ -120,7 +120,8 @@ int main(int argc, char** argv) {
                     if (seen.insert(key).second) ++missing[key];
                 }
             } else {
-                const SpirvStage stage = h.shader_type == ShaderType::Pixel ? SpirvStage::Fragment : SpirvStage::Vertex;
+                const SpirvStage stage = h.shader_type == ShaderType::Pixel ? SpirvStage::Fragment
+                                         : h.shader_type == ShaderType::Geometry ? SpirvStage::Geometry : SpirvStage::Vertex;
                 const CompiledShader c = CompileGraphics(stage, p.guest, StageInterface{}, DenormMode::Preserve);
                 if (!c.Ok()) result = "unsupported " + c.error;
                 else {

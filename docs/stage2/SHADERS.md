@@ -165,7 +165,8 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | LDL, STL | | 8/16 (signed or not)/32/64/128 bits, register + 24-bit offset; size from the header (or the compute launch) | predicated STL, programs declaring no local memory |
 | S2R | | thread and block indices (compute), Y direction (graphics, from the viewport state) | lane id, lane masks, clocks, invocation id, thread kill, others |
 | FSET, ISET, PSETP | R, C, I | all comparisons, .BF, AND/OR/XOR | .CC, .X |
-| ALD, AST | | vertex shaders: generic attributes, vertex/instance id, position, point size, clip distances | indexed, patch, vertex-select, other stages, predicated AST |
+| ALD, AST | | vertex shaders: generic attributes, vertex/instance id, position, point size, clip distances; geometry shaders: per-vertex inputs (vertex register), primitive id, outputs incl. layer and viewport | indexed, patch, tessellation, predicated AST |
+| ISBERD, OUT | | geometry shaders: vertex handles (modelled as the vertex index), emit, cut, emit-then-cut on stream 0 | other streams, register or constant-buffer streams |
 | IPA | | pixel shaders: FragCoord, generic inputs per header interpolation, pass/multiply/constant, centroid, .SAT | .SC, offset, indexed |
 | LDC | | 8/16/32/64-bit, index register, out of range reads 0 | addressing modes IL/IS/ISL |
 | DEPBAR | | (no effect for one thread) | |
@@ -186,6 +187,15 @@ precision and rounded once to half (nearest even), which is exact for add and mu
 it can round twice in rare cases where the hardware rounds once. The operand selections and result
 modes follow envydis's names for the fields and are not confirmed on hardware; immediates (two
 9-bit fields with separate signs) are refused until their packing is confirmed.
+
+Geometry shaders follow nouveau's code shape: the output handle starts at 0 in a register; inputs
+are read with ALD giving ISBERD's handle for vertex index k as the vertex register; outputs with
+AST giving the current output handle; OUT.EMIT/CUT return the next handle. NEXUS models a handle
+as the vertex index (inputs) or a counter (outputs), which is exact for programs that only pass
+handles between these instructions. SPIR-V: the Geometry execution model with the input primitive
+from the draw (StageInterface::geometry_input_vertices), output topology, vertex count and
+invocations from the header; per-vertex inputs are arrays (an out-of-range vertex index reads the
+last vertex). Tessellation stages are not translated yet.
 
 Local memory starts at zero in NEXUS (the hardware leaves it undefined); accesses beyond the
 declared size read 0 and are dropped. The front-face input (a[0x3FC]) reads all ones when the

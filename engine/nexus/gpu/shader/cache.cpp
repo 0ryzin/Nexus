@@ -24,13 +24,17 @@ void HashIface(Hash& h, const StageInterface& i) {
     for (AttrType t : i.vertex_input) h.U32(static_cast<u32>(t));
     for (AttrType t : i.color_output) h.U32(static_cast<u32>(t));
     h.U32(i.cbuf_binding_base);
+    h.U32(i.texture_binding_base);
+    h.U32(i.y_negate);
+    h.U32(i.geometry_input_vertices);
 }
 bool SameIface(const StageInterface& a, const StageInterface& b) {
-    return a.vertex_input == b.vertex_input && a.color_output == b.color_output && a.cbuf_binding_base == b.cbuf_binding_base;
+    return a.vertex_input == b.vertex_input && a.color_output == b.color_output && a.cbuf_binding_base == b.cbuf_binding_base &&
+           a.texture_binding_base == b.texture_binding_base && a.y_negate == b.y_negate && a.geometry_input_vertices == b.geometry_input_vertices;
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 1;
+constexpr u32 kFormat = 2; // 2: the interface's texture binding base, Y direction and geometry input
 
 struct Writer {
     std::vector<u8> d;
@@ -56,6 +60,14 @@ struct Reader {
 
 } // namespace
 
+ir::LiveAtExit LiveOutputs(const ir::Program& p) {
+    ir::LiveAtExit live; // vertex and geometry outputs are stores; pixel outputs are registers
+    for (const auto& t : p.color_reg) for (int r : t) if (r >= 0) live.regs[r] = true;
+    if (p.sample_mask_reg >= 0) live.regs[p.sample_mask_reg] = true;
+    if (p.depth_reg >= 0) live.regs[p.depth_reg] = true;
+    return live;
+}
+
 CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, DenormMode denorm) {
     CompiledShader out;
     out.stage = stage;
@@ -79,10 +91,7 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
         if (p.unsupported.size() > 1) out.error += " (and " + std::to_string(p.unsupported.size() - 1) + " more)";
         return out;
     }
-    ir::LiveAtExit live; // vertex outputs are stores; pixel outputs are the colour and sample-mask registers
-    for (const auto& t : p.color_reg) for (int r : t) if (r >= 0) live.regs[r] = true;
-    if (p.sample_mask_reg >= 0) live.regs[p.sample_mask_reg] = true;
-    ir::Optimize(p, live);
+    ir::Optimize(p, LiveOutputs(p));
     SpirvResult r = EmitSpirv(p, stage, denorm, &iface);
     if (!r.error.empty()) { out.error = "SPIR-V: " + r.error; return out; }
     if (std::string e = CheckSpirvStructure(r.words); !e.empty()) { out.error = "SPIR-V structure: " + e; return out; }
@@ -138,6 +147,9 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             for (AttrType t : e->iface.vertex_input) x.U32(static_cast<u32>(t));
             for (AttrType t : e->iface.color_output) x.U32(static_cast<u32>(t));
             x.U32(e->iface.cbuf_binding_base);
+            x.U32(e->iface.texture_binding_base);
+            x.U32(e->iface.y_negate);
+            x.U32(e->iface.geometry_input_vertices);
             x.U32(static_cast<u32>(e->guest.size()));
             x.Bytes(e->guest.data(), e->guest.size());
             x.U32(static_cast<u32>(e->spirv.size()));
@@ -206,6 +218,9 @@ bool ShaderCache::Load(const std::string& path, std::string* reason) {
         for (AttrType& t : e->iface.vertex_input) t = static_cast<AttrType>(x.U32());
         for (AttrType& t : e->iface.color_output) t = static_cast<AttrType>(x.U32());
         e->iface.cbuf_binding_base = x.U32();
+        e->iface.texture_binding_base = x.U32();
+        e->iface.y_negate = x.U32() != 0;
+        e->iface.geometry_input_vertices = x.U32();
         const u32 gn = x.U32();
         if (!x.ok || gn > payload.size()) { stopped = "bad entry " + std::to_string(k); break; }
         e->guest.resize(gn);

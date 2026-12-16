@@ -110,6 +110,43 @@ int main(int argc, char** argv) {
         c2.device += "x";
         CHECK(k != ShaderCache::Key(cfg, SpirvStage::Vertex, v2, vi) && k != ShaderCache::Key(c2, SpirvStage::Vertex, vs, vi) &&
               k != ShaderCache::Key(cfg, SpirvStage::Fragment, vs, vi), "key covers code, device and stage");
+        // every part of the interface (regression: the texture binding base, Y direction and
+        // geometry input were missing from the key and the cache file, 16 Dec 2026)
+        StageInterface t = vi, y = vi, g = vi;
+        t.texture_binding_base += 1;
+        y.y_negate = true;
+        g.geometry_input_vertices = 6;
+        CHECK(k != ShaderCache::Key(cfg, SpirvStage::Vertex, vs, t) && k != ShaderCache::Key(cfg, SpirvStage::Vertex, vs, y) &&
+              k != ShaderCache::Key(cfg, SpirvStage::Vertex, vs, g), "key covers the texture binding base, Y direction, geometry input");
+    }
+    { // the interface's newer fields survive a save and load
+        StageInterface y = fi;
+        y.y_negate = true;
+        y.texture_binding_base = 77;
+        {
+            ShaderCache c(cfg);
+            c.Get(SpirvStage::Fragment, ps, y);
+            std::string err;
+            CHECK(c.Save(file, &err), "save: %s", err.c_str());
+        }
+        ShaderCache c(cfg);
+        std::string why;
+        CHECK(c.Load(file, &why) && c.size() == 1, "load: %s", why.c_str());
+        auto e = c.Get(SpirvStage::Fragment, ps, y);
+        CHECK(e->Ok() && c.stats().hits == 1 && c.stats().misses == 0 && e->iface.y_negate && e->iface.texture_binding_base == 77, "interface fields persisted");
+        auto other = c.Get(SpirvStage::Fragment, ps, fi);
+        CHECK(other != e && c.stats().misses == 1, "a different Y direction is a different entry");
+        std::remove(file.c_str());
+    }
+    { // the registers live at exit include the depth output (regression: the optimiser could drop
+      // the depth write in CompileGraphics, 16 Dec 2026)
+        ir::Program p;
+        p.depth_reg = 5;
+        p.sample_mask_reg = 4;
+        for (auto& t : p.color_reg) t.fill(-1);
+        p.color_reg[0] = {0, 1, 2, 3};
+        const ir::LiveAtExit live = LiveOutputs(p);
+        CHECK(live.regs[0] && live.regs[3] && live.regs[4] && live.regs[5] && !live.regs[6], "colours, sample mask and depth live");
     }
     std::printf("shader cache: %d checks, %d failures\n", checks, failures);
     return failures != 0;

@@ -24,12 +24,13 @@
 #include <string>
 #include <vector>
 
+#include "gpu/shader/opt.h"
 #include "gpu/shader/spirv.h"
 
 namespace nexus::gpu::shader {
 
 // Bump whenever translation, optimisation or emission change what is generated.
-constexpr u32 kShaderCompilerVersion = 1;
+constexpr u32 kShaderCompilerVersion = 2; // 2: textures, depth, local memory, geometry, ... (16 Dec 2026)
 
 struct CompiledShader {
     SpirvStage stage = SpirvStage::Vertex;
@@ -49,6 +50,8 @@ struct CacheConfig {
 // Compiles a graphics program (stage, guest bytes: header then code). Exposed for the tools and
 // tests; the cache calls it on a miss.
 CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, DenormMode denorm);
+// The registers whose values are outputs at exit (pixel shaders: colours, sample mask, depth).
+ir::LiveAtExit LiveOutputs(const ir::Program& p);
 
 class ShaderCache {
 public:

@@ -84,7 +84,12 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
             case Opcode::GetPred: v[id] = in.imm == 7 ? 1 : s.p[in.imm]; break;
             case Opcode::SetPred: if (in.imm != 7) s.p[in.imm] = v[a0]; break;
             case Opcode::GetCbuf: v[id] = s.cbuf && v[a0] < 0x10000 ? s.cbuf(in.imm, v[a0] & ~3u) : 0; break;
-            case Opcode::GetInput: v[id] = s.input ? s.input(in.imm, in.aux) : 0; break;
+            case Opcode::GetInput:
+                if (in.nargs) v[id] = s.vertex_input ? s.vertex_input(v[a0], in.imm) : 0;
+                else v[id] = s.input ? s.input(in.imm, in.aux) : 0;
+                break;
+            case Opcode::EmitVertex: s.emitted.push_back(s.outputs); break;
+            case Opcode::EndPrimitive: s.cuts.push_back(s.emitted.size()); break;
             case Opcode::SetOutput: s.outputs[in.imm] = v[a0]; break;
             case Opcode::FAdd: setf(id, f(a0) + f(a1)); break;
             case Opcode::FMul: setf(id, f(a0) * f(a1)); break;
@@ -174,7 +179,12 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
             case Opcode::GetPred: t[id] = in.imm == 7 ? static_cast<u8>(Exact) : s.p_unspec[in.imm]; break;
             case Opcode::SetReg: if (in.imm != 255) s.r_unspec[in.imm] = t[a0]; break;
             case Opcode::SetPred: if (in.imm != 7) s.p_unspec[in.imm] = t[a0]; break;
-            case Opcode::GetInput: { auto it = s.in_unspec.find(in.imm); t[id] = it == s.in_unspec.end() ? static_cast<u8>(Exact) : it->second; break; }
+            case Opcode::GetInput: {
+                if (in.nargs) { t[id] = t[a0] ? static_cast<u8>(Arbitrary) : static_cast<u8>(Exact); break; }
+                auto it = s.in_unspec.find(in.imm);
+                t[id] = it == s.in_unspec.end() ? static_cast<u8>(Exact) : it->second;
+                break;
+            }
             case Opcode::SetOutput: s.out_unspec[in.imm] = t[a0]; break;
             case Opcode::GetCbuf: t[id] = worst ? Arbitrary : Exact; break;
             case Opcode::FAdd: case Opcode::FMul: case Opcode::FFma: case Opcode::FRcp: case Opcode::FRsq: case Opcode::FLog2:

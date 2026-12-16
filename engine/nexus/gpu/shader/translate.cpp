@@ -596,33 +596,57 @@ public:
         if (insn_.ra != 255) return Unsupported("indexed attribute access");
         if (insn_.Bit(31)) return Unsupported("patch attributes");
         if (!store && insn_.Bit(32)) return Unsupported("reading output attributes");
-        if (insn_.Bits(39, 8) != 255) return Unsupported("vertex-select register (tessellation, geometry)"); // (no operand form: read the field)
+        if (insn_.Bits(39, 8) != 255 && Stage() != ShaderType::Geometry)
+            return Unsupported("vertex-select register (tessellation)"); // (no operand form: read the field)
         if (insn_.Bits(20, 10) % 4) return Unsupported("unaligned attribute address");
         return true;
     }
+    // Geometry inputs of one vertex of the primitive: ALD with the vertex register (bits 39..46)
+    // holding the vertex's handle, which ISBERD made from the vertex index (NEXUS models the handle
+    // as the index itself; programs only pass it to ALD).
+    u32 VertexInput(u32 addr, u32 vreg) {
+        auto [it, fresh] = p_.inputs.emplace(addr, InRaw);
+        (void)it; (void)fresh;
+        p_.per_vertex_inputs = true;
+        return Emit(Opcode::GetInput, Type::U32, {Reg(vreg)}, addr, InRaw);
+    }
     bool Ald() {
-        if (Stage() != ShaderType::Vertex) return Unsupported("ALD outside a vertex shader is not translated yet");
+        const ShaderType st = Stage();
+        if (st != ShaderType::Vertex && st != ShaderType::Geometry) return Unsupported("ALD outside a vertex or geometry shader is not translated yet");
         if (!AttributeCommon(false)) return false;
-        const u32 n = insn_.Bits(47, 2) + 1, base = insn_.Bits(20, 10);
+        const u32 n = insn_.Bits(47, 2) + 1, base = insn_.Bits(20, 10), vreg = insn_.Bits(39, 8);
+        std::vector<u32> vals;
         for (u32 k = 0; k < n; ++k) {
             const u32 a = base + 4 * k;
-            if (!Generic(a) && a != 0x2F8 && a != 0x2FC) return Unsupported("vertex input attribute " + Hex(a));
+            if (st == ShaderType::Vertex) {
+                if (!Generic(a) && a != 0x2F8 && a != 0x2FC) return Unsupported("vertex input attribute " + Hex(a));
+                vals.push_back(Input(a, InRaw, Type::U32));
+            } else if (a == 0x60) {
+                vals.push_back(Input(a, InRaw, Type::U32)); // primitive id (one per primitive)
+            } else if (Generic(a) || (a >= 0x70 && a < 0x80)) {
+                if (vreg == 255) return Unsupported("geometry input " + Hex(a) + " without a vertex");
+                vals.push_back(VertexInput(a, vreg));
+            } else {
+                return Unsupported("geometry input attribute " + Hex(a));
+            }
         }
-        for (u32 k = 0; k < n; ++k) {
-            const u32 v = Input(base + 4 * k, InRaw, Type::U32);
-            if (insn_.rd != 255) SetReg(insn_.rd + k <= 254 ? insn_.rd + k : 255, v);
-        }
+        for (u32 k = 0; k < n; ++k)
+            if (insn_.rd != 255) SetReg(insn_.rd + k <= 254 ? insn_.rd + k : 255, vals[k]);
         return true;
     }
     bool Ast() {
-        if (Stage() != ShaderType::Vertex) return Unsupported("AST outside a vertex shader is not translated yet");
+        const ShaderType st = Stage();
+        if (st != ShaderType::Vertex && st != ShaderType::Geometry) return Unsupported("AST outside a vertex or geometry shader is not translated yet");
         if (!AttributeCommon(true)) return false;
         if (guard_) return Unsupported("predicated attribute store");
+        // geometry: the vertex register holds the handle of the vertex being built (from OUT); the
+        // store goes to the current vertex's outputs
         const u32 n = insn_.Bits(47, 2) + 1, base = insn_.Bits(20, 10);
         for (u32 k = 0; k < n; ++k) {
             const u32 a = base + 4 * k;
-            if (!Generic(a) && !(a >= 0x6C && a < 0x80) && !(a >= 0x2C0 && a < 0x2E0))
-                return Unsupported("vertex output attribute " + Hex(a));
+            const bool layer = st == ShaderType::Geometry && (a == 0x64 || a == 0x68);
+            if (!Generic(a) && !(a >= 0x6C && a < 0x80) && !(a >= 0x2C0 && a < 0x2E0) && !layer)
+                return Unsupported("output attribute " + Hex(a));
         }
         for (u32 k = 0; k < n; ++k) {
             const u32 r = insn_.rd == 255 ? 255 : insn_.rd + k;
@@ -1075,6 +1099,7 @@ public:
             if (!compute) return Unsupported("thread or block index outside a compute program");
         } else if (sr == 0x12) {
             if (compute) return Unsupported("Y direction in a compute program");
+        } else if (sr == 0x11 && Stage() == ShaderType::Geometry) {
         } else {
             static const std::map<u32, const char*> names = {{0x00, "lane id"}, {0x11, "invocation id"}, {0x13, "thread kill"}, {0x20, "packed thread id"},
                                                             {0x38, "lane mask"}, {0x39, "lane mask"}, {0x3a, "lane mask"}, {0x3b, "lane mask"}, {0x3c, "lane mask"},
@@ -1195,6 +1220,30 @@ public:
         return true;
     }
 
+
+    // ---- geometry: ISBERD (vertex handle) and OUT (emit, cut) ----------------------------------
+    bool Isberd() {
+        if (Stage() != ShaderType::Geometry) return Unsupported("ISBERD outside a geometry shader");
+        if (insn_.Bits(31, 17)) return Unsupported("ISBERD with a mode, skew or size");
+        SetReg(insn_.rd, Reg(insn_.ra)); // the handle of vertex index ra: modelled as the index
+        return true;
+    }
+    bool Out() {
+        if (Stage() != ShaderType::Geometry) return Unsupported("OUT outside a geometry shader");
+        if (guard_) return Unsupported("predicated OUT");
+        u32 stream;
+        if (insn_.form == Form::Imm) stream = insn_.imm;
+        else if (insn_.form == Form::Reg && insn_.rb == 255) stream = 0;
+        else return Unsupported("OUT with a stream from a register or constant buffer");
+        if (stream != 0) return Unsupported("geometry output stream " + std::to_string(stream));
+        const u32 mode = insn_.Bits(39, 2); // 1 emit, 2 cut, 3 emit then cut
+        if (mode == 0) return Unsupported("OUT mode 0");
+        if (mode & 1) Emit(Opcode::EmitVertex, Type::Void, {}, stream);
+        if (mode & 2) Emit(Opcode::EndPrimitive, Type::Void, {}, stream);
+        SetReg(insn_.rd, Emit(Opcode::IAdd, Type::U32, {Reg(insn_.ra), ImmU(1)})); // the next handle
+        return true;
+    }
+
     bool Rro() {
         if (guard_) return Unsupported("predicated RRO");
         const u32 x = FMod(SrcB(true), insn_.Bit(49), insn_.Bit(45));
@@ -1294,6 +1343,8 @@ public:
         case Op::HADD2: return Hadd2();
         case Op::HMUL2: return Hmul2();
         case Op::HFMA2: return Hfma2();
+        case Op::ISBERD: return Isberd();
+        case Op::OUT: return Out();
         case Op::SHFL: return Shfl();
         case Op::LDL: return Ldl();
         case Op::STL: return Stl();
@@ -1377,8 +1428,12 @@ ir::Program Translate(const Cfg& cfg, const CodeReader& read, const ShaderHeader
     p.has_header = true;
     p.header = header;
     auto refuse = [&](const std::string& why) { p.unsupported.push_back({0, 0, "shader header: " + why}); return p; };
-    if (header.shader_type != ShaderType::Vertex && header.shader_type != ShaderType::Pixel)
-        return refuse("stage " + std::to_string(static_cast<int>(header.shader_type)) + " (tessellation, geometry) is not translated yet");
+    if (header.shader_type != ShaderType::Vertex && header.shader_type != ShaderType::Pixel && header.shader_type != ShaderType::Geometry)
+        return refuse("stage " + std::to_string(static_cast<int>(header.shader_type)) + " (tessellation) is not translated yet");
+    if (header.shader_type == ShaderType::Geometry) {
+        if (header.output_topology == OutputTopology::None) return refuse("geometry shader without an output topology");
+        if (header.max_output_vertex_count == 0) return refuse("geometry shader with no output vertices");
+    }
     if (header.shader_type == ShaderType::Pixel) {
         for (auto& t : p.color_reg) t.fill(-1);
         int next = 0;

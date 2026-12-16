@@ -31,10 +31,13 @@ enum SpvOp : u32 {
     OpTypeImage = 25, OpTypeSampledImage = 27, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88,
     OpImageSampleDrefImplicitLod = 89, OpImageSampleDrefExplicitLod = 90, OpImageFetch = 95, OpImageGather = 96,
     OpImageDrefGather = 97, OpImage = 100, OpImageQuerySizeLod = 103, OpImageQueryLevels = 106,
-    OpConstantNull = 46, OpUMulExtended = 151, OpSMulExtended = 152, OpDPdxFine = 210, OpDPdyFine = 211,
+    OpConstantNull = 46, OpEmitVertex = 218, OpEndPrimitive = 219, OpUMulExtended = 151, OpSMulExtended = 152, OpDPdxFine = 210, OpDPdyFine = 211,
 };
 enum : u32 { CapSampled1D = 43, CapSampledCubeArray = 45, CapImageQuery = 50, ScUniformConstant = 0, ImgBias = 1, ImgLod = 2,
-             BuiltInFragDepth = 22, ModeDepthReplacing = 12, BuiltInWorkgroupId = 26, BuiltInFrontFacing = 17, BuiltInLocalInvocationId = 27, CapDerivativeControl = 51, GlslPackHalf2x16 = 58, GlslUnpackHalf2x16 = 62 };
+             BuiltInFragDepth = 22, ModeDepthReplacing = 12, BuiltInWorkgroupId = 26, BuiltInFrontFacing = 17, CapGeometry = 2, ModelGeometry = 3, ModeInvocations = 0, ModeInputPoints = 19,
+             ModeInputLines = 20, ModeInputLinesAdjacency = 21, ModeTriangles = 22, ModeInputTrianglesAdjacency = 23, ModeOutputVertices = 26,
+             ModeOutputPoints = 27, ModeOutputLineStrip = 28, ModeOutputTriangleStrip = 29, BuiltInPrimitiveId = 7, BuiltInInvocationId = 8,
+             BuiltInLayer = 9, BuiltInViewportIndex = 10, BuiltInLocalInvocationId = 27, CapDerivativeControl = 51, GlslPackHalf2x16 = 58, GlslUnpackHalf2x16 = 62 };
 enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment = 4, ModeOriginUpperLeft = 7,
              ScInput = 1, ScOutput = 3, DecBuiltIn = 11, DecNoPerspective = 13, DecFlat = 14, DecCentroid = 16,
              DecLocation = 30, DecComponent = 31, BuiltInPosition = 0, BuiltInPointSize = 1, BuiltInClipDistance = 3,
@@ -137,6 +140,7 @@ public:
         DeclareSpecials();
         if (stage_ == SpirvStage::Vertex && !DeclareVertex(r.error)) return r;
         if (stage_ == SpirvStage::Fragment && !DeclareFragment(r.error)) return r;
+        if (stage_ == SpirvStage::Geometry && !DeclareGeometry(r.error)) return r;
 
         // function
         std::vector<u32>& b = m.body;
@@ -205,6 +209,7 @@ public:
         // header section
         std::vector<u32>& h = m.header_ops;
         m.Put(h, OpCapability, {CapShader});
+        if (stage_ == SpirvStage::Geometry) m.Put(h, OpCapability, {CapGeometry});
         if (clip_var_) m.Put(h, OpCapability, {CapClipDistance});
         for (u32 c : caps_) m.Put(h, OpCapability, {c});
         // Maxwell keeps denormals (unless an instruction says .FTZ), signed zeros, infinities and
@@ -214,12 +219,25 @@ public:
         m.PutString(h, OpExtension, {}, "SPV_KHR_float_controls", {});
         m.PutString(h, OpExtInstImport, {glsl_}, "GLSL.std.450", {});
         m.Put(h, OpMemoryModel, {0, 1});
-        const u32 model = stage_ == SpirvStage::Vertex ? ModelVertex : stage_ == SpirvStage::Fragment ? ModelFragment : ModelGLCompute;
+        u32 model = ModelGLCompute;
+        if (stage_ == SpirvStage::Vertex) model = ModelVertex;
+        if (stage_ == SpirvStage::Fragment) model = ModelFragment;
+        if (stage_ == SpirvStage::Geometry) model = ModelGeometry;
         m.PutString(h, OpEntryPoint, {model, main_}, "main", {});
         AppendInterface(h); // SPIR-V 1.3: the entry point lists its Input and Output variables
         if (stage_ == SpirvStage::TestCompute) m.Put(h, OpExecutionMode, {main_, ModeLocalSize, 1, 1, 1});
         if (stage_ == SpirvStage::Fragment) m.Put(h, OpExecutionMode, {main_, ModeOriginUpperLeft});
         if (frag_depth_) m.Put(h, OpExecutionMode, {main_, ModeDepthReplacing});
+        if (stage_ == SpirvStage::Geometry) {
+            const u32 nv = iface_.geometry_input_vertices;
+            const u32 in_mode = nv == 1 ? ModeInputPoints : nv == 2 ? ModeInputLines : nv == 4 ? ModeInputLinesAdjacency : nv == 6 ? ModeInputTrianglesAdjacency : ModeTriangles;
+            const OutputTopology ot = p_.header.output_topology;
+            const u32 out_mode = ot == OutputTopology::PointList ? ModeOutputPoints : ot == OutputTopology::LineStrip ? ModeOutputLineStrip : ModeOutputTriangleStrip;
+            m.Put(h, OpExecutionMode, {main_, in_mode});
+            m.Put(h, OpExecutionMode, {main_, out_mode});
+            m.Put(h, OpExecutionMode, {main_, ModeOutputVertices, p_.header.max_output_vertex_count});
+            m.Put(h, OpExecutionMode, {main_, ModeInvocations, std::max<u32>(1, p_.header.threads_per_input_primitive)});
+        }
         if (denorm_ != DenormMode::Unspecified)
             m.Put(h, OpExecutionMode, {main_, denorm_ == DenormMode::Preserve ? ModeDenormPreserve : ModeDenormFlushToZero, 32});
         m.Put(h, OpExecutionMode, {main_, ModeSignedZeroInfNanPreserve, 32});
@@ -399,6 +417,7 @@ public:
         Module& m = m_;
         const u32 ut = m.U32();
         if (sr == 0x12) return m.ConstU(std::bit_cast<u32>(iface_.y_negate ? -1.0f : 1.0f));
+        if (sr == 0x11) return Op(OpBitcast, ut, {Op(OpLoad, m.I32(), {invocation_id_})});
         const bool tid = sr >= 0x21 && sr <= 0x23;
         u32& var = tid ? local_id_ : group_id_;
         const u32 vec = Op(OpLoad, m.Vec(ut, 3), {var});
@@ -443,19 +462,39 @@ public:
                 return false;
             }
         }
+        return DeclareOutputs(error);
+    }
+    bool DeclareOutputs(std::string& error) {
+        Module& m = m_;
+        const bool gs = stage_ == SpirvStage::Geometry;
         for (u32 addr : p_.outputs) {
             if (addr >= 0x70 && addr < 0x80) { if (!position_) position_ = Var(ScOutput, m.Vec(m.F32(), 4), {{DecBuiltIn, BuiltInPosition}}); }
             else if (addr == 0x6C) point_size_ = Var(ScOutput, m.F32(), {{DecBuiltIn, BuiltInPointSize}});
             else if (addr >= 0x2C0 && addr < 0x2E0) { if (!clip_var_) clip_var_ = Var(ScOutput, m.Array(m.F32(), 8), {{DecBuiltIn, BuiltInClipDistance}}); }
+            else if (gs && addr == 0x64) layer_ = Var(ScOutput, m.I32(), {{DecBuiltIn, BuiltInLayer}});
+            else if (gs && addr == 0x68) viewport_ = Var(ScOutput, m.I32(), {{DecBuiltIn, BuiltInViewportIndex}});
             else if (addr >= 0x80 && addr < 0x280) {
                 const u32 slot = (addr - 0x80) / 16, comp = (addr % 16) / 4;
                 out_var_[addr] = Var(ScOutput, m.F32(), {{DecLocation, slot}, {DecComponent, comp}});
             } else {
-                error = "vertex output " + std::to_string(addr) + " has no Vulkan equivalent here";
+                error = "output " + std::to_string(addr) + " has no Vulkan equivalent here";
                 return false;
             }
         }
         return true;
+    }
+    bool DeclareGeometry(std::string& error) {
+        Module& m = m_;
+        const u32 nv = iface_.geometry_input_vertices;
+        for (auto [addr, mode] : p_.inputs) {
+            if (addr == 0x60) { primitive_id_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInPrimitiveId}}); continue; }
+            if (addr >= 0x70 && addr < 0x80) { if (!gs_position_) gs_position_ = Var(ScInput, m.Array(m.Vec(m.F32(), 4), nv), {{DecBuiltIn, BuiltInPosition}}); continue; }
+            if (addr < 0x80 || addr >= 0x280) { error = "geometry input " + std::to_string(addr) + " has no Vulkan equivalent here"; return false; }
+            const u32 slot = (addr - 0x80) / 16, comp = (addr % 16) / 4;
+            in_var_[addr] = Var(ScInput, m.Array(m.F32(), nv), {{DecLocation, slot}, {DecComponent, comp}});
+        }
+        if (p_.specials.count(0x11)) invocation_id_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInInvocationId}});
+        return DeclareOutputs(error);
     }
     bool DeclareFragment(std::string& error) {
         Module& m = m_;
@@ -550,7 +589,7 @@ private:
     struct TexVar { u32 var, image_type, sampled_type; };
     std::map<u32, TexVar> tex_var_;
     std::set<u32> caps_;
-    u32 local_var_ = 0, local_words_ = 0, local_id_ = 0, group_id_ = 0, front_facing_ = 0;
+    u32 local_var_ = 0, local_words_ = 0, local_id_ = 0, group_id_ = 0, front_facing_ = 0, primitive_id_ = 0, gs_position_ = 0, invocation_id_ = 0, layer_ = 0, viewport_ = 0;
     u32 glsl_ = 0, state_var_ = 0, pc_var_ = 0;
     std::map<u32, u32> reg_var_, pred_var_, cbuf_var_;
     std::set<u32> decorated_;
@@ -633,6 +672,16 @@ private:
             const u32 vec = Op(OpLoad, m.Vec(scalar, 4), {vin_var_.at(slot)});
             return ToU32(Op(OpCompositeExtract, scalar, {vec, (addr % 16) / 4}), scalar);
         }
+        if (stage_ == SpirvStage::Geometry) {
+            if (addr == 0x60) return ToU32(Op(OpLoad, m.I32(), {primitive_id_}), m.I32());
+            const u32 vtx = val_.at(in.args[0]);
+            const u32 nv = iface_.geometry_input_vertices;
+            const u32 idx = Op(OpSelect, m.U32(), {Op(OpULessThan, m.Bool(), {vtx, m.ConstU(nv)}), vtx, m.ConstU(nv - 1)}); // in bounds
+            u32 ptr;
+            if (addr >= 0x70 && addr < 0x80) ptr = Op(OpAccessChain, m.Ptr(ScInput, m.F32()), {gs_position_, idx, m.ConstU((addr - 0x70) / 4)});
+            else ptr = Op(OpAccessChain, m.Ptr(ScInput, m.F32()), {in_var_.at(addr), idx});
+            return ToU32(Op(OpLoad, m.F32(), {ptr}), m.F32());
+        }
         if (addr == 0x3FC) return Op(OpSelect, m.U32(), {Op(OpLoad, m.Bool(), {front_facing_}), m.ConstU(0xFFFFFFFFu), m.ConstU(0)});
         if (kind == ir::InFragCoord) {
             const u32 vec = Op(OpLoad, m.Vec(m.F32(), 4), {frag_coord_});
@@ -643,6 +692,7 @@ private:
     }
     void Output(u32 addr, u32 value) {
         Module& m = m_;
+        if (addr == 0x64 || addr == 0x68) { m.Put(m.body, OpStore, {addr == 0x64 ? layer_ : viewport_, Op(OpBitcast, m.I32(), {value})}); return; }
         const u32 f = Op(OpBitcast, m.F32(), {value});
         const u32 fp = m.Ptr(ScOutput, m.F32());
         u32 ptr;
@@ -772,6 +822,8 @@ private:
                 break;
             }
             case O::GetSpecial: v = Special(in.imm); break;
+            case O::EmitVertex: m.Put(m.body, OpEmitVertex, {}); break;
+            case O::EndPrimitive: m.Put(m.body, OpEndPrimitive, {}); break;
             case O::Tex: v = Texture(in); break;
             case O::TexComp: v = Op(OpBitcast, ut, {Op(OpCompositeExtract, ft, {A(0), in.imm & 3})}); break;
             }
@@ -814,6 +866,7 @@ SpirvResult EmitSpirv(const ir::Program& p, SpirvStage stage, DenormMode denorm,
     if (graphics != p.has_header) return {{}, "stage does not match the program (graphics programs need a shader header)"};
     if (stage == SpirvStage::Vertex && p.header.shader_type != ShaderType::Vertex) return {{}, "not a vertex program"};
     if (stage == SpirvStage::Fragment && p.header.shader_type != ShaderType::Pixel) return {{}, "not a pixel program"};
+    if (stage == SpirvStage::Geometry && p.header.shader_type != ShaderType::Geometry) return {{}, "not a geometry program"};
     return Emitter(p, stage, denorm, iface ? *iface : StageInterface{}).Run();
 }
 
@@ -824,7 +877,7 @@ std::string CheckSpirvStructure(const std::vector<u32>& w) {
     // opcodes whose result id is operand 0 (types, labels, ext import, decoration-free globals) or operand 1
     static const std::set<u32> result_first = {OpExtInstImport, OpTypeVoid, OpTypeBool, OpTypeInt, OpTypeFloat, OpTypeVector,
                                                OpTypeArray, OpTypeStruct, OpTypePointer, OpTypeFunction, OpLabel, OpTypeImage, OpTypeSampledImage};
-    static const std::set<u32> no_result = {OpDebugName, OpExtension, OpKill, OpMemoryModel, OpEntryPoint, OpExecutionMode, OpCapability, OpFunctionEnd, OpStore,
+    static const std::set<u32> no_result = {OpDebugName, OpExtension, OpKill, OpEmitVertex, OpEndPrimitive, OpMemoryModel, OpEntryPoint, OpExecutionMode, OpCapability, OpFunctionEnd, OpStore,
                                             OpDecorate, OpMemberDecorate, OpLoopMerge, OpSelectionMerge, OpBranch,
                                             OpBranchConditional, OpSwitch, OpReturn};
     std::set<std::vector<u32>> decorations;

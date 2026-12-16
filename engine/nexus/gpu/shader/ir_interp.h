@@ -30,6 +30,11 @@ struct ThreadState {
     // Stage inputs (address, InputMode) -> bits; unset reads as 0. Outputs written (address -> bits).
     std::function<u32(u32 address, u32 mode)> input;
     std::map<u32, u32> outputs;
+    // Geometry: per-vertex inputs (vertex of the primitive, address) -> bits; the vertices emitted
+    // (the outputs at each EmitVertex) and, for each EndPrimitive, how many had been emitted.
+    std::function<u32(u32 vertex, u32 address)> vertex_input;
+    std::vector<std::map<u32, u32>> emitted;
+    std::vector<size_t> cuts;
     // Texture operations: the operation and its argument bits (TexInfo gives their meaning) ->
     // the four result components. Unset returns zeros. Results count as exact unless an argument
     // is not (a test's texture model decides what the hardware would return).

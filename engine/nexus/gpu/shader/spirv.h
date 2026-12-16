@@ -37,7 +37,8 @@ struct StageInterface {
     std::array<AttrType, 8> color_output{};    // render targets 0..7
     u32 cbuf_binding_base = 0;                 // constant buffer i at binding base + i (set 0)
     u32 texture_binding_base = 32;
-    bool y_negate = false;                     // S2R Y direction reads -1.0 (else +1.0): viewport state             // the k-th texture handle used (ascending) at base + k (set 0)
+    bool y_negate = false;
+    u32 geometry_input_vertices = 3;           // 1 points, 2 lines, 4 lines with adjacency, 3 triangles, 6 with adjacency                     // S2R Y direction reads -1.0 (else +1.0): viewport state             // the k-th texture handle used (ascending) at base + k (set 0)
 };
 
 enum class SpirvStage {
@@ -55,6 +56,11 @@ enum class SpirvStage {
     // header's interpolation (Flat for constant, NoPerspective, Centroid); colour outputs at
     // Location = render target; SampleMask; FragDepth (DepthReplacing). KIL becomes OpKill.
     Fragment,
+    // Geometry shader: per-vertex inputs as arrays (generic components at Location/Component,
+    // Position), PrimitiveId, InvocationId; outputs as the vertex shader's plus Layer and
+    // ViewportIndex; OUT becomes OpEmitVertex / OpEndPrimitive. The input primitive comes from the
+    // draw (StageInterface), the output topology, vertex count and invocations from the header.
+    Geometry,
 };
 
 enum class DenormMode {
