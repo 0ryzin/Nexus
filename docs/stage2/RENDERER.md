@@ -293,7 +293,7 @@ refused, because Vulkan cannot filter integer formats.
 | Global stores in a stage where the device has none | (device) |
 | Cube arrays, 1D arrays, texture buffers; multisampled textures; non-square cube faces | E3 |
 | Linear filtering of a cube map whose TSC interface filtering is USE_WRAP or OVERRIDE_WRAP | E3 |
-| Depth textures and depth-compare (shadow) sampling; linear filtering of integer textures | E3/E4 |
+| Depth textures: the stencil component (stencil texturing), 32-bit float depth outside 0..1, the coverage (V/COV) depth formats, linear filtering where the device does not filter `D32_SFLOAT`; a comparing sample and a sampler's `DEPTH_COMPARE` that disagree; linear filtering of integer textures | E3/E4 |
 | Unnormalised coordinates (header or sampler); min/max reduction | E3 |
 | OpenGL clamp and mirror-once-to-border addressing; custom and sRGB border colours | E3 |
 | Header level bias or level clamp; a fractional level clamp with integer-only nearest-mip clamping | E3 |
@@ -367,6 +367,35 @@ refused, because Vulkan cannot filter integer formats.
 
 None of this has been checked on a Switch by NEXUS. The lavapipe tests below show that NEXUS
 applies the rule; they cannot show that the rule is the hardware's.
+
+## Depth textures (since 16 Dec 2026)
+
+- **Formats.** TIC Z16 (0x3A), X8Z24 (0x2A), S8Z24 (0x2B), Z24S8 (0x29), ZF32 (0x2F) and
+  ZF32_X24S8 (0x30) are sampled as `VK_FORMAT_D32_SFLOAT` images through the depth aspect.
+- **Upload.** The depth is converted on upload: unorm values are divided by 65535 or 16777215,
+  which is the same rounding as a unorm-to-float conversion. ZF32 is copied, but a value outside
+  0..1 (or NaN) is refused, because `D32_SFLOAT` cannot hold it without an extension. The bit
+  order is the sourced one (below).
+- **Which component holds depth.** It is R, except G for Z24S8 (nouveau's `nv50_formats.c`).
+  The header's component sources may select that component, ZERO or ONE. A source selecting the
+  stencil or an unused component is refused.
+- **Depth comparison.** A comparing sample (the TEXS/TEX/TLD4 depth-compare forms) needs the
+  TSC's `DEPTH_COMPARE`, and the reverse: when only one of the two is set, the operation is
+  refused, because what the hardware does then is not known.
+  - `DEPTH_COMPARE_FUNC` 0..7 (never, less, equal, lequal, greater, notequal, gequal, always,
+    from open-gpu-doc) has the same order as Vulkan's `VkCompareOp`.
+  - Vulkan compares reference against texel (`Dref op D`), as OpenGL does. NEXUS assumes the
+    hardware does the same, as nouveau's direct mapping of OpenGL's compare function implies.
+- **Precision.** Unorm depth becomes a 32-bit float before the comparison, so a reference
+  exactly at a unorm step can compare differently from hardware that compares in the unorm
+  format (not checked).
+- **Tests (lavapipe):**
+  - 64 texels of each of S8Z24 (stencil bits set above), Z24S8 (stencil below), Z16 and ZF32,
+    fetched by a compute program; every value is exact;
+  - LEQUAL comparisons with eight references against a 0x800000 texture;
+  - refusals: a stencil source, a compare mismatch, and ZF32 = 2.0;
+  - mutation checks: Z24S8 read from the low bits, and the compare function shifted by one,
+    each fail one check.
 
 ## Depth format bit order (since 16 Dec 2026)
 

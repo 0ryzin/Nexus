@@ -13,6 +13,9 @@ namespace nexus::gpu::vk {
 
 namespace {
 u64 LevelBytes(const TextureLevel& lv) { return (u64{lv.width_el} * lv.height_el * lv.depth * lv.element_bytes + 15) & ~u64{15}; }
+// What one level takes in the staging buffer: the guest's elements, or 32-bit floats for depth.
+u64 UploadBytes(const TexturePlan& p, const TextureLevel& lv) { return p.depth ? (u64{lv.width_el} * lv.height_el * lv.depth * 4 + 15) & ~u64{15} : LevelBytes(lv); }
+VkImageAspectFlags Aspect(const TexturePlan& p) { return p.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT; }
 std::string Hex(u64 v) {
     char b[24];
     std::snprintf(b, sizeof b, "0x%llX", static_cast<unsigned long long>(v));
@@ -61,7 +64,7 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
     for (Tex& t : texs_) {
         t.staging_offset = bytes;
         const TextureLayout& l = t.plan.layout;
-        for (u32 i = 0; i < l.levels; ++i) bytes += LevelBytes(l.level[i]) * l.layers;
+        for (u32 i = 0; i < l.levels; ++i) bytes += UploadBytes(t.plan, l.level[i]) * l.layers;
     }
     if (bytes > (512ull << 20)) return "more than 512 MiB of textures in one operation";
     std::string why;
@@ -79,8 +82,19 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
                 u8* o = out;
                 for (u32 z = 0; z < lv.depth; ++z)
                     for (u32 y = 0; y < lv.height_el; ++y)
-                        for (u32 x = 0; x < lv.width_el; ++x, o += lv.element_bytes) std::memcpy(o, in + lv.Offset(x, y, z), lv.element_bytes);
-                out += LevelBytes(lv);
+                        for (u32 x = 0; x < lv.width_el; ++x) {
+                            if (p.depth) { // to a 32-bit float (texture_plan.h)
+                                float d;
+                                if (!DepthTexel(p.header.components, in + lv.Offset(x, y, z), d))
+                                    return "a 32-bit float depth texture at " + Hex(p.header.address) + " with a value outside 0..1 or not a number (cannot be uploaded to D32_SFLOAT)";
+                                std::memcpy(o, &d, 4);
+                                o += 4;
+                            } else {
+                                std::memcpy(o, in + lv.Offset(x, y, z), lv.element_bytes);
+                                o += lv.element_bytes;
+                            }
+                        }
+                out += UploadBytes(p, lv);
             }
         VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ii.imageType = p.image_type;
@@ -108,7 +122,7 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
         vi.viewType = p.view_type;
         vi.format = p.format;
         vi.components = p.swizzle;
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, p.base_level, p.level_count, 0, l.layers};
+        vi.subresourceRange = {Aspect(p), p.base_level, p.level_count, 0, l.layers};
         if (VkResult r = f.vkCreateImageView(device, &vi, nullptr, &t.view); r) return failr("vkCreateImageView (texture)", r);
         auto sit = samplers.find(t.sampler_key);
         if (sit == samplers.end()) {
@@ -131,7 +145,7 @@ void TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags dst_stag
         b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         b.image = t.image;
-        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, l.levels, 0, l.layers};
+        b.subresourceRange = {Aspect(t.plan), 0, l.levels, 0, l.layers};
         f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
         std::vector<VkBufferImageCopy> regions;
         VkDeviceSize off = t.staging_offset;
@@ -140,10 +154,10 @@ void TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags dst_stag
                 const TextureLevel& lv = l.level[i];
                 VkBufferImageCopy c{};
                 c.bufferOffset = off;
-                c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, k, 1};
+                c.imageSubresource = {Aspect(t.plan), i, k, 1};
                 c.imageExtent = {lv.width, lv.height, lv.depth};
                 regions.push_back(c);
-                off += LevelBytes(lv);
+                off += UploadBytes(t.plan, lv);
             }
         f.vkCmdCopyBufferToImage(cmd, staging_.buffer, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<u32>(regions.size()), regions.data());
         b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;

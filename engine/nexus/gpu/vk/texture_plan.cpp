@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 
 #include "gpu/vk/formats.h"
 
@@ -14,15 +15,45 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, sha
     TextureHeader& h = out.header;
     h = DecodeTic(tic);
     out.storage = TextureComponents(h.components);
-    bool integer = false;
     std::string why;
-    out.format = TextureFormat(h, integer, why);
-    if (out.format == VK_FORMAT_UNDEFINED) return why;
-    const shader::AttrType want = !integer ? shader::AttrType::Float : h.r_type == 3 ? shader::AttrType::Sint : shader::AttrType::Uint;
-    if (want != kind) return "a texture whose integer or float format differs from the type the shader was compiled for";
-    if (h.depth_texture) return "depth textures (GPU step E4)";
-    if (use.shadow) return "depth-compare (shadow) sampling (GPU step E4)";
-    if (!TextureSwizzle(h, out.swizzle)) return "a texture component source the header does not define";
+    // Depth formats: which TIC component holds the depth (nouveau's nv50_formats.c: R, except G
+    // for Z24S8) and its data type (UNORM, FLOAT for the ZF32 forms)
+    int depth_comp = -1;
+    u32 depth_type = 0;
+    switch (h.components) {
+    case 0x3a: case 0x2a: case 0x2b: depth_comp = 0; depth_type = 2; break; // Z16, X8Z24, S8Z24
+    case 0x29: depth_comp = 1; depth_type = 2; break;                      // Z24S8
+    case 0x2f: case 0x30: depth_comp = 0; depth_type = 7; break;           // ZF32, ZF32_X24S8
+    default: break;
+    }
+    if (depth_comp >= 0) {
+        const u32 types[4] = {h.r_type, h.g_type, h.b_type, h.a_type};
+        if (types[depth_comp] != depth_type) return std::string("depth texture ") + out.storage.name + " whose depth component has another data type";
+        if (kind != shader::AttrType::Float) return "a depth texture sampled as an integer texture";
+        if (h.srgb) return "an sRGB depth texture";
+        out.depth = true;
+        out.format = VK_FORMAT_D32_SFLOAT;
+        // the header's sources may select the depth component or constants; Vulkan returns depth in R
+        VkComponentSwizzle s[4];
+        for (int i = 0; i < 4; ++i) {
+            const u32 src = h.source[i];
+            if (src == 2u + static_cast<u32>(depth_comp)) s[i] = VK_COMPONENT_SWIZZLE_R;
+            else if (src == 0) s[i] = VK_COMPONENT_SWIZZLE_ZERO;
+            else if (src == 6 || src == 7) s[i] = VK_COMPONENT_SWIZZLE_ONE;
+            else return std::string("a depth texture (") + out.storage.name + ") whose header selects the stencil or an unused component";
+        }
+        out.swizzle = {s[0], s[1], s[2], s[3]};
+        out.shadow = use.shadow;
+    } else {
+        if (h.depth_texture) return "a colour format with the header's DEPTH_TEXTURE bit set";
+        if (use.shadow) return "depth-compare (shadow) sampling of a colour texture";
+        bool integer = false;
+        out.format = TextureFormat(h, integer, why);
+        if (out.format == VK_FORMAT_UNDEFINED) return why;
+        const shader::AttrType want = !integer ? shader::AttrType::Float : h.r_type == 3 ? shader::AttrType::Sint : shader::AttrType::Uint;
+        if (want != kind) return "a texture whose integer or float format differs from the type the shader was compiled for";
+        if (!TextureSwizzle(h, out.swizzle)) return "a texture component source the header does not define";
+    }
     if (!h.normalized_coords) return "textures with unnormalised coordinates";
     if (h.mip_lod_bias || h.min_lod_clamp) return "texture header level bias or level clamp (format not confirmed)";
     if (!LayoutTexture(h, out.storage, out.layout, why)) return why;
@@ -69,13 +100,38 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, sha
     dev.fn().vkGetPhysicalDeviceFormatProperties(dev.physical(), out.format, &fp);
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
         return std::string("the Vulkan device cannot sample texture format ") + out.storage.name;
+    if (out.depth) {
+        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_DST_BIT)) return "the Vulkan device cannot upload 32-bit float depth textures";
+        out.depth_linear = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+    }
     return {};
+}
+
+bool DepthTexel(u32 c, const u8* p, float& out) {
+    u32 w = 0;
+    switch (c) {
+    case 0x3a: { u16 v; std::memcpy(&v, p, 2); out = v / 65535.0f; return true; }        // Z16
+    case 0x2a: case 0x2b: std::memcpy(&w, p, 4); out = (w & 0xFFFFFF) / 16777215.0f; return true; // X8Z24, S8Z24: depth 23:0
+    case 0x29: std::memcpy(&w, p, 4); out = (w >> 8) / 16777215.0f; return true;      // Z24S8: depth 31:8
+    case 0x2f: case 0x30: std::memcpy(&out, p, 4); return out >= 0.0f && out <= 1.0f; // ZF32 (first word): only 0..1 uploads to D32_SFLOAT
+    default: return false;
+    }
 }
 
 std::string PlanSampler(const u32 tsc[8], const TexturePlan& tex, const Capabilities& caps, VkSamplerCreateInfo& out) {
     const SamplerState s = DecodeTsc(tsc);
     out = VkSamplerCreateInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-    if (s.depth_compare) return "depth-compare samplers (GPU step E4)";
+    // depth comparison: the shader's comparing sample (TEX.DC and the like) and the sampler's
+    // DEPTH_COMPARE must agree (what the hardware does when they do not is not known); the TSC's
+    // DEPTH_COMPARE_FUNC 0..7 (never, less, equal, lequal, greater, notequal, gequal, always) is
+    // Vulkan's VkCompareOp order
+    if (s.depth_compare != tex.shadow)
+        return s.depth_compare ? "a depth-compare sampler used without a comparing sample" : "a comparing sample with a sampler whose DEPTH_COMPARE is off";
+    if (s.depth_compare) {
+        if (!tex.depth) return "depth comparison on a colour texture";
+        out.compareEnable = VK_TRUE;
+        out.compareOp = static_cast<VkCompareOp>(s.compare_func & 7);
+    }
     if (s.reduction) return "min/max reduction samplers";
     if (s.force_unnormalized) return "samplers forcing unnormalised coordinates";
     auto filter = [](u32 f, VkFilter& o) { if (f == 1) { o = VK_FILTER_NEAREST; return true; } if (f == 2 || f == 3) { o = VK_FILTER_LINEAR; return true; } return false; };
@@ -99,6 +155,8 @@ std::string PlanSampler(const u32 tsc[8], const TexturePlan& tex, const Capabili
     case 3: out.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR; break;
     default: return "mip filter " + std::to_string(s.mip_filter);
     }
+    if (tex.depth && !tex.depth_linear && (out.magFilter == VK_FILTER_LINEAR || out.minFilter == VK_FILTER_LINEAR || out.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR))
+        return "linear filtering of a depth texture (the Vulkan device does not filter D32_SFLOAT)";
     // Filtering across cube faces: Vulkan always filters seamlessly. Of the header's
     // CUBEMAP_INTERFACE_FILTERING modes, AUTO_SPAN_SEAM and AUTO_CROSS_SEAM are taken to be seamless;
     // USE_WRAP and OVERRIDE_WRAP are refused with linear filtering (nearest sampling never crosses).

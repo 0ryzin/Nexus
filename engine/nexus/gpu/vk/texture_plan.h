@@ -23,7 +23,15 @@ struct TexturePlan {
     VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
     u32 base_level = 0, level_count = 1;
     bool cube = false;     // a cube map (six layers: +X, -X, +Y, -Y, +Z, -Z)
+    // Depth textures (TIC Z16, Z24S8, X8Z24, S8Z24, ZF32, ZF32_X24S8): a VK_FORMAT_D32_SFLOAT image
+    // with the depth converted on upload (DepthTexel), sampled through its depth aspect.
+    bool depth = false;
+    bool shadow = false;       // the shader samples it with a depth comparison
+    bool depth_linear = false; // the device filters D32_SFLOAT linearly
 };
+
+// The depth of one texel of a depth texture (TIC components `c`) as a float in 0..1, or false.
+bool DepthTexel(u32 c, const u8* texel, float& out);
 
 // Plans the texture for a shader binding of type `use`. Returns an empty string, or why not.
 // `kind` is how the compiled shader samples it (float, or a signed or unsigned integer type).

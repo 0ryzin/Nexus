@@ -744,6 +744,128 @@ int main() {
         CHECK(sem == 0xC0FFEE && renderer.dispatches() == 1, "compute: QMD semaphore release (%x)", sem);
     }
 
+    { // 22b: depth textures (docs/stage2/RENDERER.md, "Depth textures"). (a) 8x8 threads fetch (TLDS.LZ) texel
+      // (x, y) of a block-linear depth texture in each of S8Z24, Z24S8, Z16 and ZF32 and store the depth as
+      // a float; (b) TEXS 2D shadow (level zero) at the centre of a texture of depth 0x800000 / 0xFFFFFF with
+      // LEQUAL and one reference per thread; (c) refusals: a header selecting the stencil, a comparing
+      // sample with DEPTH_COMPARE off, and a float depth outside 0..1.
+        using shader_programs::Top;
+        auto R = [](u32 top, u32 rd, u32 ra, u32 rb) { return Top(top) | rd | (u64{ra} << 8) | (u64{rb} << 20) | (u64{7} << 16); };
+        auto s2r = [](u32 rd, u32 sr) { return Top(0xf0c8) | rd | (u64{sr} << 20) | (u64{7} << 16); };
+        auto i32 = [](u32 rd, u32 ra, u32 imm) { return Top(0x1c00) | rd | (u64{ra} << 8) | (u64{imm} << 20) | (u64{7} << 16); };
+        auto mem = [](u32 top, u32 r, u32 ra, u32 off) { return Top(top) | r | (u64{ra} << 8) | (u64{off & 0xFFFFFF} << 20) | (u64{7} << 16) | (u64{1} << 45); };
+        shader_asm::Asm fa;
+        fa.Emit(s2r(0, 0x21)); fa.Emit(s2r(1, 0x22));
+        fa.Emit((0xdaull << 56) | (2ull << 53) | (4ull << 50) | (3ull << 36) | (6ull << 28) | (1ull << 20) | (0ull << 8) | 4 | (7ull << 16)); // TLDS.LZ 2D: r4..r7
+        fa.Emit(R(0x5c18, 8, 1, 0) | (u64{3} << 39));   // r8 = y * 8 + x
+        fa.Emit(R(0x5c18, 8, 8, 0xFF) | (u64{2} << 39)); // r8 *= 4
+        fa.Emit(shader_programs::Ldc(10, 0, 0)); fa.Emit(shader_programs::Ldc(11, 0, 4));
+        fa.Emit(R(0x5c10, 10, 10, 8));
+        fa.Emit(mem(0xeedc, 4, 10, 0));                  // STG.E [r10] = depth
+        fa.Exit();
+        shader_asm::Asm sa;
+        sa.Emit(s2r(3, 0x21));
+        sa.Emit(R(0x5c18, 8, 3, 0xFF) | (u64{2} << 39)); // r8 = tid * 4
+        sa.Emit(shader_programs::Ldc(12, 0, 0)); sa.Emit(shader_programs::Ldc(13, 0, 4));
+        sa.Emit(R(0x5c10, 12, 12, 8));
+        sa.Emit(mem(0xeed4, 2, 12, 0));                  // r2 = reference (in[tid])
+        sa.Mov32i(0, std::bit_cast<u32>(0.5f)); sa.Mov32i(1, std::bit_cast<u32>(0.5f));
+        sa.Emit((0xd8ull << 56) | (6ull << 53) | (0ull << 50) | (3ull << 36) | (0xFFull << 28) | (2ull << 20) | (0ull << 8) | 4 | (7ull << 16)); // TEXS.LZ 2D shadow: r4
+        sa.Emit(mem(0xeedc, 4, 12, 256));                // out[tid] = result
+        sa.Exit();
+        const auto fetch_prog = fa.Finish(), shadow_prog = sa.Finish();
+        constexpr u64 kQmd = kGpu + 0xF9000, kOut = kGpu + 0xC8000;
+        auto launch = [&](Rig& r, const std::vector<u64>& words, const tic_tsc::Words& tic, const tic_tsc::Words& tsc, u32 bx, u32 by) {
+            r.Put(kRegion + 0x800, words.data(), words.size() * 8);
+            const u64 ptr = kOut;
+            r.Put(kCbuf + 0x300, &ptr, 8);
+            const u32 handle_word = 5u | (7u << 20);
+            r.Put(kCbuf + 0x200 + 3 * 4, &handle_word, 4);
+            r.Put(kTicPool + 5 * 32, tic.w, 32);
+            r.Put(kTscPool + 7 * 32, tsc.w, 32);
+            u32 qmd[64] = {};
+            auto set = [&qmd](u32 hi, u32 lo, u32 v) { for (u32 b = lo; b <= hi; ++b) { const u32 bit = (v >> (b - lo)) & 1u; qmd[b / 32] = (qmd[b / 32] & ~(1u << (b % 32))) | (bit << (b % 32)); } };
+            set(583, 580, 1); set(579, 576, 7); set(287, 256, 0x800);
+            set(415, 384, 1); set(431, 416, 1); set(447, 432, 1);
+            set(607, 592, bx); set(623, 608, by); set(639, 624, 1);
+            set(640, 640, 1); set(959, 928, u32(kCbuf + 0x300)); set(967, 960, u32((kCbuf + 0x300) >> 32)); set(991, 975, 0x100);
+            set(642, 642, 1); set(959 + 128, 928 + 128, u32(kCbuf + 0x200)); set(967 + 128, 960 + 128, u32((kCbuf + 0x200) >> 32)); set(991 + 128, 975 + 128, 0x100);
+            r.Put(kQmd, qmd, sizeof qmd);
+            r.IncSub(1, 0x000, {0xB1C0});
+            r.IncSub(1, 0x1608, {u32(kRegion >> 32), u32(kRegion)});
+            r.IncSub(1, 0x2608, {2});
+            r.IncSub(1, 0x1574, {u32(kTicPool >> 32), u32(kTicPool), 15});
+            r.IncSub(1, 0x155C, {u32(kTscPool >> 32), u32(kTscPool), 15});
+            r.IncSub(1, 0x02B4, {u32(kQmd >> 8)});
+            r.IncSub(1, 0x02BC, {3});
+            return r.Submit(gap);
+        };
+        // a depth texture header: depth from R (from G for Z24S8), then 0, 0, 1
+        auto depth_tic = [&](u32 comps, u32 type, u32 w, u32 h, u32 depth_src) {
+            auto t = tic_tsc::BlockLinear(comps, type, kTexture, w, h, 1, 0);
+            t.Set(21, 19, depth_src).Set(24, 22, 0).Set(27, 25, 0).Set(30, 28, 7);
+            return t;
+        };
+        const auto nearest = tic_tsc::Sampler(1, 1, 1);
+        struct F { u32 comps, bytes, src; const char* name; };
+        for (const F fm : {F{0x2b, 4, 2, "S8Z24"}, F{0x29, 4, 3, "Z24S8"}, F{0x3a, 2, 2, "Z16"}, F{0x2f, 4, 2, "ZF32"}}) {
+            const BlockLinear tl{8 * fm.bytes, 8, 1, 0, 0};
+            std::vector<u8> tex(tl.size());
+            std::vector<float> want(64);
+            for (u32 y = 0; y < 8; ++y)
+                for (u32 x = 0; x < 8; ++x) {
+                    const u32 i = y * 8 + x;
+                    u32 w = 0;
+                    if (fm.comps == 0x2b) { const u32 d = i * 262143u; w = d | (0xA5u << 24); want[i] = d / 16777215.0f; }       // stencil 0xA5 above
+                    else if (fm.comps == 0x29) { const u32 d = i * 262143u; w = (d << 8) | 0x5Au; want[i] = d / 16777215.0f; } // stencil 0x5A below
+                    else if (fm.comps == 0x3a) { const u32 d = i * 1000u; w = d; want[i] = d / 65535.0f; }
+                    else { const float d = i / 63.0f; std::memcpy(&w, &d, 4); want[i] = d; }
+                    std::memcpy(&tex[tl.Offset(x * fm.bytes, y)], &w, fm.bytes);
+                }
+            Rig r(&renderer);
+            r.Put(kTexture, tex.data(), tex.size());
+            std::vector<float> out(64, -1.0f);
+            r.Put(kOut, out.data(), 256);
+            const bool ok = launch(r, fetch_prog, depth_tic(fm.comps, fm.comps == 0x2f ? 7 : 2, 8, 8, fm.src), nearest, 8, 8);
+            r.Get(kOut, out.data(), 256);
+            int bad = 0;
+            for (u32 i = 0; i < 64; ++i) bad += out[i] != want[i];
+            CHECK(ok && bad == 0, "depth texture %s fetched: %s (%d differ; texel 9: %g, want %g)", fm.name, gap.c_str(), bad, out[9], want[9]);
+        }
+        { // (b) shadow sampling, LEQUAL: reference <= texel (0.50000003) passes
+            const BlockLinear tl{4 * 4, 4, 1, 0, 0};
+            std::vector<u8> tex(tl.size());
+            for (u32 y = 0; y < 4; ++y)
+                for (u32 x = 0; x < 4; ++x) { const u32 w = 0x800000u | (0xFFu << 24); std::memcpy(&tex[tl.Offset(x * 4, y)], &w, 4); }
+            Rig r(&renderer);
+            r.Put(kTexture, tex.data(), tex.size());
+            const float refs[8] = {0.25f, 0.75f, 0.0f, 1.0f, 0.4999f, 0.5001f, -1.0f, 2.0f};
+            r.Put(kOut, refs, sizeof refs);
+            auto cmp = nearest;
+            cmp.Set(9, 9, 1).Set(12, 10, 3); // DEPTH_COMPARE, LEQUAL
+            const bool ok = launch(r, shadow_prog, depth_tic(0x2b, 2, 4, 4, 2), cmp, 8, 1);
+            float res[8] = {};
+            r.Get(kOut + 256, res, sizeof res);
+            const float want[8] = {1, 0, 1, 0, 1, 0, 1, 0};
+            int bad = 0;
+            for (int i = 0; i < 8; ++i) bad += res[i] != want[i];
+            CHECK(ok && bad == 0, "depth compare LEQUAL: %s (%d differ: %g %g %g %g %g %g %g %g)", gap.c_str(), bad, res[0], res[1], res[2], res[3], res[4], res[5], res[6], res[7]);
+        }
+        { // (c) refusals
+            Rig r1(&renderer);
+            CHECK(!launch(r1, fetch_prog, depth_tic(0x2b, 2, 8, 8, 3), nearest, 8, 8) && gap.find("stencil") != std::string::npos,
+                  "depth texture: a header selecting the stencil refused: %s", gap.c_str());
+            Rig r2(&renderer);
+            CHECK(!launch(r2, shadow_prog, depth_tic(0x2b, 2, 4, 4, 2), nearest, 8, 1) && gap.find("DEPTH_COMPARE") != std::string::npos,
+                  "depth texture: a comparing sample with DEPTH_COMPARE off refused: %s", gap.c_str());
+            Rig r3(&renderer);
+            const float two = 2.0f;
+            r3.Put(kTexture, &two, 4);
+            CHECK(!launch(r3, fetch_prog, depth_tic(0x2f, 7, 8, 8, 2), nearest, 8, 8) && gap.find("outside 0..1") != std::string::npos,
+                  "depth texture: a float depth outside 0..1 refused: %s", gap.c_str());
+        }
+    }
+
     { // 23: device limits for compute launches (gpu/vk/limits.h). The device's own limits are used:
       // shared memory of exactly maxComputeSharedMemorySize runs (in-range stores, loads and atomics;
       // out-of-range ones read 0 and are skipped), one word more is refused; a block of more than

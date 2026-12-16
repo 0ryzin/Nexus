@@ -91,6 +91,13 @@ TextureStorage TextureComponents(u32 c) {
     case 0x26: return {"DXT45", 16, 4, 4};
     case 0x27: return {"DXN1", 8, 4, 4};
     case 0x28: return {"DXN2", 16, 4, 4};
+    // depth formats (names list the highest bits first: docs/stage2/RENDERER.md, "Depth format bit order")
+    case 0x29: return {"Z24S8", 4};
+    case 0x2a: return {"X8Z24", 4};
+    case 0x2b: return {"S8Z24", 4};
+    case 0x2f: return {"ZF32", 4};
+    case 0x30: return {"ZF32_X24S8", 8};
+    case 0x3a: return {"Z16", 2};
     case 0x10: return {"BC6H_SF16", 16, 4, 4};
     case 0x11: return {"BC6H_UF16", 16, 4, 4};
     case 0x17: return {"BC7U", 16, 4, 4};
