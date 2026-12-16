@@ -1,44 +1,104 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Guest global memory for shaders (LDG/STG/ATOM/RED): the buffers behind the programs' base
-// pointers (traced at compile time to constant-buffer words, gpu/shader/global_bases.h), each made
-// available from the pointer to the end of its GPU mapping, at most 64 MiB, with overlapping
-// windows merged; host copies with device addresses, the translation table the shaders read
-// ({ uvec4 header (x: count); u64 e[193] }: range k at e[3k..3k+2] = guest base, size, host
-// address; e[192] a scratch area for addresses outside every range), and the write-back after
-// programs that store. Shared by draws and compute launches. Original NEXUS code.
+// Guest global memory for shaders (LDG/STG/ATOM/RED). Original NEXUS code.
+//
+// Shaders translate a guest GPU address through a table (gpu/shader/spirv.cpp,
+// EmitTranslateFunction): { uvec4 header (x: range count); u64 e[] }: e[0] the scratch area's host
+// address (for addresses in no range), then range k at e[1 + 3k .. 3 + 3k] = guest base, size, host
+// device address, sorted by base, not overlapping. Two ways to fill it:
+//
+// - GuestMemoryView (when the device has VK_EXT_external_memory_host): guest memory is used in
+//   place. Every GPU mapping is resolved to the host allocations behind it (GuestMemory::HostRuns),
+//   each allocation is imported once (in pieces up to maxMemoryAllocationSize), and the table lists
+//   every host-backed run of every mapping. Nothing is copied: what shaders write is in guest
+//   memory when the work finishes. Any address in any mapping works, whether or not the compiler
+//   traced it to a base pointer, and accesses cross from one mapping or buffer into the next. The
+//   table is rebuilt only when the GPU address space or a guest memory's mappings changed.
+// - Copies (no host import): for each base pointer the compiler traced (gpu/shader/global_bases.h),
+//   the whole GPU mapping that contains it is copied to a device buffer before the work and back
+//   after work that stores. There is no fixed size cap; a mapping larger than the device's
+//   maxMemoryAllocationSize is refused with both sizes named.
 #pragma once
 
+#include <map>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "common/guest_memory.h"
 #include "gpu/renderer.h"
 #include "gpu/vk/device.h"
 
 namespace nexus::gpu::vk {
 
+class GuestMemoryView {
+public:
+    explicit GuestMemoryView(Device& dev) : dev_(dev) {}
+    ~GuestMemoryView();
+    GuestMemoryView(const GuestMemoryView&) = delete;
+    GuestMemoryView& operator=(const GuestMemoryView&) = delete;
+
+    bool available() const { return dev_.caps().host_import; }
+    // Brings the table up to date with `as`. The scratch area is cleared every time.
+    std::string Prepare(AddressSpace& as);
+    VkDescriptorBufferInfo table() const { return {table_.buffer, 0, table_.size}; }
+
+    struct Stats {
+        u64 rebuilds = 0;       // times the table was built
+        u64 ranges = 0;         // ranges in the current table
+        u64 imports = 0;        // imported pieces of host allocations held now
+        u64 imported_bytes = 0; // their total size (host memory, not copies)
+    };
+    Stats stats() const;
+    // Drops every import and the table (the next Prepare starts again).
+    void Reset();
+
+private:
+    struct Import {
+        Device::Buffer buf;
+        std::shared_ptr<const void> owner; // keeps the host allocation alive while it is imported
+        bool used = false;
+    };
+    std::string Rebuild(AddressSpace& as);
+
+    Device& dev_;
+    std::map<std::pair<const u8*, u64>, Import> imports_; // (allocation, piece offset)
+    const AddressSpace* as_ = nullptr;
+    u64 as_generation_ = 0;
+    std::vector<std::pair<const nexus::GuestMemory*, u64>> memory_generations_;
+    Device::Buffer table_, scratch_;
+    u64 ranges_ = 0, rebuilds_ = 0;
+};
+
+// The global memory of one operation (a draw or a compute launch), through the view when it is
+// available, otherwise through copies.
 class GlobalWindows {
 public:
-    explicit GlobalWindows(Device& dev) : dev_(dev) {}
+    GlobalWindows(Device& dev, GuestMemoryView* view) : dev_(dev), view_(view && view->available() ? view : nullptr) {}
     ~GlobalWindows() { Destroy(); }
     GlobalWindows(const GlobalWindows&) = delete;
     GlobalWindows& operator=(const GlobalWindows&) = delete;
 
     // Adds the base pointers of one program, read from its bound constant buffers.
     std::string Add(const shader::CompiledShader& sh, const ConstantBufferBinding* cbufs, AddressSpace& as);
-    // Merges the windows, copies guest memory into host buffers and fills the table.
+    // The view: brings it up to date. Copies: copies the mappings into host-visible buffers.
     std::string Create(AddressSpace& as);
-    std::string WriteBack(AddressSpace& as) const; // when writes(): host copies back to guest memory
+    // After the work: copies back (copies), or tells the guest memories' observers which mappings
+    // may have changed (the view). Only when writes().
+    std::string WriteBack(AddressSpace& as) const;
     void Destroy();
 
+    bool in_place() const { return view_ != nullptr; }
     bool empty() const { return !used_; }
     bool writes() const { return writes_; }
-    VkDescriptorBufferInfo table() const { return {table_.buffer, 0, kTableBytes}; }
-    static constexpr VkDeviceSize kTableBytes = 16 + 193 * 8;
+    VkDescriptorBufferInfo table() const { return view_ ? view_->table() : VkDescriptorBufferInfo{table_.buffer, 0, table_.size}; }
 
 private:
     struct Range { u64 base = 0, size = 0; Device::Buffer buf; };
     Device& dev_;
-    std::vector<Range> ranges_;
+    GuestMemoryView* view_;
+    std::vector<Range> ranges_;  // copies: mappings to copy; view: mappings to notify
+    bool notify_all_ = false;    // view: a store through a pointer that was not traced
     Device::Buffer table_, scratch_;
     bool used_ = false, writes_ = false;
 };

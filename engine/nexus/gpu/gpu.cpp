@@ -111,6 +111,7 @@ u64 AddressSpace::Map(std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u64 siz
         reservations_[gpu_addr].auto_for_map = true;
     }
     mappings_[gpu_addr] = {size, std::move(memory), cpu_addr, kind};
+    generation_ = NextMapGeneration();
     return gpu_addr;
 }
 
@@ -118,6 +119,7 @@ bool AddressSpace::Unmap(u64 gpu_addr) {
     auto it = mappings_.find(gpu_addr);
     if (it == mappings_.end()) return false;
     mappings_.erase(it);
+    generation_ = NextMapGeneration();
     auto r = reservations_.find(gpu_addr);
     if (r != reservations_.end() && r->second.auto_for_map) reservations_.erase(r);
     return true;

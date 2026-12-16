@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "common/host_alloc.h"
 #include "gpu/gpu.h"
 
 namespace nexus::gpu::vk {
@@ -16,58 +17,197 @@ std::string Hex(u64 v) {
     std::snprintf(b, sizeof b, "0x%llX", static_cast<unsigned long long>(v));
     return b;
 }
+constexpr VkDeviceSize kScratchBytes = 64 * 1024;
+// Bytes of a table with `n` ranges (always room for one: the shaders read e[1..3] when it is empty).
+VkDeviceSize TableBytes(size_t n) { return 16 + 8 * (1 + 3 * std::max<size_t>(n, 1)); }
+
+struct Entry { u64 base, size, host; };
+
+// Writes the header, the scratch address and the sorted entries.
+void FillTable(void* map, u64 scratch, std::vector<Entry>& e) {
+    std::sort(e.begin(), e.end(), [](const Entry& a, const Entry& b) { return a.base < b.base; });
+    const u32 header[4] = {static_cast<u32>(e.size()), 0, 0, 0};
+    std::memcpy(map, header, 16);
+    u64* t = reinterpret_cast<u64*>(static_cast<u8*>(map) + 16);
+    t[0] = scratch;
+    t[1] = t[2] = t[3] = 0;
+    for (size_t k = 0; k < e.size(); ++k) {
+        t[1 + 3 * k] = e[k].base;
+        t[2 + 3 * k] = e[k].size;
+        t[3 + 3 * k] = e[k].host;
+    }
+}
 } // namespace
+
+// ---- the view --------------------------------------------------------------------------------
+
+GuestMemoryView::~GuestMemoryView() { Reset(); }
+
+void GuestMemoryView::Reset() {
+    for (auto& [key, imp] : imports_) dev_.DestroyBuffer(imp.buf); // the memory is released before its owner
+    imports_.clear();
+    dev_.DestroyBuffer(table_);
+    dev_.DestroyBuffer(scratch_);
+    as_ = nullptr;
+    as_generation_ = 0;
+    memory_generations_.clear();
+    ranges_ = 0;
+}
+
+GuestMemoryView::Stats GuestMemoryView::stats() const {
+    Stats s;
+    s.rebuilds = rebuilds_;
+    s.ranges = ranges_;
+    s.imports = imports_.size();
+    for (const auto& [key, imp] : imports_) s.imported_bytes += imp.buf.size;
+    return s;
+}
+
+std::string GuestMemoryView::Prepare(AddressSpace& as) {
+    std::string why;
+    if (!scratch_.buffer) {
+        if (!dev_.CreateBuffer(kScratchBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true, scratch_, why)) return why;
+    }
+    std::memset(scratch_.map, 0, scratch_.size);
+    // the same address space, unchanged, with unchanged guest memories: the table stands
+    bool same = as_ == &as && as_generation_ == as.generation() && table_.buffer;
+    if (same) {
+        for (const auto& [mem, gen] : memory_generations_)
+            if (mem->MapGeneration() != gen) { same = false; break; }
+    }
+    if (same) return {};
+    return Rebuild(as);
+}
+
+std::string GuestMemoryView::Rebuild(AddressSpace& as) {
+    ++rebuilds_;
+    const Capabilities& caps = dev_.caps();
+    // pieces: the largest multiple of the allocation alignment the device allocates at once
+    u64 piece = std::min<u64>(caps.max_allocation ? caps.max_allocation : (u64{256} << 20), u64{256} << 20);
+    piece &= ~(kHostAllocationAlign - 1);
+    if (!piece) return "the device's maxMemoryAllocationSize is smaller than one host allocation unit";
+
+    for (auto& [key, imp] : imports_) imp.used = false;
+    memory_generations_.clear();
+    std::vector<Entry> entries;
+    std::vector<HostRun> runs;
+    for (const auto& [gpu_base, m] : as.mappings()) {
+        // the generation is read before the runs: a change while they are read rebuilds next time
+        const GuestMemory* mem = m.memory.get();
+        if (std::none_of(memory_generations_.begin(), memory_generations_.end(), [mem](const auto& p) { return p.first == mem; }))
+            memory_generations_.push_back({mem, m.memory->MapGeneration()});
+        runs.clear();
+        if (!m.memory->HostRuns(m.cpu_addr, m.size, runs))
+            return "global memory: the guest memory behind the GPU mapping at " + Hex(gpu_base) + " cannot be used in place";
+        for (const HostRun& r : runs) {
+            if (!r.alloc || reinterpret_cast<uintptr_t>(r.alloc) % kHostAllocationAlign || r.alloc_size % kHostAllocationAlign)
+                return "global memory: a guest allocation behind the GPU mapping at " + Hex(gpu_base) + " is not aligned for import";
+            // split the run at piece boundaries; import each piece once
+            u64 off = static_cast<u64>(r.host - r.alloc), left = r.size, guest = gpu_base + (r.addr - m.cpu_addr);
+            while (left) {
+                const u64 p0 = off / piece * piece, psize = std::min(piece, r.alloc_size - p0);
+                const u64 n = std::min(left, p0 + psize - off);
+                Import& imp = imports_[{r.alloc, p0}];
+                if (!imp.buf.buffer) {
+                    std::string why;
+                    if (!dev_.ImportHost(r.alloc + p0, psize, imp.buf, why)) {
+                        imports_.erase({r.alloc, p0});
+                        return "global memory: importing guest memory: " + why;
+                    }
+                    imp.owner = r.owner ? r.owner : std::shared_ptr<const void>(m.memory);
+                }
+                imp.used = true;
+                entries.push_back({guest, n, imp.buf.address + (off - p0)});
+                off += n;
+                left -= n;
+                guest += n;
+            }
+        }
+    }
+    // pieces no mapping uses any more: the memory is released, then the owner
+    for (auto it = imports_.begin(); it != imports_.end();) {
+        if (it->second.used) { ++it; continue; }
+        dev_.DestroyBuffer(it->second.buf);
+        it = imports_.erase(it);
+    }
+    const VkDeviceSize bytes = TableBytes(entries.size());
+    if (table_.size < bytes) {
+        dev_.DestroyBuffer(table_);
+        std::string why;
+        if (!dev_.CreateBuffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, table_, why)) return why;
+    }
+    FillTable(table_.map, scratch_.address, entries);
+    ranges_ = entries.size();
+    as_ = &as;
+    as_generation_ = as.generation();
+    return {};
+}
+
+// ---- one operation ---------------------------------------------------------------------------
 
 std::string GlobalWindows::Add(const shader::CompiledShader& sh, const ConstantBufferBinding* cbufs, AddressSpace& as) {
     if (!sh.uses_global) return {};
     used_ = true;
     writes_ |= sh.global_writes;
+    if (view_ && !sh.global_unresolved.empty()) notify_all_ = true; // stores anywhere: every mapping is told
     for (auto [slot, off] : sh.global_bases) {
         const ConstantBufferBinding& cb = cbufs[slot];
+        u64 addr = 0, mbase = 0;
+        const bool readable = cb.valid && u64{off} + 8 <= cb.size && as.Read(cb.address + off, &addr, 8);
+        const AddressSpace::Mapping* m = readable ? as.Find(addr, &mbase) : nullptr;
+        if (view_) { // only for the notification: any address works through the view
+            if (m) ranges_.push_back({mbase, m->size, {}});
+            else notify_all_ = true;
+            continue;
+        }
         if (!cb.valid || u64{off} + 8 > cb.size) return "a global memory base pointer outside its constant buffer (c[" + std::to_string(slot) + "][" + Hex(off) + "])";
-        u64 addr = 0;
-        if (!as.Read(cb.address + off, &addr, 8)) return "the constant buffer holding a global memory base pointer is in unmapped GPU memory";
-        u64 mbase = 0;
-        const AddressSpace::Mapping* m = as.Find(addr, &mbase);
+        if (!readable) return "the constant buffer holding a global memory base pointer is in unmapped GPU memory";
         if (!m) return "a global memory base pointer (" + Hex(addr) + ") into unmapped GPU memory";
-        ranges_.push_back({addr, std::min<u64>(mbase + m->size - addr, 64ull << 20), {}});
+        ranges_.push_back({mbase, m->size, {}}); // the whole mapping: accesses before and after the pointer
     }
     return {};
 }
 
 std::string GlobalWindows::Create(AddressSpace& as) {
     if (!used_) return {};
+    if (view_) return view_->Prepare(as);
     std::sort(ranges_.begin(), ranges_.end(), [](const Range& a, const Range& b) { return a.base < b.base; });
-    std::vector<Range> merged;
-    for (const Range& r : ranges_) {
-        if (!merged.empty() && r.base < merged.back().base + merged.back().size)
-            merged.back().size = std::max(merged.back().size, r.base + r.size - merged.back().base);
-        else merged.push_back(r);
-    }
+    std::vector<Range> merged; // mappings do not overlap: equal ones are merged
+    for (const Range& r : ranges_)
+        if (merged.empty() || r.base >= merged.back().base + merged.back().size) merged.push_back(r);
     ranges_.swap(merged);
-    if (ranges_.size() > 64) return "more than 64 global memory buffers in one operation";
     std::string why;
-    if (!dev_.CreateBuffer(kTableBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, table_, why)) return why;
-    if (!dev_.CreateBuffer(64 * 1024, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true, scratch_, why)) return why;
-    std::memset(table_.map, 0, kTableBytes);
+    const u64 max = dev_.caps().max_allocation;
+    for (const Range& r : ranges_)
+        if (max && r.size > max)
+            return "global memory: the GPU mapping at " + Hex(r.base) + " is " + std::to_string(r.size) + " bytes, more than the device's maxMemoryAllocationSize (" +
+                   std::to_string(max) + "), and the device cannot use guest memory in place (VK_EXT_external_memory_host)";
+    if (!dev_.CreateBuffer(TableBytes(ranges_.size()), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, table_, why)) return why;
+    if (!dev_.CreateBuffer(kScratchBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true, scratch_, why)) return why;
     std::memset(scratch_.map, 0, scratch_.size);
-    const u32 header[4] = {static_cast<u32>(ranges_.size()), 0, 0, 0};
-    std::memcpy(table_.map, header, 16);
-    u64* e = reinterpret_cast<u64*>(static_cast<u8*>(table_.map) + 16);
-    for (size_t k = 0; k < ranges_.size(); ++k) {
-        Range& r = ranges_[k];
-        if (!dev_.CreateBuffer(r.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true, r.buf, why)) return why;
+    std::vector<Entry> entries;
+    for (Range& r : ranges_) {
+        if (!dev_.CreateBuffer(r.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true, r.buf, why))
+            return "global memory: a copy of the " + std::to_string(r.size) + "-byte GPU mapping at " + Hex(r.base) + ": " + why;
         if (!as.Read(r.base, r.buf.map, r.size)) return "a global memory buffer is in unmapped GPU memory";
-        e[3 * k] = r.base;
-        e[3 * k + 1] = r.size;
-        e[3 * k + 2] = r.buf.address;
+        entries.push_back({r.base, r.size, r.buf.address});
     }
-    e[192] = scratch_.address;
+    FillTable(table_.map, scratch_.address, entries);
     return {};
 }
 
 std::string GlobalWindows::WriteBack(AddressSpace& as) const {
     if (!writes_) return {};
+    if (view_) { // the data is already in guest memory; observers (such as a code cache) are told
+        auto tell = [](const AddressSpace::Mapping& m) { m.memory->NotifyDeviceWrite(m.cpu_addr, m.size); };
+        if (notify_all_) {
+            for (const auto& [base, m] : as.mappings()) tell(m);
+        } else {
+            for (const Range& r : ranges_)
+                if (const AddressSpace::Mapping* m = as.Find(r.base)) tell(*m);
+        }
+        return {};
+    }
     for (const Range& r : ranges_)
         if (!as.Write(r.base, r.buf.map, r.size)) return "a global memory buffer could not be written back";
     return {};

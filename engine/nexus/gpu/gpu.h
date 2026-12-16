@@ -87,6 +87,10 @@ public:
     // Copies through the mappings. False if part of the range is not mapped.
     bool Read(u64 gpu_addr, void* dst, size_t n) const;
     bool Write(u64 gpu_addr, const void* src, size_t n) const;
+    // Every mapping by GPU address, and a number that changes whenever one is added or removed
+    // (for caches of what the mappings resolve to). Generations are unique across address spaces.
+    const std::map<u64, Mapping>& mappings() const { return mappings_; }
+    u64 generation() const { return generation_; }
 
 private:
     struct Reservation { u64 size = 0; u32 page_size = 0; bool auto_for_map = false; };
@@ -96,6 +100,7 @@ private:
     bool initialized_ = false;
     std::map<u64, Reservation> reservations_;
     std::map<u64, Mapping> mappings_;
+    u64 generation_ = NextMapGeneration(); // unique in the process (common/guest_memory.h)
 };
 
 // A GPFIFO entry (clb06f.h NVB06F_GP_ENTRY0/1): entry0 bit 0 FETCH (conditional), bits 31:2 GET

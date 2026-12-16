@@ -112,19 +112,45 @@ registers (`DrawCall::regs`). The renderer then carries out these steps for each
     - A program that writes no alpha fails the test.
     - These NaN and no-alpha rules are NEXUS's choices; they are not confirmed.
 14. **Global memory (E3).**
-    - When a program is compiled, every LDG/STG/ATOM/RED address is traced back, through
-      registers and across blocks (`gpu/shader/global_bases.cpp`), to a 64-bit base pointer the
-      program read from a constant buffer (low word at offset o, high word at o + 4), plus
-      offsets. Untraceable accesses make the draw stop with a gap that names the instruction.
-    - At the draw, each base pointer is read from the bound constant buffer. Its guest buffer is
-      made available from the pointer to the end of its GPU mapping, at most 64 MiB.
-      Overlapping windows are merged. Each window gets a host buffer with a device address, and
-      the shaders' translation table lists it.
-    - After a draw whose programs store or use atomics, the windows are written back to guest
-      memory.
-    - **Known limitation:** an access more than 64 MiB past its base pointer reads and writes the
-      scratch area, not guest memory. This is bounded and documented, but wrong for such
-      accesses.
+    - Shaders translate each guest GPU address through a table, `gpu/vk/global_memory.h`. The
+      table lists guest base, size and host device address per range, sorted by base, and is
+      searched by binary search, with no fixed number of ranges. An address in no range goes to
+      a scratch area: loads and atomics there give 0, and stores there are dropped.
+    - **In place (since 16 Dec 2026), when the device has `VK_EXT_external_memory_host`:**
+      `GuestMemoryView` uses guest memory where it is, with no copies and no window.
+      - Every GPU mapping is resolved to the host allocations behind it
+        (`GuestMemory::HostRuns`; the memory manager's blocks are 64 KiB-aligned for this).
+      - Each allocation is imported once, in pieces of up to 256 MiB within
+        `maxMemoryAllocationSize`.
+      - The table lists every host-backed run of every mapping. Any address in any mapping
+        works, including one the compiler did not trace to a base pointer, one before the
+        pointer, and accesses that cross from one mapping into the next.
+      - Unmapped pages inside a GPU mapping are holes.
+      - What shaders write is in guest memory when the work ends. The guest memories' write
+        observers (such as the code cache) are told about the mappings of the traced bases, or
+        about every mapping when a store was not traced.
+      - The table is rebuilt only when the GPU address space or a guest memory's mappings
+        change. Generations come from one process-wide counter, so a new object at a freed
+        object's address cannot be taken for the old one.
+      - Lifetimes: an import holds a reference to its allocation, so the memory cannot be freed
+        while the device can use it. Imports that no mapping uses are released when the table is
+        next rebuilt, the device memory first and then the reference.
+      - Measured cost: see `docs/PERFORMANCE.md` ("Global memory in place").
+    - **Copies (devices without the extension):** every LDG/STG/ATOM/RED address must be traced
+      when the program is compiled, through registers and across blocks
+      (`gpu/shader/global_bases.cpp`), to a 64-bit base pointer read from a constant buffer (low
+      word at offset o, high word at o + 4), plus offsets.
+      - The whole GPU mapping that contains each base pointer is copied to a device buffer
+        before the work, and back after work that stores or uses atomics. Accesses before the
+        pointer and anywhere else in the mapping are therefore correct.
+      - There is no fixed size cap. A mapping larger than `maxMemoryAllocationSize` is refused
+        with both sizes named.
+      - **Limitations of this path:** an access outside the base pointers' mappings (for example
+        across into the next mapping) goes to the scratch area; untraced addresses are refused;
+        the copies cost time proportional to the mapping size.
+    - Before 16 Dec 2026 there was only a copy of at most 64 MiB from the pointer. Accesses
+      further on went to the scratch area, which was wrong for them, and there was a limit of 64
+      buffers.
 15. **Compute launches (E5).** `SEND_SIGNALING_PCAS_B` on MAXWELL_COMPUTE_B starts the QMD
     at `SEND_PCAS_A << 8`. Version 01_07 is supported; field positions are from NVIDIA open-gpu-doc
     `clb1c0qmd.h` (MIT, vendored unmodified in `gpu/third_party/open-gpu-doc`).
@@ -227,8 +253,8 @@ refused, because Vulkan cannot filter integer formats.
 
 | Refused | When |
 |---|---|
-| Global memory accesses whose address is not traced to a constant-buffer base pointer (computed pointers, pointers loaded from memory, different bases meeting in one register, 32-bit addresses) | E3 |
-| More than 64 global buffers in a draw; global stores in a stage where the device has none | E3 |
+| Without `VK_EXT_external_memory_host` only: global memory accesses whose address is not traced to a constant-buffer base pointer (computed pointers, pointers loaded from memory, different bases meeting in one register, 32-bit addresses); a GPU mapping larger than `maxMemoryAllocationSize` | (device) |
+| Global stores in a stage where the device has none | (device) |
 | Cube arrays, 1D arrays, texture buffers; multisampled textures; non-square cube faces | E3 |
 | Linear filtering of a cube map whose TSC interface filtering is USE_WRAP or OVERRIDE_WRAP | E3 |
 | Depth textures and depth-compare (shadow) sampling; linear filtering of integer textures | E3/E4 |
@@ -391,6 +417,30 @@ memory back:
   - Mutation checks: splitting without the base fails both tests; removing the thread-count
     check fails both (lavapipe then ran the oversized block without complaint, which is the
     invalid submission this prevents).
+- **Global memory beyond the old 64 MiB window** (in place on lavapipe, and copies on a second
+  device created without host import):
+  - GPU mapping A is 80 MiB of the real memory manager, in two blocks (48 + 32 MiB). Mapping B
+    (1 MiB of another memory) follows it directly; after B nothing is mapped.
+  - One launch:
+    - loads at 70 MiB and stores the value at 72 MiB;
+    - adds 5 atomically at 75 MiB (old value checked);
+    - loads the first byte of the second block's run (48 MiB, exactly a range's base);
+    - stores into B across the end of A;
+    - reads and writes the unmapped range (the read gives 0; the store is dropped).
+  - In place, also: a store through a pointer loaded from memory (untraced) lands. A guest
+    write between two launches is seen without copies or a new table. After the 32 MiB block is
+    unmapped, the atomic at 75 MiB hits a hole, and the block's memory is released after the
+    new table (weak pointer checked).
+  - Copies: the same in-mapping results; the untraced pointer is refused.
+  - `test_memory` checks the host runs (block changes, holes, non-contiguous offsets, clipping),
+    64 KiB alignment, the generations (unique across address spaces; Protect keeps them) and
+    that a run's owner keeps a block alive.
+  - Mutation checks:
+    - `<` for `<=` in the binary search fails the range-base load;
+    - ignoring guest memory generations fails the unmap checks;
+    - loads without the miss check fail the unmapped read (copies).
+  - The compute and graphics shader fuzzers (about 3,000 and 500 random programs) still match
+    the IR interpreter with the new table layout.
 - **Compute textures:** an 8x4 grid of 8x8 blocks; each thread fetches its texel of a 64x32
   block-linear RGBA8 texture with TLDS.LZ (handle through constant buffer 2 with the bindless
   slot) and stores the four floats with STG.128. Every component is checked. A cube map for

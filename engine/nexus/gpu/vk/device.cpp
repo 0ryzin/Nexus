@@ -2,6 +2,9 @@
 // NEXUS Vulkan device. Original NEXUS code.
 #include "gpu/vk/device.h"
 
+#include "common/host_alloc.h"
+
+#include <cstdlib>
 #include <cstring>
 
 namespace nexus::gpu::vk {
@@ -67,6 +70,20 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     c.cpu = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
     c.limits = DeviceLimits::From(pr.limits);
 
+    // device extensions
+    std::vector<VkExtensionProperties> exts;
+    {
+        u32 en = 0;
+        f.vkEnumerateDeviceExtensionProperties(d->phys_, nullptr, &en, nullptr);
+        exts.resize(en);
+        f.vkEnumerateDeviceExtensionProperties(d->phys_, nullptr, &en, exts.data());
+        exts.resize(en);
+    }
+    auto Has = [&exts](const char* name) {
+        for (const VkExtensionProperties& e : exts)
+            if (!std::strcmp(e.extensionName, name)) return true;
+        return false;
+    };
     // what the device supports
     VkPhysicalDeviceVulkan12Features have12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceFeatures2 have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -78,9 +95,15 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
             f.vkGetInstanceProcAddr(d->instance_, "vkGetPhysicalDeviceProperties2"));
         if (props2) {
             VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+            VkPhysicalDeviceVulkan11Properties p11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES};
+            VkPhysicalDeviceExternalMemoryHostPropertiesEXT hostp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
             VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
             p2.pNext = &p12;
+            p12.pNext = &p11;
+            if (Has(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) p11.pNext = &hostp;
             props2(d->phys_, &p2);
+            c.max_allocation = p11.maxMemoryAllocationSize;
+            c.host_import_align = hostp.minImportedHostPointerAlignment;
             c.driver_name = p12.driverName;
             c.denorm_preserve32 = p12.shaderDenormPreserveFloat32;
             c.denorm_flush32 = p12.shaderDenormFlushToZeroFloat32;
@@ -134,10 +157,26 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     dci.pEnabledFeatures = &want;
+    // guest memory in place: the extension, device addresses and 64-bit integers (for the shaders'
+    // table), and an alignment that guest allocations satisfy (common/host_alloc.h)
+    std::vector<const char*> enable;
+    const char* env = std::getenv("NEXUS_VK_HOST_IMPORT");
+    const bool want_import = opt.host_import && !(env && env[0] == '0');
+    if (want_import && Has(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) && c.buffer_device_address && c.int64 && c.host_import_align &&
+        c.host_import_align <= kHostAllocationAlign && !(kHostAllocationAlign % c.host_import_align)) {
+        enable.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+        c.host_import = true;
+    }
+    dci.enabledExtensionCount = static_cast<u32>(enable.size());
+    dci.ppEnabledExtensionNames = enable.data();
     r = f.vkCreateDevice(d->phys_, &dci, nullptr, &d->device_);
     if (r != VK_SUCCESS) { why = std::string("vkCreateDevice: ") + ResultName(r); return nullptr; }
     if (!LoadDevice(f, d->device_, why)) return nullptr;
     f.vkGetDeviceQueue(d->device_, d->family_, 0, &d->queue_);
+    if (c.host_import) {
+        d->host_pointer_props_ = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(f.vkGetDeviceProcAddr(d->device_, "vkGetMemoryHostPointerPropertiesEXT"));
+        if (!d->host_pointer_props_) c.host_import = false;
+    }
     f.vkGetPhysicalDeviceMemoryProperties(d->phys_, &d->memory_);
 
     VkCommandPoolCreateInfo cp{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -202,6 +241,56 @@ bool Device::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host
         info.buffer = out.buffer;
         out.address = f_.vkGetBufferDeviceAddress(device_, &info);
     }
+    return true;
+}
+
+bool Device::ImportHost(void* host, VkDeviceSize size, Buffer& out, std::string& why) {
+    out = Buffer{};
+    if (!caps_.host_import || !host_pointer_props_) { why = "host memory import is not available"; return false; }
+    const u64 a = caps_.host_import_align;
+    if ((reinterpret_cast<uintptr_t>(host) % a) || (size % a) || !size) { why = "host memory to import is not aligned to minImportedHostPointerAlignment"; return false; }
+    out.size = size;
+    VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+    ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.pNext = &ext;
+    bi.size = size;
+    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    NEXUS_VK_TRY(f_.vkCreateBuffer(device_, &bi, nullptr, &out.buffer), "vkCreateBuffer (imported)");
+    VkMemoryRequirements req;
+    f_.vkGetBufferMemoryRequirements(device_, out.buffer, &req);
+    VkMemoryHostPointerPropertiesEXT hp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    if (VkResult r = host_pointer_props_(device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host, &hp); r) {
+        why = std::string("vkGetMemoryHostPointerPropertiesEXT: ") + ResultName(r);
+        DestroyBuffer(out);
+        return false;
+    }
+    const u32 type = MemoryType(req.memoryTypeBits & hp.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (type == ~0u) { why = "no host-coherent memory type for imported host memory"; DestroyBuffer(out); return false; }
+    VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+    imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    imp.pHostPointer = host;
+    VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    flags.pNext = &imp;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.pNext = &flags;
+    ai.allocationSize = size;
+    ai.memoryTypeIndex = type;
+    if (VkResult r = f_.vkAllocateMemory(device_, &ai, nullptr, &out.memory); r) {
+        why = std::string("vkAllocateMemory (imported host memory): ") + ResultName(r);
+        DestroyBuffer(out);
+        return false;
+    }
+    if (VkResult r = f_.vkBindBufferMemory(device_, out.buffer, out.memory, 0); r) {
+        why = std::string("vkBindBufferMemory (imported): ") + ResultName(r);
+        DestroyBuffer(out);
+        return false;
+    }
+    VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    info.buffer = out.buffer;
+    out.address = f_.vkGetBufferDeviceAddress(device_, &info);
     return true;
 }
 

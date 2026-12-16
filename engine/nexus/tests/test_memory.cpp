@@ -440,7 +440,60 @@ struct Timed {
     }
 };
 
+// Host runs (for devices that use guest memory in place): contiguous pages of one block are one
+// run, holes are left out, a block change or a non-contiguous offset starts a new run; allocations
+// are aligned for import; map generations change on Map/Unmap/Alias and are unique per process.
+static void TestHostRuns() {
+    AddressSpace as(39);
+    BlockPtr a = std::make_shared<MemoryBlock>(0x10000), b = std::make_shared<MemoryBlock>(0x3000);
+    CHECK(reinterpret_cast<uintptr_t>(a->data()) % kHostAllocationAlign == 0 && a->alloc_size() == 0x10000 && b->alloc_size() == 0x10000,
+          "host allocations aligned and padded to 64 KiB");
+    const u64 g0 = as.MapGeneration();
+    // 0x100000: a[0x0000..0x4000); 0x104000: b[0..0x3000); hole; 0x10A000: a[0x8000..0x9000), a[0x4000..0x5000)
+    CHECK(as.Map(0x100000, 0x4000, a, 0, PermRW) == Result::Ok, "map a");
+    CHECK(as.MapGeneration() != g0, "Map changes the generation");
+    CHECK(as.Map(0x104000, 0x3000, b, 0, PermR) == Result::Ok, "map b");
+    CHECK(as.Map(0x10A000, 0x1000, a, 0x8000, PermRW) == Result::Ok && as.Map(0x10B000, 0x1000, a, 0x4000, PermRW) == Result::Ok, "map a twice more");
+    std::vector<HostRun> runs;
+    CHECK(as.HostRuns(0x100800, 0x10000, runs), "HostRuns supported");
+    bool ok = runs.size() == 4;
+    if (ok) {
+        ok &= runs[0].addr == 0x100800 && runs[0].size == 0x3800 && runs[0].host == a->data() + 0x800 && runs[0].alloc == a->data();
+        ok &= runs[1].addr == 0x104000 && runs[1].size == 0x3000 && runs[1].host == b->data() && runs[1].alloc == b->data() && runs[1].alloc_size == 0x10000;
+        ok &= runs[2].addr == 0x10A000 && runs[2].size == 0x1000 && runs[2].host == a->data() + 0x8000;
+        ok &= runs[3].addr == 0x10B000 && runs[3].size == 0x1000 && runs[3].host == a->data() + 0x4000;
+        ok &= runs[0].owner.get() == a->data() && runs[0].owner.use_count() >= 2;
+    }
+    CHECK(ok, "runs: clipped start, block change, hole, non-contiguous offset (%zu runs)", runs.size());
+    runs.clear();
+    as.HostRuns(0x10A800, 0x1000, runs);
+    CHECK(runs.size() == 2 && runs[0].addr == 0x10A800 && runs[0].size == 0x800 && runs[1].size == 0x800, "a range ending inside a page");
+    runs.clear();
+    CHECK(as.HostRuns(0x200000, 0x5000, runs) && runs.empty(), "an unmapped range has no runs");
+    // an owner keeps the block alive after it is unmapped
+    std::weak_ptr<MemoryBlock> wb = b;
+    runs.clear();
+    as.HostRuns(0x104000, 0x3000, runs);
+    const u64 g1 = as.MapGeneration();
+    b.reset();
+    CHECK(as.Unmap(0x104000, 0x3000) == Result::Ok && as.MapGeneration() != g1, "Unmap changes the generation");
+    CHECK(!wb.expired(), "a run's owner keeps the block");
+    runs.clear();
+    CHECK(wb.expired(), "released with the last run");
+    const u64 g2 = as.MapGeneration();
+    CHECK(as.Alias(0x300000, 0x100000, 0x1000, PermR, 0) == Result::Ok && as.MapGeneration() != g2, "Alias changes the generation");
+    const u64 g3 = as.MapGeneration();
+    CHECK(as.Protect(0x100000, 0x1000, PermR) == Result::Ok && as.MapGeneration() == g3, "Protect keeps the generation (the backing is unchanged)");
+    AddressSpace other(39);
+    CHECK(other.MapGeneration() != as.MapGeneration() && other.MapGeneration() != g0, "generations are unique across address spaces");
+    FlatMemory flat(0x5000, 0x2345);
+    runs.clear();
+    CHECK(flat.HostRuns(0x4000, 0x10000, runs) && runs.size() == 1 && runs[0].addr == 0x5000 && runs[0].size == 0x2345 && runs[0].alloc_size == 0x10000 && !runs[0].owner,
+          "FlatMemory: one run, clipped to its range");
+}
+
 int main() {
+    TestHostRuns();
     TestBasics();
     TestAtomicAccess();
     TestMapRules();

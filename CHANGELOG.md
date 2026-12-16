@@ -30,7 +30,9 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   and samplers), clears, depth and stencil testing and blending. Simple 2D surface copies work
   too, shaders can read and write the game's buffers in memory, and compute work runs, including
   compute work that reads textures. Compute work is checked against the graphics card's limits
-  before it is sent, and very large grids are split into parts the card accepts. Culling is
+  before it is sent, and very large grids are split into parts the card accepts. Shaders now
+  read and write the game's memory where it is, with no size limit and no copying, on graphics
+  drivers that allow it (others still copy, without the old 64 MiB limit). Culling is
   not done yet. Anything the renderer cannot draw yet
   stops with a message naming it. Tested only on a software Vulkan driver.
 

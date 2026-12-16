@@ -369,3 +369,23 @@ classification is per instruction.
 - IT blocks and BX/BLX are interpreter fallbacks.
 - The T32 interpreter is slower than the A32 one (the decode is longer), so T32 speed-ups look
   better than A32 ones for the same JIT code.
+
+## Global memory in place (16 Dec 2026, NEXUS's own Vulkan renderer, measured)
+
+- **Setup.** `test_vk_renderer` with `NEXUS_BENCH=1`, run three times. One compute launch of one
+  thread whose program reads and writes guest memory at 70–81 MiB into an 80 MiB GPU mapping
+  (plus a 1 MiB mapping after it). Each figure is the average of 20 launches.
+- **Machine.** Lavapipe (software Vulkan, LLVM 20) on a 2-core Intel Xeon at 2.1 GHz (Linux
+  container). These are not GPU-hardware numbers.
+
+| Path | Time per launch |
+|---|---|
+| In place (`VK_EXT_external_memory_host`; the table cached between launches) | 0.15–0.18 ms |
+| Copies of the whole mapping (devices without the extension; 80 MiB up and back) | 55.8–56.6 ms |
+
+- **Comparison.** The copy path is how global memory worked before (then with at most 64 MiB
+  copied from the pointer, which made accesses further on wrong), without the cap.
+- **What it shows.** Copying costs time in proportion to the mapping size. In place, it costs
+  nothing.
+- **Not measured.** A discrete GPU reads imported host memory over PCIe, so shader accesses there
+  are slower than to video memory. That trade-off has not been measured on hardware.

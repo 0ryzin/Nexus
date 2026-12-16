@@ -211,12 +211,13 @@ int main(int argc, char** argv) {
     VkBufferDeviceAddressInfo bda{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
     bda.buffer = gmem.buffer;
     const VkDeviceAddress gaddr = vkGetBufferDeviceAddress(g_dev, &bda);
-    Buffer table = MakeBuffer(16 + 8 * 193, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buffer table = MakeBuffer(16 + 8 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT); // the renderer's table layout (gpu/vk/global_memory.h)
     {
         uint32_t* h = static_cast<uint32_t*>(table.map);
         h[0] = 1;
         uint64_t* e = reinterpret_cast<uint64_t*>(static_cast<char*>(table.map) + 16);
-        e[0] = kGlobalBase; e[1] = kGlobalWords * 4; e[2] = gaddr; e[192] = gaddr + kGlobalWords * 4;
+        e[0] = gaddr + kGlobalWords * 4; // scratch
+        e[1] = kGlobalBase; e[2] = kGlobalWords * 4; e[3] = gaddr;
     }
 
     int run = 0, mismatched = 0, reported = 0;

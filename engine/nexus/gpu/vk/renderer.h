@@ -18,6 +18,7 @@
 
 #include "gpu/renderer.h"
 #include "gpu/vk/device.h"
+#include "gpu/vk/global_memory.h"
 
 namespace nexus::gpu::vk {
 
@@ -25,7 +26,7 @@ class SurfaceSet;
 
 class VulkanRenderer final : public Renderer {
 public:
-    explicit VulkanRenderer(Device& device) : dev_(device) {}
+    explicit VulkanRenderer(Device& device) : dev_(device), view_(device) {}
     ~VulkanRenderer() override;
     std::string Draw(const DrawCall& draw, AddressSpace& as) override;
     std::string Clear(const ClearCall& clear, AddressSpace& as) override;
@@ -36,6 +37,8 @@ public:
     u64 dispatches() const { return dispatches_; }
     size_t pipelines() const { return pipelines_.size(); }
     size_t samplers() const { return samplers_.size(); }
+    // guest memory used in place by shaders (when the device can import host memory)
+    const GuestMemoryView& guest_view() const { return view_; }
 
 private:
     struct Pipeline {
@@ -48,6 +51,7 @@ private:
     void Destroy(Pipeline& p);
 
     Device& dev_;
+    GuestMemoryView view_;
     std::map<std::vector<u64>, Pipeline> pipelines_;
     std::map<std::vector<u32>, VkSampler> samplers_; // by TSC words and image type
     std::map<std::vector<u32>, VkRenderPass> render_passes_; // by attachment formats

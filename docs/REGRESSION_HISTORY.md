@@ -16,6 +16,31 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+- **Global memory past 64 MiB from a base pointer went to a scratch area; unmapped reads could
+  return another access's data** (16 Dec 2026).
+  - **What went wrong:** each traced base pointer got a copy of at most 64 MiB from the pointer.
+    Accesses further on, before the pointer, into the next mapping, or through untraced
+    pointers were wrong or refused. All unmapped accesses also shared one scratch word, so a
+    read of unmapped memory could return what a store to another unmapped address had left
+    there.
+  - **Cause:** a fixed window in place of resolving guest GPU addresses to their backing, and
+    no miss handling in the shaders.
+  - **Files:** `gpu/vk/global_memory.{h,cpp}`, `gpu/vk/device.{h,cpp}`, `gpu/shader/spirv.cpp`,
+    `common/guest_memory.h`, `common/host_alloc.h`, `memory/address_space.{h,cpp}`,
+    `gpu/gpu.{h,cpp}`.
+  - **Fix:**
+    - With `VK_EXT_external_memory_host`, guest memory is imported and used in place, with
+      every GPU mapping in a sorted table that the shaders binary-search.
+    - Otherwise, whole mappings are copied, with no cap.
+    - Loads and atomics that miss give 0.
+  - **Found while fixing it:** the view's cache, keyed by address-space pointer and a per-object
+    counter, served a stale table when a new address space was created at a freed one's address
+    (an ABA problem). Map generations now come from one process-wide counter.
+  - **Test:** `test_vk_renderer` ("global memory beyond the old 64 MiB window", both paths);
+    `test_memory` (`TestHostRuns`). Three mutation checks fail them.
+  - **Recognise it:** shader data that is right near a buffer's start and wrong far into it; a
+    read of an unmapped address that returns non-zero.
+
 - **Compute launches were not checked against the device; full-size shared memory could not
   run** (16 Dec 2026, found while adding device-limit checks). The shader compiler capped
   blocks at a fixed 1024 threads, the renderer capped grids at a fixed 65535, and nothing

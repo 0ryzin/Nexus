@@ -6,6 +6,7 @@
 // rasteriser: a pass there says nothing about GPU hardware.
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include <vector>
 
 #include "gpu/gpu.h"
+#include "memory/address_space.h"
 #include "gpu/block_linear.h"
 #include "gpu/vk/renderer.h"
 #include "gpu/texture.h"
@@ -725,6 +727,127 @@ int main() {
                   "compute: a grid wider than maxComputeWorkGroupCount split with the block indices kept (sum %u of %u, %u of %u blocks)", got[0], sum, got[1], n);
         } else {
             std::printf("note: the device allows %u blocks; the grid split is covered by test_vk_limits only\n", lim.workgroup_count[0]);
+        }
+    }
+
+    // 24: global memory beyond the old 64 MiB window. GPU mapping A (80 MiB at kGpu2) is backed by the
+    // real memory manager with two blocks (48 MiB + 32 MiB, so two host runs); mapping B (1 MiB of
+    // other memory) follows it directly; after B nothing is mapped. The base pointer (c0[0]) is A's
+    // start. Program 1: load at 70 MiB, store it at 72 MiB, atomic add 5 at 75 MiB (old value to
+    // A+12), store into B (A+80 MiB+16, across the mapping boundary), and read and write the hole
+    // (the read goes to A+4: 0). Program 2: a store through a pointer loaded from memory
+    // which the compiler cannot trace (A+16). Run on the in-place path (VK_EXT_external_memory_host) and
+    // on the copy path (a second device without it).
+    auto global_beyond_64mib = [&](vk::VulkanRenderer& rend, bool in_place) {
+        constexpr u64 kGpu2 = 0x200000000ull, kCpuA = 0x8000000ull, kCpuB = 0x1000000ull, MiB = 1ull << 20;
+        using shader_programs::Top;
+        auto i32 = [](u32 rd, u32 ra, u32 imm) { return Top(0x1c00) | rd | (u64{ra} << 8) | (u64{imm} << 20) | (u64{7} << 16); };
+        auto mem = [](u32 top, u32 r, u32 ra, u32 off) { return Top(top) | r | (u64{ra} << 8) | (u64{off & 0xFFFFFF} << 20) | (u64{7} << 16) | (u64{1} << 45); };
+        shader_asm::Asm a1;
+        a1.Emit(shader_programs::Ldc(4, 0, 0));
+        a1.Emit(shader_programs::Ldc(5, 0, 4));
+        a1.Emit(shader_programs::Ldc(7, 0, 4));                                   // r6:r7 = base + offsets
+        a1.Emit(i32(6, 4, 70 * MiB)); a1.Emit(mem(0xeed4, 9, 6, 0));             // r9 = [A + 70 MiB]
+        a1.Emit(i32(6, 4, 72 * MiB)); a1.Emit(mem(0xeedc, 9, 6, 0));             // [A + 72 MiB] = r9
+        a1.Emit(i32(6, 4, 75 * MiB)); a1.Emit(i32(8, 0xFF, 5));
+        a1.Emit(Top(0xed00) | 10 | (u64{6} << 8) | (u64{8} << 20) | (u64{1} << 48) | (u64{7} << 16)); // r10 = ATOM.ADD [A + 75 MiB], 5
+        a1.Emit(i32(6, 4, 80 * MiB)); a1.Emit(mem(0xeedc, 9, 6, 16));            // [B + 16] = r9
+        a1.Emit(i32(6, 4, 81 * MiB)); a1.Emit(mem(0xeed4, 11, 6, 64));           // r11 = [hole]
+        a1.Emit(i32(15, 0xFF, 0x1234)); a1.Emit(mem(0xeedc, 15, 6, 64));         // [hole] = 0x1234: dropped
+        a1.Emit(mem(0xeedc, 11, 4, 4));                                           // [A + 4] = r11
+        a1.Emit(mem(0xeedc, 10, 4, 12));                                          // [A + 12] = r10
+        a1.Emit(i32(6, 4, 48 * MiB)); a1.Emit(mem(0xeed4, 16, 6, 0));            // r16 = [A + 48 MiB]: the first byte of the second run
+        a1.Emit(mem(0xeedc, 16, 4, 24));                                          // [A + 24] = r16
+        a1.Exit();
+        shader_asm::Asm a2;
+        a2.Emit(shader_programs::Ldc(4, 0, 0));
+        a2.Emit(shader_programs::Ldc(5, 0, 4));
+        a2.Emit(mem(0xeed5, 12, 4, 16));                                          // r12:r13 = [A + 16] (a pointer)
+        a2.Emit(i32(9, 0xFF, 0x5EED)); a2.Emit(mem(0xeedc, 9, 12, 0));           // [r12] = 0x5EED
+        a2.Exit();
+        const auto p1 = a1.Finish(), p2 = a2.Finish();
+
+        Rig r(&rend);
+        auto cpu = std::make_shared<mem::AddressSpace>();
+        mem::BlockPtr blk1, blk2;
+        CHECK(cpu->MapNew(kCpuA, 48 * MiB, mem::PermRW, 0, &blk1) == mem::Result::Ok && cpu->MapNew(kCpuA + 48 * MiB, 32 * MiB, mem::PermRW, 0, &blk2) == mem::Result::Ok,
+              "global > 64 MiB: guest memory");
+        auto other = std::make_shared<FlatMemory>(kCpuB, MiB);
+        AddressSpace& as = *r.ch.address_space;
+        CHECK(as.Reserve(82 * MiB, 0x20000, 0, true, kGpu2) == kGpu2 && as.Map(cpu, kCpuA, 80 * MiB, 0x20000, 0, true, kGpu2) == kGpu2 &&
+              as.Map(other, kCpuB, MiB, 0x20000, 0, true, kGpu2 + 80 * MiB) == kGpu2 + 80 * MiB, "global > 64 MiB: GPU mappings");
+        auto A = [&](u64 off, u32 v) { cpu->Write(kCpuA + off, &v, 4); };
+        auto Ar = [&](u64 off) { u32 v = 0; cpu->Read(kCpuA + off, &v, 4); return v; };
+        auto Br = [&](u64 off) { u32 v = 0; other->Read(kCpuB + off, &v, 4, Access::Read); return v; };
+        auto launch = [&](const std::vector<u64>& words) {
+            constexpr u64 kQmd = kGpu + 0xF9000;
+            r.Put(kRegion + 0x800, words.data(), words.size() * 8);
+            const u64 ptr = kGpu2;
+            r.Put(kCbuf + 0x300, &ptr, 8);
+            u32 qmd[64] = {};
+            auto set = [&qmd](u32 hi, u32 lo, u32 v) { for (u32 b = lo; b <= hi; ++b) { const u32 bit = (v >> (b - lo)) & 1u; qmd[b / 32] = (qmd[b / 32] & ~(1u << (b % 32))) | (bit << (b % 32)); } };
+            set(583, 580, 1); set(579, 576, 7); set(287, 256, 0x800);
+            set(415, 384, 1); set(431, 416, 1); set(447, 432, 1);
+            set(607, 592, 1); set(623, 608, 1); set(639, 624, 1);
+            set(640, 640, 1); set(959, 928, u32(kCbuf + 0x300)); set(967, 960, u32((kCbuf + 0x300) >> 32)); set(991, 975, 0x100);
+            r.Put(kQmd, qmd, sizeof qmd);
+            r.IncSub(1, 0x000, {0xB1C0});
+            r.IncSub(1, 0x1608, {u32(kRegion >> 32), u32(kRegion)});
+            r.IncSub(1, 0x02B4, {u32(kQmd >> 8)});
+            r.IncSub(1, 0x02BC, {3});
+            return r.Submit(gap);
+        };
+        const char* path = in_place ? "in place" : "copies";
+        if (std::getenv("NEXUS_BENCH")) { // the same one-thread launch, repeated: time per launch (printed, not checked)
+            launch(p1);
+            constexpr int kRuns = 20;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int k = 0; k < kRuns; ++k) launch(p1);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / kRuns;
+            std::printf("bench: global memory, 80 MiB + 1 MiB mapped, one-thread launch (%s): %.2f ms per launch\n", path, ms);
+        }
+        A(70 * MiB, 0xCAFE0001); A(75 * MiB, 100); A(4, 0xDEAD); A(12, 0xDEAD); A(48 * MiB, 0x48484848);
+        const u64 target = kGpu2 + 77 * MiB;
+        cpu->Write(kCpuA + 16, &target, 8);
+        CHECK(launch(p1), "global > 64 MiB (%s): program 1: %s", path, gap.c_str());
+        CHECK(Ar(72 * MiB) == 0xCAFE0001 && Ar(75 * MiB) == 105 && Ar(12) == 100,
+              "global > 64 MiB (%s): load at 70 MiB, store at 72 MiB, atomic at 75 MiB (%x %u %u)", path, Ar(72 * MiB), Ar(75 * MiB), Ar(12));
+        CHECK(Ar(4) == 0, "global > 64 MiB (%s): a read of unmapped GPU memory gives 0 (%x)", path, Ar(4));
+        CHECK(Ar(24) == 0x48484848, "global (%s): a load at the first byte of a range (%x)", path, Ar(24));
+        if (in_place) {
+            CHECK(Br(16) == 0xCAFE0001, "global (in place): a store across the end of one mapping into the next (%x)", Br(16));
+            CHECK(launch(p2) && Ar(77 * MiB) == 0x5EED, "global (in place): a store through a pointer loaded from memory (%s; %x)", gap.c_str(), Ar(77 * MiB));
+            // guest writes between operations are seen without copies or a new table
+            const u64 rebuilds = rend.guest_view().stats().rebuilds;
+            A(70 * MiB, 0xBEEF0002);
+            CHECK(launch(p1) && Ar(72 * MiB) == 0xBEEF0002 && rend.guest_view().stats().rebuilds == rebuilds,
+                  "global (in place): a guest write seen in place, the table kept (%x, %llu rebuilds)", Ar(72 * MiB), (unsigned long long)(rend.guest_view().stats().rebuilds - rebuilds));
+            const auto st = rend.guest_view().stats();
+            CHECK(st.ranges >= 3 && st.imported_bytes >= 81 * MiB, "global (in place): ranges %llu, %llu bytes imported", (unsigned long long)st.ranges, (unsigned long long)st.imported_bytes);
+            // the second block unmapped: its pages are a hole, and its import goes with the next table
+            std::weak_ptr<mem::MemoryBlock> w2 = blk2;
+            blk2.reset();
+            CHECK(cpu->Unmap(kCpuA + 48 * MiB, 32 * MiB) == mem::Result::Ok, "global (in place): unmap");
+            CHECK(!w2.expired(), "global (in place): the imported block is kept until the table changes");
+            A(12, 0xDEAD);
+            CHECK(launch(p1) && Ar(12) == 0 && rend.guest_view().stats().rebuilds == rebuilds + 1,
+                  "global (in place): after an unmap the atomic at 75 MiB hits a hole (%x)", Ar(12));
+            CHECK(w2.expired(), "global (in place): the unmapped block's memory released after the new table");
+        } else {
+            CHECK(!launch(p2) && gap.find("global memory") != std::string::npos, "global (copies): an untraced pointer refused: %s", gap.c_str());
+        }
+    };
+    if (dev->caps().host_import) global_beyond_64mib(renderer, true);
+    else std::printf("note: this device cannot import host memory; the in-place path is not tested here\n");
+    {
+        std::string why2;
+        vk::DeviceOptions o;
+        o.host_import = false;
+        auto dev2 = vk::Device::Create(o, why2);
+        CHECK(dev2 && !dev2->caps().host_import, "a device without host import: %s", why2.c_str());
+        if (dev2) {
+            vk::VulkanRenderer copies(*dev2);
+            global_beyond_64mib(copies, false);
         }
     }
 

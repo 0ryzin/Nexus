@@ -198,7 +198,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         if (!s.enabled) continue;
         if (!s.shader || !s.shader->Ok()) return "renderer: a pipeline stage has no compiled shader";
         if (s.shader->uses_global) {
-            if (!s.shader->global_unresolved.empty()) return "renderer: global memory: " + s.shader->global_unresolved;
+            // a pointer the compiler could not trace works through the view (every mapping is in its table)
+            if (!s.shader->global_unresolved.empty() && !view_.available()) return "renderer: global memory: " + s.shader->global_unresolved;
             if (!caps.buffer_device_address || !caps.int64) return "renderer: global memory needs buffer device addresses and 64-bit integers on the Vulkan device";
             if (s.shader->global_writes && (s.stage == shader::SpirvStage::Fragment ? !caps.fragment_stores_and_atomics : !caps.vertex_stores_and_atomics))
                 return "renderer: global memory writes in this stage (the Vulkan device does not allow stores there)";
@@ -466,7 +467,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         if (std::string e = texset.Add(*d.stages[j].shader, VkStage(d.stages[j].stage), d.regs, d.stages[j].cbufs.data(), as); !e.empty())
             return "renderer: " + e;
 
-    GlobalWindows gw(dev_);
+    GlobalWindows gw(dev_, &view_);
     std::vector<std::pair<u32, VkShaderStageFlagBits>> gbindings; // table binding, stage
     for (u32 j : slots) {
         const shader::CompiledShader& sh = *d.stages[j].shader;
@@ -663,8 +664,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     }
     std::vector<VkDescriptorImageInfo> image_infos;
     texset.AddWrites(set, image_infos, writes);
-    // the global memory table: { uvec4 header (x: range count); u64 e[193] }: range k at e[3k..3k+2]
-    // (guest base, size, host device address), e[192] the scratch area's address
+    // the global memory table (layout in gpu/vk/global_memory.h)
     VkDescriptorBufferInfo table_info{};
     if (!gbindings.empty()) {
         if (std::string e = gw.Create(as); !e.empty()) return fail(e);
@@ -817,7 +817,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     const shader::CompiledShader& sh = *c.shader;
     if (sh.cbufs_used >> 8) return "renderer: a compute program reads a constant buffer slot above 7 (the QMD binds 0..7)";
     if (sh.uses_global) {
-        if (!sh.global_unresolved.empty()) return "renderer: global memory: " + sh.global_unresolved;
+        if (!sh.global_unresolved.empty() && !view_.available()) return "renderer: global memory: " + sh.global_unresolved;
         if (!caps.buffer_device_address || !caps.int64) return "renderer: global memory needs buffer device addresses and 64-bit integers on the Vulkan device";
     }
     // the device's limits, before anything is created: the block and shared memory are refused
@@ -880,7 +880,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     TextureSet texset(dev_);
     if (std::string e = texset.Add(sh, VK_SHADER_STAGE_COMPUTE_BIT, c.regs, c.cbufs.data(), as, c.sampler_via_header ? 1 : 0); !e.empty())
         return "renderer: " + e;
-    GlobalWindows gw(dev_);
+    GlobalWindows gw(dev_, &view_);
     if (std::string e = gw.Add(sh, c.cbufs.data(), as); !e.empty()) return "renderer: " + e;
     Device::Buffer uniforms;
     VkDescriptorPool pool = VK_NULL_HANDLE;

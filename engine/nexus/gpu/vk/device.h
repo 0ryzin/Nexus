@@ -32,11 +32,16 @@ struct Capabilities {
     bool denorm_preserve32 = false, denorm_flush32 = false, signed_zero_inf_nan32 = false;
     shader::DenormMode denorm_mode = shader::DenormMode::Unspecified; // what NEXUS's modules ask for
     DeviceLimits limits;                  // checked before guest work is submitted (gpu/vk/limits.h)
+    // VK_EXT_external_memory_host: guest memory used in place (gpu/vk/guest_memory_view.h)
+    bool host_import = false;
+    u64 host_import_align = 0;            // minImportedHostPointerAlignment
+    u64 max_allocation = 0;               // maxMemoryAllocationSize (Vulkan 1.1)
 };
 
 struct DeviceOptions {
     std::string prefer;        // a substring of the device name to choose (NEXUS_VK_DEVICE)
     bool validation = false;   // enable VK_LAYER_KHRONOS_validation when present
+    bool host_import = true;   // use VK_EXT_external_memory_host when present (NEXUS_VK_HOST_IMPORT=0 turns it off)
 };
 
 class Device {
@@ -66,6 +71,10 @@ public:
         VkDeviceAddress address = 0; // when created with a device address
     };
     bool CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host, Buffer& out, std::string& why);
+    // A storage buffer with a device address over host memory, used in place (no copy): `host`
+    // and `size` must be multiples of caps().host_import_align, and the memory must outlive the
+    // buffer. Only host-coherent memory types are used. Needs caps().host_import.
+    bool ImportHost(void* host, VkDeviceSize size, Buffer& out, std::string& why);
     void DestroyBuffer(Buffer& b);
 
     // Records with `record` into a one-time command buffer, submits it and waits.
@@ -81,6 +90,7 @@ private:
     bool EndOneTime(std::string& why);
 
     Functions f_;
+    PFN_vkGetMemoryHostPointerPropertiesEXT host_pointer_props_ = nullptr;
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice phys_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;

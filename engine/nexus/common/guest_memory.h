@@ -3,9 +3,12 @@
 // access goes through GuestMemory, so the memory manager (page tables, permissions, the Horizon
 // kernel's address-space rules) can be developed and tested independently of the CPU.
 #pragma once
+#include <atomic>
 #include <cstring>
+#include <memory>
 #include <vector>
 
+#include "common/host_alloc.h"
 #include "common/types.h"
 
 namespace nexus {
@@ -15,6 +18,26 @@ enum class Access : u8 { Read, Write, Execute };
 // Why an access failed. The CPU turns these into the architectural data/instruction abort that the
 // kernel layer handles; the memory implementation only reports what happened.
 enum class MemFault : u8 { None, Unmapped, Permission, Alignment }; // Alignment: raised by the CPU, not by memory
+
+// A guest range backed by one contiguous piece of one host allocation (HostRuns). Devices that use
+// guest memory in place (the Vulkan renderer, through VK_EXT_external_memory_host) identify the
+// allocation by `alloc` and import it whole or in aligned pieces; `owner`, when set, keeps the
+// allocation alive while it is held.
+struct HostRun {
+    u64 addr = 0, size = 0;            // the guest range
+    u8* host = nullptr;                // the host address of `addr`
+    u8* alloc = nullptr;               // the allocation's start (kHostAllocationAlign aligned)
+    u64 alloc_size = 0;                // its size (a multiple of kHostAllocationAlign)
+    std::shared_ptr<const void> owner; // null: the GuestMemory object itself owns the allocation
+};
+
+// A new map generation, never given out before in this process (for GuestMemory::MapGeneration and
+// the GPU address spaces). Values are unique across objects, so a cache keyed by an object's address
+// and its generation cannot mistake a new object at a freed one's address for the old one.
+inline u64 NextMapGeneration() {
+    static std::atomic<u64> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
 
 class GuestMemory {
 public:
@@ -28,6 +51,15 @@ public:
     // allocation, else nullptr. The pointer stays valid until the page is unmapped or reprotected;
     // implementations that can remap report that through their own notification mechanism.
     virtual u8* HostPage(u64 page, bool write) { (void)page; (void)write; return nullptr; }
+    // Optional, for devices that use guest memory in place: appends the host-backed runs of
+    // [addr, addr+size) in address order (unmapped pages are left out; permissions are not
+    // checked, as a device's own mappings decide its access). False if not supported.
+    virtual bool HostRuns(u64 addr, u64 size, std::vector<HostRun>& out) { (void)addr; (void)size; (void)out; return false; }
+    // Changes whenever HostRuns could give a different answer (a mapping was added or removed);
+    // a value from NextMapGeneration.
+    virtual u64 MapGeneration() const { return 0; }
+    // A device wrote [addr, addr+n) in place (through HostRuns): observers such as a code cache are told.
+    virtual void NotifyDeviceWrite(u64 addr, u64 n) { (void)addr; (void)n; }
 
     template <typename T>
     MemFault ReadValue(u64 addr, T& out, Access kind = Access::Read) {
@@ -43,27 +75,36 @@ public:
 // as the simplest possible memory for tools; the real memory manager implements GuestMemory too.
 class FlatMemory final : public GuestMemory {
 public:
-    FlatMemory(u64 base, size_t size) : base_(base), bytes_(size, 0) {}
+    FlatMemory(u64 base, size_t size) : base_(base), size_(size), bytes_(AllocateHost(size)) {}
     MemFault Read(u64 addr, void* dst, size_t n, Access) override {
         if (!InRange(addr, n)) return MemFault::Unmapped;
-        std::memcpy(dst, bytes_.data() + (addr - base_), n);
+        std::memcpy(dst, bytes_.get() + (addr - base_), n);
         return MemFault::None;
     }
-    u8* HostPage(u64 page, bool) override { return InRange(page, 0x1000) ? bytes_.data() + (page - base_) : nullptr; }
+    u8* HostPage(u64 page, bool) override { return InRange(page, 0x1000) ? bytes_.get() + (page - base_) : nullptr; }
     MemFault Write(u64 addr, const void* src, size_t n) override {
         if (!InRange(addr, n)) return MemFault::Unmapped;
-        std::memcpy(bytes_.data() + (addr - base_), src, n);
+        std::memcpy(bytes_.get() + (addr - base_), src, n);
         return MemFault::None;
     }
+    bool HostRuns(u64 addr, u64 size, std::vector<HostRun>& out) override {
+        const u64 lo = addr > base_ ? addr : base_, end = base_ + size_;
+        const u64 hi = addr + size < end && addr + size >= addr ? addr + size : end;
+        if (lo < hi) out.push_back({lo, hi - lo, bytes_.get() + (lo - base_), bytes_.get(), HostAllocationSize(size_ ? size_ : 1), nullptr});
+        return true;
+    }
+    u64 MapGeneration() const override { return generation_; }
     u64 Base() const { return base_; }
-    size_t Size() const { return bytes_.size(); }
+    size_t Size() const { return size_; }
 
 private:
     bool InRange(u64 addr, size_t n) const {
-        return addr >= base_ && n <= bytes_.size() && addr - base_ <= bytes_.size() - n;
+        return addr >= base_ && n <= size_ && addr - base_ <= size_ - n;
     }
     u64 base_;
-    std::vector<u8> bytes_;
+    size_t size_;
+    HostAllocation bytes_;
+    u64 generation_ = NextMapGeneration(); // the one range never changes
 };
 
 } // namespace nexus

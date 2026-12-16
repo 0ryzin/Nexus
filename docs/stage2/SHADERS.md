@@ -220,12 +220,18 @@ Next in order: the LOP3 immediate forms, CAS and the remaining atomics, shared m
 programs (with the compute engine), indexed attributes, HSET2/HSETP2 and half immediates.
 
 Global memory: the program sees guest GPU addresses. The SPIR-V reads a translation table (a
-storage buffer at StageInterface::global_table_binding: up to 64 ranges of guest base, size and
-host buffer device address, plus a scratch address for unmapped accesses) and accesses memory
-through buffer device addresses (SPV_KHR_physical_storage_buffer, Int64; the device needs
-bufferDeviceAddress and shaderInt64). The renderer decides which guest ranges are mapped (step E:
-from the constant-buffer words that programs read their buffer addresses from). Unmapped accesses
-are not defined (the hardware would fault). Atomics use device scope and relaxed ordering.
+storage buffer at StageInterface::global_table_binding; since 16 Dec 2026, cache format 14):
+- the layout is a uvec4 header (range count), then a runtime array of u64: the scratch address,
+  then guest base, size and host device address per range, sorted by base;
+- it is searched by binary search, with no fixed number of ranges;
+- memory is accessed through buffer device addresses (SPV_KHR_physical_storage_buffer, Int64;
+  the device needs bufferDeviceAddress and shaderInt64).
+
+The renderer fills the table (`gpu/vk/global_memory.h`): with every GPU mapping in place when the
+device can import host memory, otherwise with copies of the mappings that traced base pointers
+point into. An address in no range goes to the scratch area: loads and atomics there give 0, and
+stores there are dropped. The hardware would fault; NEXUS does not model that. Atomics use device
+scope and relaxed ordering.
 
 Half-precision pairs: lane 0 is bits 15:0 and lane 1 bits 31:16; each lane is computed in single
 precision and rounded once to half (nearest even), which is exact for add and multiply; for FMA

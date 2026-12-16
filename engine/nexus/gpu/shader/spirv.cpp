@@ -14,7 +14,7 @@ namespace {
 // SPIR-V numbers (specification, unified1 grammar)
 enum SpvOp : u32 {
     OpDebugName = 5, OpExtension = 10, OpExtInstImport = 11, OpExtInst = 12, OpMemoryModel = 14, OpEntryPoint = 15, OpExecutionMode = 16, OpCapability = 17,
-    OpTypeVoid = 19, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypeArray = 28, OpTypeStruct = 30,
+    OpTypeVoid = 19, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypeArray = 28, OpTypeRuntimeArray = 29, OpTypeStruct = 30,
     OpTypePointer = 32, OpTypeFunction = 33, OpConstantTrue = 41, OpConstantFalse = 42, OpConstant = 43, OpFunction = 54,
     OpFunctionEnd = 56, OpVariable = 59, OpLoad = 61, OpStore = 62, OpAccessChain = 65, OpDecorate = 71, OpMemberDecorate = 72,
     OpConvertFToU = 109, OpConvertFToS = 110, OpConvertSToF = 111, OpConvertUToF = 112, OpIMul = 132, OpBitCount = 205,
@@ -92,6 +92,7 @@ public:
     u32 Fn1(u32 ret, u32 param) { return Type({OpTypeFunction, ret, param}, OpTypeFunction); }
     u32 U64() { return Type({OpTypeInt, 64, 0}, OpTypeInt); }
     u32 Array(u32 elem, u32 n) { return Type({OpTypeArray, elem, ConstU(n)}, OpTypeArray); }
+    u32 RuntimeArray(u32 elem) { return Type({OpTypeRuntimeArray, elem}, OpTypeRuntimeArray); }
     u32 Struct(std::initializer_list<u32> members, u32 tag) { // tag keeps structs with equal members apart
         std::vector<u32> key{OpTypeStruct};
         key.insert(key.end(), members);
@@ -525,10 +526,13 @@ public:
     // header.x = the number of mapped ranges (at most 64); range k: e[3k] guest base, e[3k + 1]
     // size, e[3k + 2] host device address; e[192]: the host address used for unmapped accesses (a
     // scratch area). The renderer fills it; accesses go through buffer device addresses.
-    static constexpr u32 kGlobalRanges = 64;
+    // The global memory table (gpu/vk/global_memory.h): { uvec4 header (x: range count); u64 e[] }:
+    // e[0] the scratch area's host address (for addresses in no range), then range k at
+    // e[1 + 3k .. 3 + 3k] = guest base, size, host address, sorted by base and not overlapping.
+    // There is always room for one range, so e[1..3] can be read when the count is 0.
     void DeclareGlobal() {
         Module& m = m_;
-        const u32 u64t = m.U64(), arr = m.Array(u64t, 3 * kGlobalRanges + 1), st = m.Struct({m.Vec(m.U32(), 4), arr}, 0x2000);
+        const u32 u64t = m.U64(), arr = m.RuntimeArray(u64t), st = m.Struct({m.Vec(m.U32(), 4), arr}, 0x2000);
         m.Put(m.decorations, OpDecorate, {arr, DecArrayStride, 8});
         m.Put(m.decorations, OpDecorate, {st, DecBlock});
         m.Put(m.decorations, OpMemberDecorate, {st, 0, DecOffset, 0});
@@ -541,50 +545,62 @@ public:
         m.Put(m.globals, OpVariable, {m.Ptr(ScStorageBuffer, st), global_table_, ScStorageBuffer});
         translate_fn_ = m.Id();
     }
-    // uint64 translate(uint64 guest): the host address of a guest address
+    // uint64 translate(uint64 guest): the host address of a guest address. A binary search for the
+    // last range whose base is not above the address (lo = 0, hi = count; while lo < hi: mid = (lo +
+    // hi) / 2; base[mid] <= a ? lo = mid + 1 : hi = mid), then that range if the address is inside.
     void EmitTranslateFunction() {
         Module& m = m_;
         std::vector<u32>& b = m.body;
         const u32 u64t = m.U64(), ut = m.U32(), bt = m.Bool();
         const u32 param = m.Id(), entry = m.Id(), header = m.Id(), check = m.Id(), body = m.Id(), cont = m.Id(), merge = m.Id();
-        const u32 i_var = m.Id(), res_var = m.Id();
+        const u32 lo_var = m.Id(), hi_var = m.Id();
         m.Put(b, OpFunction, {u64t, translate_fn_, 0, m.Fn1(u64t, u64t)});
         m.Put(b, OpFunctionParameter, {u64t, param});
         m.Put(b, OpLabel, {entry});
-        m.Put(b, OpVariable, {m.Ptr(ScFunction, ut), i_var, ScFunction});
-        m.Put(b, OpVariable, {m.Ptr(ScFunction, u64t), res_var, ScFunction});
+        m.Put(b, OpVariable, {m.Ptr(ScFunction, ut), lo_var, ScFunction});
+        m.Put(b, OpVariable, {m.Ptr(ScFunction, ut), hi_var, ScFunction});
         auto elem = [&](u32 index) { return Op(OpLoad, u64t, {Op(OpAccessChain, m.Ptr(ScStorageBuffer, u64t), {global_table_, m.ConstU(1), index})}); };
-        m.Put(b, OpStore, {i_var, m.ConstU(0)});
-        m.Put(b, OpStore, {res_var, elem(m.ConstU(3 * kGlobalRanges))});
-        const u32 count_raw = Op(OpLoad, ut, {Op(OpAccessChain, m.Ptr(ScStorageBuffer, ut), {global_table_, m.ConstU(0), m.ConstU(0)})});
-        const u32 count = Op(OpSelect, ut, {Op(OpULessThan, bt, {count_raw, m.ConstU(kGlobalRanges)}), count_raw, m.ConstU(kGlobalRanges)});
+        const u32 count = Op(OpLoad, ut, {Op(OpAccessChain, m.Ptr(ScStorageBuffer, ut), {global_table_, m.ConstU(0), m.ConstU(0)})});
+        m.Put(b, OpStore, {lo_var, m.ConstU(0)});
+        m.Put(b, OpStore, {hi_var, count});
         m.Put(b, OpBranch, {header});
         m.Put(b, OpLabel, {header});
         m.Put(b, OpLoopMerge, {merge, cont, 0});
         m.Put(b, OpBranch, {check});
         m.Put(b, OpLabel, {check});
-        const u32 i = Op(OpLoad, ut, {i_var});
-        m.Put(b, OpBranchConditional, {Op(OpULessThan, bt, {i, count}), body, merge});
+        const u32 lo = Op(OpLoad, ut, {lo_var}), hi = Op(OpLoad, ut, {hi_var});
+        m.Put(b, OpBranchConditional, {Op(OpULessThan, bt, {lo, hi}), body, merge});
         m.Put(b, OpLabel, {body});
-        const u32 k3 = Op(OpIMul, ut, {i, m.ConstU(3)});
-        const u32 base = elem(k3), size = elem(Op(OpIAdd, ut, {k3, m.ConstU(1)})), host = elem(Op(OpIAdd, ut, {k3, m.ConstU(2)}));
-        const u32 d = Op(OpISub, u64t, {param, base});
-        const u32 inside = Op(OpULessThan, bt, {d, size});
-        const u32 cur = Op(OpLoad, u64t, {res_var});
-        m.Put(b, OpStore, {res_var, Op(OpSelect, u64t, {inside, Op(OpIAdd, u64t, {host, d}), cur})});
+        const u32 mid = Op(OpShiftRightLogical, ut, {Op(OpIAdd, ut, {lo, hi}), m.ConstU(1)});
+        const u32 base_mid = elem(Op(OpIAdd, ut, {Op(OpIMul, ut, {mid, m.ConstU(3)}), m.ConstU(1)}));
+        const u32 le = Op(OpULessThanEqual, bt, {base_mid, param});
+        m.Put(b, OpStore, {lo_var, Op(OpSelect, ut, {le, Op(OpIAdd, ut, {mid, m.ConstU(1)}), lo})});
+        m.Put(b, OpStore, {hi_var, Op(OpSelect, ut, {le, hi, mid})});
         m.Put(b, OpBranch, {cont});
         m.Put(b, OpLabel, {cont});
-        m.Put(b, OpStore, {i_var, Op(OpIAdd, ut, {i, m.ConstU(1)})});
         m.Put(b, OpBranch, {header});
         m.Put(b, OpLabel, {merge});
-        m.Put(b, OpReturnValue, {Op(OpLoad, u64t, {res_var})});
+        const u32 found_lo = Op(OpLoad, ut, {lo_var});
+        const u32 any = Op(OpUGreaterThan, bt, {found_lo, m.ConstU(0)});
+        const u32 k = Op(OpSelect, ut, {any, Op(OpISub, ut, {found_lo, m.ConstU(1)}), m.ConstU(0)});
+        const u32 k3 = Op(OpIAdd, ut, {Op(OpIMul, ut, {k, m.ConstU(3)}), m.ConstU(1)});
+        const u32 base = elem(k3), size = elem(Op(OpIAdd, ut, {k3, m.ConstU(1)})), host = elem(Op(OpIAdd, ut, {k3, m.ConstU(2)}));
+        const u32 d = Op(OpISub, u64t, {param, base});
+        const u32 inside = Op(OpLogicalAnd, bt, {any, Op(OpULessThan, bt, {d, size})});
+        m.Put(b, OpReturnValue, {Op(OpSelect, u64t, {inside, Op(OpIAdd, u64t, {host, d}), elem(m.ConstU(0))})});
         m.Put(b, OpFunctionEnd, {});
     }
-    u32 GlobalPointer(u32 lo, u32 hi) {
+    // A pointer to the host word of a guest address; with `miss`, also whether the address is in no
+    // range (the translation gave the scratch area, e[0]).
+    u32 GlobalPointer(u32 lo, u32 hi, u32* miss = nullptr) {
         Module& m = m_;
         const u32 u64t = m.U64();
         const u32 a = Op(OpBitwiseOr, u64t, {Op(OpUConvert, u64t, {lo}), Op(OpShiftLeftLogical, u64t, {Op(OpUConvert, u64t, {hi}), m.ConstU(32)})});
         const u32 host = Op(OpFunctionCall, u64t, {translate_fn_, Op(OpBitwiseAnd, u64t, {a, Const64(~u64{3})})});
+        if (miss) {
+            const u32 scratch = Op(OpLoad, u64t, {Op(OpAccessChain, m.Ptr(ScStorageBuffer, u64t), {global_table_, m.ConstU(1), m.ConstU(0)})});
+            *miss = Op(OpIEqual, m.Bool(), {host, scratch});
+        }
         return Op(OpConvertUToPtr, m.Ptr(ScPhysicalStorageBuffer, m.U32()), {host});
     }
     u32 Const64(u64 v) { // 64-bit constant (two literal words)
@@ -1147,16 +1163,22 @@ private:
                 break;
             }
             case O::GetSpecial: v = Special(in.imm); break;
+            // an address in no range goes to the scratch area: stores there are dropped, and loads and
+            // atomics there give 0 (the scratch area is never read back)
             case O::GlobalLoad: {
-                const u32 ptr = GlobalPointer(A(0), A(1));
-                v = m.Id();
-                m.Put(m.body, OpLoad, {ut, v, ptr, MemAligned, 4});
+                u32 miss = 0;
+                const u32 ptr = GlobalPointer(A(0), A(1), &miss);
+                const u32 raw = m.Id();
+                m.Put(m.body, OpLoad, {ut, raw, ptr, MemAligned, 4});
+                v = Op(OpSelect, ut, {miss, m.ConstU(0), raw});
                 break;
             }
             case O::GlobalStore: m.Put(m.body, OpStore, {GlobalPointer(A(0), A(1)), A(2), MemAligned, 4}); break;
             case O::GlobalAtomic: {
                 static const u32 ops[] = {OpAtomicIAdd, OpAtomicSMin, OpAtomicUMin, OpAtomicSMax, OpAtomicUMax, OpAtomicAnd, OpAtomicOr, OpAtomicXor, OpAtomicExchange};
-                v = Op(ops[in.imm], ut, {GlobalPointer(A(0), A(1)), m.ConstU(ScopeDevice), m.ConstU(0), A(2)});
+                u32 miss = 0;
+                const u32 ptr = GlobalPointer(A(0), A(1), &miss);
+                v = Op(OpSelect, ut, {miss, m.ConstU(0), Op(ops[in.imm], ut, {ptr, m.ConstU(ScopeDevice), m.ConstU(0), A(2)})});
                 break;
             }
             case O::EmitVertex: m.Put(m.body, OpEmitVertex, {}); break;
@@ -1221,7 +1243,7 @@ std::string CheckSpirvStructure(const std::vector<u32>& w) {
     std::set<u32> defined;
     // opcodes whose result id is operand 0 (types, labels, ext import, decoration-free globals) or operand 1
     static const std::set<u32> result_first = {OpExtInstImport, OpTypeVoid, OpTypeBool, OpTypeInt, OpTypeFloat, OpTypeVector,
-                                               OpTypeArray, OpTypeStruct, OpTypePointer, OpTypeFunction, OpLabel, OpTypeImage, OpTypeSampledImage};
+                                               OpTypeArray, OpTypeRuntimeArray, OpTypeStruct, OpTypePointer, OpTypeFunction, OpLabel, OpTypeImage, OpTypeSampledImage};
     static const std::set<u32> no_result = {OpDebugName, OpExtension, OpKill, OpEmitVertex, OpEndPrimitive, OpControlBarrier, OpReturnValue, OpMemoryModel, OpEntryPoint, OpExecutionMode, OpCapability, OpFunctionEnd, OpStore,
                                             OpDecorate, OpMemberDecorate, OpLoopMerge, OpSelectionMerge, OpBranch,
                                             OpBranchConditional, OpSwitch, OpReturn};

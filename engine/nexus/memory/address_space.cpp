@@ -24,7 +24,7 @@ u8 NeedBit(Access k) {
 } // namespace
 
 MemoryBlock::MemoryBlock(u64 size)
-    : size_((size + kPageMask) & ~kPageMask), data_(new u8[size_]()) {}
+    : size_((size + kPageMask) & ~kPageMask), data_(AllocateHost(size_)) {}
 
 // A radix-tree node: inner nodes hold children, the last level holds pages. `used` counts the
 // non-empty entries so that empty nodes can be freed and so the walkers can skip nothing cheaply.
@@ -110,6 +110,7 @@ Result AddressSpace::Map(u64 addr, u64 size, BlockPtr block, u64 block_offset, u
     }
     for (u64 i = 0; i < count; ++i)
         SetPage(first + i, Page{block, block_offset + (i << kPageShift), tag, static_cast<u8>(perm & 7)});
+    generation_.store(NextMapGeneration(), std::memory_order_release);
     return Result::Ok;
 }
 
@@ -140,6 +141,7 @@ Result AddressSpace::Alias(u64 dst, u64 src, u64 size, u8 perm, u32 tag) {
     }
     for (u64 i = 0; i < count; ++i)
         SetPage(d0 + i, Page{pages[i].block, pages[i].offset, tag, static_cast<u8>(perm & 7)});
+    generation_.store(NextMapGeneration(), std::memory_order_release);
     return Result::Ok;
 }
 
@@ -153,6 +155,7 @@ Result AddressSpace::Unmap(u64 addr, u64 size) {
         if (!p || !p->block) return Result::NotMapped;
     }
     for (u64 i = 0; i < count; ++i) ClearPage(first + i);
+    generation_.store(NextMapGeneration(), std::memory_order_release);
     lk.unlock();
     NotifyWrite(addr, size); // the range's contents changed (for observers such as a code cache)
     return Result::Ok;
@@ -326,6 +329,31 @@ std::span<u8> AddressSpace::HostSpan(u64 addr, u64 size, u8 need) {
         if ((p->perm & need) != need) return {};
     }
     return {p0->block->data() + p0->offset + (addr & kPageMask), static_cast<size_t>(size)};
+}
+
+bool AddressSpace::HostRuns(u64 addr, u64 size, std::vector<HostRun>& out) {
+    std::shared_lock<RwLock> lk(lock_);
+    if (size == 0 || addr >= limit()) return true;
+    const u64 end = size > limit() - addr ? limit() : addr + size;
+    u64 pn = addr >> kPageShift;
+    const u64 last = (end - 1) >> kPageShift;
+    while (pn <= last) {
+        u64 next = 0;
+        if (!NextMapped(pn, next) || next > last) break; // holes are skipped a node at a time
+        pn = next;
+        const Page* p0 = Lookup(pn);
+        u64 run_end = pn + 1;
+        for (; run_end <= last; ++run_end) {
+            const Page* p = Lookup(run_end);
+            if (!p || p->block != p0->block || p->offset != p0->offset + ((run_end - pn) << kPageShift)) break;
+        }
+        const u64 lo = std::max(addr, pn << kPageShift), hi = std::min(end, run_end << kPageShift);
+        MemoryBlock& b = *p0->block;
+        out.push_back({lo, hi - lo, b.data() + p0->offset + (lo - (pn << kPageShift)), b.data(), b.alloc_size(),
+                       std::shared_ptr<const void>(p0->block, b.data())});
+        pn = run_end;
+    }
+    return true;
 }
 
 void AddressSpace::AddWriteObserver(WriteObserver* o) {
