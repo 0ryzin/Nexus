@@ -368,6 +368,26 @@ refused, because Vulkan cannot filter integer formats.
 None of this has been checked on a Switch by NEXUS. The lavapipe tests below show that NEXUS
 applies the rule; they cannot show that the rule is the hardware's.
 
+## Depth format bit order (since 16 Dec 2026)
+
+NVIDIA's names in open-gpu-doc list components from the highest bits. S8Z24 has stencil in bits
+31:24 and depth in 23:0; Z24S8 has depth in 31:8 and stencil in 7:0. NEXUS assumed this until
+16 Dec 2026. Three sources, read for facts with no code copied, now agree on it:
+
+| Value | open-gpu-doc `clb197.h` (`SET_ZT_FORMAT`) | envytools rnndb `g80_defs.xml` (lowest bits first) | Mesa nouveau `nv50_formats.c` uses it for Gallium's |
+|---|---|---|---|
+| 0x16 | S8Z24 | Z24_S8_UNORM | `Z24_UNORM_S8_UINT` (depth in bits 0–23, stencil in 24–31) |
+| 0x14 | Z24S8 | S8_Z24_UNORM | (texture Z24S8 for `S8_UINT_Z24_UNORM`, depth in G) |
+| 0x15 | X8Z24 | Z24_X8_UNORM | `Z24X8_UNORM` |
+
+- Gallium names packed formats from the lowest bits, which is why the two names are mirror
+  images of each other.
+- nouveau's texture side agrees. TIC S8Z24 (0x2B) is used for `Z24_UNORM_S8_UINT` with depth
+  read from component R (the low 24 bits), and TIC Z24S8 (0x29) for `S8_UINT_Z24_UNORM` with
+  depth read from component G.
+- The nouveau file was read through a Fuchsia mirror at commit
+  `a9db8ac93508701d5681a7273460084939386ed7`.
+
 ## Unconfirmed semantics (assumed, to be checked against hardware or documentation)
 
 - Pitch-layout colour targets: NEXUS takes `SET_COLOR_TARGET_WIDTH` to be the pitch in bytes.
@@ -379,9 +399,9 @@ applies the rule; they cannot show that the rule is the hardware's.
 - A constant buffer that is not bound reads as zero.
 - **Front face** (since 16 Dec 2026): sourced from two independent implementations, not
   verified on hardware by NEXUS. See "Front face" below.
-- Depth formats follow the colour formats' naming, highest component first (S8Z24: stencil in
-  bits 31:24). With depth test enabled but no depth target, the test is taken as having nothing
-  to test (Vulkan's behaviour).
+- **Depth format bit order** (since 16 Dec 2026): sourced, not verified on hardware by NEXUS. See
+  "Depth format bit order" below. With the depth test enabled but no depth target, the test is
+  taken as having nothing to test (Vulkan's behaviour).
 - `SET_VIEWPORT_CLIP_CONTROL`'s geometry clip modes are taken to give the same pixels as
   Vulkan's clipping when the pixel Z mode is CLIP (depth clamping is refused).
 - `CLEAR_SURFACE`'s MRT_SELECT is read as a position in the `CT_SELECT` list, and a colour clear

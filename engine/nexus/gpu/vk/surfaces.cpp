@@ -4,8 +4,9 @@
 // Registers (NVIDIA open-gpu-doc clb197.h, MIT): SET_COLOR_TARGET_A/B/WIDTH/HEIGHT/FORMAT/MEMORY
 // (0x800 + 64 j), SET_CT_SELECT (0x121C), SET_CT_MRT_ENABLE (0xFAC), SET_ZT_A/B/FORMAT/BLOCK_SIZE
 // (0xFE0..0xFEC), SET_ZT_SIZE_A/B/C (0x1228..0x1230), SET_ZT_SELECT (0x1538).
-// Depth formats' bit order is read from their names, highest component first, as for the colour
-// formats (S8Z24: stencil in 31:24); this is assumed, not confirmed.
+// Depth formats' bit order: NVIDIA's names list the highest bits first (S8Z24: stencil in 31:24,
+// depth in 23:0), as envytools' rnndb names (lowest first) and nouveau's format table agree
+// (docs/stage2/RENDERER.md, "Depth format bit order"); not verified on hardware by NEXUS.
 #include "gpu/vk/surfaces.h"
 
 #include <algorithm>
