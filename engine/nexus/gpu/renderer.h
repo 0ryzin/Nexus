@@ -43,9 +43,18 @@ struct DrawCall {
                                        // render targets, vertex streams, viewports and the rest of the state
 };
 
+// CLEAR_SURFACE: the method's value (Z, STENCIL, R/G/B/A enables, MRT_SELECT, RT_ARRAY_INDEX) and
+// the 3D engine's registers (clear values, targets, clear rectangle and control).
+struct ClearCall {
+    u32 value = 0;
+    const u32* regs = nullptr;
+};
+
 class Renderer {
 public:
     virtual ~Renderer() = default;
+    // Clears targets as CLEAR_SURFACE asks. Returns an empty string, or what NEXUS cannot do yet.
+    virtual std::string Clear(const ClearCall&, AddressSpace&) { return "this renderer does not clear surfaces"; }
     // Carries out the draw. Returns an empty string, or what NEXUS cannot do yet (the channel then
     // stops with that gap).
     virtual std::string Draw(const DrawCall& draw, AddressSpace& as) = 0;

@@ -1,6 +1,7 @@
 # NEXUS Vulkan renderer (GPU step E)
 
-Status: **E1 done, E2 in progress, E3 started (textures)** (16 Dec 2026). The renderer lives in `engine/nexus/gpu/vk/`.
+Status: **E1 done; E2, E3 and E4 in progress** (16 Dec 2026). E3 covers textures; E4 covers
+clears, depth and blending. The renderer lives in `engine/nexus/gpu/vk/`.
 It is not part of any NEXUS release build, and no game has been drawn with it.
 
 Every result on this page comes from **lavapipe** (Mesa's software Vulkan driver, llvmpipe).
@@ -79,8 +80,32 @@ registers (`DrawCall::regs`). The renderer then carries out these steps for each
      - LOD clamps and bias;
      - Vulkan's three fixed border colours.
 
+10. **Depth target (E4).** `SET_ZT_SELECT`, `SET_ZT_A/B/FORMAT/BLOCK_SIZE` and `SET_ZT_SIZE_*`
+    describe a block-linear depth target.
+    - Supported formats:
+      - Z16 → D16;
+      - ZF32 → D32F;
+      - S8Z24 and Z24S8 → D24S8, or D32F+S8 where the device has no D24;
+      - X8Z24 → X8D24 or D32F.
+    - Depth and stencil are split into Vulkan's two aspects on upload and packed back into the
+      guest word on write-back. Bits the format does not use are kept.
+    - Depth test, depth write and the depth function (`SET_DEPTH_TEST`, `SET_DEPTH_WRITE`,
+      `SET_DEPTH_FUNC`, in the OpenGL or D3D numbering) are carried out.
+11. **Blending (E4).** `SET_BLEND(i)` per target, with the common state or, with
+    `SET_BLEND_STATE_PER_TARGET`, the per-target state. This covers operations, factors and
+    separate alpha (without it, alpha blends like colour). Blend constants come from
+    `SET_BLEND_CONST_*`.
+12. **Clears (E4).** `CLEAR_SURFACE` clears all four components of one colour target (the
+    MRT_SELECT position) and/or depth and stencil.
+    - The values come from `SET_COLOR_CLEAR_VALUE`, `SET_Z_CLEAR_VALUE` and
+      `SET_STENCIL_CLEAR_VALUE`.
+    - The area is the surface clip, narrowed as `SET_CLEAR_SURFACE_CONTROL` asks by the clear
+      rectangle, scissor 0 and viewport clip 0.
+    - The renderer clears with `vkCmdClearAttachments` in a render pass, so values are converted
+      to the target's format by the Vulkan driver.
+
 This first version uploads and reads back every target, and uploads every texture, on every
-draw, and waits each time.
+draw and clear, and waits each time.
 That is correct but slow. Keeping surfaces on the GPU between draws belongs to the texture and
 surface cache (E3), and no performance figures are claimed for this version.
 
@@ -136,8 +161,13 @@ far.
 | VCAA magnification filters | E3 |
 | Block-linear textures with a block width, tile width, GOB3D or GOB depth offset | E3 |
 | A shader image type that does not match the header's texture type | (guest error or gap; reported) |
-| Depth/stencil targets, depth test, stencil test, alpha test | E4 |
-| Blending, logic operations | E4 |
+| Stencil test, alpha test, depth bounds test, depth clamping (`PIXEL_MIN_Z/MAX_Z` clamp) | E4 |
+| Depth formats ZF32_X24S8, S8, V8Z24 and the coverage formats; depth clear values outside 0..1 | E4 |
+| Dual-source blend factors (SRC1) and D3D's BOTHSRCALPHA pair; blending into integer targets; `SET_BLEND_FLOAT_OPTION` zero-times-anything | E4 |
+| Different blend state per target where the device has no independent blending | (device) |
+| Logic operations | E4 |
+| Clears of some colour components only, of integer targets, of array layers other than 0, with a reordered CT_SELECT list, or stencil clears that respect the stencil mask | E4 |
+| Depth or stencil clears without a depth target | (guest error or gap; reported) |
 | Face culling (the front-face orientation against Vulkan's has to be confirmed first) | E4 |
 | Points and lines without a geometry/tessellation stage (point size, line width) | E4 |
 | Line loops, quads, quad strips, polygons | needs conversion |
@@ -151,7 +181,7 @@ far.
 | Rasterizer discard (`SET_RASTER_ENABLE` false) | E4 |
 | Draws without a pixel program or without colour targets | E4 |
 | Several targets with `SET_CT_MRT_ENABLE` false | E4 |
-| `SET_CT_WRITE` that differs between list position and target number in a reordered `CT_SELECT` | E4 |
+| Write masks or blend state that differ between list position and target number in a reordered `CT_SELECT` | E4 |
 
 Inline indices (`DRAW_INLINE_INDEX*`) are not handled yet; they stop the channel with a gap.
 
@@ -164,6 +194,19 @@ Inline indices (`DRAW_INLINE_INDEX*`) are not handled yet; they stop the channel
   Vulkan.
 - Bytes past `SET_VERTEX_STREAM_LIMIT` read as zero.
 - A constant buffer that is not bound reads as zero.
+- Depth formats follow the colour formats' naming, highest component first (S8Z24: stencil in
+  bits 31:24). With depth test enabled but no depth target, the test is taken as having nothing
+  to test (Vulkan's behaviour).
+- `SET_VIEWPORT_CLIP_CONTROL`'s geometry clip modes are taken to give the same pixels as
+  Vulkan's clipping when the pixel Z mode is CLIP (depth clamping is refused).
+- `CLEAR_SURFACE`'s MRT_SELECT is read as a position in the `CT_SELECT` list, and a colour clear
+  ignores `SET_CT_WRITE` (the clear has its own component enables).
+- Where the Vulkan device has no D24 depth formats, a 24-bit depth is kept as a 32-bit float
+  and rounded back on write-back. That keeps the stored values, but depth tests can differ from
+  24-bit hardware in the last bit. lavapipe has D24, so this path is **not exercised** by the
+  tests.
+- `SET_SINGLE_ROP_CONTROL` and `SET_BLEND_PER_FORMAT_ENABLE` are taken as having no effect on
+  results.
 - The base vertex is added to each index, as in Vulkan's vertex offset. The shader's vertex id is
   then index + base vertex.
 - Texture level and layer layout: envytools' g80-surface.rst describes G80 to GF100. It says
@@ -190,7 +233,7 @@ positions and checks texture layouts against examples worked by hand from envyto
 - auto-sizing;
 - the refusals.
 
-`tests/test_vk_renderer.cpp`: 30 checks on lavapipe, locally (`VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json`)
+`tests/test_vk_renderer.cpp`: 47 checks on lavapipe, locally (`VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json`)
 and in CI (`shader-vulkan` job). Draws go through pushbuffers into the 3D engine, are compiled by
 NEXUS's compiler and are drawn by the renderer into guest memory. The test then reads guest
 memory back:
@@ -201,7 +244,17 @@ memory back:
   every pixel outside keeps its old bytes.
 - **Colour write mask** with alpha off: the colour is written and alpha keeps its old bytes.
 - **RF32_GF32_BF32_AF32 target:** interpolation within 1e-4.
-- Blending and an unmapped format (X8R8G8B8) are refused with gaps that name them.
+- Dual-source blending and an unmapped format (X8R8G8B8) are refused with gaps that name them.
+- **Clears and blending:**
+  - A colour clear limited to the clear rectangle: inside, the clear colour; outside, the old
+    bytes.
+  - Then a draw blended with SRC_ALPHA / ONE_MINUS_SRC_ALPHA, checked per component against the
+    expected mix.
+- **Depth, S8Z24 and ZF32:**
+  - A clear of colour, depth (0.625) and stencil (0x5A).
+  - A draw at z 0.5 with LESS: every pixel is drawn, depth 0.5 is written to within one 24-bit
+    step, and the stencil is kept.
+  - A draw at z 0.75 changes no pixel.
 - **Indexed draws:**
   - 16-bit indices with a first index of 1 and a base vertex of 2;
   - the 8-bit packed form as a triangle strip with a primitive restart, drawn as instance 0 and
@@ -222,6 +275,7 @@ Mutation checks:
 - Flipping the viewport's Y direction fails 4 checks.
 - Reading block-linear targets as if they had one-GOB blocks fails 3.
 - Dropping the base vertex fails 2.
+- Decoding S8Z24 as Z24S8 fails the depth check.
 - Not auto-sizing texture level blocks fails the level-1 texture check and 4 layout checks.
 - Turning primitive restart off is **not** caught. Without a restart the strip reads vertex
   0xFFFF, which lies outside the stream, and that is undefined in Vulkan. The restart test

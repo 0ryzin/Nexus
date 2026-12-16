@@ -309,7 +309,10 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
     swizzles, samplers (filters, address modes, anisotropy, LOD, fixed border colours).
     Checked on lavapipe (`test_vk_renderer`, `test_texture`). Still to do: cube maps, integer
     and depth textures, the global memory table, a texture cache across draws.
-  - [ ] E4 depth/stencil, blending, rasteriser state, clears; presentation.
+  - [ ] E4 (in progress): CLEAR_SURFACE (colour, depth, stencil; clear rectangle, scissor,
+    viewport clip), depth targets (Z16, ZF32, S8Z24, Z24S8, X8Z24) with depth test/write/func,
+    blending (common and per-target state, separate alpha, constants). Still to do: stencil,
+    culling, alpha test, logic operations, points/lines, presentation.
 
 ## Decisions taken (and why)
 

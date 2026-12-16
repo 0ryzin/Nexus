@@ -21,13 +21,17 @@
 
 namespace nexus::gpu::vk {
 
+class SurfaceSet;
+
 class VulkanRenderer final : public Renderer {
 public:
     explicit VulkanRenderer(Device& device) : dev_(device) {}
     ~VulkanRenderer() override;
     std::string Draw(const DrawCall& draw, AddressSpace& as) override;
+    std::string Clear(const ClearCall& clear, AddressSpace& as) override;
 
     u64 draws() const { return draws_; }
+    u64 clears() const { return clears_; }
     size_t pipelines() const { return pipelines_.size(); }
     size_t samplers() const { return samplers_.size(); }
 
@@ -44,9 +48,11 @@ private:
     Device& dev_;
     std::map<std::vector<u64>, Pipeline> pipelines_;
     std::map<std::vector<u32>, VkSampler> samplers_; // by TSC words and image type
+    std::map<std::vector<u32>, VkRenderPass> render_passes_; // by attachment formats
+    VkRenderPass RenderPass(const SurfaceSet& s, std::string& why);
     // what keeps the shaders that a cached pipeline was built from alive (the key holds their addresses)
     std::vector<std::shared_ptr<const shader::CompiledShader>> keep_;
-    u64 draws_ = 0;
+    u64 draws_ = 0, clears_ = 0;
 };
 
 } // namespace nexus::gpu::vk

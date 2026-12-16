@@ -17,6 +17,7 @@
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
 #include "gpu/vk/formats.h"
+#include "gpu/vk/surfaces.h"
 #include "gpu/vk/texture_plan.h"
 
 namespace nexus::gpu::vk {
@@ -24,24 +25,6 @@ namespace nexus::gpu::vk {
 namespace {
 
 constexpr u32 kCbufBytes = 65536; // the shaders declare 4096 x vec4 per constant buffer
-
-struct Target {
-    u32 index = 0;           // colour target (SET_COLOR_TARGET_*(index))
-    u64 address = 0;
-    u32 nv_format = 0;
-    VkFormat format = VK_FORMAT_UNDEFINED;
-    u32 bpp = 0, width = 0, height = 0;
-    bool pitch = false;
-    u32 pitch_bytes = 0;
-    BlockLinear bl;
-    std::vector<u8> guest;   // the target's bytes in guest memory (read before, written after)
-    VkImage image = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkImageView view = VK_NULL_HANDLE;
-    VkDeviceSize staging_offset = 0;
-
-    u64 GuestOffset(u32 x, u32 y) const { return pitch ? u64{y} * pitch_bytes + u64{x} * bpp : bl.Offset(x * bpp, y); }
-};
 
 float F(u32 v) { return std::bit_cast<float>(v); }
 
@@ -76,18 +59,93 @@ bool Topology(u32 t, VkPrimitiveTopology& out) {
     return true;
 }
 
+// SET_DEPTH_FUNC / compare values: OpenGL 0x200..0x207 and D3D 1..8, both in Vulkan's order
+bool CompareOp(u32 v, VkCompareOp& out) {
+    if (v >= 0x200 && v <= 0x207) { out = static_cast<VkCompareOp>(v - 0x200); return true; }
+    if (v >= 1 && v <= 8) { out = static_cast<VkCompareOp>(v - 1); return true; }
+    return false;
+}
+
+bool BlendOp(u32 v, VkBlendOp& out) {
+    switch (v) {
+    case 0x8006: case 1: out = VK_BLEND_OP_ADD; return true;
+    case 0x800A: case 2: out = VK_BLEND_OP_SUBTRACT; return true;
+    case 0x800B: case 3: out = VK_BLEND_OP_REVERSE_SUBTRACT; return true;
+    case 0x8007: case 4: out = VK_BLEND_OP_MIN; return true;
+    case 0x8008: case 5: out = VK_BLEND_OP_MAX; return true;
+    default: return false;
+    }
+}
+
+// Dual-source factors (SRC1) and D3D's BOTHSRCALPHA pair are not mapped.
+bool BlendFactor(u32 v, VkBlendFactor& out) {
+    switch (v) {
+    case 0x4000: case 0x1: out = VK_BLEND_FACTOR_ZERO; return true;
+    case 0x4001: case 0x2: out = VK_BLEND_FACTOR_ONE; return true;
+    case 0x4300: case 0x3: out = VK_BLEND_FACTOR_SRC_COLOR; return true;
+    case 0x4301: case 0x4: out = VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR; return true;
+    case 0x4302: case 0x5: out = VK_BLEND_FACTOR_SRC_ALPHA; return true;
+    case 0x4303: case 0x6: out = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA; return true;
+    case 0x4304: case 0x7: out = VK_BLEND_FACTOR_DST_ALPHA; return true;
+    case 0x4305: case 0x8: out = VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA; return true;
+    case 0x4306: case 0x9: out = VK_BLEND_FACTOR_DST_COLOR; return true;
+    case 0x4307: case 0xA: out = VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR; return true;
+    case 0x4308: case 0xB: out = VK_BLEND_FACTOR_SRC_ALPHA_SATURATE; return true;
+    case 0xC001: case 0xE: out = VK_BLEND_FACTOR_CONSTANT_COLOR; return true;
+    case 0xC002: case 0xF: out = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR; return true;
+    case 0xC003: out = VK_BLEND_FACTOR_CONSTANT_ALPHA; return true;
+    case 0xC004: out = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA; return true;
+    default: return false;
+    }
+}
+
 } // namespace
+
+VkRenderPass VulkanRenderer::RenderPass(const SurfaceSet& s, std::string& why) {
+    std::vector<u32> key;
+    for (const ColorSurface& c : s.colors) key.push_back(c.format);
+    key.push_back(s.has_depth ? s.depth.format : 0);
+    if (auto it = render_passes_.find(key); it != render_passes_.end()) return it->second;
+    std::vector<VkAttachmentDescription> att;
+    std::vector<VkAttachmentReference> refs;
+    for (const ColorSurface& c : s.colors) {
+        refs.push_back({static_cast<u32>(att.size()), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
+        att.push_back({0, c.format, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
+    }
+    VkAttachmentReference zref{static_cast<u32>(att.size()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    if (s.has_depth)
+        att.push_back({0, s.depth.format, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_LOAD,
+                       VK_ATTACHMENT_STORE_OP_STORE, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL});
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = static_cast<u32>(refs.size());
+    sub.pColorAttachments = refs.data();
+    sub.pDepthStencilAttachment = s.has_depth ? &zref : nullptr;
+    VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    rp.attachmentCount = static_cast<u32>(att.size());
+    rp.pAttachments = att.data();
+    rp.subpassCount = 1;
+    rp.pSubpasses = &sub;
+    VkRenderPass pass = VK_NULL_HANDLE;
+    if (VkResult r = dev_.fn().vkCreateRenderPass(dev_.device(), &rp, nullptr, &pass); r) {
+        why = std::string("vkCreateRenderPass failed: ") + ResultName(r);
+        return VK_NULL_HANDLE;
+    }
+    render_passes_.emplace(key, pass);
+    return pass;
+}
 
 VulkanRenderer::~VulkanRenderer() {
     for (auto& [key, p] : pipelines_) Destroy(p);
     for (auto& [key, smp] : samplers_) dev_.fn().vkDestroySampler(dev_.device(), smp, nullptr);
+    for (auto& [key, rp] : render_passes_) dev_.fn().vkDestroyRenderPass(dev_.device(), rp, nullptr);
 }
 
 void VulkanRenderer::Destroy(Pipeline& p) {
     const Functions& f = dev_.fn();
     VkDevice d = dev_.device();
     if (p.pipeline) f.vkDestroyPipeline(d, p.pipeline, nullptr);
-    if (p.render_pass) f.vkDestroyRenderPass(d, p.render_pass, nullptr);
     if (p.layout) f.vkDestroyPipelineLayout(d, p.layout, nullptr);
     if (p.set_layout) f.vkDestroyDescriptorSetLayout(d, p.set_layout, nullptr);
     for (VkShaderModule m : p.modules) f.vkDestroyShaderModule(d, m, nullptr);
@@ -105,8 +163,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     if (reg(0x1438)) return "renderer: a base instance (SET_GLOBAL_BASE_INSTANCE_INDEX) is not supported yet";
     if (reg(0x1118)) return "renderer: SET_VERTEX_ID_BASE is not supported yet";
     if (reg(0x037C) & 1) {} else return "renderer: rasterizer discard (SET_RASTER_ENABLE false) is not supported yet";
-    if (reg(0x12CC) & 1) return "renderer: depth test is not supported yet (GPU step E4)";
-    if (reg(0x1538) & 1) return "renderer: depth/stencil targets (SET_ZT_SELECT) are not supported yet (GPU step E4)";
+    if (reg(0x19BC) & 1) return "renderer: the depth bounds test is not supported yet";
+    if ((reg(0x193C) >> 3) & 3) return "renderer: depth clamping (SET_VIEWPORT_CLIP_CONTROL PIXEL_MIN_Z/MAX_Z) is not supported yet";
+    if (reg(0x19C0) & 1) return "renderer: SET_BLEND_FLOAT_OPTION ZERO_TIMES_ANYTHING_IS_ZERO is not supported yet";
     if (reg(0x1380) & 1) return "renderer: stencil test is not supported yet (GPU step E4)";
     if (reg(0x12EC) & 1) return "renderer: alpha test is not supported yet (GPU step E4)";
     if (reg(0x19C4) & 1) return "renderer: logic operations are not supported yet (GPU step E4)";
@@ -146,63 +205,55 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     const u32 patch_points = reg(0x0DCC) & 0xFF;
     if (tess && (patch_points == 0 || patch_points > 32)) return "renderer: patch size " + std::to_string(patch_points);
 
-    // ---- colour targets ----
-    const u32 ct = reg(0x121C);
-    const u32 count = ct & 0xF;
-    if (count == 0 || count > 8) return "renderer: draws without colour targets are not supported yet";
-    if (count > 1 && !(reg(0x0FAC) & 1)) return "renderer: several colour targets with SET_CT_MRT_ENABLE false are not supported yet";
-    std::vector<Target> targets(count);
-    u32 fb_w = ~0u, fb_h = ~0u;
-    for (u32 k = 0; k < count; ++k) {
-        Target& t = targets[k];
-        t.index = (ct >> (4 + 3 * k)) & 7;
-        const u32 base = 0x0800 + t.index * 64;
-        t.address = (u64{reg(base) & 0xFF} << 32) | reg(base + 4);
-        const u32 width = reg(base + 8) & 0x0FFFFFFF, height = reg(base + 0xC) & 0x1FFFF;
-        t.nv_format = reg(base + 0x10) & 0xFF;
-        const u32 mem = reg(base + 0x14);
-        const ColorFormatInfo info = ColorFormat(t.nv_format);
-        t.format = ColorTargetFormat(t.nv_format);
-        if (t.format == VK_FORMAT_UNDEFINED)
-            return "renderer: colour target format " + Hex(t.nv_format) + (info.name ? std::string(" (") + info.name + ")" : std::string()) + " is not supported yet";
-        VkFormatProperties fp{};
-        f.vkGetPhysicalDeviceFormatProperties(dev_.physical(), t.format, &fp);
-        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
-            return "renderer: the Vulkan device cannot render to colour format " + std::string(info.name);
-        t.bpp = info.bytes;
-        t.pitch = (mem >> 12) & 1;
-        if (t.pitch) {
-            if (width % t.bpp) return "renderer: pitch " + std::to_string(width) + " is not a whole number of pixels";
-            t.pitch_bytes = width;
-            t.width = width / t.bpp;
-        } else {
-            if (mem & 0xF) return "renderer: colour target block width other than one GOB";
-            t.width = width;
-            t.bl = BlockLinear{t.width * t.bpp, height, 1, (mem >> 4) & 0xF, (mem >> 8) & 0xF};
-            if (t.bl.block_height_log2 > 5 || t.bl.block_depth_log2 > 5) return "renderer: colour target block size " + Hex(mem);
-        }
-        t.height = height;
-        if (t.width == 0 || t.height == 0 || t.width > 16384 || t.height > 16384)
-            return "renderer: colour target size " + std::to_string(t.width) + "x" + std::to_string(t.height);
-        const u64 bytes = t.pitch ? u64{t.pitch_bytes} * t.height : t.bl.size();
-        t.guest.resize(bytes);
-        if (!as.Read(t.address, t.guest.data(), t.guest.size())) return "renderer: colour target " + std::to_string(t.index) + " is in unmapped GPU memory";
-        fb_w = std::min(fb_w, t.width);
-        fb_h = std::min(fb_h, t.height);
-    }
-    // SET_CT_WRITE(i): read per position in the CT_SELECT list. Whether the index is the position
-    // or the target number is not confirmed, so the two must agree when the list is not in order.
-    std::vector<VkColorComponentFlags> masks(count);
+    // ---- render targets: colour (CT_SELECT) and depth (SET_ZT_SELECT) ----
+    SurfaceSet surf(dev_);
+    if ((reg(0x121C) & 0xF) == 0) return "renderer: draws without colour targets are not supported yet";
+    if (std::string e = surf.Read(d.regs, as, true, {}, reg(0x1538) & 1); !e.empty()) return "renderer: " + e;
+    const u32 count = static_cast<u32>(surf.colors.size());
+    const u32 fb_w = surf.width, fb_h = surf.height;
+    // SET_CT_WRITE(i), SET_BLEND(i) and the per-target blend state are read per position in the
+    // CT_SELECT list. Whether the index is the position or the target number is not confirmed,
+    // so the two must agree where the list is not in order.
+    std::vector<VkPipelineColorBlendAttachmentState> blend(count);
+    const bool per_target = reg(0x12E4) & 1;
     for (u32 k = 0; k < count; ++k) {
         auto mask = [&](u32 i) {
             const u32 w = reg(0x1A00 + 4 * i);
             return VkColorComponentFlags((w & 1 ? VK_COLOR_COMPONENT_R_BIT : 0) | (w & 0x10 ? VK_COLOR_COMPONENT_G_BIT : 0) |
                                          (w & 0x100 ? VK_COLOR_COMPONENT_B_BIT : 0) | (w & 0x1000 ? VK_COLOR_COMPONENT_A_BIT : 0));
         };
-        masks[k] = mask(k);
-        if (mask(targets[k].index) != masks[k]) return "renderer: SET_CT_WRITE with a reordered CT_SELECT list is not supported yet";
-        if (reg(0x1360 + 4 * k) & 1 || reg(0x1360 + 4 * targets[k].index) & 1) return "renderer: blending is not supported yet (GPU step E4)";
+        auto state = [&](u32 i, VkPipelineColorBlendAttachmentState& b) -> std::string {
+            b = VkPipelineColorBlendAttachmentState{};
+            b.colorWriteMask = mask(i);
+            if (!(reg(0x1360 + 4 * i) & 1)) return {};
+            b.blendEnable = VK_TRUE;
+            // per target: 0x1E00 + 32 j (separate alpha, colour op/src/dst, alpha op/src/dst); otherwise the common state
+            const u32 sep = per_target ? reg(0x1E00 + 32 * i) : reg(0x133C);
+            const u32 cop = per_target ? reg(0x1E04 + 32 * i) : reg(0x1340), csrc = per_target ? reg(0x1E08 + 32 * i) : reg(0x1344),
+                      cdst = per_target ? reg(0x1E0C + 32 * i) : reg(0x1348);
+            u32 aop = per_target ? reg(0x1E10 + 32 * i) : reg(0x134C), asrc = per_target ? reg(0x1E14 + 32 * i) : reg(0x1350),
+                adst = per_target ? reg(0x1E18 + 32 * i) : reg(0x1358);
+            if (!(sep & 1)) { aop = cop; asrc = csrc; adst = cdst; } // without separate alpha, alpha blends like colour
+            if (!BlendOp(cop, b.colorBlendOp) || !BlendOp(aop, b.alphaBlendOp)) return "blend operation " + Hex(cop) + "/" + Hex(aop);
+            if (!BlendFactor(csrc, b.srcColorBlendFactor) || !BlendFactor(cdst, b.dstColorBlendFactor) ||
+                !BlendFactor(asrc, b.srcAlphaBlendFactor) || !BlendFactor(adst, b.dstAlphaBlendFactor))
+                return "blend factors " + Hex(csrc) + ", " + Hex(cdst) + ", " + Hex(asrc) + ", " + Hex(adst) + " (dual-source and D3D both-alpha factors are not supported yet)";
+            return {};
+        };
+        if (std::string e = state(k, blend[k]); !e.empty()) return "renderer: " + e;
+        VkPipelineColorBlendAttachmentState other;
+        if (std::string e = state(surf.colors[k].index, other); !e.empty()) return "renderer: " + e;
+        if (std::memcmp(&other, &blend[k], sizeof other) != 0)
+            return "renderer: write masks or blend state that differ between list position and target number in a reordered CT_SELECT list";
+        if (blend[k].blendEnable && surf.colors[k].integer) return "renderer: blending into an integer colour target";
+        if (k && std::memcmp(&blend[k], &blend[0], sizeof blend[0]) != 0 && !caps.independent_blend)
+            return "renderer: different blend state per target (the Vulkan device has no independent blending)";
     }
+    // ---- depth test ----
+    const bool depth_test = surf.has_depth && (reg(0x12CC) & 1);  // without a depth target there is nothing to test against (assumed)
+    const bool depth_write = surf.has_depth && (reg(0x12E8) & 1);
+    VkCompareOp depth_op = VK_COMPARE_OP_ALWAYS;
+    if (depth_test && !CompareOp(reg(0x130C), depth_op)) return "renderer: depth function " + Hex(reg(0x130C));
 
     // ---- viewport 0 and the scissor rectangle ----
     VkViewport vp{};
@@ -392,10 +443,18 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     key.push_back(topology);
     key.push_back(tess ? patch_points : 0);
     key.push_back(restart);
-    for (u32 k = 0; k < count; ++k) key.push_back(u64{static_cast<u32>(targets[k].format)} << 8 | masks[k]);
+    for (u32 k = 0; k < count; ++k) {
+        key.push_back(static_cast<u32>(surf.colors[k].format));
+        u64 b[4] = {};
+        std::memcpy(b, &blend[k], std::min(sizeof b, sizeof blend[k]));
+        for (u64 w : b) key.push_back(w);
+    }
+    key.push_back(surf.has_depth ? surf.depth.format : 0);
+    key.push_back(u64{depth_test} | u64{depth_write} << 1 | u64{static_cast<u32>(depth_op)} << 2);
     key.push_back(~0ull);
     for (auto& b : bindings) key.push_back(u64{b.binding} << 32 | b.stride);
     for (auto& a : attrs) key.push_back(u64{a.location} << 48 | u64{a.binding} << 40 | u64{static_cast<u32>(a.format)} << 16 | a.offset);
+    std::string why_rp;
     auto it = pipelines_.find(key);
     if (it == pipelines_.end()) {
         Pipeline p;
@@ -412,24 +471,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         pl.pSetLayouts = &p.set_layout;
         if (VkResult r = f.vkCreatePipelineLayout(device, &pl, nullptr, &p.layout); r) return fail("vkCreatePipelineLayout", r);
 
-        std::vector<VkAttachmentDescription> att(count);
-        std::vector<VkAttachmentReference> refs(count);
-        for (u32 k = 0; k < count; ++k) {
-            att[k] = {0, targets[k].format, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
-                      VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
-                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-            refs[k] = {k, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-        }
-        VkSubpassDescription sub{};
-        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-        sub.colorAttachmentCount = count;
-        sub.pColorAttachments = refs.data();
-        VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
-        rp.attachmentCount = count;
-        rp.pAttachments = att.data();
-        rp.subpassCount = 1;
-        rp.pSubpasses = &sub;
-        if (VkResult r = f.vkCreateRenderPass(device, &rp, nullptr, &p.render_pass); r) return fail("vkCreateRenderPass", r);
+        p.render_pass = RenderPass(surf, why_rp);
+        if (!p.render_pass) { Destroy(p); return "renderer: " + why_rp; }
 
         std::vector<VkPipelineShaderStageCreateInfo> stages;
         for (u32 j : slots) {
@@ -466,14 +509,16 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         rs.lineWidth = 1.0f;
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
         ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-        std::vector<VkPipelineColorBlendAttachmentState> blend(count);
-        for (u32 k = 0; k < count; ++k) blend[k].colorWriteMask = masks[k];
+        VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        dss.depthTestEnable = depth_test;
+        dss.depthWriteEnable = depth_write;
+        dss.depthCompareOp = depth_op;
         VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
         cb.attachmentCount = count;
         cb.pAttachments = blend.data();
-        const VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        const VkDynamicState dyn[3] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS};
         VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-        ds.dynamicStateCount = 2;
+        ds.dynamicStateCount = 3;
         ds.pDynamicStates = dyn;
         VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         gi.stageCount = static_cast<u32>(stages.size());
@@ -485,6 +530,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         gi.pRasterizationState = &rs;
         gi.pMultisampleState = &ms;
         gi.pColorBlendState = &cb;
+        gi.pDepthStencilState = surf.has_depth ? &dss : nullptr;
         gi.pDynamicState = &ds;
         gi.layout = p.layout;
         gi.renderPass = p.render_pass;
@@ -496,18 +542,11 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
 
     // ---- per-draw resources ----
     std::string why;
-    Device::Buffer staging, vertices, uniforms, index_buffer, tex_staging;
-    VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    Device::Buffer vertices, uniforms, index_buffer, tex_staging;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     auto cleanup = [&]() {
         if (pool) f.vkDestroyDescriptorPool(device, pool, nullptr);
-        if (framebuffer) f.vkDestroyFramebuffer(device, framebuffer, nullptr);
-        for (Target& t : targets) {
-            if (t.view) f.vkDestroyImageView(device, t.view, nullptr);
-            if (t.image) f.vkDestroyImage(device, t.image, nullptr);
-            if (t.memory) f.vkFreeMemory(device, t.memory, nullptr);
-        }
-        dev_.DestroyBuffer(staging);
+        surf.Destroy();
         dev_.DestroyBuffer(vertices);
         dev_.DestroyBuffer(uniforms);
         dev_.DestroyBuffer(index_buffer);
@@ -521,43 +560,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     auto fail = [&](const std::string& what) { cleanup(); return "renderer: " + what; };
     auto failr = [&](const char* what, VkResult r) { return fail(std::string(what) + " failed: " + ResultName(r)); };
 
-    VkDeviceSize staging_bytes = 0;
-    for (Target& t : targets) {
-        t.staging_offset = staging_bytes;
-        staging_bytes += (u64{t.width} * t.height * t.bpp + 15) & ~u64{15};
-        VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        ii.imageType = VK_IMAGE_TYPE_2D;
-        ii.format = t.format;
-        ii.extent = {t.width, t.height, 1};
-        ii.mipLevels = 1;
-        ii.arrayLayers = 1;
-        ii.samples = VK_SAMPLE_COUNT_1_BIT;
-        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        if (VkResult r = f.vkCreateImage(device, &ii, nullptr, &t.image); r) return failr("vkCreateImage", r);
-        VkMemoryRequirements req;
-        f.vkGetImageMemoryRequirements(device, t.image, &req);
-        u32 type = dev_.MemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (type == ~0u) type = dev_.MemoryType(req.memoryTypeBits, 0);
-        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        ai.allocationSize = req.size;
-        ai.memoryTypeIndex = type;
-        if (VkResult r = f.vkAllocateMemory(device, &ai, nullptr, &t.memory); r) return failr("vkAllocateMemory", r);
-        if (VkResult r = f.vkBindImageMemory(device, t.image, t.memory, 0); r) return failr("vkBindImageMemory", r);
-        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        vi.image = t.image;
-        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vi.format = t.format;
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        if (VkResult r = f.vkCreateImageView(device, &vi, nullptr, &t.view); r) return failr("vkCreateImageView", r);
-    }
-    if (!dev_.CreateBuffer(staging_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, staging, why)) return fail(why);
-    for (Target& t : targets) { // guest layout -> tightly packed rows
-        u8* out = static_cast<u8*>(staging.map) + t.staging_offset;
-        for (u32 y = 0; y < t.height; ++y)
-            for (u32 x = 0; x < t.width; ++x) std::memcpy(out + (u64{y} * t.width + x) * t.bpp, t.guest.data() + t.GuestOffset(x, y), t.bpp);
-    }
+    if (std::string e = surf.Create(pipe.render_pass); !e.empty()) return fail(e);
     if (vertex_bytes) {
         if (!dev_.CreateBuffer(vertex_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true, vertices, why)) return fail(why);
         std::memset(vertices.map, 0, vertex_bytes);
@@ -687,31 +690,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     }
     if (!writes.empty()) f.vkUpdateDescriptorSets(device, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
 
-    std::vector<VkImageView> views;
-    for (Target& t : targets) views.push_back(t.view);
-    VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-    fi.renderPass = pipe.render_pass;
-    fi.attachmentCount = count;
-    fi.pAttachments = views.data();
-    fi.width = fb_w;
-    fi.height = fb_h;
-    fi.layers = 1;
-    if (VkResult r = f.vkCreateFramebuffer(device, &fi, nullptr, &framebuffer); r) return failr("vkCreateFramebuffer", r);
-
     // ---- record: upload, draw, read back ----
     const bool ok = dev_.Submit([&](VkCommandBuffer cmd) {
-        auto barrier = [&](VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags src, VkAccessFlags dst,
-                           VkPipelineStageFlags s0, VkPipelineStageFlags s1) {
-            VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-            b.srcAccessMask = src;
-            b.dstAccessMask = dst;
-            b.oldLayout = from;
-            b.newLayout = to;
-            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            b.image = image;
-            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            f.vkCmdPipelineBarrier(cmd, s0, s1, 0, 0, nullptr, 0, nullptr, 1, &b);
-        };
         for (Tex& t : texs) {
             const TextureLayout& l = t.plan.layout;
             VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -742,21 +722,10 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
         }
-        for (Target& t : targets) {
-            barrier(t.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-            VkBufferImageCopy c{};
-            c.bufferOffset = t.staging_offset;
-            c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            c.imageExtent = {t.width, t.height, 1};
-            f.vkCmdCopyBufferToImage(cmd, staging.buffer, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
-            barrier(t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-        }
+        surf.RecordUpload(cmd);
         VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         rb.renderPass = pipe.render_pass;
-        rb.framebuffer = framebuffer;
+        rb.framebuffer = surf.framebuffer;
         rb.renderArea = {{0, 0}, {fb_w, fb_h}};
         f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
         if (scissor.extent.width && scissor.extent.height && d.vertex_count) {
@@ -766,6 +735,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
                 if (streams[s].used) f.vkCmdBindVertexBuffers(cmd, s, 1, &vertices.buffer, &streams[s].offset);
             f.vkCmdSetViewport(cmd, 0, 1, &vp);
             f.vkCmdSetScissor(cmd, 0, 1, &scissor);
+            const float constants[4] = {F(reg(0x131C)), F(reg(0x1320)), F(reg(0x1324)), F(reg(0x1328))}; // SET_BLEND_CONST_*
+            f.vkCmdSetBlendConstants(cmd, constants);
             if (d.indexed) {
                 f.vkCmdBindIndexBuffer(cmd, index_buffer.buffer, 0, d.index_size == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
                 f.vkCmdDrawIndexed(cmd, d.vertex_count, 1, 0, base_vertex, d.instance);
@@ -774,32 +745,95 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             }
         }
         f.vkCmdEndRenderPass(cmd);
-        for (Target& t : targets) {
-            barrier(t.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT);
-            VkBufferImageCopy c{};
-            c.bufferOffset = t.staging_offset;
-            c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            c.imageExtent = {t.width, t.height, 1};
-            f.vkCmdCopyImageToBuffer(cmd, t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging.buffer, 1, &c);
-        }
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        surf.RecordReadback(cmd);
     }, why);
     if (!ok) return fail(why);
 
     // ---- tightly packed rows -> guest layout, written back ----
-    for (Target& t : targets) {
-        const u8* in = static_cast<const u8*>(staging.map) + t.staging_offset;
-        for (u32 y = 0; y < t.height; ++y)
-            for (u32 x = 0; x < t.width; ++x) std::memcpy(t.guest.data() + t.GuestOffset(x, y), in + (u64{y} * t.width + x) * t.bpp, t.bpp);
-        if (!as.Write(t.address, t.guest.data(), t.guest.size())) return fail("colour target " + std::to_string(t.index) + " could not be written back");
-    }
+    if (std::string e = surf.WriteBack(as); !e.empty()) return fail(e);
     cleanup();
     ++draws_;
+    return {};
+}
+
+// CLEAR_SURFACE (clb197.h): Z_ENABLE 0, STENCIL_ENABLE 1, R/G/B/A_ENABLE 2..5, MRT_SELECT 9:6 (a
+// position in the CT_SELECT list), RT_ARRAY_INDEX 25:10. The area is the surface clip, narrowed by
+// SET_CLEAR_SURFACE_CONTROL's choices: the clear rectangle (SET_CLEAR_RECT_*), scissor 0 and
+// viewport clip 0. Values: SET_COLOR_CLEAR_VALUE(0..3) (floats), SET_Z_CLEAR_VALUE (float),
+// SET_STENCIL_CLEAR_VALUE (7:0).
+std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
+    if (!c.regs) return "renderer: the clear carries no 3D engine state";
+    auto reg = [&](u32 m) { return c.regs[m / 4]; };
+    const u32 v = c.value;
+    const bool z = v & 1, st = v & 2;
+    const u32 rgba = (v >> 2) & 0xF, k = (v >> 6) & 0xF;
+    if ((v >> 10) & 0xFFFF) return "renderer: clearing an array layer other than 0 (RT_ARRAY_INDEX) is not supported yet";
+    if (rgba && rgba != 0xF) return "renderer: clearing only some colour components is not supported yet";
+    const u32 control = reg(0x10F8);
+    if (st && (control & 1)) return "renderer: stencil clears that respect the stencil mask are not supported yet";
+    if (!rgba && !z && !st) return {}; // nothing selected: nothing to do
+    std::vector<u32> pos;
+    if (rgba) {
+        const u32 ct = reg(0x121C);
+        if (k >= (ct & 0xF)) return "renderer: CLEAR_SURFACE MRT_SELECT " + std::to_string(k) + " past SET_CT_SELECT's count";
+        if (((ct >> (4 + 3 * k)) & 7) != k) return "renderer: a colour clear with a reordered CT_SELECT list is not supported yet";
+        pos.push_back(k);
+    }
+    const bool want_depth = z || st;
+    if (want_depth && !(reg(0x1538) & 1)) return "renderer: a depth or stencil clear without a depth target (SET_ZT_SELECT)";
+    SurfaceSet surf(dev_);
+    if (std::string e = surf.Read(c.regs, as, false, pos, want_depth); !e.empty()) return "renderer: " + e;
+    if (rgba && surf.colors[0].integer) return "renderer: clearing integer colour targets is not supported yet";
+
+    int x0 = 0, y0 = 0, x1 = static_cast<int>(surf.width), y1 = static_cast<int>(surf.height);
+    auto narrow = [&](int a0, int b0, int a1, int b1) { x0 = std::max(x0, a0); y0 = std::max(y0, b0); x1 = std::min(x1, a1); y1 = std::min(y1, b1); };
+    {
+        const u32 h = reg(0x0FF4), w = reg(0x0FF8);
+        narrow(h & 0xFFFF, w & 0xFFFF, (h & 0xFFFF) + (h >> 16), (w & 0xFFFF) + (w >> 16));
+    }
+    if (control & 0x10) narrow(reg(0x0D6C) & 0xFFFF, reg(0x0D70) & 0xFFFF, reg(0x0D6C) >> 16, reg(0x0D70) >> 16);
+    if ((control & 0x100) && (reg(0x0E00) & 1)) narrow(reg(0x0E04) & 0xFFFF, reg(0x0E08) & 0xFFFF, reg(0x0E04) >> 16, reg(0x0E08) >> 16);
+    if (control & 0x1000) {
+        const u32 h = reg(0x0C00), w = reg(0x0C04); // SET_VIEWPORT_CLIP_HORIZONTAL/VERTICAL(0): X0/Y0 15:0, WIDTH/HEIGHT 31:16
+        narrow(h & 0xFFFF, w & 0xFFFF, (h & 0xFFFF) + (h >> 16), (w & 0xFFFF) + (w >> 16));
+    }
+    if (x1 <= x0 || y1 <= y0) { ++clears_; return {}; } // an empty area
+
+    std::string why;
+    const VkRenderPass pass = RenderPass(surf, why);
+    if (!pass) return "renderer: " + why;
+    if (std::string e = surf.Create(pass); !e.empty()) return "renderer: " + e;
+    std::vector<VkClearAttachment> atts;
+    if (rgba) {
+        VkClearAttachment a{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
+        for (int i = 0; i < 4; ++i) a.clearValue.color.float32[i] = F(reg(0x0D80 + 4 * i));
+        atts.push_back(a);
+    }
+    if (want_depth) {
+        VkClearAttachment a{0, 0, {}};
+        if (z) a.aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+        if (st && surf.depth.stencil) a.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        a.clearValue.depthStencil = {F(reg(0x0D90)), reg(0x0DA0) & 0xFF};
+        if (a.aspectMask) atts.push_back(a);
+        if (z && !(a.clearValue.depthStencil.depth >= 0.0f && a.clearValue.depthStencil.depth <= 1.0f))
+            return "renderer: a depth clear value outside 0..1";
+    }
+    const VkClearRect rect{{{x0, y0}, {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)}}, 0, 1};
+    const Functions& f = dev_.fn();
+    const bool ok = dev_.Submit([&](VkCommandBuffer cmd) {
+        surf.RecordUpload(cmd);
+        VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        rb.renderPass = pass;
+        rb.framebuffer = surf.framebuffer;
+        rb.renderArea = {{0, 0}, {surf.width, surf.height}};
+        f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+        if (!atts.empty()) f.vkCmdClearAttachments(cmd, static_cast<u32>(atts.size()), atts.data(), 1, &rect);
+        f.vkCmdEndRenderPass(cmd);
+        surf.RecordReadback(cmd);
+    }, why);
+    if (!ok) return "renderer: " + why;
+    if (std::string e = surf.WriteBack(as); !e.empty()) return "renderer: " + e;
+    ++clears_;
     return {};
 }
 

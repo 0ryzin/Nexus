@@ -74,7 +74,7 @@ struct Rig {
 
     // A vertex and a pixel program, the vertex stream (three vertices: position, colour), the
     // constant buffer the pixel program reads alpha from, viewport 0 over the whole target.
-    void Setup(const float colours[3][4], float alpha) {
+    void Setup(const float colours[3][4], float alpha, float z = 0.5f) {
         const auto vs = shader_programs::Vertex(), ps = shader_programs::Pixel();
         Put(kRegion, vs.data(), vs.size());
         Put(kRegion + 0x400, ps.data(), ps.size());
@@ -89,7 +89,7 @@ struct Rig {
         const float pos[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
         float v[3][8];
         for (int i = 0; i < 3; ++i) {
-            v[i][0] = pos[i][0]; v[i][1] = pos[i][1]; v[i][2] = 0.5f; v[i][3] = 1.0f;
+            v[i][0] = pos[i][0]; v[i][1] = pos[i][1]; v[i][2] = z; v[i][3] = 1.0f;
             for (int c = 0; c < 4; ++c) v[i][4 + c] = colours[i][c];
         }
         Put(kVerts, v, sizeof v);
@@ -109,6 +109,16 @@ struct Rig {
         Inc(0x0800, {u32(kTarget >> 32), u32(kTarget), width_reg, kH, format, pitch ? (1u << 12) : (block_height_log2 << 4)});
     }
     void Draw() { Inc(0x1618, {4}); Inc(0xD74, {0}); Inc(0xD78, {3}); Inc(0x1614, {0}); }
+    // a block-linear depth target the size of the colour targets (one-GOB-high blocks)
+    void Depth(u32 format, u64 address) {
+        Inc(0x0FE0, {u32(address >> 32), u32(address), format, 0});    // SET_ZT_A/B/FORMAT/BLOCK_SIZE
+        Inc(0x1228, {kW, kH, 1});                                       // SET_ZT_SIZE_A/B/C
+        Inc(0x1538, {1});                                               // SET_ZT_SELECT
+    }
+    void ClearValues(float r_, float g, float b, float a, float z, u32 s) {
+        Inc(0x0D80, {Fb(r_), Fb(g), Fb(b), Fb(a), Fb(z)});              // SET_COLOR_CLEAR_VALUE(0..3), SET_Z_CLEAR_VALUE
+        Inc(0x0DA0, {s});                                               // SET_STENCIL_CLEAR_VALUE
+    }
 };
 
 // The interpolated colour at pixel (x, y): w is 1, so it is linear in window coordinates.
@@ -128,6 +138,11 @@ int main() {
     if (!dev) { std::printf("skipped: no Vulkan device (%s)\n", why.c_str()); return 77; }
     std::printf("device: %s (%s)%s\n", dev->caps().device_name.c_str(), dev->caps().driver_name.c_str(),
                 dev->caps().cpu ? " - a software rasteriser, not GPU hardware" : "");
+    {
+        VkFormatProperties fp{};
+        dev->fn().vkGetPhysicalDeviceFormatProperties(dev->physical(), VK_FORMAT_D24_UNORM_S8_UINT, &fp);
+        std::printf("D24_UNORM_S8_UINT depth attachments: %s\n", (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) ? "yes" : "no (24-bit depth kept as float)");
+    }
     vk::VulkanRenderer renderer(*dev);
     const float colours[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
     std::string gap;
@@ -203,10 +218,11 @@ int main() {
                 if (mem[o + 3] != reinterpret_cast<const u8*>(before.data())[o + 3]) ++bad_alpha;
             }
         CHECK(bad_rgb == 0 && bad_alpha == 0, "write mask: %d colour, %d alpha differences", bad_rgb, bad_alpha);
-        // 4: state the renderer does not carry out stops the channel with a gap
-        r.Inc(0x1360, {1}); // SET_BLEND(0)
+        // 4: state the renderer does not carry out stops the channel with a gap (dual-source blending)
+        r.Inc(0x1360, {1});                                    // SET_BLEND(0)
+        r.Inc(0x133C, {0, 0x8006, 0xC900, 0x4000});            // colour: add, SRC1COLOR, zero
         r.Draw();
-        CHECK(!r.Submit(gap) && gap.find("blending") != std::string::npos, "blending refused: %s", gap.c_str());
+        CHECK(!r.Submit(gap) && gap.find("dual-source") != std::string::npos, "dual-source blending refused: %s", gap.c_str());
     }
     { // 5: RF32_GF32_BF32_AF32 pitch target: exact float interpolation
         Rig r(&renderer);
@@ -288,6 +304,101 @@ int main() {
         r.Inc(0x17EC, {(4u << 28) | (16u << 16) | 0});
         CHECK(!r.Submit(gap) && gap.find("limit") != std::string::npos, "indices past the limit refused: %s", gap.c_str());
     }
+    // ---- clears, blending and depth ----
+    constexpr u64 kDepth = kGpu + 0xF0000;
+    auto read_px = [&](Rig& r) { std::vector<u8> px(kW * kH * 4); r.Get(kTarget, px.data(), px.size()); return px; };
+    { // 14: a colour clear through CLEAR_SURFACE, limited to the clear rectangle; then a blended draw
+        Rig r(&renderer);
+        r.Setup(colours, 0.25f);
+        r.Target(0xD5, true, kW * 4);
+        std::vector<u8> before(kW * kH * 4, 0x11);
+        r.Put(kTarget, before.data(), before.size());
+        r.ClearValues(0.0f, 0.2f, 1.0f, 0.5f, 0, 0);
+        r.Inc(0x0D6C, {(50u << 16) | 10u, (30u << 16) | 2u});           // SET_CLEAR_RECT: x 10..50, y 2..30
+        r.Inc(0x10F8, {0x10});                                          // SET_CLEAR_SURFACE_CONTROL: use the clear rectangle
+        r.Inc(0x19D0, {0x3C});                                          // CLEAR_SURFACE: R, G, B, A of target position 0
+        CHECK(r.Submit(gap), "colour clear: %s", gap.c_str());
+        auto px = read_px(r);
+        int bad = 0;
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) {
+                const u8* p = &px[(y * kW + x) * 4];
+                const bool in = x >= 10 && x < 50 && y >= 2 && y < 30;
+                const u8 want[4] = {0, 51, 255, 128};
+                for (int c = 0; c < 4; ++c)
+                    if (in ? std::abs(p[c] - want[c]) > 1 : p[c] != 0x11) ++bad;
+            }
+        CHECK(bad == 0, "colour clear: %d components differ", bad);
+        CHECK(renderer.clears() >= 1, "clear counted");
+        // blending src * SRC_ALPHA + dst * (1 - SRC_ALPHA), alpha the same way (no separate alpha)
+        r.Inc(0x1360, {1});
+        r.Inc(0x133C, {0, 0x8006, 0x4302, 0x4303});
+        r.Draw();
+        CHECK(r.Submit(gap), "blended draw: %s", gap.c_str());
+        px = read_px(r);
+        bad = 0;
+        for (u32 y = 2; y < 30; ++y)
+            for (u32 x = 10; x < 50; ++x) {
+                float e[3];
+                Expected(colours, x, y, e);
+                const float dst[4] = {0, 0.2f, 1.0f, 128 / 255.0f};
+                const u8* p = &px[(y * kW + x) * 4];
+                for (int c = 0; c < 3; ++c) if (std::fabs(p[c] - 255.0f * (e[c] * 0.25f + dst[c] * 0.75f)) > 1.6f) ++bad;
+                if (std::fabs(p[3] - 255.0f * (0.25f * 0.25f + dst[3] * 0.75f)) > 1.6f) ++bad;
+            }
+        CHECK(bad == 0, "blending: %d components differ", bad);
+    }
+    for (const u32 zfmt : {0x16u, 0x0Au}) { // 15: S8Z24 and ZF32 depth targets: clear, a passing and a failing draw
+        Rig r(&renderer);
+        r.Setup(colours, 0.25f, 0.5f);
+        r.Target(0xD5, true, kW * 4);
+        r.Depth(zfmt, kDepth);
+        const BlockLinear zl{kW * 4, kH, 1, 0, 0};
+        std::vector<u8> zmem(zl.size(), 0xCD);
+        r.Put(kDepth, zmem.data(), zmem.size());
+        r.ClearValues(0, 0, 0, 0, 0.625f, 0x5A);
+        r.Inc(0x10F8, {0});
+        r.Inc(0x19D0, {0x3F});                                          // colour, depth and stencil
+        CHECK(r.Submit(gap), "depth clear (format %x): %s", zfmt, gap.c_str());
+        r.Get(kDepth, zmem.data(), zmem.size());
+        auto depth_at = [&](u32 x, u32 y) {
+            u32 w;
+            std::memcpy(&w, &zmem[zl.Offset(x * 4, y)], 4);
+            return zfmt == 0x0A ? std::bit_cast<float>(w) : (w & 0xFFFFFF) / 16777215.0f;
+        };
+        auto stencil_at = [&](u32 x, u32 y) { u32 w; std::memcpy(&w, &zmem[zl.Offset(x * 4, y)], 4); return w >> 24; };
+        int bad = 0;
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) {
+                if (std::fabs(depth_at(x, y) - 0.625f) > 1e-6f) ++bad;
+                if (zfmt == 0x16 && stencil_at(x, y) != 0x5A) ++bad;
+            }
+        CHECK(bad == 0, "depth clear (format %x): %d values differ", zfmt, bad);
+        r.Inc(0x12CC, {1});                                             // SET_DEPTH_TEST
+        r.Inc(0x12E8, {1});                                             // SET_DEPTH_WRITE
+        r.Inc(0x130C, {0x201});                                         // SET_DEPTH_FUNC: less
+        r.Draw();                                                       // z 0.5 < 0.625: drawn, depth 0.5 written
+        CHECK(r.Submit(gap), "depth-tested draw: %s", gap.c_str());
+        auto px = read_px(r);
+        r.Get(kDepth, zmem.data(), zmem.size());
+        bad = 0;
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) {
+                float e[3];
+                Expected(colours, x, y, e);
+                for (int c = 0; c < 3; ++c) if (std::fabs(px[(y * kW + x) * 4 + c] - e[c] * 255.0f) > 1.01f) ++bad;
+                if (std::fabs(depth_at(x, y) - 0.5f) > 1.0f / 16777215.0f + 1e-7f) ++bad;
+                if (zfmt == 0x16 && stencil_at(x, y) != 0x5A) ++bad;
+            }
+        CHECK(bad == 0, "passing depth test (format %x): %d values differ", zfmt, bad);
+        // a second triangle further away (z 0.75) in another colour: it fails the test everywhere
+        const float other[3][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
+        r.Setup(other, 0.25f, 0.75f);
+        r.Draw();
+        CHECK(r.Submit(gap), "failing depth test: %s", gap.c_str());
+        CHECK(read_px(r) == px, "failing depth test (format %x): pixels unchanged", zfmt);
+    }
+
     // ---- textures: the pixel program samples handle 3 at the interpolated (u, v) = attribute 1 ----
     const float uv[3][4] = {{0, 0, 0, 0}, {2, 0, 0, 0}, {0, 2, 0, 0}}; // u = (x + 0.5) / width, v = (y + 0.5) / height
     auto texture_rig = [&](Rig& r, const tic_tsc::Words& tic, const tic_tsc::Words& tsc) {

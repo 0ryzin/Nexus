@@ -498,6 +498,11 @@ private:
         }
         switch (m) {
         case 0x1B0C: return ReportSemaphore(v, c);     // SET_REPORT_SEMAPHORE_D
+        case 0x19D0: {                                  // CLEAR_SURFACE
+            if (!c.gpu.renderer) return c.Gap("CLEAR_SURFACE: no renderer is attached yet (GPU step E)");
+            if (std::string e = c.gpu.renderer->Clear(ClearCall{v, regs_.data()}, c.as); !e.empty()) return c.Gap("clear: " + e);
+            return Exec::Done;
+        }
         default: break;
         }
         if (m >= 0x2390 && m < 0x23D0) { // LOAD_CONSTANT_BUFFER(i): writes at the selected buffer + offset
