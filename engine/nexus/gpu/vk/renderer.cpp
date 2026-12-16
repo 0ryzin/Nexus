@@ -180,7 +180,6 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     if (reg(0x19BC) & 1) return "renderer: the depth bounds test is not supported yet";
     if ((reg(0x193C) >> 3) & 3) return "renderer: depth clamping (SET_VIEWPORT_CLIP_CONTROL PIXEL_MIN_Z/MAX_Z) is not supported yet";
     if (reg(0x19C0) & 1) return "renderer: SET_BLEND_FLOAT_OPTION ZERO_TIMES_ANYTHING_IS_ZERO is not supported yet";
-    if (reg(0x12EC) & 1) return "renderer: alpha test is not supported yet (GPU step E4)";
     if (reg(0x19C4) & 1) return "renderer: logic operations are not supported yet (GPU step E4)";
     if (reg(0x1534) & 1) return "renderer: multisampling (SET_ANTI_ALIAS_ENABLE) is not supported yet (GPU step E4)";
     if (reg(0x1918) & 1) return "renderer: face culling is not supported yet (GPU step E4: front-face orientation)";
@@ -261,6 +260,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         if (std::memcmp(&other, &blend[k], sizeof other) != 0)
             return "renderer: write masks or blend state that differ between list position and target number in a reordered CT_SELECT list";
         if (blend[k].blendEnable && surf.colors[k].integer) return "renderer: blending into an integer colour target";
+        if (k == 0 && (reg(0x12EC) & 1) && surf.colors[k].integer) return "renderer: the alpha test with an integer colour target";
         if (k && std::memcmp(&blend[k], &blend[0], sizeof blend[0]) != 0 && !caps.independent_blend)
             return "renderer: different blend state per target (the Vulkan device has no independent blending)";
     }

@@ -460,6 +460,28 @@ int main() {
         CHECK(!r.Submit(gap) && gap.find("front-face") != std::string::npos, "front-face input refused: %s", gap.c_str());
     }
 
+    { // 18: the alpha test (compiled into the pixel program): alpha 0.25 against GREATER 0.2 (drawn),
+      // GREATER 0.3 (killed) and the D3D LESS 0.3 (drawn)
+        Rig r(&renderer);
+        r.Setup(colours, 0.25f);
+        r.Target(0xD5, true, kW * 4);
+        auto run = [&](u32 func, float ref) {
+            std::vector<u8> px0(kW * kH * 4, 0x33);
+            r.Put(kTarget, px0.data(), px0.size());
+            r.Inc(0x12EC, {1});
+            r.Inc(0x1310, {Fb(ref), func});
+            r.Draw();
+            const bool ok = r.Submit(gap);
+            const auto px = read_px(r);
+            int drawn = 0;
+            for (u32 i = 0; i < kW * kH; ++i) drawn += px[i * 4 + 3] == 64;
+            return ok ? drawn : -1;
+        };
+        CHECK(run(0x204, 0.2f) == int(kW * kH), "alpha 0.25 > 0.2: every pixel drawn (%s)", gap.c_str());
+        CHECK(run(0x204, 0.3f) == 0, "alpha 0.25 > 0.3: every pixel killed");
+        CHECK(run(2, 0.3f) == int(kW * kH), "alpha 0.25 < 0.3 (D3D numbering): every pixel drawn");
+    }
+
     // ---- textures: the pixel program samples handle 3 at the interpolated (u, v) = attribute 1 ----
     const float uv[3][4] = {{0, 0, 0, 0}, {2, 0, 0, 0}, {0, 2, 0, 0}}; // u = (x + 0.5) / width, v = (y + 0.5) / height
     auto texture_rig = [&](Rig& r, const tic_tsc::Words& tic, const tic_tsc::Words& tsc) {

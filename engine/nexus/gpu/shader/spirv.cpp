@@ -790,6 +790,24 @@ public:
         m.Put(b, OpLabel, {kill_label});
         m.Put(b, OpKill, {});
         m.Put(b, OpLabel, {out_label});
+        if (iface_.alpha_func != 7) { // the alpha test: colour output 0's alpha against the reference
+            const u32 pass_label = m.Id(), fail_label = m.Id();
+            u32 pass = 0;
+            if (iface_.alpha_func == 0 || p_.color_reg[0][3] < 0) {
+                pass = m.ConstB(false); // never passes (also when no alpha is written: taken as failing)
+            } else {
+                const u32 bits = m.Id();
+                m.Put(b, OpLoad, {u32t, bits, reg_var_.at(p_.color_reg[0][3])});
+                const u32 a = Op(OpBitcast, m.F32(), {bits}), ref = m.ConstF(iface_.alpha_ref);
+                static const u32 kOp[7] = {0, OpFOrdLessThan, OpFOrdEqual, OpFOrdLessThanEqual, OpFOrdGreaterThan, OpFUnordNotEqual, OpFOrdGreaterThanEqual};
+                pass = Op(kOp[iface_.alpha_func], boolt, {a, ref});
+            }
+            m.Put(b, OpSelectionMerge, {pass_label, 0});
+            m.Put(b, OpBranchConditional, {pass, pass_label, fail_label});
+            m.Put(b, OpLabel, {fail_label});
+            m.Put(b, OpKill, {});
+            m.Put(b, OpLabel, {pass_label});
+        }
         for (auto [t, var] : color_var_) {
             const u32 scalar = ScalarOf(iface_.color_output[t]);
             const u32 vec = m.Vec(scalar, 4);

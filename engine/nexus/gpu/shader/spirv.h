@@ -47,6 +47,11 @@ struct StageInterface {
     // Texture handles whose image holds integers (from the bound texture's format): sampled with a
     // signed or unsigned integer type; the results reach the registers as their bits. Others: float.
     std::map<u32, AttrType> texture_kind;
+    // Pixel shaders: the alpha test (SET_ALPHA_TEST/FUNC/REF) on colour output 0's alpha before the
+    // outputs are written; a failing pixel is killed. alpha_func in Vulkan's VkCompareOp order (0 never
+    // .. 7 always; 7: no test).
+    u32 alpha_func = 7;
+    float alpha_ref = 0.0f;
 };
 
 enum class SpirvStage {

@@ -5,6 +5,7 @@
 // envydis/macro.c for the macro processor's instruction set, docs/hw/memory/g80-surface.rst for
 // block-linear surfaces.
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -375,6 +376,15 @@ private:
             for (u32 k = 0; k < 8; ++k) {
                 const u32 rt = (ct >> (4 + 3 * k)) & 7;
                 iface.color_output[k] = kKind[static_cast<int>(ColorFormat(regs_[(0x0810 + rt * 64) / 4] & 0xFF).kind)];
+            }
+            // the alpha test (SET_ALPHA_TEST, SET_ALPHA_REF, SET_ALPHA_FUNC in OpenGL or D3D numbering) is
+            // carried out by the pixel program
+            if (st.stage == shader::SpirvStage::Fragment && (regs_[0x12EC / 4] & 1)) {
+                const u32 fn = regs_[0x1314 / 4];
+                if (fn >= 0x200 && fn <= 0x207) iface.alpha_func = fn - 0x200;
+                else if (fn >= 1 && fn <= 8) iface.alpha_func = fn - 1;
+                else return c.Gap("draw: alpha function " + Hex(fn));
+                iface.alpha_ref = std::bit_cast<float>(regs_[0x1310 / 4]);
             }
             // tessellation state (SET_TESSELLATION_PARAMETERS) and the geometry input primitive
             const u32 tp = regs_[0x320 / 4];

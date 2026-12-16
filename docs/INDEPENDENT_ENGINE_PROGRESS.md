@@ -315,8 +315,9 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
   - [ ] E4 (in progress): CLEAR_SURFACE (colour, depth, stencil; clear rectangle, scissor,
     viewport clip), depth targets (Z16, ZF32, S8Z24, Z24S8, X8Z24) with depth test/write/func,
     blending (common and per-target state, separate alpha, constants), one-sided stencil. Still
-    to do: the front-face orientation (culling, two-sided stencil, the front-face input), alpha
-    test, logic operations, points/lines, presentation.
+    to do: the front-face orientation (culling, two-sided stencil, the front-face input), logic
+    operations, points/lines, presentation in the front end. Done since: alpha test (compiled into
+    the pixel program), cube maps, integer textures, inline indices, 2D copies.
 
 ## Decisions taken (and why)
 

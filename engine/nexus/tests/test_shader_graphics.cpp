@@ -73,8 +73,8 @@ static ir::Program Build(Asm& a, const Header& h) {
     if (!err.empty()) std::printf("header: %s\n", err.c_str());
     return Translate(BuildCfg(read, 8, static_cast<u32>(w.size() * 8)), read, sh);
 }
-static void Spirv(const char* name, const ir::Program& p, SpirvStage stage) {
-    const SpirvResult r = EmitSpirv(p, stage);
+static void Spirv(const char* name, const ir::Program& p, SpirvStage stage, const StageInterface* iface = nullptr) {
+    const SpirvResult r = EmitSpirv(p, stage, DenormMode::Preserve, iface);
     CHECK(r.error.empty(), "%s: %s", name, r.error.c_str());
     const std::string st = CheckSpirvStructure(r.words);
     CHECK(st.empty(), "%s structure: %s", name, st.c_str());
@@ -158,6 +158,10 @@ int main() {
         k.cbuf = s.cbuf;
         CHECK(ir::Run(p, k) == ir::RunResult::Kill, "pixel shader kills");
         Spirv("fragment_basic", p, SpirvStage::Fragment);
+        StageInterface alpha;
+        alpha.alpha_func = 4; // greater
+        alpha.alpha_ref = 0.5f;
+        Spirv("fragment_alpha_test", p, SpirvStage::Fragment, &alpha);
         ir::Program po = p;
         ir::LiveAtExit live;
         for (u32 c = 0; c < 4; ++c) live.regs[c] = true;

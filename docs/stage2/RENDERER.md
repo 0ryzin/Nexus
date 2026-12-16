@@ -101,7 +101,15 @@ registers (`DrawCall::regs`). The renderer then carries out these steps for each
     `SET_BLEND_STATE_PER_TARGET`, the per-target state. This covers operations, factors and
     separate alpha (without it, alpha blends like colour). Blend constants come from
     `SET_BLEND_CONST_*`.
-12. **Clears (E4).** `CLEAR_SURFACE` clears all four components of one colour target (the
+12. **Alpha test (E4).**
+    - `SET_ALPHA_TEST`, `SET_ALPHA_REF` and `SET_ALPHA_FUNC` (OpenGL or D3D numbering) are
+      compiled into the pixel program (`StageInterface::alpha_func/alpha_ref`, cache format 9).
+    - Colour output 0's alpha is compared with the reference before the outputs are written, and
+      a failing pixel is killed.
+    - The comparisons are ordered (a NaN alpha fails), except "not equal", which a NaN passes.
+    - A program that writes no alpha fails the test.
+    - These NaN and no-alpha rules are NEXUS's choices; they are not confirmed.
+13. **Clears (E4).** `CLEAR_SURFACE` clears all four components of one colour target (the
     MRT_SELECT position) and/or depth and stencil.
     - The values come from `SET_COLOR_CLEAR_VALUE`, `SET_Z_CLEAR_VALUE` and
       `SET_STENCIL_CLEAR_VALUE`.
@@ -172,7 +180,7 @@ refused, because Vulkan cannot filter integer formats.
 | Block-linear textures with a block width, tile width, GOB3D or GOB depth offset | E3 |
 | A shader image type that does not match the header's texture type | (guest error or gap; reported) |
 | Two-sided stencil with a different back face; pixel programs that read the front-face input | E4 (orientation) |
-| Alpha test, depth bounds test, depth clamping (`PIXEL_MIN_Z/MAX_Z` clamp) | E4 |
+| The alpha test with an integer colour target 0; depth bounds test, depth clamping (`PIXEL_MIN_Z/MAX_Z` clamp) | E4 |
 | Depth formats ZF32_X24S8, S8, V8Z24 and the coverage formats; depth clear values outside 0..1 | E4 |
 | Dual-source blend factors (SRC1) and D3D's BOTHSRCALPHA pair; blending into integer targets; `SET_BLEND_FLOAT_OPTION` zero-times-anything | E4 |
 | Different blend state per target where the device has no independent blending | (device) |
@@ -276,7 +284,7 @@ positions and checks texture layouts against examples worked by hand from envyto
 - auto-sizing;
 - the refusals.
 
-`tests/test_vk_renderer.cpp`: 70 checks on lavapipe, locally (`VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json`)
+`tests/test_vk_renderer.cpp`: 73 checks on lavapipe, locally (`VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json`)
 and in CI (`shader-vulkan` job). Draws go through pushbuffers into the 3D engine, are compiled by
 NEXUS's compiler and are drawn by the renderer into guest memory. The test then reads guest
 memory back:
@@ -298,6 +306,9 @@ memory back:
   - A draw at z 0.5 with LESS: every pixel is drawn, depth 0.5 is written to within one 24-bit
     step, and the stencil is kept.
   - A draw at z 0.75 changes no pixel.
+- **Alpha test:** alpha 0.25 against GREATER 0.2 (every pixel drawn), GREATER 0.3 (every pixel
+  killed) and the D3D-numbered LESS 0.3 (every pixel drawn). The SPIR-V is also checked by
+  spirv-val in CI (`fragment_alpha_test`).
 - **Stencil:**
   - A stencil-only clear inside a rectangle, then a draw with EQUAL 0x5A and
     increment-on-pass: pixels and stencil (0x5B) change inside the rectangle only, and depth is
