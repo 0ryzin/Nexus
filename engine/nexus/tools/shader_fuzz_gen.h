@@ -337,6 +337,32 @@ inline u64 ComputeInsn() {
     return Top(0xef50) | r | (u64{0xFF} << 8) | (u64{off} << 20) | (u64{size} << 48) | (u64{7} << 16); // STL: unpredicated
 }
 
+// Global memory (compute fuzzer): 64 words at kGlobalBase; an address pair set just before
+// each access (registers r, r+1, r even), then LDG / STG / ATOM / RED on it.
+inline constexpr u64 kGlobalBase = 0x0000000123400000ull;
+inline constexpr u32 kGlobalWords = 64;
+inline void GlobalAccess(shader_asm::Asm& a) {
+    const u32 r = Rand(kRegs / 2 - 1) * 2;
+    const u32 kind = Rand(4);
+    const u32 size_sel = Rand(8); // LDG: u8 s8 u16 s16 b32 b32 b64 b128
+    const u32 sizes[] = {0, 1, 2, 3, 4, 4, 5, 6};
+    const u32 size = kind == 0 ? sizes[size_sel] : kind == 1 ? (Coin(50) ? 4u : 5u) : 4u;
+    const u32 align = size >= 4 ? (size == 4 ? 4u : size == 5 ? 8u : 16u) : size >= 2 ? 2u : 1u;
+    const u32 off = Rand((kGlobalWords * 4 - 16) / align) * align;
+    a.Mov32i(r, static_cast<u32>(kGlobalBase) + off);
+    a.Mov32i(r + 1, static_cast<u32>(kGlobalBase >> 32));
+    u32 d = Reg();
+    if (size == 5 && d != 255) d &= ~1u;
+    if (size == 6 && d != 255) d &= ~3u;
+    if (d != 255 && (d == r || d == r + 1)) d = 255; // keep the address for nothing else, simply
+    switch (kind) {
+    case 0: a.Emit(Top(0xeed0) | d | (u64{r} << 8) | Bit(45) | (u64{size} << 48) | Guard()); break;
+    case 1: a.Emit(Top(0xeed8) | d | (u64{r} << 8) | Bit(45) | (u64{size} << 48) | (u64{7} << 16)); break;
+    case 2: { const u32 ops[] = {0, 1, 2, 5, 6, 7, 8}; a.Emit(Top(0xed00) | d | (u64{r} << 8) | (u64{Reg()} << 20) | Bit(48) | (u64{Rand(2)} << 49) | (u64{ops[Rand(7)]} << 52) | (u64{7} << 16)); break; }
+    default: { const u32 ops[] = {0, 1, 2, 5, 6, 7}; a.Emit(Top(0xebf8) | Reg() | (u64{r} << 8) | Bit(48) | (u64{Rand(2)} << 20) | (u64{ops[Rand(6)]} << 23) | (u64{7} << 16)); break; }
+    }
+}
+
 // IADD.CC then IADD.X (64-bit add or subtract), unpredicated .CC
 inline void AddCarryPair(shader_asm::Asm& a) {
     const u64 neg = Coin(50) ? Bit(48) : 0;
@@ -367,7 +393,7 @@ inline void Body(shader_asm::Asm& a, int depth, int& label, bool exits = true) {
         } else if (exits && Coin(3)) {
             a.Exit(Rand(7), Coin(50));
         } else {
-            if (Coin(4)) RroMufu(a); else if (Coin(4)) AddCarryPair(a); else if (g_compute && Coin(10)) a.Emit(ComputeInsn()); else a.Emit(RandInsn());
+            if (Coin(4)) RroMufu(a); else if (Coin(4)) AddCarryPair(a); else if (g_compute && Coin(10)) a.Emit(ComputeInsn()); else if (g_compute && Coin(8)) GlobalAccess(a); else a.Emit(RandInsn());
         }
     }
 }

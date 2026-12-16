@@ -3,6 +3,7 @@
 // worked out by hand; NEXUS_DUMP_WORDS=1 prints the words (checked with envydis when written).
 #include <bit>
 #include <cmath>
+#include <map>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -265,6 +266,55 @@ int main() {
         }
         ir::ThreadState s;
         CHECK(!run64({add_x}, {}, s), "carry in without a carry written in the block refused");
+    }
+    // global memory: 64-bit addresses in register pairs (.E), signed offsets with carry, sizes,
+    // atomics; a map stands for the mapped memory
+    {
+        std::map<u64, u32> mem;
+        const u64 base = 0x0000000500000FF0ull;
+        for (u32 k = 0; k < 16; ++k) mem[base + 4 * k] = 0x11111111u * (k + 1);
+        auto run = [&](std::initializer_list<u64> insns, ir::ThreadState& s) {
+            Asm a;
+            for (u64 w : insns) a.Emit(w);
+            a.Exit();
+            const auto words = a.Finish();
+            if (g_dump) { for (u64 x : words) std::printf("0x%016llx ", static_cast<unsigned long long>(x)); std::printf("\n"); }
+            auto read = [words](u32 o, u64& v) { if (o / 8 >= words.size()) return false; v = words[o / 8]; return true; };
+            const ir::Program p = Translate(BuildCfg(read, 8, static_cast<u32>(words.size() * 8)), read);
+            if (!p.Translated()) { std::printf("  (%s)\n", p.unsupported[0].what.c_str()); return false; }
+            s.global_read = [&](u64 a, u32& v) { auto it = mem.find(a); if (it == mem.end()) return false; v = it->second; return true; };
+            s.global_write = [&](u64 a, u32 v) { mem[a] = v; return true; };
+            const SpirvResult r = EmitSpirv(p, SpirvStage::TestCompute);
+            CHECK(r.error.empty() && CheckSpirvStructure(r.words).empty(), "global memory module: %s", r.error.c_str());
+            return ir::Run(p, s) == ir::RunResult::Exit;
+        };
+        auto ldg = [](u32 size, u32 rd, u32 ra, i32 off) { return Top(0xeed0) | rd | (u64{ra} << 8) | (u64{static_cast<u32>(off) & 0xFFFFFF} << 20) | Bit(45) | (u64{size} << 48) | (u64{7} << 16); };
+        auto stg = [](u32 size, u32 rs, u32 ra, i32 off) { return Top(0xeed8) | rs | (u64{ra} << 8) | (u64{static_cast<u32>(off) & 0xFFFFFF} << 20) | Bit(45) | (u64{size} << 48) | (u64{7} << 16); };
+        auto atom = [](u32 op, u32 size, u32 rd, u32 ra, u32 rb, i32 off) { return Top(0xed00) | rd | (u64{ra} << 8) | (u64{rb} << 20) | (u64{static_cast<u32>(off) & 0xFFFFF} << 28) | Bit(48) | (u64{size} << 49) | (u64{op} << 52) | (u64{7} << 16); };
+        ir::ThreadState s;
+        s.r[2] = static_cast<u32>(base); s.r[3] = static_cast<u32>(base >> 32);
+        s.r[10] = 0xAAAAAAAAu; s.r[11] = 0xBBBBBBBBu; s.r[12] = 5; s.r[13] = 0x80000000u;
+        const bool ok = run({ldg(4, 4, 2, 0),        // r4 = [base]
+                             ldg(4, 5, 2, 0x10),     // [base + 16] (crosses 0x...1000: carry into the high word)
+                             ldg(5, 6, 2, 8),        // r6, r7 = [base + 8], [base + 12]
+                             ldg(3, 8, 2, 6),        // s16 at base + 6: high half of the first word
+                             ldg(0, 9, 2, 5),        // u8 at base + 5
+                             stg(5, 10, 2, 0x20),    // [base + 32], [base + 36] = r10, r11
+                             atom(0, 0, 14, 2, 12, 0x28), // add 5 at base + 40 -> old
+                             atom(1, 1, 15, 2, 13, 0x2C), // signed min with 0x80000000
+                             atom(8, 0, 16, 2, 12, 0x30), // exchange
+                             ldg(4, 17, 2, -0x10)},  // base - 16: unmapped
+                            s);
+        CHECK(ok && s.r[4] == 0x11111111u && s.r[5] == 0x55555555u && s.r[6] == 0x33333333u && s.r[7] == 0x44444444u, "ldg 32 and 64 bits, carry into the high word");
+        CHECK(ok && s.r[8] == 0x2222u && s.r[9] == 0x22u, "ldg s16, u8 (second word)");
+        CHECK(mem[base + 0x20] == 0xAAAAAAAAu && mem[base + 0x24] == 0xBBBBBBBBu, "stg 64 bits");
+        CHECK(s.r[14] == 0xBBBBBBBBu && mem[base + 0x28] == 0xBBBBBBBBu + 5, "atom add returns the old value");
+        CHECK(s.r[15] == 0xCCCCCCCCu && mem[base + 0x2C] == 0x80000000u, "atom signed min");
+        CHECK(s.r[16] == 0xDDDDDDDDu && mem[base + 0x30] == 5, "atom exchange");
+        CHECK(Refused(stg(0, 10, 2, 0), "8- and 16-bit global stores"), "sub-word stg refused");
+        CHECK(Refused(atom(3, 0, 14, 2, 12, 0), "INC/DEC"), "atom inc refused");
+        CHECK(Refused(atom(0, 2, 14, 2, 12, 0), "64-bit"), "64-bit atom refused");
+        CHECK(Refused(Top(0xeec8) | 4 | (u64{2} << 8) | (u64{4} << 48) | (u64{7} << 16), "this LDG form"), "ldg with predicate refused");
     }
     // local memory: 32-bit, 8/16-bit (signed and not), 64-bit; out of range reads 0, stores dropped
     {

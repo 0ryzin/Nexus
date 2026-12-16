@@ -66,6 +66,15 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
     std::unordered_map<u32, std::array<u32, 4>> v4; // texture results
     s.local.assign((p.local_bytes + 3) / 4, 0);
     std::vector<u8> local_t(s.local.size(), Exact);
+    bool global_ok = true; // the last global access hit mapped memory
+    std::unordered_map<u64, u8> global_t;
+    bool global_all_bad = false;
+    s.global_unspec.clear();
+    s.global_all_unspec = false;
+    auto publish = [&]() {
+        for (auto [a, u] : global_t) if (u) s.global_unspec[a] = u;
+        s.global_all_unspec = global_all_bad;
+    };
     const bool ftz = s.flush_denormals;
     auto flush = [](u32 bits) { return (bits & 0x7F800000u) == 0 ? bits & 0x80000000u : bits; };
     auto f = [&](u32 id) { return std::bit_cast<float>(ftz ? flush(v[id]) : v[id]); };
@@ -168,6 +177,31 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
             case Opcode::LoadLocal: { const u32 w = v[a0] >> 2; v[id] = w < s.local.size() ? s.local[w] : 0; break; }
             case Opcode::StoreLocal: { const u32 w = v[a0] >> 2; if (w < s.local.size()) s.local[w] = v[a1]; break; }
             case Opcode::GetSpecial: v[id] = s.special ? s.special(in.imm) : 0; break;
+            case Opcode::GlobalLoad: case Opcode::GlobalStore: case Opcode::GlobalAtomic: {
+                const u64 addr = ((u64{v[a1]} << 32) | v[a0]) & ~u64{3};
+                u32 old = 0;
+                const bool mapped = s.global_read && s.global_read(addr, old);
+                global_ok = mapped;
+                if (in.op == Opcode::GlobalLoad) { v[id] = old; break; }
+                u32 nv = v[in.args[2]];
+                if (in.op == Opcode::GlobalAtomic) {
+                    const u32 b = nv;
+                    switch (in.imm) {
+                    case AtomAdd: nv = old + b; break;
+                    case AtomSMin: nv = static_cast<i32>(old) < static_cast<i32>(b) ? old : b; break;
+                    case AtomUMin: nv = old < b ? old : b; break;
+                    case AtomSMax: nv = static_cast<i32>(old) > static_cast<i32>(b) ? old : b; break;
+                    case AtomUMax: nv = old > b ? old : b; break;
+                    case AtomAnd: nv = old & b; break;
+                    case AtomOr: nv = old | b; break;
+                    case AtomXor: nv = old ^ b; break;
+                    default: nv = b; break; // exchange
+                    }
+                    v[id] = old;
+                }
+                if (mapped && s.global_write) s.global_write(addr, nv);
+                break;
+            }
             case Opcode::Tex: {
                 u32 args[8] = {};
                 for (u8 k = 0; k < in.nargs; ++k) args[k] = v[in.args[k]];
@@ -227,6 +261,20 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
                 break;
             }
             case Opcode::FDeriv: t[id] = Arbitrary; break;
+            case Opcode::GlobalLoad: case Opcode::GlobalStore: case Opcode::GlobalAtomic: {
+                // what the IR defines about memory: per word written in this run; an undefined address
+                // may have written anywhere
+                const u64 addr = ((u64{v[a1]} << 32) | v[a0]) & ~u64{3};
+                const bool addr_bad = t[a0] || t[a1];
+                u8 mem = global_all_bad ? static_cast<u8>(Arbitrary) : static_cast<u8>(Exact);
+                if (auto it = global_t.find(addr); it != global_t.end()) mem = std::max(mem, it->second);
+                if (in.op != Opcode::GlobalStore) t[id] = (addr_bad || !global_ok || mem) ? static_cast<u8>(Arbitrary) : static_cast<u8>(Exact);
+                if (in.op != Opcode::GlobalLoad) {
+                    if (addr_bad) global_all_bad = true;
+                    else global_t[addr] = (in.op == Opcode::GlobalAtomic && (mem || t[in.args[2]])) || t[in.args[2]] ? static_cast<u8>(Arbitrary) : static_cast<u8>(Exact);
+                }
+                break;
+            }
             case Opcode::LoadLocal: { const u32 w = v[a0] >> 2; t[id] = t[a0] ? static_cast<u8>(Arbitrary) : w < local_t.size() ? local_t[w] : static_cast<u8>(Exact); break; }
             case Opcode::StoreLocal: { // an undefined address may have written anywhere
                 const u32 w = v[a0] >> 2;
@@ -243,12 +291,12 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
         u32 next;
         using E = shader::Block::End;
         if (b.end == E::CondExit || b.end == E::CondKill || b.end == E::CondJump)
-            if (t[b.cond] == Arbitrary) return RunResult::Undecidable;
+            if (t[b.cond] == Arbitrary) { publish(); return RunResult::Undecidable; }
         switch (b.end) {
-        case E::Exit: return RunResult::Exit;
-        case E::Kill: return RunResult::Kill;
-        case E::CondExit: if (v[b.cond]) return RunResult::Exit; next = b.fallthrough; break;
-        case E::CondKill: if (v[b.cond]) return RunResult::Kill; next = b.fallthrough; break;
+        case E::Exit: publish(); return RunResult::Exit;
+        case E::Kill: publish(); return RunResult::Kill;
+        case E::CondExit: if (v[b.cond]) { publish(); return RunResult::Exit; } next = b.fallthrough; break;
+        case E::CondKill: if (v[b.cond]) { publish(); return RunResult::Kill; } next = b.fallthrough; break;
         case E::Jump: next = b.target; break;
         case E::CondJump: next = v[b.cond] ? b.target : b.fallthrough; break;
         default: next = b.fallthrough; break;

@@ -112,7 +112,9 @@ int main(int argc, char** argv) {
               k != ShaderCache::Key(cfg, SpirvStage::Fragment, vs, vi), "key covers code, device and stage");
         // every part of the interface (regression: the texture binding base, Y direction and
         // geometry input were missing from the key and the cache file, 16 Dec 2026)
-        StageInterface t = vi, y = vi, g = vi, d = vi, sp = vi, cw = vi, pt = vi;
+        StageInterface t = vi, y = vi, g = vi, d = vi, sp = vi, cw = vi, pt = vi, gt = vi;
+        gt.global_table_binding += 1;
+        CHECK(k != ShaderCache::Key(cfg, SpirvStage::Vertex, vs, gt), "key covers the global table binding");
         t.texture_binding_base += 1;
         y.y_negate = true;
         g.geometry_input_vertices = 6;

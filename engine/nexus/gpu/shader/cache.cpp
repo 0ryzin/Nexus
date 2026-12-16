@@ -31,15 +31,17 @@ void HashIface(Hash& h, const StageInterface& i) {
     h.U32(i.tess_spacing);
     h.U32(i.tess_cw);
     h.U32(i.tess_points);
+    h.U32(i.global_table_binding);
 }
 bool SameIface(const StageInterface& a, const StageInterface& b) {
     return a.vertex_input == b.vertex_input && a.color_output == b.color_output && a.cbuf_binding_base == b.cbuf_binding_base &&
            a.texture_binding_base == b.texture_binding_base && a.y_negate == b.y_negate && a.geometry_input_vertices == b.geometry_input_vertices &&
-           a.tess_domain == b.tess_domain && a.tess_spacing == b.tess_spacing && a.tess_cw == b.tess_cw && a.tess_points == b.tess_points;
+           a.tess_domain == b.tess_domain && a.tess_spacing == b.tess_spacing && a.tess_cw == b.tess_cw && a.tess_points == b.tess_points &&
+           a.global_table_binding == b.global_table_binding;
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 3; // 2: texture binding base, Y direction, geometry input; 3: tessellation state
+constexpr u32 kFormat = 4; // 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding
 
 struct Writer {
     std::vector<u8> d;
@@ -159,6 +161,7 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             x.U32(e->iface.tess_spacing);
             x.U32(e->iface.tess_cw);
             x.U32(e->iface.tess_points);
+            x.U32(e->iface.global_table_binding);
             x.U32(static_cast<u32>(e->guest.size()));
             x.Bytes(e->guest.data(), e->guest.size());
             x.U32(static_cast<u32>(e->spirv.size()));
@@ -234,6 +237,7 @@ bool ShaderCache::Load(const std::string& path, std::string* reason) {
         e->iface.tess_spacing = x.U32();
         e->iface.tess_cw = x.U32() != 0;
         e->iface.tess_points = x.U32() != 0;
+        e->iface.global_table_binding = x.U32();
         const u32 gn = x.U32();
         if (!x.ok || gn > payload.size()) { stopped = "bad entry " + std::to_string(k); break; }
         e->guest.resize(gn);

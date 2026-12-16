@@ -31,7 +31,9 @@ enum SpvOp : u32 {
     OpTypeImage = 25, OpTypeSampledImage = 27, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88,
     OpImageSampleDrefImplicitLod = 89, OpImageSampleDrefExplicitLod = 90, OpImageFetch = 95, OpImageGather = 96,
     OpImageDrefGather = 97, OpImage = 100, OpImageQuerySizeLod = 103, OpImageQueryLevels = 106,
-    OpConstantNull = 46, OpEmitVertex = 218, OpEndPrimitive = 219, OpControlBarrier = 224, OpUMulExtended = 151, OpSMulExtended = 152, OpDPdxFine = 210, OpDPdyFine = 211,
+    OpConstantNull = 46, OpFunctionParameter = 55, OpFunctionCall = 57, OpUConvert = 113, OpConvertUToPtr = 120, OpISub = 130,
+    OpAtomicExchange = 229, OpAtomicIAdd = 234, OpAtomicSMin = 236, OpAtomicUMin = 237, OpAtomicSMax = 238, OpAtomicUMax = 239,
+    OpAtomicAnd = 240, OpAtomicOr = 241, OpAtomicXor = 242, OpReturnValue = 254, OpEmitVertex = 218, OpEndPrimitive = 219, OpControlBarrier = 224, OpUMulExtended = 151, OpSMulExtended = 152, OpDPdxFine = 210, OpDPdyFine = 211,
 };
 enum : u32 { CapSampled1D = 43, CapSampledCubeArray = 45, CapImageQuery = 50, CapImageGatherExtended = 25, ScUniformConstant = 0, ImgBias = 1, ImgLod = 2, ImgGrad = 4, ImgOffset = 0x10,
              BuiltInFragDepth = 22, ModeDepthReplacing = 12, BuiltInWorkgroupId = 26, BuiltInFrontFacing = 17, CapGeometry = 2, ModelGeometry = 3, ModeInvocations = 0, ModeInputPoints = 19,
@@ -39,7 +41,8 @@ enum : u32 { CapSampled1D = 43, CapSampledCubeArray = 45, CapImageQuery = 50, Ca
              ModeOutputPoints = 27, ModeOutputLineStrip = 28, ModeOutputTriangleStrip = 29, BuiltInPrimitiveId = 7, BuiltInInvocationId = 8,
              BuiltInLayer = 9, BuiltInViewportIndex = 10, CapTessellation = 3, ModelTessControl = 1, ModelTessEval = 2,
              ModeSpacingEqual = 1, ModeVertexOrderCw = 4, ModeVertexOrderCcw = 5, ModePointMode = 10, ModeQuads = 24, ModeIsolines = 25,
-             BuiltInTessLevelOuter = 11, BuiltInTessLevelInner = 12, BuiltInTessCoord = 13, DecPatch = 15, ScopeWorkgroup = 2, ScopeInvocation = 4, BuiltInLocalInvocationId = 27, CapDerivativeControl = 51, GlslPackHalf2x16 = 58, GlslUnpackHalf2x16 = 62 };
+             BuiltInTessLevelOuter = 11, BuiltInTessLevelInner = 12, BuiltInTessCoord = 13, DecPatch = 15, ScopeWorkgroup = 2, ScopeInvocation = 4, ScopeDevice = 1, CapInt64 = 11, CapPhysicalStorageBufferAddresses = 5347,
+             AddrPhysicalStorageBuffer64 = 5348, ScPhysicalStorageBuffer = 5349, MemAligned = 2, DecNonWritable = 24, BuiltInLocalInvocationId = 27, CapDerivativeControl = 51, GlslPackHalf2x16 = 58, GlslUnpackHalf2x16 = 62 };
 enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment = 4, ModeOriginUpperLeft = 7,
              ScInput = 1, ScOutput = 3, DecBuiltIn = 11, DecNoPerspective = 13, DecFlat = 14, DecCentroid = 16,
              DecLocation = 30, DecComponent = 31, BuiltInPosition = 0, BuiltInPointSize = 1, BuiltInClipDistance = 3,
@@ -86,6 +89,8 @@ public:
     u32 Vec(u32 elem, u32 n) { return Type({OpTypeVector, elem, n}, OpTypeVector); }
     u32 Ptr(u32 sc, u32 t) { return Type({OpTypePointer, sc, t}, OpTypePointer); }
     u32 Fn(u32 ret) { return Type({OpTypeFunction, ret}, OpTypeFunction); }
+    u32 Fn1(u32 ret, u32 param) { return Type({OpTypeFunction, ret, param}, OpTypeFunction); }
+    u32 U64() { return Type({OpTypeInt, 64, 0}, OpTypeInt); }
     u32 Array(u32 elem, u32 n) { return Type({OpTypeArray, elem, ConstU(n)}, OpTypeArray); }
     u32 Struct(std::initializer_list<u32> members, u32 tag) { // tag keeps structs with equal members apart
         std::vector<u32> key{OpTypeStruct};
@@ -140,6 +145,7 @@ public:
         DeclareCbufs();
         DeclareTextures();
         DeclareSpecials();
+        if (p_.uses_global) DeclareGlobal();
         if (stage_ == SpirvStage::Vertex && !DeclareVertex(r.error)) return r;
         if (stage_ == SpirvStage::Fragment && !DeclareFragment(r.error)) return r;
         if (stage_ == SpirvStage::Geometry && !DeclareGeometry(r.error)) return r;
@@ -208,6 +214,7 @@ public:
         if (stage_ == SpirvStage::Fragment) FragmentEpilogue();
         m.Put(b, OpReturn, {});
         m.Put(b, OpFunctionEnd, {});
+        if (translate_fn_) EmitTranslateFunction();
 
         // header section
         std::vector<u32>& h = m.header_ops;
@@ -220,9 +227,14 @@ public:
         // NaNs; Vulkan leaves both to the implementation unless the module asks (float controls)
         if (denorm_ != DenormMode::Unspecified) m.Put(h, OpCapability, {denorm_ == DenormMode::Preserve ? CapDenormPreserve : CapDenormFlushToZero});
         m.Put(h, OpCapability, {CapSignedZeroInfNanPreserve});
+        if (p_.uses_global) {
+            m.Put(h, OpCapability, {CapInt64});
+            m.Put(h, OpCapability, {CapPhysicalStorageBufferAddresses});
+        }
         m.PutString(h, OpExtension, {}, "SPV_KHR_float_controls", {});
+        if (p_.uses_global) m.PutString(h, OpExtension, {}, "SPV_KHR_physical_storage_buffer", {});
         m.PutString(h, OpExtInstImport, {glsl_}, "GLSL.std.450", {});
-        m.Put(h, OpMemoryModel, {0, 1});
+        m.Put(h, OpMemoryModel, {p_.uses_global ? AddrPhysicalStorageBuffer64 : 0u, 1});
         u32 model = ModelGLCompute;
         if (stage_ == SpirvStage::Vertex) model = ModelVertex;
         if (stage_ == SpirvStage::Fragment) model = ModelFragment;
@@ -450,6 +462,84 @@ public:
         }
         return OpV(implicit ? OpImageSampleImplicitLod : OpImageSampleExplicitLod, v4f, args);
     }
+
+    // ---- global memory ---------------------------------------------------------------------------
+    // A storage buffer at the global table binding: { uvec4 header; uint64_t e[193]; } with
+    // header.x = the number of mapped ranges (at most 64); range k: e[3k] guest base, e[3k + 1]
+    // size, e[3k + 2] host device address; e[192]: the host address used for unmapped accesses (a
+    // scratch area). The renderer fills it; accesses go through buffer device addresses.
+    static constexpr u32 kGlobalRanges = 64;
+    void DeclareGlobal() {
+        Module& m = m_;
+        const u32 u64t = m.U64(), arr = m.Array(u64t, 3 * kGlobalRanges + 1), st = m.Struct({m.Vec(m.U32(), 4), arr}, 0x2000);
+        m.Put(m.decorations, OpDecorate, {arr, DecArrayStride, 8});
+        m.Put(m.decorations, OpDecorate, {st, DecBlock});
+        m.Put(m.decorations, OpMemberDecorate, {st, 0, DecOffset, 0});
+        m.Put(m.decorations, OpMemberDecorate, {st, 1, DecOffset, 16});
+        m.Put(m.decorations, OpMemberDecorate, {st, 0, DecNonWritable});
+        m.Put(m.decorations, OpMemberDecorate, {st, 1, DecNonWritable});
+        global_table_ = m.Id();
+        m.Put(m.decorations, OpDecorate, {global_table_, DecDescriptorSet, 0});
+        m.Put(m.decorations, OpDecorate, {global_table_, DecBinding, stage_ == SpirvStage::TestCompute ? 64u : iface_.global_table_binding});
+        m.Put(m.globals, OpVariable, {m.Ptr(ScStorageBuffer, st), global_table_, ScStorageBuffer});
+        translate_fn_ = m.Id();
+    }
+    // uint64 translate(uint64 guest): the host address of a guest address
+    void EmitTranslateFunction() {
+        Module& m = m_;
+        std::vector<u32>& b = m.body;
+        const u32 u64t = m.U64(), ut = m.U32(), bt = m.Bool();
+        const u32 param = m.Id(), entry = m.Id(), header = m.Id(), check = m.Id(), body = m.Id(), cont = m.Id(), merge = m.Id();
+        const u32 i_var = m.Id(), res_var = m.Id();
+        m.Put(b, OpFunction, {u64t, translate_fn_, 0, m.Fn1(u64t, u64t)});
+        m.Put(b, OpFunctionParameter, {u64t, param});
+        m.Put(b, OpLabel, {entry});
+        m.Put(b, OpVariable, {m.Ptr(ScFunction, ut), i_var, ScFunction});
+        m.Put(b, OpVariable, {m.Ptr(ScFunction, u64t), res_var, ScFunction});
+        auto elem = [&](u32 index) { return Op(OpLoad, u64t, {Op(OpAccessChain, m.Ptr(ScStorageBuffer, u64t), {global_table_, m.ConstU(1), index})}); };
+        m.Put(b, OpStore, {i_var, m.ConstU(0)});
+        m.Put(b, OpStore, {res_var, elem(m.ConstU(3 * kGlobalRanges))});
+        const u32 count_raw = Op(OpLoad, ut, {Op(OpAccessChain, m.Ptr(ScStorageBuffer, ut), {global_table_, m.ConstU(0), m.ConstU(0)})});
+        const u32 count = Op(OpSelect, ut, {Op(OpULessThan, bt, {count_raw, m.ConstU(kGlobalRanges)}), count_raw, m.ConstU(kGlobalRanges)});
+        m.Put(b, OpBranch, {header});
+        m.Put(b, OpLabel, {header});
+        m.Put(b, OpLoopMerge, {merge, cont, 0});
+        m.Put(b, OpBranch, {check});
+        m.Put(b, OpLabel, {check});
+        const u32 i = Op(OpLoad, ut, {i_var});
+        m.Put(b, OpBranchConditional, {Op(OpULessThan, bt, {i, count}), body, merge});
+        m.Put(b, OpLabel, {body});
+        const u32 k3 = Op(OpIMul, ut, {i, m.ConstU(3)});
+        const u32 base = elem(k3), size = elem(Op(OpIAdd, ut, {k3, m.ConstU(1)})), host = elem(Op(OpIAdd, ut, {k3, m.ConstU(2)}));
+        const u32 d = Op(OpISub, u64t, {param, base});
+        const u32 inside = Op(OpULessThan, bt, {d, size});
+        const u32 cur = Op(OpLoad, u64t, {res_var});
+        m.Put(b, OpStore, {res_var, Op(OpSelect, u64t, {inside, Op(OpIAdd, u64t, {host, d}), cur})});
+        m.Put(b, OpBranch, {cont});
+        m.Put(b, OpLabel, {cont});
+        m.Put(b, OpStore, {i_var, Op(OpIAdd, ut, {i, m.ConstU(1)})});
+        m.Put(b, OpBranch, {header});
+        m.Put(b, OpLabel, {merge});
+        m.Put(b, OpReturnValue, {Op(OpLoad, u64t, {res_var})});
+        m.Put(b, OpFunctionEnd, {});
+    }
+    u32 GlobalPointer(u32 lo, u32 hi) {
+        Module& m = m_;
+        const u32 u64t = m.U64();
+        const u32 a = Op(OpBitwiseOr, u64t, {Op(OpUConvert, u64t, {lo}), Op(OpShiftLeftLogical, u64t, {Op(OpUConvert, u64t, {hi}), m.ConstU(32)})});
+        const u32 host = Op(OpFunctionCall, u64t, {translate_fn_, Op(OpBitwiseAnd, u64t, {a, Const64(~u64{3})})});
+        return Op(OpConvertUToPtr, m.Ptr(ScPhysicalStorageBuffer, m.U32()), {host});
+    }
+    u32 Const64(u64 v) { // 64-bit constant (two literal words)
+        Module& m = m_;
+        auto it = const64_.find(v);
+        if (it != const64_.end()) return it->second;
+        const u32 id = m.Id();
+        m.Put(m.globals, OpConstant, {m.U64(), id, static_cast<u32>(v), static_cast<u32>(v >> 32)});
+        const64_[v] = id;
+        return id;
+    }
+
     u32 Special(u32 sr) {
         Module& m = m_;
         const u32 ut = m.U32();
@@ -706,6 +796,8 @@ private:
     u32 vertex_id_ = 0, instance_id_ = 0, position_ = 0, point_size_ = 0, clip_var_ = 0, frag_coord_ = 0, sample_mask_ = 0, frag_depth_ = 0;
     u32 tess_outer_[2] = {}, tess_inner_[2] = {}, tess_coord_ = 0; // [0] input, [1] output
     std::map<u32, u32> patch_var_;
+    u32 global_table_ = 0, translate_fn_ = 0;
+    std::map<u64, u32> const64_;
     struct TexVar { u32 var, image_type, sampled_type; };
     std::map<u32, TexVar> tex_var_;
     std::set<u32> caps_;
@@ -947,6 +1039,18 @@ private:
                 break;
             }
             case O::GetSpecial: v = Special(in.imm); break;
+            case O::GlobalLoad: {
+                const u32 ptr = GlobalPointer(A(0), A(1));
+                v = m.Id();
+                m.Put(m.body, OpLoad, {ut, v, ptr, MemAligned, 4});
+                break;
+            }
+            case O::GlobalStore: m.Put(m.body, OpStore, {GlobalPointer(A(0), A(1)), A(2), MemAligned, 4}); break;
+            case O::GlobalAtomic: {
+                static const u32 ops[] = {OpAtomicIAdd, OpAtomicSMin, OpAtomicUMin, OpAtomicSMax, OpAtomicUMax, OpAtomicAnd, OpAtomicOr, OpAtomicXor, OpAtomicExchange};
+                v = Op(ops[in.imm], ut, {GlobalPointer(A(0), A(1)), m.ConstU(ScopeDevice), m.ConstU(0), A(2)});
+                break;
+            }
             case O::EmitVertex: m.Put(m.body, OpEmitVertex, {}); break;
             case O::EndPrimitive: m.Put(m.body, OpEndPrimitive, {}); break;
             case O::Tex: v = Texture(in); break;
@@ -1004,7 +1108,7 @@ std::string CheckSpirvStructure(const std::vector<u32>& w) {
     // opcodes whose result id is operand 0 (types, labels, ext import, decoration-free globals) or operand 1
     static const std::set<u32> result_first = {OpExtInstImport, OpTypeVoid, OpTypeBool, OpTypeInt, OpTypeFloat, OpTypeVector,
                                                OpTypeArray, OpTypeStruct, OpTypePointer, OpTypeFunction, OpLabel, OpTypeImage, OpTypeSampledImage};
-    static const std::set<u32> no_result = {OpDebugName, OpExtension, OpKill, OpEmitVertex, OpEndPrimitive, OpControlBarrier, OpMemoryModel, OpEntryPoint, OpExecutionMode, OpCapability, OpFunctionEnd, OpStore,
+    static const std::set<u32> no_result = {OpDebugName, OpExtension, OpKill, OpEmitVertex, OpEndPrimitive, OpControlBarrier, OpReturnValue, OpMemoryModel, OpEntryPoint, OpExecutionMode, OpCapability, OpFunctionEnd, OpStore,
                                             OpDecorate, OpMemberDecorate, OpLoopMerge, OpSelectionMerge, OpBranch,
                                             OpBranchConditional, OpSwitch, OpReturn};
     std::set<std::vector<u32>> decorations;

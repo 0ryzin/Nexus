@@ -1385,6 +1385,96 @@ public:
         return true;
     }
 
+
+    // ---- global memory (LDG, STG, ATOM, RED) ---------------------------------------------------
+    // The address is ra (32-bit, high word zero) or the pair ra, ra+1 (.E) plus a signed offset.
+    std::pair<u32, u32> GlobalAddress(unsigned off_lo, unsigned off_bits, bool e) {
+        const u32 off = static_cast<u32>(static_cast<i32>(insn_.Bits(off_lo, off_bits) << (32 - off_bits)) >> (32 - off_bits));
+        const u32 ra = insn_.ra;
+        const u32 lo0 = ra == 255 ? ImmU(0) : Reg(ra);
+        const u32 hi0 = !e || ra == 255 ? ImmU(0) : Reg(ra + 1);
+        const u32 lo = Emit(Opcode::IAdd, Type::U32, {lo0, ImmU(off)});
+        const u32 carry = Emit(Opcode::Select, Type::U32, {Emit(Opcode::ICmp, Type::U1, {lo, lo0}, I_Lt), ImmU(1), ImmU(0)});
+        const u32 hi = Emit(Opcode::IAdd, Type::U32, {Emit(Opcode::IAdd, Type::U32, {hi0, carry}), ImmU(static_cast<i32>(off) < 0 ? 0xFFFFFFFFu : 0u)});
+        p_.uses_global = true;
+        return {lo, hi};
+    }
+    std::pair<u32, u32> Offset4(std::pair<u32, u32> a, u32 k) { // a + 4k, as a 64-bit address
+        if (!k) return a;
+        const u32 lo = Emit(Opcode::IAdd, Type::U32, {a.first, ImmU(4 * k)});
+        const u32 carry = Emit(Opcode::Select, Type::U32, {Emit(Opcode::ICmp, Type::U1, {lo, a.first}, I_Lt), ImmU(1), ImmU(0)});
+        return {lo, Emit(Opcode::IAdd, Type::U32, {a.second, carry})};
+    }
+    bool Ldg() {
+        if ((insn_.raw >> 48) != 0xEED0 && ((insn_.raw >> 48) & 0xFFF8) != 0xEED0) return Unsupported("this LDG form");
+        if (insn_.ra != 255 && insn_.Bit(45) && insn_.ra % 2) return Unsupported("64-bit address in a misaligned register pair");
+        const u32 size = insn_.Bits(48, 3);
+        if (size == 7) return Unsupported("LDG size 7");
+        const auto a = GlobalAddress(20, 24, insn_.Bit(45));
+        if (size >= 4) {
+            const u32 n = size == 4 ? 1 : size == 5 ? 2 : 4;
+            if (n > 1 && insn_.rd != 255 && insn_.rd % n) return Unsupported("LDG to a misaligned register");
+            std::vector<u32> v;
+            for (u32 k = 0; k < n; ++k) { const auto ak = Offset4(a, k); v.push_back(Emit(Opcode::GlobalLoad, Type::U32, {ak.first, ak.second})); }
+            for (u32 k = 0; k < n; ++k) SetReg(insn_.rd == 255 ? 255 : insn_.rd + k, v[k]);
+            return true;
+        }
+        const bool half = size >= 2, sign = size % 2;
+        const u32 w = Emit(Opcode::GlobalLoad, Type::U32, {a.first, a.second});
+        const u32 sh = Emit(Opcode::Shl, Type::U32, {Emit(Opcode::And, Type::U32, {a.first, ImmU(half ? 2u : 3u)}), ImmU(3)});
+        const u32 up = Emit(Opcode::Shl, Type::U32, {w, Emit(Opcode::IAdd, Type::U32, {ImmU(half ? 16u : 24u), Emit(Opcode::INeg, Type::U32, {sh})})});
+        SetReg(insn_.rd, Emit(sign ? Opcode::ShrS : Opcode::ShrU, Type::U32, {up, ImmU(half ? 16u : 24u)}));
+        return true;
+    }
+    bool Stg() {
+        if (guard_) return Unsupported("predicated STG");
+        if (insn_.ra != 255 && insn_.Bit(45) && insn_.ra % 2) return Unsupported("64-bit address in a misaligned register pair");
+        const u32 size = insn_.Bits(48, 3);
+        if (size < 4) return Unsupported("8- and 16-bit global stores (not atomic with their neighbours in SPIR-V)");
+        if (size == 7) return Unsupported("STG size 7");
+        const auto a = GlobalAddress(20, 24, insn_.Bit(45));
+        const u32 n = size == 4 ? 1 : size == 5 ? 2 : 4, rs = insn_.rd;
+        if (n > 1 && rs != 255 && rs % n) return Unsupported("STG from a misaligned register");
+        for (u32 k = 0; k < n; ++k) {
+            const auto ak = Offset4(a, k);
+            Emit(Opcode::GlobalStore, Type::Void, {ak.first, ak.second, rs == 255 ? ImmU(0) : Reg(rs + k)});
+        }
+        return true;
+    }
+    bool AtomOp(u32 op, u32 size, u32& out) {
+        // op: 0 add, 1 min, 2 max, 3 inc, 4 dec, 5 and, 6 or, 7 xor, 8 exch; size: 0 u32, 1 s32
+        if (size > 1) return Unsupported("atomic of size " + std::to_string(size) + " (64-bit, float or 128-bit)");
+        switch (op) {
+        case 0: out = AtomAdd; return true;
+        case 1: out = size ? AtomSMin : AtomUMin; return true;
+        case 2: out = size ? AtomSMax : AtomUMax; return true;
+        case 5: out = AtomAnd; return true;
+        case 6: out = AtomOr; return true;
+        case 7: out = AtomXor; return true;
+        case 8: out = AtomExch; return true;
+        default: return Unsupported("atomic operation " + std::to_string(op) + " (INC/DEC/SAFEADD)");
+        }
+    }
+    bool Atom() {
+        if (guard_) return Unsupported("predicated ATOM");
+        if (insn_.ra != 255 && insn_.Bit(48) && insn_.ra % 2) return Unsupported("64-bit address in a misaligned register pair");
+        u32 op;
+        if (!AtomOp(insn_.Bits(52, 4), insn_.Bits(49, 3), op)) return false;
+        const auto a = GlobalAddress(28, 20, insn_.Bit(48));
+        const u32 old = Emit(Opcode::GlobalAtomic, Type::U32, {a.first, a.second, Reg(insn_.Bits(20, 8))}, op);
+        SetReg(insn_.rd, old);
+        return true;
+    }
+    bool Red() {
+        if (guard_) return Unsupported("predicated RED");
+        if (insn_.ra != 255 && insn_.Bit(48) && insn_.ra % 2) return Unsupported("64-bit address in a misaligned register pair");
+        u32 op;
+        if (!AtomOp(insn_.Bits(23, 3), insn_.Bits(20, 3), op)) return false;
+        const auto a = GlobalAddress(28, 20, insn_.Bit(48));
+        Emit(Opcode::GlobalAtomic, Type::U32, {a.first, a.second, Reg(insn_.Bits(0, 8))}, op);
+        return true;
+    }
+
     bool Rro() {
         if (guard_) return Unsupported("predicated RRO");
         const u32 x = FMod(SrcB(true), insn_.Bit(49), insn_.Bit(45));
@@ -1489,6 +1579,10 @@ public:
         case Op::OUT: return Out();
         case Op::SHFL: return Shfl();
         case Op::LDL: return Ldl();
+        case Op::LDG: return Ldg();
+        case Op::STG: return Stg();
+        case Op::ATOM: return Atom();
+        case Op::RED: return Red();
         case Op::STL: return Stl();
         case Op::S2R: return S2r();
         case Op::FSWZADD: return Fswzadd();

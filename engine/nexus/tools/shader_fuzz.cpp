@@ -79,15 +79,25 @@ int main(int argc, char** argv) {
         s.minmax_zero_sign_unspecified = mode == "lavapipe";
         s.approx_unspecified = true; // MUFU-like functions are approximate on every GPU
         s.cbuf = [&cb](u32 i, u32 o) { return i < 2 && o < 256 ? cb[i * 64 + o / 4] : 0u; };
+        // global memory: each run on its own copy
+        std::vector<u32> gmem_init(kGlobalWords);
+        for (u32& x : gmem_init) x = RandWord();
+        auto attach = [](ir::ThreadState& t, std::vector<u32>& m) {
+            t.global_read = [&m](u64 a, u32& v) { if (a < kGlobalBase || a >= kGlobalBase + 4 * kGlobalWords) return false; v = m[(a - kGlobalBase) / 4]; return true; };
+            t.global_write = [&m](u64 a, u32 v) { if (a < kGlobalBase || a >= kGlobalBase + 4 * kGlobalWords) return false; m[(a - kGlobalBase) / 4] = v; return true; };
+        };
+        std::vector<u32> gmem = gmem_init, gmem_opt = gmem_init, gmem_live = gmem_init;
         ir::ThreadState s_opt = s;
         const ir::ThreadState init_state = s;
+        attach(s, gmem);
+        attach(s_opt, gmem_opt);
         const ir::RunResult rr = ir::Run(p, s);
         if (rr == ir::RunResult::Undecidable) { ++undecidable; continue; }
         ir::Program po = p;
         const ir::OptStats os = ir::Optimize(po, ir::LiveAtExit::All());
         forwarded += os.forwarded; dead += os.dead_writes + os.dead_values;
         const ir::RunResult ro = ir::Run(po, s_opt);
-        if (ro != rr || std::memcmp(s.r, s_opt.r, sizeof s.r) != 0 || std::memcmp(s.p, s_opt.p, sizeof s.p) != 0) {
+        if (ro != rr || std::memcmp(s.r, s_opt.r, sizeof s.r) != 0 || std::memcmp(s.p, s_opt.p, sizeof s.p) != 0 || gmem != gmem_opt) {
             std::fprintf(stderr, "case %d: the optimised program differs\n%s\n--- optimised:\n%s", c, ir::Dump(p).c_str(), ir::Dump(po).c_str());
             return 1;
         }
@@ -106,8 +116,9 @@ int main(int argc, char** argv) {
             const ir::OptStats ls = ir::Optimize(pl, live);
             dead += ls.dead_writes;
             ir::ThreadState s_live = init_state;
+            attach(s_live, gmem_live);
             const ir::RunResult rl = ir::Run(pl, s_live);
-            bool same = rl == rr;
+            bool same = rl == rr && gmem_live == gmem;
             for (u32 k = 0; k < kRegs; ++k) same &= !live.regs[k] || s_live.r[k] == s.r[k];
             for (u32 k = 0; k < 7; ++k) same &= !live.preds[k] || s_live.p[k] == s.p[k];
             if (!same) {
@@ -148,6 +159,15 @@ int main(int argc, char** argv) {
         std::fwrite(cb.data(), 4, cb.size(), g);
         std::fwrite(expect.data(), 4, expect.size(), g);
         std::fwrite(defined.data(), 4, defined.size(), g);
+        // global memory: initial, expected, defined (0 exact, 2 not compared)
+        std::vector<u32> gdef(kGlobalWords, ir::Exact);
+        for (u32 k = 0; k < kGlobalWords; ++k) {
+            auto it = s.global_unspec.find(kGlobalBase + 4 * k);
+            if (s.global_all_unspec || (it != s.global_unspec.end() && it->second)) gdef[k] = ir::Arbitrary;
+        }
+        std::fwrite(gmem_init.data(), 4, gmem_init.size(), g);
+        std::fwrite(gmem.data(), 4, gmem.size(), g);
+        std::fwrite(gdef.data(), 4, gdef.size(), g);
         std::fclose(f);
         std::fclose(g);
         ++written;

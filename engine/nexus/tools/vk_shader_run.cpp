@@ -44,7 +44,7 @@ struct Buffer {
 VkDevice g_dev;
 VkPhysicalDevice g_phys;
 
-Buffer MakeBuffer(VkDeviceSize size, VkBufferUsageFlags usage) {
+Buffer MakeBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool device_address = false) {
     Buffer b;
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = size;
@@ -63,6 +63,9 @@ Buffer MakeBuffer(VkDeviceSize size, VkBufferUsageFlags usage) {
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = type;
+    VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    if (device_address) ai.pNext = &flags;
     VK(vkAllocateMemory(g_dev, &ai, nullptr, &b.memory));
     VK(vkBindBufferMemory(g_dev, b.buffer, b.memory, 0));
     VK(vkMapMemory(g_dev, b.memory, 0, VK_WHOLE_SIZE, 0, &b.map));
@@ -138,23 +141,36 @@ int main(int argc, char** argv) {
     qci.queueFamilyIndex = family;
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
+    // global memory: buffer device addresses (Vulkan 1.2) and 64-bit integers
+    VkPhysicalDeviceVulkan12Features have12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceFeatures2 have2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    have2.pNext = &have12;
+    vkGetPhysicalDeviceFeatures2(g_phys, &have2);
+    if (!have12.bufferDeviceAddress || !have2.features.shaderInt64) { std::fprintf(stderr, "device lacks bufferDeviceAddress or shaderInt64\n"); return 3; }
+    VkPhysicalDeviceVulkan12Features want12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    want12.bufferDeviceAddress = VK_TRUE;
+    VkPhysicalDeviceFeatures want{};
+    want.shaderInt64 = VK_TRUE;
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    dci.pNext = &want12;
+    dci.pEnabledFeatures = &want;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     VK(vkCreateDevice(g_phys, &dci, nullptr, &g_dev));
     VkQueue queue;
     vkGetDeviceQueue(g_dev, family, 0, &queue);
 
-    // bindings: 0 state (storage), 1 and 2 constant buffers 0 and 1 (uniform)
-    VkDescriptorSetLayoutBinding binds[3] = {};
-    for (uint32_t i = 0; i < 3; ++i) {
-        binds[i].binding = i;
-        binds[i].descriptorType = i == 0 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    // bindings: 0 state (storage), 1 and 2 constant buffers 0 and 1 (uniform), 64 the global
+    // memory table (storage; TestCompute's binding)
+    VkDescriptorSetLayoutBinding binds[4] = {};
+    for (uint32_t i = 0; i < 4; ++i) {
+        binds[i].binding = i == 3 ? 64 : i;
+        binds[i].descriptorType = i == 0 || i == 3 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         binds[i].descriptorCount = 1;
         binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
     VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dl.bindingCount = 3;
+    dl.bindingCount = 4;
     dl.pBindings = binds;
     VkDescriptorSetLayout set_layout;
     VK(vkCreateDescriptorSetLayout(g_dev, &dl, nullptr, &set_layout));
@@ -163,7 +179,7 @@ int main(int argc, char** argv) {
     pl.pSetLayouts = &set_layout;
     VkPipelineLayout layout;
     VK(vkCreatePipelineLayout(g_dev, &pl, nullptr, &layout));
-    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2}};
+    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2}};
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     dp.maxSets = 1;
@@ -188,6 +204,20 @@ int main(int argc, char** argv) {
 
     Buffer state = MakeBuffer(265 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     Buffer cbuf[2] = {MakeBuffer(65536, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT), MakeBuffer(65536, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)};
+    // guest global memory: 64 words at kGlobalBase, then 64 scratch words for unmapped accesses
+    constexpr uint64_t kGlobalBase = 0x0000000123400000ull;
+    constexpr uint32_t kGlobalWords = 64;
+    Buffer gmem = MakeBuffer(2 * kGlobalWords * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true);
+    VkBufferDeviceAddressInfo bda{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    bda.buffer = gmem.buffer;
+    const VkDeviceAddress gaddr = vkGetBufferDeviceAddress(g_dev, &bda);
+    Buffer table = MakeBuffer(16 + 8 * 193, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    {
+        uint32_t* h = static_cast<uint32_t*>(table.map);
+        h[0] = 1;
+        uint64_t* e = reinterpret_cast<uint64_t*>(static_cast<char*>(table.map) + 16);
+        e[0] = kGlobalBase; e[1] = kGlobalWords * 4; e[2] = gaddr; e[192] = gaddr + kGlobalWords * 4;
+    }
 
     int run = 0, mismatched = 0, reported = 0;
     long not_compared = 0;
@@ -196,13 +226,18 @@ int main(int argc, char** argv) {
         const std::string base = dir + "/case_" + std::to_string(c);
         const std::vector<char> spv = ReadFile(base + ".spv"), bin = ReadFile(base + ".bin");
         if (spv.empty()) { ++absent; continue; } // skipped by the generator
-        if (spv.empty() || bin.size() != (265 + 128 + 265 + 265) * 4) continue;
+        const size_t base_words = 265 + 128 + 265 + 265;
+        if (bin.size() != base_words * 4 && bin.size() != (base_words + 3 * kGlobalWords) * 4) continue;
+        const bool has_global = bin.size() != base_words * 4;
         const uint32_t* data = reinterpret_cast<const uint32_t*>(bin.data());
         std::memcpy(state.map, data, 265 * 4);
         std::memcpy(cbuf[0].map, data + 265, 64 * 4);
         std::memcpy(cbuf[1].map, data + 265 + 64, 64 * 4);
         const uint32_t* expect = data + 265 + 128;
         const uint32_t* defined = expect + 265; // 0 exact, 1 any NaN, 2 not defined (not compared)
+        const uint32_t* gm = defined + 265;      // global memory: initial, expected, defined
+        std::memset(gmem.map, 0, 2 * kGlobalWords * 4);
+        if (has_global) std::memcpy(gmem.map, gm, kGlobalWords * 4);
 
         VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         smi.codeSize = spv.size();
@@ -224,17 +259,17 @@ int main(int argc, char** argv) {
         dsa.pSetLayouts = &set_layout;
         VkDescriptorSet set;
         VK(vkAllocateDescriptorSets(g_dev, &dsa, &set));
-        VkDescriptorBufferInfo infos[3] = {{state.buffer, 0, VK_WHOLE_SIZE}, {cbuf[0].buffer, 0, VK_WHOLE_SIZE}, {cbuf[1].buffer, 0, VK_WHOLE_SIZE}};
-        VkWriteDescriptorSet writes[3] = {};
-        for (uint32_t i = 0; i < 3; ++i) {
+        VkDescriptorBufferInfo infos[4] = {{state.buffer, 0, VK_WHOLE_SIZE}, {cbuf[0].buffer, 0, VK_WHOLE_SIZE}, {cbuf[1].buffer, 0, VK_WHOLE_SIZE}, {table.buffer, 0, VK_WHOLE_SIZE}};
+        VkWriteDescriptorSet writes[4] = {};
+        for (uint32_t i = 0; i < 4; ++i) {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = set;
-            writes[i].dstBinding = i;
+            writes[i].dstBinding = binds[i].binding;
             writes[i].descriptorCount = 1;
             writes[i].descriptorType = binds[i].descriptorType;
             writes[i].pBufferInfo = &infos[i];
         }
-        vkUpdateDescriptorSets(g_dev, 3, writes, 0, nullptr);
+        vkUpdateDescriptorSets(g_dev, 4, writes, 0, nullptr);
 
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -267,6 +302,15 @@ int main(int argc, char** argv) {
                 std::printf("case %d: %s%d got 0x%08x expected 0x%08x\n", c, what, k < 256 ? k : k < 264 ? k - 256 : 0, got[k], expect[k]);
             }
         }
+        if (has_global) {
+            const uint32_t* gg = static_cast<const uint32_t*>(gmem.map);
+            for (uint32_t k = 0; k < kGlobalWords; ++k) {
+                if (gm[2 * kGlobalWords + k] == 2) { ++not_compared; continue; }
+                if (gg[k] == gm[kGlobalWords + k]) continue;
+                bad = true;
+                if (reported < 40) { ++reported; std::printf("case %d: global word %u got 0x%08x expected 0x%08x\n", c, k, gg[k], gm[kGlobalWords + k]); }
+            }
+        }
         mismatched += bad;
         ++run;
         VK(vkFreeDescriptorSets(g_dev, pool, 1, &set));
@@ -276,6 +320,8 @@ int main(int argc, char** argv) {
     FreeBuffer(state);
     FreeBuffer(cbuf[0]);
     FreeBuffer(cbuf[1]);
+    FreeBuffer(gmem);
+    FreeBuffer(table);
     vkDestroyFence(g_dev, fence, nullptr);
     vkDestroyCommandPool(g_dev, cmd_pool, nullptr);
     vkDestroyDescriptorPool(g_dev, pool, nullptr);

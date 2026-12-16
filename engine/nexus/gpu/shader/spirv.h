@@ -38,6 +38,7 @@ struct StageInterface {
     u32 cbuf_binding_base = 0;                 // constant buffer i at binding base + i (set 0)
     u32 texture_binding_base = 32;
     bool y_negate = false;
+    u32 global_table_binding = 63;             // global memory translation table (set 0); TestCompute: 64
     u32 geometry_input_vertices = 3;           // 1 points, 2 lines, 4 lines with adjacency, 3 triangles, 6 with adjacency
     u32 tess_domain = 1;                       // 0 isolines, 1 triangles, 2 quads
     u32 tess_spacing = 0;                      // 0 equal, 1 fractional even, 2 fractional odd

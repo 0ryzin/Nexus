@@ -45,6 +45,14 @@ struct ThreadState {
     // Special registers (S2R numbering); unset reads as 0. Local memory: sized and zeroed by Run.
     std::function<u32(u32 sr)> special;
     std::vector<u32> local;
+    // Global memory, 32-bit words at 4-byte aligned guest addresses: unset reads 0 (and results
+    // are then not defined), writes go nowhere.
+    std::function<bool(u64 addr, u32& value)> global_read;
+    std::function<bool(u64 addr, u32 value)> global_write;
+    // After a run: global words whose value the IR does not define (written with undefined bits),
+    // or all of them (a store to an undefined address).
+    std::map<u64, u8> global_unspec;
+    bool global_all_unspec = false;
     // Denormal inputs and results of float arithmetic and comparisons become zero (sign kept),
     // as on a device running modules emitted with DenormMode::Flush. Bit operations (negate,
     // absolute value), moves and selects are not affected.

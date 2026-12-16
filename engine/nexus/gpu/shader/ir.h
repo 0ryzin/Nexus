@@ -67,6 +67,12 @@ enum class Opcode : u16 {
     LoadLocal,        // U32: the word at byte address args[0] (low two bits ignored); outside: 0
     StoreLocal,       // args: byte address, value; outside the memory: dropped
     GetSpecial,       // U32: special register imm (S2R numbering; Program::specials lists them)
+    // global memory: 64-bit guest GPU addresses as (low, high) U32 pairs; 32-bit words (low two
+    // address bits ignored). Which guest ranges are mapped is the renderer's business (SPIR-V: a
+    // translation table, docs); unmapped accesses are not defined.
+    GlobalLoad,       // U32: args addr_lo, addr_hi
+    GlobalStore,      // args addr_lo, addr_hi, value
+    GlobalAtomic,     // U32 (the old value): args addr_lo, addr_hi, value; imm: GlobalAtomicOp
     // textures
     Tex,              // V4; imm: index into Program::tex (what and how); args as TexInfo describes
     TexComp,          // U32 bits of component imm of the V4 args[0]
@@ -105,6 +111,8 @@ struct TexBinding {
     TexDim dim = TexDim::D2;
     bool array = false, shadow = false;
 };
+
+enum GlobalAtomicOp : u32 { AtomAdd = 0, AtomSMin, AtomUMin, AtomSMax, AtomUMax, AtomAnd, AtomOr, AtomXor, AtomExch };
 
 // How a stage input is read. Raw: the 32-bit value (vertex inputs; flat pixel inputs).
 // Perspective: the perspective-correct interpolation of a pixel input. ScreenLinear: its
@@ -175,6 +183,7 @@ struct Program {
     int depth_reg = -1; // pixel shaders writing depth: its register
     // Texture operations, and the handles used (binding order: ascending handle).
     u32 local_bytes = 0;        // local memory per thread
+    bool uses_global = false;   // global memory accessed
     std::set<u32> specials;     // special registers read
     std::vector<TexInfo> tex;
     std::map<u32, TexBinding> textures;

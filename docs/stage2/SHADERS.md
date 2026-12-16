@@ -162,6 +162,8 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | IMAD | R, C, I, RC | low product, .HI with equal signedness | .SAT, .X, .CC, .HI mixed |
 | SHFL + FSWZADD | | the derivative pair (pixel shaders): fine d/dx, d/dy | any other use |
 | HADD2, HMUL2, HFMA2 | R, C (HFMA2: C as b or c) | per-lane operand selection (both, H0_H0, H1_H1), neg, abs, .SAT, result modes (both, F32, MRG_H0, MRG_H1) | immediates, F32 operands, FMZ; HSET2/HSETP2 |
+| LDG, STG | | 8/16 (loads)/32/64/128 bits, 32-bit or register-pair (.E) addresses with signed offsets | 8/16-bit stores (not atomic with their neighbours in SPIR-V), the LDG form with a predicate output |
+| ATOM, RED | | 32-bit add, signed/unsigned min and max, and, or, xor, exchange (ATOM returns the old value) | INC, DEC, SAFEADD, 64-bit, float, CAS |
 | LDL, STL | | 8/16 (signed or not)/32/64/128 bits, register + 24-bit offset; size from the header (or the compute launch) | predicated STL, programs declaring no local memory |
 | S2R | | thread and block indices (compute), Y direction (graphics, from the viewport state) | lane id, lane masks, clocks, invocation id, thread kill, others |
 | FSET, ISET, PSETP | R, C, I | all comparisons, .BF, AND/OR/XOR | .CC, .X |
@@ -181,9 +183,16 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | TLD4 | | 2D/cube gather, arrays, component, depth compare, mask, one offset | four offsets (PTP) |
 | TXQ | | dimensions (width, height, depth/layers, levels) of a texture the program also samples | other queries, textures it does not sample, components the texture does not have |
 
-Next in order (from the real-sample report, below): global memory (LDG/STG/ATOM: needs the
-renderer's mapping of guest addresses to buffers), TXD, texture offsets, half-precision
-arithmetic (HADD2/HMUL2/HFMA2), the LOP3 immediate forms, tessellation and geometry.
+Next in order: the LOP3 immediate forms, CAS and the remaining atomics, shared memory and compute
+programs (with the compute engine), indexed attributes, HSET2/HSETP2 and half immediates.
+
+Global memory: the program sees guest GPU addresses. The SPIR-V reads a translation table (a
+storage buffer at StageInterface::global_table_binding: up to 64 ranges of guest base, size and
+host buffer device address, plus a scratch address for unmapped accesses) and accesses memory
+through buffer device addresses (SPV_KHR_physical_storage_buffer, Int64; the device needs
+bufferDeviceAddress and shaderInt64). The renderer decides which guest ranges are mapped (step E:
+from the constant-buffer words that programs read their buffer addresses from). Unmapped accesses
+are not defined (the hardware would fault). Atomics use device scope and relaxed ordering.
 
 Half-precision pairs: lane 0 is bits 15:0 and lane 1 bits 31:16; each lane is computed in single
 precision and rounded once to half (nearest even), which is exact for add and multiply; for FMA

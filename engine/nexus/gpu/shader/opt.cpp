@@ -22,7 +22,7 @@ u32 SlotOf(const Inst& in) {
 }
 bool IsGet(Opcode op) { return op == Opcode::GetReg || op == Opcode::GetPred; }
 bool IsSet(Opcode op) { return op == Opcode::SetReg || op == Opcode::SetPred; }
-bool HasEffect(Opcode op) { return IsSet(op) || op == Opcode::SetOutput || op == Opcode::StoreLocal || op == Opcode::EmitVertex || op == Opcode::EndPrimitive || op == Opcode::Barrier; }
+bool HasEffect(Opcode op) { return IsSet(op) || op == Opcode::SetOutput || op == Opcode::StoreLocal || op == Opcode::EmitVertex || op == Opcode::EndPrimitive || op == Opcode::Barrier || op == Opcode::GlobalStore || op == Opcode::GlobalAtomic; }
 
 u32 Forward(Program& p) {
     u32 n = 0;
