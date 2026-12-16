@@ -11,6 +11,9 @@
 
 #include "fs/keys.h"
 #include "fs/storage.h"
+#include <functional>
+
+#include "horizon/services.h"
 #include "kernel/kernel.h"
 
 namespace nexus::runtime {
@@ -21,6 +24,8 @@ struct LaunchOptions {
     bool use_jit = false; // AArch64 code on the NEXUS recompiler instead of the interpreter
     std::string sd_root;   // host folder used as the SD card ("" = no SD card)
     std::string save_root; // host folder for save data ("" = none); keep separate from the production engine's saves
+    gpu::Renderer* renderer = nullptr;                          // where draws go (none: draws stop with a gap)
+    std::function<void(const horizon::PresentedFrame&)> present; // each frame the display shows
 };
 
 class Runtime {

@@ -232,7 +232,29 @@ Inline indices (`DRAW_INLINE_INDEX*`) are not handled yet; they stop the channel
 - The shader's instance id is the instance counter of BEGIN and the packed draws, with no base
   instance.
 
+## Running guest programs with the renderer
+
+`nexus_run --vulkan` attaches the Vulkan renderer to the GPU (`NEXUS_VK_DEVICE` picks a device by
+name). `--frames DIR` writes each frame the display shows (vi) to `DIR/frame_N.ppm`, on the local
+computer only. It handles RGBA/RGBX/BGRA 8-bit buffers, pitch or block-linear. Without
+`--vulkan`, the first draw still stops the run with a gap.
+
 ## Validation
+
+`tests/test_draw.c` runs inside `test_ipc` (8 checks), with libnx's own nvdrv client code
+(host-compiled, unmodified). The steps:
+
+1. Create nvmap buffers for the colour target, the programs, the vertex stream, a constant
+   buffer and the pushbuffer.
+2. Set up an nvhost-as-gpu address space with GPU mappings, and an nvhost-gpu channel with a
+   GPFIFO and the 3D class.
+3. Submit, with `SUBMIT_GPFIFO`, a pushbuffer that sets up the 3D engine and draws a triangle.
+
+NEXUS's command processor runs the pushbuffer, the shader compiler compiles the programs, and
+the renderer draws into the colour target in guest memory. Every pixel is compared. This is the
+whole path a game's draw takes, from the nvdrv ioctls to pixels in guest memory. It runs on
+lavapipe in CI (`shader-vulkan` job) and locally, and it is skipped where no Vulkan device
+exists. It is host-compiled libnx driving NEXUS's services, not guest code on NEXUS's CPU.
 
 `tests/test_texture.cpp` (26 checks, host only) decodes TIC and TSC fields at open-gpu-doc's
 positions and checks texture layouts against examples worked by hand from envytools' rules:

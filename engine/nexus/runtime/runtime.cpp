@@ -32,6 +32,8 @@ Runtime::Runtime(const LaunchOptions& opt) {
     auto cfg = std::make_shared<horizon::HostConfig>();
     cfg->sd_root = opt.sd_root;
     cfg->save_root = opt.save_root;
+    cfg->renderer = opt.renderer;
+    cfg->present = opt.present;
     cfg->romfs = [this](u64 program_id) -> fs::StoragePtr {
         return process_ && process_->program_id == program_id ? romfs_ : nullptr;
     };

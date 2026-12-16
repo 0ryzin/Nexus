@@ -123,7 +123,7 @@ jobs:
       - name: Build
         run: |
           cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target test_shader_spirv test_shader_graphics test_shader_textures shader_tex_fuzz vk_texture_run shader_fuzz test_vk_device test_vk_renderer shader_fuzz_graphics vk_shader_run vk_graphics_run
+          cmake --build build --target test_shader_spirv test_shader_graphics test_shader_textures shader_tex_fuzz vk_texture_run shader_fuzz test_vk_device test_vk_renderer test_ipc shader_fuzz_graphics vk_shader_run vk_graphics_run
       - name: spirv-val on the unit-test modules
         run: |
           mkdir -p spv
@@ -164,6 +164,9 @@ jobs:
           export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
           build/test_vk_device
           build/test_vk_renderer
+          # the libnx-driven draw through nvdrv, the command processor, the shader compiler and the renderer
+          status=0; build/test_ipc > ipc.log || status=$?; tail -n 3 ipc.log
+          test $status -eq 0 && grep -q "^draw: [0-9]* checks, 0 failures" ipc.log
       - name: Geometry and tessellation stages, spirv-val and lavapipe draws against the IR interpreter
         run: |
           export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)

@@ -13,6 +13,10 @@
 #include "fs/storage.h"
 #include "kernel/kernel.h"
 
+namespace nexus::gpu {
+class Renderer;
+}
+
 namespace nexus::horizon {
 
 // A buffer the display showed (vi), for the front end. The pixels are plane 0 as they are in guest
@@ -50,6 +54,8 @@ struct HostConfig {
     std::function<void(u64& buttons, i32 sticks[4])> input;
     // Called at each display refresh that shows a new buffer (vi).
     std::function<void(const PresentedFrame&)> present;
+    // The renderer the GPU's draws and clears go to (none: they stop the channel with a gap).
+    gpu::Renderer* renderer = nullptr;
 };
 
 // Packs a language code ("en-US") into the u64 the settings services use (bytes in order, zero padded).

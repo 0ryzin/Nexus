@@ -301,8 +301,11 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
     cached pipelines from the compiled shaders of all five stages. Everything else is refused
     with a gap. Indexed draws (8/16/32-bit, base vertex, primitive restart for strips) and
     instances. 19 checks on lavapipe (`tests/test_vk_renderer.cpp`); no GPU hardware. Details,
-    gaps and unconfirmed semantics: `docs/stage2/RENDERER.md`. Still to do in E2: inline
-    indices, then a draw from a real program's pushbuffer.
+    gaps and unconfirmed semantics: `docs/stage2/RENDERER.md`. A draw now runs end to end
+    from libnx's nvdrv client code (nvmap, address space, channel, SUBMIT_GPFIFO) to pixels in
+    guest memory (`tests/test_draw.c`, lavapipe). `nexus_run --vulkan [--frames DIR]` attaches
+    the renderer to guest runs. Still to do in E2: inline indices, and a draw from a real
+    program's pushbuffer (deko3d homebrew).
   - [ ] E3 textures (in progress): TIC/TSC decoding (open-gpu-doc clb197tex.h), handle ->
     header/sampler indices, 1D/2D/2D-array/3D textures with all levels and layers (pitch and
     block-linear, envytools' level layout), uncompressed, BC, ETC2/EAC and ASTC formats,

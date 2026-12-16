@@ -15,7 +15,9 @@
 #include "kernel/event.h"
 #include "kernel/kernel.h"
 #include "kernel/memory_state.h"
+#include "gpu/vk/renderer.h"
 #include "runtime/runtime.h"
+#include "shader_programs.h"
 
 using namespace nexus;
 using namespace nexus::kernel;
@@ -81,6 +83,10 @@ public:
     }
 };
 
+// A Vulkan renderer for the draw test, where the machine has a Vulkan device (else draws stay gaps)
+std::unique_ptr<gpu::vk::Device> g_vk_device;
+std::unique_ptr<gpu::vk::VulkanRenderer> g_vk_renderer;
+
 struct World;
 struct World {
     Kernel k;
@@ -106,6 +112,12 @@ struct World {
         auto rom_storage = std::make_shared<fs::MemoryStorage>(std::move(rom));
         cfg->romfs = [rom_storage](u64 program_id) -> fs::StoragePtr { return program_id == 0x0100000000001234ull ? rom_storage : nullptr; };
         cfg->present = [this](const horizon::PresentedFrame& f) { frames.push_back(f); };
+        std::string why;
+        g_vk_device = gpu::vk::Device::Create({}, why);
+        if (g_vk_device) {
+            g_vk_renderer = std::make_unique<gpu::vk::VulkanRenderer>(*g_vk_device);
+            cfg->renderer = g_vk_renderer.get();
+        }
         horizon::RegisterServices(k, cfg);
         k.RegisterService("nxtest", [] { return std::make_shared<Test>(); });
         const Layout l = runtime::Runtime::DefaultLayout39();
@@ -177,6 +189,14 @@ void nx_event_clear(u32 handle) {
 }
 // The display's shown frames: count, and the n-th one's description and first bytes.
 u64 nx_frame_count(void) { return g->frames.size(); }
+int nx_has_renderer(void) { return g_vk_renderer ? 1 : 0; }
+const char* nx_renderer_device(void) { return g_vk_device ? g_vk_device->caps().device_name.c_str() : ""; }
+size_t nx_program(int which, u8* out, size_t cap) {
+    const std::vector<unsigned char> p = which == 0 ? shader_programs::Vertex() : shader_programs::Pixel();
+    if (p.size() > cap) return 0;
+    std::memcpy(out, p.data(), p.size());
+    return p.size();
+}
 int nx_frame(u64 i, u64* layer, u32* w, u32* h, u32* layout, u32* pitch, u8* first, size_t n) {
     if (i >= g->frames.size()) return 0;
     const auto& f = g->frames[i];
@@ -210,13 +230,14 @@ int nx_boot_tests(void); // test_boot.c
 int nx_hid_tests(void);  // test_hid.c
 int nx_nv_tests(void);   // test_nv.c
 int nx_vi_tests(void);   // test_vi.c
+int nx_draw_tests(void); // test_draw.c
 }
 
 int main() {
     World w;
     g = &w;
     const int a = nx_ipc_tests();
-    const int b = nx_fsp_tests() | nx_boot_tests() | nx_hid_tests() | nx_nv_tests() | nx_vi_tests();
+    const int b = nx_fsp_tests() | nx_boot_tests() | nx_hid_tests() | nx_nv_tests() | nx_vi_tests() | nx_draw_tests();
     std::error_code ec;
     std::filesystem::remove_all(w.dir, ec);
     return a | b;
