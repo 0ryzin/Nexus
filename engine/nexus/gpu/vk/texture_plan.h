@@ -22,6 +22,7 @@ struct TexturePlan {
     VkImageType image_type = VK_IMAGE_TYPE_2D;
     VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
     u32 base_level = 0, level_count = 1;
+    bool cube = false;     // a cube map (six layers: +X, -X, +Y, -Y, +Z, -Z)
 };
 
 // Plans the texture for a shader binding of type `use`. Returns an empty string, or why not.

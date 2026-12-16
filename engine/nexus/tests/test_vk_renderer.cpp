@@ -538,6 +538,49 @@ int main() {
         CHECK(bad == 0, "pitch texture with swizzle: %d pixels differ", bad);
         CHECK(renderer.samplers() >= 2, "samplers cached by descriptor");
     }
+    { // 12b: a cube map: six 16x16 faces of one colour each; the pixel program samples it at level zero in
+      // the interpolated direction (attribute 1, the same at every vertex): every pixel shows that face
+        using namespace shader_programs;
+        Header h;
+        h.Set(0, 5, 2); h.Set(5, 5, 3); h.Set(10, 4, 5);
+        for (u32 c = 0; c < 3; ++c) h.Set(192 + 2 * c, 2, 2);
+        h.Set(576, 4, 0xF);
+        shader_asm::Asm a;
+        for (u32 c = 0; c < 3; ++c) a.Emit(Ipa(c, 0x80 + 4 * c, 0));
+        // TEX.LZ cube, rgba to r0..r3, direction in r0..r2, handle 3 (TexV(1, false, 0xF, 3, false, 0, 0, RZ, 3))
+        a.Emit((u64{0xc038} << 48) | (u64{1} << 55) | (u64{3} << 36) | (u64{0xF} << 31) | (u64{3} << 29) | (u64{0xFF} << 20) | (u64{0} << 8) | 0 | (u64{7} << 16));
+        a.Exit();
+        const auto ps = Bytes(h, a);
+        const u32 face = 16;
+        auto tic = tic_tsc::BlockLinear(0x08, 2, kTexture, face, face, 3);
+        TextureLayout l;
+        std::string why;
+        CHECK(LayoutTexture(DecodeTic(tic.w), TextureComponents(0x08), l, why) && l.layers == 6, "cube layout: %s", why.c_str());
+        // each face: 64 bytes x 16 rows in one-GOB-high blocks? the header asks for 1-GOB blocks: 2 GOBs of 512 bytes = 1024 bytes a face
+        CHECK(l.layer_stride == 1024, "cube face stride %llu", (unsigned long long)l.layer_stride);
+        std::vector<u8> mem(6 * 1024);
+        const BlockLinear fl{face * 4, face, 1, 0, 0};
+        const u8 colour[6][4] = {{255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}, {255, 255, 0, 255}, {0, 255, 255, 255}, {255, 0, 255, 255}};
+        for (u32 f = 0; f < 6; ++f)
+            for (u32 y = 0; y < face; ++y)
+                for (u32 x = 0; x < face; ++x) std::memcpy(&mem[f * 1024 + fl.Offset(x * 4, y)], colour[f], 4);
+        const float dirs[6][3] = {{1, 0.2f, 0.1f}, {-1, 0.1f, 0.2f}, {0.1f, 1, 0.2f}, {0.2f, -1, 0.1f}, {0.1f, 0.2f, 1}, {0.2f, 0.1f, -1}};
+        for (u32 f = 0; f < 6; ++f) {
+            Rig r(&renderer);
+            float dir[3][4];
+            for (auto& d : dir) { d[0] = dirs[f][0]; d[1] = dirs[f][1]; d[2] = dirs[f][2]; d[3] = 0; }
+            texture_rig(r, tic, tic_tsc::Sampler(1, 1, 1));
+            r.Setup(dir, 0.0f);
+            r.Put(kRegion + 0x400, ps.data(), ps.size());
+            r.Put(kTexture, mem.data(), mem.size());
+            r.Draw();
+            CHECK(r.Submit(gap), "cube face %u: %s", f, gap.c_str());
+            const auto px = read_px(r);
+            int bad = 0;
+            for (u32 i = 0; i < kW * kH; ++i) bad += std::memcmp(&px[i * 4], colour[f], 4) != 0;
+            CHECK(bad == 0, "cube face %u: %d pixels differ", f, bad);
+        }
+    }
     { // 12: a cube map bound where the shader samples a 2D texture: a gap naming the mismatch
         Rig r(&renderer);
         texture_rig(r, tic_tsc::BlockLinear(0x08, 2, kTexture, 16, 16, 3), tic_tsc::Sampler(1, 1, 1));

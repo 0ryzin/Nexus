@@ -72,6 +72,7 @@ registers (`DrawCall::regs`). The renderer then carries out these steps for each
      `SET_SAMPLER_BINDING` VIA_HEADER_BINDING makes the sampler index the header index.
    - The 32-byte header and sampler are read from `SET_TEX_HEADER_POOL` and
      `SET_TEX_SAMPLER_POOL`, within each pool's maximum index (`gpu/texture.h`).
+   - 1D, 2D, 2D-array, 3D and cube textures are supported (cube maps since 16 Dec 2026).
    - Every level and layer is read from guest memory (pitch or block-linear, with each level's
      auto-sized block height and depth) and uploaded. The view shows
      `RES_VIEW_MIN_MIP_LEVEL`..`RES_VIEW_MAX_MIP_LEVEL`, with the header's component swizzle.
@@ -158,7 +159,8 @@ far.
 | Refused | When |
 |---|---|
 | Global memory | E3 |
-| Cube maps, cube arrays, 1D arrays, texture buffers; multisampled textures | E3 |
+| Cube arrays, 1D arrays, texture buffers; multisampled textures; non-square cube faces | E3 |
+| Linear filtering of a cube map whose TSC interface filtering is USE_WRAP or OVERRIDE_WRAP | E3 |
 | Integer textures; depth textures and depth-compare (shadow) sampling | E3/E4 |
 | Unnormalised coordinates (header or sampler); min/max reduction | E3 |
 | OpenGL clamp and mirror-once-to-border addressing; custom and sRGB border colours | E3 |
@@ -226,6 +228,10 @@ far.
   layer is the level chain aligned to level 0's block size. NEXUS assumes the Tegra X1 keeps
   this.
 - The 2D array layer count is in `DEPTH_MINUS_ONE`.
+- Cube maps:
+  - The faces are six layers in Vulkan's order (+X, −X, +Y, −Y, +Z, −Z).
+  - The TSC's `CUBEMAP_INTERFACE_FILTERING` modes AUTO_SPAN_SEAM and AUTO_CROSS_SEAM are taken as
+    seamless filtering, which is what Vulkan does.
 - The TSC level clamps (12 bits) and level bias (13 bits, signed) are taken as fixed point with
   8 fractional bits.
 - The TSC's own `S_R_G_B_CONVERSION` bit is taken to concern the border colour only. With a
@@ -267,7 +273,7 @@ positions and checks texture layouts against examples worked by hand from envyto
 - auto-sizing;
 - the refusals.
 
-`tests/test_vk_renderer.cpp`: 53 checks on lavapipe, locally (`VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json`)
+`tests/test_vk_renderer.cpp`: 67 checks on lavapipe, locally (`VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json`)
 and in CI (`shader-vulkan` job). Draws go through pushbuffers into the 3D engine, are compiled by
 NEXUS's compiler and are drawn by the renderer into guest memory. The test then reads guest
 memory back:
@@ -309,6 +315,9 @@ memory back:
     at level 1, every pixel equals level 1's texel (x/2, y/2), which checks the level offset and
     the auto-sized block height.
   - A pitch texture with red and blue swapped by the header's sources.
+  - A 16×16 cube map with one colour per face. A pixel program (TEX.LZ cube) samples it in six
+    directions, one per face, and every pixel shows the right face. Because the face order is
+    assumed, this checks NEXUS against Vulkan's convention, not against the hardware.
   - A cube map bound to a 2D sampler is refused, and so is an OpenGL-clamp sampler.
 
 Mutation checks:

@@ -47,8 +47,16 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, con
         out.image_type = VK_IMAGE_TYPE_3D;
         out.view_type = VK_IMAGE_VIEW_TYPE_3D;
         break;
+    case TicType::Cube:
+        // six faces stored as six layers (envytools: a cube is laid out as a 2D array of six), in the
+        // order +X, -X, +Y, -Y, +Z, -Z (as Vulkan's; assumed for the GPU)
+        if (use.dim != TexDim::Cube || use.array) return "a cube map bound to a different image type in the shader";
+        if (h.width != h.height) return "a cube map whose faces are not square";
+        out.view_type = VK_IMAGE_VIEW_TYPE_CUBE;
+        out.cube = true;
+        break;
     default:
-        return "texture type " + std::to_string(static_cast<u32>(h.type)) + " (cube maps, 1D arrays, buffers) is not supported yet";
+        return "texture type " + std::to_string(static_cast<u32>(h.type)) + " (cube arrays, 1D arrays, buffers) is not supported yet";
     }
     // the levels the view shows (RES_VIEW_MIN/MAX_MIP_LEVEL, within the texture's levels)
     out.base_level = h.view_min_mip;
@@ -90,6 +98,11 @@ std::string PlanSampler(const u32 tsc[8], const TexturePlan& tex, const Capabili
     case 3: out.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR; break;
     default: return "mip filter " + std::to_string(s.mip_filter);
     }
+    // Filtering across cube faces: Vulkan always filters seamlessly. Of the header's
+    // CUBEMAP_INTERFACE_FILTERING modes, AUTO_SPAN_SEAM and AUTO_CROSS_SEAM are taken to be seamless;
+    // USE_WRAP and OVERRIDE_WRAP are refused with linear filtering (nearest sampling never crosses).
+    if (tex.cube && s.cube_interface < 2 && (out.magFilter == VK_FILTER_LINEAR || out.minFilter == VK_FILTER_LINEAR))
+        return "linear filtering of a cube map with interface filtering mode " + std::to_string(s.cube_interface) + " (not seamless)";
     // address modes for the coordinates the texture has
     const u32 dims = tex.image_type == VK_IMAGE_TYPE_1D ? 1 : tex.image_type == VK_IMAGE_TYPE_3D ? 3 : 2;
     const u32 modes[3] = {s.address_u, s.address_v, s.address_p};

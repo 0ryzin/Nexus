@@ -656,6 +656,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
             ii.imageType = p.image_type;
             ii.format = p.format;
+            if (p.cube) ii.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
             ii.extent = {l.level[0].width, l.level[0].height, l.level[0].depth};
             ii.mipLevels = l.levels;
             ii.arrayLayers = l.layers;
