@@ -596,6 +596,138 @@ int main() {
         CHECK(sem == 0xC0FFEE && renderer.dispatches() == 1, "compute: QMD semaphore release (%x)", sem);
     }
 
+    { // 23: device limits for compute launches (gpu/vk/limits.h). The device's own limits are used:
+      // shared memory of exactly maxComputeSharedMemorySize runs (in-range stores, loads and atomics;
+      // out-of-range ones read 0 and are skipped), one word more is refused; a block of more than
+      // maxComputeWorkGroupInvocations threads, and one with no threads, are refused; a grid two
+      // blocks wider than maxComputeWorkGroupCount runs as several dispatches with the blocks' indices
+        const vk::DeviceLimits& lim = dev->caps().limits;
+        std::printf("limits: block %u x %u x %u (%u threads), grid %u x %u x %u, shared %u bytes\n", lim.workgroup_size[0], lim.workgroup_size[1],
+                    lim.workgroup_size[2], lim.workgroup_invocations, lim.workgroup_count[0], lim.workgroup_count[1], lim.workgroup_count[2], lim.shared_bytes);
+        using shader_programs::Top;
+        auto R = [](u32 top, u32 rd, u32 ra, u32 rb) { return Top(top) | rd | (u64{ra} << 8) | (u64{rb} << 20) | (u64{7} << 16); };
+        auto i32 = [](u32 rd, u32 ra, u32 imm) { return Top(0x1c00) | rd | (u64{ra} << 8) | (u64{imm} << 20) | (u64{7} << 16); };
+        auto mem = [](u32 top, u32 r, u32 ra, u32 off) { return Top(top) | r | (u64{ra} << 8) | (u64{off & 0xFFFFFF} << 20) | (u64{7} << 16); };
+        auto atoms = [](u32 rd, u32 ra, u32 rb, u32 words) { return Top(0xec00) | rd | (u64{ra} << 8) | (u64{rb} << 20) | (u64{words} << 30) | (u64{7} << 16); };
+        constexpr u64 kQmd = kGpu + 0xF9000, kBuf = kGpu + 0xFA000;
+        auto launch = [&](Rig& r, const std::vector<u64>& words, const u32 block[3], const u32 grid[3], u32 shared) {
+            r.Put(kRegion + 0x800, words.data(), words.size() * 8);
+            const u64 ptr = kBuf;
+            r.Put(kCbuf + 0x300, &ptr, 8);
+            u32 qmd[64] = {};
+            auto set = [&qmd](u32 hi, u32 lo, u32 v) { for (u32 b = lo; b <= hi; ++b) { const u32 bit = (v >> (b - lo)) & 1u; qmd[b / 32] = (qmd[b / 32] & ~(1u << (b % 32))) | (bit << (b % 32)); } };
+            set(583, 580, 1); set(579, 576, 7); set(287, 256, 0x800);
+            set(415, 384, grid[0]); set(431, 416, grid[1]); set(447, 432, grid[2]);
+            set(607, 592, block[0]); set(623, 608, block[1]); set(639, 624, block[2]);
+            set(561, 544, shared);
+            set(640, 640, 1); set(959, 928, u32(kCbuf + 0x300)); set(967, 960, u32((kCbuf + 0x300) >> 32)); set(991, 975, 0x100);
+            r.Put(kQmd, qmd, sizeof qmd);
+            r.IncSub(1, 0x000, {0xB1C0});
+            r.IncSub(1, 0x1608, {u32(kRegion >> 32), u32(kRegion)});
+            r.IncSub(1, 0x02B4, {u32(kQmd >> 8)});
+            r.IncSub(1, 0x02BC, {3});
+        };
+        // (a) shared memory of exactly the device's limit L, 64 threads
+        const u32 L = lim.shared_bytes & ~3u;
+        shader_asm::Asm a;
+        a.Emit(Top(0xf0c8) | 0 | (u64{0x21} << 20) | (u64{7} << 16));          // S2R r0 = tid.x
+        a.Emit(R(0x5c18, 2, 0, 0xFF) | (u64{2} << 39));                        // r2 = tid * 4
+        a.Emit(i32(3, 0, 0x100));                                                // r3 = tid + 0x100
+        a.Emit(i32(8, 0xFF, 1));
+        a.Emit(i32(15, 0xFF, 0x77));
+        a.Emit(mem(0xef5c, 3, 2, 0));                                            // STS [r2] = r3
+        a.Emit(mem(0xef5c, 15, 0xFF, L));                                        // STS [L] = 0x77: out of range, skipped
+        a.Emit(mem(0xef5c, 15, 0xFF, L - 4));                                    // STS [L - 4] = 0x77: the last word
+        a.Emit(mem(0xef5c, 0xFF, 0xFF, L - 8));                                  // STS [L - 8] = 0
+        a.Emit(0xf0a81b8000070000ull);                                           // BAR.SYNC 0
+        a.Emit(atoms(14, 0xFF, 8, L / 4));                                       // ATOMS.ADD r14 = [L] + 1: skipped, 0
+        a.Emit(atoms(16, 0xFF, 8, (L - 8) / 4));                                 // ATOMS.ADD [L - 8] + 1
+        a.Emit(0xf0a81b8000070000ull);
+        a.Emit(mem(0xef4c, 9, 2, 0));                                            // LDS r9 = [r2]
+        a.Emit(mem(0xef4c, 11, 0xFF, L));                                        // LDS r11 = [L]: 0
+        a.Emit(mem(0xef4c, 17, 0xFF, L - 4));                                    // LDS r17 = [L - 4]: 0x77
+        a.Emit(mem(0xef4c, 18, 0xFF, L - 8));                                    // LDS r18 = [L - 8]: 64
+        a.Emit(R(0x5c18, 19, 0, 2) | (u64{4} << 39));                          // r19 = tid * 20
+        a.Emit(shader_programs::Ldc(6, 0, 0));
+        a.Emit(shader_programs::Ldc(7, 0, 4));
+        a.Emit(R(0x5c10, 6, 6, 19));
+        a.Emit(mem(0xeedc, 9, 6, 0) | (u64{1} << 45));                         // STG.E [r6 + 0..16]
+        a.Emit(mem(0xeedc, 11, 6, 4) | (u64{1} << 45));
+        a.Emit(mem(0xeedc, 17, 6, 8) | (u64{1} << 45));
+        a.Emit(mem(0xeedc, 14, 6, 12) | (u64{1} << 45));
+        a.Emit(mem(0xeedc, 18, 6, 16) | (u64{1} << 45));
+        a.Exit();
+        const auto shared_prog = a.Finish();
+        {
+            Rig r(&renderer);
+            const u32 block[3] = {64, 1, 1}, grid[3] = {1, 1, 1};
+            std::vector<u32> out(64 * 5, 0xDEADBEEF);
+            r.Put(kBuf, out.data(), out.size() * 4);
+            launch(r, shared_prog, block, grid, L);
+            CHECK(r.Submit(gap), "compute: shared memory of exactly the device's %u bytes: %s", L, gap.c_str());
+            r.Get(kBuf, out.data(), out.size() * 4);
+            int bad = 0;
+            for (u32 i = 0; i < 64; ++i) {
+                const u32 want[5] = {i + 0x100, 0, 0x77, 0, 64};
+                for (u32 k = 0; k < 5; ++k) bad += out[i * 5 + k] != want[k];
+            }
+            CHECK(bad == 0, "compute: shared memory at the device's limit, out-of-range accesses skipped (%d words differ; thread 0: %x %x %x %x %x)",
+                  bad, out[0], out[1], out[2], out[3], out[4]);
+        }
+        {
+            Rig r(&renderer);
+            const u32 block[3] = {64, 1, 1}, grid[3] = {1, 1, 1};
+            launch(r, shared_prog, block, grid, L + 4);
+            CHECK(!r.Submit(gap) && gap.find("maxComputeSharedMemorySize") != std::string::npos, "compute: shared memory over the device's limit refused: %s", gap.c_str());
+        }
+        // (b) block shapes: one thread more than the device allows; no threads
+        shader_asm::Asm e;
+        e.Exit();
+        const auto empty_prog = e.Finish();
+        {
+            Rig r(&renderer);
+            const u32 x = std::min(lim.workgroup_size[0], lim.workgroup_invocations);
+            const u32 block[3] = {x, lim.workgroup_invocations / x + 1, 1}, grid[3] = {1, 1, 1};
+            launch(r, empty_prog, block, grid, 0);
+            const bool refused = !r.Submit(gap);
+            CHECK(refused && (gap.find("maxComputeWorkGroupInvocations") != std::string::npos || gap.find("maxComputeWorkGroupSize") != std::string::npos),
+                  "compute: a block of %u x %u threads refused: %s", block[0], block[1], gap.c_str());
+        }
+        {
+            Rig r(&renderer);
+            const u32 block[3] = {8, 0, 1}, grid[3] = {1, 1, 1};
+            launch(r, empty_prog, block, grid, 0);
+            CHECK(!r.Submit(gap) && gap.find("no threads") != std::string::npos, "compute: a block with no threads refused: %s", gap.c_str());
+        }
+        // (c) a grid two blocks wider than the device's maximum: every block adds its ctaid.x and 1
+        if (lim.workgroup_count[0] < (1u << 20)) {
+            shader_asm::Asm g;
+            g.Emit(Top(0xf0c8) | 7 | (u64{0x25} << 20) | (u64{7} << 16));      // S2R r7 = ctaid.x
+            g.Emit(i32(8, 0xFF, 1));
+            g.Emit(shader_programs::Ldc(4, 0, 0));
+            g.Emit(shader_programs::Ldc(5, 0, 4));
+            g.Emit(Top(0xed00) | 6 | (u64{4} << 8) | (u64{7} << 20) | (u64{0} << 28) | (u64{1} << 48) | (u64{7} << 16)); // ATOM.E.ADD [r4], r7
+            g.Emit(Top(0xed00) | 6 | (u64{4} << 8) | (u64{8} << 20) | (u64{4} << 28) | (u64{1} << 48) | (u64{7} << 16)); // ATOM.E.ADD [r4 + 4], 1
+            g.Exit();
+            const auto grid_prog = g.Finish();
+            Rig r(&renderer);
+            const u32 n = lim.workgroup_count[0] + 2;
+            const u32 block[3] = {1, 1, 1}, grid[3] = {n, 1, 1};
+            const u32 zero[2] = {0, 0};
+            r.Put(kBuf, zero, 8);
+            const u64 before = renderer.dispatches();
+            launch(r, grid_prog, block, grid, 0);
+            CHECK(r.Submit(gap), "compute: a grid of %u blocks: %s", n, gap.c_str());
+            u32 got[2] = {};
+            r.Get(kBuf, got, 8);
+            const u32 sum = static_cast<u32>(u64{n} * (n - 1) / 2);
+            CHECK(got[0] == sum && got[1] == n && renderer.dispatches() == before + 1,
+                  "compute: a grid wider than maxComputeWorkGroupCount split with the block indices kept (sum %u of %u, %u of %u blocks)", got[0], sum, got[1], n);
+        } else {
+            std::printf("note: the device allows %u blocks; the grid split is covered by test_vk_limits only\n", lim.workgroup_count[0]);
+        }
+    }
+
     { // 22: textures in a compute launch: 8x8 threads per block, 8x4 blocks; each thread fetches (TLDS.LZ 2D)
       // the texel at its (x, y) of a 64x32 block-linear A8B8G8R8 texture and stores the four floats
       // to out[y * 64 + x] through a base pointer in constant buffer 0; the handle comes through

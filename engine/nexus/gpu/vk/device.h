@@ -11,6 +11,7 @@
 
 #include "common/types.h"
 #include "gpu/shader/spirv.h"
+#include "gpu/vk/limits.h"
 #include "gpu/vk/vk.h"
 
 namespace nexus::gpu::vk {
@@ -30,6 +31,7 @@ struct Capabilities {
     // float controls (Vulkan 1.2)
     bool denorm_preserve32 = false, denorm_flush32 = false, signed_zero_inf_nan32 = false;
     shader::DenormMode denorm_mode = shader::DenormMode::Unspecified; // what NEXUS's modules ask for
+    DeviceLimits limits;                  // checked before guest work is submitted (gpu/vk/limits.h)
 };
 
 struct DeviceOptions {

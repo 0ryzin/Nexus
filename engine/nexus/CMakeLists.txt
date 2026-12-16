@@ -33,7 +33,7 @@ target_link_libraries(nexus_kernel PUBLIC nexus_cpu nexus_memory nexus_jit nexus
 
 add_library(nexus_gpu STATIC gpu/gpu.cpp gpu/command_processor.cpp gpu/engines.cpp gpu/shader/maxwell_decode.cpp gpu/shader/shader_header.cpp gpu/shader/cfg.cpp gpu/shader/ir.cpp gpu/shader/translate.cpp gpu/shader/ir_interp.cpp gpu/shader/spirv.cpp gpu/shader/opt.cpp gpu/shader/cache.cpp gpu/shader/global_bases.cpp gpu/texture.cpp)
 # Vulkan renderer (GPU step E): Khronos headers vendored, Vulkan loaded at run time
-add_library(nexus_vk STATIC gpu/vk/loader.cpp gpu/vk/device.cpp gpu/vk/formats.cpp gpu/vk/texture_plan.cpp gpu/vk/surfaces.cpp gpu/vk/global_memory.cpp gpu/vk/textures.cpp gpu/vk/renderer.cpp)
+add_library(nexus_vk STATIC gpu/vk/loader.cpp gpu/vk/device.cpp gpu/vk/formats.cpp gpu/vk/texture_plan.cpp gpu/vk/surfaces.cpp gpu/vk/global_memory.cpp gpu/vk/textures.cpp gpu/vk/limits.cpp gpu/vk/renderer.cpp)
 target_include_directories(nexus_vk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/Vulkan-Headers/include)
 target_link_libraries(nexus_vk PUBLIC nexus_gpu ${CMAKE_DL_LIBS})
 target_compile_options(nexus_vk PRIVATE ${NEXUS_WARNINGS} -Wno-missing-field-initializers) # ({sType} initialisers)
@@ -55,6 +55,9 @@ add_test(NAME gpu COMMAND test_gpu)
 add_executable(test_texture tests/test_texture.cpp)
 target_link_libraries(test_texture PRIVATE nexus_gpu)
 add_test(NAME texture COMMAND test_texture)
+add_executable(test_vk_limits tests/test_vk_limits.cpp)
+target_link_libraries(test_vk_limits PRIVATE nexus_vk)
+add_test(NAME vk_limits COMMAND test_vk_limits)
 add_executable(test_gpu_cp tests/test_gpu_cp.cpp)
 target_link_libraries(test_gpu_cp PRIVATE nexus_gpu)
 add_test(NAME gpu_command_processor COMMAND test_gpu_cp)

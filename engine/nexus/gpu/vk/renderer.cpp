@@ -18,6 +18,7 @@
 #include "gpu/gpu.h"
 #include "gpu/vk/formats.h"
 #include "gpu/vk/global_memory.h"
+#include "gpu/vk/limits.h"
 #include "gpu/vk/textures.h"
 #include "gpu/vk/surfaces.h"
 #include "gpu/vk/texture_plan.h"
@@ -203,6 +204,23 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
                 return "renderer: global memory writes in this stage (the Vulkan device does not allow stores there)";
         }
         slots.push_back(j);
+    }
+    { // the device's descriptor limits, per stage and for the pipeline's one set
+        static const char* const kStageName[6] = {"vertex program A", "vertex program", "tessellation control program",
+                                                  "tessellation evaluation program", "geometry program", "pixel program"};
+        StageResources total;
+        for (u32 j : slots) {
+            const shader::CompiledShader& sh = *d.stages[j].shader;
+            StageResources r;
+            r.uniform_buffers = static_cast<u32>(std::popcount(sh.cbufs_used));
+            r.storage_buffers = sh.uses_global ? 1 : 0;
+            r.textures = static_cast<u32>(sh.textures.size());
+            if (std::string e = CheckStageResources(kStageName[j], r, caps.limits); !e.empty()) return "renderer: " + e;
+            total.uniform_buffers += r.uniform_buffers;
+            total.storage_buffers += r.storage_buffers;
+            total.textures += r.textures;
+        }
+        if (std::string e = CheckSetResources(total, caps.limits); !e.empty()) return "renderer: " + e;
     }
     const bool has_vertex = d.stages[1].enabled, has_pixel = d.stages[5].enabled;
     const bool tess = d.stages[2].enabled || d.stages[3].enabled, geometry = d.stages[4].enabled;
@@ -802,9 +820,22 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
         if (!sh.global_unresolved.empty()) return "renderer: global memory: " + sh.global_unresolved;
         if (!caps.buffer_device_address || !caps.int64) return "renderer: global memory needs buffer device addresses and 64-bit integers on the Vulkan device";
     }
-    for (u32 k = 0; k < 3; ++k)
-        if (c.grid[k] > 65535) return "renderer: a compute grid of more than 65535 blocks in one dimension (Vulkan's guaranteed limit)";
+    // the device's limits, before anything is created: the block and shared memory are refused
+    // when too large; a grid larger than maxComputeWorkGroupCount is split below
+    {
+        ComputeShape shape;
+        for (u32 k = 0; k < 3; ++k) shape.block[k] = sh.iface.compute_block[k];
+        shape.shared_bytes = sh.iface.compute_shared_bytes;
+        if (std::string e = CheckComputeShape(shape, caps.limits); !e.empty()) return "renderer: " + e;
+        StageResources res;
+        res.uniform_buffers = static_cast<u32>(std::popcount(sh.cbufs_used & 0xFFu));
+        res.storage_buffers = sh.uses_global ? 1 : 0;
+        res.textures = static_cast<u32>(sh.textures.size());
+        if (std::string e = CheckStageResources("compute program", res, caps.limits); !e.empty()) return "renderer: " + e;
+    }
     if (!c.grid[0] || !c.grid[1] || !c.grid[2]) { ++dispatches_; return {}; } // an empty grid: nothing runs
+    const std::vector<DispatchPart> parts = SplitGrid(c.grid, caps.limits.workgroup_count);
+    if (parts.empty()) return "renderer: the device reports a maxComputeWorkGroupCount of 0";
 
     // pipeline, cached by program
     auto it = compute_pipelines_.find(&sh);
@@ -837,6 +868,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
         ci.stage.module = m;
         ci.stage.pName = "main";
         ci.layout = p.layout;
+        ci.flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT; // large grids run as several vkCmdDispatchBase
         if (VkResult r = f.vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &p.pipeline); r) return failp("vkCreateComputePipelines", r);
         keep_.push_back(c.shader);
         it = compute_pipelines_.emplace(&sh, p).first;
@@ -915,7 +947,10 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
         texset.RecordUpload(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
         f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &set, 0, nullptr);
-        f.vkCmdDispatch(cmd, c.grid[0], c.grid[1], c.grid[2]);
+        for (const DispatchPart& d : parts) {
+            if (parts.size() == 1) f.vkCmdDispatch(cmd, d.count[0], d.count[1], d.count[2]);
+            else f.vkCmdDispatchBase(cmd, d.base[0], d.base[1], d.base[2], d.count[0], d.count[1], d.count[2]);
+        }
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;

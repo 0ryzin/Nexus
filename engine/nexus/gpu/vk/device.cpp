@@ -65,6 +65,7 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     c.device_id = pr.deviceID;
     c.type = pr.deviceType;
     c.cpu = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+    c.limits = DeviceLimits::From(pr.limits);
 
     // what the device supports
     VkPhysicalDeviceVulkan12Features have12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};

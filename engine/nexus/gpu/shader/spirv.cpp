@@ -142,10 +142,12 @@ public:
         main_ = m.Id();
         const u32 u32t = m.U32(), boolt = m.Bool();
         if (stage_ == SpirvStage::TestCompute) DeclareState();
-        if (p_.shared_bytes) { // shared memory (Workgroup), plus one word where out-of-range stores go (SPIR-V 1.3: not in the interface)
+        if (p_.shared_bytes) { // shared memory (Workgroup), exactly the declared size (SPIR-V 1.3: not in the interface).
+            // Out-of-range stores and atomics are skipped by a branch and out-of-range loads give 0,
+            // so a launch may declare all of the device's maxComputeSharedMemorySize.
             shared_words_ = (p_.shared_bytes + 3) / 4;
             shared_var_ = m.Id();
-            m.Put(m.globals, OpVariable, {m.Ptr(ScWorkgroup, m.Array(u32t, shared_words_ + 1)), shared_var_, ScWorkgroup});
+            m.Put(m.globals, OpVariable, {m.Ptr(ScWorkgroup, m.Array(u32t, shared_words_)), shared_var_, ScWorkgroup});
         }
         DeclareCbufs();
         DeclareTextures();
@@ -179,6 +181,10 @@ public:
             local_var_ = m.Id();
             const u32 arr = m.Array(u32t, local_words_ + 1);
             m.Put(b, OpVariable, {m.Ptr(ScFunction, arr), local_var_, ScFunction});
+        }
+        if (p_.shared_bytes) { // the result of a shared-memory atomic that may be skipped
+            shared_tmp_ = m.Id();
+            m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), shared_tmp_, ScFunction});
         }
         if (stage_ == SpirvStage::TestCompute) LoadState();
         else { // graphics: registers start at zero, predicates false (the hardware leaves them undefined)
@@ -870,7 +876,7 @@ private:
     struct TexVar { u32 var, image_type, sampled_type, component_type; bool integer; };
     std::map<u32, TexVar> tex_var_;
     std::set<u32> caps_;
-    u32 shared_var_ = 0, shared_words_ = 0;
+    u32 shared_var_ = 0, shared_words_ = 0, shared_tmp_ = 0;
     u32 local_var_ = 0, local_words_ = 0, local_id_ = 0, group_id_ = 0, front_facing_ = 0, primitive_id_ = 0, gs_position_ = 0, invocation_id_ = 0, layer_ = 0, viewport_ = 0;
     u32 glsl_ = 0, state_var_ = 0, pc_var_ = 0;
     std::map<u32, u32> reg_var_, pred_var_, cbuf_var_;
@@ -1112,17 +1118,32 @@ private:
                 else v = Op(OpSelect, ut, {in_range, Op(OpLoad, ut, {ptr}), m.ConstU(0)});
                 break;
             }
-            case O::LoadShared: case O::StoreShared: case O::SharedAtomic: {
+            case O::LoadShared: {
                 const u32 w = Op(OpShiftRightLogical, ut, {A(0), m.ConstU(2)});
                 const u32 in_range = Op(OpULessThan, bt, {w, m.ConstU(shared_words_)});
-                const u32 idx = Op(OpSelect, ut, {in_range, w, m.ConstU(shared_words_)});
+                const u32 idx = Op(OpSelect, ut, {in_range, w, m.ConstU(0)}); // word 0 always exists
                 const u32 ptr = Op(OpAccessChain, m.Ptr(ScWorkgroup, ut), {shared_var_, idx});
-                if (in.op == O::StoreShared) m.Put(m.body, OpStore, {ptr, A(1)});
-                else if (in.op == O::LoadShared) v = Op(OpSelect, ut, {in_range, Op(OpLoad, ut, {ptr}), m.ConstU(0)});
+                v = Op(OpSelect, ut, {in_range, Op(OpLoad, ut, {ptr}), m.ConstU(0)});
+                break;
+            }
+            case O::StoreShared: case O::SharedAtomic: { // only in range: a branch around the access
+                const u32 w = Op(OpShiftRightLogical, ut, {A(0), m.ConstU(2)});
+                const u32 in_range = Op(OpULessThan, bt, {w, m.ConstU(shared_words_)});
+                const bool atomic = in.op == O::SharedAtomic;
+                if (atomic) m.Put(m.body, OpStore, {shared_tmp_, m.ConstU(0)});
+                const u32 then = m.Id(), merge = m.Id();
+                m.Put(m.body, OpSelectionMerge, {merge, 0});
+                m.Put(m.body, OpBranchConditional, {in_range, then, merge});
+                m.Put(m.body, OpLabel, {then});
+                const u32 ptr = Op(OpAccessChain, m.Ptr(ScWorkgroup, ut), {shared_var_, w});
+                if (!atomic) m.Put(m.body, OpStore, {ptr, A(1)});
                 else {
                     static const u32 ops[] = {OpAtomicIAdd, OpAtomicSMin, OpAtomicUMin, OpAtomicSMax, OpAtomicUMax, OpAtomicAnd, OpAtomicOr, OpAtomicXor, OpAtomicExchange};
-                    v = Op(OpSelect, ut, {in_range, Op(ops[in.imm], ut, {ptr, m.ConstU(ScopeWorkgroup), m.ConstU(0), A(1)}), m.ConstU(0)});
+                    m.Put(m.body, OpStore, {shared_tmp_, Op(ops[in.imm], ut, {ptr, m.ConstU(ScopeWorkgroup), m.ConstU(0), A(1)})});
                 }
+                m.Put(m.body, OpBranch, {merge});
+                m.Put(m.body, OpLabel, {merge});
+                if (atomic) v = Op(OpLoad, ut, {shared_tmp_});
                 break;
             }
             case O::GetSpecial: v = Special(in.imm); break;
@@ -1182,7 +1203,9 @@ SpirvResult EmitSpirv(const ir::Program& p, SpirvStage stage, DenormMode denorm,
     if (graphics != p.has_header) return {{}, "stage does not match the program (graphics programs need a shader header)"};
     if (stage == SpirvStage::Compute && iface) {
         const u32* b = iface->compute_block;
-        if (!b[0] || !b[1] || !b[2] || u64{b[0]} * b[1] * b[2] > 1024) return {{}, "compute block size"};
+        // a block with no threads is the guest's error; sizes the device cannot run are refused by the
+        // renderer against its limits (gpu/vk/limits.h), not here
+        if (!b[0] || !b[1] || !b[2]) return {{}, "a compute block with no threads (guest error)"};
     }
     if (stage == SpirvStage::Vertex && p.header.shader_type != ShaderType::Vertex) return {{}, "not a vertex program"};
     if (stage == SpirvStage::Fragment && p.header.shader_type != ShaderType::Pixel) return {{}, "not a pixel program"};

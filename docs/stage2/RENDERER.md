@@ -144,15 +144,29 @@ registers (`DrawCall::regs`). The renderer then carries out these steps for each
     - The grid (`CTA_RASTER_*`) is one `vkCmdDispatch`. The global windows are then written
       back, and the QMD's semaphore releases 0 and 1 are written (one word, or four words as
       for the 3D report semaphore).
+    - Device limits (since 16 Dec 2026; `gpu/vk/limits.{h,cpp}`, limits from
+      `VkPhysicalDeviceLimits` in `Capabilities::limits`), checked before anything is created or
+      submitted:
+      - the block size in each dimension (`maxComputeWorkGroupSize`), its thread count
+        (`maxComputeWorkGroupInvocations`, counted in 64 bits) and the declared shared memory
+        (`maxComputeSharedMemorySize`) are refused with the limit's name, the value asked for and
+        the device's value. A block with no threads is refused as a guest error (the compiler
+        no longer caps blocks at 1024 threads: that is the device's limit, not a fixed number);
+      - the constant buffers, the global-memory table and the textures, per stage
+        (`maxPerStageDescriptor*`, `maxPerStageResources`);
+      - a grid larger than `maxComputeWorkGroupCount` in any dimension is not refused: it runs as
+        several `vkCmdDispatchBase` calls in one submission (the pipeline is created with
+        `VK_PIPELINE_CREATE_DISPATCH_BASE_BIT`). The program's block index is `WorkgroupId`,
+        which includes the base, so every block keeps its index.
+    - Draws check the same descriptor limits per stage and for the pipeline's one set
+      (`maxDescriptorSet*`). A draw with 18 constant buffers in a stage is refused on a device
+      that allows only the required minimum of 12.
     - Refused:
       - other QMD versions;
       - `SHADER_LOCAL_MEMORY_HIGH_SIZE`;
       - constant buffer slots above 7;
-      - grids above 65535 in one dimension;
       - releases with reductions;
       - `SEND_PCAS_B` without signalling.
-    - Not checked against the device yet: the workgroup size (up to 1024) and the shared memory
-      size. Vulkan guarantees only 128 invocations and 16 KiB.
 16. **Clears (E4).** `CLEAR_SURFACE` clears all four components of one colour target (the
     MRT_SELECT position) and/or depth and stencil.
     - The values come from `SET_COLOR_CLEAR_VALUE`, `SET_Z_CLEAR_VALUE` and
@@ -359,6 +373,24 @@ memory back:
      bytes and writes 0.
 
   Every output word is checked, and so is the QMD's semaphore release.
+- **Compute device limits** (lavapipe reports blocks of 1024 threads, grids of 65535 per
+  dimension and 32768 bytes of shared memory):
+  - Shared memory of exactly the device's limit: 64 threads store, add atomically and load at
+    the last words, and also outside the declared size. Every in-range result is right, the
+    out-of-range load and atomic give 0, and the out-of-range store changes nothing. One word
+    more than the limit is refused, naming `maxComputeSharedMemorySize`.
+  - A block of one thread more than `maxComputeWorkGroupInvocations` is refused, and so is a
+    block with no threads.
+  - A grid of 65537 blocks (two more than the device allows): each block adds its `ctaid.x` and
+    1 atomically. The sum (2147516416) and the count are exact, so the second dispatch kept the
+    block indices.
+  - `test_vk_limits` (no device) checks the same functions with the Vulkan specification's
+    required minimum limits: block and shared-memory edges, descriptors per stage and per set,
+    and grid splitting (every block exactly once, the 32-bit QMD width without overflow, a zero
+    maximum without an endless loop).
+  - Mutation checks: splitting without the base fails both tests; removing the thread-count
+    check fails both (lavapipe then ran the oversized block without complaint, which is the
+    invalid submission this prevents).
 - **Compute textures:** an 8x4 grid of 8x8 blocks; each thread fetches its texel of a 64x32
   block-linear RGBA8 texture with TLDS.LZ (handle through constant buffer 2 with the bindless
   slot) and stores the four floats with STG.128. Every component is checked. A cube map for

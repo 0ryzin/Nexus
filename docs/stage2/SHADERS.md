@@ -285,7 +285,10 @@ launch declares shared memory (`Translate(..., shared_memory_bytes)`).
 - Sources: nouveau's GM107 emitter as copied in UAM, checked with envydis. Facts only, no code.
 - IR: LoadShared, StoreShared and SharedAtomic on byte addresses (32-bit words). Outside the
   declared size, reads give 0 and writes are dropped.
-- SPIR-V: a Workgroup array with one spare word.
+- SPIR-V: a Workgroup array of exactly the declared size (since 16 Dec 2026; cache format 13).
+  Out-of-range stores and atomics are skipped by a branch (an atomic there returns 0), and
+  out-of-range loads read word 0 and give 0. Before, a spare word took those accesses, so a
+  launch declaring all of the device's `maxComputeSharedMemorySize` could not run.
 - BAR.SYNC in compute programs becomes a workgroup barrier with workgroup memory semantics.
 - Refused: 8- and 16-bit LDS/STS, ATOMS increment and decrement (they wrap), 64-bit ATOMS,
   ATOMS.CAS, and shared memory outside compute.

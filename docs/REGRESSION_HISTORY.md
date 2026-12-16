@@ -16,6 +16,24 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+- **Compute launches were not checked against the device; full-size shared memory could not
+  run** (16 Dec 2026, found while adding device-limit checks). The shader compiler capped
+  blocks at a fixed 1024 threads, the renderer capped grids at a fixed 65535, and nothing
+  compared the block shape, shared memory or descriptor counts with the Vulkan device. The
+  shared-memory array also had one spare word for out-of-range accesses. On a device whose
+  `maxComputeSharedMemorySize` equals Maxwell's 48 KiB, a guest launch using all of it would
+  have asked for one word more than the device allows.
+  - **Cause:** fixed numbers in place of `VkPhysicalDeviceLimits`; the spare word.
+  - **Files:** `gpu/vk/limits.{h,cpp}` (new), `gpu/vk/device.{h,cpp}`, `gpu/vk/renderer.cpp`,
+    `gpu/shader/spirv.cpp`.
+  - **Fix:** the device's limits are checked before submission, and refused with the limit
+    named. Larger grids are split with `vkCmdDispatchBase`. Out-of-range shared stores and
+    atomics are skipped by a branch, so the array is exactly the declared size (cache format 13).
+  - **Test:** `test_vk_limits` (minimum limits); `test_vk_renderer` (shared memory at lavapipe's
+    exact limit, an oversized block, a 65537-block grid). Mutation checks fail both.
+  - **Recognise it:** a compute launch that fails in `vkCreateComputePipelines` or crashes the
+    driver instead of being refused by name; blocks with wrong `ctaid` values after a split.
+
 - **Shader cache could serve a shader compiled for another interface; depth writes could be
   optimised away** (16 Dec 2026, found while adding textures and geometry). The cache key, the
   identity check on a hit and the cache file covered only the attribute types and the constant

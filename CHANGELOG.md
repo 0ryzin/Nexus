@@ -29,7 +29,8 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   for simple draws: colour, including indexed draws, textures (with mipmaps, compressed formats
   and samplers), clears, depth and stencil testing and blending. Simple 2D surface copies work
   too, shaders can read and write the game's buffers in memory, and compute work runs, including
-  compute work that reads textures. Culling is
+  compute work that reads textures. Compute work is checked against the graphics card's limits
+  before it is sent, and very large grids are split into parts the card accepts. Culling is
   not done yet. Anything the renderer cannot draw yet
   stops with a message naming it. Tested only on a software Vulkan driver.
 
