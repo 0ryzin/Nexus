@@ -724,11 +724,17 @@ private:
 };
 
 // ---------------- FERMI_TWOD_A (0x902D) ----------------
-// Surface copies (PIXELS_FROM_MEMORY, started by writing SRC_Y0_INT): carried out on the CPU for
-// 1:1 point-sampled copies between surfaces of the same format, pitch or block-linear; scaled,
-// filtered, format-converting, ROP/blend and colour-keyed copies are gaps. Registers: NVIDIA
-// open-gpu-doc cl902d.h (MIT). The source position of destination pixel (x, y) is taken as
-// SRC_X0 + (x - DST_X0) * DU_DX (32.32 fixed point), likewise for y.
+// Surface copies (PIXELS_FROM_MEMORY, started by writing SRC_Y0_INT), carried out on the CPU,
+// pitch or block-linear. Registers: NVIDIA open-gpu-doc cl902d.h (MIT).
+// - Position: destination pixel (x, y) samples the source at SRC_X0 + (x - DST_X0) * DU_DX (32.32
+//   fixed point), likewise for y. With SAMPLE_MODE ORIGIN CORNER, source texel j covers [j, j + 1),
+//   so point sampling takes floor(position): deko3d's blits (hardware-tested) program the 2D engine
+//   so (CORNER, DU_DX = source / destination size, SRC_X0 = source start + DU_DX / 2). With ORIGIN
+//   CENTER, how fractions round is not confirmed: only 1:1 copies at whole positions are carried out.
+// - Formats: the same format, or conversions that are exact: R and B swapped between A8R8G8B8 and
+//   A8B8G8R8 (and their sRGB forms), and half floats widened to floats (RGBA, RG, R).
+// - Gaps: bilinear filtering (the hardware's weights are not known), other conversions (narrowing,
+//   sRGB and linear mixed, X8 formats), ROP/blend, colour keys, negative steps.
 class TwoD final : public Engine {
 public:
     u32 Class() const override { return 0x902D; }
@@ -770,30 +776,83 @@ private:
         if (!s.linear && s.layer >= s.depth) { c.Gap("2D copy to layer " + std::to_string(s.layer) + " of a surface of depth " + std::to_string(s.depth)); return false; }
         return true;
     }
+    // A conversion NEXUS carries out exactly (see above), or none.
+    enum class Conv { None, SwapRB, Half4, Half2, Half1, Unsupported };
+    static Conv Conversion(u32 sf, u32 df) {
+        if (sf == df) return Conv::None;
+        auto pair = [&](u32 a, u32 b) { return (sf == a && df == b) || (sf == b && df == a); };
+        if (pair(0xCF, 0xD5) || pair(0xD0, 0xD6)) return Conv::SwapRB;  // A8R8G8B8 / A8B8G8R8, sRGB alike
+        if (sf == 0xCA && df == 0xC0) return Conv::Half4;               // RF16_GF16_BF16_AF16 -> RF32_GF32_BF32_AF32
+        if (sf == 0xDE && df == 0xCB) return Conv::Half2;               // RF16_GF16 -> RF32_GF32
+        if (sf == 0xF2 && df == 0xE5) return Conv::Half1;               // RF16 -> RF32
+        return Conv::Unsupported;
+    }
+    static float Half(u16 h) { // IEEE half to float (exact)
+        const u32 sign = u32(h >> 15) << 31, e = (h >> 10) & 0x1F, m = h & 0x3FF;
+        u32 bits;
+        if (e == 0) {
+            if (!m) bits = sign;
+            else { // subnormal: normalise
+                u32 mm = m, ee = 113;
+                while (!(mm & 0x400)) { mm <<= 1; --ee; }
+                bits = sign | (ee << 23) | ((mm & 0x3FF) << 13);
+            }
+        } else if (e == 31) {
+            bits = sign | 0x7F800000u | (m << 13);
+        } else {
+            bits = sign | ((e + 112) << 23) | (m << 13);
+        }
+        return std::bit_cast<float>(bits);
+    }
+    static void Convert(Conv k, const u8* in, u8* out, u32 out_bytes) {
+        switch (k) {
+        case Conv::None: std::memcpy(out, in, out_bytes); return;
+        case Conv::SwapRB: out[0] = in[2]; out[1] = in[1]; out[2] = in[0]; out[3] = in[3]; return;
+        default: {
+            const u32 n = k == Conv::Half4 ? 4 : k == Conv::Half2 ? 2 : 1;
+            for (u32 i = 0; i < n; ++i) {
+                u16 hv;
+                std::memcpy(&hv, in + 2 * i, 2);
+                const float f = Half(hv);
+                std::memcpy(out + 4 * i, &f, 4);
+            }
+            return;
+        }
+        }
+    }
     Exec Copy(Ctx& c) {
         if (R(0x2AC) != 3 && R(0x2AC) != 0) return c.Gap("2D operation " + std::to_string(R(0x2AC)) + " (ROP and blending)");
         if (R(0x29C) & 1) return c.Gap("2D copy with a colour key");
-        if (R(0x88C) & 0x10) return c.Gap("2D copy with bilinear filtering");
-        if (R(0x8C0) || R(0x8C4) != 1 || R(0x8C8) || R(0x8CC) != 1 || R(0x8D0) || R(0x8D8))
-            return c.Gap("2D copy with scaling or a fractional source position");
+        if (R(0x88C) & 0x10) return c.Gap("2D copy with bilinear filtering (the hardware's filter weights are not known)");
+        const bool corner = R(0x88C) & 1; // SET_PIXELS_FROM_MEMORY_SAMPLE_MODE ORIGIN
+        const u64 dudx = (u64{R(0x8C4)} << 32) | R(0x8C0), dvdy = (u64{R(0x8CC)} << 32) | R(0x8C8);
+        const u64 sx_fix = (u64{R(0x8D4)} << 32) | R(0x8D0), sy_fix = (u64{R(0x8DC)} << 32) | R(0x8D8);
+        if ((R(0x8C4) >> 31) || (R(0x8CC) >> 31)) return c.Gap("2D copy with a negative step (mirroring)");
+        if (R(0x8C4) > 0xFFFF || R(0x8CC) > 0xFFFF) return c.Gap("2D copy with a step of 65536 pixels or more");
+        if (!corner && (dudx != (u64{1} << 32) || dvdy != (u64{1} << 32) || R(0x8D0) || R(0x8D8)))
+            return c.Gap("2D copy with scaling or a fractional source position and the centre origin (rounding not confirmed)");
         Surf src, dst;
         if (!Read(src, false, c) || !Read(dst, true, c)) return Exec::Stop;
-        if (src.format != dst.format) return c.Gap("2D copy between formats " + Hex(src.format) + " and " + Hex(dst.format) + " (conversion)");
-        const u32 dx0 = R(0x8B0), dy0 = R(0x8B4), w = R(0x8B8), h = R(0x8BC), sx0 = R(0x8D4), sy0 = R(0x8DC);
+        const Conv conv = Conversion(src.format, dst.format);
+        if (conv == Conv::Unsupported) return c.Gap("2D copy between formats " + Hex(src.format) + " and " + Hex(dst.format) + " (this conversion is not supported yet)");
+        const u32 dx0 = R(0x8B0), dy0 = R(0x8B4), w = R(0x8B8), h = R(0x8BC);
         u32 x0 = dx0, y0 = dy0, x1 = dx0 + w, y1 = dy0 + h;
         if (R(0x290) & 1) { // SET_CLIP_ENABLE: SET_CLIP_X0/Y0/WIDTH/HEIGHT
             x0 = std::max(x0, R(0x280)); y0 = std::max(y0, R(0x284));
             x1 = std::min(x1, R(0x280) + R(0x288)); y1 = std::min(y1, R(0x284) + R(0x28C));
         }
         if (u64{w} * h > (64u << 20)) return c.Gap("a 2D copy of more than 64M pixels");
-        std::vector<u8> px(src.bpp);
+        std::vector<u8> px(src.bpp), out(dst.bpp);
         for (u32 y = y0; y < y1; ++y)
             for (u32 x = x0; x < x1; ++x) {
-                const u32 sx = sx0 + (x - dx0), sy = sy0 + (y - dy0);
+                // the sample position (32.32): with the corner origin texel floor(position), otherwise a whole position
+                const u64 sxp = sx_fix + u64{x - dx0} * dudx, syp = sy_fix + u64{y - dy0} * dvdy;
+                const u64 sx = sxp >> 32, sy = syp >> 32;
                 if (sx >= src.width || sy >= src.height || x >= dst.width || y >= dst.height)
                     return c.Gap("2D copy outside a surface (source " + std::to_string(sx) + "," + std::to_string(sy) + ")");
-                if (!c.as.Read(src.Address(sx, sy), px.data(), px.size())) return c.Gap("GPU channel error: 2D copy from unmapped GPU memory");
-                if (!c.as.Write(dst.Address(x, y), px.data(), px.size())) return c.Gap("GPU channel error: 2D copy to unmapped GPU memory");
+                if (!c.as.Read(src.Address(static_cast<u32>(sx), static_cast<u32>(sy)), px.data(), px.size())) return c.Gap("GPU channel error: 2D copy from unmapped GPU memory");
+                Convert(conv, px.data(), out.data(), dst.bpp);
+                if (!c.as.Write(dst.Address(x, y), out.data(), out.size())) return c.Gap("GPU channel error: 2D copy to unmapped GPU memory");
             }
         return Exec::Done;
     }

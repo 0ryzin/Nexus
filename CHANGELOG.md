@@ -39,7 +39,8 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   triangle faces the viewer now work, following the rules of two independent Switch graphics
   implementations (not yet checked on a Switch). Shaders can read depth textures and use them
   for shadow comparisons. Points (with their size), lines (with their width), line loops,
-  quads and polygons are drawn. Anything the renderer cannot draw yet
+  quads and polygons are drawn. 2D surface copies can now scale (point sampling) and convert
+  between some formats exactly. Anything the renderer cannot draw yet
   stops with a message naming it. Tested only on a software Vulkan driver.
 
 - **NEXUS's engine has started on the GPU.** Games can now open the graphics driver and set it up:

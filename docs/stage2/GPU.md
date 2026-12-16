@@ -4,9 +4,10 @@ Status: the driver interface (nvdrv), the display (vi, buffer queue, 60 Hz refre
 command processor (GPFIFO, pushbuffers, host methods, copies, inline-to-memory, semaphores,
 syncpoints, constant-buffer loads, macros, 3D state) are implemented and tested. The shader
 compiler (`SHADERS.md`) and the Vulkan renderer (`RENDERER.md`, in progress since 16 Dec 2026) now
-carry out draws and clears within their documented scope. 2D copies are carried out for 1:1
-same-format copies. Compute launches and everything outside that scope stop the channel with a
-NEXUS gap that names the method or the missing piece; nothing is dropped.
+carry out draws, clears and compute launches within their documented scope. 2D copies are
+carried out point-sampled, scaled with the corner origin, and with the exact format conversions
+listed below. Everything outside that scope stops the channel with a NEXUS gap that names the
+method or the missing piece; nothing is dropped.
 
 ## Layers
 
@@ -101,14 +102,34 @@ names into `gpu/method_tables.inc`.
   reduction afterwards. Physical addresses and quarter-GOB blocks are gaps.
 - **Inline-to-memory (KEPLER_INLINE_TO_MEMORY_B, and inside 3D and compute).** Pitch and
   block-linear destinations, semaphore release or reduction on completion.
-- **2D (FERMI_TWOD_A).** PIXELS_FROM_MEMORY copies are carried out on the CPU (16 Dec 2026) when
-  they are 1:1 and point-sampled, between surfaces of the same format (pitch or block-linear,
-  destination layer), with the clip rectangle.
-  - The source position of a destination pixel is taken as SRC_X0 + (x − DST_X0), likewise for
-    y.
-  - Scaled, filtered and format-converting copies are gaps, and so are ROP/blend operations and
-    colour keys.
-  - Checked by `test_gpu_cp`: a block-linear source copied to a clipped pitch destination.
+- **2D (FERMI_TWOD_A).** PIXELS_FROM_MEMORY copies are carried out on the CPU (since 16 Dec
+  2026), point-sampled, pitch or block-linear (destination layer), with the clip rectangle.
+  - **Position.** Destination pixel (x, y) samples SRC_X0 + (x − DST_X0) · DU_DX in 32.32 fixed
+    point, likewise for y.
+    - ORIGIN CORNER (`SET_PIXELS_FROM_MEMORY_SAMPLE_MODE` bit 0): source texel j covers
+      [j, j + 1), so the texel is floor(position). Scaling in any non-negative step is carried
+      out.
+    - Source: deko3d's image blits (devkitPro, zlib, hardware-tested; read for facts, no code)
+      program the engine exactly so: CORNER, DU_DX = source / destination size, and SRC_X0 =
+      source start + DU_DX / 2.
+    - ORIGIN CENTER: how fractional positions round is not confirmed, so only whole 1:1
+      positions are carried out.
+  - **Formats.** The same format, or conversions that are exact:
+    - R and B swapped between A8R8G8B8 and A8B8G8R8, and between their sRGB forms;
+    - IEEE half floats widened to floats (RF16_GF16_BF16_AF16 → RF32_GF32_BF32_AF32, RF16_GF16 →
+      RF32_GF32, RF16 → RF32).
+  - **Gaps:**
+    - bilinear filtering (the hardware's filter weights and precision are not known);
+    - other conversions: narrowing, sRGB and linear mixed, and X8 formats (what the unused byte
+      receives is not known);
+    - ROP/blend, colour keys, negative steps (mirroring).
+  - **Checked by `test_gpu_cp`:**
+    - a block-linear source to a clipped pitch destination;
+    - 2× down and 2× up with the corner origin;
+    - A8R8G8B8 to A8B8G8R8;
+    - half floats including a subnormal and infinity;
+    - refusals: a narrowing conversion, bilinear filtering, and scaling with the centre origin.
+    - Mutation checks: rounding instead of floor, and no R/B swap, each fail a check.
 - **Compute.** Launches (`SEND_SIGNALING_PCAS_B` with a 01_07 QMD) are compiled and run by the
   renderer, with constant buffers, global and shared memory; textures in compute programs are
   still a gap. See `RENDERER.md`.

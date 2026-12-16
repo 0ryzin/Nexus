@@ -4,6 +4,9 @@
 // Covers the pushbuffer formats, host semaphores and syncpoints (including a channel waiting on
 // another), inline-to-memory (pitch and block-linear), copies (pitch, block-linear, remap), constant
 // buffer loads, report semaphores, macros, and the gaps for what needs the renderer.
+#include <functional>
+#include <cmath>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
@@ -340,6 +343,65 @@ void TwoD() {
     r.Inc(2, 0x8C4, {2});
     r.Inc(2, 0x8DC, {3});
     CHECK(!r.Submit(r.ch, gap) && gap.find("scaling") != std::string::npos, "scaled 2D copy: gap (%s)", gap.c_str());
+
+    // pitch surfaces, the corner origin (as deko3d's blits program it: DU_DX = source / destination size,
+    // SRC_X0 = source start + DU_DX / 2), point sampling
+    auto copy = [&](u32 sfmt, u32 sbpp, u32 sw, u32 sh, u32 dfmt, u32 dbpp, u32 dw, u32 dh, u64 dudx, u64 dvdy, u64 sx0, u64 sy0, u32 mode,
+                    const std::function<void(Rig&, u64)>& fill, std::vector<u8>& out) {
+        Rig q;
+        q.Inc(2, 0x000, {0x902D});
+        const u64 s0 = kData + 0x8000, d0 = kData + 0xA000;
+        fill(q, s0);
+        std::vector<u8> zero(dw * dh * dbpp, 0);
+        q.Put(d0, zero.data(), zero.size());
+        q.Inc(2, 0x200, {dfmt, 1, 0, 1, 0, dw * dbpp, dw, dh, u32(d0 >> 32), u32(d0)});
+        q.Inc(2, 0x230, {sfmt, 1, 0, 1});
+        q.Inc(2, 0x244, {sw * sbpp, sw, sh, u32(s0 >> 32), u32(s0)});
+        q.Inc(2, 0x290, {0});
+        q.Inc(2, 0x2AC, {3});
+        q.Inc(2, 0x88C, {mode});
+        q.Inc(2, 0x8B0, {0, 0, dw, dh, u32(dudx), u32(dudx >> 32), u32(dvdy), u32(dvdy >> 32), u32(sx0), u32(sx0 >> 32), u32(sy0)});
+        q.Inc(2, 0x8DC, {u32(sy0 >> 32)});
+        const bool ok = q.Submit(q.ch, gap);
+        out.resize(dw * dh * dbpp);
+        for (u32 i = 0; i < out.size(); i += 4) { const u32 v = q.R32(d0 + i); std::memcpy(&out[i], &v, std::min<size_t>(4, out.size() - i)); }
+        return ok;
+    };
+    auto rgba_pattern = [](Rig& q, u64 at) { for (u32 i = 0; i < 64; ++i) { const u32 v = 0xA0000000u | (i << 8) | i; q.Put(at + i * 4, &v, 4); } }; // 8 x 8, pixel i
+    std::vector<u8> out;
+    constexpr u64 one = u64{1} << 32;
+    { // 2x down: 8x8 -> 4x4, samples at 1, 3, 5, 7
+        const bool ok = copy(0xD5, 4, 8, 8, 0xD5, 4, 4, 4, 2 * one, 2 * one, one, one, 1, rgba_pattern, out);
+        int bad = 0;
+        for (u32 y = 0; y < 4; ++y)
+            for (u32 x = 0; x < 4; ++x) { u32 v; std::memcpy(&v, &out[(y * 4 + x) * 4], 4); const u32 i = (2 * y + 1) * 8 + 2 * x + 1; bad += v != (0xA0000000u | (i << 8) | i); }
+        CHECK(ok && bad == 0, "2D copy scaled down 2x (corner origin, point): %s (%d differ)", gap.c_str(), bad);
+    }
+    { // 2x up: 8x8 (top-left 4x4 used) -> 8x8, samples at 0.25 + 0.5 i
+        const bool ok = copy(0xD5, 4, 8, 8, 0xD5, 4, 8, 8, one / 2, one / 2, one / 4, one / 4, 1, rgba_pattern, out);
+        int bad = 0;
+        for (u32 y = 0; y < 8; ++y)
+            for (u32 x = 0; x < 8; ++x) { u32 v; std::memcpy(&v, &out[(y * 8 + x) * 4], 4); const u32 i = (y / 2) * 8 + x / 2; bad += v != (0xA0000000u | (i << 8) | i); }
+        CHECK(ok && bad == 0, "2D copy scaled up 2x (corner origin, point): %s (%d differ)", gap.c_str(), bad);
+    }
+    { // A8R8G8B8 -> A8B8G8R8: R and B swapped
+        auto fill = [](Rig& q, u64 at) { for (u32 i = 0; i < 64; ++i) { const u32 v = 0x80000000u | (0x11u << 16) | (0x22u << 8) | i; q.Put(at + i * 4, &v, 4); } };
+        const bool ok = copy(0xCF, 4, 8, 8, 0xD5, 4, 8, 8, one, one, 0, 0, 0, fill, out);
+        int bad = 0;
+        for (u32 i = 0; i < 64; ++i) { u32 v; std::memcpy(&v, &out[i * 4], 4); bad += v != (0x80000000u | (i << 16) | (0x22u << 8) | 0x11u); }
+        CHECK(ok && bad == 0, "2D copy A8R8G8B8 to A8B8G8R8: %s (%d differ)", gap.c_str(), bad);
+    }
+    { // RGBA16F -> RGBA32F, exact (1.0, -2.5, the smallest subnormal, infinity)
+        auto fill = [](Rig& q, u64 at) { const u16 h[4] = {0x3C00, 0xC100, 0x0001, 0x7C00}; for (u32 i = 0; i < 4; ++i) q.Put(at + i * 8, h, 8); };
+        const bool ok = copy(0xCA, 8, 4, 1, 0xC0, 16, 4, 1, one, one, 0, 0, 0, fill, out);
+        float f[4];
+        std::memcpy(f, out.data(), 16);
+        CHECK(ok && f[0] == 1.0f && f[1] == -2.5f && f[2] == std::ldexp(1.0f, -24) && std::isinf(f[3]), "2D copy half floats to floats: %s (%g %g %g %g)", gap.c_str(), f[0], f[1], f[2], f[3]);
+    }
+    CHECK(!copy(0xD5, 4, 8, 8, 0xE8, 2, 8, 8, one, one, 0, 0, 0, rgba_pattern, out) && gap.find("conversion") != std::string::npos,
+          "2D copy A8B8G8R8 to R5G6B5 (narrowing): gap (%s)", gap.c_str());
+    CHECK(!copy(0xD5, 4, 8, 8, 0xD5, 4, 4, 4, 2 * one, 2 * one, one, one, 0x11, rgba_pattern, out) && gap.find("bilinear") != std::string::npos,
+          "2D copy with bilinear filtering: gap (%s)", gap.c_str());
 }
 
 } // namespace
