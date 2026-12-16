@@ -486,21 +486,31 @@ NVIDIA's names in open-gpu-doc list components from the highest bits. S8Z24 has 
 - `DRAW_INLINE_INDEX2X16` and `_4X8` are taken to add all of their indices (2 and 4) each time.
 - The base vertex is added to each index, as in Vulkan's vertex offset. The shader's vertex id is
   then index + base vertex.
-- Texture level and layer layout: envytools' g80-surface.rst describes G80 to GF100. It says
-  each level follows the previous one, block height and depth are auto-sized per level, and a
-  layer is the level chain aligned to level 0's block size. NEXUS assumes the Tegra X1 keeps
-  this.
+- **Texture level and layer layout** (sourced since 16 Dec 2026; not verified on hardware by
+  NEXUS):
+  - envytools' g80-surface.rst describes G80 to GF100.
+  - deko3d (the Switch's own homebrew graphics API, hardware-tested; `dk_image.cpp`:
+    `calcLevelOffset`, `adjustTileSize`, `alignLayerSize`) lays textures out the same way.
+  - Both say: levels follow one another; each level's block height and depth shrink while half
+    a block still covers the level (the same condition as NEXUS's `AutoBlockHeight` and
+    `AutoBlockDepth`); a layer is the level chain, rounded up to level 0's adjusted block.
 - The 2D array layer count is in `DEPTH_MINUS_ONE`.
 - Cube maps:
-  - The faces are six layers in Vulkan's order (+X, −X, +Y, −Y, +Z, −Z).
+  - The faces are six 2D layers: deko3d stores a cube map exactly so. Their order (+X, −X, +Y,
+    −Y, +Z, −Z, Vulkan's and Gallium's) is inferred from Gallium's face numbering, which nouveau
+    uses as the layer index. It is not quoted from a source for the hardware's face selection.
   - The TSC's `CUBEMAP_INTERFACE_FILTERING` modes AUTO_SPAN_SEAM and AUTO_CROSS_SEAM are taken as
     seamless filtering, which is what Vulkan does.
-- The TSC level clamps (12 bits) and level bias (13 bits, signed) are taken as fixed point with
-  8 fractional bits.
+- The TSC level clamps (12 bits) and level bias (13 bits, signed) are fixed point with 8
+  fractional bits. This is sourced since 16 Dec 2026: deko3d's `tsc_generate.cpp` encodes them
+  with `floatToFixed(…, 8)`; not verified on hardware by NEXUS.
 - The TSC's own `S_R_G_B_CONVERSION` bit is taken to concern the border colour only. With a
   border it is refused; otherwise it is ignored.
 - DXT1 is sampled as BC1 with alpha (punch-through texels have alpha 0).
 - `TRILIN_OPT` and the anisotropy quality fields are taken as quality hints and ignored.
+  - **Open question.** deko3d writes a "LOD snap" value to `TRILIN_OPT`, and adds a matching
+    table value to `MIP_LOD_BIAS` when it does. That suggests `TRILIN_OPT` may shift the level of
+    detail. NEXUS does not handle that yet; to be checked (deko3d's default snap is 0).
 - The shader's instance id is the instance counter of BEGIN and the packed draws, with no base
   instance.
 
