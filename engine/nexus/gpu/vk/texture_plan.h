@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// From a texture header (TIC) and sampler (TSC) to what the Vulkan renderer creates: the image
+// (format, type, levels, layers, view, swizzle) and the sampler. What NEXUS does not carry out
+// (or whose meaning is not confirmed) is refused with the reason, never approximated silently.
+// Original NEXUS code; the descriptor sources are listed in gpu/texture.h.
+#pragma once
+
+#include <string>
+
+#include "gpu/shader/ir.h"
+#include "gpu/texture.h"
+#include "gpu/vk/device.h"
+
+namespace nexus::gpu::vk {
+
+struct TexturePlan {
+    TextureHeader header;
+    TextureStorage storage;
+    TextureLayout layout;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkComponentMapping swizzle{};
+    VkImageType image_type = VK_IMAGE_TYPE_2D;
+    VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
+    u32 base_level = 0, level_count = 1;
+};
+
+// Plans the texture for a shader binding of type `use`. Returns an empty string, or why not.
+std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, const Device& dev, TexturePlan& out);
+
+// The sampler for `tsc`, used with a texture planned as `tex`. Returns an empty string, or why not.
+std::string PlanSampler(const u32 tsc[8], const TexturePlan& tex, const Capabilities& caps, VkSamplerCreateInfo& out);
+
+} // namespace nexus::gpu::vk

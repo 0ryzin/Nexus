@@ -17,6 +17,7 @@
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
 #include "gpu/vk/formats.h"
+#include "gpu/vk/texture_plan.h"
 
 namespace nexus::gpu::vk {
 
@@ -79,6 +80,7 @@ bool Topology(u32 t, VkPrimitiveTopology& out) {
 
 VulkanRenderer::~VulkanRenderer() {
     for (auto& [key, p] : pipelines_) Destroy(p);
+    for (auto& [key, smp] : samplers_) dev_.fn().vkDestroySampler(dev_.device(), smp, nullptr);
 }
 
 void VulkanRenderer::Destroy(Pipeline& p) {
@@ -121,7 +123,6 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         const DrawStage& s = d.stages[j];
         if (!s.enabled) continue;
         if (!s.shader || !s.shader->Ok()) return "renderer: a pipeline stage has no compiled shader";
-        if (!s.shader->textures.empty()) return "renderer: textures and samplers are not supported yet (GPU step E3)";
         if (s.shader->uses_global) return "renderer: global memory access is not supported yet (GPU step E3)";
         slots.push_back(j);
     }
@@ -327,6 +328,63 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         for (u32 i = 0; i < 18; ++i)
             if (d.stages[j].shader->cbufs_used >> i & 1) cbufs.push_back({j * 18 + i, VkStage(d.stages[j].stage), &d.stages[j].cbufs[i]});
 
+    // ---- textures and samplers: handle -> TIC and TSC indices -> descriptors -> plans ----
+    struct Tex {
+        u32 binding = 0;
+        VkShaderStageFlagBits stage = VK_SHADER_STAGE_VERTEX_BIT;
+        TexturePlan plan;
+        VkSamplerCreateInfo sci{};
+        std::vector<u32> sampler_key;
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkSampler sampler = VK_NULL_HANDLE;
+        VkDeviceSize staging_offset = 0;
+    };
+    std::vector<Tex> texs;
+    {
+        const u32 handle_slot = reg(0x2608) & 0x1F;   // SET_BINDLESS_TEXTURE: CONSTANT_BUFFER_SLOT_SELECT
+        const bool via_header = reg(0x1234) & 1;      // SET_SAMPLER_BINDING: VIA_HEADER_BINDING (sampler index = header index)
+        const u64 tic_pool = (u64{reg(0x1574) & 0xFF} << 32) | reg(0x1578), tsc_pool = (u64{reg(0x155C) & 0xFF} << 32) | reg(0x1560);
+        const u32 tic_max = reg(0x157C) & 0x3FFFFF, tsc_max = reg(0x1564) & 0xFFFFF;
+        for (u32 j : slots) {
+            const shader::CompiledShader& sh = *d.stages[j].shader;
+            for (u32 r = 0; r < sh.textures.size(); ++r) {
+                if (r >= 32) return "renderer: more than 32 textures in one stage";
+                const auto& [handle, use] = sh.textures[r];
+                if (handle_slot >= 18) return "renderer: texture handle constant buffer slot " + std::to_string(handle_slot);
+                const ConstantBufferBinding& cb = d.stages[j].cbufs[handle_slot];
+                if (!cb.valid || u64{handle} * 4 + 4 > cb.size)
+                    return "renderer: texture handle " + std::to_string(handle) + " outside the bound texture constant buffer (slot " + std::to_string(handle_slot) + ")";
+                u32 word = 0;
+                if (!as.Read(cb.address + u64{handle} * 4, &word, 4)) return "renderer: the texture constant buffer is in unmapped GPU memory";
+                const u32 tic = word & 0xFFFFF, tsc = via_header ? tic : word >> 20;
+                if (tic > tic_max) return "renderer: texture header index " + std::to_string(tic) + " past the pool's maximum " + std::to_string(tic_max);
+                if (tsc > tsc_max) return "renderer: sampler index " + std::to_string(tsc) + " past the pool's maximum " + std::to_string(tsc_max);
+                u32 tic_w[8], tsc_w[8];
+                if (!as.Read(tic_pool + u64{tic} * 32, tic_w, 32)) return "renderer: the texture header pool is in unmapped GPU memory";
+                if (!as.Read(tsc_pool + u64{tsc} * 32, tsc_w, 32)) return "renderer: the sampler pool is in unmapped GPU memory";
+                Tex t;
+                t.binding = sh.iface.texture_binding_base + r;
+                t.stage = VkStage(d.stages[j].stage);
+                if (std::string e = PlanTexture(tic_w, use, dev_, t.plan); !e.empty())
+                    return "renderer: texture " + std::to_string(tic) + " (handle " + std::to_string(handle) + "): " + e;
+                if (std::string e = PlanSampler(tsc_w, t.plan, caps, t.sci); !e.empty())
+                    return "renderer: sampler " + std::to_string(tsc) + " (handle " + std::to_string(handle) + "): " + e;
+                if (t.sci.maxLod < t.sci.minLod) return "renderer: sampler " + std::to_string(tsc) + " with a maximum level below its minimum";
+                if (t.sci.minFilter == VK_FILTER_LINEAR || t.sci.magFilter == VK_FILTER_LINEAR || t.sci.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR) {
+                    VkFormatProperties fp{};
+                    f.vkGetPhysicalDeviceFormatProperties(dev_.physical(), t.plan.format, &fp);
+                    if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
+                        return std::string("renderer: the Vulkan device cannot filter texture format ") + t.plan.storage.name + " linearly";
+                }
+                t.sampler_key.assign(tsc_w, tsc_w + 8);
+                t.sampler_key.push_back(t.plan.image_type);
+                texs.push_back(std::move(t));
+            }
+        }
+    }
+
     // ---- pipeline (cached by everything it is built from) ----
     std::vector<u64> key;
     for (u32 j : slots) key.push_back(reinterpret_cast<u64>(d.stages[j].shader.get()));
@@ -344,6 +402,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         auto fail = [&](const char* what, VkResult r) { Destroy(p); return std::string("renderer: ") + what + " failed: " + ResultName(r); };
         std::vector<VkDescriptorSetLayoutBinding> lb;
         for (const Cbuf& c : cbufs) lb.push_back({c.binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, static_cast<VkShaderStageFlags>(c.stage), nullptr});
+        for (const Tex& t : texs) lb.push_back({t.binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, static_cast<VkShaderStageFlags>(t.stage), nullptr});
         VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         sl.bindingCount = static_cast<u32>(lb.size());
         sl.pBindings = lb.data();
@@ -437,7 +496,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
 
     // ---- per-draw resources ----
     std::string why;
-    Device::Buffer staging, vertices, uniforms, index_buffer;
+    Device::Buffer staging, vertices, uniforms, index_buffer, tex_staging;
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     auto cleanup = [&]() {
@@ -452,6 +511,12 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         dev_.DestroyBuffer(vertices);
         dev_.DestroyBuffer(uniforms);
         dev_.DestroyBuffer(index_buffer);
+        dev_.DestroyBuffer(tex_staging);
+        for (Tex& t : texs) {
+            if (t.view) f.vkDestroyImageView(device, t.view, nullptr);
+            if (t.image) f.vkDestroyImage(device, t.image, nullptr);
+            if (t.memory) f.vkFreeMemory(device, t.memory, nullptr);
+        }
     };
     auto fail = [&](const std::string& what) { cleanup(); return "renderer: " + what; };
     auto failr = [&](const char* what, VkResult r) { return fail(std::string(what) + " failed: " + ResultName(r)); };
@@ -509,6 +574,70 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         if (!dev_.CreateBuffer(indices.size(), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, true, index_buffer, why)) return fail(why);
         std::memcpy(index_buffer.map, indices.data(), indices.size());
     }
+    // texture images: every level and layer read from guest memory and packed for the upload
+    {
+        VkDeviceSize bytes = 0;
+        for (Tex& t : texs) {
+            t.staging_offset = bytes;
+            const TextureLayout& l = t.plan.layout;
+            for (u32 i = 0; i < l.levels; ++i)
+                bytes += ((u64{l.level[i].width_el} * l.level[i].height_el * l.level[i].depth * l.level[i].element_bytes + 15) & ~u64{15}) * l.layers;
+        }
+        if (bytes > (512ull << 20)) return fail("more than 512 MiB of textures in one draw");
+        if (bytes && !dev_.CreateBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true, tex_staging, why)) return fail(why);
+        for (Tex& t : texs) {
+            const TexturePlan& p = t.plan;
+            const TextureLayout& l = p.layout;
+            std::vector<u8> guest(l.total_bytes);
+            if (!as.Read(p.header.address, guest.data(), guest.size()))
+                return fail("texture at " + Hex(static_cast<u32>(p.header.address >> 32)) + ":" + Hex(static_cast<u32>(p.header.address)) + " is in unmapped GPU memory");
+            u8* out = static_cast<u8*>(tex_staging.map) + t.staging_offset;
+            for (u32 k = 0; k < l.layers; ++k)
+                for (u32 i = 0; i < l.levels; ++i) {
+                    const TextureLevel& lv = l.level[i];
+                    const u8* in = guest.data() + u64{k} * l.layer_stride + lv.offset;
+                    u8* o = out;
+                    for (u32 z = 0; z < lv.depth; ++z)
+                        for (u32 y = 0; y < lv.height_el; ++y)
+                            for (u32 x = 0; x < lv.width_el; ++x, o += lv.element_bytes) std::memcpy(o, in + lv.Offset(x, y, z), lv.element_bytes);
+                    out += (u64(o - out) + 15) & ~u64{15};
+                }
+            VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ii.imageType = p.image_type;
+            ii.format = p.format;
+            ii.extent = {l.level[0].width, l.level[0].height, l.level[0].depth};
+            ii.mipLevels = l.levels;
+            ii.arrayLayers = l.layers;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (VkResult r = f.vkCreateImage(device, &ii, nullptr, &t.image); r) return failr("vkCreateImage (texture)", r);
+            VkMemoryRequirements req;
+            f.vkGetImageMemoryRequirements(device, t.image, &req);
+            u32 type = dev_.MemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (type == ~0u) type = dev_.MemoryType(req.memoryTypeBits, 0);
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            ai.allocationSize = req.size;
+            ai.memoryTypeIndex = type;
+            if (VkResult r = f.vkAllocateMemory(device, &ai, nullptr, &t.memory); r) return failr("vkAllocateMemory (texture)", r);
+            if (VkResult r = f.vkBindImageMemory(device, t.image, t.memory, 0); r) return failr("vkBindImageMemory (texture)", r);
+            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            vi.image = t.image;
+            vi.viewType = p.view_type;
+            vi.format = p.format;
+            vi.components = p.swizzle;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, p.base_level, p.level_count, 0, l.layers};
+            if (VkResult r = f.vkCreateImageView(device, &vi, nullptr, &t.view); r) return failr("vkCreateImageView (texture)", r);
+            auto sit = samplers_.find(t.sampler_key);
+            if (sit == samplers_.end()) {
+                VkSampler smp;
+                if (VkResult r = f.vkCreateSampler(device, &t.sci, nullptr, &smp); r) return failr("vkCreateSampler", r);
+                sit = samplers_.emplace(t.sampler_key, smp).first;
+            }
+            t.sampler = sit->second;
+        }
+    }
     if (!cbufs.empty()) {
         if (!dev_.CreateBuffer(VkDeviceSize{kCbufBytes} * cbufs.size(), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true, uniforms, why)) return fail(why);
         std::memset(uniforms.map, 0, uniforms.size);
@@ -518,18 +647,14 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             const u32 n = std::min(b->size, kCbufBytes);
             if (n && !as.Read(b->address, static_cast<u8*>(uniforms.map) + i * kCbufBytes, n)) return fail("a constant buffer is in unmapped GPU memory");
         }
-        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, static_cast<u32>(cbufs.size())};
+    }
+    {
+        VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, std::max<u32>(1, static_cast<u32>(cbufs.size()))},
+                                      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, std::max<u32>(1, static_cast<u32>(texs.size()))}};
         VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pi.maxSets = 1;
-        pi.poolSizeCount = 1;
-        pi.pPoolSizes = &ps;
-        if (VkResult r = f.vkCreateDescriptorPool(device, &pi, nullptr, &pool); r) return failr("vkCreateDescriptorPool", r);
-    } else {
-        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1};
-        VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        pi.maxSets = 1;
-        pi.poolSizeCount = 1;
-        pi.pPoolSizes = &ps;
+        pi.poolSizeCount = 2;
+        pi.pPoolSizes = ps;
         if (VkResult r = f.vkCreateDescriptorPool(device, &pi, nullptr, &pool); r) return failr("vkCreateDescriptorPool", r);
     }
     VkDescriptorSet set;
@@ -548,6 +673,17 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         writes[i].descriptorCount = 1;
         writes[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         writes[i].pBufferInfo = &infos[i];
+    }
+    std::vector<VkDescriptorImageInfo> image_infos(texs.size());
+    for (size_t i = 0; i < texs.size(); ++i) {
+        image_infos[i] = {texs[i].sampler, texs[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = set;
+        w.dstBinding = texs[i].binding;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = &image_infos[i];
+        writes.push_back(w);
     }
     if (!writes.empty()) f.vkUpdateDescriptorSets(device, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
 
@@ -576,6 +712,36 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             f.vkCmdPipelineBarrier(cmd, s0, s1, 0, 0, nullptr, 0, nullptr, 1, &b);
         };
+        for (Tex& t : texs) {
+            const TextureLayout& l = t.plan.layout;
+            VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            b.srcAccessMask = 0;
+            b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = t.image;
+            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, l.levels, 0, l.layers};
+            f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+            std::vector<VkBufferImageCopy> regions;
+            VkDeviceSize off = t.staging_offset;
+            for (u32 k = 0; k < l.layers; ++k)
+                for (u32 i = 0; i < l.levels; ++i) {
+                    const TextureLevel& lv = l.level[i];
+                    VkBufferImageCopy c{};
+                    c.bufferOffset = off;
+                    c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, k, 1};
+                    c.imageExtent = {lv.width, lv.height, lv.depth};
+                    regions.push_back(c);
+                    off += (u64{lv.width_el} * lv.height_el * lv.depth * lv.element_bytes + 15) & ~u64{15};
+                }
+            f.vkCmdCopyBufferToImage(cmd, tex_staging.buffer, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<u32>(regions.size()), regions.data());
+            b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        }
         for (Target& t : targets) {
             barrier(t.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);

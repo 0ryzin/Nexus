@@ -26,8 +26,9 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   supported stop with a message naming them.
 - **NEXUS has started its own Vulkan renderer.** Drawing commands sent to NEXUS's GPU now come
   out as pixels in the game's own graphics memory, where the Switch would put them. This works
-  for simple draws: colour only, with no textures, depth or blending yet. Anything the renderer
-  cannot draw yet stops with a message naming it. Tested only on a software Vulkan driver.
+  for simple draws: colour, including indexed draws and textures (with mipmaps, compressed
+  formats and samplers), but no depth or blending yet. Anything the renderer cannot draw yet
+  stops with a message naming it. Tested only on a software Vulkan driver.
 
 - **NEXUS's engine has started on the GPU.** Games can now open the graphics driver and set it up:
   graphics memory, GPU address spaces, synchronisation and command channels. Drawing is not done

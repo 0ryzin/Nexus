@@ -6,7 +6,10 @@
 // so a draw that uses one stops with a gap instead of guessing. Original NEXUS code.
 #pragma once
 
+#include <string>
+
 #include "common/types.h"
+#include "gpu/texture.h"
 #include "gpu/vk/vk.h"
 
 namespace nexus::gpu::vk {
@@ -15,6 +18,12 @@ namespace nexus::gpu::vk {
 VkFormat ColorTargetFormat(u32 nv_format);
 // The attribute register's format (COMPONENT_BIT_WIDTHS 26:21, NUMERICAL_TYPE 29:27, SWAP_R_AND_B 31).
 VkFormat VertexAttributeFormat(u32 attribute);
+// A texture header's format (COMPONENTS, the data types and sRGB) as a Vulkan format, or
+// VK_FORMAT_UNDEFINED with the reason. `integer` is set for SINT/UINT formats.
+VkFormat TextureFormat(const TextureHeader& h, bool& integer, std::string& why);
+// The header's X..W_SOURCE as a Vulkan component mapping (false for an unknown source).
+bool TextureSwizzle(const TextureHeader& h, VkComponentMapping& out);
+
 // Size in bytes of a vertex attribute of `format` (0 for an unmapped one).
 u32 VertexFormatBytes(VkFormat format);
 

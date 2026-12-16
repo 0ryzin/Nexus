@@ -108,8 +108,12 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     want.shaderClipDistance = c.clip_distance = h.shaderClipDistance;
     want.fragmentStoresAndAtomics = c.fragment_stores_and_atomics = h.fragmentStoresAndAtomics;
     want.vertexPipelineStoresAndAtomics = c.vertex_stores_and_atomics = h.vertexPipelineStoresAndAtomics;
+    want.textureCompressionBC = c.texture_bc = h.textureCompressionBC;
+    want.textureCompressionASTC_LDR = c.texture_astc_ldr = h.textureCompressionASTC_LDR;
+    want.textureCompressionETC2 = c.texture_etc2 = h.textureCompressionETC2;
     VkPhysicalDeviceVulkan12Features want12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     want12.bufferDeviceAddress = c.buffer_device_address = have12.bufferDeviceAddress;
+    want12.samplerMirrorClampToEdge = c.mirror_clamp_to_edge = have12.samplerMirrorClampToEdge;
 
     u32 qn = 0;
     f.vkGetPhysicalDeviceQueueFamilyProperties(d->phys_, &qn, nullptr);

@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Maxwell texture headers (TIC) and samplers (TSC) as the GPU reads them from memory, and the
+// memory layout of a texture's levels and layers. Original NEXUS code.
+//
+// Sources:
+//  * Field positions and values: NVIDIA open-gpu-doc clb197tex.h (MIT, vendored unmodified in
+//    gpu/third_party/open-gpu-doc).
+//  * Texture handles: a bound texture instruction's handle is a word index into the constant
+//    buffer chosen by SET_BINDLESS_TEXTURE; the word holds the TIC index in bits 19:0 and the TSC
+//    index in bits 31:20 (nouveau's code generator as copied in UAM, commit 5a5afc2: the handle
+//    is built with INSBF 0x1400 of the TIC handle into the TSC handle, and bound handles are read
+//    from texBindBase + 4 * slot). Facts only; no code copied.
+//  * Level and layer layout, and the block-size auto-sizing of texture levels: envytools
+//    docs/hw/memory/g80-surface.rst (MIT; documentation, used as a reference). Written for G80 to
+//    GF100; that Maxwell (Tegra X1) keeps it is assumed, not confirmed.
+#pragma once
+
+#include <string>
+#include <vector>
+
+#include "common/types.h"
+#include "gpu/block_linear.h"
+
+namespace nexus::gpu {
+
+// The bits hi..lo (inclusive) of an n-word little-endian descriptor.
+inline u32 DescriptorBits(const u32* w, u32 hi, u32 lo) {
+    u32 v = 0;
+    for (u32 b = lo; b <= hi; ++b) v |= ((w[b / 32] >> (b % 32)) & 1u) << (b - lo);
+    return v;
+}
+
+enum class TicVersion : u32 { OneDBuffer = 0, PitchColorKey = 1, Pitch = 2, BlockLinear = 3, BlockLinearColorKey = 4 };
+enum class TicType : u32 { D1 = 0, D2 = 1, D3 = 2, Cube = 3, D1Array = 4, D2Array = 5, D1Buffer = 6, D2NoMipmap = 7, CubeArray = 8 };
+
+struct TextureHeader {
+    u32 components = 0;                 // COMPONENTS (format)
+    u32 r_type = 0, g_type = 0, b_type = 0, a_type = 0; // R..A_DATA_TYPE: 1 SNORM, 2 UNORM, 3 SINT, 4 UINT, 5/6 *_FORCE_FP16, 7 FLOAT
+    u32 source[4] = {};                 // X..W_SOURCE: 0 zero, 2 R, 3 G, 4 B, 5 A, 6 one (int), 7 one (float)
+    bool pack_components = false;
+    TicVersion version = TicVersion::OneDBuffer;
+    u64 address = 0;
+    u32 pitch = 0;                      // pitch headers: bytes per row
+    u32 gob_depth_offset = 0;
+    u32 block_width_log2 = 0, block_height_log2 = 0, block_depth_log2 = 0; // GOBS_PER_BLOCK_*
+    u32 tile_width_in_gobs = 0;
+    bool gob3d = false;
+    bool depth_texture = false;
+    u32 max_mip_level = 0;
+    u32 width = 1, height = 1, depth = 1; // *_MINUS_ONE + 1 (depth: slices or array layers)
+    bool srgb = false, normalized_coords = false;
+    TicType type = TicType::D1;
+    u32 mip_lod_bias = 0, min_lod_clamp = 0;  // raw fields
+    u32 view_min_mip = 0, view_max_mip = 0;   // RES_VIEW_MIN/MAX_MIP_LEVEL
+    u32 multi_sample_count = 0;
+};
+TextureHeader DecodeTic(const u32 w[8]);
+
+struct SamplerState {
+    u32 address_u = 0, address_v = 0, address_p = 0; // 0 wrap, 1 mirror, 2 clamp to edge, 3 border, 4 clamp (OpenGL), 5..7 mirror once
+    bool depth_compare = false;
+    u32 compare_func = 0;               // 0 never, 1 less, 2 equal, 3 lequal, 4 greater, 5 notequal, 6 gequal, 7 always
+    bool srgb = false;
+    u32 max_anisotropy = 0;             // 0: 1:1, 1: 2:1, 2: 4:1, 3: 6:1, 4: 8:1, 5: 10:1, 6: 12:1, 7: 16:1
+    u32 mag_filter = 0;                 // 1 point, 2 linear, 3/4 VCAA
+    u32 min_filter = 0;                 // 1 point, 2 linear, 3 anisotropic
+    u32 mip_filter = 0;                 // 1 none, 2 point, 3 linear
+    bool min_lod_clamp_integer = false;
+    u32 cube_interface = 0, reduction = 0;
+    u32 mip_lod_bias = 0;               // raw 13-bit field
+    bool force_unnormalized = false;
+    u32 trilin_opt = 0;
+    u32 min_lod_clamp = 0, max_lod_clamp = 0; // raw 12-bit fields
+    float border[4] = {};
+};
+SamplerState DecodeTsc(const u32 w[8]);
+
+// A texture format's storage: bytes per element, where an element is one texel or one
+// compressed block of block_w x block_h texels. Null name for a format NEXUS does not know.
+struct TextureStorage {
+    const char* name = nullptr;
+    u32 bytes = 0, block_w = 1, block_h = 1;
+};
+TextureStorage TextureComponents(u32 components);
+
+// One level of one layer, in elements (texels or compressed blocks).
+struct TextureLevel {
+    u64 offset = 0;          // from the texture's address
+    u32 width = 1, height = 1, depth = 1;          // in texels
+    u32 width_el = 1, height_el = 1;               // in elements
+    bool block_linear = false;
+    BlockLinear bl;          // block-linear levels (effective block size after auto-sizing)
+    u32 pitch = 0;           // pitch levels
+    u32 element_bytes = 0;
+    u64 bytes = 0;
+    // Byte offset of element (x, y) of slice z, from the level's start.
+    u64 Offset(u32 x_el, u32 y_el, u32 z) const {
+        return block_linear ? bl.Offset(x_el * element_bytes, y_el, z) : u64{y_el} * pitch + u64{x_el} * element_bytes;
+    }
+};
+
+struct TextureLayout {
+    u32 layers = 1, levels = 1;
+    u64 layer_stride = 0;    // bytes between layers
+    std::vector<TextureLevel> level; // level i of layer 0 (layer k adds k * layer_stride)
+    u64 total_bytes = 0;
+};
+// The layout of the texture's levels and layers. False, with the reason, for what NEXUS cannot lay
+// out (an unsupported header version, type, tiling or size).
+bool LayoutTexture(const TextureHeader& h, const TextureStorage& s, TextureLayout& out, std::string& why);
+
+// The auto-sized block height/depth (log2 GOBs) for a level of `rows` element rows and `slices`
+// slices: the largest that is not more than twice what is needed (envytools' rule).
+u32 AutoBlockHeight(u32 log2, u32 rows);
+u32 AutoBlockDepth(u32 log2, u32 slices);
+
+} // namespace nexus::gpu

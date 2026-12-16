@@ -2,6 +2,8 @@
 // Guest formats as Vulkan formats. Original NEXUS code; see formats.h for the sources.
 #include "gpu/vk/formats.h"
 
+#include <cstdio>
+
 namespace nexus::gpu::vk {
 
 VkFormat ColorTargetFormat(u32 nv) {
@@ -100,6 +102,100 @@ VkFormat VertexAttributeFormat(u32 a) {
     // Not mapped: A8B8G8R8 0x2F, G8R8 0x32, X8B8G8R8 0x33, A8 0x34 (component order not confirmed).
     default: return U;
     }
+}
+
+VkFormat TextureFormat(const TextureHeader& h, bool& integer, std::string& why) {
+    integer = false;
+    const TextureStorage st = TextureComponents(h.components);
+    const std::string name = st.name ? st.name : "COMPONENTS 0x" + [&] { char b[8]; std::snprintf(b, sizeof b, "%X", h.components); return std::string(b); }();
+    // Components each format has (the data types of the others are not looked at)
+    u32 n = 4;
+    switch (h.components) {
+    case 0x02: case 0x21: case 0x20: case 0x15: n = 3; break;
+    case 0x04: case 0x0c: case 0x18: case 0x28: case 0x1a: n = 2; break;
+    case 0x0f: case 0x1b: case 0x1d: case 0x27: case 0x19: n = 1; break;
+    default: break;
+    }
+    const u32 types[4] = {h.r_type, h.g_type, h.b_type, h.a_type};
+    for (u32 i = 1; i < n; ++i)
+        if (types[i] != types[0]) { why = "texture format " + name + " with mixed component data types"; return VK_FORMAT_UNDEFINED; }
+    const u32 t = types[0]; // 1 SNORM, 2 UNORM, 3 SINT, 4 UINT, 7 FLOAT
+    if (t == 5 || t == 6) { why = "texture data type *_FORCE_FP16"; return VK_FORMAT_UNDEFINED; }
+    integer = t == 3 || t == 4;
+    const bool srgb = h.srgb;
+    constexpr VkFormat U = VK_FORMAT_UNDEFINED;
+    auto pick = [&](VkFormat snorm, VkFormat unorm, VkFormat sint, VkFormat uint, VkFormat sfloat, VkFormat unorm_srgb = VK_FORMAT_UNDEFINED) {
+        if (srgb && t != 2) return U;
+        switch (t) {
+        case 1: return snorm; case 2: return srgb ? unorm_srgb : unorm; case 3: return sint; case 4: return uint; case 7: return sfloat;
+        default: return U;
+        }
+    };
+    VkFormat f = U;
+    switch (h.components) {
+    case 0x01: f = pick(U, U, VK_FORMAT_R32G32B32A32_SINT, VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_SFLOAT); break;
+    case 0x02: f = pick(U, U, VK_FORMAT_R32G32B32_SINT, VK_FORMAT_R32G32B32_UINT, VK_FORMAT_R32G32B32_SFLOAT); break;
+    case 0x03: f = pick(VK_FORMAT_R16G16B16A16_SNORM, VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_R16G16B16A16_SINT, VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16B16A16_SFLOAT); break;
+    case 0x04: f = pick(U, U, VK_FORMAT_R32G32_SINT, VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32_SFLOAT); break;
+    case 0x08: f = pick(VK_FORMAT_R8G8B8A8_SNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SINT, VK_FORMAT_R8G8B8A8_UINT, U, VK_FORMAT_R8G8B8A8_SRGB); break;
+    case 0x09: f = pick(U, VK_FORMAT_A2B10G10R10_UNORM_PACK32, U, VK_FORMAT_A2B10G10R10_UINT_PACK32, U); break;
+    case 0x0c: f = pick(VK_FORMAT_R16G16_SNORM, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16_SINT, VK_FORMAT_R16G16_UINT, VK_FORMAT_R16G16_SFLOAT); break;
+    case 0x0f: f = pick(U, U, VK_FORMAT_R32_SINT, VK_FORMAT_R32_UINT, VK_FORMAT_R32_SFLOAT); break;
+    case 0x15: f = pick(U, VK_FORMAT_B5G6R5_UNORM_PACK16, U, U, U); break;
+    case 0x18: f = pick(VK_FORMAT_R8G8_SNORM, VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_SINT, VK_FORMAT_R8G8_UINT, U, VK_FORMAT_R8G8_SRGB); break;
+    case 0x1b: f = pick(VK_FORMAT_R16_SNORM, VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SINT, VK_FORMAT_R16_UINT, VK_FORMAT_R16_SFLOAT); break;
+    case 0x1d: f = pick(VK_FORMAT_R8_SNORM, VK_FORMAT_R8_UNORM, VK_FORMAT_R8_SINT, VK_FORMAT_R8_UINT, U, VK_FORMAT_R8_SRGB); break;
+    case 0x20: f = pick(U, U, U, U, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32); break;
+    case 0x21: f = pick(U, U, U, U, VK_FORMAT_B10G11R11_UFLOAT_PACK32); break;
+    // DXT1 as BC1 with alpha (punch-through alpha reads 0): assumed, not confirmed
+    case 0x24: f = pick(U, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, U, U, U, VK_FORMAT_BC1_RGBA_SRGB_BLOCK); break;
+    case 0x25: f = pick(U, VK_FORMAT_BC2_UNORM_BLOCK, U, U, U, VK_FORMAT_BC2_SRGB_BLOCK); break;
+    case 0x26: f = pick(U, VK_FORMAT_BC3_UNORM_BLOCK, U, U, U, VK_FORMAT_BC3_SRGB_BLOCK); break;
+    case 0x27: f = pick(VK_FORMAT_BC4_SNORM_BLOCK, VK_FORMAT_BC4_UNORM_BLOCK, U, U, U); break;
+    case 0x28: f = pick(VK_FORMAT_BC5_SNORM_BLOCK, VK_FORMAT_BC5_UNORM_BLOCK, U, U, U); break;
+    case 0x10: f = srgb ? U : VK_FORMAT_BC6H_SFLOAT_BLOCK; break;
+    case 0x11: f = srgb ? U : VK_FORMAT_BC6H_UFLOAT_BLOCK; break;
+    case 0x17: f = pick(U, VK_FORMAT_BC7_UNORM_BLOCK, U, U, U, VK_FORMAT_BC7_SRGB_BLOCK); break;
+    case 0x06: f = pick(U, VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, U, U, U, VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK); break;
+    case 0x0a: f = pick(U, VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK, U, U, U, VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK); break;
+    case 0x0b: f = pick(U, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, U, U, U, VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK); break;
+    case 0x19: f = pick(VK_FORMAT_EAC_R11_SNORM_BLOCK, VK_FORMAT_EAC_R11_UNORM_BLOCK, U, U, U); break;
+    case 0x1a: f = pick(VK_FORMAT_EAC_R11G11_SNORM_BLOCK, VK_FORMAT_EAC_R11G11_UNORM_BLOCK, U, U, U); break;
+    default:
+        if (st.name && h.components >= 0x40) { // ASTC 2D: the formats are in the same order in Vulkan as their block sizes
+            static const struct { u32 c; VkFormat unorm, srgb; } kAstc[] = {
+                {0x40, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_ASTC_4x4_SRGB_BLOCK}, {0x50, VK_FORMAT_ASTC_5x4_UNORM_BLOCK, VK_FORMAT_ASTC_5x4_SRGB_BLOCK},
+                {0x41, VK_FORMAT_ASTC_5x5_UNORM_BLOCK, VK_FORMAT_ASTC_5x5_SRGB_BLOCK}, {0x51, VK_FORMAT_ASTC_6x5_UNORM_BLOCK, VK_FORMAT_ASTC_6x5_SRGB_BLOCK},
+                {0x42, VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_FORMAT_ASTC_6x6_SRGB_BLOCK}, {0x55, VK_FORMAT_ASTC_8x5_UNORM_BLOCK, VK_FORMAT_ASTC_8x5_SRGB_BLOCK},
+                {0x52, VK_FORMAT_ASTC_8x6_UNORM_BLOCK, VK_FORMAT_ASTC_8x6_SRGB_BLOCK}, {0x44, VK_FORMAT_ASTC_8x8_UNORM_BLOCK, VK_FORMAT_ASTC_8x8_SRGB_BLOCK},
+                {0x56, VK_FORMAT_ASTC_10x5_UNORM_BLOCK, VK_FORMAT_ASTC_10x5_SRGB_BLOCK}, {0x57, VK_FORMAT_ASTC_10x6_UNORM_BLOCK, VK_FORMAT_ASTC_10x6_SRGB_BLOCK},
+                {0x53, VK_FORMAT_ASTC_10x8_UNORM_BLOCK, VK_FORMAT_ASTC_10x8_SRGB_BLOCK}, {0x45, VK_FORMAT_ASTC_10x10_UNORM_BLOCK, VK_FORMAT_ASTC_10x10_SRGB_BLOCK},
+                {0x54, VK_FORMAT_ASTC_12x10_UNORM_BLOCK, VK_FORMAT_ASTC_12x10_SRGB_BLOCK}, {0x46, VK_FORMAT_ASTC_12x12_UNORM_BLOCK, VK_FORMAT_ASTC_12x12_SRGB_BLOCK},
+            };
+            for (const auto& a : kAstc)
+                if (a.c == h.components) f = t == 2 ? (srgb ? a.srgb : a.unorm) : U;
+        }
+        break;
+    }
+    if (f == U) why = "texture format " + name + " with data type " + std::to_string(t) + (srgb ? " (sRGB)" : "") + " is not supported yet";
+    return f;
+}
+
+bool TextureSwizzle(const TextureHeader& h, VkComponentMapping& out) {
+    VkComponentSwizzle s[4];
+    for (int i = 0; i < 4; ++i) {
+        switch (h.source[i]) {
+        case 0: s[i] = VK_COMPONENT_SWIZZLE_ZERO; break;
+        case 2: s[i] = VK_COMPONENT_SWIZZLE_R; break;
+        case 3: s[i] = VK_COMPONENT_SWIZZLE_G; break;
+        case 4: s[i] = VK_COMPONENT_SWIZZLE_B; break;
+        case 5: s[i] = VK_COMPONENT_SWIZZLE_A; break;
+        case 6: case 7: s[i] = VK_COMPONENT_SWIZZLE_ONE; break;
+        default: return false;
+        }
+    }
+    out = {s[0], s[1], s[2], s[3]};
+    return true;
 }
 
 u32 VertexFormatBytes(VkFormat f) {

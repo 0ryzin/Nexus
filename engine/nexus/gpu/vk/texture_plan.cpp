@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Texture and sampler plans for the Vulkan renderer. Original NEXUS code; see texture_plan.h.
+#include "gpu/vk/texture_plan.h"
+
+#include <algorithm>
+#include <bit>
+
+#include "gpu/vk/formats.h"
+
+namespace nexus::gpu::vk {
+
+std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, const Device& dev, TexturePlan& out) {
+    out = TexturePlan{};
+    TextureHeader& h = out.header;
+    h = DecodeTic(tic);
+    out.storage = TextureComponents(h.components);
+    bool integer = false;
+    std::string why;
+    out.format = TextureFormat(h, integer, why);
+    if (out.format == VK_FORMAT_UNDEFINED) return why;
+    if (integer) return "integer textures (the shader compiler samples every texture as float so far)";
+    if (h.depth_texture) return "depth textures (GPU step E4)";
+    if (use.shadow) return "depth-compare (shadow) sampling (GPU step E4)";
+    if (!TextureSwizzle(h, out.swizzle)) return "a texture component source the header does not define";
+    if (!h.normalized_coords) return "textures with unnormalised coordinates";
+    if (h.mip_lod_bias || h.min_lod_clamp) return "texture header level bias or level clamp (format not confirmed)";
+    if (!LayoutTexture(h, out.storage, out.layout, why)) return why;
+
+    // the shader's image type against the header's
+    using shader::ir::TexDim;
+    switch (h.type) {
+    case TicType::D1:
+        if (use.dim != TexDim::D1 || use.array) return "a 1D texture bound to a different image type in the shader";
+        out.image_type = VK_IMAGE_TYPE_1D;
+        out.view_type = VK_IMAGE_VIEW_TYPE_1D;
+        break;
+    case TicType::D2: case TicType::D2NoMipmap:
+        if (use.dim != TexDim::D2 || use.array) return "a 2D texture bound to a different image type in the shader";
+        out.view_type = VK_IMAGE_VIEW_TYPE_2D;
+        break;
+    case TicType::D2Array:
+        if (use.dim != TexDim::D2 || !use.array) return "a 2D array texture bound to a different image type in the shader";
+        out.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        break;
+    case TicType::D3:
+        if (use.dim != TexDim::D3) return "a 3D texture bound to a different image type in the shader";
+        out.image_type = VK_IMAGE_TYPE_3D;
+        out.view_type = VK_IMAGE_VIEW_TYPE_3D;
+        break;
+    default:
+        return "texture type " + std::to_string(static_cast<u32>(h.type)) + " (cube maps, 1D arrays, buffers) is not supported yet";
+    }
+    // the levels the view shows (RES_VIEW_MIN/MAX_MIP_LEVEL, within the texture's levels)
+    out.base_level = h.view_min_mip;
+    const u32 last = std::min(h.view_max_mip, out.layout.levels - 1);
+    if (out.base_level > last) return "a texture view with no levels (RES_VIEW_MIN_MIP_LEVEL above the last level)";
+    out.level_count = last - out.base_level + 1;
+
+    VkFormatProperties fp{};
+    dev.fn().vkGetPhysicalDeviceFormatProperties(dev.physical(), out.format, &fp);
+    if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+        return std::string("the Vulkan device cannot sample texture format ") + out.storage.name;
+    return {};
+}
+
+std::string PlanSampler(const u32 tsc[8], const TexturePlan& tex, const Capabilities& caps, VkSamplerCreateInfo& out) {
+    const SamplerState s = DecodeTsc(tsc);
+    out = VkSamplerCreateInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    if (s.depth_compare) return "depth-compare samplers (GPU step E4)";
+    if (s.reduction) return "min/max reduction samplers";
+    if (s.force_unnormalized) return "samplers forcing unnormalised coordinates";
+    auto filter = [](u32 f, VkFilter& o) { if (f == 1) { o = VK_FILTER_NEAREST; return true; } if (f == 2 || f == 3) { o = VK_FILTER_LINEAR; return true; } return false; };
+    if (s.mag_filter == 3 || s.mag_filter == 4 || !filter(s.mag_filter, out.magFilter)) return "magnification filter " + std::to_string(s.mag_filter);
+    if (!filter(s.min_filter, out.minFilter)) return "minification filter " + std::to_string(s.min_filter);
+    if (s.min_filter == 3 && s.max_anisotropy) {
+        if (!caps.sampler_anisotropy) return "anisotropic filtering (the Vulkan device has none)";
+        static const float kAniso[8] = {1, 2, 4, 6, 8, 10, 12, 16};
+        out.anisotropyEnable = VK_TRUE;
+        out.maxAnisotropy = kAniso[s.max_anisotropy];
+    }
+    // Level of detail: 12-bit clamps and the 13-bit signed bias are taken as fixed point with
+    // 8 fractional bits (assumed; open-gpu-doc gives the field widths only).
+    out.minLod = s.min_lod_clamp / 256.0f;
+    out.maxLod = s.max_lod_clamp / 256.0f;
+    out.mipLodBias = static_cast<float>(static_cast<i32>(s.mip_lod_bias << 19) >> 19) / 256.0f;
+    if (s.min_lod_clamp_integer && (s.min_lod_clamp & 0xFF)) return "a fractional level clamp with integer-only clamping for nearest mip";
+    switch (s.mip_filter) {
+    case 1: out.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST; out.minLod = 0; out.maxLod = 0.25f; break; // no mipmapping: level 0 only
+    case 2: out.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST; break;
+    case 3: out.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR; break;
+    default: return "mip filter " + std::to_string(s.mip_filter);
+    }
+    // address modes for the coordinates the texture has
+    const u32 dims = tex.image_type == VK_IMAGE_TYPE_1D ? 1 : tex.image_type == VK_IMAGE_TYPE_3D ? 3 : 2;
+    const u32 modes[3] = {s.address_u, s.address_v, s.address_p};
+    VkSamplerAddressMode* outs[3] = {&out.addressModeU, &out.addressModeV, &out.addressModeW};
+    bool border = false;
+    for (u32 i = 0; i < 3; ++i) {
+        if (i >= dims) { *outs[i] = VK_SAMPLER_ADDRESS_MODE_REPEAT; continue; }
+        switch (modes[i]) {
+        case 0: *outs[i] = VK_SAMPLER_ADDRESS_MODE_REPEAT; break;
+        case 1: *outs[i] = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT; break;
+        case 2: *outs[i] = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE; break;
+        case 3: *outs[i] = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER; border = true; break;
+        case 5:
+            if (!caps.mirror_clamp_to_edge) return "mirror-once addressing (the Vulkan device has none)";
+            *outs[i] = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+            break;
+        default: return "texture address mode " + std::to_string(modes[i]) + " (OpenGL clamp, mirror-once to border) is not supported yet";
+        }
+    }
+    if (border) { // Vulkan's fixed border colours only (custom colours need an extension)
+        if (s.srgb) return "sRGB border colours";
+        const float* b = s.border;
+        if (b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0) out.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+        else if (b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 1) out.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+        else if (b[0] == 1 && b[1] == 1 && b[2] == 1 && b[3] == 1) out.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+        else return "custom texture border colours";
+    }
+    return {};
+}
+
+} // namespace nexus::gpu::vk

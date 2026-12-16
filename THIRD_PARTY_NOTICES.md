@@ -48,7 +48,8 @@ NEXUS's own engine code is GPL-3.0-or-later. It includes, unmodified and with th
 
 It was written with reference to documentation that is not copied into the repository: switchbrew
 (protocols), envytools (MIT; macro processor and surface layout descriptions, and the 3D
-engine register layout in rnndb `gf100_3d.xml` for the Vulkan renderer), the Arm
+engine register layout in rnndb `gf100_3d.xml` for the Vulkan renderer, and the texture level
+and layer layout in `docs/hw/memory/g80-surface.rst`), the Arm
 Architecture Reference Manual, and the NVIDIA Tegra X1 Technical Reference Manual.
 
 envytools' disassembler, envydis (MIT, commit `f102b82381f3f11cee113d16374c87091db039d9`), is
@@ -62,8 +63,9 @@ front end and nouveau's code generator under the MIT licence; commit
 compile NEXUS's own GLSL test sources (`engine/nexus/tests/shader_samples/glsl`) into Maxwell
 binaries for regression tests. It is not part of the repository or of any NEXUS build. Its copy
 of nouveau's Maxwell code generator was read for hardware facts (texture operand register
-layouts, the pixel depth output register); no code was copied (details in
-`docs/stage2/SHADERS.md`, "Textures").
+layouts, the pixel depth output register, and the bound texture handle word: TIC index in bits
+19:0, TSC index in bits 31:20). No code was copied. Details are in `docs/stage2/SHADERS.md`,
+"Textures", and `docs/stage2/RENDERER.md`.
 
 ## NEXUS screen-recording module (`nexus_capture.dll`)
 

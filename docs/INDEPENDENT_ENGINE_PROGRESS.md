@@ -303,7 +303,12 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
     instances. 19 checks on lavapipe (`tests/test_vk_renderer.cpp`); no GPU hardware. Details,
     gaps and unconfirmed semantics: `docs/stage2/RENDERER.md`. Still to do in E2: inline
     indices, then a draw from a real program's pushbuffer.
-  - [ ] E3 textures (TIC/TSC, formats, block-linear upload), samplers; global memory table.
+  - [ ] E3 textures (in progress): TIC/TSC decoding (open-gpu-doc clb197tex.h), handle ->
+    header/sampler indices, 1D/2D/2D-array/3D textures with all levels and layers (pitch and
+    block-linear, envytools' level layout), uncompressed, BC, ETC2/EAC and ASTC formats,
+    swizzles, samplers (filters, address modes, anisotropy, LOD, fixed border colours).
+    Checked on lavapipe (`test_vk_renderer`, `test_texture`). Still to do: cube maps, integer
+    and depth textures, the global memory table, a texture cache across draws.
   - [ ] E4 depth/stencil, blending, rasteriser state, clears; presentation.
 
 ## Decisions taken (and why)

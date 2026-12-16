@@ -1,6 +1,6 @@
 # NEXUS Vulkan renderer (GPU step E)
 
-Status: **E1 done, E2 in progress** (16 Dec 2026). The renderer lives in `engine/nexus/gpu/vk/`.
+Status: **E1 done, E2 in progress, E3 started (textures)** (16 Dec 2026). The renderer lives in `engine/nexus/gpu/vk/`.
 It is not part of any NEXUS release build, and no game has been drawn with it.
 
 Every result on this page comes from **lavapipe** (Mesa's software Vulkan driver, llvmpipe).
@@ -62,7 +62,25 @@ registers (`DrawCall::regs`). The renderer then carries out these steps for each
      draw's first instance, so the shader's instance id equals it.
    - The renderer then waits for the GPU.
 
-This first version uploads and reads back every target on every draw and waits each time.
+9. **Textures and samplers (E3).** For every texture the stage's compiled shader uses (rank r,
+   bound at `texture_binding_base + r` as a combined image sampler):
+   - The handle is a word index into the constant buffer that `SET_BINDLESS_TEXTURE` selects.
+     The word holds the TIC index in bits 19:0 and the TSC index in bits 31:20.
+     `SET_SAMPLER_BINDING` VIA_HEADER_BINDING makes the sampler index the header index.
+   - The 32-byte header and sampler are read from `SET_TEX_HEADER_POOL` and
+     `SET_TEX_SAMPLER_POOL`, within each pool's maximum index (`gpu/texture.h`).
+   - Every level and layer is read from guest memory (pitch or block-linear, with each level's
+     auto-sized block height and depth) and uploaded. The view shows
+     `RES_VIEW_MIN_MIP_LEVEL`..`RES_VIEW_MAX_MIP_LEVEL`, with the header's component swizzle.
+   - Samplers are created from the TSC and cached by its words:
+     - filters, mip filter (none = level 0 only);
+     - wrap, mirror, clamp-to-edge, border and mirror-once-clamp-to-edge;
+     - anisotropy;
+     - LOD clamps and bias;
+     - Vulkan's three fixed border colours.
+
+This first version uploads and reads back every target, and uploads every texture, on every
+draw, and waits each time.
 That is correct but slow. Keeping surfaces on the GPU between draws belongs to the texture and
 surface cache (E3), and no performance figures are claimed for this version.
 
@@ -90,11 +108,34 @@ stops with a gap that names the format:
 - vertex A8B8G8R8, G8R8, X8B8G8R8 and A8;
 - vertex attributes with SWAP_R_AND_B set.
 
+Texture formats (`TextureFormat` in `gpu/vk/formats.cpp`), each where the Vulkan device can
+sample it:
+
+- **Uncompressed:**
+  - R32G32B32A32, R32G32B32, R16G16B16A16, R32G32, A8B8G8R8 (and sRGB), A2B10G10R10,
+    R16G16, R32, B5G6R5, G8R8 (and sRGB), R16, R8 (and sRGB);
+  - E5B9G9R9 and BF10GF11RF11.
+- **Block-compressed:**
+  - DXT1/23/45 (BC1–3, and sRGB), DXN1/2 (BC4/5), BC6H and BC7;
+  - ETC2/EAC;
+  - all fourteen 2D ASTC block sizes.
+
+Integer (SINT/UINT) textures are refused: the shader compiler samples every texture as float so
+far.
+
 ## Refused for now (gaps)
 
 | Refused | When |
 |---|---|
-| Textures and samplers, global memory | E3 |
+| Global memory | E3 |
+| Cube maps, cube arrays, 1D arrays, texture buffers; multisampled textures | E3 |
+| Integer textures; depth textures and depth-compare (shadow) sampling | E3/E4 |
+| Unnormalised coordinates (header or sampler); min/max reduction | E3 |
+| OpenGL clamp and mirror-once-to-border addressing; custom and sRGB border colours | E3 |
+| Header level bias or level clamp; a fractional level clamp with integer-only nearest-mip clamping | E3 |
+| VCAA magnification filters | E3 |
+| Block-linear textures with a block width, tile width, GOB3D or GOB depth offset | E3 |
+| A shader image type that does not match the header's texture type | (guest error or gap; reported) |
 | Depth/stencil targets, depth test, stencil test, alpha test | E4 |
 | Blending, logic operations | E4 |
 | Face culling (the front-face orientation against Vulkan's has to be confirmed first) | E4 |
@@ -125,12 +166,31 @@ Inline indices (`DRAW_INLINE_INDEX*`) are not handled yet; they stop the channel
 - A constant buffer that is not bound reads as zero.
 - The base vertex is added to each index, as in Vulkan's vertex offset. The shader's vertex id is
   then index + base vertex.
+- Texture level and layer layout: envytools' g80-surface.rst describes G80 to GF100. It says
+  each level follows the previous one, block height and depth are auto-sized per level, and a
+  layer is the level chain aligned to level 0's block size. NEXUS assumes the Tegra X1 keeps
+  this.
+- The 2D array layer count is in `DEPTH_MINUS_ONE`.
+- The TSC level clamps (12 bits) and level bias (13 bits, signed) are taken as fixed point with
+  8 fractional bits.
+- The TSC's own `S_R_G_B_CONVERSION` bit is taken to concern the border colour only. With a
+  border it is refused; otherwise it is ignored.
+- DXT1 is sampled as BC1 with alpha (punch-through texels have alpha 0).
+- `TRILIN_OPT` and the anisotropy quality fields are taken as quality hints and ignored.
 - The shader's instance id is the instance counter of BEGIN and the packed draws, with no base
   instance.
 
 ## Validation
 
-`tests/test_vk_renderer.cpp`: 19 checks on lavapipe, locally (`VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json`)
+`tests/test_texture.cpp` (26 checks, host only) decodes TIC and TSC fields at open-gpu-doc's
+positions and checks texture layouts against examples worked by hand from envytools' rules:
+
+- three levels and three layers of a 64×64 A8B8G8R8 texture;
+- a DXT1 texture that is not a multiple of the block size;
+- auto-sizing;
+- the refusals.
+
+`tests/test_vk_renderer.cpp`: 30 checks on lavapipe, locally (`VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json`)
 and in CI (`shader-vulkan` job). Draws go through pushbuffers into the 3D engine, are compiled by
 NEXUS's compiler and are drawn by the renderer into guest memory. The test then reads guest
 memory back:
@@ -149,12 +209,20 @@ memory back:
 
   Every pixel is checked. A restart with a list topology, and indices past the limit, are
   refused.
+- **Textures:** a pixel program samples handle 3 through the bindless constant buffer.
+  - A two-level 64×32 block-linear A8B8G8R8 texture, written into guest memory by hand (not
+    through NEXUS's layout code): every pixel equals its texel at level 0. With the view starting
+    at level 1, every pixel equals level 1's texel (x/2, y/2), which checks the level offset and
+    the auto-sized block height.
+  - A pitch texture with red and blue swapped by the header's sources.
+  - A cube map bound to a 2D sampler is refused, and so is an OpenGL-clamp sampler.
 
 Mutation checks:
 
 - Flipping the viewport's Y direction fails 4 checks.
 - Reading block-linear targets as if they had one-GOB blocks fails 3.
 - Dropping the base vertex fails 2.
+- Not auto-sizing texture level blocks fails the level-1 texture check and 4 layout checks.
 - Turning primitive restart off is **not** caught. Without a restart the strip reads vertex
   0xFFFF, which lies outside the stream, and that is undefined in Vulkan. The restart test
   therefore only shows that the strip is drawn correctly with a restart. The test also passes under ASan and UBSan (GCC).

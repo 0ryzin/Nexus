@@ -26,6 +26,7 @@ struct Capabilities {
     bool depth_clamp = false, multi_viewport = false, sampler_anisotropy = false, logic_op = false;
     bool fill_mode_non_solid = false, wide_lines = false, large_points = false, clip_distance = false;
     bool fragment_stores_and_atomics = false, vertex_stores_and_atomics = false;
+    bool texture_bc = false, texture_astc_ldr = false, texture_etc2 = false, mirror_clamp_to_edge = false;
     // float controls (Vulkan 1.2)
     bool denorm_preserve32 = false, denorm_flush32 = false, signed_zero_inf_nan32 = false;
     shader::DenormMode denorm_mode = shader::DenormMode::Unspecified; // what NEXUS's modules ask for

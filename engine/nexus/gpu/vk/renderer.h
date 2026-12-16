@@ -29,6 +29,7 @@ public:
 
     u64 draws() const { return draws_; }
     size_t pipelines() const { return pipelines_.size(); }
+    size_t samplers() const { return samplers_.size(); }
 
 private:
     struct Pipeline {
@@ -42,6 +43,7 @@ private:
 
     Device& dev_;
     std::map<std::vector<u64>, Pipeline> pipelines_;
+    std::map<std::vector<u32>, VkSampler> samplers_; // by TSC words and image type
     // what keeps the shaders that a cached pipeline was built from alive (the key holds their addresses)
     std::vector<std::shared_ptr<const shader::CompiledShader>> keep_;
     u64 draws_ = 0;

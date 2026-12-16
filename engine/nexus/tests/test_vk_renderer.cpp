@@ -4,6 +4,7 @@
 // test reads the guest memory back and compares the pixels with what the draw must produce.
 // Exits 77 (skipped) where there is no Vulkan device. In CI this runs on lavapipe, a software
 // rasteriser: a pass there says nothing about GPU hardware.
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -16,7 +17,9 @@
 #include "gpu/gpu.h"
 #include "gpu/block_linear.h"
 #include "gpu/vk/renderer.h"
+#include "gpu/texture.h"
 #include "shader_programs.h"
+#include "tic_tsc.h"
 
 using namespace nexus;
 using namespace nexus::gpu;
@@ -33,6 +36,7 @@ constexpr u64 kVerts = kGpu + 0xA0000;
 constexpr u64 kCbuf = kGpu + 0xC0000;
 constexpr u64 kTarget = kGpu + 0xD0000;
 constexpr u64 kIndices = kGpu + 0xB0000;
+constexpr u64 kTicPool = kGpu + 0xE0000, kTscPool = kGpu + 0xE1000, kTexture = kGpu + 0xE4000;
 constexpr u32 kW = 64, kH = 32;
 
 u32 Fb(float f) { return std::bit_cast<u32>(f); }
@@ -283,6 +287,96 @@ int main() {
         r.Inc(0x17C8, {u32(kIndices >> 32), u32(kIndices), u32((kIndices + 5) >> 32), u32(kIndices + 5), 0, 0});
         r.Inc(0x17EC, {(4u << 28) | (16u << 16) | 0});
         CHECK(!r.Submit(gap) && gap.find("limit") != std::string::npos, "indices past the limit refused: %s", gap.c_str());
+    }
+    // ---- textures: the pixel program samples handle 3 at the interpolated (u, v) = attribute 1 ----
+    const float uv[3][4] = {{0, 0, 0, 0}, {2, 0, 0, 0}, {0, 2, 0, 0}}; // u = (x + 0.5) / width, v = (y + 0.5) / height
+    auto texture_rig = [&](Rig& r, const tic_tsc::Words& tic, const tic_tsc::Words& tsc) {
+        r.Setup(uv, 0.0f);
+        const auto ps = shader_programs::PixelWithTexture();
+        r.Put(kRegion + 0x400, ps.data(), ps.size());
+        r.Target(0xD5, true, kW * 4);
+        const u32 handle_word = 5u | (7u << 20); // TIC 5, TSC 7
+        r.Put(kCbuf + 0x200 + 3 * 4, &handle_word, 4);
+        r.Inc(0x2380, {0x100, u32((kCbuf + 0x200) >> 32), u32(kCbuf + 0x200)});
+        r.Inc(0x2410 + 4 * 32, {1u | (2u << 4)});                     // pixel group: constant buffer slot 2
+        r.Inc(0x2608, {2});                                           // SET_BINDLESS_TEXTURE: slot 2
+        r.Inc(0x1574, {u32(kTicPool >> 32), u32(kTicPool), 15});      // SET_TEX_HEADER_POOL_A/B/C
+        r.Inc(0x155C, {u32(kTscPool >> 32), u32(kTscPool), 15});      // SET_TEX_SAMPLER_POOL_A/B/C
+        r.Put(kTicPool + 5 * 32, tic.w, 32);
+        r.Put(kTscPool + 7 * 32, tsc.w, 32);
+    };
+    auto texel0 = [](u32 x, u32 y) { return std::array<u8, 4>{u8(x * 4), u8(y * 8), 100, 255}; };
+    auto texel1 = [](u32 x, u32 y) { return std::array<u8, 4>{u8(200 - x), u8(50 + y), 7, 128}; };
+    // a 64x32 A8B8G8R8 block-linear texture (block height 4 GOBs) with two levels, filled through its layout
+    auto bl_tic = tic_tsc::BlockLinear(0x08, 2, kTexture, kW, kH, 1, 2, 1);
+    {
+        TextureLayout l;
+        std::string why;
+        CHECK(LayoutTexture(DecodeTic(bl_tic.w), TextureComponents(0x08), l, why) && l.levels == 2, "texture layout: %s", why.c_str());
+        // filled by hand, not through LayoutTexture: level 0 is 256 bytes x 32 rows in 4-GOB blocks
+        // (8192 bytes); level 1 follows at 8192, 128 bytes x 16 rows, its blocks auto-sized to 2 GOBs
+        CHECK(l.total_bytes == 8192 + 2048, "texture size %llu", (unsigned long long)l.total_bytes);
+        std::vector<u8> mem(8192 + 2048, 0xEE);
+        const BlockLinear lv0{kW * 4, kH, 1, 2, 0}, lv1{kW * 2, kH / 2, 1, 1, 0};
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) std::memcpy(&mem[lv0.Offset(x * 4, y)], texel0(x, y).data(), 4);
+        for (u32 y = 0; y < kH / 2; ++y)
+            for (u32 x = 0; x < kW / 2; ++x) std::memcpy(&mem[8192 + lv1.Offset(x * 4, y)], texel1(x, y).data(), 4);
+        auto sample_check = [&](const char* what, u32 view_min, auto expected) {
+            Rig r(&renderer);
+            auto tic = bl_tic;
+            tic.Set(227, 224, view_min);
+            texture_rig(r, tic, tic_tsc::Sampler(1, 1, 2));
+            r.Put(kTexture, mem.data(), mem.size());
+            r.Draw();
+            CHECK(r.Submit(gap), "%s: %s", what, gap.c_str());
+            std::vector<u8> px(kW * kH * 4);
+            r.Get(kTarget, px.data(), px.size());
+            int bad = 0;
+            for (u32 y = 0; y < kH; ++y)
+                for (u32 x = 0; x < kW; ++x)
+                    if (std::memcmp(&px[(y * kW + x) * 4], expected(x, y).data(), 4) != 0) ++bad;
+            CHECK(bad == 0, "%s: %d pixels differ", what, bad);
+        };
+        // 9: level 0, nearest: every pixel is its texel
+        sample_check("block-linear texture, level 0", 0, texel0);
+        // 10: the view starts at level 1 (32x16): pixel (x, y) shows level 1's texel (x/2, y/2)
+        sample_check("block-linear texture, level 1", 1, [&](u32 x, u32 y) { return texel1(x / 2, y / 2); });
+    }
+    { // 11: a pitch texture with the red and blue sources swapped
+        std::vector<u8> mem(kW * 4 * kH);
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) std::memcpy(&mem[(y * kW + x) * 4], texel0(x, y).data(), 4);
+        auto tic = tic_tsc::Pitch(0x08, 2, kTexture, kW, kH, kW * 4);
+        tic.Set(21, 19, 4).Set(27, 25, 2); // X = B, Z = R
+        Rig r(&renderer);
+        texture_rig(r, tic, tic_tsc::Sampler(1, 1, 1));
+        r.Put(kTexture, mem.data(), mem.size());
+        r.Draw();
+        CHECK(r.Submit(gap), "pitch texture: %s", gap.c_str());
+        std::vector<u8> px(kW * kH * 4);
+        r.Get(kTarget, px.data(), px.size());
+        int bad = 0;
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) {
+                auto t = texel0(x, y);
+                std::swap(t[0], t[2]);
+                if (std::memcmp(&px[(y * kW + x) * 4], t.data(), 4) != 0) ++bad;
+            }
+        CHECK(bad == 0, "pitch texture with swizzle: %d pixels differ", bad);
+        CHECK(renderer.samplers() >= 2, "samplers cached by descriptor");
+    }
+    { // 12: a cube map bound where the shader samples a 2D texture: a gap naming the mismatch
+        Rig r(&renderer);
+        texture_rig(r, tic_tsc::BlockLinear(0x08, 2, kTexture, 16, 16, 3), tic_tsc::Sampler(1, 1, 1));
+        r.Draw();
+        CHECK(!r.Submit(gap) && gap.find("texture 5") != std::string::npos, "cube texture for a 2D sampler refused: %s", gap.c_str());
+    }
+    { // 13: an OpenGL-clamp sampler: a gap
+        Rig r(&renderer);
+        texture_rig(r, bl_tic, tic_tsc::Sampler(1, 1, 1, 4));
+        r.Draw();
+        CHECK(!r.Submit(gap) && gap.find("address mode 4") != std::string::npos, "OpenGL clamp refused: %s", gap.c_str());
     }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

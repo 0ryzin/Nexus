@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Maxwell texture headers, samplers and texture layout. Original NEXUS code; see texture.h for
+// the sources.
+#include "gpu/texture.h"
+
+#include <algorithm>
+#include <bit>
+
+namespace nexus::gpu {
+
+TextureHeader DecodeTic(const u32 w[8]) {
+    auto B = [w](u32 hi, u32 lo) { return DescriptorBits(w, hi, lo); };
+    TextureHeader h;
+    h.components = B(6, 0);
+    h.r_type = B(9, 7); h.g_type = B(12, 10); h.b_type = B(15, 13); h.a_type = B(18, 16);
+    h.source[0] = B(21, 19); h.source[1] = B(24, 22); h.source[2] = B(27, 25); h.source[3] = B(30, 28);
+    h.pack_components = B(31, 31);
+    h.version = static_cast<TicVersion>(B(87, 85));
+    if (h.version == TicVersion::Pitch || h.version == TicVersion::PitchColorKey) {
+        h.address = (u64{B(63, 37)} << 5) | (u64{B(79, 64)} << 32);
+        h.pitch = B(111, 96) << 5;
+    } else {
+        h.gob_depth_offset = B(38, 37);
+        h.address = (u64{B(63, 41)} << 9) | (u64{B(79, 64)} << 32);
+        h.block_width_log2 = B(98, 96);
+        h.block_height_log2 = B(101, 99);
+        h.block_depth_log2 = B(104, 102);
+        h.tile_width_in_gobs = B(108, 106);
+        h.gob3d = B(109, 109);
+    }
+    h.depth_texture = B(123, 123);
+    h.max_mip_level = B(127, 124);
+    h.width = B(143, 128) + 1;
+    h.srgb = B(150, 150);
+    h.type = static_cast<TicType>(B(154, 151));
+    h.height = B(175, 160) + 1;
+    h.depth = B(189, 176) + 1;
+    h.normalized_coords = B(191, 191);
+    h.mip_lod_bias = B(210, 198);
+    h.view_min_mip = B(227, 224);
+    h.view_max_mip = B(231, 228);
+    h.multi_sample_count = B(235, 232);
+    h.min_lod_clamp = B(247, 236);
+    return h;
+}
+
+SamplerState DecodeTsc(const u32 w[8]) {
+    auto B = [w](u32 hi, u32 lo) { return DescriptorBits(w, hi, lo); };
+    SamplerState s;
+    s.address_u = B(2, 0); s.address_v = B(5, 3); s.address_p = B(8, 6);
+    s.depth_compare = B(9, 9);
+    s.compare_func = B(12, 10);
+    s.srgb = B(13, 13);
+    s.max_anisotropy = B(22, 20);
+    s.mag_filter = B(32 + 2, 32 + 0);
+    s.min_lod_clamp_integer = B(32 + 3, 32 + 3);
+    s.min_filter = B(32 + 5, 32 + 4);
+    s.mip_filter = B(32 + 7, 32 + 6);
+    s.cube_interface = B(32 + 9, 32 + 8);
+    s.reduction = B(32 + 11, 32 + 10);
+    s.mip_lod_bias = B(32 + 24, 32 + 12);
+    s.force_unnormalized = B(32 + 25, 32 + 25);
+    s.trilin_opt = B(32 + 30, 32 + 26);
+    s.min_lod_clamp = B(64 + 11, 64 + 0);
+    s.max_lod_clamp = B(64 + 23, 64 + 12);
+    for (int i = 0; i < 4; ++i) s.border[i] = std::bit_cast<float>(w[4 + i]);
+    return s;
+}
+
+TextureStorage TextureComponents(u32 c) {
+    switch (c) {
+    case 0x01: return {"R32_G32_B32_A32", 16};
+    case 0x02: return {"R32_G32_B32", 12};
+    case 0x03: return {"R16_G16_B16_A16", 8};
+    case 0x04: return {"R32_G32", 8};
+    case 0x08: return {"A8B8G8R8", 4};
+    case 0x09: return {"A2B10G10R10", 4};
+    case 0x0c: return {"R16_G16", 4};
+    case 0x0f: return {"R32", 4};
+    case 0x15: return {"B5G6R5", 2};
+    case 0x18: return {"G8R8", 2};
+    case 0x1b: return {"R16", 2};
+    case 0x1d: return {"R8", 1};
+    case 0x20: return {"E5B9G9R9_SHAREDEXP", 4};
+    case 0x21: return {"BF10GF11RF11", 4};
+    case 0x24: return {"DXT1", 8, 4, 4};
+    case 0x25: return {"DXT23", 16, 4, 4};
+    case 0x26: return {"DXT45", 16, 4, 4};
+    case 0x27: return {"DXN1", 8, 4, 4};
+    case 0x28: return {"DXN2", 16, 4, 4};
+    case 0x10: return {"BC6H_SF16", 16, 4, 4};
+    case 0x11: return {"BC6H_UF16", 16, 4, 4};
+    case 0x17: return {"BC7U", 16, 4, 4};
+    case 0x06: return {"ETC2_RGB", 8, 4, 4};
+    case 0x0a: return {"ETC2_RGB_PTA", 8, 4, 4};
+    case 0x0b: return {"ETC2_RGBA", 16, 4, 4};
+    case 0x19: return {"EAC", 8, 4, 4};
+    case 0x1a: return {"EACX2", 16, 4, 4};
+    case 0x40: return {"ASTC_2D_4X4", 16, 4, 4};
+    case 0x50: return {"ASTC_2D_5X4", 16, 5, 4};
+    case 0x41: return {"ASTC_2D_5X5", 16, 5, 5};
+    case 0x51: return {"ASTC_2D_6X5", 16, 6, 5};
+    case 0x42: return {"ASTC_2D_6X6", 16, 6, 6};
+    case 0x55: return {"ASTC_2D_8X5", 16, 8, 5};
+    case 0x52: return {"ASTC_2D_8X6", 16, 8, 6};
+    case 0x44: return {"ASTC_2D_8X8", 16, 8, 8};
+    case 0x56: return {"ASTC_2D_10X5", 16, 10, 5};
+    case 0x57: return {"ASTC_2D_10X6", 16, 10, 6};
+    case 0x53: return {"ASTC_2D_10X8", 16, 10, 8};
+    case 0x45: return {"ASTC_2D_10X10", 16, 10, 10};
+    case 0x54: return {"ASTC_2D_12X10", 16, 12, 10};
+    case 0x46: return {"ASTC_2D_12X12", 16, 12, 12};
+    // Not known yet: depth/stencil, the 4- and 5-bit packed, video and subsampled formats.
+    default: return {};
+    }
+}
+
+u32 AutoBlockHeight(u32 log2, u32 rows) {
+    while (log2 > 0 && (kGobHeight << (log2 - 1)) >= rows) --log2;
+    return log2;
+}
+
+u32 AutoBlockDepth(u32 log2, u32 slices) {
+    while (log2 > 0 && (1u << (log2 - 1)) >= slices) --log2;
+    return log2;
+}
+
+bool LayoutTexture(const TextureHeader& h, const TextureStorage& s, TextureLayout& out, std::string& why) {
+    out = TextureLayout{};
+    if (!s.bytes) { why = "unknown texture format"; return false; }
+    if (h.multi_sample_count) { why = "multisampled textures"; return false; }
+    const bool pitch = h.version == TicVersion::Pitch;
+    if (!pitch && h.version != TicVersion::BlockLinear) { why = "texture header version " + std::to_string(static_cast<u32>(h.version)); return false; }
+    u32 width = h.width, height = h.height, depth = 1, layers = 1, levels = h.max_mip_level + 1;
+    switch (h.type) {
+    case TicType::D1: height = 1; break;
+    case TicType::D2: break;
+    case TicType::D2NoMipmap: levels = 1; break;
+    case TicType::D3: depth = h.depth; break;
+    case TicType::D2Array: layers = h.depth; break; // layer count in DEPTH_MINUS_ONE + 1 (assumed)
+    case TicType::Cube: layers = 6; break;
+    default: why = "texture type " + std::to_string(static_cast<u32>(h.type)); return false;
+    }
+    if (pitch && (levels != 1 || layers != 1 || depth != 1 || h.type == TicType::D1)) {
+        why = "pitch textures other than single-level 2D"; return false;
+    }
+    if (!pitch && (h.block_width_log2 || h.tile_width_in_gobs || h.gob3d || h.gob_depth_offset)) {
+        why = "block-linear texture tiling (block width, tile width, GOB3D, GOB depth offset) other than the default"; return false;
+    }
+    if (!pitch && (h.block_height_log2 > 5 || h.block_depth_log2 > 5)) { why = "texture block size"; return false; }
+    out.layers = layers;
+    out.levels = levels;
+    u64 offset = 0;
+    u64 block0 = 0;
+    for (u32 i = 0; i < levels; ++i) {
+        TextureLevel l;
+        l.width = std::max(1u, width >> i);
+        l.height = std::max(1u, height >> i);
+        l.depth = std::max(1u, depth >> i);
+        l.width_el = (l.width + s.block_w - 1) / s.block_w;
+        l.height_el = (l.height + s.block_h - 1) / s.block_h;
+        l.element_bytes = s.bytes;
+        l.offset = offset;
+        if (pitch) {
+            if (h.pitch < u64{l.width_el} * s.bytes) { why = "texture pitch smaller than a row"; return false; }
+            l.pitch = h.pitch;
+            l.bytes = u64{h.pitch} * l.height_el;
+        } else {
+            l.block_linear = true;
+            l.bl = BlockLinear{l.width_el * s.bytes, l.height_el, l.depth, AutoBlockHeight(h.block_height_log2, l.height_el),
+                               AutoBlockDepth(h.block_depth_log2, l.depth)};
+            l.bytes = l.bl.size();
+            if (i == 0) block0 = l.bl.block_bytes();
+        }
+        offset += l.bytes;
+        out.level.push_back(l);
+        if (offset > (1ull << 30)) { why = "a texture larger than 1 GiB"; return false; }
+    }
+    out.layer_stride = block0 ? (offset + block0 - 1) / block0 * block0 : offset;
+    out.total_bytes = out.layer_stride * (layers - 1) + offset;
+    if (out.total_bytes > (1ull << 30)) { why = "a texture larger than 1 GiB"; return false; }
+    return true;
+}
+
+} // namespace nexus::gpu
