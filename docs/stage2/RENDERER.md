@@ -57,6 +57,8 @@ registers (`DrawCall::regs`). The renderer then carries out these steps for each
      streams are read up to the largest index plus the base vertex
      (`SET_GLOBAL_BASE_VERTEX_INDEX`), and the draw is one `vkCmdDrawIndexed` with that base
      vertex. Vulkan has no 8-bit indices without an extension, so these are widened to 16 bits.
+   - Inline indices (`DRAW_INLINE_INDEX`, `_2X16`, `_4X8` between BEGIN and END) are collected
+     by the 3D engine in order and drawn at END as 32-bit indices, with the base vertex.
    - Primitive restart (`SET_DA_PRIMITIVE_RESTART`) is carried out for strips and fans with the
      all-ones index.
    - Each instance is a draw of its own, as the 3D engine sends it. The instance number is the
@@ -177,7 +179,8 @@ far.
 | Line loops, quads, quad strips, polygons | needs conversion |
 | Per-instance vertex streams (`SET_VERTEX_STREAM_INSTANCE`), a base instance, `SET_VERTEX_ID_BASE` | E4 |
 | A base vertex with a non-indexed draw | E4 |
-| Primitive restart with list topologies, or with a restart index other than all ones | E4 |
+| Primitive restart with list topologies, with a restart index other than all ones, or with inline indices | E4 |
+| Vertex arrays and inline indices in one BEGIN/END | E4 |
 | Indices past the index buffer's limit | (a guest error or NEXUS gap; reported) |
 | Constant vertex attributes (source inactive) | E4 |
 | Multisampling, layered rendering (`SET_RT_LAYER`), lower-left window origin / Y flip | E4 |
@@ -187,7 +190,6 @@ far.
 | Several targets with `SET_CT_MRT_ENABLE` false | E4 |
 | Write masks or blend state that differ between list position and target number in a reordered `CT_SELECT` | E4 |
 
-Inline indices (`DRAW_INLINE_INDEX*`) are not handled yet; they stop the channel with a gap.
 
 ## Unconfirmed semantics (assumed, to be checked against hardware or documentation)
 
@@ -216,6 +218,7 @@ Inline indices (`DRAW_INLINE_INDEX*`) are not handled yet; they stop the channel
   tests.
 - `SET_SINGLE_ROP_CONTROL` and `SET_BLEND_PER_FORMAT_ENABLE` are taken as having no effect on
   results.
+- `DRAW_INLINE_INDEX2X16` and `_4X8` are taken to add all of their indices (2 and 4) each time.
 - The base vertex is added to each index, as in Vulkan's vertex offset. The shader's vertex id is
   then index + base vertex.
 - Texture level and layer layout: envytools' g80-surface.rst describes G80 to GF100. It says
@@ -264,7 +267,7 @@ positions and checks texture layouts against examples worked by hand from envyto
 - auto-sizing;
 - the refusals.
 
-`tests/test_vk_renderer.cpp`: 51 checks on lavapipe, locally (`VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json`)
+`tests/test_vk_renderer.cpp`: 53 checks on lavapipe, locally (`VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json`)
 and in CI (`shader-vulkan` job). Draws go through pushbuffers into the 3D engine, are compiled by
 NEXUS's compiler and are drawn by the renderer into guest memory. The test then reads guest
 memory back:
@@ -295,7 +298,8 @@ memory back:
 - **Indexed draws:**
   - 16-bit indices with a first index of 1 and a base vertex of 2;
   - the 8-bit packed form as a triangle strip with a primitive restart, drawn as instance 0 and
-    then instance 1.
+    then instance 1;
+  - inline 2x16 indices with the base vertex.
 
   Every pixel is checked. A restart with a list topology, and indices past the limit, are
   refused.

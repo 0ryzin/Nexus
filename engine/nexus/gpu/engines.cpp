@@ -327,7 +327,7 @@ private:
     // A draw: reads the enabled pipeline stages' programs from GPU memory (SET_PROGRAM_REGION_A/B +
     // SET_PIPELINE_PROGRAM(j): the 80-byte header, then the code), compiles them through the
     // shader cache and hands the draw to the renderer.
-    Exec Draw(u32 topology, u32 first, u32 count, Ctx& c, u32 index_size = 0) {
+    Exec Draw(u32 topology, u32 first, u32 count, Ctx& c, u32 index_size = 0, const std::vector<u32>* inline_indices = nullptr) {
         DrawCall d;
         d.topology = topology;
         d.first_vertex = first;
@@ -337,6 +337,7 @@ private:
             d.index_size = index_size;
             d.index_address = (u64{regs_[0x17C8 / 4] & 0xFF} << 32) | regs_[0x17CC / 4]; // SET_INDEX_BUFFER_A/B
             d.index_limit = (u64{regs_[0x17D0 / 4] & 0xFF} << 32) | regs_[0x17D4 / 4];   // SET_INDEX_BUFFER_C/D
+            d.inline_indices = inline_indices;
         }
         d.instance = instance_;
         d.regs = regs_.data();
@@ -419,6 +420,7 @@ private:
     u32 topology_ = 0, instance_ = 0;
     struct Range { u32 first, count, index_size; }; // index_size 0: a vertex array
     std::vector<Range> ranges_;
+    std::vector<u32> inline_;
     std::array<std::array<ConstantBufferBinding, 18>, 5> cbuf_bind_{};
 
     Exec FlushMacro(Ctx& c) {
@@ -454,6 +456,7 @@ private:
             in_draw_ = true;
             topology_ = Bits(v, 15, 0);
             ranges_.clear();
+            inline_.clear();
             if (Bits(v, 27, 26) == 0) instance_ = 0;
             else if (Bits(v, 27, 26) == 1) ++instance_;
             if (Bits(v, 30, 29)) return c.Gap("BEGIN split mode " + std::to_string(Bits(v, 30, 29)) + " (open begin/end)");
@@ -469,9 +472,22 @@ private:
             ranges_.push_back({regs_[0x17DC / 4], v, 1u << size});
             return Exec::Done;
         }
+        // DRAW_INLINE_INDEX (one 32-bit index), _2X16 (EVEN 15:0 then ODD 31:16), _4X8 (INDEX0..3 from bit 0):
+        // indices sent in the pushbuffer, drawn at END (each method is taken to add all its indices)
+        case 0x15E8: case 0x15F0: case 0x1304:
+            if (!in_draw_) return c.Gap("GPU channel error: inline indices outside BEGIN/END");
+            if (inline_.size() > (16u << 20)) return c.Gap("more than 16M inline indices in one draw");
+            if (m == 0x15E8) inline_.push_back(v);
+            else if (m == 0x15F0) { inline_.push_back(v & 0xFFFF); inline_.push_back(v >> 16); }
+            else for (u32 k = 0; k < 4; ++k) inline_.push_back((v >> (8 * k)) & 0xFF);
+            return Exec::Done;
         case 0x1614: { // END
             if (!in_draw_) return c.Gap("GPU channel error: END without BEGIN");
             in_draw_ = false;
+            if (!inline_.empty()) {
+                if (!ranges_.empty()) return c.Gap("vertex arrays and inline indices in one BEGIN/END");
+                return Draw(topology_, 0, static_cast<u32>(inline_.size()), c, 4, &inline_);
+            }
             for (const Range& r : ranges_)
                 if (const Exec e = Draw(topology_, r.first, r.count, c, r.index_size); e != Exec::Done) return e;
             return Exec::Done;

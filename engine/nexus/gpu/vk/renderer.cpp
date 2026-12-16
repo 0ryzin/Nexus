@@ -355,6 +355,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     u64 last_vertex = d.vertex_count ? u64{d.first_vertex} + d.vertex_count - 1 : 0;
     if (d.indexed) {
         if (d.index_size != 1 && d.index_size != 2 && d.index_size != 4) return "renderer: index size " + std::to_string(d.index_size);
+        if ((reg(0x1644) & 1) && d.inline_indices) return "renderer: primitive restart with inline indices is not supported yet";
         if (reg(0x1644) & 1) { // SET_DA_PRIMITIVE_RESTART
             const bool strip = topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
                                topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN || topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY ||
@@ -364,12 +365,18 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             if (reg(0x1648) != all_ones) return "renderer: primitive restart index " + Hex(reg(0x1648)) + " (only all ones is supported yet)";
             restart = true;
         }
-        const u64 start = d.index_address + u64{d.first_vertex} * d.index_size, bytes = u64{d.vertex_count} * d.index_size;
-        if (bytes > (64u << 20)) return "renderer: more than 64 MiB of indices";
-        if (bytes && (start < d.index_address || start + bytes - 1 > d.index_limit))
-            return "renderer: indices past the index buffer's limit (SET_INDEX_BUFFER_C/D)";
-        indices.resize(bytes);
-        if (bytes && !as.Read(start, indices.data(), bytes)) return "renderer: the index buffer is in unmapped GPU memory";
+        if (d.inline_indices) { // DRAW_INLINE_INDEX*: the indices came in the pushbuffer
+            if (d.index_size != 4 || d.inline_indices->size() != d.vertex_count) return "renderer: inline index count";
+            indices.resize(u64{d.vertex_count} * 4);
+            std::memcpy(indices.data(), d.inline_indices->data(), indices.size());
+        } else {
+            const u64 start = d.index_address + u64{d.first_vertex} * d.index_size, bytes = u64{d.vertex_count} * d.index_size;
+            if (bytes > (64u << 20)) return "renderer: more than 64 MiB of indices";
+            if (bytes && (start < d.index_address || start + bytes - 1 > d.index_limit))
+                return "renderer: indices past the index buffer's limit (SET_INDEX_BUFFER_C/D)";
+            indices.resize(bytes);
+            if (bytes && !as.Read(start, indices.data(), bytes)) return "renderer: the index buffer is in unmapped GPU memory";
+        }
         const u32 restart_value = d.index_size == 4 ? 0xFFFFFFFFu : (1u << (8 * d.index_size)) - 1;
         i64 lo = INT64_MAX, hi = -1;
         for (u32 i = 0; i < d.vertex_count; ++i) {

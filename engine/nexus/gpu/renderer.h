@@ -7,6 +7,7 @@
 #include <array>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "common/types.h"
 #include "gpu/shader/cache.h"
@@ -36,6 +37,7 @@ struct DrawCall {
     bool indexed = false;      // DRAW_INDEX_BUFFER* (SET_INDEX_BUFFER_A..F; base vertex in SET_GLOBAL_BASE_VERTEX_INDEX)
     u32 index_size = 0;        // bytes per index: 1, 2 or 4
     u64 index_address = 0, index_limit = 0; // SET_INDEX_BUFFER_A/B and C/D (the last byte that may be read)
+    const std::vector<u32>* inline_indices = nullptr; // DRAW_INLINE_INDEX*: the indices themselves (index_size 4)
     u32 instance = 0;          // instance id of this draw (BEGIN_INSTANCE_ID first/subsequent)
     std::array<DrawStage, 6> stages{}; // pipeline slots: 0 vertex A, 1 vertex B, 2 tessellation init,
                                        // 3 tessellation, 4 geometry, 5 pixel

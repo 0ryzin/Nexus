@@ -138,6 +138,20 @@ int main() {
                   "DRAW_INDEX_BUFFER16_BEGIN_END_INSTANCE_FIRST parameters");
             CHECK(!r.rec.draws[5].indexed, "vertex arrays are not indexed");
         }
+        // inline indices: one 32-bit, a 2x16 and a 4x8 method, drawn at END
+        std::vector<u32> seen;
+        struct Copy : Renderer {
+            std::vector<u32>* out;
+            std::string Draw(const DrawCall& d, AddressSpace&) override {
+                if (d.inline_indices) *out = *d.inline_indices;
+                return d.inline_indices && d.indexed && d.index_size == 4 && d.vertex_count == 7 ? "" : "wrong inline draw";
+            }
+        } copy;
+        copy.out = &seen;
+        r.gpu.renderer = &copy;
+        r.Inc(0x1618, {5}); r.Inc(0x15E8, {9}); r.Inc(0x15F0, {(2u << 16) | 1}); r.Inc(0x1304, {0x08070605}); r.Inc(0x1614, {0});
+        CHECK(r.Submit(gap) && seen == std::vector<u32>({9, 1, 2, 5, 6, 7, 8}), "inline indices in order: %s", gap.c_str());
+        r.gpu.renderer = &r.rec;
         // the program changes in memory: recompiled
         r.Put(kRegion, shader_programs::Vertex(0x77));
         r.Draw(4, 0, 3);

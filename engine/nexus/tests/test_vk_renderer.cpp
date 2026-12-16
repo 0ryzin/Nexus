@@ -60,6 +60,7 @@ struct Rig {
     }
     void W(u32 w) { mem->Write(kCpu + (pb - kGpu), &w, 4); pb += 4; }
     void Inc(u32 method, std::initializer_list<u32> d) { W((1u << 29) | (u32(d.size()) << 16) | (method / 4)); for (u32 v : d) W(v); }
+    void NonInc(u32 method, std::initializer_list<u32> d) { W((3u << 29) | (u32(d.size()) << 16) | (method / 4)); for (u32 v : d) W(v); }
     bool Submit(std::string& gap) {
         const u32 n = static_cast<u32>((pb - pb_start) / 4);
         GpfifoEntry e;
@@ -292,6 +293,13 @@ int main() {
         r.Inc(0x17F8, {(5u << 28) | (7u << 16) | 0});                                          // ... INSTANCE_SUBSEQUENT (instance 1)
         CHECK(r.Submit(gap), "8-bit indexed strips with restart: %s", gap.c_str());
         check("8-bit indices with primitive restart");
+        // inline indices (2x16): the same two triangles 0 1 2, 2 1 3 with base vertex 2
+        r.Inc(0x1644, {0});
+        clear();
+        r.Inc(0x1618, {4}); r.NonInc(0x15F0, {(1u << 16) | 0, (2u << 16) | 2, (3u << 16) | 1}); r.Inc(0x1614, {0});
+        CHECK(r.Submit(gap), "inline-index draw: %s", gap.c_str());
+        check("inline 16-bit indices with a base vertex");
+        r.Inc(0x1644, {1, 0xFF});
         // restart with a list topology, and indices past the limit: gaps
         r.Inc(0x17EC, {(4u << 28) | (6u << 16) | 0});
         CHECK(!r.Submit(gap) && gap.find("primitive restart with list") != std::string::npos, "restart with a list refused: %s", gap.c_str());
