@@ -303,6 +303,32 @@ inline u64 RandInsn() {
     }
 }
 
+// Compute-only instructions (the compute fuzzer declares 64 bytes of local memory; the test
+// dispatch is one invocation, so thread and block indices are 0).
+inline bool g_compute = false;
+inline u64 ComputeInsn() {
+    if (Coin(40)) { // S2R: thread or block index
+        const u32 srs[] = {0x21, 0x22, 0x23, 0x25, 0x26, 0x27};
+        return Top(0xf0c8) | Reg() | (u64{srs[Rand(6)]} << 20) | Guard();
+    }
+    const u32 sizes[] = {0, 1, 2, 3, 4, 4, 5, 6};
+    const u32 size = sizes[Rand(8)];
+    const u32 align = size >= 4 ? (size == 4 ? 4u : size == 5 ? 8u : 16u) : size >= 2 ? 2u : 1u;
+    const u32 off = Rand(80 / align) * align; // some beyond the 64 bytes
+    u32 r = Reg();
+    if (size == 5 && r != 255) r &= ~1u;
+    if (size == 6 && r != 255) r &= ~3u;
+    if (Coin(50)) return Top(0xef40) | r | (u64{0xFF} << 8) | (u64{off} << 20) | (u64{size} << 48) | Guard();
+    return Top(0xef50) | r | (u64{0xFF} << 8) | (u64{off} << 20) | (u64{size} << 48) | (u64{7} << 16); // STL: unpredicated
+}
+
+// IADD.CC then IADD.X (64-bit add or subtract), unpredicated .CC
+inline void AddCarryPair(shader_asm::Asm& a) {
+    const u64 neg = Coin(50) ? Bit(48) : 0;
+    a.Emit(Top(0x5c10) | Reg() | (u64{Reg()} << 8) | (u64{Reg()} << 20) | Bit(47) | neg | (u64{7} << 16));
+    a.Emit(Top(0x5c10) | Reg() | (u64{Reg()} << 8) | (u64{Reg()} << 20) | Bit(43) | neg | (Coin(30) ? Bit(47) : 0) | Guard());
+}
+
 // RRO then MUFU SIN/COS/EX2 on the same register (the pair compilers emit), unpredicated
 inline void RroMufu(shader_asm::Asm& a) {
     const u32 r = Rand(kRegs), fn = Rand(3); // 0 cos, 1 sin, 2 ex2 (r not RZ: the pair needs a register)
@@ -326,7 +352,7 @@ inline void Body(shader_asm::Asm& a, int depth, int& label, bool exits = true) {
         } else if (exits && Coin(3)) {
             a.Exit(Rand(7), Coin(50));
         } else {
-            if (Coin(4)) RroMufu(a); else a.Emit(RandInsn());
+            if (Coin(4)) RroMufu(a); else if (Coin(4)) AddCarryPair(a); else if (g_compute && Coin(10)) a.Emit(ComputeInsn()); else a.Emit(RandInsn());
         }
     }
 }

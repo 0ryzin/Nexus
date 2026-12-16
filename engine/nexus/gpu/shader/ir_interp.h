@@ -11,6 +11,7 @@
 #include <array>
 #include <functional>
 #include <map>
+#include <vector>
 #include <string>
 
 #include "gpu/shader/ir.h"
@@ -33,6 +34,9 @@ struct ThreadState {
     // the four result components. Unset returns zeros. Results count as exact unless an argument
     // is not (a test's texture model decides what the hardware would return).
     std::function<std::array<u32, 4>(const TexInfo& op, const u32* args)> texture;
+    // Special registers (S2R numbering); unset reads as 0. Local memory: sized and zeroed by Run.
+    std::function<u32(u32 sr)> special;
+    std::vector<u32> local;
     // Denormal inputs and results of float arithmetic and comparisons become zero (sign kept),
     // as on a device running modules emitted with DenormMode::Flush. Bit operations (negate,
     // absolute value), moves and selects are not affected.

@@ -8,11 +8,13 @@
 #include <string>
 
 #include "gpu/shader/ir_interp.h"
+#include "gpu/shader/spirv.h"
 #include "gpu/shader/translate.h"
 #include "shader_asm.h"
 
 using namespace nexus::gpu::shader;
 using nexus::u32;
+using nexus::i32;
 using nexus::u64;
 using shader_asm::Asm;
 
@@ -230,6 +232,97 @@ int main() {
     CHECK(R3(Top(0x3400) | 3 | (u64{1} << 8) | F(20, 10) | F(39, 4) | (u64{7} << 16), {{1, 9}, {4, 1}}) == 91, "imad immediate");
     CHECK(Refused(R(0x5a00, 3, 1, 2) | F(39, 4) | Bit(54) | Bit(48), "mixed signedness"), "imad.hi mixed");
     CHECK(Refused(R(0x5a00, 3, 1, 2) | F(39, 4) | Bit(50), "IMAD .SAT"), "imad.sat");
+    // 64-bit add and subtract: IADD.CC low, IADD.X high (and IADD32I)
+    {
+        auto run64 = [](std::initializer_list<u64> insns, std::initializer_list<std::pair<u32, u32>> regs, ir::ThreadState& s) {
+            Asm a;
+            for (u64 w : insns) a.Emit(w);
+            a.Exit();
+            const auto words = a.Finish();
+            if (g_dump) { for (u64 x : words) std::printf("0x%016llx ", static_cast<unsigned long long>(x)); std::printf("\n"); }
+            auto read = [words](u32 o, u64& v) { if (o / 8 >= words.size()) return false; v = words[o / 8]; return true; };
+            const ir::Program p = Translate(BuildCfg(read, 8, static_cast<u32>(words.size() * 8)), read);
+            if (!p.Translated()) std::printf("  (%s)\n", p.unsupported[0].what.c_str());
+            for (auto [k, v] : regs) s.r[k] = v;
+            return p.Translated() && ir::Run(p, s) == ir::RunResult::Exit;
+        };
+        const u64 add_cc = R(0x5c10, 4, 0, 2) | Bit(47), add_x = R(0x5c10, 5, 1, 3) | Bit(43);
+        for (auto [x, y] : {std::pair<u64, u64>{0xFFFFFFFFull, 1}, {0x123456789ABCDEF0ull, 0x0FEDCBA987654321ull}, {~0ull, ~0ull}, {5, 0}}) {
+            ir::ThreadState s;
+            const bool ok = run64({add_cc, add_x}, {{0, static_cast<u32>(x)}, {1, static_cast<u32>(x >> 32)}, {2, static_cast<u32>(y)}, {3, static_cast<u32>(y >> 32)}}, s);
+            const u64 sum = x + y, got = s.r[4] | (u64{s.r[5]} << 32);
+            CHECK(ok && got == sum, "64-bit add %llx + %llx = %llx (got %llx)", (unsigned long long)x, (unsigned long long)y, (unsigned long long)sum, (unsigned long long)got);
+            ir::ThreadState t;
+            const bool ok2 = run64({add_cc | Bit(48), add_x | Bit(48)}, {{0, static_cast<u32>(x)}, {1, static_cast<u32>(x >> 32)}, {2, static_cast<u32>(y)}, {3, static_cast<u32>(y >> 32)}}, t);
+            const u64 diff = x - y, got2 = t.r[4] | (u64{t.r[5]} << 32);
+            CHECK(ok2 && got2 == diff, "64-bit subtract %llx - %llx = %llx (got %llx)", (unsigned long long)x, (unsigned long long)y, (unsigned long long)diff, (unsigned long long)got2);
+        }
+        { // IADD32I.CC + IADD32I.X: 0x1_FFFFFFF0 + 0x20
+            ir::ThreadState s;
+            const bool ok = run64({Top(0x1c00) | 4 | (u64{0} << 8) | (u64{0x20} << 20) | Bit(52) | (u64{7} << 16),
+                                   Top(0x1c00) | 5 | (u64{1} << 8) | (u64{0} << 20) | Bit(53) | (u64{7} << 16)}, {{0, 0xFFFFFFF0u}, {1, 1}}, s);
+            CHECK(ok && s.r[4] == 0x10 && s.r[5] == 2, "iadd32i carry chain");
+        }
+        ir::ThreadState s;
+        CHECK(!run64({add_x}, {}, s), "carry in without a carry written in the block refused");
+    }
+    // local memory: 32-bit, 8/16-bit (signed and not), 64-bit; out of range reads 0, stores dropped
+    {
+        auto run = [](std::initializer_list<u64> insns, u32 lmem, ir::ThreadState& s) {
+            Asm a;
+            for (u64 w : insns) a.Emit(w);
+            a.Exit();
+            const auto words = a.Finish();
+            if (g_dump) { for (u64 x : words) std::printf("0x%016llx ", static_cast<unsigned long long>(x)); std::printf("\n"); }
+            auto read = [words](u32 o, u64& v) { if (o / 8 >= words.size()) return false; v = words[o / 8]; return true; };
+            ir::Program p = Translate(BuildCfg(read, 8, static_cast<u32>(words.size() * 8)), read, lmem);
+            if (!p.Translated()) std::printf("  (%s)\n", p.unsupported[0].what.c_str());
+            const bool ok = p.Translated() && ir::Run(p, s) == ir::RunResult::Exit;
+            if (ok) {
+                const SpirvResult r = EmitSpirv(p, SpirvStage::TestCompute);
+                CHECK(r.error.empty() && CheckSpirvStructure(r.words).empty(), "local memory module");
+            }
+            return std::make_pair(ok, p);
+        };
+        auto stl = [](u32 size, u32 rs, u32 ra, i32 off) { return Top(0xef50) | rs | (u64{ra} << 8) | (u64{static_cast<u32>(off) & 0xFFFFFF} << 20) | (u64{size} << 48) | (u64{7} << 16); };
+        auto ldl = [](u32 size, u32 rd, u32 ra, i32 off) { return Top(0xef40) | rd | (u64{ra} << 8) | (u64{static_cast<u32>(off) & 0xFFFFFF} << 20) | (u64{size} << 48) | (u64{7} << 16); };
+        ir::ThreadState s;
+        s.r[1] = 0x11223344; s.r[2] = 8; s.r[6] = 0xAABBCCDD; s.r[7] = 0x01020304;
+        auto [ok, p] = run({stl(4, 1, 2, 4),       // [12] = r1
+                            ldl(4, 3, 255, 12),     // r3 = [12]
+                            ldl(1, 4, 2, 5),        // r4 = s8 [13] = 0x33
+                            ldl(3, 5, 2, 6),        // r5 = s16 [14] = 0x1122
+                            stl(0, 6, 255, 13),     // [13] = 0xDD
+                            ldl(4, 8, 255, 12),     // r8 = 0x1122DD44
+                            stl(5, 6, 2, 8),        // [16], [20] = r6, r7
+                            ldl(5, 10, 255, 16),    // r10, r11
+                            ldl(1, 12, 255, 16),    // r12 = s8 0xDD -> 0xFFFFFFDD
+                            stl(4, 1, 255, 64),     // outside 64 bytes: dropped
+                            ldl(4, 13, 255, 64)},   // reads 0
+                           64, s);
+        CHECK(ok && s.r[3] == 0x11223344 && s.r[4] == 0x33 && s.r[5] == 0x1122 && s.r[8] == 0x1122DD44, "ldl/stl 32, 8, 16 bits");
+        CHECK(ok && s.r[10] == 0xAABBCCDD && s.r[11] == 0x01020304 && s.r[12] == 0xFFFFFFDD && s.r[13] == 0, "ldl/stl 64 bits, signed byte, out of range");
+        CHECK(p.local_bytes == 64, "local size recorded");
+        ir::ThreadState s2;
+        CHECK(!run({ldl(4, 3, 255, 0)}, 0, s2).first, "local memory without a declared size refused");
+    }
+    // S2R: thread and block indices in compute programs; others refused by name
+    {
+        const u64 s2r = Top(0xf0c8) | 3 | (u64{7} << 16);
+        Asm a; a.Emit(s2r | (u64{0x22} << 20)); a.Emit(Top(0xf0c8) | 4 | (u64{0x25} << 20) | (u64{7} << 16)); a.Exit();
+        const auto words = a.Finish();
+        if (g_dump) { for (u64 x : words) std::printf("0x%016llx ", static_cast<unsigned long long>(x)); std::printf("\n"); }
+        auto read = [words](u32 o, u64& v) { if (o / 8 >= words.size()) return false; v = words[o / 8]; return true; };
+        const ir::Program p = Translate(BuildCfg(read, 8, static_cast<u32>(words.size() * 8)), read);
+        ir::ThreadState s;
+        s.special = [](u32 sr) { return sr == 0x22 ? 7u : sr == 0x25 ? 9u : 0u; };
+        CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit && s.r[3] == 7 && s.r[4] == 9, "s2r tid.y, ctaid.x");
+        const SpirvResult r = EmitSpirv(p, SpirvStage::TestCompute);
+        CHECK(r.error.empty() && CheckSpirvStructure(r.words).empty(), "s2r module");
+        CHECK(Refused(s2r | (u64{0x50} << 20), "clock"), "s2r clock refused");
+        CHECK(Refused(s2r | (u64{0x00} << 20), "lane id"), "s2r laneid refused");
+        CHECK(Refused(s2r | (u64{0x12} << 20), "Y direction in a compute"), "s2r y direction in compute refused");
+    }
     // refusals
     CHECK(Refused(R(0x5c28, 3, 1, 2) | Bit(40), ".BREV"), "shr.brev");
     CHECK(Refused(Top(0x3c00) | 3 | (u64{7} << 16), "LOP3 with a constant-buffer or immediate"), "lop3 immediate");

@@ -19,7 +19,8 @@ std::string Hex(u64 v) { char b[24]; std::snprintf(b, sizeof b, "0x%llx", static
 
 class Translator {
 public:
-    Translator(Program& p, const ShaderHeader* hdr = nullptr) : p_(p), hdr_(hdr) {}
+    Translator(Program& p, const ShaderHeader* hdr = nullptr, u32 local_bytes = 0)
+        : p_(p), hdr_(hdr), local_bytes_(hdr ? hdr->LocalMemorySize() : local_bytes) {}
 
     // ---- emission ------------------------------------------------------------------------------
     u32 Emit(Opcode op, Type t, std::initializer_list<u32> args = {}, u32 imm = 0, u32 aux = 0) {
@@ -258,21 +259,62 @@ public:
         SetPred(insn_.Bits(3, 3), p);
         SetPred(insn_.Bits(0, 3), q);
     }
+    // 32-bit add, with the carry flag: .CC writes the carry out, .X adds the carry in (64-bit
+    // arithmetic as IADD.CC low + IADD.X high). A negated second operand counts as its complement
+    // plus one (plus the carry in, with .X), as a subtraction does. The carry is followed within a
+    // block; reading it in a block that has not written it is refused.
+    u32 AddCarry(u32 a, u32 b, bool neg_b, bool cc, bool x, bool& ok) {
+        ok = true;
+        if (!cc && !x) {
+            if (neg_b) b = Emit(Opcode::INeg, Type::U32, {b});
+            return Emit(Opcode::IAdd, Type::U32, {a, b});
+        }
+        u32 cin;
+        if (x) {
+            if (!carry_) { ok = false; Unsupported("carry in (.X) not written earlier in the block"); return ImmU(0); }
+            cin = *carry_;
+        } else {
+            cin = ImmB(neg_b);
+        }
+        if (neg_b) b = Emit(Opcode::Not, Type::U32, {b});
+        const u32 c32 = Emit(Opcode::Select, Type::U32, {cin, ImmU(1), ImmU(0)});
+        const u32 s1 = Emit(Opcode::IAdd, Type::U32, {a, b});
+        const u32 sum = Emit(Opcode::IAdd, Type::U32, {s1, c32});
+        if (cc) { // carry out of a + b + cin: the sum wrapped below a, or equals a with a carry in (b all ones)
+            const u32 below = Emit(Opcode::ICmp, Type::U1, {sum, a}, I_Lt);
+            const u32 same = Emit(Opcode::LAnd, Type::U1, {cin, Emit(Opcode::ICmp, Type::U1, {sum, a}, I_Eq)});
+            // under a failing guard the flag keeps its old value
+            u32 c = Emit(Opcode::LOr, Type::U1, {below, same});
+            if (guard_ && carry_) c = Emit(Opcode::Select, Type::U1, {*guard_, c, *carry_});
+            else if (guard_) { ok = false; Unsupported("predicated .CC without an earlier carry"); return ImmU(0); }
+            carry_ = c;
+        }
+        return sum;
+    }
     bool Iadd() {
-        if (!RejectBit(47, "condition-code write") || !RejectBit(43, "extended (.X) add") || !RejectBit(50, "saturation")) return false;
+        if (!RejectBit(50, "saturation")) return false;
         if (insn_.Bit(48) && insn_.Bit(49)) return Unsupported("both operands negated (.PO)");
+        const bool cc = insn_.Bit(47), x = insn_.Bit(43);
+        if ((cc || x) && insn_.Bit(49)) return Unsupported("negated first operand with .CC or .X");
         u32 a = Reg(insn_.ra), b = SrcB(false);
         if (insn_.Bit(49)) a = Emit(Opcode::INeg, Type::U32, {a});
-        if (insn_.Bit(48)) b = Emit(Opcode::INeg, Type::U32, {b});
-        SetReg(insn_.rd, Emit(Opcode::IAdd, Type::U32, {a, b}));
+        bool ok;
+        const u32 r = AddCarry(a, b, insn_.Bit(48), cc, x, ok);
+        if (!ok) return false;
+        SetReg(insn_.rd, r);
         return true;
     }
     bool Iadd32i() {
         if (((insn_.raw >> 55) & 0x1FF) == 0x3B) return Unsupported("plus one (.PO) form"); // 0x1D80 encoding
-        if (!RejectBit(52, "condition-code write") || !RejectBit(53, "extended (.X) add") || !RejectBit(54, "saturation")) return false;
+        if (!RejectBit(54, "saturation")) return false;
+        const bool cc = insn_.Bit(52), x = insn_.Bit(53);
+        if ((cc || x) && insn_.Bit(56)) return Unsupported("negated operand with .CC or .X");
         u32 a = Reg(insn_.ra);
         if (insn_.Bit(56)) a = Emit(Opcode::INeg, Type::U32, {a});
-        SetReg(insn_.rd, Emit(Opcode::IAdd, Type::U32, {a, ImmU(insn_.imm)}));
+        bool ok;
+        const u32 r = AddCarry(a, ImmU(insn_.imm), false, cc, x, ok);
+        if (!ok) return false;
+        SetReg(insn_.rd, r);
         return true;
     }
     bool Mov() {
@@ -600,7 +642,10 @@ public:
         const u32 addr = insn_.Bits(28, 10);
         const u32 centroid = sample == 1 ? static_cast<u32>(InCentroid) : 0u;
         u32 v;
-        if (addr >= 0x70 && addr < 0x80 && addr % 4 == 0) {
+        if (addr == 0x3FC) { // front face: all ones when front-facing, zero otherwise (nouveau: -(face | 1) is +1.0 for front)
+            v = Input(addr, InRaw, Type::U32);
+            if (mode == 1) return Unsupported("IPA.MULTIPLY of the front-face flag");
+        } else if (addr >= 0x70 && addr < 0x80 && addr % 4 == 0) {
             v = Input(addr, InFragCoord, Type::F32);
         } else if (Generic(addr) && addr % 4 == 0) {
             const u32 slot = (addr - 0x80) / 16, comp = (addr % 16) / 4;
@@ -959,6 +1004,89 @@ public:
         return true;
     }
 
+
+    // ---- local memory (LDL, STL) and special registers (S2R) ------------------------------------
+    // Local memory: per thread, the size the header (or compute launch) declares, zero at the start
+    // (the hardware leaves it undefined). Address: register + signed 24-bit offset; 32-bit words;
+    // 8- and 16-bit accesses within the word; 64- and 128-bit as consecutive words. Accesses outside
+    // the declared size read 0 and are dropped (the hardware's behaviour there is not defined).
+    u32 LocalAddress() {
+        const u32 off = static_cast<u32>(static_cast<i32>(insn_.Bits(20, 24) << 8) >> 8);
+        u32 a = ImmU(off);
+        if (insn_.ra != 255) a = Emit(Opcode::IAdd, Type::U32, {Reg(insn_.ra), a});
+        return a;
+    }
+    bool LocalCommon() {
+        if (local_bytes_ == 0) return Unsupported("local memory access in a program that declares none");
+        p_.local_bytes = local_bytes_;
+        return true;
+    }
+    bool Ldl() {
+        if (!LocalCommon()) return false;
+        const u32 size = insn_.Bits(48, 3);
+        if (size == 7) return Unsupported("LDL size 7");
+        const u32 addr = LocalAddress();
+        auto word = [&](u32 a) { return Emit(Opcode::LoadLocal, Type::U32, {a}); };
+        if (size >= 4) {
+            const u32 n = size == 4 ? 1 : size == 5 ? 2 : 4;
+            if (n > 1 && insn_.rd != 255 && insn_.rd % n) return Unsupported("LDL of " + std::to_string(32 * n) + " bits to a misaligned register");
+            std::vector<u32> v;
+            for (u32 k = 0; k < n; ++k) v.push_back(word(k ? Emit(Opcode::IAdd, Type::U32, {addr, ImmU(4 * k)}) : addr));
+            for (u32 k = 0; k < n; ++k) SetReg(insn_.rd == 255 ? 255 : insn_.rd + k, v[k]);
+            return true;
+        }
+        const bool half = size >= 2, sign = size % 2;
+        const u32 w = word(addr);
+        const u32 sh = Emit(Opcode::Shl, Type::U32, {Emit(Opcode::And, Type::U32, {addr, ImmU(half ? 2u : 3u)}), ImmU(3)});
+        const u32 up = Emit(Opcode::Shl, Type::U32, {w, Emit(Opcode::IAdd, Type::U32, {ImmU(half ? 16u : 24u), Emit(Opcode::INeg, Type::U32, {sh})})});
+        SetReg(insn_.rd, Emit(sign ? Opcode::ShrS : Opcode::ShrU, Type::U32, {up, ImmU(half ? 16u : 24u)}));
+        return true;
+    }
+    bool Stl() {
+        if (!LocalCommon()) return false;
+        const u32 size = insn_.Bits(48, 3);
+        if (size == 7) return Unsupported("STL size 7");
+        if (guard_) return Unsupported("predicated STL");
+        const u32 addr = LocalAddress();
+        const u32 rs = insn_.rd;
+        if (size >= 4) {
+            const u32 n = size == 4 ? 1 : size == 5 ? 2 : 4;
+            if (n > 1 && rs != 255 && rs % n) return Unsupported("STL from a misaligned register");
+            for (u32 k = 0; k < n; ++k) {
+                const u32 a = k ? Emit(Opcode::IAdd, Type::U32, {addr, ImmU(4 * k)}) : addr;
+                Emit(Opcode::StoreLocal, Type::Void, {a, rs == 255 ? ImmU(0) : Reg(rs + k)});
+            }
+            return true;
+        }
+        // 8 or 16 bits: read the word, replace the bytes, write it back
+        const bool half = size >= 2;
+        const u32 w = Emit(Opcode::LoadLocal, Type::U32, {addr});
+        const u32 sh = Emit(Opcode::Shl, Type::U32, {Emit(Opcode::And, Type::U32, {addr, ImmU(half ? 2u : 3u)}), ImmU(3)});
+        const u32 mask = Emit(Opcode::Shl, Type::U32, {ImmU(half ? 0xFFFFu : 0xFFu), sh});
+        const u32 val = Emit(Opcode::Shl, Type::U32, {Emit(Opcode::And, Type::U32, {Reg(rs), ImmU(half ? 0xFFFFu : 0xFFu)}), sh});
+        const u32 merged = Emit(Opcode::Or, Type::U32, {Emit(Opcode::And, Type::U32, {w, Emit(Opcode::Not, Type::U32, {mask})}), val});
+        Emit(Opcode::StoreLocal, Type::Void, {addr, merged});
+        return true;
+    }
+    bool S2r() {
+        const u32 sr = insn_.Bits(20, 8);
+        const bool compute = !hdr_;
+        if ((sr >= 0x21 && sr <= 0x23) || (sr >= 0x25 && sr <= 0x27)) {
+            if (!compute) return Unsupported("thread or block index outside a compute program");
+        } else if (sr == 0x12) {
+            if (compute) return Unsupported("Y direction in a compute program");
+        } else {
+            static const std::map<u32, const char*> names = {{0x00, "lane id"}, {0x11, "invocation id"}, {0x13, "thread kill"}, {0x20, "packed thread id"},
+                                                            {0x38, "lane mask"}, {0x39, "lane mask"}, {0x3a, "lane mask"}, {0x3b, "lane mask"}, {0x3c, "lane mask"},
+                                                            {0x50, "clock"}, {0x51, "clock"}, {0x52, "global timer"}, {0x53, "global timer"}};
+            auto it = names.find(sr);
+            return Unsupported("special register " + Hex(sr) + (it != names.end() ? std::string(" (") + it->second + ")" : std::string()));
+        }
+        p_.specials.insert(sr);
+        SetReg(insn_.rd, Emit(Opcode::GetSpecial, Type::U32, {}, sr));
+        return true;
+    }
+
     bool Rro() {
         if (guard_) return Unsupported("predicated RRO");
         const u32 x = FMod(SrcB(true), insn_.Bit(49), insn_.Bit(45));
@@ -1056,6 +1184,9 @@ public:
         case Op::IPA: return Ipa();
         case Op::LDC: return Ldc();
         case Op::SHFL: return Shfl();
+        case Op::LDL: return Ldl();
+        case Op::STL: return Stl();
+        case Op::S2R: return S2r();
         case Op::FSWZADD: return Fswzadd();
         case Op::IMAD: return Imad();
         case Op::TEXS: return Texs();
@@ -1080,6 +1211,7 @@ public:
             const bool has_end_insn = b.end_kind != shader::Block::End::Fallthrough;
             rro_.clear();
             shfl_.clear();
+            carry_.reset();
             for (size_t k = 0; k < b.insns.size(); ++k) {
                 offset_ = b.insns[k];
                 u64 w = 0;
@@ -1121,6 +1253,8 @@ private:
     std::map<u32, u32> rro_; // registers holding an RRO result in this block: 0 .SINCOS, 1 .EX2
     bool rro_read_ok_ = false;
     bool fmz_ = false;
+    std::optional<u32> carry_; // the carry flag (U1) as last written in this block
+    u32 local_bytes_;          // local memory per thread (header, or the compute launch)
     // SHFL.BFLY results in this block awaiting their FSWZADD: register -> (source register, lane xor)
     std::map<u32, std::pair<u32, u32>> shfl_;
 };
@@ -1158,13 +1292,13 @@ ir::Program Translate(const Cfg& cfg, const CodeReader& read, const ShaderHeader
     return p;
 }
 
-ir::Program Translate(const Cfg& cfg, const CodeReader& read) {
+ir::Program Translate(const Cfg& cfg, const CodeReader& read, u32 local_memory_bytes) {
     Program p;
     if (!cfg.error.empty()) {
         p.unsupported.push_back({cfg.error_offset, 0, "control flow: " + cfg.error});
         return p;
     }
-    Translator(p).Run(cfg, read);
+    Translator(p, nullptr, local_memory_bytes).Run(cfg, read);
     return p;
 }
 

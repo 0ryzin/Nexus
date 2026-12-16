@@ -36,7 +36,8 @@ struct StageInterface {
     std::array<AttrType, 32> vertex_input{};   // generic vertex inputs 0..31
     std::array<AttrType, 8> color_output{};    // render targets 0..7
     u32 cbuf_binding_base = 0;                 // constant buffer i at binding base + i (set 0)
-    u32 texture_binding_base = 32;             // the k-th texture handle used (ascending) at base + k (set 0)
+    u32 texture_binding_base = 32;
+    bool y_negate = false;                     // S2R Y direction reads -1.0 (else +1.0): viewport state             // the k-th texture handle used (ascending) at base + k (set 0)
 };
 
 enum class SpirvStage {

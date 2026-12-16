@@ -42,6 +42,7 @@ using namespace shader_fuzz_gen;
 
 int main(int argc, char** argv) {
     if (argc < 4) { std::fprintf(stderr, "usage: shader_fuzz <dir> <cases> <seed>\n"); return 2; }
+    g_compute = true; // local memory (64 bytes) and S2R thread/block indices
     const std::string dir = argv[1];
     const int cases = std::atoi(argv[2]);
     rng.seed(std::strtoull(argv[3], nullptr, 0));
@@ -59,7 +60,7 @@ int main(int argc, char** argv) {
         a.Exit();
         const auto w = a.Finish();
         auto read = [&w](u32 o, u64& v) { if (o / 8 >= w.size()) return false; v = w[o / 8]; return true; };
-        const ir::Program p = Translate(BuildCfg(read, 8, static_cast<u32>(w.size() * 8)), read);
+        const ir::Program p = Translate(BuildCfg(read, 8, static_cast<u32>(w.size() * 8)), read, 64);
         if (!p.Translated()) { // the generator should only produce translatable programs
             std::fprintf(stderr, "case %d not translated: %s\n", c, p.unsupported[0].what.c_str());
             ++refused;

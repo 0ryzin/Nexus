@@ -7,8 +7,8 @@ memory.frag.dksh:frag unsupported
 passthrough.geom.dksh:geom unsupported
 tess.tesc.dksh:tesc unsupported
 tess.tese.dksh:tese unsupported
-tex_2d.frag.dksh:frag unsupported
-tex_fetch.frag.dksh:frag unsupported
+tex_2d.frag.dksh:frag translated
+tex_fetch.frag.dksh:frag translated
 tex_gather_offset.frag.dksh:frag unsupported
-tex_lod_bias.frag.dksh:frag unsupported
-tex_shadow_array_cube.frag.dksh:frag unsupported
+tex_lod_bias.frag.dksh:frag translated
+tex_shadow_array_cube.frag.dksh:frag translated

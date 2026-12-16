@@ -58,6 +58,10 @@ enum class Opcode : u16 {
     F32ToHalf,        // U32: the half nearest args[0] (ties to even) in bits 15:0, zero above
     FDeriv,           // F32; imm: 0 d/dx, 1 d/dy (fine: within the 2x2 pixel quad). Pixel shaders only
     IMulHi,           // U32: high 32 bits of the 64-bit product; imm: 1 both signed, 0 both unsigned
+    // local memory (Program::local_bytes per thread, zero at the start) and special registers
+    LoadLocal,        // U32: the word at byte address args[0] (low two bits ignored); outside: 0
+    StoreLocal,       // args: byte address, value; outside the memory: dropped
+    GetSpecial,       // U32: special register imm (S2R numbering; Program::specials lists them)
     // textures
     Tex,              // V4; imm: index into Program::tex (what and how); args as TexInfo describes
     TexComp,          // U32 bits of component imm of the V4 args[0]
@@ -153,6 +157,8 @@ struct Program {
     int sample_mask_reg = -1;
     int depth_reg = -1; // pixel shaders writing depth: its register
     // Texture operations, and the handles used (binding order: ascending handle).
+    u32 local_bytes = 0;        // local memory per thread
+    std::set<u32> specials;     // special registers read
     std::vector<TexInfo> tex;
     std::map<u32, TexBinding> textures;
 

@@ -64,6 +64,8 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
     std::vector<u32> v(p.insts.size());
     std::vector<u8> t(p.insts.size(), Exact); // Unspec of each value
     std::unordered_map<u32, std::array<u32, 4>> v4; // texture results
+    s.local.assign((p.local_bytes + 3) / 4, 0);
+    std::vector<u8> local_t(s.local.size(), Exact);
     const bool ftz = s.flush_denormals;
     auto flush = [](u32 bits) { return (bits & 0x7F800000u) == 0 ? bits & 0x80000000u : bits; };
     auto f = [&](u32 id) { return std::bit_cast<float>(ftz ? flush(v[id]) : v[id]); };
@@ -151,6 +153,9 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
                 v[id] = in.imm ? static_cast<u32>(static_cast<u64>(static_cast<i64>(static_cast<i32>(v[a0])) * static_cast<i32>(v[a1])) >> 32)
                                : static_cast<u32>((static_cast<u64>(v[a0]) * v[a1]) >> 32);
                 break;
+            case Opcode::LoadLocal: { const u32 w = v[a0] >> 2; v[id] = w < s.local.size() ? s.local[w] : 0; break; }
+            case Opcode::StoreLocal: { const u32 w = v[a0] >> 2; if (w < s.local.size()) s.local[w] = v[a1]; break; }
+            case Opcode::GetSpecial: v[id] = s.special ? s.special(in.imm) : 0; break;
             case Opcode::Tex: {
                 u32 args[8] = {};
                 for (u8 k = 0; k < in.nargs; ++k) args[k] = v[in.args[k]];
@@ -205,6 +210,13 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
                 break;
             }
             case Opcode::FDeriv: t[id] = Arbitrary; break;
+            case Opcode::LoadLocal: { const u32 w = v[a0] >> 2; t[id] = t[a0] ? static_cast<u8>(Arbitrary) : w < local_t.size() ? local_t[w] : static_cast<u8>(Exact); break; }
+            case Opcode::StoreLocal: { // an undefined address may have written anywhere
+                const u32 w = v[a0] >> 2;
+                if (t[a0]) std::fill(local_t.begin(), local_t.end(), static_cast<u8>(Arbitrary));
+                else if (w < local_t.size()) local_t[w] = t[a1];
+                break;
+            }
             case Opcode::FNeg: case Opcode::FAbs: case Opcode::BitcastToF32: case Opcode::BitcastToU32: t[id] = worst; break;
             case Opcode::Select: t[id] = t[a0] == Arbitrary ? static_cast<u8>(Arbitrary) : t[v[a0] ? a1 : a2]; break;
             default: t[id] = worst ? Arbitrary : Exact; break; // integer and logic operations use the bits

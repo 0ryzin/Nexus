@@ -232,6 +232,40 @@ int main() {
         Asm d; d.Emit(Ipa(8, 0x80, 0)); d.Emit(shfl(9, 8, 1)); d.Mov32i(8, 0); d.Emit(fswz(0, 9, 8, 0x99)); d.Exit();
         CHECK(Refused(Build(d, PixelHeader(1, 1)), "second half of a derivative"), "source rewritten between shfl and fswzadd refused");
     }
+    // front face (a[0x3FC]): all ones when front-facing
+    {
+        Asm a; a.Emit(Ipa(0, 0x3FC, 2)); a.Exit();
+        ir::Program p = Build(a, PixelHeader(0, 1));
+        CHECK(p.Translated(), "front face translated");
+        if (p.Translated()) {
+            for (bool front : {true, false}) {
+                ir::ThreadState s;
+                s.input = [front](u32 addr, u32) { return addr == 0x3FC ? (front ? 0xFFFFFFFFu : 0u) : 0u; };
+                CHECK(ir::Run(p, s) == ir::RunResult::Exit && s.r[0] == (front ? 0xFFFFFFFFu : 0u), "front face value");
+            }
+            Spirv("fragment_front_face", p, SpirvStage::Fragment);
+        }
+    }
+    // local memory (size from the header) and the Y direction in a pixel shader
+    {
+        Asm a;
+        a.Emit(Ipa(8, 0x80, 0));
+        a.Emit((u64{0xef50} << 48) | 8 | (u64{0xFF} << 8) | (u64{16} << 20) | (u64{4} << 48) | PT);   // STL [16] = r8
+        a.Emit((u64{0xef40} << 48) | 0 | (u64{0xFF} << 8) | (u64{16} << 20) | (u64{4} << 48) | PT);   // LDL r0 = [16]
+        a.Emit((u64{0xf0c8} << 48) | 1 | (u64{0x12} << 20) | PT);                                      // S2R r1 = Y direction
+        a.Exit();
+        Header h = PixelHeader(1, 1);
+        h.Set(32, 24, 64); // local memory (low): 64 bytes
+        ir::Program p = Build(a, h);
+        CHECK(p.Translated() && p.local_bytes == 64 && p.specials.count(0x12), "pixel local memory and Y direction");
+        if (p.Translated()) {
+            ir::ThreadState s;
+            s.input = [](u32 addr, u32) { return addr == 0x80 ? B(0.25f) : 0u; };
+            s.special = [](u32 sr) { return sr == 0x12 ? B(-1.0f) : 0u; };
+            CHECK(ir::Run(p, s) == ir::RunResult::Exit && s.r[0] == B(0.25f) && s.r[1] == B(-1.0f), "local round trip, Y direction");
+            Spirv("fragment_local_ydir", p, SpirvStage::Fragment);
+        }
+    }
     // depth output: the register after the sample mask's (4 x colour targets + 1), with or without a mask
     for (bool mask : {false, true}) {
         Asm a;

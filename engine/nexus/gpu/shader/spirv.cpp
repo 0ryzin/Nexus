@@ -31,10 +31,10 @@ enum SpvOp : u32 {
     OpTypeImage = 25, OpTypeSampledImage = 27, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88,
     OpImageSampleDrefImplicitLod = 89, OpImageSampleDrefExplicitLod = 90, OpImageFetch = 95, OpImageGather = 96,
     OpImageDrefGather = 97, OpImage = 100, OpImageQuerySizeLod = 103, OpImageQueryLevels = 106,
-    OpUMulExtended = 151, OpSMulExtended = 152, OpDPdxFine = 210, OpDPdyFine = 211,
+    OpConstantNull = 46, OpUMulExtended = 151, OpSMulExtended = 152, OpDPdxFine = 210, OpDPdyFine = 211,
 };
 enum : u32 { CapSampled1D = 43, CapSampledCubeArray = 45, CapImageQuery = 50, ScUniformConstant = 0, ImgBias = 1, ImgLod = 2,
-             BuiltInFragDepth = 22, ModeDepthReplacing = 12, CapDerivativeControl = 51, GlslPackHalf2x16 = 58, GlslUnpackHalf2x16 = 62 };
+             BuiltInFragDepth = 22, ModeDepthReplacing = 12, BuiltInWorkgroupId = 26, BuiltInFrontFacing = 17, BuiltInLocalInvocationId = 27, CapDerivativeControl = 51, GlslPackHalf2x16 = 58, GlslUnpackHalf2x16 = 62 };
 enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment = 4, ModeOriginUpperLeft = 7,
              ScInput = 1, ScOutput = 3, DecBuiltIn = 11, DecNoPerspective = 13, DecFlat = 14, DecCentroid = 16,
              DecLocation = 30, DecComponent = 31, BuiltInPosition = 0, BuiltInPointSize = 1, BuiltInClipDistance = 3,
@@ -134,6 +134,7 @@ public:
         if (stage_ == SpirvStage::TestCompute) DeclareState();
         DeclareCbufs();
         DeclareTextures();
+        DeclareSpecials();
         if (stage_ == SpirvStage::Vertex && !DeclareVertex(r.error)) return r;
         if (stage_ == SpirvStage::Fragment && !DeclareFragment(r.error)) return r;
 
@@ -150,10 +151,21 @@ public:
             if (p_.regs_used[k]) { reg_var_[k] = m.Id(); m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), reg_var_[k], ScFunction}); }
         for (u32 k = 0; k < 7; ++k)
             if (p_.preds_used[k]) { pred_var_[k] = m.Id(); m.Put(b, OpVariable, {m.Ptr(ScFunction, boolt), pred_var_[k], ScFunction}); }
+        if (p_.local_bytes) { // local memory, plus one word where out-of-range stores go
+            local_words_ = (p_.local_bytes + 3) / 4;
+            local_var_ = m.Id();
+            const u32 arr = m.Array(u32t, local_words_ + 1);
+            m.Put(b, OpVariable, {m.Ptr(ScFunction, arr), local_var_, ScFunction});
+        }
         if (stage_ == SpirvStage::TestCompute) LoadState();
         else { // graphics: registers start at zero, predicates false (the hardware leaves them undefined)
             for (auto [k, var] : reg_var_) m.Put(b, OpStore, {var, m.ConstU(0)});
             for (auto [k, var] : pred_var_) m.Put(b, OpStore, {var, m.ConstB(false)});
+        }
+        if (local_var_) { // zero, as the interpreter starts it
+            const u32 z = m.Id();
+            m.Put(m.globals, OpConstantNull, {m.Array(u32t, local_words_ + 1), z});
+            m.Put(b, OpStore, {local_var_, z});
         }
         m.Put(b, OpStore, {pc_var_, m.ConstU(0)});
         m.Put(b, OpBranch, {header});
@@ -383,6 +395,22 @@ public:
         }
         return OpV(implicit ? OpImageSampleImplicitLod : OpImageSampleExplicitLod, v4f, args);
     }
+    u32 Special(u32 sr) {
+        Module& m = m_;
+        const u32 ut = m.U32();
+        if (sr == 0x12) return m.ConstU(std::bit_cast<u32>(iface_.y_negate ? -1.0f : 1.0f));
+        const bool tid = sr >= 0x21 && sr <= 0x23;
+        u32& var = tid ? local_id_ : group_id_;
+        const u32 vec = Op(OpLoad, m.Vec(ut, 3), {var});
+        return Op(OpCompositeExtract, ut, {vec, sr - (tid ? 0x21u : 0x25u)});
+    }
+    void DeclareSpecials() {
+        Module& m = m_;
+        for (u32 sr : p_.specials) {
+            if (sr >= 0x21 && sr <= 0x23 && !local_id_) local_id_ = Var(ScInput, m.Vec(m.U32(), 3), {{DecBuiltIn, BuiltInLocalInvocationId}});
+            if (sr >= 0x25 && sr <= 0x27 && !group_id_) group_id_ = Var(ScInput, m.Vec(m.U32(), 3), {{DecBuiltIn, BuiltInWorkgroupId}});
+        }
+    }
     u32 CbufBinding(u32 i) const { return stage_ == SpirvStage::TestCompute ? 1 + i : iface_.cbuf_binding_base + i; }
 
     // ---- graphics interfaces -------------------------------------------------------------------
@@ -436,6 +464,7 @@ public:
                 if (!frag_coord_) frag_coord_ = Var(ScInput, m.Vec(m.F32(), 4), {{DecBuiltIn, BuiltInFragCoord}});
                 continue;
             }
+            if (addr == 0x3FC) { front_facing_ = Var(ScInput, m.Bool(), {{DecBuiltIn, BuiltInFrontFacing}}); continue; }
             if (addr < 0x80 || addr >= 0x280) { error = "pixel input " + std::to_string(addr) + " has no Vulkan equivalent here"; return false; }
             const u32 slot = (addr - 0x80) / 16, comp = (addr % 16) / 4;
             const u32 kind = mode & 0xF;
@@ -521,6 +550,7 @@ private:
     struct TexVar { u32 var, image_type, sampled_type; };
     std::map<u32, TexVar> tex_var_;
     std::set<u32> caps_;
+    u32 local_var_ = 0, local_words_ = 0, local_id_ = 0, group_id_ = 0, front_facing_ = 0;
     u32 glsl_ = 0, state_var_ = 0, pc_var_ = 0;
     std::map<u32, u32> reg_var_, pred_var_, cbuf_var_;
     std::set<u32> decorated_;
@@ -603,6 +633,7 @@ private:
             const u32 vec = Op(OpLoad, m.Vec(scalar, 4), {vin_var_.at(slot)});
             return ToU32(Op(OpCompositeExtract, scalar, {vec, (addr % 16) / 4}), scalar);
         }
+        if (addr == 0x3FC) return Op(OpSelect, m.U32(), {Op(OpLoad, m.Bool(), {front_facing_}), m.ConstU(0xFFFFFFFFu), m.ConstU(0)});
         if (kind == ir::InFragCoord) {
             const u32 vec = Op(OpLoad, m.Vec(m.F32(), 4), {frag_coord_});
             return Op(OpCompositeExtract, m.F32(), {vec, (addr - 0x70) / 4});
@@ -731,6 +762,16 @@ private:
                 v = Op(OpCompositeExtract, ut, {Op(in.imm ? OpSMulExtended : OpUMulExtended, st, {A(0), A(1)}), 1});
                 break;
             }
+            case O::LoadLocal: case O::StoreLocal: {
+                const u32 w = Op(OpShiftRightLogical, ut, {A(0), m.ConstU(2)});
+                const u32 in_range = Op(OpULessThan, bt, {w, m.ConstU(local_words_)});
+                const u32 idx = Op(OpSelect, ut, {in_range, w, m.ConstU(local_words_)});
+                const u32 ptr = Op(OpAccessChain, m.Ptr(ScFunction, ut), {local_var_, idx});
+                if (in.op == O::StoreLocal) m.Put(m.body, OpStore, {ptr, A(1)});
+                else v = Op(OpSelect, ut, {in_range, Op(OpLoad, ut, {ptr}), m.ConstU(0)});
+                break;
+            }
+            case O::GetSpecial: v = Special(in.imm); break;
             case O::Tex: v = Texture(in); break;
             case O::TexComp: v = Op(OpBitcast, ut, {Op(OpCompositeExtract, ft, {A(0), in.imm & 3})}); break;
             }

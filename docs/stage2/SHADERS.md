@@ -146,7 +146,7 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | XMAD | R, I16, C, RC | signed/unsigned halves, .H1 (a, b), .PSL, .MRG, addend .CLO/.CHI/.CBCC | .CSFU, .X, .CC |
 | FSETP | R, C, I | all 16 comparisons, neg, abs, AND/OR/XOR with a predicate, both outputs | |
 | ISETP | R, C, I | 8 comparisons, signed/unsigned, AND/OR/XOR, both outputs | .X |
-| IADD, IADD32I | R, C, I, I32 | neg of either operand | .CC, .X, .SAT, .PO |
+| IADD, IADD32I | R, C, I, I32 | neg of either operand; .CC and .X (carry within a block; a negated second operand as complement plus carry) | .SAT, .PO, carry across blocks, negated first operand with .CC/.X |
 | MOV, MOV32I, SEL, LOP32I | all | LOP32I AND/OR/XOR/PASS_B with inverts | lane masks, .CC, .X |
 | NOP, BRA, SSY, SYNC, PBK, BRK, PCNT, CONT, EXIT, KIL | | through the control-flow analysis | see "Control flow" |
 | SHL, SHR | R, C, I | .W, signed/unsigned (32 or more: 0 or the sign) | .CC, .X, .BREV |
@@ -161,6 +161,8 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | F2F | R, C, I | f32: round/floor/ceil/trunc, .SAT; f16 to f32 (low or .H1 half); f32 to f16 nearest even | f64, other rounding to f16 |
 | IMAD | R, C, I, RC | low product, .HI with equal signedness | .SAT, .X, .CC, .HI mixed |
 | SHFL + FSWZADD | | the derivative pair (pixel shaders): fine d/dx, d/dy | any other use |
+| LDL, STL | | 8/16 (signed or not)/32/64/128 bits, register + 24-bit offset; size from the header (or the compute launch) | predicated STL, programs declaring no local memory |
+| S2R | | thread and block indices (compute), Y direction (graphics, from the viewport state) | lane id, lane masks, clocks, invocation id, thread kill, others |
 | FSET, ISET, PSETP | R, C, I | all comparisons, .BF, AND/OR/XOR | .CC, .X |
 | ALD, AST | | vertex shaders: generic attributes, vertex/instance id, position, point size, clip distances | indexed, patch, vertex-select, other stages, predicated AST |
 | IPA | | pixel shaders: FragCoord, generic inputs per header interpolation, pass/multiply/constant, centroid, .SAT | .SC, offset, indexed |
@@ -174,9 +176,13 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | TLD4 | | 2D/cube gather, arrays, component, depth compare, mask | offsets (one or four) |
 | TXQ | | dimensions (width, height, depth/layers, levels) of a texture the program also samples | other queries, textures it does not sample, components the texture does not have |
 
-Next in order (from the real-sample report, below): IADD.CC/.X with global and local memory
-(LDG/STG/LDL/STL), TXD, texture offsets; then S2R, half-precision arithmetic, the LOP3 immediate
-forms, tessellation and geometry.
+Next in order (from the real-sample report, below): global memory (LDG/STG/ATOM: needs the
+renderer's mapping of guest addresses to buffers), TXD, texture offsets, half-precision
+arithmetic (HADD2/HMUL2/HFMA2), the LOP3 immediate forms, tessellation and geometry.
+
+Local memory starts at zero in NEXUS (the hardware leaves it undefined); accesses beyond the
+declared size read 0 and are dropped. The front-face input (a[0x3FC]) reads all ones when the
+primitive is front-facing and zero otherwise (nouveau converts it to a float as -(face | 1)).
 
 Semantics chosen where the hardware's are not documented (each to be confirmed on hardware):
 .FMZ gives +0 for a zero operand (the sign is not documented); F2F to half writes zeros above the
