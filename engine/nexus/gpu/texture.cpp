@@ -186,7 +186,7 @@ bool LayoutTexture(const TextureHeader& h, const TextureStorage& s, TextureLayou
 }
 
 bool ReadTextureDescriptors(const u32* regs, const ConstantBufferBinding* cbufs, AddressSpace& as, u32 handle, TextureDescriptors& out,
-                            std::string& why) {
+                            std::string& why, int sampler_via_header) {
     auto reg = [regs](u32 m) { return regs[m / 4]; };
     const u32 slot = reg(0x2608) & 0x1F; // SET_BINDLESS_TEXTURE: CONSTANT_BUFFER_SLOT_SELECT
     if (slot >= 18) { why = "texture handle constant buffer slot " + std::to_string(slot); return false; }
@@ -198,7 +198,8 @@ bool ReadTextureDescriptors(const u32* regs, const ConstantBufferBinding* cbufs,
     u32 word = 0;
     if (!as.Read(cb.address + u64{handle} * 4, &word, 4)) { why = "the texture constant buffer is in unmapped GPU memory"; return false; }
     out.tic_index = word & 0xFFFFF;
-    out.tsc_index = (reg(0x1234) & 1) ? out.tic_index : word >> 20; // SET_SAMPLER_BINDING
+    const bool via_header = sampler_via_header < 0 ? (reg(0x1234) & 1) : sampler_via_header != 0; // SET_SAMPLER_BINDING or the QMD
+    out.tsc_index = via_header ? out.tic_index : word >> 20;
     const u64 tic_pool = (u64{reg(0x1574) & 0xFF} << 32) | reg(0x1578), tsc_pool = (u64{reg(0x155C) & 0xFF} << 32) | reg(0x1560);
     const u32 tic_max = reg(0x157C) & 0x3FFFFF, tsc_max = reg(0x1564) & 0xFFFFF;
     if (out.tic_index > tic_max) { why = "texture header index " + std::to_string(out.tic_index) + " past the pool's maximum " + std::to_string(tic_max); return false; }

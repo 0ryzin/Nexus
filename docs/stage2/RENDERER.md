@@ -132,6 +132,13 @@ registers (`DrawCall::regs`). The renderer then carries out these steps for each
     - It is compiled as a GLCompute shader. The workgroup size comes from
       `CTA_THREAD_DIMENSION*`, local memory from `SHADER_LOCAL_MEMORY_LOW_SIZE`, and shared
       memory from `SHARED_MEMORY_SIZE` (all part of the cache key; cache format 11).
+    - Textures (since 16 Dec 2026) go through the same code as draws (`gpu/vk/textures.cpp`,
+      the TextureSet class shared by Draw and Dispatch). Handles are read from the QMD's constant
+      buffers; the TSC index comes from the handle, or from the TIC index when the QMD's
+      `SAMPLER_INDEX` bit (382) is set, the compute counterpart of the 3D engine's
+      `SET_SAMPLER_BINDING`. Integer textures are recompiled as in draws. Outside pixel programs
+      there is no implicit level: implicit sampling uses level 0, and a bias becomes the explicit
+      level (cache format 12).
     - The QMD's eight constant buffers are bound at bindings 0..7, and global memory goes
       through the same windows as draws (`gpu/vk/global_memory.cpp`).
     - The grid (`CTA_RASTER_*`) is one `vkCmdDispatch`. The global windows are then written
@@ -140,7 +147,6 @@ registers (`DrawCall::regs`). The renderer then carries out these steps for each
     - Refused:
       - other QMD versions;
       - `SHADER_LOCAL_MEMORY_HIGH_SIZE`;
-      - textures in compute programs;
       - constant buffer slots above 7;
       - grids above 65535 in one dimension;
       - releases with reductions;
@@ -353,6 +359,11 @@ memory back:
      bytes and writes 0.
 
   Every output word is checked, and so is the QMD's semaphore release.
+- **Compute textures:** an 8x4 grid of 8x8 blocks; each thread fetches its texel of a 64x32
+  block-linear RGBA8 texture with TLDS.LZ (handle through constant buffer 2 with the bindless
+  slot) and stores the four floats with STG.128. Every component is checked. A cube map for
+  the program's 2D fetch is refused with the texture named. Mutation checks: dropping the
+  texture upload in Dispatch, and ignoring the QMD's `SAMPLER_INDEX` bit, both fail the test.
 - **Global memory:** a pixel program reads its colour through a base pointer in constant buffer
   3 and adds 1 atomically per pixel at base + 16. Every pixel has the colour, and the count that
   comes back to guest memory is exactly the pixel count (2048). `test_shader_ops` checks the

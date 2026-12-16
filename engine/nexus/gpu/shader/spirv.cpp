@@ -484,7 +484,7 @@ public:
             if (mask) { args.push_back(mask); args.insert(args.end(), ops.begin(), ops.end()); }
             return t.shadow ? OpV(OpImageDrefGather, v4f, args) : texels(OpImageGather, args);
         }
-        // sampling: implicit level (and bias) only in pixel shaders; elsewhere level 0
+        // sampling: implicit level (and bias) only in pixel shaders; elsewhere level 0 (plus the bias)
         std::vector<u32> args{si, coord};
         if (t.shadow) args.push_back(A(t.dref_arg));
         bool implicit = false;
@@ -493,7 +493,10 @@ public:
         switch (t.lod) {
         case ir::TexLod::Implicit: if (frag) implicit = true; else { mask |= ImgLod; ops.push_back(m.ConstF(0.0f)); } break;
         case ir::TexLod::Zero: mask |= ImgLod; ops.push_back(m.ConstF(0.0f)); break;
-        case ir::TexLod::Bias: implicit = true; mask |= ImgBias; ops.push_back(A(t.lod_arg)); break;
+        case ir::TexLod::Bias: // outside pixel shaders the implicit level is 0, so the level is the bias itself
+            if (frag) { implicit = true; mask |= ImgBias; } else mask |= ImgLod;
+            ops.push_back(A(t.lod_arg));
+            break;
         case ir::TexLod::Explicit: mask |= ImgLod; ops.push_back(A(t.lod_arg)); break;
         case ir::TexLod::Grad: {
             std::vector<u32> dx, dy;

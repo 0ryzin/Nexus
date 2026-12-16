@@ -126,7 +126,8 @@ struct TextureDescriptors {
     u32 tic_index = 0, tsc_index = 0;
     u32 tic[8] = {}, tsc[8] = {};
 };
+// `sampler_via_header`: -1 reads SET_SAMPLER_BINDING (3D); 0 or 1 is the compute QMD's SAMPLER_INDEX.
 bool ReadTextureDescriptors(const u32* regs, const ConstantBufferBinding* stage_cbufs, AddressSpace& as, u32 handle,
-                            TextureDescriptors& out, std::string& why);
+                            TextureDescriptors& out, std::string& why, int sampler_via_header = -1);
 
 } // namespace nexus::gpu

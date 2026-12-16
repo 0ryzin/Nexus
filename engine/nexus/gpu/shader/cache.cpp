@@ -54,8 +54,8 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 11; // 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
-                            // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input; 8: integer texture handles; 9: alpha test; 10: global memory base pointers; 11: compute
+constexpr u32 kFormat = 12; // 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
+                            // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input; 8: integer texture handles; 9: alpha test; 10: global memory base pointers; 11: compute; 12: biased sampling outside pixel programs
 
 struct Writer {
     std::vector<u8> d;

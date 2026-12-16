@@ -28,7 +28,8 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   out as pixels in the game's own graphics memory, where the Switch would put them. This works
   for simple draws: colour, including indexed draws, textures (with mipmaps, compressed formats
   and samplers), clears, depth and stencil testing and blending. Simple 2D surface copies work
-  too, shaders can read and write the game's buffers in memory, and compute work runs. Culling is
+  too, shaders can read and write the game's buffers in memory, and compute work runs, including
+  compute work that reads textures. Culling is
   not done yet. Anything the renderer cannot draw yet
   stops with a message naming it. Tested only on a software Vulkan driver.
 

@@ -659,11 +659,6 @@ private:
         iface.compute_local_bytes = F(1463, 1440);
         iface.compute_shared_bytes = F(561, 544);
         ComputeCall call;
-        call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, guest, iface);
-        if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
-        call.grid[0] = F(415, 384);
-        call.grid[1] = F(431, 416);
-        call.grid[2] = F(447, 432);
         for (u32 i = 0; i < 8; ++i) {
             ConstantBufferBinding& b = call.cbufs[i];
             b.valid = F(640 + i, 640 + i);
@@ -672,6 +667,25 @@ private:
         }
         call.regs = regs_.data();
         call.sampler_via_header = F(382, 382);
+        call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, guest, iface);
+        if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
+        // integer textures are sampled with integer types: compiled again with their handles (as for draws)
+        for (const auto& [handle, use] : call.shader->textures) {
+            (void)use;
+            TextureDescriptors desc;
+            std::string why_tex;
+            if (!ReadTextureDescriptors(regs_.data(), call.cbufs.data(), c.as, handle, desc, why_tex, call.sampler_via_header)) continue;
+            const TextureHeader h = DecodeTic(desc.tic);
+            if (h.r_type == 3) iface.texture_kind[handle] = shader::AttrType::Sint;
+            else if (h.r_type == 4) iface.texture_kind[handle] = shader::AttrType::Uint;
+        }
+        if (!iface.texture_kind.empty()) {
+            call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, guest, iface);
+            if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
+        }
+        call.grid[0] = F(415, 384);
+        call.grid[1] = F(431, 416);
+        call.grid[2] = F(447, 432);
         if (std::string e = c.gpu.renderer->Dispatch(call, c.as); !e.empty()) return c.Gap("compute launch: " + e);
         // semaphore releases 0 and 1 (SEMAPHORE_RELEASE_ENABLE0/1)
         const struct { u32 enable, lo_hi, lo_lo, up_hi, up_lo, pay_hi, pay_lo, red, size; } rel[2] = {

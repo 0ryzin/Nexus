@@ -596,6 +596,80 @@ int main() {
         CHECK(sem == 0xC0FFEE && renderer.dispatches() == 1, "compute: QMD semaphore release (%x)", sem);
     }
 
+    { // 22: textures in a compute launch: 8x8 threads per block, 8x4 blocks; each thread fetches (TLDS.LZ 2D)
+      // the texel at its (x, y) of a 64x32 block-linear A8B8G8R8 texture and stores the four floats
+      // to out[y * 64 + x] through a base pointer in constant buffer 0; the handle comes through
+      // constant buffer 2 (SET_BINDLESS_TEXTURE) on the compute engine
+        using shader_programs::Top;
+        auto R = [](u32 top, u32 rd, u32 ra, u32 rb) { return Top(top) | rd | (u64{ra} << 8) | (u64{rb} << 20) | (u64{7} << 16); };
+        auto s2r = [](u32 rd, u32 sr) { return Top(0xf0c8) | rd | (u64{sr} << 20) | (u64{7} << 16); };
+        shader_asm::Asm a;
+        a.Emit(s2r(0, 0x21)); a.Emit(s2r(1, 0x22)); a.Emit(s2r(2, 0x25)); a.Emit(s2r(3, 0x26));
+        a.Emit(R(0x5c18, 0, 2, 0) | (u64{3} << 39));                         // ISCADD r0 = (ctaid.x << 3) + tid.x
+        a.Emit(R(0x5c18, 1, 3, 1) | (u64{3} << 39));                         // ISCADD r1 = (ctaid.y << 3) + tid.y
+        a.Emit((0xdaull << 56) | (2ull << 53) | (4ull << 50) | (3ull << 36) | (6ull << 28) | (1ull << 20) | (0ull << 8) | 4 | (7ull << 16)); // TLDS.LZ 2D rgba: r4, r5, r6, r7
+        a.Emit(R(0x5c18, 8, 1, 0) | (u64{6} << 39));                         // ISCADD r8 = (y << 6) + x
+        a.Emit(R(0x5c18, 8, 8, 0xFF) | (u64{4} << 39));                      // r8 = r8 * 16
+        a.Emit(shader_programs::Ldc(10, 0, 0));
+        a.Emit(shader_programs::Ldc(11, 0, 4));
+        a.Emit(R(0x5c10, 10, 10, 8));                                          // IADD r10 = r10 + r8
+        a.Emit(Top(0xeede) | 4 | (u64{10} << 8) | (u64{1} << 45) | (u64{7} << 16)); // STG.E.128 [r10] = r4..r7
+        a.Exit();
+        const auto words = a.Finish();
+        constexpr u64 kQmd = kGpu + 0xF9000, kOut = kGpu + 0xC8000, kSem = kGpu + 0xFB000;
+        auto texel0 = [](u32 x, u32 y) { return std::array<u8, 4>{u8(x * 4), u8(y * 8), 100, 255}; };
+        auto tic = tic_tsc::BlockLinear(0x08, 2, kTexture, kW, kH, 1, 2);
+        const BlockLinear tl{kW * 4, kH, 1, 2, 0};
+        std::vector<u8> tex(tl.size());
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) std::memcpy(&tex[tl.Offset(x * 4, y)], texel0(x, y).data(), 4);
+        auto launch = [&](Rig& r, const tic_tsc::Words& t) {
+            r.Put(kRegion + 0x800, words.data(), words.size() * 8);
+            r.Put(kTexture, tex.data(), tex.size());
+            std::vector<u8> out(kW * kH * 16, 0xEE);
+            r.Put(kOut, out.data(), out.size());
+            const u64 ptr = kOut;
+            r.Put(kCbuf + 0x300, &ptr, 8);
+            const u32 handle_word = 5u | (7u << 20);
+            r.Put(kCbuf + 0x200 + 3 * 4, &handle_word, 4);
+            r.Put(kTicPool + 5 * 32, t.w, 32);
+            const auto smp = tic_tsc::Sampler(1, 1, 1);
+            r.Put(kTscPool + 7 * 32, smp.w, 32);
+            u32 qmd[64] = {};
+            auto set = [&qmd](u32 hi, u32 lo, u32 v) { for (u32 b = lo; b <= hi; ++b) { const u32 bit = (v >> (b - lo)) & 1u; qmd[b / 32] = (qmd[b / 32] & ~(1u << (b % 32))) | (bit << (b % 32)); } };
+            set(583, 580, 1); set(579, 576, 7); set(287, 256, 0x800);
+            set(415, 384, kW / 8); set(431, 416, kH / 8); set(447, 432, 1);
+            set(607, 592, 8); set(623, 608, 8); set(639, 624, 1);
+            set(640, 640, 1); set(959, 928, u32(kCbuf + 0x300)); set(967, 960, u32((kCbuf + 0x300) >> 32)); set(991, 975, 0x100); // cbuf 0
+            set(642, 642, 1); set(959 + 128, 928 + 128, u32(kCbuf + 0x200)); set(967 + 128, 960 + 128, u32((kCbuf + 0x200) >> 32)); set(991 + 128, 975 + 128, 0x100); // cbuf 2
+            r.Put(kQmd, qmd, sizeof qmd);
+            r.IncSub(1, 0x000, {0xB1C0});
+            r.IncSub(1, 0x1608, {u32(kRegion >> 32), u32(kRegion)});
+            r.IncSub(1, 0x2608, {2});                                              // SET_BINDLESS_TEXTURE: slot 2
+            r.IncSub(1, 0x1574, {u32(kTicPool >> 32), u32(kTicPool), 15});
+            r.IncSub(1, 0x155C, {u32(kTscPool >> 32), u32(kTscPool), 15});
+            r.IncSub(1, 0x02B4, {u32(kQmd >> 8)});
+            r.IncSub(1, 0x02BC, {3});
+        };
+        (void)kSem;
+        Rig r(&renderer);
+        launch(r, tic);
+        CHECK(r.Submit(gap), "compute texture launch: %s", gap.c_str());
+        std::vector<float> out(kW * kH * 4);
+        r.Get(kOut, out.data(), out.size() * 4);
+        int bad = 0;
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) {
+                const auto t = texel0(x, y);
+                for (int c = 0; c < 4; ++c) bad += std::fabs(out[(y * kW + x) * 4 + c] - t[c] / 255.0f) > 1e-6f;
+            }
+        CHECK(bad == 0, "compute texture fetch: %d components differ", bad);
+        // a cube map for the program's 2D fetch: refused with the texture named
+        Rig q(&renderer);
+        launch(q, tic_tsc::BlockLinear(0x08, 2, kTexture, 16, 16, 3));
+        CHECK(!q.Submit(gap) && gap.find("texture 5") != std::string::npos, "compute: mismatched texture refused: %s", gap.c_str());
+    }
+
     // ---- textures: the pixel program samples handle 3 at the interpolated (u, v) = attribute 1 ----
     const float uv[3][4] = {{0, 0, 0, 0}, {2, 0, 0, 0}, {0, 2, 0, 0}}; // u = (x + 0.5) / width, v = (y + 0.5) / height
     auto texture_rig = [&](Rig& r, const tic_tsc::Words& tic, const tic_tsc::Words& tsc) {
