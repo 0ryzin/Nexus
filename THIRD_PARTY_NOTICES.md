@@ -113,3 +113,11 @@ When source code or a release package is added to this repository:
 3. Keep the complete corresponding source available for GPL-covered binaries, including NEXUS modifications and build scripts as required by the GPL.
 4. Update this file whenever an upstream source, dependency, font, library or redistributed asset changes.
 5. Do not add a blanket NEXUS licence to third-party files that carry their own licence.
+
+## Vulkan-Headers (Khronos Group)
+
+`engine/nexus/third_party/Vulkan-Headers/include` holds `vulkan/vulkan.h`, `vulkan_core.h`,
+`vk_platform.h` and `vk_video/*` from https://github.com/KhronosGroup/Vulkan-Headers at commit
+`27673755cc88467e5d201001df7152475275a97f`, unmodified, under Apache-2.0 OR MIT (used under MIT;
+licence texts alongside). They provide type and constant definitions for NEXUS's Vulkan renderer;
+Vulkan itself is loaded at run time from the system.

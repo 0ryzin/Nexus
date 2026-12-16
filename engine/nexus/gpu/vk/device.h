@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS Vulkan device: instance, physical device choice, the features NEXUS's shaders and renderer
+// use (enabled where supported, recorded so that what is missing is reported, not assumed), one
+// queue for graphics, compute and transfer, and small helpers for memory, buffers and one-time
+// command buffers. Headless: presentation is added on top. Original NEXUS code.
+#pragma once
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "common/types.h"
+#include "gpu/shader/spirv.h"
+#include "gpu/vk/vk.h"
+
+namespace nexus::gpu::vk {
+
+struct Capabilities {
+    std::string device_name, driver_name;
+    u32 api_version = 0, vendor_id = 0, device_id = 0;
+    VkPhysicalDeviceType type = VK_PHYSICAL_DEVICE_TYPE_OTHER;
+    bool cpu = false;                     // a software rasteriser (lavapipe, SwiftShader): not GPU hardware
+    // features (enabled when supported)
+    bool geometry = false, tessellation = false, buffer_device_address = false, int64 = false;
+    bool image_gather_extended = false, image_cube_array = false, independent_blend = false;
+    bool depth_clamp = false, multi_viewport = false, sampler_anisotropy = false, logic_op = false;
+    bool fill_mode_non_solid = false, wide_lines = false, large_points = false, clip_distance = false;
+    bool fragment_stores_and_atomics = false, vertex_stores_and_atomics = false;
+    // float controls (Vulkan 1.2)
+    bool denorm_preserve32 = false, denorm_flush32 = false, signed_zero_inf_nan32 = false;
+    shader::DenormMode denorm_mode = shader::DenormMode::Unspecified; // what NEXUS's modules ask for
+};
+
+struct DeviceOptions {
+    std::string prefer;        // a substring of the device name to choose (NEXUS_VK_DEVICE)
+    bool validation = false;   // enable VK_LAYER_KHRONOS_validation when present
+};
+
+class Device {
+public:
+    // Creates the instance and device. Returns null and sets `why` when Vulkan 1.2 is not available.
+    static std::unique_ptr<Device> Create(const DeviceOptions& opt, std::string& why);
+    ~Device();
+    Device(const Device&) = delete;
+    Device& operator=(const Device&) = delete;
+
+    const Functions& fn() const { return f_; }
+    VkDevice device() const { return device_; }
+    VkPhysicalDevice physical() const { return phys_; }
+    VkQueue queue() const { return queue_; }
+    u32 queue_family() const { return family_; }
+    const Capabilities& caps() const { return caps_; }
+
+    // Memory type with all of `want` among `bits`, or ~0u.
+    u32 MemoryType(u32 bits, VkMemoryPropertyFlags want) const;
+
+    // A buffer with its own memory (host-visible and mapped when `host`).
+    struct Buffer {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        void* map = nullptr;
+        VkDeviceSize size = 0;
+        VkDeviceAddress address = 0; // when created with a device address
+    };
+    bool CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host, Buffer& out, std::string& why);
+    void DestroyBuffer(Buffer& b);
+
+    // Records with `record` into a one-time command buffer, submits it and waits.
+    template <typename F> bool Submit(F&& record, std::string& why) {
+        if (!BeginOneTime(why)) return false;
+        record(cmd_);
+        return EndOneTime(why);
+    }
+
+private:
+    Device() = default;
+    bool BeginOneTime(std::string& why);
+    bool EndOneTime(std::string& why);
+
+    Functions f_;
+    VkInstance instance_ = VK_NULL_HANDLE;
+    VkPhysicalDevice phys_ = VK_NULL_HANDLE;
+    VkDevice device_ = VK_NULL_HANDLE;
+    VkQueue queue_ = VK_NULL_HANDLE;
+    u32 family_ = 0;
+    VkPhysicalDeviceMemoryProperties memory_{};
+    Capabilities caps_;
+    VkCommandPool pool_ = VK_NULL_HANDLE;
+    VkCommandBuffer cmd_ = VK_NULL_HANDLE;
+    VkFence fence_ = VK_NULL_HANDLE;
+};
+
+} // namespace nexus::gpu::vk

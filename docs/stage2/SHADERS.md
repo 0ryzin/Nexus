@@ -1,5 +1,9 @@
 # NEXUS independent engine: Maxwell shader compiler (GPU step D)
 
+**Step D complete (16 Dec 2026)** for the scope below: integrated with the draw path for all five
+stages, documented here, validated on lavapipe (software rendering) and with real compiler output.
+What it refuses and what is not yet validated on GPU hardware is listed under "Step D".
+
 Status labels as in `docs/INDEPENDENT_ENGINE_PROGRESS.md`. The shader compiler is being built in
 stages; this file describes what exists, not what is planned, except in "Next".
 
@@ -452,8 +456,9 @@ Latest results (CI run for `312be99`, 16 Dec 2026; lavapipe, software rendering)
 2,978 programs over three seeds with XMAD, IMAD, FMZ, half conversions and pairs, MUFU with RRO,
 carry chains, local and global memory and atomics: no differences (about 1,000 values per seed
 not compared, undefined bits); vertex+pixel, 968 pairs: no differences; textures, 800 programs on
-the fixture textures: no differences; all modules valid. Geometry and tessellation draws: see
-"Geometry and tessellation draws" below.
+the fixture textures: no differences; all modules valid. Geometry and tessellation draws (CI
+run for `07b35fa`): 376 vertex+geometry+pixel and 370 vertex+tessellation control+evaluation+pixel
+random cases drawn, no differences, all 2,608 modules valid.
 
 lavapipe is not a model GPU, and three of its behaviours are left out of the comparison in
 its mode (`shader_fuzz ... lavapipe`), all within what Vulkan allows or observed deviations:

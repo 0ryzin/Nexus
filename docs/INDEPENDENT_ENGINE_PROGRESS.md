@@ -289,7 +289,16 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
   - [x] SPIR-V generation with spirv-val in CI; untranslated instructions reported by name.
   - [ ] Real-GPU validation (needs hardware; lavapipe only so far).
   - Step D summary and the list of what is refused: `docs/stage2/SHADERS.md`, "Step D".
-- [ ] e. Vulkan renderer.
+  - **Step D complete (16 Dec 2026)** within that scope: geometry and tessellation draws on
+    lavapipe (746 random cases, no differences, `07b35fa`) were the last validation.
+- [ ] e. Vulkan renderer (started 16 Dec):
+  - [x] E1 Vulkan access: Khronos headers vendored (Apache-2.0 OR MIT, pinned), Vulkan loaded at
+    run time (no link-time dependency), device creation with feature negotiation (what is missing
+    is recorded, not assumed), buffers, one-time submission. Runs on lavapipe in CI.
+  - [ ] E2 guest state to Vulkan: render targets (block-linear write-back), vertex streams,
+    constant buffers, viewport/scissor, pipelines from the compiled shaders, draws.
+  - [ ] E3 textures (TIC/TSC, formats, block-linear upload), samplers; global memory table.
+  - [ ] E4 depth/stencil, blending, rasteriser state, clears; presentation.
 
 ## Decisions taken (and why)
 

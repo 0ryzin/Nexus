@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS Vulkan device. Original NEXUS code.
+#include "gpu/vk/device.h"
+
+#include <cstring>
+
+namespace nexus::gpu::vk {
+
+namespace {
+#define NEXUS_VK_TRY(call, what) do { const VkResult r_ = (call); if (r_ != VK_SUCCESS) { why = std::string(what) + ": " + ResultName(r_); return false; } } while (0)
+
+int Rank(VkPhysicalDeviceType t) {
+    switch (t) {
+    case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return 4;
+    case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return 3;
+    case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return 2;
+    case VK_PHYSICAL_DEVICE_TYPE_CPU: return 1;
+    default: return 0;
+    }
+}
+} // namespace
+
+std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& why) {
+    std::unique_ptr<Device> d(new Device());
+    Functions& f = d->f_;
+    if (!LoadVulkan(f, why)) return nullptr;
+    u32 version = VK_API_VERSION_1_0;
+    if (f.vkEnumerateInstanceVersion) f.vkEnumerateInstanceVersion(&version);
+    if (version < VK_API_VERSION_1_2) { why = "the Vulkan loader is older than 1.2"; return nullptr; }
+
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.pApplicationName = "NEXUS";
+    app.pEngineName = "NEXUS";
+    app.apiVersion = VK_API_VERSION_1_2;
+    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ici.pApplicationInfo = &app;
+    const char* layer = "VK_LAYER_KHRONOS_validation";
+    if (opt.validation) { ici.enabledLayerCount = 1; ici.ppEnabledLayerNames = &layer; }
+    VkResult r = f.vkCreateInstance(&ici, nullptr, &d->instance_);
+    if (r != VK_SUCCESS && opt.validation) { ici.enabledLayerCount = 0; r = f.vkCreateInstance(&ici, nullptr, &d->instance_); }
+    if (r != VK_SUCCESS) { why = std::string("vkCreateInstance: ") + ResultName(r); return nullptr; }
+    if (!LoadInstance(f, d->instance_, why)) return nullptr;
+
+    u32 n = 0;
+    f.vkEnumeratePhysicalDevices(d->instance_, &n, nullptr);
+    std::vector<VkPhysicalDevice> devs(n);
+    f.vkEnumeratePhysicalDevices(d->instance_, &n, devs.data());
+    int best = -1;
+    for (VkPhysicalDevice p : devs) {
+        VkPhysicalDeviceProperties pr;
+        f.vkGetPhysicalDeviceProperties(p, &pr);
+        if (pr.apiVersion < VK_API_VERSION_1_2) continue;
+        int rank = Rank(pr.deviceType);
+        if (!opt.prefer.empty() && std::strstr(pr.deviceName, opt.prefer.c_str())) rank += 100;
+        if (rank > best) { best = rank; d->phys_ = p; }
+    }
+    if (!d->phys_) { why = "no Vulkan 1.2 device"; return nullptr; }
+
+    VkPhysicalDeviceProperties pr;
+    f.vkGetPhysicalDeviceProperties(d->phys_, &pr);
+    Capabilities& c = d->caps_;
+    c.device_name = pr.deviceName;
+    c.api_version = pr.apiVersion;
+    c.vendor_id = pr.vendorID;
+    c.device_id = pr.deviceID;
+    c.type = pr.deviceType;
+    c.cpu = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+
+    // what the device supports
+    VkPhysicalDeviceVulkan12Features have12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceFeatures2 have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    have.pNext = &have12;
+    f.vkGetPhysicalDeviceFeatures2(d->phys_, &have);
+    // float controls and driver name (Vulkan 1.2 properties)
+    {
+        PFN_vkGetPhysicalDeviceProperties2 props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+            f.vkGetInstanceProcAddr(d->instance_, "vkGetPhysicalDeviceProperties2"));
+        if (props2) {
+            VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            p2.pNext = &p12;
+            props2(d->phys_, &p2);
+            c.driver_name = p12.driverName;
+            c.denorm_preserve32 = p12.shaderDenormPreserveFloat32;
+            c.denorm_flush32 = p12.shaderDenormFlushToZeroFloat32;
+            c.signed_zero_inf_nan32 = p12.shaderSignedZeroInfNanPreserveFloat32;
+        }
+    }
+    // Maxwell keeps denormals: ask for that where the driver can, else flushing where it can only
+    // flush, else nothing (the driver's choice).
+    c.denorm_mode = c.denorm_preserve32 ? shader::DenormMode::Preserve : c.denorm_flush32 ? shader::DenormMode::Flush : shader::DenormMode::Unspecified;
+
+    VkPhysicalDeviceFeatures want{};
+    const VkPhysicalDeviceFeatures& h = have.features;
+    want.geometryShader = c.geometry = h.geometryShader;
+    want.tessellationShader = c.tessellation = h.tessellationShader;
+    want.shaderInt64 = c.int64 = h.shaderInt64;
+    want.shaderImageGatherExtended = c.image_gather_extended = h.shaderImageGatherExtended;
+    want.imageCubeArray = c.image_cube_array = h.imageCubeArray;
+    want.independentBlend = c.independent_blend = h.independentBlend;
+    want.depthClamp = c.depth_clamp = h.depthClamp;
+    want.multiViewport = c.multi_viewport = h.multiViewport;
+    want.samplerAnisotropy = c.sampler_anisotropy = h.samplerAnisotropy;
+    want.logicOp = c.logic_op = h.logicOp;
+    want.fillModeNonSolid = c.fill_mode_non_solid = h.fillModeNonSolid;
+    want.wideLines = c.wide_lines = h.wideLines;
+    want.largePoints = c.large_points = h.largePoints;
+    want.shaderClipDistance = c.clip_distance = h.shaderClipDistance;
+    want.fragmentStoresAndAtomics = c.fragment_stores_and_atomics = h.fragmentStoresAndAtomics;
+    want.vertexPipelineStoresAndAtomics = c.vertex_stores_and_atomics = h.vertexPipelineStoresAndAtomics;
+    VkPhysicalDeviceVulkan12Features want12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    want12.bufferDeviceAddress = c.buffer_device_address = have12.bufferDeviceAddress;
+
+    u32 qn = 0;
+    f.vkGetPhysicalDeviceQueueFamilyProperties(d->phys_, &qn, nullptr);
+    std::vector<VkQueueFamilyProperties> qf(qn);
+    f.vkGetPhysicalDeviceQueueFamilyProperties(d->phys_, &qn, qf.data());
+    d->family_ = ~0u;
+    for (u32 i = 0; i < qn; ++i)
+        if ((qf[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) { d->family_ = i; break; }
+    if (d->family_ == ~0u) { why = "no queue family with graphics and compute"; return nullptr; }
+    const float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    qci.queueFamilyIndex = d->family_;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    dci.pNext = &want12;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    dci.pEnabledFeatures = &want;
+    r = f.vkCreateDevice(d->phys_, &dci, nullptr, &d->device_);
+    if (r != VK_SUCCESS) { why = std::string("vkCreateDevice: ") + ResultName(r); return nullptr; }
+    if (!LoadDevice(f, d->device_, why)) return nullptr;
+    f.vkGetDeviceQueue(d->device_, d->family_, 0, &d->queue_);
+    f.vkGetPhysicalDeviceMemoryProperties(d->phys_, &d->memory_);
+
+    VkCommandPoolCreateInfo cp{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    cp.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    cp.queueFamilyIndex = d->family_;
+    r = f.vkCreateCommandPool(d->device_, &cp, nullptr, &d->pool_);
+    if (r != VK_SUCCESS) { why = std::string("vkCreateCommandPool: ") + ResultName(r); return nullptr; }
+    VkCommandBufferAllocateInfo cba{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cba.commandPool = d->pool_;
+    cba.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cba.commandBufferCount = 1;
+    r = f.vkAllocateCommandBuffers(d->device_, &cba, &d->cmd_);
+    if (r != VK_SUCCESS) { why = std::string("vkAllocateCommandBuffers: ") + ResultName(r); return nullptr; }
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    r = f.vkCreateFence(d->device_, &fci, nullptr, &d->fence_);
+    if (r != VK_SUCCESS) { why = std::string("vkCreateFence: ") + ResultName(r); return nullptr; }
+    return d;
+}
+
+Device::~Device() {
+    if (device_) {
+        f_.vkDeviceWaitIdle(device_);
+        if (fence_) f_.vkDestroyFence(device_, fence_, nullptr);
+        if (pool_) f_.vkDestroyCommandPool(device_, pool_, nullptr);
+        f_.vkDestroyDevice(device_, nullptr);
+    }
+    if (instance_) f_.vkDestroyInstance(instance_, nullptr);
+}
+
+u32 Device::MemoryType(u32 bits, VkMemoryPropertyFlags want) const {
+    for (u32 i = 0; i < memory_.memoryTypeCount; ++i)
+        if ((bits & (1u << i)) && (memory_.memoryTypes[i].propertyFlags & want) == want) return i;
+    return ~0u;
+}
+
+bool Device::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host, Buffer& out, std::string& why) {
+    out = Buffer{};
+    out.size = size;
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = size;
+    bi.usage = usage;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    NEXUS_VK_TRY(f_.vkCreateBuffer(device_, &bi, nullptr, &out.buffer), "vkCreateBuffer");
+    VkMemoryRequirements req;
+    f_.vkGetBufferMemoryRequirements(device_, out.buffer, &req);
+    const VkMemoryPropertyFlags props = host ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    u32 type = MemoryType(req.memoryTypeBits, props);
+    if (type == ~0u && !host) type = MemoryType(req.memoryTypeBits, 0);
+    if (type == ~0u) { why = "no memory type for a buffer"; return false; }
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = type;
+    VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    const bool bda = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0;
+    if (bda) ai.pNext = &flags;
+    NEXUS_VK_TRY(f_.vkAllocateMemory(device_, &ai, nullptr, &out.memory), "vkAllocateMemory");
+    NEXUS_VK_TRY(f_.vkBindBufferMemory(device_, out.buffer, out.memory, 0), "vkBindBufferMemory");
+    if (host) NEXUS_VK_TRY(f_.vkMapMemory(device_, out.memory, 0, VK_WHOLE_SIZE, 0, &out.map), "vkMapMemory");
+    if (bda) {
+        VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        info.buffer = out.buffer;
+        out.address = f_.vkGetBufferDeviceAddress(device_, &info);
+    }
+    return true;
+}
+
+void Device::DestroyBuffer(Buffer& b) {
+    if (b.map) f_.vkUnmapMemory(device_, b.memory);
+    if (b.buffer) f_.vkDestroyBuffer(device_, b.buffer, nullptr);
+    if (b.memory) f_.vkFreeMemory(device_, b.memory, nullptr);
+    b = Buffer{};
+}
+
+bool Device::BeginOneTime(std::string& why) {
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    NEXUS_VK_TRY(f_.vkBeginCommandBuffer(cmd_, &begin), "vkBeginCommandBuffer");
+    return true;
+}
+
+bool Device::EndOneTime(std::string& why) {
+    NEXUS_VK_TRY(f_.vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd_;
+    NEXUS_VK_TRY(f_.vkQueueSubmit(queue_, 1, &si, fence_), "vkQueueSubmit");
+    NEXUS_VK_TRY(f_.vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    NEXUS_VK_TRY(f_.vkResetFences(device_, 1, &fence_), "vkResetFences");
+    NEXUS_VK_TRY(f_.vkResetCommandBuffer(cmd_, 0), "vkResetCommandBuffer");
+    return true;
+}
+
+} // namespace nexus::gpu::vk
