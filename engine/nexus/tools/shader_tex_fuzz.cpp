@@ -109,7 +109,7 @@ struct Gen {
     void One() {
         const u32 h = Rand(6);
         const Fixture& f = kFixtures[h];
-        const u32 choice = Rand(7);
+        const u32 choice = Rand(9);
         u32 layer;
         if (f.depth) { // comparisons: TEXS 2D DC (lz), TLD4S DC, TEX DC (lz), TLD4 DC
             const std::vector<u32> c = Coords(h, 0, layer);
@@ -193,6 +193,54 @@ struct Gen {
             if (f.dim == ir::TexDim::Cube) return; // cube gather footprints cross faces at edges: not exact; skipped
             Vector(ag, {});
             a.Emit(Tld4(Rand(4), false, mask, f, Dest(), 0, 8, h));
+            return;
+        }
+        case 7: { // offsets: TEX (level zero or explicit) on 1D/2D/2D array/3D, TLDS 2D, TLD4S 2D, TLD4 2D
+            if (f.dim == ir::TexDim::Cube) return;
+            auto pack = [&](u32 bits) { // random offsets in range for the texture's dimensions
+                u32 v = 0;
+                for (u32 k = 0; k < ir::TexCoords(f.dim); ++k) { const i32 o = static_cast<i32>(Rand(8)) - 4; v |= (static_cast<u32>(o) & ((1u << bits) - 1)) << (bits * k); }
+                return v;
+            };
+            const u32 kind = Rand(4);
+            if (kind == 0 || f.dim != ir::TexDim::D2 || f.array) {
+                const std::vector<u32> c = Coords(h, l, layer);
+                std::vector<u32> ag;
+                if (f.array) ag.push_back(layer);
+                ag.insert(ag.end(), c.begin(), c.end());
+                std::vector<u32> bg;
+                if (l) bg.push_back(B(static_cast<float>(l)));
+                bg.push_back(pack(4));
+                Vector(ag, bg);
+                a.Emit(TexV(l ? 3 : 1, false, mask, f, Dest(), 0, 8, h) | (u64{1} << 54));
+            } else if (kind == 1) { // TLDS 2D LZ AOFFI: fetch a texel 4 away from the edges
+                const u32 x = 4 + Rand(f.w - 8 > 0 ? f.w - 8 : 1), y = 4 + Rand(f.h - 8 > 0 ? f.h - 8 : 1);
+                Scalar({x, y, pack(4)});
+                a.Emit(Tlds(4, Rand(8), Dest(), 0, 8, RZ, h));
+            } else if (kind == 2) {
+                const std::vector<u32> c = Coords(h, 0, layer);
+                Scalar({c[0], c[1], pack(8)});
+                const u32 d = Dest();
+                a.Emit(Tld4s(Rand(4), false, d, 0, 8, d + 2, h) | (u64{1} << 51));
+            } else {
+                const std::vector<u32> c = Coords(h, 0, layer);
+                Vector(c, {pack(8)});
+                a.Emit(Tld4(Rand(4), false, mask, f, Dest(), 0, 8, h) | (u64{1} << 54));
+            }
+            return;
+        }
+        case 8: { // TXD with zero gradients (level 0) on 1D, 2D and 2D arrays, sometimes with offsets
+            if (f.dim == ir::TexDim::D3 || f.dim == ir::TexDim::Cube) return;
+            const std::vector<u32> c = Coords(h, 0, layer);
+            const bool aoffi = Rand(2);
+            std::vector<u32> ag = c;
+            if (f.array || aoffi) {
+                u32 off = 0;
+                if (aoffi) for (u32 k = 0; k < ir::TexCoords(f.dim); ++k) off |= (static_cast<u32>(static_cast<i32>(Rand(9)) - 4) & 0xF) << (4 * k);
+                ag.push_back((off << 16) | layer);
+            }
+            Vector(ag, std::vector<u32>(2 * ir::TexCoords(f.dim), 0u));
+            a.Emit((u64{0xde38} << 48) | (u64{h} << 36) | (u64{aoffi} << 35) | (u64{mask} << 31) | (u64{DimCode(f.dim)} << 29) | (u64{f.array} << 28) | (u64{8} << 20) | (u64{0} << 8) | Dest() | PT);
             return;
         }
         default: { // TXQ: width, height and levels of a sampled 2D texture; plus depth for 3D, layers for arrays

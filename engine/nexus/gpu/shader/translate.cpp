@@ -817,11 +817,14 @@ public:
         return true;
     }
     // Emits the operation; args: coordinates then the optional ones in TexInfo's order.
-    u32 EmitTex(TexInfo t, const std::vector<u32>& coords, std::optional<u32> layer, std::optional<u32> lod, std::optional<u32> dref) {
+    u32 EmitTex(TexInfo t, const std::vector<u32>& coords, std::optional<u32> layer, std::optional<u32> lod, std::optional<u32> dref,
+                std::optional<u32> offset = std::nullopt, const std::vector<u32>& grads = {}) {
         std::vector<u32> a = coords;
         if (layer) { t.array_arg = static_cast<i8>(a.size()); a.push_back(U(Emit(Opcode::And, Type::U32, {U(*layer), ImmU(0xFFFF)}))); }
         if (lod) { t.lod_arg = static_cast<i8>(a.size()); a.push_back(*lod); }
         if (dref) { t.dref_arg = static_cast<i8>(a.size()); a.push_back(F(*dref)); }
+        if (offset) { t.offset_arg = static_cast<i8>(a.size()); a.push_back(U(*offset)); }
+        if (!grads.empty()) { t.grad_arg = static_cast<i8>(a.size()); for (u32 g : grads) a.push_back(F(g)); }
         p_.tex.push_back(t);
         Inst in;
         in.op = Opcode::Tex;
@@ -919,7 +922,6 @@ public:
         auto it = modes.find(mode);
         if (it == modes.end()) return Unsupported("TLDS mode " + std::to_string(mode));
         const M m = it->second;
-        if (m.aoffi) return Unsupported("texel offsets");
         if (m.ms) return Unsupported("multisample fetch");
         TexInfo t;
         t.kind = TexKind::Fetch; t.dim = m.dim; t.array = m.array; t.lod = m.ll ? TexLod::Explicit : TexLod::Zero; t.handle = insn_.Bits(36, 13);
@@ -931,27 +933,31 @@ public:
             const u32 ra = insn_.Bits(8, 8), rb = insn_.Bits(20, 8);
             src = {RegAt(ra, 0), RegAt(rb, 0), RegAt(rb, 1)};
         } else {
-            src = ScalarSources(nc + (m.ll ? 1 : 0));
+            src = ScalarSources(nc + (m.ll ? 1 : 0) + (m.aoffi ? 1 : 0));
         }
         size_t k = 0;
-        std::optional<u32> layer, lod;
+        std::optional<u32> layer, lod, offset;
         if (m.array) layer = src[k++];
         std::vector<u32> coords;
         for (u32 c = 0; c < nc; ++c) coords.push_back(U(src[k++]));
         if (m.ll) lod = U(src[k++]);
-        ScalarResults(EmitTex(t, coords, layer, lod, std::nullopt), comps);
+        if (m.aoffi) offset = src[k++];
+        ScalarResults(EmitTex(t, coords, layer, lod, std::nullopt, offset), comps);
         return true;
     }
     bool Tld4s() {
-        if (insn_.Bit(51)) return Unsupported("texel offsets");
+        const bool aoffi = insn_.Bit(51);
         TexInfo t;
         t.kind = TexKind::Gather; t.dim = TexDim::D2; t.shadow = insn_.Bit(50); t.gather_comp = static_cast<u8>(insn_.Bits(52, 2));
         t.handle = insn_.Bits(36, 13);
         if (!TexCommon(t, false, insn_.Bit(55))) return false;
-        const std::vector<u32> src = ScalarSources(t.shadow ? 3 : 2);
-        std::optional<u32> dref;
-        if (t.shadow) dref = src[2];
-        ScalarResults(EmitTex(t, {F(src[0]), F(src[1])}, std::nullopt, std::nullopt, dref), {0, 1, 2, 3});
+        // sources: x, y, [offset], [depth reference]
+        const std::vector<u32> src = ScalarSources(2 + (aoffi ? 1 : 0) + (t.shadow ? 1 : 0));
+        std::optional<u32> dref, offset;
+        size_t k = 2;
+        if (aoffi) offset = src[k++];
+        if (t.shadow) dref = src[k++];
+        ScalarResults(EmitTex(t, {F(src[0]), F(src[1])}, std::nullopt, std::nullopt, dref, offset), {0, 1, 2, 3});
         return true;
     }
     // Vector forms (TEX, TLD, TLD4, TXQ): ra, ra+1, ... hold [layer] and the coordinates; rb,
@@ -973,7 +979,7 @@ public:
         return true;
     }
     bool Tex() {
-        if (insn_.Bit(54)) return Unsupported("texel offsets");
+        const bool aoffi = insn_.Bit(54);
         const u32 lodm = insn_.Bits(55, 3);
         if (lodm > 3) return Unsupported("LOD mode " + std::to_string(lodm) + " (with clamp)");
         TexInfo t;
@@ -984,18 +990,20 @@ public:
         if (t.shadow && mask != 1) return Unsupported("depth-compare results other than the first component");
         if (t.dim == TexDim::D3 && t.array) return Unsupported("3D array texture");
         if (!TexCommon(t, insn_.Bit(35), false)) return false;
+        if (aoffi && t.dim == TexDim::Cube) return Unsupported("texel offsets on a cube texture");
         const bool has_lod = t.lod == TexLod::Bias || t.lod == TexLod::Explicit;
         std::vector<u32> coords, rest;
-        std::optional<u32> layer, lod, dref;
-        VectorCommon(t, coords, layer, rest, (has_lod ? 1 : 0) + (t.shadow ? 1 : 0), true);
+        std::optional<u32> layer, lod, dref, offset;
+        VectorCommon(t, coords, layer, rest, (has_lod ? 1 : 0) + (aoffi ? 1 : 0) + (t.shadow ? 1 : 0), true);
         size_t k = 0;
         if (has_lod) lod = F(rest[k++]);
+        if (aoffi) offset = rest[k++];
         if (t.shadow) dref = rest[k++];
-        VectorResults(EmitTex(t, coords, layer, lod, dref), mask);
+        VectorResults(EmitTex(t, coords, layer, lod, dref, offset), mask);
         return true;
     }
     bool Tld() {
-        if (insn_.Bit(35)) return Unsupported("texel offsets");
+        const bool aoffi = insn_.Bit(35);
         if (insn_.Bit(50)) return Unsupported("multisample fetch");
         if (insn_.Bit(54)) return Unsupported("TLD.CL");
         TexInfo t;
@@ -1005,26 +1013,56 @@ public:
         if (t.dim == TexDim::D3 && t.array) return Unsupported("3D array texture");
         if (!TexCommon(t, false, false)) return false;
         std::vector<u32> coords, rest;
-        std::optional<u32> layer, lod;
-        VectorCommon(t, coords, layer, rest, t.lod == TexLod::Explicit ? 1 : 0, false);
-        if (t.lod == TexLod::Explicit) lod = U(rest[0]);
-        VectorResults(EmitTex(t, coords, layer, lod, std::nullopt), insn_.Bits(31, 4));
+        std::optional<u32> layer, lod, offset;
+        VectorCommon(t, coords, layer, rest, (t.lod == TexLod::Explicit ? 1 : 0) + (aoffi ? 1 : 0), false);
+        size_t k = 0;
+        if (t.lod == TexLod::Explicit) lod = U(rest[k++]);
+        if (aoffi) offset = rest[k++];
+        VectorResults(EmitTex(t, coords, layer, lod, std::nullopt, offset), insn_.Bits(31, 4));
         return true;
     }
     bool Tld4() {
-        if (insn_.Bits(54, 2)) return Unsupported("texel offsets");
+        if (insn_.Bit(55)) return Unsupported("four texel offsets (PTP)");
+        const bool aoffi = insn_.Bit(54);
         TexInfo t;
         t.kind = TexKind::Gather; t.dim = VecDim(); t.array = insn_.Bit(28); t.shadow = insn_.Bit(50);
         t.gather_comp = static_cast<u8>(insn_.Bits(56, 2)); t.handle = insn_.Bits(36, 13);
         if (t.dim != TexDim::D2 && t.dim != TexDim::Cube) return Unsupported("gather from a 1D or 3D texture");
         if (!TexCommon(t, insn_.Bit(35), false)) return false;
+        if (aoffi && t.dim == TexDim::Cube) return Unsupported("texel offsets on a cube texture");
         std::vector<u32> coords, rest;
-        std::optional<u32> layer, dref;
-        VectorCommon(t, coords, layer, rest, t.shadow ? 1 : 0, true);
-        if (t.shadow) dref = rest[0];
-        VectorResults(EmitTex(t, coords, layer, std::nullopt, dref), insn_.Bits(31, 4));
+        std::optional<u32> layer, dref, offset;
+        VectorCommon(t, coords, layer, rest, (aoffi ? 1 : 0) + (t.shadow ? 1 : 0), true);
+        size_t k = 0;
+        if (aoffi) offset = rest[k++];
+        if (t.shadow) dref = rest[k++];
+        VectorResults(EmitTex(t, coords, layer, std::nullopt, dref, offset), insn_.Bits(31, 4));
         return true;
     }
+
+    // TXD (explicit gradients): ra, ra+1, ... hold the coordinates, then (arrays) the layer with the
+    // offsets in its upper 16 bits, or (offsets without an array) the offsets << 16; rb, rb+1, ...
+    // hold d/dx and d/dy of each coordinate in turn (nouveau's GM107 layout).
+    bool Txd() {
+        TexInfo t;
+        t.kind = TexKind::Sample; t.dim = VecDim(); t.array = insn_.Bit(28); t.lod = TexLod::Grad; t.handle = insn_.Bits(36, 13);
+        const bool aoffi = insn_.Bit(35);
+        if (t.dim == TexDim::D3 || t.dim == TexDim::Cube) return Unsupported("TXD on a 3D or cube texture");
+        if (!TexCommon(t, false, false)) return false;
+        const u32 ra = insn_.Bits(8, 8), rb = insn_.Bits(20, 8), nc = TexCoords(t.dim);
+        std::vector<u32> coords, grads;
+        for (u32 c = 0; c < nc; ++c) coords.push_back(F(RegAt(ra, c)));
+        std::optional<u32> layer, offset;
+        if (t.array || aoffi) {
+            const u32 w = RegAt(ra, nc);
+            if (t.array) layer = w;
+            if (aoffi) offset = Emit(Opcode::ShrU, Type::U32, {w, ImmU(16)});
+        }
+        for (u32 c = 0; c < 2 * nc; ++c) grads.push_back(RegAt(rb, c));
+        VectorResults(EmitTex(t, coords, layer, std::nullopt, std::nullopt, offset, grads), insn_.Bits(31, 4));
+        return true;
+    }
+
     bool Txq() {
         const u32 query = insn_.Bits(22, 6);
         if (query != 1) return Unsupported("TXQ query " + std::to_string(query) + " (only the dimensions are translated)");
@@ -1455,6 +1493,7 @@ public:
         case Op::TLD: return Tld();
         case Op::TLD4: return Tld4();
         case Op::TXQ: return Txq();
+        case Op::TXD: return Txd();
         default: return Unsupported("not translated yet");
         }
     }

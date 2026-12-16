@@ -33,7 +33,7 @@ enum SpvOp : u32 {
     OpImageDrefGather = 97, OpImage = 100, OpImageQuerySizeLod = 103, OpImageQueryLevels = 106,
     OpConstantNull = 46, OpEmitVertex = 218, OpEndPrimitive = 219, OpControlBarrier = 224, OpUMulExtended = 151, OpSMulExtended = 152, OpDPdxFine = 210, OpDPdyFine = 211,
 };
-enum : u32 { CapSampled1D = 43, CapSampledCubeArray = 45, CapImageQuery = 50, ScUniformConstant = 0, ImgBias = 1, ImgLod = 2,
+enum : u32 { CapSampled1D = 43, CapSampledCubeArray = 45, CapImageQuery = 50, CapImageGatherExtended = 25, ScUniformConstant = 0, ImgBias = 1, ImgLod = 2, ImgGrad = 4, ImgOffset = 0x10,
              BuiltInFragDepth = 22, ModeDepthReplacing = 12, BuiltInWorkgroupId = 26, BuiltInFrontFacing = 17, CapGeometry = 2, ModelGeometry = 3, ModeInvocations = 0, ModeInputPoints = 19,
              ModeInputLines = 20, ModeInputLinesAdjacency = 21, ModeTriangles = 22, ModeInputTrianglesAdjacency = 23, ModeOutputVertices = 26,
              ModeOutputPoints = 27, ModeOutputLineStrip = 28, ModeOutputTriangleStrip = 29, BuiltInPrimitiveId = 7, BuiltInInvocationId = 8,
@@ -394,12 +394,25 @@ public:
             for (u32& x : c) x = Op(OpBitcast, ft, {x});
             return Op(OpCompositeConstruct, v4f, {c[0], c[1], c[2], c[3]});
         }
+        // texel offsets: signed fields of the packed register (4 bits; 8 for gather)
+        auto offset_vec = [&]() -> u32 {
+            const u32 bits = t.kind == ir::TexKind::Gather ? 8 : 4;
+            const u32 n = nc;
+            std::vector<u32> c;
+            for (u32 k = 0; k < n; ++k) {
+                const u32 up = Op(OpShiftLeftLogical, m.U32(), {A(t.offset_arg), m.ConstU(32 - bits * (k + 1))});
+                c.push_back(Op(OpShiftRightArithmetic, it, {Op(OpBitcast, it, {up}), m.ConstU(32 - bits)}));
+            }
+            caps_.insert(CapImageGatherExtended); // a non-constant Offset operand
+            return Vector(it, c);
+        };
         if (t.kind == ir::TexKind::Fetch) {
             std::vector<u32> c;
             for (u32 k = 0; k < nc; ++k) c.push_back(Op(OpBitcast, it, {A(static_cast<int>(k))}));
             if (t.array_arg >= 0) c.push_back(Op(OpBitcast, it, {A(t.array_arg)}));
             const u32 img = Op(OpImage, img_t, {si});
             const u32 lod = t.lod_arg >= 0 ? Op(OpBitcast, it, {A(t.lod_arg)}) : m.Const(it, 0);
+            if (t.offset_arg >= 0) return OpV(OpImageFetch, v4f, {img, Vector(it, c), ImgLod | ImgOffset, lod, offset_vec()});
             return OpV(OpImageFetch, v4f, {img, Vector(it, c), ImgLod, lod});
         }
         std::vector<u32> c;
@@ -407,19 +420,30 @@ public:
         if (t.array_arg >= 0) c.push_back(Op(OpConvertUToF, ft, {A(t.array_arg)}));
         const u32 coord = Vector(ft, c);
         if (t.kind == ir::TexKind::Gather) {
-            if (t.shadow) return Op(OpImageDrefGather, v4f, {si, coord, A(t.dref_arg)});
-            return Op(OpImageGather, v4f, {si, coord, m.ConstU(t.gather_comp)});
+            std::vector<u32> args{si, coord, t.shadow ? A(t.dref_arg) : m.ConstU(t.gather_comp)};
+            if (t.offset_arg >= 0) { args.push_back(ImgOffset); args.push_back(offset_vec()); }
+            return OpV(t.shadow ? OpImageDrefGather : OpImageGather, v4f, args);
         }
         // sampling: implicit level (and bias) only in pixel shaders; elsewhere level 0
         std::vector<u32> args{si, coord};
         if (t.shadow) args.push_back(A(t.dref_arg));
         bool implicit = false;
+        u32 mask = 0;
+        std::vector<u32> ops;
         switch (t.lod) {
-        case ir::TexLod::Implicit: if (frag) implicit = true; else { args.push_back(ImgLod); args.push_back(m.ConstF(0.0f)); } break;
-        case ir::TexLod::Zero: args.push_back(ImgLod); args.push_back(m.ConstF(0.0f)); break;
-        case ir::TexLod::Bias: implicit = true; args.push_back(ImgBias); args.push_back(A(t.lod_arg)); break;
-        case ir::TexLod::Explicit: args.push_back(ImgLod); args.push_back(A(t.lod_arg)); break;
+        case ir::TexLod::Implicit: if (frag) implicit = true; else { mask |= ImgLod; ops.push_back(m.ConstF(0.0f)); } break;
+        case ir::TexLod::Zero: mask |= ImgLod; ops.push_back(m.ConstF(0.0f)); break;
+        case ir::TexLod::Bias: implicit = true; mask |= ImgBias; ops.push_back(A(t.lod_arg)); break;
+        case ir::TexLod::Explicit: mask |= ImgLod; ops.push_back(A(t.lod_arg)); break;
+        case ir::TexLod::Grad: {
+            std::vector<u32> dx, dy;
+            for (u32 k = 0; k < nc; ++k) { dx.push_back(A(t.grad_arg + static_cast<int>(2 * k))); dy.push_back(A(t.grad_arg + static_cast<int>(2 * k + 1))); }
+            mask |= ImgGrad; ops.push_back(Vector(ft, dx)); ops.push_back(Vector(ft, dy));
+            break;
         }
+        }
+        if (t.offset_arg >= 0) { mask |= ImgOffset; ops.push_back(offset_vec()); }
+        if (mask) { args.push_back(mask); args.insert(args.end(), ops.begin(), ops.end()); }
         if (t.shadow) {
             const u32 d = OpV(implicit ? OpImageSampleDrefImplicitLod : OpImageSampleDrefExplicitLod, ft, args);
             return Op(OpCompositeConstruct, v4f, {d, m.ConstF(0.0f), m.ConstF(0.0f), m.ConstF(0.0f)});

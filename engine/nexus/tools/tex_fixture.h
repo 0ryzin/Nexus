@@ -75,13 +75,18 @@ inline std::array<u32, 4> Evaluate(const ir::TexInfo& t, const u32* a) {
         r[3] = fx.levels;
         return r;
     }
-    u32 level = 0;
+    i32 off[3] = {0, 0, 0}; // texel offsets: signed 4-bit fields (8-bit for gather)
+    if (t.offset_arg >= 0) {
+        const u32 bits = t.kind == ir::TexKind::Gather ? 8 : 4, v = a[t.offset_arg];
+        for (u32 k = 0; k < 3; ++k) off[k] = static_cast<i32>(v << (32 - bits * (k + 1))) >> (32 - bits);
+    }
+    u32 level = 0; // (gradients: the generator passes zero ones, which select level 0)
     if (t.lod == ir::TexLod::Explicit) level = t.kind == ir::TexKind::Fetch ? a[t.lod_arg] : static_cast<u32>(std::lround(F(a[t.lod_arg])));
     const u32 w = LevelSize(fx.w, level), h = LevelSize(fx.h, level), dd = fx.dim == ir::TexDim::D3 ? LevelSize(fx.d, level) : fx.d;
     const u32 layer = t.array_arg >= 0 ? std::min(a[t.array_arg], fx.d - 1) : 0;
     auto texel = [&](u32 x, u32 y, u32 z, u32 c) { return Texel(t.handle, level, x, y, z, c); };
     if (t.kind == ir::TexKind::Fetch) {
-        const u32 x = a[0], y = fx.dim == ir::TexDim::D1 ? 0 : a[1], z = fx.dim == ir::TexDim::D3 ? a[2] : layer;
+        const u32 x = a[0] + off[0], y = fx.dim == ir::TexDim::D1 ? 0 : a[1] + off[1], z = fx.dim == ir::TexDim::D3 ? a[2] + off[2] : layer;
         for (u32 c = 0; c < 4; ++c) r[c] = B(texel(x, y, z, c));
         return r;
     }
@@ -92,14 +97,14 @@ inline std::array<u32, 4> Evaluate(const ir::TexInfo& t, const u32* a) {
     if (fx.dim == ir::TexDim::D3) rr = F(a[2]);
     auto cmp = [&](float tex) { return t.shadow ? B(F(a[t.dref_arg]) <= tex ? 1.0f : 0.0f) : B(tex); };
     if (t.kind == ir::TexKind::Gather) { // the 2x2 footprint: (i0, j1), (i1, j1), (i1, j0), (i0, j0)
-        const i32 i0 = static_cast<i32>(std::floor(s * static_cast<float>(w) - 0.5f)), j0 = static_cast<i32>(std::floor(tt * static_cast<float>(h) - 0.5f));
+        const i32 i0 = static_cast<i32>(std::floor(s * static_cast<float>(w) - 0.5f)) + off[0], j0 = static_cast<i32>(std::floor(tt * static_cast<float>(h) - 0.5f)) + off[1];
         const i32 is[4] = {i0, i0 + 1, i0 + 1, i0}, js[4] = {j0 + 1, j0 + 1, j0, j0};
         for (u32 k = 0; k < 4; ++k) r[k] = cmp(texel(Clamp(is[k], w), Clamp(js[k], h), z, t.shadow ? 0 : t.gather_comp));
         return r;
     }
-    const u32 x = Clamp(static_cast<i32>(std::floor(s * static_cast<float>(w))), w);
-    const u32 y = fx.dim == ir::TexDim::D1 ? 0 : Clamp(static_cast<i32>(std::floor(tt * static_cast<float>(h))), h);
-    if (fx.dim == ir::TexDim::D3) z = Clamp(static_cast<i32>(std::floor(rr * static_cast<float>(dd))), dd);
+    const u32 x = Clamp(static_cast<i32>(std::floor(s * static_cast<float>(w))) + off[0], w);
+    const u32 y = fx.dim == ir::TexDim::D1 ? 0 : Clamp(static_cast<i32>(std::floor(tt * static_cast<float>(h))) + off[1], h);
+    if (fx.dim == ir::TexDim::D3) z = Clamp(static_cast<i32>(std::floor(rr * static_cast<float>(dd))) + off[2], dd);
     if (t.shadow) { r[0] = cmp(texel(x, y, z, 0)); return r; }
     for (u32 c = 0; c < 4; ++c) r[c] = B(texel(x, y, z, c));
     return r;

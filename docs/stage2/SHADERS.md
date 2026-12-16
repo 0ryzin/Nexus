@@ -172,12 +172,13 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | IPA | | pixel shaders: FragCoord, generic inputs per header interpolation, pass/multiply/constant, centroid, .SAT | .SC, offset, indexed |
 | LDC | | 8/16/32/64-bit, index register, out of range reads 0 | addressing modes IL/IS/ISL |
 | DEPBAR | | (no effect for one thread) | |
+| TXD | | 1D/2D and 2D arrays, explicit gradients, offsets (in the layer register's upper half) | 3D and cube (nouveau emulates those with TEX), bindless |
 | TEXS | | 14 modes (1D/2D/3D/cube/2D array, implicit/zero/explicit level, depth compare), component selections, two destinations | half-precision results (bit 59 clear) |
-| TLDS | | 1D/2D/3D, 2D array, level zero or explicit | offsets, multisample |
-| TLD4S | | 2D gather, component, depth compare | offsets, half precision |
-| TEX | | 1D/2D/3D/cube, arrays, implicit/zero/bias/explicit level, depth compare, mask | offsets, level clamp (LBA/LLA), TEX.B (bindless) |
-| TLD | | 1D/2D/3D, arrays, level zero or explicit, mask | offsets, multisample, .CL, cube |
-| TLD4 | | 2D/cube gather, arrays, component, depth compare, mask | offsets (one or four) |
+| TLDS | | 1D/2D/3D, 2D array, level zero or explicit, offsets | multisample |
+| TLD4S | | 2D gather, component, depth compare, offset | half precision |
+| TEX | | 1D/2D/3D/cube, arrays, implicit/zero/bias/explicit level, depth compare, mask, offsets (not cube) | level clamp (LBA/LLA), TEX.B (bindless) |
+| TLD | | 1D/2D/3D, arrays, level zero or explicit, mask, offsets | multisample, .CL, cube |
+| TLD4 | | 2D/cube gather, arrays, component, depth compare, mask, one offset | four offsets (PTP) |
 | TXQ | | dimensions (width, height, depth/layers, levels) of a texture the program also samples | other queries, textures it does not sample, components the texture does not have |
 
 Next in order (from the real-sample report, below): global memory (LDG/STG/ATOM: needs the
@@ -247,6 +248,11 @@ layouts come from nouveau's Maxwell code generator (Mesa, MIT; read in UAM's cop
 5a5afc2, `nv50_ir_ra.cpp` `handleScalarTexGM107`, `nv50_ir_lowering_nvc0.cpp` `handleTEX`): its
 register constraints are what the hardware requires; the facts only, no code. Checked: each
 encoding with envydis, the routing by known cases (`test_shader_textures`, 70 checks).
+
+Offsets: one register in the operand list between the level and the depth reference, with
+signed 4-bit fields (x, y, z) or, for gather, 8-bit fields (nouveau's handleTEX); TXD keeps them in
+the upper half of the layer register. SPIR-V: a non-constant Offset operand (capability
+ImageGatherExtended, the device feature shaderImageGatherExtended).
 
 Levels: an implicit level outside pixel shaders (no derivatives) is sampled at level 0 and noted;
 a bias outside pixel shaders is refused. Implicit-level sampling inside the dispatch loop relies

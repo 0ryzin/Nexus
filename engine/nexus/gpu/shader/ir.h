@@ -81,7 +81,7 @@ enum class TexKind : u8 {
     Gather,    // the gather_comp component of the 2x2 footprint; result: four floats
     QuerySize, // width, height, depth or layers (integers, as many as the image has), levels in w
 };
-enum class TexLod : u8 { Implicit, Zero, Bias, Explicit };
+enum class TexLod : u8 { Implicit, Zero, Bias, Explicit, Grad };
 struct TexInfo {
     TexKind kind = TexKind::Sample;
     TexDim dim = TexDim::D2;
@@ -94,6 +94,10 @@ struct TexInfo {
     // QuerySize), then, where present, at these positions: the array layer (U32, low 16 bits), the
     // level or bias (F32; U32 integer for Fetch and QuerySize), the depth reference (F32).
     i8 array_arg = -1, lod_arg = -1, dref_arg = -1;
+    // Texel offsets: one register, signed fields of 4 bits (x 3:0, y 7:4, z 11:8) or, for Gather,
+    // 8 bits (x 7:0, y 15:8). Gradients (TexLod::Grad): d/dx and d/dy of each coordinate, in the
+    // order dx0, dy0, dx1, dy1 (F32).
+    i8 offset_arg = -1, grad_arg = -1;
 };
 inline u32 TexCoords(TexDim d) { return d == TexDim::D1 ? 1 : d == TexDim::D2 ? 2 : 3; }
 // How the program uses one texture handle (the image type it needs).

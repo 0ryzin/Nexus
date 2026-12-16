@@ -221,12 +221,39 @@ int main() {
     }
     // ---- refusals ----
     CHECK(Refused(Build({Texs(1, 0, 4, 2, 3, RZ, 1, false)}), "half-precision"), "texs f16");
-    CHECK(Refused(Build({TexV(0, false, 1, 1, false, 4, 2, 8, 1) | (u64{1} << 54)}), "texel offsets"), "tex aoffi");
+    { // offsets: TEX 2D explicit level + offset (rb: level, offset), TLDS 2D LZ AOFFI ((x, y), offset),
+      // TLD4S AOFFI + DC ((x, y), (offset, reference)), TLD4 single offset
+        const ir::Program p = Build({TexV(3, false, 1, 1, false, 20, 2, 8, 1) | (u64{1} << 54), Tlds(4, 0, 21, 2, 8, RZ, 2),
+                                     Tld4s(0, true, 22, 2, 8, RZ, 3) | (u64{1} << 51), Tld4(0, false, 1, 1, false, 24, 2, 8, 4) | (u64{1} << 54)});
+        ir::ThreadState s; Fill(s); std::vector<Request> q;
+        CHECK(Run(p, s, q) && q.size() == 4, "offset forms translate");
+        if (q.size() == 4) {
+            CHECK(q[0].info.offset_arg == 3 && q[0].args == (std::vector<u32>{0x1002, 0x1003, 0x1008, 0x1009}), "tex: level then offset");
+            CHECK(q[1].info.offset_arg == 2 && q[1].args == (std::vector<u32>{0x1002, 0x1003, 0x1008}), "tlds: offset in rb");
+            CHECK(q[2].info.offset_arg == 3 && q[2].info.dref_arg == 2 && q[2].args == (std::vector<u32>{0x1002, 0x1003, 0x1009, 0x1008}), "tld4s: offset then reference");
+            CHECK(q[3].info.offset_arg == 2 && q[3].args == (std::vector<u32>{0x1002, 0x1003, 0x1008}), "tld4: offset in rb");
+        }
+        Spirv("offsets", p);
+        CHECK(Refused(Build({Tld4(0, false, 1, 1, false, 24, 2, 8, 4) | (u64{1} << 55)}), "four texel offsets"), "tld4 ptp refused");
+        CHECK(Refused(Build({TexV(0, false, 1, 3, false, 4, 2, 8, 1) | (u64{1} << 54)}), "cube"), "offsets on a cube refused");
+    }
+    { // TXD: coordinates in ra..; (array) layer with offsets << 16; rb..: dx0, dy0, dx1, dy1
+        auto txd = [](bool aoffi, u32 mask, u32 dim, bool array, u32 rd, u32 ra, u32 rb, u32 h) {
+            return (u64{0xde38} << 48) | (u64{h} << 36) | (u64{aoffi} << 35) | (u64{mask} << 31) | (u64{dim} << 29) | (u64{array} << 28) | (u64{rb} << 20) | (u64{ra} << 8) | rd | PT; };
+        const ir::Program p = Build({txd(false, 0xF, 1, false, 20, 2, 8, 1), txd(true, 0x1, 1, true, 30, 2, 8, 2)});
+        ir::ThreadState s; Fill(s); s.r[4] = 0x00350002; std::vector<Request> q;
+        CHECK(Run(p, s, q) && q.size() == 2, "txd translates");
+        if (q.size() == 2) {
+            CHECK(q[0].info.lod == TexLod::Grad && q[0].info.grad_arg == 2 && q[0].args == (std::vector<u32>{0x1002, 0x1003, 0x1008, 0x1009, 0x100a, 0x100b}), "txd 2d operands");
+            CHECK(q[1].info.array && q[1].args == (std::vector<u32>{0x1002, 0x1003, 2, 0x35, 0x1008, 0x1009, 0x100a, 0x100b}), "txd array: layer low 16, offsets high 16");
+        }
+        Spirv("txd", p);
+        CHECK(Refused(Build({txd(false, 0xF, 2, false, 20, 2, 8, 1)}), "3D or cube"), "txd 3d refused");
+    }
     CHECK(Refused(Build({TexV(6, false, 1, 1, false, 4, 2, 8, 1)}), "with clamp"), "tex lba");
     CHECK(Refused(Build({TexV(2, false, 1, 1, false, 4, 2, 8, 1)}), "LOD bias outside a pixel shader"), "bias in compute");
     CHECK(Refused(Build({Tlds(6, 0, 4, 2, 3, RZ, 1)}), "multisample"), "tlds ms");
-    CHECK(Refused(Build({Tlds(4, 0, 4, 2, 3, RZ, 1)}), "texel offsets"), "tlds aoffi");
-    CHECK(Refused(Build({Tld4s(0, false, 4, 2, 3, RZ, 1) | (u64{1} << 51)}), "texel offsets"), "tld4s aoffi");
+
     CHECK(Refused(Build({Texs(1, 0, 4, 2, 3, RZ, 1), Texs(10, 0, 4, 2, 3, RZ, 1)}), "two different image types"), "handle used as 2D and 3D");
     CHECK(Refused(Build({Texs(4, 4, 4, 2, 8, RZ, 1)}), "depth-compare results"), "texs dc rg");
     CHECK(Refused(Build({Texs(14, 0, 4, 2, 3, RZ, 1)}), "TEXS mode 14"), "texs mode 14");
