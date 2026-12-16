@@ -74,6 +74,9 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
             case Opcode::FRsq: setf(id, 1.0f / std::sqrt(f(a0))); break;
             case Opcode::FLog2: setf(id, std::log2(f(a0))); break;
             case Opcode::FSqrt: setf(id, std::sqrt(f(a0))); break;
+            case Opcode::FSin: setf(id, std::sin(f(a0))); break;
+            case Opcode::FCos: setf(id, std::cos(f(a0))); break;
+            case Opcode::FExp2: setf(id, std::exp2(f(a0))); break;
             case Opcode::FCmp: v[id] = EvalFcmp(in.imm, f(a0), f(a1)); break;
             case Opcode::IAdd: v[id] = v[a0] + v[a1]; break;
             case Opcode::INeg: v[id] = 0u - v[a0]; break;
@@ -131,10 +134,14 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
             case Opcode::GetCbuf: t[id] = worst ? Arbitrary : Exact; break;
             case Opcode::FAdd: case Opcode::FMul: case Opcode::FFma: case Opcode::FRcp: case Opcode::FRsq: case Opcode::FLog2:
             case Opcode::FSqrt: case Opcode::FMin: case Opcode::FMax: case Opcode::FRound: case Opcode::CvtSToF: case Opcode::CvtUToF:
+            case Opcode::FSin: case Opcode::FCos: case Opcode::FExp2:
                 // a NaN operand gives a NaN (min/max: the other operand); arbitrary bits stay arbitrary
                 t[id] = worst == Arbitrary ? Arbitrary : nan ? AnyNaN : Exact;
                 // min/max of +0 and -0: which zero is not specified (SPIR-V NMin/NMax)
                 if (in.op == Opcode::FFma && s.fma_unspecified) t[id] = Arbitrary;
+                if (s.approx_unspecified && (in.op == Opcode::FRcp || in.op == Opcode::FRsq || in.op == Opcode::FLog2 || in.op == Opcode::FSqrt ||
+                                             in.op == Opcode::FSin || in.op == Opcode::FCos || in.op == Opcode::FExp2))
+                    t[id] = Arbitrary;
                 if ((in.op == Opcode::FMin || in.op == Opcode::FMax) && s.minmax_zero_sign_unspecified && (v[id] & 0x7FFFFFFFu) == 0)
                     t[id] = Arbitrary;
                 if (s.denormals_unspecified && in.op != Opcode::CvtSToF && in.op != Opcode::CvtUToF && (Denormal(v[id]) || AnyDenormalInput(in, v)))

@@ -36,6 +36,7 @@ enum class Opcode : u16 {
     SetOutput,        // imm: address; args[0] = value (U32 bits)
     // float (F32)
     FAdd, FMul, FFma, FMin, FMax, FNeg, FAbs, FSaturate, FRcp, FRsq, FLog2, FSqrt,
+    FSin, FCos, FExp2, // radians; MUFU after RRO (see translate.cpp)
     FCmp,             // imm: Fcmp condition; result U1
     // integer (U32)
     IAdd, INeg, And, Or, Xor, Not, Shl, ShrU, ShrS,

@@ -2,6 +2,7 @@
 // NEXUS shader compiler: integer, logic, conversion and set instructions. Known cases with values
 // worked out by hand; NEXUS_DUMP_WORDS=1 prints the words (checked with envydis when written).
 #include <bit>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -130,6 +131,75 @@ int main() {
         CHECK(q.ok && !q.s.p[3] && q.s.p[4], "psetp and (false)");
     }
     CHECK(Run(Top(0xf0f0) | (u64{7} << 16), {}).ok, "depbar is translated");
+    // RRO + MUFU: sin, cos, exp2 of RRO's input
+    {
+        Asm a;
+        a.Emit(R(0x5c90, 2, 0, 1));                        // RRO.SINCOS r2, r1
+        a.Emit(R(0x5080, 3, 2, 0) | F(20, 1));             // MUFU.SIN r3, r2
+        a.Emit(R(0x5c90, 4, 0, 1) | Bit(39));              // RRO.EX2 r4, r1
+        a.Emit(R(0x5080, 5, 4, 0) | F(20, 2));             // MUFU.EX2 r5, r4
+        a.Emit(R(0x5c90, 6, 0, 1));
+        a.Emit(R(0x5080, 7, 6, 0) | F(20, 0));             // MUFU.COS
+        a.Exit();
+        const auto w = a.Finish();
+        if (g_dump) { for (u64 x : w) std::printf("0x%016llx ", static_cast<unsigned long long>(x)); std::printf("\n"); }
+        auto read = [w](u32 o, u64& v) { if (o / 8 >= w.size()) return false; v = w[o / 8]; return true; };
+        const ir::Program p = Translate(BuildCfg(read, 8, static_cast<u32>(w.size() * 8)), read);
+        ir::ThreadState s;
+        s.r[1] = B(0.5f);
+        CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit, "rro + mufu translated");
+        CHECK(s.r[3] == B(std::sin(0.5f)) && s.r[5] == B(std::exp2(0.5f)) && s.r[7] == B(std::cos(0.5f)), "sin, exp2, cos");
+    }
+    { // RRO's result read by anything but MUFU: refused
+        Asm a; a.Emit(R(0x5c90, 2, 0, 1)); a.Emit(R(0x5c58, 3, 2, 2)); a.Exit();
+        const auto w = a.Finish();
+        auto read = [w](u32 o, u64& v) { if (o / 8 >= w.size()) return false; v = w[o / 8]; return true; };
+        const ir::Program p = Translate(BuildCfg(read, 8, static_cast<u32>(w.size() * 8)), read);
+        CHECK(!p.Translated() && p.unsupported[0].what.find("RRO result") != std::string::npos, "rro read by fadd refused");
+        CHECK(Refused(R(0x5080, 3, 2, 0) | F(20, 2), "EX2 not fed by a matching RRO"), "ex2 without rro");
+    }
+    // XMAD: register form. a.lo * b.lo + c
+    CHECK(R3(R(0x5b00, 3, 1, 2) | F(39, 4), {{1, 0x12340003}, {2, 0x56780005}, {4, 100}}) == 115, "xmad lo*lo + c");
+    CHECK(R3(R(0x5b00, 3, 1, 2) | F(39, 4) | Bit(53) | Bit(35), {{1, 0x00030000}, {2, 0x00050000}, {4, 0}}) == 15, "xmad hi*hi");
+    CHECK(R3(R(0x5b00, 3, 1, 2) | F(39, 4) | Bit(48) | Bit(49), {{1, 0xFFFF}, {2, 0x0002}, {4, 0}}) == static_cast<u32>(-2), "xmad signed -1 * 2");
+    CHECK(R3(R(0x5b00, 3, 1, 2) | F(39, 4), {{1, 0xFFFF}, {2, 0x0002}, {4, 0}}) == 0x1FFFE, "xmad unsigned 65535 * 2");
+    CHECK(R3(R(0x5b00, 3, 1, 2) | F(39, 4) | Bit(36), {{1, 3}, {2, 5}, {4, 7}}) == ((15u << 16) + 7), "xmad.psl");
+    CHECK(R3(R(0x5b00, 3, 1, 2) | F(39, 4) | Bit(37), {{1, 3}, {2, 0xABCD0005}, {4, 0x10000}}) == 0x0005000F, "xmad.mrg");
+    CHECK(R3(R(0x5b00, 3, 1, 2) | F(39, 4) | F(50, 1), {{1, 1}, {2, 1}, {4, 0xFFFF1234}}) == 0x1235, "xmad.clo");
+    CHECK(R3(R(0x5b00, 3, 1, 2) | F(39, 4) | F(50, 2), {{1, 1}, {2, 1}, {4, 0xFFFF1234}}) == 0x10000, "xmad.chi");
+    CHECK(R3(R(0x5b00, 3, 1, 2) | F(39, 4) | F(50, 4), {{1, 1}, {2, 0x00020003}, {4, 1}}) == (3u + 1u + (0x00020003u << 16)), "xmad.cbcc");
+    // 16-bit immediate form, and the constant-buffer forms (c3[0x8] = 0x00070006)
+    CHECK(R3(Top(0x3600) | 3 | (u64{1} << 8) | F(20, 0x1234) | F(39, 0xFF) | (u64{7} << 16), {{1, 2}}) == 0x2468, "xmad immediate");
+    {
+        auto run = [](u64 w, std::initializer_list<std::pair<u32, u32>> regs) {
+            Asm a; a.Emit(w); a.Exit();
+            const auto words = a.Finish();
+            if (g_dump) { for (u64 x : words) std::printf("0x%016llx ", static_cast<unsigned long long>(x)); std::printf("\n"); }
+            auto read = [words](u32 o, u64& v) { if (o / 8 >= words.size()) return false; v = words[o / 8]; return true; };
+            const ir::Program p = Translate(BuildCfg(read, 8, static_cast<u32>(words.size() * 8)), read);
+            ir::ThreadState s;
+            for (auto [k, v] : regs) s.r[k] = v;
+            s.cbuf = [](u32 i, u32 o) { return i == 3 && o == 8 ? 0x00070006u : 0u; };
+            return p.Translated() && ir::Run(p, s) == ir::RunResult::Exit ? s.r[3] : 0xDEADDEADu;
+        };
+        CHECK(run(Top(0x4e00) | 3 | (u64{1} << 8) | F(34, 3) | F(20, 2) | F(39, 4) | Bit(52) | (u64{7} << 16), {{1, 10}, {4, 1}}) == 71, "xmad c3[8].h1");
+        CHECK(run(Top(0x5100) | 3 | (u64{1} << 8) | F(34, 3) | F(20, 2) | F(39, 4) | (u64{7} << 16), {{1, 10}, {4, 2}}) == 0x00070006u + 20, "xmad + c3[8]");
+    }
+    // the three-XMAD 32-bit multiply compilers emit: r0 = a*b.lo; r1 = a.lo*b.hi merged; r = a.hi*r1.hi<<16 + r0 (cbcc)
+    for (auto [x, y] : {std::pair<u32, u32>{0x12345678u, 0x9ABCDEF0u}, {0xFFFFFFFFu, 0xFFFFFFFFu}, {7u, static_cast<u32>(-3)}, {0x10000u, 0x10000u}}) {
+        Asm a;
+        a.Emit(R(0x5b00, 5, 1, 2) | F(39, 0xFF));                       // r5 = a.lo * b.lo
+        a.Emit(R(0x5b00, 6, 1, 2) | F(39, 0xFF) | Bit(35) | Bit(37));   // r6 = (a.lo * b.hi) merged with b
+        a.Emit(R(0x5b00, 3, 1, 6) | F(39, 5) | Bit(53) | Bit(35) | Bit(36) | F(50, 4)); // r3 = a.hi * r6.hi << 16 + r5 + (r6 << 16)
+        a.Exit();
+        const auto w = a.Finish();
+        auto read = [w](u32 o, u64& v) { if (o / 8 >= w.size()) return false; v = w[o / 8]; return true; };
+        const ir::Program p = Translate(BuildCfg(read, 8, static_cast<u32>(w.size() * 8)), read);
+        ir::ThreadState s;
+        s.r[1] = x; s.r[2] = y;
+        CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit && s.r[3] == x * y, "xmad 32-bit multiply %08x * %08x = %08x (got %08x)", x, y, x * y, s.r[3]);
+    }
+    CHECK(Refused(R(0x5b00, 3, 1, 2) | F(39, 4) | F(50, 3), "CSFU"), "xmad.csfu");
     // refusals
     CHECK(Refused(R(0x5c28, 3, 1, 2) | Bit(40), ".BREV"), "shr.brev");
     CHECK(Refused(Top(0x3c00) | 3 | (u64{7} << 16), "LOP3 with a constant-buffer or immediate"), "lop3 immediate");

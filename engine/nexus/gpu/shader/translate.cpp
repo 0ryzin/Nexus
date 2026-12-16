@@ -6,6 +6,7 @@
 #include "gpu/shader/translate.h"
 
 #include <cstdio>
+#include <map>
 #include <optional>
 
 namespace nexus::gpu::shader {
@@ -43,6 +44,8 @@ public:
 
     u32 Reg(u32 r) {
         if (r == 255) return ImmU(0);
+        if (auto it = rro_.find(r); it != rro_.end() && !rro_read_ok_)
+            Unsupported("an RRO result (R" + std::to_string(r) + ") read by something other than MUFU (RRO's output format is not modelled)");
         p_.regs_used[r] = true;
         return Emit(Opcode::GetReg, Type::U32, {}, r);
     }
@@ -54,6 +57,7 @@ public:
     }
     // Writes honour the instruction's guard: under a guard the old value is kept when it fails.
     void SetReg(u32 r, u32 v) {
+        rro_.erase(r);
         if (r == 255) return;
         p_.regs_used[r] = true;
         v = U(v);
@@ -186,8 +190,21 @@ public:
         case 4: op = Opcode::FRcp; break;
         case 5: op = Opcode::FRsq; break;
         case 8: op = Opcode::FSqrt; break;
-        case 0: case 1: case 2:
-            return Unsupported(fn == 2 ? "EX2 (its input range reduction by RRO is not modelled yet)" : "SIN/COS (their input range reduction by RRO is not modelled yet)");
+        case 0: case 1: case 2: {
+            // MUFU.SIN/COS/EX2 take RRO's output. Together (RRO.SINCOS + MUFU.SIN is what compilers emit
+            // for sin(x)) they compute the function of RRO's input; RRO's own output format is not
+            // modelled, so the pair is required, in the same block, with nothing else reading RRO's result.
+            auto it = rro_.find(insn_.ra);
+            if (it == rro_.end() || it->second != (fn == 2 ? 1u : 0u))
+                return Unsupported(std::string(fn == 2 ? "EX2" : fn == 1 ? "SIN" : "COS") + " not fed by a matching RRO in the same block");
+            if (insn_.Bit(46) || insn_.Bit(48)) return Unsupported("negate or absolute value on MUFU's RRO input");
+            rro_read_ok_ = true;
+            const u32 x = F(Reg(insn_.ra));
+            rro_read_ok_ = false;
+            const u32 r = Emit(fn == 0 ? Opcode::FCos : fn == 1 ? Opcode::FSin : Opcode::FExp2, Type::F32, {x});
+            SetReg(insn_.rd, Sat(r, insn_.Bit(50)));
+            return true;
+        }
         default: return Unsupported("function " + std::to_string(fn));
         }
         const u32 a = FMod(Reg(insn_.ra), insn_.Bit(46), insn_.Bit(48));
@@ -602,6 +619,59 @@ public:
         return true;
     }
 
+    bool Rro() {
+        if (guard_) return Unsupported("predicated RRO");
+        const u32 x = FMod(SrcB(true), insn_.Bit(49), insn_.Bit(45));
+        SetReg(insn_.rd, x); // the value itself; only MUFU may read it (see Mufu)
+        if (insn_.rd != 255) rro_[insn_.rd] = insn_.Bit(39) ? 1 : 0; // .EX2 or .SINCOS
+        return true;
+    }
+    // XMAD: 16 x 16-bit multiply-add. a16 = a's low or high half (.H1), b16 likewise, each signed or
+    // not; product, shifted left 16 with .PSL; plus c (whole, low half, high half, or .CBCC: c +
+    // (b << 16)); .MRG puts b's low half into the result's high half.
+    bool Xmad() {
+        if (!RejectBit(47, "condition-code write")) return false;
+        const u32 top = static_cast<u32>(insn_.raw >> 48);
+        u32 b, c, mode, b_full;
+        bool psl = false, mrg = false, h1b = false;
+        if ((top & 0xFFC0) == 0x5B00) {          // register
+            if (!RejectBit(38, "extended (.X)")) return false;
+            b = Reg(insn_.Bits(20, 8)); c = Reg(insn_.Bits(39, 8)); mode = insn_.Bits(50, 3);
+            psl = insn_.Bit(36); mrg = insn_.Bit(37); h1b = insn_.Bit(35);
+        } else if ((top & 0xFEC0) == 0x3600) {   // 16-bit immediate
+            if (!RejectBit(38, "extended (.X)")) return false;
+            b = ImmU(insn_.Bits(20, 16)); c = Reg(insn_.Bits(39, 8)); mode = insn_.Bits(50, 3);
+            psl = insn_.Bit(36); mrg = insn_.Bit(37);
+        } else if ((top & 0xFE00) == 0x4E00) {   // constant buffer
+            if (!RejectBit(54, "extended (.X)")) return false;
+            b = Cbuf(insn_.Bits(34, 5), insn_.Bits(20, 14) * 4); c = Reg(insn_.Bits(39, 8)); mode = insn_.Bits(50, 2);
+            psl = insn_.Bit(55); mrg = insn_.Bit(56); h1b = insn_.Bit(52);
+        } else {                                  // register, constant buffer as c
+            if (!RejectBit(54, "extended (.X)")) return false;
+            b = Reg(insn_.Bits(39, 8)); c = Cbuf(insn_.Bits(34, 5), insn_.Bits(20, 14) * 4); mode = insn_.Bits(50, 2);
+            h1b = insn_.Bit(52);
+        }
+        if (mode == 3) return Unsupported("XMAD .CSFU");
+        if (mode > 4) return Unsupported("XMAD addend mode " + std::to_string(mode));
+        b_full = b;
+        auto half = [&](u32 v, bool hi, bool sign) {
+            if (hi) return U(sign ? Opcode::ShrS : Opcode::ShrU, {v, ImmU(16)});
+            return U(sign ? Opcode::ShrS : Opcode::ShrU, {U(Opcode::Shl, {v, ImmU(16)}), ImmU(16)});
+        };
+        const u32 a16 = half(Reg(insn_.ra), insn_.Bit(53), insn_.Bit(48));
+        const u32 b16 = half(b, h1b, insn_.Bit(49));
+        u32 prod = U(Opcode::IMul, {a16, b16});
+        if (psl) prod = U(Opcode::Shl, {prod, ImmU(16)});
+        u32 addend = c;
+        if (mode == 1) addend = U(Opcode::And, {c, ImmU(0xFFFF)});
+        if (mode == 2) addend = U(Opcode::ShrU, {c, ImmU(16)});
+        if (mode == 4) addend = U(Opcode::IAdd, {c, U(Opcode::Shl, {b_full, ImmU(16)})});
+        u32 r = U(Opcode::IAdd, {prod, addend});
+        if (mrg) r = U(Opcode::Or, {U(Opcode::And, {r, ImmU(0xFFFF)}), U(Opcode::Shl, {b_full, ImmU(16)})});
+        SetReg(insn_.rd, r);
+        return true;
+    }
+
     bool One() {
         switch (insn_.op) {
         case Op::NOP: return true;
@@ -621,6 +691,8 @@ public:
         case Op::MOV32I: return Mov32i();
         case Op::SEL: return Sel();
         case Op::LOP32I: return Lop32i();
+        case Op::RRO: return Rro();
+        case Op::XMAD: return Xmad();
         case Op::SHL: return Shl();
         case Op::SHR: return Shr();
         case Op::LOP: return Lop();
@@ -656,6 +728,7 @@ public:
             block_->target = b.target;
             block_->fallthrough = b.fallthrough;
             const bool has_end_insn = b.end_kind != shader::Block::End::Fallthrough;
+            rro_.clear();
             for (size_t k = 0; k < b.insns.size(); ++k) {
                 offset_ = b.insns[k];
                 u64 w = 0;
@@ -693,6 +766,8 @@ private:
     u32 offset_ = 0;
     Insn insn_;
     std::optional<u32> guard_;
+    std::map<u32, u32> rro_; // registers holding an RRO result in this block: 0 .SINCOS, 1 .EX2
+    bool rro_read_ok_ = false;
 };
 
 } // namespace

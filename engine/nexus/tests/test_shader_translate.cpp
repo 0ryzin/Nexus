@@ -169,7 +169,7 @@ int main() {
     CHECK(Refused(One(Top(0x5c58) | R(3, 1, 2) | (u64{1} << 39), Regs({})), "minus infinity"), "fadd.rm");
     CHECK(Refused(One(Top(0x5c68) | R(3, 1, 2) | (u64{2} << 44), Regs({})), "FMZ"), "fmul.fmz");
     CHECK(Refused(One(Top(0x5c68) | R(3, 1, 2) | (u64{1} << 41), Regs({})), "scale"), "fmul.d2");
-    CHECK(Refused(One(Top(0x5080) | R(3, 1, 0) | (u64{1} << 20), Regs({})), "SIN/COS"), "mufu sin");
+    CHECK(Refused(One(Top(0x5080) | R(3, 1, 0) | (u64{1} << 20), Regs({})), "not fed by a matching RRO"), "mufu sin without rro");
     CHECK(Refused(One(Top(0x5080) | R(3, 1, 0) | (u64{2} << 20), Regs({})), "EX2"), "mufu ex2");
     CHECK(Refused(One(Top(0x5b60) | R(0, 1, 2) | Bit(43) | P39(7), Regs({})), ".X"), "isetp.x");
     CHECK(Refused(One(Top(0x5c10) | R(3, 1, 2) | Bit(48) | Bit(49), Regs({})), ".PO"), "iadd.po");

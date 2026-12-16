@@ -35,7 +35,7 @@ enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment
              BuiltInFragCoord = 15, BuiltInSampleMask = 20, BuiltInVertexIndex = 42, BuiltInInstanceIndex = 43, CapDenormPreserve = 4464, CapDenormFlushToZero = 4465, CapSignedZeroInfNanPreserve = 4466,
              ModeDenormPreserve = 4459, ModeDenormFlushToZero = 4460, ModeSignedZeroInfNanPreserve = 4461, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScFunction = 7, ScStorageBuffer = 12,
              DecBlock = 2, DecArrayStride = 6, DecNoContraction = 42, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35 };
-enum : u32 { GlslRoundEven = 2, GlslTrunc = 3, GlslFloor = 8, GlslCeil = 9, GlslFindSMsb = 74, GlslFindUMsb = 75, GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80 };
+enum : u32 { GlslSin = 13, GlslCos = 14, GlslExp2 = 29, GlslRoundEven = 2, GlslTrunc = 3, GlslFloor = 8, GlslCeil = 9, GlslFindSMsb = 74, GlslFindUMsb = 75, GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80 };
 constexpr u32 kExitPc = 0xFFFFFFFFu, kKillPc = 0xFFFFFFFEu;
 
 class Module {
@@ -567,6 +567,9 @@ private:
             case O::FRsq: v = Ext(GlslInverseSqrt, ft, {A(0)}); break;
             case O::FLog2: v = Ext(GlslLog2, ft, {A(0)}); break;
             case O::FSqrt: v = Ext(GlslSqrt, ft, {A(0)}); break;
+            case O::FSin: v = Ext(GlslSin, ft, {A(0)}); break;
+            case O::FCos: v = Ext(GlslCos, ft, {A(0)}); break;
+            case O::FExp2: v = Ext(GlslExp2, ft, {A(0)}); break;
             case O::FCmp: v = Fcmp(in.imm, A(0), A(1)); break;
             case O::IAdd: v = Op(OpIAdd, ut, {A(0), A(1)}); break;
             case O::INeg: v = Op(OpSNegate, ut, {A(0)}); break;
