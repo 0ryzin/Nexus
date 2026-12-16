@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // NEXUS shader cache (see cache.h). Original NEXUS code.
 #include "gpu/shader/cache.h"
+#include "gpu/shader/global_bases.h"
 
 #include <bit>
 
@@ -48,8 +49,8 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 9; // 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
-                            // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input; 8: integer texture handles; 9: alpha test
+constexpr u32 kFormat = 10; // 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
+                            // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input; 8: integer texture handles; 9: alpha test; 10: global memory base pointers
 
 struct Writer {
     std::vector<u8> d;
@@ -121,6 +122,13 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
         if (key & ir::kPatchKey) continue;
         if (a >= 0x80 && a < 0x280) out.input_slots |= 1u << ((a - 0x80) / 16);
         if (a == 0x3FC && stage == SpirvStage::Fragment) out.reads_front_face = true;
+    }
+    if (p.uses_global) {
+        const GlobalBases g = FindGlobalBases(p);
+        out.global_bases.assign(g.bases.begin(), g.bases.end());
+        out.global_unresolved = g.unresolved;
+        for (const ir::Inst& in : p.insts)
+            if (in.op == ir::Opcode::GlobalStore || in.op == ir::Opcode::GlobalAtomic) out.global_writes = true;
     }
     return out;
 }
@@ -197,6 +205,10 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             x.U32(e->cbufs_used);
             x.U32(e->input_slots);
             x.U32(e->reads_front_face);
+            x.U32(static_cast<u32>(e->global_bases.size()));
+            for (auto [slot, off] : e->global_bases) { x.U32(slot); x.U32(off); }
+            x.Str(e->global_unresolved);
+            x.U32(e->global_writes);
             Hash h;
             h.Bytes(x.d.data(), x.d.size());
             w.U64(key);
@@ -293,6 +305,11 @@ bool ShaderCache::Load(const std::string& path, std::string* reason) {
         e->cbufs_used = x.U32();
         e->input_slots = x.U32();
         e->reads_front_face = x.U32() != 0;
+        const u32 nb = x.U32();
+        if (!x.ok || nb > 4096) { stopped = "bad entry " + std::to_string(k); break; }
+        for (u32 i = 0; i < nb; ++i) { const u32 slot = x.U32(); e->global_bases.push_back({slot, x.U32()}); }
+        e->global_unresolved = x.Str(1 << 12);
+        e->global_writes = x.U32() != 0;
         if (!x.ok || x.at != payload.size()) { stopped = "bad entry " + std::to_string(k); break; }
         // the key must be what this configuration computes for the entry (otherwise it is stale)
         if (Key(config_, e->stage, e->guest, e->iface) != key) { stopped = "stale key at entry " + std::to_string(k); break; }

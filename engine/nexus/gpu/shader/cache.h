@@ -46,6 +46,11 @@ struct CompiledShader {
     u32 cbufs_used = 0;      // bit i: constant buffer slot i is read
     u32 input_slots = 0;     // bit i: generic input slot i is read (vertex: the vertex attributes)
     bool reads_front_face = false; // a pixel program reads the front-face input (a[0x3FC])
+    // Global memory: the constant-buffer base pointers the accesses were traced to (slot, offset of
+    // the low word), why tracing failed (empty: every access traced), and whether the program writes.
+    std::vector<std::pair<u32, u32>> global_bases;
+    std::string global_unresolved;
+    bool global_writes = false;
     bool Ok() const { return error.empty(); }
 };
 

@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Where a program's global memory accesses point: each access's 64-bit address is traced back to
+// a base pointer the program read from a constant buffer (low word at `offset`, high word at
+// `offset + 4`), plus offsets computed from anything else (constants, indices). The renderer then
+// knows which guest buffers to make available. Original NEXUS code.
+#pragma once
+
+#include <set>
+#include <string>
+#include <utility>
+
+#include "gpu/shader/ir.h"
+
+namespace nexus::gpu::shader {
+
+struct GlobalBases {
+    std::set<std::pair<u32, u32>> bases; // (constant buffer slot, byte offset of the low word)
+    std::string unresolved;              // why an access could not be traced (empty: all traced)
+};
+
+// Follows the registers across blocks (a value is known at a block's entry when every
+// predecessor leaves the same base in that register).
+GlobalBases FindGlobalBases(const ir::Program& p);
+
+} // namespace nexus::gpu::shader

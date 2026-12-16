@@ -111,7 +111,21 @@ registers (`DrawCall::regs`). The renderer then carries out these steps for each
     - The comparisons are ordered (a NaN alpha fails), except "not equal", which a NaN passes.
     - A program that writes no alpha fails the test.
     - These NaN and no-alpha rules are NEXUS's choices; they are not confirmed.
-14. **Clears (E4).** `CLEAR_SURFACE` clears all four components of one colour target (the
+14. **Global memory (E3).**
+    - When a program is compiled, every LDG/STG/ATOM/RED address is traced back, through
+      registers and across blocks (`gpu/shader/global_bases.cpp`), to a 64-bit base pointer the
+      program read from a constant buffer (low word at offset o, high word at o + 4), plus
+      offsets. Untraceable accesses make the draw stop with a gap that names the instruction.
+    - At the draw, each base pointer is read from the bound constant buffer. Its guest buffer is
+      made available from the pointer to the end of its GPU mapping, at most 64 MiB.
+      Overlapping windows are merged. Each window gets a host buffer with a device address, and
+      the shaders' translation table lists it.
+    - After a draw whose programs store or use atomics, the windows are written back to guest
+      memory.
+    - **Known limitation:** an access more than 64 MiB past its base pointer reads and writes the
+      scratch area, not guest memory. This is bounded and documented, but wrong for such
+      accesses.
+15. **Clears (E4).** `CLEAR_SURFACE` clears all four components of one colour target (the
     MRT_SELECT position) and/or depth and stencil.
     - The values come from `SET_COLOR_CLEAR_VALUE`, `SET_Z_CLEAR_VALUE` and
       `SET_STENCIL_CLEAR_VALUE`.
@@ -171,7 +185,8 @@ refused, because Vulkan cannot filter integer formats.
 
 | Refused | When |
 |---|---|
-| Global memory | E3 |
+| Global memory accesses whose address is not traced to a constant-buffer base pointer (computed pointers, pointers loaded from memory, different bases meeting in one register, 32-bit addresses) | E3 |
+| More than 64 global buffers in a draw; global stores in a stage where the device has none | E3 |
 | Cube arrays, 1D arrays, texture buffers; multisampled textures; non-square cube faces | E3 |
 | Linear filtering of a cube map whose TSC interface filtering is USE_WRAP or OVERRIDE_WRAP | E3 |
 | Depth textures and depth-compare (shadow) sampling; linear filtering of integer textures | E3/E4 |
@@ -286,7 +301,7 @@ positions and checks texture layouts against examples worked by hand from envyto
 - auto-sizing;
 - the refusals.
 
-`tests/test_vk_renderer.cpp`: 75 checks on lavapipe, locally (`VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json`)
+`tests/test_vk_renderer.cpp`: 78 checks on lavapipe, locally (`VK_ICD_FILENAMES=/opt/lavapipe/lvp_icd.json`)
 and in CI (`shader-vulkan` job). Draws go through pushbuffers into the 3D engine, are compiled by
 NEXUS's compiler and are drawn by the renderer into guest memory. The test then reads guest
 memory back:
@@ -308,6 +323,11 @@ memory back:
   - A draw at z 0.5 with LESS: every pixel is drawn, depth 0.5 is written to within one 24-bit
     step, and the stencil is kept.
   - A draw at z 0.75 changes no pixel.
+- **Global memory:** a pixel program reads its colour through a base pointer in constant buffer
+  3 and adds 1 atomically per pixel at base + 16. Every pixel has the colour, and the count that
+  comes back to guest memory is exactly the pixel count (2048). `test_shader_ops` checks the
+  tracing: across a branch it is traced; two different bases meeting in one register, and an
+  address from S2R, are not.
 - **Logic operation:** XOR of a red pixel with old bytes 0x0F, checked on every pixel.
 - **Alpha test:** alpha 0.25 against GREATER 0.2 (every pixel drawn), GREATER 0.3 (every pixel
   killed) and the D3D-numbered LESS 0.3 (every pixel drawn). The SPIR-V is also checked by

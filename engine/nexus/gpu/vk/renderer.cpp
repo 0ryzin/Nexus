@@ -193,7 +193,12 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         const DrawStage& s = d.stages[j];
         if (!s.enabled) continue;
         if (!s.shader || !s.shader->Ok()) return "renderer: a pipeline stage has no compiled shader";
-        if (s.shader->uses_global) return "renderer: global memory access is not supported yet (GPU step E3)";
+        if (s.shader->uses_global) {
+            if (!s.shader->global_unresolved.empty()) return "renderer: global memory: " + s.shader->global_unresolved;
+            if (!caps.buffer_device_address || !caps.int64) return "renderer: global memory needs buffer device addresses and 64-bit integers on the Vulkan device";
+            if (s.shader->global_writes && (s.stage == shader::SpirvStage::Fragment ? !caps.fragment_stores_and_atomics : !caps.vertex_stores_and_atomics))
+                return "renderer: global memory writes in this stage (the Vulkan device does not allow stores there)";
+        }
         slots.push_back(j);
     }
     const bool has_vertex = d.stages[1].enabled, has_pixel = d.stages[5].enabled;
@@ -483,6 +488,43 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         }
     }
 
+    // ---- global memory: the guest buffers behind the programs' base pointers ----
+    // Each base pointer (a 64-bit word in a constant buffer) names a guest buffer; it is made
+    // available from the pointer to the end of its GPU mapping, at most 64 MiB (accesses past that
+    // read and write the scratch area: see RENDERER.md). Overlapping windows are merged.
+    struct GlobalRange { u64 base = 0, size = 0; Device::Buffer buf; };
+    std::vector<GlobalRange> granges;
+    bool global_writes = false;
+    std::vector<std::pair<u32, VkShaderStageFlagBits>> gbindings; // table binding, stage
+    for (u32 j : slots) {
+        const shader::CompiledShader& sh = *d.stages[j].shader;
+        if (!sh.uses_global) continue;
+        global_writes |= sh.global_writes;
+        gbindings.push_back({sh.iface.global_table_binding, VkStage(d.stages[j].stage)});
+        for (auto [slot, off] : sh.global_bases) {
+            const ConstantBufferBinding& cb = d.stages[j].cbufs[slot];
+            if (!cb.valid || u64{off} + 8 > cb.size) return "renderer: a global memory base pointer outside its constant buffer (c[" + std::to_string(slot) + "][" + Hex(off) + "])";
+            u64 addr = 0;
+            if (!as.Read(cb.address + off, &addr, 8)) return "renderer: the constant buffer holding a global memory base pointer is in unmapped GPU memory";
+            u64 mbase = 0;
+            const AddressSpace::Mapping* m = as.Find(addr, &mbase);
+            if (!m) return "renderer: a global memory base pointer (" + Hex(static_cast<u32>(addr >> 32)) + ":" + Hex(static_cast<u32>(addr)) + ") into unmapped GPU memory";
+            const u64 size = std::min<u64>(mbase + m->size - addr, 64ull << 20);
+            granges.push_back({addr, size, {}});
+        }
+    }
+    if (!granges.empty()) { // merge overlapping windows
+        std::sort(granges.begin(), granges.end(), [](const GlobalRange& a, const GlobalRange& b) { return a.base < b.base; });
+        std::vector<GlobalRange> merged;
+        for (const GlobalRange& r : granges) {
+            if (!merged.empty() && r.base < merged.back().base + merged.back().size)
+                merged.back().size = std::max(merged.back().size, r.base + r.size - merged.back().base);
+            else merged.push_back(r);
+        }
+        granges.swap(merged);
+        if (granges.size() > 64) return "renderer: more than 64 global memory buffers in one draw";
+    }
+
     // ---- pipeline (cached by everything it is built from) ----
     std::vector<u64> key;
     for (u32 j : slots) key.push_back(reinterpret_cast<u64>(d.stages[j].shader.get()));
@@ -514,6 +556,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         std::vector<VkDescriptorSetLayoutBinding> lb;
         for (const Cbuf& c : cbufs) lb.push_back({c.binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, static_cast<VkShaderStageFlags>(c.stage), nullptr});
         for (const Tex& t : texs) lb.push_back({t.binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, static_cast<VkShaderStageFlags>(t.stage), nullptr});
+        for (auto [binding, stage] : gbindings) lb.push_back({binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, static_cast<VkShaderStageFlags>(stage), nullptr});
         VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         sl.bindingCount = static_cast<u32>(lb.size());
         sl.pBindings = lb.data();
@@ -598,7 +641,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
 
     // ---- per-draw resources ----
     std::string why;
-    Device::Buffer vertices, uniforms, index_buffer, tex_staging;
+    Device::Buffer vertices, uniforms, index_buffer, tex_staging, gtable, gscratch;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     auto cleanup = [&]() {
         if (pool) f.vkDestroyDescriptorPool(device, pool, nullptr);
@@ -607,6 +650,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         dev_.DestroyBuffer(uniforms);
         dev_.DestroyBuffer(index_buffer);
         dev_.DestroyBuffer(tex_staging);
+        dev_.DestroyBuffer(gtable);
+        dev_.DestroyBuffer(gscratch);
+        for (GlobalRange& r : granges) dev_.DestroyBuffer(r.buf);
         for (Tex& t : texs) {
             if (t.view) f.vkDestroyImageView(device, t.view, nullptr);
             if (t.image) f.vkDestroyImage(device, t.image, nullptr);
@@ -709,11 +755,12 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         }
     }
     {
-        VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, std::max<u32>(1, static_cast<u32>(cbufs.size()))},
-                                      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, std::max<u32>(1, static_cast<u32>(texs.size()))}};
+        VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, std::max<u32>(1, static_cast<u32>(cbufs.size()))},
+                                      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, std::max<u32>(1, static_cast<u32>(texs.size()))},
+                                      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, std::max<u32>(1, static_cast<u32>(gbindings.size()))}};
         VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pi.maxSets = 1;
-        pi.poolSizeCount = 2;
+        pi.poolSizeCount = 3;
         pi.pPoolSizes = ps;
         if (VkResult r = f.vkCreateDescriptorPool(device, &pi, nullptr, &pool); r) return failr("vkCreateDescriptorPool", r);
     }
@@ -744,6 +791,39 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         w.pImageInfo = &image_infos[i];
         writes.push_back(w);
+    }
+    // the global memory table: { uvec4 header (x: range count); u64 e[193] }: range k at e[3k..3k+2]
+    // (guest base, size, host device address), e[192] the scratch area's address
+    VkDescriptorBufferInfo table_info{};
+    if (!gbindings.empty()) {
+        constexpr VkDeviceSize kTableBytes = 16 + 193 * 8;
+        if (!dev_.CreateBuffer(kTableBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, gtable, why)) return fail(why);
+        if (!dev_.CreateBuffer(64 * 1024, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true, gscratch, why)) return fail(why);
+        std::memset(gtable.map, 0, kTableBytes);
+        std::memset(gscratch.map, 0, gscratch.size);
+        u32 header[4] = {static_cast<u32>(granges.size()), 0, 0, 0};
+        std::memcpy(gtable.map, header, 16);
+        u64* e = reinterpret_cast<u64*>(static_cast<u8*>(gtable.map) + 16);
+        for (size_t k = 0; k < granges.size(); ++k) {
+            GlobalRange& r = granges[k];
+            if (!dev_.CreateBuffer(r.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true, r.buf, why)) return fail(why);
+            if (!as.Read(r.base, r.buf.map, r.size)) return fail("a global memory buffer is in unmapped GPU memory");
+            e[3 * k] = r.base;
+            e[3 * k + 1] = r.size;
+            e[3 * k + 2] = r.buf.address;
+        }
+        e[192] = gscratch.address;
+        table_info = {gtable.buffer, 0, kTableBytes};
+        for (auto [binding, stage] : gbindings) {
+            (void)stage;
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = set;
+            w.dstBinding = binding;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w.pBufferInfo = &table_info;
+            writes.push_back(w);
+        }
     }
     if (!writes.empty()) f.vkUpdateDescriptorSets(device, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
 
@@ -802,12 +882,21 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             }
         }
         f.vkCmdEndRenderPass(cmd);
+        if (global_writes) { // the programs' stores, visible to the host once the submission is done
+            VkMemoryBarrier gb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            gb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            gb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &gb, 0, nullptr, 0, nullptr);
+        }
         surf.RecordReadback(cmd);
     }, why);
     if (!ok) return fail(why);
 
     // ---- tightly packed rows -> guest layout, written back ----
     if (std::string e = surf.WriteBack(as); !e.empty()) return fail(e);
+    if (global_writes) // the programs' stores and atomics, back into guest memory
+        for (const GlobalRange& r : granges)
+            if (!as.Write(r.base, r.buf.map, r.size)) return fail("a global memory buffer could not be written back");
     cleanup();
     ++draws_;
     return {};

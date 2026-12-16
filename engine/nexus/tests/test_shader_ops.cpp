@@ -3,11 +3,14 @@
 // worked out by hand; NEXUS_DUMP_WORDS=1 prints the words (checked with envydis when written).
 #include <bit>
 #include <cmath>
+#include <functional>
 #include <map>
+#include <set>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 
+#include "gpu/shader/global_bases.h"
 #include "gpu/shader/ir_interp.h"
 #include "gpu/shader/spirv.h"
 #include "gpu/shader/translate.h"
@@ -401,6 +404,37 @@ int main() {
     CHECK(Refused(R(0x5cb0, 3, 0, 2) | F(10, 2) | F(8, 3), "64-bit"), "f2i to u64");
     CHECK(Refused(R(0x5ce0, 3, 0, 2) | F(8, 1) | F(10, 2), "without saturation"), "i2i narrowing without sat");
     CHECK(Refused(R(0x5c20, 3, 1, 2) | F(43, 1), "extended IMNMX"), "imnmx.xlo");
+    { // global memory base pointers: traced through registers and blocks to constant-buffer words
+        auto ldc = [](u32 rd, u32 cb, u32 off) { return Top(0xef90) | rd | (u64{0xFF} << 8) | (u64{off} << 20) | (u64{cb} << 36) | (u64{4} << 48) | (u64{7} << 16); };
+        auto ldg = [](u32 rd, u32 ra, i32 off) { return Top(0xeed0) | rd | (u64{ra} << 8) | (u64{static_cast<u32>(off) & 0xFFFFFF} << 20) | Bit(45) | (u64{4} << 48) | (u64{7} << 16); };
+        auto stg = [](u32 rs, u32 ra, i32 off) { return Top(0xeed8) | rs | (u64{ra} << 8) | (u64{static_cast<u32>(off) & 0xFFFFFF} << 20) | Bit(45) | (u64{4} << 48) | (u64{7} << 16); };
+        auto build = [](const std::function<void(Asm&)>& body) {
+            Asm a;
+            body(a);
+            a.Exit();
+            const auto words = a.Finish();
+            auto read = [words](u32 o, u64& v) { if (o / 8 >= words.size()) return false; v = words[o / 8]; return true; };
+            return Translate(BuildCfg(read, 8, static_cast<u32>(words.size() * 8)), read);
+        };
+        // c[1][0x10] (low) and c[1][0x14] (high), a branch, then a load and a store through it
+        auto p = build([&](Asm& a) { a.Emit(ldc(2, 1, 0x10)); a.Emit(ldc(3, 1, 0x14)); a.Bra("L"); a.Label("L"); a.Emit(ldg(4, 2, 8)); a.Emit(stg(4, 2, 0x40)); });
+        auto g = FindGlobalBases(p);
+        CHECK(p.Translated() && g.unresolved.empty() && g.bases == (std::set<std::pair<u32, u32>>{{1, 0x10}}), "base pointer traced across a branch: %s", g.unresolved.c_str());
+        // the same register loaded from two different bases on two paths: not traced
+        auto q = build([&](Asm& a) {
+            a.Emit(ldc(2, 1, 0x10)); a.Emit(ldc(3, 1, 0x14));
+            a.Bra("J", 0, false);                        // if P0: other base
+            a.Bra("K");
+            a.Label("J"); a.Emit(ldc(2, 1, 0x20)); a.Emit(ldc(3, 1, 0x24));
+            a.Label("K"); a.Emit(ldg(4, 2, 0));
+        });
+        g = FindGlobalBases(q);
+        CHECK(q.Translated() && !g.unresolved.empty() && g.bases.empty(), "two bases meeting: unresolved (%s)", g.unresolved.c_str());
+        // an address from a special register: unresolved
+        auto r = build([&](Asm& a) { a.Emit(ldc(3, 1, 0x14)); a.Emit(Top(0xf0c8) | 2 | (u64{0x21} << 20) | (u64{7} << 16)); a.Emit(ldg(4, 2, 0)); });
+        g = FindGlobalBases(r);
+        CHECK(r.Translated() && !g.unresolved.empty(), "an address from S2R: unresolved (%s)", r.Translated() ? g.unresolved.c_str() : r.unsupported[0].what.c_str());
+    }
     std::printf("shader ops: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

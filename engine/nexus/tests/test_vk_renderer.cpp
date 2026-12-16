@@ -499,6 +499,45 @@ int main() {
         CHECK(bad == 0, "logic operation XOR: %d pixels differ", bad);
     }
 
+    { // 20: global memory: the pixel program reads its colour through a base pointer in constant buffer 3
+      // (c[3][0x10]) and counts its pixels with an atomic add at base + 16; the count comes back to guest memory
+        using namespace shader_programs;
+        Header h;
+        h.Set(0, 5, 2); h.Set(5, 5, 3); h.Set(10, 4, 5);
+        h.Set(576, 4, 0xF);
+        shader_asm::Asm a;
+        auto ldg = [](u32 rd, u32 ra, u32 off) { return Top(0xeed0) | rd | (u64{ra} << 8) | (u64{off} << 20) | (u64{1} << 45) | (u64{4} << 48) | (u64{7} << 16); };
+        a.Emit(Ldc(4, 3, 0x10));
+        a.Emit(Ldc(5, 3, 0x14));
+        for (u32 c = 0; c < 4; ++c) a.Emit(ldg(c, 4, 4 * c));
+        a.Mov32i(7, 1);
+        a.Emit(Top(0xed00) | 6 | (u64{4} << 8) | (u64{7} << 20) | (u64{16} << 28) | (u64{1} << 48) | (u64{0} << 49) | (u64{0} << 52) | (u64{7} << 16)); // ATOM.E.ADD r6 = [r4 + 16], r7
+        a.Exit();
+        const auto ps = Bytes(h, a);
+        constexpr u64 kGlobal = kGpu + 0xF8000;
+        Rig r(&renderer);
+        r.Setup(colours, 0.25f);
+        r.Put(kRegion + 0x400, ps.data(), ps.size());
+        r.Target(0xD5, true, kW * 4);
+        const float colour[4] = {0.5f, 0.25f, 1.0f, 0.75f};
+        const u32 zero = 0;
+        r.Put(kGlobal, colour, sizeof colour);
+        r.Put(kGlobal + 16, &zero, 4);
+        const u64 ptr = kGlobal;
+        r.Put(kCbuf + 0x10, &ptr, 8);
+        r.Draw();
+        CHECK(r.Submit(gap), "global memory draw: %s", gap.c_str());
+        const auto px = read_px(r);
+        int bad = 0;
+        const u8 want[4] = {128, 64, 255, 191};
+        for (u32 i = 0; i < kW * kH; ++i)
+            for (int c = 0; c < 4; ++c) bad += std::abs(px[i * 4 + c] - want[c]) > 1;
+        u32 count = 0;
+        r.Get(kGlobal + 16, &count, 4);
+        CHECK(bad == 0, "colour read through the base pointer: %d components differ", bad);
+        CHECK(count == kW * kH, "atomic add per pixel written back: %u of %u", count, kW * kH);
+    }
+
     // ---- textures: the pixel program samples handle 3 at the interpolated (u, v) = attribute 1 ----
     const float uv[3][4] = {{0, 0, 0, 0}, {2, 0, 0, 0}, {0, 2, 0, 0}}; // u = (x + 0.5) / width, v = (y + 0.5) / height
     auto texture_rig = [&](Rig& r, const tic_tsc::Words& tic, const tic_tsc::Words& tsc) {

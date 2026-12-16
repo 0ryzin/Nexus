@@ -310,8 +310,10 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
     header/sampler indices, 1D/2D/2D-array/3D textures with all levels and layers (pitch and
     block-linear, envytools' level layout), uncompressed, BC, ETC2/EAC and ASTC formats,
     swizzles, samplers (filters, address modes, anisotropy, LOD, fixed border colours).
-    Checked on lavapipe (`test_vk_renderer`, `test_texture`). Still to do: cube maps, integer
-    and depth textures, the global memory table, a texture cache across draws.
+    Checked on lavapipe (`test_vk_renderer`, `test_texture`). Done since: cube maps,
+    integer textures, global memory (base pointers traced to constant buffers at compile time,
+    guest windows mapped through the translation table, written back after stores). Still to
+    do: depth textures and shadow sampling, a texture and surface cache across draws, compute.
   - [ ] E4 (in progress): CLEAR_SURFACE (colour, depth, stencil; clear rectangle, scissor,
     viewport clip), depth targets (Z16, ZF32, S8Z24, Z24S8, X8Z24) with depth test/write/func,
     blending (common and per-target state, separate alpha, constants), one-sided stencil. Still
