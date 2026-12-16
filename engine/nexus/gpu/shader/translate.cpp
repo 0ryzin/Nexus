@@ -610,7 +610,8 @@ public:
     }
     // Geometry inputs of one vertex of the primitive: ALD with the vertex register (bits 39..46)
     // holding the vertex's handle, which ISBERD made from the vertex index (NEXUS models the handle
-    // as the index itself; programs only pass it to ALD).
+    // as the index itself; programs only pass it to ALD). RZ is handle (vertex) 0: compilers fold a
+    // zero index into RZ (UAM's tess.tesc writes gl_out[0] that way).
     u32 VertexInput(u32 addr, u32 vreg) {
         auto [it, fresh] = p_.inputs.emplace(addr, InRaw);
         (void)it; (void)fresh;
@@ -632,7 +633,6 @@ public:
             } else if (a == 0x60) {
                 vals.push_back(Input(a, InRaw, Type::U32)); // primitive id (one per primitive)
             } else if (Generic(a) || (a >= 0x70 && a < 0x80)) {
-                if (vreg == 255) return Unsupported("geometry input " + Hex(a) + " without a vertex");
                 vals.push_back(VertexInput(a, vreg));
             } else {
                 return Unsupported("geometry input attribute " + Hex(a));
@@ -664,7 +664,6 @@ public:
                 vals.push_back(Emit(Opcode::GetInput, Type::U32, {}, a, InPatch | (out ? static_cast<u32>(InOutput) : 0u)));
             } else if (out && tcs) {
                 if (!Generic(a) && !(a >= 0x70 && a < 0x80)) return Unsupported("control output " + Hex(a) + " read back");
-                if (vreg == 255) return Unsupported("control output read back without a vertex");
                 p_.outputs.insert(a);
                 p_.per_vertex_outputs = true;
                 vals.push_back(Emit(Opcode::GetInput, Type::U32, {Reg(vreg)}, a, InOutput));
@@ -675,7 +674,6 @@ public:
             } else if (a == 0x60) {
                 vals.push_back(Input(a, InRaw, Type::U32));
             } else if (Generic(a) || (a >= 0x70 && a < 0x80)) {
-                if (vreg == 255) return Unsupported("tessellation input " + Hex(a) + " without a vertex");
                 vals.push_back(VertexInput(a, vreg));
             } else {
                 return Unsupported("tessellation input attribute " + Hex(a));
@@ -697,7 +695,6 @@ public:
             if (patch ? (a >= 0x220 || (a >= 0x018 && a < 0x020)) : (!Generic(a) && !(a >= 0x70 && a < 0x80)))
                 return Unsupported(std::string(patch ? "patch" : "control") + " output attribute " + Hex(a));
         }
-        if (!patch && vreg == 255) return Unsupported("control output without a vertex");
         for (u32 k = 0; k < n; ++k) {
             const u32 a = base + 4 * k, r = insn_.rd == 255 ? 255 : insn_.rd + k;
             const u32 v = Reg(r <= 254 ? r : 255);

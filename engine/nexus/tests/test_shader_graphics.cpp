@@ -333,8 +333,13 @@ int main() {
         }
         Asm b; b.Emit(out(0, 0, 1) | (u64{1} << 20)); b.Exit();
         CHECK(Refused(Build(b, h), "stream 1"), "geometry stream 1 refused");
-        Asm c; c.Emit(ald_v(4, 0x80, 1, 0xFF)); c.Exit();
-        CHECK(Refused(Build(c, h), "without a vertex"), "geometry input without a vertex refused");
+        { // RZ as the vertex register: vertex 0 (compilers fold a zero index into RZ)
+            Asm c; c.Emit(ald_v(4, 0x80, 1, 0xFF)); c.Emit(ast_v(4, 0x80, 1, 0)); c.Emit(out(0, 0, 1)); c.Exit();
+            ir::Program pc = Build(c, h);
+            ir::ThreadState s;
+            s.vertex_input = [](u32 v, u32 addr) { return B(static_cast<float>(10 * v) + static_cast<float>(addr - 0x70) / 4.0f); };
+            CHECK(pc.Translated() && ir::Run(pc, s) == ir::RunResult::Exit && s.emitted.size() == 1 && s.emitted[0][0x80] == B(4.0f), "RZ vertex register reads vertex 0");
+        }
     }
     // tessellation (nouveau's code shape)
     {

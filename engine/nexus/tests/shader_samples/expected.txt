@@ -3,12 +3,12 @@ arith_float.frag.dksh:frag translated
 arith_int.vert.dksh:vert translated
 control.vert.dksh:vert translated
 depth_discard.frag.dksh:frag translated
-memory.frag.dksh:frag unsupported
-passthrough.geom.dksh:geom unsupported
+memory.frag.dksh:frag translated
+passthrough.geom.dksh:geom translated
 tess.tesc.dksh:tesc unsupported
-tess.tese.dksh:tese unsupported
+tess.tese.dksh:tese translated
 tex_2d.frag.dksh:frag translated
 tex_fetch.frag.dksh:frag translated
-tex_gather_offset.frag.dksh:frag unsupported
+tex_gather_offset.frag.dksh:frag translated
 tex_lod_bias.frag.dksh:frag translated
 tex_shadow_array_cube.frag.dksh:frag translated
