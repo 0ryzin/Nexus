@@ -34,6 +34,8 @@ struct Asm {
     u32 Ssy(const std::string& l) { return Branch(0xe290000000000000ull, l, PT, false, false); } // no guard predicate
     u32 Pbk(const std::string& l) { return Branch(0xe2a0000000000000ull, l, PT, false, false); }
     u32 Sync(u32 pred = PT, bool neg = false) { return Emit(0xf0f800000000000full | Guard(pred, neg)); }
+    u32 Pcnt(const std::string& l) { return Branch(0xe2b0000000000000ull, l, PT, false, false); }
+    u32 Cont(u32 pred = PT, bool neg = false) { return Emit(0xe35000000000000full | Guard(pred, neg)); }
     u32 Brk(u32 pred = PT, bool neg = false) { return Emit(0xe34000000000000full | Guard(pred, neg)); }
     u32 Exit(u32 pred = PT, bool neg = false) { return Emit(0xe30000000000000full | Guard(pred, neg)); }
     u32 Kil(u32 pred = PT, bool neg = false) { return Emit(0xe33000000000000full | Guard(pred, neg)); }

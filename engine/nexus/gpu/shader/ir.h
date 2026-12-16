@@ -53,6 +53,11 @@ enum class Opcode : u16 {
     Select,           // args: U1 condition, value if true, value if false
     // logic (U1)
     LAnd, LOr, LXor, LNot,
+    // half precision, derivatives, wide multiply
+    HalfToF32,        // F32 from the half in bits 15:0 (imm 0) or 31:16 (imm 1) of args[0] (U32); exact
+    F32ToHalf,        // U32: the half nearest args[0] (ties to even) in bits 15:0, zero above
+    FDeriv,           // F32; imm: 0 d/dx, 1 d/dy (fine: within the 2x2 pixel quad). Pixel shaders only
+    IMulHi,           // U32: high 32 bits of the 64-bit product; imm: 1 both signed, 0 both unsigned
     // textures
     Tex,              // V4; imm: index into Program::tex (what and how); args as TexInfo describes
     TexComp,          // U32 bits of component imm of the V4 args[0]

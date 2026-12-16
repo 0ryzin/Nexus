@@ -161,13 +161,37 @@ int main() {
         auto r = Go(a, Regs({}));
         CHECK(Ok(r) && r.st.r[0] == 55 && r.st.r[1] == 11, "loop sum %u", r.st.r[0]);
     }
+    // ---- a loop with continue (PCNT/CONT): r0 = 1 + 3 + 4 (2 skipped) ---------------------------------
+    {
+        Asm a;
+        a.Mov32i(0, 0);
+        a.Mov32i(1, 0);
+        a.Pbk("out");
+        a.Label("loop");
+        a.Pcnt("loop");
+        a.Emit(Top(0x1c00) | R(1, 1, 0) | Imm32(1));                                        // r1 += 1
+        a.Emit(Top(0x3660) | R(0, 1, 0) | 7 | Bit(48) | (u64{4} << 49) | Imm20(4) | P39(7));  // P0 = r1 > 4
+        a.Brk(0);
+        a.Emit(Top(0x3660) | R(8, 1, 0) | 7 | Bit(48) | (u64{2} << 49) | Imm20(2) | P39(7));  // P1 = r1 == 2
+        a.Cont(1);
+        a.Emit(Top(0x5c10) | R(0, 0, 1));                                                   // r0 += r1
+        a.Cont();
+        a.Label("out");
+        a.Exit();
+        auto r = Go(a, Regs({}));
+        CHECK(Ok(r) && r.st.r[0] == 8 && r.st.r[1] == 5, "loop with continue: sum %u", r.st.r[0]);
+    }
+    { // CONT without PCNT
+        Asm a; a.Cont(); a.Exit();
+        auto r = Go(a, Regs({}));
+        CHECK(!r.prog.Translated() && r.prog.unsupported[0].what.find("without a matching PCNT") != std::string::npos, "cont without pcnt refused");
+    }
     { // KIL
         Asm a; a.Kil(); auto r = Go(a, Regs({})); CHECK(r.result == ir::RunResult::Kill, "kil");
     }
     // ---- refusals ---------------------------------------------------------------------------------
     CHECK(Refused(One(Top(0x5c58) | R(3, 1, 2) | Bit(47), Regs({})), "condition-code"), "fadd.cc");
     CHECK(Refused(One(Top(0x5c58) | R(3, 1, 2) | (u64{1} << 39), Regs({})), "minus infinity"), "fadd.rm");
-    CHECK(Refused(One(Top(0x5c68) | R(3, 1, 2) | (u64{2} << 44), Regs({})), "FMZ"), "fmul.fmz");
     CHECK(Refused(One(Top(0x5c68) | R(3, 1, 2) | (u64{1} << 41), Regs({})), "scale"), "fmul.d2");
     CHECK(Refused(One(Top(0x5080) | R(3, 1, 0) | (u64{1} << 20), Regs({})), "not fed by a matching RRO"), "mufu sin without rro");
     CHECK(Refused(One(Top(0x5080) | R(3, 1, 0) | (u64{2} << 20), Regs({})), "EX2"), "mufu ex2");

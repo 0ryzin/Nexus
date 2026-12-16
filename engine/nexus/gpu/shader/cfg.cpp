@@ -95,11 +95,11 @@ private:
             };
             if (never) { o = next; continue; } // @!PT: never executes
             switch (i.op) {
-            case Op::SSY: case Op::PBK: {
+            case Op::SSY: case Op::PBK: case Op::PCNT: {
                 if (i.form == Form::Cbuf) { Fail(o, std::string(OpName(i.op)) + " with a constant-buffer target at " + Hex(o) + " is not supported"); return; }
                 const i64 t = static_cast<i64>(o) + 8 + i.branch;
                 if (!ValidTarget(o, t)) return;
-                s.push_back({i.op == Op::SSY ? StackEntry::Ssy : StackEntry::Pbk, static_cast<u32>(t)});
+                s.push_back({i.op == Op::SSY ? StackEntry::Ssy : i.op == Op::PBK ? StackEntry::Pbk : StackEntry::Pcnt, static_cast<u32>(t)});
                 o = next;
                 continue;
             }
@@ -111,14 +111,15 @@ private:
                 end(cond ? Block::End::CondJump : Block::End::Jump, static_cast<u32>(t), s);
                 return;
             }
-            case Op::SYNC: case Op::BRK: {
+            case Op::SYNC: case Op::BRK: case Op::CONT: {
                 if (!CcAlways(i)) { Fail(o, std::string(OpName(i.op)) + " with a condition-code test at " + Hex(o) + " is not supported"); return; }
                 std::vector<StackEntry> t = s;
                 if (i.op == Op::SYNC) {
                     if (t.empty() || t.back().kind != StackEntry::Ssy) { Fail(o, "SYNC at " + Hex(o) + " without a matching SSY"); return; }
                 } else {
-                    while (!t.empty() && t.back().kind != StackEntry::Pbk) t.pop_back();
-                    if (t.empty()) { Fail(o, "BRK at " + Hex(o) + " without a matching PBK"); return; }
+                    const auto want = i.op == Op::BRK ? StackEntry::Pbk : StackEntry::Pcnt;
+                    while (!t.empty() && t.back().kind != want) t.pop_back();
+                    if (t.empty()) { Fail(o, std::string(OpName(i.op)) + " at " + Hex(o) + (i.op == Op::BRK ? " without a matching PBK" : " without a matching PCNT")); return; }
                 }
                 const u32 target = t.back().target;
                 t.pop_back();
@@ -131,8 +132,8 @@ private:
                 end(cond ? (kil ? Block::End::CondKill : Block::End::CondExit) : (kil ? Block::End::Kill : Block::End::Exit), 0, s);
                 return;
             }
-            case Op::BRX: case Op::JMX: case Op::JMP: case Op::CAL: case Op::JCAL: case Op::RET: case Op::PRET: case Op::PCNT:
-            case Op::CONT: case Op::PLONGJMP: case Op::LONGJMP: case Op::PEXIT: case Op::BPT: case Op::RAM: case Op::SAM:
+            case Op::BRX: case Op::JMX: case Op::JMP: case Op::CAL: case Op::JCAL: case Op::RET: case Op::PRET:
+            case Op::PLONGJMP: case Op::LONGJMP: case Op::PEXIT: case Op::BPT: case Op::RAM: case Op::SAM:
             case Op::RTT: case Op::IDE: case Op::SETCRSPTR: case Op::GETCRSPTR:
                 Fail(o, std::string(OpName(i.op)) + " at " + Hex(o) + " is not supported by the control-flow analysis yet");
                 return;

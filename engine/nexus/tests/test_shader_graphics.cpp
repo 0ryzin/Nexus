@@ -208,6 +208,30 @@ int main() {
         CHECK(p.Translated() && !p.notes.empty() && p.notes[0].find("level 0") != std::string::npos, "vertex texture: implicit level noted as level 0");
         if (p.Translated()) Spirv("vertex_textures", p, SpirvStage::Vertex);
     }
+    // derivatives: SHFL.BFLY (lane xor 1 or 2, quad bound) + FSWZADD 0x99 / 0xa5 -> fine d/dx, d/dy
+    {
+        auto shfl = [](u32 rd, u32 ra, u32 lane) { return (u64{0xef10} << 48) | (u64{7} << 48) | (u64{3} << 30) | (u64{3} << 28) | (u64{0x1c03} << 34) | (u64{lane} << 20) | (u64{ra} << 8) | rd | PT; };
+        auto fswz = [](u32 rd, u32 ra, u32 rb, u32 op) { return (u64{0x50f8} << 48) | (u64{op} << 28) | (u64{rb} << 20) | (u64{ra} << 8) | rd | PT; };
+        Asm a;
+        a.Emit(Ipa(8, 0x80, 0));
+        a.Emit(shfl(9, 8, 1)); a.Emit(fswz(0, 9, 8, 0x99));   // r0 = d/dx
+        a.Emit(shfl(9, 8, 2)); a.Emit(fswz(1, 9, 8, 0xa5));   // r1 = d/dy
+        a.Exit();
+        ir::Program p = Build(a, PixelHeader(1, 1));
+        CHECK(p.Translated(), "derivatives translated");
+        if (p.Translated()) {
+            int dx = 0, dy = 0;
+            for (const auto& in : p.insts) if (in.op == ir::Opcode::FDeriv) (in.imm ? dy : dx)++;
+            CHECK(dx == 1 && dy == 1, "one d/dx and one d/dy");
+            Spirv("fragment_derivatives", p, SpirvStage::Fragment);
+        }
+        Asm b; b.Emit(Ipa(8, 0x80, 0)); b.Emit(shfl(9, 8, 1)); b.Emit(Fmul(0, 9, 8)); b.Exit();
+        CHECK(Refused(Build(b, PixelHeader(1, 1)), "SHFL result"), "shfl read by fmul refused");
+        Asm c; c.Emit(Ipa(8, 0x80, 0)); c.Emit(shfl(9, 8, 1)); c.Emit(fswz(0, 9, 8, 0xa5)); c.Exit();
+        CHECK(Refused(Build(c, PixelHeader(1, 1)), "quad operation"), "fswzadd d/dy op on a lane-1 shuffle refused");
+        Asm d; d.Emit(Ipa(8, 0x80, 0)); d.Emit(shfl(9, 8, 1)); d.Mov32i(8, 0); d.Emit(fswz(0, 9, 8, 0x99)); d.Exit();
+        CHECK(Refused(Build(d, PixelHeader(1, 1)), "second half of a derivative"), "source rewritten between shfl and fswzadd refused");
+    }
     // depth output: the register after the sample mask's (4 x colour targets + 1), with or without a mask
     for (bool mask : {false, true}) {
         Asm a;

@@ -68,5 +68,7 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks = 100000, std::st
 bool EvalFcmp(u32 cond, float a, float b);
 bool EvalIcmp(u32 cond, u32 a, u32 b);
 float EvalSaturate(float x);
+float HalfToFloat(u16 h);
+u32 FloatToHalf(float x); // ties to even
 
 } // namespace nexus::gpu::shader::ir

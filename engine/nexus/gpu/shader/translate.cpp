@@ -44,6 +44,8 @@ public:
 
     u32 Reg(u32 r) {
         if (r == 255) return ImmU(0);
+        if (shfl_.count(r) && !rro_read_ok_)
+            Unsupported("a SHFL result (R" + std::to_string(r) + ") read by something other than the FSWZADD of a derivative");
         if (auto it = rro_.find(r); it != rro_.end() && !rro_read_ok_)
             Unsupported("an RRO result (R" + std::to_string(r) + ") read by something other than MUFU (RRO's output format is not modelled)");
         p_.regs_used[r] = true;
@@ -58,6 +60,8 @@ public:
     // Writes honour the instruction's guard: under a guard the old value is kept when it fails.
     void SetReg(u32 r, u32 v) {
         rro_.erase(r);
+        shfl_.erase(r);
+        for (auto it = shfl_.begin(); it != shfl_.end();) it = it->second.first == r ? shfl_.erase(it) : std::next(it);
         if (r == 255) return;
         p_.regs_used[r] = true;
         v = U(v);
@@ -137,23 +141,37 @@ public:
     }
     bool FmulMode(unsigned lo) { // 0 none, 1 ftz, 2 fmz
         const u32 m = insn_.Bits(lo, 2);
-        if (m == 2) return Unsupported("FMZ (zero times anything is zero) multiply");
         if (m == 3) return Unsupported("multiply mode 3");
         if (m == 1) Ftz(lo);
+        fmz_ = m == 2;
         return true;
+    }
+    // .FMZ: a zero operand makes the product +0, whatever the other (infinity, NaN). The sign of
+    // that zero is not documented; +0 is assumed (docs/stage2/SHADERS.md).
+    u32 ZeroOperand(u32 a, u32 b) {
+        const u32 z = ImmF(0);
+        return Emit(Opcode::LOr, Type::U1, {Emit(Opcode::FCmp, Type::U1, {a, z}, F_Eq), Emit(Opcode::FCmp, Type::U1, {b, z}, F_Eq)});
+    }
+    u32 Mul(u32 a, u32 b) {
+        const u32 p = Emit(Opcode::FMul, Type::F32, {a, b});
+        return fmz_ ? Emit(Opcode::Select, Type::F32, {ZeroOperand(a, b), ImmF(0), p}) : p;
+    }
+    u32 Fma(u32 a, u32 b, u32 c) {
+        const u32 r = Emit(Opcode::FFma, Type::F32, {a, b, c});
+        return fmz_ ? Emit(Opcode::Select, Type::F32, {ZeroOperand(a, b), Emit(Opcode::FAdd, Type::F32, {ImmF(0), c}), r}) : r;
     }
     bool Fmul() {
         if (!RejectBit(47, "condition-code write") || !RoundingDefault(39) || !FmulMode(44)) return false;
         if (insn_.Bits(41, 3)) return Unsupported("result scale (D2..M2)");
         const u32 a = F(Reg(insn_.ra));
         const u32 b = FMod(SrcB(true), false, insn_.Bit(48));
-        SetReg(insn_.rd, Sat(Emit(Opcode::FMul, Type::F32, {a, b}), insn_.Bit(50)));
+        SetReg(insn_.rd, Sat(Mul(a, b), insn_.Bit(50)));
         return true;
     }
     bool Fmul32i() {
         if (!RejectBit(52, "condition-code write") || !FmulMode(53)) return false;
         const u32 a = F(Reg(insn_.ra));
-        SetReg(insn_.rd, Sat(Emit(Opcode::FMul, Type::F32, {a, ImmF(insn_.imm)}), insn_.Bit(55)));
+        SetReg(insn_.rd, Sat(Mul(a, ImmF(insn_.imm)), insn_.Bit(55)));
         return true;
     }
     bool Ffma() {
@@ -161,14 +179,14 @@ public:
         const u32 a = F(Reg(insn_.ra));
         const u32 b = FMod(SrcBofFma(), false, insn_.Bit(48));
         const u32 c = FMod(SrcC(), false, insn_.Bit(49));
-        SetReg(insn_.rd, Sat(Emit(Opcode::FFma, Type::F32, {a, b, c}), insn_.Bit(50)));
+        SetReg(insn_.rd, Sat(Fma(a, b, c), insn_.Bit(50)));
         return true;
     }
     bool Ffma32i() {
         if (!RejectBit(52, "condition-code write") || !FmulMode(53)) return false;
         const u32 a = FMod(Reg(insn_.ra), false, insn_.Bit(56));
         const u32 c = FMod(Reg(insn_.rd), false, insn_.Bit(57)); // the addend is the destination register
-        SetReg(insn_.rd, Sat(Emit(Opcode::FFma, Type::F32, {a, ImmF(insn_.imm), c}), insn_.Bit(55)));
+        SetReg(insn_.rd, Sat(Fma(a, ImmF(insn_.imm), c), insn_.Bit(55)));
         return true;
     }
     bool Fmnmx() {
@@ -198,6 +216,7 @@ public:
             if (it == rro_.end() || it->second != (fn == 2 ? 1u : 0u))
                 return Unsupported(std::string(fn == 2 ? "EX2" : fn == 1 ? "SIN" : "COS") + " not fed by a matching RRO in the same block");
             if (insn_.Bit(46) || insn_.Bit(48)) return Unsupported("negate or absolute value on MUFU's RRO input");
+            if (guard_) return Unsupported("predicated MUFU after RRO (when it does not run, RRO's output stays in the register)");
             rro_read_ok_ = true;
             const u32 x = F(Reg(insn_.ra));
             rro_read_ok_ = false;
@@ -471,7 +490,22 @@ public:
     }
     bool F2f() {
         if (!RejectBit(47, "condition-code write")) return false;
-        if (insn_.Bits(8, 2) != 2 || insn_.Bits(10, 2) != 2) return Unsupported("F2F between float sizes other than 32-bit");
+        const u32 dst = insn_.Bits(8, 2), src = insn_.Bits(10, 2); // 1 f16, 2 f32, 3 f64
+        if (dst == 2 && src == 1) { // half to single: exact; .H1 (bit 41) takes the high half
+            if (insn_.Bits(39, 2) || insn_.Bit(42)) return Unsupported("rounding on a widening conversion");
+            const u32 x = FMod(Emit(Opcode::HalfToF32, Type::F32, {U(SrcB(false))}, insn_.Bit(41)), insn_.Bit(49), insn_.Bit(45));
+            SetReg(insn_.rd, Sat(x, insn_.Bit(50)));
+            return true;
+        }
+        if (dst == 1 && src == 2) { // single to half, nearest even, into bits 15:0 (bits 31:16 zero: assumed)
+            if (insn_.Bits(39, 2) || insn_.Bit(42)) return Unsupported("F2F to half with a rounding mode other than nearest");
+            if (insn_.Bit(41)) return Unsupported("F2F to half with .H1");
+            Ftz(44);
+            const u32 x = Sat(FMod(SrcB(true), insn_.Bit(49), insn_.Bit(45)), insn_.Bit(50));
+            SetReg(insn_.rd, Emit(Opcode::F32ToHalf, Type::U32, {x}));
+            return true;
+        }
+        if (dst != 2 || src != 2) return Unsupported("F2F between float sizes other than 32-bit and half");
         Ftz(44);
         u32 x = FMod(SrcB(true), insn_.Bit(49), insn_.Bit(45));
         const u32 r = insn_.Bits(39, 2);
@@ -874,6 +908,57 @@ public:
         }
     }
 
+
+    // Derivatives. Compilers compute d/dx as SHFL.BFLY (lane xor 1, within the quad: 0x1c03) of the
+    // value, then FSWZADD of the shuffled and the own value with the quad operation SUB, SUBR, SUB,
+    // SUBR (0x99); d/dy with lane xor 2 and SUB, SUB, SUBR, SUBR (0xa5) (nouveau's lowering of
+    // DFDX/DFDY for Maxwell). NEXUS translates that pair as a fine derivative and refuses other uses
+    // of SHFL and FSWZADD (cross-lane operations in general need subgroup support).
+    bool Shfl() {
+        if (!IsPixel()) return Unsupported("SHFL outside a pixel shader");
+        if (guard_) return Unsupported("predicated SHFL");
+        if (insn_.Bits(30, 2) != 3 || insn_.Bits(28, 2) != 3) return Unsupported("SHFL other than a butterfly with immediate lane and bound");
+        const u32 lane = insn_.Bits(20, 5), bound = insn_.Bits(34, 13);
+        if ((lane != 1 && lane != 2) || bound != 0x1c03) return Unsupported("SHFL lane " + std::to_string(lane) + " bound " + Hex(bound) + " (only the quad derivative pattern)");
+        if (insn_.Bits(48, 3) != 7) return Unsupported("SHFL writing a predicate");
+        const u32 rd = insn_.Bits(0, 8), ra = insn_.Bits(8, 8);
+        if (rd == 255 || ra == 255 || rd == ra) return Unsupported("SHFL register use outside the derivative pattern");
+        SetReg(rd, Reg(ra)); // placeholder: only the FSWZADD below may read it
+        shfl_[rd] = {ra, lane};
+        return true;
+    }
+    bool Fswzadd() {
+        if (!RejectBit(47, "condition-code write") || !RoundingDefault(39)) return false;
+        if (insn_.Bits(44, 2) == 2) return Unsupported("FSWZADD .FMZ");
+        Ftz(44);
+        const u32 ra = insn_.Bits(8, 8), rb = insn_.Bits(20, 8), op = insn_.Bits(28, 8);
+        auto it = shfl_.find(ra);
+        if (it == shfl_.end() || it->second.first != rb) return Unsupported("FSWZADD that is not the second half of a derivative");
+        const u32 lane = it->second.second;
+        if (!((lane == 1 && op == 0x99) || (lane == 2 && op == 0xa5))) return Unsupported("FSWZADD quad operation " + Hex(op) + " with lane " + std::to_string(lane));
+        rro_read_ok_ = true;
+        const u32 x = F(Reg(rb));
+        rro_read_ok_ = false;
+        SetReg(insn_.Bits(0, 8), Emit(Opcode::FDeriv, Type::F32, {x}, lane == 1 ? 0u : 1u));
+        return true;
+    }
+    // IMAD: 32 x 32-bit multiply-add, low or (.HI) high half of the product
+    bool Imad() {
+        if (!NoCcNoX(49)) return false;
+        if (insn_.Bit(50)) return Unsupported("IMAD .SAT");
+        const bool sa = insn_.Bit(48), sb = insn_.Bit(53);
+        const u32 a = Reg(insn_.ra), b = insn_.form == Form::RegCbuf ? Reg(insn_.rb) : SrcB(false), c = U(SrcC());
+        u32 prod;
+        if (insn_.Bit(54)) {
+            if (sa != sb) return Unsupported("IMAD .HI of mixed signedness");
+            prod = Emit(Opcode::IMulHi, Type::U32, {a, b}, sa ? 1u : 0u);
+        } else {
+            prod = Emit(Opcode::IMul, Type::U32, {a, b});
+        }
+        SetReg(insn_.rd, Emit(Opcode::IAdd, Type::U32, {prod, c}));
+        return true;
+    }
+
     bool Rro() {
         if (guard_) return Unsupported("predicated RRO");
         const u32 x = FMod(SrcB(true), insn_.Bit(49), insn_.Bit(45));
@@ -970,6 +1055,9 @@ public:
         case Op::AST: return Ast();
         case Op::IPA: return Ipa();
         case Op::LDC: return Ldc();
+        case Op::SHFL: return Shfl();
+        case Op::FSWZADD: return Fswzadd();
+        case Op::IMAD: return Imad();
         case Op::TEXS: return Texs();
         case Op::TLDS: return Tlds();
         case Op::TLD4S: return Tld4s();
@@ -991,6 +1079,7 @@ public:
             block_->fallthrough = b.fallthrough;
             const bool has_end_insn = b.end_kind != shader::Block::End::Fallthrough;
             rro_.clear();
+            shfl_.clear();
             for (size_t k = 0; k < b.insns.size(); ++k) {
                 offset_ = b.insns[k];
                 u64 w = 0;
@@ -998,7 +1087,7 @@ public:
                 insn_ = Decode(w);
                 if (insn_.pred == 7 && insn_.pred_not) continue; // never executes
                 if (has_end_insn && k + 1 == b.insns.size()) break; // the block's end, below
-                if (insn_.op == Op::SSY || insn_.op == Op::PBK) continue; // resolved by the control-flow analysis
+                if (insn_.op == Op::SSY || insn_.op == Op::PBK || insn_.op == Op::PCNT) continue; // resolved by the control-flow analysis
                 guard_.reset();
                 if (insn_.pred != 7) guard_ = Pred(insn_.pred, insn_.pred_not);
                 One();
@@ -1031,6 +1120,9 @@ private:
     std::optional<u32> guard_;
     std::map<u32, u32> rro_; // registers holding an RRO result in this block: 0 .SINCOS, 1 .EX2
     bool rro_read_ok_ = false;
+    bool fmz_ = false;
+    // SHFL.BFLY results in this block awaiting their FSWZADD: register -> (source register, lane xor)
+    std::map<u32, std::pair<u32, u32>> shfl_;
 };
 
 } // namespace

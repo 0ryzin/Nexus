@@ -25,6 +25,31 @@ bool EvalIcmp(u32 cond, u32 a, u32 b) {
 // Clamp to [0, 1]; NaN becomes 0 and -0 becomes +0.
 float EvalSaturate(float x) { return x > 0.0f ? (x < 1.0f ? x : 1.0f) : 0.0f; }
 
+float HalfToFloat(u16 h) {
+    const u32 sign = (h & 0x8000u) << 16, e = (h >> 10) & 0x1F, m = h & 0x3FF;
+    if (e == 0x1F) return std::bit_cast<float>(sign | 0x7F800000u | (m << 13));
+    if (e == 0) return std::bit_cast<float>(sign) + (sign ? -1.0f : 1.0f) * std::ldexp(static_cast<float>(m), -24);
+    return std::bit_cast<float>(sign | ((e + 112) << 23) | (m << 13));
+}
+
+u32 FloatToHalf(float x) {
+    const u32 b = std::bit_cast<u32>(x), sign = (b >> 16) & 0x8000u;
+    if (std::isnan(x)) return sign | 0x7E00u;
+    const float a = std::fabs(x);
+    if (a >= 65520.0f) return sign | 0x7C00u; // rounds to infinity
+    if (a < std::ldexp(1.0f, -14)) { // denormal half: units of 2^-24, ties to even
+        return sign | static_cast<u32>(std::nearbyint(a * 16777216.0f));
+    }
+    int exp;
+    const float frac = std::frexp(a, &exp); // a = frac * 2^exp, frac in [0.5, 1)
+    const u32 m = static_cast<u32>(std::nearbyint(std::ldexp(frac, 11))); // 11 significant bits
+    u32 e = static_cast<u32>(exp - 1 + 15);
+    u32 mant = m;
+    if (mant == 2048) { mant = 1024; ++e; }
+    if (e >= 31) return sign | 0x7C00u;
+    return sign | (e << 10) | (mant & 0x3FF);
+}
+
 static bool Denormal(u32 bits) { return (bits & 0x7F800000u) == 0 && (bits & 0x007FFFFFu) != 0; }
 static bool AnyDenormalInput(const Inst& in, const std::vector<u32>& v) {
     for (u8 k = 0; k < in.nargs; ++k) if (Denormal(v[in.args[k]])) return true;
@@ -119,6 +144,13 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
             case Opcode::LOr: v[id] = v[a0] || v[a1]; break;
             case Opcode::LXor: v[id] = (v[a0] != 0) != (v[a1] != 0); break;
             case Opcode::LNot: v[id] = !v[a0]; break;
+            case Opcode::HalfToF32: setf(id, HalfToFloat(static_cast<u16>(in.imm ? v[a0] >> 16 : v[a0]))); break;
+            case Opcode::F32ToHalf: v[id] = FloatToHalf(f(a0)); break;
+            case Opcode::FDeriv: v[id] = 0; break; // one thread has no neighbours: not defined (below)
+            case Opcode::IMulHi:
+                v[id] = in.imm ? static_cast<u32>(static_cast<u64>(static_cast<i64>(static_cast<i32>(v[a0])) * static_cast<i32>(v[a1])) >> 32)
+                               : static_cast<u32>((static_cast<u64>(v[a0]) * v[a1]) >> 32);
+                break;
             case Opcode::Tex: {
                 u32 args[8] = {};
                 for (u8 k = 0; k < in.nargs; ++k) args[k] = v[in.args[k]];
@@ -162,6 +194,17 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
                 t[id] = worst == Arbitrary ? Arbitrary : Exact; // NaN: 0 / unordered
                 if (s.denormals_unspecified && AnyDenormalInput(in, v)) t[id] = Arbitrary;
                 break;
+            case Opcode::HalfToF32: { // a half denormal may be flushed by the device (GLSL leaves it open)
+                const u32 h = in.imm ? v[a0] >> 16 : v[a0] & 0xFFFF;
+                t[id] = worst ? Arbitrary : ((h & 0x7C00) == 0 && (h & 0x3FF) != 0) ? Arbitrary : (h & 0x7FFF) > 0x7C00 ? AnyNaN : Exact;
+                break;
+            }
+            case Opcode::F32ToHalf: { // only exact conversions are defined bit for bit (GLSL leaves the rounding open)
+                const float x = f(a0);
+                t[id] = worst || std::isnan(x) || HalfToFloat(static_cast<u16>(v[id])) != x ? Arbitrary : Exact;
+                break;
+            }
+            case Opcode::FDeriv: t[id] = Arbitrary; break;
             case Opcode::FNeg: case Opcode::FAbs: case Opcode::BitcastToF32: case Opcode::BitcastToU32: t[id] = worst; break;
             case Opcode::Select: t[id] = t[a0] == Arbitrary ? static_cast<u8>(Arbitrary) : t[v[a0] ? a1 : a2]; break;
             default: t[id] = worst ? Arbitrary : Exact; break; // integer and logic operations use the bits

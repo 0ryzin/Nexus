@@ -31,9 +31,10 @@ enum SpvOp : u32 {
     OpTypeImage = 25, OpTypeSampledImage = 27, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88,
     OpImageSampleDrefImplicitLod = 89, OpImageSampleDrefExplicitLod = 90, OpImageFetch = 95, OpImageGather = 96,
     OpImageDrefGather = 97, OpImage = 100, OpImageQuerySizeLod = 103, OpImageQueryLevels = 106,
+    OpUMulExtended = 151, OpSMulExtended = 152, OpDPdxFine = 210, OpDPdyFine = 211,
 };
 enum : u32 { CapSampled1D = 43, CapSampledCubeArray = 45, CapImageQuery = 50, ScUniformConstant = 0, ImgBias = 1, ImgLod = 2,
-             BuiltInFragDepth = 22, ModeDepthReplacing = 12 };
+             BuiltInFragDepth = 22, ModeDepthReplacing = 12, CapDerivativeControl = 51, GlslPackHalf2x16 = 58, GlslUnpackHalf2x16 = 62 };
 enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment = 4, ModeOriginUpperLeft = 7,
              ScInput = 1, ScOutput = 3, DecBuiltIn = 11, DecNoPerspective = 13, DecFlat = 14, DecCentroid = 16,
              DecLocation = 30, DecComponent = 31, BuiltInPosition = 0, BuiltInPointSize = 1, BuiltInClipDistance = 3,
@@ -722,6 +723,14 @@ private:
             case O::LOr: v = Op(OpLogicalOr, bt, {A(0), A(1)}); break;
             case O::LXor: v = Op(OpLogicalNotEqual, bt, {A(0), A(1)}); break;
             case O::LNot: v = Op(OpLogicalNot, bt, {A(0)}); break;
+            case O::HalfToF32: v = Op(OpCompositeExtract, ft, {Ext(GlslUnpackHalf2x16, m.Vec(ft, 2), {A(0)}), in.imm ? 1u : 0u}); break;
+            case O::F32ToHalf: v = Ext(GlslPackHalf2x16, ut, {Op(OpCompositeConstruct, m.Vec(ft, 2), {A(0), m.ConstF(0.0f)})}); break;
+            case O::FDeriv: caps_.insert(CapDerivativeControl); v = Op(in.imm ? OpDPdyFine : OpDPdxFine, ft, {A(0)}); break;
+            case O::IMulHi: {
+                const u32 st = m.Struct({ut, ut}, 0x1000); // the extended multiply's result type
+                v = Op(OpCompositeExtract, ut, {Op(in.imm ? OpSMulExtended : OpUMulExtended, st, {A(0), A(1)}), 1});
+                break;
+            }
             case O::Tex: v = Texture(in); break;
             case O::TexComp: v = Op(OpBitcast, ut, {Op(OpCompositeExtract, ft, {A(0), in.imm & 3})}); break;
             }

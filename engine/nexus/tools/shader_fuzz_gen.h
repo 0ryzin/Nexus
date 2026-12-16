@@ -54,7 +54,7 @@ inline u64 SrcB(u32 reg_top, u32 cb_top, u32 imm_top, bool is_float, u64& top) {
 
 inline u64 RandInsn() {
     u64 top = 0, w = 0;
-    switch (Rand(34)) {
+    switch (Rand(38)) {
     case 0: // FADD
         w = SrcB(0x5c58, 0x4c58, 0x3858, true, top) | Reg() | (u64{Reg()} << 8) | Guard();
         for (unsigned b : {45u, 46u, 48u, 49u, 50u}) if (Coin(25)) w |= Bit(b);
@@ -249,8 +249,65 @@ inline u64 RandInsn() {
         if (Coin(30)) w |= Bit(42);
         return w;
     }
+    case 33: { // FMUL / FFMA with .FMZ
+        if (Coin(50)) {
+            w = SrcB(0x5c68, 0x4c68, 0x3868, true, top) | Reg() | (u64{Reg()} << 8) | Guard() | (u64{2} << 44);
+            for (unsigned b : {48u, 50u}) if (Coin(25)) w |= Bit(b);
+            return top | w;
+        }
+        w = Top(0x5980) | Reg() | (u64{Reg()} << 8) | (u64{Reg()} << 20) | (u64{Reg()} << 39) | Guard() | (u64{2} << 53);
+        for (unsigned b : {48u, 49u, 50u}) if (Coin(25)) w |= Bit(b);
+        return w;
+    }
+    case 34: { // F2F to and from half
+        w = Top(0x5ca8) | Reg() | (u64{Reg()} << 20) | Guard();
+        if (Coin(50)) { w |= (u64{2} << 8) | (u64{1} << 10); if (Coin(50)) w |= Bit(41); }
+        else w |= (u64{1} << 8) | (u64{2} << 10);
+        for (unsigned b : {45u, 49u, 50u}) if (Coin(20)) w |= Bit(b);
+        return w;
+    }
+    case 35: { // IMAD: register, constant buffer, immediate; .HI with equal signedness
+        const u32 f = Rand(3);
+        const u32 tops[] = {0x5a00, 0x4a00, 0x3400};
+        w = Top(tops[f]) | Reg() | (u64{Reg()} << 8) | (u64{Reg()} << 39) | Guard();
+        if (f == 0) w |= u64{Reg()} << 20;
+        if (f == 1) w |= (u64{Rand(2)} << 34) | (u64{Rand(64)} << 20);
+        if (f == 2) { const u32 v = Rand(1u << 20); w |= (u64{v & 0x7FFFF} << 20) | ((v >> 19) & 1 ? Bit(56) : 0); }
+        const bool hi = Coin(30), sg = Coin(50);
+        if (hi) w |= Bit(54);
+        if (sg) w |= Bit(48) | Bit(53);
+        else if (!hi && Coin(30)) w |= Bit(48);
+        return w;
+    }
+    case 36: { // XMAD: register or 16-bit immediate form
+        if (Coin(70)) {
+            w = Top(0x5b00) | Reg() | (u64{Reg()} << 8) | (u64{Reg()} << 20) | (u64{Reg()} << 39) | Guard();
+            for (unsigned b : {35u, 36u, 37u, 48u, 49u, 53u}) if (Coin(30)) w |= Bit(b);
+            const u32 modes[] = {0, 1, 2, 4};
+            w |= u64{modes[Rand(4)]} << 50;
+            return w;
+        }
+        w = Top(0x3600) | Reg() | (u64{Reg()} << 8) | (u64{Rand(1u << 16)} << 20) | (u64{Reg()} << 39) | Guard();
+        for (unsigned b : {36u, 37u, 48u, 49u, 53u}) if (Coin(30)) w |= Bit(b);
+        const u32 modes[] = {0, 1, 2, 4};
+        w |= u64{modes[Rand(4)]} << 50;
+        return w;
+    }
+    case 37: { // MUFU: reciprocal, reciprocal square root, logarithm, square root
+        const u32 fns[] = {3, 4, 5, 8};
+        w = Top(0x5080) | Reg() | (u64{Reg()} << 8) | (u64{fns[Rand(4)]} << 20) | Guard();
+        for (unsigned b : {46u, 48u, 50u}) if (Coin(20)) w |= Bit(b);
+        return w;
+    }
     default: return 0x50b0000000070f00ull; // NOP
     }
+}
+
+// RRO then MUFU SIN/COS/EX2 on the same register (the pair compilers emit), unpredicated
+inline void RroMufu(shader_asm::Asm& a) {
+    const u32 r = Rand(kRegs), fn = Rand(3); // 0 cos, 1 sin, 2 ex2 (r not RZ: the pair needs a register)
+    a.Emit(Top(0x5c90) | r | (u64{Reg()} << 20) | (fn == 2 ? Bit(39) : 0) | (Coin(20) ? Bit(45) : 0) | (Coin(20) ? Bit(49) : 0) | (u64{7} << 16));
+    a.Emit(Top(0x5080) | r | (u64{r} << 8) | (u64{fn} << 20) | (Coin(20) ? Bit(50) : 0) | (u64{7} << 16));
 }
 
 inline void Body(shader_asm::Asm& a, int depth, int& label, bool exits = true) {
@@ -269,7 +326,7 @@ inline void Body(shader_asm::Asm& a, int depth, int& label, bool exits = true) {
         } else if (exits && Coin(3)) {
             a.Exit(Rand(7), Coin(50));
         } else {
-            a.Emit(RandInsn());
+            if (Coin(4)) RroMufu(a); else a.Emit(RandInsn());
         }
     }
 }

@@ -112,10 +112,12 @@ int main(int argc, char** argv) {
         ir::ThreadState vs;
         vs.cbuf = cbuf;
         vs.denormals_unspecified = vs.fma_unspecified = vs.minmax_zero_sign_unspecified = lavapipe;
+        vs.approx_unspecified = true;
         vs.input = [&vin](u32 addr, u32) { return addr >= 0x80 && addr < 0xA0 ? vin[(addr - 0x80) / 4] : 0u; };
         ir::ThreadState fs;
         fs.cbuf = cbuf;
         fs.denormals_unspecified = fs.fma_unspecified = fs.minmax_zero_sign_unspecified = lavapipe;
+        fs.approx_unspecified = true;
         const ir::ThreadState vs_init = vs;
         if (ir::Run(vp, vs) != ir::RunResult::Exit) { ++skipped; continue; }
         for (u32 k = 0; k < 12; ++k) {

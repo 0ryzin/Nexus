@@ -76,6 +76,7 @@ int main(int argc, char** argv) {
         s.fma_unspecified = fma_loose;
         s.denormals_unspecified = mode == "lavapipe";
         s.minmax_zero_sign_unspecified = mode == "lavapipe";
+        s.approx_unspecified = true; // MUFU-like functions are approximate on every GPU
         s.cbuf = [&cb](u32 i, u32 o) { return i < 2 && o < 256 ? cb[i * 64 + o / 4] : 0u; };
         ir::ThreadState s_opt = s;
         const ir::ThreadState init_state = s;

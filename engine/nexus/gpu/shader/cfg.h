@@ -3,15 +3,16 @@
 // reconvergence stack statically. Original NEXUS code.
 //
 // Maxwell programs branch with BRA and also through a per-warp call/reconvergence stack: SSY
-// pushes a reconvergence address that SYNC jumps to, PBK pushes a loop exit that BRK jumps to.
+// pushes a reconvergence address that SYNC jumps to, PBK pushes a loop exit that BRK jumps to,
+// PCNT pushes a loop continue point that CONT jumps to (popping what is above it and the entry).
 // For one thread these are plain jumps whose targets depend on what was pushed on the path that
 // led there, so the analysis walks the program carrying the stack and gives every block the
 // stack it starts with. SPIR-V invocations are single threads, so the resolved jumps are exact.
 //
 // What is not resolved is reported, never approximated: unknown instruction words, indirect
-// jumps (BRX, JMX), calls and returns (CAL, JCAL, RET, PRET, PCNT, CONT and the long jumps),
+// jumps (BRX, JMX), calls and returns (CAL, JCAL, RET, PRET and the long jumps),
 // BRA with a condition-code test other than "always", a block reached with two different stacks,
-// SYNC or BRK with no matching entry, and targets outside the program.
+// SYNC, BRK or CONT with no matching entry, and targets outside the program.
 #pragma once
 
 #include <functional>
@@ -23,7 +24,7 @@
 namespace nexus::gpu::shader {
 
 struct StackEntry {
-    enum Kind : u8 { Ssy, Pbk } kind;
+    enum Kind : u8 { Ssy, Pbk, Pcnt } kind;
     u32 target;
     bool operator==(const StackEntry&) const = default;
 };

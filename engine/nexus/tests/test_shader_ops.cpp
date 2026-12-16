@@ -200,6 +200,36 @@ int main() {
         CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit && s.r[3] == x * y, "xmad 32-bit multiply %08x * %08x = %08x (got %08x)", x, y, x * y, s.r[3]);
     }
     CHECK(Refused(R(0x5b00, 3, 1, 2) | F(39, 4) | F(50, 3), "CSFU"), "xmad.csfu");
+    // .FMZ: a zero operand gives +0 whatever the other; otherwise an ordinary multiply
+    {
+        const u64 fmz = R(0x5c68, 3, 1, 2) | F(44, 2);
+        const u32 inf = 0x7F800000u, nan = 0x7FC00000u;
+        CHECK(R3(fmz, {{1, 0}, {2, inf}}) == 0 && R3(fmz, {{1, nan}, {2, 0x80000000u}}) == 0 && R3(fmz, {{1, B(-2.0f)}, {2, 0}}) == 0, "fmul.fmz zero operand: +0");
+        CHECK(R3(fmz, {{1, B(2.0f)}, {2, B(3.0f)}}) == B(6.0f) && (R3(fmz, {{1, inf}, {2, B(2.0f)}}) == inf), "fmul.fmz otherwise IEEE");
+        const u64 ffma_fmz = R(0x5980, 3, 1, 2) | F(39, 4) | F(53, 2);
+        CHECK(R3(ffma_fmz, {{1, inf}, {2, 0}, {4, B(5.0f)}}) == B(5.0f) && R3(ffma_fmz, {{1, B(2.0f)}, {2, B(3.0f)}, {4, B(1.0f)}}) == B(7.0f), "ffma.fmz");
+    }
+    // F2F to and from half: low or (.H1) high half; nearest-even rounding, overflow to infinity
+    {
+        const u64 widen = R(0x5ca8, 3, 0, 2) | F(8, 2) | F(10, 1);
+        CHECK(R3(widen, {{2, 0x3C004000u}}) == B(2.0f) && R3(widen | Bit(41), {{2, 0x3C004000u}}) == B(1.0f), "f2f.f32.f16 low and high");
+        CHECK(R3(widen, {{2, 0x0001u}}) == B(std::ldexp(1.0f, -24)) && R3(widen, {{2, 0xFC00u}}) == 0xFF800000u, "f2f.f32.f16 denormal, -inf");
+        CHECK(R3(widen | Bit(45), {{2, 0x3C00u}}) == B(-1.0f), "f2f.f32.f16 negated");
+        const u64 narrow = R(0x5ca8, 3, 0, 2) | F(8, 1) | F(10, 2);
+        CHECK(R3(narrow, {{2, B(1.0f)}}) == 0x3C00u && R3(narrow, {{2, B(65504.0f)}}) == 0x7BFFu && R3(narrow, {{2, B(1e6f)}}) == 0x7C00u, "f2f.f16.f32 exact, max, overflow");
+        CHECK(R3(narrow, {{2, B(0.1f)}}) == 0x2E66u && R3(narrow, {{2, B(-std::ldexp(1.0f, -24))}}) == 0x8001u, "f2f.f16.f32 rounding, denormal");
+        CHECK(R3(narrow, {{2, B(1.0f + std::ldexp(1.0f, -11))}}) == 0x3C00u && R3(narrow, {{2, B(1.0f + 3 * std::ldexp(1.0f, -11))}}) == 0x3C02u, "f2f.f16.f32 ties to even");
+        CHECK(Refused(narrow | F(39, 3), "rounding mode other than nearest"), "f2f to half rz");
+        CHECK(Refused(R(0x5ca8, 3, 0, 2) | F(8, 3) | F(10, 2), "other than 32-bit and half"), "f2f to f64");
+    }
+    // IMAD: low half, .HI unsigned and signed, immediate and constant-buffer forms
+    CHECK(R3(R(0x5a00, 3, 1, 2) | F(39, 4), {{1, 7}, {2, 6}, {4, 5}}) == 47, "imad");
+    CHECK(R3(R(0x5a00, 3, 1, 2) | F(39, 4), {{1, 0xFFFFFFFFu}, {2, 3}, {4, 5}}) == 2, "imad low wraps");
+    CHECK(R3(R(0x5a00, 3, 1, 2) | F(39, 4) | Bit(54), {{1, 0x80000000u}, {2, 4}, {4, 1}}) == 3, "imad.hi u32");
+    CHECK(R3(R(0x5a00, 3, 1, 2) | F(39, 4) | Bit(54) | Bit(48) | Bit(53), {{1, static_cast<u32>(-2)}, {2, 3}, {4, 0}}) == 0xFFFFFFFFu, "imad.hi s32");
+    CHECK(R3(Top(0x3400) | 3 | (u64{1} << 8) | F(20, 10) | F(39, 4) | (u64{7} << 16), {{1, 9}, {4, 1}}) == 91, "imad immediate");
+    CHECK(Refused(R(0x5a00, 3, 1, 2) | F(39, 4) | Bit(54) | Bit(48), "mixed signedness"), "imad.hi mixed");
+    CHECK(Refused(R(0x5a00, 3, 1, 2) | F(39, 4) | Bit(50), "IMAD .SAT"), "imad.sat");
     // refusals
     CHECK(Refused(R(0x5c28, 3, 1, 2) | Bit(40), ".BREV"), "shr.brev");
     CHECK(Refused(Top(0x3c00) | 3 | (u64{7} << 16), "LOP3 with a constant-buffer or immediate"), "lop3 immediate");

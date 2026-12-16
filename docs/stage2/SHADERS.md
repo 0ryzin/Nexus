@@ -138,8 +138,8 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | Instruction | Forms | Modifiers translated | Refused for now |
 |---|---|---|---|
 | FADD, FADD32I | R, C, I, I32 | neg, abs, sat; ftz noted | .CC, rounding modes |
-| FMUL, FMUL32I | R, C, I, I32 | neg, sat; ftz noted | .CC, rounding, FMZ, result scale |
-| FFMA, FFMA32I | R, C, I, RC, I32 | neg (product and addend), sat, fused rounding | .CC, rounding, FMZ |
+| FMUL, FMUL32I | R, C, I, I32 | neg, sat, .FMZ (a zero operand gives +0); ftz noted | .CC, rounding, result scale |
+| FFMA, FFMA32I | R, C, I, RC, I32 | neg (product and addend), sat, fused rounding, .FMZ | .CC, rounding |
 | FMNMX | R, C, I | neg, abs, min/max predicate; ftz noted | .CC |
 | MUFU | | RCP, RSQ, LG2, SQRT with neg, abs, sat; SIN, COS, EX2 fed by RRO (below) | RCP64H, RSQ64H; SIN/COS/EX2 without a matching RRO |
 | RRO | R, C, I | .SINCOS, .EX2, neg, abs: only as the input of a MUFU SIN/COS/EX2 in the same block | any other reader of its result |
@@ -148,7 +148,7 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | ISETP | R, C, I | 8 comparisons, signed/unsigned, AND/OR/XOR, both outputs | .X |
 | IADD, IADD32I | R, C, I, I32 | neg of either operand | .CC, .X, .SAT, .PO |
 | MOV, MOV32I, SEL, LOP32I | all | LOP32I AND/OR/XOR/PASS_B with inverts | lane masks, .CC, .X |
-| NOP, BRA, SSY, SYNC, PBK, BRK, EXIT, KIL | | through the control-flow analysis | see "Control flow" |
+| NOP, BRA, SSY, SYNC, PBK, BRK, PCNT, CONT, EXIT, KIL | | through the control-flow analysis | see "Control flow" |
 | SHL, SHR | R, C, I | .W, signed/unsigned (32 or more: 0 or the sign) | .CC, .X, .BREV |
 | LOP | R, C, I | AND/OR/XOR/PASS_B, inverts, .T/.Z/.NZ predicate | .CC, .X |
 | LOP3 | R | any table, .T/.Z/.NZ predicate | immediate and constant-buffer forms, .X |
@@ -158,7 +158,9 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | I2F | R, C, I | 8/16/32-bit sources, byte select, signed abs/neg, to f32 | f16/f64, 64-bit sources, rounding modes |
 | F2I | R, C, I | f32 to 8/16/32-bit, round/floor/ceil/trunc, saturating, NaN to 0 | 64-bit, f16/f64 |
 | I2I | R, C, I | to 32 bits; narrower with .SAT | narrowing without .SAT |
-| F2F | R, C, I | f32: round/floor/ceil/trunc, .SAT | other sizes |
+| F2F | R, C, I | f32: round/floor/ceil/trunc, .SAT; f16 to f32 (low or .H1 half); f32 to f16 nearest even | f64, other rounding to f16 |
+| IMAD | R, C, I, RC | low product, .HI with equal signedness | .SAT, .X, .CC, .HI mixed |
+| SHFL + FSWZADD | | the derivative pair (pixel shaders): fine d/dx, d/dy | any other use |
 | FSET, ISET, PSETP | R, C, I | all comparisons, .BF, AND/OR/XOR | .CC, .X |
 | ALD, AST | | vertex shaders: generic attributes, vertex/instance id, position, point size, clip distances | indexed, patch, vertex-select, other stages, predicated AST |
 | IPA | | pixel shaders: FragCoord, generic inputs per header interpolation, pass/multiply/constant, centroid, .SAT | .SC, offset, indexed |
@@ -172,10 +174,17 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | TLD4 | | 2D/cube gather, arrays, component, depth compare, mask | offsets (one or four) |
 | TXQ | | dimensions (width, height, depth/layers, levels) of a texture the program also samples | other queries, textures it does not sample, components the texture does not have |
 
-Next in order (from the real-sample report, below): FMUL.FMZ, F2F to and from half, derivatives
-(SHFL/FSWZADD), IADD.CC/.X with global and local memory (LDG/STG/LDL/STL), IMAD, PCNT/CONT, TXD,
-texture offsets; then S2R, half-precision arithmetic, the LOP3 immediate forms, tessellation and
-geometry.
+Next in order (from the real-sample report, below): IADD.CC/.X with global and local memory
+(LDG/STG/LDL/STL), TXD, texture offsets; then S2R, half-precision arithmetic, the LOP3 immediate
+forms, tessellation and geometry.
+
+Semantics chosen where the hardware's are not documented (each to be confirmed on hardware):
+.FMZ gives +0 for a zero operand (the sign is not documented); F2F to half writes zeros above the
+16-bit result. Derivatives are the pattern nouveau emits for DFDX/DFDY (SHFL.BFLY lane xor 1 or
+2 with bound 0x1c03, then FSWZADD 0x99 or 0xa5: SUB/SUBR per quad lane), translated as SPIR-V
+fine derivatives; nothing else may read the SHFL result, and the source must not change between
+the two. PCNT pushes a continue point; CONT pops what is above it and the entry and jumps there
+(nouveau places PCNT at the loop head, targeting itself).
 
 RRO with MUFU: RRO's output is a range-reduced value in a format the hardware does not document;
 compilers emit RRO immediately before MUFU.SIN/COS/EX2. NEXUS translates the pair as sin, cos or
