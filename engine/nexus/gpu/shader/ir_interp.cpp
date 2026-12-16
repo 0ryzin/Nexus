@@ -221,12 +221,16 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
             case Opcode::SetReg: if (in.imm != 255) s.r_unspec[in.imm] = t[a0]; break;
             case Opcode::SetPred: if (in.imm != 7) s.p_unspec[in.imm] = t[a0]; break;
             case Opcode::GetInput: {
-                if (in.nargs) { t[id] = t[a0] ? static_cast<u8>(Arbitrary) : static_cast<u8>(Exact); break; }
-                auto it = s.in_unspec.find(in.imm);
+                const u32 key = in.imm | ((in.aux & InPatch) ? kPatchKey : 0u);
+                auto it = s.in_unspec.find(key);
+                if (in.nargs) { // per vertex: the same for every vertex (callers set it by address)
+                    t[id] = t[a0] ? static_cast<u8>(Arbitrary) : it == s.in_unspec.end() ? static_cast<u8>(Exact) : it->second;
+                    break;
+                }
                 t[id] = it == s.in_unspec.end() ? static_cast<u8>(Exact) : it->second;
                 break;
             }
-            case Opcode::SetOutput: s.out_unspec[in.imm] = t[a0]; break;
+            case Opcode::SetOutput: s.out_unspec[in.imm | ((in.aux & InPatch) ? kPatchKey : 0u)] = std::max(t[a0], in.nargs > 1 ? t[a1] : static_cast<u8>(Exact)); break;
             case Opcode::GetCbuf: t[id] = worst ? Arbitrary : Exact; break;
             case Opcode::FAdd: case Opcode::FMul: case Opcode::FFma: case Opcode::FRcp: case Opcode::FRsq: case Opcode::FLog2:
             case Opcode::FSqrt: case Opcode::FMin: case Opcode::FMax: case Opcode::FRound: case Opcode::CvtSToF: case Opcode::CvtUToF:

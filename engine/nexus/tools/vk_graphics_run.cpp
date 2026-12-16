@@ -157,7 +157,12 @@ int main(int argc, char** argv) {
     qci.queueFamilyIndex = family;
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
+    VkPhysicalDeviceFeatures have{}, want{};
+    vkGetPhysicalDeviceFeatures(g_phys, &have);
+    want.geometryShader = have.geometryShader;          // for the geometry cases
+    want.tessellationShader = have.tessellationShader;  // for the tessellation cases
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    dci.pEnabledFeatures = &want;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     VK(vkCreateDevice(g_phys, &dci, nullptr, &g_dev));
@@ -215,7 +220,7 @@ int main(int argc, char** argv) {
         binds[i].binding = bindings[i];
         binds[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         binds[i].descriptorCount = 1;
-        binds[i].stageFlags = i < 2 ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
+        binds[i].stageFlags = i < 2 ? VK_SHADER_STAGE_ALL_GRAPHICS & ~VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_FRAGMENT_BIT; // 0, 1: vertex and the middle stages
     }
     VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     dl.bindingCount = 4;
@@ -306,7 +311,9 @@ int main(int argc, char** argv) {
     for (int c = 0; c < cases; ++c) {
         const std::string base = dir + "/case_" + std::to_string(c);
         const std::vector<char> vsv = ReadFile(base + ".vs.spv"), fsv = ReadFile(base + ".fs.spv"), bin = ReadFile(base + ".gbin");
+        const std::vector<char> gsv = ReadFile(base + ".gs.spv"), tcsv = ReadFile(base + ".tcs.spv"), tesv = ReadFile(base + ".tes.spv");
         if (vsv.empty()) continue; // skipped by the generator
+        if ((!gsv.empty() && !want.geometryShader) || (!tcsv.empty() && !want.tessellationShader)) { std::fprintf(stderr, "the device lacks geometry or tessellation shaders\n"); return 3; }
         if (bin.size() != (8 + 128 + 8 + 8 + 1) * 4) { std::fprintf(stderr, "case %d: bad data file\n", c); return 2; }
         const uint32_t* d = reinterpret_cast<const uint32_t*>(bin.data());
         std::memcpy(vertices.map, d, 32);
@@ -316,19 +323,33 @@ int main(int argc, char** argv) {
         const uint32_t* defined = d + 144;
         const bool killed = d[152] != 0;
 
-        VkShaderModule vm = Module(vsv), fm = Module(fsv);
-        VkPipelineShaderStageCreateInfo stages[2] = {};
-        for (uint32_t i = 0; i < 2; ++i) {
-            stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-            stages[i].stage = i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
-            stages[i].module = i ? fm : vm;
-            stages[i].pName = "main";
-        }
+        std::vector<VkShaderModule> mods;
+        std::vector<VkPipelineShaderStageCreateInfo> stages;
+        auto add = [&](const std::vector<char>& code, VkShaderStageFlagBits bit) {
+            if (code.empty()) return;
+            mods.push_back(Module(code));
+            VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+            st.stage = bit;
+            st.module = mods.back();
+            st.pName = "main";
+            stages.push_back(st);
+        };
+        add(vsv, VK_SHADER_STAGE_VERTEX_BIT);
+        add(tcsv, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT);
+        add(tesv, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT);
+        add(gsv, VK_SHADER_STAGE_GEOMETRY_BIT);
+        add(fsv, VK_SHADER_STAGE_FRAGMENT_BIT);
+        const bool tess = !tcsv.empty();
+        VkPipelineInputAssemblyStateCreateInfo ias_case = ias;
+        if (tess) ias_case.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+        VkPipelineTessellationStateCreateInfo tss{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
+        tss.patchControlPoints = 1;
         VkGraphicsPipelineCreateInfo gpi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-        gpi.stageCount = 2;
-        gpi.pStages = stages;
+        gpi.stageCount = static_cast<uint32_t>(stages.size());
+        gpi.pStages = stages.data();
         gpi.pVertexInputState = &vis;
-        gpi.pInputAssemblyState = &ias;
+        gpi.pInputAssemblyState = &ias_case;
+        if (tess) gpi.pTessellationState = &tss;
         gpi.pViewportState = &vps;
         gpi.pRasterizationState = &rs;
         gpi.pMultisampleState = &ms;
@@ -393,8 +414,7 @@ int main(int argc, char** argv) {
         kills += killed;
         ++run;
         vkDestroyPipeline(g_dev, pipe, nullptr);
-        vkDestroyShaderModule(g_dev, vm, nullptr);
-        vkDestroyShaderModule(g_dev, fm, nullptr);
+        for (VkShaderModule m : mods) vkDestroyShaderModule(g_dev, m, nullptr);
     }
     std::printf("vk_graphics_run: %d vertex+pixel cases drawn (%d killed), %d differ from the IR interpreter (%ld components not compared: undefined bits)\n",
                 run, kills, mismatched, not_compared);

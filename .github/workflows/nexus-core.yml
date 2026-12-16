@@ -159,6 +159,16 @@ jobs:
             echo "seed $seed: $n modules valid"
             build/vk_graphics_run gz 500
           done
+      - name: Geometry and tessellation stages, spirv-val and lavapipe draws against the IR interpreter
+        run: |
+          export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          for kind in gs tess; do
+            rm -rf gk && mkdir gk
+            build/shader_fuzz_graphics gk 400 11 lavapipe $kind
+            n=0; for f in gk/*.spv; do spirv-val --target-env vulkan1.1 "$f" || { echo "invalid: $f"; exit 1; }; n=$((n+1)); done
+            echo "$kind: $n modules valid"
+            build/vk_graphics_run gk 400
+          done
       - name: Texture instructions on fixture textures, spirv-val and lavapipe against the IR interpreter
         run: |
           export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
