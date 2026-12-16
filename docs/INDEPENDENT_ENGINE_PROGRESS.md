@@ -276,10 +276,19 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
   - [x] Shader cache (persistence, invalidation) and command-processor integration: draws read,
     compile and hand programs to the renderer interface (test_gpu_draw, test_shader_cache).
   - [x] Integer, logic, conversion and set instructions (67 known cases).
-  - [ ] XMAD, RRO + SIN/COS/EX2, S2R, textures, memory instructions, half precision; real-GPU
-    validation. Step D is not complete until textures work.
-  - [ ] SPIR-V generation with spirv-val in CI; untranslated instructions reported.
-  - [ ] Optimisation, cache foundations, command-processor integration.
+  - [x] XMAD, IMAD, RRO + SIN/COS/EX2, FMZ, half conversions and pairs (HADD2/HMUL2/HFMA2),
+    carry chains, S2R (indices, Y direction, invocation id), local and global memory and
+    atomics (16 Dec); known cases checked with envydis, compute differential on lavapipe.
+  - [x] Textures (16 Dec): TEXS/TLDS/TLD4S/TEX/TLD/TLD4/TXQ/TXD with arrays, cube, depth
+    compare, levels, gradients, offsets; register layouts from nouveau (read in UAM's copy, facts
+    only); texture differential on lavapipe (800 programs on fixture textures, no differences).
+  - [x] Pixel depth output; geometry and tessellation control/evaluation stages; draws compile
+    all five stages.
+  - [x] Real shader samples: 13 GLSL programs written for NEXUS, compiled by UAM in CI; 13 of 13
+    translate with valid SPIR-V (ratchet).
+  - [x] SPIR-V generation with spirv-val in CI; untranslated instructions reported by name.
+  - [ ] Real-GPU validation (needs hardware; lavapipe only so far).
+  - Step D summary and the list of what is refused: `docs/stage2/SHADERS.md`, "Step D".
 - [ ] e. Vulkan renderer.
 
 ## Decisions taken (and why)

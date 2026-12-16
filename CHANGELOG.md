@@ -17,6 +17,13 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   Switch shader code into Vulkan's shader format. Thousands of random test programs give the
   same results in a software Vulkan driver as in NEXUS's own reference. This is not yet tested
   on a graphics card, and no game shader runs yet.
+- **NEXUS's shader compiler now covers the Switch's graphics pipeline.** Textures (sampling,
+  fetching, gathering, shadow comparisons, mipmap levels, offsets), all five shader stages
+  (vertex, tessellation, geometry, pixel with depth output), half-precision maths, memory and
+  atomics are translated, and every draw compiles its shaders through a cache. Thirteen shaders
+  built by a real Switch shader compiler translate. All checks so far ran on a software Vulkan
+  driver; nothing has run on a graphics card or with a game yet, and features that are not
+  supported stop with a message naming them.
 
 - **NEXUS's engine has started on the GPU.** Games can now open the graphics driver and set it up:
   graphics memory, GPU address spaces, synchronisation and command channels. Drawing is not done

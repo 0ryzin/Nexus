@@ -7,15 +7,44 @@ stages; this file describes what exists, not what is planned, except in "Next".
 |---|---|
 | D1 instruction decoder (`gpu/shader/maxwell_isa.h`, `maxwell_decode.cpp`) | Implemented, unit tested, differential tested against envydis, CI verified |
 | Shader program header (`gpu/shader/shader_header.*`) | Implemented, unit tested |
-| Control flow (`gpu/shader/cfg.*`) | Implemented, unit tested |
+| Control flow (`gpu/shader/cfg.*`) | Implemented, unit tested (SSY/SYNC, PBK/BRK, PCNT/CONT, branches to scheduling words) |
 | IR, translation, IR interpreter (`gpu/shader/ir*`, `translate.*`) | Implemented, unit tested; instruction coverage below |
-| Data-flow optimiser (`gpu/shader/opt.*`) | Implemented; optimised vs unoptimised on random programs (compute and vertex+pixel) |
-| SPIR-V generation (`gpu/shader/spirv.*`): test compute, vertex and fragment entry points | Implemented; spirv-val and random-program differentials on lavapipe in CI, passing (software rendering) |
-| Shader cache (`gpu/shader/cache.*`) | Implemented, unit tested (hits, misses, invalidation, persistence, corrupt/stale files) |
-| Command-processor integration (`gpu/engines.cpp` draw path, `gpu/renderer.h`) | Implemented, integration tested with a recording renderer; the Vulkan renderer (step E) is not written yet |
-| Textures, surfaces, memory (LD/ST/LDG/STG/LDS/STS/LDL/STL), RRO with SIN/COS/EX2, S2R, half precision, XMAD | Not implemented: refused by name |
+| Data-flow optimiser (`gpu/shader/opt.*`) | Implemented; optimised vs unoptimised on random programs (compute, vertex+pixel, with geometry and tessellation) |
+| SPIR-V generation (`gpu/shader/spirv.*`): vertex, tessellation control and evaluation, geometry, fragment, test compute | Implemented; spirv-val and random-program differentials on lavapipe in CI (software rendering) |
+| Textures (sample, fetch, gather, size, gradients, offsets, depth compare) | Implemented; routing unit tested; differential against a model of Vulkan's sampling rules on lavapipe |
+| Local and global memory, atomics; special registers; half precision; XMAD | Implemented (see coverage); differential on lavapipe (global memory through buffer device addresses) |
+| Shader cache (`gpu/shader/cache.*`) | Implemented, unit tested (hits, misses, invalidation, persistence, corrupt/stale files, every interface field) |
+| Command-processor integration (`gpu/engines.cpp` draw path, `gpu/renderer.h`) | Implemented for all five stages, integration tested with a recording renderer; the Vulkan renderer (step E) is not written yet |
+| Real shader samples (`tests/shader_samples`, CI `shader-samples`) | 13 of 13 UAM-compiled programs translate, SPIR-V valid; locked by a ratchet |
 
-Nothing here has run a game shader yet, and nothing has run on a GPU.
+Nothing here has run a game shader yet, and nothing has run on a GPU: every Vulkan result below
+is lavapipe (Mesa's CPU rasteriser), which is a check of NEXUS's SPIR-V and of Vulkan semantics,
+not of any GPU hardware or driver.
+
+### Step D: what is complete, and what is not
+
+The pipeline from guest program to SPIR-V is integrated with the draw path for every stage, and
+checked by unit tests (known cases written against envydis's decoding), random-program
+differentials on lavapipe (compute, vertex+pixel, vertex+geometry+pixel,
+vertex+tessellation+pixel, textures, global memory), spirv-val, and real compiler output (UAM).
+Refused by name, with the reason, so that a game needing them shows a gap and not wrong output:
+
+- Instructions: LOP3 immediate and constant-buffer forms (layout unconfirmed), HSET2/HSETP2 and
+  half-precision immediates, CAS/INC/DEC/SAFEADD and 64-bit or float atomics, shared memory
+  (LDS/STS) and compute-only instructions, surfaces (SULD/SUST/SUATOM), bindless textures (TEX.B and
+  friends), multisample fetch, four-offset gathers, texture level clamps, TXD on 3D/cube,
+  8/16-bit global stores, indexed attributes (ALD/AST with a register address), SHFL/FSWZADD
+  other than derivatives, VOTE, S2R registers other than those listed, double precision.
+- Pipeline: vertex program A (VERTEX_CULL_BEFORE_FETCH), partial colour masks, geometry output
+  streams other than 0, transform feedback, compute dispatch (KeplerCompute).
+- Chosen semantics not confirmed on hardware (documented where they are used): FMZ's +0, half
+  results above bit 15 of F2F, half-precision operand selections, vertex handles as indices and
+  the invocation info as 0, local memory starting at zero.
+- Not validated without GPUs: fused FFMA in drivers, denormal preservation, MUFU accuracy against
+  the hardware, derivatives, implicit-level sampling, formats other than RGBA32F/D32, filtering.
+
+Formats, samplers (TIC/TSC), addressing modes, the global memory table and vertex/render-target
+types are the renderer's (step E); the compiled shader lists what it needs.
 
 ## Instruction decoder (D1)
 
@@ -419,6 +448,13 @@ about 1,100 register/predicate values per seed not compared; 8,933 modules valid
    sign there), now not compared. Result for `24cce02`: 934 pairs over two seeds drawn, no
    differences; all vertex and fragment modules valid.
 
+Latest results (CI run for `312be99`, 16 Dec 2026; lavapipe, software rendering): compute,
+2,978 programs over three seeds with XMAD, IMAD, FMZ, half conversions and pairs, MUFU with RRO,
+carry chains, local and global memory and atomics: no differences (about 1,000 values per seed
+not compared, undefined bits); vertex+pixel, 968 pairs: no differences; textures, 800 programs on
+the fixture textures: no differences; all modules valid. Geometry and tessellation draws: see
+"Geometry and tessellation draws" below.
+
 lavapipe is not a model GPU, and three of its behaviours are left out of the comparison in
 its mode (`shader_fuzz ... lavapipe`), all within what Vulkan allows or observed deviations:
 
@@ -464,11 +500,7 @@ reference to test NEXUS's decoder against.
 
 ## Next
 
-1. Attribute and constant-buffer instructions (ALD, AST, IPA, LDC) with vertex and fragment
-   entry points.
-2. The remaining integer, logic and conversion instructions; RRO with SIN/COS/EX2; textures.
-3. The shader cache keyed by code and state, and the hook from the command processor's draw
-   path; a structuriser in place of the dispatch loop.
-
-ETA for step D as a whole: about one to two weeks of session time, with differential and
-mutation testing at each stage.
+Step E (the Vulkan renderer) consumes these shaders. Compiler work that remains is driven by
+what games and step E need: the refusals above (surfaces and compute first), a structuriser in
+place of the dispatch loop (performance, measured on GPUs), and hardware confirmation of the
+chosen semantics.
