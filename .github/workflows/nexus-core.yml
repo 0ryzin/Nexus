@@ -158,3 +158,45 @@ jobs:
             echo "seed $seed: $n modules valid"
             build/vk_graphics_run gz 500
           done
+
+  # Real Maxwell programs from the GLSL samples in tests/shader_samples/glsl, compiled by UAM (the
+  # deko3d homebrew shader compiler, zlib/MIT; built here only, never part of NEXUS), translated
+  # by NEXUS (report of unsupported instructions) and validated with spirv-val.
+  shader-samples:
+    runs-on: ubuntu-latest
+    env:
+      UAM_COMMIT: 5a5afc2bae8b55409ab36ba45be63fcb73f68993
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build cmake meson python3 python3-mako bison flex spirv-tools
+      - name: Build UAM (reference compiler, CI only)
+        run: |
+          git init uam && cd uam
+          git fetch --depth 1 https://github.com/devkitPro/uam.git "$UAM_COMMIT"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$UAM_COMMIT"
+          meson setup build --buildtype=release
+          ninja -C build
+      - name: Compile the samples
+        run: |
+          mkdir -p dksh
+          for f in engine/nexus/tests/shader_samples/glsl/*; do
+            n=$(basename "$f"); ext="${n##*.}"
+            case "$ext" in vert) st=vert;; frag) st=frag;; geom) st=geom;; tesc) st=tess_ctrl;; tese) st=tess_eval;; comp) st=comp;; esac
+            uam/build/uam -s "$st" -o "dksh/$n.dksh" "$f"
+          done
+          ls -l dksh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shader-samples-dksh
+          path: dksh/
+      - name: NEXUS translation report and spirv-val
+        run: |
+          cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target shader_sample_check
+          mkdir -p spv
+          build/shader_sample_check --spirv=spv dksh/*.dksh
+          for f in spv/*.spv; do [ -e "$f" ] || continue; spirv-val --target-env vulkan1.1 "$f" || { echo "invalid: $f"; exit 1; }; done
