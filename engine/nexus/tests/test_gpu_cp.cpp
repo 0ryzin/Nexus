@@ -306,6 +306,42 @@ void ThreeD() {
     CHECK(!k.Submit(k.ch, gap) && gap.find("compute") != std::string::npos, "compute launch: gap");
 }
 
+void TwoD() {
+    // FERMI_TWOD_A surface copy: an 8x4 area of a 64x16 block-linear A8B8G8R8 surface (two-GOB blocks)
+    // at (5, 3) to (10, 2) of a 32x8 pitch surface, clipped to x < 15 (cl902d.h methods)
+    Rig r;
+    std::string gap;
+    r.Inc(2, 0x000, {0x902D});
+    const u64 src = kData + 0x8000, dst = kData + 0xA000;
+    BlockLinear sb;
+    sb.width_bytes = 64 * 4; sb.height = 16; sb.block_height_log2 = 1;
+    for (u32 y = 0; y < 16; ++y)
+        for (u32 x = 0; x < 64; ++x) { const u32 v = (y << 8) | x | 0xAB000000u; r.Put(src + sb.Offset(x * 4, y), &v, 4); }
+    std::vector<u32> before(32 * 8, 0x11111111);
+    r.Put(dst, before.data(), before.size() * 4);
+    r.Inc(2, 0x200, {0xD5, 1, 0, 1, 0, 32 * 4, 32, 8, u32(dst >> 32), u32(dst)});     // DST: format, pitch layout, block, depth, layer, pitch, w, h, address
+    r.Inc(2, 0x230, {0xD5, 0, 0x10, 1});                                               // SRC: format, block linear, two-GOB blocks, depth
+    r.Inc(2, 0x244, {0, 64, 16, u32(src >> 32), u32(src)});                            // SRC: pitch, w, h, address
+    r.Inc(2, 0x280, {0, 0, 15, 8, 1});                                                 // clip: x0, y0, width 15, height 8, enabled
+    r.Inc(2, 0x2AC, {3});                                                              // SRCCOPY
+    r.Inc(2, 0x88C, {0});                                                              // point sampling
+    r.Inc(2, 0x8B0, {10, 2, 8, 4, 0, 1, 0, 1, 0, 5, 0});                               // dst x0 y0 w h, du/dx, dv/dy, src x0 (frac, int), y0 frac
+    r.Inc(2, 0x8DC, {3});                                                              // SRC_Y0_INT: starts the copy
+    CHECK(r.Submit(r.ch, gap), "2D copy: %s", gap.c_str());
+    bool ok = true;
+    for (u32 y = 0; y < 8; ++y)
+        for (u32 x = 0; x < 32; ++x) {
+            const bool in = x >= 10 && x < 15 && y >= 2 && y < 6;
+            const u32 want = in ? (((3 + y - 2) << 8) | (5 + x - 10) | 0xAB000000u) : 0x11111111u;
+            ok &= r.R32(dst + (y * 32 + x) * 4) == want;
+        }
+    CHECK(ok, "2D copy: block-linear source pixels at the clipped destination, the rest untouched");
+    // a scaled copy is a gap
+    r.Inc(2, 0x8C4, {2});
+    r.Inc(2, 0x8DC, {3});
+    CHECK(!r.Submit(r.ch, gap) && gap.find("scaling") != std::string::npos, "scaled 2D copy: gap (%s)", gap.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -313,6 +349,7 @@ int main() {
     HostMethods();
     InlineAndCopy();
     ThreeD();
+    TwoD();
     std::printf("gpu command processor: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

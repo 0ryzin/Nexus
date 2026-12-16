@@ -3,8 +3,10 @@
 Status: the driver interface (nvdrv), the display (vi, buffer queue, 60 Hz refresh) and the
 command processor (GPFIFO, pushbuffers, host methods, copies, inline-to-memory, semaphores,
 syncpoints, constant-buffer loads, macros, 3D state) are implemented and tested. The shader
-compiler and the Vulkan renderer are not written yet: a draw, clear, compute launch or 2D blit
-stops the channel with a NEXUS gap that names the method; it is never dropped.
+compiler (`SHADERS.md`) and the Vulkan renderer (`RENDERER.md`, in progress since 16 Dec 2026) now
+carry out draws and clears within their documented scope. 2D copies are carried out for 1:1
+same-format copies. Compute launches and everything outside that scope stop the channel with a
+NEXUS gap that names the method or the missing piece; nothing is dropped.
 
 ## Layers
 
@@ -99,7 +101,15 @@ names into `gpu/method_tables.inc`.
   reduction afterwards. Physical addresses and quarter-GOB blocks are gaps.
 - **Inline-to-memory (KEPLER_INLINE_TO_MEMORY_B, and inside 3D and compute).** Pitch and
   block-linear destinations, semaphore release or reduction on completion.
-- **2D and compute.** State is recorded; blits and launches are gaps.
+- **2D (FERMI_TWOD_A).** PIXELS_FROM_MEMORY copies are carried out on the CPU (16 Dec 2026) when
+  they are 1:1 and point-sampled, between surfaces of the same format (pitch or block-linear,
+  destination layer), with the clip rectangle.
+  - The source position of a destination pixel is taken as SRC_X0 + (x − DST_X0), likewise for
+    y.
+  - Scaled, filtered and format-converting copies are gaps, and so are ROP/blend operations and
+    colour keys.
+  - Checked by `test_gpu_cp`: a block-linear source copied to a clipped pitch destination.
+- **Compute.** State is recorded; launches are gaps.
 - **Errors.** A GPU address that is not mapped, a method on an unbound subchannel, SET_OBJECT of a
   class the channel did not allocate, a macro with unused parameters: the channel stops with a
   "GPU channel error" report, and later submissions to it are refused with that reason.

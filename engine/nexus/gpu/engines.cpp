@@ -601,15 +601,78 @@ private:
 };
 
 // ---------------- FERMI_TWOD_A (0x902D) ----------------
+// Surface copies (PIXELS_FROM_MEMORY, started by writing SRC_Y0_INT): carried out on the CPU for
+// 1:1 point-sampled copies between surfaces of the same format, pitch or block-linear; scaled,
+// filtered, format-converting, ROP/blend and colour-keyed copies are gaps. Registers: NVIDIA
+// open-gpu-doc cl902d.h (MIT). The source position of destination pixel (x, y) is taken as
+// SRC_X0 + (x - DST_X0) * DU_DX (32.32 fixed point), likewise for y.
 class TwoD final : public Engine {
 public:
     u32 Class() const override { return 0x902D; }
     Exec Write(u32 m, u32 v, Ctx& c) override {
         if (m / 4 >= regs_.size()) return c.Gap("GPU channel error: 2D method " + Hex(m));
         regs_[m / 4] = v;
+        if (m == 0x08DC) return Copy(c); // PIXELS_FROM_MEMORY_SRC_Y0_INT
         const char* name = MethodNameOf(0x902D, m);
         if (IsState(name) || NoEffect(name) || !std::strcmp(name, "?")) return Exec::Done;
         return c.Gap(std::string("2D method ") + name + " (" + Hex(m) + ")");
+    }
+
+private:
+    u32 R(u32 m) const { return regs_[m / 4]; }
+    struct Surf {
+        u32 format = 0, bpp = 0, width = 0, height = 0, depth = 1, layer = 0, pitch = 0;
+        bool linear = false;
+        u64 base = 0;
+        BlockLinear bl;
+        u64 Address(u32 x, u32 y) const { return linear ? base + u64{y} * pitch + u64{x} * bpp : base + bl.Offset(x * bpp, y, layer); }
+    };
+    // base: SET_DST_FORMAT (0x200) or SET_SRC_FORMAT (0x230); the other registers follow in the same order,
+    // except the source has no LAYER (it is SET_SRC_DEPTH's neighbour at 0x240, which invalidates a cache)
+    bool Read(Surf& s, bool dst, Ctx& c) {
+        const u32 b = dst ? 0x200 : 0x230;
+        s.format = R(b) & 0xFF;
+        s.linear = R(b + 4) & 1;
+        const u32 block = R(b + 8);
+        s.depth = std::max<u32>(R(b + 0xC), 1);
+        s.layer = dst ? R(0x210) : 0;
+        s.pitch = dst ? R(0x214) : R(0x244);
+        s.width = dst ? R(0x218) : R(0x248);
+        s.height = dst ? R(0x21C) : R(0x24C);
+        s.base = dst ? (u64{R(0x220) & 0xFF} << 32) | R(0x224) : (u64{R(0x250) & 0xFF} << 32) | R(0x254);
+        const ColorFormatInfo f = ColorFormat(s.format);
+        if (!f.name) { c.Gap("2D copy of surface format " + Hex(s.format)); return false; }
+        s.bpp = f.bytes;
+        if (!s.linear) s.bl = BlockLinear{s.width * s.bpp, s.height, s.depth, Bits(block, 6, 4), Bits(block, 10, 8)};
+        if (!s.linear && s.layer >= s.depth) { c.Gap("2D copy to layer " + std::to_string(s.layer) + " of a surface of depth " + std::to_string(s.depth)); return false; }
+        return true;
+    }
+    Exec Copy(Ctx& c) {
+        if (R(0x2AC) != 3 && R(0x2AC) != 0) return c.Gap("2D operation " + std::to_string(R(0x2AC)) + " (ROP and blending)");
+        if (R(0x29C) & 1) return c.Gap("2D copy with a colour key");
+        if (R(0x88C) & 0x10) return c.Gap("2D copy with bilinear filtering");
+        if (R(0x8C0) || R(0x8C4) != 1 || R(0x8C8) || R(0x8CC) != 1 || R(0x8D0) || R(0x8D8))
+            return c.Gap("2D copy with scaling or a fractional source position");
+        Surf src, dst;
+        if (!Read(src, false, c) || !Read(dst, true, c)) return Exec::Stop;
+        if (src.format != dst.format) return c.Gap("2D copy between formats " + Hex(src.format) + " and " + Hex(dst.format) + " (conversion)");
+        const u32 dx0 = R(0x8B0), dy0 = R(0x8B4), w = R(0x8B8), h = R(0x8BC), sx0 = R(0x8D4), sy0 = R(0x8DC);
+        u32 x0 = dx0, y0 = dy0, x1 = dx0 + w, y1 = dy0 + h;
+        if (R(0x290) & 1) { // SET_CLIP_ENABLE: SET_CLIP_X0/Y0/WIDTH/HEIGHT
+            x0 = std::max(x0, R(0x280)); y0 = std::max(y0, R(0x284));
+            x1 = std::min(x1, R(0x280) + R(0x288)); y1 = std::min(y1, R(0x284) + R(0x28C));
+        }
+        if (u64{w} * h > (64u << 20)) return c.Gap("a 2D copy of more than 64M pixels");
+        std::vector<u8> px(src.bpp);
+        for (u32 y = y0; y < y1; ++y)
+            for (u32 x = x0; x < x1; ++x) {
+                const u32 sx = sx0 + (x - dx0), sy = sy0 + (y - dy0);
+                if (sx >= src.width || sy >= src.height || x >= dst.width || y >= dst.height)
+                    return c.Gap("2D copy outside a surface (source " + std::to_string(sx) + "," + std::to_string(sy) + ")");
+                if (!c.as.Read(src.Address(sx, sy), px.data(), px.size())) return c.Gap("GPU channel error: 2D copy from unmapped GPU memory");
+                if (!c.as.Write(dst.Address(x, y), px.data(), px.size())) return c.Gap("GPU channel error: 2D copy to unmapped GPU memory");
+            }
+        return Exec::Done;
     }
 };
 
