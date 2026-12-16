@@ -6,7 +6,8 @@ It is not part of any NEXUS release build, and no game has been drawn with it.
 
 Every result on this page comes from **lavapipe** (Mesa's software Vulkan driver, llvmpipe).
 That covers both CI and this development workspace, which has a lavapipe ICD at
-`/opt/lavapipe/lvp_icd.json`. **Nothing here has run on GPU hardware.**
+`/opt/lavapipe/lvp_icd.json`. **Nothing here has run on GPU hardware.** The plan for the first
+hardware runs, and the tables for their results, are in `HARDWARE_VALIDATION.md`.
 
 ## What the renderer does (E2)
 
