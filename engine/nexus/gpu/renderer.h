@@ -36,6 +36,8 @@ struct DrawCall {
     u32 instance = 0;          // instance id of this draw (BEGIN_INSTANCE_ID first/subsequent)
     std::array<DrawStage, 6> stages{}; // pipeline slots: 0 vertex A, 1 vertex B, 2 tessellation init,
                                        // 3 tessellation, 4 geometry, 5 pixel
+    const u32* regs = nullptr;         // the 3D engine's method registers (0x1000 words), valid during Draw:
+                                       // render targets, vertex streams, viewports and the rest of the state
 };
 
 class Renderer {

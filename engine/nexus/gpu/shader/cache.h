@@ -43,6 +43,8 @@ struct CompiledShader {
     std::vector<std::pair<u32, ir::TexBinding>> textures;
     bool uses_global = false;
     u32 local_bytes = 0;
+    u32 cbufs_used = 0;      // bit i: constant buffer slot i is read
+    u32 input_slots = 0;     // bit i: generic input slot i is read (vertex: the vertex attributes)
     bool Ok() const { return error.empty(); }
 };
 

@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS Vulkan renderer (GPU step E2): carries out the 3D engine's draws with the shaders NEXUS's
+// compiler made. For each draw it reads the colour targets, vertex streams and constant buffers
+// from guest GPU memory, draws with a pipeline built from the 3D engine's registers, and writes the
+// colour targets back to guest memory, so the guest sees the pixels where the GPU would have put
+// them. State this renderer does not carry out yet (textures, depth and stencil, blending, indexed
+// and instanced draws, ...) stops the draw with a gap naming it; nothing is skipped silently.
+//
+// This first version is deliberately simple: every draw uploads and reads back its targets and
+// waits for the GPU. Keeping surfaces on the GPU between draws comes with the texture cache (E3).
+// Original NEXUS code.
+#pragma once
+
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "gpu/renderer.h"
+#include "gpu/vk/device.h"
+
+namespace nexus::gpu::vk {
+
+class VulkanRenderer final : public Renderer {
+public:
+    explicit VulkanRenderer(Device& device) : dev_(device) {}
+    ~VulkanRenderer() override;
+    std::string Draw(const DrawCall& draw, AddressSpace& as) override;
+
+    u64 draws() const { return draws_; }
+    size_t pipelines() const { return pipelines_.size(); }
+
+private:
+    struct Pipeline {
+        VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkRenderPass render_pass = VK_NULL_HANDLE;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        std::vector<VkShaderModule> modules;
+    };
+    void Destroy(Pipeline& p);
+
+    Device& dev_;
+    std::map<std::vector<u64>, Pipeline> pipelines_;
+    // what keeps the shaders that a cached pipeline was built from alive (the key holds their addresses)
+    std::vector<std::shared_ptr<const shader::CompiledShader>> keep_;
+    u64 draws_ = 0;
+};
+
+} // namespace nexus::gpu::vk

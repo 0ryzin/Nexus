@@ -10,6 +10,7 @@
 #include <functional>
 
 #include "gpu/block_linear.h"
+#include "gpu/formats.h"
 #include "gpu/gpu.h"
 #include "gpu/renderer.h"
 #include "gpu/shader/cache.h"
@@ -332,6 +333,7 @@ private:
         d.first_vertex = first;
         d.vertex_count = count;
         d.instance = instance_;
+        d.regs = regs_.data();
         if (!c.gpu.shader_cache) c.gpu.shader_cache = std::make_shared<shader::ShaderCache>();
         const u64 region = (u64{regs_[0x1608 / 4] & 0xFF} << 32) | regs_[0x160C / 4];
         static const char* kSlot[6] = {"vertex A", "vertex", "tessellation init", "tessellation", "geometry", "pixel"};
@@ -354,8 +356,18 @@ private:
             std::vector<u8> guest;
             std::string why;
             if (!ReadProgram(c.as, st.program_address, guest, why)) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + why);
-            shader::StageInterface iface; // vertex input and colour output types come with the renderer (step E): float for now
+            shader::StageInterface iface;
             iface.cbuf_binding_base = j * 18;
+            iface.texture_binding_base = 6 * 18 + j * 32; // after the 6 x 18 constant buffers; 32 per stage
+            iface.global_table_binding = 6 * 18 + 6 * 32 + j;
+            // integer vertex attributes and render targets are integers to the shader
+            static const shader::AttrType kKind[3] = {shader::AttrType::Float, shader::AttrType::Sint, shader::AttrType::Uint};
+            for (u32 i = 0; i < 32; ++i) iface.vertex_input[i] = kKind[static_cast<int>(VertexAttributeKind(regs_[(0x1160 + 4 * i) / 4]))];
+            const u32 ct = regs_[0x121C / 4]; // SET_CT_SELECT: shader output k goes to target TARGETk (3 bits each from bit 4)
+            for (u32 k = 0; k < 8; ++k) {
+                const u32 rt = (ct >> (4 + 3 * k)) & 7;
+                iface.color_output[k] = kKind[static_cast<int>(ColorFormat(regs_[(0x0810 + rt * 64) / 4] & 0xFF).kind)];
+            }
             // tessellation state (SET_TESSELLATION_PARAMETERS) and the geometry input primitive
             const u32 tp = regs_[0x320 / 4];
             iface.tess_domain = Bits(tp, 1, 0);

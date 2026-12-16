@@ -47,7 +47,8 @@ NEXUS's own engine code is GPL-3.0-or-later. It includes, unmodified and with th
 - libnx headers and sources used only by tests (`engine/nexus/tests/third_party/libnx`), ISC.
 
 It was written with reference to documentation that is not copied into the repository: switchbrew
-(protocols), envytools (MIT; macro processor and surface layout descriptions), the Arm
+(protocols), envytools (MIT; macro processor and surface layout descriptions, and the 3D
+engine register layout in rnndb `gf100_3d.xml` for the Vulkan renderer), the Arm
 Architecture Reference Manual, and the NVIDIA Tegra X1 Technical Reference Manual.
 
 envytools' disassembler, envydis (MIT, commit `f102b82381f3f11cee113d16374c87091db039d9`), is

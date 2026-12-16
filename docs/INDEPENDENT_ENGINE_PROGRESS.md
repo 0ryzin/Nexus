@@ -295,8 +295,13 @@ spirv-tools (this workspace has no Vulkan driver) ~1-2 weeks.
   - [x] E1 Vulkan access: Khronos headers vendored (Apache-2.0 OR MIT, pinned), Vulkan loaded at
     run time (no link-time dependency), device creation with feature negotiation (what is missing
     is recorded, not assumed), buffers, one-time submission. Runs on lavapipe in CI.
-  - [ ] E2 guest state to Vulkan: render targets (block-linear write-back), vertex streams,
-    constant buffers, viewport/scissor, pipelines from the compiled shaders, draws.
+  - [ ] E2 guest state to Vulkan (in progress): `VulkanRenderer` draws non-indexed draws into
+    colour targets in guest memory (pitch and block-linear, read before and written back after),
+    with vertex streams, constant buffers, viewport 0, surface clip and scissor, write masks and
+    cached pipelines from the compiled shaders of all five stages. Everything else is refused
+    with a gap. 13 checks on lavapipe (`tests/test_vk_renderer.cpp`); no GPU hardware. Details,
+    gaps and unconfirmed semantics: `docs/stage2/RENDERER.md`. Still to do in E2: indexed draws,
+    instancing, then a draw from a real program's pushbuffer.
   - [ ] E3 textures (TIC/TSC, formats, block-linear upload), samplers; global memory table.
   - [ ] E4 depth/stencil, blending, rasteriser state, clears; presentation.
 

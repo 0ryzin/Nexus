@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NEXUS Vulkan renderer: draws sent through pushbuffers to the 3D engine, compiled by NEXUS's
+// shader compiler and drawn by the Vulkan renderer into colour targets in guest GPU memory; the
+// test reads the guest memory back and compares the pixels with what the draw must produce.
+// Exits 77 (skipped) where there is no Vulkan device. In CI this runs on lavapipe, a software
+// rasteriser: a pass there says nothing about GPU hardware.
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
+#include <memory>
+#include <vector>
+
+#include "gpu/gpu.h"
+#include "gpu/block_linear.h"
+#include "gpu/vk/renderer.h"
+#include "shader_programs.h"
+
+using namespace nexus;
+using namespace nexus::gpu;
+
+static int checks, failures;
+#define CHECK(c, ...) do { ++checks; if (!(c)) { ++failures; std::printf("FAIL " __VA_ARGS__); std::printf("\n"); } } while (0)
+
+namespace {
+
+constexpr u64 kCpu = 0x10000000, kSize = 0x100000;
+constexpr u64 kGpu = 0x100000000;
+constexpr u64 kRegion = kGpu + 0x80000; // programs
+constexpr u64 kVerts = kGpu + 0xA0000;
+constexpr u64 kCbuf = kGpu + 0xC0000;
+constexpr u64 kTarget = kGpu + 0xD0000;
+constexpr u32 kW = 64, kH = 32;
+
+u32 Fb(float f) { return std::bit_cast<u32>(f); }
+
+struct Rig {
+    std::shared_ptr<FlatMemory> mem = std::make_shared<FlatMemory>(kCpu, kSize);
+    Gpu gpu;
+    Channel ch;
+    u64 pb = kGpu, pb_start = kGpu;
+    Rig(Renderer* r) {
+        auto as = std::make_shared<AddressSpace>();
+        as->Configure(0x20000, 0x1000000, 0x100000000, 1ull << 40);
+        as->Reserve(kSize, 0x20000, 0, true, kGpu);
+        as->Map(mem, kCpu, kSize, 0x20000, 0, true, kGpu);
+        ch.address_space = as;
+        ch.classes = {0xB197};
+        gpu.AddChannel(&ch);
+        gpu.clock_ns = [] { return u64{1}; };
+        gpu.renderer = r;
+        Inc(0x000, {0xB197});
+    }
+    void W(u32 w) { mem->Write(kCpu + (pb - kGpu), &w, 4); pb += 4; }
+    void Inc(u32 method, std::initializer_list<u32> d) { W((1u << 29) | (u32(d.size()) << 16) | (method / 4)); for (u32 v : d) W(v); }
+    bool Submit(std::string& gap) {
+        const u32 n = static_cast<u32>((pb - pb_start) / 4);
+        GpfifoEntry e;
+        e.raw = (pb_start & 0xFFFFFFFC) | (((pb_start >> 32) & 0xFF) << 32) | (u64{n} << 42);
+        pb_start = pb;
+        std::vector<GpfifoEntry> v{e};
+        gap.clear();
+        return gpu.Submit(ch, v, false, gap) && gpu.Run(gap) && gap.empty();
+    }
+    void Put(u64 a, const void* p, size_t n) { mem->Write(kCpu + (a - kGpu), p, n); }
+    void Get(u64 a, void* p, size_t n) { mem->Read(kCpu + (a - kGpu), p, n, Access::Read); }
+
+    // A vertex and a pixel program, the vertex stream (three vertices: position, colour), the
+    // constant buffer the pixel program reads alpha from, viewport 0 over the whole target.
+    void Setup(const float colours[3][4], float alpha) {
+        const auto vs = shader_programs::Vertex(), ps = shader_programs::Pixel();
+        Put(kRegion, vs.data(), vs.size());
+        Put(kRegion + 0x400, ps.data(), ps.size());
+        Inc(0x1608, {u32(kRegion >> 32), u32(kRegion)});
+        Inc(0x2000 + 1 * 64, {1u | (1u << 4)}); Inc(0x2004 + 1 * 64, {0x0}); Inc(0x2010 + 1 * 64, {0});
+        Inc(0x2000 + 5 * 64, {1u | (5u << 4)}); Inc(0x2004 + 5 * 64, {0x400}); Inc(0x2010 + 5 * 64, {4});
+        const float cb[4] = {0, 0, alpha, 0};
+        Put(kCbuf, cb, sizeof cb);
+        Inc(0x2380, {0x100, u32(kCbuf >> 32), u32(kCbuf)});
+        Inc(0x2410 + 4 * 32, {1u | (3u << 4)});
+        // a triangle that covers the whole target: (-1,-1), (3,-1), (-1,3)
+        const float pos[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
+        float v[3][8];
+        for (int i = 0; i < 3; ++i) {
+            v[i][0] = pos[i][0]; v[i][1] = pos[i][1]; v[i][2] = 0.5f; v[i][3] = 1.0f;
+            for (int c = 0; c < 4; ++c) v[i][4 + c] = colours[i][c];
+        }
+        Put(kVerts, v, sizeof v);
+        const u32 f32x4 = (1u << 21) | (7u << 27);
+        Inc(0x1160, {0u | (0u << 7) | f32x4, 0u | (16u << 7) | f32x4});                       // attributes 0, 1: stream 0
+        Inc(0x1C00, {32u | (1u << 12), u32(kVerts >> 32), u32(kVerts)});                      // stream 0: stride 32, enabled
+        Inc(0x1F00, {u32((kVerts + sizeof v - 1) >> 32), u32(kVerts + sizeof v - 1)});         // limit
+        Inc(0x037C, {1});                                                                    // raster enable
+        Inc(0x192C, {1});                                                                    // viewport transform on
+        Inc(0x193C, {1});                                                                    // clip depth 0..1
+        Inc(0x0A00, {Fb(kW / 2.0f), Fb(kH / 2.0f), Fb(1.0f), Fb(kW / 2.0f), Fb(kH / 2.0f), Fb(0.0f)});
+        Inc(0x0FF4, {kW << 16, kH << 16});                                                    // surface clip
+        Inc(0x1A00, {0x1111});                                                               // CT_WRITE(0): RGBA
+    }
+    void Target(u32 format, bool pitch, u32 width_reg, u32 block_height_log2 = 0) {
+        Inc(0x121C, {1});                                                                    // CT_SELECT: one target, target 0
+        Inc(0x0800, {u32(kTarget >> 32), u32(kTarget), width_reg, kH, format, pitch ? (1u << 12) : (block_height_log2 << 4)});
+    }
+    void Draw() { Inc(0x1618, {4}); Inc(0xD74, {0}); Inc(0xD78, {3}); Inc(0x1614, {0}); }
+};
+
+// The interpolated colour at pixel (x, y): w is 1, so it is linear in window coordinates.
+void Expected(const float c[3][4], u32 x, u32 y, float out[3]) {
+    const float nx = (x + 0.5f - kW / 2.0f) / (kW / 2.0f), ny = (y + 0.5f - kH / 2.0f) / (kH / 2.0f);
+    const float b1 = (nx + 1) / 4, b2 = (ny + 1) / 4, b0 = 1 - b1 - b2;
+    for (int k = 0; k < 3; ++k) out[k] = b0 * c[0][k] + b1 * c[1][k] + b2 * c[2][k];
+}
+
+u32 Pattern(u32 i) { return 0x9E3779B9u * (i + 1); }
+
+} // namespace
+
+int main() {
+    std::string why;
+    auto dev = vk::Device::Create({}, why);
+    if (!dev) { std::printf("skipped: no Vulkan device (%s)\n", why.c_str()); return 77; }
+    std::printf("device: %s (%s)%s\n", dev->caps().device_name.c_str(), dev->caps().driver_name.c_str(),
+                dev->caps().cpu ? " - a software rasteriser, not GPU hardware" : "");
+    vk::VulkanRenderer renderer(*dev);
+    const float colours[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+    std::string gap;
+
+    { // 1: pitch-layout A8B8G8R8 target: every pixel interpolated, alpha from the constant buffer
+        Rig r(&renderer);
+        r.Setup(colours, 0.25f);
+        r.Target(0xD5, true, kW * 4);
+        std::vector<u8> before(kW * kH * 4, 0x5A);
+        r.Put(kTarget, before.data(), before.size());
+        r.Draw();
+        CHECK(r.Submit(gap), "pitch draw: %s", gap.c_str());
+        std::vector<u8> px(kW * kH * 4);
+        r.Get(kTarget, px.data(), px.size());
+        int bad = 0;
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) {
+                float e[3];
+                Expected(colours, x, y, e);
+                const u8* p = &px[(y * kW + x) * 4];
+                for (int k = 0; k < 3; ++k) if (std::fabs(p[k] - e[k] * 255.0f) > 1.01f) ++bad;
+                if (p[3] != 64) ++bad;
+            }
+        CHECK(bad == 0, "pitch target: %d components differ", bad);
+        CHECK(renderer.draws() == 1 && renderer.pipelines() == 1, "one draw, one pipeline");
+        // the same draw again: the pipeline is reused
+        r.Draw();
+        CHECK(r.Submit(gap) && renderer.pipelines() == 1 && renderer.draws() == 2, "pipeline reused: %s", gap.c_str());
+    }
+    { // 2: block-linear target (two-GOB blocks) with a scissor rectangle: pixels outside keep their bytes
+        Rig r(&renderer);
+        r.Setup(colours, 0.25f);
+        r.Target(0xD5, false, kW, 1);
+        BlockLinear bl{kW * 4, kH, 1, 1, 0};
+        std::vector<u32> before(bl.size() / 4);
+        for (u32 i = 0; i < before.size(); ++i) before[i] = Pattern(i);
+        r.Put(kTarget, before.data(), bl.size());
+        r.Inc(0x0E00, {1, (40u << 16) | 8u, (20u << 16) | 4u}); // SET_SCISSOR_ENABLE(0), x 8..40, y 4..20
+        r.Draw();
+        CHECK(r.Submit(gap), "block-linear draw: %s", gap.c_str());
+        std::vector<u8> mem(bl.size());
+        r.Get(kTarget, mem.data(), mem.size());
+        int bad_in = 0, bad_out = 0;
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) {
+                const u64 o = bl.Offset(x * 4, y);
+                const u8* p = &mem[o];
+                if (x >= 8 && x < 40 && y >= 4 && y < 20) {
+                    float e[3];
+                    Expected(colours, x, y, e);
+                    for (int k = 0; k < 3; ++k) if (std::fabs(p[k] - e[k] * 255.0f) > 1.01f) ++bad_in;
+                    if (p[3] != 64) ++bad_in;
+                } else if (std::memcmp(p, reinterpret_cast<const u8*>(before.data()) + o, 4) != 0) {
+                    ++bad_out;
+                }
+            }
+        CHECK(bad_in == 0, "block-linear target, inside the scissor: %d components differ", bad_in);
+        CHECK(bad_out == 0, "block-linear target, outside the scissor: %d pixels changed", bad_out);
+        // 3: alpha not written (CT_WRITE): alpha keeps the old bytes, colour is written
+        r.Put(kTarget, before.data(), bl.size());
+        r.Inc(0x0E00, {0});
+        r.Inc(0x1A00, {0x0111});
+        r.Draw();
+        CHECK(r.Submit(gap), "masked draw: %s", gap.c_str());
+        r.Get(kTarget, mem.data(), mem.size());
+        int bad_alpha = 0, bad_rgb = 0;
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) {
+                const u64 o = bl.Offset(x * 4, y);
+                float e[3];
+                Expected(colours, x, y, e);
+                for (int k = 0; k < 3; ++k) if (std::fabs(mem[o + k] - e[k] * 255.0f) > 1.01f) ++bad_rgb;
+                if (mem[o + 3] != reinterpret_cast<const u8*>(before.data())[o + 3]) ++bad_alpha;
+            }
+        CHECK(bad_rgb == 0 && bad_alpha == 0, "write mask: %d colour, %d alpha differences", bad_rgb, bad_alpha);
+        // 4: state the renderer does not carry out stops the channel with a gap
+        r.Inc(0x1360, {1}); // SET_BLEND(0)
+        r.Draw();
+        CHECK(!r.Submit(gap) && gap.find("blending") != std::string::npos, "blending refused: %s", gap.c_str());
+    }
+    { // 5: RF32_GF32_BF32_AF32 pitch target: exact float interpolation
+        Rig r(&renderer);
+        r.Setup(colours, 0.75f);
+        r.Target(0xC0, true, kW * 16);
+        std::vector<float> px(kW * kH * 4, -7.0f);
+        r.Put(kTarget, px.data(), px.size() * 4);
+        r.Draw();
+        CHECK(r.Submit(gap), "float draw: %s", gap.c_str());
+        r.Get(kTarget, px.data(), px.size() * 4);
+        int bad = 0;
+        float worst = 0;
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) {
+                float e[3];
+                Expected(colours, x, y, e);
+                const float* p = &px[(y * kW + x) * 4];
+                for (int k = 0; k < 3; ++k) { worst = std::max(worst, std::fabs(p[k] - e[k])); if (std::fabs(p[k] - e[k]) > 1e-4f) ++bad; }
+                if (p[3] != 0.75f) ++bad;
+            }
+        CHECK(bad == 0, "float target: %d components differ (worst %g)", bad, worst);
+    }
+    { // 6: a colour format NEXUS does not map: a gap naming it
+        Rig r(&renderer);
+        r.Setup(colours, 0.25f);
+        r.Target(0xE6, true, kW * 4); // X8R8G8B8
+        r.Draw();
+        CHECK(!r.Submit(gap) && gap.find("X8R8G8B8") != std::string::npos, "unmapped format refused: %s", gap.c_str());
+    }
+    std::printf("%d checks, %d failures\n", checks, failures);
+    return failures ? 1 : 0;
+}

@@ -150,6 +150,11 @@ int main(int argc, char** argv) {
             ShaderCache c(cfg);
             auto e = c.Get(SpirvStage::Fragment, shader_programs::PixelWithTexture(), y);
             CHECK(e->Ok() && e->textures.size() == 1 && e->textures[0].first == 3 && e->textures[0].second.dim == ir::TexDim::D2, "texture handle recorded: %s", e->error.c_str());
+            CHECK(e->cbufs_used == 0, "no constant buffers read");
+            auto v = c.Get(SpirvStage::Vertex, shader_programs::Vertex(), StageInterface{});
+            CHECK(v->Ok() && v->input_slots == 0x3, "vertex inputs 0 and 1 recorded (%x)", v->input_slots);
+            auto p = c.Get(SpirvStage::Fragment, shader_programs::Pixel(), fi);
+            CHECK(p->Ok() && p->cbufs_used == (1u << 3), "constant buffer 3 recorded (%x)", p->cbufs_used);
             std::string err;
             CHECK(c.Save(file, &err), "save: %s", err.c_str());
         }
@@ -158,6 +163,9 @@ int main(int argc, char** argv) {
         CHECK(c.Load(file, &why), "load: %s", why.c_str());
         auto e = c.Get(SpirvStage::Fragment, shader_programs::PixelWithTexture(), y);
         CHECK(c.stats().hits == 1 && e->textures.size() == 1 && e->textures[0].first == 3, "texture handle persisted");
+        CHECK(c.Get(SpirvStage::Vertex, shader_programs::Vertex(), StageInterface{})->input_slots == 0x3 &&
+              c.Get(SpirvStage::Fragment, shader_programs::Pixel(), fi)->cbufs_used == (1u << 3) && c.stats().hits == 3,
+              "inputs and constant buffers persisted");
         std::remove(file.c_str());
     }
     { // the registers live at exit include the depth output (regression: the optimiser could drop

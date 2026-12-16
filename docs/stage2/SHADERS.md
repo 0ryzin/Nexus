@@ -18,7 +18,7 @@ stages; this file describes what exists, not what is planned, except in "Next".
 | Textures (sample, fetch, gather, size, gradients, offsets, depth compare) | Implemented; routing unit tested; differential against a model of Vulkan's sampling rules on lavapipe |
 | Local and global memory, atomics; special registers; half precision; XMAD | Implemented (see coverage); differential on lavapipe (global memory through buffer device addresses) |
 | Shader cache (`gpu/shader/cache.*`) | Implemented, unit tested (hits, misses, invalidation, persistence, corrupt/stale files, every interface field) |
-| Command-processor integration (`gpu/engines.cpp` draw path, `gpu/renderer.h`) | Implemented for all five stages, integration tested with a recording renderer; the Vulkan renderer (step E) is not written yet |
+| Command-processor integration (`gpu/engines.cpp` draw path, `gpu/renderer.h`) | Implemented for all five stages, integration tested with a recording renderer and, since 16 Dec, drawn by the Vulkan renderer on lavapipe (`docs/stage2/RENDERER.md`) |
 | Real shader samples (`tests/shader_samples`, CI `shader-samples`) | 13 of 13 UAM-compiled programs translate, SPIR-V valid; locked by a ratchet |
 
 Nothing here has run a game shader yet, and nothing has run on a GPU: every Vulkan result below
@@ -364,9 +364,10 @@ pixel. Each compiled shader lists what the renderer must provide: its texture ha
 image types, whether it accesses global memory, its local memory. A program NEXUS cannot
 translate, vertex program A, a geometry program on quads, split BEGIN modes, indexed draws and the
 absence of a renderer each stop the channel with a gap naming them. Vertex input and colour output
-types are passed as float until the renderer (step E) supplies them from the vertex and
-render-target formats; texture descriptors (TIC/TSC), the global memory table and the patch size
-are also the renderer's.
+types come from the vertex attribute and colour-target formats (integer formats are integer
+inputs and outputs; since 16 Dec, cache format 6, which also records the constant buffers and
+input slots a program reads). Texture descriptors (TIC/TSC), the global memory table and the
+patch size are the renderer's (`docs/stage2/RENDERER.md`).
 
 `tests/test_gpu_draw.cpp` (26 checks) drives this with pushbuffers and a recording renderer.
 
