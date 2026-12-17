@@ -250,6 +250,8 @@ std::string SurfaceSet::Read(const u32* regs, bool all_colors, const std::vector
 // ---- the cache -------------------------------------------------------------------------------
 
 SurfaceCache::~SurfaceCache() {
+    std::string why;
+    dev_.Flush(why); // nothing recorded may still use the images
     for (auto& [key, s] : surfaces_) DestroySurface(*s);
     for (auto& [key, fb] : framebuffers_) dev_.fn().vkDestroyFramebuffer(dev_.device(), fb, nullptr);
 }
@@ -300,15 +302,17 @@ void SurfaceCache::DestroySurface(CachedSurface& s) {
     const VkDevice device = dev_.device();
     for (auto it = framebuffers_.begin(); it != framebuffers_.end();) { // framebuffers over its view
         if (s.view && std::find(it->first.begin() + 1, it->first.end() - 2, reinterpret_cast<u64>(s.view)) != it->first.end() - 2) {
-            f.vkDestroyFramebuffer(device, it->second, nullptr);
+            dev_.Defer([&f, device, fb = it->second] { f.vkDestroyFramebuffer(device, fb, nullptr); }); // after the batch
             it = framebuffers_.erase(it);
         } else {
             ++it;
         }
     }
-    if (s.view) f.vkDestroyImageView(device, s.view, nullptr);
-    if (s.image) f.vkDestroyImage(device, s.image, nullptr);
-    if (s.memory) f.vkFreeMemory(device, s.memory, nullptr);
+    dev_.Defer([&f, device, view = s.view, image = s.image, memory = s.memory] { // after the batch that uses it
+        if (view) f.vkDestroyImageView(device, view, nullptr);
+        if (image) f.vkDestroyImage(device, image, nullptr);
+        if (memory) f.vkFreeMemory(device, memory, nullptr);
+    });
     image_bytes_ -= s.image_size;
     if (s.dirty) --dirty_count_;
     s.view = VK_NULL_HANDLE;

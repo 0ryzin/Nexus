@@ -198,6 +198,8 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
 
 Device::~Device() {
     if (device_) {
+        std::string why;
+        Flush(why);
         f_.vkDeviceWaitIdle(device_);
         if (fence_) f_.vkDestroyFence(device_, fence_, nullptr);
         if (pool_) f_.vkDestroyCommandPool(device_, pool_, nullptr);
@@ -295,10 +297,47 @@ bool Device::ImportHost(void* host, VkDeviceSize size, Buffer& out, std::string&
 }
 
 void Device::DestroyBuffer(Buffer& b) {
+    if (open_ && (b.buffer || b.memory)) { // the batch may use it
+        Buffer held = b;
+        deferred_.push_back([this, held]() mutable { DestroyBufferNow(held); });
+        b = Buffer{};
+        return;
+    }
+    DestroyBufferNow(b);
+}
+
+void Device::DestroyBufferNow(Buffer& b) {
     if (b.map) f_.vkUnmapMemory(device_, b.memory);
     if (b.buffer) f_.vkDestroyBuffer(device_, b.buffer, nullptr);
     if (b.memory) f_.vkFreeMemory(device_, b.memory, nullptr);
     b = Buffer{};
+}
+
+void Device::Defer(std::function<void()> f) {
+    if (open_) deferred_.push_back(std::move(f));
+    else f();
+}
+
+void Device::Serialise() {
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    f_.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+}
+
+bool Device::Flush(std::string& why) {
+    bool ok = true;
+    if (open_) {
+        open_ = false;
+        recorded_ = 0;
+        ++batches_;
+        ok = EndOneTime(why);
+    }
+    // deferred work runs even after a failure: the device is idle or lost either way
+    std::vector<std::function<void()>> run;
+    run.swap(deferred_);
+    for (auto& f : run) f();
+    return ok;
 }
 
 bool Device::BeginOneTime(std::string& why) {

@@ -414,3 +414,24 @@ classification is per instruction.
   target whose guest bytes did not change is compared, not uploaded.
 - **Still per operation:** one submission and wait per draw, and texture uploads. Batching draws
   into one submission is the next step.
+
+## Batching (17 Dec 2026, NEXUS's own Vulkan renderer, measured)
+
+- **Setup.** The surface benchmark above (`test_vk_renderer`, `NEXUS_BENCH=1`; 1280x720
+  block-linear RGBA8, full-screen triangles), three runs each, in the same session on the same
+  machine (lavapipe, 2-core Xeon at 2.1 GHz). For "before", the batch size was set to 1 in a
+  temporary build, which submits and waits once per operation.
+
+| | One submission per operation | Batched |
+|---|---|---|
+| Per draw, 50 draws in one submission | 2.17–2.29 ms | 1.98–2.16 ms |
+| Per submission of one draw | 6.32–6.89 ms | 5.92–7.45 ms |
+
+- **What it shows.** On lavapipe a draw's cost is the CPU rasterising 1280x720 pixels.
+  Submission and waiting are a small part, so batching changes little (about 5%, within this
+  machine's noise).
+- **Not measured.** On GPU hardware, a submission and fence wait per draw costs more relative to
+  the draw. That benefit is expected but not measured; nothing has run on hardware yet.
+- These figures are lower than the surface-cache figures of 16 Dec 2026 for the same benchmark
+  (2.5–3.1 ms). Machine load differs between sessions, which is why "before" was measured again
+  here.

@@ -174,11 +174,22 @@ void VulkanRenderer::Attach(AddressSpace& as) {
 }
 
 std::string VulkanRenderer::Flush(AddressSpace& as) {
+    std::string why;
+    if (!FlushBatch(why)) return "renderer: " + why;
     if (std::string e = surfaces_.Flush(as); !e.empty()) return "renderer: " + e;
     return {};
 }
 
+bool VulkanRenderer::FlushBatch(std::string& why) {
+    batch_in_place_ = false;
+    return dev_.Flush(why);
+}
+
 bool VulkanRenderer::BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size) {
+    // recorded work that reads or writes guest memory in place must run before anything else touches it
+    if (batch_in_place_ && dev_.batch_open() && !surfaces_.flushing()) {
+        if (!FlushBatch(flush_error_)) return false;
+    }
     if (!surfaces_.any_dirty() || surfaces_.flushing()) return true;
     const u64 end = gpu_addr + size < gpu_addr ? ~u64{0} : gpu_addr + size;
     flush_error_ = surfaces_.Flush(as, gpu_addr, end);
@@ -191,6 +202,8 @@ void VulkanRenderer::Destroyed(AddressSpace& as) {
 }
 
 VulkanRenderer::~VulkanRenderer() {
+    std::string why;
+    dev_.Flush(why); // recorded work finishes before the pipelines and caches go
     for (AddressSpace* as : observed_) as->SetAccessObserver(nullptr);
     for (auto& [key, p] : pipelines_) Destroy(p);
     for (auto& [key, p] : compute_pipelines_) Destroy(p);
@@ -723,7 +736,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     Device::Buffer vertices, uniforms, index_buffer;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     auto cleanup = [&]() {
-        if (pool) f.vkDestroyDescriptorPool(device, pool, nullptr);
+        if (pool) dev_.Defer([&f, device, pool] { f.vkDestroyDescriptorPool(device, pool, nullptr); }); // after the batch
         surf.Destroy();
         dev_.DestroyBuffer(vertices);
         dev_.DestroyBuffer(uniforms);
@@ -794,11 +807,11 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // the global memory table (layout in gpu/vk/global_memory.h)
     VkDescriptorBufferInfo table_info{};
     if (!gbindings.empty()) {
-        if (gw.in_place()) // shaders reach guest memory directly, past the access hook
+        if (gw.in_place()) { // shaders reach guest memory directly, past the access hook
             if (std::string e = surfaces_.Flush(as); !e.empty()) return fail(e);
-        if (gw.in_place())
-        if (std::string e = surfaces_.Flush(as); !e.empty()) return fail(e);
-    if (std::string e = gw.Create(as); !e.empty()) return fail(e);
+            batch_in_place_ = true;
+        }
+        if (std::string e = gw.Create(as); !e.empty()) return fail(e);
         table_info = gw.table();
         for (auto [binding, stage] : gbindings) {
             (void)stage;
@@ -814,7 +827,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     if (!writes.empty()) f.vkUpdateDescriptorSets(device, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
 
     // ---- record: upload, draw, read back ----
-    const bool ok = dev_.Submit([&](VkCommandBuffer cmd) {
+    const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
         texset.RecordUpload(cmd, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
         surf.RecordUpload(cmd);
         VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -923,7 +936,7 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
     }
     const VkClearRect rect{{{x0, y0}, {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)}}, 0, 1};
     const Functions& f = dev_.fn();
-    const bool ok = dev_.Submit([&](VkCommandBuffer cmd) {
+    const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
         surf.RecordUpload(cmd);
         VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         rb.renderPass = pass;
@@ -1019,7 +1032,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     Device::Buffer uniforms;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     auto cleanup = [&] {
-        if (pool) f.vkDestroyDescriptorPool(device, pool, nullptr);
+        if (pool) dev_.Defer([&f, device, pool] { f.vkDestroyDescriptorPool(device, pool, nullptr); }); // after the batch
         dev_.DestroyBuffer(uniforms);
         gw.Destroy();
         texset.Destroy();
@@ -1036,6 +1049,10 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
             const u32 n = std::min(b.size, kCbufBytes);
             if (n && !as.Read(b.address, static_cast<u8*>(uniforms.map) + k * kCbufBytes, n)) return fail("a compute constant buffer is in unmapped GPU memory");
         }
+    }
+    if (gw.in_place() && !gw.empty()) { // shaders reach guest memory directly, past the access hook
+        if (std::string e = surfaces_.Flush(as); !e.empty()) return fail(e);
+        batch_in_place_ = true;
     }
     if (std::string e = gw.Create(as); !e.empty()) return fail(e);
     if (std::string e = texset.Create(as, samplers_); !e.empty()) return fail(e);
@@ -1077,7 +1094,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     std::vector<VkDescriptorImageInfo> image_infos;
     texset.AddWrites(set, image_infos, writes);
     if (!writes.empty()) f.vkUpdateDescriptorSets(device, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
-    const bool ok = dev_.Submit([&](VkCommandBuffer cmd) {
+    const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
         texset.RecordUpload(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
         f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &set, 0, nullptr);

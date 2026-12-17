@@ -5,6 +5,7 @@
 // command buffers. Headless: presentation is added on top. Original NEXUS code.
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -77,17 +78,41 @@ public:
     bool ImportHost(void* host, VkDeviceSize size, Buffer& out, std::string& why);
     void DestroyBuffer(Buffer& b);
 
-    // Records with `record` into a one-time command buffer, submits it and waits.
-    template <typename F> bool Submit(F&& record, std::string& why) {
-        if (!BeginOneTime(why)) return false;
+    // The batch: work is recorded into one command buffer that is submitted only by Flush (the
+    // renderer's synchronisation points, or when the host needs results). Work recorded after other
+    // work waits for all of it (a full memory barrier), as separate submissions did. While a batch
+    // is open, DestroyBuffer and Defer hold their work until it has completed.
+    template <typename F> bool Record(F&& record, std::string& why) {
+        if (!open_) {
+            if (!BeginOneTime(why)) return false;
+            open_ = true;
+        } else {
+            Serialise();
+        }
         record(cmd_);
-        return EndOneTime(why);
+        if (++recorded_ >= kMaxBatch) return Flush(why);
+        return true;
     }
+    // Records, then submits everything recorded and waits.
+    template <typename F> bool Submit(F&& record, std::string& why) { return Record(record, why) && Flush(why); }
+    // Submits the batch (if any), waits, then runs the deferred work.
+    bool Flush(std::string& why);
+    // Runs `f` once the open batch has completed, or now when none is open.
+    void Defer(std::function<void()> f);
+    bool batch_open() const { return open_; }
+    u64 batches() const { return batches_; } // batches submitted
+    static constexpr u32 kMaxBatch = 256;     // operations in one batch at most
 
 private:
     Device() = default;
     bool BeginOneTime(std::string& why);
     bool EndOneTime(std::string& why);
+    void Serialise();
+    void DestroyBufferNow(Buffer& b);
+    bool open_ = false;
+    u32 recorded_ = 0;
+    u64 batches_ = 0;
+    std::vector<std::function<void()>> deferred_;
 
     Functions f_;
     PFN_vkGetMemoryHostPointerPropertiesEXT host_pointer_props_ = nullptr;

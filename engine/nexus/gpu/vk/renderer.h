@@ -38,6 +38,7 @@ public:
     void Destroyed(AddressSpace& as) override;
     const SurfaceCache& surface_cache() const { return surfaces_; }
     const std::string& last_flush_error() const { return flush_error_; }
+    u64 batches() const { return dev_.batches(); }
 
     u64 draws() const { return draws_; }
     u64 clears() const { return clears_; }
@@ -58,6 +59,8 @@ private:
     void Destroy(Pipeline& p);
 
     void Attach(AddressSpace& as);
+    bool FlushBatch(std::string& why);
+    bool batch_in_place_ = false; // the open batch uses guest memory in place (global memory)
     Device& dev_;
     GuestMemoryView view_;
     SurfaceCache surfaces_;

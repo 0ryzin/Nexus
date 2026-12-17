@@ -728,6 +728,75 @@ int main() {
         CHECK(renderer.surface_cache().stats().surfaces < st2.surfaces, "surface cache: an address space's surfaces dropped with it");
     }
 
+    { // 26: batching (gpu/vk/device.h): work is recorded and submitted at synchronisation points. (a) a red clear
+      // and then, in the same submission, a compute launch that loads the target's first pixel through global
+      // memory and stores it elsewhere: the clear must be written back first. (b) a compute launch storing
+      // 0x0D15 and then an inline-to-memory write of 0x12345678 to the same word: the launch must run before
+      // the engine writes. (c) ten clears in one submission are one batch.
+        using shader_programs::Top;
+        auto i32 = [](u32 rd, u32 ra, u32 imm) { return Top(0x1c00) | rd | (u64{ra} << 8) | (u64{imm} << 20) | (u64{7} << 16); };
+        auto mem = [](u32 top, u32 r, u32 ra, u32 off) { return Top(top) | r | (u64{ra} << 8) | (u64{off & 0xFFFFFF} << 20) | (u64{7} << 16) | (u64{1} << 45); };
+        constexpr u64 kQmd = kGpu + 0xF9000, kOut = kGpu + 0xC8000;
+        auto launch = [&](Rig& r, const std::vector<u64>& words, u64 p0, u64 p1) {
+            r.Put(kRegion + 0x800, words.data(), words.size() * 8);
+            const u64 ptrs[2] = {p0, p1};
+            r.Put(kCbuf + 0x300, ptrs, 16);
+            u32 qmd[64] = {};
+            auto set = [&qmd](u32 hi, u32 lo, u32 v) { for (u32 b = lo; b <= hi; ++b) { const u32 bit = (v >> (b - lo)) & 1u; qmd[b / 32] = (qmd[b / 32] & ~(1u << (b % 32))) | (bit << (b % 32)); } };
+            set(583, 580, 1); set(579, 576, 7); set(287, 256, 0x800);
+            set(415, 384, 1); set(431, 416, 1); set(447, 432, 1);
+            set(607, 592, 1); set(623, 608, 1); set(639, 624, 1);
+            set(640, 640, 1); set(959, 928, u32(kCbuf + 0x300)); set(967, 960, u32((kCbuf + 0x300) >> 32)); set(991, 975, 0x100);
+            r.Put(kQmd, qmd, sizeof qmd);
+            r.IncSub(1, 0x000, {0xB1C0});
+            r.IncSub(1, 0x1608, {u32(kRegion >> 32), u32(kRegion)});
+            r.IncSub(1, 0x02B4, {u32(kQmd >> 8)});
+            r.IncSub(1, 0x02BC, {3});
+        };
+        shader_asm::Asm la; // [c0[8]] = [c0[0]]
+        la.Emit(shader_programs::Ldc(4, 0, 0)); la.Emit(shader_programs::Ldc(5, 0, 4));
+        la.Emit(shader_programs::Ldc(6, 0, 8)); la.Emit(shader_programs::Ldc(7, 0, 12));
+        la.Emit(mem(0xeed4, 9, 4, 0)); la.Emit(mem(0xeedc, 9, 6, 0));
+        la.Exit();
+        shader_asm::Asm sa; // [c0[0]] = 0x0D15
+        sa.Emit(shader_programs::Ldc(4, 0, 0)); sa.Emit(shader_programs::Ldc(5, 0, 4));
+        sa.Emit(i32(9, 0xFF, 0x0D15)); sa.Emit(mem(0xeedc, 9, 4, 0));
+        sa.Exit();
+        const auto load_prog = la.Finish(), store_prog = sa.Finish();
+        {
+            Rig r(&renderer);
+            r.Setup(colours, 1.0f);
+            r.Target(0xD5, true, kW * 4);
+            r.ClearValues(1, 0, 0, 1, 0, 0);
+            r.Inc(0x19D0, {0x3C});
+            const u32 junk = 0xDEADBEEF;
+            r.Put(kOut, &junk, 4);
+            launch(r, load_prog, kTarget, kOut);
+            u32 got = 0;
+            CHECK(r.Submit(gap) && (r.Get(kOut, &got, 4), got == 0xFF0000FFu), "batching: a compute launch reads a cleared target through global memory (%s; %08x)", gap.c_str(), got);
+        }
+        {
+            Rig r(&renderer);
+            const u32 zero = 0;
+            r.Put(kOut, &zero, 4);
+            launch(r, store_prog, kOut, 0);
+            r.Inc(0x0180, {4, 1, u32(kOut >> 32), u32(kOut), 4});
+            r.Inc(0x01B0, {1});
+            r.Inc(0x01B4, {0x12345678});
+            u32 got = 0;
+            CHECK(r.Submit(gap) && (r.Get(kOut, &got, 4), got == 0x12345678u), "batching: an engine write after a recorded launch lands last (%s; %08x)", gap.c_str(), got);
+        }
+        {
+            Rig r(&renderer);
+            r.Setup(colours, 1.0f);
+            r.Target(0xD5, true, kW * 4);
+            CHECK(r.Submit(gap), "batching: setup");
+            const u64 b0 = renderer.batches();
+            for (int k = 0; k < 10; ++k) { r.ClearValues(k / 10.0f, 0, 0, 1, 0, 0); r.Inc(0x19D0, {0x3C}); }
+            CHECK(r.Submit(gap) && renderer.batches() - b0 <= 2, "batching: ten clears in one submission, %llu batches", (unsigned long long)(renderer.batches() - b0));
+        }
+    }
+
     // Surface benchmark (NEXUS_BENCH only; printed, not checked): a 1280x720 block-linear RGBA8
     // target (blocks of 16 GOBs), full-screen triangles: 50 draws in one submission, and 20
     // submissions of one draw each. Measures what a draw costs with the render target round trip.
@@ -761,6 +830,7 @@ int main() {
     }
 
     { // 21: a compute launch (MAXWELL_COMPUTE_B, QMD 01_07): 64 threads load in[i] through a base pointer in
+        const u64 dispatches0 = renderer.dispatches();
       // constant buffer 0, store it to shared memory, wait at BAR.SYNC, and write their neighbour's word
       // (shared[i + 1]; the last thread reads past the 256 declared bytes: 0) to out[i] = base + 256 + 4i
         using shader_programs::Top;
@@ -814,7 +884,7 @@ int main() {
         u32 sem = 0;
         r.Get(kSem, &sem, 4);
         CHECK(bad == 0, "compute: neighbour words through shared memory and a barrier (%d differ; out[0] %x)", bad, out[0]);
-        CHECK(sem == 0xC0FFEE && renderer.dispatches() == 1, "compute: QMD semaphore release (%x)", sem);
+        CHECK(sem == 0xC0FFEE && renderer.dispatches() == dispatches0 + 1, "compute: QMD semaphore release (%x)", sem);
     }
 
     { // 22b: depth textures (docs/stage2/RENDERER.md, "Depth textures"). (a) 8x8 threads fetch (TLDS.LZ) texel

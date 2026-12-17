@@ -240,8 +240,31 @@ block sizes).
   - The renderer detaches from the address spaces when it is destroyed.
 - **Copies.** Block-linear copies move 16-byte runs (contiguous inside a GOB) instead of single
   pixels.
-- **Not cached yet:** textures (uploaded for every operation), and the operation's own
-  submission and wait (each draw is still one submission).
+- **Not cached yet:** textures (uploaded for every operation).
+
+### Batching (since 17 Dec 2026)
+
+- **Recording.** Draws, clears and compute launches are recorded into one command buffer
+  (`Device::Record`) and submitted with one wait (`Device::Flush`). Up to 256 operations go in a
+  batch.
+- **Ordering.** Each operation after the first waits for all earlier ones (a full memory
+  barrier), as separate submissions did.
+- **Lifetimes.** Per-operation resources (buffers, descriptor pools, texture images, evicted
+  surfaces and framebuffers) are destroyed only after the batch completes (`Device::Defer`;
+  `DestroyBuffer` defers itself while a batch is open).
+- **A batch is submitted:**
+  - at the renderer's synchronisation points (`Flush`);
+  - before render targets are written back;
+  - before the copy path's global memory is read back;
+  - before the global memory table is rebuilt (the old table and its imports may still be in
+    use);
+  - before any engine reads or writes guest memory while the batch holds work that uses guest
+    memory in place. Otherwise a later engine write could be overwritten, or read by work
+    recorded before it.
+- **Notifications.** Write observers are told of in-place global stores after the batch has
+  run.
+- **Measured:** see `docs/PERFORMANCE.md` ("Batching"). On lavapipe the difference is within
+  noise. The expected gain on GPU hardware is not measured.
 - Measured: see `docs/PERFORMANCE.md` ("Surface cache").
 
 The 3D engine now also passes the shader compiler the real types:
@@ -643,6 +666,15 @@ memory back:
     all ones again with the viewport flipped.
   - Mutation checks: ignoring FLIP_Y fails two checks; giving the back face the front's stencil
     state fails one.
+- **Batching:**
+  - a clear and then a compute launch that reads the cleared target through global memory in
+    the same submission (the target must be written back first);
+  - a compute launch's store followed by an inline-to-memory write to the same word (the batch
+    must run before the engine writes);
+  - ten clears in one submission are at most two batches.
+  - Mutation checks: no write-back before in-place global work fails the first; an access hook
+    that does not submit the batch fails the second.
+  - The barrier between operations is not tested: lavapipe runs work in order regardless.
 - **Compute textures:** an 8x4 grid of 8x8 blocks; each thread fetches its texel of a 64x32
   block-linear RGBA8 texture with TLDS.LZ (handle through constant buffer 2 with the bindless
   slot) and stores the four floats with STG.128. Every component is checked. A cube map for

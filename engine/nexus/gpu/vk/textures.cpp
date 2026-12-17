@@ -190,9 +190,12 @@ void TextureSet::Destroy() {
     const Functions& f = dev_.fn();
     const VkDevice device = dev_.device();
     for (Tex& t : texs_) {
-        if (t.view) f.vkDestroyImageView(device, t.view, nullptr);
-        if (t.image) f.vkDestroyImage(device, t.image, nullptr);
-        if (t.memory) f.vkFreeMemory(device, t.memory, nullptr);
+        // after the batch that samples it (gpu/vk/device.h)
+        dev_.Defer([&f, device, view = t.view, image = t.image, memory = t.memory] {
+            if (view) f.vkDestroyImageView(device, view, nullptr);
+            if (image) f.vkDestroyImage(device, image, nullptr);
+            if (memory) f.vkFreeMemory(device, memory, nullptr);
+        });
         t.view = VK_NULL_HANDLE; t.image = VK_NULL_HANDLE; t.memory = VK_NULL_HANDLE;
     }
     dev_.DestroyBuffer(staging_);

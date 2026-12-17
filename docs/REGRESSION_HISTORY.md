@@ -16,6 +16,17 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+- **A compute launch using global memory in place could read render targets that were not yet
+  written back** (introduced in `0a6aed3` on 16 Dec 2026; fixed 17 Dec 2026, before any release).
+  - **Cause:** an edit script inserted the "write back render targets before in-place global
+    memory" step for Draw and Dispatch. Its second pattern matched inside the first insertion,
+    so Draw got the step twice and Dispatch never got it.
+  - **Found by:** reading the code while adding batching.
+  - **Fix:** the step is in Dispatch, and Draw has it once.
+  - **Test:** `test_vk_renderer` ("batching": a clear, then a compute launch reading the target
+    through global memory). Removing the step fails it.
+  - **Recognise it:** compute results based on a render target's old contents.
+
 - **Global memory past 64 MiB from a base pointer went to a scratch area; unmapped reads could
   return another access's data** (16 Dec 2026).
   - **What went wrong:** each traced base pointer got a copy of at most 64 MiB from the pointer.

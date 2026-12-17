@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <tuple>
 
 #include "common/host_alloc.h"
 #include "gpu/gpu.h"
@@ -44,6 +45,8 @@ void FillTable(void* map, u64 scratch, std::vector<Entry>& e) {
 GuestMemoryView::~GuestMemoryView() { Reset(); }
 
 void GuestMemoryView::Reset() {
+    std::string why;
+    dev_.Flush(why); // imports are released only when no recorded work can use them
     for (auto& [key, imp] : imports_) dev_.DestroyBuffer(imp.buf); // the memory is released before its owner
     imports_.clear();
     dev_.DestroyBuffer(table_);
@@ -76,6 +79,8 @@ std::string GuestMemoryView::Prepare(AddressSpace& as) {
             if (mem->MapGeneration() != gen) { same = false; break; }
     }
     if (same) return {};
+    // a new table: recorded work still reads the old one and the imports it names
+    if (dev_.batch_open() && !dev_.Flush(why)) return "global memory: " + why;
     return Rebuild(as);
 }
 
@@ -198,16 +203,20 @@ std::string GlobalWindows::Create(AddressSpace& as) {
 
 std::string GlobalWindows::WriteBack(AddressSpace& as) const {
     if (!writes_) return {};
-    if (view_) { // the data is already in guest memory; observers (such as a code cache) are told
-        auto tell = [](const AddressSpace::Mapping& m) { m.memory->NotifyDeviceWrite(m.cpu_addr, m.size); };
+    if (view_) { // the data is in guest memory once the batch has run; observers (such as a code cache) are told then
+        std::vector<std::tuple<std::shared_ptr<GuestMemory>, u64, u64>> told;
+        auto tell = [&told](const AddressSpace::Mapping& m) { told.emplace_back(m.memory, m.cpu_addr, m.size); };
         if (notify_all_) {
             for (const auto& [base, m] : as.mappings()) tell(m);
         } else {
             for (const Range& r : ranges_)
                 if (const AddressSpace::Mapping* m = as.Find(r.base)) tell(*m);
         }
+        dev_.Defer([told = std::move(told)] { for (const auto& [mem, addr, n] : told) mem->NotifyDeviceWrite(addr, n); });
         return {};
     }
+    std::string why; // the copies are read back: the recorded work must have run
+    if (!dev_.Flush(why)) return "global memory: " + why;
     for (const Range& r : ranges_)
         if (!as.Write(r.base, r.buf.map, r.size)) return "a global memory buffer could not be written back";
     return {};
