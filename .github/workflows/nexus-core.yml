@@ -98,11 +98,25 @@ jobs:
         run: |
           cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build
-          ctest --test-dir build --output-on-failure
+          # (the logs are not readable from everywhere: failures and measurements are annotations too)
+          if ! ctest --test-dir build --output-on-failure; then
+            python3 -I - build/Testing/Temporary <<'PY'
+          import re, sys
+          d = sys.argv[1]
+          log = open(d + "/LastTest.log", errors="replace").read()
+          for t in open(d + "/LastTestsFailed.log").read().split():
+              name = t.split(":", 1)[1]
+              m = re.search(r"Testing: " + re.escape(name) + r"\n(.*?)<end of output>", log, re.S)
+              lines = [l[:300] for l in (m.group(1) if m else "").splitlines() if l.strip()]
+              print("::error::" + name + ": " + " | ".join(lines[4:12] + ["..."] + lines[-6:])[:3000])
+          PY
+            exit 1
+          fi
           ./build/hw_check_a64 200000 2
           # the recompiler's ARM64 back end on this processor (ctest above ran the smaller sets)
-          ./build/jit_check 60000 21 && ./build/jit_check --a32 40000 21 && ./build/jit_check --t32 40000 21
-          ./build/jit_bench
+          ./build/jit_check 60000 21 && ./build/jit_check --a32 40000 21 && ./build/jit_check --t32 40000 21 && ./build/jit_check --simd 40000 21
+          ./build/jit_bench | tee bench.txt
+          sed 's/^/::notice::jit_bench: /' bench.txt | head -10
 
   # Maxwell shader decoder against envydis (envytools, MIT): an independent disassembler built here only
   # as a test reference, pinned to a reviewed commit; nothing from it is compiled into NEXUS.
