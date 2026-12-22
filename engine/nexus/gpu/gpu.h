@@ -106,6 +106,23 @@ public:
     // Copies through the mappings. False if part of the range is not mapped.
     bool Read(u64 gpu_addr, void* dst, size_t n) const;
     bool Write(u64 gpu_addr, const void* src, size_t n) const;
+    // Watching memory instead of comparing it (GuestMemory::Watch). Watch: starts, and stamps `out` with
+    // now; false if some of it cannot be watched. Unchanged: nothing in the range was written (other than
+    // in place by programs) or mapped anew since the stamp; it may note in the stamp that it looked.
+    struct Stamp { bool valid = false; u64 serial = 0, looked = 0, maps = 0; };
+    bool Watch(u64 gpu_addr, u64 size, Stamp& out) const;
+    bool Unchanged(u64 gpu_addr, u64 size, Stamp& stamp) const;
+    // The guest memory behind [gpu_addr, gpu_addr+size), if it is one piece. Two GPU addresses can name the
+    // same memory (drivers map their pools twice), so what must match bytes compares these.
+    struct Place {
+        const GuestMemory* memory = nullptr;
+        u64 lo = 0, hi = 0;
+        explicit operator bool() const { return memory != nullptr; }
+        bool Overlaps(const Place& o) const { return memory && memory == o.memory && lo < o.hi && o.lo < hi; }
+    };
+    Place Resolve(u64 gpu_addr, u64 size) const;
+    // GuestMemory::Hold over the mappings. False, and nothing held, if some of it cannot be.
+    bool Hold(u64 gpu_addr, u64 size, DeviceHolder& holder, std::vector<HeldRange>& out) const;
     // Every mapping by GPU address, and a number that changes whenever one is added or removed
     // (for caches of what the mappings resolve to). Generations are unique across address spaces.
     const std::map<u64, Mapping>& mappings() const { return mappings_; }
@@ -115,6 +132,8 @@ private:
     struct Reservation { u64 size = 0; u32 page_size = 0; bool auto_for_map = false; };
     bool Free(u64 addr, u64 size) const; // no reservation overlaps
     bool InsideReservation(u64 addr, u64 size) const;
+    // fn(memory, cpu address, bytes) for each mapped piece; false if one is missing or fn says so
+    template <typename F> bool Pieces(u64 gpu_addr, u64 size, F&& fn) const;
     Region small_, big_;
     bool initialized_ = false;
     std::map<u64, Reservation> reservations_;

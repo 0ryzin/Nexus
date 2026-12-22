@@ -331,6 +331,11 @@ cpu::HaltInfo Jit::Step() {
 cpu::HaltInfo Jit::Run(u64 max_steps) {
     GuestFpMode mode;
     u64 left = max_steps;
+    // a device watches or holds pages it did not before: their host addresses must be asked for again
+    if (const u64 e = GuestAccessEpoch().load(std::memory_order_acquire); e != access_epoch_) {
+        access_epoch_ = e;
+        for (unsigned i = 0; i < kTlbEntries; ++i) ctx_.tlb_read[i] = ctx_.tlb_write[i] = TlbEntry{};
+    }
     while (left > 0) {
         if (reset_pending_) {
             Clear();

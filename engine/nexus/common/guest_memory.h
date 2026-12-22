@@ -39,6 +39,36 @@ inline u64 NextMapGeneration() {
     return next.fetch_add(1, std::memory_order_relaxed);
 }
 
+// Counts the first write to each watched page (GuestMemory::Watch): while it stands still, nothing that
+// is watched has changed.
+inline std::atomic<u64>& GuestWriteSerial() {
+    static std::atomic<u64> n{1};
+    return n;
+}
+// Changes when a page starts to be watched or held: host pointers from HostPage must be asked for again.
+inline std::atomic<u64>& GuestAccessEpoch() {
+    static std::atomic<u64> n{1};
+    return n;
+}
+
+// A device whose own copy of some guest memory is newer (GuestMemory::Hold).
+class DeviceHolder {
+public:
+    virtual ~DeviceHolder() = default;
+    // Something is about to read or write host bytes [host, host + size) of held pages: the device must
+    // write its newer bytes there and let go of the pages before it returns.
+    virtual void BeforeHeldAccess(const u8* host, u64 size) = 0;
+    // While this is set on the calling thread, that holder's own pages are not reported to it (it is
+    // writing its bytes back).
+    static inline thread_local const DeviceHolder* writing_back = nullptr;
+};
+// Some held host bytes. They are held for as long as `token` lives (it also keeps the memory alive).
+struct HeldRange {
+    const u8* host = nullptr;
+    u64 size = 0;
+    std::shared_ptr<void> token;
+};
+
 class GuestMemory {
 public:
     virtual ~GuestMemory() = default;
@@ -49,7 +79,8 @@ public:
     // Optional fast path for a recompiler: the host address of the 4 KiB guest page at `page` (page
     // aligned) if it is mapped with read (and, if `write`, write) permission and backed by one host
     // allocation, else nullptr. The pointer stays valid until the page is unmapped or reprotected;
-    // implementations that can remap report that through their own notification mechanism.
+    // implementations that can remap report that through their own notification mechanism. It must be
+    // asked for again when GuestAccessEpoch changes.
     virtual u8* HostPage(u64 page, bool write) { (void)page; (void)write; return nullptr; }
     // Optional, for devices that use guest memory in place: appends the host-backed runs of
     // [addr, addr+size) in address order (unmapped pages are left out; permissions are not
@@ -60,6 +91,18 @@ public:
     virtual u64 MapGeneration() const { return 0; }
     // A device wrote [addr, addr+n) in place (through HostRuns): observers such as a code cache are told.
     virtual void NotifyDeviceWrite(u64 addr, u64 n) { (void)addr; (void)n; }
+
+    // ---- for devices that keep copies of guest memory (the renderer's textures and render targets) ----
+    // Optional. Starts to watch [addr, addr+size): from now on Unwritten can tell. False if not supported.
+    virtual bool Watch(u64 addr, u64 size) { (void)addr; (void)size; return false; }
+    // Whether no byte of the pages of [addr, addr+size) was written since GuestWriteSerial() was `serial`.
+    // (Not writes a device makes in place, and only while MapGeneration stays the same.)
+    virtual bool Unwritten(u64 addr, u64 size, u64 serial) const { (void)addr; (void)size; (void)serial; return false; }
+    // Optional. Until the tokens go, `holder` is told before anything reads or writes the pages of
+    // [addr, addr+size), through any mapping of them. False (and nothing held) if not supported.
+    virtual bool Hold(u64 addr, u64 size, DeviceHolder& holder, std::vector<HeldRange>& out) { (void)addr; (void)size; (void)holder; (void)out; return false; }
+    // To be called before host code uses [addr, addr+size) through HostRuns.
+    virtual void BeforeHostAccess(u64 addr, u64 size, bool write) { (void)addr; (void)size; (void)write; }
 
     template <typename T>
     MemFault ReadValue(u64 addr, T& out, Access kind = Access::Read) {

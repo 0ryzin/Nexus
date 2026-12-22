@@ -68,7 +68,9 @@ bool StorageData::Copy(u64 off, void* host, u64 n, bool write) const {
     }
     auto p = memory_->owner.lock();
     std::vector<HostRun> runs; // (the owner cannot reach lent memory itself, so its permissions do not matter here)
-    if (!p || !p->memory->HostRuns(memory_->address + off, n, runs)) return false;
+    if (!p) return false;
+    p->memory->BeforeHostAccess(memory_->address + off, n, write);
+    if (!p->memory->HostRuns(memory_->address + off, n, runs)) return false;
     u64 done = 0;
     for (const HostRun& r : runs) {
         if (r.addr != memory_->address + off + done) return false;

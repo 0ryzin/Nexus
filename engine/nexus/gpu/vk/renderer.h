@@ -30,7 +30,9 @@ namespace nexus::gpu::vk {
 
 class VulkanRenderer final : public Renderer, public AccessObserver {
 public:
-    explicit VulkanRenderer(Device& device) : dev_(device), view_(device), surfaces_(device), masked_clear_(device), textures_(device), counters_(device) {}
+    explicit VulkanRenderer(Device& device) : dev_(device), view_(device), surfaces_(device), masked_clear_(device), textures_(device), counters_(device) {
+        surfaces_.pending = [this](const AddressSpace& as, u64 lo, u64 hi) { return dev_.batch_open() && counters_.Pending(as, lo, hi); };
+    }
     ~VulkanRenderer() override;
     std::string Draw(const DrawCall& draw, AddressSpace& as) override;
     std::string Clear(const ClearCall& clear, AddressSpace& as) override;
@@ -68,6 +70,10 @@ private:
 
     void Attach(AddressSpace& as);
     bool FlushBatch(std::string& why);
+    // Before programs reach guest memory in place: render targets there are written back. After: what they
+    // may have written is noted.
+    std::string BeforeInPlace(const GlobalWindows& gw, const AddressSpace& as);
+    void AfterInPlace(const GlobalWindows& gw, const AddressSpace& as);
     bool batch_in_place_ = false; // the open batch uses guest memory in place (global memory)
     Device& dev_;
     GuestMemoryView view_;

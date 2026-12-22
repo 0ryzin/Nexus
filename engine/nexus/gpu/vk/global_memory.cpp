@@ -154,15 +154,19 @@ std::string GlobalWindows::Add(const shader::CompiledShader& sh, const ConstantB
     if (!sh.uses_global) return {};
     used_ = true;
     writes_ |= sh.global_writes;
-    if (view_ && !sh.global_unresolved.empty()) notify_all_ = true; // stores anywhere: every mapping is told
+    if (view_ && !sh.global_unresolved.empty()) notify_all_ = reach_all_ = true; // stores anywhere: every mapping is told
     for (auto [slot, off] : sh.global_bases) {
         const ConstantBufferBinding& cb = cbufs[slot];
         u64 addr = 0, mbase = 0;
         const bool readable = cb.valid && u64{off} + 8 <= cb.size && as.Read(cb.address + off, &addr, 8);
         const AddressSpace::Mapping* m = readable ? as.Find(addr, &mbase) : nullptr;
         if (view_) { // only for the notification: any address works through the view
-            if (m) ranges_.push_back({mbase, m->size, {}});
-            else notify_all_ = true;
+            if (!m) { notify_all_ = reach_all_ = true; continue; }
+            ranges_.push_back({mbase, m->size, {}});
+            Reach r{mbase, m->size, sh.global_writes};
+            if (u32 size = 0; slot == 0 && off % 16 == 0 && u64{off} + 12 <= cb.size && as.Read(cb.address + off + 8, &size, 4) && size && u64{size} <= mbase + m->size - addr)
+                r = {addr, size, sh.global_writes};
+            reach_.push_back(r);
             continue;
         }
         if (!cb.valid || u64{off} + 8 > cb.size) return "a global memory base pointer outside its constant buffer (c[" + std::to_string(slot) + "][" + Hex(off) + "])";
@@ -181,6 +185,14 @@ std::string GlobalWindows::AddImages(const shader::CompiledShader& sh, const std
         const AddressSpace::Mapping* m = as.Find(addr, &base);
         if (!m) return "a storage image at " + Hex(addr) + " is in unmapped GPU memory";
         ranges_.push_back({base, m->size, {}});
+        u64 size = u64{w[shader::ir::ImgWidth]} * 16; // a buffer: at most 16 bytes an element
+        if (w[shader::ir::ImgSliceBytes]) {
+            const u64 slice = w[shader::ir::ImgSliceBytes], layers = std::max(w[shader::ir::ImgLayers], 1u);
+            size = w[shader::ir::ImgLayerBytes] && layers > 1 ? std::max<u64>(w[shader::ir::ImgLayerBytes], slice) * layers : slice * layers;
+        } else if (w[shader::ir::ImgStride]) {
+            size = u64{w[shader::ir::ImgStride]} * w[shader::ir::ImgHeight];
+        }
+        reach_.push_back({addr, std::min(size, base + m->size - addr), sh.global_writes});
     }
     return {};
 }

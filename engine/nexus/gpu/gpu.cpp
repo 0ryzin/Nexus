@@ -95,6 +95,8 @@ bool AddressSpace::Unreserve(u64 addr, u64 size) {
     auto it = reservations_.find(addr);
     if (it == reservations_.end() || it->second.size != size) return false;
     // mappings inside the reservation go with it (the Linux nvgpu driver unmaps them too)
+    if (observer_) observer_->BeforeAccess(*this, addr, size);
+    generation_ = NextMapGeneration();
     for (auto m = mappings_.lower_bound(addr); m != mappings_.end() && m->first < addr + size;) m = mappings_.erase(m);
     reservations_.erase(it);
     return true;
@@ -121,6 +123,7 @@ u64 AddressSpace::Map(std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u64 siz
 bool AddressSpace::Unmap(u64 gpu_addr) {
     auto it = mappings_.find(gpu_addr);
     if (it == mappings_.end()) return false;
+    if (observer_) observer_->BeforeAccess(*this, gpu_addr, it->second.size); // what the renderer still has for it is written through it
     mappings_.erase(it);
     generation_ = NextMapGeneration();
     auto r = reservations_.find(gpu_addr);
@@ -135,6 +138,53 @@ const AddressSpace::Mapping* AddressSpace::Find(u64 gpu_addr, u64* base) const {
     if (gpu_addr >= it->first + it->second.size) return nullptr;
     if (base) *base = it->first;
     return &it->second;
+}
+
+template <typename F> bool AddressSpace::Pieces(u64 gpu_addr, u64 size, F&& fn) const {
+    while (size) {
+        u64 base = 0;
+        const Mapping* m = Find(gpu_addr, &base);
+        if (!m) return false;
+        const u64 n = std::min(size, base + m->size - gpu_addr);
+        if (!fn(*m->memory, m->cpu_addr + (gpu_addr - base), n)) return false;
+        gpu_addr += n;
+        size -= n;
+    }
+    return true;
+}
+
+bool AddressSpace::Watch(u64 gpu_addr, u64 size, Stamp& out) const {
+    out = Stamp{};
+    if (!Pieces(gpu_addr, size, [](GuestMemory& m, u64 a, u64 n) { return m.Watch(a, n); })) return false;
+    out = {true, GuestWriteSerial().load(), GuestWriteSerial().load(), NextMapGeneration()};
+    return true;
+}
+
+bool AddressSpace::Unchanged(u64 gpu_addr, u64 size, Stamp& stamp) const {
+    if (!stamp.valid || generation_ > stamp.maps) return false;
+    const u64 now = GuestWriteSerial().load();
+    const bool quiet = now == stamp.looked; // no watched page anywhere was written: only the mappings are looked at
+    if (!Pieces(gpu_addr, size, [&](GuestMemory& m, u64 a, u64 n) { return m.MapGeneration() < stamp.maps && (quiet || m.Unwritten(a, n, stamp.serial)); })) return false;
+    stamp.looked = now;
+    return true;
+}
+
+AddressSpace::Place AddressSpace::Resolve(u64 gpu_addr, u64 size) const {
+    Place r;
+    if (!Pieces(gpu_addr, size, [&r](GuestMemory& m, u64 a, u64 n) {
+            if (r.memory && (r.memory != &m || r.hi != a)) return false;
+            if (!r.memory) { r.memory = &m; r.lo = a; }
+            r.hi = a + n;
+            return true;
+        })) return {};
+    return r;
+}
+
+bool AddressSpace::Hold(u64 gpu_addr, u64 size, DeviceHolder& holder, std::vector<HeldRange>& out) const {
+    std::vector<HeldRange> got;
+    if (!Pieces(gpu_addr, size, [&](GuestMemory& m, u64 a, u64 n) { return m.Hold(a, n, holder, got); })) return false;
+    out.insert(out.end(), std::make_move_iterator(got.begin()), std::make_move_iterator(got.end()));
+    return true;
 }
 
 bool AddressSpace::Read(u64 gpu_addr, void* dst, size_t n) const {

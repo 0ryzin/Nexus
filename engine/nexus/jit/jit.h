@@ -123,6 +123,7 @@ private:
     JitStats stats_;
     u64 count_ = 0;
     bool reset_pending_ = false;
+    u64 access_epoch_ = 0; // GuestAccessEpoch() the TLB is good for
     bool dump_ir_ = false;
 };
 

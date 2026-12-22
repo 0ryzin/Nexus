@@ -240,6 +240,18 @@ block sizes).
   - The renderer detaches from the address spaces when it is destroyed.
 - **Copies.** Block-linear copies move 16-byte runs (contiguous inside a GOB) instead of single
   pixels.
+- **Kept on the device (since 22 Dec 2026).** Where guest memory can hold pages (`GuestMemory::Hold`: process
+  memory; not `FlatMemory` in tests), a dirty surface is no longer written back at synchronisation points. Its
+  pages are held instead, and the first access by anyone (the CPU's slow path, a service, a GPU engine; through
+  any mapping) has it written back first. The recompiler's host pointers are asked for again when pages become
+  held or watched (`GuestAccessEpoch`), so generated code cannot pass by.
+- **Watched instead of compared.** A clean surface or a cached texture is only read and compared again when a
+  page of it was written since (`GuestMemory::Watch`), it was mapped anew, or a program may have stored there
+  in place (`InPlaceWrites`).
+- **In-place programs** write back only the surfaces they can reach. A pointer in a 16-byte slot of constant
+  buffer 0 is taken as a storage buffer's descriptor { address, size } (deko3d and NVN keep them there); any
+  other traced pointer reaches its whole mapping, an untraced one everything. **Assumption:** a program that
+  goes past such a descriptor's size could see old bytes of a render target.
 - **Textures** are cached separately: see "Texture cache" below.
 
 ### Texture cache (since 22 Dec 2026)
@@ -267,6 +279,10 @@ images between draws and compute launches.
   again into the same image, a render target cleared over the texture then sampled, and eviction
   with a one-image budget. Mutation check: reusing the image without comparing the bytes fails
   three checks.
+- **Over render targets (since 22 Dec 2026).** When the dirty surfaces over a texture are exactly some of its
+  levels and layers (place, tiling, element size, samples), they are copied from image to image, once for
+  each time they were drawn to, and the other parts come from guest memory. Depth textures then use the target's own
+  format. Everything else goes through guest memory as before.
 - **Measured:** `docs/PERFORMANCE.md` ("Texture cache").
 - **Still costs.** The compare reads the whole texture from guest memory every operation.
   Skipping that read needs write tracking on guest pages, which is not done.

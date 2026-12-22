@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Render targets that stay on the device (gpu/vk/surfaces.h) against the plain way through guest memory:
+// the same random work (draws and clears into overlapping targets of several formats, depths and tilings;
+// textures over them, over their mip levels and layers and through a second GPU mapping; CPU reads and
+// writes; unmapping) runs on process memory that can hold pages and on flat memory that cannot. Every
+// CPU read, and all of memory at the end, must be the same.
+//   test_vk_residency [operations] [seed]. Original NEXUS code.
+#include <bit>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <vector>
+
+#include "gpu/block_linear.h"
+#include "gpu/gpu.h"
+#include "gpu/vk/renderer.h"
+#include "memory/address_space.h"
+#include "shader_programs.h"
+#include "tic_tsc.h"
+
+using namespace nexus;
+using namespace nexus::gpu;
+
+namespace {
+int checks = 0, failures = 0;
+#define CHECK(c, ...) do { ++checks; if (!(c)) { ++failures; std::printf("FAIL %s:%d: ", __FILE__, __LINE__); std::printf(__VA_ARGS__); std::printf("\n"); } } while (0)
+
+constexpr u64 kCpu = 0x10000000, kSize = 8ull << 20, kGpu = 0x100000000, kAlias = 0x140000000;
+constexpr u64 kPrograms = 0x300000, kVerts = 0x310000, kCbuf = 0x320000, kTic = 0x330000, kTsc = 0x338000, kPush = 0x400000;
+constexpr u64 kImagesEnd = 0x200000;
+u32 Fb(float f) { return std::bit_cast<u32>(f); }
+
+struct World {
+    std::shared_ptr<GuestMemory> mem;
+    Gpu gpu;
+    Channel ch;
+    std::vector<u32> words;
+    u64 push = kPush;
+    World(Renderer* r, std::shared_ptr<GuestMemory> m) : mem(std::move(m)) {
+        auto as = std::make_shared<AddressSpace>();
+        as->Configure(0x20000, 0x1000000, 0x100000000, 1ull << 40);
+        as->Reserve(kSize, 0x20000, 0, true, kGpu);
+        as->Map(mem, kCpu, kSize, 0x20000, 0, true, kGpu);
+        ch.address_space = as;
+        MapAlias();
+        ch.classes = {0xB197, 0xB1C0};
+        gpu.AddChannel(&ch);
+        gpu.clock_ns = [] { return u64{1}; };
+        gpu.renderer = r;
+        Inc(0, {0xB197});
+        Setup();
+    }
+    void MapAlias() {
+        ch.address_space->Reserve(kImagesEnd, 0x20000, 0, true, kAlias);
+        ch.address_space->Map(mem, kCpu, kImagesEnd, 0x20000, 0, true, kAlias);
+    }
+    void Inc(u32 method, std::initializer_list<u32> d) { words.push_back((1u << 29) | (u32(d.size()) << 16) | (method / 4)); words.insert(words.end(), d); }
+    void Put(u64 a, const void* p, size_t n) { mem->Write(kCpu + a, p, n); }
+    bool Submit(std::string& gap) {
+        gap.clear();
+        if (words.empty()) return true;
+        if (push + words.size() * 4 > kSize) push = kPush;
+        Put(push, words.data(), words.size() * 4);
+        const u64 at = kGpu + push;
+        GpfifoEntry e;
+        e.raw = (at & 0xFFFFFFFC) | (((at >> 32) & 0xFF) << 32) | (u64{words.size()} << 42);
+        push += words.size() * 4;
+        words.clear();
+        return gpu.Submit(ch, {e}, false, gap) && gpu.Run(gap) && gap.empty();
+    }
+    void Setup() {
+        const auto vs = shader_programs::Vertex(), ps = shader_programs::PixelWithTexture();
+        Put(kPrograms, vs.data(), vs.size());
+        Put(kPrograms + 0x400, ps.data(), ps.size());
+        const u64 prog = kGpu + kPrograms, cb = kGpu + kCbuf, tic = kGpu + kTic, tsc = kGpu + kTsc;
+        Inc(0x1608, {u32(prog >> 32), u32(prog)});
+        Inc(0x2000 + 64, {1u | (1u << 4)}); Inc(0x2004 + 64, {0}); Inc(0x2010 + 64, {0});
+        Inc(0x2000 + 5 * 64, {1u | (5u << 4)}); Inc(0x2004 + 5 * 64, {0x400}); Inc(0x2010 + 5 * 64, {4});
+        Inc(0x2380, {0x100, u32(cb >> 32), u32(cb)});
+        Inc(0x2410 + 4 * 32, {1u | (2u << 4)});
+        Inc(0x2608, {2});
+        Inc(0x1574, {u32(tic >> 32), u32(tic), 511});
+        Inc(0x155C, {u32(tsc >> 32), u32(tsc), 15});
+        const u32 f32x4 = (1u << 21) | (7u << 27);
+        Inc(0x1160, {f32x4, (16u << 7) | f32x4});
+        Inc(0x1C00, {32u | (1u << 12)});
+        Inc(0x037C, {1}); Inc(0x192C, {1}); Inc(0x193C, {1}); Inc(0x0D7C, {1});
+        Inc(0x1A00, {0x1111});
+        Inc(0x130C, {0x201 + 2}); // SET_DEPTH_FUNC: lequal
+        for (u32 k = 0; k < 2; ++k) { const auto s = tic_tsc::Sampler(1 + k, 1 + k, 1 + k); Put(kTsc + k * 32, s.w, 32); } // nearest, linear
+    }
+};
+
+// Places for images: each is 128 KiB apart, or inside another one (its mip levels and layers).
+struct Target { u64 at; u32 w, h, format, bpp, bh; bool depth; };
+struct Texture { u64 at; u32 components, w, h, bh, levels, layers; };
+} // namespace
+
+int main(int argc, char** argv) {
+    const int ops = argc > 1 ? std::atoi(argv[1]) : 400;
+    const unsigned seed = argc > 2 ? std::atoi(argv[2]) : 1;
+    std::string why;
+    auto dev = vk::Device::Create({}, why);
+    if (!dev) { std::printf("skipped: no Vulkan device (%s)\n", why.c_str()); return 77; }
+    auto flat_renderer = std::make_unique<vk::VulkanRenderer>(*dev), held_renderer = std::make_unique<vk::VulkanRenderer>(*dev);
+    auto process = std::make_shared<mem::AddressSpace>();
+    process->MapNew(kCpu, kSize, mem::PermRW);
+    process->Alias(kCpu + 0x1000000, kCpu, kImagesEnd, mem::PermRW, 0); // the CPU has a second view too
+    World a(flat_renderer.get(), std::make_shared<FlatMemory>(kCpu, kSize)), b(held_renderer.get(), process);
+
+    // a 64x64 texture with 7 levels at 0x40000: its levels are targets of their own
+    std::vector<Target> targets = {
+        {0x00000, 64, 64, 0xD5, 4, 2, false}, {0x20000, 128, 72, 0xD5, 4, 3, false}, {0x20000, 64, 64, 0xCA, 8, 2, false}, // the same place in two formats
+        {0x60000, 64, 64, 0x16, 4, 2, true}, {0x80000, 64, 64, 0x0A, 4, 2, true}, {0xA0000, 64, 64, 0x13, 2, 2, true},
+        {0xC0000, 64, 64, 0xD6, 4, 2, false}, {0x02000, 64, 64, 0xD5, 4, 2, false}, // (overlaps the first)
+    };
+    TextureLayout mips;
+    {
+        const TextureHeader h = DecodeTic(tic_tsc::BlockLinear(0x08, 2, kGpu + 0x40000, 64, 64, 1, 2, 6).w);
+        if (!LayoutTexture(h, TextureComponents(h.components), mips, why)) { std::printf("FAIL: %s\n", why.c_str()); return 1; }
+        for (u32 i = 0; i < mips.levels; ++i) targets.push_back({0x40000 + mips.level[i].offset, 64u >> i, 64u >> i, 0xD5, 4, mips.level[i].bl.block_height_log2, false});
+    }
+    std::vector<Texture> textures = {
+        {0x00000, 0x08, 64, 64, 2, 1, 1}, {0x00000, 0x08, 64, 48, 2, 1, 1}, {0x02000, 0x08, 64, 64, 2, 1, 1}, {0x20000, 0x08, 128, 72, 3, 1, 1}, {0x20000, 0x03, 64, 64, 2, 1, 1},
+        {0x40000, 0x08, 64, 64, 2, 7, 1}, {0x60000, 0x2b, 64, 64, 2, 1, 1}, {0x80000, 0x2f, 64, 64, 2, 1, 1}, {0xA0000, 0x3a, 64, 64, 2, 1, 1}, {0xC0000, 0x08, 64, 64, 2, 1, 1},
+        {0x20000, 0x08, 64, 64, 2, 1, 1}, // another layout than the target there
+    };
+    u32 tics = 0;
+    for (const Texture& t : textures)
+        for (u64 base : {kGpu, kAlias}) {
+            auto tic = tic_tsc::BlockLinear(t.components, t.components == 0x2f || t.components == 0x03 ? 7 : 2, base + t.at, t.w, t.h, 1, t.bh, t.levels - 1);
+            if (t.components == 0x2b || t.components == 0x2f || t.components == 0x3a) tic.Set(24, 22, 2).Set(27, 25, 2).Set(30, 28, 2); // the depth everywhere
+            a.Put(kTic + tics * 32, tic.w, 32); b.Put(kTic + tics * 32, tic.w, 32);
+            ++tics;
+        }
+    std::mt19937 rng(seed);
+    auto pick = [&](u32 n) { return static_cast<u32>(rng() % n); };
+    { // the images start with noise (valid depths and floats: small values)
+        std::vector<u32> noise(kImagesEnd / 4);
+        for (u32& v : noise) v = rng() & 0x3F3F3F3F;
+        a.Put(0, noise.data(), kImagesEnd); b.Put(0, noise.data(), kImagesEnd);
+    }
+    World* both[2] = {&a, &b};
+    std::string ga, gb;
+    auto submit = [&](int op) {
+        const bool ra = a.Submit(ga), rb = b.Submit(gb);
+        CHECK(ra && rb, "operation %d: flat: %s; held: %s", op, ga.c_str(), gb.c_str());
+        return ra && rb;
+    };
+    auto compare = [&](int op, u64 at, u64 n, u64 view) {
+        std::vector<u8> x(n), y(n);
+        a.mem->Read(kCpu + at, x.data(), n, Access::Read);
+        b.mem->Read(kCpu + view + at, y.data(), n, Access::Read);
+        u64 i = 0;
+        while (i < n && x[i] == y[i]) ++i;
+        CHECK(i == n, "operation %d: memory differs at 0x%llx (flat %02x, held %02x)", op, (unsigned long long)(at + i), x[i % n], y[i % n]);
+        return i == n;
+    };
+    u64 verts = 0;
+    for (int op = 0; op < ops && !failures; ++op) {
+        const u32 what = pick(100);
+        if (what < 70) { // a draw or a clear into a colour target, sometimes with a depth target
+            std::vector<const Target*> colours, depths;
+            for (const Target& t : targets) (t.depth ? depths : colours).push_back(&t);
+            const Target& c = *colours[pick(static_cast<u32>(colours.size()))];
+            const Target* z = pick(3) == 0 ? depths[pick(static_cast<u32>(depths.size()))] : nullptr;
+            const bool alias_target = pick(8) == 0, clear = what < 15;
+            const u32 tex = pick(tics), filter = pick(2);
+            if (alias_target || (tex & 1)) if (!submit(op)) break; // flat memory only sees another mapping's target after a synchronisation
+            const u64 base = alias_target ? kAlias : kGpu;
+            const u32 w = z ? std::min(c.w, z->w) : c.w, h = z ? std::min(c.h, z->h) : c.h;
+            float v[3][8];
+            const float depth = pick(64) / 64.0f, scale = 0.25f * static_cast<float>(1u << pick(5)), off = pick(16) / 16.0f;
+            const float xy[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
+            const float shrink = pick(2) ? 1.0f : 0.6f;
+            for (int k = 0; k < 3; ++k) {
+                const float q[8] = {xy[k][0] * shrink, xy[k][1] * shrink, depth, 1, (xy[k][0] + 1) / 2 * scale + off, (xy[k][1] + 1) / 2 * scale, 0, 0};
+                std::memcpy(v[k], q, 32);
+            }
+            const u32 colour = rng(), zc = pick(101);
+            for (World* o : both) {
+                o->Put(kVerts + verts, v, sizeof v);
+                const u64 at = base + c.at, va = kGpu + kVerts + verts;
+                o->Inc(0x121C, {1}); o->Inc(0x0800, {u32(at >> 32), u32(at), c.w, c.h, c.format, c.bh << 4});
+                if (z) {
+                    const u64 za = kGpu + z->at;
+                    o->Inc(0x0FE0, {u32(za >> 32), u32(za), z->format, z->bh << 4});
+                    o->Inc(0x1228, {z->w, z->h, 1});
+                }
+                o->Inc(0x1538, {z ? 1u : 0u}); o->Inc(0x12CC, {z ? 1u : 0u}); o->Inc(0x12E8, {z ? 1u : 0u});
+                o->Inc(0x0A00, {Fb(w / 2.0f), Fb(h / 2.0f), Fb(1.0f), Fb(w / 2.0f), Fb(h / 2.0f), Fb(0.0f)});
+                o->Inc(0x0FF4, {w << 16, h << 16});
+                if (clear) {
+                    o->Inc(0x0D80, {Fb((colour & 255) / 255.0f), Fb((colour >> 8 & 255) / 255.0f), Fb((colour >> 16 & 255) / 255.0f), Fb(1), Fb(zc / 100.0f)});
+                    o->Inc(0x19D0, {z ? 0x3Du : 0x3Cu});
+                } else {
+                    o->Inc(0x238C, {0x0C, tex | (filter << 20)});
+                    o->Inc(0x1C04, {u32(va >> 32), u32(va)});
+                    o->Inc(0x1F00, {u32((va + 95) >> 32), u32(va + 95)});
+                    o->Inc(0x1618, {4}); o->Inc(0xD74, {0, 3}); o->Inc(0x1614, {0});
+                }
+            }
+            verts = (verts + 96) % 0x9000;
+            if (verts == 0) if (!submit(op)) break; // the vertices are used again
+            if (alias_target) if (!submit(op)) break;
+        } else if (what < 80) {
+            if (!submit(op)) break;
+        } else if (what < 88) { // the CPU writes a few bytes
+            if (!submit(op)) break;
+            const u32 value = rng() & 0x3F3F3F3F;
+            const u64 at = pick(kImagesEnd / 4) * u64{4}, view = pick(2) ? 0x1000000 : 0;
+            a.mem->Write(kCpu + at, &value, 4);
+            b.mem->Write(kCpu + view + at, &value, 4);
+        } else if (what < 98) { // the CPU looks
+            if (!submit(op)) break;
+            const Target& t = targets[pick(static_cast<u32>(targets.size()))];
+            if (!compare(op, t.at + pick(64) * u64{16}, 1 + pick(3000), pick(2) ? 0x1000000 : 0)) break;
+        } else { // the second mapping goes and comes back
+            if (!submit(op)) break;
+            for (World* o : both) { o->ch.address_space->Unreserve(kAlias, kImagesEnd); o->MapAlias(); }
+        }
+    }
+    if (!failures) submit(ops);
+    if (!failures) compare(ops, 0, kImagesEnd, 0);
+    const auto st = held_renderer->surface_cache().stats(), sf = flat_renderer->surface_cache().stats();
+    const vk::TextureCache& tc = held_renderer->texture_cache();
+    std::printf("held: %llu write-backs (flat %llu), %llu device copies, %llu surfaces and %llu textures unchanged without a look; seed %u\n", (unsigned long long)st.write_backs, (unsigned long long)sf.write_backs,
+                (unsigned long long)st.copies, (unsigned long long)st.watched, (unsigned long long)tc.watched, seed);
+    if (ops >= 400) CHECK(st.copies > 10 && st.watched > 0 && tc.watched > 0 && st.write_backs < sf.write_backs, "the ways under test were taken");
+    // the renderer goes first: what it still holds is written back, and memory works on without it
+    b.gpu.renderer = a.gpu.renderer = nullptr;
+    held_renderer.reset(); flat_renderer.reset();
+    compare(ops, 0, kImagesEnd, 0);
+    std::printf("%d checks, %d failures\n", checks, failures);
+    return failures ? 1 : 0;
+}

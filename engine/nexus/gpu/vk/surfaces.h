@@ -6,31 +6,34 @@
 // The surface cache (since 16 Dec 2026). A guest surface (address space, address, kind, format,
 // size and layout) keeps one Vulkan image across draws and clears. What NEXUS knows of the guest
 // bytes is kept as a shadow copy:
-// - a surface that is not dirty is compared byte for byte with guest memory when it is used; it is
-//   uploaded only when they differ (any writer, the CPU included, is noticed without being tracked);
-// - after a draw or clear the surface is dirty: the image is newer than guest memory, and it is
-//   written back only when something may look at guest memory: at the GPU's synchronisation points
-//   (semaphore releases, syncpoint increments, the end of a submission's work), and before any
-//   GPU engine or the renderer itself reads or writes guest memory overlapping it (the address
-//   space's access hook, gpu/gpu.h). On the console, too, the CPU sees GPU results only after
-//   synchronising with the GPU.
+// - a surface that is not dirty is compared byte for byte with guest memory when it is used, and
+//   uploaded only when they differ. Where guest memory can be watched (GuestMemory::Watch) the
+//   comparison is only made when something was written there since the last one;
+// - after a draw or clear the surface is dirty: the image is newer than guest memory. Where guest
+//   memory can hold pages (GuestMemory::Hold), it stays so for as long as nobody looks: the first
+//   access by the CPU, a service or a GPU engine, through any mapping, writes it back first. Without
+//   that it is written back at the GPU's synchronisation points (semaphore releases, syncpoint
+//   increments, the end of a submission's work), after which the console's CPU may look, and before any
+//   GPU engine or the renderer itself reads or writes overlapping guest memory (the address space's
+//   access hook, gpu/gpu.h).
 // - Two surfaces at overlapping addresses (another format or size) stay correct: using one reads
 //   guest memory, which first writes back the other if it is dirty, and the comparison then sees
 //   the change.
+// - A texture over a dirty surface is copied from its image on the device (gpu/vk/textures.h).
 #pragma once
 
+#include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "gpu/block_linear.h"
+#include "gpu/gpu.h"
 #include "gpu/vk/device.h"
 #include "gpu/vk/ms_copy.h"
 
-namespace nexus::gpu {
-class AddressSpace;
-}
 
 namespace nexus::gpu::vk {
 
@@ -81,8 +84,40 @@ struct DepthSurface {
     u64 ChunkBytes() const { return bl.size(); }
 };
 
+// Guest memory that programs may have written in place (storage buffers and images), which nothing else
+// notices: the last few such ranges, numbered.
+class InPlaceWrites {
+public:
+    void Add(const AddressSpace::Place& p) { // no place: anywhere
+        list_.push_back({++now_, p});
+        if (list_.size() > 64) { forgotten_ = list_.front().n; list_.pop_front(); }
+    }
+    u64 now() const { return now_; }
+    // Whether [p) may have been written after `since` (a value of now()).
+    bool Over(const AddressSpace::Place& p, u64 since) const {
+        if (since < forgotten_) return true;
+        for (auto it = list_.rbegin(); it != list_.rend() && it->n > since; ++it) if (!it->at || it->at.Overlaps(p)) return true;
+        return false;
+    }
+private:
+    struct Write { u64 n; AddressSpace::Place at; };
+    std::deque<Write> list_;
+    u64 now_ = 0, forgotten_ = 0;
+};
+// When a copy of guest bytes was last known to be the same as they are.
+struct GuestStamp {
+    AddressSpace::Stamp cpu;
+    u64 in_place = 0;
+};
+
 // One cached guest surface.
 struct CachedSurface {
+    u64 id = 0;              // never reused
+    u64 writes = 0;          // draws and clears so far
+    AddressSpace* as = nullptr;
+    AddressSpace::Place place; // of all of it, when that is one piece of guest memory
+    std::vector<HeldRange> held; // while dirty, where guest memory can hold pages
+    GuestStamp stamp;        // of `shadow`
     bool is_depth = false;
     ColorSurface color;
     DepthSurface depth;
@@ -115,22 +150,38 @@ struct CachedSurface {
     VkDeviceSize staging_offset = 0, stencil_offset = 0;
 };
 
-class SurfaceCache {
+class SurfaceCache final : public DeviceHolder {
 public:
     explicit SurfaceCache(Device& dev) : dev_(dev), copier_(dev) {}
     SampleCopier& copier() { return copier_; }
-    ~SurfaceCache();
+    ~SurfaceCache() override;
     SurfaceCache(const SurfaceCache&) = delete;
     SurfaceCache& operator=(const SurfaceCache&) = delete;
 
     // The cached surface for a description in address space `as_id`, created when new.
-    std::string Get(u64 as_id, const ColorSurface& c, SampleCell cell, CachedSurface*& out);
-    std::string Get(u64 as_id, const DepthSurface& z, SampleCell cell, CachedSurface*& out);
+    std::string Get(AddressSpace& as, const ColorSurface& c, SampleCell cell, CachedSurface*& out);
+    std::string Get(AddressSpace& as, const DepthSurface& z, SampleCell cell, CachedSurface*& out);
     // A framebuffer for `pass` over layers [first, first + count) of the surfaces (cached).
     std::string Framebuffer(VkRenderPass pass, const std::vector<CachedSurface*>& s, u32 w, u32 h, u32 first, u32 count, VkFramebuffer& out);
     // Writes back the dirty surfaces of `as` that overlap [lo, hi) (all of them by default).
     std::string Flush(AddressSpace& as, u64 lo = 0, u64 hi = ~u64{0});
-    bool any_dirty() const { return dirty_count_ != 0; }
+    // A synchronisation point: writes back the dirty surfaces of `as` that guest memory does not hold.
+    std::string Synchronise(AddressSpace& as);
+    // Writes back the dirty surfaces over a place, whatever address they were drawn through.
+    std::string FlushPlace(const AddressSpace::Place& p);
+    void BeforeHeldAccess(const u8* host, u64 size) override;
+    // Why a write-back made for someone else's access failed (once), or empty.
+    std::string TakeError() { std::string e; e.swap(late_error_); return e; }
+    // The dirty surfaces over a place, other than `except`.
+    std::vector<CachedSurface*> DirtyOver(const AddressSpace::Place& p, const CachedSurface* except = nullptr) const;
+    // Whether guest bytes last known at `stamp` are still the same (false: they must be compared), and
+    // stamping them now.
+    bool Unchanged(AddressSpace& as, u64 address, u64 size, const AddressSpace::Place& p, GuestStamp& stamp) const;
+    void Stamp(AddressSpace& as, u64 address, u64 size, GuestStamp& stamp) const;
+    InPlaceWrites in_place;
+    // Results still to be written to guest memory by recorded work (counters); set by the renderer.
+    std::function<bool(const AddressSpace&, u64, u64)> pending;
+    bool any_dirty() const { return !dirty_.empty(); }
     bool flushing() const { return flushing_; }
     // Drops every surface of an address space that is going away (dirty ones are lost with it).
     void Forget(u64 as_id);
@@ -144,11 +195,16 @@ public:
         u64 uploads = 0, unchanged = 0;       // clean surfaces whose guest bytes differed / matched
         u64 write_backs = 0, flushes = 0;     // surfaces written back; Flush calls that wrote any
         u64 evictions = 0;
+        u64 watched = 0;                      // clean surfaces known to be unchanged without a comparison
+        u64 holds = 0;                        // dirty surfaces whose guest pages were held
+        u64 copies = 0;                       // surfaces copied to textures on the device
         size_t surfaces = 0;
         u64 image_bytes = 0;
     };
     Stats stats() const;
-    void MarkDirty(CachedSurface* s) { if (!s->dirty) { s->dirty = true; ++dirty_count_; } }
+    void MarkDirty(CachedSurface* s);
+    void CountWatched() { ++stats_.watched; }
+    void CountCopy() { ++stats_.copies; }
     void CountCompare(bool changed) { changed ? ++stats_.uploads : ++stats_.unchanged; }
 
     static constexpr u64 kBudget = u64{1} << 30; // image memory kept for clean surfaces (1 GiB)
@@ -156,16 +212,25 @@ public:
 private:
     std::string Create(CachedSurface& s);
     std::string MakeView(VkImage image, VkFormat format, VkImageAspectFlags aspect, u32 first, u32 count, VkImageView& out);
+    std::string WriteBack(const std::vector<CachedSurface*>& list);
+    void Clean(CachedSurface* s); // no longer dirty, no longer held
     std::string Get(std::vector<u64> key, CachedSurface&& fresh, CachedSurface*& out);
     void DestroySurface(CachedSurface& s);
     Device& dev_;
     SampleCopier copier_;
     std::map<std::vector<u64>, std::unique_ptr<CachedSurface>> surfaces_;
     std::map<std::vector<u64>, VkFramebuffer> framebuffers_; // (pass, views..., w, h, layers)
-    u64 serial_ = 0, dirty_count_ = 0, image_bytes_ = 0;
+    std::vector<CachedSurface*> dirty_;
+    std::string late_error_;
+    u64 serial_ = 0, next_id_ = 0, image_bytes_ = 0;
     bool flushing_ = false;
     Stats stats_;
 };
+
+// The layout of a surface's image between operations, its access and its stages there.
+VkImageLayout SurfaceLayout(const CachedSurface& s);
+VkAccessFlags SurfaceAccess(const CachedSurface& s);
+VkPipelineStageFlags SurfaceStages(const CachedSurface& s);
 
 // The render targets of one draw or clear.
 class SurfaceSet {
@@ -182,7 +247,7 @@ public:
     void SelectLayers(u32 first, u32 count) { first_layer = first; layer_count = count; }
     // Finds the cached images, compares clean ones with guest memory and stages the ones that
     // changed, and gets the framebuffer for `render_pass`.
-    std::string Acquire(AddressSpace& as, u64 as_id, VkRenderPass render_pass);
+    std::string Acquire(AddressSpace& as, VkRenderPass render_pass);
     std::string RecordUpload(VkCommandBuffer cmd);   // changed surfaces uploaded; every surface ready to render to
     void Written();                           // after the operation: the targets are dirty
     void Destroy();

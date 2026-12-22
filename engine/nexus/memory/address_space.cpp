@@ -26,6 +26,28 @@ u8 NeedBit(Access k) {
 MemoryBlock::MemoryBlock(u64 size)
     : size_((size + kPageMask) & ~kPageMask), data_(AllocateHost(size_)) {}
 
+MemoryBlock::Track& MemoryBlock::MakeTrack() {
+    std::lock_guard<std::mutex> g(track_lock_);
+    if (!owned_track_) {
+        const size_t n = size_ >> kPageShift;
+        auto t = std::make_unique<Track>();
+        t->watched = std::make_unique<std::atomic<u8>[]>(n);
+        t->written = std::make_unique<std::atomic<u64>[]>(n);
+        t->held = std::make_unique<std::atomic<u32>[]>(n);
+        owned_track_ = std::move(t);
+        track_.store(owned_track_.get(), std::memory_order_release);
+    }
+    return *owned_track_;
+}
+
+namespace {
+// Whether an access to this page must wait for its holder.
+bool Held(const MemoryBlock::Track& t, u64 page) {
+    return t.holds.load(std::memory_order_relaxed) && t.held[page].load(std::memory_order_relaxed) &&
+           t.holder.load(std::memory_order_relaxed) != DeviceHolder::writing_back;
+}
+} // namespace
+
 // A radix-tree node: inner nodes hold children, the last level holds pages. `used` counts the
 // non-empty entries so that empty nodes can be freed and so the walkers can skip nothing cheaply.
 struct AddressSpace::Node {
@@ -148,6 +170,7 @@ Result AddressSpace::Alias(u64 dst, u64 src, u64 size, u8 perm, u32 tag) {
 Result AddressSpace::Unmap(u64 addr, u64 size) {
     if ((addr | size) & kPageMask || size == 0) return Result::Misaligned;
     if (!RangeOk(addr, size)) return Result::OutOfRange;
+    Release(addr, size); // while the holder can still write its bytes through this mapping
     std::unique_lock<RwLock> lk(lock_);
     const u64 first = addr >> kPageShift, count = size >> kPageShift;
     for (u64 i = 0; i < count; ++i) {
@@ -269,13 +292,112 @@ u64 AddressSpace::MappedPages() const {
 
 const FaultInfo& AddressSpace::LastFault() { return g_last_fault; }
 
+void AddressSpace::Release(u64 addr, u64 size) {
+    for (u64 at = addr & ~kPageMask; at < addr + size; at += kPageSize) {
+        BlockPtr block;
+        u64 off = 0;
+        {
+            std::shared_lock<RwLock> lk(lock_);
+            const Page* p = Lookup(at >> kPageShift);
+            if (!p || !p->block) continue;
+            MemoryBlock::Track* t = p->block->track();
+            if (!t || !Held(*t, p->offset >> kPageShift)) continue;
+            block = p->block;
+            off = p->offset;
+        }
+        // without the lock: the holder writes through this address space
+        if (DeviceHolder* h = block->track()->holder.load()) h->BeforeHeldAccess(block->data() + off, kPageSize);
+    }
+}
+
+bool AddressSpace::Watch(u64 addr, u64 size) {
+    std::shared_lock<RwLock> lk(lock_);
+    if (!RangeOk(addr, size)) return false;
+    bool started = false, all = true;
+    for (u64 pn = addr >> kPageShift; pn <= (addr + size - 1) >> kPageShift; ++pn) {
+        const Page* p = Lookup(pn);
+        if (!p || !p->block) { all = false; break; }
+        MemoryBlock::Track& t = p->block->MakeTrack();
+        const u64 page = p->offset >> kPageShift;
+        if (t.watched[page].load(std::memory_order_relaxed)) continue;
+        // it was not watched: for whoever watched it before, it may have been written since
+        t.written[page].store(GuestWriteSerial().fetch_add(1) + 1, std::memory_order_relaxed);
+        t.watched[page].store(1, std::memory_order_relaxed);
+        started = true;
+    }
+    if (started) GuestAccessEpoch().fetch_add(1);
+    return all;
+}
+
+bool AddressSpace::Unwritten(u64 addr, u64 size, u64 serial) const {
+    std::shared_lock<RwLock> lk(lock_);
+    if (!RangeOk(addr, size)) return false;
+    for (u64 pn = addr >> kPageShift; pn <= (addr + size - 1) >> kPageShift; ++pn) {
+        const Page* p = Lookup(pn);
+        const MemoryBlock::Track* t = p && p->block ? p->block->track() : nullptr;
+        if (!t) return false;
+        const u64 page = p->offset >> kPageShift;
+        if (!t->watched[page].load(std::memory_order_relaxed) || t->written[page].load(std::memory_order_relaxed) > serial) return false;
+    }
+    return true;
+}
+
+bool AddressSpace::Hold(u64 addr, u64 size, DeviceHolder& holder, std::vector<HeldRange>& out) {
+    std::shared_lock<RwLock> lk(lock_);
+    if (!RangeOk(addr, size)) return false;
+    const u64 last = (addr + size - 1) >> kPageShift;
+    for (u64 pn = addr >> kPageShift; pn <= last; ++pn) {
+        const Page* p = Lookup(pn);
+        if (!p || !p->block) return false;
+        DeviceHolder* none = nullptr;
+        MemoryBlock::Track& t = p->block->MakeTrack();
+        if (!t.holder.compare_exchange_strong(none, &holder) && none != &holder) {
+            if (t.holds.load()) return false; // another device's
+            t.holder.store(&holder);
+        }
+    }
+    for (u64 pn = addr >> kPageShift; pn <= last;) { // a run of consecutive pages of one block at a time
+        const Page* p0 = Lookup(pn);
+        u64 n = 1;
+        for (; pn + n <= last; ++n) {
+            const Page* p = Lookup(pn + n);
+            if (p->block != p0->block || p->offset != p0->offset + (n << kPageShift)) break;
+        }
+        MemoryBlock::Track& t = *p0->block->track();
+        const u64 first = p0->offset >> kPageShift;
+        for (u64 k = 0; k < n; ++k) t.held[first + k].fetch_add(1);
+        t.holds.fetch_add(n);
+        out.push_back({p0->block->data() + p0->offset, n << kPageShift, std::shared_ptr<void>(p0->block.get(), [block = p0->block, first, n](void*) {
+            MemoryBlock::Track& bt = *block->track();
+            for (u64 k = 0; k < n; ++k) bt.held[first + k].fetch_sub(1);
+            bt.holds.fetch_sub(n);
+        })});
+        pn += n;
+    }
+    GuestAccessEpoch().fetch_add(1);
+    return true;
+}
+
+void AddressSpace::BeforeHostAccess(u64 addr, u64 size, bool write) {
+    if (!size) return;
+    Release(addr, size);
+    if (!write) return;
+    std::shared_lock<RwLock> lk(lock_);
+    if (!RangeOk(addr, size)) return;
+    for (u64 pn = addr >> kPageShift; pn <= (addr + size - 1) >> kPageShift; ++pn)
+        if (const Page* p = Lookup(pn); p && p->block)
+            if (MemoryBlock::Track* t = p->block->track()) MemoryBlock::Written(*t, p->offset >> kPageShift);
+}
+
 MemFault AddressSpace::Transfer(u64 addr, void* host, size_t n, Access kind, bool is_write) {
     if (n == 0) return MemFault::None;
     const u8 need = NeedBit(kind);
     std::shared_lock<RwLock> lk(lock_);
-    // pass 1: every page must be mapped with the permission; report the first failing address
+    bool tracked = false;
     u64 cur = addr;
     size_t left = n;
+again:
+    // pass 1: every page must be mapped with the permission; report the first failing address
     while (left) {
         MemFault f = MemFault::None;
         if (cur >= limit()) f = MemFault::Unmapped;
@@ -285,6 +407,18 @@ MemFault AddressSpace::Transfer(u64 addr, void* host, size_t n, Access kind, boo
             else if (!(p->perm & need)) f = MemFault::Permission;
         }
         if (f != MemFault::None) { g_last_fault = {cur, kind, f}; return f; }
+        const Page* p = Lookup(cur >> kPageShift);
+        if (const MemoryBlock::Track* t = p->block->track()) {
+            tracked = true;
+            if (Held(*t, p->offset >> kPageShift)) { // a device has newer bytes: it writes them first
+                lk.unlock();
+                Release(cur, left);
+                lk.lock();
+                cur = addr;
+                left = n;
+                goto again;
+            }
+        }
         const size_t chunk = std::min<u64>(left, kPageSize - (cur & kPageMask));
         cur += chunk; left -= chunk;
     }
@@ -295,6 +429,8 @@ MemFault AddressSpace::Transfer(u64 addr, void* host, size_t n, Access kind, boo
         const Page* p = Lookup(cur >> kPageShift);
         const size_t chunk = std::min<u64>(left, kPageSize - (cur & kPageMask));
         u8* g = p->block->data() + p->offset + (cur & kPageMask);
+        if (tracked && is_write)
+            if (MemoryBlock::Track* t = p->block->track()) MemoryBlock::Written(*t, p->offset >> kPageShift);
         if (is_write) std::memcpy(g, h, chunk); else std::memcpy(h, g, chunk);
         cur += chunk; h += chunk; left -= chunk;
     }
@@ -312,6 +448,7 @@ MemFault AddressSpace::Write(u64 addr, const void* src, size_t n) {
 }
 
 u8* AddressSpace::HostPage(u64 page, bool write) {
+    BeforeHostAccess(page, kPageSize, write);
     const std::span<u8> s = HostSpan(page, kPageSize, write ? PermRW : PermR);
     return s.empty() ? nullptr : s.data();
 }

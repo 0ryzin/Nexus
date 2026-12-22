@@ -295,7 +295,8 @@ void VulkanRenderer::Attach(AddressSpace& as) {
 std::string VulkanRenderer::Flush(AddressSpace& as) {
     std::string why;
     if (!FlushBatch(why)) return "renderer: " + why;
-    if (std::string e = surfaces_.Flush(as); !e.empty()) return "renderer: " + e;
+    if (std::string e = surfaces_.Synchronise(as); !e.empty()) return "renderer: " + e;
+    if (std::string e = surfaces_.TakeError(); !e.empty()) return "renderer: " + e;
     return {};
 }
 
@@ -307,6 +308,22 @@ std::string VulkanRenderer::Report(const ReportCall& r, AddressSpace& as) {
 bool VulkanRenderer::FlushBatch(std::string& why) {
     batch_in_place_ = false;
     return dev_.Flush(why);
+}
+
+std::string VulkanRenderer::BeforeInPlace(const GlobalWindows& gw, const AddressSpace& as) {
+    if (gw.reach_all()) {
+        if (std::string e = surfaces_.FlushPlace({}); !e.empty()) return e;
+    } else if (surfaces_.any_dirty()) {
+        for (const GlobalWindows::Reach& r : gw.reach())
+            if (std::string e = surfaces_.FlushPlace(as.Resolve(r.address, r.size)); !e.empty()) return e;
+    }
+    batch_in_place_ = true;
+    return {};
+}
+void VulkanRenderer::AfterInPlace(const GlobalWindows& gw, const AddressSpace& as) {
+    if (!gw.in_place() || !gw.writes()) return;
+    if (gw.reach_all()) surfaces_.in_place.Add({});
+    for (const GlobalWindows::Reach& r : gw.reach()) if (r.write) surfaces_.in_place.Add(as.Resolve(r.address, r.size));
 }
 
 bool VulkanRenderer::BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size) {
@@ -322,6 +339,7 @@ bool VulkanRenderer::BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size) {
 }
 
 void VulkanRenderer::Destroyed(AddressSpace& as) {
+    surfaces_.Flush(as); // pages that are still held get their bytes; what was not synchronised is lost
     counters_.Forget(as);
     surfaces_.Forget(as.id());
     textures_.Forget(as.id());
@@ -332,7 +350,7 @@ VulkanRenderer::~VulkanRenderer() {
     std::string why;
     dev_.Flush(why); // recorded work finishes before the pipelines and caches go
     textures_.Clear();
-    for (AddressSpace* as : observed_) as->SetAccessObserver(nullptr);
+    for (AddressSpace* as : observed_) { surfaces_.Flush(*as); as->SetAccessObserver(nullptr); }
     for (auto& [key, p] : pipelines_) Destroy(p);
     for (auto& [key, p] : compute_pipelines_) Destroy(p);
     for (auto& [key, smp] : samplers_) dev_.fn().vkDestroySampler(dev_.device(), smp, nullptr);
@@ -812,7 +830,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             if (d.stages[j].shader->cbufs_used >> i & 1) cbufs.push_back({j * 18 + i, VkStage(d.stages[j].stage), &d.stages[j].cbufs[i], d.stages[j].shader->cbuf_bytes[i]});
 
     // ---- textures and samplers: handle -> TIC and TSC indices -> descriptors -> plans ----
-    TextureSet texset(dev_, surfaces_.copier(), texture_cache_on_ ? &textures_ : nullptr, as.id());
+    TextureSet texset(dev_, surfaces_.copier(), texture_cache_on_ ? &textures_ : nullptr, &surfaces_, as.id());
     for (u32 j : slots)
         if (std::string e = texset.Add(*d.stages[j].shader, VkStage(d.stages[j].stage), d.regs, d.stages[j].cbufs.data(), as); !e.empty())
             return "renderer: " + e;
@@ -995,7 +1013,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     auto fail = [&](const std::string& what) { cleanup(); return "renderer: " + what; };
     auto failr = [&](const char* what, VkResult r) { return fail(std::string(what) + " failed: " + ResultName(r)); };
 
-    if (std::string e = surf.Acquire(as, as.id(), pipe.render_pass); !e.empty()) return fail(e);
+    if (std::string e = surf.Acquire(as, pipe.render_pass); !e.empty()) return fail(e);
     if (vertex_bytes) {
         if (!dev_.Transient(vertex_bytes, 256, vertices, why)) return fail(why);
         std::memset(vertices.map, 0, vertex_bytes);
@@ -1042,8 +1060,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     VkDescriptorBufferInfo table_info{};
     if (!gbindings.empty()) {
         if (gw.in_place()) { // shaders reach guest memory directly, past the access hook
-            if (std::string e = surfaces_.Flush(as); !e.empty()) return fail(e);
-            batch_in_place_ = true;
+            if (std::string e = BeforeInPlace(gw, as); !e.empty()) return fail(e);
         }
         if (std::string e = gw.Create(as); !e.empty()) return fail(e);
         table_info = gw.table();
@@ -1192,6 +1209,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // the targets are now newer than guest memory: written back at the next synchronisation point,
     // or before anything else reads or writes their memory (gpu/vk/surfaces.h)
     surf.Written();
+    AfterInPlace(gw, as);
     if (std::string e = gw.WriteBack(as); !e.empty()) return fail(e); // the programs' stores and atomics
     cleanup();
     surfaces_.Trim();
@@ -1248,7 +1266,7 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
     std::string why;
     const VkRenderPass pass = RenderPass(surf, why);
     if (!pass) return "renderer: " + why;
-    if (std::string e = surf.Acquire(as, as.id(), pass); !e.empty()) return "renderer: " + e;
+    if (std::string e = surf.Acquire(as, pass); !e.empty()) return "renderer: " + e;
     std::vector<VkClearAttachment> atts;
     MaskedClear::Request part; // what a write mask limits: some components, some stencil bits
     part.pass = pass;
@@ -1373,7 +1391,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
 
     // resources
     std::string why;
-    TextureSet texset(dev_, surfaces_.copier(), texture_cache_on_ ? &textures_ : nullptr, as.id());
+    TextureSet texset(dev_, surfaces_.copier(), texture_cache_on_ ? &textures_ : nullptr, &surfaces_, as.id());
     if (std::string e = texset.Add(sh, VK_SHADER_STAGE_COMPUTE_BIT, c.regs, c.cbufs.data(), as, c.sampler_via_header ? 1 : 0); !e.empty())
         return "renderer: " + e;
     GlobalWindows gw(dev_, &view_);
@@ -1397,8 +1415,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     for (u32 k : slots) constants.Add(&c.cbufs[k], sh.cbuf_bytes[k]);
     if (std::string e = constants.Read(dev_, as); !e.empty()) return fail(e);
     if (gw.in_place() && !gw.empty()) { // shaders reach guest memory directly, past the access hook
-        if (std::string e = surfaces_.Flush(as); !e.empty()) return fail(e);
-        batch_in_place_ = true;
+        if (std::string e = BeforeInPlace(gw, as); !e.empty()) return fail(e);
     }
     if (std::string e = gw.Create(as); !e.empty()) return fail(e);
     if (std::string e = texset.Create(as, samplers_); !e.empty()) return fail(e);
@@ -1447,6 +1464,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     }, why);
     if (!ok) return fail(why);
     if (!record_error.empty()) return fail(record_error);
+    AfterInPlace(gw, as);
     if (std::string e = gw.WriteBack(as); !e.empty()) return fail(e);
     cleanup();
     ++dispatches_;

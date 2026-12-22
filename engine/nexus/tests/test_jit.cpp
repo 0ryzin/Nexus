@@ -18,6 +18,7 @@
 #include "../tools/a64_host_sim.h"
 #include "cpu/a64_decode.h"
 #include "jit/jit.h"
+#include "memory/address_space.h"
 
 using namespace nexus;
 using namespace nexus::cpu;
@@ -184,6 +185,40 @@ void SmcAfterTlbTest() {
     CHECK(p.Run(20).empty() && p.j.state().x[0] == 11, "SMC: write fast path revoked once the page holds code (x0 = %llu)", (unsigned long long)p.j.state().x[0]);
 }
 
+// A page that is watched after the write fast path has its address: the next store must be seen (the TLB is asked again).
+void WatchTest() {
+    mem::AddressSpace m(39);
+    m.MapNew(kBase, 0x4000, mem::PermRWX);
+    const u32 code[] = {0xF9000041 /* str x1, [x2] */, 0xF9400043 /* ldr x3, [x2] */, 0x17FFFFFE /* b -8 */};
+    m.Write(kBase, code, sizeof code);
+    jit::Jit j(m, Host({}));
+    State s;
+    s.pc = kBase;
+    s.x[1] = 77;
+    s.x[2] = kBase + 0x2000;
+    j.state() = s;
+    j.Run(300);
+    CHECK(m.Watch(kBase + 0x2000, 0x1000), "watch");
+    const u64 at = GuestWriteSerial();
+    CHECK(m.Unwritten(kBase + 0x2000, 0x1000, at), "watched, nothing written");
+    j.Run(300);
+    CHECK(!m.Unwritten(kBase + 0x2000, 0x1000, at), "a store through the fast path was not seen");
+    struct Holder final : DeviceHolder {
+        std::vector<HeldRange> held;
+        u8* host = nullptr;
+        void BeforeHeldAccess(const u8*, u64) override { const u64 v = 0x1234; std::memcpy(host, &v, 8); held.clear(); }
+    } h;
+    h.host = m.HostPage(kBase + 0x2000, true);
+    const u32 load_only[] = {0xF9400043, 0x17FFFFFF};
+    m.Write(kBase + 0x100, load_only, sizeof load_only);
+    j.state().pc = kBase + 0x100;
+    j.Run(100);
+    CHECK(j.state().x[3] == 77, "loads through the fast path");
+    CHECK(m.Hold(kBase + 0x2000, 0x1000, h, h.held), "hold");
+    j.Run(100);
+    CHECK(j.state().x[3] == 0x1234 && h.held.empty(), "a load of a held page gave %llx", (unsigned long long)j.state().x[3]);
+}
+
 void BudgetTests() {
     std::mt19937_64 r(5);
     // a straight-line block of 20 adds, then a loop: every budget from 1 to 60 stops at the same place
@@ -297,6 +332,7 @@ int main(int argc, char** argv) {
     SmcTests();
     SmcAfterTlbTest();
     SmcWritebackTest();
+    WatchTest();
     BudgetTests();
     HighPcTest();
     A32Tests();

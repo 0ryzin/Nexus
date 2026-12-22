@@ -487,3 +487,15 @@ processor costs of NEXUS and of llvmpipe, not graphics card figures. The picture
 | 1001 | 192.4 ms | 90.2 ms |
 
 (One run each of 10 frames; the 1-draw figures differ by less than the noise between runs of this container.)
+
+## Render targets kept on the device (22 Dec 2026, NEXUS's own Vulkan renderer, measured)
+
+The same `gpu_bench` frame, same container and llvmpipe (**software**, not a graphics card), 20 frames. The first
+target is copied to its texture on the device and the depth target is never written back; only the picture that
+the CPU reads is (1 write-back a frame instead of 3). Unchanged textures are no longer read and compared.
+
+| Draws in a frame | Before these two changes | Shared passes and buffers | Kept on the device |
+|---|---|---|---|
+| 1 | 20.4 ms | 23.5 ms | 13.0 ms |
+| 301 | 74.6 ms | 44.7 ms | 30.6 ms |
+| 1001 | 192.4 ms | 90.2 ms | 58.3 ms |

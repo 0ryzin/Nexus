@@ -44,9 +44,30 @@ public:
     // The host allocation: kHostAllocationAlign aligned and padded (common/host_alloc.h).
     u64 alloc_size() const { return HostAllocationSize(size_); }
 
+    // What devices asked to know about each page (GuestMemory::Watch and Hold). Kept with the block, so
+    // that every mapping of a page sees it. Made on first use; null: nothing was ever asked.
+    struct Track {
+        std::unique_ptr<std::atomic<u8>[]> watched;  // the next write is counted
+        std::unique_ptr<std::atomic<u64>[]> written; // GuestWriteSerial() of the last counted write, or of the start of the watch
+        std::unique_ptr<std::atomic<u32>[]> held;    // how many holds
+        std::atomic<DeviceHolder*> holder{nullptr};
+        std::atomic<u64> holds{0};                   // of all pages
+    };
+    Track* track() const { return track_.load(std::memory_order_acquire); }
+    Track& MakeTrack();
+    // A write is about to change this page.
+    static void Written(Track& t, u64 page) {
+        if (!t.watched[page].load(std::memory_order_relaxed)) return;
+        t.watched[page].store(0, std::memory_order_relaxed);
+        t.written[page].store(GuestWriteSerial().fetch_add(1) + 1, std::memory_order_relaxed);
+    }
+
 private:
     u64 size_;
     HostAllocation data_;
+    std::unique_ptr<Track> owned_track_;
+    std::atomic<Track*> track_{nullptr};
+    std::mutex track_lock_;
 };
 using BlockPtr = std::shared_ptr<MemoryBlock>;
 
@@ -149,6 +170,10 @@ public:
     bool HostRuns(u64 addr, u64 size, std::vector<HostRun>& out) override;
     u64 MapGeneration() const override { return generation_.load(std::memory_order_acquire); }
     void NotifyDeviceWrite(u64 addr, u64 n) override { NotifyWrite(addr, static_cast<size_t>(n)); }
+    bool Watch(u64 addr, u64 size) override;
+    bool Unwritten(u64 addr, u64 size, u64 serial) const override;
+    bool Hold(u64 addr, u64 size, DeviceHolder& holder, std::vector<HeldRange>& out) override;
+    void BeforeHostAccess(u64 addr, u64 size, bool write) override;
     // Fault details of the calling thread's most recent failed Read/Write on any AddressSpace.
     static const FaultInfo& LastFault();
 
@@ -179,6 +204,8 @@ private:
     bool RangeOk(u64 addr, u64 size) const;
     bool NextMapped(u64 from_pn, u64& out_pn) const;  // first mapped page >= from_pn
     bool PrevMapped(u64 from_pn, u64& out_pn) const;  // last mapped page <= from_pn
+    // Lets go of held pages in [addr, addr+size) (their holder writes its bytes back first).
+    void Release(u64 addr, u64 size);
     MemFault Transfer(u64 addr, void* host, size_t n, Access kind, bool is_write);
 
     unsigned bits_;

@@ -11,6 +11,7 @@
 
 #include "gpu/renderer.h"
 #include "gpu/vk/device.h"
+#include "gpu/vk/surfaces.h"
 #include "gpu/vk/texture_plan.h"
 
 namespace nexus::gpu::vk {
@@ -25,12 +26,28 @@ struct MsTexture {
 
 // Textures kept on the device between draws and launches. Each entry is one image for one piece
 // of guest memory (address space, address, format, type, size, levels, layers) with a copy of the
-// guest bytes it was made from. A draw reads the texture's guest memory as before (the read writes
-// back render targets first, gpu/vk/surfaces.h) and compares it with that copy: the same bytes
-// reuse the image, with no conversion, staging or upload; different bytes are uploaded again into
-// the same image. So a change by the CPU, a copy, a compute shader or a render target is always
-// seen, and nothing depends on tracking writes. Views (swizzle, levels, view type) are kept per
-// entry. Least recently used entries go when the images pass `budget` bytes. Original NEXUS code.
+// guest bytes it was made from. A draw reads the texture's guest memory (the read writes back render
+// targets first, gpu/vk/surfaces.h) and compares it with that copy: the same bytes reuse the image,
+// with no conversion, staging or upload; different bytes are uploaded again into the same image. So a
+// change by the CPU, a copy, a compute shader or a render target is always seen. Where guest memory can
+// be watched (GuestMemory::Watch) it is only read again after something was written there.
+//
+// Render targets that are newer than guest memory and match levels and layers of the texture exactly
+// (place, tiling, element size) are copied from their image to the texture's on the device, and stay as
+// they are: the usual frame draws into a target and then samples it, and no byte passes through guest
+// memory. Anything else over the texture takes the way through guest memory.
+//
+// Views (swizzle, levels, view type) are kept per entry. Least recently used entries go when the
+// images pass `budget` bytes. Original NEXUS code.
+// Levels or layers of a texture that are a render target's image.
+struct TextureSource {
+    CachedSurface* surface = nullptr;
+    u64 id = 0, writes = 0;           // of the surface when it was copied
+    u32 level = 0, layer = 0, surface_layer = 0;
+    bool SamePart(const TextureSource& o) const { return level == o.level && layer == o.layer; }
+    bool operator==(const TextureSource& o) const { return SamePart(o) && id == o.id && writes == o.writes && surface_layer == o.surface_layer; }
+};
+
 class TextureCache {
 public:
     struct Entry {
@@ -38,7 +55,9 @@ public:
         VkImage image = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkDeviceSize bytes = 0;
-        std::vector<u8> shadow;           // the guest bytes the image holds
+        std::vector<u8> shadow;           // the guest bytes the image holds (zeros for `sources`)
+        GuestStamp stamp;                 // of `shadow`
+        std::vector<TextureSource> sources; // the parts copied from render targets
         bool initialised = false;         // has been uploaded at least once (layout SHADER_READ_ONLY)
         std::map<std::vector<u64>, VkImageView> views;
         MsTexture ms;
@@ -58,7 +77,7 @@ public:
     void Clear();
     u64 Tick() { return ++tick_; }
 
-    u64 hits = 0, uploads = 0, creates = 0, evictions = 0;
+    u64 hits = 0, watched = 0 /* of the hits: without reading guest memory */, uploads = 0, creates = 0, evictions = 0;
     size_t entries() const { return entries_.size(); }
     VkDeviceSize bytes() const { return bytes_; }
     void Account(Entry& e, VkDeviceSize b) { e.bytes = b; bytes_ += b; }
@@ -77,7 +96,8 @@ class TextureSet {
 public:
     // With a cache, images come from it and stay there (see TextureCache); without, they are made
     // for this operation and destroyed with it.
-    TextureSet(Device& dev, SampleCopier& copier, TextureCache* cache = nullptr, u64 as_id = 0) : dev_(dev), copier_(copier), cache_(cache), as_id_(as_id) {}
+    TextureSet(Device& dev, SampleCopier& copier, TextureCache* cache = nullptr, SurfaceCache* surfaces = nullptr, u64 as_id = 0)
+        : dev_(dev), copier_(copier), cache_(cache), surfaces_(surfaces), as_id_(as_id) {}
     ~TextureSet() { Destroy(); }
     TextureSet(const TextureSet&) = delete;
     TextureSet& operator=(const TextureSet&) = delete;
@@ -114,13 +134,19 @@ private:
         bool cached = false;  // the image and view belong to the cache
         bool initialised = false; // a cached image already in SHADER_READ_ONLY_OPTIMAL
         std::vector<u8> guest;    // read in Create, for the upload
+        std::vector<TextureSource> copies; // to be copied from render targets in RecordUpload
+        std::vector<u64> key;     // of the cache entry
         MsTexture ms;             // multisampled: the cache entry's, or this operation's own
         Device::Buffer data;      // a texel buffer's bytes, and its view
         VkBufferView buffer_view = VK_NULL_HANDLE;
     };
+    // The dirty render targets `over` a texture as parts of it: false if one is not exactly some of its
+    // levels and layers. For a depth texture the plan's format becomes the target's.
+    bool Match(Tex& t, const AddressSpace::Place& at, const std::vector<CachedSurface*>& over, std::vector<TextureSource>& out) const;
     Device& dev_;
     SampleCopier& copier_;
     TextureCache* cache_;
+    SurfaceCache* surfaces_;
     u64 as_id_;
     bool recorded_ = false;
     std::vector<Tex> texs_;

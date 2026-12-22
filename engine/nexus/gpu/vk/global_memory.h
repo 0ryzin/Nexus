@@ -90,6 +90,13 @@ public:
     std::string WriteBack(AddressSpace& as) const;
     void Destroy();
 
+    // What the programs can reach in place: GPU ranges, or `all` when a pointer was not traced. A pointer
+    // at a 16-byte slot of constant buffer 0 is taken as a storage buffer's descriptor { address, size }
+    // (deko3d and NVN keep them there): its size bounds it; other pointers reach their whole mapping.
+    struct Reach { u64 address = 0, size = 0; bool write = false; };
+    const std::vector<Reach>& reach() const { return reach_; }
+    bool reach_all() const { return reach_all_; }
+
     bool in_place() const { return view_ != nullptr; }
     bool empty() const { return !used_; }
     bool writes() const { return writes_; }
@@ -100,6 +107,8 @@ private:
     Device& dev_;
     GuestMemoryView* view_;
     std::vector<Range> ranges_;  // copies: mappings to copy; view: mappings to notify
+    std::vector<Reach> reach_;
+    bool reach_all_ = false;
     bool notify_all_ = false;    // view: a store through a pointer that was not traced
     Device::Buffer table_, scratch_;
     bool used_ = false, writes_ = false;

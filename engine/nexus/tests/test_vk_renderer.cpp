@@ -44,8 +44,17 @@ constexpr u32 kW = 64, kH = 32;
 
 u32 Fb(float f) { return std::bit_cast<u32>(f); }
 
+// NEXUS_TEST_TRACKED=1: process memory that can be watched and held (GuestMemory::Watch, Hold), so that
+// render targets stay on the device; otherwise plain memory, where every synchronisation writes them back.
+std::shared_ptr<GuestMemory> NewMemory(u64 base, u64 size) {
+    static const bool tracked = std::getenv("NEXUS_TEST_TRACKED") != nullptr;
+    if (!tracked) return std::make_shared<FlatMemory>(base, size);
+    auto m = std::make_shared<mem::AddressSpace>();
+    m->MapNew(base, size, mem::PermRW);
+    return m;
+}
 struct Rig {
-    std::shared_ptr<FlatMemory> mem = std::make_shared<FlatMemory>(kCpu, kSize);
+    std::shared_ptr<GuestMemory> mem = NewMemory(kCpu, kSize);
     Gpu gpu;
     Channel ch;
     u64 pb = kGpu, pb_start = kGpu;
@@ -861,8 +870,8 @@ int main() {
             const vk::SurfaceCache::Stats st1 = renderer.surface_cache().stats();
             CHECK(px(0, 0) == 0x11223344 && px(10, 2) == 0xFF00FF00 && px(30, 20) == 0xFF0000FF && px(10, 20) == 0xFF0000FF,
                   "surface cache: the inline write kept between two clears (%08x %08x %08x)", px(0, 0), px(10, 2), px(30, 20));
-            CHECK(st1.created == st0.created + 1 && st1.write_backs >= st0.write_backs + 2 && st1.uploads >= st0.uploads + 2,
-                  "surface cache: one image, written back before the inline write and at the end, uploaded again after it (created %llu, write-backs %llu, uploads %llu)",
+            CHECK(st1.created == st0.created + 1 && st1.write_backs >= st0.write_backs + (std::getenv("NEXUS_TEST_TRACKED") ? 1 : 2) && st1.uploads >= st0.uploads + 2,
+                  "surface cache: one image, written back before the inline write and (plain memory) at the end, uploaded again after it (created %llu, write-backs %llu, uploads %llu)",
                   (unsigned long long)(st1.created - st0.created), (unsigned long long)(st1.write_backs - st0.write_backs), (unsigned long long)(st1.uploads - st0.uploads));
             const u32 cpu = 0xAABBCCDD;
             r.Put(kTarget + 4, &cpu, 4);
@@ -1523,12 +1532,11 @@ int main() {
         std::vector<u8> tex(tl.size());
         for (u32 y = 0; y < kH; ++y)
             for (u32 x = 0; x < kW; ++x) std::memcpy(&tex[tl.Offset(x * 4, y)], texel0(x, y).data(), 4);
-        auto launch = [&](Rig& r, const tic_tsc::Words& t) {
+        auto launch = [&](Rig& r, const tic_tsc::Words& t, u64 to = 0) { // `to`: stores there, and no CPU write of images
             r.Put(kRegion + 0x800, words.data(), words.size() * 8);
-            r.Put(kTexture, tex.data(), tex.size());
             std::vector<u8> out(kW * kH * 16, 0xEE);
-            r.Put(kOut, out.data(), out.size());
-            const u64 ptr = kOut;
+            if (!to) { r.Put(kTexture, tex.data(), tex.size()); r.Put(kOut, out.data(), out.size()); }
+            const u64 ptr = to ? to : kOut;
             r.Put(kCbuf + 0x300, &ptr, 8);
             const u32 handle_word = 5u | (7u << 20);
             r.Put(kCbuf + 0x200 + 3 * 4, &handle_word, 4);
@@ -1564,6 +1572,39 @@ int main() {
                 for (int c = 0; c < 4; ++c) bad += std::fabs(out[(y * kW + x) * 4 + c] - t[c] / 255.0f) > 1e-6f;
             }
         CHECK(bad == 0, "compute texture fetch: %d components differ", bad);
+        // 22b: a program's stores in place are seen by a texture over them that is cached already
+        {
+            constexpr u64 kSecond = kOut + 0x10000;
+            const auto over = tic_tsc::Pitch(0x08, 2, kOut, kW, kH, kW * 4); // the first rows of the output, as RGBA8
+            auto row0 = [&](Rig& q) { std::vector<float> o(4); q.Get(kSecond + 16, o.data(), 16); return o; }; // texel (1, 0): out[0].y
+            Rig q(&renderer);
+            launch(q, tic);
+            q.Put(kOut, std::vector<u8>(0x8000, 0x33).data(), 0x8000); // (before the launch runs)
+            CHECK(q.Submit(gap), "in-place stores under a texture (a): %s", gap.c_str());
+            for (int turn = 0; turn < 2; ++turn) {
+                launch(q, over, kSecond);
+                CHECK(q.Submit(gap), "in-place stores under a texture (b): %s", gap.c_str());
+                float y = 0;
+                u8 want[4];
+                q.Get(kOut + 4, &y, 4);
+                std::memcpy(want, &y, 4);
+                const auto got = row0(q);
+                CHECK(std::fabs(got[0] - want[0] / 255.0f) < 1e-6f && std::fabs(got[3] - want[3] / 255.0f) < 1e-6f, "in-place stores under a texture, turn %d: %f %f, memory %02x %02x", turn, got[0], got[3], want[0], want[3]);
+                // another source texture: the program stores other bytes under the cached one
+                std::vector<u8> moved(tex.size(), u8(40 + turn));
+                q.Put(kTexture, moved.data(), moved.size());
+                launch(q, tic, kOut);
+                CHECK(q.Submit(gap), "in-place stores under a texture (c): %s", gap.c_str());
+            }
+            launch(q, over, kSecond);
+            CHECK(q.Submit(gap), "in-place stores under a texture (d): %s", gap.c_str());
+            float y = 0;
+            q.Get(kOut + 4, &y, 4);
+            u8 want[4];
+            std::memcpy(want, &y, 4);
+            const auto got = row0(q);
+            CHECK(std::fabs(y - 41 / 255.0f) < 1e-6f && std::fabs(got[0] - want[0] / 255.0f) < 1e-6f && std::fabs(got[1] - want[1] / 255.0f) < 1e-6f, "in-place stores under a texture, last: %f, sampled %f %f, memory %02x %02x", y, got[0], got[1], want[0], want[1]);
+        }
         // 22c: texture buffers. The program fetches (TLDS.LZ 1D) element y * 64 + x; the header (TIC type
         // ONE_D_BUFFER) makes it a buffer read. (a) A8B8G8R8 UNORM at an address aligned to 4 bytes only,
         // 2040 of the 2048 elements, X and Z sources swapped, W source one: past the end zeros (and the

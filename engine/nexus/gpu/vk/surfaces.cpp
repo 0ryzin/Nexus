@@ -304,6 +304,10 @@ std::string SurfaceSet::Read(const u32* regs, bool all_colors, const std::vector
 }
 
 
+VkImageLayout SurfaceLayout(const CachedSurface& s) { return AttachmentLayout(s); }
+VkAccessFlags SurfaceAccess(const CachedSurface& s) { return AttachmentAccess(s); }
+VkPipelineStageFlags SurfaceStages(const CachedSurface& s) { return AttachmentStages(s); }
+
 // ---- the cache -------------------------------------------------------------------------------
 
 SurfaceCache::~SurfaceCache() {
@@ -365,7 +369,7 @@ std::string SurfaceCache::Create(CachedSurface& s) {
     if (s.is_depth) s.kind = HasStencil(s.format) ? SampleKind::DepthStencil : SampleKind::Depth;
     else if (s.color.integer) s.kind = ColorFormat(s.color.nv_format).kind == NumKind::Sint ? SampleKind::Sint : SampleKind::Uint;
     else s.kind = SampleKind::Float;
-    if (std::string e = image(s.width >> s.cell.x_log2, s.height >> s.cell.y_log2, s.cell.samples(), VK_IMAGE_USAGE_SAMPLED_BIT, s.image, s.memory); !e.empty()) return e;
+    if (std::string e = image(s.width >> s.cell.x_log2, s.height >> s.cell.y_log2, s.cell.samples(), VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, s.image, s.memory); !e.empty()) return e;
     if (std::string e = image(s.width, s.height, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, s.flat, s.flat_memory); !e.empty()) return e;
     for (auto [of, sides] : {std::pair{s.image, &s.ms_side}, std::pair{s.flat, &s.flat_side}}) {
         sides->resize(s.layers.count);
@@ -419,12 +423,11 @@ void SurfaceCache::DestroySurface(CachedSurface& s) {
     s.ms_side.clear();
     s.flat_side.clear();
     image_bytes_ -= s.image_size;
-    if (s.dirty) --dirty_count_;
+    Clean(&s);
     s.views.clear();
     s.image = VK_NULL_HANDLE;
     s.memory = VK_NULL_HANDLE;
     s.image_size = 0;
-    s.dirty = false;
 }
 
 std::string SurfaceCache::Get(std::vector<u64> key, CachedSurface&& fresh, CachedSurface*& out) {
@@ -434,23 +437,27 @@ std::string SurfaceCache::Get(std::vector<u64> key, CachedSurface&& fresh, Cache
     if (slot && slot->image) {
         ++stats_.reused;
         slot->last_use = serial_;
+        if (!slot->dirty) slot->place = slot->as->Resolve(slot->address, slot->bytes); // (its mapping can have changed)
         out = slot.get();
         return {};
     }
     slot = std::make_unique<CachedSurface>(std::move(fresh));
     CachedSurface& s = *slot;
     s.bytes = (s.layers.chunks() - 1) * s.layers.stride + s.chunk_bytes;
+    s.id = ++next_id_;
     s.last_use = serial_;
     if (std::string e = Create(s); !e.empty()) { DestroySurface(s); surfaces_.erase(key); return e; }
+    s.place = s.as->Resolve(s.address, s.bytes);
     ++stats_.created;
     out = &s;
     return {};
 }
 
-std::string SurfaceCache::Get(u64 as_id, const ColorSurface& c, SampleCell cell, CachedSurface*& out) {
+std::string SurfaceCache::Get(AddressSpace& as, const ColorSurface& c, SampleCell cell, CachedSurface*& out) {
     CachedSurface s;
     s.color = c;
-    s.as_id = as_id;
+    s.as_id = as.id();
+    s.as = &as;
     s.address = c.address;
     s.layers = c.layers;
     s.chunk_bytes = c.ChunkBytes();
@@ -459,15 +466,16 @@ std::string SurfaceCache::Get(u64 as_id, const ColorSurface& c, SampleCell cell,
     s.width = c.width;
     s.height = c.height;
     s.cell = cell;
-    return Get({as_id, c.address, 0, c.nv_format, c.width, c.height, c.pitch, c.pitch_bytes, c.bl.block_height_log2, c.bl.block_depth_log2, u64(c.format), cell.x_log2, cell.y_log2},
+    return Get({as.id(), c.address, 0, c.nv_format, c.width, c.height, c.pitch, c.pitch_bytes, c.bl.block_height_log2, c.bl.block_depth_log2, u64(c.format), cell.x_log2, cell.y_log2},
                std::move(s), out);
 }
 
-std::string SurfaceCache::Get(u64 as_id, const DepthSurface& z, SampleCell cell, CachedSurface*& out) {
+std::string SurfaceCache::Get(AddressSpace& as, const DepthSurface& z, SampleCell cell, CachedSurface*& out) {
     CachedSurface s;
     s.is_depth = true;
     s.depth = z;
-    s.as_id = as_id;
+    s.as_id = as.id();
+    s.as = &as;
     s.address = z.address;
     s.layers = z.layers;
     s.chunk_bytes = z.ChunkBytes();
@@ -476,7 +484,7 @@ std::string SurfaceCache::Get(u64 as_id, const DepthSurface& z, SampleCell cell,
     s.width = z.width;
     s.height = z.height;
     s.cell = cell;
-    return Get({as_id, z.address, 1, z.nv_format, z.width, z.height, 0, 0, z.bl.block_height_log2, z.bl.block_depth_log2, u64(z.format), cell.x_log2, cell.y_log2},
+    return Get({as.id(), z.address, 1, z.nv_format, z.width, z.height, 0, 0, z.bl.block_height_log2, z.bl.block_depth_log2, u64(z.format), cell.x_log2, cell.y_log2},
                std::move(s), out);
 }
 
@@ -506,22 +514,79 @@ std::string SurfaceCache::Framebuffer(VkRenderPass pass, const std::vector<Cache
     return {};
 }
 
-std::string SurfaceCache::Flush(AddressSpace& as, u64 lo, u64 hi) {
-    if (!dirty_count_ || flushing_) return {};
+void SurfaceCache::MarkDirty(CachedSurface* s) {
+    ++s->writes;
+    if (s->dirty) return;
+    s->dirty = true;
+    dirty_.push_back(s);
+    for (u32 k = 0; k < s->layers.chunks(); ++k)
+        if (!s->as->Hold(s->address + k * s->layers.stride, s->chunk_bytes, *this, s->held)) { s->held.clear(); return; } // written back at the next synchronisation point
+    ++stats_.holds;
+}
+
+void SurfaceCache::Clean(CachedSurface* s) {
+    s->held.clear();
+    if (!s->dirty) return;
+    s->dirty = false;
+    std::erase(dirty_, s);
+}
+
+std::vector<CachedSurface*> SurfaceCache::DirtyOver(const AddressSpace::Place& p, const CachedSurface* except) const {
     std::vector<CachedSurface*> list;
-    VkDeviceSize bytes = 0;
-    for (auto& [key, s] : surfaces_)
-        if (s->dirty && s->as_id == as.id() && s->address < hi && lo < s->address + s->bytes) {
-            s->staging_offset = bytes;
-            bytes += PackedBytes(*s);
-            list.push_back(s.get());
-        }
+    for (CachedSurface* s : dirty_)
+        if (s != except && (!s->place || !p || s->place.Overlaps(p))) list.push_back(s); // (one that is not in one piece may be anywhere)
+    return list;
+}
+
+bool SurfaceCache::Unchanged(AddressSpace& as, u64 address, u64 size, const AddressSpace::Place& p, GuestStamp& stamp) const {
+    return p && stamp.cpu.valid && !in_place.Over(p, stamp.in_place) && !(pending && pending(as, address, address + size)) && as.Unchanged(address, size, stamp.cpu);
+}
+void SurfaceCache::Stamp(AddressSpace& as, u64 address, u64 size, GuestStamp& stamp) const {
+    as.Watch(address, size, stamp.cpu);
+    stamp.in_place = in_place.now();
+}
+
+std::string SurfaceCache::Flush(AddressSpace& as, u64 lo, u64 hi) {
+    if (dirty_.empty() || flushing_) return {};
+    std::vector<CachedSurface*> list;
+    for (CachedSurface* s : dirty_)
+        if (s->as_id == as.id() && s->address < hi && lo < s->address + s->bytes) list.push_back(s);
+    return WriteBack(list);
+}
+std::string SurfaceCache::Synchronise(AddressSpace& as) {
+    if (dirty_.empty() || flushing_) return {};
+    std::vector<CachedSurface*> list;
+    for (CachedSurface* s : dirty_) if (s->as_id == as.id() && s->held.empty()) list.push_back(s);
+    return WriteBack(list);
+}
+std::string SurfaceCache::FlushPlace(const AddressSpace::Place& p) {
+    if (dirty_.empty() || flushing_) return {};
+    return WriteBack(DirtyOver(p));
+}
+void SurfaceCache::BeforeHeldAccess(const u8* host, u64 size) {
+    std::vector<CachedSurface*> list;
+    for (CachedSurface* s : dirty_)
+        for (const HeldRange& r : s->held)
+            if (r.host < host + size && host < r.host + r.size) { list.push_back(s); break; }
+    if (std::string e = WriteBack(list); !e.empty()) {
+        if (late_error_.empty()) late_error_ = e;
+        for (CachedSurface* s : list) s->held.clear(); // the access goes on: it must not wait for ever
+    }
+}
+
+std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
     if (list.empty()) return {};
-    struct Guard {
+    VkDeviceSize bytes = 0;
+    for (CachedSurface* s : list) {
+        s->staging_offset = bytes;
+        bytes += PackedBytes(*s);
+    }
+    struct Guard { // the write-back's own guest writes start no flushes
         bool& b;
-        explicit Guard(bool& x) : b(x) { b = true; }
-        ~Guard() { b = false; }
-    } guard(flushing_); // the write-back's own guest writes start no flushes
+        const DeviceHolder* before = DeviceHolder::writing_back;
+        Guard(bool& x, const DeviceHolder* h) : b(x) { b = true; DeviceHolder::writing_back = h; }
+        ~Guard() { b = false; DeviceHolder::writing_back = before; }
+    } guard(flushing_, this);
     Device::Buffer staging;
     std::string why;
     if (!dev_.CreateBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, staging, why)) return "surface write-back: " + why;
@@ -561,12 +626,12 @@ std::string SurfaceCache::Flush(AddressSpace& as, u64 lo, u64 hi) {
     if (!ok || !failed.empty()) { dev_.DestroyBuffer(staging); return "surface write-back: " + (ok ? failed : why); }
     for (CachedSurface* s : list) {
         Unpack(*s, static_cast<const u8*>(staging.map) + s->staging_offset); // into the shadow: padding and unused bits kept
-        if (!WriteGuest(as, *s)) {
+        if (!WriteGuest(*s->as, *s)) {
             dev_.DestroyBuffer(staging);
             return "a render target at 0x" + Hex(static_cast<u32>(s->address >> 32)) + "_" + Hex(static_cast<u32>(s->address)) + " could not be written back";
         }
-        s->dirty = false;
-        --dirty_count_;
+        Clean(s);
+        Stamp(*s->as, s->address, s->bytes, s->stamp); // `shadow` is what guest memory holds
         ++stats_.write_backs;
     }
     ++stats_.flushes;
@@ -586,8 +651,10 @@ void SurfaceCache::Trim() {
     while (image_bytes_ > kBudget) {
         auto victim = surfaces_.end();
         for (auto it = surfaces_.begin(); it != surfaces_.end(); ++it)
-            if (!it->second->dirty && it->second->last_use < serial_ && (victim == surfaces_.end() || it->second->last_use < victim->second->last_use)) victim = it;
-        if (victim == surfaces_.end()) return; // only dirty or in-use surfaces left
+            if (it->second->last_use < serial_ && (victim == surfaces_.end() || it->second->last_use < victim->second->last_use)) victim = it;
+        if (victim == surfaces_.end()) return; // only surfaces in use left
+        if (victim->second->dirty)
+            if (std::string e = WriteBack({victim->second.get()}); !e.empty()) { late_error_ = e; return; }
         DestroySurface(*victim->second);
         surfaces_.erase(victim);
         ++stats_.evictions;
@@ -596,17 +663,17 @@ void SurfaceCache::Trim() {
 
 // ---- one operation's targets ------------------------------------------------------------------
 
-std::string SurfaceSet::Acquire(AddressSpace& as, u64 as_id, VkRenderPass render_pass) {
+std::string SurfaceSet::Acquire(AddressSpace& as, VkRenderPass render_pass) {
     cache_.BeginOperation();
     color_surfaces_.clear();
     for (const ColorSurface& c : colors) {
         CachedSurface* s = nullptr;
-        if (std::string e = cache_.Get(as_id, c, cell, s); !e.empty()) return e;
+        if (std::string e = cache_.Get(as, c, cell, s); !e.empty()) return e;
         color_surfaces_.push_back(s);
     }
     depth_surface_ = nullptr;
     if (has_depth)
-        if (std::string e = cache_.Get(as_id, depth, cell, depth_surface_); !e.empty()) return e;
+        if (std::string e = cache_.Get(as, depth, cell, depth_surface_); !e.empty()) return e;
     std::vector<CachedSurface*> all = color_surfaces_;
     if (depth_surface_) all.push_back(depth_surface_);
     // clean surfaces: compare with guest memory (reading it writes back any other dirty surface over it)
@@ -615,9 +682,11 @@ std::string SurfaceSet::Acquire(AddressSpace& as, u64 as_id, VkRenderPass render
     for (CachedSurface* s : all) {
         s->upload = false;
         if (s->dirty) continue; // the image is the newest copy
+        if (s->known && cache_.DirtyOver(s->place).empty() && cache_.Unchanged(as, s->address, s->bytes, s->place, s->stamp)) { cache_.CountWatched(); continue; }
         if (!ReadGuest(as, *s, now))
             return s->is_depth ? std::string("the depth target is in unmapped GPU memory") : "colour target " + std::to_string(s->color.index) + " is in unmapped GPU memory";
         const bool changed = !s->known || now != s->shadow;
+        cache_.Stamp(as, s->address, s->bytes, s->stamp);
         cache_.CountCompare(changed);
         if (!changed) continue;
         s->shadow.swap(now);

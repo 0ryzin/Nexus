@@ -13,7 +13,13 @@
 // With --simd the programs are floating-point and SIMD instructions only, on registers full of the values that
 // matter: NaNs of every kind, infinities, zeros, subnormals, the integers' limits.
 //   jit_check [--a64-host] [--a32|--t32|--simd] [programs] [seed] [-v [only-this-program]]
+#if defined(__linux__)
+#include <csignal>
+#include <dlfcn.h>
+#include <ucontext.h>
+#endif
 #include <cstdio>
+#include <cstdlib>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -70,10 +76,48 @@ u32 RandomInst(std::mt19937_64& r, unsigned pos) {
     }
 }
 
+// A crash of generated code says where: the signal, the host instruction, the program under test.
+struct Running { int program = -1, mode = -1; } g_running;
+#if defined(__linux__)
+void Crashed(int sig, siginfo_t* info, void* context) {
+    const auto* uc = static_cast<const ucontext_t*>(context);
+#if defined(__aarch64__)
+    const u64 pc = uc->uc_mcontext.pc, lr = uc->uc_mcontext.regs[30];
+#elif defined(__x86_64__)
+    const u64 pc = static_cast<u64>(uc->uc_mcontext.gregs[REG_RIP]), lr = 0;
+#else
+    const u64 pc = 0, lr = 0;
+#endif
+    Dl_info at{};
+    dladdr(reinterpret_cast<void*>(pc), &at);
+    std::printf("CRASH signal %d code %d address %p, host pc %llx (%s+%llx) lr %llx, program %d mode %d\n", sig, info->si_code, info->si_addr, (unsigned long long)pc,
+                at.dli_sname ? at.dli_sname : at.dli_fname ? "?" : "generated code", (unsigned long long)(pc - reinterpret_cast<u64>(at.dli_saddr ? at.dli_saddr : at.dli_fbase)), (unsigned long long)lr, g_running.program, g_running.mode);
+    if (sig != SIGSEGV || info->si_addr != reinterpret_cast<void*>(pc)) { // (the instruction itself can be read)
+        std::printf("host words before and at it:");
+        for (int k = -6; k <= 1; ++k) { u32 w; std::memcpy(&w, reinterpret_cast<const u8*>(pc) + 4 * k, 4); std::printf(" %08x", w); }
+        std::printf("\n");
+    }
+#if defined(__aarch64__)
+    for (int k = 0; k < 31; ++k) std::printf("x%d %llx ", k, (unsigned long long)uc->uc_mcontext.regs[k]);
+    std::printf("sp %llx\n", (unsigned long long)uc->uc_mcontext.sp);
+#endif
+    std::fflush(stdout);
+    std::_Exit(3);
+}
+void WatchForCrashes() {
+    struct sigaction a{};
+    a.sa_sigaction = Crashed;
+    a.sa_flags = SA_SIGINFO;
+    for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP}) sigaction(s, &a, nullptr);
+}
+#else
+void WatchForCrashes() {}
+#endif
+
 bool g_simd = false; // --simd
 u32 RandomSimd(std::mt19937_64& r) {
     for (;;) {
-        const u32 w = (static_cast<u32>(r()) & ~(15u << 25)) | 7u << 25;
+        const u32 w = static_cast<u32>(r()) | 7u << 25; // (bit 28: scalar or vector)
         const Inst i = Decode(w);
         switch (i.op) {
         case Op::FpData1: case Op::FpCompare: case Op::FpImm: case Op::FpCondCmp: case Op::FpData2: case Op::FpCondSel: case Op::FpData3: case Op::FpConv:
@@ -240,6 +284,7 @@ int Check32(bool thumb, int programs, u64 seed, bool verbose, int only) {
         const HaltInfo hr = ref.Run(budget);
         if (std::getenv("NEXUS_JIT_CHECK_HALTS")) std::printf("halt %d %s\n", int(hr.reason), hr.what ? hr.what : "");
         for (int mode = 0; mode < 3; ++mode) {
+            g_running = {p, mode};
             FlatMemory mj(kBase, kSize);
             setup(mj);
             jit::JitOptions o;
@@ -302,6 +347,7 @@ int Check32(bool thumb, int programs, u64 seed, bool verbose, int only) {
 } // namespace
 
 int main(int argc, char** argv) {
+    WatchForCrashes();
     if (argc > 1 && !std::strcmp(argv[1], "--a64-host")) { g_a64_host = true; --argc; ++argv; }
     if (!g_a64_host && !jit::Jit::HostSupported()) { std::printf("SKIP: no recompiler back end for this host\n"); return 77; }
     if (argc > 1 && (!std::strcmp(argv[1], "--a32") || !std::strcmp(argv[1], "--t32"))) {
@@ -343,6 +389,7 @@ int main(int argc, char** argv) {
         const HaltInfo hr = ref.Run(budget);
 
         for (int mode = 0; mode < 3; ++mode) {
+            g_running = {p, mode};
             FlatMemory mj(kBase, kSize);
             setup(mj);
             jit::JitOptions o;

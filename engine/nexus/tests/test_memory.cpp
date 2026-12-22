@@ -139,6 +139,71 @@ void TestAliasing() {
     CHECK(as.HostSpan(0x80000, 0x1000, PermW).empty(), "needs W: denied");
 }
 
+// Watched pages (any mapping's first write is seen) and held pages (their holder writes its bytes first).
+void TestWatchAndHold() {
+    AddressSpace as(39);
+    auto blk = std::make_shared<MemoryBlock>(0x4000);
+    as.Map(0x10000, 0x4000, blk, 0, PermRW);
+    as.Map(0x80000, 0x4000, blk, 0, PermRW);
+    CHECK(!as.Unwritten(0x10000, 0x1000, ~0ull), "never watched: unknown");
+    CHECK(as.Watch(0x10800, 0x1000), "watch two pages"); // (0x10000 and 0x11000)
+    u64 s0 = GuestWriteSerial();
+    CHECK(as.Unwritten(0x10800, 0x1000, s0), "nothing written yet");
+    as.WriteValue<u32>(0x12000, 1);
+    u32 v;
+    as.ReadValue(0x10000, v);
+    CHECK(as.Unwritten(0x10800, 0x1000, s0) && GuestWriteSerial() == s0, "another page's write and a read do not count");
+    as.WriteValue<u32>(0x81004, 1); // through the second mapping
+    CHECK(!as.Unwritten(0x10800, 0x1000, s0) && as.Unwritten(0x10000, 0x1000, s0), "a write through the other mapping counts, for its page");
+    CHECK(as.Watch(0x10800, 0x1000), "watch again");
+    CHECK(!as.Unwritten(0x10800, 0x1000, s0), "an old stamp stays old");
+    s0 = GuestWriteSerial();
+    const u64 e = GuestAccessEpoch();
+    CHECK(as.Watch(0x80000, 0x2000) && GuestAccessEpoch() == e, "watching watched pages changes nothing");
+    CHECK(as.HostPage(0x10000, false) && as.Unwritten(0x10000, 0x1000, s0), "a host pointer for reading is no write");
+    CHECK(as.HostPage(0x10000, true) && !as.Unwritten(0x10000, 0x1000, s0), "a host pointer for writing is one");
+    CHECK(!as.Watch(0x13000, 0x2000), "a range with a hole cannot be watched");
+
+    struct Holder final : DeviceHolder {
+        AddressSpace* as = nullptr;
+        std::vector<HeldRange> held;
+        int calls = 0;
+        void BeforeHeldAccess(const u8*, u64) override { ++calls; WriteBack(); }
+        void WriteBack() {
+            struct Mark { const DeviceHolder* was = writing_back; ~Mark() { writing_back = was; } } mark;
+            writing_back = this;
+            const u32 x = 0xD0D0D0D0;
+            as->Write(0x11000, &x, 4); // while the page is still held: its own holder is not asked
+            held.clear();
+        }
+    } h;
+    h.as = &as;
+    auto hold = [&] { h.calls = 0; return as.Hold(0x11000, 0x1000, h, h.held); };
+    CHECK(hold() && h.held.size() == 1 && h.held[0].host == blk->data() + 0x1000, "hold a page");
+    as.WriteValue<u32>(0x12000, 5);
+    as.ReadValue(0x10FFC, v);
+    CHECK(h.calls == 0, "its neighbours are free");
+    as.ReadValue(0x81000, v);
+    CHECK(h.calls == 1 && v == 0xD0D0D0D0, "a read through the other mapping sees the holder's bytes (%x)", v);
+    as.ReadValue(0x11000, v);
+    CHECK(h.calls == 1, "let go after that");
+    CHECK(hold(), "hold again");
+    as.WriteValue<u32>(0x11000, 7);
+    as.ReadValue(0x11000, v);
+    CHECK(h.calls == 1 && v == 7, "a write comes after the holder's (%x)", v);
+    CHECK(hold() && as.HostPage(0x11000, false) && h.calls == 1, "a host pointer lets go");
+    CHECK(hold(), "hold for the unmapping");
+    std::vector<HeldRange> twice;
+    CHECK(as.Hold(0x11000, 0x1000, h, twice), "a second hold");
+    twice.clear();
+    std::vector<HeldRange> other;
+    struct Other final : DeviceHolder { void BeforeHeldAccess(const u8*, u64) override {} } o;
+    CHECK(!as.Hold(0x12000, 0x1000, o, other) && other.empty(), "one holder per block at a time");
+    CHECK(as.Unmap(0x11000, 0x1000) == Result::Ok && h.calls == 1, "an unmapping lets go first (%d)", h.calls);
+    h.held.clear();
+    CHECK(as.Hold(0x12000, 0x1000, o, other), "then another holder can");
+}
+
 void TestAliasApi() {
     AddressSpace as(39);
     BlockPtr blk;
@@ -499,6 +564,7 @@ int main() {
     TestMapRules();
     TestAliasing();
     TestAliasApi();
+    TestWatchAndHold();
     TestQueryRegion();
     TestObserver();
     TestHighAddressesAndPruning();

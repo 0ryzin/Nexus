@@ -21,13 +21,13 @@ are never overwritten. No public release, no tag, no change to `main` without ex
 
 ## Current phase
 
-Phase 4 of 9: xenOS services (the GPU's remaining items below are worked in between).
+GPU performance and the remaining GPU items, then threads (list items 1 and 6 below).
 
 ## Latest verified commit
 
 The head of `engine-dev` (this file is updated in the same commit as the work it describes).
-Every push goes through a full local run: release 68/68 and ASan+UBSan tests. CI: all jobs
-of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list`.
+Every push goes through a full local run (release and ASan+UBSan, all tests). CI: `64d1c72` is the last commit
+with every job green; the `arm64` job fails since `6d2a4b2` (see Failed tests).
 
 ## Completed (verified)
 
@@ -48,6 +48,7 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
 | **The real application with the real engine**, from the library to playing inside the window, dialogs, Home and close | `app/tools/uitest/independent_engine.py` 13 checks (Xvfb, lavapipe, guest program); `GOPROXY=direct` builds the app here |
 | The console's keyboard and error message shown by NEXUS | `test_engine_game` 49, `game_dialog.py` 15 checks, `TestConsoleKeyboard` |
 | Floating point and SIMD on the host's unit | `jit_check --simd`: 3.4 million random instructions on x86-64, 1.7 million on the simulated ARM64 host |
+| Render targets stay on the device: guest memory watches and holds pages, targets are copied to textures without passing through it; draws share render passes and buffers | `test_vk_residency` (random work against plain memory, 34 seeds, no difference), `test_vk_renderer` in both kinds of memory, `test_memory`, `test_jit`; lavapipe only |
 | ARM64 host back end of the recompiler | encoder against LLVM (90,000 forms), `test_jit --a64-host`, `jit_check --a64-host` (200,000 random programs), on the ARM64 CI runner's processor |
 | SVCs: memory attributes, physical memory, resource limits, thread activity and context, transfer memory, user-buffer requests | guest program, 71 checks in every mode |
 | Engine library `nexus_engine` (ABI v2), session thread, keyboard input, real-time pacing | `test_engine_abi` (CI under Xvfb) |
@@ -57,8 +58,8 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
 
 1. **GPU:** in this order:
    - more deko3d tests: multisampled draw and resolve, blits, textures, compute, storage images;
-   - render-target textures without the trip through guest memory, GPU 2D copies, instances in
-     one draw (performance);
+   - performance: showing a frame from the GPU's image, GPU 2D copies, instances in one draw (render-target
+     textures without the trip through guest memory: done);
    - the rest of RENDERER.md "Review" one by one; a long-run stability test.
 2. **AudioRenderer:** done, except `audctl` (system volumes; few games use it) and manual execution mode.
 3. **xenOS:** the inventory is in `docs/stage2/SERVICES.md`. Still missing:
@@ -107,29 +108,25 @@ validation.
 
 ## Failed tests
 
-- Windows CI (`nexus-core`, job `windows`): builds since `0090483`; `test_disk_cache` crashed there (the
-  test's own `setvbuf`, fixed; to be confirmed). The job names failing tests in its annotations (`gh api repos/0ryzin/Nexus/check-runs/<job>/annotations`).
+- `nexus-core`, job `arm64`: `jit_vs_interpreter` crashes on the real processor (no output) since the native
+  floating-point commit `6d2a4b2`; the simulated ARM64 host does not show it. `jit_check` now prints the signal, the
+  host instruction and the program when it crashes, and the job shows that in its annotations
+  (`gh api repos/0ryzin/Nexus/check-runs/<job>/annotations`).
 
 ## ETA (realistic ranges, in working sessions of the current length)
 
 | Phase | Sessions |
 |---|---|
-| GPU mandatory items | 3–5 |
+| GPU: performance and mandatory items | 2–4 |
+| CPU and GPU threads | 2–3 |
 | xenOS services and content (what real games turn up) | 1–3 |
-| Shader cache, loading stages, dialogs | 1–2 |
-| CPU and GPU speed | 4–6 |
-| Validation and build | 2 |
-| **Total** | **11–18** |
-
-The total is higher than the previous report's 10–13 because the brief now requires a full
-controller system, embedding, the AArch64 JIT and a complete GPU feature set.
+| App integration, validation and build | 3–4 |
+| **Total** | **8–14** |
 
 ## Next exact actions
 
-1. (Counters, reports, conditional rendering, transform feedback: done, 22 Dec.)
-2. (AudioRenderer and the start-up services: done, 22 Dec.)
-3. (Content, SVCs, `hwopus`, `mii`, `irs`: done, 22 Dec.)
-4. (Input and the game inside the NEXUS window: done, 22 Dec.) (Shader cache on disk
-   with the loading stages: done.) (Dialogs and an end-to-end run of the app: done.) (ARM64 back end: done.)
-   Now performance: (block linking, FP and SIMD: done) threads.
-   The GPU's remaining items (deko3d tests, performance, the rare states) come back after them.
+1. The `arm64` CI crash (above): read the annotation, reproduce with the same program and seed, fix, add a directed test.
+2. Present from the GPU's image; instances of one draw together; 2D copies on the GPU.
+3. The GPU on its own thread, then a host thread per emulated core (the deterministic single-thread mode stays for tests).
+4. RENDERER.md "Refused for now", one by one; more deko3d tests; a long-run stability test; pipelines prepared at boot.
+5. The rest of the list above, the readiness checklist, then the private build.
