@@ -25,7 +25,8 @@ Phase 2 of 9: mandatory GPU functionality (the brief's priority 1).
 
 ## Latest verified commit
 
-`263d8d0` on `engine-dev`.
+`a07d88e` on `engine-dev` (cube and 1D arrays; local tests 210/210 renderer checks, CI pending).
+The previous all-green CI state is `8290898`.
 - CI all green for code commit `8290898`: core, ASan/UBSan, TSan, windows (clang-cl), arm64,
   shader-vulkan with Xvfb, shader-reference and shader-samples.
 - `nexus-linux-app` (the Go app) passes on `b37ae33`.
@@ -34,7 +35,7 @@ Phase 2 of 9: mandatory GPU functionality (the brief's priority 1).
 
 | Item | Evidence |
 |---|---|
-| Renderer: draws, clears, compute, textures (incl. depth and stencil), surface cache, texture cache, batching, front face, depth clip range and clamp, depth-only draws, instancing, constant attributes, points, lines (incl. smooth), quads and polygons, 2D copies (point and bilinear) | `test_vk_renderer` 196 checks, `test_gpu_cp`; lavapipe only |
+| Renderer: draws, clears, compute, textures (incl. depth and stencil, cube arrays, 1D arrays), surface cache, texture cache, batching, front face, depth clip range and clamp, depth-only draws, instancing, constant attributes, points, lines (incl. smooth), quads and polygons, 2D copies (point and bilinear) | `test_vk_renderer` 196 checks, `test_gpu_cp`; lavapipe only |
 | Presentation in a host window | `test_vk_present`; `NEXUS_IPC_WINDOW=1 test_ipc` |
 | Audio core, sinks (PulseAudio/PipeWire, ALSA, WASAPI), `audout:u` | `test_audio`, `test_audout.c`; no real sound hardware tried |
 | Engine library `nexus_engine` (ABI v2), session thread, keyboard input, real-time pacing | `test_engine_abi` (CI under Xvfb) |
@@ -42,7 +43,7 @@ Phase 2 of 9: mandatory GPU functionality (the brief's priority 1).
 
 ## Outstanding (mandatory for 0.9.14), in working order
 
-1. **GPU:** cube arrays and 1D arrays; texture buffers (needs the shader compiler's buffer
+1. **GPU:** (cube arrays and 1D arrays: done, `a07d88e`.) Texture buffers (needs the shader compiler's buffer
    images); multisampling (MSAA targets, resolve, multisampled textures); partial, integer and
    layered clears; layered rendering; then the remaining items in RENDERER.md "Review",
    individually.
@@ -123,8 +124,21 @@ controller system, embedding, the AArch64 JIT and a complete GPU feature set.
 
 ## Next exact actions
 
-1. Cube arrays and 1D arrays in `gpu/vk/texture_plan.cpp` and `gpu/texture.cpp` (layout of
-   cube-array layers), with tests in `test_vk_renderer`.
-2. Texture buffers: the TIC 1D-buffer type and the shader compiler's buffer fetch (`TLD` on a
-   buffer), as a uniform texel buffer.
-3. Multisampling.
+1. **Texture buffers.** On Maxwell a buffer fetch is an ordinary 1D `TLD`, and the texture
+   header (TIC type `ONE_D_BUFFER`, 6) decides at run time that it reads a buffer. So:
+   - (a) In `gpu/texture.cpp`, decode the buffer header's 32-bit width. deko3d puts
+     `width_minus_one` and `width_minus_one_16_31` in `texture_image_control_block.h`; read the
+     bit positions from there.
+   - (b) Pass "buffer" per texture handle into compilation, as `StageInterface::texture_kind`
+     already does for integer versus float. The kind comes from the TIC in
+     `gpu/engines.cpp`/`renderer.cpp`; bump the shader cache format.
+   - (c) In `gpu/shader/spirv.cpp`, a `Dim Buffer` image as `OpImageFetch`, and on the Vulkan
+     side a `UNIFORM_TEXEL_BUFFER` with a buffer view over the guest bytes (copied, or the
+     in-place global view).
+   - (d) Test: `TLD.LZ 1D` against a buffer TIC in `test_vk_renderer`; and a mutation check.
+2. **Multisampling:**
+   - MSAA colour and depth targets (`SET_ANTI_ALIAS_ENABLE`, the surface's sample count, the
+     sample layout in guest memory);
+   - resolves (2D engine copies from MSAA surfaces and the `RESOLVE` path);
+   - multisampled textures (`TLD.MS`).
+3. Partial, integer and layered clears; layered rendering. Then the AudioRenderer.
