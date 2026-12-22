@@ -31,6 +31,7 @@ struct DeviceLimits {
     u32 set_storage_buffers = 0;     // maxDescriptorSetStorageBuffers
     u32 set_samplers = 0;            // maxDescriptorSetSamplers
     u32 set_sampled_images = 0;      // maxDescriptorSetSampledImages
+    u32 texel_buffer_elements = 0;   // maxTexelBufferElements
 
     static DeviceLimits From(const VkPhysicalDeviceLimits& l);
 };

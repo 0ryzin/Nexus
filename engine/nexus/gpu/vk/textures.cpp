@@ -42,6 +42,7 @@ std::string TextureSet::Add(const shader::CompiledShader& sh, VkShaderStageFlagB
         t.stage = stage;
         if (std::string e = PlanTexture(desc.tic, use, kind, dev_, t.plan); !e.empty())
             return "texture " + std::to_string(desc.tic_index) + " (handle " + std::to_string(handle) + "): " + e;
+        if (t.plan.buffer) { texs_.push_back(std::move(t)); continue; } // no sampler: only fetched
         if (std::string e = PlanSampler(desc.tsc, t.plan, dev_.caps(), t.sci); !e.empty())
             return "sampler " + std::to_string(desc.tsc_index) + " (handle " + std::to_string(handle) + "): " + e;
         if (t.sci.maxLod < t.sci.minLod) return "sampler " + std::to_string(desc.tsc_index) + " with a maximum level below its minimum";
@@ -187,6 +188,20 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
     // 1: read each texture, and find or make its image
     for (Tex& t : texs_) {
         const TexturePlan& p = t.plan;
+        if (p.buffer) { // the guest's bytes are the texels: copied into a buffer for this operation
+            const u64 n = p.texels * p.storage.bytes;
+            if (n > (u64{256} << 20)) return "a texture buffer of more than 256 MiB";
+            std::string why;
+            if (!dev_.CreateBuffer(n, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT, true, t.data, why)) return why;
+            if (!as.Read(p.header.address, t.data.map, n)) return "texture buffer at " + Hex(p.header.address) + " is in unmapped GPU memory";
+            VkBufferViewCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+            bi.buffer = t.data.buffer;
+            bi.format = p.format;
+            bi.range = VK_WHOLE_SIZE;
+            if (VkResult r = f.vkCreateBufferView(device, &bi, nullptr, &t.buffer_view); r) return std::string("vkCreateBufferView failed: ") + ResultName(r);
+            t.upload = false;
+            continue;
+        }
         t.guest.resize(p.layout.total_bytes);
         if (!as.Read(p.header.address, t.guest.data(), t.guest.size())) return "texture at " + Hex(p.header.address) + " is in unmapped GPU memory";
         if (!cache_) {
@@ -270,6 +285,7 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
     }
     // 3: samplers
     for (Tex& t : texs_) {
+        if (t.plan.buffer) continue;
         auto sit = samplers.find(t.sampler_key);
         if (sit == samplers.end()) {
             VkSampler smp;
@@ -321,7 +337,13 @@ void TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags dst_stag
 }
 
 void TextureSet::AddLayoutBindings(std::vector<VkDescriptorSetLayoutBinding>& out) const {
-    for (const Tex& t : texs_) out.push_back({t.binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, static_cast<VkShaderStageFlags>(t.stage), nullptr});
+    for (const Tex& t : texs_) out.push_back({t.binding, t.plan.buffer ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, static_cast<VkShaderStageFlags>(t.stage), nullptr});
+}
+
+u32 TextureSet::buffers() const {
+    u32 n = 0;
+    for (const Tex& t : texs_) n += t.plan.buffer;
+    return n;
 }
 
 void TextureSet::AddWrites(VkDescriptorSet set, std::vector<VkDescriptorImageInfo>& infos, std::vector<VkWriteDescriptorSet>& writes) const {
@@ -332,8 +354,8 @@ void TextureSet::AddWrites(VkDescriptorSet set, std::vector<VkDescriptorImageInf
         w.dstSet = set;
         w.dstBinding = t.binding;
         w.descriptorCount = 1;
-        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        w.pImageInfo = &infos.back();
+        w.descriptorType = t.plan.buffer ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        if (t.plan.buffer) w.pTexelBufferView = &t.buffer_view; else w.pImageInfo = &infos.back();
         writes.push_back(w);
     }
 }
@@ -342,6 +364,12 @@ void TextureSet::Destroy() {
     const Functions& f = dev_.fn();
     const VkDevice device = dev_.device();
     for (Tex& t : texs_) {
+        if (t.plan.buffer) { // after the batch that reads it
+            if (t.buffer_view) dev_.Defer([&f, device, view = t.buffer_view] { f.vkDestroyBufferView(device, view, nullptr); });
+            t.buffer_view = VK_NULL_HANDLE;
+            dev_.DestroyBuffer(t.data);
+            continue;
+        }
         if (t.cached) {
             if (t.upload && !recorded_ && cache_) // never uploaded: the cache must not believe it holds these bytes
                 if (TextureCache::Entry* e = cache_->Find(TextureCache::Key(as_id_, t.plan))) { e->shadow.clear(); e->initialised = t.initialised; }

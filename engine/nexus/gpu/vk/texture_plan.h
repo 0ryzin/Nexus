@@ -22,6 +22,8 @@ struct TexturePlan {
     VkImageType image_type = VK_IMAGE_TYPE_2D;
     VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
     u32 base_level = 0, level_count = 1;
+    bool buffer = false;   // a texel buffer (TIC type ONE_D_BUFFER): `texels` elements from the header's address
+    u64 texels = 0;
     bool cube = false;     // a cube map (six layers: +X, -X, +Y, -Y, +Z, -Z)
     // Depth textures (TIC Z16, Z24S8, X8Z24, S8Z24, ZF32, ZF32_X24S8): a VK_FORMAT_D32_SFLOAT image
     // with the depth converted on upload (DepthTexel), sampled through its depth aspect.

@@ -35,6 +35,18 @@ inline Words BlockLinear(uint32_t components, uint32_t type, uint64_t address, u
     return t;
 }
 
+// A texture buffer (TEXHEAD_1D): `elements` texels from a byte address.
+inline Words Buffer(uint32_t components, uint32_t type, uint64_t address, uint32_t elements) {
+    Words t;
+    t.Set(6, 0, components).Set(9, 7, type).Set(12, 10, type).Set(15, 13, type).Set(18, 16, type);
+    t.Set(21, 19, 2).Set(24, 22, 3).Set(27, 25, 4).Set(30, 28, 5);
+    t.Set(63, 32, static_cast<uint32_t>(address)).Set(79, 64, static_cast<uint32_t>(address >> 32));
+    t.Set(87, 85, 0);                                                // HEADER_VERSION: ONE_D_BUFFER
+    t.Set(111, 96, (elements - 1) >> 16).Set(143, 128, (elements - 1) & 0xFFFF);
+    t.Set(154, 151, 6);                                              // TEXTURE_TYPE: ONE_D_BUFFER
+    return t;
+}
+
 inline Words Pitch(uint32_t components, uint32_t type, uint64_t address, uint32_t width, uint32_t height, uint32_t pitch) {
     Words t;
     t.Set(6, 0, components).Set(9, 7, type).Set(12, 10, type).Set(15, 13, type).Set(18, 16, type);

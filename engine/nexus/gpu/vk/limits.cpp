@@ -22,6 +22,7 @@ DeviceLimits DeviceLimits::From(const VkPhysicalDeviceLimits& l) {
     d.set_storage_buffers = l.maxDescriptorSetStorageBuffers;
     d.set_samplers = l.maxDescriptorSetSamplers;
     d.set_sampled_images = l.maxDescriptorSetSampledImages;
+    d.texel_buffer_elements = l.maxTexelBufferElements;
     return d;
 }
 

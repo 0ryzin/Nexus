@@ -30,12 +30,12 @@ enum SpvOp : u32 {
     OpSwitch = 251, OpKill = 252, OpReturn = 253,
     OpTypeImage = 25, OpTypeSampledImage = 27, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88,
     OpImageSampleDrefImplicitLod = 89, OpImageSampleDrefExplicitLod = 90, OpImageFetch = 95, OpImageGather = 96,
-    OpImageDrefGather = 97, OpImage = 100, OpImageQuerySizeLod = 103, OpImageQueryLevels = 106,
+    OpImageDrefGather = 97, OpImage = 100, OpImageQuerySizeLod = 103, OpImageQuerySize = 104, OpImageQueryLevels = 106,
     OpConstantComposite = 44, OpConstantNull = 46, OpFunctionParameter = 55, OpFunctionCall = 57, OpUConvert = 113, OpConvertUToPtr = 120, OpISub = 130,
     OpAtomicExchange = 229, OpAtomicIAdd = 234, OpAtomicSMin = 236, OpAtomicUMin = 237, OpAtomicSMax = 238, OpAtomicUMax = 239,
     OpAtomicAnd = 240, OpAtomicOr = 241, OpAtomicXor = 242, OpReturnValue = 254, OpEmitVertex = 218, OpEndPrimitive = 219, OpControlBarrier = 224, OpUMulExtended = 151, OpSMulExtended = 152, OpDPdxFine = 210, OpDPdyFine = 211,
 };
-enum : u32 { CapSampled1D = 43, CapSampledCubeArray = 45, CapImageQuery = 50, CapImageGatherExtended = 25, ScUniformConstant = 0, ImgBias = 1, ImgLod = 2, ImgGrad = 4, ImgConstOffset = 0x8, ImgOffset = 0x10,
+enum : u32 { CapSampled1D = 43, CapSampledBuffer = 46, DimBuffer = 5, CapSampledCubeArray = 45, CapImageQuery = 50, CapImageGatherExtended = 25, ScUniformConstant = 0, ImgBias = 1, ImgLod = 2, ImgGrad = 4, ImgConstOffset = 0x8, ImgOffset = 0x10,
              BuiltInFragDepth = 22, ModeDepthReplacing = 12, BuiltInWorkgroupId = 26, BuiltInFrontFacing = 17, CapGeometry = 2, ModelGeometry = 3, ModeInvocations = 0, ModeInputPoints = 19,
              ModeInputLines = 20, ModeInputLinesAdjacency = 21, ModeTriangles = 22, ModeInputTrianglesAdjacency = 23, ModeOutputVertices = 26,
              ModeOutputPoints = 27, ModeOutputLineStrip = 28, ModeOutputTriangleStrip = 29, BuiltInPrimitiveId = 7, BuiltInInvocationId = 8,
@@ -155,6 +155,11 @@ public:
         for (auto [handle, b] : p_.textures)
             if (b.shadow && iface_.texture_kind.count(handle) && iface_.texture_kind.at(handle) != AttrType::Float) {
                 r.error = "depth-compare sampling of an integer texture";
+                return r;
+            }
+        for (const ir::TexInfo& t : p_.tex)
+            if (iface_.texture_buffer.count(t.handle) && (t.dim != ir::TexDim::D1 || t.array || (t.kind != ir::TexKind::Fetch && t.kind != ir::TexKind::QuerySize))) {
+                r.error = "a texture buffer (handle " + std::to_string(t.handle) + ") used other than by a 1D fetch or a size query";
                 return r;
             }
         DeclareSpecials();
@@ -378,6 +383,17 @@ public:
             const auto kind_it = iface_.texture_kind.find(handle);
             const AttrType kind = kind_it == iface_.texture_kind.end() ? AttrType::Float : kind_it->second;
             const u32 sampled_t = kind == AttrType::Sint ? m.I32() : kind == AttrType::Uint ? m.U32() : m.F32();
+            if (iface_.texture_buffer.count(handle)) { // a uniform texel buffer: an image without a sampler
+                const u32 buf = m.Type({OpTypeImage, sampled_t, DimBuffer, 0, 0, 0, 1, 0}, OpTypeImage);
+                const u32 var = m.Id();
+                m.Put(m.decorations, OpDecorate, {var, DecDescriptorSet, 0});
+                m.Put(m.decorations, OpDecorate, {var, DecBinding, (stage_ == SpirvStage::TestCompute ? 19u : iface_.texture_binding_base) + index++});
+                m.Put(m.globals, OpVariable, {m.Ptr(ScUniformConstant, buf), var, ScUniformConstant});
+                tex_var_[handle] = {var, buf, 0, sampled_t, kind != AttrType::Float};
+                caps_.insert(CapSampledBuffer);
+                caps_.insert(CapImageQuery);
+                continue;
+            }
             const u32 img = m.Type({OpTypeImage, sampled_t, dims[static_cast<int>(b.dim)], b.shadow ? 1u : 0u, b.array ? 1u : 0u, 0, 1, 0}, OpTypeImage);
             const u32 sampled = m.Type({OpTypeSampledImage, img}, OpTypeSampledImage);
             const u32 var = m.Id();
@@ -409,6 +425,40 @@ public:
         b.insert(b.end(), args.begin(), args.end());
         return id;
     }
+    // A fetch from (or size query of) a texel buffer. An index past the end gives zeros before the
+    // header's sources are applied, by an explicit check: Vulkan leaves it undefined, and what the
+    // GPU returns is not confirmed.
+    u32 BufferFetch(const ir::TexInfo& t, const ir::Inst& in, u32 var, u32 img_t, u32 comp_t, bool integer) {
+        Module& m = m_;
+        const u32 ft = m.F32(), it = m.I32(), ut = m.U32(), v4f = m.Vec(ft, 4);
+        const u32 img = Op(OpLoad, img_t, {var});
+        const u32 size = Op(OpImageQuerySize, it, {img});
+        if (t.kind == ir::TexKind::QuerySize) {
+            const u32 zero = Op(OpBitcast, ft, {m.Const(it, 0)});
+            return Op(OpCompositeConstruct, v4f, {Op(OpBitcast, ft, {size}), zero, zero, Op(OpBitcast, ft, {m.Const(it, 1)})});
+        }
+        u32 at = Op(OpBitcast, it, {val_.at(in.args[0])});
+        if (t.offset_const) at = Op(OpIAdd, it, {at, m.Const(it, static_cast<u32>(static_cast<i32>(t.offset_value << 28) >> 28))});
+        else if (t.offset_arg >= 0) {
+            const u32 up = Op(OpShiftLeftLogical, ut, {val_.at(in.args[t.offset_arg]), m.ConstU(28)});
+            at = Op(OpIAdd, it, {at, Op(OpShiftRightArithmetic, it, {Op(OpBitcast, it, {up}), m.ConstU(28)})});
+        }
+        const u32 inside = Op(OpULessThan, m.Bool(), {Op(OpBitcast, ut, {at}), Op(OpBitcast, ut, {size})});
+        const u32 safe = Op(OpSelect, it, {inside, at, m.Const(it, 0)});
+        const u32 texel = OpV(OpImageFetch, m.Vec(comp_t, 4), {img, safe});
+        const u32 sources = iface_.texture_buffer.at(t.handle);
+        u32 out[4];
+        for (u32 k = 0; k < 4; ++k) {
+            const u32 s = (sources >> (3 * k)) & 7;
+            if (s >= 2 && s <= 5) {
+                u32 c = Op(OpCompositeExtract, comp_t, {texel, s - 2});
+                if (integer) c = Op(OpBitcast, ft, {c});
+                out[k] = Op(OpSelect, ft, {inside, c, m.ConstF(0.0f)});
+            } else if (s >= 6) out[k] = integer ? Op(OpBitcast, ft, {m.ConstU(1)}) : m.ConstF(1.0f);
+            else out[k] = m.ConstF(0.0f);
+        }
+        return Op(OpCompositeConstruct, v4f, {out[0], out[1], out[2], out[3]});
+    }
     // A texture operation: a vec4 of floats (or, for size queries, of integer bits as floats).
     u32 Texture(const ir::Inst& in) {
         Module& m = m_;
@@ -421,6 +471,7 @@ public:
             return Op(OpBitcast, v4f, {OpV(op, m.Vec(comp_t, 4), args)});
         };
         auto A = [&](int k) { return val_.at(in.args[k]); };
+        if (!si_t) return BufferFetch(t, in, var, img_t, comp_t, integer);
         const u32 si = Op(OpLoad, si_t, {var});
         const u32 nc = ir::TexCoords(t.dim);
         const bool frag = stage_ == SpirvStage::Fragment;
@@ -897,7 +948,7 @@ private:
     std::map<u32, u32> patch_var_;
     u32 global_table_ = 0, translate_fn_ = 0;
     std::map<u64, u32> const64_;
-    struct TexVar { u32 var, image_type, sampled_type, component_type; bool integer; };
+    struct TexVar { u32 var, image_type, sampled_type, component_type; bool integer; }; // sampled_type 0: a texel buffer
     std::map<u32, TexVar> tex_var_;
     std::set<u32> caps_;
     u32 shared_var_ = 0, shared_words_ = 0, shared_tmp_ = 0;

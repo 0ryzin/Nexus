@@ -72,8 +72,12 @@ int main() {
         auto p = tic_tsc::Pitch(0x08, 2, 0x1000, 16, 16, 64);
         p.Set(127, 124, 1);
         CHECK(!LayoutTexture(DecodeTic(p.w), TextureComponents(0x08), l, why) && why.find("pitch") != std::string::npos, "pitch with levels refused: %s", why.c_str());
-        auto c = tic_tsc::BlockLinear(0x08, 2, 0x10000, 16, 16, 8);
-        CHECK(!LayoutTexture(DecodeTic(c.w), TextureComponents(0x08), l, why), "cube array refused");
+        auto c = tic_tsc::BlockLinear(0x08, 2, 0x10000, 16, 16, 8, 0, 0, 3);
+        CHECK(LayoutTexture(DecodeTic(c.w), TextureComponents(0x08), l, why) && l.layers == 18, "cube array of three cubes: 18 layers (%u)", l.layers);
+        const TextureHeader bh = DecodeTic(tic_tsc::Buffer(0x0f, 4, 0x1234567890ull + 4, 0x12345).w);
+        CHECK(bh.version == TicVersion::OneDBuffer && bh.type == TicType::D1Buffer && bh.address == 0x1234567894ull && bh.width == 0x12345,
+              "texture buffer header: byte address and 32-bit width (%llx, %x)", (unsigned long long)bh.address, bh.width);
+        CHECK(!LayoutTexture(bh, TextureComponents(0x0f), l, why), "a texture buffer has no image layout");
         auto w = tic_tsc::BlockLinear(0x08, 2, 0x10000, 16, 16);
         w.Set(98, 96, 1);
         CHECK(!LayoutTexture(DecodeTic(w.w), TextureComponents(0x08), l, why) && why.find("block width") != std::string::npos, "block width refused");

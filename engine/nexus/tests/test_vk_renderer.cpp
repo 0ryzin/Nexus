@@ -1477,6 +1477,55 @@ int main() {
                 for (int c = 0; c < 4; ++c) bad += std::fabs(out[(y * kW + x) * 4 + c] - t[c] / 255.0f) > 1e-6f;
             }
         CHECK(bad == 0, "compute texture fetch: %d components differ", bad);
+        // 22c: texture buffers. The program fetches (TLDS.LZ 1D) element y * 64 + x; the header (TIC type
+        // ONE_D_BUFFER) makes it a buffer read. (a) A8B8G8R8 UNORM at an address aligned to 4 bytes only,
+        // 2040 of the 2048 elements, X and Z sources swapped, W source one: past the end zeros (and the
+        // constant one). (b) R32 UINT: the bits unchanged. (c) a 1D fetch of an ordinary 2D texture: refused.
+        {
+            shader_asm::Asm b;
+            b.Emit(s2r(0, 0x21)); b.Emit(s2r(1, 0x22)); b.Emit(s2r(2, 0x25)); b.Emit(s2r(3, 0x26));
+            b.Emit(R(0x5c18, 0, 2, 0) | (u64{3} << 39));
+            b.Emit(R(0x5c18, 1, 3, 1) | (u64{3} << 39));
+            b.Emit(R(0x5c18, 8, 1, 0) | (u64{6} << 39));                          // r8 = (y << 6) + x
+            b.Emit((0xdaull << 56) | (4ull << 50) | (3ull << 36) | (6ull << 28) | (0xFFull << 20) | (8ull << 8) | 4 | (7ull << 16) | (1ull << 59)); // TLDS.LZ 1D
+            b.Emit(R(0x5c18, 8, 8, 0xFF) | (u64{4} << 39));
+            b.Emit(shader_programs::Ldc(10, 0, 0));
+            b.Emit(shader_programs::Ldc(11, 0, 4));
+            b.Emit(R(0x5c10, 10, 10, 8));
+            b.Emit(Top(0xeede) | 4 | (u64{10} << 8) | (u64{1} << 45) | (u64{7} << 16));
+            b.Exit();
+            const auto bwords = b.Finish();
+            std::vector<u32> data(2049);
+            for (u32 i = 0; i < data.size(); ++i) data[i] = 0x9E3779B9u * (i + 1);
+            auto run = [&](Rig& rb, const tic_tsc::Words& t) {
+                launch(rb, t);
+                rb.Put(kRegion + 0x800, bwords.data(), bwords.size() * 8);
+                rb.Put(kTexture + 4, data.data(), data.size() * 4);
+                return rb.Submit(gap);
+            };
+            Rig ra(&renderer);
+            auto bt = tic_tsc::Buffer(0x08, 2, kTexture + 4, 2040);
+            bt.Set(21, 19, 4).Set(27, 25, 2).Set(30, 28, 7);
+            CHECK(run(ra, bt), "texture buffer: %s", gap.c_str());
+            ra.Get(kOut, out.data(), out.size() * 4);
+            int bad_in = 0, bad_out = 0;
+            for (u32 i = 0; i < 2048; ++i) {
+                const u32 v = data[i];
+                const float want[4] = {i < 2040 ? (v >> 16 & 0xFF) / 255.0f : 0, i < 2040 ? (v >> 8 & 0xFF) / 255.0f : 0, i < 2040 ? (v & 0xFF) / 255.0f : 0, 1.0f};
+                for (int c = 0; c < 4; ++c) (i < 2040 ? bad_in : bad_out) += std::fabs(out[i * 4 + c] - want[c]) > 1e-6f;
+            }
+            CHECK(bad_in == 0, "texture buffer RGBA8: %d components differ", bad_in);
+            CHECK(bad_out == 0, "texture buffer past its end: zeros (%d components differ)", bad_out);
+            Rig ri(&renderer);
+            CHECK(run(ri, tic_tsc::Buffer(0x0f, 4, kTexture + 4, 2048)), "integer texture buffer: %s", gap.c_str());
+            std::vector<u32> bits(2048 * 4);
+            ri.Get(kOut, bits.data(), bits.size() * 4);
+            int badi = 0;
+            for (u32 i = 0; i < 2048; ++i) badi += bits[i * 4] != data[i] || bits[i * 4 + 1] != 0;
+            CHECK(badi == 0, "texture buffer R32 UINT: %d elements differ", badi);
+            Rig rc(&renderer);
+            CHECK(!run(rc, tic) && gap.find("texture 5") != std::string::npos, "a 1D fetch of a 2D texture refused: %s", gap.c_str());
+        }
         // a cube map for the program's 2D fetch: refused with the texture named
         Rig q(&renderer);
         launch(q, tic_tsc::BlockLinear(0x08, 2, kTexture, 16, 16, 3));

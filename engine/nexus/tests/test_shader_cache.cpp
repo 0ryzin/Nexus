@@ -163,6 +163,10 @@ int main(int argc, char** argv) {
             auto ui = c.Get(SpirvStage::Fragment, shader_programs::PixelWithTexture(), yi);
             CHECK(ui->Ok() && ui != e && ui->spirv != e->spirv && ui->iface.texture_kind.at(3) == AttrType::Uint, "an integer texture handle is another entry: %s", ui->error.c_str());
             CHECK(CheckSpirvStructure(ui->spirv).empty(), "integer-texture SPIR-V structure");
+            StageInterface yb = y;
+            yb.texture_buffer[3] = 0xB1A;
+            auto bu = c.Get(SpirvStage::Fragment, shader_programs::PixelWithTexture(), yb);
+            CHECK(!bu->Ok() && bu->error.find("texture buffer") != std::string::npos, "sampling (not fetching) a texture buffer refused: %s", bu->error.c_str());
             std::string err;
             CHECK(c.Save(file, &err), "save: %s", err.c_str());
         }

@@ -47,6 +47,11 @@ struct StageInterface {
     // Texture handles whose image holds integers (from the bound texture's format): sampled with a
     // signed or unsigned integer type; the results reach the registers as their bits. Others: float.
     std::map<u32, AttrType> texture_kind;
+    // Texture handles whose header is a buffer (TIC type ONE_D_BUFFER): the program's ordinary 1D
+    // fetch reads a uniform texel buffer. The value packs the header's X..W sources (three bits
+    // each, X lowest; 0 zero, 2..5 R..A, 6 integer one, 7 float one): Vulkan's buffer views have no
+    // swizzle, so it is compiled in.
+    std::map<u32, u32> texture_buffer;
     // Pixel shaders: the alpha test (SET_ALPHA_TEST/FUNC/REF) on colour output 0's alpha before the
     // outputs are written; a failing pixel is killed. alpha_func in Vulkan's VkCompareOp order (0 never
     // .. 7 always; 7: no test).

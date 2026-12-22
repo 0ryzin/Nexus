@@ -855,12 +855,13 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         }
     }
     {
-        VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, std::max<u32>(1, static_cast<u32>(cbufs.size()))},
+        VkDescriptorPoolSize ps[4] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, std::max<u32>(1, static_cast<u32>(cbufs.size()))},
                                       {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, std::max<u32>(1, static_cast<u32>(texset.size()))},
-                                      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, std::max<u32>(1, static_cast<u32>(gbindings.size()))}};
+                                      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, std::max<u32>(1, static_cast<u32>(gbindings.size()))},
+                                      {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, std::max<u32>(1, texset.buffers())}};
         VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pi.maxSets = 1;
-        pi.poolSizeCount = 3;
+        pi.poolSizeCount = 4;
         pi.pPoolSizes = ps;
         if (VkResult r = f.vkCreateDescriptorPool(device, &pi, nullptr, &pool); r) return failr("vkCreateDescriptorPool", r);
     }
@@ -1136,11 +1137,12 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     }
     if (std::string e = gw.Create(as); !e.empty()) return fail(e);
     if (std::string e = texset.Create(as, samplers_); !e.empty()) return fail(e);
-    VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, std::max<u32>(1, static_cast<u32>(slots.size()))}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
-                                  {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, std::max<u32>(1, static_cast<u32>(texset.size()))}};
+    VkDescriptorPoolSize ps[4] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, std::max<u32>(1, static_cast<u32>(slots.size()))}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
+                                  {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, std::max<u32>(1, static_cast<u32>(texset.size()))},
+                                  {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, std::max<u32>(1, texset.buffers())}};
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pi.maxSets = 1;
-    pi.poolSizeCount = 3;
+    pi.poolSizeCount = 4;
     pi.pPoolSizes = ps;
     if (VkResult r = f.vkCreateDescriptorPool(device, &pi, nullptr, &pool); r) return fail(std::string("vkCreateDescriptorPool failed: ") + ResultName(r));
     VkDescriptorSet set;

@@ -86,6 +86,7 @@ public:
     void AddWrites(VkDescriptorSet set, std::vector<VkDescriptorImageInfo>& infos, std::vector<VkWriteDescriptorSet>& writes) const;
     void Destroy();
     size_t size() const { return texs_.size(); }
+    u32 buffers() const; // how many are texel buffers (UNIFORM_TEXEL_BUFFER descriptors)
 
 private:
     struct Tex {
@@ -103,6 +104,8 @@ private:
         bool cached = false;  // the image and view belong to the cache
         bool initialised = false; // a cached image already in SHADER_READ_ONLY_OPTIMAL
         std::vector<u8> guest;    // read in Create, for the upload
+        Device::Buffer data;      // a texel buffer's bytes, and its view
+        VkBufferView buffer_view = VK_NULL_HANDLE;
     };
     Device& dev_;
     TextureCache* cache_;

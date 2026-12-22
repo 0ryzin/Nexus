@@ -344,7 +344,7 @@ refused, because Vulkan cannot filter integer formats.
 |---|---|
 | Without `VK_EXT_external_memory_host` only: global memory accesses whose address is not traced to a constant-buffer base pointer (computed pointers, pointers loaded from memory, different bases meeting in one register, 32-bit addresses); a GPU mapping larger than `maxMemoryAllocationSize` | (device) |
 | Global stores in a stage where the device has none | (device) |
-| Texture buffers; multisampled textures; non-square cube faces | E3 |
+| Multisampled textures; non-square cube faces; texture buffers with a depth or compressed format, over the device's `maxTexelBufferElements` or over 256 MiB, or used other than by a 1D fetch | E3 |
 | Linear filtering of a cube map whose TSC interface filtering is USE_WRAP or OVERRIDE_WRAP | E3 |
 | Depth textures: a header selecting both depth and stencil; stencil sampled as a float; 32-bit float depth outside 0..1, the coverage (V/COV) depth formats, linear filtering where the device does not filter `D32_SFLOAT`; a comparing sample and a sampler's `DEPTH_COMPARE` that disagree; linear filtering of integer textures | E3/E4 |
 | Unnormalised coordinates (header or sampler); min/max reduction | E3 |
@@ -395,6 +395,23 @@ refused, because Vulkan cannot filter integer formats.
 - Tests: 7b (per-instance streams with divisors 1 and 2, a base instance, a constant attribute)
   and 15b (depth-only, with and without a pixel program; the undefined case refused). Mutation:
   ignoring the divisor and base fails three checks.
+
+## Texture buffers (since 22 Dec 2026)
+
+- **Header.** TIC type `ONE_D_BUFFER` with header version `ONE_D_BUFFER` (`clb197tex.h`
+  `TEXHEAD_1D`): a byte address in 79:32 and a 32-bit element count minus one in 111:96 and
+  143:128. deko3d fills it the same way.
+- **Compilation.** The program's instruction is an ordinary 1D fetch; only the header says it is
+  a buffer. So the engine reads each handle's header at draw time and compiles the program again
+  with `StageInterface::texture_buffer` (cache format 16), as for integer textures. The fetch
+  becomes a uniform texel buffer read. Vulkan buffer views have no swizzle, so the header's
+  component sources are compiled in.
+- **Data.** The guest's bytes are copied into a buffer for each operation (not cached).
+- **Assumed:** an index past the end reads zeros before the sources are applied. Vulkan leaves it
+  undefined, so the program checks explicitly; what the GPU returns is not confirmed.
+- Test 22c: RGBA8 with swapped sources at a 4-byte-aligned address, reads past the end, R32 UINT
+  bits, a mismatched texture refused. Mutations: ignoring the swizzle, and dropping the bounds
+  check, each fail.
 
 ## Cube arrays and 1D arrays (since 22 Dec 2026)
 
@@ -677,7 +694,7 @@ follow what games hit there):
 | Item | Why it can wait |
 |---|---|
 | Multisampling (`SET_ANTI_ALIAS_ENABLE`), layered rendering | Large pieces (resolve, sample positions, layer selection). Most Switch titles render without MSAA because of its bandwidth cost. |
-| Texture buffers, multisampled textures | Texture buffers also need the shader compiler's buffer images (in progress). Cube arrays and 1D arrays are done (22 Dec 2026). |
+| Multisampled textures | In progress with multisampling. Cube arrays, 1D arrays and texture buffers are done (22 Dec 2026). |
 | Partial-component, integer and layer clears; stencil clears with a mask | Clears through a draw are the planned route. |
 | Smooth points; point sprite coordinates | No Vulkan equivalent; rare in games. |
 | Lower-left window origin | No source shows its effect; deko3d never sets it. |

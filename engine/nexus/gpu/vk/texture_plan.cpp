@@ -73,6 +73,20 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, sha
         if (want != kind) return "a texture whose integer or float format differs from the type the shader was compiled for";
         if (!TextureSwizzle(h, out.swizzle)) return "a texture component source the header does not define";
     }
+    if (h.type == TicType::D1Buffer) { // the swizzle is compiled into the program (StageInterface::texture_buffer)
+        if (h.version != TicVersion::OneDBuffer) return "a texture buffer with header version " + std::to_string(static_cast<u32>(h.version));
+        if (use.dim != shader::ir::TexDim::D1 || use.array || use.shadow) return "a texture buffer bound to a different image type in the shader";
+        if (out.depth || out.stencil) return "a texture buffer with a depth format";
+        if (out.storage.block_w > 1 || out.storage.block_h > 1) return "a texture buffer with a compressed format";
+        VkFormatProperties bp{};
+        dev.fn().vkGetPhysicalDeviceFormatProperties(dev.physical(), out.format, &bp);
+        if (!(bp.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT)) return std::string("the Vulkan device has no texel buffers of format ") + out.storage.name;
+        if (h.width == 0 || h.width > dev.caps().limits.texel_buffer_elements)
+            return "a texture buffer of " + std::to_string(h.width) + " elements (the Vulkan device allows " + std::to_string(dev.caps().limits.texel_buffer_elements) + ")";
+        out.buffer = true;
+        out.texels = h.width;
+        return {};
+    }
     if (!h.normalized_coords) return "textures with unnormalised coordinates";
     if (h.mip_lod_bias || h.min_lod_clamp) return "texture header level bias or level clamp (format not confirmed)";
     if (!LayoutTexture(h, out.storage, out.layout, why)) return why;
@@ -119,7 +133,7 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, sha
         out.cube = true;
         break;
     default:
-        return "texture type " + std::to_string(static_cast<u32>(h.type)) + " (texture buffers are not supported yet)";
+        return "texture type " + std::to_string(static_cast<u32>(h.type)) + "";
     }
     // the levels the view shows (RES_VIEW_MIN/MAX_MIP_LEVEL, within the texture's levels)
     out.base_level = h.view_min_mip;

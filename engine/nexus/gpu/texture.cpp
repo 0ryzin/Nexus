@@ -22,6 +22,8 @@ TextureHeader DecodeTic(const u32 w[8]) {
     if (h.version == TicVersion::Pitch || h.version == TicVersion::PitchColorKey) {
         h.address = (u64{B(63, 37)} << 5) | (u64{B(79, 64)} << 32);
         h.pitch = B(111, 96) << 5;
+    } else if (h.version == TicVersion::OneDBuffer) { // clb197tex.h TEXHEAD_1D: a byte address and a 32-bit width
+        h.address = u64{B(63, 32)} | (u64{B(79, 64)} << 32);
     } else {
         h.gob_depth_offset = B(38, 37);
         h.address = (u64{B(63, 41)} << 9) | (u64{B(79, 64)} << 32);
@@ -34,6 +36,7 @@ TextureHeader DecodeTic(const u32 w[8]) {
     h.depth_texture = B(123, 123);
     h.max_mip_level = B(127, 124);
     h.width = B(143, 128) + 1;
+    if (h.version == TicVersion::OneDBuffer) h.width = (B(111, 96) << 16 | B(143, 128)) + 1;
     h.srgb = B(150, 150);
     h.type = static_cast<TicType>(B(154, 151));
     h.height = B(175, 160) + 1;

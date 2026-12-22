@@ -321,6 +321,23 @@ bool ReadProgramCode(AddressSpace& as, u64 addr, u32 header_bytes, std::vector<u
 }
 
 // ---------------- MAXWELL_B (0xB197) ----------------
+// What the compiler must know of the textures a compiled program uses: handles whose texture holds
+// integers, and handles whose header is a buffer. (A texture that cannot be read is left to the
+// renderer, which names the reason.) The program is then compiled again with them.
+void TextureTypes(shader::StageInterface& iface, const shader::CompiledShader& sh, const u32* regs, const ConstantBufferBinding* cbufs, AddressSpace& as,
+                  int sampler_via_header) {
+    for (const auto& [handle, use] : sh.textures) {
+        (void)use;
+        TextureDescriptors desc;
+        std::string why;
+        if (!ReadTextureDescriptors(regs, cbufs, as, handle, desc, why, sampler_via_header)) continue;
+        const TextureHeader h = DecodeTic(desc.tic);
+        if (h.r_type == 3) iface.texture_kind[handle] = shader::AttrType::Sint;
+        else if (h.r_type == 4) iface.texture_kind[handle] = shader::AttrType::Uint;
+        if (h.type == TicType::D1Buffer) iface.texture_buffer[handle] = h.source[0] | h.source[1] << 3 | h.source[2] << 6 | h.source[3] << 9;
+    }
+}
+
 class Maxwell3D final : public Engine {
 public:
     u32 Class() const override { return 0xB197; }
@@ -441,16 +458,8 @@ private:
             if (!st.shader->Ok()) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + st.shader->error);
             // textures with integer formats are sampled with integer types: compiled again with their handles
             // (a texture that cannot be read is left to the renderer, which names the reason)
-            for (const auto& [handle, use] : st.shader->textures) {
-                (void)use;
-                TextureDescriptors desc;
-                std::string why_tex;
-                if (!ReadTextureDescriptors(regs_.data(), st.cbufs.data(), c.as, handle, desc, why_tex)) continue;
-                const TextureHeader h = DecodeTic(desc.tic);
-                if (h.r_type == 3) iface.texture_kind[handle] = shader::AttrType::Sint;
-                else if (h.r_type == 4) iface.texture_kind[handle] = shader::AttrType::Uint;
-            }
-            if (!iface.texture_kind.empty()) {
+            TextureTypes(iface, *st.shader, regs_.data(), st.cbufs.data(), c.as, -1);
+            if (!iface.texture_kind.empty() || !iface.texture_buffer.empty()) {
                 st.shader = c.gpu.shader_cache->Get(st.stage, guest, iface);
                 if (!st.shader->Ok()) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + st.shader->error);
             }
@@ -691,16 +700,8 @@ private:
         call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, guest, iface);
         if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
         // integer textures are sampled with integer types: compiled again with their handles (as for draws)
-        for (const auto& [handle, use] : call.shader->textures) {
-            (void)use;
-            TextureDescriptors desc;
-            std::string why_tex;
-            if (!ReadTextureDescriptors(regs_.data(), call.cbufs.data(), c.as, handle, desc, why_tex, call.sampler_via_header)) continue;
-            const TextureHeader h = DecodeTic(desc.tic);
-            if (h.r_type == 3) iface.texture_kind[handle] = shader::AttrType::Sint;
-            else if (h.r_type == 4) iface.texture_kind[handle] = shader::AttrType::Uint;
-        }
-        if (!iface.texture_kind.empty()) {
+        TextureTypes(iface, *call.shader, regs_.data(), call.cbufs.data(), c.as, call.sampler_via_header);
+        if (!iface.texture_kind.empty() || !iface.texture_buffer.empty()) {
             call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, guest, iface);
             if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
         }
