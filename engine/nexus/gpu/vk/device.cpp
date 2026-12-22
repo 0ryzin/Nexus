@@ -91,7 +91,12 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     VkPhysicalDeviceFeatures2 have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     have.pNext = &have12;
     VkPhysicalDeviceDepthClipControlFeaturesEXT have_clip{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
-    if (Has(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME)) have12.pNext = &have_clip;
+    VkPhysicalDeviceLineRasterizationFeaturesEXT have_lines{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT};
+    {
+        void** tail = &have12.pNext;
+        if (Has(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME)) { *tail = &have_clip; tail = &have_clip.pNext; }
+        if (Has(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME)) { *tail = &have_lines; tail = &have_lines.pNext; }
+    }
     f.vkGetPhysicalDeviceFeatures2(d->phys_, &have);
     // float controls and driver name (Vulkan 1.2 properties)
     {
@@ -172,11 +177,21 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
         c.host_import = true;
     }
     VkPhysicalDeviceDepthClipControlFeaturesEXT want_clip{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
+    VkPhysicalDeviceLineRasterizationFeaturesEXT want_lines{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT};
+    void** want_tail = &want12.pNext;
     if (Has(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME) && have_clip.depthClipControl) {
         enable.push_back(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
         want_clip.depthClipControl = VK_TRUE;
-        want12.pNext = &want_clip;
+        *want_tail = &want_clip;
+        want_tail = &want_clip.pNext;
         c.depth_clip_control = true;
+    }
+    if (Has(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME) && have_lines.smoothLines) {
+        enable.push_back(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME);
+        want_lines.smoothLines = VK_TRUE;
+        *want_tail = &want_lines;
+        want_tail = &want_lines.pNext;
+        c.smooth_lines = true;
     }
     if (opt.swapchain) {
         if (!Has(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) { why = "the Vulkan device has no VK_KHR_swapchain"; return nullptr; }

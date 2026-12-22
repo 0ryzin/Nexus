@@ -14,7 +14,10 @@ namespace nexus::gpu::vk {
 namespace {
 u64 LevelBytes(const TextureLevel& lv) { return (u64{lv.width_el} * lv.height_el * lv.depth * lv.element_bytes + 15) & ~u64{15}; }
 // What one level takes in the staging buffer: the guest's elements, or 32-bit floats for depth.
-u64 UploadBytes(const TexturePlan& p, const TextureLevel& lv) { return p.depth ? (u64{lv.width_el} * lv.height_el * lv.depth * 4 + 15) & ~u64{15} : LevelBytes(lv); }
+u64 UploadBytes(const TexturePlan& p, const TextureLevel& lv) {
+    if (p.depth || p.stencil) return (u64{lv.width_el} * lv.height_el * lv.depth * (p.stencil ? 1 : 4) + 15) & ~u64{15};
+    return LevelBytes(lv);
+}
 VkImageAspectFlags Aspect(const TexturePlan& p) { return p.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT; }
 std::string Hex(u64 v) {
     char b[24];
@@ -62,7 +65,7 @@ std::vector<u64> TextureCache::Key(u64 as_id, const TexturePlan& p) {
     const TextureLayout& l = p.layout;
     std::vector<u64> k = {as_id, h.address, static_cast<u64>(p.format), static_cast<u64>(p.image_type), u64{p.cube}, u64{p.depth}, h.components,
                           h.pitch, h.block_width_log2, h.block_height_log2, h.block_depth_log2, h.tile_width_in_gobs, u64{h.gob3d},
-                          l.levels, l.layers, l.layer_stride, l.total_bytes};
+                          l.levels, l.layers, l.layer_stride, l.total_bytes, u64{p.stencil}};
     for (u32 i = 0; i < l.levels; ++i) {
         const TextureLevel& lv = l.level[i];
         k.insert(k.end(), {lv.offset, lv.width, lv.height, lv.depth, u64{lv.block_linear}, lv.pitch, lv.element_bytes, lv.Offset(1, 1, lv.depth > 1 ? 1 : 0)});
@@ -248,7 +251,9 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
                 for (u32 z = 0; z < lv.depth; ++z)
                     for (u32 y = 0; y < lv.height_el; ++y)
                         for (u32 x = 0; x < lv.width_el; ++x) {
-                            if (p.depth) { // to a 32-bit float (texture_plan.h)
+                            if (p.stencil) {
+                                *o++ = StencilTexel(p.header.components, in + lv.Offset(x, y, z));
+                            } else if (p.depth) { // to a 32-bit float (texture_plan.h)
                                 float d;
                                 if (!DepthTexel(p.header.components, in + lv.Offset(x, y, z), d))
                                     return "a 32-bit float depth texture at " + Hex(p.header.address) + " with a value outside 0..1 or not a number (cannot be uploaded to D32_SFLOAT)";

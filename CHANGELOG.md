@@ -47,6 +47,9 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   when its bytes in the game's memory change, including when the game draws into it. On the
   software driver used for testing, a draw that samples a 4 MiB texture went from about 4.6 ms to
   about 1.1 ms.
+- **Smooth lines, stencil textures and smooth scaling copies.** Antialiased lines, shaders reading
+  the stencil part of a depth buffer, and scaled surface copies with smoothing (bilinear) now
+  work. Antialiased points are still not supported.
 - **More kinds of drawing work.** Depth-only passes (as used for shadows), instanced drawing,
   vertex inputs a game leaves unbound, OpenGL's depth range and depth clamping are now drawn
   instead of stopping. A misreading of the depth-clipping registers is fixed; it would have

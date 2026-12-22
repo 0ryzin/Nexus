@@ -26,7 +26,26 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, sha
     case 0x2f: case 0x30: depth_comp = 0; depth_type = 7; break;           // ZF32, ZF32_X24S8
     default: break;
     }
-    if (depth_comp >= 0) {
+    // the stencil component (deko3d tic_generate.cpp: depth R and stencil G, except Z24S8 the other way)
+    const int stencil_comp = h.components == 0x2b || h.components == 0x30 ? 1 : h.components == 0x29 ? 0 : -1;
+    bool wants_stencil = false;
+    if (stencil_comp >= 0)
+        for (u32 src : h.source) if (src == 2u + static_cast<u32>(stencil_comp)) wants_stencil = true;
+    if (wants_stencil) {
+        VkComponentSwizzle s[4];
+        for (int i = 0; i < 4; ++i) {
+            const u32 src = h.source[i];
+            if (src == 2u + static_cast<u32>(stencil_comp)) s[i] = VK_COMPONENT_SWIZZLE_R;
+            else if (src == 0) s[i] = VK_COMPONENT_SWIZZLE_ZERO;
+            else if (src == 6 || src == 7) s[i] = VK_COMPONENT_SWIZZLE_ONE;
+            else return std::string("a depth-stencil texture (") + out.storage.name + ") whose header selects both stencil and depth";
+        }
+        if (kind != shader::AttrType::Uint) return "a stencil texture sampled as a float or signed texture (stencil is read as an unsigned integer)";
+        if (use.shadow) return "depth-compare sampling of a stencil texture";
+        out.stencil = true;
+        out.format = VK_FORMAT_R8_UINT;
+        out.swizzle = {s[0], s[1], s[2], s[3]};
+    } else if (depth_comp >= 0) {
         const u32 types[4] = {h.r_type, h.g_type, h.b_type, h.a_type};
         if (types[depth_comp] != depth_type) return std::string("depth texture ") + out.storage.name + " whose depth component has another data type";
         if (kind != shader::AttrType::Float) return "a depth texture sampled as an integer texture";
@@ -105,6 +124,15 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, sha
         out.depth_linear = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
     }
     return {};
+}
+
+u8 StencilTexel(u32 c, const u8* p) {
+    switch (c) {
+    case 0x2b: return p[3]; // S8Z24: 31:24
+    case 0x29: return p[0]; // Z24S8: 7:0
+    case 0x30: return p[4]; // ZF32_X24S8: the second word's low byte
+    default: return 0;
+    }
 }
 
 bool DepthTexel(u32 c, const u8* p, float& out) {

@@ -346,7 +346,7 @@ refused, because Vulkan cannot filter integer formats.
 | Global stores in a stage where the device has none | (device) |
 | Cube arrays, 1D arrays, texture buffers; multisampled textures; non-square cube faces | E3 |
 | Linear filtering of a cube map whose TSC interface filtering is USE_WRAP or OVERRIDE_WRAP | E3 |
-| Depth textures: the stencil component (stencil texturing), 32-bit float depth outside 0..1, the coverage (V/COV) depth formats, linear filtering where the device does not filter `D32_SFLOAT`; a comparing sample and a sampler's `DEPTH_COMPARE` that disagree; linear filtering of integer textures | E3/E4 |
+| Depth textures: a header selecting both depth and stencil; stencil sampled as a float; 32-bit float depth outside 0..1, the coverage (V/COV) depth formats, linear filtering where the device does not filter `D32_SFLOAT`; a comparing sample and a sampler's `DEPTH_COMPARE` that disagree; linear filtering of integer textures | E3/E4 |
 | Unnormalised coordinates (header or sampler); min/max reduction | E3 |
 | OpenGL clamp and mirror-once-to-border addressing; custom and sRGB border colours | E3 |
 | Header level bias or level clamp; a fractional level clamp with integer-only nearest-mip clamping | E3 |
@@ -361,7 +361,7 @@ refused, because Vulkan cannot filter integer formats.
 | Clears of some colour components only, of integer targets, of array layers other than 0, with a reordered CT_SELECT list, or stencil clears that respect the stencil mask | E4 |
 | Depth or stencil clears without a depth target | (guest error or gap; reported) |
 | `SET_WINDOW_ORIGIN` MODE LOWER_LEFT (no source shows its effect); `SET_FRONT_FACE` values other than CW/CCW when facing is used | E4 |
-| Smooth points and lines; point sprite texture coordinates (`SET_POINT_SPRITE_SELECT` TEXTUREn GENERATE); a separate aliased line width that differs; line loops, quads and polygons with flat pixel inputs, primitive restart, or tessellation/geometry programs; points from tessellation or geometry programs are not given a size by NEXUS | E4 |
+| Smooth points (no Vulkan equivalent; a documented limitation); smooth lines without `VK_EXT_line_rasterization` smoothLines; point sprite texture coordinates (`SET_POINT_SPRITE_SELECT` TEXTUREn GENERATE); a separate aliased line width that differs; line loops, quads and polygons with flat pixel inputs, primitive restart, or tessellation/geometry programs; points from tessellation or geometry programs are not given a size by NEXUS | E4 |
 | `SET_VERTEX_ID_BASE`; a per-instance stream with divisor 0 | E4 |
 | A base vertex with a non-indexed draw | E4 |
 | Primitive restart with list topologies, with a restart index other than all ones, or with inline indices | E4 |
@@ -395,6 +395,34 @@ refused, because Vulkan cannot filter integer formats.
 - Tests: 7b (per-instance streams with divisors 1 and 2, a base instance, a constant attribute)
   and 15b (depth-only, with and without a pixel program; the undefined case refused). Mutation:
   ignoring the divisor and base fails three checks.
+
+## Stencil texturing, smooth lines, filtered 2D copies (since 22 Dec 2026)
+
+- **Stencil texturing.** A depth-stencil format whose header sources select the stencil
+  component. That is deko3d's `DkDsSource_Stencil` swizzle in `tic_generate.cpp`: depth in R and
+  stencil in G, except Z24S8, which is the other way round.
+  - The texture is an `R8_UINT` image filled with the stencil bytes: S8Z24 31:24, Z24S8 7:0,
+    ZF32_X24S8 byte 4, as in "Depth format bit order".
+  - The shader must sample it as an unsigned integer; anything else is refused. A header that
+    selects both depth and stencil is refused, and so is linear filtering (integer).
+  - Test 12d: stencil in, no depth bits out; the float-typed header refused. Mutation: the wrong
+    byte fails.
+- **Smooth lines.** `SET_ANTI_ALIASED_LINE` uses `VK_EXT_line_rasterization` `RECTANGULAR_SMOOTH`
+  (refused without `smoothLines`). The coverage at the edges is the driver's; the Switch's is not
+  documented. Test 17c draws one and checks it along its length.
+- **Smooth points** stay refused. Vulkan has no smooth points, and emulating them needs coverage
+  in the pixel program. They are rare in games, so they are a documented limitation, not
+  essential for the first integrated build.
+- **Filtered 2D copies.** `SAMPLE_MODE` FILTER BILINEAR with the corner origin (`gpu/engines.cpp`).
+  - The weights are the usual bilinear ones around position − 0.5, with edges clamped, computed
+    in float and rounded to the destination format.
+  - Formats: A8B8G8R8 / A8R8G8B8 UNORM, RGBA/RG/R 16- and 32-bit float, the same number of
+    components on both sides.
+  - **Not confirmed:** the hardware's weight precision. Results may differ from a Switch by one
+    step of the format.
+  - Bilinear with the centre origin, sRGB or integer formats is refused.
+  - Tests in `test_gpu_cp`: 2× down (a 2×2 average), 2× up with clamped edges, half floats, the
+    centre origin refused. Mutation: dropping the half-texel offset fails three checks.
 
 ## Depth clip range and depth clamping (since 22 Dec 2026)
 

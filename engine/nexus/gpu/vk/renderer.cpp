@@ -339,9 +339,13 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // ---- lines: SET_LINE_WIDTH_FLOAT; with SET_ALIASED_LINE_WIDTH_ENABLE (rnndb LINE_WIDTH_SEPARATE) and a
     // different aliased width, which width applies is not confirmed (refused); smooth lines are refused
     float line_width = 1.0f;
+    bool smooth_lines = false;
     if (topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST || topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
         topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY || topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY) {
-        if (reg(0x1570) & 1) return "renderer: smooth lines (SET_ANTI_ALIASED_LINE) are not supported yet";
+        // SET_ANTI_ALIASED_LINE: Vulkan's smooth rectangular lines (coverage into alpha; the coverage
+        // a Switch computes is not documented, so edge pixels may differ)
+        smooth_lines = reg(0x1570) & 1;
+        if (smooth_lines && !caps.smooth_lines) return "renderer: smooth lines (the Vulkan device has no VK_EXT_line_rasterization smoothLines)";
         if ((reg(0x020C) & 1) && reg(0x13B4) != reg(0x13B0)) return "renderer: a separate aliased line width (which width applies is not confirmed)";
         line_width = F(reg(0x13B0));
         if (!(line_width > 0.0f) || line_width > 64.0f) return "renderer: line width " + Hex(reg(0x13B0));
@@ -697,7 +701,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             key.push_back(u64{static_cast<u32>(o->failOp)} | u64{static_cast<u32>(o->passOp)} << 8 | u64{static_cast<u32>(o->depthFailOp)} << 16 |
                           u64{static_cast<u32>(o->compareOp)} << 24 | u64{o->compareMask} << 32 | u64{o->writeMask} << 40 | u64{o->reference} << 48);
     }
-    key.push_back(u64{static_cast<u32>(front_face)} | u64{cull_mode} << 8 | u64{depth_clamp} << 16 | u64{negative_one_to_one} << 17);
+    key.push_back(u64{static_cast<u32>(front_face)} | u64{cull_mode} << 8 | u64{depth_clamp} << 16 | u64{negative_one_to_one} << 17 | u64{smooth_lines} << 18);
     key.push_back(~0ull);
     for (auto& b : bindings) key.push_back(u64{b.binding} << 32 | b.stride);
     for (auto& a : attrs) key.push_back(u64{a.location} << 48 | u64{a.binding} << 40 | u64{static_cast<u32>(a.format)} << 16 | a.offset);
@@ -759,6 +763,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         rs.cullMode = cull_mode;
         rs.frontFace = front_face;
         rs.lineWidth = line_width;
+        VkPipelineRasterizationLineStateCreateInfoEXT line_ci{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT};
+        line_ci.lineRasterizationMode = VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_EXT;
+        if (smooth_lines) rs.pNext = &line_ci;
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
         ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
         VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};

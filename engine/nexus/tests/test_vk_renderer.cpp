@@ -717,6 +717,16 @@ int main() {
             CHECK(n >= 3 * 39 && n <= 3 * 41 && at(30, 14) && at(30, 16) && !at(30, 13), "a line of width 3 (%d pixels): %s", n, gap.c_str());
             r.Inc(0x13B0, {Fb(1.0f)});
         }
+        // a smooth line (SET_ANTI_ALIASED_LINE, Vulkan's smooth rectangular lines): drawn along its
+        // length, nothing far from it; the edge coverage is the driver's (not compared)
+        r.Inc(0x1570, {1});
+        std::printf("smooth lines: %s\n", caps.smooth_lines ? "device support, tested" : "no device support, refusal tested");
+        {
+            const int n = prim(r, 1, {{10.5f, 15.5f}, {50.5f, 15.5f}});
+            if (caps.smooth_lines) CHECK(n >= 39 && at(20, 15) && at(40, 15) && !at(30, 12) && !at(30, 18), "a smooth line (%d pixels): %s", n, gap.c_str());
+            else CHECK(n == -1 && gap.find("smooth lines") != std::string::npos, "smooth lines refused without device support: %s", gap.c_str());
+        }
+        r.Inc(0x1570, {0});
         { // refusals, each in its own rig (a refusal stops the channel)
             Rig q(&renderer);
             q.Setup(colours, 1.0f);
@@ -1721,6 +1731,38 @@ int main() {
         q.Target(0xC2, true, kW * 16);
         q.Draw();
         CHECK(!q.Submit(gap) && gap.find("linearly") != std::string::npos, "linear filtering of an integer texture refused: %s", gap.c_str());
+    }
+    { // 12d: stencil texturing. An S8Z24 texture (stencil in 31:24) whose header selects the stencil
+      // (X source G, deko3d's DkDsSource_Stencil swizzle), sampled as an unsigned integer: the
+      // RU32 target gets (stencil, 0, 0, 1); the depth bits do not leak in. The same header sampled
+      // as a float texture: refused.
+        auto tic = tic_tsc::BlockLinear(0x2b, 4, kTexture, kW, kH, 1, 2);
+        tic.Set(21, 19, 3).Set(24, 22, 0).Set(27, 25, 0).Set(30, 28, 6);
+        Rig r(&renderer);
+        texture_rig(r, tic, tic_tsc::Sampler(1, 1, 1));
+        r.Target(0xC2, true, kW * 16);
+        const BlockLinear tl{kW * 4, kH, 1, 2, 0};
+        std::vector<u8> mem(tl.size());
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) { const u32 v = (u32(x * 3 + y) & 0xFF) << 24 | 0xABCDEFu; std::memcpy(&mem[tl.Offset(x * 4, y)], &v, 4); }
+        r.Put(kTexture, mem.data(), mem.size());
+        r.Draw();
+        CHECK(r.Submit(gap), "stencil texture: %s", gap.c_str());
+        std::vector<u32> px(kW * kH * 4);
+        r.Get(kTarget, px.data(), px.size() * 4);
+        int bad = 0;
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) {
+                const u32* p = &px[(y * kW + x) * 4];
+                if (p[0] != (u32(x * 3 + y) & 0xFF) || p[1] != 0 || p[2] != 0 || p[3] != 1) ++bad;
+            }
+        CHECK(bad == 0, "stencil texture: %d pixels differ (pixel 5,1: %u)", bad, px[(1 * kW + 5) * 4]);
+        auto ftic = tic_tsc::BlockLinear(0x2b, 2, kTexture, kW, kH, 1, 2); // UNORM data types: the shader samples floats
+        ftic.Set(21, 19, 3).Set(24, 22, 0).Set(27, 25, 0).Set(30, 28, 7);
+        Rig q(&renderer);
+        texture_rig(q, ftic, tic_tsc::Sampler(1, 1, 1));
+        q.Draw();
+        CHECK(!q.Submit(gap) && gap.find("stencil") != std::string::npos, "stencil texture sampled as float refused: %s", gap.c_str());
     }
     { // 12: a cube map bound where the shader samples a 2D texture: a gap naming the mismatch
         Rig r(&renderer);

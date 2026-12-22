@@ -400,8 +400,32 @@ void TwoD() {
     }
     CHECK(!copy(0xD5, 4, 8, 8, 0xE8, 2, 8, 8, one, one, 0, 0, 0, rgba_pattern, out) && gap.find("conversion") != std::string::npos,
           "2D copy A8B8G8R8 to R5G6B5 (narrowing): gap (%s)", gap.c_str());
-    CHECK(!copy(0xD5, 4, 8, 8, 0xD5, 4, 4, 4, 2 * one, 2 * one, one, one, 0x11, rgba_pattern, out) && gap.find("bilinear") != std::string::npos,
-          "2D copy with bilinear filtering: gap (%s)", gap.c_str());
+    // bilinear (SAMPLE_MODE 0x11: corner origin, FILTER BILINEAR). (a) 2x down as deko3d programs it:
+    // each destination pixel lies midway between four source texels, so it is their average
+    { auto even = [](Rig& q, u64 at) { for (u32 i = 0; i < 64; ++i) { const u32 v = 0xA0000000u | ((2 * i) << 8) | (2 * i); q.Put(at + i * 4, &v, 4); } };
+      const bool ok = copy(0xD5, 4, 8, 8, 0xD5, 4, 4, 4, 2 * one, 2 * one, one, one, 0x11, even, out);
+      int bad = 0;
+      for (u32 y = 0; y < 4; ++y)
+          for (u32 x = 0; x < 4; ++x) {
+              u32 v; std::memcpy(&v, &out[(y * 4 + x) * 4], 4);
+              const u32 base = (2 * y) * 8 + 2 * x, want = 2 * base + 9; // (b + b+1 + b+8 + b+9) / 4, doubled
+              bad += v != (0xA0000000u | (want << 8) | want);
+          }
+      CHECK(ok && bad == 0, "2D copy 2x down, bilinear: %s (%d differ)", gap.c_str(), bad); }
+    // (b) 2x up of a 2x1 source (0, 200): positions 0.25, 0.75, 1.25, 1.75 give 0, 50, 150, 200 (edges clamped)
+    { auto two = [](Rig& q, u64 at) { const u32 v[2] = {0xFF000000u, 0xFF0000C8u}; q.Put(at, v, 8); };
+      const bool ok = copy(0xD5, 4, 2, 1, 0xD5, 4, 4, 1, one / 2, one, one / 4, one / 2, 0x11, two, out);
+      const u8 want[4] = {0, 50, 150, 200};
+      int bad = 0;
+      for (u32 x = 0; x < 4; ++x) bad += out[x * 4] != want[x] || out[x * 4 + 3] != 0xFF;
+      CHECK(ok && bad == 0, "2D copy 2x up, bilinear with clamped edges: %s (%u %u %u %u)", gap.c_str(), out[0], out[4], out[8], out[12]); }
+    // (c) RGBA16F: midway between 1.0 and 2.0 is 1.5
+    { auto halves = [](Rig& q, u64 at) { const u16 h[8] = {0x3C00, 0x3C00, 0x3C00, 0x3C00, 0x4000, 0x4000, 0x4000, 0x4000}; q.Put(at, h, 16); };
+      const bool ok = copy(0xCA, 8, 2, 1, 0xCA, 8, 1, 1, 2 * one, one, one, one / 2, 0x11, halves, out);
+      u16 h; std::memcpy(&h, out.data(), 2);
+      CHECK(ok && h == 0x3E00, "2D copy RGBA16F, bilinear: 1.5 (%s, %04x)", gap.c_str(), h); }
+    CHECK(!copy(0xD5, 4, 8, 8, 0xD5, 4, 4, 4, 2 * one, 2 * one, one, one, 0x10, rgba_pattern, out) && gap.find("centre origin") != std::string::npos,
+          "2D copy, bilinear with the centre origin: gap (%s)", gap.c_str());
 }
 
 } // namespace

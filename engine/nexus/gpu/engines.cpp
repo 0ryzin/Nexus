@@ -5,6 +5,8 @@
 // envydis/macro.c for the macro processor's instruction set, docs/hw/memory/g80-surface.rst for
 // block-linear surfaces.
 #include <algorithm>
+#include <cmath>
+#include <map>
 #include <bit>
 #include <cstdio>
 #include <cstring>
@@ -733,8 +735,13 @@ private:
 //   CENTER, how fractions round is not confirmed: only 1:1 copies at whole positions are carried out.
 // - Formats: the same format, or conversions that are exact: R and B swapped between A8R8G8B8 and
 //   A8B8G8R8 (and their sRGB forms), and half floats widened to floats (RGBA, RG, R).
-// - Gaps: bilinear filtering (the hardware's weights are not known), other conversions (narrowing,
-//   sRGB and linear mixed, X8 formats), ROP/blend, colour keys, negative steps.
+// - Bilinear filtering (SAMPLE_MODE FILTER BILINEAR) with the corner origin: the usual weights
+//   between the four texels around position - 0.5, edges clamped, computed in float and rounded to
+//   the destination format. The hardware's weight precision is not documented, so results may
+//   differ from a Switch by one step of the format (docs/stage2/RENDERER.md). For 8-bit RGBA/BGRA
+//   UNORM and 16- and 32-bit float formats with the same number of components.
+// - Gaps: bilinear with the centre origin or other formats (sRGB, integer), other conversions
+//   (narrowing, sRGB and linear mixed, X8 formats), ROP/blend, colour keys, negative steps.
 class TwoD final : public Engine {
 public:
     u32 Class() const override { return 0x902D; }
@@ -820,10 +827,69 @@ private:
         }
         }
     }
+    // Formats bilinear filtering handles: components, and how each texel is stored.
+    enum class FKind { None, Unorm8, Unorm8Bgra, F16, F32 };
+    static FKind FilterKind(u32 f, u32& comps) {
+        switch (f) {
+        case 0xD5: comps = 4; return FKind::Unorm8;     // A8B8G8R8: bytes R, G, B, A
+        case 0xCF: comps = 4; return FKind::Unorm8Bgra; // A8R8G8B8: bytes B, G, R, A
+        case 0xCA: comps = 4; return FKind::F16;
+        case 0xDE: comps = 2; return FKind::F16;
+        case 0xF2: comps = 1; return FKind::F16;
+        case 0xC0: comps = 4; return FKind::F32;
+        case 0xCB: comps = 2; return FKind::F32;
+        case 0xE5: comps = 1; return FKind::F32;
+        default: comps = 0; return FKind::None;
+        }
+    }
+    static void Decode(FKind k, u32 n, const u8* in, float out[4]) {
+        for (u32 i = 0; i < n; ++i) {
+            switch (k) {
+            case FKind::Unorm8: out[i] = in[i] / 255.0f; break;
+            case FKind::Unorm8Bgra: out[i] = in[i == 3 ? 3 : 2 - i] / 255.0f; break;
+            case FKind::F16: { u16 h; std::memcpy(&h, in + 2 * i, 2); out[i] = Half(h); break; }
+            case FKind::F32: std::memcpy(&out[i], in + 4 * i, 4); break;
+            default: break;
+            }
+        }
+    }
+    static u16 ToHalf(float f) { // round to nearest even
+        const u32 b = std::bit_cast<u32>(f), sign = (b >> 16) & 0x8000;
+        const i32 e = i32((b >> 23) & 0xFF) - 127 + 15;
+        u32 m = b & 0x7FFFFF;
+        if (((b >> 23) & 0xFF) == 0xFF) return u16(sign | 0x7C00 | (m ? 0x200 : 0));
+        if (e >= 31) return u16(sign | 0x7C00);
+        if (e <= 0) {
+            if (e < -10) return u16(sign);
+            m |= 0x800000;
+            const u32 shift = u32(14 - e), half = 1u << (shift - 1), rest = m & ((1u << shift) - 1);
+            u32 r = m >> shift;
+            if (rest > half || (rest == half && (r & 1))) ++r;
+            return u16(sign | r);
+        }
+        u32 r = (u32(e) << 10) | (m >> 13);
+        const u32 rest = m & 0x1FFF;
+        if (rest > 0x1000 || (rest == 0x1000 && (r & 1))) ++r;
+        return u16(sign | r);
+    }
+    static void Encode(FKind k, u32 n, const float in[4], u8* out) {
+        for (u32 i = 0; i < n; ++i) {
+            switch (k) {
+            case FKind::Unorm8: case FKind::Unorm8Bgra: {
+                const float v = std::clamp(in[i], 0.0f, 1.0f);
+                out[k == FKind::Unorm8Bgra && i != 3 ? 2 - i : i] = static_cast<u8>(std::lround(v * 255.0f));
+                break;
+            }
+            case FKind::F16: { const u16 h = ToHalf(in[i]); std::memcpy(out + 2 * i, &h, 2); break; }
+            case FKind::F32: std::memcpy(out + 4 * i, &in[i], 4); break;
+            default: break;
+            }
+        }
+    }
     Exec Copy(Ctx& c) {
         if (R(0x2AC) != 3 && R(0x2AC) != 0) return c.Gap("2D operation " + std::to_string(R(0x2AC)) + " (ROP and blending)");
         if (R(0x29C) & 1) return c.Gap("2D copy with a colour key");
-        if (R(0x88C) & 0x10) return c.Gap("2D copy with bilinear filtering (the hardware's filter weights are not known)");
+        if (R(0x88C) & 0x10) return Filtered(c);
         const bool corner = R(0x88C) & 1; // SET_PIXELS_FROM_MEMORY_SAMPLE_MODE ORIGIN
         const u64 dudx = (u64{R(0x8C4)} << 32) | R(0x8C0), dvdy = (u64{R(0x8CC)} << 32) | R(0x8C8);
         const u64 sx_fix = (u64{R(0x8D4)} << 32) | R(0x8D0), sy_fix = (u64{R(0x8DC)} << 32) | R(0x8D8);
@@ -854,6 +920,69 @@ private:
                 Convert(conv, px.data(), out.data(), dst.bpp);
                 if (!c.as.Write(dst.Address(x, y), out.data(), out.size())) return c.Gap("GPU channel error: 2D copy to unmapped GPU memory");
             }
+        return Exec::Done;
+    }
+    // A bilinear copy (see above). The source rows it needs are read once each.
+    Exec Filtered(Ctx& c) {
+        if (!(R(0x88C) & 1)) return c.Gap("2D copy with bilinear filtering and the centre origin (where texel centres lie is not confirmed)");
+        if ((R(0x8C4) >> 31) || (R(0x8CC) >> 31)) return c.Gap("2D copy with a negative step (mirroring)");
+        if (R(0x8C4) > 0xFFFF || R(0x8CC) > 0xFFFF) return c.Gap("2D copy with a step of 65536 pixels or more");
+        Surf src, dst;
+        if (!Read(src, false, c) || !Read(dst, true, c)) return Exec::Stop;
+        u32 sn = 0, dn = 0;
+        const FKind sk = FilterKind(src.format, sn), dk = FilterKind(dst.format, dn);
+        if (sk == FKind::None || dk == FKind::None || sn != dn)
+            return c.Gap("2D copy with bilinear filtering between formats " + Hex(src.format) + " and " + Hex(dst.format) + " (not supported yet)");
+        const double dudx = ((u64{R(0x8C4)} << 32) | R(0x8C0)) / 4294967296.0, dvdy = ((u64{R(0x8CC)} << 32) | R(0x8C8)) / 4294967296.0;
+        const double sx0 = ((u64{R(0x8D4)} << 32) | R(0x8D0)) / 4294967296.0, sy0 = ((u64{R(0x8DC)} << 32) | R(0x8D8)) / 4294967296.0;
+        const u32 dx0 = R(0x8B0), dy0 = R(0x8B4), w = R(0x8B8), h = R(0x8BC);
+        u32 x0 = dx0, y0 = dy0, x1 = dx0 + w, y1 = dy0 + h;
+        if (R(0x290) & 1) {
+            x0 = std::max(x0, R(0x280)); y0 = std::max(y0, R(0x284));
+            x1 = std::min(x1, R(0x280) + R(0x288)); y1 = std::min(y1, R(0x284) + R(0x28C));
+        }
+        if (u64{w} * h > (64u << 20)) return c.Gap("a 2D copy of more than 64M pixels");
+        if (x1 > dst.width || y1 > dst.height) return c.Gap("2D copy outside the destination surface");
+        if (!src.width || !src.height) return c.Gap("2D copy from an empty surface");
+        std::map<u32, std::vector<float>> rows; // source row -> its texels decoded
+        auto row = [&](u32 y, const std::vector<float>*& out) {
+            auto it = rows.find(y);
+            if (it == rows.end()) {
+                std::vector<float> r(u64{src.width} * 4);
+                std::vector<u8> px(src.bpp);
+                for (u32 x = 0; x < src.width; ++x) {
+                    if (!c.as.Read(src.Address(x, y), px.data(), px.size())) return false;
+                    Decode(sk, sn, px.data(), &r[u64{x} * 4]);
+                }
+                it = rows.emplace(y, std::move(r)).first;
+            }
+            out = &it->second;
+            return true;
+        };
+        std::vector<u8> out(dst.bpp);
+        for (u32 y = y0; y < y1; ++y) {
+            const double v = sy0 + (y - dy0) * dvdy - 0.5;
+            const double fy = std::floor(v);
+            const float ty = static_cast<float>(v - fy);
+            const u32 ya = static_cast<u32>(std::clamp<double>(fy, 0, src.height - 1)), yb = static_cast<u32>(std::clamp<double>(fy + 1, 0, src.height - 1));
+            const std::vector<float>* ra;
+            const std::vector<float>* rb;
+            if (!row(ya, ra) || !row(yb, rb)) return c.Gap("GPU channel error: 2D copy from unmapped GPU memory");
+            for (u32 x = x0; x < x1; ++x) {
+                const double u = sx0 + (x - dx0) * dudx - 0.5;
+                const double fx = std::floor(u);
+                const float tx = static_cast<float>(u - fx);
+                const u32 xa = static_cast<u32>(std::clamp<double>(fx, 0, src.width - 1)), xb = static_cast<u32>(std::clamp<double>(fx + 1, 0, src.width - 1));
+                float o[4];
+                for (u32 k = 0; k < sn; ++k) {
+                    const float top = (*ra)[xa * 4 + k] * (1 - tx) + (*ra)[xb * 4 + k] * tx;
+                    const float bot = (*rb)[xa * 4 + k] * (1 - tx) + (*rb)[xb * 4 + k] * tx;
+                    o[k] = top * (1 - ty) + bot * ty;
+                }
+                Encode(dk, dn, o, out.data());
+                if (!c.as.Write(dst.Address(x, y), out.data(), out.size())) return c.Gap("GPU channel error: 2D copy to unmapped GPU memory");
+            }
+        }
         return Exec::Done;
     }
 };

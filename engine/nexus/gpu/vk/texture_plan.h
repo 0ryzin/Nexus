@@ -26,12 +26,17 @@ struct TexturePlan {
     // Depth textures (TIC Z16, Z24S8, X8Z24, S8Z24, ZF32, ZF32_X24S8): a VK_FORMAT_D32_SFLOAT image
     // with the depth converted on upload (DepthTexel), sampled through its depth aspect.
     bool depth = false;
+    // Stencil texturing: a depth-stencil format whose header selects the stencil component (deko3d's
+    // DkDsSource_Stencil swizzle). A VK_FORMAT_R8_UINT image with the stencil bytes (StencilTexel).
+    bool stencil = false;
     bool shadow = false;       // the shader samples it with a depth comparison
     bool depth_linear = false; // the device filters D32_SFLOAT linearly
 };
 
 // The depth of one texel of a depth texture (TIC components `c`) as a float in 0..1, or false.
 bool DepthTexel(u32 c, const u8* texel, float& out);
+// The stencil of one texel of a depth-stencil texture (S8Z24 31:24, Z24S8 7:0, ZF32_X24S8 byte 4).
+u8 StencilTexel(u32 c, const u8* texel);
 
 // Plans the texture for a shader binding of type `use`. Returns an empty string, or why not.
 // `kind` is how the compiled shader samples it (float, or a signed or unsigned integer type).
