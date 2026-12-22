@@ -137,3 +137,10 @@ When source code or a release package is added to this repository:
 `27673755cc88467e5d201001df7152475275a97f`, unmodified, under Apache-2.0 OR MIT (used under MIT;
 licence texts alongside). They provide type and constant definitions for NEXUS's Vulkan renderer;
 Vulkan itself is loaded at run time from the system.
+
+## libopus (Xiph.Org Foundation and others)
+
+`engine/nexus/third_party/opus` holds unmodified source files of libopus 1.5.2
+(https://github.com/xiph/opus, commit `ddbe48383984d56acd9e1ab6a090c54ca6b735a6`), under the BSD
+3-clause licence in `COPYING` there (also in the packages as `Licences/libopus-BSD-3-Clause.txt`).
+The independent engine decodes the console's Opus audio with it.

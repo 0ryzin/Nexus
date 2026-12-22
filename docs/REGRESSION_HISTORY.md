@@ -21,6 +21,10 @@ Newest first.
     log cannot be read from the workspace, so this is inferred from the source.
   - **Fix:** `std::numbers::pi`. The job now also reports its first errors as annotations.
   - **Recognise:** only `windows` fails, in the build step.
+- **"JIT same as interpreter" failed in slow builds only** (22 Dec 2026, ASan). The runs' guest results were
+  identical; ALSA had logged a second attempt to open the missing sound device, which NEXUS retries on the
+  host's clock. ALSA's own logging is now off (NEXUS reports the reason itself), and `compare_runs.py`
+  runs without a sound device.
 - **An empty string sent to a library applet copied from a null pointer** (22 Dec 2026, found by UBSan,
   `horizon/applets.cpp`). Fixed; `test_services.c` covers it under ASan+UBSan.
 

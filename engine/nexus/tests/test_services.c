@@ -370,6 +370,80 @@ static void system_services(void) {
     CHECK(session(&acc, 103, &as) == 0 && out8(&as, 2, &done) == 0 && done == 1 && serviceDispatch(&as, 3) == RES(110, 1111), "the network service check: finished, offline");
 }
 
+typedef struct { u8 id[16]; u16 name[11]; u8 f[50]; } Mii; // libnx's MiiCharInfo
+static int mii_valid(const Mii* m) { // the features' documented ranges, by their place in the layout
+    static const u8 max[50] = {3, 11, 1, 127, 127, 1, 3, 11, 9, 11, 11, 131, 99, 1, 59, 99, 7, 6, 7, 12, 18, 23, 99, 8, 6, 11, 12, 18,
+                               17, 8, 18, 35, 99, 8, 6, 18, 99, 5, 5, 8, 16, 19, 99, 7, 20, 1, 8, 16, 30, 0};
+    for (int i = 0; i < 50; ++i) if (m->f[i] > max[i]) return 0;
+    return (m->id[8] & 0xC0) == 0x80 && m->name[0] && !m->name[10] && m->f[27] >= 3;
+}
+static void mii_and_irs(void) {
+    Service st, db, irs;
+    const u32 key = 0, all = 3, own = 1;
+    CHECK(get("mii:u", &st) == 0 && serviceDispatchIn(&st, 0, key, .out_num_objects = 1, .out_objects = &db) == 0, "mii:u GetDatabaseService");
+    u32 n = 99, none = 99;
+    u8 full = 9, changed = 9;
+    CHECK(serviceDispatchInOut(&db, 2, all, n) == 0 && n == 8 && serviceDispatchInOut(&db, 2, own, none) == 0 && none == 0, "eight ready-made characters, none of the player's (%u, %u)", n, none);
+    CHECK(out8(&db, 1, &full) == 0 && !full && serviceDispatchInOut(&db, 0, all, changed) == 0 && !changed, "not full, not changed");
+    static struct { Mii m; u32 source; } el[8];
+    CHECK(sizeof(Mii) == 0x58 && sizeof el[0] == 0x5C, "libnx's sizes");
+    u32 got = 0;
+    CHECK(serviceDispatchInOut(&db, 3, all, got, .buffer_attrs = { OUTMAP }, .buffers = { { gbuf(0), sizeof el } }) == 0 && got == 8, "Get");
+    nx_read(gaddr(0), el, sizeof el);
+    int good = 1;
+    for (int i = 0; i < 8; ++i) { good &= mii_valid(&el[i].m) && el[i].source == 1; for (int k = 0; k < i; ++k) good &= memcmp(&el[i].m, &el[k].m, 16) != 0; }
+    CHECK(good, "each is valid and has an id of its own");
+    static Mii one[8];
+    CHECK(serviceDispatchInOut(&db, 4, all, got, .buffer_attrs = { OUTMAP }, .buffers = { { gbuf(0), sizeof one } }) == 0 && got == 8, "Get1");
+    nx_read(gaddr(0), one, sizeof one);
+    CHECK(memcmp(&one[5], &el[5].m, sizeof(Mii)) == 0, "gives the same characters");
+    CHECK(serviceDispatchInOut(&db, 4, all, got, .buffer_attrs = { OUTMAP }, .buffers = { { gbuf(0), sizeof(Mii) * 3 } }) == RES(126, 2), "a buffer for three of eight");
+    Mii d;
+    u32 index = 5;
+    CHECK(serviceDispatchInOut(&db, 7, index, d) == 0 && memcmp(&d, &one[5], sizeof d) == 0, "BuildDefault");
+    index = 8;
+    CHECK(serviceDispatchInOut(&db, 7, index, d) == RES(126, 1), "BuildDefault past the last");
+    int fits = 1, differ = 0;
+    Mii last = {0};
+    for (u32 i = 0; i < 300; ++i) {
+        const struct { u32 age, gender, race; } q = {i % 4, i % 3, i % 4};
+        fits &= serviceDispatchInOut(&db, 6, q, d) == 0 && mii_valid(&d) && (q.gender == 2 || d.f[2] == q.gender) && (q.gender != 1 || (!d.f[37] && !d.f[38]));
+        differ += memcmp(&d, &last, sizeof d) != 0;
+        last = d;
+    }
+    CHECK(fits && differ == 300, "BuildRandom: valid, as asked for, each time another");
+    const struct { u32 age, gender, race; } wrong = {4, 0, 0};
+    CHECK(serviceDispatchInOut(&db, 6, wrong, d) == RES(126, 1), "BuildRandom with an unknown age");
+    struct { Mii m; u32 flag; } u = {one[2], 3};
+    CHECK(serviceDispatchInOut(&db, 5, u, d) == RES(126, 3), "UpdateLatest: unchanged");
+    u.m.f[3] = 7;
+    CHECK(serviceDispatchInOut(&db, 5, u, d) == 0 && memcmp(&d, &one[2], sizeof d) == 0, "UpdateLatest: the current version");
+    u.m = last;
+    CHECK(serviceDispatchInOut(&db, 5, u, d) == RES(126, 4), "UpdateLatest: not in the database");
+    s32 at = 5;
+    CHECK(serviceDispatchInOut(&db, 21, last, at) == RES(126, 4), "GetIndex: not found");
+    last.f[14] = 60;
+    CHECK(serviceDispatchInOut(&db, 21, last, at) == RES(126, 100), "GetIndex: an eye that does not exist");
+    CHECK(serviceDispatch(&db, 17) == RES(126, 204) && serviceDispatch(&db, 20) == RES(126, 203), "Format and the editor's commands are refused");
+    CHECK(serviceDispatchIn(&db, 23, all) == GAP, "Convert (3DS data) is a gap");
+
+    CHECK(get("irs", &irs) == 0, "irs");
+    const struct { u32 level, pad; u64 aruid; } act = {3, 0, 0x1234};
+    CHECK(serviceDispatchIn(&irs, 319, act, .in_send_pid = true) == 0, "ActivateIrsensorWithFunctionLevel");
+    Handle shm = 0;
+    CHECK(event(&irs, 304, &shm) == 0 && shm, "GetIrsensorSharedMemoryHandle");
+    u64 aruid = 0;
+    u32 fg = 0, status = 9;
+    CHECK(nx_shared_read(shm, 9 * 0xE30, &aruid, 8) && aruid == 0x1234 && nx_shared_read(shm, 9 * 0xE30 + 8, &fg, 4) && (fg & 1), "the program is in the foreground");
+    u32 pad = 0x20, handle = 9;
+    CHECK(serviceDispatchInOut(&irs, 311, pad, handle) == 0 && (handle & 0xFF) == 8 && nx_shared_read(shm, 8 * 0xE30, &status, 4) && status == 1, "handheld: a controller without the camera");
+    pad = 9;
+    CHECK(serviceDispatchInOut(&irs, 311, pad, handle) == RES(202, 709), "a controller number that does not exist");
+    const struct { u32 handle, pad; u64 aruid; u8 config[0x18]; } run = {0, 0, 0x1234, {0}};
+    CHECK(serviceDispatchIn(&irs, 306, run, .in_send_pid = true) == RES(205, 111), "RunMomentProcessor: unsupported");
+    serviceClose(&db); serviceClose(&st); serviceClose(&irs);
+}
+
 int nx_service_tests(void) {
     tipcCreate(&g_sm, nx_connect_sm());
     tipcDispatch(&g_sm, 0, .in_send_pid = true);
@@ -379,6 +453,7 @@ int nx_service_tests(void) {
     modules();
     system_services();
     applets();
+    mii_and_irs();
     printf("services: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

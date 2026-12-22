@@ -36,6 +36,9 @@ Libraries compiled into NEXUS.exe
   github.com/ulikunitz/xz       BSD-3-Clause              ulikunitz-xz-BSD-3-Clause.txt
   Go standard library           BSD-3-Clause              Go-BSD.txt
 
+Compiled into the independent engine (Engine/independent)
+  libopus 1.5.2                 BSD-3-Clause              libopus-BSD-3-Clause.txt
+
 Fonts
   Inter (Rasmus Andersson) - interface        SIL Open Font License 1.1  Inter-font-OFL-1.1.txt
   Outfit (The Outfit Project Authors,

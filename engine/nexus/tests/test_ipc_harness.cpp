@@ -337,6 +337,7 @@ void nx_answer(int ok, const char* text) { // from another thread, as a front en
 }
 int nx_exit_requested(void) { return g->p->exit_requested ? 1 : 0; }
 int nx_service_tests(void); // test_services.c
+int nx_opus_tests(void); // test_opus.c
 int nx_ipc_tests(void); // test_ipc.c
 int nx_fsp_tests(void); // test_fsp.c
 int nx_boot_tests(void); // test_boot.c
@@ -352,7 +353,7 @@ int main() {
     World w;
     g = &w;
     const int a = nx_ipc_tests();
-    int b = nx_fsp_tests() | nx_boot_tests() | nx_hid_tests() | nx_nv_tests() | nx_vi_tests() | nx_draw_tests() | nx_audout_tests() | nx_audren_tests() | nx_service_tests();
+    int b = nx_fsp_tests() | nx_boot_tests() | nx_hid_tests() | nx_nv_tests() | nx_vi_tests() | nx_draw_tests() | nx_audout_tests() | nx_audren_tests() | nx_service_tests() | nx_opus_tests();
     if (g_window) {
         const bool ok = g_window_bad == 0 && g_window_frames >= 2 && g_window_frames == w.frames.size();
         std::printf("%s: window: %llu of %zu frames shown and read back exactly%s%s\n", ok ? "ok" : "FAIL",

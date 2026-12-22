@@ -6,7 +6,7 @@ cmake_minimum_required(VERSION 3.20)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON) # the engine library links the static libraries
 # Windows: the C runtime linked statically, so nexus_engine.dll needs no VC++ runtime DLLs beside it
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-project(nexus_core LANGUAGES CXX)
+project(nexus_core LANGUAGES C CXX) # C: libopus (third_party/opus)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -29,10 +29,22 @@ find_package(Threads REQUIRED)
 target_link_libraries(nexus_memory PUBLIC Threads::Threads)
 
 add_library(nexus_kernel STATIC kernel/handle_table.cpp kernel/svc.cpp kernel/cpu_bridge.cpp kernel/hipc.cpp
-  kernel/kernel.cpp kernel/svc32.cpp kernel/svc_impl.cpp kernel/ipc.cpp horizon/sm.cpp horizon/csrng.cpp horizon/host_fs.cpp horizon/fsp_srv.cpp horizon/am.cpp horizon/system_services.cpp horizon/time_service.cpp horizon/hid.cpp horizon/nvdrv.cpp horizon/vi.cpp horizon/audout.cpp horizon/audren.cpp horizon/offline_services.cpp horizon/content_services.cpp horizon/applets.cpp audio/core.cpp audio/renderer.cpp audio/effects.cpp)
+  kernel/kernel.cpp kernel/svc32.cpp kernel/svc_impl.cpp kernel/ipc.cpp horizon/sm.cpp horizon/csrng.cpp horizon/host_fs.cpp horizon/fsp_srv.cpp horizon/am.cpp horizon/system_services.cpp horizon/time_service.cpp horizon/hid.cpp horizon/nvdrv.cpp horizon/vi.cpp horizon/audout.cpp horizon/audren.cpp horizon/offline_services.cpp horizon/content_services.cpp horizon/applets.cpp horizon/hwopus.cpp horizon/mii_irs.cpp audio/core.cpp audio/renderer.cpp audio/effects.cpp)
 target_include_directories(nexus_kernel PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_kernel PRIVATE ${NEXUS_WARNINGS})
 target_link_libraries(nexus_kernel PUBLIC nexus_cpu nexus_memory nexus_jit nexus_fs nexus_gpu nexus_audio)
+target_link_libraries(nexus_kernel PRIVATE nexus_opus)
+
+# libopus 1.5.2, unmodified (third_party/opus/README.md): the portable floating-point build
+file(GLOB OPUS_SRC CONFIGURE_DEPENDS third_party/opus/src/*.c third_party/opus/celt/*.c third_party/opus/silk/*.c third_party/opus/silk/float/*.c)
+add_library(nexus_opus STATIC ${OPUS_SRC})
+set(OPUS_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/opus)
+target_include_directories(nexus_opus SYSTEM PUBLIC ${OPUS_DIR}/include PRIVATE ${OPUS_DIR} ${OPUS_DIR}/celt ${OPUS_DIR}/silk ${OPUS_DIR}/silk/float ${OPUS_DIR}/src)
+target_compile_definitions(nexus_opus PRIVATE OPUS_BUILD USE_ALLOCA HAVE_LRINT HAVE_LRINTF)
+target_compile_options(nexus_opus PRIVATE -w)
+if(NOT MSVC)
+  target_link_libraries(nexus_opus PUBLIC m)
+endif()
 
 # Host audio output (audio/sink.h): PulseAudio or ALSA loaded at run time on Linux, WASAPI on Windows
 add_library(nexus_audio STATIC audio/sink.cpp audio/sink_linux.cpp audio/sink_wasapi.cpp)
@@ -289,8 +301,8 @@ if(NOT MSVC)
   if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     list(APPEND LIBNX_SRC tests/third_party/libnx/nvidia_ioctl/nvchannel.c tests/third_party/libnx/display/buffer_producer.c)
   endif()
-  add_executable(test_ipc tests/test_ipc.c tests/test_fsp.c tests/test_boot.c tests/test_hid.c tests/test_nv.c tests/test_vi.c tests/test_draw.c tests/test_audout.c tests/test_audren_ipc.c tests/test_services.c ${LIBNX_SRC} tests/test_ipc_harness.cpp)
-  set_source_files_properties(tests/test_ipc.c tests/test_fsp.c tests/test_boot.c tests/test_hid.c tests/test_nv.c tests/test_vi.c tests/test_draw.c tests/test_audout.c tests/test_audren_ipc.c tests/test_services.c ${LIBNX_SRC} PROPERTIES COMPILE_OPTIONS "-std=gnu2x")
+  add_executable(test_ipc tests/test_ipc.c tests/test_fsp.c tests/test_boot.c tests/test_hid.c tests/test_nv.c tests/test_vi.c tests/test_draw.c tests/test_audout.c tests/test_audren_ipc.c tests/test_services.c tests/test_opus.c ${LIBNX_SRC} tests/test_ipc_harness.cpp)
+  set_source_files_properties(tests/test_ipc.c tests/test_fsp.c tests/test_boot.c tests/test_hid.c tests/test_nv.c tests/test_vi.c tests/test_draw.c tests/test_audout.c tests/test_audren_ipc.c tests/test_services.c tests/test_opus.c ${LIBNX_SRC} PROPERTIES COMPILE_OPTIONS "-std=gnu2x")
   if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     set_source_files_properties(tests/test_nv.c tests/test_vi.c PROPERTIES COMPILE_DEFINITIONS NX_GNU_C)
   endif()
@@ -301,7 +313,7 @@ if(NOT MSVC)
   # libnx's sources include their headers relative to switch/ (only these files: the harness's own
   # kernel/ headers must not be shadowed by the shims)
   set_property(SOURCE ${LIBNX_SRC} tests/test_nv.c tests/test_vi.c tests/test_draw.c tests/test_audren_ipc.c APPEND PROPERTY INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/tests/third_party/libnx/switch)
-  target_link_libraries(test_ipc PRIVATE nexus_runtime nexus_vk nexus_window m)
+  target_link_libraries(test_ipc PRIVATE nexus_opus nexus_runtime nexus_vk nexus_window m)
   add_test(NAME ipc_vs_libnx COMMAND test_ipc)
 endif()
 

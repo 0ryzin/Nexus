@@ -8,6 +8,8 @@ NEXUS is in preview. **0.9.12** is the latest private test build; **0.9.13** is 
 
 Nothing here is linked into the NEXUS Engine or runs a game.
 
+- **NEXUS's own engine decodes Opus audio** (used by many games for voices and music) and answers
+  games that ask for Mii characters. Checked with test sounds, not with a game.
 - **NEXUS's own engine reads game updates and add-on content.** It applies an update over the game's
   files, lists add-ons for the game, and takes the console's fonts from your own firmware. Checked with
   packages made for testing, not with a real update yet.

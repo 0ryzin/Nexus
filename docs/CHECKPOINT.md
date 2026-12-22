@@ -41,6 +41,7 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
 | AudioRenderer (`audren:u`): voices, mixes, splitters, all nine effects, sinks, output devices; the output device is reopened when lost | `test_audren` 229 checks, `test_audren_ipc.c` 43 checks with libnx's audio driver; no game or real speakers |
 | xenOS services a game opens at start-up: network (airplane mode), friends, reports, add-on content, fonts, run-time modules, library applets, set:sys, more of am and acc | `test_services.c` 106 checks through libnx's IPC client; no game |
 | Content: updates (BKTR), compressed NCAs, add-ons, control data, firmware fonts | `test_content` 71 checks, `guest_content_update`; synthetic packages only |
+| `hwopus` (libopus 1.5.2, vendored), `mii:u`/`mii:e`, `irs` | `test_opus.c` 49 checks, `test_services.c` 133; no game |
 | SVCs: memory attributes, physical memory, resource limits, thread activity and context, transfer memory, user-buffer requests | guest program, 71 checks in every mode |
 | Engine library `nexus_engine` (ABI v2), session thread, keyboard input, real-time pacing | `test_engine_abi` (CI under Xvfb) |
 | App: setting `emulator.independentEngine`, `Engine/independent` packaging (Windows, Linux) | `nexus-linux-app` CI; full packaging not run yet (`main`/`build/**` only) |
@@ -54,7 +55,7 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
    - the rest of RENDERER.md "Review" one by one; a long-run stability test.
 2. **AudioRenderer:** done, except `audctl` (system volumes; few games use it) and manual execution mode.
 3. **xenOS:** the inventory is in `docs/stage2/SERVICES.md`. Still missing:
-   - `hwopus`, `mii:u`, `irs`;
+   - `mii`: conversion from and to the 3DS and stored formats (gaps); the console's own default characters;
    - content: the app does not pass update and add-on files to the engine library yet;
    - rare SVCs: 0x23, 0x40-0x44, 0x4B/4C, 0x50.
 4. **Input:** a shared controller abstraction and back ends.
@@ -125,6 +126,6 @@ controller system, embedding, the AArch64 JIT and a complete GPU feature set.
 
 1. (Counters, reports, conditional rendering, transform feedback: done, 22 Dec.)
 2. (AudioRenderer and the start-up services: done, 22 Dec.)
-3. (Content and SVCs: done, 22 Dec.) `hwopus`, then `mii:u` and `irs`.
+3. (Content, SVCs, `hwopus`, `mii`, `irs`: done, 22 Dec.)
 4. Input system, then the game view inside the NEXUS window.
    The GPU's remaining items (deko3d tests, performance, the rare states) come back after them.

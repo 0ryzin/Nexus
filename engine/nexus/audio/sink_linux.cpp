@@ -64,6 +64,8 @@ private:
 constexpr int kAlsaPlayback = 0;      // SND_PCM_STREAM_PLAYBACK
 constexpr int kAlsaS16LE = 2;         // SND_PCM_FORMAT_S16_LE
 constexpr int kAlsaRwInterleaved = 3; // SND_PCM_ACCESS_RW_INTERLEAVED
+using AlsaErrorHandler = void (*)(const char* file, int line, const char* function, int err, const char* format, ...);
+void NoAlsaLog(const char*, int, const char*, int, const char*, ...) {}
 using AlsaOpen = int (*)(void**, const char*, int, int);
 using AlsaSetParams = int (*)(void*, int, int, unsigned, unsigned, int, unsigned);
 using AlsaWritei = long (*)(void*, const void*, unsigned long);
@@ -77,6 +79,8 @@ public:
     bool Open(std::string& why) {
         lib_ = dlopen("libasound.so.2", RTLD_NOW | RTLD_LOCAL);
         if (!lib_) { why = "ALSA: libasound.so.2 not found"; return false; }
+        // ALSA writes to stderr by itself, at every attempt to open a missing device; the reason is reported below
+        if (auto handler = reinterpret_cast<int (*)(AlsaErrorHandler)>(dlsym(lib_, "snd_lib_error_set_handler"))) handler(NoAlsaLog);
         auto open = reinterpret_cast<AlsaOpen>(dlsym(lib_, "snd_pcm_open"));
         auto params = reinterpret_cast<AlsaSetParams>(dlsym(lib_, "snd_pcm_set_params"));
         writei_ = reinterpret_cast<AlsaWritei>(dlsym(lib_, "snd_pcm_writei"));

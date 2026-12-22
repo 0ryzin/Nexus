@@ -152,9 +152,10 @@ connected and nothing is pressed. Touch, mouse, keyboard and debug pad stay empt
 
 | Service | What for | State |
 |---|---|---|
-| `hwopus` | Opus decoding (voices and music in many games) | missing |
-| `mii:u`, `mii:e` | Mii characters | missing |
-| `irs`, `hidbus` | infrared camera, ring controller | missing |
+| `hwopus` | all decode commands, one and several streams; SetContext is a gap | test_opus.c |
+| `mii:u`, `mii:e` | list, random and ready-made characters; conversions of 3DS and stored data are gaps | test_services.c |
+| `irs` | every camera reports "unsupported": no controller NEXUS offers has one | test_services.c |
+| `hidbus` | ring controller | missing |
 | `ns:*`, `pdm:qry`, `btm:u`, `lp2p:*`, `ec` | rare in games | missing |
 | inline software keyboard | drawn by the game itself | gap |
 | manual audio rendering, audio input | rare | gap |
@@ -244,6 +245,15 @@ With no font at all the game stops with a message. NEXUS ships no console font.
   - `test_audren_ipc.c` (43 checks) drives the service with libnx's unmodified audio driver. It
     found a real mistake: an unused voice entry has id 0, and NEXUS took it to mean voice 0.
 - **Not tested:** a game, or real speakers.
+
+## Opus, Miis and the infrared camera (since 22 Dec 2026)
+
+- **`hwopus`** decodes with libopus 1.5.2 (`third_party/opus`, unmodified, BSD), in its floating-point
+  build. The console's decoder may round differently in the last bits. The reported decode time is the
+  host's. `test_opus.c` encodes tones with libopus and checks every sample.
+- **`mii`**: NEXUS has no Mii editor, so the player's own list is empty. The eight ready-made characters
+  are NEXUS's own simple faces, not Nintendo's. Random characters stay in the documented ranges.
+- **`irs`**: games that need the right Joy-Con's camera are told that the controller has none.
 
 ## Losing and finding the output device (since 22 Dec 2026)
 
