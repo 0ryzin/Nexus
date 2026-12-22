@@ -110,6 +110,7 @@ int main() {
     e.ReadNzcv(9); Out("mrs x9, nzcv");
     e.WriteNzcv(9); Out("msr nzcv, x9");
     e.Blr(16); Out("blr x16");
+    e.Br(16); Out("br x16");
     e.Ret(); Out("ret");
     auto constant = [&](u64 v) { e.MovRI(6, v); for (u32 x : e.code()) std::printf("%08x", x); std::printf("\t=%llx\n", static_cast<unsigned long long>(v)); e.code().clear(); };
     for (u64 v : {u64{0}, ~u64{0}, u64{1}, u64{0xFFFF}, u64{0x10000}, u64{0xFFFFFFFF}, u64{0xFFFF0000}, u64{0x80000000}, u64{0x1234FFFF}, u64{0xFFFFFFFF80000000}, u64{0x0001000200030004}, u64{0xFFFF0000FFFF0000}, u64{0x5555555555555555}, u64{0xFFFF1234FFFFFFFF}, u64{0x123456789ABCDEF0}}) constant(v);

@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // NEXUS recompiler x86-64 back end (see x64_backend.h).
 //
-// Version 1 keeps every IR value in a stack slot and computes each operation in RAX/RCX/RDX: simple
-// enough to check exhaustively against the interpreter; register allocation is a later pass.
-// Frame: RBX = guest State*, R12 = JitContext*; slots start above the 32-byte shadow area that the
-// Windows x64 convention requires (harmless on System V). Only caller-saved scratch registers
-// (RAX, RCX, RDX, R8-R11) and the pushed callee-saved RBX/RBP/R12-R15 are touched, so RSI/RDI
-// (callee-saved on Windows) are never used except as System V argument registers.
+// Registers: RBX = guest State*, R12 = JitContext*. RAX, RCX and RDX are scratch. Values live in the other
+// registers: those a call may change (R8-R11, and RSI and RDI on System V) when no helper call happens in
+// between, and RBP and R13-R15 (RSI and RDI too on Windows) across one; then in stack slots. Constants have no
+// register: they become immediates or are made where they are used. The stack has the shadow area that Windows
+// x64 calls require at its bottom, then the slots.
 #include "jit/x64_backend.h"
 
+#include <algorithm>
 #include <cstddef>
+
+#include "jit/plan.h"
 
 namespace nexus::jit {
 
@@ -17,201 +19,329 @@ namespace {
 using namespace x64;
 using cpu::State;
 
+constexpr Reg kNoReg = static_cast<Reg>(0xFF);
 #if defined(_WIN32)
 constexpr Reg kArg[4] = {RCX, RDX, R8, R9};
+constexpr Reg kSaved[] = {RBP, R13, R14, R15, RSI, RDI};
+constexpr Reg kTemps[] = {R8, R9, R10, R11};
 #else
 constexpr Reg kArg[4] = {RDI, RSI, RDX, RCX};
+constexpr Reg kSaved[] = {RBP, R13, R14, R15};
+constexpr Reg kTemps[] = {R8, R9, R10, R11, RSI, RDI};
 #endif
 constexpr i32 kShadow = 32;
 
 i32 XOff(unsigned r) { return static_cast<i32>(offsetof(State, x) + 8 * r); }
-constexpr i32 kSpOff = static_cast<i32>(offsetof(State, sp));
 i32 VOff(unsigned r, u64 half) { return static_cast<i32>(offsetof(State, vreg) + 16 * r + 8 * half); }
-constexpr i32 kPcOff = static_cast<i32>(offsetof(State, pc));
-constexpr i32 kNOff = static_cast<i32>(offsetof(State, n));
-constexpr i32 kZOff = static_cast<i32>(offsetof(State, z));
-constexpr i32 kCOff = static_cast<i32>(offsetof(State, c));
-constexpr i32 kVOff = static_cast<i32>(offsetof(State, v));
-constexpr i32 kCurPc = static_cast<i32>(offsetof(JitContext, cur_pc));
-constexpr i32 kStop = static_cast<i32>(offsetof(JitContext, stop));
-constexpr i32 kCurInst = static_cast<i32>(offsetof(JitContext, cur_inst));
-constexpr i32 kTlbRead = static_cast<i32>(offsetof(JitContext, tlb_read));
-constexpr i32 kTlbWrite = static_cast<i32>(offsetof(JitContext, tlb_write));
-constexpr i32 kCodeWritten = static_cast<i32>(offsetof(JitContext, code_written));
+constexpr i32 kSpOff = offsetof(State, sp), kPcOff = offsetof(State, pc), kNzcvOff = offsetof(State, n);
+static_assert(offsetof(State, z) == kNzcvOff + 1 && offsetof(State, c) == kNzcvOff + 2 && offsetof(State, v) == kNzcvOff + 3 && sizeof(bool) == 1);
+constexpr i32 kCurPc = offsetof(JitContext, cur_pc), kStop = offsetof(JitContext, stop), kCurInst = offsetof(JitContext, cur_inst), kCodeWritten = offsetof(JitContext, code_written);
+constexpr i32 kLeft = offsetof(JitContext, left), kLeave = offsetof(JitContext, leave), kFast = offsetof(JitContext, fast);
+constexpr i32 kTlbRead = offsetof(JitContext, tlb_read), kTlbWrite = offsetof(JitContext, tlb_write);
+static_assert(sizeof(TlbEntry) == 16 && offsetof(TlbEntry, offset) == 8 && kTlbEntries == 256 && sizeof(FastEntry) == 16 && offsetof(FastEntry, code) == 8);
+constexpr i32 kSpread = 0x08040201; // bits 3..0 <-> the lowest bits of four bytes, by multiplication (no carries)
 
-// Linear-scan register assignment over one block. A value lives from its definition to its last
-// use. Values live across a possible helper call (Load/Store slow path, Interp) need a callee-saved
-// register (RBP, R13-R15; pushed by the prologue); others may also use R10/R11, which no scratch
-// sequence touches. Values that get no register stay in their stack slot.
-constexpr Reg kNoReg = static_cast<Reg>(0xFF);
-std::vector<Reg> AssignRegisters(const Block& blk) {
-    const u32 n = static_cast<u32>(blk.code.size());
-    std::vector<u32> last(n, 0);
-    for (u32 i = 0; i < n; ++i) {
-        const Inst& x = blk.code[i];
-        const u32 ops[3] = {x.a, x.b, x.c};
-        for (int k = 0; k < NumOperands(x.op); ++k) last[ops[k]] = i;
-    }
-    std::vector<u32> calls; // positions of instructions that may call a helper
-    for (u32 i = 0; i < n; ++i) {
-        const Opc o = blk.code[i].op;
-        if (o == Opc::Load || o == Opc::Store || o == Opc::Interp) calls.push_back(i);
-    }
-    auto crosses_call = [&](u32 def, u32 end) {
-        for (u32 c : calls) if (c > def && c < end) return true; // used after a call that runs while it is live
-        return false;
-    };
-    std::vector<Reg> loc(n, kNoReg);
-    const Reg saved[] = {RBP, R13, R14, R15}, scratch[] = {R10, R11};
-    std::vector<std::pair<u32, Reg>> active; // (last use, register)
-    std::vector<Reg> free_saved(std::begin(saved), std::end(saved)), free_scratch(std::begin(scratch), std::end(scratch));
-    for (u32 i = 0; i < n; ++i) {
-        // release registers whose value is dead before this instruction defines a new one
-        for (size_t k = 0; k < active.size();) {
-            if (active[k].first < i) {
-                const Reg r = active[k].second;
-                (r == R10 || r == R11 ? free_scratch : free_saved).push_back(r);
-                active.erase(active.begin() + static_cast<long>(k));
-            } else ++k;
-        }
-        const Inst& x = blk.code[i];
-        if (!HasValue(x.op) || last[i] <= i) continue; // no value, or never used
-        const bool call = crosses_call(i, last[i]);
-        Reg r = kNoReg;
-        if (!call && !free_scratch.empty()) { r = free_scratch.back(); free_scratch.pop_back(); }
-        else if (!free_saved.empty()) { r = free_saved.back(); free_saved.pop_back(); }
-        if (r == kNoReg) continue;
-        loc[i] = r;
-        active.push_back({last[i], r});
-    }
-    return loc;
+// The x86 condition for an AArch64 one after repeating `op` (x86's carry after a subtraction is the borrow).
+// False when one x86 condition cannot say it.
+bool HostCond(Opc op, unsigned cond, Cond& out) {
+    static const Cond sub[14] = {Cond::E, Cond::NE, Cond::AE, Cond::B, Cond::S, Cond::NS, Cond::O, Cond::NO, Cond::A, Cond::BE, Cond::GE, Cond::L, Cond::G, Cond::LE};
+    if (cond >= 14) return false;
+    out = sub[cond];
+    if (op == Opc::SubF) return true;
+    if (cond == 8 || cond == 9) return false;                 // HI, LS: carry and not zero
+    if (cond == 2 || cond == 3) { out = cond == 2 ? Cond::B : Cond::AE; return op == Opc::AddF; } // CS, CC (LogicF: constant)
+    return true;
 }
+bool CondOk(Opc op, unsigned cond) { Cond c; return HostCond(op, cond, c); }
+Cond Not(Cond c) { return static_cast<Cond>(static_cast<u8>(c) ^ 1); }
+bool Imm32(u64 v) { return static_cast<i64>(v) == static_cast<i32>(v); }
 
 struct Gen {
     const Block& b;
-    const Helpers& h;
+    const Plan& p;
     Emitter& e;
     std::vector<Reg> loc;
-    Mem Slot(u32 v) const { return Mem{RSP, kShadow + 16 * static_cast<i32>(v)}; }
-    Mem Aux(u32 v) const { return Mem{RSP, kShadow + 16 * static_cast<i32>(v) + 8}; }
-    void Ld(Reg r, u32 v) { if (loc[v] != kNoReg) { if (loc[v] != r) e.MovRR(r, loc[v]); } else e.Load(r, Slot(v), 8); }
-    void St(u32 v, Reg r) { if (loc[v] != kNoReg) { if (loc[v] != r) e.MovRR(loc[v], r); } else e.Store(Slot(v), r, 8); }
+    std::vector<i32> slot;
+    std::vector<i32> flags; // the slot of an operation's packed NZCV, when it is read later
+    i64 live_flags = -1;    // the host's flags are those of this operation, while nothing was generated since `flags_at`
+    size_t flags_at = 0;
+    bool ok = true;
 
-    // packs the x86 flags of the last arithmetic op into an ARM NZCV nibble in ECX (RDX, R8, R9 clobbered)
-    void PackFlags(bool carry_is_cf, bool logic) {
-        e.Setcc(Cond::S, RCX);
-        e.Setcc(Cond::E, RDX);
-        if (!logic) {
-            e.Setcc(carry_is_cf ? Cond::B : Cond::AE, R8);
-            e.Setcc(Cond::O, R9);
+    bool Assign() {
+        const u32 n = static_cast<u32>(b.code.size());
+        loc.assign(n, kNoReg);
+        slot.assign(n, -1);
+        flags.assign(n, -1);
+        std::vector<Reg> temps(std::rbegin(kTemps), std::rend(kTemps)), saved(std::rbegin(kSaved), std::rend(kSaved));
+        std::vector<i32> free_slots;
+        i32 slots = 0;
+        auto new_slot = [&] { if (free_slots.empty()) return slots++; const i32 s = free_slots.back(); free_slots.pop_back(); return s; };
+        struct Active { u32 last; Reg reg; i32 slot; };
+        std::vector<Active> active;
+        for (u32 i = 0; i < n; ++i) {
+            for (size_t k = 0; k < active.size();) { // free again once its last reader has read it (that one's result may take it)
+                if (active[k].last <= i) {
+                    const Active a = active[k];
+                    if (a.slot >= 0) free_slots.push_back(a.slot);
+                    else (std::find(std::begin(kTemps), std::end(kTemps), a.reg) != std::end(kTemps) ? temps : saved).push_back(a.reg);
+                    active.erase(active.begin() + static_cast<std::ptrdiff_t>(k));
+                } else ++k;
+            }
+            const Inst& x = b.code[i];
+            if (x.op == Opc::Nzcv && !p.skip[i] && flags[x.a] < 0) flags[x.a] = slots++; // (packed when the operation runs)
+            if (!HasValue(x.op) || p.skip[i] || p.last[i] <= i || x.op == Opc::Const) continue;
+            Reg r = kNoReg;
+            if (!p.CrossesCall(i) && !temps.empty()) { r = temps.back(); temps.pop_back(); }
+            else if (!saved.empty()) { r = saved.back(); saved.pop_back(); }
+            if (r == kNoReg) slot[i] = new_slot(); else loc[i] = r;
+            active.push_back({p.last[i], r, slot[i]});
         }
-        e.Movzx8(RCX, RCX); e.ShiftI(Shift::Shl, RCX, 3, false);
-        e.Movzx8(RDX, RDX); e.ShiftI(Shift::Shl, RDX, 2, false);
-        e.AluRR(Alu::Or, RCX, RDX, false);
-        if (!logic) {
-            e.Movzx8(R8, R8); e.ShiftI(Shift::Shl, R8, 1, false);
-            e.AluRR(Alu::Or, RCX, R8, false);
-            e.Movzx8(R9, R9);
-            e.AluRR(Alu::Or, RCX, R9, false);
+        return slots <= static_cast<i32>(kFrameSlots);
+    }
+    static Mem Slot(i32 s) { return Mem{RSP, kShadow + 8 * s}; }
+    bool IsConst(u32 v) const { return b.code[v].op == Opc::Const; }
+    u64 K(u32 v) const { return b.code[v].imm; }
+    void Ld(Reg r, u32 v) { // the value in r
+        if (IsConst(v)) e.MovRI(r, K(v));
+        else if (loc[v] != kNoReg) { if (loc[v] != r) e.MovRR(r, loc[v]); }
+        else e.Load(r, Slot(slot[v]), 8);
+    }
+    Reg Use(u32 v, Reg tmp) { // a register that holds the value: its own, or tmp
+        if (!IsConst(v) && loc[v] != kNoReg) return loc[v];
+        Ld(tmp, v);
+        return tmp;
+    }
+    Reg Def(u32 i, Reg tmp) const { return loc[i] != kNoReg ? loc[i] : tmp; }
+    void Done(u32 i, Reg r) { if (loc[i] == kNoReg && slot[i] >= 0) e.Store(Slot(slot[i]), r, 8); }
+
+    // d = a op v, for d free to change (d may be v's register if the operation commutes, or it is not)
+    void Binary(Alu op, Reg d, u32 a, u32 v, bool w) {
+        const u64 mask = w ? ~u64{0} : 0xFFFFFFFFu;
+        if (IsConst(v) && (!w || Imm32(K(v)))) { Mov(d, a, w); e.AluRI(op, d, static_cast<i32>(K(v) & mask), w); return; }
+        const bool commutes = op == Alu::Add || op == Alu::And || op == Alu::Or || op == Alu::Xor;
+        if (!IsConst(v) && loc[v] == d && !(IsConst(a) ? false : loc[a] == d)) {
+            if (commutes) { e.AluRR(op, d, Use(a, RAX), w); return; }
+            e.MovRR(RCX, d);
+            Mov(d, a, w);
+            e.AluRR(op, d, RCX, w);
+            return;
         }
+        const Reg r = Use(v, RCX);
+        Mov(d, a, w);
+        e.AluRR(op, d, r, w);
     }
-    void Call(const void* fn) {
-        e.MovRI(RAX, reinterpret_cast<u64>(fn));
-        e.CallR(RAX);
+    void Mov(Reg d, u32 a, bool w) { if (IsConst(a)) e.MovRI(d, K(a)); else if (loc[a] == kNoReg) e.Load(d, Slot(slot[a]), 8); else if (loc[a] != d) e.MovRR(d, loc[a], w); }
+
+    void FlagsOf(u32 f) { live_flags = f; flags_at = e.size(); }
+    // The host's flags as the flag-producing operation f leaves them (AddF, SubF, LogicF).
+    void NeedFlags(u32 f) {
+        if (live_flags == static_cast<i64>(f) && flags_at == e.size()) return;
+        const Inst& x = b.code[f];
+        const bool w = x.ty != Ty::I32;
+        const u64 mask = w ? ~u64{0} : 0xFFFFFFFFu;
+        if (x.op == Opc::LogicF) { const Reg a = Use(x.a, RAX); e.Test(a, a, w); }
+        else if (x.op == Opc::SubF) {
+            const Reg a = Use(x.a, RAX);
+            if (IsConst(x.b) && (!w || Imm32(K(x.b)))) { if (K(x.b) & mask) e.AluRI(Alu::Cmp, a, static_cast<i32>(K(x.b) & mask), w); else e.Test(a, a, w); } // (minus 0: no borrow, no overflow)
+            else e.AluRR(Alu::Cmp, a, Use(x.b, RCX), w);
+        } else { Ld(RAX, x.a); if (IsConst(x.b) && (!w || Imm32(K(x.b)))) e.AluRI(Alu::Add, RAX, static_cast<i32>(K(x.b) & mask), w); else e.AluRR(Alu::Add, RAX, Use(x.b, RCX), w); }
+        FlagsOf(f);
     }
+    // The flags of the operation just generated, packed, into its slot.
+    void PackFlags(u32 f) {
+        const Inst& x = b.code[f];
+        const bool carry = x.op == Opc::AddF || x.op == Opc::AdcF, logic = x.op == Opc::LogicF;
+        e.Setcc(Cond::S, RAX);
+        e.Setcc(Cond::E, RCX);
+        e.Setcc(Cond::O, RDX);
+        if (!logic) { // (MOV and LEA keep the flags; SETcc needs the byte registers)
+            const Mem at = Slot(flags[f]);
+            e.SetccM(carry ? Cond::B : Cond::AE, at);
+            e.Movzx8(RAX, RAX); e.Movzx8(RCX, RCX); e.Movzx8(RDX, RDX);
+            e.Lea(RAX, Mem{RCX, 0, RAX, 1});            // n:z
+            e.Load(RCX, at, 1);
+            e.Lea(RAX, Mem{RCX, 0, RAX, 1});            // n:z:c
+            e.Lea(RAX, Mem{RDX, 0, RAX, 1});            // n:z:c:v
+        } else {
+            e.Movzx8(RAX, RAX); e.Movzx8(RCX, RCX);
+            e.Lea(RAX, Mem{RCX, 0, RAX, 1});
+            e.ShiftI(Shift::Shl, RAX, 2, false);
+        }
+        e.Store(Slot(flags[f]), RAX, 8);
+    }
+    // Prepares the host's flags for a condition and returns the host condition that says it holds.
+    Cond Test(u32 cond_value) {
+        const CondSource s = SourceOf(b, p, cond_value);
+        if (s.kind == CondSource::Flags) { NeedFlags(s.v); Cond c = Cond::E; ok &= HostCond(b.code[s.v].op, s.cond, c); return c; }
+        if (s.kind == CondSource::Packed) { const Reg v = Use(s.v, RCX); e.MovRI(RAX, kCondTable[s.cond & 15]); e.Bt(RAX, v, false); return Cond::B; }
+        const Reg v = Use(s.v, RCX);
+        e.Test(v, v, false);
+        return Cond::NE;
+    }
+    void Call(const void* fn) { e.MovRI(RAX, reinterpret_cast<u64>(fn)); e.CallR(RAX); }
+    void StorePc(u64 pc) { if (Imm32(pc)) e.StoreImm32(Mem{RBX, kPcOff}, static_cast<i32>(pc), 8); else { e.MovRI(RAX, pc); e.Store(Mem{RBX, kPcOff}, RAX, 8); } }
 };
 } // namespace
 
-std::string CompileX64(const Block& blk, const Helpers& helpers, Emitter& e) {
-    Gen g{blk, helpers, e, AssignRegisters(blk)};
-    const u32 nvals = static_cast<u32>(blk.code.size());
-    // frame: 6 pushes + return address = 56 bytes; keep RSP 16-byte aligned at calls
-    i64 frame = kShadow + 16 * static_cast<i64>(nvals);
-    frame += (16 - ((56 + frame) % 16)) % 16;
-    if (frame > (64 << 20)) return "block too large";
-
-    for (Reg r : {RBP, RBX, R12, R13, R14, R15}) e.Push(r);
-    // grow the stack a page at a time so Windows' guard page (and Linux's stack growth) see each page
-    i64 left = frame;
-    while (left > 4096) { e.AluRI(Alu::Sub, RSP, 4096); e.Store(Mem{RSP, 0}, RAX, 8); left -= 4096; }
-    e.AluRI(Alu::Sub, RSP, static_cast<i32>(left));
-    e.MovRR(RBX, kArg[0]);
+void StubX64(Emitter& e, size_t& leave_at) {
+    for (Reg r : {RBP, RBX, R12, R13, R14, R15, RSI, RDI}) e.Push(r); // (RSI and RDI: Windows keeps them)
+    // 8 pushes and the return address: 72 bytes, so an odd number of slots more keeps calls 16-byte aligned
+    constexpr i32 frame = kShadow + 8 * static_cast<i32>(kFrameSlots) + 8;
+    static_assert((72 + frame) % 16 == 0 && frame < 4096);
+    e.AluRI(Alu::Sub, RSP, frame);
+    e.MovRR(RAX, kArg[2]);
     e.MovRR(R12, kArg[1]);
+    e.MovRR(RBX, kArg[0]);
+    e.JmpR(RAX);
+    leave_at = e.size();
+    e.AluRI(Alu::Add, RSP, frame);
+    for (Reg r : {RDI, RSI, R15, R14, R13, R12, RBX, RBP}) e.Pop(r);
+    e.Ret();
+}
 
-    Label epilogue;
-    std::vector<Label> stop_at(blk.guest_insts + 1), interp_stop_at(blk.guest_insts + 1);
-    std::vector<Label> smc_at(blk.guest_insts + 1);
+std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
+    const Plan plan = MakePlan(blk, CondOk);
+    Gen g{blk, plan, e, {}, {}, {}};
+    if (!g.Assign()) return "too many values at once";
+    const u32 nvals = static_cast<u32>(blk.code.size());
+
+    Label no_budget;
+    e.AluMI(Alu::Cmp, Mem{R12, kLeft}, static_cast<i32>(blk.guest_insts));
+    e.Jcc(Cond::B, no_budget);
+
+    struct Slow { u32 inst; Label entry, back; u32 cur; u64 pc; };
+    std::vector<Slow> slow; // the helper calls of loads and stores, after the block's own code
+    slow.reserve(nvals);
+    std::vector<Label> stop_at(blk.guest_insts + 1), interp_stop_at(blk.guest_insts + 1), smc_at(blk.guest_insts + 1);
     std::vector<u64> smc_pc(blk.guest_insts + 1, 0);
-    std::vector<bool> used_stop(blk.guest_insts + 1, false), used_interp(blk.guest_insts + 1, false), used_smc(blk.guest_insts + 1, false);
     u32 cur = 0;
     u64 cur_pc = blk.pc;
     bool wrote = false; // the current guest instruction stores (natively or through the interpreter)
 
+    auto retire = [&](u32 n) { if (n) e.AluMI(Alu::Sub, Mem{R12, kLeft}, static_cast<i32>(n)); };
+    auto leave = [&] { e.JmpM(Mem{R12, kLeave}); };
+    auto go = [&](u64 pc) { // on to the block at a known PC
+        g.StorePc(pc);
+        retire(blk.guest_insts);
+        e.MovRI(RAX, reinterpret_cast<u64>(env.link(pc)));
+        e.JmpM(Mem{RAX, 0});
+    };
+
     for (u32 i = 0; i < nvals; ++i) {
         const Inst& x = blk.code[i];
         const bool w = x.ty != Ty::I32;
+        if (plan.skip[i]) continue;
         switch (x.op) {
         case Opc::GuestInst:
             if (wrote) { // self-modifying code: if the previous instruction wrote translated code, leave here
                 e.Load(RCX, Mem{R12, kCodeWritten}, 1);
                 e.Test(RCX, RCX, false);
                 e.Jcc(Cond::NE, smc_at[x.aux]);
-                used_smc[x.aux] = true;
                 smc_pc[x.aux] = x.imm;
                 wrote = false;
             }
             cur = x.aux; cur_pc = x.imm;
             break;
-        case Opc::Const: e.MovRI(RAX, x.imm); g.St(i, RAX); break;
-        case Opc::GetX: e.Load(RAX, Mem{RBX, XOff(x.aux)}, 8); g.St(i, RAX); break;
-        case Opc::SetX: g.Ld(RAX, x.a); e.Store(Mem{RBX, XOff(x.aux)}, RAX, 8); break;
-        case Opc::GetSP: e.Load(RAX, Mem{RBX, kSpOff}, 8); g.St(i, RAX); break;
-        case Opc::GetV: e.Load(RAX, Mem{RBX, VOff(x.aux, x.imm)}, 8); g.St(i, RAX); break;
-        case Opc::SetV: g.Ld(RAX, x.a); e.Store(Mem{RBX, VOff(x.aux, x.imm)}, RAX, 8); break;
-        case Opc::SetSP: g.Ld(RAX, x.a); e.Store(Mem{RBX, kSpOff}, RAX, 8); break;
-        case Opc::SetPC: g.Ld(RAX, x.a); e.Store(Mem{RBX, kPcOff}, RAX, 8); break;
-        case Opc::GetNZCV:
-            e.Load(RAX, Mem{RBX, kNOff}, 1); e.ShiftI(Shift::Shl, RAX, 3, false);
-            e.Load(RCX, Mem{RBX, kZOff}, 1); e.ShiftI(Shift::Shl, RCX, 2, false); e.AluRR(Alu::Or, RAX, RCX, false);
-            e.Load(RCX, Mem{RBX, kCOff}, 1); e.ShiftI(Shift::Shl, RCX, 1, false); e.AluRR(Alu::Or, RAX, RCX, false);
-            e.Load(RCX, Mem{RBX, kVOff}, 1); e.AluRR(Alu::Or, RAX, RCX, false);
-            g.St(i, RAX);
+        case Opc::Const: break; // made where it is used
+        case Opc::GetX: case Opc::GetSP: case Opc::GetV: {
+            const Reg d = g.Def(i, RAX);
+            e.Load(d, Mem{RBX, x.op == Opc::GetX ? XOff(x.aux) : x.op == Opc::GetSP ? kSpOff : VOff(x.aux, x.imm)}, 8);
+            g.Done(i, d);
             break;
+        }
+        case Opc::SetX: case Opc::SetSP: case Opc::SetPC: case Opc::SetV: {
+            const Mem at{RBX, x.op == Opc::SetX ? XOff(x.aux) : x.op == Opc::SetSP ? kSpOff : x.op == Opc::SetPC ? kPcOff : VOff(x.aux, x.imm)};
+            const size_t before = e.size();
+            if (g.IsConst(x.a) && Imm32(g.K(x.a))) e.StoreImm32(at, static_cast<i32>(g.K(x.a)), 8); else e.Store(at, g.Use(x.a, RAX), 8);
+            if (g.flags_at == before) g.flags_at = e.size(); // MOV keeps the flags
+            break;
+        }
+        case Opc::GetNZCV: { // the bytes n, z, c, v (0 or 1) to bits 3..0
+            const Reg d = g.Def(i, RAX);
+            e.Load(d, Mem{RBX, kNzcvOff}, 4);
+            e.ImulI(d, d, kSpread, false);
+            e.ShiftI(Shift::Shr, d, 24, false);
+            e.AluRI(Alu::And, d, 15, false);
+            g.Done(i, d);
+            break;
+        }
         case Opc::SetNZCV: {
-            g.Ld(RAX, x.a);
-            const i32 offs[4] = {kVOff, kCOff, kZOff, kNOff};
-            for (int k = 0; k < 4; ++k) {
-                e.MovRR(RCX, RAX, false);
-                if (k) e.ShiftI(Shift::Shr, RCX, static_cast<u8>(k), false);
-                e.AluRI(Alu::And, RCX, 1, false);
-                e.Store(Mem{RBX, offs[k]}, RCX, 1);
+            if (blk.code[x.a].op == Opc::Nzcv && plan.skip[x.a]) {
+                const u32 f = blk.code[x.a].a;
+                const Opc op = blk.code[f].op;
+                g.NeedFlags(f);
+                e.SetccM(Cond::S, Mem{RBX, kNzcvOff});
+                e.SetccM(Cond::E, Mem{RBX, kNzcvOff + 1});
+                if (op == Opc::LogicF) { e.StoreImm8(Mem{RBX, kNzcvOff + 2}, 0); e.StoreImm8(Mem{RBX, kNzcvOff + 3}, 0); }
+                else { e.SetccM(op == Opc::SubF ? Cond::AE : Cond::B, Mem{RBX, kNzcvOff + 2}); e.SetccM(Cond::O, Mem{RBX, kNzcvOff + 3}); }
+                g.FlagsOf(f); // nothing here changed them
+                break;
             }
+            if (g.IsConst(x.a)) {
+                const u32 k = static_cast<u32>(g.K(x.a));
+                e.StoreImm32(Mem{RBX, kNzcvOff}, static_cast<i32>((k >> 3 & 1) | (k >> 2 & 1) << 8 | (k >> 1 & 1) << 16 | (k & 1) << 24), 4);
+                break;
+            }
+            e.ImulI(RAX, g.Use(x.a, RAX), kSpread, false);
+            e.ShiftI(Shift::Shr, RAX, 3, false);
+            e.AluRI(Alu::And, RAX, 0x01010101, false);
+            e.Store(Mem{RBX, kNzcvOff}, RAX, 4);
             break;
         }
-        case Opc::Add: case Opc::Sub: case Opc::And: case Opc::Or: case Opc::Xor: {
-            static const Alu map[] = {Alu::Add, Alu::Sub, Alu::And, Alu::Or, Alu::Xor};
-            g.Ld(RAX, x.a); g.Ld(RCX, x.b);
-            e.AluRR(map[static_cast<int>(x.op) - static_cast<int>(Opc::Add)], RAX, RCX, w);
-            g.St(i, RAX);
+        case Opc::Add: { // LEA adds without a move first
+            const Reg d = g.Def(i, RAX);
+            const bool ra = !g.IsConst(x.a) && g.loc[x.a] != kNoReg;
+            if (w && ra && g.loc[x.a] != d) {
+                if (g.IsConst(x.b) && Imm32(g.K(x.b))) { e.Lea(d, Mem{g.loc[x.a], static_cast<i32>(g.K(x.b))}); g.Done(i, d); break; }
+                if (!g.IsConst(x.b) && g.loc[x.b] != kNoReg && g.loc[x.b] != d) { e.Lea(d, Mem{g.loc[x.a], 0, g.loc[x.b], 0}); g.Done(i, d); break; }
+            }
+            g.Binary(Alu::Add, d, x.a, x.b, w);
+            g.Done(i, d);
             break;
         }
-        case Opc::AndNot: g.Ld(RAX, x.a); g.Ld(RCX, x.b); e.Not(RCX, w); e.AluRR(Alu::And, RAX, RCX, w); g.St(i, RAX); break;
-        case Opc::Not: g.Ld(RAX, x.a); e.Not(RAX, w); if (!w) e.MovRR(RAX, RAX, false); g.St(i, RAX); break;
-        case Opc::Neg: g.Ld(RAX, x.a); e.Neg(RAX, w); g.St(i, RAX); break;
-        case Opc::Mul: g.Ld(RAX, x.a); g.Ld(RCX, x.b); e.Imul(RAX, RCX, w); g.St(i, RAX); break;
+        case Opc::Sub: case Opc::And: case Opc::Or: case Opc::Xor: {
+            static const Alu map[] = {Alu::Sub, Alu::And, Alu::Or, Alu::Xor};
+            const Reg d = g.Def(i, RAX);
+            g.Binary(map[static_cast<int>(x.op) - static_cast<int>(Opc::Sub)], d, x.a, x.b, w);
+            g.Done(i, d);
+            break;
+        }
+        case Opc::AndNot: { g.Ld(RCX, x.b); e.Not(RCX, w); const Reg a = g.Use(x.a, RAX); e.AluRR(Alu::And, RCX, a, w); const Reg d = g.Def(i, RCX); if (d != RCX) e.MovRR(d, RCX); g.Done(i, d); break; }
+        case Opc::Not: { const Reg d = g.Def(i, RAX); g.Ld(d, x.a); e.Not(d, w); g.Done(i, d); break; } // (32-bit forms clear the upper half)
+        case Opc::Neg: { const Reg d = g.Def(i, RAX); g.Ld(d, x.a); e.Neg(d, w); g.Done(i, d); break; }
+        case Opc::Mul: {
+            const Reg d = g.Def(i, RAX);
+            if (g.IsConst(x.b) && (!w || Imm32(g.K(x.b)))) e.ImulI(d, g.Use(x.a, RAX), static_cast<i32>(g.K(x.b)), w);
+            else { const Reg m = g.Use(x.b, RCX); if (m == d && (g.IsConst(x.a) || g.loc[x.a] != d)) e.Imul(d, g.Use(x.a, RAX), w); else { g.Ld(d, x.a); e.Imul(d, m, w); } }
+            g.Done(i, d);
+            break;
+        }
         case Opc::Shl: case Opc::Lshr: case Opc::Ashr: case Opc::Ror: {
             static const Shift map[] = {Shift::Shl, Shift::Shr, Shift::Sar, Shift::Ror};
-            g.Ld(RAX, x.a); g.Ld(RCX, x.b);
-            e.ShiftCl(map[static_cast<int>(x.op) - static_cast<int>(Opc::Shl)], RAX, w);
-            g.St(i, RAX);
+            const Shift op = map[static_cast<int>(x.op) - static_cast<int>(Opc::Shl)];
+            Reg d = g.Def(i, RAX);
+            if (g.IsConst(x.b)) { g.Ld(d, x.a); if (const u8 n = static_cast<u8>(g.K(x.b) & (w ? 63 : 31))) e.ShiftI(op, d, n, w); else if (!w) e.MovRR(d, d, false); g.Done(i, d); break; }
+            g.Ld(RCX, x.b);
+            g.Ld(RAX, x.a);
+            e.ShiftCl(op, RAX, w);
+            if (!w) e.MovRR(RAX, RAX, false); // (a shift by 0 leaves the upper half alone: it is zero already, but say so)
+            if (d != RAX) e.MovRR(d, RAX);
+            g.Done(i, d);
             break;
         }
-        case Opc::UMulHi: g.Ld(RAX, x.a); g.Ld(RCX, x.b); e.Mul(RCX); g.St(i, RDX); break;
-        case Opc::SMulHi: g.Ld(RAX, x.a); g.Ld(RCX, x.b); e.ImulRdx(RCX); g.St(i, RDX); break;
+        case Opc::UMulHi: case Opc::SMulHi: {
+            const Reg m = g.Use(x.b, RCX);
+            g.Ld(RAX, x.a);
+            if (x.op == Opc::UMulHi) e.Mul(m); else e.ImulRdx(m);
+            const Reg d = g.Def(i, RDX);
+            if (d != RDX) e.MovRR(d, RDX);
+            g.Done(i, d);
+            break;
+        }
         case Opc::UDiv: case Opc::SDiv: {
             // AArch64: x / 0 = 0; INT_MIN / -1 = INT_MIN (x86 would trap), and x / -1 = -x in general
             Label zero, done, minus1;
-            g.Ld(RAX, x.a); g.Ld(RCX, x.b);
+            g.Ld(RCX, x.b); g.Ld(RAX, x.a);
             e.Test(RCX, RCX, w);
             e.Jcc(Cond::E, zero);
             if (x.op == Opc::SDiv) {
@@ -223,147 +353,193 @@ std::string CompileX64(const Block& blk, const Helpers& helpers, Emitter& e) {
                 e.AluRR(Alu::Xor, RDX, RDX, false);
                 e.Div(RCX, w);
             }
-            if (!w) e.MovRR(RAX, RAX, false);
             e.Jmp(done);
-            if (x.op == Opc::SDiv) { e.Bind(minus1); e.Neg(RAX, w); if (!w) e.MovRR(RAX, RAX, false); e.Jmp(done); }
+            if (x.op == Opc::SDiv) { e.Bind(minus1); e.Neg(RAX, w); e.Jmp(done); }
             e.Bind(zero);
             e.AluRR(Alu::Xor, RAX, RAX, false);
             e.Bind(done);
-            g.St(i, RAX);
+            const Reg d = g.Def(i, RAX);
+            if (!w) e.MovRR(d, RAX, false); else if (d != RAX) e.MovRR(d, RAX);
+            g.Done(i, d);
             break;
         }
-        case Opc::SExt8: case Opc::SExt16: case Opc::SExt32:
-            g.Ld(RAX, x.a);
-            e.Movsx(RAX, RAX, x.op == Opc::SExt8 ? 1 : x.op == Opc::SExt16 ? 2 : 4);
-            if (!w) e.MovRR(RAX, RAX, false);
-            g.St(i, RAX);
+        case Opc::SExt8: case Opc::SExt16: case Opc::SExt32: {
+            const Reg d = g.Def(i, RAX);
+            e.Movsx(d, g.Use(x.a, RAX), x.op == Opc::SExt8 ? 1 : x.op == Opc::SExt16 ? 2 : 4);
+            if (!w) e.MovRR(d, d, false);
+            g.Done(i, d);
             break;
-        case Opc::ZExt8: g.Ld(RAX, x.a); e.Movzx8(RAX, RAX); g.St(i, RAX); break;
-        case Opc::ZExt16: g.Ld(RAX, x.a); e.Movzx16(RAX, RAX); g.St(i, RAX); break;
-        case Opc::ZExt32: g.Ld(RAX, x.a); e.MovRR(RAX, RAX, false); g.St(i, RAX); break;
-        case Opc::AddF: case Opc::SubF:
-            g.Ld(RAX, x.a); g.Ld(RCX, x.b);
-            e.AluRR(x.op == Opc::AddF ? Alu::Add : Alu::Sub, RAX, RCX, w);
-            g.St(i, RAX); // mov does not change the flags
-            g.PackFlags(x.op == Opc::AddF, false);
-            e.Store(g.Aux(i), RCX, 8);
+        }
+        case Opc::ZExt8: { const Reg d = g.Def(i, RAX); e.Movzx8(d, g.Use(x.a, RAX)); g.Done(i, d); break; }
+        case Opc::ZExt16: { const Reg d = g.Def(i, RAX); e.Movzx16(d, g.Use(x.a, RAX)); g.Done(i, d); break; }
+        case Opc::ZExt32: { const Reg d = g.Def(i, RAX); e.MovRR(d, g.Use(x.a, RAX), false); g.Done(i, d); break; }
+        case Opc::AddF: case Opc::SubF: {
+            const Reg d = g.Def(i, RAX);
+            if (plan.last[i] > i || g.flags[i] >= 0) {
+                g.Binary(x.op == Opc::AddF ? Alu::Add : Alu::Sub, d, x.a, x.b, w);
+                const bool store = g.loc[i] == kNoReg && g.slot[i] >= 0;
+                if (store) g.Done(i, d); // (MOV keeps the flags)
+                g.FlagsOf(i);
+                if (g.flags[i] >= 0) g.PackFlags(i);
+            }
             break;
-        case Opc::AdcF: case Opc::SbcF:
-            g.Ld(RAX, x.a); g.Ld(RCX, x.b); g.Ld(RDX, x.c);
+        }
+        case Opc::AdcF: case Opc::SbcF: {
+            g.Ld(RDX, x.c); g.Ld(RCX, x.b); g.Ld(RAX, x.a);
             if (x.op == Opc::SbcF) e.AluRI(Alu::Xor, RDX, 1, false); // x86 borrow = NOT carry
             e.Neg(RDX);                                              // CF = (RDX != 0)
             e.AluRR(x.op == Opc::AdcF ? Alu::Adc : Alu::Sbb, RAX, RCX, w);
-            g.St(i, RAX);
-            g.PackFlags(x.op == Opc::AdcF, false);
-            e.Store(g.Aux(i), RCX, 8);
+            const Reg d = g.Def(i, RAX);
+            if (d != RAX) e.MovRR(d, RAX);
+            g.Done(i, d);
+            if (g.flags[i] >= 0) g.PackFlags(i);
             break;
-        case Opc::LogicF:
-            g.Ld(RAX, x.a);
-            e.Test(RAX, RAX, w);
-            g.St(i, RAX);
-            g.PackFlags(true, true);
-            e.Store(g.Aux(i), RCX, 8);
+        }
+        case Opc::LogicF: {
+            const Reg a = g.Use(x.a, RAX), d = g.Def(i, a);
+            if (d != a) e.MovRR(d, a);
+            g.Done(i, d);
+            e.Test(d, d, w);
+            g.FlagsOf(i);
+            if (g.flags[i] >= 0) g.PackFlags(i);
             break;
-        case Opc::Nzcv: e.Load(RAX, g.Aux(x.a), 8); g.St(i, RAX); break;
-        case Opc::CondHolds:
-            g.Ld(RCX, x.a);
+        }
+        case Opc::Nzcv: { const Reg d = g.Def(i, RAX); e.Load(d, Gen::Slot(g.flags[x.a]), 8); g.Done(i, d); break; }
+        case Opc::CondHolds: {
+            const Reg v = g.Use(x.a, RCX), d = g.Def(i, RAX);
             e.MovRI(RAX, kCondTable[x.aux & 15]);
-            e.ShiftCl(Shift::Shr, RAX, false);
-            e.AluRI(Alu::And, RAX, 1, false);
-            g.St(i, RAX);
+            e.Bt(RAX, v, false);
+            e.Setcc(Cond::B, RAX);
+            e.Movzx8(d, RAX);
+            g.Done(i, d);
             break;
-        case Opc::Select:
-            g.Ld(RAX, x.b); g.Ld(RCX, x.c); g.Ld(RDX, x.a);
-            e.Test(RDX, RDX);
-            e.Cmov(Cond::E, RAX, RCX);
-            g.St(i, RAX);
+        }
+        case Opc::Select: {
+            const Cond c = g.Test(x.a); // the moves below keep the flags
+            g.Ld(RAX, x.c);
+            const Reg t = g.IsConst(x.b) || g.loc[x.b] == kNoReg ? RCX : g.loc[x.b];
+            if (t == RCX) g.Ld(RCX, x.b);
+            e.Cmov(c, RAX, t);
+            const Reg d = g.Def(i, RAX);
+            if (d != RAX) e.MovRR(d, RAX);
+            g.Done(i, d);
             break;
-        case Opc::Load: case Opc::Store: case Opc::Interp: {
-            if (x.op != Opc::Load) wrote = true;
-            if (x.op == Opc::Interp) {
-                e.MovRI(RAX, cur_pc);
-                e.Store(Mem{R12, kCurPc}, RAX, 8);
-                e.MovRI(RAX, x.imm); // by now the host address of the decoded instruction (or 0)
-                e.Store(Mem{R12, kCurInst}, RAX, 8);
-                e.MovRR(kArg[0], R12);
-                g.Call(reinterpret_cast<const void*>(helpers.interp));
-                e.Test(RAX, RAX);
-                e.Jcc(Cond::NE, interp_stop_at[cur]);
-                used_interp[cur] = true;
-                break;
-            }
-            // inline TLB fast path: hit if the page matches and the access stays inside the page
-            Label slow, done;
-            {
-                const unsigned size = 1u << x.aux;
-                g.Ld(RCX, x.a);                                   // guest address
-                e.MovRR(RDX, RCX);
-                e.ShiftI(Shift::Shr, RDX, 12);
-                e.AluRI(Alu::And, RDX, kTlbEntries - 1, false);
-                e.ShiftI(Shift::Shl, RDX, 4, false);             // 16-byte entries
-                e.AluRR(Alu::Add, RDX, R12);
-                e.MovRR(R8, RCX);
-                e.AluRI(Alu::And, R8, -4096);
-                const i32 tlb = x.op == Opc::Load ? kTlbRead : kTlbWrite;
-                e.AluRM(Alu::Cmp, R8, Mem{RDX, tlb});
-                e.Jcc(Cond::NE, slow);
-                e.MovRR(R9, RCX, false);
-                e.AluRI(Alu::And, R9, 0xFFF, false);
-                e.AluRI(Alu::Cmp, R9, static_cast<i32>(4096 - size), false);
-                e.Jcc(Cond::A, slow);                            // crosses into the next page
-                e.Load(R8, Mem{RDX, tlb + 8}, 8);
-                e.AluRR(Alu::Add, R8, R9);
-                if (x.op == Opc::Load) { e.Load(RAX, Mem{R8, 0}, size); g.St(i, RAX); }
-                else { g.Ld(RAX, x.b); e.Store(Mem{R8, 0}, RAX, size); }
-                e.Jmp(done);
-                e.Bind(slow);
-            }
+        }
+        case Opc::Interp:
+            wrote = true;
             e.MovRI(RAX, cur_pc);
             e.Store(Mem{R12, kCurPc}, RAX, 8);
+            e.MovRI(RAX, x.imm); // the host address of the decoded instruction (or 0)
+            e.Store(Mem{R12, kCurInst}, RAX, 8);
             e.MovRR(kArg[0], R12);
-            g.Ld(kArg[1], x.a);
+            g.Call(reinterpret_cast<const void*>(env.helpers.interp));
+            e.Test(RAX, RAX);
+            e.Jcc(Cond::NE, interp_stop_at[cur]);
+            break;
+        case Opc::Load: case Opc::Store: {
+            // the TLB: a hit if the page of the access's last byte is the one the entry of its first byte holds
+            if (x.op == Opc::Store) wrote = true;
+            slow.push_back({i, {}, {}, cur, cur_pc});
+            Slow& s = slow.back();
+            const i32 size = 1 << x.aux, tlb = x.op == Opc::Load ? kTlbRead : kTlbWrite;
+            const Reg a = g.Use(x.a, RCX);
+            e.MovRR(RDX, a, false);
+            e.ShiftI(Shift::Shr, RDX, 12, false);
+            e.Movzx8(RDX, RDX);
+            e.ShiftI(Shift::Shl, RDX, 4, false);
+            e.Lea(RAX, Mem{a, size - 1});
+            e.AluRI(Alu::And, RAX, -4096);
+            e.AluRM(Alu::Cmp, RAX, Mem{R12, tlb, RDX, 0});
+            e.Jcc(Cond::NE, s.entry);
+            e.Load(RDX, Mem{R12, tlb + 8, RDX, 0}, 8);
             if (x.op == Opc::Load) {
-                e.MovRI(kArg[2], x.aux);
-                g.Call(reinterpret_cast<const void*>(helpers.load));
+                const Reg d = g.Def(i, RAX);
+                e.Load(d, Mem{RDX, 0, a, 0}, static_cast<unsigned>(size));
+                e.Bind(s.back);
+                g.Done(i, d);
             } else {
-                g.Ld(kArg[2], x.b);
-                e.MovRI(kArg[3], x.aux);
-                g.Call(reinterpret_cast<const void*>(helpers.store));
+                e.Store(Mem{RDX, 0, a, 0}, g.Use(x.b, RAX), static_cast<unsigned>(size));
+                e.Bind(s.back);
             }
-            e.Load(RCX, Mem{R12, kStop}, 1);
-            e.Test(RCX, RCX, false);
-            e.Jcc(Cond::NE, stop_at[cur]);
-            used_stop[cur] = true;
-            if (x.op == Opc::Load) g.St(i, RAX);
-            e.Bind(done);
             break;
         }
         case Opc::Exit:
-            e.MovRI(RAX, blk.guest_insts);
-            e.Jmp(epilogue);
+            switch (plan.leave) {
+            case Plan::Unknown: retire(blk.guest_insts); leave(); break;
+            case Plan::Direct: go(plan.target); break;
+            case Plan::Either: {
+                Label other;
+                const Cond c = g.Test(blk.code[plan.exit_select].a);
+                e.Jcc(Not(c), other);
+                go(plan.target);
+                e.Bind(other);
+                go(plan.target_else);
+                break;
+            }
+            case Plan::Indirect: { // (SetPC has stored it)
+                if (!env.link_computed) { retire(blk.guest_insts); leave(); break; }
+                Label miss;
+                e.Load(RCX, Mem{RBX, kPcOff}, 8);
+                retire(blk.guest_insts);
+                e.MovRR(RAX, RCX, false);
+                e.ShiftI(Shift::Shl, RAX, 2, false);
+                e.AluRI(Alu::And, RAX, static_cast<i32>((kFastEntries - 1) * 16), false); // (pc >> 2) % entries, 16 bytes each
+                e.AluRM(Alu::Add, RAX, Mem{R12, kFast});
+                e.AluRM(Alu::Cmp, RCX, Mem{RAX, 0});
+                e.Jcc(Cond::NE, miss);
+                e.JmpM(Mem{RAX, 8});
+                e.Bind(miss);
+                leave();
+                break;
+            }
+            }
             break;
         }
+    }
+    for (Slow& s : slow) {
+        const Inst& x = blk.code[s.inst];
+        e.Bind(s.entry);
+        // the arguments: values in argument registers first, without losing the other one
+        const Reg want_a = kArg[1], want_v = kArg[2];
+        if (x.op == Opc::Store) {
+            const Reg a = g.IsConst(x.a) || g.loc[x.a] == kNoReg ? RCX : g.loc[x.a];
+            // RAX takes the value, then the address goes to its place, then the value
+            const Reg v = g.Use(x.b, RAX);
+            if (v != RAX) e.MovRR(RAX, v);
+            if (a == RCX) g.Ld(want_a, x.a); else if (a != want_a) e.MovRR(want_a, a);
+            e.MovRR(want_v, RAX);
+        } else g.Ld(want_a, x.a);
+        e.MovRI(RAX, s.pc);
+        e.Store(Mem{R12, kCurPc}, RAX, 8);
+        e.MovRR(kArg[0], R12);
+        e.MovRI(x.op == Opc::Load ? kArg[2] : kArg[3], x.aux);
+        g.Call(x.op == Opc::Load ? reinterpret_cast<const void*>(env.helpers.load) : reinterpret_cast<const void*>(env.helpers.store));
+        e.Load(RCX, Mem{R12, kStop}, 1);
+        e.Test(RCX, RCX, false);
+        e.Jcc(Cond::NE, stop_at[s.cur]);
+        if (x.op == Opc::Load) if (const Reg d = g.Def(s.inst, RAX); d != RAX) e.MovRR(d, RAX);
+        e.Jmp(s.back);
     }
     // early exits: a fault stops before instruction k (k retired); an interpreter stop returns n:
     // n - 1 further instructions retired (the interpreted one, if it completed)
     for (u32 k = 0; k <= blk.guest_insts; ++k) {
-        if (used_stop[k]) { e.Bind(stop_at[k]); e.MovRI(RAX, k); e.Jmp(epilogue); }
-        if (used_interp[k]) { e.Bind(interp_stop_at[k]); e.AluRI(Alu::Add, RAX, static_cast<i32>(k) - 1); e.Jmp(epilogue); }
-        if (used_smc[k]) { // k instructions retired; continue at instruction k (retranslated)
+        if (!stop_at[k].fixups.empty()) { e.Bind(stop_at[k]); retire(k); leave(); }
+        if (!interp_stop_at[k].fixups.empty()) {
+            e.Bind(interp_stop_at[k]);
+            e.AluRI(Alu::Add, RAX, static_cast<i32>(k) - 1);
+            e.AluMR(Alu::Sub, Mem{R12, kLeft}, RAX);
+            leave();
+        }
+        if (!smc_at[k].fixups.empty()) { // k instructions retired; continue at instruction k (retranslated)
             e.Bind(smc_at[k]);
-            e.MovRI(RAX, smc_pc[k]);
-            e.Store(Mem{RBX, kPcOff}, RAX, 8);
-            e.MovRI(RAX, k);
-            e.Jmp(epilogue);
+            g.StorePc(smc_pc[k]);
+            retire(k);
+            leave();
         }
     }
-    e.Bind(epilogue);
-    e.AluRI(Alu::Add, RSP, static_cast<i32>(frame)); // frame <= 64 MiB fits an imm32
-    for (Reg r : {R15, R14, R13, R12, RBX, RBP}) e.Pop(r);
-    e.Ret();
-    for (u32 k = 0; k <= blk.guest_insts; ++k)
-        if (!stop_at[k].fixups.empty() || !interp_stop_at[k].fixups.empty() || !smc_at[k].fixups.empty()) return "internal: unbound exit label";
-    return "";
+    e.Bind(no_budget); // nothing done; the PC is this block's already
+    leave();
+    return g.ok ? "" : "internal: a condition the host cannot test";
 }
 
 } // namespace nexus::jit

@@ -12,14 +12,20 @@ void Emitter::Rex(bool w, unsigned reg, unsigned base, bool force) {
     if (r != 0x40 || force) B(r);
 }
 
+void Emitter::RexM(bool w, unsigned reg, const Mem& m, bool force) {
+    const u8 r = static_cast<u8>(0x40 | (w ? 8 : 0) | ((reg & 8) ? 4 : 0) | ((m.index & 8) ? 2 : 0) | ((m.base & 8) ? 1 : 0));
+    if (r != 0x40 || force) B(r);
+}
+
 void Emitter::ModMem(unsigned reg, Mem m) {
     const unsigned b = m.base & 7;
     unsigned mod;
     if (m.disp == 0 && b != 5) mod = 0;
     else if (m.disp >= -128 && m.disp <= 127) mod = 1;
     else mod = 2;
-    B(static_cast<u8>((mod << 6) | ((reg & 7) << 3) | b));
-    if (b == 4) B(0x24); // SIB: base = rsp/r12, no index
+    const bool sib = b == 4 || m.index != RSP; // (a base of RSP or R12 needs one; index 4 = none)
+    B(static_cast<u8>((mod << 6) | ((reg & 7) << 3) | (sib ? 4 : b)));
+    if (sib) B(static_cast<u8>(m.scale << 6 | (m.index & 7) << 3 | b));
     if (mod == 1) B(static_cast<u8>(static_cast<i8>(m.disp)));
     else if (mod == 2) D32(static_cast<u32>(m.disp));
 }
@@ -35,16 +41,16 @@ void Emitter::MovRI(Reg d, u64 imm) {
 
 void Emitter::Load(Reg d, Mem m, unsigned bytes) {
     switch (bytes) {
-    case 1: Rex(false, d, m.base); B(0x0F); B(0xB6); break; // movzx r32, byte
-    case 2: Rex(false, d, m.base); B(0x0F); B(0xB7); break; // movzx r32, word
-    case 4: Rex(false, d, m.base); B(0x8B); break;
-    default: Rex(true, d, m.base); B(0x8B); break;
+    case 1: RexM(false, d, m); B(0x0F); B(0xB6); break; // movzx r32, byte
+    case 2: RexM(false, d, m); B(0x0F); B(0xB7); break; // movzx r32, word
+    case 4: RexM(false, d, m); B(0x8B); break;
+    default: RexM(true, d, m); B(0x8B); break;
     }
     ModMem(d, m);
 }
 
 void Emitter::LoadSx(Reg d, Mem m, unsigned bytes) {
-    Rex(true, d, m.base);
+    RexM(true, d, m);
     if (bytes == 1) { B(0x0F); B(0xBE); }
     else if (bytes == 2) { B(0x0F); B(0xBF); }
     else B(0x63); // movsxd
@@ -53,22 +59,22 @@ void Emitter::LoadSx(Reg d, Mem m, unsigned bytes) {
 
 void Emitter::Store(Mem m, Reg s, unsigned bytes) {
     switch (bytes) {
-    case 1: Rex(false, s, m.base, s >= 4); B(0x88); break;
-    case 2: B(0x66); Rex(false, s, m.base); B(0x89); break;
-    case 4: Rex(false, s, m.base); B(0x89); break;
-    default: Rex(true, s, m.base); B(0x89); break;
+    case 1: RexM(false, s, m, s >= 4); B(0x88); break;
+    case 2: B(0x66); RexM(false, s, m); B(0x89); break;
+    case 4: RexM(false, s, m); B(0x89); break;
+    default: RexM(true, s, m); B(0x89); break;
     }
     ModMem(s, m);
 }
 
 void Emitter::StoreImm32(Mem m, i32 imm, unsigned bytes) {
-    Rex(bytes == 8, 0, m.base);
+    RexM(bytes == 8, 0, m);
     B(0xC7);
     ModMem(0, m);
     D32(static_cast<u32>(imm));
 }
 
-void Emitter::Lea(Reg d, Mem m) { Rex(true, d, m.base); B(0x8D); ModMem(d, m); }
+void Emitter::Lea(Reg d, Mem m) { RexM(true, d, m); B(0x8D); ModMem(d, m); }
 void Emitter::Movzx8(Reg d, Reg s) { Rex(false, d, s, s >= 4); B(0x0F); B(0xB6); ModRR(d, s); }
 void Emitter::Movzx16(Reg d, Reg s) { Rex(false, d, s); B(0x0F); B(0xB7); ModRR(d, s); }
 void Emitter::Movsx(Reg d, Reg s, unsigned from) {
@@ -91,7 +97,21 @@ void Emitter::AluRI(Alu op, Reg d, i32 imm, bool w) {
     if (imm >= -128 && imm <= 127) { B(0x83); ModRR(static_cast<u8>(op), d); B(static_cast<u8>(static_cast<i8>(imm))); }
     else { B(0x81); ModRR(static_cast<u8>(op), d); D32(static_cast<u32>(imm)); }
 }
-void Emitter::AluRM(Alu op, Reg d, Mem m, bool w) { Rex(w, d, m.base); B(static_cast<u8>(static_cast<u8>(op) * 8 + 3)); ModMem(d, m); }
+void Emitter::AluRM(Alu op, Reg d, Mem m, bool w) { RexM(w, d, m); B(static_cast<u8>(static_cast<u8>(op) * 8 + 3)); ModMem(d, m); }
+void Emitter::AluMR(Alu op, Mem m, Reg s, bool w) { RexM(w, s, m); B(static_cast<u8>(static_cast<u8>(op) * 8 + 1)); ModMem(s, m); }
+void Emitter::StoreImm8(Mem m, u8 imm) { RexM(false, 0, m); B(0xC6); ModMem(0, m); B(imm); }
+void Emitter::AluMI(Alu op, Mem m, i32 imm, bool w) {
+    const bool short_form = imm >= -128 && imm <= 127;
+    RexM(w, 0, m);
+    B(short_form ? 0x83 : 0x81);
+    ModMem(static_cast<u8>(op), m);
+    if (short_form) B(static_cast<u8>(static_cast<i8>(imm))); else D32(static_cast<u32>(imm));
+}
+void Emitter::TestI(Reg a, i32 imm, bool w) {
+    if (a == RAX) { Rex(w, 0, a); B(0xA9); } else { Rex(w, 0, a); B(0xF7); ModRR(0, a); }
+    D32(static_cast<u32>(imm));
+}
+void Emitter::Bt(Reg bits, Reg index, bool w) { Rex(w, index, bits); B(0x0F); B(0xA3); ModRR(index, bits); }
 void Emitter::Test(Reg a, Reg b, bool w) { Rex(w, b, a); B(0x85); ModRR(b, a); }
 void Emitter::Not(Reg r, bool w) { Rex(w, 0, r); B(0xF7); ModRR(2, r); }
 void Emitter::Neg(Reg r, bool w) { Rex(w, 0, r); B(0xF7); ModRR(3, r); }
@@ -102,11 +122,17 @@ void Emitter::ShiftI(Shift op, Reg r, u8 amount, bool w) {
     else { B(0xC1); ModRR(static_cast<u8>(op), r); B(amount); }
 }
 void Emitter::Imul(Reg d, Reg s, bool w) { Rex(w, d, s); B(0x0F); B(0xAF); ModRR(d, s); }
+void Emitter::ImulI(Reg d, Reg s, i32 imm, bool w) {
+    const bool short_form = imm >= -128 && imm <= 127;
+    Rex(w, d, s); B(short_form ? 0x6B : 0x69); ModRR(d, s);
+    if (short_form) B(static_cast<u8>(static_cast<i8>(imm))); else D32(static_cast<u32>(imm));
+}
 void Emitter::Mul(Reg s, bool w) { Rex(w, 0, s); B(0xF7); ModRR(4, s); }
 void Emitter::ImulRdx(Reg s, bool w) { Rex(w, 0, s); B(0xF7); ModRR(5, s); }
 void Emitter::Bswap(Reg r, bool w) { Rex(w, 0, r); B(0x0F); B(static_cast<u8>(0xC8 | (r & 7))); }
 void Emitter::Bsr(Reg d, Reg s, bool w) { Rex(w, d, s); B(0x0F); B(0xBD); ModRR(d, s); }
 void Emitter::Setcc(Cond c, Reg d) { Rex(false, 0, d, d >= 4); B(0x0F); B(static_cast<u8>(0x90 | static_cast<u8>(c))); ModRR(0, d); }
+void Emitter::SetccM(Cond c, Mem m) { RexM(false, 0, m); B(0x0F); B(static_cast<u8>(0x90 | static_cast<u8>(c))); ModMem(0, m); }
 void Emitter::Cmov(Cond c, Reg d, Reg s, bool w) { Rex(w, d, s); B(0x0F); B(static_cast<u8>(0x40 | static_cast<u8>(c))); ModRR(d, s); }
 void Emitter::Cqo() { B(0x48); B(0x99); }
 void Emitter::Cdq() { B(0x99); }
@@ -131,6 +157,7 @@ void Emitter::Bind(Label& l) {
 }
 void Emitter::CallR(Reg r) { Rex(false, 0, r); B(0xFF); ModRR(2, r); }
 void Emitter::JmpR(Reg r) { Rex(false, 0, r); B(0xFF); ModRR(4, r); }
+void Emitter::JmpM(Mem m) { RexM(false, 0, m); B(0xFF); ModMem(4, m); }
 void Emitter::Ret() { B(0xC3); }
 void Emitter::Push(Reg r) { Rex(false, 0, r); B(static_cast<u8>(0x50 | (r & 7))); }
 void Emitter::Pop(Reg r) { Rex(false, 0, r); B(static_cast<u8>(0x58 | (r & 7))); }

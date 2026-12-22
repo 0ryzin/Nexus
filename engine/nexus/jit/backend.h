@@ -1,17 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // NEXUS recompiler: what every back end shares: the generated function's signature, the helpers it calls
 // and the context it works on.
-// The generated function is  u64 block(cpu::State* state, JitContext* ctx)  and returns the number of
-// guest instructions retired; if it stopped early, ctx->halt says why (ctx->halt.reason == None means
-// an interpreted instruction changed the PC and the block simply left).
+//
+// A block has no frame of its own. The Jit enters generated code through one stub, made once:
+//   void enter(cpu::State* state, JitContext* ctx, const void* block)
+// which saves the registers the host's convention wants kept, makes the frame every block shares and jumps to
+// the block. A block that finds its guest instructions exceed ctx->left leaves at once, with nothing done. One that
+// ends subtracts what it retired from ctx->left, has stored the guest's PC, and goes on in the next block
+// directly where that is known: through a Link for a constant target, through ctx->fast for a computed one.
+// Otherwise it leaves through ctx->leave, the stub's end. If it stopped early, ctx->halt says why
+// (ctx->halt.reason == None: the Jit looks up the block at the PC and goes on).
 #pragma once
+#include <functional>
+
 #include "cpu/a64_interp.h"
 #include "jit/ir.h"
 
 namespace nexus::jit {
 
 struct JitContext;
-using BlockFn = u64 (*)(cpu::State*, JitContext*);
+using EnterFn = void (*)(cpu::State*, JitContext*, const void* block);
+
+// Where a jump from one block to another goes: the target's code, or ctx->leave while it has none (not translated
+// yet, or dropped). Generated code jumps through it, so dropping a block never changes code.
+struct Link { const void* code = nullptr; };
 
 // Helpers called by generated code (implemented by the Jit, jit.cpp).
 struct Helpers {
@@ -20,12 +32,28 @@ struct Helpers {
     u64 (*interp)(JitContext*);                                // 0: continue; n > 0: stop, n - 1 more retired
 };
 
+// What a back end asks the Jit for while it generates a block.
+struct BlockEnv {
+    Helpers helpers;
+    std::function<const Link*(u64 pc)> link; // the Link for a constant target in the block's execution state
+    // a computed target is looked up in ctx->fast at (pc >> 2) % kFastEntries with the PC as its key (AArch64;
+    // AArch32 blocks leave instead)
+    bool link_computed = true;
+};
+constexpr u32 kFrameSlots = 256; // 8-byte stack slots a block may use
+
 // Software TLB: guest page -> host page, filled by the load/store helpers. A write entry is never
 // created for a page that holds translated code, so stores to code always take the watched path.
 struct TlbEntry {
     u64 page = ~u64{0}; // guest page address (4 KiB aligned); ~0 = empty
-    u8* host = nullptr;
+    u64 offset = 0;     // host address = guest address + offset
 };
+// The blocks by guest PC, for computed branches: direct-mapped by the PC.
+struct FastEntry {
+    u64 key = ~u64{0};
+    const void* code = nullptr;
+};
+constexpr unsigned kFastEntries = 4096;
 constexpr unsigned kTlbEntries = 256;
 
 struct JitContext {
@@ -34,6 +62,9 @@ struct JitContext {
     const cpu::Inst* cur_inst = nullptr; // Interp: the decoded instruction, or null to fetch it
     u8 stop = 0;                // set by load/store helpers when the block must stop
     u8 code_written = 0;        // a write hit a page with translated code: leave at the next instruction boundary
+    u64 left = 0;               // guest instructions that may still run
+    const void* leave = nullptr; // the way out of generated code
+    FastEntry* fast = nullptr;  // kFastEntries of them
     cpu::HaltInfo halt;         // why it stopped
     TlbEntry tlb_read[kTlbEntries];
     TlbEntry tlb_write[kTlbEntries];

@@ -154,6 +154,21 @@ void SmcTests() {
 // 5. the write fast path (TLB) of a page must be revoked when code on that page is translated:
 //    a loop writes data into page B (filling the write TLB), then calls code on page B, then
 //    patches that code through the same store instruction, then calls it again
+// A store with writeback that changes translated code, its base overwritten later in the same block: the block leaves
+// right after the store, with the base updated.
+void SmcWritebackTest() {
+    //   str w1, [x2, #4]!  ; (writes over the third instruction)  add x3, x3, #1 ; mov x2, #0 -> brk ; brk
+    const std::vector<u32> code = {0xB8004C41, 0x91000463, 0xD2800002, 0xD4200000};
+    Pair p;
+    p.Load(code);
+    State s;
+    s.pc = kBase;
+    s.x[1] = 0xD4200000;
+    s.x[2] = kBase + 4;
+    p.Set(s);
+    const std::string d = p.Run(100);
+    CHECK(d.empty() && p.j.state().x[2] == kBase + 8, "writeback of a store into its own block: %s (x2 = %llx)", d.c_str(), (unsigned long long)p.j.state().x[2]);
+}
 void SmcAfterTlbTest() {
     Pair p;
     const u64 B = kBase + 0x2000;
@@ -281,6 +296,7 @@ int main(int argc, char** argv) {
     EdgeTests();
     SmcTests();
     SmcAfterTlbTest();
+    SmcWritebackTest();
     BudgetTests();
     HighPcTest();
     A32Tests();

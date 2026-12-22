@@ -12,10 +12,12 @@ namespace nexus::jit::x64 {
 
 enum Reg : u8 { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 };
 
-// [base + disp]
+// [base + disp], or [base + (index << scale) + disp] (the index is never RSP, which stands for none)
 struct Mem {
     Reg base;
     i32 disp = 0;
+    Reg index = RSP;
+    u8 scale = 0;
 };
 
 enum class Alu : u8 { Add = 0, Or = 1, Adc = 2, Sbb = 3, And = 4, Sub = 5, Xor = 6, Cmp = 7 };
@@ -39,6 +41,7 @@ public:
     void Load(Reg d, Mem m, unsigned bytes);          // zero-extending load of 1/2/4/8 bytes
     void LoadSx(Reg d, Mem m, unsigned bytes);        // sign-extending load of 1/2/4 bytes into 64 bits
     void Store(Mem m, Reg s, unsigned bytes);         // store the low 1/2/4/8 bytes
+    void SetccM(Cond c, Mem m);                       // store 0 or 1, one byte
     void StoreImm32(Mem m, i32 imm, unsigned bytes);  // store a (sign-extended) immediate, 4 or 8 bytes
     void Lea(Reg d, Mem m);
     void Movzx8(Reg d, Reg s);                        // d = zero-extend low byte of s (32-bit form)
@@ -49,12 +52,18 @@ public:
     void AluRR(Alu op, Reg d, Reg s, bool w = true);
     void AluRI(Alu op, Reg d, i32 imm, bool w = true);
     void AluRM(Alu op, Reg d, Mem m, bool w = true);  // d op= [m]
+    void AluMR(Alu op, Mem m, Reg s, bool w = true);  // [m] op= s
+    void StoreImm8(Mem m, u8 imm);
+    void AluMI(Alu op, Mem m, i32 imm, bool w = true); // [m] op= imm
     void Test(Reg a, Reg b, bool w = true);
+    void TestI(Reg a, i32 imm, bool w = true);
+    void Bt(Reg bits, Reg index, bool w = true);      // CF = bit `index` of `bits`
     void Not(Reg r, bool w = true);
     void Neg(Reg r, bool w = true);
     void ShiftCl(Shift op, Reg r, bool w = true);
     void ShiftI(Shift op, Reg r, u8 amount, bool w = true);
     void Imul(Reg d, Reg s, bool w = true);           // d *= s (low half)
+    void ImulI(Reg d, Reg s, i32 imm, bool w = true); // d = s * imm (low half)
     void Mul(Reg s, bool w = true);                   // rdx:rax = rax * s (unsigned)
     void ImulRdx(Reg s, bool w = true);               // rdx:rax = rax * s (signed, one-operand form)
     void Bswap(Reg r, bool w = true);
@@ -72,6 +81,7 @@ public:
     void Bind(Label& l);
     void CallR(Reg r);
     void JmpR(Reg r);
+    void JmpM(Mem m);
     void Ret();
     void Push(Reg r);
     void Pop(Reg r);
@@ -80,6 +90,7 @@ private:
     void B(u8 v) { buf_.push_back(v); }
     void D32(u32 v) { for (int i = 0; i < 4; ++i) B(static_cast<u8>(v >> (8 * i))); }
     void Rex(bool w, unsigned reg, unsigned base, bool force = false);
+    void RexM(bool w, unsigned reg, const Mem& m, bool force = false);
     void ModRR(unsigned reg, unsigned rm) { B(static_cast<u8>(0xC0 | ((reg & 7) << 3) | (rm & 7))); }
     void ModMem(unsigned reg, Mem m);
     void Rel32To(Label& l);

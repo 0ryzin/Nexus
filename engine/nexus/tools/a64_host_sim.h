@@ -32,12 +32,13 @@ struct A64HostSim {
         std::printf("FAIL simulated ARM64 host: %s%s%s\n", what, h && h->what ? " " : "", h && h->what ? h->what : "");
         std::exit(1);
     }
-    u64 Run(jit::BlockFn fn, cpu::State* state, jit::JitContext* ctx, const jit::Helpers& helpers) {
+    void Run(jit::EnterFn fn, cpu::State* state, jit::JitContext* ctx, const void* block, const jit::Helpers& helpers) {
         constexpr u64 kReturn = 0xFFFFFFFFF000; // the caller's address
         cpu::State& s = cpu.state();
         for (u64 i = 0; i < 31; ++i) s.x[i] = 0xBAD0000000000000u + i;
         s.x[0] = reinterpret_cast<u64>(state);
         s.x[1] = reinterpret_cast<u64>(ctx);
+        s.x[2] = reinterpret_cast<u64>(block);
         s.x[30] = kReturn;
         const u64 sp = reinterpret_cast<u64>(stack.data() + stack.size() - 64) & ~u64{15};
         s.sp = sp;
@@ -64,14 +65,13 @@ struct A64HostSim {
         }
         for (int i = 18; i < 30; ++i) if (s.x[i] != before.x[i]) Die("a callee-saved register (or X18) was changed");
         if (s.sp != sp) Die("the stack pointer was not restored");
-        return s.x[0];
     }
 };
 
 inline void UseA64HostSim(jit::JitOptions& o) {
     static const auto sim = std::make_shared<A64HostSim>();
     o.isa = jit::HostIsa::A64;
-    o.run_block = [](jit::BlockFn fn, cpu::State* s, jit::JitContext* c, const jit::Helpers& h) { return sim->Run(fn, s, c, h); };
+    o.run_block = [](jit::EnterFn fn, cpu::State* s, jit::JitContext* c, const void* block, const jit::Helpers& h) { sim->Run(fn, s, c, block, h); };
 }
 
 } // namespace nexus

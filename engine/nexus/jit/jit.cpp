@@ -33,6 +33,8 @@ cpu::HaltInfo FaultInfo(GuestMemory& mem, u64 pc, MemFault f, u64 addr, Access a
 Jit::Jit(GuestMemory& mem, const JitOptions& opt) : mem_(mem), opt_(opt), interp_(watch_), arena_(opt.code_capacity) {
     dump_ir_ = std::getenv("NEXUS_JIT_DUMP") != nullptr; // diagnostics: print every block's IR to stderr
     ctx_.owner = this;
+    ctx_.fast = fast_.data();
+    MakeStub();
     interp_.read_counter = [this]() -> u64 { return read_counter ? read_counter() : interp_.state().cntvct_el0; };
     interp_.on_icache_invalidate = [this](u64 addr) {
         InvalidateRange(addr & ~u64{63}, 64); // IC IVAU works on one cache line (64 bytes on the A57)
@@ -43,6 +45,34 @@ Jit::Jit(GuestMemory& mem, const JitOptions& opt) : mem_(mem), opt_(opt), interp
 }
 
 Jit::~Jit() = default;
+
+void Jit::MakeStub() {
+    size_t leave = 0;
+    const void* code = nullptr;
+    if (opt_.isa == HostIsa::X64) {
+        x64::Emitter e;
+        StubX64(e, leave);
+        code = arena_.Commit(e.code().data(), e.code().size());
+    } else if (opt_.isa == HostIsa::A64) {
+        a64::Emitter e;
+        StubA64(e, leave);
+        code = arena_.Commit(reinterpret_cast<const u8*>(e.code().data()), e.code().size() * 4);
+    }
+    enter_ = reinterpret_cast<EnterFn>(const_cast<void*>(code));
+    no_link_.code = ctx_.leave = code ? static_cast<const u8*>(code) + leave : nullptr;
+    // an empty entry leads out: a computed branch to ~0 finds one
+    for (FastEntry& fe : fast_) fe = {~u64{0}, ctx_.leave};
+}
+
+const Link* Jit::LinkTo(u64 key) {
+    std::unique_ptr<Link>& l = links_[key];
+    if (!l) {
+        l = std::make_unique<Link>();
+        const auto it = cache_.find(key);
+        l->code = it != cache_.end() ? it->second : ctx_.leave;
+    }
+    return l.get();
+}
 
 MemFault Jit::Watch::Write(u64 addr, const void* src, size_t n) {
     const MemFault f = j_.mem_.Write(addr, src, n);
@@ -70,7 +100,7 @@ void Jit::FillTlb(u64 addr, bool write) {
     if (!host) return;
     TlbEntry& e = (write ? ctx_.tlb_write : ctx_.tlb_read)[static_cast<unsigned>(page >> 12) & (kTlbEntries - 1)];
     e.page = page;
-    e.host = host;
+    e.offset = reinterpret_cast<u64>(host) - page;
 }
 
 cpu::HaltInfo Jit::MakeFault(u64 pc, MemFault f, u64 addr, Access a) {
@@ -152,11 +182,11 @@ bool Jit::HostSupported() {
     return kHostIsa != HostIsa::None;
 }
 
-const Jit::Compiled* Jit::Lookup(u64 key) {
-    if (opt_.isa == HostIsa::None) return nullptr;
+const void* Jit::Lookup(u64 key) {
+    if (!enter_) return nullptr;
     FastEntry& fe = fast_[FastIndex(key)];
-    if (fe.c && fe.pc == key) { ++stats_.cache_hits; return fe.c; } // (an empty entry may carry any key)
-    if (auto it = cache_.find(key); it != cache_.end()) { ++stats_.cache_hits; fe = {key, &it->second}; return &it->second; }
+    if (fe.key == key) { ++stats_.cache_hits; return fe.code; } // (no key is ~0, an empty entry's)
+    if (auto it = cache_.find(key); it != cache_.end()) { ++stats_.cache_hits; fe = {key, it->second}; return it->second; }
     ++stats_.cache_misses;
     const auto t0 = std::chrono::steady_clock::now();
     const bool a32 = (key >> 62) & 1;
@@ -179,16 +209,20 @@ const Jit::Compiled* Jit::Lookup(u64 key) {
             decoded_pool_.push_back(b.decoded[x.imm - 1]);
             x.imm = reinterpret_cast<u64>(&decoded_pool_.back());
         }
-    const Helpers h{&Jit::HLoad, &Jit::HStore, &Jit::HInterp};
+    BlockEnv env;
+    env.helpers = {&Jit::HLoad, &Jit::HStore, &Jit::HInterp};
+    // an address with a high bit set would alias another key: it leaves, and the interpreter reports the fetch
+    env.link = [&](u64 target) { return a32 ? LinkTo((target & 0xFFFFFFFFu) | (key & u64{3} << 61)) : target >> 61 ? &no_link_ : LinkTo(target); };
+    env.link_computed = !a32;
     const void* code = nullptr;
     size_t bytes = 0;
     if (opt_.isa == HostIsa::X64) {
         x64::Emitter e;
-        if (!CompileX64(b, h, e).empty()) return nullptr;
+        if (!CompileX64(b, env, e).empty()) return nullptr;
         code = arena_.Commit(e.code().data(), bytes = e.code().size());
     } else {
         a64::Emitter e;
-        if (!CompileA64(b, h, e).empty()) return nullptr;
+        if (!CompileA64(b, env, e).empty()) return nullptr;
         code = arena_.Commit(reinterpret_cast<const u8*>(e.code().data()), bytes = e.code().size() * 4);
     }
     if (!code) {
@@ -200,7 +234,6 @@ const Jit::Compiled* Jit::Lookup(u64 key) {
     stats_.ir_insts += b.code.size();
     stats_.host_bytes += bytes;
     stats_.compile_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    Compiled c{reinterpret_cast<BlockFn>(const_cast<void*>(code)), b.guest_insts};
     // A block never crosses a page, except an AArch32 block's first instruction when it straddles
     // one (run by the interpreter): register every page the block's bytes touch.
     const u64 last = a32 ? std::min<u64>(pc + 3, 0xFFFFFFFFu) : pc;
@@ -208,9 +241,23 @@ const Jit::Compiled* Jit::Lookup(u64 key) {
         by_page_[p].push_back(key);
         FlushTlbPage(p << 12); // the page now holds code: drop its write fast path
     }
-    const Compiled* stored = &cache_.emplace(key, c).first->second;
-    fast_[FastIndex(key)] = {key, stored};
-    return stored;
+    cache_[key] = code;
+    fast_[FastIndex(key)] = {key, code};
+    if (const auto l = links_.find(key); l != links_.end()) l->second->code = code; // blocks that go here now go directly
+    return code;
+}
+
+void Jit::Forget(u64 key) {
+    cache_.erase(key);
+    FastEntry& fe = fast_[FastIndex(key)];
+    if (fe.key == key) fe = {~u64{0}, ctx_.leave};
+    if (const auto l = links_.find(key); l != links_.end()) l->second->code = ctx_.leave;
+}
+void Jit::Clear() {
+    cache_.clear();
+    by_page_.clear();
+    for (FastEntry& fe : fast_) fe = {~u64{0}, ctx_.leave};
+    for (auto& [key, l] : links_) l->code = ctx_.leave;
 }
 
 void Jit::InvalidateRange(u64 addr, u64 size) {
@@ -220,11 +267,7 @@ void Jit::InvalidateRange(u64 addr, u64 size) {
         FlushTlbPage(p << 12); // unmapped / reprotected / rewritten: the host pointer must be re-checked
         auto it = by_page_.find(p);
         if (it == by_page_.end()) continue;
-        for (u64 key : it->second) {
-            cache_.erase(key);
-            FastEntry& fe = fast_[FastIndex(key)];
-            if (fe.pc == key) fe = FastEntry{};
-        }
+        for (u64 key : it->second) Forget(key);
         stats_.invalidations += it->second.size();
         by_page_.erase(it);
     }
@@ -233,9 +276,7 @@ void Jit::InvalidateRange(u64 addr, u64 size) {
 void Jit::InvalidateAll() {
     for (unsigned i = 0; i < kTlbEntries; ++i) ctx_.tlb_read[i] = ctx_.tlb_write[i] = TlbEntry{};
     stats_.invalidations += cache_.size();
-    cache_.clear();
-    by_page_.clear();
-    for (auto& fe : fast_) fe = FastEntry{};
+    Clear();
     reset_pending_ = true; // the arena is reset outside of block execution
 }
 
@@ -250,10 +291,10 @@ cpu::HaltInfo Jit::Run(u64 max_steps) {
     u64 left = max_steps;
     while (left > 0) {
         if (reset_pending_) {
-            cache_.clear();
-            by_page_.clear();
-            for (auto& fe : fast_) fe = FastEntry{};
+            Clear();
             arena_.Reset();
+            links_.clear();
+            MakeStub();
             decoded_pool_.clear(); // no code that refers to it remains
             ++stats_.arena_resets;
             reset_pending_ = false;
@@ -263,20 +304,25 @@ cpu::HaltInfo Jit::Run(u64 max_steps) {
         // An AArch64 PC with any of bits 63..61 set cannot be a key (and cannot be fetched: those are
         // never mapped); the interpreter reports it.
         const bool enter = st.aarch32 ? st.itstate == 0 : (st.pc >> 61) == 0;
-        const Compiled* c = enter ? Lookup(Key(st)) : nullptr;
-        if (!c || c->insts > left) { // no translation, or not enough budget left for the whole block
+        const void* code = enter ? Lookup(Key(st)) : nullptr;
+        u64 done = 0;
+        if (code) {
+            ctx_.stop = 0;
+            ctx_.code_written = 0;
+            ctx_.halt = cpu::HaltInfo{};
+            ctx_.left = left;
+            ++stats_.block_runs;
+            if (opt_.run_block) opt_.run_block(enter_, &state(), &ctx_, code, {&Jit::HLoad, &Jit::HStore, &Jit::HInterp}); else enter_(&state(), &ctx_, code);
+            done = left - ctx_.left;
+            count_ += done;
+            left = ctx_.left;
+        }
+        if (!code || (!done && ctx_.halt.reason == cpu::Halt::None)) { // no translation, or not enough budget left for the whole block
             const cpu::HaltInfo h = Step();
             if (h.reason != cpu::Halt::None) return h;
             --left;
             continue;
         }
-        ctx_.stop = 0;
-        ctx_.code_written = 0;
-        ctx_.halt = cpu::HaltInfo{};
-        ++stats_.block_runs;
-        const u64 n = opt_.run_block ? opt_.run_block(c->fn, &state(), &ctx_, {&Jit::HLoad, &Jit::HStore, &Jit::HInterp}) : c->fn(&state(), &ctx_);
-        count_ += n;
-        left -= n;
         if (ctx_.halt.reason != cpu::Halt::None) return ctx_.halt;
     }
     cpu::HaltInfo h;

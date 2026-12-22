@@ -290,7 +290,7 @@ add_executable(nexus_run tools/nexus_run.cpp)
 target_link_libraries(nexus_run PRIVATE nexus_runtime nexus_vk nexus_window)
 
 # NEXUS dynamic recompiler (x86-64 host)
-add_library(nexus_jit STATIC jit/x64_emit.cpp jit/exec_mem.cpp jit/ir.cpp jit/ir_opt.cpp jit/a64_translate.cpp jit/a32_translate.cpp jit/x64_backend.cpp jit/a64_emit.cpp jit/a64_backend.cpp jit/jit.cpp)
+add_library(nexus_jit STATIC jit/x64_emit.cpp jit/exec_mem.cpp jit/ir.cpp jit/ir_opt.cpp jit/plan.cpp jit/a64_translate.cpp jit/a32_translate.cpp jit/x64_backend.cpp jit/a64_emit.cpp jit/a64_backend.cpp jit/jit.cpp)
 target_include_directories(nexus_jit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(nexus_jit PUBLIC nexus_cpu)
 add_executable(test_jit tests/test_jit.cpp)

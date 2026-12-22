@@ -106,9 +106,11 @@ void RemoveRedundantState(Block& blk) {
         }
     }
     // A SetX / SetNZCV overwritten later with no possible exit in between is dead (no fault, fallback
-    // or exit can observe it).
+    // or exit can observe it). The start of the instruction after a store is such an exit: the block
+    // leaves there when the store changed translated code.
     std::vector<bool> dead(code.size(), false);
     i64 last_set_x[31], last_set_nzcv = -1;
+    bool stored = false;
     for (auto& k : last_set_x) k = -1;
     for (u32 i = 0; i < code.size(); ++i) {
         const Inst& x = code[i];
@@ -116,7 +118,8 @@ void RemoveRedundantState(Block& blk) {
         else if (x.op == Opc::SetNZCV) { if (last_set_nzcv >= 0) dead[last_set_nzcv] = true; last_set_nzcv = i; }
         else if (x.op == Opc::GetX) last_set_x[x.aux] = -1;  // the stored value is read: keep it
         else if (x.op == Opc::GetNZCV) last_set_nzcv = -1;
-        else if (x.op == Opc::Load || x.op == Opc::Store || x.op == Opc::Interp || x.op == Opc::Exit) {
+        else if (x.op == Opc::Load || x.op == Opc::Store || x.op == Opc::Interp || x.op == Opc::Exit || (x.op == Opc::GuestInst && stored)) {
+            stored = x.op == Opc::Store || (stored && x.op != Opc::GuestInst);
             for (auto& k : last_set_x) k = -1;
             last_set_nzcv = -1;
         }

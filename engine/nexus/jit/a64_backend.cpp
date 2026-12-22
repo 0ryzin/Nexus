@@ -12,6 +12,8 @@
 
 #include <cstddef>
 
+#include "jit/plan.h"
+
 namespace nexus::jit {
 
 namespace {
@@ -26,59 +28,59 @@ constexpr u32 VOff(unsigned r, u64 half) { return static_cast<u32>(offsetof(Stat
 constexpr u32 kSpOff = offsetof(State, sp), kPcOff = offsetof(State, pc), kNzcvOff = offsetof(State, n);
 static_assert(offsetof(State, z) == kNzcvOff + 1 && offsetof(State, c) == kNzcvOff + 2 && offsetof(State, v) == kNzcvOff + 3 && kNzcvOff % 4 == 0 && sizeof(bool) == 1);
 constexpr u32 kCurPc = offsetof(JitContext, cur_pc), kCurInst = offsetof(JitContext, cur_inst), kStop = offsetof(JitContext, stop), kCodeWritten = offsetof(JitContext, code_written);
+constexpr u32 kLeft = offsetof(JitContext, left), kLeave = offsetof(JitContext, leave), kFast = offsetof(JitContext, fast);
+static_assert(sizeof(FastEntry) == 16 && offsetof(FastEntry, code) == 8);
 constexpr u32 kTlbRead = offsetof(JitContext, tlb_read), kTlbWrite = offsetof(JitContext, tlb_write);
-static_assert(sizeof(TlbEntry) == 16 && offsetof(TlbEntry, host) == 8 && kTlbEntries == 256 && kTlbWrite == kTlbRead + 4096 && kTlbRead <= 504 && kTlbRead % 8 == 0);
+static_assert(sizeof(TlbEntry) == 16 && offsetof(TlbEntry, offset) == 8 && kTlbEntries == 256 && kTlbWrite == kTlbRead + 4096 && kTlbRead <= 504 && kTlbRead % 8 == 0);
 constexpr u64 kSpread = 0x08040201; // bits 3..0 <-> the lowest bits of four bytes, by multiplication (no carries)
+
+// Every AArch64 condition can be tested after repeating the operation: the flags are the guest's.
+bool CondOk(Opc, unsigned cond) { return cond < 14; }
 
 struct Gen {
     const Block& b;
+    const Plan& p;
     Emitter& e;
     std::vector<Reg> loc;   // a value's register
     std::vector<i32> slot;  // or its stack slot
-    std::vector<i32> flags; // the slot of a flag-producing instruction's NZCV, when it is read later
-    u32 slots = 0;
-    u32 saved_used = 0;     // callee-saved value registers in use
+    std::vector<i32> flags; // the slot of a flag-producing operation's packed NZCV, when it is read later
+    i64 live_flags = -1;    // the host's flags are those of this operation (nothing else here changes them but NeedFlags)
 
     bool IsConst(u32 v) const { return b.code[v].op == Opc::Const; }
     u64 K(u32 v) const { return b.code[v].imm; }
-    static u32 SlotOff(i32 s) { return static_cast<u32>(8 * s); }
 
-    void Assign() {
+    bool Assign() {
         const u32 n = static_cast<u32>(b.code.size());
         loc.assign(n, kNone);
         slot.assign(n, -1);
         flags.assign(n, -1);
-        std::vector<u32> last(n, 0), calls_before(n + 1, 0);
-        for (u32 i = 0; i < n; ++i) {
-            const Inst& x = b.code[i];
-            const u32 ops[3] = {x.a, x.b, x.c};
-            for (int k = 0; k < NumOperands(x.op); ++k) last[ops[k]] = i;
-            calls_before[i + 1] = calls_before[i] + (x.op == Opc::Load || x.op == Opc::Store || x.op == Opc::Interp);
-            if (x.op == Opc::Nzcv && x.a + 1 != i && flags[x.a] < 0) flags[x.a] = static_cast<i32>(slots++); // (the next instruction reads them directly)
-        }
-        std::vector<std::pair<u32, Reg>> active;
         std::vector<Reg> temps, saved;
         for (Reg r = kLastTemp; r >= kFirstTemp; --r) temps.push_back(r);
         for (Reg r = kLastSaved; r >= kFirstSaved; --r) saved.push_back(r);
+        std::vector<i32> free_slots;
+        i32 slots = 0;
+        struct Active { u32 last; Reg reg; i32 slot; };
+        std::vector<Active> active;
         for (u32 i = 0; i < n; ++i) {
-            // a register is free again once its value's last user has read it, so that user's result may take it
-            for (size_t k = 0; k < active.size();) {
-                if (active[k].first <= i) {
-                    const Reg r = active[k].second;
-                    (r <= kLastTemp ? temps : saved).push_back(r);
+            for (size_t k = 0; k < active.size();) { // free again once its last reader has read it (that one's result may take it)
+                if (active[k].last <= i) {
+                    const Active a = active[k];
+                    if (a.slot >= 0) free_slots.push_back(a.slot); else (a.reg <= kLastTemp ? temps : saved).push_back(a.reg);
                     active.erase(active.begin() + static_cast<std::ptrdiff_t>(k));
                 } else ++k;
             }
             const Inst& x = b.code[i];
-            if (!HasValue(x.op) || last[i] <= i || x.op == Opc::Const) continue;
-            const bool call = calls_before[last[i]] != calls_before[i + 1]; // one runs strictly between
+            if (x.op == Opc::Nzcv && !p.skip[i] && x.a + 1 != i && flags[x.a] < 0) flags[x.a] = slots++; // (the next instruction reads them directly)
+            if (!HasValue(x.op) || p.skip[i] || p.last[i] <= i || x.op == Opc::Const) continue;
             Reg r = kNone;
-            if (!call && !temps.empty()) { r = temps.back(); temps.pop_back(); }
-            else if (!saved.empty()) { r = saved.back(); saved.pop_back(); saved_used |= 1u << r; }
-            if (r == kNone) { slot[i] = static_cast<i32>(slots++); continue; }
-            loc[i] = r;
-            active.push_back({last[i], r});
+            if (!p.CrossesCall(i) && !temps.empty()) { r = temps.back(); temps.pop_back(); }
+            else if (!saved.empty()) { r = saved.back(); saved.pop_back(); }
+            if (r != kNone) loc[i] = r;
+            else if (free_slots.empty()) slot[i] = slots++;
+            else { slot[i] = free_slots.back(); free_slots.pop_back(); }
+            active.push_back({p.last[i], r, slot[i]});
         }
+        return slots <= static_cast<i32>(kFrameSlots);
     }
     // The register that holds v: its own, XZR for zero, or `tmp`, loaded.
     Reg Use(u32 v, Reg tmp) {
@@ -90,40 +92,81 @@ struct Gen {
     // Where to compute i, and storing it when that was only scratch.
     Reg Def(u32 i, Reg tmp) const { return loc[i] != kNone ? loc[i] : tmp; }
     void Done(u32 i, Reg r) { if (loc[i] == kNone && slot[i] >= 0) SlotAccess(false, r, slot[i]); }
-    void SlotAccess(bool load, Reg r, i32 s) {
-        const u32 off = SlotOff(s);
-        if (off < 32768) { if (load) e.Load(r, SP, off, 3); else e.Store(r, SP, off, 3); return; }
-        e.MovRI(17, off); // ([SP, X17])
-        if (load) e.LoadR(r, SP, 17, 3); else e.StoreR(r, SP, 17, 3);
+    void SlotAccess(bool load, Reg r, i32 s) { if (load) e.Load(r, SP, static_cast<u32>(8 * s), 3); else e.Store(r, SP, static_cast<u32>(8 * s), 3); }
+
+    // The host's flags as the flag-producing operation f leaves them (AddF, SubF, LogicF).
+    void NeedFlags(u32 f) {
+        if (live_flags == static_cast<i64>(f)) return;
+        Operation(f, ZR);
+    }
+    void Operation(u32 f, Reg d) {
+        const Inst& x = b.code[f];
+        const bool w = x.ty != Ty::I32;
+        const Reg a = Use(x.a, 1);
+        if (x.op == Opc::LogicF) e.Logical(Logic::Ands, d, a, a, w);
+        else {
+            const u64 k = IsConst(x.b) ? K(x.b) & (w ? ~u64{0} : 0xFFFFFFFFu) : 0;
+            if (IsConst(x.b) && FitsAdd(k) && a != ZR) e.AddSubImm(x.op == Opc::SubF, true, d, a, static_cast<u32>(k), w);
+            else e.AddSub(x.op == Opc::SubF, true, d, a, Use(x.b, 2), w);
+        }
+        live_flags = f;
+    }
+    void PackFlags(u32 f) { if (flags[f] >= 0) { e.ReadNzcv(1); e.ShiftI(Shift::Lsr, 1, 1, 28); SlotAccess(false, 1, flags[f]); } }
+    // Prepares the host's flags for a condition and returns the condition that says it holds.
+    Cond Test(u32 cond_value) {
+        const CondSource s = SourceOf(b, p, cond_value);
+        if (s.kind == CondSource::Flags) { NeedFlags(s.v); return static_cast<Cond>(s.cond); }
+        if (s.kind == CondSource::Packed) {
+            const Reg v = Use(s.v, 1);
+            e.MovRI(0, kCondTable[s.cond & 15]);
+            e.ShiftV(Shift::Lsr, 0, 0, v, false);
+            e.LogicalImm(Logic::Ands, ZR, 0, 1, false);
+        } else { const Reg v = Use(s.v, 1); e.Logical(Logic::Ands, ZR, v, v, false); }
+        live_flags = -1;
+        return Cond::NE;
     }
 };
 } // namespace
 
-std::string CompileA64(const Block& blk, const Helpers& helpers, Emitter& e) {
-    Gen g{blk, e, {}, {}, {}};
-    g.Assign();
-    const u32 nvals = static_cast<u32>(blk.code.size());
-    const u32 frame = (g.slots * 8 + 15) & ~15u;
-    if (frame > 1u << 20) return "block too large";
-
-    // prologue: X29/X30, X19/X20 and the pairs of value registers that are used
+void StubA64(Emitter& e, size_t& leave_at) {
+    constexpr u32 frame = 8 * kFrameSlots;
+    static_assert(frame % 16 == 0 && frame < 4096);
     e.StpPre(29, 30, SP, -96);
     e.Stp(19, 20, SP, 16);
-    auto pairs = [&](bool load) {
-        for (Reg r = kFirstSaved; r <= kLastSaved; r += 2)
-            if (g.saved_used >> r & 3) { const i32 at = 32 + 8 * (r - kFirstSaved); if (load) e.Ldp(r, static_cast<Reg>(r + 1), SP, at); else e.Stp(r, static_cast<Reg>(r + 1), SP, at); }
-    };
-    pairs(false);
-    for (u32 left = frame; left;) { // a page at a time, so that the stack's guard page is met
-        const u32 n = left > 4096 ? 4096 : left;
-        e.AddSubImm(true, false, SP, SP, n);
-        if (left > 4096) e.Store(ZR, SP, 0, 3);
-        left -= n;
-    }
+    for (Reg r = kFirstSaved; r <= kLastSaved; r += 2) e.Stp(r, static_cast<Reg>(r + 1), SP, 32 + 8 * (r - kFirstSaved));
+    e.AddSubImm(true, false, SP, SP, frame);
     e.MovRR(kState, 0);
     e.MovRR(kCtx, 1);
+    e.Br(2);
+    leave_at = e.size() * 4;
+    e.AddSubImm(false, false, SP, SP, frame);
+    for (Reg r = kFirstSaved; r <= kLastSaved; r += 2) e.Ldp(r, static_cast<Reg>(r + 1), SP, 32 + 8 * (r - kFirstSaved));
+    e.Ldp(19, 20, SP, 16);
+    e.LdpPost(29, 30, SP, 96);
+    e.Ret();
+}
 
-    Label epilogue;
+std::string CompileA64(const Block& blk, const BlockEnv& env, Emitter& e) {
+    const Plan plan = MakePlan(blk, CondOk);
+    Gen g{blk, plan, e, {}, {}, {}};
+    if (!g.Assign()) return "too many values at once";
+    const u32 nvals = static_cast<u32>(blk.code.size());
+
+    Label no_budget;
+    e.Load(0, kCtx, kLeft, 3);
+    e.AddSubImm(true, true, ZR, 0, blk.guest_insts);
+    e.Bcond(Cond::CC, no_budget);
+    auto retire = [&](u32 n) { if (!n) return; e.Load(0, kCtx, kLeft, 3); e.AddSubImm(true, false, 0, 0, n); e.Store(0, kCtx, kLeft, 3); };
+    auto leave = [&] { e.Load(16, kCtx, kLeave, 3); e.Br(16); };
+    auto go = [&](u64 pc) { // on to the block at a known PC
+        e.MovRI(0, pc);
+        e.Store(pc ? 0 : ZR, kState, kPcOff, 3);
+        retire(blk.guest_insts);
+        e.MovRI(16, reinterpret_cast<u64>(env.link(pc)));
+        e.Load(16, 16, 0, 3);
+        e.Br(16);
+    };
+
     struct Slow { u32 inst; Label entry, back; u32 cur; u64 pc; };
     std::vector<Slow> slow; // the helper calls of loads and stores, after the block's own code
     slow.reserve(nvals);
@@ -137,6 +180,7 @@ std::string CompileA64(const Block& blk, const Helpers& helpers, Emitter& e) {
         const Inst& x = blk.code[i];
         const bool w = x.ty != Ty::I32;
         const u64 mask = w ? ~u64{0} : 0xFFFFFFFFu;
+        if (plan.skip[i]) continue;
         switch (x.op) {
         case Opc::GuestInst:
             if (wrote) { // self-modifying code: if the previous instruction wrote translated code, leave here
@@ -168,7 +212,14 @@ std::string CompileA64(const Block& blk, const Helpers& helpers, Emitter& e) {
             break;
         }
         case Opc::SetNZCV: {
-            const Reg a = g.Use(x.a, 0);
+            if (g.IsConst(x.a)) {
+                const u32 k = static_cast<u32>(g.K(x.a)), v = (k >> 3 & 1) | (k >> 2 & 1) << 8 | (k >> 1 & 1) << 16 | (k & 1) << 24;
+                if (v) e.MovRI(1, v);
+                e.Store(v ? 1 : ZR, kState, kNzcvOff, 2);
+                break;
+            }
+            Reg a = 0;
+            if (blk.code[x.a].op == Opc::Nzcv && plan.skip[x.a]) { g.NeedFlags(blk.code[x.a].a); e.ReadNzcv(0); e.ShiftI(Shift::Lsr, 0, 0, 28, false); } else a = g.Use(x.a, 0);
             e.MovRI(1, kSpread);
             e.Mul(1, a, 1, false);
             e.ShiftI(Shift::Lsr, 1, 1, 3, false);
@@ -176,30 +227,30 @@ std::string CompileA64(const Block& blk, const Helpers& helpers, Emitter& e) {
             e.Store(1, kState, kNzcvOff, 2);
             break;
         }
-        case Opc::Add: case Opc::Sub: case Opc::AddF: case Opc::SubF: {
-            const bool sub = x.op == Opc::Sub || x.op == Opc::SubF, f = x.op == Opc::AddF || x.op == Opc::SubF;
+        case Opc::Add: case Opc::Sub: {
+            const bool sub = x.op == Opc::Sub;
             const Reg d = g.Def(i, 0), a = g.Use(x.a, 1);
             const u64 k = g.IsConst(x.b) ? g.K(x.b) & mask : 0, neg = (0 - k) & mask;
-            if (g.IsConst(x.b) && FitsAdd(k) && a != ZR) e.AddSubImm(sub, f, d, a, static_cast<u32>(k), w);
-            else if (g.IsConst(x.b) && !f && FitsAdd(neg) && a != ZR) e.AddSubImm(!sub, false, d, a, static_cast<u32>(neg), w);
-            else e.AddSub(sub, f, d, a, g.Use(x.b, 2), w);
-            g.Done(i, d); // (stores and loads leave the flags alone)
-            if (f && g.flags[i] >= 0) { e.ReadNzcv(1); e.ShiftI(Shift::Lsr, 1, 1, 28); g.SlotAccess(false, 1, g.flags[i]); }
+            if (g.IsConst(x.b) && FitsAdd(k) && a != ZR) e.AddSubImm(sub, false, d, a, static_cast<u32>(k), w);
+            else if (g.IsConst(x.b) && FitsAdd(neg) && a != ZR) e.AddSubImm(!sub, false, d, a, static_cast<u32>(neg), w);
+            else e.AddSub(sub, false, d, a, g.Use(x.b, 2), w);
+            g.Done(i, d);
+            break;
+        }
+        case Opc::AddF: case Opc::SubF: case Opc::LogicF: {
+            const Reg d = plan.last[i] > i ? g.Def(i, 0) : ZR;
+            g.Operation(i, d);
+            if (d != ZR) g.Done(i, d);
+            g.PackFlags(i);
             break;
         }
         case Opc::AdcF: case Opc::SbcF: {
             const Reg a = g.Use(x.a, 1), m = g.Use(x.b, 2), c = g.Use(x.c, 3), d = g.Def(i, 0);
             e.AddSubImm(true, true, ZR, c == ZR ? (e.MovRR(3, ZR), Reg{3}) : c, 1); // C = (carry in >= 1)
             e.AdcSbc(x.op == Opc::SbcF, true, d, a, m, w);
+            g.live_flags = i;
             g.Done(i, d);
-            if (g.flags[i] >= 0) { e.ReadNzcv(1); e.ShiftI(Shift::Lsr, 1, 1, 28); g.SlotAccess(false, 1, g.flags[i]); }
-            break;
-        }
-        case Opc::LogicF: {
-            const Reg a = g.Use(x.a, 1), d = g.Def(i, 0);
-            e.Logical(Logic::Ands, d, a, a, w);
-            g.Done(i, d);
-            if (g.flags[i] >= 0) { e.ReadNzcv(1); e.ShiftI(Shift::Lsr, 1, 1, 28); g.SlotAccess(false, 1, g.flags[i]); }
+            g.PackFlags(i);
             break;
         }
         case Opc::Nzcv: {
@@ -241,9 +292,9 @@ std::string CompileA64(const Block& blk, const Helpers& helpers, Emitter& e) {
             break;
         }
         case Opc::Select: {
-            const Reg c = g.Use(x.a, 1), t = g.Use(x.b, 2), f = g.Use(x.c, 3), d = g.Def(i, 0);
-            e.Logical(Logic::Ands, ZR, c, c);
-            e.Csel(d, t, f, Cond::NE);
+            const Cond c = g.Test(x.a);
+            const Reg t = g.Use(x.b, 2), f = g.Use(x.c, 3), d = g.Def(i, 0);
+            e.Csel(d, t, f, c);
             g.Done(i, d);
             break;
         }
@@ -254,8 +305,9 @@ std::string CompileA64(const Block& blk, const Helpers& helpers, Emitter& e) {
             e.MovRI(0, x.imm); // the host address of the decoded instruction (or 0)
             e.Store(0, kCtx, kCurInst, 3);
             e.MovRR(0, kCtx);
-            e.MovRI(16, reinterpret_cast<u64>(helpers.interp));
+            e.MovRI(16, reinterpret_cast<u64>(env.helpers.interp));
             e.Blr(16);
+            g.live_flags = -1;
             e.Cbz(true, 0, interp_stop_at[cur]);
             break;
         case Opc::Load: case Opc::Store: {
@@ -271,15 +323,43 @@ std::string CompileA64(const Block& blk, const Helpers& helpers, Emitter& e) {
             e.Ldp(3, 4, 2, static_cast<i32>(kTlbRead));
             if (size > 1) { e.AddSubImm(false, false, 5, a, size - 1); e.LogicalImm(Logic::And, 5, 5, ~u64{0xFFF}); } else e.LogicalImm(Logic::And, 5, a, ~u64{0xFFF});
             e.AddSub(true, true, ZR, 5, 3);
+            g.live_flags = -1;
             e.Bcond(Cond::NE, s.entry);
-            e.LogicalImm(Logic::And, 5, a, 0xFFF);
-            if (x.op == Opc::Load) { const Reg d = g.Def(i, 0); e.LoadR(d, 4, 5, x.aux); e.Bind(s.back); g.Done(i, d); }
-            else { e.StoreR(g.Use(x.b, 0), 4, 5, x.aux); e.Bind(s.back); }
+            if (x.op == Opc::Load) { const Reg d = g.Def(i, 0); e.LoadR(d, 4, a, x.aux); e.Bind(s.back); g.Done(i, d); }
+            else { e.StoreR(g.Use(x.b, 0), 4, a, x.aux); e.Bind(s.back); }
             break;
         }
         case Opc::Exit:
-            e.MovRI(0, blk.guest_insts);
-            e.B(epilogue);
+            switch (plan.leave) {
+            case Plan::Unknown: retire(blk.guest_insts); leave(); break;
+            case Plan::Direct: go(plan.target); break;
+            case Plan::Either: {
+                Label other;
+                const Cond c = g.Test(blk.code[plan.exit_select].a);
+                e.Bcond(static_cast<Cond>(static_cast<u8>(c) ^ 1), other);
+                go(plan.target);
+                e.Bind(other);
+                go(plan.target_else);
+                break;
+            }
+            case Plan::Indirect: { // (SetPC has stored it)
+                retire(blk.guest_insts);
+                if (!env.link_computed) { leave(); break; }
+                Label miss;
+                static_assert(kFastEntries == 4096);
+                e.Load(0, kState, kPcOff, 3);
+                e.Load(1, kCtx, kFast, 3);
+                e.Ubfx(2, 0, 2, 12);
+                e.AddSub(false, false, 1, 1, 2, true, Shift::Lsl, 4);
+                e.Ldp(2, 16, 1, 0);
+                e.AddSub(true, true, ZR, 2, 0);
+                e.Bcond(Cond::NE, miss);
+                e.Br(16);
+                e.Bind(miss);
+                leave();
+                break;
+            }
+            }
             break;
         }
     }
@@ -292,7 +372,7 @@ std::string CompileA64(const Block& blk, const Helpers& helpers, Emitter& e) {
         e.Store(0, kCtx, kCurPc, 3);
         e.MovRR(0, kCtx);
         e.MovRI(x.op == Opc::Load ? 2 : 3, x.aux);
-        e.MovRI(16, x.op == Opc::Load ? reinterpret_cast<u64>(helpers.load) : reinterpret_cast<u64>(helpers.store));
+        e.MovRI(16, x.op == Opc::Load ? reinterpret_cast<u64>(env.helpers.load) : reinterpret_cast<u64>(env.helpers.store));
         e.Blr(16);
         e.Load(1, kCtx, kStop, 0);
         e.Cbz(true, 1, stop_at[s.cur], false);
@@ -302,26 +382,25 @@ std::string CompileA64(const Block& blk, const Helpers& helpers, Emitter& e) {
     // early exits: a fault stops before instruction k (k retired); an interpreter stop returns n:
     // n - 1 further instructions retired (the interpreted one, if it completed)
     for (u32 k = 0; k <= blk.guest_insts; ++k) {
-        if (!stop_at[k].fixups.empty()) { e.Bind(stop_at[k]); e.MovRI(0, k); e.B(epilogue); }
+        if (!stop_at[k].fixups.empty()) { e.Bind(stop_at[k]); retire(k); leave(); }
         if (!interp_stop_at[k].fixups.empty()) {
             e.Bind(interp_stop_at[k]);
-            if (k) e.AddSubImm(false, false, 0, 0, k - 1); else e.AddSubImm(true, false, 0, 0, 1);
-            e.B(epilogue);
+            e.Load(1, kCtx, kLeft, 3);
+            e.AddSub(true, false, 1, 1, 0);
+            if (k) e.AddSubImm(true, false, 1, 1, k - 1); else e.AddSubImm(false, false, 1, 1, 1);
+            e.Store(1, kCtx, kLeft, 3);
+            leave();
         }
         if (!smc_at[k].fixups.empty()) { // k instructions retired; continue at instruction k (retranslated)
             e.Bind(smc_at[k]);
             e.MovRI(0, smc_pc[k]);
             e.Store(0, kState, kPcOff, 3);
-            e.MovRI(0, k);
-            e.B(epilogue);
+            retire(k);
+            leave();
         }
     }
-    e.Bind(epilogue);
-    for (u32 left = frame; left;) { const u32 n = left >= 4096 ? left & ~4095u : left; e.AddSubImm(false, false, SP, SP, n); left -= n; }
-    pairs(true);
-    e.Ldp(19, 20, SP, 16);
-    e.LdpPost(29, 30, SP, 96);
-    e.Ret();
+    e.Bind(no_budget); // nothing done; the PC is this block's already
+    leave();
     return e.ok() ? "" : "a branch out of range";
 }
 

@@ -73,7 +73,7 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
    - x86-64 Linux uses the JIT already (the session defaults to it; `guest_kernel_jit` passes on
      Linux CI). This still needs a check that System V, W^X and invalidation are covered by tests.
    - (ARM64 host back end: done, see Completed.)
-   - Speed: native floating point and SIMD, linked blocks, better x86-64 code, a thread per emulated core and one
+   - Speed: (linked blocks and better x86-64 code: done, 5x in the integer loops.) Native floating point and SIMD, a thread per emulated core and one
      for the GPU. Figures from software and from hardware kept apart.
 7. Cross-platform integration checks.
 8. Coordinated automated validation; the readiness checklist (brief section 10, items 1-13).
@@ -105,8 +105,8 @@ validation.
 
 ## Failed tests
 
-- Windows CI (`nexus-core`, job `windows`): builds since `0090483`; **one of 50 tests ends in an exception** there. The
-  job now names it and its last lines in the annotations (`gh api repos/0ryzin/Nexus/check-runs/<job>/annotations`).
+- Windows CI (`nexus-core`, job `windows`): builds since `0090483`; `test_disk_cache` crashed there (the
+  test's own `setvbuf`, fixed; to be confirmed). The job names failing tests in its annotations (`gh api repos/0ryzin/Nexus/check-runs/<job>/annotations`).
 
 ## ETA (realistic ranges, in working sessions of the current length)
 
@@ -129,5 +129,5 @@ controller system, embedding, the AArch64 JIT and a complete GPU feature set.
 3. (Content, SVCs, `hwopus`, `mii`, `irs`: done, 22 Dec.)
 4. (Input and the game inside the NEXUS window: done, 22 Dec.) (Shader cache on disk
    with the loading stages: done.) (Dialogs and an end-to-end run of the app: done.) (ARM64 back end: done.)
-   Now performance: native FP/SIMD, block linking, threads.
+   Now performance: (block linking done) native FP/SIMD, threads.
    The GPU's remaining items (deko3d tests, performance, the rare states) come back after them.

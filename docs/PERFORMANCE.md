@@ -370,6 +370,23 @@ classification is per instruction.
 - The T32 interpreter is slower than the A32 one (the decode is longer), so T32 speed-ups look
   better than A32 ones for the same JIT code.
 
+## Recompiler optimisation round 2: linked blocks, fused comparisons (22 Dec 2026)
+
+**Setup.** `jit_bench`, the same method and x86-64 development container (2 vCPUs) as above. These are not Switch,
+Windows or Steam Deck numbers, and small loops are the best case.
+
+| workload | interpreter (guest MIPS) | JIT before (MIPS) | JIT now (MIPS) | speed-up now |
+|---|---|---|---|---|
+| integer ALU loop | 81.4 | 611 | 3145 | 38.6x |
+| memory loop | 67.7 | 482 | 2111 | 31.2x |
+| branchy | 87.7 | 314 | 2107 | 24.0x |
+| FP mixed (43% interpreted) | 52.1 | 88 | 99 | 1.9x |
+| A32 ALU | 65.3 | 538 | 2691 | 41.2x |
+| A32 memory | 65.3 | 421 | 1045 | 16.0x |
+| A32 branchy (BX LR interpreted) | 71.1 | 211 | 329 | 4.6x |
+
+**What remains:** floating point and SIMD still run on the interpreter.
+
 ## Global memory in place (16 Dec 2026, NEXUS's own Vulkan renderer, measured)
 
 - **Setup.** `test_vk_renderer` with `NEXUS_BENCH=1`, run three times. One compute launch of one

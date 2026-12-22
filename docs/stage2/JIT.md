@@ -145,31 +145,23 @@ set is never looked up; the interpreter reports the fetch fault.
 
 ## x86-64 back end (`jit/x64_backend.cpp`, `jit/x64_emit.cpp`)
 
-**Encoder.** NEXUS's own. Every encoding (42,706 forms) is compared byte-for-byte with LLVM's
+**Encoder.** NEXUS's own. Every encoding (about 185,000 forms) is compared byte-for-byte with LLVM's
 assembler (`tools/x64_check.py`, ctest `x64_encoder_vs_llvm`).
 
-**Optimisations since version 1.**
-- **Register allocation:** a linear scan per block. Values live across a possible helper call get
-  RBP/R13–R15, others may also use R10/R11; the rest stay in stack slots.
-- **Inline software TLB** (256 read + 256 write entries in `JitContext`), filled by the helpers
-  from `GuestMemory::HostPage`. A page with translated code never gets a write entry, so stores
-  to code stay on the watched path. Translating code on a page drops the page's write entry, and
-  invalidation, unmap and protect flush the page's entries.
-- **Direct-mapped block lookup cache.**
-- **Pre-decoded fallbacks:** interpreter fallbacks run the instruction decoded at translation
-  time (`Interpreter::ExecuteDecoded`). The decoded forms live in a pool that is freed only with
-  the code arena.
-- **Native SIMD&FP loads and stores:** B/H/S/D register loads/stores, single and pair. Q forms
-  stay on the interpreter because a 16-byte access is all-or-nothing.
-
-**Version 1 code shape.**
-- Every IR value lives in a stack slot; operations use RAX/RCX/RDX/R8-R9.
-- Guest state is addressed through RBX, the `JitContext` through R12.
-- Memory accesses call helpers that go through `GuestMemory`. Faults are therefore exact, and
-  writes are watched for self-modifying code.
-- Windows x64 and System V conventions: argument registers, 32-byte shadow area, 16-byte
-  alignment at calls, page-by-page stack probing for large frames.
-- RSI/RDI are never used except as System V argument registers.
+**Code shape** (rewritten 22 Dec 2026).
+- RBX is the guest `State`, R12 the `JitContext`; RAX, RCX and RDX are scratch. Values live in the other
+  registers: caller-saved ones when no helper call happens in between, callee-saved ones across a call, then
+  stack slots. Windows x64 and System V differ only in which registers are which.
+- Constants have no register: they become immediates or are made where they are used.
+- Comparisons and the conditions read from them are fused (see "Plan" below).
+- **Inline software TLB** (256 read + 256 write entries in `JitContext`), filled by the helpers from
+  `GuestMemory::HostPage`. A page with translated code never gets a write entry, so stores to code stay on the
+  watched path. Translating code on a page drops the page's write entry, and invalidation, unmap and protect
+  flush the page's entries. The helper calls are placed after the block's code.
+- **Pre-decoded fallbacks:** interpreter fallbacks run the instruction decoded at translation time
+  (`Interpreter::ExecuteDecoded`). The decoded forms live in a pool that is freed only with the code arena.
+- **Native SIMD&FP loads and stores:** B/H/S/D register loads/stores, single and pair. Q forms stay on the
+  interpreter because a 16-byte access is all-or-nothing.
 
 **Host support.** x86-64 (Windows, Linux) and ARM64 Linux. On any other host `Jit::HostSupported()` is false,
 `Run` steps the interpreter and the JIT tests report skipped.
@@ -195,6 +187,25 @@ assembler; constants are checked by evaluating their sequences (`tools/a64_check
 ARM64 host (`tools/a64_host_sim.h`): NEXUS's own AArch64 interpreter working on the process's memory. Helper
 calls destroy every register the calling convention lets them destroy, and kept registers, the stack pointer and
 its alignment are checked. On an ARM64 host the same tests run on the processor (`nexus-core`, job `arm64`).
+
+## Linked blocks and the plan (both back ends, since 22 Dec 2026)
+
+**Entering and leaving** (`jit/backend.h`). Generated code is entered through one stub, which saves the host's
+registers and makes the frame all blocks share. A block has no prologue. It checks that `ctx->left` (the budget)
+covers all its instructions, and subtracts what it retired when it ends, so instruction counts and thread
+switches are exactly the interpreter's.
+
+**Links.**
+- A constant target has a `Link`: a cell with the address of the target's code, or of the way out while there is
+  none. Blocks jump through it. Dropping a block changes the cell and never the code, which stays W^X.
+- A computed target (BR, RET) is looked up in the direct-mapped table `Lookup` also uses.
+- Blocks that end in the interpreter, and AArch32 blocks with computed targets, leave.
+
+**Plan** (`jit/plan.h`). Before generating a block, the back end works out:
+- which flag results are only stored or tested: the host's own flags are used, and the comparison is repeated next
+  to its user if something came in between;
+- which conditions only choose a value or the next block: they become a conditional move or branch;
+- how long each value is needed.
 
 ## Executable memory and the code cache
 
@@ -249,6 +260,5 @@ Measured numbers are in docs/PERFORMANCE.md (`jit_bench`).
 
 ## Next
 
-- Block linking.
 - Native FP/SIMD.
 - A persistent cache.

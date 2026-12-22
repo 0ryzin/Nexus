@@ -66,6 +66,7 @@ public:
     void Cbz(bool nonzero, Reg r, Label& l, bool w = true);
     void Bind(Label& l);
     void Blr(Reg r) { I(0xD63F0000u | u32{r} << 5); }
+    void Br(Reg r) { I(0xD61F0000u | u32{r} << 5); }
     void Ret() { I(0xD65F03C0u); }
     // false when a branch did not reach its target
     bool ok() const { return ok_; }

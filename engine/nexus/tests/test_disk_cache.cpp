@@ -46,7 +46,7 @@ static bool MakePipeline(vk::Device& dev, u32 value) {
 static std::vector<char> Bytes(const std::filesystem::path& p) { std::ifstream f(p, std::ios::binary); return {std::istreambuf_iterator<char>(f), {}}; }
 
 int main() {
-    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::string why;
     auto dev = vk::Device::Create({}, why);
     if (!dev) { std::printf("skipped: %s\n", why.c_str()); return 77; }

@@ -16,6 +16,14 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+- **A store with writeback into its own block lost the new base** (22 Dec 2026, found by `jit_check` seed 9).
+  When a store changes translated code, the block leaves before the next instruction. The pass that removes
+  overwritten register writes (`RemoveRedundantState`) did not count that as an exit, so the base register's update
+  was dropped if a later instruction of the block overwrote it. The start of the instruction after a store now counts.
+  `test_jit` has the case (it fails without the fix).
+- **`test_disk_cache` crashed on Windows** (22 Dec 2026). `setvbuf` with line buffering and size 0 is an invalid
+  parameter for the Windows C runtime, which ends the program. The test now runs unbuffered. The engine is not affected.
+
 - **Shaders were compiled without the device's denormal mode** (22 Dec 2026, found while adding the disk cache).
   `caps.denorm_mode` was measured but never given to the shader compiler's configuration. `DiskCache` now passes
   it, for the engine library and for `nexus_run`. `test_disk_cache` checks it.

@@ -80,6 +80,8 @@ int main() {
         }
         for (unsigned b = 0; b < 16; ++b) {
             const Reg rb = static_cast<Reg>(b);
+            for (int w = 0; w < 2; ++w) for (i32 imm : {3, -128, 128, 0x08040201}) { e.ImulI(ra, rb, imm, w); std::snprintf(t, sizeof t, "imul %s, %s, %d", W(w, a), W(w, b), imm); Out(e, t); }
+            for (int w = 0; w < 2; ++w) { e.Bt(ra, rb, w); std::snprintf(t, sizeof t, "bt %s, %s", W(w, a), W(w, b)); Out(e, t); }
             e.Movzx8(ra, rb); std::snprintf(t, sizeof t, "movzx %s, %s", R32[a], RB8[b]); Out(e, t);
             e.Movzx16(ra, rb); std::snprintf(t, sizeof t, "movzx %s, %s", R32[a], R16[b]); Out(e, t);
             e.Movsx(ra, rb, 1); std::snprintf(t, sizeof t, "movsx %s, %s", R64[a], RB8[b]); Out(e, t);
@@ -99,13 +101,33 @@ int main() {
                 e.Store(m, ra, 2); std::snprintf(t, sizeof t, "mov word ptr %s, %s", ms.c_str(), R16[a]); Out(e, t);
                 e.Store(m, ra, 4); std::snprintf(t, sizeof t, "mov dword ptr %s, %s", ms.c_str(), R32[a]); Out(e, t);
                 e.Store(m, ra, 8); std::snprintf(t, sizeof t, "mov qword ptr %s, %s", ms.c_str(), R64[a]); Out(e, t);
+                for (int w = 0; w < 2; ++w) { e.AluMR(static_cast<Alu>((a + b) & 7), m, ra, w); std::snprintf(t, sizeof t, "%s %s ptr %s, %s", ALU[(a + b) & 7], w ? "qword" : "dword", ms.c_str(), W(w, a)); Out(e, t); }
+                e.SetccM(static_cast<Cond>(a), m); std::snprintf(t, sizeof t, "set%s byte ptr %s", CC[a], ms.c_str()); Out(e, t);
+                for (unsigned x = 0; x < 16; ++x) { // with an index
+                    if (x == 4) continue;
+                    const u8 sc = static_cast<u8>((a + b + x) & 3);
+                    const Mem mi{rb, d, static_cast<Reg>(x), sc};
+                    char is[64];
+                    std::snprintf(is, sizeof is, "[%s + %d*%s %c %d]", R64[b], 1 << sc, R64[x], d < 0 ? '-' : '+', d < 0 ? -d : d);
+                    e.Load(ra, mi, 1u << (x & 3)); std::snprintf(t, sizeof t, x & 2 ? "mov %s, %s ptr %s" : "movzx %s, %s ptr %s", (x & 3) == 3 ? R64[a] : R32[a], (x & 3) == 3 ? "qword" : (x & 3) == 2 ? "dword" : (x & 3) == 1 ? "word" : "byte", is); Out(e, t);
+                    e.Store(mi, ra, 1u << (x & 3)); std::snprintf(t, sizeof t, "mov %s ptr %s, %s", (x & 3) == 3 ? "qword" : (x & 3) == 2 ? "dword" : (x & 3) == 1 ? "word" : "byte", is, (x & 3) == 3 ? R64[a] : (x & 3) == 2 ? R32[a] : (x & 3) == 1 ? R16[a] : RB8[a]); Out(e, t);
+                    e.Lea(ra, mi); std::snprintf(t, sizeof t, "lea %s, %s", R64[a], is); Out(e, t);
+                    e.AluRM(Alu::Cmp, ra, mi); std::snprintf(t, sizeof t, "cmp %s, qword ptr %s", R64[a], is); Out(e, t);
+                    if (!a) { e.JmpM(mi); std::snprintf(t, sizeof t, "jmp qword ptr %s", is); Out(e, t); }
+                }
                 e.Lea(ra, m); std::snprintf(t, sizeof t, "lea %s, %s", R64[a], ms.c_str()); Out(e, t);
                 if (a == 0) {
+                    e.StoreImm8(m, 7); std::snprintf(t, sizeof t, "mov byte ptr %s, 7", ms.c_str()); Out(e, t);
+                    e.JmpM(m); std::snprintf(t, sizeof t, "jmp qword ptr %s", ms.c_str()); Out(e, t);
+                    for (unsigned op = 0; op < 8; ++op) for (i32 imm : {1, -128, 128, 100000}) for (int w = 0; w < 2; ++w) {
+                        e.AluMI(static_cast<Alu>(op), m, imm, w); std::snprintf(t, sizeof t, "%s %s ptr %s, %d", ALU[op], w ? "qword" : "dword", ms.c_str(), imm); Out(e, t);
+                    }
                     e.StoreImm32(m, -5, 4); std::snprintf(t, sizeof t, "mov dword ptr %s, -5", ms.c_str()); Out(e, t);
                     e.StoreImm32(m, 0x12345, 8); std::snprintf(t, sizeof t, "mov qword ptr %s, 74565", ms.c_str()); Out(e, t);
                 }
             }
         }
+        for (i32 imm : {1, 255, -4096, 0x12345678}) for (int w = 0; w < 2; ++w) { e.TestI(ra, imm, w); std::snprintf(t, sizeof t, "test %s, %d", W(w, a), imm); Out(e, t); }
         for (unsigned c = 0; c < 16; ++c) { e.Setcc(static_cast<Cond>(c), ra); std::snprintf(t, sizeof t, "set%s %s", CC[c], RB8[a]); Out(e, t); }
         e.CallR(ra); std::snprintf(t, sizeof t, "call %s", R64[a]); Out(e, t);
         e.JmpR(ra); std::snprintf(t, sizeof t, "jmp %s", R64[a]); Out(e, t);

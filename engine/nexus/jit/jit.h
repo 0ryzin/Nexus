@@ -40,11 +40,11 @@ struct JitOptions {
     // Tests only: generate code for another host and run its blocks with `run_block` (tools/a64_host_sim.h
     // runs ARM64 code on any host).
     HostIsa isa = kHostIsa;
-    std::function<u64(BlockFn, cpu::State*, JitContext*, const Helpers&)> run_block;
+    std::function<void(EnterFn, cpu::State*, JitContext*, const void* block, const Helpers&)> run_block;
 };
 
 struct JitStats {
-    u64 blocks_compiled = 0, block_runs = 0, cache_hits = 0, cache_misses = 0;
+    u64 blocks_compiled = 0, block_runs = 0 /* times generated code was entered */, cache_hits = 0, cache_misses = 0;
     u64 guest_insts_compiled = 0, interp_fallback_insts = 0, interp_steps = 0; // interp_steps: whole instructions run outside blocks
     u64 invalidations = 0, arena_resets = 0, code_writes = 0; // code_writes: guest writes that hit translated code
     u64 ir_insts = 0, host_bytes = 0;
@@ -84,12 +84,15 @@ private:
     private:
         Jit& j_;
     };
-    struct Compiled { BlockFn fn; u32 insts; };
     // Block cache key: the guest PC, with bit 62 set for AArch32 blocks and bit 61 for Thumb ones
     // (AArch64 PCs never use those bits).
     static u64 Key(const cpu::State& s) { return s.aarch32 ? (s.pc & 0xFFFFFFFFu) | (u64{1} << 62) | (u64{s.thumb} << 61) : s.pc; }
-    static unsigned FastIndex(u64 key) { return static_cast<unsigned>(key >> ((key >> 62) ? 1 : 2)) & (kFast - 1); }
-    const Compiled* Lookup(u64 key);
+    static unsigned FastIndex(u64 key) { return static_cast<unsigned>(key >> ((key >> 62) ? 1 : 2)) & (kFastEntries - 1); }
+    const void* Lookup(u64 key); // the block's code; null: run one instruction on the interpreter
+    const Link* LinkTo(u64 key);
+    void Forget(u64 key);
+    void MakeStub();
+    void Clear(); // drops every translation; the code itself goes at the next Run
     cpu::HaltInfo MakeFault(u64 pc, MemFault f, u64 addr, Access a);
     void FillTlb(u64 addr, bool write);
     void FlushTlbPage(u64 page);
@@ -104,11 +107,11 @@ private:
     cpu::A32Interpreter a32_{watch_, interp_.state()}; // shares the State
     ExecArena arena_;
     std::deque<cpu::Inst> decoded_pool_; // decoded fallback instructions; freed only with the arena
-    std::unordered_map<u64, Compiled> cache_;
-    // direct-mapped front for cache_ (guest PC -> entry); cleared with any invalidation
-    struct FastEntry { u64 pc = ~u64{0}; const Compiled* c = nullptr; };
-    static constexpr unsigned kFast = 4096;
-    std::vector<FastEntry> fast_ = std::vector<FastEntry>(kFast);
+    std::unordered_map<u64, const void*> cache_;
+    std::unordered_map<u64, std::unique_ptr<Link>> links_; // by target; freed only with the arena
+    EnterFn enter_ = nullptr;
+    Link no_link_; // always out
+    std::vector<FastEntry> fast_ = std::vector<FastEntry>(kFastEntries); // a front for cache_, also used by generated code
     std::unordered_map<u64, std::vector<u64>> by_page_; // guest page -> block PCs
     JitContext ctx_;
     JitStats stats_;
