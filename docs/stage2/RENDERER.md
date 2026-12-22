@@ -344,7 +344,7 @@ refused, because Vulkan cannot filter integer formats.
 |---|---|
 | Without `VK_EXT_external_memory_host` only: global memory accesses whose address is not traced to a constant-buffer base pointer (computed pointers, pointers loaded from memory, different bases meeting in one register, 32-bit addresses); a GPU mapping larger than `maxMemoryAllocationSize` | (device) |
 | Global stores in a stage where the device has none | (device) |
-| Multisampled textures; non-square cube faces; texture buffers with a depth or compressed format, over the device's `maxTexelBufferElements` or over 256 MiB, or used other than by a 1D fetch | E3 |
+| Textures with 16 samples or a coverage mode, multisampled textures with levels or sampled without `.MS`; non-square cube faces; texture buffers with a depth or compressed format, over the device's `maxTexelBufferElements` or over 256 MiB, or used other than by a 1D fetch | E3 |
 | Linear filtering of a cube map whose TSC interface filtering is USE_WRAP or OVERRIDE_WRAP | E3 |
 | Depth textures: a header selecting both depth and stencil; stencil sampled as a float; 32-bit float depth outside 0..1, the coverage (V/COV) depth formats, linear filtering where the device does not filter `D32_SFLOAT`; a comparing sample and a sampler's `DEPTH_COMPARE` that disagree; linear filtering of integer textures | E3/E4 |
 | Unnormalised coordinates (header or sampler); min/max reduction | E3 |
@@ -367,7 +367,7 @@ refused, because Vulkan cannot filter integer formats.
 | Primitive restart with list topologies, with a restart index other than all ones, or with inline indices | E4 |
 | Vertex arrays and inline indices in one BEGIN/END | E4 |
 | Indices past the index buffer's limit | (a guest error or NEXUS gap; reported) |
-| Multisampling, layered rendering (`SET_RT_LAYER`), lower-left window origin / Y flip | E4 |
+| 16 samples and coverage modes (`SET_ANTI_ALIAS`); rasterising with more samples than the targets (`SET_TIR`); coverage to colour; sample masks or positions that differ between neighbouring pixels; programmed sample positions, or multisampled targets with `SET_ANTI_ALIAS_ENABLE` off, without `VK_EXT_sample_locations`; layered rendering (`SET_RT_LAYER`), lower-left window origin | E4 |
 | The −1..1 clip depth range without `VK_EXT_depth_clip_control`; depth ranges outside 0..1 (after `MIN_Z_ZERO_MAX_Z_ONE`); non-positive X viewport scale | E4 |
 | Rasterizer discard (`SET_RASTER_ENABLE` false) | E4 |
 | Draws with colour targets but no pixel program (what they write is undefined) | E4 |
@@ -395,6 +395,51 @@ refused, because Vulkan cannot filter integer formats.
 - Tests: 7b (per-instance streams with divisors 1 and 2, a base instance, a constant attribute)
   and 15b (depth-only, with and without a pixel program; the undefined case refused). Mutation:
   ignoring the divisor and base fails three checks.
+
+## Multisampling (since 22 Dec 2026)
+
+**Storage** (`gpu/vk/ms_copy.h`). A multisampled surface is stored as an ordinary surface with one
+texel per sample; each pixel is a cell of 2×1 (2x), 2×2 (4x) or 4×2 (8x) texels. Sources:
+- deko3d's `dk_image.cpp` for the cell sizes, and that the target registers hold the size in
+  texels while viewports, scissors and the surface clip are in pixels;
+- UAM's `adjustCoordinatesMS` table (0x5050EE44) for the order: sample s is at
+  x = (s & 1) + 2·(s >> 2 & 1), y = s >> 1 & 1.
+
+**Targets.** `SET_ANTI_ALIAS` gives the mode of all targets. The surface cache keeps a
+multisampled image and a flat single-sample companion. Buffer copies use the companion, and
+full-screen draws move the samples between the two: colour as it is, depth through the depth
+output, stencil one bit at a time through the write mask. sRGB is copied as UNORM. 24-bit depth is
+kept as 32-bit float (its way through a D24 image in a shader is not exact), so depth tests on
+multisampled Z24 targets can differ from the console in the last bit.
+
+**State:**
+- `SET_ANTI_ALIAS_ENABLE` off with multisampled targets: every sample follows the pixel's centre
+  (OpenGL's rule), using `VK_EXT_sample_locations`.
+- Sample positions: byte i of `SET_ANTI_ALIAS_SAMPLE_POSITIONS` is sample i's (x 3:0, y 7:4,
+  sixteenths). deko3d's default 2x, 4x and 8x patterns are exactly Vulkan's standard ones, which
+  need no extension; others use `VK_EXT_sample_locations`. Positions that were never written count
+  as standard.
+- `SET_SAMPLE_MASK_X*_Y*` (registers start at 0xFFFF: assumed), alpha to coverage and alpha to
+  one, per-sample shading (`SET_HYBRID_ANTI_ALIAS_CONTROL` PASSES, rnndb `SAMPLE_SHADING`).
+- Assumed: the sample mask and alpha to one apply only while multisampling is enabled; the
+  alpha-to-coverage dither control is ignored.
+
+**Shaders.** `PIXLD` MY_INDEX (sample index) and COVMASK; `TLD.MS` and `TLDS` 2D.MS with the sample
+index first in the second source register (nouveau's order). Other `PIXLD` queries are refused.
+
+**Resolves** go through the 2D engine as on the console. deko3d's `dkCmdBufResolveImage` uses the
+centre origin with bilinear filtering, SRC_X0 = (samples_x − 1) / 2 and a step of samples_x, which
+averages the samples only if texel j's centre is at position j. That settles the centre origin,
+which NEXUS refused before. (A resolve of an 8x surface averages four of the eight samples this
+way; deko3d does the same.)
+
+**Tests:** 28 a–g in `test_vk_renderer`: coverage against positions written out in the test, masks,
+multisampling disabled, S8Z24 and ZF32 round trips of random contents with depth and stencil
+writes, a per-sample program, `TLD.MS`, deko3d's resolve, refusals. Mutations of the sample order,
+a stencil bit, the disabled rule and the fetched sample each fail.
+
+**Not tested:** 2x and 8x. lavapipe has only 4 samples, so they need a GPU. The code is the same;
+only the cell and the position table differ.
 
 ## Texture buffers (since 22 Dec 2026)
 
@@ -449,9 +494,10 @@ Test 12e: a 12-layer cube array where cube 1's six faces are each sampled and sh
     components on both sides.
   - **Not confirmed:** the hardware's weight precision. Results may differ from a Switch by one
     step of the format.
-  - Bilinear with the centre origin, sRGB or integer formats is refused.
+  - Bilinear with sRGB or integer formats is refused. The centre origin works since multisampling
+    (see "Multisampling"): texel j's centre is at position j.
   - Tests in `test_gpu_cp`: 2× down (a 2×2 average), 2× up with clamped edges, half floats, the
-    centre origin refused. Mutation: dropping the half-texel offset fails three checks.
+    centre origin. Mutation: dropping the half-texel offset fails three checks.
 
 ## Depth clip range and depth clamping (since 22 Dec 2026)
 
@@ -693,8 +739,7 @@ follow what games hit there):
 
 | Item | Why it can wait |
 |---|---|
-| Multisampling (`SET_ANTI_ALIAS_ENABLE`), layered rendering | Large pieces (resolve, sample positions, layer selection). Most Switch titles render without MSAA because of its bandwidth cost. |
-| Multisampled textures | In progress with multisampling. Cube arrays, 1D arrays and texture buffers are done (22 Dec 2026). |
+| Layered rendering | In progress. Multisampling is done (22 Dec 2026). |
 | Partial-component, integer and layer clears; stencil clears with a mask | Clears through a draw are the planned route. |
 | Smooth points; point sprite coordinates | No Vulkan equivalent; rare in games. |
 | Lower-left window origin | No source shows its effect; deko3d never sets it. |

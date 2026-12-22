@@ -1805,6 +1805,234 @@ int main() {
             }
         }
     }
+    { // 28: multisampling, 4x (SET_ANTI_ALIAS 2X2): a 64x32-pixel target stored as 128x64 texels, one per
+      // sample, sample s of pixel (x, y) at (2x + (s & 1), 2y + (s >> 1)). Standard sample positions in
+      // sixteenths, written out here from the Vulkan specification: (6,2) (14,6) (2,10) (10,14).
+        if (!dev->caps().sample_rate_shading) std::printf("note: multisampling not tested (no sample rate shading)\n");
+        else {
+        constexpr u32 TW = 128, TH = 64;
+        const u32 sx[4] = {6, 14, 2, 10}, sy[4] = {2, 6, 10, 14};
+        auto rig = [&](Rig& r, bool triangle, float z = 0.5f) {
+            const float c[3][4] = {{1, 0.2f, 0, 0}, {1, 0.2f, 0, 0}, {1, 0.2f, 0, 0}};
+            r.Setup(c, 1.0f, z);
+            r.Inc(0x121C, {1});
+            r.Inc(0x0800, {u32(kTarget >> 32), u32(kTarget), TW * 4, TH, 0xD5, 1u << 12});
+            r.Inc(0x15D0, {2});                                             // SET_ANTI_ALIAS: MODE_2X2
+            r.Inc(0x1534, {1});                                             // SET_ANTI_ALIAS_ENABLE
+            if (triangle) { // pixels (0,0) (64,0) (0,32): the edge x / 64 + y / 32 = 1
+                float v[3][8];
+                r.Get(kVerts, v, sizeof v);
+                v[0][0] = -1; v[0][1] = -1; v[1][0] = 1; v[1][1] = -1; v[2][0] = -1; v[2][1] = 1;
+                r.Put(kVerts, v, sizeof v);
+            }
+        };
+        std::vector<u32> before(TW * TH), px(TW * TH);
+        for (u32 i = 0; i < before.size(); ++i) before[i] = Pattern(i);
+        auto inside = [&](u32 X, u32 Y, bool centre) {
+            const u32 s = (X & 1) | (Y & 1) << 1;
+            const u32 fx = (X / 2) * 16 + (centre ? 8 : sx[s]), fy = (Y / 2) * 16 + (centre ? 8 : sy[s]); // sixteenths
+            return fx + 2 * fy < 64 * 16;
+        };
+        const u32 kRed = 0xFF0033FFu; // (1, 0.2, 0, 1) as A8B8G8R8
+        { // (a) an edge: covered samples get the colour, the others keep the guest's bytes
+            Rig r(&renderer);
+            rig(r, true);
+            r.Put(kTarget, before.data(), before.size() * 4);
+            r.Draw();
+            CHECK(r.Submit(gap), "4x draw: %s", gap.c_str());
+            r.Get(kTarget, px.data(), px.size() * 4);
+            int bad = 0, partial = 0;
+            for (u32 Y = 0; Y < TH; ++Y)
+                for (u32 X = 0; X < TW; ++X) bad += px[Y * TW + X] != (inside(X, Y, false) ? kRed : before[Y * TW + X]);
+            for (u32 y = 0; y < 32; ++y)
+                for (u32 x = 0; x < 64; ++x) {
+                    int n = 0;
+                    for (u32 s = 0; s < 4; ++s) n += inside(2 * x + (s & 1), 2 * y + (s >> 1), false);
+                    partial += n > 0 && n < 4;
+                }
+            CHECK(bad == 0 && partial > 20, "4x coverage at the documented sample positions: %d of 8192 texels differ (%d partly covered pixels)", bad, partial);
+        }
+        { // (b) SET_SAMPLE_MASK 0b0101: only samples 0 and 2 are written; (b2) masks that differ: refused
+            Rig r(&renderer);
+            rig(r, false);
+            r.Inc(0x0FBC, {5, 5, 5, 5});
+            r.Put(kTarget, before.data(), before.size() * 4);
+            r.Draw();
+            CHECK(r.Submit(gap), "4x sample mask: %s", gap.c_str());
+            r.Get(kTarget, px.data(), px.size() * 4);
+            int bad = 0;
+            for (u32 Y = 0; Y < TH; ++Y)
+                for (u32 X = 0; X < TW; ++X) bad += px[Y * TW + X] != ((X & 1) ? before[Y * TW + X] : kRed);
+            CHECK(bad == 0, "4x sample mask 0101: %d texels differ", bad);
+            r.Inc(0x0FBC, {5, 1, 5, 5});
+            r.Draw();
+            CHECK(!r.Submit(gap) && gap.find("sample masks") != std::string::npos, "differing sample masks refused: %s", gap.c_str());
+        }
+        { // (c) SET_ANTI_ALIAS_ENABLE off: every sample follows the pixel's centre
+            Rig r(&renderer);
+            rig(r, true);
+            r.Inc(0x1534, {0});
+            r.Put(kTarget, before.data(), before.size() * 4);
+            r.Draw();
+            const bool ok = r.Submit(gap);
+            if (!ok && gap.find("VK_EXT_sample_locations") != std::string::npos) std::printf("note: disabled multisampling refused (%s)\n", gap.c_str());
+            else {
+                CHECK(ok, "4x target, multisampling off: %s", gap.c_str());
+                r.Get(kTarget, px.data(), px.size() * 4);
+                int bad = 0, ties = 0;
+                for (u32 Y = 0; Y < TH; ++Y)
+                    for (u32 X = 0; X < TW; ++X) {
+                        if ((X / 2) * 16 + 8 + 2 * ((Y / 2) * 16 + 8) == 64 * 16) { ++ties; continue; }
+                        bad += px[Y * TW + X] != (inside(X, Y, true) ? kRed : before[Y * TW + X]);
+                    }
+                CHECK(bad == 0, "4x target, multisampling off: %d texels differ (%d on the edge not compared)", bad, ties);
+            }
+        }
+        for (const u32 zfmt : {0x16u, 0x0Au}) { // (d) depth (and stencil), S8Z24 and ZF32: random guest contents survive the
+            // way into the multisampled image and back; the draw writes depth 0.25 where it passes GREATER
+            Rig r(&renderer);
+            rig(r, true, 0.25f);
+            r.Inc(0x0FE0, {u32(kDepth >> 32), u32(kDepth), zfmt, 0});
+            r.Inc(0x1228, {TW, TH, 1});
+            r.Inc(0x1538, {1});
+            const BlockLinear zl{TW * 4, TH, 1, 0, 0};
+            std::vector<u8> z0(zl.size()), z1(zl.size());
+            for (u32 i = 0; i + 4 <= z0.size(); i += 4) {
+                const u32 v = zfmt == 0x16 ? Pattern(i) : std::bit_cast<u32>((Pattern(i) >> 8) / 16777216.0f);
+                std::memcpy(&z0[i], &v, 4);
+            }
+            r.Put(kDepth, z0.data(), z0.size());
+            r.Inc(0x12CC, {1});
+            r.Inc(0x12E8, {1});
+            r.Inc(0x130C, {0x204});                                         // GREATER: 0.25 > stored
+            if (zfmt == 0x16) { // stencil: replace with 0x81 where the draw passes
+                r.Inc(0x1380, {1});
+                r.Inc(0x1384, {0x1E00, 0x1E00, 0x1E01, 0x207});
+                r.Inc(0x1394, {0x81, 0xFF, 0xFF});
+            }
+            r.Draw();
+            CHECK(r.Submit(gap), "4x depth (format %x): %s", zfmt, gap.c_str());
+            r.Get(kDepth, z1.data(), z1.size());
+            int bad = 0, written = 0;
+            for (u32 Y = 0; Y < TH; ++Y)
+                for (u32 X = 0; X < TW; ++X) {
+                    u32 a, b;
+                    std::memcpy(&a, &z0[zl.Offset(X * 4, Y)], 4);
+                    std::memcpy(&b, &z1[zl.Offset(X * 4, Y)], 4);
+                    const float d = zfmt == 0x16 ? (a & 0xFFFFFF) / 16777215.0f : std::bit_cast<float>(a);
+                    u32 want = a;
+                    if (inside(X, Y, false) && 0.25f > d) { want = zfmt == 0x16 ? (0x81u << 24 | 0x400000u) : std::bit_cast<u32>(0.25f); ++written; }
+                    if (zfmt == 0x16 && want != a) bad += (b >> 24) != 0x81 || std::abs(i32(b & 0xFFFFFF) - 0x400000) > 1; // 0.25 rounds to one of two
+                    else bad += b != want;
+                }
+            CHECK(bad == 0 && written > 200, "4x depth (format %x): %d of 8192 texels differ (%d written)", zfmt, bad, written);
+        }
+        { // (e) a pixel program that writes its sample index (PIXLD MY_INDEX) / 4 as red, then a program that
+          // fetches sample 2 of the result with TLD.MS (texture header MULTI_SAMPLE_COUNT 2X2)
+            using namespace shader_programs;
+            Header h;
+            h.Set(0, 5, 2); h.Set(5, 5, 3); h.Set(10, 4, 5);
+            h.Set(576, 4, 0xF);
+            shader_asm::Asm a;
+            a.Emit(Top(0xefe8) | 0 | (u64{0xFF} << 8) | (u64{5} << 31) | (u64{7} << 16) | (u64{7} << 45)); // PIXLD.MY_INDEX r0
+            a.Emit(Top(0x5c10) | 0 | (u64{0} << 8) | (u64{0} << 20) | (u64{7} << 16));                       // IADD r0 = r0 + r0
+            a.Emit(Top(0x5cb8) | 0 | (u64{0} << 20) | (u64{2} << 8) | (u64{2} << 10) | (u64{7} << 16));      // I2F.F32.U32 r0
+            a.Mov32i(4, std::bit_cast<u32>(0.125f));
+            a.Emit(Top(0x5c68) | 0 | (u64{0} << 8) | (u64{4} << 20) | (u64{7} << 16));                       // FMUL r0 = r0 * 0.125
+            a.Mov32i(1, 0); a.Mov32i(2, 0); a.Mov32i(3, std::bit_cast<u32>(1.0f));
+            a.Exit();
+            const auto ps = Bytes(h, a);
+            Rig r(&renderer);
+            rig(r, false);
+            r.Put(kRegion + 0x400, ps.data(), ps.size());
+            r.Put(kTarget, before.data(), before.size() * 4);
+            r.Draw();
+            CHECK(r.Submit(gap), "4x per-sample program: %s", gap.c_str());
+            r.Get(kTarget, px.data(), px.size() * 4);
+            int bad = 0;
+            for (u32 Y = 0; Y < TH; ++Y)
+                for (u32 X = 0; X < TW; ++X) { const u32 s = (X & 1) | (Y & 1) << 1; bad += std::abs(int(px[Y * TW + X] & 0xFF) - int(std::lround(s * 63.75f))) > 1; }
+            CHECK(bad == 0, "PIXLD.MY_INDEX: %d of 8192 texels differ", bad);
+            // the fetch: a pitch 4x texture of random texels; pixel (x, y) shows sample 2 of texture pixel (x, y)
+            Header h2;
+            h2.Set(0, 5, 2); h2.Set(5, 5, 3); h2.Set(10, 4, 5);
+            h2.Set(192, 2, 2); h2.Set(194, 2, 2);
+            h2.Set(576, 4, 0xF);
+            shader_asm::Asm b;
+            for (u32 c = 0; c < 2; ++c) {
+                b.Emit(Ipa(c, 0x80 + 4 * c, 0));
+                b.Emit(Top(0x5cb0) | c | (u64{c} << 20) | (u64{2} << 8) | (u64{2} << 10) | (u64{3} << 39) | (u64{7} << 16)); // F2I.U32.F32.TRUNC
+            }
+            b.Mov32i(4, 2);
+            b.Emit((u64{0xdc38} << 48) | (u64{1} << 50) | (u64{3} << 36) | (u64{0xF} << 31) | (u64{1} << 29) | (u64{4} << 20) | (u64{0} << 8) | 0 | (u64{7} << 16)); // TLD.LZ.MS 2D
+            b.Exit();
+            const auto ps2 = Bytes(h2, b);
+            Rig q(&renderer);
+            const float coord[3][4] = {{0, 0, 0, 0}, {128, 0, 0, 0}, {0, 64, 0, 0}};
+            auto tic = tic_tsc::BlockLinear(0x08, 2, kTexture, 64, 32, 1, 0);
+            tic.Set(235, 232, 2);
+            texture_rig(q, tic, tic_tsc::Sampler(1, 1, 1));
+            q.Setup(coord, 0.0f);
+            q.Put(kRegion + 0x400, ps2.data(), ps2.size());
+            const BlockLinear tl{TW * 4, TH, 1, 0, 0};
+            std::vector<u8> tex(tl.size());
+            for (u32 Y = 0; Y < TH; ++Y)
+                for (u32 X = 0; X < TW; ++X) std::memcpy(&tex[tl.Offset(X * 4, Y)], &before[Y * TW + X], 4);
+            q.Put(kTexture, tex.data(), tex.size());
+            q.Draw();
+            CHECK(q.Submit(gap), "multisampled texture fetch: %s", gap.c_str());
+            const auto got = read_px(q);
+            bad = 0;
+            for (u32 y = 0; y < kH; ++y)
+                for (u32 x = 0; x < kW; ++x) { u32 v; std::memcpy(&v, &got[(y * kW + x) * 4], 4); bad += v != before[(2 * y + 1) * TW + 2 * x]; }
+            CHECK(bad == 0, "TLD.MS sample 2: %d of 2048 pixels differ", bad);
+            // the same header with an ordinary sample: refused
+            Rig n(&renderer);
+            texture_rig(n, tic, tic_tsc::Sampler(1, 1, 1));
+            n.Draw();
+            CHECK(!n.Submit(gap) && gap.find("multisample") != std::string::npos, "a multisampled texture sampled without .MS refused: %s", gap.c_str());
+        }
+        { // (f) the draw of (a), then deko3d's resolve (dkCmdBufResolveImage: the 2D engine, centre origin, bilinear,
+          // SRC_X0 = SRC_Y0 = (2 - 1) / 2, two texels a pixel): each pixel
+          // is the average of its four samples, so an edge pixel's red is 255 * covered / 4
+            Rig r(&renderer);
+            rig(r, true);
+            std::vector<u32> black(TW * TH, 0xFF000000u);
+            r.Put(kTarget, black.data(), black.size() * 4);
+            r.Draw();
+            const u64 dst = kGpu + 0xE8000;
+            r.ch.classes.insert(0x902D);
+            r.IncSub(3, 0x000, {0x902D});
+            r.IncSub(3, 0x200, {0xD5, 1, 0, 1, 0, 64 * 4, 64, 32, u32(dst >> 32), u32(dst)});
+            r.IncSub(3, 0x230, {0xD5, 1, 0, 1});
+            r.IncSub(3, 0x244, {TW * 4, TW, TH, u32(kTarget >> 32), u32(kTarget)});
+            r.IncSub(3, 0x290, {0});
+            r.IncSub(3, 0x2AC, {3});
+            r.IncSub(3, 0x88C, {0x10});
+            r.IncSub(3, 0x8B0, {0, 0, 64, 32, 0, 2, 0, 2, 0x80000000, 0, 0x80000000}); // DU_DX = DV_DY = 2, SRC_X0 = SRC_Y0 = 0.5
+            r.IncSub(3, 0x8DC, {0});
+            const bool ok = r.Submit(gap);
+            CHECK(ok, "4x resolve through the 2D engine: %s", gap.c_str());
+            std::vector<u32> out(64 * 32);
+            r.Get(dst, out.data(), out.size() * 4);
+            int bad = 0;
+            for (u32 y = 0; y < 32; ++y)
+                for (u32 x = 0; x < 64; ++x) {
+                    int n = 0;
+                    for (u32 s = 0; s < 4; ++s) n += inside(2 * x + (s & 1), 2 * y + (s >> 1), false);
+                    bad += std::abs(int(out[y * 64 + x] & 0xFF) - n * 255 / 4) > 1;
+                }
+            CHECK(bad == 0, "4x resolve: %d of 2048 pixels differ", bad);
+        }
+        { // (g) 16 samples: refused
+            Rig r(&renderer);
+            rig(r, false);
+            r.Inc(0x15D0, {6});
+            r.Draw();
+            CHECK(!r.Submit(gap) && gap.find("SET_ANTI_ALIAS") != std::string::npos, "16 samples refused: %s", gap.c_str());
+        }
+        }
+    }
     { // 12c: an integer texture (R32 UINT): the program is compiled again with an unsigned sampled type,
       // and the texel's bits reach an RU32_GU32_BU32_AU32 target unchanged: (texel, 0, 0, 1)
         Rig r(&renderer);

@@ -91,6 +91,12 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, sha
     if (h.mip_lod_bias || h.min_lod_clamp) return "texture header level bias or level clamp (format not confirmed)";
     if (!LayoutTexture(h, out.storage, out.layout, why)) return why;
 
+    if (use.ms != (h.multi_sample_count != 0))
+        return use.ms ? "a multisample fetch from a texture that is not multisampled" : "a multisampled texture used without a multisample fetch";
+    if (use.ms) {
+        SampleCellOf(h.multi_sample_count, out.cell);
+        out.sample_kind = out.depth ? SampleKind::Depth : kind == shader::AttrType::Sint ? SampleKind::Sint : kind == shader::AttrType::Uint ? SampleKind::Uint : SampleKind::Float;
+    }
     // the shader's image type against the header's
     using shader::ir::TexDim;
     switch (h.type) {

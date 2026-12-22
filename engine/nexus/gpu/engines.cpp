@@ -340,6 +340,10 @@ void TextureTypes(shader::StageInterface& iface, const shader::CompiledShader& s
 
 class Maxwell3D final : public Engine {
 public:
+    // Registers start at zero, except the sample masks (SET_SAMPLE_MASK_X*_Y*), which start with every
+    // sample on: a guest that never sets them expects its samples covered (deko3d and nouveau both
+    // write 0xFFFF at start-up; the hardware's own reset value is not documented).
+    Maxwell3D() { for (u32 m = 0x0FBC; m < 0x0FCC; m += 4) regs_[m / 4] = 0xFFFF; }
     u32 Class() const override { return 0xB197; }
 
     Exec Write(u32 m, u32 v, Ctx& c) override {
@@ -733,15 +737,18 @@ private:
 //   fixed point), likewise for y. With SAMPLE_MODE ORIGIN CORNER, source texel j covers [j, j + 1),
 //   so point sampling takes floor(position): deko3d's blits (hardware-tested) program the 2D engine
 //   so (CORNER, DU_DX = source / destination size, SRC_X0 = source start + DU_DX / 2). With ORIGIN
-//   CENTER, how fractions round is not confirmed: only 1:1 copies at whole positions are carried out.
+//   CENTER, texel j's centre is at position j: deko3d's multisample resolve uses it with bilinear
+//   filtering, SRC_X0 = (samples_x - 1) / 2 and a step of samples_x, which averages a pixel's samples
+//   only if that holds. Point sampling then takes the nearest texel, floor(position + 1/2) (inferred;
+//   which way a tie goes is not confirmed).
 // - Formats: the same format, or conversions that are exact: R and B swapped between A8R8G8B8 and
 //   A8B8G8R8 (and their sRGB forms), and half floats widened to floats (RGBA, RG, R).
-// - Bilinear filtering (SAMPLE_MODE FILTER BILINEAR) with the corner origin: the usual weights
-//   between the four texels around position - 0.5, edges clamped, computed in float and rounded to
+// - Bilinear filtering (SAMPLE_MODE FILTER BILINEAR) with either origin: the usual weights
+//   between the four texels around the position, edges clamped, computed in float and rounded to
 //   the destination format. The hardware's weight precision is not documented, so results may
 //   differ from a Switch by one step of the format (docs/stage2/RENDERER.md). For 8-bit RGBA/BGRA
 //   UNORM and 16- and 32-bit float formats with the same number of components.
-// - Gaps: bilinear with the centre origin or other formats (sRGB, integer), other conversions
+// - Gaps: bilinear with other formats (sRGB, integer), other conversions
 //   (narrowing, sRGB and linear mixed, X8 formats), ROP/blend, colour keys, negative steps.
 class TwoD final : public Engine {
 public:
@@ -896,8 +903,7 @@ private:
         const u64 sx_fix = (u64{R(0x8D4)} << 32) | R(0x8D0), sy_fix = (u64{R(0x8DC)} << 32) | R(0x8D8);
         if ((R(0x8C4) >> 31) || (R(0x8CC) >> 31)) return c.Gap("2D copy with a negative step (mirroring)");
         if (R(0x8C4) > 0xFFFF || R(0x8CC) > 0xFFFF) return c.Gap("2D copy with a step of 65536 pixels or more");
-        if (!corner && (dudx != (u64{1} << 32) || dvdy != (u64{1} << 32) || R(0x8D0) || R(0x8D8)))
-            return c.Gap("2D copy with scaling or a fractional source position and the centre origin (rounding not confirmed)");
+        const u64 bias = corner ? 0 : u64{1} << 31; // centre origin: the nearest texel, floor(position + 1/2)
         Surf src, dst;
         if (!Read(src, false, c) || !Read(dst, true, c)) return Exec::Stop;
         const Conv conv = Conversion(src.format, dst.format);
@@ -913,7 +919,7 @@ private:
         for (u32 y = y0; y < y1; ++y)
             for (u32 x = x0; x < x1; ++x) {
                 // the sample position (32.32): with the corner origin texel floor(position), otherwise a whole position
-                const u64 sxp = sx_fix + u64{x - dx0} * dudx, syp = sy_fix + u64{y - dy0} * dvdy;
+                const u64 sxp = sx_fix + u64{x - dx0} * dudx + bias, syp = sy_fix + u64{y - dy0} * dvdy + bias;
                 const u64 sx = sxp >> 32, sy = syp >> 32;
                 if (sx >= src.width || sy >= src.height || x >= dst.width || y >= dst.height)
                     return c.Gap("2D copy outside a surface (source " + std::to_string(sx) + "," + std::to_string(sy) + ")");
@@ -925,7 +931,7 @@ private:
     }
     // A bilinear copy (see above). The source rows it needs are read once each.
     Exec Filtered(Ctx& c) {
-        if (!(R(0x88C) & 1)) return c.Gap("2D copy with bilinear filtering and the centre origin (where texel centres lie is not confirmed)");
+        const double half = (R(0x88C) & 1) ? 0.5 : 0.0; // corner: texel j's centre is at j + 0.5; centre: at j
         if ((R(0x8C4) >> 31) || (R(0x8CC) >> 31)) return c.Gap("2D copy with a negative step (mirroring)");
         if (R(0x8C4) > 0xFFFF || R(0x8CC) > 0xFFFF) return c.Gap("2D copy with a step of 65536 pixels or more");
         Surf src, dst;
@@ -962,7 +968,7 @@ private:
         };
         std::vector<u8> out(dst.bpp);
         for (u32 y = y0; y < y1; ++y) {
-            const double v = sy0 + (y - dy0) * dvdy - 0.5;
+            const double v = sy0 + (y - dy0) * dvdy - half;
             const double fy = std::floor(v);
             const float ty = static_cast<float>(v - fy);
             const u32 ya = static_cast<u32>(std::clamp<double>(fy, 0, src.height - 1)), yb = static_cast<u32>(std::clamp<double>(fy + 1, 0, src.height - 1));
@@ -970,7 +976,7 @@ private:
             const std::vector<float>* rb;
             if (!row(ya, ra) || !row(yb, rb)) return c.Gap("GPU channel error: 2D copy from unmapped GPU memory");
             for (u32 x = x0; x < x1; ++x) {
-                const double u = sx0 + (x - dx0) * dudx - 0.5;
+                const double u = sx0 + (x - dx0) * dudx - half;
                 const double fx = std::floor(u);
                 const float tx = static_cast<float>(u - fx);
                 const u32 xa = static_cast<u32>(std::clamp<double>(fx, 0, src.width - 1)), xb = static_cast<u32>(std::clamp<double>(fx + 1, 0, src.width - 1));

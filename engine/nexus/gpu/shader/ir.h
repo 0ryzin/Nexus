@@ -109,6 +109,9 @@ struct TexInfo {
     // 8 bits (x 7:0, y 15:8). Gradients (TexLod::Grad): d/dx and d/dy of each coordinate, in the
     // order dx0, dy0, dx1, dy1 (F32).
     i8 offset_arg = -1, grad_arg = -1;
+    // A fetch from a multisampled image (TLD.MS): the sample index (U32). Such images have one level.
+    bool ms = false;
+    i8 ms_arg = -1;
     // Offsets known when translating (the register was set from a constant in the same block):
     // Vulkan allows non-constant offsets only on gathers. offset_arg is then -1.
     bool offset_const = false;
@@ -118,8 +121,10 @@ inline u32 TexCoords(TexDim d) { return d == TexDim::D1 ? 1 : d == TexDim::D2 ? 
 // How the program uses one texture handle (the image type it needs).
 struct TexBinding {
     TexDim dim = TexDim::D2;
-    bool array = false, shadow = false;
+    bool array = false, shadow = false, ms = false;
 };
+// Program::specials numbers for PIXLD's results (S2R's registers are below 0x100)
+constexpr u32 kSpecialSampleId = 0x100, kSpecialCoverageMask = 0x101;
 
 enum GlobalAtomicOp : u32 { AtomAdd = 0, AtomSMin, AtomUMin, AtomSMax, AtomUMax, AtomAnd, AtomOr, AtomXor, AtomExch };
 

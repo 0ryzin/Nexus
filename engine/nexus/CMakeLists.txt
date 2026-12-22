@@ -45,7 +45,7 @@ endif()
 
 add_library(nexus_gpu STATIC gpu/gpu.cpp gpu/command_processor.cpp gpu/engines.cpp gpu/shader/maxwell_decode.cpp gpu/shader/shader_header.cpp gpu/shader/cfg.cpp gpu/shader/ir.cpp gpu/shader/translate.cpp gpu/shader/ir_interp.cpp gpu/shader/spirv.cpp gpu/shader/opt.cpp gpu/shader/cache.cpp gpu/shader/global_bases.cpp gpu/texture.cpp)
 # Vulkan renderer (GPU step E): Khronos headers vendored, Vulkan loaded at run time
-add_library(nexus_vk STATIC gpu/vk/loader.cpp gpu/vk/device.cpp gpu/vk/formats.cpp gpu/vk/texture_plan.cpp gpu/vk/surfaces.cpp gpu/vk/global_memory.cpp gpu/vk/textures.cpp gpu/vk/limits.cpp gpu/vk/renderer.cpp gpu/vk/presenter.cpp)
+add_library(nexus_vk STATIC gpu/vk/loader.cpp gpu/vk/device.cpp gpu/vk/formats.cpp gpu/vk/texture_plan.cpp gpu/vk/surfaces.cpp gpu/vk/ms_copy.cpp gpu/vk/global_memory.cpp gpu/vk/textures.cpp gpu/vk/limits.cpp gpu/vk/renderer.cpp gpu/vk/presenter.cpp)
 target_include_directories(nexus_vk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/Vulkan-Headers/include)
 target_link_libraries(nexus_vk PUBLIC nexus_gpu ${CMAKE_DL_LIBS})
 target_compile_options(nexus_vk PRIVATE ${NEXUS_WARNINGS} -Wno-missing-field-initializers) # ({sType} initialisers)

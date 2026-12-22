@@ -46,7 +46,7 @@ enum : u32 { CapSampled1D = 43, CapSampledBuffer = 46, DimBuffer = 5, CapSampled
 enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment = 4, ModeOriginUpperLeft = 7,
              ScInput = 1, ScOutput = 3, DecBuiltIn = 11, DecNoPerspective = 13, DecFlat = 14, DecCentroid = 16,
              DecLocation = 30, DecComponent = 31, BuiltInPosition = 0, BuiltInPointSize = 1, BuiltInClipDistance = 3,
-             BuiltInFragCoord = 15, BuiltInSampleMask = 20, BuiltInVertexIndex = 42, BuiltInInstanceIndex = 43, CapDenormPreserve = 4464, CapDenormFlushToZero = 4465, CapSignedZeroInfNanPreserve = 4466,
+             BuiltInFragCoord = 15, BuiltInSampleMask = 20, BuiltInSampleId = 18, CapSampleRateShading = 35, ImgSample = 0x40, BuiltInVertexIndex = 42, BuiltInInstanceIndex = 43, CapDenormPreserve = 4464, CapDenormFlushToZero = 4465, CapSignedZeroInfNanPreserve = 4466,
              ModeDenormPreserve = 4459, ModeDenormFlushToZero = 4460, ModeSignedZeroInfNanPreserve = 4461, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScWorkgroup = 4, ScFunction = 7, ScStorageBuffer = 12,
              DecBlock = 2, DecArrayStride = 6, DecNoContraction = 42, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35 };
 enum : u32 { GlslSin = 13, GlslCos = 14, GlslExp2 = 29, GlslRoundEven = 2, GlslTrunc = 3, GlslFloor = 8, GlslCeil = 9, GlslFindSMsb = 74, GlslFindUMsb = 75, GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80 };
@@ -394,7 +394,7 @@ public:
                 caps_.insert(CapImageQuery);
                 continue;
             }
-            const u32 img = m.Type({OpTypeImage, sampled_t, dims[static_cast<int>(b.dim)], b.shadow ? 1u : 0u, b.array ? 1u : 0u, 0, 1, 0}, OpTypeImage);
+            const u32 img = m.Type({OpTypeImage, sampled_t, dims[static_cast<int>(b.dim)], b.shadow ? 1u : 0u, b.array ? 1u : 0u, b.ms ? 1u : 0u, 1, 0}, OpTypeImage);
             const u32 sampled = m.Type({OpTypeSampledImage, img}, OpTypeSampledImage);
             const u32 var = m.Id();
             m.Put(m.decorations, OpDecorate, {var, DecDescriptorSet, 0});
@@ -478,8 +478,8 @@ public:
         if (t.kind == ir::TexKind::QuerySize) {
             const u32 img = Op(OpImage, img_t, {si});
             const u32 n = (t.dim == ir::TexDim::Cube ? 2 : nc) + (t.array ? 1 : 0);
-            const u32 size = Op(OpImageQuerySizeLod, n == 1 ? it : m.Vec(it, n), {img, Op(OpBitcast, it, {A(t.lod_arg)})});
-            const u32 levels = Op(OpImageQueryLevels, it, {img});
+            const u32 size = t.ms ? Op(OpImageQuerySize, m.Vec(it, n), {img}) : Op(OpImageQuerySizeLod, n == 1 ? it : m.Vec(it, n), {img, Op(OpBitcast, it, {A(t.lod_arg)})});
+            const u32 levels = t.ms ? m.Const(it, 1) : Op(OpImageQueryLevels, it, {img});
             u32 c[4];
             for (u32 k = 0; k < 3; ++k) c[k] = k < n ? (n == 1 ? size : Op(OpCompositeExtract, it, {size, k})) : m.Const(it, 0);
             c[3] = levels;
@@ -525,9 +525,12 @@ public:
                     c[k] = Op(OpIAdd, it, {c[k], Op(OpShiftRightArithmetic, it, {Op(OpBitcast, it, {up}), m.ConstU(32 - bits)})});
                 }
             }
-            u32 mask = ImgLod;
-            std::vector<u32> ops{lod};
-            if (t.offset_const) offset_operand(mask, ops);
+            u32 mask = t.ms ? u32{ImgSample} : u32{ImgLod}; // (the image operands follow in the order of their bits)
+            std::vector<u32> ops{t.ms ? Op(OpBitcast, it, {A(t.ms_arg)}) : lod};
+            if (t.offset_const && t.ms) { // the offset's bit is below Sample's: added to the coordinates instead
+                for (u32 k = 0; k < nc; ++k)
+                    c[k] = Op(OpIAdd, it, {c[k], m.Const(it, static_cast<u32>(static_cast<i32>(t.offset_value << (32 - bits * (k + 1))) >> (32 - bits)))});
+            } else if (t.offset_const) offset_operand(mask, ops);
             std::vector<u32> args{img, Vector(it, c), mask};
             args.insert(args.end(), ops.begin(), ops.end());
             return texels(OpImageFetch, args);
@@ -670,6 +673,8 @@ public:
         Module& m = m_;
         const u32 ut = m.U32();
         if (sr == 0x12) return m.ConstU(std::bit_cast<u32>(iface_.y_negate ? -1.0f : 1.0f));
+        if (sr == ir::kSpecialSampleId) return Op(OpBitcast, ut, {Op(OpLoad, m.I32(), {sample_id_})});
+        if (sr == ir::kSpecialCoverageMask) return Op(OpBitcast, ut, {Op(OpCompositeExtract, m.I32(), {Op(OpLoad, m.Array(m.I32(), 1), {coverage_in_}), 0})});
         if (sr == 0x11) return Op(OpBitcast, ut, {Op(OpLoad, m.I32(), {invocation_id_})});
         const bool tid = sr >= 0x21 && sr <= 0x23;
         u32& var = tid ? local_id_ : group_id_;
@@ -680,6 +685,11 @@ public:
         Module& m = m_;
         for (u32 sr : p_.specials) {
             if (sr >= 0x21 && sr <= 0x23 && !local_id_) local_id_ = Var(ScInput, m.Vec(m.U32(), 3), {{DecBuiltIn, BuiltInLocalInvocationId}});
+            if (sr == ir::kSpecialSampleId) {
+                sample_id_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInSampleId}, {DecFlat}});
+                caps_.insert(CapSampleRateShading);
+            }
+            if (sr == ir::kSpecialCoverageMask) coverage_in_ = Var(ScInput, m.Array(m.I32(), 1), {{DecBuiltIn, BuiltInSampleMask}, {DecFlat}});
             if (sr >= 0x25 && sr <= 0x27 && !group_id_) group_id_ = Var(ScInput, m.Vec(m.U32(), 3), {{DecBuiltIn, BuiltInWorkgroupId}});
         }
     }
@@ -952,7 +962,7 @@ private:
     std::map<u32, TexVar> tex_var_;
     std::set<u32> caps_;
     u32 shared_var_ = 0, shared_words_ = 0, shared_tmp_ = 0;
-    u32 local_var_ = 0, local_words_ = 0, local_id_ = 0, group_id_ = 0, front_facing_ = 0, primitive_id_ = 0, gs_position_ = 0, invocation_id_ = 0, layer_ = 0, viewport_ = 0;
+    u32 local_var_ = 0, local_words_ = 0, local_id_ = 0, group_id_ = 0, front_facing_ = 0, primitive_id_ = 0, gs_position_ = 0, invocation_id_ = 0, layer_ = 0, viewport_ = 0, sample_id_ = 0, coverage_in_ = 0;
     u32 glsl_ = 0, state_var_ = 0, pc_var_ = 0;
     std::map<u32, u32> reg_var_, pred_var_, cbuf_var_;
     std::set<u32> decorated_;

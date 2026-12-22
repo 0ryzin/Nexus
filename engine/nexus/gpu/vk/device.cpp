@@ -109,8 +109,14 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
             VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
             p2.pNext = &p12;
             p12.pNext = &p11;
+            VkPhysicalDeviceSampleLocationsPropertiesEXT slp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT};
             if (Has(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) p11.pNext = &hostp;
+            if (Has(VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME)) { slp.pNext = p11.pNext; p11.pNext = &slp; }
             props2(d->phys_, &p2);
+            // positions are multiples of 1/16 in 0..15/16: what the guest's registers can express
+            if (slp.sampleLocationSampleCounts && slp.sampleLocationCoordinateRange[0] <= 0.0f && slp.sampleLocationCoordinateRange[1] >= 0.9375f &&
+                slp.sampleLocationSubPixelBits >= 4)
+                c.sample_location_counts = slp.sampleLocationSampleCounts;
             c.max_allocation = p11.maxMemoryAllocationSize;
             c.host_import_align = hostp.minImportedHostPointerAlignment;
             c.driver_name = p12.driverName;
@@ -134,6 +140,8 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     want.depthClamp = c.depth_clamp = h.depthClamp;
     want.multiViewport = c.multi_viewport = h.multiViewport;
     want.samplerAnisotropy = c.sampler_anisotropy = h.samplerAnisotropy;
+    want.sampleRateShading = c.sample_rate_shading = h.sampleRateShading;
+    want.alphaToOne = c.alpha_to_one = h.alphaToOne;
     want.logicOp = c.logic_op = h.logicOp;
     want.fillModeNonSolid = c.fill_mode_non_solid = h.fillModeNonSolid;
     want.wideLines = c.wide_lines = h.wideLines;
@@ -192,6 +200,10 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
         *want_tail = &want_lines;
         want_tail = &want_lines.pNext;
         c.smooth_lines = true;
+    }
+    if (c.sample_location_counts) {
+        enable.push_back(VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME);
+        c.sample_locations = true;
     }
     if (opt.swapchain) {
         if (!Has(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) { why = "the Vulkan device has no VK_KHR_swapchain"; return nullptr; }

@@ -339,11 +339,6 @@ void TwoD() {
             ok &= r.R32(dst + (y * 32 + x) * 4) == want;
         }
     CHECK(ok, "2D copy: block-linear source pixels at the clipped destination, the rest untouched");
-    // a scaled copy is a gap
-    r.Inc(2, 0x8C4, {2});
-    r.Inc(2, 0x8DC, {3});
-    CHECK(!r.Submit(r.ch, gap) && gap.find("scaling") != std::string::npos, "scaled 2D copy: gap (%s)", gap.c_str());
-
     // pitch surfaces, the corner origin (as deko3d's blits program it: DU_DX = source / destination size,
     // SRC_X0 = source start + DU_DX / 2), point sampling
     auto copy = [&](u32 sfmt, u32 sbpp, u32 sw, u32 sh, u32 dfmt, u32 dbpp, u32 dw, u32 dh, u64 dudx, u64 dvdy, u64 sx0, u64 sy0, u32 mode,
@@ -424,8 +419,13 @@ void TwoD() {
       const bool ok = copy(0xCA, 8, 2, 1, 0xCA, 8, 1, 1, 2 * one, one, one, one / 2, 0x11, halves, out);
       u16 h; std::memcpy(&h, out.data(), 2);
       CHECK(ok && h == 0x3E00, "2D copy RGBA16F, bilinear: 1.5 (%s, %04x)", gap.c_str(), h); }
-    CHECK(!copy(0xD5, 4, 8, 8, 0xD5, 4, 4, 4, 2 * one, 2 * one, one, one, 0x10, rgba_pattern, out) && gap.find("centre origin") != std::string::npos,
-          "2D copy, bilinear with the centre origin: gap (%s)", gap.c_str());
+// (d) the centre origin (deko3d's resolve of 4x surfaces: SRC_X0 = 0.5, a step of 2): the average of
+    // texels 0 and 1, 2 and 3; and point sampling takes the nearest texel
+    { auto four = [](Rig& q, u64 at) { const u32 v[4] = {0xFF000000u, 0xFF000064u, 0xFF0000C8u, 0xFF0000F0u}; q.Put(at, v, 16); };
+      const bool ok = copy(0xD5, 4, 4, 1, 0xD5, 4, 2, 1, 2 * one, one, one / 2, 0, 0x10, four, out);
+      CHECK(ok && out[0] == 50 && out[4] == 220, "2D copy, bilinear with the centre origin: %s (%u %u)", gap.c_str(), out[0], out[4]);
+      const bool ok2 = copy(0xD5, 4, 4, 1, 0xD5, 4, 2, 1, 2 * one, one, one / 4 * 3, 0, 0, four, out);
+      CHECK(ok2 && out[0] == 100 && out[4] == 240, "2D copy, point sampling with the centre origin: %s (%u %u)", gap.c_str(), out[0], out[4]); }
 }
 
 } // namespace

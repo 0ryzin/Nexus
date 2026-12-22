@@ -19,6 +19,13 @@ u64 UploadBytes(const TexturePlan& p, const TextureLevel& lv) {
     return LevelBytes(lv);
 }
 VkImageAspectFlags Aspect(const TexturePlan& p) { return p.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT; }
+void DestroyMs(const Functions& f, VkDevice device, const MsTexture& m) {
+    for (const auto* list : {&m.ms, &m.flats})
+        for (const SampleCopier::Side& s : *list)
+            for (VkImageView v : {s.attachment, s.sampled}) if (v) f.vkDestroyImageView(device, v, nullptr);
+    if (m.flat) f.vkDestroyImage(device, m.flat, nullptr);
+    if (m.memory) f.vkFreeMemory(device, m.memory, nullptr);
+}
 std::string Hex(u64 v) {
     char b[24];
     std::snprintf(b, sizeof b, "0x%llX", static_cast<unsigned long long>(v));
@@ -66,7 +73,7 @@ std::vector<u64> TextureCache::Key(u64 as_id, const TexturePlan& p) {
     const TextureLayout& l = p.layout;
     std::vector<u64> k = {as_id, h.address, static_cast<u64>(p.format), static_cast<u64>(p.image_type), u64{p.cube}, u64{p.depth}, h.components,
                           h.pitch, h.block_width_log2, h.block_height_log2, h.block_depth_log2, h.tile_width_in_gobs, u64{h.gob3d},
-                          l.levels, l.layers, l.layer_stride, l.total_bytes, u64{p.stencil}};
+                          l.levels, l.layers, l.layer_stride, l.total_bytes, u64{p.stencil}, p.cell.x_log2, p.cell.y_log2};
     for (u32 i = 0; i < l.levels; ++i) {
         const TextureLevel& lv = l.level[i];
         k.insert(k.end(), {lv.offset, lv.width, lv.height, lv.depth, u64{lv.block_linear}, lv.pitch, lv.element_bytes, lv.Offset(1, 1, lv.depth > 1 ? 1 : 0)});
@@ -101,7 +108,8 @@ void TextureCache::Release(Entry& e) {
     std::vector<VkImageView> views;
     for (auto& [k, v] : e.views) views.push_back(v);
     // after the batches that sample it (gpu/vk/device.h)
-    dev_.Defer([&f, device, views, image = e.image, memory = e.memory] {
+    dev_.Defer([&f, device, views, image = e.image, memory = e.memory, ms = e.ms] {
+        DestroyMs(f, device, ms);
         for (VkImageView v : views) f.vkDestroyImageView(device, v, nullptr);
         if (image) f.vkDestroyImage(device, image, nullptr);
         if (memory) f.vkFreeMemory(device, memory, nullptr);
@@ -134,11 +142,12 @@ TextureCache::~TextureCache() { Clear(); }
 // ---- one operation's textures ----
 
 namespace {
-std::string MakeImage(Device& dev, const TexturePlan& p, VkImage& image, VkDeviceMemory& memory, VkDeviceSize& bytes) {
+std::string OneImage(Device& dev, const TexturePlan& p, bool flat, VkImage& image, VkDeviceMemory& memory, VkDeviceSize& bytes) {
     const Functions& f = dev.fn();
     const VkDevice device = dev.device();
     auto failr = [](const char* what, VkResult r) { return std::string(what) + " failed: " + ResultName(r); };
     const TextureLayout& l = p.layout;
+    const bool ms = p.cell.samples() > 1;
     VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ii.imageType = p.image_type;
     ii.format = p.format;
@@ -149,6 +158,18 @@ std::string MakeImage(Device& dev, const TexturePlan& p, VkImage& image, VkDevic
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
     ii.tiling = VK_IMAGE_TILING_OPTIMAL;
     ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (ms) { // the samples are drawn into the image from its flat companion
+        const VkImageUsageFlags attach = p.depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        if (CopyFormat(p.format) != p.format) ii.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        if (!flat) {
+            ii.extent = {l.level[0].width >> p.cell.x_log2, l.level[0].height >> p.cell.y_log2, 1};
+            ii.samples = static_cast<VkSampleCountFlagBits>(p.cell.samples());
+            ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | attach;
+        }
+        VkImageFormatProperties ip{};
+        const VkResult r = f.vkGetPhysicalDeviceImageFormatProperties(dev.physical(), ii.format, ii.imageType, ii.tiling, ii.usage, ii.flags, &ip);
+        if (r || !(ip.sampleCounts & ii.samples)) return "the Vulkan device has no " + std::to_string(ii.samples) + "-sample textures of format " + p.storage.name;
+    }
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (VkResult r = f.vkCreateImage(device, &ii, nullptr, &image); r) return failr("vkCreateImage (texture)", r);
     VkMemoryRequirements req;
@@ -159,9 +180,30 @@ std::string MakeImage(Device& dev, const TexturePlan& p, VkImage& image, VkDevic
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = type;
     if (VkResult r = f.vkAllocateMemory(device, &ai, nullptr, &memory); r) return failr("vkAllocateMemory (texture)", r);
+    bytes += req.size;
     if (VkResult r = f.vkBindImageMemory(device, image, memory, 0); r) return failr("vkBindImageMemory (texture)", r);
-    bytes = req.size;
     return {};
+}
+
+std::string MakeImage(Device& dev, SampleCopier& copier, const TexturePlan& p, VkImage& image, VkDeviceMemory& memory, MsTexture& ms, VkDeviceSize& bytes) {
+    bytes = 0;
+    if (std::string e = OneImage(dev, p, false, image, memory, bytes); !e.empty()) return e;
+    if (p.cell.samples() == 1) return {};
+    if (std::string e = OneImage(dev, p, true, ms.flat, ms.memory, bytes); !e.empty()) return e;
+    ms.ms.resize(p.layout.layers);
+    ms.flats.resize(p.layout.layers);
+    for (u32 k = 0; k < p.layout.layers; ++k)
+        for (bool flat : {false, true}) {
+            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            vi.image = flat ? ms.flat : image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = CopyFormat(p.format);
+            vi.subresourceRange = {Aspect(p), 0, 1, k, 1};
+            VkImageView v = VK_NULL_HANDLE;
+            if (VkResult r = dev.fn().vkCreateImageView(dev.device(), &vi, nullptr, &v); r) return std::string("vkCreateImageView (texture) failed: ") + ResultName(r);
+            (flat ? ms.flats[k].sampled : ms.ms[k].attachment) = v; // samples only go from the flat image to the other
+        }
+    return copier.Prepare(CopyFormat(p.format), p.sample_kind, p.cell, true);
 }
 
 std::vector<u64> ViewKey(const TexturePlan& p) {
@@ -206,7 +248,7 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
         if (!as.Read(p.header.address, t.guest.data(), t.guest.size())) return "texture at " + Hex(p.header.address) + " is in unmapped GPU memory";
         if (!cache_) {
             VkDeviceSize b;
-            if (std::string e = MakeImage(dev_, p, t.image, t.memory, b); !e.empty()) return e;
+            if (std::string e = MakeImage(dev_, copier_, p, t.image, t.memory, t.ms, b); !e.empty()) return e;
             if (std::string e = MakeView(dev_, p, t.image, t.view); !e.empty()) return e;
             continue;
         }
@@ -215,13 +257,14 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
         if (!e) {
             e = cache_->Insert(std::move(key), tick);
             VkDeviceSize b = 0;
-            if (std::string err = MakeImage(dev_, p, e->image, e->memory, b); !err.empty()) { cache_->Erase(e->key); return err; }
+            if (std::string err = MakeImage(dev_, copier_, p, e->image, e->memory, e->ms, b); !err.empty()) { cache_->Erase(e->key); return err; }
             cache_->Account(*e, b);
             ++cache_->creates;
         }
         e->last_use = tick;
         t.cached = true;
         t.image = e->image;
+        t.ms = e->ms;
         t.initialised = e->initialised;
         if (e->initialised && e->shadow == t.guest) {
             t.upload = false;
@@ -297,22 +340,24 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
     return {};
 }
 
-void TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags dst_stages) {
+std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags dst_stages) {
     const Functions& f = dev_.fn();
     recorded_ = true;
     for (Tex& t : texs_) {
         if (!t.upload) continue;
         const TextureLayout& l = t.plan.layout;
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        const bool ms = t.plan.cell.samples() > 1; // the upload goes to the flat image, its samples to the texture
+        if (ms) t.initialised = false;             // (every texel of both is written: nothing is kept)
         // a cached image may still be read by earlier recorded work: wait for those reads
         b.srcAccessMask = t.initialised ? VK_ACCESS_SHADER_READ_BIT : 0;
         b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         b.oldLayout = t.initialised ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
         b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.image = t.image;
+        b.image = ms ? t.ms.flat : t.image;
         b.subresourceRange = {Aspect(t.plan), 0, l.levels, 0, l.layers};
-        f.vkCmdPipelineBarrier(cmd, t.initialised ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+        f.vkCmdPipelineBarrier(cmd, t.initialised || ms ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
                                nullptr, 0, nullptr, 1, &b);
         std::vector<VkBufferImageCopy> regions;
         VkDeviceSize off = t.staging_offset;
@@ -326,7 +371,32 @@ void TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags dst_stag
                 regions.push_back(c);
                 off += UploadBytes(t.plan, lv);
             }
-        f.vkCmdCopyBufferToImage(cmd, staging_.buffer, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<u32>(regions.size()), regions.data());
+        f.vkCmdCopyBufferToImage(cmd, staging_.buffer, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<u32>(regions.size()), regions.data());
+        if (ms) {
+            const VkImageLayout read = t.plan.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            const VkImageLayout at = t.plan.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            const VkAccessFlags write = t.plan.depth ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b.newLayout = read;
+            f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+            b.image = t.image;
+            b.srcAccessMask = 0;
+            b.dstAccessMask = write | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+            b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            b.newLayout = at;
+            f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+            for (u32 k = 0; k < l.layers; ++k)
+                if (std::string e = copier_.Record(cmd, CopyFormat(t.plan.format), t.plan.sample_kind, t.plan.cell, true, t.ms.flats[k], t.ms.ms[k],
+                                                   l.level[0].width >> t.plan.cell.x_log2, l.level[0].height >> t.plan.cell.y_log2); !e.empty()) return e;
+            b.srcAccessMask = write;
+            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            b.oldLayout = at;
+            b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+            continue;
+        }
         b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -334,6 +404,7 @@ void TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags dst_stag
         // later recorded work (this batch's next draws) samples it too
         f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, dst_stages | (t.cached ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : 0), 0, 0, nullptr, 0, nullptr, 1, &b);
     }
+    return {};
 }
 
 void TextureSet::AddLayoutBindings(std::vector<VkDescriptorSetLayoutBinding>& out) const {
@@ -377,7 +448,8 @@ void TextureSet::Destroy() {
             continue;
         }
         // after the batch that samples it (gpu/vk/device.h)
-        dev_.Defer([&f, device, view = t.view, image = t.image, memory = t.memory] {
+        dev_.Defer([&f, device, view = t.view, image = t.image, memory = t.memory, ms = t.ms] {
+            DestroyMs(f, device, ms);
             if (view) f.vkDestroyImageView(device, view, nullptr);
             if (image) f.vkDestroyImage(device, image, nullptr);
             if (memory) f.vkFreeMemory(device, memory, nullptr);

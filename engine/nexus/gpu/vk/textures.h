@@ -15,6 +15,14 @@
 
 namespace nexus::gpu::vk {
 
+// The flat companion of a multisampled texture image, and the views the samples are copied through
+// (gpu/vk/ms_copy.h), one pair for each layer.
+struct MsTexture {
+    VkImage flat = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    std::vector<SampleCopier::Side> ms, flats;
+};
+
 // Textures kept on the device between draws and launches. Each entry is one image for one piece
 // of guest memory (address space, address, format, type, size, levels, layers) with a copy of the
 // guest bytes it was made from. A draw reads the texture's guest memory as before (the read writes
@@ -33,6 +41,7 @@ public:
         std::vector<u8> shadow;           // the guest bytes the image holds
         bool initialised = false;         // has been uploaded at least once (layout SHADER_READ_ONLY)
         std::map<std::vector<u64>, VkImageView> views;
+        MsTexture ms;
         u64 last_use = 0;
     };
     explicit TextureCache(Device& dev, VkDeviceSize budget = VkDeviceSize{512} << 20) : dev_(dev), budget_(budget) {}
@@ -68,7 +77,7 @@ class TextureSet {
 public:
     // With a cache, images come from it and stay there (see TextureCache); without, they are made
     // for this operation and destroyed with it.
-    explicit TextureSet(Device& dev, TextureCache* cache = nullptr, u64 as_id = 0) : dev_(dev), cache_(cache), as_id_(as_id) {}
+    TextureSet(Device& dev, SampleCopier& copier, TextureCache* cache = nullptr, u64 as_id = 0) : dev_(dev), copier_(copier), cache_(cache), as_id_(as_id) {}
     ~TextureSet() { Destroy(); }
     TextureSet(const TextureSet&) = delete;
     TextureSet& operator=(const TextureSet&) = delete;
@@ -80,7 +89,7 @@ public:
     // Reads the textures from guest memory and creates the images, views and samplers.
     std::string Create(AddressSpace& as, std::map<std::vector<u32>, VkSampler>& samplers);
     // Upload commands; the images end in SHADER_READ_ONLY_OPTIMAL for `dst_stages`.
-    void RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags dst_stages);
+    std::string RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags dst_stages);
     void AddLayoutBindings(std::vector<VkDescriptorSetLayoutBinding>& out) const;
     // Descriptor writes into `set`; `infos` must stay alive until the writes are made.
     void AddWrites(VkDescriptorSet set, std::vector<VkDescriptorImageInfo>& infos, std::vector<VkWriteDescriptorSet>& writes) const;
@@ -104,10 +113,12 @@ private:
         bool cached = false;  // the image and view belong to the cache
         bool initialised = false; // a cached image already in SHADER_READ_ONLY_OPTIMAL
         std::vector<u8> guest;    // read in Create, for the upload
+        MsTexture ms;             // multisampled: the cache entry's, or this operation's own
         Device::Buffer data;      // a texel buffer's bytes, and its view
         VkBufferView buffer_view = VK_NULL_HANDLE;
     };
     Device& dev_;
+    SampleCopier& copier_;
     TextureCache* cache_;
     u64 as_id_;
     bool recorded_ = false;

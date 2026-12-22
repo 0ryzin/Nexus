@@ -26,6 +26,7 @@
 
 #include "gpu/block_linear.h"
 #include "gpu/vk/device.h"
+#include "gpu/vk/ms_copy.h"
 
 namespace nexus::gpu {
 class AddressSpace;
@@ -82,6 +83,14 @@ struct CachedSurface {
     VkImageView view = VK_NULL_HANDLE;
     VkDeviceSize image_size = 0;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    // Multisampled surfaces: `width` x `height` count the guest's texels (one per sample); the image
+    // has width >> x_log2 pixels a row. `flat` is the single-sample image the buffer copies use, and
+    // the samples move between the two (gpu/vk/ms_copy.h).
+    SampleCell cell;
+    SampleKind kind = SampleKind::Float;
+    VkImage flat = VK_NULL_HANDLE;
+    VkDeviceMemory flat_memory = VK_NULL_HANDLE;
+    SampleCopier::Side ms_side, flat_side;
     std::vector<u8> shadow;  // the guest bytes as NEXUS last uploaded or wrote back
     bool known = false;      // `shadow` holds them
     bool dirty = false;      // the image is newer than guest memory
@@ -93,14 +102,15 @@ struct CachedSurface {
 
 class SurfaceCache {
 public:
-    explicit SurfaceCache(Device& dev) : dev_(dev) {}
+    explicit SurfaceCache(Device& dev) : dev_(dev), copier_(dev) {}
+    SampleCopier& copier() { return copier_; }
     ~SurfaceCache();
     SurfaceCache(const SurfaceCache&) = delete;
     SurfaceCache& operator=(const SurfaceCache&) = delete;
 
     // The cached surface for a description in address space `as_id`, created when new.
-    std::string Get(u64 as_id, const ColorSurface& c, CachedSurface*& out);
-    std::string Get(u64 as_id, const DepthSurface& z, CachedSurface*& out);
+    std::string Get(u64 as_id, const ColorSurface& c, SampleCell cell, CachedSurface*& out);
+    std::string Get(u64 as_id, const DepthSurface& z, SampleCell cell, CachedSurface*& out);
     // A framebuffer for `pass` over the surfaces' views (cached).
     std::string Framebuffer(VkRenderPass pass, const std::vector<CachedSurface*>& s, u32 w, u32 h, VkFramebuffer& out);
     // Writes back the dirty surfaces of `as` that overlap [lo, hi) (all of them by default).
@@ -132,6 +142,7 @@ private:
     std::string Create(CachedSurface& s);
     void DestroySurface(CachedSurface& s);
     Device& dev_;
+    SampleCopier copier_;
     std::map<std::vector<u64>, std::unique_ptr<CachedSurface>> surfaces_;
     std::map<std::vector<u64>, VkFramebuffer> framebuffers_; // (pass, views..., w, h)
     u64 serial_ = 0, dirty_count_ = 0, image_bytes_ = 0;
@@ -153,14 +164,15 @@ public:
     // Finds the cached images, compares clean ones with guest memory and stages the ones that
     // changed, and gets the framebuffer for `render_pass`.
     std::string Acquire(AddressSpace& as, u64 as_id, VkRenderPass render_pass);
-    void RecordUpload(VkCommandBuffer cmd);   // changed surfaces uploaded; every surface ready to render to
+    std::string RecordUpload(VkCommandBuffer cmd);   // changed surfaces uploaded; every surface ready to render to
     void Written();                           // after the operation: the targets are dirty
     void Destroy();
 
     std::vector<ColorSurface> colors;
     bool has_depth = false;
     DepthSurface depth;
-    u32 width = 0, height = 0;               // framebuffer: the smallest target
+    SampleCell cell;                         // SET_ANTI_ALIAS: samples per pixel of every target
+    u32 width = 0, height = 0;               // framebuffer, in pixels: the smallest target
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
     u64 uploaded_bytes = 0;                  // this operation's uploads
 

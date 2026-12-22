@@ -57,7 +57,7 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 16; // 16: texture buffers; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
+constexpr u32 kFormat = 17; // 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
                             // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input; 8: integer texture handles; 9: alpha test; 10: global memory base pointers; 11: compute; 12: biased sampling outside pixel programs;
                             // 13: shared memory of exactly the declared size; 14: a sorted global memory table of any length;
                             // 15: point size for draws of points
@@ -219,7 +219,7 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             x.Bytes(e->spirv.data(), e->spirv.size() * 4);
             x.Str(e->error);
             x.U32(static_cast<u32>(e->textures.size()));
-            for (auto [h, b] : e->textures) { x.U32(h); x.U32(static_cast<u32>(b.dim)); x.U32(b.array); x.U32(b.shadow); }
+            for (auto [h, b] : e->textures) { x.U32(h); x.U32(static_cast<u32>(b.dim)); x.U32(b.array); x.U32(b.shadow); x.U32(b.ms); }
             x.U32(e->uses_global);
             x.U32(e->local_bytes);
             x.U32(e->cbufs_used);
@@ -324,8 +324,8 @@ bool ShaderCache::Load(const std::string& path, std::string* reason) {
         const u32 nt = x.U32();
         if (!x.ok || nt > 4096) { stopped = "bad entry " + std::to_string(k); break; }
         for (u32 t = 0; t < nt; ++t) {
-            const u32 h = x.U32(), dim = x.U32(), array = x.U32(), shadow = x.U32();
-            e->textures.push_back({h, ir::TexBinding{static_cast<ir::TexDim>(dim & 3), array != 0, shadow != 0}});
+            const u32 h = x.U32(), dim = x.U32(), array = x.U32(), shadow = x.U32(), ms = x.U32();
+            e->textures.push_back({h, ir::TexBinding{static_cast<ir::TexDim>(dim & 3), array != 0, shadow != 0, ms != 0}});
         }
         e->uses_global = x.U32() != 0;
         e->local_bytes = x.U32();

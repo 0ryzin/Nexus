@@ -131,23 +131,86 @@ bool BlendFactor(u32 v, VkBlendFactor& out) {
     }
 }
 
+// The multisample state of a draw. Registers: clb197.h (names below); the default sample positions,
+// and that byte i of SET_ANTI_ALIAS_SAMPLE_POSITIONS is sample i's (x 3:0, y 7:4, in sixteenths),
+// from deko3d's gpu_3d_ms.cpp, whose 2x, 4x and 8x patterns are exactly Vulkan's standard ones.
+struct Multisample {
+    u32 samples = 1;
+    float min_shading = 0.0f;       // > 0: per-sample shading
+    VkSampleMask mask = 0xFFFFFFFF;
+    bool alpha_to_coverage = false, alpha_to_one = false;
+    bool custom_positions = false;  // positions[] differ from the standard ones
+    u8 positions[16] = {};
+};
+std::string ReadMultisample(const u32* regs, u32 samples, const Capabilities& caps, Multisample& out) {
+    auto reg = [regs](u32 m) { return regs[m / 4]; };
+    out.samples = samples;
+    const bool enable = reg(0x1534) & 1; // SET_ANTI_ALIAS_ENABLE
+    if (reg(0x0FB4) & 1) { // SET_TIR: rasterising at another rate than the targets'
+        SampleCell r;
+        if (!SampleCellOf(reg(0x0FB8) & 7, r) || r.samples() != samples) return "rasterising with more samples than the targets have (SET_TIR, SET_ANTI_ALIAS_RASTER)";
+    }
+    if (reg(0x11F8) & 1) return "coverage to colour (SET_COVERAGE_TO_COLOR)";
+    if (samples > 1) {
+        const u32 passes = reg(0x0754) & 0xF; // SET_HYBRID_ANTI_ALIAS_CONTROL PASSES (rnndb SAMPLE_SHADING MIN_SAMPLES)
+        if (passes > 1) {
+            if (!caps.sample_rate_shading) return "per-sample shading (the Vulkan device has none)";
+            out.min_shading = std::min(1.0f, static_cast<float>(passes) / static_cast<float>(samples));
+        }
+        out.alpha_to_coverage = enable && (reg(0x153C) & 1); // SET_ANTI_ALIAS_ALPHA_CONTROL
+    }
+    out.alpha_to_one = enable && (reg(0x153C) >> 4 & 1);
+    if (out.alpha_to_one && !caps.alpha_to_one) return "alpha to one (the Vulkan device has no alphaToOne)";
+    if (enable) { // SET_SAMPLE_MASK_X0_Y0 .. X1_Y1: one mask for each pixel of a 2x2 block
+        const u32 m = reg(0x0FBC) & 0xFFFF;
+        for (u32 i = 1; i < 4; ++i)
+            if (((reg(0x0FBC + 4 * i) ^ m) & ((1u << samples) - 1)) != 0) return "sample masks that differ between neighbouring pixels";
+        out.mask = m;
+    }
+    // positions: the pattern repeats over the 16 entries (they serve several pixels of a block)
+    static const u8 kStandard[4][8] = {{0x88}, {0xCC, 0x44}, {0x26, 0x6E, 0xA2, 0xEA}, {0x59, 0xB7, 0x9D, 0x35, 0xD3, 0x71, 0xFB, 0x1F}};
+    const u8* standard = kStandard[std::countr_zero(samples)];
+    bool any = false;
+    for (u32 i = 0; i < 16; ++i) {
+        out.positions[i] = static_cast<u8>(reg(0x11E0 + 4 * (i / 4)) >> (8 * (i % 4)));
+        any |= out.positions[i] != 0;
+    }
+    if (!enable) { // every sample is covered as the pixel's centre is (OpenGL's rule for disabled multisampling)
+        if (samples == 1) return {};
+        std::fill(out.positions, out.positions + 16, u8{0x88});
+    } else if (!any) { // never set: the standard positions
+        return {};
+    } else {
+        for (u32 i = samples; i < 16; ++i)
+            if (out.positions[i] != out.positions[i % samples]) return "sample positions that differ between neighbouring pixels";
+    }
+    if (std::equal(standard, standard + samples, out.positions)) return {};
+    if (!caps.sample_locations || !(caps.sample_location_counts & samples))
+        return enable ? "programmed sample positions (the Vulkan device has no VK_EXT_sample_locations for " + std::to_string(samples) + " samples)"
+                      : "multisampled targets with SET_ANTI_ALIAS_ENABLE off (the Vulkan device has no VK_EXT_sample_locations)";
+    out.custom_positions = true;
+    return {};
+}
+
 } // namespace
 
 VkRenderPass VulkanRenderer::RenderPass(const SurfaceSet& s, std::string& why) {
     std::vector<u32> key;
     for (const ColorSurface& c : s.colors) key.push_back(c.format);
     key.push_back(s.has_depth ? s.depth.format : 0);
+    key.push_back(s.cell.samples());
+    const VkSampleCountFlagBits samples = static_cast<VkSampleCountFlagBits>(s.cell.samples());
     if (auto it = render_passes_.find(key); it != render_passes_.end()) return it->second;
     std::vector<VkAttachmentDescription> att;
     std::vector<VkAttachmentReference> refs;
     for (const ColorSurface& c : s.colors) {
         refs.push_back({static_cast<u32>(att.size()), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
-        att.push_back({0, c.format, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        att.push_back({0, c.format, samples, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                        VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
     }
     VkAttachmentReference zref{static_cast<u32>(att.size()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
     if (s.has_depth)
-        att.push_back({0, s.depth.format, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_LOAD,
+        att.push_back({0, s.depth.format, samples, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_LOAD,
                        VK_ATTACHMENT_STORE_OP_STORE, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL});
     VkSubpassDescription sub{};
     sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
@@ -264,7 +327,6 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     }
     if (negative_one_to_one && !caps.depth_clip_control) return "renderer: the -1..1 clip depth range needs VK_EXT_depth_clip_control on the Vulkan device";
     if (reg(0x19C0) & 1) return "renderer: SET_BLEND_FLOAT_OPTION ZERO_TIMES_ANYTHING_IS_ZERO is not supported yet";
-    if (reg(0x1534) & 1) return "renderer: multisampling (SET_ANTI_ALIAS_ENABLE) is not supported yet (GPU step E4)";
     if (reg(0x15CC) & 0x1FFFF) return "renderer: layered rendering (SET_RT_LAYER) is not supported yet";
     // SET_WINDOW_ORIGIN MODE (bit 0) LOWER_LEFT: no source we have shows what it does to positions and
     // winding (neither deko3d nor nouveau sets it), so it is refused; FLIP_Y (bit 4) is handled below
@@ -362,6 +424,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     if (std::string e = surf.Read(d.regs, true, {}, reg(0x1538) & 1); !e.empty()) return "renderer: " + e;
     const u32 count = static_cast<u32>(surf.colors.size());
     const u32 fb_w = surf.width, fb_h = surf.height;
+    // ---- multisampling: the targets' mode is SET_ANTI_ALIAS (surf.cell) ----
+    Multisample msaa;
+    if (std::string e = ReadMultisample(d.regs, surf.cell.samples(), caps, msaa); !e.empty()) return "renderer: " + e;
     // SET_CT_WRITE(i), SET_BLEND(i) and the per-target blend state are read per position in the
     // CT_SELECT list. Whether the index is the position or the target number is not confirmed,
     // so the two must agree where the list is not in order.
@@ -664,7 +729,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             if (d.stages[j].shader->cbufs_used >> i & 1) cbufs.push_back({j * 18 + i, VkStage(d.stages[j].stage), &d.stages[j].cbufs[i]});
 
     // ---- textures and samplers: handle -> TIC and TSC indices -> descriptors -> plans ----
-    TextureSet texset(dev_, texture_cache_on_ ? &textures_ : nullptr, as.id());
+    TextureSet texset(dev_, surfaces_.copier(), texture_cache_on_ ? &textures_ : nullptr, as.id());
     for (u32 j : slots)
         if (std::string e = texset.Add(*d.stages[j].shader, VkStage(d.stages[j].stage), d.regs, d.stages[j].cbufs.data(), as); !e.empty())
             return "renderer: " + e;
@@ -702,6 +767,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
                           u64{static_cast<u32>(o->compareOp)} << 24 | u64{o->compareMask} << 32 | u64{o->writeMask} << 40 | u64{o->reference} << 48);
     }
     key.push_back(u64{static_cast<u32>(front_face)} | u64{cull_mode} << 8 | u64{depth_clamp} << 16 | u64{negative_one_to_one} << 17 | u64{smooth_lines} << 18);
+    key.push_back(u64{msaa.samples} | u64{msaa.alpha_to_coverage} << 8 | u64{msaa.alpha_to_one} << 9 | u64{msaa.custom_positions} << 10 | u64{msaa.mask} << 32);
+    key.push_back(std::bit_cast<u32>(msaa.min_shading));
+    if (msaa.custom_positions) { u64 w[2]; std::memcpy(w, msaa.positions, 16); key.push_back(w[0]); key.push_back(w[1]); }
     key.push_back(~0ull);
     for (auto& b : bindings) key.push_back(u64{b.binding} << 32 | b.stride);
     for (auto& a : attrs) key.push_back(u64{a.location} << 48 | u64{a.binding} << 40 | u64{static_cast<u32>(a.format)} << 16 | a.offset);
@@ -767,7 +835,18 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         line_ci.lineRasterizationMode = VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_EXT;
         if (smooth_lines) rs.pNext = &line_ci;
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        ms.rasterizationSamples = static_cast<VkSampleCountFlagBits>(msaa.samples);
+        ms.sampleShadingEnable = msaa.min_shading > 0.0f;
+        ms.minSampleShading = msaa.min_shading;
+        ms.pSampleMask = &msaa.mask;
+        ms.alphaToCoverageEnable = msaa.alpha_to_coverage;
+        ms.alphaToOneEnable = msaa.alpha_to_one;
+        VkSampleLocationEXT at[16];
+        for (u32 i = 0; i < 16; ++i) at[i] = {(msaa.positions[i] & 0xF) / 16.0f, (msaa.positions[i] >> 4) / 16.0f};
+        VkPipelineSampleLocationsStateCreateInfoEXT locations{VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT};
+        locations.sampleLocationsEnable = VK_TRUE;
+        locations.sampleLocationsInfo = {VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT, nullptr, ms.rasterizationSamples, {1, 1}, msaa.samples, at};
+        if (msaa.custom_positions) ms.pNext = &locations;
         VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
         dss.depthTestEnable = depth_test;
         dss.depthWriteEnable = depth_write;
@@ -907,9 +986,10 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     if (!writes.empty()) f.vkUpdateDescriptorSets(device, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
 
     // ---- record: upload, draw, read back ----
+    std::string record_error;
     const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
-        texset.RecordUpload(cmd, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
-        surf.RecordUpload(cmd);
+        if (std::string e = texset.RecordUpload(cmd, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT); !e.empty()) { record_error = e; return; }
+        if (std::string e = surf.RecordUpload(cmd); !e.empty()) { record_error = e; return; }
         VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         rb.renderPass = pipe.render_pass;
         rb.framebuffer = surf.framebuffer;
@@ -941,6 +1021,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         }
     }, why);
     if (!ok) return fail(why);
+    if (!record_error.empty()) return fail(record_error);
 
     // the targets are now newer than guest memory: written back at the next synchronisation point,
     // or before anything else reads or writes their memory (gpu/vk/surfaces.h)
@@ -1017,8 +1098,9 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
     }
     const VkClearRect rect{{{x0, y0}, {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)}}, 0, 1};
     const Functions& f = dev_.fn();
+    std::string record_error;
     const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
-        surf.RecordUpload(cmd);
+        if (std::string e = surf.RecordUpload(cmd); !e.empty()) { record_error = e; return; }
         VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         rb.renderPass = pass;
         rb.framebuffer = surf.framebuffer;
@@ -1028,6 +1110,7 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
         f.vkCmdEndRenderPass(cmd);
     }, why);
     if (!ok) return "renderer: " + why;
+    if (!record_error.empty()) return "renderer: " + record_error;
     surf.Written();
     surfaces_.Trim();
     ++clears_;
@@ -1105,7 +1188,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
 
     // resources
     std::string why;
-    TextureSet texset(dev_, texture_cache_on_ ? &textures_ : nullptr, as.id());
+    TextureSet texset(dev_, surfaces_.copier(), texture_cache_on_ ? &textures_ : nullptr, as.id());
     if (std::string e = texset.Add(sh, VK_SHADER_STAGE_COMPUTE_BIT, c.regs, c.cbufs.data(), as, c.sampler_via_header ? 1 : 0); !e.empty())
         return "renderer: " + e;
     GlobalWindows gw(dev_, &view_);
@@ -1176,8 +1259,9 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     std::vector<VkDescriptorImageInfo> image_infos;
     texset.AddWrites(set, image_infos, writes);
     if (!writes.empty()) f.vkUpdateDescriptorSets(device, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
+    std::string record_error;
     const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
-        texset.RecordUpload(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        if (std::string e = texset.RecordUpload(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT); !e.empty()) { record_error = e; return; }
         f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
         f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &set, 0, nullptr);
         for (const DispatchPart& d : parts) {
@@ -1190,6 +1274,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
         f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     }, why);
     if (!ok) return fail(why);
+    if (!record_error.empty()) return fail(record_error);
     if (std::string e = gw.WriteBack(as); !e.empty()) return fail(e);
     cleanup();
     ++dispatches_;

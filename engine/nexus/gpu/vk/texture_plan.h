@@ -10,6 +10,7 @@
 #include "gpu/shader/ir.h"
 #include "gpu/texture.h"
 #include "gpu/vk/device.h"
+#include "gpu/vk/ms_copy.h"
 
 namespace nexus::gpu::vk {
 
@@ -22,6 +23,10 @@ struct TexturePlan {
     VkImageType image_type = VK_IMAGE_TYPE_2D;
     VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
     u32 base_level = 0, level_count = 1;
+    // Multisampled textures (header MULTI_SAMPLE_COUNT): the layout's level counts texels, one per
+    // sample; the image has width >> cell.x_log2 pixels a row (gpu/vk/ms_copy.h).
+    SampleCell cell;
+    SampleKind sample_kind = SampleKind::Float;
     bool buffer = false;   // a texel buffer (TIC type ONE_D_BUFFER): `texels` elements from the header's address
     u64 texels = 0;
     bool cube = false;     // a cube map (six layers: +X, -X, +Y, -Y, +Z, -Z)

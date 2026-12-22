@@ -141,10 +141,16 @@ u32 AutoBlockDepth(u32 log2, u32 slices) {
 bool LayoutTexture(const TextureHeader& h, const TextureStorage& s, TextureLayout& out, std::string& why) {
     out = TextureLayout{};
     if (!s.bytes) { why = "unknown texture format"; return false; }
-    if (h.multi_sample_count) { why = "multisampled textures"; return false; }
     const bool pitch = h.version == TicVersion::Pitch;
     if (!pitch && h.version != TicVersion::BlockLinear) { why = "texture header version " + std::to_string(static_cast<u32>(h.version)); return false; }
     u32 width = h.width, height = h.height, depth = 1, layers = 1, levels = h.max_mip_level + 1;
+    if (h.multi_sample_count) { // a texel for every sample (gpu/vk/ms_copy.h; the cell of each mode)
+        static const u8 kX[6] = {0, 1, 1, 2, 2, 1}, kY[6] = {0, 0, 1, 1, 1, 0};
+        if (h.multi_sample_count > 5) { why = "textures with 16 samples or a coverage mode (MULTI_SAMPLE_COUNT " + std::to_string(h.multi_sample_count) + ")"; return false; }
+        if ((h.type != TicType::D2 && h.type != TicType::D2NoMipmap && h.type != TicType::D2Array) || h.max_mip_level) { why = "multisampled textures other than 2D ones with one level"; return false; }
+        width <<= kX[h.multi_sample_count];
+        height <<= kY[h.multi_sample_count];
+    }
     switch (h.type) {
     case TicType::D1: height = 1; break;
     case TicType::D2: break;

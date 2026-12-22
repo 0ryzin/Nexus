@@ -260,7 +260,7 @@ int main() {
     }
     CHECK(Refused(Build({TexV(6, false, 1, 1, false, 4, 2, 8, 1)}), "with clamp"), "tex lba");
     CHECK(Refused(Build({TexV(2, false, 1, 1, false, 4, 2, 8, 1)}), "LOD bias outside a pixel shader"), "bias in compute");
-    CHECK(Refused(Build({Tlds(6, 0, 4, 2, 3, RZ, 1)}), "multisample"), "tlds ms");
+    { const auto g = Build({Tlds(6, 0, 4, 2, 3, RZ, 1)}); CHECK(!Refused(g, "multisample"), "tlds ms is translated"); }
 
     CHECK(Refused(Build({Texs(1, 0, 4, 2, 3, RZ, 1), Texs(10, 0, 4, 2, 3, RZ, 1)}), "two different image types"), "handle used as 2D and 3D");
     CHECK(Refused(Build({Texs(4, 4, 4, 2, 8, RZ, 1)}), "depth-compare results"), "texs dc rg");

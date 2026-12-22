@@ -810,16 +810,17 @@ public:
     // The first texture use of a handle fixes its image type; a different use is refused.
     bool UseTexture(const TexInfo& t) {
         if (t.kind == TexKind::QuerySize) return true; // resolved in Finish()
-        TexBinding b{t.dim, t.array, t.shadow};
+        TexBinding b{t.dim, t.array, t.shadow, t.ms};
         auto [it, fresh] = p_.textures.emplace(t.handle, b);
-        if (!fresh && (it->second.dim != b.dim || it->second.array != b.array || it->second.shadow != b.shadow))
+        if (!fresh && (it->second.dim != b.dim || it->second.array != b.array || it->second.shadow != b.shadow || it->second.ms != b.ms))
             return Unsupported("texture " + std::to_string(t.handle) + " used as two different image types");
         return true;
     }
     // Emits the operation; args: coordinates then the optional ones in TexInfo's order.
     u32 EmitTex(TexInfo t, const std::vector<u32>& coords, std::optional<u32> layer, std::optional<u32> lod, std::optional<u32> dref,
-                std::optional<u32> offset = std::nullopt, const std::vector<u32>& grads = {}) {
+                std::optional<u32> offset = std::nullopt, const std::vector<u32>& grads = {}, std::optional<u32> sample = std::nullopt) {
         std::vector<u32> a = coords;
+        if (sample) { t.ms_arg = static_cast<i8>(a.size()); a.push_back(U(*sample)); }
         if (layer) { t.array_arg = static_cast<i8>(a.size()); a.push_back(U(Emit(Opcode::And, Type::U32, {U(*layer), ImmU(0xFFFF)}))); }
         if (lod) { t.lod_arg = static_cast<i8>(a.size()); a.push_back(*lod); }
         if (dref) { t.dref_arg = static_cast<i8>(a.size()); a.push_back(F(*dref)); }
@@ -944,9 +945,8 @@ public:
         auto it = modes.find(mode);
         if (it == modes.end()) return Unsupported("TLDS mode " + std::to_string(mode));
         const M m = it->second;
-        if (m.ms) return Unsupported("multisample fetch");
         TexInfo t;
-        t.kind = TexKind::Fetch; t.dim = m.dim; t.array = m.array; t.lod = m.ll ? TexLod::Explicit : TexLod::Zero; t.handle = insn_.Bits(36, 13);
+        t.kind = TexKind::Fetch; t.dim = m.dim; t.array = m.array; t.ms = m.ms; t.lod = m.ll ? TexLod::Explicit : TexLod::Zero; t.handle = insn_.Bits(36, 13);
         std::vector<u32> comps;
         if (!ScalarMask(comps) || !TexCommon(t, false, !insn_.Bit(59))) return false;
         const u32 nc = TexCoords(m.dim);
@@ -955,16 +955,18 @@ public:
             const u32 ra = insn_.Bits(8, 8), rb = insn_.Bits(20, 8);
             src = {RegAt(ra, 0), RegAt(rb, 0), RegAt(rb, 1)};
         } else {
-            src = ScalarSources(nc + (m.ll ? 1 : 0) + (m.aoffi ? 1 : 0));
+            src = ScalarSources(nc + (m.ms ? 1 : 0) + (m.ll ? 1 : 0) + (m.aoffi ? 1 : 0));
         }
         size_t k = 0;
         std::optional<u32> layer, lod, offset;
         if (m.array) layer = src[k++];
         std::vector<u32> coords;
         for (u32 c = 0; c < nc; ++c) coords.push_back(U(src[k++]));
+        std::optional<u32> sample;
+        if (m.ms) sample = src[k++];
         if (m.ll) lod = U(src[k++]);
         if (m.aoffi) offset = src[k++];
-        ScalarResults(EmitTex(t, coords, layer, lod, std::nullopt, offset), comps);
+        ScalarResults(EmitTex(t, coords, layer, lod, std::nullopt, offset, {}, sample), comps);
         return true;
     }
     bool Tld4s() {
@@ -1026,21 +1028,24 @@ public:
     }
     bool Tld() {
         const bool aoffi = insn_.Bit(35);
-        if (insn_.Bit(50)) return Unsupported("multisample fetch");
         if (insn_.Bit(54)) return Unsupported("TLD.CL");
         TexInfo t;
         t.kind = TexKind::Fetch; t.dim = VecDim(); t.array = insn_.Bit(28); t.lod = insn_.Bit(55) ? TexLod::Explicit : TexLod::Zero;
         t.handle = insn_.Bits(36, 13);
+        t.ms = insn_.Bit(50); // the sample index comes first in rb (nouveau: coordinates, sample, level, ..., offsets)
         if (t.dim == TexDim::Cube) return Unsupported("fetch from a cube texture");
         if (t.dim == TexDim::D3 && t.array) return Unsupported("3D array texture");
+        if (t.ms && t.dim != TexDim::D2) return Unsupported("a multisample fetch from a 1D or 3D texture");
+        if (t.ms && t.lod == TexLod::Explicit) return Unsupported("a multisample fetch with a level");
         if (!TexCommon(t, false, false)) return false;
         std::vector<u32> coords, rest;
-        std::optional<u32> layer, lod, offset;
-        VectorCommon(t, coords, layer, rest, (t.lod == TexLod::Explicit ? 1 : 0) + (aoffi ? 1 : 0), false);
+        std::optional<u32> layer, lod, offset, sample;
+        VectorCommon(t, coords, layer, rest, (t.ms ? 1 : 0) + (t.lod == TexLod::Explicit ? 1 : 0) + (aoffi ? 1 : 0), false);
         size_t k = 0;
+        if (t.ms) sample = rest[k++];
         if (t.lod == TexLod::Explicit) lod = U(rest[k++]);
         if (aoffi) offset = rest[k++];
-        VectorResults(EmitTex(t, coords, layer, lod, std::nullopt, offset), insn_.Bits(31, 4));
+        VectorResults(EmitTex(t, coords, layer, lod, std::nullopt, offset, {}, sample), insn_.Bits(31, 4));
         return true;
     }
     bool Tld4() {
@@ -1108,7 +1113,7 @@ public:
             insn_ = Insn{};
             insn_.op = Op::TXQ;
             if (it == p_.textures.end()) { Unsupported("size of texture " + std::to_string(t.handle) + ", which the program does not sample (its kind is unknown)"); continue; }
-            t.dim = it->second.dim; t.array = it->second.array; t.shadow = it->second.shadow;
+            t.dim = it->second.dim; t.array = it->second.array; t.shadow = it->second.shadow; t.ms = it->second.ms;
             const u32 n = (t.dim == TexDim::Cube ? 2 : TexCoords(t.dim)) + (t.array ? 1 : 0);
             for (u32 c = n; c < 3; ++c)
                 if (t.mask >> c & 1) { Unsupported("size component " + std::to_string(c) + ", which this kind of texture does not have"); break; }
@@ -1324,6 +1329,23 @@ public:
         return true;
     }
 
+
+    // PIXLD: what the rasteriser knows of the pixel. MY_INDEX (5): the sample this invocation runs
+    // for; COVMASK (1): the samples the primitive covers. The operand is an immediate 0 as nouveau
+    // emits it. The others (sample count, positions) are refused.
+    bool Pixld() {
+        if (!IsPixel()) return Unsupported("PIXLD outside a pixel shader");
+        const u32 what = insn_.Bits(31, 3);
+        if (what != 1 && what != 5) {
+            static const char* const names[8] = {"COUNT", "COVMASK", "COVERED", "OFFSET", "CENTROID_OFFSET", "MY_INDEX", "6", "7"};
+            return Unsupported(std::string("PIXLD ") + names[what]);
+        }
+        if (insn_.Bits(8, 8) != 255 || insn_.Bits(20, 8)) return Unsupported("PIXLD with an operand");
+        const u32 sr = what == 5 ? kSpecialSampleId : kSpecialCoverageMask;
+        p_.specials.insert(sr);
+        SetReg(insn_.rd, Emit(Opcode::GetSpecial, Type::U32, {}, sr));
+        return true;
+    }
 
     // ---- half-precision pairs (HADD2, HMUL2, HFMA2) -------------------------------------------
     // A register holds two halves: lane 0 in bits 15:0, lane 1 in bits 31:16. Operand selections
@@ -1671,6 +1693,7 @@ public:
         case Op::RED: return Red();
         case Op::STL: return Stl();
         case Op::S2R: return S2r();
+        case Op::PIXLD: return Pixld();
         case Op::FSWZADD: return Fswzadd();
         case Op::IMAD: return Imad();
         case Op::TEXS: return Texs();
