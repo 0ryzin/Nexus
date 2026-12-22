@@ -197,6 +197,7 @@ struct World {
         buffer = l.heap.base;
         k.MapNew(*p, buffer, 0x100000, kernel::memstate::Normal, mem::PermRW);
         k.MapNew(*p, l.heap.base + 0x200000, 0x40000, kernel::memstate::Normal, mem::PermRW); // lent by nx_transfer_memory
+        k.MapNew(*p, l.heap.base + 0x280000, 0x80000, kernel::memstate::Normal, mem::PermRW); // lent by nx_transfer_memory_at
         Handle h = 0;
         k.CreateThread(*p, l.code.base, 0, l.stack.base + 0x10000, 44, 0, &t, &h);
     }
@@ -288,10 +289,10 @@ void nx_set_input(u64 buttons, i32 lx, i32 ly) {
 }
 // A transfer memory object over heap memory, as svcCreateTransferMemory makes it (the SVC itself is
 // checked by the guest kernel test): the source is locked until the object goes away.
-u32 nx_transfer_memory(u64 size) {
+u32 nx_transfer_memory_at(u64 heap_offset, u64 size) {
     auto tm = std::make_shared<kernel::TransferMemory>();
     tm->owner = g->p;
-    tm->address = Runtime_heap() + 0x200000;
+    tm->address = Runtime_heap() + heap_offset;
     tm->size = size;
     tm->state = kernel::memstate::Normal;
     g->p->memory->Retag(tm->address, size, kernel::memstate::TagOf(kernel::memstate::Normal, kernel::memstate::AttrLocked));
@@ -300,6 +301,7 @@ u32 nx_transfer_memory(u64 size) {
     g->p->handles.Add(tm, &h);
     return h;
 }
+u32 nx_transfer_memory(u64 size) { return nx_transfer_memory_at(0x200000, size); }
 int nx_ipc_tests(void); // test_ipc.c
 int nx_fsp_tests(void); // test_fsp.c
 int nx_boot_tests(void); // test_boot.c
@@ -308,13 +310,14 @@ int nx_nv_tests(void);   // test_nv.c
 int nx_vi_tests(void);   // test_vi.c
 int nx_draw_tests(void); // test_draw.c
 int nx_audout_tests(void); // test_audout.c
+int nx_audren_tests(void); // test_audren_ipc.c
 }
 
 int main() {
     World w;
     g = &w;
     const int a = nx_ipc_tests();
-    int b = nx_fsp_tests() | nx_boot_tests() | nx_hid_tests() | nx_nv_tests() | nx_vi_tests() | nx_draw_tests() | nx_audout_tests();
+    int b = nx_fsp_tests() | nx_boot_tests() | nx_hid_tests() | nx_nv_tests() | nx_vi_tests() | nx_draw_tests() | nx_audout_tests() | nx_audren_tests();
     if (g_window) {
         const bool ok = g_window_bad == 0 && g_window_frames >= 2 && g_window_frames == w.frames.size();
         std::printf("%s: window: %llu of %zu frames shown and read back exactly%s%s\n", ok ? "ok" : "FAIL",

@@ -22,6 +22,7 @@ result.
 | `acc:u0` | 0-5, 50, 51, 100, 140; IProfile 0, 1, 10, 11 | same |
 | `hid` | see `hid.cpp`: applet resource and shared memory, npad setup and activation, style-set events, six-axis and vibration settings | `ipc_vs_libnx` (test_hid.c), guest suite (svcMapSharedMemory) |
 | `audout:u` | 0-3; IAudioOut 0-13 (DeviceOut, 48 kHz stereo Int16) | `ipc_vs_libnx` (test_audout.c) |
+| `audren:u` | 0, 1, 2, 4; IAudioRenderer 0-10, 12, 13; IAudioDevice 0-8, 10-12 | `audren` (test_audren.cpp), `ipc_vs_libnx` (test_audren_ipc.c, libnx's own audio driver) |
 | `time:u` / `time:a` / `time:s` | 0-4, 100; ISystemClock 0, 2; ISteadyClock 0; ITimeZoneService 0, 2-4, 100, 101, 201, 202 | same |
 
 ## Start-up services (am, apm, set, lm, acc)
@@ -163,7 +164,7 @@ connected and nothing is pressed. Touch, mouse, keyboard and debug pad stay empt
   - `test_audout.c` (33 checks, libnx's client layouts): list and open; two buffers over
     emulated time, released in order with the event; the played count; the exact samples at the
     sink, in order after 10 ms of silence while stopped; volume; flush; stop; and the refusals.
-  - `test_audio` (12 checks): the ring and its overflow, a device thread (frames in order,
+  - `test_audio` (20 checks): the ring and its overflow, a device thread (frames in order,
     underruns as silence, a clean stop), mixing and clamping, and the fallback where no sound
     server exists.
   - Mutation: releasing a buffer as soon as it starts playing fails 5 checks.
@@ -171,8 +172,33 @@ connected and nothing is pressed. Touch, mouse, keyboard and debug pad stay empt
   - **Real host sound output.** This machine has no sound device; the PulseAudio and ALSA back
     ends were loaded and failed cleanly with their reasons. WASAPI is built by CI on Windows and
     has not been run.
-  - **`audren:u`**, the audio renderer most games use, is not implemented yet: a game that opens
-    it stops with a gap naming it.
+
+## audren, the audio renderer (since 22 Dec 2026)
+
+- **What it is.** Most games use this service. The game describes voices, mixes, effects and sinks
+  in one update buffer, and the renderer makes one frame every 5 ms of guest time. Sources and the
+  differences from a console: `docs/research/AUDREN.md`.
+- **Voices:** PCM 8/16/24/32-bit, float and ADPCM; queues of four wave buffers; loops with counts
+  and regions; pitch and sample rate; two filters; volumes that change smoothly; a short fade when
+  a voice stops.
+- **Mixing:** sub mixes in any order, splitters (with filters from revision 12), the final mix.
+- **Effects:** buffer mix, aux, delay, reverb, I3DL2 reverb, biquad, limiter (with statistics),
+  capture, compressor.
+- **Sinks:** the output device (six channels are brought down to stereo) and circular buffers.
+- **Output devices** (`IAudioDevice`): the list, volumes and active device. The active one follows
+  handheld or docked mode, and its volume is applied.
+- **Tests:**
+  - `test_audren` (229 checks) builds updates byte by byte for revisions 1 to 15 and checks the
+    samples. 300 randomly damaged updates run under the sanitizers.
+  - `test_audren_ipc.c` (43 checks) drives the service with libnx's unmodified audio driver. It
+    found a real mistake: an unused voice entry has id 0, and NEXUS took it to mean voice 0.
+- **Not tested:** a game, or real speakers.
+
+## Losing and finding the output device (since 22 Dec 2026)
+
+`HostSink` (`audio/sink.h`) keeps trying when there is no output device, and opens one again after
+it goes away. On Windows it also follows a change of the default device. Checked with a simulated
+device in `test_audio`; not tried with real hardware.
 
 ## Verification
 

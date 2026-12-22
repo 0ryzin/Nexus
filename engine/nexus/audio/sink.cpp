@@ -98,7 +98,7 @@ void Sink::Run() {
             std::fill(buf.begin() + u64{n} * kChannels, buf.end(), i16{0});
             ++underruns_;
         }
-        if (!DeviceWrite(buf.data(), period_)) break; // the device went away: frames are dropped from now on
+        if (!DeviceWrite(buf.data(), period_)) { lost_ = true; break; } // the device went away: frames are dropped from now on
         written_ += n;
     }
 }
@@ -112,12 +112,58 @@ void CaptureSink::Take(std::vector<i16>& out) {
     }
 }
 
-std::unique_ptr<Sink> OpenDefaultSink(std::string& why) {
-    const char* e = std::getenv("NEXUS_AUDIO");
-    const std::string want = e ? e : "";
+HostSink::HostSink(Opener open, u32 retry_ms) : Sink("host", 0, 0), open_(std::move(open)), retry_ms_(retry_ms) {
+    now_ = open_(why_);
+    watch_ = std::thread([this] { Watch(); });
+}
+
+HostSink::~HostSink() {
+    { std::lock_guard<std::mutex> g(m_); stop_ = true; }
+    cv_.notify_all();
+    watch_.join();
+    if (now_) now_->Close();
+}
+
+void HostSink::Watch() {
+    std::unique_lock<std::mutex> l(m_);
+    u32 wait = retry_ms_;
+    while (!cv_.wait_for(l, std::chrono::milliseconds(wait), [&] { return stop_; })) {
+        if (now_ && !now_->lost()) continue;
+        if (now_) {
+            before_[0] += now_->underruns();
+            before_[1] += now_->dropped();
+            before_[2] += now_->written();
+            auto old = std::move(now_);
+            now_ = nullptr;
+            why_ = "the output device went away";
+            l.unlock(); // closing and opening may take a while; Write goes on (into nothing)
+            old.reset();
+            l.lock();
+        }
+        std::string why;
+        l.unlock();
+        std::shared_ptr<Sink> next = open_(why);
+        l.lock();
+        if (next) { now_ = std::move(next); why_.clear(); ++reopened_; wait = retry_ms_; } else { why_ = why; wait = std::min(wait * 2, retry_ms_ * 8); }
+    }
+}
+
+u32 HostSink::Write(const i16* frames, u32 count) {
+    std::shared_ptr<Sink> s;
+    { std::lock_guard<std::mutex> g(m_); s = now_; }
+    if (s && !s->lost()) return s->Write(frames, count);
+    silent_ += count;
+    return 0;
+}
+u32 HostSink::Queued() const { std::lock_guard<std::mutex> g(m_); return now_ ? now_->Queued() : 0; }
+u64 HostSink::Total(u64 (Sink::*count)() const, int which) const { std::lock_guard<std::mutex> g(m_); return before_[which] + (now_ ? (now_.get()->*count)() : 0); }
+std::string HostSink::Using() const { std::lock_guard<std::mutex> g(m_); return now_ && !now_->lost() ? now_->Name() : ""; }
+std::string HostSink::Why() const { std::lock_guard<std::mutex> g(m_); return why_; }
+
+namespace {
+std::unique_ptr<Sink> OpenBackEnd(const std::string& want, std::string& why) {
     std::string w;
     std::unique_ptr<Sink> s;
-    if (want == "none") { why = "NEXUS_AUDIO=none"; return std::make_unique<CaptureSink>(false); }
 #ifdef _WIN32
     if (want.empty() || want == "wasapi") s = OpenWasapiSink(w);
 #else
@@ -128,9 +174,18 @@ std::unique_ptr<Sink> OpenDefaultSink(std::string& why) {
         if (!s) w += (w.empty() ? "" : "; ") + w2;
     }
 #endif
-    if (s) return s;
-    why = (w.empty() ? "no audio back end named " + want : w) + " (no sound)";
-    return std::make_unique<CaptureSink>(false);
+    if (!s) why = (w.empty() ? "no audio back end named " + want : w) + " (no sound)";
+    return s;
+}
+} // namespace
+
+std::unique_ptr<Sink> OpenDefaultSink(std::string& why) {
+    const char* e = std::getenv("NEXUS_AUDIO");
+    const std::string want = e ? e : "";
+    if (want == "none") { why = "NEXUS_AUDIO=none"; return std::make_unique<CaptureSink>(false); }
+    auto s = std::make_unique<HostSink>([want](std::string& w) { return OpenBackEnd(want, w); }, 1000);
+    why = s->Why();
+    return s;
 }
 
 } // namespace nexus::audio

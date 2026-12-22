@@ -7,6 +7,9 @@
 `nx/include/switch/`), and `nvidia_ioctl/*.c` are unmodified copies of
 `nx/source/nvidia/ioctl/*.c`, and `display/binder.c`, `parcel.c`, `buffer_producer.c` of
 `nx/source/display/`, from the same commit, all under the ISC licence in `LICENSE.md`.
+`audio/*.c`, `audio/driver_internal.h`, `switch/audio/*.h`, `switch/services/audren.h` and `runtime/alloc.h` are
+unmodified copies of libnx's audio driver (`nx/source/audio/`) and what it includes, from the same commit;
+`tests/test_audren_ipc.c` supplies the update call and the allocator it is linked with.
 The ioctl files are libnx's argument layouts for the GPU driver's devices; `tests/test_nv.c`
 supplies the `nvIoctl` family they call. `nvchannel.c` declares variable-length arrays inside
 structures (a GNU C extension Clang does not support), so it is built only with GCC; so is

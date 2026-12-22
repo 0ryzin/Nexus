@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -27,12 +28,13 @@ class Sink {
 public:
     virtual ~Sink();
     // Queues frames (interleaved L, R); returns how many were taken (the rest are dropped).
-    u32 Write(const i16* frames, u32 count);
-    u32 Queued() const;                 // frames waiting in the ring
+    virtual u32 Write(const i16* frames, u32 count);
+    virtual u32 Queued() const;                  // frames waiting in the ring
     const char* Name() const { return name_.c_str(); }
-    u64 underruns() const { return underruns_; } // device periods filled with silence
-    u64 dropped() const { return dropped_; }     // frames that did not fit
-    u64 written() const { return written_; }     // frames handed to the device
+    virtual u64 underruns() const { return underruns_; } // device periods filled with silence
+    virtual u64 dropped() const { return dropped_; }     // frames that did not fit
+    virtual u64 written() const { return written_; }     // frames handed to the device
+    bool lost() const { return lost_; }          // the device went away: nothing more is played
     void Close();                                // stops the thread and the device
 
 protected:
@@ -58,7 +60,7 @@ private:
     mutable std::mutex m_;
     std::condition_variable cv_;
     std::thread thread_;
-    std::atomic<bool> stop_{false};
+    std::atomic<bool> stop_{false}, lost_{false};
     std::atomic<u64> underruns_{0}, dropped_{0}, written_{0};
 };
 
@@ -76,9 +78,46 @@ private:
     bool keep_;
 };
 
-// The host's default output: NEXUS_AUDIO=pulse|alsa|wasapi|none picks one; otherwise the first
-// that opens (Linux: PulseAudio, then ALSA; Windows: WASAPI). Falls back to a silent sink, with
-// `why` saying what failed.
+// An output that comes back: it plays through a sink made by `open`; when there is none (no device yet)
+// or its device goes away (unplugged headphones, a restarted sound server, another default device), it
+// is silent and `open` is tried again after `retry_ms` (and then less often, up to 8 times that) on a
+// thread of its own, never holding up Write.
+class HostSink final : public Sink {
+public:
+    using Opener = std::function<std::unique_ptr<Sink>(std::string& why)>;
+    HostSink(Opener open, u32 retry_ms);
+    ~HostSink() override;
+    u32 Write(const i16* frames, u32 count) override;
+    u32 Queued() const override;
+    u64 underruns() const override { return Total(&Sink::underruns, 0); }
+    u64 dropped() const override { return Total(&Sink::dropped, 1) + silent_; }
+    u64 written() const override { return Total(&Sink::written, 2); }
+    // The sink in use ("" while there is none), why there is none, and how often it was opened again.
+    std::string Using() const;
+    std::string Why() const;
+    u64 reopened() const { return reopened_; }
+
+protected:
+    bool DeviceWrite(const i16*, u32) override { return true; }
+
+private:
+    void Watch();
+    u64 Total(u64 (Sink::*count)() const, int which) const;
+    Opener open_;
+    u32 retry_ms_;
+    mutable std::mutex m_;
+    std::condition_variable cv_;
+    std::shared_ptr<Sink> now_;
+    std::string why_;
+    u64 before_[3] = {}; // the counts of the sinks before this one
+    bool stop_ = false;
+    std::atomic<u64> reopened_{0}, silent_{0};
+    std::thread watch_;
+};
+
+// The host's default output, as a HostSink: NEXUS_AUDIO=pulse|alsa|wasapi|none picks one; otherwise the
+// first that opens (Linux: PulseAudio, then ALSA; Windows: WASAPI). When none opens now, `why` says what
+// failed, and it is tried again every second. NEXUS_AUDIO=none: a silent sink.
 std::unique_ptr<Sink> OpenDefaultSink(std::string& why);
 std::unique_ptr<Sink> OpenPulseSink(std::string& why);
 std::unique_ptr<Sink> OpenAlsaSink(std::string& why);

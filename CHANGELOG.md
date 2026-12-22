@@ -61,7 +61,11 @@ Nothing here is linked into the NEXUS Engine or runs a game.
 - **NEXUS's engine has sound output.** Programs that use the Switch's simple audio output now
   play through PulseAudio or PipeWire (including on the Steam Deck), ALSA, or Windows' own audio
   system. Sound is timed by the emulated console's clock. Not yet tried on a machine with real
-  speakers, and the audio renderer that most games use is still to come.
+  speakers.
+- **The audio renderer most games use now works in NEXUS's engine.** Voices, mixing, effects and
+  output devices are there, checked with test programs only. The sound also comes back by itself
+  after headphones are unplugged or the sound server restarts; this was tried with a simulated
+  device, not a real one.
 - **Multisampling (MSAA).** Games can now draw to 2x, 4x and 8x multisampled surfaces, resolve
   them and read their samples in shaders. 4x is tested on the software driver; 2x and 8x need a
   real graphics card to test. Texture arrays (cube and 1D) and texture buffers work too.

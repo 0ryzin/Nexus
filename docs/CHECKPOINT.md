@@ -21,7 +21,7 @@ are never overwritten. No public release, no tag, no change to `main` without ex
 
 ## Current phase
 
-Phase 2 of 9: mandatory GPU functionality (the brief's priority 1).
+Phase 4 of 9: xenOS services (the GPU's remaining items below are worked in between).
 
 ## Latest verified commit
 
@@ -38,6 +38,7 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
 | Shader compiler: all common instructions, functions, jump tables, storage images, handles in registers | `test_shader_ops` 392 checks; random programs, lavapipe against the IR interpreter: 0 differ |
 | Presentation in a host window | `test_vk_present`; `NEXUS_IPC_WINDOW=1 test_ipc` |
 | Audio core, sinks (PulseAudio/PipeWire, ALSA, WASAPI), `audout:u` | `test_audio`, `test_audout.c`; no real sound hardware tried |
+| AudioRenderer (`audren:u`): voices, mixes, splitters, all nine effects, sinks, output devices; the output device is reopened when lost | `test_audren` 229 checks, `test_audren_ipc.c` 43 checks with libnx's audio driver; no game or real speakers |
 | Engine library `nexus_engine` (ABI v2), session thread, keyboard input, real-time pacing | `test_engine_abi` (CI under Xvfb) |
 | App: setting `emulator.independentEngine`, `Engine/independent` packaging (Windows, Linux) | `nexus-linux-app` CI; full packaging not run yet (`main`/`build/**` only) |
 
@@ -48,11 +49,7 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
    - render-target textures without the trip through guest memory, GPU 2D copies, instances in
      one draw (performance);
    - the rest of RENDERER.md "Review" one by one; a long-run stability test.
-2. **AudioRenderer** (`audren:u`): work buffer size, open, `RequestUpdate` with behaviour,
-   memory pools, voices (PCM16, PCM8, float, ADPCM; wave buffers, loops, pitch and resampling),
-   mixes, splitters, sinks (device and circular buffer), effects (at least aux, delay, reverb,
-   biquad, or each refused with its name), performance, and the system event. Also `audctl` and
-   `auddev`.
+2. **AudioRenderer:** done, except `audctl` (system volumes; few games use it) and manual execution mode.
 3. **xenOS:** a service inventory (`docs/stage2/SERVICES.md`). Then the missing services games
    open at start-up: `pl:u` (shared fonts), `acc:u0`/`acc:u1` status, `ns`, `aoc:u`, `pctl`,
    `friends`, `nifm`, `prepo`, `bcat`, `ssl`, `set:sys`, `hwopus`, `caps`, `mii`, `ldn`, `erpt`,

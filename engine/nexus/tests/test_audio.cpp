@@ -3,6 +3,7 @@
 // dropped and counted), a device thread (every frame reaches the device, underruns filled with
 // silence and counted, a clean shutdown), the mix of several sources with clamping, and the
 // choice of host back end (on a machine without a sound server: a silent sink and the reason).
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -99,11 +100,46 @@ int main() {
         cs->Take(out);
         CHECK(out.size() == 2 && out[0] == 500 && core.frames_mixed() == 252, "core: a removed source is no longer mixed");
     }
+    { // an output that comes back: none at first, then a device, which goes away, then another
+        struct Fragile final : Sink { // plays until it is told to break
+            explicit Fragile(std::shared_ptr<std::atomic<bool>> b, std::shared_ptr<std::atomic<u64>> n) : Sink("fragile", 4800, 48), broken(std::move(b)), frames(std::move(n)) {}
+            ~Fragile() override { Close(); }
+            bool Start(std::string& why) { return StartThread(why); }
+            bool DeviceWrite(const i16* f, u32 count) override { for (u32 i = 0; i < count; ++i) *frames += f[2 * i] != 0; return !*broken; }
+            std::shared_ptr<std::atomic<bool>> broken;
+            std::shared_ptr<std::atomic<u64>> frames;
+        };
+        auto broken = std::make_shared<std::atomic<bool>>(false);
+        auto played = std::make_shared<std::atomic<u64>>(0);
+        std::atomic<int> tries{0};
+        std::atomic<bool> device{false};
+        HostSink h([&](std::string& why) -> std::unique_ptr<Sink> {
+            ++tries;
+            if (!device) { why = "no device"; return nullptr; }
+            auto s = std::make_unique<Fragile>(broken, played);
+            return s->Start(why) ? std::move(s) : nullptr;
+        }, 5);
+        auto until = [&](auto done) { for (int i = 0; i < 2000 && !done(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1)); return done(); };
+        std::vector<i16> f(2 * 480, 5);
+        CHECK(h.Write(f.data(), 480) == 0 && h.dropped() == 480 && h.Using().empty() && h.Why() == "no device", "no device: silent, and why (%s)", h.Why().c_str());
+        CHECK(until([&] { return tries >= 3; }), "it is tried again");
+        device = true;
+        CHECK(until([&] { return h.Using() == "fragile"; }) && h.reopened() == 1, "a device that appears is used");
+        CHECK(h.Write(f.data(), 480) == 480 && until([&] { return *played == 480; }), "and plays (%llu)", (unsigned long long)played->load());
+        device = false;
+        *broken = true;
+        CHECK(until([&] { return h.Using().empty(); }), "a device that goes away is noticed");
+        *broken = false;
+        CHECK(until([&] { return h.Why() == "no device"; }), "with nothing to replace it: why");
+        device = true;
+        CHECK(until([&] { return h.Using() == "fragile"; }) && h.reopened() == 2 && h.written() == 480, "the next one is used, the counts go on (%llu)", (unsigned long long)h.written());
+        CHECK(h.Write(f.data(), 480) == 480 && until([&] { return *played == 960; }), "and plays too");
+    }
     { // the host's default sink: here (no sound server in CI) a silent sink with the reason; never a crash
         std::string why;
         auto s = OpenDefaultSink(why);
         CHECK(s != nullptr, "a default sink always exists");
-        std::printf("default sink: %s%s%s\n", s->Name(), why.empty() ? "" : " - ", why.c_str());
+        std::printf("default sink: %s%s%s\n", static_cast<HostSink*>(s.get())->Using().c_str(), why.empty() ? "" : " - ", why.c_str());
         std::vector<i16> f(2 * 480, 0);
         s->Write(f.data(), 480);
         s->Close();

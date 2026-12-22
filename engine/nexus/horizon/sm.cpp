@@ -54,6 +54,7 @@ std::shared_ptr<void> MakeViState(std::shared_ptr<HostConfig> cfg, std::shared_p
 u64 ViCreateManagedLayer(const std::shared_ptr<void>& state);
 std::shared_ptr<kernel::ServiceObject> MakeVi(const std::string& name, std::shared_ptr<void> state);
 std::shared_ptr<kernel::ServiceObject> MakeAudout(std::shared_ptr<HostConfig> cfg); // audout.cpp
+std::shared_ptr<kernel::ServiceObject> MakeAudren(std::shared_ptr<HostConfig> cfg); // audren.cpp
 std::shared_ptr<kernel::ServiceObject> MakeSystemService(const std::string& name, std::shared_ptr<HostConfig> cfg); // system_services.cpp
 
 void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg) {
@@ -79,6 +80,8 @@ void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg) {
     for (const char* name : {"time:u", "time:a", "time:s"})
         k.RegisterService(name, [n = std::string(name)] { return MakeTime(n); });
     k.RegisterService("audout:u", [cfg] { return MakeAudout(cfg); });
+    auto audren = MakeAudren(cfg); // the output devices' volumes are shared by every session
+    k.RegisterService("audren:u", [audren] { return audren; });
     for (const char* name : {"apm", "set", "lm", "acc:u0"})
         k.RegisterService(name, [cfg, n = std::string(name)] { return MakeSystemService(n, cfg); });
 }

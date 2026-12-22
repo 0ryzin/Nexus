@@ -35,7 +35,7 @@ protected:
         HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en));
         if (FAILED(hr)) { why = "WASAPI: no device enumerator (" + Hex(hr) + ")"; return false; }
         hr = en->GetDefaultAudioEndpoint(eRender, eConsole, &device_);
-        en->Release();
+        enumerator_ = en; // kept: DeviceWrite looks whether another device became the default one
         if (FAILED(hr)) { why = "WASAPI: no default output device (" + Hex(hr) + ")"; return false; }
         hr = device_->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client_));
         if (FAILED(hr)) { why = "WASAPI: cannot activate the output device (" + Hex(hr) + ")"; return false; }
@@ -56,18 +56,20 @@ protected:
     }
     void ThreadExit() override { Release(); }
     bool DeviceWrite(const i16* f, u32 count) override {
-        u32 done = 0;
+        if (++periods_ % 100 == 0 && !StillDefault()) return false; // once a second: the user chose another output (HostSink opens it)
+        u32 done = 0, waited = 0;
         while (done < count) {
             UINT32 padding = 0;
             if (FAILED(client_->GetCurrentPadding(&padding))) return false;
             const u32 room = frames_ - padding;
-            if (!room) { Sleep(1); continue; }
+            if (!room) { if (++waited > 2000) return false; Sleep(1); continue; } // a device that stopped taking samples is lost
             const u32 n = std::min(room, count - done);
             BYTE* data = nullptr;
             if (FAILED(render_->GetBuffer(n, &data))) return false;
             std::memcpy(data, f + u64{done} * kChannels, size_t{n} * kChannels * 2);
             if (FAILED(render_->ReleaseBuffer(n, 0))) return false;
             done += n;
+            waited = 0;
         }
         return true;
     }
@@ -76,17 +78,30 @@ protected:
         if (render_) { render_->Release(); render_ = nullptr; }
         if (client_) { client_->Release(); client_ = nullptr; }
         if (device_) { device_->Release(); device_ = nullptr; }
+        if (enumerator_) { enumerator_->Release(); enumerator_ = nullptr; }
         if (com_) { CoUninitialize(); com_ = false; }
     }
 
 private:
+    bool StillDefault() {
+        IMMDevice* d = nullptr;
+        if (FAILED(enumerator_->GetDefaultAudioEndpoint(eRender, eConsole, &d))) return true; // (none at all: writing tells)
+        LPWSTR a = nullptr, b = nullptr;
+        const bool same = FAILED(d->GetId(&a)) || FAILED(device_->GetId(&b)) || lstrcmpW(a, b) == 0;
+        CoTaskMemFree(a);
+        CoTaskMemFree(b);
+        d->Release();
+        return same;
+    }
     static std::string Hex(HRESULT hr) {
         char b[16];
         std::snprintf(b, sizeof b, "0x%08lX", static_cast<unsigned long>(hr));
         return b;
     }
     bool com_ = false;
+    IMMDeviceEnumerator* enumerator_ = nullptr;
     IMMDevice* device_ = nullptr;
+    u64 periods_ = 0;
     IAudioClient* client_ = nullptr;
     IAudioRenderClient* render_ = nullptr;
     UINT32 frames_ = 0;
