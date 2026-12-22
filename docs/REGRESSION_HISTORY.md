@@ -16,6 +16,24 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+- **Windows-only build breaks from new code** (22 Dec 2026; found by the Windows CI job, fixed the
+  same day; never in a release).
+  - **Causes:**
+    - The texture cache's view key put `VkComponentSwizzle` values into a braced list of `u64`.
+      That enum is signed under the Microsoft ABI, so it is a narrowing error there (fixed in
+      `92f54c3`).
+    - The WASAPI sink called `std::min` after `windows.h`, whose `min` macro broke it (fixed in
+      `8290898` with `NOMINMAX`).
+  - **Recognise:** code that builds on Linux and fails on clang-cl. Cast enums explicitly in
+    braced lists; define `NOMINMAX` before `windows.h`.
+- **LeakSanitizer failed the audio tests on machines without sound hardware** (22 Dec 2026;
+  fixed in `8290898`).
+  - **Cause:** libasound allocates and never frees when `snd_pcm_open` finds no card. The sink
+    then unloaded the library, so the leak's stack could not even be attributed to it.
+  - **Fix:** sound libraries stay loaded once opened, and `tests/lsan.supp` suppresses leaks
+    inside libasound and libpulse for the audio and engine_abi tests.
+  - **Recognise:** a leak report whose frames are `<unknown module>` under `OpenAlsaSink`.
+
 - **The depth clip range was read from the wrong register, and deko3d's normal clip control was
   refused** (since the renderer's start; fixed 22 Dec 2026, before any release).
   - **Problem:** the renderer took bit 0 of `SET_VIEWPORT_CLIP_CONTROL` (0x193C) as the −1..1 /
