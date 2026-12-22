@@ -73,8 +73,36 @@ back end never executes an x86 division that would trap.
 - **Loads and stores (integer registers):** immediate (all index modes), register offset, pairs
   (incl. LDPSW), literal; hints and barriers.
 
-Everything else runs through `Interp`: FP/SIMD, exclusives, system registers, CRC32, CLZ/CLS/RBIT
-and REV forms. Not translating them is a performance gap, not a correctness gap.
+- Since 22 Dec 2026 also: 128-bit loads and stores (each all or nothing), LDXR/STXR/LDAR/STLR and CLREX, CLZ/CLS/
+  RBIT/REV forms, the thread pointers, and floating point and SIMD (next section).
+
+Everything else runs through `Interp`: exclusive pairs, other system registers, CRC32, FCCMP, structure loads and
+stores (LD1-LD4), and what the next section leaves out. That is a performance gap, not a correctness gap.
+
+## Floating point and SIMD (`jit/simd.h`, since 22 Dec 2026)
+
+Moves between registers (FMOV, FCSEL, UMOV, SMOV, DUP to a scalar) are ordinary IR. Every other instruction is one
+IR operation (`Simd`, `SimdIn`, `SimdOut`) that works on the V registers in the `State`.
+
+**ARM64 hosts** run the instruction itself with its registers renamed, under the guest's own FPCR.
+
+**x86-64 hosts** with AVX2 and FMA (checked at run time; others interpret):
+- Taken: scalar and vector arithmetic, FMA, minimum and maximum, comparisons, conversions, rounding, most integer
+  SIMD (add, subtract, multiply, shifts, comparisons, permutes, table lookups, widening and narrowing).
+- Results are the interpreter's, bit for bit. Where x86 differs from ARM (which NaN is returned, conversions that do not
+  fit, infinity times 0 in FRECPS and FRSQRTS), a comparison finds out first and the interpreter runs that
+  instruction.
+- Only for FPCR 0, the default. Blocks entered with another FPCR are kept apart and interpret their floating point.
+- Not taken yet: saturating forms, reciprocal estimates, half precision, cryptography, FMULX, pairwise minimum and
+  maximum, ADDV and similar.
+
+**Exception flags** collect in the host's status register and move to FPSR when generated code is left or the
+interpreter is called. One known difference on x86-64: FPSR.UFC stays clear when a result that is tiny before
+rounding becomes the smallest normal number.
+
+**Tests.** `jit_check --simd`: random floating-point and SIMD programs on NaNs, infinities, zeros, subnormals and integer
+limits, compared with the interpreter in every register and flag. 3.4 million instructions on x86-64 (30 runs of
+72,000 differed in the underflow flag alone) and 1.7 million of the ARM64 code in the simulated host: no other difference.
 
 ## AArch32 front end (`jit/a32_translate.cpp`)
 
@@ -160,8 +188,6 @@ assembler (`tools/x64_check.py`, ctest `x64_encoder_vs_llvm`).
   flush the page's entries. The helper calls are placed after the block's code.
 - **Pre-decoded fallbacks:** interpreter fallbacks run the instruction decoded at translation time
   (`Interpreter::ExecuteDecoded`). The decoded forms live in a pool that is freed only with the code arena.
-- **Native SIMD&FP loads and stores:** B/H/S/D register loads/stores, single and pair. Q forms stay on the
-  interpreter because a 16-byte access is all-or-nothing.
 
 **Host support.** x86-64 (Windows, Linux) and ARM64 Linux. On any other host `Jit::HostSupported()` is false,
 `Run` steps the interpreter and the JIT tests report skipped.
@@ -260,5 +286,5 @@ Measured numbers are in docs/PERFORMANCE.md (`jit_bench`).
 
 ## Next
 
-- Native FP/SIMD.
+- V registers kept in host registers within a block; the SIMD instructions listed as not taken.
 - A persistent cache.

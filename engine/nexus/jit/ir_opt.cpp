@@ -118,8 +118,9 @@ void RemoveRedundantState(Block& blk) {
         else if (x.op == Opc::SetNZCV) { if (last_set_nzcv >= 0) dead[last_set_nzcv] = true; last_set_nzcv = i; }
         else if (x.op == Opc::GetX) last_set_x[x.aux] = -1;  // the stored value is read: keep it
         else if (x.op == Opc::GetNZCV) last_set_nzcv = -1;
-        else if (x.op == Opc::Load || x.op == Opc::Store || x.op == Opc::Interp || x.op == Opc::Exit || (x.op == Opc::GuestInst && stored)) {
-            stored = x.op == Opc::Store || (stored && x.op != Opc::GuestInst);
+        // (SimdIn: its instruction may run on the interpreter, which reads the register from the State)
+        else if (MayStop(x.op) || x.op == Opc::SimdIn || x.op == Opc::Exit || (x.op == Opc::GuestInst && stored)) {
+            stored = WritesMemory(x.op) || (stored && x.op != Opc::GuestInst);
             for (auto& k : last_set_x) k = -1;
             last_set_nzcv = -1;
         }

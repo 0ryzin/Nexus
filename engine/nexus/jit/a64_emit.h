@@ -61,6 +61,14 @@ public:
     void StpPre(Reg t, Reg t2, Reg base, i32 off);          // [base, off]!
     void LdpPost(Reg t, Reg t2, Reg base, i32 off);         // [base], off
 
+    void LoadQ(Reg t, Reg base, u32 off) { I(0x3DC00000u | (off >> 4) << 10 | u32{base} << 5 | t); }  // 128 bits, off a multiple of 16 below 65536
+    void StoreQ(Reg t, Reg base, u32 off) { I(0x3D800000u | (off >> 4) << 10 | u32{base} << 5 | t); }
+    void LoadQR(Reg t, Reg base, Reg index) { I(0x3CE06800u | u32{index} << 16 | u32{base} << 5 | t); }
+    void StoreQR(Reg t, Reg base, Reg index) { I(0x3CA06800u | u32{index} << 16 | u32{base} << 5 | t); }
+    void Clz(Reg d, Reg n, bool w) { I(0x5AC01000u | (w ? 1u << 31 : 0u) | u32{n} << 5 | d); }
+    void Rev(Reg d, Reg n, bool w) { I((w ? 0xDAC00C00u : 0x5AC00800u) | u32{n} << 5 | d); }
+    void Word(u32 v) { I(v); }                              // an instruction encoded elsewhere
+
     void B(Label& l);
     void Bcond(Cond c, Label& l);
     void Cbz(bool nonzero, Reg r, Label& l, bool w = true);

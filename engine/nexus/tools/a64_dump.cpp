@@ -110,6 +110,13 @@ int main() {
     e.ReadNzcv(9); Out("mrs x9, nzcv");
     e.WriteNzcv(9); Out("msr nzcv, x9");
     e.Blr(16); Out("blr x16");
+    for (unsigned t : {0u, 3u, 31u}) for (u32 off : {0u, 16u, 65520u}) {
+        e.LoadQ(static_cast<Reg>(t), 19, off); Out("ldr q" + std::to_string(t) + ", [x19, #" + std::to_string(off) + "]");
+        e.StoreQ(static_cast<Reg>(t), 19, off); Out("str q" + std::to_string(t) + ", [x19, #" + std::to_string(off) + "]");
+        e.LoadQR(static_cast<Reg>(t), 4, 9); Out("ldr q" + std::to_string(t) + ", [x4, x9]");
+        e.StoreQR(static_cast<Reg>(t), 4, 9); Out("str q" + std::to_string(t) + ", [x4, x9]");
+    }
+    for (int w = 0; w < 2; ++w) { e.Clz(3, 4, w); Out("clz " + R(3, w) + ", " + R(4, w)); e.Rev(3, 4, w); Out("rev " + R(3, w) + ", " + R(4, w)); }
     e.Br(16); Out("br x16");
     e.Ret(); Out("ret");
     auto constant = [&](u64 v) { e.MovRI(6, v); for (u32 x : e.code()) std::printf("%08x", x); std::printf("\t=%llx\n", static_cast<unsigned long long>(v)); e.code().clear(); };

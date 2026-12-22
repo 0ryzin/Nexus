@@ -75,6 +75,16 @@ public:
     void Div(Reg s, bool w = true);                   // unsigned rdx:rax / s
     void Idiv(Reg s, bool w = true);                  // signed rdx:rax / s
 
+    void Movups(unsigned d, Mem m);                   // SSE: works on every x86-64
+    void MovupsStore(Mem m, unsigned s);
+    // AVX, AVX2, FMA (VEX-encoded; the shortest prefix). pp: 0 none, 1 66, 2 F3, 3 F2; map: 1 0F, 2 0F38, 3 0F3A;
+    // n: the first source (VEX.vvvv), 0 where the instruction has none. Registers are numbers: XMM or general.
+    struct VOp { u8 pp, map, op; bool w = false, l = false; };
+    void V(VOp o, unsigned d, unsigned n, unsigned m);
+    void V(VOp o, unsigned d, unsigned n, Mem m);
+    void VI(VOp o, unsigned d, unsigned n, unsigned m, u8 imm) { V(o, d, n, m); B(imm); }
+    void VI(VOp o, unsigned d, unsigned n, Mem m, u8 imm) { V(o, d, n, m); B(imm); }
+
     // control flow
     void Jmp(Label& l);
     void Jcc(Cond c, Label& l);
@@ -94,6 +104,7 @@ private:
     void ModRR(unsigned reg, unsigned rm) { B(static_cast<u8>(0xC0 | ((reg & 7) << 3) | (rm & 7))); }
     void ModMem(unsigned reg, Mem m);
     void Rel32To(Label& l);
+    void Vex(VOp o, unsigned r, unsigned x, unsigned b, unsigned n);
 
     std::vector<u8> buf_;
 };

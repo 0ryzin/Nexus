@@ -139,6 +139,18 @@ void Emitter::Cdq() { B(0x99); }
 void Emitter::Div(Reg s, bool w) { Rex(w, 0, s); B(0xF7); ModRR(6, s); }
 void Emitter::Idiv(Reg s, bool w) { Rex(w, 0, s); B(0xF7); ModRR(7, s); }
 
+void Emitter::Movups(unsigned d, Mem m) { RexM(false, d, m); B(0x0F); B(0x10); ModMem(d, m); }
+void Emitter::MovupsStore(Mem m, unsigned s) { RexM(false, s, m); B(0x0F); B(0x11); ModMem(s, m); }
+void Emitter::Vex(VOp o, unsigned r, unsigned x, unsigned b, unsigned n) {
+    const u8 low = static_cast<u8>((~n & 15) << 3 | (o.l ? 4 : 0) | o.pp);
+    const u8 nr = r & 8 ? 0 : 0x80;
+    if (o.map == 1 && !o.w && !(x & 8) && !(b & 8)) { B(0xC5); B(static_cast<u8>(nr | low)); }
+    else { B(0xC4); B(static_cast<u8>(nr | (x & 8 ? 0 : 0x40) | (b & 8 ? 0 : 0x20) | o.map)); B(static_cast<u8>((o.w ? 0x80 : 0) | low)); }
+    B(o.op);
+}
+void Emitter::V(VOp o, unsigned d, unsigned n, unsigned m) { Vex(o, d, 0, m, n); ModRR(d, m); }
+void Emitter::V(VOp o, unsigned d, unsigned n, Mem m) { Vex(o, d, m.index, m.base, n); ModMem(d, m); }
+
 void Emitter::Rel32To(Label& l) {
     if (l.pos >= 0) { D32(static_cast<u32>(l.pos - static_cast<int>(buf_.size() + 4))); return; }
     l.fixups.push_back(buf_.size());

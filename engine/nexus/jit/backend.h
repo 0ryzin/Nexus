@@ -29,6 +29,8 @@ struct Link { const void* code = nullptr; };
 struct Helpers {
     u64 (*load)(JitContext*, u64 addr, u64 log2);              // sets ctx->stop on a fault
     void (*store)(JitContext*, u64 addr, u64 value, u64 log2); // sets ctx->stop on a fault
+    void (*load_v)(JitContext*, u64 addr, u64* to);            // 16 bytes, all or nothing; ctx->stop on a fault
+    void (*store_v)(JitContext*, u64 addr, const u64* from);
     u64 (*interp)(JitContext*);                                // 0: continue; n > 0: stop, n - 1 more retired
 };
 
@@ -66,6 +68,8 @@ struct JitContext {
     const void* leave = nullptr; // the way out of generated code
     FastEntry* fast = nullptr;  // kFastEntries of them
     cpu::HaltInfo halt;         // why it stopped
+    u64 vtmp[2][2] = {};        // temporaries 32 and 33 of LoadV and MoveV
+    alignas(16) u64 consts[18][2] = {}; // the back end's constants (simd_x64.h)
     TlbEntry tlb_read[kTlbEntries];
     TlbEntry tlb_write[kTlbEntries];
 };

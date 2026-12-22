@@ -10,10 +10,13 @@
 // cpu::A32Interpreter in the same way. NEXUS_JIT_CHECK_HALTS=1 prints the reference halt of every
 // program (to see what ends them).
 // With --a64-host the ARM64 back end's code runs in a simulated ARM64 host (a64_host_sim.h).
-//   jit_check [--a64-host] [--a32|--t32] [programs] [seed] [-v [only-this-program]]
+// With --simd the programs are floating-point and SIMD instructions only, on registers full of the values that
+// matter: NaNs of every kind, infinities, zeros, subnormals, the integers' limits.
+//   jit_check [--a64-host] [--a32|--t32|--simd] [programs] [seed] [-v [only-this-program]]
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <random>
 #include <string>
 
@@ -67,6 +70,37 @@ u32 RandomInst(std::mt19937_64& r, unsigned pos) {
     }
 }
 
+bool g_simd = false; // --simd
+u32 RandomSimd(std::mt19937_64& r) {
+    for (;;) {
+        const u32 w = (static_cast<u32>(r()) & ~(15u << 25)) | 7u << 25;
+        const Inst i = Decode(w);
+        switch (i.op) {
+        case Op::FpData1: case Op::FpCompare: case Op::FpImm: case Op::FpCondCmp: case Op::FpData2: case Op::FpCondSel: case Op::FpData3: case Op::FpConv:
+            if (i.ftype == 3 && !(i.op == Op::FpData1 && (i.opc == 4 || i.opc == 5))) continue; // half precision: undefined
+            return w;
+        case Op::Simd: return w;
+        default: continue;
+        }
+    }
+}
+// 64 bits of lanes that matter, as two singles or a double, or small integers, or anything.
+u64 RandomLanes(std::mt19937_64& r) {
+    static const u32 s[] = {0, 0x80000000, 0x3F800000, 0xBF800000, 0x7F800000, 0xFF800000, 0x7FC00000, 0xFFC00001, 0x7F800001, 0xFFA00000, 1, 0x80000001, 0x007FFFFF, 0x00800000,
+                            0x7F7FFFFF, 0xFF7FFFFF, 0x4F000000, 0xCF000000, 0x4F800000, 0x5F000000, 0xDF000000, 0x5F800000, 0x3F000000, 0xBF000000, 0x40200000, 0x3FC00000, 0x4EFFFFFF, 0x33000000};
+    static const u64 d[] = {0, 1ull << 63, 0x3FF0000000000000, 0xBFF0000000000000, 0x7FF0000000000000, 0xFFF0000000000000, 0x7FF8000000000000, 0xFFF8000000000001, 0x7FF0000000000001, 0xFFF4000000000000, 1,
+                            0x000FFFFFFFFFFFFF, 0x0010000000000000, 0x7FEFFFFFFFFFFFFF, 0x41E0000000000000, 0xC1E0000000000000, 0x41DFFFFFFFE00000, 0x41F0000000000000, 0x43E0000000000000, 0xC3E0000000000000,
+                            0x43F0000000000000, 0x3FE0000000000000, 0x3FF8000000000000, 0x47EFFFFFE0000000, 0x36A0000000000000, 0x3810000000000000, 0x41EFFFFFFFE00000, 0xC1E0000000100000};
+    switch (r() % 8) {
+    case 0: case 1: return s[r() % std::size(s)] | u64{s[r() % std::size(s)]} << 32;
+    case 2: return d[r() % std::size(d)];
+    case 3: { const float a = static_cast<float>(static_cast<i32>(r()) >> (r() % 31)) / 16, b = static_cast<float>(static_cast<i32>(r()) >> (r() % 31)) / 16; u64 v; std::memcpy(&v, &a, 4); std::memcpy(reinterpret_cast<u8*>(&v) + 4, &b, 4); return v; }
+    case 4: { const double a = static_cast<double>(static_cast<i64>(r()) >> (r() % 63)) / 16; u64 v; std::memcpy(&v, &a, 8); return v; }
+    case 5: { u64 v = 0; static const u8 e[] = {0, 1, 0x7F, 0x80, 0x81, 0xFF, 0xFE, 16, 32, 0xE0}; for (int k = 0; k < 8; ++k) v = v << 8 | e[r() % std::size(e)]; return v; }
+    default: return r();
+    }
+}
+
 u64 RandomReg(std::mt19937_64& r) {
     switch (r() % 8) {
     case 0: case 1: case 2: return kData + (r() % 0x7F00);                 // a data pointer
@@ -77,15 +111,20 @@ u64 RandomReg(std::mt19937_64& r) {
     }
 }
 
+// jit/simd.h: x86 finds underflow after rounding, ARM before. The flag may be missing when a result became the
+// smallest normal number, and nothing else may differ.
+bool g_x86_underflow = false;
+int g_underflow_differs = 0;
 std::string Diff(const State& a, const State& b) {
     char t[160];
     for (int i = 0; i < 31; ++i) if (a.x[i] != b.x[i]) { std::snprintf(t, sizeof t, "x%d %016llx vs %016llx", i, (unsigned long long)a.x[i], (unsigned long long)b.x[i]); return t; }
     if (a.sp != b.sp) return "sp";
     if (a.pc != b.pc) { std::snprintf(t, sizeof t, "pc %llx vs %llx", (unsigned long long)a.pc, (unsigned long long)b.pc); return t; }
     if (a.n != b.n || a.z != b.z || a.c != b.c || a.v != b.v) { std::snprintf(t, sizeof t, "nzcv %d%d%d%d vs %d%d%d%d", a.n, a.z, a.c, a.v, b.n, b.z, b.c, b.v); return t; }
-    if (std::memcmp(a.vreg, b.vreg, sizeof a.vreg)) return "vreg";
+    if (std::memcmp(a.vreg, b.vreg, sizeof a.vreg)) { for (int i = 0; i < 32; ++i) if (std::memcmp(a.vreg[i], b.vreg[i], 16)) { std::snprintf(t, sizeof t, "v%d %016llx:%016llx vs %016llx:%016llx", i, (unsigned long long)a.vreg[i][1], (unsigned long long)a.vreg[i][0], (unsigned long long)b.vreg[i][1], (unsigned long long)b.vreg[i][0]); return t; } }
     if (a.aarch32 != b.aarch32 || a.thumb != b.thumb || a.itstate != b.itstate || a.q != b.q || a.ge != b.ge) return "aarch32 PSTATE (T/IT/Q/GE)";
-    if (a.fpcr != b.fpcr || a.fpsr != b.fpsr) return "fpcr/fpsr";
+    if (g_x86_underflow && a.fpcr == b.fpcr && a.fpsr == (b.fpsr | 8) && a.fpsr != b.fpsr) ++g_underflow_differs;
+    else if (a.fpcr != b.fpcr || a.fpsr != b.fpsr) { std::snprintf(t, sizeof t, "fpcr/fpsr %x %x vs %x %x", a.fpcr, a.fpsr, b.fpcr, b.fpsr); return t; }
     if (a.excl_valid != b.excl_valid || (a.excl_valid && (a.excl_addr != b.excl_addr || a.excl_size != b.excl_size))) return "exclusive monitor";
     if (a.tpidr_el0 != b.tpidr_el0) return "tpidr";
     return "";
@@ -270,6 +309,7 @@ int main(int argc, char** argv) {
         return Check32(thumb, argc > 2 ? std::atoi(argv[2]) : 2000, argc > 3 ? std::strtoull(argv[3], nullptr, 0) : 1,
                        argc > 4 && !std::strcmp(argv[4], "-v"), argc > 5 ? std::atoi(argv[5]) : -1);
     }
+    if (argc > 1 && !std::strcmp(argv[1], "--simd")) { g_simd = true; g_x86_underflow = !g_a64_host && jit::kHostIsa == jit::HostIsa::X64; --argc; ++argv; }
     const int programs = argc > 1 ? std::atoi(argv[1]) : 2000;
     const u64 seed = argc > 2 ? std::strtoull(argv[2], nullptr, 0) : 1;
     const bool verbose = argc > 3 && !std::strcmp(argv[3], "-v");
@@ -279,14 +319,14 @@ int main(int argc, char** argv) {
     u64 total_insts = 0, native = 0, fallback = 0;
     for (int p = 0; p < programs && bad < 10; ++p) {
         u32 prog[kProgLen + 1];
-        for (unsigned k = 0; k < kProgLen; ++k) prog[k] = RandomInst(rng, k);
+        for (unsigned k = 0; k < kProgLen; ++k) prog[k] = g_simd ? RandomSimd(rng) : RandomInst(rng, k);
         prog[kProgLen] = 0xD4200000u; // BRK #0
         State init;
         for (int i = 0; i < 31; ++i) init.x[i] = RandomReg(rng);
         init.sp = kData + 0x3000 + (rng() % 0x100) * 16; // middle of the data window
         init.pc = kBase;
         init.n = rng() & 1; init.z = rng() & 1; init.c = rng() & 1; init.v = rng() & 1;
-        for (auto& v : init.vreg) { v[0] = rng(); v[1] = rng(); }
+        for (auto& v : init.vreg) { v[0] = g_simd ? RandomLanes(rng) : rng(); v[1] = g_simd ? RandomLanes(rng) : rng(); }
         std::vector<u8> data(kSize - (kData - kBase));
         for (auto& b : data) b = static_cast<u8>(rng());
         const u64 budget = 64 + rng() % 400;
@@ -330,6 +370,25 @@ int main(int argc, char** argv) {
                 ++bad;
                 std::printf("MISMATCH program %d (seed %llu) mode %s: %s (budget %llu, ref halt %d at pc %llx)\n", p, (unsigned long long)seed,
                             mode == 0 ? "optimized" : mode == 1 ? "unoptimized" : "interp-only", why.c_str(), (unsigned long long)budget, int(hr.reason), (unsigned long long)ref.state().pc);
+                if (g_simd) { // which instruction: each one alone, from the state the interpreter has before it
+                    FlatMemory mt(kBase, kSize);
+                    setup(mt);
+                    Interpreter tr(mt);
+                    tr.state() = init;
+                    for (unsigned k = 0; k < kProgLen; ++k) {
+                        const State before = tr.state();
+                        jit::JitOptions one = o;
+                        one.translate.max_insts = 1;
+                        jit::Jit j1(mt, one);
+                        j1.state() = before;
+                        if (tr.Step().reason != Halt::None) break;
+                        j1.Run(1);
+                        const Inst i = Decode(prog[k]);
+                        if (const std::string d1 = Diff(tr.state(), j1.state()); !d1.empty())
+                            std::printf("  %08x %s: %s; n %016llx:%016llx m %016llx:%016llx d %016llx:%016llx fpsr %x\n", prog[k], i.name, d1.c_str(), (unsigned long long)before.vreg[i.rn][1], (unsigned long long)before.vreg[i.rn][0],
+                                        (unsigned long long)before.vreg[i.rm][1], (unsigned long long)before.vreg[i.rm][0], (unsigned long long)before.vreg[i.rd][1], (unsigned long long)before.vreg[i.rd][0], before.fpsr);
+                    }
+                }
                 if (verbose) {
                     for (unsigned k = 0; k < kProgLen; ++k) std::printf("  %04llx: %08x %s\n", (unsigned long long)(kBase + 4 * k), prog[k], Decode(prog[k]).name);
                     // reference trace (last 40 steps) and both halts
@@ -356,5 +415,6 @@ int main(int argc, char** argv) {
     std::printf("jit_check: %d programs, %llu guest instructions executed (reference), mismatches %d; "
                 "translated-instruction slots %llu, interpreter fallbacks executed %llu\n",
                 programs, (unsigned long long)total_insts, bad, (unsigned long long)native, (unsigned long long)fallback);
+    if (g_x86_underflow) std::printf("runs that differ in the underflow flag alone (jit/simd.h): %d\n", g_underflow_differs);
     return bad ? 1 : 0;
 }

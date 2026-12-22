@@ -47,6 +47,7 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
 | Shader and pipeline cache on disk per game (`<data>/independent/shaders`), written every 30 s and at the end, read at start with `loadStage`/`loadDone`/`loadTotal` | `test_disk_cache` 18 checks (next start, damaged files, another device); lavapipe only |
 | **The real application with the real engine**, from the library to playing inside the window, dialogs, Home and close | `app/tools/uitest/independent_engine.py` 13 checks (Xvfb, lavapipe, guest program); `GOPROXY=direct` builds the app here |
 | The console's keyboard and error message shown by NEXUS | `test_engine_game` 49, `game_dialog.py` 15 checks, `TestConsoleKeyboard` |
+| Floating point and SIMD on the host's unit | `jit_check --simd`: 3.4 million random instructions on x86-64, 1.7 million on the simulated ARM64 host |
 | ARM64 host back end of the recompiler | encoder against LLVM (90,000 forms), `test_jit --a64-host`, `jit_check --a64-host` (200,000 random programs), on the ARM64 CI runner's processor |
 | SVCs: memory attributes, physical memory, resource limits, thread activity and context, transfer memory, user-buffer requests | guest program, 71 checks in every mode |
 | Engine library `nexus_engine` (ABI v2), session thread, keyboard input, real-time pacing | `test_engine_abi` (CI under Xvfb) |
@@ -73,7 +74,8 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
    - x86-64 Linux uses the JIT already (the session defaults to it; `guest_kernel_jit` passes on
      Linux CI). This still needs a check that System V, W^X and invalidation are covered by tests.
    - (ARM64 host back end: done, see Completed.)
-   - Speed: (linked blocks and better x86-64 code: done, 5x in the integer loops.) Native floating point and SIMD, a thread per emulated core and one
+   - Speed: (linked blocks and better x86-64 code: done, 5x in the integer loops; native floating point
+     and SIMD: done, 25x in that loop.) A thread per emulated core and one
      for the GPU. Figures from software and from hardware kept apart.
 7. Cross-platform integration checks.
 8. Coordinated automated validation; the readiness checklist (brief section 10, items 1-13).
@@ -90,8 +92,8 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
   interface in Chrome.
 - **On a Wayland-only desktop** (no XWayland) the game would open a window of its own; everywhere else it is
   inside NEXUS.
-- **Speed.** Floating point and SIMD run on the interpreter inside the JIT, and one host thread runs all four
-  emulated cores: a commercial game would be far below full speed today (PERFORMANCE.md).
+- **Speed.** One host thread runs all four emulated cores and the GPU's work. The recompiler itself is fast in small
+  loops (PERFORMANCE.md); what a commercial game needs is not known.
 
 ## Blockers
 
@@ -129,5 +131,5 @@ controller system, embedding, the AArch64 JIT and a complete GPU feature set.
 3. (Content, SVCs, `hwopus`, `mii`, `irs`: done, 22 Dec.)
 4. (Input and the game inside the NEXUS window: done, 22 Dec.) (Shader cache on disk
    with the loading stages: done.) (Dialogs and an end-to-end run of the app: done.) (ARM64 back end: done.)
-   Now performance: (block linking done) native FP/SIMD, threads.
+   Now performance: (block linking, FP and SIMD: done) threads.
    The GPU's remaining items (deko3d tests, performance, the rare states) come back after them.

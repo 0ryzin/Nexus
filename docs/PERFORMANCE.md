@@ -385,7 +385,11 @@ Windows or Steam Deck numbers, and small loops are the best case.
 | A32 memory | 65.3 | 421 | 1045 | 16.0x |
 | A32 branchy (BX LR interpreted) | 71.1 | 211 | 329 | 4.6x |
 
-**What remains:** floating point and SIMD still run on the interpreter.
+**Floating point and SIMD on the host's unit** (same day, same method): FP mixed went from 99 to **2549 MIPS** (50.3x the
+interpreter), with no interpreted instruction left in it.
+
+**What remains:** AArch32 BX and IT blocks are interpreted. These loops fit in the caches and translate once, which a
+game does not.
 
 ## Global memory in place (16 Dec 2026, NEXUS's own Vulkan renderer, measured)
 

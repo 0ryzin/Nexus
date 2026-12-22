@@ -5,12 +5,14 @@
 #pragma once
 #include "common/guest_memory.h"
 #include "jit/ir.h"
+#include "jit/simd.h"
 
 namespace nexus::jit {
 
 struct TranslateOptions {
     u32 max_insts = 32;       // block length limit
     bool interp_only = false; // translate every instruction as Interp (for testing the plumbing)
+    SimdSupport simd = nullptr; // the floating-point and SIMD instructions the back end takes (none: all interpreted)
 };
 
 // Translates the block starting at `pc`. The block never crosses a 4 KiB page boundary (code

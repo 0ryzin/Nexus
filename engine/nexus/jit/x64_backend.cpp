@@ -12,6 +12,7 @@
 #include <cstddef>
 
 #include "jit/plan.h"
+#include "jit/simd_x64.h"
 
 namespace nexus::jit {
 
@@ -30,6 +31,7 @@ constexpr Reg kSaved[] = {RBP, R13, R14, R15};
 constexpr Reg kTemps[] = {R8, R9, R10, R11, RSI, RDI};
 #endif
 constexpr i32 kShadow = 32;
+constexpr i32 kTempSave = kShadow + 8 * static_cast<i32>(kFrameSlots); // where a SIMD instruction's way to the interpreter keeps kTemps
 
 i32 XOff(unsigned r) { return static_cast<i32>(offsetof(State, x) + 8 * r); }
 i32 VOff(unsigned r, u64 half) { return static_cast<i32>(offsetof(State, vreg) + 16 * r + 8 * half); }
@@ -39,6 +41,8 @@ constexpr i32 kCurPc = offsetof(JitContext, cur_pc), kStop = offsetof(JitContext
 constexpr i32 kLeft = offsetof(JitContext, left), kLeave = offsetof(JitContext, leave), kFast = offsetof(JitContext, fast);
 constexpr i32 kTlbRead = offsetof(JitContext, tlb_read), kTlbWrite = offsetof(JitContext, tlb_write);
 static_assert(sizeof(TlbEntry) == 16 && offsetof(TlbEntry, offset) == 8 && kTlbEntries == 256 && sizeof(FastEntry) == 16 && offsetof(FastEntry, code) == 8);
+constexpr i32 kVtmp = offsetof(JitContext, vtmp), kConsts = offsetof(JitContext, consts);
+static_assert(sizeof(JitContext::consts) == sizeof(u64) * 2 * kSimdConsts);
 constexpr i32 kSpread = 0x08040201; // bits 3..0 <-> the lowest bits of four bytes, by multiplication (no carries)
 
 // The x86 condition for an AArch64 one after repeating `op` (x86's carry after a subtraction is the borrow).
@@ -186,7 +190,7 @@ struct Gen {
 void StubX64(Emitter& e, size_t& leave_at) {
     for (Reg r : {RBP, RBX, R12, R13, R14, R15, RSI, RDI}) e.Push(r); // (RSI and RDI: Windows keeps them)
     // 8 pushes and the return address: 72 bytes, so an odd number of slots more keeps calls 16-byte aligned
-    constexpr i32 frame = kShadow + 8 * static_cast<i32>(kFrameSlots) + 8;
+    constexpr i32 frame = kTempSave + 8 * 6 + 8;
     static_assert((72 + frame) % 16 == 0 && frame < 4096);
     e.AluRI(Alu::Sub, RSP, frame);
     e.MovRR(RAX, kArg[2]);
@@ -210,7 +214,7 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
     e.Jcc(Cond::B, no_budget);
 
     struct Slow { u32 inst; Label entry, back; u32 cur; u64 pc; };
-    std::vector<Slow> slow; // the helper calls of loads and stores, after the block's own code
+    std::vector<Slow> slow; // the helper calls of memory accesses and SIMD instructions, after the block's own code
     slow.reserve(nvals);
     std::vector<Label> stop_at(blk.guest_insts + 1), interp_stop_at(blk.guest_insts + 1), smc_at(blk.guest_insts + 1);
     std::vector<u64> smc_pc(blk.guest_insts + 1, 0);
@@ -405,6 +409,54 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
             break;
         }
         case Opc::Nzcv: { const Reg d = g.Def(i, RAX); e.Load(d, Gen::Slot(g.flags[x.a]), 8); g.Done(i, d); break; }
+        case Opc::Clz: {
+            const unsigned bits = w ? 64 : 32;
+            const Reg a = g.Use(x.a, RCX);
+            e.MovRI(RAX, 2 * bits - 1);
+            e.Bsr(RDX, a, w); // (0: ZF, RDX undefined)
+            e.Cmov(Cond::E, RDX, RAX, false);
+            e.AluRI(Alu::Xor, RDX, static_cast<i32>(bits - 1), false);
+            const Reg d = g.Def(i, RDX);
+            if (d != RDX) e.MovRR(d, RDX);
+            g.Done(i, d);
+            break;
+        }
+        case Opc::ByteSwap: { const Reg d = g.Def(i, RAX); g.Ld(d, x.a); e.Bswap(d, w); g.Done(i, d); break; }
+        case Opc::GetSpecial: { const Reg d = g.Def(i, RAX); e.Load(d, Mem{RBX, static_cast<i32>(x.aux ? offsetof(State, tpidrro_el0) : offsetof(State, tpidr_el0))}, 8); g.Done(i, d); break; }
+        case Opc::SetExcl:
+            e.Store(Mem{RBX, offsetof(State, excl_addr)}, g.Use(x.a, RAX), 8);
+            e.StoreImm8(Mem{RBX, offsetof(State, excl_size)}, x.aux);
+            e.StoreImm8(Mem{RBX, offsetof(State, excl_valid)}, 1);
+            break;
+        case Opc::ClearExcl: e.StoreImm8(Mem{RBX, offsetof(State, excl_valid)}, 0); break;
+        case Opc::ExclHolds: { // (the size is not 0)
+            const Reg a = g.Use(x.a, RCX);
+            e.AluRM(Alu::Cmp, a, Mem{RBX, offsetof(State, excl_addr)});
+            e.Setcc(Cond::E, RAX);
+            e.Load(RDX, Mem{RBX, offsetof(State, excl_size)}, 1);
+            e.AluRI(Alu::Cmp, RDX, x.aux, false);
+            e.Setcc(Cond::E, RDX);
+            e.AluRR(Alu::And, RAX, RDX, false);
+            e.Load(RDX, Mem{RBX, offsetof(State, excl_valid)}, 1);
+            e.AluRR(Alu::And, RAX, RDX, false); // (0 or 1)
+            const Reg d = g.Def(i, RAX);
+            e.Movzx8(d, RAX);
+            g.Done(i, d);
+            break;
+        }
+        case Opc::MoveV:
+            e.V({0, 1, 0x10}, 0, 0, Mem{R12, kVtmp + 16 * static_cast<i32>(x.imm - 32)});
+            e.V({0, 1, 0x11}, 0, 0, Mem{RBX, VOff(x.aux, 0)});
+            break;
+        case Opc::Simd: case Opc::SimdIn: case Opc::SimdOut: {
+            slow.push_back({i, {}, {}, cur, cur_pc});
+            Slow& s = slow.back();
+            const Reg r = x.op == Opc::SimdIn ? g.Use(x.a, RDX) : x.op == Opc::SimdOut ? g.Def(i, RDX) : RDX;
+            GenerateSimdX64(*reinterpret_cast<const cpu::Inst*>(x.imm), &e, r, &s.entry, VOff(0, 0), kConsts);
+            e.Bind(s.back);
+            if (x.op == Opc::SimdOut) g.Done(i, r);
+            break;
+        }
         case Opc::CondHolds: {
             const Reg v = g.Use(x.a, RCX), d = g.Def(i, RAX);
             e.MovRI(RAX, kCondTable[x.aux & 15]);
@@ -436,12 +488,14 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
             e.Test(RAX, RAX);
             e.Jcc(Cond::NE, interp_stop_at[cur]);
             break;
-        case Opc::Load: case Opc::Store: {
+        case Opc::Load: case Opc::Store: case Opc::StoreIf: case Opc::LoadV: case Opc::StoreV: {
             // the TLB: a hit if the page of the access's last byte is the one the entry of its first byte holds
-            if (x.op == Opc::Store) wrote = true;
+            const bool load = x.op == Opc::Load || x.op == Opc::LoadV, vector = x.op == Opc::LoadV || x.op == Opc::StoreV;
+            if (!load) wrote = true;
             slow.push_back({i, {}, {}, cur, cur_pc});
             Slow& s = slow.back();
-            const i32 size = 1 << x.aux, tlb = x.op == Opc::Load ? kTlbRead : kTlbWrite;
+            if (x.op == Opc::StoreIf) { const Reg c = g.Use(x.c, RAX); e.Test(c, c, false); e.Jcc(Cond::E, s.back); }
+            const i32 size = vector ? 16 : 1 << x.aux, tlb = load ? kTlbRead : kTlbWrite;
             const Reg a = g.Use(x.a, RCX);
             e.MovRR(RDX, a, false);
             e.ShiftI(Shift::Shr, RDX, 12, false);
@@ -452,13 +506,19 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
             e.AluRM(Alu::Cmp, RAX, Mem{R12, tlb, RDX, 0});
             e.Jcc(Cond::NE, s.entry);
             e.Load(RDX, Mem{R12, tlb + 8, RDX, 0}, 8);
-            if (x.op == Opc::Load) {
+            const Mem at{RDX, 0, a, 0};
+            if (vector) { // (MOVUPS, also without AVX: SSE's encoding)
+                const Mem v = x.aux < 32 ? Mem{RBX, VOff(x.aux, 0)} : Mem{R12, kVtmp + 16 * (x.aux - 32)};
+                e.Movups(0, load ? at : v);
+                e.MovupsStore(load ? v : at, 0);
+                e.Bind(s.back);
+            } else if (load) {
                 const Reg d = g.Def(i, RAX);
-                e.Load(d, Mem{RDX, 0, a, 0}, static_cast<unsigned>(size));
+                e.Load(d, at, static_cast<unsigned>(size));
                 e.Bind(s.back);
                 g.Done(i, d);
             } else {
-                e.Store(Mem{RDX, 0, a, 0}, g.Use(x.b, RAX), static_cast<unsigned>(size));
+                e.Store(at, g.Use(x.b, RAX), static_cast<unsigned>(size));
                 e.Bind(s.back);
             }
             break;
@@ -499,9 +559,25 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
     for (Slow& s : slow) {
         const Inst& x = blk.code[s.inst];
         e.Bind(s.entry);
+        if (x.op == Opc::Simd || x.op == Opc::SimdIn || x.op == Opc::SimdOut) { // the interpreter runs it; no value may be lost
+            i32 at = kTempSave;
+            for (Reg r : kTemps) { e.Store(Mem{RSP, at}, r, 8); at += 8; }
+            e.MovRI(RAX, s.pc);
+            e.Store(Mem{R12, kCurPc}, RAX, 8);
+            e.MovRI(RAX, x.imm);
+            e.Store(Mem{R12, kCurInst}, RAX, 8);
+            e.MovRR(kArg[0], R12);
+            g.Call(reinterpret_cast<const void*>(env.helpers.interp));
+            at = kTempSave;
+            for (Reg r : kTemps) { e.Load(r, Mem{RSP, at}, 8); at += 8; }
+            if (x.op == Opc::SimdOut) e.Load(g.Def(s.inst, RDX), Mem{RBX, XOff(reinterpret_cast<const cpu::Inst*>(x.imm)->rd)}, 8);
+            e.Jmp(s.back);
+            continue;
+        }
+        const bool load = x.op == Opc::Load || x.op == Opc::LoadV, vector = x.op == Opc::LoadV || x.op == Opc::StoreV;
         // the arguments: values in argument registers first, without losing the other one
         const Reg want_a = kArg[1], want_v = kArg[2];
-        if (x.op == Opc::Store) {
+        if (!load && !vector) {
             const Reg a = g.IsConst(x.a) || g.loc[x.a] == kNoReg ? RCX : g.loc[x.a];
             // RAX takes the value, then the address goes to its place, then the value
             const Reg v = g.Use(x.b, RAX);
@@ -512,8 +588,10 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
         e.MovRI(RAX, s.pc);
         e.Store(Mem{R12, kCurPc}, RAX, 8);
         e.MovRR(kArg[0], R12);
-        e.MovRI(x.op == Opc::Load ? kArg[2] : kArg[3], x.aux);
-        g.Call(x.op == Opc::Load ? reinterpret_cast<const void*>(env.helpers.load) : reinterpret_cast<const void*>(env.helpers.store));
+        if (vector) e.Lea(kArg[2], x.aux < 32 ? Mem{RBX, VOff(x.aux, 0)} : Mem{R12, kVtmp + 16 * (x.aux - 32)});
+        else e.MovRI(load ? kArg[2] : kArg[3], x.aux);
+        g.Call(vector ? (load ? reinterpret_cast<const void*>(env.helpers.load_v) : reinterpret_cast<const void*>(env.helpers.store_v))
+                      : load ? reinterpret_cast<const void*>(env.helpers.load) : reinterpret_cast<const void*>(env.helpers.store));
         e.Load(RCX, Mem{R12, kStop}, 1);
         e.Test(RCX, RCX, false);
         e.Jcc(Cond::NE, stop_at[s.cur]);

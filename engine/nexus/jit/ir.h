@@ -42,11 +42,26 @@ enum class Opc : u8 {
     AddF, SubF, AdcF, SbcF, // AdcF/SbcF: c = carry in (I1)
     LogicF,     // a = result of a logical op: N and Z from a, C = V = 0
     Nzcv,       // a = a flag-producing instruction: its packed NZCV (I8)
+    Clz, ByteSwap,        // leading zeros and the reversed bytes, at the operation width
     CondHolds,  // aux = condition (0..15), a = packed NZCV: I1
     Select,     // a = condition (I1), b = if true, c = if false
     // memory: may fault (the block exits with the fault at the current GuestInst)
     Load,       // aux = log2 size (0..3), a = address; zero-extended
     Store,      // aux = log2 size, a = address, b = value
+    StoreIf,    // as Store when c is not 0, else nothing
+    LoadV,      // aux = V register, or 32 / 33: a temporary of the context; a = address of 16 bytes, all or nothing
+    StoreV,     // aux = V register; a = address of 16 bytes
+    MoveV,      // aux = V register, imm = temporary 32 or 33
+    // state that is not a general register
+    GetSpecial, // aux: 0 TPIDR_EL0, 1 TPIDRRO_EL0
+    SetExcl,    // the exclusive monitor: aux = access size in bytes, a = address
+    ClearExcl,
+    ExclHolds,  // I1: the monitor holds address a and size aux
+    // the current guest instruction, a floating-point or SIMD one, run by host SIMD code (simd.h); its V registers
+    // are read and written in the State. imm as for Interp, which it becomes for inputs the host treats differently
+    Simd,
+    SimdIn,     // a = the instruction's general register operand
+    SimdOut,    // the instruction's general register result, or its packed NZCV when aux = 1
     // leaving the block / calling the interpreter
     Interp,     // run the current guest instruction (GuestInst) on the interpreter; imm = 1 + index into
                 // Block::decoded (its decoded form), or 0 to fetch and decode it again
@@ -79,6 +94,8 @@ std::string Print(const Block& b);
 const char* OpcName(Opc o);
 bool HasValue(Opc o);
 bool HasSideEffects(Opc o); // anything that must not be removed or reordered
+bool MayStop(Opc o);        // may call a helper that stops the block (a fault, the interpreter)
+bool WritesMemory(Opc o);
 int NumOperands(Opc o);     // value operands used (a, then b, then c)
 
 // Optimisation passes (ir_opt.cpp). Each keeps the guest-visible behaviour identical.

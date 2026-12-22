@@ -8,6 +8,9 @@
 #include <cstdlib>
 
 #include "cpu/a64_decode.h"
+#include "jit/host_fp.h"
+#include "jit/simd_a64.h"
+#include "jit/simd_x64.h"
 #include "jit/a64_backend.h"
 #include "jit/x64_backend.h"
 
@@ -30,9 +33,13 @@ cpu::HaltInfo FaultInfo(GuestMemory& mem, u64 pc, MemFault f, u64 addr, Access a
 }
 } // namespace
 
+const Helpers Jit::kHelpers{&Jit::HLoad, &Jit::HStore, &Jit::HLoadV, &Jit::HStoreV, &Jit::HInterp};
+
 Jit::Jit(GuestMemory& mem, const JitOptions& opt) : mem_(mem), opt_(opt), interp_(watch_), arena_(opt.code_capacity) {
     dump_ir_ = std::getenv("NEXUS_JIT_DUMP") != nullptr; // diagnostics: print every block's IR to stderr
     ctx_.owner = this;
+    FillSimdConsts(ctx_.consts);
+    if (opt_.native_simd && !opt_.translate.simd) opt_.translate.simd = opt_.isa == HostIsa::X64 ? &SimdSupportX64 : opt_.isa == HostIsa::A64 ? &SimdSupportA64 : nullptr;
     ctx_.fast = fast_.data();
     MakeStub();
     interp_.read_counter = [this]() -> u64 { return read_counter ? read_counter() : interp_.state().cntvct_el0; };
@@ -125,7 +132,9 @@ cpu::HaltInfo Jit::MakeFault(u64 pc, MemFault f, u64 addr, Access a) {
     return h;
 }
 
+// The helpers keep the host's floating-point flags as the generated code has them: they are the guest's.
 u64 Jit::HLoad(JitContext* c, u64 addr, u64 log2) {
+    const KeepHostFpFlags keep;
     Jit& j = *static_cast<Jit*>(c->owner);
     u64 v = 0;
     if (const auto f = j.watch_.Read(addr, &v, size_t{1} << log2, Access::Read); f != MemFault::None) {
@@ -139,8 +148,35 @@ u64 Jit::HLoad(JitContext* c, u64 addr, u64 log2) {
 }
 
 void Jit::HStore(JitContext* c, u64 addr, u64 value, u64 log2) {
+    const KeepHostFpFlags keep;
     Jit& j = *static_cast<Jit*>(c->owner);
     if (const auto f = j.watch_.Write(addr, &value, size_t{1} << log2); f != MemFault::None) {
+        c->stop = 1;
+        c->halt = j.MakeFault(c->cur_pc, f, addr, Access::Write);
+        j.state().pc = c->cur_pc;
+        return;
+    }
+    j.FillTlb(addr, true);
+}
+
+void Jit::HLoadV(JitContext* c, u64 addr, u64* to) {
+    const KeepHostFpFlags keep;
+    Jit& j = *static_cast<Jit*>(c->owner);
+    u64 v[2];
+    if (const auto f = j.watch_.Read(addr, v, 16, Access::Read); f != MemFault::None) {
+        c->stop = 1;
+        c->halt = j.MakeFault(c->cur_pc, f, addr, Access::Read);
+        j.state().pc = c->cur_pc;
+        return;
+    }
+    to[0] = v[0];
+    to[1] = v[1];
+    j.FillTlb(addr, false);
+}
+void Jit::HStoreV(JitContext* c, u64 addr, const u64* from) {
+    const KeepHostFpFlags keep;
+    Jit& j = *static_cast<Jit*>(c->owner);
+    if (const auto f = j.watch_.Write(addr, from, 16); f != MemFault::None) {
         c->stop = 1;
         c->halt = j.MakeFault(c->cur_pc, f, addr, Access::Write);
         j.state().pc = c->cur_pc;
@@ -152,6 +188,8 @@ void Jit::HStore(JitContext* c, u64 addr, u64 value, u64 log2) {
 u64 Jit::HInterp(JitContext* c) {
     Jit& j = *static_cast<Jit*>(c->owner);
     cpu::State& s = j.state();
+    s.fpsr |= TakeHostFpFlags(); // the interpreter may read or write FPSR
+    const ClearHostFpFlags clear;
     s.pc = c->cur_pc;
     ++j.stats_.interp_fallback_insts;
     if (s.aarch32) {
@@ -188,10 +226,13 @@ const void* Jit::Lookup(u64 key) {
     if (fe.key == key) { ++stats_.cache_hits; return fe.code; } // (no key is ~0, an empty entry's)
     if (auto it = cache_.find(key); it != cache_.end()) { ++stats_.cache_hits; fe = {key, it->second}; return it->second; }
     ++stats_.cache_misses;
+    const KeepHostFpFlags keep;
     const auto t0 = std::chrono::steady_clock::now();
-    const bool a32 = (key >> 62) & 1;
-    const u64 pc = a32 ? key & 0xFFFFFFFFu : key;
-    Block b = a32 ? TranslateA32(mem_, static_cast<u32>(pc), (key >> 61) & 1, opt_.translate) : TranslateA64(mem_, pc, opt_.translate);
+    const bool a32 = (key >> 62) & 1, other_fpcr = !a32 && (key & kOtherFpcr);
+    const u64 pc = a32 ? key & 0xFFFFFFFFu : key & ~kOtherFpcr;
+    TranslateOptions topt = opt_.translate;
+    if (other_fpcr && opt_.isa == HostIsa::X64) topt.simd = nullptr; // the interpreter knows every rounding mode
+    Block b = a32 ? TranslateA32(mem_, static_cast<u32>(pc), (key >> 61) & 1, topt) : TranslateA64(mem_, pc, topt);
     if (opt_.optimize) {
         FoldConstants(b);
         RemoveRedundantState(b);
@@ -205,15 +246,15 @@ const void* Jit::Lookup(u64 key) {
     // decoded fallback instructions move to storage that lives as long as the code (until the arena
     // resets): a block invalidated while it runs may still call the interpreter for them
     for (Inst& x : b.code)
-        if (!a32 && x.op == Opc::Interp && x.imm) {
+        if (!a32 && (x.op == Opc::Interp || x.op == Opc::Simd || x.op == Opc::SimdIn || x.op == Opc::SimdOut) && x.imm) {
             decoded_pool_.push_back(b.decoded[x.imm - 1]);
             x.imm = reinterpret_cast<u64>(&decoded_pool_.back());
         }
     BlockEnv env;
-    env.helpers = {&Jit::HLoad, &Jit::HStore, &Jit::HInterp};
+    env.helpers = kHelpers;
     // an address with a high bit set would alias another key: it leaves, and the interpreter reports the fetch
-    env.link = [&](u64 target) { return a32 ? LinkTo((target & 0xFFFFFFFFu) | (key & u64{3} << 61)) : target >> 61 ? &no_link_ : LinkTo(target); };
-    env.link_computed = !a32;
+    env.link = [&](u64 target) { return a32 ? LinkTo((target & 0xFFFFFFFFu) | (key & u64{3} << 61)) : target >> 60 ? &no_link_ : LinkTo(target | (key & kOtherFpcr)); };
+    env.link_computed = !a32 && !other_fpcr;
     const void* code = nullptr;
     size_t bytes = 0;
     if (opt_.isa == HostIsa::X64) {
@@ -288,6 +329,7 @@ cpu::HaltInfo Jit::Step() {
 }
 
 cpu::HaltInfo Jit::Run(u64 max_steps) {
+    GuestFpMode mode;
     u64 left = max_steps;
     while (left > 0) {
         if (reset_pending_) {
@@ -301,9 +343,9 @@ cpu::HaltInfo Jit::Run(u64 max_steps) {
         }
         const cpu::State& st = state();
         // AArch32 blocks are only entered outside IT blocks (their translation assumes CPSR.IT == 0).
-        // An AArch64 PC with any of bits 63..61 set cannot be a key (and cannot be fetched: those are
+        // An AArch64 PC with any of bits 63..60 set cannot be a key (and cannot be fetched: those are
         // never mapped); the interpreter reports it.
-        const bool enter = st.aarch32 ? st.itstate == 0 : (st.pc >> 61) == 0;
+        const bool enter = st.aarch32 ? st.itstate == 0 : (st.pc >> 60) == 0;
         const void* code = enter ? Lookup(Key(st)) : nullptr;
         u64 done = 0;
         if (code) {
@@ -312,7 +354,12 @@ cpu::HaltInfo Jit::Run(u64 max_steps) {
             ctx_.halt = cpu::HaltInfo{};
             ctx_.left = left;
             ++stats_.block_runs;
-            if (opt_.run_block) opt_.run_block(enter_, &state(), &ctx_, code, {&Jit::HLoad, &Jit::HStore, &Jit::HInterp}); else enter_(&state(), &ctx_, code);
+            if (opt_.run_block) opt_.run_block(enter_, &state(), &ctx_, code, kHelpers);
+            else {
+                mode.Set(state().fpcr);
+                enter_(&state(), &ctx_, code);
+            }
+            state().fpsr |= TakeHostFpFlags(); // (a simulated host has none of its own here)
             done = left - ctx_.left;
             count_ += done;
             left = ctx_.left;

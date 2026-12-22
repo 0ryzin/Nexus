@@ -73,7 +73,7 @@ Plan MakePlan(const Block& b, bool (*cond_ok)(Opc, unsigned)) {
     p.calls_before.assign(n + 1, 0);
     for (u32 i = 0; i < n; ++i) {
         const Inst& x = b.code[i];
-        p.calls_before[i + 1] = p.calls_before[i] + (x.op == Opc::Load || x.op == Opc::Store || x.op == Opc::Interp);
+        p.calls_before[i + 1] = p.calls_before[i] + MayStop(x.op);
         if (p.skip[i]) continue;
         if (x.op == Opc::Select) { read_cond(x.a, i); read(x.b, i); read(x.c, i); continue; }
         if (x.op == Opc::SetNZCV && b.code[x.a].op == Opc::Nzcv && p.skip[x.a]) { read_flags_of(b.code[x.a].a, i); continue; }

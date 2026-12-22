@@ -36,6 +36,7 @@ constexpr HostIsa kHostIsa =
 struct JitOptions {
     TranslateOptions translate;
     bool optimize = true;          // run the IR passes
+    bool native_simd = true;       // floating point and SIMD on the host's own unit, where the back end can (simd.h)
     size_t code_capacity = 64u << 20;
     // Tests only: generate code for another host and run its blocks with `run_block` (tools/a64_host_sim.h
     // runs ARM64 code on any host).
@@ -84,9 +85,11 @@ private:
     private:
         Jit& j_;
     };
-    // Block cache key: the guest PC, with bit 62 set for AArch32 blocks and bit 61 for Thumb ones
-    // (AArch64 PCs never use those bits).
-    static u64 Key(const cpu::State& s) { return s.aarch32 ? (s.pc & 0xFFFFFFFFu) | (u64{1} << 62) | (u64{s.thumb} << 61) : s.pc; }
+    // Block cache key: the guest PC, with bit 62 set for AArch32 blocks and bit 61 for Thumb ones, or bit 60 for
+    // AArch64 blocks run with an FPCR other than 0 (AArch64 PCs never use those bits; FPCR only changes at the end
+    // of a block).
+    static constexpr u64 kOtherFpcr = u64{1} << 60;
+    static u64 Key(const cpu::State& s) { return s.aarch32 ? (s.pc & 0xFFFFFFFFu) | (u64{1} << 62) | (u64{s.thumb} << 61) : s.pc | (s.fpcr ? kOtherFpcr : 0); }
     static unsigned FastIndex(u64 key) { return static_cast<unsigned>(key >> ((key >> 62) ? 1 : 2)) & (kFastEntries - 1); }
     const void* Lookup(u64 key); // the block's code; null: run one instruction on the interpreter
     const Link* LinkTo(u64 key);
@@ -98,7 +101,10 @@ private:
     void FlushTlbPage(u64 page);
     static u64 HLoad(JitContext*, u64, u64);
     static void HStore(JitContext*, u64, u64, u64);
+    static void HLoadV(JitContext*, u64, u64*);
+    static void HStoreV(JitContext*, u64, const u64*);
     static u64 HInterp(JitContext*);
+    static const Helpers kHelpers;
 
     GuestMemory& mem_;
     JitOptions opt_;

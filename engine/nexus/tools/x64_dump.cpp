@@ -134,6 +134,22 @@ int main() {
         e.Push(ra); std::snprintf(t, sizeof t, "push %s", R64[a]); Out(e, t);
         e.Pop(ra); std::snprintf(t, sizeof t, "pop %s", R64[a]); Out(e, t);
     }
+    // the VEX encoder: each prefix, map and width it is used with, registers and memory
+    struct { Emitter::VOp o; const char* name; int form; } vex[] = { // form: 0 d,n,m  1 d,m  2 d,n,m,imm  3 d,m,imm
+        {{0, 1, 0x58}, "vaddps", 0}, {{1, 1, 0x58}, "vaddpd", 0}, {{2, 1, 0x58}, "vaddss", 0}, {{3, 1, 0x58}, "vaddsd", 0}, {{1, 1, 0xFE}, "vpaddd", 0}, {{1, 1, 0xDF}, "vpandn", 0},
+        {{1, 2, 0x98}, "vfmadd132ps", 0}, {{1, 2, 0x98, true}, "vfmadd132pd", 0}, {{1, 2, 0x47}, "vpsllvd", 0}, {{1, 2, 0x45, true}, "vpsrlvq", 0}, {{0, 1, 0x10}, "vmovups", 1}, {{2, 1, 0x7E}, "vmovq", 1},
+        {{1, 1, 0x70}, "vpshufd", 3}, {{1, 3, 0x0F}, "vpalignr", 2}, {{0, 1, 0xC2}, "vcmpps", 2}, {{1, 3, 0x08}, "vroundps", 3}};
+    const char* const size_of[] = {"xmmword ptr ", "xmmword ptr ", "dword ptr ", "qword ptr "};
+    for (const auto& x : vex) for (unsigned d = 0; d < 6; ++d) for (unsigned n = 0; n < 6; ++n) for (unsigned m = 0; m < 14; ++m) {
+        const bool mem = m >= 6;
+        const Reg base = m < 8 ? RBX : m < 10 ? R12 : m < 12 ? RSP : R13;
+        const i32 disp = m & 1 ? 8 : 0x240;
+        const std::string src = mem ? (x.o.map == 1 && x.o.op == 0x7E ? "qword ptr " : x.o.op == 0x58 ? size_of[x.o.pp] : "xmmword ptr ") + M(base, disp) : "xmm" + std::to_string(m);
+        const bool no_n = x.form == 1 || x.form == 3, imm = x.form >= 2;
+        if (no_n && n) continue;
+        if (mem) { if (imm) e.VI(x.o, d, n, Mem{base, disp}, 5); else e.V(x.o, d, n, Mem{base, disp}); } else if (imm) e.VI(x.o, d, n, m, 5); else e.V(x.o, d, n, m);
+        Out(e, std::string(x.name) + " xmm" + std::to_string(d) + (no_n ? "" : ", xmm" + std::to_string(n)) + ", " + src + (imm ? ", 5" : ""));
+    }
     e.Ret(); Out(e, "ret");
     e.Cqo(); Out(e, "cqo");
     e.Cdq(); Out(e, "cdq");

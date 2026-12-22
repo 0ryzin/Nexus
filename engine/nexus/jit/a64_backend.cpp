@@ -13,6 +13,7 @@
 #include <cstddef>
 
 #include "jit/plan.h"
+#include "jit/simd_a64.h"
 
 namespace nexus::jit {
 
@@ -32,6 +33,8 @@ constexpr u32 kLeft = offsetof(JitContext, left), kLeave = offsetof(JitContext, 
 static_assert(sizeof(FastEntry) == 16 && offsetof(FastEntry, code) == 8);
 constexpr u32 kTlbRead = offsetof(JitContext, tlb_read), kTlbWrite = offsetof(JitContext, tlb_write);
 static_assert(sizeof(TlbEntry) == 16 && offsetof(TlbEntry, offset) == 8 && kTlbEntries == 256 && kTlbWrite == kTlbRead + 4096 && kTlbRead <= 504 && kTlbRead % 8 == 0);
+constexpr u32 kVtmp = offsetof(JitContext, vtmp);
+static_assert(kVtmp % 16 == 0 && offsetof(State, vreg) % 16 == 0);
 constexpr u64 kSpread = 0x08040201; // bits 3..0 <-> the lowest bits of four bytes, by multiplication (no carries)
 
 // Every AArch64 condition can be tested after repeating the operation: the flags are the guest's.
@@ -283,6 +286,38 @@ std::string CompileA64(const Block& blk, const BlockEnv& env, Emitter& e) {
         case Opc::SExt8: case Opc::SExt16: case Opc::SExt32: { const Reg d = g.Def(i, 0); e.Sbfx(d, g.Use(x.a, 1), 0, x.op == Opc::SExt8 ? 8 : x.op == Opc::SExt16 ? 16 : 32, w); g.Done(i, d); break; }
         case Opc::ZExt8: case Opc::ZExt16: { const Reg d = g.Def(i, 0); e.Ubfx(d, g.Use(x.a, 1), 0, x.op == Opc::ZExt8 ? 8 : 16, false); g.Done(i, d); break; }
         case Opc::ZExt32: { const Reg d = g.Def(i, 0); e.MovRR(d, g.Use(x.a, 1), false); g.Done(i, d); break; }
+        case Opc::Clz: { const Reg d = g.Def(i, 0); e.Clz(d, g.Use(x.a, 1), w); g.Done(i, d); break; }
+        case Opc::ByteSwap: { const Reg d = g.Def(i, 0); e.Rev(d, g.Use(x.a, 1), w); g.Done(i, d); break; }
+        case Opc::GetSpecial: { const Reg d = g.Def(i, 0); e.Load(d, kState, x.aux ? offsetof(State, tpidrro_el0) : offsetof(State, tpidr_el0), 3); g.Done(i, d); break; }
+        case Opc::SetExcl:
+            e.Store(g.Use(x.a, 0), kState, offsetof(State, excl_addr), 3);
+            e.MovRI(1, x.aux);
+            e.Store(1, kState, offsetof(State, excl_size), 0);
+            e.MovRI(1, 1);
+            e.Store(1, kState, offsetof(State, excl_valid), 0);
+            break;
+        case Opc::ClearExcl: e.Store(ZR, kState, offsetof(State, excl_valid), 0); break;
+        case Opc::ExclHolds: { // no bit differs in the address or the size, and valid
+            const Reg a = g.Use(x.a, 1), d = g.Def(i, 0);
+            e.Load(2, kState, offsetof(State, excl_addr), 3);
+            e.Logical(Logic::Eor, 2, 2, a);
+            e.Load(3, kState, offsetof(State, excl_size), 0);
+            e.AddSubImm(true, false, 3, 3, x.aux);
+            e.Load(4, kState, offsetof(State, excl_valid), 0);
+            e.Logical(Logic::Orr, 2, 2, 3);
+            e.AddSubImm(true, true, ZR, 2, 0);
+            e.Csel(d, 4, ZR, Cond::EQ);
+            g.live_flags = -1;
+            g.Done(i, d);
+            break;
+        }
+        case Opc::MoveV: e.LoadQ(0, kCtx, kVtmp + 16 * static_cast<u32>(x.imm - 32)); e.StoreQ(0, kState, VOff(x.aux, 0)); break;
+        case Opc::Simd: case Opc::SimdIn: case Opc::SimdOut: {
+            const Reg r = x.op == Opc::SimdIn ? g.Use(x.a, 1) : x.op == Opc::SimdOut ? g.Def(i, 0) : Reg{0};
+            GenerateSimdA64(*reinterpret_cast<const cpu::Inst*>(x.imm), e, r, kState, VOff(0, 0));
+            if (x.op == Opc::SimdOut) { if (x.aux) g.live_flags = -1; g.Done(i, r); }
+            break;
+        }
         case Opc::CondHolds: {
             const Reg d = g.Def(i, 0), a = g.Use(x.a, 1);
             e.MovRI(2, kCondTable[x.aux & 15]);
@@ -310,22 +345,29 @@ std::string CompileA64(const Block& blk, const BlockEnv& env, Emitter& e) {
             g.live_flags = -1;
             e.Cbz(true, 0, interp_stop_at[cur]);
             break;
-        case Opc::Load: case Opc::Store: {
+        case Opc::Load: case Opc::Store: case Opc::StoreIf: case Opc::LoadV: case Opc::StoreV: {
             // the TLB: a hit if the page of the access's last byte is the one the entry of its first byte holds
-            if (x.op == Opc::Store) wrote = true;
+            const bool load = x.op == Opc::Load || x.op == Opc::LoadV, vector = x.op == Opc::LoadV || x.op == Opc::StoreV;
+            if (!load) wrote = true;
             slow.push_back({i, {}, {}, cur, cur_pc});
             Slow& s = slow.back();
-            const u32 size = 1u << x.aux;
-            const Reg a = g.Use(x.a, 1) == ZR ? (e.MovRR(1, ZR), Reg{1}) : g.IsConst(x.a) || g.loc[x.a] == kNone ? Reg{1} : g.loc[x.a];
+            if (x.op == Opc::StoreIf) e.Cbz(false, g.Use(x.c, 0), s.back, false);
+            const u32 size = vector ? 16 : 1u << x.aux;
+            const Reg used = g.Use(x.a, 1), a = used == ZR ? (e.MovRR(1, ZR), Reg{1}) : used;
             e.Ubfx(2, a, 12, 8);
             e.AddSub(false, false, 2, kCtx, 2, true, Shift::Lsl, 4);
-            if (x.op == Opc::Store) e.AddSubImm(false, false, 2, 2, 4096);
+            if (!load) e.AddSubImm(false, false, 2, 2, 4096);
             e.Ldp(3, 4, 2, static_cast<i32>(kTlbRead));
             if (size > 1) { e.AddSubImm(false, false, 5, a, size - 1); e.LogicalImm(Logic::And, 5, 5, ~u64{0xFFF}); } else e.LogicalImm(Logic::And, 5, a, ~u64{0xFFF});
             e.AddSub(true, true, ZR, 5, 3);
             g.live_flags = -1;
             e.Bcond(Cond::NE, s.entry);
-            if (x.op == Opc::Load) { const Reg d = g.Def(i, 0); e.LoadR(d, 4, a, x.aux); e.Bind(s.back); g.Done(i, d); }
+            if (vector) {
+                const Reg base = x.aux < 32 ? kState : kCtx;
+                const u32 off = x.aux < 32 ? VOff(x.aux, 0) : kVtmp + 16 * (x.aux - 32u);
+                if (load) { e.LoadQR(0, 4, a); e.StoreQ(0, base, off); } else { e.LoadQ(0, base, off); e.StoreQR(0, 4, a); }
+                e.Bind(s.back);
+            } else if (load) { const Reg d = g.Def(i, 0); e.LoadR(d, 4, a, x.aux); e.Bind(s.back); g.Done(i, d); }
             else { e.StoreR(g.Use(x.b, 0), 4, a, x.aux); e.Bind(s.back); }
             break;
         }
@@ -367,12 +409,15 @@ std::string CompileA64(const Block& blk, const BlockEnv& env, Emitter& e) {
         const Inst& x = blk.code[s.inst];
         e.Bind(s.entry);
         if (const Reg a = g.Use(x.a, 1); a != 1) e.MovRR(1, a); // the address: X1 already, or its register
-        if (x.op == Opc::Store) if (const Reg v = g.Use(x.b, 2); v != 2) e.MovRR(2, v);
+        const bool load = x.op == Opc::Load || x.op == Opc::LoadV, vector = x.op == Opc::LoadV || x.op == Opc::StoreV;
+        if (!load && !vector) if (const Reg v = g.Use(x.b, 2); v != 2) e.MovRR(2, v);
         e.MovRI(0, s.pc);
         e.Store(0, kCtx, kCurPc, 3);
         e.MovRR(0, kCtx);
-        e.MovRI(x.op == Opc::Load ? 2 : 3, x.aux);
-        e.MovRI(16, x.op == Opc::Load ? reinterpret_cast<u64>(env.helpers.load) : reinterpret_cast<u64>(env.helpers.store));
+        if (vector) { if (x.aux < 32) e.AddSubImm(false, false, 2, kState, VOff(x.aux, 0)); else e.AddSubImm(false, false, 2, kCtx, kVtmp + 16 * (x.aux - 32u)); }
+        else e.MovRI(load ? 2 : 3, x.aux);
+        e.MovRI(16, vector ? (load ? reinterpret_cast<u64>(env.helpers.load_v) : reinterpret_cast<u64>(env.helpers.store_v))
+                           : load ? reinterpret_cast<u64>(env.helpers.load) : reinterpret_cast<u64>(env.helpers.store));
         e.Blr(16);
         e.Load(1, kCtx, kStop, 0);
         e.Cbz(true, 1, stop_at[s.cur], false);
