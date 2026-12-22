@@ -48,7 +48,7 @@ void Barrier(const Functions& f, VkCommandBuffer cmd, VkImage image, VkImageAspe
     b.newLayout = to;
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = image;
-    b.subresourceRange = {aspect, 0, 1, 0, 1};
+    b.subresourceRange = {aspect, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
     f.vkCmdPipelineBarrier(cmd, s0, s1, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 constexpr VkPipelineStageFlags kDepthStages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
@@ -62,18 +62,18 @@ VkPipelineStageFlags AttachmentStages(const CachedSurface& s) { return s.is_dept
 
 // Bytes the packed (tightly packed rows) form takes in a staging buffer: colour, or depth then stencil.
 VkDeviceSize PackedBytes(const CachedSurface& s) {
-    const u64 px = u64{s.width} * s.height;
+    const u64 px = u64{s.width} * s.height * s.layers.count;
     if (!s.is_depth) return (px * s.color.bpp + 15) & ~u64{15};
     VkDeviceSize n = (px * DepthAspectBytes(s.format) + 15) & ~u64{15};
     if (HasStencil(s.format)) n += (px + 15) & ~u64{15};
     return n;
 }
-VkDeviceSize StencilOffset(const CachedSurface& s) { return (u64{s.width} * s.height * DepthAspectBytes(s.format) + 15) & ~u64{15}; }
+VkDeviceSize StencilOffset(const CachedSurface& s) { return (u64{s.width} * s.height * s.layers.count * DepthAspectBytes(s.format) + 15) & ~u64{15}; }
 
 // Guest layout <-> tightly packed rows. A block-linear row is contiguous in runs of 16 bytes inside
 // a GOB (gpu/block_linear.h), so it is copied a run at a time.
 template <bool kToGuest>
-void CopyColor(const ColorSurface& t, u8* guest, u8* packed) {
+void CopyColor(const ColorSurface& t, u8* guest, u8* packed, u32 z) {
     const u32 row = t.width * t.bpp;
     for (u32 y = 0; y < t.height; ++y) {
         u8* p = packed + u64{y} * row;
@@ -84,7 +84,7 @@ void CopyColor(const ColorSurface& t, u8* guest, u8* packed) {
             continue;
         }
         for (u32 x = 0; x < row; x += 16) {
-            u8* g = guest + t.bl.Offset(x, y);
+            u8* g = guest + t.bl.Offset(x, y, z);
             const u32 n = std::min(16u, row - x);
             if (kToGuest) std::memcpy(g, p + x, n);
             else std::memcpy(p + x, g, n);
@@ -93,17 +93,17 @@ void CopyColor(const ColorSurface& t, u8* guest, u8* packed) {
 }
 // The guest address of depth pixel (x, y): per 16-byte run as for colour.
 template <typename F>
-void ForEachDepthPixel(const DepthSurface& z, F&& f) {
+void ForEachDepthPixel(const DepthSurface& z, u32 slice, F&& f) {
     for (u32 y = 0; y < z.height; ++y)
         for (u32 x = 0; x < z.width;) {
             const u32 xb = x * z.bpp;
-            const u64 run = z.bl.Offset(xb, y);
+            const u64 run = z.bl.Offset(xb, y, slice);
             const u32 end = std::min(z.width, (xb / 16 + 1) * 16 / z.bpp);
             for (; x < end; ++x) f(x, y, run + (x * z.bpp - xb));
         }
 }
-void PackDepth(const DepthSurface& z, const u8* guest, u8* zo, u8* so) {
-    ForEachDepthPixel(z, [&](u32 x, u32 y, u64 off) {
+void PackDepth(const DepthSurface& z, const u8* guest, u8* zo, u8* so, u32 slice) {
+    ForEachDepthPixel(z, slice, [&](u32 x, u32 y, u64 off) {
         const u8* p = guest + off;
         const u64 i = u64{y} * z.width + x;
         if (z.layout == DepthLayout::Z16) { std::memcpy(zo + i * 2, p, 2); return; }
@@ -117,8 +117,8 @@ void PackDepth(const DepthSurface& z, const u8* guest, u8* zo, u8* so) {
         if (z.stencil) so[i] = s8;
     });
 }
-void UnpackDepth(const DepthSurface& z, u8* guest, const u8* zi, const u8* si) {
-    ForEachDepthPixel(z, [&](u32 x, u32 y, u64 off) {
+void UnpackDepth(const DepthSurface& z, u8* guest, const u8* zi, const u8* si, u32 slice) {
+    ForEachDepthPixel(z, slice, [&](u32 x, u32 y, u64 off) {
         u8* p = guest + off;
         const u64 i = u64{y} * z.width + x;
         if (z.layout == DepthLayout::Z16) { std::memcpy(p, zi + i * 2, 2); return; }
@@ -139,19 +139,61 @@ void UnpackDepth(const DepthSurface& z, u8* guest, const u8* zi, const u8* si) {
         std::memcpy(p, &w, 4);
     });
 }
+// Every layer: its place in the shadow and its slice there; the packed layers follow one another
+// (all the depth ones, then all the stencil ones).
 void Pack(const CachedSurface& s, u8* out) {
-    if (!s.is_depth) CopyColor<false>(s.color, const_cast<u8*>(s.shadow.data()), out);
-    else PackDepth(s.depth, s.shadow.data(), out, out + StencilOffset(s));
+    const u64 px = u64{s.width} * s.height;
+    for (u32 l = 0; l < s.layers.count; ++l) {
+        u8* const guest = const_cast<u8*>(s.shadow.data()) + (s.layers.volume ? 0 : l * s.chunk_bytes);
+        const u32 slice = s.layers.volume ? s.layers.first_slice + l : 0;
+        if (!s.is_depth) CopyColor<false>(s.color, guest, out + l * px * s.color.bpp, slice);
+        else PackDepth(s.depth, guest, out + l * px * DepthAspectBytes(s.format), out + StencilOffset(s) + l * px, slice);
+    }
 }
 void Unpack(CachedSurface& s, const u8* in) {
-    if (!s.is_depth) CopyColor<true>(s.color, s.shadow.data(), const_cast<u8*>(in));
-    else UnpackDepth(s.depth, s.shadow.data(), in, in + StencilOffset(s));
+    const u64 px = u64{s.width} * s.height;
+    for (u32 l = 0; l < s.layers.count; ++l) {
+        u8* const guest = s.shadow.data() + (s.layers.volume ? 0 : l * s.chunk_bytes);
+        const u32 slice = s.layers.volume ? s.layers.first_slice + l : 0;
+        if (!s.is_depth) CopyColor<true>(s.color, guest, const_cast<u8*>(in) + l * px * s.color.bpp, slice);
+        else UnpackDepth(s.depth, guest, in + l * px * DepthAspectBytes(s.format), in + StencilOffset(s) + l * px, slice);
+    }
+}
+// The guest ranges to or from the shadow, one after another.
+bool ReadGuest(AddressSpace& as, const CachedSurface& s, std::vector<u8>& out) {
+    out.resize(s.chunk_bytes * s.layers.chunks());
+    for (u32 k = 0; k < s.layers.chunks(); ++k)
+        if (!as.Read(s.address + k * s.layers.stride, out.data() + k * s.chunk_bytes, s.chunk_bytes)) return false;
+    return true;
+}
+bool WriteGuest(AddressSpace& as, const CachedSurface& s) {
+    for (u32 k = 0; k < s.layers.chunks(); ++k)
+        if (!as.Write(s.address + k * s.layers.stride, s.shadow.data() + k * s.chunk_bytes, s.chunk_bytes)) return false;
+    return true;
+}
+// SET_COLOR_TARGET_THIRD_DIMENSION / ARRAY_PITCH / LAYER and the depth target's: `layers` as an array
+// `pitch` words apart or as slices, from layer `first` on (deko3d: the array pitch is in words).
+std::string ReadLayers(const char* what, u32 count, bool volume, u32 pitch, u32 first, u32 max, u64& address, BlockLinear& bl, SurfaceLayers& out) {
+    out.count = std::max(count, 1u);
+    out.volume = volume;
+    if (first >= out.count && first) out.count = 1; // LAYER OFFSET is taken to start past the array: one layer
+    else out.count -= first;
+    if (out.count > max) return std::string(what) + " with " + std::to_string(out.count) + " layers (the Vulkan device allows " + std::to_string(max) + ")";
+    if (volume) {
+        out.first_slice = first;
+        bl.depth = first + out.count;
+        return {};
+    }
+    out.stride = out.count > 1 ? u64{pitch} * 4 : 0;
+    address += u64{first} * pitch * 4;
+    if (out.count > 1 && out.stride < bl.size()) return std::string(what) + " whose layers overlap (array pitch " + Hex(pitch) + ")";
+    return {};
 }
 // Buffer <-> image copies of a surface: colour, or depth (and stencil).
 u32 Regions(const CachedSurface& s, VkDeviceSize offset, VkBufferImageCopy (&c)[2]) {
     c[0] = VkBufferImageCopy{};
     c[0].bufferOffset = offset;
-    c[0].imageSubresource = {s.is_depth ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT) : VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT), 0, 0, 1};
+    c[0].imageSubresource = {s.is_depth ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT) : VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT), 0, 0, s.layers.count};
     c[0].imageExtent = {s.width, s.height, 1};
     if (!s.is_depth || !HasStencil(s.format)) return 1;
     c[1] = c[0];
@@ -174,6 +216,7 @@ std::string SurfaceSet::Read(const u32* regs, bool all_colors, const std::vector
     if (pos.size() > 1 && !(reg(0x0FAC) & 1)) return "several colour targets with SET_CT_MRT_ENABLE false are not supported yet";
     width = ~0u;
     height = ~0u;
+    layers = ~0u;
     for (u32 k : pos) {
         if (k >= count) return "colour target position " + std::to_string(k) + " past SET_CT_SELECT's count " + std::to_string(count);
         ColorSurface t;
@@ -200,6 +243,8 @@ std::string SurfaceSet::Read(const u32* regs, bool all_colors, const std::vector
             t.width = w;
             t.bl = BlockLinear{t.width * t.bpp, h, 1, (mem >> 4) & 0xF, (mem >> 8) & 0xF};
             if (t.bl.block_height_log2 > 5 || t.bl.block_depth_log2 > 5) return "colour target block size " + Hex(mem);
+            if (std::string e = ReadLayers("a colour target", reg(base + 0x18) & 0x0FFFFFFF, (mem >> 16) & 1, reg(base + 0x1C), reg(base + 0x20) & 0xFFFF,
+                                           dev_.caps().limits.framebuffer_layers, t.address, t.bl, t.layers); !e.empty()) return e;
         }
         t.height = h;
         if (t.width == 0 || t.height == 0 || t.width > 16384 || t.height > 16384)
@@ -207,6 +252,7 @@ std::string SurfaceSet::Read(const u32* regs, bool all_colors, const std::vector
         width = std::min(width, t.width >> cell.x_log2);
         height = std::min(height, t.height >> cell.y_log2);
         if (!width || !height) return "colour target smaller than one multisampled pixel";
+        layers = std::min(layers, t.layers.count);
         colors.push_back(std::move(t));
     }
     has_depth = want_depth;
@@ -246,8 +292,14 @@ std::string SurfaceSet::Read(const u32* regs, bool all_colors, const std::vector
         width = std::min(width, z.width >> cell.x_log2);
         height = std::min(height, z.height >> cell.y_log2);
         if (!width || !height) return "depth target smaller than one multisampled pixel";
+        // SET_ZT_SIZE_C CONTROL ARRAY_SIZE_IS_ONE; SET_ZT_ARRAY_PITCH; SET_ZT_LAYER
+        const u32 zc = reg(0x1230);
+        if (std::string e = ReadLayers("a depth target", (zc >> 16) & 1 ? 1 : zc & 0xFFFF, false, reg(0x0FF0), reg(0x179C) & 0xFFFF, dev_.caps().limits.framebuffer_layers,
+                                       z.address, z.bl, z.layers); !e.empty()) return e;
+        layers = std::min(layers, z.layers.count);
     }
     if (colors.empty() && !has_depth) return "no render targets";
+    SelectLayers(0, layers);
     return {};
 }
 
@@ -280,7 +332,7 @@ std::string SurfaceCache::Create(CachedSurface& s) {
         ii.format = s.format;
         ii.extent = {w, h, 1};
         ii.mipLevels = 1;
-        ii.arrayLayers = 1;
+        ii.arrayLayers = s.layers.count;
         ii.samples = static_cast<VkSampleCountFlagBits>(samples);
         ii.tiling = VK_IMAGE_TILING_OPTIMAL;
         ii.usage = attach | usage;
@@ -290,7 +342,7 @@ std::string SurfaceCache::Create(CachedSurface& s) {
         if (ms) { // sample counts and sampling are optional per format; single-sample targets were checked in Read
             VkImageFormatProperties ip{};
             const VkResult r = f.vkGetPhysicalDeviceImageFormatProperties(dev_.physical(), ii.format, ii.imageType, ii.tiling, ii.usage, ii.flags, &ip);
-            if (r || !(ip.sampleCounts & samples)) return "the Vulkan device has no " + std::to_string(samples) + "-sample render targets of this format (VkFormat " + std::to_string(s.format) + ")";
+            if (r || !(ip.sampleCounts & samples) || ip.maxArrayLayers < s.layers.count) return "the Vulkan device has no " + std::to_string(samples) + "-sample render targets of this format and layer count (VkFormat " + std::to_string(s.format) + ")";
         }
         if (VkResult r = f.vkCreateImage(device, &ii, nullptr, &out); r) return std::string("vkCreateImage failed: ") + ResultName(r);
         VkMemoryRequirements req;
@@ -306,33 +358,37 @@ std::string SurfaceCache::Create(CachedSurface& s) {
         if (VkResult r = f.vkBindImageMemory(device, out, memory, 0); r) return std::string("vkBindImageMemory failed: ") + ResultName(r);
         return {};
     };
-    auto view = [&](VkImage of, VkFormat format, VkImageAspectFlags aspect, VkImageView& out) -> std::string {
-        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        vi.image = of;
-        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vi.format = format;
-        vi.subresourceRange = {aspect, 0, 1, 0, 1};
-        if (VkResult r = f.vkCreateImageView(device, &vi, nullptr, &out); r) return std::string("vkCreateImageView failed: ") + ResultName(r);
-        return {};
-    };
     if (!ms) {
         if (std::string e = image(s.width, s.height, 1, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, s.image, s.memory); !e.empty()) return e;
-        return view(s.image, s.format, s.aspect, s.view);
+        return {};
     }
     if (s.is_depth) s.kind = HasStencil(s.format) ? SampleKind::DepthStencil : SampleKind::Depth;
     else if (s.color.integer) s.kind = ColorFormat(s.color.nv_format).kind == NumKind::Sint ? SampleKind::Sint : SampleKind::Uint;
     else s.kind = SampleKind::Float;
     if (std::string e = image(s.width >> s.cell.x_log2, s.height >> s.cell.y_log2, s.cell.samples(), VK_IMAGE_USAGE_SAMPLED_BIT, s.image, s.memory); !e.empty()) return e;
     if (std::string e = image(s.width, s.height, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, s.flat, s.flat_memory); !e.empty()) return e;
-    if (std::string e = view(s.image, s.format, s.aspect, s.view); !e.empty()) return e;
-    for (auto [of, side] : {std::pair{s.image, &s.ms_side}, std::pair{s.flat, &s.flat_side}}) {
-        if (std::string e = view(of, copy, s.aspect, side->attachment); !e.empty()) return e;
-        if (std::string e = view(of, copy, s.is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, side->sampled); !e.empty()) return e;
-        if (s.kind == SampleKind::DepthStencil)
-            if (std::string e = view(of, copy, VK_IMAGE_ASPECT_STENCIL_BIT, side->stencil); !e.empty()) return e;
+    for (auto [of, sides] : {std::pair{s.image, &s.ms_side}, std::pair{s.flat, &s.flat_side}}) {
+        sides->resize(s.layers.count);
+        for (u32 l = 0; l < s.layers.count; ++l) {
+            SampleCopier::Side& side = (*sides)[l];
+            if (std::string e = MakeView(of, copy, s.aspect, l, 1, side.attachment); !e.empty()) return e;
+            if (std::string e = MakeView(of, copy, s.is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, l, 1, side.sampled); !e.empty()) return e;
+            if (s.kind == SampleKind::DepthStencil)
+                if (std::string e = MakeView(of, copy, VK_IMAGE_ASPECT_STENCIL_BIT, l, 1, side.stencil); !e.empty()) return e;
+        }
     }
     for (bool to_ms : {true, false})
         if (std::string e = copier_.Prepare(copy, s.kind, s.cell, to_ms); !e.empty()) return e;
+    return {};
+}
+
+std::string SurfaceCache::MakeView(VkImage image, VkFormat format, VkImageAspectFlags aspect, u32 first, u32 count, VkImageView& out) {
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = image;
+    vi.viewType = count > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = format;
+    vi.subresourceRange = {aspect, 0, 1, first, count};
+    if (VkResult r = dev_.fn().vkCreateImageView(dev_.device(), &vi, nullptr, &out); r) return std::string("vkCreateImageView failed: ") + ResultName(r);
     return {};
 }
 
@@ -340,32 +396,40 @@ void SurfaceCache::DestroySurface(CachedSurface& s) {
     const Functions& f = dev_.fn();
     const VkDevice device = dev_.device();
     for (auto it = framebuffers_.begin(); it != framebuffers_.end();) { // framebuffers over its view
-        if (s.view && std::find(it->first.begin() + 1, it->first.end() - 2, reinterpret_cast<u64>(s.view)) != it->first.end() - 2) {
+        bool over = false;
+        for (auto [range, view] : s.views) over |= std::find(it->first.begin() + 1, it->first.end() - 3, reinterpret_cast<u64>(view)) != it->first.end() - 3;
+        if (over) {
             dev_.Defer([&f, device, fb = it->second] { f.vkDestroyFramebuffer(device, fb, nullptr); }); // after the batch
             it = framebuffers_.erase(it);
         } else {
             ++it;
         }
     }
-    dev_.Defer([&f, device, view = s.view, image = s.image, memory = s.memory, flat = s.flat, flat_memory = s.flat_memory, a = s.ms_side, b = s.flat_side] { // after the batch that uses it
-        for (VkImageView v : {view, a.attachment, a.sampled, a.stencil, b.attachment, b.sampled, b.stencil}) if (v) f.vkDestroyImageView(device, v, nullptr);
+    std::vector<VkImageView> views;
+    for (auto [range, view] : s.views) views.push_back(view);
+    for (auto* sides : {&s.ms_side, &s.flat_side})
+        for (const SampleCopier::Side& x : *sides) views.insert(views.end(), {x.attachment, x.sampled, x.stencil});
+    dev_.Defer([&f, device, views, image = s.image, memory = s.memory, flat = s.flat, flat_memory = s.flat_memory] { // after the batch that uses it
+        for (VkImageView v : views) if (v) f.vkDestroyImageView(device, v, nullptr);
         for (VkImage i : {image, flat}) if (i) f.vkDestroyImage(device, i, nullptr);
         for (VkDeviceMemory m : {memory, flat_memory}) if (m) f.vkFreeMemory(device, m, nullptr);
     });
     s.flat = VK_NULL_HANDLE;
     s.flat_memory = VK_NULL_HANDLE;
-    s.ms_side = s.flat_side = {};
+    s.ms_side.clear();
+    s.flat_side.clear();
     image_bytes_ -= s.image_size;
     if (s.dirty) --dirty_count_;
-    s.view = VK_NULL_HANDLE;
+    s.views.clear();
     s.image = VK_NULL_HANDLE;
     s.memory = VK_NULL_HANDLE;
     s.image_size = 0;
     s.dirty = false;
 }
 
-std::string SurfaceCache::Get(u64 as_id, const ColorSurface& c, SampleCell cell, CachedSurface*& out) {
-    const std::vector<u64> key{as_id, c.address, 0, c.nv_format, c.width, c.height, c.pitch, c.pitch_bytes, c.bl.block_height_log2, c.bl.block_depth_log2, u64(c.format), cell.x_log2, cell.y_log2};
+std::string SurfaceCache::Get(std::vector<u64> key, CachedSurface&& fresh, CachedSurface*& out) {
+    const SurfaceLayers& l = fresh.layers;
+    for (u64 v : {u64{l.count}, l.stride, u64{l.volume}, u64{l.first_slice}}) key.push_back(v);
     auto& slot = surfaces_[key];
     if (slot && slot->image) {
         ++stats_.reused;
@@ -373,61 +437,62 @@ std::string SurfaceCache::Get(u64 as_id, const ColorSurface& c, SampleCell cell,
         out = slot.get();
         return {};
     }
-    slot = std::make_unique<CachedSurface>();
+    slot = std::make_unique<CachedSurface>(std::move(fresh));
     CachedSurface& s = *slot;
+    s.bytes = (s.layers.chunks() - 1) * s.layers.stride + s.chunk_bytes;
+    s.last_use = serial_;
+    if (std::string e = Create(s); !e.empty()) { DestroySurface(s); surfaces_.erase(key); return e; }
+    ++stats_.created;
+    out = &s;
+    return {};
+}
+
+std::string SurfaceCache::Get(u64 as_id, const ColorSurface& c, SampleCell cell, CachedSurface*& out) {
+    CachedSurface s;
     s.color = c;
     s.as_id = as_id;
     s.address = c.address;
-    s.bytes = c.GuestBytes();
+    s.layers = c.layers;
+    s.chunk_bytes = c.ChunkBytes();
     s.format = c.format;
     s.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     s.width = c.width;
     s.height = c.height;
     s.cell = cell;
-    s.last_use = serial_;
-    if (std::string e = Create(s); !e.empty()) { DestroySurface(s); surfaces_.erase(key); return e; }
-    ++stats_.created;
-    out = &s;
-    return {};
+    return Get({as_id, c.address, 0, c.nv_format, c.width, c.height, c.pitch, c.pitch_bytes, c.bl.block_height_log2, c.bl.block_depth_log2, u64(c.format), cell.x_log2, cell.y_log2},
+               std::move(s), out);
 }
 
 std::string SurfaceCache::Get(u64 as_id, const DepthSurface& z, SampleCell cell, CachedSurface*& out) {
-    const std::vector<u64> key{as_id, z.address, 1, z.nv_format, z.width, z.height, 0, 0, z.bl.block_height_log2, z.bl.block_depth_log2, u64(z.format), cell.x_log2, cell.y_log2};
-    auto& slot = surfaces_[key];
-    if (slot && slot->image) {
-        ++stats_.reused;
-        slot->last_use = serial_;
-        out = slot.get();
-        return {};
-    }
-    slot = std::make_unique<CachedSurface>();
-    CachedSurface& s = *slot;
+    CachedSurface s;
     s.is_depth = true;
     s.depth = z;
     s.as_id = as_id;
     s.address = z.address;
-    s.bytes = z.GuestBytes();
+    s.layers = z.layers;
+    s.chunk_bytes = z.ChunkBytes();
     s.format = z.format;
     s.aspect = VK_IMAGE_ASPECT_DEPTH_BIT | (HasStencil(z.format) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
     s.width = z.width;
     s.height = z.height;
     s.cell = cell;
-    s.last_use = serial_;
-    if (std::string e = Create(s); !e.empty()) { DestroySurface(s); surfaces_.erase(key); return e; }
-    ++stats_.created;
-    out = &s;
-    return {};
+    return Get({as_id, z.address, 1, z.nv_format, z.width, z.height, 0, 0, z.bl.block_height_log2, z.bl.block_depth_log2, u64(z.format), cell.x_log2, cell.y_log2},
+               std::move(s), out);
 }
 
-std::string SurfaceCache::Framebuffer(VkRenderPass pass, const std::vector<CachedSurface*>& list, u32 w, u32 h, VkFramebuffer& out) {
+std::string SurfaceCache::Framebuffer(VkRenderPass pass, const std::vector<CachedSurface*>& list, u32 w, u32 h, u32 first, u32 count, VkFramebuffer& out) {
     std::vector<u64> key{reinterpret_cast<u64>(pass)};
     std::vector<VkImageView> views;
-    for (const CachedSurface* s : list) {
-        key.push_back(reinterpret_cast<u64>(s->view));
-        views.push_back(s->view);
+    for (CachedSurface* s : list) {
+        VkImageView& v = s->views[{first, count}];
+        if (!v)
+            if (std::string e = MakeView(s->image, s->format, s->aspect, first, count, v); !e.empty()) return e;
+        key.push_back(reinterpret_cast<u64>(v));
+        views.push_back(v);
     }
     key.push_back(w);
     key.push_back(h);
+    key.push_back(count);
     if (auto it = framebuffers_.find(key); it != framebuffers_.end()) { out = it->second; return {}; }
     VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
     fi.renderPass = pass;
@@ -435,7 +500,7 @@ std::string SurfaceCache::Framebuffer(VkRenderPass pass, const std::vector<Cache
     fi.pAttachments = views.data();
     fi.width = w;
     fi.height = h;
-    fi.layers = 1;
+    fi.layers = count;
     if (VkResult r = dev_.fn().vkCreateFramebuffer(dev_.device(), &fi, nullptr, &out); r) return std::string("vkCreateFramebuffer failed: ") + ResultName(r);
     framebuffers_.emplace(key, out);
     return {};
@@ -469,7 +534,8 @@ std::string SurfaceCache::Flush(AddressSpace& as, u64 lo, u64 hi) {
                 const VkImageLayout read = s->is_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 Barrier(f, cmd, s->image, s->aspect, at, read, AttachmentAccess(*s), VK_ACCESS_SHADER_READ_BIT, AttachmentStages(*s), VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
                 Barrier(f, cmd, s->flat, s->aspect, VK_IMAGE_LAYOUT_UNDEFINED, at, 0, AttachmentAccess(*s), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, AttachmentStages(*s));
-                if (std::string e = copier_.Record(cmd, CopyFormat(s->format), s->kind, s->cell, false, s->ms_side, s->flat_side, s->width >> s->cell.x_log2,
+                for (u32 l = 0; l < s->layers.count; ++l)
+                    if (std::string e = copier_.Record(cmd, CopyFormat(s->format), s->kind, s->cell, false, s->ms_side[l], s->flat_side[l], s->width >> s->cell.x_log2,
                                                    s->height >> s->cell.y_log2); !e.empty()) failed = e;
                 Barrier(f, cmd, s->flat, s->aspect, at, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, AttachmentAccess(*s), VK_ACCESS_TRANSFER_READ_BIT,
                         AttachmentStages(*s), VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -495,7 +561,7 @@ std::string SurfaceCache::Flush(AddressSpace& as, u64 lo, u64 hi) {
     if (!ok || !failed.empty()) { dev_.DestroyBuffer(staging); return "surface write-back: " + (ok ? failed : why); }
     for (CachedSurface* s : list) {
         Unpack(*s, static_cast<const u8*>(staging.map) + s->staging_offset); // into the shadow: padding and unused bits kept
-        if (!as.Write(s->address, s->shadow.data(), s->shadow.size())) {
+        if (!WriteGuest(as, *s)) {
             dev_.DestroyBuffer(staging);
             return "a render target at 0x" + Hex(static_cast<u32>(s->address >> 32)) + "_" + Hex(static_cast<u32>(s->address)) + " could not be written back";
         }
@@ -549,8 +615,7 @@ std::string SurfaceSet::Acquire(AddressSpace& as, u64 as_id, VkRenderPass render
     for (CachedSurface* s : all) {
         s->upload = false;
         if (s->dirty) continue; // the image is the newest copy
-        now.resize(s->bytes);
-        if (!as.Read(s->address, now.data(), now.size()))
+        if (!ReadGuest(as, *s, now))
             return s->is_depth ? std::string("the depth target is in unmapped GPU memory") : "colour target " + std::to_string(s->color.index) + " is in unmapped GPU memory";
         const bool changed = !s->known || now != s->shadow;
         cache_.CountCompare(changed);
@@ -568,7 +633,7 @@ std::string SurfaceSet::Acquire(AddressSpace& as, u64 as_id, VkRenderPass render
             if (s->upload) Pack(*s, static_cast<u8*>(staging_.map) + s->staging_offset);
         uploaded_bytes = bytes;
     }
-    return cache_.Framebuffer(render_pass, all, width, height, framebuffer);
+    return cache_.Framebuffer(render_pass, all, width, height, first_layer, layer_count, framebuffer);
 }
 
 std::string SurfaceSet::RecordUpload(VkCommandBuffer cmd) {
@@ -587,7 +652,8 @@ std::string SurfaceSet::RecordUpload(VkCommandBuffer cmd) {
             Barrier(f, cmd, s->flat, s->aspect, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, read, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
             Barrier(f, cmd, s->image, s->aspect, VK_IMAGE_LAYOUT_UNDEFINED, at, 0, AttachmentAccess(*s), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, AttachmentStages(*s));
-            if (std::string e = cache_.copier().Record(cmd, CopyFormat(s->format), s->kind, s->cell, true, s->flat_side, s->ms_side, s->width >> s->cell.x_log2,
+            for (u32 l = 0; l < s->layers.count; ++l)
+                if (std::string e = cache_.copier().Record(cmd, CopyFormat(s->format), s->kind, s->cell, true, s->flat_side[l], s->ms_side[l], s->width >> s->cell.x_log2,
                                                        s->height >> s->cell.y_log2); !e.empty()) return e;
             Barrier(f, cmd, s->image, s->aspect, at, at, AttachmentAccess(*s), AttachmentAccess(*s), AttachmentStages(*s), AttachmentStages(*s));
         } else if (s->upload) {

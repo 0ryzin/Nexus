@@ -305,7 +305,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // only (as nouveau uses it for OpenGL's base instance); the shader's instance id does not include it
     const u32 base_instance = reg(0x1438);
     if (reg(0x1118)) return "renderer: SET_VERTEX_ID_BASE is not supported yet";
-    if (reg(0x037C) & 1) {} else return "renderer: rasterizer discard (SET_RASTER_ENABLE false) is not supported yet";
+    const bool discard = !(reg(0x037C) & 1); // SET_RASTER_ENABLE false: the programs run (for their stores), nothing is drawn
     if (reg(0x19BC) & 1) return "renderer: the depth bounds test is not supported yet";
     // ---- depth clipping and clamping. SET_VIEWPORT_Z_CLIP (0xD7C; rnndb DEPTH_CLIP_NEGATIVE_Z,
     // deko3d SetDepthMode) chooses the clip range: -w..w (OpenGL) or 0..w. SET_VIEWPORT_CLIP_CONTROL:
@@ -326,8 +326,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         depth_clamp = true;
     }
     if (negative_one_to_one && !caps.depth_clip_control) return "renderer: the -1..1 clip depth range needs VK_EXT_depth_clip_control on the Vulkan device";
-    if (reg(0x19C0) & 1) return "renderer: SET_BLEND_FLOAT_OPTION ZERO_TIMES_ANYTHING_IS_ZERO is not supported yet";
-    if (reg(0x15CC) & 0x1FFFF) return "renderer: layered rendering (SET_RT_LAYER) is not supported yet";
+    // (SET_BLEND_FLOAT_OPTION ZERO_TIMES_ANYTHING_IS_ZERO, 0x19C0, which deko3d always sets, matters only for
+    // blending infinities and NaNs in float targets with a zero factor; Vulkan leaves that case open)
     // SET_WINDOW_ORIGIN MODE (bit 0) LOWER_LEFT: no source we have shows what it does to positions and
     // winding (neither deko3d nor nouveau sets it), so it is refused; FLIP_Y (bit 4) is handled below
     if (reg(0x13AC) & 1) return "renderer: the lower-left window origin (SET_WINDOW_ORIGIN MODE) is not supported (its effect is not confirmed)";
@@ -369,8 +369,10 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     const bool has_vertex = d.stages[1].enabled, has_pixel = d.stages[5].enabled;
     const bool tess = d.stages[2].enabled || d.stages[3].enabled, geometry = d.stages[4].enabled;
     if (!has_vertex) return "renderer: a draw without a vertex program";
+    const u32 last_stage = geometry ? 4 : d.stages[3].enabled ? 3 : 1; // the last program before rasterisation
+    const shader::CompiledShader* const last = d.stages[last_stage].shader.get();
     // without a pixel program, colour targets would be left undefined; depth-only draws need none
-    if (!has_pixel && (reg(0x121C) & 0xF)) return "renderer: a draw with colour targets and no pixel program (the colour written is undefined)";
+    if (!has_pixel && (reg(0x121C) & 0xF) && (reg(0x037C) & 1)) return "renderer: a draw with colour targets and no pixel program (the colour written is undefined)";
     if (tess && !(d.stages[2].enabled && d.stages[3].enabled)) return "renderer: tessellation needs both tessellation programs";
     if (tess && !caps.tessellation) return "renderer: the Vulkan device has no tessellation shaders";
     if (geometry && !caps.geometry) return "renderer: the Vulkan device has no geometry shaders";
@@ -394,7 +396,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // when SET_ATTRIBUTE_POINT_SIZE is off); smooth points and generated texture coordinates are refused
     if (topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST && !tess && !geometry) {
         if (reg(0x1658) & 1) return "renderer: smooth points (SET_POINT_SMOOTH) are not supported yet";
-        if (reg(0x1604) & 0x1FF8) return "renderer: point sprite texture coordinates (SET_POINT_SPRITE_SELECT TEXTUREn GENERATE) are not supported yet";
+        // (SET_POINT_SPRITE_SELECT TEXTUREn GENERATE fills the fixed-function texture coordinates, a[0x300]..,
+        // which the shader compiler refuses in a pixel program that reads them)
         const bool program_size = reg(0x1910) & 1;
         if ((program_size || F(reg(0x1518)) != 1.0f) && !caps.large_points) return "renderer: points larger than one pixel (the Vulkan device has no large points)";
     }
@@ -533,11 +536,31 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         }
     }
 
-    // ---- viewport 0 and the scissor rectangle ----
-    VkViewport vp{};
-    {
-        const float sx = F(reg(0x0A00)), sy = F(reg(0x0A04)), sz = F(reg(0x0A08));
-        const float ox = F(reg(0x0A0C)), oy = F(reg(0x0A10)), oz = F(reg(0x0A14));
+    // ---- the layers (SET_RT_LAYER: the program chooses, or the register does: gpu/engines.cpp then
+    // compiled the program without its layer output)
+    if (reg(0x15CC) & 0x10000) {
+        if (last->writes_layer && last_stage != 4 && !caps.vertex_layer) return "renderer: a layer chosen by a vertex or tessellation program (the Vulkan device has no VK_EXT_shader_viewport_index_layer)";
+    } else {
+        const u32 l = reg(0x15CC) & 0xFFFF;
+        if (l >= surf.layers) { ++draws_; return {}; } // past the array: nothing is drawn (taken from the clipping of layers in OpenGL)
+        surf.SelectLayers(l, 1);
+    }
+    // ---- viewports and scissor rectangles: all 16 when the program chooses one, else number 0 ----
+    if (last->writes_viewport && (!caps.multi_viewport || (last_stage != 4 && !caps.vertex_layer)))
+        return "renderer: a viewport chosen by the program (not supported by the Vulkan device)";
+    const u32 viewport_count = last->writes_viewport ? 16 : 1;
+    std::array<VkViewport, 16> viewports{};
+    std::array<VkRect2D, 16> scissors{};
+    bool any_area = false;
+    for (u32 n = 0; n < viewport_count; ++n) {
+        VkViewport& vp = viewports[n];
+        const u32 vb = 0x0A00 + n * 32;
+        const float sx = F(reg(vb)), sy = F(reg(vb + 4)), sz = F(reg(vb + 8));
+        const float ox = F(reg(vb + 0xC)), oy = F(reg(vb + 0x10)), oz = F(reg(vb + 0x14));
+        if (viewport_count > 1 && (!(sx > 0.0f) || sy == 0.0f)) { // one the guest has not set: it covers nothing
+            vp = {0, 0, 1, 1, 0, 1};
+            continue;
+        }
         if (!(sx > 0.0f) || !(sy != 0.0f) || !std::isfinite(sx) || !std::isfinite(sy))
             return "renderer: viewport scale " + std::to_string(sx) + ", " + std::to_string(sy) + " is not supported yet";
         // window = scale * ndc + offset, as Vulkan's x + width/2 * (ndc + 1) with a negative height for a negative scale
@@ -554,19 +577,19 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         }
         if (!(vp.minDepth >= 0.0f && vp.minDepth <= 1.0f && vp.maxDepth >= 0.0f && vp.maxDepth <= 1.0f))
             return "renderer: a depth range outside 0..1 is not supported yet";
-    }
-    int x0 = 0, y0 = 0, x1 = static_cast<int>(fb_w), y1 = static_cast<int>(fb_h);
-    {
+        int x0 = 0, y0 = 0, x1 = static_cast<int>(fb_w), y1 = static_cast<int>(fb_h);
         const u32 ch = reg(0x0FF4), cv = reg(0x0FF8); // SET_SURFACE_CLIP: X 15:0, WIDTH 31:16
         x0 = std::max<int>(x0, ch & 0xFFFF); x1 = std::min<int>(x1, (ch & 0xFFFF) + (ch >> 16));
         y0 = std::max<int>(y0, cv & 0xFFFF); y1 = std::min<int>(y1, (cv & 0xFFFF) + (cv >> 16));
-        if (reg(0x0E00) & 1) { // SET_SCISSOR_ENABLE(0); XMIN 15:0, XMAX 31:16
-            const u32 h = reg(0x0E04), v = reg(0x0E08);
+        const u32 sb = 0x0E00 + n * 16;
+        if (reg(sb) & 1) { // SET_SCISSOR_ENABLE(n); XMIN 15:0, XMAX 31:16
+            const u32 h = reg(sb + 4), v = reg(sb + 8);
             x0 = std::max<int>(x0, h & 0xFFFF); x1 = std::min<int>(x1, h >> 16);
             y0 = std::max<int>(y0, v & 0xFFFF); y1 = std::min<int>(y1, v >> 16);
         }
+        scissors[n] = {{std::min(x0, static_cast<int>(fb_w)), std::min(y0, static_cast<int>(fb_h))}, {static_cast<u32>(std::max(0, x1 - x0)), static_cast<u32>(std::max(0, y1 - y0))}};
+        any_area |= scissors[n].extent.width && scissors[n].extent.height;
     }
-    VkRect2D scissor{{x0, y0}, {static_cast<u32>(std::max(0, x1 - x0)), static_cast<u32>(std::max(0, y1 - y0))}};
 
     // ---- vertex streams ----
     // A per-instance stream (SET_VERTEX_STREAM_INSTANCE, rnndb VERTEX_ARRAY_PER_INSTANCE) is read at
@@ -766,7 +789,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             key.push_back(u64{static_cast<u32>(o->failOp)} | u64{static_cast<u32>(o->passOp)} << 8 | u64{static_cast<u32>(o->depthFailOp)} << 16 |
                           u64{static_cast<u32>(o->compareOp)} << 24 | u64{o->compareMask} << 32 | u64{o->writeMask} << 40 | u64{o->reference} << 48);
     }
-    key.push_back(u64{static_cast<u32>(front_face)} | u64{cull_mode} << 8 | u64{depth_clamp} << 16 | u64{negative_one_to_one} << 17 | u64{smooth_lines} << 18);
+    key.push_back(u64{static_cast<u32>(front_face)} | u64{cull_mode} << 8 | u64{depth_clamp} << 16 | u64{negative_one_to_one} << 17 | u64{smooth_lines} << 18 | u64{discard} << 19);
     key.push_back(u64{msaa.samples} | u64{msaa.alpha_to_coverage} << 8 | u64{msaa.alpha_to_one} << 9 | u64{msaa.custom_positions} << 10 | u64{msaa.mask} << 32);
     key.push_back(std::bit_cast<u32>(msaa.min_shading));
     if (msaa.custom_positions) { u64 w[2]; std::memcpy(w, msaa.positions, 16); key.push_back(w[0]); key.push_back(w[1]); }
@@ -823,10 +846,10 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         clip_ci.negativeOneToOne = VK_TRUE;
         VkPipelineViewportStateCreateInfo vs{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
         if (negative_one_to_one) vs.pNext = &clip_ci;
-        vs.viewportCount = 1;
-        vs.scissorCount = 1;
+        vs.viewportCount = vs.scissorCount = viewport_count; // (part of the key through the shaders)
         VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
         rs.depthClampEnable = depth_clamp;
+        rs.rasterizerDiscardEnable = discard;
         rs.polygonMode = VK_POLYGON_MODE_FILL;
         rs.cullMode = cull_mode;
         rs.frontFace = front_face;
@@ -995,14 +1018,14 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         rb.framebuffer = surf.framebuffer;
         rb.renderArea = {{0, 0}, {fb_w, fb_h}};
         f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
-        if (scissor.extent.width && scissor.extent.height && draw_count) {
+        if (any_area && draw_count) {
             f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe.pipeline);
             f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe.layout, 0, 1, &set, 0, nullptr);
             for (u32 s = 0; s < 16; ++s)
                 if (streams[s].used) f.vkCmdBindVertexBuffers(cmd, s, 1, &vertices.buffer, &streams[s].offset);
             if (const_binding < 16) f.vkCmdBindVertexBuffers(cmd, const_binding, 1, &vertices.buffer, &const_offset);
-            f.vkCmdSetViewport(cmd, 0, 1, &vp);
-            f.vkCmdSetScissor(cmd, 0, 1, &scissor);
+            f.vkCmdSetViewport(cmd, 0, viewport_count, viewports.data());
+            f.vkCmdSetScissor(cmd, 0, viewport_count, scissors.data());
             const float constants[4] = {F(reg(0x131C)), F(reg(0x1320)), F(reg(0x1324)), F(reg(0x1328))}; // SET_BLEND_CONST_*
             f.vkCmdSetBlendConstants(cmd, constants);
             if (indexed) {
@@ -1045,10 +1068,10 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
     const u32 v = c.value;
     const bool z = v & 1, st = v & 2;
     const u32 rgba = (v >> 2) & 0xF, k = (v >> 6) & 0xF;
-    if ((v >> 10) & 0xFFFF) return "renderer: clearing an array layer other than 0 (RT_ARRAY_INDEX) is not supported yet";
-    if (rgba && rgba != 0xF) return "renderer: clearing only some colour components is not supported yet";
+    const u32 layer = (v >> 10) & 0xFFFF;
     const u32 control = reg(0x10F8);
-    if (st && (control & 1)) return "renderer: stencil clears that respect the stencil mask are not supported yet";
+    // RESPECT_STENCIL_MASK: the front mask (deko3d sets it, and only it, for a clear of some stencil bits)
+    const u32 stencil_mask = control & 1 ? reg(0x139C) & 0xFF : 0xFF;
     if (!rgba && !z && !st) return {}; // nothing selected: nothing to do
     std::vector<u32> pos;
     if (rgba) {
@@ -1061,7 +1084,8 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
     if (want_depth && !(reg(0x1538) & 1)) return "renderer: a depth or stencil clear without a depth target (SET_ZT_SELECT)";
     SurfaceSet surf(dev_, surfaces_);
     if (std::string e = surf.Read(c.regs, false, pos, want_depth); !e.empty()) return "renderer: " + e;
-    if (rgba && surf.colors[0].integer) return "renderer: clearing integer colour targets is not supported yet";
+    if (layer >= surf.layers) { ++clears_; return {}; } // past the array: nothing there
+    surf.SelectLayers(layer, 1);
 
     int x0 = 0, y0 = 0, x1 = static_cast<int>(surf.width), y1 = static_cast<int>(surf.height);
     auto narrow = [&](int a0, int b0, int a1, int b1) { x0 = std::max(x0, a0); y0 = std::max(y0, b0); x1 = std::min(x1, a1); y1 = std::min(y1, b1); };
@@ -1082,20 +1106,36 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
     if (!pass) return "renderer: " + why;
     if (std::string e = surf.Acquire(as, as.id(), pass); !e.empty()) return "renderer: " + e;
     std::vector<VkClearAttachment> atts;
-    if (rgba) {
+    MaskedClear::Request part; // what a write mask limits: some components, some stencil bits
+    part.pass = pass;
+    part.samples = surf.cell.samples();
+    part.area = {{x0, y0}, {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)}};
+    part.colors = static_cast<u32>(surf.colors.size());
+    if (rgba) { // the value's words are the target's type: floats, or integers for integer formats (deko3d copies them as they are)
+        const ColorSurface& c0 = surf.colors[0];
+        const NumKind nk = ColorFormat(c0.nv_format).kind;
+        part.kind = nk == NumKind::Sint ? SampleKind::Sint : nk == NumKind::Uint ? SampleKind::Uint : SampleKind::Float;
         VkClearAttachment a{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
-        for (int i = 0; i < 4; ++i) a.clearValue.color.float32[i] = F(reg(0x0D80 + 4 * i));
-        atts.push_back(a);
+        for (int i = 0; i < 4; ++i) a.clearValue.color.uint32[i] = part.color[i] = reg(0x0D80 + 4 * i);
+        if (rgba == 0xF) atts.push_back(a);
+        else part.color_mask = rgba; // R 0, G 1, B 2, A 3, as Vulkan's
     }
     if (want_depth) {
         VkClearAttachment a{0, 0, {}};
         if (z) a.aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
-        if (st && surf.depth.stencil) a.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        if (st && surf.depth.stencil) {
+            if (stencil_mask == 0xFF) a.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            else part.stencil_mask = stencil_mask;
+            part.stencil = reg(0x0DA0) & 0xFF;
+        }
         a.clearValue.depthStencil = {F(reg(0x0D90)), reg(0x0DA0) & 0xFF};
         if (a.aspectMask) atts.push_back(a);
         if (z && !(a.clearValue.depthStencil.depth >= 0.0f && a.clearValue.depthStencil.depth <= 1.0f))
             return "renderer: a depth clear value outside 0..1";
     }
+    const bool partial = part.color_mask || part.stencil_mask;
+    if (partial)
+        if (std::string e = masked_clear_.Prepare(part); !e.empty()) return "renderer: " + e;
     const VkClearRect rect{{{x0, y0}, {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)}}, 0, 1};
     const Functions& f = dev_.fn();
     std::string record_error;
@@ -1107,6 +1147,7 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
         rb.renderArea = {{0, 0}, {surf.width, surf.height}};
         f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
         if (!atts.empty()) f.vkCmdClearAttachments(cmd, static_cast<u32>(atts.size()), atts.data(), 1, &rect);
+        if (partial) masked_clear_.Record(cmd, part);
         f.vkCmdEndRenderPass(cmd);
     }, why);
     if (!ok) return "renderer: " + why;

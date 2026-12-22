@@ -45,6 +45,7 @@ void HashIface(Hash& h, const StageInterface& i) {
     h.U32(i.compute_local_bytes);
     h.U32(i.compute_shared_bytes);
     h.U32(std::bit_cast<u32>(i.point_size));
+    h.U32(u32{i.point_size_program} | u32{i.ignore_layer} << 1 | u32{i.point_origin_bottom} << 2);
 }
 bool SameIface(const StageInterface& a, const StageInterface& b) {
     return a.vertex_input == b.vertex_input && a.color_output == b.color_output && a.cbuf_binding_base == b.cbuf_binding_base &&
@@ -53,11 +54,12 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
            a.global_table_binding == b.global_table_binding && a.texture_kind == b.texture_kind && a.texture_buffer == b.texture_buffer &&
            a.alpha_func == b.alpha_func && std::bit_cast<u32>(a.alpha_ref) == std::bit_cast<u32>(b.alpha_ref) &&
            std::equal(a.compute_block, a.compute_block + 3, b.compute_block) && a.compute_local_bytes == b.compute_local_bytes &&
-           a.compute_shared_bytes == b.compute_shared_bytes && std::bit_cast<u32>(a.point_size) == std::bit_cast<u32>(b.point_size);
+           a.compute_shared_bytes == b.compute_shared_bytes && std::bit_cast<u32>(a.point_size) == std::bit_cast<u32>(b.point_size) &&
+           a.point_size_program == b.point_size_program && a.ignore_layer == b.ignore_layer && a.point_origin_bottom == b.point_origin_bottom;
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 17; // 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
+constexpr u32 kFormat = 18; // 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
                             // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input; 8: integer texture handles; 9: alpha test; 10: global memory base pointers; 11: compute; 12: biased sampling outside pixel programs;
                             // 13: shared memory of exactly the declared size; 14: a sorted global memory table of any length;
                             // 15: point size for draws of points
@@ -137,6 +139,11 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
         if (a >= 0x80 && a < 0x280) out.input_slots |= 1u << ((a - 0x80) / 16);
         if (a == 0x3FC && stage == SpirvStage::Fragment) out.reads_front_face = true;
     }
+    if (stage != SpirvStage::Fragment && stage != SpirvStage::TessControl)
+        for (u32 a : p.outputs) {
+            if (a == 0x64) out.writes_layer = !iface.ignore_layer;
+            if (a == 0x68) out.writes_viewport = true;
+        }
     if (p.uses_global) {
         const GlobalBases g = FindGlobalBases(p);
         out.global_bases.assign(g.bases.begin(), g.bases.end());
@@ -213,6 +220,7 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             x.U32(e->iface.compute_local_bytes);
             x.U32(e->iface.compute_shared_bytes);
             x.U32(std::bit_cast<u32>(e->iface.point_size));
+            x.U32(u32{e->iface.point_size_program} | u32{e->iface.ignore_layer} << 1 | u32{e->iface.point_origin_bottom} << 2);
             x.U32(static_cast<u32>(e->guest.size()));
             x.Bytes(e->guest.data(), e->guest.size());
             x.U32(static_cast<u32>(e->spirv.size()));
@@ -224,7 +232,7 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             x.U32(e->local_bytes);
             x.U32(e->cbufs_used);
             x.U32(e->input_slots);
-            x.U32(e->reads_front_face);
+            x.U32(u32{e->reads_front_face} | u32{e->writes_layer} << 1 | u32{e->writes_viewport} << 2);
             x.U32(static_cast<u32>(e->global_bases.size()));
             for (auto [slot, off] : e->global_bases) { x.U32(slot); x.U32(off); }
             x.Str(e->global_unresolved);
@@ -312,6 +320,10 @@ bool ShaderCache::Load(const std::string& path, std::string* reason) {
         e->iface.compute_local_bytes = x.U32();
         e->iface.compute_shared_bytes = x.U32();
         e->iface.point_size = std::bit_cast<float>(x.U32());
+        const u32 flags = x.U32();
+        e->iface.point_size_program = flags & 1;
+        e->iface.ignore_layer = flags & 2;
+        e->iface.point_origin_bottom = flags & 4;
         const u32 gn = x.U32();
         if (!x.ok || gn > payload.size()) { stopped = "bad entry " + std::to_string(k); break; }
         e->guest.resize(gn);
@@ -331,7 +343,10 @@ bool ShaderCache::Load(const std::string& path, std::string* reason) {
         e->local_bytes = x.U32();
         e->cbufs_used = x.U32();
         e->input_slots = x.U32();
-        e->reads_front_face = x.U32() != 0;
+        const u32 uses = x.U32();
+        e->reads_front_face = uses & 1;
+        e->writes_layer = uses & 2;
+        e->writes_viewport = uses & 4;
         const u32 nb = x.U32();
         if (!x.ok || nb > 4096) { stopped = "bad entry " + std::to_string(k); break; }
         for (u32 i = 0; i < nb; ++i) { const u32 slot = x.U32(); e->global_bases.push_back({slot, x.U32()}); }

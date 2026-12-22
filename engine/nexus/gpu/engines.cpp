@@ -159,7 +159,9 @@ bool NoEffect(const char* n) {
         "INVALIDATE_SHADER_CACHES_NO_WFI", "INVALIDATE_SAMPLER_CACHE", "INVALIDATE_SAMPLER_CACHE_ALL", "INVALIDATE_TEXTURE_HEADER_CACHE",
         "INVALIDATE_TEXTURE_HEADER_CACHE_ALL", "INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI", "INVALIDATE_TEXTURE_DATA_CACHE",
         "INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI", "FLUSH_PENDING_WRITES", "FLUSH_AND_INVALIDATE_ROP_MINI_CACHE", "TWOD_INVALIDATE_TEXTURE_DATA_CACHE",
-        "PIXEL_SHADER_BARRIER", "FORCE_HEAVYWEIGHT_METHOD_SYNC", "INVALIDATE_ZCULL", "ZCULL_SYNC", "INVALIDATE_CONSTANT_BUFFER_CACHE_A",
+        "PIXEL_SHADER_BARRIER", "FORCE_HEAVYWEIGHT_METHOD_SYNC", "INVALIDATE_ZCULL", "INVALIDATE_ZCULL_NO_WFI", "ZCULL_SYNC", "CLEAR_ZCULL_REGION", "LOAD_ZCULL", "STORE_ZCULL", "ASSIGN_ZCULL_SUBREGIONS", "INVALIDATE_SAMPLER_CACHE_NO_WFI",
+        "DECOMPRESS_SURFACE", "DECOMPRESS_ZETA_SURFACE", // (NEXUS stores surfaces uncompressed)
+        "INVALIDATE_CONSTANT_BUFFER_CACHE_A",
         "INVALIDATE_CONSTANT_BUFFER_CACHE_B", "INVALIDATE_CONSTANT_BUFFER_CACHE_C", "INVALIDATE_SKED_CACHES", "CHECK_CLASS_VERSION",
         "CHECK_SPH_VERSION", "CHECK_AAM_VERSION", "CHECK_COMPUTE_CLASS_VERSION", "CHECK_QMD_VERSION", "START_SHADER_PERFORMANCE_COUNTER",
         "STOP_SHADER_PERFORMANCE_COUNTER", "ACTIVATE_PERF_SETTINGS_FOR_COMPUTE_CONTEXT",
@@ -293,7 +295,9 @@ public:
                 }
                 if (e != Exec::Done) return e == Exec::Blocked ? c.Gap("a method sent by macro " + std::to_string(macro) + " waits (semaphore or syncpoint)") : e;
             }
-            if (exit_now) exit_pending = true;
+            // the exit bit has no effect in the delay slot of a branch that is taken: deko3d's FillRegisters
+            // macro loops with the exit bit on the slot instruction, and leaves when the branch falls through
+            if (exit_now && !in_delay_slot) exit_pending = true;
             if (in_delay_slot) { branch_pending = false; next = branch_target; }
             if (exit_after_slot) break;
             pc = next;
@@ -343,7 +347,7 @@ public:
     // Registers start at zero, except the sample masks (SET_SAMPLE_MASK_X*_Y*), which start with every
     // sample on: a guest that never sets them expects its samples covered (deko3d and nouveau both
     // write 0xFFFF at start-up; the hardware's own reset value is not documented).
-    Maxwell3D() { for (u32 m = 0x0FBC; m < 0x0FCC; m += 4) regs_[m / 4] = 0xFFFF; }
+    Maxwell3D() { for (u32 m = 0x0FBC; m < 0x0FCC; m += 4) regs_[m / 4] = shadow_[m / 4] = 0xFFFF; }
     u32 Class() const override { return 0xB197; }
 
     Exec Write(u32 m, u32 v, Ctx& c) override {
@@ -387,8 +391,7 @@ private:
         const u64 region = (u64{regs_[0x1608 / 4] & 0xFF} << 32) | regs_[0x160C / 4];
         static const char* kSlot[6] = {"vertex A", "vertex", "tessellation init", "tessellation", "geometry", "pixel"};
         std::string summary;
-        bool later_vtg = false; // a tessellation or geometry program runs after the vertex program
-        for (u32 j = 2; j < 5; ++j) later_vtg |= Bits(regs_[(0x2000 + j * 64) / 4], 0, 0) != 0;
+        auto d_stage = [&](u32 j) { return Bits(regs_[(0x2000 + j * 64) / 4], 0, 0) != 0; };
         for (u32 j = 0; j < 6; ++j) {
             const u32 sh = regs_[(0x2000 + j * 64) / 4]; // SET_PIPELINE_SHADER(j): ENABLE 0:0, TYPE 7:4
             if (!Bits(sh, 0, 0)) continue;
@@ -430,16 +433,20 @@ private:
             }
             // draws of points: the last program before rasterisation must write PointSize (Vulkan). From
             // the program when SET_ATTRIBUTE_POINT_SIZE (0x1910) is enabled, else SET_POINT_SIZE (0x1518)
-            // (open-gpu-doc names; deko3d leaves the attribute off and sets the size register)
-            if (st.stage == shader::SpirvStage::Vertex && d.topology == 0 && !later_vtg) {
-                if (regs_[0x1910 / 4] & 1) {
-                    iface.point_size = -1.0f;
-                } else {
+            // (open-gpu-doc names; deko3d leaves the attribute on and sets the size register, so the
+            // register decides unless the program writes a size)
+            const u32 last_vtg = d_stage(4) ? 4u : d_stage(3) ? 3u : 1u;
+            const bool points = j == 4 ? ReadOutputTopology(guest) == 1 : j == 3 ? Bits(regs_[0x320 / 4], 9, 8) == 0 : d.topology == 0;
+            if (j == last_vtg) {
+                iface.ignore_layer = !Bits(regs_[0x15CC / 4], 16, 16); // SET_RT_LAYER: V_SELECTS_LAYER
+                if (points) {
                     const float ps = std::bit_cast<float>(regs_[0x1518 / 4]);
                     if (!(ps > 0.0f) || ps > 2048.0f) return c.Gap("draw: point size (SET_POINT_SIZE) " + Hex(regs_[0x1518 / 4]));
                     iface.point_size = ps;
+                    iface.point_size_program = regs_[0x1910 / 4] & 1;
                 }
             }
+            if (st.stage == shader::SpirvStage::Fragment) iface.point_origin_bottom = !Bits(regs_[0x1604 / 4], 2, 2); // SET_POINT_SPRITE_SELECT ORIGIN
             // tessellation state (SET_TESSELLATION_PARAMETERS) and the geometry input primitive
             const u32 tp = regs_[0x320 / 4];
             iface.tess_domain = Bits(tp, 1, 0);
@@ -474,6 +481,8 @@ private:
         if (std::string e = c.gpu.renderer->Draw(d, c.as); !e.empty()) return c.Gap("draw: " + e);
         return Exec::Done;
     }
+    // A geometry program's OutputTopology (its header's bits 123:120).
+    static u32 ReadOutputTopology(const std::vector<u8>& guest) { return guest.size() < shader::ShaderHeader::kSize ? 0 : guest[15] & 0xF; }
     // The header and the code up to the end of the last instruction the control-flow analysis
     // reaches (rounded up to a whole scheduling group); at most 1 MiB of code.
     static bool ReadProgram(AddressSpace& as, u64 addr, std::vector<u8>& out, std::string& why) {
@@ -495,19 +504,28 @@ private:
         return mme_.Run(pending_macro_, params, [&](u32 m, u32 v) {
             if (m >= 0x3800) return c.Gap("a macro sent a macro call method " + Hex(m));
             return Method(m, v, c);
-        }, [&](u32 m) { return regs_[m / 4]; }, c);
+        }, [&](u32 m) { return shadow_[m / 4]; }, c);
     }
 
     Exec Method(u32 m, u32 v, Ctx& c) {
         if (m / 4 >= regs_.size()) return c.Gap("GPU channel error: 3D method " + Hex(m));
+        // The macro shadow RAM (SET_MME_SHADOW_RAM_CONTROL, from the mode names and deko3d's use of them): a
+        // copy of what was written, which macros read. METHOD_TRACK and METHOD_TRACK_WITH_FILTER keep it up
+        // to date (what the filter leaves out is not documented: nothing is left out here), PASSTHROUGH
+        // writes the register and not the copy, REPLAY writes the copy's value to the register whatever data
+        // is sent (deko3d ends a clear so, to put back what it changed in passthrough).
+        if (m < 0x114 || m > 0x124) {
+            if (shadow_mode_ <= 1) shadow_[m / 4] = v;
+            else if (shadow_mode_ == 3) v = shadow_[m / 4];
+        }
         regs_[m / 4] = v;
         switch (m) {
         case 0x114: mme_ptr_ = v; return Exec::Done;                                              // LOAD_MME_INSTRUCTION_RAM_POINTER
         case 0x118: mme_.code[mme_ptr_++ % mme_.code.size()] = v; return Exec::Done;            // LOAD_MME_INSTRUCTION_RAM
         case 0x11C: start_ptr_ = v; return Exec::Done;                                            // LOAD_MME_START_ADDRESS_RAM_POINTER
         case 0x120: mme_.start[start_ptr_++ % mme_.start.size()] = v; return Exec::Done;         // LOAD_MME_START_ADDRESS_RAM
-        case 0x124: // SET_MME_SHADOW_RAM_CONTROL: only METHOD_TRACK (NEXUS's register file is the shadow)
-            return Bits(v, 1, 0) == 0 ? Exec::Done : c.Gap("macro shadow RAM mode " + std::to_string(Bits(v, 1, 0)));
+        case 0x124: shadow_mode_ = Bits(v, 1, 0); return Exec::Done;                              // SET_MME_SHADOW_RAM_CONTROL
+        case 0x2310: return WriteHardwareRegister(v, c);                                          // SET_FALCON04
         case 0x2C8: { // INCREMENT_SYNC_POINT: INDEX 11:0
             const u32 id = Bits(v, 11, 0);
             if (!c.gpu.syncpoints.Valid(id)) return c.Gap("GPU channel error: INCREMENT_SYNC_POINT " + std::to_string(id));
@@ -602,6 +620,25 @@ private:
         return c.Gap(std::string("3D method ") + name + " (" + Hex(m) + "): drawing and the other 3D operations need the renderer");
     }
 
+    // SET_FALCON04 (deko3d's FirmwareCall[4]): the graphics firmware writes the hardware register `address`
+    // with the value and mask in SET_MME_SHADOW_SCRATCH(1) and (2), and sets SET_MME_SHADOW_SCRATCH(0) to 1
+    // when it is done (deko3d's WriteHardwareReg macro waits for that). Registers deko3d's queue set-up
+    // writes are accepted: they tune the hardware (their meaning is not documented) or are what NEXUS does
+    // anyway. Any other one is refused by number.
+    Exec WriteHardwareRegister(u32 address, Ctx& c) {
+        const u32 value = shadow_[0x3404 / 4], mask = shadow_[0x3408 / 4];
+        switch (address) {
+        case 0x418800: // bits 24:23: how far conservative rasterisation dilates (dkCmdBufBindRasterizerState's caller)
+        case 0x404468: case 0x419A04: case 0x419A08: case 0x419F78:
+        case 0x418E40: case 0x418E44: case 0x418E58: case 0x418E5C: case 0x418E60: case 0x418E64: case 0x418E68: case 0x418E6C: break;
+        default: return c.Gap("hardware register " + Hex(address) + " written through the graphics firmware (SET_FALCON04), value " + Hex(value) + ", mask " + Hex(mask));
+        }
+        u32& r = hardware_[address];
+        r = (r & ~mask) | (value & mask);
+        shadow_[0x3400 / 4] = regs_[0x3400 / 4] = 1;
+        return Exec::Done;
+    }
+
     // SET_REPORT_SEMAPHORE_D: OPERATION 1:0 (0 release, 1 acquire, 2 report only, 3 trap), COMPARISON
     // 16 (0 ==, 1 >=), REPORT 27:23, STRUCTURE_SIZE 28 (0 four words, 1 one word).
     Exec ReportSemaphore(u32 v, Ctx& c) {
@@ -623,6 +660,9 @@ private:
         return c.Gap("3D report semaphore operation " + std::to_string(op));
     }
 
+    std::array<u32, 0x1000> shadow_{};
+    u32 shadow_mode_ = 0;
+    std::map<u32, u32> hardware_; // written through SET_FALCON04
     Mme mme_;
     u32 mme_ptr_ = 0, start_ptr_ = 0;
     bool pending_ = false;

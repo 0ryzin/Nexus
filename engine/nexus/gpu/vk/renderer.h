@@ -22,13 +22,14 @@
 #include "gpu/vk/device.h"
 #include "gpu/vk/global_memory.h"
 #include "gpu/vk/surfaces.h"
+#include "gpu/vk/masked_clear.h"
 #include "gpu/vk/textures.h"
 
 namespace nexus::gpu::vk {
 
 class VulkanRenderer final : public Renderer, public AccessObserver {
 public:
-    explicit VulkanRenderer(Device& device) : dev_(device), view_(device), surfaces_(device), textures_(device) {}
+    explicit VulkanRenderer(Device& device) : dev_(device), view_(device), surfaces_(device), masked_clear_(device), textures_(device) {}
     ~VulkanRenderer() override;
     std::string Draw(const DrawCall& draw, AddressSpace& as) override;
     std::string Clear(const ClearCall& clear, AddressSpace& as) override;
@@ -68,6 +69,7 @@ private:
     Device& dev_;
     GuestMemoryView view_;
     SurfaceCache surfaces_;
+    MaskedClear masked_clear_;
     TextureCache textures_; // sampled textures kept between operations (gpu/vk/textures.h)
     bool texture_cache_on_ = TextureCacheDefault();
     static bool TextureCacheDefault();

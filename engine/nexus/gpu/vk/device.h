@@ -25,6 +25,7 @@ struct Capabilities {
     // features (enabled when supported)
     bool geometry = false, tessellation = false, buffer_device_address = false, int64 = false;
     bool image_gather_extended = false, image_cube_array = false, independent_blend = false;
+    bool vertex_layer = false;        // VK_EXT_shader_viewport_index_layer: layer and viewport from vertex and evaluation programs
     bool depth_clip_control = false;
     bool sample_rate_shading = false, alpha_to_one = false;
     // VK_EXT_sample_locations: the sample counts whose positions can be set

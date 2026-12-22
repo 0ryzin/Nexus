@@ -34,6 +34,17 @@ class AddressSpace;
 
 namespace nexus::gpu::vk {
 
+// The layers of a target: an array (each layer a whole block-linear surface, `stride` bytes apart; the
+// bytes between them, other mip levels for example, are not the target's), or the slices of a volume
+// (one surface with depth).
+struct SurfaceLayers {
+    u32 count = 1;
+    u64 stride = 0;
+    bool volume = false;
+    u32 first_slice = 0;
+    u32 chunks() const { return volume ? 1 : count; } // separate guest ranges
+};
+
 struct ColorSurface {
     u32 index = 0;           // colour target number (SET_COLOR_TARGET_*(index))
     u64 address = 0;
@@ -44,8 +55,8 @@ struct ColorSurface {
     bool pitch = false;
     u32 pitch_bytes = 0;
     BlockLinear bl;
-    u64 GuestOffset(u32 x, u32 y) const { return pitch ? u64{y} * pitch_bytes + u64{x} * bpp : bl.Offset(x * bpp, y); }
-    u64 GuestBytes() const { return pitch ? u64{pitch_bytes} * height : bl.size(); }
+    SurfaceLayers layers;
+    u64 ChunkBytes() const { return pitch ? u64{pitch_bytes} * height : bl.size(); }
 };
 
 // Depth formats: the guest packs depth and stencil in one word; Vulkan keeps them as two aspects.
@@ -66,7 +77,8 @@ struct DepthSurface {
     bool z24_as_float = false; // a 24-bit guest depth kept in a 32-bit float image (no D24 on the device)
     u32 bpp = 0, width = 0, height = 0;
     BlockLinear bl;
-    u64 GuestBytes() const { return bl.size(); }
+    SurfaceLayers layers;
+    u64 ChunkBytes() const { return bl.size(); }
 };
 
 // One cached guest surface.
@@ -74,13 +86,16 @@ struct CachedSurface {
     bool is_depth = false;
     ColorSurface color;
     DepthSurface depth;
-    u64 as_id = 0, address = 0, bytes = 0; // guest range
+    u64 as_id = 0, address = 0;
+    SurfaceLayers layers;
+    u64 chunk_bytes = 0;     // of one guest range; there are layers.chunks() of them, layers.stride apart
+    u64 bytes = 0;           // from the first byte to the last
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkImageAspectFlags aspect = 0;
     u32 width = 0, height = 0;
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkImageView view = VK_NULL_HANDLE;
+    std::map<std::pair<u32, u32>, VkImageView> views; // attachment views by (first layer, layers)
     VkDeviceSize image_size = 0;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     // Multisampled surfaces: `width` x `height` count the guest's texels (one per sample); the image
@@ -90,8 +105,8 @@ struct CachedSurface {
     SampleKind kind = SampleKind::Float;
     VkImage flat = VK_NULL_HANDLE;
     VkDeviceMemory flat_memory = VK_NULL_HANDLE;
-    SampleCopier::Side ms_side, flat_side;
-    std::vector<u8> shadow;  // the guest bytes as NEXUS last uploaded or wrote back
+    std::vector<SampleCopier::Side> ms_side, flat_side; // by layer
+    std::vector<u8> shadow;  // the guest ranges, one after another, as NEXUS last uploaded or wrote back
     bool known = false;      // `shadow` holds them
     bool dirty = false;      // the image is newer than guest memory
     u64 last_use = 0;
@@ -111,8 +126,8 @@ public:
     // The cached surface for a description in address space `as_id`, created when new.
     std::string Get(u64 as_id, const ColorSurface& c, SampleCell cell, CachedSurface*& out);
     std::string Get(u64 as_id, const DepthSurface& z, SampleCell cell, CachedSurface*& out);
-    // A framebuffer for `pass` over the surfaces' views (cached).
-    std::string Framebuffer(VkRenderPass pass, const std::vector<CachedSurface*>& s, u32 w, u32 h, VkFramebuffer& out);
+    // A framebuffer for `pass` over layers [first, first + count) of the surfaces (cached).
+    std::string Framebuffer(VkRenderPass pass, const std::vector<CachedSurface*>& s, u32 w, u32 h, u32 first, u32 count, VkFramebuffer& out);
     // Writes back the dirty surfaces of `as` that overlap [lo, hi) (all of them by default).
     std::string Flush(AddressSpace& as, u64 lo = 0, u64 hi = ~u64{0});
     bool any_dirty() const { return dirty_count_ != 0; }
@@ -140,11 +155,13 @@ public:
 
 private:
     std::string Create(CachedSurface& s);
+    std::string MakeView(VkImage image, VkFormat format, VkImageAspectFlags aspect, u32 first, u32 count, VkImageView& out);
+    std::string Get(std::vector<u64> key, CachedSurface&& fresh, CachedSurface*& out);
     void DestroySurface(CachedSurface& s);
     Device& dev_;
     SampleCopier copier_;
     std::map<std::vector<u64>, std::unique_ptr<CachedSurface>> surfaces_;
-    std::map<std::vector<u64>, VkFramebuffer> framebuffers_; // (pass, views..., w, h)
+    std::map<std::vector<u64>, VkFramebuffer> framebuffers_; // (pass, views..., w, h, layers)
     u64 serial_ = 0, dirty_count_ = 0, image_bytes_ = 0;
     bool flushing_ = false;
     Stats stats_;
@@ -161,6 +178,8 @@ public:
     // Reads the targets the registers describe: colour targets at the CT_SELECT positions in
     // `positions` (all of them when empty and `all_colors`), and the depth target when `depth`.
     std::string Read(const u32* regs, bool all_colors, const std::vector<u32>& positions, bool depth);
+    // The layers the framebuffer covers (after Read, before Acquire; at first all of them).
+    void SelectLayers(u32 first, u32 count) { first_layer = first; layer_count = count; }
     // Finds the cached images, compares clean ones with guest memory and stages the ones that
     // changed, and gets the framebuffer for `render_pass`.
     std::string Acquire(AddressSpace& as, u64 as_id, VkRenderPass render_pass);
@@ -173,6 +192,8 @@ public:
     DepthSurface depth;
     SampleCell cell;                         // SET_ANTI_ALIAS: samples per pixel of every target
     u32 width = 0, height = 0;               // framebuffer, in pixels: the smallest target
+    u32 layers = 1;                          // of the target with the fewest
+    u32 first_layer = 0, layer_count = 1;
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
     u64 uploaded_bytes = 0;                  // this operation's uploads
 

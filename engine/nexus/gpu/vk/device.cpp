@@ -201,6 +201,11 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
         want_tail = &want_lines.pNext;
         c.smooth_lines = true;
     }
+    if (Has(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME) && have12.shaderOutputLayer && have12.shaderOutputViewportIndex && c.multi_viewport) {
+        enable.push_back(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME);
+        want12.shaderOutputLayer = want12.shaderOutputViewportIndex = VK_TRUE;
+        c.vertex_layer = true;
+    }
     if (c.sample_location_counts) {
         enable.push_back(VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME);
         c.sample_locations = true;

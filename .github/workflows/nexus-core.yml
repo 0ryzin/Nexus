@@ -250,3 +250,29 @@ jobs:
           mkdir -p spv
           build/shader_sample_check --spirv=spv --expect=engine/nexus/tests/shader_samples/expected.txt dksh/*.dksh
           for f in spv/*.spv; do [ -e "$f" ] || continue; spirv-val --target-env vulkan1.1 "$f" || { echo "invalid: $f"; exit 1; }; done
+
+  # deko3d, the homebrew GPU driver (zlib licence; fetched and built here only, never part of NEXUS),
+  # built for this host and run on NEXUS's GPU: its real set-up, draws, clears and copies
+  # (engine/nexus/tests/deko3d). Its assembler (dekotools) and libnx's type headers are fetched too.
+  deko3d-host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build cmake meson bison flex mesa-vulkan-drivers libvulkan-dev
+      - name: Fetch deko3d, dekotools and libnx
+        run: |
+          fetch() { git init -q "$1" && git -C "$1" fetch -q --depth 1 "$2" "$3" && git -C "$1" checkout -q --detach FETCH_HEAD && test "$(git -C "$1" rev-parse HEAD)" = "$3"; }
+          fetch deko3d https://github.com/devkitPro/deko3d.git 373bfd43d8b2d805fa2eb7d406dbb823032df958
+          fetch dekotools https://github.com/fincs/dekotools.git c15523cea963c04fad77a46f23c3a96d26a86ab9
+          fetch libnx https://github.com/switchbrew/libnx.git 846b36ed45ee65afaafc683edc77cb115b58c689
+          (cd dekotools && meson setup build --buildtype=release && ninja -C build)
+      - name: Build deko3d for this host
+        run: sh engine/nexus/tests/deko3d/build_host.sh "$PWD/deko3d" "$PWD/libnx" "$PWD/dekotools/build" "$PWD/deko-host"
+      - name: Run it on NEXUS's GPU (lavapipe, a software rasteriser)
+        run: |
+          cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ -DNEXUS_DEKO3D="$PWD/deko3d" -DNEXUS_LIBNX="$PWD/libnx" -DNEXUS_DEKO3D_HOST="$PWD/deko-host"
+          cmake --build build --target test_deko3d
+          VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1) build/test_deko3d

@@ -61,10 +61,17 @@ struct StageInterface {
     // memory per block (the launch's QMD).
     u32 compute_block[3] = {1, 1, 1};
     u32 compute_local_bytes = 0, compute_shared_bytes = 0;
-    // Vertex programs of draws of points (Vulkan needs PointSize written): > 0, PointSize is set to
-    // this value (SET_POINT_SIZE) at the end, in place of anything the program wrote; -1, the
-    // program writes it (SET_ATTRIBUTE_POINT_SIZE), and one that does not is refused; 0, nothing.
+    // The last program before rasterisation in draws of points (Vulkan needs PointSize written): > 0,
+    // the value of SET_POINT_SIZE; 0, nothing. The program's own output is used instead when
+    // point_size_program (SET_ATTRIBUTE_POINT_SIZE) and it writes one: deko3d always leaves the
+    // attribute enabled and sizes points of programs that write none with SET_POINT_SIZE.
     float point_size = 0.0f;
+    bool point_size_program = false;
+    // SET_RT_LAYER CONTROL V_SELECTS_LAYER: the register chooses the layer, so what the program writes
+    // to its layer output goes nowhere.
+    bool ignore_layer = false;
+    // Pixel programs: SET_POINT_SPRITE_SELECT ORIGIN bottom: the point coordinate's t grows upwards.
+    bool point_origin_bottom = false;
 };
 
 enum class SpirvStage {

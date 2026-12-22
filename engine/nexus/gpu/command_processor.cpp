@@ -77,11 +77,13 @@ Exec HostMethod(u32 method, u32 value, Ctx& c) {
     }
     case 0x020: return Exec::Done; // NON_STALL_INTERRUPT: no interrupt listener in NEXUS's driver model
     case 0x024: return Exec::Done; // FB_FLUSH: memory is coherent
-    case 0x030: return Exec::Done; // MEM_OP_C: operand for MEM_OP_D
-    case 0x034: { // MEM_OP_D: OPERATION 31:27
+    case 0x028: case 0x030: return Exec::Done; // MEM_OP_A, MEM_OP_C: operand for MEM_OP_B, MEM_OP_D
+    // MEM_OP_D: OPERATION 31:27. MEM_OP_A/B are the earlier classes' names for the same methods; clb06f.h
+    // says this class dropped them, but deko3d sends MEM_OP_B on the Switch at every flush.
+    case 0x02C: case 0x034: {
         const u32 op = value >> 27;
-        if (op == 5 || op == 9 || op == 0xD || op == 0xE || op == 0xF || op == 0x10) return Exec::Done; // membar, TLB/L2 maintenance: coherent
-        return c.Gap("host MEM_OP_D operation " + Hex(op));
+        if (op == 5 || op == 6 || op == 9 || op == 0xD || op == 0xE || op == 0xF || op == 0x10) return Exec::Done; // membar, TLB/L2 maintenance: coherent
+        return c.Gap("host MEM_OP_B/D operation " + Hex(op));
     }
     case 0x050: ch.reference = value; return Exec::Done; // SET_REFERENCE
     case 0x070: ch.syncpoint_payload = value; return Exec::Done; // SYNCPOINTA: payload

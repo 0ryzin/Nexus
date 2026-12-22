@@ -291,6 +291,48 @@ void ThreeD() {
     r.Inc(0, 0x120, {0x40});
     r.OneInc(0, 0x3800 + 4 * 8, {5, u32(kData + 0xA4)});
     CHECK(r.Submit(r.ch, gap) && r.R32(kData + 0xA4) == 15, "macro loop with delay slots: 5 x 3 = %u (%s)", r.R32(kData + 0xA4), gap.c_str());
+    // deko3d's FillRegisters loop: the exit bit on the instruction in the branch's delay slot counts only
+    // once the branch falls through. Three words from kData + 0x2040 through LOAD_CONSTANT_BUFFER.
+    const u32 fill[] = {
+        Mi(1, 2, 0, 0, 0x2390 / 4),                  // maddr = LOAD_CONSTANT_BUFFER(0) (no increment)
+        Mi(1, 1, 1, 1, static_cast<u32>(-1) & 0x3FFFF), // L: r1 = r1 - 1
+        7u | (1u << 4) | (1u << 11) | ((static_cast<u32>(-1) & 0x3FFFF) << 14), // branz r1, L
+        Mi(1, 4, 0, 1, 0x70, true),                  // delay slot: send r1 + 0x70, exit
+        0x00000011,
+    };
+    r.Inc(0, 0x114, {0x80});
+    for (u32 w : fill) r.Inc(0, 0x118, {w});
+    r.Inc(0, 0x11C, {5});
+    r.Inc(0, 0x120, {0x80});
+    r.Inc(0, 0x238C, {0x40});
+    r.OneInc(0, 0x3800 + 5 * 8, {3});
+    CHECK(r.Submit(r.ch, gap) && r.R32(cb + 0x40) == 0x72 && r.R32(cb + 0x44) == 0x71 && r.R32(cb + 0x48) == 0x70 && r.R32(cb + 0x4C) == 0,
+          "macro loop with the exit bit in the delay slot: %X %X %X (%s)", r.R32(cb + 0x40), r.R32(cb + 0x44), r.R32(cb + 0x48), gap.c_str());
+
+    // the macro shadow RAM's modes: tracked, passed through, replayed. The register read back is SET_REPORT_SEMAPHORE_C.
+    const u64 sem = kData + 0xB0;
+    auto release = [&](u32 k) { r.Inc(0, 0x1B00, {u32((sem + 4 * k) >> 32), u32(sem + 4 * k)}); r.Inc(0, 0x1B0C, {1u << 28}); };
+    r.Inc(0, 0x1B08, {0x1111});  // tracked
+    r.Inc(0, 0x124, {2});        // METHOD_PASSTHROUGH
+    r.Inc(0, 0x1B08, {0x2222});
+    r.Inc(0, 0x124, {0});
+    release(0);
+    r.Inc(0, 0x124, {3});        // METHOD_REPLAY
+    r.Inc(0, 0x1B08, {0x3333});
+    r.Inc(0, 0x124, {1});        // METHOD_TRACK_WITH_FILTER
+    release(1);
+    r.Inc(0, 0x1B08, {0x4444});
+    release(2);
+    CHECK(r.Submit(r.ch, gap) && r.R32(sem) == 0x2222 && r.R32(sem + 4) == 0x1111 && r.R32(sem + 8) == 0x4444,
+          "shadow RAM modes: passthrough %X, replay %X, track %X (%s)", r.R32(sem), r.R32(sem + 4), r.R32(sem + 8), gap.c_str());
+    // the graphics firmware's register write: known registers complete (scratch 0 becomes 1: a macro reads it)
+    r.Inc(0, 0x3400, {0, 1, 1});
+    r.Inc(0, 0x2310, {0x418800});
+    CHECK(r.Submit(r.ch, gap), "SET_FALCON04 with a known hardware register (%s)", gap.c_str());
+    // MEM_OP_B, which deko3d sends at every flush: L2 maintenance
+    r.Inc(0, 0x2C, {0x10u << 27});
+    CHECK(r.Submit(r.ch, gap), "MEM_OP_B (%s)", gap.c_str());
+
     // a macro left with parameters it did not read is a channel error
     r.OneInc(0, 0x3800 + 3 * 8, {u32(kData + 0xA8), 1, 2});
     CHECK(!r.Submit(r.ch, gap) && gap.find("parameters unused") != std::string::npos, "unused macro parameters: channel error");

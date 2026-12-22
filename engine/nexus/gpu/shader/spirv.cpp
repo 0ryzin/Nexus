@@ -33,14 +33,14 @@ enum SpvOp : u32 {
     OpImageDrefGather = 97, OpImage = 100, OpImageQuerySizeLod = 103, OpImageQuerySize = 104, OpImageQueryLevels = 106,
     OpConstantComposite = 44, OpConstantNull = 46, OpFunctionParameter = 55, OpFunctionCall = 57, OpUConvert = 113, OpConvertUToPtr = 120, OpISub = 130,
     OpAtomicExchange = 229, OpAtomicIAdd = 234, OpAtomicSMin = 236, OpAtomicUMin = 237, OpAtomicSMax = 238, OpAtomicUMax = 239,
-    OpAtomicAnd = 240, OpAtomicOr = 241, OpAtomicXor = 242, OpReturnValue = 254, OpEmitVertex = 218, OpEndPrimitive = 219, OpControlBarrier = 224, OpUMulExtended = 151, OpSMulExtended = 152, OpDPdxFine = 210, OpDPdyFine = 211,
+    OpAtomicAnd = 240, OpAtomicOr = 241, OpAtomicXor = 242, OpReturnValue = 254, OpEmitVertex = 218, OpFSub = 131, OpEndPrimitive = 219, OpControlBarrier = 224, OpUMulExtended = 151, OpSMulExtended = 152, OpDPdxFine = 210, OpDPdyFine = 211,
 };
 enum : u32 { CapSampled1D = 43, CapSampledBuffer = 46, DimBuffer = 5, CapSampledCubeArray = 45, CapImageQuery = 50, CapImageGatherExtended = 25, ScUniformConstant = 0, ImgBias = 1, ImgLod = 2, ImgGrad = 4, ImgConstOffset = 0x8, ImgOffset = 0x10,
              BuiltInFragDepth = 22, ModeDepthReplacing = 12, BuiltInWorkgroupId = 26, BuiltInFrontFacing = 17, CapGeometry = 2, ModelGeometry = 3, ModeInvocations = 0, ModeInputPoints = 19,
              ModeInputLines = 20, ModeInputLinesAdjacency = 21, ModeTriangles = 22, ModeInputTrianglesAdjacency = 23, ModeOutputVertices = 26,
              ModeOutputPoints = 27, ModeOutputLineStrip = 28, ModeOutputTriangleStrip = 29, BuiltInPrimitiveId = 7, BuiltInInvocationId = 8,
              BuiltInLayer = 9, BuiltInViewportIndex = 10, CapTessellation = 3, ModelTessControl = 1, ModelTessEval = 2,
-             ModeSpacingEqual = 1, ModeVertexOrderCw = 4, ModeVertexOrderCcw = 5, ModePointMode = 10, ModeQuads = 24, ModeIsolines = 25,
+             ModeSpacingEqual = 1, ModeVertexOrderCw = 4, ModeVertexOrderCcw = 5, ModePointMode = 10, CapMultiViewport = 57, CapGeometryPointSize = 24, CapTessellationPointSize = 23, CapShaderViewportIndexLayer = 5254, BuiltInPointCoord = 16, ModeQuads = 24, ModeIsolines = 25,
              BuiltInTessLevelOuter = 11, BuiltInTessLevelInner = 12, BuiltInTessCoord = 13, DecPatch = 15, ScopeWorkgroup = 2, ScopeInvocation = 4, ScopeDevice = 1, CapInt64 = 11, CapPhysicalStorageBufferAddresses = 5347,
              AddrPhysicalStorageBuffer64 = 5348, ScPhysicalStorageBuffer = 5349, MemAligned = 2, DecNonWritable = 24, BuiltInLocalInvocationId = 27, CapDerivativeControl = 51, GlslPackHalf2x16 = 58, GlslUnpackHalf2x16 = 62 };
 enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment = 4, ModeOriginUpperLeft = 7,
@@ -234,8 +234,7 @@ public:
         m.Put(b, OpLabel, {merge});
         if (stage_ == SpirvStage::TestCompute) StoreState();
         if (stage_ == SpirvStage::Fragment) FragmentEpilogue();
-        if (stage_ == SpirvStage::Vertex && iface_.point_size > 0.0f) // SET_POINT_SIZE, over what the program wrote
-            m.Put(b, OpStore, {point_size_, m.ConstF(iface_.point_size)});
+        if (stage_ == SpirvStage::Vertex || stage_ == SpirvStage::TessEval) RegisterPointSize();
         m.Put(b, OpReturn, {});
         m.Put(b, OpFunctionEnd, {});
         if (translate_fn_) EmitTranslateFunction();
@@ -247,6 +246,7 @@ public:
         if (stage_ == SpirvStage::TessControl || stage_ == SpirvStage::TessEval) m.Put(h, OpCapability, {CapTessellation});
         if (clip_var_) m.Put(h, OpCapability, {CapClipDistance});
         for (u32 c : caps_) m.Put(h, OpCapability, {c});
+        if (viewport_index_layer_) m.Put(h, OpCapability, {CapShaderViewportIndexLayer});
         // Maxwell keeps denormals (unless an instruction says .FTZ), signed zeros, infinities and
         // NaNs; Vulkan leaves both to the implementation unless the module asks (float controls)
         if (denorm_ != DenormMode::Unspecified) m.Put(h, OpCapability, {denorm_ == DenormMode::Preserve ? CapDenormPreserve : CapDenormFlushToZero});
@@ -257,6 +257,7 @@ public:
         }
         m.PutString(h, OpExtension, {}, "SPV_KHR_float_controls", {});
         if (p_.uses_global) m.PutString(h, OpExtension, {}, "SPV_KHR_physical_storage_buffer", {});
+        if (viewport_index_layer_) m.PutString(h, OpExtension, {}, "SPV_EXT_shader_viewport_index_layer", {});
         m.PutString(h, OpExtInstImport, {glsl_}, "GLSL.std.450", {});
         m.Put(h, OpMemoryModel, {p_.uses_global ? AddrPhysicalStorageBuffer64 : 0u, 1});
         u32 model = ModelGLCompute;
@@ -734,8 +735,13 @@ public:
             if (addr >= 0x70 && addr < 0x80) { if (!position_) position_ = Var(ScOutput, m.Vec(m.F32(), 4), {{DecBuiltIn, BuiltInPosition}}); }
             else if (addr == 0x6C) { if (!point_size_) point_size_ = Var(ScOutput, m.F32(), {{DecBuiltIn, BuiltInPointSize}}); }
             else if (addr >= 0x2C0 && addr < 0x2E0) { if (!clip_var_) clip_var_ = Var(ScOutput, m.Array(m.F32(), 8), {{DecBuiltIn, BuiltInClipDistance}}); }
-            else if (gs && addr == 0x64) layer_ = Var(ScOutput, m.I32(), {{DecBuiltIn, BuiltInLayer}});
-            else if (gs && addr == 0x68) viewport_ = Var(ScOutput, m.I32(), {{DecBuiltIn, BuiltInViewportIndex}});
+            else if (addr == 0x64 && iface_.ignore_layer) continue;
+            else if (addr == 0x64 || addr == 0x68) {
+                if (addr == 0x64) layer_ = Var(ScOutput, m.I32(), {{DecBuiltIn, BuiltInLayer}});
+                else viewport_ = Var(ScOutput, m.I32(), {{DecBuiltIn, BuiltInViewportIndex}});
+                if (!gs) viewport_index_layer_ = true;
+                else if (addr == 0x68) caps_.insert(CapMultiViewport);
+            }
             else if (addr >= 0x80 && addr < 0x280) {
                 const u32 slot = (addr - 0x80) / 16, comp = (addr % 16) / 4;
                 out_var_[addr] = Var(ScOutput, m.F32(), {{DecLocation, slot}, {DecComponent, comp}});
@@ -744,13 +750,17 @@ public:
                 return false;
             }
         }
-        if (stage_ == SpirvStage::Vertex && iface_.point_size > 0.0f && !point_size_) // SET_POINT_SIZE is written at the end
-            point_size_ = Var(ScOutput, m.F32(), {{DecBuiltIn, BuiltInPointSize}});
-        if (stage_ == SpirvStage::Vertex && iface_.point_size < 0.0f && !point_size_) {
-            error = "a draw of points with the point size from the program (SET_ATTRIBUTE_POINT_SIZE), which does not write it";
-            return false;
+        if (iface_.point_size > 0.0f && !(point_size_ && iface_.point_size_program)) {
+            if (!point_size_) point_size_ = Var(ScOutput, m.F32(), {{DecBuiltIn, BuiltInPointSize}});
+            register_point_size_ = true;
         }
+        if (point_size_ && (gs || stage_ == SpirvStage::TessEval)) caps_.insert(gs ? CapGeometryPointSize : CapTessellationPointSize);
         return true;
+    }
+    // SET_POINT_SIZE, over anything the program wrote: at the end, or before each vertex a geometry
+    // program emits.
+    void RegisterPointSize() {
+        if (register_point_size_) m_.Put(m_.body, OpStore, {point_size_, m_.ConstF(iface_.point_size)});
     }
     bool DeclareGeometry(std::string& error) {
         Module& m = m_;
@@ -851,6 +861,14 @@ public:
         for (auto [addr, mode] : p_.inputs) {
             if ((mode & 0xF) == ir::InFragCoord) {
                 if (!frag_coord_) frag_coord_ = Var(ScInput, m.Vec(m.F32(), 4), {{DecBuiltIn, BuiltInFragCoord}});
+                continue;
+            }
+            if (addr == 0x2E0 || addr == 0x2E4) { if (!point_coord_) point_coord_ = Var(ScInput, m.Vec(m.F32(), 2), {{DecBuiltIn, BuiltInPointCoord}}); continue; }
+            if (addr == 0x64 || addr == 0x68) {
+                if (addr == 0x64) layer_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInLayer}, {DecFlat}});
+                else viewport_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInViewportIndex}, {DecFlat}});
+                caps_.insert(CapGeometry); // (either builtin may be read with the Geometry / MultiViewport capability)
+                if (addr == 0x68) caps_.insert(CapMultiViewport);
                 continue;
             }
             if (addr == 0x3FC) { front_facing_ = Var(ScInput, m.Bool(), {{DecBuiltIn, BuiltInFrontFacing}}); continue; }
@@ -962,7 +980,8 @@ private:
     std::map<u32, TexVar> tex_var_;
     std::set<u32> caps_;
     u32 shared_var_ = 0, shared_words_ = 0, shared_tmp_ = 0;
-    u32 local_var_ = 0, local_words_ = 0, local_id_ = 0, group_id_ = 0, front_facing_ = 0, primitive_id_ = 0, gs_position_ = 0, invocation_id_ = 0, layer_ = 0, viewport_ = 0, sample_id_ = 0, coverage_in_ = 0;
+    bool viewport_index_layer_ = false, register_point_size_ = false;
+    u32 local_var_ = 0, local_words_ = 0, local_id_ = 0, group_id_ = 0, front_facing_ = 0, primitive_id_ = 0, gs_position_ = 0, invocation_id_ = 0, layer_ = 0, viewport_ = 0, point_coord_ = 0, sample_id_ = 0, coverage_in_ = 0;
     u32 glsl_ = 0, state_var_ = 0, pc_var_ = 0;
     std::map<u32, u32> reg_var_, pred_var_, cbuf_var_;
     std::set<u32> decorated_;
@@ -1056,6 +1075,12 @@ private:
             else ptr = Op(OpAccessChain, m.Ptr(ScInput, m.F32()), {in_var_.at(addr), idx});
             return ToU32(Op(OpLoad, m.F32(), {ptr}), m.F32());
         }
+        if (stage_ == SpirvStage::Fragment && (addr == 0x64 || addr == 0x68)) return ToU32(Op(OpLoad, m.I32(), {addr == 0x64 ? layer_ : viewport_}), m.I32());
+        if (addr == 0x2E0 || addr == 0x2E4) {
+            u32 c = Op(OpCompositeExtract, m.F32(), {Op(OpLoad, m.Vec(m.F32(), 2), {point_coord_}), (addr - 0x2E0) / 4});
+            if (addr == 0x2E4 && iface_.point_origin_bottom) c = Op(OpFSub, m.F32(), {m.ConstF(1.0f), c});
+            return c;
+        }
         if (addr == 0x3FC) return Op(OpSelect, m.U32(), {Op(OpLoad, m.Bool(), {front_facing_}), m.ConstU(0xFFFFFFFFu), m.ConstU(0)});
         if (kind == ir::InFragCoord) {
             const u32 vec = Op(OpLoad, m.Vec(m.F32(), 4), {frag_coord_});
@@ -1066,6 +1091,7 @@ private:
     }
     void Output(u32 addr, u32 value) {
         Module& m = m_;
+        if (addr == 0x64 && iface_.ignore_layer) return;
         if (addr == 0x64 || addr == 0x68) { m.Put(m.body, OpStore, {addr == 0x64 ? layer_ : viewport_, Op(OpBitcast, m.I32(), {value})}); return; }
         const u32 f = Op(OpBitcast, m.F32(), {value});
         const u32 fp = m.Ptr(ScOutput, m.F32());
@@ -1250,7 +1276,7 @@ private:
                 v = Op(OpSelect, ut, {miss, m.ConstU(0), Op(ops[in.imm], ut, {ptr, m.ConstU(ScopeDevice), m.ConstU(0), A(2)})});
                 break;
             }
-            case O::EmitVertex: m.Put(m.body, OpEmitVertex, {}); break;
+            case O::EmitVertex: RegisterPointSize(); m.Put(m.body, OpEmitVertex, {}); break;
             case O::EndPrimitive: m.Put(m.body, OpEndPrimitive, {}); break;
             case O::Tex: v = Texture(in); break;
             case O::TexComp: v = Op(OpBitcast, ut, {Op(OpCompositeExtract, ft, {A(0), in.imm & 3})}); break;

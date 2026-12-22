@@ -722,7 +722,7 @@ public:
         const u32 n = insn_.Bits(47, 2) + 1, base = insn_.Bits(20, 10);
         for (u32 k = 0; k < n; ++k) {
             const u32 a = base + 4 * k;
-            const bool layer = st == ShaderType::Geometry && (a == 0x64 || a == 0x68);
+            const bool layer = a == 0x64 || a == 0x68;
             if (!Generic(a) && !(a >= 0x6C && a < 0x80) && !(a >= 0x2C0 && a < 0x2E0) && !layer)
                 return Unsupported("output attribute " + Hex(a));
         }
@@ -747,6 +747,11 @@ public:
         if (addr == 0x3FC) { // front face: all ones when front-facing, zero otherwise (nouveau: -(face | 1) is +1.0 for front)
             v = Input(addr, InRaw, Type::U32);
             if (mode == 1) return Unsupported("IPA.MULTIPLY of the front-face flag");
+        } else if (addr == 0x64 || addr == 0x68) { // layer, viewport index: integers
+            v = Input(addr, InRaw, Type::U32);
+            if (mode == 1) return Unsupported("IPA.MULTIPLY of the layer or viewport index");
+        } else if (addr == 0x2E0 || addr == 0x2E4) { // the coordinate within a point (UAM: gl_PointCoord)
+            v = Input(addr, InScreenLinear, Type::F32);
         } else if (addr >= 0x70 && addr < 0x80 && addr % 4 == 0) {
             v = Input(addr, InFragCoord, Type::F32);
         } else if (Generic(addr) && addr % 4 == 0) {
