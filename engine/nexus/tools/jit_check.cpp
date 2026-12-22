@@ -9,7 +9,8 @@
 // every class, in-range branches, IT blocks, interworking returns) checked against
 // cpu::A32Interpreter in the same way. NEXUS_JIT_CHECK_HALTS=1 prints the reference halt of every
 // program (to see what ends them).
-//   jit_check [--a32|--t32] [programs] [seed] [-v [only-this-program]]
+// With --a64-host the ARM64 back end's code runs in a simulated ARM64 host (a64_host_sim.h).
+//   jit_check [--a64-host] [--a32|--t32] [programs] [seed] [-v [only-this-program]]
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +18,7 @@
 #include <string>
 
 #include "cpu/a32_interp.h"
+#include "a64_host_sim.h"
 #include "cpu/a64_decode.h"
 #include "jit/jit.h"
 
@@ -153,6 +155,9 @@ u64 RandomReg32(std::mt19937_64& r, bool thumb) {
     }
 }
 
+bool g_a64_host = false; // --a64-host
+void Host(jit::JitOptions& o) { if (g_a64_host) UseA64HostSim(o); }
+
 int Check32(bool thumb, int programs, u64 seed, bool verbose, int only) {
     std::mt19937_64 rng(seed);
     int bad = 0;
@@ -201,6 +206,7 @@ int Check32(bool thumb, int programs, u64 seed, bool verbose, int only) {
             jit::JitOptions o;
             o.optimize = mode == 0;
             o.translate.interp_only = mode == 2;
+            Host(o);
             jit::Jit j(mj, o);
             j.state() = init;
             const HaltInfo hj = j.Run(budget);
@@ -257,7 +263,8 @@ int Check32(bool thumb, int programs, u64 seed, bool verbose, int only) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (!jit::Jit::HostSupported()) { std::printf("SKIP: no recompiler back end for this host\n"); return 77; }
+    if (argc > 1 && !std::strcmp(argv[1], "--a64-host")) { g_a64_host = true; --argc; ++argv; }
+    if (!g_a64_host && !jit::Jit::HostSupported()) { std::printf("SKIP: no recompiler back end for this host\n"); return 77; }
     if (argc > 1 && (!std::strcmp(argv[1], "--a32") || !std::strcmp(argv[1], "--t32"))) {
         const bool thumb = !std::strcmp(argv[1], "--t32");
         return Check32(thumb, argc > 2 ? std::atoi(argv[2]) : 2000, argc > 3 ? std::strtoull(argv[3], nullptr, 0) : 1,
@@ -301,6 +308,7 @@ int main(int argc, char** argv) {
             jit::JitOptions o;
             o.optimize = mode == 0;
             o.translate.interp_only = mode == 2;
+            Host(o);
             jit::Jit j(mj, o);
             j.state() = init;
             const HaltInfo hj = j.Run(budget);

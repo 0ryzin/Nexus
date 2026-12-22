@@ -12,6 +12,8 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   window of their own, after NEXUS's loading screen. NEXUS Home, F11, screenshots and recording keys work
   as with the production engine. Checked with a small test program on Linux; Windows is built but not
   tried yet, and no real game has run.
+- **NEXUS's own engine now recompiles games on ARM64 Linux too**, instead of interpreting them. Checked with
+  random programs against NEXUS's interpreter, not with a game.
 - **Games on NEXUS's own engine can ask for a text or show an error message in NEXUS's own style**, typed with
   the keyboard or with a controller. The whole path from picking a game to playing inside the window, NEXUS
   Home and closing now has a test with the real app (Linux, a small test program, no graphics card).

@@ -8,6 +8,8 @@
 #include <cstdlib>
 
 #include "cpu/a64_decode.h"
+#include "jit/a64_backend.h"
+#include "jit/x64_backend.h"
 
 namespace nexus::jit {
 
@@ -147,15 +149,11 @@ u64 Jit::HInterp(JitContext* c) {
 }
 
 bool Jit::HostSupported() {
-#if defined(__x86_64__) || defined(_M_X64)
-    return true;
-#else
-    return false;
-#endif
+    return kHostIsa != HostIsa::None;
 }
 
 const Jit::Compiled* Jit::Lookup(u64 key) {
-    if (!HostSupported()) return nullptr;
+    if (opt_.isa == HostIsa::None) return nullptr;
     FastEntry& fe = fast_[FastIndex(key)];
     if (fe.c && fe.pc == key) { ++stats_.cache_hits; return fe.c; } // (an empty entry may carry any key)
     if (auto it = cache_.find(key); it != cache_.end()) { ++stats_.cache_hits; fe = {key, &it->second}; return &it->second; }
@@ -181,10 +179,18 @@ const Jit::Compiled* Jit::Lookup(u64 key) {
             decoded_pool_.push_back(b.decoded[x.imm - 1]);
             x.imm = reinterpret_cast<u64>(&decoded_pool_.back());
         }
-    x64::Emitter e;
     const Helpers h{&Jit::HLoad, &Jit::HStore, &Jit::HInterp};
-    if (const std::string err = CompileX64(b, h, e); !err.empty()) return nullptr;
-    const void* code = arena_.Commit(e.code().data(), e.code().size());
+    const void* code = nullptr;
+    size_t bytes = 0;
+    if (opt_.isa == HostIsa::X64) {
+        x64::Emitter e;
+        if (!CompileX64(b, h, e).empty()) return nullptr;
+        code = arena_.Commit(e.code().data(), bytes = e.code().size());
+    } else {
+        a64::Emitter e;
+        if (!CompileA64(b, h, e).empty()) return nullptr;
+        code = arena_.Commit(reinterpret_cast<const u8*>(e.code().data()), bytes = e.code().size() * 4);
+    }
     if (!code) {
         reset_pending_ = true; // arena full: start over at the next block boundary
         return nullptr;
@@ -192,7 +198,7 @@ const Jit::Compiled* Jit::Lookup(u64 key) {
     ++stats_.blocks_compiled;
     stats_.guest_insts_compiled += b.guest_insts;
     stats_.ir_insts += b.code.size();
-    stats_.host_bytes += e.code().size();
+    stats_.host_bytes += bytes;
     stats_.compile_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     Compiled c{reinterpret_cast<BlockFn>(const_cast<void*>(code)), b.guest_insts};
     // A block never crosses a page, except an AArch32 block's first instruction when it straddles
@@ -268,7 +274,7 @@ cpu::HaltInfo Jit::Run(u64 max_steps) {
         ctx_.code_written = 0;
         ctx_.halt = cpu::HaltInfo{};
         ++stats_.block_runs;
-        const u64 n = c->fn(&state(), &ctx_);
+        const u64 n = opt_.run_block ? opt_.run_block(c->fn, &state(), &ctx_, {&Jit::HLoad, &Jit::HStore, &Jit::HInterp}) : c->fn(&state(), &ctx_);
         count_ += n;
         left -= n;
         if (ctx_.halt.reason != cpu::Halt::None) return ctx_.halt;

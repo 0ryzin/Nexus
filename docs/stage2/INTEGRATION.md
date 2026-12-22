@@ -113,7 +113,7 @@ emulated time.
   libstdc++ linked in. `make_linux.py --independent-engine` stages it as
   `Engine/independent/nexus_engine.so`; the package check requires it.
 - **Version:** `engine/nexus/VERSION` (0.1.0), reported by `nexus_engine_info`.
-- **ARM64 Linux:** the recompiler is x86-64 only, so the engine runs the interpreter (slower).
+- **ARM64 Linux:** the recompiler has an ARM64 back end (JIT.md).
 
 ## Tested
 

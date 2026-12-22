@@ -65,6 +65,10 @@ const void* ExecArena::Commit(const u8* code, size_t n) {
     if (!Protect(off, n, true)) return nullptr;
     std::memcpy(base_ + off, code, n);
     if (!Protect(off, n, false)) return nullptr;
+#if defined(__aarch64__) && !defined(_WIN32)
+    // the instruction cache does not see the data cache's writes by itself on ARM
+    __builtin___clear_cache(reinterpret_cast<char*>(base_ + off), reinterpret_cast<char*>(base_ + off + n));
+#endif
     used_ = off + n;
     return base_ + off;
 }
@@ -72,8 +76,15 @@ const void* ExecArena::Commit(const u8* code, size_t n) {
 void ExecArena::Reset() {
     if (!base_) return;
     Protect(0, capacity_, true);
+#if defined(__aarch64__)
+    std::memset(base_, 0, used_);    // UDF #0
+#else
     std::memset(base_, 0xCC, used_); // int3: stale entry points trap instead of running old code
+#endif
     Protect(0, capacity_, false);
+#if defined(__aarch64__) && !defined(_WIN32)
+    __builtin___clear_cache(reinterpret_cast<char*>(base_), reinterpret_cast<char*>(base_ + used_));
+#endif
     used_ = 0;
 }
 

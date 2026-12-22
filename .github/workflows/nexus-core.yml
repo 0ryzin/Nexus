@@ -100,6 +100,9 @@ jobs:
           cmake --build build
           ctest --test-dir build --output-on-failure
           ./build/hw_check_a64 200000 2
+          # the recompiler's ARM64 back end on this processor (ctest above ran the smaller sets)
+          ./build/jit_check 60000 21 && ./build/jit_check --a32 40000 21 && ./build/jit_check --t32 40000 21
+          ./build/jit_bench
 
   # Maxwell shader decoder against envydis (envytools, MIT): an independent disassembler built here only
   # as a test reference, pinned to a reviewed commit; nothing from it is compiled into NEXUS.

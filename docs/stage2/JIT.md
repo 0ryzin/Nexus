@@ -5,7 +5,7 @@
 ## Pipeline
 
 guest instruction words → `cpu::Decode` (the interpreter's decoder) → `TranslateA64` (NEXUS IR) →
-`FoldConstants`, `RemoveRedundantState`, `EliminateDeadCode` → `Validate` → `CompileX64` (x86-64) →
+`FoldConstants`, `RemoveRedundantState`, `EliminateDeadCode` → `Validate` → `CompileX64` or `CompileA64` (the host's) →
 `ExecArena` (W^X code memory) → block cache (guest PC → host code).
 
 `jit::Jit` has the interpreter's contract: the same `cpu::State`, `Run(max_steps)` / `Step()`,
@@ -171,9 +171,30 @@ assembler (`tools/x64_check.py`, ctest `x64_encoder_vs_llvm`).
   alignment at calls, page-by-page stack probing for large frames.
 - RSI/RDI are never used except as System V argument registers.
 
-**Host support.** `Jit::HostSupported()` is false on non-x86-64 hosts (the arm64 CI runner). There
-`Run` steps the interpreter, and the JIT tests report skipped. The back end is selected per host;
-an ARM64 back end would implement the same `CompileX64`-style entry point.
+**Host support.** x86-64 (Windows, Linux) and ARM64 Linux. On any other host `Jit::HostSupported()` is false,
+`Run` steps the interpreter and the JIT tests report skipped.
+
+## ARM64 back end (`jit/a64_backend.cpp`, `jit/a64_emit.cpp`; since 22 Dec 2026)
+
+Original NEXUS code for ARM64 Linux hosts; the front ends, passes, caches and helpers are shared.
+
+**Encoder.** Every form (about 90,000 instructions, with every logical immediate) is compared with LLVM's
+assembler; constants are checked by evaluating their sequences (`tools/a64_check.py`, ctest
+`a64_encoder_vs_llvm`).
+
+**Code shape.**
+- X19 is the guest `State`, X20 the `JitContext`. Values live in X9–X15, or X21–X28 across a helper call, then in
+  stack slots. X18, the platform register, is not touched.
+- Constants have no register: they become immediates, the zero register, or are made where they are used.
+- Guest and host arithmetic agree (division, carries, zero-extended 32-bit results), so most IR operations are one
+  instruction, and flags come straight from NZCV.
+- The software TLB's fast path is inline. The helper calls are placed after the block's code.
+- `ExecArena` cleans and invalidates the instruction cache after each change.
+
+**Tests on any host.** `test_jit --a64-host` and `jit_check --a64-host` run the generated ARM64 code in a simulated
+ARM64 host (`tools/a64_host_sim.h`): NEXUS's own AArch64 interpreter working on the process's memory. Helper
+calls destroy every register the calling convention lets them destroy, and kept registers, the stack pointer and
+its alignment are checked. On an ARM64 host the same tests run on the processor (`nexus-core`, job `arm64`).
 
 ## Executable memory and the code cache
 
@@ -231,4 +252,3 @@ Measured numbers are in docs/PERFORMANCE.md (`jit_bench`).
 - Block linking.
 - Native FP/SIMD.
 - A persistent cache.
-- The AArch32 front end on the same IR.

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// NEXUS dynamic recompiler for AArch64 and AArch32 guests on x86-64 hosts. A drop-in alternative to
+// NEXUS dynamic recompiler for AArch64 and AArch32 guests on x86-64 and ARM64 hosts. A drop-in alternative to
 // cpu::Interpreter / cpu::A32Interpreter: same State, same Run/Step contract, same instruction
 // counts and halts. The execution state comes from State::aarch32 (and State::thumb) at every
 // block boundary, so one Jit serves a process whatever its threads run. Guest
-// code is translated per block (decoder -> IR -> passes -> x86-64) into a W^X code arena and cached
+// code is translated per block (decoder -> IR -> passes -> host code) into a W^X code arena and cached
 // by guest PC. Instructions without a native translation run on the embedded interpreter from
 // inside the block (counted in Stats). Code changes are picked up through InvalidateRange (called
 // for IC IVAU by guest code, and by the kernel when it unmaps or reprotects memory).
@@ -19,14 +19,28 @@
 #include "jit/a32_translate.h"
 #include "jit/a64_translate.h"
 #include "jit/exec_mem.h"
-#include "jit/x64_backend.h"
+#include "jit/backend.h"
 
 namespace nexus::jit {
+
+enum class HostIsa : u8 { None, X64, A64 };
+constexpr HostIsa kHostIsa =
+#if defined(__x86_64__) || defined(_M_X64)
+    HostIsa::X64;
+#elif defined(__aarch64__) && !defined(_WIN32) && !defined(__APPLE__)
+    HostIsa::A64;
+#else
+    HostIsa::None;
+#endif
 
 struct JitOptions {
     TranslateOptions translate;
     bool optimize = true;          // run the IR passes
     size_t code_capacity = 64u << 20;
+    // Tests only: generate code for another host and run its blocks with `run_block` (tools/a64_host_sim.h
+    // runs ARM64 code on any host).
+    HostIsa isa = kHostIsa;
+    std::function<u64(BlockFn, cpu::State*, JitContext*, const Helpers&)> run_block;
 };
 
 struct JitStats {
@@ -53,7 +67,7 @@ public:
     void InvalidateRange(u64 addr, u64 size);
     void InvalidateAll();
     const JitStats& stats() const { return stats_; }
-    // false on hosts the back end cannot generate code for (anything but x86-64 so far): Run then
+    // false on hosts there is no back end for (anything but x86-64 and ARM64 Linux): Run then
     // steps the interpreter, so behaviour is unchanged, only slower.
     static bool HostSupported();
     bool ok() const { return arena_.ok(); }

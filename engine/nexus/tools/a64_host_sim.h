@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// A simulated ARM64 host for the recompiler's tests: runs the code the ARM64 back end generated in
+// NEXUS's own AArch64 interpreter (cpu/a64_interp.h, checked against LLVM's descriptions and real Arm
+// processors elsewhere), directly on this process's memory. Calls to the recompiler's helpers become
+// calls to the real functions; what the calling convention lets them destroy is destroyed. On return
+// the registers a function must keep are checked. For little-endian hosts with 64-bit pointers.
+#pragma once
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+#include "cpu/a64_interp.h"
+#include "jit/jit.h"
+
+namespace nexus {
+
+class HostProcessMemory final : public GuestMemory {
+public:
+    MemFault Read(u64 a, void* d, size_t n, Access) override { std::memcpy(d, reinterpret_cast<const void*>(a), n); return MemFault::None; }
+    MemFault Write(u64 a, const void* s, size_t n) override { std::memcpy(reinterpret_cast<void*>(a), s, n); return MemFault::None; }
+};
+
+struct A64HostSim {
+    HostProcessMemory mem;
+    cpu::Interpreter cpu{mem};
+    std::vector<u64> stack = std::vector<u64>(1u << 18); // 2 MiB
+    u64 instructions = 0;
+
+    [[noreturn]] static void Die(const char* what, const cpu::HaltInfo* h = nullptr) {
+        std::printf("FAIL simulated ARM64 host: %s%s%s\n", what, h && h->what ? " " : "", h && h->what ? h->what : "");
+        std::exit(1);
+    }
+    u64 Run(jit::BlockFn fn, cpu::State* state, jit::JitContext* ctx, const jit::Helpers& helpers) {
+        constexpr u64 kReturn = 0xFFFFFFFFF000; // the caller's address
+        cpu::State& s = cpu.state();
+        for (u64 i = 0; i < 31; ++i) s.x[i] = 0xBAD0000000000000u + i;
+        s.x[0] = reinterpret_cast<u64>(state);
+        s.x[1] = reinterpret_cast<u64>(ctx);
+        s.x[30] = kReturn;
+        const u64 sp = reinterpret_cast<u64>(stack.data() + stack.size() - 64) & ~u64{15};
+        s.sp = sp;
+        s.pc = reinterpret_cast<u64>(fn);
+        const cpu::State before = s;
+        while (s.pc != kReturn) {
+            const u64 pc = s.pc;
+            const bool load = pc == reinterpret_cast<u64>(helpers.load), store = pc == reinterpret_cast<u64>(helpers.store), interp = pc == reinterpret_cast<u64>(helpers.interp);
+            if (load || store || interp) {
+                if (s.sp & 15) Die("the stack is not aligned at a call");
+                auto* c = reinterpret_cast<jit::JitContext*>(s.x[0]);
+                if (c != ctx) Die("a helper called with another context");
+                u64 r = 0xBAD, a1 = s.x[1], a2 = s.x[2], a3 = s.x[3];
+                if (load) r = helpers.load(c, a1, a2); else if (store) helpers.store(c, a1, a2, a3); else r = helpers.interp(c);
+                for (u64 i = 1; i < 18; ++i) s.x[i] = 0xDEAD000000000000u + i;
+                s.x[0] = r;
+                s.n = s.z = s.c = s.v = true;
+                s.pc = s.x[30];
+                continue;
+            }
+            const cpu::HaltInfo h = cpu.Step();
+            if (h.reason != cpu::Halt::None) Die("the generated code stopped:", &h);
+            ++instructions;
+        }
+        for (int i = 18; i < 30; ++i) if (s.x[i] != before.x[i]) Die("a callee-saved register (or X18) was changed");
+        if (s.sp != sp) Die("the stack pointer was not restored");
+        return s.x[0];
+    }
+};
+
+inline void UseA64HostSim(jit::JitOptions& o) {
+    static const auto sim = std::make_shared<A64HostSim>();
+    o.isa = jit::HostIsa::A64;
+    o.run_block = [](jit::BlockFn fn, cpu::State* s, jit::JitContext* c, const jit::Helpers& h) { return sim->Run(fn, s, c, h); };
+}
+
+} // namespace nexus

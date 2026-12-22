@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "cpu/a32_interp.h"
+#include "../tools/a64_host_sim.h"
 #include "cpu/a64_decode.h"
 #include "jit/jit.h"
 
@@ -26,12 +27,14 @@ int failures = 0, checks = 0;
 #define CHECK(c, ...) do { ++checks; if (!(c)) { ++failures; std::printf("FAIL " __VA_ARGS__); std::printf("\n"); } } while (0)
 
 constexpr u64 kBase = 0x10000, kSize = 0x10000;
+bool g_a64_host = false; // --a64-host: the ARM64 back end in a simulated ARM64 host
+jit::JitOptions Host(jit::JitOptions o = {}) { if (g_a64_host) UseA64HostSim(o); return o; }
 
 struct Pair {
     FlatMemory mi{kBase, kSize}, mj{kBase, kSize};
     Interpreter ref{mi};
     jit::Jit j;
-    explicit Pair(const jit::JitOptions& o = {}) : j(mj, o) {}
+    explicit Pair(const jit::JitOptions& o = {}) : j(mj, Host(o)) {}
     void Load(const std::vector<u32>& code, u64 at = kBase) {
         mi.Write(at, code.data(), code.size() * 4);
         mj.Write(at, code.data(), code.size() * 4);
@@ -197,7 +200,7 @@ void HighPcTest() {
 struct Pair32 {
     FlatMemory mi{kBase, kSize}, mj{kBase, kSize};
     A32Interpreter ref{mi};
-    jit::Jit j{mj};
+    jit::Jit j{mj, Host()};
     void Load(const void* code, size_t n, u64 at = kBase) { mi.Write(at, code, n); mj.Write(at, code, n); }
     void Set(const State& s) { ref.state() = s; j.state() = s; }
     std::string Run(u64 budget) {
@@ -272,8 +275,9 @@ void A32Tests() {
 }
 } // namespace
 
-int main() {
-    if (!jit::Jit::HostSupported()) { std::printf("SKIP: no recompiler back end for this host\n"); return 77; }
+int main(int argc, char** argv) {
+    g_a64_host = argc > 1 && !std::strcmp(argv[1], "--a64-host");
+    if (!g_a64_host && !jit::Jit::HostSupported()) { std::printf("SKIP: no recompiler back end for this host\n"); return 77; }
     EdgeTests();
     SmcTests();
     SmcAfterTlbTest();
