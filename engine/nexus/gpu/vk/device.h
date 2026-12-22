@@ -25,6 +25,7 @@ struct Capabilities {
     // features (enabled when supported)
     bool geometry = false, tessellation = false, buffer_device_address = false, int64 = false;
     bool image_gather_extended = false, image_cube_array = false, independent_blend = false;
+    bool depth_clip_control = false;  // VK_EXT_depth_clip_control (the -1..1 clip depth range)
     bool depth_clamp = false, multi_viewport = false, sampler_anisotropy = false, logic_op = false;
     bool fill_mode_non_solid = false, wide_lines = false, large_points = false, clip_distance = false;
     bool fragment_stores_and_atomics = false, vertex_stores_and_atomics = false;

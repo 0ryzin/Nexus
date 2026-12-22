@@ -47,6 +47,10 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   when its bytes in the game's memory change, including when the game draws into it. On the
   software driver used for testing, a draw that samples a 4 MiB texture went from about 4.6 ms to
   about 1.1 ms.
+- **More kinds of drawing work.** Depth-only passes (as used for shadows), instanced drawing,
+  vertex inputs a game leaves unbound, OpenGL's depth range and depth clamping are now drawn
+  instead of stopping. A misreading of the depth-clipping registers is fixed; it would have
+  stopped draws set up the way the Switch's own graphics library does it.
 - **NEXUS's engine can show its frames in a window.** Frames a program hands to the display now
   appear in a window on Linux (X11) and Windows, scaled to fit with black bars. The developer tool
   `nexus_run --window` shows them. Tested on Linux with a virtual X server and a software Vulkan

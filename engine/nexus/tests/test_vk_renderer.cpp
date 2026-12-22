@@ -103,7 +103,8 @@ struct Rig {
         Inc(0x1F00, {u32((kVerts + sizeof v - 1) >> 32), u32(kVerts + sizeof v - 1)});         // limit
         Inc(0x037C, {1});                                                                    // raster enable
         Inc(0x192C, {1});                                                                    // viewport transform on
-        Inc(0x193C, {1});                                                                    // clip depth 0..1
+        Inc(0x193C, {1});                                                                    // SET_VIEWPORT_CLIP_CONTROL: depth range limited to 0..1
+        Inc(0x0D7C, {1});                                                                    // SET_VIEWPORT_Z_CLIP: clip depth 0..w
         Inc(0x0A00, {Fb(kW / 2.0f), Fb(kH / 2.0f), Fb(1.0f), Fb(kW / 2.0f), Fb(kH / 2.0f), Fb(0.0f)});
         Inc(0x0FF4, {kW << 16, kH << 16});                                                    // surface clip
         Inc(0x1A00, {0x1111});                                                               // CT_WRITE(0): RGBA
@@ -307,6 +308,41 @@ int main() {
         r.Inc(0x17EC, {(4u << 28) | (6u << 16) | 0});
         CHECK(!r.Submit(gap) && gap.find("primitive restart with list") != std::string::npos, "restart with a list refused: %s", gap.c_str());
     }
+    { // 7b: instancing. Attribute 1 (the colour) from stream 1, per instance (SET_VERTEX_STREAM_INSTANCE),
+      // elements (1,0,0) (0,1,0) (0,0,1); each instance covers the whole target, so the last one shows.
+      // (a) divisor 1, instances 0 and 1: green; (b) divisor 2, instances 0..2: element 2/2 = 1, green,
+      // and instances 0..1: element 0, red; (c) base instance 2 (SET_GLOBAL_BASE_INSTANCE_INDEX), one
+      // instance: blue. (d) attribute 1 with SOURCE inactive: the constant (0, 0, 0, 1), black.
+        const u64 kInst = kVerts + 0x200;
+        const float inst[3][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}};
+        const u32 f32x4 = (1u << 21) | (7u << 27);
+        auto rgb_all = [&](Rig& r, u8 rr, u8 gg, u8 bb) {
+            std::vector<u8> px(kW * kH * 4);
+            r.Get(kTarget, px.data(), px.size());
+            int bad = 0;
+            for (u32 i = 0; i < kW * kH; ++i)
+                if (px[i * 4] != rr || px[i * 4 + 1] != gg || px[i * 4 + 2] != bb) ++bad;
+            return bad;
+        };
+        auto instanced = [&](Rig& r, u32 n) {
+            for (u32 k = 0; k < n; ++k) { r.Inc(0x1618, {4u | (k ? 1u << 26 : 0u)}); r.Inc(0xD74, {0}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0}); }
+        };
+        auto rig = [&](Rig& r, u32 divisor) {
+            r.Setup(colours, 1.0f);
+            r.Target(0xD5, true, kW * 4);
+            r.Put(kInst, inst, sizeof inst);
+            r.Inc(0x1160 + 4 * 1, {1u | (0u << 7) | f32x4});                              // attribute 1: stream 1, offset 0
+            r.Inc(0x1C00 + 16 * 1, {16u | (1u << 12), u32(kInst >> 32), u32(kInst), divisor}); // stream 1: stride 16, divisor
+            r.Inc(0x1F00 + 8 * 1, {u32((kInst + sizeof inst - 1) >> 32), u32(kInst + sizeof inst - 1)});
+            r.Inc(0x1880 + 4 * 1, {1});                                                       // per instance
+        };
+        { Rig r(&renderer); rig(r, 1); instanced(r, 2); CHECK(r.Submit(gap), "instancing (a): %s", gap.c_str()); CHECK(rgb_all(r, 0, 255, 0) == 0, "instancing (a): divisor 1, instance 1 green"); }
+        { Rig r(&renderer); rig(r, 2); instanced(r, 3); CHECK(r.Submit(gap), "instancing (b): %s", gap.c_str()); CHECK(rgb_all(r, 0, 255, 0) == 0, "instancing (b): divisor 2, instance 2 reads element 1");
+          instanced(r, 2); CHECK(r.Submit(gap), "instancing (b2): %s", gap.c_str()); CHECK(rgb_all(r, 255, 0, 0) == 0, "instancing (b2): divisor 2, instance 1 reads element 0"); }
+        { Rig r(&renderer); rig(r, 1); r.Inc(0x1438, {2}); instanced(r, 1); CHECK(r.Submit(gap), "instancing (c): %s", gap.c_str()); CHECK(rgb_all(r, 0, 0, 255) == 0, "instancing (c): base instance 2, blue"); }
+        { Rig r(&renderer); r.Setup(colours, 1.0f); r.Target(0xD5, true, kW * 4); r.Inc(0x1160 + 4 * 1, {0x40u | f32x4}); r.Draw();
+          CHECK(r.Submit(gap), "constant attribute: %s", gap.c_str()); CHECK(rgb_all(r, 0, 0, 0) == 0, "constant attribute: (0, 0, 0, 1)"); }
+    }
     { // 8: indices past SET_INDEX_BUFFER_C/D: a gap (the channel stops, so a rig of its own)
         Rig r(&renderer);
         r.Setup(colours, 0.25f);
@@ -358,6 +394,107 @@ int main() {
                 if (std::fabs(p[3] - 255.0f * (0.25f * 0.25f + dst[3] * 0.75f)) > 1.6f) ++bad;
             }
         CHECK(bad == 0, "blending: %d components differ", bad);
+    }
+    { // 15b: depth-only draws (shadow passes): no colour target (CT_SELECT count 0), first with the
+      // pixel program, then without it (SET_PIPELINE_SHADER(5) disabled). ZF32, cleared to 1, a
+      // triangle at z 0.5 then one at z 0.25 with LESS: the depth holds 0.25 everywhere. Then a
+      // colour target with no pixel program: refused (what it would write is undefined).
+        Rig r(&renderer);
+        r.Setup(colours, 0.25f, 0.5f);
+        r.Inc(0x121C, {0});                                             // CT_SELECT: no colour targets
+        r.Depth(0x0A, kDepth);
+        r.Inc(0x0FF4, {kW << 16, kH << 16});
+        const BlockLinear zl{kW * 4, kH, 1, 0, 0};
+        r.ClearValues(0, 0, 0, 0, 1.0f, 0);
+        r.Inc(0x10F8, {0});
+        r.Inc(0x19D0, {0x01});                                          // depth only
+        r.Inc(0x12CC, {1});
+        r.Inc(0x12E8, {1});
+        r.Inc(0x130C, {0x201});                                         // less
+        r.Draw();
+        CHECK(r.Submit(gap), "depth-only draw with a pixel program: %s", gap.c_str());
+        auto all_depth = [&](float want) {
+            std::vector<u8> zmem(zl.size());
+            r.Get(kDepth, zmem.data(), zmem.size());
+            int bad = 0;
+            for (u32 y = 0; y < kH; ++y)
+                for (u32 x = 0; x < kW; ++x) {
+                    float d;
+                    std::memcpy(&d, &zmem[zl.Offset(x * 4, y)], 4);
+                    if (std::fabs(d - want) > 1e-6f) ++bad;
+                }
+            return bad;
+        };
+        CHECK(all_depth(0.5f) == 0, "depth-only draw with a pixel program: depth 0.5 everywhere");
+        r.Inc(0x2000 + 5 * 64, {5u << 4});                              // pixel program off
+        float v[3][8];
+        r.Get(kVerts, v, sizeof v);
+        for (auto& vv : v) vv[2] = 0.25f;
+        r.Put(kVerts, v, sizeof v);
+        r.Draw();
+        CHECK(r.Submit(gap), "depth-only draw without a pixel program: %s", gap.c_str());
+        CHECK(all_depth(0.25f) == 0, "depth-only draw without a pixel program: depth 0.25 everywhere");
+        Rig r2(&renderer);
+        r2.Setup(colours, 0.25f);
+        r2.Target(0xD5, true, kW * 4);
+        r2.Inc(0x2000 + 5 * 64, {5u << 4});
+        r2.Draw();
+        CHECK(!r2.Submit(gap) && gap.find("no pixel program") != std::string::npos, "colour target without a pixel program refused: %s", gap.c_str());
+    }
+    { // 15c: depth clip range and clamping, with deko3d's SET_VIEWPORT_CLIP_CONTROL values (0x181D
+      // without depth clamp, 0x101A with it). Depth-only ZF32 target cleared to 1, LESS_EQUAL.
+      // (a) -1..1 (SET_VIEWPORT_Z_CLIP 0), viewport z scale 0.5 offset 0.5: vertex z -0.5 -> depth 0.25.
+      // (b) 0..1, z 1.5 with 0x101A (XY clip, clamp): drawn, depth clamped to 1.0 (cleared to 0.75 first).
+      // (c) the same with 0x181D (XYZ clip): clipped, the 0.75 stays.
+        const BlockLinear zl{kW * 4, kH, 1, 0, 0};
+        auto depth_rig = [&](Rig& r, float z) {
+            r.Setup(colours, 1.0f, z);
+            r.Inc(0x121C, {0});
+            r.Depth(0x0A, kDepth);
+            r.Inc(0x12CC, {1});
+            r.Inc(0x12E8, {1});
+            r.Inc(0x130C, {0x203});                                     // less or equal
+        };
+        auto clear_to = [&](Rig& r, float z) {
+            r.ClearValues(0, 0, 0, 0, z, 0);
+            r.Inc(0x10F8, {0});
+            r.Inc(0x19D0, {0x01});
+        };
+        auto all_depth = [&](Rig& r, float want) {
+            std::vector<u8> zmem(zl.size());
+            r.Get(kDepth, zmem.data(), zmem.size());
+            int bad = 0;
+            for (u32 y = 0; y < kH; ++y)
+                for (u32 x = 0; x < kW; ++x) {
+                    float d;
+                    std::memcpy(&d, &zmem[zl.Offset(x * 4, y)], 4);
+                    if (std::fabs(d - want) > 1e-6f) ++bad;
+                }
+            return bad;
+        };
+        {
+            Rig r(&renderer);
+            depth_rig(r, -0.5f);
+            r.Inc(0x0D7C, {0});
+            r.Inc(0x193C, {0x181D});
+            r.Inc(0x0A08, {Fb(0.5f)});
+            r.Inc(0x0A14, {Fb(0.5f)});
+            clear_to(r, 1.0f);
+            r.Draw();
+            const bool ok = r.Submit(gap);
+            if (!ok && gap.find("VK_EXT_depth_clip_control") != std::string::npos) std::printf("note: -1..1 clip depth not tested (%s)\n", gap.c_str());
+            else { CHECK(ok, "-1..1 depth: %s", gap.c_str()); CHECK(all_depth(r, 0.25f) == 0, "-1..1 depth: z -0.5 at depth 0.25"); }
+        }
+        for (const u32 control : {0x101Au, 0x181Du}) {
+            Rig r(&renderer);
+            depth_rig(r, 1.5f);
+            r.Inc(0x193C, {control});
+            clear_to(r, 0.75f);
+            r.Inc(0x130C, {0x207});                                     // always
+            r.Draw();
+            CHECK(r.Submit(gap), "depth clamp %x: %s", control, gap.c_str());
+            CHECK(all_depth(r, control == 0x101A ? 1.0f : 0.75f) == 0, "depth beyond the far plane with %x: %s", control, control == 0x101A ? "clamped to 1" : "clipped");
+        }
     }
     for (const u32 zfmt : {0x16u, 0x0Au}) { // 15: S8Z24 and ZF32 depth targets: clear, a passing and a failing draw
         Rig r(&renderer);

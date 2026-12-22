@@ -353,7 +353,7 @@ refused, because Vulkan cannot filter integer formats.
 | VCAA magnification filters | E3 |
 | Block-linear textures with a block width, tile width, GOB3D or GOB depth offset | E3 |
 | A shader image type that does not match the header's texture type | (guest error or gap; reported) |
-| The alpha test with an integer colour target 0; depth bounds test, depth clamping (`PIXEL_MIN_Z/MAX_Z` clamp) | E4 |
+| The alpha test with an integer colour target 0; depth bounds test; depth clamping at only one of the near and far planes | E4 |
 | Depth formats ZF32_X24S8, S8, V8Z24 and the coverage formats; depth clear values outside 0..1 | E4 |
 | Dual-source blend factors (SRC1) and D3D's BOTHSRCALPHA pair; blending into integer targets; `SET_BLEND_FLOAT_OPTION` zero-times-anything | E4 |
 | Different blend state per target where the device has no independent blending | (device) |
@@ -362,19 +362,60 @@ refused, because Vulkan cannot filter integer formats.
 | Depth or stencil clears without a depth target | (guest error or gap; reported) |
 | `SET_WINDOW_ORIGIN` MODE LOWER_LEFT (no source shows its effect); `SET_FRONT_FACE` values other than CW/CCW when facing is used | E4 |
 | Smooth points and lines; point sprite texture coordinates (`SET_POINT_SPRITE_SELECT` TEXTUREn GENERATE); a separate aliased line width that differs; line loops, quads and polygons with flat pixel inputs, primitive restart, or tessellation/geometry programs; points from tessellation or geometry programs are not given a size by NEXUS | E4 |
-| Per-instance vertex streams (`SET_VERTEX_STREAM_INSTANCE`), a base instance, `SET_VERTEX_ID_BASE` | E4 |
+| `SET_VERTEX_ID_BASE`; a per-instance stream with divisor 0 | E4 |
 | A base vertex with a non-indexed draw | E4 |
 | Primitive restart with list topologies, with a restart index other than all ones, or with inline indices | E4 |
 | Vertex arrays and inline indices in one BEGIN/END | E4 |
 | Indices past the index buffer's limit | (a guest error or NEXUS gap; reported) |
-| Constant vertex attributes (source inactive) | E4 |
 | Multisampling, layered rendering (`SET_RT_LAYER`), lower-left window origin / Y flip | E4 |
-| The −1..1 clip depth range; depth ranges outside 0..1; non-positive X viewport scale | E4 |
+| The −1..1 clip depth range without `VK_EXT_depth_clip_control`; depth ranges outside 0..1 (after `MIN_Z_ZERO_MAX_Z_ONE`); non-positive X viewport scale | E4 |
 | Rasterizer discard (`SET_RASTER_ENABLE` false) | E4 |
-| Draws without a pixel program or without colour targets | E4 |
+| Draws with colour targets but no pixel program (what they write is undefined) | E4 |
 | Several targets with `SET_CT_MRT_ENABLE` false | E4 |
 | Write masks or blend state that differ between list position and target number in a reordered `CT_SELECT` | E4 |
 
+
+## Depth-only draws, instancing, constant attributes (since 22 Dec 2026)
+
+- **Depth-only draws.** `CT_SELECT` with no colour targets draws into the depth (and stencil)
+  target alone, with or without a pixel program (`SET_PIPELINE_SHADER(5)` disabled). Colour
+  targets with no pixel program are refused: what they would receive is undefined.
+- **Per-instance vertex streams.** `SET_VERTEX_STREAM_INSTANCE(s)` (rnndb
+  `VERTEX_ARRAY_PER_INSTANCE`) with the divisor in the stream's fourth word, 0x1C0C + 16s (rnndb
+  `VERTEX_ARRAY_DIVISOR`). The element read is `base_instance + instance / divisor`, with
+  `SET_GLOBAL_BASE_INSTANCE_INDEX` (rnndb `VB_INSTANCE_BASE`) as the base. This is the OpenGL rule
+  that nouveau programs these registers with; it is not checked on a Switch. The shader's
+  instance id does not include the base. The 3D engine draws one instance per call, so the one
+  element is uploaded and bound with stride 0. A divisor of 0 is refused.
+- **Constant attributes.** An attribute with `SOURCE` INACTIVE reads (0, 0, 0, 1): float, or
+  integer for SINT/UINT attributes. It comes from a stride-0 binding in the first unused stream
+  slot. **Assumed:** the class headers have no method that sets this value (the Fermi-era
+  `VTX_ATTR_DEFINE` is not in `clb197.h`), and (0, 0, 0, 1) is OpenGL's default. deko3d marks
+  every unused attribute this way.
+- Tests: 7b (per-instance streams with divisors 1 and 2, a base instance, a constant attribute)
+  and 15b (depth-only, with and without a pixel program; the undefined case refused). Mutation:
+  ignoring the divisor and base fails three checks.
+
+## Depth clip range and depth clamping (since 22 Dec 2026)
+
+Three sources agree on the clip range: open-gpu-doc `SET_VIEWPORT_Z_CLIP` (0xD7C, RANGE
+`NEGATIVE_W_TO_POSITIVE_W` / `ZERO_TO_POSITIVE_W`), rnndb `DEPTH_CLIP_NEGATIVE_Z`, and deko3d's
+`SetDepthMode` ("this controls pre-transform clipping").
+- **−1..1** uses `VK_EXT_depth_clip_control` (refused without it). The Vulkan viewport's depth is
+  offset ± scale, so window z = scale · ndc + offset as on the guest.
+- **`SET_VIEWPORT_CLIP_CONTROL`** (0x193C):
+  - `GEOMETRY_CLIP` 13:11 says whether primitives are clipped in z (FRUSTUM_XYZ_CLIP 3,
+    FRUSTUM_Z_CLIP 5).
+  - `PIXEL_MIN_Z` / `PIXEL_MAX_Z` (3, 4) clamp or clip each pixel's depth.
+  - Clamping without z clipping is Vulkan's `depthClampEnable`. Pixel clipping, or clamping
+    together with z clipping, is Vulkan's ordinary behaviour.
+  - deko3d sets 0x181D (XYZ clip, both clamps) or 0x101A (XY clip, both clamps) for depth
+    clamp; both are handled.
+- **Assumed:** bit 0 (`MIN_Z_ZERO_MAX_Z_ONE`, deko3d `ForceDepthRangeZeroToOne`) is taken to
+  limit the viewport's depth range to 0..1. That is inferred from the two names; no source
+  describes it.
+- Tests: 15c (−1..1 with an OpenGL viewport; clamped and clipped depth beyond the far plane, with
+  deko3d's two values). Mutations: dropping the clamp, and the 0..1 mapping for −1..1, each fail.
 
 ## Front face (since 16 Dec 2026)
 

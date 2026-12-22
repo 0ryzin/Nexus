@@ -90,7 +90,8 @@ int nx_draw_tests(void) {
         INC(0x1160, 2), 0u | f32x4, (16u << 7) | f32x4,                // attributes 0 and 1 from stream 0
         INC(0x1C00, 3), 32u | (1u << 12), HI(g_verts), LO(g_verts),    // stream 0: stride 32, enabled, address
         INC(0x1F00, 2), HI(vlim), LO(vlim),                            // stream 0 limit
-        INC(0x037C, 1), 1, INC(0x192C, 1), 1, INC(0x193C, 1), 1,       // raster on, viewport transform, depth 0..1
+        INC(0x037C, 1), 1, INC(0x192C, 1), 1, INC(0x193C, 1), 1,       // raster on, viewport transform, clip control
+        INC(0x0D7C, 1), 1,                                             // SET_VIEWPORT_Z_CLIP: depth 0..w
         INC(0x0A00, 6), F(W / 2.0f), F(H / 2.0f), F(1.0f), F(W / 2.0f), F(H / 2.0f), F(0.0f),
         INC(0x0FF4, 2), (u32)W << 16, (u32)H << 16,                    // surface clip
         INC(0x1A00, 1), 0x1111,                                        // write RGBA

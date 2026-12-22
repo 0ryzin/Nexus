@@ -16,6 +16,24 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+- **The depth clip range was read from the wrong register, and deko3d's normal clip control was
+  refused** (since the renderer's start; fixed 22 Dec 2026, before any release).
+  - **Problem:** the renderer took bit 0 of `SET_VIEWPORT_CLIP_CONTROL` (0x193C) as the −1..1 /
+    0..1 clip range, and refused `PIXEL_MIN_Z/MAX_Z` CLAMP as "depth clamping".
+  - **Cause:** the range is a separate method, `SET_VIEWPORT_Z_CLIP` (0xD7C). open-gpu-doc
+    `clb197.h`, rnndb `DEPTH_CLIP_NEGATIVE_Z` and deko3d `SetDepthMode` all say so. deko3d writes
+    0x181D or 0x101A to 0x193C for every rasterizer state, so the pixel clamp bits are always
+    set, and bit 0 is clear whenever depth clamp is on. So every deko3d-style draw would have
+    been refused, and depth clamp would have been reported as the −1..1 range.
+  - **Found by:** reading deko3d's `gpu_3d_base.cpp` and `gpu_3d_state.cpp` while implementing
+    depth clamping.
+  - **Fix:** `gpu/vk/renderer.cpp` reads the range from 0xD7C, using `VK_EXT_depth_clip_control`
+    for −1..1, and maps `GEOMETRY_CLIP` with the pixel clamp bits to Vulkan's depth clamp. The
+    renderer tests and `test_draw.c` now set 0xD7C for 0..1.
+  - **Test:** 15c uses deko3d's two values.
+  - **Recognise:** a gap saying "depth clamping … not supported" or "−1..1" for a guest that
+    never asked for either.
+
 - **A compute launch using global memory in place could read render targets that were not yet
   written back** (introduced in `0a6aed3` on 16 Dec 2026; fixed 17 Dec 2026, before any release).
   - **Cause:** an edit script inserted the "write back render targets before in-place global

@@ -238,11 +238,31 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     auto reg = [&](u32 method) { return d.regs[method / 4]; };
 
     // ---- what this renderer does not carry out yet: a gap, never a silent skip ----
-    if (reg(0x1438)) return "renderer: a base instance (SET_GLOBAL_BASE_INSTANCE_INDEX) is not supported yet";
+    // SET_GLOBAL_BASE_INSTANCE_INDEX (rnndb VB_INSTANCE_BASE) offsets per-instance vertex fetches
+    // only (as nouveau uses it for OpenGL's base instance); the shader's instance id does not include it
+    const u32 base_instance = reg(0x1438);
     if (reg(0x1118)) return "renderer: SET_VERTEX_ID_BASE is not supported yet";
     if (reg(0x037C) & 1) {} else return "renderer: rasterizer discard (SET_RASTER_ENABLE false) is not supported yet";
     if (reg(0x19BC) & 1) return "renderer: the depth bounds test is not supported yet";
-    if ((reg(0x193C) >> 3) & 3) return "renderer: depth clamping (SET_VIEWPORT_CLIP_CONTROL PIXEL_MIN_Z/MAX_Z) is not supported yet";
+    // ---- depth clipping and clamping. SET_VIEWPORT_Z_CLIP (0xD7C; rnndb DEPTH_CLIP_NEGATIVE_Z,
+    // deko3d SetDepthMode) chooses the clip range: -w..w (OpenGL) or 0..w. SET_VIEWPORT_CLIP_CONTROL:
+    // GEOMETRY_CLIP 13:11 says whether primitives are clipped in z (FRUSTUM_XYZ_CLIP 3, FRUSTUM_Z_CLIP
+    // 5); PIXEL_MIN_Z/MAX_Z 3/4 clamp or clip each pixel's depth to the viewport's range. Pixel clipping,
+    // or clamping with z clipping, is Vulkan's ordinary behaviour; clamping without z clipping is
+    // Vulkan's depth clamp. deko3d sets 0x181D (XYZ clip, both clamps) or, with depth clamp, 0x101A
+    // (XY clip, both clamps).
+    const u32 clip_control = reg(0x193C);
+    const bool negative_one_to_one = !(reg(0x0D7C) & 1);
+    const u32 geometry_clip = (clip_control >> 11) & 7;
+    const bool z_clipped = geometry_clip == 3 || geometry_clip == 5;
+    const bool clamp_near = clip_control >> 3 & 1, clamp_far = clip_control >> 4 & 1;
+    bool depth_clamp = false;
+    if (!z_clipped && (clamp_near || clamp_far)) {
+        if (clamp_near != clamp_far) return "renderer: depth clamping at only one of the near and far planes is not supported";
+        if (!caps.depth_clamp) return "renderer: depth clamping (the Vulkan device has no depthClamp)";
+        depth_clamp = true;
+    }
+    if (negative_one_to_one && !caps.depth_clip_control) return "renderer: the -1..1 clip depth range needs VK_EXT_depth_clip_control on the Vulkan device";
     if (reg(0x19C0) & 1) return "renderer: SET_BLEND_FLOAT_OPTION ZERO_TIMES_ANYTHING_IS_ZERO is not supported yet";
     if (reg(0x1534) & 1) return "renderer: multisampling (SET_ANTI_ALIAS_ENABLE) is not supported yet (GPU step E4)";
     if (reg(0x15CC) & 0x1FFFF) return "renderer: layered rendering (SET_RT_LAYER) is not supported yet";
@@ -251,7 +271,6 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     if (reg(0x13AC) & 1) return "renderer: the lower-left window origin (SET_WINDOW_ORIGIN MODE) is not supported (its effect is not confirmed)";
     if (reg(0x13AC) & ~0x11u) return "renderer: SET_WINDOW_ORIGIN " + Hex(reg(0x13AC));
     if (!(reg(0x192C) & 1)) return "renderer: draws with the viewport transform disabled are not supported yet";
-    if (!(reg(0x193C) & 1)) return "renderer: the -1..1 clip-space depth range (SET_VIEWPORT_CLIP_CONTROL) is not supported yet (GPU step E4)";
 
     // ---- stages ----
     std::vector<u32> slots; // pipeline slots in use (1 vertex, 2 tessellation init, 3 tessellation, 4 geometry, 5 pixel)
@@ -288,7 +307,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     const bool has_vertex = d.stages[1].enabled, has_pixel = d.stages[5].enabled;
     const bool tess = d.stages[2].enabled || d.stages[3].enabled, geometry = d.stages[4].enabled;
     if (!has_vertex) return "renderer: a draw without a vertex program";
-    if (!has_pixel) return "renderer: draws without a pixel program are not supported yet";
+    // without a pixel program, colour targets would be left undefined; depth-only draws need none
+    if (!has_pixel && (reg(0x121C) & 0xF)) return "renderer: a draw with colour targets and no pixel program (the colour written is undefined)";
     if (tess && !(d.stages[2].enabled && d.stages[3].enabled)) return "renderer: tessellation needs both tessellation programs";
     if (tess && !caps.tessellation) return "renderer: the Vulkan device has no tessellation shaders";
     if (geometry && !caps.geometry) return "renderer: the Vulkan device has no geometry shaders";
@@ -306,7 +326,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         default: return "renderer: topology " + std::to_string(d.topology);
         }
         if (tess || geometry) return "renderer: line loops, quads or polygons with tessellation or geometry programs";
-        if (HasFlatInputs(*d.stages[5].shader)) return "renderer: line loops, quads or polygons with flat-shaded pixel inputs (the provoking vertex differs)";
+        if (has_pixel && HasFlatInputs(*d.stages[5].shader)) return "renderer: line loops, quads or polygons with flat-shaded pixel inputs (the provoking vertex differs)";
     }
     // ---- points: the size comes from the vertex program (the 3D engine compiles SET_POINT_SIZE into it
     // when SET_ATTRIBUTE_POINT_SIZE is off); smooth points and generated texture coordinates are refused
@@ -335,7 +355,6 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
 
     // ---- render targets: colour (CT_SELECT) and depth (SET_ZT_SELECT) ----
     SurfaceSet surf(dev_, surfaces_);
-    if ((reg(0x121C) & 0xF) == 0) return "renderer: draws without colour targets are not supported yet";
     if (std::string e = surf.Read(d.regs, true, {}, reg(0x1538) & 1); !e.empty()) return "renderer: " + e;
     const u32 count = static_cast<u32>(surf.colors.size());
     const u32 fb_w = surf.width, fb_h = surf.height;
@@ -428,7 +447,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     VkCullModeFlags cull_mode = VK_CULL_MODE_NONE;
     {
         const bool cull = reg(0x1918) & 1;
-        const bool facing_used = cull || d.stages[5].shader->reads_front_face || (stencil_test && (reg(0x1594) & 1));
+        const bool facing_used = cull || (has_pixel && d.stages[5].shader->reads_front_face) || (stencil_test && (reg(0x1594) & 1));
         if (facing_used) {
             const u32 ff = reg(0x191C);
             if (ff != 0x900 && ff != 0x901) return "renderer: SET_FRONT_FACE " + Hex(ff);
@@ -455,7 +474,15 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         // window = scale * ndc + offset, as Vulkan's x + width/2 * (ndc + 1) with a negative height for a negative scale
         vp.x = ox - sx; vp.width = 2.0f * sx;
         vp.y = oy - sy; vp.height = 2.0f * sy;
-        vp.minDepth = oz; vp.maxDepth = oz + sz;
+        // window z = scale * ndc + offset, ndc in -1..1 or 0..1 (SET_VIEWPORT_Z_CLIP)
+        if (negative_one_to_one) { vp.minDepth = oz - sz; vp.maxDepth = oz + sz; }
+        else { vp.minDepth = oz; vp.maxDepth = oz + sz; }
+        // SET_VIEWPORT_CLIP_CONTROL MIN_Z_ZERO_MAX_Z_ONE (deko3d ForceDepthRangeZeroToOne): taken as
+        // limiting the range to 0..1 (inferred from its names; docs/stage2/RENDERER.md)
+        if (clip_control & 1) {
+            vp.minDepth = std::clamp(vp.minDepth, 0.0f, 1.0f);
+            vp.maxDepth = std::clamp(vp.maxDepth, 0.0f, 1.0f);
+        }
         if (!(vp.minDepth >= 0.0f && vp.minDepth <= 1.0f && vp.maxDepth >= 0.0f && vp.maxDepth <= 1.0f))
             return "renderer: a depth range outside 0..1 is not supported yet";
     }
@@ -473,14 +500,23 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     VkRect2D scissor{{x0, y0}, {static_cast<u32>(std::max(0, x1 - x0)), static_cast<u32>(std::max(0, y1 - y0))}};
 
     // ---- vertex streams ----
-    struct Stream { u32 stride = 0; u64 address = 0, limit = 0; u32 need = 0; VkDeviceSize offset = 0; bool used = false; };
+    // A per-instance stream (SET_VERTEX_STREAM_INSTANCE, rnndb VERTEX_ARRAY_PER_INSTANCE) is read at
+    // element base_instance + instance / divisor (rnndb VERTEX_ARRAY_DIVISOR at 0x1C0C, the OpenGL
+    // rule nouveau programs it with). The engine draws one instance per call, so that one element is
+    // uploaded and bound with stride 0.
+    struct Stream { u32 stride = 0; u64 address = 0, limit = 0; u32 need = 0; VkDeviceSize offset = 0; bool used = false, instance = false; };
     std::array<Stream, 16> streams{};
-    std::vector<VkVertexInputAttributeDescription> attrs;
+    std::vector<VkVertexInputAttributeDescription> attrs, const_attrs;
     const u32 inputs = d.stages[1].shader->input_slots;
     for (u32 i = 0; i < 32; ++i) {
         if (!(inputs >> i & 1)) continue;
         const u32 a = reg(0x1160 + 4 * i);
-        if (a & 0x40) return "renderer: constant vertex attributes (SOURCE inactive) are not supported yet";
+        if (a & 0x40) { // SOURCE INACTIVE: read from the constant binding (below)
+            const u32 type = (a >> 27) & 7;
+            const VkFormat cf = type == 3 ? VK_FORMAT_R32G32B32A32_SINT : type == 4 ? VK_FORMAT_R32G32B32A32_UINT : VK_FORMAT_R32G32B32A32_SFLOAT;
+            const_attrs.push_back({i, 0, cf, cf == VK_FORMAT_R32G32B32A32_SFLOAT ? 0u : 16u});
+            continue;
+        }
         const u32 s = a & 0x1F, offset = (a >> 7) & 0x3FFF;
         if (s >= 16) return "renderer: vertex stream " + std::to_string(s);
         const VkFormat fmt = VertexAttributeFormat(a);
@@ -493,11 +529,16 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         if (!st.used) {
             const u32 fmt_reg = reg(0x1C00 + 16 * s);
             if (!(fmt_reg & 0x1000)) return "renderer: a vertex attribute reads disabled stream " + std::to_string(s);
-            if (reg(0x1880 + 4 * s) & 1) return "renderer: per-instance vertex streams (SET_VERTEX_STREAM_INSTANCE) are not supported yet";
             st.used = true;
             st.stride = fmt_reg & 0xFFF;
             if (st.stride > 2048) return "renderer: vertex stride " + std::to_string(st.stride) + " above Vulkan's guaranteed 2048";
             st.address = (u64{reg(0x1C04 + 16 * s) & 0xFF} << 32) | reg(0x1C08 + 16 * s);
+            if (reg(0x1880 + 4 * s) & 1) {
+                const u32 divisor = reg(0x1C0C + 16 * s);
+                if (divisor == 0) return "renderer: a per-instance vertex stream with divisor 0";
+                st.instance = true;
+                st.address += (u64{base_instance} + d.instance / divisor) * st.stride;
+            }
             st.limit = (u64{reg(0x1F00 + 8 * s) & 0xFF} << 32) | reg(0x1F04 + 8 * s);
         }
         st.need = std::max(st.need, offset + VertexFormatBytes(fmt));
@@ -589,13 +630,26 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     for (u32 s = 0; s < 16; ++s) {
         Stream& st = streams[s];
         if (!st.used) continue;
-        bindings.push_back({s, st.stride, VK_VERTEX_INPUT_RATE_VERTEX});
-        const u64 last = last_vertex;
+        bindings.push_back({s, st.instance ? 0u : st.stride, VK_VERTEX_INPUT_RATE_VERTEX});
+        const u64 last = st.instance ? 0 : last_vertex;
         const u64 need = last * st.stride + st.need;
         if (need > (64u << 20)) return "renderer: a vertex stream of more than 64 MiB";
         st.need = static_cast<u32>(need);
         st.offset = vertex_bytes;
         vertex_bytes += (need + 15) & ~u64{15};
+    }
+    // Attributes whose source is inactive read a constant: (0, 0, 0, 1) as floats or integers, from a
+    // stride-0 binding in the first unused stream slot. The class headers have no method to set the
+    // value; (0, 0, 0, 1) is OpenGL's default and an assumption (docs/stage2/RENDERER.md).
+    u32 const_binding = 16;
+    VkDeviceSize const_offset = 0;
+    if (!const_attrs.empty()) {
+        for (u32 s = 0; s < 16 && const_binding == 16; ++s) if (!streams[s].used) const_binding = s;
+        if (const_binding == 16) return "renderer: constant vertex attributes with all 16 vertex streams in use";
+        bindings.push_back({const_binding, 0, VK_VERTEX_INPUT_RATE_VERTEX});
+        for (auto& ca : const_attrs) { ca.binding = const_binding; attrs.push_back(ca); }
+        const_offset = vertex_bytes;
+        vertex_bytes += 32;
     }
 
     // ---- constant buffers ----
@@ -643,7 +697,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             key.push_back(u64{static_cast<u32>(o->failOp)} | u64{static_cast<u32>(o->passOp)} << 8 | u64{static_cast<u32>(o->depthFailOp)} << 16 |
                           u64{static_cast<u32>(o->compareOp)} << 24 | u64{o->compareMask} << 32 | u64{o->writeMask} << 40 | u64{o->reference} << 48);
     }
-    key.push_back(u64{static_cast<u32>(front_face)} | u64{cull_mode} << 8);
+    key.push_back(u64{static_cast<u32>(front_face)} | u64{cull_mode} << 8 | u64{depth_clamp} << 16 | u64{negative_one_to_one} << 17);
     key.push_back(~0ull);
     for (auto& b : bindings) key.push_back(u64{b.binding} << 32 | b.stride);
     for (auto& a : attrs) key.push_back(u64{a.location} << 48 | u64{a.binding} << 40 | u64{static_cast<u32>(a.format)} << 16 | a.offset);
@@ -693,10 +747,14 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         ia.primitiveRestartEnable = restart ? VK_TRUE : VK_FALSE;
         VkPipelineTessellationStateCreateInfo ts{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
         ts.patchControlPoints = patch_points;
+        VkPipelineViewportDepthClipControlCreateInfoEXT clip_ci{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT};
+        clip_ci.negativeOneToOne = VK_TRUE;
         VkPipelineViewportStateCreateInfo vs{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        if (negative_one_to_one) vs.pNext = &clip_ci;
         vs.viewportCount = 1;
         vs.scissorCount = 1;
         VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.depthClampEnable = depth_clamp;
         rs.polygonMode = VK_POLYGON_MODE_FILL;
         rs.cullMode = cull_mode;
         rs.frontFace = front_face;
@@ -766,6 +824,12 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             const u64 avail = st.limit >= st.address ? st.limit - st.address + 1 : 0;
             const u64 n = std::min<u64>(st.need, avail);
             if (n && !as.Read(st.address, static_cast<u8*>(vertices.map) + st.offset, n)) return fail("vertex stream " + std::to_string(s) + " is in unmapped GPU memory");
+        }
+        if (const_binding < 16) {
+            const float fone[4] = {0, 0, 0, 1.0f};
+            const u32 ione[4] = {0, 0, 0, 1};
+            std::memcpy(static_cast<u8*>(vertices.map) + const_offset, fone, 16);
+            std::memcpy(static_cast<u8*>(vertices.map) + const_offset + 16, ione, 16);
         }
     }
     if (!indices.empty()) {
@@ -848,6 +912,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe.layout, 0, 1, &set, 0, nullptr);
             for (u32 s = 0; s < 16; ++s)
                 if (streams[s].used) f.vkCmdBindVertexBuffers(cmd, s, 1, &vertices.buffer, &streams[s].offset);
+            if (const_binding < 16) f.vkCmdBindVertexBuffers(cmd, const_binding, 1, &vertices.buffer, &const_offset);
             f.vkCmdSetViewport(cmd, 0, 1, &vp);
             f.vkCmdSetScissor(cmd, 0, 1, &scissor);
             const float constants[4] = {F(reg(0x131C)), F(reg(0x1320)), F(reg(0x1324)), F(reg(0x1328))}; // SET_BLEND_CONST_*

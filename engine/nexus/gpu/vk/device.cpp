@@ -90,6 +90,8 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     VkPhysicalDeviceVulkan12Features have12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceFeatures2 have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     have.pNext = &have12;
+    VkPhysicalDeviceDepthClipControlFeaturesEXT have_clip{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
+    if (Has(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME)) have12.pNext = &have_clip;
     f.vkGetPhysicalDeviceFeatures2(d->phys_, &have);
     // float controls and driver name (Vulkan 1.2 properties)
     {
@@ -168,6 +170,13 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
         c.host_import_align <= kHostAllocationAlign && !(kHostAllocationAlign % c.host_import_align)) {
         enable.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
         c.host_import = true;
+    }
+    VkPhysicalDeviceDepthClipControlFeaturesEXT want_clip{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
+    if (Has(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME) && have_clip.depthClipControl) {
+        enable.push_back(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
+        want_clip.depthClipControl = VK_TRUE;
+        want12.pNext = &want_clip;
+        c.depth_clip_control = true;
     }
     if (opt.swapchain) {
         if (!Has(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) { why = "the Vulkan device has no VK_KHR_swapchain"; return nullptr; }
