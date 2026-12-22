@@ -1414,6 +1414,106 @@ int main() {
         CHECK(bad == 0, "pitch texture with swizzle: %d pixels differ", bad);
         CHECK(renderer.samplers() >= 2, "samplers cached by descriptor");
     }
+    { // 27: the texture cache (gpu/vk/textures.h). One rig, a 64x32 pitch texture sampled 1:1:
+      // (a) first draw: an image made and uploaded; (b) the same bytes: reused, nothing uploaded;
+      // (c) the CPU changes the texture: uploaded again into the same image, the new texels shown;
+      // (d) a render target at the texture's address is cleared (it stays on the device in the
+      //     surface cache): the next draw samples the cleared colour, not the cached image;
+      // (e) a second texture at another address with a budget of one image: the first is evicted,
+      //     and sampling the first again makes it anew, with the right texels.
+        nexus::gpu::vk::TextureCache& tc = renderer.texture_cache();
+        std::vector<u8> mem0(kW * 4 * kH), mem1(kW * 4 * kH);
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) {
+                std::memcpy(&mem0[(y * kW + x) * 4], texel0(x, y).data(), 4);
+                std::memcpy(&mem1[(y * kW + x) * 4], texel1(x, y).data(), 4);
+            }
+        auto tic = tic_tsc::Pitch(0x08, 2, kTexture, kW, kH, kW * 4);
+        Rig r(&renderer);
+        texture_rig(r, tic, tic_tsc::Sampler(1, 1, 1));
+        auto shows = [&](const char* what, auto expected) {
+            std::vector<u8> px(kW * kH * 4);
+            r.Get(kTarget, px.data(), px.size());
+            int bad = 0;
+            for (u32 y = 0; y < kH; ++y)
+                for (u32 x = 0; x < kW; ++x)
+                    if (std::memcmp(&px[(y * kW + x) * 4], expected(x, y).data(), 4) != 0) ++bad;
+            CHECK(bad == 0, "texture cache, %s: %d pixels differ", what, bad);
+        };
+        const u64 c0 = tc.creates, u0 = tc.uploads, h0 = tc.hits;
+        r.Put(kTexture, mem0.data(), mem0.size());
+        r.Draw();
+        CHECK(r.Submit(gap), "texture cache (a): %s", gap.c_str());
+        shows("first draw", texel0);
+        CHECK(tc.creates == c0 + 1 && tc.uploads == u0 + 1 && tc.hits == h0, "first draw: one image made and uploaded (creates %llu, uploads %llu, hits %llu)",
+              (unsigned long long)(tc.creates - c0), (unsigned long long)(tc.uploads - u0), (unsigned long long)(tc.hits - h0));
+        r.Draw();
+        CHECK(r.Submit(gap), "texture cache (b): %s", gap.c_str());
+        shows("same bytes", texel0);
+        CHECK(tc.creates == c0 + 1 && tc.uploads == u0 + 1 && tc.hits == h0 + 1, "same bytes: reused, not uploaded");
+        r.Put(kTexture, mem1.data(), mem1.size());
+        r.Draw();
+        CHECK(r.Submit(gap), "texture cache (c): %s", gap.c_str());
+        shows("after a CPU write", texel1);
+        CHECK(tc.creates == c0 + 1 && tc.uploads == u0 + 2, "CPU write: uploaded again into the same image");
+        // (d) target 0 at the texture's address, cleared to (0, 51, 255, 128), then back to kTarget
+        r.Inc(0x0800, {u32(kTexture >> 32), u32(kTexture), kW * 4, kH, 0xD5, 1u << 12});
+        r.ClearValues(0.0f, 0.2f, 1.0f, 0.5f, 0, 0);
+        r.Inc(0x10F8, {0});
+        r.Inc(0x19D0, {0x3C});
+        r.Target(0xD5, true, kW * 4);
+        r.Draw();
+        CHECK(r.Submit(gap), "texture cache (d): %s", gap.c_str());
+        shows("a render target cleared at the texture", [](u32, u32) { return std::array<u8, 4>{0, 51, 255, 128}; });
+        // (e) eviction
+        const VkDeviceSize budget = tc.budget();
+        tc.set_budget(1);
+        const u64 e0 = tc.evictions;
+        auto tic2 = tic_tsc::Pitch(0x08, 2, kTexture + 0x8000, kW, kH, kW * 4);
+        r.Put(kTexture + 0x8000, mem1.data(), mem1.size());
+        r.Put(kTicPool + 5 * 32, tic2.w, 32);
+        r.Draw();
+        CHECK(r.Submit(gap), "texture cache (e): %s", gap.c_str());
+        shows("a second texture", texel1);
+        r.Put(kTexture, mem0.data(), mem0.size());
+        r.Put(kTicPool + 5 * 32, tic.w, 32);
+        const u64 c1 = tc.creates;
+        r.Draw();
+        CHECK(r.Submit(gap), "texture cache (e2): %s", gap.c_str());
+        shows("the first texture after eviction", texel0);
+        CHECK(tc.evictions >= e0 + 2 && tc.creates == c1 + 1 && tc.entries() == 1, "budget of one image: evicted and made again (evictions %llu, entries %zu)",
+              (unsigned long long)(tc.evictions - e0), tc.entries());
+        tc.set_budget(budget);
+    }
+    // Texture benchmark (NEXUS_BENCH only; printed, not checked): a 1024x1024 pitch RGBA8 texture
+    // (4 MiB) sampled into the 64x32 target, 20 submissions of one draw each, with the texture cache
+    // and without it (every draw converts and uploads the texture).
+    if (std::getenv("NEXUS_BENCH")) {
+        constexpr u64 kGpu4 = 0x400000000ull, kCpu4 = 0x30000000ull;
+        constexpr u32 TW = 1024, TH = 1024;
+        Rig r(&renderer);
+        texture_rig(r, tic_tsc::Pitch(0x08, 2, kGpu4, TW, TH, TW * 4), tic_tsc::Sampler(1, 1, 1));
+        auto big = std::make_shared<FlatMemory>(kCpu4, 4u << 20);
+        AddressSpace& as = *r.ch.address_space;
+        as.Reserve(4u << 20, 0x20000, 0, true, kGpu4);
+        as.Map(big, kCpu4, 4u << 20, 0x20000, 0, true, kGpu4);
+        std::vector<u8> tex(TW * TH * 4);
+        for (size_t i = 0; i < tex.size(); ++i) tex[i] = u8(i * 7);
+        big->Write(kCpu4, tex.data(), tex.size());
+        auto now = [] { return std::chrono::steady_clock::now(); };
+        auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        double per[2];
+        for (int on = 1; on >= 0; --on) {
+            renderer.set_texture_cache(on);
+            r.Draw();
+            CHECK(r.Submit(gap), "texture bench warm-up: %s", gap.c_str());
+            auto t0 = now();
+            for (int k = 0; k < 20; ++k) { r.Draw(); CHECK(r.Submit(gap), "texture bench: %s", gap.c_str()); }
+            per[on] = ms(t0, now()) / 20;
+        }
+        renderer.set_texture_cache(true);
+        std::printf("bench: 1024x1024 RGBA8 texture, one draw per submission: %.2f ms with the texture cache, %.2f ms without\n", per[1], per[0]);
+    }
     { // 12b: a cube map: six 16x16 faces of one colour each; the pixel program samples it at level zero in
       // the interpolated direction (attribute 1, the same at every vertex): every pixel shows that face
         using namespace shader_programs;

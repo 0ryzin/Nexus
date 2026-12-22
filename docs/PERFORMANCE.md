@@ -435,3 +435,19 @@ classification is per instruction.
 - These figures are lower than the surface-cache figures of 16 Dec 2026 for the same benchmark
   (2.5–3.1 ms). Machine load differs between sessions, which is why "before" was measured again
   here.
+
+## Texture cache (22 Dec 2026, NEXUS's own Vulkan renderer, measured)
+
+- **Setup.** `test_vk_renderer` with `NEXUS_BENCH=1`. A 1024x1024 pitch RGBA8 texture (4 MiB) is
+  sampled into a 64x32 target; 20 submissions of one draw each, after a warm-up draw. Lavapipe on
+  the 2-core Xeon VM; three runs in one session; cache on and off in the same run
+  (`set_texture_cache`).
+
+| | Without the texture cache | With it |
+|---|---|---|
+| Per draw (one per submission) | 4.41–4.93 ms | 0.98–1.29 ms |
+
+- **What it shows.** Without the cache each draw creates an image, converts 4 MiB into staging
+  and uploads it. With it, a draw reads and compares the 4 MiB and reuses the image.
+- **Not measured.** GPU hardware, where the upload crosses PCIe and the saving is expected to be
+  larger. Nothing has run on hardware yet.

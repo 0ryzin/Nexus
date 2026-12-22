@@ -22,12 +22,13 @@
 #include "gpu/vk/device.h"
 #include "gpu/vk/global_memory.h"
 #include "gpu/vk/surfaces.h"
+#include "gpu/vk/textures.h"
 
 namespace nexus::gpu::vk {
 
 class VulkanRenderer final : public Renderer, public AccessObserver {
 public:
-    explicit VulkanRenderer(Device& device) : dev_(device), view_(device), surfaces_(device) {}
+    explicit VulkanRenderer(Device& device) : dev_(device), view_(device), surfaces_(device), textures_(device) {}
     ~VulkanRenderer() override;
     std::string Draw(const DrawCall& draw, AddressSpace& as) override;
     std::string Clear(const ClearCall& clear, AddressSpace& as) override;
@@ -37,6 +38,9 @@ public:
     bool BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size) override;
     void Destroyed(AddressSpace& as) override;
     const SurfaceCache& surface_cache() const { return surfaces_; }
+    TextureCache& texture_cache() { return textures_; }
+    // NEXUS_VK_TEXTURE_CACHE=0 turns the texture cache off (every operation uploads its textures)
+    void set_texture_cache(bool on) { if (!on) textures_.Clear(); texture_cache_on_ = on; }
     const std::string& last_flush_error() const { return flush_error_; }
     u64 batches() const { return dev_.batches(); }
 
@@ -64,6 +68,9 @@ private:
     Device& dev_;
     GuestMemoryView view_;
     SurfaceCache surfaces_;
+    TextureCache textures_; // sampled textures kept between operations (gpu/vk/textures.h)
+    bool texture_cache_on_ = TextureCacheDefault();
+    static bool TextureCacheDefault();
     std::set<AddressSpace*> observed_;
     std::string flush_error_;
     std::map<std::vector<u64>, Pipeline> pipelines_;

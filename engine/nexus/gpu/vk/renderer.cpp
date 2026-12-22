@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 
 #include "gpu/block_linear.h"
@@ -167,6 +168,11 @@ VkRenderPass VulkanRenderer::RenderPass(const SurfaceSet& s, std::string& why) {
     return pass;
 }
 
+bool VulkanRenderer::TextureCacheDefault() {
+    const char* e = std::getenv("NEXUS_VK_TEXTURE_CACHE");
+    return !(e && e[0] == '0');
+}
+
 void VulkanRenderer::Attach(AddressSpace& as) {
     if (as.access_observer() == this) return;
     as.SetAccessObserver(this);
@@ -198,12 +204,14 @@ bool VulkanRenderer::BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size) {
 
 void VulkanRenderer::Destroyed(AddressSpace& as) {
     surfaces_.Forget(as.id());
+    textures_.Forget(as.id());
     observed_.erase(&as);
 }
 
 VulkanRenderer::~VulkanRenderer() {
     std::string why;
     dev_.Flush(why); // recorded work finishes before the pipelines and caches go
+    textures_.Clear();
     for (AddressSpace* as : observed_) as->SetAccessObserver(nullptr);
     for (auto& [key, p] : pipelines_) Destroy(p);
     for (auto& [key, p] : compute_pipelines_) Destroy(p);
@@ -598,7 +606,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             if (d.stages[j].shader->cbufs_used >> i & 1) cbufs.push_back({j * 18 + i, VkStage(d.stages[j].stage), &d.stages[j].cbufs[i]});
 
     // ---- textures and samplers: handle -> TIC and TSC indices -> descriptors -> plans ----
-    TextureSet texset(dev_);
+    TextureSet texset(dev_, texture_cache_on_ ? &textures_ : nullptr, as.id());
     for (u32 j : slots)
         if (std::string e = texset.Add(*d.stages[j].shader, VkStage(d.stages[j].stage), d.regs, d.stages[j].cbufs.data(), as); !e.empty())
             return "renderer: " + e;
@@ -1024,7 +1032,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
 
     // resources
     std::string why;
-    TextureSet texset(dev_);
+    TextureSet texset(dev_, texture_cache_on_ ? &textures_ : nullptr, as.id());
     if (std::string e = texset.Add(sh, VK_SHADER_STAGE_COMPUTE_BIT, c.regs, c.cbufs.data(), as, c.sampler_via_header ? 1 : 0); !e.empty())
         return "renderer: " + e;
     GlobalWindows gw(dev_, &view_);

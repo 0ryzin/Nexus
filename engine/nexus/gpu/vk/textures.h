@@ -15,9 +15,60 @@
 
 namespace nexus::gpu::vk {
 
+// Textures kept on the device between draws and launches. Each entry is one image for one piece
+// of guest memory (address space, address, format, type, size, levels, layers) with a copy of the
+// guest bytes it was made from. A draw reads the texture's guest memory as before (the read writes
+// back render targets first, gpu/vk/surfaces.h) and compares it with that copy: the same bytes
+// reuse the image, with no conversion, staging or upload; different bytes are uploaded again into
+// the same image. So a change by the CPU, a copy, a compute shader or a render target is always
+// seen, and nothing depends on tracking writes. Views (swizzle, levels, view type) are kept per
+// entry. Least recently used entries go when the images pass `budget` bytes. Original NEXUS code.
+class TextureCache {
+public:
+    struct Entry {
+        std::vector<u64> key;
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkDeviceSize bytes = 0;
+        std::vector<u8> shadow;           // the guest bytes the image holds
+        bool initialised = false;         // has been uploaded at least once (layout SHADER_READ_ONLY)
+        std::map<std::vector<u64>, VkImageView> views;
+        u64 last_use = 0;
+    };
+    explicit TextureCache(Device& dev, VkDeviceSize budget = VkDeviceSize{512} << 20) : dev_(dev), budget_(budget) {}
+    ~TextureCache();
+    TextureCache(const TextureCache&) = delete;
+    TextureCache& operator=(const TextureCache&) = delete;
+
+    static std::vector<u64> Key(u64 as_id, const TexturePlan& p);
+    Entry* Find(const std::vector<u64>& key);
+    // A new entry, after making room (entries used in operation `tick` are kept).
+    Entry* Insert(std::vector<u64> key, u64 tick);
+    void Erase(const std::vector<u64>& key);
+    void Forget(u64 as_id);    // an address space has gone
+    void Clear();
+    u64 Tick() { return ++tick_; }
+
+    u64 hits = 0, uploads = 0, creates = 0, evictions = 0;
+    size_t entries() const { return entries_.size(); }
+    VkDeviceSize bytes() const { return bytes_; }
+    void Account(Entry& e, VkDeviceSize b) { e.bytes = b; bytes_ += b; }
+    VkDeviceSize budget() const { return budget_; }
+    void set_budget(VkDeviceSize b) { budget_ = b; }
+
+private:
+    void Release(Entry& e);
+    Device& dev_;
+    VkDeviceSize budget_, bytes_ = 0;
+    u64 tick_ = 0;
+    std::map<std::vector<u64>, Entry> entries_;
+};
+
 class TextureSet {
 public:
-    explicit TextureSet(Device& dev) : dev_(dev) {}
+    // With a cache, images come from it and stay there (see TextureCache); without, they are made
+    // for this operation and destroyed with it.
+    explicit TextureSet(Device& dev, TextureCache* cache = nullptr, u64 as_id = 0) : dev_(dev), cache_(cache), as_id_(as_id) {}
     ~TextureSet() { Destroy(); }
     TextureSet(const TextureSet&) = delete;
     TextureSet& operator=(const TextureSet&) = delete;
@@ -48,8 +99,15 @@ private:
         VkImageView view = VK_NULL_HANDLE;
         VkSampler sampler = VK_NULL_HANDLE;
         VkDeviceSize staging_offset = 0;
+        bool upload = true;   // the image's contents are uploaded in RecordUpload
+        bool cached = false;  // the image and view belong to the cache
+        bool initialised = false; // a cached image already in SHADER_READ_ONLY_OPTIMAL
+        std::vector<u8> guest;    // read in Create, for the upload
     };
     Device& dev_;
+    TextureCache* cache_;
+    u64 as_id_;
+    bool recorded_ = false;
     std::vector<Tex> texs_;
     Device::Buffer staging_;
 };

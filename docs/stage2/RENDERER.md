@@ -240,7 +240,36 @@ block sizes).
   - The renderer detaches from the address spaces when it is destroyed.
 - **Copies.** Block-linear copies move 16-byte runs (contiguous inside a GOB) instead of single
   pixels.
-- **Not cached yet:** textures (uploaded for every operation).
+- **Textures** are cached separately: see "Texture cache" below.
+
+### Texture cache (since 22 Dec 2026)
+
+`TextureCache` (`gpu/vk/textures.h`), owned by the renderer, keeps sampled textures as device
+images between draws and compute launches.
+- **Key.** One entry per piece of guest memory and its storage: the address space, address,
+  Vulkan format, image type, cube and depth flags, the header's components and tiling, and each
+  level's offset, size, pitch or block shape. Views (swizzle, view type, levels) are kept per
+  entry, so two headers over the same memory share one image.
+- **Validity by content, not by write tracking.** Every operation still reads each texture's
+  guest bytes, exactly as before the cache. That read goes through the address space, so dirty
+  render targets over it are written back first (the surface cache), and work that uses guest
+  memory in place has been submitted. The bytes are compared with the copy the entry was made
+  from. If they are the same, the image is reused with no conversion, staging or upload. If not,
+  they are uploaded again into the same image, after a barrier that waits for earlier recorded
+  reads of it. A CPU write, a DMA or 2D copy, a compute store or a render target over the
+  texture is therefore always seen.
+- **Eviction.** The least recently used entries go once the images pass 512 MiB, never one in
+  use by the current operation. Destruction is deferred past the batches that sample them.
+- **Failure.** An operation that fails before its upload is recorded makes the entry forget the
+  bytes it claimed.
+- **Switch.** `NEXUS_VK_TEXTURE_CACHE=0` turns it off (every operation uploads).
+- **Tests.** Test 27 in `test_vk_renderer`: made and uploaded, reused, a CPU write uploaded
+  again into the same image, a render target cleared over the texture then sampled, and eviction
+  with a one-image budget. Mutation check: reusing the image without comparing the bytes fails
+  three checks.
+- **Measured:** `docs/PERFORMANCE.md` ("Texture cache").
+- **Still costs.** The compare reads the whole texture from guest memory every operation.
+  Skipping that read needs write tracking on guest pages, which is not done.
 
 ### Batching (since 17 Dec 2026)
 

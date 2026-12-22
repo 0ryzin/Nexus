@@ -43,6 +43,10 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   between some formats exactly. Drawing work is now sent to the graphics card in batches rather
   than one draw at a time. Anything the renderer cannot draw yet
   stops with a message naming it. Tested only on a software Vulkan driver.
+- **Textures now stay on the graphics card between draws.** A texture is uploaded again only
+  when its bytes in the game's memory change, including when the game draws into it. On the
+  software driver used for testing, a draw that samples a 4 MiB texture went from about 4.6 ms to
+  about 1.1 ms.
 - **NEXUS's engine can show its frames in a window.** Frames a program hands to the display now
   appear in a window on Linux (X11) and Windows, scaled to fit with black bars. The developer tool
   `nexus_run --window` shows them. Tested on Linux with a virtual X server and a software Vulkan
