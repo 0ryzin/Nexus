@@ -6,6 +6,7 @@
 // the difference (dropping or filling with silence, both counted). Original NEXUS code.
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <vector>
 
@@ -35,6 +36,8 @@ public:
     // Mixes `frames` frames and writes them to the sink (the timer calls it; tests may too).
     void Tick(u32 frames = kTickFrames);
     Sink& sink() { return *sink_; }
+    // The host's volume over the whole mix (0..2; the NEXUS app's 0-200 %), applied before clamping.
+    void set_gain(float g) { gain_ = g < 0 ? 0 : g > 2 ? 2 : g; }
     u64 frames_mixed() const { return mixed_; }
     u64 clipped() const { return clipped_; } // samples clamped to the 16-bit range
 
@@ -44,6 +47,7 @@ private:
     std::vector<i32> acc_;
     std::vector<i16> out_;
     bool started_ = false;
+    std::atomic<float> gain_{1.0f}; // set from the host's thread
     u64 mixed_ = 0, clipped_ = 0;
 };
 

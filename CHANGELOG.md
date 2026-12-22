@@ -47,6 +47,11 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   when its bytes in the game's memory change, including when the game draws into it. On the
   software driver used for testing, a draw that samples a 4 MiB texture went from about 4.6 ms to
   about 1.1 ms.
+- **The independent NEXUS engine can be chosen in NEXUS (testing).** NEXUS's own engine is now
+  built as an engine library NEXUS loads like its production engine. Settings › NEXUS Engine can
+  switch to it when the NEXUS folder includes it. It keeps its own save data, reads your keys,
+  and never changes the production engine's saves or settings. The production engine stays the
+  default and the fallback. It has not been tried with a game yet.
 - **NEXUS's engine has sound output.** Programs that use the Switch's simple audio output now
   play through PulseAudio or PipeWire (including on the Steam Deck), ALSA, or Windows' own audio
   system. Sound is timed by the emulated console's clock. Not yet tried on a machine with real

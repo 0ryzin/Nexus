@@ -116,6 +116,10 @@ type EmulatorSettings struct {
 	// Guide/Home button. A key that is one of the game's controls stays with the game.
 	HomeKey    string `json:"homeKey"`
 	HomeButton bool   `json:"homeButton"`
+	// IndependentEngine: games run on the independent NEXUS engine (Engine/independent), a testing
+	// build implemented by NEXUS itself, instead of the production engine. Off by default; takes
+	// effect when NEXUS starts. The production engine stays installed and is the fallback.
+	IndependentEngine bool `json:"independentEngine"`
 	// HomePaddles: back buttons that open NEXUS Home ("l4" "r4" "l5" "r5": a Steam Deck's back
 	// buttons, an Elite or Edge controller's paddles), where the controller reports them
 	HomePaddles []string `json:"homePaddles"`

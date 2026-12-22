@@ -30,6 +30,23 @@ public:
     // What the window system shows in the client area, as 0xAARRGGBB words (alpha undefined),
     // row by row; for tests. False where not supported.
     virtual bool ReadPixels(std::vector<u32>& out, u32& width, u32& height) { (void)out; (void)width; (void)height; return false; }
+    // The keyboard as a Switch controller, from the keys held in this window (KeyboardInput):
+    // HidNpadButton bits and the sticks (left x, y, right x, y; -32767..32767; up is positive).
+    void Input(u64& buttons, i32 sticks[4]) const;
+    // The window's native handle (HWND on Windows, the X window id elsewhere); 0 if none.
+    virtual uintptr_t Native() const { return 0; }
+
+protected:
+    // Keys as the window systems report them, translated to these (window_*.cpp).
+    enum Key : u32 { KUp, KDown, KLeft, KRight, KA, KB, KX, KY, KL, KR, KZL, KZR, KPlus, KMinus,
+                     KStickUp, KStickDown, KStickLeft, KStickRight, KCount };
+    void SetKey(Key k, bool down) { if (k < KCount) keys_[k] = down; }
+
+private:
+    bool keys_[KCount] = {};
 };
+
+// The default keyboard layout (docs/stage2/RENDERER.md, "Presenting frames"): arrows D-pad;
+// X A, Z B, S X, A Y; Q L, W R, 1 ZL, 2 ZR; Enter Plus, Backspace Minus; I/J/K/L the left stick.
 
 } // namespace nexus::host

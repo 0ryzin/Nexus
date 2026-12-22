@@ -431,6 +431,7 @@ RunResult Kernel::Run(u64 max_instructions) {
         if (ran) {
             cycles_ += round_max;
             idle_since_ = kNoDeadline;
+            if (pacer && !pacer(Ticks())) break;
             continue;
         }
         bool live = false;
@@ -455,6 +456,7 @@ RunResult Kernel::Run(u64 max_instructions) {
             return res;
         }
         cycles_ = std::max(cycles_, TicksToCyclesCeil(d)); // idle: jump to the next timer
+        if (pacer && !pacer(Ticks())) break;
     }
     res.kind = RunResult::InstructionLimit;
     return res;

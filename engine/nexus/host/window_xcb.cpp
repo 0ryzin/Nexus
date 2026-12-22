@@ -31,7 +31,7 @@ public:
         xcb_screen_t* screen = it.data;
         window_ = xcb_generate_id(conn_);
         const u32 mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
-        const u32 values[2] = {screen->black_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_EXPOSURE};
+        const u32 values[2] = {screen->black_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE | XCB_EVENT_MASK_FOCUS_CHANGE};
         xcb_create_window(conn_, XCB_COPY_FROM_PARENT, window_, screen->root, 0, 0, static_cast<u16>(w), static_cast<u16>(h), 0,
                           XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, mask, values);
         xcb_change_property(conn_, XCB_PROP_MODE_REPLACE, window_, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8, static_cast<u32>(title.size()), title.data());
@@ -60,6 +60,25 @@ public:
                 break;
             }
             case XCB_DESTROY_NOTIFY: closed_ = true; break;
+            case XCB_KEY_PRESS: case XCB_KEY_RELEASE: {
+                // X key codes of the evdev / libinput keymap that X servers and XWayland use
+                const auto* k = reinterpret_cast<xcb_key_press_event_t*>(e);
+                const bool down = (e->response_type & 0x7F) == XCB_KEY_PRESS;
+                switch (k->detail) {
+                case 111: SetKey(KUp, down); break;    case 116: SetKey(KDown, down); break;
+                case 113: SetKey(KLeft, down); break;  case 114: SetKey(KRight, down); break;
+                case 53: SetKey(KA, down); break;      case 52: SetKey(KB, down); break;   // X, Z
+                case 39: SetKey(KX, down); break;      case 38: SetKey(KY, down); break;   // S, A
+                case 24: SetKey(KL, down); break;      case 25: SetKey(KR, down); break;   // Q, W
+                case 10: SetKey(KZL, down); break;     case 11: SetKey(KZR, down); break;  // 1, 2
+                case 36: SetKey(KPlus, down); break;   case 22: SetKey(KMinus, down); break; // Return, BackSpace
+                case 31: SetKey(KStickUp, down); break;   case 45: SetKey(KStickDown, down); break; // I, K
+                case 44: SetKey(KStickLeft, down); break; case 46: SetKey(KStickRight, down); break; // J, L
+                default: break;
+                }
+                break;
+            }
+            case XCB_FOCUS_OUT: for (u32 i = 0; i < KCount; ++i) SetKey(static_cast<Key>(i), false); break;
             default: break;
             }
             std::free(e);
@@ -68,6 +87,7 @@ public:
         return !closed_;
     }
     void Size(u32& w, u32& h) const override { w = width_; h = height_; }
+    uintptr_t Native() const override { return window_; }
     VkResult CreateSurface(VkInstance instance, PFN_vkGetInstanceProcAddr gipa, VkSurfaceKHR* out) override {
         auto create = reinterpret_cast<PFN_vkCreateXcbSurfaceKHR>(gipa(instance, "vkCreateXcbSurfaceKHR"));
         if (!create) return VK_ERROR_EXTENSION_NOT_PRESENT;

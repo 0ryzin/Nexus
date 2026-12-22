@@ -53,6 +53,7 @@ public:
         w = static_cast<u32>(r.right - r.left);
         h = static_cast<u32>(r.bottom - r.top);
     }
+    uintptr_t Native() const override { return reinterpret_cast<uintptr_t>(hwnd_); }
     VkResult CreateSurface(VkInstance instance, PFN_vkGetInstanceProcAddr gipa, VkSurfaceKHR* out) override {
         auto create = reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(gipa(instance, "vkCreateWin32SurfaceKHR"));
         if (!create) return VK_ERROR_EXTENSION_NOT_PRESENT;
@@ -69,6 +70,24 @@ private:
             self->closed_ = true;
             return 0;
         }
+        if (self && (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP)) {
+            const bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            switch (wp) {
+            case VK_UP: self->SetKey(KUp, down); break;      case VK_DOWN: self->SetKey(KDown, down); break;
+            case VK_LEFT: self->SetKey(KLeft, down); break;  case VK_RIGHT: self->SetKey(KRight, down); break;
+            case 'X': self->SetKey(KA, down); break;         case 'Z': self->SetKey(KB, down); break;
+            case 'S': self->SetKey(KX, down); break;         case 'A': self->SetKey(KY, down); break;
+            case 'Q': self->SetKey(KL, down); break;         case 'W': self->SetKey(KR, down); break;
+            case '1': self->SetKey(KZL, down); break;        case '2': self->SetKey(KZR, down); break;
+            case VK_RETURN: self->SetKey(KPlus, down); break; case VK_BACK: self->SetKey(KMinus, down); break;
+            case 'I': self->SetKey(KStickUp, down); break;   case 'K': self->SetKey(KStickDown, down); break;
+            case 'J': self->SetKey(KStickLeft, down); break; case 'L': self->SetKey(KStickRight, down); break;
+            default: break;
+            }
+            return 0;
+        }
+        if (self && msg == WM_KILLFOCUS)
+            for (u32 i = 0; i < KCount; ++i) self->SetKey(static_cast<Key>(i), false);
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     HINSTANCE instance_ = nullptr;

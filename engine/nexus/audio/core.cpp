@@ -33,8 +33,9 @@ void AudioCore::Tick(u32 frames) {
         ++i;
     }
     out_.resize(acc_.size());
+    const float gain = gain_.load(std::memory_order_relaxed);
     for (size_t i = 0; i < acc_.size(); ++i) {
-        const i32 v = acc_[i];
+        const i32 v = gain == 1.0f ? acc_[i] : static_cast<i32>(acc_[i] * gain);
         if (v > 32767 || v < -32768) ++clipped_;
         out_[i] = static_cast<i16>(std::clamp(v, -32768, 32767));
     }

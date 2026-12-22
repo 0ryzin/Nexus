@@ -1231,8 +1231,29 @@ func (e *Emulator) Status() map[string]any {
 	return map[string]any{
 		"installed": ok, "problem": why, "checking": checking, "dataDir": e.DataDir(), "keys": e.KeysPresent(),
 		"firmware": e.FirmwarePresent(), "vcRuntime": vcRuntimeAvailable(e.Builds.ActiveDir()), "vulkan": vulkanLoaderPresent(), "state": e.State(),
-		"inputProfiles": e.InputProfiles(), "volume": e.Volume(),
+		"inputProfiles": e.InputProfiles(), "volume": e.Volume(), "independent": e.independentStatus(),
 	}
+}
+
+// independentStatus describes the independent NEXUS engine for Settings › NEXUS Engine: whether
+// this NEXUS has it, whether it is chosen, whether it is the one loaded now (a change takes effect
+// when NEXUS starts again), its version and any problem with its files.
+func (e *Emulator) independentStatus() map[string]any {
+	b := e.Builds
+	st := map[string]any{"present": b.IndependentPresent(), "selected": e.app.Settings.Get().Emulator.IndependentEngine}
+	if !b.IndependentPresent() {
+		return st
+	}
+	m, err := verifyBuild(b.IndependentDir())
+	st["version"] = m.Version
+	if err != nil {
+		st["problem"] = err.Error()
+	}
+	e.mu.Lock()
+	st["inUse"] = e.host != nil && e.hostDir == b.IndependentDir()
+	st["loaded"] = e.host != nil
+	e.mu.Unlock()
+	return st
 }
 
 // nexusLaunchError turns what the engine reports into a NEXUS message. The engine's own text

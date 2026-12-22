@@ -4922,6 +4922,15 @@ async function renderEngine(p) {
   if (info.renderers?.length) p.append(infoRow('Renderers', info.renderers.join(', ')));
   if (info.components?.length) p.append(rowButton('Engine components and licences', { value: String(info.components.length), sub: 'Open-source projects built into the engine.', onClick: () => alertDlg('Engine components', info.components.join('\n') + '\n\nThe engine is free software under the GPL-3.0-or-later. Licence texts and the source code offer are in the Licences folder.') }));
 
+  const ind = e.independent || {};
+  if (ind.present) {
+    p.append(h('h3', {}, 'Independent NEXUS engine (testing)'));
+    p.append(h('p', { class: 'note' }, 'NEXUS\u2019s own engine, implemented independently, for testing. It is not yet compatible with most games: when it reaches something it does not support, the game stops and the message names it. It has its own save data and SD card (in the data folder\u2019s "independent" folder), reads your keys, and never changes the production engine\u2019s saves, NAND or settings. The production engine stays installed; switch back here at any time.'));
+    p.append(rowToggle('Use the independent engine for games', !!ind.selected, async v => { await saveSettings({ emulator: { independentEngine: v } }); toast(v ? 'The independent engine is used after NEXUS restarts.' : 'The production engine is used after NEXUS restarts.', I.info); p.replaceChildren(); renderEngine(p); },
+      `Version ${ind.version || '?'}. Takes effect when NEXUS starts again.` + (ind.inUse ? ' In use now.' : ind.loaded ? ' Not in use now.' : '')));
+    if (ind.problem) p.append(h('p', { class: 'note warn' }, 'The independent engine\u2019s files are damaged or incomplete: ' + ind.problem));
+  }
+
   p.append(h('h3', {}, 'Engine builds'));
   const builds = e.builds || [];
   p.append(h('p', { class: 'note' }, 'The NEXUS engine comes inside the NEXUS folder (Engine) and is updated together with NEXUS — nothing to install. Developers can add other engine builds here; the included engine is always kept and you can switch back to it.'));

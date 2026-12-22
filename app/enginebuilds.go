@@ -108,8 +108,25 @@ func (b *EngineBuilds) ActiveVersionLabel() string {
 	return v
 }
 
-// ActiveDir is the folder of the engine in use ("" when none).
+// IndependentDir is where the independent NEXUS engine ships inside the NEXUS folder (testing builds).
+func (b *EngineBuilds) IndependentDir() string { return filepath.Join(b.Root(), "independent") }
+
+// IndependentPresent says whether this NEXUS folder has the independent engine.
+func (b *EngineBuilds) IndependentPresent() bool {
+	return fileExists(filepath.Join(b.IndependentDir(), engineLibName))
+}
+
+// independentSelected: the user chose the independent engine and this NEXUS has it.
+func (b *EngineBuilds) independentSelected() bool {
+	return b.e != nil && b.e.app != nil && b.e.app.Settings != nil && b.e.app.Settings.Get().Emulator.IndependentEngine && b.IndependentPresent()
+}
+
+// ActiveDir is the folder of the engine in use ("" when none): the independent engine when it is
+// chosen and present, otherwise the production engine build that is active.
 func (b *EngineBuilds) ActiveDir() string {
+	if b.independentSelected() {
+		return b.IndependentDir()
+	}
 	switch v := b.activeVersion(); v {
 	case "":
 		return ""
