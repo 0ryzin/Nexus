@@ -173,6 +173,18 @@ std::string GlobalWindows::Add(const shader::CompiledShader& sh, const ConstantB
     return {};
 }
 
+std::string GlobalWindows::AddImages(const shader::CompiledShader& sh, const std::vector<u32>& records, AddressSpace& as) {
+    for (u32 k : sh.global_images) {
+        const u32* w = &records.at(size_t{k} * shader::ir::kImageWords);
+        const u64 addr = u64{w[shader::ir::ImgAddrLo]} | u64{w[shader::ir::ImgAddrHi]} << 32;
+        u64 base = 0;
+        const AddressSpace::Mapping* m = as.Find(addr, &base);
+        if (!m) return "a storage image at " + Hex(addr) + " is in unmapped GPU memory";
+        ranges_.push_back({base, m->size, {}});
+    }
+    return {};
+}
+
 std::string GlobalWindows::Create(AddressSpace& as) {
     if (!used_) return {};
     if (view_) return view_->Prepare(as);

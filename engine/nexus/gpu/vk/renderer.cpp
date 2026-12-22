@@ -18,6 +18,7 @@
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
 #include "gpu/vk/formats.h"
+#include "gpu/storage_image.h"
 #include "gpu/vk/global_memory.h"
 #include "gpu/vk/limits.h"
 #include "gpu/vk/textures.h"
@@ -27,6 +28,30 @@
 namespace nexus::gpu::vk {
 
 namespace {
+
+// The storage image records of one program (gpu/storage_image.h), in a uniform buffer of their own.
+struct ImageBlock {
+    u32 binding = 0;
+    VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    std::vector<u32> words;
+    Device::Buffer buffer;
+    VkDescriptorBufferInfo info{};
+    // The descriptor write points at `info`: the block must stay where it is until the update.
+    bool Write(Device& dev, VkDescriptorSet set, std::vector<VkWriteDescriptorSet>& writes, std::string& why) {
+        const VkDeviceSize bytes = words.size() * 4;
+        if (!dev.CreateBuffer(bytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true, buffer, why)) return false;
+        std::memcpy(buffer.map, words.data(), bytes);
+        info = {buffer.buffer, 0, bytes};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = set;
+        w.dstBinding = binding;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        w.pBufferInfo = &info;
+        writes.push_back(w);
+        return true;
+    }
+};
 
 constexpr u32 kCbufBytes = 65536; // the shaders declare 4096 x vec4 per constant buffer
 
@@ -356,7 +381,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         for (u32 j : slots) {
             const shader::CompiledShader& sh = *d.stages[j].shader;
             StageResources r;
-            r.uniform_buffers = static_cast<u32>(std::popcount(sh.cbufs_used));
+            r.uniform_buffers = static_cast<u32>(std::popcount(sh.cbufs_used)) + !sh.images.empty();
             r.storage_buffers = sh.uses_global ? 1 : 0;
             r.textures = static_cast<u32>(sh.textures.size());
             if (std::string e = CheckStageResources(kStageName[j], r, caps.limits); !e.empty()) return "renderer: " + e;
@@ -765,6 +790,18 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         gbindings.push_back({sh.iface.global_table_binding, VkStage(d.stages[j].stage)});
         if (std::string e = gw.Add(sh, d.stages[j].cbufs.data(), as); !e.empty()) return "renderer: " + e;
     }
+    // ---- storage images: their records, a uniform buffer for each stage that has some ----
+    std::vector<ImageBlock> images;
+    for (u32 j : slots) {
+        const shader::CompiledShader& sh = *d.stages[j].shader;
+        if (sh.images.empty()) continue;
+        ImageBlock b;
+        b.binding = sh.iface.image_binding;
+        b.stage = VkStage(d.stages[j].stage);
+        if (std::string e = ImageRecords(sh, d.regs, d.stages[j].cbufs.data(), as, b.words); !e.empty()) return "renderer: " + e;
+        if (std::string e = gw.AddImages(sh, b.words, as); !e.empty()) return "renderer: " + e;
+        images.push_back(std::move(b));
+    }
     const bool global_writes = gw.writes();
 
     // ---- pipeline (cached by everything it is built from) ----
@@ -804,6 +841,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         std::vector<VkDescriptorSetLayoutBinding> lb;
         for (const Cbuf& c : cbufs) lb.push_back({c.binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, static_cast<VkShaderStageFlags>(c.stage), nullptr});
         texset.AddLayoutBindings(lb);
+        for (const ImageBlock& b : images) lb.push_back({b.binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, static_cast<VkShaderStageFlags>(b.stage), nullptr});
         for (auto [binding, stage] : gbindings) lb.push_back({binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, static_cast<VkShaderStageFlags>(stage), nullptr});
         VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         sl.bindingCount = static_cast<u32>(lb.size());
@@ -916,6 +954,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         dev_.DestroyBuffer(vertices);
         dev_.DestroyBuffer(uniforms);
         dev_.DestroyBuffer(index_buffer);
+        for (ImageBlock& b : images) dev_.DestroyBuffer(b.buffer);
         gw.Destroy();
         texset.Destroy();
     };
@@ -957,7 +996,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         }
     }
     {
-        VkDescriptorPoolSize ps[4] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, std::max<u32>(1, static_cast<u32>(cbufs.size()))},
+        VkDescriptorPoolSize ps[4] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, std::max<u32>(1, static_cast<u32>(cbufs.size() + images.size()))},
                                       {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, std::max<u32>(1, static_cast<u32>(texset.size()))},
                                       {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, std::max<u32>(1, static_cast<u32>(gbindings.size()))},
                                       {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, std::max<u32>(1, texset.buffers())}};
@@ -986,6 +1025,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     }
     std::vector<VkDescriptorImageInfo> image_infos;
     texset.AddWrites(set, image_infos, writes);
+    for (ImageBlock& b : images)
+        if (!b.Write(dev_, set, writes, why)) return fail(why);
     // the global memory table (layout in gpu/vk/global_memory.h)
     VkDescriptorBufferInfo table_info{};
     if (!gbindings.empty()) {
@@ -1039,8 +1080,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         if (global_writes) { // the programs' stores, visible to the host once the submission is done
             VkMemoryBarrier gb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             gb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            gb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-            f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &gb, 0, nullptr, 0, nullptr);
+            gb.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &gb, 0, nullptr, 0, nullptr);
         }
     }, why);
     if (!ok) return fail(why);
@@ -1180,7 +1221,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
         shape.shared_bytes = sh.iface.compute_shared_bytes;
         if (std::string e = CheckComputeShape(shape, caps.limits); !e.empty()) return "renderer: " + e;
         StageResources res;
-        res.uniform_buffers = static_cast<u32>(std::popcount(sh.cbufs_used & 0xFFu));
+        res.uniform_buffers = static_cast<u32>(std::popcount(sh.cbufs_used & 0xFFu)) + !sh.images.empty();
         res.storage_buffers = sh.uses_global ? 1 : 0;
         res.textures = static_cast<u32>(sh.textures.size());
         if (std::string e = CheckStageResources("compute program", res, caps.limits); !e.empty()) return "renderer: " + e;
@@ -1199,7 +1240,9 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
             if (sh.cbufs_used >> i & 1) lb.push_back({sh.iface.cbuf_binding_base + i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         if (sh.uses_global) lb.push_back({sh.iface.global_table_binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         for (u32 r = 0; r < sh.textures.size(); ++r)
-            lb.push_back({sh.iface.texture_binding_base + r, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+            lb.push_back({sh.iface.texture_binding_base + r, sh.iface.texture_buffer.count(sh.textures[r].first) ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        if (!sh.images.empty()) lb.push_back({sh.iface.image_binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         sl.bindingCount = static_cast<u32>(lb.size());
         sl.pBindings = lb.data();
@@ -1234,11 +1277,18 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
         return "renderer: " + e;
     GlobalWindows gw(dev_, &view_);
     if (std::string e = gw.Add(sh, c.cbufs.data(), as); !e.empty()) return "renderer: " + e;
+    ImageBlock images;
+    images.binding = sh.iface.image_binding;
+    if (!sh.images.empty()) {
+        if (std::string e = ImageRecords(sh, c.regs, c.cbufs.data(), as, images.words); !e.empty()) return "renderer: " + e;
+        if (std::string e = gw.AddImages(sh, images.words, as); !e.empty()) return "renderer: " + e;
+    }
     Device::Buffer uniforms;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     auto cleanup = [&] {
         if (pool) dev_.Defer([&f, device, pool] { f.vkDestroyDescriptorPool(device, pool, nullptr); }); // after the batch
         dev_.DestroyBuffer(uniforms);
+        dev_.DestroyBuffer(images.buffer);
         gw.Destroy();
         texset.Destroy();
     };
@@ -1261,7 +1311,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     }
     if (std::string e = gw.Create(as); !e.empty()) return fail(e);
     if (std::string e = texset.Create(as, samplers_); !e.empty()) return fail(e);
-    VkDescriptorPoolSize ps[4] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, std::max<u32>(1, static_cast<u32>(slots.size()))}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
+    VkDescriptorPoolSize ps[4] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, static_cast<u32>(slots.size()) + 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
                                   {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, std::max<u32>(1, static_cast<u32>(texset.size()))},
                                   {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, std::max<u32>(1, texset.buffers())}};
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -1299,6 +1349,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     }
     std::vector<VkDescriptorImageInfo> image_infos;
     texset.AddWrites(set, image_infos, writes);
+    if (!sh.images.empty() && !images.Write(dev_, set, writes, why)) return fail(why);
     if (!writes.empty()) f.vkUpdateDescriptorSets(device, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
     std::string record_error;
     const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
@@ -1311,8 +1362,9 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
         }
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        // the host, and the programs of later recorded work (which reach the same memory in place)
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     }, why);
     if (!ok) return fail(why);
     if (!record_error.empty()) return fail(record_error);

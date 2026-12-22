@@ -30,7 +30,7 @@ enum SpvOp : u32 {
     OpSwitch = 251, OpKill = 252, OpReturn = 253,
     OpTypeImage = 25, OpTypeSampledImage = 27, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88,
     OpImageSampleDrefImplicitLod = 89, OpImageSampleDrefExplicitLod = 90, OpImageFetch = 95, OpImageGather = 96,
-    OpImageDrefGather = 97, OpImage = 100, OpImageQuerySizeLod = 103, OpImageQuerySize = 104, OpImageQueryLevels = 106,
+    OpImageDrefGather = 97, OpImage = 100, OpImageQuerySizeLod = 103, OpImageQuerySize = 104, OpImageQueryLod = 105, OpImageQueryLevels = 106,
     OpConstantComposite = 44, OpConstantNull = 46, OpFunctionParameter = 55, OpFunctionCall = 57, OpUConvert = 113, OpConvertUToPtr = 120, OpISub = 130,
     OpAtomicExchange = 229, OpAtomicIAdd = 234, OpAtomicSMin = 236, OpAtomicUMin = 237, OpAtomicSMax = 238, OpAtomicUMax = 239,
     OpAtomicAnd = 240, OpAtomicOr = 241, OpAtomicXor = 242, OpReturnValue = 254, OpEmitVertex = 218, OpFSub = 131, OpEndPrimitive = 219, OpControlBarrier = 224, OpMemoryBarrier = 225, OpAtomicLoad = 227, OpAtomicCompareExchange = 230, OpGroupNonUniformAll = 334, OpGroupNonUniformAny = 335, OpGroupNonUniformAllEqual = 336, OpUMulExtended = 151, OpSMulExtended = 152, OpDPdxFine = 210, OpDPdyFine = 211,
@@ -152,9 +152,15 @@ public:
         }
         DeclareCbufs();
         DeclareTextures();
+        DeclareImages();
         for (auto [handle, b] : p_.textures)
             if (b.shadow && iface_.texture_kind.count(handle) && iface_.texture_kind.at(handle) != AttrType::Float) {
                 r.error = "depth-compare sampling of an integer texture";
+                return r;
+            }
+        for (const ir::TexInfo& t : p_.tex)
+            if (t.half && iface_.texture_kind.count(t.handle) && iface_.texture_kind.at(t.handle) != AttrType::Float) {
+                r.error = "half-precision results from an integer texture";
                 return r;
             }
         for (const ir::TexInfo& t : p_.tex)
@@ -419,7 +425,7 @@ public:
             if (b.dim == ir::TexDim::D1) caps_.insert(CapSampled1D);
             if (b.dim == ir::TexDim::Cube && b.array) caps_.insert(CapSampledCubeArray);
         }
-        for (const ir::TexInfo& t : p_.tex) if (t.kind == ir::TexKind::QuerySize) caps_.insert(CapImageQuery);
+        for (const ir::TexInfo& t : p_.tex) if (t.kind == ir::TexKind::QuerySize || t.kind == ir::TexKind::QueryLod) caps_.insert(CapImageQuery);
     }
     u32 Vector(u32 scalar, const std::vector<u32>& c) {
         if (c.size() == 1) return c[0];
@@ -478,6 +484,7 @@ public:
     u32 Texture(const ir::Inst& in) {
         Module& m = m_;
         const ir::TexInfo& t = p_.tex.at(in.imm);
+        if (t.image >= 0) return RecordSize(t, val_.at(in.args[t.lod_arg]));
         const auto [var, img_t, si_t, comp_t, integer] = tex_var_.at(t.handle);
         const u32 ft = m.F32(), it = m.I32(), v4f = m.Vec(ft, 4);
         // an integer image's texels: read as a vector of its component type, kept as bits
@@ -552,6 +559,10 @@ public:
         }
         std::vector<u32> c;
         for (u32 k = 0; k < nc; ++k) c.push_back(A(static_cast<int>(k)));
+        if (t.kind == ir::TexKind::QueryLod) {
+            const u32 q = OpV(OpImageQueryLod, m.Vec(ft, 2), {si, Vector(ft, c)});
+            return Op(OpCompositeConstruct, v4f, {Op(OpCompositeExtract, ft, {q, 0}), Op(OpCompositeExtract, ft, {q, 1}), m.ConstF(0.0f), m.ConstF(0.0f)});
+        }
         if (t.array_arg >= 0) c.push_back(Op(OpConvertUToF, ft, {A(t.array_arg)}));
         const u32 coord = Vector(ft, c);
         if (t.kind == ir::TexKind::Gather) {
@@ -590,6 +601,43 @@ public:
             return Op(OpCompositeConstruct, v4f, {d, m.ConstF(0.0f), m.ConstF(0.0f), m.ConstF(0.0f)});
         }
         return texels(implicit ? OpImageSampleImplicitLod : OpImageSampleExplicitLod, args);
+    }
+
+    // ---- storage images: their records ------------------------------------------------------------
+    void DeclareImages() {
+        if (p_.images.empty()) return;
+        Module& m = m_;
+        const u32 arr = m.Array(m.Vec(m.U32(), 4), static_cast<u32>(p_.images.size()) * ir::kImageWords / 4), st = m.Struct({arr}, 0x3000);
+        m.Put(m.decorations, OpDecorate, {arr, DecArrayStride, 16});
+        m.Put(m.decorations, OpDecorate, {st, DecBlock});
+        m.Put(m.decorations, OpMemberDecorate, {st, 0, DecOffset, 0});
+        image_var_ = m.Id();
+        m.Put(m.decorations, OpDecorate, {image_var_, DecDescriptorSet, 0});
+        m.Put(m.decorations, OpDecorate, {image_var_, DecBinding, stage_ == SpirvStage::TestCompute ? 65u : iface_.image_binding});
+        m.Put(m.globals, OpVariable, {m.Ptr(ScUniform, st), image_var_, ScUniform});
+    }
+    u32 ImageWord(u32 use, u32 word) {
+        Module& m = m_;
+        return Op(OpLoad, m.U32(), {Op(OpAccessChain, m.Ptr(ScUniform, m.U32()), {image_var_, m.ConstU(0), m.ConstU(use * 4 + word / 4), m.ConstU(word % 4)})});
+    }
+    // The size of an image the program does not sample, from its record (gpu/vk/images.h).
+    u32 RecordSize(const ir::TexInfo& t, u32 lod) {
+        Module& m = m_;
+        const u32 ut = m.U32(), ft = m.F32(), use = static_cast<u32>(t.image);
+        auto level = [&](u32 v) {
+            const u32 s = Op(OpSelect, ut, {Op(OpULessThan, m.Bool(), {lod, m.ConstU(32)}), lod, m.ConstU(31)});
+            const u32 x = Op(OpShiftRightLogical, ut, {v, s});
+            return Op(OpSelect, ut, {Op(OpIEqual, m.Bool(), {x, m.ConstU(0)}), m.ConstU(1), x});
+        };
+        // the height and depth are 0 where the image has none; bit 31 of the depth: slices, halved at each level
+        auto none = [&](u32 v, u32 x) { return Op(OpSelect, ut, {Op(OpIEqual, m.Bool(), {v, m.ConstU(0)}), m.ConstU(0), x}); };
+        const u32 w = ImageWord(use, ir::ImgQueryWidth), h = ImageWord(use, ir::ImgQueryHeight), d = ImageWord(use, ir::ImgQueryDepth);
+        const u32 count = Op(OpBitwiseAnd, ut, {d, m.ConstU(0x7FFFFFFFu)});
+        const u32 slices = Op(OpINotEqual, m.Bool(), {count, d});
+        const u32 depth = Op(OpSelect, ut, {slices, level(count), count});
+        u32 c[4] = {level(w), none(h, level(h)), depth, ImageWord(use, ir::ImgQueryLevels)};
+        for (u32& x : c) x = Op(OpBitcast, ft, {x});
+        return Op(OpCompositeConstruct, m.Vec(ft, 4), {c[0], c[1], c[2], c[3]});
     }
 
     // ---- global memory ---------------------------------------------------------------------------
@@ -988,7 +1036,7 @@ private:
     u32 vertex_id_ = 0, instance_id_ = 0, position_ = 0, point_size_ = 0, clip_var_ = 0, frag_coord_ = 0, sample_mask_ = 0, frag_depth_ = 0;
     u32 tess_outer_[2] = {}, tess_inner_[2] = {}, tess_coord_ = 0; // [0] input, [1] output
     std::map<u32, u32> patch_var_;
-    u32 global_table_ = 0, translate_fn_ = 0;
+    u32 global_table_ = 0, translate_fn_ = 0, image_var_ = 0;
     std::map<u64, u32> const64_;
     struct TexVar { u32 var, image_type, sampled_type, component_type; bool integer; }; // sampled_type 0: a texel buffer
     std::map<u32, TexVar> tex_var_;
@@ -1321,6 +1369,7 @@ private:
                 break;
             }
             case O::GetSpecial: v = Special(in.imm); break;
+            case O::ImageParam: v = ImageWord(in.imm >> 4, in.imm & 15); break;
             // an address in no range goes to the scratch area: stores there are dropped, and loads and
             // atomics there give 0 (the scratch area is never read back)
             case O::GlobalLoad: {

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "gpu/gpu.h"
+#include "gpu/shader/ir_interp.h"
 #include "memory/address_space.h"
 #include "gpu/block_linear.h"
 #include "gpu/vk/renderer.h"
@@ -1525,6 +1526,87 @@ int main() {
             CHECK(badi == 0, "texture buffer R32 UINT: %d elements differ", badi);
             Rig rc(&renderer);
             CHECK(!run(rc, tic) && gap.find("texture 5") != std::string::npos, "a 1D fetch of a 2D texture refused: %s", gap.c_str());
+        }
+        // 22d: storage images. 64x32 threads: each loads its texel of image 3 (RGBA8 UNORM), stores it to
+        // layer 1 of image 4 (an RGBA16F array, formatted), stores a byte x + y to image 6 (R8, raw), and
+        // adds x to the one texel of image 5 (R32 UINT) through a handle read from c[0][0x20]; then the size
+        // of image 4 (TXQ) to a buffer. A second launch in the same submission reads image 4 back as raw
+        // 64-bit texels and writes them to a pitch image: it must see the first one's stores.
+        {
+            using namespace shader_asm;
+            const auto ldc = [](u32 rd, u32 off) { return shader_programs::Ldc(rd, 0, off); };
+            const u64 xy[6] = {s2r(0, 0x21), s2r(1, 0x22), s2r(2, 0x25), s2r(3, 0x26), R(0x5c18, 0, 2, 0) | (u64{3} << 39), R(0x5c18, 1, 3, 1) | (u64{3} << 39)};
+            Asm one;
+            for (u64 w : xy) one.Emit(w);
+            one.Emit(SuldP(4, 0, 3, HandleImm(3)));
+            one.Mov32i(2, 1);                                                    // the layer
+            one.Emit(SustP(4, 0, 4, HandleImm(4)));
+            one.Emit(R(0x5c10, 12, 0, 1));                                       // x + y
+            one.Emit(SustD(12, 0, 3, HandleImm(6), 0));
+            one.Emit(ldc(13, 0x20));
+            one.Mov32i(14, 0); one.Mov32i(15, 0);
+            one.Emit(Suatom(255, 14, 0, 3, 13, 0));
+            one.Emit((0xdf48ull << 48) | (7ull << 16) | 16 | (255ull << 8) | (1ull << 22) | (0xFull << 31) | (4ull << 36)); // TXQ r16..r19: the size of image 4
+            one.Emit(ldc(10, 0)); one.Emit(ldc(11, 4));
+            one.Emit(Top(0xeede) | 16 | (u64{10} << 8) | (u64{1} << 45) | (u64{7} << 16));
+            one.Exit();
+            Asm two;
+            for (u64 w : xy) two.Emit(w);
+            two.Mov32i(2, 1);
+            two.Emit(SuldD(4, 0, 4, HandleImm(4), 5));
+            two.Emit(SustD(4, 0, 3, HandleImm(7), 5));
+            two.Exit();
+            const auto w1 = one.Finish(), w2 = two.Finish();
+            constexpr u64 kImgB = kGpu + 0xC9000, kImgC = kGpu + 0xD2000, kImgD = kGpu + 0xD3000, kImgE = kGpu + 0xE8000;
+            const BlockLinear bl{kW * 8, kH, 1, 1, 0}, by{kW, kH, 1, 0, 0};
+            const u64 layer_b = bl.size();
+            CHECK(kImgB + 2 * layer_b <= kImgC && kImgE + kH * 512 <= kGpu + 0xF9000, "the images fit");
+            Rig ri(&renderer);
+            launch(ri, tic);
+            ri.Put(kRegion + 0x800, w1.data(), w1.size() * 8);
+            ri.Put(kRegion + 0xC00, w2.data(), w2.size() * 8);
+            const u32 handles[5] = {5, 6, 8, 9, 10}; // texture handles 3..7: headers
+            ri.Put(kCbuf + 0x200 + 3 * 4, handles, sizeof handles);
+            const u32 bindless = 8;
+            ri.Put(kCbuf + 0x320, &bindless, 4);
+            const tic_tsc::Words heads[4] = {tic_tsc::BlockLinear(0x03, 7, kImgB, kW, kH, 5, 1, 0, 2), tic_tsc::BlockLinear(0x0f, 4, kImgC, 1, 1),
+                                             tic_tsc::BlockLinear(0x1d, 4, kImgD, kW, kH), tic_tsc::Pitch(0x04, 4, kImgE, kW, kH, 512)};
+            const u32 at[4] = {6, 8, 9, 10};
+            for (int k = 0; k < 4; ++k) ri.Put(kTicPool + at[k] * 32, heads[k].w, 32);
+            const std::vector<u8> zero(0x10000);
+            ri.Put(kImgB, zero.data(), 2 * layer_b);
+            ri.Put(kImgC, zero.data(), 512);
+            ri.Put(kImgD, zero.data(), by.size());
+            ri.Put(kImgE, zero.data(), kH * 512);
+            // the second launch: the same QMD but for its program
+            u32 qmd[64];
+            ri.Get(kQmd, qmd, sizeof qmd);
+            qmd[8] = 0xC00;
+            ri.Put(kQmd + 0x100, qmd, sizeof qmd);
+            ri.IncSub(1, 0x02B4, {u32((kQmd + 0x100) >> 8)});
+            ri.IncSub(1, 0x02BC, {3});
+            CHECK(ri.Submit(gap), "storage images: %s", gap.c_str());
+            std::vector<u8> b(2 * layer_b), d(by.size()), e(kH * 512);
+            ri.Get(kImgB, b.data(), b.size()); ri.Get(kImgD, d.data(), d.size()); ri.Get(kImgE, e.data(), e.size());
+            int badb = 0, badd = 0, bade = 0;
+            for (u32 y = 0; y < kH; ++y)
+                for (u32 x = 0; x < kW; ++x) {
+                    const auto t = texel0(x, y);
+                    u16 px[4], back[4];
+                    std::memcpy(px, &b[layer_b + bl.Offset(x * 8, y)], 8);
+                    std::memcpy(back, &e[y * 512 + x * 8], 8);
+                    for (int c = 0; c < 4; ++c) badb += std::fabs(shader::ir::HalfToFloat(px[c]) - t[c] / 255.0f) > 0.0006f;
+                    bade += std::memcmp(px, back, 8) != 0;
+                    badd += d[by.Offset(x, y)] != u8(x + y);
+                }
+            u32 sum = 0, size[4] = {};
+            ri.Get(kImgC, &sum, 4);
+            ri.Get(kOut, size, 16);
+            CHECK(badb == 0, "storage image, formatted load and store: %d components differ", badb);
+            CHECK(badd == 0, "storage image, byte stores side by side: %d differ", badd);
+            CHECK(bade == 0, "storage image, a later launch reads the stores: %d texels differ", bade);
+            CHECK(sum == kH * (kW * (kW - 1) / 2), "storage image, atomic adds: %u", sum);
+            CHECK(size[0] == kW && size[1] == kH && size[2] == 2 && size[3] == 1, "the size of a storage image: %u %u %u %u", size[0], size[1], size[2], size[3]);
         }
         // a cube map for the program's 2D fetch: refused with the texture named
         Rig q(&renderer);

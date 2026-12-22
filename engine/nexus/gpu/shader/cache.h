@@ -30,7 +30,7 @@
 namespace nexus::gpu::shader {
 
 // Bump whenever translation, optimisation or emission change what is generated.
-constexpr u32 kShaderCompilerVersion = 3; // 3: condition codes, functions, 25 more instructions, effects under a predicate (22 Dec 2026); 2: textures, depth, local memory, geometry, ... (16 Dec 2026)
+constexpr u32 kShaderCompilerVersion = 4; // 4: storage images, texture handles in registers, TMML, four gather offsets, half results (22 Dec 2026); 3: condition codes, functions, 25 more instructions, effects under a predicate (22 Dec 2026); 2: textures, depth, local memory, geometry, ... (16 Dec 2026)
 
 struct CompiledShader {
     SpirvStage stage = SpirvStage::Vertex;
@@ -41,6 +41,7 @@ struct CompiledShader {
     // What the renderer must provide (from the translated program): the texture handles in binding
     // order with their image types, whether global memory is accessed, local memory per thread.
     std::vector<std::pair<u32, ir::TexBinding>> textures;
+    std::vector<ir::ImageUse> images; // storage image uses, in the order of their records
     bool uses_global = false;
     u32 local_bytes = 0;
     u32 cbufs_used = 0;      // bit i: constant buffer slot i is read
@@ -50,6 +51,7 @@ struct CompiledShader {
     // Global memory: the constant-buffer base pointers the accesses were traced to (slot, offset of
     // the low word), why tracing failed (empty: every access traced), and whether the program writes.
     std::vector<std::pair<u32, u32>> global_bases;
+    std::vector<u32> global_images;  // the image uses whose memory is accessed
     std::string global_unresolved;
     bool global_writes = false;
     bool Ok() const { return error.empty(); }

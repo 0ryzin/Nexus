@@ -4,7 +4,9 @@
 // Modifier bit positions are hardware encoding facts, checked against envydis's descriptions of
 // the same instructions (docs/stage2/SHADERS.md, "Instruction coverage").
 #include "gpu/shader/translate.h"
+#include "gpu/shader/global_bases.h"
 
+#include <bit>
 #include <cstdio>
 #include <map>
 #include <optional>
@@ -20,8 +22,8 @@ std::string Hex(u64 v) { char b[24]; std::snprintf(b, sizeof b, "0x%llx", static
 
 class Translator {
 public:
-    Translator(Program& p, const ShaderHeader* hdr = nullptr, u32 local_bytes = 0, u32 shared_bytes = 0)
-        : p_(p), hdr_(hdr), local_bytes_(hdr ? hdr->LocalMemorySize() : local_bytes), shared_bytes_(hdr ? 0 : shared_bytes) {}
+    Translator(Program& p, const ShaderHeader* hdr = nullptr, u32 local_bytes = 0, u32 shared_bytes = 0, const ImageShapes& images = {})
+        : p_(p), shapes_(images), hdr_(hdr), local_bytes_(hdr ? hdr->LocalMemorySize() : local_bytes), shared_bytes_(hdr ? 0 : shared_bytes) {}
 
     // ---- emission ------------------------------------------------------------------------------
     u32 Emit(Opcode op, Type t, std::initializer_list<u32> args = {}, u32 imm = 0, u32 aux = 0) {
@@ -1106,7 +1108,7 @@ public:
     u32 RegAt(u32 base, u32 k) { return base == 255 || base + k >= 255 ? ImmU(0) : Reg(base + k); }
     // The first texture use of a handle fixes its image type; a different use is refused.
     bool UseTexture(const TexInfo& t) {
-        if (t.kind == TexKind::QuerySize) return true; // resolved in Finish()
+        if (t.kind == TexKind::QuerySize || t.handle_value != ~0u) return true; // resolved in Finish()
         TexBinding b{t.dim, t.array, t.shadow, t.ms};
         auto [it, fresh] = p_.textures.emplace(t.handle, b);
         if (!fresh && (it->second.dim != b.dim || it->second.array != b.array || it->second.shadow != b.shadow || it->second.ms != b.ms))
@@ -1159,7 +1161,8 @@ public:
     }
     u32 Comp(u32 tex, u32 c) { return Emit(Opcode::TexComp, Type::U32, {tex}, c); }
     bool TexCommon(TexInfo& t, bool ndv_bit, bool half_results) {
-        if (half_results) return Unsupported("half-precision results");
+        t.half = half_results;
+        if (half_results && t.kind == TexKind::Gather && t.shadow) return Unsupported("half-precision results of a comparing gather");
         if (t.lod == TexLod::Bias && !IsPixel()) return Unsupported("LOD bias outside a pixel shader");
         if (t.lod == TexLod::Implicit && t.kind == TexKind::Sample && !IsPixel())
             p_.notes.push_back(std::string(OpName(insn_.op)) + " at " + Hex(offset_) + ": implicit LOD outside a pixel shader sampled at level 0");
@@ -1180,6 +1183,12 @@ public:
         const u32 rd = insn_.Bits(0, 8), rd2 = insn_.Bits(28, 8);
         std::vector<u32> vals;
         for (u32 c : comps) vals.push_back(Comp(tex, c)); // all read before any register is written
+        if (p_.tex[p_.insts[tex].imm].half) { // two halves in each register: the first two components in rd, the others in the second one
+            for (u32& v : vals) v = Emit(Opcode::F32ToHalf, Type::U32, {F(v)});
+            for (size_t k = 0; k < vals.size(); k += 2)
+                SetReg(k ? rd2 : rd, k + 1 < vals.size() ? U(Opcode::Or, {vals[k], U(Opcode::Shl, {vals[k + 1], ImmU(16)})}) : vals[k]);
+            return;
+        }
         for (size_t k = 0; k < vals.size(); ++k) {
             const u32 base = k < 2 ? rd : rd2, r = base == 255 ? 255 : base + static_cast<u32>(k % 2);
             SetReg(r > 255 ? 255 : r, vals[k]);
@@ -1299,14 +1308,19 @@ public:
         for (u32 j = 0; j < nrest; ++j) rest.push_back(RegAt(rb, j));
         return true;
     }
+    // The .B forms: the handle is in a register, the first of rb (after the coordinates, as nouveau orders
+    // the arguments for Maxwell), or of ra for TXD and TXQ. Handle(): the next of `rest`, or the immediate.
+    bool bindless_ = false;
+    void SetHandle(TexInfo& t, u32 value) { t.handle_value = U(value); }
     bool Tex() {
-        const bool aoffi = insn_.Bit(54);
-        const u32 lodm = insn_.Bits(55, 3);
+        const bool b = bindless_;
+        const bool aoffi = insn_.Bit(b ? 36 : 54);
+        const u32 lodm = insn_.Bits(b ? 37 : 55, 3);
         if (lodm > 3) return Unsupported("LOD mode " + std::to_string(lodm) + " (with clamp)");
         TexInfo t;
         t.kind = TexKind::Sample; t.dim = VecDim(); t.array = insn_.Bit(28); t.shadow = insn_.Bit(50);
         t.lod = lodm == 0 ? TexLod::Implicit : lodm == 1 ? TexLod::Zero : lodm == 2 ? TexLod::Bias : TexLod::Explicit;
-        t.handle = insn_.Bits(36, 13);
+        if (b) SetHandle(t, RegAt(insn_.Bits(20, 8), 0)); else t.handle = insn_.Bits(36, 13);
         const u32 mask = insn_.Bits(31, 4);
         if (t.shadow && mask != 1) return Unsupported("depth-compare results other than the first component");
         if (t.dim == TexDim::D3 && t.array) return Unsupported("3D array texture");
@@ -1315,8 +1329,8 @@ public:
         const bool has_lod = t.lod == TexLod::Bias || t.lod == TexLod::Explicit;
         std::vector<u32> coords, rest;
         std::optional<u32> layer, lod, dref, offset;
-        VectorCommon(t, coords, layer, rest, (has_lod ? 1 : 0) + (aoffi ? 1 : 0) + (t.shadow ? 1 : 0), true);
-        size_t k = 0;
+        VectorCommon(t, coords, layer, rest, b + (has_lod ? 1 : 0) + (aoffi ? 1 : 0) + (t.shadow ? 1 : 0), true);
+        size_t k = b;
         if (has_lod) lod = F(rest[k++]);
         if (aoffi) offset = rest[k++];
         if (t.shadow) dref = rest[k++];
@@ -1328,7 +1342,8 @@ public:
         if (insn_.Bit(54)) return Unsupported("TLD.CL");
         TexInfo t;
         t.kind = TexKind::Fetch; t.dim = VecDim(); t.array = insn_.Bit(28); t.lod = insn_.Bit(55) ? TexLod::Explicit : TexLod::Zero;
-        t.handle = insn_.Bits(36, 13);
+        const bool b = bindless_;
+        if (b) SetHandle(t, RegAt(insn_.Bits(20, 8), 0)); else t.handle = insn_.Bits(36, 13);
         t.ms = insn_.Bit(50); // the sample index comes first in rb (nouveau: coordinates, sample, level, ..., offsets)
         if (t.dim == TexDim::Cube) return Unsupported("fetch from a cube texture");
         if (t.dim == TexDim::D3 && t.array) return Unsupported("3D array texture");
@@ -1337,8 +1352,8 @@ public:
         if (!TexCommon(t, false, false)) return false;
         std::vector<u32> coords, rest;
         std::optional<u32> layer, lod, offset, sample;
-        VectorCommon(t, coords, layer, rest, (t.ms ? 1 : 0) + (t.lod == TexLod::Explicit ? 1 : 0) + (aoffi ? 1 : 0), false);
-        size_t k = 0;
+        VectorCommon(t, coords, layer, rest, b + (t.ms ? 1 : 0) + (t.lod == TexLod::Explicit ? 1 : 0) + (aoffi ? 1 : 0), false);
+        size_t k = b;
         if (t.ms) sample = rest[k++];
         if (t.lod == TexLod::Explicit) lod = U(rest[k++]);
         if (aoffi) offset = rest[k++];
@@ -1346,19 +1361,33 @@ public:
         return true;
     }
     bool Tld4() {
-        if (insn_.Bit(55)) return Unsupported("four texel offsets (PTP)");
-        const bool aoffi = insn_.Bit(54);
+        const bool b = bindless_, ptp = insn_.Bit(b ? 37 : 55), aoffi = insn_.Bit(b ? 36 : 54);
+        if (ptp && aoffi) return Unsupported("one and four texel offsets");
         TexInfo t;
         t.kind = TexKind::Gather; t.dim = VecDim(); t.array = insn_.Bit(28); t.shadow = insn_.Bit(50);
-        t.gather_comp = static_cast<u8>(insn_.Bits(56, 2)); t.handle = insn_.Bits(36, 13);
+        t.gather_comp = static_cast<u8>(insn_.Bits(b ? 38 : 56, 2));
+        if (b) SetHandle(t, RegAt(insn_.Bits(20, 8), 0)); else t.handle = insn_.Bits(36, 13);
         if (t.dim != TexDim::D2 && t.dim != TexDim::Cube) return Unsupported("gather from a 1D or 3D texture");
         if (!TexCommon(t, insn_.Bit(35), false)) return false;
-        if (aoffi && t.dim == TexDim::Cube) return Unsupported("texel offsets on a cube texture");
+        if ((aoffi || ptp) && t.dim == TexDim::Cube) return Unsupported("texel offsets on a cube texture");
         std::vector<u32> coords, rest;
         std::optional<u32> layer, dref, offset;
-        VectorCommon(t, coords, layer, rest, (aoffi ? 1 : 0) + (t.shadow ? 1 : 0), true);
-        size_t k = 0;
+        VectorCommon(t, coords, layer, rest, b + (aoffi ? 1 : 0) + (ptp ? 2 : 0) + (t.shadow ? 1 : 0), true);
+        size_t k = b;
         if (aoffi) offset = rest[k++];
+        if (ptp) { // four offsets, x and y of 8 bits each in two registers: component i is the texel (0, 0) of a gather at offset i
+            const u32 offs[2] = {rest[k], rest[k + 1]};
+            if (t.shadow) dref = rest[k + 2];
+            std::vector<u32> vals;
+            for (u32 c = 0; c < 4; ++c) {
+                const u32 pair = U(offs[c / 2]), at = c % 2 ? U(Opcode::ShrU, {pair, ImmU(16)}) : pair;
+                const u32 v = Comp(EmitTex(t, coords, layer, std::nullopt, dref, at), 3); // (Vulkan's order: 01, 11, 10, 00)
+                if (insn_.Bits(31, 4) >> c & 1) vals.push_back(v);
+            }
+            const u32 rd = insn_.Bits(0, 8);
+            for (size_t i = 0; i < vals.size(); ++i) SetReg(rd == 255 || rd + i >= 255 ? 255 : rd + static_cast<u32>(i), vals[i]);
+            return true;
+        }
         if (t.shadow) dref = rest[k++];
         VectorResults(EmitTex(t, coords, layer, std::nullopt, dref, offset), insn_.Bits(31, 4));
         return true;
@@ -1369,16 +1398,18 @@ public:
     // hold d/dx and d/dy of each coordinate in turn (nouveau's GM107 layout).
     bool Txd() {
         TexInfo t;
-        t.kind = TexKind::Sample; t.dim = VecDim(); t.array = insn_.Bit(28); t.lod = TexLod::Grad; t.handle = insn_.Bits(36, 13);
+        t.kind = TexKind::Sample; t.dim = VecDim(); t.array = insn_.Bit(28); t.lod = TexLod::Grad;
+        const u32 b = bindless_; // the handle comes before the coordinates
+        if (b) SetHandle(t, RegAt(insn_.Bits(8, 8), 0)); else t.handle = insn_.Bits(36, 13);
         const bool aoffi = insn_.Bit(35);
         if (t.dim == TexDim::D3 || t.dim == TexDim::Cube) return Unsupported("TXD on a 3D or cube texture");
         if (!TexCommon(t, false, false)) return false;
         const u32 ra = insn_.Bits(8, 8), rb = insn_.Bits(20, 8), nc = TexCoords(t.dim);
         std::vector<u32> coords, grads;
-        for (u32 c = 0; c < nc; ++c) coords.push_back(F(RegAt(ra, c)));
+        for (u32 c = 0; c < nc; ++c) coords.push_back(F(RegAt(ra, b + c)));
         std::optional<u32> layer, offset;
         if (t.array || aoffi) {
-            const u32 w = RegAt(ra, nc);
+            const u32 w = RegAt(ra, b + nc);
             if (t.array) layer = w;
             if (aoffi) offset = Emit(Opcode::ShrU, Type::U32, {w, ImmU(16)});
         }
@@ -1387,19 +1418,352 @@ public:
         return true;
     }
 
+    // ---- storage images (ir.h: they become global memory accesses) -----------------------------
+    // Common fields: the image type in bits 33..35 (1D, buffer, 1D array, 2D, 2D array, 3D), .D (raw
+    // data) in bit 52 against .P (converted from or to the image's format), what happens outside the
+    // image in bits 49..50, and the handle: an immediate in bits 36..48 when bit 51 is set, else the
+    // register in bits 39..46 (envydis; nouveau's GM107 emitter). Coordinates are in ra and the
+    // registers after it, an array's layer last. Outside the image loads give 0 and stores and atomics
+    // are dropped (.IGN; .TRAP would stop the channel: treated the same).
+    // .BA (raw accesses): x counts bytes instead of texels.
+    struct ImageAccess {
+        std::pair<u32, u32> addr;
+        u32 inside = 0;
+        u32 shape = 0;
+        u32 use = 0;
+    };
+    u32 ImgWord(u32 use, u32 word) { return Emit(Opcode::ImageParam, Type::U32, {}, use << 4 | word); }
+    u32 Below(u32 a, u32 b) { return Emit(Opcode::ICmp, Type::U1, {a, b}, I_Lt); }
+    static u32 ShapeBytes(u32 shape) {
+        switch (shape & 0x7F) {
+        case 0x01: return 16; case 0x02: return 12; case 0x03: case 0x04: case 0x30: return 8; case 0x15: case 0x18: case 0x1b: case 0x3a: return 2; case 0x1d: return 1;
+        case 0x10: case 0x11: case 0x17: case 0x25: case 0x26: case 0x28: case 0x0b: case 0x1a: return 16; // compressed: a block is an element
+        case 0x06: case 0x0a: case 0x19: case 0x24: case 0x27: return 8;
+        default: return (shape & 0x7F) >= 0x40 ? 16 : 4;
+        }
+    }
+    // The address of the texel at the coordinates. access: bytes a raw access reads or writes (0: the texel).
+    bool Image(bool typed, bool bytes_x, u32 access, ImageAccess& out, bool imm_only = false) {
+        ImageUse use;
+        const u32 target = insn_.Bits(33, 3);
+        if (target > 5) return Unsupported("image type " + std::to_string(target));
+        use.dim = target <= 2 ? TexDim::D1 : target == 5 ? TexDim::D3 : TexDim::D2;
+        use.array = target == 2 || target == 4;
+        use.buffer = target == 1;
+        use.typed = typed;
+        if (insn_.Bits(49, 2) == 3 && !imm_only) return Unsupported("the reserved out-of-bounds mode");
+        if (imm_only || insn_.Bit(51)) use.handle = insn_.Bits(36, 13);
+        else if (insn_.Bits(39, 8) == 255) return Unsupported("an image handle in RZ");
+        else use.handle_value = Reg(insn_.Bits(39, 8));
+        const u32 id = static_cast<u32>(p_.images.size());
+        if (id >= 1024) return Unsupported("too many images");
+        p_.images.push_back(use);
+        out.use = id;
+        const u32 shape = id < shapes_.size() && shapes_[id] & kShapeKnown ? shapes_[id] : 0x0Fu | 4u << 7;
+        out.shape = shape;
+        const u32 size = ShapeBytes(shape), ra = insn_.Bits(8, 8);
+        const u32 nc = use.dim == TexDim::D1 ? 1 : 2; // the coordinates within a slice
+        const u32 x = RegAt(ra, 0), y = nc > 1 ? RegAt(ra, 1) : ImmU(0);
+        const bool third = use.array || use.dim == TexDim::D3;
+        const u32 z = third ? RegAt(ra, nc) : ImmU(0);
+        const u32 width = ImgWord(id, ImgWidth);
+        u32 inside, xb;
+        if (bytes_x) { // the whole access within the row
+            xb = U(Opcode::And, {x, ImmU(~(std::max(access, 1u) - 1))});
+            inside = Below(xb, U(Opcode::IMul, {width, ImmU(size)}));
+        } else {
+            inside = Below(x, width);
+            xb = size == 1 ? x : U(Opcode::IMul, {x, ImmU(size)});
+        }
+        auto both = [&](u32 a, u32 b) { return Emit(Opcode::LAnd, Type::U1, {a, b}); };
+        if (nc > 1) inside = both(inside, Below(y, ImgWord(id, ImgHeight)));
+        if (third) inside = both(inside, Below(z, ImgWord(id, ImgLayers)));
+        u32 off;
+        if (shape & kShapeLinear) {
+            off = nc > 1 ? U(Opcode::IAdd, {U(Opcode::IMul, {y, ImgWord(id, ImgStride)}), xb}) : xb;
+        } else { // gpu/block_linear.h
+            auto bits = [&](u32 v, u32 mask, u32 up) { const u32 m = U(Opcode::And, {v, ImmU(mask)}); return up ? U(Opcode::Shl, {m, ImmU(up)}) : m; };
+            // within a GOB: x 5, y 2..1, x 4, y 0, x 3..0 (from bit 8 down)
+            off = U(Opcode::Or, {bits(xb, 0x0F, 0), U(Opcode::Or, {bits(xb, 0x10, 1), bits(xb, 0x20, 3)})});
+            u32 gob = U(Opcode::ShrU, {xb, ImmU(6)}); // the GOB's block
+            const u32 bh = ImgWord(id, ImgBlockHeight), bd = ImgWord(id, ImgBlockDepth);
+            const u32 block_log2 = U(Opcode::IAdd, {bh, bd});
+            u32 in_block = ImmU(0);
+            if (nc > 1) {
+                off = U(Opcode::Or, {off, U(Opcode::Or, {bits(y, 1, 4), bits(y, 6, 5)})});
+                const u32 row = U(Opcode::ShrU, {y, ImmU(3)}), block_row = U(Opcode::ShrU, {row, bh});
+                gob = U(Opcode::IAdd, {gob, U(Opcode::IMul, {block_row, ImgWord(id, ImgStride)})});
+                in_block = U(Opcode::And, {row, U(Opcode::Not, {U(Opcode::Shl, {ImmU(~0u), bh})})});
+            }
+            if (use.dim == TexDim::D3) {
+                const u32 zb = U(Opcode::And, {z, U(Opcode::Not, {U(Opcode::Shl, {ImmU(~0u), bd})})});
+                in_block = U(Opcode::Or, {in_block, U(Opcode::Shl, {zb, bh})});
+                off = U(Opcode::IAdd, {off, U(Opcode::IMul, {U(Opcode::ShrU, {z, bd}), ImgWord(id, ImgSliceBytes)})});
+            }
+            const u32 gobs = U(Opcode::IAdd, {U(Opcode::Shl, {gob, block_log2}), in_block});
+            off = U(Opcode::IAdd, {off, U(Opcode::Shl, {gobs, ImmU(9)})});
+        }
+        if (use.array) off = U(Opcode::IAdd, {off, U(Opcode::IMul, {z, ImgWord(id, ImgLayerBytes)})});
+        const u32 lo0 = ImgWord(id, ImgAddrLo);
+        const u32 lo = U(Opcode::IAdd, {lo0, off});
+        const u32 carry = Emit(Opcode::Select, Type::U32, {Below(lo, lo0), ImmU(1), ImmU(0)});
+        out.addr = {lo, U(Opcode::IAdd, {ImgWord(id, ImgAddrHi), carry})};
+        out.inside = guard_ ? both(inside, *guard_) : inside;
+        p_.uses_global = true;
+        return true;
+    }
+    u32 Within(Opcode op, Type t, std::vector<u32> args, u32 cond, u32 imm = 0) { // done only where cond holds
+        args.push_back(cond);
+        const u32 id = Emit(op, t, {}, imm);
+        for (u32 a : args) p_.insts[id].args[p_.insts[id].nargs++] = a;
+        p_.insts[id].guarded = true;
+        return id;
+    }
+    // The components of a format, from the lowest bit: how many, their widths and which component each is.
+    struct Layout { u32 n = 0; u8 bits[4] = {}; };
+    static Layout FormatLayout(u32 components) {
+        switch (components) {
+        case 0x01: return {4, {32, 32, 32, 32}};
+        case 0x02: return {3, {32, 32, 32}};
+        case 0x03: return {4, {16, 16, 16, 16}};
+        case 0x04: return {2, {32, 32}};
+        case 0x08: return {4, {8, 8, 8, 8}};
+        case 0x09: return {4, {10, 10, 10, 2}};
+        case 0x0c: return {2, {16, 16}};
+        case 0x0f: return {1, {32}};
+        case 0x15: return {3, {5, 6, 5}};
+        case 0x18: return {2, {8, 8}};
+        case 0x1b: return {1, {16}};
+        case 0x1d: return {1, {8}};
+        case 0x21: return {3, {11, 11, 10}};
+        default: return {};
+        }
+    }
+    bool Suld() {
+        const bool raw = insn_.Bit(52);
+        const u32 rd = insn_.Bits(0, 8);
+        ImageAccess a;
+        if (raw) {
+            const u32 size = insn_.Bits(20, 3); // u8, s8, u16, s16, 32, 64, 128 bits
+            if (size == 7) return Unsupported("size 7");
+            const u32 n = size < 4 ? 1 : 1u << (size - 4);
+            if (n > 1 && rd != 255 && rd % n) return Unsupported("a misaligned register");
+            if (!Image(false, insn_.Bit(23), size < 4 ? 1u << (size / 2) : 4 * n, a)) return false;
+            std::vector<u32> v;
+            for (u32 k = 0; k < n; ++k) { const auto ak = Offset4(a.addr, k); v.push_back(Within(Opcode::GlobalLoad, Type::U32, {ak.first, ak.second}, a.inside)); }
+            if (size < 4) v[0] = SmallLoad(v[0], a.addr.first, size >= 2, size % 2);
+            for (u32 k = 0; k < n; ++k) SetReg(rd == 255 ? 255 : rd + k, v[k]);
+            return true;
+        }
+        const u32 mask = insn_.Bits(20, 4);
+        if (!Image(true, false, 0, a)) return false;
+        const Layout l = FormatLayout(a.shape & 0x7F);
+        const u32 type = a.shape >> 7 & 7, bytes = ShapeBytes(a.shape);
+        if (!l.n) return Unsupported("a formatted load from an image of format " + Hex(a.shape & 0x7F));
+        u32 w[4];
+        for (u32 k = 0; k < (bytes + 3) / 4; ++k) { const auto ak = Offset4(a.addr, k); w[k] = Within(Opcode::GlobalLoad, Type::U32, {ak.first, ak.second}, a.inside); }
+        if (bytes < 4) w[0] = SmallLoad(w[0], a.addr.first, bytes == 2, false);
+        std::vector<u32> out;
+        u32 at = 0;
+        for (u32 c = 0; c < 4; ++c) {
+            u32 v;
+            if (c >= l.n) { // components the format does not have: 0, and 1 for alpha
+                v = ImmU(c < 3 ? 0 : type == 3 || type == 4 ? 1 : 0x3F800000u);
+                v = Emit(Opcode::Select, Type::U32, {a.inside, v, ImmU(0)});
+            } else {
+                v = Component(w[at / 32], at % 32, l.bits[c], type);
+                at += l.bits[c];
+            }
+            if (mask >> c & 1) out.push_back(v);
+        }
+        for (size_t k = 0; k < out.size(); ++k) SetReg(rd == 255 || rd + k >= 255 ? 255 : rd + static_cast<u32>(k), out[k]);
+        return true;
+    }
+    // One component of a texel, `bits` wide at bit `at` of w, as its register value.
+    u32 Component(u32 w, u32 at, u32 bits, u32 type) {
+        auto field = [&](bool sign) {
+            if (bits == 32) return w;
+            const u32 up = at + bits == 32 ? w : U(Opcode::Shl, {w, ImmU(32 - bits - at)});
+            return U(sign ? Opcode::ShrS : Opcode::ShrU, {up, ImmU(32 - bits)});
+        };
+        switch (type) {
+        case 3: return field(true);
+        case 4: return field(false);
+        case 7:
+            if (bits == 32) return w;
+            if (bits == 16) return U(Emit(Opcode::HalfToF32, Type::F32, {field(false)}, 0));
+            return U(Emit(Opcode::HalfToF32, Type::F32, {U(Opcode::Shl, {field(false), ImmU(15 - bits)})}, 0)); // 11 and 10 bits: no sign, 5 bits of exponent
+        case 1: { // the most negative value is -1 too
+            const u32 v = Quotient(Emit(Opcode::CvtSToF, Type::F32, {field(true)}), static_cast<float>((1u << (bits - 1)) - 1));
+            return U(Emit(Opcode::FMax, Type::F32, {v, ImmF(0xBF800000u)}));
+        }
+        default: return U(Quotient(Emit(Opcode::CvtUToF, Type::F32, {field(false)}), static_cast<float>((1u << bits) - 1)));
+        }
+    }
+    // x / d, rounded as a division: the product with 1 / d, corrected by its remainder.
+    u32 Quotient(u32 x, float d) {
+        const u32 r = ImmF(std::bit_cast<u32>(1.0f / d));
+        const u32 q = Emit(Opcode::FMul, Type::F32, {x, r});
+        const u32 rem = Emit(Opcode::FFma, Type::F32, {q, ImmF(std::bit_cast<u32>(-d)), x});
+        return Emit(Opcode::FFma, Type::F32, {rem, r, q});
+    }
+    // A register value as a component's bits (in the low bits). Integers too large for the component are
+    // clamped to its range (assumed: CUDA describes sust.p so); values between two of an 11- or 10-bit
+    // float are rounded towards zero after the rounding to 16 bits.
+    u32 Encode(u32 v, u32 bits, u32 type) {
+        if (bits == 32) return v;
+        const u32 all = (1u << bits) - 1, top = 1u << (bits - 1);
+        auto lower = [&](u32 a, u32 limit, bool sign) { return Emit(Opcode::Select, Type::U32, {Emit(Opcode::ICmp, Type::U1, {a, ImmU(limit)}, I_Gt | (sign ? kIcmpSigned : 0u)), ImmU(limit), a}); };
+        auto raise = [&](u32 a, u32 limit) { return Emit(Opcode::Select, Type::U32, {Emit(Opcode::ICmp, Type::U1, {a, ImmU(limit)}, I_Lt | kIcmpSigned), ImmU(limit), a}); };
+        switch (type) {
+        case 4: return lower(v, all, false);
+        case 3: return U(Opcode::And, {raise(lower(v, top - 1, true), 0u - top), ImmU(all)});
+        case 7: {
+            if (bits == 16) return Emit(Opcode::F32ToHalf, Type::U32, {F(v)});
+            // no sign: negative values are 0, a NaN stays one
+            const u32 x = F(v), nan = Emit(Opcode::FCmp, Type::U1, {x, x}, F_Nan);
+            const u32 pos = Emit(Opcode::Select, Type::F32, {nan, x, Emit(Opcode::FMax, Type::F32, {x, ImmF(0)})});
+            return U(Opcode::And, {U(Opcode::ShrU, {Emit(Opcode::F32ToHalf, Type::U32, {pos}), ImmU(15 - bits)}), ImmU(all)});
+        }
+        case 1: {
+            const u32 x = F(v), nan = Emit(Opcode::FCmp, Type::U1, {x, x}, F_Nan);
+            u32 y = Emit(Opcode::FMin, Type::F32, {Emit(Opcode::FMax, Type::F32, {x, ImmF(0xBF800000u)}), ImmF(0x3F800000u)});
+            y = Emit(Opcode::Select, Type::F32, {nan, ImmF(0), y});
+            y = Emit(Opcode::FRound, Type::F32, {Emit(Opcode::FMul, Type::F32, {y, ImmF(std::bit_cast<u32>(static_cast<float>(top - 1)))})}, 0);
+            return U(Opcode::And, {Emit(Opcode::CvtFToS, Type::U32, {y}), ImmU(all)});
+        }
+        default: {
+            const u32 y = Emit(Opcode::FMul, Type::F32, {Emit(Opcode::FSaturate, Type::F32, {F(v)}), ImmF(std::bit_cast<u32>(static_cast<float>(all)))});
+            return Emit(Opcode::CvtFToU, Type::U32, {Emit(Opcode::FRound, Type::F32, {y}, 0)});
+        }
+        }
+    }
+    void StoreSmall(const ImageAccess& a, u32 value, bool half) { // as STG's: its neighbours in the word are kept
+        const SmallStore p = Small(a.addr.first, value, half);
+        Within(Opcode::GlobalAtomic, Type::U32, {a.addr.first, a.addr.second, p.keep}, a.inside, AtomAnd);
+        Within(Opcode::GlobalAtomic, Type::U32, {a.addr.first, a.addr.second, p.bits}, a.inside, AtomOr);
+    }
+    bool Sust() {
+        const bool raw = insn_.Bit(52);
+        const u32 rs = insn_.Bits(0, 8);
+        ImageAccess a;
+        if (raw) {
+            const u32 size = insn_.Bits(20, 3);
+            if (size == 7) return Unsupported("size 7");
+            const u32 n = size < 4 ? 1 : 1u << (size - 4);
+            if (n > 1 && rs != 255 && rs % n) return Unsupported("a misaligned register");
+            if (!Image(false, insn_.Bit(23), size < 4 ? 1u << (size / 2) : 4 * n, a)) return false;
+            if (size < 4) { StoreSmall(a, RegAt(rs, 0), size >= 2); return true; }
+            for (u32 k = 0; k < n; ++k) { const auto ak = Offset4(a.addr, k); Within(Opcode::GlobalStore, Type::Void, {ak.first, ak.second, RegAt(rs, k)}, a.inside); }
+            return true;
+        }
+        if (insn_.Bits(20, 4) != 0xF) return Unsupported("a formatted store of some components only");
+        if (!Image(true, false, 0, a)) return false;
+        const Layout l = FormatLayout(a.shape & 0x7F);
+        const u32 type = a.shape >> 7 & 7, bytes = ShapeBytes(a.shape);
+        if (!l.n) return Unsupported("a formatted store to an image of format " + Hex(a.shape & 0x7F));
+        std::vector<u32> w((bytes + 3) / 4, ~0u);
+        u32 at = 0;
+        for (u32 c = 0; c < l.n; ++c) {
+            u32 v = Encode(RegAt(rs, c), l.bits[c], type);
+            if (at % 32) v = U(Opcode::Shl, {v, ImmU(at % 32)});
+            u32& word = w[at / 32];
+            word = word == ~0u ? v : U(Opcode::Or, {word, v});
+            at += l.bits[c];
+        }
+        if (bytes < 4) { StoreSmall(a, w[0], bytes == 2); return true; }
+        for (u32 k = 0; k < w.size(); ++k) { const auto ak = Offset4(a.addr, k); Within(Opcode::GlobalStore, Type::Void, {ak.first, ak.second, w[k]}, a.inside); }
+        return true;
+    }
+    // SUATOM: the operation in bits 29..32, the type in 36..38 (the form with the handle in a register
+    // or an immediate, 0xea60) or 51..53 (0xea00: always an immediate); compare-and-swap 0xeac0, 0xea80.
+    bool Suatom() {
+        const u32 form = static_cast<u32>(insn_.raw >> 53) & 7; // ea00 0, ea20 1, ea60 3, ea80 4, eaa0 5, eac0 6
+        const bool imm_form = !(form & 2), cas = form >= 4;
+        // (0xea60 with bit 51: nouveau puts an immediate handle over the type field, which is then U32)
+        const u32 type = imm_form ? insn_.Bits(51, 2) : insn_.Bit(51) ? 0 : insn_.Bits(36, 3);
+        u32 op = AtomCas;
+        if (cas ? type > 1 && !Unsupported("a 64-bit compare-and-swap") : !AtomOp(insn_.Bits(29, 4), type, op)) return false;
+        ImageAccess a;
+        if (!Image(false, insn_.Bit(28), 4, a, imm_form)) return false;
+        const u32 rb = insn_.Bits(20, 8);
+        const u32 old = cas ? Within(Opcode::GlobalAtomic, Type::U32, {a.addr.first, a.addr.second, RegAt(rb, 0), RegAt(rb, 1)}, a.inside, op)
+                            : Within(Opcode::GlobalAtomic, Type::U32, {a.addr.first, a.addr.second, RegAt(rb, 0)}, a.inside, op);
+        SetReg(insn_.Bits(0, 8), old);
+        return true;
+    }
+    bool Sured() { // as SUATOM, with no result: the operation in bits 24..26, the value in rd
+        if (insn_.Bits(20, 4)) return Unsupported("a type other than U32 (bits 20..23: not documented)");
+        u32 op;
+        if (!AtomOp(insn_.Bits(24, 3), 0, op)) return false;
+        ImageAccess a;
+        if (!Image(false, false, 4, a)) return false;
+        Within(Opcode::GlobalAtomic, Type::U32, {a.addr.first, a.addr.second, RegAt(insn_.Bits(0, 8), 0)}, a.inside, op);
+        return true;
+    }
+    // Handles in registers: each must be a copy of a constant buffer word, which then names the texture.
+    void ResolveHandles() {
+        std::set<u32> values;
+        for (const TexInfo& t : p_.tex) if (t.handle_value != ~0u) values.insert(t.handle_value);
+        for (const ImageUse& u : p_.images) if (u.handle_value != ~0u) values.insert(u.handle_value);
+        if (values.empty()) return;
+        const auto words = TraceCbufWords(p_, values);
+        auto resolve = [&](u32& value, u32& handle) {
+            auto it = words.find(value);
+            if (it == words.end()) {
+                offset_ = p_.insts[value].guest_offset;
+                p_.unsupported.push_back({offset_, 0, "a texture handle at " + Hex(offset_) + " that is not a word read from a constant buffer at a fixed offset"});
+                return false;
+            }
+            handle = CbufHandle(it->second.first, it->second.second);
+            value = ~0u;
+            return true;
+        };
+        for (ImageUse& u : p_.images) if (u.handle_value != ~0u) resolve(u.handle_value, u.handle);
+        for (TexInfo& t : p_.tex) if (t.handle_value != ~0u && resolve(t.handle_value, t.handle)) UseTexture(t);
+    }
+
+    template <typename F2> bool Bindless(F2 f) { bindless_ = true; const bool ok = f(); bindless_ = false; return ok; }
+    // TMML.LOD: the level of detail an implicit sample would use. Component 0: the computed level (signed),
+    // component 1: the level read (within the texture's), both in 8.8 fixed point (nouveau: the results are
+    // converted from 16 bits and divided by 256).
+    bool Tmml() {
+        if (!IsPixel()) return Unsupported("TMML outside a pixel program");
+        const u32 mask = insn_.Bits(31, 4);
+        if (mask & 12) return Unsupported("TMML results other than the two levels");
+        TexInfo t;
+        t.kind = TexKind::QueryLod; t.dim = VecDim(); t.array = insn_.Bit(28);
+        if (bindless_) SetHandle(t, RegAt(insn_.Bits(20, 8), 0)); else t.handle = insn_.Bits(36, 13);
+        if (!TexCommon(t, insn_.Bit(35), false)) return false;
+        std::vector<u32> coords, rest;
+        std::optional<u32> layer;
+        VectorCommon(t, coords, layer, rest, 0, true);
+        const u32 q = EmitTex(t, coords, std::nullopt, std::nullopt, std::nullopt);
+        std::vector<u32> vals;
+        for (u32 c = 0; c < 2; ++c) {
+            if (!(mask >> c & 1)) continue;
+            const u32 fixed = Emit(Opcode::FMul, Type::F32, {F(Comp(q, c ? 0 : 1)), ImmF(0x43800000u)}); // (Vulkan: the level read, then the computed one)
+            vals.push_back(Emit(Opcode::CvtFToS, Type::U32, {Emit(Opcode::FRound, Type::F32, {fixed}, 0)}));
+        }
+        const u32 rd = insn_.Bits(0, 8);
+        for (size_t k = 0; k < vals.size(); ++k) SetReg(rd == 255 || rd + k >= 255 ? 255 : rd + static_cast<u32>(k), vals[k]);
+        return true;
+    }
     bool Txq() {
         const u32 query = insn_.Bits(22, 6);
         if (query != 1) return Unsupported("TXQ query " + std::to_string(query) + " (only the dimensions are translated)");
         TexInfo t;
-        t.kind = TexKind::QuerySize; t.lod = TexLod::Explicit; t.handle = insn_.Bits(36, 13);
+        t.kind = TexKind::QuerySize; t.lod = TexLod::Explicit;
+        if (bindless_) SetHandle(t, RegAt(insn_.Bits(8, 8), 0)); else t.handle = insn_.Bits(36, 13);
         t.mask = static_cast<u8>(insn_.Bits(31, 4));
-        const u32 lod = RegAt(insn_.Bits(8, 8), 0);
+        const u32 lod = RegAt(insn_.Bits(8, 8), bindless_);
         VectorResults(EmitTex(t, {}, std::nullopt, lod, std::nullopt), t.mask);
         return true;
     }
     // TXQ does not say which kind of image it asks about: the program's other uses of the handle
     // do. Components the image does not have (beyond its size's, w = levels) are refused.
     void Finish() {
+        ResolveHandles();
         for (size_t k = 0; k < p_.insts.size(); ++k) {
             const Inst& in = p_.insts[k];
             if (in.op != Opcode::Tex) continue;
@@ -1409,7 +1773,14 @@ public:
             offset_ = in.guest_offset;
             insn_ = Insn{};
             insn_.op = Op::TXQ;
-            if (it == p_.textures.end()) { Unsupported("size of texture " + std::to_string(t.handle) + ", which the program does not sample (its kind is unknown)"); continue; }
+            if (it == p_.textures.end()) { // a storage image, or a texture the program only asks about: its record answers
+                ImageUse u;
+                u.handle = t.handle;
+                u.query = true;
+                t.image = static_cast<int>(p_.images.size());
+                p_.images.push_back(u);
+                continue;
+            }
             t.dim = it->second.dim; t.array = it->second.array; t.shadow = it->second.shadow; t.ms = it->second.ms;
             const u32 n = (t.dim == TexDim::Cube ? 2 : TexCoords(t.dim)) + (t.array ? 1 : 0);
             for (u32 c = n; c < 3; ++c)
@@ -2061,7 +2432,18 @@ public:
         case Op::TEX: return Tex();
         case Op::TLD: return Tld();
         case Op::TLD4: return Tld4();
+        case Op::TEX_B: return Bindless([this] { return Tex(); });
+        case Op::TLD_B: return Bindless([this] { return Tld(); });
+        case Op::TLD4_B: return Bindless([this] { return Tld4(); });
+        case Op::TXD_B: return Bindless([this] { return Txd(); });
+        case Op::TXQ_B: return Bindless([this] { return Txq(); });
+        case Op::TMML: return Tmml();
+        case Op::TMML_B: return Bindless([this] { return Tmml(); });
         case Op::TXQ: return Txq();
+        case Op::SULD: return Suld();
+        case Op::SUST: return Sust();
+        case Op::SUATOM: return Suatom();
+        case Op::SURED: return Sured();
         case Op::TXD: return Txd();
         default: return Unsupported("not translated yet");
         }
@@ -2117,6 +2499,7 @@ public:
 
 private:
     Program& p_;
+    const ImageShapes& shapes_;
     const ShaderHeader* hdr_;
     ir::Block* block_ = nullptr;
     u32 offset_ = 0;
@@ -2135,7 +2518,7 @@ private:
 
 } // namespace
 
-ir::Program Translate(const Cfg& cfg, const CodeReader& read, const ShaderHeader& header) {
+ir::Program Translate(const Cfg& cfg, const CodeReader& read, const ShaderHeader& header, const ImageShapes& images) {
     Program p;
     p.has_header = true;
     p.header = header;
@@ -2167,17 +2550,17 @@ ir::Program Translate(const Cfg& cfg, const CodeReader& read, const ShaderHeader
         p.unsupported.push_back({cfg.error_offset, 0, "control flow: " + cfg.error});
         return p;
     }
-    Translator(p, &p.header).Run(cfg, read);
+    Translator(p, &p.header, 0, 0, images).Run(cfg, read);
     return p;
 }
 
-ir::Program Translate(const Cfg& cfg, const CodeReader& read, u32 local_memory_bytes, u32 shared_memory_bytes) {
+ir::Program Translate(const Cfg& cfg, const CodeReader& read, u32 local_memory_bytes, u32 shared_memory_bytes, const ImageShapes& images) {
     Program p;
     if (!cfg.error.empty()) {
         p.unsupported.push_back({cfg.error_offset, 0, "control flow: " + cfg.error});
         return p;
     }
-    Translator(p, nullptr, local_memory_bytes, shared_memory_bytes).Run(cfg, read);
+    Translator(p, nullptr, local_memory_bytes, shared_memory_bytes, images).Run(cfg, read);
     return p;
 }
 

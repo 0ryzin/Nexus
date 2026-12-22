@@ -81,6 +81,8 @@ public:
 
     // Adds the base pointers of one program, read from its bound constant buffers.
     std::string Add(const shader::CompiledShader& sh, const ConstantBufferBinding* cbufs, AddressSpace& as);
+    // The memory of the program's storage images: `records` as ImageRecords gives them.
+    std::string AddImages(const shader::CompiledShader& sh, const std::vector<u32>& records, AddressSpace& as);
     // The view: brings it up to date. Copies: copies the mappings into host-visible buffers.
     std::string Create(AddressSpace& as);
     // After the work: copies back (copies), or tells the guest memories' observers which mappings

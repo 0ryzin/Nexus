@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // NEXUS shader compiler: integer, logic, conversion and set instructions. Known cases with values
 // worked out by hand; NEXUS_DUMP_WORDS=1 prints the words (checked with envydis when written).
+#include <array>
 #include <bit>
+#include <cstring>
 #include <cmath>
 #include <functional>
 #include <map>
@@ -14,7 +16,9 @@
 #include "gpu/shader/ir_interp.h"
 #include "gpu/shader/spirv.h"
 #include "gpu/shader/translate.h"
+#include "gpu/storage_image.h"
 #include "shader_asm.h"
+#include "tic_tsc.h"
 
 using namespace nexus::gpu::shader;
 using nexus::u32;
@@ -595,6 +599,115 @@ int main() {
                   p.Translated() ? "" : p.unsupported[0].what.c_str());
         }
         CHECK(EmitSpirv(p, SpirvStage::TestCompute).error.empty(), "its module");
+    }
+    { // storage images: formatted stores and loads of every format, against the bytes worked out here
+      // with the block-linear layout (gpu/block_linear.h) and plain C arithmetic
+        using namespace shader_asm;
+        using nexus::u8;
+        using nexus::gpu::BlockLinear;
+        std::map<u64, u32> memory;
+        auto run = [&](const std::vector<u64>& code, const std::vector<tic_tsc::Words>& tics, ir::ThreadState& s, std::string& why) {
+            Asm a;
+            for (u64 w : code) a.Emit(w);
+            a.Exit();
+            const auto words = a.Finish();
+            auto read = [words](u32 o, u64& v) { if (o / 8 >= words.size()) return false; v = words[o / 8]; return true; };
+            const Cfg cfg = BuildCfg(read, 8, static_cast<u32>(words.size() * 8));
+            const ir::Program first = Translate(cfg, read);
+            auto tic = [&](const ir::ImageUse& u) { return nexus::gpu::DecodeTic(tics.at(u.handle & 0xFF).w); }; // handle k: header k
+            ImageShapes shapes;
+            for (const auto& u : first.images) shapes.push_back(nexus::gpu::ImageShape(tic(u)));
+            const ir::Program p = Translate(cfg, read, 0, 0, shapes);
+            if (!p.Translated()) { why = p.unsupported[0].what; return false; }
+            std::vector<std::array<u32, ir::kImageWords>> records(p.images.size());
+            for (size_t k = 0; k < records.size(); ++k)
+                if (why = nexus::gpu::ImageRecord(p.images[k], tic(p.images[k]), records[k].data()); !why.empty()) return false;
+            s.image = [&](u32 use, u32 word) { return records.at(use).at(word); };
+            s.global_read = [&](u64 at, u32& v) { v = memory[at]; return true; };
+            s.global_write = [&](u64 at, u32 v) { memory[at] = v; return true; };
+            if (ir::Run(p, s) != ir::RunResult::Exit) { why = "did not run"; return false; }
+            const SpirvResult m = EmitSpirv(p, SpirvStage::TestCompute);
+            why = m.error.empty() ? CheckSpirvStructure(m.words) : m.error;
+            if (const char* dir = std::getenv("NEXUS_SPIRV_OUT"); dir && why.empty())
+                if (FILE* f = std::fopen((std::string(dir) + "/image_" + std::to_string(checks) + ".spv").c_str(), "wb")) { std::fwrite(m.words.data(), 4, m.words.size(), f); std::fclose(f); }
+            return why.empty();
+        };
+        auto bytes = [&](u64 at, u32 n) { std::array<u8, 16> b{}; for (u32 i = 0; i < n; ++i) b[i] = static_cast<u8>(memory[(at + i) & ~3ull] >> (8 * ((at + i) & 3))); return b; };
+        struct Case { u32 comp, type, size; u32 in[4]; u32 texel[4]; u32 back[4]; const char* what; };
+        const u32 one = B(1.0f);
+        const Case cases[] = {
+            {0x01, 7, 16, {B(1.5f), B(-2.0f), 0x7F800000u, 5}, {B(1.5f), B(-2.0f), 0x7F800000u, 5}, {B(1.5f), B(-2.0f), 0x7F800000u, 5}, "RGBA32F"},
+            {0x03, 7, 8, {B(1.0f), B(-2.0f), B(0.5f), B(65504.0f)}, {0xC0003C00u, 0x7BFF3800u}, {B(1.0f), B(-2.0f), B(0.5f), B(65504.0f)}, "RGBA16F"},
+            {0x03, 2, 8, {one, 0, B(0.5f), B(2.0f)}, {0x0000FFFFu, 0xFFFF8000u}, {one, 0, B(32768.0f / 65535.0f), one}, "RGBA16 UNORM"},
+            {0x04, 4, 8, {7, 0xFFFFFFFFu, 3, 4}, {7, 0xFFFFFFFFu}, {7, 0xFFFFFFFFu, 0, 1}, "RG32 UINT"},
+            {0x08, 2, 4, {B(0.2f), one, B(-3.0f), B(0.75f)}, {0xBF00FF33u}, {B(51.0f / 255.0f), one, 0, B(191.0f / 255.0f)}, "RGBA8 UNORM"},
+            {0x08, 1, 4, {one, B(-1.0f), B(0.5f), B(-9.0f)}, {0x8140817Fu}, {one, B(-1.0f), B(64.0f / 127.0f), B(-1.0f)}, "RGBA8 SNORM"},
+            {0x08, 3, 4, {5, static_cast<u32>(-5), 300, static_cast<u32>(-300)}, {0x807FFB05u}, {5, static_cast<u32>(-5), 127, static_cast<u32>(-128)}, "RGBA8 SINT"},
+            {0x08, 4, 4, {5, 255, 256, 0}, {0x00FFFF05u}, {5, 255, 255, 0}, "RGBA8 UINT"},
+            {0x09, 2, 4, {one, 0, one, B(0.5f)}, {0xBFF003FFu}, {one, 0, one, B(2.0f / 3.0f)}, "RGB10A2 UNORM"},
+            {0x0c, 7, 4, {B(0.25f), B(-1.0f), 1, 2}, {0xBC003400u}, {B(0.25f), B(-1.0f), 0, one}, "RG16F"},
+            {0x0f, 4, 4, {0xDEADBEEFu, 1, 2, 3}, {0xDEADBEEFu}, {0xDEADBEEFu, 0, 0, 1}, "R32 UINT"},
+            {0x15, 2, 2, {one, 0, one, 0}, {0xF81Fu}, {one, 0, one, one}, "B5G6R5"},
+            {0x18, 2, 2, {one, B(0.2f), 0, 0}, {0x33FFu}, {one, B(51.0f / 255.0f), 0, one}, "RG8 UNORM"},
+            {0x1b, 3, 2, {static_cast<u32>(-40000), 0, 0, 0}, {0x8000u}, {static_cast<u32>(-32768), 0, 0, 1}, "R16 SINT"},
+            {0x1d, 2, 1, {B(0.4f), 0, 0, 0}, {0x66u}, {B(0.4f), 0, 0, one}, "R8 UNORM"},
+            {0x21, 7, 4, {B(1.0f), B(-1.0f), B(0.5f), 0}, {0x3C0u | 0x1C0u << 22}, {one, 0, B(0.5f), one}, "R11G11B10F"},
+        };
+        constexpr u64 kAt = 0x1'0000'FE00ull - 0x200; // near a 4 GiB boundary's low word, so that addresses carry
+        for (const Case& c : cases) {
+            memory.clear();
+            const u32 w = 100, h = 60, x = 77, y = 43, layer = 2;
+            // a 2D array of 3 layers, block height 4 GOBs, 2 levels: the view shows level 1
+            auto t = tic_tsc::BlockLinear(c.comp, c.type, kAt, 2 * w, 2 * h, 5, 2, 1, 3);
+            t.Set(227, 224, 1);
+            const BlockLinear l0{2 * w * c.size, 2 * h, 1, 2, 0}, l1{w * c.size, h, 1, 2, 0};
+            const u64 stride = (l0.size() + l1.size() + l0.block_bytes() - 1) / l0.block_bytes() * l0.block_bytes();
+            const u64 at = kAt + layer * stride + l0.size() + l1.Offset(x * c.size, y);
+            for (u64 a = (at & ~3ull) - 4; a < at + 20; a += 4) memory[a] = 0xA5A5A5A5u;
+            ir::ThreadState s;
+            for (u32 k = 0; k < 4; ++k) s.r[8 + k] = c.in[k];
+            s.r[4] = x; s.r[5] = y; s.r[6] = layer;
+            s.r[20] = w; s.r[21] = y; s.r[22] = layer; // one past the row: dropped, and zeros
+            std::string why;
+            const bool ok = run({SustP(8, 4, 4, HandleImm(0)), SustP(8, 20, 4, HandleImm(0)), SuldP(12, 4, 4, HandleImm(0)), SuldP(16, 20, 4, HandleImm(0))}, {t}, s, why);
+            CHECK(ok, "image %s: %s", c.what, why.c_str());
+            if (!ok) continue;
+            const auto got = bytes(at, c.size);
+            CHECK(std::memcmp(got.data(), c.texel, c.size) == 0, "image %s: texel %02x%02x%02x%02x", c.what, got[3], got[2], got[1], got[0]);
+            const auto before = bytes(at - 1, 1), after = bytes(at + c.size, 1);
+            CHECK(before[0] == 0xA5 && after[0] == 0xA5, "image %s: neighbours", c.what);
+            for (u32 k = 0; k < 4; ++k) CHECK(s.r[12 + k] == c.back[k], "image %s: load component %u %08x, expected %08x", c.what, k, s.r[12 + k], c.back[k]);
+            CHECK(!(s.r[16] | s.r[17] | s.r[18] | s.r[19]), "image %s: a load outside", c.what);
+        }
+        { // raw accesses: 3D (block depth 4), bytes, a pitch image, a buffer; atomics through a handle read from c[1][8]
+            memory.clear();
+            auto vol = tic_tsc::BlockLinear(0x0f, 4, 0x40000, 40, 20, 2, 1, 0, 10);
+            vol.Set(104, 102, 2);
+            const BlockLinear vl{160, 20, 10, 1, 2};
+            const auto pit = tic_tsc::Pitch(0x08, 4, 0x80000, 50, 10, 256);
+            const auto buf = tic_tsc::Buffer(0x04, 4, 0x90004, 100);
+            ir::ThreadState s;
+            s.r[4] = 33; s.r[5] = 17; s.r[6] = 9; s.r[8] = 0x11223344; s.r[9] = 0x55667788;
+            s.r[40] = 131; s.r[41] = 7;             // byte 131 of row 7
+            s.r[42] = 99;                           // the buffer's last element
+            s.r[44] = 100;                          // one past it
+            s.r[60] = 5;
+            s.cbuf = [](u32 slot, u32 off) { return slot == 1 && off == 8 ? 0u : 0xBADu; };
+            const u64 ldc = Top(0xef94) | 50 | (u64{255} << 8) | (u64{7} << 16) | (u64{8} << 20) | (u64{1} << 36);
+            std::string why;
+            const u64 at = 0x40000 + vl.Offset(132, 17, 9);
+            // (the handle from c[1][8] stands for header (8 / 4) = 2 in this test: see `tic`)
+            const bool ok = run({SustD(8, 4, 5, HandleImm(2), 4), ldc, Suatom(30, 4, 60, 5, 50, 0), Suatom(31, 4, 60, 5, 50, 8), SustD(8, 40, 3, HandleImm(1), 0, true),
+                                 SuldD(32, 40, 3, HandleImm(1), 1, true), SustD(8, 42, 1, HandleImm(0), 5), SustD(8, 44, 1, HandleImm(0), 5), SuldD(34, 42, 1, HandleImm(0), 5)},
+                                {buf, pit, vol}, s, why);
+            CHECK(ok, "raw image accesses: %s", why.c_str());
+            CHECK(s.r[30] == 0x11223344 && s.r[31] == 0x11223349 && memory[at] == 5, "3D image: store, add, exchange (%x %x %x)", s.r[30], s.r[31], memory[at]);
+            CHECK(memory[0x80000 + 7 * 256 + 128] == 0x44000000u && s.r[32] == 0x44, "pitch image: a byte (%x %x)", memory[0x80000 + 7 * 256 + 128], s.r[32]);
+            CHECK(memory[0x90004 + 99 * 8] == 0x11223344 && memory[0x90008 + 99 * 8] == 0x55667788 && s.r[34] == 0x11223344 && s.r[35] == 0x55667788, "buffer image: 64 bits");
+            CHECK(!memory.count(0x90004 + 100 * 8), "buffer image: past the end");
+        }
+        CHECK(Refused(SustP(4, 0, 3, HandleImm(0)) & ~(u64{8} << 20), "some components"), "a partial formatted store");
+        CHECK(Refused(SuldP(4, 0, 3, HandleReg(9)), "not a word read from a constant buffer"), "a handle from nowhere");
     }
     std::printf("shader ops: %d checks, %d failures\n", checks, failures);
     return failures != 0;

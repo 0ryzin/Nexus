@@ -220,6 +220,7 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
                 break;
             }
             case Opcode::StoreLocal: { const u32 w = v[a0] >> 2; if (w < s.local.size()) s.local[w] = v[a1]; break; }
+            case Opcode::ImageParam: v[id] = s.image ? s.image(in.imm >> 4, in.imm & 15) : 0; break;
             case Opcode::GetSpecial: v[id] = s.special ? s.special(in.imm) : 0; break;
             case Opcode::GlobalLoad: case Opcode::GlobalStore: case Opcode::GlobalAtomic: {
                 const u64 addr = ((u64{v[a1]} << 32) | v[a0]) & ~u64{3};

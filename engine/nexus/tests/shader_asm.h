@@ -59,4 +59,19 @@ struct Asm {
     }
 };
 
+// Storage images. target: 0 1D, 1 buffer, 2 1D array, 3 2D, 4 2D array, 5 3D; the handle an immediate
+// or (HandleReg) a register. Fields from envydis gm107.c.
+constexpr u64 HandleImm(u32 h) { return u64{h} << 36 | 1ull << 51; }
+constexpr u64 HandleReg(u32 r) { return u64{r} << 39; }
+constexpr u64 kImgPT = 7ull << 16;
+constexpr u64 SuldP(u32 rd, u32 ra, u32 target, u64 handle) { return 0xeb00ull << 48 | kImgPT | rd | u64{ra} << 8 | 0xFull << 20 | u64{target} << 33 | handle; }
+constexpr u64 SuldD(u32 rd, u32 ra, u32 target, u64 handle, u32 size, bool ba = false) { return 0xeb10ull << 48 | kImgPT | rd | u64{ra} << 8 | u64{size} << 20 | u64{ba} << 23 | u64{target} << 33 | handle; }
+constexpr u64 SustP(u32 rs, u32 ra, u32 target, u64 handle) { return SuldP(rs, ra, target, handle) | 0x20ull << 48; }
+constexpr u64 SustD(u32 rs, u32 ra, u32 target, u64 handle, u32 size, bool ba = false) { return SuldD(rs, ra, target, handle, size, ba) | 0x20ull << 48; }
+// SUATOM with the handle in a register: operation (0 add .. 8 exchange), type (0 u32, 1 s32)
+constexpr u64 Suatom(u32 rd, u32 ra, u32 rb, u32 target, u32 handle_reg, u32 op, u32 type = 0) {
+    return 0xea70ull << 48 | kImgPT | rd | u64{ra} << 8 | u64{rb} << 20 | u64{op} << 29 | u64{target} << 33 | u64{type} << 36 | u64{handle_reg} << 39;
+}
+constexpr u64 SuatomCas(u32 rd, u32 ra, u32 rb, u32 target, u32 handle_reg) { return 0xead0ull << 48 | kImgPT | rd | u64{ra} << 8 | u64{rb} << 20 | u64{target} << 33 | u64{handle_reg} << 39; }
+
 } // namespace shader_asm

@@ -194,7 +194,7 @@ int main() {
         r.Stage(5, 5, 0x400, 4);
         r.Draw(4, 0, 3);
         std::string gap;
-        CHECK(!r.Submit(gap) && gap.find("pixel program at") != std::string::npos && gap.find("TEX.B") != std::string::npos && r.rec.draws.empty(),
+        CHECK(!r.Submit(gap) && gap.find("pixel program at") != std::string::npos && gap.find("TXA") != std::string::npos && r.rec.draws.empty(),
               "untranslatable program: %s", gap.c_str());
     }
     { // a geometry stage, and no renderer

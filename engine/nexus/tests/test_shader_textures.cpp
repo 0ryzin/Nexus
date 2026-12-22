@@ -216,11 +216,59 @@ int main() {
         CHECK(s.r[4] == 0xB0 && s.r[5] == 0xB1 && s.r[6] == 0xB3, "txq destinations");
         Spirv("txq", p);
         CHECK(Refused(Build({Texs(1, 0, 20, 2, 3, RZ, 5), Txq(1, 0xF, 4, 9, 5)}), "size component 2"), "txq depth of a 2D texture refused");
-        CHECK(Refused(Build({Txq(1, 0x3, 4, 9, 5)}), "does not sample"), "txq of an unsampled texture refused");
+        const ir::Program alone = Build({Txq(1, 0x3, 4, 9, 5)});
+        CHECK(alone.Translated() && alone.images.size() == 1 && alone.images[0].query && alone.images[0].handle == 5 && alone.textures.empty(), "txq of a texture the program does not sample: a record");
+        Spirv("txq_alone", alone);
         CHECK(Refused(Build({Texs(1, 0, 20, 2, 3, RZ, 5), Txq(2, 0x1, 4, 9, 5)}), "only the dimensions"), "txq texture type refused");
     }
     // ---- refusals ----
-    CHECK(Refused(Build({Texs(1, 0, 4, 2, 3, RZ, 1, false)}), "half-precision"), "texs f16");
+    { // TEXS.F16: rgba as halves, two to a register; one component alone in the low half
+        const ir::Program p = Build({Texs(1, 4, 4, 2, 3, 6, 1, false), Texs(1, 0, 10, 2, 3, RZ, 1, false)});
+        ir::ThreadState s; Fill(s);
+        s.texture = [](const ir::TexInfo&, const u32*) { return std::array<u32, 4>{B(1.0f), B(-2.0f), B(0.5f), 0}; };
+        CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit && s.r[4] == 0xC0003C00u && s.r[6] == 0x3800u && s.r[5] == 0x1005 && s.r[7] == 0x1007 && s.r[10] == 0x3C00u,
+              "texs f16: %x %x %x", s.r[4], s.r[6], s.r[10]);
+        Spirv("texs_f16", p);
+        StageInterface in;
+        in.texture_kind[1] = AttrType::Uint;
+        CHECK(EmitSpirv(p, SpirvStage::TestCompute, DenormMode::Preserve, &in).error.find("half-precision") != std::string::npos, "texs f16 of an integer texture refused");
+    }
+    { // the .B forms: r8 holds the handle, read from c[3][0x24]. TEX.B 2D LL: rb = handle, level; TLD.B 2D
+      // LL; TLD4.B component 2 with an offset; TXQ.B: ra = handle, level; TXD.B: ra = handle, coordinates
+        const u64 ldc = 0xef94000000000000ull | PT | 8 | (u64{255} << 8) | (u64{0x24} << 20) | (u64{3} << 36);
+        auto v = [](u32 top, u32 mask, u32 rd, u32 ra, u32 rb) { return (u64{top} << 48) | (u64{mask} << 31) | (u64{1} << 29) | (u64{rb} << 20) | (u64{ra} << 8) | rd | PT; };
+        const u64 mov_off = 0x010000000000f000ull | (u64{0x0102} << 20) | 9 | PT;
+        const ir::Program p = Build({ldc, v(0xdeb8, 0xF, 20, 2, 8) | (u64{3} << 37), v(0xddb8, 0xF, 24, 2, 8), mov_off,
+                                     v(0xdef8, 0xF, 28, 2, 8) | (u64{2} << 38) | (u64{1} << 36), v(0xdf50, 0x3, 32, 8, 0) | (u64{1} << 22), v(0xde78, 0xF, 36, 8, 12)});
+        ir::ThreadState s; Fill(s); std::vector<Request> q;
+        s.cbuf = [](u32 slot, u32 off) { return slot == 3 && off == 0x24 ? 0x1008u : 0u; };
+        CHECK(Run(p, s, q) && q.size() == 5, "bindless forms: %s", p.Translated() ? "" : p.unsupported[0].what.c_str());
+        if (q.size() == 5) {
+            for (const Request& r : q) CHECK(r.info.handle == ir::CbufHandle(3, 0x24), "bindless: the handle's place (%x)", r.info.handle);
+            CHECK(q[0].info.lod == TexLod::Explicit && q[0].args == (std::vector<u32>{0x1002, 0x1003, 0x1009}), "tex.b operands");
+            CHECK(q[1].info.kind == TexKind::Fetch && q[1].args == (std::vector<u32>{0x1002, 0x1003, 0x1009}), "tld.b operands");
+            CHECK(q[2].info.gather_comp == 2 && q[2].info.offset_const && q[2].info.offset_value == 0x0102, "tld4.b operands");
+            CHECK(q[3].info.kind == TexKind::QuerySize && q[3].args == (std::vector<u32>{0x0102}), "txq.b operands");
+            CHECK(q[4].info.lod == TexLod::Grad && q[4].args == (std::vector<u32>{0x0102, 0x100a, 0x100c, 0x100d, 0x100e, 0x100f}), "txd.b operands");
+        }
+        CHECK(p.textures.size() == 1, "bindless: one texture");
+        Spirv("bindless", p);
+        CHECK(Refused(Build({ldc, 0x5c18000000000000ull | PT | 8 | (u64{8} << 8) | (u64{8} << 20), v(0xdeb8, 0xF, 20, 2, 8)}), "not a word read"), "a computed handle refused");
+    }
+    { // TMML.LOD in a pixel program: 8.8 fixed point, the computed level then the one read
+        ShaderHeader h{};
+        h.shader_type = ShaderType::Pixel;
+        Asm a;
+        a.Emit(0xdf58000000000000ull | PT | (u64{5} << 36) | (u64{3} << 31) | (u64{1} << 29) | (u64{2} << 8) | 4);
+        a.Exit();
+        const auto w = a.Finish();
+        auto read = [w](u32 o, u64& v) { if (o / 8 >= w.size()) return false; v = w[o / 8]; return true; };
+        const ir::Program p = Translate(BuildCfg(read, 8, static_cast<u32>(w.size() * 8)), read, h);
+        ir::ThreadState s; Fill(s);
+        s.texture = [](const ir::TexInfo&, const u32*) { return std::array<u32, 4>{B(0.0f), B(-1.5f), 0, 0}; };
+        CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit && s.r[4] == static_cast<u32>(-384) && s.r[5] == 0, "tmml: %x %x %s", s.r[4], s.r[5], p.Translated() ? "" : p.unsupported[0].what.c_str());
+        Spirv("tmml", p, SpirvStage::Fragment);
+    }
     { // offsets: TEX 2D explicit level + offset (rb: level, offset; the offset a constant set just
       // before: Vulkan's ConstOffset), TLDS 2D LZ AOFFI ((x, y), offset; a register offset is added
       // to the coordinates), TLD4S AOFFI + DC ((x, y), (offset, reference)), TLD4 single offset
@@ -239,7 +287,14 @@ int main() {
         }
         Spirv("offsets", p);
         CHECK(Refused(Build({TexV(3, false, 1, 1, false, 20, 2, 8, 1) | (u64{1} << 54)}), "not a constant"), "sampling with a register offset refused");
-        CHECK(Refused(Build({Tld4(0, false, 1, 1, false, 24, 2, 8, 4) | (u64{1} << 55)}), "four texel offsets"), "tld4 ptp refused");
+        { // TLD4.PTP: offsets (1, 2), (3, 4), (5, 6), (-1, 7) in r8, r9: four gathers, the last component of each
+            const ir::Program g = Build({Tld4(0, false, 0xF, 1, false, 24, 2, 8, 4) | (u64{1} << 55)});
+            ir::ThreadState t; Fill(t); t.r[8] = 0x04030201; t.r[9] = 0x07FF0605; std::vector<Request> r;
+            CHECK(Run(g, t, r) && r.size() == 4, "tld4 ptp");
+            if (r.size() == 4) CHECK((r[0].args[2] & 0xFFFF) == 0x0201 && (r[1].args[2] & 0xFFFF) == 0x0403 && (r[2].args[2] & 0xFFFF) == 0x0605 && (r[3].args[2] & 0xFFFF) == 0x07FF, "tld4 ptp offsets");
+            CHECK(t.r[24] == 0xA3 && t.r[25] == 0xB3 && t.r[26] == 0xC3 && t.r[27] == 0xD3, "tld4 ptp results");
+            Spirv("tld4_ptp", g);
+        }
         CHECK(Refused(Build({TexV(0, false, 1, 3, false, 4, 2, 8, 1) | (u64{1} << 54)}), "cube"), "offsets on a cube refused");
     }
     { // TXD: coordinates in ra..; (array) layer with offsets << 16; rb..: dx0, dy0, dx1, dy1

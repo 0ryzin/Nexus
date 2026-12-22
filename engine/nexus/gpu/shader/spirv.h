@@ -52,6 +52,11 @@ struct StageInterface {
     // each, X lowest; 0 zero, 2..5 R..A, 6 integer one, 7 float one): Vulkan's buffer views have no
     // swizzle, so it is compiled in.
     std::map<u32, u32> texture_buffer;
+    // Storage images: a uniform buffer { uvec4 w[4 * uses]; } with a record of ir::kImageWords words for
+    // each use (CompiledShader::images), and what is compiled in of each (ir::kShapeKnown); empty until
+    // the images have been looked up.
+    u32 image_binding = 62;
+    std::vector<u32> image_shape;
     // Pixel shaders: the alpha test (SET_ALPHA_TEST/FUNC/REF) on colour output 0's alpha before the
     // outputs are written; a failing pixel is killed. alpha_func in Vulkan's VkCompareOp order (0 never
     // .. 7 always; 7: no test).

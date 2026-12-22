@@ -5,6 +5,7 @@
 // knows which guest buffers to make available. Original NEXUS code.
 #pragma once
 
+#include <map>
 #include <set>
 #include <string>
 #include <utility>
@@ -15,11 +16,15 @@ namespace nexus::gpu::shader {
 
 struct GlobalBases {
     std::set<std::pair<u32, u32>> bases; // (constant buffer slot, byte offset of the low word)
+    std::set<u32> images;                // storage image uses whose own memory is accessed
     std::string unresolved;              // why an access could not be traced (empty: all traced)
 };
 
 // Follows the registers across blocks (a value is known at a block's entry when every
 // predecessor leaves the same base in that register).
 GlobalBases FindGlobalBases(const ir::Program& p);
+
+// Which constant-buffer word each of `values` is a plain copy of (values that are not are left out).
+std::map<u32, std::pair<u32, u32>> TraceCbufWords(const ir::Program& p, const std::set<u32>& values);
 
 } // namespace nexus::gpu::shader

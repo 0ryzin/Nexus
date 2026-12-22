@@ -13,11 +13,16 @@
 
 namespace nexus::gpu::shader {
 
+// What the compiler is told of the storage images a program uses (StageInterface::image_shape); without
+// it an image counts as block-linear with one 32-bit integer component (good enough to find the images).
+using ImageShapes = std::vector<u32>;
+
 // Compute and test programs: no shader program header.
-ir::Program Translate(const Cfg& cfg, const CodeReader& read, u32 local_memory_bytes = 0, u32 shared_memory_bytes = 0);
+ir::Program Translate(const Cfg& cfg, const CodeReader& read, u32 local_memory_bytes = 0, u32 shared_memory_bytes = 0,
+                      const ImageShapes& images = {});
 // Graphics programs: the header decides the stage, the attribute interface and (pixel shaders)
 // where the outputs are. An inconsistent header, or an interface NEXUS does not handle yet,
 // makes the program unsupported with the reason.
-ir::Program Translate(const Cfg& cfg, const CodeReader& read, const ShaderHeader& header);
+ir::Program Translate(const Cfg& cfg, const CodeReader& read, const ShaderHeader& header, const ImageShapes& images = {});
 
 } // namespace nexus::gpu::shader

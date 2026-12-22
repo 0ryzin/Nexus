@@ -44,6 +44,7 @@ struct ThreadState {
     std::function<std::array<u32, 4>(const TexInfo& op, const u32* args)> texture;
     // Special registers (S2R numbering); unset reads as 0. Local memory: sized and zeroed by Run.
     std::function<u32(u32 sr)> special;
+    std::function<u32(u32 use, u32 word)> image; // storage image records (ImageWord); unset reads as 0
     std::vector<u32> local;
     std::vector<u32> shared; // compute: the thread block's shared memory, sized and zeroed by Run (one thread runs)
     // Global memory, 32-bit words at 4-byte aligned guest addresses: unset reads 0 (and results

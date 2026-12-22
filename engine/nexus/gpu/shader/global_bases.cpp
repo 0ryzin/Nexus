@@ -20,6 +20,7 @@ struct Base {
     bool operator==(const Base& o) const { return kind == o.kind && (kind != Known || (slot == o.slot && offset == o.offset)); }
 };
 constexpr Base kNone{Base::None, 0, 0};
+constexpr u32 kImageSlot = 0x100; // slots from here: storage image records
 
 Base Meet(const Base& a, const Base& b) {
     if (a.kind == Base::Top) return b;
@@ -29,10 +30,17 @@ Base Meet(const Base& a, const Base& b) {
 
 class Tracer {
 public:
-    explicit Tracer(const ir::Program& p) : p_(p), block_of_(p.insts.size(), ~0u) {
+    explicit Tracer(const ir::Program& p, bool exact = false) : p_(p), exact_(exact), block_of_(p.insts.size(), ~0u) {
         for (u32 b = 0; b < p.blocks.size(); ++b) {
             index_[p.blocks[b].begin] = b;
-            for (u32 v : p.blocks[b].code) block_of_[v] = b;
+            std::map<u32, u32> written; // registers written earlier in the block (programs not yet optimised read them back)
+            for (u32 v : p.blocks[b].code) {
+                block_of_[v] = b;
+                const ir::Inst& in = p.insts[v];
+                if (in.op == Opcode::SetReg) written[in.imm] = in.args[0];
+                else if (in.op == Opcode::GetReg)
+                    if (auto it = written.find(in.imm); it != written.end()) source_[v] = it->second;
+            }
         }
         preds_.resize(p.blocks.size());
         for (u32 b = 0; b < p.blocks.size(); ++b)
@@ -76,7 +84,12 @@ public:
             if (in.nargs > 1) break; // a computed slot
             if (in.nargs == 1 && p_.insts[in.args[0]].op == Opcode::Imm) r = Base{Base::Known, in.imm, p_.insts[in.args[0]].imm & ~3u};
             break;
+        case Opcode::BitcastToU32: case Opcode::BitcastToF32: r = Of(in.args[0]); break;
+        case Opcode::ImageParam: // an image's address: a base of its own
+            if ((in.imm & 15) <= ir::ImgAddrHi && !exact_) r = Base{Base::Known, kImageSlot + (in.imm >> 4), 4 * (in.imm & 15)};
+            break;
         case Opcode::IAdd: {
+            if (exact_) break;
             const Base a = Of(in.args[0]), b = Of(in.args[1]);
             if (a.kind == Base::Top || b.kind == Base::Top) r = Base{};
             else if (a.kind == Base::Known && b.kind == Base::None) r = a;
@@ -84,7 +97,8 @@ public:
             break; // both bases, or neither: not a base pointer
         }
         case Opcode::GetReg:
-            if (in.imm < 256 && block_of_[v] != ~0u) r = entry_[block_of_[v]][in.imm];
+            if (auto it = source_.find(v); it != source_.end()) r = Of(it->second);
+            else if (in.imm < 256 && block_of_[v] != ~0u) r = entry_[block_of_[v]][in.imm];
             break;
         default: break;
         }
@@ -108,11 +122,13 @@ private:
     }
 
     const ir::Program& p_;
+    const bool exact_; // copies of a word only, not sums
     std::vector<u32> block_of_;
     std::map<u32, u32> index_;
     std::vector<std::vector<u32>> preds_;
     std::vector<std::vector<Base>> entry_;
     std::map<u32, Base> memo_;
+    std::map<u32, u32> source_; // a register read -> the value written to it earlier in its block
 };
 
 } // namespace
@@ -136,8 +152,19 @@ GlobalBases FindGlobalBases(const ir::Program& p) {
                              [&] { char b[16]; std::snprintf(b, sizeof b, "%x", lo.offset + 4); return std::string(b); }() + "])";
             continue;
         }
-        out.bases.insert({lo.slot, lo.offset});
+        if (lo.slot >= kImageSlot) out.images.insert(lo.slot - kImageSlot);
+        else out.bases.insert({lo.slot, lo.offset});
     }
+    return out;
+}
+
+std::map<u32, std::pair<u32, u32>> TraceCbufWords(const ir::Program& p, const std::set<u32>& values) {
+    std::map<u32, std::pair<u32, u32>> out;
+    if (values.empty()) return out;
+    Tracer t(p, true);
+    t.Solve();
+    for (u32 v : values)
+        if (const Base b = t.Of(v); b.kind == Base::Known) out[v] = {b.slot, b.offset};
     return out;
 }
 

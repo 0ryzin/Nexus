@@ -14,6 +14,7 @@
 
 #include "gpu/block_linear.h"
 #include "gpu/formats.h"
+#include "gpu/storage_image.h"
 #include "gpu/texture.h"
 #include "gpu/gpu.h"
 #include "gpu/renderer.h"
@@ -340,6 +341,7 @@ void TextureTypes(shader::StageInterface& iface, const shader::CompiledShader& s
         else if (h.r_type == 4) iface.texture_kind[handle] = shader::AttrType::Uint;
         if (h.type == TicType::D1Buffer) iface.texture_buffer[handle] = h.source[0] | h.source[1] << 3 | h.source[2] << 6 | h.source[3] << 9;
     }
+    iface.image_shape = ImageShapes(sh, regs, cbufs, as); // storage images: formats and layouts
 }
 
 class Maxwell3D final : public Engine {
@@ -414,6 +416,7 @@ private:
             iface.cbuf_binding_base = j * 18;
             iface.texture_binding_base = 6 * 18 + j * 32; // after the 6 x 18 constant buffers; 32 per stage
             iface.global_table_binding = 6 * 18 + 6 * 32 + j;
+            iface.image_binding = 6 * 18 + 6 * 32 + 6 + j;
             // integer vertex attributes and render targets are integers to the shader
             static const shader::AttrType kKind[3] = {shader::AttrType::Float, shader::AttrType::Sint, shader::AttrType::Uint};
             for (u32 i = 0; i < 32; ++i) iface.vertex_input[i] = kKind[static_cast<int>(VertexAttributeKind(regs_[(0x1160 + 4 * i) / 4]))];
@@ -470,7 +473,7 @@ private:
             // textures with integer formats are sampled with integer types: compiled again with their handles
             // (a texture that cannot be read is left to the renderer, which names the reason)
             TextureTypes(iface, *st.shader, regs_.data(), st.cbufs.data(), c.as, -1);
-            if (!iface.texture_kind.empty() || !iface.texture_buffer.empty()) {
+            if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.image_shape.empty()) {
                 st.shader = c.gpu.shader_cache->Get(st.stage, guest, iface);
                 if (!st.shader->Ok()) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + st.shader->error);
             }
@@ -727,6 +730,7 @@ private:
         iface.cbuf_binding_base = 0;
         iface.texture_binding_base = 18;
         iface.global_table_binding = 18 + 32;
+        iface.image_binding = 18 + 32 + 1;
         iface.compute_block[0] = F(607, 592);
         iface.compute_block[1] = F(623, 608);
         iface.compute_block[2] = F(639, 624);
@@ -745,7 +749,7 @@ private:
         if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
         // integer textures are sampled with integer types: compiled again with their handles (as for draws)
         TextureTypes(iface, *call.shader, regs_.data(), call.cbufs.data(), c.as, call.sampler_via_header);
-        if (!iface.texture_kind.empty() || !iface.texture_buffer.empty()) {
+        if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.image_shape.empty()) {
             call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, guest, iface);
             if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
         }

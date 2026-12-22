@@ -66,6 +66,7 @@ enum class Opcode : u16 {
     // local memory (Program::local_bytes per thread, zero at the start) and special registers
     LoadLocal,        // U32: the word at byte address args[0] (low two bits ignored); outside: 0
     StoreLocal,       // args: byte address, value; outside the memory: dropped
+    ImageParam,       // U32: word (imm & 15) of the record of storage image use imm >> 4 (Program::images, ImageWord)
     GetSpecial,       // U32: special register imm (S2R numbering; Program::specials lists them)
     // global memory: 64-bit guest GPU addresses as (low, high) U32 pairs; 32-bit words (low two
     // address bits ignored). Which guest ranges are mapped is the renderer's business (SPIR-V: a
@@ -92,6 +93,7 @@ enum class TexKind : u8 {
     Sample,    // filtered, normalised float coordinates; result: four floats
     Fetch,     // one texel, integer coordinates and level; result: four floats
     Gather,    // the gather_comp component of the 2x2 footprint; result: four floats
+    QueryLod,  // the levels an implicit sample at the coordinates uses: the one read, the computed one (two floats)
     QuerySize, // width, height, depth or layers (integers, as many as the image has), levels in w
 };
 enum class TexLod : u8 { Implicit, Zero, Bias, Explicit, Grad };
@@ -99,6 +101,7 @@ struct TexInfo {
     TexKind kind = TexKind::Sample;
     TexDim dim = TexDim::D2;
     bool array = false, shadow = false;
+    bool half = false; // the program packs the results as halves (floats only)
     TexLod lod = TexLod::Implicit;
     u32 handle = 0;
     u8 gather_comp = 0;
@@ -118,6 +121,10 @@ struct TexInfo {
     // Vulkan allows non-constant offsets only on gathers. offset_arg is then -1.
     bool offset_const = false;
     u32 offset_value = 0;
+    // The handle is in a register (.B): its value, until the translation's end finds where it was read from.
+    u32 handle_value = ~0u;
+    // QuerySize of an image the program does not sample: answered from this storage image record.
+    int image = -1;
 };
 inline u32 TexCoords(TexDim d) { return d == TexDim::D1 ? 1 : d == TexDim::D2 ? 2 : 3; }
 // How the program uses one texture handle (the image type it needs).
@@ -126,6 +133,39 @@ struct TexBinding {
     bool array = false, shadow = false, ms = false;
 };
 // Program::specials numbers for PIXLD's results (S2R's registers are below 0x100)
+// ---- storage images (SULD, SUST, SUATOM, SURED) ----
+// They are translated to global memory accesses: the texel's address is computed in the program from
+// the image's memory layout, so a store lands in guest memory in the image's own layout, whatever the
+// image's format, and an access of another size, an atomic or another program sees it. Each use has a
+// record of kImageWords words, which the renderer fills from the texture header (gpu/vk/images.h).
+enum ImageWord : u32 {
+    ImgAddrLo, ImgAddrHi,      // the first level the header's view shows, layer 0
+    ImgWidth, ImgHeight,       // in elements (texels; compressed blocks)
+    ImgLayers,                 // slices of a 3D image, else array layers (6 for each cube)
+    ImgBlockHeight, ImgBlockDepth, // log2 GOBs (block-linear images)
+    ImgStride,                 // GOBs in a row of blocks; pitch images: bytes in a row
+    ImgSliceBytes,             // 3D: the bytes of one layer of blocks
+    ImgLayerBytes,             // arrays: from one layer to the next
+    ImgQueryWidth, ImgQueryHeight, ImgQueryDepth, ImgQueryLevels, // the header's own size (TXQ)
+    kImageWords = 16
+};
+// What is compiled in of an image (StageInterface::image_shape): bits 6:0 the header's COMPONENTS,
+// 9:7 its data type (as R_DATA_TYPE), 10 not block-linear, 11 set when known.
+constexpr u32 kShapeLinear = 1u << 10, kShapeKnown = 1u << 11;
+struct ImageUse {
+    u32 handle = 0;                 // as for textures
+    u32 handle_value = ~0u;         // while translating: the value of a handle in a register
+    TexDim dim = TexDim::D2;        // D1, D2, D3
+    bool array = false, buffer = false;
+    bool typed = false;             // converted from or to the image's format (.P)
+    bool query = false;             // only its size is asked for
+    bool operator==(const ImageUse&) const = default;
+};
+// Texture handles: a word index into the constant buffer that SET_BINDLESS_TEXTURE selects or, with
+// this bit, the constant buffer word a program read the handle from (slot in bits 20:16, word index
+// in bits 13:0).
+constexpr u32 kHandleInCbuf = 0x80000000u;
+constexpr u32 CbufHandle(u32 slot, u32 offset) { return kHandleInCbuf | slot << 16 | (offset & 0xFFFF) >> 2; }
 constexpr u32 kSpecialSampleId = 0x100, kSpecialCoverageMask = 0x101;
 
 enum GlobalAtomicOp : u32 { AtomAdd = 0, AtomSMin, AtomUMin, AtomSMax, AtomUMax, AtomAnd, AtomOr, AtomXor, AtomExch,
@@ -212,6 +252,7 @@ struct Program {
     std::set<u32> specials;     // special registers read
     std::vector<TexInfo> tex;
     std::map<u32, TexBinding> textures;
+    std::vector<ImageUse> images; // one entry for each storage image instruction
 
     bool Translated() const { return unsupported.empty(); }
 };

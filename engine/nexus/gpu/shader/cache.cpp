@@ -39,6 +39,9 @@ void HashIface(Hash& h, const StageInterface& i) {
     for (auto [handle, kind] : i.texture_kind) { h.U32(handle); h.U32(static_cast<u32>(kind)); }
     h.U32(static_cast<u32>(i.texture_buffer.size()));
     for (auto [handle, sources] : i.texture_buffer) { h.U32(handle); h.U32(sources); }
+    h.U32(i.image_binding);
+    h.U32(static_cast<u32>(i.image_shape.size()));
+    for (u32 s : i.image_shape) h.U32(s);
     h.U32(i.alpha_func);
     h.U32(std::bit_cast<u32>(i.alpha_ref));
     for (u32 k = 0; k < 3; ++k) h.U32(i.compute_block[k]);
@@ -52,6 +55,7 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
            a.texture_binding_base == b.texture_binding_base && a.y_negate == b.y_negate && a.geometry_input_vertices == b.geometry_input_vertices &&
            a.tess_domain == b.tess_domain && a.tess_spacing == b.tess_spacing && a.tess_cw == b.tess_cw && a.tess_points == b.tess_points &&
            a.global_table_binding == b.global_table_binding && a.texture_kind == b.texture_kind && a.texture_buffer == b.texture_buffer &&
+           a.image_binding == b.image_binding && a.image_shape == b.image_shape &&
            a.alpha_func == b.alpha_func && std::bit_cast<u32>(a.alpha_ref) == std::bit_cast<u32>(b.alpha_ref) &&
            std::equal(a.compute_block, a.compute_block + 3, b.compute_block) && a.compute_local_bytes == b.compute_local_bytes &&
            a.compute_shared_bytes == b.compute_shared_bytes && std::bit_cast<u32>(a.point_size) == std::bit_cast<u32>(b.point_size) &&
@@ -59,7 +63,7 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 18; // 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
+constexpr u32 kFormat = 19; // 19: storage images; 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
                             // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input; 8: integer texture handles; 9: alpha test; 10: global memory base pointers; 11: compute; 12: biased sampling outside pixel programs;
                             // 13: shared memory of exactly the declared size; 14: a sorted global memory table of any length;
                             // 15: point size for draws of points
@@ -116,8 +120,8 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
         std::memcpy(&w, code + o, 8);
         return true;
     };
-    ir::Program p = compute ? Translate(BuildCfg(read, 8, code_size), read, iface.compute_local_bytes, iface.compute_shared_bytes)
-                            : Translate(BuildCfg(read, 8, code_size), read, header);
+    ir::Program p = compute ? Translate(BuildCfg(read, 8, code_size), read, iface.compute_local_bytes, iface.compute_shared_bytes, iface.image_shape)
+                            : Translate(BuildCfg(read, 8, code_size), read, header, iface.image_shape);
     if (!p.Translated()) {
         out.error = p.unsupported[0].what;
         if (p.unsupported.size() > 1) out.error += " (and " + std::to_string(p.unsupported.size() - 1) + " more)";
@@ -129,6 +133,7 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
     if (std::string e = CheckSpirvStructure(r.words); !e.empty()) { out.error = "SPIR-V structure: " + e; return out; }
     out.spirv = std::move(r.words);
     for (auto [h, b] : p.textures) out.textures.push_back({h, b});
+    out.images = p.images;
     out.uses_global = p.uses_global;
     out.local_bytes = p.local_bytes;
     for (u32 i = 0; i < p.cbufs_used.size(); ++i) if (p.cbufs_used[i]) out.cbufs_used |= 1u << i;
@@ -147,6 +152,7 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
     if (p.uses_global) {
         const GlobalBases g = FindGlobalBases(p);
         out.global_bases.assign(g.bases.begin(), g.bases.end());
+        out.global_images.assign(g.images.begin(), g.images.end());
         out.global_unresolved = g.unresolved;
         for (const ir::Inst& in : p.insts)
             if (in.op == ir::Opcode::GlobalStore || in.op == ir::Opcode::GlobalAtomic) out.global_writes = true;
@@ -214,6 +220,9 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             for (auto [handle, kind] : e->iface.texture_kind) { x.U32(handle); x.U32(static_cast<u32>(kind)); }
             x.U32(static_cast<u32>(e->iface.texture_buffer.size()));
             for (auto [handle, sources] : e->iface.texture_buffer) { x.U32(handle); x.U32(sources); }
+            x.U32(e->iface.image_binding);
+            x.U32(static_cast<u32>(e->iface.image_shape.size()));
+            for (u32 s : e->iface.image_shape) x.U32(s);
             x.U32(e->iface.alpha_func);
             x.U32(std::bit_cast<u32>(e->iface.alpha_ref));
             for (u32 k = 0; k < 3; ++k) x.U32(e->iface.compute_block[k]);
@@ -228,6 +237,10 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             x.Str(e->error);
             x.U32(static_cast<u32>(e->textures.size()));
             for (auto [h, b] : e->textures) { x.U32(h); x.U32(static_cast<u32>(b.dim)); x.U32(b.array); x.U32(b.shadow); x.U32(b.ms); }
+            x.U32(static_cast<u32>(e->images.size()));
+            for (const ir::ImageUse& u : e->images) { x.U32(u.handle); x.U32(static_cast<u32>(u.dim) | u32{u.array} << 2 | u32{u.buffer} << 3 | u32{u.typed} << 4 | u32{u.query} << 5); }
+            x.U32(static_cast<u32>(e->global_images.size()));
+            for (u32 i : e->global_images) x.U32(i);
             x.U32(e->uses_global);
             x.U32(e->local_bytes);
             x.U32(e->cbufs_used);
@@ -314,6 +327,10 @@ bool ShaderCache::Load(const std::string& path, std::string* reason) {
         const u32 bn = x.U32();
         if (!x.ok || bn > 8192) { stopped = "bad entry " + std::to_string(k); break; }
         for (u32 i = 0; i < bn; ++i) { const u32 handle = x.U32(); e->iface.texture_buffer[handle] = x.U32() & 0xFFF; }
+        e->iface.image_binding = x.U32();
+        const u32 shapes = x.U32();
+        if (!x.ok || shapes > 4096) { stopped = "bad entry " + std::to_string(k); break; }
+        for (u32 i = 0; i < shapes; ++i) e->iface.image_shape.push_back(x.U32());
         e->iface.alpha_func = x.U32() & 7;
         e->iface.alpha_ref = std::bit_cast<float>(x.U32());
         for (u32 k = 0; k < 3; ++k) e->iface.compute_block[k] = x.U32();
@@ -339,6 +356,20 @@ bool ShaderCache::Load(const std::string& path, std::string* reason) {
             const u32 h = x.U32(), dim = x.U32(), array = x.U32(), shadow = x.U32(), ms = x.U32();
             e->textures.push_back({h, ir::TexBinding{static_cast<ir::TexDim>(dim & 3), array != 0, shadow != 0, ms != 0}});
         }
+        const u32 ni = x.U32();
+        if (!x.ok || ni > 4096) { stopped = "bad entry " + std::to_string(k); break; }
+        for (u32 i = 0; i < ni; ++i) {
+            ir::ImageUse u;
+            u.handle = x.U32();
+            const u32 b = x.U32();
+            u.dim = static_cast<ir::TexDim>(b & 3);
+            u.array = b & 4; u.buffer = b & 8; u.typed = b & 16; u.query = b & 32;
+            e->images.push_back(u);
+        }
+        const u32 ng = x.U32();
+        if (!x.ok || ng > ni) { stopped = "bad entry " + std::to_string(k); break; }
+        for (u32 i = 0; i < ng; ++i) { e->global_images.push_back(x.U32()); if (e->global_images.back() >= ni) x.ok = false; }
+        if (!x.ok) { stopped = "bad entry " + std::to_string(k); break; }
         e->uses_global = x.U32() != 0;
         e->local_bytes = x.U32();
         e->cbufs_used = x.U32();

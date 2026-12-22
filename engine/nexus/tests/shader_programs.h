@@ -54,7 +54,7 @@ inline std::vector<unsigned char> Pixel(bool with_tex = false) {
     shader_asm::Asm a;
     for (u32 c = 0; c < 3; ++c) a.Emit(Ipa(c, 0x80 + 4 * c, 0));
     a.Emit(Ldc(3, 3, 8));
-    if (with_tex) a.Emit(0xdeb8000000070000ull); // TEX.B: not translated yet
+    if (with_tex) a.Emit(0xdf40000000070000ull); // TXA: not translated yet
     a.Exit();
     return Bytes(h, a);
 }
