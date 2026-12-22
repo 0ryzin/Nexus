@@ -119,11 +119,11 @@ jobs:
       - name: Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang ninja-build cmake python3 python3-cryptography spirv-tools libvulkan-dev mesa-vulkan-drivers libxcb1-dev xvfb xauth
+          sudo apt-get install -y clang ninja-build cmake python3 python3-cryptography spirv-tools libvulkan-dev mesa-vulkan-drivers libxcb1-dev xvfb xauth lld
       - name: Build
         run: |
           cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target test_vk_present test_engine_abi nexus_engine test_shader_spirv test_shader_graphics test_shader_textures test_shader_ops shader_tex_fuzz vk_texture_run shader_fuzz test_vk_device test_vk_renderer test_ipc shader_fuzz_graphics vk_shader_run vk_graphics_run
+          cmake --build build --target guest_programs test_vk_present test_engine_abi nexus_engine test_shader_spirv test_shader_graphics test_shader_textures test_shader_ops shader_tex_fuzz vk_texture_run shader_fuzz test_vk_device test_vk_renderer test_ipc shader_fuzz_graphics vk_shader_run vk_graphics_run
       - name: spirv-val on the unit-test modules
         run: |
           mkdir -p spv

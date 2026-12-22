@@ -1,0 +1,4 @@
+# LeakSanitizer suppressions for the tests (engine/nexus). Allocations made inside the host's sound
+# libraries when they fail to open a device (no sound card on CI machines) belong to those libraries.
+leak:libasound.so
+leak:libpulse

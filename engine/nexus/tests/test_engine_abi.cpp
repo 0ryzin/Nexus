@@ -70,6 +70,12 @@ int main() {
     CHECK(status(buf, sizeof buf) > 0 && std::string(buf).find("\"state\":\"idle\"") != std::string::npos, "idle before a start: %s", buf);
     CHECK(start("{not json") == -2 && start("{\"title\":\"x\"}") == -2, "bad requests refused (-2)");
 
+    const char* need = std::getenv("NEXUS_REQUIRE_DISPLAY");
+    if (!std::filesystem::exists(NEXUS_GUEST_NRO)) { // the guest programs need clang and ld.lld for AArch64
+        std::printf("%s: the guest test program was not built (%s)\n", need && *need == '1' ? "FAIL" : "skipped", NEXUS_GUEST_NRO);
+        std::printf("engine abi: %d checks, %d failures\n", checks, failures);
+        return need && *need == '1' ? 1 : (failures ? 1 : 77);
+    }
     const auto data = std::filesystem::temp_directory_path() / "nexus-engine-abi-test";
     std::error_code ec;
     std::filesystem::remove_all(data, ec);
@@ -85,7 +91,6 @@ int main() {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     const bool stopped = st.find("\"state\":\"stopped\"") != std::string::npos, error = st.find("\"state\":\"error\"") != std::string::npos;
-    const char* need = std::getenv("NEXUS_REQUIRE_DISPLAY");
     std::printf("session status: %s\n", st.c_str());
     if (need && *need == '1') CHECK(stopped, "with a display, the guest test program runs to its exit");
     else CHECK(stopped || (error && st.find("\"message\":") != std::string::npos), "the session ends, stopped or with its reason");

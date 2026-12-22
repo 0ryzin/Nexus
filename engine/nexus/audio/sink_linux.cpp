@@ -2,7 +2,9 @@
 // Linux audio sinks: PulseAudio's simple API (libpulse-simple, which PipeWire also provides) and
 // ALSA (libasound), both loaded at run time so that NEXUS neither needs their headers to build nor
 // fails to start where they are missing. Only the public functions and structures used are
-// declared here, as the libraries' documented ABI gives them. Original NEXUS code.
+// declared here, as the libraries' documented ABI gives them. A library, once loaded, stays loaded
+// (unloading sound libraries with threads or atexit handlers of their own is unsafe, and their
+// own allocations stay attributable to them). Original NEXUS code.
 #include "audio/sink.h"
 
 #ifndef _WIN32
@@ -49,7 +51,6 @@ protected:
     }
     void DeviceClose() override {
         if (pa_) { free_(pa_); pa_ = nullptr; }
-        if (lib_) { dlclose(lib_); lib_ = nullptr; }
     }
 
 private:
@@ -105,7 +106,6 @@ protected:
     }
     void DeviceClose() override {
         if (pcm_) { close_(pcm_); pcm_ = nullptr; }
-        if (lib_) { dlclose(lib_); lib_ = nullptr; }
     }
 
 private:
