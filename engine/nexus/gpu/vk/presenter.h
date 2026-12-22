@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "gpu/renderer.h"
 #include "gpu/vk/device.h"
 #include "host/window.h"
 
@@ -48,7 +49,9 @@ public:
     Presenter(const Presenter&) = delete;
     Presenter& operator=(const Presenter&) = delete;
 
-    std::string Present(const GuestFrame& f);
+    // `lock`: what the calling thread holds of the GPU's state (gpu/renderer.h). It is given back while this waits
+    // for the window system, so that the guest's cores do not wait for that too.
+    std::string Present(const GuestFrame& f, WorkLock* lock = nullptr);
     u64 presented() const { return presented_; }
     u64 from_device() const { return from_device_; } // of those, without the CPU
 

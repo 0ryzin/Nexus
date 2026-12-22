@@ -404,6 +404,9 @@ void Session::Run() {
     // the recompiler, unless NEXUS_CPU=interpreter
     const char* cpu = std::getenv("NEXUS_CPU");
     opt.use_jit = !(cpu && std::string(cpu) == "interpreter");
+    // the GPU on a thread of its own, unless NEXUS_GPU_THREAD=0
+    const char* gpu_thread = std::getenv("NEXUS_GPU_THREAD");
+    opt.gpu_thread = !(gpu_thread && *gpu_thread == '0');
     opt.sd_root = S(own / "sdmc");
     opt.save_root = S(own / "save");
     opt.renderer = renderer.get();
@@ -411,7 +414,11 @@ void Session::Run() {
     opt.audio = audio_;
     std::string present_error;
     opt.present = [&](const horizon::PresentedFrame& f) {
-        if (std::string e = presenter->Present(horizon::ForDisplay(f, renderer.get())); !e.empty()) { if (present_error.empty()) present_error = e; return; }
+        if (std::string e = presenter->Present(horizon::ForDisplay(f, renderer.get()), opt.gpu_thread ? &renderer->lock : nullptr); !e.empty()) {
+            std::lock_guard<std::mutex> l(m_);
+            if (present_error.empty()) present_error = e;
+            return;
+        }
         const auto now = clock::now();
         if (!frames_) { ready_at_ = now; ready_ = true; }
         else {
@@ -419,7 +426,7 @@ void Session::Run() {
             frame_times_.push_back(std::chrono::duration<float, std::milli>(now - last_frame_).count());
             if (frame_times_.size() > kFrameTimes) frame_times_.pop_front();
         }
-        last_frame_ = now;
+        { std::lock_guard<std::mutex> l(m_); last_frame_ = now; }
         ++frames_;
         pipelines_ = renderer->pipelines();
         if (shots_done_ != shots_wanted_) { // one picture for all that was asked for since the last frame
@@ -526,7 +533,8 @@ void Session::Run() {
         while (suspended_ && !stop_) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             Loop();
-            base_wall = last_frame_ = clock::now();
+            base_wall = clock::now();
+            { std::lock_guard<std::mutex> l(m_); last_frame_ = base_wall; }
             base_ticks = ticks;
         }
         if (stop_) return false;
@@ -536,10 +544,23 @@ void Session::Run() {
         else if (wall_ms > guest_ms + 100.0) { base_wall = clock::now(); base_ticks = ticks; }
         return !stop_;
     };
+    if (opt.gpu_thread) rt.kernel().idler = [&](u64 until) -> u64 { // no guest thread can run: wait for the clock, or the GPU
+        for (;;) {
+            Loop();
+            const u64 ticks = rt.kernel().Ticks();
+            if (stop_ || suspended_) return ticks;
+            const auto wall = std::chrono::duration<double, std::milli>(clock::now() - base_wall).count();
+            const u64 now = base_ticks + static_cast<u64>(std::max(wall, 0.0) * 19200.0);
+            if (now >= until) return until;
+            if (rt.kernel().WaitForPost(std::chrono::microseconds(std::min<u64>((until - now) * 10 / 192 + 1, 3000)))) return std::max(now, ticks);
+        }
+    };
     while (!stop_) {
         const auto r = rt.Run(20'000'000);
         if (stop_) break;
-        if (!present_error.empty()) return Fail("present", present_error);
+        std::string shown_error;
+        { std::lock_guard<std::mutex> l(m_); shown_error = present_error; }
+        if (!shown_error.empty()) return Fail("present", shown_error);
         if (r.kind == kernel::RunResult::AllExited) break;
         if (r.kind == kernel::RunResult::Stopped) return Fail("engine", r.message); // a NEXUS gap or a guest fault
         if (r.kind == kernel::RunResult::Deadlock) return Fail("deadlock", r.message);

@@ -17,9 +17,9 @@ u32 Syncpoints::Allocate() {
 void Syncpoints::Free(u32 id) { if (Valid(id)) used_[id] = false; }
 void Syncpoints::Increment(u32 id) {
     if (!Valid(id)) return;
-    ++value_[id];
-    if (!ValueReached(max_[id], value_[id])) max_[id] = value_[id]; // a CPU-side increment raises the max too
-    if (on_increment) on_increment(id, value_[id]);
+    const u32 value = value_[id].fetch_add(1) + 1;
+    for (u32 max = max_[id].load(); !ValueReached(max, value) && !max_[id].compare_exchange_weak(max, value);) {} // a CPU-side increment raises the max too
+    if (on_increment) on_increment(id, value);
 }
 
 // ---------------- address space ----------------

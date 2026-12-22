@@ -77,7 +77,10 @@ bool StorageData::Copy(u64 off, void* host, u64 n, bool write) const {
         if (write) std::memcpy(r.host, static_cast<const u8*>(host) + done, r.size); else std::memcpy(static_cast<u8*>(host) + done, r.host, r.size);
         done += r.size;
     }
-    if (write) p->memory->NotifyDeviceWrite(memory_->address + off, n);
+    if (write) {
+        p->memory->BeforeHostAccess(memory_->address + off, n, true); // the bytes are there now
+        p->memory->NotifyDeviceWrite(memory_->address + off, n);
+    }
     return done == n;
 }
 

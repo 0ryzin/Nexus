@@ -25,7 +25,6 @@ namespace nexus::gpu {
 Channel::Channel() = default;
 Channel::~Channel() = default;
 
-void Gpu::RemoveChannel(Channel* ch) { channels_.erase(std::remove(channels_.begin(), channels_.end(), ch), channels_.end()); }
 
 namespace {
 std::string Hex(u64 v) {
@@ -131,21 +130,8 @@ Exec Dispatch(u32 subchannel, u32 method, u32 value, Ctx& c) {
 }
 } // namespace
 
-bool Gpu::Submit(Channel& ch, const std::vector<GpfifoEntry>& entries, bool increment_syncpoint, std::string& gap) {
-    if (!ch.error.empty()) { // a stopped channel runs nothing more (on the console it would be in error)
-        gap = "submission to a GPU channel that stopped earlier: " + ch.error;
-        return false;
-    }
-    for (const GpfifoEntry& e : entries) ch.queue.push_back({e, 0});
-    if (increment_syncpoint) {
-        WorkItem w;
-        w.increment_syncpoint = ch.syncpoint;
-        ch.queue.push_back(w);
-    }
-    return Run(gap);
-}
-
-bool Gpu::Run(std::string& gap) {
+bool Gpu::RunQueued(std::string& gap) {
+    struct InRun { bool& b; bool was = b; explicit InRun(bool& x) : b(x) { b = true; } ~InRun() { b = was; } } in(in_run_);
     for (bool progress = true; progress;) {
         progress = false;
         for (Channel* ch : channels_) {
@@ -153,9 +139,11 @@ bool Gpu::Run(std::string& gap) {
             bool p = false;
             if (RunChannel(*ch, gap, p) == Exec::Stop) {
                 ch->error = gap;
+                ch->stopped = true;
                 return false;
             }
             progress |= p;
+            if (interrupt_.load(std::memory_order_relaxed)) return true; // (gpu_thread.cpp: this goes on later)
         }
     }
     // the end of the submitted work: a synchronisation point for every channel
@@ -164,6 +152,7 @@ bool Gpu::Run(std::string& gap) {
             if (std::string e = Synchronise(*ch->address_space); !e.empty()) {
                 gap = e;
                 ch->error = e;
+                ch->stopped = true;
                 return false;
             }
     return true;
@@ -172,8 +161,9 @@ bool Gpu::Run(std::string& gap) {
 std::string Gpu::Synchronise(AddressSpace& as) { return renderer ? renderer->Flush(as) : std::string(); }
 
 Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
-    if (!ch.address_space) return Exec::Done;
-    Ctx c{*this, ch, *ch.address_space, {}};
+    const std::shared_ptr<AddressSpace> as = ch.address_space; // (kept while this runs)
+    if (!as) return Exec::Done;
+    Ctx c{*this, ch, *as, {}};
     auto stop = [&](std::string what) { gap = std::move(what); return Exec::Stop; };
     ch.push.words = 0; // (the CPU may have written since the last run)
     for (;;) {
@@ -181,9 +171,15 @@ Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
         if (!p.active) {
             if (ch.queue.empty()) return Exec::Done;
             WorkItem w = ch.queue.front();
+            if (Syncpoints::Valid(w.wait.id)) { // a fence this work waits for
+                if (!syncpoints.FenceReached(w.wait)) return Exec::Blocked;
+                ch.queue.pop_front();
+                progress = true;
+                continue;
+            }
             if (w.increment_syncpoint) {
                 ch.queue.pop_front();
-                if (std::string e = Synchronise(*ch.address_space); !e.empty()) return stop(e);
+                if (std::string e = Synchronise(*as); !e.empty()) return stop(e);
                 syncpoints.Increment(w.increment_syncpoint);
                 progress = true;
                 continue;
@@ -205,6 +201,7 @@ Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
         }
         // decode the segment
         while (p.left) {
+            if (threaded() && (Lock().Wanted() || interrupt_.load(std::memory_order_relaxed)) && !Yield()) { gap.clear(); return Exec::Blocked; } // (nothing is under way)
             u32 word = 0;
             if (p.addr < p.at || p.addr >= p.at + 4 * p.words || p.writes != c.as.writes()) {
                 p.at = p.addr;

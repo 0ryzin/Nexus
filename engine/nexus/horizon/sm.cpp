@@ -48,7 +48,7 @@ std::shared_ptr<kernel::ServiceObject> MakeFspSrv(std::shared_ptr<HostConfig> cf
 std::shared_ptr<kernel::ServiceObject> MakeAppletOE(std::shared_ptr<HostConfig> cfg, std::function<u64()> create_layer); // am.cpp
 std::shared_ptr<kernel::ServiceObject> MakeTime(const std::string& name);               // time_service.cpp
 std::shared_ptr<kernel::ServiceObject> MakeHid(std::shared_ptr<HostConfig> cfg);      // hid.cpp
-std::shared_ptr<void> MakeNvState(std::shared_ptr<gpu::Gpu> gpu);                        // nvdrv.cpp
+std::shared_ptr<void> MakeNvState(std::shared_ptr<gpu::Gpu> gpu, bool thread);                      // nvdrv.cpp
 std::shared_ptr<kernel::ServiceObject> MakeNvdrv(const std::string& name, std::shared_ptr<void> state);
 std::shared_ptr<void> MakeViState(std::shared_ptr<HostConfig> cfg, std::shared_ptr<gpu::Gpu> gpu); // vi.cpp
 u64 ViCreateManagedLayer(const std::shared_ptr<void>& state);
@@ -69,7 +69,7 @@ void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg) {
     auto gpu = std::make_shared<gpu::Gpu>();
     gpu->renderer = cfg->renderer;
     gpu->shader_cache = cfg->shader_cache;
-    auto nv = MakeNvState(gpu);
+    auto nv = MakeNvState(gpu, cfg->gpu_thread);
     for (const char* name : {"nvdrv", "nvdrv:a"})
         k.RegisterService(name, [nv, n = std::string(name)] { return MakeNvdrv(n, nv); });
     auto vi = MakeViState(cfg, gpu);

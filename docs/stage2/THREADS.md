@@ -1,7 +1,9 @@
 # Threads of the independent engine
 
-State on 22 Dec 2026: one host thread runs the four emulated cores in turns and the GPU's work inside the guest's
-own requests. Tests stay on that mode: it gives the same run every time. This page is the design for games.
+State on 22 Dec 2026: **the GPU has its own thread when NEXUS runs a game** (`LaunchOptions::gpu_thread`, on by default
+in `abi/session.cpp`; `NEXUS_GPU_THREAD=0` turns it off). One host thread still runs the four emulated cores in turns.
+Tests keep the GPU's work inside the guest's own requests, which gives the same run every time; `ipc_vs_libnx_gpu_thread`
+and `vk_residency_thread` cover the thread.
 
 ## The GPU on its own thread
 
@@ -12,7 +14,14 @@ own requests. Tests stay on that mode: it gives the same run every time. This pa
   between methods when somebody waits.
 - **Events.** A syncpoint that a guest event waits for is signalled on the kernel's thread: `Kernel::Post`, which also
   wakes the kernel when it idles.
-- **Errors** of the GPU thread are kept and reported by the next request that touches the GPU.
+- **Errors** belong to a channel, as without the thread: that channel runs nothing more, the others go on. The first
+  request that touches the GPU afterwards reports the error, once; later submissions to that channel are refused.
+- **Fences.** A submission or a frame may wait for a syncpoint that is not reached yet. A frame whose fence is not
+  reached stays queued while the GPU has work; when it has none left, nothing can reach the fence any more, and that is
+  reported.
+- **Idle.** `Kernel::host_work` counts while the GPU thread works, so a guest that only waits for the GPU is not taken
+  for a deadlock. (`host_input` is the same for the user: dialogs.)
+- Checked with ThreadSanitizer (GCC). The software Vulkan driver, LLVM and libxcb are not built for it and are left out.
 
 ## Guest memory between threads
 

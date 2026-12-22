@@ -311,21 +311,27 @@ void AddressSpace::Release(u64 addr, u64 size) {
 }
 
 bool AddressSpace::Watch(u64 addr, u64 size) {
+    bool all = true;
+    u64 epoch = 0;
+    {
     std::shared_lock<RwLock> lk(lock_);
     if (!RangeOk(addr, size)) return false;
-    bool started = false, all = true;
+    bool started = false;
     for (u64 pn = addr >> kPageShift; pn <= (addr + size - 1) >> kPageShift; ++pn) {
         const Page* p = Lookup(pn);
         if (!p || !p->block) { all = false; break; }
         MemoryBlock::Track& t = p->block->MakeTrack();
         const u64 page = p->offset >> kPageShift;
-        if (t.watched[page].load(std::memory_order_relaxed)) continue;
+        if (t.watched[page].load()) continue;
         // it was not watched: for whoever watched it before, it may have been written since
-        t.written[page].store(GuestWriteSerial().fetch_add(1) + 1, std::memory_order_relaxed);
-        t.watched[page].store(1, std::memory_order_relaxed);
+        t.written[page].store(GuestWriteSerial().fetch_add(1) + 1);
+        t.watched[page].store(1);
         started = true;
     }
-    if (started) GuestAccessEpoch().fetch_add(1);
+    if (started) epoch = GuestAccessEpoch().fetch_add(1) + 1;
+    }
+    if (epoch) GuestCore::WaitForAll(epoch);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     return all;
 }
 
@@ -337,12 +343,14 @@ bool AddressSpace::Unwritten(u64 addr, u64 size, u64 serial) const {
         const MemoryBlock::Track* t = p && p->block ? p->block->track() : nullptr;
         if (!t) return false;
         const u64 page = p->offset >> kPageShift;
-        if (!t->watched[page].load(std::memory_order_relaxed) || t->written[page].load(std::memory_order_relaxed) > serial) return false;
+        if (!t->watched[page].load() || t->written[page].load() > serial) return false;
     }
     return true;
 }
 
 bool AddressSpace::Hold(u64 addr, u64 size, DeviceHolder& holder, std::vector<HeldRange>& out) {
+    u64 epoch = 0;
+    {
     std::shared_lock<RwLock> lk(lock_);
     if (!RangeOk(addr, size)) return false;
     const u64 last = (addr + size - 1) >> kPageShift;
@@ -374,7 +382,9 @@ bool AddressSpace::Hold(u64 addr, u64 size, DeviceHolder& holder, std::vector<He
         })});
         pn += n;
     }
-    GuestAccessEpoch().fetch_add(1);
+    epoch = GuestAccessEpoch().fetch_add(1) + 1;
+    }
+    GuestCore::WaitForAll(epoch);
     return true;
 }
 
@@ -382,6 +392,7 @@ void AddressSpace::BeforeHostAccess(u64 addr, u64 size, bool write) {
     if (!size) return;
     Release(addr, size);
     if (!write) return;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     std::shared_lock<RwLock> lk(lock_);
     if (!RangeOk(addr, size)) return;
     for (u64 pn = addr >> kPageShift; pn <= (addr + size - 1) >> kPageShift; ++pn)
@@ -393,7 +404,6 @@ MemFault AddressSpace::Transfer(u64 addr, void* host, size_t n, Access kind, boo
     if (n == 0) return MemFault::None;
     const u8 need = NeedBit(kind);
     std::shared_lock<RwLock> lk(lock_);
-    bool tracked = false;
     u64 cur = addr;
     size_t left = n;
 again:
@@ -409,7 +419,6 @@ again:
         if (f != MemFault::None) { g_last_fault = {cur, kind, f}; return f; }
         const Page* p = Lookup(cur >> kPageShift);
         if (const MemoryBlock::Track* t = p->block->track()) {
-            tracked = true;
             if (Held(*t, p->offset >> kPageShift)) { // a device has newer bytes: it writes them first
                 lk.unlock();
                 Release(cur, left);
@@ -429,9 +438,13 @@ again:
         const Page* p = Lookup(cur >> kPageShift);
         const size_t chunk = std::min<u64>(left, kPageSize - (cur & kPageMask));
         u8* g = p->block->data() + p->offset + (cur & kPageMask);
-        if (tracked && is_write)
+        if (is_write) {
+            std::memcpy(g, h, chunk);
+            std::atomic_thread_fence(std::memory_order_seq_cst); // (MemoryBlock::Written)
             if (MemoryBlock::Track* t = p->block->track()) MemoryBlock::Written(*t, p->offset >> kPageShift);
-        if (is_write) std::memcpy(g, h, chunk); else std::memcpy(h, g, chunk);
+        } else {
+            std::memcpy(h, g, chunk);
+        }
         cur += chunk; h += chunk; left -= chunk;
     }
     return MemFault::None;
@@ -504,7 +517,13 @@ void AddressSpace::RemoveWriteObserver(WriteObserver* o) {
     observer_count_.store(static_cast<unsigned>(observers_.size()));
 }
 void AddressSpace::NotifyWrite(u64 addr, size_t n) {
-    if (observer_count_.load() == 0) return;
+    const unsigned count = observer_count_.load();
+    if (count == 0) return;
+    if (count == 1) { // (the usual case, without a copy)
+        WriteObserver* o = nullptr;
+        { std::lock_guard g(observer_lock_); if (observers_.size() == 1) o = observers_[0]; }
+        if (o) { o->OnGuestWrite(addr, n); return; }
+    }
     std::vector<WriteObserver*> copy;
     { std::lock_guard g(observer_lock_); copy = observers_; }
     for (auto* o : copy) o->OnGuestWrite(addr, n);

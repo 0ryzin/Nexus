@@ -64,6 +64,9 @@ struct Dialog {
 
 // Host-side settings the services need.
 struct HostConfig {
+    // The GPU's work runs on a thread of its own (docs/stage2/THREADS.md): faster, but two runs are no longer
+    // the same step by step. `present` is then called on that thread.
+    bool gpu_thread = false;
     std::string sd_root;   // host folder used as the SD card ("" = none)
     std::string save_root; // host folder for save data ("" = none); never the production engine's
     std::function<fs::StoragePtr(u64 program_id)> romfs; // the RomFS of a loaded program, if any

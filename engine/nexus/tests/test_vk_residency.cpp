@@ -4,7 +4,10 @@
 // textures over them, over their mip levels and layers and through a second GPU mapping; CPU reads and
 // writes; unmapping) runs on process memory that can hold pages and on flat memory that cannot. Every
 // CPU read, and all of memory at the end, must be the same.
-//   test_vk_residency [operations] [seed]. Original NEXUS code.
+//   test_vk_residency [--thread] [operations] [seed]
+// With --thread the held side's GPU work runs on its own thread (docs/stage2/THREADS.md) while this one goes on:
+// writes to pages that no queued work uses are not waited for, and are made by recompiled guest code. Original
+// NEXUS code.
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +19,7 @@
 #include "gpu/block_linear.h"
 #include "gpu/gpu.h"
 #include "gpu/vk/renderer.h"
+#include "jit/jit.h"
 #include "memory/address_space.h"
 #include "shader_programs.h"
 #include "tic_tsc.h"
@@ -100,16 +104,41 @@ struct Texture { u64 at; u32 components, w, h, bh, levels, layers; };
 } // namespace
 
 int main(int argc, char** argv) {
+    bool thread = false;
+    if (argc > 1 && !std::strcmp(argv[1], "--thread")) { thread = true; --argc; ++argv; }
     const int ops = argc > 1 ? std::atoi(argv[1]) : 400;
     const unsigned seed = argc > 2 ? std::atoi(argv[2]) : 1;
     std::string why;
     auto dev = vk::Device::Create({}, why);
     if (!dev) { std::printf("skipped: no Vulkan device (%s)\n", why.c_str()); return 77; }
-    auto flat_renderer = std::make_unique<vk::VulkanRenderer>(*dev), held_renderer = std::make_unique<vk::VulkanRenderer>(*dev);
+    auto flat_dev = vk::Device::Create({}, why); // (a device belongs to one thread at a time)
+    if (!flat_dev) { std::printf("FAIL: a second device: %s\n", why.c_str()); return 1; }
+    auto flat_renderer = std::make_unique<vk::VulkanRenderer>(*flat_dev), held_renderer = std::make_unique<vk::VulkanRenderer>(*dev);
     auto process = std::make_shared<mem::AddressSpace>();
     process->MapNew(kCpu, kSize, mem::PermRW);
     process->Alias(kCpu + 0x1000000, kCpu, kImagesEnd, mem::PermRW, 0); // the CPU has a second view too
     World a(flat_renderer.get(), std::make_shared<FlatMemory>(kCpu, kSize)), b(held_renderer.get(), process);
+
+    // guest code for the CPU's stores and loads: str w1, [x2] ; ldr w3, [x4] ; brk
+    constexpr u64 kCode = 0x9000000;
+    process->MapNew(kCode, 0x1000, mem::PermRWX);
+    const u32 code[] = {0xB9000041, 0xB9400083, 0xD4200000};
+    process->Write(kCode, code, sizeof code);
+    std::unique_ptr<jit::Jit> cpu;
+    if (jit::Jit::HostSupported()) cpu = std::make_unique<jit::Jit>(*process);
+    auto store = [&](u64 at, u32 value) { // through the recompiler where there is one
+        if (!cpu) { process->Write(at, &value, 4); return; }
+        cpu->state().pc = kCode;
+        cpu->state().x[1] = value;
+        cpu->state().x[2] = at;
+        cpu->state().x[4] = kCode;
+        cpu->Run(3);
+    };
+    if (thread) b.gpu.StartThread([](std::function<void()> f) { f(); }, nullptr);
+    // pages (of the CPU's addresses) that work queued on b since the last wait may use
+    std::vector<bool> used(kSize >> 12);
+    auto use = [&](u64 at, u64 n) { for (u64 p = at >> 12; p <= (at + n - 1) >> 12; ++p) used[p] = true; };
+    u64 not_waited = 0;
 
     // a 64x64 texture with 7 levels at 0x40000: its levels are targets of their own
     std::vector<Target> targets = {
@@ -160,6 +189,14 @@ int main(int argc, char** argv) {
         CHECK(ra && rb, "operation %d: flat: %s; held: %s", op, ga.c_str(), gb.c_str());
         return ra && rb;
     };
+    // for whatever reads or changes what queued work uses
+    auto settle = [&](int op) {
+        if (!submit(op)) return false;
+        bool reached = false;
+        if (thread && (!b.gpu.WaitFor(1, ~0u >> 1, reached, gb))) { CHECK(false, "operation %d: held: %s", op, gb.c_str()); return false; } // (never reached: until the thread is idle)
+        used.assign(used.size(), false);
+        return true;
+    };
     auto compare = [&](int op, u64 at, u64 n, u64 view) {
         std::vector<u8> x(n), y(n);
         a.mem->Read(kCpu + at, x.data(), n, Access::Read);
@@ -179,6 +216,8 @@ int main(int argc, char** argv) {
             const Target* z = pick(3) == 0 ? depths[pick(static_cast<u32>(depths.size()))] : nullptr;
             const bool alias_target = pick(8) == 0, clear = what < 15;
             const u32 tex = pick(tics), filter = pick(2);
+            use(c.at, 0x20000); if (z) use(z->at, 0x20000);
+            use(textures[tex / 2].at, 0x20000);
             if (alias_target || (tex & 1)) if (!submit(op)) break; // flat memory only sees another mapping's target after a synchronisation
             const u64 base = alias_target ? kAlias : kGpu;
             const u32 w = z ? std::min(c.w, z->w) : c.w, h = z ? std::min(c.h, z->h) : c.h;
@@ -214,18 +253,23 @@ int main(int argc, char** argv) {
                 }
             }
             verts = (verts + 96) % 0x9000;
-            if (verts == 0) if (!submit(op)) break; // the vertices are used again
+            if (verts == 0) if (!settle(op)) break; // the vertices are used again
             if (alias_target) if (!submit(op)) break;
         } else if (what < 77) { // a mesh of its own (large enough to be kept, gpu/vk/stream_cache.h), sometimes changed first
             const u32 m = pick(3);
             if (pick(4) == 0) {
-                if (!submit(op)) break;
+                bool busy = false;
+                for (u64 p = (kMesh + m * 0x4000) >> 12; p < (kMesh + (m + 1) * 0x4000) >> 12; ++p) busy |= used[p];
+                if (busy) { if (!settle(op)) break; } else { if (!submit(op)) break; ++not_waited; }
                 for (u32 k = 0; k < 1 + pick(3); ++k) {
                     const bool index = pick(2);
                     const u32 at = pick(kMeshVertices), value = index ? pick(kMeshVertices) * 0x10001 : Fb(static_cast<float>(pick(200)) / 100 - 1);
-                    for (World* o : both) o->Put(index ? kMeshIndices + m * 0x2000 + at / 2 * 4 : kMesh + m * 0x4000 + at * 32, &value, 4);
+                    const u64 to = index ? kMeshIndices + m * 0x2000 + at / 2 * 4 : kMesh + m * 0x4000 + at * 32;
+                    a.Put(to, &value, 4);
+                    store(kCpu + to, value);
                 }
             }
+            use(kMesh + m * 0x4000, 0x4000); use(kMeshIndices + m * 0x2000, 0x2000); use(targets[0].at, 0x20000);
             const u32 count = pick(3) ? kMeshVertices : 3 * (1 + pick(kMeshVertices / 3)), base = pick(4) ? 0 : pick(8), instances = 1 + pick(3), tex = pick(tics) & ~1u;
             for (World* o : both) {
                 const u64 at = kGpu + targets[0].at, va = kGpu + kMesh + m * 0x4000, ia = kGpu + kMeshIndices + m * 0x2000;
@@ -244,27 +288,32 @@ int main(int argc, char** argv) {
         } else if (what < 80) {
             if (!submit(op)) break;
         } else if (what < 88) { // the CPU writes a few bytes
-            if (!submit(op)) break;
             const u32 value = rng() & 0x3F3F3F3F;
-            const u64 at = pick(kImagesEnd / 4) * u64{4}, view = pick(2) ? 0x1000000 : 0;
+            const u64 at = pick(2) ? textures[pick(static_cast<u32>(textures.size()))].at + pick(0x1000) * u64{4} : pick(kImagesEnd / 4) * u64{4}, view = pick(2) ? 0x1000000 : 0;
+            if (used[at >> 12]) { if (!settle(op)) break; } else { if (!submit(op)) break; ++not_waited; }
             a.mem->Write(kCpu + at, &value, 4);
-            b.mem->Write(kCpu + view + at, &value, 4);
+            store(kCpu + view + at, value);
         } else if (what < 98) { // the CPU looks
-            if (!submit(op)) break;
+            if (!settle(op)) break;
             const Target& t = targets[pick(static_cast<u32>(targets.size()))];
             if (!compare(op, t.at + pick(64) * u64{16}, 1 + pick(3000), pick(2) ? 0x1000000 : 0)) break;
         } else { // the second mapping goes and comes back
-            if (!submit(op)) break;
-            for (World* o : both) { o->ch.address_space->Unreserve(kAlias, kImagesEnd); o->MapAlias(); }
+            if (!settle(op)) break;
+            for (World* o : both) {
+                const Gpu::Guard guard(o->gpu);
+                o->ch.address_space->Unreserve(kAlias, kImagesEnd);
+                o->MapAlias();
+            }
         }
     }
-    if (!failures) submit(ops);
+    if (!failures) settle(ops);
+    b.gpu.StopThread();
     if (!failures) compare(ops, 0, kImagesEnd, 0);
     const auto st = held_renderer->surface_cache().stats(), sf = flat_renderer->surface_cache().stats();
     const vk::TextureCache& tc = held_renderer->texture_cache();
-    std::printf("held: %llu write-backs (flat %llu), %llu device copies, %llu surfaces and %llu textures unchanged without a look; %llu mesh ranges copied and %llu reused; seed %u\n", (unsigned long long)st.write_backs, (unsigned long long)sf.write_backs,
+    std::printf("held: %llu write-backs (flat %llu), %llu device copies, %llu surfaces and %llu textures unchanged without a look; %llu mesh ranges copied and %llu reused; %llu CPU writes without waiting; seed %u\n", (unsigned long long)st.write_backs, (unsigned long long)sf.write_backs,
                 (unsigned long long)st.copies, (unsigned long long)st.watched, (unsigned long long)tc.watched, (unsigned long long)held_renderer->stream_cache().copies,
-                (unsigned long long)held_renderer->stream_cache().reuses, seed);
+                (unsigned long long)held_renderer->stream_cache().reuses, (unsigned long long)not_waited, seed);
     if (ops >= 800) CHECK(st.copies > 10 && st.watched > 0 && tc.watched > 0 && held_renderer->stream_cache().reuses > 5 && st.write_backs < sf.write_backs, "the ways under test were taken");
     // the renderer goes first: what it still holds is written back, and memory works on without it
     b.gpu.renderer = a.gpu.renderer = nullptr;

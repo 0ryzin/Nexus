@@ -388,6 +388,10 @@ Windows or Steam Deck numbers, and small loops are the best case.
 **Floating point and SIMD on the host's unit** (same day, same method): FP mixed went from 99 to **2549 MIPS** (50.3x the
 interpreter), with no interpreted instruction left in it.
 
+**On a real ARM64 processor** (22 Dec 2026, commit `cc653ef`, GitHub's hosted ARM64 Linux runner, a shared virtual
+machine; the job's annotations; one run): ALU 2494, memory 1451, branchy 1137, FP mixed 1779, A32 ALU 1430 guest MIPS.
+This is a server processor: not a Switch, a handheld or a game.
+
 **What remains:** AArch32 BX and IT blocks are interpreted. These loops fit in the caches and translate once, which a
 game does not.
 

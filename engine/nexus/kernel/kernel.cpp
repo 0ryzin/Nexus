@@ -4,6 +4,9 @@
 #include "kernel/kernel.h"
 #include "kernel/svc32.h"
 
+#include <atomic>
+#include <mutex>
+#include <thread>
 #include <algorithm>
 #include <cstdio>
 #include <limits>
@@ -33,7 +36,31 @@ void RegisterSvcs(Kernel& k, SvcTable& t); // svc_impl.cpp
 struct SvcImpl; // friend, defined in svc_impl.cpp
 
 Kernel::Kernel(KernelOptions opt) : opt_(opt), rng_(opt.random_seed ? opt.random_seed : 1) { RegisterSvcs(*this, svcs_); }
-Kernel::~Kernel() = default;
+Kernel::~Kernel() {
+    for (auto& fn : at_shutdown_) fn();
+}
+
+void Kernel::Post(std::function<void()> fn) {
+    {
+        std::lock_guard<std::mutex> g(post_lock_);
+        posts_.push_back(std::move(fn));
+        any_posts_ = true;
+    }
+    posted_.notify_all();
+}
+bool Kernel::WaitForPost(std::chrono::microseconds time) {
+    std::unique_lock<std::mutex> l(post_lock_);
+    return posted_.wait_for(l, time, [this] { return !posts_.empty(); });
+}
+void Kernel::RunPosts() {
+    std::vector<std::function<void()>> now;
+    {
+        std::lock_guard<std::mutex> g(post_lock_);
+        now.swap(posts_);
+        any_posts_ = false;
+    }
+    for (auto& fn : now) fn();
+}
 
 u64 Kernel::NextRandom() { // xorshift64*: deterministic for a given seed
     rng_ ^= rng_ >> 12;
@@ -244,6 +271,7 @@ void Kernel::FireTimers(u64 now) {
 }
 
 void Kernel::AdvanceTime(u64 ticks) {
+    if (any_posts_.load(std::memory_order_acquire)) RunPosts();
     cycles_ = TicksToCyclesCeil(Ticks() + ticks);
     WakeExpired();
 }
@@ -310,7 +338,25 @@ cpu::Interpreter& Kernel::InterpreterFor(Process& p, u32 core) {
 struct Kernel::JitSlot final : mem::WriteObserver {
     std::shared_ptr<mem::AddressSpace> memory;
     std::unique_ptr<jit::Jit> jit;
-    void OnGuestWrite(u64 addr, size_t n) override { jit->InvalidateRange(addr, n); }
+    // The recompiler belongs to the kernel's thread; what another one writes (the GPU's) waits for the next slice.
+    std::atomic<std::thread::id> thread{std::this_thread::get_id()};
+    std::mutex lock;
+    std::vector<std::pair<u64, u64>> later; // ranges: address, bytes
+    std::atomic<bool> any{false};
+    void OnGuestWrite(u64 addr, size_t n) override {
+        if (std::this_thread::get_id() == thread) { jit->InvalidateRange(addr, n); return; }
+        std::lock_guard<std::mutex> g(lock);
+        if (!later.empty() && addr >= later.back().first && addr <= later.back().first + later.back().second) later.back().second = std::max(later.back().second, addr + n - later.back().first);
+        else later.push_back({addr, n});
+        any = true;
+    }
+    void CatchUp() {
+        thread = std::this_thread::get_id();
+        if (!any.load(std::memory_order_acquire)) return;
+        std::vector<std::pair<u64, u64>> now;
+        { std::lock_guard<std::mutex> g(lock); now.swap(later); any = false; }
+        for (auto [a, n] : now) jit->InvalidateRange(a, n);
+    }
     ~JitSlot() override { memory->RemoveWriteObserver(this); }
 };
 
@@ -323,6 +369,7 @@ jit::Jit& Kernel::JitFor(Process& p) {
         slot->jit->read_counter = [this] { return Ticks(); };
         p.memory->AddWriteObserver(slot.get());
     }
+    slot->CatchUp();
     return *slot->jit;
 }
 
@@ -383,6 +430,8 @@ RunResult Kernel::Run(u64 max_instructions) {
     stopped_ = false;
     stop_message_.clear();
     while (res.instructions < max_instructions) {
+        shared_ticks_.store(Ticks(), std::memory_order_relaxed);
+        if (any_posts_.load(std::memory_order_acquire)) RunPosts();
         WakeExpired();
         u64 round_max = 0;
         bool ran = false;
@@ -450,9 +499,11 @@ RunResult Kernel::Run(u64 max_instructions) {
         const u64 td = NextThreadDeadline();
         if (td == kNoDeadline && !timers_.empty() && idle_since_ == kNoDeadline) idle_since_ = Ticks();
         if (td != kNoDeadline) idle_since_ = kNoDeadline;
-        if (host_input) idle_since_ = kNoDeadline;
-        const bool only_timers = td == kNoDeadline && !host_input && (timers_.empty() || Ticks() - idle_since_ >= 10ull * 19'200'000ull);
+        const bool host = host_input || host_work;
+        if (host) idle_since_ = kNoDeadline;
+        const bool only_timers = td == kNoDeadline && !host && (timers_.empty() || Ticks() - idle_since_ >= 10ull * 19'200'000ull);
         const u64 d = NextDeadline();
+        if (d == kNoDeadline && host) { WaitForPost(std::chrono::milliseconds(5)); if (pacer && !pacer(Ticks())) break; continue; }
         if (only_timers || d == kNoDeadline) {
             res.kind = RunResult::Deadlock;
             res.message = "every thread is waiting with no timeout:";
@@ -462,6 +513,11 @@ RunResult Kernel::Run(u64 max_instructions) {
                         res.message += " thread " + std::to_string(t->thread_id) + " (wait kind " +
                                        std::to_string(static_cast<int>(t->wait.kind)) + ", pc " + Hex(t->context.pc) + ")";
             return res;
+        }
+        if (idler) { // idle, with host threads that may end it
+            cycles_ = std::max(cycles_, TicksToCyclesCeil(std::min(idler(d), d)));
+            if (pacer && !pacer(Ticks())) break;
+            continue;
         }
         cycles_ = std::max(cycles_, TicksToCyclesCeil(d)); // idle: jump to the next timer
         if (pacer && !pacer(Ticks())) break;

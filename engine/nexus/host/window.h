@@ -5,6 +5,7 @@
 // Deck), Win32 on Windows. One thread creates, polls and destroys a window. Original NEXUS code.
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -72,7 +73,8 @@ protected:
 
 private:
     input::HostInput seen_;
-    i32 cursor_[2] = {-1, -1}, pic_[4] = {0, 0, 0, 0};
+    i32 cursor_[2] = {-1, -1};
+    std::atomic<i32> pic_[4] = {}; // (set where frames are shown, read where input is)
 };
 
 } // namespace nexus::host

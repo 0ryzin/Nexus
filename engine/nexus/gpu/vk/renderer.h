@@ -43,6 +43,7 @@ public:
     std::string Report(const ReportCall& r, AddressSpace& as) override;
     std::string ClearCounter(u32 report) override { return counters_.Clear(report); }
     std::string Flush(AddressSpace& as) override;
+    void SetConcurrent(bool on) override { surfaces_.lock = &lock; surfaces_.concurrent = on; }
     // AccessObserver: render targets that overlap an engine's access are written back first
     bool BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size) override;
     void Destroyed(AddressSpace& as) override;

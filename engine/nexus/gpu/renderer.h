@@ -4,6 +4,8 @@
 // renderer (GPU step E) implements it; tests implement it to observe draws. Original NEXUS code.
 #pragma once
 
+#include <mutex>
+#include <atomic>
 #include <array>
 #include <memory>
 #include <string>
@@ -76,9 +78,25 @@ struct ReportCall {
     u64 time = 0;
 };
 
+// Whoever uses the GPU's state holds this: the GPU's thread while it works, others for what they need from it.
+// The thread offers it between two methods when somebody waits.
+class WorkLock {
+public:
+    void Take() { waiting_.fetch_add(1); m_.lock(); waiting_.fetch_sub(1); }
+    void Give() { m_.unlock(); }
+    bool Wanted() const { return waiting_.load(std::memory_order_relaxed) != 0; }
+
+private:
+    std::recursive_mutex m_; // (the renderer's own accesses to guest memory can come back to it)
+    std::atomic<int> waiting_{0};
+};
+
 class Renderer {
 public:
     virtual ~Renderer() = default;
+    WorkLock lock;
+    // The GPU's work runs on a thread of its own from now on (or no longer).
+    virtual void SetConcurrent(bool on) { (void)on; }
     // Runs a compute launch. Returns an empty string, or what NEXUS cannot do yet.
     virtual std::string Dispatch(const ComputeCall&, AddressSpace&) { return "this renderer does not run compute launches"; }
     // Clears targets as CLEAR_SURFACE asks. Returns an empty string, or what NEXUS cannot do yet.

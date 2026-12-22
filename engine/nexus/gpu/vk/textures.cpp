@@ -319,12 +319,14 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
         bool known = e && e->initialised && sources.size() == e->sources.size() &&
                      std::equal(sources.begin(), sources.end(), e->sources.begin(), [](const TextureSource& a, const TextureSource& b) { return a.SamePart(b); });
         const bool all_copied = sources.size() == size_t{l.layers} * l.levels;
+        GuestStamp stamp; // of the bytes read below; taken first, so that a write from then on makes the next use look again
         if (known && !all_copied) known = at && (!sources.empty() || surfaces_->DirtyOver(at).empty()) && surfaces_->Unchanged(as, p.header.address, l.total_bytes, at, e->stamp);
         if (all_copied) {
             // nothing of guest memory
         } else if (known) {
             ++cache_->watched;
         } else if (!sources.empty()) { // the other parts; reading them must not disturb the targets
+            surfaces_->Stamp(as, p.header.address, l.total_bytes, stamp);
             t.guest.assign(l.total_bytes, 0);
             size_t next = 0;
             for (u32 k = 0; k < l.layers; ++k)
@@ -338,6 +340,7 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
             if (sources.empty() && p.depth) { t.plan.format = VK_FORMAT_D32_SFLOAT; t.key = TextureCache::Key(as_id_, p); e = cache_->Find(t.key); }
         }
         if (sources.empty() && !known) {
+            if (at) surfaces_->Stamp(as, p.header.address, l.total_bytes, stamp);
             t.guest.resize(l.total_bytes);
             if (!as.Read(p.header.address, t.guest.data(), t.guest.size())) return "texture at " + Hex(p.header.address) + " is in unmapped GPU memory";
         }
@@ -370,7 +373,7 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
         if (all_copied) { e->shadow.clear(); e->stamp = {}; }
         else if (!known) {
             if (t.upload) e->shadow = t.guest;
-            if (at) surfaces_->Stamp(as, p.header.address, l.total_bytes, e->stamp);
+            e->stamp = stamp;
         }
         e->sources = std::move(sources);
         e->initialised = true;

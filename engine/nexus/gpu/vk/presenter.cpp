@@ -153,6 +153,7 @@ std::string Presenter::CreateSwapchain() {
 
 void Presenter::DestroySwapchain() {
     if (swapchain_) {
+        std::lock_guard<std::mutex> g(dev_.queue_lock());
         dev_.fn().vkDeviceWaitIdle(dev_.device());
         destroy_swapchain_(dev_.device(), swapchain_, nullptr);
     }
@@ -219,7 +220,10 @@ void ImageBarrier(const Functions& f, VkCommandBuffer cmd, VkImage image, VkImag
 }
 } // namespace
 
-std::string Presenter::Present(const GuestFrame& frame) {
+std::string Presenter::Present(const GuestFrame& frame, WorkLock* lock) {
+    struct Released { WorkLock* l; explicit Released(WorkLock* x) : l(x) { if (l) l->Give(); } ~Released() { if (l) l->Take(); } };
+    const Functions& f = dev_.fn();
+    const VkDevice d = dev_.device();
     std::vector<u8> rgba;
     u32 w = 0, h = 0;
     std::string why;
@@ -230,38 +234,14 @@ std::string Presenter::Present(const GuestFrame& frame) {
     } else if (!ConvertFrame(frame, rgba, w, h, why)) {
         return "present: " + why;
     }
-    if (stale_ || !swapchain_) {
-        if (std::string e = CreateSwapchain(); !e.empty()) return "present: " + e;
-        if (!swapchain_) return {}; // minimised
-    }
-    const Functions& f = dev_.fn();
-    const VkDevice d = dev_.device();
-    u32 index = 0;
-    for (int attempt = 0;; ++attempt) {
-        const VkResult r = acquire_(d, swapchain_, UINT64_MAX, VK_NULL_HANDLE, acquired_, &index);
-        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) break;
-        if (r == VK_ERROR_OUT_OF_DATE_KHR && attempt == 0) {
-            if (std::string e = CreateSwapchain(); !e.empty()) return "present: " + e;
-            if (!swapchain_) return {};
-            continue;
-        }
-        return std::string("present: vkAcquireNextImageKHR: ") + ResultName(r);
-    }
-    f.vkWaitForFences(d, 1, &acquired_, VK_TRUE, UINT64_MAX);
-    f.vkResetFences(d, 1, &acquired_);
     if (std::string e = EnsureSource(w, h, on_device && frame.format == 5 ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM); !e.empty()) return "present: " + e;
     Device::Buffer staging;
     if (!on_device) {
         if (!dev_.Transient(rgba.size(), 16, staging, why)) return "present: " + why;
         std::memcpy(staging.map, rgba.data(), rgba.size());
     }
-    // fit the window, the aspect ratio kept
-    const double scale = std::min(double(extent_.width) / w, double(extent_.height) / h);
-    const i32 dw = std::max(1, static_cast<i32>(std::lround(w * scale))), dh = std::max(1, static_cast<i32>(std::lround(h * scale)));
-    const i32 dx = (static_cast<i32>(extent_.width) - dw) / 2, dy = (static_cast<i32>(extent_.height) - dh) / 2;
-    window_.SetPicture(dx, dy, static_cast<u32>(dw), static_cast<u32>(dh));
-    const VkImage dst = images_[index];
-    const bool ok = dev_.Submit([&](VkCommandBuffer cmd) {
+    // the picture into an image of the presenter's own, while the target is certain to be there
+    if (!dev_.Record([&](VkCommandBuffer cmd) {
         ImageBarrier(f, cmd, src_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                      VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         if (on_device) { // the texels' bytes as they are, whatever the target's format is called
@@ -284,6 +264,37 @@ std::string Presenter::Present(const GuestFrame& frame) {
         }
         ImageBarrier(f, cmd, src_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
                      VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    }, why)) return "present: " + why;
+    dev_.DestroyBuffer(staging);
+
+    if (stale_ || !swapchain_) {
+        const Released r(lock);
+        if (std::string e = CreateSwapchain(); !e.empty()) return "present: " + e;
+        if (!swapchain_) return {}; // minimised
+    }
+    u32 index = 0;
+    {
+    const Released released(lock);
+    for (int attempt = 0;; ++attempt) {
+        const VkResult r = acquire_(d, swapchain_, UINT64_MAX, VK_NULL_HANDLE, acquired_, &index);
+        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) break;
+        if (r == VK_ERROR_OUT_OF_DATE_KHR && attempt == 0) {
+            if (std::string e = CreateSwapchain(); !e.empty()) return "present: " + e;
+            if (!swapchain_) return {};
+            continue;
+        }
+        return std::string("present: vkAcquireNextImageKHR: ") + ResultName(r);
+    }
+    f.vkWaitForFences(d, 1, &acquired_, VK_TRUE, UINT64_MAX);
+    f.vkResetFences(d, 1, &acquired_);
+    }
+    // fit the window, the aspect ratio kept
+    const double scale = std::min(double(extent_.width) / w, double(extent_.height) / h);
+    const i32 dw = std::max(1, static_cast<i32>(std::lround(w * scale))), dh = std::max(1, static_cast<i32>(std::lround(h * scale)));
+    const i32 dx = (static_cast<i32>(extent_.width) - dw) / 2, dy = (static_cast<i32>(extent_.height) - dh) / 2;
+    window_.SetPicture(dx, dy, static_cast<u32>(dw), static_cast<u32>(dh));
+    const VkImage dst = images_[index];
+    const bool ok = dev_.Submit([&](VkCommandBuffer cmd) {
         ImageBarrier(f, cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                      VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
@@ -305,14 +316,18 @@ std::string Presenter::Present(const GuestFrame& frame) {
         ImageBarrier(f, cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0,
                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     }, why);
-    dev_.DestroyBuffer(staging);
     if (!ok) return "present: " + why;
     // the copy has completed (Submit waits), so the presentation needs no semaphore
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.swapchainCount = 1;
     pi.pSwapchains = &swapchain_;
     pi.pImageIndices = &index;
-    const VkResult r = present_(dev_.queue(), &pi);
+    VkResult r;
+    {
+        const Released released(lock);
+        std::lock_guard<std::mutex> g(dev_.queue_lock());
+        r = present_(dev_.queue(), &pi);
+    }
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) stale_ = true;
     else if (r) return std::string("present: vkQueuePresentKHR: ") + ResultName(r);
     // a changed window size makes a new swapchain next time

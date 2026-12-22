@@ -19,6 +19,7 @@ void nx_write(u64 addr, const void* src, size_t n);
 void nx_read(u64 addr, void* dst, size_t n);
 int nx_event_signaled(u32 handle);
 void nx_advance_ms(u64 ms);
+int nx_gpu_thread(void); // NEXUS_GPU_THREAD=1: the GPU has a thread of its own
 Handle nx_transfer_memory(u64 size); // a transfer memory object of the test process (harness)
 
 static int checks, failures;
@@ -309,7 +310,7 @@ static void Channel(u32 map_fd, u32 as_fd) {
     const u32 draw[] = {INC(0, 0x1618, 1), 4, INC(0, 0xD78, 1), 3, INC(0, 0x1614, 1), 0};
     nx_write(pbm + 0x200, draw, sizeof draw);
     pe.desc = ((gva + 0x200) & 0xFFFFFFFC) | ((((gva + 0x200) >> 32) & 0xFF) << 32) | ((u64)6 << 42);
-    CHECK(nvioctlChannel_SubmitGpfifo(fd, &pe, 1, 2, &pf) == NV_GAP, "a draw without shader programs is a NEXUS gap");
+    CHECK((nvioctlChannel_SubmitGpfifo(fd, &pe, 1, 2, &pf) == NV_GAP) != nx_gpu_thread(), "a draw without shader programs is a NEXUS gap (with a GPU thread: of the next request)");
 #undef INC
 #undef NONINC
     nvioctl_gpfifo_entry e;

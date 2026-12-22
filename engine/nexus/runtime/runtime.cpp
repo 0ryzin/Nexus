@@ -29,6 +29,7 @@ Runtime::Runtime(const LaunchOptions& opt) {
     kernel_ = std::make_unique<kernel::Kernel>(ko);
     cfg_ = std::make_shared<horizon::HostConfig>();
     auto& cfg = cfg_;
+    cfg->gpu_thread = opt.gpu_thread;
     cfg->sd_root = opt.sd_root;
     cfg->save_root = opt.save_root;
     cfg->renderer = opt.renderer;

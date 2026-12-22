@@ -31,6 +31,7 @@
 
 #include "gpu/block_linear.h"
 #include "gpu/gpu.h"
+#include "gpu/renderer.h"
 #include "gpu/vk/device.h"
 #include "gpu/vk/ms_copy.h"
 
@@ -179,6 +180,8 @@ public:
     bool Unchanged(AddressSpace& as, u64 address, u64 size, const AddressSpace::Place& p, GuestStamp& stamp) const;
     void Stamp(AddressSpace& as, u64 address, u64 size, GuestStamp& stamp) const;
     InPlaceWrites in_place;
+    bool concurrent = false; // guest cores run while the renderer does:
+    WorkLock* lock = nullptr; // what they take to get their pages back
     // Results still to be written to guest memory by recorded work (counters); set by the renderer.
     std::function<bool(const AddressSpace&, u64, u64)> pending;
     bool any_dirty() const { return !dirty_.empty(); }

@@ -3,6 +3,7 @@
 // Vulkan specification's VK_KHR_xcb_surface.
 #include "host/window.h"
 
+#include <atomic>
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -266,7 +267,7 @@ private:
     u32 polls_ = 0;
     bool shown_ = false, wants_focus_ = false, captured_ = false;
     xcb_atom_t protocols_ = 0, delete_ = 0;
-    u32 width_ = 0, height_ = 0;
+    std::atomic<u32> width_{0}, height_{0}; // (Size is asked where frames are shown)
     bool closed_ = false;
 };
 

@@ -530,7 +530,9 @@ bool Device::EndOneTime(std::string& why) {
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd_;
-    NEXUS_VK_TRY(f_.vkQueueSubmit(queue_, 1, &si, fence_), "vkQueueSubmit");
+    VkResult submitted;
+    { std::lock_guard<std::mutex> g(queue_lock_); submitted = f_.vkQueueSubmit(queue_, 1, &si, fence_); }
+    NEXUS_VK_TRY(submitted, "vkQueueSubmit");
     NEXUS_VK_TRY(f_.vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     NEXUS_VK_TRY(f_.vkResetFences(device_, 1, &fence_), "vkResetFences");
     NEXUS_VK_TRY(f_.vkResetCommandBuffer(cmd_, 0), "vkResetCommandBuffer");

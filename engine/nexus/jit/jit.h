@@ -124,6 +124,9 @@ private:
     u64 count_ = 0;
     bool reset_pending_ = false;
     u64 access_epoch_ = 0; // GuestAccessEpoch() the TLB is good for
+    GuestCore core_;       // inside while generated code runs; outside in its helpers
+    void EnterCode() { core_.Enter(access_epoch_, [this] { for (unsigned i = 0; i < kTlbEntries; ++i) ctx_.tlb_read[i] = ctx_.tlb_write[i] = TlbEntry{}; }); }
+    struct Outside { Jit& j; explicit Outside(Jit& x) : j(x) { j.core_.Leave(); } ~Outside() { j.EnterCode(); } };
     bool dump_ir_ = false;
 };
 

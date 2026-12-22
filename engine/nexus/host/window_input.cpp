@@ -37,9 +37,10 @@ void Window::Focus(bool on) {
 input::HostInput Window::TakeInput() {
     u32 w = 0, h = 0;
     Size(w, h);
-    const i32 pw = pic_[2] ? pic_[2] : static_cast<i32>(w), ph = pic_[3] ? pic_[3] : static_cast<i32>(h);
-    seen_.x = pw > 0 ? static_cast<float>(cursor_[0] - pic_[0]) / static_cast<float>(pw) : -1;
-    seen_.y = ph > 0 ? static_cast<float>(cursor_[1] - pic_[1]) / static_cast<float>(ph) : -1;
+    const i32 pic[4] = {pic_[0], pic_[1], pic_[2], pic_[3]};
+    const i32 pw = pic[2] ? pic[2] : static_cast<i32>(w), ph = pic[3] ? pic[3] : static_cast<i32>(h);
+    seen_.x = pw > 0 ? static_cast<float>(cursor_[0] - pic[0]) / static_cast<float>(pw) : -1;
+    seen_.y = ph > 0 ? static_cast<float>(cursor_[1] - pic[1]) / static_cast<float>(ph) : -1;
     input::HostInput out = seen_;
     seen_.pressed.clear();
     seen_.clicked = 0;

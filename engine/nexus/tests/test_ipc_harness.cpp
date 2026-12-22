@@ -204,6 +204,10 @@ struct World {
             g_vk_renderer = std::make_unique<gpu::vk::VulkanRenderer>(*g_vk_device);
             cfg->renderer = g_vk_renderer.get();
         }
+        if (const char* e = std::getenv("NEXUS_GPU_THREAD"); e && *e == '1') { // the GPU on its own thread
+            cfg->gpu_thread = true;
+            k.idler = [this](u64 until) { if (k.host_work) k.WaitForPost(std::chrono::milliseconds(20)); return until; };
+        }
         horizon::RegisterServices(k, cfg);
         k.RegisterService("nxtest", [] { return std::make_shared<Test>(); });
         const Layout l = runtime::Runtime::DefaultLayout39();
@@ -225,7 +229,15 @@ World* g;
 
 extern "C" {
 void* armGetTls(void) { return g->tls; }
+// NEXUS_GPU_THREAD=1: what a request queued is done when it returns, so that the tests can look at it.
+static void SettleGpu() {
+    if (!g->cfg->gpu_thread) return;
+    while (g->k.host_work) std::this_thread::sleep_for(std::chrono::microseconds(50));
+    g->k.AdvanceTime(0); // events it posted
+}
+int nx_gpu_thread(void) { return g->cfg->gpu_thread ? 1 : 0; }
 u32 svcSendSyncRequest(Handle session) {
+    struct After { ~After() { SettleGpu(); } } after;
     g->p->memory->Write(g->t->tls_address, g->tls, sizeof g->tls);
     g->gap.clear();
     if (SendSyncRequest(g->k, *g->p, *g->t, session, g->gap, 0, 0) == HandlerStatus::NotImplemented) {
@@ -294,7 +306,7 @@ int nx_frame(u64 i, u64* layer, u32* w, u32* h, u32* layout, u32* pitch, u8* fir
     std::memcpy(first, f.Data().data(), n);
     return 1;
 }
-void nx_advance_ms(u64 ms) { g->k.AdvanceTime(ms * 19200); }
+void nx_advance_ms(u64 ms) { g->k.AdvanceTime(ms * 19200); SettleGpu(); }
 size_t nx_audio_take(i16* out, size_t max_samples) {
     std::vector<i16> got;
     g->audio_sink->Take(got);

@@ -23,6 +23,7 @@
 // ids and binder ids start at 1; a layer is 1920x1080 (switchbrew: the "Default" display reports
 // 1080p even in handheld mode); a synchronous DequeueBuffer that would block, a QueueBuffer whose
 // fence is not yet reached, and Android calls not listed below are gaps.
+#include <atomic>
 #include <algorithm>
 #include <cstring>
 #include <deque>
@@ -117,6 +118,7 @@ struct ViState {
     std::shared_ptr<kernel::ReadableEvent> vsync = std::make_shared<kernel::ReadableEvent>();
     bool refresh_started = false;
     u64 frames = 0;
+    std::shared_ptr<std::atomic<bool>> showing = std::make_shared<std::atomic<bool>>(false); // a frame waits for the GPU's thread
     std::string pending_gap; // a gap met in the refresh timer, reported at the next request
 
     Layer* ByBinder(u32 b) {
@@ -145,6 +147,7 @@ struct ViState {
     }
     void Refresh() {
         ++frames;
+        const bool idle = !gpu->threaded() || gpu->Idle(); // (asked first: without work, the fences below will not change)
         if (pending_gap.empty()) { // GPU work that was waiting may be able to finish now
             std::string gap;
             if (!gpu->Run(gap)) pending_gap = gap;
@@ -155,11 +158,13 @@ struct ViState {
             Slot& s = l.slots[next];
             for (u32 i = 0; i < s.input.fence_count && i < 4; ++i) // the GPU work must be done first
                 if (!gpu->syncpoints.FenceReached(s.input.fences[i])) {
+                    if (!idle) goto next_layer; // not drawn yet: at a later refresh
                     if (pending_gap.empty())
                         pending_gap = "presenting a buffer whose fence (syncpoint " + std::to_string(s.input.fences[i].id) + " value " +
                                       std::to_string(s.input.fences[i].value) + ") that no queued GPU work can reach";
                     goto next_layer;
                 }
+            if (*showing) continue; // the frame before is still on its way to the window
             l.queued.pop_front();
             if (l.shown >= 0) Release(l, l.shown);
             s.state = Slot::Shown;
@@ -191,7 +196,9 @@ struct ViState {
             f.address = o->addr + s.buffer.offset();
             f.size = size;
         }
-        cfg->present(f);
+        if (!gpu->threaded()) { cfg->present(f); return; }
+        *showing = true;
+        gpu->Do([cfg = cfg, f, done = showing] { cfg->present(f); *done = false; });
     }
 };
 

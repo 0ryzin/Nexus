@@ -564,6 +564,8 @@ std::string SurfaceCache::FlushPlace(const AddressSpace::Place& p) {
     return WriteBack(DirtyOver(p));
 }
 void SurfaceCache::BeforeHeldAccess(const u8* host, u64 size) {
+    struct Hold { WorkLock* l; ~Hold() { if (l) l->Give(); } } hold{concurrent ? lock : nullptr};
+    if (hold.l) hold.l->Take();
     std::vector<CachedSurface*> list;
     for (CachedSurface* s : dirty_)
         for (const HeldRange& r : s->held)
@@ -632,6 +634,10 @@ std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
         }
         Clean(s);
         Stamp(*s->as, s->address, s->bytes, s->stamp); // `shadow` is what guest memory holds
+        if (concurrent) { // unless a core wrote there before the stamp
+            std::vector<u8> now;
+            if (!ReadGuest(*s->as, *s, now) || now != s->shadow) s->known = false;
+        }
         ++stats_.write_backs;
     }
     ++stats_.flushes;
@@ -683,10 +689,10 @@ std::string SurfaceSet::Acquire(AddressSpace& as, VkRenderPass render_pass) {
         s->upload = false;
         if (s->dirty) continue; // the image is the newest copy
         if (s->known && cache_.DirtyOver(s->place).empty() && cache_.Unchanged(as, s->address, s->bytes, s->place, s->stamp)) { cache_.CountWatched(); continue; }
+        cache_.Stamp(as, s->address, s->bytes, s->stamp); // first: a write from now on makes it look again
         if (!ReadGuest(as, *s, now))
             return s->is_depth ? std::string("the depth target is in unmapped GPU memory") : "colour target " + std::to_string(s->color.index) + " is in unmapped GPU memory";
         const bool changed = !s->known || now != s->shadow;
-        cache_.Stamp(as, s->address, s->bytes, s->stamp);
         cache_.CountCompare(changed);
         if (!changed) continue;
         s->shadow.swap(now);

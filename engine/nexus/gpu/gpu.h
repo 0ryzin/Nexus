@@ -14,6 +14,9 @@
 // The command processor (command_processor.cpp) decodes GPFIFO entries and pushbuffers and hands
 // methods to the host class or the engine bound to the subchannel (engines.h).
 #pragma once
+#include <thread>
+#include <condition_variable>
+#include <atomic>
 #include <array>
 #include <deque>
 #include <functional>
@@ -28,8 +31,8 @@
 #include "common/types.h"
 
 namespace nexus::gpu::shader { class ShaderCache; }
-namespace nexus::gpu { class Renderer; }
 #include "gpu/engines.h"
+#include "gpu/renderer.h"
 
 namespace nexus::gpu {
 
@@ -42,11 +45,11 @@ public:
     // A free syncpoint id (never 0: NEXUS keeps id 0 unused so 0 can mean "none"), or 0 if all are taken.
     u32 Allocate();
     void Free(u32 id);
-    bool Valid(u32 id) const { return id != 0 && id < kSyncpointCount; }
-    u32 Value(u32 id) const { return Valid(id) ? value_[id] : 0; }
+    static constexpr bool Valid(u32 id) { return id != 0 && id < kSyncpointCount; }
+    u32 Value(u32 id) const { return Valid(id) ? value_[id].load() : 0; }
     // The value the last submitted work will leave the syncpoint at.
-    u32 Max(u32 id) const { return Valid(id) ? max_[id] : 0; }
-    u32 ReserveIncrements(u32 id, u32 n) { if (Valid(id)) max_[id] += n; return Max(id); }
+    u32 Max(u32 id) const { return Valid(id) ? max_[id].load() : 0; }
+    u32 ReserveIncrements(u32 id, u32 n) { return Valid(id) ? max_[id].fetch_add(n) + n : 0; }
     void Increment(u32 id);
     static bool ValueReached(u32 value, u32 threshold) { return static_cast<i32>(value - threshold) >= 0; }
     bool Reached(u32 id, u32 threshold) const { return ValueReached(Value(id), threshold); }
@@ -56,8 +59,7 @@ public:
     std::function<void(u32 id, u32 value)> on_increment;
 
 private:
-    u32 value_[kSyncpointCount] = {};
-    u32 max_[kSyncpointCount] = {};
+    std::atomic<u32> value_[kSyncpointCount] = {}, max_[kSyncpointCount] = {}; // (the GPU's thread increments)
     bool used_[kSyncpointCount] = {};
 };
 
@@ -179,10 +181,11 @@ struct NvMap {
 class Engine;
 
 // One queued piece of work: a GPFIFO entry, or the syncpoint increment the driver appends after a
-// submission that asked for a fence.
+// submission that asked for a fence, or the fence that a submission waits for first.
 struct WorkItem {
     GpfifoEntry entry;
     u32 increment_syncpoint = 0; // nonzero: this item is that increment
+    Fence wait;                  // a valid syncpoint: this item is that wait
 };
 
 struct Channel {
@@ -221,6 +224,7 @@ struct Channel {
     u32 semaphore_a = 0, semaphore_b = 0, semaphore_c = 0; // host semaphore address and payload
     u32 syncpoint_payload = 0;
     u32 reference = 0;
+    std::atomic<bool> stopped{false}; // `error` is set (it does not change after that)
     std::string error; // set when the channel stopped (a NEXUS gap or a channel error)
     u64 methods_executed = 0;
 };
@@ -239,13 +243,37 @@ public:
     Syncpoints syncpoints;
     NvMap nvmap;
     // Queues the entries on the channel (and, with `fence_syncpoint`, the driver's syncpoint
-    // increment after them) and runs every channel as far as it can. Returns false with `gap` set
-    // when a channel stops on something NEXUS does not implement or on a channel error.
-    bool Submit(Channel& ch, const std::vector<GpfifoEntry>& entries, bool increment_syncpoint, std::string& gap);
+    // increment after them; with `wait`, the wait for that fence before them) and runs every channel as far
+    // as it can. Returns false with `gap` set when a channel stops on something NEXUS does not implement or
+    // on a channel error. With a thread (below) the work runs there, and a gap comes back later.
+    bool Submit(Channel& ch, const std::vector<GpfifoEntry>& entries, bool increment_syncpoint, std::string& gap, Fence wait = {});
     // Runs queued work on every channel until each is empty or waiting. False with `gap` if one stops.
     bool Run(std::string& gap);
-    bool Pending(const Channel& ch) const { return !ch.queue.empty() || ch.push.active; }
-    void AddChannel(Channel* ch) { channels_.push_back(ch); }
+    bool Pending(const Channel& ch) const { return !ch.queue.empty() || ch.push.active; } // (without a thread)
+    // Runs queued work until the syncpoint is there or nothing can bring it there. False with `gap`: a channel stopped.
+    bool WaitFor(u32 id, u32 threshold, bool& reached, std::string& gap);
+
+    // ---- a thread for the GPU's work (docs/stage2/THREADS.md) ----
+    // From now on Submit and Do only queue; `post` must run what it is given on the caller's thread some time
+    // (syncpoint events), and `busy` is told when there is work (true) and when there is none left.
+    void StartThread(std::function<void(std::function<void()>)> post, std::function<void(bool)> busy);
+    void StopThread(); // finishes nothing: queued work is dropped
+    bool threaded() const { return threaded_.load(std::memory_order_relaxed); }
+    bool Idle(); // the thread has nothing left that it can do
+    // Something to do after all the work queued before it (showing a frame); at once without a thread.
+    void Do(std::function<void()> job);
+    // To be held by other threads around anything that the GPU's work uses: channels, address spaces, the
+    // renderer. The thread lets others in between two methods.
+    class Guard {
+    public:
+        explicit Guard(Gpu& g) : l_(g.threaded() ? &g.Lock() : nullptr) { if (l_) l_->Take(); }
+        ~Guard() { if (l_) l_->Give(); }
+        Guard(const Guard&) = delete;
+        Guard& operator=(const Guard&) = delete;
+    private:
+        WorkLock* l_;
+    };
+    void AddChannel(Channel* ch) { EditChannels([&] { channels_.push_back(ch); }); }
     void RemoveChannel(Channel* ch);
     // GPU time in nanoseconds (semaphore timestamps); set by the host.
     std::function<u64()> clock_ns;
@@ -255,11 +283,31 @@ public:
     Renderer* renderer = nullptr;
     // A synchronisation point for work in `as`: the renderer writes back what it still holds there.
     std::string Synchronise(AddressSpace& as);
-    std::mutex lock;
+    ~Gpu() { StopThread(); }
 
 private:
+    bool RunQueued(std::string& gap);
     Exec RunChannel(Channel& ch, std::string& gap, bool& progress);
+    WorkLock& Lock() { return renderer ? renderer->lock : own_lock_; }
+    void Work();
+    void EditChannels(const std::function<void()>& edit); // while the thread is not running any
+    bool Yield(); // between methods, on the thread; false: stop this run
     std::vector<Channel*> channels_;
+
+    WorkLock own_lock_;
+    std::thread thread_;
+    std::atomic<bool> threaded_{false};
+    std::function<void(std::function<void()>)> post_;
+    std::function<void(bool)> busy_;
+    struct Queued { Channel* ch = nullptr; std::vector<WorkItem> items; std::function<void()> job; };
+    std::mutex queue_lock_;               // the members below
+    std::condition_variable wake_, progress_;
+    std::deque<Queued> queue_;
+    bool stop_ = false, idle_ = true, again_ = false;
+    std::string gap_;                     // why a channel stopped, until somebody is told
+    bool Told(std::string& gap) { if (gap_.empty()) return false; gap = std::move(gap_); gap_.clear(); return true; }
+    std::atomic<int> interrupt_{0};       // somebody waits for the thread to leave the channels alone
+    bool in_run_ = false;                 // (under the work lock)
 };
 
 } // namespace nexus::gpu

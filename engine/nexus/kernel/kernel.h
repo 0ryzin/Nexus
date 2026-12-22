@@ -11,6 +11,9 @@
 #pragma once
 #include "cpu/a32_interp.h"
 #include "jit/jit.h"
+#include <chrono>
+#include <mutex>
+#include <condition_variable>
 #include <array>
 #include <atomic>
 #include <functional>
@@ -93,6 +96,21 @@ public:
     // While this is not 0 a service waits for the host's user (a dialog), so threads that all wait are
     // not a deadlock.
     std::atomic<int> host_input{0};
+    // The same while a host thread (the GPU's) works on something that may end a guest's wait.
+    std::atomic<int> host_work{0};
+    // From other host threads: runs `fn` on this kernel's thread before the next guest slice, and ends the
+    // wait of an idle kernel (`idler`).
+    void Post(std::function<void()> fn);
+    // Waits up to `time` for something posted; true if there is.
+    bool WaitForPost(std::chrono::microseconds time);
+    // The emulated time as other host threads may read it (up to date between slices).
+    u64 SharedTicks() const { return shared_ticks_.load(std::memory_order_relaxed); }
+    // Called first when the kernel goes away, to stop host threads that use it.
+    void AtShutdown(std::function<void()> fn) { at_shutdown_.push_back(std::move(fn)); }
+    // With a host thread that posts: called instead of jumping to `until` (19.2 MHz ticks) when no guest
+    // thread can run. It waits until the wall clock is there or something was posted, and returns the emulated time
+    // it is then (at most `until`).
+    std::function<u64(u64 until)> idler;
     void Trace(std::string_view s) { if (on_trace) on_trace(s); }
     // Called by Run after each scheduling round with the emulated time (19.2 MHz ticks): hosts
     // that run in real time sleep here while emulated time is ahead of the wall clock. Returning
@@ -139,6 +157,13 @@ private:
     u64 idle_since_ = ~0ull; // when every thread started waiting without a timeout while timers ran
     std::array<u64, kCoreCount> busy_cycles_{}; // executed on each core (GetInfo IdleTickCount)
     u64 cycles_ = 0;          // virtual CPU cycles (1020 MHz)
+    std::mutex post_lock_;
+    std::condition_variable posted_;
+    std::vector<std::function<void()>> posts_;
+    std::atomic<bool> any_posts_{false};
+    void RunPosts();
+    std::atomic<u64> shared_ticks_{0};
+    std::vector<std::function<void()>> at_shutdown_;
     u64 slice_start_ = 0;     // interpreter instruction count at the start of the current slice
     std::function<u64()> running_; // instruction count of the interpreter running a slice
     u32 running_core_ = 0;

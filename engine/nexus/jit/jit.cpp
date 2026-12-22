@@ -136,6 +136,7 @@ cpu::HaltInfo Jit::MakeFault(u64 pc, MemFault f, u64 addr, Access a) {
 u64 Jit::HLoad(JitContext* c, u64 addr, u64 log2) {
     const KeepHostFpFlags keep;
     Jit& j = *static_cast<Jit*>(c->owner);
+    const Outside outside(j);
     u64 v = 0;
     if (const auto f = j.watch_.Read(addr, &v, size_t{1} << log2, Access::Read); f != MemFault::None) {
         c->stop = 1;
@@ -150,6 +151,7 @@ u64 Jit::HLoad(JitContext* c, u64 addr, u64 log2) {
 void Jit::HStore(JitContext* c, u64 addr, u64 value, u64 log2) {
     const KeepHostFpFlags keep;
     Jit& j = *static_cast<Jit*>(c->owner);
+    const Outside outside(j);
     if (const auto f = j.watch_.Write(addr, &value, size_t{1} << log2); f != MemFault::None) {
         c->stop = 1;
         c->halt = j.MakeFault(c->cur_pc, f, addr, Access::Write);
@@ -162,6 +164,7 @@ void Jit::HStore(JitContext* c, u64 addr, u64 value, u64 log2) {
 void Jit::HLoadV(JitContext* c, u64 addr, u64* to) {
     const KeepHostFpFlags keep;
     Jit& j = *static_cast<Jit*>(c->owner);
+    const Outside outside(j);
     u64 v[2];
     if (const auto f = j.watch_.Read(addr, v, 16, Access::Read); f != MemFault::None) {
         c->stop = 1;
@@ -176,6 +179,7 @@ void Jit::HLoadV(JitContext* c, u64 addr, u64* to) {
 void Jit::HStoreV(JitContext* c, u64 addr, const u64* from) {
     const KeepHostFpFlags keep;
     Jit& j = *static_cast<Jit*>(c->owner);
+    const Outside outside(j);
     if (const auto f = j.watch_.Write(addr, from, 16); f != MemFault::None) {
         c->stop = 1;
         c->halt = j.MakeFault(c->cur_pc, f, addr, Access::Write);
@@ -187,6 +191,7 @@ void Jit::HStoreV(JitContext* c, u64 addr, const u64* from) {
 
 u64 Jit::HInterp(JitContext* c) {
     Jit& j = *static_cast<Jit*>(c->owner);
+    const Outside outside(j);
     cpu::State& s = j.state();
     s.fpsr |= TakeHostFpFlags(); // the interpreter may read or write FPSR
     const ClearHostFpFlags clear;
@@ -304,6 +309,16 @@ void Jit::Clear() {
 void Jit::InvalidateRange(u64 addr, u64 size) {
     if (size == 0) return;
     const u64 first = addr >> 12, last = (addr + size - 1) >> 12;
+    if (last - first > by_page_.size() + kTlbEntries) { // a large range: by what there is, not by its pages
+        for (unsigned i = 0; i < kTlbEntries; ++i) ctx_.tlb_read[i] = ctx_.tlb_write[i] = TlbEntry{};
+        for (auto it = by_page_.begin(); it != by_page_.end();) {
+            if (it->first < first || it->first > last) { ++it; continue; }
+            for (u64 key : it->second) Forget(key);
+            stats_.invalidations += it->second.size();
+            it = by_page_.erase(it);
+        }
+        return;
+    }
     for (u64 p = first; p <= last; ++p) {
         FlushTlbPage(p << 12); // unmapped / reprotected / rewritten: the host pointer must be re-checked
         auto it = by_page_.find(p);
@@ -331,11 +346,6 @@ cpu::HaltInfo Jit::Step() {
 cpu::HaltInfo Jit::Run(u64 max_steps) {
     GuestFpMode mode;
     u64 left = max_steps;
-    // a device watches or holds pages it did not before: their host addresses must be asked for again
-    if (const u64 e = GuestAccessEpoch().load(std::memory_order_acquire); e != access_epoch_) {
-        access_epoch_ = e;
-        for (unsigned i = 0; i < kTlbEntries; ++i) ctx_.tlb_read[i] = ctx_.tlb_write[i] = TlbEntry{};
-    }
     while (left > 0) {
         if (reset_pending_) {
             Clear();
@@ -359,11 +369,13 @@ cpu::HaltInfo Jit::Run(u64 max_steps) {
             ctx_.halt = cpu::HaltInfo{};
             ctx_.left = left;
             ++stats_.block_runs;
+            EnterCode(); // (host addresses of pages that a device has begun to watch or hold are forgotten)
             if (opt_.run_block) opt_.run_block(enter_, &state(), &ctx_, code, kHelpers);
             else {
                 mode.Set(state().fpcr);
                 enter_(&state(), &ctx_, code);
             }
+            core_.Leave();
             state().fpsr |= TakeHostFpFlags(); // (a simulated host has none of its own here)
             done = left - ctx_.left;
             count_ += done;

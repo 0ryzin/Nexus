@@ -59,6 +59,7 @@ struct CtrlEvent {
 // State one application's nvdrv sessions share.
 struct NvState {
     std::shared_ptr<gpu::Gpu> gpu;
+    bool thread = false; // the GPU's work runs on a thread of its own (HostConfig::gpu_thread)
     kernel::Kernel* kernel = nullptr;
     CtrlEvent events[kEventSlots];
     std::shared_ptr<kernel::TransferMemory> transfer_memory;
@@ -204,6 +205,7 @@ public:
     explicit ChannelDevice(std::shared_ptr<NvState> s) : s_(std::move(s)) { s_->gpu->AddChannel(&ch); }
     ~ChannelDevice() override {
         s_->gpu->RemoveChannel(&ch);
+        { const gpu::Gpu::Guard guard(*s_->gpu); ch.address_space.reset(); }
         if (ch.syncpoint) s_->gpu->syncpoints.Free(ch.syncpoint);
     }
     const char* Path() const override { return "/dev/nvhost-gpu"; }
@@ -222,6 +224,9 @@ public:
             return NvSuccess;
         }
         if (io.type != 0x48) return Gap(io, std::string(Path()) + " " + IoName(io));
+        if (io.nr == 0x08) return Submit(io, false); // SUBMIT_GPFIFO
+        if (io.nr == 0x1B) return Submit(io, true);  // KICKOFF_PB (entries in Ioctl2's extra buffer)
+        const gpu::Gpu::Guard guard(*s_->gpu);
         switch (io.nr) {
         case 0x01: // SET_NVMAP_FD {fd}: checked by the session (it knows the fds)
             return NvSuccess;
@@ -229,8 +234,6 @@ public:
             if (!io.Need(4)) return NvInvalidSize;
             ch.timeout = io.Get<u32>(0);
             return NvSuccess;
-        case 0x08: return Submit(io, false); // SUBMIT_GPFIFO
-        case 0x1B: return Submit(io, true);  // KICKOFF_PB (entries in Ioctl2's extra buffer)
         case 0x09: { // ALLOC_OBJ_CTX {class_num, flags, out obj_id u64}
             if (!io.Need(16)) return NvInvalidSize;
             const u32 cls = io.Get<u32>(0);
@@ -303,26 +306,23 @@ private:
         if (!ch.gpfifo_entries || !ch.address_space) return Gap(io, "GPFIFO submission on a channel without a GPFIFO or address space");
         if (flags & ~0x3Fu) return Gap(io, "SUBMIT_GPFIFO flags 0x" + std::to_string(flags));
         if (flags & (1u << 3)) return Gap(io, "SUBMIT_GPFIFO with sync_fence (fence file descriptors)");
+        gpu::Fence wait;
         if (flags & 1u) { // fence_wait: the work waits for the fence first
             const u32 id = io.Get<u32>(0x10), value = io.Get<u32>(0x14);
             if (!s_->gpu->syncpoints.Valid(id)) return NvBadValue;
-            std::string run_gap;
-            if (!s_->gpu->Run(run_gap)) return Gap(io, run_gap);
-            if (!s_->gpu->syncpoints.Reached(id, value))
-                return Gap(io, "GPFIFO submission waits on syncpoint " + std::to_string(id) + " value " + std::to_string(value) +
-                                   ", which is not reached (NEXUS does not queue work behind a fence yet)");
+            wait = {id, value};
         }
         std::vector<gpu::GpfifoEntry> entries(n);
         for (u32 i = 0; i < n; ++i) std::memcpy(&entries[i].raw, src.data() + off + 8 * i, 8);
         // fence_get: the driver appends one increment of the channel's syncpoint after the work; the
-        // fence is the value that increment leaves. NEXUS runs the work now, as far as it can.
+        // fence is the value that increment leaves.
         const bool fence = flags & 2u;
-        if (fence) s_->gpu->syncpoints.ReserveIncrements(ch.syncpoint, 1);
+        const u32 fence_value = fence ? s_->gpu->syncpoints.ReserveIncrements(ch.syncpoint, 1) : 0;
         std::string gap;
-        if (!s_->gpu->Submit(ch, entries, fence, gap)) return Gap(io, gap);
+        if (!s_->gpu->Submit(ch, entries, fence, gap, wait)) return Gap(io, gap);
         if (fence) {
             io.Put<u32>(0x10, ch.syncpoint);
-            io.Put<u32>(0x14, s_->gpu->syncpoints.Max(ch.syncpoint));
+            io.Put<u32>(0x14, fence_value);
         }
         return NvSuccess;
     }
@@ -334,11 +334,13 @@ private:
 class AsGpu final : public Device {
 public:
     explicit AsGpu(std::shared_ptr<NvState> s) : s_(std::move(s)), as_(std::make_shared<gpu::AddressSpace>()) {}
+    ~AsGpu() override { const gpu::Gpu::Guard guard(*s_->gpu); as_.reset(); }
     const char* Path() const override { return "/dev/nvhost-as-gpu"; }
     std::function<ChannelDevice*(u32 fd)> find_channel;
 
     u32 Ioctl(Io& io) override {
         if (io.type != 0x41) return Gap(io, std::string(Path()) + " " + IoName(io));
+        const gpu::Gpu::Guard guard(*s_->gpu);
         switch (io.nr) {
         case 0x01: { // BIND_CHANNEL {fd}
             if (!io.Need(4)) return NvInvalidSize;
@@ -527,8 +529,9 @@ public:
 private:
     u32 WouldBlock(Io& io, u32 id, u32 th) {
         std::string gap; // queued GPU work that can run now may get the syncpoint there
-        if (!s_->gpu->Run(gap)) return Gap(io, gap);
-        if (s_->gpu->syncpoints.Reached(id, th)) return NvSuccess;
+        bool reached = false;
+        if (!s_->gpu->WaitFor(id, th, reached, gap)) return Gap(io, gap);
+        if (reached) return NvSuccess;
         return Gap(io, "a blocking wait for syncpoint " + std::to_string(id) + " to reach " + std::to_string(th) + " (at " +
                            std::to_string(s_->gpu->syncpoints.Value(id)) + "): no queued GPU work can get it there");
     }
@@ -611,7 +614,7 @@ public:
             s_->kernel = &c.kernel;
             std::weak_ptr<NvState> w = s_;
             kernel::Kernel* k = &c.kernel;
-            s_->gpu->clock_ns = [k] { const u64 t = k->Ticks(); return t / 12 * 625 + t % 12 * 625 / 12; }; // 19.2 MHz ticks -> ns
+            s_->gpu->clock_ns = [k] { const u64 t = k->SharedTicks(); return t / 12 * 625 + t % 12 * 625 / 12; }; // 19.2 MHz ticks -> ns
             s_->gpu->syncpoints.on_increment = [w](u32 id, u32 value) {
                 auto s = w.lock();
                 if (!s) return;
@@ -621,6 +624,10 @@ public:
                         s->kernel->SignalEvent(*e.event);
                     }
             };
+            if (s_->thread) {
+                s_->gpu->StartThread([k](std::function<void()> f) { k->Post(std::move(f)); }, [k](bool on) { k->host_work += on ? 1 : -1; });
+                k->AtShutdown([g = s_->gpu] { g->StopThread(); });
+            }
         }
         switch (c.command) {
         case 0: return Open(c);
@@ -747,9 +754,10 @@ private:
 
 } // namespace
 
-std::shared_ptr<void> MakeNvState(std::shared_ptr<gpu::Gpu> gpu) {
+std::shared_ptr<void> MakeNvState(std::shared_ptr<gpu::Gpu> gpu, bool thread) {
     auto s = std::make_shared<NvState>();
     s->gpu = std::move(gpu);
+    s->thread = thread;
     return s;
 }
 std::shared_ptr<kernel::ServiceObject> MakeNvdrv(const std::string& name, std::shared_ptr<void> state) {

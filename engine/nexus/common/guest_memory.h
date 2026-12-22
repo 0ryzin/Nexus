@@ -3,6 +3,8 @@
 // access goes through GuestMemory, so the memory manager (page tables, permissions, the Horizon
 // kernel's address-space rules) can be developed and tested independently of the CPU.
 #pragma once
+#include <thread>
+#include <mutex>
 #include <atomic>
 #include <cstring>
 #include <memory>
@@ -50,6 +52,38 @@ inline std::atomic<u64>& GuestAccessEpoch() {
     static std::atomic<u64> n{1};
     return n;
 }
+
+// An emulated core that keeps host pointers from HostPage while it runs generated code. Whoever starts to
+// watch or hold pages raises GuestAccessEpoch and then waits (WaitForAll) until every core has asked again or
+// is outside: from then on no access passes by. A core inside Enter/Leave is never waited for by its own thread.
+class GuestCore {
+public:
+    GuestCore() { std::lock_guard<std::mutex> g(Lock()); All().push_back(this); }
+    ~GuestCore() { std::lock_guard<std::mutex> g(Lock()); std::erase(All(), this); }
+    GuestCore(const GuestCore&) = delete;
+    GuestCore& operator=(const GuestCore&) = delete;
+    // Into generated code: `forget` drops the pointers when the epoch is not the one they are good for.
+    template <typename F> void Enter(u64& good_for, F&& forget) {
+        for (;;) {
+            const u64 e = GuestAccessEpoch().load();
+            seen_.store(e); // (sequentially consistent, like the epoch's increment and WaitForAll's look)
+            if (e != good_for) { forget(); good_for = e; }
+            if (GuestAccessEpoch().load() == e) return;
+        }
+    }
+    void Leave() { seen_.store(kOutside, std::memory_order_release); }
+    static void WaitForAll(u64 epoch) {
+        std::lock_guard<std::mutex> g(Lock());
+        for (const GuestCore* c : All())
+            for (unsigned n = 0; c->seen_.load() < epoch; ++n) if (n > 64) std::this_thread::yield();
+    }
+
+private:
+    static constexpr u64 kOutside = ~u64{0};
+    static std::mutex& Lock() { static std::mutex m; return m; }
+    static std::vector<GuestCore*>& All() { static std::vector<GuestCore*> v; return v; }
+    std::atomic<u64> seen_{kOutside};
+};
 
 // A device whose own copy of some guest memory is newer (GuestMemory::Hold).
 class DeviceHolder {
@@ -99,9 +133,10 @@ public:
     // (Not writes a device makes in place, and only while MapGeneration stays the same.)
     virtual bool Unwritten(u64 addr, u64 size, u64 serial) const { (void)addr; (void)size; (void)serial; return false; }
     // Optional. Until the tokens go, `holder` is told before anything reads or writes the pages of
-    // [addr, addr+size), through any mapping of them. False (and nothing held) if not supported.
+    // [addr, addr+size), through any mapping of them. (Watch and Hold: a stamp taken, and bytes read, after they
+    // return miss no write of a guest core.) False (and nothing held) if not supported.
     virtual bool Hold(u64 addr, u64 size, DeviceHolder& holder, std::vector<HeldRange>& out) { (void)addr; (void)size; (void)holder; (void)out; return false; }
-    // To be called before host code uses [addr, addr+size) through HostRuns.
+    // To be called before host code uses [addr, addr+size) through HostRuns, and again after it wrote there.
     virtual void BeforeHostAccess(u64 addr, u64 size, bool write) { (void)addr; (void)size; (void)write; }
 
     template <typename T>

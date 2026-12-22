@@ -21,13 +21,13 @@ are never overwritten. No public release, no tag, no change to `main` without ex
 
 ## Current phase
 
-GPU performance and the remaining GPU items, then threads (list items 1 and 6 below).
+A thread per emulated core, then the remaining GPU items (list items 6 and 1 below).
 
 ## Latest verified commit
 
 The head of `engine-dev` (this file is updated in the same commit as the work it describes).
-Every push goes through a full local run (release and ASan+UBSan, all tests). CI: `64d1c72` is the last commit
-with every job green; the `arm64` job fails since `6d2a4b2` (see Failed tests).
+Every push goes through a full local run (release and ASan+UBSan, all tests). CI: `cc653ef` has every
+job green, `arm64` included.
 
 ## Completed (verified)
 
@@ -49,6 +49,7 @@ with every job green; the `arm64` job fails since `6d2a4b2` (see Failed tests).
 | The console's keyboard and error message shown by NEXUS | `test_engine_game` 49, `game_dialog.py` 15 checks, `TestConsoleKeyboard` |
 | Floating point and SIMD on the host's unit | `jit_check --simd`: 3.4 million random instructions on x86-64, 1.7 million on the simulated ARM64 host |
 | Render targets stay on the device: guest memory watches and holds pages, targets are copied to textures without passing through it; draws share render passes and buffers | `test_vk_residency` (random work against plain memory, 34 seeds, no difference), `test_vk_renderer` in both kinds of memory, `test_memory`, `test_jit`; lavapipe only |
+| The GPU on its own thread (default when NEXUS runs a game) | `ipc_vs_libnx_gpu_thread`, `vk_residency_thread`, ThreadSanitizer on both with no report in NEXUS code; the real application 13 checks; lavapipe only |
 | ARM64 host back end of the recompiler | encoder against LLVM (90,000 forms), `test_jit --a64-host`, `jit_check --a64-host` (200,000 random programs), on the ARM64 CI runner's processor |
 | SVCs: memory attributes, physical memory, resource limits, thread activity and context, transfer memory, user-buffer requests | guest program, 71 checks in every mode |
 | Engine library `nexus_engine` (ABI v2), session thread, keyboard input, real-time pacing | `test_engine_abi` (CI under Xvfb) |
@@ -75,8 +76,7 @@ with every job green; the `arm64` job fails since `6d2a4b2` (see Failed tests).
      Linux CI). This still needs a check that System V, W^X and invalidation are covered by tests.
    - (ARM64 host back end: done, see Completed.)
    - Speed: (linked blocks and better x86-64 code: done, 5x in the integer loops; native floating point
-     and SIMD: done, 25x in that loop.) A thread per emulated core and one
-     for the GPU. Figures from software and from hardware kept apart.
+     and SIMD: done, 25x in that loop.) A thread for the GPU: done. A thread per emulated core. Figures from software and from hardware kept apart.
 7. Cross-platform integration checks.
 8. Coordinated automated validation; the readiness checklist (brief section 10, items 1-13).
 9. The private 0.9.14 build as drafts, with install and update notes and known issues.
@@ -92,7 +92,7 @@ with every job green; the `arm64` job fails since `6d2a4b2` (see Failed tests).
   interface in Chrome.
 - **On a Wayland-only desktop** (no XWayland) the game would open a window of its own; everywhere else it is
   inside NEXUS.
-- **Speed.** One host thread runs all four emulated cores and the GPU's work. The recompiler itself is fast in small
+- **Speed.** One host thread runs all four emulated cores (the GPU has its own). The recompiler itself is fast in small
   loops (PERFORMANCE.md); what a commercial game needs is not known.
 
 ## Blockers
@@ -107,10 +107,7 @@ validation.
 
 ## Failed tests
 
-- `nexus-core`, job `arm64`: `jit_vs_interpreter` crashes on the real processor (no output) since the native
-  floating-point commit `6d2a4b2`; the simulated ARM64 host does not show it. `jit_check` now prints the signal, the
-  host instruction and the program when it crashes, and the job shows that in its annotations
-  (`gh api repos/0ryzin/Nexus/check-runs/<job>/annotations`).
+None known. (The `arm64` crash since `6d2a4b2` was a decoder error, fixed in `cc653ef`: REGRESSION_HISTORY.)
 
 ## ETA (realistic ranges, in working sessions of the current length)
 
@@ -124,8 +121,6 @@ validation.
 
 ## Next exact actions
 
-1. The `arm64` CI crash (above): read the annotation, reproduce with the same program and seed, fix, add a directed test.
-2. (Presenting from the GPU's image, instances, meshes: done.)
-3. The GPU on its own thread (design in docs/stage2/THREADS.md), then a host thread per emulated core (the deterministic single-thread mode stays for tests).
-4. RENDERER.md "Refused for now", one by one; more deko3d tests; a long-run stability test; pipelines prepared at boot.
-5. The rest of the list above, the readiness checklist, then the private build.
+1. A host thread per emulated core (docs/stage2/THREADS.md, last section); the deterministic mode stays for tests.
+2. RENDERER.md "Refused for now", one by one; more deko3d tests; a long-run stability test; pipelines prepared at boot.
+3. The rest of the list above, the readiness checklist, then the private build.

@@ -64,7 +64,7 @@ registers (`DrawCall::regs`). The renderer then carries out these steps for each
      by the 3D engine in order and drawn at END as 32-bit indices, with the base vertex.
    - Primitive restart (`SET_DA_PRIMITIVE_RESTART`) is carried out for strips and fans with the
      all-ones index.
-   - Each instance is a draw of its own, as the 3D engine sends it. The instance number is the
+   - Instances of one draw are joined where they can be (see "Batching"); the instance number is the
      draw's first instance, so the shader's instance id equals it.
    - The renderer then waits for the GPU.
 
@@ -416,8 +416,7 @@ refused, because Vulkan cannot filter integer formats.
   `VERTEX_ARRAY_DIVISOR`). The element read is `base_instance + instance / divisor`, with
   `SET_GLOBAL_BASE_INSTANCE_INDEX` (rnndb `VB_INSTANCE_BASE`) as the base. This is the OpenGL rule
   that nouveau programs these registers with; it is not checked on a Switch. The shader's
-  instance id does not include the base. The 3D engine draws one instance per call, so the one
-  element is uploaded and bound with stride 0. A divisor of 0 is refused.
+  instance id does not include the base. Draws of consecutive instances are joined into one. A divisor of 0 is refused.
 - **Constant attributes.** An attribute with `SOURCE` INACTIVE reads (0, 0, 0, 1): float, or
   integer for SINT/UINT attributes. It comes from a stride-0 binding in the first unused stream
   slot. **Assumed:** the class headers have no method that sets this value (the Fermi-era
@@ -867,8 +866,7 @@ in it. Closing the window ends the run immediately (`_Exit`): the runtime has no
 running guest from outside yet.
 
 Not done: the guest's frame timing (each frame is presented when vi shows it, FIFO paces the
-host), HDR and colour spaces, transforms, presenting straight from a render target without the
-CPU copy, and the NEXUS app (it still runs the production engine).
+host), HDR and colour spaces.
 
 Tests:
 - `test_vk_present`: conversion checks (block-linear, crop, BGRA, RGBX, refusals), then a real

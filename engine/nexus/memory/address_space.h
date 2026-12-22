@@ -55,11 +55,12 @@ public:
     };
     Track* track() const { return track_.load(std::memory_order_acquire); }
     Track& MakeTrack();
-    // A write is about to change this page.
+    // A write has changed this page (after the bytes: then either a watcher that starts at the same moment
+    // reads them, or its flag is seen here).
     static void Written(Track& t, u64 page) {
-        if (!t.watched[page].load(std::memory_order_relaxed)) return;
-        t.watched[page].store(0, std::memory_order_relaxed);
-        t.written[page].store(GuestWriteSerial().fetch_add(1) + 1, std::memory_order_relaxed);
+        if (!t.watched[page].load()) return;
+        t.written[page].store(GuestWriteSerial().fetch_add(1) + 1);
+        t.watched[page].store(0);
     }
 
 private:

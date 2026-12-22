@@ -5,6 +5,7 @@
 // command buffers. Headless: presentation is added on top. Original NEXUS code.
 #pragma once
 
+#include <mutex>
 #include <functional>
 #include <memory>
 #include <string>
@@ -79,6 +80,7 @@ public:
     VkInstance instance() const { return instance_; }
     VkPhysicalDevice physical() const { return phys_; }
     VkQueue queue() const { return queue_; }
+    std::mutex& queue_lock() { return queue_lock_; } // for use of the queue outside this class
     u32 queue_family() const { return family_; }
     const Capabilities& caps() const { return caps_; }
 
@@ -212,6 +214,7 @@ private:
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice phys_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
+    std::mutex queue_lock_;
     VkQueue queue_ = VK_NULL_HANDLE;
     u32 family_ = 0;
     VkPhysicalDeviceMemoryProperties memory_{};
