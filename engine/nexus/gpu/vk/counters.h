@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The 3D engine's counters (samples passed, invocations, primitives) and the reports that write them to
+// guest memory. Each draw is counted with Vulkan queries; a report takes its place in the order of the
+// recorded work and is written when that work has run, so asking for one waits for nothing.
+//
+// Counting costs time on a real GPU, and deko3d leaves the hardware's counters on for everything, so a
+// kind of counter starts when the guest first clears or reports it. Programs use differences between
+// reports (or a report after a clear), which this does not change. Original NEXUS code.
+#pragma once
+
+#include <map>
+#include <string>
+
+#include "gpu/renderer.h"
+#include "gpu/vk/device.h"
+
+namespace nexus::gpu::vk {
+
+class Counters {
+public:
+    explicit Counters(Device& dev) : dev_(dev) {}
+    ~Counters();
+    Counters(const Counters&) = delete;
+    Counters& operator=(const Counters&) = delete;
+
+    // SET_REPORT_SEMAPHORE_D REPORT numbers. Empty, or why this counter cannot be given.
+    std::string Report(const ReportCall& r, AddressSpace& as);
+    std::string Clear(u32 report);
+
+    struct Queries {
+        int samples = -1, statistics = -1; // query indices, or not counted
+        bool tess = false, geometry = false;
+        bool exact_input = false;          // the vertices and primitives below replace the queries' (converted topologies)
+        u64 vertices = 0, primitives = 0;
+    };
+    // Queries for one draw, before it is recorded (this may submit the batch). `samples`: SET_ZPASS_PIXEL_COUNT.
+    std::string Prepare(bool samples, Queries& q);
+    void Reset(VkCommandBuffer cmd, const Queries& q) const;  // outside the render pass
+    void Begin(VkCommandBuffer cmd, const Queries& q) const;
+    void End(VkCommandBuffer cmd, const Queries& q) const;
+    // After the draw has been recorded: its results are added when the batch has run.
+    void Recorded(const Queries& q);
+
+    // Reports not yet written that touch [lo, hi).
+    bool Pending(const AddressSpace& as, u64 lo, u64 hi) const;
+    void Forget(const AddressSpace& as);
+
+private:
+    static constexpr u32 kQueries = 256;
+    std::string Want(u32 report);
+    Device& dev_;
+    VkQueryPool samples_ = VK_NULL_HANDLE, statistics_ = VK_NULL_HANDLE;
+    u32 next_ = 0;
+    VkQueryPipelineStatisticFlags bits_ = 0;
+    bool count_samples_ = false, count_statistics_ = false;
+    u64 value_[32] = {};
+    struct Waiting { AddressSpace* as; u64 address; u32 bytes; };
+    std::map<u64, Waiting> waiting_;
+    u64 next_id_ = 0;
+};
+
+} // namespace nexus::gpu::vk

@@ -777,6 +777,23 @@ targets are written back before a program that uses images, as for global memory
 `test_vk_renderer`: two launches in one submission with formatted loads and stores, bytes side by
 side, atomics through a handle in a register, and a size query.
 
+## Counters, reports and conditional rendering (since 22 Dec 2026)
+
+- `gpu/vk/counters.h`: samples passed (precise occlusion queries) and the invocation and primitive
+  counters (pipeline statistics). Each draw has its own queries; results are added when the batch
+  has run. A report takes its place among the recorded work and is written then, so a guest that
+  asks for many occlusion queries does not wait for each. Reading a report's memory first submits
+  the batch.
+- A kind of counter starts when the guest first clears or reports it, because deko3d leaves the
+  hardware's counters on. `SET_STATISTICS_COUNTER` is not consulted (deko3d never writes it and
+  still reports the counters; the register's start value is not documented).
+- Primitives out of the clipper and pixel invocations depend on the Vulkan driver, as they do on
+  the GPU. Zcull statistics are 0: NEXUS culls nothing that way.
+- `SET_RENDER_ENABLE`: modes never, always, value not zero, two reports equal or not (64-bit values
+  16 bytes apart; nouveau's use), and the override. It applies to draws, clears, launches and
+  copies of the engine it is set on.
+- Refused: transform feedback counters, clocks, clean-target reports, vertex streams above 0.
+
 ## Running guest programs with the renderer
 
 `nexus_run --vulkan` attaches the Vulkan renderer to the GPU (`NEXUS_VK_DEVICE` picks a device by

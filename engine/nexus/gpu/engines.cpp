@@ -84,6 +84,23 @@ bool Release(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, bool four_words)
 }
 } // namespace semaphore
 
+// SET_RENDER_ENABLE_A..C (a GPU address and MODE 2:0) with SET_RENDER_ENABLE_OVERRIDE: whether draws,
+// clears, launches and copies are carried out. Modes: 0 never, 1 always, 2 when the value at the address
+// is not zero, 3 and 4 when two reports, at the address and 16 bytes on, are equal or are not (nouveau's
+// use of them for occlusion queries: the report before and the one after).
+Exec RenderEnabled(const std::array<u32, 0x1000>& regs, u32 a, u32 override_method, Ctx& c, bool& on) {
+    const u32 mode = regs[(a + 8) / 4] & 7, force = override_method ? regs[override_method / 4] & 3 : 0;
+    if (force) { on = force == 1; return Exec::Done; }
+    on = mode == 1;
+    if (mode <= 1) return Exec::Done;
+    if (mode > 4) return c.Gap("render enable mode " + std::to_string(mode));
+    const u64 addr = (u64{regs[a / 4] & 0xFF} << 32) | regs[(a + 4) / 4];
+    u64 v[3] = {};
+    if (!c.as.Read(addr, v, mode == 2 ? 8 : 24)) return c.Gap("GPU channel error: render enable condition at unmapped GPU address " + Hex(addr));
+    on = mode == 2 ? v[0] != 0 : (v[0] == v[2]) == (mode == 3);
+    return Exec::Done;
+}
+
 // ---------------- inline to memory (3D, compute and KEPLER_INLINE_TO_MEMORY_B) ----------------
 Exec InlineToMemory::Write(u32 method, u32 value, const std::array<u32, 0x1000>& regs, Ctx& c) {
     if (method == 0x1B0) { // LAUNCH_DMA
@@ -356,7 +373,11 @@ public:
     // Registers start at zero, except the sample masks (SET_SAMPLE_MASK_X*_Y*), which start with every
     // sample on: a guest that never sets them expects its samples covered (deko3d and nouveau both
     // write 0xFFFF at start-up; the hardware's own reset value is not documented).
-    Maxwell3D() { for (u32 m = 0x0FBC; m < 0x0FCC; m += 4) regs_[m / 4] = shadow_[m / 4] = 0xFFFF; }
+    // Rendering starts enabled for the same reason, and samples are counted.
+    Maxwell3D() {
+        for (u32 m = 0x0FBC; m < 0x0FCC; m += 4) regs_[m / 4] = shadow_[m / 4] = 0xFFFF;
+        for (u32 m : {0x1558u, 0x1514u}) regs_[m / 4] = shadow_[m / 4] = 1;
+    }
     u32 Class() const override { return 0xB197; }
 
     Exec Write(u32 m, u32 v, Ctx& c) override {
@@ -383,6 +404,8 @@ private:
     // SET_PIPELINE_PROGRAM(j): the 80-byte header, then the code), compiles them through the
     // shader cache and hands the draw to the renderer.
     Exec Draw(u32 topology, u32 first, u32 count, Ctx& c, u32 index_size = 0, const std::vector<u32>* inline_indices = nullptr) {
+        bool on;
+        if (const Exec e = RenderEnabled(regs_, 0x1550, 0x1944, c, on); e != Exec::Done || !on) return e;
         DrawCall d;
         d.topology = topology;
         d.first_vertex = first;
@@ -605,8 +628,11 @@ private:
             return Exec::Done;
         }
         switch (m) {
+        case 0x1530: return ClearCounter(v, c);
         case 0x1B0C: return ReportSemaphore(v, c);     // SET_REPORT_SEMAPHORE_D
         case 0x19D0: {                                  // CLEAR_SURFACE
+            bool on;
+            if (const Exec e = RenderEnabled(regs_, 0x1550, 0x1944, c, on); e != Exec::Done || !on) return e;
             if (!c.gpu.renderer) return c.Gap("CLEAR_SURFACE: no renderer is attached yet (GPU step E)");
             if (std::string e = c.gpu.renderer->Clear(ClearCall{v, regs_.data()}, c.as); !e.empty()) return c.Gap("clear: " + e);
             return Exec::Done;
@@ -654,8 +680,15 @@ private:
         const u64 addr = (u64{regs_[0x1B00 / 4] & 0xFF} << 32) | regs_[0x1B04 / 4];
         const u32 payload = regs_[0x1B08 / 4], op = Bits(v, 1, 0), report = Bits(v, 27, 23);
         if (op == 0) {
-            if (report != 0) return c.Gap("3D report " + std::to_string(report) + " (rendering counters need the renderer)");
+            if (report != 0) return Counter(v, c); // (nouveau and deko3d ask for counters with REPORT_ONLY)
             if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
+            if (Bits(v, 3, 3)) { // REDUCTION: OP 11:9 (add, min, max, inc, dec, and, or, xor), FORMAT 18:17 (unsigned or signed 32 bits)
+                static const u32 kReduce[8] = {5, 0, 1, 6, 7, 3, 4, 2}; // as semaphore::Reduce numbers them
+                if (Bits(v, 18, 17) > 1) return c.Gap("3D report semaphore reduction of format " + std::to_string(Bits(v, 18, 17)));
+                if (!semaphore::Reduce(c.as, addr, payload, kReduce[Bits(v, 11, 9)], Bits(v, 18, 17) == 1))
+                    return c.Gap("GPU channel error: report semaphore at unmapped GPU address " + Hex(addr));
+                return Exec::Done;
+            }
             if (!semaphore::Release(c.gpu, c.as, addr, payload, !Bits(v, 28, 28)))
                 return c.Gap("GPU channel error: report semaphore at unmapped GPU address " + Hex(addr));
             return Exec::Done;
@@ -666,7 +699,41 @@ private:
             const bool ok = Bits(v, 16, 16) ? static_cast<i32>(cur - payload) >= 0 : cur == payload;
             return ok ? Exec::Done : Exec::Blocked;
         }
+        if (op == 2) return Counter(v, c);
         return c.Gap("3D report semaphore operation " + std::to_string(op));
+    }
+    Exec Counter(u32 v, Ctx& c) { // the value (64 bits) and the time, or one word of the value
+        ReportCall r;
+        r.report = Bits(v, 27, 23);
+        r.address = (u64{regs_[0x1B00 / 4] & 0xFF} << 32) | regs_[0x1B04 / 4];
+        r.payload = regs_[0x1B08 / 4];
+        r.four_words = !Bits(v, 28, 28);
+        r.high_word = Bits(v, 21, 21);
+        r.time = c.gpu.clock_ns ? c.gpu.clock_ns() : 0;
+        if (Bits(v, 7, 5)) return c.Gap("3D report of vertex stream " + std::to_string(Bits(v, 7, 5)));
+        if (c.gpu.renderer) {
+            if (std::string e = c.gpu.renderer->Report(r, c.as); !e.empty()) return c.Gap("report: " + e);
+            return Exec::Done;
+        }
+        if (r.report) return c.Gap("3D report " + std::to_string(r.report) + " (rendering counters need the renderer)");
+        if (!semaphore::Release(c.gpu, c.as, r.address, r.payload, r.four_words)) return c.Gap("GPU channel error: report at unmapped GPU address " + Hex(r.address));
+        return Exec::Done;
+    }
+    // CLEAR_REPORT_VALUE: TYPE 4:0, numbered differently from the reports.
+    Exec ClearCounter(u32 v, Ctx& c) {
+        u32 report = ~0u;
+        switch (Bits(v, 4, 0)) {
+        case 0x01: report = 2; break;   // samples passed
+        case 0x02: report = 10; break;  // zcull statistics
+        case 0x12: report = 1; break; case 0x13: report = 3; break; case 0x15: report = 5; break; case 0x16: report = 27; break; case 0x17: report = 29; break;
+        case 0x18: report = 31; break; case 0x1A: report = 7; break; case 0x1B: report = 9; break; case 0x1C: report = 15; break; case 0x1D: report = 17; break;
+        case 0x1E: report = 19; break; case 0x1F: report = 18; break;
+        case 0x10: report = 11; break; case 0x11: report = 13; break; case 0x03: report = 30; break; case 0x04: report = 4; break;
+        default: return c.Gap("CLEAR_REPORT_VALUE type " + std::to_string(Bits(v, 4, 0)));
+        }
+        if (!c.gpu.renderer) return Exec::Done; // nothing has been counted
+        if (std::string e = c.gpu.renderer->ClearCounter(report); !e.empty()) return c.Gap("CLEAR_REPORT_VALUE: " + e);
+        return Exec::Done;
     }
 
     std::array<u32, 0x1000> shadow_{};
@@ -701,13 +768,18 @@ private:
 // ---------------- MAXWELL_COMPUTE_B (0xB1C0) ----------------
 class Compute final : public Engine {
 public:
+    Compute() { regs_[0x1558 / 4] = 1; } // rendering (launches) enabled
     u32 Class() const override { return 0xB1C0; }
     Exec Write(u32 m, u32 v, Ctx& c) override {
         if (m / 4 >= regs_.size()) return c.Gap("GPU channel error: compute method " + Hex(m));
         regs_[m / 4] = v;
         if (i2m_.Handles(m)) return i2m_.Write(m, v, regs_, c);
         if (m == 0x02B4) return Exec::Done;  // SEND_PCAS_A: the QMD address, used by the launch
-        if (m == 0x02BC) return Launch(c); // SEND_SIGNALING_PCAS_B
+        if (m == 0x02BC) { // SEND_SIGNALING_PCAS_B
+            bool on;
+            if (const Exec e = RenderEnabled(regs_, 0x1550, 0x1944, c, on); e != Exec::Done || !on) return e;
+            return Launch(c);
+        }
         const char* name = MethodNameOf(0xB1C0, m);
         if (IsState(name) || NoEffect(name) || !std::strcmp(name, "?")) return Exec::Done;
         return c.Gap(std::string("compute method ") + name + " (" + Hex(m) + ")");
@@ -802,11 +874,16 @@ private:
 //   (narrowing, sRGB and linear mixed, X8 formats), ROP/blend, colour keys, negative steps.
 class TwoD final : public Engine {
 public:
+    TwoD() { regs_[0x026C / 4] = 1; } // rendering (copies) enabled
     u32 Class() const override { return 0x902D; }
     Exec Write(u32 m, u32 v, Ctx& c) override {
         if (m / 4 >= regs_.size()) return c.Gap("GPU channel error: 2D method " + Hex(m));
         regs_[m / 4] = v;
-        if (m == 0x08DC) return Copy(c); // PIXELS_FROM_MEMORY_SRC_Y0_INT
+        if (m == 0x08DC) { // PIXELS_FROM_MEMORY_SRC_Y0_INT
+            bool on;
+            if (const Exec e = RenderEnabled(regs_, 0x0264, 0x02DC, c, on); e != Exec::Done || !on) return e;
+            return Copy(c);
+        }
         const char* name = MethodNameOf(0x902D, m);
         if (IsState(name) || NoEffect(name) || !std::strcmp(name, "?")) return Exec::Done;
         return c.Gap(std::string("2D method ") + name + " (" + Hex(m) + ")");
@@ -1047,11 +1124,16 @@ private:
 // ---------------- MAXWELL_DMA_COPY_A (0xB0B5) ----------------
 class DmaCopy final : public Engine {
 public:
+    DmaCopy() { regs_[0x025C / 4] = 1; } // copies enabled
     u32 Class() const override { return 0xB0B5; }
     Exec Write(u32 m, u32 v, Ctx& c) override {
         if (m / 4 >= regs_.size()) return c.Gap("GPU channel error: copy method " + Hex(m));
         regs_[m / 4] = v;
-        if (m == 0x300) return Launch(v, c);
+        if (m == 0x300) {
+            bool on;
+            if (const Exec e = RenderEnabled(regs_, 0x0254, 0, c, on); e != Exec::Done || !on) return e; // (it has no override)
+            return Launch(v, c);
+        }
         const char* name = MethodNameOf(0xB0B5, m);
         if (IsState(name) || NoEffect(name) || !std::strcmp(name, "?")) return Exec::Done;
         if (!std::strncmp(name, "OFFSET_", 7) || !std::strncmp(name, "PITCH_", 6) || !std::strcmp(name, "LINE_LENGTH_IN") || !std::strcmp(name, "LINE_COUNT"))

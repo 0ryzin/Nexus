@@ -274,6 +274,11 @@ std::string VulkanRenderer::Flush(AddressSpace& as) {
     return {};
 }
 
+std::string VulkanRenderer::Report(const ReportCall& r, AddressSpace& as) {
+    Attach(as);
+    return counters_.Report(r, as);
+}
+
 bool VulkanRenderer::FlushBatch(std::string& why) {
     batch_in_place_ = false;
     return dev_.Flush(why);
@@ -284,13 +289,15 @@ bool VulkanRenderer::BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size) {
     if (batch_in_place_ && dev_.batch_open() && !surfaces_.flushing()) {
         if (!FlushBatch(flush_error_)) return false;
     }
-    if (!surfaces_.any_dirty() || surfaces_.flushing()) return true;
     const u64 end = gpu_addr + size < gpu_addr ? ~u64{0} : gpu_addr + size;
+    if (dev_.batch_open() && counters_.Pending(as, gpu_addr, end) && !FlushBatch(flush_error_)) return false; // a report that is still to be written
+    if (!surfaces_.any_dirty() || surfaces_.flushing()) return true;
     flush_error_ = surfaces_.Flush(as, gpu_addr, end);
     return flush_error_.empty();
 }
 
 void VulkanRenderer::Destroyed(AddressSpace& as) {
+    counters_.Forget(as);
     surfaces_.Forget(as.id());
     textures_.Forget(as.id());
     observed_.erase(&as);
@@ -1051,6 +1058,18 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     }
     if (!writes.empty()) f.vkUpdateDescriptorSets(device, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
 
+    // ---- counters: queries around the draw ----
+    Counters::Queries queries;
+    if (std::string e = counters_.Prepare(reg(0x1514) & 1, queries); !e.empty()) return fail(e);
+    queries.tess = tess;
+    queries.geometry = geometry;
+    if (convert) { // drawn as other primitives: the guest's own numbers
+        const u64 n = d.vertex_count;
+        queries.exact_input = true;
+        queries.vertices = n;
+        queries.primitives = convert == 2 ? (n >= 2 ? n : 0) : convert == 7 ? n / 4 : n >= 4 ? (n - 2) / 2 : 0;
+    }
+
     // ---- record: upload, draw, read back ----
     std::string record_error;
     const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
@@ -1060,7 +1079,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         rb.renderPass = pipe.render_pass;
         rb.framebuffer = surf.framebuffer;
         rb.renderArea = {{0, 0}, {fb_w, fb_h}};
+        counters_.Reset(cmd, queries);
         f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+        counters_.Begin(cmd, queries);
         if (any_area && draw_count) {
             f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe.pipeline);
             f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe.layout, 0, 1, &set, 0, nullptr);
@@ -1078,6 +1099,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
                 f.vkCmdDraw(cmd, draw_count, 1, first, d.instance);
             }
         }
+        counters_.End(cmd, queries);
         f.vkCmdEndRenderPass(cmd);
         if (global_writes) { // the programs' stores, visible to the host once the submission is done
             VkMemoryBarrier gb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -1088,6 +1110,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     }, why);
     if (!ok) return fail(why);
     if (!record_error.empty()) return fail(record_error);
+    counters_.Recorded(queries);
 
     // the targets are now newer than guest memory: written back at the next synchronisation point,
     // or before anything else reads or writes their memory (gpu/vk/surfaces.h)

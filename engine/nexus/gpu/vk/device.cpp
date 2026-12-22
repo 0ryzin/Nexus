@@ -141,6 +141,8 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     want.depthClamp = c.depth_clamp = h.depthClamp;
     want.multiViewport = c.multi_viewport = h.multiViewport;
     want.samplerAnisotropy = c.sampler_anisotropy = h.samplerAnisotropy;
+    want.occlusionQueryPrecise = c.precise_occlusion = h.occlusionQueryPrecise;
+    want.pipelineStatisticsQuery = c.pipeline_statistics = h.pipelineStatisticsQuery;
     want.sampleRateShading = c.sample_rate_shading = h.sampleRateShading;
     want.alphaToOne = c.alpha_to_one = h.alphaToOne;
     want.logicOp = c.logic_op = h.logicOp;

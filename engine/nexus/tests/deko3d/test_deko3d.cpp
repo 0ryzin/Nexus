@@ -354,6 +354,54 @@ void Points(const DkShader& vs, const DkShader& ps) {
     CHECK((b & 0xFF) == 247 && (b >> 8 & 0xFF) == 8, "point coordinate, bottom right: %08X", b);
 }
 
+// Counters, reports and variables: an 8 x 8 scissored triangle (64 samples), then a full one after a clear.
+void Reports(const DkShader& vs, const DkShader& ps) {
+    DkImage c = Image(DkImageType_2D, DkImageFormat_RGBA8_Unorm, kW, kH);
+    data_top = (data_top + 0xFF) & ~0xFFu;
+    const u32 at = data_top;
+    data_top += 0x200;
+    const DkGpuAddr gpu = dkMemBlockGetGpuAddr(data_mem) + at;
+    auto* r = reinterpret_cast<u64*>(static_cast<u8*>(dkMemBlockGetCpuAddr(data_mem)) + at);
+    std::memset(r, 0xEE, 0x200);
+    DkVariable var;
+    DkMemBlock var_mem = Block(0x1000, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached);
+    dkVariableInitialize(&var, var_mem, 0);
+    dkVariableSignal(&var, DkVarOp_Set, 40);
+    const u32 v = PutVertices(Full(1, 0, 0, 1));
+    Do("counters", [&] {
+        Bind(c, kW, kH);
+        State(vs, ps, v, 3 * sizeof(Vtx));
+        const DkCounter kinds[] = {DkCounter_SamplesPassed, DkCounter_InputVertices, DkCounter_InputPrimitives, DkCounter_VertexShaderInvocations, DkCounter_FragmentShaderInvocations,
+                                   DkCounter_ClipperInputPrimitives, DkCounter_ClipperOutputPrimitives};
+        dkCmdBufReportCounter(cmd, DkCounter_Timestamp, gpu);
+        for (DkCounter k : kinds) dkCmdBufResetCounter(cmd, k);
+        const DkScissor sc{8, 8, 8, 8};
+        dkCmdBufSetScissors(cmd, 0, &sc, 1);
+        dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+        u32 n = 1;
+        for (DkCounter k : kinds) dkCmdBufReportCounter(cmd, k, gpu + 16 * n++);
+        dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 2, 0, 0);
+        dkCmdBufReportCounter(cmd, DkCounter_SamplesPassed, gpu + 16 * n++);
+        dkCmdBufResetCounter(cmd, DkCounter_SamplesPassed);
+        dkCmdBufReportCounter(cmd, DkCounter_SamplesPassed, gpu + 16 * n++);
+        dkCmdBufReportCounter(cmd, DkCounter_ZcullStats, gpu + 16 * n++);
+        dkCmdBufReportValue(cmd, 0x1234, gpu + 16 * n++);
+        dkCmdBufReportCounter(cmd, DkCounter_Timestamp, gpu + 16 * n++);
+        dkCmdBufSignalVariable(cmd, &var, DkVarOp_Add, 2, DkPipelinePos_Bottom);
+    });
+    CHECK(r[0] == 0 && r[1] != 0, "a timestamp: %llu %llu", (unsigned long long)r[0], (unsigned long long)r[1]);
+    // (pixel programs may also run for helper pixels, and clipping may cut the triangle into several)
+    const u64 want[7] = {64, 3, 1, 3, 64, 1, 1};
+    const char* names[7] = {"samples passed", "input vertices", "input primitives", "vertex invocations", "pixel invocations", "clipper input", "clipper output"};
+    for (u32 k = 0; k < 7; ++k)
+        CHECK(k == 4 || k == 6 ? r[2 + 2 * k] >= want[k] : r[2 + 2 * k] == want[k], "counter %s: %llu (%llu)", names[k], (unsigned long long)r[2 + 2 * k], (unsigned long long)want[k]);
+    CHECK(r[16] == 192 && r[18] == 0, "samples of three draws: %llu; after a clear: %llu", (unsigned long long)r[16], (unsigned long long)r[18]);
+    CHECK(r[20] == 0 && r[21] == 0, "zcull statistics");
+    CHECK(r[22] == 0x1234 && r[25] > r[1], "a reported value, and the time goes on");
+    CHECK(dkVariableRead(&var) == 42, "a variable, 40 + 2: %u", dkVariableRead(&var));
+    dkMemBlockDestroy(var_mem);
+}
+
 } // namespace
 
 int main() {
@@ -395,6 +443,7 @@ int main() {
             Draws(vs, ps);
             Layered(vs_layer, vs_viewport, ps);
             Points(vs, ps_point);
+            Reports(vs, ps);
             dkCmdBufDestroy(cmd);
             for (DkMemBlock b : {cmd_mem, image_mem, code_mem, data_mem}) dkMemBlockDestroy(b);
         }

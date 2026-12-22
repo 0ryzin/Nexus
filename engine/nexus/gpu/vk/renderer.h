@@ -22,6 +22,7 @@
 #include "gpu/vk/device.h"
 #include "gpu/vk/global_memory.h"
 #include "gpu/vk/surfaces.h"
+#include "gpu/vk/counters.h"
 #include "gpu/vk/masked_clear.h"
 #include "gpu/vk/textures.h"
 
@@ -29,11 +30,13 @@ namespace nexus::gpu::vk {
 
 class VulkanRenderer final : public Renderer, public AccessObserver {
 public:
-    explicit VulkanRenderer(Device& device) : dev_(device), view_(device), surfaces_(device), masked_clear_(device), textures_(device) {}
+    explicit VulkanRenderer(Device& device) : dev_(device), view_(device), surfaces_(device), masked_clear_(device), textures_(device), counters_(device) {}
     ~VulkanRenderer() override;
     std::string Draw(const DrawCall& draw, AddressSpace& as) override;
     std::string Clear(const ClearCall& clear, AddressSpace& as) override;
     std::string Dispatch(const ComputeCall& call, AddressSpace& as) override;
+    std::string Report(const ReportCall& r, AddressSpace& as) override;
+    std::string ClearCounter(u32 report) override { return counters_.Clear(report); }
     std::string Flush(AddressSpace& as) override;
     // AccessObserver: render targets that overlap an engine's access are written back first
     bool BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size) override;
@@ -71,6 +74,7 @@ private:
     SurfaceCache surfaces_;
     MaskedClear masked_clear_;
     TextureCache textures_; // sampled textures kept between operations (gpu/vk/textures.h)
+    Counters counters_;
     bool texture_cache_on_ = TextureCacheDefault();
     static bool TextureCacheDefault();
     std::set<AddressSpace*> observed_;

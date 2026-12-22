@@ -63,6 +63,17 @@ struct ComputeCall {
     bool sampler_via_header = false;               // QMD SAMPLER_INDEX: VIA_HEADER_INDEX
 };
 
+// SET_REPORT_SEMAPHORE_D: a counter (or, REPORT NONE, the payload) with the time, written to guest memory
+// when the work before it has run.
+struct ReportCall {
+    u32 report = 0;          // SET_REPORT_SEMAPHORE_D REPORT
+    u64 address = 0;
+    u32 payload = 0;
+    bool four_words = true;  // the 64-bit value and the 64-bit time; else one word of the value
+    bool high_word = false;  // REPORT_DWORD_NUMBER
+    u64 time = 0;
+};
+
 class Renderer {
 public:
     virtual ~Renderer() = default;
@@ -73,6 +84,10 @@ public:
     // Carries out the draw. Returns an empty string, or what NEXUS cannot do yet (the channel then
     // stops with that gap).
     virtual std::string Draw(const DrawCall& draw, AddressSpace& as) = 0;
+    // A counter's report, and CLEAR_REPORT_VALUE (named by its SET_REPORT_SEMAPHORE_D number). An empty
+    // string, or what NEXUS cannot count.
+    virtual std::string Report(const ReportCall&, AddressSpace&) { return "this renderer has no counters"; }
+    virtual std::string ClearCounter(u32 report) { (void)report; return "this renderer has no counters"; }
     // Writes results the renderer still holds (render targets newer than guest memory) to guest
     // memory. Called at the GPU's synchronisation points: semaphore releases, syncpoint increments
     // and the end of a submission's work.

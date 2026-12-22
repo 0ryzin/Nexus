@@ -44,7 +44,6 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
 ## Outstanding (mandatory for 0.9.14), in working order
 
 1. **GPU:** in this order:
-   - counters and 3D reports (`SET_REPORT_SEMAPHORE` with a counter), conditional rendering;
    - transform feedback; indirect draws if deko3d's macros need more;
    - more deko3d tests: multisampled draw and resolve, blits, textures, compute, storage images;
    - render-target textures without the trip through guest memory, GPU 2D copies, instances in
@@ -127,9 +126,7 @@ controller system, embedding, the AArch64 JIT and a complete GPU feature set.
 
 ## Next exact actions
 
-1. 3D-engine reports and counters: what `SET_REPORT_SEMAPHORE_D` accepts now is in
-   `gpu/engines.cpp`; samples-passed needs a Vulkan occlusion query for each counting stretch,
-   the primitive and invocation counters pipeline statistics or zero, each named.
+1. (Counters, reports and conditional rendering: done, 22 Dec.)
 2. Transform feedback (`VK_EXT_transform_feedback` where the device has it).
 3. Performance of render-to-texture (see item 1 above).
 4. Then the AudioRenderer (item 2).

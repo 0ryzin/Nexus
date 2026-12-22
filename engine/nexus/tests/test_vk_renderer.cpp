@@ -876,6 +876,35 @@ int main() {
         CHECK(renderer.surface_cache().stats().surfaces < st2.surfaces, "surface cache: an address space's surfaces dropped with it");
     }
 
+    { // 25b: rendering that depends on a report still to be written: clears in rows of 4, each under one
+      // SET_RENDER_ENABLE mode. The reports are the samples counter (0: nothing drawn) and payloads.
+        Rig r(&renderer);
+        r.Setup(colours, 1.0f);
+        r.Target(0xD5, true, kW * 4);
+        r.ClearValues(1, 1, 1, 1, 0, 0);
+        constexpr u64 kRep = kGpu + 0xC8000;
+        std::vector<u8> black(kW * 64 * 4), noise(64, 0x77);
+        r.Put(kTarget, black.data(), black.size());
+        r.Put(kRep, noise.data(), noise.size());
+        auto report = [&](u64 at, u32 payload, u32 what) { r.Inc(0x1B00, {u32(at >> 32), u32(at), payload, 2u | what << 23}); };
+        auto enable = [&](u64 at, u32 mode) { r.Inc(0x1550, {u32(at >> 32), u32(at), mode}); };
+        u32 row = 0;
+        auto clear = [&] { r.Inc(0x10F8, {0x10}); r.Inc(0x0D6C, {u32{kW} << 16, (row + 4) << 16 | row}); r.Inc(0x19D0, {0x3C}); row += 4; };
+        r.Inc(0x1530, {1});
+        report(kRep, 0, 2);
+        enable(kRep, 2); clear();                                       // a count of 0: skipped
+        report(kRep, 5, 0); clear();                                   // 5: done
+        report(kRep + 16, 5, 0); enable(kRep, 3); clear();             // equal: done
+        enable(kRep, 4); clear();                                       // not equal: skipped
+        enable(kRep, 0); clear();                                       // never: skipped
+        r.Inc(0x1944, {1}); clear();                                    // the override: done
+        CHECK(r.Submit(gap), "conditional rendering: %s", gap.c_str());
+        std::vector<u32> px(kW * 24);
+        r.Get(kTarget, px.data(), px.size() * 4);
+        const bool want[6] = {false, true, true, false, false, true};
+        for (u32 k = 0; k < 6; ++k) CHECK((px[(k * 4 + 1) * kW + 3] != 0) == want[k], "conditional rendering, case %u: %08X", k, px[(k * 4 + 1) * kW + 3]);
+    }
+
     { // 26: batching (gpu/vk/device.h): work is recorded and submitted at synchronisation points. (a) a red clear
       // and then, in the same submission, a compute launch that loads the target's first pixel through global
       // memory and stores it elsewhere: the clear must be written back first. (b) a compute launch storing

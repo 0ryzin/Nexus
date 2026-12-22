@@ -28,6 +28,16 @@ Newest first.
       attribute on; and its blend option for floats.
   - **Test:** `tests/deko3d`, CI job `deko3d-host`.
   - **Recognise:** a gap naming a macro, a `0x0800`-range method or point sprites at start-up.
+- **Conditional rendering was ignored, and semaphore reductions were written as plain values**
+  (since the 3D engine's start; fixed 22 Dec 2026, before any release). Two silent errors against
+  NEXUS's rule that nothing is skipped without a gap.
+  - **Cause:** `SET_RENDER_ENABLE_A..C` were recorded as state and never looked at, so a draw
+    that an occlusion query should have hidden was drawn. `SET_REPORT_SEMAPHORE_D`'s
+    REDUCTION_ENABLE was not read, so deko3d's `dkCmdBufSignalVariable` with add, and, or, xor
+    stored the operand. REPORT_ONLY (deko3d's timestamps and counters) was refused.
+  - **Fix:** `RenderEnabled` in `gpu/engines.cpp` for draws, clears, launches and copies; the
+    reductions; `gpu/vk/counters.h`.
+  - **Test:** 25b in `test_vk_renderer`; `Reports` in `tests/deko3d`.
 - **Compute launches could not read texture buffers** (since texture buffers were added in
   `7bb73c0`; fixed 22 Dec 2026). The compute pipeline's layout declared every texture as an image
   with a sampler. lavapipe accepted the mismatch, so the test passed.
