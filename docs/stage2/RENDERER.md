@@ -594,8 +594,13 @@ NVIDIA's names in open-gpu-doc list components from the highest bits. S8Z24 has 
 - **Depth format bit order** (since 16 Dec 2026): sourced, not verified on hardware by NEXUS. See
   "Depth format bit order" below. With the depth test enabled but no depth target, the test is
   taken as having nothing to test (Vulkan's behaviour).
-- `SET_VIEWPORT_CLIP_CONTROL`'s geometry clip modes are taken to give the same pixels as
-  Vulkan's clipping when the pixel Z mode is CLIP (depth clamping is refused).
+- `SET_VIEWPORT_CLIP_CONTROL`: the geometry clip modes without z clipping are taken to give
+  Vulkan's pixels when the pixel Z mode is CLIP. Bit 0 is taken to limit the depth range to 0..1.
+  See "Depth clip range and depth clamping".
+- An inactive vertex attribute reads (0, 0, 0, 1). See "Depth-only draws, instancing, constant
+  attributes".
+- Per-instance streams use OpenGL's rule (base + instance / divisor), as nouveau programs them.
+- 2D bilinear copies: the weight precision is not documented.
 - `CLEAR_SURFACE`'s MRT_SELECT is read as a position in the `CT_SELECT` list, and a colour clear
   ignores `SET_CT_WRITE` (the clear has its own component enables).
 - Where the Vulkan device has no D24 depth formats, a 24-bit depth is kept as a 32-bit float
@@ -634,6 +639,47 @@ NVIDIA's names in open-gpu-doc list components from the highest bits. S8Z24 has 
     detail. NEXUS does not handle that yet; to be checked (deko3d's default snap is 0).
 - The shader's instance id is the instance counter of BEGIN and the packed draws, with no base
   instance.
+
+## Review for the first integrated build (22 Dec 2026)
+
+Every remaining gap and assumption above was reviewed. The question for each was whether it is
+essential for 0.9.14, the first build that runs games through the independent engine, or can
+stay a documented limitation. Each refusal stops the guest with a message naming it, so a game
+that needs one shows exactly which.
+
+**Done for 0.9.14:**
+- texture cache;
+- filtered 2D copies;
+- stencil texturing;
+- smooth lines;
+- depth-only draws;
+- instancing and the base instance;
+- constant attributes;
+- the −1..1 depth range;
+- depth clamping;
+- presentation in a window.
+
+**Limitations for 0.9.14** (planned after the coordinated testing session; their order will
+follow what games hit there):
+
+| Item | Why it can wait |
+|---|---|
+| Multisampling (`SET_ANTI_ALIAS_ENABLE`), layered rendering | Large pieces (resolve, sample positions, layer selection). Most Switch titles render without MSAA because of its bandwidth cost. |
+| Cube arrays, 1D arrays, texture buffers, multisampled textures | Texture buffers also need the shader compiler's buffer images. Cube arrays are straightforward and come first once a game needs them. |
+| Partial-component, integer and layer clears; stencil clears with a mask | Clears through a draw are the planned route. |
+| Smooth points; point sprite coordinates | No Vulkan equivalent; rare in games. |
+| Lower-left window origin | No source shows its effect; deko3d never sets it. |
+| Header level bias and clamp; `TRILIN_OPT` | deko3d leaves these fields at 0. `TRILIN_OPT`'s effect stays an open question (above). |
+| Dual-source blending, `ZERO_TIMES_ANYTHING`, blending into integer targets | Rare; each refusal names itself. |
+| Depth bounds test; depth formats V8Z24, S8, ZF32_X24S8 as targets | Rare. |
+| Unnormalised coordinates, min/max reduction, OpenGL clamp, custom/sRGB borders, VCAA | Rare in Switch titles; refused with a name. |
+| Rasterizer discard (transform feedback) | Transform feedback is not implemented. |
+
+**Assumptions kept, with their evidence:** the cube face order (Vulkan, Gallium and deko3d's
+layer storage agree; the hardware's selection is not quoted from a source), and those listed in
+"Unconfirmed semantics". None of these is claimed as confirmed. Passing these tests does not
+mean NEXUS is compatible with the Switch GPU; it means the cases tested behave as the sources
+describe, on a software driver.
 
 ## Running guest programs with the renderer
 
