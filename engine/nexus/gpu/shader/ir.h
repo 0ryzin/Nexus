@@ -29,7 +29,7 @@ enum class Opcode : u16 {
     // guest state
     GetReg, SetReg,   // imm: register index; SetReg args[0] = value (U32 or F32, stored as bits)
     GetPred, SetPred, // imm: predicate index
-    GetCbuf,          // imm: buffer index; args[0] = byte offset (U32). Reads the aligned 32 bits
+    GetCbuf,          // imm: buffer index (plus args[1], if any); args[0] = byte offset (U32). Reads the aligned 32 bits
                       // containing it (low two bits ignored); offsets of 0x10000 and above read 0.
     // stage inputs and outputs, by Maxwell attribute address (bytes; see docs/stage2/SHADERS.md)
     GetInput,         // imm: address; aux: InputMode. U32 (Raw) or F32 (the others). With one argument
@@ -72,12 +72,14 @@ enum class Opcode : u16 {
     // translation table, docs); unmapped accesses are not defined.
     GlobalLoad,       // U32: args addr_lo, addr_hi
     GlobalStore,      // args addr_lo, addr_hi, value
-    GlobalAtomic,     // U32 (the old value): args addr_lo, addr_hi, value; imm: GlobalAtomicOp
+    GlobalAtomic,     // U32 (the old value): args addr_lo, addr_hi, [comparand,] value; imm: GlobalAtomicOp
     // shared memory (compute: Program::shared_bytes per thread block, zero at the start): byte
     // addresses, 32-bit words (low two bits ignored); outside the memory: reads 0, writes dropped
     LoadShared,       // U32: the word at args[0]
     StoreShared,      // args: address, value
-    SharedAtomic,     // U32 (the old value): args address, value; imm: GlobalAtomicOp
+    SharedAtomic,     // U32 (the old value): args address, [comparand,] value; imm: GlobalAtomicOp
+    MemoryBarrier,    // imm: 0 this thread block, 1 the device
+    Vote,             // U1; imm: 0 all, 1 any, 2 equal, over the threads that run together, of args[0] (U1)
     // textures
     Tex,              // V4; imm: index into Program::tex (what and how); args as TexInfo describes
     TexComp,          // U32 bits of component imm of the V4 args[0]
@@ -126,7 +128,11 @@ struct TexBinding {
 // Program::specials numbers for PIXLD's results (S2R's registers are below 0x100)
 constexpr u32 kSpecialSampleId = 0x100, kSpecialCoverageMask = 0x101;
 
-enum GlobalAtomicOp : u32 { AtomAdd = 0, AtomSMin, AtomUMin, AtomSMax, AtomUMax, AtomAnd, AtomOr, AtomXor, AtomExch };
+enum GlobalAtomicOp : u32 { AtomAdd = 0, AtomSMin, AtomUMin, AtomSMax, AtomUMax, AtomAnd, AtomOr, AtomXor, AtomExch,
+                             AtomInc,  // old >= value ? 0 : old + 1
+                             AtomDec,  // old == 0 or old > value ? value : old - 1
+                             AtomFAdd, // F32 bits
+                             AtomCas };// one more argument, before the value: written when it equals the old value
 
 // How a stage input is read. Raw: the 32-bit value (vertex inputs; flat pixel inputs).
 // Perspective: the perspective-correct interpolation of a pixel input. ScreenLinear: its
@@ -154,6 +160,7 @@ struct Inst {
     u8 nargs = 0;
     std::array<u32, 8> args{};
     u32 aux = 0;          // second immediate (GetInput: InputMode)
+    bool guarded = false; // an instruction with an effect: done only when its last argument (U1) holds; its result is 0 otherwise
     u32 guest_offset = 0; // the Maxwell instruction it came from
 };
 
@@ -172,6 +179,9 @@ struct Unsupported {
     std::string what;
 };
 
+// Predicates 8..11 hold the condition codes (.CC results): carry, zero, sign, overflow.
+constexpr u32 kFlagCarry = 8, kFlagZero = 9, kFlagSign = 10, kFlagOverflow = 11, kPredicates = 12;
+
 struct Program {
     std::vector<Inst> insts;
     std::vector<Block> blocks;
@@ -180,7 +190,7 @@ struct Program {
     // denormals not flushed where the shader asked for flush-to-zero). Reported with the program.
     std::vector<std::string> notes;
     std::array<bool, 256> regs_used{};
-    std::array<bool, 8> preds_used{};
+    std::array<bool, kPredicates> preds_used{}; // 0..6 the guest's, then the condition codes
     std::array<bool, 18> cbufs_used{};
     // Graphics stages: the shader program header, and the attributes the program reads (with
     // their InputMode) and writes. Compute and test programs have no header.

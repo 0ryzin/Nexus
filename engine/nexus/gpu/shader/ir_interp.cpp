@@ -56,6 +56,25 @@ static bool AnyDenormalInput(const Inst& in, const std::vector<u32>& v) {
     return false;
 }
 
+// What an atomic writes; `c` is the value of a compare-and-swap (`b` its comparand).
+static u32 EvalAtomic(u32 op, u32 old, u32 b, u32 c) {
+    switch (op) {
+    case AtomAdd: return old + b;
+    case AtomSMin: return static_cast<i32>(old) < static_cast<i32>(b) ? old : b;
+    case AtomUMin: return old < b ? old : b;
+    case AtomSMax: return static_cast<i32>(old) > static_cast<i32>(b) ? old : b;
+    case AtomUMax: return old > b ? old : b;
+    case AtomAnd: return old & b;
+    case AtomOr: return old | b;
+    case AtomXor: return old ^ b;
+    case AtomInc: return old >= b ? 0 : old + 1;
+    case AtomDec: return old == 0 || old > b ? b : old - 1;
+    case AtomFAdd: return std::bit_cast<u32>(std::bit_cast<float>(old) + std::bit_cast<float>(b));
+    case AtomCas: return old == b ? c : old;
+    default: return b; // exchange
+    }
+}
+
 RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* error) {
     if (!p.Translated()) return RunResult::NotTranslated;
     if (p.blocks.empty()) return RunResult::BadProgram;
@@ -88,13 +107,24 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
         for (u32 id : b.code) {
             const Inst& in = p.insts[id];
             const u32 a0 = in.args[0], a1 = in.args[1], a2 = in.args[2];
+            if (in.guarded && !v[in.args[in.nargs - 1]]) { // not done
+                v[id] = 0;
+                t[id] = t[in.args[in.nargs - 1]] ? static_cast<u8>(Arbitrary) : static_cast<u8>(Exact);
+                if (t[in.args[in.nargs - 1]]) { publish(); return RunResult::Undecidable; }
+                if (s.trace) s.trace(id, 0);
+                continue;
+            }
             switch (in.op) {
             case Opcode::Imm: v[id] = in.imm; break;
             case Opcode::GetReg: v[id] = in.imm == 255 ? 0 : s.r[in.imm]; break;
             case Opcode::SetReg: if (in.imm != 255) s.r[in.imm] = v[a0]; break;
             case Opcode::GetPred: v[id] = in.imm == 7 ? 1 : s.p[in.imm]; break;
             case Opcode::SetPred: if (in.imm != 7) s.p[in.imm] = v[a0]; break;
-            case Opcode::GetCbuf: v[id] = s.cbuf && v[a0] < 0x10000 ? s.cbuf(in.imm, v[a0] & ~3u) : 0; break;
+            case Opcode::GetCbuf: { // args[1]: added to the slot
+                const u64 slot = u64{in.imm} + (in.nargs > 1 ? v[a1] : 0);
+                v[id] = s.cbuf && slot < 18 && v[a0] < 0x10000 ? s.cbuf(static_cast<u32>(slot), v[a0] & ~3u) : 0;
+                break;
+            }
             case Opcode::GetInput:
                 if (in.aux & InOutput) { // tessellation control: an output read back
                     if (in.nargs) { auto it = s.vertex_outputs.find((u64{v[a0]} << 32) | in.imm); v[id] = it == s.vertex_outputs.end() ? 0 : it->second; }
@@ -103,10 +133,12 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
                 else v[id] = s.input ? s.input(in.imm | ((in.aux & InPatch) ? kPatchKey : 0u), in.aux) : 0;
                 break;
             case Opcode::EmitVertex: s.emitted.push_back(s.outputs); break;
+            case Opcode::MemoryBarrier: break;
+            case Opcode::Vote: v[id] = in.imm == 2 ? 1 : v[a0]; break; // a group of one thread
             case Opcode::EndPrimitive: s.cuts.push_back(s.emitted.size()); break;
             case Opcode::Barrier: break; // one invocation at a time: callers run the invocations of a patch themselves
             case Opcode::SetOutput:
-                if (in.nargs > 1) s.vertex_outputs[(u64{v[a1]} << 32) | in.imm] = v[a0];
+                if (in.nargs - in.guarded > 1) s.vertex_outputs[(u64{v[a1]} << 32) | in.imm] = v[a0];
                 else s.outputs[in.imm | ((in.aux & InPatch) ? kPatchKey : 0u)] = v[a0];
                 break;
             case Opcode::FAdd: setf(id, f(a0) + f(a1)); break;
@@ -182,18 +214,7 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
             case Opcode::SharedAtomic: {
                 const u32 w = v[a0] >> 2;
                 const u32 old = w < s.shared.size() ? s.shared[w] : 0, b = v[a1];
-                u32 nv = b;
-                switch (in.imm) {
-                case AtomAdd: nv = old + b; break;
-                case AtomSMin: nv = static_cast<i32>(old) < static_cast<i32>(b) ? old : b; break;
-                case AtomUMin: nv = old < b ? old : b; break;
-                case AtomSMax: nv = static_cast<i32>(old) > static_cast<i32>(b) ? old : b; break;
-                case AtomUMax: nv = old > b ? old : b; break;
-                case AtomAnd: nv = old & b; break;
-                case AtomOr: nv = old | b; break;
-                case AtomXor: nv = old ^ b; break;
-                default: break; // exchange
-                }
+                const u32 nv = EvalAtomic(in.imm, old, b, v[in.args[2]]);
                 if (w < s.shared.size()) s.shared[w] = nv;
                 v[id] = old;
                 break;
@@ -208,18 +229,7 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
                 if (in.op == Opcode::GlobalLoad) { v[id] = old; break; }
                 u32 nv = v[in.args[2]];
                 if (in.op == Opcode::GlobalAtomic) {
-                    const u32 b = nv;
-                    switch (in.imm) {
-                    case AtomAdd: nv = old + b; break;
-                    case AtomSMin: nv = static_cast<i32>(old) < static_cast<i32>(b) ? old : b; break;
-                    case AtomUMin: nv = old < b ? old : b; break;
-                    case AtomSMax: nv = static_cast<i32>(old) > static_cast<i32>(b) ? old : b; break;
-                    case AtomUMax: nv = old > b ? old : b; break;
-                    case AtomAnd: nv = old & b; break;
-                    case AtomOr: nv = old | b; break;
-                    case AtomXor: nv = old ^ b; break;
-                    default: nv = b; break; // exchange
-                    }
+                    nv = EvalAtomic(in.imm, old, nv, v[in.args[3]]);
                     v[id] = old;
                 }
                 if (mapped && s.global_write) s.global_write(addr, nv);
@@ -253,7 +263,7 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
                 t[id] = it == s.in_unspec.end() ? static_cast<u8>(Exact) : it->second;
                 break;
             }
-            case Opcode::SetOutput: s.out_unspec[in.imm | ((in.aux & InPatch) ? kPatchKey : 0u)] = std::max(t[a0], in.nargs > 1 ? t[a1] : static_cast<u8>(Exact)); break;
+            case Opcode::SetOutput: s.out_unspec[in.imm | ((in.aux & InPatch) ? kPatchKey : 0u)] = std::max(t[a0], in.nargs - in.guarded > 1 ? t[a1] : static_cast<u8>(Exact)); break;
             case Opcode::GetCbuf: t[id] = worst ? Arbitrary : Exact; break;
             case Opcode::FAdd: case Opcode::FMul: case Opcode::FFma: case Opcode::FRcp: case Opcode::FRsq: case Opcode::FLog2:
             case Opcode::FSqrt: case Opcode::FMin: case Opcode::FMax: case Opcode::FRound: case Opcode::CvtSToF: case Opcode::CvtUToF:

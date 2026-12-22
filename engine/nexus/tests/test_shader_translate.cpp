@@ -206,8 +206,6 @@ int main() {
     CHECK(Refused(One(Top(0x5c68) | R(3, 1, 2) | (u64{1} << 41), Regs({})), "scale"), "fmul.d2");
     CHECK(Refused(One(Top(0x5080) | R(3, 1, 0) | (u64{1} << 20), Regs({})), "not fed by a matching RRO"), "mufu sin without rro");
     CHECK(Refused(One(Top(0x5080) | R(3, 1, 0) | (u64{2} << 20), Regs({})), "EX2"), "mufu ex2");
-    CHECK(Refused(One(Top(0x5b60) | R(0, 1, 2) | Bit(43) | P39(7), Regs({})), ".X"), "isetp.x");
-    CHECK(Refused(One(Top(0x5c10) | R(3, 1, 2) | Bit(48) | Bit(49), Regs({})), ".PO"), "iadd.po");
     CHECK(Refused(One(Top(0x5c98) | R(3, 0, 1) | Rc(0x3), Regs({})), "lane mask"), "mov lane mask");
     CHECK(Refused(One(0xdeb8000000070000ull, Regs({})), "not translated yet"), "tex.b");
     { Asm a; a.Sync(); a.Exit(); auto r = Go(a, Regs({})); CHECK(Refused(r, "control flow"), "control-flow error carried"); }

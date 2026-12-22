@@ -30,7 +30,7 @@
 namespace nexus::gpu::shader {
 
 // Bump whenever translation, optimisation or emission change what is generated.
-constexpr u32 kShaderCompilerVersion = 2; // 2: textures, depth, local memory, geometry, ... (16 Dec 2026)
+constexpr u32 kShaderCompilerVersion = 3; // 3: condition codes, functions, 25 more instructions, effects under a predicate (22 Dec 2026); 2: textures, depth, local memory, geometry, ... (16 Dec 2026)
 
 struct CompiledShader {
     SpirvStage stage = SpirvStage::Vertex;

@@ -11,7 +11,6 @@
 //
 // What is not resolved is reported, never approximated: unknown instruction words, indirect
 // jumps (BRX, JMX), calls and returns (CAL, JCAL, RET, PRET and the long jumps),
-// BRA with a condition-code test other than "always", a block reached with two different stacks,
 // SYNC, BRK or CONT with no matching entry, and targets outside the program.
 #pragma once
 
@@ -24,10 +23,17 @@
 namespace nexus::gpu::shader {
 
 struct StackEntry {
-    enum Kind : u8 { Ssy, Pbk, Pcnt } kind;
-    u32 target;
+    enum Kind : u8 { Ssy, Pbk, Pcnt, Call } kind; // Call: a return address (CAL, PRET)
+    u32 target; // code offset
     bool operator==(const StackEntry&) const = default;
+    bool operator<(const StackEntry& o) const { return kind != o.kind ? kind < o.kind : target < o.target; }
 };
+
+// Offsets in blocks are code offsets plus kCopy times a copy number: code reached with several
+// reconvergence stacks (a function called from several places, for example) has one copy of its
+// blocks for each. CodeOffset gives the place in the program.
+constexpr u32 kCopy = 1u << 24, kMaxCopies = 128;
+constexpr u32 CodeOffset(u32 offset) { return offset % kCopy; }
 
 struct Block {
     u32 begin = 0, end = 0;   // byte offsets of the first instruction and one past the last word
@@ -39,6 +45,7 @@ struct Block {
     u32 fallthrough = 0;      // Fallthrough and the conditional ends: the next instruction
     u8 pred = 7;
     bool pred_not = false;
+    u8 cc = 0xF;              // the condition-code test of the end as well (0xF: always)
     std::vector<StackEntry> stack;    // reconvergence stack on entry
     std::vector<StackEntry> stack_out_taken, stack_out_next; // after the end, on each edge
 };

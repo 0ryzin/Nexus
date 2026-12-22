@@ -446,7 +446,7 @@ int main() {
     { Asm a; a.Emit(Ipa(0, 0x80, 3)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(2, 1)), "IPA.SC"), "ipa sc"); }
     { Asm a; a.Emit(Ipa(0, 0x80, 0)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(0, 1)), "does not declare"), "ipa undeclared"); }
     { Asm a; a.Emit(Ald(0, 0x80, 1) & ~(u64{0xFF} << 8) | (u64{3} << 8)); a.Exit(); CHECK(Refused(Build(a, VertexHeader(1, 0, false)), "indexed"), "indexed ald"); }
-    { Asm a; a.Emit((Ast(0, 0x80, 1) & ~(u64{0xF} << 16)) | (u64{1} << 16)); a.Exit(); CHECK(Refused(Build(a, VertexHeader(0, 1, false)), "predicated"), "predicated ast"); }
+    { Asm a; a.Emit((Ast(0, 0x80, 1) & ~(u64{0xF} << 16)) | (u64{1} << 16)); a.Exit(); CHECK(Build(a, VertexHeader(0, 1, false)).Translated(), "predicated ast"); Spirv("vertex_predicated_output", Build(a, VertexHeader(0, 1, false)), SpirvStage::Vertex); }
     { Asm a; a.Emit(Ald(0, 0x80, 1)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(2, 1)), "outside a vertex, geometry or tessellation shader"), "ald in a pixel shader"); }
     { Asm a; a.Kil(); CHECK(Refused(Build(a, VertexHeader(0, 0, false)), "KIL outside a pixel shader"), "kil in a vertex shader"); }
     { // layer and viewport index from a vertex shader; the layer left out when a register chooses it

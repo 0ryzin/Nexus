@@ -316,7 +316,7 @@ bool ReadProgramCode(AddressSpace& as, u64 addr, u32 header_bytes, std::vector<u
     shader::CodeReader read = [&as, addr, header_bytes](u32 o, u64& w) { return as.Read(addr + header_bytes + o, &w, 8); };
     const shader::Cfg cfg = shader::BuildCfg(read, 8, 1u << 20);
     u32 end = 0;
-    for (const shader::Block& b : cfg.blocks) end = std::max(end, b.end);
+    for (const shader::Block& b : cfg.blocks) end = std::max(end, shader::CodeOffset(b.end));
     if (!cfg.error.empty()) end = std::max(end, cfg.error_offset + 8); // the compiler reports the error from these bytes
     end = (end + 31) & ~31u;
     out.resize(header_bytes + end);

@@ -97,7 +97,7 @@ int main(int argc, char** argv) {
         const ir::OptStats os = ir::Optimize(po, ir::LiveAtExit::All());
         forwarded += os.forwarded; dead += os.dead_writes + os.dead_values;
         const ir::RunResult ro = ir::Run(po, s_opt);
-        if (ro != rr || std::memcmp(s.r, s_opt.r, sizeof s.r) != 0 || std::memcmp(s.p, s_opt.p, sizeof s.p) != 0 || gmem != gmem_opt) {
+        if (ro != rr || std::memcmp(s.r, s_opt.r, sizeof s.r) != 0 || std::memcmp(s.p, s_opt.p, 8 * sizeof s.p[0]) != 0 || gmem != gmem_opt) {
             std::fprintf(stderr, "case %d: the optimised program differs\n%s\n--- optimised:\n%s", c, ir::Dump(p).c_str(), ir::Dump(po).c_str());
             return 1;
         }

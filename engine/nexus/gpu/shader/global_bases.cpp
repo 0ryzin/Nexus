@@ -73,6 +73,7 @@ public:
         Base r = kNone;
         switch (in.op) {
         case Opcode::GetCbuf:
+            if (in.nargs > 1) break; // a computed slot
             if (in.nargs == 1 && p_.insts[in.args[0]].op == Opcode::Imm) r = Base{Base::Known, in.imm, p_.insts[in.args[0]].imm & ~3u};
             break;
         case Opcode::IAdd: {

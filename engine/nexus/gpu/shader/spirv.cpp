@@ -33,7 +33,7 @@ enum SpvOp : u32 {
     OpImageDrefGather = 97, OpImage = 100, OpImageQuerySizeLod = 103, OpImageQuerySize = 104, OpImageQueryLevels = 106,
     OpConstantComposite = 44, OpConstantNull = 46, OpFunctionParameter = 55, OpFunctionCall = 57, OpUConvert = 113, OpConvertUToPtr = 120, OpISub = 130,
     OpAtomicExchange = 229, OpAtomicIAdd = 234, OpAtomicSMin = 236, OpAtomicUMin = 237, OpAtomicSMax = 238, OpAtomicUMax = 239,
-    OpAtomicAnd = 240, OpAtomicOr = 241, OpAtomicXor = 242, OpReturnValue = 254, OpEmitVertex = 218, OpFSub = 131, OpEndPrimitive = 219, OpControlBarrier = 224, OpUMulExtended = 151, OpSMulExtended = 152, OpDPdxFine = 210, OpDPdyFine = 211,
+    OpAtomicAnd = 240, OpAtomicOr = 241, OpAtomicXor = 242, OpReturnValue = 254, OpEmitVertex = 218, OpFSub = 131, OpEndPrimitive = 219, OpControlBarrier = 224, OpMemoryBarrier = 225, OpAtomicLoad = 227, OpAtomicCompareExchange = 230, OpGroupNonUniformAll = 334, OpGroupNonUniformAny = 335, OpGroupNonUniformAllEqual = 336, OpUMulExtended = 151, OpSMulExtended = 152, OpDPdxFine = 210, OpDPdyFine = 211,
 };
 enum : u32 { CapSampled1D = 43, CapSampledBuffer = 46, DimBuffer = 5, CapSampledCubeArray = 45, CapImageQuery = 50, CapImageGatherExtended = 25, ScUniformConstant = 0, ImgBias = 1, ImgLod = 2, ImgGrad = 4, ImgConstOffset = 0x8, ImgOffset = 0x10,
              BuiltInFragDepth = 22, ModeDepthReplacing = 12, BuiltInWorkgroupId = 26, BuiltInFrontFacing = 17, CapGeometry = 2, ModelGeometry = 3, ModeInvocations = 0, ModeInputPoints = 19,
@@ -41,7 +41,7 @@ enum : u32 { CapSampled1D = 43, CapSampledBuffer = 46, DimBuffer = 5, CapSampled
              ModeOutputPoints = 27, ModeOutputLineStrip = 28, ModeOutputTriangleStrip = 29, BuiltInPrimitiveId = 7, BuiltInInvocationId = 8,
              BuiltInLayer = 9, BuiltInViewportIndex = 10, CapTessellation = 3, ModelTessControl = 1, ModelTessEval = 2,
              ModeSpacingEqual = 1, ModeVertexOrderCw = 4, ModeVertexOrderCcw = 5, ModePointMode = 10, CapMultiViewport = 57, CapGeometryPointSize = 24, CapTessellationPointSize = 23, CapShaderViewportIndexLayer = 5254, BuiltInPointCoord = 16, ModeQuads = 24, ModeIsolines = 25,
-             BuiltInTessLevelOuter = 11, BuiltInTessLevelInner = 12, BuiltInTessCoord = 13, DecPatch = 15, ScopeWorkgroup = 2, ScopeInvocation = 4, ScopeDevice = 1, CapInt64 = 11, CapPhysicalStorageBufferAddresses = 5347,
+             BuiltInTessLevelOuter = 11, BuiltInTessLevelInner = 12, BuiltInTessCoord = 13, DecPatch = 15, ScopeWorkgroup = 2, ScopeInvocation = 4, ScopeDevice = 1, ScopeSubgroup = 3, CapGroupNonUniform = 61, CapGroupNonUniformVote = 62, CapInt64 = 11, CapPhysicalStorageBufferAddresses = 5347,
              AddrPhysicalStorageBuffer64 = 5348, ScPhysicalStorageBuffer = 5349, MemAligned = 2, DecNonWritable = 24, BuiltInLocalInvocationId = 27, CapDerivativeControl = 51, GlslPackHalf2x16 = 58, GlslUnpackHalf2x16 = 62 };
 enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment = 4, ModeOriginUpperLeft = 7,
              ScInput = 1, ScOutput = 3, DecBuiltIn = 11, DecNoPerspective = 13, DecFlat = 14, DecCentroid = 16,
@@ -180,8 +180,8 @@ public:
         m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), pc_var_, ScFunction});
         for (u32 k = 0; k < 256; ++k)
             if (p_.regs_used[k]) { reg_var_[k] = m.Id(); m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), reg_var_[k], ScFunction}); }
-        for (u32 k = 0; k < 7; ++k)
-            if (p_.preds_used[k]) { pred_var_[k] = m.Id(); m.Put(b, OpVariable, {m.Ptr(ScFunction, boolt), pred_var_[k], ScFunction}); }
+        for (u32 k = 0; k < ir::kPredicates; ++k)
+            if (k != 7 && p_.preds_used[k]) { pred_var_[k] = m.Id(); m.Put(b, OpVariable, {m.Ptr(ScFunction, boolt), pred_var_[k], ScFunction}); }
         if (p_.local_bytes) { // local memory, plus one word where out-of-range stores go
             local_words_ = (p_.local_bytes + 3) / 4;
             local_var_ = m.Id();
@@ -192,11 +192,25 @@ public:
             shared_tmp_ = m.Id();
             m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), shared_tmp_, ScFunction});
         }
+        for (const ir::Inst& in : p_.insts) guard_tmp_ = guard_tmp_ || (in.guarded && in.type != ir::Type::Void);
+        if (guard_tmp_) { // the result of a guarded instruction that may be skipped
+            guard_tmp_ = m.Id();
+            m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), guard_tmp_, ScFunction});
+        }
+        for (const ir::Inst& in : p_.insts) {
+            const bool loop = (in.op == ir::Opcode::SharedAtomic || in.op == ir::Opcode::GlobalAtomic ) && in.imm >= ir::AtomInc && in.imm <= ir::AtomFAdd;
+            if (!loop) continue;
+            cas_tmp_ = m.Id();
+            m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), cas_tmp_, ScFunction});
+            break;
+        }
         if (stage_ == SpirvStage::TestCompute) LoadState();
         else { // graphics: registers start at zero, predicates false (the hardware leaves them undefined)
             for (auto [k, var] : reg_var_) m.Put(b, OpStore, {var, m.ConstU(0)});
             for (auto [k, var] : pred_var_) m.Put(b, OpStore, {var, m.ConstB(false)});
         }
+        if (stage_ == SpirvStage::TestCompute) // the condition codes are not part of the test's state
+            for (auto [k, var] : pred_var_) if (k > 7) m.Put(b, OpStore, {var, m.ConstB(false)});
         if (local_var_) { // zero, as the interpreter starts it
             const u32 z = m.Id();
             m.Put(m.globals, OpConstantNull, {m.Array(u32t, local_words_ + 1), z});
@@ -981,6 +995,7 @@ private:
     std::set<u32> caps_;
     u32 shared_var_ = 0, shared_words_ = 0, shared_tmp_ = 0;
     bool viewport_index_layer_ = false, register_point_size_ = false;
+    u32 guard_tmp_ = 0, cas_tmp_ = 0;
     u32 local_var_ = 0, local_words_ = 0, local_id_ = 0, group_id_ = 0, front_facing_ = 0, primitive_id_ = 0, gs_position_ = 0, invocation_id_ = 0, layer_ = 0, viewport_ = 0, point_coord_ = 0, sample_id_ = 0, coverage_in_ = 0;
     u32 glsl_ = 0, state_var_ = 0, pc_var_ = 0;
     std::map<u32, u32> reg_var_, pred_var_, cbuf_var_;
@@ -1103,6 +1118,45 @@ private:
         m.Put(m.body, OpStore, {ptr, f});
     }
 
+    // An atomic on a 32-bit word; the old value. The wrapping increment and decrement and the float
+    // addition, which SPIR-V 1.3 does not have, are compare-and-swap loops.
+    u32 Atomic(u32 ptr, u32 scope, u32 op, u32 value, u32 swap) {
+        Module& m = m_;
+        const u32 ut = m.U32(), bt = m.Bool(), ft = m.F32(), s = m.ConstU(scope), none = m.ConstU(0);
+        static const u32 ops[] = {OpAtomicIAdd, OpAtomicSMin, OpAtomicUMin, OpAtomicSMax, OpAtomicUMax, OpAtomicAnd, OpAtomicOr, OpAtomicXor, OpAtomicExchange};
+        if (op <= ir::AtomExch) return Op(ops[op], ut, {ptr, s, none, value});
+        if (op == ir::AtomCas) return Op(OpAtomicCompareExchange, ut, {ptr, s, none, none, swap, value});
+        const u32 head = m.Id(), body = m.Id(), cont = m.Id(), done = m.Id();
+        m.Put(m.body, OpStore, {cas_tmp_, Op(OpAtomicLoad, ut, {ptr, s, none})});
+        m.Put(m.body, OpBranch, {head});
+        m.Put(m.body, OpLabel, {head});
+        m.Put(m.body, OpLoopMerge, {done, cont, 0});
+        m.Put(m.body, OpBranch, {body});
+        m.Put(m.body, OpLabel, {body});
+        const u32 old = Op(OpLoad, ut, {cas_tmp_});
+        u32 next;
+        if (op == ir::AtomInc) next = Op(OpSelect, ut, {Op(OpUGreaterThanEqual, bt, {old, value}), none, Op(OpIAdd, ut, {old, m.ConstU(1)})});
+        else if (op == ir::AtomDec) next = Op(OpSelect, ut, {Op(OpLogicalOr, bt, {Op(OpIEqual, bt, {old, none}), Op(OpUGreaterThan, bt, {old, value})}), value, Op(OpISub, ut, {old, m.ConstU(1)})});
+        else next = Op(OpBitcast, ut, {Exact(Op(OpFAdd, ft, {Op(OpBitcast, ft, {old}), Op(OpBitcast, ft, {value})}))});
+        const u32 seen = Op(OpAtomicCompareExchange, ut, {ptr, s, none, none, next, old});
+        m.Put(m.body, OpStore, {cas_tmp_, seen});
+        const u32 ok = Op(OpIEqual, bt, {seen, old});
+        m.Put(m.body, OpBranch, {cont});
+        m.Put(m.body, OpLabel, {cont});
+        m.Put(m.body, OpBranchConditional, {ok, done, head});
+        m.Put(m.body, OpLabel, {done});
+        return Op(OpLoad, ut, {cas_tmp_});
+    }
+    u32 ConstantWord(u32 slot, u32 addr) { // the aligned word; offsets of 0x10000 and above read 0 (never out of the array)
+        Module& m = m_;
+        const u32 ut = m.U32(), vec = m.Vec(ut, 4);
+        const u32 idx = Op(OpBitwiseAnd, ut, {Op(OpShiftRightLogical, ut, {addr, m.ConstU(4)}), m.ConstU(0xFFF)});
+        const u32 comp = Op(OpBitwiseAnd, ut, {Op(OpShiftRightLogical, ut, {addr, m.ConstU(2)}), m.ConstU(3)});
+        const u32 ptr = Op(OpAccessChain, m.Ptr(ScUniform, vec), {cbuf_var_.at(slot), m.ConstU(0), idx});
+        const u32 w = Op(OpVectorExtractDynamic, ut, {Op(OpLoad, vec, {ptr}), comp});
+        return Op(OpSelect, ut, {Op(OpULessThan, m.Bool(), {addr, m.ConstU(0x10000)}), w, m.ConstU(0)});
+    }
+
     bool Block(const ir::Block& blk, std::string& error) {
         Module& m = m_;
         const u32 ut = m.U32(), ft = m.F32(), bt = m.Bool();
@@ -1112,6 +1166,16 @@ private:
             const u32 t = TypeOf(in.type);
             u32 v = 0;
             using O = ir::Opcode;
+            u32 guard_merge = 0;
+            const bool guard_result = in.guarded && in.type != ir::Type::Void;
+            if (in.guarded) { // a branch around the instruction
+                const u32 then = m.Id();
+                guard_merge = m.Id();
+                if (guard_result) m.Put(m.body, OpStore, {guard_tmp_, m.ConstU(0)});
+                m.Put(m.body, OpSelectionMerge, {guard_merge, 0});
+                m.Put(m.body, OpBranchConditional, {A(in.nargs - 1), then, guard_merge});
+                m.Put(m.body, OpLabel, {then});
+            }
             switch (in.op) {
             case O::Imm:
                 v = in.type == ir::Type::U1 ? m.ConstB(in.imm != 0) : m.Const(t, in.imm);
@@ -1128,15 +1192,15 @@ private:
             case O::SetPred:
                 if (in.imm != 7) m.Put(m.body, OpStore, {pred_var_.at(in.imm), A(0)});
                 break;
-            case O::GetCbuf: { // aligned word; offsets of 0x10000 and above read 0 (never out of the array)
-                const u32 idx = Op(OpBitwiseAnd, ut, {Op(OpShiftRightLogical, ut, {A(0), m.ConstU(4)}), m.ConstU(0xFFF)});
-                const u32 comp = Op(OpBitwiseAnd, ut, {Op(OpShiftRightLogical, ut, {A(0), m.ConstU(2)}), m.ConstU(3)});
-                const u32 vec = m.Vec(ut, 4);
-                const u32 ptr = Op(OpAccessChain, m.Ptr(ScUniform, vec), {cbuf_var_.at(in.imm), m.ConstU(0), idx});
-                const u32 w = Op(OpVectorExtractDynamic, ut, {Op(OpLoad, vec, {ptr}), comp});
-                v = Op(OpSelect, ut, {Op(OpULessThan, bt, {A(0), m.ConstU(0x10000)}), w, m.ConstU(0)});
+            case O::GetCbuf:
+                if (in.nargs > 1) { // the slot is computed: a choice among the ones it can be
+                    v = m.ConstU(0);
+                    for (u32 k = in.imm; k < p_.cbufs_used.size(); ++k)
+                        v = Op(OpSelect, ut, {Op(OpIEqual, bt, {A(1), m.ConstU(k - in.imm)}), ConstantWord(k, A(0)), v});
+                } else {
+                    v = ConstantWord(in.imm, A(0));
+                }
                 break;
-            }
             case O::GetInput: v = Input(in); break;
             case O::SetOutput:
                 if (stage_ == SpirvStage::TessControl) TessOutput(in);
@@ -1249,8 +1313,7 @@ private:
                 const u32 ptr = Op(OpAccessChain, m.Ptr(ScWorkgroup, ut), {shared_var_, w});
                 if (!atomic) m.Put(m.body, OpStore, {ptr, A(1)});
                 else {
-                    static const u32 ops[] = {OpAtomicIAdd, OpAtomicSMin, OpAtomicUMin, OpAtomicSMax, OpAtomicUMax, OpAtomicAnd, OpAtomicOr, OpAtomicXor, OpAtomicExchange};
-                    m.Put(m.body, OpStore, {shared_tmp_, Op(ops[in.imm], ut, {ptr, m.ConstU(ScopeWorkgroup), m.ConstU(0), A(1)})});
+                    m.Put(m.body, OpStore, {shared_tmp_, Atomic(ptr, ScopeWorkgroup, in.imm, A(1), in.imm == ir::AtomCas ? A(2) : 0)});
                 }
                 m.Put(m.body, OpBranch, {merge});
                 m.Put(m.body, OpLabel, {merge});
@@ -1270,16 +1333,33 @@ private:
             }
             case O::GlobalStore: m.Put(m.body, OpStore, {GlobalPointer(A(0), A(1)), A(2), MemAligned, 4}); break;
             case O::GlobalAtomic: {
-                static const u32 ops[] = {OpAtomicIAdd, OpAtomicSMin, OpAtomicUMin, OpAtomicSMax, OpAtomicUMax, OpAtomicAnd, OpAtomicOr, OpAtomicXor, OpAtomicExchange};
                 u32 miss = 0;
                 const u32 ptr = GlobalPointer(A(0), A(1), &miss);
-                v = Op(OpSelect, ut, {miss, m.ConstU(0), Op(ops[in.imm], ut, {ptr, m.ConstU(ScopeDevice), m.ConstU(0), A(2)})});
+                v = Op(OpSelect, ut, {miss, m.ConstU(0), Atomic(ptr, ScopeDevice, in.imm, A(2), in.imm == ir::AtomCas ? A(3) : 0)});
+                break;
+            }
+            case O::MemoryBarrier: { // AcquireRelease over the memory the program can share
+                u32 sem = 0x8 | 0x40 | 0x800; // uniform (buffers), image
+                if (stage_ == SpirvStage::Compute) sem |= 0x100; // workgroup
+                m.Put(m.body, OpMemoryBarrier, {m.ConstU(in.imm || stage_ != SpirvStage::Compute ? ScopeDevice : ScopeWorkgroup), m.ConstU(sem)});
+                break;
+            }
+            case O::Vote: { // over the device's subgroup: a guest warp is 32 threads, the device's may be another size
+                caps_.insert(CapGroupNonUniform);
+                caps_.insert(CapGroupNonUniformVote);
+                v = Op(in.imm == 0 ? OpGroupNonUniformAll : in.imm == 1 ? OpGroupNonUniformAny : OpGroupNonUniformAllEqual, bt, {m.ConstU(ScopeSubgroup), A(0)});
                 break;
             }
             case O::EmitVertex: RegisterPointSize(); m.Put(m.body, OpEmitVertex, {}); break;
             case O::EndPrimitive: m.Put(m.body, OpEndPrimitive, {}); break;
             case O::Tex: v = Texture(in); break;
             case O::TexComp: v = Op(OpBitcast, ut, {Op(OpCompositeExtract, ft, {A(0), in.imm & 3})}); break;
+            }
+            if (in.guarded) {
+                if (guard_result) m.Put(m.body, OpStore, {guard_tmp_, v});
+                m.Put(m.body, OpBranch, {guard_merge});
+                m.Put(m.body, OpLabel, {guard_merge});
+                if (guard_result) v = Op(OpLoad, ut, {guard_tmp_});
             }
             if (v) val_[id] = v;
         }
@@ -1339,7 +1419,7 @@ std::string CheckSpirvStructure(const std::vector<u32>& w) {
     // opcodes whose result id is operand 0 (types, labels, ext import, decoration-free globals) or operand 1
     static const std::set<u32> result_first = {OpExtInstImport, OpTypeVoid, OpTypeBool, OpTypeInt, OpTypeFloat, OpTypeVector,
                                                OpTypeArray, OpTypeRuntimeArray, OpTypeStruct, OpTypePointer, OpTypeFunction, OpLabel, OpTypeImage, OpTypeSampledImage};
-    static const std::set<u32> no_result = {OpDebugName, OpExtension, OpKill, OpEmitVertex, OpEndPrimitive, OpControlBarrier, OpReturnValue, OpMemoryModel, OpEntryPoint, OpExecutionMode, OpCapability, OpFunctionEnd, OpStore,
+    static const std::set<u32> no_result = {OpDebugName, OpExtension, OpKill, OpEmitVertex, OpEndPrimitive, OpControlBarrier, OpMemoryBarrier, OpReturnValue, OpMemoryModel, OpEntryPoint, OpExecutionMode, OpCapability, OpFunctionEnd, OpStore,
                                             OpDecorate, OpMemberDecorate, OpLoopMerge, OpSelectionMerge, OpBranch,
                                             OpBranchConditional, OpSwitch, OpReturn};
     std::set<std::vector<u32>> decorations;

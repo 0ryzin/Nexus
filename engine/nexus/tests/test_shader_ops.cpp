@@ -267,8 +267,23 @@ int main() {
                                    Top(0x1c00) | 5 | (u64{1} << 8) | (u64{0} << 20) | Bit(53) | (u64{7} << 16)}, {{0, 0xFFFFFFF0u}, {1, 1}}, s);
             CHECK(ok && s.r[4] == 0x10 && s.r[5] == 2, "iadd32i carry chain");
         }
-        ir::ThreadState s;
-        CHECK(!run64({add_x}, {}, s), "carry in without a carry written in the block refused");
+        // comparisons of 64-bit numbers: IADD.CC of the low words with the second negated, then ISETP.X of the high words
+        auto less = [&](u64 x, u64 y, u32 cond, bool sign) {
+            ir::ThreadState t;
+            const u64 low = R(0x5c10, 255, 0, 2) | Bit(47) | Bit(48);
+            const u64 high = Top(0x5b60) | (u64{7} << 0) | (u64{0} << 3) | (u64{1} << 8) | (u64{3} << 20) | (u64{7} << 16) | (u64{7} << 39) | Bit(43) | F(49, cond) | (sign ? Bit(48) : 0);
+            const bool ok = run64({low, high}, {{0, u32(x)}, {1, u32(x >> 32)}, {2, u32(y)}, {3, u32(y >> 32)}}, t);
+            return ok && t.p[0];
+        };
+        const u64 vs[] = {0, 1, 0xFFFFFFFF, 0x100000000, 0x1FFFFFFFF, 0x7FFFFFFFFFFFFFFF, 0x8000000000000000, 0x8000000000000001, ~u64{0}};
+        int wrong = 0;
+        for (u64 x : vs)
+            for (u64 y : vs) {
+                const long long sx = static_cast<long long>(x), sy = static_cast<long long>(y);
+                const bool want[2][7] = {{false, x < y, x == y, x <= y, x > y, x != y, x >= y}, {false, sx < sy, sx == sy, sx <= sy, sx > sy, sx != sy, sx >= sy}};
+                for (u32 c = 1; c < 7; ++c) for (int g = 0; g < 2; ++g) wrong += less(x, y, c, g) != want[g][c];
+            }
+        CHECK(wrong == 0, "64-bit comparisons with ISETP.X: %d wrong", wrong);
     }
     // global memory: 64-bit addresses in register pairs (.E), signed offsets with carry, sizes,
     // atomics; a map stands for the mapped memory
@@ -314,8 +329,6 @@ int main() {
         CHECK(s.r[14] == 0xBBBBBBBBu && mem[base + 0x28] == 0xBBBBBBBBu + 5, "atom add returns the old value");
         CHECK(s.r[15] == 0xCCCCCCCCu && mem[base + 0x2C] == 0x80000000u, "atom signed min");
         CHECK(s.r[16] == 0xDDDDDDDDu && mem[base + 0x30] == 5, "atom exchange");
-        CHECK(Refused(stg(0, 10, 2, 0), "8- and 16-bit global stores"), "sub-word stg refused");
-        CHECK(Refused(atom(3, 0, 14, 2, 12, 0), "INC/DEC"), "atom inc refused");
         CHECK(Refused(atom(0, 2, 14, 2, 12, 0), "64-bit"), "64-bit atom refused");
         CHECK(Refused(Top(0xeec8) | 4 | (u64{2} << 8) | (u64{4} << 48) | (u64{7} << 16), "this LDG form"), "ldg with predicate refused");
     }
@@ -399,7 +412,6 @@ int main() {
     }
     // refusals
     CHECK(Refused(R(0x5c28, 3, 1, 2) | Bit(40), ".BREV"), "shr.brev");
-    CHECK(Refused(Top(0x3c00) | 3 | (u64{7} << 16), "LOP3 with a constant-buffer or immediate"), "lop3 immediate");
     CHECK(Refused(R(0x5cb8, 3, 0, 2) | F(8, 3) | F(10, 2), "other than 32-bit"), "i2f to f64");
     CHECK(Refused(R(0x5cb0, 3, 0, 2) | F(10, 2) | F(8, 3), "64-bit"), "f2i to u64");
     CHECK(Refused(R(0x5ce0, 3, 0, 2) | F(8, 1) | F(10, 2), "without saturation"), "i2i narrowing without sat");
@@ -463,7 +475,126 @@ int main() {
             if (FILE* f = std::fopen((std::string(dir) + "/compute_shared.spv").c_str(), "wb")) { std::fwrite(r.words.data(), 4, r.words.size(), f); std::fclose(f); }
         }
         CHECK(!build({sts(0, 0xFF, 8)}, 0).Translated(), "shared memory without a declared size: refused");
-        CHECK(!build({lds(0, 1, 0xFF, 8)}, 64).Translated(), "LDS.U8: refused");
+        CHECK(build({lds(0, 1, 0xFF, 8)}, 64).Translated(), "LDS.U8");
+    }
+    // ---- further integer instructions (22 Dec 2026)
+    const u64 imm = u64{7} << 16;
+    CHECK(R3(Top(0x3c00) | 3 | (u64{1} << 8) | F(20, 0xF0) | F(48, 0x3C) | imm, {{1, 0xFF}}) == 0x0F, "lop3 immediate 0x3c (a ^ b)");
+    CHECK(R3(R(0x5c10, 3, 1, 2) | Bit(48) | Bit(49), {{1, 5}, {2, 9}}) == 15, "iadd.po adds one");
+    CHECK(R3(R(0x5c10, 3, 1, 2) | Bit(50), {{1, 0x7FFFFFF0}, {2, 0x20}}) == 0x7FFFFFFFu, "iadd.sat high");
+    CHECK(R3(R(0x5c10, 3, 1, 2) | Bit(50), {{1, 0x80000010}, {2, 0xFFFFFF00}}) == 0x80000000u, "iadd.sat low");
+    CHECK(R3(R(0x5cc0, 3, 1, 2) | F(39, 4), {{1, 1}, {2, 20}, {4, 300}}) == 321, "iadd3");
+    CHECK(R3(R(0x5cc0, 3, 1, 2) | F(39, 4) | Bit(50) | Bit(49), {{1, 1000}, {2, 20}, {4, 300}}) == 680, "iadd3 a - b - c");
+    CHECK(R3(R(0x5cc0, 3, 1, 2) | F(39, 4) | F(35, 2) | F(33, 1) | F(31, 2), {{1, 0x00050000}, {2, 0xABCD0007}, {4, 0x000B1234}}) == 5 + 7 + 11, "iadd3 halves");
+    CHECK(R3(R(0x5cc0, 3, 1, 2) | F(39, 4) | F(37, 2), {{1, 1}, {2, 2}, {4, 5}}) == 0x30005, "iadd3.ls");
+    CHECK(R3(R(0x5c38, 3, 1, 2) | Bit(39) | Bit(40) | Bit(41), {{1, static_cast<u32>(-3)}, {2, 0x40000000}}) == 0xFFFFFFFFu, "imul.hi s32");
+    CHECK(R3(R(0x5c38, 3, 1, 2) | Bit(39), {{1, 0xFFFFFFFFu}, {2, 0xFFFFFFFFu}}) == 0xFFFFFFFEu, "imul.hi u32");
+    CHECK(R3(R(0x5c38, 3, 1, 2) | Bit(39) | Bit(40), {{1, 0xFFFFFFFFu}, {2, 0xFFFFFFFFu}}) == 0xFFFFFFFFu, "imul.hi s32 x u32: -1 * 4294967295");
+    CHECK(R3(Top(0x1f00) | 3 | (u64{1} << 8) | (u64{100000} << 20) | imm, {{1, 7}}) == 700000, "imul32i");
+    CHECK(R3(Top(0x1000) | 3 | (u64{1} << 8) | (u64{1000} << 20) | imm, {{1, 7}, {3, 11}}) == 7011, "imad32i adds the destination");
+    CHECK(R3(Top(0x1400) | 3 | (u64{1} << 8) | (u64{0x100} << 20) | F(53, 3) | imm, {{1, 2}}) == 0x110, "iscadd32i");
+    CHECK(R3(R(0x5a80, 3, 1, 2) | F(39, 4) | F(49, 3) | Bit(54), {{1, 0x00030000}, {2, 0xFFFF0004}, {4, 5}}) == 17, "imadsp u16h1 x u16h0 + u32");
+    CHECK(R3(R(0x5a80, 3, 1, 2) | F(39, 4) | F(48, 3) | Bit(53), {{1, 0x00FFFFFF}, {2, 0x00FFFFFE}, {4, 5}}) == 7, "imadsp s24 x s24 + s32: (-1)(-2) + 5");
+    CHECK(R3(R(0x5bd0, 3, 1, 2) | F(39, 4) | F(48, 7), {{1, 3}, {2, 5}}) == 53, "lea");
+    CHECK(R3(R(0x5bd8, 3, 1, 2) | F(39, 4) | F(28, 4) | F(48, 7), {{1, 0xF0000000}, {2, 5}, {4, 1}}) == 5 + 0x1F, "lea.hi: ((1:f0000000) << 4) >> 32, plus 5");
+    { // LEA.CC then LEA.HI.X: a 64-bit address, base + (index << 4)
+        const u64 base = 0x5FFFFFF00, index = 0x1FFFFFFF1;
+        ir::ThreadState s;
+        Asm a;
+        a.Emit(R(0x5bd0, 4, 0, 2) | F(39, 4) | F(48, 7) | Bit(47));
+        a.Emit(R(0x5bd8, 5, 0, 3) | F(39, 1) | F(28, 4) | F(48, 7) | Bit(38));
+        a.Exit();
+        const auto words = a.Finish();
+        auto read = [words](u32 o, u64& v) { if (o / 8 >= words.size()) return false; v = words[o / 8]; return true; };
+        const ir::Program p = Translate(BuildCfg(read, 8, static_cast<u32>(words.size() * 8)), read);
+        s.r[0] = u32(index); s.r[1] = u32(index >> 32); s.r[2] = u32(base); s.r[3] = u32(base >> 32);
+        const bool ok = p.Translated() && ir::Run(p, s) == ir::RunResult::Exit;
+        CHECK(ok && ((u64{s.r[5]} << 32) | s.r[4]) == base + (index << 4), "lea.cc, lea.hi.x: %08x%08x", s.r[5], s.r[4]);
+    }
+    for (u32 n : {0u, 1u, 13u, 31u, 32u, 33u, 50u, 63u, 64u, 90u}) { // SHF: 64-bit shifts of (r4:r1)
+        const u64 v = 0x9ABCDEF012345678;
+        const std::initializer_list<std::pair<u32, u32>> regs = {{1, u32(v)}, {2, n}, {4, u32(v >> 32)}};
+        const u32 m = n > 64 ? 64 : n;
+        const u64 l = m == 64 ? 0 : v << m, u = m == 64 ? 0 : v >> m, i = static_cast<u64>(static_cast<long long>(v) >> (m == 64 ? 63 : m));
+        CHECK(R3(R(0x5bf8, 3, 1, 2) | F(39, 4) | F(37, 2), regs) == u32(l >> 32), "shf.l.u64 by %u", n);
+        CHECK(R3(R(0x5cf8, 3, 1, 2) | F(39, 4) | F(37, 2), regs) == u32(u), "shf.r.u64 by %u", n);
+        CHECK(R3(R(0x5cf8, 3, 1, 2) | F(39, 4) | F(37, 3), regs) == u32(i), "shf.r.s64 by %u", n);
+    }
+    // PRMT, the examples' values worked out from the PTX description
+    CHECK(R3(R(0x5bc0, 3, 1, 2) | F(39, 4), {{1, 0x33221100}, {2, 0x7050}, {4, 0x77665544}}) == 0x77005500, "prmt default");
+    CHECK(R3(R(0x5bc0, 3, 1, 2) | F(39, 4), {{1, 0x33228100}, {2, 0x9010}, {4, 0x77665544}}) == 0xFF008100, "prmt with a sign byte");
+    CHECK(R3(R(0x5bc0, 3, 1, 2) | F(39, 4) | F(48, 1), {{1, 0x33221100}, {2, 1}, {4, 0x77665544}}) == 0x44332211, "prmt.f4e 1");
+    CHECK(R3(R(0x5bc0, 3, 1, 2) | F(39, 4) | F(48, 2), {{1, 0x33221100}, {2, 1}, {4, 0x77665544}}) == 0x66554433, "prmt.b4e 1");
+    CHECK(R3(R(0x5bc0, 3, 1, 2) | F(39, 4) | F(48, 3), {{1, 0x33221100}, {2, 2}, {4, 0}}) == 0x22222222, "prmt.rc8 2");
+    CHECK(R3(R(0x5bc0, 3, 1, 2) | F(39, 4) | F(48, 6), {{1, 0x33221100}, {2, 1}, {4, 0}}) == 0x33223322, "prmt.rc16 1");
+    // ICMP, FCMP
+    CHECK(R3(R(0x5b40, 3, 1, 2) | F(39, 4) | F(49, 1) | Bit(48), {{1, 10}, {2, 20}, {4, 0xFFFFFFFF}}) == 10, "icmp.lt s32");
+    CHECK(R3(R(0x5b40, 3, 1, 2) | F(39, 4) | F(49, 1), {{1, 10}, {2, 20}, {4, 0xFFFFFFFF}}) == 20, "icmp.lt u32");
+    CHECK(R3(R(0x5ba0, 3, 1, 2) | F(39, 4) | F(48, 6), {{1, 10}, {2, 20}, {4, B(-0.0f)}}) == 10, "fcmp.ge -0");
+    // P2R, R2P
+    { const Out o = Run(R(0x5ce8, 3, 1, 2) | F(41, 1), {{1, 0xAABBCCDD}, {2, 0x0F}}, {{0, true}, {2, true}, {5, true}}); CHECK(o.ok && o.s.r[3] == 0xAABBC5DD, "p2r.b1: %08x", o.s.r[3]); }
+    { const Out o = Run(R(0x5cf0, 0, 1, 2) | F(41, 1), {{1, 0x2A00}, {2, 0x0F}}, {{0, true}, {5, false}}); CHECK(o.ok && !o.s.p[0] && o.s.p[1] && !o.s.p[2] && o.s.p[3] && !o.s.p[5], "r2p.b1"); }
+    // PSET: (P0 AND !P1) OR PT; CSET after an addition
+    CHECK(R3(Top(0x5088) | 3 | F(12, 0) | F(29, 1) | Bit(32) | F(39, 7) | imm, {}) == 0, "pset");
+    // a constant-buffer slot from a register: LDC.IS c[1 + (r0 >> 16)][4 + (r0 & 0xffff)]
+    {
+        Asm a;
+        a.Emit(Top(0xef90) | 3 | (u64{0} << 8) | (u64{4} << 20) | (u64{1} << 36) | (u64{2} << 44) | (u64{4} << 48) | imm);
+        a.Exit();
+        const auto words = a.Finish();
+        auto read = [words](u32 o, u64& v) { if (o / 8 >= words.size()) return false; v = words[o / 8]; return true; };
+        const ir::Program p = Translate(BuildCfg(read, 8, static_cast<u32>(words.size() * 8)), read);
+        ir::ThreadState s;
+        s.r[0] = 0x0003FFF4;
+        s.cbuf = [](u32 i, u32 o) { return i * 0x10000 + o; };
+        CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit && s.r[3] == 0x4FFF8, "ldc.is: %08x %s", s.r[3], p.Translated() ? "" : p.unsupported[0].what.c_str());
+        CHECK(EmitSpirv(p, SpirvStage::TestCompute).error.empty(), "ldc.is module");
+    }
+    // a predicated store, a byte store, INC and compare-and-swap on global memory
+    {
+        std::map<u64, u32> memory{{0x1000, 5}, {0x1004, 0xAABBCCDD}, {0x1008, 3}, {0x100C, 9}};
+        Asm a;
+        const u64 e = Bit(45);
+        a.Emit((Top(0xeed8) | 2 | F(48, 4) | e) | F(20, 0) | (u64{0} << 16));             // @P0 STG [r0] = r2
+        a.Emit((Top(0xeed8) | 2 | F(48, 0) | e) | F(20, 5) | imm);                        // STG.U8 [r0 + 5] = r2
+        a.Emit(Top(0xed00) | 4 | F(20, 2) | F(28, 8) | Bit(48) | F(52, 3) | imm);         // ATOM.INC r4 = [r0 + 8], r2
+        a.Emit(Top(0xeef0) | 5 | F(20, 6) | F(28, 12) | Bit(48) | imm);                   // ATOM.CAS r5 = [r0 + 12], r6 -> r7
+        a.Exit();
+        const auto words = a.Finish();
+        auto read = [words](u32 o, u64& v) { if (o / 8 >= words.size()) return false; v = words[o / 8]; return true; };
+        const ir::Program p = Translate(BuildCfg(read, 8, static_cast<u32>(words.size() * 8)), read);
+        ir::ThreadState s;
+        s.r[0] = 0x1000; s.r[2] = 0x103; s.r[6] = 9; s.r[7] = 77;
+        s.global_read = [&](u64 at, u32& v) { auto it = memory.find(at); if (it == memory.end()) return false; v = it->second; return true; };
+        s.global_write = [&](u64 at, u32 v) { memory[at] = v; return true; };
+        CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit, "global memory program: %s", p.Translated() ? "" : p.unsupported[0].what.c_str());
+        CHECK(memory[0x1000] == 5, "a store whose predicate is false");
+        CHECK(memory[0x1004] == 0xAABB03DD, "a byte store: %08x", memory[0x1004]);
+        CHECK(memory[0x1008] == 4 && s.r[4] == 3, "atom.inc below the limit");
+        CHECK(memory[0x100C] == 77 && s.r[5] == 9, "atom.cas");
+        const SpirvResult m = EmitSpirv(p, SpirvStage::TestCompute);
+        CHECK(m.error.empty() && CheckSpirvStructure(m.words).empty(), "its module: %s", m.error.c_str());
+        if (const char* dir = std::getenv("NEXUS_SPIRV_OUT"))
+            if (FILE* f = std::fopen((std::string(dir) + "/global_effects.spv").c_str(), "wb")) { std::fwrite(m.words.data(), 4, m.words.size(), f); std::fclose(f); }
+    }
+    { // a function called twice: r3 = 3 r1 + 1 applied two times; and a branch on the carry flag
+        Asm a;
+        a.Cal("f"); a.Cal("f");
+        a.Emit(R(0x5c10, 255, 5, 6) | Bit(47));      // IADD.CC r5 + r6
+        a.BraCc("carry", 0x16);                      // BRA CC.HS
+        a.Mov32i(7, 1); a.Exit();
+        a.Label("carry"); a.Mov32i(7, 2); a.Exit();
+        a.Label("f"); a.Emit(R(0x5c18, 1, 1, 1) | F(39, 1)); a.Emit(Top(0x1c00) | 1 | (u64{1} << 8) | (u64{1} << 20) | imm); a.Ret();
+        const auto words = a.Finish();
+        auto read = [words](u32 o, u64& v) { if (o / 8 >= words.size()) return false; v = words[o / 8]; return true; };
+        const ir::Program p = Translate(BuildCfg(read, 8, static_cast<u32>(words.size() * 8)), read);
+        for (u32 big : {0u, 1u}) {
+            ir::ThreadState s;
+            s.r[1] = 5; s.r[5] = 0xFFFFFFFF; s.r[6] = big;
+            CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit && s.r[1] == 49 && s.r[7] == 1 + big, "CAL, RET, BRA on the carry: r1 %u r7 %u (%s)", s.r[1], s.r[7],
+                  p.Translated() ? "" : p.unsupported[0].what.c_str());
+        }
+        CHECK(EmitSpirv(p, SpirvStage::TestCompute).error.empty(), "its module");
     }
     std::printf("shader ops: %d checks, %d failures\n", checks, failures);
     return failures != 0;

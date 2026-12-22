@@ -54,7 +54,7 @@ inline u64 SrcB(u32 reg_top, u32 cb_top, u32 imm_top, bool is_float, u64& top) {
 
 inline u64 RandInsn() {
     u64 top = 0, w = 0;
-    switch (Rand(39)) {
+    switch (Rand(53)) {
     case 0: // FADD
         w = SrcB(0x5c58, 0x4c58, 0x3858, true, top) | Reg() | (u64{Reg()} << 8) | Guard();
         for (unsigned b : {45u, 46u, 48u, 49u, 50u}) if (Coin(25)) w |= Bit(b);
@@ -298,6 +298,73 @@ inline u64 RandInsn() {
         w = Top(0x5080) | Reg() | (u64{Reg()} << 8) | (u64{fns[Rand(4)]} << 20) | Guard();
         for (unsigned b : {46u, 48u, 50u}) if (Coin(20)) w |= Bit(b);
         return w;
+    }
+    case 39: { // IADD, IADD32I with .CC, .X, .PO, saturation
+        w = SrcB(0x5c10, 0x4c10, 0x3810, false, top) | Reg() | (u64{Reg()} << 8) | Guard();
+        const u32 how = Rand(4);
+        if (how == 1) w |= Bit(48); else if (how == 2) w |= Bit(49); else if (how == 3) return top | w | Bit(48) | Bit(49) | (Coin(50) ? Bit(47) : 0);
+        for (unsigned b : {43u, 47u}) if (Coin(50)) w |= Bit(b);
+        return top | w | (Coin(15) ? Bit(50) : 0);
+    }
+    case 40: // ISETP.X
+        w = SrcB(0x5b60, 0x4b60, 0x3660, false, top) | (u64{Reg()} << 8) | Guard() | Rand(7) | (u64{Rand(7)} << 3);
+        return top | w | Bit(43) | (u64{Rand(8)} << 49) | (Coin(50) ? Bit(48) : 0) | (u64{Rand(3)} << 45) | (u64{Pred()} << 39) | (Coin(50) ? Bit(42) : 0);
+    case 41: { // IADD3
+        w = SrcB(0x5cc0, 0x4cc0, 0x38c0, false, top) | Reg() | (u64{Reg()} << 8) | (u64{Reg()} << 39) | Guard();
+        for (unsigned b : {49u, 50u, 51u}) if (Coin(30)) w |= Bit(b);
+        if (top == Top(0x5cc0)) w |= (u64{Rand(3)} << 35) | (u64{Rand(3)} << 33) | (u64{Rand(3)} << 31) | (Coin(30) ? Bit(38) : 0);
+        return top | w;
+    }
+    case 42: // IMUL
+        w = SrcB(0x5c38, 0x4c38, 0x3838, false, top) | Reg() | (u64{Reg()} << 8) | Guard();
+        for (unsigned b : {39u, 40u, 41u}) if (Coin(50)) w |= Bit(b);
+        return top | w;
+    case 43: { // IMUL32I, IMAD32I, ISCADD32I
+        w = Reg() | (u64{Reg()} << 8) | (u64{static_cast<u32>(rng())} << 20) | Guard();
+        const u32 f = Rand(3);
+        if (f == 0) { for (unsigned b : {53u, 54u, 55u}) if (Coin(50)) w |= Bit(b); return Top(0x1f00) | w; }
+        if (f == 1) { for (unsigned b : {53u, 54u, 55u, 56u, 57u}) if (Coin(30)) w |= Bit(b); return Top(0x1000) | w; }
+        return Top(0x1400) | w | (u64{Rand(32)} << 53);
+    }
+    case 44: { // LEA and LEA.HI, register forms
+        const bool hi = Coin(50), x = Coin(40), cc = Coin(40);
+        w = Reg() | (u64{Reg()} << 8) | (u64{Reg()} << 20) | (u64{7} << 48) | Guard() | (cc ? Bit(47) : 0);
+        if (hi) return Top(0x5bd8) | w | (u64{Reg()} << 39) | (u64{Rand(32)} << 28) | (x ? Bit(38) | (Coin(40) ? Bit(37) : 0) : 0);
+        return Top(0x5bd0) | w | (u64{Rand(32)} << 39) | (x ? Bit(46) : 0) | (Coin(30) ? Bit(45) : 0);
+    }
+    case 45: { // SHF
+        const bool left = Coin(50);
+        const u32 types[] = {0, 2, 3};
+        w = Reg() | (u64{Reg()} << 8) | (u64{Reg()} << 39) | Guard() | (u64{types[Rand(3)]} << 37) | (Coin(40) ? Bit(50) : 0) | (!left && Coin(40) ? Bit(48) : 0);
+        if (Coin(50)) return Top(left ? 0x5bf8 : 0x5cf8) | w | (u64{Reg()} << 20);
+        return Top(left ? 0x36f8 : 0x38f8) | w | (u64{Rand(64)} << 20);
+    }
+    case 46: // PRMT
+        w = SrcB(0x5bc0, 0x4bc0, 0x36c0, false, top) | Reg() | (u64{Reg()} << 8) | (u64{Reg()} << 39) | Guard();
+        return top | w | (u64{Rand(7)} << 48);
+    case 47: // ICMP
+        w = SrcB(0x5b40, 0x4b40, 0x3640, false, top) | Reg() | (u64{Reg()} << 8) | (u64{Reg()} << 39) | Guard();
+        return top | w | (u64{Rand(16)} << 48);
+    case 48: // FCMP
+        w = SrcB(0x5ba0, 0x4ba0, 0x36a0, true, top) | Reg() | (u64{Reg()} << 8) | (u64{Reg()} << 39) | Guard();
+        return top | w | (u64{Rand(16)} << 48);
+    case 49: { // P2R, R2P
+        const bool p2r = Coin(50);
+        w = p2r ? SrcB(0x5ce8, 0x4ce8, 0x38e8, false, top) | Reg() : SrcB(0x5cf0, 0x4cf0, 0x38f0, false, top);
+        return top | w | (u64{Reg()} << 8) | Guard() | (u64{Rand(4)} << 41);
+    }
+    case 50: // PSET
+        return Top(0x5088) | Reg() | Guard() | (u64{Rand(3)} << 24) | (u64{Rand(3)} << 45) | (u64{Pred()} << 12) | (u64{Pred()} << 29) | (u64{Pred()} << 39) |
+               (Coin(50) ? Bit(15) : 0) | (Coin(50) ? Bit(32) : 0) | (Coin(50) ? Bit(42) : 0) | (Coin(50) ? Bit(44) : 0);
+    case 51: { // CSET, CSETP on the condition codes
+        const u32 codes[] = {1, 2, 3, 4, 5, 6, 15, 16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+        w = Guard() | (u64{codes[Rand(17)]} << 8) | (u64{Rand(3)} << 45) | (u64{Pred()} << 39) | (Coin(50) ? Bit(42) : 0);
+        if (Coin(50)) return Top(0x5098) | w | Reg() | (Coin(50) ? Bit(44) : 0);
+        return Top(0x50a0) | w | Rand(7) | (u64{Rand(7)} << 3);
+    }
+    case 52: { // IMADSP: register form
+        w = Reg() | (u64{Reg()} << 8) | (u64{Reg()} << 20) | (u64{Reg()} << 39) | Guard() | (u64{Rand(8)} << 48) | (u64{Rand(4)} << 53) | (u64{Rand(3)} << 51);
+        return Top(0x5a80) | w;
     }
     case 38: { // HADD2 / HMUL2 / HFMA2, register forms (operand selections other than F32)
         const u32 kind = Rand(3), sels[] = {0, 2, 3};

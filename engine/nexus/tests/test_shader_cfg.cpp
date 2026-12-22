@@ -126,7 +126,11 @@ int main() {
         a.Exit();
         a.Label("y");
         a.Exit();
-        CHECK(refused(a, "two different reconvergence stacks"), "stack conflict");
+        const Cfg c = Build(a);
+        const u32 x = a.labels["x"];
+        bool copied = false; // the second copy continues the block after SSY
+        for (const Block& b : c.blocks) for (u32 o : b.insns) copied |= o == x + kCopy;
+        CHECK(c.error.empty() && c.Find(x) >= 0 && copied, "one copy for each stack: %s", c.error.c_str());
     }
     std::printf("shader cfg: %d checks, %d failures\n", checks, failures);
     return failures != 0;

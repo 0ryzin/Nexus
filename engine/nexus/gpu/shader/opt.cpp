@@ -10,8 +10,8 @@ namespace nexus::gpu::shader::ir {
 
 namespace {
 
-// Guest state slots: registers 0..255, then predicates at 256..263.
-constexpr u32 kSlots = 264;
+// Guest state slots: registers 0..255, then predicates and condition codes from 256.
+constexpr u32 kSlots = 256 + kPredicates;
 using Slots = std::bitset<kSlots>;
 u32 SlotOf(const Inst& in) {
     switch (in.op) {
@@ -22,7 +22,7 @@ u32 SlotOf(const Inst& in) {
 }
 bool IsGet(Opcode op) { return op == Opcode::GetReg || op == Opcode::GetPred; }
 bool IsSet(Opcode op) { return op == Opcode::SetReg || op == Opcode::SetPred; }
-bool HasEffect(Opcode op) { return IsSet(op) || op == Opcode::SetOutput || op == Opcode::StoreLocal || op == Opcode::EmitVertex || op == Opcode::EndPrimitive || op == Opcode::Barrier || op == Opcode::GlobalStore || op == Opcode::GlobalAtomic || op == Opcode::StoreShared || op == Opcode::SharedAtomic; }
+bool HasEffect(Opcode op) { return IsSet(op) || op == Opcode::SetOutput || op == Opcode::StoreLocal || op == Opcode::EmitVertex || op == Opcode::EndPrimitive || op == Opcode::Barrier || op == Opcode::GlobalStore || op == Opcode::GlobalAtomic || op == Opcode::StoreShared || op == Opcode::SharedAtomic || op == Opcode::MemoryBarrier; }
 
 u32 Forward(Program& p) {
     u32 n = 0;

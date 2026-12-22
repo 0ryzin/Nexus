@@ -31,6 +31,9 @@ struct Asm {
     }
     // control flow
     u32 Bra(const std::string& l, u32 pred = PT, bool neg = false) { return Branch(0xe24000000000000full, l, pred, neg); }
+    u32 BraCc(const std::string& l, u32 cc) { return Branch(0xe240000000000000ull | cc, l); }
+    u32 Cal(const std::string& l) { return Branch(0xe260000000000040ull, l, PT, false, false); }
+    u32 Ret(u32 pred = PT, bool neg = false) { return Emit(0xe32000000000000full | Guard(pred, neg)); }
     u32 Ssy(const std::string& l) { return Branch(0xe290000000000000ull, l, PT, false, false); } // no guard predicate
     u32 Pbk(const std::string& l) { return Branch(0xe2a0000000000000ull, l, PT, false, false); }
     u32 Sync(u32 pred = PT, bool neg = false) { return Emit(0xf0f800000000000full | Guard(pred, neg)); }

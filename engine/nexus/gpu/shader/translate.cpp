@@ -37,6 +37,14 @@ public:
         block_->code.push_back(id);
         return id;
     }
+    // An instruction with an effect outside the registers: under a guard, done only when it holds.
+    u32 Effect(Opcode op, Type t, std::vector<u32> args, u32 imm = 0, u32 aux = 0) {
+        if (guard_) args.push_back(*guard_);
+        const u32 id = Emit(op, t, {}, imm, aux);
+        for (u32 a : args) p_.insts[id].args[p_.insts[id].nargs++] = a;
+        p_.insts[id].guarded = guard_.has_value();
+        return id;
+    }
     Type TypeOf(u32 v) const { return p_.insts[v].type; }
     u32 ImmU(u32 v) { return Emit(Opcode::Imm, Type::U32, {}, v); }
     u32 ImmF(u32 bits) { return Emit(Opcode::Imm, Type::F32, {}, bits); }
@@ -248,13 +256,12 @@ public:
         return true;
     }
     bool Isetp() {
-        if (!RejectBit(43, "extended (.X) comparison")) return false;
         const u32 bop = insn_.Bits(45, 2);
         if (bop == 3) return Unsupported("combining operation 3");
         const u32 a = Reg(insn_.ra);
         const u32 b = SrcB(false);
         const u32 cond = insn_.Bits(49, 3) | (insn_.Bit(48) ? static_cast<u32>(kIcmpSigned) : 0u);
-        Setp(Emit(Opcode::ICmp, Type::U1, {a, b}, cond), bop);
+        Setp(insn_.Bit(43) ? CompareExtended(cond, a, b) : Emit(Opcode::ICmp, Type::U1, {a, b}, cond), bop);
         return true;
     }
     // P[3:5] = r BOP c; P[0:2] = !r BOP c, with c the predicate in bits 39..42.
@@ -265,63 +272,107 @@ public:
         SetPred(insn_.Bits(3, 3), p);
         SetPred(insn_.Bits(0, 3), q);
     }
-    // 32-bit add, with the carry flag: .CC writes the carry out, .X adds the carry in (64-bit
-    // arithmetic as IADD.CC low + IADD.X high). A negated second operand counts as its complement
-    // plus one (plus the carry in, with .X), as a subtraction does. The carry is followed within a
-    // block; reading it in a block that has not written it is refused.
-    u32 AddCarry(u32 a, u32 b, bool neg_b, bool cc, bool x, bool& ok) {
-        ok = true;
-        if (!cc && !x) {
+    // The condition codes (predicates 8..11: ir.h). Written under the guard, as predicates are.
+    void SetLogicFlags(u32 v) { // of a result without a carry
+        SetPred(kFlagCarry, ImmB(false));
+        SetPred(kFlagZero, Emit(Opcode::ICmp, Type::U1, {v, ImmU(0)}, I_Eq));
+        SetPred(kFlagSign, Emit(Opcode::ICmp, Type::U1, {v, ImmU(0)}, I_Lt | kIcmpSigned));
+        SetPred(kFlagOverflow, ImmB(false));
+    }
+    // a + b + cin, and what it does to the flags.
+    struct Sum { u32 value, carry, overflow; };
+    Sum AddWithCarry(u32 a, u32 b, u32 cin) {
+        const u32 one = Emit(Opcode::Select, Type::U32, {cin, ImmU(1), ImmU(0)});
+        const u32 sum = Emit(Opcode::IAdd, Type::U32, {Emit(Opcode::IAdd, Type::U32, {a, b}), one});
+        // carry out: the sum wrapped below a, or equals a with a carry in (b all ones)
+        const u32 below = Emit(Opcode::ICmp, Type::U1, {sum, a}, I_Lt);
+        const u32 same = Emit(Opcode::LAnd, Type::U1, {cin, Emit(Opcode::ICmp, Type::U1, {sum, a}, I_Eq)});
+        const u32 carry = Emit(Opcode::LOr, Type::U1, {below, same});
+        // overflow: both operands' signs differ from the sum's
+        const u32 v = Emit(Opcode::And, Type::U32, {Emit(Opcode::Xor, Type::U32, {a, sum}), Emit(Opcode::Xor, Type::U32, {b, sum})});
+        return {sum, carry, Emit(Opcode::ICmp, Type::U1, {v, ImmU(0)}, I_Lt | kIcmpSigned)};
+    }
+    // The integer additions. A negated operand counts as its complement plus one (plus the carry in
+    // instead, with .X), as a subtraction does; .PO adds one. .CC writes the flags; with .X as well,
+    // the zero flag stays set only if it was (so that a pair of additions sets the flags of the
+    // 64-bit result: NEXUS's reading of what the pair is for). Saturation is to the signed range.
+    bool AddInteger(u32 a, u32 b, bool neg_a, bool neg_b, bool plus_one, bool cc, bool x, bool sat) {
+        if (neg_a && neg_b) return Unsupported("both operands negated");
+        if (plus_one && x) return Unsupported(".PO with .X");
+        if (neg_a) { std::swap(a, b); neg_b = true; }
+        if (!cc && !x && !sat && !plus_one) {
             if (neg_b) b = Emit(Opcode::INeg, Type::U32, {b});
-            return Emit(Opcode::IAdd, Type::U32, {a, b});
+            SetReg(insn_.rd, Emit(Opcode::IAdd, Type::U32, {a, b}));
+            return true;
         }
-        u32 cin;
-        if (x) {
-            if (!carry_) { ok = false; Unsupported("carry in (.X) not written earlier in the block"); return ImmU(0); }
-            cin = *carry_;
-        } else {
-            cin = ImmB(neg_b);
-        }
+        const u32 cin = x ? Pred(kFlagCarry) : ImmB(neg_b || plus_one);
         if (neg_b) b = Emit(Opcode::Not, Type::U32, {b});
-        const u32 c32 = Emit(Opcode::Select, Type::U32, {cin, ImmU(1), ImmU(0)});
-        const u32 s1 = Emit(Opcode::IAdd, Type::U32, {a, b});
-        const u32 sum = Emit(Opcode::IAdd, Type::U32, {s1, c32});
-        if (cc) { // carry out of a + b + cin: the sum wrapped below a, or equals a with a carry in (b all ones)
-            const u32 below = Emit(Opcode::ICmp, Type::U1, {sum, a}, I_Lt);
-            const u32 same = Emit(Opcode::LAnd, Type::U1, {cin, Emit(Opcode::ICmp, Type::U1, {sum, a}, I_Eq)});
-            // under a failing guard the flag keeps its old value
-            u32 c = Emit(Opcode::LOr, Type::U1, {below, same});
-            if (guard_ && carry_) c = Emit(Opcode::Select, Type::U1, {*guard_, c, *carry_});
-            else if (guard_) { ok = false; Unsupported("predicated .CC without an earlier carry"); return ImmU(0); }
-            carry_ = c;
+        const Sum r = AddWithCarry(a, b, cin);
+        u32 v = r.value;
+        if (sat) // an overflowed sum has the wrong sign: positive means both operands were negative
+            v = Emit(Opcode::Select, Type::U32, {r.overflow, Emit(Opcode::Select, Type::U32, {Emit(Opcode::ICmp, Type::U1, {v, ImmU(0)}, I_Lt | kIcmpSigned),
+                                                 ImmU(0x7FFFFFFF), ImmU(0x80000000)}), v});
+        if (cc) {
+            u32 z = Emit(Opcode::ICmp, Type::U1, {v, ImmU(0)}, I_Eq);
+            if (x) z = Emit(Opcode::LAnd, Type::U1, {z, Pred(kFlagZero)});
+            SetPred(kFlagCarry, r.carry);
+            SetPred(kFlagZero, z);
+            SetPred(kFlagSign, Emit(Opcode::ICmp, Type::U1, {v, ImmU(0)}, I_Lt | kIcmpSigned));
+            SetPred(kFlagOverflow, r.overflow);
         }
-        return sum;
+        SetReg(insn_.rd, v);
+        return true;
     }
     bool Iadd() {
-        if (!RejectBit(50, "saturation")) return false;
-        if (insn_.Bit(48) && insn_.Bit(49)) return Unsupported("both operands negated (.PO)");
-        const bool cc = insn_.Bit(47), x = insn_.Bit(43);
-        if ((cc || x) && insn_.Bit(49)) return Unsupported("negated first operand with .CC or .X");
-        u32 a = Reg(insn_.ra), b = SrcB(false);
-        if (insn_.Bit(49)) a = Emit(Opcode::INeg, Type::U32, {a});
-        bool ok;
-        const u32 r = AddCarry(a, b, insn_.Bit(48), cc, x, ok);
-        if (!ok) return false;
-        SetReg(insn_.rd, r);
-        return true;
+        const bool po = insn_.Bit(48) && insn_.Bit(49);
+        return AddInteger(Reg(insn_.ra), SrcB(false), insn_.Bit(49) && !po, insn_.Bit(48) && !po, po, insn_.Bit(47), insn_.Bit(43), insn_.Bit(50));
     }
     bool Iadd32i() {
-        if (((insn_.raw >> 55) & 0x1FF) == 0x3B) return Unsupported("plus one (.PO) form"); // 0x1D80 encoding
-        if (!RejectBit(54, "saturation")) return false;
-        const bool cc = insn_.Bit(52), x = insn_.Bit(53);
-        if ((cc || x) && insn_.Bit(56)) return Unsupported("negated operand with .CC or .X");
-        u32 a = Reg(insn_.ra);
-        if (insn_.Bit(56)) a = Emit(Opcode::INeg, Type::U32, {a});
-        bool ok;
-        const u32 r = AddCarry(a, ImmU(insn_.imm), false, cc, x, ok);
-        if (!ok) return false;
-        SetReg(insn_.rd, r);
-        return true;
+        const bool po = ((insn_.raw >> 55) & 0x1FF) == 0x3B; // 0x1D80 encoding
+        return AddInteger(Reg(insn_.ra), ImmU(insn_.imm), !po && insn_.Bit(56), false, po, insn_.Bit(52), insn_.Bit(53), insn_.Bit(54));
+    }
+    // A comparison that continues one of the low words (ISETP.X, ISET.X): the low words were
+    // subtracted with IADD.CC, and this subtracts the high ones with the borrow (NEXUS's reading of
+    // .X, from what 64-bit comparisons need; not described in public documents).
+    u32 CompareExtended(u32 cond, u32 a, u32 b) {
+        const Sum d = AddWithCarry(a, Emit(Opcode::Not, Type::U32, {b}), Pred(kFlagCarry));
+        const u32 eq = Emit(Opcode::LAnd, Type::U1, {Emit(Opcode::ICmp, Type::U1, {d.value, ImmU(0)}, I_Eq), Pred(kFlagZero)});
+        const u32 sign = Emit(Opcode::ICmp, Type::U1, {d.value, ImmU(0)}, I_Lt | kIcmpSigned);
+        const u32 lt = cond & kIcmpSigned ? Emit(Opcode::LXor, Type::U1, {sign, d.overflow}) : Emit(Opcode::LNot, Type::U1, {d.carry});
+        u32 v = ImmB(false);
+        if (cond & 1) v = Emit(Opcode::LOr, Type::U1, {v, lt});
+        if (cond & 2) v = Emit(Opcode::LOr, Type::U1, {v, eq});
+        if (cond & 4) v = Emit(Opcode::LOr, Type::U1, {v, Emit(Opcode::LNot, Type::U1, {Emit(Opcode::LOr, Type::U1, {lt, eq})})});
+        return v;
+    }
+    // A condition-code test (the names are envytools'): of the flags as an integer instruction leaves them.
+    bool CcTest(u32 code, u32& out) {
+        auto flag = [&](u32 f, bool neg = false) { return Pred(f, neg); };
+        auto land = [&](u32 a, u32 b) { return Emit(Opcode::LAnd, Type::U1, {a, b}); };
+        auto lor = [&](u32 a, u32 b) { return Emit(Opcode::LOr, Type::U1, {a, b}); };
+        auto lnot = [&](u32 a) { return Emit(Opcode::LNot, Type::U1, {a}); };
+        auto lt = [&] { return Emit(Opcode::LXor, Type::U1, {flag(kFlagSign), flag(kFlagOverflow)}); };
+        switch (code) {
+        case 0x00: out = ImmB(false); return true;                                         // F
+        case 0x01: out = lt(); return true;                                                // LT
+        case 0x02: out = flag(kFlagZero); return true;                                     // EQ
+        case 0x03: out = lor(lt(), flag(kFlagZero)); return true;                          // LE
+        case 0x04: out = lnot(lor(lt(), flag(kFlagZero))); return true;                    // GT
+        case 0x05: out = flag(kFlagZero, true); return true;                               // NE
+        case 0x06: out = lnot(lt()); return true;                                          // GE
+        case 0x0F: out = ImmB(true); return true;                                          // T
+        case 0x10: out = flag(kFlagOverflow, true); return true;                           // OFF
+        case 0x11: out = flag(kFlagCarry, true); return true;                              // LO
+        case 0x12: out = flag(kFlagSign, true); return true;                               // SFF
+        case 0x13: out = lor(flag(kFlagCarry, true), flag(kFlagZero)); return true;        // LS
+        case 0x14: out = land(flag(kFlagCarry), flag(kFlagZero, true)); return true;       // HI
+        case 0x15: out = flag(kFlagSign); return true;                                     // SFT
+        case 0x16: out = flag(kFlagCarry); return true;                                    // HS
+        case 0x17: out = flag(kFlagOverflow); return true;                                 // OFT
+        case 0x1E: out = lor(flag(kFlagSign), flag(kFlagZero)); return true;               // RLE
+        case 0x1F: out = land(flag(kFlagSign, true), flag(kFlagZero, true)); return true;  // RGT
+        default: return Unsupported("condition-code test " + Hex(code) + " (floating-point relations and clip masks)");
+        }
     }
     bool Mov() {
         if (insn_.Bits(39, 4) != 0xF) return Unsupported("lane mask other than all four");
@@ -340,12 +391,13 @@ public:
         return true;
     }
     bool Lop32i() {
-        if (!RejectBit(52, "condition-code write") || !RejectBit(57, "extended (.X)")) return false;
+        if (!RejectBit(57, "extended (.X)")) return false;
         u32 a = Reg(insn_.ra), b = ImmU(insn_.imm);
         if (insn_.Bit(55)) a = Emit(Opcode::Not, Type::U32, {a});
         if (insn_.Bit(56)) b = Emit(Opcode::Not, Type::U32, {b});
         const u32 op = insn_.Bits(53, 2);
         const u32 r = op == 3 ? b : Emit(op == 0 ? Opcode::And : op == 1 ? Opcode::Or : Opcode::Xor, Type::U32, {a, b});
+        if (insn_.Bit(52)) SetLogicFlags(r);
         SetReg(insn_.rd, r);
         return true;
     }
@@ -380,27 +432,233 @@ public:
         SetPred(insn_.Bits(48, 3), v);
     }
     bool Lop() {
-        if (!NoCcNoX(43)) return false;
+        if (!RejectBit(43, "extended (.X)")) return false;
         u32 a = Reg(insn_.ra), b = SrcB(false);
         if (insn_.Bit(39)) a = U(Opcode::Not, {a});
         if (insn_.Bit(40)) b = U(Opcode::Not, {b});
         const u32 op = insn_.Bits(41, 2);
         const u32 r = op == 3 ? b : U(op == 0 ? Opcode::And : op == 1 ? Opcode::Or : Opcode::Xor, {a, b});
+        if (insn_.Bit(47)) SetLogicFlags(r);
         SetReg(insn_.rd, r);
         LogicPredicate(insn_.Bits(44, 2), r);
         return true;
     }
+    // LOP3: the register form has the table in bits 35..28, .X 38 and the predicate result; the
+    // constant-buffer and immediate forms have the table in bits 55..48 (envydis).
     bool Lop3() {
-        if (insn_.form != Form::Reg) return Unsupported("LOP3 with a constant-buffer or immediate operand (field layout unconfirmed)");
-        if (!NoCcNoX(38)) return false;
-        const u32 lut = insn_.Bits(28, 8);
-        const u32 a = Reg(insn_.ra), b = Reg(insn_.rb), c = Reg(insn_.rc);
+        if (!RejectBit(47, "condition-code write")) return false;
+        const bool reg = insn_.form == Form::Reg;
+        if (insn_.form == Form::Imm ? false : !RejectBit(reg ? 38 : 56, "extended (.X)")) return false;
+        const u32 lut = reg ? insn_.Bits(28, 8) : insn_.Bits(48, 8);
+        const u32 b = reg ? Reg(insn_.rb) : insn_.form == Form::Imm ? ImmU(insn_.imm) : Cbuf(insn_.Bits(34, 5), insn_.Bits(20, 14) * 4);
+        const u32 a = Reg(insn_.ra), c = Reg(insn_.form == Form::Imm ? 255u : insn_.Bits(39, 8));
         const u32 na = U(Opcode::Not, {a}), nb = U(Opcode::Not, {b}), nc = U(Opcode::Not, {c});
         u32 r = ImmU(0);
         for (u32 i = 0; i < 8; ++i) // bit i of the table: a = bit 2, b = bit 1, c = bit 0 of i
             if (lut >> i & 1) r = U(Opcode::Or, {r, U(Opcode::And, {U(Opcode::And, {i & 4 ? a : na, i & 2 ? b : nb}), i & 1 ? c : nc})});
         SetReg(insn_.rd, r);
-        LogicPredicate(insn_.Bits(36, 2), r);
+        if (reg) LogicPredicate(insn_.Bits(36, 2), r);
+        return true;
+    }
+    // IADD3: a + b + c, each possibly negated or (register form) one of its halves; .LS and .RS
+    // shift the first sum. The carries of three operands do not fit one flag: .CC and .X are refused.
+    bool Iadd3() {
+        if (!RejectBit(47, "condition-code write") || !RejectBit(48, "extended (.X)")) return false;
+        u32 a = Reg(insn_.ra), b = SrcB(false), c = Reg(insn_.Bits(39, 8));
+        if (insn_.form == Form::Reg) {
+            auto part = [&](u32 v, u32 sel) { return sel == 1 ? U(Opcode::And, {v, ImmU(0xFFFF)}) : sel == 2 ? U(Opcode::ShrU, {v, ImmU(16)}) : v; };
+            if (insn_.Bits(35, 2) == 3 || insn_.Bits(33, 2) == 3 || insn_.Bits(31, 2) == 3 || insn_.Bits(37, 2) == 3) return Unsupported("operand selection 3");
+            a = part(a, insn_.Bits(35, 2)); b = part(b, insn_.Bits(33, 2)); c = part(c, insn_.Bits(31, 2));
+        }
+        if (insn_.Bit(51)) a = U(Opcode::INeg, {a});
+        if (insn_.Bit(50)) b = U(Opcode::INeg, {b});
+        if (insn_.Bit(49)) c = U(Opcode::INeg, {c});
+        const u32 shift = insn_.form == Form::Reg ? insn_.Bits(37, 2) : 0;
+        if (shift == 1) return Unsupported(".RS (whether the first sum's carry is shifted in is not known)");
+        u32 r = U(Opcode::IAdd, {a, b});
+        if (shift == 2) r = U(Opcode::Shl, {r, ImmU(16)});
+        SetReg(insn_.rd, U(Opcode::IAdd, {r, c}));
+        return true;
+    }
+    bool Imul() {
+        const bool wide = insn_.op == Op::IMUL32I;
+        if (!RejectBit(wide ? 52 : 47, "condition-code write")) return false;
+        const bool sa = insn_.Bit(wide ? 54 : 40), sb = insn_.Bit(wide ? 55 : 41), hi = insn_.Bit(wide ? 53 : 39);
+        return Multiply(Reg(insn_.ra), wide ? ImmU(insn_.imm) : SrcB(false), sa, sb, hi, ImmU(0));
+    }
+    // The low or high word of a 64-bit product, plus c.
+    bool Multiply(u32 a, u32 b, bool sa, bool sb, bool hi, u32 c) {
+        u32 r;
+        if (!hi) r = U(Opcode::IMul, {a, b});
+        else if (sa == sb) r = U(Opcode::IMulHi, {a, b}, sa);
+        else { // signed by unsigned: the unsigned high word, less the other operand where the signed one is negative
+            const u32 s = sa ? a : b, u = sa ? b : a;
+            r = U(Opcode::IAdd, {U(Opcode::IMulHi, {a, b}, 0), U(Opcode::INeg, {U(Opcode::And, {U(Opcode::ShrS, {s, ImmU(31)}), u})})});
+        }
+        SetReg(insn_.rd, U(Opcode::IAdd, {r, c}));
+        return true;
+    }
+    bool Iscadd32i() {
+        if (!RejectBit(52, "condition-code write")) return false;
+        SetReg(insn_.rd, U(Opcode::IAdd, {U(Opcode::Shl, {Reg(insn_.ra), ImmU(insn_.Bits(53, 5))}), ImmU(insn_.imm)}));
+        return true;
+    }
+    // LEA: (a << n) + b; LEA.HI: the high word of ((c:a) << n), plus b. A negated a counts as the
+    // complement plus one of the shifted value. .CC and .X chain the two into a 64-bit address.
+    bool Lea() {
+        const bool hi = insn_.op == Op::LEA_HI, cb = insn_.form == Form::Cbuf;
+        if (insn_.Bits(48, 3) != 7) return Unsupported("the predicate result");
+        const u32 n = hi ? (cb ? insn_.Bits(51, 5) : insn_.Bits(28, 5)) : insn_.Bits(39, 5);
+        const bool neg = insn_.Bit(hi ? (cb ? 56 : 37) : 45), x = insn_.Bit(hi ? (cb ? 57 : 38) : 46), cc = insn_.Bit(47);
+        u32 v = Reg(insn_.ra);
+        const u32 b = SrcB(false);
+        if (hi) {
+            const u32 c = Reg(insn_.Bits(39, 8));
+            v = n ? U(Opcode::Or, {U(Opcode::Shl, {c, ImmU(n)}), U(Opcode::ShrU, {v, ImmU(32 - n)})}) : c;
+            if (neg && !x) return Unsupported("negated LEA.HI without .X");
+        } else {
+            v = U(Opcode::Shl, {v, ImmU(n)});
+        }
+        return AddInteger(b, v, false, neg, false, cc, x, false);
+    }
+    // SHF: a 64-bit shift of (c:a) giving one word. From nouveau's use of it for 64-bit shifts:
+    // SHF.L gives the high word of (c:a) << n, SHF.R the low word of (c:a) >> n. n is clamped to the
+    // width of the type (32 without one, 64 for .U64/.S64) or wraps with .W.
+    bool Shf() {
+        if (!RejectBit(47, "condition-code write") || !RejectBit(49, "extended (.X)")) return false;
+        const bool left = insn_.op == Op::SHF_L, high = insn_.Bit(48), sign = insn_.Bits(37, 2) == 3;
+        const u32 type = insn_.Bits(37, 2); // 0 32-bit, 2 u64, 3 s64
+        if (type == 1) return Unsupported("type 1");
+        const u32 width = type ? 64 : 32;
+        const u32 lo = Reg(insn_.ra), hi = Reg(insn_.Bits(39, 8));
+        u32 n = insn_.form == Form::Imm ? ImmU(insn_.Bits(20, 6)) : Reg(insn_.rb);
+        n = insn_.Bit(50) ? U(Opcode::And, {n, ImmU(width - 1)}) : Sel(Cmp(I_Gt, n, ImmU(width)), ImmU(width), n);
+        const u32 back = U(Opcode::IAdd, {ImmU(32), U(Opcode::INeg, {n})}), past = U(Opcode::IAdd, {n, ImmU(static_cast<u32>(-32))});
+        const u32 big = Cmp(I_Ge, n, ImmU(32));
+        const Opcode right = sign ? Opcode::ShrS : Opcode::ShrU;
+        u32 r;
+        if (left) {
+            if (high) return Unsupported("SHF.L.HI");
+            r = Sel(big, U(Opcode::Shl, {lo, past}), U(Opcode::Or, {U(Opcode::Shl, {hi, n}), U(Opcode::ShrU, {lo, back})}));
+        } else if (high) { // .HI: the high word of the result
+            r = U(right, {hi, n});
+        } else {
+            r = Sel(big, U(right, {hi, past}), U(Opcode::Or, {U(Opcode::ShrU, {lo, n}), U(Opcode::Shl, {hi, back})}));
+        }
+        SetReg(insn_.rd, r);
+        return true;
+    }
+    // PRMT, as the PTX documentation describes prmt: b's bytes choose among the eight bytes of (c:a);
+    // the modes other than the default use b's low two bits.
+    bool Prmt() {
+        const u32 mode = insn_.Bits(48, 4);
+        const bool rc = insn_.form == Form::RegCbuf;
+        const u32 a = Reg(insn_.ra), b = rc ? Reg(insn_.Bits(39, 8)) : SrcB(false), c = rc ? Cbuf(insn_.cbuf_index, insn_.cbuf_offset) : Reg(insn_.Bits(39, 8));
+        auto pick = [&](u32 index) { // byte `index` (a value, 0..7) of (c:a), in bits 7:0
+            const u32 word = Sel(Cmp(I_Ge, index, ImmU(4)), c, a);
+            return U(Opcode::And, {U(Opcode::ShrU, {word, U(Opcode::Shl, {U(Opcode::And, {index, ImmU(3)}), ImmU(3)})}), ImmU(0xFF)});
+        };
+        u32 r = ImmU(0);
+        if (mode == 0) {
+            for (u32 k = 0; k < 4; ++k) {
+                const u32 sel = U(Opcode::And, {U(Opcode::ShrU, {b, ImmU(4 * k)}), ImmU(0xF)});
+                u32 byte = pick(U(Opcode::And, {sel, ImmU(7)}));
+                const u32 fill = U(Opcode::And, {U(Opcode::INeg, {U(Opcode::ShrU, {byte, ImmU(7)})}), ImmU(0xFF)}); // the sign, eight times
+                byte = Sel(Cmp(I_Ge, sel, ImmU(8)), fill, byte);
+                r = U(Opcode::Or, {r, U(Opcode::Shl, {byte, ImmU(8 * k)})});
+            }
+        } else {
+            static const u8 kTable[7][4][4] = {{}, // [mode][b's low bits][result byte]
+                {{0, 1, 2, 3}, {1, 2, 3, 4}, {2, 3, 4, 5}, {3, 4, 5, 6}},   // F4E
+                {{4, 5, 6, 7}, {3, 4, 5, 6}, {2, 3, 4, 5}, {1, 2, 3, 4}},   // B4E
+                {{0, 0, 0, 0}, {1, 1, 1, 1}, {2, 2, 2, 2}, {3, 3, 3, 3}},   // RC8
+                {{0, 1, 2, 3}, {1, 1, 2, 3}, {2, 2, 2, 3}, {3, 3, 3, 3}},   // ECL
+                {{0, 0, 0, 0}, {0, 1, 1, 1}, {0, 1, 2, 2}, {0, 1, 2, 3}},   // ECR
+                {{0, 1, 0, 1}, {2, 3, 2, 3}, {0, 1, 0, 1}, {2, 3, 2, 3}}};  // RC16
+            if (mode > 6) return Unsupported("PRMT mode " + std::to_string(mode));
+            const u32 sel = U(Opcode::And, {b, ImmU(3)});
+            for (u32 k = 0; k < 4; ++k) {
+                u32 packed = 0;
+                for (u32 q = 0; q < 4; ++q) packed |= u32{kTable[mode][q][k]} << (4 * q);
+                const u32 index = U(Opcode::And, {U(Opcode::ShrU, {ImmU(packed), U(Opcode::Shl, {sel, ImmU(2)})}), ImmU(7)});
+                r = U(Opcode::Or, {r, U(Opcode::Shl, {pick(index), ImmU(8 * k)})});
+            }
+        }
+        SetReg(insn_.rd, r);
+        return true;
+    }
+    // ICMP, FCMP: a where c compares true with zero, else b (PTX slct).
+    bool SelectOnZero(bool is_float) {
+        const bool rc = insn_.form == Form::RegCbuf;
+        const u32 a = Reg(insn_.ra), b = rc ? Reg(insn_.Bits(39, 8)) : is_float ? U(SrcB(true)) : SrcB(false);
+        const u32 c = rc ? Cbuf(insn_.cbuf_index, insn_.cbuf_offset) : Reg(insn_.Bits(39, 8));
+        if (is_float) Ftz(47);
+        const u32 t = is_float ? Emit(Opcode::FCmp, Type::U1, {F(c), ImmF(0)}, insn_.Bits(48, 4)) : Cmp(insn_.Bits(49, 3) | (insn_.Bit(48) ? kIcmpSigned : 0u), c, ImmU(0));
+        SetReg(insn_.rd, Sel(t, a, b));
+        return true;
+    }
+    // FCHK.DIVIDE: whether a / b needs the program's slow division path. NEXUS answers yes where the
+    // quick path (a times the reciprocal of b, refined) could leave the normal range: its own limits,
+    // since the hardware's are not published; both paths give the quotient.
+    bool Fchk() {
+        if (insn_.Bits(39, 6)) return Unsupported("a check other than DIVIDE");
+        auto exponent = [&](u32 v) { return U(Opcode::And, {U(Opcode::ShrU, {v, ImmU(23)}), ImmU(0xFF)}); };
+        const u32 ea = exponent(Reg(insn_.ra)), eb = exponent(U(SrcB(true)));
+        auto outside = [&](u32 v, u32 lo, u32 hi) { return Emit(Opcode::LOr, Type::U1, {Cmp(I_Lt, v, ImmU(lo)), Cmp(I_Gt, v, ImmU(hi))}); };
+        const u32 diff = U(Opcode::IAdd, {U(Opcode::IAdd, {ea, ImmU(256)}), U(Opcode::INeg, {eb})});
+        SetPred(insn_.Bits(3, 3), Emit(Opcode::LOr, Type::U1, {outside(eb, 2, 252), Emit(Opcode::LOr, Type::U1, {outside(ea, 24, 254), outside(diff, 256 - 124, 256 + 125)})}));
+        return true;
+    }
+    // Predicates P0..P6 as bits of a register byte.
+    bool P2r() {
+        if (insn_.Bit(40)) return Unsupported("the condition codes as bits");
+        const u32 at = 8 * insn_.Bits(41, 2);
+        u32 bits = ImmU(0);
+        for (u32 k = 0; k < 7; ++k) bits = U(Opcode::Or, {bits, Sel(Pred(k), ImmU(1u << k), ImmU(0))});
+        const u32 mask = U(Opcode::And, {SrcB(false), ImmU(0xFF)});
+        SetReg(insn_.rd, U(Opcode::Or, {U(Opcode::And, {Reg(insn_.ra), U(Opcode::Not, {U(Opcode::Shl, {mask, ImmU(at)})})}), U(Opcode::Shl, {U(Opcode::And, {bits, mask}), ImmU(at)})}));
+        return true;
+    }
+    bool R2p() {
+        if (insn_.Bit(40)) return Unsupported("the condition codes from bits");
+        const u32 v = U(Opcode::ShrU, {Reg(insn_.ra), ImmU(8 * insn_.Bits(41, 2))}), mask = SrcB(false);
+        for (u32 k = 0; k < 7; ++k) {
+            const u32 on = Cmp(I_Ne, U(Opcode::And, {mask, ImmU(1u << k)}), ImmU(0));
+            const u32 bit = Cmp(I_Ne, U(Opcode::And, {v, ImmU(1u << k)}), ImmU(0));
+            SetPred(k, Emit(Opcode::Select, Type::U1, {on, bit, Pred(k)}));
+        }
+        return true;
+    }
+    bool Pset() {
+        if (!RejectBit(47, "condition-code write")) return false;
+        const u32 op = insn_.Bits(24, 2), bop = insn_.Bits(45, 2);
+        if (op == 3 || bop == 3) return Unsupported("combining operation 3");
+        const u32 v = Logic(bop, Logic(op, Pred(insn_.Bits(12, 3), insn_.Bit(15)), Pred(insn_.Bits(29, 3), insn_.Bit(32))), Pred(insn_.Bits(39, 3), insn_.Bit(42)));
+        SetReg(insn_.rd, Sel(v, ImmU(insn_.Bit(44) ? 0x3F800000u : 0xFFFFFFFFu), ImmU(0)));
+        return true;
+    }
+    bool Cset(bool to_pred) {
+        const u32 bop = insn_.Bits(45, 2);
+        if (bop == 3) return Unsupported("combining operation 3");
+        u32 t;
+        if (!CcTest(insn_.Bits(8, 5), t)) return false;
+        if (to_pred) { Setp(t, bop); return true; }
+        const u32 v = Logic(bop, t, Pred(insn_.Bits(39, 3), insn_.Bit(42)));
+        SetReg(insn_.rd, Sel(v, ImmU(insn_.Bit(44) ? 0x3F800000u : 0xFFFFFFFFu), ImmU(0)));
+        return true;
+    }
+    bool Vote() {
+        if ((insn_.raw >> 48 & 0xFFF8) == 0x50E0) return Unsupported("VOTE.VTG");
+        const u32 mode = insn_.Bits(48, 2);
+        if (mode == 3) return Unsupported("mode 3");
+        if (insn_.rd != 255) return Unsupported("the mask of the threads (a guest warp has 32, the device's groups may have another number)");
+        SetPred(insn_.Bits(45, 3), Emit(Opcode::Vote, Type::U1, {Pred(insn_.Bits(39, 3), insn_.Bit(42))}, mode));
+        return true;
+    }
+    bool Membar() {
+        if (guard_) return Unsupported("predicated MEMBAR");
+        const u32 scope = insn_.Bits(8, 2); // CTA, GL, SYS, VC
+        Emit(Opcode::MemoryBarrier, Type::Void, {}, scope == 0 ? 0 : 1);
         return true;
     }
     bool Iscadd() {
@@ -574,11 +832,12 @@ public:
         return true;
     }
     bool Iset() {
-        if (!NoCcNoX(43)) return false;
+        if (!RejectBit(47, "condition-code write")) return false;
         const u32 bop = insn_.Bits(45, 2);
         if (bop == 3) return Unsupported("combining operation 3");
         const u32 cond = insn_.Bits(49, 3) | (insn_.Bit(48) ? kIcmpSigned : 0u);
-        const u32 r = Logic(bop, Cmp(cond, Reg(insn_.ra), SrcB(false)), Pred(insn_.Bits(39, 3), insn_.Bit(42)));
+        const u32 ra = Reg(insn_.ra), rb = SrcB(false);
+        const u32 r = Logic(bop, insn_.Bit(43) ? CompareExtended(cond, ra, rb) : Cmp(cond, ra, rb), Pred(insn_.Bits(39, 3), insn_.Bit(42)));
         SetReg(insn_.rd, Sel(r, ImmU(insn_.Bit(44) ? 0x3F800000u : 0xFFFFFFFFu), ImmU(0)));
         return true;
     }
@@ -587,6 +846,32 @@ public:
         if (op == 3 || bop == 3) return Unsupported("combining operation 3");
         const u32 a = Pred(insn_.Bits(12, 3), insn_.Bit(15)), b = Pred(insn_.Bits(29, 3), insn_.Bit(32));
         Setp(Logic(op, a, b), bop);
+        return true;
+    }
+
+    // IMAD32I: a times the immediate, plus the destination register.
+    bool Imad32i() {
+        if (!RejectBit(52, "condition-code write")) return false;
+        u32 a = Reg(insn_.ra), c = Reg(insn_.rd);
+        if (insn_.Bit(56)) a = U(Opcode::INeg, {a});
+        if (insn_.Bit(55)) c = U(Opcode::INeg, {c});
+        return Multiply(a, ImmU(insn_.imm), insn_.Bit(54), insn_.Bit(57), insn_.Bit(53), c);
+    }
+    // IMADSP: a multiply-add on parts of its operands (24 or 16 bits), the low 32 bits.
+    bool Imadsp() {
+        if (!RejectBit(47, "condition-code write")) return false;
+        const bool rc = insn_.form == Form::RegCbuf;
+        const u32 b = rc ? Reg(insn_.Bits(39, 8)) : SrcB(false), c = rc ? Cbuf(insn_.cbuf_index, insn_.cbuf_offset) : Reg(insn_.Bits(39, 8));
+        // 0 the whole word, 1 its low 24 bits, 2 the low half, 3 the high half; signed or not (envydis's tables)
+        auto part = [&](u32 v, u32 what, bool sign) {
+            if (what == 0) return v;
+            if (what == 3) return U(sign ? Opcode::ShrS : Opcode::ShrU, {v, ImmU(16)});
+            const u32 up = ImmU(what == 1 ? 8 : 16);
+            return U(sign ? Opcode::ShrS : Opcode::ShrU, {U(Opcode::Shl, {v, up}), up});
+        };
+        const u32 pa = part(Reg(insn_.ra), insn_.Bits(49, 2), insn_.Bit(48)), pb = part(b, insn_.Bit(54) ? 2 : 1, insn_.Bit(53));
+        if (insn_.Bits(51, 2) == 3) return Unsupported("addend part 3");
+        SetReg(insn_.rd, U(Opcode::IAdd, {U(Opcode::IMul, {pa, pb}), part(c, insn_.Bits(51, 2), insn_.Bit(48))}));
         return true;
     }
 
@@ -687,7 +972,6 @@ public:
     // and patch outputs (.P: tessellation levels at 0x000..0x014, patch attributes from 0x020).
     bool AstTcs() {
         if (!AttributeCommon(true)) return false;
-        if (guard_) return Unsupported("predicated attribute store");
         const bool patch = insn_.Bit(31);
         const u32 n = insn_.Bits(47, 2) + 1, base = insn_.Bits(20, 10), vreg = insn_.Bits(39, 8);
         for (u32 k = 0; k < n; ++k) {
@@ -700,11 +984,11 @@ public:
             const u32 v = Reg(r <= 254 ? r : 255);
             if (patch) {
                 p_.outputs.insert(a | kPatchKey);
-                Emit(Opcode::SetOutput, Type::Void, {v}, a, InPatch);
+                Effect(Opcode::SetOutput, Type::Void, {v}, a, InPatch);
             } else {
                 p_.outputs.insert(a);
                 p_.per_vertex_outputs = true;
-                Emit(Opcode::SetOutput, Type::Void, {v, Reg(vreg)}, a);
+                Effect(Opcode::SetOutput, Type::Void, {v, Reg(vreg)}, a);
             }
         }
         return true;
@@ -716,7 +1000,6 @@ public:
             return Unsupported("AST outside a vertex, geometry or tessellation shader");
         if (st == ShaderType::Tessellation && (insn_.Bit(31) || insn_.Bits(39, 8) != 255)) return Unsupported("patch or per-vertex store in an evaluation shader");
         if (!AttributeCommon(true)) return false;
-        if (guard_) return Unsupported("predicated attribute store");
         // geometry: the vertex register holds the handle of the vertex being built (from OUT); the
         // store goes to the current vertex's outputs
         const u32 n = insn_.Bits(47, 2) + 1, base = insn_.Bits(20, 10);
@@ -729,7 +1012,7 @@ public:
         for (u32 k = 0; k < n; ++k) {
             const u32 r = insn_.rd == 255 ? 255 : insn_.rd + k;
             p_.outputs.insert(base + 4 * k);
-            Emit(Opcode::SetOutput, Type::Void, {Reg(r <= 254 ? r : 255)}, base + 4 * k);
+            Effect(Opcode::SetOutput, Type::Void, {Reg(r <= 254 ? r : 255)}, base + 4 * k);
         }
         return true;
     }
@@ -777,15 +1060,24 @@ public:
         return true;
     }
     bool Ldc() {
-        if (insn_.Bits(44, 2)) return Unsupported("LDC addressing mode " + std::to_string(insn_.Bits(44, 2)));
+        // .IL, .IS, .ISL: the register's high half is added to the buffer index, its low half to the
+        // offset (nouveau's LDC_IS: (index << 16) + offset); how the three differ (which overflows go
+        // where) is not documented, and offsets here do not carry into the index
+        const bool indexed = insn_.Bits(44, 2) != 0 && insn_.ra != 255;
         const u32 size = insn_.Bits(48, 3);
         if (size > 5) return Unsupported("LDC size " + std::to_string(size));
         const u32 index = insn_.Bits(36, 5);
         const u32 off = static_cast<u32>(static_cast<i32>(insn_.Bits(20, 16) << 16) >> 16);
-        u32 addr = ImmU(off);
-        if (insn_.ra != 255) addr = Emit(Opcode::IAdd, Type::U32, {Reg(insn_.ra), addr});
-        p_.cbufs_used[index] = true;
-        auto word = [&](u32 a) { return Emit(Opcode::GetCbuf, Type::U32, {a}, index); };
+        u32 addr = ImmU(off), slot = 0;
+        if (indexed) {
+            const u32 v = Reg(insn_.ra);
+            addr = U(Opcode::And, {U(Opcode::IAdd, {U(Opcode::And, {v, ImmU(0xFFFF)}), addr}), ImmU(0xFFFF)});
+            slot = U(Opcode::ShrU, {v, ImmU(16)});
+        } else if (insn_.ra != 255) {
+            addr = Emit(Opcode::IAdd, Type::U32, {Reg(insn_.ra), addr});
+        }
+        for (u32 k = index; k < (indexed ? static_cast<u32>(p_.cbufs_used.size()) : index + 1); ++k) p_.cbufs_used[k] = true;
+        auto word = [&](u32 a) { return indexed ? Emit(Opcode::GetCbuf, Type::U32, {a, slot}, index) : Emit(Opcode::GetCbuf, Type::U32, {a}, index); };
         if (size == 4) { SetReg(insn_.rd, word(addr)); return true; }
         if (size == 5) {
             if (insn_.rd % 2 && insn_.rd != 255) return Unsupported("64-bit LDC to an odd register");
@@ -1192,8 +1484,9 @@ public:
     bool Lds() {
         if (!SharedCommon()) return false;
         const u32 size = insn_.Bits(48, 3);
-        if (size != 4 && size != 5 && size != 6) return Unsupported("LDS of less than 32 bits");
+        if (size == 7) return Unsupported("LDS size 7");
         const u32 addr = LocalAddress();
+        if (size < 4) { SetReg(insn_.rd, SmallLoad(Emit(Opcode::LoadShared, Type::U32, {addr}), addr, size >= 2, size % 2)); return true; }
         const u32 n = size == 4 ? 1 : size == 5 ? 2 : 4;
         if (n > 1 && insn_.rd != 255 && insn_.rd % n) return Unsupported("LDS to a misaligned register");
         std::vector<u32> v;
@@ -1204,18 +1497,22 @@ public:
     bool Sts() {
         if (!SharedCommon()) return false;
         const u32 size = insn_.Bits(48, 3);
-        if (size != 4 && size != 5 && size != 6) return Unsupported("STS of less than 32 bits");
-        if (guard_) return Unsupported("predicated STS");
+        if (size == 7) return Unsupported("STS size 7");
         const u32 addr = LocalAddress();
+        if (size < 4) {
+            const SmallStore p = Small(addr, Reg(insn_.rd), size >= 2);
+            Effect(Opcode::SharedAtomic, Type::U32, {addr, p.keep}, AtomAnd);
+            Effect(Opcode::SharedAtomic, Type::U32, {addr, p.bits}, AtomOr);
+            return true;
+        }
         const u32 n = size == 4 ? 1 : size == 5 ? 2 : 4, rs = insn_.rd;
         if (n > 1 && rs != 255 && rs % n) return Unsupported("STS from a misaligned register");
         for (u32 k = 0; k < n; ++k)
-            Emit(Opcode::StoreShared, Type::Void, {k ? Emit(Opcode::IAdd, Type::U32, {addr, ImmU(4 * k)}) : addr, rs == 255 ? ImmU(0) : Reg(rs + k)});
+            Effect(Opcode::StoreShared, Type::Void, {k ? Emit(Opcode::IAdd, Type::U32, {addr, ImmU(4 * k)}) : addr, rs == 255 ? ImmU(0) : Reg(rs + k)});
         return true;
     }
     bool Atoms() {
         if (!SharedCommon()) return false;
-        if (guard_) return Unsupported("predicated ATOMS");
         const u32 op = insn_.Bits(52, 4), type = insn_.Bits(28, 2); // (nouveau writes 3 bits; bit 30 is the offset's lowest, as envydis decodes it)
         if (type > 1) return Unsupported("ATOMS on 64 bits");
         u32 aop;
@@ -1227,14 +1524,27 @@ public:
         case 6: aop = AtomOr; break;
         case 7: aop = AtomXor; break;
         case 8: aop = AtomExch; break;
-        default: return Unsupported("ATOMS operation " + std::to_string(op) + " (increment and decrement wrap)");
+        case 3: aop = AtomInc; break;
+        case 4: aop = AtomDec; break;
+        default: return Unsupported("ATOMS operation " + std::to_string(op));
         }
         const u32 off = static_cast<u32>(static_cast<i32>(insn_.Bits(30, 22) << 10) >> 10) * 4;
         u32 addr = ImmU(off);
         if (insn_.ra != 255) addr = Emit(Opcode::IAdd, Type::U32, {Reg(insn_.ra), addr});
         const u32 rb = insn_.Bits(20, 8); // the value register (the decoder's rb is set for other forms)
-        const u32 old = Emit(Opcode::SharedAtomic, Type::U32, {addr, rb == 255 ? ImmU(0) : Reg(rb)}, aop);
+        const u32 old = Effect(Opcode::SharedAtomic, Type::U32, {addr, rb == 255 ? ImmU(0) : Reg(rb)}, aop);
         SetReg(insn_.rd, old);
+        return true;
+    }
+
+    bool AtomsCompareSwap() {
+        if (!SharedCommon()) return false;
+        if (insn_.Bit(52)) return Unsupported("a 64-bit compare-and-swap");
+        if (insn_.Bits(53, 2) == 3) return Unsupported("mode 3"); // CAST, CAST.SPIN, CAS: each one compare-and-swap here
+        const u32 off = static_cast<u32>(static_cast<i32>(insn_.Bits(30, 22) << 10) >> 10) * 4, rb = insn_.Bits(20, 8);
+        u32 addr = ImmU(off);
+        if (insn_.ra != 255) addr = U(Opcode::IAdd, {Reg(insn_.ra), addr});
+        SetReg(insn_.rd, Effect(Opcode::SharedAtomic, Type::U32, {addr, Reg(rb), Reg(rb == 255 ? 255 : rb + 1)}, AtomCas));
         return true;
     }
 
@@ -1279,7 +1589,6 @@ public:
         if (!LocalCommon()) return false;
         const u32 size = insn_.Bits(48, 3);
         if (size == 7) return Unsupported("STL size 7");
-        if (guard_) return Unsupported("predicated STL");
         const u32 addr = LocalAddress();
         const u32 rs = insn_.rd;
         if (size >= 4) {
@@ -1287,7 +1596,7 @@ public:
             if (n > 1 && rs != 255 && rs % n) return Unsupported("STL from a misaligned register");
             for (u32 k = 0; k < n; ++k) {
                 const u32 a = k ? Emit(Opcode::IAdd, Type::U32, {addr, ImmU(4 * k)}) : addr;
-                Emit(Opcode::StoreLocal, Type::Void, {a, rs == 255 ? ImmU(0) : Reg(rs + k)});
+                Effect(Opcode::StoreLocal, Type::Void, {a, rs == 255 ? ImmU(0) : Reg(rs + k)});
             }
             return true;
         }
@@ -1298,7 +1607,7 @@ public:
         const u32 mask = Emit(Opcode::Shl, Type::U32, {ImmU(half ? 0xFFFFu : 0xFFu), sh});
         const u32 val = Emit(Opcode::Shl, Type::U32, {Emit(Opcode::And, Type::U32, {Reg(rs), ImmU(half ? 0xFFFFu : 0xFFu)}), sh});
         const u32 merged = Emit(Opcode::Or, Type::U32, {Emit(Opcode::And, Type::U32, {w, Emit(Opcode::Not, Type::U32, {mask})}), val});
-        Emit(Opcode::StoreLocal, Type::Void, {addr, merged});
+        Effect(Opcode::StoreLocal, Type::Void, {addr, merged});
         return true;
     }
     bool S2r() {
@@ -1469,7 +1778,6 @@ public:
     }
     bool Out() {
         if (Stage() != ShaderType::Geometry) return Unsupported("OUT outside a geometry shader");
-        if (guard_) return Unsupported("predicated OUT");
         u32 stream;
         if (insn_.form == Form::Imm) stream = insn_.imm;
         else if (insn_.form == Form::Reg && insn_.rb == 255) stream = 0;
@@ -1477,8 +1785,8 @@ public:
         if (stream != 0) return Unsupported("geometry output stream " + std::to_string(stream));
         const u32 mode = insn_.Bits(39, 2); // 1 emit, 2 cut, 3 emit then cut
         if (mode == 0) return Unsupported("OUT mode 0");
-        if (mode & 1) Emit(Opcode::EmitVertex, Type::Void, {}, stream);
-        if (mode & 2) Emit(Opcode::EndPrimitive, Type::Void, {}, stream);
+        if (mode & 1) Effect(Opcode::EmitVertex, Type::Void, {}, stream);
+        if (mode & 2) Effect(Opcode::EndPrimitive, Type::Void, {}, stream);
         SetReg(insn_.rd, Emit(Opcode::IAdd, Type::U32, {Reg(insn_.ra), ImmU(1)})); // the next handle
         return true;
     }
@@ -1536,25 +1844,43 @@ public:
         SetReg(insn_.rd, Emit(sign ? Opcode::ShrS : Opcode::ShrU, Type::U32, {up, ImmU(half ? 16u : 24u)}));
         return true;
     }
+    // A value of 8 or 16 bits stored into its aligned word: the word's other bits, and the value in place.
+    struct SmallStore { u32 keep, bits; };
+    SmallStore Small(u32 addr, u32 value, bool half) {
+        const u32 sh = U(Opcode::Shl, {U(Opcode::And, {addr, ImmU(half ? 2u : 3u)}), ImmU(3)}), all = ImmU(half ? 0xFFFFu : 0xFFu);
+        return {U(Opcode::Not, {U(Opcode::Shl, {all, sh})}), U(Opcode::Shl, {U(Opcode::And, {value, all}), sh})};
+    }
+    u32 SmallLoad(u32 word, u32 addr, bool half, bool sign) {
+        const u32 sh = U(Opcode::Shl, {U(Opcode::And, {addr, ImmU(half ? 2u : 3u)}), ImmU(3)});
+        const u32 up = U(Opcode::Shl, {word, U(Opcode::IAdd, {ImmU(half ? 16u : 24u), U(Opcode::INeg, {sh})})});
+        return U(sign ? Opcode::ShrS : Opcode::ShrU, {up, ImmU(half ? 16u : 24u)});
+    }
     bool Stg() {
-        if (guard_) return Unsupported("predicated STG");
         if (insn_.ra != 255 && insn_.Bit(45) && insn_.ra % 2) return Unsupported("64-bit address in a misaligned register pair");
         const u32 size = insn_.Bits(48, 3);
-        if (size < 4) return Unsupported("8- and 16-bit global stores (not atomic with their neighbours in SPIR-V)");
         if (size == 7) return Unsupported("STG size 7");
         const auto a = GlobalAddress(20, 24, insn_.Bit(45));
+        if (size < 4) { // 8 or 16 bits: cleared, then set, by two atomics, so that neighbours other threads write are kept
+            const SmallStore p = Small(a.first, Reg(insn_.rd), size >= 2);
+            Effect(Opcode::GlobalAtomic, Type::U32, {a.first, a.second, p.keep}, AtomAnd);
+            Effect(Opcode::GlobalAtomic, Type::U32, {a.first, a.second, p.bits}, AtomOr);
+            return true;
+        }
         const u32 n = size == 4 ? 1 : size == 5 ? 2 : 4, rs = insn_.rd;
         if (n > 1 && rs != 255 && rs % n) return Unsupported("STG from a misaligned register");
         for (u32 k = 0; k < n; ++k) {
             const auto ak = Offset4(a, k);
-            Emit(Opcode::GlobalStore, Type::Void, {ak.first, ak.second, rs == 255 ? ImmU(0) : Reg(rs + k)});
+            Effect(Opcode::GlobalStore, Type::Void, {ak.first, ak.second, rs == 255 ? ImmU(0) : Reg(rs + k)});
         }
         return true;
     }
     bool AtomOp(u32 op, u32 size, u32& out) {
         // op: 0 add, 1 min, 2 max, 3 inc, 4 dec, 5 and, 6 or, 7 xor, 8 exch; size: 0 u32, 1 s32
+        if (size == 3 && op == 0) { out = AtomFAdd; return true; } // F32, .FTZ.RN: denormals are kept here
         if (size > 1) return Unsupported("atomic of size " + std::to_string(size) + " (64-bit, float or 128-bit)");
         switch (op) {
+        case 3: out = AtomInc; return true;
+        case 4: out = AtomDec; return true;
         case 0: out = AtomAdd; return true;
         case 1: out = size ? AtomSMin : AtomUMin; return true;
         case 2: out = size ? AtomSMax : AtomUMax; return true;
@@ -1562,26 +1888,33 @@ public:
         case 6: out = AtomOr; return true;
         case 7: out = AtomXor; return true;
         case 8: out = AtomExch; return true;
-        default: return Unsupported("atomic operation " + std::to_string(op) + " (INC/DEC/SAFEADD)");
+        default: return Unsupported("atomic operation " + std::to_string(op) + " (SAFEADD)");
         }
     }
     bool Atom() {
-        if (guard_) return Unsupported("predicated ATOM");
         if (insn_.ra != 255 && insn_.Bit(48) && insn_.ra % 2) return Unsupported("64-bit address in a misaligned register pair");
         u32 op;
         if (!AtomOp(insn_.Bits(52, 4), insn_.Bits(49, 3), op)) return false;
         const auto a = GlobalAddress(28, 20, insn_.Bit(48));
-        const u32 old = Emit(Opcode::GlobalAtomic, Type::U32, {a.first, a.second, Reg(insn_.Bits(20, 8))}, op);
+        const u32 old = Effect(Opcode::GlobalAtomic, Type::U32, {a.first, a.second, Reg(insn_.Bits(20, 8))}, op);
         SetReg(insn_.rd, old);
         return true;
     }
+    // The comparand is the register in bits 27:20 and the new value the next one (nouveau's CAS pair).
+    bool AtomCompareSwap() {
+        if (insn_.Bit(49)) return Unsupported("a 64-bit compare-and-swap");
+        if (insn_.ra != 255 && insn_.Bit(48) && insn_.ra % 2) return Unsupported("64-bit address in a misaligned register pair");
+        const u32 rb = insn_.Bits(20, 8);
+        const auto a = GlobalAddress(28, 20, insn_.Bit(48));
+        SetReg(insn_.rd, Effect(Opcode::GlobalAtomic, Type::U32, {a.first, a.second, Reg(rb), Reg(rb == 255 ? 255 : rb + 1)}, AtomCas));
+        return true;
+    }
     bool Red() {
-        if (guard_) return Unsupported("predicated RED");
         if (insn_.ra != 255 && insn_.Bit(48) && insn_.ra % 2) return Unsupported("64-bit address in a misaligned register pair");
         u32 op;
         if (!AtomOp(insn_.Bits(23, 3), insn_.Bits(20, 3), op)) return false;
         const auto a = GlobalAddress(28, 20, insn_.Bit(48));
-        Emit(Opcode::GlobalAtomic, Type::U32, {a.first, a.second, Reg(insn_.Bits(0, 8))}, op);
+        Effect(Opcode::GlobalAtomic, Type::U32, {a.first, a.second, Reg(insn_.Bits(0, 8))}, op);
         return true;
     }
 
@@ -1676,6 +2009,25 @@ public:
         case Op::FSET: return Fset();
         case Op::ISET: return Iset();
         case Op::PSETP: return Psetp();
+        case Op::IADD3: return Iadd3();
+        case Op::IMUL: case Op::IMUL32I: return Imul();
+        case Op::IMAD32I: return Imad32i();
+        case Op::IMADSP: return Imadsp();
+        case Op::ISCADD32I: return Iscadd32i();
+        case Op::LEA: case Op::LEA_HI: return Lea();
+        case Op::SHF_L: case Op::SHF_R: return Shf();
+        case Op::PRMT: return Prmt();
+        case Op::ICMP: return SelectOnZero(false);
+        case Op::FCMP: return SelectOnZero(true);
+        case Op::FCHK: return Fchk();
+        case Op::P2R: return P2r();
+        case Op::R2P: return R2p();
+        case Op::PSET: return Pset();
+        case Op::CSET: return Cset(false);
+        case Op::CSETP: return Cset(true);
+        case Op::VOTE: return Vote();
+        case Op::MEMBAR: return Membar();
+        case Op::CCTL: case Op::CCTLL: case Op::CCTLT: return true; // cache control: memory is coherent
         case Op::DEPBAR: return true; // waits for outstanding loads: nothing to wait for in one thread
         case Op::ALD: return Ald();
         case Op::AST: return Ast();
@@ -1692,6 +2044,8 @@ public:
         case Op::LDS: return Lds();
         case Op::STS: return Sts();
         case Op::ATOMS: return Atoms();
+        case Op::ATOMS_CAS: return AtomsCompareSwap();
+        case Op::ATOM_CAS: return AtomCompareSwap();
         case Op::LDG: return Ldg();
         case Op::STG: return Stg();
         case Op::ATOM: return Atom();
@@ -1724,13 +2078,12 @@ public:
             const bool has_end_insn = b.end_kind != shader::Block::End::Fallthrough;
             rro_.clear();
             shfl_.clear();
-            carry_.reset();
             laneid_.clear();
             reg_value_.clear();
             for (size_t k = 0; k < b.insns.size(); ++k) {
                 offset_ = b.insns[k];
                 u64 w = 0;
-                read(offset_, w);
+                read(shader::CodeOffset(offset_), w);
                 insn_ = Decode(w);
                 if (insn_.pred == 7 && insn_.pred_not) continue; // never executes
                 if (has_end_insn && k + 1 == b.insns.size()) break; // the block's end, below
@@ -1751,6 +2104,10 @@ public:
             case shader::Block::End::CondJump: case shader::Block::End::CondExit: case shader::Block::End::CondKill:
                 offset_ = b.insns.back();
                 block_->cond = Pred(b.pred, b.pred_not);
+                if (b.cc != 0xF) {
+                    u32 w2 = 0;
+                    if (CcTest(b.cc, w2)) block_->cond = Emit(Opcode::LAnd, Type::U1, {block_->cond, w2});
+                }
                 break;
             default: break;
             }
@@ -1768,7 +2125,6 @@ private:
     std::map<u32, u32> rro_; // registers holding an RRO result in this block: 0 .SINCOS, 1 .EX2
     bool rro_read_ok_ = false;
     bool fmz_ = false;
-    std::optional<u32> carry_; // the carry flag (U1) as last written in this block
     std::set<u32> laneid_;     // tessellation evaluation: registers holding the lane id
     std::map<u32, u32> reg_value_; // register -> the IR value last written to it in this block (unguarded)
     u32 local_bytes_;          // local memory per thread (header, or the compute launch)
