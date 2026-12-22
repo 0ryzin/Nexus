@@ -28,8 +28,9 @@ int checks = 0, failures = 0;
 #define CHECK(c, ...) do { ++checks; if (!(c)) { ++failures; std::printf("FAIL %s:%d: ", __FILE__, __LINE__); std::printf(__VA_ARGS__); std::printf("\n"); } } while (0)
 
 constexpr u64 kCpu = 0x10000000, kSize = 8ull << 20, kGpu = 0x100000000, kAlias = 0x140000000;
-constexpr u64 kPrograms = 0x300000, kVerts = 0x310000, kCbuf = 0x320000, kTic = 0x330000, kTsc = 0x338000, kPush = 0x400000;
+constexpr u64 kPrograms = 0x300000, kVerts = 0x310000, kMesh = 0x340000, kMeshIndices = 0x360000, kCbuf = 0x320000, kTic = 0x330000, kTsc = 0x338000, kPush = 0x400000;
 constexpr u64 kImagesEnd = 0x200000;
+constexpr u32 kMeshVertices = 300;
 u32 Fb(float f) { return std::bit_cast<u32>(f); }
 
 struct World {
@@ -143,6 +144,16 @@ int main(int argc, char** argv) {
         a.Put(0, noise.data(), kImagesEnd); b.Put(0, noise.data(), kImagesEnd);
     }
     World* both[2] = {&a, &b};
+    for (u32 m = 0; m < 3; ++m) { // meshes: small triangles all over
+        std::vector<float> v;
+        std::vector<u16> idx;
+        for (u32 k = 0; k < kMeshVertices + 8; ++k) {
+            const float x = pick(200) / 100.0f - 1, y = pick(200) / 100.0f - 1;
+            v.insert(v.end(), {x, y, pick(64) / 64.0f, 1, (x + 1) / 2, (y + 1) / 2, 0, 0});
+        }
+        for (u32 k = 0; k < kMeshVertices; ++k) idx.push_back(static_cast<u16>(pick(kMeshVertices)));
+        for (World* o : both) { o->Put(kMesh + m * 0x4000, v.data(), v.size() * 4); o->Put(kMeshIndices + m * 0x2000, idx.data(), idx.size() * 2); }
+    }
     std::string ga, gb;
     auto submit = [&](int op) {
         const bool ra = a.Submit(ga), rb = b.Submit(gb);
@@ -205,6 +216,31 @@ int main(int argc, char** argv) {
             verts = (verts + 96) % 0x9000;
             if (verts == 0) if (!submit(op)) break; // the vertices are used again
             if (alias_target) if (!submit(op)) break;
+        } else if (what < 77) { // a mesh of its own (large enough to be kept, gpu/vk/stream_cache.h), sometimes changed first
+            const u32 m = pick(3);
+            if (pick(4) == 0) {
+                if (!submit(op)) break;
+                for (u32 k = 0; k < 1 + pick(3); ++k) {
+                    const bool index = pick(2);
+                    const u32 at = pick(kMeshVertices), value = index ? pick(kMeshVertices) * 0x10001 : Fb(static_cast<float>(pick(200)) / 100 - 1);
+                    for (World* o : both) o->Put(index ? kMeshIndices + m * 0x2000 + at / 2 * 4 : kMesh + m * 0x4000 + at * 32, &value, 4);
+                }
+            }
+            const u32 count = pick(3) ? kMeshVertices : 3 * (1 + pick(kMeshVertices / 3)), base = pick(4) ? 0 : pick(8), instances = 1 + pick(3), tex = pick(tics) & ~1u;
+            for (World* o : both) {
+                const u64 at = kGpu + targets[0].at, va = kGpu + kMesh + m * 0x4000, ia = kGpu + kMeshIndices + m * 0x2000;
+                o->Inc(0x121C, {1}); o->Inc(0x0800, {u32(at >> 32), u32(at), 64, 64, 0xD5, 2 << 4});
+                o->Inc(0x1538, {0}); o->Inc(0x12CC, {0}); o->Inc(0x12E8, {0});
+                o->Inc(0x0A00, {Fb(32), Fb(32), Fb(1), Fb(32), Fb(32), Fb(0)});
+                o->Inc(0x0FF4, {64 << 16, 64 << 16});
+                o->Inc(0x238C, {0x0C, tex});
+                o->Inc(0x1C04, {u32(va >> 32), u32(va)});
+                o->Inc(0x1F00, {u32((va + 0x3FFF) >> 32), u32(va + 0x3FFF)});
+                o->Inc(0x17C8, {u32(ia >> 32), u32(ia), u32((ia + 0x1FFF) >> 32), u32(ia + 0x1FFF), 1});
+                o->Inc(0x1434, {base});
+                for (u32 k = 0; k < instances; ++k) { o->Inc(0x1618, {4u | (k ? 1u << 26 : 0u)}); o->Inc(0x17DC, {0, count}); o->Inc(0x1614, {0}); }
+                o->Inc(0x1434, {0});
+            }
         } else if (what < 80) {
             if (!submit(op)) break;
         } else if (what < 88) { // the CPU writes a few bytes
@@ -226,9 +262,10 @@ int main(int argc, char** argv) {
     if (!failures) compare(ops, 0, kImagesEnd, 0);
     const auto st = held_renderer->surface_cache().stats(), sf = flat_renderer->surface_cache().stats();
     const vk::TextureCache& tc = held_renderer->texture_cache();
-    std::printf("held: %llu write-backs (flat %llu), %llu device copies, %llu surfaces and %llu textures unchanged without a look; seed %u\n", (unsigned long long)st.write_backs, (unsigned long long)sf.write_backs,
-                (unsigned long long)st.copies, (unsigned long long)st.watched, (unsigned long long)tc.watched, seed);
-    if (ops >= 400) CHECK(st.copies > 10 && st.watched > 0 && tc.watched > 0 && st.write_backs < sf.write_backs, "the ways under test were taken");
+    std::printf("held: %llu write-backs (flat %llu), %llu device copies, %llu surfaces and %llu textures unchanged without a look; %llu mesh ranges copied and %llu reused; seed %u\n", (unsigned long long)st.write_backs, (unsigned long long)sf.write_backs,
+                (unsigned long long)st.copies, (unsigned long long)st.watched, (unsigned long long)tc.watched, (unsigned long long)held_renderer->stream_cache().copies,
+                (unsigned long long)held_renderer->stream_cache().reuses, seed);
+    if (ops >= 800) CHECK(st.copies > 10 && st.watched > 0 && tc.watched > 0 && held_renderer->stream_cache().reuses > 5 && st.write_backs < sf.write_backs, "the ways under test were taken");
     // the renderer goes first: what it still holds is written back, and memory works on without it
     b.gpu.renderer = a.gpu.renderer = nullptr;
     held_renderer.reset(); flat_renderer.reset();

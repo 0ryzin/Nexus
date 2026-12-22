@@ -11,8 +11,11 @@
 #include <vector>
 
 #include "gpu/block_linear.h"
+#include "gpu/gpu.h"
 #include "gpu/vk/presenter.h"
+#include "gpu/vk/renderer.h"
 #include "host/window.h"
+#include "memory/address_space.h"
 
 using namespace nexus;
 using namespace nexus::gpu;
@@ -53,8 +56,25 @@ int main() {
     ok = vk::ConvertFrame(f, out, ow, oh, why) && out[3] == 0xFF;
     pitch[3] = 0xFF;
     CHECK(ok, "an RGBX frame converted with alpha 1");
-    f.format = 1; f.transform = 4;
-    CHECK(!vk::ConvertFrame(f, out, ow, oh, why) && why.find("transform") != std::string::npos, "a transform refused: %s", why.c_str());
+    // transforms: mirrored left-right (1), top-bottom (2), a quarter turn clockwise after them (4), of a cropped frame
+    f.format = 1;
+    f.crop[0] = 8; f.crop[1] = 4; f.crop[2] = 24; f.crop[3] = 12; // 16x8
+    for (u32 tr = 0; tr < 8; ++tr) {
+        f.transform = tr;
+        ok = vk::ConvertFrame(f, out, ow, oh, why) && ow == (tr & 4 ? 8u : 16u) && oh == (tr & 4 ? 16u : 8u);
+        for (u32 y = 0; ok && y < 8; ++y)
+            for (u32 x = 0; x < 16; ++x) { // where the buffer's (x, y) must have gone
+                const u32 mx = tr & 1 ? 15 - x : x, my = tr & 2 ? 7 - y : y;
+                const u32 ox = tr & 4 ? 7 - my : mx, oy = tr & 4 ? mx : my; // clockwise: the top row becomes the right column
+                u32 v;
+                std::memcpy(&v, &out[(oy * ow + ox) * 4], 4);
+                ok &= v == Pattern(x + 8, y + 4);
+            }
+        CHECK(ok, "transform %u: %s", tr, why.c_str());
+    }
+    std::memset(f.crop, 0, sizeof f.crop);
+    f.transform = 8;
+    CHECK(!vk::ConvertFrame(f, out, ow, oh, why) && why.find("transform") != std::string::npos, "an unknown transform refused: %s", why.c_str());
     f.transform = 0; f.format = 4;
     CHECK(!vk::ConvertFrame(f, out, ow, oh, why) && why.find("pixel format") != std::string::npos, "an unsupported pixel format refused");
     f.format = 1;
@@ -133,6 +153,65 @@ int main() {
             return true;
         };
         CHECK(settle(half, px, letterbox), "a 64x16 BGRA frame shown between black bars (%s; pixel (5, 2) %08x, (5, 10) %08x)", why.c_str(), px.empty() ? 0 : px[2 * W + 5], px.empty() ? 0 : px[10 * W + 5]);
+        // a render target that is newer than guest memory: shown from the device's image, guest memory untouched
+        for (const u32 nv_format : {0xD5u, 0xD6u, 0xCFu}) { // A8B8G8R8, the same as sRGB (its bytes are shown), A8R8G8B8
+            constexpr u64 kCpu = 0x10000000, kGpu = 0x100000000, kPush = 0x10000;
+            auto memory = std::make_shared<mem::AddressSpace>();
+            memory->MapNew(kCpu, 0x20000, mem::PermRW);
+            vk::VulkanRenderer renderer(*dev);
+            Gpu gpu;
+            Channel ch;
+            ch.address_space = std::make_shared<AddressSpace>();
+            ch.address_space->Configure(0x20000, 0x1000000, 0x100000000, 1ull << 40);
+            ch.address_space->Reserve(0x20000, 0x20000, 0, true, kGpu);
+            ch.address_space->Map(memory, kCpu, 0x20000, 0x20000, 0, true, kGpu);
+            ch.classes = {0xB197};
+            gpu.AddChannel(&ch);
+            gpu.clock_ns = [] { return u64{1}; };
+            gpu.renderer = &renderer;
+            std::vector<u32> words;
+            auto inc = [&](u32 method, std::initializer_list<u32> d) { words.push_back((1u << 29) | (u32(d.size()) << 16) | (method / 4)); words.insert(words.end(), d); };
+            auto fb = [](float v) { u32 u; std::memcpy(&u, &v, 4); return u; };
+            auto rect = [&](u32 x, u32 y, u32 w, u32 h, float r, float g, float b) {
+                inc(0x0FF4, {w << 16 | x, h << 16 | y});
+                inc(0x0D80, {fb(r), fb(g), fb(b), fb(1)});
+                inc(0x19D0, {0x3C});
+            };
+            inc(0, {0xB197});
+            inc(0x121C, {1});
+            inc(0x0800, {u32(kGpu >> 32), u32(kGpu), W, H, nv_format, 2u << 4});
+            rect(0, 0, W, H, 0, 0, 1);
+            rect(0, 0, 16, 8, 1, 0, 0);    // red at the top left
+            rect(48, 24, 16, 8, 0, 1, 0);  // green at the bottom right
+            memory->Write(kCpu + kPush, words.data(), words.size() * 4);
+            GpfifoEntry e;
+            e.raw = ((kGpu + kPush) & 0xFFFFFFFC) | (((kGpu + kPush) >> 32) << 32) | (u64{words.size()} << 42);
+            std::string gap;
+            CHECK(gpu.Submit(ch, {e}, false, gap) && gpu.Run(gap) && gap.empty(), "clears: %s", gap.c_str());
+            for (u32 tr = 0; tr < 4; ++tr) {
+                vk::GuestFrame g;
+                g.width = W; g.height = H; g.pitch = W * 4; g.format = nv_format == 0xCF ? 5 : 1; g.layout = 3; g.block_height_log2 = 2; g.transform = tr;
+                CHECK(renderer.FindFrame(*memory, kCpu, g) && g.image, "the frame found on the device");
+                const u64 before = presenter->from_device();
+                auto corners = [&](const std::vector<u32>& p) {
+                    for (u32 y = 0; y < H; ++y)
+                        for (u32 x = 0; x < W; ++x) {
+                            const u32 sx = tr & 1 ? W - 1 - x : x, sy = tr & 2 ? H - 1 - y : y;
+                            const u32 want = sx < 16 && sy < 8 ? 0xFF0000FFu : sx >= 48 && sy >= 24 ? 0xFF00FF00u : 0xFFFF0000u;
+                            if (p[y * W + x] != want) return false;
+                        }
+                    return true;
+                };
+                CHECK(settle(g, px, corners) && presenter->from_device() > before, "format %02x, transform %u, from the device's image (%s; pixel (2, 2) %08x)", nv_format, tr, why.c_str(), px.empty() ? 0 : px[2 * W + 2]);
+            }
+            CHECK(renderer.surface_cache().stats().write_backs == 0, "nothing was written back for it");
+            u32 first = 0;
+            memory->Read(kCpu, &first, 4, Access::Read);
+            CHECK(first == (nv_format == 0xCF ? 0xFFFF0000u : 0xFF0000FFu), "the CPU then reads the picture (%08x)", first);
+            vk::GuestFrame g;
+            g.width = W; g.height = H; g.pitch = W * 4; g.format = 1; g.layout = 3; g.block_height_log2 = 2;
+            CHECK(!renderer.FindFrame(*memory, kCpu, g), "written back: guest memory is shown");
+        }
     } else {
         for (int i = 0; i < 3; ++i) CHECK(presenter->Present(f).empty(), "a frame presented");
     }

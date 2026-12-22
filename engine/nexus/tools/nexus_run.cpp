@@ -28,6 +28,7 @@
 #include "gpu/vk/disk_cache.h"
 #include "gpu/vk/presenter.h"
 #include "gpu/vk/renderer.h"
+#include "horizon/present_vk.h"
 #include "host/window.h"
 #include "runtime/runtime.h"
 
@@ -37,7 +38,7 @@ namespace {
 // (BGRA_8888); NvLayout 1 (pitch) and 3 (block-linear, the buffer's block height). Others are
 // reported and skipped.
 void WriteFrame(const std::string& dir, const nexus::horizon::PresentedFrame& f) {
-    if ((f.format != 1 && f.format != 2 && f.format != 5) || (f.layout != 1 && f.layout != 3) || f.data.empty()) {
+    if ((f.format != 1 && f.format != 2 && f.format != 5) || (f.layout != 1 && f.layout != 3) || f.Data().empty()) {
         std::fprintf(stderr, "nexus_run: frame %llu not written (format %u, layout %u)\n", (unsigned long long)f.frame, f.format, f.layout);
         return;
     }
@@ -46,8 +47,8 @@ void WriteFrame(const std::string& dir, const nexus::horizon::PresentedFrame& f)
     for (nexus::u32 y = 0; y < f.height; ++y)
         for (nexus::u32 x = 0; x < f.width; ++x) {
             const nexus::u64 o = f.layout == 3 ? bl.Offset(x * 4, y) : nexus::u64{y} * f.pitch + x * 4;
-            if (o + 4 > f.data.size()) { out.append(3, '\0'); continue; }
-            const nexus::u8* p = &f.data[o];
+            if (o + 4 > f.Data().size()) { out.append(3, '\0'); continue; }
+            const nexus::u8* p = &f.Data()[o];
             if (f.format == 5) { out += char(p[2]); out += char(p[1]); out += char(p[0]); }
             else { out += char(p[0]); out += char(p[1]); out += char(p[2]); }
         }
@@ -130,16 +131,11 @@ int main(int argc, char** argv) {
     }
     if (!frames_dir.empty()) std::filesystem::create_directories(frames_dir);
     if (!frames_dir.empty() || show) {
-        opt.present = [frames_dir, &presenter, &window](const nexus::horizon::PresentedFrame& f) {
+        opt.present = [frames_dir, &presenter, &renderer, &window](const nexus::horizon::PresentedFrame& f) {
             if (!frames_dir.empty()) WriteFrame(frames_dir, f);
             if (!presenter) return;
-            nexus::gpu::vk::GuestFrame g;
-            g.width = f.width; g.height = f.height; g.pitch = f.pitch; g.format = f.format; g.layout = f.layout;
-            g.block_height_log2 = f.block_height_log2; g.transform = f.transform;
-            for (int i = 0; i < 4; ++i) g.crop[i] = f.crop[i];
-            g.data = f.data.data(); g.size = f.data.size();
             static std::string last;
-            if (std::string e = presenter->Present(g); !e.empty() && e != last) { std::fprintf(stderr, "nexus_run: %s\n", e.c_str()); last = e; }
+            if (std::string e = presenter->Present(nexus::horizon::ForDisplay(f, renderer.get())); !e.empty() && e != last) { std::fprintf(stderr, "nexus_run: %s\n", e.c_str()); last = e; }
             if (!window->Poll()) {
                 std::fprintf(stderr, "nexus_run: window closed after %llu frames\n", (unsigned long long)presenter->presented());
                 std::fflush(stdout);

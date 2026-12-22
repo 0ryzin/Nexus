@@ -57,6 +57,21 @@ const char* MethodNameOf(u32 cls, u32 m) {
     }
 }
 
+namespace {
+// What a class's method does when no engine code handles it: looked up once per class, not per write.
+enum class Plain : u8 { State, NoEffect, Unnamed, Acts };
+bool NoEffect(const char* n);
+bool IsState(const char* n);
+std::vector<Plain> PlainMethods(u32 cls) {
+    std::vector<Plain> t(0x1000);
+    for (u32 i = 0; i < t.size(); ++i) {
+        const char* n = MethodNameOf(cls, i * 4);
+        t[i] = !std::strcmp(n, "?") ? Plain::Unnamed : IsState(n) ? Plain::State : NoEffect(n) ? Plain::NoEffect : Plain::Acts;
+    }
+    return t;
+}
+} // namespace
+
 // ---------------- semaphores ----------------
 namespace semaphore {
 bool Reduce(AddressSpace& as, u64 addr, u32 payload, u32 op, bool is_signed) {
@@ -419,13 +434,43 @@ public:
         if (const Exec e = FlushMacro(c); e != Exec::Done) return e;
         return Method(m, v, c);
     }
-    Exec EndOfSegment(Ctx& c) override { return FlushMacro(c); }
+    Exec EndOfSegment(Ctx& c) override {
+        if (const Exec e = FlushMacro(c); e != Exec::Done) return e;
+        return FlushDraw(c);
+    }
 
 private:
+    inline static const std::vector<Plain> kPlain = PlainMethods(0xB197);
+
+    // Instances of one draw arrive as draws of their own (BEGIN_INSTANCE_ID, usually from a macro's loop). A
+    // draw of instance 0 is held back until something else happens; the same draw with the next instance number,
+    // and no change of state between, joins it, and the renderer gets one draw with many instances.
+    struct HeldDraw { u32 topology = 0, first = 0, count = 0, index_size = 0, instances = 0; } held_;
+    static bool OnlyDraws(u32 m) { // methods that say what to draw, and change nothing the renderer reads
+        return m == 0x1618 || m == 0x1614 || m == 0xD74 || m == 0xD78 || m == 0x17DC || m == 0x17E0 || m == 0x1214 || m == 0x1218 || (m >= 0x17E4 && m <= 0x17F8);
+    }
+    Exec FlushDraw(Ctx& c) {
+        if (!held_.instances) return Exec::Done;
+        const HeldDraw h = held_;
+        held_.instances = 0;
+        return Draw(h.topology, h.first, h.count, c, h.index_size, nullptr, 0, h.instances);
+    }
+    Exec QueueDraw(u32 topology, u32 first, u32 count, Ctx& c, u32 index_size) {
+        if (held_.instances && held_.instances == instance_ && held_.topology == topology && held_.first == first && held_.count == count && held_.index_size == index_size &&
+            held_.instances < 0x10000) {
+            ++held_.instances;
+            return Exec::Done;
+        }
+        if (const Exec e = FlushDraw(c); e != Exec::Done) return e;
+        if (instance_ != 0 || (regs_[0x0744 / 4] & 1)) return Draw(topology, first, count, c, index_size, nullptr, instance_, 1); // (transform feedback counts each)
+        held_ = {topology, first, count, index_size, 1};
+        return Exec::Done;
+    }
+
     // A draw: reads the enabled pipeline stages' programs from GPU memory (SET_PROGRAM_REGION_A/B +
     // SET_PIPELINE_PROGRAM(j): the 80-byte header, then the code), compiles them through the
     // shader cache and hands the draw to the renderer.
-    Exec Draw(u32 topology, u32 first, u32 count, Ctx& c, u32 index_size = 0, const std::vector<u32>* inline_indices = nullptr) {
+    Exec Draw(u32 topology, u32 first, u32 count, Ctx& c, u32 index_size, const std::vector<u32>* inline_indices, u32 instance, u32 instances) {
         bool on;
         if (const Exec e = RenderEnabled(regs_, 0x1550, 0x1944, c, on); e != Exec::Done || !on) return e;
         DrawCall d;
@@ -439,7 +484,8 @@ private:
             d.index_limit = (u64{regs_[0x17D0 / 4] & 0xFF} << 32) | regs_[0x17D4 / 4];   // SET_INDEX_BUFFER_C/D
             d.inline_indices = inline_indices;
         }
-        d.instance = instance_;
+        d.instance = instance;
+        d.instance_count = instances;
         const bool feedback = regs_[0x0744 / 4] & 1; // SET_STREAM_OUTPUT
         d.feedback_offset = feedback_offset_.data();
         d.regs = regs_.data();
@@ -583,6 +629,8 @@ private:
             if (shadow_mode_ <= 1) shadow_[m / 4] = v;
             else if (shadow_mode_ == 3) v = shadow_[m / 4];
         }
+        if (held_.instances && !OnlyDraws(m) && !(regs_[m / 4] == v && kPlain[m / 4] == Plain::State))
+            if (const Exec e = FlushDraw(c); e != Exec::Done) return e;
         regs_[m / 4] = v;
         switch (m) {
         case 0x114: mme_ptr_ = v; return Exec::Done;                                              // LOAD_MME_INSTRUCTION_RAM_POINTER
@@ -634,20 +682,23 @@ private:
             in_draw_ = false;
             if (!inline_.empty()) {
                 if (!ranges_.empty()) return c.Gap("vertex arrays and inline indices in one BEGIN/END");
-                return Draw(topology_, 0, static_cast<u32>(inline_.size()), c, 4, &inline_);
+                {
+                    if (const Exec e = FlushDraw(c); e != Exec::Done) return e;
+                    return Draw(topology_, 0, static_cast<u32>(inline_.size()), c, 4, &inline_, instance_, 1);
+                }
             }
             for (const Range& r : ranges_)
-                if (const Exec e = Draw(topology_, r.first, r.count, c, r.index_size); e != Exec::Done) return e;
+                if (const Exec e = QueueDraw(topology_, r.first, r.count, c, r.index_size); e != Exec::Done) return e;
             return Exec::Done;
         }
         case 0x1214: case 0x1218: // DRAW_VERTEX_ARRAY_BEGIN_END_INSTANCE_FIRST / _SUBSEQUENT: START 15:0, COUNT 27:16, TOPOLOGY 31:28
             instance_ = m == 0x1214 ? 0 : instance_ + 1;
-            return Draw(Bits(v, 31, 28), Bits(v, 15, 0), Bits(v, 27, 16), c);
+            return QueueDraw(Bits(v, 31, 28), Bits(v, 15, 0), Bits(v, 27, 16), c, 0);
         // DRAW_INDEX_BUFFER{32,16,8}_BEGIN_END_INSTANCE_FIRST / _SUBSEQUENT: FIRST 15:0, COUNT 27:16, TOPOLOGY 31:28
         case 0x17E4: case 0x17E8: case 0x17EC: case 0x17F0: case 0x17F4: case 0x17F8: {
             instance_ = m <= 0x17EC ? 0 : instance_ + 1;
             static const u32 kSize[3] = {4, 2, 1};
-            return Draw(Bits(v, 31, 28), Bits(v, 15, 0), Bits(v, 27, 16), c, kSize[((m - 0x17E4) / 4) % 3]);
+            return QueueDraw(Bits(v, 31, 28), Bits(v, 15, 0), Bits(v, 27, 16), c, kSize[((m - 0x17E4) / 4) % 3]);
         }
         default: break;
         }
@@ -691,9 +742,8 @@ private:
             return Exec::Done;
         }
         if (i2m_.Handles(m)) return i2m_.Write(m, v, regs_, c);
+        if (kPlain[m / 4] != Plain::Acts) return Exec::Done; // (a register the header does not name: recorded)
         const char* name = MethodNameOf(0xB197, m);
-        if (IsState(name) || NoEffect(name)) return Exec::Done;
-        if (!std::strcmp(name, "?")) return Exec::Done; // a register the header does not name: recorded
         return c.Gap(std::string("3D method ") + name + " (" + Hex(m) + "): drawing and the other 3D operations need the renderer");
     }
 
@@ -799,8 +849,9 @@ public:
         if (m / 4 >= regs_.size()) return c.Gap("GPU channel error: inline-to-memory method " + Hex(m));
         regs_[m / 4] = v;
         if (i2m_.Handles(m)) return i2m_.Write(m, v, regs_, c);
+        static const std::vector<Plain> kPlain = PlainMethods(0xA140);
+        if (m / 4 >= kPlain.size() || kPlain[m / 4] != Plain::Acts) return Exec::Done;
         const char* name = MethodNameOf(0xA140, m);
-        if (IsState(name) || NoEffect(name) || !std::strcmp(name, "?")) return Exec::Done;
         return c.Gap(std::string("inline-to-memory method ") + name + " (" + Hex(m) + ")");
     }
 
@@ -823,8 +874,9 @@ public:
             if (const Exec e = RenderEnabled(regs_, 0x1550, 0x1944, c, on); e != Exec::Done || !on) return e;
             return Launch(c);
         }
+        static const std::vector<Plain> kPlain = PlainMethods(0xB1C0);
+        if (m / 4 >= kPlain.size() || kPlain[m / 4] != Plain::Acts) return Exec::Done;
         const char* name = MethodNameOf(0xB1C0, m);
-        if (IsState(name) || NoEffect(name) || !std::strcmp(name, "?")) return Exec::Done;
         return c.Gap(std::string("compute method ") + name + " (" + Hex(m) + ")");
     }
 
@@ -927,8 +979,9 @@ public:
             if (const Exec e = RenderEnabled(regs_, 0x0264, 0x02DC, c, on); e != Exec::Done || !on) return e;
             return Copy(c);
         }
+        static const std::vector<Plain> kPlain = PlainMethods(0x902D);
+        if (m / 4 >= kPlain.size() || kPlain[m / 4] != Plain::Acts) return Exec::Done;
         const char* name = MethodNameOf(0x902D, m);
-        if (IsState(name) || NoEffect(name) || !std::strcmp(name, "?")) return Exec::Done;
         return c.Gap(std::string("2D method ") + name + " (" + Hex(m) + ")");
     }
 
@@ -1177,8 +1230,9 @@ public:
             if (const Exec e = RenderEnabled(regs_, 0x0254, 0, c, on); e != Exec::Done || !on) return e; // (it has no override)
             return Launch(v, c);
         }
+        static const std::vector<Plain> kPlain = PlainMethods(0xB0B5);
+        if (m / 4 >= kPlain.size() || kPlain[m / 4] != Plain::Acts) return Exec::Done;
         const char* name = MethodNameOf(0xB0B5, m);
-        if (IsState(name) || NoEffect(name) || !std::strcmp(name, "?")) return Exec::Done;
         if (!std::strncmp(name, "OFFSET_", 7) || !std::strncmp(name, "PITCH_", 6) || !std::strcmp(name, "LINE_LENGTH_IN") || !std::strcmp(name, "LINE_COUNT"))
             return Exec::Done; // copy parameters
         return c.Gap(std::string("copy method ") + name + " (" + Hex(m) + ")");

@@ -22,6 +22,7 @@
 #include "audio/core.h"
 #include "gpu/vk/presenter.h"
 #include "gpu/vk/renderer.h"
+#include "horizon/present_vk.h"
 #include "host/window.h"
 #include "runtime/runtime.h"
 #include "shader_programs.h"
@@ -101,21 +102,17 @@ u64 g_window_frames = 0, g_window_bad = 0;
 std::string g_window_error;
 
 void ShowInWindow(const horizon::PresentedFrame& f) {
-    gpu::vk::GuestFrame gf;
-    gf.width = f.width; gf.height = f.height; gf.pitch = f.pitch; gf.format = f.format; gf.layout = f.layout;
-    gf.block_height_log2 = f.block_height_log2; gf.transform = f.transform;
-    for (int i = 0; i < 4; ++i) gf.crop[i] = f.crop[i];
-    gf.data = f.data.data(); gf.size = f.data.size();
+    gpu::vk::GuestFrame gf = horizon::ForDisplay(f, g_vk_renderer.get()); // the way games' frames take
     std::vector<u8> want;
     u32 w = 0, h = 0;
     std::string why;
-    if (!gpu::vk::ConvertFrame(gf, want, w, h, why)) { g_window_error = why; ++g_window_bad; return; }
+    if (!gpu::vk::ConvertFrame(horizon::WithPixels(f), want, w, h, why)) { g_window_error = why; ++g_window_bad; return; }
     // the window system shows a presented image a moment later (FIFO), so present again and read
     // back until it shows (at most about a second)
     std::string last;
     for (int attempt = 0; attempt < 50; ++attempt) {
         if (attempt % 10 == 0)
-            if (std::string e = g_presenter->Present(gf); !e.empty()) { g_window_error = e; ++g_window_bad; return; }
+            if (std::string e = g_presenter->Present(attempt < 20 ? gf : horizon::WithPixels(f)); !e.empty()) { g_window_error = e; ++g_window_bad; return; }
         g_window->Poll();
         std::vector<u32> got;
         u32 gw = 0, gh = 0;
@@ -184,8 +181,10 @@ struct World {
         cfg->control.resize(0x4000);
         std::memcpy(cfg->control.data() + 0x3060, "3.2.1", 6);
         cfg->present = [this](const horizon::PresentedFrame& f) {
+            if (g_presenter) ShowInWindow(f); // first: reading the pixels makes the renderer write them back
+            f.Data();                         // (read now: the memory changes later)
             frames.push_back(f);
-            if (g_presenter) ShowInWindow(f);
+            frames.back().memory = nullptr;
         };
         std::string why;
         gpu::vk::DeviceOptions dopt;
@@ -291,8 +290,8 @@ int nx_frame(u64 i, u64* layer, u32* w, u32* h, u32* layout, u32* pitch, u8* fir
     if (i >= g->frames.size()) return 0;
     const auto& f = g->frames[i];
     *layer = f.layer; *w = f.width; *h = f.height; *layout = f.layout; *pitch = f.pitch;
-    if (f.data.size() < n) return 0;
-    std::memcpy(first, f.data.data(), n);
+    if (f.Data().size() < n) return 0;
+    std::memcpy(first, f.Data().data(), n);
     return 1;
 }
 void nx_advance_ms(u64 ms) { g->k.AdvanceTime(ms * 19200); }

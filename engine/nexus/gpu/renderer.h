@@ -39,7 +39,8 @@ struct DrawCall {
     u64 index_address = 0, index_limit = 0; // SET_INDEX_BUFFER_A/B and C/D (the last byte that may be read)
     const std::vector<u32>* inline_indices = nullptr; // DRAW_INLINE_INDEX*: the indices themselves (index_size 4)
     u32* feedback_offset = nullptr; // transform feedback: how many bytes each of the four buffers holds; the draw adds to it
-    u32 instance = 0;          // instance id of this draw (BEGIN_INSTANCE_ID first/subsequent)
+    u32 instance = 0;          // instance id of this draw's first instance (BEGIN_INSTANCE_ID first/subsequent)
+    u32 instance_count = 1;
     std::array<DrawStage, 6> stages{}; // pipeline slots: 0 vertex A, 1 vertex B, 2 tessellation init,
                                        // 3 tessellation, 4 geometry, 5 pixel
     const u32* regs = nullptr;         // the 3D engine's method registers (0x1000 words), valid during Draw:

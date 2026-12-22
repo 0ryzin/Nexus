@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Shows presented guest frames in a host window through a Vulkan swapchain. Original NEXUS code.
 //
-// A guest frame (the display's buffer, as nvnflinger hands it over) is converted on the CPU to
-// RGBA8 rows: Android pixel formats 1 (RGBA_8888), 2 (RGBX_8888, alpha 1) and 5 (BGRA_8888), NvLayout
-// 1 (pitch) or 3 (block-linear with the buffer's block height), cropped to the buffer's crop
-// rectangle. It is then copied to an image and blitted to the swapchain image, scaled to fit the
-// window with its aspect ratio kept (black around it), with linear filtering where the device
-// supports it. The swapchain uses FIFO presentation (always available: the display's refresh) and
-// a UNORM format, so the guest's bytes reach the window unchanged. Other formats, layouts and
-// transforms (flips, rotations) are refused by name.
+// A guest frame (the display's buffer, as nvnflinger hands it over) in Android pixel format 1 (RGBA_8888),
+// 2 (RGBX_8888, alpha 1) or 5 (BGRA_8888), NvLayout 1 (pitch) or 3 (block-linear with the buffer's block
+// height), cropped to the buffer's crop rectangle and turned as its transform says (flips, then a quarter
+// turn clockwise). When the renderer has it as an image (VulkanRenderer::FindFrame), it is copied from there on
+// the device; otherwise it is converted on the CPU to RGBA8 rows and uploaded. Then it is blitted to the
+// swapchain image, scaled to fit the window with its aspect ratio kept (black around it), with linear
+// filtering where the device supports it. The swapchain uses FIFO presentation (always available: the
+// display's refresh) and a UNORM format, so the guest's bytes reach the window unchanged. Other formats and
+// layouts are refused by name.
 #pragma once
 
 #include <string>
@@ -26,8 +27,14 @@ struct GuestFrame {
     u32 block_height_log2 = 0;
     i32 crop[4] = {};          // left, top, right, bottom (0s: whole buffer)
     u32 transform = 0;         // NATIVE_WINDOW_TRANSFORM_* (0: none)
-    const u8* data = nullptr;
+    const u8* data = nullptr; // not needed with `image`
     size_t size = 0;
+    // the frame on the device, instead: layer `layer` of an image in `image_layout`, whose texels have the
+    // guest's four bytes (any format), whole buffer; and what uses it between operations
+    VkImage image = VK_NULL_HANDLE;
+    u32 layer = 0;
+    VkImageLayout image_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkAccessFlags image_access = 0;
 };
 
 // The frame as RGBA8 rows (out_w x out_h); false with `why` when it cannot be shown.
@@ -43,13 +50,14 @@ public:
 
     std::string Present(const GuestFrame& f);
     u64 presented() const { return presented_; }
+    u64 from_device() const { return from_device_; } // of those, without the CPU
 
 private:
     Presenter(Device& dev, host::Window& w) : dev_(dev), window_(w) {}
     std::string Init();
     std::string CreateSwapchain();
     void DestroySwapchain();
-    std::string EnsureSource(u32 w, u32 h);
+    std::string EnsureSource(u32 w, u32 h, VkFormat format);
 
     Device& dev_;
     host::Window& window_;
@@ -61,6 +69,8 @@ private:
     VkImage src_ = VK_NULL_HANDLE;
     VkDeviceMemory src_memory_ = VK_NULL_HANDLE;
     u32 src_w_ = 0, src_h_ = 0;
+    VkFormat src_format_ = VK_FORMAT_UNDEFINED;
+    u64 from_device_ = 0;
     bool linear_ = false;
     VkFence acquired_ = VK_NULL_HANDLE;
     bool stale_ = false;

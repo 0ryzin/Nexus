@@ -187,8 +187,9 @@ struct ViState {
         f.swap_interval = s.input.swap_interval;
         if (const gpu::NvMapObject* o = gpu->nvmap.Find(s.buffer.nvmap_id()); o && o->allocated && o->memory) {
             const u64 size = std::min<u64>(s.buffer.size(), o->size > s.buffer.offset() ? o->size - s.buffer.offset() : 0);
-            f.data.resize(static_cast<size_t>(size));
-            if (size && o->memory->Read(o->addr + s.buffer.offset(), f.data.data(), f.data.size(), Access::Read) != MemFault::None) f.data.clear();
+            f.memory = o->memory;
+            f.address = o->addr + s.buffer.offset();
+            f.size = size;
         }
         cfg->present(f);
     }

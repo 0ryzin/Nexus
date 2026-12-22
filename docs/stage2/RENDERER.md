@@ -322,6 +322,13 @@ The 3D engine now also passes the shader compiler the real types:
   on in the same render pass (`Device::RecordPass`), without a barrier. A new pass begins when the targets
   change, when a texture or a target has to be uploaded first, for transform feedback, and around a program
   that stores to guest memory (its stores are not ordered inside a pass).
+- **Instances (22 Dec 2026).** The guest sends each instance as a draw of its own (BEGIN_INSTANCE_ID). The 3D
+  engine holds a draw of instance 0 back; the same draw with the next number and no change of state between
+  joins it, and the renderer gets one draw with `instance_count`. Anything else (another method, another
+  engine, the end of the segment) sends it first. Per-instance streams with a divisor are expanded on the CPU.
+- **Meshes (22 Dec 2026).** Vertex ranges from 2 KiB and index ranges from 512 bytes that are used twice
+  without a write keep a buffer of their own (`gpu/vk/stream_cache.h`), with the indices' smallest and largest
+  value; ranges that keep changing are copied for each draw as before.
 - **Shared buffers (22 Dec 2026).** Vertices, indices, constants and uploads are cut from 8 MiB buffers
   (`Device::Transient`) and descriptor sets from pools of 512, both used again once their batch has run,
   instead of one Vulkan allocation and one pool for each use. A constant buffer takes the bytes its program
@@ -1057,3 +1064,11 @@ Mutation checks:
   0xFFFF, which lies outside the stream, and that is undefined in Vulkan. The restart test
   therefore only shows that the strip is drawn correctly with a restart. The test also passes under ASan and UBSan (GCC).
 LeakSanitizer is off for it, because the leaks it reports come from lavapipe's LLVM.
+
+## Showing a frame (since 22 Dec 2026)
+
+The display service hands over where the frame is, not its bytes (`horizon::PresentedFrame`). When a render
+target with exactly that layout is newer than guest memory (`VulkanRenderer::FindFrame`), the presenter copies
+the target's image on the device; otherwise it reads and converts guest memory. Screenshots read guest memory,
+which brings the picture back first. Buffer transforms: mirroring (1, 2) and the quarter turn (4), checked with
+`test_vk_present`; the quarter turn always goes through the CPU.

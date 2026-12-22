@@ -349,6 +349,30 @@ int main() {
         { Rig r(&renderer); rig(r, 1); instanced(r, 2); CHECK(r.Submit(gap), "instancing (a): %s", gap.c_str()); CHECK(rgb_all(r, 0, 255, 0) == 0, "instancing (a): divisor 1, instance 1 green"); }
         { Rig r(&renderer); rig(r, 2); instanced(r, 3); CHECK(r.Submit(gap), "instancing (b): %s", gap.c_str()); CHECK(rgb_all(r, 0, 255, 0) == 0, "instancing (b): divisor 2, instance 2 reads element 1");
           instanced(r, 2); CHECK(r.Submit(gap), "instancing (b2): %s", gap.c_str()); CHECK(rgb_all(r, 255, 0, 0) == 0, "instancing (b2): divisor 2, instance 1 reads element 0"); }
+        { // instances join one draw unless something changes between them; the last one still shows
+            Rig r(&renderer);
+            rig(r, 1);
+            const u64 d0 = renderer.draws();
+            instanced(r, 3);
+            CHECK(r.Submit(gap) && renderer.draws() == d0 + 1, "three instances in one draw (%llu) %s", (unsigned long long)(renderer.draws() - d0), gap.c_str());
+            CHECK(rgb_all(r, 0, 0, 255) == 0, "three instances: the last one, blue");
+            for (u32 k = 0; k < 3; ++k) {
+                r.Inc(0x0D6C, {0}); // SET_... a state written again with its value: nothing changes
+                if (k == 2) r.Inc(0x1A00, {0x1001}); // the third without green and blue (SET_CT_WRITE)
+                r.Inc(0x1618, {4u | (k ? 1u << 26 : 0u)}); r.Inc(0xD74, {0}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0});
+            }
+            CHECK(r.Submit(gap) && renderer.draws() == d0 + 3, "a change of state ends the run (%llu) %s", (unsigned long long)(renderer.draws() - d0), gap.c_str());
+            CHECK(rgb_all(r, 0, 255, 0) == 0, "the third instance writes red only over the second's green");
+            r.Inc(0x1A00, {0x1111});
+            r.Inc(0x1618, {4u}); r.Inc(0xD74, {0}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0});
+            r.IncSub(2, 0, {0xB1C0});            // another engine, and a write of the instance data through it
+            r.IncSub(2, 0x0180, {4, 1});         // LINE_LENGTH_IN, LINE_COUNT
+            r.IncSub(2, 0x0188, {u32(kInst >> 32), u32(kInst)});
+            r.IncSub(2, 0x01B0, {0x11});         // LAUNCH_DMA: pitch
+            r.IncSub(2, 0x01B4, {Fb(0.0f)});     // LOAD_INLINE_DATA: element 0's red
+            CHECK(r.Submit(gap), "a draw, then another engine: %s", gap.c_str());
+            CHECK(rgb_all(r, 255, 0, 0) == 0, "the held draw came before the other engine's write");
+        }
         { Rig r(&renderer); rig(r, 1); r.Inc(0x1438, {2}); instanced(r, 1); CHECK(r.Submit(gap), "instancing (c): %s", gap.c_str()); CHECK(rgb_all(r, 0, 0, 255) == 0, "instancing (c): base instance 2, blue"); }
         { Rig r(&renderer); r.Setup(colours, 1.0f); r.Target(0xD5, true, kW * 4); r.Inc(0x1160 + 4 * 1, {0x40u | f32x4}); r.Draw();
           CHECK(r.Submit(gap), "constant attribute: %s", gap.c_str()); CHECK(rgb_all(r, 0, 0, 0) == 0, "constant attribute: (0, 0, 0, 1)"); }

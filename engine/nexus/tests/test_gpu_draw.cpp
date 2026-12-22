@@ -115,28 +115,35 @@ int main() {
         r.Draw(4, 0, 6);
         r.Inc(0x1214, {(5u << 28) | (4u << 16) | 2});
         r.Inc(0x1218, {(5u << 28) | (4u << 16) | 2});
-        CHECK(r.Submit(gap) && r.rec.draws.size() == 4, "three more draws: %s", gap.c_str());
-        CHECK(r.gpu.shader_cache->stats().misses == 2 && r.gpu.shader_cache->stats().hits == 6, "later draws hit the cache");
-        if (r.rec.draws.size() == 4)
-            CHECK(r.rec.draws[2].topology == 5 && r.rec.draws[2].first_vertex == 2 && r.rec.draws[2].vertex_count == 4 && r.rec.draws[2].instance == 0 &&
-                  r.rec.draws[3].instance == 1, "packed draws and instances");
+        CHECK(r.Submit(gap) && r.rec.draws.size() == 3, "two more draws, the second of two instances (%zu): %s", r.rec.draws.size(), gap.c_str());
+        CHECK(r.gpu.shader_cache->stats().misses == 2 && r.gpu.shader_cache->stats().hits == 4, "later draws hit the cache");
+        if (r.rec.draws.size() == 3)
+            CHECK(r.rec.draws[1].instance_count == 1 && r.rec.draws[2].topology == 5 && r.rec.draws[2].first_vertex == 2 && r.rec.draws[2].vertex_count == 4 && r.rec.draws[2].instance == 0 &&
+                  r.rec.draws[2].instance_count == 2, "packed draws and instances");
         // BEGIN with INSTANCE_ID first, then subsequent: instances 0 and 1
         r.Inc(0x1618, {4}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0});
         r.Inc(0x1618, {4 | (1u << 26)}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0});
-        CHECK(r.Submit(gap) && r.rec.draws.size() == 6 && r.rec.draws[4].instance == 0 && r.rec.draws[5].instance == 1, "BEGIN instance ids");
+        CHECK(r.Submit(gap) && r.rec.draws.size() == 4 && r.rec.draws[3].instance == 0 && r.rec.draws[3].instance_count == 2, "BEGIN instance ids");
+        // a subsequent instance of another draw, or after a change of state, is a draw of its own with its number
+        r.Inc(0x1618, {4}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0});
+        r.Inc(0x1618, {4 | (1u << 26)}); r.Inc(0xD78, {6}); r.Inc(0x1614, {0});
+        r.Inc(0x1A00, {0x1011});
+        r.Inc(0x1618, {4 | (1u << 26)}); r.Inc(0xD78, {6}); r.Inc(0x1614, {0});
+        CHECK(r.Submit(gap) && r.rec.draws.size() == 7 && r.rec.draws[4].instance == 0 && r.rec.draws[4].instance_count == 1 && r.rec.draws[5].instance == 1 && r.rec.draws[5].vertex_count == 6 &&
+              r.rec.draws[5].instance_count == 1 && r.rec.draws[6].instance == 2, "instances that cannot be joined");
         // indexed draws: DRAW_INDEX_BUFFER with SET_INDEX_BUFFER_A..F, and the packed 16-bit form
         r.Inc(0x17C8, {0x1, 0x2345, 0x1, 0x9999, 2, 7}); // address, limit, 4-byte indices, first index 7
         r.Inc(0x1618, {4}); r.Inc(0x17E0, {9}); r.Inc(0x1614, {0});
         r.Inc(0x17E8, {(5u << 28) | (4u << 16) | 3});
-        CHECK(r.Submit(gap) && r.rec.draws.size() == 8, "indexed draws: %s", gap.c_str());
-        if (r.rec.draws.size() == 8) {
-            const DrawCall& a = r.rec.draws[6];
-            const DrawCall& b = r.rec.draws[7];
+        CHECK(r.Submit(gap) && r.rec.draws.size() == 9, "indexed draws: %s", gap.c_str());
+        if (r.rec.draws.size() == 9) {
+            const DrawCall& a = r.rec.draws[7];
+            const DrawCall& b = r.rec.draws[8];
             CHECK(a.indexed && a.index_size == 4 && a.first_vertex == 7 && a.vertex_count == 9 && a.index_address == 0x100002345ull &&
                   a.index_limit == 0x100009999ull && a.topology == 4, "DRAW_INDEX_BUFFER parameters");
             CHECK(b.indexed && b.index_size == 2 && b.first_vertex == 3 && b.vertex_count == 4 && b.topology == 5 && b.instance == 0,
                   "DRAW_INDEX_BUFFER16_BEGIN_END_INSTANCE_FIRST parameters");
-            CHECK(!r.rec.draws[5].indexed, "vertex arrays are not indexed");
+            CHECK(!r.rec.draws[6].indexed, "vertex arrays are not indexed");
         }
         // inline indices: one 32-bit, a 2x16 and a 4x8 method, drawn at END
         std::vector<u32> seen;

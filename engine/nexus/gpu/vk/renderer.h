@@ -24,13 +24,16 @@
 #include "gpu/vk/surfaces.h"
 #include "gpu/vk/counters.h"
 #include "gpu/vk/masked_clear.h"
+#include "gpu/vk/stream_cache.h"
 #include "gpu/vk/textures.h"
 
 namespace nexus::gpu::vk {
 
+struct GuestFrame; // gpu/vk/presenter.h
+
 class VulkanRenderer final : public Renderer, public AccessObserver {
 public:
-    explicit VulkanRenderer(Device& device) : dev_(device), view_(device), surfaces_(device), masked_clear_(device), textures_(device), counters_(device) {
+    explicit VulkanRenderer(Device& device) : dev_(device), view_(device), surfaces_(device), masked_clear_(device), textures_(device), streams_(device, surfaces_), counters_(device) {
         surfaces_.pending = [this](const AddressSpace& as, u64 lo, u64 hi) { return dev_.batch_open() && counters_.Pending(as, lo, hi); };
     }
     ~VulkanRenderer() override;
@@ -44,7 +47,11 @@ public:
     bool BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size) override;
     void Destroyed(AddressSpace& as) override;
     const SurfaceCache& surface_cache() const { return surfaces_; }
+    // The frame at this place in guest memory as an image, when a render target with exactly its layout is newer
+    // than guest memory (gpu/vk/presenter.h): fills f's image fields. False: read guest memory.
+    bool FindFrame(const GuestMemory& memory, u64 address, GuestFrame& f) const;
     TextureCache& texture_cache() { return textures_; }
+    const StreamCache& stream_cache() const { return streams_; }
     // NEXUS_VK_TEXTURE_CACHE=0 turns the texture cache off (every operation uploads its textures)
     void set_texture_cache(bool on) { if (!on) textures_.Clear(); texture_cache_on_ = on; }
     const std::string& last_flush_error() const { return flush_error_; }
@@ -80,6 +87,7 @@ private:
     SurfaceCache surfaces_;
     MaskedClear masked_clear_;
     TextureCache textures_; // sampled textures kept between operations (gpu/vk/textures.h)
+    StreamCache streams_;   // vertex and index buffers kept between draws (gpu/vk/stream_cache.h)
     Counters counters_;
     bool texture_cache_on_ = TextureCacheDefault();
     static bool TextureCacheDefault();

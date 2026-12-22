@@ -107,6 +107,12 @@ Exec HostMethod(u32 method, u32 value, Ctx& c) {
 // One method write from the pushbuffer.
 Exec Dispatch(u32 subchannel, u32 method, u32 value, Ctx& c) {
     Channel& ch = c.ch;
+    // what the engine written last still holds back (a macro's parameters, a draw) happens before anything elsewhere
+    Engine* const next = method < kHostMethodsEnd ? nullptr : ch.subchannels[subchannel];
+    if (ch.last_engine && ch.last_engine != next) {
+        if (const Exec r = ch.last_engine->EndOfSegment(c); r != Exec::Done) return r;
+        ch.last_engine = nullptr;
+    }
     if (method == 0) { // SET_OBJECT binds a class to the subchannel
         const u32 cls = value & 0xFFFF, engine = (value >> 16) & 0x1F;
         if (engine == 0x1F) return c.Gap("SET_OBJECT for the software engine");
@@ -120,6 +126,7 @@ Exec Dispatch(u32 subchannel, u32 method, u32 value, Ctx& c) {
     if (method < kHostMethodsEnd) return HostMethod(method, value, c);
     Engine* e = ch.subchannels[subchannel];
     if (!e) return c.Gap("GPU channel error: method " + Hex(method) + " on subchannel " + std::to_string(subchannel) + " with no object bound");
+    ch.last_engine = e;
     return e->Write(method, value, c);
 }
 } // namespace
@@ -168,6 +175,7 @@ Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
     if (!ch.address_space) return Exec::Done;
     Ctx c{*this, ch, *ch.address_space, {}};
     auto stop = [&](std::string what) { gap = std::move(what); return Exec::Stop; };
+    ch.push.words = 0; // (the CPU may have written since the last run)
     for (;;) {
         Channel::Push& p = ch.push;
         if (!p.active) {
@@ -198,7 +206,14 @@ Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
         // decode the segment
         while (p.left) {
             u32 word = 0;
-            if (!c.as.Read(p.addr, &word, 4)) return stop("GPU channel error: pushbuffer read at unmapped GPU address " + Hex(p.addr));
+            if (p.addr < p.at || p.addr >= p.at + 4 * p.words || p.writes != c.as.writes()) {
+                p.at = p.addr;
+                p.writes = c.as.writes();
+                p.words = std::min<u32>(p.left, static_cast<u32>(p.ahead.size()));
+                if (!c.as.Read(p.addr, p.ahead.data(), u64{p.words} * 4)) p.words = 0; // (it may end inside: one by one)
+            }
+            if (p.words) word = p.ahead[(p.addr - p.at) / 4];
+            else if (!c.as.Read(p.addr, &word, 4)) return stop("GPU channel error: pushbuffer read at unmapped GPU address " + Hex(p.addr));
             if (p.count) { // a data word for the current header
                 const Exec r = Dispatch(p.subchannel, p.method * 4, word, c);
                 if (r == Exec::Blocked) return Exec::Blocked;

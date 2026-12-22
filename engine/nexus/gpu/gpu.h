@@ -14,6 +14,7 @@
 // The command processor (command_processor.cpp) decodes GPFIFO entries and pushbuffers and hands
 // methods to the host class or the engine bound to the subchannel (engines.h).
 #pragma once
+#include <array>
 #include <deque>
 #include <functional>
 #include <map>
@@ -127,6 +128,7 @@ public:
     // (for caches of what the mappings resolve to). Generations are unique across address spaces.
     const std::map<u64, Mapping>& mappings() const { return mappings_; }
     u64 generation() const { return generation_; }
+    u64 writes() const { return writes_; } // how many Write calls so far
 
 private:
     struct Reservation { u64 size = 0; u32 page_size = 0; bool auto_for_map = false; };
@@ -141,6 +143,7 @@ private:
     u64 generation_ = NextMapGeneration(); // unique in the process (common/guest_memory.h)
     u64 id_ = NextMapGeneration();
     AccessObserver* observer_ = nullptr;
+    mutable u64 writes_ = 0;
 };
 
 // A GPFIFO entry (clb06f.h NVB06F_GP_ENTRY0/1): entry0 bit 0 FETCH (conditional), bits 31:2 GET
@@ -206,9 +209,15 @@ struct Channel {
         u32 subchannel = 0;
         u32 count = 0;          // data words left for the current header
         u8 mode = 0;            // 1 incrementing, 2 non-incrementing, 3 increment once
+        // the words from `at` on, read ahead (until something is written through the address space: a GPU engine
+        // may write the pushbuffer it is running)
+        std::array<u32, 256> ahead;
+        u64 at = 0, writes = 0;
+        u32 words = 0;
     } push;
     std::map<u32, std::unique_ptr<Engine>> engines; // by class
     Engine* subchannels[8] = {};
+    Engine* last_engine = nullptr; // the one written last: it may hold something back (EndOfSegment)
     u32 semaphore_a = 0, semaphore_b = 0, semaphore_c = 0; // host semaphore address and payload
     u32 syncpoint_payload = 0;
     u32 reference = 0;

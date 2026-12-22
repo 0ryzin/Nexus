@@ -494,8 +494,11 @@ The same `gpu_bench` frame, same container and llvmpipe (**software**, not a gra
 target is copied to its texture on the device and the depth target is never written back; only the picture that
 the CPU reads is (1 write-back a frame instead of 3). Unchanged textures are no longer read and compared.
 
-| Draws in a frame | Before these two changes | Shared passes and buffers | Kept on the device |
-|---|---|---|---|
-| 1 | 20.4 ms | 23.5 ms | 13.0 ms |
-| 301 | 74.6 ms | 44.7 ms | 30.6 ms |
-| 1001 | 192.4 ms | 90.2 ms | 58.3 ms |
+| Draws in a frame | Before these changes | Shared passes and buffers | Kept on the device | Method lookup by table, pushbuffer read ahead |
+|---|---|---|---|---|
+| 1 | 20.4 ms | 23.5 ms | 13.0 ms | 9.2 ms |
+| 301 | 74.6 ms | 44.7 ms | 30.6 ms | 25.5 ms |
+| 1001 | 192.4 ms | 90.2 ms | 58.3 ms | 49.9 ms |
+
+At 1001 draws about three quarters of what is left is waiting for llvmpipe to rasterise (stack samples of the thread).
+Runs of this container differ by up to about a third when something else is running.

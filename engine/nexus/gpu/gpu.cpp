@@ -202,6 +202,7 @@ bool AddressSpace::Read(u64 gpu_addr, void* dst, size_t n) const {
 }
 
 bool AddressSpace::Write(u64 gpu_addr, const void* src, size_t n) const {
+    ++writes_;
     if (observer_ && n && !observer_->BeforeAccess(const_cast<AddressSpace&>(*this), gpu_addr, n)) return false;
     const u8* in = static_cast<const u8*>(src);
     while (n) {

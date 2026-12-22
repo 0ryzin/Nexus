@@ -35,7 +35,20 @@ struct PresentedFrame {
     u32 layout = 0, block_height_log2 = 0;
     i32 crop[4] = {}; // left, top, right, bottom (0s: whole buffer)
     u32 transform = 0, swap_interval = 0;
-    std::vector<u8> data;
+    // where the pixels are. A renderer may still have newer ones on the device (gpu/vk/surfaces.h), and reading
+    // guest memory brings them back: a front end that can show the device's image does not need to.
+    std::shared_ptr<GuestMemory> memory;
+    u64 address = 0, size = 0;
+    // The pixels, read at the first call (empty if they cannot be); only valid during `present`.
+    const std::vector<u8>& Data() const {
+        if (memory && data_.empty() && size) {
+            data_.resize(static_cast<size_t>(size));
+            if (memory->Read(address, data_.data(), data_.size(), Access::Read) != MemFault::None) data_.clear();
+        }
+        return data_;
+    }
+private:
+    mutable std::vector<u8> data_;
 };
 
 // A question of the console's own screens (applets.cpp) for the front end to show. `answer` may be called

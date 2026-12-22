@@ -25,6 +25,7 @@
 #include "fs/storage.h"
 #include "gpu/vk/disk_cache.h"
 #include "gpu/vk/presenter.h"
+#include "horizon/present_vk.h"
 #include "gpu/vk/renderer.h"
 #include "host/window.h"
 #include "runtime/runtime.h"
@@ -410,12 +411,7 @@ void Session::Run() {
     opt.audio = audio_;
     std::string present_error;
     opt.present = [&](const horizon::PresentedFrame& f) {
-        gpu::vk::GuestFrame g;
-        g.width = f.width; g.height = f.height; g.pitch = f.pitch; g.format = f.format; g.layout = f.layout;
-        g.block_height_log2 = f.block_height_log2; g.transform = f.transform;
-        for (int i = 0; i < 4; ++i) g.crop[i] = f.crop[i];
-        g.data = f.data.data(); g.size = f.data.size();
-        if (std::string e = presenter->Present(g); !e.empty()) { if (present_error.empty()) present_error = e; return; }
+        if (std::string e = presenter->Present(horizon::ForDisplay(f, renderer.get())); !e.empty()) { if (present_error.empty()) present_error = e; return; }
         const auto now = clock::now();
         if (!frames_) { ready_at_ = now; ready_ = true; }
         else {
@@ -431,7 +427,7 @@ void Session::Run() {
             std::vector<u8> rgba;
             u32 w = 0, h = 0;
             std::string e;
-            if (req_.screenshot_dir.empty() || !gpu::vk::ConvertFrame(g, rgba, w, h, e)) ++shot_failures_; else SaveShot(rgba, w, h);
+            if (req_.screenshot_dir.empty() || !gpu::vk::ConvertFrame(horizon::WithPixels(f), rgba, w, h, e)) ++shot_failures_; else SaveShot(rgba, w, h);
         }
     };
     Stage("preparing");

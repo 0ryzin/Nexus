@@ -58,8 +58,7 @@ with every job green; the `arm64` job fails since `6d2a4b2` (see Failed tests).
 
 1. **GPU:** in this order:
    - more deko3d tests: multisampled draw and resolve, blits, textures, compute, storage images;
-   - performance: showing a frame from the GPU's image, GPU 2D copies, instances in one draw (render-target
-     textures without the trip through guest memory: done);
+   - performance: GPU 2D copies (render-target textures, showing frames, instances, meshes: done);
    - the rest of RENDERER.md "Review" one by one; a long-run stability test.
 2. **AudioRenderer:** done, except `audctl` (system volumes; few games use it) and manual execution mode.
 3. **xenOS:** the inventory is in `docs/stage2/SERVICES.md`. Still missing:
@@ -126,7 +125,7 @@ validation.
 ## Next exact actions
 
 1. The `arm64` CI crash (above): read the annotation, reproduce with the same program and seed, fix, add a directed test.
-2. Present from the GPU's image; instances of one draw together; 2D copies on the GPU.
-3. The GPU on its own thread, then a host thread per emulated core (the deterministic single-thread mode stays for tests).
+2. (Presenting from the GPU's image, instances, meshes: done.)
+3. The GPU on its own thread (design in docs/stage2/THREADS.md), then a host thread per emulated core (the deterministic single-thread mode stays for tests).
 4. RENDERER.md "Refused for now", one by one; more deko3d tests; a long-run stability test; pipelines prepared at boot.
 5. The rest of the list above, the readiness checklist, then the private build.

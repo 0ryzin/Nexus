@@ -11,13 +11,16 @@
 
 namespace nexus::gpu::vk {
 
-bool ConvertFrame(const GuestFrame& f, std::vector<u8>& rgba, u32& out_w, u32& out_h, std::string& why) {
+namespace {
+// What can be shown of a frame: its format, layout and transform are ones NEXUS has, and the crop rectangle
+// within the buffer (all zeros: the whole buffer).
+bool Visible(const GuestFrame& f, i32& l, i32& t, u32& w, u32& h, std::string& why) {
     if (f.format != 1 && f.format != 2 && f.format != 5) { why = "presenting pixel format " + std::to_string(f.format) + " is not supported yet"; return false; }
     if (f.layout != 1 && f.layout != 3) { why = "presenting buffer layout " + std::to_string(f.layout) + " is not supported yet"; return false; }
-    if (f.transform) { why = "presenting with a transform (" + std::to_string(f.transform) + ": flips or rotations) is not supported yet"; return false; }
-    if (!f.width || !f.height || !f.data) { why = "an empty frame"; return false; }
-    // the crop rectangle, within the buffer (all zeros: the whole buffer)
-    i32 l = 0, t = 0, r = static_cast<i32>(f.width), b = static_cast<i32>(f.height);
+    if (f.transform & ~7u) { why = "presenting with transform " + std::to_string(f.transform) + " is not supported yet"; return false; }
+    if (!f.width || !f.height || (!f.data && !f.image)) { why = "an empty frame"; return false; }
+    i32 r = static_cast<i32>(f.width), b = static_cast<i32>(f.height);
+    l = t = 0;
     if (f.crop[0] || f.crop[1] || f.crop[2] || f.crop[3]) {
         l = std::clamp(f.crop[0], 0, static_cast<i32>(f.width));
         t = std::clamp(f.crop[1], 0, static_cast<i32>(f.height));
@@ -25,17 +28,34 @@ bool ConvertFrame(const GuestFrame& f, std::vector<u8>& rgba, u32& out_w, u32& o
         b = std::clamp(f.crop[3], t, static_cast<i32>(f.height));
         if (r == l || b == t) { why = "an empty crop rectangle"; return false; }
     }
-    out_w = static_cast<u32>(r - l);
-    out_h = static_cast<u32>(b - t);
+    w = static_cast<u32>(r - l);
+    h = static_cast<u32>(b - t);
+    return true;
+}
+} // namespace
+
+bool ConvertFrame(const GuestFrame& f, std::vector<u8>& rgba, u32& out_w, u32& out_h, std::string& why) {
+    i32 l = 0, t = 0;
+    u32 w = 0, h = 0;
+    if (!Visible(f, l, t, w, h, why)) return false;
+    if (!f.data) { why = "an empty frame"; return false; }
     const u32 pitch = f.pitch ? f.pitch : f.width * 4;
     if (pitch < f.width * 4) { why = "a frame pitch smaller than a row"; return false; }
     const BlockLinear bl{pitch, f.height, 1, f.block_height_log2, 0};
     const u64 need = f.layout == 3 ? bl.size() : u64{pitch} * f.height;
     if (f.size < need) { why = "a frame buffer smaller than its size"; return false; }
+    // android's native_window transforms: 1 mirrors left and right, 2 top and bottom, then 4 turns by 90 degrees clockwise
+    const bool turn = f.transform & 4;
+    out_w = turn ? h : w;
+    out_h = turn ? w : h;
     rgba.resize(u64{out_w} * out_h * 4);
     for (u32 y = 0; y < out_h; ++y)
         for (u32 x = 0; x < out_w; ++x) {
-            const u32 sx = x + static_cast<u32>(l), sy = y + static_cast<u32>(t);
+            u32 sx = turn ? y : x, sy = turn ? h - 1 - x : y;
+            if (f.transform & 1) sx = w - 1 - sx;
+            if (f.transform & 2) sy = h - 1 - sy;
+            sx += static_cast<u32>(l);
+            sy += static_cast<u32>(t);
             const u8* p = f.data + (f.layout == 3 ? bl.Offset(sx * 4, sy) : u64{sy} * pitch + u64{sx} * 4);
             u8* o = &rgba[(u64{y} * out_w + x) * 4];
             if (f.format == 5) { o[0] = p[2]; o[1] = p[1]; o[2] = p[0]; o[3] = p[3]; }
@@ -151,8 +171,8 @@ Presenter::~Presenter() {
     if (surface_ && destroy_surface_) destroy_surface_(dev_.instance(), surface_, nullptr);
 }
 
-std::string Presenter::EnsureSource(u32 w, u32 h) {
-    if (src_ && src_w_ == w && src_h_ == h) return {};
+std::string Presenter::EnsureSource(u32 w, u32 h, VkFormat format) {
+    if (src_ && src_w_ == w && src_h_ == h && src_format_ == format) return {};
     const Functions& f = dev_.fn();
     std::string why;
     dev_.Flush(why);
@@ -162,7 +182,7 @@ std::string Presenter::EnsureSource(u32 w, u32 h) {
     src_memory_ = VK_NULL_HANDLE;
     VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ii.imageType = VK_IMAGE_TYPE_2D;
-    ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ii.format = format;
     ii.extent = {w, h, 1};
     ii.mipLevels = ii.arrayLayers = 1;
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -180,12 +200,13 @@ std::string Presenter::EnsureSource(u32 w, u32 h) {
     if (VkResult r = f.vkBindImageMemory(dev_.device(), src_, src_memory_, 0); r) return std::string("vkBindImageMemory (frame): ") + ResultName(r);
     src_w_ = w;
     src_h_ = h;
+    src_format_ = format;
     return {};
 }
 
 namespace {
 void ImageBarrier(const Functions& f, VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags src, VkAccessFlags dst,
-                  VkPipelineStageFlags s0, VkPipelineStageFlags s1) {
+                  VkPipelineStageFlags s0, VkPipelineStageFlags s1, u32 layer = 0) {
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     b.srcAccessMask = src;
     b.dstAccessMask = dst;
@@ -193,7 +214,7 @@ void ImageBarrier(const Functions& f, VkCommandBuffer cmd, VkImage image, VkImag
     b.newLayout = to;
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = image;
-    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, layer, 1};
     f.vkCmdPipelineBarrier(cmd, s0, s1, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 } // namespace
@@ -202,7 +223,13 @@ std::string Presenter::Present(const GuestFrame& frame) {
     std::vector<u8> rgba;
     u32 w = 0, h = 0;
     std::string why;
-    if (!ConvertFrame(frame, rgba, w, h, why)) return "present: " + why;
+    i32 left = 0, top = 0;
+    const bool on_device = frame.image && !(frame.transform & ~3u);
+    if (on_device) {
+        if (!Visible(frame, left, top, w, h, why)) return "present: " + why;
+    } else if (!ConvertFrame(frame, rgba, w, h, why)) {
+        return "present: " + why;
+    }
     if (stale_ || !swapchain_) {
         if (std::string e = CreateSwapchain(); !e.empty()) return "present: " + e;
         if (!swapchain_) return {}; // minimised
@@ -222,10 +249,12 @@ std::string Presenter::Present(const GuestFrame& frame) {
     }
     f.vkWaitForFences(d, 1, &acquired_, VK_TRUE, UINT64_MAX);
     f.vkResetFences(d, 1, &acquired_);
-    if (std::string e = EnsureSource(w, h); !e.empty()) return "present: " + e;
+    if (std::string e = EnsureSource(w, h, on_device && frame.format == 5 ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM); !e.empty()) return "present: " + e;
     Device::Buffer staging;
-    if (!dev_.CreateBuffer(rgba.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true, staging, why)) return "present: " + why;
-    std::memcpy(staging.map, rgba.data(), rgba.size());
+    if (!on_device) {
+        if (!dev_.Transient(rgba.size(), 16, staging, why)) return "present: " + why;
+        std::memcpy(staging.map, rgba.data(), rgba.size());
+    }
     // fit the window, the aspect ratio kept
     const double scale = std::min(double(extent_.width) / w, double(extent_.height) / h);
     const i32 dw = std::max(1, static_cast<i32>(std::lround(w * scale))), dh = std::max(1, static_cast<i32>(std::lround(h * scale)));
@@ -235,10 +264,24 @@ std::string Presenter::Present(const GuestFrame& frame) {
     const bool ok = dev_.Submit([&](VkCommandBuffer cmd) {
         ImageBarrier(f, cmd, src_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                      VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VkBufferImageCopy c{};
-        c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        c.imageExtent = {w, h, 1};
-        f.vkCmdCopyBufferToImage(cmd, staging.buffer, src_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        if (on_device) { // the texels' bytes as they are, whatever the target's format is called
+            ImageBarrier(f, cmd, frame.image, frame.image_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, frame.image_access, VK_ACCESS_TRANSFER_READ_BIT,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, frame.layer);
+            VkImageCopy c{};
+            c.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, frame.layer, 1};
+            c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            c.srcOffset = {left, top, 0};
+            c.extent = {w, h, 1};
+            f.vkCmdCopyImage(cmd, frame.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, src_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+            ImageBarrier(f, cmd, frame.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, frame.image_layout, VK_ACCESS_TRANSFER_READ_BIT, frame.image_access,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, frame.layer);
+        } else {
+            VkBufferImageCopy c{};
+            c.bufferOffset = staging.offset;
+            c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            c.imageExtent = {w, h, 1};
+            f.vkCmdCopyBufferToImage(cmd, staging.buffer, src_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        }
         ImageBarrier(f, cmd, src_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
                      VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         ImageBarrier(f, cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -254,6 +297,8 @@ std::string Presenter::Present(const GuestFrame& frame) {
         blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         blit.dstOffsets[0] = {dx, dy, 0};
         blit.dstOffsets[1] = {dx + dw, dy + dh, 1};
+        if (on_device && (frame.transform & 1)) std::swap(blit.srcOffsets[0].x, blit.srcOffsets[1].x); // (the CPU's conversion has turned the others)
+        if (on_device && (frame.transform & 2)) std::swap(blit.srcOffsets[0].y, blit.srcOffsets[1].y);
         const bool same = dw == static_cast<i32>(w) && dh == static_cast<i32>(h);
         f.vkCmdBlitImage(cmd, src_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
                          (linear_ && !same) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
@@ -275,6 +320,7 @@ std::string Presenter::Present(const GuestFrame& frame) {
     window_.Size(ww, wh);
     if (ww != extent_.width || wh != extent_.height) stale_ = true;
     ++presented_;
+    from_device_ += on_device;
     return {};
 }
 
