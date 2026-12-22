@@ -302,6 +302,14 @@ The 3D engine now also passes the shader compiler the real types:
 - integer colour targets as integer outputs;
 - texture bindings from 6 × 18 = 108 upwards, 32 per stage;
 - global memory tables at 108 + 6 × 32 + stage.
+- **Render passes stay open (22 Dec 2026).** A draw or clear to the targets of the operation before it goes
+  on in the same render pass (`Device::RecordPass`), without a barrier. A new pass begins when the targets
+  change, when a texture or a target has to be uploaded first, for transform feedback, and around a program
+  that stores to guest memory (its stores are not ordered inside a pass).
+- **Shared buffers (22 Dec 2026).** Vertices, indices, constants and uploads are cut from 8 MiB buffers
+  (`Device::Transient`) and descriptor sets from pools of 512, both used again once their batch has run,
+  instead of one Vulkan allocation and one pool for each use. A constant buffer takes the bytes its program
+  can reach (`CompiledShader::cbuf_bytes`), not 64 KiB. A batch is now up to 2048 operations.
 
 ## Formats
 

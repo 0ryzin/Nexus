@@ -90,10 +90,21 @@ std::string Counters::Clear(u32 report) {
 std::string Counters::Prepare(bool samples, Queries& q) {
     if (!dev_.batch_open()) next_ = 0; // every query of an earlier batch has been read
     if (!(count_samples_ && samples) && !count_statistics_) return {};
+    std::string why;
     if (next_ == kQueries) {
-        std::string why;
         if (!dev_.Flush(why)) return why;
         next_ = 0;
+    }
+    if (next_ == 0) samples_ready_ = statistics_ready_ = false;
+    const bool reset_samples = count_samples_ && samples && !samples_ready_, reset_statistics = count_statistics_ && !statistics_ready_;
+    if (reset_samples || reset_statistics) {
+        const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
+            if (reset_samples) dev_.fn().vkCmdResetQueryPool(cmd, samples_, 0, kQueries);
+            if (reset_statistics) dev_.fn().vkCmdResetQueryPool(cmd, statistics_, 0, kQueries);
+        }, why);
+        if (!ok) return why;
+        samples_ready_ |= reset_samples;
+        statistics_ready_ |= reset_statistics;
     }
     if (count_samples_ && samples) q.samples = static_cast<int>(next_);
     if (count_statistics_) q.statistics = static_cast<int>(next_);
@@ -101,10 +112,6 @@ std::string Counters::Prepare(bool samples, Queries& q) {
     return {};
 }
 
-void Counters::Reset(VkCommandBuffer cmd, const Queries& q) const {
-    if (q.samples >= 0) dev_.fn().vkCmdResetQueryPool(cmd, samples_, static_cast<u32>(q.samples), 1);
-    if (q.statistics >= 0) dev_.fn().vkCmdResetQueryPool(cmd, statistics_, static_cast<u32>(q.statistics), 1);
-}
 void Counters::Begin(VkCommandBuffer cmd, const Queries& q) const {
     if (q.samples >= 0) dev_.fn().vkCmdBeginQuery(cmd, samples_, static_cast<u32>(q.samples), VK_QUERY_CONTROL_PRECISE_BIT);
     if (q.statistics >= 0) dev_.fn().vkCmdBeginQuery(cmd, statistics_, static_cast<u32>(q.statistics), 0);

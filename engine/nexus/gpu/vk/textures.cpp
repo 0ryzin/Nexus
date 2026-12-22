@@ -234,12 +234,13 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
             const u64 n = p.texels * p.storage.bytes;
             if (n > (u64{256} << 20)) return "a texture buffer of more than 256 MiB";
             std::string why;
-            if (!dev_.CreateBuffer(n, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT, true, t.data, why)) return why;
+            if (!dev_.Transient(n, 768, t.data, why)) return why; // (minTexelBufferOffsetAlignment is at most 256; a multiple of 12-byte texels too)
             if (!as.Read(p.header.address, t.data.map, n)) return "texture buffer at " + Hex(p.header.address) + " is in unmapped GPU memory";
             VkBufferViewCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
             bi.buffer = t.data.buffer;
             bi.format = p.format;
-            bi.range = VK_WHOLE_SIZE;
+            bi.offset = t.data.offset;
+            bi.range = n;
             if (VkResult r = f.vkCreateBufferView(device, &bi, nullptr, &t.buffer_view); r) return std::string("vkCreateBufferView failed: ") + ResultName(r);
             t.upload = false;
             continue;
@@ -295,7 +296,7 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
     }
     if (bytes > (512ull << 20)) return "more than 512 MiB of textures in one operation";
     std::string why;
-    if (bytes && !dev_.CreateBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true, staging_, why)) return why;
+    if (bytes && !dev_.Transient(bytes, 768, staging_, why)) return why; // offsets: multiples of every texel size
     for (Tex& t : texs_) {
         if (!t.upload) { t.guest = {}; continue; }
         const TexturePlan& p = t.plan;
@@ -360,7 +361,7 @@ std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags d
         f.vkCmdPipelineBarrier(cmd, t.initialised || ms ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
                                nullptr, 0, nullptr, 1, &b);
         std::vector<VkBufferImageCopy> regions;
-        VkDeviceSize off = t.staging_offset;
+        VkDeviceSize off = staging_.offset + t.staging_offset;
         for (u32 k = 0; k < l.layers; ++k)
             for (u32 i = 0; i < l.levels; ++i) {
                 const TextureLevel& lv = l.level[i];
@@ -409,6 +410,11 @@ std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags d
 
 void TextureSet::AddLayoutBindings(std::vector<VkDescriptorSetLayoutBinding>& out) const {
     for (const Tex& t : texs_) out.push_back({t.binding, t.plan.buffer ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, static_cast<VkShaderStageFlags>(t.stage), nullptr});
+}
+
+bool TextureSet::uploads() const {
+    for (const Tex& t : texs_) if (t.upload) return true;
+    return false;
 }
 
 u32 TextureSet::buffers() const {

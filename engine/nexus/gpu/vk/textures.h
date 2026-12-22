@@ -94,6 +94,7 @@ public:
     // Descriptor writes into `set`; `infos` must stay alive until the writes are made.
     void AddWrites(VkDescriptorSet set, std::vector<VkDescriptorImageInfo>& infos, std::vector<VkWriteDescriptorSet>& writes) const;
     void Destroy();
+    bool uploads() const; // RecordUpload has something to record
     size_t size() const { return texs_.size(); }
     u32 buffers() const; // how many are texel buffers (UNIFORM_TEXEL_BUFFER descriptors)
 

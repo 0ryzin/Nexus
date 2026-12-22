@@ -92,6 +92,8 @@ public:
         void* map = nullptr;
         VkDeviceSize size = 0;
         VkDeviceAddress address = 0; // when created with a device address
+        VkDeviceSize offset = 0;     // where the bytes start in `buffer` (Transient; 0 otherwise)
+        bool transient = false;      // part of a shared buffer: freed with the batch
     };
     bool CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host, Buffer& out, std::string& why);
     // A storage buffer with a device address over host memory, used in place (no copy): `host`
@@ -99,6 +101,17 @@ public:
     // buffer. Only host-coherent memory types are used. Needs caps().host_import.
     bool ImportHost(void* host, VkDeviceSize size, Buffer& out, std::string& why);
     void DestroyBuffer(Buffer& b);
+
+    // Host-visible bytes for one operation (vertices, indices, constants, uploads: every read-only use),
+    // cut from large shared buffers instead of allocated on their own: `map` points at them, `offset`
+    // is their place in `buffer`, a multiple of `align` (a power of two, or three times one). They are
+    // free again once the batch that the operation is recorded in has run.
+    bool Transient(VkDeviceSize size, VkDeviceSize align, Buffer& out, std::string& why);
+    // A descriptor set that lives as long.
+    bool AllocateSet(VkDescriptorSetLayout layout, VkDescriptorSet& out, std::string& why);
+    // An operation (a draw, a clear, a launch) starts: what it takes from here on survives a Flush
+    // made before it is recorded.
+    void BeginOperation();
 
     // The driver's pipeline cache: every pipeline is made with it. UsePipelineCache starts from data an
     // earlier run got (false with `why`: another device or driver, or not such data).
@@ -115,12 +128,43 @@ public:
             if (!BeginOneTime(why)) return false;
             open_ = true;
         } else {
+            EndPass();
             Serialise();
         }
         record(cmd_);
         if (++recorded_ >= kMaxBatch) return Flush(why);
         return true;
     }
+    // Render passes stay open over consecutive draws to the same targets. InPass: the open pass is this
+    // one and may go on. RecordPass begins one (`before` records what must come first: uploads, layout
+    // changes) or, when InPass, goes on with it, `before` left out; then `draw`, inside the pass. The
+    // next other work, Flush or EndPass ends it. A tile of work inside a pass is ordered by the
+    // rasteriser; anything that needs a barrier must call EndPass first.
+    struct Pass {
+        VkRenderPass pass = VK_NULL_HANDLE;
+        VkFramebuffer framebuffer = VK_NULL_HANDLE;
+        u32 width = 0, height = 0;
+        bool operator==(const Pass&) const = default;
+    };
+    bool InPass(const Pass& p) const { return open_ && in_pass_ && pass_ == p; }
+    template <typename B, typename D> bool RecordPass(const Pass& p, bool go_on, B&& before, D&& draw, std::string& why) {
+        if (!(go_on && InPass(p))) {
+            if (!open_) {
+                if (!BeginOneTime(why)) return false;
+                open_ = true;
+            } else {
+                EndPass();
+                Serialise();
+            }
+            before(cmd_);
+            BeginPass(p);
+        }
+        draw(cmd_);
+        if (++recorded_ >= kMaxBatch) return Flush(why);
+        return true;
+    }
+    void EndPass();
+    u64 passes() const { return passes_; } // render passes begun by RecordPass
     // Records, then submits everything recorded and waits.
     template <typename F> bool Submit(F&& record, std::string& why) { return Record(record, why) && Flush(why); }
     // Submits the batch (if any), waits, then runs the deferred work.
@@ -129,14 +173,33 @@ public:
     void Defer(std::function<void()> f);
     bool batch_open() const { return open_; }
     u64 batches() const { return batches_; } // batches submitted
-    static constexpr u32 kMaxBatch = 256;     // operations in one batch at most
+    static constexpr u32 kMaxBatch = 2048;    // operations in one batch at most
 
 private:
     Device() = default;
     bool BeginOneTime(std::string& why);
     bool EndOneTime(std::string& why);
     void Serialise();
+    void BeginPass(const Pass& p);
     void DestroyBufferNow(Buffer& b);
+    // Shared buffers and descriptor pools: `used` ones in the order they were filled, the last one being
+    // filled; free ones wait for reuse. first_* is where the operation under way started.
+    template <typename T> struct Pools {
+        std::vector<T> used, free;
+        size_t first = 0;                 // index in `used` of the pool the current operation started in
+    };
+    template <typename T> static void Recycle(Pools<T>& p) { // everything before the current operation is free
+        p.free.insert(p.free.end(), p.used.begin(), p.used.begin() + static_cast<std::ptrdiff_t>(p.first));
+        p.used.erase(p.used.begin(), p.used.begin() + static_cast<std::ptrdiff_t>(p.first));
+        p.first = 0;
+    }
+    static constexpr VkDeviceSize kChunk = VkDeviceSize{8} << 20;
+    Pools<Buffer> chunks_;
+    VkDeviceSize chunk_used_ = 0;         // bytes of the last used chunk
+    Pools<VkDescriptorPool> set_pools_;
+    bool in_pass_ = false;
+    Pass pass_;
+    u64 passes_ = 0;
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
     bool open_ = false;
     u32 recorded_ = 0;

@@ -628,7 +628,7 @@ std::string SurfaceSet::Acquire(AddressSpace& as, u64 as_id, VkRenderPass render
     }
     if (bytes) {
         std::string why;
-        if (!dev_.CreateBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true, staging_, why)) return why;
+        if (!dev_.Transient(bytes, 768, staging_, why)) return why;
         for (CachedSurface* s : all)
             if (s->upload) Pack(*s, static_cast<u8*>(staging_.map) + s->staging_offset);
         uploaded_bytes = bytes;
@@ -647,7 +647,7 @@ std::string SurfaceSet::RecordUpload(VkCommandBuffer cmd) {
             Barrier(f, cmd, s->flat, s->aspect, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             VkBufferImageCopy c[2];
-            const u32 n = Regions(*s, s->staging_offset, c);
+            const u32 n = Regions(*s, staging_.offset + s->staging_offset, c);
             f.vkCmdCopyBufferToImage(cmd, staging_.buffer, s->flat, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, n, c);
             Barrier(f, cmd, s->flat, s->aspect, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, read, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
@@ -660,7 +660,7 @@ std::string SurfaceSet::RecordUpload(VkCommandBuffer cmd) {
             Barrier(f, cmd, s->image, s->aspect, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             VkBufferImageCopy c[2];
-            const u32 n = Regions(*s, s->staging_offset, c);
+            const u32 n = Regions(*s, staging_.offset + s->staging_offset, c);
             f.vkCmdCopyBufferToImage(cmd, staging_.buffer, s->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, n, c);
             Barrier(f, cmd, s->image, s->aspect, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, at, VK_ACCESS_TRANSFER_WRITE_BIT, AttachmentAccess(*s),
                     VK_PIPELINE_STAGE_TRANSFER_BIT, AttachmentStages(*s));

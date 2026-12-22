@@ -33,9 +33,9 @@ public:
         bool exact_input = false;          // the vertices and primitives below replace the queries' (converted topologies)
         u64 vertices = 0, primitives = 0;
     };
-    // Queries for one draw, before it is recorded (this may submit the batch). `samples`: SET_ZPASS_PIXEL_COUNT.
+    // Queries for one draw, before it is recorded (this may submit the batch, and the batch's first query
+    // records the resetting of all of them). `samples`: SET_ZPASS_PIXEL_COUNT.
     std::string Prepare(bool samples, Queries& q);
-    void Reset(VkCommandBuffer cmd, const Queries& q) const;  // outside the render pass
     void Begin(VkCommandBuffer cmd, const Queries& q) const;
     void End(VkCommandBuffer cmd, const Queries& q) const;
     // After the draw has been recorded: its results are added when the batch has run.
@@ -50,11 +50,12 @@ public:
     void Forget(const AddressSpace& as);
 
 private:
-    static constexpr u32 kQueries = 256;
+    static constexpr u32 kQueries = 2048;
     std::string Want(u32 report);
     Device& dev_;
     VkQueryPool samples_ = VK_NULL_HANDLE, statistics_ = VK_NULL_HANDLE;
     u32 next_ = 0;
+    bool samples_ready_ = false, statistics_ready_ = false; // reset in this batch
     VkQueryPipelineStatisticFlags bits_ = 0;
     bool count_samples_ = false, count_statistics_ = false;
     u64 value_[32] = {};

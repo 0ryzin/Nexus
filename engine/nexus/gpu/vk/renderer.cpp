@@ -40,9 +40,9 @@ struct ImageBlock {
     // The descriptor write points at `info`: the block must stay where it is until the update.
     bool Write(Device& dev, VkDescriptorSet set, std::vector<VkWriteDescriptorSet>& writes, std::string& why) {
         const VkDeviceSize bytes = words.size() * 4;
-        if (!dev.CreateBuffer(bytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true, buffer, why)) return false;
+        if (!dev.Transient(bytes, 256, buffer, why)) return false;
         std::memcpy(buffer.map, words.data(), bytes);
-        info = {buffer.buffer, 0, bytes};
+        info = {buffer.buffer, buffer.offset, bytes};
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstSet = set;
         w.dstBinding = binding;
@@ -55,6 +55,30 @@ struct ImageBlock {
 };
 
 constexpr u32 kCbufBytes = 65536; // the shaders declare 4096 x vec4 per constant buffer
+
+// The constant buffers of one operation in one piece of transient memory: of each, the bytes its program
+// can reach (CompiledShader::cbuf_bytes), zeros past the guest's buffer and for one that is not bound.
+struct Constants {
+    struct Part { const ConstantBufferBinding* b; u32 bytes; VkDeviceSize at = 0; };
+    std::vector<Part> parts;
+    Device::Buffer buffer;
+    void Add(const ConstantBufferBinding* b, u32 bytes) { parts.push_back({b, bytes ? bytes : kCbufBytes}); }
+    std::string Read(Device& dev, AddressSpace& as) {
+        VkDeviceSize total = 0;
+        for (Part& p : parts) { p.at = total; total += (p.bytes + 255u) & ~255u; } // (minUniformBufferOffsetAlignment is at most 256)
+        if (!total) return {};
+        std::string why;
+        if (!dev.Transient(total, 256, buffer, why)) return why;
+        for (const Part& p : parts) {
+            u8* const to = static_cast<u8*>(buffer.map) + p.at;
+            const u32 n = p.b->valid ? std::min(p.b->size, p.bytes) : 0;
+            if (n && !as.Read(p.b->address, to, n)) return "a constant buffer is in unmapped GPU memory";
+            std::memset(to + n, 0, p.bytes - n);
+        }
+        return {};
+    }
+    VkDescriptorBufferInfo Info(size_t i) const { return {buffer.buffer, buffer.offset + parts[i].at, parts[i].bytes}; }
+};
 
 float F(u32 v) { return std::bit_cast<float>(v); }
 
@@ -327,6 +351,7 @@ void VulkanRenderer::Destroy(Pipeline& p) {
 
 std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     Attach(as);
+    dev_.BeginOperation();
     const Functions& f = dev_.fn();
     const VkDevice device = dev_.device();
     const Capabilities& caps = dev_.caps();
@@ -780,11 +805,11 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     }
 
     // ---- constant buffers ----
-    struct Cbuf { u32 binding; VkShaderStageFlagBits stage; const ConstantBufferBinding* b; };
+    struct Cbuf { u32 binding; VkShaderStageFlagBits stage; const ConstantBufferBinding* b; u32 bytes; };
     std::vector<Cbuf> cbufs;
     for (u32 j : slots)
         for (u32 i = 0; i < 18; ++i)
-            if (d.stages[j].shader->cbufs_used >> i & 1) cbufs.push_back({j * 18 + i, VkStage(d.stages[j].stage), &d.stages[j].cbufs[i]});
+            if (d.stages[j].shader->cbufs_used >> i & 1) cbufs.push_back({j * 18 + i, VkStage(d.stages[j].stage), &d.stages[j].cbufs[i], d.stages[j].shader->cbuf_bytes[i]});
 
     // ---- textures and samplers: handle -> TIC and TSC indices -> descriptors -> plans ----
     TextureSet texset(dev_, surfaces_.copier(), texture_cache_on_ ? &textures_ : nullptr, as.id());
@@ -956,13 +981,12 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
 
     // ---- per-draw resources ----
     std::string why;
-    Device::Buffer vertices, uniforms, index_buffer;
-    VkDescriptorPool pool = VK_NULL_HANDLE;
+    Device::Buffer vertices, index_buffer;
+    Constants constants;
     auto cleanup = [&]() {
-        if (pool) dev_.Defer([&f, device, pool] { f.vkDestroyDescriptorPool(device, pool, nullptr); }); // after the batch
         surf.Destroy();
         dev_.DestroyBuffer(vertices);
-        dev_.DestroyBuffer(uniforms);
+        dev_.DestroyBuffer(constants.buffer);
         dev_.DestroyBuffer(index_buffer);
         for (ImageBlock& b : images) dev_.DestroyBuffer(b.buffer);
         gw.Destroy();
@@ -973,7 +997,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
 
     if (std::string e = surf.Acquire(as, as.id(), pipe.render_pass); !e.empty()) return fail(e);
     if (vertex_bytes) {
-        if (!dev_.CreateBuffer(vertex_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true, vertices, why)) return fail(why);
+        if (!dev_.Transient(vertex_bytes, 256, vertices, why)) return fail(why);
         std::memset(vertices.map, 0, vertex_bytes);
         for (u32 s = 0; s < 16; ++s) {
             const Stream& st = streams[s];
@@ -991,41 +1015,18 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         }
     }
     if (!indices.empty()) {
-        if (!dev_.CreateBuffer(indices.size(), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, true, index_buffer, why)) return fail(why);
+        if (!dev_.Transient(indices.size(), 16, index_buffer, why)) return fail(why);
         std::memcpy(index_buffer.map, indices.data(), indices.size());
     }
     if (std::string e = texset.Create(as, samplers_); !e.empty()) return fail(e);
-    if (!cbufs.empty()) {
-        if (!dev_.CreateBuffer(VkDeviceSize{kCbufBytes} * cbufs.size(), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true, uniforms, why)) return fail(why);
-        std::memset(uniforms.map, 0, uniforms.size);
-        for (size_t i = 0; i < cbufs.size(); ++i) {
-            const ConstantBufferBinding* b = cbufs[i].b;
-            if (!b->valid) continue; // an unbound constant buffer reads as zero here
-            const u32 n = std::min(b->size, kCbufBytes);
-            if (n && !as.Read(b->address, static_cast<u8*>(uniforms.map) + i * kCbufBytes, n)) return fail("a constant buffer is in unmapped GPU memory");
-        }
-    }
-    {
-        VkDescriptorPoolSize ps[4] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, std::max<u32>(1, static_cast<u32>(cbufs.size() + images.size()))},
-                                      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, std::max<u32>(1, static_cast<u32>(texset.size()))},
-                                      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, std::max<u32>(1, static_cast<u32>(gbindings.size()))},
-                                      {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, std::max<u32>(1, texset.buffers())}};
-        VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        pi.maxSets = 1;
-        pi.poolSizeCount = 4;
-        pi.pPoolSizes = ps;
-        if (VkResult r = f.vkCreateDescriptorPool(device, &pi, nullptr, &pool); r) return failr("vkCreateDescriptorPool", r);
-    }
+    for (const Cbuf& c : cbufs) constants.Add(c.b, c.bytes);
+    if (std::string e = constants.Read(dev_, as); !e.empty()) return fail(e);
     VkDescriptorSet set;
-    VkDescriptorSetAllocateInfo sa{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    sa.descriptorPool = pool;
-    sa.descriptorSetCount = 1;
-    sa.pSetLayouts = &pipe.set_layout;
-    if (VkResult r = f.vkAllocateDescriptorSets(device, &sa, &set); r) return failr("vkAllocateDescriptorSets", r);
+    if (!dev_.AllocateSet(pipe.set_layout, set, why)) return fail(why);
     std::vector<VkDescriptorBufferInfo> infos(cbufs.size());
     std::vector<VkWriteDescriptorSet> writes(cbufs.size());
     for (size_t i = 0; i < cbufs.size(); ++i) {
-        infos[i] = {uniforms.buffer, i * kCbufBytes, kCbufBytes};
+        infos[i] = constants.Info(i);
         writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         writes[i].dstSet = set;
         writes[i].dstBinding = cbufs[i].binding;
@@ -1112,23 +1113,28 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
 
     // ---- record: upload, draw, read back ----
     std::string record_error;
-    const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
+    // a draw to the targets of the one before goes on in its render pass, unless something has to happen
+    // first (an upload) or is not ordered inside a pass (what programs store in guest memory)
+    const bool go_on = !texset.uploads() && !surf.uploaded_bytes && !feedback_on && !global_writes;
+    const bool ok = dev_.RecordPass({pipe.render_pass, surf.framebuffer, fb_w, fb_h}, go_on, [&](VkCommandBuffer cmd) {
         if (std::string e = texset.RecordUpload(cmd, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT); !e.empty()) { record_error = e; return; }
         if (std::string e = surf.RecordUpload(cmd); !e.empty()) { record_error = e; return; }
-        VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-        rb.renderPass = pipe.render_pass;
-        rb.framebuffer = surf.framebuffer;
-        rb.renderArea = {{0, 0}, {fb_w, fb_h}};
-        counters_.Reset(cmd, queries);
         if (feedback_on) f.vkCmdResetQueryPool(cmd, feedback_query, 0, 1);
-        f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+    }, [&](VkCommandBuffer cmd) {
+        if (!record_error.empty()) return;
         counters_.Begin(cmd, queries);
         if ((any_area || feedback_on) && draw_count) {
             f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe.pipeline);
             f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe.layout, 0, 1, &set, 0, nullptr);
             for (u32 s = 0; s < 16; ++s)
-                if (streams[s].used) f.vkCmdBindVertexBuffers(cmd, s, 1, &vertices.buffer, &streams[s].offset);
-            if (const_binding < 16) f.vkCmdBindVertexBuffers(cmd, const_binding, 1, &vertices.buffer, &const_offset);
+                if (streams[s].used) {
+                    const VkDeviceSize at = vertices.offset + streams[s].offset;
+                    f.vkCmdBindVertexBuffers(cmd, s, 1, &vertices.buffer, &at);
+                }
+            if (const_binding < 16) {
+                const VkDeviceSize at = vertices.offset + const_offset;
+                f.vkCmdBindVertexBuffers(cmd, const_binding, 1, &vertices.buffer, &at);
+            }
             f.vkCmdSetViewport(cmd, 0, viewport_count, viewports.data());
             f.vkCmdSetScissor(cmd, 0, viewport_count, scissors.data());
             const float constants[4] = {F(reg(0x131C)), F(reg(0x1320)), F(reg(0x1324)), F(reg(0x1328))}; // SET_BLEND_CONST_*
@@ -1142,7 +1148,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
                 dev_.feedback().begin(cmd, 0, 0, nullptr, nullptr);
             }
             if (indexed) {
-                f.vkCmdBindIndexBuffer(cmd, index_buffer.buffer, 0, index_size == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+                f.vkCmdBindIndexBuffer(cmd, index_buffer.buffer, index_buffer.offset, index_size == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
                 f.vkCmdDrawIndexed(cmd, draw_count, 1, 0, base_vertex, d.instance);
             } else {
                 f.vkCmdDraw(cmd, draw_count, 1, first, d.instance);
@@ -1156,8 +1162,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             }
         }
         counters_.End(cmd, queries);
-        f.vkCmdEndRenderPass(cmd);
         if (global_writes) { // the programs' stores, visible to the host once the submission is done
+            dev_.EndPass();
             VkMemoryBarrier gb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             gb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
             gb.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -1200,6 +1206,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
 // SET_STENCIL_CLEAR_VALUE (7:0).
 std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
     Attach(as);
+    dev_.BeginOperation();
     if (!c.regs) return "renderer: the clear carries no 3D engine state";
     auto reg = [&](u32 m) { return c.regs[m / 4]; };
     const u32 v = c.value;
@@ -1276,16 +1283,12 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
     const VkClearRect rect{{{x0, y0}, {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)}}, 0, 1};
     const Functions& f = dev_.fn();
     std::string record_error;
-    const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
-        if (std::string e = surf.RecordUpload(cmd); !e.empty()) { record_error = e; return; }
-        VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-        rb.renderPass = pass;
-        rb.framebuffer = surf.framebuffer;
-        rb.renderArea = {{0, 0}, {surf.width, surf.height}};
-        f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+    const bool ok = dev_.RecordPass({pass, surf.framebuffer, surf.width, surf.height}, !surf.uploaded_bytes, [&](VkCommandBuffer cmd) {
+        if (std::string e = surf.RecordUpload(cmd); !e.empty()) record_error = e;
+    }, [&](VkCommandBuffer cmd) {
+        if (!record_error.empty()) return;
         if (!atts.empty()) f.vkCmdClearAttachments(cmd, static_cast<u32>(atts.size()), atts.data(), 1, &rect);
         if (partial) masked_clear_.Record(cmd, part);
-        f.vkCmdEndRenderPass(cmd);
     }, why);
     if (!ok) return "renderer: " + why;
     if (!record_error.empty()) return "renderer: " + record_error;
@@ -1299,6 +1302,7 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
 // memory (in the program), one vkCmdDispatch of the grid, then the global memory written back.
 std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     Attach(as);
+    dev_.BeginOperation();
     const Functions& f = dev_.fn();
     const VkDevice device = dev_.device();
     const Capabilities& caps = dev_.caps();
@@ -1380,11 +1384,9 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
         if (std::string e = ImageRecords(sh, c.regs, c.cbufs.data(), as, images.words); !e.empty()) return "renderer: " + e;
         if (std::string e = gw.AddImages(sh, images.words, as); !e.empty()) return "renderer: " + e;
     }
-    Device::Buffer uniforms;
-    VkDescriptorPool pool = VK_NULL_HANDLE;
+    Constants constants;
     auto cleanup = [&] {
-        if (pool) dev_.Defer([&f, device, pool] { f.vkDestroyDescriptorPool(device, pool, nullptr); }); // after the batch
-        dev_.DestroyBuffer(uniforms);
+        dev_.DestroyBuffer(constants.buffer);
         dev_.DestroyBuffer(images.buffer);
         gw.Destroy();
         texset.Destroy();
@@ -1392,40 +1394,20 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     auto fail = [&](const std::string& e) { cleanup(); return "renderer: " + e; };
     std::vector<u32> slots;
     for (u32 i = 0; i < 8; ++i) if (sh.cbufs_used >> i & 1) slots.push_back(i);
-    if (!slots.empty()) {
-        if (!dev_.CreateBuffer(VkDeviceSize{kCbufBytes} * slots.size(), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true, uniforms, why)) return fail(why);
-        std::memset(uniforms.map, 0, uniforms.size);
-        for (size_t k = 0; k < slots.size(); ++k) {
-            const ConstantBufferBinding& b = c.cbufs[slots[k]];
-            if (!b.valid) continue; // not bound: reads as zero here
-            const u32 n = std::min(b.size, kCbufBytes);
-            if (n && !as.Read(b.address, static_cast<u8*>(uniforms.map) + k * kCbufBytes, n)) return fail("a compute constant buffer is in unmapped GPU memory");
-        }
-    }
+    for (u32 k : slots) constants.Add(&c.cbufs[k], sh.cbuf_bytes[k]);
+    if (std::string e = constants.Read(dev_, as); !e.empty()) return fail(e);
     if (gw.in_place() && !gw.empty()) { // shaders reach guest memory directly, past the access hook
         if (std::string e = surfaces_.Flush(as); !e.empty()) return fail(e);
         batch_in_place_ = true;
     }
     if (std::string e = gw.Create(as); !e.empty()) return fail(e);
     if (std::string e = texset.Create(as, samplers_); !e.empty()) return fail(e);
-    VkDescriptorPoolSize ps[4] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, static_cast<u32>(slots.size()) + 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
-                                  {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, std::max<u32>(1, static_cast<u32>(texset.size()))},
-                                  {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, std::max<u32>(1, texset.buffers())}};
-    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pi.maxSets = 1;
-    pi.poolSizeCount = 4;
-    pi.pPoolSizes = ps;
-    if (VkResult r = f.vkCreateDescriptorPool(device, &pi, nullptr, &pool); r) return fail(std::string("vkCreateDescriptorPool failed: ") + ResultName(r));
     VkDescriptorSet set;
-    VkDescriptorSetAllocateInfo sa{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    sa.descriptorPool = pool;
-    sa.descriptorSetCount = 1;
-    sa.pSetLayouts = &pipe.set_layout;
-    if (VkResult r = f.vkAllocateDescriptorSets(device, &sa, &set); r) return fail(std::string("vkAllocateDescriptorSets failed: ") + ResultName(r));
+    if (!dev_.AllocateSet(pipe.set_layout, set, why)) return fail(why);
     std::vector<VkDescriptorBufferInfo> infos(slots.size() + 1);
     std::vector<VkWriteDescriptorSet> writes;
     for (size_t k = 0; k < slots.size(); ++k) {
-        infos[k] = {uniforms.buffer, k * kCbufBytes, kCbufBytes};
+        infos[k] = constants.Info(k);
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstSet = set;
         w.dstBinding = sh.iface.cbuf_binding_base + slots[k];

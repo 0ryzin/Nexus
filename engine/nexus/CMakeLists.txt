@@ -178,7 +178,10 @@ set_tests_properties(disk_cache PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(test_vk_renderer tests/test_vk_renderer.cpp)
 target_link_libraries(test_vk_renderer PRIVATE nexus_vk nexus_memory)
 add_test(NAME vk_renderer COMMAND test_vk_renderer)
-set_tests_properties(vk_renderer PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(gpu_bench tests/gpu_bench.cpp) # timings (docs/PERFORMANCE.md); the test only sees that it draws
+target_link_libraries(gpu_bench PRIVATE nexus_vk nexus_memory)
+add_test(NAME gpu_bench COMMAND gpu_bench 3 40)
+set_tests_properties(vk_renderer gpu_bench PROPERTIES SKIP_RETURN_CODE 77)
 # deko3d (the homebrew GPU driver, built for this host by tests/deko3d/build_host.sh) on NEXUS's GPU:
 # -DNEXUS_DEKO3D=<deko3d source> -DNEXUS_LIBNX=<libnx source> -DNEXUS_DEKO3D_HOST=<build_host.sh's output>
 if(NEXUS_DEKO3D_HOST)

@@ -472,3 +472,18 @@ game does not.
   and uploads it. With it, a draw reads and compares the 4 MiB and reuses the image.
 - **Not measured.** GPU hardware, where the upload crosses PCIe and the saving is expected to be
   larger. Nothing has run on hardware yet.
+
+## Render passes kept open, shared buffers (22 Dec 2026, NEXUS's own Vulkan renderer, measured)
+
+`gpu_bench` (tests/gpu_bench.cpp): a 1280x720 frame with a depth target, small textured triangles that each
+have their own vertices and texture, a full-screen pass that samples the first target, and the CPU's read of
+the picture. Development container, 2 virtual CPUs, llvmpipe: a **software rasteriser**, so these are
+processor costs of NEXUS and of llvmpipe, not graphics card figures. The pictures are identical.
+
+| Draws in a frame | Before | After |
+|---|---|---|
+| 1 | 20.4 ms | 23.5 ms |
+| 301 | 74.6 ms | 44.7 ms |
+| 1001 | 192.4 ms | 90.2 ms |
+
+(One run each of 10 frames; the 1-draw figures differ by less than the noise between runs of this container.)

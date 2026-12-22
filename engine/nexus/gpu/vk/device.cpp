@@ -269,6 +269,8 @@ Device::~Device() {
         std::string why;
         Flush(why);
         f_.vkDeviceWaitIdle(device_);
+        for (auto* list : {&chunks_.used, &chunks_.free}) for (Buffer& b : *list) DestroyBufferNow(b);
+        for (auto* list : {&set_pools_.used, &set_pools_.free}) for (VkDescriptorPool p : *list) f_.vkDestroyDescriptorPool(device_, p, nullptr);
         if (pipeline_cache_) f_.vkDestroyPipelineCache(device_, pipeline_cache_, nullptr);
         if (fence_) f_.vkDestroyFence(device_, fence_, nullptr);
         if (pool_) f_.vkDestroyCommandPool(device_, pool_, nullptr);
@@ -395,7 +397,81 @@ bool Device::ImportHost(void* host, VkDeviceSize size, Buffer& out, std::string&
     return true;
 }
 
+bool Device::Transient(VkDeviceSize size, VkDeviceSize align, Buffer& out, std::string& why) {
+    out = Buffer{};
+    const VkBufferUsageFlags usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                                     VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (size > kChunk / 2) return CreateBuffer(size, usage, true, out, why); // its own
+    VkDeviceSize at = chunks_.used.empty() ? kChunk : (chunk_used_ + align - 1) / align * align;
+    if (at + size > kChunk) {
+        Buffer b;
+        if (!chunks_.free.empty()) { b = chunks_.free.back(); chunks_.free.pop_back(); }
+        else if (!CreateBuffer(kChunk, usage, true, b, why)) { DestroyBufferNow(b); return false; }
+        chunks_.used.push_back(b);
+        at = 0;
+    }
+    out = chunks_.used.back();
+    out.map = static_cast<u8*>(out.map) + at;
+    out.offset = at;
+    out.size = size;
+    out.transient = true;
+    chunk_used_ = at + size;
+    return true;
+}
+
+bool Device::AllocateSet(VkDescriptorSetLayout layout, VkDescriptorSet& out, std::string& why) {
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &layout;
+    for (int attempt = 0;; ++attempt) {
+        if (!set_pools_.used.empty()) {
+            ai.descriptorPool = set_pools_.used.back();
+            const VkResult r = f_.vkAllocateDescriptorSets(device_, &ai, &out);
+            if (r == VK_SUCCESS) return true;
+            if (attempt || (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL)) { why = std::string("vkAllocateDescriptorSets failed: ") + ResultName(r); return false; }
+        }
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+        if (!set_pools_.free.empty()) {
+            pool = set_pools_.free.back();
+            set_pools_.free.pop_back();
+            f_.vkResetDescriptorPool(device_, pool, 0);
+        } else {
+            constexpr u32 kSets = 512;
+            const VkDescriptorPoolSize ps[4] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kSets * 8}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kSets * 8},
+                                                {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSets * 5}, {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, kSets * 2}};
+            VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+            pi.maxSets = kSets;
+            pi.poolSizeCount = 4;
+            pi.pPoolSizes = ps;
+            NEXUS_VK_TRY(f_.vkCreateDescriptorPool(device_, &pi, nullptr, &pool), "vkCreateDescriptorPool");
+        }
+        set_pools_.used.push_back(pool);
+    }
+}
+
+void Device::BeginOperation() {
+    chunks_.first = chunks_.used.empty() ? 0 : chunks_.used.size() - 1;
+    set_pools_.first = set_pools_.used.empty() ? 0 : set_pools_.used.size() - 1;
+}
+
+void Device::BeginPass(const Pass& p) {
+    VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    rb.renderPass = p.pass;
+    rb.framebuffer = p.framebuffer;
+    rb.renderArea = {{0, 0}, {p.width, p.height}};
+    f_.vkCmdBeginRenderPass(cmd_, &rb, VK_SUBPASS_CONTENTS_INLINE);
+    pass_ = p;
+    in_pass_ = true;
+    ++passes_;
+}
+
+void Device::EndPass() {
+    if (in_pass_) f_.vkCmdEndRenderPass(cmd_);
+    in_pass_ = false;
+}
+
 void Device::DestroyBuffer(Buffer& b) {
+    if (b.transient) { b = Buffer{}; return; } // the shared buffer stays
     if (open_ && (b.buffer || b.memory)) { // the batch may use it
         Buffer held = b;
         deferred_.push_back([this, held]() mutable { DestroyBufferNow(held); });
@@ -427,10 +503,13 @@ void Device::Serialise() {
 bool Device::Flush(std::string& why) {
     bool ok = true;
     if (open_) {
+        EndPass();
         open_ = false;
         recorded_ = 0;
         ++batches_;
         ok = EndOneTime(why);
+        Recycle(chunks_);
+        Recycle(set_pools_);
     }
     // deferred work runs even after a failure: the device is idle or lost either way
     std::vector<std::function<void()>> run;

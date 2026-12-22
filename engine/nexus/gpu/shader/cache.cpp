@@ -72,7 +72,7 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 21; // 21: transform feedback; 20: jump tables; 19: storage images; 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
+constexpr u32 kFormat = 22; // 22: constant buffer sizes; 21: transform feedback; 20: jump tables; 19: storage images; 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
                             // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input; 8: integer texture handles; 9: alpha test; 10: global memory base pointers; 11: compute; 12: biased sampling outside pixel programs;
                             // 13: shared memory of exactly the declared size; 14: a sorted global memory table of any length;
                             // 15: point size for draws of points
@@ -152,6 +152,14 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
     out.uses_global = p.uses_global;
     out.local_bytes = p.local_bytes;
     for (u32 i = 0; i < p.cbufs_used.size(); ++i) if (p.cbufs_used[i]) out.cbufs_used |= 1u << i;
+    for (const ir::Block& b : p.blocks)
+        for (u32 id : b.code) {
+            const ir::Inst& in = p.insts[id];
+            if (in.op != ir::Opcode::GetCbuf) continue;
+            const ir::Inst& off = p.insts[in.args[0]];
+            const u32 need = off.op == ir::Opcode::Imm ? std::min((off.imm | 15u) + 1, 0x10000u) : 0x10000u;
+            for (u32 k = in.imm; k < (in.nargs > 1 ? out.cbuf_bytes.size() : in.imm + 1); ++k) out.cbuf_bytes[k] = std::max(out.cbuf_bytes[k], off.imm > 0xFFFFFFF0u ? 0x10000u : need);
+        }
     for (auto [key, mode] : p.inputs) {
         (void)mode;
         const u32 a = key & 0xFFFF;
@@ -269,6 +277,7 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             x.U32(e->uses_global);
             x.U32(e->local_bytes);
             x.U32(e->cbufs_used);
+            for (u32 b : e->cbuf_bytes) x.U32(b);
             x.U32(e->input_slots);
             x.U32(u32{e->reads_front_face} | u32{e->writes_layer} << 1 | u32{e->writes_viewport} << 2 | u32{e->uses_vote} << 3 | u32{e->interpolates_at_offset} << 4);
             x.U32(static_cast<u32>(e->global_bases.size()));
@@ -409,6 +418,7 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         e->uses_global = x.U32() != 0;
         e->local_bytes = x.U32();
         e->cbufs_used = x.U32();
+        for (u32& b : e->cbuf_bytes) if ((b = x.U32()) > 0x10000) x.ok = false; // (checked at the end)
         e->input_slots = x.U32();
         const u32 uses = x.U32();
         e->reads_front_face = uses & 1;
