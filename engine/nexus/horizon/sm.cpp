@@ -68,6 +68,7 @@ void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg) {
     // one GPU and one display per kernel; nvdrv sessions of the application share the driver state
     auto gpu = std::make_shared<gpu::Gpu>();
     gpu->renderer = cfg->renderer;
+    gpu->shader_cache = cfg->shader_cache;
     auto nv = MakeNvState(gpu);
     for (const char* name : {"nvdrv", "nvdrv:a"})
         k.RegisterService(name, [nv, n = std::string(name)] { return MakeNvdrv(n, nv); });

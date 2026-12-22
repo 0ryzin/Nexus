@@ -948,7 +948,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         gi.pDynamicState = &ds;
         gi.layout = p.layout;
         gi.renderPass = p.render_pass;
-        if (VkResult r = f.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gi, nullptr, &p.pipeline); r) return fail("vkCreateGraphicsPipelines", r);
+        if (VkResult r = f.vkCreateGraphicsPipelines(device, dev_.pipeline_cache(), 1, &gi, nullptr, &p.pipeline); r) return fail("vkCreateGraphicsPipelines", r);
         for (u32 j : slots) keep_.push_back(d.stages[j].shader);
         it = pipelines_.emplace(key, p).first;
     }
@@ -1361,7 +1361,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
         ci.stage.pName = "main";
         ci.layout = p.layout;
         ci.flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT; // large grids run as several vkCmdDispatchBase
-        if (VkResult r = f.vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &p.pipeline); r) return failp("vkCreateComputePipelines", r);
+        if (VkResult r = f.vkCreateComputePipelines(device, dev_.pipeline_cache(), 1, &ci, nullptr, &p.pipeline); r) return failp("vkCreateComputePipelines", r);
         keep_.push_back(c.shader);
         it = compute_pipelines_.emplace(&sh, p).first;
     }

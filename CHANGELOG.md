@@ -12,6 +12,9 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   window of their own, after NEXUS's loading screen. NEXUS Home, F11, screenshots and recording keys work
   as with the production engine. Checked with a small test program on Linux; Windows is built but not
   tried yet, and no real game has run.
+- **NEXUS's own engine keeps the shaders it has compiled.** Each game's compiled shaders are saved and
+  loaded the next time, and NEXUS's loading screen shows their progress. Damaged files, or files from another
+  graphics card or driver, are not used.
 - **NEXUS's own engine uses your controllers and your key bindings.** Xbox, PlayStation, Nintendo, Steam
   Deck and other controllers, up to eight players, with motion, vibration and your button layouts from
   NEXUS's settings, and the keyboard and mouse controls you set. Checked with simulated controllers only.

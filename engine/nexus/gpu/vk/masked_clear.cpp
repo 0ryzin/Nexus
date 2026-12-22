@@ -112,7 +112,7 @@ std::string MaskedClear::Prepare(const Request& q) {
         gi.pDynamicState = &dy;
         gi.layout = layout_;
         gi.renderPass = q.pass;
-        r = f.vkCreateGraphicsPipelines(d, VK_NULL_HANDLE, 1, &gi, nullptr, &out);
+        r = f.vkCreateGraphicsPipelines(d, dev_.pipeline_cache(), 1, &gi, nullptr, &out);
     }
     for (VkShaderModule m : mod) if (m) f.vkDestroyShaderModule(d, m, nullptr);
     if (r) return std::string("the masked clear's pipeline failed: ") + ResultName(r);

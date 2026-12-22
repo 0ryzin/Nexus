@@ -25,6 +25,7 @@
 
 #include "gpu/block_linear.h"
 #include "audio/core.h"
+#include "gpu/vk/disk_cache.h"
 #include "gpu/vk/presenter.h"
 #include "gpu/vk/renderer.h"
 #include "host/window.h"
@@ -111,6 +112,7 @@ int main(int argc, char** argv) {
         if (vulkan) {
             renderer = std::make_unique<nexus::gpu::vk::VulkanRenderer>(*device);
             opt.renderer = renderer.get();
+            opt.shader_cache = nexus::gpu::vk::DiskCache(*device).shaders(); // compiled for this device; not kept on disk
         }
     }
     std::unique_ptr<nexus::gpu::vk::Presenter> presenter;

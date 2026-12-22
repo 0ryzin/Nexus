@@ -26,7 +26,7 @@ Phase 4 of 9: xenOS services (the GPU's remaining items below are worked in betw
 ## Latest verified commit
 
 The head of `engine-dev` (this file is updated in the same commit as the work it describes).
-Every push goes through a full local run: release 65/65 and ASan+UBSan tests. CI: all jobs
+Every push goes through a full local run: release 68/68 and ASan+UBSan tests. CI: all jobs
 of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list`.
 
 ## Completed (verified)
@@ -44,6 +44,7 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
 | `hwopus` (libopus 1.5.2, vendored), `mii:u`/`mii:e`, `irs` | `test_opus.c` 49 checks, `test_services.c` 133; no game |
 | Controllers: eight players, SDL 3 (Xbox, DualShock, DualSense, Pro, Joy-Con, Deck, generic), layouts, dead zones, motion, vibration, hot-plug; keyboard and mouse from the application's settings | `test_pads` 33, `test_keyboard` 38, `test_hid.c` 96 checks; SDL virtual controllers only, no real one |
 | The game inside the NEXUS window (`embed`, reveal, resize, NEXUS Home paused or in the background, shortcuts, screenshots, status) | `test_window` 22, `test_engine_game` 35 checks on X11 (Xvfb, lavapipe) with a guest program; Win32 only compiled; the Linux app's GTK side only compiled |
+| Shader and pipeline cache on disk per game (`<data>/independent/shaders`), written every 30 s and at the end, read at start with `loadStage`/`loadDone`/`loadTotal` | `test_disk_cache` 18 checks (next start, damaged files, another device); lavapipe only |
 | SVCs: memory attributes, physical memory, resource limits, thread activity and context, transfer memory, user-buffer requests | guest program, 71 checks in every mode |
 | Engine library `nexus_engine` (ABI v2), session thread, keyboard input, real-time pacing | `test_engine_abi` (CI under Xvfb) |
 | App: setting `emulator.independentEngine`, `Engine/independent` packaging (Windows, Linux) | `nexus-linux-app` CI; full packaging not run yet (`main`/`build/**` only) |
@@ -63,8 +64,8 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
 4. **Input:** done, except: a calibration page in the app (the engine learns each stick's rest position by
    itself); keyboard bindings made in an "input profile" of the production engine for controllers.
 5. **Presentation inside NEXUS:** done for Windows and X11 (see Completed). Still to do:
-   - the loading stages of the shader preparation screen (`loadStage`/`loadDone`/`loadTotal`,
-     `nexus_engine_prepare_shaders`), with a shader cache on disk;
+   - building the pipelines themselves before the game starts (needs a pipeline description on disk; today the
+     shaders and the driver's own cache are loaded, and a pipeline is made at its first use);
    - the console's own dialogs (`HostConfig::dialog`: keyboard, error messages) shown by the app;
    - a run of the real application with the engine (the workspace cannot build it).
 6. **CPU:**
@@ -123,6 +124,6 @@ controller system, embedding, the AArch64 JIT and a complete GPU feature set.
 1. (Counters, reports, conditional rendering, transform feedback: done, 22 Dec.)
 2. (AudioRenderer and the start-up services: done, 22 Dec.)
 3. (Content, SVCs, `hwopus`, `mii`, `irs`: done, 22 Dec.)
-4. (Input and the game inside the NEXUS window: done, 22 Dec.) Shader cache on disk with the loading stages,
-   then the dialogs, then the AArch64 JIT and performance.
+4. (Input and the game inside the NEXUS window: done, 22 Dec.) (Shader cache on disk
+   with the loading stages: done.) Now the dialogs, then the AArch64 JIT and performance.
    The GPU's remaining items (deko3d tests, performance, the rare states) come back after them.

@@ -20,6 +20,8 @@ class Renderer;
 
 namespace nexus::audio { class AudioCore; }
 
+namespace nexus::gpu::shader { class ShaderCache; }
+
 namespace nexus::horizon {
 
 // A buffer the display showed (vi), for the front end. The pixels are plane 0 as they are in guest
@@ -75,6 +77,7 @@ struct HostConfig {
     std::function<void(const PresentedFrame&)> present;
     // The renderer the GPU's draws and clears go to (none: they stop the channel with a gap).
     gpu::Renderer* renderer = nullptr;
+    std::shared_ptr<gpu::shader::ShaderCache> shader_cache; // compiled shaders (none: a cache of this run only)
     // The audio core guest audio goes to (audio/core.h); none: opening an audio output is a gap.
     std::shared_ptr<nexus::audio::AudioCore> audio;
 

@@ -19,6 +19,7 @@
 
 namespace nexus::audio { class AudioCore; }
 namespace nexus::host { class Window; }
+namespace nexus::gpu::shader { class ShaderCache; }
 
 namespace nexus::abi {
 
@@ -68,6 +69,7 @@ private:
     void Run();
     void Loop(); // once every few milliseconds: window, controllers, shortcuts
     void Shortcuts(const input::HostInput& in);
+    void Stage(const char* what, u32 done = 0, u32 total = 0);
     void SaveShot(const std::vector<u8>& rgba, u32 width, u32 height);
     void SetState(const char* s, std::string code = {}, std::string message = {});
     void Fail(const std::string& code, const std::string& message) { SetState("error", code, message); }
@@ -80,9 +82,13 @@ private:
     std::atomic<uintptr_t> native_{0};
     std::atomic<bool> embedded_{false}, fullscreen_{false};
     std::atomic<u32> asked_min_{0}, asked_max_{0}, asks_{0};
+    std::atomic<u64> pipelines_{0};
     std::shared_ptr<audio::AudioCore> audio_;
 
     std::mutex m_; // below, for the status
+    std::string stage_; // what is loading: "preparing", "shaders"
+    u32 stage_done_ = 0, stage_total_ = 0;
+    std::shared_ptr<gpu::shader::ShaderCache> shaders_;
     std::string state_ = "starting", code_, message_, notes_, last_shot_;
     u64 program_id_ = 0;
     std::deque<float> frame_times_; // milliseconds, oldest first

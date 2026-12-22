@@ -260,6 +260,7 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     r = f.vkCreateFence(d->device_, &fci, nullptr, &d->fence_);
     if (r != VK_SUCCESS) { why = std::string("vkCreateFence: ") + ResultName(r); return nullptr; }
+    if (!d->UsePipelineCache({}, why)) return nullptr;
     return d;
 }
 
@@ -268,11 +269,42 @@ Device::~Device() {
         std::string why;
         Flush(why);
         f_.vkDeviceWaitIdle(device_);
+        if (pipeline_cache_) f_.vkDestroyPipelineCache(device_, pipeline_cache_, nullptr);
         if (fence_) f_.vkDestroyFence(device_, fence_, nullptr);
         if (pool_) f_.vkDestroyCommandPool(device_, pool_, nullptr);
         f_.vkDestroyDevice(device_, nullptr);
     }
     if (instance_) f_.vkDestroyInstance(instance_, nullptr);
+}
+
+bool Device::UsePipelineCache(const std::vector<u8>& data, std::string& why) {
+    VkPhysicalDeviceProperties p{};
+    f_.vkGetPhysicalDeviceProperties(phys_, &p);
+    u32 h[4] = {};
+    if (!data.empty()) {
+        if (data.size() < 32) { why = "too short"; return false; }
+        std::memcpy(h, data.data(), sizeof h); // header length, version, vendor, device, then the driver's id
+        if (h[0] != 32 || h[1] != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || h[2] != p.vendorID || h[3] != p.deviceID || std::memcmp(data.data() + 16, p.pipelineCacheUUID, VK_UUID_SIZE) != 0) {
+            why = "made by another device or driver version";
+            return false;
+        }
+    }
+    VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    ci.initialDataSize = data.size();
+    ci.pInitialData = data.data();
+    VkPipelineCache c = VK_NULL_HANDLE;
+    if (VkResult r = f_.vkCreatePipelineCache(device_, &ci, nullptr, &c); r) { why = std::string("vkCreatePipelineCache failed: ") + ResultName(r); return false; }
+    if (pipeline_cache_) f_.vkDestroyPipelineCache(device_, pipeline_cache_, nullptr);
+    pipeline_cache_ = c;
+    return true;
+}
+std::vector<u8> Device::PipelineCacheData() const {
+    size_t n = 0;
+    if (!pipeline_cache_ || f_.vkGetPipelineCacheData(device_, pipeline_cache_, &n, nullptr) != VK_SUCCESS) return {};
+    std::vector<u8> d(n);
+    if (f_.vkGetPipelineCacheData(device_, pipeline_cache_, &n, d.data()) != VK_SUCCESS) return {}; // (it grew meanwhile: next time)
+    d.resize(n);
+    return d;
 }
 
 u32 Device::MemoryType(u32 bits, VkMemoryPropertyFlags want) const {

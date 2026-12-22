@@ -25,6 +25,7 @@ struct LaunchOptions {
     bool use_jit = false; // AArch64 code on the NEXUS recompiler instead of the interpreter
     std::string sd_root;   // host folder used as the SD card ("" = no SD card)
     std::string save_root; // host folder for save data ("" = none); keep separate from the production engine's saves
+    std::shared_ptr<gpu::shader::ShaderCache> shader_cache;     // compiled shaders (gpu/vk/disk_cache.h); none: kept for this run only
     gpu::Renderer* renderer = nullptr;                          // where draws go (none: draws stop with a gap)
     std::function<void(const horizon::PresentedFrame&)> present; // each frame the display shows
     std::shared_ptr<audio::AudioCore> audio;                     // where guest audio goes (none: audio outputs are gaps)

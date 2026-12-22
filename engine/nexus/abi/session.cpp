@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +23,7 @@
 #include "common/png.h"
 #include "fs/keys.h"
 #include "fs/storage.h"
+#include "gpu/vk/disk_cache.h"
 #include "gpu/vk/presenter.h"
 #include "gpu/vk/renderer.h"
 #include "host/window.h"
@@ -128,6 +130,12 @@ void Session::SetState(const char* s, std::string code, std::string message) {
     if (!code.empty()) code_ = std::move(code);
     if (!message.empty()) message_ = std::move(message);
 }
+void Session::Stage(const char* what, u32 done, u32 total) {
+    std::lock_guard<std::mutex> g(m_);
+    stage_ = what;
+    stage_done_ = done;
+    stage_total_ = total;
+}
 void Session::SetVolume(int v) {
     volume_ = v;
     std::lock_guard<std::mutex> g(m_);
@@ -161,6 +169,17 @@ std::string Session::StatusJson() {
     if (!code_.empty()) w.Str("code", code_);
     if (!message_.empty()) w.Str("message", Short(message_, 900));
     if (!notes_.empty()) w.Str("notes", Short(notes_, 500)); // files that could not be used
+    if (!stage_.empty()) { w.Str("loadStage", stage_); w.Num("loadDone", stage_done_); w.Num("loadTotal", stage_total_); }
+    if (shaders_) {
+        const auto s = shaders_->stats();
+        JsonWriter j;
+        j.Num("fromCache", 0); // (whether the driver had a pipeline ready is not known)
+        j.Num("fromPrebuild", 0);
+        j.Num("compiled", static_cast<double>(pipelines_.load()));
+        j.Num("programsReused", static_cast<double>(s.loaded));
+        j.Num("programsTranslated", static_cast<double>(s.misses));
+        w.Raw("shaders", j.Done());
+    }
     w.Num("volume", volume_.load());
     w.Bool("shown", shown_);
     w.Bool("ready", ready_);
@@ -313,6 +332,10 @@ void Session::Run() {
         audio_ = std::move(core);
     }
 
+    // the shaders and pipelines of earlier runs, read once the game is known
+    auto disk = std::make_unique<gpu::vk::DiskCache>(*device);
+    { std::lock_guard<std::mutex> g(m_); shaders_ = disk->shaders(); }
+
     // controllers, keyboard and mouse, and the shortcuts
     {
         input::PadOptions po;
@@ -338,6 +361,7 @@ void Session::Run() {
     opt.sd_root = S(own / "sdmc");
     opt.save_root = S(own / "save");
     opt.renderer = renderer.get();
+    opt.shader_cache = disk->shaders();
     opt.audio = audio_;
     std::string present_error;
     opt.present = [&](const horizon::PresentedFrame& f) {
@@ -356,6 +380,7 @@ void Session::Run() {
         }
         last_frame_ = now;
         ++frames_;
+        pipelines_ = renderer->pipelines();
         if (shots_done_ != shots_wanted_) { // one picture for all that was asked for since the last frame
             shots_done_ = shots_wanted_;
             std::vector<u8> rgba;
@@ -364,6 +389,7 @@ void Session::Run() {
             if (req_.screenshot_dir.empty() || !gpu::vk::ConvertFrame(g, rgba, w, h, e)) ++shot_failures_; else SaveShot(rgba, w, h);
         }
     };
+    Stage("preparing");
     runtime::Runtime rt(opt);
     horizon::HostConfig& cfg = rt.config();
     cfg.album_root = req_.screenshot_dir.empty() ? S(own / "album") : req_.screenshot_dir;
@@ -418,6 +444,30 @@ void Session::Run() {
     if (!load_error.empty()) return Fail("load", load_error);
     if (stop_) return SetState("stopped");
     if (auto p = rt.process()) { std::lock_guard<std::mutex> g(m_); program_id_ = p->program_id; }
+    {
+        char title[24];
+        std::snprintf(title, sizeof title, "%016llx", static_cast<unsigned long long>(program_id_ ? program_id_ : std::hash<std::string>{}(req_.game))); // (homebrew has no id)
+        const std::string found = disk->Load(S(own / "shaders"), title, [this](u32 done, u32 total) { Stage("shaders", done, total); });
+        std::fprintf(stderr, "nexus engine: %s\n", found.c_str());
+    }
+    Stage("");
+    // new shaders are written now and then, so that a crash does not lose them
+    struct Saver {
+        gpu::vk::DiskCache& disk;
+        std::mutex m;
+        std::condition_variable wake;
+        bool end = false;
+        std::thread t{[this] {
+            std::unique_lock<std::mutex> l(m);
+            while (!wake.wait_for(l, std::chrono::seconds(30), [this] { return end; })) { l.unlock(); disk.Save(); l.lock(); }
+        }};
+        ~Saver() {
+            { std::lock_guard<std::mutex> l(m); end = true; }
+            wake.notify_all();
+            t.join();
+            if (const std::string e = disk.Save(); !e.empty()) std::fprintf(stderr, "nexus engine: %s\n", e.c_str());
+        }
+    } saver{*disk, {}, {}};
     SetState("running");
 
     // real time: emulated time may run ahead of the wall clock by at most 2 ms; when it falls

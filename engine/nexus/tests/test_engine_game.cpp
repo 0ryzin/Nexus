@@ -190,6 +190,9 @@ int main() {
     Key(kReturn, true);
     CHECK(Until([] { return Has(Status(), "\"state\":\"stopped\""); }), "%s", Status().c_str());
     CHECK(Until([] { return At(500, 500) == kOuter; }, 1000) && Game() == 0, "its picture is gone");
+    int cache_files = 0;
+    for (const auto& e : std::filesystem::directory_iterator(data / "independent" / "shaders", ec)) cache_files += e.path().extension() == ".pipelines" || e.path().extension() == ".shaders";
+    CHECK(Has(Status(), "\"shaders\":{") && !Has(Status(), "loadStage") && std::filesystem::is_directory(data / "independent" / "shaders"), "%d files", cache_files);
     // again, ended by NEXUS while it plays
     CHECK(start(request.c_str()) == 0 && start(request.c_str()) == -1, "one game at a time");
     CHECK(Until([] { return Has(Status(), "\"ready\":true"); }, 30000));

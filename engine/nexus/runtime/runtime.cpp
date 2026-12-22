@@ -32,6 +32,7 @@ Runtime::Runtime(const LaunchOptions& opt) {
     cfg->sd_root = opt.sd_root;
     cfg->save_root = opt.save_root;
     cfg->renderer = opt.renderer;
+    cfg->shader_cache = opt.shader_cache;
     cfg->present = opt.present;
     cfg->audio = opt.audio;
     cfg->input = opt.input;

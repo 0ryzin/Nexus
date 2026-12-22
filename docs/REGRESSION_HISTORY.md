@@ -16,6 +16,15 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+- **Shaders were compiled without the device's denormal mode** (22 Dec 2026, found while adding the disk cache).
+  `caps.denorm_mode` was measured but never given to the shader compiler's configuration. `DiskCache` now passes
+  it, for the engine library and for `nexus_run`. `test_disk_cache` checks it.
+- **A shader cache could not be saved twice on Windows** (22 Dec 2026, found by reading; not seen in use).
+  `std::rename` does not replace an existing file there. `std::filesystem::rename` does.
+- **`test_engine_game` failed once on its touch check** (22 Dec 2026), then passed three times alone. Tests with a
+  window ran side by side on one X server, sharing its pointer and focus: the likely cause. They now run one
+  at a time (`RESOURCE_LOCK display`).
+
 - **The Windows job failed after the audio renderer was added** (22 Dec 2026, `bf84d74`).
   - **Likely cause:** `tests/test_audren.cpp` used `M_PI`, which the Windows headers do not define. The
     log cannot be read from the workspace, so this is inferred from the source.

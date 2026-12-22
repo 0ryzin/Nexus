@@ -30,7 +30,7 @@
 namespace nexus::gpu::shader {
 
 // Bump whenever translation, optimisation or emission change what is generated.
-constexpr u32 kShaderCompilerVersion = 5; // 5: jump tables; 4: storage images, texture handles in registers, TMML, four gather offsets, half results (22 Dec 2026); 3: condition codes, functions, 25 more instructions, effects under a predicate (22 Dec 2026); 2: textures, depth, local memory, geometry, ... (16 Dec 2026)
+constexpr u32 kShaderCompilerVersion = 6; // 6: transform feedback (22 Dec 2026); 5: jump tables; 4: storage images, texture handles in registers, TMML, four gather offsets, half results (22 Dec 2026); 3: condition codes, functions, 25 more instructions, effects under a predicate (22 Dec 2026); 2: textures, depth, local memory, geometry, ... (16 Dec 2026)
 
 struct CompiledShader {
     SpirvStage stage = SpirvStage::Vertex;
@@ -80,7 +80,7 @@ public:
     // Persistence. Load returns false (with the reason) when nothing could be used; entries
     // already in memory stay. Save writes every entry.
     bool Save(const std::string& path, std::string* error = nullptr) const;
-    bool Load(const std::string& path, std::string* reason = nullptr);
+    bool Load(const std::string& path, std::string* reason = nullptr, const std::function<void(u32 done, u32 total)>& progress = {});
 
     struct Stats { u64 hits = 0, misses = 0, loaded = 0, rejected_files = 0, collisions = 0; };
     Stats stats() const { std::lock_guard<std::mutex> l(lock_); return stats_; }

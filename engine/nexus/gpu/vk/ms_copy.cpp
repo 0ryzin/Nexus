@@ -208,7 +208,7 @@ std::string SampleCopier::MakePipeline(const Key& key, bool stencil, VkRenderPas
         gi.pDynamicState = &dy;
         gi.layout = layout_;
         gi.renderPass = pass;
-        r = f.vkCreateGraphicsPipelines(d, VK_NULL_HANDLE, 1, &gi, nullptr, &out);
+        r = f.vkCreateGraphicsPipelines(d, dev_.pipeline_cache(), 1, &gi, nullptr, &out);
     }
     for (VkShaderModule m : mod) if (m) f.vkDestroyShaderModule(d, m, nullptr);
     return r ? std::string("the sample copy pipeline failed: ") + ResultName(r) : std::string();

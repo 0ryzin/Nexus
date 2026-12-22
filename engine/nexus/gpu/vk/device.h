@@ -100,6 +100,12 @@ public:
     bool ImportHost(void* host, VkDeviceSize size, Buffer& out, std::string& why);
     void DestroyBuffer(Buffer& b);
 
+    // The driver's pipeline cache: every pipeline is made with it. UsePipelineCache starts from data an
+    // earlier run got (false with `why`: another device or driver, or not such data).
+    VkPipelineCache pipeline_cache() const { return pipeline_cache_; }
+    bool UsePipelineCache(const std::vector<u8>& data, std::string& why);
+    std::vector<u8> PipelineCacheData() const;
+
     // The batch: work is recorded into one command buffer that is submitted only by Flush (the
     // renderer's synchronisation points, or when the host needs results). Work recorded after other
     // work waits for all of it (a full memory barrier), as separate submissions did. While a batch
@@ -131,6 +137,7 @@ private:
     bool EndOneTime(std::string& why);
     void Serialise();
     void DestroyBufferNow(Buffer& b);
+    VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
     bool open_ = false;
     u32 recorded_ = 0;
     u64 batches_ = 0;

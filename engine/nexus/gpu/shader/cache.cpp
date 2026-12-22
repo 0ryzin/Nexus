@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // NEXUS shader cache (see cache.h). Original NEXUS code.
 #include "gpu/shader/cache.h"
+
+#include <fstream>
+
+#include "common/paths.h"
 #include "gpu/shader/global_bases.h"
 
 #include <bit>
@@ -280,18 +284,22 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
         }
     }
     const std::string tmp = path + ".tmp";
-    FILE* f = std::fopen(tmp.c_str(), "wb");
-    if (!f) { if (error) *error = "cannot write " + tmp; return false; }
-    const bool ok = std::fwrite(w.d.data(), 1, w.d.size(), f) == w.d.size();
-    if (std::fclose(f) != 0 || !ok || std::rename(tmp.c_str(), path.c_str()) != 0) { // replaced in one step
-        std::remove(tmp.c_str());
+    {
+        std::ofstream f(PathOf(tmp), std::ios::binary);
+        f.write(reinterpret_cast<const char*>(w.d.data()), static_cast<std::streamsize>(w.d.size()));
+        if (!f.flush()) { if (error) *error = "cannot write " + tmp; return false; }
+    }
+    std::error_code ec;
+    std::filesystem::rename(PathOf(tmp), PathOf(path), ec); // replaced in one step, on Windows too
+    if (ec) {
+        std::filesystem::remove(PathOf(tmp), ec);
         if (error) *error = "cannot write " + path;
         return false;
     }
     return true;
 }
 
-bool ShaderCache::Load(const std::string& path, std::string* reason) {
+bool ShaderCache::Load(const std::string& path, std::string* reason, const std::function<void(u32, u32)>& progress) {
     auto fail = [&](const std::string& why) {
         if (reason) *reason = why;
         std::lock_guard<std::mutex> l(lock_);
@@ -300,12 +308,11 @@ bool ShaderCache::Load(const std::string& path, std::string* reason) {
     };
     std::vector<u8> d;
     {
-        FILE* f = std::fopen(path.c_str(), "rb");
+        std::ifstream f(PathOf(path), std::ios::binary | std::ios::ate);
         if (!f) { if (reason) *reason = "no cache file"; return false; }
-        u8 buf[65536];
-        size_t n;
-        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) d.insert(d.end(), buf, buf + n);
-        std::fclose(f);
+        d.resize(static_cast<size_t>(f.tellg()));
+        f.seekg(0);
+        if (!d.empty() && !f.read(reinterpret_cast<char*>(d.data()), static_cast<std::streamsize>(d.size()))) return fail("cannot be read");
     }
     Reader r{d};
     if (r.U32() != kMagic || !r.ok) return fail("not a NEXUS shader cache");
@@ -319,6 +326,7 @@ bool ShaderCache::Load(const std::string& path, std::string* reason) {
     u32 loaded = 0;
     std::string stopped;
     for (u32 k = 0; k < count; ++k) {
+        if (progress && k % 64 == 0) progress(k, count);
         const u64 key = r.U64();
         const u32 size = r.U32();
         const u64 sum = r.U64();
@@ -429,6 +437,7 @@ bool ShaderCache::Load(const std::string& path, std::string* reason) {
         stats_.loaded += loaded;
     }
     if (!stopped.empty()) { if (reason) *reason = stopped + " (" + std::to_string(loaded) + " entries before it loaded)"; return loaded > 0; }
+    if (progress) progress(count, count);
     if (reason) *reason = std::to_string(loaded) + " entries loaded";
     return true;
 }
