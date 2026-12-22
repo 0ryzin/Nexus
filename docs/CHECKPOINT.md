@@ -45,6 +45,8 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
 | Controllers: eight players, SDL 3 (Xbox, DualShock, DualSense, Pro, Joy-Con, Deck, generic), layouts, dead zones, motion, vibration, hot-plug; keyboard and mouse from the application's settings | `test_pads` 33, `test_keyboard` 38, `test_hid.c` 96 checks; SDL virtual controllers only, no real one |
 | The game inside the NEXUS window (`embed`, reveal, resize, NEXUS Home paused or in the background, shortcuts, screenshots, status) | `test_window` 22, `test_engine_game` 35 checks on X11 (Xvfb, lavapipe) with a guest program; Win32 only compiled; the Linux app's GTK side only compiled |
 | Shader and pipeline cache on disk per game (`<data>/independent/shaders`), written every 30 s and at the end, read at start with `loadStage`/`loadDone`/`loadTotal` | `test_disk_cache` 18 checks (next start, damaged files, another device); lavapipe only |
+| **The real application with the real engine**, from the library to playing inside the window, dialogs, Home and close | `app/tools/uitest/independent_engine.py` 13 checks (Xvfb, lavapipe, guest program); `GOPROXY=direct` builds the app here |
+| The console's keyboard and error message shown by NEXUS | `test_engine_game` 49, `game_dialog.py` 15 checks, `TestConsoleKeyboard` |
 | SVCs: memory attributes, physical memory, resource limits, thread activity and context, transfer memory, user-buffer requests | guest program, 71 checks in every mode |
 | Engine library `nexus_engine` (ABI v2), session thread, keyboard input, real-time pacing | `test_engine_abi` (CI under Xvfb) |
 | App: setting `emulator.independentEngine`, `Engine/independent` packaging (Windows, Linux) | `nexus-linux-app` CI; full packaging not run yet (`main`/`build/**` only) |
@@ -59,15 +61,13 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
 2. **AudioRenderer:** done, except `audctl` (system volumes; few games use it) and manual execution mode.
 3. **xenOS:** the inventory is in `docs/stage2/SERVICES.md`. Still missing:
    - `mii`: conversion from and to the 3DS and stored formats (gaps); the console's own default characters;
-   - content: the app does not pass update and add-on files to the engine library yet;
    - rare SVCs: 0x23, 0x40-0x44, 0x4B/4C, 0x50.
 4. **Input:** done, except: a calibration page in the app (the engine learns each stick's rest position by
    itself); keyboard bindings made in an "input profile" of the production engine for controllers.
 5. **Presentation inside NEXUS:** done for Windows and X11 (see Completed). Still to do:
    - building the pipelines themselves before the game starts (needs a pipeline description on disk; today the
      shaders and the driver's own cache are loaded, and a pipeline is made at its first use);
-   - the console's own dialogs (`HostConfig::dialog`: keyboard, error messages) shown by the app;
-   - a run of the real application with the engine (the workspace cannot build it).
+   - a run in the application's own windows (GTK, WebView2): the end-to-end test uses Chrome's window.
 6. **CPU:**
    - x86-64 Linux uses the JIT already (the session defaults to it; `guest_kernel_jit` passes on
      Linux CI). This still needs a check that System V, W^X and invalidation are covered by tests.
@@ -85,8 +85,8 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
 - **All GPU validation is on lavapipe**, a software driver. No real GPU has run any of it.
 - **No real sound device has been tried.** WASAPI and Win32 have only been compiled by CI, never
   run.
-- **The app has never been run with the independent engine.** The development workspace cannot
-  build the Go app (no module downloads); only CI builds it.
+- **The app's own window (GTK, WebView2) has not been run with the independent engine**, only the app with its
+  interface in Chrome.
 - **On a Wayland-only desktop** (no XWayland) the game would open a window of its own; everywhere else it is
   inside NEXUS.
 - **ARM64 Linux runs the interpreter.** No AArch64 JIT exists yet.
@@ -103,7 +103,8 @@ validation.
 
 ## Failed tests
 
-The Windows CI job of `bf84d74` failed to build a test (`M_PI`, see REGRESSION_HISTORY); fixed in the next push, to be confirmed.
+- Windows CI (`nexus-core`, job `windows`): builds since `0090483`; **one of 50 tests ends in an exception** there. The
+  job now names it and its last lines in the annotations (`gh api repos/0ryzin/Nexus/check-runs/<job>/annotations`).
 
 ## ETA (realistic ranges, in working sessions of the current length)
 
@@ -125,5 +126,5 @@ controller system, embedding, the AArch64 JIT and a complete GPU feature set.
 2. (AudioRenderer and the start-up services: done, 22 Dec.)
 3. (Content, SVCs, `hwopus`, `mii`, `irs`: done, 22 Dec.)
 4. (Input and the game inside the NEXUS window: done, 22 Dec.) (Shader cache on disk
-   with the loading stages: done.) Now the dialogs, then the AArch64 JIT and performance.
+   with the loading stages: done.) (Dialogs and an end-to-end run of the app: done.) Now the AArch64 JIT and performance.
    The GPU's remaining items (deko3d tests, performance, the rare states) come back after them.

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 )
 
 // fakeEngine stands in for nexus_engine.dll in development/tests (non-Windows only). It follows
@@ -34,6 +35,9 @@ type fakeEngine struct {
 	precached map[string]bool // boot precache finished (the real engine's marker)
 	prepStop  chan bool
 	skip      bool
+	// the console screen the "game" waits for (NEXUS_FAKE_DIALOG=keyboard|error), and the last answer
+	dialog       *GameDialog
+	dialogAnswer string
 }
 
 func newFakeEngine() *fakeEngine { return &fakeEngine{st: EngineStatus{State: "idle"}, volume: 100} }
@@ -62,6 +66,15 @@ func (f *fakeEngine) Start(req EngineRequest) error {
 	if v := os.Getenv("NEXUS_FAKE_ASK_PLAYERS"); v != "" {
 		fmt.Sscanf(v, "%d-%d", &f.st.Players.AskedMin, &f.st.Players.AskedMax)
 		f.st.Players.Asks = 1
+	}
+	f.dialog, f.dialogAnswer = nil, ""
+	if k := os.Getenv("NEXUS_FAKE_DIALOG"); k != "" && req.Dialogs {
+		f.dialog = &GameDialog{ID: 1, Kind: k}
+		if k == "keyboard" {
+			f.dialog.Title, f.dialog.Guide, f.dialog.Min, f.dialog.Max = "What is your name?", "Name", 2, 8
+		} else {
+			f.dialog.Code, f.dialog.Text = "2001-0042", "The game could not reach the island."
+		}
 	}
 	f.skip = false
 	fakeLast = f
@@ -208,6 +221,9 @@ func (f *fakeEngine) run(req EngineRequest) {
 			if !f.st.Shown && (!f.req.RevealOnRequest || f.reveal || time.Since(f.readyAt) > timeout) {
 				f.st.Shown = true
 				f.st.Fullscreen = f.req.Fullscreen
+				if f.dialog != nil {
+					f.st.Dialog = f.dialog.ID
+				}
 			}
 			f.mu.Unlock()
 			if strings.Contains(req.Game, "crash") && f.Status().Frames > 15 {
@@ -282,6 +298,29 @@ func (f *fakeEngine) SetVolume(p int) {
 	f.mu.Unlock()
 }
 func (f *fakeEngine) Focus() {}
+
+func (f *fakeEngine) CanDialog() bool { return true }
+func (f *fakeEngine) Dialog() (GameDialog, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.st.Dialog == 0 || f.dialog == nil {
+		return GameDialog{}, false
+	}
+	return *f.dialog, true
+}
+func (f *fakeEngine) AnswerDialog(id uint32, ok bool, text string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.st.Dialog == 0 || f.st.Dialog != id {
+		return -1
+	}
+	if n := len(utf16.Encode([]rune(text))); ok && f.dialog.Kind == "keyboard" && (n < f.dialog.Min || f.dialog.Max > 0 && n > f.dialog.Max) {
+		return -2
+	}
+	f.st.Dialog, f.dialog = 0, nil
+	f.dialogAnswer = dialogAnswer(id, ok, text)
+	return 0
+}
 
 // Suspend: like the engine, frames stop advancing while suspended and the session stays loaded.
 func (f *fakeEngine) Suspend(on bool) {

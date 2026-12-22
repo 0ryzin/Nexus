@@ -36,6 +36,41 @@ type PlayerSetter interface {
 	SetControllers(pads []EnginePad) int
 }
 
+// DialogHost shows the console's own screens in NEXUS (the independent engine): when a game opens the
+// console's keyboard or an error message, the engine hides the game's picture, blocks its input and reports the
+// dialog's id in its status until AnswerDialog. CanDialog: this engine build has them.
+type DialogHost interface {
+	CanDialog() bool
+	Dialog() (GameDialog, bool)
+	AnswerDialog(id uint32, ok bool, text string) int // 0, -1 not open any more, -2 the text's length does not fit
+}
+
+// GameDialog is a console screen a game waits for: its keyboard, or an error message.
+type GameDialog struct {
+	ID     uint32 `json:"id"`
+	Kind   string `json:"kind"` // keyboard | error
+	Title  string `json:"title,omitempty"`
+	Code   string `json:"code,omitempty"`
+	Detail string `json:"detail,omitempty"`
+	Guide  string `json:"guide,omitempty"`
+	Text   string `json:"text,omitempty"`
+	// Min and Max: the text's length in UTF-16 units (Max 0: no limit)
+	Min       int  `json:"min,omitempty"`
+	Max       int  `json:"max,omitempty"`
+	Password  bool `json:"password,omitempty"`
+	MultiLine bool `json:"multiLine,omitempty"`
+}
+
+// dialogAnswer is what nexus_engine_dialog_answer reads.
+func dialogAnswer(id uint32, ok bool, text string) string {
+	b, _ := json.Marshal(struct {
+		ID   uint32 `json:"id"`
+		OK   bool   `json:"ok"`
+		Text string `json:"text"`
+	}{id, ok, text})
+	return string(b)
+}
+
 // PlayersStatus: the controllers mapped to players now, and how many players the game asked for
 // through its controller applet (AskedMax 0: it has not asked).
 type PlayersStatus struct {
@@ -159,6 +194,8 @@ type EngineRequest struct {
 	Applet string `json:"applet,omitempty"`
 	// Kbm (engine patch 0055): mouse camera, cursor capture, pointer, keyboard and mouse as player 1
 	Kbm *kbmRequest `json:"kbm,omitempty"`
+	// Dialogs: NEXUS shows the console's keyboard and error messages (DialogHost)
+	Dialogs bool `json:"dialogs,omitempty"`
 	// CapturePaddles (engine patch 0052): back buttons acting as the capture button
 	CapturePaddles []string `json:"capturePaddles,omitempty"`
 }
@@ -229,6 +266,8 @@ type EngineStatus struct {
 	KeyboardMoves string      `json:"keyboardMoves,omitempty"` // "R H -> E": default keys freed for shortcuts
 	// engine patch 0033: what frame generation is really doing (nil from older engines)
 	FrameGen *FrameGenStatus `json:"frameGen,omitempty"`
+	// Dialog: the id of the console screen the game waits for (DialogHost), 0 when none
+	Dialog uint32 `json:"dialog,omitempty"`
 	// engine patch 0050: players and their controllers (nil from older engines)
 	Players *PlayersStatus `json:"players,omitempty"`
 	// engine patch 0053: the last frame times (ms, oldest first) and the 1% low frame rate

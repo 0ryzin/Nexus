@@ -25,6 +25,7 @@ type dllEngine struct {
 	prepare, prepareCancel, skipPrecache                             *syscall.Proc // engine 0.8 (optional)
 	room, roomStatus                                                 *syscall.Proc // engine patch 0068 (optional)
 	setControllers                                                   *syscall.Proc // engine patch 0050 (optional)
+	dialog, dialogAnswer                                             *syscall.Proc // the independent engine (optional)
 }
 
 func loadEngineHost(dir string) (EngineHost, error) {
@@ -55,6 +56,8 @@ func loadEngineHost(dir string) (EngineHost, error) {
 	e.window, _ = d.FindProc("nexus_engine_window")
 	e.amiibo, _ = d.FindProc("nexus_engine_amiibo")
 	e.setControllers, _ = d.FindProc("nexus_engine_set_controllers")
+	e.dialog, _ = d.FindProc("nexus_engine_dialog")
+	e.dialogAnswer, _ = d.FindProc("nexus_engine_dialog_answer")
 	e.prepare, _ = d.FindProc("nexus_engine_prepare_shaders")
 	e.prepareCancel, _ = d.FindProc("nexus_engine_prepare_cancel")
 	e.skipPrecache, _ = d.FindProc("nexus_engine_skip_precache")
@@ -157,6 +160,34 @@ func (e *dllEngine) Window() uintptr {
 	}
 	h, _, _ := e.window.Call()
 	return h
+}
+
+func (e *dllEngine) CanDialog() bool { return e.dialog != nil && e.dialogAnswer != nil }
+
+func (e *dllEngine) Dialog() (GameDialog, bool) {
+	var d GameDialog
+	if !e.CanDialog() {
+		return d, false
+	}
+	buf := make([]byte, 32768)
+	n, _, _ := e.dialog.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if int32(n) <= 0 || json.Unmarshal(buf[:int32(n)], &d) != nil {
+		return d, false
+	}
+	return d, true
+}
+
+func (e *dllEngine) AnswerDialog(id uint32, ok bool, text string) int {
+	if !e.CanDialog() {
+		return -1
+	}
+	b, err := syscall.BytePtrFromString(dialogAnswer(id, ok, text))
+	if err != nil {
+		return -3
+	}
+	r, _, _ := e.dialogAnswer.Call(uintptr(unsafe.Pointer(b)))
+	runtime.KeepAlive(b)
+	return int(int32(r))
 }
 
 func (e *dllEngine) PrepareShaders(req PrepRequest) int {

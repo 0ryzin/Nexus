@@ -364,7 +364,7 @@ document.addEventListener('keydown', e => {
     case 'ArrowDown': Nav.move('down'); break;
     case 'ArrowLeft': if (!adjust(-1)) Nav.move('left'); break;
     case 'ArrowRight': if (!adjust(1)) Nav.move('right'); break;
-    case 'Enter': if (typing) { t.dispatchEvent(new CustomEvent('submit')); t.blur(); } else Nav.activate(); break;
+    case 'Enter': if (typing && t.matches('textarea')) return; if (typing) { t.dispatchEvent(new CustomEvent('submit')); t.blur(); } else Nav.activate(); break;
     case ' ': Nav.activate(); break;
     case 'Escape': case 'Backspace': Nav.back(); break;
     case 'x': case 'X': case 'ContextMenu': Nav.options(); break;
@@ -1094,14 +1094,62 @@ function homeTransition(fromGame) {
 // (MainActivity.kt). On Windows the game has its own window and this does nothing.
 // A game in front covers NEXUS: its animations pause (game-front) and periodic refreshes wait,
 // so the hidden interface does not keep compositing next to the game.
-function gameInFront() { const st = S.playing; return !!(st?.running && st.phase === 'playing' && !st.suspended); }
+function gameInFront() { const st = S.playing; return !!(st?.running && st.phase === 'playing' && !st.suspended && !st.dialog); }
 function syncGameInFront() {
+  GameDialog.sync(S.playing);
   const front = gameInFront();
   document.body.classList.toggle('game-front', front);
   if (!front) { tickClock(); }
   if (!window.NexusAndroid) return;
   try { NexusAndroid.gameVisible(front); } catch { }
 }
+// The console's own screens, shown by NEXUS: when a game asks for a text (the Switch's keyboard) or
+// shows an error message, the engine hides the game's picture and waits; the answer goes back to the
+// game, which has gone on running. NEXUS Home closes the box without an answer; it returns with the game.
+const GameDialog = {
+  id: 0, layer: null,
+  sync(st) {
+    const d = st?.running && !st.suspended ? st.dialog : null;
+    if (d && d.id === this.id && this.layer && !this.layer.root._closed) return;
+    if (this.layer) { const l = this.layer; this.layer = null; if (OSK.target && l.root.contains(OSK.target)) OSK.close(false); l.close(); }
+    this.id = d ? d.id : 0;
+    document.body.classList.toggle('game-dialog-open', !!d); // above the loading screen, too
+    if (d) this.show(d);
+  },
+  show(d) {
+    const keyboard = d.kind === 'keyboard';
+    const units = t => t.length; // UTF-16, as the console counts
+    const problem = h('p', { class: 'gd-problem', role: 'alert' });
+    const field = keyboard && h(d.multiLine ? 'textarea' : 'input', { ...(d.multiLine ? { rows: 4 } : { type: d.password ? 'password' : 'text' }), placeholder: d.guide || '', 'aria-label': d.title || 'Text for the game', maxlength: d.max || 500, 'data-nav': true, spellcheck: 'false', autocomplete: 'off' });
+    const count = h('small', { class: 'gd-count' });
+    const ok = h('button', { 'data-nav': true, class: 'primary' }, 'OK');
+    const cancel = keyboard && h('button', { 'data-nav': true }, 'Cancel');
+    const game = S.playing?.title || 'The game';
+    const send = async yes => {
+      if (this.id !== d.id || this.sending) return;
+      const text = field ? field.value : '';
+      if (yes && field && units(text) < (d.min || 0)) { problem.textContent = `Enter at least ${d.min} character${d.min === 1 ? '' : 's'}.`; Nav.setFocus(field); return; }
+      this.sending = true;
+      try { await api('/api/emulator/dialog', { body: { id: d.id, ok: yes, text } }); } catch (e) { problem.textContent = e.message; } finally { this.sending = false; }
+    };
+    const body = keyboard
+      ? [h('h2', {}, d.title || 'Enter text'), d.detail && h('p', {}, d.detail), field, h('div', { class: 'gd-line' }, problem, count)]
+      : [h('h2', {}, `${game} shows a message`), h('p', {}, d.text || 'The game reported a problem.'), d.detail && h('p', {}, d.detail), d.code && h('p', { class: 'gd-code' }, `Error code: ${d.code}`), problem];
+    const box = h('div', { class: 'dialog game-dialog', role: 'dialog', 'aria-label': d.title || 'Message from the game' }, h('div', { class: 'd-body' }, ...body.filter(Boolean)), h('div', { class: 'd-actions', 'data-row': 'strict' }, ...[cancel, ok].filter(Boolean)));
+    ok.addEventListener('click', () => send(true));
+    cancel && cancel.addEventListener('click', () => send(false));
+    if (field) {
+      field.value = d.text || '';
+      const show = () => { problem.textContent = ''; count.textContent = d.max ? `${units(field.value)} / ${d.max}` : ''; };
+      field.addEventListener('input', show); show();
+      if (!d.multiLine) field.addEventListener('submit', () => send(true));
+    }
+    this.layer = openLayer(box, { name: 'game-dialog', onBack: () => send(!keyboard), initial: field || ok });
+    // a click beside the box is no answer
+    this.layer.root.addEventListener('mousedown', e => { if (e.target === e.currentTarget) { e.stopImmediatePropagation(); e.preventDefault(); } }, true);
+    if (field) { if (S.lastInput === 'gamepad') setTimeout(() => { if (this.id === d.id && document.contains(field)) openKeyboardFor(field); }, 60); else setTimeout(() => field.focus(), 50); }
+  },
+};
 async function suspendGame() {
   try { await api('/api/emulator/suspend', { body: { on: true } }); } catch (e) { toast(e.message, I.warn); }
 }

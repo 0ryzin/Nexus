@@ -51,6 +51,8 @@ type RunState struct {
 	HomeKeyConflict bool `json:"homeKeyConflict,omitempty"`
 	// Embedded: the game is drawn inside the NEXUS window (engine 0.6)
 	Embedded bool `json:"embedded,omitempty"`
+	// Dialog: the console's keyboard or an error message the game waits for; NEXUS shows it over the game
+	Dialog *GameDialog `json:"dialog,omitempty"`
 	// Amiibo: the game is "scanning" for an amiibo, or one is "placed" (engine 0.6)
 	Amiibo string `json:"amiibo,omitempty"`
 	// KeyboardMoves: game buttons moved off NEXUS shortcut keys in the default keyboard layout
@@ -705,6 +707,9 @@ func (e *Emulator) LaunchMiiMaker(profileID string) error {
 func (e *Emulator) startEngine(host EngineHost, req EngineRequest, st RunState) error {
 	e.app.applyJoyConCompat()
 	e.closeAsked.Store(false)
+	if dh, ok := host.(DialogHost); ok {
+		req.Dialogs = dh.CanDialog()
+	}
 	if err := host.Start(req); err != nil {
 		return err
 	}
@@ -905,6 +910,23 @@ func (e *Emulator) monitor(host EngineHost, st RunState, frameGenOn bool) {
 				e.app.Events.Emit("launch.reveal", map[string]any{"gameKey": st.GameKey})
 			} else if time.Since(revealAsked) > 900*time.Millisecond {
 				host.Reveal()
+			}
+		}
+		// the console's keyboard or an error message: NEXUS shows it (web/app.js GameDialog); the engine
+		// has hidden the game's picture meanwhile
+		if open := dialogID(st.Dialog); es.Dialog != open {
+			st.Dialog = nil
+			if dh, ok := host.(DialogHost); ok && es.Dialog != 0 {
+				if d, ok := dh.Dialog(); ok {
+					st.Dialog = &d
+				}
+			}
+			if dialogID(st.Dialog) != open {
+				e.setState(st)
+				if st.Dialog != nil {
+					e.app.Log.Printf("engine: %s opened the console's %s screen", st.Title, st.Dialog.Kind)
+					e.app.UI.Restore() // the keyboard and controllers go to NEXUS
+				}
 			}
 		}
 		if es.Fullscreen != st.Fullscreen {
@@ -1146,6 +1168,37 @@ func (e *Emulator) Suspend(on bool) error {
 	}
 	h.Focus()
 	return nil
+}
+
+func dialogID(d *GameDialog) uint32 {
+	if d == nil {
+		return 0
+	}
+	return d.ID
+}
+
+// AnswerDialog gives the game the user's answer to the console screen it waits for (RunState.Dialog).
+func (e *Emulator) AnswerDialog(id uint32, ok bool, text string) error {
+	h, err := e.Host()
+	if err != nil {
+		return err
+	}
+	dh, can := h.(DialogHost)
+	if !can {
+		return errors.New("This engine build has no console screens.")
+	}
+	switch dh.AnswerDialog(id, ok, text) {
+	case 0:
+		if !e.State().Suspended {
+			h.Focus()
+		}
+		return nil
+	case -2:
+		return errors.New("The text is too short or too long for this game.")
+	case -1:
+		return errors.New("The game is not waiting for this any more.")
+	}
+	return errors.New("The game could not take this answer.")
 }
 
 // testBackgroundLimit shortens the background limit in tests.

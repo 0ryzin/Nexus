@@ -17,7 +17,7 @@ using namespace nexus;
 namespace key = input::key;
 
 static int g_checks = 0, g_failed = 0;
-#define CHECK(c, ...) do { ++g_checks; if (!(c)) { ++g_failed; std::printf("FAIL line %d: %s ", __LINE__, #c); std::printf("" __VA_ARGS__); std::printf("\n"); } } while (0)
+#define CHECK(c, ...) do { ++g_checks; if (!(c)) { ++g_failed; std::printf("FAIL line %d: %s ", __LINE__, #c); std::printf(" " __VA_ARGS__); std::printf("\n"); } } while (0)
 
 static xcb_connection_t* c;
 static xcb_window_t root;

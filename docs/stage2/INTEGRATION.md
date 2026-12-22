@@ -54,6 +54,17 @@ layer. Without a file: arrows, I/J/K/L for the left stick, X = A, Z = B, S = X, 
 **Shortcuts:** `homeKey`, `fullscreenKey`, `screenshotKey`, `recordKey`, the Guide and Share buttons and the
 chosen back buttons. A shortcut's key does nothing for the game. Full screen inside NEXUS is NEXUS's own.
 
+**The console's own dialogs** (requests with `dialogs`): when a game opens the software keyboard or an error
+message, the status carries the dialog's id (`dialog`). The game's picture is hidden and its input blocked; the
+game goes on running, as on a console. The application reads the dialog (`nexus_engine_dialog`), shows it in its
+own style with its on-screen keyboard for controllers, and answers (`nexus_engine_dialog_answer`). A text of the
+wrong length is refused. The press that closed the dialog is not a press in the game.
+
+**Shaders:** each game's compiled shaders and the driver's pipeline cache are kept in
+`<dataDir>/independent/shaders`, read at the start (`loadStage` "shaders", `loadDone` of `loadTotal`) and written
+every 30 seconds and at the end. Damaged files, and files of another device, driver or compiler version, are not
+used.
+
 **NEXUS Home:** `suspend` pauses the game and hides it; `background` hides it and lets it run without input.
 
 **Status** (`nexus_engine_status`):
@@ -110,17 +121,20 @@ emulated time.
 |---|---|---|
 | The library through the interface: version, info, refusals, a session with NEXUS's guest test program to its exit, own save folder | `test_engine_abi` under Xvfb with lavapipe (here and in CI) | 17/17 |
 | The same without a display: ends in `error` with the window reason, no hang | `test_engine_abi` (ctest) | 17/17 |
-| A game inside another program's window: hidden until revealed, size, keys, mouse, shortcuts, screenshots, Home, stop; read from the screen | `test_engine_game` (Xvfb, lavapipe) with `guest/game_test.c` | 35/35 |
+| A game inside another program's window: hidden until revealed, size, keys, mouse, shortcuts, screenshots, Home, stop; read from the screen | `test_engine_game` (Xvfb, lavapipe) with `guest/game_test.c` | 49/49 |
 | The window alone: focus, repeats, captured mouse, the outer window closing | `test_window` (Xvfb) | 22/22 |
 | Controllers, simulated by SDL's virtual joysticks | `test_pads` | 33/33 |
-| Only the interface exported | `nm -D` (CI) | 14 functions |
+| Shader and pipeline files: next start, damage, another device | `test_disk_cache` | 18/18 |
+| **The real application with the real engine:** a small guest program picked in the library, loading screen, picture inside the window, the user's key bindings, the console's keyboard, NEXUS Home and back, close | `app/tools/uitest/independent_engine.py` (the interface in Chrome on Xvfb, lavapipe) | 13/13 |
+| The dialogs in the interface, by keyboard and scripted controller | `app/tools/uitest/game_dialog.py` | 15/15 |
+| Only the interface exported | `nm -D` (CI) | 16 functions |
 | The same session under ASan and UBSan | development workspace | clean |
 
 **Not tested yet:**
-- the application itself with the independent engine (the Go build needs module downloads that
-  are not available in the development workspace; CI builds it);
+- the application's own window (GTK/WebKitGTK, WebView2) with a game in it: the end-to-end test uses Chrome's
+  window in its place;
 - Windows at run time (the DLL is compiled by CI);
-- real controllers, and the Linux application's GTK window with a game in it;
+- real controllers;
 - a real game.
 
 The CPU, kernel, services, renderer and audio pass their own tests. None of that shows that a

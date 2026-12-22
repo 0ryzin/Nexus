@@ -620,6 +620,49 @@ var _ = fmt.Sprint
 
 // TestHomeSuspendKeepsSession: Home while playing pauses the game (engine suspend), keeps the
 // session, does not count the paused time as play time, and resumes on request.
+// The console's keyboard: the monitor hands it to the interface, answers go back to the game, and
+// answers that do not fit are refused with a reason.
+func TestConsoleKeyboard(t *testing.T) {
+	app, _ := newTestApp(t, "")
+	t.Setenv("NEXUS_FAKE_PLAY", "30s")
+	t.Setenv("NEXUS_FAKE_DIALOG", "keyboard")
+	app.Library.Scan()
+	g, _ := app.Library.Get("t-0100aaaa00010000")
+	p, _ := app.Profiles.Create("Kai", Avatar{Kind: "glyph"})
+	if err := app.Emu.Launch(&g, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 300 && app.Emu.State().Dialog == nil; i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	d := app.Emu.State().Dialog
+	if d == nil || d.Kind != "keyboard" || d.Title != "What is your name?" || d.Min != 2 || d.Max != 8 {
+		t.Fatalf("dialog: %+v", d)
+	}
+	if app.Emu.AnswerDialog(d.ID, true, "K") == nil || app.Emu.AnswerDialog(d.ID, true, "\U0001F980\U0001F980\U0001F980\U0001F980\U0001F980") == nil || app.Emu.AnswerDialog(d.ID+1, true, "Kai") == nil {
+		t.Fatal("an answer that does not fit was taken")
+	}
+	if err := app.Emu.AnswerDialog(d.ID, true, "Zoë \U0001F980"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 100 && app.Emu.State().Dialog != nil; i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if st := app.Emu.State(); st.Dialog != nil || !st.Running {
+		t.Fatalf("after the answer: %+v", st)
+	}
+	h, _ := app.Emu.Host()
+	f := h.(*fakeEngine)
+	f.mu.Lock()
+	got := f.dialogAnswer
+	f.mu.Unlock()
+	if got != "{\"id\":1,\"ok\":true,\"text\":\"Zoë \U0001F980\"}" {
+		t.Fatalf("answer: %s", got)
+	}
+	app.Emu.Stop(false)
+	waitIdle(t, app)
+}
+
 func TestHomeSuspendKeepsSession(t *testing.T) {
 	app, _ := newTestApp(t, "")
 	t.Setenv("NEXUS_FAKE_PLAY", "30s")

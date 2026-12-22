@@ -20,15 +20,17 @@
 #include <xcb/xcb.h>
 
 static int g_checks = 0, g_failed = 0;
-#define CHECK(c, ...) do { ++g_checks; if (!(c)) { ++g_failed; std::printf("FAIL line %d: %s ", __LINE__, #c); std::printf("" __VA_ARGS__); std::printf("\n"); } } while (0)
+#define CHECK(c, ...) do { ++g_checks; if (!(c)) { ++g_failed; std::printf("FAIL line %d: %s ", __LINE__, #c); std::printf(" " __VA_ARGS__); std::printf("\n"); } } while (0)
 
 static xcb_connection_t* c;
 static xcb_window_t root, outer;
 static int (*start)(const char*), (*status_)(char*, int), (*stop)(int), (*set_controllers)(const char*), (*controllers)(char*, int);
 static void (*reveal)(), (*suspend)(int), (*background)(int), (*screenshot)(), (*focus)();
 static void* (*window)();
+static int (*dialog_)(char*, int), (*answer)(const char*);
 
 static std::string Status() { char b[4096]; return status_(b, sizeof b) > 0 ? b : "(no status)"; }
+static std::string Dialog() { char b[8192]; return dialog_(b, sizeof b) >= 0 ? b : "(does not fit)"; }
 static bool Has(const std::string& s, const char* what) { return s.find(what) != std::string::npos; }
 static double Num(const char* name) {
     const std::string s = Status(), k = std::string("\"") + name + "\":";
@@ -74,7 +76,8 @@ static void Button(bool down, short x, short y) {
     xcb_flush(c);
 }
 constexpr unsigned kBlue = 0x2040C0, kGreen = 0x20C040, kRed = 0xC02020, kOuter = 0x336699;
-constexpr unsigned char kE = 26, kD = 40, kShift = 50, kH = 43, kAlt = 64, kF11 = 95, kF12 = 96, kReturn = 36; // X key codes
+constexpr unsigned kYellow = 0xC0C020;
+constexpr unsigned char kSemicolon = 47, kQ = 24, kE = 26, kD = 40, kShift = 50, kH = 43, kAlt = 64, kF11 = 95, kF12 = 96, kReturn = 36; // X key codes
 
 int main() {
     const char* need = std::getenv("NEXUS_REQUIRE_DISPLAY");
@@ -89,6 +92,7 @@ int main() {
     sym("nexus_engine_start", start); sym("nexus_engine_status", status_); sym("nexus_engine_stop", stop); sym("nexus_engine_reveal", reveal);
     sym("nexus_engine_suspend", suspend); sym("nexus_engine_background", background); sym("nexus_engine_screenshot", screenshot); sym("nexus_engine_focus", focus);
     sym("nexus_engine_window", window); sym("nexus_engine_controllers", controllers); sym("nexus_engine_set_controllers", set_controllers);
+    sym("nexus_engine_dialog", dialog_); sym("nexus_engine_dialog_answer", answer);
 
     const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(c)).data;
     root = screen->root;
@@ -107,7 +111,7 @@ int main() {
     CHECK(controllers(json, sizeof json) == 2 && std::string(json) == "[]", "no controllers here: %s", json);
     CHECK(set_controllers("[]") == -1, "no game yet");
     const std::string request = std::string("{\"game\":\"") + NEXUS_GAME_NRO + "\",\"dataDir\":\"" + data.string() + "\",\"title\":\"NEXUS — test\",\"volume\":100,\"ownerWindow\":" + std::to_string(outer) +
-                                ",\"embed\":true,\"revealOnRequest\":true,\"revealTimeoutMs\":10000,\"homeKey\":\"Shift+H\",\"fullscreenKey\":\"F11\",\"screenshotKey\":\"Alt+F12\",\"recordKey\":\"F12\",\"screenshotDir\":\"" +
+                                ",\"embed\":true,\"dialogs\":true,\"revealOnRequest\":true,\"revealTimeoutMs\":10000,\"homeKey\":\"Shift+H\",\"fullscreenKey\":\"F11\",\"screenshotKey\":\"Alt+F12\",\"recordKey\":\"F12\",\"screenshotDir\":\"" +
                                 (data / "shots").string() + "\",\"screenshotName\":\"Game\",\"autoMapController\":true,\"configFile\":\"" + NEXUS_KBM_INI + "\",\"kbm\":{\"mouseCamera\":true,\"look\":\"toggle\",\"pointer\":true}}";
     CHECK(start(request.c_str()) == 0);
     if (!Until([] { return Has(Status(), "\"ready\":true") || Has(Status(), "\"state\":\"error\""); }, 30000) || Has(Status(), "\"state\":\"error\"")) {
@@ -158,6 +162,34 @@ int main() {
         CHECK(static_cast<unsigned char>(b[18]) == 1 && static_cast<unsigned char>(b[19]) == 0x40 && static_cast<unsigned char>(b[23]) == 180, "320 x 180");
     }
     CHECK(pngs == 2, "two files, neither over the other (%d)", pngs);
+
+    // the console's keyboard, shown by NEXUS: the game runs on behind it, without the input
+    CHECK(Dialog().empty() && Num("dialog") == -1 && answer("{\"id\":1,\"ok\":true}") == -1, "no dialog yet");
+    Key(kSemicolon, true); // Y
+    CHECK(Until([] { return Num("dialog") == 1; }) && Until([] { return At(500, 700) == kOuter; }), "NEXUS's window shows");
+    std::string d = Dialog();
+    CHECK(d == "{\"id\":1,\"kind\":\"keyboard\",\"title\":\"Your name\",\"min\":2,\"max\":8,\"password\":false,\"multiLine\":false}", "%s", d.c_str());
+    char small[20];
+    CHECK(dialog_(small, sizeof small) == -1, "a buffer too small for it");
+    const double behind = Num("frames");
+    Key(kE, true); // the key that confirms in NEXUS, still held when the game is back
+    CHECK(Until([&] { return Num("frames") > behind + 10; }) && Has(Status(), "\"suspended\":false"), "the game goes on");
+    CHECK(answer("{\"id\":1,\"ok\":true,\"text\":\"Z\"}") == -2 && answer("{\"id\":1,\"ok\":true,\"text\":\"123456789\"}") == -2 && answer("{") == -3 && answer("{\"id\":2,\"ok\":true,\"text\":\"Zoe\"}") == -1 && Num("dialog") == 1, "answers that do not fit");
+    CHECK(answer("{\"id\":1,\"ok\":true,\"text\":\"Zo\\u00eb\"}") == 0 && Num("dialog") == -1 && Dialog().empty(), "answered");
+    CHECK(Until([] { return At(500, 700) == kYellow; }), "the game has the text (%06x)", At(500, 700));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK(At(500, 700) == kYellow, "the confirming press is not one in the game (%06x)", At(500, 700));
+    Key(kE, false); Key(kSemicolon, false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    Key(kE, true);
+    CHECK(Until([] { return At(500, 700) == kGreen; }), "the next one is");
+    Key(kE, false);
+    Key(kSemicolon, true); std::this_thread::sleep_for(std::chrono::milliseconds(80)); Key(kSemicolon, false);
+    CHECK(Until([] { return Num("dialog") == 2; }) && answer("{\"id\":2,\"ok\":false}") == 0 && Until([] { return At(500, 700) == 0x808080; }), "closed without a text");
+    Key(kQ, true); std::this_thread::sleep_for(std::chrono::milliseconds(80)); Key(kQ, false); // L
+    CHECK(Until([] { return Num("dialog") == 3; }), "%s", Status().c_str());
+    d = Dialog();
+    CHECK(d == "{\"id\":3,\"kind\":\"error\",\"code\":\"0042\",\"text\":\"The boat sank.\"}" && answer("{\"id\":3,\"ok\":true}") == 0 && Until([] { return At(500, 700) == kBlue; }), "%s", d.c_str());
 
     // the NEXUS window changes its size; another shape gets bars
     const unsigned size[2] = {600, 500};

@@ -62,7 +62,7 @@ def start():
     os.makedirs(D + "/System", exist_ok=True)
     with open(D + "/System/steam-offers.json", "w") as f:
         f.write('{"menu": true, "art": true}')
-    env = dict(os.environ, NEXUS_PORT=PORT, NEXUS_DEV_NOAUTH="1", NEXUS_FAKE_ENGINE="1", NEXUS_FAKE_PLAY="600s",
+    env = dict(os.environ, NEXUS_PORT=PORT, NEXUS_DEV_NOAUTH="1", NEXUS_FAKE_ENGINE=os.environ.get("NEXUS_FAKE_ENGINE", "1"), NEXUS_FAKE_PLAY=os.environ.get("NEXUS_FAKE_PLAY", "600s"),
                NEXUS_HARDWARE=os.environ.get("NEXUS_HARDWARE", "/tmp/hw-rtx.json"))
     t0 = time.perf_counter()
     p = subprocess.Popen([D + "/NEXUS"], cwd=D, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

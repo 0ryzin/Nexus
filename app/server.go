@@ -664,6 +664,23 @@ func (s *Server) routes() {
 		}
 		writeJSON(w, true)
 	})
+	// the answer to the console's keyboard or an error message (RunState.Dialog)
+	m.HandleFunc("POST /api/emulator/dialog", func(w http.ResponseWriter, r *http.Request) {
+		var b struct {
+			ID   uint32
+			OK   bool
+			Text string
+		}
+		if err := readBody(r, &b); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		if err := a.Emu.AnswerDialog(b.ID, b.OK, b.Text); err != nil {
+			writeErr(w, 409, err)
+			return
+		}
+		writeJSON(w, true)
+	})
 	// the loading screen has faded out: show the game window (engine 0.4)
 	// shader preparation (shaderprep.go)
 	m.HandleFunc("POST /api/games/{key}/prepare-shaders", func(w http.ResponseWriter, r *http.Request) {

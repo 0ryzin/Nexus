@@ -3,7 +3,8 @@
 // NEXUS's services with libnx's own client code (tests/third_party/libnx: its IPC headers, parcel.c and
 // binder.c, unmodified), then draws one picture per display refresh with the CPU. The picture's colour
 // shows what it sees: blue, green while A is held, red while the screen is touched, white while the
-// controller is gone; a black square follows the left stick. A also vibrates the controller. Plus ends it.
+// controller is gone; a black square follows the left stick. A also vibrates the controller. Y asks for a name
+// with the console's keyboard (yellow after "Zo\u00EB", grey after it was closed), L shows an error message. Plus ends it.
 // tests/test_engine_game.cpp runs it through the NEXUS application's interface.
 #include <string.h>
 
@@ -163,6 +164,54 @@ static void Queue(s32 slot) {
     Need(parcelTransact(&binder, 7, &in, &out), "QUEUE_BUFFER");
 }
 
+// ---- the console's own screens: the keyboard and the error message ----
+static Service creator;
+static u8 swkbd[0x4C8], error_message[0x1014], text[0x7D8];
+static void PushStorage(Service* applet, const void* p, u64 n) {
+    Service st, acc;
+    const s64 size = (s64)n, off = 0;
+    Need(serviceDispatchIn(&creator, 10, size, .out_num_objects = 1, .out_objects = &st), "CreateStorage");
+    Need(OBJ(&st, 0, &acc), "storage Open");
+    Need(serviceDispatchIn(&acc, 10, off, .buffer_attrs = { SfBufferAttr_HipcAutoSelect | SfBufferAttr_In }, .buffers = { { p, n } }), "storage Write");
+    Need(serviceDispatch(applet, 100, .in_num_objects = 1, .in_objects = { &st }), "PushInData");
+    serviceClose(&acc);
+}
+static void StartApplet(Service* applet, u32 id, const void* arg, u64 n) {
+    static const u32 common[8] = { 1, 0x20, 1, 0, 0, 0, 0, 0 };
+    const struct { u32 id, mode; } in = { id, 0 };
+    Need(serviceDispatchIn(&creator, 0, in, .out_num_objects = 1, .out_objects = applet), "CreateLibraryApplet");
+    PushStorage(applet, common, sizeof common);
+    PushStorage(applet, arg, n);
+    Need(serviceDispatch(applet, 10), "applet Start");
+}
+static int AppletDone(Service* applet) { u8 done = 0; Need(serviceDispatchOut(applet, 1, done), "applet IsCompleted"); return done; }
+static u32 KeyboardColour(Service* applet) { // from its answer
+    Service st, acc;
+    const s64 off = 0;
+    Need(OBJ(applet, 101, &st), "PopOutData");
+    Need(OBJ(&st, 0, &acc), "storage Open");
+    Need(serviceDispatchIn(&acc, 11, off, .buffer_attrs = { SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out }, .buffers = { { text, sizeof text } }), "storage Read");
+    serviceClose(&acc);
+    if (text[0]) return 0xFF808080;
+    static const u8 zoe[] = { 'Z', 0, 'o', 0, 0xEB, 0, 0, 0 };
+    return memcmp(text + 4, zoe, sizeof zoe) ? 0xFF000080 : 0xFF20C0C0;
+}
+static void OpenApplets(void) {
+    Service oe, proxy;
+    const u64 pid = 0;
+    Get("appletOE", &oe);
+    Need(serviceConvertToDomain(&oe), "appletOE domain");
+    Need(serviceDispatchIn(&oe, 0, pid, .in_send_pid = true, .in_num_handles = 1, .in_handles = { 0xFFFF8001 }, .out_num_objects = 1, .out_objects = &proxy), "application proxy");
+    Need(OBJ(&proxy, 11, &creator), "library applet creator");
+    static const char title[] = "Your name";
+    for (u32 i = 0; i < sizeof title; ++i) swkbd[0x24 + 2 * i] = (u8)title[i];
+    swkbd[0x3AC] = 8; // at most, at least
+    swkbd[0x3B0] = 2;
+    error_message[0] = 2;
+    error_message[8] = 42;
+    memcpy(error_message + 0x14, "The boat sank.", 15);
+}
+
 int nx_main(Handle main_thread) {
     (void)main_thread;
     Handle port = 0;
@@ -227,9 +276,12 @@ int nx_main(Handle main_thread) {
     Need(serviceDispatchIn(&hid, 102, aruid, .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_In }, .buffers = { { ids, sizeof ids } }, .in_send_pid = true), "SetSupportedNpadIdType");
     Need(serviceDispatchIn(&hid, 103, aruid, .in_send_pid = true), "ActivateNpad");
     Need(serviceDispatchIn(&hid, 11, aruid, .in_send_pid = true), "ActivateTouchScreen");
+    OpenApplets();
     Say("game_test: running\n");
 
-    int requested[Buffers] = {0}, was_a = 0;
+    int requested[Buffers] = {0}, was_a = 0, open = 0; // open: the console's keyboard (1) or error message (2)
+    u32 background = 0xFFC04020;
+    Service applet;
     for (;;) {
         s32 which = 0;
         Need(svcWaitSynchronization(&which, &vsync, 1, 1000000000), "waiting for the display");
@@ -247,10 +299,17 @@ int nx_main(Handle main_thread) {
             Need(serviceDispatchIn(&hid, 201, vib, .in_send_pid = true), "SendVibrationValue");
             was_a = a;
         }
+        if (!open && s.buttons & HidNpadButton_Y) { StartApplet(&applet, 0x11, swkbd, sizeof swkbd); open = 1; }
+        else if (!open && s.buttons & HidNpadButton_L) { StartApplet(&applet, 0x0E, error_message, sizeof error_message); open = 2; }
+        else if (open && AppletDone(&applet)) {
+            background = open == 1 ? KeyboardColour(&applet) : 0xFFC04020;
+            serviceClose(&applet);
+            open = 0;
+        }
         const s32 slot = Dequeue();
         if (slot < 0 || slot >= Buffers) continue;
         if (!requested[slot]) { Request(slot); requested[slot] = 1; }
-        const u32 colour = !connected ? 0xFFFFFFFF : touches ? 0xFF2020C0 : a ? 0xFF40C020 : 0xFFC04020; // ABGR
+        const u32 colour = !connected ? 0xFFFFFFFF : touches ? 0xFF2020C0 : a ? 0xFF40C020 : background; // ABGR
         for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) pixels[slot][y][x] = colour;
         const int cx = W / 2 + s.analog_stick_l.x * (W / 2 - 20) / 32767, cy = H / 4 - s.analog_stick_l.y * (H / 4 - 20) / 32767;
         for (int y = cy - 10; y < cy + 10; ++y) for (int x = cx - 10; x < cx + 10; ++x) pixels[slot][y][x] = 0xFF000000;

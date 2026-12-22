@@ -61,6 +61,7 @@ type dlEngine struct {
 	prepare, prepareCancel, skipPrecache     unsafe.Pointer // engine 0.8 (optional)
 	room, roomStatus                         unsafe.Pointer // engine patch 0068 (optional)
 	setControllers                           unsafe.Pointer // engine patch 0050 (optional)
+	dialog, dialogAnswer                     unsafe.Pointer // the independent engine (optional)
 }
 
 // openDLEngine loads the engine library at path and checks its interface version.
@@ -97,6 +98,7 @@ func openDLEngine(path string) (*dlEngine, error) {
 	e.lifecycle, e.trimMemory = sym("nexus_engine_lifecycle"), sym("nexus_engine_trim_memory")
 	e.amiibo = sym("nexus_engine_amiibo")
 	e.setControllers = sym("nexus_engine_set_controllers")
+	e.dialog, e.dialogAnswer = sym("nexus_engine_dialog"), sym("nexus_engine_dialog_answer")
 	e.prepare = sym("nexus_engine_prepare_shaders")
 	e.prepareCancel = sym("nexus_engine_prepare_cancel")
 	e.skipPrecache = sym("nexus_engine_skip_precache")
@@ -242,6 +244,29 @@ func (e *dlEngine) SetControllers(pads []EnginePad) int {
 	cs := C.CString(string(b))
 	defer C.free(unsafe.Pointer(cs))
 	return int(C.nx_call_i32_str(e.setControllers, cs))
+}
+
+func (e *dlEngine) CanDialog() bool { return e.dialog != nil && e.dialogAnswer != nil }
+
+func (e *dlEngine) Dialog() (GameDialog, bool) {
+	var d GameDialog
+	if !e.CanDialog() {
+		return d, false
+	}
+	s, n := e.callJSON(e.dialog, 32768)
+	if n <= 0 || json.Unmarshal([]byte(s), &d) != nil {
+		return d, false
+	}
+	return d, true
+}
+
+func (e *dlEngine) AnswerDialog(id uint32, ok bool, text string) int {
+	if !e.CanDialog() {
+		return -1
+	}
+	cs := C.CString(dialogAnswer(id, ok, text))
+	defer C.free(unsafe.Pointer(cs))
+	return int(C.nx_call_i32_str(e.dialogAnswer, cs))
 }
 
 // ---- mobile additions (MobileEngine, platform_mobile.go)

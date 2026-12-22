@@ -308,6 +308,11 @@ body:not(.booting) #boot{display:none}
 
 /* layers: dialogs & sheets */
 #layers{position:fixed;inset:0;z-index:60;pointer-events:none}
+.game-dialog-open #layers{z-index:85}
+.game-dialog .gd-line{display:flex;justify-content:space-between;gap:1em;min-height:1.6em;margin-top:.5em;font-size:.85em;color:var(--muted)}
+.game-dialog .gd-problem{margin:0;color:var(--danger)}
+.game-dialog .gd-count{margin-left:auto;font-variant-numeric:tabular-nums}
+.game-dialog textarea{resize:none;font-family:inherit;line-height:1.4}
 .layer{position:absolute;inset:0;pointer-events:auto;display:grid;place-items:center;background:rgba(0,0,0,.5);
   animation:fadein calc(.18s*var(--t)) ease-out}
 .layer.closing{animation:fadeout .15s ease-in forwards}

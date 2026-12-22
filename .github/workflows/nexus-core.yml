@@ -3,7 +3,7 @@
 name: nexus-core
 on:
   push:
-    paths: ['engine/nexus/**', '.github/workflows/nexus-core.yml']
+    paths: ['engine/nexus/**', 'app/**', '.github/workflows/nexus-core.yml']
   workflow_dispatch:
 jobs:
   core:
@@ -68,7 +68,18 @@ jobs:
           }
           Step "configure" "CMake Error|error:" { cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl }
           Step "build" "error( [A-Z]+\d+)?:|undefined symbol" { cmake --build build }
-          Step "test" "FAIL|\*\*\*|not ok" { ctest --test-dir build --output-on-failure }
+          ctest --test-dir build --output-on-failure
+          if ($LASTEXITCODE -ne 0) { # which tests, and the last lines each one wrote
+            $log = Get-Content build/Testing/Temporary/LastTest.log
+            foreach ($t in Get-Content build/Testing/Temporary/LastTestsFailed.log) {
+              $name = ($t -split ":")[1]
+              $at = ($log | Select-String -SimpleMatch "Testing: $name" | Select-Object -First 1).LineNumber
+              $to = $at; while ($to -lt $log.Count -and $log[$to] -notmatch "^<end of output>") { $to++ }
+              $exit = ($log[$to..($to + 6)] | Select-String "Exit|Exception|0x|Test time") -join " "
+              "::error::${t}: " + (($log[([Math]::Max($at, $to - 12))..($to - 1)]) -join " | ") + " $exit"
+            }
+            exit 1
+          }
 
   # Real Arm hardware as an independent oracle (tools/hw_check_a64.cpp), plus the whole suite on an
   # AArch64 host.
@@ -130,7 +141,7 @@ jobs:
       - name: Build
         run: |
           cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target guest_programs test_vk_present test_engine_abi nexus_engine test_shader_spirv test_shader_graphics test_shader_textures test_shader_ops shader_tex_fuzz vk_texture_run shader_fuzz test_vk_device test_vk_renderer test_ipc shader_fuzz_graphics vk_shader_run vk_graphics_run
+          cmake --build build --target guest_programs test_window test_engine_game test_disk_cache test_vk_present test_engine_abi nexus_engine test_shader_spirv test_shader_graphics test_shader_textures test_shader_ops shader_tex_fuzz vk_texture_run shader_fuzz test_vk_device test_vk_renderer test_ipc shader_fuzz_graphics vk_shader_run vk_graphics_run
       - name: spirv-val on the unit-test modules
         run: |
           mkdir -p spv
@@ -194,7 +205,7 @@ jobs:
           NEXUS_AUDIO=none NEXUS_REQUIRE_DISPLAY=1 xvfb-run -a -s "-screen 0 1280x720x24" build/test_engine_abi
           # only the interface is exported
           nm -D --defined-only build/nexus_engine.so | awk '{print $3}' | grep -v '^_' | sort | tee exports.txt
-          test "$(grep -c '^nexus_engine_' exports.txt)" -eq 14
+          test "$(grep -c '^nexus_engine_' exports.txt)" -eq 16
       - name: A game inside the NEXUS window (Xvfb, lavapipe; the screen's own pixels)
         run: |
           export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
@@ -220,6 +231,42 @@ jobs:
             echo "seed $seed: $n modules valid"
             build/vk_texture_run tx 400
           done
+
+  # The real application (app/, its interface in Chrome) with the real engine library: a small guest
+  # program is started from the library and plays inside the window, on the software Vulkan driver.
+  application:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: app/go.sum
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm ninja-build cmake libvulkan-dev mesa-vulkan-drivers libxcb1-dev libudev-dev libxtst6 xvfb xauth imagemagick
+          pip install --quiet "playwright>=1.45,<2"
+      - name: Build the engine library, the guest program and the application
+        run: |
+          cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build --target nexus_engine guest_programs
+          cd app && go build -o "$RUNNER_TEMP/nexus-ui" .
+      - name: Pick a game in NEXUS, play it inside the NEXUS window, answer its keyboard, go Home and back
+        run: |
+          export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1) NEXUS_HARDWARE=
+          mkdir -p shots
+          timeout 300 xvfb-run -a -s "-screen 0 1280x720x24" python3 app/tools/uitest/independent_engine.py \
+            "$RUNNER_TEMP/nexus-ui" "$RUNNER_TEMP/e2e" "$PWD/build/nexus_engine.so" "$PWD/build/guest/game_test.nro" "$PWD/shots"
+      - name: The console's dialogs in the interface (stand-in engine)
+        working-directory: app
+        run: |
+          mkdir -p "$RUNNER_TEMP/uifix" && touch "$RUNNER_TEMP/uifix/portable.txt"
+          NEXUS_FIXTURE_ROOT="$RUNNER_TEMP/uifix" go test -count=1 -run 'TestMakeFixtures$' .
+          NEXUS_HARDWARE= timeout 300 python3 tools/uitest/game_dialog.py "$RUNNER_TEMP/nexus-ui" "$RUNNER_TEMP/uifix"
 
   # Real Maxwell programs from the GLSL samples in tests/shader_samples/glsl, compiled by UAM (the
   # deko3d homebrew shader compiler, zlib/MIT; built here only, never part of NEXUS), translated

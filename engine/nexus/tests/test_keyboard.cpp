@@ -12,7 +12,7 @@ using namespace nexus;
 using namespace nexus::input;
 
 static int g_checks = 0, g_failed = 0;
-#define CHECK(c, ...) do { ++g_checks; if (!(c)) { ++g_failed; std::printf("FAIL line %d: %s ", __LINE__, #c); std::printf("" __VA_ARGS__); std::printf("\n"); } } while (0)
+#define CHECK(c, ...) do { ++g_checks; if (!(c)) { ++g_failed; std::printf("FAIL line %d: %s ", __LINE__, #c); std::printf(" " __VA_ARGS__); std::printf("\n"); } } while (0)
 
 static std::string File(const std::string& p) { std::ifstream f(p, std::ios::binary); return {std::istreambuf_iterator<char>(f), {}}; }
 static HostInput Keys(std::initializer_list<const char*> names) {

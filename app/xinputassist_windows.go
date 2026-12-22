@@ -40,7 +40,7 @@ func (a *App) runXInputAssist() {
 // nexusInFront: the foreground window is NEXUS's and no game is in front.
 func (a *App) nexusInFront(me uint32) bool {
 	if a.Emu != nil {
-		if st := a.Emu.State(); st.Running && !st.Suspended {
+		if st := a.Emu.State(); st.Running && !st.Suspended && st.Dialog == nil {
 			return false
 		}
 	}

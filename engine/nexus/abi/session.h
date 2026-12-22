@@ -20,6 +20,7 @@
 namespace nexus::audio { class AudioCore; }
 namespace nexus::host { class Window; }
 namespace nexus::gpu::shader { class ShaderCache; }
+namespace nexus::horizon { struct Dialog; }
 
 namespace nexus::abi {
 
@@ -35,6 +36,7 @@ struct Request { // app/enginehost.go EngineRequest
     std::string home_key, fullscreen_key, screenshot_key, record_key;
     bool home_button = true, capture_button = true;
     std::string screenshot_dir, screenshot_name = "NEXUS";
+    bool dialogs = false;              // the application shows the console's own dialogs (keyboard, error message)
     std::string controller_type;       // "" | pro | dual_joycon | handheld
     input::PadOptions pads;
     input::KeyboardOptions keyboard;
@@ -61,6 +63,10 @@ public:
     void Screenshot() { ++shots_wanted_; }
     uintptr_t Window() const { return native_; }
     void SetPlayers(std::vector<input::PadChoice> players);
+    // The console dialog the game is waiting for ("" when none), and the user's answer to it: 0, -1 when it is not
+    // open any more, -2 when the text's length is outside the dialog's limits.
+    std::string DialogJson();
+    int AnswerDialog(u32 id, bool ok, const std::string& text);
     // The controllers as the running game's session knows them; false when it has none open.
     bool ListPads(std::vector<input::PadInfo>& out);
 
@@ -82,6 +88,7 @@ private:
     std::atomic<uintptr_t> native_{0};
     std::atomic<bool> embedded_{false}, fullscreen_{false};
     std::atomic<u32> asked_min_{0}, asked_max_{0}, asks_{0};
+    std::atomic<u32> dialog_{0}; // the id of the open dialog; the game's window is hidden and gets no input meanwhile
     std::atomic<u64> pipelines_{0};
     std::shared_ptr<audio::AudioCore> audio_;
 
@@ -91,6 +98,8 @@ private:
     std::shared_ptr<gpu::shader::ShaderCache> shaders_;
     std::string state_ = "starting", code_, message_, notes_, last_shot_;
     u64 program_id_ = 0;
+    std::deque<std::pair<u32, std::shared_ptr<horizon::Dialog>>> dialogs_; // the first one is open
+    u32 dialog_ids_ = 0;
     std::deque<float> frame_times_; // milliseconds, oldest first
     std::shared_ptr<input::Pads> pads_;
 
@@ -99,6 +108,7 @@ private:
     std::unique_ptr<input::Keyboard> keyboard_;
     input::Shortcut home_key_, fullscreen_key_, screenshot_key_, record_key_;
     input::Frame players_;       // what the game sees
+    u64 held_[input::kPlayers] = {}; // buttons held since before the game had the input: not its presses
     u64 pad_home_ = 0, pad_capture_ = 0;
     u64 shots_done_ = 0;
     clock::time_point last_loop_{}, ready_at_{}, last_frame_{};

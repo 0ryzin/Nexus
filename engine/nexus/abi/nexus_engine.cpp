@@ -114,6 +114,23 @@ NEXUS_EXPORT void* nexus_engine_window(void) {
     return g_session ? reinterpret_cast<void*>(g_session->Window()) : nullptr;
 }
 
+// The console dialog the game waits for (status "dialog": its id), for an application that starts games with
+// "dialogs": {"id","kind":"keyboard"|"error","title"|"code","detail","guide","text","min","max","password",
+// "multiLine"}. The length, 0 when none is open, -1 when the buffer is too small.
+NEXUS_EXPORT int32_t nexus_engine_dialog(char* buf, int32_t size) {
+    std::lock_guard<std::mutex> g(g_mutex);
+    return Put(g_session && !g_session->Finished() ? g_session->DialogJson() : std::string(), buf, size);
+}
+// The user's answer: {"id","ok","text"}. 0, -1 when that dialog is not open, -2 when the text is too short or too
+// long, -3 for bad JSON.
+NEXUS_EXPORT int32_t nexus_engine_dialog_answer(const char* json) {
+    std::lock_guard<std::mutex> g(g_mutex);
+    abi::JsonValue o;
+    if (!json || !abi::JsonParser::Parse(json, o) || o.type != abi::JsonValue::Object) return -3;
+    if (!g_session || g_session->Finished()) return -1;
+    return g_session->AnswerDialog(static_cast<uint32_t>(o.Num("id")), o.Flag("ok"), o.Str("text"));
+}
+
 // The connected controllers as a JSON array (app/enginehost.go PadInfo), also while no game runs.
 NEXUS_EXPORT int32_t nexus_engine_controllers(char* buf, int32_t size) {
     std::lock_guard<std::mutex> g(g_mutex);

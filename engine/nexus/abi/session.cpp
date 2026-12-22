@@ -77,6 +77,7 @@ bool Request::Parse(const JsonValue& o, Request& r) {
     r.capture_button = o.Flag("captureButton", true);
     r.screenshot_dir = o.Str("screenshotDir");
     r.screenshot_name = o.Str("screenshotName", "NEXUS");
+    r.dialogs = o.Flag("dialogs");
     r.controller_type = o.Str("controllerType");
     if (const auto* c = o.Find("controllers")) r.pads.players = ParsePlayers(*c);
     if (const auto* b = o.Find("buttonMap"); b && b->type == JsonValue::Object)
@@ -153,6 +154,44 @@ bool Session::ListPads(std::vector<input::PadInfo>& out) {
     return true;
 }
 
+std::string Session::DialogJson() {
+    std::lock_guard<std::mutex> g(m_);
+    if (dialogs_.empty()) return {};
+    const horizon::Dialog& d = *dialogs_.front().second;
+    JsonWriter w;
+    w.Num("id", dialogs_.front().first);
+    const bool keyboard = d.kind == horizon::Dialog::Keyboard;
+    w.Str("kind", keyboard ? "keyboard" : "error");
+    if (!d.header.empty()) w.Str(keyboard ? "title" : "code", d.header);
+    if (!d.sub.empty()) w.Str("detail", d.sub);
+    if (!d.text.empty()) w.Str("text", d.text);
+    if (keyboard) {
+        if (!d.guide.empty()) w.Str("guide", d.guide);
+        w.Num("min", d.min);
+        w.Num("max", d.max);
+        w.Bool("password", d.password);
+        w.Bool("multiLine", d.multi_line);
+    }
+    return w.Done();
+}
+int Session::AnswerDialog(u32 id, bool ok, const std::string& text) {
+    std::shared_ptr<horizon::Dialog> d;
+    {
+        std::lock_guard<std::mutex> g(m_);
+        if (dialogs_.empty() || dialogs_.front().first != id) return -1;
+        d = dialogs_.front().second;
+        if (ok && d->kind == horizon::Dialog::Keyboard) {
+            size_t units = 0; // of UTF-16, as the console counts
+            for (const char c : text) units += (c & 0xC0) != 0x80 ? ((c & 0xF8) == 0xF0 ? 2 : 1) : 0;
+            if (units < d->min || (d->max && units > d->max)) return -2;
+        }
+        dialogs_.pop_front();
+        dialog_ = dialogs_.empty() ? 0 : dialogs_.front().first;
+    }
+    d->answer({ok, text});
+    return 0;
+}
+
 std::string Session::StatusJson() {
     std::lock_guard<std::mutex> g(m_);
     JsonWriter w;
@@ -166,6 +205,7 @@ std::string Session::StatusJson() {
     }
     w.Bool("suspended", suspended_ || background_); // (NEXUS Home is showing in both)
     w.Bool("background", background_);
+    if (dialog_) w.Num("dialog", dialog_.load());
     if (!code_.empty()) w.Str("code", code_);
     if (!message_.empty()) w.Str("message", Short(message_, 900));
     if (!notes_.empty()) w.Str("notes", Short(notes_, 500)); // files that could not be used
@@ -247,7 +287,7 @@ void Session::Loop() {
         fullscreen_ = window_->fullscreen();
         shown_ = true;
     }
-    const bool want = shown_ && !suspended_ && !background_;
+    const bool want = shown_ && !suspended_ && !background_ && !dialog_;
     if (want != visible_) {
         window_->Show(want);
         visible_ = want;
@@ -268,7 +308,12 @@ void Session::Loop() {
     const input::PadState keys = keyboard_->Read(in, f.touches);
     input::Combine(f.pads[0], keys);
     window_->CaptureMouse(want && keyboard_->Captured());
-    if (!want) for (input::PadState& p : f.pads) { p.buttons = 0; for (i32& v : p.sticks) v = 0; } // NEXUS has the input
+    for (u32 i = 0; i < input::kPlayers; ++i) { // the press that closed NEXUS's screen is not one in the game
+        input::PadState& p = f.pads[i];
+        held_[i] = want ? held_[i] & p.buttons : p.buttons;
+        p.buttons &= ~held_[i];
+        if (!want) for (i32& v : p.sticks) v = 0; // NEXUS has the input
+    }
     if (!want) f.touches.clear();
     players_ = std::move(f);
 }
@@ -401,6 +446,12 @@ void Session::Run() {
         if (pads_) pads_->SetRumble(player, right, r);
     };
     cfg.players = [this] { u32 n = 0; for (const input::PadState& p : players_.pads) n += p.connected; return n; };
+    if (req_.dialogs) cfg.dialog = [this](horizon::Dialog d) {
+        std::lock_guard<std::mutex> g(m_);
+        if (!++dialog_ids_) ++dialog_ids_;
+        dialogs_.emplace_back(dialog_ids_, std::make_shared<horizon::Dialog>(std::move(d)));
+        dialog_ = dialogs_.front().first;
+    };
     cfg.controllers_asked = [this](u32 min, u32 max) { asked_min_ = min; asked_max_ = max; ++asks_; };
 
     // the user's Miis, which NEXUS writes before each game (app/mii.go); read only

@@ -66,6 +66,11 @@ texture cache's host-memory cap. Parsing is header-only so its tests run on Wind
   (Playwright) against a NEXUS build with the stand-in engine; the controller is scripted through
   the Gamepad API (standard mapping), so the interface's own input path is used. Both run in the
   Linux CI job. Shared helpers: `app/tools/perf/nexus_harness.py`.
+- `app/tools/uitest/independent_engine.py` runs the application with the real independent engine and a guest
+  program, inside a Chrome window on an X display (`NEXUS_DEV_WINDOW`). `game_dialog.py` covers the console's
+  keyboard and error message. Both run in `nexus-core` (job `application`).
+- Where `proxy.golang.org` is not reachable but GitHub is, `GOPROXY=direct` builds the application: its only
+  downloaded module is a GitHub mirror (`go.mod`), checked against `go.sum`.
 - `app/tools/perf/idle_baseline.py` (idle cost per screen), `nav_soak.py` (growth over many screen
   changes). Linux and headless Chrome: compare builds, do not quote as Windows figures.
 - Windows-only Go tests with real windows (`window_windows_test.go`) run in the Windows CI gate.

@@ -179,7 +179,7 @@ no parental controls. That is a real state games handle, so nothing is invented:
 A game opens the console's own screens as library applets (`horizon/applets.cpp`). The software keyboard
 and error messages go to the front end when it offers dialogs (`HostConfig::dialog`); the game keeps
 running meanwhile. Without a front end, the keyboard answers with its initial text or the player's name.
-**The NEXUS application does not show these dialogs yet**; that comes with the embedded game view.
+The NEXUS application shows both (`nexus_engine_dialog`, INTEGRATION.md).
 
 ## Shared fonts (since 22 Dec 2026)
 

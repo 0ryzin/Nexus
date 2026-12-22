@@ -14,7 +14,7 @@ using namespace nexus;
 using namespace nexus::gpu;
 
 static int g_checks = 0, g_failed = 0;
-#define CHECK(c, ...) do { ++g_checks; if (!(c)) { ++g_failed; std::printf("FAIL line %d: %s ", __LINE__, #c); std::printf("" __VA_ARGS__); std::printf("\n"); } } while (0)
+#define CHECK(c, ...) do { ++g_checks; if (!(c)) { ++g_failed; std::printf("FAIL line %d: %s ", __LINE__, #c); std::printf(" " __VA_ARGS__); std::printf("\n"); } } while (0)
 
 // A compute pipeline that does nothing, made with the device's pipeline cache; `value` makes it another one.
 static bool MakePipeline(vk::Device& dev, u32 value) {
