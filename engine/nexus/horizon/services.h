@@ -35,6 +35,17 @@ struct PresentedFrame {
     std::vector<u8> data;
 };
 
+// A question of the console's own screens (applets.cpp) for the front end to show. `answer` may be called
+// from any thread, once.
+struct DialogAnswer { bool ok = false; std::string text; };
+struct Dialog {
+    enum Kind { Keyboard, ErrorMessage } kind = Keyboard;
+    std::string header, sub, guide, text; // keyboard: titles, the hint in the empty field, the initial text; error: its code, a detail, -, the message
+    u32 min = 0, max = 0;                 // the text's length in UTF-16 units (0: no limit)
+    bool password = false, multi_line = false;
+    std::function<void(DialogAnswer)> answer;
+};
+
 // Host-side settings the services need.
 struct HostConfig {
     std::string sd_root;   // host folder used as the SD card ("" = none)
@@ -60,12 +71,29 @@ struct HostConfig {
     gpu::Renderer* renderer = nullptr;
     // The audio core guest audio goes to (audio/core.h); none: opening an audio output is a gap.
     std::shared_ptr<nexus::audio::AudioCore> audio;
+
+    // The system version the console reports (set:sys); the user's firmware's when it is known.
+    u8 system_version[3] = {19, 0, 1};
+    // A shared font (pl:u) as a TrueType/OpenType file: 0 standard, 1 and 2 simplified Chinese, 3
+    // traditional Chinese, 4 Korean, 5 Nintendo's symbols. Empty: not available.
+    std::function<std::vector<u8>(int type)> shared_font;
+    // The add-on content installed for the program (title ids), and the data content of a title.
+    std::vector<u64> add_ons;
+    std::function<fs::StoragePtr(u64 title_id)> data_content;
+    std::vector<u8> control;  // the program's control.nacp (0x4000 bytes), when known
+    std::function<void(Dialog)> dialog; // shows a dialog without blocking; unset: answered without the user (applets.cpp)
+    std::function<u32()> players;       // how many controllers are connected (unset: 1)
+    std::string album_root;   // host folder for the screenshots a game takes ("" = not kept)
 };
 
 // Packs a language code ("en-US") into the u64 the settings services use (bytes in order, zero padded).
 u64 LanguageCodeValue(const std::string& code);
 // Creates the account save data of a program for a user if missing (am EnsureSaveData); "" or error.
 std::string EnsureAccountSave(const HostConfig& cfg, u64 program_id, const u64 uid[2]);
+
+// The parts of RegisterServices with files of their own.
+void RegisterOfflineServices(kernel::Kernel& k);                                          // offline_services.cpp
+void RegisterContentServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg);         // content_services.cpp
 
 // Registers the services implemented so far: the "sm:" named port and the services sm: hands out.
 void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg = nullptr);

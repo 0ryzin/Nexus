@@ -62,6 +62,10 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   play through PulseAudio or PipeWire (including on the Steam Deck), ALSA, or Windows' own audio
   system. Sound is timed by the emulated console's clock. Not yet tried on a machine with real
   speakers.
+- **NEXUS's engine now has the system services games open when they start.** These cover accounts,
+  add-on content, fonts, on-screen keyboard and error messages, and modules loaded while playing.
+  Everything online answers as a Switch in airplane mode, and nothing is sent anywhere. Checked
+  with test programs only.
 - **The audio renderer most games use now works in NEXUS's engine.** Voices, mixing, effects and
   output devices are there, checked with test programs only. The sound also comes back by itself
   after headphones are unplugged or the sound server restarts; this was tried with a simulated

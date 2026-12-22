@@ -364,6 +364,20 @@ public:
             c.out_objects.push_back(std::make_shared<IStorage>(rom));
             return kOk;
         }
+        case 202: { // OpenDataStorageByDataId(u8 storage, u64 data id) -> IStorage: add-on content, system data
+            u64 id = 0;
+            c.In(8, id);
+            auto data = cfg_->data_content ? cfg_->data_content(id) : nullptr;
+            if (!data) { c.kernel.Trace("fsp-srv: no data content " + Hex64(id)); c.result = R::TargetNotFound; return kOk; }
+            c.out_objects.push_back(std::make_shared<IStorage>(data));
+            return kOk;
+        }
+        case 203: { // OpenPatchDataStorageByCurrentProcess: the program's own RomFS again (updates are merged when it is loaded)
+            auto rom = cfg_->romfs ? cfg_->romfs(c.client.program_id) : nullptr;
+            if (!rom) { c.result = R::TargetNotFound; return kOk; }
+            c.out_objects.push_back(std::make_shared<IStorage>(rom));
+            return kOk;
+        }
         case 1003: return kOk;                                  // DisableAutoSaveDataCreation
         case 1004: { u32 m = 0; c.In(0, m); log_mode_ = m; return kOk; } // SetGlobalAccessLogMode(u32)
         case 1005: c.Out<u32>(log_mode_); return kOk;           // GetGlobalAccessLogMode -> u32

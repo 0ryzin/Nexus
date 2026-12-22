@@ -12,6 +12,7 @@
 #include "cpu/a32_interp.h"
 #include "jit/jit.h"
 #include <array>
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
@@ -87,6 +88,9 @@ public:
     // Advances emulated time by `ticks` with no guest code running and fires the host timers due
     // (for hosts and tests that drive the kernel without Run).
     void AdvanceTime(u64 ticks);
+    // While this is not 0 a service waits for the host's user (a dialog), so threads that all wait are
+    // not a deadlock.
+    std::atomic<int> host_input{0};
     void Trace(std::string_view s) { if (on_trace) on_trace(s); }
     // Called by Run after each scheduling round with the emulated time (19.2 MHz ticks): hosts
     // that run in real time sleep here while emulated time is ahead of the wall clock. Returning

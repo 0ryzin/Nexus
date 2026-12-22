@@ -586,6 +586,7 @@ struct SvcImpl {
     SvcStatus SendSync(SvcCall& c) {
         std::string gap;
         if (SendSyncRequest(k, P(c), T(c), c.W(0), gap) == HandlerStatus::NotImplemented) return Gap(gap);
+        if (P(c).exit_requested) return SvcStatus::ExitProcess;
         return SvcStatus::Done; // W0 written by SendSyncRequest
     }
 };

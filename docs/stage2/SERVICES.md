@@ -17,12 +17,26 @@ result.
 | `fsp-srv` IStorage | 0, 4 (read-only RomFS) | same |
 | `appletOE` (am, application side) | proxy 0-4, 11, 20, 1000 and the sub-interface commands listed in `am.cpp` | `ipc_vs_libnx` (test_boot.c) |
 | `apm` | 0, 1; ISession 0, 1 | same |
-| `set` | 0-6 | same |
+| `set` | 0-6, 8, 11 | same |
+| `set:sys` | 3, 4 (firmware version), 23, 37, 38 (no item is known), 77 | `ipc_vs_libnx` (test_services.c) |
 | `lm` | 0; ILogger 0, 1 (log packets traced raw) | same |
-| `acc:u0` | 0-5, 50, 51, 100, 140; IProfile 0, 1, 10, 11 | same |
+| `acc:u0`, `acc:u1` | 0-6, 50, 51, 100-103, 110, 111, 130, 131, 140, 141, 150, 160; IProfile 0, 1, 10, 11; IAsyncContext; IManagerForApplication (no linked account) | same, test_services.c |
 | `hid` | see `hid.cpp`: applet resource and shared memory, npad setup and activation, style-set events, six-axis and vibration settings | `ipc_vs_libnx` (test_hid.c), guest suite (svcMapSharedMemory) |
 | `audout:u` | 0-3; IAudioOut 0-13 (DeviceOut, 48 kHz stereo Int16) | `ipc_vs_libnx` (test_audout.c) |
 | `audren:u` | 0, 1, 2, 4; IAudioRenderer 0-10, 12, 13; IAudioDevice 0-8, 10-12 | `audren` (test_audren.cpp), `ipc_vs_libnx` (test_audren_ipc.c, libnx's own audio driver) |
+| `aoc:u` | 2, 3, 5, 7-12, 50, 100, 101; purchase events (none) | test_services.c |
+| `pl:u`, `pl:s` | 0-6 (shared fonts) | test_services.c |
+| `ldr:ro`, `ro:1` | 0-4, 10 (modules at run time, NRR hashes checked) | test_services.c |
+| `mm:u` | 0-7 (requests are remembered; no clock changes) | test_services.c |
+| `caps:su` | 32, 203, 205, 210 (pictures written to the album folder) | test_services.c |
+| `caps:u`, `caps:c` | 32, 33, list commands (nothing listed) | none |
+| `nfp:user`, `nfc:user` | a console without a reader | test_services.c (nfp) |
+| `audin:u` | list commands: no microphone; opening one is a gap | test_services.c |
+| `fatal:u` | 0-2: the run stops with the game's error code | test_services.c |
+| `erpt:c` | accepted, not kept | none |
+| `nifm:u/a/s`, `bsd:u/s`, `sfdnsres`, `nsd:u/a`, `ssl`, `ssl:s` | airplane mode, see below | test_services.c (nsd: none) |
+| `friend:*`, `prepo:*`, `bcat:*`, `ldn:u`, `pctl*`, `npns:u`, `ngct:u`, `ngc:u` | nobody, nothing sent, nothing delivered, no restrictions | test_services.c (npns, ngc: none) |
+| am library applets | keyboard, error, player select, controller support, web pages, amiibo settings, Mii editor | test_services.c |
 | `time:u` / `time:a` / `time:s` | 0-4, 100; ISystemClock 0, 2; ISteadyClock 0; ITimeZoneService 0, 2-4, 100, 101, 201, 202 | same |
 
 ## Start-up services (am, apm, set, lm, acc)
@@ -133,6 +147,43 @@ connected and nothing is pressed. Touch, mouse, keyboard and debug pad stay empt
   algorithm. The checks include a leap day, weekday and day of the year, and dates before 1970.
 - **Not implemented.** `GetSharedMemoryNativeHandle` (20) is a reported gap: the layout of that
   shared memory is not publicly documented, and NEXUS does not guess it.
+
+## Known missing
+
+| Service | What for | State |
+|---|---|---|
+| `hwopus` | Opus decoding (voices and music in many games) | missing |
+| `mii:u`, `mii:e` | Mii characters | missing |
+| `irs`, `hidbus` | infrared camera, ring controller | missing |
+| `ns:*`, `pdm:qry`, `btm:u`, `lp2p:*`, `ec` | rare in games | missing |
+| inline software keyboard | drawn by the game itself | gap |
+| manual audio rendering, audio input | rare | gap |
+| online play, local wireless | needs a network | by design: airplane mode |
+
+Any other service or command stops the game with a message naming it.
+
+## The network: airplane mode (since 22 Dec 2026)
+
+`horizon/offline_services.cpp` answers as a console in airplane mode with no linked Nintendo account and
+no parental controls. That is a real state games handle, so nothing is invented:
+
+- **Connections:** a request is refused at once with 2110-1111, and its event is signalled.
+- **Sockets:** can be opened, bound and configured. Connecting or sending fails with "network unreachable".
+  No name resolves.
+- **Play reports** are read and dropped. Nothing leaves the computer.
+- **Accounts:** a network account request answers 2124-0200 (no account linked).
+
+## Library applets (since 22 Dec 2026)
+
+A game opens the console's own screens as library applets (`horizon/applets.cpp`). The software keyboard
+and error messages go to the front end when it offers dialogs (`HostConfig::dialog`); the game keeps
+running meanwhile. Without a front end, the keyboard answers with its initial text or the player's name.
+**The NEXUS application does not show these dialogs yet**; that comes with the embedded game view.
+
+## Shared fonts (since 22 Dec 2026)
+
+`pl:u` hands out the fonts of the user's own firmware. A type that is missing gets the standard font.
+With no font at all the game stops with a message. NEXUS ships no console font.
 
 ## audout and the audio core (since 22 Dec 2026)
 

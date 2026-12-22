@@ -23,15 +23,19 @@
 // IWindowController: 1 GetAppletResourceUserId, 10 AcquireForegroundRights.
 // IAudioController: 0 SetExpectedMasterVolume, 1 GetMainAppletExpectedMasterVolume,
 //   2 GetLibraryAppletExpectedMasterVolume, 3 ChangeMainAppletMasterVolume, 4 SetTransparentVolumeRate.
-// ILibraryAppletCreator: 10 CreateStorage. IStorage: 0 Open. IStorageAccessor: 0 GetSize, 10 Write, 11 Read.
+// ILibraryAppletCreator: 0 CreateLibraryApplet, 1, 2, 10 CreateStorage, 11 CreateTransferMemoryStorage,
+//   12 CreateHandleStorage. The applets and the storages: applets.cpp.
 // IApplicationFunctions: 1 PopLaunchParameter, 20 EnsureSaveData, 21 GetDesiredLanguage,
 //   22 SetTerminateResult, 40 NotifyRunning, 67 SetGamePlayRecordingState,
-//   130 GetGpuErrorDetectedSystemEvent.
+//   130 GetGpuErrorDetectedSystemEvent, and the rest an application can use: the version and save sizes
+//   from its control data, the user channel, play statistics (none), cache storage, blocking the home
+//   button, recording (not supported), friend and notification channels (always empty).
 // Values NEXUS does not know the console's exact answer for (cradle status codes, performance
 // configuration ids, storage access past the end) are left as reported gaps.
 #include <cstring>
 #include <deque>
 
+#include "horizon/applets.h"
 #include "horizon/services.h"
 #include "horizon/table_service.h"
 #include "kernel/kernel.h"
@@ -53,38 +57,12 @@ struct AmState {
     std::deque<u32> messages;
     std::shared_ptr<kernel::ReadableEvent> message_event = std::make_shared<kernel::ReadableEvent>();
     std::shared_ptr<kernel::ReadableEvent> never = std::make_shared<kernel::ReadableEvent>(); // events nothing in NEXUS signals yet
+    std::shared_ptr<kernel::ReadableEvent> ready = std::make_shared<kernel::ReadableEvent>(), sleep_lock = std::make_shared<kernel::ReadableEvent>();
+    std::vector<std::vector<u8>> user_channel;
     u8 focus = 1; // InFocus
     bool preselect_popped = false;
     void Update() { message_event->signaled = !messages.empty(); }
 };
-
-std::shared_ptr<kernel::ServiceObject> MakeStorage(std::shared_ptr<std::vector<u8>> data) {
-    auto st = std::make_shared<TableService>("am:IStorage");
-    st->On(0, [data](CmifContext& c) { // Open -> IStorageAccessor
-        auto acc = std::make_shared<TableService>("am:IStorageAccessor");
-        acc->On(0, [data](CmifContext& c2) { c2.Out<i64>(static_cast<i64>(data->size())); return kReplied; });
-        acc->On(10, [data](CmifContext& c2) { // Write(s64 offset) + auto-select in buffer
-            i64 off = 0;
-            std::vector<u8> in;
-            if (!c2.In(0, off) || !c2.ReadAutoBuffer(0, in)) return c2.Gap("IStorageAccessor::Write: input");
-            if (off < 0 || static_cast<u64>(off) > data->size() || in.size() > data->size() - static_cast<u64>(off)) return c2.Gap("IStorageAccessor::Write past the end of the storage");
-            std::memcpy(data->data() + off, in.data(), in.size());
-            return kReplied;
-        });
-        acc->On(11, [data](CmifContext& c2) { // Read(s64 offset) + auto-select out buffer
-            i64 off = 0;
-            if (!c2.In(0, off)) return c2.Gap("IStorageAccessor::Read: input");
-            const u64 n = c2.AutoBufferSize(0, true);
-            if (off < 0 || static_cast<u64>(off) > data->size() || n > data->size() - static_cast<u64>(off)) return c2.Gap("IStorageAccessor::Read past the end of the storage");
-            size_t w = 0;
-            if (n && !c2.WriteAutoBuffer(0, data->data() + off, static_cast<size_t>(n), &w)) return c2.Gap("IStorageAccessor::Read: buffer not writable");
-            return kReplied;
-        });
-        c.out_objects.push_back(acc);
-        return kReplied;
-    });
-    return st;
-}
 
 std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmState> st) {
     auto cfg = st->cfg;
@@ -101,6 +79,29 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
         s->On(5, [cfg](CmifContext& c) { c.Out<u8>(cfg->docked ? 1 : 0); return kReplied; });  // OperationMode: 0 handheld, 1 console
         s->On(6, [cfg](CmifContext& c) { c.Out<u32>(cfg->docked ? 1 : 0); return kReplied; }); // PerformanceMode: 0 normal, 1 boost
         s->On(9, [st](CmifContext& c) { c.Out<u8>(st->focus); return kReplied; });
+        s->On(2, [](CmifContext& c) { c.Out<u32>(0); c.Out<u32>(0); return kReplied; });          // GetThisAppletKind: an application
+        s->On(3, Ack());                 // AllowToEnterSleep
+        s->On(4, Ack());
+        s->On(8, Returns<u8>(0));        // GetBootMode: normal
+        s->On(10, [st](CmifContext& c) { c.kernel.SignalEvent(*st->sleep_lock); return kReplied; }); // RequestToAcquireSleepLock: granted
+        s->On(11, Ack());
+        s->On(12, Ack());
+        s->On(13, GivesEvent(st->sleep_lock));
+        s->On(14, Returns<u64>(0));      // GetWakeupCount
+        s->On(51, Ack());                // SetVrModeEnabled
+        s->On(52, Ack());                // SetLcdBacklighOffEnabled
+        s->On(53, Ack());
+        s->On(54, Ack());
+        s->On(55, Returns<u8>(0));       // IsInControllerFirmwareUpdateSection
+        s->On(62, Returns<u32>(0));      // GetHdcpAuthenticationState
+        s->On(63, GivesEvent(st->never));
+        s->On(64, Ack());
+        s->On(67, Ack());                // CancelCpuBoostMode
+        s->On(68, Returns<u32>(0));      // GetBuiltInDisplayType
+        s->On(80, Ack());
+        s->On(90, Ack());
+        s->On(300, Returns<u8>(cfg->region == 5 ? 2 : 1)); // GetSettingsPlatformRegion: 1 global, 2 China
+        s->On(900, Ack());
         s->On(50, Returns<u8>(0));                                                              // IsVrModeEnabled
         s->On(60, [cfg](CmifContext& c) {                                                        // GetDefaultDisplayResolution
             c.Out<i32>(cfg->docked ? 1920 : 1280);
@@ -113,8 +114,12 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
     };
     auto self = [st] {
         auto s = std::make_shared<TableService>("am:ISelfController");
-        s->On(0, [](CmifContext& c) { return c.Gap("ISelfController::Exit (application exit is not wired to the front end yet)"); });
-        for (u32 cmd : {1u, 2u, 10u, 11u, 12u, 13u, 14u, 16u, 19u, 50u, 62u, 65u, 68u}) s->On(cmd, Ack());
+        s->On(0, [](CmifContext& c) { c.client.exit_requested = true; return kReplied; }); // Exit: the program ends
+        for (u32 cmd : {1u, 2u, 3u, 4u, 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u, 50u, 51u, 60u, 61u, 62u, 64u, 65u, 68u, 70u, 72u, 80u, 100u, 110u, 130u}) s->On(cmd, Ack());
+        s->On(41, Returns<u8>(0)); // IsSystemBufferSharingEnabled
+        s->On(67, Returns<u8>(0)); // IsIlluminanceAvailable
+        s->On(66, Returns<float>(0.0f));
+        s->On(71, [](CmifContext& c) { c.Out<u32>(0); c.Out<float>(0.0f); return kReplied; }); // GetCurrentIlluminanceEx
         s->On(9, GivesEvent(st->never));
         s->On(40, [st](CmifContext& c) { c.Out<u64>(st->create_layer()); return kReplied; }); // CreateManagedDisplayLayer -> layer id (vi)
         s->On(63, Returns<u32>(0));
@@ -126,7 +131,8 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
     auto window = [] {
         auto s = std::make_shared<TableService>("am:IWindowController");
         s->On(1, Returns<u64>(kAppletResourceUserId));
-        s->On(10, Ack());
+        s->On(2, Returns<u64>(0)); // GetAppletResourceUserIdOfCallerApplet: none
+        for (u32 cmd : {10u, 11u, 12u, 20u, 21u}) s->On(cmd, Ack());
         return s;
     };
     auto audio = [] {
@@ -137,14 +143,34 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
         return s;
     };
     auto display = [] { return std::make_shared<TableService>("am:IDisplayController"); };
-    auto creator = [] {
+    auto creator = [cfg] {
         auto s = std::make_shared<TableService>("am:ILibraryAppletCreator");
+        s->On(0, [cfg](CmifContext& c) { // CreateLibraryApplet(u32 id, u32 mode)
+            u32 id = 0, mode = 0;
+            c.In(0, id); c.In(4, mode);
+            c.out_objects.push_back(MakeLibraryApplet(id, mode, c.kernel, cfg));
+            return kReplied;
+        });
+        s->On(1, Ack());
+        s->On(2, Returns<u8>(0)); // AreAnyLibraryAppletsLeft
         s->On(10, [](CmifContext& c) { // CreateStorage(s64 size)
             i64 size = 0;
             if (!c.In(0, size) || size < 0 || size > (64 << 20)) return c.Gap("CreateStorage: size");
-            c.out_objects.push_back(MakeStorage(std::make_shared<std::vector<u8>>(static_cast<size_t>(size))));
+            c.out_objects.push_back(MakeStorage(std::vector<u8>(static_cast<size_t>(size))));
             return kReplied;
         });
+        auto lent = [](size_t at) { // CreateTransferMemoryStorage(bool writable, s64 size), CreateHandleStorage(s64 size)
+            return [at](CmifContext& c) {
+                u64 size = 0;
+                c.In(at, size);
+                auto tm = c.in_copy.empty() ? nullptr : std::dynamic_pointer_cast<kernel::TransferMemory>(c.in_copy[0]);
+                if (!tm || size > tm->size) return c.Gap("a storage of transfer memory without the memory");
+                c.out_objects.push_back(std::make_shared<StorageObject>(std::make_shared<StorageData>(tm, size)));
+                return kReplied;
+            };
+        };
+        s->On(11, lent(8));
+        s->On(12, lent(0));
         return s;
     };
     auto functions = [st, cfg] {
@@ -152,14 +178,19 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
         s->On(1, [st, cfg](CmifContext& c) { // PopLaunchParameter(u32 kind)
             u32 kind = 0;
             c.In(0, kind);
+            if (kind == 1 && !st->user_channel.empty()) { // what the program left for itself (or its next program)
+                c.out_objects.push_back(MakeStorage(std::move(st->user_channel.back())));
+                st->user_channel.pop_back();
+                return kReplied;
+            }
             if (kind == 2 && cfg->preselect_user && !st->preselect_popped) { // PreselectedUser
-                auto d = std::make_shared<std::vector<u8>>(0x88);
+                std::vector<u8> d(0x88);
                 const u32 magic = 0xC79497CA;
-                std::memcpy(d->data(), &magic, 4);
-                (*d)[4] = 1;
-                std::memcpy(d->data() + 8, cfg->user_id, 16);
+                std::memcpy(d.data(), &magic, 4);
+                d[4] = 1;
+                std::memcpy(d.data() + 8, cfg->user_id, 16);
                 st->preselect_popped = true;
-                c.out_objects.push_back(MakeStorage(d));
+                c.out_objects.push_back(MakeStorage(std::move(d)));
                 return kReplied;
             }
             c.result = kNoDataInChannel;
@@ -177,6 +208,52 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
         s->On(40, Returns<u8>(0)); // NotifyRunning
         s->On(67, Ack());          // SetGamePlayRecordingState
         s->On(130, GivesEvent(st->never));
+        // control.nacp: the display version at 0x3060, save data sizes from 0x3080 (account, its journal,
+        // device, its journal)
+        auto control = [cfg](size_t off, i64 otherwise) { i64 v = 0; if (off + 8 <= cfg->control.size()) std::memcpy(&v, cfg->control.data() + off, 8); return v > 0 ? v : otherwise; };
+        s->On(23, [cfg](CmifContext& c) { // GetDisplayVersion
+            char v[0x10] = "1.0.0";
+            if (cfg->control.size() >= 0x3070 && cfg->control[0x3060]) std::memcpy(v, cfg->control.data() + 0x3060, 0xF);
+            c.out.insert(c.out.end(), v, v + sizeof v);
+            return kReplied;
+        });
+        s->On(25, Returns<u64>(0)); // ExtendSaveData: nothing missing (saves have no size limit here)
+        s->On(26, [control](CmifContext& c) { // GetSaveDataSize(u8 type, user) -> s64 size, s64 journal
+            u8 type = 1;
+            c.In(0, type);
+            const size_t at = type == 3 ? 0x3090 : 0x3080;
+            c.Out<i64>(control(at, 0x4000000));
+            c.Out<i64>(control(at + 8, 0x1000000));
+            return kReplied;
+        });
+        s->On(27, [](CmifContext& c) { c.Out<u32>(0); c.Out<u32>(0); c.Out<u64>(0); return kReplied; }); // CreateCacheStorage: made when it is opened
+        s->On(28, [](CmifContext& c) { c.Out<i64>(0x100000000); c.Out<i64>(0x100000000); return kReplied; }); // GetSaveDataSizeMax
+        s->On(29, [](CmifContext& c) { c.Out<u32>(0); c.Out<u32>(0); c.Out<i64>(0x100000000); return kReplied; }); // GetCacheStorageMax
+        for (u32 cmd : {30u, 31u, 32u, 33u, 60u, 66u, 68u, 90u, 100u, 101u, 102u, 124u, 131u, 170u, 190u}) s->On(cmd, Ack());
+        s->On(50, [cfg](CmifContext& c) { // GetPseudoDeviceId: made of the user and the program, always the same
+            c.Out<u64>(cfg->user_id[0] * 0x9E3779B97F4A7C15ull ^ c.client.program_id);
+            c.Out<u64>(cfg->user_id[1] * 0xC2B2AE3D27D4EB4Full ^ c.client.program_id);
+            return kReplied;
+        });
+        s->On(65, Returns<u8>(0));   // IsGamePlayRecordingSupported
+        s->On(110, Returns<i32>(0)); // QueryApplicationPlayStatistics
+        s->On(111, Returns<i32>(0));
+        s->On(121, [st](CmifContext&) { st->user_channel.clear(); return kReplied; });
+        s->On(122, [st](CmifContext& c) { // UnpopToUserChannel
+            auto d = TakeStorage(c);
+            if (!d) return c.Gap("UnpopToUserChannel without a storage");
+            st->user_channel.push_back(d->data->All());
+            return kReplied;
+        });
+        s->On(123, Returns<i32>(-1)); // GetPreviousProgramIndex
+        s->On(140, GivesEvent(st->never));
+        s->On(141, [](CmifContext& c) { c.result = kNoDataInChannel; return kReplied; });
+        s->On(150, GivesEvent(st->never));
+        s->On(151, [](CmifContext& c) { c.result = kNoDataInChannel; return kReplied; });
+        s->On(160, GivesEvent(st->ready)); // GetHealthWarningDisappearedSystemEvent: it is not shown
+        s->On(180, Returns<u32>(0));
+        s->On(200, Returns<u32>(0)); // GetLastApplicationExitReason
+        s->On(210, GivesEvent(st->never));
         return s;
     };
     auto debug = [] { return std::make_shared<TableService>("am:IDebugFunctions"); };
@@ -191,6 +268,7 @@ std::shared_ptr<kernel::ServiceObject> MakeAppletOE(std::shared_ptr<HostConfig> 
     auto st = std::make_shared<AmState>();
     st->cfg = std::move(cfg);
     st->create_layer = std::move(create_layer);
+    st->ready->signaled = true;
     st->messages.push_back(kMsgFocusStateChanged);
     st->Update();
     auto s = std::make_shared<TableService>("appletOE");

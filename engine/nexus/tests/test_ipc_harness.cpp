@@ -16,6 +16,7 @@
 #include "horizon/hid_layout.h"
 #include "horizon/services.h"
 #include "kernel/event.h"
+#include "common/sha256.h"
 #include "kernel/kernel.h"
 #include "kernel/memory_state.h"
 #include "audio/core.h"
@@ -137,6 +138,7 @@ void ShowInWindow(const horizon::PresentedFrame& f) {
 
 struct World;
 struct World {
+    std::vector<horizon::Dialog> dialogs;
     Kernel k;
     std::shared_ptr<Process> p;
     std::shared_ptr<Thread> t;
@@ -165,6 +167,13 @@ struct World {
             audio_sink = sink.get();
             cfg->audio = std::make_shared<audio::AudioCore>(std::move(sink));
         }
+        // what test_services.c expects
+        cfg->add_ons = {0x0100000000001005ull, 0x0100000000001001ull, 0x0100000000003001ull}; // (the last is another application's)
+        cfg->data_content = [](u64 id) -> fs::StoragePtr { return id == 0x0100000000001005ull ? std::make_shared<fs::MemoryStorage>(std::vector<u8>(0x105, 5)) : nullptr; };
+        cfg->shared_font = [](int t) { return t == 2 ? std::vector<u8>{} : std::vector<u8>(0x100 + static_cast<size_t>(t), static_cast<u8>(0x40 + t)); };
+        cfg->album_root = (dir / "album").string();
+        cfg->control.resize(0x4000);
+        std::memcpy(cfg->control.data() + 0x3060, "3.2.1", 6);
         cfg->present = [this](const horizon::PresentedFrame& f) {
             frames.push_back(f);
             if (g_presenter) ShowInWindow(f);
@@ -198,6 +207,7 @@ struct World {
         k.MapNew(*p, buffer, 0x100000, kernel::memstate::Normal, mem::PermRW);
         k.MapNew(*p, l.heap.base + 0x200000, 0x40000, kernel::memstate::Normal, mem::PermRW); // lent by nx_transfer_memory
         k.MapNew(*p, l.heap.base + 0x280000, 0x80000, kernel::memstate::Normal, mem::PermRW); // lent by nx_transfer_memory_at
+        k.MapNew(*p, l.heap.base + 0x300000, 0x400000, kernel::memstate::Normal, mem::PermRW); // a picture, a module
         Handle h = 0;
         k.CreateThread(*p, l.code.base, 0, l.stack.base + 0x10000, 44, 0, &t, &h);
     }
@@ -302,6 +312,31 @@ u32 nx_transfer_memory_at(u64 heap_offset, u64 size) {
     return h;
 }
 u32 nx_transfer_memory(u64 size) { return nx_transfer_memory_at(0x200000, size); }
+u64 nx_heap(void) { return Runtime_heap(); }
+int nx_mapping(u64 addr, u32* perm, u32* state) {
+    const auto r = g->p->memory->QueryRegion(addr);
+    *perm = r.perm;
+    *state = r.tag & 0xFF;
+    return r.mapped;
+}
+void nx_sha256(const void* p, size_t n, u8 out[32]) { const auto h = Sha256::Hash({static_cast<const u8*>(p), n}); std::memcpy(out, h.data(), 32); }
+void nx_dialogs(int on) {
+    g->dialogs.clear();
+    if (on) g->cfg->dialog = [](horizon::Dialog d) { g->dialogs.push_back(std::move(d)); };
+    else g->cfg->dialog = nullptr;
+}
+int nx_dialog(char* text, size_t n) {
+    if (g->dialogs.empty()) return 0;
+    const auto& d = g->dialogs.back();
+    std::snprintf(text, n, "%s|%s|%u", d.header.c_str(), d.text.c_str(), d.max);
+    return d.kind == horizon::Dialog::Keyboard ? 1 : 2;
+}
+void nx_answer(int ok, const char* text) { // from another thread, as a front end would
+    if (g->dialogs.empty()) return;
+    std::thread([ok, t = std::string(text)] { g->dialogs.back().answer({ok != 0, t}); }).join();
+}
+int nx_exit_requested(void) { return g->p->exit_requested ? 1 : 0; }
+int nx_service_tests(void); // test_services.c
 int nx_ipc_tests(void); // test_ipc.c
 int nx_fsp_tests(void); // test_fsp.c
 int nx_boot_tests(void); // test_boot.c
@@ -317,7 +352,7 @@ int main() {
     World w;
     g = &w;
     const int a = nx_ipc_tests();
-    int b = nx_fsp_tests() | nx_boot_tests() | nx_hid_tests() | nx_nv_tests() | nx_vi_tests() | nx_draw_tests() | nx_audout_tests() | nx_audren_tests();
+    int b = nx_fsp_tests() | nx_boot_tests() | nx_hid_tests() | nx_nv_tests() | nx_vi_tests() | nx_draw_tests() | nx_audout_tests() | nx_audren_tests() | nx_service_tests();
     if (g_window) {
         const bool ok = g_window_bad == 0 && g_window_frames >= 2 && g_window_frames == w.frames.size();
         std::printf("%s: window: %llu of %zu frames shown and read back exactly%s%s\n", ok ? "ok" : "FAIL",

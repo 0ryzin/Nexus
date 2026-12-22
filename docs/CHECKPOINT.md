@@ -26,7 +26,7 @@ Phase 4 of 9: xenOS services (the GPU's remaining items below are worked in betw
 ## Latest verified commit
 
 The head of `engine-dev` (this file is updated in the same commit as the work it describes).
-Every push goes through a full local run: release 61/61 and ASan+UBSan 59/59 tests. CI: all jobs
+Every push goes through a full local run: release 62/62 and ASan+UBSan 60/60 tests. CI: all jobs
 of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list`.
 
 ## Completed (verified)
@@ -39,6 +39,7 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
 | Presentation in a host window | `test_vk_present`; `NEXUS_IPC_WINDOW=1 test_ipc` |
 | Audio core, sinks (PulseAudio/PipeWire, ALSA, WASAPI), `audout:u` | `test_audio`, `test_audout.c`; no real sound hardware tried |
 | AudioRenderer (`audren:u`): voices, mixes, splitters, all nine effects, sinks, output devices; the output device is reopened when lost | `test_audren` 229 checks, `test_audren_ipc.c` 43 checks with libnx's audio driver; no game or real speakers |
+| xenOS services a game opens at start-up: network (airplane mode), friends, reports, add-on content, fonts, run-time modules, library applets, set:sys, more of am and acc | `test_services.c` 106 checks through libnx's IPC client; no game |
 | Engine library `nexus_engine` (ABI v2), session thread, keyboard input, real-time pacing | `test_engine_abi` (CI under Xvfb) |
 | App: setting `emulator.independentEngine`, `Engine/independent` packaging (Windows, Linux) | `nexus-linux-app` CI; full packaging not run yet (`main`/`build/**` only) |
 
@@ -50,11 +51,11 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
      one draw (performance);
    - the rest of RENDERER.md "Review" one by one; a long-run stability test.
 2. **AudioRenderer:** done, except `audctl` (system volumes; few games use it) and manual execution mode.
-3. **xenOS:** a service inventory (`docs/stage2/SERVICES.md`). Then the missing services games
-   open at start-up: `pl:u` (shared fonts), `acc:u0`/`acc:u1` status, `ns`, `aoc:u`, `pctl`,
-   `friends`, `nifm`, `prepo`, `bcat`, `ssl`, `set:sys`, `hwopus`, `caps`, `mii`, `ldn`, `erpt`,
-   `fatal`. Also the missing SVCs (0x03, 0x22, 0x2C/2D, 0x30-0x33, 0x40-0x45 sessions, 0x50-0x52
-   shared and transfer memory, and the rest).
+3. **xenOS:** the inventory is in `docs/stage2/SERVICES.md`. Still missing:
+   - `hwopus`, `mii:u`, `irs`;
+   - content: game updates (BKTR), compressed NCAs, add-on files, fonts and the control data from the
+     user's files, passed on by the engine library;
+   - SVCs 0x03, 0x22, 0x2C/2D, 0x30-0x33, 0x40-0x45, 0x50-0x52 and the rest.
 4. **Input:** a shared controller abstraction and back ends.
    - Windows: XInput, plus raw HID for DualShock, DualSense, Pro Controller and Joy-Con.
    - Linux: evdev with hot-plug through inotify on /dev/input; hidraw for rumble and motion where
@@ -109,13 +110,12 @@ None at `8290898`.
 | Phase | Sessions |
 |---|---|
 | GPU mandatory items | 3–5 |
-| AudioRenderer | 3–4 |
-| xenOS services and inventory | 6–10 |
+| xenOS services and content | 3–5 |
 | Input system | 3–5 |
 | Embedded presentation and shader loading | 2–3 |
 | AArch64 JIT | 4–6 |
 | Validation and build | 2 |
-| **Total** | **23–35** |
+| **Total** | **17–28** |
 
 The total is higher than the previous report's 10–13 because the brief now requires a full
 controller system, embedding, the AArch64 JIT and a complete GPU feature set.
@@ -123,5 +123,7 @@ controller system, embedding, the AArch64 JIT and a complete GPU feature set.
 ## Next exact actions
 
 1. (Counters, reports, conditional rendering, transform feedback: done, 22 Dec.)
-2. **The AudioRenderer** (item 2 of "Outstanding"): `services/` audio files, then `audren:u`.
-   The GPU's remaining items (deko3d tests, performance, the rare states) come back after it.
+2. (AudioRenderer and the start-up services: done, 22 Dec.)
+3. Content (BKTR updates, add-ons, fonts, control data), then `hwopus` and `mii:u`, then the SVCs.
+4. Input system, then the game view inside the NEXUS window.
+   The GPU's remaining items (deko3d tests, performance, the rare states) come back after them.

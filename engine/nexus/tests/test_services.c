@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The services of offline_services.cpp, content_services.cpp and applets.cpp through libnx's IPC client,
+// with the argument layouts of libnx's sources: the network as a console in airplane mode shows it,
+// sockets, friends, play reports, delivered content, parental controls; add-on content, shared fonts,
+// modules loaded at run time (ldr:ro), the media clock, screenshots, NFC, a fatal error; the library
+// applets (keyboard with the game's text check, error message, player and controller select), the rest of
+// am, set:sys and acc. Kernel side: test_ipc_harness.cpp, whose configuration has two add-ons, fonts of
+// known bytes and an album folder.
+#include <stdio.h>
+#include <string.h>
+
+#include "switch/sf/service.h"
+#include "switch/sf/tipc.h"
+
+Handle nx_connect_sm(void);
+u64 nx_buffer(void);
+void nx_read(u64 addr, void* dst, size_t n);
+void nx_write(u64 addr, const void* src, size_t n);
+int nx_event_signaled(u32 handle);
+int nx_shared_read(u32 handle, u64 off, void* dst, size_t n);
+void nx_advance_ms(u64 ms);
+int nx_host_count(const char* rel);
+int nx_mapping(u64 addr, u32* perm, u32* state); // the page's permission (1 R, 2 W, 4 X) and memory state type; 0: not mapped
+void nx_sha256(const void* p, size_t n, u8 out[32]);
+u32 nx_transfer_memory_at(u64 heap_offset, u64 size);
+u64 nx_heap(void);
+void nx_dialogs(int on);                         // the front end shows dialogs (1) or not (0)
+int nx_dialog(char* text, size_t n);             // the dialog waiting: 0 none, 1 keyboard, 2 error; its text
+void nx_answer(int ok, const char* text);
+int nx_exit_requested(void);
+
+static int checks, failures;
+#define CHECK(c, ...) do { ++checks; if (!(c)) { ++failures; printf("FAIL %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+#define GAP 0xF601u
+#define RES(m, d) ((u32)(m) | (u32)(d) << 9)
+static u64 gaddr(u32 off) { return nx_buffer() + 0x10000 + off; }
+static void* gbuf(u32 off) { return (void*)(uintptr_t)gaddr(off); }
+#define OUTBUF SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out
+#define INBUF SfBufferAttr_HipcAutoSelect | SfBufferAttr_In
+#define OUTMAP SfBufferAttr_HipcMapAlias | SfBufferAttr_Out
+#define INMAP SfBufferAttr_HipcMapAlias | SfBufferAttr_In
+
+static TipcService g_sm;
+static Result get(const char* name, Service* out) {
+    u64 n = 0;
+    memcpy(&n, name, strlen(name));
+    Handle h = 0;
+    Result rc = tipcDispatchIn(&g_sm, 1, n, .out_handle_attrs = { SfOutHandleAttr_HipcMove }, .out_handles = &h);
+    if (rc == 0) serviceCreate(out, h);
+    return rc;
+}
+static Result session(Service* s, u32 cmd, Service* out) { return serviceDispatch(s, cmd, .out_num_objects = 1, .out_objects = out); }
+static Result event(Service* s, u32 cmd, Handle* h) { return serviceDispatch(s, cmd, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = h); }
+static Result out32(Service* s, u32 cmd, u32* v) { return serviceDispatchOut(s, cmd, *v); }
+static Result out8(Service* s, u32 cmd, u8* v) { return serviceDispatchOut(s, cmd, *v); }
+
+static void network(void) {
+    Service nifm, general, req, bsd, dns, ssl, ctx, con;
+    const u64 zero = 0;
+    CHECK(get("nifm:u", &nifm) == 0 && serviceConvertToDomain(&nifm) == 0 && serviceDispatchIn(&nifm, 5, zero, .in_send_pid = true, .out_num_objects = 1, .out_objects = &general) == 0, "nifm:u CreateGeneralService");
+    struct { u8 type, strength, state; } st;
+    CHECK(serviceDispatchOut(&general, 18, st) == RES(110, 1111), "GetInternetConnectionStatus: no network");
+    u8 on = 9;
+    CHECK(out8(&general, 17, &on) == 0 && on == 0, "wireless communication is off");
+    const s32 kind = 2;
+    CHECK(serviceDispatchIn(&general, 4, kind, .out_num_objects = 1, .out_objects = &req) == 0, "CreateRequest");
+    Handle ev[2] = {0, 0};
+    CHECK(serviceDispatch(&req, 2, .out_handle_attrs = { SfOutHandleAttr_HipcCopy, SfOutHandleAttr_HipcCopy }, .out_handles = ev) == 0 && ev[0] && ev[1] && !nx_event_signaled(ev[0]), "GetSystemEventReadableHandles");
+    u32 state = 9;
+    CHECK(serviceDispatch(&req, 4) == 0 && nx_event_signaled(ev[0]) && out32(&req, 0, &state) == 0 && state == 1 && serviceDispatch(&req, 1) == RES(110, 1111), "a submitted request is refused at once (state %u)", state);
+
+    // ---- sockets ----
+    CHECK(get("bsd:u", &bsd) == 0, "bsd:u");
+    struct { u32 config[8]; u64 pid, size; } init = {{1}, 0, 0x1000};
+    u64 pid = 0;
+    CHECK(serviceDispatchInOut(&bsd, 0, init, pid, .in_send_pid = true, .in_num_handles = 1, .in_handles = { 0xFFFF8001 }) == 0 && pid, "RegisterClient");
+    struct { s32 a, b, c; } in = {2, 1, 6};
+    struct { s32 ret, err; } r;
+    CHECK(serviceDispatchInOut(&bsd, 2, in, r) == 0 && r.ret == 0, "socket (%d, %d)", r.ret, r.err);
+    CHECK(serviceDispatchInOut(&bsd, 2, in, r) == 0 && r.ret == 1, "another (%d)", r.ret);
+    const u8 any[16] = {16, 2, 0x12, 0x34};
+    nx_write(gaddr(0), any, 16);
+    const s32 fd = 1, bad = 77;
+    CHECK(serviceDispatchInOut(&bsd, 13, fd, r, .buffer_attrs = { INBUF }, .buffers = { { gbuf(0), 16 } }) == 0 && r.ret == 0, "bind");
+    struct { s32 ret, err; u32 len; } rl;
+    u8 back[16];
+    CHECK(serviceDispatchInOut(&bsd, 16, fd, rl, .buffer_attrs = { OUTBUF }, .buffers = { { gbuf(0x100), 16 } }) == 0 && rl.ret == 0 && rl.len == 16, "getsockname");
+    nx_read(gaddr(0x100), back, 16);
+    CHECK(!memcmp(back, any, 16), "the bound address");
+    CHECK(serviceDispatchInOut(&bsd, 14, fd, r, .buffer_attrs = { INBUF }, .buffers = { { gbuf(0), 16 } }) == 0 && r.ret == -1 && r.err == 101, "connect: the network is unreachable (%d, %d)", r.ret, r.err);
+    struct { s32 fd, level, name; } opt = {1, 0xFFFF, 0x1002};
+    const s32 value = 0x8000;
+    s32 got = 0;
+    nx_write(gaddr(0), &value, 4);
+    CHECK(serviceDispatchInOut(&bsd, 21, opt, r, .buffer_attrs = { INBUF }, .buffers = { { gbuf(0), 4 } }) == 0 && r.ret == 0 &&
+          serviceDispatchInOut(&bsd, 17, opt, rl, .buffer_attrs = { OUTBUF }, .buffers = { { gbuf(0x100), 4 } }) == 0 && rl.ret == 0 && rl.len == 4, "setsockopt, getsockopt");
+    nx_read(gaddr(0x100), &got, 4);
+    CHECK(got == value, "the option comes back (%x)", got);
+    in.a = 1; in.b = 4; in.c = 0x800;
+    CHECK(serviceDispatchInOut(&bsd, 20, in, r) == 0 && r.ret == 0, "fcntl F_SETFL");
+    in.b = 3;
+    CHECK(serviceDispatchInOut(&bsd, 20, in, r) == 0 && r.ret == 0x800, "fcntl F_GETFL (%x)", r.ret);
+    CHECK(serviceDispatchInOut(&bsd, 26, fd, r) == 0 && r.ret == 0 && serviceDispatchInOut(&bsd, 26, fd, r) == 0 && r.ret == -1 && r.err == 9, "close, and once more");
+    CHECK(serviceDispatchInOut(&bsd, 14, bad, r) == 0 && r.ret == -1 && r.err == 9, "a socket that is not open");
+    struct { u32 nsd, cancel; u64 pid; } q = {0, 0, 0};
+    struct { s32 v[3]; } a;
+    CHECK(get("sfdnsres", &dns) == 0, "sfdnsres");
+    static const char host[] = "example.com";
+    nx_write(gaddr(0), host, sizeof host);
+    CHECK(serviceDispatchInOut(&dns, 6, q, a, .in_send_pid = true, .buffer_attrs = { INMAP, INMAP, INMAP, OUTMAP }, .buffers = { { gbuf(0), sizeof host }, { NULL, 0 }, { NULL, 0 }, { gbuf(0x200), 0x100 } }) == 0 && a.v[0] == 0 && a.v[1] == 2 && a.v[2] == 0,
+          "getaddrinfo: EAI_AGAIN (%d %d %d)", a.v[0], a.v[1], a.v[2]);
+    CHECK(serviceDispatchInOut(&dns, 2, q, a, .in_send_pid = true, .buffer_attrs = { INMAP, OUTMAP }, .buffers = { { gbuf(0), sizeof host }, { gbuf(0x200), 0x100 } }) == 0 && a.v[0] == 2 && a.v[2] == 0, "gethostbyname: TRY_AGAIN");
+    struct { u32 version; u64 pid; } sv = {0x10000, 0};
+    CHECK(get("ssl", &ssl) == 0 && serviceDispatchIn(&ssl, 0, sv, .in_send_pid = true, .out_num_objects = 1, .out_objects = &ctx) == 0 && session(&ctx, 2, &con) == 0, "ssl: a context and a connection");
+}
+
+static void online(void) {
+    Service f, fs, fn, p, b, bs, bp, l, lu, pc, pcs;
+    u32 n = 9;
+    CHECK(get("friend:u", &f) == 0 && session(&f, 0, &fs) == 0, "friend:u");
+    struct { s32 offset; u32 pad; u64 uid[2]; u64 filter[2]; u64 pid; } q = {0};
+    CHECK(serviceDispatchInOut(&fs, 10101, q, n, .in_send_pid = true, .buffer_attrs = { OUTMAP }, .buffers = { { gbuf(0), 0x2000 } }) == 0 && n == 0, "GetFriendList: nobody (%u)", n);
+    const u64 uid[2] = {1, 2};
+    CHECK(serviceDispatchIn(&f, 1, uid, .out_num_objects = 1, .out_objects = &fn) == 0 && serviceDispatch(&fn, 2) == RES(124, 15), "no friend notification");
+    CHECK(get("prepo:u", &p) == 0, "prepo:u");
+    const u64 pid = 0;
+    CHECK(serviceDispatchIn(&p, 10104, pid, .in_send_pid = true, .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_In, INMAP }, .buffers = { { gbuf(0), 16 }, { gbuf(0x100), 64 } }) == 0, "SaveReport");
+    CHECK(get("bcat:u", &b) == 0 && serviceDispatchIn(&b, 0, pid, .in_send_pid = true, .out_num_objects = 1, .out_objects = &bs) == 0 && session(&bs, 10100, &bp) == 0, "bcat: RequestSyncDeliveryCache");
+    Handle ev = 0;
+    CHECK(event(&bp, 0, &ev) == 0 && nx_event_signaled(ev), "its progress event is signalled");
+    CHECK(serviceDispatch(&bp, 1, .buffer_attrs = { SfBufferAttr_FixedSize | SfBufferAttr_HipcPointer | SfBufferAttr_Out }, .buffers = { { gbuf(0), 0x200 } }) == 0, "GetImpl");
+    u32 im[2];
+    nx_read(gaddr(0), im, 8);
+    CHECK(im[0] == 9 && im[1] == RES(110, 1111), "done, without a connection (%u, %x)", im[0], im[1]);
+    CHECK(serviceDispatchIn(&b, 1, pid, .in_send_pid = true, .out_num_objects = 1, .out_objects = &bs) == 0 &&
+          serviceDispatchOut(&bs, 10, n, .buffer_attrs = { OUTMAP }, .buffers = { { gbuf(0), 0x100 } }) == 0 && n == 0, "no delivered directory");
+    CHECK(get("ldn:u", &l) == 0 && session(&l, 0, &lu) == 0 && serviceDispatchIn(&lu, 400, pid, .in_send_pid = true) == RES(203, 23), "ldn: airplane mode");
+    CHECK(get("pctl", &pc) == 0 && serviceDispatchIn(&pc, 0, pid, .in_send_pid = true, .out_num_objects = 1, .out_objects = &pcs) == 0, "pctl");
+    u8 r = 9;
+    CHECK(serviceDispatch(&pcs, 1001) == 0 && out8(&pcs, 1031, &r) == 0 && r == 0, "no parental restriction");
+}
+
+static void content(void) {
+    Service a, pl, mm, su, nfp, u, fatal, audin, fsp, st;
+    const u64 pid = 0;
+    u32 n = 9;
+    CHECK(get("aoc:u", &a) == 0 && serviceDispatchInOut(&a, 2, pid, n, .in_send_pid = true) == 0 && n == 2, "CountAddOnContent (%u)", n);
+    struct { u32 offset, count; u64 pid; } q = {1, 8, 0};
+    CHECK(serviceDispatchInOut(&a, 3, q, n, .in_send_pid = true, .buffer_attrs = { OUTMAP }, .buffers = { { gbuf(0), 32 } }) == 0 && n == 1, "ListAddOnContent from the second (%u)", n);
+    u32 index = 0;
+    nx_read(gaddr(0), &index, 4);
+    CHECK(index == 5, "its index (%u)", index);
+    u64 base = 0;
+    CHECK(serviceDispatchInOut(&a, 5, pid, base, .in_send_pid = true) == 0 && base == 0x0100000000001000ull, "GetAddOnContentBaseId (%llx)", (unsigned long long)base);
+    CHECK(get("fsp-srv", &fsp) == 0, "fsp-srv");
+    struct { u8 storage; u8 pad[7]; u64 id; } data = {2, {0}, base + 5};
+    CHECK(serviceDispatchIn(&fsp, 202, data, .out_num_objects = 1, .out_objects = &st) == 0, "OpenDataStorageByDataId: the add-on");
+    s64 size = 0;
+    CHECK(serviceDispatchOut(&st, 4, size) == 0 && size == 0x105, "its size (%llx)", (unsigned long long)size);
+    data.id = base + 6;
+    CHECK(serviceDispatchIn(&fsp, 202, data, .out_num_objects = 1, .out_objects = &st) == RES(2, 1002), "one that is not installed: not found");
+
+    // ---- shared fonts: type t is 0x100 + t bytes of value 0x40 + t; type 2 is missing ----
+    CHECK(get("pl:u", &pl) == 0, "pl:u");
+    Handle h = 0;
+    CHECK(serviceDispatch(&pl, 4, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &h) == 0 && h, "the shared memory");
+    int wrong = 0;
+    for (u32 t = 0; t < 6; ++t) {
+        u32 state = 0, bytes = 0, at = 0;
+        u8 px[0x106] = {0};
+        const u32 real = t == 2 ? 0 : t;
+        wrong += serviceDispatchIn(&pl, 0, t) != 0 || serviceDispatchInOut(&pl, 1, t, state) != 0 || state != 1 || serviceDispatchInOut(&pl, 2, t, bytes) != 0 || bytes != 0x100 + real ||
+                 serviceDispatchInOut(&pl, 3, t, at) != 0 || !nx_shared_read(h, at, px, bytes) || px[0] != 0x40 + real || px[bytes - 1] != 0x40 + real;
+    }
+    CHECK(!wrong, "each font is where it is said to be (%d wrong)", wrong);
+    u64 lang = 0;
+    memcpy(&lang, "ko", 2);
+    struct { u8 loaded; s32 count; } o = {0, 0};
+    CHECK(serviceDispatchInOut(&pl, 5, lang, o, .buffer_attrs = { OUTMAP, OUTMAP, OUTMAP }, .buffers = { { gbuf(0), 24 }, { gbuf(0x40), 24 }, { gbuf(0x80), 24 } }) == 0 && o.loaded && o.count == 6, "GetSharedFontInOrderOfPriority (%u, %d)", o.loaded, o.count);
+    nx_read(gaddr(0), &n, 4);
+    CHECK(n == 4, "Korean first (%u)", n);
+
+    // ---- the rest ----
+    CHECK(get("mm:u", &mm) == 0, "mm:u");
+    struct { u32 module, unknown, autoclear; } mi = {5, 8, 0};
+    u32 id = 0, hz = 0;
+    CHECK(serviceDispatchInOut(&mm, 4, mi, id) == 0 && id, "a clock request");
+    struct { u32 id, hz; s32 timeout; } set = {id, 844800000, -1};
+    CHECK(serviceDispatchIn(&mm, 6, set) == 0 && serviceDispatchInOut(&mm, 7, id, hz) == 0 && hz == 844800000, "SetAndWait, Get (%u)", hz);
+    CHECK(get("caps:su", &su) == 0, "caps:su");
+    struct { u32 attr[16]; u32 option; u64 pid; } shot = {{0}, 0, 0};
+    u8 entry[0x20];
+    CHECK(serviceDispatchInOut(&su, 203, shot, entry, .in_send_pid = true, .buffer_attrs = { INMAP }, .buffers = { { (void*)(uintptr_t)(nx_heap() + 0x300000), 1280 * 720 * 4 } }) == 0 && nx_host_count("album") == 1, "SaveScreenShotEx0 writes a picture (%d)", nx_host_count("album"));
+    CHECK(get("nfp:user", &nfp) == 0 && session(&nfp, 0, &u) == 0 && serviceDispatch(&u, 0) == 0 && serviceDispatchOut(&u, 2, n, .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_Out }, .buffers = { { gbuf(0), 64 } }) == RES(115, 64), "nfp: no reader");
+    CHECK(get("audin:u", &audin) == 0 && serviceDispatchOut(&audin, 0, n, .buffer_attrs = { OUTMAP }, .buffers = { { gbuf(0), 0x100 } }) == 0 && n == 0, "no microphone");
+    struct { u32 result, type; u64 pid; } f = {RES(2, 1), 0, 0};
+    CHECK(get("fatal:u", &fatal) == 0 && serviceDispatchIn(&fatal, 1, f, .in_send_pid = true) == GAP, "a fatal error stops the program");
+}
+
+// A module of one page each of code, constants and data, and a page of bss, and the NRR that allows it.
+static void modules(void) {
+    static u8 nro[0x3000], nrr[0x1000];
+    Service ro;
+    for (size_t i = 0; i < sizeof nro; ++i) nro[i] = (u8)(i * 7 + (i >> 8));
+    memcpy(nro + 0x10, "NRO0", 4);
+    const u32 h[] = {0x3000, 0, 0, 0x1000, 0x1000, 0x1000, 0x2000, 0x1000, 0x1000}; // size, flags, text, ro, data, bss
+    memcpy(nro + 0x18, h, sizeof h);
+    memcpy(nrr, "NRR0", 4);
+    const u32 list[2] = {0x350, 1};
+    memcpy(nrr + 0x340, list, 8);
+    nx_sha256(nro, sizeof nro, nrr + 0x350);
+    const u64 heap = nx_heap() + 0x680000, at = heap, bss = heap + 0x4000, reg = heap + 0x6000;
+    nx_write(at, nro, sizeof nro);
+    nx_write(reg, nrr, sizeof nrr);
+    const u64 pid = 0;
+    u64 base = 0;
+    CHECK(get("ldr:ro", &ro) == 0, "ldr:ro");
+    const struct { u64 pid, at, size, bss, bss_size; } load = {0, at, sizeof nro, bss, 0x1000};
+    CHECK(serviceDispatchInOut(&ro, 0, load, base, .in_send_pid = true) == RES(22, 1031), "LoadNro before Initialize");
+    CHECK(serviceDispatchIn(&ro, 4, pid, .in_send_pid = true, .in_num_handles = 1, .in_handles = { 0xFFFF8001 }) == 0, "Initialize");
+    CHECK(serviceDispatchInOut(&ro, 0, load, base, .in_send_pid = true) == RES(22, 9), "a module no NRR allows: not authorised");
+    const struct { u64 pid, at, size; } r = {0, reg, sizeof nrr};
+    CHECK(serviceDispatchIn(&ro, 2, r, .in_send_pid = true) == 0, "LoadNrr");
+    CHECK(serviceDispatchInOut(&ro, 0, load, base, .in_send_pid = true) == 0 && base && !(base & 0xFFF), "LoadNro (%llx)", (unsigned long long)base);
+    u32 perm[5] = {0}, state[5] = {0};
+    for (u32 k = 0; k < 4; ++k) nx_mapping(base + 0x1000 * k, &perm[k], &state[k]);
+    nx_mapping(at, &perm[4], &state[4]);
+    CHECK(perm[0] == 5 && perm[1] == 1 && perm[2] == 3 && perm[3] == 3 && perm[4] == 0, "code, constants, data, bss; the original is out of reach (%u %u %u %u, %u)", perm[0], perm[1], perm[2], perm[3], perm[4]);
+    CHECK(state[0] == 8 && state[2] == 9 && !nx_mapping(base - 0x1000, &perm[0], &state[0]) && !nx_mapping(base + 0x4000, &perm[0], &state[0]), "module memory states (%u, %u), and unmapped pages around", state[0], state[2]);
+    static u8 back[0x3000];
+    nx_read(base, back, sizeof back);
+    CHECK(!memcmp(back, nro, sizeof nro), "the module's bytes");
+    u64 again = 0;
+    CHECK(serviceDispatchInOut(&ro, 0, load, again, .in_send_pid = true) != 0, "the same module twice");
+    const u32 marker = 0x12345678;
+    nx_write(base + 0x2100, &marker, 4);
+    const struct { u64 pid, at; } un = {0, base};
+    CHECK(serviceDispatchIn(&ro, 1, un, .in_send_pid = true) == 0 && !nx_mapping(base, &perm[0], &state[0]) && nx_mapping(at, &perm[4], &state[4]) && perm[4] == 3, "UnloadNro gives the memory back");
+    u32 seen = 0;
+    nx_read(at + 0x2100, &seen, 4);
+    CHECK(seen == marker, "with what the module wrote (%x)", seen);
+    CHECK(serviceDispatchIn(&ro, 1, un, .in_send_pid = true) == RES(22, 1028), "UnloadNro twice: not loaded");
+    const struct { u64 pid, at; } unr = {0, reg};
+    CHECK(serviceDispatchIn(&ro, 3, unr, .in_send_pid = true) == 0 && serviceDispatchIn(&ro, 3, unr, .in_send_pid = true) == RES(22, 1029), "UnloadNrr, twice");
+}
+
+static Service proxy, creator, functions, self;
+static int storage(Service* out, const void* p, size_t n) {
+    Service acc;
+    const s64 size = (s64)n, off = 0;
+    nx_write(gaddr(0x8000), p, n);
+    return serviceDispatchIn(&creator, 10, size, .out_num_objects = 1, .out_objects = out) == 0 && session(out, 0, &acc) == 0 &&
+           serviceDispatchIn(&acc, 10, off, .buffer_attrs = { INBUF }, .buffers = { { gbuf(0x8000), n } }) == 0;
+}
+static size_t storage_read(Service* s, void* p, size_t n) {
+    Service acc;
+    s64 size = 0;
+    const s64 off = 0;
+    if (session(s, 0, &acc) || serviceDispatchOut(&acc, 0, size)) return 0;
+    if (n > (size_t)size) n = (size_t)size;
+    if (serviceDispatchIn(&acc, 11, off, .buffer_attrs = { OUTBUF }, .buffers = { { gbuf(0x8000), n } })) return 0;
+    nx_read(gaddr(0x8000), p, n);
+    return (size_t)size;
+}
+static int applet(Service* a, u32 id) { const struct { u32 id, mode; } in = {id, 0}; return serviceDispatchIn(&creator, 0, in, .out_num_objects = 1, .out_objects = a) == 0; }
+static int push(Service* a, u32 cmd, const void* p, size_t n) { Service s; return storage(&s, p, n) && serviceDispatch(a, cmd, .in_num_objects = 1, .in_objects = { &s }) == 0; }
+static const u32 common[8] = {1, 0x20, 1, 0, 0, 0, 0, 0}; // LibAppletArgs
+static void utf16(u8* at, const char* s) { while (*s) { *at++ = (u8)*s++; *at++ = 0; } }
+static void ascii(char* out, const u8* u, size_t max) { size_t i = 0; for (; i + 1 < max && (u[2 * i] || u[2 * i + 1]); ++i) out[i] = (char)u[2 * i]; out[i] = 0; }
+
+static void applets(void) {
+    Service oe, a, s;
+    const u64 pid = 0;
+    CHECK(get("appletOE", &oe) == 0 && serviceConvertToDomain(&oe) == 0 && serviceDispatchIn(&oe, 0, pid, .in_send_pid = true, .in_num_handles = 1, .in_handles = { 0xFFFF8001 }, .out_num_objects = 1, .out_objects = &proxy) == 0 &&
+          session(&proxy, 11, &creator) == 0 && session(&proxy, 20, &functions) == 0 && session(&proxy, 1, &self) == 0, "appletOE");
+    // ---- player select ----
+    static u8 b[0x1100], out[0x2000];
+    char text[256];
+    memset(b, 0, sizeof b);
+    CHECK(applet(&a, 0x10) && push(&a, 100, common, 32) && push(&a, 100, b, 0xA0), "player select, its input");
+    Handle state = 0, ready = 0;
+    CHECK(event(&a, 0, &state) == 0 && !nx_event_signaled(state) && serviceDispatch(&a, 101) == RES(128, 2), "not finished yet, nothing to pop");
+    CHECK(serviceDispatch(&a, 10) == 0 && nx_event_signaled(state) && serviceDispatch(&a, 30) == 0, "started, and finished");
+    u64 ret[3] = {9, 0, 0};
+    CHECK(session(&a, 101, &s) == 0 && storage_read(&s, ret, sizeof ret) == 0x18 && (u32)ret[0] == 0 && (ret[1] | ret[2]), "it names the user");
+    // ---- controller support: one player, handheld ----
+    CHECK(applet(&a, 0x0C) && push(&a, 100, common, 32) && push(&a, 100, b, 0x14) && push(&a, 100, b, 0x43C) && serviceDispatch(&a, 10) == 0 && session(&a, 101, &s) == 0, "controller support");
+    u32 cr[3] = {9, 9, 9};
+    CHECK(storage_read(&s, cr, 12) == 12 && (cr[0] & 0xFF) == 1 && cr[1] == 0x20 && cr[2] == 0, "one player, handheld (%x %x %x)", cr[0], cr[1], cr[2]);
+    // ---- keyboard without a front end: the initial text ----
+    static u8 cfg[0x4C8], work[0x1000];
+    utf16(cfg + 0x24, "Name your boat");
+    const u32 max = 12, at = 0x14, n = 5;
+    memcpy(cfg + 0x3AC, &max, 4);
+    memcpy(cfg + 0x3C0, &at, 4);
+    memcpy(cfg + 0x3C4, &n, 4);
+    utf16(work + 0x14, "Swift");
+    const u64 tmem_at = nx_heap() + 0x690000;
+    nx_write(tmem_at, work, sizeof work);
+    for (int ui = 0; ui < 2; ++ui) {
+        nx_dialogs(ui);
+        const Handle tm = nx_transfer_memory_at(0x690000, 0x1000);
+        const struct { u8 writable; u8 pad[7]; s64 size; } lend = {1, {0}, 0x1000};
+        CHECK(applet(&a, 0x11) && push(&a, 100, common, 32) && push(&a, 100, cfg, sizeof cfg) &&
+              serviceDispatchIn(&creator, 11, lend, .in_num_handles = 1, .in_handles = { tm }, .out_num_objects = 1, .out_objects = &s) == 0 && serviceDispatch(&a, 100, .in_num_objects = 1, .in_objects = { &s }) == 0, "keyboard, its configuration and work buffer");
+        CHECK(event(&a, 0, &state) == 0 && event(&a, 105, &ready) == 0 && serviceDispatch(&a, 10) == 0, "started");
+        if (ui) {
+            CHECK(nx_dialog(text, sizeof text) == 1 && !strcmp(text, "Name your boat|Swift|12"), "the front end is asked (%s)", text);
+            nx_advance_ms(50);
+            CHECK(!nx_event_signaled(state), "and the game goes on meanwhile");
+            nx_answer(1, "Boaty \xC3\xA9");
+            nx_advance_ms(20);
+        }
+        CHECK(nx_event_signaled(state) && nx_event_signaled(ready) && session(&a, 101, &s) == 0 && storage_read(&s, out, sizeof out) == 0x7D8, "the answer");
+        ascii(text, out + 4, 64);
+        CHECK(out[0] == 0 && (ui ? !memcmp(text, "Boaty ", 6) && out[4 + 12] == 0xE9 && out[4 + 13] == 0 : !strcmp(text, "Swift")), "its text (%s)", text);
+        svcCloseHandle(tm);
+        serviceClose(&s);
+        serviceClose(&a);
+    }
+    // ---- the game checks the text: refused once, then accepted; and the user closing the keyboard ----
+    cfg[0x3D0] = 1;
+    Handle inter = 0;
+    CHECK(applet(&a, 0x11) && push(&a, 100, common, 32) && push(&a, 100, cfg, sizeof cfg) && event(&a, 106, &inter) == 0 && event(&a, 0, &state) == 0 && serviceDispatch(&a, 10) == 0, "keyboard with a text check");
+    nx_answer(1, "bad");
+    nx_advance_ms(20);
+    CHECK(nx_event_signaled(inter) && !nx_event_signaled(state) && session(&a, 104, &s) == 0 && storage_read(&s, out, sizeof out) > 14 && out[8] == 'b', "the game is shown the text");
+    static u8 verdict[4 + 0x7D4];
+    verdict[0] = 1;
+    utf16(verdict + 4, "Too short");
+    CHECK(push(&a, 103, verdict, sizeof verdict) && nx_dialog(text, sizeof text) == 1 && !strcmp(text, "Name your boat|bad|12"), "refused: asked again (%s)", text);
+    nx_answer(1, "better");
+    nx_advance_ms(20);
+    verdict[0] = 0;
+    CHECK(session(&a, 104, &s) == 0 && push(&a, 103, verdict, sizeof verdict) && nx_event_signaled(state) && session(&a, 101, &s) == 0 && storage_read(&s, out, sizeof out) && out[0] == 0 && out[4] == 'b' && out[6] == 'e', "accepted");
+    cfg[0x3D0] = 0;
+    CHECK(applet(&a, 0x11) && push(&a, 100, common, 32) && push(&a, 100, cfg, sizeof cfg) && serviceDispatch(&a, 10) == 0, "keyboard once more");
+    nx_answer(0, "");
+    nx_advance_ms(20);
+    CHECK(session(&a, 101, &s) == 0 && storage_read(&s, out, sizeof out) && out[0] == 1, "closed: the answer says so");
+    // ---- an application's error message ----
+    memset(b, 0, sizeof b);
+    b[0] = 2;
+    b[8] = 42;
+    strcpy((char*)b + 0x14, "The boat sank.");
+    CHECK(applet(&a, 0x0E) && push(&a, 100, common, 32) && push(&a, 100, b, 0x1014) && event(&a, 0, &state) == 0 && serviceDispatch(&a, 10) == 0 && nx_dialog(text, sizeof text) == 2 && !strcmp(text, "0042|The boat sank.|0"), "error message (%s)", text);
+    nx_answer(1, "");
+    nx_advance_ms(20);
+    CHECK(nx_event_signaled(state) && serviceDispatch(&a, 30) == 0, "closed by the user");
+    nx_dialogs(0);
+    CHECK(applet(&a, 0x99) && serviceDispatch(&a, 10) == GAP, "an applet that does not exist: a gap");
+    // ---- the rest of am ----
+    char version[0x10] = {0};
+    CHECK(serviceDispatchOut(&functions, 23, version) == 0 && !strcmp(version, "3.2.1"), "GetDisplayVersion from the control data (%s)", version);
+    const u32 channel = 1;
+    CHECK(serviceDispatchIn(&functions, 1, channel, .out_num_objects = 1, .out_objects = &s) == RES(128, 2), "an empty user channel");
+    CHECK(storage(&s, "parcel", 7) && serviceDispatch(&functions, 122, .in_num_objects = 1, .in_objects = { &s }) == 0 && serviceDispatchIn(&functions, 1, channel, .out_num_objects = 1, .out_objects = &s) == 0 && storage_read(&s, text, 7) == 7 && !strcmp(text, "parcel"), "and one with a storage");
+    CHECK(!nx_exit_requested() && serviceDispatch(&self, 0) == 0 && nx_exit_requested(), "Exit ends the program");
+}
+
+static void system_services(void) {
+    Service set, acc, m, as;
+    CHECK(get("set:sys", &set) == 0 && serviceDispatch(&set, 3, .buffer_attrs = { SfBufferAttr_FixedSize | SfBufferAttr_HipcPointer | SfBufferAttr_Out }, .buffers = { { gbuf(0), 0x100 } }) == 0, "set:sys GetFirmwareVersion");
+    char v[0x100];
+    nx_read(gaddr(0), v, sizeof v);
+    CHECK(v[0] == 19 && v[1] == 0 && v[2] == 1 && !strcmp(v + 0x68, "19.0.1"), "19.0.1 (%s)", v + 0x68);
+    const u64 uid[2] = {1, 2};
+    u8 done = 0;
+    CHECK(get("acc:u0", &acc) == 0 && serviceDispatchIn(&acc, 101, uid, .out_num_objects = 1, .out_objects = &m) == 0 && serviceDispatch(&m, 0) == RES(124, 200), "no Nintendo account is linked");
+    CHECK(session(&acc, 103, &as) == 0 && out8(&as, 2, &done) == 0 && done == 1 && serviceDispatch(&as, 3) == RES(110, 1111), "the network service check: finished, offline");
+}
+
+int nx_service_tests(void) {
+    tipcCreate(&g_sm, nx_connect_sm());
+    tipcDispatch(&g_sm, 0, .in_send_pid = true);
+    network();
+    online();
+    content();
+    modules();
+    system_services();
+    applets();
+    printf("services: %d checks, %d failures\n", checks, failures);
+    return failures != 0;
+}

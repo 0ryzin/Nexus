@@ -9,13 +9,19 @@
 //   1 GetPerformanceConfiguration (returns what was set; unset modes are a gap).
 // set: 0 GetLanguageCode, 1 GetAvailableLanguageCodes, 2 MakeLanguageCode,
 //   3 GetAvailableLanguageCodeCount, 4 GetRegionCode, 5 GetAvailableLanguageCodes2,
-//   6 GetAvailableLanguageCodeCount2.
+//   6 GetAvailableLanguageCodeCount2, 7 GetKeyCodeMap (gap), 8 GetQuestFlag, 11 GetDeviceNickname.
+// set:sys: 3/4 GetFirmwareVersion(2), 23 GetColorSetId, 37 GetSettingsItemValueSize and 38
+//   GetSettingsItemValue (no item is known: the console's result for that), 77 GetDeviceNickname.
 // lm: 0 OpenLogger. ILogger: 0 Log (A buffer: the SDK's binary log packet; NEXUS traces it raw),
 //   1 SetDestination.
 // acc:u0: 0 GetUserCount, 1 GetUserExistence, 2 ListAllUsers, 3 ListOpenUsers, 4 GetLastOpenedUser,
 //   5 GetProfile, 50 IsUserRegistrationRequestPermitted, 51 TrySelectUserWithoutInteraction,
-//   100/140 InitializeApplicationInfo. IProfile: 0 Get, 1 GetBase, 10 GetImageSize, 11 LoadImage.
+//   100/140/160 InitializeApplicationInfo, 101/130 the network account of a user (none is linked: every
+//   request for it answers "registration required"), 102/103 network checks (fail: offline), 110/111
+//   StoreSaveDataThumbnail (dropped), 131/141 ListOpenContextStoredUsers and ListQualifiedUsers,
+//   150 IsUserAccountSwitchLocked. IProfile: 0 Get, 1 GetBase, 10 GetImageSize, 11 LoadImage.
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <map>
@@ -78,6 +84,11 @@ std::shared_ptr<kernel::ServiceObject> MakeApm(std::shared_ptr<HostConfig> cfg) 
     return s;
 }
 
+void DeviceNickname(CmifContext& c) {
+    char n[0x80] = "NEXUS";
+    size_t w = 0;
+    c.WriteAutoBuffer(0, n, std::min<size_t>(sizeof n, c.AutoBufferSize(0, true)), &w);
+}
 std::shared_ptr<kernel::ServiceObject> MakeSet(std::shared_ptr<HostConfig> cfg) {
     auto s = std::make_shared<TableService>("set");
     s->On(0, [cfg](CmifContext& c) { c.Out<u64>(LanguageCodeValue(cfg->language)); return kReplied; });
@@ -93,6 +104,31 @@ std::shared_ptr<kernel::ServiceObject> MakeSet(std::shared_ptr<HostConfig> cfg) 
     s->On(4, [cfg](CmifContext& c) { c.Out<i32>(cfg->region); return kReplied; });
     s->On(5, [](CmifContext& c) { return ListLanguages(c, kLanguageCount); });
     s->On(6, Returns<i32>(static_cast<i32>(kLanguageCount)));
+    s->On(8, Returns<u8>(0)); // GetQuestFlag: not a shop's demonstration unit
+    s->On(11, [](CmifContext& c) { DeviceNickname(c); return kReplied; });
+    return s;
+}
+
+constexpr kernel::Result kSettingsItemNotFound{105, 11};
+std::shared_ptr<kernel::ServiceObject> MakeSetSys(std::shared_ptr<HostConfig> cfg) {
+    auto s = std::make_shared<TableService>("set:sys");
+    auto version = [cfg](CmifContext& c) { // FirmwareVersion (0x100 bytes)
+        u8 v[0x100] = {};
+        std::memcpy(v, cfg->system_version, 3);
+        std::memcpy(v + 8, "NX", 2);
+        char text[0x18];
+        std::snprintf(text, sizeof text, "%u.%u.%u", v[0], v[1], v[2]);
+        std::memcpy(v + 0x68, text, std::strlen(text));
+        std::snprintf(reinterpret_cast<char*>(v + 0x80), 0x80, "NintendoSDK Firmware for NX %s-1.0", text);
+        size_t w = 0;
+        return c.WriteOutBuffer(0, v, sizeof v, &w) ? kReplied : c.Gap("GetFirmwareVersion without its buffer");
+    };
+    s->On(3, version);
+    s->On(4, version);
+    s->On(23, Returns<u32>(0)); // GetColorSetId: the light theme
+    s->On(37, [](CmifContext& c) { c.result = kSettingsItemNotFound; return kReplied; });
+    s->On(38, [](CmifContext& c) { c.result = kSettingsItemNotFound; return kReplied; });
+    s->On(77, [](CmifContext& c) { DeviceNickname(c); return kReplied; });
     return s;
 }
 
@@ -145,8 +181,29 @@ std::shared_ptr<kernel::ServiceObject> MakeProfile(std::shared_ptr<HostConfig> c
     return p;
 }
 
-std::shared_ptr<kernel::ServiceObject> MakeAccU0(std::shared_ptr<HostConfig> cfg) {
-    auto s = std::make_shared<TableService>("acc:u0");
+constexpr kernel::Result kNetworkAccountRequired{124, 200}; // no Nintendo account is linked to the user
+constexpr kernel::Result kOffline{110, 1111};               // (as nifm answers: offline_services.cpp)
+
+// Something that would ask Nintendo's servers: finished at once, failed.
+std::shared_ptr<kernel::ServiceObject> MakeAsyncContext(kernel::Result r) {
+    auto s = std::make_shared<TableService>("acc:IAsyncContext");
+    auto done = std::make_shared<kernel::ReadableEvent>();
+    done->signaled = true;
+    s->On(0, GivesEvent(done));
+    s->On(1, Ack());
+    s->On(2, Returns<u8>(1));
+    s->On(3, [r](CmifContext& c) { c.result = r; return kReplied; });
+    return s;
+}
+std::shared_ptr<kernel::ServiceObject> MakeAccountManager() { // IManagerForApplication of a user without a linked account
+    auto s = std::make_shared<TableService>("acc:IManagerForApplication");
+    for (u32 cmd : {0u, 1u, 2u, 3u, 4u, 130u, 131u, 135u, 136u, 150u, 170u}) s->On(cmd, [](CmifContext& c) { c.result = kNetworkAccountRequired; return kReplied; });
+    s->On(160, Ack()); // StoreOpenContext
+    return s;
+}
+
+std::shared_ptr<kernel::ServiceObject> MakeAccU0(const std::string& name, std::shared_ptr<HostConfig> cfg) {
+    auto s = std::make_shared<TableService>(name);
     auto same_user = [cfg](CmifContext& c) {
         u64 u[2] = {};
         c.In(0, u[0]);
@@ -172,8 +229,19 @@ std::shared_ptr<kernel::ServiceObject> MakeAccU0(std::shared_ptr<HostConfig> cfg
     });
     s->On(50, Returns<u8>(0)); // IsUserRegistrationRequestPermitted
     s->On(51, [cfg](CmifContext& c) { c.Out<u64>(cfg->user_id[0]); c.Out<u64>(cfg->user_id[1]); return kReplied; }); // TrySelectUserWithoutInteraction: the only user
+    s->On(6, [](CmifContext& c) { for (int k = 0; k < 2; ++k) c.Out<u64>(0); return kReplied; }); // GetProfileDigest: the profile never changes
     s->On(100, Ack());
     s->On(140, Ack());
+    s->On(160, Ack());
+    s->On(101, Opens(MakeAccountManager)); // GetBaasAccountManagerForApplication
+    s->On(130, Opens(MakeAccountManager)); // LoadOpenContext
+    s->On(102, Opens([] { return MakeAsyncContext(kOffline); })); // AuthenticateApplicationAsync
+    s->On(103, Opens([] { return MakeAsyncContext(kOffline); })); // CheckNetworkServiceAvailabilityAsync
+    s->On(110, Ack());
+    s->On(111, Ack());
+    s->On(131, list);
+    s->On(141, list);
+    s->On(150, Returns<u8>(0));
     return s;
 }
 } // namespace
@@ -198,8 +266,9 @@ std::string EnsureAccountSave(const HostConfig& cfg, u64 program_id, const u64 u
 std::shared_ptr<kernel::ServiceObject> MakeSystemService(const std::string& name, std::shared_ptr<HostConfig> cfg) {
     if (name == "apm") return MakeApm(cfg);
     if (name == "set") return MakeSet(cfg);
+    if (name == "set:sys") return MakeSetSys(cfg);
     if (name == "lm") return MakeLm();
-    if (name == "acc:u0") return MakeAccU0(cfg);
+    if (name == "acc:u0" || name == "acc:u1") return MakeAccU0(name, cfg);
     return nullptr;
 }
 

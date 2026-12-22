@@ -443,7 +443,8 @@ RunResult Kernel::Run(u64 max_instructions) {
         const u64 td = NextThreadDeadline();
         if (td == kNoDeadline && !timers_.empty() && idle_since_ == kNoDeadline) idle_since_ = Ticks();
         if (td != kNoDeadline) idle_since_ = kNoDeadline;
-        const bool only_timers = td == kNoDeadline && (timers_.empty() || Ticks() - idle_since_ >= 10ull * 19'200'000ull);
+        if (host_input) idle_since_ = kNoDeadline;
+        const bool only_timers = td == kNoDeadline && !host_input && (timers_.empty() || Ticks() - idle_since_ >= 10ull * 19'200'000ull);
         const u64 d = NextDeadline();
         if (only_timers || d == kNoDeadline) {
             res.kind = RunResult::Deadlock;

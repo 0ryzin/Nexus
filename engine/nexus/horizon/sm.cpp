@@ -82,8 +82,10 @@ void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg) {
     k.RegisterService("audout:u", [cfg] { return MakeAudout(cfg); });
     auto audren = MakeAudren(cfg); // the output devices' volumes are shared by every session
     k.RegisterService("audren:u", [audren] { return audren; });
-    for (const char* name : {"apm", "set", "lm", "acc:u0"})
+    for (const char* name : {"apm", "set", "set:sys", "lm", "acc:u0", "acc:u1"})
         k.RegisterService(name, [cfg, n = std::string(name)] { return MakeSystemService(n, cfg); });
+    RegisterOfflineServices(k);
+    RegisterContentServices(k, cfg);
 }
 
 } // namespace nexus::horizon
