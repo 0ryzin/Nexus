@@ -471,6 +471,27 @@ void TestPrograms() {
     {   Machine m; m.Load(Prog("fault_fetch").words);
         const auto h = m.cpu.Run(100);
         CHECK(h.reason == Halt::MemoryFault && h.access == Access::Execute && h.addr == (0x7000ull << 16), "fetch fault: reason %d addr %llx", (int)h.reason, (unsigned long long)h.addr); }
+    { // an instruction only ever comes from its own group (bits 28:25): SVE words once decoded as SIMD, which an
+      // ARM64 host running them as they are found out
+        long wrong = 0;
+        u32 first = 0;
+        u64 x = 0x9E3779B97F4A7C15ull;
+        for (int k = 0; k < 4000000; ++k) {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            const u32 w = static_cast<u32>(x >> 16), group = w >> 25 & 15;
+            const Inst d = Decode(w);
+            if (d.op == Op::Undefined || d.op == Op::Unsupported) continue;
+            bool fp = false;
+            switch (d.op) {
+            case Op::Simd: case Op::FpData1: case Op::FpData2: case Op::FpData3: case Op::FpConv: case Op::FpCompare: case Op::FpImm: case Op::FpCondCmp: case Op::FpCondSel: fp = true; break;
+            default: break;
+            }
+            const bool simd_group = (group & 7) == 7, other_group = (group & 5) == 4 || (group & 14) == 8 || (group & 14) == 10 || (group & 7) == 5;
+            if (fp ? !simd_group : !other_group) { if (!wrong++) first = w; }
+        }
+        CHECK(wrong == 0, "%ld words decoded outside their group, the first %08x", wrong, first);
+        CHECK(Decode(0x64226420).op == Op::Unsupported, "an SVE2 word");
+    }
     {   Machine m; m.Load(Prog("simd_unsupported").words);
         const auto h = m.cpu.Run(100);
         CHECK(h.reason == Halt::Unsupported && std::string(h.what).find("three-register extension") != std::string::npos && m.cpu.state().x[0] == 1, "unsupported SIMD-space instruction is reported, not skipped: reason %d (%s) x0=%llu", (int)h.reason, h.what, (unsigned long long)m.cpu.state().x[0]); }

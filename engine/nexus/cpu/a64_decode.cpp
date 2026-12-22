@@ -654,7 +654,7 @@ Inst Decode(u32 w) {
     if ((op0 & 0xE) == 0xA) return DecodeBranchSys(w);
     if ((op0 & 5) == 4) return DecodeLoadStore(w);
     if ((op0 & 7) == 5) return DecodeDpReg(w);
-    if (op0 == 0 || op0 == 1 || op0 == 3) return Unsup(w, "SVE/SME/reserved");
+    if (op0 <= 3) return Unsup(w, "SVE/SME/reserved"); // (0010 is SVE: the console's A57 has none)
     if (Bit(w, 28) && !Bit(w, 30)) return DecodeFpScalar(w); // scalar floating point
     return DecodeSimd(w); // the rest of x111
 }

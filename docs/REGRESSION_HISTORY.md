@@ -16,6 +16,14 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+- **`jit_vs_interpreter` crashed on real ARM64 processors** (22 Dec 2026, CI job `arm64`, since `6d2a4b2`).
+  - **Diagnosis:** `jit_check` was given a crash handler; it printed SIGILL and the host word `64226420`.
+  - **Cause:** the AArch64 decoder took words of the SVE group (bits 28:25 = 0010) for SIMD. The interpreter carried
+    them out, and the ARM64 back end hands SIMD instructions to the host as they are. The simulated ARM64 host uses
+    the same decoder, so it agreed. (The console's processor has no SVE, so games do not contain such words.)
+  - **Fix:** `cpu/a64_decode.cpp`: groups 0-3 are unsupported. `jit_check --simd` now also makes scalar forms.
+  - **Test:** `test_cpu` decodes 4 million words and checks each one's group.
+
 - **A store with writeback into its own block lost the new base** (22 Dec 2026, found by `jit_check` seed 9).
   When a store changes translated code, the block leaves before the next instruction. The pass that removes
   overwritten register writes (`RemoveRedundantState`) did not count that as an exit, so the base register's update
