@@ -43,13 +43,16 @@ public:
     const RightsId& rights_id() const { return rights_id_; }
     const NcaSection& section(int i) const { return sections_[i]; }
     // The decrypted file system of section i (the PFS0 or RomFS image). "" or why not.
-    std::string OpenFs(int i, StoragePtr& out) const;
+    // A section of a game update holds only what changed: it needs the original game's archive.
+    std::string OpenFs(int i, StoragePtr& out, const Nca* original = nullptr) const;
+    bool is_patch(int i) const { return sections_[i].present && sections_[i].encryption == 4; }
     // Verifies a HierarchicalSha256 (PFS0) section completely: master hash over the hash table and
     // every data block. Returns "" if it is intact.
     std::string VerifyPfs0Section(int i) const;
 
 private:
     StoragePtr Decrypted(int i) const;
+    std::string Section(int i, const Nca* original, StoragePtr& out) const; // decrypted, an update's merged
     StoragePtr file_;
     ContentType content_type_ = ContentType::Program;
     u64 program_id_ = 0;

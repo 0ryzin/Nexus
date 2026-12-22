@@ -52,4 +52,12 @@ public:
     u32 state = 0; // the source's MemoryState, restored with the attribute cleared
 };
 
+// What svcGetInfo's ResourceLimit handle names: the limits are the kernel's own (svc_impl.cpp).
+class ResourceLimit final : public KObject {
+public:
+    static constexpr ObjectType kType = ObjectType::ResourceLimit;
+    ObjectType type() const override { return kType; }
+    std::weak_ptr<Process> process;
+};
+
 } // namespace nexus::kernel

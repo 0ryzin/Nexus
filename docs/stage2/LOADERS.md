@@ -17,7 +17,9 @@ and from the format specifications named in each file.
 | RomFS (IVFC data level) | `fs/romfs.*` | Implemented, fixture-tested |
 | NCA3 (header, key area, rights id, CTR sections, HierarchicalSha256 verification) | `fs/nca.*` | Implemented, fixture-tested, guest-execution-tested |
 | NSP (PFS0 + common tickets), XCI (secure HFS0 partition) | `runtime/runtime.cpp` `LoadContent` | NSP guest-execution-tested; XCI implemented, untested (no fixture yet) |
-| Updates (BKTR / AesCtrEx), NCA2/NCA0, XTS sections, personalized tickets, IVFC verification | — | Reported as not implemented |
+| Updates (BKTR: AesCtrEx and indirect storage) and compressed NCAs | `fs/bucket_tree.*`, `fs/nca.*` | Implemented, tested with synthetic packages (`test_content`, `guest_content_update`); no real update tried |
+| Game + updates + add-on content, control data, firmware fonts | `runtime/content.*` | Implemented, tested the same way |
+| Sparse NCAs, NCA2/NCA0, XTS sections, personalized tickets, IVFC verification | — | Reported as not implemented |
 
 **NSO.**
 - LZ4 block decompression, and the SHA-256 check of each decompressed segment when its flag is
@@ -62,6 +64,22 @@ and from the format specifications named in each file.
   - The program NCA's ExeFS (section 0) is fully hash-verified, then started through
     `LoadExeFs`.
   - Its RomFS (section 1) is kept for the file-system services.
+
+## Updates, add-ons and firmware (since 22 Dec 2026)
+
+`Runtime::LoadContent` takes the game's file and any number of further files (`nexus_run --extra`, and
+`contents` in the engine library's start request).
+
+- **Updates.** The newest update for the game is used. Its program NCA is read over the base game's, in
+  the base's ExeFS and RomFS alike. The control data (name, save sizes) comes from the version in use.
+- **Add-ons.** Every add-on of the game is listed by `aoc:u` and its files open through `fsp-srv`.
+- **Firmware.** The user's own installed firmware (`--firmware`, or the engine's data folder) supplies
+  the shared fonts.
+- **Unreadable files** are named in the engine's notes, and the game starts without them.
+
+`test_content` (71 checks) covers these with packages made by `tools/mknca.py` from synthetic keys,
+including damaged tables. NEXUS's own tool writes those packages, so a real update is the next
+independent check. It has to be made on the user's computer.
 
 ## Verification
 

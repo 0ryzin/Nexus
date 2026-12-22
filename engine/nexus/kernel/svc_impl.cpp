@@ -12,7 +12,7 @@
 
 namespace nexus::kernel {
 
-HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::string& gap); // ipc.cpp
+HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::string& gap, u64 buffer = 0, u64 buffer_size = 0); // ipc.cpp
 
 struct SvcImpl {
     Kernel& k;
@@ -362,6 +362,133 @@ struct SvcImpl {
         c.OutX(1, heap.base);
         return SvcStatus::Done;
     }
+    SvcStatus SetMemoryAttribute(SvcCall& c) { // (addr, size, mask, value): 8 uncached, 0x10 permissions locked
+        const u64 addr = c.X(0), size = c.X(1);
+        const u32 mask = c.W(2), value = c.W(3);
+        Process& p = P(c);
+        if (addr & mem::kPageMask) return Done(c, result::InvalidAddress);
+        if (size == 0 || (size & mem::kPageMask)) return Done(c, result::InvalidSize);
+        if ((mask | value) != mask || (mask & ~0x18u)) return Done(c, result::InvalidCombination);
+        if (mask & 0x10) return Gap("svcSetMemoryAttribute locking permissions");
+        mem::RegionInfo r;
+        if (!RangeState(p, addr, size, r) || !r.mapped || !(memstate::StateOf(r.tag) & memstate::FlagCanChangeAttribute) || (memstate::AttrOf(r.tag) & ~memstate::AttrUncached))
+            return Done(c, result::InvalidCurrentMemory);
+        // (NEXUS's memory is coherent with every device, so the attribute is only remembered)
+        p.memory->Retag(addr, size, memstate::TagOf(memstate::StateOf(r.tag), (memstate::AttrOf(r.tag) & ~mask) | value));
+        return Done(c, result::Success);
+    }
+    // Memory from the program's own system resource, at addresses it chooses in the alias region. Pages
+    // that are mapped already (map) or not (unmap) are left as they are.
+    SvcStatus PhysicalMemory(SvcCall& c, bool map) {
+        const u64 addr = c.X(0), size = c.X(1);
+        Process& p = P(c);
+        if (addr & mem::kPageMask) return Done(c, result::InvalidAddress);
+        if (size == 0 || (size & mem::kPageMask)) return Done(c, result::InvalidSize);
+        if (addr + size < addr) return Done(c, result::InvalidMemoryRegion);
+        if (!p.system_resource) return Done(c, result::InvalidState);
+        if (!p.layout.alias.Contains(addr, size)) return Done(c, result::InvalidMemoryRegion);
+        std::vector<std::pair<u64, u64>> parts; // the ranges to change
+        u64 bytes = 0;
+        for (u64 at = addr; at < addr + size;) {
+            const mem::RegionInfo r = p.memory->QueryRegion(at);
+            const u64 end = std::min(addr + size, r.base + r.size);
+            if (r.mapped && (memstate::StateOf(r.tag) != memstate::Normal || (!map && memstate::AttrOf(r.tag)))) return Done(c, result::InvalidCurrentMemory);
+            if (r.mapped != map) { parts.emplace_back(at, end - at); bytes += end - at; }
+            at = end;
+        }
+        if (map && p.system_resource_used + bytes > p.system_resource) return Done(c, result::OutOfResource);
+        if (map && p.used_memory + bytes > p.total_memory) return Done(c, result::LimitReached);
+        for (const auto& [at, n] : parts) {
+            if (map) k.MapNew(p, at, n, memstate::Normal, mem::PermRW);
+            else { p.memory->Unmap(at, n); p.used_memory -= n; }
+        }
+        if (map) p.system_resource_used += bytes; else p.system_resource_used -= std::min(bytes, p.system_resource_used);
+        return Done(c, result::Success);
+    }
+    SvcStatus MapPhysicalMemory(SvcCall& c) { return PhysicalMemory(c, true); }
+    SvcStatus UnmapPhysicalMemory(SvcCall& c) { return PhysicalMemory(c, false); }
+
+    // Limits of the application: 0 memory, 1 threads, 2 events, 3 transfer memories, 4 sessions. The counts
+    // are the console's for applications (switchbrew "Resource limits"); only the memory's is enforced.
+    SvcStatus ResourceValue(SvcCall& c, bool limit) {
+        auto r = Get<ResourceLimit>(c, c.W(1));
+        if (!r) return Done(c, result::InvalidHandle);
+        const u32 which = c.W(2);
+        auto p = r->process.lock();
+        if (which > 4 || !p) return Done(c, result::InvalidEnumValue); // InvalidEnumValue
+        static const u64 kLimits[5] = {0, 800, 900, 200, 1133};
+        u64 used = p->used_memory;
+        if (which == 1) used = static_cast<u64>(std::count_if(p->threads.begin(), p->threads.end(), [](const auto& t) { return t->state != ThreadState::Terminated; }));
+        else if (which) used = p->handles.CountOf(which == 2 ? ObjectType::ReadableEvent : which == 3 ? ObjectType::TransferMemory : ObjectType::ClientSession);
+        c.SetResult(result::Success);
+        c.OutX(1, limit ? (which ? kLimits[which] : p->total_memory) : used);
+        return SvcStatus::Done;
+    }
+    SvcStatus GetResourceLimitLimitValue(SvcCall& c) { return ResourceValue(c, true); }
+    SvcStatus GetResourceLimitCurrentValue(SvcCall& c) { return ResourceValue(c, false); }
+
+    SvcStatus SetThreadActivity(SvcCall& c) { // 0 runnable, 1 paused
+        auto t = Get<Thread>(c, c.W(0));
+        const u32 a = c.W(1);
+        if (!t) return Done(c, result::InvalidHandle);
+        if (a > 1) return Done(c, result::InvalidEnumValue);
+        if (t.get() == &T(c)) return Done(c, result::Busy); // Busy: a thread cannot pause itself
+        if (t->owner.lock().get() != &P(c)) return Done(c, result::InvalidHandle);
+        if (t->paused == (a == 1) || t->state == ThreadState::Terminated) return Done(c, result::InvalidState);
+        t->paused = a == 1;
+        return Done(c, result::Success);
+    }
+    SvcStatus GetThreadContext3(SvcCall& c) { // of a paused thread
+        auto t = Get<Thread>(c, c.W(1));
+        if (!t || t->owner.lock().get() != &P(c)) return Done(c, result::InvalidHandle);
+        if (t.get() == &T(c)) return Done(c, result::Busy);
+        if (!t->paused) return Done(c, result::InvalidState);
+        struct Context { u64 r[29], fp, lr, sp, pc; u32 psr, pad; u64 v[32][2]; u32 fpcr, fpsr; u64 tpidr; } x{};
+        static_assert(sizeof(Context) == 0x320);
+        const cpu::State& s = t->context;
+        std::copy(s.x, s.x + 29, x.r);
+        x.fp = s.x[29]; x.lr = s.x[30]; x.sp = s.sp; x.pc = s.pc;
+        x.psr = static_cast<u32>(s.n) << 31 | static_cast<u32>(s.z) << 30 | static_cast<u32>(s.c) << 29 | static_cast<u32>(s.v) << 28;
+        if (s.aarch32) { x.psr |= 0x10 | (s.thumb ? 0x20u : 0u); x.sp = x.lr = x.fp = 0; }
+        std::memcpy(x.v, s.vreg, sizeof x.v);
+        x.fpcr = s.fpcr; x.fpsr = s.fpsr; x.tpidr = s.tpidr_el0;
+        if (P(c).memory->Write(c.X(0), &x, sizeof x) != MemFault::None) return Done(c, result::InvalidPointer);
+        return Done(c, result::Success);
+    }
+    SvcStatus SynchronizePreemptionState(SvcCall&) { return SvcStatus::Done; } // threads are never moved between cores here
+
+    // Memory lent by another process (or this one): mapped with the permission it was created with.
+    SvcStatus MapTransferMemory(SvcCall& c) {
+        const u64 addr = c.X(1), size = c.X(2);
+        const u32 perm = c.W(3);
+        Process& p = P(c);
+        auto tm = Get<TransferMemory>(c, c.W(0));
+        if (!tm) return Done(c, result::InvalidHandle);
+        if (addr & mem::kPageMask) return Done(c, result::InvalidAddress);
+        if (size != tm->size) return Done(c, result::InvalidSize);
+        if (perm != tm->perm) return Done(c, result::InvalidState);
+        if (!p.layout.stack.Contains(addr, size)) return Done(c, result::InvalidMemoryRegion);
+        mem::RegionInfo r;
+        auto owner = tm->owner.lock();
+        if (owner.get() != &p) return Gap("svcMapTransferMemory of another process's memory");
+        if (!RangeState(p, addr, size, r) || r.mapped) return Done(c, result::InvalidCurrentMemory);
+        if (p.memory->Alias(addr, tm->address, size, mem::PermRW, memstate::TagOf(perm ? memstate::SharedTransfered : memstate::Transfered, 0)) != mem::Result::Ok) return Done(c, result::InvalidCurrentMemory);
+        return Done(c, result::Success);
+    }
+    SvcStatus UnmapTransferMemory(SvcCall& c) {
+        const u64 addr = c.X(1), size = c.X(2);
+        Process& p = P(c);
+        auto tm = Get<TransferMemory>(c, c.W(0));
+        if (!tm) return Done(c, result::InvalidHandle);
+        if (addr & mem::kPageMask) return Done(c, result::InvalidAddress);
+        if (size != tm->size) return Done(c, result::InvalidSize);
+        mem::RegionInfo r;
+        const u32 want = tm->perm ? memstate::SharedTransfered : memstate::Transfered;
+        if (!RangeState(p, addr, size, r) || !r.mapped || memstate::StateOf(r.tag) != want) return Done(c, result::InvalidCurrentMemory);
+        p.memory->Unmap(addr, size);
+        return Done(c, result::Success);
+    }
+
     SvcStatus QueryMemory(SvcCall& c) {
         const u64 out = c.X(0), addr = c.X(2);
         Process& p = P(c);
@@ -537,6 +664,34 @@ struct SvcImpl {
             if (sub > 3) return Done(c, result::OutOfRange);
             return out(k.NextRandom());
         }
+        auto ticks = [](u64 c2) { return c2 / 425 * 8 + (c2 % 425) * 8 / 425; }; // 1020 MHz cycles to 19.2 MHz ticks
+        if (type == 10) { // IdleTickCount: handle 0, a core or -1 for this one
+            if (h != 0) return Done(c, result::InvalidHandle);
+            const u64 core = sub == ~u64{0} ? k.running_core_ : sub;
+            if (core >= kCoreCount) return Done(c, result::InvalidCombination);
+            const u64 busy = std::min(ticks(k.busy_cycles_[core]), k.Ticks());
+            return out(k.Ticks() - busy);
+        }
+        if (type == 19) { // InitialProcessIdRange: the kernel's own processes come before every other one
+            if (h != 0) return Done(c, result::InvalidHandle);
+            if (sub > 1) return Done(c, result::InvalidCombination);
+            return out(sub ? 0x50 : 1);
+        }
+        if (type == 25 || type == 0xF0000002) { // ThreadTickCount: a core, or -1 for the whole
+            auto t = Get<Thread>(c, h);
+            if (!t) return Done(c, result::InvalidHandle);
+            return out(ticks(t->cpu_cycles));
+        }
+        if (type == 26) return h != 0 ? Done(c, result::InvalidHandle) : sub == 0x36 ? out(1) : Done(c, result::InvalidCombination); // IsSvcPermitted
+        if (type == 9) { // ResourceLimit: a handle to the process's limits
+            if (h != 0) return Done(c, result::InvalidHandle);
+            if (sub != 0) return Done(c, result::InvalidCombination);
+            auto r = std::make_shared<ResourceLimit>();
+            r->process = std::static_pointer_cast<Process>(self.shared_from_this());
+            Handle nh = 0;
+            if (Result e = self.handles.Add(r, &nh); !e.ok()) return Done(c, e);
+            return out(nh);
+        }
         std::shared_ptr<Process> p = Get<Process>(c, h);
         if (!p) return Done(c, result::InvalidHandle);
         if (sub != 0) return Gap("svcGetInfo type " + std::to_string(type) + " with sub-type " + Hex(sub));
@@ -559,7 +714,16 @@ struct SvcImpl {
         case 13: return out(p->memory->limit() - l.code.base);
         case 14: return out(l.stack.base);
         case 15: return out(l.stack.size);
+        case 16: return out(p->system_resource);
+        case 17: return out(p->system_resource_used);
         case 18: return out(p->program_id);
+        case 20: // UserExceptionContextAddress
+            if (!p->exception_context)
+                if (Result e = k.AllocateTls(*p, p->exception_context); !e.ok()) return Done(c, e);
+            return out(p->exception_context);
+        case 23: return out(1); // IsApplication
+        case 24: return out(800 - std::min<u64>(800, p->threads.size())); // FreeThreadCount
+        case 28: return out(0); // AliasRegionExtraSize
         default: (void)self; return Gap("svcGetInfo type " + std::to_string(type));
         }
     }
@@ -581,6 +745,15 @@ struct SvcImpl {
         k.Trace(std::string("kernel: connected to named port '") + name + "'");
         c.SetResult(result::Success);
         c.OutW(1, h);
+        return SvcStatus::Done;
+    }
+    SvcStatus SendSyncWithUserBuffer(SvcCall& c) { // (buffer, size, session)
+        const u64 at = c.X(0), size = c.X(1);
+        if (at & mem::kPageMask) return Done(c, result::InvalidAddress);
+        if (size == 0 || (size & mem::kPageMask) || size > (1u << 20)) return Done(c, result::InvalidSize);
+        std::string gap;
+        if (SendSyncRequest(k, P(c), T(c), c.W(2), gap, at, size) == HandlerStatus::NotImplemented) return Gap(gap);
+        if (P(c).exit_requested) return SvcStatus::ExitProcess;
         return SvcStatus::Done;
     }
     SvcStatus SendSync(SvcCall& c) {
@@ -619,6 +792,7 @@ void RegisterSvcs(Kernel& k, SvcTable& t) {
     };
     reg(0x01, &SvcImpl::SetHeapSize);
     reg(0x02, &SvcImpl::SetMemoryPermission);
+    reg(0x03, &SvcImpl::SetMemoryAttribute);
     reg(0x04, &SvcImpl::MapMemory);
     reg(0x05, &SvcImpl::UnmapMemory);
     reg(0x06, &SvcImpl::QueryMemory);
@@ -648,11 +822,21 @@ void RegisterSvcs(Kernel& k, SvcTable& t) {
     reg(0x1E, &SvcImpl::GetSystemTick);
     reg(0x1F, &SvcImpl::ConnectToNamedPort);
     reg(0x21, &SvcImpl::SendSync);
+    reg(0x22, &SvcImpl::SendSyncWithUserBuffer);
     reg(0x24, &SvcImpl::GetProcessId);
     reg(0x25, &SvcImpl::GetThreadId);
     reg(0x26, &SvcImpl::Break);
     reg(0x27, &SvcImpl::OutputDebugString);
     reg(0x29, &SvcImpl::GetInfo);
+    reg(0x2C, &SvcImpl::MapPhysicalMemory);
+    reg(0x2D, &SvcImpl::UnmapPhysicalMemory);
+    reg(0x30, &SvcImpl::GetResourceLimitLimitValue);
+    reg(0x31, &SvcImpl::GetResourceLimitCurrentValue);
+    reg(0x32, &SvcImpl::SetThreadActivity);
+    reg(0x33, &SvcImpl::GetThreadContext3);
+    reg(0x36, &SvcImpl::SynchronizePreemptionState);
+    reg(0x51, &SvcImpl::MapTransferMemory);
+    reg(0x52, &SvcImpl::UnmapTransferMemory);
     reg(0x34, &SvcImpl::WaitForAddress);
     reg(0x35, &SvcImpl::SignalToAddress);
     reg(0x45, &SvcImpl::CreateEvent);

@@ -58,9 +58,12 @@ public:
 
     u64 heap_size = 0;
     u64 used_memory = 0;    // bytes mapped for the process by the kernel (aliases not counted)
+    u64 system_resource = 0; // bytes the program may map with svcMapPhysicalMemory (its NPDM), and has mapped
+    u64 system_resource_used = 0;
     u64 total_memory = 0;   // svcGetInfo TotalMemorySize
     u64 tls_next = 0;       // next free TLS slot address in the tls region
     std::vector<u64> tls_free;
+    u64 exception_context = 0; // GetInfo UserExceptionContextAddress (made when it is asked for)
 };
 
 } // namespace nexus::kernel

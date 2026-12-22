@@ -46,6 +46,8 @@ public:
     i32 priority = 0;
     i32 ideal_core = 0;
     u64 affinity_mask = 1;
+    bool paused = false;     // svcSetThreadActivity: not scheduled until resumed
+    u64 cpu_cycles = 0;      // executed so far (GetInfo ThreadTickCount)
     u64 enqueue_seq = 0;     // FIFO order within a priority level
 
     struct Wait {

@@ -14,6 +14,7 @@ ap.add_argument("--priority", type=int, default=44)
 ap.add_argument("--core", type=int, default=0)
 ap.add_argument("--stack", type=lambda v: int(v, 0), default=0x100000)
 ap.add_argument("--services", default="")
+ap.add_argument("--system-resource", type=lambda v: int(v, 0), default=0)
 ap.add_argument("--program-id", type=lambda v: int(v, 0), default=0x0100000000001000)
 a = ap.parse_args()
 
@@ -60,6 +61,7 @@ meta[0:4] = b"META"
 meta[0xC] = (0 if a.is32 else 1) | ((0 if a.is32 else 3) << 1)
 meta[0xE] = a.priority
 meta[0xF] = a.core
+struct.pack_into("<I", meta, 0x14, a.system_resource)
 struct.pack_into("<I", meta, 0x1C, a.stack)
 meta[0x20:0x20 + len(b"nexus-test")] = b"nexus-test"
 acid_off = 0x80

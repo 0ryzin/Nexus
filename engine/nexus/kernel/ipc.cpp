@@ -5,6 +5,7 @@
 // data with 0x10 bytes of padding in total).
 #include <cstdio>
 #include <cstring>
+#include <span>
 
 #include "kernel/kernel.h"
 
@@ -41,7 +42,7 @@ namespace {
 // Sends the reply: handles first (sessions are moved, kernel objects copied), then the raw data.
 // For CMIF, `raw_payload` is placed at the first 16-byte boundary (16 bytes of padding in total);
 // for TIPC it starts right after the header and handle descriptor.
-HandlerStatus Reply(Kernel& k, Process& p, Thread& t, const CmifContext& ctx, const std::vector<u8>& raw_payload, bool cmif,
+HandlerStatus Reply(Kernel& k, Process& p, u64 at, u64 size, Thread& t, const CmifContext& ctx, const std::vector<u8>& raw_payload, bool cmif,
                     const std::vector<std::shared_ptr<ServiceObject>>& move_sessions, std::string& gap, const char* name) {
     cpu::State& regs = t.context;
     hipc::Message reply;
@@ -70,13 +71,13 @@ HandlerStatus Reply(Kernel& k, Process& p, Thread& t, const CmifContext& ctx, co
     raw.resize((raw.size() + 3) & ~size_t{3}, 0);
     reply.raw.resize(raw.size() / 4);
     if (!raw.empty()) std::memcpy(reply.raw.data(), raw.data(), raw.size());
-    u32 out[kIpcBufferSize / 4] = {};
+    std::vector<u32> out(static_cast<size_t>(size / 4), 0);
     u32 used = 0;
     if (hipc::Build(reply, out, &used) != hipc::Error::None) {
         gap = std::string("reply from ") + name + " does not fit the IPC buffer";
         return HandlerStatus::NotImplemented;
     }
-    p.memory->Write(t.tls_address, out, used * 4);
+    p.memory->Write(at, out.data(), used * 4);
     regs.x[0] = result::Success.raw();
     return HandlerStatus::Replied;
 }
@@ -152,7 +153,7 @@ static bool TakeInHandles(Process& p, Thread& t, const hipc::Message& m, CmifCon
 
 // Returns NotImplemented (with `gap`) when the request needs something NEXUS does not implement;
 // otherwise the reply is in the client's TLS buffer and W0 holds the SVC result.
-HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::string& gap) {
+HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::string& gap, u64 buffer, u64 buffer_size) {
     cpu::State& regs = t.context;
     auto session = p.handles.GetAs<ClientSession>(h);
     if (!session) {
@@ -163,11 +164,15 @@ HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::s
         regs.x[0] = result::SessionClosed.raw();
         return HandlerStatus::Replied;
     }
-    u32 words[kIpcBufferSize / 4];
-    if (p.memory->Read(t.tls_address, words, sizeof words) != MemFault::None) {
-        gap = "IPC message buffer not readable at " + Hex(t.tls_address);
+    // the message is in the thread's IPC buffer, or in the caller's own (svcSendSyncRequestWithUserBuffer),
+    // and the reply goes to the same place
+    const u64 at = buffer ? buffer : t.tls_address, size = buffer ? buffer_size : kIpcBufferSize;
+    std::vector<u32> message(static_cast<size_t>(size / 4));
+    if (p.memory->Read(at, message.data(), message.size() * 4) != MemFault::None) {
+        gap = "IPC message buffer not readable at " + Hex(at);
         return HandlerStatus::NotImplemented;
     }
+    const std::span<const u32> words(message);
     hipc::Message msg;
     if (hipc::Parse(words, msg) != hipc::Error::None) {
         gap = "malformed HIPC message to " + std::string(session->service->Name());
@@ -182,7 +187,7 @@ HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::s
         regs.x[0] = result::Success.raw();
         return HandlerStatus::Replied;
     }
-    const u8* bytes = reinterpret_cast<const u8*>(words);
+    const u8* bytes = reinterpret_cast<const u8*>(message.data());
     const u32 raw_byte = msg.raw_offset * 4, raw_end = raw_byte + static_cast<u32>(msg.raw.size()) * 4;
 
     // ---- TIPC: type = 16 + command, raw data = arguments; reply raw = result, output ----
@@ -203,7 +208,7 @@ HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::s
         const u32 rc = ctx.result.raw();
         Append(raw, &rc, 4);
         Append(raw, ctx.out.data(), ctx.out.size());
-        return Reply(k, p, t, ctx, raw, false, ctx.out_objects, gap, root.Name());
+        return Reply(k, p, at, size, t, ctx, raw, false, ctx.out_objects, gap, root.Name());
     }
 
     const bool request = msg.type == hipc::MessageType::Request || msg.type == hipc::MessageType::RequestWithContext;
@@ -236,7 +241,7 @@ HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::s
             k.Trace(std::string("ipc: domain object ") + std::to_string(domain_object) + " (" + it->second->Name() + ") released");
             d.objects.erase(it);
             CmifContext ctx(k, p, t, msg);
-            return Reply(k, p, t, ctx, std::vector<u8>(16, 0), true, {}, gap, root.Name());
+            return Reply(k, p, at, size, t, ctx, std::vector<u8>(16, 0), true, {}, gap, root.Name());
         }
         if (kind != 1) { gap = "domain request kind " + std::to_string(kind) + " to " + root.Name(); return HandlerStatus::NotImplemented; }
         if (it == d.objects.end()) {
@@ -334,7 +339,7 @@ HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::s
     } else {
         ctx.out_copy.clear(); // a failed command returns no data, objects or handles
     }
-    return Reply(k, p, t, ctx, payload, true, move_sessions, gap, target->Name());
+    return Reply(k, p, at, size, t, ctx, payload, true, move_sessions, gap, target->Name());
 }
 
 } // namespace nexus::kernel

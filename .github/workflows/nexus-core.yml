@@ -58,10 +58,17 @@ jobs:
           if (Get-Command llvm-mc -ErrorAction SilentlyContinue) { "llvm-mc: found" } else { "llvm-mc: NOT found, oracle and decoder differential tests skipped on Windows" }
           cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang-cl
           if ($LASTEXITCODE) { exit 1 }
-          cmake --build build
-          if ($LASTEXITCODE) { exit 1 }
-          ctest --test-dir build --output-on-failure
-          if ($LASTEXITCODE) { exit 1 }
+          # the first compiler errors or failed checks also become annotations, readable without the log
+          cmake --build build 2>&1 | Tee-Object -FilePath build.txt
+          if ($LASTEXITCODE) {
+            Select-String -Path build.txt -Pattern "error( [A-Z]+\d+)?:|undefined symbol" | Select-Object -First 8 | ForEach-Object { "::error::" + $_.Line }
+            exit 1
+          }
+          ctest --test-dir build --output-on-failure 2>&1 | Tee-Object -FilePath test.txt
+          if ($LASTEXITCODE) {
+            Select-String -Path test.txt -CaseSensitive -Pattern "FAIL|\*\*\*|not ok" | Select-Object -First 8 | ForEach-Object { "::error::" + $_.Line }
+            exit 1
+          }
 
   # Real Arm hardware as an independent oracle (tools/hw_check_a64.cpp), plus the whole suite on an
   # AArch64 host.

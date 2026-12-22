@@ -50,6 +50,7 @@ public:
 
     u32 capacity() const { return capacity_; }
     u32 count() const;
+    u32 CountOf(ObjectType t) const; // open handles to objects of a type
     // Drops every handle (process exit).
     void Clear();
 

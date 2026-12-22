@@ -30,7 +30,7 @@ using namespace nexus;
 using namespace nexus::kernel;
 
 namespace nexus::kernel {
-HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::string& gap); // ipc.cpp
+HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::string& gap, u64 at, u64 size); // ipc.cpp
 }
 
 namespace {
@@ -220,7 +220,7 @@ void* armGetTls(void) { return g->tls; }
 u32 svcSendSyncRequest(Handle session) {
     g->p->memory->Write(g->t->tls_address, g->tls, sizeof g->tls);
     g->gap.clear();
-    if (SendSyncRequest(g->k, *g->p, *g->t, session, g->gap) == HandlerStatus::NotImplemented) {
+    if (SendSyncRequest(g->k, *g->p, *g->t, session, g->gap, 0, 0) == HandlerStatus::NotImplemented) {
         std::printf("  (NEXUS gap: %s)\n", g->gap.c_str());
         return 0xF601; // reported by the test as a failure
     }

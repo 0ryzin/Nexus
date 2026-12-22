@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The little JSON the engine interface needs (abi/nexus_engine.cpp): a writer of flat objects, and
-// a reader of one object's top-level strings, numbers and booleans (nested values are skipped).
+// The JSON the engine interface needs (abi/nexus_engine.cpp): a writer of objects and a parser.
 // Original NEXUS code.
 #pragma once
 
 #include <cstdio>
 #include <cstdlib>
-#include <map>
 #include <string>
+#include <vector>
 
 namespace nexus::abi {
 
@@ -45,97 +44,89 @@ private:
     std::string s_ = "{";
 };
 
-class JsonObject {
-public:
-    bool Parse(const std::string& text) {
-        p_ = text.c_str();
-        end_ = p_ + text.size();
-        Ws();
-        if (!Eat('{')) return false;
-        Ws();
-        if (Eat('}')) return true;
-        for (;;) {
-            Ws();
-            std::string key;
-            if (!String(key)) return false;
-            Ws();
-            if (!Eat(':')) return false;
-            Ws();
-            if (*p_ == '"') { std::string v; if (!String(v)) return false; str_[key] = v; }
-            else if (*p_ == '{' || *p_ == '[') { if (!Skip()) return false; }
-            else if (Lit("true")) bool_[key] = true;
-            else if (Lit("false")) bool_[key] = false;
-            else if (Lit("null")) {}
-            else {
-                char* e = nullptr;
-                const double d = std::strtod(p_, &e);
-                if (e == p_) return false;
-                num_[key] = d;
-                p_ = e;
-            }
-            Ws();
-            if (Eat(',')) continue;
-            return Eat('}');
-        }
+// A parsed JSON value.
+struct JsonValue {
+    enum Type { Null, Bool, Number, String, Array, Object } type = Null;
+    bool b = false;
+    double n = 0;
+    std::string s;
+    std::vector<JsonValue> items;  // an array's; an object's, in order
+    std::vector<std::string> names; // an object's field names
+
+    const JsonValue* Find(const std::string& k) const {
+        for (size_t i = 0; i < names.size(); ++i) if (names[i] == k) return &items[i];
+        return nullptr;
     }
-    std::string Str(const std::string& k) const { auto it = str_.find(k); return it == str_.end() ? std::string() : it->second; }
-    double Num(const std::string& k, double def = 0) const { auto it = num_.find(k); return it == num_.end() ? def : it->second; }
-    bool Bool(const std::string& k, bool def = false) const { auto it = bool_.find(k); return it == bool_.end() ? def : it->second; }
+    // A field of the wanted type, or the default.
+    std::string Str(const std::string& k, const std::string& d = {}) const { const auto* v = Find(k); return v && v->type == String ? v->s : d; }
+    double Num(const std::string& k, double d = 0) const { const auto* v = Find(k); return v && v->type == Number ? v->n : d; }
+    bool Flag(const std::string& k, bool d = false) const { const auto* v = Find(k); return v && v->type == Bool ? v->b : d; }
+    std::vector<std::string> Strings(const std::string& k) const {
+        std::vector<std::string> r;
+        if (const auto* v = Find(k)) for (const auto& i : v->items) if (i.type == String) r.push_back(i.s);
+        return r;
+    }
+};
+
+// Reads one JSON value; false if the text is not valid JSON (or nested deeper than 64).
+class JsonParser {
+public:
+    static bool Parse(const std::string& text, JsonValue& out) {
+        JsonParser p;
+        p.p_ = text.c_str();
+        p.end_ = p.p_ + text.size();
+        if (!p.Value(out, 0)) return false;
+        p.Ws();
+        return p.p_ == p.end_;
+    }
 
 private:
-    void Ws() { while (p_ < end_ && (*p_ == ' ' || *p_ == '\n' || *p_ == '\r' || *p_ == '\t')) ++p_; }
+    void Ws() { while (p_ < end_ && (*p_ == ' ' || *p_ == '\t' || *p_ == '\n' || *p_ == '\r')) ++p_; }
     bool Eat(char c) { if (p_ < end_ && *p_ == c) { ++p_; return true; } return false; }
     bool Lit(const char* w) {
-        size_t n = 0;
-        while (w[n]) ++n;
+        const size_t n = std::char_traits<char>::length(w);
         if (static_cast<size_t>(end_ - p_) < n || std::string(p_, n) != w) return false;
         p_ += n;
         return true;
     }
-    static void Utf8(std::string& out, unsigned cp) {
-        if (cp < 0x80) out += static_cast<char>(cp);
-        else if (cp < 0x800) { out += static_cast<char>(0xC0 | (cp >> 6)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
-        else if (cp < 0x10000) { out += static_cast<char>(0xE0 | (cp >> 12)); out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
-        else { out += static_cast<char>(0xF0 | (cp >> 18)); out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F)); out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
-    }
     bool Hex4(unsigned& v) {
-        if (end_ - p_ < 4) return false;
         v = 0;
-        for (int i = 0; i < 4; ++i) {
-            const char c = *p_++;
-            v <<= 4;
-            if (c >= '0' && c <= '9') v |= static_cast<unsigned>(c - '0');
-            else if (c >= 'a' && c <= 'f') v |= static_cast<unsigned>(c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F') v |= static_cast<unsigned>(c - 'A' + 10);
-            else return false;
+        for (int i = 0; i < 4; ++i, ++p_) {
+            if (p_ >= end_) return false;
+            const char c = *p_;
+            v = v * 16 + (c >= '0' && c <= '9' ? static_cast<unsigned>(c - '0') : c >= 'a' && c <= 'f' ? static_cast<unsigned>(c - 'a' + 10) : c >= 'A' && c <= 'F' ? static_cast<unsigned>(c - 'A' + 10) : 0x10000u);
+            if (v > 0xFFFF) return false;
         }
         return true;
     }
-    bool String(std::string& out) {
+    static void Utf8(std::string& s, unsigned c) {
+        if (c < 0x80) s += static_cast<char>(c);
+        else if (c < 0x800) { s += static_cast<char>(0xC0 | c >> 6); s += static_cast<char>(0x80 | (c & 63)); }
+        else if (c < 0x10000) { s += static_cast<char>(0xE0 | c >> 12); s += static_cast<char>(0x80 | (c >> 6 & 63)); s += static_cast<char>(0x80 | (c & 63)); }
+        else { s += static_cast<char>(0xF0 | c >> 18); s += static_cast<char>(0x80 | (c >> 12 & 63)); s += static_cast<char>(0x80 | (c >> 6 & 63)); s += static_cast<char>(0x80 | (c & 63)); }
+    }
+    bool Text(std::string& s) {
         if (!Eat('"')) return false;
         while (p_ < end_ && *p_ != '"') {
-            if (*p_ != '\\') { out += *p_++; continue; }
-            ++p_;
-            if (p_ >= end_) return false;
-            switch (*p_++) {
-            case '"': out += '"'; break;
-            case '\\': out += '\\'; break;
-            case '/': out += '/'; break;
-            case 'b': out += '\b'; break;
-            case 'f': out += '\f'; break;
-            case 'n': out += '\n'; break;
-            case 'r': out += '\r'; break;
-            case 't': out += '\t'; break;
+            if (static_cast<unsigned char>(*p_) < 0x20) return false;
+            if (*p_ != '\\') { s += *p_++; continue; }
+            if (++p_ >= end_) return false;
+            const char c = *p_++;
+            switch (c) {
+            case 'n': s += '\n'; break;
+            case 't': s += '\t'; break;
+            case 'r': s += '\r'; break;
+            case 'b': s += '\b'; break;
+            case 'f': s += '\f'; break;
+            case '"': case '\\': case '/': s += c; break;
             case 'u': {
-                unsigned cp;
-                if (!Hex4(cp)) return false;
-                if (cp >= 0xD800 && cp < 0xDC00 && end_ - p_ >= 6 && p_[0] == '\\' && p_[1] == 'u') { // a surrogate pair
-                    p_ += 2;
-                    unsigned lo;
-                    if (!Hex4(lo) || lo < 0xDC00 || lo >= 0xE000) return false;
-                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                unsigned v = 0, w = 0;
+                if (!Hex4(v)) return false;
+                if (v >= 0xD800 && v < 0xDC00) {
+                    if (!Eat('\\') || !Eat('u') || !Hex4(w) || w < 0xDC00 || w > 0xDFFF) return false;
+                    v = 0x10000 + ((v - 0xD800) << 10) + (w - 0xDC00);
                 }
-                Utf8(out, cp);
+                Utf8(s, v);
                 break;
             }
             default: return false;
@@ -143,21 +134,45 @@ private:
         }
         return Eat('"');
     }
-    bool Skip() { // a nested object or array, strings inside it included
-        int depth = 0;
-        while (p_ < end_) {
-            if (*p_ == '"') { std::string s; if (!String(s)) return false; continue; }
-            if (*p_ == '{' || *p_ == '[') ++depth;
-            else if (*p_ == '}' || *p_ == ']') { --depth; if (depth == 0) { ++p_; return true; } }
-            ++p_;
+    bool Value(JsonValue& v, int depth) {
+        if (depth > 64) return false;
+        Ws();
+        if (p_ >= end_) return false;
+        if (*p_ == '"') { v.type = JsonValue::String; return Text(v.s); }
+        if (Eat('[')) {
+            v.type = JsonValue::Array;
+            Ws();
+            if (Eat(']')) return true;
+            do { v.items.emplace_back(); if (!Value(v.items.back(), depth + 1)) return false; Ws(); } while (Eat(','));
+            return Eat(']');
         }
-        return false;
+        if (Eat('{')) {
+            v.type = JsonValue::Object;
+            Ws();
+            if (Eat('}')) return true;
+            do {
+                Ws();
+                v.names.emplace_back();
+                v.items.emplace_back();
+                if (!Text(v.names.back())) return false;
+                Ws();
+                if (!Eat(':') || !Value(v.items.back(), depth + 1)) return false;
+                Ws();
+            } while (Eat(','));
+            return Eat('}');
+        }
+        if (Lit("true")) { v.type = JsonValue::Bool; v.b = true; return true; }
+        if (Lit("false")) { v.type = JsonValue::Bool; return true; }
+        if (Lit("null")) return true;
+        if (*p_ != '-' && (*p_ < '0' || *p_ > '9')) return false;
+        char* e = nullptr;
+        v.type = JsonValue::Number;
+        v.n = std::strtod(p_, &e); // (the text ends in a zero byte)
+        if (e == p_) return false;
+        p_ = e;
+        return true;
     }
-    const char* p_ = nullptr;
-    const char* end_ = nullptr;
-    std::map<std::string, std::string> str_;
-    std::map<std::string, double> num_;
-    std::map<std::string, bool> bool_;
+    const char *p_ = nullptr, *end_ = nullptr;
 };
 
 } // namespace nexus::abi

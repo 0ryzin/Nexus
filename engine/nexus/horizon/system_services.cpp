@@ -27,6 +27,7 @@
 #include <map>
 #include <system_error>
 
+#include "common/paths.h"
 #include "horizon/services.h"
 #include "horizon/table_service.h"
 #include "kernel/kernel.h"
@@ -256,11 +257,11 @@ std::string SaveDataPath(const HostConfig& cfg, u8 space, u64 app, const u64 uid
 
 std::string EnsureAccountSave(const HostConfig& cfg, u64 program_id, const u64 uid[2]) {
     if (cfg.save_root.empty()) return "no save folder configured";
-    const std::filesystem::path dir = SaveDataPath(cfg, 1, program_id, uid, 0, 1, 0);
+    const std::filesystem::path dir = PathOf(SaveDataPath(cfg, 1, program_id, uid, 0, 1, 0));
     std::error_code ec;
     if (std::filesystem::is_directory(dir / "committed", ec)) return "";
     std::filesystem::create_directories(dir / "committed", ec);
-    return ec ? "cannot create " + dir.string() : "";
+    return ec ? "cannot create " + Utf8Of(dir) : "";
 }
 
 std::shared_ptr<kernel::ServiceObject> MakeSystemService(const std::string& name, std::shared_ptr<HostConfig> cfg) {

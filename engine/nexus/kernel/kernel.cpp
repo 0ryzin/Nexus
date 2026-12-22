@@ -80,28 +80,33 @@ Result Kernel::MapNew(Process& p, u64 addr, u64 size, u32 state, u8 perm) {
     }
 }
 
+// Thread-local storage: 0x200-byte slots carved from ThreadLocal pages in the TLS region.
+Result Kernel::AllocateTls(Process& p, u64& tls) {
+    if (!p.tls_free.empty()) {
+        tls = p.tls_free.back();
+        p.tls_free.pop_back();
+        const u8 zero[kTlsSize] = {};
+        p.memory->Write(tls, zero, kTlsSize);
+        return result::Success;
+    }
+    if (!p.layout.tls.Contains(p.tls_next, kTlsSize)) return result::OutOfResource;
+    if ((p.tls_next & mem::kPageMask) == 0) {
+        const Result r = MapNew(p, p.tls_next, mem::kPageSize, memstate::ThreadLocal, mem::PermRW);
+        if (!r.ok()) return result::OutOfMemory;
+    }
+    tls = p.tls_next;
+    p.tls_next += kTlsSize;
+    return result::Success;
+}
+
 Result Kernel::CreateThread(Process& p, u64 entry, u64 arg, u64 stack_top, i32 priority, i32 core,
                             std::shared_ptr<Thread>* out, Handle* out_handle) {
     if (priority < 0 || priority > 63 || priority < p.caps.highest_priority || priority > p.caps.lowest_priority)
         return result::InvalidPriority;
     if (core == -2) core = p.caps.default_core;
     if (core < 0 || core >= static_cast<i32>(kCoreCount) || !((p.caps.core_mask >> core) & 1)) return result::InvalidCoreId;
-    // Thread-local storage: 0x200-byte slots carved from ThreadLocal pages in the TLS region.
-    u64 tls;
-    if (!p.tls_free.empty()) {
-        tls = p.tls_free.back();
-        p.tls_free.pop_back();
-        const u8 zero[kTlsSize] = {};
-        p.memory->Write(tls, zero, kTlsSize);
-    } else {
-        if (!p.layout.tls.Contains(p.tls_next, kTlsSize)) return result::OutOfResource;
-        if ((p.tls_next & mem::kPageMask) == 0) {
-            const Result r = MapNew(p, p.tls_next, mem::kPageSize, memstate::ThreadLocal, mem::PermRW);
-            if (!r.ok()) return result::OutOfMemory;
-        }
-        tls = p.tls_next;
-        p.tls_next += kTlsSize;
-    }
+    u64 tls = 0;
+    if (const Result r = AllocateTls(p, tls); !r.ok()) return r;
     auto t = std::make_shared<Thread>();
     t->thread_id = next_tid_++;
     t->owner = std::static_pointer_cast<Process>(p.shared_from_this());
@@ -165,7 +170,7 @@ std::shared_ptr<Thread> Kernel::Pick(u32 core) {
     for (auto& p : processes_) {
         if (p->state != ProcessState::Running) continue;
         for (auto& t : p->threads) {
-            if (t->state != ThreadState::Runnable || t->ideal_core != static_cast<i32>(core)) continue;
+            if (t->state != ThreadState::Runnable || t->paused || t->ideal_core != static_cast<i32>(core)) continue;
             if (!best || t->priority < best->priority ||
                 (t->priority == best->priority && t->enqueue_seq < best->enqueue_seq))
                 best = t;
@@ -417,6 +422,8 @@ RunResult Kernel::Run(u64 max_instructions) {
             // SVC handlers run "at" the end of this slice: let Ticks() include it while they run.
             const u64 saved = cycles_;
             cycles_ += n;
+            t->cpu_cycles += n;
+            busy_cycles_[core] += n;
             HandleExit(t, *p, e, core);
             cycles_ = saved;
             res.instructions += n;

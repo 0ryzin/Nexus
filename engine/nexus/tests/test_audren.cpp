@@ -5,6 +5,7 @@
 // the answers (memory pools, voices, effects, sinks), 32 kHz, the revisions' layouts, and refusals.
 // tests/test_audren_ipc.c drives the service with libnx's own audio driver instead.
 #include <cmath>
+#include <numbers>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -230,7 +231,7 @@ struct Rig {
 #define OK(rig) (rig).Ok(__LINE__)
 
 std::vector<i16> Ramp(u32 n, i32 from = 100, i32 step = 10) { std::vector<i16> v(n); for (u32 k = 0; k < n; ++k) v[k] = static_cast<i16>(from + static_cast<i32>(k) * step); return v; }
-std::vector<i16> Sine(u32 n, double hz, double rate, double amp) { std::vector<i16> v(n); for (u32 k = 0; k < n; ++k) v[k] = static_cast<i16>(std::lrint(amp * std::sin(2 * M_PI * hz * k / rate))); return v; }
+std::vector<i16> Sine(u32 n, double hz, double rate, double amp) { std::vector<i16> v(n); for (u32 k = 0; k < n; ++k) v[k] = static_cast<i16>(std::lrint(amp * std::sin(2 * std::numbers::pi * hz * k / rate))); return v; }
 bool Near(const std::vector<float>& a, size_t at, const std::vector<i16>& b, size_t n, float eps = 0.01f) {
     if (a.size() < at + n) return false;
     for (size_t k = 0; k < n; ++k) if (std::abs(a[at + k] - b[k]) > eps) { std::printf("  differs at %zu: %f, %d\n", k, a[at + k], b[k]); return false; }
@@ -431,9 +432,9 @@ void Resampling() {
             // the same 440 Hz: fitted against sine and cosine
             double a = 0, b = 0, rest = 0;
             const size_t from = 480, to = 24000 - 240 * 2;
-            for (size_t k = from; k < to; ++k) { a += l[k] * std::sin(2 * M_PI * 440 * k / 48000.0); b += l[k] * std::cos(2 * M_PI * 440 * k / 48000.0); }
+            for (size_t k = from; k < to; ++k) { a += l[k] * std::sin(2 * std::numbers::pi * 440 * k / 48000.0); b += l[k] * std::cos(2 * std::numbers::pi * 440 * k / 48000.0); }
             a *= 2.0 / static_cast<double>(to - from); b *= 2.0 / static_cast<double>(to - from);
-            for (size_t k = from; k < to; ++k) { const double d = l[k] - a * std::sin(2 * M_PI * 440 * k / 48000.0) - b * std::cos(2 * M_PI * 440 * k / 48000.0); rest += d * d; }
+            for (size_t k = from; k < to; ++k) { const double d = l[k] - a * std::sin(2 * std::numbers::pi * 440 * k / 48000.0) - b * std::cos(2 * std::numbers::pi * 440 * k / 48000.0); rest += d * d; }
             rest = std::sqrt(rest / static_cast<double>(to - from));
             const double amp = std::hypot(a, b);
             CHECK(std::abs(amp - 10000) < 60 && rest < 60, "%u Hz, quality %u: a 440 Hz tone stays one (amplitude %.1f, error %.1f)", rate, q, amp, rest);

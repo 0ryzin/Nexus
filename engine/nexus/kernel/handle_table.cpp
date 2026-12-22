@@ -84,6 +84,13 @@ ObjectPtr HandleTable::Get(Handle h) const {
     return slots_[index].obj;
 }
 
+u32 HandleTable::CountOf(ObjectType t) const {
+    std::lock_guard<std::mutex> g(lock_);
+    u32 n = 0;
+    for (const Slot& s : slots_) n += s.obj && s.obj->type() == t;
+    return n;
+}
+
 u32 HandleTable::count() const {
     std::lock_guard g(lock_);
     return count_;

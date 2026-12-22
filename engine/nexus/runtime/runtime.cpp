@@ -8,8 +8,6 @@
 #include <random>
 
 #include "horizon/services.h"
-#include "fs/nca.h"
-#include "fs/partition.h"
 #include "kernel/memory_state.h"
 #include "loader/npdm.h"
 #include "loader/nro.h"
@@ -29,7 +27,8 @@ Runtime::Runtime(const LaunchOptions& opt) {
     ko.use_jit = opt.use_jit;
     ko.random_seed = opt.random_seed ? opt.random_seed : (static_cast<u64>(std::random_device{}()) << 32) ^ std::random_device{}();
     kernel_ = std::make_unique<kernel::Kernel>(ko);
-    auto cfg = std::make_shared<horizon::HostConfig>();
+    cfg_ = std::make_shared<horizon::HostConfig>();
+    auto& cfg = cfg_;
     cfg->sd_root = opt.sd_root;
     cfg->save_root = opt.save_root;
     cfg->renderer = opt.renderer;
@@ -38,6 +37,14 @@ Runtime::Runtime(const LaunchOptions& opt) {
     cfg->input = opt.input;
     cfg->romfs = [this](u64 program_id) -> fs::StoragePtr {
         return process_ && process_->program_id == program_id ? romfs_ : nullptr;
+    };
+    cfg->data_content = [this](u64 title) -> fs::StoragePtr {
+        auto it = add_ons_.find(title);
+        return it == add_ons_.end() ? firmware_.Data(title) : it->second;
+    };
+    cfg->shared_font = [this](int type) {
+        auto f = firmware_.Font(type);
+        return f.empty() ? HostFont(type) : f;
     };
     horizon::RegisterServices(*kernel_, cfg);
 }
@@ -151,6 +158,7 @@ std::string Runtime::LoadExeFs(const std::map<std::string, std::vector<u8>>& fil
     if (npdm.handle_table_size) caps.handle_table_size = npdm.handle_table_size;
     caps.default_core = npdm.main_core;
     process_ = kernel_->CreateProcess(name.empty() ? npdm.name : name, layout, caps, npdm.program_id, kTotalMemory);
+    process_->system_resource = npdm.system_resource_size;
     auto& k = *kernel_;
     auto& p = *process_;
     namespace ms = kernel::memstate;
@@ -182,82 +190,27 @@ std::string Runtime::LoadExeFs(const std::map<std::string, std::vector<u8>>& fil
     return StartMainThread(entry, npdm.main_stack_size, npdm.main_priority, npdm.main_core);
 }
 
-namespace {
-// Adds the title keys of the common tickets in a PFS0/HFS0 (NSP or XCI partition). Ticket layout
-// (switchbrew Ticket, RSA-2048 signature type 0x10004): the data starts at 0x140; title key block
-// at 0x180 (a common ticket's first 16 bytes are the title key encrypted with titlekek); title key
-// type at 0x281 (0 common, 1 personalized); rights id at 0x2A0.
-std::string AddTickets(const fs::Partition& part, fs::KeySet& keys) {
-    for (const auto& e : part.entries()) {
-        if (e.name.size() < 4 || e.name.substr(e.name.size() - 4) != ".tik") continue;
-        u8 t[0x2C0];
-        auto st = part.OpenFile(e);
-        if (!st || st->Size() < sizeof t || !st->Read(0, t, sizeof t)) return "ticket " + e.name + " unreadable";
-        u32 sig;
-        std::memcpy(&sig, t, 4);
-        if (sig != 0x10004) return "ticket " + e.name + ": signature type other than RSA-2048/SHA-256 is not implemented";
-        if (t[0x281] != 0) return "ticket " + e.name + ": personalized tickets are not supported (they need the console's own keys)";
-        fs::RightsId r;
-        AesKey k;
-        std::memcpy(r.data(), t + 0x2A0, 16);
-        std::memcpy(k.data(), t + 0x180, 16);
-        keys.AddTitleKey(r, k);
-    }
-    return "";
+std::string Runtime::LoadContent(fs::StoragePtr file, fs::KeySet& keys, const std::string& name, const std::vector<fs::StoragePtr>& extra) {
+    GameContent g;
+    if (std::string e = OpenGame(std::move(file), extra, keys, g); !e.empty()) return e;
+    for (const std::string& n : g.notes) kernel_->Trace("loader: " + n);
+    notes_ = g.notes;
+    romfs_ = g.romfs;
+    cfg_->control = g.control;
+    cfg_->add_ons.clear();
+    for (const auto& [id, data] : g.add_ons) cfg_->add_ons.push_back(id);
+    add_ons_ = g.add_ons;
+    char id[20];
+    std::snprintf(id, sizeof id, "%016llx", static_cast<unsigned long long>(g.program_id));
+    kernel_->Trace(std::string("loader: program NCA ") + id + (romfs_ ? " with RomFS" : "") + (g.update_version ? ", update version " + std::to_string(g.update_version) : "") +
+                   (add_ons_.empty() ? "" : ", " + std::to_string(add_ons_.size()) + " add-ons"));
+    return LoadExeFs(g.exefs, name);
 }
-} // namespace
 
-std::string Runtime::LoadContent(fs::StoragePtr file, fs::KeySet& keys, const std::string& name) {
-    if (!file) return "content unreadable";
-    u8 magic[4] = {}, head[4] = {};
-    file->Read(0, magic, 4);
-    if (file->Size() >= 0x104) file->Read(0x100, head, 4);
-    std::vector<fs::StoragePtr> ncas;
-    if (!std::memcmp(magic, "PFS0", 4) || !std::memcmp(head, "HEAD", 4)) {
-        fs::Partition part;
-        if (!std::memcmp(head, "HEAD", 4)) { // XCI: root HFS0 at the offset in the header (0x130), its "secure" partition holds the content
-            u64 root_off = 0, root_size = 0;
-            file->Read(0x130, &root_off, 8);
-            file->Read(0x138, &root_size, 8);
-            fs::Partition root;
-            if (std::string e = root.Open(fs::Sub(file, root_off, file->Size() - std::min(root_off, file->Size()))); !e.empty()) return "XCI root partition: " + e;
-            const auto* secure = root.Find("secure");
-            if (!secure) return "XCI without a secure partition";
-            if (std::string e = part.Open(root.OpenFile(*secure)); !e.empty()) return "XCI secure partition: " + e;
-        } else if (std::string e = part.Open(file); !e.empty()) {
-            return "NSP: " + e;
-        }
-        if (std::string e = AddTickets(part, keys); !e.empty()) return e;
-        for (const auto& e : part.entries())
-            if (e.name.size() > 4 && e.name.substr(e.name.size() - 4) == ".nca") ncas.push_back(part.OpenFile(e));
-        if (ncas.empty()) return "no NCA in the package";
-    } else {
-        ncas.push_back(file);
-    }
-    // the program NCA with an ExeFS
-    std::string last_error = "no program NCA in the package";
-    for (auto& s : ncas) {
-        fs::Nca nca;
-        if (std::string e = nca.Open(s, keys); !e.empty()) { last_error = e; continue; }
-        if (nca.content_type() != fs::ContentType::Program || !nca.section(0).present) continue;
-        fs::StoragePtr exefs_image;
-        if (std::string e = nca.OpenFs(0, exefs_image); !e.empty()) return "program NCA ExeFS: " + e;
-        if (std::string e = nca.VerifyPfs0Section(0); !e.empty()) return "program NCA ExeFS: " + e;
-        fs::Partition exefs;
-        if (std::string e = exefs.Open(exefs_image); !e.empty()) return "ExeFS: " + e;
-        std::map<std::string, std::vector<u8>> files;
-        for (const auto& e : exefs.entries()) {
-            auto f = exefs.OpenFile(e);
-            if (!f || !f->ReadAll(files[e.name])) return "ExeFS file " + e.name + " unreadable";
-        }
-        if (nca.section(1).present) {
-            if (std::string e = nca.OpenFs(1, romfs_); !e.empty()) return "program NCA RomFS: " + e;
-        }
-        kernel_->Trace("loader: program NCA " + [](u64 v) { char b[20]; std::snprintf(b, sizeof b, "%016llx", (unsigned long long)v); return std::string(b); }(nca.program_id()) +
-                       (romfs_ ? " with RomFS" : ""));
-        return LoadExeFs(files, name);
-    }
-    return last_error;
+size_t Runtime::UseFirmware(const std::string& registered_folder, const fs::KeySet& keys) {
+    const size_t n = firmware_.Open(registered_folder, keys);
+    firmware_.Version(cfg_->system_version);
+    return n;
 }
 
 } // namespace nexus::runtime

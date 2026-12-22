@@ -58,6 +58,8 @@ public:
                         std::shared_ptr<Thread>* out, Handle* out_handle);
     void StartThread(Thread& t);
     // Maps a new zeroed region with a Horizon memory state (and its permission).
+    // A zeroed 0x200-byte slot of thread-local storage.
+    Result AllocateTls(Process& p, u64& out);
     Result MapNew(Process& p, u64 addr, u64 size, u32 state, u8 perm);
 
     // Services reachable through svcConnectToNamedPort and through sm:'s GetServiceHandle.
@@ -135,6 +137,7 @@ private:
     void FireTimers(u64 now);
     u64 NextThreadDeadline() const;
     u64 idle_since_ = ~0ull; // when every thread started waiting without a timeout while timers ran
+    std::array<u64, kCoreCount> busy_cycles_{}; // executed on each core (GetInfo IdleTickCount)
     u64 cycles_ = 0;          // virtual CPU cycles (1020 MHz)
     u64 slice_start_ = 0;     // interpreter instruction count at the start of the current slice
     std::function<u64()> running_; // instruction count of the interpreter running a slice

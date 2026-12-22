@@ -50,6 +50,8 @@ constexpr Result InvalidCombination{kModuleKernel, 116};        // 0xE801
 constexpr Result TimedOut{kModuleKernel, 117};                  // 0xEA01
 constexpr Result Cancelled{kModuleKernel, 118};                 // 0xEC01
 constexpr Result OutOfRange{kModuleKernel, 119};                // 0xEE01
+constexpr Result InvalidEnumValue{kModuleKernel, 120};          // 0xF001
+constexpr Result Busy{kModuleKernel, 122};                      // 0xF401
 constexpr Result NotFound{kModuleKernel, 121};                  // 0xF201
 constexpr Result SessionClosed{kModuleKernel, 123};             // 0xF601
 constexpr Result InvalidState{kModuleKernel, 125};              // 0xFA01

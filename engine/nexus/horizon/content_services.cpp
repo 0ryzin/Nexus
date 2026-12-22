@@ -13,6 +13,7 @@
 #include <fstream>
 #include <map>
 
+#include "common/paths.h"
 #include "common/sha256.h"
 #include "horizon/services.h"
 #include "horizon/table_service.h"
@@ -325,12 +326,12 @@ ServicePtr MakeCapsSu(std::shared_ptr<HostConfig> cfg) {
             if (!c.ReadInBuffer(picture, px, true) || px.size() < 1280 * 720 * 4) return c.Gap("SaveScreenShot without a 1280x720 picture");
             if (!cfg->album_root.empty()) {
                 std::error_code ec;
-                std::filesystem::create_directories(cfg->album_root, ec);
+                std::filesystem::create_directories(PathOf(cfg->album_root), ec);
                 char id[20];
                 std::snprintf(id, sizeof id, "%016llX", static_cast<unsigned long long>(c.client.program_id));
                 std::filesystem::path p;
-                for (u32 n = 1; p.empty() || std::filesystem::exists(p, ec); ++n) p = std::filesystem::path(cfg->album_root) / (std::string(id) + "-" + std::to_string(n) + ".png");
-                if (!WritePng(p, px, 1280, 720)) return c.Gap("SaveScreenShot: cannot write " + p.string());
+                for (u32 n = 1; p.empty() || std::filesystem::exists(p, ec); ++n) p = PathOf(cfg->album_root) / (std::string(id) + "-" + std::to_string(n) + ".png");
+                if (!WritePng(p, px, 1280, 720)) return c.Gap("SaveScreenShot: cannot write " + Utf8Of(p));
             }
             u8 entry[0x20] = {}; // ApplicationAlbumEntry: opaque to the game
             std::memcpy(entry + 0x10, &c.client.program_id, 8);

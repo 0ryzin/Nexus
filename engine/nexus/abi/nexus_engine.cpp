@@ -55,7 +55,8 @@ std::filesystem::path P(const std::string& utf8) { return std::filesystem::path(
 std::string S(const std::filesystem::path& p) { const auto u = p.u8string(); return std::string(u.begin(), u.end()); }
 
 struct Request {
-    std::string game, data_dir, title, applet;
+    std::string game, data_dir, title, applet, screenshot_dir;
+    std::vector<std::string> contents; // updates and add-ons for the game
     int volume = 100;
 };
 
@@ -82,6 +83,7 @@ public:
         w.Bool("suspended", suspended_);
         if (!code_.empty()) w.Str("code", code_);
         if (!message_.empty()) w.Str("message", message_);
+        if (!notes_.empty()) w.Str("notes", notes_); // files that could not be used
         w.Num("volume", volume_.load());
         w.Bool("shown", frames_ > 0);
         w.Bool("ready", frames_ > 0);
@@ -162,6 +164,7 @@ private:
             ++frames_;
         };
         runtime::Runtime rt(opt);
+        rt.config().album_root = req_.screenshot_dir.empty() ? S(own / "album") : req_.screenshot_dir;
 
         // the game: packaged content with the user's keys, an ExeFS folder or an NRO
         const fsys::path game = P(req_.game);
@@ -175,7 +178,12 @@ private:
             if (std::string e = keys.LoadText(text); !e.empty()) return Fail("keys", "prod.keys: " + e);
             if (ReadFile(data / "keys" / "title.keys", text))
                 if (std::string e = keys.LoadTitleKeysText(text); !e.empty()) return Fail("keys", "title.keys: " + e);
-            load_error = rt.LoadContent(fs::FileStorage::Open(S(game)), keys, S(game.filename()));
+            rt.UseFirmware(S(data / "nand" / "system" / "Contents" / "registered"), keys); // the user's, read only
+            std::vector<fs::StoragePtr> extra;
+            for (const std::string& f : req_.contents) extra.push_back(fs::FileStorage::Open(f));
+            load_error = rt.LoadContent(fs::FileStorage::Open(S(game)), keys, S(game.filename()), extra);
+            std::lock_guard<std::mutex> g(m_);
+            for (const std::string& n : rt.notes()) notes_ += (notes_.empty() ? "" : "\n") + n;
         } else if (ext == ".nro") {
             std::string bytes;
             if (!ReadFile(game, bytes)) return Fail("game", "cannot read " + S(game));
@@ -229,7 +237,7 @@ private:
     std::atomic<int> volume_{100};
     std::shared_ptr<audio::AudioCore> audio_;
     std::mutex m_;
-    std::string state_ = "starting", code_, message_;
+    std::string state_ = "starting", code_, message_, notes_;
     u64 program_id_ = 0;
 };
 
@@ -258,13 +266,15 @@ NEXUS_EXPORT const char* nexus_engine_info(void) {
 NEXUS_EXPORT int32_t nexus_engine_start(const char* json) {
     std::lock_guard<std::mutex> g(g_mutex);
     if (g_session && !g_session->Finished()) return -1;
-    abi::JsonObject o;
-    if (!json || !o.Parse(json)) return -2;
+    abi::JsonValue o;
+    if (!json || !abi::JsonParser::Parse(json, o) || o.type != abi::JsonValue::Object) return -2;
     Request r;
     r.game = o.Str("game");
     r.data_dir = o.Str("dataDir");
     r.title = o.Str("title");
     r.applet = o.Str("applet");
+    r.contents = o.Strings("contents");
+    r.screenshot_dir = o.Str("screenshotDir");
     r.volume = static_cast<int>(o.Num("volume", 100));
     if ((r.game.empty() && r.applet.empty()) || r.data_dir.empty()) return -2;
     g_session.reset(); // joins a finished session's thread

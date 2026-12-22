@@ -45,6 +45,11 @@ def ctr_enc(key, upper8_be, section_offset, data):
     e = Cipher(algorithms.AES(key), modes.CTR(iv)).encryptor()
     return e.update(data) + e.finalize()
 
+def ctr_enc_at(key, upper_le, offset, data):
+    """AES-CTR from any 16-byte aligned or unaligned offset."""
+    skip = offset % 16
+    return ctr_enc(key, upper_le[::-1], offset - skip, bytes(skip) + data)[skip:]
+
 def align(v, n): return (v + n - 1) // n * n
 
 def pfs0(files):
@@ -146,14 +151,84 @@ def ivfc_section(fs_blob, block_log2=14):
     hd = b"IVFC" + struct.pack("<III", 0x20000, 0x20, 7) + hdrs + bytes(0x20) + master
     return body, hd
 
-def make_nca(sections, program_id, rights_id=None, title_key=None):
-    """sections: list of (fs_type, hash_type, body, hash_data)."""
+def bucket(entries, fmt, end):
+    """A range table: one offset node, then the entry nodes (0x4000 bytes each)."""
+    size = struct.calcsize(fmt)
+    per = (0x4000 - 0x10) // size
+    sets = [entries[i:i + per] for i in range(0, len(entries), per)]
+    first = struct.pack("<IIQ", 0, len(sets), end) + b"".join(struct.pack("<Q", x[0][0]) for x in sets)
+    out = first.ljust(0x4000, b"\0")
+    for i, x in enumerate(sets):
+        stop = sets[i + 1][0][0] if i + 1 < len(sets) else end
+        out += (struct.pack("<IIQ", i, len(x), stop) + b"".join(struct.pack(fmt, *e) for e in x)).ljust(0x4000, b"\0")
+    return out
+def bucket_header(offset, table, count): return struct.pack("<QQ4sIII", offset, len(table), b"BKTR", 1, count, 0)
+
+def patch_section(old, new, hd, piece=0x200):
+    """The section `new` as an update of the section `old`: what `old` holds at the same place or
+    anywhere (found by its content) is referred to, the rest stored. Returns the data, its ranges and
+    the section header with its tables' places."""
+    where = {}
+    for i in range(0, len(old) - piece + 1, 0x10): where.setdefault(old[i:i + piece], i)
+    own = b""
+    moves = []
+    for i in range(0, len(new), piece):
+        c = new[i:i + piece]
+        src = where.get(c) if len(c) == piece else None
+        at, which = (src, 0) if src is not None else (len(own), 1)
+        if which: own += c + bytes(align(len(c), 0x10) - len(c))
+        if moves and moves[-1][2] == which and moves[-1][1] + (i - moves[-1][0]) == at: continue
+        moves.append((i, at, which))
+    return own, moves
+
+def lz4_store(data):
+    """An LZ4 block: runs of one byte as matches, everything else as literals."""
+    out = b""
+    i = 0
+    lit = b""
+    def length(n): return b"" if n < 15 else b"\xff" * ((n - 15) // 255) + bytes([(n - 15) % 255])
+    while i < len(data):
+        j = i
+        while j < len(data) and data[j] == data[i]: j += 1
+        run = j - i
+        if run >= 24 and len(data) - j >= 12:
+            lit += data[i:i + 1]
+            m = run - 1
+            out += bytes([min(len(lit), 15) << 4 | min(m - 4, 15)]) + length(len(lit)) + lit + b"\x01\x00" + length(m - 4)
+            lit = b""
+            i = j
+        else:
+            lit += data[i:j]
+            i = j
+    return out + bytes([min(len(lit), 15) << 4]) + length(len(lit)) + lit
+
+def compress_fs(blob, piece=0x4000):
+    """A file system image as pieces: zeros, LZ4 or plain; then the table. Returns (image, header)."""
+    data = b""
+    entries = []
+    for i in range(0, len(blob), piece):
+        c = blob[i:i + piece]
+        z = lz4_store(c)
+        if not any(c): entries.append((i, 0, 1, 0, 0, 0)); continue
+        body, kind = (z, 3) if len(z) < len(c) else (c, 0)
+        entries.append((i, len(data), kind, 0, 0, len(body)))
+        data += body + bytes(align(len(body), 0x10) - len(body))
+    table = bucket(entries, "<QQBbHI", len(blob))
+    at = align(len(data), 0x4000)
+    return data + bytes(at - len(data)) + table, bucket_header(at, table, len(entries)), len({e[2] for e in entries})
+
+class Patched:
+    """A section of an update (make_nca encrypts it): its own data in ranges of different generations."""
+    def __init__(self, own, moves, end): self.own, self.moves, self.end = own, moves, end
+
+def make_nca(sections, program_id, rights_id=None, title_key=None, content=0, compressed=None):
+    """sections: list of (fs_type, hash_type, body, hash_data); body: bytes or Patched."""
     key_area = [rnd(16) for _ in range(4)]
     ctr_key = title_key if rights_id else key_area[2]
     hdr = bytearray(0xC00)
     hdr[0x200:0x204] = b"NCA3"
     hdr[0x204] = 0      # distribution: download
-    hdr[0x205] = 0      # content type: program
+    hdr[0x205] = content
     hdr[0x206] = 2      # key generation (old field); the new field below is larger
     hdr[0x207] = 0      # key area key: application
     struct.pack_into("<Q", hdr, 0x210, program_id)
@@ -163,9 +238,35 @@ def make_nca(sections, program_id, rights_id=None, title_key=None):
     body = b""
     off = 0xC00
     for i, (fs_type, hash_type, sbody, hd) in enumerate(sections):
-        sbody = sbody + bytes(align(len(sbody), 0x200) - len(sbody))
         upper = rnd(8)                          # stored little-endian in the header, used big-endian
         fh = bytearray(0x200)
+        if compressed and i == compressed[0]: fh[0x178:0x198] = compressed[1]
+        if isinstance(sbody, Patched):
+            # ranges of 0x1230 bytes, each with a generation of its own; every fifth is not encrypted
+            p = sbody
+            own = p.own + bytes(align(len(p.own), 0x4000) - len(p.own))
+            t1 = bucket(p.moves, "<QQI", p.end)
+            total = len(own) + len(t1)
+            ranges = [(o, 1 if k % 5 == 4 else 0, 0, 0, 0, 1000 + k) for k, o in enumerate(range(0, total, 0x1230))]
+            t2 = bucket(ranges, "<QBBBBI", total)
+            enc = b""
+            for k, r in enumerate(ranges):
+                chunk = own[r[0]:r[0] + 0x1230] if r[0] < len(own) else b""
+                enc += chunk if r[1] else ctr_enc_at(ctr_key, struct.pack("<I", r[5]) + upper[4:], off + r[0], chunk)
+            sbody_enc = enc + ctr_enc(ctr_key, upper[::-1], off + len(own), t1 + t2)
+            fh[0x100:0x120] = bucket_header(len(own), t1, len(p.moves))
+            fh[0x120:0x140] = bucket_header(len(own) + len(t1), t2, len(ranges))
+            struct.pack_into("<H", fh, 0, 2)
+            fh[2], fh[3], fh[4] = fs_type, hash_type, 4
+            fh[8:8 + len(hd)] = hd
+            fh[0x140:0x148] = upper
+            hdr[0x400 + 0x200 * i:0x600 + 0x200 * i] = fh
+            struct.pack_into("<II", hdr, 0x240 + 0x10 * i, off // 0x200, (off + len(sbody_enc)) // 0x200)
+            hdr[0x280 + 0x20 * i:0x2A0 + 0x20 * i] = hashlib.sha256(bytes(fh)).digest()
+            body += sbody_enc
+            off += len(sbody_enc)
+            continue
+        sbody = sbody + bytes(align(len(sbody), 0x200) - len(sbody))
         struct.pack_into("<H", fh, 0, 2)
         fh[2] = fs_type
         fh[3] = hash_type
@@ -206,4 +307,41 @@ nca_name = hashlib.sha256(nca2).hexdigest()[:32] + ".nca"
 nsp = pfs0([(nca_name, nca2), (rights.hex() + ".tik", bytes(tik))])
 open(os.path.join(a.out, "game.nsp"), "wb").write(nsp)
 open(os.path.join(a.out, "test.title.keys"), "w").write("")
+
+# ---- an update of game.nsp: a changed ExeFS, and a RomFS merged from the original's and its own data
+rom2 = romfs({"/hello.txt": b"hello from the update\n", "/data/numbers.bin": bytes(range(256)) * 70 + b"longer now" * 300, "/data/empty": b"",
+              "/more/deeper/leaf.txt": b"leaf\n", "/more/note.txt": b"note\n", "/new.bin": bytes(rng.randrange(256) for _ in range(50000))})
+s1n, hdn = ivfc_section(rom2)
+own, moves = patch_section(s1[0], s1n, hdn)
+assert any(m[2] == 0 for m in moves) and any(m[2] == 1 for m in moves) and len(own) < len(s1n)
+exefs2 = pfs0(exefs_files + [("update.txt", b"from the update\n")])
+def meta(title, version, kind): # a meta archive: a PFS0 with one .cnmt
+    return make_nca([(1, 2) + sha_section(pfs0([("x.cnmt", struct.pack("<QIBBHII", title, version, kind, 0, 0, 0, 0).ljust(0x20, b"\0"))]))], title, content=1)
+def control(name, version):
+    nacp = bytearray(0x4000)
+    nacp[0:len(name)] = name
+    nacp[0x3060:0x3060 + len(version)] = version
+    return make_nca([(0, 3) + ivfc_section(romfs({"/control.nacp": bytes(nacp)}))], pid, content=2)
+def package(files): return pfs0([(hashlib.sha256(f).hexdigest()[:32] + (".cnmt.nca" if k == 0 else ".nca"), f) for k, f in enumerate(files)])
+upd = make_nca([(1, 2) + sha_section(exefs2), (0, 3, Patched(own, moves, len(s1n)), hdn)], pid)
+open(os.path.join(a.out, "base.nsp"), "wb").write(package([meta(pid, 0, 0x80), nca, control(b"Game", b"1.0.0")]))
+open(os.path.join(a.out, "update.nsp"), "wb").write(package([meta(pid + 0x800, 0x20000, 0x81), upd, control(b"Game", b"1.2.0")]))
+open(os.path.join(a.out, "old_update.nsp"), "wb").write(package([meta(pid + 0x800, 0x10000, 0x81), upd, control(b"Game", b"1.1.0")]))
+open(os.path.join(a.out, "addon.nsp"), "wb").write(package([meta(pid + 0x1003, 0, 0x82), make_nca([(0, 3) + ivfc_section(romfs({"/extra.txt": b"an add-on\n"}))], pid + 0x1003, content=5)]))
+# ---- a compressed RomFS (zeros, LZ4 and plain pieces)
+big = romfs({"/zeros.bin": bytes(70000), "/runs.bin": b"".join(bytes([k]) * 700 for k in range(100)), "/noise.bin": bytes(rng.randrange(256) for _ in range(40000))})
+packed, chead, kinds = compress_fs(big)
+assert kinds == 3
+open(os.path.join(a.out, "compressed.nca"), "wb").write(make_nca([(1, 2) + s0, (0, 3) + ivfc_section(packed)], pid, compressed=(1, chead)))
+# ---- a firmware folder: a font archive (a made-up font file) and the version archive
+fw = os.path.join(a.out, "registered")
+os.makedirs(os.path.join(fw, "split.nca"), exist_ok=True)
+font = b"\0\1\0\0" + rnd(0x3FC)
+key = rnd(4)
+bfttf = bytes(b ^ key[k & 3] for k, b in enumerate(b"\x7f\x9a\x02\x18" + struct.pack(">I", len(font)) + font))
+open(os.path.join(a.out, "font.ttf"), "wb").write(font)
+open(os.path.join(fw, "a.nca"), "wb").write(make_nca([(0, 3) + ivfc_section(romfs({"/nintendo_udsg-r_std_003.bfttf": bfttf}))], 0x0100000000000811, content=4))
+ver = make_nca([(0, 3) + ivfc_section(romfs({"/file": bytes([17, 0, 1]).ljust(0x100, b"\0")}))], 0x0100000000000809, content=4)
+open(os.path.join(fw, "split.nca", "00"), "wb").write(ver[:5000])
+open(os.path.join(fw, "split.nca", "01"), "wb").write(ver[5000:])
 print("%s: program.nca %d bytes, game.nsp %d bytes (synthetic keys)" % (a.out, len(nca), len(nsp)))

@@ -4,7 +4,7 @@
 // (.nca, .nsp, .xci) decrypted with the user's own keys file (--keys prod.keys, optionally
 // --title-keys title.keys). Prints the guest's debug output (svcOutputDebugString) and why the run
 // ended. Keys are only read, never printed.
-// Usage: nexus_run <file.nro | exefs-dir | file.nca/.nsp/.xci> [--keys F] [--title-keys F] [--sd DIR] [--saves DIR] [--trace] [--stats]
+// Usage: nexus_run <file.nro | exefs-dir | file.nca/.nsp/.xci> [--keys F] [--title-keys F] [--extra UPDATE-OR-ADDON]... [--firmware DIR] [--sd DIR] [--saves DIR] [--trace] [--stats]
 //                  [--seed N] [--max-instructions N] [--aarch32] [--jit] [--sd DIR] [--saves DIR]
 //                  [--vulkan] [--frames DIR]
 // --vulkan draws with NEXUS's Vulkan renderer (NEXUS_VK_DEVICE picks a device by name); without it
@@ -59,12 +59,13 @@ void WriteFrame(const std::string& dir, const nexus::horizon::PresentedFrame& f)
 int main(int argc, char** argv) {
     bool aarch32 = false;
     if (argc < 2) {
-        std::fprintf(stderr, "usage: nexus_run <file.nro | exefs-dir | file.nca/.nsp/.xci> [--keys F] [--title-keys F] [--sd DIR] [--saves DIR] [--trace] [--stats] [--seed N] [--max-instructions N] [--aarch32] [--jit] [--vulkan] [--frames DIR] [--window]\n");
+        std::fprintf(stderr, "usage: nexus_run <file.nro | exefs-dir | file.nca/.nsp/.xci> [--keys F] [--title-keys F] [--extra UPDATE-OR-ADDON]... [--firmware DIR] [--sd DIR] [--saves DIR] [--trace] [--stats] [--seed N] [--max-instructions N] [--aarch32] [--jit] [--vulkan] [--frames DIR] [--window]\n");
         return 2;
     }
     bool trace = false, stats = false, vulkan = false, show = false;
     std::string frames_dir;
-    std::string keys_path, title_keys_path;
+    std::string keys_path, title_keys_path, firmware_dir;
+    std::vector<std::string> extra_paths;
     nexus::runtime::LaunchOptions opt;
     unsigned long long max = 2'000'000'000ull;
     for (int i = 2; i < argc; ++i) {
@@ -78,6 +79,8 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--sd") && i + 1 < argc) opt.sd_root = argv[++i];
         else if (!std::strcmp(argv[i], "--saves") && i + 1 < argc) opt.save_root = argv[++i];
         else if (!std::strcmp(argv[i], "--title-keys") && i + 1 < argc) title_keys_path = argv[++i];
+        else if (!std::strcmp(argv[i], "--extra") && i + 1 < argc) extra_paths.push_back(argv[++i]);
+        else if (!std::strcmp(argv[i], "--firmware") && i + 1 < argc) firmware_dir = argv[++i];
         else if (!std::strcmp(argv[i], "--vulkan")) vulkan = true;
         else if (!std::strcmp(argv[i], "--frames") && i + 1 < argc) frames_dir = argv[++i];
         else if (!std::strcmp(argv[i], "--window")) show = true;
@@ -179,7 +182,13 @@ int main(int argc, char** argv) {
         }
     }
     std::string load_error;
-    if (content) load_error = rt.LoadContent(nexus::fs::FileStorage::Open(argv[1]), keys, "");
+    if (content) {
+        if (!firmware_dir.empty()) std::fprintf(stderr, "nexus_run: %zu firmware archives\n", rt.UseFirmware(firmware_dir, keys));
+        std::vector<nexus::fs::StoragePtr> extra;
+        for (const auto& p : extra_paths) extra.push_back(nexus::fs::FileStorage::Open(p));
+        load_error = rt.LoadContent(nexus::fs::FileStorage::Open(argv[1]), keys, "", extra);
+        for (const auto& n : rt.notes()) std::fprintf(stderr, "nexus_run: %s\n", n.c_str());
+    }
     else load_error = exefs ? rt.LoadExeFs(files, "") : rt.LoadNro(bytes, argv[1], aarch32);
     if (const std::string& e = load_error; !e.empty()) { std::fprintf(stderr, "load failed: %s\n", e.c_str()); return 2; }
     const auto r = rt.Run(max);

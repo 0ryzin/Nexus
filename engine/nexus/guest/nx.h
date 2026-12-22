@@ -54,6 +54,16 @@ Result svcGetInfo(u64* out, u32 type, Handle h, u64 sub);
 Result svcWaitForAddress(u32* addr, u32 type, s32 value, s64 timeout);
 Result svcSignalToAddress(u32* addr, u32 type, s32 value, s32 count);
 Result svcCreateEvent(Handle* writable, Handle* readable);
+Result svcSetMemoryAttribute(uptr addr, uptr size, u32 mask, u32 value);
+Result svcMapPhysicalMemory(uptr addr, uptr size);
+Result svcUnmapPhysicalMemory(uptr addr, uptr size);
+Result svcGetResourceLimitLimitValue(u64* out, Handle limit, u32 which);
+Result svcGetResourceLimitCurrentValue(u64* out, Handle limit, u32 which);
+Result svcSetThreadActivity(Handle h, u32 paused);
+Result svcGetThreadContext3(void* context, Handle h); // 0x320 bytes
+Result svcMapTransferMemory(Handle h, uptr addr, uptr size, u32 perm);
+Result svcUnmapTransferMemory(Handle h, uptr addr, uptr size);
+Result svcSendSyncRequestWithUserBuffer(void* buffer, uptr size, Handle session);
 
 #define CUR_PROCESS 0xFFFF8001u
 #define CUR_THREAD 0xFFFF8000u

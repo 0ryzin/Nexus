@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "common/sha256.h"
+#include "fs/bucket_tree.h"
 
 namespace nexus::fs {
 
@@ -68,7 +69,8 @@ std::string Nca::Open(StoragePtr file, const KeySet& keys) {
         } else {
             return "NCA section " + std::to_string(i) + " hash type " + std::to_string(s.hash_type) + " is not implemented in NEXUS";
         }
-        if (s.fs_offset > s.size || s.fs_size > s.size - s.fs_offset) return "NCA section " + std::to_string(i) + ": file system outside the section";
+        // (an update's file system lies in the merged section, which is larger than what it stores itself)
+        if (s.encryption != 4 && (s.fs_offset > s.size || s.fs_size > s.size - s.fs_offset)) return "NCA section " + std::to_string(i) + ": file system outside the section";
     }
     // section key
     if (has_rights_) {
@@ -104,13 +106,48 @@ StoragePtr Nca::Decrypted(int i) const {
     return nullptr;
 }
 
-std::string Nca::OpenFs(int i, StoragePtr& out) const {
+std::string Nca::Section(int i, const Nca* original, StoragePtr& out) const {
+    const NcaSection& s = sections_[i];
+    const std::string name = "NCA section " + std::to_string(i);
+    if (s.encryption != 1 && s.encryption != 3 && s.encryption != 4) return name + " encryption type " + std::to_string(s.encryption) + " is not implemented in NEXUS";
+    if (Get<u64>(fs_headers_[i].data() + 0x148 + 8)) return name + " is sparse (part of its data is only in the online shop's version), which is not implemented in NEXUS";
+    if (s.encryption != 4) {
+        out = Decrypted(i);
+        return out ? "" : name + " unreadable";
+    }
+    // an update: its own data with changing counters, then the ranges that say what comes from where
+    StoragePtr raw = Sub(file_, s.offset, s.size);
+    BucketTable indirect, counters;
+    if (std::string e = indirect.Parse(fs_headers_[i].data() + 0x100); !e.empty()) return name + ": " + e;
+    if (std::string e = counters.Parse(fs_headers_[i].data() + 0x120); !e.empty()) return name + ": " + e;
+    std::array<u8, 8> up;
+    for (size_t k = 0; k < 8; ++k) up[k] = s.upper_iv[7 - k];
+    auto plain = std::make_shared<AesCtrStorage>(raw, ctr_key_, up, s.offset); // the tables themselves
+    StoragePtr t1 = Sub(plain, counters.offset, counters.size), t2 = Sub(plain, indirect.offset, indirect.size), own;
+    if (!raw || !t1 || !t2 || !counters.size || !indirect.size) return name + ": an update without its tables";
+    if (std::string e = OpenAesCtrEx(raw, *t1, counters.entries, ctr_key_, s.upper_iv, s.offset, own); !e.empty()) return name + ": " + e;
+    if (!original || !original->sections_[i].present) return name + " is a game update, which needs the original game";
+    StoragePtr base;
+    if (std::string e = original->Section(i, nullptr, base); !e.empty()) return "the original game's " + e;
+    if (std::string e = OpenIndirect(base, own, *t2, indirect.entries, out); !e.empty()) return name + ": " + e;
+    return "";
+}
+
+std::string Nca::OpenFs(int i, StoragePtr& out, const Nca* original) const {
     if (i < 0 || i > 3 || !sections_[i].present) return "NCA section " + std::to_string(i) + " is absent";
     const NcaSection& s = sections_[i];
-    if (s.encryption != 1 && s.encryption != 3)
-        return "NCA section encryption type " + std::to_string(s.encryption) + (s.encryption == 4 ? " (update/BKTR)" : "") + " is not implemented in NEXUS";
-    out = Sub(Decrypted(i), s.fs_offset, s.fs_size);
-    return out ? "" : "NCA section " + std::to_string(i) + " unreadable";
+    StoragePtr whole;
+    if (std::string e = Section(i, original, whole); !e.empty()) return e;
+    out = Sub(whole, s.fs_offset, s.fs_size);
+    if (!out) return "NCA section " + std::to_string(i) + (s.encryption == 4 ? ": file system outside the section" : " unreadable");
+    BucketTable compressed;
+    if (std::string e = compressed.Parse(fs_headers_[i].data() + 0x178); !e.empty()) return "NCA section " + std::to_string(i) + ": " + e;
+    if (compressed.size) {
+        StoragePtr table = Sub(out, compressed.offset, compressed.size), data = out;
+        if (!table) return "NCA section " + std::to_string(i) + ": its compression table is outside it";
+        if (std::string e = OpenCompressed(data, *table, compressed.entries, out); !e.empty()) return "NCA section " + std::to_string(i) + ": " + e;
+    }
+    return "";
 }
 
 std::string Nca::VerifyPfs0Section(int i) const {

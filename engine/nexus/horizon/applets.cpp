@@ -212,7 +212,7 @@ struct Applet : std::enable_shared_from_this<Applet> {
     static std::vector<u8> TextBytes(const std::string& s, size_t head, size_t size) { // UTF-16 after `head` bytes
         std::vector<u8> b(head + size, 0);
         const auto u = ToUtf16(s);
-        std::memcpy(b.data() + head, u.data(), std::min(u.size() * 2, size - 2));
+        if (!u.empty()) std::memcpy(b.data() + head, u.data(), std::min(u.size() * 2, size - 2));
         return b;
     }
     void Answered(const DialogAnswer& a) {

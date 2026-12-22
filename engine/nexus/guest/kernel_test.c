@@ -162,6 +162,9 @@ static void worker(void* arg) {
         w->progress = 1;
         mutex_unlock(w->mutex);
         break;
+    case 6: // counts for ever, until told to stop
+        while (!*(volatile u32*)w->addr) ++w->progress;
+        break;
     case 4: // address arbitration: wait while *addr == 0
         w->result = svcWaitForAddress(w->addr, 2 /* WaitIfEqual */, 0, -1);
         w->progress = *w->addr;
@@ -445,6 +448,80 @@ int nx_main(Handle main_thread) {
     CHECK(svcCloseHandle(shm) == 0 && svcCloseHandle(res) == 0 && svcCloseHandle(hid) == 0, "close hid handles", 0, 0);
 
     CHECK(svcCloseHandle(rng) == 0 && svcCloseHandle(sm) == 0, "close service sessions", 0, 0);
+
+    // ---- memory attributes, the program's own physical memory ----
+    CHECK(svcSetMemoryAttribute((uptr)heap_region, 0x1000, 8, 8) == 0, "SetMemoryAttribute: uncached", 0, 0);
+    MemoryInfo ami; u32 api = 0;
+    svcQueryMemory(&ami, &api, heap_region);
+    CHECK(ami.attr == 8 && ami.size == 0x1000, "QueryMemory shows the attribute", ami.attr, ami.size);
+    CHECK(svcSetMemoryAttribute((uptr)heap_region, 0x1000, 8, 0) == 0 && svcSetMemoryAttribute((uptr)heap_region, 0x1000, 0, 8) == 0xE801, "and it is taken back; a value outside the mask: InvalidCombination", 0, 0);
+    u64 resource = 0, used0 = 0, alias_region = 0;
+    svcGetInfo(&resource, 16, CUR_PROCESS, 0);
+    svcGetInfo(&used0, 17, CUR_PROCESS, 0);
+    svcGetInfo(&alias_region, 2, CUR_PROCESS, 0);
+    const uptr pm = (uptr)alias_region + 0x200000;
+    if (resource) { // (an ExeFS whose NPDM asks for one)
+        r = svcMapPhysicalMemory(pm + 0x1000, 0x1000);
+        volatile u32* q = (volatile u32*)(pm + 0x1000);
+        if (r == 0) *q = 77;
+        r |= svcMapPhysicalMemory(pm, 0x4000); // the page in the middle stays
+        u64 used = 0;
+        svcGetInfo(&used, 17, CUR_PROCESS, 0);
+        CHECK(r == 0 && *q == 77 && *(volatile u32*)(pm + 0x3000) == 0 && used == used0 + 0x4000, "MapPhysicalMemory around a mapped page", r, used);
+        r = svcUnmapPhysicalMemory(pm, 0x4000);
+        svcQueryMemory(&ami, &api, pm);
+        CHECK(r == 0 && ami.type == 0 && svcMapPhysicalMemory(pm, (uptr)resource + 0x1000) == 0xCE01, "UnmapPhysicalMemory; more than the resource: OutOfResource", r, ami.type);
+    } else {
+        CHECK(svcMapPhysicalMemory(pm, 0x1000) == 0xFA01, "MapPhysicalMemory without a system resource: InvalidState", 0, 0);
+        CHECK(svcUnmapPhysicalMemory(pm, 0x1000) == 0xFA01, "UnmapPhysicalMemory likewise", 0, 0);
+    }
+    // ---- pausing a thread, its context, its run time ----
+    static u32 stop;
+    Work p1; memset(&p1, 0, sizeof p1);
+    p1.kind = 6; p1.addr = &stop;
+    Handle tp = start_worker(&p1, 1);
+    svcSleepThread(2000000);
+    CHECK(svcSetThreadActivity(tp, 1) == 0 && svcSetThreadActivity(tp, 1) == 0xFA01, "SetThreadActivity: paused, once", 0, 0);
+    const u32 seen = *(volatile u32*)&p1.progress;
+    static u64 context[0x320 / 8];
+    r = svcGetThreadContext3(context, tp);
+    svcSleepThread(2000000);
+    CHECK(seen && *(volatile u32*)&p1.progress == seen, "a paused thread does not run", seen, p1.progress);
+    CHECK(r == 0 && (uptr)context[0x100 / 8] >= (uptr)&worker && (uptr)context[0x100 / 8] < (uptr)&worker + 0x1000, "GetThreadContext3: its pc is in its function", r, context[0x100 / 8]);
+    u64 ticks = 0, idle = 0;
+    CHECK(svcGetInfo(&ticks, 25, tp, ~0ull) == 0 && ticks > 1000 && svcGetInfo(&idle, 10, 0, 3) == 0 && idle > ticks, "ThreadTickCount and IdleTickCount", ticks, idle);
+    CHECK(svcSetThreadActivity(tp, 0) == 0 && svcSetThreadActivity(CUR_THREAD, 1) == 0xF401, "resumed; pausing oneself: Busy", 0, 0);
+    svcSleepThread(1000000);
+    const int ran = *(volatile u32*)&p1.progress != seen;
+    stop = 1;
+    svcWaitSynchronization(&idx, &tp, 1, -1);
+    CHECK(ran, "and it runs again", p1.progress, seen);
+    // ---- resource limits, other information ----
+    u64 rl = 0, lim = 0, cur = 0;
+    r = svcGetInfo(&rl, 9, 0, 0);
+    r |= svcGetResourceLimitLimitValue(&lim, (Handle)rl, 1) | svcGetResourceLimitCurrentValue(&cur, (Handle)rl, 1);
+    CHECK(r == 0 && lim == 800 && cur >= 1 && cur < 20, "the limit and number of threads", lim, cur);
+    u64 excc = 0, app = 0;
+    CHECK(svcGetInfo(&excc, 20, CUR_PROCESS, 0) == 0 && excc && *(volatile u32*)(uptr)excc == 0 && svcGetInfo(&app, 23, CUR_PROCESS, 0) == 0 && app == 1, "exception context, application flag", excc, app);
+    // ---- transfer memory mapped by its owner ----
+    u8* lent = (u8*)(((uptr)alloc(0x3000) + 0xFFF) & ~(uptr)0xFFF);
+    lent[5] = 9;
+    Handle tm = 0;
+    const uptr tm_at = at + 0x80000;
+    r = svcCreateTransferMemory(&tm, (uptr)lent, 0x1000, 0);
+    CHECK(r == 0 && svcMapTransferMemory(tm, tm_at, 0x1000, 1) == 0xFA01 && svcMapTransferMemory(tm, tm_at, 0x1000, 0) == 0 && ((volatile u8*)tm_at)[5] == 9, "MapTransferMemory: the lent bytes", r, 0);
+    svcQueryMemory(&ami, &api, tm_at);
+    CHECK(ami.type == 0xD && svcUnmapTransferMemory(tm, tm_at, 0x1000) == 0 && svcCloseHandle(tm) == 0 && lent[5] == 9, "its state, UnmapTransferMemory", ami.type, 0);
+    // ---- a request in a buffer of the program's own ----
+    Handle sm2 = 0;
+    u32* ub = (u32*)lent;
+    memset(ub, 0, 0x1000);
+    ub[0] = 5; ub[1] = 10; // QueryPointerBufferSize, a control request
+    ub[4] = 0x49434653; ub[6] = 3;
+    svcConnectToNamedPort(&sm2, "sm:");
+    r = svcSendSyncRequestWithUserBuffer(ub, 0x1000, sm2);
+    CHECK(r == 0 && ub[4] == 0x4F434653 && ub[6] == 0 && (u16)ub[8] == 0x8000, "SendSyncRequestWithUserBuffer", r, ub[8]);
+    svcCloseHandle(sm2);
 
     const u64 t2 = svcGetSystemTick();
     CHECK(t2 > t1, "GetSystemTick is monotonic", t1, t2);

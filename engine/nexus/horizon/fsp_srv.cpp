@@ -21,6 +21,7 @@
 #include <set>
 #include <system_error>
 
+#include "common/paths.h"
 #include "horizon/host_fs.h"
 #include "horizon/services.h"
 #include "kernel/process.h"
@@ -316,8 +317,8 @@ public:
         case 18: { // OpenSdCardFileSystem -> IFileSystem
             if (cfg_->sd_root.empty()) return c.Gap("no SD card folder configured");
             std::error_code ec;
-            stdfs::create_directories(cfg_->sd_root, ec);
-            c.out_objects.push_back(std::make_shared<IFileSystem>(std::make_shared<HostFileSystem>(cfg_->sd_root), nullptr, "fsp-srv:IFileSystem(sdcard)"));
+            stdfs::create_directories(PathOf(cfg_->sd_root), ec);
+            c.out_objects.push_back(std::make_shared<IFileSystem>(std::make_shared<HostFileSystem>(PathOf(cfg_->sd_root)), nullptr, "fsp-srv:IFileSystem(sdcard)"));
             return kOk;
         }
         case 22: { // CreateSaveDataFileSystem(SaveDataAttribute 0x40, SaveDataCreationInfo 0x40, SaveDataMetaInfo 0x10)
@@ -332,7 +333,7 @@ public:
             if (stdfs::exists(dir / "committed", ec)) { c.result = R::PathAlreadyExists; return kOk; }
             stdfs::create_directories(dir / "committed", ec);
             if (ec) { c.result = R::NotEnoughFreeSpaceSdCard; return kOk; }
-            c.kernel.Trace("fsp-srv: created save data " + dir.string());
+            c.kernel.Trace("fsp-srv: created save data " + Utf8Of(dir));
             return kOk;
         }
         case 51: { // OpenSaveDataFileSystem(u8 space, pad[7], SaveDataAttribute) -> IFileSystem
@@ -345,7 +346,7 @@ public:
             // an interrupted commit: "committed" was moved away but the new one not yet in place
             if (!stdfs::exists(dir / "committed", ec) && stdfs::exists(dir / "previous", ec)) stdfs::rename(dir / "previous", dir / "committed", ec);
             if (!stdfs::is_directory(dir / "committed", ec)) { c.result = R::TargetNotFound; return kOk; }
-            const std::string key = dir.string();
+            const std::string key = Utf8Of(dir);
             if (cfg_->open_saves.count(key)) { c.result = R::TargetLocked; return kOk; }
             stdfs::remove_all(dir / "working", ec);
             stdfs::copy(dir / "committed", dir / "working", stdfs::copy_options::recursive, ec);
@@ -401,7 +402,7 @@ private:
         u16 index;
         std::memcpy(&index, attr + 34, 2);
         if (app == 0) app = c.client.program_id; // the current application's save data
-        out = SaveDataPath(*cfg_, space, app, uid, sys, attr[32], index);
+        out = PathOf(SaveDataPath(*cfg_, space, app, uid, sys, attr[32], index));
         return true;
     }
     std::shared_ptr<HostConfig> cfg_;
@@ -413,7 +414,7 @@ private:
 std::string SaveDataPath(const HostConfig& cfg, u8 space, u64 app, const u64 uid[2], u64 system_id, u8 type, u16 index) {
     char leaf[96];
     std::snprintf(leaf, sizeof leaf, "%u_%s%s_%s_%u", type, Hex64(uid[1]).c_str(), Hex64(uid[0]).c_str(), Hex64(system_id).c_str(), index);
-    return (stdfs::path(cfg.save_root) / std::to_string(space) / Hex64(app) / leaf).string();
+    return Utf8Of(PathOf(cfg.save_root) / std::to_string(space) / Hex64(app) / leaf);
 }
 
 std::shared_ptr<kernel::ServiceObject> MakeFspSrv(std::shared_ptr<HostConfig> cfg) { return std::make_shared<FspSrv>(std::move(cfg)); }

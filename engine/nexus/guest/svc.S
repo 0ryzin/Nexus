@@ -62,6 +62,16 @@ SVC_PLAIN svcOutputDebugString, 0x27
 SVC_OUT1  svcGetInfo, 0x29, "str x1,"
 SVC_PLAIN svcWaitForAddress, 0x34
 SVC_PLAIN svcSignalToAddress, 0x35
+SVC_PLAIN svcSetMemoryAttribute, 0x03
+SVC_PLAIN svcSendSyncRequestWithUserBuffer, 0x22
+SVC_PLAIN svcMapPhysicalMemory, 0x2C
+SVC_PLAIN svcUnmapPhysicalMemory, 0x2D
+SVC_PLAIN svcSetThreadActivity, 0x32
+SVC_PLAIN svcGetThreadContext3, 0x33
+SVC_PLAIN svcMapTransferMemory, 0x51
+SVC_PLAIN svcUnmapTransferMemory, 0x52
+SVC_OUT1  svcGetResourceLimitLimitValue, 0x30, "str x1,"
+SVC_OUT1  svcGetResourceLimitCurrentValue, 0x31, "str x1,"
     .global svcCreateEvent          // (u32* writable, u32* readable)
 svcCreateEvent:
     stp     x0, x1, [sp, #-16]!

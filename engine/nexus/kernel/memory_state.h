@@ -34,6 +34,7 @@ constexpr u32 Inaccessible = 0x00000010;
 constexpr u32 FlagCanReprotect = 1u << 8;
 constexpr u32 FlagCanAlias = 1u << 15;
 constexpr u32 FlagCanTransfer = 1u << 17;
+constexpr u32 FlagCanChangeAttribute = 1u << 24;
 
 // MemoryAttribute bits
 constexpr u32 AttrLocked = 1u << 0;

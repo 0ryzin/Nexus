@@ -14,6 +14,7 @@
 #include <functional>
 
 #include "horizon/services.h"
+#include "runtime/content.h"
 #include "kernel/kernel.h"
 
 namespace nexus::runtime {
@@ -51,7 +52,15 @@ public:
     // are added to `keys`; the program NCA is the one launched) or an XCI (its secure partition).
     // The program's ExeFS (section 0) goes through LoadExeFs; its RomFS (section 1), if any, is
     // kept for the file-system services (romfs()). "" on success.
-    std::string LoadContent(fs::StoragePtr file, fs::KeySet& keys, const std::string& name);
+    // `extra`: the game's updates and add-ons (runtime/content.h).
+    std::string LoadContent(fs::StoragePtr file, fs::KeySet& keys, const std::string& name, const std::vector<fs::StoragePtr>& extra = {});
+    // The user's installed firmware, for the shared fonts, system data and the system version; before a
+    // game is started. The number of archives that could be opened.
+    size_t UseFirmware(const std::string& registered_folder, const fs::KeySet& keys);
+    // What services present to the game (console state, dialogs, folders); to be set before running.
+    horizon::HostConfig& config() { return *cfg_; }
+    // Files given to LoadContent that could not be used, and why.
+    const std::vector<std::string>& notes() const { return notes_; }
     fs::StoragePtr romfs() const { return romfs_; }
     kernel::RunResult Run(u64 max_instructions) { return kernel_->Run(max_instructions); }
 
@@ -67,6 +76,10 @@ private:
     std::unique_ptr<kernel::Kernel> kernel_;
     std::shared_ptr<kernel::Process> process_;
     fs::StoragePtr romfs_;
+    std::shared_ptr<horizon::HostConfig> cfg_;
+    std::map<u64, fs::StoragePtr> add_ons_;
+    Firmware firmware_;
+    std::vector<std::string> notes_;
 };
 
 } // namespace nexus::runtime

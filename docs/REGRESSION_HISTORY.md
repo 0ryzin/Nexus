@@ -16,6 +16,14 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+- **The Windows job failed after the audio renderer was added** (22 Dec 2026, `bf84d74`).
+  - **Likely cause:** `tests/test_audren.cpp` used `M_PI`, which the Windows headers do not define. The
+    log cannot be read from the workspace, so this is inferred from the source.
+  - **Fix:** `std::numbers::pi`. The job now also reports its first errors as annotations.
+  - **Recognise:** only `windows` fails, in the build step.
+- **An empty string sent to a library applet copied from a null pointer** (22 Dec 2026, found by UBSan,
+  `horizon/applets.cpp`). Fixed; `test_services.c` covers it under ASan+UBSan.
+
 - **deko3d's own command streams stopped the GPU** (found 22 Dec 2026 by building deko3d for the
   host and running it on NEXUS's GPU; all fixed in `361b850`, before any release).
   - **Causes:**
