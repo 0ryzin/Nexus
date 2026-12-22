@@ -26,6 +26,9 @@ struct LaunchOptions {
     std::string save_root; // host folder for save data ("" = none); keep separate from the production engine's saves
     gpu::Renderer* renderer = nullptr;                          // where draws go (none: draws stop with a gap)
     std::function<void(const horizon::PresentedFrame&)> present; // each frame the display shows
+    std::shared_ptr<audio::AudioCore> audio;                     // where guest audio goes (none: audio outputs are gaps)
+    // Controller input for the connected npad (see horizon::HostConfig::input).
+    std::function<void(u64& buttons, i32 sticks[4])> input;
 };
 
 class Runtime {

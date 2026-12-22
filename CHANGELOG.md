@@ -47,6 +47,10 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   when its bytes in the game's memory change, including when the game draws into it. On the
   software driver used for testing, a draw that samples a 4 MiB texture went from about 4.6 ms to
   about 1.1 ms.
+- **NEXUS's engine has sound output.** Programs that use the Switch's simple audio output now
+  play through PulseAudio or PipeWire (including on the Steam Deck), ALSA, or Windows' own audio
+  system. Sound is timed by the emulated console's clock. Not yet tried on a machine with real
+  speakers, and the audio renderer that most games use is still to come.
 - **Smooth lines, stencil textures and smooth scaling copies.** Antialiased lines, shaders reading
   the stencil part of a depth buffer, and scaled surface copies with smoothing (bilinear) now
   work. Antialiased points are still not supported.

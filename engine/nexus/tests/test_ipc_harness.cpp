@@ -18,6 +18,7 @@
 #include "kernel/event.h"
 #include "kernel/kernel.h"
 #include "kernel/memory_state.h"
+#include "audio/core.h"
 #include "gpu/vk/presenter.h"
 #include "gpu/vk/renderer.h"
 #include "host/window.h"
@@ -145,6 +146,7 @@ struct World {
     std::filesystem::path dir;
     std::shared_ptr<horizon::HostConfig> cfg;
     std::vector<horizon::PresentedFrame> frames; // what vi showed
+    audio::CaptureSink* audio_sink = nullptr;     // what the audio core sent to the host
     World() {
         // a private scratch folder for the SD card and save data
         dir = std::filesystem::temp_directory_path() / ("nexus-ipc-test-" + std::to_string(reinterpret_cast<uintptr_t>(this)));
@@ -158,6 +160,11 @@ struct World {
         for (size_t i = 0; i < rom.size(); ++i) rom[i] = static_cast<u8>(i * 13 + 5);
         auto rom_storage = std::make_shared<fs::MemoryStorage>(std::move(rom));
         cfg->romfs = [rom_storage](u64 program_id) -> fs::StoragePtr { return program_id == 0x0100000000001234ull ? rom_storage : nullptr; };
+        {
+            auto sink = std::make_unique<audio::CaptureSink>();
+            audio_sink = sink.get();
+            cfg->audio = std::make_shared<audio::AudioCore>(std::move(sink));
+        }
         cfg->present = [this](const horizon::PresentedFrame& f) {
             frames.push_back(f);
             if (g_presenter) ShowInWindow(f);
@@ -268,6 +275,13 @@ int nx_frame(u64 i, u64* layer, u32* w, u32* h, u32* layout, u32* pitch, u8* fir
     return 1;
 }
 void nx_advance_ms(u64 ms) { g->k.AdvanceTime(ms * 19200); }
+size_t nx_audio_take(i16* out, size_t max_samples) {
+    std::vector<i16> got;
+    g->audio_sink->Take(got);
+    const size_t n = std::min(got.size(), max_samples);
+    if (n) std::memcpy(out, got.data(), n * 2);
+    return n;
+}
 void nx_set_docked(int docked) { g->cfg->docked = docked != 0; }
 void nx_set_input(u64 buttons, i32 lx, i32 ly) {
     g->cfg->input = [buttons, lx, ly](u64& b, i32 st[4]) { b = buttons; st[0] = lx; st[1] = ly; st[2] = st[3] = 0; };
@@ -293,13 +307,14 @@ int nx_hid_tests(void);  // test_hid.c
 int nx_nv_tests(void);   // test_nv.c
 int nx_vi_tests(void);   // test_vi.c
 int nx_draw_tests(void); // test_draw.c
+int nx_audout_tests(void); // test_audout.c
 }
 
 int main() {
     World w;
     g = &w;
     const int a = nx_ipc_tests();
-    int b = nx_fsp_tests() | nx_boot_tests() | nx_hid_tests() | nx_nv_tests() | nx_vi_tests() | nx_draw_tests();
+    int b = nx_fsp_tests() | nx_boot_tests() | nx_hid_tests() | nx_nv_tests() | nx_vi_tests() | nx_draw_tests() | nx_audout_tests();
     if (g_window) {
         const bool ok = g_window_bad == 0 && g_window_frames >= 2 && g_window_frames == w.frames.size();
         std::printf("%s: window: %llu of %zu frames shown and read back exactly%s%s\n", ok ? "ok" : "FAIL",

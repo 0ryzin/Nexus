@@ -34,6 +34,8 @@ Runtime::Runtime(const LaunchOptions& opt) {
     cfg->save_root = opt.save_root;
     cfg->renderer = opt.renderer;
     cfg->present = opt.present;
+    cfg->audio = opt.audio;
+    cfg->input = opt.input;
     cfg->romfs = [this](u64 program_id) -> fs::StoragePtr {
         return process_ && process_->program_id == program_id ? romfs_ : nullptr;
     };

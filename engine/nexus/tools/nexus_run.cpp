@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "gpu/block_linear.h"
+#include "audio/core.h"
 #include "gpu/vk/presenter.h"
 #include "gpu/vk/renderer.h"
 #include "host/window.h"
@@ -114,6 +115,13 @@ int main(int argc, char** argv) {
         std::string why;
         presenter = nexus::gpu::vk::Presenter::Create(*device, *window, why);
         if (!presenter) { std::fprintf(stderr, "--window: %s\n", why.c_str()); return 2; }
+    }
+    // guest audio to the host's default output (NEXUS_AUDIO=none: silent; audio/sink.h)
+    {
+        std::string why;
+        auto sink = nexus::audio::OpenDefaultSink(why);
+        std::fprintf(stderr, "nexus_run: audio to %s%s%s\n", sink->Name(), why.empty() ? "" : " - ", why.c_str());
+        opt.audio = std::make_shared<nexus::audio::AudioCore>(std::move(sink));
     }
     if (!frames_dir.empty()) std::filesystem::create_directories(frames_dir);
     if (!frames_dir.empty() || show) {

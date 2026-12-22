@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The sink's ring buffer and device thread (see sink.h), the capture sink and the choice of back
+// end. Original NEXUS code.
+#include "audio/sink.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <future>
+
+namespace nexus::audio {
+
+Sink::Sink(std::string name, u32 ring_frames, u32 period)
+    : name_(std::move(name)), ring_(u64{ring_frames} * kChannels), cap_(ring_frames), period_(period) {}
+
+Sink::~Sink() { Close(); }
+
+bool Sink::StartThread(std::string& why) {
+    std::promise<std::string> init;
+    auto result = init.get_future();
+    thread_ = std::thread([this, &init] {
+        std::string w;
+        const bool ok = ThreadInit(w);
+        init.set_value(ok ? std::string() : (w.empty() ? "the audio device thread failed to start" : w));
+        if (ok) Run();
+        ThreadExit();
+    });
+    why = result.get();
+    if (!why.empty()) { thread_.join(); return false; }
+    return true;
+}
+
+void Sink::Close() {
+    if (thread_.joinable()) {
+        stop_ = true;
+        cv_.notify_all();
+        thread_.join();
+    }
+    DeviceClose();
+}
+
+u32 Sink::Write(const i16* frames, u32 count) {
+    u32 take;
+    {
+        std::lock_guard<std::mutex> g(m_);
+        const u64 room = cap_ - (head_ - tail_);
+        take = static_cast<u32>(std::min<u64>(count, room));
+        for (u32 i = 0; i < take; ++i) {
+            const u64 at = ((head_ + i) % cap_) * kChannels;
+            ring_[at] = frames[i * kChannels];
+            ring_[at + 1] = frames[i * kChannels + 1];
+        }
+        head_ += take;
+    }
+    dropped_ += count - take;
+    if (take) cv_.notify_all();
+    return take;
+}
+
+u32 Sink::Queued() const {
+    std::lock_guard<std::mutex> g(m_);
+    return static_cast<u32>(head_ - tail_);
+}
+
+u32 Sink::Pull(i16* out, u32 count) {
+    std::lock_guard<std::mutex> g(m_);
+    const u32 n = static_cast<u32>(std::min<u64>(count, head_ - tail_));
+    for (u32 i = 0; i < n; ++i) {
+        const u64 at = ((tail_ + i) % cap_) * kChannels;
+        out[i * kChannels] = ring_[at];
+        out[i * kChannels + 1] = ring_[at + 1];
+    }
+    tail_ += n;
+    return n;
+}
+
+void Sink::Run() {
+    std::vector<i16> buf(u64{period_} * kChannels);
+    bool started = false; // no underruns are counted before the first frames arrive
+    while (!stop_) {
+        u32 n;
+        {
+            std::unique_lock<std::mutex> l(m_);
+            // wait up to one period for a full period of frames
+            cv_.wait_for(l, std::chrono::microseconds(u64{period_} * 1000000 / kSampleRate), [&] { return stop_ || head_ - tail_ >= period_; });
+            if (stop_) break;
+            n = static_cast<u32>(std::min<u64>(period_, head_ - tail_));
+            for (u32 i = 0; i < n; ++i) {
+                const u64 at = ((tail_ + i) % cap_) * kChannels;
+                buf[i * kChannels] = ring_[at];
+                buf[i * kChannels + 1] = ring_[at + 1];
+            }
+            tail_ += n;
+        }
+        if (n) started = true;
+        if (!started) continue;
+        if (n < period_) { // underrun: the rest of the period is silence
+            std::fill(buf.begin() + u64{n} * kChannels, buf.end(), i16{0});
+            ++underruns_;
+        }
+        if (!DeviceWrite(buf.data(), period_)) break; // the device went away: frames are dropped from now on
+        written_ += n;
+    }
+}
+
+void CaptureSink::Take(std::vector<i16>& out) {
+    std::vector<i16> tmp(u64{48000} * kChannels);
+    for (;;) {
+        const u32 n = Pull(tmp.data(), 48000);
+        if (!n) break;
+        if (keep_) out.insert(out.end(), tmp.begin(), tmp.begin() + u64{n} * kChannels);
+    }
+}
+
+std::unique_ptr<Sink> OpenDefaultSink(std::string& why) {
+    const char* e = std::getenv("NEXUS_AUDIO");
+    const std::string want = e ? e : "";
+    std::string w;
+    std::unique_ptr<Sink> s;
+    if (want == "none") { why = "NEXUS_AUDIO=none"; return std::make_unique<CaptureSink>(false); }
+#ifdef _WIN32
+    if (want.empty() || want == "wasapi") s = OpenWasapiSink(w);
+#else
+    if (want.empty() || want == "pulse") s = OpenPulseSink(w);
+    if (!s && (want.empty() || want == "alsa")) {
+        std::string w2;
+        s = OpenAlsaSink(w2);
+        if (!s) w += (w.empty() ? "" : "; ") + w2;
+    }
+#endif
+    if (s) return s;
+    why = (w.empty() ? "no audio back end named " + want : w) + " (no sound)";
+    return std::make_unique<CaptureSink>(false);
+}
+
+} // namespace nexus::audio

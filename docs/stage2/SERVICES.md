@@ -21,6 +21,7 @@ result.
 | `lm` | 0; ILogger 0, 1 (log packets traced raw) | same |
 | `acc:u0` | 0-5, 50, 51, 100, 140; IProfile 0, 1, 10, 11 | same |
 | `hid` | see `hid.cpp`: applet resource and shared memory, npad setup and activation, style-set events, six-axis and vibration settings | `ipc_vs_libnx` (test_hid.c), guest suite (svcMapSharedMemory) |
+| `audout:u` | 0-3; IAudioOut 0-13 (DeviceOut, 48 kHz stereo Int16) | `ipc_vs_libnx` (test_audout.c) |
 | `time:u` / `time:a` / `time:s` | 0-4, 100; ISystemClock 0, 2; ISteadyClock 0; ITimeZoneService 0, 2-4, 100, 101, 201, 202 | same |
 
 ## Start-up services (am, apm, set, lm, acc)
@@ -131,6 +132,47 @@ connected and nothing is pressed. Touch, mouse, keyboard and debug pad stay empt
   algorithm. The checks include a leap day, weekday and day of the year, and dates before 1970.
 - **Not implemented.** `GetSharedMemoryNativeHandle` (20) is a reported gap: the layout of that
   shared memory is not publicly documented, and NEXUS does not guess it.
+
+## audout and the audio core (since 22 Dec 2026)
+
+- **What it is.** `audout:u` (`horizon/audout.cpp`) is the simple audio output that libnx's
+  `audout*` calls use. It lists and opens "DeviceOut", 48 kHz stereo Int16; libnx's channel count
+  2 << 16 is read as 2. An empty name opens the default.
+- **Buffers.** An append reads the guest's `AudioOutBuffer` (next, buffer, size, data size, data
+  offset) and queues at most 32. A started output plays its buffers in order from guest memory,
+  at the output's volume (0..1). A buffer is released, and the buffer event signalled, when its
+  last sample has been mixed. `GetReleasedAudioOutBuffers` returns the keys in release order.
+  `Flush` releases the queued buffers unplayed. The played sample count counts mixed frames.
+- **Refused, each as a gap with a message:**
+  - other sample rates and channel counts;
+  - other device names;
+  - a non-zero data offset (its meaning is not confirmed);
+  - more than 32 queued buffers.
+- **The audio core** (`audio/core.h`) mixes every source every 5 ms of emulated time (a kernel
+  host timer, 240 frames). Samples are clamped to 16 bits, and the clamping is counted. The mix
+  goes to the host sink (`audio/sink.h`).
+  - **Guest time drives it.** A buffer is released when its samples have been mixed in guest
+    time, as on the console's audio clock, however fast the host runs.
+  - **The sink** has a ring buffer and a device thread. Frames that do not fit are dropped and
+    counted. A device period with too few frames is filled with silence and counted as an
+    underrun.
+  - **Back ends:** PulseAudio's simple API (also served by PipeWire, so the Steam Deck), then
+    ALSA, both loaded at run time; WASAPI shared mode on Windows. `NEXUS_AUDIO=pulse|alsa|wasapi|none`
+    chooses one. With none available, a silent sink is used and `nexus_run` prints why.
+- **Tests:**
+  - `test_audout.c` (33 checks, libnx's client layouts): list and open; two buffers over
+    emulated time, released in order with the event; the played count; the exact samples at the
+    sink, in order after 10 ms of silence while stopped; volume; flush; stop; and the refusals.
+  - `test_audio` (12 checks): the ring and its overflow, a device thread (frames in order,
+    underruns as silence, a clean stop), mixing and clamping, and the fallback where no sound
+    server exists.
+  - Mutation: releasing a buffer as soon as it starts playing fails 5 checks.
+- **Not tested:**
+  - **Real host sound output.** This machine has no sound device; the PulseAudio and ALSA back
+    ends were loaded and failed cleanly with their reasons. WASAPI is built by CI on Windows and
+    has not been run.
+  - **`audren:u`**, the audio renderer most games use, is not implemented yet: a game that opens
+    it stops with a gap naming it.
 
 ## Verification
 
