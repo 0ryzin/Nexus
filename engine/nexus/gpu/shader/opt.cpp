@@ -55,6 +55,10 @@ std::vector<int> Successors(const Program& p, const Block& b, const std::unorder
     case E::Jump: add(b.target); break;
     case E::CondJump: add(b.target); add(b.fallthrough); break;
     case E::Fallthrough: case E::CondExit: case E::CondKill: add(b.fallthrough); break;
+    case E::Switch:
+        for (auto [v, to] : b.cases) add(to);
+        if (b.has_fallthrough) add(b.fallthrough);
+        break;
     default: break;
     }
     (void)p;
@@ -90,7 +94,7 @@ u32 DeadWrites(Program& p, const LiveAtExit& exit) {
             Slots out;
             // a killed thread's outputs are discarded, but keeping them live is always correct
             // (and the test entry point writes the registers back after a kill too)
-            if (b.end == E::Exit || b.end == E::CondExit || b.end == E::Kill || b.end == E::CondKill) out |= at_exit;
+            if (b.end == E::Exit || b.end == E::CondExit || b.end == E::Kill || b.end == E::CondKill || (b.end == E::Switch && !b.has_fallthrough)) out |= at_exit;
             for (int s : succ[k]) out |= live_in[s];
             const Slots in = use[k] | (out & ~def[k]);
             if (out != live_out[k] || in != live_in[k]) { live_out[k] = out; live_in[k] = in; changed = true; }
@@ -127,7 +131,7 @@ u32 DeadValues(Program& p) {
             const Inst& in = p.insts[id];
             for (u8 k = 0; k < in.nargs; ++k) ++uses[in.args[k]];
         }
-        if (b.end == shader::Block::End::CondJump || b.end == shader::Block::End::CondExit || b.end == shader::Block::End::CondKill) ++uses[b.cond];
+        if (b.end == shader::Block::End::CondJump || b.end == shader::Block::End::CondExit || b.end == shader::Block::End::CondKill || b.end == shader::Block::End::Switch) ++uses[b.cond];
     }
     u32 n = 0;
     for (bool changed = true; changed;) {

@@ -336,7 +336,7 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
         }
         u32 next;
         using E = shader::Block::End;
-        if (b.end == E::CondExit || b.end == E::CondKill || b.end == E::CondJump)
+        if (b.end == E::CondExit || b.end == E::CondKill || b.end == E::CondJump || b.end == E::Switch)
             if (t[b.cond] == Arbitrary) { publish(); return RunResult::Undecidable; }
         switch (b.end) {
         case E::Exit: publish(); return RunResult::Exit;
@@ -344,6 +344,12 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
         case E::CondExit: if (v[b.cond]) { publish(); return RunResult::Exit; } next = b.fallthrough; break;
         case E::CondKill: if (v[b.cond]) { publish(); return RunResult::Kill; } next = b.fallthrough; break;
         case E::Jump: next = b.target; break;
+        case E::Switch: {
+            auto c = std::find_if(b.cases.begin(), b.cases.end(), [&](const auto& k) { return k.first == v[b.cond]; });
+            if (c == b.cases.end() && !b.has_fallthrough) { publish(); return RunResult::Exit; }
+            next = c == b.cases.end() ? b.fallthrough : c->second;
+            break;
+        }
         case E::CondJump: next = v[b.cond] ? b.target : b.fallthrough; break;
         default: next = b.fallthrough; break;
         }

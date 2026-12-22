@@ -24,6 +24,8 @@ struct Info {
     bool terminator = false;
     Block::End end = Block::End::Fallthrough;
     u32 target = 0;
+    std::vector<std::pair<u32, u32>> cases;
+    bool has_next = false;
     u32 next = 0; // the instruction after it
     u8 pred = 7, cc = 0xF;
     bool pred_not = false;
@@ -32,7 +34,7 @@ struct Info {
 
 class Walker {
 public:
-    Walker(const CodeReader& r, u32 max) : read_(r), max_(max) {}
+    Walker(const CodeReader& r, u32 max, const ConstantReader& constants) : read_(r), max_(max), constants_(constants) {}
     std::map<u32, Info> info;
     std::set<u32> leaders;
     std::string error;
@@ -80,9 +82,70 @@ public:
 private:
     const CodeReader& read_;
     u32 max_;
+    const ConstantReader& constants_;
     std::vector<std::pair<u32, std::vector<StackEntry>>> work_;
 
     std::map<u32, std::vector<std::pair<std::vector<StackEntry>, u32>>> copies_;
+
+    // The instruction before `at` that writes register r, searched backwards through the code (a compiler
+    // puts a jump table's code in one place). Anything else that could write it gives an instruction that
+    // the caller does not expect, which it refuses.
+    bool Writer(u32 at, u32 r, Insn& out, u32& where) const {
+        for (int n = 0; n < 64 && at > 8; ++n) {
+            at -= 8;
+            if (at / 8 % 4 == 0) at -= 8;
+            u64 w;
+            if (!read_(at, w)) return false;
+            const Insn i = Decode(w);
+            switch (i.op) { // (their low bits are no destination)
+            case Op::NOP: case Op::BRA: case Op::SSY: case Op::SYNC: case Op::PBK: case Op::BRK: case Op::PCNT: case Op::CONT: case Op::STG: case Op::STL: case Op::STS:
+            case Op::AST: case Op::ISETP: case Op::FSETP: case Op::PSETP: case Op::EXIT: case Op::KIL: case Op::MEMBAR: case Op::SUST: continue;
+            default: break;
+            }
+            if (i.Bits(0, 8) == r) { out = i; where = at; return true; }
+        }
+        return false;
+    }
+    // BRX through a table: LDC Rt = c[slot][Ri + offset]; BRX Rt, with Ri = Rx << 2 and Rx clamped by an
+    // IMNMX, or compared with its limit by an ISETP before. The entries are read from the constant buffer.
+    bool JumpTable(u32 at, const Insn& brx, std::vector<std::pair<u32, i64>>& entries) {
+        auto no = [&](const char* why) { return Fail(at, "BRX at " + Hex(at) + ": " + why); };
+        Insn ldc, shl;
+        u32 where = 0;
+        if (brx.Bit(5)) return no("a target from a constant buffer");
+        if (!Writer(at, brx.Bits(8, 8), ldc, where) || ldc.op != Op::LDC || ldc.Bits(48, 3) != 4 || ldc.Bits(44, 2)) return no("its target is not read from a jump table (LDC)");
+        const u32 slot = ldc.Bits(36, 5), base = static_cast<u32>(static_cast<i32>(ldc.Bits(20, 16) << 16) >> 16), index = ldc.Bits(8, 8);
+        if (index == 255) return no("a jump table without an index");
+        if (!Writer(where, index, shl, where) || shl.op != Op::SHL || shl.form != Form::Imm || shl.imm != 2) return no("a jump table index that is not a register times 4");
+        u32 last = 0, at2 = where;
+        bool bound = false;
+        Insn mm;
+        std::set<u32> xs = {shl.Bits(8, 8)}; // the index, and the register it was copied from
+        for (u32 x = shl.Bits(8, 8), n = 0; n < 4 && Writer(at2, x, mm, at2); ++n) {
+            if (mm.op == Op::IMNMX && mm.form == Form::Imm && mm.Bits(39, 3) == 7 && !mm.Bit(42)) { last = mm.imm; bound = true; }
+            if (mm.op != Op::MOV || mm.form != Form::Reg) break;
+            xs.insert(x = mm.rb);
+        }
+        for (u32 o = where, n = 0; !bound && n < 64 && o > 8; ++n) { // a comparison of the index with a constant
+            o -= 8;
+            if (o / 8 % 4 == 0) o -= 8;
+            u64 w;
+            if (!read_(o, w)) break;
+            const Insn i = Decode(w);
+            if (i.op == Op::ISETP && i.form == Form::Imm && xs.count(i.Bits(8, 8))) { last = i.imm; bound = true; }
+        }
+        if (!bound) return no("a jump table whose length is not known (no limit on its index)");
+        if (last > 1023) return no("a jump table of more than 1024 entries");
+        for (u32 k = 0; k <= last; ++k) {
+            u32 v;
+            if (!constants_ || !constants_(slot, base + 4 * k, v)) {
+                if (k && constants_) break; // the comparison's limit may be one past the table
+                return no("its jump table is in a constant buffer that cannot be read");
+            }
+            entries.push_back({v, i64{at} + 8 + brx.branch + static_cast<i32>(v)});
+        }
+        return true;
+    }
 
     static bool CcAlways(const Insn& i) { return i.Bits(0, 5) == 0xF; }
 
@@ -171,7 +234,31 @@ private:
                 end(cond ? Block::End::CondJump : Block::End::Jump, target, std::move(t));
                 return;
             }
-            case Op::BRX: case Op::JMX: case Op::JMP: case Op::JCAL:
+            case Op::BRX: {
+                std::vector<std::pair<u32, i64>> entries;
+                if (!JumpTable(at, i, entries)) return;
+                in.terminator = true;
+                in.end = Block::End::Switch;
+                in.pred = i.pred;
+                in.pred_not = i.pred_not;
+                in.cc = static_cast<u8>(i.Bits(0, 5));
+                in.out_taken = in.out_next = s;
+                std::vector<std::pair<u32, u32>> cases;
+                std::set<u32> seen;
+                for (auto [value, t] : entries) {
+                    if (!seen.insert(value).second) continue;
+                    if (t >= 0 && t % 32 == 0) t += 8;
+                    if (t < 0 || t >= max_ || t % 8 != 0 || (t / 8) % 4 == 0) continue; // not an instruction: no thread can go there
+                    cases.push_back({value, Push(static_cast<u32>(t), s)});
+                }
+                const u32 after = cond ? Push(next, s) : next;
+                Info& in2 = info[o];
+                in2.cases = std::move(cases);
+                in2.has_next = cond;
+                in2.next = after;
+                return;
+            }
+            case Op::JMX: case Op::JMP: case Op::JCAL:
             case Op::PLONGJMP: case Op::LONGJMP: case Op::PEXIT: case Op::BPT: case Op::RAM: case Op::SAM:
             case Op::RTT: case Op::IDE: case Op::SETCRSPTR: case Op::GETCRSPTR:
                 Fail(at, std::string(OpName(i.op)) + " at " + Hex(at) + " is not supported by the control-flow analysis yet");
@@ -186,9 +273,9 @@ private:
 
 } // namespace
 
-Cfg BuildCfg(const CodeReader& read, u32 entry, u32 max_bytes) {
+Cfg BuildCfg(const CodeReader& read, u32 entry, u32 max_bytes, const ConstantReader& constants) {
     Cfg cfg;
-    Walker w(read, max_bytes);
+    Walker w(read, max_bytes, constants);
     if (entry % 8 != 0 || (entry / 8) % 4 == 0) { cfg.error = "entry " + Hex(entry) + " is not an instruction"; cfg.error_offset = entry; return cfg; }
     w.Run(entry);
     if (!w.error.empty()) { cfg.error = w.error; cfg.error_offset = w.error_offset; return cfg; }
@@ -206,6 +293,8 @@ Cfg BuildCfg(const CodeReader& read, u32 entry, u32 max_bytes) {
                 b.end_kind = in.end;
                 b.target = in.target;
                 b.fallthrough = next;
+                b.cases = in.cases;
+                b.has_fallthrough = in.has_next;
                 b.pred = in.pred;
                 b.pred_not = in.pred_not;
                 b.cc = in.cc;

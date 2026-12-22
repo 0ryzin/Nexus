@@ -10,7 +10,7 @@
 // stack it starts with. SPIR-V invocations are single threads, so the resolved jumps are exact.
 //
 // What is not resolved is reported, never approximated: unknown instruction words, indirect
-// jumps (BRX, JMX), calls and returns (CAL, JCAL, RET, PRET and the long jumps),
+// jumps (JMX; BRX other than through a table), calls and returns (CAL, JCAL, RET, PRET and the long jumps),
 // SYNC, BRK or CONT with no matching entry, and targets outside the program.
 #pragma once
 
@@ -40,8 +40,12 @@ struct Block {
     std::vector<u32> insns;   // offsets of the block's instructions (scheduling words skipped)
     // How the block ends. Conditional ends test the guard predicate of the last instruction
     // (pred, pred_not): taken when it holds, otherwise the block continues at `fallthrough`.
-    enum class End : u8 { Fallthrough, Jump, CondJump, Exit, CondExit, Kill, CondKill } end_kind = End::Fallthrough;
+    enum class End : u8 { Fallthrough, Jump, CondJump, Exit, CondExit, Kill, CondKill, Switch } end_kind = End::Fallthrough;
     u32 target = 0;           // Jump, CondJump: where it goes (BRA, SYNC and BRK resolved)
+    // Switch (BRX): the register's value for each entry of its jump table and the block it leads to; any
+    // other value (and a false predicate) goes to `fallthrough` when there is one, else nowhere (exit).
+    std::vector<std::pair<u32, u32>> cases;
+    bool has_fallthrough = false;
     u32 fallthrough = 0;      // Fallthrough and the conditional ends: the next instruction
     u8 pred = 7;
     bool pred_not = false;
@@ -66,6 +70,10 @@ using CodeReader = std::function<bool(u32 offset, u64& word)>;
 // Next instruction offset after `offset`, skipping the scheduling word of the next group.
 inline u32 NextInsn(u32 offset) { u32 n = offset + 8; if ((n / 8) % 4 == 0) n += 8; return n; }
 
-Cfg BuildCfg(const CodeReader& read, u32 entry = 8, u32 max_bytes = 0x100000);
+// Reads a word of a constant buffer: jump tables (BRX) are there. Without one, or when it gives false,
+// a program with a jump table is refused.
+using ConstantReader = std::function<bool(u32 slot, u32 offset, u32& word)>;
+
+Cfg BuildCfg(const CodeReader& read, u32 entry = 8, u32 max_bytes = 0x100000, const ConstantReader& constants = {});
 
 } // namespace nexus::gpu::shader

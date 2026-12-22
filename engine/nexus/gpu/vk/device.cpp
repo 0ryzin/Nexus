@@ -120,6 +120,7 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
             c.max_allocation = p11.maxMemoryAllocationSize;
             c.host_import_align = hostp.minImportedHostPointerAlignment;
             c.driver_name = p12.driverName;
+            if (p11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_VOTE_BIT) c.vote_stages = p11.subgroupSupportedStages;
             c.denorm_preserve32 = p12.shaderDenormPreserveFloat32;
             c.denorm_flush32 = p12.shaderDenormFlushToZeroFloat32;
             c.signed_zero_inf_nan32 = p12.shaderSignedZeroInfNanPreserveFloat32;

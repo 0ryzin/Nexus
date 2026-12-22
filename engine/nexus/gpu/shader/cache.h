@@ -30,7 +30,7 @@
 namespace nexus::gpu::shader {
 
 // Bump whenever translation, optimisation or emission change what is generated.
-constexpr u32 kShaderCompilerVersion = 4; // 4: storage images, texture handles in registers, TMML, four gather offsets, half results (22 Dec 2026); 3: condition codes, functions, 25 more instructions, effects under a predicate (22 Dec 2026); 2: textures, depth, local memory, geometry, ... (16 Dec 2026)
+constexpr u32 kShaderCompilerVersion = 5; // 5: jump tables; 4: storage images, texture handles in registers, TMML, four gather offsets, half results (22 Dec 2026); 3: condition codes, functions, 25 more instructions, effects under a predicate (22 Dec 2026); 2: textures, depth, local memory, geometry, ... (16 Dec 2026)
 
 struct CompiledShader {
     SpirvStage stage = SpirvStage::Vertex;
@@ -48,6 +48,7 @@ struct CompiledShader {
     u32 input_slots = 0;     // bit i: generic input slot i is read (vertex: the vertex attributes)
     bool reads_front_face = false; // a pixel program reads the front-face input (a[0x3FC])
     bool writes_layer = false, writes_viewport = false; // vertex, evaluation and geometry programs (a[0x64], a[0x68])
+    bool uses_vote = false, interpolates_at_offset = false; // need device features (VOTE: subgroups; IPA at an offset)
     // Global memory: the constant-buffer base pointers the accesses were traced to (slot, offset of
     // the low word), why tracing failed (empty: every access traced), and whether the program writes.
     std::vector<std::pair<u32, u32>> global_bases;

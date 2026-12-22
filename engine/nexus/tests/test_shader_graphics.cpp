@@ -445,7 +445,37 @@ int main() {
     { Asm a; a.Exit(); Header h = VertexHeader(0, 0, false); h.Set(10, 4, 2); CHECK(Refused(Build(a, h), "no output vertices"), "tessellation control without output vertices"); }
     { Asm a; a.Emit(Ipa(0, 0x80, 3)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(2, 1)), "IPA.SC"), "ipa sc"); }
     { Asm a; a.Emit(Ipa(0, 0x80, 0)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(0, 1)), "does not declare"), "ipa undeclared"); }
-    { Asm a; a.Emit(Ald(0, 0x80, 1) & ~(u64{0xFF} << 8) | (u64{3} << 8)); a.Exit(); CHECK(Refused(Build(a, VertexHeader(1, 0, false)), "indexed"), "indexed ald"); }
+    { // indexed attributes: r5 = AL2P(r4 + 0x90), then ALD.64 a[r5 + 8] and AST.64 a[r5 - 0x10]
+        auto al2p = [](u32 rd, u32 ra, u32 off) { return Top(0xefa0) | rd | (u64{ra} << 8) | (u64{off & 0x7FF} << 20) | (u64{7} << 44) | PT; };
+        auto at = [](u64 w, u32 ra) { return (w & ~(u64{0xFF} << 8)) | (u64{ra} << 8); };
+        Asm a;
+        a.Emit(al2p(5, 4, 0x90));
+        a.Emit(at(Ald(0, 8, 2), 5));
+        a.Emit(al2p(6, 4, 0x80));
+        a.Emit(at(Ast(0, 4, 2), 6));
+        a.Exit();
+        const ir::Program p = Build(a, VertexHeader(0x7, 0x3, true));
+        for (u32 index : {0u, 0x10u}) {
+            ir::ThreadState s;
+            s.r[4] = index;
+            s.input = [](u32 addr, u32) { return addr * 0x100; };
+            CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit && s.r[0] == (0x98 + index) * 0x100 && s.r[1] == (0x9C + index) * 0x100, "indexed ald: %x %x", s.r[0], s.r[1]);
+            CHECK(s.outputs.size() == 2 && s.outputs[0x84 + index] == s.r[0] && s.outputs[0x88 + index] == s.r[1], "indexed ast");
+        }
+        Spirv("indexed_attributes", p, SpirvStage::Vertex);
+    }
+    { // IPA at an offset: attribute 0.x (perspective) and the position's w at (0.25, -0.5) of a pixel
+        Asm a;
+        a.Mov32i(8, 0xF8000400u);
+        const u64 off = u64{2} << 52;
+        auto with = [](u64 w, u32 r) { return (w & ~(u64{0xFF} << 39)) | (u64{r} << 39); };
+        a.Emit(with(Ipa(0, 0x80, 0), 8) | off);
+        a.Emit(with(Ipa(1, 0x7C, 0), 8) | off);
+        a.Exit();
+        const ir::Program p = Build(a, PixelHeader(2, 1));
+        CHECK(p.Translated(), "ipa at an offset: %s", p.Translated() ? "" : p.unsupported[0].what.c_str());
+        Spirv("ipa_offset", p, SpirvStage::Fragment);
+    }
     { Asm a; a.Emit((Ast(0, 0x80, 1) & ~(u64{0xF} << 16)) | (u64{1} << 16)); a.Exit(); CHECK(Build(a, VertexHeader(0, 1, false)).Translated(), "predicated ast"); Spirv("vertex_predicated_output", Build(a, VertexHeader(0, 1, false)), SpirvStage::Vertex); }
     { Asm a; a.Emit(Ald(0, 0x80, 1)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(2, 1)), "outside a vertex, geometry or tessellation shader"), "ald in a pixel shader"); }
     { Asm a; a.Kil(); CHECK(Refused(Build(a, VertexHeader(0, 0, false)), "KIL outside a pixel shader"), "kil in a vertex shader"); }

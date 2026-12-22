@@ -16,6 +16,28 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+- **deko3d's own command streams stopped the GPU** (found 22 Dec 2026 by building deko3d for the
+  host and running it on NEXUS's GPU; all fixed in `361b850`, before any release).
+  - **Causes:**
+    - A macro loop ended after one pass: the exit bit in the delay slot of a *taken* branch must
+      be ignored.
+    - Methods with no handling: the macro shadow RAM modes (macros read what was written before,
+      not the register's reset value), `SET_FALCON04`, `MEM_OP_A/B`, the Z-cull and decompress
+      methods.
+    - Every point draw was refused, because deko3d always leaves point sprites and the size
+      attribute on; and its blend option for floats.
+  - **Test:** `tests/deko3d`, CI job `deko3d-host`.
+  - **Recognise:** a gap naming a macro, a `0x0800`-range method or point sprites at start-up.
+- **Compute launches could not read texture buffers** (since texture buffers were added in
+  `7bb73c0`; fixed 22 Dec 2026). The compute pipeline's layout declared every texture as an image
+  with a sampler. lavapipe accepted the mismatch, so the test passed.
+  - **Fix:** `Dispatch` declares texel buffers as such.
+  - **Recognise:** validation errors about descriptor types, or nothing read, on a real driver.
+- **A launch could miss an earlier launch's stores to the same memory** (fixed 22 Dec 2026). The
+  barrier after a program that writes guest memory in place covered the host only. It now covers
+  later programs too. Not seen on lavapipe, which runs work in order.
+- **`a07d88e` was pushed with a failing `test_texture`** (22 Dec 2026; fixed in `7bb73c0`). The full
+  test suite had not been run before the push. Pushes now go through a script that runs it.
 - **Windows-only build breaks from new code** (22 Dec 2026; found by the Windows CI job, fixed the
   same day; never in a release).
   - **Causes:**

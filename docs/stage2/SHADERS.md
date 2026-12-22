@@ -178,13 +178,13 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | RRO | R, C, I | .SINCOS, .EX2, neg, abs: only as the input of a MUFU SIN/COS/EX2 in the same block | any other reader of its result |
 | XMAD | R, I16, C, RC | signed/unsigned halves, .H1 (a, b), .PSL, .MRG, addend .CLO/.CHI/.CBCC | .CSFU, .X, .CC |
 | FSETP | R, C, I | all 16 comparisons, neg, abs, AND/OR/XOR with a predicate, both outputs | |
-| ISETP | R, C, I | 8 comparisons, signed/unsigned, AND/OR/XOR, both outputs | .X |
-| IADD, IADD32I | R, C, I, I32 | neg of either operand; .CC and .X (carry within a block; a negated second operand as complement plus carry) | .SAT, .PO, carry across blocks, negated first operand with .CC/.X |
+| ISETP | R, C, I | 8 comparisons, signed/unsigned, AND/OR/XOR, both outputs, .X (with the condition codes of the low half) | |
+| IADD, IADD32I | R, C, I, I32 | neg of either operand, .PO, .SAT, .CC and .X (condition codes are state: they live across blocks) | both operands negated |
 | MOV, MOV32I, SEL, LOP32I | all | LOP32I AND/OR/XOR/PASS_B with inverts | lane masks, .CC, .X |
 | NOP, BRA, SSY, SYNC, PBK, BRK, PCNT, CONT, EXIT, KIL | | through the control-flow analysis | see "Control flow" |
 | SHL, SHR | R, C, I | .W, signed/unsigned (32 or more: 0 or the sign) | .CC, .X, .BREV |
 | LOP | R, C, I | AND/OR/XOR/PASS_B, inverts, .T/.Z/.NZ predicate | .CC, .X |
-| LOP3 | R | any table, .T/.Z/.NZ predicate | immediate and constant-buffer forms, .X |
+| LOP3 | R, C, I | any table, .T/.Z/.NZ predicate | .X |
 | ISCADD, IMNMX | R, C, I | shift, negates; signed/unsigned min/max | .PO, .XLO/.XMED/.XHI |
 | BFE, BFI | R, C, I (BFI: R, RC) | PTX bfe/bfi semantics, signed BFE | .BREV |
 | POPC, FLO | R, C, I | invert, signed, .SH | |
@@ -194,30 +194,62 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | F2F | R, C, I | f32: round/floor/ceil/trunc, .SAT; f16 to f32 (low or .H1 half); f32 to f16 nearest even | f64, other rounding to f16 |
 | IMAD | R, C, I, RC | low product, .HI with equal signedness | .SAT, .X, .CC, .HI mixed |
 | SHFL + FSWZADD | | the derivative pair (pixel shaders): fine d/dx, d/dy | any other use |
-| HADD2, HMUL2, HFMA2 | R, C (HFMA2: C as b or c) | per-lane operand selection (both, H0_H0, H1_H1), neg, abs, .SAT, result modes (both, F32, MRG_H0, MRG_H1) | immediates, F32 operands, FMZ; HSET2/HSETP2 |
-| LDG, STG | | 8/16 (loads)/32/64/128 bits, 32-bit or register-pair (.E) addresses with signed offsets | 8/16-bit stores (not atomic with their neighbours in SPIR-V), the LDG form with a predicate output |
-| ATOM, RED | | 32-bit add, signed/unsigned min and max, and, or, xor, exchange (ATOM returns the old value) | INC, DEC, SAFEADD, 64-bit, float, CAS |
-| LDL, STL | | 8/16 (signed or not)/32/64/128 bits, register + 24-bit offset; size from the header (or the compute launch) | predicated STL, programs declaring no local memory |
+| HADD2, HMUL2, HFMA2, HSET2, HSETP2 | R, C, I (HFMA2: C as b or c), and the _32I forms | per-lane operand selection (both, F32, H0_H0, H1_H1), neg, abs, .SAT, result modes, .BF, .H_AND | FMZ |
+| LDG, STG | | 8/16/32/64/128 bits, 32-bit or register-pair (.E) addresses with signed offsets, under a predicate; 8- and 16-bit stores by two atomics, so neighbours are kept | the LDG form with a predicate output |
+| ATOM, ATOM.CAS, RED | | 32-bit add, signed/unsigned min and max, and, or, xor, exchange, INC, DEC, F32 add, compare-and-swap | SAFEADD, 64-bit |
+| LDL, STL | | 8/16 (signed or not)/32/64/128 bits, register + 24-bit offset; size from the header (or the compute launch); under a predicate | programs declaring no local memory |
 | S2R | | thread and block indices (compute), Y direction (graphics, from the viewport state) | lane id, lane masks, clocks, invocation id, thread kill, others |
 | FSET, ISET, PSETP | R, C, I | all comparisons, .BF, AND/OR/XOR | .CC, .X |
-| ALD, AST | | vertex shaders: generic attributes, vertex/instance id, position, point size, clip distances; geometry shaders: per-vertex inputs (vertex register), primitive id, outputs incl. layer and viewport | indexed, patch, tessellation, predicated AST |
+| ALD, AST, AL2P | | vertex shaders: generic attributes, vertex/instance id, position, point size, clip distances, layer, viewport; geometry shaders: per-vertex inputs (vertex register), primitive id, outputs incl. layer and viewport; indexed access to the attributes the header declares; under a predicate | indexed patch attributes |
 | ALD/AST (tessellation) | | control: per-vertex inputs (ISBERD handle), per-vertex outputs by output vertex index, patch outputs (levels at 0x000/0x010, attributes from 0x020), outputs read back (.O, .P.O); evaluation: per-vertex and patch inputs, the tessellation coordinate (.O a[0x2F0/0x2F4] with the lane id as vertex) | indexed attributes, patch inputs in control shaders |
 | BAR | | SYNC with barrier 0 and all threads (tessellation control) | other barriers, compute |
 | ISBERD, OUT | | geometry shaders: vertex handles (modelled as the vertex index), emit, cut, emit-then-cut on stream 0 | other streams, register or constant-buffer streams |
-| IPA | | pixel shaders: FragCoord, generic inputs per header interpolation, pass/multiply/constant, centroid, .SAT | .SC, offset, indexed |
-| LDC | | 8/16/32/64-bit, index register, out of range reads 0 | addressing modes IL/IS/ISL |
+| IPA | | pixel shaders: FragCoord, generic inputs per header interpolation, pass/multiply/constant, centroid, at an offset, indexed, .SAT | .SC, indexed at an offset |
+| LDC | | 8/16/32/64-bit, index register, .IL/.IS/.ISL (a register chooses the buffer), out of range reads 0 | |
 | DEPBAR | | (no effect for one thread) | |
-| TXD | | 1D/2D and 2D arrays, explicit gradients, offsets (in the layer register's upper half) | 3D and cube (nouveau emulates those with TEX), bindless |
-| TEXS | | 14 modes (1D/2D/3D/cube/2D array, implicit/zero/explicit level, depth compare), component selections, two destinations | half-precision results (bit 59 clear) |
-| TLDS | | 1D/2D/3D, 2D array, level zero or explicit, offsets | multisample |
-| TLD4S | | 2D gather, component, depth compare, offset | half precision |
-| TEX | | 1D/2D/3D/cube, arrays, implicit/zero/bias/explicit level, depth compare, mask, offsets (not cube) | level clamp (LBA/LLA), TEX.B (bindless) |
-| TLD | | 1D/2D/3D, arrays, level zero or explicit, mask, offsets | multisample, .CL, cube |
-| TLD4 | | 2D/cube gather, arrays, component, depth compare, mask, one offset | four offsets (PTP) |
-| TXQ | | dimensions (width, height, depth/layers, levels) of a texture the program also samples | other queries, textures it does not sample, components the texture does not have |
+| TXD, TXD.B | | 1D/2D and 2D arrays, explicit gradients, offsets (in the layer register's upper half) | 3D and cube (nouveau emulates those with TEX) |
+| TEXS | | 14 modes (1D/2D/3D/cube/2D array, implicit/zero/explicit level, depth compare), component selections, two destinations, half results | |
+| TLDS | | 1D/2D/3D, 2D array, level zero or explicit, offsets, multisample | |
+| TLD4S | | 2D gather, component, depth compare, offset, half results | |
+| TEX, TEX.B | | 1D/2D/3D/cube, arrays, implicit/zero/bias/explicit level, depth compare, mask, offsets (not cube); .B: a handle in a register (below) | level clamp (LBA/LLA), offsets that are not constants |
+| TLD, TLD.B | | 1D/2D/3D, arrays, level zero or explicit, mask, offsets, multisample, texture buffers | .CL, cube |
+| TLD4, TLD4.B | | 2D/cube gather, arrays, component, depth compare, mask, one offset or four (PTP: four gathers) | |
+| TXQ, TXQ.B | | dimensions (width, height, depth/layers, levels), also of a texture the program does not sample | other queries, components the texture does not have |
+| TMML, TMML.B | | the computed and the used level of detail, 8.8 fixed point | outside pixel shaders |
+| SULD, SUST | | formatted (16 formats) and raw (8 to 128 bits, .BA), 1D/2D/3D, arrays, buffers | formatted stores of some components, compressed and depth formats |
+| SUATOM, SURED | | 32-bit add, min, max, inc, dec, and, or, xor, exchange, compare-and-swap | 64-bit; SURED types other than U32 (their field is not documented) |
+| BRX | | a jump table in a constant buffer whose index is limited by IMNMX or ISETP | other indirect jumps |
+| IADD3, IMUL, IMUL32I, IMAD32I, IMADSP, ISCADD32I, LEA, LEA.HI, SHF, PRMT, ICMP, FCMP, FCHK, P2R, R2P, PSET, CSET, CSETP | as the hardware has them | the fields envydis names | listed in translate.cpp |
+| VOTE, MEMBAR, CCTL | | VOTE.ALL/ANY/EQ to a predicate, over the device's subgroup | VOTE's thread mask (a guest warp has 32 threads) |
 
-Next in order: the LOP3 immediate forms, CAS and the remaining atomics, shared memory and compute
-programs (with the compute engine), indexed attributes, HSET2/HSETP2 and half immediates.
+Still refused: doubles, the video instructions (VMAD and its family), IDP, general SHFL and
+FSWZADD, vertex program A, and the modifiers in the last column.
+
+**Effects under a predicate** (22 Dec 2026): stores, atomics, attribute writes and OUT under a
+guard are instructions with a condition (`Inst::guarded`): a branch in SPIR-V, no effect and a
+result of 0 when it fails.
+
+**Functions and jump tables** (22 Dec 2026): code reached with several reconvergence stacks (a
+function called from several places) gets a copy of its blocks for each stack, at most 128. A
+`BRX` is resolved when the program is analysed: the control-flow analysis finds the table's
+place and length in the instructions before it, reads the table from the constant buffer, and
+the words it read are part of the compiled program's key (`StageInterface::constants`).
+
+**Texture handles in registers** (22 Dec 2026): the .B forms take the handle from a register. The
+compiler follows it back to the constant buffer word it was copied from
+(`TraceCbufWords`), and that word's place becomes the texture's name (`kHandleInCbuf`). The
+renderer reads the handle there for every draw. A handle computed any other way (an indexed
+array of textures, or a texture and a sampler combined from two words) is refused.
+
+**Storage images** (22 Dec 2026): image instructions become global memory accesses. The program
+computes the texel's address in the image's own layout, block-linear or pitch, from a record of 16
+words that the renderer fills from the texture header (`gpu/storage_image.h`); the format and
+whether the image is block-linear are compiled in. So a store lands in guest memory where the
+Switch would put it, and accesses of another size, atomics, copies, later launches and draws all
+see it. Formatted loads and stores convert in the program: normalised values exactly as a
+division, halves to nearest even, integers clamped to the component's range (assumed). Loads
+outside the image give 0, stores and atomics there are dropped. sRGB images and headers that
+reorder components are refused for formatted accesses.
 
 Global memory: the program sees guest GPU addresses. The SPIR-V reads a translation table (a
 storage buffer at StageInterface::global_table_binding; since 16 Dec 2026, cache format 14):
@@ -236,8 +268,8 @@ scope and relaxed ordering.
 Half-precision pairs: lane 0 is bits 15:0 and lane 1 bits 31:16; each lane is computed in single
 precision and rounded once to half (nearest even), which is exact for add and multiply; for FMA
 it can round twice in rare cases where the hardware rounds once. The operand selections and result
-modes follow envydis's names for the fields and are not confirmed on hardware; immediates (two
-9-bit fields with separate signs) are refused until their packing is confirmed.
+modes follow envydis's names for the fields and are not confirmed on hardware; nor is the packing
+of immediates (nine bits and a sign for each lane, the low lane's in the lower bits).
 
 Geometry shaders follow nouveau's code shape: the output handle starts at 0 in a register; inputs
 are read with ALD giving ISBERD's handle for vertex index k as the vertex register; outputs with

@@ -8,6 +8,12 @@ NEXUS is in preview. **0.9.12** is the latest private test build; **0.9.13** is 
 
 Nothing here is linked into the NEXUS Engine or runs a game.
 
+- **NEXUS's own graphics now handles most of what Switch shaders do.** Compute work can write to
+  images, shaders can pick textures at run time from the game's data, call functions and use
+  jump tables, and about 30 more instructions work. Drawing into several layers at once,
+  multisampling and all kinds of clears work too. The Switch homebrew graphics library deko3d
+  now runs directly against NEXUS's GPU as a test. All of this has only run on a software
+  graphics driver so far, not on a graphics card or with a game.
 - **NEXUS's engine can now read GPU shader code.** The first part of NEXUS's own shader compiler
   recognises every instruction of the Switch's graphics chip and its operands. It is checked
   against an independent disassembler on hundreds of thousands of instructions. Turning shaders

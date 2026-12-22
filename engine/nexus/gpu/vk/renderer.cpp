@@ -372,6 +372,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             if (s.shader->global_writes && (s.stage == shader::SpirvStage::Fragment ? !caps.fragment_stores_and_atomics : !caps.vertex_stores_and_atomics))
                 return "renderer: global memory writes in this stage (the Vulkan device does not allow stores there)";
         }
+        if (s.shader->uses_vote && !(caps.vote_stages & VkStage(s.stage))) return "renderer: VOTE in this stage (the Vulkan device has no subgroup votes there)";
+        if (s.shader->interpolates_at_offset && !caps.sample_rate_shading) return "renderer: interpolation at an offset (the Vulkan device has no sampleRateShading)";
         slots.push_back(j);
     }
     { // the device's descriptor limits, per stage and for the pipeline's one set
@@ -1209,6 +1211,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     if (!c.shader || !c.shader->Ok()) return "renderer: a compute launch without a compiled program";
     const shader::CompiledShader& sh = *c.shader;
     if (sh.cbufs_used >> 8) return "renderer: a compute program reads a constant buffer slot above 7 (the QMD binds 0..7)";
+    if (sh.uses_vote && !(caps.vote_stages & VK_SHADER_STAGE_COMPUTE_BIT)) return "renderer: VOTE in a compute program (the Vulkan device has no subgroup votes there)";
     if (sh.uses_global) {
         if (!sh.global_unresolved.empty() && !view_.available()) return "renderer: global memory: " + sh.global_unresolved;
         if (!caps.buffer_device_address || !caps.int64) return "renderer: global memory needs buffer device addresses and 64-bit integers on the Vulkan device";

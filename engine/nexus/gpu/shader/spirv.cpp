@@ -49,7 +49,7 @@ enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment
              BuiltInFragCoord = 15, BuiltInSampleMask = 20, BuiltInSampleId = 18, CapSampleRateShading = 35, ImgSample = 0x40, BuiltInVertexIndex = 42, BuiltInInstanceIndex = 43, CapDenormPreserve = 4464, CapDenormFlushToZero = 4465, CapSignedZeroInfNanPreserve = 4466,
              ModeDenormPreserve = 4459, ModeDenormFlushToZero = 4460, ModeSignedZeroInfNanPreserve = 4461, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScWorkgroup = 4, ScFunction = 7, ScStorageBuffer = 12,
              DecBlock = 2, DecArrayStride = 6, DecNoContraction = 42, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35 };
-enum : u32 { GlslSin = 13, GlslCos = 14, GlslExp2 = 29, GlslRoundEven = 2, GlslTrunc = 3, GlslFloor = 8, GlslCeil = 9, GlslFindSMsb = 74, GlslFindUMsb = 75, GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80 };
+enum : u32 { GlslSin = 13, GlslCos = 14, GlslExp2 = 29, GlslRoundEven = 2, GlslTrunc = 3, GlslFloor = 8, GlslCeil = 9, GlslFindSMsb = 74, GlslFindUMsb = 75, GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80, GlslInterpolateAtOffset = 78, CapInterpolationFunction = 52 };
 constexpr u32 kExitPc = 0xFFFFFFFFu, kKillPc = 0xFFFFFFFEu;
 
 class Module {
@@ -1149,6 +1149,13 @@ private:
             const u32 vec = Op(OpLoad, m.Vec(m.F32(), 4), {frag_coord_});
             return Op(OpCompositeExtract, m.F32(), {vec, (addr - 0x70) / 4});
         }
+        if (in.aux & ir::InOffset) {
+            caps_.insert(CapInterpolationFunction);
+            const u32 it = m.I32(), o = val_.at(in.args[0]);
+            auto part = [&](u32 bits) { return Op(OpFMul, m.F32(), {Op(OpConvertSToF, m.F32(), {Op(OpShiftRightArithmetic, it, {Op(OpBitcast, it, {bits}), m.ConstU(16)})}), m.ConstF(1.0f / 4096)}); };
+            const u32 x = part(Op(OpShiftLeftLogical, m.U32(), {o, m.ConstU(16)})), y = part(o);
+            return Ext(GlslInterpolateAtOffset, m.F32(), {in_var_.at(addr), Vector(m.F32(), {x, y})});
+        }
         const u32 f = Op(OpLoad, m.F32(), {in_var_.at(addr)});
         return kind == ir::InRaw ? ToU32(f, m.F32()) : f;
     }
@@ -1426,6 +1433,15 @@ private:
         case E::Kill: next = m.ConstU(kKillPc); break;
         case E::Jump: if (!index(blk.target, next)) return false; break;
         case E::Fallthrough: if (!index(blk.fallthrough, next)) return false; break;
+        case E::Switch: { // a jump table: the block of the case whose value the register holds
+            next = m.ConstU(kExitPc);
+            if (blk.has_fallthrough && !index(blk.fallthrough, next)) return false;
+            for (auto [value, to] : blk.cases) {
+                if (!index(to, taken)) return false;
+                next = Op(OpSelect, ut, {Op(OpIEqual, m.Bool(), {val_.at(blk.cond), m.ConstU(value)}), taken, next});
+            }
+            break;
+        }
         case E::CondJump: case E::CondExit: case E::CondKill: {
             u32 other;
             if (!index(blk.fallthrough, other)) return false;

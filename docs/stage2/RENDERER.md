@@ -732,15 +732,17 @@ that needs one shows exactly which.
 - constant attributes;
 - the −1..1 depth range;
 - depth clamping;
-- presentation in a window.
+- presentation in a window;
+- multisampling and resolves, texture buffers, cube and 1D arrays;
+- layered and multi-viewport rendering, partial, integer, masked and layered clears;
+- storage images;
+- point coordinates, point sizes from state.
 
-**Limitations for 0.9.14** (planned after the coordinated testing session; their order will
-follow what games hit there):
+**Still open.** The brief of 22 Dec 2026 asks for each of these to be reviewed and implemented
+where a game can need it, so none is accepted as a limitation yet:
 
 | Item | Why it can wait |
 |---|---|
-| Layered rendering | In progress. Multisampling is done (22 Dec 2026). |
-| Partial-component, integer and layer clears; stencil clears with a mask | Clears through a draw are the planned route. |
 | Smooth points; point sprite coordinates | No Vulkan equivalent; rare in games. |
 | Lower-left window origin | No source shows its effect; deko3d never sets it. |
 | Header level bias and clamp; `TRILIN_OPT` | deko3d leaves these fields at 0. `TRILIN_OPT`'s effect stays an open question (above). |
@@ -754,6 +756,26 @@ layer storage agree; the hardware's selection is not quoted from a source), and 
 "Unconfirmed semantics". None of these is claimed as confirmed. Passing these tests does not
 mean NEXUS is compatible with the Switch GPU; it means the cases tested behave as the sources
 describe, on a software driver.
+
+## Layers, clears and the deko3d test (since 22 Dec 2026)
+
+- A render target is a range of layers of one image (`SurfaceLayers` in `gpu/vk/surfaces.h`):
+  array layers, cube faces or the slices of a volume. Programs choose the layer and one of 16
+  viewports (`VK_EXT_shader_viewport_index_layer` for vertex programs).
+- Clears of some components, of integer targets, with a stencil mask, of one layer or of an area
+  are drawn (`gpu/vk/masked_clear.h`) when `vkCmdClearAttachments` cannot do them.
+- `tests/deko3d` builds the real deko3d library for the host and runs its command streams on
+  NEXUS's GPU (CI job `deko3d-host`): 30 checks of clears, layered and volume targets, draws with
+  a layer and a viewport from the vertex program, and points. deko3d and libnx are fetched by CI
+  and are not part of NEXUS.
+
+## Storage images (since 22 Dec 2026)
+
+Described in SHADERS.md. For the renderer an image is global memory plus a uniform buffer of
+records (`ImageBlock` in `gpu/vk/renderer.cpp`), at `StageInterface::image_binding`. Render
+targets are written back before a program that uses images, as for global memory. Test 22d in
+`test_vk_renderer`: two launches in one submission with formatted loads and stores, bytes side by
+side, atomics through a handle in a register, and a size query.
 
 ## Running guest programs with the renderer
 

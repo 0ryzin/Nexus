@@ -410,9 +410,21 @@ int main() {
         CHECK(R3(R(0x5d08, 3, 1, 2), {{1, a12}, {2, b}}) == 0x38003800u, "hmul2 (0.5, 0.5)");
         CHECK(R3(R(0x5d00, 3, 1, 2) | F(39, 4), {{1, a12}, {2, b}, {4, 0x3C003C00u}}) == 0x3E003E00u, "hfma2 (1.5, 1.5)");
         CHECK(R3(R(0x5d00, 3, 1, 2) | F(39, 4) | Bit(30), {{1, a12}, {2, b}, {4, 0x3C003C00u}}) == 0xB800B800u, "hfma2 neg c (-0.5, -0.5)");
-        CHECK(Refused(hadd2 | F(28, 1), "F32 operand"), "hadd2 f32 operand refused");
+        CHECK(R3(hadd2 | F(28, 1), {{1, a12}, {2, B(0.5f)}}) == 0x41003E00u, "hadd2 b.f32 (1.5, 2.5)");
+        // immediates: (-0.5, 4.0) as nine bits and a sign each; 32I: two whole halves
+        const u64 himm = u64{0x3800 >> 6} << 20 | Bit(29) | u64{0x4400 >> 6} << 30;
+        CHECK(R3(Top(0x7a00) | 3 | (u64{1} << 8) | (u64{7} << 16) | himm, {{1, a12}}) == 0x46003800u, "hadd2 with an immediate (0.5, 6)");
+        CHECK(R3(Top(0x7800) | 3 | (u64{1} << 8) | (u64{7} << 16) | himm, {{1, a12}}) == 0x4800B800u, "hmul2 with an immediate (-0.5, 8)");
+        CHECK(R3(Top(0x7000) | 3 | (u64{1} << 8) | (u64{7} << 16) | himm | F(39, 4), {{1, a12}, {4, 0x3C003C00u}}) == 0x48803800u, "hfma2 with an immediate (0.5, 9)");
+        CHECK(R3(Top(0x2c00) | 3 | (u64{1} << 8) | (u64{7} << 16) | (u64{b} << 20), {{1, a12}}) == 0x40803E00u, "hadd2.32i");
+        CHECK(R3(Top(0x2a00) | 3 | (u64{1} << 8) | (u64{7} << 16) | (u64{b} << 20), {{1, a12}}) == 0x38003800u, "hmul2.32i");
+        CHECK(R3(Top(0x2800) | 3 | (u64{1} << 8) | (u64{7} << 16) | (u64{b} << 20), {{1, a12}, {3, 0x3C003C00u}}) == 0x3E003E00u, "hfma2.32i");
+        // hset2, hsetp2: (1, 2) > (0.5, 0.25) and (1, 2) < (4, 0.25)
+        CHECK(R3(R(0x5d18, 3, 1, 2) | F(35, 4) | F(39, 7), {{1, a12}, {2, 0x40003800u}}) == 0x0000FFFFu, "hset2.gt (true, false)");
+        CHECK(R3(R(0x5d18, 3, 1, 2) | F(35, 4) | F(39, 7) | Bit(49), {{1, a12}, {2, b}}) == 0x3C003C00u, "hset2.bf");
+        { const Out o = Run(R(0x5d20, 0, 1, 2) | F(3, 1) | F(35, 1) | F(39, 7), {{1, a12}, {2, 0x34004400u}}); CHECK(o.ok && o.s.p[1] && !o.s.p[0], "hsetp2.lt: a predicate for each lane"); }
+        { const Out o = Run(R(0x5d20, 0, 1, 2) | F(3, 1) | F(35, 1) | F(39, 7) | Bit(49), {{1, a12}, {2, 0x34004400u}}); CHECK(o.ok && !o.s.p[1] && o.s.p[0], "hsetp2.lt.h_and"); }
         CHECK(Refused(R(0x5d08, 3, 1, 2) | F(39, 2), "half-precision FMZ"), "hmul2 fmz refused");
-        CHECK(Refused(Top(0x7a00) | 3 | (u64{1} << 8) | (u64{7} << 16), "immediate"), "hadd2 immediate refused");
     }
     // refusals
     CHECK(Refused(R(0x5c28, 3, 1, 2) | Bit(40), ".BREV"), "shr.brev");
@@ -708,6 +720,36 @@ int main() {
         }
         CHECK(Refused(SustP(4, 0, 3, HandleImm(0)) & ~(u64{8} << 20), "some components"), "a partial formatted store");
         CHECK(Refused(SuldP(4, 0, 3, HandleReg(9)), "not a word read from a constant buffer"), "a handle from nowhere");
+    }
+    { // BRX: a switch of four cases, its table in c[1][0x40], the index clamped by IMNMX; and limited by ISETP
+        for (int clamp : {1, 0}) {
+            Asm a;
+            if (clamp) a.Emit(Top(0x3820) | 1 | (u64{0} << 8) | (u64{3} << 20) | (u64{7} << 16) | (u64{7} << 39)); // IMNMX.U32 r1 = min(r0, 3)
+            else { a.Emit(Top(0x3668) | 7 | (u64{0} << 3) | (u64{0} << 8) | (u64{3} << 20) | (u64{7} << 16) | (u64{7} << 39)); a.Bra("d", 0); a.Emit(Top(0x5c98) | 1 | (u64{0} << 20) | (u64{7} << 16) | (u64{0xF} << 39)); }
+            a.Emit(Top(0x3848) | 1 | (u64{1} << 8) | (u64{2} << 20) | (u64{7} << 16));                            // SHL r1 = r1 << 2
+            a.Emit(Top(0xef94) | 1 | (u64{1} << 8) | (u64{0x40} << 20) | (u64{1} << 36) | (u64{7} << 16));        // LDC r1 = c[1][r1 + 0x40]
+            const u32 brx = a.Emit(0xe250000000000000ull | 0xF | (u64{1} << 8) | (u64{7} << 16));
+            a.Label("a"); a.Mov32i(3, 10); a.Exit();
+            a.Label("b"); a.Mov32i(3, 20); a.Exit();
+            a.Label("c"); a.Mov32i(3, 30); a.Exit();
+            a.Label("d"); a.Mov32i(3, 40); a.Exit();
+            const auto words = a.Finish();
+            const u32 table[4] = {a.labels["a"] - brx - 8, a.labels["c"] - brx - 8, a.labels["b"] - brx - 8, a.labels["d"] - brx - 8};
+            auto read = [words](u32 o, u64& v) { if (o / 8 >= words.size()) return false; v = words[o / 8]; return true; };
+            auto constants = [&](u32 slot, u32 off, u32& v) { if (slot != 1 || off < 0x40 || off >= 0x50) return false; v = table[(off - 0x40) / 4]; return true; };
+            const Cfg cfg = BuildCfg(read, 8, static_cast<u32>(words.size() * 8), constants);
+            const ir::Program p = Translate(cfg, read);
+            const u32 want[6] = {10, 30, 20, 40, 40, 40};
+            for (u32 k = 0; k < 6; ++k) {
+                ir::ThreadState s;
+                s.r[0] = k;
+                s.cbuf = [&](u32 slot, u32 off) { u32 v = 0; constants(slot, off, v); return v; };
+                CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit && s.r[3] == want[k], "BRX case %u: %u (%s)", k, s.r[3], p.Translated() ? "" : p.unsupported[0].what.c_str());
+            }
+            const SpirvResult m = EmitSpirv(p, SpirvStage::TestCompute);
+            CHECK(m.error.empty() && CheckSpirvStructure(m.words).empty(), "BRX module: %s", m.error.c_str());
+            CHECK(BuildCfg(read, 8, static_cast<u32>(words.size() * 8)).error.find("jump table") != std::string::npos, "BRX without its table refused");
+        }
     }
     std::printf("shader ops: %d checks, %d failures\n", checks, failures);
     return failures != 0;

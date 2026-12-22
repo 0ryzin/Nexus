@@ -116,6 +116,10 @@ private:
         case E::Jump: add(b.target); break;
         case E::CondJump: add(b.target); add(b.fallthrough); break;
         case E::CondExit: case E::CondKill: add(b.fallthrough); break;
+        case E::Switch:
+            for (auto [v, to] : b.cases) add(to);
+            if (b.has_fallthrough) add(b.fallthrough);
+            break;
         case E::Exit: case E::Kill: break;
         }
         return s;

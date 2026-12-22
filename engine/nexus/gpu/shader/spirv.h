@@ -57,6 +57,8 @@ struct StageInterface {
     // the images have been looked up.
     u32 image_binding = 62;
     std::vector<u32> image_shape;
+    // Constant buffer words that are part of the program: its jump tables (BRX), by slot << 16 | offset.
+    std::map<u32, u32> constants;
     // Pixel shaders: the alpha test (SET_ALPHA_TEST/FUNC/REF) on colour output 0's alpha before the
     // outputs are written; a failing pixel is killed. alpha_func in Vulkan's VkCompareOp order (0 never
     // .. 7 always; 7: no test).

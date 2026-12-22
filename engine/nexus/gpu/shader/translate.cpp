@@ -887,7 +887,6 @@ public:
     }
     bool Tess() const { return Stage() == ShaderType::TessellationInit || Stage() == ShaderType::Tessellation; }
     bool AttributeCommon(bool store) {
-        if (insn_.ra != 255) return Unsupported("indexed attribute access");
         if (insn_.Bit(31) && !Tess()) return Unsupported("patch attributes outside tessellation");
         if (!store && insn_.Bit(32) && !Tess()) return Unsupported("reading output attributes");
         if (insn_.Bits(39, 8) != 255 && Stage() != ShaderType::Geometry && !Tess())
@@ -905,8 +904,63 @@ public:
         p_.per_vertex_inputs = true;
         return Emit(Opcode::GetInput, Type::U32, {Reg(vreg)}, addr, InRaw);
     }
+    // ---- indexed attributes. AL2P turns a register plus an offset into the address ALD, AST and IPA.IDX
+    // use; NEXUS keeps the address as it is (programs only pass it on). An access is a choice between the
+    // attributes that the header declares: the one at the address, or 0 when there is none.
+    bool Al2p() {
+        if (insn_.Bits(44, 3) != 7) return Unsupported("AL2P writing a predicate");
+        const u32 off = static_cast<u32>(static_cast<i32>(insn_.Bits(20, 11) << 21) >> 21);
+        const u32 n = insn_.Bits(47, 2) + 1, a = U(Opcode::IAdd, {RegAt(insn_.ra, 0), ImmU(off)});
+        for (u32 k = 0; k < n; ++k) SetReg(insn_.rd == 255 ? 255 : insn_.rd + k, k ? U(Opcode::IAdd, {a, ImmU(4 * k)}) : a);
+        return true;
+    }
+    std::vector<u32> DeclaredGenerics(const std::array<u8, 32>& masks) const {
+        std::vector<u32> v;
+        for (u32 s = 0; s < 32; ++s) for (u32 c = 0; c < 4; ++c) if (masks[s] >> c & 1) v.push_back(0x80 + 16 * s + 4 * c);
+        return v;
+    }
+    template <typename Load> u32 IndexedLoad(const std::vector<u32>& from, u32 addr, Load load) {
+        const u32 a = U(Opcode::And, {addr, ImmU(~3u)});
+        u32 v = ImmU(0);
+        for (u32 at : from) v = Emit(Opcode::Select, Type::U32, {Emit(Opcode::ICmp, Type::U1, {a, ImmU(at)}, I_Eq), U(load(at)), v});
+        return v;
+    }
+    bool AldIndexed() {
+        const ShaderType st = Stage();
+        if (insn_.Bits(31, 2)) return Unsupported("indexed access to patch or output attributes");
+        const u32 n = insn_.Bits(47, 2) + 1, vreg = insn_.Bits(39, 8), base = U(Opcode::IAdd, {Reg(insn_.ra), ImmU(insn_.Bits(20, 10))});
+        std::vector<u32> from = DeclaredGenerics(hdr_->input_generic);
+        if (st != ShaderType::Vertex) for (u32 c = 0; c < 4; ++c) if (hdr_->input_system_b >> (4 + c) & 1) from.push_back(0x70 + 4 * c);
+        std::vector<u32> vals;
+        for (u32 k = 0; k < n; ++k)
+            vals.push_back(IndexedLoad(from, k ? U(Opcode::IAdd, {base, ImmU(4 * k)}) : base, [&](u32 a) { return st == ShaderType::Vertex ? Input(a, InRaw, Type::U32) : VertexInput(a, vreg); }));
+        for (u32 k = 0; k < n; ++k) SetReg(insn_.rd == 255 || insn_.rd + k > 254 ? 255 : insn_.rd + k, vals[k]);
+        return true;
+    }
+    bool AstIndexed() {
+        if (insn_.Bit(31)) return Unsupported("indexed access to patch attributes");
+        const bool control = Stage() == ShaderType::TessellationInit;
+        const u32 n = insn_.Bits(47, 2) + 1, base = U(Opcode::IAdd, {Reg(insn_.ra), ImmU(insn_.Bits(20, 10))});
+        std::vector<u32> vals;
+        for (u32 k = 0; k < n; ++k) vals.push_back(insn_.rd == 255 ? ImmU(0) : RegAt(insn_.rd, k));
+        const u32 vertex = control ? Reg(insn_.Bits(39, 8)) : 0;
+        std::vector<u32> to = DeclaredGenerics(hdr_->output_generic);
+        for (u32 c = 0; c < 4; ++c) if (hdr_->output_system_b >> (4 + c) & 1) to.push_back(0x70 + 4 * c); // the position
+        if (!control) for (u32 c = 0; c < 8; ++c) if (hdr_->output_system_c >> c & 1) to.push_back(0x2C0 + 4 * c); // clip distances
+        for (u32 at : to) {
+            p_.outputs.insert(at);
+            if (control) p_.per_vertex_outputs = true;
+            for (u32 k = 0; k < n; ++k) {
+                u32 hit = Emit(Opcode::ICmp, Type::U1, {U(Opcode::And, {base, ImmU(~3u)}), ImmU(at - 4 * k)}, I_Eq);
+                if (guard_) hit = Emit(Opcode::LAnd, Type::U1, {hit, *guard_});
+                Within(Opcode::SetOutput, Type::Void, control ? std::vector<u32>{vals[k], vertex} : std::vector<u32>{vals[k]}, hit, at);
+            }
+        }
+        return true;
+    }
     bool Ald() {
         const ShaderType st = Stage();
+        if (insn_.ra != 255 && (st == ShaderType::Vertex || st == ShaderType::Geometry || Tess())) return AldIndexed();
         if (st == ShaderType::TessellationInit || st == ShaderType::Tessellation) return AldTess();
         if (st != ShaderType::Vertex && st != ShaderType::Geometry) return Unsupported("ALD outside a vertex, geometry or tessellation shader");
         if (!AttributeCommon(false)) return false;
@@ -997,6 +1051,7 @@ public:
     }
     bool Ast() {
         const ShaderType st = Stage();
+        if (insn_.ra != 255 && (st == ShaderType::Vertex || st == ShaderType::Geometry || Tess())) return AstIndexed();
         if (st == ShaderType::TessellationInit) return AstTcs();
         if (st != ShaderType::Vertex && st != ShaderType::Geometry && st != ShaderType::Tessellation)
             return Unsupported("AST outside a vertex, geometry or tessellation shader");
@@ -1018,47 +1073,80 @@ public:
         }
         return true;
     }
-    bool Ipa() {
-        if (Stage() != ShaderType::Pixel) return Unsupported("IPA outside a pixel shader");
-        if (insn_.Bit(38)) return Unsupported("indexed IPA");
-        const u32 mode = insn_.Bits(54, 2), sample = insn_.Bits(52, 2);
-        if (mode == 3) return Unsupported("IPA.SC mode");
-        if (sample == 2) return Unsupported("IPA at an offset");
-        if (sample == 3) return Unsupported("IPA sample mode 3");
-        if (insn_.Bits(47, 3) != 7 || insn_.Bit(50)) return Unsupported("IPA with a predicate operand other than PT");
-        const u32 addr = insn_.Bits(28, 10);
+    // The value of a pixel input as IPA delivers it, at the pixel's centre, a covered place (centroid) or an
+    // offset from the centre: 16-bit x and y in 1/4096 of a pixel (nouveau's INTERP_OFFSET).
+    std::optional<u32> PixelInput(u32 addr, u32 mode, u32 sample, u32 offset) {
         const u32 centroid = sample == 1 ? static_cast<u32>(InCentroid) : 0u;
-        u32 v;
+        auto at_offset = [&](u32 v, u32 m) { // the same input again, interpolated at the offset
+            if (sample != 2) return v;
+            p_.insts[v].aux = m | InOffset;
+            p_.insts[v].args[p_.insts[v].nargs++] = offset;
+            return v;
+        };
         if (addr == 0x3FC) { // front face: all ones when front-facing, zero otherwise (nouveau: -(face | 1) is +1.0 for front)
-            v = Input(addr, InRaw, Type::U32);
-            if (mode == 1) return Unsupported("IPA.MULTIPLY of the front-face flag");
-        } else if (addr == 0x64 || addr == 0x68) { // layer, viewport index: integers
-            v = Input(addr, InRaw, Type::U32);
-            if (mode == 1) return Unsupported("IPA.MULTIPLY of the layer or viewport index");
-        } else if (addr == 0x2E0 || addr == 0x2E4) { // the coordinate within a point (UAM: gl_PointCoord)
-            v = Input(addr, InScreenLinear, Type::F32);
-        } else if (addr >= 0x70 && addr < 0x80 && addr % 4 == 0) {
-            v = Input(addr, InFragCoord, Type::F32);
-        } else if (Generic(addr) && addr % 4 == 0) {
+            if (mode == 1) { Unsupported("IPA.MULTIPLY of the front-face flag"); return std::nullopt; }
+            return Input(addr, InRaw, Type::U32);
+        }
+        if (addr == 0x64 || addr == 0x68) { // layer, viewport index: integers
+            if (mode == 1) { Unsupported("IPA.MULTIPLY of the layer or viewport index"); return std::nullopt; }
+            return Input(addr, InRaw, Type::U32);
+        }
+        if (addr == 0x2E0 || addr == 0x2E4) return Input(addr, InScreenLinear, Type::F32); // the coordinate within a point (UAM: gl_PointCoord)
+        if (addr >= 0x70 && addr < 0x80 && addr % 4 == 0) {
+            const u32 v = Input(addr, InFragCoord, Type::F32);
+            if (sample != 2) return v;
+            return FragCoordAt(v, offset);
+        }
+        if (Generic(addr) && addr % 4 == 0) {
             const u32 slot = (addr - 0x80) / 16, comp = (addr % 16) / 4;
             const PixelImap m = hdr_->pixel_input_mode[slot][comp];
-            if (mode == 2 || m == PixelImap::Constant) {
-                v = F(Input(addr, InRaw, Type::U32));
-            } else if (m == PixelImap::Perspective) {
+            if (mode == 2 || m == PixelImap::Constant) return F(Input(addr, InRaw, Type::U32));
+            if (m == PixelImap::Perspective) {
                 // Maxwell interpolates attribute / w linearly in screen space (programs multiply by
                 // w themselves): the perspective-correct value times FragCoord.w (= 1/w)
-                const u32 pc = Input(addr, InPerspective | centroid, Type::F32);
-                v = Emit(Opcode::FMul, Type::F32, {pc, Input(0x7C, InFragCoord, Type::F32)});
-            } else if (m == PixelImap::ScreenLinear) {
-                v = Input(addr, InScreenLinear | centroid, Type::F32);
-            } else {
-                return Unsupported("IPA of attribute " + Hex(addr) + ", which the header does not declare");
+                const u32 pc = at_offset(Input(addr, InPerspective | centroid, Type::F32), InPerspective);
+                u32 w = Input(0x7C, InFragCoord, Type::F32);
+                if (sample == 2) w = FragCoordAt(w, offset);
+                return Emit(Opcode::FMul, Type::F32, {pc, w});
             }
-        } else {
-            return Unsupported("pixel input attribute " + Hex(addr));
+            if (m == PixelImap::ScreenLinear) return at_offset(Input(addr, InScreenLinear | centroid, Type::F32), InScreenLinear);
+            Unsupported("IPA of attribute " + Hex(addr) + ", which the header does not declare");
+            return std::nullopt;
         }
-        if (mode == 1) v = Emit(Opcode::FMul, Type::F32, {v, F(Reg(insn_.Bits(20, 8)))}); // multiply mode (multiplier in bits 20..27)
-        SetReg(insn_.rd, Sat(v, insn_.Bit(51)));
+        Unsupported("pixel input attribute " + Hex(addr));
+        return std::nullopt;
+    }
+    // A component of the position at an offset: it changes linearly across the screen.
+    u32 FragCoordAt(u32 v, u32 offset) {
+        for (u32 axis = 0; axis < 2; ++axis) {
+            const u32 fixed = U(Opcode::ShrS, {axis ? offset : U(Opcode::Shl, {offset, ImmU(16)}), ImmU(16)});
+            const u32 o = Emit(Opcode::FMul, Type::F32, {Emit(Opcode::CvtSToF, Type::F32, {fixed}), ImmF(0x39800000u)}); // / 4096
+            v = Emit(Opcode::FAdd, Type::F32, {v, Emit(Opcode::FMul, Type::F32, {Emit(Opcode::FDeriv, Type::F32, {v}, axis), o})});
+        }
+        return v;
+    }
+    bool Ipa() {
+        if (Stage() != ShaderType::Pixel) return Unsupported("IPA outside a pixel shader");
+        const bool indexed = insn_.Bit(38);
+        const u32 mode = insn_.Bits(54, 2), sample = insn_.Bits(52, 2);
+        if (mode == 3) return Unsupported("IPA.SC mode");
+        if (sample == 3) return Unsupported("IPA sample mode 3");
+        if (!indexed && (insn_.Bits(47, 3) != 7 || insn_.Bit(50))) return Unsupported("IPA with a predicate operand other than PT");
+        if (indexed && sample == 2) return Unsupported("indexed IPA at an offset");
+        const u32 offset = sample == 2 ? RegAt(insn_.Bits(39, 8), 0) : 0;
+        u32 v;
+        if (indexed) { // ra + the offset in bits 28..37: one of the declared inputs (AL2P)
+            std::vector<u32> from;
+            for (u32 s = 0; s < 32; ++s) for (u32 c = 0; c < 4; ++c) if (hdr_->pixel_input_mode[s][c] != PixelImap::Unused) from.push_back(0x80 + 16 * s + 4 * c);
+            const u32 a = U(Opcode::IAdd, {RegAt(insn_.ra, 0), ImmU(insn_.Bits(28, 10))});
+            v = F(IndexedLoad(from, a, [&](u32 at) { return PixelInput(at, mode, sample, offset).value_or(ImmU(0)); }));
+        } else {
+            const auto x = PixelInput(insn_.Bits(28, 10), mode, sample, offset);
+            if (!x) return false;
+            v = *x;
+        }
+        if (mode == 1) v = Emit(Opcode::FMul, Type::F32, {F(v), F(Reg(insn_.Bits(20, 8)))}); // multiply mode (multiplier in bits 20..27)
+        SetReg(insn_.rd, insn_.Bit(51) ? Sat(F(v), true) : v);
         return true;
     }
     bool Ldc() {
@@ -2041,11 +2129,61 @@ public:
     // FMZ are refused. These meanings are from the instruction descriptions (envydis's tables), not
     // confirmed on hardware.
     bool HalfOperand(u32 v, u32 sel, bool neg, bool abs, u32 out[2]) {
-        if (sel == 1) return Unsupported("F32 operand of a half-precision instruction");
         for (u32 k = 0; k < 2; ++k) {
+            if (sel == 1) { out[k] = FMod(v, abs, neg); continue; } // .F32: one 32-bit float for both lanes
             const u32 lane = sel == 0 ? k : sel == 2 ? 0 : 1;
             out[k] = FMod(Emit(Opcode::HalfToF32, Type::F32, {v}, lane), abs, neg);
         }
+        return true;
+    }
+    // The two halves of an immediate: nine bits each (the top of the half below its sign), the low lane's in
+    // bits 20..28 with its sign in 29, the high lane's in 30..38 with its sign in 56 (inferred from the
+    // field order in envydis); the _32I forms have both in full, 20..35 and 36..51.
+    void HalfImmediate(u32 out[2]) {
+        const u32 lo = insn_.Bits(20, 9) << 6 | insn_.Bits(29, 1) << 15, hi = insn_.Bits(30, 9) << 6 | insn_.Bits(56, 1) << 15;
+        out[0] = Emit(Opcode::HalfToF32, Type::F32, {ImmU(lo | hi << 16)}, 0);
+        out[1] = Emit(Opcode::HalfToF32, Type::F32, {ImmU(lo | hi << 16)}, 1);
+    }
+    bool Half32i(u32 what) { // 0 HADD2_32I, 1 HMUL2_32I, 2 HFMA2_32I (the addend is the destination)
+        u32 a[2], b[2], c[2];
+        if (!HalfFlush(what ? insn_.Bits(55, 2) : insn_.Bits(55, 1), what != 0)) return false;
+        if (!HalfOperand(Reg(insn_.ra), insn_.Bits(53, 2), what == 0 && insn_.Bit(56), false, a)) return false;
+        if (!HalfOperand(ImmU(static_cast<u32>(insn_.raw >> 20)), 0, false, false, b)) return false;
+        u32 r[2];
+        if (what == 2 && !HalfOperand(Reg(insn_.rd), 0, insn_.Bit(52), false, c)) return false;
+        for (u32 k = 0; k < 2; ++k)
+            r[k] = what == 2 ? Emit(Opcode::FFma, Type::F32, {a[k], b[k], c[k]}) : Emit(what ? Opcode::FMul : Opcode::FAdd, Type::F32, {a[k], b[k]});
+        HalfResult(r, 0, what != 2 && insn_.Bit(52));
+        return true;
+    }
+    // HSET2, HSETP2: a comparison for each lane. HSET2 combines each with a predicate: 0xFFFF or (.BF) 1.0
+    // in its half. HSETP2 writes the low lane's to one predicate and the high lane's to the other; .H_AND:
+    // both lanes' conjunction, and its negation.
+    bool Hset2(bool to_predicates) {
+        const u32 top = static_cast<u32>(insn_.raw >> 48);
+        const bool reg = (top & 0xFF00) == 0x5D00, cb = !reg && (top & 0x80);
+        const u32 cond = insn_.Bits(reg ? 35 : 49, 4), bop = insn_.Bits(45, 2);
+        if (bop == 3) return Unsupported("combining operation 3");
+        const bool flag = insn_.Bit(reg ? 49 : 53); // .BF or .H_AND
+        const bool ftz = insn_.Bit(to_predicates ? 6 : reg ? 50 : 54);
+        if (!HalfFlush(ftz, false)) return false;
+        u32 a[2], b[2], r[2];
+        if (!HalfOperand(Reg(insn_.ra), insn_.Bits(47, 2), insn_.Bit(43), insn_.Bit(44), a)) return false;
+        if (reg) { if (!HalfOperand(Reg(insn_.Bits(20, 8)), insn_.Bits(28, 2), insn_.Bit(31), insn_.Bit(30), b)) return false; }
+        else if (cb) { if (!HalfOperand(Cbuf(insn_.Bits(34, 5), insn_.Bits(20, 14) * 4), 0, insn_.Bit(56), to_predicates && insn_.Bit(54), b)) return false; }
+        else HalfImmediate(b);
+        const u32 c = Pred(insn_.Bits(39, 3), insn_.Bit(42));
+        for (u32 k = 0; k < 2; ++k) r[k] = Emit(Opcode::FCmp, Type::U1, {a[k], b[k]}, cond);
+        if (to_predicates) {
+            if (flag) { r[0] = Emit(Opcode::LAnd, Type::U1, {r[0], r[1]}); r[1] = Emit(Opcode::LNot, Type::U1, {r[0]}); }
+            const u32 p = Logic(bop, r[0], c), q = Logic(bop, r[1], c);
+            SetPred(insn_.Bits(3, 3), p);
+            SetPred(insn_.Bits(0, 3), q);
+            return true;
+        }
+        const u32 yes = flag ? 0x3C00u : 0xFFFFu;
+        SetReg(insn_.rd, U(Opcode::Or, {Emit(Opcode::Select, Type::U32, {Logic(bop, r[0], c), ImmU(yes), ImmU(0)}),
+                                        Emit(Opcode::Select, Type::U32, {Logic(bop, r[1], c), ImmU(yes << 16), ImmU(0)})}));
         return true;
     }
     void HalfResult(const u32 r[2], u32 mode, bool sat) {
@@ -2083,7 +2221,9 @@ public:
             if (!HalfOperand(Cbuf(insn_.Bits(34, 5), insn_.Bits(20, 14) * 4), 0, insn_.Bit(56), insn_.Bit(54), b)) return false;
             sat = insn_.Bit(52);
         } else {
-            return Unsupported("HADD2 with an immediate (its packing is unconfirmed)");
+            if (!HalfFlush(insn_.Bit(39), false) || !HalfOperand(Reg(insn_.ra), insn_.Bits(47, 2), insn_.Bit(43), insn_.Bit(44), a)) return false;
+            HalfImmediate(b);
+            sat = insn_.Bit(52);
         }
         const u32 r[2] = {Emit(Opcode::FAdd, Type::F32, {a[0], b[0]}), Emit(Opcode::FAdd, Type::F32, {a[1], b[1]})};
         HalfResult(r, insn_.Bits(49, 2), sat);
@@ -2103,7 +2243,9 @@ public:
             if (!HalfOperand(Cbuf(insn_.Bits(34, 5), insn_.Bits(20, 14) * 4), 0, false, insn_.Bit(54), b)) return false;
             sat = insn_.Bit(52);
         } else {
-            return Unsupported("HMUL2 with an immediate (its packing is unconfirmed)");
+            if (!HalfOperand(Reg(insn_.ra), insn_.Bits(47, 2), insn_.Bit(43), insn_.Bit(44), a)) return false;
+            HalfImmediate(b);
+            sat = insn_.Bit(52);
         }
         const u32 r[2] = {Emit(Opcode::FMul, Type::F32, {a[0], b[0]}), Emit(Opcode::FMul, Type::F32, {a[1], b[1]})};
         HalfResult(r, insn_.Bits(49, 2), sat);
@@ -2132,7 +2274,11 @@ public:
             if (!HalfOperand(Cbuf(insn_.Bits(34, 5), insn_.Bits(20, 14) * 4), 0, insn_.Bit(51), false, c)) return false;
             sat = insn_.Bit(52);
         } else {
-            return Unsupported("HFMA2 with an immediate (its packing is unconfirmed)");
+            if (!HalfFlush(insn_.Bits(57, 2), true)) return false;
+            if (!HalfOperand(Reg(insn_.ra), insn_.Bits(47, 2), false, false, a)) return false;
+            HalfImmediate(b);
+            if (!HalfOperand(Reg(insn_.Bits(39, 8)), insn_.Bits(53, 2), insn_.Bit(51), false, c)) return false;
+            sat = insn_.Bit(52);
         }
         const u32 r[2] = {Emit(Opcode::FFma, Type::F32, {a[0], b[0], c[0]}), Emit(Opcode::FFma, Type::F32, {a[1], b[1], c[1]})};
         HalfResult(r, insn_.Bits(49, 2), sat);
@@ -2405,6 +2551,12 @@ public:
         case Op::IPA: return Ipa();
         case Op::LDC: return Ldc();
         case Op::HADD2: return Hadd2();
+        case Op::HSET2: return Hset2(false);
+        case Op::HSETP2: return Hset2(true);
+        case Op::HADD2_32I: return Half32i(0);
+        case Op::HMUL2_32I: return Half32i(1);
+        case Op::HFMA2_32I: return Half32i(2);
+        case Op::AL2P: return Al2p();
         case Op::HMUL2: return Hmul2();
         case Op::HFMA2: return Hfma2();
         case Op::ISBERD: return Isberd();
@@ -2457,6 +2609,8 @@ public:
             block_->end = b.end_kind;
             block_->target = b.target;
             block_->fallthrough = b.fallthrough;
+            block_->cases = b.cases;
+            block_->has_fallthrough = b.has_fallthrough;
             const bool has_end_insn = b.end_kind != shader::Block::End::Fallthrough;
             rro_.clear();
             shfl_.clear();
@@ -2483,6 +2637,21 @@ public:
                 Unsupported("KIL outside a pixel shader");
             }
             switch (b.end_kind) {
+            case shader::Block::End::Switch: { // BRX: the table's word in ra, or (predicate false) an odd value, which no case has
+                offset_ = b.insns.back();
+                insn_ = Insn{};
+                u64 w = 0;
+                read(shader::CodeOffset(offset_), w);
+                insn_ = Decode(w);
+                u32 v = Reg(insn_.Bits(8, 8));
+                if (b.has_fallthrough) {
+                    u32 go = Pred(b.pred, b.pred_not), cc = 0;
+                    if (b.cc != 0xF && CcTest(b.cc, cc)) go = Emit(Opcode::LAnd, Type::U1, {go, cc});
+                    v = Emit(Opcode::Select, Type::U32, {go, v, ImmU(0x80000001u)});
+                }
+                block_->cond = v;
+                break;
+            }
             case shader::Block::End::CondJump: case shader::Block::End::CondExit: case shader::Block::End::CondKill:
                 offset_ = b.insns.back();
                 block_->cond = Pred(b.pred, b.pred_not);

@@ -313,9 +313,16 @@ public:
 
 // A program's bytes: its header (header_bytes: 80 for graphics, 0 for compute) and the code up to
 // the end of what its control flow reaches.
-bool ReadProgramCode(AddressSpace& as, u64 addr, u32 header_bytes, std::vector<u8>& out, std::string& why) {
+// The jump tables (BRX) it uses are read from the constant buffers bound to its stage, into `constants`.
+bool ReadProgramCode(AddressSpace& as, u64 addr, u32 header_bytes, const ConstantBufferBinding* cbufs, std::vector<u8>& out, std::map<u32, u32>& constants, std::string& why) {
+    shader::ConstantReader table = [&](u32 slot, u32 offset, u32& v) {
+        offset &= 0xFFFF;
+        if (slot >= 18 || !cbufs[slot].valid || offset + 4 > cbufs[slot].size || !as.Read(cbufs[slot].address + offset, &v, 4)) return false;
+        constants[slot << 16 | offset] = v;
+        return true;
+    };
     shader::CodeReader read = [&as, addr, header_bytes](u32 o, u64& w) { return as.Read(addr + header_bytes + o, &w, 8); };
-    const shader::Cfg cfg = shader::BuildCfg(read, 8, 1u << 20);
+    const shader::Cfg cfg = shader::BuildCfg(read, 8, 1u << 20, table);
     u32 end = 0;
     for (const shader::Block& b : cfg.blocks) end = std::max(end, shader::CodeOffset(b.end));
     if (!cfg.error.empty()) end = std::max(end, cfg.error_offset + 8); // the compiler reports the error from these bytes
@@ -411,8 +418,10 @@ private:
             st.cbufs = cbuf_bind_[st.binding_group];
             std::vector<u8> guest;
             std::string why;
-            if (!ReadProgram(c.as, st.program_address, guest, why)) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + why);
+            std::map<u32, u32> constants;
+            if (!ReadProgramCode(c.as, st.program_address, shader::ShaderHeader::kSize, st.cbufs.data(), guest, constants, why)) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + why);
             shader::StageInterface iface;
+            iface.constants = std::move(constants);
             iface.cbuf_binding_base = j * 18;
             iface.texture_binding_base = 6 * 18 + j * 32; // after the 6 x 18 constant buffers; 32 per stage
             iface.global_table_binding = 6 * 18 + 6 * 32 + j;
@@ -488,9 +497,6 @@ private:
     static u32 ReadOutputTopology(const std::vector<u8>& guest) { return guest.size() < shader::ShaderHeader::kSize ? 0 : guest[15] & 0xF; }
     // The header and the code up to the end of the last instruction the control-flow analysis
     // reaches (rounded up to a whole scheduling group); at most 1 MiB of code.
-    static bool ReadProgram(AddressSpace& as, u64 addr, std::vector<u8>& out, std::string& why) {
-        return ReadProgramCode(as, addr, shader::ShaderHeader::kSize, out, why);
-    }
 
     bool in_draw_ = false;
     u32 topology_ = 0, instance_ = 0;
@@ -725,8 +731,15 @@ private:
         const u64 program = region + F(287, 256);
         std::vector<u8> guest;
         std::string why;
-        if (!ReadProgramCode(c.as, program, 0, guest, why)) return c.Gap("compute launch: program at " + Hex(program) + ": " + why);
+        ComputeCall call;
+        for (u32 i = 0; i < 8; ++i) {
+            ConstantBufferBinding& b = call.cbufs[i];
+            b.valid = F(640 + i, 640 + i);
+            b.address = (u64{F(967 + i * 64, 960 + i * 64)} << 32) | F(959 + i * 64, 928 + i * 64);
+            b.size = F(991 + i * 64, 975 + i * 64);
+        }
         shader::StageInterface iface;
+        if (!ReadProgramCode(c.as, program, 0, call.cbufs.data(), guest, iface.constants, why)) return c.Gap("compute launch: program at " + Hex(program) + ": " + why);
         iface.cbuf_binding_base = 0;
         iface.texture_binding_base = 18;
         iface.global_table_binding = 18 + 32;
@@ -736,13 +749,6 @@ private:
         iface.compute_block[2] = F(639, 624);
         iface.compute_local_bytes = F(1463, 1440);
         iface.compute_shared_bytes = F(561, 544);
-        ComputeCall call;
-        for (u32 i = 0; i < 8; ++i) {
-            ConstantBufferBinding& b = call.cbufs[i];
-            b.valid = F(640 + i, 640 + i);
-            b.address = (u64{F(967 + i * 64, 960 + i * 64)} << 32) | F(959 + i * 64, 928 + i * 64);
-            b.size = F(991 + i * 64, 975 + i * 64);
-        }
         call.regs = regs_.data();
         call.sampler_via_header = F(382, 382);
         call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, guest, iface);

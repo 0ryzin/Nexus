@@ -179,6 +179,7 @@ enum GlobalAtomicOp : u32 { AtomAdd = 0, AtomSMin, AtomUMin, AtomSMax, AtomUMax,
 // screen-space linear interpolation. FragCoord: the pixel shader's position input (0x70..0x7c:
 // x, y, z and 1/w). Centroid can be added to the interpolated modes.
 enum InputMode : u32 { InRaw = 0, InPerspective = 1, InScreenLinear = 2, InFragCoord = 3, InCentroid = 0x10,
+                       InOffset = 0x20, // with an argument: 16-bit x and y, 1/4096 of a pixel, from the pixel's centre
                        // tessellation: a per-patch attribute (its own address space), or (control
                        // shaders) an output read back
                        InPatch = 0x100, InOutput = 0x200 };
@@ -209,7 +210,9 @@ struct Block {
     std::vector<u32> code;               // instruction (value) indices, in order
     shader::Block::End end = shader::Block::End::Exit;
     u32 target = 0, fallthrough = 0;     // guest offsets
-    u32 cond = 0;                        // U1 value for the conditional ends (already includes any negation)
+    u32 cond = 0;                        // U1 value for the conditional ends (already includes any negation); Switch: the U32 value looked up
+    std::vector<std::pair<u32, u32>> cases; // Switch: value, guest offset; other values go to `fallthrough` if has_fallthrough, else exit
+    bool has_fallthrough = false;
 };
 
 // One instruction NEXUS cannot translate yet. A program with any of these is not run.

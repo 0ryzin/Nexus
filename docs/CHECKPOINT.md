@@ -25,17 +25,17 @@ Phase 2 of 9: mandatory GPU functionality (the brief's priority 1).
 
 ## Latest verified commit
 
-`a07d88e` on `engine-dev` (cube and 1D arrays; local tests 210/210 renderer checks, CI pending).
-The previous all-green CI state is `8290898`.
-- CI all green for code commit `8290898`: core, ASan/UBSan, TSan, windows (clang-cl), arm64,
-  shader-vulkan with Xvfb, shader-reference and shader-samples.
-- `nexus-linux-app` (the Go app) passes on `b37ae33`.
+The head of `engine-dev` (this file is updated in the same commit as the work it describes).
+Every push goes through a full local run: release 61/61 and ASan+UBSan 59/59 tests. CI: all jobs
+of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list`.
 
 ## Completed (verified)
 
 | Item | Evidence |
 |---|---|
 | Renderer: draws, clears, compute, textures (incl. depth and stencil, cube arrays, 1D arrays), surface cache, texture cache, batching, front face, depth clip range and clamp, depth-only draws, instancing, constant attributes, points, lines (incl. smooth), quads and polygons, 2D copies (point and bilinear) | `test_vk_renderer` 196 checks, `test_gpu_cp`; lavapipe only |
+| Texture buffers, multisampling and resolves, layered and multi-viewport rendering, all clears, storage images | `test_vk_renderer` 242 checks; `tests/deko3d` 30 checks with the real deko3d library; lavapipe only |
+| Shader compiler: all common instructions, functions, jump tables, storage images, handles in registers | `test_shader_ops` 392 checks; random programs, lavapipe against the IR interpreter: 0 differ |
 | Presentation in a host window | `test_vk_present`; `NEXUS_IPC_WINDOW=1 test_ipc` |
 | Audio core, sinks (PulseAudio/PipeWire, ALSA, WASAPI), `audout:u` | `test_audio`, `test_audout.c`; no real sound hardware tried |
 | Engine library `nexus_engine` (ABI v2), session thread, keyboard input, real-time pacing | `test_engine_abi` (CI under Xvfb) |
@@ -43,10 +43,13 @@ The previous all-green CI state is `8290898`.
 
 ## Outstanding (mandatory for 0.9.14), in working order
 
-1. **GPU:** (cube arrays and 1D arrays: done, `a07d88e`.) Texture buffers (needs the shader compiler's buffer
-   images); multisampling (MSAA targets, resolve, multisampled textures); partial, integer and
-   layered clears; layered rendering; then the remaining items in RENDERER.md "Review",
-   individually.
+1. **GPU:** in this order:
+   - counters and 3D reports (`SET_REPORT_SEMAPHORE` with a counter), conditional rendering;
+   - transform feedback; indirect draws if deko3d's macros need more;
+   - more deko3d tests: multisampled draw and resolve, blits, textures, compute, storage images;
+   - render-target textures without the trip through guest memory, GPU 2D copies, instances in
+     one draw, program analysis cached between draws (performance);
+   - the rest of RENDERER.md "Review" one by one; a long-run stability test.
 2. **AudioRenderer** (`audren:u`): work buffer size, open, `RequestUpdate` with behaviour,
    memory pools, voices (PCM16, PCM8, float, ADPCM; wave buffers, loops, pitch and resampling),
    mixes, splitters, sinks (device and circular buffer), effects (at least aux, delay, reverb,
@@ -124,21 +127,9 @@ controller system, embedding, the AArch64 JIT and a complete GPU feature set.
 
 ## Next exact actions
 
-1. **Texture buffers.** On Maxwell a buffer fetch is an ordinary 1D `TLD`, and the texture
-   header (TIC type `ONE_D_BUFFER`, 6) decides at run time that it reads a buffer. So:
-   - (a) In `gpu/texture.cpp`, decode the buffer header's 32-bit width. deko3d puts
-     `width_minus_one` and `width_minus_one_16_31` in `texture_image_control_block.h`; read the
-     bit positions from there.
-   - (b) Pass "buffer" per texture handle into compilation, as `StageInterface::texture_kind`
-     already does for integer versus float. The kind comes from the TIC in
-     `gpu/engines.cpp`/`renderer.cpp`; bump the shader cache format.
-   - (c) In `gpu/shader/spirv.cpp`, a `Dim Buffer` image as `OpImageFetch`, and on the Vulkan
-     side a `UNIFORM_TEXEL_BUFFER` with a buffer view over the guest bytes (copied, or the
-     in-place global view).
-   - (d) Test: `TLD.LZ 1D` against a buffer TIC in `test_vk_renderer`; and a mutation check.
-2. **Multisampling:**
-   - MSAA colour and depth targets (`SET_ANTI_ALIAS_ENABLE`, the surface's sample count, the
-     sample layout in guest memory);
-   - resolves (2D engine copies from MSAA surfaces and the `RESOLVE` path);
-   - multisampled textures (`TLD.MS`).
-3. Partial, integer and layered clears; layered rendering. Then the AudioRenderer.
+1. 3D-engine reports and counters: what `SET_REPORT_SEMAPHORE_D` accepts now is in
+   `gpu/engines.cpp`; samples-passed needs a Vulkan occlusion query for each counting stretch,
+   the primitive and invocation counters pipeline statistics or zero, each named.
+2. Transform feedback (`VK_EXT_transform_feedback` where the device has it).
+3. Performance of render-to-texture (see item 1 above).
+4. Then the AudioRenderer (item 2).
