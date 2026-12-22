@@ -164,7 +164,7 @@ std::string MakeImage(Device& dev, const TexturePlan& p, VkImage& image, VkDevic
 }
 
 std::vector<u64> ViewKey(const TexturePlan& p) {
-    return {static_cast<u64>(p.view_type), static_cast<u64>(p.format), p.swizzle.r, p.swizzle.g, p.swizzle.b, p.swizzle.a, p.base_level, p.level_count};
+    return {static_cast<u64>(p.view_type), static_cast<u64>(p.format), static_cast<u64>(p.swizzle.r), static_cast<u64>(p.swizzle.g), static_cast<u64>(p.swizzle.b), static_cast<u64>(p.swizzle.a), p.base_level, p.level_count};
 }
 
 std::string MakeView(Device& dev, const TexturePlan& p, VkImage image, VkImageView& view) {
