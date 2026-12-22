@@ -35,6 +35,27 @@ target_compile_options(nexus_kernel PRIVATE ${NEXUS_WARNINGS})
 target_link_libraries(nexus_kernel PUBLIC nexus_cpu nexus_memory nexus_jit nexus_fs nexus_gpu nexus_audio)
 target_link_libraries(nexus_kernel PRIVATE nexus_opus)
 
+# Game controllers (input/pads.h) through SDL 3.4.20, the version and commit the production engine
+# uses; only its controller and sensor parts, linked statically. NEXUS_SDL_DIR: a local copy of it.
+set(NEXUS_SDL_DIR "" CACHE PATH "SDL 3 sources (empty: fetched from github.com/libsdl-org/SDL)")
+foreach(off SDL_SHARED SDL_TEST_LIBRARY SDL_TESTS SDL_EXAMPLES SDL_VIDEO SDL_RENDER SDL_GPU SDL_AUDIO SDL_CAMERA SDL_DIALOG SDL_TRAY SDL_INSTALL)
+  set(${off} OFF CACHE BOOL "" FORCE)
+endforeach()
+foreach(on SDL_STATIC SDL_UNIX_CONSOLE_BUILD)
+  set(${on} ON CACHE BOOL "" FORCE)
+endforeach()
+if(NEXUS_SDL_DIR)
+  add_subdirectory(${NEXUS_SDL_DIR} ${CMAKE_CURRENT_BINARY_DIR}/sdl EXCLUDE_FROM_ALL)
+else()
+  include(FetchContent)
+  FetchContent_Declare(sdl3 GIT_REPOSITORY https://github.com/libsdl-org/SDL.git GIT_TAG f00dc919ca35b9756316e86c4777392de442f9b2)
+  FetchContent_MakeAvailable(sdl3)
+endif()
+add_library(nexus_input STATIC input/pads_sdl.cpp input/keyboard.cpp)
+target_include_directories(nexus_input PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(nexus_input PRIVATE ${NEXUS_WARNINGS})
+target_link_libraries(nexus_input PRIVATE SDL3::SDL3-static)
+
 # libopus 1.5.2, unmodified (third_party/opus/README.md): the portable floating-point build
 file(GLOB OPUS_SRC CONFIGURE_DEPENDS third_party/opus/src/*.c third_party/opus/celt/*.c third_party/opus/silk/*.c third_party/opus/silk/float/*.c)
 add_library(nexus_opus STATIC ${OPUS_SRC})
@@ -78,12 +99,13 @@ else()
     message(STATUS "NEXUS: no XCB found, so no host windows")
   endif()
 endif()
+target_link_libraries(nexus_window PUBLIC nexus_input)
 target_include_directories(nexus_window PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/third_party/Vulkan-Headers/include)
 target_compile_options(nexus_window PRIVATE ${NEXUS_WARNINGS} -Wno-missing-field-initializers) # ({sType} initialisers)
 # The independent engine as the NEXUS application loads it (abi/nexus_engine.cpp): nexus_engine.dll /
 # nexus_engine.so with the application's C interface; only that interface is exported.
-add_library(nexus_engine SHARED abi/nexus_engine.cpp)
-target_link_libraries(nexus_engine PRIVATE nexus_runtime nexus_vk nexus_window nexus_audio)
+add_library(nexus_engine SHARED abi/nexus_engine.cpp abi/session.cpp common/png.cpp)
+target_link_libraries(nexus_engine PRIVATE nexus_runtime nexus_vk nexus_window nexus_input nexus_audio)
 target_compile_options(nexus_engine PRIVATE ${NEXUS_WARNINGS})
 set_target_properties(nexus_engine PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 if(NOT NEXUS_ENGINE_VERSION)
@@ -114,6 +136,30 @@ add_executable(test_audren tests/test_audren.cpp)
 target_link_libraries(test_audren PRIVATE nexus_kernel)
 target_compile_options(test_audren PRIVATE ${NEXUS_WARNINGS})
 add_test(NAME audren COMMAND test_audren)
+add_executable(test_pads tests/test_pads.cpp)
+target_link_libraries(test_pads PRIVATE nexus_input SDL3::SDL3-static)
+target_compile_options(test_pads PRIVATE ${NEXUS_WARNINGS})
+add_test(NAME pads COMMAND test_pads)
+if(NEXUS_XCB_LIB AND NOT WIN32)
+  add_executable(test_engine_game tests/test_engine_game.cpp)
+  target_link_libraries(test_engine_game PRIVATE ${NEXUS_XCB_LIB} ${CMAKE_DL_LIBS})
+  target_include_directories(test_engine_game PRIVATE ${NEXUS_XCB_INCLUDE})
+  target_compile_options(test_engine_game PRIVATE ${NEXUS_WARNINGS})
+  target_compile_definitions(test_engine_game PRIVATE NEXUS_ENGINE_PATH="$<TARGET_FILE:nexus_engine>" NEXUS_GAME_NRO="${CMAKE_CURRENT_BINARY_DIR}/guest/game_test.nro"
+                             NEXUS_KBM_INI="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/kbm_mouse.ini")
+  add_dependencies(test_engine_game nexus_engine)
+  add_test(NAME engine_game COMMAND test_engine_game)
+  set_tests_properties(engine_game PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180 ENVIRONMENT "NEXUS_AUDIO=none")
+  add_executable(test_window tests/test_window.cpp)
+  target_link_libraries(test_window PRIVATE nexus_window)
+  target_compile_options(test_window PRIVATE ${NEXUS_WARNINGS} -Wno-missing-field-initializers)
+  add_test(NAME window COMMAND test_window)
+  set_tests_properties(window PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+add_executable(test_keyboard tests/test_keyboard.cpp)
+target_link_libraries(test_keyboard PRIVATE nexus_input)
+target_compile_options(test_keyboard PRIVATE ${NEXUS_WARNINGS})
+add_test(NAME keyboard COMMAND test_keyboard ${CMAKE_CURRENT_SOURCE_DIR}/tests/data)
 set_tests_properties(audio PROPERTIES ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan.supp")
 add_executable(test_vk_present tests/test_vk_present.cpp)
 target_link_libraries(test_vk_present PRIVATE nexus_vk nexus_window)
@@ -407,6 +453,22 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
     DEPENDS ${GUEST_DIR}/crt0.S ${GUEST_DIR}/svc.S ${GUEST_DIR}/kernel_test.c ${GUEST_DIR}/nx.h ${GUEST_DIR}/link.ld
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py
     VERBATIM)
+  # A very small game with libnx's client code (tests/third_party/libnx), run through the engine library
+  set(NXC ${CMAKE_CURRENT_SOURCE_DIR}/tests/third_party/libnx)
+  add_custom_command(
+    OUTPUT ${GUEST_OUT}/game_test.nro
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${GUEST_OUT}/game
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -c ${GUEST_DIR}/crt0.S -o ${GUEST_OUT}/game/crt0.o
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -c ${GUEST_DIR}/svc.S -o ${GUEST_OUT}/game/svc.o
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -std=gnu2x -fno-builtin -Wno-missing-field-initializers -isystem ${GUEST_DIR}/include -isystem ${NXC} -isystem ${NXC}/switch -c ${GUEST_DIR}/game_test.c -o ${GUEST_OUT}/game/game_test.o
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -std=gnu2x -w -isystem ${GUEST_DIR}/include -I ${NXC} -I ${NXC}/switch -c ${NXC}/display/parcel.c -o ${GUEST_OUT}/game/parcel.o
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -std=gnu2x -w -isystem ${GUEST_DIR}/include -I ${NXC} -I ${NXC}/switch -c ${NXC}/display/binder.c -o ${GUEST_OUT}/game/binder.o
+    COMMAND ${GUEST_LLD} -pie --no-dynamic-linker -z text -z norelro --hash-style=sysv -T ${GUEST_DIR}/link.ld ${GUEST_OUT}/game/crt0.o ${GUEST_OUT}/game/svc.o
+            ${GUEST_OUT}/game/game_test.o ${GUEST_OUT}/game/parcel.o ${GUEST_OUT}/game/binder.o -o ${GUEST_OUT}/game/game_test.elf
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py ${GUEST_OUT}/game/game_test.elf ${GUEST_OUT}/game_test.nro
+    DEPENDS ${GUEST_DIR}/crt0.S ${GUEST_DIR}/svc.S ${GUEST_DIR}/game_test.c ${GUEST_DIR}/include/string.h ${GUEST_DIR}/link.ld ${NXC}/display/parcel.c ${NXC}/display/binder.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py
+    VERBATIM)
   # The same program as AArch32 code (ARM, and Thumb-2 for the C part), run in a 32-bit process:
   # exercises the AArch32 interpreter, ARM/Thumb interworking and the 32-bit SVC convention.
   set(GUEST32_CFLAGS --target=armv8a-none-eabi -mfloat-abi=soft -O2 -ffreestanding -fPIE -fvisibility=hidden
@@ -449,7 +511,7 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
       VERBATIM)
     list(APPEND GUEST_EXEFS ${d}/main ${d}/main.npdm)
   endforeach()
-  add_custom_target(guest_programs ALL DEPENDS ${GUEST_OUT}/kernel_test.nro ${GUEST_OUT}/kernel_test_arm.nro ${GUEST_OUT}/kernel_test_thumb.nro ${GUEST_EXEFS})
+  add_custom_target(guest_programs ALL DEPENDS ${GUEST_OUT}/kernel_test.nro ${GUEST_OUT}/game_test.nro ${GUEST_OUT}/kernel_test_arm.nro ${GUEST_OUT}/kernel_test_thumb.nro ${GUEST_EXEFS})
   # Packaged content (NCA, NSP) built from the 64-bit ExeFS with SYNTHETIC keys by tools/mknca.py,
   # which encrypts with Python's "cryptography" package (independent of NEXUS's AES). Skipped,
   # and said so, when that package is missing.

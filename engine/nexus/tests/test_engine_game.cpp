@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// A game played the way the NEXUS application plays one: the engine library is loaded, a window stands in
+// for the NEXUS window, and guest/game_test.c runs inside it. Checked on the X server's own pixels:
+// nothing shows before the reveal; the picture fills the window and follows its size; keyboard (with the
+// application's own configuration file), mouse and shortcuts; screenshots; NEXUS Home paused and in the
+// background; the end by the player and by NEXUS. Needs an X server and a Vulkan device with presentation:
+// skipped (77) without, unless NEXUS_REQUIRE_DISPLAY=1. A software renderer in CI, no graphics card.
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <string>
+#include <thread>
+
+#include <dlfcn.h>
+#include <xcb/xcb.h>
+
+static int g_checks = 0, g_failed = 0;
+#define CHECK(c, ...) do { ++g_checks; if (!(c)) { ++g_failed; std::printf("FAIL line %d: %s ", __LINE__, #c); std::printf("" __VA_ARGS__); std::printf("\n"); } } while (0)
+
+static xcb_connection_t* c;
+static xcb_window_t root, outer;
+static int (*start)(const char*), (*status_)(char*, int), (*stop)(int), (*set_controllers)(const char*), (*controllers)(char*, int);
+static void (*reveal)(), (*suspend)(int), (*background)(int), (*screenshot)(), (*focus)();
+static void* (*window)();
+
+static std::string Status() { char b[4096]; return status_(b, sizeof b) > 0 ? b : "(no status)"; }
+static bool Has(const std::string& s, const char* what) { return s.find(what) != std::string::npos; }
+static double Num(const char* name) {
+    const std::string s = Status(), k = std::string("\"") + name + "\":";
+    const size_t at = s.find(k);
+    return at == std::string::npos ? -1 : std::atof(s.c_str() + at + k.size());
+}
+static bool Until(const std::function<bool()>& ok, int ms = 8000) {
+    for (int i = 0; i < ms / 20; ++i) { if (ok()) return true; std::this_thread::sleep_for(std::chrono::milliseconds(20)); }
+    return ok();
+}
+// The outer window as the screen shows it: 0xRRGGBB at a place, given in thousandths of its size.
+static unsigned At(int px, int py) {
+    xcb_get_geometry_reply_t* g = xcb_get_geometry_reply(c, xcb_get_geometry(c, outer), nullptr);
+    if (!g) return 0x1000000;
+    const int x = g->width * px / 1000, y = g->height * py / 1000;
+    xcb_translate_coordinates_reply_t* t = xcb_translate_coordinates_reply(c, xcb_translate_coordinates(c, outer, root, static_cast<int16_t>(x), static_cast<int16_t>(y)), nullptr);
+    unsigned v = 0x1000000;
+    xcb_get_image_reply_t* i = xcb_get_image_reply(c, xcb_get_image(c, XCB_IMAGE_FORMAT_Z_PIXMAP, root, t->dst_x, t->dst_y, 1, 1, ~0u), nullptr);
+    if (i && xcb_get_image_data_length(i) >= 4) { std::memcpy(&v, xcb_get_image_data(i), 4); v &= 0xFFFFFF; }
+    std::free(i); std::free(t); std::free(g);
+    return v;
+}
+static xcb_window_t Game() { return static_cast<xcb_window_t>(reinterpret_cast<uintptr_t>(window())); }
+static void Key(unsigned char code, bool down) {
+    xcb_key_press_event_t e{};
+    e.response_type = down ? XCB_KEY_PRESS : XCB_KEY_RELEASE;
+    e.detail = code;
+    e.event = Game();
+    e.root = root;
+    e.same_screen = 1;
+    xcb_send_event(c, 0, e.event, 0, reinterpret_cast<const char*>(&e));
+    xcb_flush(c);
+}
+static void Button(bool down, short x, short y) {
+    xcb_button_press_event_t e{};
+    e.response_type = down ? XCB_BUTTON_PRESS : XCB_BUTTON_RELEASE;
+    e.detail = 1;
+    e.event = Game();
+    e.root = root;
+    e.event_x = x;
+    e.event_y = y;
+    xcb_send_event(c, 0, e.event, 0, reinterpret_cast<const char*>(&e));
+    xcb_flush(c);
+}
+constexpr unsigned kBlue = 0x2040C0, kGreen = 0x20C040, kRed = 0xC02020, kOuter = 0x336699;
+constexpr unsigned char kE = 26, kD = 40, kShift = 50, kH = 43, kAlt = 64, kF11 = 95, kF12 = 96, kReturn = 36; // X key codes
+
+int main() {
+    const char* need = std::getenv("NEXUS_REQUIRE_DISPLAY");
+    const bool must = need && *need == '1';
+    auto skip = [&](const char* why) { std::printf("%s: %s\n", must ? "FAIL" : "skipped", why); return must ? 1 : 77; };
+    if (!std::filesystem::exists(NEXUS_GAME_NRO)) return skip("the guest program was not built");
+    c = xcb_connect(nullptr, nullptr);
+    if (!c || xcb_connection_has_error(c)) return skip("no display");
+    void* h = dlopen(NEXUS_ENGINE_PATH, RTLD_NOW | RTLD_LOCAL);
+    if (!h) { std::printf("FAIL: %s\n", dlerror()); return 1; }
+    auto sym = [&](const char* n, auto& f) { f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(dlsym(h, n)); if (!f) { std::printf("FAIL: %s is missing\n", n); std::exit(1); } };
+    sym("nexus_engine_start", start); sym("nexus_engine_status", status_); sym("nexus_engine_stop", stop); sym("nexus_engine_reveal", reveal);
+    sym("nexus_engine_suspend", suspend); sym("nexus_engine_background", background); sym("nexus_engine_screenshot", screenshot); sym("nexus_engine_focus", focus);
+    sym("nexus_engine_window", window); sym("nexus_engine_controllers", controllers); sym("nexus_engine_set_controllers", set_controllers);
+
+    const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(c)).data;
+    root = screen->root;
+    outer = xcb_generate_id(c);
+    const unsigned colour = kOuter;
+    xcb_create_window(c, XCB_COPY_FROM_PARENT, outer, root, 40, 30, 640, 360, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, XCB_COPY_FROM_PARENT, XCB_CW_BACK_PIXEL, &colour);
+    xcb_map_window(c, outer);
+    xcb_set_input_focus(c, XCB_INPUT_FOCUS_PARENT, outer, XCB_CURRENT_TIME);
+    xcb_flush(c);
+
+    const auto data = std::filesystem::temp_directory_path() / "nexus-engine-game-test";
+    std::error_code ec;
+    std::filesystem::remove_all(data, ec);
+    std::filesystem::create_directories(data / "shots", ec);
+    char json[64];
+    CHECK(controllers(json, sizeof json) == 2 && std::string(json) == "[]", "no controllers here: %s", json);
+    CHECK(set_controllers("[]") == -1, "no game yet");
+    const std::string request = std::string("{\"game\":\"") + NEXUS_GAME_NRO + "\",\"dataDir\":\"" + data.string() + "\",\"title\":\"NEXUS — test\",\"volume\":100,\"ownerWindow\":" + std::to_string(outer) +
+                                ",\"embed\":true,\"revealOnRequest\":true,\"revealTimeoutMs\":10000,\"homeKey\":\"Shift+H\",\"fullscreenKey\":\"F11\",\"screenshotKey\":\"Alt+F12\",\"recordKey\":\"F12\",\"screenshotDir\":\"" +
+                                (data / "shots").string() + "\",\"screenshotName\":\"Game\",\"autoMapController\":true,\"configFile\":\"" + NEXUS_KBM_INI + "\",\"kbm\":{\"mouseCamera\":true,\"look\":\"toggle\",\"pointer\":true}}";
+    CHECK(start(request.c_str()) == 0);
+    if (!Until([] { return Has(Status(), "\"ready\":true") || Has(Status(), "\"state\":\"error\""); }, 30000) || Has(Status(), "\"state\":\"error\"")) {
+        const std::string s = Status();
+        if (!must && Has(s, "\"code\":\"vulkan\"")) return skip(s.c_str());
+        std::printf("FAIL: the game did not start: %s\n", s.c_str());
+        return 1;
+    }
+
+    // the loading screen stays until NEXUS reveals the game
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    std::string s = Status();
+    CHECK(Has(s, "\"embedded\":true") && Has(s, "\"shown\":false") && Num("frames") > 0 && At(500, 700) == kOuter, "%s %06x", s.c_str(), At(500, 700));
+    reveal();
+    CHECK(Until([] { return At(500, 700) == kBlue; }), "the game's picture in the NEXUS window (%06x)", At(500, 700));
+    CHECK(Has(Status(), "\"shown\":true") && At(5, 5) == kBlue && At(995, 995) == kBlue && At(500, 250) == 0, "from corner to corner, the square in its place");
+    const double f0 = Num("frames");
+    CHECK(Until([&] { return Num("frames") > f0 + 5; }), "it goes on");
+
+    // the application's key bindings: E is A, D the stick to the right (kbm_mouse.ini)
+    Key(kE, true);
+    CHECK(Until([] { return At(500, 700) == kGreen; }), "A by key (%06x)", At(500, 700));
+    Key(kE, false);
+    CHECK(Until([] { return At(500, 700) == kBlue; }));
+    Key(kD, true);
+    CHECK(Until([] { return At(930, 250) == 0 && At(500, 250) == kBlue; }), "the stick by key");
+    Key(kD, false);
+    // the free cursor is a finger
+    Button(true, 320, 250);
+    CHECK(Until([] { return At(500, 700) == kRed; }), "a touch (%06x)", At(500, 700));
+    Button(false, 320, 250);
+    CHECK(Until([] { return At(500, 700) == kBlue; }));
+
+    // shortcuts
+    Key(kShift, true); Key(kH, true); Key(kH, false); Key(kShift, false);
+    Key(kF11, true); Key(kF11, false);
+    Key(kF12, true); Key(kF12, false);
+    CHECK(Until([] { return Num("homePresses") == 1 && Num("fullscreenPresses") == 1 && Num("recordPresses") == 1; }) && Num("screenshots") == 0, "%s", Status().c_str());
+    Key(kAlt, true); Key(kF12, true); Key(kF12, false); Key(kAlt, false);
+    CHECK(Until([] { return Num("screenshots") == 1; }) && Num("recordPresses") == 1, "Alt+F12");
+    screenshot();
+    CHECK(Until([] { return Num("screenshots") == 2; }), "asked for by NEXUS");
+    int pngs = 0;
+    for (const auto& e : std::filesystem::directory_iterator(data / "shots")) {
+        std::ifstream f(e.path(), std::ios::binary);
+        const std::string b{std::istreambuf_iterator<char>(f), {}};
+        pngs += b.size() > 100 && b.compare(1, 3, "PNG") == 0 && e.path().filename().string().rfind("Game 2", 0) == 0;
+        CHECK(static_cast<unsigned char>(b[18]) == 1 && static_cast<unsigned char>(b[19]) == 0x40 && static_cast<unsigned char>(b[23]) == 180, "320 x 180");
+    }
+    CHECK(pngs == 2, "two files, neither over the other (%d)", pngs);
+
+    // the NEXUS window changes its size; another shape gets bars
+    const unsigned size[2] = {600, 500};
+    xcb_configure_window(c, outer, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, size);
+    xcb_flush(c);
+    CHECK(Until([] { return At(5, 500) == kBlue && At(990, 500) == kBlue && At(500, 5) == 0 && At(500, 990) == 0; }), "%06x %06x", At(990, 500), At(500, 5));
+
+    // NEXUS Home, the game paused
+    suspend(1);
+    CHECK(Until([] { return At(500, 500) == kOuter; }) && Has(Status(), "\"suspended\":true"), "NEXUS shows again");
+    const double f1 = Num("frames");
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(Num("frames") == f1, "paused");
+    suspend(0);
+    focus();
+    CHECK(Until([&] { return At(500, 600) == kBlue && Num("frames") > f1 + 3; }) && Has(Status(), "\"suspended\":false"), "and back");
+    // ... or running on behind NEXUS, without the input
+    background(1);
+    CHECK(Until([] { return At(500, 500) == kOuter; }) && Has(Status(), "\"background\":true") && Has(Status(), "\"suspended\":true"));
+    const double f2 = Num("frames");
+    Key(kReturn, true); // Plus would end it
+    CHECK(Until([&] { return Num("frames") > f2 + 10; }) && Has(Status(), "\"state\":\"running\""), "it runs on, and does not see the keyboard");
+    Key(kReturn, false);
+    background(0);
+    CHECK(Until([] { return At(500, 600) == kBlue; }));
+    CHECK(set_controllers("[{\"guid\":\"x\",\"port\":0}]") == 0 && set_controllers("{") == -2 && Has(Status(), "\"players\":{\"mapped\":[]}"));
+    CHECK(Has(Status(), "\"frameTimes\":["));
+
+    // the player ends the game
+    Key(kReturn, true);
+    CHECK(Until([] { return Has(Status(), "\"state\":\"stopped\""); }), "%s", Status().c_str());
+    CHECK(Until([] { return At(500, 500) == kOuter; }, 1000) && Game() == 0, "its picture is gone");
+    // again, ended by NEXUS while it plays
+    CHECK(start(request.c_str()) == 0 && start(request.c_str()) == -1, "one game at a time");
+    CHECK(Until([] { return Has(Status(), "\"ready\":true"); }, 30000));
+    reveal();
+    CHECK(Until([] { return At(500, 500) == kBlue; }));
+    CHECK(stop(0) == 0 && !Has(Status(), "\"state\":\"running\"") && Until([] { return Has(Status(), "\"state\":\"stopped\""); }, 4000), "%s", Status().c_str());
+    // the NEXUS window closes with a game in it
+    CHECK(start(request.c_str()) == 0 && Until([] { return Has(Status(), "\"ready\":true"); }, 30000));
+    xcb_destroy_window(c, outer);
+    xcb_flush(c);
+    CHECK(Until([] { return Has(Status(), "\"state\":\"stopped\""); }), "%s", Status().c_str());
+    std::filesystem::remove_all(data, ec);
+    std::printf("a game inside NEXUS: %d checks, %d failed\n", g_checks, g_failed);
+    return g_failed != 0;
+}

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // mii:u and mii:e, the Mii characters, and irs, the infrared camera of the right Joy-Con.
 // Mii: command numbers and the character layout from libnx (services/mii.h; ISC, read, not copied), the
-// commands libnx lacks, the value ranges and the result codes from Lichii's service. NEXUS has no Mii
-// editor, so the player's own list is empty; the console's ready-made characters exist, but NEXUS draws
-// its own instead of carrying Nintendo's, and says so in the documentation. A random character takes any
+// commands libnx lacks, the value ranges and the result codes from Lichii's service. The player's own Miis
+// are the ones NEXUS's Mii editor writes to the user's Mii database (app/mii.go has the format); they are
+// only read here. The ready-made characters are NEXUS's own instead of Nintendo's.
+// A random character takes any
 // value of the documented ranges that fits the request.
 // irs: layouts from libnx's irs.h and irs.c. No controller NEXUS offers has the camera, so every camera
 // reports "unsupported", which games handle (they ask for a right Joy-Con). Original NEXUS code.
@@ -31,7 +32,7 @@ enum Field : u32 {
 constexpr std::array<u8, FieldCount> kMax = {
     3, 11, 1, 127, 127, 1, 3, 11, 9, 11, 11, 131, 99, 1,
     59, 99, 7, 6, 7, 12, 18, 23, 99, 8, 6, 11, 12, 18,
-    17, 8, 18, 35, 99, 8, 6, 18, 99, 5, 5, 8, 16,
+    17, 8, 18, 35, 99, 8, 6, 18, 99, 6, 6, 8, 16,
     19, 99, 7, 20, 1, 8, 16, 30, 0};
 struct CharInfo {
     std::array<u8, 16> id{};
@@ -41,7 +42,7 @@ struct CharInfo {
 static_assert(sizeof(CharInfo) == 0x58);
 struct CharInfoElement { CharInfo info; u32 source; };
 static_assert(sizeof(CharInfoElement) == 0x5C);
-constexpr u32 kFromDefaults = 2; // SourceFlag (1: the player's own); an element's Source is 0 (own) or 1
+constexpr u32 kFromDatabase = 1, kFromDefaults = 2; // SourceFlag; an element's Source is 0 (own) or 1
 
 bool Valid(const CharInfo& m) {
     if ((m.id[8] & 0xC0) != 0x80 || m.name[0] == 0 || m.name[10] != 0) return false; // an RFC 4122 id
@@ -61,6 +62,47 @@ CharInfo Plain() { // an average face: every feature in its middle position
     const char16_t name[] = u"no name";
     std::copy(std::begin(name), std::end(name), m.name.begin());
     return m;
+}
+// The player's Miis: the console's database file, 100 slots of 0x44 bytes (packed features, name, id,
+// checksums) after a magic number, then the version, the number used and a checksum of it all.
+struct Packed { Field field; u8 word, bit, width; };
+constexpr Packed kPacked[] = {
+    {Hair, 0, 0, 8}, {Height, 0, 8, 7}, {Mole, 0, 15, 1}, {Build, 0, 16, 7}, {HairFlip, 0, 23, 1}, {HairColor, 0, 24, 7}, {Type, 0,
+    31, 1}, {EyeColor, 1, 0, 7}, {Gender, 1, 7, 1}, {BrowColor, 1, 8, 7}, {MouthColor, 1, 16, 7}, {BeardColor, 1, 24, 7}, {GlassColor,
+    2, 0, 7}, {Eye, 2, 8, 6}, {RegionMove, 2, 14, 2}, {Mouth, 2, 16, 6}, {FontRegion, 2, 22, 2}, {EyeY, 2, 24, 5}, {GlassScale, 2, 29,
+    3}, {Brow, 3, 0, 5}, {Mustache, 3, 5, 3}, {Nose, 3, 8, 5}, {Beard, 3, 13, 3}, {NoseY, 3, 16, 5}, {MouthAspect, 3, 21, 3}, {MouthY,
+    3, 24, 5}, {BrowAspect, 3, 29, 3}, {MustacheY, 4, 0, 5}, {EyeRotate, 4, 5, 3}, {GlassY, 4, 8, 5}, {EyeAspect, 4, 13, 3}, {MoleX,
+    4, 16, 5}, {EyeScale, 4, 21, 3}, {MoleY, 4, 24, 5}, {Glass, 5, 0, 5}, {Color, 5, 8, 4}, {FaceType, 5, 12, 4}, {FaceColor, 5, 16,
+    4}, {Wrinkle, 5, 20, 4}, {Makeup, 5, 24, 4}, {EyeX, 5, 28, 4}, {BrowScale, 6, 0, 4}, {BrowRotate, 6, 4, 4}, {BrowX, 6, 8, 4},
+    {BrowY, 6, 12, 4}, {NoseScale, 6, 16, 4}, {MouthScale, 6, 20, 4}, {MustacheScale, 6, 24, 4}, {MoleScale, 6, 28, 4}};
+static_assert(std::size(kPacked) == FieldCount - 1);
+constexpr size_t kSlot = 0x44, kSlots = 100, kTail = 4 + kSlots * kSlot;
+u16 Crc(const u8* p, size_t n) { // CRC-16/CCITT
+    u32 crc = 0;
+    for (size_t i = 0; i < n; ++i) {
+        crc ^= u32{p[i]} << 8;
+        for (int k = 0; k < 8; ++k) crc = (crc << 1) ^ (crc & 0x8000 ? 0x1021 : 0);
+        crc &= 0xFFFF;
+    }
+    return static_cast<u16>(crc);
+}
+bool Sealed(const u8* p, size_t n) { const u16 c = Crc(p, n); return p[n] == c >> 8 && p[n + 1] == (c & 0xFF); } // (stored big-endian)
+std::vector<CharInfo> ReadDatabase(const std::vector<u8>& b) {
+    std::vector<CharInfo> out;
+    if (b.size() != kTail + 4 || std::memcmp(b.data(), "NFDB", 4) != 0 || b[kTail] != 1 || b[kTail + 1] >= kSlots || !Sealed(b.data(), kTail + 2)) return out;
+    for (size_t i = 0; i < b[kTail + 1]; ++i) {
+        const u8* e = b.data() + 4 + i * kSlot;
+        if (!Sealed(e, 0x40)) continue;
+        u32 words[7];
+        std::memcpy(words, e, sizeof words);
+        CharInfo m;
+        for (const Packed& p : kPacked) m.f[p.field] = static_cast<u8>(words[p.word] >> p.bit & ((1u << p.width) - 1));
+        m.f[BrowY] += 3;
+        std::memcpy(m.name.data(), e + 0x1C, 20);
+        std::memcpy(m.id.data(), e + 0x30, 16);
+        if (Valid(m) && m.f[Type] == 0) out.push_back(m); // (special characters are listed only with a special key)
+    }
+    return out;
 }
 constexpr u32 kDefaults = 8;
 CharInfo Default(u32 i) { // eight characters of NEXUS's own: hair, colours and eyes differ
@@ -114,24 +156,24 @@ CharInfo Random(u32 age, u32 gender, u32 race) { // age 0 young, 1 normal, 2 old
 
 HandlerStatus Fail(CmifContext& c, kernel::Result r) { c.result = r; return kReplied; }
 
-std::shared_ptr<kernel::ServiceObject> MakeDatabase(bool system) {
+std::shared_ptr<kernel::ServiceObject> MakeDatabase(bool system, std::shared_ptr<const std::vector<CharInfo>> own) {
     auto s = std::make_shared<TableService>("IDatabaseService");
     auto flag = [](CmifContext& c, u32& f) { return c.In(0, f); };
     s->On(0, [flag](CmifContext& c) { u32 f; if (!flag(c, f)) return c.Gap("mii: IsUpdated without its source"); c.Out<u8>(0); return kReplied; }); // nothing edits Miis while a game runs
     s->On(1, Returns<u8>(0)); // IsFullDatabase
-    s->On(2, [flag](CmifContext& c) { u32 f; if (!flag(c, f)) return c.Gap("mii: GetCount without its source"); c.Out<u32>(f & kFromDefaults ? kDefaults : 0); return kReplied; });
-    auto get = [flag](bool elements) {
+    s->On(2, [flag, own](CmifContext& c) { u32 f; if (!flag(c, f)) return c.Gap("mii: GetCount without its source"); c.Out<u32>((f & kFromDatabase ? static_cast<u32>(own->size()) : 0) + (f & kFromDefaults ? kDefaults : 0)); return kReplied; });
+    auto get = [flag, own](bool elements) {
         return [=](CmifContext& c) {
             u32 f = 0;
             if (!flag(c, f)) return c.Gap("mii: Get without its source");
             const size_t each = elements ? sizeof(CharInfoElement) : sizeof(CharInfo);
             const u64 room = c.request.b.empty() ? 0 : c.request.b[0].size / each;
-            const u32 have = f & kFromDefaults ? kDefaults : 0, n = static_cast<u32>(std::min<u64>(room, have));
+            std::vector<CharInfoElement> list;
+            if (f & kFromDatabase) for (const CharInfo& m : *own) list.push_back({m, 0});
+            for (u32 i = 0; i < kDefaults && (f & kFromDefaults); ++i) list.push_back({Default(i), 1});
+            const u32 have = static_cast<u32>(list.size()), n = static_cast<u32>(std::min<u64>(room, have));
             std::vector<u8> out(n * each);
-            for (u32 i = 0; i < n; ++i) {
-                const CharInfoElement e{Default(i), 1};
-                std::memcpy(out.data() + i * each, &e, each);
-            }
+            for (u32 i = 0; i < n; ++i) std::memcpy(out.data() + i * each, &list[i], each);
             size_t w = 0;
             if (n && !c.WriteOutBuffer(0, out.data(), out.size(), &w)) return c.Gap("mii: Get: the buffer cannot be written");
             if (n < have) return Fail(c, MiiError(2)); // InvalidArgumentSize: not all of them fit
@@ -140,13 +182,15 @@ std::shared_ptr<kernel::ServiceObject> MakeDatabase(bool system) {
         };
     };
     s->On(3, get(true)).On(4, get(false));
-    s->On(5, [](CmifContext& c) { // UpdateLatest: the current version of a character the game kept
+    s->On(5, [own](CmifContext& c) { // UpdateLatest: the current version of a character the game kept
         CharInfo m;
         u32 f = 0;
         if (!c.In(0, m) || !c.In(sizeof m, f)) return c.Gap("mii: UpdateLatest without its character");
         if (!Valid(m)) return Fail(c, MiiError(kInvalidCharInfo));
-        for (u32 i = 0; i < kDefaults && (f & kFromDefaults); ++i) {
-            const CharInfo d = Default(i);
+        std::vector<CharInfo> list;
+        if (f & kFromDatabase) list = *own;
+        for (u32 i = 0; i < kDefaults && (f & kFromDefaults); ++i) list.push_back(Default(i));
+        for (const CharInfo& d : list) {
             if (d.id != m.id) continue;
             if (std::memcmp(&d, &m, sizeof m) == 0) return Fail(c, MiiError(kNotUpdated));
             c.Out(d);
@@ -168,11 +212,16 @@ std::shared_ptr<kernel::ServiceObject> MakeDatabase(bool system) {
         c.Out(Default(i));
         return kReplied;
     });
-    s->On(11, Returns<i32>(-1)); // FindIndex: not in the player's (empty) list
-    s->On(21, [](CmifContext& c) { // GetIndex
+    auto index_of = [own](const std::array<u8, 16>& id) { for (size_t i = 0; i < own->size(); ++i) if ((*own)[i].id == id) return static_cast<i32>(i); return -1; };
+    s->On(11, [index_of](CmifContext& c) { std::array<u8, 16> id; if (!c.In(0, id)) return c.Gap("mii: FindIndex without its id"); c.Out<i32>(index_of(id)); return kReplied; });
+    s->On(21, [index_of](CmifContext& c) { // GetIndex
         CharInfo m;
         if (!c.In(0, m)) return c.Gap("mii: GetIndex without its character");
-        return Fail(c, MiiError(Valid(m) ? kNotFound : kInvalidCharInfo));
+        if (!Valid(m)) return Fail(c, MiiError(kInvalidCharInfo));
+        const i32 i = index_of(m.id);
+        if (i < 0) return Fail(c, MiiError(kNotFound));
+        c.Out<i32>(i);
+        return kReplied;
     });
     s->On(22, [](CmifContext& c) { u32 v; return c.In(0, v) ? kReplied : c.Gap("mii: SetInterfaceVersion without its version"); });
     auto refuse = [](u32 d) { return [d](CmifContext& c) { return Fail(c, MiiError(d)); }; };
@@ -194,9 +243,10 @@ struct IrsState {
 };
 } // namespace
 
-std::shared_ptr<kernel::ServiceObject> MakeMii(bool system) {
+std::shared_ptr<kernel::ServiceObject> MakeMii(bool system, std::shared_ptr<HostConfig> cfg) {
+    auto own = std::make_shared<const std::vector<CharInfo>>(ReadDatabase(cfg->mii_database));
     auto s = std::make_shared<TableService>(system ? "mii:e" : "mii:u");
-    s->On(0, [system](CmifContext& c) { u32 key; if (!c.In(0, key)) return c.Gap("mii: GetDatabaseService without its key"); c.out_objects.push_back(MakeDatabase(system)); return kReplied; });
+    s->On(0, [system, own](CmifContext& c) { u32 key; if (!c.In(0, key)) return c.Gap("mii: GetDatabaseService without its key"); c.out_objects.push_back(MakeDatabase(system, own)); return kReplied; });
     return s;
 }
 

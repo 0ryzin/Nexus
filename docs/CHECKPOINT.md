@@ -42,6 +42,8 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
 | xenOS services a game opens at start-up: network (airplane mode), friends, reports, add-on content, fonts, run-time modules, library applets, set:sys, more of am and acc | `test_services.c` 106 checks through libnx's IPC client; no game |
 | Content: updates (BKTR), compressed NCAs, add-ons, control data, firmware fonts | `test_content` 71 checks, `guest_content_update`; synthetic packages only |
 | `hwopus` (libopus 1.5.2, vendored), `mii:u`/`mii:e`, `irs` | `test_opus.c` 49 checks, `test_services.c` 133; no game |
+| Controllers: eight players, SDL 3 (Xbox, DualShock, DualSense, Pro, Joy-Con, Deck, generic), layouts, dead zones, motion, vibration, hot-plug; keyboard and mouse from the application's settings | `test_pads` 33, `test_keyboard` 38, `test_hid.c` 96 checks; SDL virtual controllers only, no real one |
+| The game inside the NEXUS window (`embed`, reveal, resize, NEXUS Home paused or in the background, shortcuts, screenshots, status) | `test_window` 22, `test_engine_game` 35 checks on X11 (Xvfb, lavapipe) with a guest program; Win32 only compiled; the Linux app's GTK side only compiled |
 | SVCs: memory attributes, physical memory, resource limits, thread activity and context, transfer memory, user-buffer requests | guest program, 71 checks in every mode |
 | Engine library `nexus_engine` (ABI v2), session thread, keyboard input, real-time pacing | `test_engine_abi` (CI under Xvfb) |
 | App: setting `emulator.independentEngine`, `Engine/independent` packaging (Windows, Linux) | `nexus-linux-app` CI; full packaging not run yet (`main`/`build/**` only) |
@@ -58,19 +60,13 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
    - `mii`: conversion from and to the 3DS and stored formats (gaps); the console's own default characters;
    - content: the app does not pass update and add-on files to the engine library yet;
    - rare SVCs: 0x23, 0x40-0x44, 0x4B/4C, 0x50.
-4. **Input:** a shared controller abstraction and back ends.
-   - Windows: XInput, plus raw HID for DualShock, DualSense, Pro Controller and Joy-Con.
-   - Linux: evdev with hot-plug through inotify on /dev/input; hidraw for rumble and motion where
-     possible; Steam Deck controls through Steam Input's virtual pad or hidraw.
-   - Features: dead zones, bindings, profiles, player assignment, rumble, motion.
-   - App: connect to the existing controller settings (`nexus_engine_controllers`,
-     `nexus_engine_set_controllers`).
-5. **Presentation inside NEXUS:**
-   - Embed into the NEXUS window (`ownerWindow`/`embed` in the start request; Win32 child
-     window; X11 reparenting into the NEXUS window).
-   - Honour `revealOnRequest`, `nexus_engine_reveal`, fullscreen and resize.
-   - Report the loading stage: the shader preparation screen (`loadStage`/`loadDone`/
-     `loadTotal`), using the independent shader cache.
+4. **Input:** done, except: a calibration page in the app (the engine learns each stick's rest position by
+   itself); keyboard bindings made in an "input profile" of the production engine for controllers.
+5. **Presentation inside NEXUS:** done for Windows and X11 (see Completed). Still to do:
+   - the loading stages of the shader preparation screen (`loadStage`/`loadDone`/`loadTotal`,
+     `nexus_engine_prepare_shaders`), with a shader cache on disk;
+   - the console's own dialogs (`HostConfig::dialog`: keyboard, error messages) shown by the app;
+   - a run of the real application with the engine (the workspace cannot build it).
 6. **CPU:**
    - x86-64 Linux uses the JIT already (the session defaults to it; `guest_kernel_jit` passes on
      Linux CI). This still needs a check that System V, W^X and invalidation are covered by tests.
@@ -90,7 +86,8 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
   run.
 - **The app has never been run with the independent engine.** The development workspace cannot
   build the Go app (no module downloads); only CI builds it.
-- **The game currently opens its own window.** The brief forbids that for 0.9.14 (item 5).
+- **On a Wayland-only desktop** (no XWayland) the game would open a window of its own; everywhere else it is
+  inside NEXUS.
 - **ARM64 Linux runs the interpreter.** No AArch64 JIT exists yet.
 
 ## Blockers
@@ -112,12 +109,11 @@ The Windows CI job of `bf84d74` failed to build a test (`M_PI`, see REGRESSION_H
 | Phase | Sessions |
 |---|---|
 | GPU mandatory items | 3–5 |
-| xenOS services and content | 3–5 |
-| Input system | 3–5 |
-| Embedded presentation and shader loading | 2–3 |
+| xenOS services and content (what real games turn up) | 1–3 |
+| Shader cache, loading stages, dialogs | 1–2 |
 | AArch64 JIT | 4–6 |
 | Validation and build | 2 |
-| **Total** | **17–28** |
+| **Total** | **11–18** |
 
 The total is higher than the previous report's 10–13 because the brief now requires a full
 controller system, embedding, the AArch64 JIT and a complete GPU feature set.
@@ -127,5 +123,6 @@ controller system, embedding, the AArch64 JIT and a complete GPU feature set.
 1. (Counters, reports, conditional rendering, transform feedback: done, 22 Dec.)
 2. (AudioRenderer and the start-up services: done, 22 Dec.)
 3. (Content, SVCs, `hwopus`, `mii`, `irs`: done, 22 Dec.)
-4. Input system, then the game view inside the NEXUS window.
+4. (Input and the game inside the NEXUS window: done, 22 Dec.) Shader cache on disk with the loading stages,
+   then the dialogs, then the AArch64 JIT and performance.
    The GPU's remaining items (deko3d tests, performance, the rare states) come back after them.

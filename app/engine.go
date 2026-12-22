@@ -789,7 +789,7 @@ func (e *Emulator) monitor(host EngineHost, st RunState, frameGenOn bool) {
 		if es.System != "" {
 			gameSystem = es.System
 		}
-		if front := es.State == "running" && es.Shown && !es.Suspended; front != inFront {
+		if front := es.State == "running" && es.Shown && !es.Suspended && !es.Embedded; front != inFront { // (a game inside NEXUS needs its window)
 			inFront = front
 			gameInFront(e.app.UI, front)
 		}

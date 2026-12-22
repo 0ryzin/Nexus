@@ -6,11 +6,12 @@ installed, stays the default, and is the fallback at all times.
 ## What it is
 
 `engine/nexus` builds `nexus_engine.dll` (Windows) or `nexus_engine.so` (Linux) from
-`abi/nexus_engine.cpp`. It is the independent engine behind the same C interface the application
+`abi/nexus_engine.cpp` (the interface) and `abi/session.cpp` (a running game). It is the independent engine behind the same C interface the application
 already loads for the production engine: interface version 2, with JSON in and out
 (`app/enginehost.go`, `app/NEXUS_ENGINE.md`).
-- **Exported:** only the eight functions the application requires (`api_version`, `info`,
-  `start`, `status`, `stop`, `set_volume`, `focus`, `suspend`). The optional ones are absent, so
+- **Exported:** the eight functions the application requires (`api_version`, `info`, `start`, `status`,
+  `stop`, `set_volume`, `focus`, `suspend`) and six optional ones (`reveal`, `background`, `screenshot`,
+  `window`, `controllers`, `set_controllers`). The others (amiibo, shader preparation, rooms) are absent, so
   the application treats them as not supported.
 - **Hidden:** everything else (`-Wl,--exclude-libs,ALL`, hidden visibility; CI checks the
   export list).
@@ -21,7 +22,9 @@ already loads for the production engine: interface version 2, with JSON in and o
 
 `nexus_engine_start` starts a thread that:
 1. Creates its own folders `<dataDir>/independent/sdmc` and `<dataDir>/independent/save`.
-2. Opens a 1280×720 window: Win32, or XCB (X11 / XWayland, so the Steam Deck too).
+2. Makes the game's window, hidden: **inside the NEXUS window** when the request has `embed` and
+   `ownerWindow` (the application's default), else one of its own. Win32, or XCB (X11 / XWayland, so the
+   Steam Deck too). It follows the NEXUS window's size and takes the keyboard when that window has it.
 3. Creates a Vulkan device with presentation, NEXUS's renderer and the presenter.
 4. Opens the host audio output (PulseAudio / PipeWire, ALSA or WASAPI; silent if none opens).
 5. Loads the game:
@@ -31,21 +34,36 @@ already loads for the production engine: interface version 2, with JSON in and o
 6. Runs the guest on the NEXUS recompiler (`NEXUS_CPU=interpreter` chooses the interpreter), in
    real time. The kernel's `pacer` hook sleeps while emulated time is more than 2 ms ahead of the
    wall clock, and drops the lag once the guest is more than 100 ms behind.
-7. Presents each frame the display shows, plays guest audio, and reads the keyboard as player
-   1's controller.
+7. Presents each frame the display shows and plays guest audio.
+8. Shows the window once the first frame is drawn and NEXUS has faded its loading screen out
+   (`nexus_engine_reveal`, or `revealTimeoutMs`).
 
-**Keyboard layout:**
-- D-pad: arrows; left stick: I/J/K/L.
-- X = A, Z = B, S = X, A = Y.
-- Q = L, W = R, 1 = ZL, 2 = ZR.
-- Enter = +, Backspace = −.
+**Controllers** (`input/pads.h`, SDL 3.4.20, the production engine's version, so the application's saved
+controllers fit both engines):
+- Up to eight players, chosen in NEXUS (`controllers`, `nexus_engine_set_controllers` while a game runs).
+  With none chosen, the controller used last is player 1.
+- The application's button layout (`buttonMap`) for player 1; `controllerType` for how controllers appear.
+- Dead zones, a learnt rest position for each stick, motion sensors, vibration, player lights. A single
+  Joy-Con works sideways.
+
+**Keyboard and mouse** (`input/keyboard.h`): the user's bindings from the session's configuration file
+(`configFile`, written by `app/kbm.go`) and the `kbm` request: mouse camera, pointer as touch screen, aim
+layer. Without a file: arrows, I/J/K/L for the left stick, X = A, Z = B, S = X, A = Y, Q/W = L/R,
+1/2 = ZL/ZR, Enter = +, Backspace = −.
+
+**Shortcuts:** `homeKey`, `fullscreenKey`, `screenshotKey`, `recordKey`, the Guide and Share buttons and the
+chosen back buttons. A shortcut's key does nothing for the game. Full screen inside NEXUS is NEXUS's own.
+
+**NEXUS Home:** `suspend` pauses the game and hides it; `background` hides it and lets it run without input.
 
 **Status** (`nexus_engine_status`):
-- `starting`, then `running`, then `stopped` when the program exits or the window is closed.
+- `starting`, then `running`, `stopping` after a stop, then `stopped`; also when the program exits or its
+  window, or the NEXUS window, is closed.
 - Or `error`, with a `code` (`window`, `vulkan`, `no-keys`, `keys`, `load`, `format`, `engine`,
   `deadlock`, `present`, `data`) and the `message`. A NEXUS gap (something not implemented) ends
   the session with its message; nothing is skipped silently.
-- `frames` counts presented frames. `programId`, `volume` and `suspended` are also reported.
+- `frames` counts presented frames. Also reported: `programId`, `volume`, `suspended`, `background`, `ready`,
+  `shown`, `embedded`, `fullscreen`, the shortcut counters, screenshots, `players` and frame times.
 
 **Volume** is the application's 0–200 % over the whole mix. **Suspend** pauses the guest and
 emulated time.
@@ -53,7 +71,7 @@ emulated time.
 ## User data
 
 - The independent engine has its **own save data and SD card**.
-- It **reads** the user's keys.
+- It **reads** the user's keys, firmware (fonts) and Miis.
 - It **never writes** to the production engine's NAND, saves, settings or shader caches. The
   test `engine_abi` checks that a session creates `independent/save` and no `nand`.
 - Saves made with one engine are not seen by the other. Copying saves between them is not
@@ -92,13 +110,17 @@ emulated time.
 |---|---|---|
 | The library through the interface: version, info, refusals, a session with NEXUS's guest test program to its exit, own save folder | `test_engine_abi` under Xvfb with lavapipe (here and in CI) | 17/17 |
 | The same without a display: ends in `error` with the window reason, no hang | `test_engine_abi` (ctest) | 17/17 |
-| Only the interface exported | `nm -D` (CI) | 8 functions |
+| A game inside another program's window: hidden until revealed, size, keys, mouse, shortcuts, screenshots, Home, stop; read from the screen | `test_engine_game` (Xvfb, lavapipe) with `guest/game_test.c` | 35/35 |
+| The window alone: focus, repeats, captured mouse, the outer window closing | `test_window` (Xvfb) | 22/22 |
+| Controllers, simulated by SDL's virtual joysticks | `test_pads` | 33/33 |
+| Only the interface exported | `nm -D` (CI) | 14 functions |
 | The same session under ASan and UBSan | development workspace | clean |
 
 **Not tested yet:**
 - the application itself with the independent engine (the Go build needs module downloads that
   are not available in the development workspace; CI builds it);
 - Windows at run time (the DLL is compiled by CI);
+- real controllers, and the Linux application's GTK window with a game in it;
 - a real game.
 
 The CPU, kernel, services, renderer and audio pass their own tests. None of that shows that a

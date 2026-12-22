@@ -230,6 +230,7 @@ std::string Presenter::Present(const GuestFrame& frame) {
     const double scale = std::min(double(extent_.width) / w, double(extent_.height) / h);
     const i32 dw = std::max(1, static_cast<i32>(std::lround(w * scale))), dh = std::max(1, static_cast<i32>(std::lround(h * scale)));
     const i32 dx = (static_cast<i32>(extent_.width) - dw) / 2, dy = (static_cast<i32>(extent_.height) - dh) / 2;
+    window_.SetPicture(dx, dy, static_cast<u32>(dw), static_cast<u32>(dh));
     const VkImage dst = images_[index];
     const bool ok = dev_.Submit([&](VkCommandBuffer cmd) {
         ImageBarrier(f, cmd, src_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,

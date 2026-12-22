@@ -373,31 +373,43 @@ static void system_services(void) {
 typedef struct { u8 id[16]; u16 name[11]; u8 f[50]; } Mii; // libnx's MiiCharInfo
 static int mii_valid(const Mii* m) { // the features' documented ranges, by their place in the layout
     static const u8 max[50] = {3, 11, 1, 127, 127, 1, 3, 11, 9, 11, 11, 131, 99, 1, 59, 99, 7, 6, 7, 12, 18, 23, 99, 8, 6, 11, 12, 18,
-                               17, 8, 18, 35, 99, 8, 6, 18, 99, 5, 5, 8, 16, 19, 99, 7, 20, 1, 8, 16, 30, 0};
+                               17, 8, 18, 35, 99, 8, 6, 18, 99, 6, 6, 8, 16, 19, 99, 7, 20, 1, 8, 16, 30, 0};
     for (int i = 0; i < 50; ++i) if (m->f[i] > max[i]) return 0;
     return (m->id[8] & 0xC0) == 0x80 && m->name[0] && !m->name[10] && m->f[27] >= 3;
 }
 static void mii_and_irs(void) {
     Service st, db, irs;
-    const u32 key = 0, all = 3, own = 1;
+    const u32 key = 0, all = 3, own = 1, ready = 2;
     CHECK(get("mii:u", &st) == 0 && serviceDispatchIn(&st, 0, key, .out_num_objects = 1, .out_objects = &db) == 0, "mii:u GetDatabaseService");
     u32 n = 99, none = 99;
     u8 full = 9, changed = 9;
-    CHECK(serviceDispatchInOut(&db, 2, all, n) == 0 && n == 8 && serviceDispatchInOut(&db, 2, own, none) == 0 && none == 0, "eight ready-made characters, none of the player's (%u, %u)", n, none);
+    CHECK(serviceDispatchInOut(&db, 2, all, n) == 0 && n == 10 && serviceDispatchInOut(&db, 2, own, none) == 0 && none == 2, "two characters of the player's and eight ready-made ones (%u, %u)", n, none);
     CHECK(out8(&db, 1, &full) == 0 && !full && serviceDispatchInOut(&db, 0, all, changed) == 0 && !changed, "not full, not changed");
-    static struct { Mii m; u32 source; } el[8];
+    static struct { Mii m; u32 source; } el[8], mine[2];
+    u32 nm = 0;
+    CHECK(serviceDispatchInOut(&db, 3, own, nm, .buffer_attrs = { OUTMAP }, .buffers = { { gbuf(0), sizeof mine } }) == 0 && nm == 2, "Get: the player's");
+    nx_read(gaddr(0), mine, sizeof mine);
+    // the second as app/mii.go encoded it, in the layout of libnx's MiiCharInfo (the eyebrows' height is stored less 3)
+    static const u8 want[50] = {3, 8, 1, 127, 24, 0, 1, 3, 2, 5, 0, 3, 38, 1, 34, 52, 3, 3, 7, 10, 8, 16, 66, 2, 3, 9, 5, 10,
+                                6, 3, 12, 0, 73, 1, 3, 7, 80, 6, 6, 8, 5, 1, 87, 1, 17, 1, 6, 16, 17, 0};
+    CHECK(memcmp(mine[1].m.f, want, 50) == 0 && mine[1].source == 0 && mine[1].m.name[0] == 'P' && mine[1].m.name[9] == 'o' && mine[1].m.id[0] == 0xFF, "every feature of it");
+    CHECK(mine[0].m.name[2] == 0xEB && mine[0].m.name[3] == 0 && mine[0].m.f[2] == 1 && mii_valid(&mine[0].m), "the first, with an accent in its name");
+    s32 where = -1;
+    CHECK(serviceDispatchInOut(&db, 21, mine[1].m, where) == 0 && where == 1, "GetIndex");
+    const struct { u8 id[16]; u8 special; } find = {{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x46, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF}, 0};
+    CHECK(serviceDispatchInOut(&db, 11, find, where) == 0 && where == 0, "FindIndex");
     CHECK(sizeof(Mii) == 0x58 && sizeof el[0] == 0x5C, "libnx's sizes");
     u32 got = 0;
-    CHECK(serviceDispatchInOut(&db, 3, all, got, .buffer_attrs = { OUTMAP }, .buffers = { { gbuf(0), sizeof el } }) == 0 && got == 8, "Get");
+    CHECK(serviceDispatchInOut(&db, 3, ready, got, .buffer_attrs = { OUTMAP }, .buffers = { { gbuf(0), sizeof el } }) == 0 && got == 8, "Get");
     nx_read(gaddr(0), el, sizeof el);
     int good = 1;
     for (int i = 0; i < 8; ++i) { good &= mii_valid(&el[i].m) && el[i].source == 1; for (int k = 0; k < i; ++k) good &= memcmp(&el[i].m, &el[k].m, 16) != 0; }
     CHECK(good, "each is valid and has an id of its own");
     static Mii one[8];
-    CHECK(serviceDispatchInOut(&db, 4, all, got, .buffer_attrs = { OUTMAP }, .buffers = { { gbuf(0), sizeof one } }) == 0 && got == 8, "Get1");
+    CHECK(serviceDispatchInOut(&db, 4, ready, got, .buffer_attrs = { OUTMAP }, .buffers = { { gbuf(0), sizeof one } }) == 0 && got == 8, "Get1");
     nx_read(gaddr(0), one, sizeof one);
     CHECK(memcmp(&one[5], &el[5].m, sizeof(Mii)) == 0, "gives the same characters");
-    CHECK(serviceDispatchInOut(&db, 4, all, got, .buffer_attrs = { OUTMAP }, .buffers = { { gbuf(0), sizeof(Mii) * 3 } }) == RES(126, 2), "a buffer for three of eight");
+    CHECK(serviceDispatchInOut(&db, 4, ready, got, .buffer_attrs = { OUTMAP }, .buffers = { { gbuf(0), sizeof(Mii) * 3 } }) == RES(126, 2), "a buffer for three of eight");
     Mii d;
     u32 index = 5;
     CHECK(serviceDispatchInOut(&db, 7, index, d) == 0 && memcmp(&d, &one[5], sizeof d) == 0, "BuildDefault");

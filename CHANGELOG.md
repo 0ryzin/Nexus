@@ -8,6 +8,13 @@ NEXUS is in preview. **0.9.12** is the latest private test build; **0.9.13** is 
 
 Nothing here is linked into the NEXUS Engine or runs a game.
 
+- **Games on NEXUS's own engine now appear inside the NEXUS window** (Windows and Linux/X11) instead of a
+  window of their own, after NEXUS's loading screen. NEXUS Home, F11, screenshots and recording keys work
+  as with the production engine. Checked with a small test program on Linux; Windows is built but not
+  tried yet, and no real game has run.
+- **NEXUS's own engine uses your controllers and your key bindings.** Xbox, PlayStation, Nintendo, Steam
+  Deck and other controllers, up to eight players, with motion, vibration and your button layouts from
+  NEXUS's settings, and the keyboard and mouse controls you set. Checked with simulated controllers only.
 - **NEXUS's own engine decodes Opus audio** (used by many games for voices and music) and answers
   games that ask for Mii characters. Checked with test sounds, not with a game.
 - **NEXUS's own engine reads game updates and add-on content.** It applies an update over the game's

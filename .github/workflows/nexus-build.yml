@@ -312,7 +312,7 @@ jobs:
         run: |
           set -euo pipefail
           cmake -S engine/nexus -B build-independent -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            "-DCMAKE_CXX_COMPILER=$LLVM_ROOT/bin/clang-cl.exe" -DNEXUS_ENGINE_COMMIT=${GITHUB_SHA::12}
+            "-DCMAKE_C_COMPILER=$LLVM_ROOT/bin/clang-cl.exe" "-DCMAKE_CXX_COMPILER=$LLVM_ROOT/bin/clang-cl.exe" -DNEXUS_ENGINE_COMMIT=${GITHUB_SHA::12}
           cmake --build build-independent --target nexus_engine
           ls -la build-independent/nexus_engine.dll
 

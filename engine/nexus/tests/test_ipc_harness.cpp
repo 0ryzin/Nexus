@@ -171,6 +171,15 @@ struct World {
         cfg->add_ons = {0x0100000000001005ull, 0x0100000000001001ull, 0x0100000000003001ull}; // (the last is another application's)
         cfg->data_content = [](u64 id) -> fs::StoragePtr { return id == 0x0100000000001005ull ? std::make_shared<fs::MemoryStorage>(std::vector<u8>(0x105, 5)) : nullptr; };
         cfg->shared_font = [](int t) { return t == 2 ? std::vector<u8>{} : std::vector<u8>(0x100 + static_cast<size_t>(t), static_cast<u8>(0x40 + t)); };
+        // a Mii database with two characters, written by the application's own code (app/mii.go buildMiiDatabase)
+        const std::string miis =
+            "4e4644420c404001880113080804178c0001696d6a6a821400000020647244445a006f00eb00000000000000000000000000"
+            "000000112233445546778899aabbccddeefff41fc8d603ff9826b44249505762c028d0c66c67e5717011013852a092751368"
+            "50006c0061007900650072002000540077006f00ffeeddccbbaa498897665544332211004316c8d6";
+        cfg->mii_database.assign(0x1A98, 0);
+        auto hex = [&](const std::string& h, size_t at) { for (size_t i = 0; i < h.size(); i += 2) cfg->mii_database[at + i / 2] = static_cast<u8>(std::stoi(h.substr(i, 2), nullptr, 16)); };
+        hex(miis, 0);
+        hex("0102a40a", 0x1A94);
         cfg->album_root = (dir / "album").string();
         cfg->control.resize(0x4000);
         std::memcpy(cfg->control.data() + 0x3060, "3.2.1", 6);
@@ -251,7 +260,8 @@ u64 nx_hid_const(int i) {
     const u64 v[] = {L::kSize, L::kNpad, L::kNpadEntrySize, L::kStyleSet, L::kJoyAssignmentMode, L::kFullKeyColor, L::kJoyColor,
                      L::kFullKeyLifo, L::kHandheldLifo, L::kJoyDualLifo, L::kJoyLeftLifo, L::kJoyRightLifo, L::kPalmaLifo, L::kSystemExtLifo,
                      L::kDeviceType, L::kSystemProperties, L::kBatteryLevel, L::kLifoHeaderSize, L::kAtomicStateSize, L::kLifoEntries,
-                     L::kStyleFullKey, L::kStyleHandheld, L::kDeviceFullKey, L::kDeviceHandheldLeft, L::kDeviceHandheldRight};
+                     L::kStyleFullKey, L::kStyleHandheld, L::kDeviceFullKey, L::kDeviceHandheldLeft, L::kDeviceHandheldRight,
+                     L::kStyleJoyDual, L::kStyleJoyLeft, L::kStyleJoyRight, L::kDeviceJoyLeft, L::kDeviceJoyRight, L::kSixAxisLifos, L::kSixAxisLifoSize, L::kSixAxisStateSize, L::kTouch, L::kTouchStateSize};
     return i >= 0 && i < static_cast<int>(sizeof v / sizeof v[0]) ? v[i] : ~0ull;
 }
 int nx_shared_read(u32 handle, u64 off, void* dst, size_t n) {
@@ -297,6 +307,33 @@ void nx_set_docked(int docked) { g->cfg->docked = docked != 0; }
 void nx_set_input(u64 buttons, i32 lx, i32 ly) {
     g->cfg->input = [buttons, lx, ly](u64& b, i32 st[4]) { b = buttons; st[0] = lx; st[1] = ly; st[2] = st[3] = 0; };
 }
+// Several players' controllers (tests/test_hid.c): the frame hid reads from now on.
+static input::Frame g_players;
+static input::Rumble g_rumbled[8][2];
+void nx_players_on(int on) {
+    if (!on) { g->cfg->controllers = nullptr; g->cfg->rumble = nullptr; return; }
+    g_players = {};
+    g->cfg->controllers = [](input::Frame& f) { f = g_players; };
+    g->cfg->rumble = [](u32 p, bool right, const input::Rumble& r) { g_rumbled[p][right] = r; };
+}
+void nx_player(int p, int connected, int kind, u64 buttons, const i32* sticks) {
+    input::PadState& s = g_players.pads[p];
+    s.connected = connected != 0;
+    s.kind = static_cast<input::PadKind>(kind);
+    s.buttons = buttons;
+    for (int i = 0; i < 4; ++i) s.sticks[i] = sticks ? sticks[i] : 0;
+}
+void nx_motion(int p, int half, const float* accel, const float* gyro) {
+    input::Motion& m = g_players.pads[p].motion[half];
+    m.present = true;
+    for (int i = 0; i < 3; ++i) { m.accel[i] = accel[i]; m.gyro[i] = gyro[i]; }
+}
+void nx_touch(int n, const u32* id_x_y) {
+    g_players.touches.clear();
+    for (int i = 0; i < n; ++i) g_players.touches.push_back({id_x_y[i * 3], id_x_y[i * 3 + 1], id_x_y[i * 3 + 2]});
+}
+void nx_rumbled(int p, int right, float* out) { std::memcpy(out, &g_rumbled[p][right], 16); }
+void nx_present_as(int how) { g->cfg->present_as = static_cast<input::Present>(how); }
 // A transfer memory object over heap memory, as svcCreateTransferMemory makes it (the SVC itself is
 // checked by the guest kernel test): the source is locked until the object goes away.
 u32 nx_transfer_memory_at(u64 heap_offset, u64 size) {

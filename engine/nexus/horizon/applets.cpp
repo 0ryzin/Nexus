@@ -289,6 +289,11 @@ struct Applet : std::enable_shared_from_this<Applet> {
             std::memcpy(b.data() + 8, cfg->user_id, 16);
             return done_with(b);
         case Controller: { // s8 players, u32 the chosen player's npad id, u32 result
+            // in: private arguments, then a header: the fewest and most players, ..., single mode at byte 5 (libnx's hid_la.h)
+            if (cfg->controllers_asked && in.size() > 2 && in[2].size() >= 7) {
+                const bool one = in[2][5] != 0;
+                cfg->controllers_asked(one ? 1u : in[2][0], one ? 1u : in[2][1]);
+            }
             b.assign(12, 0);
             const u32 players = std::max(1u, cfg->players ? cfg->players() : 1u), npad = cfg->docked ? 0 : 0x20;
             b[0] = static_cast<u8>(players);

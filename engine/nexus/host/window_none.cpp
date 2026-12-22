@@ -4,7 +4,7 @@
 
 namespace nexus::host {
 
-std::unique_ptr<Window> Window::Create(const std::string&, u32, u32, std::string& why) {
+std::unique_ptr<Window> Window::Create(const WindowOptions&, std::string& why) {
     why = "this NEXUS build has no window system support (XCB was not found when it was built)";
     return nullptr;
 }

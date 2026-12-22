@@ -144,3 +144,10 @@ Vulkan itself is loaded at run time from the system.
 (https://github.com/xiph/opus, commit `ddbe48383984d56acd9e1ab6a090c54ca6b735a6`), under the BSD
 3-clause licence in `COPYING` there (also in the packages as `Licences/libopus-BSD-3-Clause.txt`).
 The independent engine decodes the console's Opus audio with it.
+
+## SDL 3 (Sam Lantinga and others)
+
+The independent engine links the controller parts of SDL 3.4.20 (https://github.com/libsdl-org/SDL,
+commit `f00dc919ca35b9756316e86c4777392de442f9b2`), unmodified, under the zlib licence. The build
+fetches the source; the packages carry the licence as `Licences/SDL3-Zlib.txt`. The key names in
+`engine/nexus/input/key_names.inc` come from the same source.

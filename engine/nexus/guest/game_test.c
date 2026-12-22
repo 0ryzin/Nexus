@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// A very small game, as guest code: it opens the display, the GPU driver and the controllers through
+// NEXUS's services with libnx's own client code (tests/third_party/libnx: its IPC headers, parcel.c and
+// binder.c, unmodified), then draws one picture per display refresh with the CPU. The picture's colour
+// shows what it sees: blue, green while A is held, red while the screen is touched, white while the
+// controller is gone; a black square follows the left stick. A also vibrates the controller. Plus ends it.
+// tests/test_engine_game.cpp runs it through the NEXUS application's interface.
+#include <string.h>
+
+#include "switch/display/binder.h"
+#include "switch/display/buffer_producer.h"
+#include "switch/display/parcel.h"
+#include "switch/display/types.h"
+#include "switch/nvidia/graphic_buffer.h"
+#include "switch/nvidia/ioctl.h"
+#include "switch/services/hid.h"
+#include "switch/sf/service.h"
+#include "switch/sf/tipc.h"
+
+// guest/svc.S (only what is used here; nx.h has its own names for libnx's types)
+Result svcConnectToNamedPort(Handle* out, const char* name);
+Result svcOutputDebugString(const char* s, u64 n);
+Result svcGetInfo(u64* out, u32 type, Handle h, u64 sub);
+Result svcMapSharedMemory(Handle h, uintptr_t addr, uintptr_t size, u32 perm);
+Result svcCreateTransferMemory(Handle* out, uintptr_t addr, uintptr_t size, u32 perm);
+Result svcWaitSynchronization(s32* index, const Handle* handles, s32 count, s64 timeout);
+Result svcResetSignal(Handle h);
+Result svcSetHeapSize(u64* out, u64 size);
+void* armGetTls(void) { void* p; __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(p)); return p; }
+
+// what crt0.S and the compiler need
+void* memset(void* d, int c, size_t n) { u8* p = d; while (n--) *p++ = (u8)c; return d; }
+void* memcpy(void* d, const void* s, size_t n) { u8* a = d; const u8* b = s; while (n--) *a++ = *b++; return d; }
+int memcmp(const void* a, const void* b, size_t n) { const u8 *x = a, *y = b; for (; n--; ++x, ++y) if (*x != *y) return *x - *y; return 0; }
+size_t strlen(const char* s) { size_t n = 0; while (s[n]) ++n; return n; }
+typedef struct { u64 offset, info; s64 addend; } Rela;
+void nx_relocate(u64 base, const u64* dyn) { // the program's own relative relocations
+    const Rela* r = 0;
+    u64 size = 0;
+    for (; dyn[0]; dyn += 2) { if (dyn[0] == 7) r = (const Rela*)(base + dyn[1]); if (dyn[0] == 8) size = dyn[1]; }
+    for (u64 i = 0; i < size / sizeof *r; ++i) *(u64*)(base + r[i].offset) = base + (u64)r[i].addend;
+}
+
+static void Say(const char* s) { svcOutputDebugString(s, strlen(s)); }
+static void Need(Result r, const char* what) { // stops the program with the reason
+    if (!r) return;
+    char b[96] = "game_test: failed: ";
+    size_t n = strlen(b);
+    memcpy(b + n, what, strlen(what) + 1);
+    n += strlen(what);
+    b[n++] = ' ';
+    for (int i = 28; i >= 0; i -= 4) b[n++] = "0123456789abcdef"[r >> i & 15];
+    b[n++] = '\n';
+    b[n] = 0;
+    Say(b);
+    __asm__ volatile("svc 0x7");
+}
+#define OBJ(s, cmd, out) serviceDispatch(s, cmd, .out_num_objects = 1, .out_objects = out)
+
+static TipcService sm;
+static void Get(const char* name, Service* out) {
+    u64 n = 0;
+    memcpy(&n, name, strlen(name));
+    Handle h = 0;
+    Need(tipcDispatchIn(&sm, 1, n, .out_handle_attrs = { SfOutHandleAttr_HipcMove }, .out_handles = &h), name);
+    serviceCreate(out, h);
+}
+
+// ---- the GPU driver: only memory objects are needed ----
+static Service nv;
+static u32 Ioctl(u32 fd, u32 request, void* argp) {
+    const size_t size = _NV_IOC_SIZE(request);
+    const u32 dir = _NV_IOC_DIR(request);
+    const struct { u32 fd, request; } in = { fd, request };
+    u32 error = 0;
+    Need(serviceDispatchInOut(&nv, 1, in, error,
+        .buffer_attrs = { SfBufferAttr_HipcAutoSelect | SfBufferAttr_In, SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out },
+        .buffers = { { argp, dir & _NV_IOC_WRITE ? size : 0 }, { argp, dir & _NV_IOC_READ ? size : 0 } }), "ioctl");
+    return error;
+}
+static u32 MemoryObject(u32 fd, void* at, u32 size) { // its global id
+    struct { u32 size, handle; } create = { size, 0 };
+    struct { u32 handle, heaps, flags, align; u8 kind, pad[7]; u64 addr; } alloc = { 0, 0, 1, 0x1000, 0, {0}, (u64)at };
+    struct { u32 id, handle; } id = { 0, 0 };
+    Need(Ioctl(fd, _NV_IOWR(0x01, 0x01, create), &create), "nvmap create");
+    alloc.handle = id.handle = create.handle;
+    Need(Ioctl(fd, _NV_IOWR(0x01, 0x04, alloc), &alloc), "nvmap alloc");
+    Need(Ioctl(fd, _NV_IOWR(0x01, 0x0E, id), &id), "nvmap id");
+    return id.id;
+}
+
+// ---- the display's buffer queue (Android's IGraphicBufferProducer; libnx's buffer_producer.c is for GCC only) ----
+static Binder binder;
+static void Token(Parcel* p) { parcelCreate(p); parcelWriteInterfaceToken(p, "android.gui.IGraphicBufferProducer"); }
+
+enum { W = 320, H = 180, Buffers = 3 };
+static u32 (*pixels[Buffers])[W];
+
+static void Preallocate(s32 slot, u32 nvmap_id) {
+    struct { u32 magic, width, height, stride, format, usage, pid, refs, fds, ints; NvGraphicBuffer g; } b;
+    memset(&b, 0, sizeof b);
+    NvGraphicBuffer g;
+    memset(&g, 0, sizeof g);
+    g.unk0 = -1;
+    g.nvmap_id = nvmap_id;
+    g.magic = 0xDAFFCAFF;
+    g.pid = 42;
+    g.usage = GRALLOC_USAGE_HW_COMPOSER | GRALLOC_USAGE_HW_RENDER | GRALLOC_USAGE_HW_TEXTURE;
+    g.format = g.ext_format = PIXEL_FORMAT_RGBA_8888;
+    g.stride = W;
+    g.total_size = W * H * 4;
+    g.num_planes = 1;
+    g.planes[0].width = W;
+    g.planes[0].height = H;
+    g.planes[0].color_format = NvColorFormat_A8B8G8R8;
+    g.planes[0].layout = NvLayout_Pitch;
+    g.planes[0].pitch = W * 4;
+    g.planes[0].kind = NvKind_Pitch;
+    g.planes[0].size = W * H * 4;
+    const u32 ints = (sizeof(NvGraphicBuffer) - sizeof(NativeHandle)) / 4;
+    b.magic = 0x47424652; b.width = W; b.height = H; b.stride = W; b.format = PIXEL_FORMAT_RGBA_8888; b.usage = g.usage; b.pid = 42; b.ints = ints;
+    memcpy(&b.g, &g.header + 1, ints * 4);
+    Parcel in, out;
+    Token(&in);
+    parcelCreate(&out);
+    parcelWriteInt32(&in, slot);
+    parcelWriteInt32(&in, 1);
+    parcelWriteFlattenedObject(&in, &b, 40 + ints * 4);
+    Need(parcelTransact(&binder, 14, &in, &out), "SET_PREALLOCATED_BUFFER");
+}
+static s32 Dequeue(void) { // -1: none is free yet
+    Parcel in, out;
+    Token(&in);
+    parcelCreate(&out);
+    parcelWriteInt32(&in, 1); // do not wait
+    parcelWriteUInt32(&in, W);
+    parcelWriteUInt32(&in, H);
+    parcelWriteInt32(&in, PIXEL_FORMAT_RGBA_8888);
+    parcelWriteUInt32(&in, GRALLOC_USAGE_HW_COMPOSER | GRALLOC_USAGE_HW_RENDER | GRALLOC_USAGE_HW_TEXTURE);
+    Need(parcelTransact(&binder, 3, &in, &out), "DEQUEUE_BUFFER");
+    const s32 slot = parcelReadInt32(&out);
+    if (parcelReadInt32(&out)) { size_t n = 0; parcelReadFlattenedObject(&out, &n); }
+    return parcelReadInt32(&out) ? -1 : slot;
+}
+static void Request(s32 slot) {
+    Parcel in, out;
+    Token(&in);
+    parcelCreate(&out);
+    parcelWriteInt32(&in, slot);
+    Need(parcelTransact(&binder, 1, &in, &out), "REQUEST_BUFFER");
+}
+static void Queue(s32 slot) {
+    BqBufferInput q;
+    memset(&q, 0, sizeof q);
+    q.crop.right = W;
+    q.crop.bottom = H;
+    q.swapInterval = 1;
+    Parcel in, out;
+    Token(&in);
+    parcelCreate(&out);
+    parcelWriteInt32(&in, slot);
+    parcelWriteFlattenedObject(&in, &q, sizeof q);
+    Need(parcelTransact(&binder, 7, &in, &out), "QUEUE_BUFFER");
+}
+
+int nx_main(Handle main_thread) {
+    (void)main_thread;
+    Handle port = 0;
+    Need(svcConnectToNamedPort(&port, "sm:"), "sm:");
+    tipcCreate(&sm, port);
+    Need(tipcDispatch(&sm, 0, .in_send_pid = true), "sm: RegisterClient");
+    u64 heap = 0;
+    Need(svcSetHeapSize(&heap, 0x400000), "heap");
+
+    Get("nvdrv", &nv);
+    Handle work = 0;
+    Need(svcCreateTransferMemory(&work, heap, 0x100000, 0), "transfer memory");
+    const u32 work_size = 0x100000;
+    u32 error = 0;
+    Need(serviceDispatchInOut(&nv, 3, work_size, error, .in_num_handles = 2, .in_handles = { 0xFFFF8001, work }), "nvdrv Initialize");
+    struct { u32 fd, error; } opened;
+    static const char nvmap[] = "/dev/nvmap";
+    Need(serviceDispatchOut(&nv, 0, opened, .buffer_attrs = { SfBufferAttr_In | SfBufferAttr_HipcMapAlias }, .buffers = { { nvmap, sizeof nvmap - 1 } }), "nvdrv Open");
+
+    Service vi, display, relay;
+    Get("vi:u", &vi);
+    const u32 zero = 0;
+    Need(serviceDispatchIn(&vi, 0, zero, .out_num_objects = 1, .out_objects = &display), "GetDisplayService");
+    Need(OBJ(&display, 100, &relay), "GetRelayService");
+    struct { char data[0x40]; } name = { "Default" };
+    u64 display_id = 0;
+    Need(serviceDispatchInOut(&display, 1010, name, display_id), "OpenDisplay");
+    Handle vsync = 0;
+    Need(serviceDispatchIn(&display, 5202, display_id, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &vsync), "vsync event");
+    const struct { u32 flags, pad; u64 display; } stray = { 0, 0, display_id };
+    struct { u64 layer, size; } layer;
+    static u8 window[0x100];
+    Need(serviceDispatchInOut(&display, 2030, stray, layer, .buffer_attrs = { SfBufferAttr_Out | SfBufferAttr_HipcMapAlias }, .buffers = { { window, sizeof window } }), "CreateStrayLayer");
+    const ParcelHeader* h = (const ParcelHeader*)window;
+    binderCreate(&binder, *(const s32*)&window[h->payload_off + 8]);
+    Need(binderInitSession(&binder, &relay), "binder session");
+    Parcel in, out;
+    Token(&in);
+    parcelCreate(&out);
+    parcelWriteInt32(&in, 0);
+    parcelWriteInt32(&in, NATIVE_WINDOW_API_CPU);
+    parcelWriteInt32(&in, 0);
+    Need(parcelTransact(&binder, 10, &in, &out), "CONNECT");
+    for (s32 i = 0; i < Buffers; ++i) {
+        pixels[i] = (void*)(heap + 0x100000 + 0x40000ull * (u32)i);
+        Preallocate(i, MemoryObject(opened.fd, pixels[i], 0x40000));
+    }
+
+    Service hid, resource;
+    Get("hid", &hid);
+    const u64 aruid = 0x100;
+    Need(serviceDispatchIn(&hid, 0, aruid, .in_send_pid = true, .out_num_objects = 1, .out_objects = &resource), "hid CreateAppletResource");
+    Handle shared = 0;
+    Need(serviceDispatch(&resource, 0, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &shared), "hid shared memory");
+    u64 region = 0;
+    svcGetInfo(&region, 14, 0xFFFF8001, 0);
+    const HidSharedMemory* pad = (const HidSharedMemory*)(region + 0x800000);
+    Need(svcMapSharedMemory(shared, (uintptr_t)pad, 0x40000, 1), "map hid");
+    const struct { u32 v, pad; u64 aruid; } styles = { HidNpadStyleTag_NpadFullKey | HidNpadStyleTag_NpadHandheld, 0, aruid };
+    Need(serviceDispatchIn(&hid, 100, styles, .in_send_pid = true), "SetSupportedNpadStyleSet");
+    static const u32 ids[2] = { HidNpadIdType_No1, HidNpadIdType_Handheld };
+    Need(serviceDispatchIn(&hid, 102, aruid, .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_In }, .buffers = { { ids, sizeof ids } }, .in_send_pid = true), "SetSupportedNpadIdType");
+    Need(serviceDispatchIn(&hid, 103, aruid, .in_send_pid = true), "ActivateNpad");
+    Need(serviceDispatchIn(&hid, 11, aruid, .in_send_pid = true), "ActivateTouchScreen");
+    Say("game_test: running\n");
+
+    int requested[Buffers] = {0}, was_a = 0;
+    for (;;) {
+        s32 which = 0;
+        Need(svcWaitSynchronization(&which, &vsync, 1, 1000000000), "waiting for the display");
+        svcResetSignal(vsync);
+        const HidNpadInternalState* one = &pad->npad.entries[0].internal_state;
+        const HidNpadInternalState* hand = &pad->npad.entries[8].internal_state;
+        const HidNpadCommonLifo* l = hand->style_set ? &hand->handheld_lifo : &one->full_key_lifo;
+        const int connected = hand->style_set || one->style_set;
+        const HidNpadCommonState s = l->storage[l->header.tail].state;
+        const s32 touches = pad->touchscreen.lifo.storage[pad->touchscreen.lifo.header.tail].state.count;
+        if (s.buttons & HidNpadButton_Plus) break;
+        const int a = (s.buttons & HidNpadButton_A) != 0;
+        if (a != was_a) {
+            const struct { u32 handle; HidVibrationValue v; u32 pad; u64 aruid; } vib = { hand->style_set ? 4 | 0x20 << 8 : 3, { a ? 0.5f : 0, 160, a ? 0.5f : 0, 320 }, 0, aruid };
+            Need(serviceDispatchIn(&hid, 201, vib, .in_send_pid = true), "SendVibrationValue");
+            was_a = a;
+        }
+        const s32 slot = Dequeue();
+        if (slot < 0 || slot >= Buffers) continue;
+        if (!requested[slot]) { Request(slot); requested[slot] = 1; }
+        const u32 colour = !connected ? 0xFFFFFFFF : touches ? 0xFF2020C0 : a ? 0xFF40C020 : 0xFFC04020; // ABGR
+        for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) pixels[slot][y][x] = colour;
+        const int cx = W / 2 + s.analog_stick_l.x * (W / 2 - 20) / 32767, cy = H / 4 - s.analog_stick_l.y * (H / 4 - 20) / 32767;
+        for (int y = cy - 10; y < cy + 10; ++y) for (int x = cx - 10; x < cx + 10; ++x) pixels[slot][y][x] = 0xFF000000;
+        Queue(slot);
+    }
+    Say("game_test: ended by the player\n");
+    return 0;
+}

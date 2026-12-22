@@ -15,6 +15,7 @@ package main
 #cgo pkg-config: gtk+-3.0 webkit2gtk-4.1
 #include <stdlib.h>
 #include <gtk/gtk.h>
+#include <gdk/gdkx.h>
 #include <webkit2/webkit2.h>
 
 extern void goFocus(int in);
@@ -91,6 +92,11 @@ static void nx_quit(void) { gtk_main_quit(); }
 static void nx_fullscreen(int on) { if (on) gtk_window_fullscreen(GTK_WINDOW(nx_win)); else gtk_window_unfullscreen(GTK_WINDOW(nx_win)); }
 static void nx_iconify(void) { gtk_window_iconify(GTK_WINDOW(nx_win)); }
 static void nx_present(void) { gtk_widget_show(nx_win); gtk_window_present(GTK_WINDOW(nx_win)); gtk_widget_grab_focus(GTK_WIDGET(nx_view)); }
+// the window's number on the X server; 0 on a Wayland display
+static unsigned long nx_xid(void) {
+	GdkWindow *w = nx_win ? gtk_widget_get_window(nx_win) : NULL;
+	return w && GDK_IS_X11_WINDOW(w) ? (unsigned long)gdk_x11_window_get_xid(w) : 0;
+}
 static void nx_hide(void) { gtk_widget_hide(nx_win); }
 static void nx_size(int *w, int *h) { gtk_window_get_size(GTK_WINDOW(nx_win), w, h); }
 
@@ -220,8 +226,18 @@ func (u *gtkUI) dispatchWait(fn func()) {
 	<-done
 }
 
-func (u *gtkUI) Native() bool          { return true }
-func (u *gtkUI) WindowHandle() uintptr { return 0 }
+func (u *gtkUI) Native() bool { return true }
+
+// WindowHandle: the X window the independent engine draws the game in. The production engine opens a
+// window of its own on Linux, so it gets none, as before.
+func (u *gtkUI) WindowHandle() uintptr {
+	if !u.app.Emu.Builds.independentSelected() {
+		return 0
+	}
+	var id uintptr
+	u.dispatchWait(func() { id = uintptr(C.nx_xid()) })
+	return id
+}
 func (u *gtkUI) IsFullscreen() bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -349,6 +365,11 @@ func runUI(a *App, url string) {
 	u := &gtkUI{app: a, gaming: gamingMode()}
 	theGTK = u
 	a.UI = u
+	// the independent engine draws the game inside this window, which needs X11 (XWayland on a
+	// Wayland desktop); GTK would choose Wayland by itself
+	if os.Getenv("GDK_BACKEND") == "" && os.Getenv("DISPLAY") != "" && a.Emu.Builds.independentSelected() {
+		_ = os.Setenv("GDK_BACKEND", "x11")
+	}
 	w, h := settings.Display.Width, settings.Display.Height
 	if w < 960 || h < 540 {
 		w, h = 1280, 800

@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// One game running for the NEXUS application (abi/nexus_engine.cpp has the interface): the game and its
+// files, the window (inside NEXUS's own, or separate), the renderer, sound, the players' controllers and
+// the shortcuts, on a thread of its own. Every other thread only asks for things and reads the status.
+// Original NEXUS code.
+#pragma once
+#include <atomic>
+#include <chrono>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "abi/json.h"
+#include "input/keyboard.h"
+#include "input/pads.h"
+
+namespace nexus::audio { class AudioCore; }
+namespace nexus::host { class Window; }
+
+namespace nexus::abi {
+
+struct Request { // app/enginehost.go EngineRequest
+    std::string game, data_dir, title, applet;
+    std::vector<std::string> contents; // updates and add-ons for the game
+    std::string config_file;           // the session's settings; the keyboard and mouse controls are read from it
+    int volume = 100;
+    uintptr_t owner_window = 0;
+    bool embed = false, fullscreen = false;
+    bool reveal_on_request = false;
+    int reveal_timeout_ms = 1500;
+    std::string home_key, fullscreen_key, screenshot_key, record_key;
+    bool home_button = true, capture_button = true;
+    std::string screenshot_dir, screenshot_name = "NEXUS";
+    std::string controller_type;       // "" | pro | dual_joycon | handheld
+    input::PadOptions pads;
+    input::KeyboardOptions keyboard;
+
+    // Null fields keep their defaults; false when the request names no game or data folder.
+    static bool Parse(const JsonValue& o, Request& out);
+};
+std::vector<input::PadChoice> ParsePlayers(const JsonValue& list);
+
+class Session {
+public:
+    explicit Session(Request r);
+    ~Session(); // stops, and waits until the game has ended
+    void Start();
+    void Stop();    // asks; the state becomes "stopping", then "stopped"
+    bool Finished();
+    std::string StatusJson();
+
+    void SetVolume(int percent);
+    void Suspend(bool on) { background_ = false; suspended_ = on; }  // paused, the window hidden
+    void Background(bool on) { suspended_ = false; background_ = on; } // the window hidden, no input, the game goes on
+    void Reveal() { reveal_ = true; }
+    void Focus() { focus_ = true; }
+    void Screenshot() { ++shots_wanted_; }
+    uintptr_t Window() const { return native_; }
+    void SetPlayers(std::vector<input::PadChoice> players);
+    // The controllers as the running game's session knows them; false when it has none open.
+    bool ListPads(std::vector<input::PadInfo>& out);
+
+private:
+    using clock = std::chrono::steady_clock;
+    void Run();
+    void Loop(); // once every few milliseconds: window, controllers, shortcuts
+    void Shortcuts(const input::HostInput& in);
+    void SaveShot(const std::vector<u8>& rgba, u32 width, u32 height);
+    void SetState(const char* s, std::string code = {}, std::string message = {});
+    void Fail(const std::string& code, const std::string& message) { SetState("error", code, message); }
+
+    Request req_;
+    std::thread thread_;
+    std::atomic<bool> stop_{false}, suspended_{false}, background_{false}, reveal_{false}, focus_{false}, shown_{false}, ready_{false};
+    std::atomic<u64> frames_{0}, home_{0}, full_presses_{0}, record_{0}, shots_{0}, shot_failures_{0}, shots_wanted_{0};
+    std::atomic<int> volume_{100};
+    std::atomic<uintptr_t> native_{0};
+    std::atomic<bool> embedded_{false}, fullscreen_{false};
+    std::atomic<u32> asked_min_{0}, asked_max_{0}, asks_{0};
+    std::shared_ptr<audio::AudioCore> audio_;
+
+    std::mutex m_; // below, for the status
+    std::string state_ = "starting", code_, message_, notes_, last_shot_;
+    u64 program_id_ = 0;
+    std::deque<float> frame_times_; // milliseconds, oldest first
+    std::shared_ptr<input::Pads> pads_;
+
+    // the session's thread only
+    std::unique_ptr<host::Window> window_;
+    std::unique_ptr<input::Keyboard> keyboard_;
+    input::Shortcut home_key_, fullscreen_key_, screenshot_key_, record_key_;
+    input::Frame players_;       // what the game sees
+    u64 pad_home_ = 0, pad_capture_ = 0;
+    u64 shots_done_ = 0;
+    clock::time_point last_loop_{}, ready_at_{}, last_frame_{};
+    bool visible_ = false;
+};
+
+} // namespace nexus::abi

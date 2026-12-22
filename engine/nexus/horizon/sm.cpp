@@ -56,7 +56,7 @@ std::shared_ptr<kernel::ServiceObject> MakeVi(const std::string& name, std::shar
 std::shared_ptr<kernel::ServiceObject> MakeAudout(std::shared_ptr<HostConfig> cfg); // audout.cpp
 std::shared_ptr<kernel::ServiceObject> MakeAudren(std::shared_ptr<HostConfig> cfg); // audren.cpp
 std::shared_ptr<kernel::ServiceObject> MakeHwopus();                                // hwopus.cpp
-std::shared_ptr<kernel::ServiceObject> MakeMii(bool system);                        // mii_irs.cpp
+std::shared_ptr<kernel::ServiceObject> MakeMii(bool system, std::shared_ptr<HostConfig> cfg); // mii_irs.cpp
 std::shared_ptr<kernel::ServiceObject> MakeIrs();
 std::shared_ptr<kernel::ServiceObject> MakeSystemService(const std::string& name, std::shared_ptr<HostConfig> cfg); // system_services.cpp
 
@@ -86,8 +86,8 @@ void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg) {
     auto audren = MakeAudren(cfg); // the output devices' volumes are shared by every session
     k.RegisterService("audren:u", [audren] { return audren; });
     k.RegisterService("hwopus", [] { return MakeHwopus(); });
-    k.RegisterService("mii:u", [] { return MakeMii(false); });
-    k.RegisterService("mii:e", [] { return MakeMii(true); });
+    k.RegisterService("mii:u", [cfg] { return MakeMii(false, cfg); });
+    k.RegisterService("mii:e", [cfg] { return MakeMii(true, cfg); });
     auto irs = MakeIrs(); // one block of shared memory per kernel
     k.RegisterService("irs", [irs] { return irs; });
     for (const char* name : {"apm", "set", "set:sys", "lm", "acc:u0", "acc:u1"})

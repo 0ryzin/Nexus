@@ -251,8 +251,9 @@ With no font at all the game stops with a message. NEXUS ships no console font.
 - **`hwopus`** decodes with libopus 1.5.2 (`third_party/opus`, unmodified, BSD), in its floating-point
   build. The console's decoder may round differently in the last bits. The reported decode time is the
   host's. `test_opus.c` encodes tones with libopus and checks every sample.
-- **`mii`**: NEXUS has no Mii editor, so the player's own list is empty. The eight ready-made characters
-  are NEXUS's own simple faces, not Nintendo's. Random characters stay in the documented ranges.
+- **`mii`**: the player's own Miis are the ones made in NEXUS's Mii editor; the engine reads the database
+  the application writes and never changes it. The eight ready-made characters are NEXUS's own simple
+  faces, not Nintendo's. Random characters stay in the documented ranges.
 - **`irs`**: games that need the right Joy-Con's camera are told that the controller has none.
 
 ## Losing and finding the output device (since 22 Dec 2026)

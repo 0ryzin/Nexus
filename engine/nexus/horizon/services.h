@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "fs/storage.h"
+#include "input/state.h"
 #include "kernel/kernel.h"
 
 namespace nexus::gpu {
@@ -65,6 +66,11 @@ struct HostConfig {
     // Controller input for the connected npad (HID): buttons (HidNpadButton bits) and the two
     // sticks (left x, y, right x, y; -32768..32767). Unset: connected, nothing pressed.
     std::function<void(u64& buttons, i32 sticks[4])> input;
+    // All players' controllers with motion, and the touch screen (input/state.h); used instead of `input`.
+    std::function<void(input::Frame&)> controllers;
+    // Vibration for a player's controller (0-7), for its left or right half, until the next call.
+    std::function<void(u32 player, bool right, const input::Rumble&)> rumble;
+    input::Present present_as = input::Present::Automatic; // how the controllers appear to the game
     // Called at each display refresh that shows a new buffer (vi).
     std::function<void(const PresentedFrame&)> present;
     // The renderer the GPU's draws and clears go to (none: they stop the channel with a gap).
@@ -83,6 +89,8 @@ struct HostConfig {
     std::vector<u8> control;  // the program's control.nacp (0x4000 bytes), when known
     std::function<void(Dialog)> dialog; // shows a dialog without blocking; unset: answered without the user (applets.cpp)
     std::function<u32()> players;       // how many controllers are connected (unset: 1)
+    std::vector<u8> mii_database; // the player's MiiDatabase.dat (mii_irs.cpp); empty: no Miis of their own
+    std::function<void(u32 min, u32 max)> controllers_asked; // the game showed its "connect controllers" screen
     std::string album_root;   // host folder for the screenshots a game takes ("" = not kept)
 };
 

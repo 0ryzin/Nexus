@@ -56,19 +56,19 @@ jobs:
           $env:PATH = "$llvm;$env:PATH"
           & "$llvm\clang-cl.exe" --version
           if (Get-Command llvm-mc -ErrorAction SilentlyContinue) { "llvm-mc: found" } else { "llvm-mc: NOT found, oracle and decoder differential tests skipped on Windows" }
-          cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang-cl
-          if ($LASTEXITCODE) { exit 1 }
-          # the first compiler errors or failed checks also become annotations, readable without the log
-          cmake --build build 2>&1 | Tee-Object -FilePath build.txt
-          if ($LASTEXITCODE) {
-            Select-String -Path build.txt -Pattern "error( [A-Z]+\d+)?:|undefined symbol" | Select-Object -First 8 | ForEach-Object { "::error::" + $_.Line }
+          # what goes wrong also becomes annotations, readable without the log: the first lines that
+          # say so, or else the last ones
+          function Step($name, $pattern, [scriptblock]$run) {
+            & $run 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath step.txt
+            if ($LASTEXITCODE -eq 0) { return }
+            $lines = @(Select-String -Path step.txt -Pattern $pattern | Select-Object -First 9 | ForEach-Object { $_.Line })
+            if (-not $lines) { $lines = @(Get-Content step.txt -Tail 9) }
+            foreach ($l in $lines) { "::error::${name}: $l" }
             exit 1
           }
-          ctest --test-dir build --output-on-failure 2>&1 | Tee-Object -FilePath test.txt
-          if ($LASTEXITCODE) {
-            Select-String -Path test.txt -CaseSensitive -Pattern "FAIL|\*\*\*|not ok" | Select-Object -First 8 | ForEach-Object { "::error::" + $_.Line }
-            exit 1
-          }
+          Step "configure" "CMake Error|error:" { cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl }
+          Step "build" "error( [A-Z]+\d+)?:|undefined symbol" { cmake --build build }
+          Step "test" "FAIL|\*\*\*|not ok" { ctest --test-dir build --output-on-failure }
 
   # Real Arm hardware as an independent oracle (tools/hw_check_a64.cpp), plus the whole suite on an
   # AArch64 host.
@@ -194,7 +194,12 @@ jobs:
           NEXUS_AUDIO=none NEXUS_REQUIRE_DISPLAY=1 xvfb-run -a -s "-screen 0 1280x720x24" build/test_engine_abi
           # only the interface is exported
           nm -D --defined-only build/nexus_engine.so | awk '{print $3}' | grep -v '^_' | sort | tee exports.txt
-          test "$(grep -c '^nexus_engine_' exports.txt)" -eq 8
+          test "$(grep -c '^nexus_engine_' exports.txt)" -eq 14
+      - name: A game inside the NEXUS window (Xvfb, lavapipe; the screen's own pixels)
+        run: |
+          export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          NEXUS_REQUIRE_DISPLAY=1 xvfb-run -a -s "-screen 0 1280x720x24" build/test_window
+          NEXUS_AUDIO=none NEXUS_REQUIRE_DISPLAY=1 xvfb-run -a -s "-screen 0 1280x720x24" build/test_engine_game
       - name: Geometry and tessellation stages, spirv-val and lavapipe draws against the IR interpreter
         run: |
           export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
