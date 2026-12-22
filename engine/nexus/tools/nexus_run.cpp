@@ -8,7 +8,8 @@
 //                  [--seed N] [--max-instructions N] [--aarch32] [--jit] [--sd DIR] [--saves DIR]
 //                  [--vulkan] [--frames DIR]
 // --vulkan draws with NEXUS's Vulkan renderer (NEXUS_VK_DEVICE picks a device by name); without it
-// the first draw stops the run with a gap. --frames writes each frame the display shows to DIR as
+// the first draw stops the run with a gap. --window shows the frames the display presents in a host
+// window (XCB or Win32; closing it ends the run). --frames writes each frame the display shows to DIR as
 // a PPM image (RGBA/BGRA 8-bit buffers, pitch or block-linear), on this computer only.
 // (--aarch32 applies to NROs; an ExeFS takes the execution state from its NPDM.)
 #include <cctype>
@@ -23,7 +24,9 @@
 #include <vector>
 
 #include "gpu/block_linear.h"
+#include "gpu/vk/presenter.h"
 #include "gpu/vk/renderer.h"
+#include "host/window.h"
 #include "runtime/runtime.h"
 
 namespace {
@@ -55,10 +58,10 @@ void WriteFrame(const std::string& dir, const nexus::horizon::PresentedFrame& f)
 int main(int argc, char** argv) {
     bool aarch32 = false;
     if (argc < 2) {
-        std::fprintf(stderr, "usage: nexus_run <file.nro | exefs-dir | file.nca/.nsp/.xci> [--keys F] [--title-keys F] [--sd DIR] [--saves DIR] [--trace] [--stats] [--seed N] [--max-instructions N] [--aarch32] [--jit] [--vulkan] [--frames DIR]\n");
+        std::fprintf(stderr, "usage: nexus_run <file.nro | exefs-dir | file.nca/.nsp/.xci> [--keys F] [--title-keys F] [--sd DIR] [--saves DIR] [--trace] [--stats] [--seed N] [--max-instructions N] [--aarch32] [--jit] [--vulkan] [--frames DIR] [--window]\n");
         return 2;
     }
-    bool trace = false, stats = false, vulkan = false;
+    bool trace = false, stats = false, vulkan = false, show = false;
     std::string frames_dir;
     std::string keys_path, title_keys_path;
     nexus::runtime::LaunchOptions opt;
@@ -76,24 +79,61 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--title-keys") && i + 1 < argc) title_keys_path = argv[++i];
         else if (!std::strcmp(argv[i], "--vulkan")) vulkan = true;
         else if (!std::strcmp(argv[i], "--frames") && i + 1 < argc) frames_dir = argv[++i];
+        else if (!std::strcmp(argv[i], "--window")) show = true;
+    }
+    // --window: the frames the display shows, in a host window (gpu/vk/presenter.h). Closing the
+    // window ends the run at once (the runtime has no way to stop a guest from outside yet).
+    std::unique_ptr<nexus::host::Window> window;
+    if (show) {
+        std::string why;
+        window = nexus::host::Window::Create("NEXUS (independent engine)", 1280, 720, why);
+        if (!window) { std::fprintf(stderr, "--window: %s\n", why.c_str()); return 2; }
     }
     std::unique_ptr<nexus::gpu::vk::Device> device;
     std::unique_ptr<nexus::gpu::vk::VulkanRenderer> renderer;
-    if (vulkan) {
+    if (vulkan || show) {
         std::string why;
         nexus::gpu::vk::DeviceOptions dopt;
         if (const char* e = std::getenv("NEXUS_VK_DEVICE")) dopt.prefer = e;
+        if (show) {
+            dopt.instance_extensions = nexus::host::Window::VulkanExtensions();
+            dopt.swapchain = true;
+        }
         device = nexus::gpu::vk::Device::Create(dopt, why);
         if (!device) { std::fprintf(stderr, "--vulkan: %s\n", why.c_str()); return 2; }
         const auto& caps = device->caps();
         std::fprintf(stderr, "nexus_run: Vulkan device %s (%s)%s\n", caps.device_name.c_str(), caps.driver_name.c_str(),
                      caps.cpu ? ", a software rasteriser" : "");
-        renderer = std::make_unique<nexus::gpu::vk::VulkanRenderer>(*device);
-        opt.renderer = renderer.get();
+        if (vulkan) {
+            renderer = std::make_unique<nexus::gpu::vk::VulkanRenderer>(*device);
+            opt.renderer = renderer.get();
+        }
     }
-    if (!frames_dir.empty()) {
-        std::filesystem::create_directories(frames_dir);
-        opt.present = [frames_dir](const nexus::horizon::PresentedFrame& f) { WriteFrame(frames_dir, f); };
+    std::unique_ptr<nexus::gpu::vk::Presenter> presenter;
+    if (show) {
+        std::string why;
+        presenter = nexus::gpu::vk::Presenter::Create(*device, *window, why);
+        if (!presenter) { std::fprintf(stderr, "--window: %s\n", why.c_str()); return 2; }
+    }
+    if (!frames_dir.empty()) std::filesystem::create_directories(frames_dir);
+    if (!frames_dir.empty() || show) {
+        opt.present = [frames_dir, &presenter, &window](const nexus::horizon::PresentedFrame& f) {
+            if (!frames_dir.empty()) WriteFrame(frames_dir, f);
+            if (!presenter) return;
+            nexus::gpu::vk::GuestFrame g;
+            g.width = f.width; g.height = f.height; g.pitch = f.pitch; g.format = f.format; g.layout = f.layout;
+            g.block_height_log2 = f.block_height_log2; g.transform = f.transform;
+            for (int i = 0; i < 4; ++i) g.crop[i] = f.crop[i];
+            g.data = f.data.data(); g.size = f.data.size();
+            static std::string last;
+            if (std::string e = presenter->Present(g); !e.empty() && e != last) { std::fprintf(stderr, "nexus_run: %s\n", e.c_str()); last = e; }
+            if (!window->Poll()) {
+                std::fprintf(stderr, "nexus_run: window closed after %llu frames\n", (unsigned long long)presenter->presented());
+                std::fflush(stdout);
+                std::fflush(stderr);
+                std::_Exit(0);
+            }
+        };
     }
     auto read = [](const std::filesystem::path& p, std::vector<nexus::u8>& out) {
         std::ifstream f(p, std::ios::binary);

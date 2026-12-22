@@ -43,6 +43,10 @@ struct DeviceOptions {
     std::string prefer;        // a substring of the device name to choose (NEXUS_VK_DEVICE)
     bool validation = false;   // enable VK_LAYER_KHRONOS_validation when present
     bool host_import = true;   // use VK_EXT_external_memory_host when present (NEXUS_VK_HOST_IMPORT=0 turns it off)
+    // Presentation (gpu/vk/presenter.h): these instance extensions (VK_KHR_surface and the window
+    // system's surface extension) and VK_KHR_swapchain. Creation fails if the driver lacks them.
+    std::vector<const char*> instance_extensions;
+    bool swapchain = false;
 };
 
 class Device {
@@ -55,6 +59,7 @@ public:
 
     const Functions& fn() const { return f_; }
     VkDevice device() const { return device_; }
+    VkInstance instance() const { return instance_; }
     VkPhysicalDevice physical() const { return phys_; }
     VkQueue queue() const { return queue_; }
     u32 queue_family() const { return family_; }

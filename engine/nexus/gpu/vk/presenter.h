@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Shows presented guest frames in a host window through a Vulkan swapchain. Original NEXUS code.
+//
+// A guest frame (the display's buffer, as nvnflinger hands it over) is converted on the CPU to
+// RGBA8 rows: Android pixel formats 1 (RGBA_8888), 2 (RGBX_8888, alpha 1) and 5 (BGRA_8888), NvLayout
+// 1 (pitch) or 3 (block-linear with the buffer's block height), cropped to the buffer's crop
+// rectangle. It is then copied to an image and blitted to the swapchain image, scaled to fit the
+// window with its aspect ratio kept (black around it), with linear filtering where the device
+// supports it. The swapchain uses FIFO presentation (always available: the display's refresh) and
+// a UNORM format, so the guest's bytes reach the window unchanged. Other formats, layouts and
+// transforms (flips, rotations) are refused by name.
+#pragma once
+
+#include <string>
+#include <vector>
+
+#include "gpu/vk/device.h"
+#include "host/window.h"
+
+namespace nexus::gpu::vk {
+
+struct GuestFrame {
+    u32 width = 0, height = 0, pitch = 0;
+    u32 format = 0;            // Android pixel format
+    u32 layout = 0;            // NvLayout: 1 pitch, 3 block-linear
+    u32 block_height_log2 = 0;
+    i32 crop[4] = {};          // left, top, right, bottom (0s: whole buffer)
+    u32 transform = 0;         // NATIVE_WINDOW_TRANSFORM_* (0: none)
+    const u8* data = nullptr;
+    size_t size = 0;
+};
+
+// The frame as RGBA8 rows (out_w x out_h); false with `why` when it cannot be shown.
+bool ConvertFrame(const GuestFrame& f, std::vector<u8>& rgba, u32& out_w, u32& out_h, std::string& why);
+
+class Presenter {
+public:
+    // The device must have been created with host::Window::VulkanExtensions() and swapchain = true.
+    static std::unique_ptr<Presenter> Create(Device& dev, host::Window& window, std::string& why);
+    ~Presenter();
+    Presenter(const Presenter&) = delete;
+    Presenter& operator=(const Presenter&) = delete;
+
+    std::string Present(const GuestFrame& f);
+    u64 presented() const { return presented_; }
+
+private:
+    Presenter(Device& dev, host::Window& w) : dev_(dev), window_(w) {}
+    std::string Init();
+    std::string CreateSwapchain();
+    void DestroySwapchain();
+    std::string EnsureSource(u32 w, u32 h);
+
+    Device& dev_;
+    host::Window& window_;
+    VkSurfaceKHR surface_ = VK_NULL_HANDLE;
+    VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
+    VkFormat format_ = VK_FORMAT_UNDEFINED;
+    VkExtent2D extent_{};
+    std::vector<VkImage> images_;
+    VkImage src_ = VK_NULL_HANDLE;
+    VkDeviceMemory src_memory_ = VK_NULL_HANDLE;
+    u32 src_w_ = 0, src_h_ = 0;
+    bool linear_ = false;
+    VkFence acquired_ = VK_NULL_HANDLE;
+    bool stale_ = false;
+    u64 presented_ = 0;
+    PFN_vkDestroySurfaceKHR destroy_surface_ = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceSupportKHR support_ = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR caps_ = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceFormatsKHR formats_ = nullptr;
+    PFN_vkCreateSwapchainKHR create_swapchain_ = nullptr;
+    PFN_vkDestroySwapchainKHR destroy_swapchain_ = nullptr;
+    PFN_vkGetSwapchainImagesKHR swapchain_images_ = nullptr;
+    PFN_vkAcquireNextImageKHR acquire_ = nullptr;
+    PFN_vkQueuePresentKHR present_ = nullptr;
+};
+
+} // namespace nexus::gpu::vk

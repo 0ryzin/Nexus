@@ -39,6 +39,8 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     ici.pApplicationInfo = &app;
     const char* layer = "VK_LAYER_KHRONOS_validation";
     if (opt.validation) { ici.enabledLayerCount = 1; ici.ppEnabledLayerNames = &layer; }
+    ici.enabledExtensionCount = static_cast<u32>(opt.instance_extensions.size());
+    ici.ppEnabledExtensionNames = opt.instance_extensions.data();
     VkResult r = f.vkCreateInstance(&ici, nullptr, &d->instance_);
     if (r != VK_SUCCESS && opt.validation) { ici.enabledLayerCount = 0; r = f.vkCreateInstance(&ici, nullptr, &d->instance_); }
     if (r != VK_SUCCESS) { why = std::string("vkCreateInstance: ") + ResultName(r); return nullptr; }
@@ -166,6 +168,10 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
         c.host_import_align <= kHostAllocationAlign && !(kHostAllocationAlign % c.host_import_align)) {
         enable.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
         c.host_import = true;
+    }
+    if (opt.swapchain) {
+        if (!Has(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) { why = "the Vulkan device has no VK_KHR_swapchain"; return nullptr; }
+        enable.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     }
     dci.enabledExtensionCount = static_cast<u32>(enable.size());
     dci.ppEnabledExtensionNames = enable.data();

@@ -4,6 +4,9 @@
 // host "TLS" buffer is copied to the guest thread's TLS, handled by NEXUS's svcSendSyncRequest
 // path (kernel/ipc.cpp), and the reply is copied back for libnx to parse.
 #include <cstdio>
+#include <cstdlib>
+#include <chrono>
+#include <thread>
 #include <filesystem>
 #include <system_error>
 #include <cstring>
@@ -15,7 +18,9 @@
 #include "kernel/event.h"
 #include "kernel/kernel.h"
 #include "kernel/memory_state.h"
+#include "gpu/vk/presenter.h"
 #include "gpu/vk/renderer.h"
+#include "host/window.h"
 #include "runtime/runtime.h"
 #include "shader_programs.h"
 
@@ -86,6 +91,48 @@ public:
 // A Vulkan renderer for the draw test, where the machine has a Vulkan device (else draws stay gaps)
 std::unique_ptr<gpu::vk::Device> g_vk_device;
 std::unique_ptr<gpu::vk::VulkanRenderer> g_vk_renderer;
+// NEXUS_IPC_WINDOW=1: every frame vi shows also goes to a 64x16 host window through the presenter,
+// and the window's pixels are read back and compared with the frame (the guest-to-screen path)
+std::unique_ptr<host::Window> g_window;
+std::unique_ptr<gpu::vk::Presenter> g_presenter;
+u64 g_window_frames = 0, g_window_bad = 0;
+std::string g_window_error;
+
+void ShowInWindow(const horizon::PresentedFrame& f) {
+    gpu::vk::GuestFrame gf;
+    gf.width = f.width; gf.height = f.height; gf.pitch = f.pitch; gf.format = f.format; gf.layout = f.layout;
+    gf.block_height_log2 = f.block_height_log2; gf.transform = f.transform;
+    for (int i = 0; i < 4; ++i) gf.crop[i] = f.crop[i];
+    gf.data = f.data.data(); gf.size = f.data.size();
+    std::vector<u8> want;
+    u32 w = 0, h = 0;
+    std::string why;
+    if (!gpu::vk::ConvertFrame(gf, want, w, h, why)) { g_window_error = why; ++g_window_bad; return; }
+    // the window system shows a presented image a moment later (FIFO), so present again and read
+    // back until it shows (at most about a second)
+    std::string last;
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        if (attempt % 10 == 0)
+            if (std::string e = g_presenter->Present(gf); !e.empty()) { g_window_error = e; ++g_window_bad; return; }
+        g_window->Poll();
+        std::vector<u32> got;
+        u32 gw = 0, gh = 0;
+        last.clear();
+        if (w != 64 || h != 16 || !g_window->ReadPixels(got, gw, gh) || gw != w || gh != h) last = "window size or readback";
+        for (u32 i = 0; last.empty() && i < w * h; ++i) {
+            const u32 px = (u32(want[i * 4]) << 16) | (u32(want[i * 4 + 1]) << 8) | want[i * 4 + 2];
+            if ((got[i] & 0xFFFFFF) != px) {
+                char m[160];
+                std::snprintf(m, sizeof m, "window pixel %u is %06X, the frame's is %06X (format %u layout %u)", i, got[i] & 0xFFFFFF, px, f.format, f.layout);
+                last = m;
+            }
+        }
+        if (last.empty()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (!last.empty()) { g_window_error = last; ++g_window_bad; return; }
+    ++g_window_frames;
+}
 
 struct World;
 struct World {
@@ -111,9 +158,24 @@ struct World {
         for (size_t i = 0; i < rom.size(); ++i) rom[i] = static_cast<u8>(i * 13 + 5);
         auto rom_storage = std::make_shared<fs::MemoryStorage>(std::move(rom));
         cfg->romfs = [rom_storage](u64 program_id) -> fs::StoragePtr { return program_id == 0x0100000000001234ull ? rom_storage : nullptr; };
-        cfg->present = [this](const horizon::PresentedFrame& f) { frames.push_back(f); };
+        cfg->present = [this](const horizon::PresentedFrame& f) {
+            frames.push_back(f);
+            if (g_presenter) ShowInWindow(f);
+        };
         std::string why;
-        g_vk_device = gpu::vk::Device::Create({}, why);
+        gpu::vk::DeviceOptions dopt;
+        if (const char* e = std::getenv("NEXUS_IPC_WINDOW"); e && *e == '1') {
+            g_window = host::Window::Create("NEXUS test_ipc", 64, 16, why);
+            if (!g_window) { std::fprintf(stderr, "NEXUS_IPC_WINDOW: %s\n", why.c_str()); std::exit(1); }
+            dopt.instance_extensions = host::Window::VulkanExtensions();
+            dopt.swapchain = true;
+        }
+        g_vk_device = gpu::vk::Device::Create(dopt, why);
+        if (g_window && !g_vk_device) { std::fprintf(stderr, "NEXUS_IPC_WINDOW: %s\n", why.c_str()); std::exit(1); }
+        if (g_window) {
+            g_presenter = gpu::vk::Presenter::Create(*g_vk_device, *g_window, why);
+            if (!g_presenter) { std::fprintf(stderr, "NEXUS_IPC_WINDOW: %s\n", why.c_str()); std::exit(1); }
+        }
         if (g_vk_device) {
             g_vk_renderer = std::make_unique<gpu::vk::VulkanRenderer>(*g_vk_device);
             cfg->renderer = g_vk_renderer.get();
@@ -237,7 +299,14 @@ int main() {
     World w;
     g = &w;
     const int a = nx_ipc_tests();
-    const int b = nx_fsp_tests() | nx_boot_tests() | nx_hid_tests() | nx_nv_tests() | nx_vi_tests() | nx_draw_tests();
+    int b = nx_fsp_tests() | nx_boot_tests() | nx_hid_tests() | nx_nv_tests() | nx_vi_tests() | nx_draw_tests();
+    if (g_window) {
+        const bool ok = g_window_bad == 0 && g_window_frames >= 2 && g_window_frames == w.frames.size();
+        std::printf("%s: window: %llu of %zu frames shown and read back exactly%s%s\n", ok ? "ok" : "FAIL",
+                    (unsigned long long)g_window_frames, w.frames.size(), g_window_error.empty() ? "" : "; ", g_window_error.c_str());
+        if (!ok) b = 1;
+        g_presenter.reset();
+    }
     std::error_code ec;
     std::filesystem::remove_all(w.dir, ec);
     return a | b;

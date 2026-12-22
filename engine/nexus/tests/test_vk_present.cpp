@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Presentation (gpu/vk/presenter.h): frame conversion with no device, then guest frames presented
+// into a real host window and read back from the window system (X11: what the X server shows).
+// Skipped (77) without a display or a Vulkan device, unless NEXUS_REQUIRE_DISPLAY=1 (CI under Xvfb).
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "gpu/block_linear.h"
+#include "gpu/vk/presenter.h"
+#include "host/window.h"
+
+using namespace nexus;
+using namespace nexus::gpu;
+
+static int checks = 0, failures = 0;
+#define CHECK(c, ...) do { ++checks; if (!(c)) { ++failures; std::printf("FAIL " __VA_ARGS__); std::printf("\n"); } } while (0)
+
+static u32 Pattern(u32 x, u32 y) { return 0xFF000000u | ((x * 4) & 0xFF) | (((y * 8) & 0xFF) << 8) | (0x40u << 16); } // R, G, B=0x40 (RGBA bytes)
+
+int main() {
+    // ---- conversion ----
+    const u32 W = 64, H = 32;
+    std::vector<u8> pitch(W * H * 4), bl_bytes;
+    for (u32 y = 0; y < H; ++y)
+        for (u32 x = 0; x < W; ++x) { const u32 v = Pattern(x, y); std::memcpy(&pitch[(y * W + x) * 4], &v, 4); }
+    const BlockLinear bl{W * 4, H, 1, 2, 0};
+    bl_bytes.resize(bl.size());
+    for (u32 y = 0; y < H; ++y)
+        for (u32 x = 0; x < W; ++x) std::memcpy(&bl_bytes[bl.Offset(x * 4, y)], &pitch[(y * W + x) * 4], 4);
+    std::vector<u8> out;
+    u32 ow = 0, oh = 0;
+    std::string why;
+    vk::GuestFrame f;
+    f.width = W; f.height = H; f.pitch = W * 4; f.format = 1; f.layout = 3; f.block_height_log2 = 2;
+    f.data = bl_bytes.data(); f.size = bl_bytes.size();
+    CHECK(vk::ConvertFrame(f, out, ow, oh, why) && ow == W && oh == H && out == pitch, "a block-linear RGBA frame converted: %s", why.c_str());
+    f.layout = 1; f.data = pitch.data(); f.size = pitch.size();
+    f.crop[0] = 8; f.crop[1] = 4; f.crop[2] = 24; f.crop[3] = 12;
+    bool ok = vk::ConvertFrame(f, out, ow, oh, why) && ow == 16 && oh == 8;
+    for (u32 y = 0; ok && y < 8; ++y)
+        for (u32 x = 0; x < 16; ++x) { u32 v; std::memcpy(&v, &out[(y * 16 + x) * 4], 4); ok &= v == Pattern(x + 8, y + 4); }
+    CHECK(ok, "a cropped frame: %s", why.c_str());
+    std::memset(f.crop, 0, sizeof f.crop);
+    f.format = 5; // BGRA_8888: R and B swapped
+    ok = vk::ConvertFrame(f, out, ow, oh, why) && out[0] == pitch[2] && out[2] == pitch[0] && out[1] == pitch[1];
+    CHECK(ok, "a BGRA frame converted");
+    f.format = 2; pitch[3] = 0x10; // RGBX: alpha 1
+    ok = vk::ConvertFrame(f, out, ow, oh, why) && out[3] == 0xFF;
+    pitch[3] = 0xFF;
+    CHECK(ok, "an RGBX frame converted with alpha 1");
+    f.format = 1; f.transform = 4;
+    CHECK(!vk::ConvertFrame(f, out, ow, oh, why) && why.find("transform") != std::string::npos, "a transform refused: %s", why.c_str());
+    f.transform = 0; f.format = 4;
+    CHECK(!vk::ConvertFrame(f, out, ow, oh, why) && why.find("pixel format") != std::string::npos, "an unsupported pixel format refused");
+    f.format = 1;
+
+    // ---- a real window ----
+    const char* require = std::getenv("NEXUS_REQUIRE_DISPLAY");
+    const bool must = require && require[0] == '1';
+    auto window = host::Window::Create("NEXUS presentation test", W, H, why);
+    if (!window) {
+        std::printf("%s: no host window (%s)\n", must ? "FAIL" : "skipped", why.c_str());
+        if (must) return 1;
+        std::printf("present: %d checks, %d failures\n", checks, failures);
+        return failures ? 1 : 77;
+    }
+    vk::DeviceOptions opt;
+    opt.instance_extensions = host::Window::VulkanExtensions();
+    opt.swapchain = true;
+    auto dev = vk::Device::Create(opt, why);
+    if (!dev) {
+        std::printf("%s: no Vulkan device with presentation (%s)\n", must ? "FAIL" : "skipped", why.c_str());
+        return must ? 1 : 77;
+    }
+    std::printf("device: %s\n", dev->caps().device_name.c_str());
+    auto presenter = vk::Presenter::Create(*dev, *window, why);
+    CHECK(presenter != nullptr, "presenter created: %s", why.c_str());
+    if (!presenter) { std::printf("present: %d checks, %d failures\n", checks, failures); return 1; }
+    // what the window shows, as RGBA words like the frame (the X server gives 0x00RRGGBB)
+    auto shown = [&](std::vector<u32>& px) {
+        u32 w = 0, h = 0;
+        std::vector<u32> raw;
+        for (int i = 0; i < 50; ++i) { // the window system may show the image a moment later
+            window->Poll();
+            if (window->ReadPixels(raw, w, h) && w == W && h == H) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        if (raw.size() != W * H) return false;
+        px.resize(raw.size());
+        for (size_t i = 0; i < raw.size(); ++i) {
+            const u32 v = raw[i];
+            px[i] = 0xFF000000u | ((v >> 16) & 0xFF) | (v & 0xFF00) | ((v & 0xFF) << 16);
+        }
+        return true;
+    };
+    auto settle = [&](const vk::GuestFrame& fr, std::vector<u32>& px, auto&& good) {
+        for (int i = 0; i < 20; ++i) { // FIFO: a few presents until the frame is on screen
+            if (std::string e = presenter->Present(fr); !e.empty()) { why = e; return false; }
+            if (shown(px) && good(px)) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return false;
+    };
+    std::vector<u32> px;
+    f.layout = 3; f.data = bl_bytes.data(); f.size = bl_bytes.size(); f.format = 1;
+    auto exact = [&](const std::vector<u32>& p) {
+        for (u32 y = 0; y < H; ++y)
+            for (u32 x = 0; x < W; ++x) if (p[y * W + x] != Pattern(x, y)) return false;
+        return true;
+    };
+    const bool can_read = shown(px);
+    if (!can_read) std::printf("note: this window system cannot be read back; only presentation without errors is checked\n");
+    if (can_read) {
+        CHECK(settle(f, px, exact), "a block-linear 64x32 frame shown 1:1 in the window (%s; pixel (5, 3) %08x, want %08x)", why.c_str(), px.empty() ? 0 : px[3 * W + 5], Pattern(5, 3));
+        // a 64x16 frame: the same width, so shown 1:1 between black bars of 8 rows
+        vk::GuestFrame half;
+        half.width = W; half.height = 16; half.pitch = W * 4; half.format = 5; half.layout = 1;
+        std::vector<u8> bgra(W * 16 * 4);
+        for (u32 y = 0; y < 16; ++y)
+            for (u32 x = 0; x < W; ++x) { const u32 v = Pattern(x, y); const u8* c = reinterpret_cast<const u8*>(&v); u8* o = &bgra[(y * W + x) * 4]; o[0] = c[2]; o[1] = c[1]; o[2] = c[0]; o[3] = c[3]; }
+        half.data = bgra.data(); half.size = bgra.size();
+        auto letterbox = [&](const std::vector<u32>& p) {
+            for (u32 y = 0; y < H; ++y)
+                for (u32 x = 0; x < W; ++x) {
+                    const u32 want = (y < 8 || y >= 24) ? 0xFF000000u : Pattern(x, y - 8);
+                    if (p[y * W + x] != want) return false;
+                }
+            return true;
+        };
+        CHECK(settle(half, px, letterbox), "a 64x16 BGRA frame shown between black bars (%s; pixel (5, 2) %08x, (5, 10) %08x)", why.c_str(), px.empty() ? 0 : px[2 * W + 5], px.empty() ? 0 : px[10 * W + 5]);
+    } else {
+        for (int i = 0; i < 3; ++i) CHECK(presenter->Present(f).empty(), "a frame presented");
+    }
+    CHECK(presenter->presented() > 0, "frames were presented (%llu)", (unsigned long long)presenter->presented());
+    std::printf("present: %d checks, %d failures\n", checks, failures);
+    return failures ? 1 : 0;
+}

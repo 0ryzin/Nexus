@@ -31,6 +31,10 @@ No game files, firmware or keys are needed or used by any of these tests.
    - With `NEXUS_BENCH=1` it also prints the global memory and surface timings
      (`docs/PERFORMANCE.md` has the lavapipe figures to compare with).
 4. `build/test_ipc`: the nvdrv end-to-end draw (expect `draw: 8 checks, 0 failures`).
+   With a desktop session, `NEXUS_REQUIRE_DISPLAY=1 build/test_vk_present` presents frames in a
+   small window and reads them back (Linux X11; on Windows the window is created, but the readback
+   is X-only, so the pixel checks are skipped there). In a GCC build, `NEXUS_IPC_WINDOW=1
+   build/test_ipc` does the same with the frames from vi (expect `ok: window: 2 of 2 frames`).
 5. The shader differential, against the IR interpreter:
    - `build/shader_fuzz fz 1000 1 lavapipe` then `build/vk_shader_run fz 1000 lavapipe`, and the
      same with `preserve` / `flush` instead of `lavapipe` where the device keeps or flushes
@@ -59,6 +63,8 @@ real devices:
   them; NEXUS refuses such draws.
 - **Denormals and float controls.** The shader differential's modes (`preserve`, `flush`) cover
   devices that keep or flush denormals.
+- **Presentation.** Swapchain formats, present modes and resize behaviour differ by driver and
+  window system; only Xvfb with lavapipe has been tried. Wayland is not supported (X11 only).
 - **Timing.** All performance figures so far are lavapipe figures. Hardware numbers go into
   `docs/PERFORMANCE.md` as measured, with the device named.
 

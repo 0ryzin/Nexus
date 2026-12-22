@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The presenter: see presenter.h. Original NEXUS code, written against the Vulkan specification
+// (VK_KHR_surface, VK_KHR_swapchain).
+#include "gpu/vk/presenter.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#include "gpu/block_linear.h"
+
+namespace nexus::gpu::vk {
+
+bool ConvertFrame(const GuestFrame& f, std::vector<u8>& rgba, u32& out_w, u32& out_h, std::string& why) {
+    if (f.format != 1 && f.format != 2 && f.format != 5) { why = "presenting pixel format " + std::to_string(f.format) + " is not supported yet"; return false; }
+    if (f.layout != 1 && f.layout != 3) { why = "presenting buffer layout " + std::to_string(f.layout) + " is not supported yet"; return false; }
+    if (f.transform) { why = "presenting with a transform (" + std::to_string(f.transform) + ": flips or rotations) is not supported yet"; return false; }
+    if (!f.width || !f.height || !f.data) { why = "an empty frame"; return false; }
+    // the crop rectangle, within the buffer (all zeros: the whole buffer)
+    i32 l = 0, t = 0, r = static_cast<i32>(f.width), b = static_cast<i32>(f.height);
+    if (f.crop[0] || f.crop[1] || f.crop[2] || f.crop[3]) {
+        l = std::clamp(f.crop[0], 0, static_cast<i32>(f.width));
+        t = std::clamp(f.crop[1], 0, static_cast<i32>(f.height));
+        r = std::clamp(f.crop[2], l, static_cast<i32>(f.width));
+        b = std::clamp(f.crop[3], t, static_cast<i32>(f.height));
+        if (r == l || b == t) { why = "an empty crop rectangle"; return false; }
+    }
+    out_w = static_cast<u32>(r - l);
+    out_h = static_cast<u32>(b - t);
+    const u32 pitch = f.pitch ? f.pitch : f.width * 4;
+    if (pitch < f.width * 4) { why = "a frame pitch smaller than a row"; return false; }
+    const BlockLinear bl{pitch, f.height, 1, f.block_height_log2, 0};
+    const u64 need = f.layout == 3 ? bl.size() : u64{pitch} * f.height;
+    if (f.size < need) { why = "a frame buffer smaller than its size"; return false; }
+    rgba.resize(u64{out_w} * out_h * 4);
+    for (u32 y = 0; y < out_h; ++y)
+        for (u32 x = 0; x < out_w; ++x) {
+            const u32 sx = x + static_cast<u32>(l), sy = y + static_cast<u32>(t);
+            const u8* p = f.data + (f.layout == 3 ? bl.Offset(sx * 4, sy) : u64{sy} * pitch + u64{sx} * 4);
+            u8* o = &rgba[(u64{y} * out_w + x) * 4];
+            if (f.format == 5) { o[0] = p[2]; o[1] = p[1]; o[2] = p[0]; o[3] = p[3]; }
+            else { std::memcpy(o, p, 4); }
+            if (f.format == 2) o[3] = 0xFF;
+        }
+    return true;
+}
+
+std::unique_ptr<Presenter> Presenter::Create(Device& dev, host::Window& window, std::string& why) {
+    std::unique_ptr<Presenter> p(new Presenter(dev, window));
+    why = p->Init();
+    if (!why.empty()) return nullptr;
+    return p;
+}
+
+std::string Presenter::Init() {
+    const Functions& f = dev_.fn();
+    const VkInstance inst = dev_.instance();
+    const VkDevice d = dev_.device();
+#define NEXUS_GET_I(var, name) var = reinterpret_cast<PFN_##name>(f.vkGetInstanceProcAddr(inst, #name)); if (!var) return "the Vulkan instance has no " #name
+#define NEXUS_GET_D(var, name) var = reinterpret_cast<PFN_##name>(f.vkGetDeviceProcAddr(d, #name)); if (!var) return "the Vulkan device has no " #name
+    NEXUS_GET_I(destroy_surface_, vkDestroySurfaceKHR);
+    NEXUS_GET_I(support_, vkGetPhysicalDeviceSurfaceSupportKHR);
+    NEXUS_GET_I(caps_, vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
+    NEXUS_GET_I(formats_, vkGetPhysicalDeviceSurfaceFormatsKHR);
+    NEXUS_GET_D(create_swapchain_, vkCreateSwapchainKHR);
+    NEXUS_GET_D(destroy_swapchain_, vkDestroySwapchainKHR);
+    NEXUS_GET_D(swapchain_images_, vkGetSwapchainImagesKHR);
+    NEXUS_GET_D(acquire_, vkAcquireNextImageKHR);
+    NEXUS_GET_D(present_, vkQueuePresentKHR);
+#undef NEXUS_GET_I
+#undef NEXUS_GET_D
+    if (VkResult r = window_.CreateSurface(inst, f.vkGetInstanceProcAddr, &surface_); r) return std::string("creating the window's Vulkan surface: ") + ResultName(r);
+    VkBool32 ok = VK_FALSE;
+    support_(dev_.physical(), dev_.queue_family(), surface_, &ok);
+    if (!ok) return "the Vulkan device's queue cannot present to this window";
+    VkFormatProperties fp{};
+    f.vkGetPhysicalDeviceFormatProperties(dev_.physical(), VK_FORMAT_R8G8B8A8_UNORM, &fp);
+    if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) return "the Vulkan device cannot blit from RGBA8 images";
+    linear_ = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (VkResult r = f.vkCreateFence(d, &fi, nullptr, &acquired_); r) return std::string("vkCreateFence: ") + ResultName(r);
+    return CreateSwapchain();
+}
+
+std::string Presenter::CreateSwapchain() {
+    const Functions& f = dev_.fn();
+    VkSurfaceCapabilitiesKHR sc{};
+    if (VkResult r = caps_(dev_.physical(), surface_, &sc); r) return std::string("vkGetPhysicalDeviceSurfaceCapabilitiesKHR: ") + ResultName(r);
+    if (!(sc.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return "the window's swapchain images cannot be copied to";
+    u32 n = 0;
+    formats_(dev_.physical(), surface_, &n, nullptr);
+    std::vector<VkSurfaceFormatKHR> fmts(n);
+    formats_(dev_.physical(), surface_, &n, fmts.data());
+    format_ = VK_FORMAT_UNDEFINED;
+    VkColorSpaceKHR space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    for (const VkSurfaceFormatKHR& s : fmts)
+        if (s.format == VK_FORMAT_B8G8R8A8_UNORM || s.format == VK_FORMAT_R8G8B8A8_UNORM) { format_ = s.format; space = s.colorSpace; break; }
+    if (format_ == VK_FORMAT_UNDEFINED) return "the window offers no 8-bit UNORM swapchain format";
+    VkFormatProperties fp{};
+    f.vkGetPhysicalDeviceFormatProperties(dev_.physical(), format_, &fp);
+    if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) return "the Vulkan device cannot blit to the swapchain format";
+    u32 ww = 0, wh = 0;
+    window_.Size(ww, wh);
+    extent_ = sc.currentExtent.width != 0xFFFFFFFFu ? sc.currentExtent : VkExtent2D{ww, wh};
+    extent_.width = std::clamp(extent_.width, sc.minImageExtent.width, sc.maxImageExtent.width);
+    extent_.height = std::clamp(extent_.height, sc.minImageExtent.height, sc.maxImageExtent.height);
+    if (!extent_.width || !extent_.height) return {}; // minimised: nothing to present to
+    VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+    ci.surface = surface_;
+    ci.minImageCount = sc.maxImageCount ? std::min(sc.minImageCount + 1, sc.maxImageCount) : sc.minImageCount + 1;
+    ci.imageFormat = format_;
+    ci.imageColorSpace = space;
+    ci.imageExtent = extent_;
+    ci.imageArrayLayers = 1;
+    ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.preTransform = (sc.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : sc.currentTransform;
+    ci.compositeAlpha = (sc.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+                                                                                          : static_cast<VkCompositeAlphaFlagBitsKHR>(sc.supportedCompositeAlpha & -sc.supportedCompositeAlpha);
+    ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    ci.clipped = VK_TRUE;
+    ci.oldSwapchain = swapchain_;
+    VkSwapchainKHR next = VK_NULL_HANDLE;
+    if (VkResult r = create_swapchain_(dev_.device(), &ci, nullptr, &next); r) return std::string("vkCreateSwapchainKHR: ") + ResultName(r);
+    DestroySwapchain();
+    swapchain_ = next;
+    swapchain_images_(dev_.device(), swapchain_, &n, nullptr);
+    images_.resize(n);
+    swapchain_images_(dev_.device(), swapchain_, &n, images_.data());
+    stale_ = false;
+    return {};
+}
+
+void Presenter::DestroySwapchain() {
+    if (swapchain_) {
+        dev_.fn().vkDeviceWaitIdle(dev_.device());
+        destroy_swapchain_(dev_.device(), swapchain_, nullptr);
+    }
+    swapchain_ = VK_NULL_HANDLE;
+    images_.clear();
+}
+
+Presenter::~Presenter() {
+    const Functions& f = dev_.fn();
+    std::string why;
+    dev_.Flush(why);
+    DestroySwapchain();
+    if (src_) f.vkDestroyImage(dev_.device(), src_, nullptr);
+    if (src_memory_) f.vkFreeMemory(dev_.device(), src_memory_, nullptr);
+    if (acquired_) f.vkDestroyFence(dev_.device(), acquired_, nullptr);
+    if (surface_ && destroy_surface_) destroy_surface_(dev_.instance(), surface_, nullptr);
+}
+
+std::string Presenter::EnsureSource(u32 w, u32 h) {
+    if (src_ && src_w_ == w && src_h_ == h) return {};
+    const Functions& f = dev_.fn();
+    std::string why;
+    dev_.Flush(why);
+    if (src_) f.vkDestroyImage(dev_.device(), src_, nullptr);
+    if (src_memory_) f.vkFreeMemory(dev_.device(), src_memory_, nullptr);
+    src_ = VK_NULL_HANDLE;
+    src_memory_ = VK_NULL_HANDLE;
+    VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ii.extent = {w, h, 1};
+    ii.mipLevels = ii.arrayLayers = 1;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ii.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (VkResult r = f.vkCreateImage(dev_.device(), &ii, nullptr, &src_); r) return std::string("vkCreateImage (frame): ") + ResultName(r);
+    VkMemoryRequirements req;
+    f.vkGetImageMemoryRequirements(dev_.device(), src_, &req);
+    u32 type = dev_.MemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (type == ~0u) type = dev_.MemoryType(req.memoryTypeBits, 0);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = type;
+    if (VkResult r = f.vkAllocateMemory(dev_.device(), &ai, nullptr, &src_memory_); r) return std::string("vkAllocateMemory (frame): ") + ResultName(r);
+    if (VkResult r = f.vkBindImageMemory(dev_.device(), src_, src_memory_, 0); r) return std::string("vkBindImageMemory (frame): ") + ResultName(r);
+    src_w_ = w;
+    src_h_ = h;
+    return {};
+}
+
+namespace {
+void ImageBarrier(const Functions& f, VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags src, VkAccessFlags dst,
+                  VkPipelineStageFlags s0, VkPipelineStageFlags s1) {
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcAccessMask = src;
+    b.dstAccessMask = dst;
+    b.oldLayout = from;
+    b.newLayout = to;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    f.vkCmdPipelineBarrier(cmd, s0, s1, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
+} // namespace
+
+std::string Presenter::Present(const GuestFrame& frame) {
+    std::vector<u8> rgba;
+    u32 w = 0, h = 0;
+    std::string why;
+    if (!ConvertFrame(frame, rgba, w, h, why)) return "present: " + why;
+    if (stale_ || !swapchain_) {
+        if (std::string e = CreateSwapchain(); !e.empty()) return "present: " + e;
+        if (!swapchain_) return {}; // minimised
+    }
+    const Functions& f = dev_.fn();
+    const VkDevice d = dev_.device();
+    u32 index = 0;
+    for (int attempt = 0;; ++attempt) {
+        const VkResult r = acquire_(d, swapchain_, UINT64_MAX, VK_NULL_HANDLE, acquired_, &index);
+        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) break;
+        if (r == VK_ERROR_OUT_OF_DATE_KHR && attempt == 0) {
+            if (std::string e = CreateSwapchain(); !e.empty()) return "present: " + e;
+            if (!swapchain_) return {};
+            continue;
+        }
+        return std::string("present: vkAcquireNextImageKHR: ") + ResultName(r);
+    }
+    f.vkWaitForFences(d, 1, &acquired_, VK_TRUE, UINT64_MAX);
+    f.vkResetFences(d, 1, &acquired_);
+    if (std::string e = EnsureSource(w, h); !e.empty()) return "present: " + e;
+    Device::Buffer staging;
+    if (!dev_.CreateBuffer(rgba.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true, staging, why)) return "present: " + why;
+    std::memcpy(staging.map, rgba.data(), rgba.size());
+    // fit the window, the aspect ratio kept
+    const double scale = std::min(double(extent_.width) / w, double(extent_.height) / h);
+    const i32 dw = std::max(1, static_cast<i32>(std::lround(w * scale))), dh = std::max(1, static_cast<i32>(std::lround(h * scale)));
+    const i32 dx = (static_cast<i32>(extent_.width) - dw) / 2, dy = (static_cast<i32>(extent_.height) - dh) / 2;
+    const VkImage dst = images_[index];
+    const bool ok = dev_.Submit([&](VkCommandBuffer cmd) {
+        ImageBarrier(f, cmd, src_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferImageCopy c{};
+        c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        c.imageExtent = {w, h, 1};
+        f.vkCmdCopyBufferToImage(cmd, staging.buffer, src_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        ImageBarrier(f, cmd, src_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                     VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        ImageBarrier(f, cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
+        const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        f.vkCmdClearColorImage(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+        ImageBarrier(f, cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkImageBlit blit{};
+        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.srcOffsets[1] = {static_cast<i32>(w), static_cast<i32>(h), 1};
+        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.dstOffsets[0] = {dx, dy, 0};
+        blit.dstOffsets[1] = {dx + dw, dy + dh, 1};
+        const bool same = dw == static_cast<i32>(w) && dh == static_cast<i32>(h);
+        f.vkCmdBlitImage(cmd, src_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                         (linear_ && !same) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+        ImageBarrier(f, cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    }, why);
+    dev_.DestroyBuffer(staging);
+    if (!ok) return "present: " + why;
+    // the copy has completed (Submit waits), so the presentation needs no semaphore
+    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    pi.swapchainCount = 1;
+    pi.pSwapchains = &swapchain_;
+    pi.pImageIndices = &index;
+    const VkResult r = present_(dev_.queue(), &pi);
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) stale_ = true;
+    else if (r) return std::string("present: vkQueuePresentKHR: ") + ResultName(r);
+    // a changed window size makes a new swapchain next time
+    u32 ww = 0, wh = 0;
+    window_.Size(ww, wh);
+    if (ww != extent_.width || wh != extent_.height) stale_ = true;
+    ++presented_;
+    return {};
+}
+
+} // namespace nexus::gpu::vk

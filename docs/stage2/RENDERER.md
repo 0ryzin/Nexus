@@ -544,6 +544,46 @@ name). `--frames DIR` writes each frame the display shows (vi) to `DIR/frame_N.p
 computer only. It handles RGBA/RGBX/BGRA 8-bit buffers, pitch or block-linear. Without
 `--vulkan`, the first draw still stops the run with a gap.
 
+## Presenting frames in a host window (since 22 Dec 2026)
+
+`gpu/vk/presenter.h` shows the frames the display (vi) hands out in a host window, through a
+Vulkan swapchain. `host/window.h` is the window: XCB on Linux (`host/window_xcb.cpp`, built when
+CMake finds `xcb/xcb.h` and libxcb), Win32 on Windows (`host/window_win32.cpp`), and otherwise a
+stub that refuses with a reason (`host/window_none.cpp`). The device is created with the window's
+instance extensions and `VK_KHR_swapchain` (`DeviceOptions::instance_extensions`, `swapchain`).
+
+Each frame:
+1. `ConvertFrame` turns the guest buffer into RGBA8: RGBA, RGBX (alpha set to 255) and BGRA
+   (swapped), pitch or block-linear, after the buffer's crop. A transform (flip or rotation) and
+   other formats are refused with a message; nothing is drawn wrongly instead.
+2. The pixels go through a staging buffer into a source image. The swapchain image is cleared to
+   black, and the frame is blitted into it, scaled to fit with its aspect ratio kept and centred
+   (linear filtering when scaled and the format allows it, nearest otherwise).
+3. The image is presented (FIFO). A resized window, `VK_ERROR_OUT_OF_DATE_KHR` or
+   `VK_SUBOPTIMAL_KHR` makes the next frame rebuild the swapchain.
+
+Work is serialised with the renderer's own submissions on the same device (`Device::Submit`), and
+presentation waits on no semaphores: the copy has finished before the present is queued.
+
+`nexus_run --window` (with or without `--vulkan`) creates a 1280x720 window and shows every frame
+in it. Closing the window ends the run immediately (`_Exit`): the runtime has no way to stop a
+running guest from outside yet.
+
+Not done: the guest's frame timing (each frame is presented when vi shows it, FIFO paces the
+host), HDR and colour spaces, transforms, presenting straight from a render target without the
+CPU copy, and the NEXUS app (it still runs the production engine).
+
+Tests:
+- `test_vk_present`: conversion checks (block-linear, crop, BGRA, RGBX, refusals), then a real
+  64x32 window. A block-linear frame is presented and read back from the X server pixel for pixel,
+  and a 64x16 BGRA frame is checked for its letterbox bars. Without a display it skips (exit 77);
+  `NEXUS_REQUIRE_DISPLAY=1` makes a missing display a failure (CI runs it under Xvfb).
+- `NEXUS_IPC_WINDOW=1 test_ipc`: the frames a libnx client queues through vi's buffer queue are
+  shown in a 64x16 window and read back; each must match exactly (`ok: window: 2 of 2 frames ...`).
+  This needs the GCC build, where libnx's `buffer_producer.c` compiles.
+- Mutation checks (22 Dec 2026): removing the vertical centring and removing the BGRA swap failed
+  `test_vk_present`; moving the blit one pixel right failed the `test_ipc` window check.
+
 ## Validation
 
 `tests/test_draw.c` runs inside `test_ipc` (8 checks), with libnx's own nvdrv client code

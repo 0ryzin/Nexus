@@ -43,6 +43,11 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   between some formats exactly. Drawing work is now sent to the graphics card in batches rather
   than one draw at a time. Anything the renderer cannot draw yet
   stops with a message naming it. Tested only on a software Vulkan driver.
+- **NEXUS's engine can show its frames in a window.** Frames a program hands to the display now
+  appear in a window on Linux (X11) and Windows, scaled to fit with black bars. The developer tool
+  `nexus_run --window` shows them. Tested on Linux with a virtual X server and a software Vulkan
+  driver, where the window's pixels match the frames exactly; the Windows window is built by CI
+  but has not been run, and the NEXUS app does not use this engine yet.
 
 - **NEXUS's engine has started on the GPU.** Games can now open the graphics driver and set it up:
   graphics memory, GPU address spaces, synchronisation and command channels. Drawing is not done

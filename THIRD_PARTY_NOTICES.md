@@ -132,7 +132,8 @@ When source code or a release package is added to this repository:
 ## Vulkan-Headers (Khronos Group)
 
 `engine/nexus/third_party/Vulkan-Headers/include` holds `vulkan/vulkan.h`, `vulkan_core.h`,
-`vk_platform.h` and `vk_video/*` from https://github.com/KhronosGroup/Vulkan-Headers at commit
+`vk_platform.h`, `vulkan_xcb.h`, `vulkan_win32.h` (window surfaces, added 22 Dec 2026) and
+`vk_video/*` from https://github.com/KhronosGroup/Vulkan-Headers at commit
 `27673755cc88467e5d201001df7152475275a97f`, unmodified, under Apache-2.0 OR MIT (used under MIT;
 licence texts alongside). They provide type and constant definitions for NEXUS's Vulkan renderer;
 Vulkan itself is loaded at run time from the system.
