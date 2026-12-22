@@ -344,7 +344,7 @@ refused, because Vulkan cannot filter integer formats.
 |---|---|
 | Without `VK_EXT_external_memory_host` only: global memory accesses whose address is not traced to a constant-buffer base pointer (computed pointers, pointers loaded from memory, different bases meeting in one register, 32-bit addresses); a GPU mapping larger than `maxMemoryAllocationSize` | (device) |
 | Global stores in a stage where the device has none | (device) |
-| Cube arrays, 1D arrays, texture buffers; multisampled textures; non-square cube faces | E3 |
+| Texture buffers; multisampled textures; non-square cube faces | E3 |
 | Linear filtering of a cube map whose TSC interface filtering is USE_WRAP or OVERRIDE_WRAP | E3 |
 | Depth textures: a header selecting both depth and stencil; stencil sampled as a float; 32-bit float depth outside 0..1, the coverage (V/COV) depth formats, linear filtering where the device does not filter `D32_SFLOAT`; a comparing sample and a sampler's `DEPTH_COMPARE` that disagree; linear filtering of integer textures | E3/E4 |
 | Unnormalised coordinates (header or sampler); min/max reduction | E3 |
@@ -395,6 +395,18 @@ refused, because Vulkan cannot filter integer formats.
 - Tests: 7b (per-instance streams with divisors 1 and 2, a base instance, a constant attribute)
   and 15b (depth-only, with and without a pixel program; the undefined case refused). Mutation:
   ignoring the divisor and base fails three checks.
+
+## Cube arrays and 1D arrays (since 22 Dec 2026)
+
+The layouts follow deko3d's `tic_generate.cpp`:
+- **Cube array:** `DEPTH_MINUS_ONE` + 1 is the number of cubes; six faces (layers) each, so
+  6 × that many layers. The view is `CUBE_ARRAY`, which needs `imageCubeArray`.
+- **1D array:** height 1, with the layer count in `DEPTH_MINUS_ONE` + 1.
+
+The shader compiler already sampled arrayed cubes (TEX/TLD array bit, the layer first).
+
+Test 12e: a 12-layer cube array where cube 1's six faces are each sampled and shown, plus the
+1D array layout. Mutation: ignoring the cube count fails.
 
 ## Stencil texturing, smooth lines, filtered 2D copies (since 22 Dec 2026)
 
@@ -665,7 +677,7 @@ follow what games hit there):
 | Item | Why it can wait |
 |---|---|
 | Multisampling (`SET_ANTI_ALIAS_ENABLE`), layered rendering | Large pieces (resolve, sample positions, layer selection). Most Switch titles render without MSAA because of its bandwidth cost. |
-| Cube arrays, 1D arrays, texture buffers, multisampled textures | Texture buffers also need the shader compiler's buffer images. Cube arrays are straightforward and come first once a game needs them. |
+| Texture buffers, multisampled textures | Texture buffers also need the shader compiler's buffer images (in progress). Cube arrays and 1D arrays are done (22 Dec 2026). |
 | Partial-component, integer and layer clears; stencil clears with a mask | Clears through a draw are the planned route. |
 | Smooth points; point sprite coordinates | No Vulkan equivalent; rare in games. |
 | Lower-left window origin | No source shows its effect; deko3d never sets it. |

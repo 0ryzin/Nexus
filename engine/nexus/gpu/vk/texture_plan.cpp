@@ -106,8 +106,20 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, sha
         out.view_type = VK_IMAGE_VIEW_TYPE_CUBE;
         out.cube = true;
         break;
+    case TicType::D1Array:
+        if (use.dim != TexDim::D1 || !use.array) return "a 1D array texture bound to a different image type in the shader";
+        out.image_type = VK_IMAGE_TYPE_1D;
+        out.view_type = VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+        break;
+    case TicType::CubeArray:
+        if (use.dim != TexDim::Cube || !use.array) return "a cube array texture bound to a different image type in the shader";
+        if (h.width != h.height) return "a cube array whose faces are not square";
+        if (!dev.caps().image_cube_array) return "cube array textures (the Vulkan device has no imageCubeArray)";
+        out.view_type = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+        out.cube = true;
+        break;
     default:
-        return "texture type " + std::to_string(static_cast<u32>(h.type)) + " (cube arrays, 1D arrays, buffers) is not supported yet";
+        return "texture type " + std::to_string(static_cast<u32>(h.type)) + " (texture buffers are not supported yet)";
     }
     // the levels the view shows (RES_VIEW_MIN/MAX_MIP_LEVEL, within the texture's levels)
     out.base_level = h.view_min_mip;

@@ -1704,6 +1704,58 @@ int main() {
             CHECK(bad == 0, "cube face %u: %d pixels differ", f, bad);
         }
     }
+    { // 12e: a cube array (TIC type CUBE_ARRAY, DEPTH = 2 cubes = 12 layers, deko3d's layout): each face of
+      // cube k has its own colour; the pixel program samples cube 1 (TEX.LZ CUBE.ARRAY, the layer in r0)
+      // in a direction per face: every pixel shows that face of cube 1.
+        using namespace shader_programs;
+        Header h;
+        h.Set(0, 5, 2); h.Set(5, 5, 3); h.Set(10, 4, 5);
+        for (u32 c = 0; c < 3; ++c) h.Set(192 + 2 * c, 2, 2);
+        h.Set(576, 4, 0xF);
+        shader_asm::Asm a;
+        for (u32 c = 0; c < 3; ++c) a.Emit(Ipa(c + 1, 0x80 + 4 * c, 0)); // direction to r1..r3
+        a.Mov32i(0, 1);                                                     // layer: cube 1
+        a.Emit((u64{0xc038} << 48) | (u64{1} << 55) | (u64{3} << 36) | (u64{0xF} << 31) | (u64{3} << 29) | (u64{1} << 28) | (u64{0xFF} << 20) | (u64{0} << 8) | 0 | (u64{7} << 16));
+        a.Exit();
+        const auto ps = Bytes(h, a);
+        const u32 face = 16;
+        auto tic = tic_tsc::BlockLinear(0x08, 2, kTexture, face, face, 8, 0, 0, 2); // CUBE_ARRAY, DEPTH 2 (cubes)
+        TextureLayout l;
+        std::string why;
+        const bool laid = LayoutTexture(DecodeTic(tic.w), TextureComponents(0x08), l, why);
+        CHECK(laid && l.layers == 12 && l.layer_stride == 1024, "cube array layout: 12 layers of 1024 bytes (%s, %u)", why.c_str(), l.layers);
+        { // a 1D array (TIC type 1D_ARRAY): height 1, the layer count in DEPTH
+            TextureLayout l1;
+            const bool ok1 = LayoutTexture(DecodeTic(tic_tsc::BlockLinear(0x08, 2, kTexture, 64, 1, 4, 0, 0, 3).w), TextureComponents(0x08), l1, why);
+            CHECK(ok1 && l1.layers == 3 && l1.level[0].height == 1 && l1.level[0].width == 64, "1D array layout: 3 layers of 64x1 (%s)", why.c_str());
+        }
+        if (laid && l.layers == 12) {
+            std::vector<u8> mem(12 * 1024);
+            const BlockLinear fl{face * 4, face, 1, 0, 0};
+            auto colour = [](u32 k) { return std::array<u8, 4>{u8(40 * k + 10), u8(255 - 20 * k), u8(k * 17), 255}; };
+            for (u32 k = 0; k < 12; ++k)
+                for (u32 y = 0; y < face; ++y)
+                    for (u32 x = 0; x < face; ++x) std::memcpy(&mem[k * 1024 + fl.Offset(x * 4, y)], colour(k).data(), 4);
+            const float dirs[6][3] = {{1, 0.2f, 0.1f}, {-1, 0.1f, 0.2f}, {0.1f, 1, 0.2f}, {0.2f, -1, 0.1f}, {0.1f, 0.2f, 1}, {0.2f, 0.1f, -1}};
+            for (u32 f = 0; f < 6; ++f) {
+                Rig r(&renderer);
+                float dir[3][4];
+                for (auto& d : dir) { d[0] = dirs[f][0]; d[1] = dirs[f][1]; d[2] = dirs[f][2]; d[3] = 0; }
+                texture_rig(r, tic, tic_tsc::Sampler(1, 1, 1));
+                r.Setup(dir, 0.0f);
+                r.Put(kRegion + 0x400, ps.data(), ps.size());
+                r.Put(kTexture, mem.data(), mem.size());
+                r.Draw();
+                const bool ok = r.Submit(gap);
+                if (!ok && gap.find("imageCubeArray") != std::string::npos) { std::printf("note: cube arrays not tested (%s)\n", gap.c_str()); break; }
+                CHECK(ok, "cube array face %u: %s", f, gap.c_str());
+                const auto px = read_px(r);
+                int bad = 0;
+                for (u32 i = 0; i < kW * kH; ++i) bad += std::memcmp(&px[i * 4], colour(6 + f).data(), 4) != 0;
+                CHECK(bad == 0, "cube array: cube 1 face %u shown (%d pixels differ; first %u,%u,%u)", f, bad, px[0], px[1], px[2]);
+            }
+        }
+    }
     { // 12c: an integer texture (R32 UINT): the program is compiled again with an unsigned sampled type,
       // and the texel's bits reach an RU32_GU32_BU32_AU32 target unchanged: (texel, 0, 0, 1)
         Rig r(&renderer);

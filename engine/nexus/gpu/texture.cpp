@@ -149,6 +149,10 @@ bool LayoutTexture(const TextureHeader& h, const TextureStorage& s, TextureLayou
     case TicType::D3: depth = h.depth; break;
     case TicType::D2Array: layers = h.depth; break; // layer count in DEPTH_MINUS_ONE + 1 (assumed)
     case TicType::Cube: layers = 6; break;
+    // deko3d tic_generate.cpp: a 1D array has height 1 and its layer count in DEPTH; a cube array
+    // has its cube count in DEPTH, six faces (layers) each
+    case TicType::D1Array: height = 1; layers = h.depth; break;
+    case TicType::CubeArray: layers = 6 * h.depth; break;
     default: why = "texture type " + std::to_string(static_cast<u32>(h.type)); return false;
     }
     if (pitch && (levels != 1 || layers != 1 || depth != 1 || h.type == TicType::D1)) {
