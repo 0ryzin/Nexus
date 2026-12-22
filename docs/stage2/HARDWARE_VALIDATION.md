@@ -81,6 +81,7 @@ assumptions). Confirming those needs a Switch, or results from games.
 |---|---|---|---|---|---|---|
 | 16 Dec 2026 | llvmpipe, LLVM 20.1.2 (lavapipe, development workspace) | `fabe473` | 151/151 | 8/8 | 3 × 1000 compute, 500 graphics: 0 differences | Host import: yes |
 | 16 Dec 2026 | llvmpipe, LLVM 22.1.2 (lavapipe, CI `ubuntu-latest`) | `1205520` | 113/113 | 8/8 | CI seeds: 0 differences | Host import: yes (in-place path ran) |
+| 22 Dec 2026 | llvmpipe, LLVM 22.1.2 (lavapipe, CI `ubuntu-latest`, Xvfb) | `9c79e2d` | 156/156 | 8/8 | CI seeds: 0 differences | Presentation: test_vk_present 10/10; vi frames in a window 2/2 read back exactly |
 
 ## Results: hardware
 
