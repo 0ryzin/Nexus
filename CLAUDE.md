@@ -6,6 +6,7 @@ NEXUS Engine (a GPL-3.0 fork of Lichii build 316, itself based on Eden/yuzu; bui
 
 ## Before changing anything
 
+0. Read `docs/CHECKPOINT.md`: the current milestone, its state and the next exact actions.
 1. Read `docs/DEVELOPMENT_NOTES.md` (how the pieces fit, where things live, how to build and test).
 2. Read `docs/REGRESSION_HISTORY.md` for earlier fixes in the same area.
 3. For a game problem, read `docs/COMPATIBILITY.md`; for speed, `docs/PERFORMANCE.md`; for
