@@ -348,6 +348,28 @@ bool ReadProgramCode(AddressSpace& as, u64 addr, u32 header_bytes, const Constan
     if (!as.Read(addr, out.data(), out.size())) { why = "unmapped GPU memory"; return false; }
     return true;
 }
+// The same, without the analysis when the code and the constants it depended on are still what they were
+// at that address the last time (the usual case: programs are drawn with again and again).
+bool ReadProgramCached(ProgramCodeCache& cache, AddressSpace& as, u64 addr, u32 header_bytes, const ConstantBufferBinding* cbufs, std::vector<u8>& out,
+                       std::map<u32, u32>& constants, std::string& why) {
+    auto it = cache.find({as.id(), addr});
+    if (it != cache.end() && it->second.header_bytes == header_bytes) {
+        out.resize(it->second.code.size());
+        bool same = as.Read(addr, out.data(), out.size()) && out == it->second.code;
+        for (auto [at, v] : it->second.constants) {
+            const ConstantBufferBinding& b = cbufs[at >> 16];
+            u32 now = 0;
+            same = same && b.valid && (at & 0xFFFF) + 4 <= b.size && as.Read(b.address + (at & 0xFFFF), &now, 4) && now == v;
+        }
+        if (same) { constants = it->second.constants; return true; }
+    }
+    out.clear();
+    constants.clear();
+    if (!ReadProgramCode(as, addr, header_bytes, cbufs, out, constants, why)) return false;
+    if (cache.size() >= 4096) cache.clear();
+    cache[{as.id(), addr}] = {header_bytes, out, constants};
+    return true;
+}
 
 // ---------------- MAXWELL_B (0xB197) ----------------
 // What the compiler must know of the textures a compiled program uses: handles whose texture holds
@@ -418,6 +440,8 @@ private:
             d.inline_indices = inline_indices;
         }
         d.instance = instance_;
+        const bool feedback = regs_[0x0744 / 4] & 1; // SET_STREAM_OUTPUT
+        d.feedback_offset = feedback_offset_.data();
         d.regs = regs_.data();
         if (!c.gpu.shader_cache) c.gpu.shader_cache = std::make_shared<shader::ShaderCache>();
         const u64 region = (u64{regs_[0x1608 / 4] & 0xFF} << 32) | regs_[0x160C / 4];
@@ -442,7 +466,7 @@ private:
             std::vector<u8> guest;
             std::string why;
             std::map<u32, u32> constants;
-            if (!ReadProgramCode(c.as, st.program_address, shader::ShaderHeader::kSize, st.cbufs.data(), guest, constants, why)) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + why);
+            if (!ReadProgramCached(c.gpu.program_code, c.as, st.program_address, shader::ShaderHeader::kSize, st.cbufs.data(), guest, constants, why)) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + why);
             shader::StageInterface iface;
             iface.constants = std::move(constants);
             iface.cbuf_binding_base = j * 18;
@@ -473,6 +497,15 @@ private:
             const u32 last_vtg = d_stage(4) ? 4u : d_stage(3) ? 3u : 1u;
             const bool points = j == 4 ? ReadOutputTopology(guest) == 1 : j == 3 ? Bits(regs_[0x320 / 4], 9, 8) == 0 : d.topology == 0;
             if (j == last_vtg) {
+                if (feedback)
+                    for (u32 b = 0; b < 4; ++b) { // SET_STREAM_OUT_BUFFER_ENABLE, _CONTROL_COMPONENT_COUNT, _STRIDE, _LAYOUT_SELECT
+                        if (!(regs_[(0x0380 + 32 * b) / 4] & 1)) continue;
+                        if (Bits(regs_[(0x0700 + 16 * b) / 4], 1, 0)) return c.Gap("transform feedback of a vertex stream other than 0");
+                        const u32 n = Bits(regs_[(0x0704 + 16 * b) / 4], 7, 0);
+                        iface.feedback_stride[b] = regs_[(0x0708 + 16 * b) / 4];
+                        for (u32 k = 0; k < std::min(n, 128u); ++k)
+                            iface.feedback[b << 16 | 4 * k] = 4 * Bits(regs_[(0x2800 + 128 * b + (k & ~3u)) / 4], 8 * (k % 4) + 7, 8 * (k % 4));
+                    }
                 iface.ignore_layer = !Bits(regs_[0x15CC / 4], 16, 16); // SET_RT_LAYER: V_SELECTS_LAYER
                 if (points) {
                     const float ps = std::bit_cast<float>(regs_[0x1518 / 4]);
@@ -628,6 +661,13 @@ private:
             return Exec::Done;
         }
         switch (m) {
+        case 0x123C: { // DRAW_AUTO (inside BEGIN/END): the vertices that BYTE_COUNT bytes from SET_DRAW_AUTO_START hold
+            const u32 stride = Bits(regs_[0x1318 / 4], 11, 0), start = regs_[0x13A4 / 4];
+            if (!in_draw_) return c.Gap("GPU channel error: DRAW_AUTO outside BEGIN/END");
+            if (!stride) return c.Gap("GPU channel error: DRAW_AUTO with a stride of 0");
+            ranges_.push_back({0, v > start ? (v - start) / stride : 0, 0});
+            return Exec::Done;
+        }
         case 0x1530: return ClearCounter(v, c);
         case 0x1B0C: return ReportSemaphore(v, c);     // SET_REPORT_SEMAPHORE_D
         case 0x19D0: {                                  // CLEAR_SURFACE
@@ -639,6 +679,8 @@ private:
         }
         default: break;
         }
+        if (m >= 0x2800 && m < 0x2A00) return Exec::Done; // SET_STREAM_OUT_LAYOUT_SELECT(i, j): state (its two indices are not in the name table)
+        if (m >= 0x0390 && m < 0x0410 && (m - 0x0390) % 32 == 0) { feedback_offset_[(m - 0x0390) / 32] = v; return Exec::Done; } // SET_STREAM_OUT_BUFFER_LOAD_WRITE_POINTER
         if (m >= 0x2390 && m < 0x23D0) { // LOAD_CONSTANT_BUFFER(i): writes at the selected buffer + offset
             const u32 size = Bits(regs_[0x2380 / 4], 16, 0);
             const u64 addr = (u64{regs_[0x2384 / 4] & 0xFF} << 32) | regs_[0x2388 / 4];
@@ -736,6 +778,7 @@ private:
         return Exec::Done;
     }
 
+    std::array<u32, 4> feedback_offset_{};
     std::array<u32, 0x1000> shadow_{};
     u32 shadow_mode_ = 0;
     std::map<u32, u32> hardware_; // written through SET_FALCON04
@@ -811,7 +854,7 @@ private:
             b.size = F(991 + i * 64, 975 + i * 64);
         }
         shader::StageInterface iface;
-        if (!ReadProgramCode(c.as, program, 0, call.cbufs.data(), guest, iface.constants, why)) return c.Gap("compute launch: program at " + Hex(program) + ": " + why);
+        if (!ReadProgramCached(c.gpu.program_code, c.as, program, 0, call.cbufs.data(), guest, iface.constants, why)) return c.Gap("compute launch: program at " + Hex(program) + ": " + why);
         iface.cbuf_binding_base = 0;
         iface.texture_binding_base = 18;
         iface.global_table_binding = 18 + 32;

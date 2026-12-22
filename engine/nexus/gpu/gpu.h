@@ -197,8 +197,17 @@ struct Channel {
     u64 methods_executed = 0;
 };
 
+// Programs read from guest memory (gpu/engines.cpp, ReadProgramCached), by address space and address.
+struct ProgramCode {
+    u32 header_bytes = 0;
+    std::vector<u8> code;
+    std::map<u32, u32> constants; // constant buffer words the code's extent depended on (jump tables)
+};
+using ProgramCodeCache = std::map<std::pair<u64, u64>, ProgramCode>;
+
 class Gpu {
 public:
+    ProgramCodeCache program_code;
     Syncpoints syncpoints;
     NvMap nvmap;
     // Queues the entries on the channel (and, with `fence_syncpoint`, the driver's syncpoint

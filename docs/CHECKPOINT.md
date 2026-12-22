@@ -44,10 +44,9 @@ of `361b850` succeeded, including `deko3d-host`; later commits: see `gh run list
 ## Outstanding (mandatory for 0.9.14), in working order
 
 1. **GPU:** in this order:
-   - transform feedback; indirect draws if deko3d's macros need more;
    - more deko3d tests: multisampled draw and resolve, blits, textures, compute, storage images;
    - render-target textures without the trip through guest memory, GPU 2D copies, instances in
-     one draw, program analysis cached between draws (performance);
+     one draw (performance);
    - the rest of RENDERER.md "Review" one by one; a long-run stability test.
 2. **AudioRenderer** (`audren:u`): work buffer size, open, `RequestUpdate` with behaviour,
    memory pools, voices (PCM16, PCM8, float, ADPCM; wave buffers, loops, pitch and resampling),
@@ -126,7 +125,6 @@ controller system, embedding, the AArch64 JIT and a complete GPU feature set.
 
 ## Next exact actions
 
-1. (Counters, reports and conditional rendering: done, 22 Dec.)
-2. Transform feedback (`VK_EXT_transform_feedback` where the device has it).
-3. Performance of render-to-texture (see item 1 above).
-4. Then the AudioRenderer (item 2).
+1. (Counters, reports, conditional rendering, transform feedback: done, 22 Dec.)
+2. **The AudioRenderer** (item 2 of "Outstanding"): `services/` audio files, then `audren:u`.
+   The GPU's remaining items (deko3d tests, performance, the rare states) come back after it.

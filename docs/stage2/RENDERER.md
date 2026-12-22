@@ -749,7 +749,6 @@ where a game can need it, so none is accepted as a limitation yet:
 | Dual-source blending, `ZERO_TIMES_ANYTHING`, blending into integer targets | Rare; each refusal names itself. |
 | Depth bounds test; depth formats V8Z24, S8, ZF32_X24S8 as targets | Rare. |
 | Unnormalised coordinates, min/max reduction, OpenGL clamp, custom/sRGB borders, VCAA | Rare in Switch titles; refused with a name. |
-| Rasterizer discard (transform feedback) | Transform feedback is not implemented. |
 
 **Assumptions kept, with their evidence:** the cube face order (Vulkan, Gallium and deko3d's
 layer storage agree; the hardware's selection is not quoted from a source), and those listed in
@@ -792,7 +791,17 @@ side, atomics through a handle in a register, and a size query.
 - `SET_RENDER_ENABLE`: modes never, always, value not zero, two reports equal or not (64-bit values
   16 bytes apart; nouveau's use), and the override. It applies to draws, clears, launches and
   copies of the engine it is set on.
-- Refused: transform feedback counters, clocks, clean-target reports, vertex streams above 0.
+- Refused: clocks, clean-target reports, vertex streams above 0.
+
+## Transform feedback (since 22 Dec 2026)
+
+With `VK_EXT_transform_feedback`. The guest's layout (which attribute goes to which word of each
+of the four buffers) is compiled into the last program before rasterisation; attributes that
+Vulkan cannot capture where they are (the position, one captured twice) are written to an output
+of their own. A draw captures into buffers of its own, filled with the guest's bytes first, and is
+waited for, because the next draw continues where it ended. `DRAW_AUTO`, the counters (written,
+needed, their difference, bytes) and draws with the rasteriser off work. Refused: vertex streams
+above 0, line loops, quads and polygons, buffers above 64 MiB. Test 25c in `test_vk_renderer`.
 
 ## Running guest programs with the renderer
 

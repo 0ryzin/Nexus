@@ -876,6 +876,63 @@ int main() {
         CHECK(renderer.surface_cache().stats().surfaces < st2.surfaces, "surface cache: an address space's surfaces dropped with it");
     }
 
+    if (dev->caps().transform_feedback) {
+      // 25c: transform feedback. Buffer 0 (stride 32): the position's x, y, z, a hole of one word (a second capture
+      // of x), output 0's r and b; buffer 1 (stride 8): output 0's g and r again. Two draws one after the other,
+      // the second with room for one more triangle only in buffer 0's first 200 bytes; the rasteriser off for the
+      // second. Then DRAW_AUTO draws what was captured (as vertices of its own layout), and the counters.
+        Rig r(&renderer);
+        r.Setup(colours, 1.0f);
+        r.Target(0xD5, true, kW * 4);
+        constexpr u64 kF0 = kGpu + 0xC8000, kF1 = kGpu + 0xC9004, kRep = kGpu + 0xCA000;
+        std::vector<u8> fill(0x400, 0xEE);
+        r.Put(kF0, fill.data(), fill.size());
+        r.Put(kF1, fill.data(), fill.size());
+        r.Inc(0x0380, {1, u32(kF0 >> 32), u32(kF0), 200, 0});
+        r.Inc(0x03A0, {1, u32(kF1 >> 32), u32(kF1), 0x200, 0});
+        r.Inc(0x0700, {0, 6, 32}); r.Inc(0x0710, {0, 2, 8});
+        r.Inc(0x2800, {0x1Cu | 0x1Du << 8 | 0x1Eu << 16 | 0x1Cu << 24, 0x20u | 0x22u << 8});
+        r.Inc(0x2880, {0x21u | 0x20u << 8});
+        r.Inc(0x0744, {1});
+        r.Inc(0x1530, {0x10}); r.Inc(0x1530, {0x11});
+        r.Draw();
+        r.Inc(0x037C, {0});
+        r.Draw();
+        r.Draw();
+        r.Inc(0x1B00, {u32(kRep >> 32), u32(kRep), 0, 2u | 11u << 23});
+        r.Inc(0x1B00, {u32((kRep + 16) >> 32), u32(kRep + 16), 0, 2u | 13u << 23});
+        r.Inc(0x1B00, {u32((kRep + 32) >> 32), u32(kRep + 32), 0, 2u | 26u << 23});
+        CHECK(r.Submit(gap), "transform feedback: %s", gap.c_str());
+        float f0[50], f1[12];
+        r.Get(kF0, f0, sizeof f0); r.Get(kF1, f1, sizeof f1);
+        const float pos[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
+        int bad = 0;
+        for (int v = 0; v < 6; ++v) {
+            const float *o = f0 + 8 * v, *cl = colours[v % 3];
+            bad += o[0] != pos[v % 3][0] || o[1] != pos[v % 3][1] || o[2] != 0.5f || o[3] != o[0] || o[4] != cl[0] || o[5] != cl[2];
+            u32 hole;
+            std::memcpy(&hole, o + 6, 4);
+            bad += hole != 0xEEEEEEEE;
+            bad += f1[2 * v] != cl[1] || f1[2 * v + 1] != cl[0];
+        }
+        CHECK(bad == 0, "transform feedback: %d of 18 checks on 6 vertices", bad);
+        u64 rep[6];
+        r.Get(kRep, rep, sizeof rep);
+        CHECK(rep[0] == 2 && rep[2] == 3 && rep[4] == 192, "transform feedback counters: written %llu, needed %llu, bytes %llu", (unsigned long long)rep[0], (unsigned long long)rep[2],
+              (unsigned long long)rep[4]);
+        // DRAW_AUTO: three vertices from 96 bytes at a stride of 32
+        r.Inc(0x0744, {0});
+        r.Inc(0x037C, {1});
+        std::vector<u8> black(kW * kH * 4);
+        r.Put(kTarget, black.data(), black.size());
+        r.Inc(0x1318, {32}); r.Inc(0x13A4, {0});
+        r.Inc(0x1618, {4}); r.Inc(0x123C, {96}); r.Inc(0x1614, {0});
+        CHECK(r.Submit(gap), "DRAW_AUTO: %s", gap.c_str());
+        u32 px = 0;
+        r.Get(kTarget, &px, 4);
+        CHECK(px != 0, "DRAW_AUTO drew nothing");
+    }
+
     { // 25b: rendering that depends on a report still to be written: clears in rows of 4, each under one
       // SET_RENDER_ENABLE mode. The reports are the samples counter (0: nothing drawn) and payloads.
         Rig r(&renderer);

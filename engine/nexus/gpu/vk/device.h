@@ -27,6 +27,7 @@ struct Capabilities {
     bool image_gather_extended = false, image_cube_array = false, independent_blend = false;
     VkShaderStageFlags vote_stages = 0; // stages whose programs may vote over a subgroup
     bool precise_occlusion = false, pipeline_statistics = false; // queries for the guest's counters
+    bool transform_feedback = false;  // VK_EXT_transform_feedback
     bool vertex_layer = false;        // VK_EXT_shader_viewport_index_layer: layer and viewport from vertex and evaluation programs
     bool depth_clip_control = false;
     bool sample_rate_shading = false, alpha_to_one = false;
@@ -67,6 +68,13 @@ public:
     Device& operator=(const Device&) = delete;
 
     const Functions& fn() const { return f_; }
+    // VK_EXT_transform_feedback's commands (when caps().transform_feedback)
+    struct FeedbackFunctions {
+        PFN_vkCmdBindTransformFeedbackBuffersEXT bind = nullptr;
+        PFN_vkCmdBeginTransformFeedbackEXT begin = nullptr;
+        PFN_vkCmdEndTransformFeedbackEXT end = nullptr;
+    };
+    const FeedbackFunctions& feedback() const { return feedback_; }
     VkDevice device() const { return device_; }
     VkInstance instance() const { return instance_; }
     VkPhysicalDevice physical() const { return phys_; }
@@ -129,6 +137,7 @@ private:
     std::vector<std::function<void()>> deferred_;
 
     Functions f_;
+    FeedbackFunctions feedback_;
     PFN_vkGetMemoryHostPointerPropertiesEXT host_pointer_props_ = nullptr;
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice phys_ = VK_NULL_HANDLE;

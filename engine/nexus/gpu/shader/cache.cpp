@@ -41,6 +41,9 @@ void HashIface(Hash& h, const StageInterface& i) {
     for (auto [handle, sources] : i.texture_buffer) { h.U32(handle); h.U32(sources); }
     h.U32(static_cast<u32>(i.constants.size()));
     for (auto [at, v] : i.constants) { h.U32(at); h.U32(v); }
+    h.U32(static_cast<u32>(i.feedback.size()));
+    for (auto [at, a] : i.feedback) { h.U32(at); h.U32(a); }
+    for (u32 s : i.feedback_stride) h.U32(s);
     h.U32(i.image_binding);
     h.U32(static_cast<u32>(i.image_shape.size()));
     for (u32 s : i.image_shape) h.U32(s);
@@ -57,7 +60,7 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
            a.texture_binding_base == b.texture_binding_base && a.y_negate == b.y_negate && a.geometry_input_vertices == b.geometry_input_vertices &&
            a.tess_domain == b.tess_domain && a.tess_spacing == b.tess_spacing && a.tess_cw == b.tess_cw && a.tess_points == b.tess_points &&
            a.global_table_binding == b.global_table_binding && a.texture_kind == b.texture_kind && a.texture_buffer == b.texture_buffer &&
-           a.image_binding == b.image_binding && a.image_shape == b.image_shape && a.constants == b.constants &&
+           a.image_binding == b.image_binding && a.image_shape == b.image_shape && a.constants == b.constants && a.feedback == b.feedback && a.feedback_stride == b.feedback_stride &&
            a.alpha_func == b.alpha_func && std::bit_cast<u32>(a.alpha_ref) == std::bit_cast<u32>(b.alpha_ref) &&
            std::equal(a.compute_block, a.compute_block + 3, b.compute_block) && a.compute_local_bytes == b.compute_local_bytes &&
            a.compute_shared_bytes == b.compute_shared_bytes && std::bit_cast<u32>(a.point_size) == std::bit_cast<u32>(b.point_size) &&
@@ -65,7 +68,7 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 20; // 20: jump tables; 19: storage images; 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
+constexpr u32 kFormat = 21; // 21: transform feedback; 20: jump tables; 19: storage images; 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
                             // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input; 8: integer texture handles; 9: alpha test; 10: global memory base pointers; 11: compute; 12: biased sampling outside pixel programs;
                             // 13: shared memory of exactly the declared size; 14: a sorted global memory table of any length;
                             // 15: point size for draws of points
@@ -235,6 +238,9 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             for (auto [handle, sources] : e->iface.texture_buffer) { x.U32(handle); x.U32(sources); }
             x.U32(static_cast<u32>(e->iface.constants.size()));
             for (auto [at, v] : e->iface.constants) { x.U32(at); x.U32(v); }
+            x.U32(static_cast<u32>(e->iface.feedback.size()));
+            for (auto [at, a] : e->iface.feedback) { x.U32(at); x.U32(a); }
+            for (u32 s : e->iface.feedback_stride) x.U32(s);
             x.U32(e->iface.image_binding);
             x.U32(static_cast<u32>(e->iface.image_shape.size()));
             for (u32 s : e->iface.image_shape) x.U32(s);
@@ -345,6 +351,10 @@ bool ShaderCache::Load(const std::string& path, std::string* reason) {
         const u32 nk = x.U32();
         if (!x.ok || nk > 65536) { stopped = "bad entry " + std::to_string(k); break; }
         for (u32 i = 0; i < nk; ++i) { const u32 at = x.U32(); e->iface.constants[at] = x.U32(); }
+        const u32 nf = x.U32();
+        if (!x.ok || nf > 512) { stopped = "bad entry " + std::to_string(k); break; }
+        for (u32 i = 0; i < nf; ++i) { const u32 at = x.U32(); e->iface.feedback[at] = x.U32(); }
+        for (u32& s : e->iface.feedback_stride) s = x.U32();
         e->iface.image_binding = x.U32();
         const u32 shapes = x.U32();
         if (!x.ok || shapes > 4096) { stopped = "bad entry " + std::to_string(k); break; }

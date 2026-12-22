@@ -49,7 +49,7 @@ enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment
              BuiltInFragCoord = 15, BuiltInSampleMask = 20, BuiltInSampleId = 18, CapSampleRateShading = 35, ImgSample = 0x40, BuiltInVertexIndex = 42, BuiltInInstanceIndex = 43, CapDenormPreserve = 4464, CapDenormFlushToZero = 4465, CapSignedZeroInfNanPreserve = 4466,
              ModeDenormPreserve = 4459, ModeDenormFlushToZero = 4460, ModeSignedZeroInfNanPreserve = 4461, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScWorkgroup = 4, ScFunction = 7, ScStorageBuffer = 12,
              DecBlock = 2, DecArrayStride = 6, DecNoContraction = 42, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35 };
-enum : u32 { GlslSin = 13, GlslCos = 14, GlslExp2 = 29, GlslRoundEven = 2, GlslTrunc = 3, GlslFloor = 8, GlslCeil = 9, GlslFindSMsb = 74, GlslFindUMsb = 75, GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80, GlslInterpolateAtOffset = 78, CapInterpolationFunction = 52 };
+enum : u32 { GlslSin = 13, GlslCos = 14, GlslExp2 = 29, GlslRoundEven = 2, GlslTrunc = 3, GlslFloor = 8, GlslCeil = 9, GlslFindSMsb = 74, GlslFindUMsb = 75, GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80, GlslInterpolateAtOffset = 78, CapInterpolationFunction = 52, CapTransformFeedback = 53, ModeXfb = 11, DecXfbBuffer = 36, DecXfbStride = 37 };
 constexpr u32 kExitPc = 0xFFFFFFFFu, kKillPc = 0xFFFFFFFEu;
 
 class Module {
@@ -214,6 +214,7 @@ public:
         else { // graphics: registers start at zero, predicates false (the hardware leaves them undefined)
             for (auto [k, var] : reg_var_) m.Put(b, OpStore, {var, m.ConstU(0)});
             for (auto [k, var] : pred_var_) m.Put(b, OpStore, {var, m.ConstB(false)});
+            if (stage_ != SpirvStage::Geometry) for (auto [a, var] : mirror_) m.Put(b, OpStore, {var, m.ConstF(0.0f)});
         }
         if (stage_ == SpirvStage::TestCompute) // the condition codes are not part of the test's state
             for (auto [k, var] : pred_var_) if (k > 7) m.Put(b, OpStore, {var, m.ConstB(false)});
@@ -289,6 +290,7 @@ public:
         m.PutString(h, OpEntryPoint, {model, main_}, "main", {});
         AppendInterface(h); // SPIR-V 1.3: the entry point lists its Input and Output variables
         if (stage_ == SpirvStage::TestCompute) m.Put(h, OpExecutionMode, {main_, ModeLocalSize, 1, 1, 1});
+        if (!iface_.feedback.empty() && (stage_ == SpirvStage::Vertex || stage_ == SpirvStage::TessEval || stage_ == SpirvStage::Geometry)) m.Put(h, OpExecutionMode, {main_, ModeXfb});
         if (stage_ == SpirvStage::Compute)
             m.Put(h, OpExecutionMode, {main_, ModeLocalSize, iface_.compute_block[0], iface_.compute_block[1], iface_.compute_block[2]});
         if (stage_ == SpirvStage::Fragment) m.Put(h, OpExecutionMode, {main_, ModeOriginUpperLeft});
@@ -817,6 +819,31 @@ public:
             register_point_size_ = true;
         }
         if (point_size_ && (gs || stage_ == SpirvStage::TessEval)) caps_.insert(gs ? CapGeometryPointSize : CapTessellationPointSize);
+        return iface_.feedback.empty() || DeclareFeedback(error);
+    }
+    // Transform feedback: a generic output is captured where it is; anything else (the position, an output
+    // captured twice, one the program does not write) through an output of its own at a free location.
+    bool DeclareFeedback(std::string& error) {
+        Module& m = m_;
+        caps_.insert(CapTransformFeedback);
+        std::set<u32> used, captured;
+        for (auto [addr, v] : out_var_) used.insert((addr - 0x80) / 4);
+        auto capture = [&](u32 var, u32 at) {
+            m.Put(m.decorations, OpDecorate, {var, DecXfbBuffer, at >> 16});
+            m.Put(m.decorations, OpDecorate, {var, DecXfbStride, iface_.feedback_stride[(at >> 16) & 3]});
+            m.Put(m.decorations, OpDecorate, {var, DecOffset, at & 0xFFFF});
+        };
+        u32 free = 127;
+        for (auto [at, addr] : iface_.feedback) {
+            if (auto it = out_var_.find(addr); it != out_var_.end() && captured.insert(addr).second) { capture(it->second, at); continue; }
+            while (free && used.count(free)) --free;
+            if (!free) { error = "transform feedback of more outputs than there are locations"; return false; }
+            if (stage_ == SpirvStage::Geometry && !p_.outputs.count(addr)) { error = "transform feedback of an attribute the geometry program does not write"; return false; }
+            used.insert(free);
+            const u32 v = Var(ScOutput, m.F32(), {{DecLocation, free / 4}, {DecComponent, free % 4}});
+            capture(v, at);
+            mirror_.push_back({addr, v});
+        }
         return true;
     }
     // SET_POINT_SIZE, over anything the program wrote: at the end, or before each vertex a geometry
@@ -1037,6 +1064,7 @@ private:
     u32 tess_outer_[2] = {}, tess_inner_[2] = {}, tess_coord_ = 0; // [0] input, [1] output
     std::map<u32, u32> patch_var_;
     u32 global_table_ = 0, translate_fn_ = 0, image_var_ = 0;
+    std::vector<std::pair<u32, u32>> mirror_; // outputs written again for transform feedback: address, variable
     std::map<u64, u32> const64_;
     struct TexVar { u32 var, image_type, sampled_type, component_type; bool integer; }; // sampled_type 0: a texel buffer
     std::map<u32, TexVar> tex_var_;
@@ -1161,6 +1189,7 @@ private:
     }
     void Output(u32 addr, u32 value) {
         Module& m = m_;
+        for (auto [a, v] : mirror_) if (a == addr) m.Put(m.body, OpStore, {v, Op(OpBitcast, m.F32(), {value})});
         if (addr == 0x64 && iface_.ignore_layer) return;
         if (addr == 0x64 || addr == 0x68) { m.Put(m.body, OpStore, {addr == 0x64 ? layer_ : viewport_, Op(OpBitcast, m.I32(), {value})}); return; }
         const u32 f = Op(OpBitcast, m.F32(), {value});

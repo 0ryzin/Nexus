@@ -74,6 +74,10 @@ struct StageInterface {
     // attribute enabled and sizes points of programs that write none with SET_POINT_SIZE.
     float point_size = 0.0f;
     bool point_size_program = false;
+    // Transform feedback (the last program before rasterisation): what each word of a buffer's vertex
+    // captures, as attribute addresses, by buffer << 16 | byte offset, and the bytes from vertex to vertex.
+    std::map<u32, u32> feedback;
+    std::array<u32, 4> feedback_stride{};
     // SET_RT_LAYER CONTROL V_SELECTS_LAYER: the register chooses the layer, so what the program writes
     // to its layer output goes nowhere.
     bool ignore_layer = false;

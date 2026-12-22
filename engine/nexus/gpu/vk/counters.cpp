@@ -14,6 +14,7 @@ enum : u32 {
     kNone = 0, kInputVertices = 1, kSamples = 2, kInputPrimitives = 3, kVertex = 5, kGeometry = 7, kGeometryPrimitives = 9,
     kZcull0 = 10, kZcull1 = 12, kZcull2 = 14, kZcull3 = 16, kClipperIn = 15, kClipperOut = 17, kPrimitivesOut = 18, kPixel = 19, kSamples64 = 21,
     kControl = 27, kEvaluation = 29, kTessPrimitives = 31,
+    kFeedbackWritten = 11, kFeedbackNeeded = 13, kFeedbackShort = 6, kFeedbackShortTotal = 30, kFeedbackBytes = 26,
 };
 } // namespace
 
@@ -47,7 +48,8 @@ std::string Counters::Want(u32 report) {
         if (VkResult r = f.vkCreateQueryPool(dev_.device(), &ci, nullptr, &statistics_); r) return std::string("vkCreateQueryPool failed: ") + ResultName(r);
         count_statistics_ = true;
         return {};
-    default: return "3D report " + std::to_string(report) + " (transform feedback, clocks and clean-target reports are not supported yet)";
+    case kFeedbackWritten: case kFeedbackNeeded: case kFeedbackShort: case kFeedbackShortTotal: case kFeedbackBytes: return {}; // each such draw is waited for and counted
+    default: return "3D report " + std::to_string(report) + " (clocks and clean-target reports are not supported yet)";
     }
 }
 
@@ -143,6 +145,16 @@ void Counters::Recorded(const Queries& q) {
         if (q.tess) value_[kTessPrimitives] += q.geometry ? s[3] : s[5];
     });
 }
+
+void Counters::AddFeedback(u64 written, u64 needed) {
+    dev_.Defer([this, written, needed] {
+        value_[kFeedbackWritten] += written;
+        value_[kFeedbackNeeded] += needed;
+        value_[kFeedbackShort] += needed - written;
+        value_[kFeedbackShortTotal] += needed - written;
+    });
+}
+void Counters::SetFeedbackBytes(u64 bytes) { dev_.Defer([this, bytes] { value_[kFeedbackBytes] = bytes; }); }
 
 bool Counters::Pending(const AddressSpace& as, u64 lo, u64 hi) const {
     for (const auto& [id, w] : waiting_)

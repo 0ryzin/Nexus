@@ -13,6 +13,7 @@
 #include <bit>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 
 #include "gpu/block_linear.h"
 #include "gpu/formats.h"
@@ -1058,6 +1059,45 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     }
     if (!writes.empty()) f.vkUpdateDescriptorSets(device, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
 
+    // ---- transform feedback: buffers of this draw's own, holding the guest's bytes, copied back after it ----
+    struct Feedback { bool on = false; u64 address = 0; u64 size = 0; Device::Buffer buf; } feedback[4];
+    Device::Buffer feedback_counters;
+    VkQueryPool feedback_query = VK_NULL_HANDLE;
+    bool feedback_on = false;
+    struct FeedbackGuard {
+        std::function<void()> f;
+        ~FeedbackGuard() { f(); }
+    } feedback_guard{[&] {
+        for (Feedback& x : feedback) dev_.DestroyBuffer(x.buf);
+        dev_.DestroyBuffer(feedback_counters);
+        if (feedback_query) dev_.Defer([&f, device, feedback_query] { f.vkDestroyQueryPool(device, feedback_query, nullptr); });
+    }};
+    if ((reg(0x0744) & 1) && d.feedback_offset) {
+        if (!caps.transform_feedback) return fail("transform feedback (the Vulkan device has no VK_EXT_transform_feedback)");
+        if (convert) return fail("transform feedback of line loops, quads or polygons");
+        for (u32 b = 0; b < 4; ++b) {
+            if (!(reg(0x0380 + 32 * b) & 1)) continue;
+            Feedback& x = feedback[b];
+            const u64 size = reg(0x038C + 32 * b), at = d.feedback_offset[b];
+            x.address = (u64{reg(0x0384 + 32 * b) & 0xFF} << 32 | reg(0x0388 + 32 * b)) + at;
+            x.size = size > at ? (size - at) & ~u64{3} : 0;
+            if (!last->iface.feedback_stride[b] || last->iface.feedback_stride[b] % 4) return fail("transform feedback with a stride of " + std::to_string(last->iface.feedback_stride[b]));
+            if (!x.size) return fail("transform feedback into a full buffer"); // (nothing would be captured, but the counters would move)
+            if (x.size > (u64{64} << 20)) return fail("transform feedback buffers of more than 64 MiB");
+            if (!dev_.CreateBuffer(x.size, VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT, true, x.buf, why)) return fail(why);
+            if (!as.Read(x.address, x.buf.map, x.size)) return fail("a transform feedback buffer is in unmapped GPU memory");
+            x.on = feedback_on = true;
+        }
+        if (feedback_on) {
+            if (!dev_.CreateBuffer(16, VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT, true, feedback_counters, why)) return fail(why);
+            std::memset(feedback_counters.map, 0, 16);
+            VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qi.queryType = VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT;
+            qi.queryCount = 1;
+            if (VkResult r = f.vkCreateQueryPool(device, &qi, nullptr, &feedback_query); r) return failr("vkCreateQueryPool", r);
+        }
+    }
+
     // ---- counters: queries around the draw ----
     Counters::Queries queries;
     if (std::string e = counters_.Prepare(reg(0x1514) & 1, queries); !e.empty()) return fail(e);
@@ -1080,9 +1120,10 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         rb.framebuffer = surf.framebuffer;
         rb.renderArea = {{0, 0}, {fb_w, fb_h}};
         counters_.Reset(cmd, queries);
+        if (feedback_on) f.vkCmdResetQueryPool(cmd, feedback_query, 0, 1);
         f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
         counters_.Begin(cmd, queries);
-        if (any_area && draw_count) {
+        if ((any_area || feedback_on) && draw_count) {
             f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe.pipeline);
             f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe.layout, 0, 1, &set, 0, nullptr);
             for (u32 s = 0; s < 16; ++s)
@@ -1092,11 +1133,26 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             f.vkCmdSetScissor(cmd, 0, viewport_count, scissors.data());
             const float constants[4] = {F(reg(0x131C)), F(reg(0x1320)), F(reg(0x1324)), F(reg(0x1328))}; // SET_BLEND_CONST_*
             f.vkCmdSetBlendConstants(cmd, constants);
+            if (feedback_on) {
+                for (u32 b = 0; b < 4; ++b) {
+                    const VkDeviceSize zero = 0;
+                    if (feedback[b].on) dev_.feedback().bind(cmd, b, 1, &feedback[b].buf.buffer, &zero, &feedback[b].size);
+                }
+                f.vkCmdBeginQuery(cmd, feedback_query, 0, 0);
+                dev_.feedback().begin(cmd, 0, 0, nullptr, nullptr);
+            }
             if (indexed) {
                 f.vkCmdBindIndexBuffer(cmd, index_buffer.buffer, 0, index_size == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
                 f.vkCmdDrawIndexed(cmd, draw_count, 1, 0, base_vertex, d.instance);
             } else {
                 f.vkCmdDraw(cmd, draw_count, 1, first, d.instance);
+            }
+            if (feedback_on) { // the counter buffer receives how far each buffer was written
+                VkBuffer counters[4];
+                VkDeviceSize offsets[4];
+                for (u32 b = 0; b < 4; ++b) { counters[b] = feedback[b].on ? feedback_counters.buffer : VK_NULL_HANDLE; offsets[b] = 4 * b; }
+                dev_.feedback().end(cmd, 0, 4, counters, offsets);
+                f.vkCmdEndQuery(cmd, feedback_query, 0);
             }
         }
         counters_.End(cmd, queries);
@@ -1111,6 +1167,21 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     if (!ok) return fail(why);
     if (!record_error.empty()) return fail(record_error);
     counters_.Recorded(queries);
+    if (feedback_on && draw_count) { // where the next draw goes on depends on how much this one wrote: waited for
+        if (!dev_.Flush(why)) return fail(why);
+        u64 prims[2] = {};
+        if (VkResult r = f.vkGetQueryPoolResults(device, feedback_query, 0, 1, 16, prims, 16, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT); r) return failr("vkGetQueryPoolResults", r);
+        counters_.AddFeedback(prims[0], prims[1]);
+        for (u32 b = 0; b < 4; ++b) {
+            if (!feedback[b].on) continue;
+            u32 n;
+            std::memcpy(&n, static_cast<const u8*>(feedback_counters.map) + 4 * b, 4);
+            n = static_cast<u32>(std::min<u64>(n, feedback[b].size));
+            if (n && !as.Write(feedback[b].address, feedback[b].buf.map, n)) return fail("a transform feedback buffer is in unmapped GPU memory");
+            d.feedback_offset[b] += n;
+        }
+        counters_.SetFeedbackBytes(d.feedback_offset[0]);
+    }
 
     // the targets are now newer than guest memory: written back at the next synchronisation point,
     // or before anything else reads or writes their memory (gpu/vk/surfaces.h)

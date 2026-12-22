@@ -41,6 +41,10 @@ public:
     // After the draw has been recorded: its results are added when the batch has run.
     void Recorded(const Queries& q);
 
+    // Transform feedback of one draw: primitives captured, and primitives there would have been.
+    void AddFeedback(u64 written, u64 needed);
+    // The bytes in buffer 0 (STREAMING_BYTE_COUNT).
+    void SetFeedbackBytes(u64 bytes);
     // Reports not yet written that touch [lo, hi).
     bool Pending(const AddressSpace& as, u64 lo, u64 hi) const;
     void Forget(const AddressSpace& as);

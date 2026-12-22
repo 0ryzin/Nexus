@@ -92,8 +92,10 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     have.pNext = &have12;
     VkPhysicalDeviceDepthClipControlFeaturesEXT have_clip{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
     VkPhysicalDeviceLineRasterizationFeaturesEXT have_lines{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT};
+    VkPhysicalDeviceTransformFeedbackFeaturesEXT have_xfb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT};
     {
         void** tail = &have12.pNext;
+        if (Has(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME)) { *tail = &have_xfb; tail = &have_xfb.pNext; }
         if (Has(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME)) { *tail = &have_clip; tail = &have_clip.pNext; }
         if (Has(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME)) { *tail = &have_lines; tail = &have_lines.pNext; }
     }
@@ -204,6 +206,14 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
         want_tail = &want_lines.pNext;
         c.smooth_lines = true;
     }
+    VkPhysicalDeviceTransformFeedbackFeaturesEXT want_xfb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT};
+    if (Has(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME) && have_xfb.transformFeedback) {
+        enable.push_back(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
+        want_xfb.transformFeedback = VK_TRUE;
+        *want_tail = &want_xfb;
+        want_tail = &want_xfb.pNext;
+        c.transform_feedback = true;
+    }
     if (Has(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME) && have12.shaderOutputLayer && have12.shaderOutputViewportIndex && c.multi_viewport) {
         enable.push_back(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME);
         want12.shaderOutputLayer = want12.shaderOutputViewportIndex = VK_TRUE;
@@ -226,6 +236,13 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     if (c.host_import) {
         d->host_pointer_props_ = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(f.vkGetDeviceProcAddr(d->device_, "vkGetMemoryHostPointerPropertiesEXT"));
         if (!d->host_pointer_props_) c.host_import = false;
+    }
+    if (c.transform_feedback) {
+        auto get = [&](const char* n) { return f.vkGetDeviceProcAddr(d->device_, n); };
+        d->feedback_.bind = reinterpret_cast<PFN_vkCmdBindTransformFeedbackBuffersEXT>(get("vkCmdBindTransformFeedbackBuffersEXT"));
+        d->feedback_.begin = reinterpret_cast<PFN_vkCmdBeginTransformFeedbackEXT>(get("vkCmdBeginTransformFeedbackEXT"));
+        d->feedback_.end = reinterpret_cast<PFN_vkCmdEndTransformFeedbackEXT>(get("vkCmdEndTransformFeedbackEXT"));
+        if (!d->feedback_.bind || !d->feedback_.begin || !d->feedback_.end) c.transform_feedback = false;
     }
     f.vkGetPhysicalDeviceMemoryProperties(d->phys_, &d->memory_);
 

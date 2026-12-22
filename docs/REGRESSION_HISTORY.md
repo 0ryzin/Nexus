@@ -31,6 +31,7 @@ Newest first.
 - **Conditional rendering was ignored, and semaphore reductions were written as plain values**
   (since the 3D engine's start; fixed 22 Dec 2026, before any release). Two silent errors against
   NEXUS's rule that nothing is skipped without a gap.
+  - Transform feedback (`SET_STREAM_OUTPUT`) was ignored in the same way; it now works (test 25c).
   - **Cause:** `SET_RENDER_ENABLE_A..C` were recorded as state and never looked at, so a draw
     that an occlusion query should have hidden was drawn. `SET_REPORT_SEMAPHORE_D`'s
     REDUCTION_ENABLE was not read, so deko3d's `dkCmdBufSignalVariable` with add, and, or, xor
