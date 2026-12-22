@@ -80,6 +80,8 @@ def main():
     ap.add_argument("--engine-source", help="engine checkout (for the corresponding-source archive)")
     ap.add_argument("--engine-patches", help="engine/patches folder; the engine must have been built from it")
     ap.add_argument("--capture", help="nexus_capture.dll (screen recording); required for releases")
+    ap.add_argument("--independent-engine", help="nexus_engine.dll of the independent NEXUS engine, staged as Engine/independent (testing builds)")
+    ap.add_argument("--independent-version", default="0.1.0", help="the independent engine's version (its nexus_engine_info)")
     ap.add_argument("--out", default=os.path.join(REPO, "out"))
     a = ap.parse_args()
     if a.engine and not a.capture:
@@ -130,6 +132,21 @@ def main():
     else:
         with open(os.path.join(engine_dir, "README.txt"), "w") as f:
             f.write("DEVELOPER PACKAGE: no NEXUS engine is included. Release packages always contain it.\n")
+    if a.independent_engine:
+        # the independent NEXUS engine (docs/stage2/INTEGRATION.md): its own folder and engine.json,
+        # after the production engine is in place and verified, so that one is unchanged
+        if not re.fullmatch(r"[A-Za-z0-9._+-]{1,64}", a.independent_version):
+            sys.exit(f"invalid independent engine version {a.independent_version!r}")
+        ind = os.path.join(engine_dir, "independent")
+        os.makedirs(ind, exist_ok=True)
+        shutil.copy2(a.independent_engine, os.path.join(ind, "nexus_engine.dll"))
+        with open(os.path.join(ind, "nexus_engine.dll"), "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        with open(os.path.join(ind, "engine.json"), "w") as f:
+            json.dump({"name": "NEXUS independent engine", "version": a.independent_version, "api": 2, "commit": nexus_commit(),
+                       "upstreamBase": "none (independently implemented)", "platform": "windows",
+                       "files": {"nexus_engine.dll": digest}}, f, indent=2)
+        release["independentEngine"] = {"version": a.independent_version, "commit": nexus_commit()}
     if a.engine_source:
         se = os.path.join(root, "Source", "engine")
         os.makedirs(se, exist_ok=True)

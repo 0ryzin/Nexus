@@ -73,6 +73,19 @@ emulated time.
   present. Otherwise it returns the production engine, so removing the folder falls back
   automatically.
 
+## Packaging
+
+- **Windows** (`nexus-build.yml`): the library is built with clang-cl and staged by
+  `make_release.py --independent-engine` as `Engine/independent/nexus_engine.dll`, with its own
+  `engine.json`. This happens after the production engine is in place and verified, so that
+  engine and its checks are unchanged. The fresh-extract check requires the folder and that the
+  DLL needs only Windows itself.
+- **Linux** (`nexus-linux.yml`): built with clang, XCB required (the build fails without it), and
+  libstdc++ linked in. `make_linux.py --independent-engine` stages it as
+  `Engine/independent/nexus_engine.so`; the package check requires it.
+- **Version:** `engine/nexus/VERSION` (0.1.0), reported by `nexus_engine_info`.
+- **ARM64 Linux:** the recompiler is x86-64 only, so the engine runs the interpreter (slower).
+
 ## Tested
 
 | What | Where | Result |

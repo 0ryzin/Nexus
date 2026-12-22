@@ -305,6 +305,17 @@ jobs:
         # application metadata only, not a signature (docs/SIGNING.md)
         run: python tools/release/make_rsrc.py --version "$NEXUS_VERSION" && go build -ldflags "-H windowsgui -s -w -X main.AppVersion=$NEXUS_VERSION -X main.AppCommit=${GITHUB_SHA::12}" -o NEXUS.exe .
 
+      # the independent NEXUS engine (engine/nexus; testing builds, docs/stage2/INTEGRATION.md):
+      # shipped beside the production engine in Engine/independent, off unless the user chooses it
+      - name: Build the independent NEXUS engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S engine/nexus -B build-independent -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            "-DCMAKE_CXX_COMPILER=$LLVM_ROOT/bin/clang-cl.exe" -DNEXUS_ENGINE_COMMIT=${GITHUB_SHA::12}
+          cmake --build build-independent --target nexus_engine
+          ls -la build-independent/nexus_engine.dll
+
       - name: Make the NEXUS ZIP (NEXUS + engine)
         working-directory: app
         shell: bash
@@ -312,7 +323,9 @@ jobs:
           python tools/release/make_release.py --version "$NEXUS_VERSION" --exe NEXUS.exe \
             --engine ../engine-out/nexus-engine-${{ steps.lock.outputs.version }}-win64.zip \
             --engine-patches ../engine/patches --engine-source ../engine-src \
-            --capture ../build-capture/nexus_capture.dll --out ../out
+            --capture ../build-capture/nexus_capture.dll \
+            --independent-engine ../build-independent/nexus_engine.dll --independent-version "$(tr -d '[:space:]' < ../engine/nexus/VERSION)" \
+            --out ../out
 
       - name: Fresh-extract check (what a user does)
         shell: pwsh
@@ -344,6 +357,16 @@ jobs:
             if (!$inPkg -and !$inSys) { throw "$d is needed by the engine but not in the package" }
           }
           python engine-src/tools/nexus/abi_smoke.py (Join-Path $n 'Engine/nexus_engine.dll')
+          # the independent engine (testing): present with its manifest, and needing only Windows itself
+          foreach ($f in 'Engine/independent/nexus_engine.dll', 'Engine/independent/engine.json') {
+            if (!(Test-Path (Join-Path $n $f))) { throw "$f missing from the ZIP" }
+          }
+          $ideps = dumpbin /dependents (Join-Path $n 'Engine/independent/nexus_engine.dll') | Select-String '^\s+(\S+\.dll)$' | ForEach-Object { $_.Matches[0].Groups[1].Value.ToLower() }
+          foreach ($d in $ideps) {
+            $inSys = ($d -like 'api-ms-win-*') -or ($d -like 'ext-ms-*') -or (Test-Path (Join-Path $env:WINDIR "System32/$d"))
+            Write-Host "independent engine: $d  system=$inSys"
+            if (!$inSys) { throw "the independent nexus_engine.dll needs $d, which Windows does not provide" }
+          }
           # the capture module needs only Windows itself (static C++ runtime)
           $cdeps = dumpbin /dependents (Join-Path $n 'nexus_capture.dll') | Select-String '^\s+(\S+\.dll)$' | ForEach-Object { $_.Matches[0].Groups[1].Value.ToLower() }
           foreach ($d in $cdeps) {

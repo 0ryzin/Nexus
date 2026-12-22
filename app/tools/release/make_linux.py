@@ -144,6 +144,25 @@ def stage_engine(engine_dir, dest, lock, patches):
     return m
 
 
+def stage_independent(lib_path, dest, commit):
+    """Engine/independent/: the independent NEXUS engine (a testing build, docs/stage2/INTEGRATION.md),
+    nexus_engine.so with its own engine.json. Staged after the production engine's manifest is
+    written, so the production engine's files and checks are unchanged."""
+    os.makedirs(dest, exist_ok=True)
+    out = os.path.join(dest, "nexus_engine.so")
+    shutil.copy2(lib_path, out)
+    os.chmod(out, 0o755)
+    got = engine_info(out)
+    if got["api"] != nexus_api_version():
+        sys.exit(f"independent engine interface {got['api']} does not match NEXUS ({nexus_api_version()}); nothing made")
+    m = {"name": got["info"].get("name", "NEXUS independent engine"), "version": got["info"].get("version", "0.0.0"), "api": got["api"],
+         "commit": commit, "upstreamBase": "none (independently implemented)", "platform": "linux",
+         "files": {"nexus_engine.so": sha256(out)}}
+    with open(os.path.join(dest, "engine.json"), "w") as f:
+        json.dump(m, f, indent=2)
+    return m
+
+
 def stage(a):
     st = tempfile.mkdtemp(prefix="nexus-linux-")
     root = os.path.join(st, "NEXUS")
@@ -177,8 +196,13 @@ def stage(a):
             os.path.join(root, "Source", "engine", "nexus-engine-source.tar.gz"), "HEAD")
     lock = dict(l.split("=", 1) for l in open(os.path.join(REPO, "engine.lock")).read().split() if "=" in l)
     m = stage_engine(a.engine_dir, os.path.join(root, "Engine"), lock, a.engine_patches)
+    ind = None
+    if getattr(a, "independent_engine", None):
+        ind = stage_independent(a.independent_engine, os.path.join(root, "Engine", "independent"), nexus_commit())
     rel = {"nexus": a.version, "commit": nexus_commit(), "platform": "linux", "arch": a.arch, "builtBy": "tools/release/make_linux.py",
            "engine": {"version": m["version"], "commit": m["commit"], "upstreamBase": m["upstreamBase"], "patchset": m["patchset"]}}
+    if ind:
+        rel["independentEngine"] = {"version": ind["version"], "commit": ind["commit"]}
     with open(os.path.join(root, "RELEASE.json"), "w") as f:
         json.dump(rel, f, indent=2)
     return st, root
@@ -329,6 +353,7 @@ def main():
     ap.add_argument("--arch", required=True, choices=sorted(TRIPLE))
     ap.add_argument("--bin", required=True)
     ap.add_argument("--engine-dir", required=True)
+    ap.add_argument("--independent-engine", default="", help="nexus_engine.so of the independent NEXUS engine, staged as Engine/independent (testing builds)")
     ap.add_argument("--engine-source")
     ap.add_argument("--engine-patches")
     ap.add_argument("--linuxdeploy")
