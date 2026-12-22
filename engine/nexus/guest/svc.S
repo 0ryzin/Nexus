@@ -67,6 +67,7 @@ SVC_PLAIN svcSendSyncRequestWithUserBuffer, 0x22
 SVC_PLAIN svcMapPhysicalMemory, 0x2C
 SVC_PLAIN svcUnmapPhysicalMemory, 0x2D
 SVC_PLAIN svcSetThreadActivity, 0x32
+SVC_PLAIN svcSetThreadCoreMask, 0x0F
 SVC_PLAIN svcGetThreadContext3, 0x33
 SVC_PLAIN svcMapTransferMemory, 0x51
 SVC_PLAIN svcUnmapTransferMemory, 0x52

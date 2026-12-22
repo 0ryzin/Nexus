@@ -16,6 +16,19 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+### Threads of the independent engine: traps met while building them (22 Dec 2026)
+
+- One stopped GPU channel silenced all the others with the GPU thread on: the error was kept for the whole GPU. It
+  belongs to the channel and is reported once (`gpu/gpu_thread.cpp`).
+- "Every thread is waiting" although one had just been woken: its core had not picked it up yet. `Kernel::Stuck` looks
+  for runnable threads too.
+- Two equal threads did not share a core: the turn's clock started again at each return to the kernel
+  (`Thread::turn_ticks`).
+- A guest that yields in a loop kept the kernel's lock from the core it waited for. A yield now also gives up the host's
+  processor.
+- The controllers' shared memory was written in an order that a reader on another core could misread
+  (`horizon/hid.cpp`, `Slot`).
+
 - **`jit_vs_interpreter` crashed on real ARM64 processors** (22 Dec 2026, CI job `arm64`, since `6d2a4b2`).
   - **Diagnosis:** `jit_check` was given a crash handler; it printed SIGILL and the host word `64226420`.
   - **Cause:** the AArch64 decoder took words of the SVE group (bits 28:25 = 0010) for SIMD. The interpreter carried

@@ -1,7 +1,9 @@
 # Threads of the independent engine
 
 State on 22 Dec 2026: **the GPU has its own thread when NEXUS runs a game** (`LaunchOptions::gpu_thread`, on by default
-in `abi/session.cpp`; `NEXUS_GPU_THREAD=0` turns it off). One host thread still runs the four emulated cores in turns.
+in `abi/session.cpp`; `NEXUS_GPU_THREAD=0` turns it off), and **each emulated core has one** on hosts with four
+processors or more (`LaunchOptions::core_threads`; `NEXUS_CORE_THREADS=0` or `1` decides). The deterministic scheduler
+(`kernel.cpp`), where one host thread runs the four cores in turns, stays for tests and for smaller hosts.
 Tests keep the GPU's work inside the guest's own requests, which gives the same run every time; `ipc_vs_libnx_gpu_thread`
 and `vk_residency_thread` cover the thread.
 
@@ -44,7 +46,38 @@ waits for the GPU's lock (otherwise both could wait for each other).
 Writes by the GPU thread over translated code only queue the range; the core drops the translations before it runs
 the next block from outside generated code.
 
-## A thread per emulated core (after that)
+## A thread per emulated core
 
-The kernel keeps one lock, taken by every service call and scheduler decision. Exclusive accesses become
-compare-and-swap on the host, and barriers real ones. The deterministic mode stays for tests.
+`kernel/cores.cpp`. The SVCs and services are the same code in both schedulers.
+
+- **One lock.** Everything but guest code runs under the kernel's lock: SVCs, services, timers, what other host threads
+  post, the host's window and input. A core gives it up to run its thread's code, and to sleep. The cores that a call
+  wakes are woken after the lock is free. With six host processors or more, a core spins for a moment before it sleeps
+  or blocks.
+- **Coming back.** Guest code runs in slices of 20,000 instructions without the lock. After each, the core looks at
+  a few atomics: asked to reschedule, a post, a deadline that is due, the end of the thread's turn (10 ms, when threads of
+  the same priority wait). A more urgent thread therefore gets its core after one slice at most.
+- **Moving.** A core without a thread of its own takes a waiting one from a busy core if that thread's mask allows it, as
+  the console's scheduler does.
+- **Time** is the wall clock while `Run` is active, and stands still while NEXUS has paused the game. Host timers that are
+  more than 100 ms late do not catch up. Sleeps use a high-resolution timer on Windows (`common/host_sleep.h`).
+- **Exclusives.** Load-exclusive remembers the value; store-exclusive is a compare-and-swap (`HostCas`, also 16 bytes).
+  A value that changed and changed back is not noticed, where a console's processor would fail the store.
+- **Barriers.** DMB and DSB become host barriers of their kind; STLR is followed by a full one, so that a later LDAR
+  does not pass it. x86-64 needs only the full ones. Loads and stores of the helpers are single accesses.
+- **Code.** Each core has its own recompiler. `jit::SharedCode` knows which of them translated from a page: a change by
+  the kernel, a service, a device or `IC IVAU` reaches those, and returns when none of them runs the old code. ISB
+  ends a block.
+- **Mappings.** Unmap and Protect wait until no core uses a host address from before.
+- **Shared memory** that services write while a program reads it (the controllers') is written value by value, in the
+  order its readers rely on.
+
+Tests: `guest/smp_test.c` (19 checks: exclusives of all sizes, ordering, locks, condition variables, the address
+arbiter, events, pausing, preemption, moving, mappings) in both schedulers, with the interpreter and the recompiler;
+`test_cores` (code and mappings that change under a running core); the kernel test, the engine and the application
+in both. Removing the barrier, the lock prefix, the end of a turn, the wait after an unmap or the message to the other
+recompilers makes them fail. ThreadSanitizer reports nothing in NEXUS's code.
+
+**Known cost.** A mutex that all cores want all the time is handed over through the host's scheduler. On the
+two-processor development machine that takes about 15 microseconds each time, so such a loop is 10 times slower than
+in turns. Independent work of four cores took half the time there (PERFORMANCE.md).

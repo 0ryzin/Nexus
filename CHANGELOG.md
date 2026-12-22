@@ -14,6 +14,8 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   tried yet, and no real game has run.
 - **NEXUS's own graphics does far less work per frame.** A test frame with 1,000 draws takes 58 ms instead of 192 ms
   on a software graphics driver. No graphics card or game has been measured yet.
+- **NEXUS's own engine runs the console's four processor cores at the same time** on computers with four or more
+  processors. Checked with test programs on a two-processor machine, where independent work took half the time.
 - **NEXUS's own engine draws on a separate thread,** so a game's own code no longer waits while a frame is drawn. The
   gain has not been measured with a game.
 - **NEXUS's own engine is much faster.** In small test loops, integer code runs about 5 times and floating-point

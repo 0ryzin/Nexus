@@ -111,12 +111,14 @@ int main() {
                     std::snprintf(is, sizeof is, "[%s + %d*%s %c %d]", R64[b], 1 << sc, R64[x], d < 0 ? '-' : '+', d < 0 ? -d : d);
                     e.Load(ra, mi, 1u << (x & 3)); std::snprintf(t, sizeof t, x & 2 ? "mov %s, %s ptr %s" : "movzx %s, %s ptr %s", (x & 3) == 3 ? R64[a] : R32[a], (x & 3) == 3 ? "qword" : (x & 3) == 2 ? "dword" : (x & 3) == 1 ? "word" : "byte", is); Out(e, t);
                     e.Store(mi, ra, 1u << (x & 3)); std::snprintf(t, sizeof t, "mov %s ptr %s, %s", (x & 3) == 3 ? "qword" : (x & 3) == 2 ? "dword" : (x & 3) == 1 ? "word" : "byte", is, (x & 3) == 3 ? R64[a] : (x & 3) == 2 ? R32[a] : (x & 3) == 1 ? R16[a] : RB8[a]); Out(e, t);
+                    e.LockCmpxchg(mi, ra, 1u << (x & 3)); std::snprintf(t, sizeof t, "lock cmpxchg %s ptr %s, %s", (x & 3) == 3 ? "qword" : (x & 3) == 2 ? "dword" : (x & 3) == 1 ? "word" : "byte", is, (x & 3) == 3 ? R64[a] : (x & 3) == 2 ? R32[a] : (x & 3) == 1 ? R16[a] : RB8[a]); Out(e, t);
                     e.Lea(ra, mi); std::snprintf(t, sizeof t, "lea %s, %s", R64[a], is); Out(e, t);
                     e.AluRM(Alu::Cmp, ra, mi); std::snprintf(t, sizeof t, "cmp %s, qword ptr %s", R64[a], is); Out(e, t);
                     if (!a) { e.JmpM(mi); std::snprintf(t, sizeof t, "jmp qword ptr %s", is); Out(e, t); }
                 }
                 e.Lea(ra, m); std::snprintf(t, sizeof t, "lea %s, %s", R64[a], ms.c_str()); Out(e, t);
                 if (a == 0) {
+                    e.LockOrStackTop(); Out(e, "lock or dword ptr [rsp], 0");
                     e.StoreImm8(m, 7); std::snprintf(t, sizeof t, "mov byte ptr %s, 7", ms.c_str()); Out(e, t);
                     e.JmpM(m); std::snprintf(t, sizeof t, "jmp qword ptr %s", ms.c_str()); Out(e, t);
                     for (unsigned op = 0; op < 8; ++op) for (i32 imm : {1, -128, 128, 100000}) for (int w = 0; w < 2; ++w) {

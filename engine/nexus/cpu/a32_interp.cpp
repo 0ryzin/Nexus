@@ -335,7 +335,7 @@ HaltInfo A32Exec::Sync() {
         std::memcpy(&v, buf, nb);
         if (sz == 1) { W(t, static_cast<u32>(v)); W(t + 1, static_cast<u32>(v >> 32)); }
         else W(t, static_cast<u32>(v));
-        if (exclusive) { s.excl_valid = true; s.excl_addr = a; s.excl_size = static_cast<u8>(nb); }
+        if (exclusive) { s.excl_valid = true; s.excl_addr = a; s.excl_size = static_cast<u8>(nb); s.excl_value[0] = v; }
         return Ok(name);
     }
     // stores: Rd = status (exclusive) or (1)(1)(1)(1) for STL
@@ -348,12 +348,14 @@ HaltInfo A32Exec::Sync() {
     if (a & (nb - 1)) return Fault(MemFault::Alignment, a, Access::Write);
     u64 v = sz == 1 ? (u64{R(rt + 1)} << 32) | R(rt) : R(rt);
     if (exclusive) {
-        const bool pass = s.excl_valid && s.excl_addr == a && s.excl_size == nb;
+        bool pass = s.excl_valid && s.excl_addr == a && s.excl_size == nb;
         s.excl_valid = false;
-        if (!pass) { W(rd, 1); return Ok(name); }
+        if (pass) if (const auto f = m.CompareExchange(a, s.excl_value, &v, nb, pass); f != MemFault::None) return Fault(f, a, Access::Write);
+        W(rd, pass ? 0 : 1);
+        return Ok(name);
     }
     if (const auto f = m.Write(a, &v, nb); f != MemFault::None) return Fault(f, a, Access::Write);
-    if (exclusive) W(rd, 0);
+    HostFence(); // STL, before a later LDA
     return Ok(name);
 }
 
@@ -825,8 +827,8 @@ HaltInfo A32Exec::Unconditional() {
     if (P(w, "1111 0101 0111 1111 1111 0000 xxxx xxxx")) { // barriers, CLREX
         const unsigned op = Bits(w, 7, 4);
         if (op == 1) { if (Bits(w, 3, 0) != 15) return Unpred(); if (exec) s.excl_valid = false; return Ok("clrex"); }
-        if (op == 4) return Ok("dsb");
-        if (op == 5) return Ok("dmb");
+        if (op == 4) { if (exec) HostFence(); return Ok("dsb"); }
+        if (op == 5) { if (exec) HostFence(); return Ok("dmb"); }
         if (op == 6) return Ok("isb");
         return Undef();
     }

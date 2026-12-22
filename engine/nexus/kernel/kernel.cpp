@@ -47,6 +47,8 @@ void Kernel::Post(std::function<void()> fn) {
         any_posts_ = true;
     }
     posted_.notify_all();
+    if (opt_.core_threads)
+        for (u32 c = 0; c < kCoreCount; ++c) if (host_cores_[c].idle) { Poke(c); return; } // (a busy core looks after its slice)
 }
 bool Kernel::WaitForPost(std::chrono::microseconds time) {
     std::unique_lock<std::mutex> l(post_lock_);
@@ -70,6 +72,7 @@ u64 Kernel::NextRandom() { // xorshift64*: deterministic for a given seed
 }
 
 u64 Kernel::Ticks() const {
+    if (opt_.core_threads) return WallTicks();
     u64 c = cycles_;
     if (running_) c += running_() - slice_start_;
     return CyclesToTicks(c);
@@ -210,6 +213,7 @@ void Kernel::Block(Thread& t, WaitKind kind, i64 timeout_ns) {
     t.state = ThreadState::Waiting;
     t.wait.kind = kind;
     t.wait.deadline = timeout_ns < 0 ? 0 : DeadlineAfterNs(timeout_ns);
+    if (t.wait.deadline && t.wait.deadline < next_deadline_) next_deadline_ = t.wait.deadline;
     if (kind == WaitKind::Sync) {
         auto self = std::static_pointer_cast<Thread>(t.shared_from_this());
         for (auto& o : t.wait.objects) o->waiters.push_back(self);
@@ -259,9 +263,13 @@ u64 Kernel::NextDeadline() const {
 
 void Kernel::AddHostTimer(u64 period_ticks, std::function<void()> fn) {
     timers_.push_back({Ticks() + std::max<u64>(period_ticks, 1), std::max<u64>(period_ticks, 1), std::move(fn)});
+    if (timers_.back().next < next_deadline_) next_deadline_ = timers_.back().next;
 }
 
 void Kernel::FireTimers(u64 now) {
+    constexpr u64 kFarBehind = 1'920'000; // 100 ms: in real time, what was missed that long ago is not made up
+    if (opt_.core_threads)
+        for (HostTimer& t : timers_) if (t.next + kFarBehind < now) t.next = now;
     for (size_t i = 0; i < timers_.size(); ++i) // (a callback may add timers)
         while (timers_[i].next <= now) {
             timers_[i].next += timers_[i].period;
@@ -272,7 +280,8 @@ void Kernel::FireTimers(u64 now) {
 
 void Kernel::AdvanceTime(u64 ticks) {
     if (any_posts_.load(std::memory_order_acquire)) RunPosts();
-    cycles_ = TicksToCyclesCeil(Ticks() + ticks);
+    if (opt_.core_threads) clock_base_ += ticks;
+    else cycles_ = TicksToCyclesCeil(Ticks() + ticks);
     WakeExpired();
 }
 
@@ -313,6 +322,7 @@ void Kernel::FinishProcess(Process& p) {
     for (auto& t : p.threads) Notify(*t);
     p.state = ProcessState::Exited;
     p.state_changed = true;
+    KickAll(); // (its threads on other cores)
     Trace("kernel: process " + p.name + " exited");
     Notify(p);
 }
@@ -332,45 +342,34 @@ cpu::Interpreter& Kernel::InterpreterFor(Process& p, u32 core) {
     return *slots[core];
 }
 
-// One recompiler per process: all of its threads run on it (the scheduler is single host thread), so
-// every guest write is seen by the one code cache. Kernel-side writes, unmaps and permission changes
-// reach it through the address space's write observer.
-struct Kernel::JitSlot final : mem::WriteObserver {
+// A process's recompilers: one per host thread that runs guest code. All of its threads share them, whatever they
+// run. Writes by the kernel, its services or a device, unmaps and permission changes reach them through the address
+// space's write observer; what a guest core writes itself, when it invalidates the instruction cache there (as the
+// architecture asks), and at once in the recompiler it runs on.
+struct Kernel::ProcessCode final : mem::WriteObserver {
     std::shared_ptr<mem::AddressSpace> memory;
-    std::unique_ptr<jit::Jit> jit;
-    // The recompiler belongs to the kernel's thread; what another one writes (the GPU's) waits for the next slice.
-    std::atomic<std::thread::id> thread{std::this_thread::get_id()};
-    std::mutex lock;
-    std::vector<std::pair<u64, u64>> later; // ranges: address, bytes
-    std::atomic<bool> any{false};
-    void OnGuestWrite(u64 addr, size_t n) override {
-        if (std::this_thread::get_id() == thread) { jit->InvalidateRange(addr, n); return; }
-        std::lock_guard<std::mutex> g(lock);
-        if (!later.empty() && addr >= later.back().first && addr <= later.back().first + later.back().second) later.back().second = std::max(later.back().second, addr + n - later.back().first);
-        else later.push_back({addr, n});
-        any = true;
-    }
-    void CatchUp() {
-        thread = std::this_thread::get_id();
-        if (!any.load(std::memory_order_acquire)) return;
-        std::vector<std::pair<u64, u64>> now;
-        { std::lock_guard<std::mutex> g(lock); now.swap(later); any = false; }
-        for (auto [a, n] : now) jit->InvalidateRange(a, n);
-    }
-    ~JitSlot() override { memory->RemoveWriteObserver(this); }
+    jit::SharedCode shared;
+    std::array<std::unique_ptr<jit::Jit>, kCoreCount> jits;
+    void OnGuestWrite(u64 addr, size_t n) override { shared.Changed(addr, n); }
+    ~ProcessCode() override { memory->RemoveWriteObserver(this); }
 };
 
-jit::Jit& Kernel::JitFor(Process& p) {
-    auto& slot = jits_[&p];
-    if (!slot) {
-        slot = std::make_unique<JitSlot>();
-        slot->memory = p.memory;
-        slot->jit = std::make_unique<jit::Jit>(*p.memory);
-        slot->jit->read_counter = [this] { return Ticks(); };
-        p.memory->AddWriteObserver(slot.get());
+jit::Jit& Kernel::JitFor(Process& p, u32 core) {
+    if (!opt_.core_threads) core = 0;
+    auto& code = jits_[&p];
+    if (!code) {
+        code = std::make_unique<ProcessCode>();
+        code->memory = p.memory;
+        p.memory->AddWriteObserver(code.get());
     }
-    slot->CatchUp();
-    return *slot->jit;
+    auto& j = code->jits[core];
+    if (!j) {
+        j = std::make_unique<jit::Jit>(*p.memory);
+        j->read_counter = [this] { return Ticks(); };
+        j->on_icache_invalidate = [c = code.get()](u64 addr) { c->shared.Changed(addr & ~u64{63}, 64); };
+        j->Share(code->shared);
+    }
+    return *j;
 }
 
 cpu::A32Interpreter& Kernel::Interpreter32For(Process& p, u32 core) {
@@ -426,6 +425,7 @@ void Kernel::HandleExit(const std::shared_ptr<Thread>& t, Process& p, const Gues
 }
 
 RunResult Kernel::Run(u64 max_instructions) {
+    if (opt_.core_threads) return RunCores(max_instructions);
     RunResult res;
     stopped_ = false;
     stop_message_.clear();
@@ -455,7 +455,7 @@ RunResult Kernel::Run(u64 max_instructions) {
                 e = RunSlice(cpu, t->context, budget);
                 n = cpu.instructions() - slice_start_;
             } else if (opt_.use_jit) {
-                jit::Jit& cpu = JitFor(*p);
+                jit::Jit& cpu = JitFor(*p, core);
                 running_ = [&cpu] { return cpu.instructions(); };
                 slice_start_ = cpu.instructions();
                 e = RunSlice(cpu, t->context, budget);

@@ -107,6 +107,15 @@ int main() {
         e.StpPre(29, 30, 31, off); Out("stp x29, x30, [sp, #" + o + "]!");
         e.LdpPost(29, 30, 31, off); Out("ldp x29, x30, [sp], #" + o);
     }
+    const char* const lx[] = {"ldaxrb w", "ldaxrh w", "ldaxr w", "ldaxr x"};
+    const char* const sx[] = {"stlxrb w", "stlxrh w", "stlxr w", "stlxr x"};
+    for (unsigned k = 0; k < 4; ++k) {
+        e.Ldaxr(2, 5, k); Out(lx[k] + std::string("2, [x5]"));
+        e.Stlxr(3, 17, 31, k); Out(sx[k][5] == 'b' || sx[k][5] == 'h' ? std::string(sx[k], 6) + " w3, w17, [sp]" : std::string("stlxr w3, ") + sx[k][6] + "17, [sp]");
+    }
+    e.DmbIsh(); Out("dmb ish");
+    e.DmbIshLd(); Out("dmb ishld");
+    e.DmbIshSt(); Out("dmb ishst");
     e.ReadNzcv(9); Out("mrs x9, nzcv");
     e.WriteNzcv(9); Out("msr nzcv, x9");
     e.Blr(16); Out("blr x16");

@@ -28,12 +28,15 @@ target_compile_options(nexus_memory PRIVATE ${NEXUS_WARNINGS})
 find_package(Threads REQUIRED)
 target_link_libraries(nexus_memory PUBLIC Threads::Threads)
 
-add_library(nexus_kernel STATIC kernel/handle_table.cpp kernel/svc.cpp kernel/cpu_bridge.cpp kernel/hipc.cpp
-  kernel/kernel.cpp kernel/svc32.cpp kernel/svc_impl.cpp kernel/ipc.cpp horizon/sm.cpp horizon/csrng.cpp horizon/host_fs.cpp horizon/fsp_srv.cpp horizon/am.cpp horizon/system_services.cpp horizon/time_service.cpp horizon/hid.cpp horizon/nvdrv.cpp horizon/vi.cpp horizon/audout.cpp horizon/audren.cpp horizon/offline_services.cpp horizon/content_services.cpp horizon/applets.cpp horizon/hwopus.cpp horizon/mii_irs.cpp audio/core.cpp audio/renderer.cpp audio/effects.cpp)
+add_library(nexus_kernel STATIC common/host_sleep.cpp kernel/handle_table.cpp kernel/svc.cpp kernel/cpu_bridge.cpp kernel/hipc.cpp
+  kernel/kernel.cpp kernel/cores.cpp kernel/svc32.cpp kernel/svc_impl.cpp kernel/ipc.cpp horizon/sm.cpp horizon/csrng.cpp horizon/host_fs.cpp horizon/fsp_srv.cpp horizon/am.cpp horizon/system_services.cpp horizon/time_service.cpp horizon/hid.cpp horizon/nvdrv.cpp horizon/vi.cpp horizon/audout.cpp horizon/audren.cpp horizon/offline_services.cpp horizon/content_services.cpp horizon/applets.cpp horizon/hwopus.cpp horizon/mii_irs.cpp audio/core.cpp audio/renderer.cpp audio/effects.cpp)
 target_include_directories(nexus_kernel PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_kernel PRIVATE ${NEXUS_WARNINGS})
 target_link_libraries(nexus_kernel PUBLIC nexus_cpu nexus_memory nexus_jit nexus_fs nexus_gpu nexus_audio)
 target_link_libraries(nexus_kernel PRIVATE nexus_opus)
+if(WIN32)
+  target_link_libraries(nexus_kernel PUBLIC winmm)
+endif()
 
 # Game controllers (input/pads.h) through SDL 3.4.20, the version and commit the production engine
 # uses; only its controller and sensor parts, linked statically. NEXUS_SDL_DIR: a local copy of it.
@@ -126,7 +129,9 @@ target_compile_options(test_engine_abi PRIVATE ${NEXUS_WARNINGS})
 add_dependencies(test_engine_abi nexus_engine)
 target_compile_definitions(test_engine_abi PRIVATE NEXUS_ENGINE_PATH="$<TARGET_FILE:nexus_engine>" NEXUS_GUEST_NRO="${CMAKE_CURRENT_BINARY_DIR}/guest/kernel_test.nro")
 add_test(NAME engine_abi COMMAND test_engine_abi)
-set_tests_properties(engine_abi PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan.supp")
+set_tests_properties(engine_abi PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan.supp;NEXUS_CORE_THREADS=0")
+add_test(NAME engine_abi_core_threads COMMAND test_engine_abi)
+set_tests_properties(engine_abi_core_threads PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan.supp;NEXUS_CORE_THREADS=1")
 
 add_executable(test_audio tests/test_audio.cpp)
 target_link_libraries(test_audio PRIVATE nexus_kernel)
@@ -149,7 +154,9 @@ if(NEXUS_XCB_LIB AND NOT WIN32)
                              NEXUS_KBM_INI="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/kbm_mouse.ini")
   add_dependencies(test_engine_game nexus_engine)
   add_test(NAME engine_game COMMAND test_engine_game)
-  set_tests_properties(engine_game PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180 ENVIRONMENT "NEXUS_AUDIO=none")
+  set_tests_properties(engine_game PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180 ENVIRONMENT "NEXUS_AUDIO=none;NEXUS_CORE_THREADS=0")
+  add_test(NAME engine_game_core_threads COMMAND test_engine_game)
+  set_tests_properties(engine_game_core_threads PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180 ENVIRONMENT "NEXUS_AUDIO=none;NEXUS_CORE_THREADS=1")
   add_executable(test_window tests/test_window.cpp)
   target_link_libraries(test_window PRIVATE nexus_window)
   target_compile_options(test_window PRIVATE ${NEXUS_WARNINGS} -Wno-missing-field-initializers)
@@ -307,6 +314,9 @@ target_link_libraries(nexus_jit PUBLIC nexus_cpu)
 add_executable(test_jit tests/test_jit.cpp)
 target_link_libraries(test_jit PRIVATE nexus_jit nexus_memory)
 add_test(NAME jit COMMAND test_jit)
+add_executable(test_cores tests/test_cores.cpp)
+target_link_libraries(test_cores PRIVATE nexus_jit nexus_memory)
+add_test(NAME cores_code_and_mappings COMMAND test_cores)
 add_test(NAME jit_vs_interpreter COMMAND jit_check 4000 1)
 # the ARM64 back end on any host: its code runs in NEXUS's own AArch64 interpreter (tools/a64_host_sim.h);
 # on an ARM64 host the tests above run it on the processor
@@ -483,6 +493,18 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
     DEPENDS ${GUEST_DIR}/crt0.S ${GUEST_DIR}/svc.S ${GUEST_DIR}/kernel_test.c ${GUEST_DIR}/nx.h ${GUEST_DIR}/link.ld
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py
     VERBATIM)
+  add_custom_command(
+    OUTPUT ${GUEST_OUT}/smp_test.nro
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${GUEST_OUT}/smp
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -c ${GUEST_DIR}/crt0.S -o ${GUEST_OUT}/smp/crt0.o
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -c ${GUEST_DIR}/svc.S -o ${GUEST_OUT}/smp/svc.o
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -mno-outline-atomics -c ${GUEST_DIR}/smp_test.c -o ${GUEST_OUT}/smp/smp_test.o
+    COMMAND ${GUEST_LLD} -pie --no-dynamic-linker -z text -z norelro --hash-style=sysv -T ${GUEST_DIR}/link.ld
+            ${GUEST_OUT}/smp/crt0.o ${GUEST_OUT}/smp/svc.o ${GUEST_OUT}/smp/smp_test.o -o ${GUEST_OUT}/smp/smp_test.elf
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py ${GUEST_OUT}/smp/smp_test.elf ${GUEST_OUT}/smp_test.nro
+    DEPENDS ${GUEST_DIR}/crt0.S ${GUEST_DIR}/svc.S ${GUEST_DIR}/smp_test.c ${GUEST_DIR}/nx.h ${GUEST_DIR}/link.ld
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py
+    VERBATIM)
   # A very small game with libnx's client code (tests/third_party/libnx), run through the engine library
   set(NXC ${CMAKE_CURRENT_SOURCE_DIR}/tests/third_party/libnx)
   add_custom_command(
@@ -541,7 +563,7 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
       VERBATIM)
     list(APPEND GUEST_EXEFS ${d}/main ${d}/main.npdm)
   endforeach()
-  add_custom_target(guest_programs ALL DEPENDS ${GUEST_OUT}/kernel_test.nro ${GUEST_OUT}/game_test.nro ${GUEST_OUT}/kernel_test_arm.nro ${GUEST_OUT}/kernel_test_thumb.nro ${GUEST_EXEFS})
+  add_custom_target(guest_programs ALL DEPENDS ${GUEST_OUT}/kernel_test.nro ${GUEST_OUT}/smp_test.nro ${GUEST_OUT}/game_test.nro ${GUEST_OUT}/kernel_test_arm.nro ${GUEST_OUT}/kernel_test_thumb.nro ${GUEST_EXEFS})
   # Packaged content (NCA, NSP) built from the 64-bit ExeFS with SYNTHETIC keys by tools/mknca.py,
   # which encrypts with Python's "cryptography" package (independent of NEXUS's AES). Skipped,
   # and said so, when that package is missing.
@@ -583,7 +605,22 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
            CancelSynchronization CreateThread SendSyncRequest ConnectToNamedPort MapMemory SetHeapSize)
   add_test(NAME guest_jit_same_as_interpreter COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/compare_runs.py
            $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro --jit)
+  # code that runs on several cores at once: a host thread per core, and the deterministic scheduler
+  foreach(mode "" "--core-threads" "--jit" "--jit;--core-threads" "--jit;--core-threads;--gpu-thread")
+    string(REPLACE ";" "" name "guest_smp${mode}")
+    string(REPLACE "--" "_" name "${name}")
+    add_test(NAME ${name} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
+             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/smp_test.nro 19 ${mode} SetThreadCoreMask SetThreadActivity MapMemory SignalProcessWideKey WaitForAddress)
+  endforeach()
+  foreach(mode "--core-threads" "--jit;--core-threads")
+    string(REPLACE ";" "" name "guest_kernel${mode}")
+    string(REPLACE "--" "_" name "${name}")
+    add_test(NAME ${name} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
+             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test.nro 71 ${mode})
+  endforeach()
   foreach(isa arm thumb)
+    add_test(NAME guest_kernel_${isa}_jit_core_threads COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
+             $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test_${isa}.nro 71 --aarch32 --jit --core-threads)
     add_test(NAME guest_kernel_${isa} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
              $<TARGET_FILE:nexus_run> ${GUEST_OUT}/kernel_test_${isa}.nro 71 --aarch32
              ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress
@@ -607,8 +644,15 @@ else()
   message(STATUS "guest programs not built (clang, ld.lld or Python missing): guest_kernel test skipped")
 endif()
 
+# In real time, on as many host threads as a console has cores: not next to other tests
+foreach(t guest_smp_core-threads guest_smp_jit_core-threads guest_smp_jit_core-threads_gpu-thread guest_kernel_core-threads
+          guest_kernel_jit_core-threads guest_kernel_arm_jit_core_threads guest_kernel_thumb_jit_core_threads)
+  if(TEST ${t})
+    set_tests_properties(${t} PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
+  endif()
+endforeach()
 # Tests with a window share the X server's keyboard focus and pointer: one at a time
-foreach(t window engine_game engine_abi vk_present)
+foreach(t window engine_game engine_game_core_threads engine_abi engine_abi_core_threads vk_present)
   if(TEST ${t})
     set_tests_properties(${t} PROPERTIES RESOURCE_LOCK display)
   endif()

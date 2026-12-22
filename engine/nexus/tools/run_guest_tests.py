@@ -6,7 +6,7 @@
 import re, subprocess, sys
 
 runner, nro, expected = sys.argv[1], sys.argv[2], int(sys.argv[3])
-flags = ("--aarch32", "--jit")
+flags = ("--aarch32", "--jit", "--core-threads", "--gpu-thread")
 required = [a for a in sys.argv[4:] if a not in flags and not a.startswith(("--keys=", "--extra=", "--firmware="))]
 extra = [a for a in sys.argv[4:] if a in flags]
 for a in sys.argv[4:]:

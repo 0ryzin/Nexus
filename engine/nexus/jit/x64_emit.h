@@ -54,6 +54,8 @@ public:
     void AluRM(Alu op, Reg d, Mem m, bool w = true);  // d op= [m]
     void AluMR(Alu op, Mem m, Reg s, bool w = true);  // [m] op= s
     void StoreImm8(Mem m, u8 imm);
+    void LockCmpxchg(Mem m, Reg s, unsigned bytes);   // if [m] == RAX: [m] = s, ZF; a full barrier
+    void LockOrStackTop() { B(0xF0); B(0x83); B(0x0C); B(0x24); B(0); } // lock or dword [rsp], 0: a full barrier
     void AluMI(Alu op, Mem m, i32 imm, bool w = true); // [m] op= imm
     void Test(Reg a, Reg b, bool w = true);
     void TestI(Reg a, i32 imm, bool w = true);

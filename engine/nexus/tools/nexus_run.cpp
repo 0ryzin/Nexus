@@ -61,7 +61,7 @@ void WriteFrame(const std::string& dir, const nexus::horizon::PresentedFrame& f)
 int main(int argc, char** argv) {
     bool aarch32 = false;
     if (argc < 2) {
-        std::fprintf(stderr, "usage: nexus_run <file.nro | exefs-dir | file.nca/.nsp/.xci> [--keys F] [--title-keys F] [--extra UPDATE-OR-ADDON]... [--firmware DIR] [--sd DIR] [--saves DIR] [--trace] [--stats] [--seed N] [--max-instructions N] [--aarch32] [--jit] [--vulkan] [--frames DIR] [--window]\n");
+        std::fprintf(stderr, "usage: nexus_run <file.nro | exefs-dir | file.nca/.nsp/.xci> [--keys F] [--title-keys F] [--extra UPDATE-OR-ADDON]... [--firmware DIR] [--sd DIR] [--saves DIR] [--trace] [--stats] [--seed N] [--max-instructions N] [--aarch32] [--jit] [--core-threads] [--gpu-thread] [--vulkan] [--frames DIR] [--window]\n");
         return 2;
     }
     bool trace = false, stats = false, vulkan = false, show = false;
@@ -77,6 +77,8 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--max-instructions") && i + 1 < argc) max = std::strtoull(argv[++i], nullptr, 0);
         else if (!std::strcmp(argv[i], "--aarch32")) aarch32 = true;
         else if (!std::strcmp(argv[i], "--jit")) opt.use_jit = true;
+        else if (!std::strcmp(argv[i], "--core-threads")) opt.core_threads = true;
+        else if (!std::strcmp(argv[i], "--gpu-thread")) opt.gpu_thread = true;
         else if (!std::strcmp(argv[i], "--keys") && i + 1 < argc) keys_path = argv[++i];
         else if (!std::strcmp(argv[i], "--sd") && i + 1 < argc) opt.sd_root = argv[++i];
         else if (!std::strcmp(argv[i], "--saves") && i + 1 < argc) opt.save_root = argv[++i];

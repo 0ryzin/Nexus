@@ -409,7 +409,7 @@ HaltInfo Interpreter::Exec(const Inst& i) {
         return h;
     }
     case Op::Hint:
-    case Op::Barrier: return done(); // no other thread can observe ordering in this interpreter
+    case Op::Barrier: HostFence(); return done();
     case Op::ClearExcl: s_.excl_valid = false; return done();
     case Op::Sys: { // imm = op1:CRn:CRm:op2
         const u32 key = static_cast<u32>(i.imm);
@@ -553,14 +553,15 @@ HaltInfo Interpreter::ExecLoadStore(const Inst& i) {
             WriteX(i.rd, a, wide);
             WriteX(i.rt2, b, wide);
             s_.excl_valid = true; s_.excl_addr = addr; s_.excl_size = static_cast<u8>(bytes);
+            std::memcpy(s_.excl_value, buf, 16);
             return commit();
         }
-        const bool ok = s_.excl_valid && s_.excl_addr == addr && s_.excl_size == bytes;
+        bool ok = s_.excl_valid && s_.excl_addr == addr && s_.excl_size == bytes;
         if (ok) {
             const u64 a = ReadX(i.rd), b = ReadX(i.rt2);
             std::memcpy(buf, &a, eb);
             std::memcpy(buf + eb, &b, eb);
-            if (const auto f = mem_.Write(addr, buf, bytes); f != MemFault::None) return Fault(i, f, addr, Access::Write);
+            if (const auto f = mem_.CompareExchange(addr, s_.excl_value, buf, bytes, ok); f != MemFault::None) return Fault(i, f, addr, Access::Write);
         }
         s_.excl_valid = false;
         WriteX(i.rm, ok ? 0 : 1, false);
@@ -571,12 +572,15 @@ HaltInfo Interpreter::ExecLoadStore(const Inst& i) {
         const unsigned bytes = 1u << i.size;
         const bool wide = i.size == 3;
         const u64 addr = ReadSP(i.rn);
-        if (i.opc & 4) { // ordered: LDAR/LDLAR/STLR/STLLR behave as plain accesses here
+        if (i.opc & 4) { // ordered: LDAR/LDLAR/STLR/STLLR (each host access is acquire or release already)
             if (i.load) {
                 u64 v;
                 if (!load(addr, bytes, v, err)) return err;
                 WriteX(i.rd, v, wide);
-            } else if (!store(addr, bytes, ReadX(i.rd), err)) return err;
+            } else {
+                if (!store(addr, bytes, ReadX(i.rd), err)) return err;
+                HostFence(); // before a later LDAR
+            }
             return commit();
         }
         if (i.load) {
@@ -584,10 +588,14 @@ HaltInfo Interpreter::ExecLoadStore(const Inst& i) {
             if (!load(addr, bytes, v, err)) return err;
             WriteX(i.rd, v, wide);
             s_.excl_valid = true; s_.excl_addr = addr; s_.excl_size = static_cast<u8>(bytes);
+            s_.excl_value[0] = v;
             return commit();
         }
-        const bool ok = s_.excl_valid && s_.excl_addr == addr && s_.excl_size == bytes;
-        if (ok && !store(addr, bytes, ReadX(i.rd), err)) return err;
+        bool ok = s_.excl_valid && s_.excl_addr == addr && s_.excl_size == bytes;
+        if (ok) {
+            const u64 v = ReadX(i.rd);
+            if (const auto f = mem_.CompareExchange(addr, s_.excl_value, &v, bytes, ok); f != MemFault::None) return Fault(i, f, addr, Access::Write);
+        }
         s_.excl_valid = false;
         WriteX(i.rm, ok ? 0 : 1, false);
         return commit();

@@ -48,16 +48,16 @@ struct A64HostSim {
         const cpu::State before = s;
         while (s.pc != kReturn) {
             const u64 pc = s.pc;
-            const bool load = pc == reinterpret_cast<u64>(helpers.load), store = pc == reinterpret_cast<u64>(helpers.store), interp = pc == reinterpret_cast<u64>(helpers.interp);
+            const bool load = pc == reinterpret_cast<u64>(helpers.load), store = pc == reinterpret_cast<u64>(helpers.store), interp = pc == reinterpret_cast<u64>(helpers.interp), store_excl = pc == reinterpret_cast<u64>(helpers.store_excl);
             const bool load_v = pc == reinterpret_cast<u64>(helpers.load_v), store_v = pc == reinterpret_cast<u64>(helpers.store_v);
-            if (load || store || interp || load_v || store_v) {
+            if (load || store || store_excl || interp || load_v || store_v) {
                 if (s.sp & 15) Die("the stack is not aligned at a call");
                 auto* c = reinterpret_cast<jit::JitContext*>(s.x[0]);
                 if (c != ctx) Die("a helper called with another context");
                 u64 r = 0xBAD, a1 = s.x[1], a2 = s.x[2], a3 = s.x[3];
                 if (interp) { state->fpsr |= s.fpsr; s.fpsr = 0; }
                 if (load_v) helpers.load_v(c, a1, reinterpret_cast<u64*>(a2)); else if (store_v) helpers.store_v(c, a1, reinterpret_cast<const u64*>(a2));
-                else if (load) r = helpers.load(c, a1, a2); else if (store) helpers.store(c, a1, a2, a3); else r = helpers.interp(c);
+                else if (load) r = helpers.load(c, a1, a2); else if (store) helpers.store(c, a1, a2, a3); else if (store_excl) r = helpers.store_excl(c, a1, a2, a3); else r = helpers.interp(c);
                 for (u64 i = 1; i < 18; ++i) s.x[i] = 0xDEAD000000000000u + i;
                 s.x[0] = r;
                 for (auto& q : s.vreg) q[0] = q[1] = 0xDEAD0F0F0F0F0F0Fu; // (the halves of V8-V15 that are kept hold nothing)

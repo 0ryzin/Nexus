@@ -295,7 +295,9 @@ std::string CompileA64(const Block& blk, const BlockEnv& env, Emitter& e) {
             e.Store(1, kState, offsetof(State, excl_size), 0);
             e.MovRI(1, 1);
             e.Store(1, kState, offsetof(State, excl_valid), 0);
+            e.Store(g.Use(x.b, 0), kState, offsetof(State, excl_value), 3);
             break;
+        case Opc::Fence: if (x.aux == kFenceLoads) e.DmbIshLd(); else if (x.aux == kFenceStores) e.DmbIshSt(); else e.DmbIsh(); break;
         case Opc::ClearExcl: e.Store(ZR, kState, offsetof(State, excl_valid), 0); break;
         case Opc::ExclHolds: { // no bit differs in the address or the size, and valid
             const Reg a = g.Use(x.a, 1), d = g.Def(i, 0);
@@ -345,15 +347,18 @@ std::string CompileA64(const Block& blk, const BlockEnv& env, Emitter& e) {
             g.live_flags = -1;
             e.Cbz(true, 0, interp_stop_at[cur]);
             break;
-        case Opc::Load: case Opc::Store: case Opc::StoreIf: case Opc::LoadV: case Opc::StoreV: {
+        case Opc::Load: case Opc::Store: case Opc::StoreExcl: case Opc::LoadV: case Opc::StoreV: {
             // the TLB: a hit if the page of the access's last byte is the one the entry of its first byte holds
             const bool load = x.op == Opc::Load || x.op == Opc::LoadV, vector = x.op == Opc::LoadV || x.op == Opc::StoreV;
             if (!load) wrote = true;
             slow.push_back({i, {}, {}, cur, cur_pc});
             Slow& s = slow.back();
-            if (x.op == Opc::StoreIf) e.Cbz(false, g.Use(x.c, 0), s.back, false);
+            const bool excl = x.op == Opc::StoreExcl;
+            Label none, again;
+            if (excl) { const Reg c = g.Use(x.c, 0); if (c != 0) e.MovRR(0, c); e.Cbz(false, 0, none, false); }
             const u32 size = vector ? 16 : 1u << x.aux;
             const Reg used = g.Use(x.a, 1), a = used == ZR ? (e.MovRR(1, ZR), Reg{1}) : used;
+            if (excl && size > 1) { e.LogicalImm(Logic::And, 2, a, size - 1); e.Cbz(true, 2, s.entry); } // (a fault)
             e.Ubfx(2, a, 12, 8);
             e.AddSub(false, false, 2, kCtx, 2, true, Shift::Lsl, 4);
             if (!load) e.AddSubImm(false, false, 2, 2, 4096);
@@ -367,6 +372,26 @@ std::string CompileA64(const Block& blk, const BlockEnv& env, Emitter& e) {
                 const u32 off = x.aux < 32 ? VOff(x.aux, 0) : kVtmp + 16 * (x.aux - 32u);
                 if (load) { e.LoadQR(0, 4, a); e.StoreQ(0, base, off); } else { e.LoadQ(0, base, off); e.StoreQR(0, 4, a); }
                 e.Bind(s.back);
+            } else if (excl) {
+                e.AddSub(false, false, 5, 4, a);
+                const Reg v = g.Use(x.b, 0);
+                e.Load(1, kState, offsetof(State, excl_value), 3);
+                e.Bind(again);
+                e.Ldaxr(2, 5, x.aux);
+                e.Logical(Logic::Eor, 2, 2, 1);
+                e.MovRI(4, 0);
+                Label differs;
+                e.Cbz(true, 2, differs);
+                e.Stlxr(3, v, 5, x.aux);
+                e.Cbz(true, 3, again, false);
+                e.MovRI(4, 1);
+                e.Bind(differs);
+                e.MovRR(0, 4);
+                e.Bind(none); // (X0 is 0)
+                const Reg d = g.Def(i, 0);
+                if (d != 0) e.MovRR(d, 0);
+                e.Bind(s.back);
+                g.Done(i, d);
             } else if (load) { const Reg d = g.Def(i, 0); e.LoadR(d, 4, a, x.aux); e.Bind(s.back); g.Done(i, d); }
             else { e.StoreR(g.Use(x.b, 0), 4, a, x.aux); e.Bind(s.back); }
             break;
@@ -417,11 +442,11 @@ std::string CompileA64(const Block& blk, const BlockEnv& env, Emitter& e) {
         if (vector) { if (x.aux < 32) e.AddSubImm(false, false, 2, kState, VOff(x.aux, 0)); else e.AddSubImm(false, false, 2, kCtx, kVtmp + 16 * (x.aux - 32u)); }
         else e.MovRI(load ? 2 : 3, x.aux);
         e.MovRI(16, vector ? (load ? reinterpret_cast<u64>(env.helpers.load_v) : reinterpret_cast<u64>(env.helpers.store_v))
-                           : load ? reinterpret_cast<u64>(env.helpers.load) : reinterpret_cast<u64>(env.helpers.store));
+                           : x.op == Opc::StoreExcl ? reinterpret_cast<u64>(env.helpers.store_excl) : load ? reinterpret_cast<u64>(env.helpers.load) : reinterpret_cast<u64>(env.helpers.store));
         e.Blr(16);
         e.Load(1, kCtx, kStop, 0);
         e.Cbz(true, 1, stop_at[s.cur], false);
-        if (x.op == Opc::Load) if (const Reg d = g.Def(s.inst, 0); d != 0) e.MovRR(d, 0);
+        if (x.op == Opc::Load || x.op == Opc::StoreExcl) if (const Reg d = g.Def(s.inst, 0); d != 0) e.MovRR(d, 0);
         e.B(s.back);
     }
     // early exits: a fault stops before instruction k (k retired); an interpreter stop returns n:

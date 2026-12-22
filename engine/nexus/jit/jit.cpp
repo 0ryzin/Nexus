@@ -33,7 +33,7 @@ cpu::HaltInfo FaultInfo(GuestMemory& mem, u64 pc, MemFault f, u64 addr, Access a
 }
 } // namespace
 
-const Helpers Jit::kHelpers{&Jit::HLoad, &Jit::HStore, &Jit::HLoadV, &Jit::HStoreV, &Jit::HInterp};
+const Helpers Jit::kHelpers{&Jit::HLoad, &Jit::HStore, &Jit::HLoadV, &Jit::HStoreV, &Jit::HStoreExcl, &Jit::HInterp};
 
 Jit::Jit(GuestMemory& mem, const JitOptions& opt) : mem_(mem), opt_(opt), interp_(watch_), arena_(opt.code_capacity) {
     dump_ir_ = std::getenv("NEXUS_JIT_DUMP") != nullptr; // diagnostics: print every block's IR to stderr
@@ -51,7 +51,60 @@ Jit::Jit(GuestMemory& mem, const JitOptions& opt) : mem_(mem), opt_(opt), interp
     a32_.on_icache_invalidate = interp_.on_icache_invalidate; // ICIMVAU
 }
 
-Jit::~Jit() = default;
+Jit::~Jit() { if (shared_) shared_->Remove(*this); }
+
+unsigned SharedCode::Add(Jit& j) {
+    std::lock_guard<std::mutex> g(lock_);
+    jits_.push_back(&j);
+    return static_cast<unsigned>(jits_.size() - 1);
+}
+void SharedCode::Remove(Jit& j) {
+    std::lock_guard<std::mutex> g(lock_);
+    std::replace(jits_.begin(), jits_.end(), &j, static_cast<Jit*>(nullptr));
+}
+void SharedCode::Translating(unsigned who, u64 page) {
+    std::lock_guard<std::mutex> g(lock_);
+    pages_[page] |= 1u << who;
+}
+void SharedCode::Changed(u64 addr, u64 size) {
+    if (!size) return;
+    bool any = false;
+    {
+        std::lock_guard<std::mutex> g(lock_);
+        const u64 first = addr >> 12, last = (addr + size - 1) >> 12;
+        const auto tell = [&](u64 page, u32 who) {
+            for (size_t i = 0; i < jits_.size(); ++i) if (who >> i & 1 && jits_[i]) { jits_[i]->InvalidateLater(page << 12, 0x1000); any = true; }
+        };
+        if (last - first >= pages_.size()) {
+            for (auto it = pages_.begin(); it != pages_.end();) {
+                if (it->first < first || it->first > last) { ++it; continue; }
+                tell(it->first, it->second);
+                it = pages_.erase(it);
+            }
+        } else for (u64 p = first; p <= last; ++p)
+            if (const auto it = pages_.find(p); it != pages_.end()) { tell(p, it->second); pages_.erase(it); }
+    }
+    if (any) GuestCore::WaitForAll(GuestAccessEpoch().fetch_add(1) + 1);
+}
+
+void Jit::InvalidateLater(u64 addr, u64 size) {
+    std::lock_guard<std::mutex> g(later_lock_);
+    later_.push_back({addr, size});
+    any_later_.store(true, std::memory_order_release);
+}
+
+bool Jit::EnterCode() {
+    bool dropped = false;
+    core_.Enter(access_epoch_, [&] {
+        for (unsigned i = 0; i < kTlbEntries; ++i) ctx_.tlb_read[i] = ctx_.tlb_write[i] = TlbEntry{};
+        if (!any_later_.load(std::memory_order_acquire)) return;
+        std::vector<std::pair<u64, u64>> now;
+        { std::lock_guard<std::mutex> g(later_lock_); now.swap(later_); any_later_.store(false, std::memory_order_relaxed); }
+        for (const auto& [a, n] : now) InvalidateRange(a, n);
+        dropped = true;
+    });
+    return dropped;
+}
 
 void Jit::MakeStub() {
     size_t leave = 0;
@@ -83,7 +136,16 @@ const Link* Jit::LinkTo(u64 key) {
 
 MemFault Jit::Watch::Write(u64 addr, const void* src, size_t n) {
     const MemFault f = j_.mem_.Write(addr, src, n);
-    if (f != MemFault::None || n == 0 || j_.by_page_.empty()) return f;
+    if (f == MemFault::None && n) Wrote(addr, n);
+    return f;
+}
+MemFault Jit::Watch::CompareExchange(u64 addr, const void* expected, const void* desired, size_t n, bool& stored) {
+    const MemFault f = j_.mem_.CompareExchange(addr, expected, desired, n, stored);
+    if (stored) Wrote(addr, n);
+    return f;
+}
+void Jit::Watch::Wrote(u64 addr, size_t n) {
+    if (j_.by_page_.empty()) return;
     const u64 first = addr >> 12, last = (addr + n - 1) >> 12;
     for (u64 p = first; p <= last; ++p) {
         if (!j_.by_page_.count(p)) continue;
@@ -91,7 +153,6 @@ MemFault Jit::Watch::Write(u64 addr, const void* src, size_t n) {
         j_.InvalidateRange(p << 12, 0x1000);
         j_.ctx_.code_written = 1;
     }
-    return f;
 }
 
 void Jit::FlushTlbPage(u64 page) {
@@ -189,6 +250,21 @@ void Jit::HStoreV(JitContext* c, u64 addr, const u64* from) {
     j.FillTlb(addr, true);
 }
 
+u64 Jit::HStoreExcl(JitContext* c, u64 addr, u64 value, u64 log2) {
+    const KeepHostFpFlags keep;
+    Jit& j = *static_cast<Jit*>(c->owner);
+    const Outside outside(j);
+    bool stored = false;
+    if (const auto f = j.watch_.CompareExchange(addr, j.state().excl_value, &value, size_t{1} << log2, stored); f != MemFault::None) {
+        c->stop = 1;
+        c->halt = j.MakeFault(c->cur_pc, f, addr, Access::Write);
+        j.state().pc = c->cur_pc;
+        return 0;
+    }
+    j.FillTlb(addr, true);
+    return stored;
+}
+
 u64 Jit::HInterp(JitContext* c) {
     Jit& j = *static_cast<Jit*>(c->owner);
     const Outside outside(j);
@@ -235,6 +311,10 @@ const void* Jit::Lookup(u64 key) {
     const auto t0 = std::chrono::steady_clock::now();
     const bool a32 = (key >> 62) & 1, other_fpcr = !a32 && (key & kOtherFpcr);
     const u64 pc = a32 ? key & 0xFFFFFFFFu : key & ~kOtherFpcr;
+    if (shared_) {
+        shared_->Translating(index_, pc >> 12);
+        if (a32 && (pc & 0xFFF) > 0xFFC) shared_->Translating(index_, (pc + 3) >> 12);
+    }
     TranslateOptions topt = opt_.translate;
     if (other_fpcr && opt_.isa == HostIsa::X64) topt.simd = nullptr; // the interpreter knows every rounding mode
     Block b = a32 ? TranslateA32(mem_, static_cast<u32>(pc), (key >> 61) & 1, topt) : TranslateA64(mem_, pc, topt);
@@ -369,7 +449,7 @@ cpu::HaltInfo Jit::Run(u64 max_steps) {
             ctx_.halt = cpu::HaltInfo{};
             ctx_.left = left;
             ++stats_.block_runs;
-            EnterCode(); // (host addresses of pages that a device has begun to watch or hold are forgotten)
+            if (EnterCode()) { core_.Leave(); --stats_.block_runs; continue; } // (host addresses of pages that a device has begun to watch or hold are forgotten)
             if (opt_.run_block) opt_.run_block(enter_, &state(), &ctx_, code, kHelpers);
             else {
                 mode.Set(state().fpcr);

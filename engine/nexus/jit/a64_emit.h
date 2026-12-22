@@ -67,6 +67,11 @@ public:
     void StoreQR(Reg t, Reg base, Reg index) { I(0x3CA06800u | u32{index} << 16 | u32{base} << 5 | t); }
     void Clz(Reg d, Reg n, bool w) { I(0x5AC01000u | (w ? 1u << 31 : 0u) | u32{n} << 5 | d); }
     void Rev(Reg d, Reg n, bool w) { I((w ? 0xDAC00C00u : 0x5AC00800u) | u32{n} << 5 | d); }
+    void Ldaxr(Reg t, Reg base, unsigned log2) { I(0x085FFC00u | log2 << 30 | u32{base} << 5 | t); }
+    void Stlxr(Reg failed, Reg t, Reg base, unsigned log2) { I(0x0800FC00u | log2 << 30 | u32{failed} << 16 | u32{base} << 5 | t); }
+    void DmbIsh() { I(0xD5033BBFu); }
+    void DmbIshLd() { I(0xD50339BFu); }
+    void DmbIshSt() { I(0xD5033ABFu); }
     void Word(u32 v) { I(v); }                              // an instruction encoded elsewhere
 
     void B(Label& l);

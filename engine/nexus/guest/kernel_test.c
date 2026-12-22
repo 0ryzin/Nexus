@@ -126,11 +126,13 @@ typedef struct {
     u32* addr;
     volatile u32 result;
     volatile u32 progress;
+    volatile u32 began;
 } Work;
 
 static void worker(void* arg) {
     Work* w = arg;
     set_self_handle(w->self);
+    w->began = 1;
     s32 idx = -1;
     switch (w->kind) {
     case 0: // wait for an event, then signal back
@@ -185,6 +187,12 @@ static Handle start_worker(Work* w, int core) {
     w->self = h;
     svcStartThread(h);
     return h;
+}
+
+// The worker has reached the call it waits in, or its loop: it runs, and had 20 ms for it. (Emulated time may be real.)
+static void let_it_get_there(Work* w) {
+    while (!w->began) svcSleepThread(1000000);
+    svcSleepThread(20000000);
 }
 
 // ---------------- IPC (HIPC + CMIF, written by hand) ----------------
@@ -296,7 +304,7 @@ int nx_main(Handle main_thread) {
     memset(a, 0, sizeof *a);
     a->kind = 0; a->ev_in = r1; a->ev_out = w2;
     Handle ta = start_worker(a, 1);
-    svcSleepThread(1000000);
+    let_it_get_there(a);
     CHECK(a->progress == 0, "worker is still blocked before the event is signaled", a->progress, 0);
     svcSignalEvent(w1);
     s32 idx = -1;
@@ -347,7 +355,7 @@ int nx_main(Handle main_thread) {
     b1.kind = 5; b1.mutex = &held;
     mutex_lock(&held);
     Handle tb = start_worker(&b1, 1);
-    svcSleepThread(5000000); // 5 ms with the lock held
+    let_it_get_there(&b1); // 5 ms with the lock held
     CHECK(b1.progress == 0 && (held & WAIT_MASK), "a waiter sets the waiter flag and does not get the lock", b1.progress, held);
     mutex_unlock(&held);
     svcWaitSynchronization(&idx, &tb, 1, -1);
@@ -358,7 +366,7 @@ int nx_main(Handle main_thread) {
     Work c1; memset(&c1, 0, sizeof c1);
     c1.kind = 2; c1.mutex = &cmutex; c1.counter = &value; c1.cv = &cv;
     Handle tc = start_worker(&c1, 1);
-    svcSleepThread(1000000);
+    let_it_get_there(&c1);
     CHECK(cv == 1, "condition key is set while a thread waits", cv, 0);
     mutex_lock(&cmutex);
     value = 42;
@@ -374,7 +382,7 @@ int nx_main(Handle main_thread) {
     Work k1; memset(&k1, 0, sizeof k1);
     k1.kind = 3; k1.ev_in = r3; k1.result = 1;
     Handle tk = start_worker(&k1, 2);
-    svcSleepThread(1000000);
+    let_it_get_there(&k1);
     svcCancelSynchronization(tk);
     svcWaitSynchronization(&idx, &tk, 1, -1);
     CHECK(k1.result == CANCELLED, "CancelSynchronization interrupts a wait", k1.result, 0);
@@ -384,7 +392,7 @@ int nx_main(Handle main_thread) {
     Work d1; memset(&d1, 0, sizeof d1);
     d1.kind = 4; d1.addr = &word; d1.result = 1;
     Handle td = start_worker(&d1, 1);
-    svcSleepThread(1000000);
+    let_it_get_there(&d1);
     word = 7;
     svcSignalToAddress(&word, 0, 0, 1);
     svcWaitSynchronization(&idx, &td, 1, -1);
@@ -480,7 +488,7 @@ int nx_main(Handle main_thread) {
     Work p1; memset(&p1, 0, sizeof p1);
     p1.kind = 6; p1.addr = &stop;
     Handle tp = start_worker(&p1, 1);
-    svcSleepThread(2000000);
+    let_it_get_there(&p1);
     CHECK(svcSetThreadActivity(tp, 1) == 0 && svcSetThreadActivity(tp, 1) == 0xFA01, "SetThreadActivity: paused, once", 0, 0);
     const u32 seen = *(volatile u32*)&p1.progress;
     static u64 context[0x320 / 8];
@@ -491,8 +499,8 @@ int nx_main(Handle main_thread) {
     u64 ticks = 0, idle = 0;
     CHECK(svcGetInfo(&ticks, 25, tp, ~0ull) == 0 && ticks > 1000 && svcGetInfo(&idle, 10, 0, 3) == 0 && idle > ticks, "ThreadTickCount and IdleTickCount", ticks, idle);
     CHECK(svcSetThreadActivity(tp, 0) == 0 && svcSetThreadActivity(CUR_THREAD, 1) == 0xF401, "resumed; pausing oneself: Busy", 0, 0);
-    svcSleepThread(1000000);
-    const int ran = *(volatile u32*)&p1.progress != seen;
+    int ran = 0;
+    for (int i = 0; i < 2000 && !ran; ++i) { svcSleepThread(1000000); ran = *(volatile u32*)&p1.progress != seen; }
     stop = 1;
     svcWaitSynchronization(&idx, &tp, 1, -1);
     CHECK(ran, "and it runs again", p1.progress, seen);

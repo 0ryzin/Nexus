@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "common/host_alloc.h"
+#include "common/host_atomic.h"
 #include "common/types.h"
 
 namespace nexus {
@@ -110,6 +111,18 @@ public:
     // written to the guest and `fault` says why.
     virtual MemFault Read(u64 addr, void* dst, size_t n, Access kind = Access::Read) = 0;
     virtual MemFault Write(u64 addr, const void* src, size_t n) = 0;
+    // A store-exclusive: stores `desired` if the n bytes (1, 2, 4, 8 or 16, aligned; else an Alignment fault)
+    // still are `expected`, in one step for every emulated core, and says so in `stored`. Needs write permission.
+    // This default is for memory that only one thread uses.
+    virtual MemFault CompareExchange(u64 addr, const void* expected, const void* desired, size_t n, bool& stored) {
+        u8 now[16];
+        stored = false;
+        if (addr & (n - 1)) return MemFault::Alignment;
+        if (const MemFault f = Read(addr, now, n); f != MemFault::None) return f;
+        if (std::memcmp(now, expected, n)) return MemFault::None;
+        stored = true;
+        return Write(addr, desired, n);
+    }
     // Optional fast path for a recompiler: the host address of the 4 KiB guest page at `page` (page
     // aligned) if it is mapped with read (and, if `write`, write) permission and backed by one host
     // allocation, else nullptr. The pointer stays valid until the page is unmapped or reprotected;
@@ -156,13 +169,20 @@ public:
     FlatMemory(u64 base, size_t size) : base_(base), size_(size), bytes_(AllocateHost(size)) {}
     MemFault Read(u64 addr, void* dst, size_t n, Access) override {
         if (!InRange(addr, n)) return MemFault::Unmapped;
-        std::memcpy(dst, bytes_.get() + (addr - base_), n);
+        HostLoad(dst, bytes_.get() + (addr - base_), n);
         return MemFault::None;
     }
     u8* HostPage(u64 page, bool) override { return InRange(page, 0x1000) ? bytes_.get() + (page - base_) : nullptr; }
     MemFault Write(u64 addr, const void* src, size_t n) override {
         if (!InRange(addr, n)) return MemFault::Unmapped;
-        std::memcpy(bytes_.get() + (addr - base_), src, n);
+        HostStore(bytes_.get() + (addr - base_), src, n);
+        return MemFault::None;
+    }
+    MemFault CompareExchange(u64 addr, const void* expected, const void* desired, size_t n, bool& stored) override {
+        stored = false;
+        if (addr & (n - 1)) return MemFault::Alignment;
+        if (!InRange(addr, n)) return MemFault::Unmapped;
+        stored = HostCas(bytes_.get() + (addr - base_), expected, desired, n);
         return MemFault::None;
     }
     bool HostRuns(u64 addr, u64 size, std::vector<HostRun>& out) override {

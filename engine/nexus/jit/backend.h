@@ -31,6 +31,7 @@ struct Helpers {
     void (*store)(JitContext*, u64 addr, u64 value, u64 log2); // sets ctx->stop on a fault
     void (*load_v)(JitContext*, u64 addr, u64* to);            // 16 bytes, all or nothing; ctx->stop on a fault
     void (*store_v)(JitContext*, u64 addr, const u64* from);
+    u64 (*store_excl)(JitContext*, u64 addr, u64 value, u64 log2); // over State::excl_value; 1 if it stored; ctx->stop on a fault
     u64 (*interp)(JitContext*);                                // 0: continue; n > 0: stop, n - 1 more retired
 };
 

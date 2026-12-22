@@ -40,6 +40,7 @@ struct State {
     bool excl_valid = false;
     u64 excl_addr = 0;
     u8 excl_size = 0;
+    u64 excl_value[2] = {}; // the bytes LDXR read: STXR stores only if they are still there
 };
 
 enum class Halt : u8 {

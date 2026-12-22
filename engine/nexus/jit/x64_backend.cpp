@@ -427,7 +427,9 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
             e.Store(Mem{RBX, offsetof(State, excl_addr)}, g.Use(x.a, RAX), 8);
             e.StoreImm8(Mem{RBX, offsetof(State, excl_size)}, x.aux);
             e.StoreImm8(Mem{RBX, offsetof(State, excl_valid)}, 1);
+            e.Store(Mem{RBX, offsetof(State, excl_value)}, g.Use(x.b, RAX), 8);
             break;
+        case Opc::Fence: if (x.aux == kFenceFull) e.LockOrStackTop(); break; // (x86-64 keeps every other order itself)
         case Opc::ClearExcl: e.StoreImm8(Mem{RBX, offsetof(State, excl_valid)}, 0); break;
         case Opc::ExclHolds: { // (the size is not 0)
             const Reg a = g.Use(x.a, RCX);
@@ -488,15 +490,18 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
             e.Test(RAX, RAX);
             e.Jcc(Cond::NE, interp_stop_at[cur]);
             break;
-        case Opc::Load: case Opc::Store: case Opc::StoreIf: case Opc::LoadV: case Opc::StoreV: {
+        case Opc::Load: case Opc::Store: case Opc::StoreExcl: case Opc::LoadV: case Opc::StoreV: {
             // the TLB: a hit if the page of the access's last byte is the one the entry of its first byte holds
             const bool load = x.op == Opc::Load || x.op == Opc::LoadV, vector = x.op == Opc::LoadV || x.op == Opc::StoreV;
             if (!load) wrote = true;
             slow.push_back({i, {}, {}, cur, cur_pc});
             Slow& s = slow.back();
-            if (x.op == Opc::StoreIf) { const Reg c = g.Use(x.c, RAX); e.Test(c, c, false); e.Jcc(Cond::E, s.back); }
+            const bool excl = x.op == Opc::StoreExcl;
+            Label none;
+            if (excl) { g.Ld(RAX, x.c); e.Test(RAX, RAX, false); e.Jcc(Cond::E, none); }
             const i32 size = vector ? 16 : 1 << x.aux, tlb = load ? kTlbRead : kTlbWrite;
             const Reg a = g.Use(x.a, RCX);
+            if (excl && size > 1) { e.MovRR(RDX, a, false); e.AluRI(Alu::And, RDX, size - 1, false); e.Jcc(Cond::NE, s.entry); } // (a fault)
             e.MovRR(RDX, a, false);
             e.ShiftI(Shift::Shr, RDX, 12, false);
             e.Movzx8(RDX, RDX);
@@ -512,6 +517,18 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
                 e.Movups(0, load ? at : v);
                 e.MovupsStore(load ? v : at, 0);
                 e.Bind(s.back);
+            } else if (excl) {
+                e.Lea(RDX, at);
+                const Reg v = g.Use(x.b, RCX);
+                e.Load(RAX, Mem{RBX, offsetof(State, excl_value)}, 8);
+                e.LockCmpxchg(Mem{RDX, 0}, v, static_cast<unsigned>(size));
+                e.Setcc(Cond::E, RAX);
+                e.Movzx8(RAX, RAX);
+                e.Bind(none); // (RAX is 0)
+                const Reg d = g.Def(i, RAX);
+                if (d != RAX) e.MovRR(d, RAX);
+                e.Bind(s.back);
+                g.Done(i, d);
             } else if (load) {
                 const Reg d = g.Def(i, RAX);
                 e.Load(d, at, static_cast<unsigned>(size));
@@ -591,11 +608,11 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
         if (vector) e.Lea(kArg[2], x.aux < 32 ? Mem{RBX, VOff(x.aux, 0)} : Mem{R12, kVtmp + 16 * (x.aux - 32)});
         else e.MovRI(load ? kArg[2] : kArg[3], x.aux);
         g.Call(vector ? (load ? reinterpret_cast<const void*>(env.helpers.load_v) : reinterpret_cast<const void*>(env.helpers.store_v))
-                      : load ? reinterpret_cast<const void*>(env.helpers.load) : reinterpret_cast<const void*>(env.helpers.store));
+                      : x.op == Opc::StoreExcl ? reinterpret_cast<const void*>(env.helpers.store_excl) : load ? reinterpret_cast<const void*>(env.helpers.load) : reinterpret_cast<const void*>(env.helpers.store));
         e.Load(RCX, Mem{R12, kStop}, 1);
         e.Test(RCX, RCX, false);
         e.Jcc(Cond::NE, stop_at[s.cur]);
-        if (x.op == Opc::Load) if (const Reg d = g.Def(s.inst, RAX); d != RAX) e.MovRR(d, RAX);
+        if (x.op == Opc::Load || x.op == Opc::StoreExcl) if (const Reg d = g.Def(s.inst, RAX); d != RAX) e.MovRR(d, RAX);
         e.Jmp(s.back);
     }
     // early exits: a fault stops before instruction k (k retired); an interpreter stop returns n:

@@ -48,6 +48,18 @@ struct SvcImpl {
 
     bool Read32(Process& p, u64 a, u32& v) { return p.memory->ReadValue(a, v) == MemFault::None; }
     bool Write32(Process& p, u64 a, u32 v) { return p.memory->WriteValue(a, v) == MemFault::None; }
+    // Changes a word that guest code on another core may change at the same time. `next(value, out)` gives the new
+    // value, or false to leave it. `old` is what was there; false: not accessible.
+    template <typename F> bool Update32(Process& p, u64 a, u32& old, F&& next) {
+        for (;;) {
+            u32 v = 0;
+            bool stored = false;
+            if (!Read32(p, a, old)) return false;
+            if (!next(old, v)) return true;
+            if (p.memory->CompareExchange(a, &old, &v, 4, stored) != MemFault::None) return false;
+            if (stored) return true;
+        }
+    }
 
     // ---------------- threads ----------------
     SvcStatus CreateThread(SvcCall& c) {
@@ -91,6 +103,8 @@ struct SvcImpl {
         const Capabilities& caps = P(c).caps;
         if (prio < 0 || prio > 63 || prio < caps.highest_priority || prio > caps.lowest_priority) return Done(c, result::InvalidPriority);
         t->priority = prio;
+        k.Kick(*t);
+        if (t->on_core >= 0) k.PokeAfter(static_cast<u32>(t->on_core)); // (another thread may come first now)
         return Done(c, result::Success);
     }
     SvcStatus GetThreadCoreMask(SvcCall& c) {
@@ -111,6 +125,8 @@ struct SvcImpl {
         if (!((mask >> core) & 1)) return Done(c, result::InvalidCombination);
         t->ideal_core = core;
         t->affinity_mask = mask;
+        k.Kick(*t);
+        if (t->on_core >= 0 && !(mask >> t->on_core & 1)) k.WaitUntilOffCore(*t);
         return Done(c, result::Success);
     }
     SvcStatus GetCurrentProcessorNumber(SvcCall& c) {
@@ -272,12 +288,11 @@ struct SvcImpl {
             Thread& w = *waiters[i];
             // The woken thread must own its mutex again before it returns.
             u32 mv = 0;
-            if (!Read32(p, w.wait.mutex_address, mv)) { k.Wake(w, result::InvalidCurrentMemory); continue; }
+            const auto take = [&](u32 v, u32& to) { to = v ? v | kMutexHasWaiters : w.wait.tag; return true; };
+            if (!Update32(p, w.wait.mutex_address, mv, take)) { k.Wake(w, result::InvalidCurrentMemory); continue; }
             if (mv == 0) {
-                Write32(p, w.wait.mutex_address, w.wait.tag);
                 k.Wake(w, result::Success);
             } else {
-                Write32(p, w.wait.mutex_address, mv | kMutexHasWaiters);
                 w.wait.kind = WaitKind::Mutex;
                 w.wait.address = w.wait.mutex_address;
                 w.wait.deadline = 0;
@@ -294,13 +309,14 @@ struct SvcImpl {
         Process& p = P(c);
         if (addr & 3) return Done(c, result::InvalidAddress);
         u32 cur = 0;
-        if (!Read32(p, addr, cur)) return Done(c, result::InvalidCurrentMemory);
+        // (DecrementAndWaitIfLessThan changes the word in the step that compares it)
+        const auto decrement = [&](u32 v, u32& to) { to = v - 1; return type == 1 && timeout != 0 && static_cast<i32>(v) < value; };
+        if (!Update32(p, addr, cur, decrement)) return Done(c, result::InvalidCurrentMemory);
         const i32 sc = static_cast<i32>(cur);
         switch (type) {
         case 0: if (!(sc < value)) return Done(c, result::InvalidState); break;           // WaitIfLessThan
         case 1:                                                                           // DecrementAndWaitIfLessThan
             if (!(sc < value)) return Done(c, result::InvalidState);
-            if (timeout != 0) Write32(p, addr, cur - 1);
             break;
         case 2: if (sc != value) return Done(c, result::InvalidState); break;            // WaitIfEqual
         default: return Gap("svcWaitForAddress arbitration type " + std::to_string(type));
@@ -320,9 +336,8 @@ struct SvcImpl {
         if (addr & 3) return Done(c, result::InvalidAddress);
         if (type == 1) { // SignalAndIncrementIfEqual
             u32 cur = 0;
-            if (!Read32(p, addr, cur)) return Done(c, result::InvalidCurrentMemory);
+            if (!Update32(p, addr, cur, [&](u32 v, u32& to) { to = v + 1; return static_cast<i32>(v) == value; })) return Done(c, result::InvalidCurrentMemory);
             if (static_cast<i32>(cur) != value) return Done(c, result::InvalidState);
-            Write32(p, addr, cur + 1);
         } else if (type != 0) {
             return Gap("svcSignalToAddress signal type " + std::to_string(type));
         }
@@ -436,6 +451,8 @@ struct SvcImpl {
         if (t->owner.lock().get() != &P(c)) return Done(c, result::InvalidHandle);
         if (t->paused == (a == 1) || t->state == ThreadState::Terminated) return Done(c, result::InvalidState);
         t->paused = a == 1;
+        if (t->paused) k.WaitUntilOffCore(*t); // its registers can be read when this returns
+        else k.Kick(*t);
         return Done(c, result::Success);
     }
     SvcStatus GetThreadContext3(SvcCall& c) { // of a paused thread
@@ -455,7 +472,7 @@ struct SvcImpl {
         if (P(c).memory->Write(c.X(0), &x, sizeof x) != MemFault::None) return Done(c, result::InvalidPointer);
         return Done(c, result::Success);
     }
-    SvcStatus SynchronizePreemptionState(SvcCall&) { return SvcStatus::Done; } // threads are never moved between cores here
+    SvcStatus SynchronizePreemptionState(SvcCall&) { return SvcStatus::Done; } // (a thread that moves to another core keeps nothing there)
 
     // Memory lent by another process (or this one): mapped with the permission it was created with.
     SvcStatus MapTransferMemory(SvcCall& c) {

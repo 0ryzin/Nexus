@@ -8,8 +8,10 @@
 // inside the block (counted in Stats). Code changes are picked up through InvalidateRange (called
 // for IC IVAU by guest code, and by the kernel when it unmaps or reprotects memory).
 #pragma once
+#include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <deque>
 #include <unordered_map>
 #include <vector>
@@ -52,6 +54,25 @@ struct JitStats {
     double compile_seconds = 0;
 };
 
+class Jit;
+// What the recompilers of one process's emulated cores (each has its own) know of each other's code, so that a
+// change made anywhere reaches the ones that have translated it. Any thread may call it.
+class SharedCode {
+public:
+    unsigned Add(Jit& j);
+    void Remove(Jit& j);
+    // Before the bytes are read: a change from now on is told to recompiler `who`.
+    void Translating(unsigned who, u64 page);
+    // Guest bytes or mappings changed: returns when no core runs code made from them (the caller must not be
+    // inside generated code).
+    void Changed(u64 addr, u64 size);
+
+private:
+    std::mutex lock_;
+    std::unordered_map<u64, u32> pages_; // guest page -> which recompilers translated from it
+    std::vector<Jit*> jits_;
+};
+
 class Jit {
 public:
     explicit Jit(GuestMemory& mem, const JitOptions& opt = {});
@@ -67,6 +88,10 @@ public:
     cpu::HaltInfo Run(u64 max_steps);
     void InvalidateRange(u64 addr, u64 size);
     void InvalidateAll();
+    // Joins the recompilers of the process's other cores (before the first Run).
+    void Share(SharedCode& s) { shared_ = &s; index_ = s.Add(*this); }
+    // From any thread: as InvalidateRange, before generated code is entered the next time.
+    void InvalidateLater(u64 addr, u64 size);
     const JitStats& stats() const { return stats_; }
     // false on hosts there is no back end for (anything but x86-64 and ARM64 Linux): Run then
     // steps the interpreter, so behaviour is unchanged, only slower.
@@ -82,7 +107,9 @@ private:
         explicit Watch(Jit& j) : j_(j) {}
         MemFault Read(u64 addr, void* dst, size_t n, Access kind) override { return j_.mem_.Read(addr, dst, n, kind); }
         MemFault Write(u64 addr, const void* src, size_t n) override;
+        MemFault CompareExchange(u64 addr, const void* expected, const void* desired, size_t n, bool& stored) override;
     private:
+        void Wrote(u64 addr, size_t n);
         Jit& j_;
     };
     // Block cache key: the guest PC, with bit 62 set for AArch32 blocks and bit 61 for Thumb ones, or bit 60 for
@@ -103,6 +130,7 @@ private:
     static void HStore(JitContext*, u64, u64, u64);
     static void HLoadV(JitContext*, u64, u64*);
     static void HStoreV(JitContext*, u64, const u64*);
+    static u64 HStoreExcl(JitContext*, u64, u64, u64);
     static u64 HInterp(JitContext*);
     static const Helpers kHelpers;
 
@@ -125,8 +153,13 @@ private:
     bool reset_pending_ = false;
     u64 access_epoch_ = 0; // GuestAccessEpoch() the TLB is good for
     GuestCore core_;       // inside while generated code runs; outside in its helpers
-    void EnterCode() { core_.Enter(access_epoch_, [this] { for (unsigned i = 0; i < kTlbEntries; ++i) ctx_.tlb_read[i] = ctx_.tlb_write[i] = TlbEntry{}; }); }
-    struct Outside { Jit& j; explicit Outside(Jit& x) : j(x) { j.core_.Leave(); } ~Outside() { j.EnterCode(); } };
+    bool EnterCode(); // true: blocks were dropped on the way in, look the code up again
+    struct Outside { Jit& j; explicit Outside(Jit& x) : j(x) { j.core_.Leave(); } ~Outside() { if (j.EnterCode()) j.ctx_.code_written = 1; } };
+    SharedCode* shared_ = nullptr;
+    unsigned index_ = 0;
+    std::mutex later_lock_;
+    std::vector<std::pair<u64, u64>> later_; // InvalidateLater's ranges
+    std::atomic<bool> any_later_{false};
     bool dump_ir_ = false;
 };
 

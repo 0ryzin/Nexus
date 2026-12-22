@@ -41,14 +41,14 @@ const char* OpcName(Opc o) {
     static const char* const n[] = {"guest_inst", "const", "get_x", "set_x", "get_sp", "set_sp", "get_nzcv", "set_nzcv", "set_pc", "get_v", "set_v",
                                     "add", "sub", "and", "or", "xor", "and_not", "not", "neg", "mul", "shl", "lshr", "ashr", "ror",
                                     "umulhi", "smulhi", "udiv", "sdiv", "sext8", "sext16", "sext32", "zext8", "zext16", "zext32",
-                                    "add.f", "sub.f", "adc.f", "sbc.f", "logic.f", "nzcv", "clz", "byteswap", "cond", "select", "load", "store", "store_if", "load_v", "store_v", "move_v", "get_special", "set_excl", "clear_excl", "excl_holds", "simd", "simd_in", "simd_out", "interp", "exit"};
+                                    "add.f", "sub.f", "adc.f", "sbc.f", "logic.f", "nzcv", "clz", "byteswap", "cond", "select", "load", "store", "store_excl", "load_v", "store_v", "move_v", "get_special", "set_excl", "clear_excl", "excl_holds", "fence", "simd", "simd_in", "simd_out", "interp", "exit"};
     return n[static_cast<unsigned>(o)];
 }
 
 bool HasValue(Opc o) {
     switch (o) {
     case Opc::GuestInst: case Opc::SetX: case Opc::SetSP: case Opc::SetNZCV: case Opc::SetPC: case Opc::SetV:
-    case Opc::Store: case Opc::StoreIf: case Opc::LoadV: case Opc::StoreV: case Opc::MoveV: case Opc::SetExcl: case Opc::ClearExcl: case Opc::Simd: case Opc::SimdIn:
+    case Opc::Store: case Opc::LoadV: case Opc::StoreV: case Opc::MoveV: case Opc::SetExcl: case Opc::ClearExcl: case Opc::Fence: case Opc::Simd: case Opc::SimdIn:
     case Opc::Interp: case Opc::Exit: return false;
     default: return true;
     }
@@ -57,7 +57,7 @@ bool HasValue(Opc o) {
 bool HasSideEffects(Opc o) {
     switch (o) {
     case Opc::GuestInst: case Opc::SetX: case Opc::SetSP: case Opc::SetNZCV: case Opc::SetPC: case Opc::SetV:
-    case Opc::Load: case Opc::Store: case Opc::StoreIf: case Opc::LoadV: case Opc::StoreV: case Opc::MoveV: case Opc::SetExcl: case Opc::ClearExcl: case Opc::Simd: case Opc::SimdIn: case Opc::SimdOut:
+    case Opc::Load: case Opc::Store: case Opc::StoreExcl: case Opc::LoadV: case Opc::StoreV: case Opc::MoveV: case Opc::SetExcl: case Opc::ClearExcl: case Opc::Fence: case Opc::Simd: case Opc::SimdIn: case Opc::SimdOut:
     case Opc::Interp: case Opc::Exit: return true;
     default: return false;
     }
@@ -65,21 +65,21 @@ bool HasSideEffects(Opc o) {
 
 bool MayStop(Opc o) {
     switch (o) {
-    case Opc::Load: case Opc::Store: case Opc::StoreIf: case Opc::LoadV: case Opc::StoreV: case Opc::Interp: return true;
+    case Opc::Load: case Opc::Store: case Opc::StoreExcl: case Opc::LoadV: case Opc::StoreV: case Opc::Interp: return true;
     default: return false;
     }
 }
-bool WritesMemory(Opc o) { return o == Opc::Store || o == Opc::StoreIf || o == Opc::StoreV; }
+bool WritesMemory(Opc o) { return o == Opc::Store || o == Opc::StoreExcl || o == Opc::StoreV; }
 
 int NumOperands(Opc o) {
     switch (o) {
     case Opc::GuestInst: case Opc::Const: case Opc::GetX: case Opc::GetSP: case Opc::GetNZCV: case Opc::GetV: case Opc::Interp: case Opc::Exit:
-    case Opc::MoveV: case Opc::ClearExcl: case Opc::GetSpecial: case Opc::Simd: case Opc::SimdOut: return 0;
+    case Opc::MoveV: case Opc::ClearExcl: case Opc::Fence: case Opc::GetSpecial: case Opc::Simd: case Opc::SimdOut: return 0;
     case Opc::SetX: case Opc::SetSP: case Opc::SetNZCV: case Opc::SetPC: case Opc::SetV: case Opc::Not: case Opc::Neg:
     case Opc::SExt8: case Opc::SExt16: case Opc::SExt32: case Opc::ZExt8: case Opc::ZExt16: case Opc::ZExt32:
     case Opc::LogicF: case Opc::Nzcv: case Opc::CondHolds: case Opc::Load:
-    case Opc::Clz: case Opc::ByteSwap: case Opc::LoadV: case Opc::StoreV: case Opc::SetExcl: case Opc::ExclHolds: case Opc::SimdIn: return 1;
-    case Opc::AdcF: case Opc::SbcF: case Opc::Select: case Opc::StoreIf: return 3;
+    case Opc::Clz: case Opc::ByteSwap: case Opc::LoadV: case Opc::StoreV: case Opc::ExclHolds: case Opc::SimdIn: return 1;
+    case Opc::AdcF: case Opc::SbcF: case Opc::Select: case Opc::StoreExcl: return 3;
     default: return 2;
     }
 }
@@ -110,7 +110,7 @@ std::string Validate(const Block& b) {
         }
         if ((x.op == Opc::GetV || x.op == Opc::SetV) && (x.aux > 31 || x.imm > 1)) { std::snprintf(t, sizeof t, "%u: vector register", i); return t; }
         if ((x.op == Opc::SetX || x.op == Opc::GetX) && x.aux > 30) { std::snprintf(t, sizeof t, "%u: register %u", i, x.aux); return t; }
-        if ((x.op == Opc::Load || x.op == Opc::Store || x.op == Opc::StoreIf) && x.aux > 3) { std::snprintf(t, sizeof t, "%u: access size", i); return t; }
+        if ((x.op == Opc::Load || x.op == Opc::Store || x.op == Opc::StoreExcl) && x.aux > 3) { std::snprintf(t, sizeof t, "%u: access size", i); return t; }
         if ((x.op == Opc::LoadV && x.aux > 33) || ((x.op == Opc::StoreV || x.op == Opc::MoveV) && x.aux > 31) || (x.op == Opc::MoveV && (x.imm < 32 || x.imm > 33))) { std::snprintf(t, sizeof t, "%u: 128-bit register", i); return t; }
         if (HasValue(x.op) && x.ty == Ty::Void) { std::snprintf(t, sizeof t, "%u: %s has no type", i, OpcName(x.op)); return t; }
         if (x.op == Opc::Exit && i + 1 != b.code.size()) { std::snprintf(t, sizeof t, "%u: exit before the end", i); return t; }

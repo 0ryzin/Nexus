@@ -25,6 +25,7 @@ Runtime::Runtime(const LaunchOptions& opt) {
     kernel::KernelOptions ko;
     ko.slice_instructions = opt.slice_instructions;
     ko.use_jit = opt.use_jit;
+    ko.core_threads = opt.core_threads;
     ko.random_seed = opt.random_seed ? opt.random_seed : (static_cast<u64>(std::random_device{}()) << 32) ^ std::random_device{}();
     kernel_ = std::make_unique<kernel::Kernel>(ko);
     cfg_ = std::make_shared<horizon::HostConfig>();

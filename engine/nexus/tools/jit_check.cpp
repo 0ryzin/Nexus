@@ -59,6 +59,11 @@ u32 RandomInst(std::mt19937_64& r, unsigned pos) {
     if (k < 9) { const u32 bit = static_cast<u32>(r() % 64); return ((bit >> 5) << 31) | 0x36000000u | (static_cast<u32>(r() & 1) << 24) | ((bit & 31) << 19) | ((static_cast<u32>(off) & 0x3FFF) << 5) | static_cast<u32>(r() % 31); } // TBZ/TBNZ
     if (k < 11) return (static_cast<u32>(r() & 1) << 31) | 0x14000000u | (static_cast<u32>(fwd) & 0x3FFFFFF); // B/BL forward
     if (k < 12) return 0xD65F03C0u; // RET (x30)
+    if (r() % 12 == 0) { // LD(A)XR, ST(L)XR, LDAR, STLR at SP, two sizes only: so that pairs meet
+        static const u32 forms[] = {0x085F7C00, 0x085FFC00, 0x08007C00, 0x0800FC00, 0x08007C00, 0x0800FC00, 0x08DFFC00, 0x089FFC00};
+        const u32 f = forms[r() % 8], st = f == 0x08007C00 || f == 0x0800FC00 ? static_cast<u32>(r() % 30) << 16 : 0;
+        return f | (r() % 4 ? 3u : static_cast<u32>(r() % 4)) << 30 | st | 31u << 5 | static_cast<u32>(r() % 31);
+    }
     for (;;) {
         const u32 w = static_cast<u32>(r());
         const Inst i = Decode(w);

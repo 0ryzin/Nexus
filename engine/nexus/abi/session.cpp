@@ -407,6 +407,10 @@ void Session::Run() {
     // the GPU on a thread of its own, unless NEXUS_GPU_THREAD=0
     const char* gpu_thread = std::getenv("NEXUS_GPU_THREAD");
     opt.gpu_thread = !(gpu_thread && *gpu_thread == '0');
+    // a host thread per emulated core where the host has at least as many processors: with fewer, handing work
+    // from thread to thread costs more than running at the same time gains. NEXUS_CORE_THREADS=0 or 1 decides.
+    const char* core_threads = std::getenv("NEXUS_CORE_THREADS");
+    opt.core_threads = core_threads && *core_threads ? *core_threads != '0' : std::thread::hardware_concurrency() >= 4;
     opt.sd_root = S(own / "sdmc");
     opt.save_root = S(own / "save");
     opt.renderer = renderer.get();
@@ -443,7 +447,8 @@ void Session::Run() {
     cfg.album_root = req_.screenshot_dir.empty() ? S(own / "album") : req_.screenshot_dir;
     cfg.present_as = req_.controller_type == "pro" ? input::Present::Pro : req_.controller_type == "dual_joycon" ? input::Present::JoyPair
                    : req_.controller_type == "handheld" ? input::Present::Handheld : input::Present::Automatic;
-    cfg.controllers = [this](input::Frame& f) { Loop(); f = players_; };
+    // (with a thread per core this runs on any of them; the window belongs to this one, whose pacer calls Loop)
+    cfg.controllers = [this, own = std::this_thread::get_id()](input::Frame& f) { if (std::this_thread::get_id() == own) Loop(); f = players_; };
     cfg.rumble = [this](u32 player, bool right, const input::Rumble& r) {
         if (req_.keyboard.player1) { if (!player) return; --player; }
         if (pads_) pads_->SetRumble(player, right, r);
@@ -528,7 +533,12 @@ void Session::Run() {
     // more than 100 ms behind (the guest is slower than the console), the gap is not made up
     auto base_wall = clock::now();
     u64 base_ticks = rt.kernel().Ticks();
-    rt.kernel().pacer = [&](u64 ticks) {
+    if (opt.core_threads) rt.kernel().pacer = [&](u64) { // emulated time is the wall clock; Run stops it when it ends
+        Loop();
+        std::lock_guard<std::mutex> l(m_);
+        return !stop_ && !suspended_ && present_error.empty();
+    };
+    else rt.kernel().pacer = [&](u64 ticks) {
         Loop();
         while (suspended_ && !stop_) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -544,7 +554,7 @@ void Session::Run() {
         else if (wall_ms > guest_ms + 100.0) { base_wall = clock::now(); base_ticks = ticks; }
         return !stop_;
     };
-    if (opt.gpu_thread) rt.kernel().idler = [&](u64 until) -> u64 { // no guest thread can run: wait for the clock, or the GPU
+    if (opt.gpu_thread && !opt.core_threads) rt.kernel().idler = [&](u64 until) -> u64 { // no guest thread can run: wait for the clock, or the GPU
         for (;;) {
             Loop();
             const u64 ticks = rt.kernel().Ticks();
@@ -556,7 +566,7 @@ void Session::Run() {
         }
     };
     while (!stop_) {
-        const auto r = rt.Run(20'000'000);
+        const auto r = rt.Run(opt.core_threads ? ~u64{0} : 20'000'000);
         if (stop_) break;
         std::string shown_error;
         { std::lock_guard<std::mutex> l(m_); shown_error = present_error; }
@@ -565,6 +575,12 @@ void Session::Run() {
         if (r.kind == kernel::RunResult::Stopped) return Fail("engine", r.message); // a NEXUS gap or a guest fault
         if (r.kind == kernel::RunResult::Deadlock) return Fail("deadlock", r.message);
         Loop();
+        while (opt.core_threads && suspended_ && !stop_) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            Loop();
+            std::lock_guard<std::mutex> l(m_);
+            last_frame_ = clock::now();
+        }
     }
     SetState("stopped");
 }

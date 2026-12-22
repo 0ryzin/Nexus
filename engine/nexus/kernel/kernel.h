@@ -8,8 +8,13 @@
 // with executed instructions at the A57's nominal clock (1020 MHz) and is read by the guest as
 // CNTVCT_EL0 (19.2 MHz). Equal-priority threads on a core are time-sliced round-robin; a higher
 // priority thread always runs first. The same inputs always give the same execution.
+//
+// With KernelOptions::core_threads each emulated core has a host thread instead (cores.cpp; design in
+// docs/stage2/THREADS.md): guest code of the four cores runs at the same time, everything in the kernel and its
+// services under one lock, and emulated time is the wall clock while Run is active.
 #pragma once
 #include "cpu/a32_interp.h"
+#include "common/host_sleep.h"
 #include "jit/jit.h"
 #include <chrono>
 #include <mutex>
@@ -40,6 +45,7 @@ constexpr u32 kMutexHasWaiters = 0x40000000; // waiter flag in a user-space mute
 struct KernelOptions {
     u64 slice_instructions = 20000;
     u64 random_seed = 0x4E455855535345ull; // svcGetInfo RandomEntropy and csrng draw from this (deterministic runs)
+    bool core_threads = false; // a host thread per emulated core, in real time (not deterministic)
     bool use_jit = false; // threads (AArch64 and AArch32) run on the NEXUS recompiler (one per process) instead of the interpreters
 };
 
@@ -104,7 +110,8 @@ public:
     // Waits up to `time` for something posted; true if there is.
     bool WaitForPost(std::chrono::microseconds time);
     // The emulated time as other host threads may read it (up to date between slices).
-    u64 SharedTicks() const { return shared_ticks_.load(std::memory_order_relaxed); }
+    u64 SharedTicks() const { return opt_.core_threads ? WallTicks() : shared_ticks_.load(std::memory_order_relaxed); }
+    bool core_threads() const { return opt_.core_threads; }
     // Called first when the kernel goes away, to stop host threads that use it.
     void AtShutdown(std::function<void()> fn) { at_shutdown_.push_back(std::move(fn)); }
     // With a host thread that posts: called instead of jumping to `until` (19.2 MHz ticks) when no guest
@@ -112,7 +119,8 @@ public:
     // it is then (at most `until`).
     std::function<u64(u64 until)> idler;
     void Trace(std::string_view s) { if (on_trace) on_trace(s); }
-    // Called by Run after each scheduling round with the emulated time (19.2 MHz ticks): hosts
+    // With core_threads: called about every millisecond on the thread that called Run, inside the kernel's lock; it
+    // must not wait. Otherwise: called by Run after each scheduling round with the emulated time (19.2 MHz ticks): hosts
     // that run in real time sleep here while emulated time is ahead of the wall clock. Returning
     // false ends this Run (RunResult::InstructionLimit), so a host can stop or pause a session.
     std::function<bool(u64 ticks)> pacer;
@@ -122,7 +130,7 @@ private:
     struct CoreRunner;
 
     // scheduling
-    void Requeue(Thread& t) { t.enqueue_seq = ++seq_; }  // to the back of its priority level
+    void Requeue(Thread& t) { t.enqueue_seq = ++seq_; t.turn_ticks = 0; Kick(t); }  // to the back of its priority level
     std::shared_ptr<Thread> Pick(u32 core);
     void Block(Thread& t, WaitKind kind, i64 timeout_ns);
     void Wake(Thread& t, Result r, int index = -1, bool write_result = true);
@@ -147,9 +155,39 @@ private:
     std::map<std::string, ServiceFactory> named_ports_, services_;
     std::map<const Process*, std::array<std::unique_ptr<cpu::Interpreter>, kCoreCount>> cores_;
     std::map<const Process*, std::array<std::unique_ptr<cpu::A32Interpreter>, kCoreCount>> cores32_;
-    struct JitSlot; // a process's recompiler and its memory observer (kernel.cpp)
-    std::map<const Process*, std::unique_ptr<JitSlot>> jits_;
-    jit::Jit& JitFor(Process& p);
+    struct ProcessCode; // a process's recompilers and their memory observer (kernel.cpp)
+    std::map<const Process*, std::unique_ptr<ProcessCode>> jits_;
+    jit::Jit& JitFor(Process& p, u32 core); // without core_threads the one of core 0 runs all
+
+    // ---- a host thread per core (cores.cpp) ----
+    struct Core {
+        std::shared_ptr<Thread> current;    // whose code runs (lock_)
+        std::atomic<bool> reschedule{false}; // come back into the kernel after this slice
+        std::atomic<bool> idle{false};
+        HostSleeper sleep;
+    };
+    std::array<Core, kCoreCount> host_cores_;
+    std::mutex lock_;                       // the kernel's: everything but guest code
+    std::atomic<bool> halt_{false};         // this Run ends
+    std::atomic<u64> next_deadline_{~0ull}; // no later than the first deadline or timer
+    std::atomic<u64> ran_{0};               // guest instructions in this Run
+    RunResult result_;                      // why it ends (lock_)
+    std::atomic<u64> clock_base_{0};        // emulated ticks when this Run started
+    std::atomic<i64> clock_start_{-1};      // the wall clock's nanoseconds then; -1: stopped
+    u64 WallTicks() const;
+    RunResult RunCores(u64 max_instructions);
+    void CoreMain(u32 core, u64 max_instructions);
+    void Poke(u32 core);                    // from any thread: the core looks at the kernel again soon
+    void PokeAfter(u32 core) { host_cores_[core].reschedule = true; pokes_ |= 1u << core; } // the same, once lock_ is free (lock_)
+    void Enter();                           // takes lock_
+    void Leave();                           // gives it up, then wakes the cores that PokeAfter named
+    u32 pokes_ = 0;                         // (lock_)
+    void Kick(Thread& t);                   // `t` may run: wakes or interrupts a core for it
+    void KickAll();
+    void Halt(RunResult::Kind kind, std::string message); // (lock_)
+    std::shared_ptr<Thread> PickForCore(u32 core);
+    bool Stuck();                           // nothing can wake any thread any more (lock_; all cores idle)
+    void WaitUntilOffCore(Thread& t);       // gives lock_ up meanwhile
     struct HostTimer { u64 next, period; std::function<void()> fn; };
     std::vector<HostTimer> timers_;
     void FireTimers(u64 now);

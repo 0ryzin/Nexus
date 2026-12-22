@@ -412,7 +412,7 @@ HaltInfo A32Exec::Thumb32() {
                     u32 v;
                     if (const auto f = m.Read(a, &v, 4); f != MemFault::None) return Fault(f, a, Access::Read);
                     W(rt, v);
-                    s.excl_valid = true; s.excl_addr = a; s.excl_size = 4;
+                    s.excl_valid = true; s.excl_addr = a; s.excl_size = 4; s.excl_value[0] = v;
                     return Ok("ldrex");
                 }
                 const unsigned rd = r2;
@@ -420,12 +420,11 @@ HaltInfo A32Exec::Thumb32() {
                 if (!exec) return Ok("strex");
                 const u32 a = R(rn) + off;
                 if (a & 3) return Fault(MemFault::Alignment, a, Access::Write);
-                const bool pass = s.excl_valid && s.excl_addr == a && s.excl_size == 4;
+                bool pass = s.excl_valid && s.excl_addr == a && s.excl_size == 4;
                 s.excl_valid = false;
-                if (!pass) { W(rd, 1); return Ok("strex"); }
                 const u32 v = R(rt);
-                if (const auto f = m.Write(a, &v, 4); f != MemFault::None) return Fault(f, a, Access::Write);
-                W(rd, 0);
+                if (pass) if (const auto f = m.CompareExchange(a, s.excl_value, &v, 4, pass); f != MemFault::None) return Fault(f, a, Access::Write);
+                W(rd, pass ? 0 : 1);
                 return Ok("strex");
             }
             if ((o1 & 2) || (o2 & 2)) { // LDRD / STRD (immediate, and literal)
@@ -489,7 +488,7 @@ HaltInfo A32Exec::Thumb32() {
                 std::memcpy(&v, buf, nb);
                 W(rt, static_cast<u32>(v));
                 if (sz == 3) W(r2, static_cast<u32>(v >> 32));
-                if (exclusive) { s.excl_valid = true; s.excl_addr = a; s.excl_size = static_cast<u8>(nb); }
+                if (exclusive) { s.excl_valid = true; s.excl_addr = a; s.excl_size = static_cast<u8>(nb); s.excl_value[0] = v; }
                 return Ok(name);
             }
             const unsigned rd = r0;
@@ -502,12 +501,14 @@ HaltInfo A32Exec::Thumb32() {
             if (a & (nb - 1)) return Fault(MemFault::Alignment, a, Access::Write);
             const u64 v = sz == 3 ? (u64{R(r2)} << 32) | R(rt) : R(rt);
             if (exclusive) {
-                const bool pass = s.excl_valid && s.excl_addr == a && s.excl_size == nb;
+                bool pass = s.excl_valid && s.excl_addr == a && s.excl_size == nb;
                 s.excl_valid = false;
-                if (!pass) { W(rd, 1); return Ok(name); }
+                if (pass) if (const auto f = m.CompareExchange(a, s.excl_value, &v, nb, pass); f != MemFault::None) return Fault(f, a, Access::Write);
+                W(rd, pass ? 0 : 1);
+                return Ok(name);
             }
             if (const auto f = m.Write(a, &v, nb); f != MemFault::None) return Fault(f, a, Access::Write);
-            if (exclusive) W(rd, 0);
+            HostFence(); // STL, before a later LDA
             return Ok(name);
         }
         if ((op2 & 0x60) == 0x20) { // data processing (shifted register) (A6.3.11)
@@ -615,8 +616,8 @@ HaltInfo A32Exec::Thumb32() {
                 const unsigned o = (h2 >> 4) & 15;
                 if ((h1 & 0xF) != 0xF || (h2 & 0x2F00) != 0x0F00) return Unpred();
                 if (o == 2) { if ((h2 & 15) != 15) return Unpred(); if (exec) s.excl_valid = false; return Ok("clrex"); }
-                if (o == 4) return Ok("dsb");
-                if (o == 5) return Ok("dmb");
+                if (o == 4) { if (exec) HostFence(); return Ok("dsb"); }
+                if (o == 5) { if (exec) HostFence(); return Ok("dmb"); }
                 if (o == 6) return Ok("isb");
                 return Undef();
             }

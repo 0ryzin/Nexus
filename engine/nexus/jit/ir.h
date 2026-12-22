@@ -48,15 +48,17 @@ enum class Opc : u8 {
     // memory: may fault (the block exits with the fault at the current GuestInst)
     Load,       // aux = log2 size (0..3), a = address; zero-extended
     Store,      // aux = log2 size, a = address, b = value
-    StoreIf,    // as Store when c is not 0, else nothing
+    StoreExcl,  // I64: when c is not 0, stores b at a if memory still holds what the monitor read (in one step), and says 1; else 0
     LoadV,      // aux = V register, or 32 / 33: a temporary of the context; a = address of 16 bytes, all or nothing
     StoreV,     // aux = V register; a = address of 16 bytes
     MoveV,      // aux = V register, imm = temporary 32 or 33
     // state that is not a general register
     GetSpecial, // aux: 0 TPIDR_EL0, 1 TPIDRRO_EL0
-    SetExcl,    // the exclusive monitor: aux = access size in bytes, a = address
+    SetExcl,    // the exclusive monitor: aux = access size in bytes, a = address, b = the value read
     ClearExcl,
     ExclHolds,  // I1: the monitor holds address a and size aux
+    Fence,      // aux: kFenceLoads (earlier loads before what follows), kFenceStores, kFenceFull, or kFenceWeak: a full
+                // one that only hosts with weaker ordering than x86-64 need
     // the current guest instruction, a floating-point or SIMD one, run by host SIMD code (simd.h); its V registers
     // are read and written in the State. imm as for Interp, which it becomes for inputs the host treats differently
     Simd,
@@ -67,6 +69,8 @@ enum class Opc : u8 {
                 // Block::decoded (its decoded form), or 0 to fetch and decode it again
     Exit,       // end of block: SetPC has been done; aux = 0 normal
 };
+
+enum FenceKind : u8 { kFenceLoads = 1, kFenceStores = 2, kFenceFull = 3, kFenceWeak = 4 };
 
 struct Inst {
     Opc op;

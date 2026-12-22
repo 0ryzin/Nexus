@@ -21,7 +21,7 @@ are never overwritten. No public release, no tag, no change to `main` without ex
 
 ## Current phase
 
-A thread per emulated core, then the remaining GPU items (list items 6 and 1 below).
+The remaining GPU items (list item 1 below).
 
 ## Latest verified commit
 
@@ -50,6 +50,7 @@ job green, `arm64` included.
 | Floating point and SIMD on the host's unit | `jit_check --simd`: 3.4 million random instructions on x86-64, 1.7 million on the simulated ARM64 host |
 | Render targets stay on the device: guest memory watches and holds pages, targets are copied to textures without passing through it; draws share render passes and buffers | `test_vk_residency` (random work against plain memory, 34 seeds, no difference), `test_vk_renderer` in both kinds of memory, `test_memory`, `test_jit`; lavapipe only |
 | The GPU on its own thread (default when NEXUS runs a game) | `ipc_vs_libnx_gpu_thread`, `vk_residency_thread`, ThreadSanitizer on both with no report in NEXUS code; the real application 13 checks; lavapipe only |
+| A host thread per emulated core (default with four host processors or more) | `smp_test` 19 checks and the kernel test in both schedulers, `test_cores`, the engine tests and the real application with it; ThreadSanitizer without a report in NEXUS code; two host processors only |
 | ARM64 host back end of the recompiler | encoder against LLVM (90,000 forms), `test_jit --a64-host`, `jit_check --a64-host` (200,000 random programs), on the ARM64 CI runner's processor |
 | SVCs: memory attributes, physical memory, resource limits, thread activity and context, transfer memory, user-buffer requests | guest program, 71 checks in every mode |
 | Engine library `nexus_engine` (ABI v2), session thread, keyboard input, real-time pacing | `test_engine_abi` (CI under Xvfb) |
@@ -76,7 +77,7 @@ job green, `arm64` included.
      Linux CI). This still needs a check that System V, W^X and invalidation are covered by tests.
    - (ARM64 host back end: done, see Completed.)
    - Speed: (linked blocks and better x86-64 code: done, 5x in the integer loops; native floating point
-     and SIMD: done, 25x in that loop.) A thread for the GPU: done. A thread per emulated core. Figures from software and from hardware kept apart.
+     and SIMD: done, 25x in that loop.) A thread for the GPU, one per emulated core: done. Figures from software and from hardware kept apart.
 7. Cross-platform integration checks.
 8. Coordinated automated validation; the readiness checklist (brief section 10, items 1-13).
 9. The private 0.9.14 build as drafts, with install and update notes and known issues.
@@ -92,7 +93,7 @@ job green, `arm64` included.
   interface in Chrome.
 - **On a Wayland-only desktop** (no XWayland) the game would open a window of its own; everywhere else it is
   inside NEXUS.
-- **Speed.** One host thread runs all four emulated cores (the GPU has its own). The recompiler itself is fast in small
+- **Speed.** The threads were only run on two host processors. The recompiler itself is fast in small
   loops (PERFORMANCE.md); what a commercial game needs is not known.
 
 ## Blockers
@@ -121,6 +122,5 @@ None known. (The `arm64` crash since `6d2a4b2` was a decoder error, fixed in `cc
 
 ## Next exact actions
 
-1. A host thread per emulated core (docs/stage2/THREADS.md, last section); the deterministic mode stays for tests.
-2. RENDERER.md "Refused for now", one by one; more deko3d tests; a long-run stability test; pipelines prepared at boot.
-3. The rest of the list above, the readiness checklist, then the private build.
+1. RENDERER.md "Refused for now", one by one; more deko3d tests; a long-run stability test; pipelines prepared at boot.
+2. The rest of the list above, the readiness checklist, then the private build.

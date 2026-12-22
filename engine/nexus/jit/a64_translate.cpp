@@ -71,6 +71,7 @@ struct Tr {
     void LoadV(u32 addr, unsigned r) { Inst x{Opc::LoadV}; x.aux = static_cast<u8>(r); x.a = addr; b.Emit(x); }
     void StoreV(u32 addr, unsigned r) { Inst x{Opc::StoreV}; x.aux = static_cast<u8>(r); x.a = addr; b.Emit(x); }
     void MoveV(unsigned r, unsigned from) { Inst x{Opc::MoveV}; x.aux = static_cast<u8>(r); x.imm = from; b.Emit(x); }
+    void Fence(u8 kind) { Inst x{Opc::Fence}; x.aux = kind; b.Emit(x); }
     void Store(u32 addr, unsigned log2, u32 v) { Inst x{Opc::Store}; x.aux = static_cast<u8>(log2); x.a = addr; x.b = v; b.Emit(x); }
 };
 
@@ -288,19 +289,29 @@ Result TranslateOne(Tr& t, const cpu::Inst& i) {
     }
     case Op::LoadStoreExcl: {
         if (i.sub) return Result::Fallback; // pairs
+        const bool acquire_release = i.raw >> 15 & 1; // LDAR, LDAXR, STLR, STLXR
         const u32 addr = t.XSP(i.rn);
         if (i.load) {
-            t.SetX(i.rd, t.Load(addr, i.size));
-            if (!(i.opc & 4)) { Inst x{Opc::SetExcl}; x.a = addr; x.aux = static_cast<u8>(1u << i.size); t.b.Emit(x); }
+            const u32 v = t.Load(addr, i.size);
+            if (!(i.opc & 4)) { Inst x{Opc::SetExcl}; x.a = addr; x.b = v; x.aux = static_cast<u8>(1u << i.size); t.b.Emit(x); }
+            t.SetX(i.rd, v);
+            if (acquire_release) t.Fence(kFenceLoads);
             return Result::Continue;
         }
-        if (i.opc & 4) { t.Store(addr, i.size, t.X(i.rd)); return Result::Continue; } // STLR
+        if (i.opc & 4) { // STLR: after everything before it, and before a later LDAR
+            t.Fence(kFenceWeak);
+            t.Store(addr, i.size, t.X(i.rd));
+            t.Fence(kFenceFull);
+            return Result::Continue;
+        }
         Inst h{Opc::ExclHolds, Ty::I1}; h.a = addr; h.aux = static_cast<u8>(1u << i.size);
         const u32 ok = t.b.Emit(h);
-        Inst s{Opc::StoreIf}; s.aux = i.size; s.a = addr; s.b = t.X(i.rd); s.c = ok;
-        t.b.Emit(s);
+        if (acquire_release) t.Fence(kFenceWeak);
+        Inst s{Opc::StoreExcl, Ty::I64}; s.aux = i.size; s.a = addr; s.b = t.X(i.rd); s.c = ok;
+        const u32 stored = t.b.Emit(s);
         t.b.Emit(Inst{Opc::ClearExcl});
-        t.SetX(i.rm, t.Op2(Opc::Xor, Ty::I64, ok, t.C(1)));
+        t.SetX(i.rm, t.Op2(Opc::Xor, Ty::I64, stored, t.C(1)));
+        if (acquire_release) t.Fence(kFenceWeak);
         return Result::Continue;
     }
     case Op::ClearExcl: t.b.Emit(Inst{Opc::ClearExcl}); return Result::Continue;
@@ -378,8 +389,13 @@ Result TranslateOne(Tr& t, const cpu::Inst& i) {
         t.Exit();
         return Result::EndBlock;
     }
-    case Op::Hint:
-    case Op::Barrier: return Result::Continue;
+    case Op::Hint: return Result::Continue;
+    case Op::Barrier: {
+        const u32 op = i.raw >> 5 & 7, domain = i.raw >> 8 & 3; // DSB 4, DMB 5, ISB 6
+        if (op == 6) { t.SetPC(t.C(t.pc + 4)); t.Exit(); return Result::EndBlock; } // what follows is fetched again
+        t.Fence(domain == 1 ? kFenceLoads : domain == 2 ? kFenceStores : kFenceFull);
+        return Result::Continue;
+    }
     case Op::LoadLiteral: {
         if (i.vec) {
             const u32 at = t.C(t.pc + static_cast<u64>(i.imm));

@@ -166,6 +166,7 @@ public:
     // ---- access (CPU, services) ----
     MemFault Read(u64 addr, void* dst, size_t n, Access kind = Access::Read) override;
     MemFault Write(u64 addr, const void* src, size_t n) override;
+    MemFault CompareExchange(u64 addr, const void* expected, const void* desired, size_t n, bool& stored) override;
     u8* HostPage(u64 page, bool write) override; // valid until Unmap/Protect, which notify observers
     // The host-backed runs (contiguous pages of one block), for devices that use guest memory in place.
     bool HostRuns(u64 addr, u64 size, std::vector<HostRun>& out) override;
@@ -207,7 +208,10 @@ private:
     bool PrevMapped(u64 from_pn, u64& out_pn) const;  // last mapped page <= from_pn
     // Lets go of held pages in [addr, addr+size) (their holder writes its bytes back first).
     void Release(u64 addr, u64 size);
-    MemFault Transfer(u64 addr, void* host, size_t n, Access kind, bool is_write);
+    // Copies, or with `expected` stores only over those bytes (`stored`: whether it did).
+    MemFault Transfer(u64 addr, void* host, size_t n, Access kind, bool is_write, const void* expected = nullptr, bool* stored = nullptr);
+    // Waits until no emulated core uses a host address it had before a change of the mappings.
+    static void Settle() { GuestCore::WaitForAll(GuestAccessEpoch().fetch_add(1) + 1); }
 
     unsigned bits_;
     unsigned levels_;

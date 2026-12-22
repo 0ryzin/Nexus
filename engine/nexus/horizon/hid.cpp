@@ -102,7 +102,8 @@ struct HidState {
     bool timer = false;
 
     u8* mem() { return shm->block->data(); }
-    template <typename T> void Put(u64 off, T v) { std::memcpy(mem() + off, &v, sizeof v); }
+    // Applications read this memory while it changes, on other cores: each value is stored whole, in program order.
+    template <typename T> void Put(u64 off, T v) { HostStore(mem() + off, &v, sizeof v); }
     static u64 EntryAt(u32 i) { return L::kNpad + L::kNpadEntrySize * i; }
 
     static int IndexOf(u32 id) { return id <= 7 ? static_cast<int>(id) : id == 0x20 ? 8 : id == 0x10 ? 9 : -1; }
@@ -197,18 +198,22 @@ struct HidState {
         for (u32 k = 0; k < 6; ++k) Put<u64>(e + L::kSixAxisLifos + k * L::kSixAxisLifoSize + 8, L::kLifoEntries);
     }
 
-    // Starts a new sample of a lifo and returns where its state goes; Close makes it the newest.
+    // Starts a new sample of a lifo and returns where its state goes; Close makes it the newest. A reader takes a
+    // state if its storage's sampling number is the same before and after: it is none while the state changes.
     u64 Slot(u64 lifo, u64 state_size) {
         u64 tail;
         std::memcpy(&tail, mem() + lifo + 16, 8);
-        return lifo + L::kLifoHeaderSize + state_size * ((tail + 1) % L::kLifoEntries) + 8;
+        const u64 storage = lifo + L::kLifoHeaderSize + state_size * ((tail + 1) % L::kLifoEntries);
+        Put<u64>(storage, ~u64{0});
+        HostFence();
+        return storage + 8;
     }
     void Close(u64 lifo, u64 state_size, u64 number) {
         u64 tail, count;
         std::memcpy(&tail, mem() + lifo + 16, 8);
         std::memcpy(&count, mem() + lifo + 24, 8);
         tail = (tail + 1) % L::kLifoEntries;
-        Put<u64>(lifo + L::kLifoHeaderSize + state_size * tail, number); // the storage's sampling number last (readers compare the two)
+        Put<u64>(lifo + L::kLifoHeaderSize + state_size * tail, number);
         Put<u64>(lifo + 16, tail);
         Put<u64>(lifo + 24, std::min<u64>(count + 1, L::kLifoEntries));
     }

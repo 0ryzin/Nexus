@@ -177,9 +177,15 @@ Result AddressSpace::Unmap(u64 addr, u64 size) {
         const Page* p = Lookup(first + i);
         if (!p || !p->block) return Result::NotMapped;
     }
-    for (u64 i = 0; i < count; ++i) ClearPage(first + i);
+    std::vector<BlockPtr> blocks; // kept until no core can write to them any more
+    for (u64 i = 0; i < count; ++i) {
+        const BlockPtr& b = Lookup(first + i)->block;
+        if (blocks.empty() || blocks.back() != b) blocks.push_back(b);
+        ClearPage(first + i);
+    }
     generation_.store(NextMapGeneration(), std::memory_order_release);
     lk.unlock();
+    Settle();
     NotifyWrite(addr, size); // the range's contents changed (for observers such as a code cache)
     return Result::Ok;
 }
@@ -195,6 +201,7 @@ Result AddressSpace::Protect(u64 addr, u64 size, u8 perm) {
     }
     for (u64 i = 0; i < count; ++i) Lookup(first + i)->perm = perm & 7;
     lk.unlock();
+    Settle();
     NotifyWrite(addr, size); // permissions changed: translated code from this range must be re-checked
     return Result::Ok;
 }
@@ -400,7 +407,7 @@ void AddressSpace::BeforeHostAccess(u64 addr, u64 size, bool write) {
             if (MemoryBlock::Track* t = p->block->track()) MemoryBlock::Written(*t, p->offset >> kPageShift);
 }
 
-MemFault AddressSpace::Transfer(u64 addr, void* host, size_t n, Access kind, bool is_write) {
+MemFault AddressSpace::Transfer(u64 addr, void* host, size_t n, Access kind, bool is_write, const void* expected, bool* stored) {
     if (n == 0) return MemFault::None;
     const u8 need = NeedBit(kind);
     std::shared_lock<RwLock> lk(lock_);
@@ -439,11 +446,13 @@ again:
         const size_t chunk = std::min<u64>(left, kPageSize - (cur & kPageMask));
         u8* g = p->block->data() + p->offset + (cur & kPageMask);
         if (is_write) {
-            std::memcpy(g, h, chunk);
+            if (expected) { // (aligned, so in one page)
+                if (!(*stored = HostCas(g, expected, h, chunk))) return MemFault::None;
+            } else HostStore(g, h, chunk);
             std::atomic_thread_fence(std::memory_order_seq_cst); // (MemoryBlock::Written)
             if (MemoryBlock::Track* t = p->block->track()) MemoryBlock::Written(*t, p->offset >> kPageShift);
         } else {
-            std::memcpy(h, g, chunk);
+            HostLoad(h, g, chunk);
         }
         cur += chunk; h += chunk; left -= chunk;
     }
@@ -457,6 +466,14 @@ MemFault AddressSpace::Read(u64 addr, void* dst, size_t n, Access kind) {
 MemFault AddressSpace::Write(u64 addr, const void* src, size_t n) {
     const MemFault f = Transfer(addr, const_cast<void*>(src), n, Access::Write, true);
     if (f == MemFault::None && n) NotifyWrite(addr, n);
+    return f;
+}
+
+MemFault AddressSpace::CompareExchange(u64 addr, const void* expected, const void* desired, size_t n, bool& stored) {
+    stored = false;
+    if (addr & (n - 1)) return MemFault::Alignment;
+    const MemFault f = Transfer(addr, const_cast<void*>(desired), n, Access::Write, true, expected, &stored);
+    if (stored) NotifyWrite(addr, n);
     return f;
 }
 
