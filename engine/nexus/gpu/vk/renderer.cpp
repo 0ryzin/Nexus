@@ -208,7 +208,6 @@ void UnsupportedState(const u32* regs, std::vector<std::string>& notices) {
         {0x0DF8, 0x1FFFF, 0, "a window offset (SET_WINDOW_OFFSET_X)"},
         {0x0DFC, 0x3FFFF, 0, "a window offset (SET_WINDOW_OFFSET_Y)"},
         {0x0F40, 1, 0, "constant colour rendering (SET_CONSTANT_COLOR_RENDERING)"},
-        {0x0F90, 1, 0, "SET_SINGLE_CT_WRITE_CONTROL"},
         {0x113C, 3, 0, "filling through a triangle (SET_FILL_VIA_TRIANGLE)"},
         {0x11F0, 1, 0, "target layers offset by the viewport (SET_OFFSET_RENDER_TARGET_INDEX)"},
         {0x1354, 1, 0, "a colour key (SET_GLOBAL_COLOR_KEY)"},
@@ -574,7 +573,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     for (const ColorSurface& target : surf.colors) {
         const u32 k = target.location;
         auto mask = [&](u32 i) {
-            const u32 w = reg(0x1A00 + 4 * i);
+            const u32 w = reg(0x1A00 + 4 * (reg(0x0F90) & 1 ? 0 : i)) /* SET_SINGLE_CT_WRITE_CONTROL: the first for all */;
             return VkColorComponentFlags((w & 1 ? VK_COLOR_COMPONENT_R_BIT : 0) | (w & 0x10 ? VK_COLOR_COMPONENT_G_BIT : 0) |
                                          (w & 0x100 ? VK_COLOR_COMPONENT_B_BIT : 0) | (w & 0x1000 ? VK_COLOR_COMPONENT_A_BIT : 0));
         };
@@ -1050,6 +1049,25 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     for (u32 j : slots)
         for (u32 i = 0; i < 18; ++i)
             if (d.stages[j].shader->cbufs_used >> i & 1) cbufs.push_back({j * 18 + i, VkStage(d.stages[j].stage), &d.stages[j].cbufs[i], d.stages[j].shader->cbuf_bytes[i]});
+
+    // diagnostics: NEXUS_DRAW_DUMP=n prints the programs and constants of the first n draws, for tools/shader_dump
+    static std::atomic<int> dump{[] { const char* e = std::getenv("NEXUS_DRAW_DUMP"); return e ? std::atoi(e) : 0; }()};
+    if (dump > 0 && dump-- > 0) {
+        for (u32 j : slots) {
+            const auto& g = d.stages[j].shader->guest;
+            std::fprintf(stderr, "[draw] stage %u program %zu bytes:", j, g.size());
+            for (size_t k = 0; k + 8 <= g.size(); k += 8) { u64 w; std::memcpy(&w, &g[k], 8); std::fprintf(stderr, " %016llx", static_cast<unsigned long long>(w)); }
+            std::fprintf(stderr, "\n");
+        }
+        for (const Cbuf& c : cbufs) {
+            std::vector<u32> w(std::min<u32>({c.bytes, c.b->size, 0x400}) / 4);
+            if (!w.empty() && !as.Read(c.b->address, w.data(), w.size() * 4)) w.clear();
+            while (!w.empty() && !w.back()) w.pop_back();
+            std::fprintf(stderr, "[draw] constants %u.%u (%u of %u bytes):", c.binding / 18, c.binding % 18, c.bytes, c.b->size);
+            for (u32 x : w) std::fprintf(stderr, " %x", x);
+            std::fprintf(stderr, "\n");
+        }
+    }
 
     // ---- textures and samplers: handle -> TIC and TSC indices -> descriptors -> plans ----
     TextureSet texset(dev_, surfaces_.copier(), texture_cache_on_ ? &textures_ : nullptr, &surfaces_, as.id());
