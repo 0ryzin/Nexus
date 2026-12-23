@@ -10,7 +10,12 @@ Nothing here is linked into the NEXUS Engine or runs a game.
 
 - **NEXUS's own engine follows the user and the console settings chosen in NEXUS.** Docked or handheld, language, region
   and the profile's name and identity were ignored before; a game's save now belongs to the user who plays.
-  V-Sync, aspect ratio, unsmoothed scaling, anisotropic filtering and the speed limit work too.
+  V-Sync, aspect ratio, unsmoothed scaling, anisotropic filtering, the speed limit, mono, mute and the user's picture
+  work too, and a volume above 100% is limited instead of cut off.
+- **Dead zones, calibration, trigger point and vibration strength for each controller** (Controllers, "Sticks and vibration…"), with
+  a live picture of what games get. For NEXUS's own engine only. Checked with simulated controllers.
+- **Games that show 30 pictures a second no longer stop on NEXUS's own engine**, nor games that make their window anew or
+  count their own graphics work, as the console's graphics library does. Found by reading; no game has been run yet.
 - **NEXUS's own engine works in every desktop language.** With a language that writes 59,9 for 59.9, NEXUS's Linux window could
   not read the engine's state.
 - **Games on NEXUS's own engine now appear inside the NEXUS window** (Windows and Linux/X11) instead of a

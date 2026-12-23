@@ -222,7 +222,7 @@ jobs:
           NEXUS_AUDIO=none NEXUS_REQUIRE_DISPLAY=1 xvfb-run -a -s "-screen 0 1280x720x24" build/test_engine_abi
           # only the interface is exported
           nm -D --defined-only build/nexus_engine.so | awk '{print $3}' | grep -v '^_' | sort | tee exports.txt
-          test "$(grep -c '^nexus_engine_' exports.txt)" -eq 16
+          test "$(grep -c '^nexus_engine_' exports.txt)" -eq 18
       - name: A game inside the NEXUS window (Xvfb, lavapipe; the screen's own pixels)
         run: |
           export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)

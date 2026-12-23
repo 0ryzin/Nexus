@@ -59,6 +59,15 @@ static void AddressSpaceTests() {
     const u64 free_map = g.Map(cpu, 0x10040000, 0x3000, 0x1000, 0, false, 0);
     CHECK(free_map >= 0x1000000 && free_map < 0x100000000, "non-fixed small-page mapping in the small region");
     CHECK(g.Unmap(free_map) && g.Reserve(0x3000, 0x1000, 0, true, free_map) == free_map, "unmapping a free mapping releases its range");
+    { // a part of a mapping with another kind (MAP_BUFFER_EX, modify)
+        const u64 m = g.Map(cpu, 0x10040000, 0x4000, 0x1000, 0, false, 0);
+        u64 at = 0;
+        CHECK(m && g.SetKind(m, 0x1000, 0x2000, 0xFE) && g.Find(m)->kind == 0 && g.Find(m + 0x1000)->kind == 0xFE && g.Find(m + 0x2FFF, &at)->kind == 0xFE && at == m + 0x1000 && g.Find(m + 0x3000)->kind == 0, "the middle has the new kind");
+        CHECK(g.Write(m + 0xF80, pattern, sizeof pattern) && g.Read(m + 0xF80, back, sizeof back) && !std::memcmp(back, pattern, sizeof back), "and the memory is the same");
+        CHECK(g.SetKind(m, 0, 0x4000, 0xDB) && g.Find(m)->kind == 0xDB && g.Find(m + 0x3000)->kind == 0xDB, "the whole again");
+        CHECK(!g.SetKind(m, 0x3000, 0x2000, 0) && !g.SetKind(m, ~u64{0xFFF}, 0x1000, 0) && !g.SetKind(m + 0x1000, 0, 0x1000, 0) && !g.SetKind(m, 0x80, 0x1000, 0), "not outside it, nor a part of a part");
+        CHECK(!g.Unmap(m + 0x1000) && g.Unmap(m) && !g.Find(m) && !g.Find(m + 0x1000) && !g.Find(m + 0x3FFF), "unmapped as one");
+    }
     CHECK(g.Unreserve(r, 0x40000) && !g.Find(r), "unreserving removes the mappings inside");
 }
 

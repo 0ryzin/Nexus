@@ -38,8 +38,9 @@ public:
     Sink& sink() { return *sink_; }
     // The host's volume over the whole mix (0..2; the NEXUS app's 0-200 %), applied before clamping.
     void set_gain(float g) { gain_ = g < 0 ? 0 : g > 2 ? 2 : g; }
+    void set_mono(bool on) { mono_ = on; } // both speakers get the middle of left and right
     u64 frames_mixed() const { return mixed_; }
-    u64 clipped() const { return clipped_; } // samples clamped to the 16-bit range
+    u64 clipped() const { return clipped_; } // samples over the 16-bit range: clamped, or with a gain above 1 rounded off (Limit)
 
 private:
     std::unique_ptr<Sink> sink_;
@@ -47,6 +48,7 @@ private:
     std::vector<i32> acc_;
     std::vector<i16> out_;
     bool started_ = false;
+    std::atomic<bool> mono_{false};
     std::atomic<float> gain_{1.0f}; // set from the host's thread
     u64 mixed_ = 0, clipped_ = 0;
 };

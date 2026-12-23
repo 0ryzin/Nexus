@@ -26,6 +26,7 @@ type dllEngine struct {
 	room, roomStatus                                                 *syscall.Proc // engine patch 0068 (optional)
 	setControllers                                                   *syscall.Proc // engine patch 0050 (optional)
 	dialog, dialogAnswer                                             *syscall.Proc // the independent engine (optional)
+	setPadFeel, padLive                                              *syscall.Proc // the independent engine (optional)
 }
 
 func loadEngineHost(dir string) (EngineHost, error) {
@@ -58,6 +59,8 @@ func loadEngineHost(dir string) (EngineHost, error) {
 	e.setControllers, _ = d.FindProc("nexus_engine_set_controllers")
 	e.dialog, _ = d.FindProc("nexus_engine_dialog")
 	e.dialogAnswer, _ = d.FindProc("nexus_engine_dialog_answer")
+	e.setPadFeel, _ = d.FindProc("nexus_engine_set_pad_feel")
+	e.padLive, _ = d.FindProc("nexus_engine_pad_live")
 	e.prepare, _ = d.FindProc("nexus_engine_prepare_shaders")
 	e.prepareCancel, _ = d.FindProc("nexus_engine_prepare_cancel")
 	e.skipPrecache, _ = d.FindProc("nexus_engine_skip_precache")
@@ -188,6 +191,32 @@ func (e *dllEngine) AnswerDialog(id uint32, ok bool, text string) int {
 	r, _, _ := e.dialogAnswer.Call(uintptr(unsafe.Pointer(b)))
 	runtime.KeepAlive(b)
 	return int(int32(r))
+}
+
+func (e *dllEngine) CanPadFeel() bool { return e.setPadFeel != nil && e.padLive != nil }
+
+func (e *dllEngine) SetPadFeel(list []PadFeelFor) int {
+	b, err := syscall.BytePtrFromString(padFeelJSON(list))
+	if err != nil {
+		return -2
+	}
+	r, _, _ := e.setPadFeel.Call(uintptr(unsafe.Pointer(b)))
+	runtime.KeepAlive(b)
+	return int(int32(r))
+}
+
+func (e *dllEngine) PadLive(pad EnginePad, buzz bool) (v PadLive, ok bool) {
+	b, err := syscall.BytePtrFromString(padLiveRequest(pad, buzz))
+	if err != nil {
+		return v, false
+	}
+	buf := make([]byte, 1024)
+	r, _, _ := e.padLive.Call(uintptr(unsafe.Pointer(b)), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	runtime.KeepAlive(b)
+	if int32(r) < 0 {
+		return v, false
+	}
+	return v, json.Unmarshal([]byte(cstr(uintptr(unsafe.Pointer(&buf[0])))), &v) == nil
 }
 
 func (e *dllEngine) PrepareShaders(req PrepRequest) int {

@@ -538,7 +538,7 @@ const Pad = {
     const repeatMs = S.profile?.controls?.keyRepeatMs || 140;
     for (const p of use) {
       const b = i => !!(p.buttons[i] && (p.buttons[i].pressed || p.buttons[i].value > .6));
-      const ax = p.axes[0] || 0, ay = p.axes[1] || 0;
+      const ax = S.sticksBusy ? 0 : p.axes[0] || 0, ay = S.sticksBusy ? 0 : p.axes[1] || 0; // (padfeel.js measures them)
       this.diag(p); this.rawPrev = this.rawPrev || {}; this.rawPrev[p.index] = this.diagPress(p, this.rawPrev[p.index]);
       if (b(12) || b(13) || b(14) || b(15)) XAssist.browserSaw();
       const hat = this.hat(p) || {};
@@ -5916,6 +5916,7 @@ async function controllerList(box) {
     if (p.player !== 1) add('Make Player 1', () => setPlayers([p.key, ...chosen.filter(k => k !== p.key)]));
     if (!p.player) add('Add as next player', () => setPlayers([...chosen, p.key]));
     if (p.player) add('Stop playing', () => setPlayers(chosen.filter(k => k !== p.key)));
+    if (d.canFeel && p.connected) add('Sticks and vibration…', () => padFeelSheet(p, d.feelDefault));
     add('Configure…', () => configurePad(p));
     add('Forget', async () => {
       if (await confirmDlg(`Forget ${name}?`, 'NEXUS forgets this controller and its settings. If you connect it again it is listed as new.', 'Forget', true)) {

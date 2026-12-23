@@ -68,6 +68,7 @@ NEXUS_EXPORT int32_t nexus_engine_start(const char* json) {
     abi::JsonValue o;
     abi::Request r;
     if (!json || !abi::JsonParser::Parse(json, o) || o.type != abi::JsonValue::Object || !abi::Request::Parse(o, r)) return -2;
+    if (r.pads.feel.empty()) r.pads.feel = g_feel;
     g_looking.reset();
     g_session.reset(); // joins a finished session's thread
     g_session = std::make_unique<abi::Session>(std::move(r));

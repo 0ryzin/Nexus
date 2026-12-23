@@ -76,7 +76,8 @@ struct QueueInput { // BqBufferInput
     i64 timestamp = 0;
     i32 crop[4] = {};
     i32 scaling_mode = 0;
-    u32 transform = 0, swap_interval = 0;
+    u32 transform = 0, sticky_transform = 0, swap_interval = 0; // refreshes that the picture stays at least
+    bool async = false; // a newer picture may take its place in the queue
     u32 fence_count = 0;
     gpu::Fence fences[4] = {};
 };
@@ -100,6 +101,8 @@ struct Layer {
     Slot slots[kSlots];
     std::deque<int> queued;
     int shown = -1;
+    u64 hold_until = 0; // the refresh from which the next picture may be shown
+    u32 sticky_transform = 0;
     u64 release_seq = 0;
     i32 weak = 0, strong = 0;
     std::shared_ptr<kernel::ReadableEvent> released = std::make_shared<kernel::ReadableEvent>();
@@ -145,6 +148,12 @@ struct ViState {
         s.released_at = ++l.release_seq;
         kernel->SignalEvent(*l.released);
     }
+    // Takes a slot away from the queue and the display, which keeps its last picture.
+    static void Forget(Layer& l, int slot) {
+        std::erase(l.queued, slot);
+        if (l.shown == slot) l.shown = -1;
+        l.slots[slot] = Slot{};
+    }
     void Refresh() {
         ++frames;
         const bool idle = !gpu->threaded() || gpu->Idle(); // (asked first: without work, the fences below will not change)
@@ -153,7 +162,7 @@ struct ViState {
             if (!gpu->Run(gap)) pending_gap = gap;
         }
         for (auto& [id, l] : layers) {
-            if (l.queued.empty()) continue;
+            if (l.queued.empty() || frames < l.hold_until) continue;
             const int next = l.queued.front();
             Slot& s = l.slots[next];
             for (u32 i = 0; i < s.input.fence_count && i < 4; ++i) // the GPU work must be done first
@@ -169,6 +178,7 @@ struct ViState {
             if (l.shown >= 0) Release(l, l.shown);
             s.state = Slot::Shown;
             l.shown = next;
+            l.hold_until = frames + std::clamp(s.input.swap_interval, 1u, 60u);
             Present(l, s);
         next_layer:;
         }
@@ -323,7 +333,7 @@ bool Transact(ViState& vi, Layer& l, u32 code, const std::vector<u8>& in, std::v
         break;
     }
     case 3: { // DEQUEUE_BUFFER(async, width, height, format, usage) -> slot, has fence, fence, status
-        const i32 async = r.I32();
+        r.I32(); // asynchronous: the service blocks nobody either way; the producer waits for the release event
         const u32 width = static_cast<u32>(r.I32()), height = static_cast<u32>(r.I32());
         r.I32(); r.I32(); // format, usage: the preallocated buffers already have theirs
         if (!r.ok()) return fail("DEQUEUE_BUFFER arguments");
@@ -332,7 +342,6 @@ bool Transact(ViState& vi, Layer& l, u32 code, const std::vector<u8>& in, std::v
         for (int i = 0; i < kSlots; ++i)
             if (l.slots[i].state == Slot::Free && l.slots[i].buffer.present && (best < 0 || l.slots[i].released_at < l.slots[best].released_at)) best = i;
         if (best < 0) {
-            if (!async) return fail("DEQUEUE_BUFFER would block (no free buffer until the next refresh)");
             w.I32(-1); w.I32(0); w.I32(kWouldBlock);
             break;
         }
@@ -344,6 +353,14 @@ bool Transact(ViState& vi, Layer& l, u32 code, const std::vector<u8>& in, std::v
         w.I32(1);
         u8 fence[0x24] = {}; // the display does not write buffers, so a released buffer needs no wait
         w.Flattened(fence, sizeof fence);
+        w.I32(kNoError);
+        break;
+    }
+    case 4: { // DETACH_BUFFER(slot) -> status
+        const i32 slot = r.I32();
+        if (!r.ok()) return fail("DETACH_BUFFER arguments");
+        if (!valid_slot(slot) || l.slots[slot].state != Slot::Dequeued) { w.I32(kBadValue); break; }
+        ViState::Forget(l, slot);
         w.I32(kNoError);
         break;
     }
@@ -362,12 +379,21 @@ bool Transact(ViState& vi, Layer& l, u32 code, const std::vector<u8>& in, std::v
         std::memcpy(q.crop, f.data() + 0xC, 16);
         std::memcpy(&q.scaling_mode, f.data() + 0x1C, 4);
         std::memcpy(&q.transform, f.data() + 0x20, 4);
+        std::memcpy(&q.sticky_transform, f.data() + 0x24, 4);
+        u32 async = 0;
+        std::memcpy(&async, f.data() + 0x28, 4);
+        q.async = async != 0;
         std::memcpy(&q.swap_interval, f.data() + 0x2C, 4);
         std::memcpy(&q.fence_count, f.data() + 0x30, 4);
         if (q.fence_count > 4) return fail("QUEUE_BUFFER with more than four fences");
         std::memcpy(q.fences, f.data() + 0x34, 0x20);
-        if (q.swap_interval > 1) return fail("QUEUE_BUFFER with swap interval " + std::to_string(q.swap_interval));
+        l.sticky_transform = q.sticky_transform;
         l.slots[slot].state = Slot::Queued;
+        if (!l.queued.empty() && l.slots[l.queued.front()].input.async) { // not shown yet, and not to be waited for
+            const int old = l.queued.front();
+            l.queued.pop_front();
+            vi.Release(l, old);
+        }
         l.queued.push_back(slot);
         const BufferOutput o{kWidth, kHeight, 0, static_cast<u32>(l.PendingCount())};
         w.Write(&o, sizeof o);
@@ -387,6 +413,10 @@ bool Transact(ViState& vi, Layer& l, u32 code, const std::vector<u8>& in, std::v
         if (what == 0) w.I32(kWidth);
         else if (what == 1) w.I32(kHeight);
         else if (what == 2) w.I32(1); // PIXEL_FORMAT_RGBA_8888 (NEXUS's layer format)
+        else if (what == 3) w.I32(0); // MIN_UNDEQUEUED_BUFFERS
+        else if (what == 9) w.I32(l.queued.size() > 1); // CONSUMER_RUNNING_BEHIND
+        else if (what == 10) w.I32(0); // CONSUMER_USAGE_BITS
+        else if (what == 11) w.I32(static_cast<i32>(l.sticky_transform));
         else return fail("QUERY " + std::to_string(what));
         w.I32(kNoError);
         break;
@@ -408,8 +438,8 @@ bool Transact(ViState& vi, Layer& l, u32 code, const std::vector<u8>& in, std::v
         if (!r.ok()) return fail("DISCONNECT arguments");
         if (!l.api || api != l.api) { w.I32(kBadValue); break; }
         l.api = 0;
-        for (int s : l.queued) l.slots[s].state = Slot::Free;
-        l.queued.clear();
+        for (int s = 0; s < kSlots; ++s) ViState::Forget(l, s); // the buffers are the producer's again
+        vi.kernel->SignalEvent(*l.released);
         w.I32(kNoError);
         break;
     }
@@ -430,8 +460,8 @@ bool Transact(ViState& vi, Layer& l, u32 code, const std::vector<u8>& in, std::v
             if (b.At<u32>(0x0C) != 0xDAFFCAFF) return fail("SET_PREALLOCATED_BUFFER: NvGraphicBuffer magic missing");
         }
         Slot& s = l.slots[slot];
-        if (s.state != Slot::Free) return fail("SET_PREALLOCATED_BUFFER on a slot in use");
-        s = Slot{};
+        ViState::Forget(l, slot); // also while it is queued or shown, as when a game makes its window anew
+        vi.kernel->SignalEvent(*l.released);
         s.buffer = std::move(b);
         break;
     }

@@ -299,7 +299,8 @@ public:
 
 private:
     // {gpfifo u64 (ignored), num_entries, flags (bit0 fence_wait, bit1 fence_get, bit2 hw_format,
-    //  bit3 sync_fence, bit4 suppress_wfi, bit5 skip_buffer_refcounting), fence {id, value} inout,
+    //  bit3 sync_fence, bit4 suppress_wfi, bit5 skip_buffer_refcounting,
+    //  bit8: the commands raise the syncpoint themselves, fence.value times), fence {id, value} inout,
     //  entries[] (SUBMIT_GPFIFO) }
     u32 Submit(Io& io, bool kickoff) {
         if (!io.Need(0x18)) return NvInvalidSize;
@@ -308,9 +309,10 @@ private:
         const size_t off = kickoff ? 0 : 0x18;
         if (src.size() < off + size_t{8} * n) return NvInvalidSize;
         if (!ch.gpfifo_entries || !ch.address_space) return Gap(io, "GPFIFO submission on a channel without a GPFIFO or address space");
-        if (flags & ~0x3Fu) return Gap(io, "SUBMIT_GPFIFO flags 0x" + std::to_string(flags));
+        if (flags & ~0x13Fu) return Gap(io, "SUBMIT_GPFIFO flags " + std::to_string(flags));
         if (flags & (1u << 3)) return Gap(io, "SUBMIT_GPFIFO with sync_fence (fence file descriptors)");
         gpu::Fence wait;
+        if ((flags & 0x101u) == 0x101u) return NvBadParameter; // (the fence would be both)
         if (flags & 1u) { // fence_wait: the work waits for the fence first
             const u32 id = io.Get<u32>(0x10), value = io.Get<u32>(0x14);
             if (!s_->gpu->syncpoints.Valid(id)) return NvBadValue;
@@ -321,13 +323,12 @@ private:
         // fence_get: the driver appends one increment of the channel's syncpoint after the work; the
         // fence is the value that increment leaves.
         const bool fence = flags & 2u;
-        const u32 fence_value = fence ? s_->gpu->syncpoints.ReserveIncrements(ch.syncpoint, 1) : 0;
+        const u32 own = flags & 0x100u ? io.Get<u32>(0x14) : 0;
+        const u32 fence_value = s_->gpu->syncpoints.ReserveIncrements(ch.syncpoint, own + fence);
         std::string gap;
         if (!s_->gpu->Submit(ch, entries, fence, gap, wait)) return Gap(io, gap);
-        if (fence) {
-            io.Put<u32>(0x10, ch.syncpoint);
-            io.Put<u32>(0x14, fence_value);
-        }
+        io.Put<u32>(0x10, ch.syncpoint);
+        io.Put<u32>(0x14, fence_value);
         return NvSuccess;
     }
     std::shared_ptr<NvState> s_;
@@ -418,7 +419,7 @@ private:
         u32 page_size = io.Get<u32>(0xC);
         const u64 buffer_offset = io.Get<u64>(0x10);
         u64 size = io.Get<u64>(0x18);
-        if (flags & 0x100) return Gap(io, "MAP_BUFFER_EX with the modify flag (remapping an existing mapping)");
+        if (flags & 0x100) return as_->SetKind(io.Get<u64>(0x20), buffer_offset, size, kind) ? NvSuccess : NvBadValue; // a part of the mapping at `offset`
         if (flags & ~0x105u) return Gap(io, "MAP_BUFFER_EX flags " + std::to_string(flags));
         auto it = s_->gpu->nvmap.objects.find(handle);
         if (it == s_->gpu->nvmap.objects.end() || !it->second.allocated) return NvBadValue;

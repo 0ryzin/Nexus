@@ -984,3 +984,18 @@ Earlier fixes: see `CHANGELOG.md` and `docs/SOURCE_AUDIT.md`.
    Do not write or read numbers of an interface with `printf`, `strtod` or `strtof`.
 3. **Tested:** all engine tests; the `nexus-window` workflow runs the window with a German locale.
 4. **Recognise it:** under Linux only, with a language such as German or French, no frame rate and no loading state.
+
+## Independent engine (engine/nexus): the display queue and GPU submission refused ordinary games (23 Dec 2026)
+1. **Problem (found by comparing with Lichii's behaviour, not with a game):** the engine stopped at
+   - `QUEUE_BUFFER` with a swap interval above 1, which is how a game asks for 30 pictures a second;
+   - `SET_PREALLOCATED_BUFFER` on a slot that was queued or shown, as when a game makes its window anew;
+   - `DEQUEUE_BUFFER` without the asynchronous flag when no buffer was free;
+   - `SUBMIT_GPFIFO` / `KICKOFF_PB` with flag bit 8 (the commands raise the syncpoint themselves), which libnx sets for every
+     submission with a fence;
+   - `MAP_BUFFER_EX` with the modify flag (another kind for a part of a mapping).
+2. **Why no test saw it:** the tests' clients never used these. Earlier comparisons looked for missing *commands*, not for
+   refusals inside commands that exist. Look for `Gap(` and `fail(` when reviewing a service.
+3. **Fix:** `horizon/vi.cpp` (each picture stays for its interval; an asynchronous one gives way to a newer one;
+   DISCONNECT frees the buffers; DETACH_BUFFER), `horizon/nvdrv.cpp`, `AddressSpace::SetKind`.
+4. **Tested:** `test_ipc` (vi 79, nvdrv 106 checks, with libnx's own client code) and `test_gpu`. Not with a commercial game.
+5. **Recognise it:** the log ends with "QUEUE_BUFFER with swap interval" or "SUBMIT_GPFIFO flags".

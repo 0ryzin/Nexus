@@ -174,11 +174,13 @@ std::shared_ptr<kernel::ServiceObject> MakeProfile(std::shared_ptr<HostConfig> c
         return kReplied;
     });
     p->On(1, [base](CmifContext& c) { base(c); return kReplied; });
-    p->On(10, Returns<u32>(sizeof kAvatar));
-    p->On(11, [](CmifContext& c) {
+    p->On(10, [cfg](CmifContext& c) { c.Out<u32>(static_cast<u32>(cfg->user_image.empty() ? sizeof kAvatar : cfg->user_image.size())); return kReplied; });
+    p->On(11, [cfg](CmifContext& c) {
         size_t w = 0;
-        if (!c.WriteOutBuffer(0, kAvatar, sizeof kAvatar, &w)) return c.Gap("IProfile::LoadImage: no buffer");
-        c.Out<u32>(sizeof kAvatar);
+        const std::vector<u8>& own = cfg->user_image;
+        const size_t n = own.empty() ? sizeof kAvatar : own.size();
+        if (!c.WriteOutBuffer(0, own.empty() ? kAvatar : own.data(), n, &w)) return c.Gap("IProfile::LoadImage: no buffer");
+        c.Out<u32>(static_cast<u32>(n));
         return kReplied;
     });
     return p;
@@ -279,6 +281,10 @@ ConsoleSettings ReadConsoleSettings(const std::string& ini, HostConfig& cfg) {
     s.vsync = number("[Renderer]/use_vsync", 3, s.vsync);
     s.aspect = number("[Renderer]/aspect_ratio", 4, 0);
     s.nearest = number("[Renderer]/scaling_filter", 100, 1) == 0;
+    const u32 sound = number("[System]/sound_index", 2, 1); // 0 mono, 1 stereo, 2 surround (given out as stereo)
+    s.mono = sound == 0;
+    s.muted = number("[Audio]/audio_muted", 1, 0) != 0;
+    s.silent = number("[Audio]/output_engine", 100, 0) == 3;
     static constexpr u32 kAnisotropy[6] = {0, 0, 2, 4, 8, 16};
     s.anisotropy = kAnisotropy[number("[Renderer]/max_anisotropy", 5, 0)];
     return s;

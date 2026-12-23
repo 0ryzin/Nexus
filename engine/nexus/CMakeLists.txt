@@ -194,7 +194,7 @@ add_executable(test_vk_renderer tests/test_vk_renderer.cpp)
 target_link_libraries(test_vk_renderer PRIVATE nexus_vk nexus_memory)
 add_test(NAME vk_renderer COMMAND test_vk_renderer)
 add_test(NAME vk_renderer_prebuilt COMMAND test_vk_renderer --twice) # pipelines made before the first draw
-set_tests_properties(vk_renderer_prebuilt PROPERTIES TIMEOUT 1500)
+set_tests_properties(vk_renderer_prebuilt PROPERTIES TIMEOUT 1500 SKIP_RETURN_CODE 77)
 add_test(NAME vk_renderer_tracked COMMAND test_vk_renderer)
 set_tests_properties(vk_renderer_tracked PROPERTIES ENVIRONMENT NEXUS_TEST_TRACKED=1 SKIP_RETURN_CODE 77)
 add_executable(test_vk_residency tests/test_vk_residency.cpp)

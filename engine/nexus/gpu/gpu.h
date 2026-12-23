@@ -78,7 +78,8 @@ public:
 class AddressSpace {
 public:
     struct Region { u64 base = 0, size = 0; u32 page_size = 0; };
-    struct Mapping { u64 size = 0; std::shared_ptr<GuestMemory> memory; u64 cpu_addr = 0; u32 kind = 0; };
+    // (`whole`: at the start of what one Map made, its size; a part whose kind was changed is a mapping of its own with 0)
+    struct Mapping { u64 size = 0; std::shared_ptr<GuestMemory> memory; u64 cpu_addr = 0; u32 kind = 0; u64 whole = 0; };
 
     AddressSpace();
     ~AddressSpace();
@@ -104,6 +105,8 @@ public:
     // Maps [cpu_addr, cpu_addr+size) of `memory` at `gpu_addr` (or a free address). Returns the GPU
     // address or 0. A fixed mapping must lie inside a reservation; a free one gets its own.
     u64 Map(std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u64 size, u32 page_size, u32 kind, bool fixed, u64 gpu_addr);
+    // Gives [offset, offset + size) of the mapping at `gpu_addr` another kind; Unmap still takes the whole away.
+    bool SetKind(u64 gpu_addr, u64 offset, u64 size, u32 kind);
     bool Unmap(u64 gpu_addr);
     const Mapping* Find(u64 gpu_addr, u64* base = nullptr) const;
     // Whether the memory there is mapped with a block-linear kind (0 and 0xFD are the pitch ones).

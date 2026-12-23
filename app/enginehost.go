@@ -200,6 +200,8 @@ type EngineRequest struct {
 	// saves there, and games see the name
 	UserID   string `json:"userId,omitempty"`
 	UserName string `json:"userName,omitempty"`
+	// UserImage: their picture as the console keeps it, a JPEG of 256x256 pixels (consoleavatar.go)
+	UserImage string `json:"userImage,omitempty"`
 	// KeepGoing (independent engine): past what the engine does not have, each told once (Missing)
 	KeepGoing bool `json:"keepGoing,omitempty"`
 	// CapturePaddles (engine patch 0052): back buttons acting as the capture button

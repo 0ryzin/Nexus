@@ -33,6 +33,7 @@ static int32_t nx_call_i32_void(void* f) { return ((nx_i32_void)f)(); }
 static const char* nx_call_str_void(void* f) { return ((nx_str_void)f)(); }
 static int32_t nx_call_i32_str(void* f, const char* s) { return ((nx_i32_str)f)(s); }
 static int32_t nx_call_i32_buf(void* f, char* b, int32_t n) { return ((nx_i32_buf)f)(b, n); }
+static int32_t nx_call_i32_str_buf(void* f, const char* s, char* b, int32_t n) { return ((int32_t (*)(const char*, char*, int32_t))f)(s, b, n); }
 static int32_t nx_call_i32_i32(void* f, int32_t v) { return ((nx_i32_i32)f)(v); }
 static void nx_call_void_i32(void* f, int32_t v) { ((nx_void_i32)f)(v); }
 static void nx_call_void_void(void* f) { ((nx_void_void)f)(); }
@@ -62,6 +63,7 @@ type dlEngine struct {
 	room, roomStatus                         unsafe.Pointer // engine patch 0068 (optional)
 	setControllers                           unsafe.Pointer // engine patch 0050 (optional)
 	dialog, dialogAnswer                     unsafe.Pointer // the independent engine (optional)
+	setPadFeel, padLive                      unsafe.Pointer // the independent engine (optional)
 }
 
 // openDLEngine loads the engine library at path and checks its interface version.
@@ -99,6 +101,7 @@ func openDLEngine(path string) (*dlEngine, error) {
 	e.amiibo = sym("nexus_engine_amiibo")
 	e.setControllers = sym("nexus_engine_set_controllers")
 	e.dialog, e.dialogAnswer = sym("nexus_engine_dialog"), sym("nexus_engine_dialog_answer")
+	e.setPadFeel, e.padLive = sym("nexus_engine_set_pad_feel"), sym("nexus_engine_pad_live")
 	e.prepare = sym("nexus_engine_prepare_shaders")
 	e.prepareCancel = sym("nexus_engine_prepare_cancel")
 	e.skipPrecache = sym("nexus_engine_skip_precache")
@@ -244,6 +247,25 @@ func (e *dlEngine) SetControllers(pads []EnginePad) int {
 	cs := C.CString(string(b))
 	defer C.free(unsafe.Pointer(cs))
 	return int(C.nx_call_i32_str(e.setControllers, cs))
+}
+
+func (e *dlEngine) CanPadFeel() bool { return e.setPadFeel != nil && e.padLive != nil }
+
+func (e *dlEngine) SetPadFeel(list []PadFeelFor) int {
+	cs := C.CString(padFeelJSON(list))
+	defer C.free(unsafe.Pointer(cs))
+	return int(C.nx_call_i32_str(e.setPadFeel, cs))
+}
+
+func (e *dlEngine) PadLive(pad EnginePad, buzz bool) (v PadLive, ok bool) {
+	cs := C.CString(padLiveRequest(pad, buzz))
+	defer C.free(unsafe.Pointer(cs))
+	buf := (*C.char)(C.malloc(1024))
+	defer C.free(unsafe.Pointer(buf))
+	if C.nx_call_i32_str_buf(e.padLive, cs, buf, 1024) < 0 {
+		return v, false
+	}
+	return v, json.Unmarshal([]byte(C.GoString(buf)), &v) == nil
 }
 
 func (e *dlEngine) CanDialog() bool { return e.dialog != nil && e.dialogAnswer != nil }

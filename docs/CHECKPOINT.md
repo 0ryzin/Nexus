@@ -41,7 +41,7 @@ nobody needs in real time; changed since.)
 | Services found by comparing with Lichii: several programs per game, inline keyboard, save records, volumes, alarms and others (23 Dec) | `test_services.c` 168, `test_fsp.c`, `test_engine_game` 64 checks |
 | ETC2, 64-thread subgroups, memory kinds in copies, robust access (23 Dec) | `test_vk_renderer` 501 checks, ETC2 against SwiftShader |
 | NEXUS's settings and user reach the engine: docked, language, region, user, V-Sync, aspect, scaling filter, anisotropy, speed limit (23 Dec) | `test_content`, `test_vk_present` 58 checks, `independent_engine.py` 14 checks |
-| The same flow in NEXUS's own window, Windows (WebView2, SwiftShader) and Linux amd64 and arm64 (GTK, lavapipe) | `app/tools/uitest/native_window.py` in the `nexus-window` workflow: written, result to be read from CI |
+| The same flow in NEXUS's own window, Windows (WebView2, SwiftShader) and Linux amd64 and arm64 (GTK, lavapipe) | `app/tools/uitest/native_window.py`, `nexus-window` workflow: all three passed at `dfe5621` (software Vulkan) |
 | Address spaces of 36 bits and of 32 bits without the alias region | `guest_exefs_36`, `guest_exefs_noalias` |
 | Going on past gaps (`emulator.independentKeepGoing`, `independent/reports`) | `test_engine_game` 58, `test_gpu_cp` 64 checks, `TestLastMissingReport` |
 | Texture buffers, multisampling and resolves, layered and multi-viewport rendering, all clears, storage images | `test_vk_renderer` 242 checks; `tests/deko3d` 30 checks with the real deko3d library; lavapipe only |
@@ -79,8 +79,8 @@ nobody needs in real time; changed since.)
    - films: VP8 and H.265 (rare), interlaced H.264, `/dev/nvhost-nvjpg` (docs/stage2/VIDEO.md; H.264 and VP9 are done);
    - `mii`: conversion from and to the 3DS and stored formats (gaps); the console's own default characters;
    - rare SVCs: 0x23, 0x40-0x44, 0x4B/4C, 0x50.
-4. **Input:** done, except: a calibration page in the app (the engine learns each stick's rest position by
-   itself); keyboard bindings made in an "input profile" of the production engine for controllers.
+4. **Input:** done (per-controller dead zones, calibration, triggers and vibration since 23 Dec: `test_pads` 48 checks,
+   `pad_feel.py` 8 checks), except: keyboard bindings made in an "input profile" of the production engine for controllers.
 5. **Presentation inside NEXUS:** done for Windows and X11 (see Completed). Still to do:
    - a run in the application's own windows (GTK, WebView2): the end-to-end test uses Chrome's window.
 6. **CPU:**

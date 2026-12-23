@@ -84,6 +84,7 @@ struct HostConfig {
     // the one user account: id (two u64 halves, never all zero) and nickname
     u64 user_id[2] = {0x4E4558555345ull, 0x5245525F4E58ull};
     std::string user_nickname = "NEXUS";
+    std::vector<u8> user_image;     // a JPEG of 256x256 pixels, at most 128 KiB; empty: NEXUS's own
     bool preselect_user = true;     // offer the user as the launch's preselected account (as when the console picked it)
     // Controller input for the connected npad (HID): buttons (HidNpadButton bits) and the two
     // sticks (left x, y, right x, y; -32768..32767). Unset: connected, nothing pressed.
@@ -127,11 +128,12 @@ struct HostConfig {
 inline u64 ApplicationOf(u64 program_id) { return program_id >= 0x0100000000010000ull && !(program_id & 0xF00) ? program_id & ~u64{0xFF} : program_id; }
 // The settings of a NEXUS session file (Lichii's format, app/ini.go; names and numbers as in app/engine_options.go). Those of
 // the console go to `cfg`: [System] use_docked_mode, language_index and region_index, [Core] speed_limit. Those of the
-// picture are returned. A setting that is missing or marked as default has the application's default.
+// picture and the sound are returned. A setting that is missing or marked as default has the application's default.
 struct ConsoleSettings {
     u32 vsync = 2;      // 0 off, 1 mailbox, 2 on, 3 relaxed
     u32 aspect = 0;     // 0 the picture's own, 1 4:3, 2 21:9, 3 16:10, 4 the whole window
     bool nearest = false; // scaled without smoothing
+    bool mono = false, muted = false, silent = false; // silent: no sound device wanted
     u32 anisotropy = 0; // 0 as the game asks, else at least this for textures with mipmaps
 };
 ConsoleSettings ReadConsoleSettings(const std::string& ini, HostConfig& cfg);

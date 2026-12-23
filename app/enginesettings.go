@@ -355,7 +355,7 @@ func EngineCaps() map[string]Support {
 		case "controls.mapping":
 			sup.Note = "Buttons are set in Controllers (your layout for all games) or in a game's Controls page (its own layout)."
 		case "controls.sensitivity":
-			sup.Note = "Not adjustable from NEXUS yet; the engine's stick range and dead zone are used."
+			sup.Note = "With NEXUS's own engine: Controllers, \"Sticks and vibration…\" of each connected controller. The production engine's stick range and dead zone are fixed."
 		}
 		if !sup.Available && sup.Note == "" {
 			sup.Note = "Not supported by the NEXUS engine."

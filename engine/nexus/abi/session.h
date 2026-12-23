@@ -29,6 +29,7 @@ struct Request { // app/enginehost.go EngineRequest
     std::vector<std::string> contents; // updates and add-ons for the game
     std::string config_file;           // the session's settings; the keyboard and mouse controls are read from it
     std::string user_id, user_name;    // who plays: 32 hex digits (each user has saves of their own), the name games see
+    std::string user_image;       // the user\'s picture: a JPEG file of 256x256 pixels ("": NEXUS\'s own)
     int volume = 100;
     uintptr_t owner_window = 0;
     bool embed = false, fullscreen = false;
@@ -94,6 +95,7 @@ private:
     std::atomic<bool> stop_{false}, suspended_{false}, background_{false}, reveal_{false}, focus_{false}, shown_{false}, ready_{false};
     std::atomic<u64> frames_{0}, home_{0}, full_presses_{0}, record_{0}, shots_{0}, shot_failures_{0}, shots_wanted_{0};
     std::atomic<int> volume_{100};
+    bool muted_ = false; // by the user's settings, whatever the volume (m_ held)
     std::atomic<uintptr_t> native_{0};
     std::atomic<bool> embedded_{false}, fullscreen_{false};
     std::atomic<u32> asked_min_{0}, asked_max_{0}, asks_{0};

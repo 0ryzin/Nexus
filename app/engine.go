@@ -528,6 +528,9 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 		RevealOnRequest: true, RevealTimeoutMs: 1500, Controllers: e.app.Controllers.ForSession(pr), KeepGoing: s.Emulator.IndependentKeepGoing}
 	if pr != nil {
 		req.UserID, req.UserName = pr.PlayerID, pr.Name
+		if s.Emulator.IndependentEngine {
+			req.UserImage = e.consoleAvatar(pr)
+		}
 	}
 	if isSwitch2Title(g.TitleID) {
 		e.app.Log.Print(switch2SessionSummary(g, cfg, req.Contents))
@@ -713,6 +716,7 @@ func (e *Emulator) startEngine(host EngineHost, req EngineRequest, st RunState) 
 	if dh, ok := host.(DialogHost); ok {
 		req.Dialogs = dh.CanDialog()
 	}
+	e.app.Controllers.ApplyFeel()
 	if err := host.Start(req); err != nil {
 		return err
 	}

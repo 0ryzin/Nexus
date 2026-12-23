@@ -64,6 +64,7 @@ type KnownPad struct {
 	FirstSeen int64       `json:"firstSeen"`
 	LastSeen  int64       `json:"lastSeen"`
 	Layout    *GameLayout `json:"layout,omitempty"` // this controller's own layout (player 1)
+	Feel      *PadFeel    `json:"feel,omitempty"`   // dead zones, calibration, triggers, vibration (padfeel.go)
 }
 
 type PadView struct {
@@ -88,6 +89,8 @@ type ControllerStore struct {
 	last []PadInfo // last detection
 	at   time.Time
 	err  string
+
+	liveEnd *time.Timer // closes the controller that the calibration page had open
 }
 
 func NewControllerStore(a *App) *ControllerStore {

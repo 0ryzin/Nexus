@@ -90,6 +90,18 @@ int main() {
         out.clear();
         cs->Take(out);
         CHECK(out.size() == 20 && out[0] == 32767 && out[1] == -32768 && core.clipped() == 20, "core: clamped to 16 bits and counted (%llu)", (unsigned long long)core.clipped());
+        core.set_gain(2); // above the game's own level: rounded off, never cut
+        core.Tick(1);
+        out.clear();
+        cs->Take(out);
+        CHECK(out.size() == 2 && out[0] > 31000 && out[0] < 32767 && out[1] < -31000, "core: the limiter (%d)", out.empty() ? 0 : out[0]);
+        core.set_gain(1);
+        core.set_mono(true);
+        core.Tick(1);
+        out.clear();
+        cs->Take(out);
+        CHECK(out.size() == 2 && out[0] == out[1] && out[0] == -500, "core: mono (%d)", out.empty() ? 0 : out[0]);
+        core.set_mono(false);
         loud.reset(); // a source that goes away is dropped from the mix
         core.Tick(1);
         out.clear();
@@ -99,7 +111,7 @@ int main() {
         core.Tick(1);
         out.clear();
         cs->Take(out);
-        CHECK(out.size() == 2 && out[0] == 500 && core.frames_mixed() == 252, "core: a removed source is no longer mixed");
+        CHECK(out.size() == 2 && out[0] == 500 && core.frames_mixed() == 254, "core: a removed source is no longer mixed");
     }
     { // an output that comes back: none at first, then a device, which goes away, then another
         struct Fragile final : Sink { // plays until it is told to break

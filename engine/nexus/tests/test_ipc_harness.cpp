@@ -155,6 +155,9 @@ struct World {
         std::filesystem::create_directories(dir, ec);
         cfg = std::make_shared<horizon::HostConfig>();
         cfg->time_zone = std::getenv("NEXUS_TEST_ZONE") ? std::getenv("NEXUS_TEST_ZONE") : "UTC";
+        cfg->user_image.assign(1234, 0x5A); // (the user's own picture)
+        cfg->user_image[0] = cfg->user_image[2] = 0xFF;
+        cfg->user_image[1] = 0xD8;
         cfg->sd_root = (dir / "sd").string();
         cfg->save_root = (dir / "save").string();
         std::vector<u8> rom(0x3000);

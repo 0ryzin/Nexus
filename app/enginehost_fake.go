@@ -38,6 +38,9 @@ type fakeEngine struct {
 	// the console screen the "game" waits for (NEXUS_FAKE_DIALOG=keyboard|error), and the last answer
 	dialog       *GameDialog
 	dialogAnswer string
+	padFeel      []PadFeelFor
+	padNow       PadLive // what every controller does now (tests)
+	padBuzz      int
 }
 
 func newFakeEngine() *fakeEngine { return &fakeEngine{st: EngineStatus{State: "idle"}, volume: 100} }
@@ -478,6 +481,27 @@ func (f *fakeEngine) SetControllers(pads []EnginePad) int {
 	}
 	f.req.Controllers = pads
 	return 0
+}
+
+// The settings of controllers; NEXUS_FAKE_PAD_LIVE names a JSON file with what a controller does (PadLive).
+func (f *fakeEngine) CanPadFeel() bool { return true }
+func (f *fakeEngine) SetPadFeel(list []PadFeelFor) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.padFeel = list
+	return 0
+}
+func (f *fakeEngine) PadLive(pad EnginePad, buzz bool) (PadLive, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if buzz {
+		f.padBuzz++
+	}
+	v := f.padNow
+	if p := os.Getenv("NEXUS_FAKE_PAD_LIVE"); p != "" {
+		_ = readJSON(p, &v)
+	}
+	return v, pad.GUID != ""
 }
 
 // Controllers: NEXUS_FAKE_PADS (JSON) or an Xbox and a DualSense controller.

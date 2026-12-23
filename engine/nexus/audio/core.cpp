@@ -23,6 +23,15 @@ void AudioCore::Start(kernel::Kernel& k) {
     k.AddHostTimer(kTickTicks, [this] { Tick(); });
 }
 
+// Louder than the game's own level: what goes over three quarters of the range is bent towards its end instead of cut off.
+static i32 Limit(i32 v) {
+    constexpr i32 kFrom = 24576, kRoom = 32767 - kFrom;
+    const i64 over = std::abs(i64{v}) - kFrom;
+    if (over <= 0) return v;
+    const i32 out = kFrom + static_cast<i32>(over * kRoom / (over + kRoom));
+    return v < 0 ? -out : out;
+}
+
 void AudioCore::Tick(u32 frames) {
     acc_.assign(u64{frames} * kChannels, 0);
     // sources may go away between ticks: their weak pointers are dropped here
@@ -34,10 +43,12 @@ void AudioCore::Tick(u32 frames) {
     }
     out_.resize(acc_.size());
     const float gain = gain_.load(std::memory_order_relaxed);
+    if (mono_.load(std::memory_order_relaxed))
+        for (size_t i = 0; i < acc_.size(); i += 2) acc_[i] = acc_[i + 1] = (acc_[i] + acc_[i + 1]) / 2;
     for (size_t i = 0; i < acc_.size(); ++i) {
         const i32 v = gain == 1.0f ? acc_[i] : static_cast<i32>(acc_[i] * gain);
         if (v > 32767 || v < -32768) ++clipped_;
-        out_[i] = static_cast<i16>(std::clamp(v, -32768, 32767));
+        out_[i] = static_cast<i16>(gain > 1.0f ? Limit(v) : std::clamp(v, -32768, 32767));
     }
     sink_->Write(out_.data(), frames);
     mixed_ += frames;

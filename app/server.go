@@ -1054,7 +1054,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/controllers", func(w http.ResponseWriter, r *http.Request) {
 		pid := r.URL.Query().Get("profile")
 		list, errText := a.Controllers.List(pid)
-		writeJSON(w, map[string]any{"pads": list, "error": errText})
+		writeJSON(w, map[string]any{"pads": list, "error": errText, "canFeel": a.Controllers.CanFeel(), "feelDefault": defaultPadFeel})
 	})
 	m.HandleFunc("POST /api/controllers/players", func(w http.ResponseWriter, r *http.Request) {
 		var b struct {
@@ -1074,6 +1074,35 @@ func (s *Server) routes() {
 		}
 		list, _ := a.Controllers.List(b.ProfileID)
 		writeJSON(w, map[string]any{"pads": list, "live": live && lerr == nil, "note": note})
+	})
+	m.HandleFunc("POST /api/controllers/feel", func(w http.ResponseWriter, r *http.Request) {
+		var b struct {
+			Key  string
+			Feel *PadFeel // null: the defaults again
+		}
+		if err := readBody(r, &b); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		kp, err := a.Controllers.SetFeel(b.Key, b.Feel)
+		if err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		writeJSON(w, kp)
+	})
+	m.HandleFunc("POST /api/controllers/live", func(w http.ResponseWriter, r *http.Request) {
+		var b struct {
+			Key  string
+			Buzz bool
+		}
+		_ = readBody(r, &b)
+		v, err := a.Controllers.Live(b.Key, b.Buzz)
+		if err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		writeJSON(w, v)
 	})
 	m.HandleFunc("GET /api/controllers/session", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, a.PlayerSession())

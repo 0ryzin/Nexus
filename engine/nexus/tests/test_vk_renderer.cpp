@@ -158,9 +158,15 @@ u32 Pattern(u32 i) { return 0x9E3779B9u * (i + 1); }
 
 int main(int argc, char** argv) {
     if (argc > 1 && !std::strcmp(argv[1], "--twice")) { // a run that writes the cache, and one that begins with it
+        std::string none;
+        if (!vk::Device::Create({}, none)) { std::printf("skipped: no Vulkan device (%s)\n", none.c_str()); return 77; }
         const std::string dir = (std::filesystem::temp_directory_path() / ("nexus-renderer-cache-" + std::to_string(std::random_device{}()))).string();
         int failed = 0;
-        for (int k = 0; k < 2; ++k) failed |= std::system(("\"" + std::string(argv[0]) + "\" --cache \"" + dir + "\"").c_str());
+        std::string command = "\"" + std::string(argv[0]) + "\" --cache \"" + dir + "\"";
+#ifdef _WIN32
+        command = "\"" + command + "\""; // (cmd takes the first and the last quotation mark away)
+#endif
+        for (int k = 0; k < 2; ++k) failed |= std::system(command.c_str());
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
         return failed != 0;

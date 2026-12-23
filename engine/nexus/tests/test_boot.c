@@ -118,7 +118,7 @@ int nx_boot_tests(void) {
     rc = serviceDispatchOut(&prof, 0, base, .buffer_attrs = { SfBufferAttr_FixedSize | SfBufferAttr_HipcPointer | SfBufferAttr_Out }, .buffers = { { gbuf(0x800), 0x80 } });
     CHECK(rc == 0 && base.uid[0] == puid[0] && !strcmp(base.nick, "NEXUS"), "IProfile::Get (ProfileBase + UserData)");
     u32 isz = 0, got = 0;
-    CHECK(serviceDispatchOut(&prof, 10, isz) == 0 && isz > 100, "IProfile::GetImageSize");
+    CHECK(serviceDispatchOut(&prof, 10, isz) == 0 && isz == 1234, "IProfile::GetImageSize: the user's own picture");
     rc = serviceDispatchOut(&prof, 11, got, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out }, .buffers = { { gbuf(0x1000), 0x4000 } });
     u8 jpg[3];
     nx_read(nx_buffer() + 0x5000, jpg, 3);

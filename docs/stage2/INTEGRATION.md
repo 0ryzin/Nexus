@@ -41,6 +41,12 @@ already loads for the production engine: interface version 2, with JSON in and o
 **Controllers** (`input/pads.h`, SDL 3.4.20, the production engine's version, so the application's saved
 controllers fit both engines):
 - Up to eight players, chosen in NEXUS (`controllers`, `nexus_engine_set_controllers` while a game runs).
+- Dead zones, calibration, trigger point and vibration per controller: `nexus_engine_set_pad_feel` (before a game starts and
+  while it runs) and `nexus_engine_pad_live`, which the calibration page reads (`app/padfeel.go`, `web/padfeel.js`).
+- The console's and the picture's settings come from the session file (`horizon::ReadConsoleSettings`): docked, language,
+  region, V-Sync, aspect ratio, unsmoothed scaling, anisotropic filtering, speed limit, mono, mute, no sound device. The user who plays comes with the
+  request: their save identity, name and picture (`app/consoleavatar.go`). Not carried out: resolution scaling, upscaling filters other than nearest and linear, anti-aliasing, HDR, frame
+  generation, texture quality, emulated clocks, memory layout, surround output, exclusive fullscreen.
   With none chosen, the controller used last is player 1.
 - The application's button layout (`buttonMap`) for player 1; `controllerType` for how controllers appear.
 - Dead zones, a learnt rest position for each stick, motion sensors, vibration, player lights. A single

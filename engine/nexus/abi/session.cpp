@@ -106,6 +106,7 @@ bool Request::Parse(const JsonValue& o, Request& r) {
     r.config_file = o.Str("configFile");
     r.user_id = o.Str("userId");
     r.user_name = o.Str("userName");
+    r.user_image = o.Str("userImage");
     r.volume = static_cast<int>(o.Num("volume", 100));
     r.owner_window = static_cast<uintptr_t>(o.Num("ownerWindow"));
     r.embed = o.Flag("embed") && r.owner_window;
@@ -185,7 +186,7 @@ void Session::Stage(const char* what, u32 done, u32 total) {
 void Session::SetVolume(int v) {
     volume_ = v;
     std::lock_guard<std::mutex> g(m_);
-    if (audio_) audio_->set_gain(static_cast<float>(v) / 100.0f);
+    if (audio_ && !muted_) audio_->set_gain(static_cast<float>(v) / 100.0f);
 }
 void Session::SetPlayers(std::vector<input::PadChoice> players) {
     std::lock_guard<std::mutex> g(m_);
@@ -466,9 +467,11 @@ void Session::Run() {
     presenter->Set({shown.vsync, shown.aspect, shown.nearest});
     {
         std::string w;
-        auto core = std::make_shared<audio::AudioCore>(audio::OpenDefaultSink(w));
-        core->set_gain(static_cast<float>(volume_) / 100.0f);
+        auto core = std::make_shared<audio::AudioCore>(shown.silent ? std::make_unique<audio::CaptureSink>(false) : audio::OpenDefaultSink(w));
+        core->set_mono(shown.mono);
         std::lock_guard<std::mutex> g(m_);
+        muted_ = shown.muted;
+        core->set_gain(muted_ ? 0 : static_cast<float>(volume_) / 100.0f);
         audio_ = std::move(core);
     }
 
@@ -575,6 +578,8 @@ void Session::Run() {
             while (n < req_.user_name.size() && n && (req_.user_name[n] & 0xC0) == 0x80) --n;
             cfg.user_nickname = req_.user_name.substr(0, n);
         }
+        if (std::string jpeg; !req_.user_image.empty() && ReadFile(P(req_.user_image), jpeg) && jpeg.size() <= 0x20000 && jpeg.rfind("\xFF\xD8\xFF", 0) == 0)
+            cfg.user_image.assign(jpeg.begin(), jpeg.end());
         cfg.album_root = req_.screenshot_dir.empty() ? S(own / "album") : req_.screenshot_dir;
         cfg.present_as = req_.controller_type == "pro" ? input::Present::Pro : req_.controller_type == "dual_joycon" ? input::Present::JoyPair
                        : req_.controller_type == "handheld" ? input::Present::Handheld : input::Present::Automatic;

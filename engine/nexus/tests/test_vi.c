@@ -199,7 +199,8 @@ static void Queue(s32 binder_id, Handle vsync) {
     nx_write(mem[1], px, sizeof px);
     CHECK(bqQueueBuffer(&b, 1, &qin, &out) == 0 && out.numPendingBuffers == 2, "QUEUE slot 1: two pending");
     CHECK(bqDequeueBuffer(&b, true, W, H, PIXEL_FORMAT_RGBA_8888, gb[0].usage, &slot, &fence) == BINDER_ERR(WouldBlock), "asynchronous DEQUEUE with none free: WOULD_BLOCK");
-    CHECK(bqDequeueBuffer(&b, false, W, H, PIXEL_FORMAT_RGBA_8888, gb[0].usage, &slot, &fence) == NV_GAP, "synchronous DEQUEUE that would block is a gap");
+    CHECK(bqDequeueBuffer(&b, false, W, H, PIXEL_FORMAT_RGBA_8888, gb[0].usage, &slot, &fence) == BINDER_ERR(WouldBlock), "synchronous DEQUEUE too");
+    CHECK(bqQuery(&b, 9, &v) == 0 && v == 1 && bqQuery(&b, 3, &v) == 0 && v == 0, "QUERY: two pictures wait");
 
     const u64 f0 = nx_frame_count();
     nx_event_clear(release.revent);
@@ -218,11 +219,51 @@ static void Queue(s32 binder_id, Handle vsync) {
     CHECK(bqCancelBuffer(&b, slot, &fence) == 0, "CANCEL_BUFFER");
     nx_advance_ms(17);
     CHECK(nx_frame_count() == f0 + 2, "no new frame without a queued buffer");
+    // a swap interval of 2: each picture stays for two refreshes (a game with 30 pictures a second)
+#define TURN(n, what) do { \
+        CHECK(bqDequeueBuffer(&b, true, W, H, PIXEL_FORMAT_RGBA_8888, gb[0].usage, &slot, &fence) == 0 && slot == (n), "DEQUEUE: slot %d " what, (n)); \
+        CHECK(bqQueueBuffer(&b, slot, &qin, &out) == 0, "QUEUE " what); } while (0)
+    qin.swapInterval = 2;
+    TURN(0, "with interval 2");
+    nx_advance_ms(17);
+    CHECK(nx_frame_count() == f0 + 3, "shown at once");
+    TURN(1, "with interval 2");
+    nx_advance_ms(17);
+    CHECK(nx_frame_count() == f0 + 3, "one refresh later: still the same picture");
+    CHECK(bqDequeueBuffer(&b, true, W, H, PIXEL_FORMAT_RGBA_8888, gb[0].usage, &slot, &fence) == BINDER_ERR(WouldBlock), "whose buffer is not free");
+    nx_advance_ms(17);
+    CHECK(nx_frame_count() == f0 + 4, "two refreshes later: the next one");
+    nx_advance_ms(34);
+    // pictures that need not be shown: a newer one takes the place of the one that waits
+    qin.swapInterval = 0;
+    qin.unk = 1;
+    TURN(0, "asynchronous");
+    BqGraphicBuffer third = {W, H, W, PIXEL_FORMAT_RGBA_8888, gb[0].usage, &gb[0].header};
+    CHECK(bqSetPreallocatedBuffer(&b, 2, &third) == 0, "a third buffer");
+    CHECK(bqDequeueBuffer(&b, true, W, H, PIXEL_FORMAT_RGBA_8888, gb[0].usage, &slot, &fence) == 0 && slot == 2, "DEQUEUE: slot 2");
+    CHECK(bqQueueBuffer(&b, slot, &qin, &out) == 0 && out.numPendingBuffers == 1, "slot 0 left the queue");
+    CHECK(bqDequeueBuffer(&b, true, W, H, PIXEL_FORMAT_RGBA_8888, gb[0].usage, &slot, &fence) == 0 && slot == 0, "and is free");
+    CHECK(bqDetachBuffer(&b, slot) == 0 && bqDetachBuffer(&b, slot) == BINDER_ERR(BadValue), "DETACH_BUFFER, once");
+    nx_advance_ms(17);
+    CHECK(nx_frame_count() == f0 + 5, "one new picture");
+    qin.swapInterval = 1;
+    qin.unk = 0;
     CHECK(bqDisconnect(&b, NATIVE_WINDOW_API_CPU) == 0, "DISCONNECT");
     CHECK(bqDisconnect(&b, NATIVE_WINDOW_API_CPU) == BINDER_ERR(BadValue), "DISCONNECT twice: BAD_VALUE");
 
     // a queued buffer whose GPU fence nothing will reach: reported at the refresh, not shown
     CHECK(bqConnect(&b, NATIVE_WINDOW_API_CPU, false, &out) == 0, "CONNECT again");
+    CHECK(bqDequeueBuffer(&b, true, W, H, PIXEL_FORMAT_RGBA_8888, gb[0].usage, &slot, &fence) == BINDER_ERR(WouldBlock), "the buffers went with DISCONNECT");
+    for (int round = 0; round < 2; ++round) { // the window is made anew; then once more while its picture is shown
+        for (int i = 0; i < 2; ++i) {
+            BqGraphicBuffer bg = {W, H, W, PIXEL_FORMAT_RGBA_8888, gb[i].usage, &gb[i].header};
+            CHECK(bqSetPreallocatedBuffer(&b, i, &bg) == 0, "SET_PREALLOCATED_BUFFER %d again", i);
+        }
+        const u64 before = nx_frame_count();
+        TURN(0, "of the new window");
+        nx_advance_ms(17);
+        CHECK(nx_frame_count() == before + 1, "shown");
+    }
     CHECK(bqDequeueBuffer(&b, true, W, H, PIXEL_FORMAT_RGBA_8888, gb[0].usage, &slot, &fence) == 0, "DEQUEUE");
     qin.fence.num_fences = 1;
     qin.fence.fences[0].id = 150;

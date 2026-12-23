@@ -313,6 +313,16 @@ static void Channel(u32 map_fd, u32 as_fd) {
     nx_read(pbm + 0x1100, i2m, 8);
     CHECK(sem == 0xC0FFEE && i2m[0] == 0x11223344 && i2m[1] == 0x55667788, "the GPU wrote guest memory (semaphore %x, inline data %x %x)", sem, i2m[0], i2m[1]);
     CHECK(nvioctlNvhostCtrl_SyncptRead(ctrl, pf.id, &v) == 0 && v == pf.value, "the submission's fence is reached");
+    // as libnx's and the console's graphics libraries do it: the commands raise the syncpoint themselves, and say how often
+    const u32 raise[] = {INC(0, 0x0B2, 0) & 0, INC(0, 0x074, 1), (pf.id << 8) | 1, INC(0, 0x074, 1), (pf.id << 8) | 1};
+    nx_write(pbm + 0x300, raise + 1, sizeof raise - 4);
+    pe.desc = ((gva + 0x300) & 0xFFFFFFFC) | ((((gva + 0x300) >> 32) & 0xFF) << 32) | ((u64)4 << 42);
+    nvioctl_fence own = {0, 2};
+    CHECK(nvioctlChannel_SubmitGpfifo(fd, &pe, 1, 0x104, &own) == 0 && own.id == pf.id && own.value == pf.value + 2, "SUBMIT_GPFIFO with increments of its own (%u, %u)", own.id, own.value);
+    CHECK(nvioctlNvhostCtrl_SyncptRead(ctrl, own.id, &v) == 0 && v == own.value, "reached (%u)", v);
+    own.value = 1;
+    CHECK(nvioctlChannel_SubmitGpfifo(fd, &pe, 1, 0x101, &own) == (0x80000000u | 4), "not together with a fence to wait for");
+    pf.value += 2;
     // a draw (BEGIN, DRAW_VERTEX_ARRAY, END) with no shader programs set up stops the channel with a gap
     const u32 draw[] = {INC(0, 0x1618, 1), 4, INC(0, 0xD78, 1), 3, INC(0, 0x1614, 1), 0};
     nx_write(pbm + 0x200, draw, sizeof draw);

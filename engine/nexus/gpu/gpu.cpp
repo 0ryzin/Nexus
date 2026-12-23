@@ -115,16 +115,39 @@ u64 AddressSpace::Map(std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u64 siz
         if (!gpu_addr) return 0;
         reservations_[gpu_addr].auto_for_map = true;
     }
-    mappings_[gpu_addr] = {size, std::move(memory), cpu_addr, kind};
+    mappings_[gpu_addr] = {size, std::move(memory), cpu_addr, kind, size};
     generation_ = NextMapGeneration();
     return gpu_addr;
 }
 
+bool AddressSpace::SetKind(u64 gpu_addr, u64 offset, u64 size, u32 kind) {
+    const auto it = mappings_.find(gpu_addr);
+    if (it == mappings_.end() || !size || !Aligned(offset | size, kSmallPage) || offset > it->second.whole || size > it->second.whole - offset) return false;
+    if (observer_) observer_->BeforeAccess(*this, gpu_addr + offset, size);
+    const auto split = [&](u64 at) { // a mapping starts at `at`
+        const auto m = std::prev(mappings_.upper_bound(at));
+        const u64 front = at - m->first;
+        if (!front || front >= m->second.size) return;
+        Mapping rest = m->second;
+        rest.whole = 0;
+        rest.cpu_addr += front;
+        rest.size -= front;
+        m->second.size = front;
+        mappings_.emplace(at, std::move(rest));
+    };
+    split(gpu_addr + offset);
+    split(gpu_addr + offset + size);
+    for (auto m = mappings_.find(gpu_addr + offset); m != mappings_.end() && m->first < gpu_addr + offset + size; ++m) m->second.kind = kind;
+    generation_ = NextMapGeneration();
+    return true;
+}
+
 bool AddressSpace::Unmap(u64 gpu_addr) {
     auto it = mappings_.find(gpu_addr);
-    if (it == mappings_.end()) return false;
-    if (observer_) observer_->BeforeAccess(*this, gpu_addr, it->second.size); // what the renderer still has for it is written through it
-    mappings_.erase(it);
+    if (it == mappings_.end() || !it->second.whole) return false;
+    const u64 whole = it->second.whole;
+    if (observer_) observer_->BeforeAccess(*this, gpu_addr, whole); // what the renderer still has for it is written through it
+    mappings_.erase(it, mappings_.lower_bound(gpu_addr + whole));
     generation_ = NextMapGeneration();
     auto r = reservations_.find(gpu_addr);
     if (r != reservations_.end() && r->second.auto_for_map) reservations_.erase(r);
