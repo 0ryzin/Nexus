@@ -16,6 +16,17 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+### Threads that hang when one is moved between cores (independent engine, 23 Dec 2026)
+
+`guest_smp_jit_core-threads` ran for ever in about 1 of 15 runs (a host thread per core only). Found with the stacks of
+the hanging process (`gdb -p`): two causes.
+
+- **SetThreadCoreMask never came back:** it waited until the thread was on *no* core, and the thread's new core had
+  picked it up before the waiting one looked again. `WaitUntilOffCore` waits for the cores it may no longer use.
+- **A thread that calls the kernel all the time never let an equal one run:** turns were changed only at the end of a
+  slice, which such a thread never reaches. Both schedulers now look at the turn after a kernel call too.
+- **Test:** `smp_test` moves a running thread 500 times; the engine before the fix hangs there every time.
+
 ### What only a long run showed (independent engine, 23 Dec 2026)
 
 Found by 400,000 random operations (`test_vk_residency 400000 78`) and by the guest game in a window for minutes

@@ -473,7 +473,10 @@ RunResult Kernel::Run(u64 max_instructions) {
             cycles_ += n;
             t->cpu_cycles += n;
             busy_cycles_[core] += n;
+            t->turn_instructions += n;
             HandleExit(t, *p, e, core);
+            // (a thread that calls the kernel all the time never comes to the end of a slice)
+            if (t->state == ThreadState::Runnable && t->turn_instructions >= opt_.slice_instructions) Requeue(*t);
             cycles_ = saved;
             res.instructions += n;
             round_max = std::max(round_max, n);

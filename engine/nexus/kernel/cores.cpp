@@ -97,8 +97,8 @@ void Kernel::Halt(RunResult::Kind kind, std::string message) {
     KickAll();
 }
 
-void Kernel::WaitUntilOffCore(Thread& t) {
-    while (t.on_core >= 0) {
+void Kernel::WaitUntilOffCore(Thread& t, u64 cores) {
+    while (t.on_core >= 0 && (cores >> t.on_core & 1)) {
         PokeAfter(static_cast<u32>(t.on_core));
         Leave();
         std::this_thread::yield();
@@ -201,6 +201,8 @@ void Kernel::CoreMain(u32 index, u64 max_instructions) {
         running_core_ = index;
         HandleExit(t, *p, e, index);
         if (stopped_) Halt(RunResult::Stopped, stop_message_);
+        // (a thread that calls the kernel all the time never comes to the end of a slice)
+        if (t->state == ThreadState::Runnable && t->turn_ticks >= kQuantum) Requeue(*t);
         if (e.event == GuestEvent::Svc && e.halt.imm == 0x0B && t->state == ThreadState::Runnable) {
             // SleepThread that only yields: the thread waits for something another core does. That core may be waiting
             // for this lock, or for a host processor (where every core has its own, only for the lock).

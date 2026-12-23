@@ -126,7 +126,7 @@ struct SvcImpl {
         t->ideal_core = core;
         t->affinity_mask = mask;
         k.Kick(*t);
-        if (t->on_core >= 0 && !(mask >> t->on_core & 1)) k.WaitUntilOffCore(*t);
+        k.WaitUntilOffCore(*t, ~mask); // (it may be running on one of the new ones by then)
         return Done(c, result::Success);
     }
     SvcStatus GetCurrentProcessorNumber(SvcCall& c) {

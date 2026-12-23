@@ -130,7 +130,7 @@ private:
     struct CoreRunner;
 
     // scheduling
-    void Requeue(Thread& t) { t.enqueue_seq = ++seq_; t.turn_ticks = 0; Kick(t); }  // to the back of its priority level
+    void Requeue(Thread& t) { t.enqueue_seq = ++seq_; t.turn_ticks = t.turn_instructions = 0; Kick(t); }  // to the back of its priority level
     std::shared_ptr<Thread> Pick(u32 core);
     void Block(Thread& t, WaitKind kind, i64 timeout_ns);
     void Wake(Thread& t, Result r, int index = -1, bool write_result = true);
@@ -187,7 +187,7 @@ private:
     void Halt(RunResult::Kind kind, std::string message); // (lock_)
     std::shared_ptr<Thread> PickForCore(u32 core);
     bool Stuck();                           // nothing can wake any thread any more (lock_; all cores idle)
-    void WaitUntilOffCore(Thread& t);       // gives lock_ up meanwhile
+    void WaitUntilOffCore(Thread& t, u64 cores = ~0ull); // off all of `cores`; gives lock_ up meanwhile
     struct HostTimer { u64 next, period; std::function<void()> fn; };
     std::vector<HostTimer> timers_;
     void FireTimers(u64 now);

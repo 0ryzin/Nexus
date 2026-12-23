@@ -318,7 +318,9 @@ void nx_main(Handle self) {
     stop_spinning = 0;
     const Handle m = begin(8, spin, 44, 1);
     while (!spins[8]) svcSleepThread(1000000);
-    check(svcSetThreadCoreMask(m, 2, 1u << 2) == 0, "SetThreadCoreMask", 0, 0);
+    u32 refused = 0;
+    for (u32 i = 0; i < 500; ++i) { const u32 to = i & 1; if (svcSetThreadCoreMask(m, (s32)to, 1u << to)) ++refused; }
+    check(svcSetThreadCoreMask(m, 2, 1u << 2) == 0 && refused == 0, "SetThreadCoreMask", refused, 0);
     const u64 moved = spins[8]; // (what it read before the move may still be stored after it)
     while (spins[8] < moved + 10) svcSleepThread(1000000);
     __atomic_store_n(&seen_cores, 0, __ATOMIC_SEQ_CST);
