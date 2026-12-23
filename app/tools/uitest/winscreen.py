@@ -3,6 +3,9 @@ import ctypes, ctypes.wintypes as wt, struct, zlib
 from common import *
 
 U, G = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
+K = ctypes.WinDLL("kernel32")
+K.OpenProcess.restype = ctypes.c_void_p; K.K32GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wt.DWORD]; K.CloseHandle.argtypes = [ctypes.c_void_p]
+G.DeleteDC.argtypes = G.DeleteObject.argtypes = [ctypes.c_void_p]
 U.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)) # real pixels
 U.GetDC.restype = G.CreateCompatibleDC.restype = G.CreateCompatibleBitmap.restype = G.SelectObject.restype = ctypes.c_void_p
 U.GetDC.argtypes = [ctypes.c_void_p]; U.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
@@ -39,15 +42,25 @@ def focus(w):
 def key_down(name, down):
     vk = {"Return": 0x0D, "space": 0x20, "semicolon": 0xBA}.get(name) or ord(name.upper())
     U.keybd_event(vk, U.MapVirtualKeyW(vk, 0), 0 if down else 2, 0)
-def screenshot(path):
+def grab(): # the screen: width, height, four bytes for each pixel (blue, green, red, -)
     w, h = U.GetSystemMetrics(0), U.GetSystemMetrics(1)
     dc = U.GetDC(None); m = G.CreateCompatibleDC(dc); b = G.CreateCompatibleBitmap(dc, w, h); G.SelectObject(m, b)
     G.BitBlt(m, 0, 0, w, h, dc, 0, 0, 0x00CC0020)
     head = ctypes.create_string_buffer(struct.pack("<IiiHHIIiiII", 40, w, -h, 1, 32, 0, 0, 0, 0, 0, 0) + bytes(16)); px = ctypes.create_string_buffer(w * h * 4)
     G.GetDIBits(m, b, 0, h, px, head, 0)
+    G.DeleteDC(m); G.DeleteObject(b); U.ReleaseDC(None, dc)
+    return w, h, px.raw
+def memory(pid): # MB of the process
+    class Counters(ctypes.Structure): _fields_ = [("cb", wt.DWORD), ("faults", wt.DWORD)] + [(n, ctypes.c_size_t) for n in ("peak", "now", "a", "b", "c", "d", "e", "f")]
+    c = Counters(); c.cb = ctypes.sizeof(c)
+    p = K.OpenProcess(0x1000 | 0x10, False, pid)
+    ok = K.K32GetProcessMemoryInfo(p, ctypes.byref(c), c.cb); K.CloseHandle(p)
+    return c.now >> 20 if ok else 0
+def screenshot(path):
+    w, h, px = grab()
     raw = bytearray()
     for y in range(h):
-        row = px.raw[y * w * 4:(y + 1) * w * 4]; line = bytearray(w * 3)
+        row = px[y * w * 4:(y + 1) * w * 4]; line = bytearray(w * 3)
         line[0::3], line[1::3], line[2::3] = row[2::4], row[1::4], row[0::4]
         raw += b"\0" + line
     def chunk(t, d): return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))

@@ -45,15 +45,11 @@ jobs:
 
   # Larger programs that others wrote, and one whole game: QuakespasmNX (GPL) with the data of LibreQuake, a free game (BSD).
   # They are built and fetched on the runner only; nothing of them is in this repository or in NEXUS.
-  apps:
+  # (Handed to the next jobs through the repository's cache, which is not a download.)
+  programs:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - name: Tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang ninja-build cmake python3 python3-cryptography libvulkan-dev mesa-vulkan-drivers libxcb1-dev lld
       - name: Build the programs (devkitPro's container)
         run: |
           mkdir -p src apps/quakespasm apps/nx-hbmenu apps/borealis apps/space apps/plutonium
@@ -95,6 +91,32 @@ jobs:
           D=$(dirname "$(find lq -iname pak0.pak | head -1)")
           cp -r "$D" sd/switch/quakespasmnx/id1
           echo "::notice title=data::$(ls -la sd/switch/quakespasmnx/id1 | tr '\n' ';' | cut -c1-600)"
+      - uses: actions/cache/save@v4
+        with:
+          path: |
+            apps
+            sd
+          key: programs-${{ github.run_id }}-${{ github.run_attempt }}
+          enableCrossOsArchive: true
+
+  apps:
+    needs: programs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build cmake python3 python3-cryptography libvulkan-dev mesa-vulkan-drivers libxcb1-dev lld
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            apps
+            sd
+          key: programs-${{ github.run_id }}-${{ github.run_attempt }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
       - name: Build NEXUS
         run: |
           cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
@@ -120,3 +142,52 @@ jobs:
             python3 app/tools/uitest/native_app.py /tmp/nexus /tmp/nexus-test build/nexus_engine.so apps/quakespasm/quakespasmnx.nro sd/switch/quakespasmnx 300 2>&1 | tee result.txt || true
           echo "::notice title=programs::window $(grep "^PASS" result.txt | tr '\n' '~' | sed 's/~/%0A/g')"
           if ! grep -q "^PASS closed" result.txt || grep -q "^FAIL" result.txt; then grep -v "^PASS" result.txt | tail -c 3500 | tr '\n' '~' | sed 's/~/%0A/g; s/^/::error title=programs::window /'; exit 1; fi
+
+  windows:
+    name: Quake in NEXUS's Windows window
+    needs: programs
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            apps
+            sd
+          key: programs-${{ github.run_id }}-${{ github.run_attempt }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: app/go.sum
+      - name: NEXUS and the engine library
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl
+          if ($LASTEXITCODE) { exit 1 }
+          cmake --build build --target nexus_engine
+          if ($LASTEXITCODE) { exit 1 }
+          cd app; go build -ldflags "-H windowsgui" -o "$env:RUNNER_TEMP\nexus.exe" .
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Quake in the NEXUS window
+        shell: pwsh
+        run: |
+          # the runner has no graphics driver: the browser that it has brings a software one, and Vulkan's loader
+          $chrome = Get-ChildItem "C:\Program Files\Google\Chrome\Application" -Recurse -Filter vk_swiftshader_icd.json | Select-Object -First 1
+          if (-not $chrome) { "::error::no software Vulkan driver on this runner"; exit 1 }
+          $vk = "$env:RUNNER_TEMP\vk"; New-Item -ItemType Directory -Force $vk | Out-Null
+          Copy-Item "$($chrome.DirectoryName)\vk_swiftshader*", "$($chrome.DirectoryName)\vulkan-1.dll" $vk
+          $env:VK_ICD_FILENAMES = "$vk\vk_swiftshader_icd.json"; $env:VK_DRIVER_FILES = $env:VK_ICD_FILENAMES
+          $env:PATH = "$vk;$env:PATH"; $env:PYTHONUTF8 = "1"
+          $lib = (Get-ChildItem build -Filter nexus_engine.dll -Recurse | Select-Object -First 1).FullName
+          python app/tools/uitest/native_app.py "$env:RUNNER_TEMP\nexus.exe" "$env:RUNNER_TEMP\nexus-test" $lib apps/quakespasm/quakespasmnx.nro sd/switch/quakespasmnx 180 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath result.txt
+          $r = Get-Content result.txt
+          "::notice title=programs::window " + (($r | Where-Object { $_ -match "^PASS" }) -join "%0A")
+          $bad = @($r | Where-Object { $_ -match "^FAIL" })
+          if (-not ($r -match "^PASS closed")) { $bad += $r | Select-Object -Last 25 }
+          if ($bad) { "::error title=programs::window " + (($bad -join "%0A") -replace "(?s)^(.{3500}).*", '$1'); exit 1 }
+          exit 0
