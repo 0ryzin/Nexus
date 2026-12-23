@@ -332,7 +332,7 @@ void Kernel::FinishProcess(Process& p) {
 }
 
 void Kernel::StopProcess(Process& p, const std::string& why) {
-    if (!stopped_) stop_message_ = "process " + p.name + ": " + why;
+    if (!stopped_) stop_message_ = "process " + p.name + ": " + why + (p.exception.empty() || why == p.exception ? "" : "; before that, handled by the program itself: " + p.exception);
     stopped_ = true;
     FinishProcess(p);
 }
@@ -423,14 +423,90 @@ void Kernel::HandleExit(const std::shared_ptr<Thread>& t, Process& p, const Gues
         }
         return;
     }
-    default:
-        StopProcess(p, std::string(GuestEventName(e.event)) + " at pc " + Hex(t->context.pc) +
-                           (e.event == GuestEvent::DataAbort || e.event == GuestEvent::InstructionAbort
-                                ? ", address " + Hex(e.halt.addr)
-                                : "") +
-                           (e.halt.what && *e.halt.what ? std::string(" (") + e.halt.what + ")" : ""));
+    default: {
+        const std::string what = std::string(GuestEventName(e.event)) + " at pc " + Hex(t->context.pc) +
+                                 (e.event == GuestEvent::DataAbort || e.event == GuestEvent::InstructionAbort
+                                      ? ", address " + Hex(e.halt.addr)
+                                      : "") +
+                                 (e.halt.what && *e.halt.what ? std::string(" (") + e.halt.what + ")" : "") + CallersOf(t->context, *p.memory);
+        if (!EnterUserException(t, p, e, what)) StopProcess(p, what);
         return;
     }
+    }
+}
+
+// Where the function that stopped was called from, as far as the chain of frame records (X29) tells.
+std::string Kernel::CallersOf(const cpu::State& s, GuestMemory& memory) {
+    if (s.aarch32) return ", called from " + Hex(static_cast<u32>(s.x[14]));
+    std::string out = ", called from " + Hex(s.x[30]);
+    u64 frame[2], at = s.x[29], last = s.x[30];
+    for (int k = 0; k < 12 && at && !(at & 7) && memory.Read(at, frame, sizeof frame, Access::Read) == MemFault::None; ++k) {
+        if (frame[1] && frame[1] != last) out += " " + Hex(last = frame[1]);
+        if (frame[0] <= at) break; // (the stack grows down)
+        at = frame[0];
+    }
+    return out;
+}
+
+// What Horizon does with a fault (facts: Atmosphere's kern_exception_handlers.cpp, svc_types_common.hpp; switchbrew):
+// the thread goes on at the program's entry point with the kind of fault in X0 and, in X1, the address of a record in
+// the process local region, on a small stack there. svcReturnFromException puts back what the record then holds, or
+// ends the program. A program's entry tells the two ways in apart by X0 (the SDK's and libnx's do).
+bool Kernel::EnterUserException(const std::shared_ptr<Thread>& t, Process& p, const GuestExit& e, const std::string& what) {
+    if (e.event == GuestEvent::NotImplementedInstruction || !p.entry) return false;
+    if (auto other = p.exception_thread.lock()) {
+        if (other == t) return false; // a fault in the handler
+        Requeue(*t);                  // one at a time: the instruction is tried, and fails, again
+        return true;
+    }
+    if (!p.exception_context && !AllocateTls(p, p.exception_context).ok()) return false;
+    cpu::State& s = t->context;
+    // The kind (instruction abort for BRK and undefined instructions too) and ESR: its class, "a 32-bit instruction", details.
+    u32 type = 0x100, esr = 1u << 25;
+    const u32 level3 = e.halt.fault == MemFault::Permission ? 0xF : 0x7; // permission or translation fault
+    switch (e.event) {
+    case GuestEvent::Breakpoint: esr |= (s.aarch32 ? 0x38u : 0x3Cu) << 26 | (e.halt.imm & 0xFFFF); break;
+    case GuestEvent::InstructionAbort:
+        if (s.pc & 3 && !s.thumb) { type = 0x102; esr |= 0x22u << 26; }
+        else esr |= 0x20u << 26 | level3;
+        break;
+    case GuestEvent::DataAbort:
+        type = e.halt.fault == MemFault::Alignment ? 0x103 : 0x101;
+        esr |= 0x24u << 26 | (e.halt.access == Access::Write ? 1u << 6 : 0) | (type == 0x103 ? 0x21 : level3);
+        break;
+    default: break; // (class 0: unknown)
+    }
+    const u32 flags = u32{s.n} << 31 | u32{s.z} << 30 | u32{s.c} << 29 | u32{s.v} << 28;
+    if (!s.aarch32) {
+        struct { u64 r[9], lr, sp, pc; u32 pstate, afsr0, afsr1, esr; u64 far; } info = {};
+        static_assert(sizeof info == 0x78);
+        std::copy_n(s.x, 9, info.r);
+        info.lr = s.x[30]; info.sp = s.sp; info.pc = s.pc; info.pstate = flags; info.esr = esr; info.far = e.halt.addr;
+        const u64 at = p.exception_context + 0x1C0 - sizeof info;
+        if (p.memory->Write(at, &info, sizeof info) != MemFault::None) return false;
+        s.x[1] = at;
+        s.sp = at & ~u64{15};
+    } else {
+        struct { u32 r[8], sp, lr, pc, flags, pstate, afsr0, afsr1, esr, far, pad; } info = {};
+        static_assert(sizeof info == 0x48);
+        for (int k = 0; k < 8; ++k) info.r[k] = static_cast<u32>(s.x[k]);
+        info.sp = static_cast<u32>(s.x[13]); info.lr = static_cast<u32>(s.x[14]); info.pc = static_cast<u32>(s.pc); info.flags = 1;
+        info.pstate = flags | 0x10 | u32{s.thumb} << 5 | u32{s.q} << 27 | u32{s.ge} << 16 | (s.itstate & 3u) << 25 | (s.itstate >> 2 & 0x3Fu) << 10;
+        info.esr = esr; info.far = static_cast<u32>(e.halt.addr);
+        const u64 at = p.exception_context + 0x1C0 - sizeof info;
+        if (p.memory->Write(at, &info, sizeof info) != MemFault::None) return false;
+        s.x[1] = at;
+        s.x[13] = at & ~u64{7};
+        s.thumb = p.entry & 1;
+        s.itstate = 0; s.q = false; s.ge = 0;
+    }
+    s.n = s.z = s.c = s.v = false;
+    s.x[0] = type;
+    s.pc = s.aarch32 ? p.entry & ~u64{1} : p.entry;
+    p.exception_thread = t;
+    p.exception = what;
+    Trace("kernel: the program's exception handler is entered: " + what);
+    return true;
 }
 
 RunResult Kernel::Run(u64 max_instructions) {

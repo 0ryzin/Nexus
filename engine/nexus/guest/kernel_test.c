@@ -58,6 +58,23 @@ static void put_dec(u64 v) { char t[21]; int n = 0; do { t[n++] = (char)('0' + v
 static void flush(void) { line[pos++] = '\n'; svcOutputDebugString(line, pos); pos = 0; }
 
 static u32 passed, failed;
+// The handler of this program's faults (crt0.S calls it): notes the fault and steps over the instruction, always 32 bits.
+static volatile u32 exceptions, exception_kind, exception_esr;
+static volatile u64 exception_far;
+#if defined(__aarch64__)
+#define FAULT_STORE "str %w0, [%1]"
+#define FAULT_UNDEFINED ".inst 0"
+Result nx_exception(u32 kind, u64* r) { exception_kind = kind; exception_esr = (u32)(r[13] >> 32); exception_far = r[14]; r[11] += 4; exceptions = exceptions + 1; return 0; }
+#else
+#if defined(__thumb__)
+#define FAULT_STORE "str.w %0, [%1]"
+#define FAULT_UNDEFINED "udf.w #0"
+#else
+#define FAULT_STORE "str %0, [%1]"
+#define FAULT_UNDEFINED "udf #0"
+#endif
+Result nx_exception(u32 kind, u32* r) { exception_kind = kind; exception_esr = r[15]; exception_far = r[16]; r[10] += 4; exceptions = exceptions + 1; return 0; }
+#endif
 static void check(int ok, const char* name, u64 a, u64 b) {
     if (ok) { ++passed; put("ok "); put(name); }
     else { ++failed; put("FAIL "); put(name); put(" "); put_hex(a); put(" "); put_hex(b); }
@@ -567,6 +584,21 @@ int nx_main(Handle main_thread) {
     r = svcSendSyncRequestWithUserBuffer(ub, 0x1000, sm2);
     CHECK(r == 0 && ub[4] == 0x4F434653 && ub[6] == 0 && (u16)ub[8] == 0x8000, "SendSyncRequestWithUserBuffer", r, ub[8]);
     svcCloseHandle(sm2);
+
+    {
+        u64 v = 9;
+        CHECK(svcGetInfo(&v, 8, 0, 0) == 0 && v == 0 && svcGetInfo(&v, 8, CUR_PROCESS, 0) == 0xE401 && svcGetInfo(&v, 11, 0, 4) == 0xE801 && svcGetInfo(&v, 65000, 0, 0) == 0xF001,
+              "GetInfo: no debugger, asked for with no handle; what this kernel does not have", v, 0);
+    }
+    // A fault goes to the program's own handler (nx_exception below), which looks at it and steps over the instruction.
+    {
+        const u32 n0 = exceptions;
+        u32 kept = 0x1234;
+        __asm__ volatile(FAULT_STORE : "+r"(kept) : "r"((uptr)0x48) : "memory");
+        CHECK(exceptions == n0 + 1 && kept == 0x1234 && exception_kind == 0x101 && exception_far == 0x48 && exception_esr == 0x92000047, "a write to nowhere: the program's exception handler, and on", exception_kind, exception_esr);
+        __asm__ volatile(FAULT_UNDEFINED : : : "memory");
+        CHECK(exceptions == n0 + 2 && exception_kind == 0x100 && exception_esr >> 26 == 0, "an undefined instruction likewise", exception_kind, exception_esr);
+    }
 
     const u64 t2 = svcGetSystemTick();
     CHECK(t2 > t1, "GetSystemTick is monotonic", t1, t2);
