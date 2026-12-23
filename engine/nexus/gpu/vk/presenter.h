@@ -43,6 +43,10 @@ bool ConvertFrame(const GuestFrame& f, std::vector<u8>& rgba, u32& out_w, u32& o
 
 class Presenter {
 public:
+    // How frames are shown (horizon::ConsoleSettings has the numbers). Before the first Present, or at any time from its thread.
+    struct Options { u32 vsync = 2, aspect = 0; bool nearest = false; };
+    void Set(const Options& o) { stale_ |= o.vsync != options_.vsync; options_ = o; }
+    VkPresentModeKHR mode() const { return mode_; }
     // The device must have been created with host::Window::VulkanExtensions() and swapchain = true.
     static std::unique_ptr<Presenter> Create(Device& dev, host::Window& window, std::string& why);
     ~Presenter();
@@ -77,11 +81,14 @@ private:
     bool linear_ = false;
     VkFence acquired_ = VK_NULL_HANDLE;
     bool stale_ = false;
+    Options options_;
+    VkPresentModeKHR mode_ = VK_PRESENT_MODE_FIFO_KHR;
     u64 presented_ = 0;
     PFN_vkDestroySurfaceKHR destroy_surface_ = nullptr;
     PFN_vkGetPhysicalDeviceSurfaceSupportKHR support_ = nullptr;
     PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR caps_ = nullptr;
     PFN_vkGetPhysicalDeviceSurfaceFormatsKHR formats_ = nullptr;
+    PFN_vkGetPhysicalDeviceSurfacePresentModesKHR modes_ = nullptr;
     PFN_vkCreateSwapchainKHR create_swapchain_ = nullptr;
     PFN_vkDestroySwapchainKHR destroy_swapchain_ = nullptr;
     PFN_vkGetSwapchainImagesKHR swapchain_images_ = nullptr;

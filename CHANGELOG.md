@@ -8,6 +8,11 @@ NEXUS is in preview. **0.9.12** is the latest private test build; **0.9.13** is 
 
 Nothing here is linked into the NEXUS Engine or runs a game.
 
+- **NEXUS's own engine follows the user and the console settings chosen in NEXUS.** Docked or handheld, language, region
+  and the profile's name and identity were ignored before; a game's save now belongs to the user who plays.
+  V-Sync, aspect ratio, unsmoothed scaling, anisotropic filtering and the speed limit work too.
+- **NEXUS's own engine works in every desktop language.** With a language that writes 59,9 for 59.9, NEXUS's Linux window could
+  not read the engine's state.
 - **Games on NEXUS's own engine now appear inside the NEXUS window** (Windows and Linux/X11) instead of a
   window of their own, after NEXUS's loading screen. NEXUS Home, F11, screenshots and recording keys work
   as with the production engine. Checked with a small test program on Linux; Windows is built but not

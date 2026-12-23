@@ -163,6 +163,23 @@ int main() {
             return true;
         };
         CHECK(settle(half, px, letterbox), "a 64x16 BGRA frame shown between black bars (%s; pixel (5, 2) %08x, (5, 10) %08x)", why.c_str(), px.empty() ? 0 : px[2 * W + 5], px.empty() ? 0 : px[10 * W + 5]);
+        // the user's choices: over the whole window, without smoothing, and without waiting for the display
+        presenter->Set({0, 4, true});
+        auto stretched = [&](const std::vector<u32>& p) {
+            for (u32 y = 0; y < H; ++y)
+                for (u32 x = 0; x < W; ++x) if (p[y * W + x] != Pattern(x, y / 2)) return false;
+            return true;
+        };
+        CHECK(settle(half, px, stretched), "the 64x16 frame over the whole window (%s, present mode %d)", why.c_str(), int(presenter->mode()));
+        presenter->Set({1, 1, true}); // 4:3 in 64x32 is 43 wide
+        auto narrow = [&](const std::vector<u32>& p) {
+            for (u32 y = 0; y < H; ++y)
+                for (u32 x = 0; x < W; ++x) if ((p[y * W + x] == 0xFF000000u) != (x < 10 || x >= 53)) return false;
+            return true;
+        };
+        CHECK(settle(half, px, narrow), "the 64x16 frame as 4:3 (%s, present mode %d)", why.c_str(), int(presenter->mode()));
+        presenter->Set({});
+        CHECK(settle(half, px, letterbox) && presenter->mode() == VK_PRESENT_MODE_FIFO_KHR, "and as it is again");
         // a render target that is newer than guest memory: shown from the device's image, guest memory untouched
         for (const u32 nv_format : {0xD5u, 0xD6u, 0xCFu}) { // A8B8G8R8, the same as sRGB (its bytes are shown), A8R8G8B8
             constexpr u64 kCpu = 0x10000000, kGpu = 0x100000000, kPush = 0x10000;

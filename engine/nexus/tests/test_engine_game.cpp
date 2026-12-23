@@ -24,7 +24,7 @@ static int g_checks = 0, g_failed = 0;
 
 static xcb_connection_t* c;
 static xcb_window_t root, outer;
-static int (*start)(const char*), (*status_)(char*, int), (*stop)(int), (*set_controllers)(const char*), (*controllers)(char*, int);
+static int (*start)(const char*), (*status_)(char*, int), (*stop)(int), (*set_controllers)(const char*), (*controllers)(char*, int), (*feel)(const char*), (*pad_live)(const char*, char*, int);
 static void (*reveal)(), (*suspend)(int), (*background)(int), (*screenshot)(), (*focus)();
 static void* (*window)();
 static int (*dialog_)(char*, int), (*answer)(const char*);
@@ -91,7 +91,7 @@ int main() {
     auto sym = [&](const char* n, auto& f) { f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(dlsym(h, n)); if (!f) { std::printf("FAIL: %s is missing\n", n); std::exit(1); } };
     sym("nexus_engine_start", start); sym("nexus_engine_status", status_); sym("nexus_engine_stop", stop); sym("nexus_engine_reveal", reveal);
     sym("nexus_engine_suspend", suspend); sym("nexus_engine_background", background); sym("nexus_engine_screenshot", screenshot); sym("nexus_engine_focus", focus);
-    sym("nexus_engine_window", window); sym("nexus_engine_controllers", controllers); sym("nexus_engine_set_controllers", set_controllers);
+    sym("nexus_engine_window", window); sym("nexus_engine_controllers", controllers); sym("nexus_engine_set_pad_feel", feel); sym("nexus_engine_pad_live", pad_live); sym("nexus_engine_set_controllers", set_controllers);
     sym("nexus_engine_dialog", dialog_); sym("nexus_engine_dialog_answer", answer);
 
     const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(c)).data;
@@ -110,6 +110,11 @@ int main() {
     char json[64];
     CHECK(controllers(json, sizeof json) == 2 && std::string(json) == "[]", "no controllers here: %s", json);
     CHECK(set_controllers("[]") == -1, "no game yet");
+    {
+        char b[512] = {};
+        CHECK(feel("[{\"guid\":\"x\",\"port\":0,\"sticks\":[{\"inner\":0.2}],\"rumble\":0}]") == 0 && feel("{") == -2, "the settings of controllers");
+        CHECK(pad_live("{\"guid\":\"x\",\"port\":0}", b, sizeof b) > 0 && std::strstr(b, "\"connected\":false") && pad_live("{}", b, sizeof b) == 2, "a controller that is not there: %s", b);
+    }
     const std::string request = std::string("{\"game\":\"") + NEXUS_GAME_NRO + "\",\"dataDir\":\"" + data.string() + "\",\"title\":\"NEXUS — test\",\"volume\":100,\"ownerWindow\":" + std::to_string(outer) +
                                 ",\"embed\":true,\"dialogs\":true,\"revealOnRequest\":true,\"revealTimeoutMs\":10000,\"homeKey\":\"Shift+H\",\"fullscreenKey\":\"F11\",\"screenshotKey\":\"Alt+F12\",\"recordKey\":\"F12\",\"screenshotDir\":\"" +
                                 (data / "shots").string() + "\",\"screenshotName\":\"Game\",\"autoMapController\":true,\"configFile\":\"" + NEXUS_KBM_INI + "\",\"kbm\":{\"mouseCamera\":true,\"look\":\"toggle\",\"pointer\":true}}";

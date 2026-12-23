@@ -2,6 +2,8 @@
 // Keyboard and mouse as a controller (input/keyboard.h). Original NEXUS code.
 #include "input/keyboard.h"
 
+#include "common/number.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -94,7 +96,7 @@ std::optional<Keyboard::Stick> Keyboard::ParseStick(const std::string& param) {
     const std::pair<const char*, Source*> parts[] = {{"up", &s.up}, {"down", &s.down}, {"left", &s.left}, {"right", &s.right}, {"modifier", &s.slow}};
     for (const auto& [name, to] : parts)
         if (const auto it = p.find(name); it != p.end()) if (const auto src = ParseSource(it->second)) *to = *src;
-    if (const auto it = p.find("modifier_scale"); it != p.end()) s.slow_scale = std::clamp(std::strtof(it->second.c_str(), nullptr), 0.0f, 1.0f);
+    if (const auto it = p.find("modifier_scale"); it != p.end()) s.slow_scale = std::clamp(static_cast<float>(ReadNumber(it->second.c_str())), 0.0f, 1.0f);
     return s;
 }
 
@@ -108,9 +110,9 @@ u32 Keyboard::LoadConfig(const std::string& ini) {
         const size_t eq = line.find('=');
         if (!controls || eq == std::string::npos) continue;
         const std::string name = line.substr(0, eq), value = Trim(line.substr(eq + 1));
-        if (name == "mouse_panning_x_sensitivity") o_.sens_x = std::clamp(std::strtof(value.c_str(), nullptr), 1.0f, 100.0f);
-        else if (name == "mouse_panning_y_sensitivity") o_.sens_y = std::clamp(std::strtof(value.c_str(), nullptr), 1.0f, 100.0f);
-        else if (name == "mouse_panning_decay_strength") { const float v = std::strtof(value.c_str(), nullptr); o_.smoothing = v >= 100 ? 0 : v; } // (100 stands for "off")
+        if (name == "mouse_panning_x_sensitivity") o_.sens_x = std::clamp(static_cast<float>(ReadNumber(value.c_str())), 1.0f, 100.0f);
+        else if (name == "mouse_panning_y_sensitivity") o_.sens_y = std::clamp(static_cast<float>(ReadNumber(value.c_str())), 1.0f, 100.0f);
+        else if (name == "mouse_panning_decay_strength") { const float v = static_cast<float>(ReadNumber(value.c_str())); o_.smoothing = v >= 100 ? 0 : v; } // (100 stands for "off")
         if (name.rfind("player_0_", 0) != 0) continue;
         const std::string what = name.substr(9);
         if (what == "lstick" || what == "rstick") {

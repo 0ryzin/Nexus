@@ -196,6 +196,10 @@ type EngineRequest struct {
 	Kbm *kbmRequest `json:"kbm,omitempty"`
 	// Dialogs: NEXUS shows the console's keyboard and error messages (DialogHost)
 	Dialogs bool `json:"dialogs,omitempty"`
+	// UserID, UserName (independent engine): who plays, by the player identifier; each user has their own
+	// saves there, and games see the name
+	UserID   string `json:"userId,omitempty"`
+	UserName string `json:"userName,omitempty"`
 	// KeepGoing (independent engine): past what the engine does not have, each told once (Missing)
 	KeepGoing bool `json:"keepGoing,omitempty"`
 	// CapturePaddles (engine patch 0052): back buttons acting as the capture button

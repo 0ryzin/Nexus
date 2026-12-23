@@ -71,6 +71,7 @@ enum class DepthLayout : u8 {
     S8Z24,    // depth 23:0, stencil 31:24
     Z24S8,    // depth 31:8, stencil 7:0
     X8Z24,    // depth 23:0, bits 31:24 unused (kept)
+    S8,       // stencil only; the Vulkan image has a depth of 0 beside it that nothing uses
     ZF32X24S8, // 32-bit float depth, then stencil in the second word's bits 7:0 (31:8 unused, kept)
 };
 
@@ -81,6 +82,7 @@ struct DepthSurface {
     VkFormat format = VK_FORMAT_UNDEFINED;
     bool stencil = false;    // the Vulkan format has a stencil aspect the guest format fills
     bool z24_as_float = false; // a 24-bit guest depth kept in a 32-bit float image (no D24 on the device)
+    bool has_depth() const { return layout != DepthLayout::S8; }
     u32 bpp = 0, width = 0, height = 0;
     BlockLinear bl;
     SurfaceLayers layers;

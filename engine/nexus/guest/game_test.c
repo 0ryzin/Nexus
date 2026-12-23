@@ -206,6 +206,13 @@ static void OpenApplets(void) {
     Need(serviceDispatchIn(&oe, 0, pid, .in_send_pid = true, .in_num_handles = 1, .in_handles = { 0xFFFF8001 }, .out_num_objects = 1, .out_objects = &proxy), "application proxy");
     Need(OBJ(&proxy, 11, &creator), "library applet creator");
     Need(OBJ(&proxy, 20, &functions), "application functions");
+    Service acc; // a save for the user who plays, as games make one at their start
+    const u64 none = 0;
+    struct { u64 lo, hi; } user = { 0, 0 };
+    u64 missing = 0;
+    Get("acc:u0", &acc);
+    Need(serviceDispatchInOut(&acc, 51, none, user), "TrySelectUserWithoutInteraction");
+    Need(serviceDispatchInOut(&functions, 20, user, missing), "EnsureSaveData");
     static const char title[] = "Your name";
     for (u32 i = 0; i < sizeof title; ++i) swkbd[0x24 + 2 * i] = (u8)title[i];
     swkbd[0x3AC] = 8; // at most, at least

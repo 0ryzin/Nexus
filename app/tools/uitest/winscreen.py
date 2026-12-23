@@ -1,0 +1,54 @@
+# The Windows desktop as the end-to-end tests see it: windows, pixels, keys typed into the window in front.
+import ctypes, ctypes.wintypes as wt, struct, zlib
+from common import *
+
+U, G = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
+U.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)) # real pixels
+U.GetDC.restype = G.CreateCompatibleDC.restype = G.CreateCompatibleBitmap.restype = G.SelectObject.restype = ctypes.c_void_p
+U.GetDC.argtypes = [ctypes.c_void_p]; U.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+G.GetPixel.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]; G.GetPixel.restype = ctypes.c_uint32
+G.CreateCompatibleDC.argtypes = [ctypes.c_void_p]; G.CreateCompatibleBitmap.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+G.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+G.BitBlt.argtypes = [ctypes.c_void_p] + [ctypes.c_int] * 4 + [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint32]
+G.GetDIBits.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+for f in (U.IsWindowVisible, U.SetForegroundWindow, U.BringWindowToTop): f.argtypes = [ctypes.c_void_p]
+for f in (U.GetClientRect, U.ClientToScreen, U.GetWindowThreadProcessId): f.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+PROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+def windows(pid):
+    out = []
+    def each(w, _):
+        p = wt.DWORD()
+        U.GetWindowThreadProcessId(w, ctypes.byref(p))
+        if p.value == pid and U.IsWindowVisible(w): out.append(w)
+        return True
+    U.EnumWindows(PROC(each), None)
+    return out
+def size(w):
+    r = wt.RECT(); U.GetClientRect(w, ctypes.byref(r))
+    return r.right, r.bottom
+def origin(w):
+    p = wt.POINT(0, 0); U.ClientToScreen(w, ctypes.byref(p))
+    return p.x, p.y
+def pixel(x, y):
+    dc = U.GetDC(None); c = G.GetPixel(dc, x, y); U.ReleaseDC(None, dc)
+    return "%02x%02x%02x" % (c & 255, c >> 8 & 255, c >> 16 & 255)
+def focus(w):
+    U.keybd_event(0x12, 0, 0, 0); U.SetForegroundWindow(w); U.keybd_event(0x12, 0, 2, 0) # (Alt: allowed to change the window in front)
+    U.BringWindowToTop(w)
+def key_down(name, down):
+    vk = {"Return": 0x0D, "space": 0x20, "semicolon": 0xBA}.get(name) or ord(name.upper())
+    U.keybd_event(vk, U.MapVirtualKeyW(vk, 0), 0 if down else 2, 0)
+def screenshot(path):
+    w, h = U.GetSystemMetrics(0), U.GetSystemMetrics(1)
+    dc = U.GetDC(None); m = G.CreateCompatibleDC(dc); b = G.CreateCompatibleBitmap(dc, w, h); G.SelectObject(m, b)
+    G.BitBlt(m, 0, 0, w, h, dc, 0, 0, 0x00CC0020)
+    head = ctypes.create_string_buffer(struct.pack("<IiiHHIIiiII", 40, w, -h, 1, 32, 0, 0, 0, 0, 0, 0) + bytes(16)); px = ctypes.create_string_buffer(w * h * 4)
+    G.GetDIBits(m, b, 0, h, px, head, 0)
+    raw = bytearray()
+    for y in range(h):
+        row = px.raw[y * w * 4:(y + 1) * w * 4]; line = bytearray(w * 3)
+        line[0::3], line[1::3], line[2::3] = row[2::4], row[1::4], row[0::4]
+        raw += b"\0" + line
+    def chunk(t, d): return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    open(path, "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(bytes(raw))) + chunk(b"IEND", b""))

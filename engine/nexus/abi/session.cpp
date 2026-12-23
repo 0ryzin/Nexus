@@ -57,6 +57,46 @@ std::vector<input::PadChoice> ParsePlayers(const JsonValue& list) {
     return out;
 }
 
+std::vector<std::pair<input::PadChoice, input::PadFeel>> ParseFeel(const JsonValue& list) {
+    std::vector<std::pair<input::PadChoice, input::PadFeel>> out;
+    const auto share = [](const JsonValue& o, const char* name, float least, float most, float otherwise) {
+        const double v = o.Num(name, otherwise);
+        return v >= least && v <= most ? static_cast<float>(v) : otherwise;
+    };
+    for (const JsonValue& c : list.items) {
+        if (c.type != JsonValue::Object || !c.Find("guid")) continue;
+        input::PadFeel f;
+        f.trigger = share(c, "trigger", 0.02f, 0.98f, f.trigger);
+        f.rumble = share(c, "rumble", 0, 1, f.rumble);
+        if (const JsonValue* sticks = c.Find("sticks"))
+            for (size_t i = 0; i < 2 && i < sticks->items.size(); ++i) {
+                const JsonValue& s = sticks->items[i];
+                if (s.type != JsonValue::Object) continue;
+                input::PadFeel::Stick& t = f.stick[i];
+                t.inner = share(s, "inner", 0, 0.9f, t.inner);
+                t.outer = share(s, "outer", 0.1f, 1, t.outer);
+                if (t.outer < t.inner + 0.05f) t.outer = t.inner + 0.05f;
+                int found = 0;
+                for (auto& [name, v] : {std::pair<const char*, float*>{"centre", t.centre}, {"low", t.low}, {"high", t.high}})
+                    if (const JsonValue* a = s.Find(name); a && a->items.size() == 2 && a->items[0].type == JsonValue::Number && a->items[1].type == JsonValue::Number) {
+                        for (int k = 0; k < 2; ++k) v[k] = std::clamp(static_cast<float>(a->items[k].n), -1.0f, 1.0f);
+                        ++found;
+                    }
+                t.calibrated = found == 3;
+            }
+        out.push_back({{c.Str("guid"), static_cast<int>(c.Num("port"))}, f});
+    }
+    return out;
+}
+
+// "0123...": the folder of a user's saves has the same digits (horizon SaveDataPath)
+static bool ParseUserId(const std::string& s, u64 out[2]) {
+    if (s.size() != 32 || s.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) return false;
+    out[1] = std::strtoull(s.substr(0, 16).c_str(), nullptr, 16);
+    out[0] = std::strtoull(s.substr(16).c_str(), nullptr, 16);
+    return out[0] | out[1];
+}
+
 bool Request::Parse(const JsonValue& o, Request& r) {
     r.game = o.Str("game");
     r.data_dir = o.Str("dataDir");
@@ -64,6 +104,8 @@ bool Request::Parse(const JsonValue& o, Request& r) {
     r.applet = o.Str("applet");
     r.contents = o.Strings("contents");
     r.config_file = o.Str("configFile");
+    r.user_id = o.Str("userId");
+    r.user_name = o.Str("userName");
     r.volume = static_cast<int>(o.Num("volume", 100));
     r.owner_window = static_cast<uintptr_t>(o.Num("ownerWindow"));
     r.embed = o.Flag("embed") && r.owner_window;
@@ -82,6 +124,7 @@ bool Request::Parse(const JsonValue& o, Request& r) {
     r.keep_going = o.Flag("keepGoing");
     r.controller_type = o.Str("controllerType");
     if (const auto* c = o.Find("controllers")) r.pads.players = ParsePlayers(*c);
+    if (const auto* c = o.Find("padFeel")) r.pads.feel = ParseFeel(*c);
     if (const auto* b = o.Find("buttonMap"); b && b->type == JsonValue::Object)
         for (size_t i = 0; i < b->names.size(); ++i) if (b->items[i].type == JsonValue::String) r.pads.buttons[b->names[i]] = b->items[i].s;
     r.pads.home_paddles = o.Strings("homePaddles");
@@ -147,6 +190,15 @@ void Session::SetVolume(int v) {
 void Session::SetPlayers(std::vector<input::PadChoice> players) {
     std::lock_guard<std::mutex> g(m_);
     if (pads_) pads_->SetPlayers(std::move(players)); else req_.pads.players = std::move(players);
+}
+void Session::SetFeel(std::vector<std::pair<input::PadChoice, input::PadFeel>> feel) {
+    std::lock_guard<std::mutex> g(m_);
+    if (pads_) pads_->SetFeel(std::move(feel)); else req_.pads.feel = std::move(feel);
+}
+int Session::LivePad(const input::PadChoice& which, bool buzz, input::PadLive& out) {
+    std::shared_ptr<input::Pads> p;
+    { std::lock_guard<std::mutex> g(m_); p = pads_; }
+    return p ? p->Live(which, buzz, out) : -1;
 }
 bool Session::ListPads(std::vector<input::PadInfo>& out) {
     std::shared_ptr<input::Pads> p;
@@ -261,7 +313,7 @@ std::string Session::StatusJson() {
     }
     if (!frame_times_.empty()) {
         std::string t;
-        for (float ms : frame_times_) { char b[16]; std::snprintf(b, sizeof b, "%s%.1f", t.empty() ? "" : ",", ms); t += b; }
+        for (float ms : frame_times_) t += (t.empty() ? "" : ",") + NumberText(ms, 1);
         w.Raw("frameTimes", "[" + t + "]");
         std::vector<float> sorted(frame_times_.begin(), frame_times_.end()); // the slowest of these frames
         const float worst = *std::max_element(sorted.begin(), sorted.end());
@@ -400,11 +452,18 @@ void Session::Run() {
     if (const char* e = std::getenv("NEXUS_VK_DEVICE")) dopt.prefer = e;
     dopt.instance_extensions = host::Window::VulkanExtensions();
     dopt.swapchain = true;
+    // the user's settings for this game, which NEXUS has just written
+    std::string settings;
+    if (!req_.config_file.empty() && !ReadFile(P(req_.config_file), settings)) settings.clear();
+    horizon::HostConfig unused;
+    const horizon::ConsoleSettings shown = horizon::ReadConsoleSettings(settings, unused);
+    dopt.least_anisotropy = shown.anisotropy;
     auto device = gpu::vk::Device::Create(dopt, why);
     if (!device) return Fail("vulkan", "no Vulkan device for the independent engine: " + why);
     auto renderer = std::make_unique<gpu::vk::VulkanRenderer>(*device);
     auto presenter = gpu::vk::Presenter::Create(*device, *window_, why);
     if (!presenter) return Fail("vulkan", "cannot present to the game window: " + why);
+    presenter->Set({shown.vsync, shown.aspect, shown.nearest});
     {
         std::string w;
         auto core = std::make_shared<audio::AudioCore>(audio::OpenDefaultSink(w));
@@ -508,6 +567,14 @@ void Session::Run() {
         Stage("preparing");
         runtime::Runtime rt(opt);
         horizon::HostConfig& cfg = rt.config();
+        // the console as NEXUS's settings have it, and who plays
+        horizon::ReadConsoleSettings(settings, cfg);
+        if (u64 id[2] = {}; ParseUserId(req_.user_id, id)) std::memcpy(cfg.user_id, id, sizeof id);
+        if (!req_.user_name.empty()) { // at most 31 bytes, whole characters
+            size_t n = std::min<size_t>(req_.user_name.size(), 31);
+            while (n < req_.user_name.size() && n && (req_.user_name[n] & 0xC0) == 0x80) --n;
+            cfg.user_nickname = req_.user_name.substr(0, n);
+        }
         cfg.album_root = req_.screenshot_dir.empty() ? S(own / "album") : req_.screenshot_dir;
         cfg.present_as = req_.controller_type == "pro" ? input::Present::Pro : req_.controller_type == "dual_joycon" ? input::Present::JoyPair
                        : req_.controller_type == "handheld" ? input::Present::Handheld : input::Present::Automatic;

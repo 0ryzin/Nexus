@@ -1,0 +1,91 @@
+# End-to-end test of NEXUS's own window (Windows: WebView2; Linux: GTK and WebKitGTK, `go build -tags
+# webkitgtk`) with the independent engine: the game is started, its picture has to appear inside the NEXUS window, take keys,
+# follow the window's size, make way for NEXUS Home, and leave NEXUS as it was. The interface is NEXUS's
+# own page in NEXUS's own window; only the start and the end come through its local interface.
+#
+#   xvfb-run -s "-screen 0 1280x720x24" python3 native_window.py \
+#       <NEXUS binary> <empty folder> <nexus_engine.so> <game_test.nro> [screenshot folder]
+import asyncio, json, os, subprocess, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "perf"))
+BIN, D, ENGINE, GAME = sys.argv[1:5]
+SHOTS = sys.argv[5] if len(sys.argv) > 5 else None
+os.environ["NEXUS_FAKE_ENGINE"] = "0"
+os.environ.setdefault("NEXUS_AUDIO", "none")
+import nexus_harness as H
+if os.name == "nt": from winscreen import *
+else: from xscreen import *
+
+fails = []
+def check(ok, msg):
+    print(("PASS " if ok else "FAIL ") + msg, flush=True)
+    if not ok: fails.append(msg)
+def logs(d):
+    out = ""
+    for r, _, files in os.walk(os.path.join(d, "System")):
+        for f in files:
+            if f.endswith(".log"): out += "".join(open(os.path.join(r, f), errors="replace").readlines()[-40:])
+    return out
+def shot(name):
+    if SHOTS: screenshot(os.path.join(SHOTS, name + ".png"))
+def state(): return H.api("/api/state")["emulator"]["state"]
+def big(): return [w for w in windows(proc.pid) if size(w)[0] > 600]
+proc = None
+
+def look(y=0.8): # a point of the NEXUS window away from the game's black square
+    w = big()
+    if not w: return ""
+    a, b = size(w[0]); x0, y0 = origin(w[0])
+    return pixel(x0 + a // 2, y0 + int(b * y))
+
+async def main():
+    global proc
+    folder(D, ENGINE, GAME)
+    H.configure(BIN, D)
+    proc, _ = H.start()
+    try:
+        H.api("/api/settings", {"emulator": {"independentEngine": True}, "display": {"width": 960, "height": 600, "fullscreen": False}})
+        proc.terminate(); proc.wait()
+        proc, _ = H.start() # the choice of the engine takes effect when NEXUS starts
+        check(await until(lambda: len(big()) == 1, 30), f"one NEXUS window {[size(w) for w in big()]}")
+        win = big()[0]
+        await until(lambda: look(0.3) not in ("000000", "ffffff"), 30) # its page has drawn something
+        await asyncio.sleep(4)
+        shot("native-home")
+        H.api("/api/library/scan", {})
+        ind = H.api("/api/state")["emulator"]["independent"]
+        check(ind.get("present") and ind.get("selected") and not ind.get("problem"), f"the independent engine is chosen and intact {ind}")
+        await until(lambda: H.api("/api/games").get("games"), 10)
+        games = H.api("/api/games")["games"]
+        key = next(g["key"] for g in games if "Colour" in g["title"])
+        profile = H.api("/api/profiles")[0]["id"]
+        H.api("/api/launch", {"key": key, "profileId": profile, "force": True}, timeout=60)
+        ok = await until(lambda: look() == BLUE, 40)
+        await asyncio.sleep(0.5)
+        shot("native-game")
+        st = state()
+        check(ok and st.get("embedded") and st.get("phase") == "playing", f"the game's picture is in it ({look()}, embedded {st.get('embedded')}, {st.get('phase')})")
+        check(big() == [win], f"and there is no other window {[size(w) for w in big()]}")
+        ini = open(D + "/System/Engine/config/session.ini").read()
+        code = next(l.split("code:")[1].split(",")[0] for l in ini.splitlines() if l.startswith("player_0_button_a=") and "code:" in l)
+        a = ({str(4 + i): chr(97 + i) for i in range(26)} | {"40": "Return", "51": "semicolon", "44": "space"})[code]
+        focus(win)
+        await asyncio.sleep(0.3)
+        key_down(a, True)
+        check(await until(lambda: look() == GREEN), f"A ({a}) reaches the game ({look()})")
+        key_down(a, False)
+        check(await until(lambda: look() == BLUE), "and its release")
+        H.api("/api/emulator/suspend", {"on": True})
+        check(await until(lambda: look() not in (BLUE, GREEN)), f"NEXUS shows again over the paused game ({look()})")
+        await asyncio.sleep(0.5); shot("native-home-paused")
+        H.api("/api/emulator/suspend", {"on": False})
+        check(await until(lambda: look() == BLUE), "and the game after it")
+        H.api("/api/emulator/stop", {"force": False})
+        check(await until(lambda: not state().get("running"), 15) and await until(lambda: look() != BLUE), "closed: NEXUS is back")
+        check(proc.poll() is None and big() == [win], "in the same window")
+        await asyncio.sleep(1); shot("native-after")
+    finally:
+        if fails: print(logs(D))
+        proc.terminate(); proc.wait()
+    sys.exit(1 if fails else 0)
+asyncio.run(main())

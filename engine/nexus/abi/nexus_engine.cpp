@@ -34,6 +34,8 @@ using namespace nexus;
 namespace {
 std::mutex g_mutex;
 std::unique_ptr<abi::Session> g_session;
+std::vector<std::pair<input::PadChoice, input::PadFeel>> g_feel; // nexus_engine_set_pad_feel
+std::unique_ptr<input::Pads> g_looking; // controllers opened for nexus_engine_pad_live while no game runs
 
 // Text into the application's buffer: the length, or -1 when it does not fit.
 int32_t Put(const std::string& s, char* buf, int32_t size) {
@@ -66,6 +68,7 @@ NEXUS_EXPORT int32_t nexus_engine_start(const char* json) {
     abi::JsonValue o;
     abi::Request r;
     if (!json || !abi::JsonParser::Parse(json, o) || o.type != abi::JsonValue::Object || !abi::Request::Parse(o, r)) return -2;
+    g_looking.reset();
     g_session.reset(); // joins a finished session's thread
     g_session = std::make_unique<abi::Session>(std::move(r));
     g_session->Start();
@@ -170,4 +173,46 @@ NEXUS_EXPORT int32_t nexus_engine_set_controllers(const char* json) {
     if (!abi::JsonParser::Parse(json ? json : "[]", o) || o.type != abi::JsonValue::Array) return -2;
     g_session->SetPlayers(abi::ParsePlayers(o));
     return 0;
+}
+
+// How each controller feels (abi/session.h ParseFeel): dead zones, calibration, triggers, vibration. For a running game from
+// now on, and for nexus_engine_pad_live. 0, or -2 for bad JSON.
+NEXUS_EXPORT int32_t nexus_engine_set_pad_feel(const char* json) {
+    std::lock_guard<std::mutex> g(g_mutex);
+    abi::JsonValue o;
+    if (!abi::JsonParser::Parse(json ? json : "[]", o) || o.type != abi::JsonValue::Array) return -2;
+    g_feel = abi::ParseFeel(o);
+    if (g_looking) g_looking->SetFeel(g_feel);
+    if (g_session && !g_session->Finished()) g_session->SetFeel(g_feel);
+    return 0;
+}
+
+// What one controller does at this moment, for the application's calibration page: {"guid","port","buzz":bool} ->
+// {"connected","raw":[4],"sticks":[4],"triggers":[2],"buttons"}. Without a game the controllers are kept open between
+// calls, until one with no guid.
+NEXUS_EXPORT int32_t nexus_engine_pad_live(const char* json, char* buf, int32_t size) {
+    std::lock_guard<std::mutex> g(g_mutex);
+    abi::JsonValue o;
+    if (!json || !abi::JsonParser::Parse(json, o) || o.type != abi::JsonValue::Object) return -2;
+    const input::PadChoice which{o.Str("guid"), static_cast<int>(o.Num("port"))};
+    if (which.guid.empty()) { g_looking.reset(); return Put("{}", buf, size); }
+    input::PadLive v;
+    int got = g_session && !g_session->Finished() ? g_session->LivePad(which, o.Flag("buzz"), v) : -1;
+    if (got >= 0) g_looking.reset();
+    else {
+        if (!g_looking) {
+            input::PadOptions po;
+            po.feel = g_feel;
+            std::string why;
+            if (!(g_looking = input::Pads::Open(std::move(po), why))) return -1;
+        }
+        got = g_looking->Live(which, o.Flag("buzz"), v);
+    }
+    const auto list = [](const float* f, int n) {
+        std::string s = "[";
+        for (int i = 0; i < n; ++i) s += (i ? "," : "") + NumberText(f[i], 4);
+        return s + "]";
+    };
+    return Put(std::string("{\"connected\":") + (got ? "true" : "false") + ",\"raw\":" + list(v.raw, 4) + ",\"sticks\":" + list(v.sticks, 4) + ",\"triggers\":" +
+               list(v.triggers, 2) + ",\"buttons\":" + std::to_string(v.buttons) + "}", buf, size);
 }

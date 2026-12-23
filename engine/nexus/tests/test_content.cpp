@@ -13,6 +13,7 @@
 
 #include "fs/bucket_tree.h"
 #include "fs/romfs.h"
+#include "horizon/services.h"
 #include "runtime/content.h"
 
 using namespace nexus;
@@ -168,7 +169,24 @@ void Fonts() {
 }
 } // namespace
 
+static void ConsoleSettings() {
+    horizon::HostConfig c;
+    horizon::ReadConsoleSettings("", c);
+    CHECK(c.docked && c.language == "en-US" && c.region == 1, "without a file: the application's defaults");
+    horizon::ReadConsoleSettings("[Controls]\nlanguage_index=5\n[System]\r\nuse_docked_mode\\default=false\r\nuse_docked_mode=0\r\nlanguage_index\\default=false\nlanguage_index=2\nregion_index\\default=false\nregion_index=4\n[Core]\nregion_index=0\n", c);
+    CHECK(!c.docked && c.language == "fr" && c.region == 5, "handheld, French, China (%d %s %d)", c.docked, c.language.c_str(), c.region);
+    horizon::ReadConsoleSettings("[System]\nlanguage_index\\default=true\nlanguage_index=3\nregion_index=99\nuse_docked_mode=true\n", c);
+    CHECK(c.docked && c.language == "en-US" && c.region == 1, "a default stays one, and so does a wrong number");
+    horizon::ConsoleSettings s = horizon::ReadConsoleSettings("", c);
+    CHECK(s.vsync == 2 && s.aspect == 0 && !s.nearest && s.anisotropy == 0 && c.speed_percent == 100, "the picture as the game has it");
+    s = horizon::ReadConsoleSettings("[Renderer]\nuse_vsync=1\naspect_ratio=4\nscaling_filter=0\nmax_anisotropy=5\n[Core]\nuse_speed_limit=true\nspeed_limit=150\n", c);
+    CHECK(s.vsync == 1 && s.aspect == 4 && s.nearest && s.anisotropy == 16 && c.speed_percent == 150, "the user's picture and speed");
+    horizon::ReadConsoleSettings("[Core]\nuse_speed_limit=false\nspeed_limit=50\n", c);
+    CHECK(c.speed_percent == 1000, "no limit");
+}
+
 int main(int argc, char** argv) {
+    ConsoleSettings();
     Tables();
     Fonts();
     if (argc > 1) Games(argv[1]);

@@ -97,6 +97,7 @@ struct Pad {
     SDL_GamepadType type = SDL_GAMEPAD_TYPE_UNKNOWN;
     std::string name;
     Centre centre[2];
+    PadFeel feel;
     bool home = false, capture = false; // held at the last poll
     Rumble want[2];
     u16 sent[2] = {0, 0};
@@ -151,6 +152,32 @@ public:
         opt_.players = std::move(players);
         Assign();
     }
+    void SetFeel(std::vector<std::pair<PadChoice, PadFeel>> feel) override {
+        std::lock_guard<std::mutex> g(g_sdl);
+        opt_.feel = std::move(feel);
+        Feel();
+    }
+    bool Live(const PadChoice& which, bool buzz, PadLive& out) override {
+        std::lock_guard<std::mutex> g(g_sdl);
+        SDL_UpdateGamepads();
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+        Refresh();
+        for (auto& p : pads_) {
+            if (p->id.guid != which.guid || p->id.port != which.port) continue;
+            for (int i = 0; i < 2; ++i) {
+                i32 x, y;
+                Raw(*p, i, &out.raw[i * 2]);
+                Stick(*p, i, x, y);
+                out.sticks[i * 2] = x / 32767.0f;
+                out.sticks[i * 2 + 1] = y / 32767.0f;
+                out.triggers[i] = std::max(0.0f, SDL_GetGamepadAxis(p->handle, i ? SDL_GAMEPAD_AXIS_RIGHT_TRIGGER : SDL_GAMEPAD_AXIS_LEFT_TRIGGER) / 32767.0f);
+            }
+            out.buttons = Buttons(*p, false);
+            if (buzz) SDL_RumbleGamepad(p->handle, Level(0.6f * p->feel.rumble), Level(0.6f * p->feel.rumble), 400);
+            return true;
+        }
+        return false;
+    }
     void SetRumble(u32 player, bool right, const Rumble& r) override {
         std::lock_guard<std::mutex> g(g_sdl);
         if (player < kPlayers && players_[player]) players_[player]->want[right] = r;
@@ -186,7 +213,16 @@ private:
         if (opt_.players.empty()) { // nobody chose: player 1 is whichever controller was used last
             for (auto& p : pads_) if (p.get() != last_used_ && AnyPressed(*p)) { last_used_ = p.get(); changed = true; }
         }
-        if (changed) Assign();
+        if (changed) { Feel(); Assign(); }
+    }
+    // The user's settings of each controller: by the exact controller, else by its model.
+    void Feel() {
+        for (auto& p : pads_) {
+            p->feel = {};
+            for (bool any_port : {true, false})
+                for (const auto& [which, feel] : opt_.feel)
+                    if (which.guid == p->id.guid && (any_port || which.port == p->id.port)) p->feel = feel;
+        }
     }
     // Gives each chosen controller its player; one controller plays one player.
     void Assign() {
@@ -233,7 +269,7 @@ private:
         for (const Position& q : kPositions) {
             if (std::strcmp(q.name, position) != 0) continue;
             if (q.button >= 0) return SDL_GetGamepadButton(p.handle, static_cast<SDL_GamepadButton>(q.button));
-            return SDL_GetGamepadAxis(p.handle, static_cast<SDL_GamepadAxis>(q.axis)) > static_cast<int>(opt_.trigger * 32767);
+            return SDL_GetGamepadAxis(p.handle, static_cast<SDL_GamepadAxis>(q.axis)) > static_cast<int>(p.feel.trigger * 32767);
         }
         return false;
     }
@@ -249,30 +285,42 @@ private:
         m.gyro[0] = r[0] / turn; m.gyro[1] = -r[2] / turn; m.gyro[2] = r[1] / turn;
         return true;
     }
+    u64 Buttons(Pad& p, bool own_layout) const {
+        u64 out = 0;
+        for (const ButtonAt& b : kButtons) {
+            const char* position = b.position;
+            if (own_layout)
+                if (const auto it = opt_.buttons.find(b.name); it != opt_.buttons.end()) position = it->second.c_str();
+            if (Pressed(p, position)) out |= b.bit;
+        }
+        struct D { SDL_GamepadButton b; u64 bit; };
+        for (const D& d : {D{SDL_GAMEPAD_BUTTON_DPAD_LEFT, Left}, D{SDL_GAMEPAD_BUTTON_DPAD_UP, Up}, D{SDL_GAMEPAD_BUTTON_DPAD_RIGHT, Right}, D{SDL_GAMEPAD_BUTTON_DPAD_DOWN, Down}})
+            if (SDL_GetGamepadButton(p.handle, d.b)) out |= d.bit;
+        return out;
+    }
+    static void Raw(Pad& p, int i, float v[2]) {
+        v[0] = SDL_GetGamepadAxis(p.handle, i ? SDL_GAMEPAD_AXIS_RIGHTX : SDL_GAMEPAD_AXIS_LEFTX) / 32767.0f;
+        v[1] = -SDL_GetGamepadAxis(p.handle, i ? SDL_GAMEPAD_AXIS_RIGHTY : SDL_GAMEPAD_AXIS_LEFTY) / 32767.0f;
+    }
+    static void Stick(Pad& p, int i, i32& x, i32& y) {
+        const PadFeel::Stick& f = p.feel.stick[i];
+        float v[2];
+        Raw(p, i, v);
+        p.centre[i].See(v[0], v[1]);
+        i32* const out[2] = {&x, &y};
+        for (int k = 0; k < 2; ++k) {
+            v[k] -= f.calibrated ? f.centre[k] : p.centre[i].at[k];
+            if (f.calibrated) v[k] /= std::max(0.2f, v[k] > 0 ? f.high[k] - f.centre[k] : f.centre[k] - f.low[k]);
+            *out[k] = static_cast<i32>(std::lround(std::clamp(v[k], -1.0f, 1.0f) * 32767.0f));
+        }
+        DeadZone(x, y, f.inner, f.outer);
+    }
     PadState Read(Pad& p, u32 player) {
         PadState s;
         s.connected = true;
         const bool single = p.type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT || p.type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT;
-        // player 1's own layout; it does not suit a single Joy-Con, whose buttons are turned
-        for (const ButtonAt& b : kButtons) {
-            const char* position = b.position;
-            if (player == 0 && !single)
-                if (const auto it = opt_.buttons.find(b.name); it != opt_.buttons.end()) position = it->second.c_str();
-            if (Pressed(p, position)) s.buttons |= b.bit;
-        }
-        struct D { SDL_GamepadButton b; u64 bit; };
-        for (const D& d : {D{SDL_GAMEPAD_BUTTON_DPAD_LEFT, Left}, D{SDL_GAMEPAD_BUTTON_DPAD_UP, Up}, D{SDL_GAMEPAD_BUTTON_DPAD_RIGHT, Right}, D{SDL_GAMEPAD_BUTTON_DPAD_DOWN, Down}})
-            if (SDL_GetGamepadButton(p.handle, d.b)) s.buttons |= d.bit;
-        for (int i = 0; i < 2; ++i) {
-            const float x = SDL_GetGamepadAxis(p.handle, i ? SDL_GAMEPAD_AXIS_RIGHTX : SDL_GAMEPAD_AXIS_LEFTX) / 32767.0f;
-            const float y = -SDL_GetGamepadAxis(p.handle, i ? SDL_GAMEPAD_AXIS_RIGHTY : SDL_GAMEPAD_AXIS_LEFTY) / 32767.0f;
-            p.centre[i].See(x, y);
-            auto axis = [](float v) { return static_cast<i32>(std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f)); };
-            i32 ax = axis(x - p.centre[i].at[0]), ay = axis(y - p.centre[i].at[1]);
-            DeadZone(ax, ay, opt_.dead_zone, opt_.outer_zone);
-            s.sticks[i * 2] = ax;
-            s.sticks[i * 2 + 1] = ay;
-        }
+        s.buttons = Buttons(p, player == 0 && !single); // player 1's own layout; it does not suit a single Joy-Con, whose buttons are turned
+        for (int i = 0; i < 2; ++i) Stick(p, i, s.sticks[i * 2], s.sticks[i * 2 + 1]);
         if (opt_.motion) {
             const bool left = Sensor(p, SDL_SENSOR_ACCEL_L, SDL_SENSOR_GYRO_L, s.motion[0]), right = Sensor(p, SDL_SENSOR_ACCEL_R, SDL_SENSOR_GYRO_R, s.motion[1]);
             if (!(left && right) && Sensor(p, SDL_SENSOR_ACCEL, SDL_SENSOR_GYRO, s.motion[0])) s.motion[1] = s.motion[0];
@@ -294,10 +342,11 @@ private:
         }
         return s;
     }
+    static u16 Level(float v) { return static_cast<u16>(std::lround(std::clamp(v, 0.0f, 1.0f) * 65535.0f)); }
     void SendRumble(Pad& p) {
         if (!opt_.rumble) return;
-        auto level = [](float v) { return static_cast<u16>(std::lround(std::clamp(v, 0.0f, 1.0f) * 65535.0f)); };
-        const u16 low = level(std::max(p.want[0].low_amp, p.want[1].low_amp)), high = level(std::max(p.want[0].high_amp, p.want[1].high_amp));
+        const float k = p.feel.rumble;
+        const u16 low = Level(k * std::max(p.want[0].low_amp, p.want[1].low_amp)), high = Level(k * std::max(p.want[0].high_amp, p.want[1].high_amp));
         const auto now = clock::now();
         const auto since = now - p.sent_at;
         const bool changed = low != p.sent[0] || high != p.sent[1], on = low || high;

@@ -404,12 +404,11 @@ extension is named in the message. Checked against the code on 23 Dec 2026.
 
 | Refused | Note |
 |---|---|
-| Depth formats S8, V8Z24 and the coverage formats as targets; colour format A8 and those with a constant in the unused bits (Z, O) | |
+| Depth format V8Z24 and the coverage formats as targets; colour format A8 and those with a constant in the unused bits (Z, O) | |
 | A viewport X scale of 0; viewports of one draw with different coordinate swizzles | |
-| Front and back polygons filled in different ways without culling | |
 | Smooth points | |
 | Line loops, quads and polygons with tessellation, geometry programs or transform feedback | |
-| Vertex arrays and inline indices in one BEGIN/END; indices past the index buffer's limit | |
+| Vertex arrays and inline indices in one BEGIN/END | |
 | 16 samples, coverage modes, coverage to colour, rasterising with more samples than the targets, masks or positions that differ between neighbouring pixels | |
 | Write masks or blend state that differ between list position and target number in a reordered `CT_SELECT`; two-source blending with several targets | |
 | The state in `UnsupportedState` (below) | |

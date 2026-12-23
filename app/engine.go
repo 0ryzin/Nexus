@@ -526,6 +526,9 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 		RecordKey:     recordKey(s),
 		ScreenshotDir: e.app.Media.ScreenshotsDir(), ScreenshotName: captureName(g),
 		RevealOnRequest: true, RevealTimeoutMs: 1500, Controllers: e.app.Controllers.ForSession(pr), KeepGoing: s.Emulator.IndependentKeepGoing}
+	if pr != nil {
+		req.UserID, req.UserName = pr.PlayerID, pr.Name
+	}
 	if isSwitch2Title(g.TitleID) {
 		e.app.Log.Print(switch2SessionSummary(g, cfg, req.Contents))
 	}

@@ -79,6 +79,7 @@ struct HostConfig {
     std::string language = "en-US"; // set / am GetDesiredLanguage
     i32 region = 1;                 // set GetRegionCode: 0 Japan, 1 USA, 2 Europe, 3 Australia, 4 HK/TW/KR, 5 China
     std::string time_zone;          // where the console is ("Europe/London"); "": where the computer is
+    u32 speed_percent = 100;        // the display refreshes this much faster than 60 Hz (10 to 1000), and with it most games run
     bool docked = false;            // am GetOperationMode / apm GetPerformanceMode
     // the one user account: id (two u64 halves, never all zero) and nickname
     u64 user_id[2] = {0x4E4558555345ull, 0x5245525F4E58ull};
@@ -124,6 +125,16 @@ struct HostConfig {
 
 // The application a program belongs to: programs of one application differ in the lowest byte of their id.
 inline u64 ApplicationOf(u64 program_id) { return program_id >= 0x0100000000010000ull && !(program_id & 0xF00) ? program_id & ~u64{0xFF} : program_id; }
+// The settings of a NEXUS session file (Lichii's format, app/ini.go; names and numbers as in app/engine_options.go). Those of
+// the console go to `cfg`: [System] use_docked_mode, language_index and region_index, [Core] speed_limit. Those of the
+// picture are returned. A setting that is missing or marked as default has the application's default.
+struct ConsoleSettings {
+    u32 vsync = 2;      // 0 off, 1 mailbox, 2 on, 3 relaxed
+    u32 aspect = 0;     // 0 the picture's own, 1 4:3, 2 21:9, 3 16:10, 4 the whole window
+    bool nearest = false; // scaled without smoothing
+    u32 anisotropy = 0; // 0 as the game asks, else at least this for textures with mipmaps
+};
+ConsoleSettings ReadConsoleSettings(const std::string& ini, HostConfig& cfg);
 // Packs a language code ("en-US") into the u64 the settings services use (bytes in order, zero padded).
 u64 LanguageCodeValue(const std::string& code);
 // Creates the account save data of a program for a user if missing (am EnsureSaveData); "" or error.

@@ -1,0 +1,115 @@
+# NEXUS's own window with the independent engine in it: the real application (WebView2 on Windows; GTK and
+# WebKitGTK on Linux), the real engine library and a small guest program, with a software Vulkan driver. This is not a
+# test on graphics hardware or with a game.
+name: nexus-window
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [engine-dev]
+    paths: ["app/**", "engine/nexus/**", ".github/workflows/nexus-window.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexus-window-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  window:
+    name: The game inside NEXUS's Linux window (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install what NEXUS and the engine are built with
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev clang lld llvm ninja-build cmake python3 libvulkan-dev mesa-vulkan-drivers libxcb1-dev libxtst6 locales xvfb xauth imagemagick
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: app/go.sum
+      - name: The engine library and the guest program
+        run: |
+          cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target nexus_engine guest_programs
+      - name: NEXUS with its own window
+        working-directory: app
+        run: CGO_ENABLED=1 go build -tags webkitgtk -o /tmp/nexus .
+      - name: A game from start to end in the NEXUS window
+        run: |
+          sudo locale-gen de_DE.UTF-8 && export LC_ALL=de_DE.UTF-8 # a language that writes 59,9: numbers between NEXUS and the engine must not
+          export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          mkdir -p shots
+          # (the runner allows no user namespaces, which WebKit's sandbox needs)
+          WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 timeout 400 dbus-run-session -- xvfb-run -a -s "-screen 0 1280x720x24" \
+            python3 app/tools/uitest/native_window.py /tmp/nexus /tmp/nexus-test build/nexus_engine.so build/guest/game_test.nro shots 2>&1 | tee result.txt
+          # what it said, where the run's page shows it
+          grep "^PASS" result.txt | sed 's/^/::notice::/' | head -9 || true
+          grep "^FAIL" result.txt | sed 's/^/::error::/' | head -9 || true
+          grep -q "^PASS closed" result.txt && ! grep -q "^FAIL" result.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: window-${{ matrix.arch }}
+          path: shots
+          if-no-files-found: ignore
+
+  windows:
+    name: The game inside NEXUS's Windows window
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: app/go.sum
+      - name: The engine library and the guest program
+        shell: pwsh
+        run: |
+          $llvm = "C:\Program Files\LLVM\bin"
+          $env:PATH = "$llvm;$env:PATH"
+          cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl
+          if ($LASTEXITCODE) { exit 1 }
+          cmake --build build --target nexus_engine guest_programs
+          if ($LASTEXITCODE) { exit 1 }
+      - name: NEXUS
+        working-directory: app
+        shell: pwsh
+        run: go build -ldflags "-H windowsgui" -o "$env:RUNNER_TEMP\nexus.exe" .
+      - name: A game from start to end in the NEXUS window
+        shell: pwsh
+        run: |
+          # the runner has no graphics driver: the browser that it has brings a software one, and Vulkan's loader
+          $chrome = Get-ChildItem "C:\Program Files\Google\Chrome\Application" -Recurse -Filter vk_swiftshader_icd.json | Select-Object -First 1
+          if (-not $chrome) { "::error::no software Vulkan driver on this runner"; exit 1 }
+          $vk = "$env:RUNNER_TEMP\vk"; New-Item -ItemType Directory -Force $vk | Out-Null
+          Copy-Item "$($chrome.DirectoryName)\vk_swiftshader*", "$($chrome.DirectoryName)\vulkan-1.dll" $vk
+          $env:VK_ICD_FILENAMES = "$vk\vk_swiftshader_icd.json"; $env:VK_DRIVER_FILES = $env:VK_ICD_FILENAMES
+          $env:PATH = "$vk;$env:PATH"; $env:PYTHONUTF8 = "1"
+          New-Item -ItemType Directory -Force shots | Out-Null
+          $lib = (Get-ChildItem build -Filter nexus_engine.dll -Recurse | Select-Object -First 1).FullName
+          python app/tools/uitest/native_window.py "$env:RUNNER_TEMP\nexus.exe" "$env:RUNNER_TEMP\nexus-test" $lib build/guest/game_test.nro shots 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath result.txt
+          $r = Get-Content result.txt
+          $r | Where-Object { $_ -match "^PASS" } | Select-Object -First 9 | ForEach-Object { "::notice::$_" }
+          $bad = @($r | Where-Object { $_ -match "^FAIL" })
+          if (-not ($r -match "^PASS closed")) { $bad += $r | Select-Object -Last 6 }
+          $bad | Select-Object -First 9 | ForEach-Object { "::error::$_" }
+          if ($bad) { exit 1 }
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: window-windows
+          path: shots
+          if-no-files-found: ignore

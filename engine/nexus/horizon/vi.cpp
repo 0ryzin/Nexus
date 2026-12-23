@@ -137,7 +137,7 @@ struct ViState {
         kernel = &k;
         if (refresh_started) return;
         refresh_started = true;
-        k.AddHostTimer(kRefreshTicks, [this] { Refresh(); });
+        k.AddHostTimer(kRefreshTicks * 100 / std::clamp(cfg ? cfg->speed_percent : 100u, 10u, 1000u), [this] { Refresh(); });
     }
     void Release(Layer& l, int slot) {
         Slot& s = l.slots[slot];

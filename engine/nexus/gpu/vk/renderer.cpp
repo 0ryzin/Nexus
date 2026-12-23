@@ -602,9 +602,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         // (float and sRGB targets are written as without one, in Vulkan as in OpenGL)
     }
     // ---- depth test ----
-    const bool depth_test = surf.has_depth && (reg(0x12CC) & 1);  // without a depth target there is nothing to test against (assumed)
+    const bool depth_test = surf.has_depth && surf.depth.has_depth() && (reg(0x12CC) & 1);  // without a depth target there is nothing to test against (assumed)
     const bool depth_write = surf.has_depth && (reg(0x12E8) & 1) && !(reg(0x07F8) & 1); // SET_ZT_READ_ONLY ENABLE_Z
-    const bool depth_bounds = surf.has_depth && (reg(0x19BC) & 1); // SET_DEPTH_BOUNDS_TEST: the stored depth against MIN..MAX
+    const bool depth_bounds = surf.has_depth && surf.depth.has_depth() && (reg(0x19BC) & 1); // SET_DEPTH_BOUNDS_TEST: the stored depth against MIN..MAX
     if (depth_bounds && !caps.depth_bounds) return "renderer: the depth bounds test (the Vulkan device has none)";
     VkCompareOp depth_op = VK_COMPARE_OP_ALWAYS;
     if (depth_test && !CompareOp(reg(0x130C), depth_op)) return "renderer: depth function " + Hex(reg(0x130C));
@@ -1378,7 +1378,7 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
     }
     if (want_depth) {
         VkClearAttachment a{0, 0, {}};
-        if (z) a.aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+        if (z && surf.depth.has_depth()) a.aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
         if (st && surf.depth.stencil) {
             if (stencil_mask == 0xFF) a.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
             else part.stencil_mask = stencil_mask;

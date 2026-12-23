@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include "common/number.h"
+
 namespace nexus::abi {
 
 class JsonWriter {
@@ -15,9 +17,7 @@ public:
     void Str(const char* k, const std::string& v) { Key(k); Quote(v); }
     void Num(const char* k, double v) {
         Key(k);
-        char b[32];
-        std::snprintf(b, sizeof b, "%.17g", v);
-        s_ += b;
+        s_ += NumberText(v);
     }
     void Bool(const char* k, bool v) { Key(k); s_ += v ? "true" : "false"; }
     void Raw(const char* k, const std::string& json) { Key(k); s_ += json; }
@@ -165,9 +165,9 @@ private:
         if (Lit("false")) { v.type = JsonValue::Bool; return true; }
         if (Lit("null")) return true;
         if (*p_ != '-' && (*p_ < '0' || *p_ > '9')) return false;
-        char* e = nullptr;
+        const char* e = nullptr;
         v.type = JsonValue::Number;
-        v.n = std::strtod(p_, &e); // (the text ends in a zero byte)
+        v.n = ReadNumber(p_, &e); // (the text ends in a zero byte)
         if (e == p_) return false;
         p_ = e;
         return true;

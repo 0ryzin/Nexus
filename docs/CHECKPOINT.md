@@ -40,6 +40,8 @@ nobody needs in real time; changed since.)
 | Pipelines of earlier runs made before the start (23 Dec) | `vk_renderer_prebuilt`, `test_disk_cache` 24 checks; lavapipe only |
 | Services found by comparing with Lichii: several programs per game, inline keyboard, save records, volumes, alarms and others (23 Dec) | `test_services.c` 168, `test_fsp.c`, `test_engine_game` 64 checks |
 | ETC2, 64-thread subgroups, memory kinds in copies, robust access (23 Dec) | `test_vk_renderer` 501 checks, ETC2 against SwiftShader |
+| NEXUS's settings and user reach the engine: docked, language, region, user, V-Sync, aspect, scaling filter, anisotropy, speed limit (23 Dec) | `test_content`, `test_vk_present` 58 checks, `independent_engine.py` 14 checks |
+| The same flow in NEXUS's own window, Windows (WebView2, SwiftShader) and Linux amd64 and arm64 (GTK, lavapipe) | `app/tools/uitest/native_window.py` in the `nexus-window` workflow: written, result to be read from CI |
 | Address spaces of 36 bits and of 32 bits without the alias region | `guest_exefs_36`, `guest_exefs_noalias` |
 | Going on past gaps (`emulator.independentKeepGoing`, `independent/reports`) | `test_engine_game` 58, `test_gpu_cp` 64 checks, `TestLastMissingReport` |
 | Texture buffers, multisampling and resolves, layered and multi-viewport rendering, all clears, storage images | `test_vk_renderer` 242 checks; `tests/deko3d` 30 checks with the real deko3d library; lavapipe only |

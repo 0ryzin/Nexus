@@ -966,3 +966,21 @@ Earlier fixes: see `CHANGELOG.md` and `docs/SOURCE_AUDIT.md`.
   `dedupePads` (controllers.go).
 - GameBanana showed the 1998 Ocarina of Time's mods for the Switch 2 remake (same name):
   `gbKnownGames` and the "(Switch 2)" lookup (gamebanana.go).
+
+## Independent engine (engine/nexus): the application's settings and user were ignored (23 Dec 2026)
+1. **Problem:** docked mode, language, region and the profile chosen in NEXUS had no effect; every game saw the
+   same built-in user.
+2. **Diagnosis:** the session read only the controls from `session.ini`, and the launch request had no user.
+3. **Fix:** `horizon::ReadConsoleSettings` reads `[System]`; the request carries `userId` and `userName`
+   (`abi/session.cpp`, `app/engine.go`).
+4. **Tested:** `test_content` (`ConsoleSettings`), and `independent_engine.py` ("a save for the user who plays"),
+   with a guest program only.
+5. **Recognise it:** a game's language does not follow NEXUS's, or two profiles share one save.
+
+## Independent engine (engine/nexus): numbers followed the desktop's language (23 Dec 2026)
+1. **Problem (found by reading, not reported):** GTK gives the process the user's locale. `printf` then writes `59,9`, so
+   the engine's status was not valid JSON, and `strtod` read the request's and the settings' fractions wrongly.
+2. **Fix:** `common/number.h` (`std::to_chars`, `std::from_chars`) in `abi/json.h`, `abi/session.cpp`, `input/keyboard.cpp`.
+   Do not write or read numbers of an interface with `printf`, `strtod` or `strtof`.
+3. **Tested:** all engine tests; the `nexus-window` workflow runs the window with a German locale.
+4. **Recognise it:** under Linux only, with a language such as German or French, no frame rate and no loading state.

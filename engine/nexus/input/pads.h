@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "input/state.h"
@@ -21,13 +22,23 @@ struct PadInfo { // as the application lists controllers (app/enginehost.go PadI
     u32 vendor = 0, product = 0;
 };
 struct PadChoice { std::string guid; int port = 0; };
+// How one controller feels, as the user set it in NEXUS. Shares of a stick's or trigger's full way.
+struct PadFeel {
+    struct Stick {
+        float inner = 0.10f, outer = 0.95f; // nothing below, everything above
+        bool calibrated = false;            // else the rest position is learnt while playing, and the way taken as whole
+        float centre[2] = {0, 0}, low[2] = {-1, -1}, high[2] = {1, 1}; // where it rests and how far it goes: x, y (up is positive)
+    } stick[2];
+    float trigger = 0.30f; // how far a trigger is pulled to count as pressed
+    float rumble = 1.0f;   // strength of its vibration
+};
+struct PadLive { float raw[4] = {}, sticks[4] = {}, triggers[2] = {}; u64 buttons = 0; }; // left x, y, right x, y; as they are, and as a game gets them
 struct MappedPad { int player = 0; std::string guid, name; int port = 0; };
 
 struct PadOptions {
     std::vector<PadChoice> players;               // controllers in player order; empty: the first connected one plays
     std::map<std::string, std::string> buttons;   // player 1: Switch button -> position ("a": "east"); empty: by position
-    float dead_zone = 0.10f, outer_zone = 0.95f;  // of the sticks' full way
-    float trigger = 0.30f;                        // how far a trigger is pulled to count as pressed
+    std::vector<std::pair<PadChoice, PadFeel>> feel; // of the controllers that the user changed
     bool rumble = true, motion = true;
     std::vector<std::string> home_paddles, capture_paddles; // back buttons (l4, r4, l5, r5) used as Home or Capture
 };
@@ -44,6 +55,10 @@ public:
     virtual std::vector<MappedPad> Mapped() = 0;
     // Players from now on (a running game sees them leave and join).
     virtual void SetPlayers(std::vector<PadChoice> players) = 0;
+    virtual void SetFeel(std::vector<std::pair<PadChoice, PadFeel>> feel) = 0;
+    // What a controller does at this moment, whoever plays with it (for the application's calibration); false when it is
+    // not connected. `buzz` also makes it vibrate for a moment.
+    virtual bool Live(const PadChoice& which, bool buzz, PadLive& out) = 0;
     // Vibrates a player's controller until told otherwise; `right` chooses the half (both share the motors
     // of a controller that has no halves).
     virtual void SetRumble(u32 player, bool right, const Rumble& r) = 0;

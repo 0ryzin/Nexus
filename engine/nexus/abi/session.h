@@ -28,6 +28,7 @@ struct Request { // app/enginehost.go EngineRequest
     std::string game, data_dir, title, applet;
     std::vector<std::string> contents; // updates and add-ons for the game
     std::string config_file;           // the session's settings; the keyboard and mouse controls are read from it
+    std::string user_id, user_name;    // who plays: 32 hex digits (each user has saves of their own), the name games see
     int volume = 100;
     uintptr_t owner_window = 0;
     bool embed = false, fullscreen = false;
@@ -39,13 +40,15 @@ struct Request { // app/enginehost.go EngineRequest
     bool keep_going = false; // past what NEXUS does not have (kernel::KernelOptions)
     bool dialogs = false;              // the application shows the console's own dialogs (keyboard, error message)
     std::string controller_type;       // "" | pro | dual_joycon | handheld
-    input::PadOptions pads;
+    input::PadOptions pads; // (feel: also what the application shows of a controller while no game runs)
     input::KeyboardOptions keyboard;
 
     // Null fields keep their defaults; false when the request names no game or data folder.
     static bool Parse(const JsonValue& o, Request& out);
 };
 std::vector<input::PadChoice> ParsePlayers(const JsonValue& list);
+// [{"guid","port","sticks":[{"inner","outer","centre":[x,y],"low":[x,y],"high":[x,y]},{...}],"trigger","rumble"}]
+std::vector<std::pair<input::PadChoice, input::PadFeel>> ParseFeel(const JsonValue& list);
 
 class Session {
 public:
@@ -64,6 +67,9 @@ public:
     void Screenshot() { ++shots_wanted_; }
     uintptr_t Window() const { return native_; }
     void SetPlayers(std::vector<input::PadChoice> players);
+    void SetFeel(std::vector<std::pair<input::PadChoice, input::PadFeel>> feel);
+    // -1: this session has no controllers to ask (yet)
+    int LivePad(const input::PadChoice& which, bool buzz, input::PadLive& out);
     // The console dialog the game is waiting for ("" when none), and the user's answer to it: 0, -1 when it is not
     // open any more, -2 when the text's length is outside the dialog's limits.
     void DropClosedDialogs();

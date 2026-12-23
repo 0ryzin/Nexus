@@ -249,6 +249,12 @@ std::string PlanSampler(const u32 tsc[8], const TexturePlan& tex, const Capabili
         out.anisotropyEnable = VK_TRUE;
         out.maxAnisotropy = kAniso[s.max_anisotropy];
     }
+    // the user's choice: textures with mipmaps that are filtered anyway; not shadows, whose result would change
+    if (caps.least_anisotropy && caps.sampler_anisotropy && !tex.integer && !out.compareEnable && plan.reduction == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE &&
+        out.magFilter == VK_FILTER_LINEAR && out.minFilter == VK_FILTER_LINEAR && s.mip_filter == 3 && !out.unnormalizedCoordinates) {
+        out.maxAnisotropy = std::max(out.anisotropyEnable ? out.maxAnisotropy : 1.0f, static_cast<float>(caps.least_anisotropy));
+        out.anisotropyEnable = VK_TRUE;
+    }
     // Level of detail: 12-bit clamps and the 13-bit signed bias are taken as fixed point with
     // 8 fractional bits (assumed; open-gpu-doc gives the field widths only). The header has a bias and a lower clamp of
     // the same widths, which are taken to be in the same form and to add to the sampler's.

@@ -107,6 +107,7 @@ void PackDepth(const DepthSurface& z, const u8* guest, u8* zo, u8* so, u32 slice
         const u8* p = guest + off;
         const u64 i = u64{y} * z.width + x;
         if (z.layout == DepthLayout::Z16) { std::memcpy(zo + i * 2, p, 2); return; }
+        if (z.layout == DepthLayout::S8) { std::memset(zo + i * 4, 0, 4); so[i] = *p; return; }
         u32 w;
         std::memcpy(&w, p, 4);
         if (z.layout == DepthLayout::ZF32) { std::memcpy(zo + i * 4, &w, 4); return; }
@@ -123,6 +124,7 @@ void UnpackDepth(const DepthSurface& z, u8* guest, const u8* zi, const u8* si, u
         u8* p = guest + off;
         const u64 i = u64{y} * z.width + x;
         if (z.layout == DepthLayout::Z16) { std::memcpy(p, zi + i * 2, 2); return; }
+        if (z.layout == DepthLayout::S8) { *p = si[i]; return; }
         if (z.layout == DepthLayout::ZF32) { std::memcpy(p, zi + i * 4, 4); return; }
         if (z.layout == DepthLayout::ZF32X24S8) { std::memcpy(p, zi + i * 4, 4); p[4] = si[i]; return; }
         u32 d24;
@@ -272,6 +274,10 @@ std::string SurfaceSet::Read(const u32* regs, bool all_colors, const std::vector
         case 0x13: z.layout = DepthLayout::Z16; z.format = VK_FORMAT_D16_UNORM; z.bpp = 2; break;
         case 0x0A: z.layout = DepthLayout::ZF32; z.format = VK_FORMAT_D32_SFLOAT; z.bpp = 4; break;
         case 0x19: z.layout = DepthLayout::ZF32X24S8; z.format = VK_FORMAT_D32_SFLOAT_S8_UINT; z.bpp = 8; z.stencil = true; break;
+        case 0x17: // (a stencil-only image is optional in Vulkan, and shaders could not move its samples as they do the others')
+            z.layout = DepthLayout::S8; z.bpp = 1; z.stencil = true;
+            z.format = cell.samples() == 1 && CanUse(dev_, VK_FORMAT_D24_UNORM_S8_UINT, kDepthFeatures) ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D32_SFLOAT_S8_UINT;
+            break;
         case 0x16: case 0x14:
             z.layout = z.nv_format == 0x16 ? DepthLayout::S8Z24 : DepthLayout::Z24S8;
             z.bpp = 4;

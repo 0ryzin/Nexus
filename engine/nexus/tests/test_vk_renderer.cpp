@@ -759,12 +759,12 @@ int main(int argc, char** argv) {
         CHECK(read_px(r) == px, "failing depth test (format %x): pixels unchanged", zfmt);
     }
 
-    for (const u32 zfmt : {0x19u, 0x16u}) { // 16: stencil: a stencil-only clear inside a rectangle, then a draw that passes only where the stencil equals 0x5A
+    for (const u32 zfmt : {0x19u, 0x16u, 0x17u}) { // 16 (S8Z24 and ZF32_X24S8; S8, where the depth test finds no depth): stencil: a stencil-only clear inside a rectangle, then a draw that passes only where the stencil equals 0x5A
         Rig r(&renderer);
         r.Setup(colours, 0.25f);
         r.Target(0xD5, true, kW * 4);
         r.Depth(zfmt, kDepth);
-        const u32 zb = zfmt == 0x19 ? 8 : 4;
+        const u32 zb = zfmt == 0x19 ? 8 : zfmt == 0x17 ? 1 : 4;
         std::vector<u8> px0(kW * kH * 4, 0x33);
         r.Put(kTarget, px0.data(), px0.size());
         r.ClearValues(0, 0, 0, 0, 1.0f, 0);
@@ -775,6 +775,7 @@ int main(int argc, char** argv) {
         r.Inc(0x10F8, {0x10});
         r.Inc(0x19D0, {0x2});                                           // stencil 0x5A inside the rectangle
         r.Inc(0x1380, {1, 0x1E00, 0x1E00, 0x1E02, 0x202, 0x5A, 0xFF, 0xFF}); // test on: keep, keep, increment (clamped); EQUAL 0x5A
+        if (zfmt == 0x17) { r.Inc(0x12CC, {1}); r.Inc(0x130C, {0x200}); }   // a depth test that never passes
         r.Draw();
         CHECK(r.Submit(gap), "stencil draw: %s", gap.c_str());
         const BlockLinear zl{kW * zb, kH, 1, 0, 0};
@@ -786,8 +787,9 @@ int main(int argc, char** argv) {
             for (u32 x = 0; x < kW; ++x) {
                 const bool in = x >= 10 && x < 50 && y >= 2 && y < 30;
                 u32 w;
-                std::memcpy(&w, &zmem[zl.Offset(x * zb, y)], 4);
+                std::memcpy(&w, &zmem[zl.Offset(x * zb, y) & ~u64{3}], 4);
                 if (zfmt == 0x19) bad += zmem[zl.Offset(x * 8, y) + 4] != (in ? 0x5B : 0) || std::bit_cast<float>(w) != 1.0f;
+                else if (zfmt == 0x17) bad += zmem[zl.Offset(x, y)] != (in ? 0x5B : 0);
                 else if ((w >> 24) != (in ? 0x5Bu : 0u) || (w & 0xFFFFFF) != 0xFFFFFF) ++bad;
                 const u8* p = &px[(y * kW + x) * 4];
                 if (in) {
@@ -801,7 +803,7 @@ int main(int argc, char** argv) {
         CHECK(bad == 0, "stencil test: %d values differ", bad);
         // two-sided: front ALWAYS / REPLACE with 0x11, back (SET_BACK_STENCIL_*) ALWAYS / REPLACE with 0x22. The
         // triangle winds clockwise in framebuffer coordinates: front-facing under SET_FRONT_FACE CW, back under CCW
-        auto stencil_at = [&](u32 x, u32 y) { u32 w = 0; r.Get(kDepth + zl.Offset(x * zb, y) + (zb - 4), &w, 4); return zb == 8 ? w & 0xFF : w >> 24; };
+        auto stencil_at = [&](u32 x, u32 y) { u32 w = 0; if (zb == 1) { r.Get(kDepth + zl.Offset(x, y), &w, 1); return w; } r.Get(kDepth + zl.Offset(x * zb, y) + (zb - 4), &w, 4); return zb == 8 ? w & 0xFF : w >> 24; };
         r.Inc(0x1380, {1, 0x1E00, 0x1E00, 0x1E01, 0x207, 0x11, 0xFF, 0xFF});
         r.Inc(0x0F54, {0x22, 0xFF, 0xFF});
         r.Inc(0x1594, {1, 0x1E00, 0x1E00, 0x1E01, 0x207});
@@ -3258,6 +3260,23 @@ int main(int argc, char** argv) {
             auto want = [](u32, u32) { return std::array<u8, 4>{51, 102, 153, 204}; };
             if (caps.custom_border_color) CHECK(ok && differ(want) == 0, "a custom border colour: %d pixels differ %s", ok ? differ(want) : -1, gap.c_str());
             else CHECK(!ok && gap.find("custom texture border") != std::string::npos, "a custom border colour refused: %s", gap.c_str());
+        }
+        { // the user's least anisotropy: only for textures with mipmaps that are filtered throughout
+            vk::Capabilities more = caps;
+            more.sampler_anisotropy = true;
+            more.least_anisotropy = 8;
+            const auto got = [&](u32 filter, u32 mip, u32 asked) {
+                auto tsc = tic_tsc::Sampler(filter == 3 ? 2 : filter, filter, mip);
+                tsc.Set(22, 20, asked);
+                vk::TexturePlan tex;
+                vk::SamplerPlan plan;
+                if (const std::string e = vk::PlanSampler(tsc.w, tex, more, plan); !e.empty()) return -1.0f;
+                return plan.info.anisotropyEnable ? plan.info.maxAnisotropy : 0.0f;
+            };
+            CHECK(got(2, 3, 0) == 8 && got(3, 3, 1) == 8 && got(3, 3, 7) == 16, "at least 8: %g %g %g", got(2, 3, 0), got(3, 3, 1), got(3, 3, 7));
+            CHECK(got(1, 3, 0) == 0 && got(2, 1, 0) == 0, "not without filtering or mipmaps: %g %g", got(1, 3, 0), got(2, 1, 0));
+            more.least_anisotropy = 0;
+            CHECK(got(2, 3, 0) == 0 && got(3, 3, 1) == 2, "as the game asks");
         }
         for (u32 reduction : {1u, 2u}) { // the minimum and maximum of the texels a linear filter touches: two columns, 10 and 200
             std::vector<u8> two(64, 0); // (pitch 32)

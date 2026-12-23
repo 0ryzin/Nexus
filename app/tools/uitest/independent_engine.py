@@ -20,63 +20,15 @@ def check(ok, msg):
     print(("PASS " if ok else "FAIL ") + msg, flush=True)
     if not ok: fails.append(msg)
 
-# ---- the X display
-X, T = ctypes.CDLL("libX11.so.6"), ctypes.CDLL("libXtst.so.6")
-X.XOpenDisplay.restype = ctypes.c_void_p
-X.XDefaultRootWindow.argtypes = [ctypes.c_void_p]; X.XDefaultRootWindow.restype = ctypes.c_ulong
-X.XQueryTree.argtypes = [ctypes.c_void_p, ctypes.c_ulong] + [ctypes.c_void_p] * 4
-X.XGetGeometry.argtypes = [ctypes.c_void_p, ctypes.c_ulong] + [ctypes.c_void_p] * 7
-X.XSetInputFocus.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
-X.XStringToKeysym.argtypes = [ctypes.c_char_p]; X.XStringToKeysym.restype = ctypes.c_ulong
-X.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-X.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
-T.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
-dpy = X.XOpenDisplay(None)
-root = X.XDefaultRootWindow(dpy)
-
-def children(w):
-    r, p, n, kids = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_uint(), ctypes.POINTER(ctypes.c_ulong)()
-    X.XQueryTree(dpy, w, ctypes.byref(r), ctypes.byref(p), ctypes.byref(kids), ctypes.byref(n))
-    return [kids[i] for i in range(n.value)]
-def size(w):
-    r, x, y, a, b, c, d = ctypes.c_ulong(), ctypes.c_int(), ctypes.c_int(), ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint()
-    X.XGetGeometry(dpy, w, *(ctypes.byref(v) for v in (r, x, y, a, b, c, d)))
-    return a.value, b.value
-def key(name, hold=0.12):
-    code = X.XKeysymToKeycode(dpy, X.XStringToKeysym(name.encode()))
-    T.XTestFakeKeyEvent(dpy, code, 1, 0); X.XSync(dpy, 0); time.sleep(hold)
-    T.XTestFakeKeyEvent(dpy, code, 0, 0); X.XSync(dpy, 0); time.sleep(0.05)
-def pixel(x=900, y=600):
-    out = subprocess.run(["import", "-window", "root", "-crop", f"1x1+{x}+{y}", "-depth", "8", "rgb:-"], capture_output=True).stdout
-    return out[:3].hex()
+from xscreen import *
+from xscreen import X, T, dpy, root
 def shot(name):
     if SHOTS: subprocess.run(["import", "-window", "root", os.path.join(SHOTS, name + ".png")])
-async def until(f, s=10):
-    end = time.time() + s
-    while time.time() < end:
-        if f(): return True
-        await asyncio.sleep(0.05)
-    return bool(f())
 def state(): return H.api("/api/state")["emulator"]["state"]
-
-BLUE, GREEN, YELLOW = "2040c0", "20c040", "c0c020" # game_test.c
-
-def folder():
-    """A NEXUS folder with only the independent engine, and a game folder with the guest program."""
-    os.makedirs(D, exist_ok=True)
-    open(D + "/portable.txt", "w").close()
-    e = D + "/Engine/independent"
-    os.makedirs(e, exist_ok=True)
-    shutil.copy(ENGINE, e + "/nexus_engine.so")
-    sha = hashlib.sha256(open(ENGINE, "rb").read()).hexdigest()
-    json.dump({"version": "0.1.0-test", "api": 2, "files": {"nexus_engine.so": sha}}, open(e + "/engine.json", "w"))
-    games = os.path.abspath(D + "/Games")
-    os.makedirs(games, exist_ok=True)
-    shutil.copy(GAME, games + "/Colour Test.nro")
 
 
 async def main():
-    folder()
+    folder(D, ENGINE, GAME)
     H.configure(BIN, D)
     async with async_playwright() as pw:
         before = set(children(root))
@@ -143,6 +95,9 @@ async def main():
             check(await until(lambda: not state().get("running"), 15) and await until(lambda: pixel() not in (YELLOW, BLUE)), "closed: back in the library")
             saves = os.path.join(D, "System", "Engine")
             check(os.path.isdir(saves + "/independent/save"), "its own save folder")
+            users = [f.split("-")[0].lower() for f in os.listdir(os.path.join(D, "System", "UserData", "Saves"))]
+            made = [f.lower() for _, dirs, _ in os.walk(saves + "/independent/save") for f in dirs]
+            check(any(u in f for u in users if len(u) == 32 for f in made), f"a save for the user who plays {users} {made}")
             check(not errs, f"no script errors {errs}")
         finally:
             if fails:

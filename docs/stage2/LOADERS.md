@@ -46,7 +46,6 @@ and from the format specifications named in each file.
     sp = 0, as documented);
   - the address space: 39 bits, 36 bits (64-bit programs of the first development kits), 32 bits with and without the
     alias region (without it the heap has its place). 42 bits is reported as not implemented.
-    implemented.
 
 ## Keys and content
 

@@ -147,6 +147,42 @@ int main() {
     Now(*pads);
     CHECK(pads->HomePresses() == 2 && pads->CapturePresses() == 1, "a back button as Home; the share button");
 
+    // the user's settings of one controller: a wide dead zone, a calibrated stick, a light trigger, half the vibration
+    xbox.Press(SDL_GAMEPAD_BUTTON_LEFT_PADDLE1, false);
+    xbox.Press(SDL_GAMEPAD_BUTTON_MISC1, false);
+    PadFeel feel;
+    feel.stick[0].inner = 0.5f;
+    PadFeel::Stick& worn = feel.stick[1]; // rests at 0.2, 0 and goes from -0.6 to 0.7 and from -1 to 1
+    worn.inner = 0; worn.outer = 1; worn.calibrated = true;
+    worn.centre[0] = 0.2f; worn.low[0] = -0.6f; worn.high[0] = 0.7f;
+    feel.trigger = 0.1f;
+    feel.rumble = 0.5f;
+    pads->SetFeel({{{list[1].guid, 0}, feel}});
+    const auto at = [](float v) { return static_cast<int>(v * 32767); };
+    ds5.Axis(SDL_GAMEPAD_AXIS_LEFTX, at(0.45f));
+    ds5.Axis(SDL_GAMEPAD_AXIS_RIGHTX, at(0.2f));
+    ds5.Axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, at(-0.7f)); // 15 % (a virtual trigger goes from -1 to 1)
+    f = Now(*pads);
+    CHECK(f.pads[0].sticks[0] == 0 && std::abs(f.pads[0].sticks[2]) < 10 && f.pads[0].buttons == ZR, "%d %d %llx", f.pads[0].sticks[0], f.pads[0].sticks[2], (unsigned long long)f.pads[0].buttons);
+    for (const auto& [raw, want] : {std::pair{0.7f, 1.0f}, {-0.6f, -1.0f}, {0.45f, 0.5f}, {-0.2f, -0.5f}, {0.9f, 1.0f}}) {
+        ds5.Axis(SDL_GAMEPAD_AXIS_RIGHTX, at(raw));
+        f = Now(*pads);
+        CHECK(Close(f.pads[0].sticks[2] / 32767.0f, want), "calibrated: %g is %g, not %g", raw, f.pads[0].sticks[2] / 32767.0f, want);
+        PadLive live;
+        CHECK(pads->Live({list[1].guid, 0}, false, live) && Close(live.raw[2], raw) && Close(live.sticks[2], want) && Close(live.triggers[1], 0.15f) && live.buttons == ZR, "as the calibration page sees it");
+    }
+    CHECK(f.pads[1].sticks[0] > 23000, "the other controller as before (%d)", f.pads[1].sticks[0]);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20)); // (sent at most every 10 ms)
+    pads->SetRumble(0, false, {1.0f, 160, 0, 320});
+    Now(*pads);
+    CHECK(ds5.low == 32768, "half the strength (%u)", ds5.low);
+    pads->SetRumble(0, false, {});
+    Now(*pads);
+    PadLive buzzed;
+    CHECK(pads->Live({list[0].guid, 0}, true, buzzed) && xbox.low > 30000, "a try of the vibration (%u)", xbox.low);
+    CHECK(!pads->Live({"none", 0}, false, buzzed), "no such controller");
+    ds5.Axis(SDL_GAMEPAD_AXIS_LEFTX, 0); ds5.Axis(SDL_GAMEPAD_AXIS_RIGHTX, 0); ds5.Axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, -32768);
+
     // unplugged: the player's place stays empty, and the same controller gets it back
     ds5.Unplug();
     f = Now(*pads);

@@ -23,6 +23,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <sstream>
+#include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <system_error>
@@ -249,6 +251,38 @@ std::shared_ptr<kernel::ServiceObject> MakeAccU0(const std::string& name, std::s
     return s;
 }
 } // namespace
+
+ConsoleSettings ReadConsoleSettings(const std::string& ini, HostConfig& cfg) {
+    std::map<std::string, std::string> v;
+    std::stringstream f(ini);
+    std::string section;
+    for (std::string line; std::getline(f, line);) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (!line.empty() && line[0] == '[') { section = line + "/"; continue; }
+        if (const size_t eq = line.find('='); eq != std::string::npos) v[section + line.substr(0, eq)] = line.substr(eq + 1);
+    }
+    const auto number = [&](const std::string& name, u32 most, u32 otherwise) {
+        const auto it = v.find(name), plain = v.find(name + "\\default");
+        if (it == v.end() || (plain != v.end() && plain->second == "true")) return otherwise;
+        char* end = nullptr;
+        const unsigned long n = std::strtoul(it->second.c_str(), &end, 10);
+        if (it->second == "true") return 1u;
+        if (it->second == "false") return 0u;
+        return end == it->second.c_str() || n > most ? otherwise : static_cast<u32>(n);
+    };
+    cfg.docked = number("[System]/use_docked_mode", 1, 1) != 0;
+    cfg.language = kLanguages[number("[System]/language_index", kLanguageCount - 1, 1)];
+    static constexpr i32 kRegions[7] = {0, 1, 2, 3, 5, 4, 4}; // Japan, USA, Europe, Australia, China, Korea, Taiwan
+    cfg.region = kRegions[number("[System]/region_index", 6, 1)];
+    ConsoleSettings s;
+    cfg.speed_percent = number("[Core]/use_speed_limit", 1, 1) ? std::max(10u, number("[Core]/speed_limit", 1000, 100)) : 1000;
+    s.vsync = number("[Renderer]/use_vsync", 3, s.vsync);
+    s.aspect = number("[Renderer]/aspect_ratio", 4, 0);
+    s.nearest = number("[Renderer]/scaling_filter", 100, 1) == 0;
+    static constexpr u32 kAnisotropy[6] = {0, 0, 2, 4, 8, 16};
+    s.anisotropy = kAnisotropy[number("[Renderer]/max_anisotropy", 5, 0)];
+    return s;
+}
 
 u64 LanguageCodeValue(const std::string& code) {
     u64 v = 0;

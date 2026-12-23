@@ -14,7 +14,8 @@ def configure(binary, data):
         sys.exit(f"{data} is not a portable test folder (no portable.txt): refusing to run against this computer's own NEXUS data")
     BIN, D = binary, data
 PORT = "8774"
-HZ = os.sysconf("SC_CLK_TCK")
+HZ = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 0
+EXE = "NEXUS.exe" if os.name == "nt" else "NEXUS"
 
 FAKE_PAD = """
 window.__pads = [];
@@ -51,13 +52,16 @@ def api(path, body=None, timeout=5):
     return json.loads(urllib.request.urlopen(rq, timeout=timeout).read() or b"null")
 
 def start():
-    subprocess.run(["pkill", "-x", "NEXUS"], stderr=subprocess.DEVNULL)  # any earlier run on this port
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/IM", EXE], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        subprocess.run(["pkill", "-x", "NEXUS"], stderr=subprocess.DEVNULL)  # any earlier run on this port
     for _ in range(50):
         try:
             api("/api/state", timeout=0.2); time.sleep(0.1)
         except Exception:
             break
-    shutil.copy(BIN, D + "/NEXUS")
+    shutil.copy(BIN, D + "/" + EXE)
     # the one-time Steam offers (Linux) would open a dialog over every test
     os.makedirs(D + "/System", exist_ok=True)
     with open(D + "/System/steam-offers.json", "w") as f:
@@ -65,7 +69,7 @@ def start():
     env = dict(os.environ, NEXUS_PORT=PORT, NEXUS_DEV_NOAUTH="1", NEXUS_FAKE_ENGINE=os.environ.get("NEXUS_FAKE_ENGINE", "1"), NEXUS_FAKE_PLAY=os.environ.get("NEXUS_FAKE_PLAY", "600s"),
                NEXUS_HARDWARE=os.environ.get("NEXUS_HARDWARE", "/tmp/hw-rtx.json"))
     t0 = time.perf_counter()
-    p = subprocess.Popen([D + "/NEXUS"], cwd=D, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    p = subprocess.Popen([os.path.join(os.path.abspath(D), EXE)], cwd=D, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     while True:
         try:
             api("/api/state"); break

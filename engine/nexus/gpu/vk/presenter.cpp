@@ -91,6 +91,7 @@ std::string Presenter::Init() {
     NEXUS_GET_I(support_, vkGetPhysicalDeviceSurfaceSupportKHR);
     NEXUS_GET_I(caps_, vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
     NEXUS_GET_I(formats_, vkGetPhysicalDeviceSurfaceFormatsKHR);
+    NEXUS_GET_I(modes_, vkGetPhysicalDeviceSurfacePresentModesKHR);
     NEXUS_GET_D(create_swapchain_, vkCreateSwapchainKHR);
     NEXUS_GET_D(destroy_swapchain_, vkDestroySwapchainKHR);
     NEXUS_GET_D(swapchain_images_, vkGetSwapchainImagesKHR);
@@ -146,7 +147,14 @@ std::string Presenter::CreateSwapchain() {
     ci.preTransform = (sc.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : sc.currentTransform;
     ci.compositeAlpha = (sc.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
                                                                                           : static_cast<VkCompositeAlphaFlagBitsKHR>(sc.supportedCompositeAlpha & -sc.supportedCompositeAlpha);
-    ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    // FIFO is the one that every device has
+    static constexpr VkPresentModeKHR kModes[4] = {VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_FIFO_RELAXED_KHR};
+    modes_(dev_.physical(), surface_, &n, nullptr);
+    std::vector<VkPresentModeKHR> modes(n);
+    modes_(dev_.physical(), surface_, &n, modes.data());
+    mode_ = kModes[options_.vsync & 3];
+    if (std::find(modes.begin(), modes.end(), mode_) == modes.end()) mode_ = VK_PRESENT_MODE_FIFO_KHR;
+    ci.presentMode = mode_;
     ci.clipped = VK_TRUE;
     ci.oldSwapchain = swapchain_;
     VkSwapchainKHR next = VK_NULL_HANDLE;
@@ -298,9 +306,12 @@ std::string Presenter::Present(const GuestFrame& frame, WorkLock* lock) {
     f.vkWaitForFences(d, 1, &acquired_, VK_TRUE, UINT64_MAX);
     f.vkResetFences(d, 1, &acquired_);
     }
-    // fit the window, the aspect ratio kept
-    const double scale = std::min(double(extent_.width) / w, double(extent_.height) / h);
-    const i32 dw = std::max(1, static_cast<i32>(std::lround(w * scale))), dh = std::max(1, static_cast<i32>(std::lround(h * scale)));
+    // fit the window; the picture has its own shape unless the user wants another
+    static constexpr double kShapes[5] = {0, 4.0 / 3, 21.0 / 9, 16.0 / 10, 0};
+    const u32 aspect = std::min(options_.aspect, 4u);
+    const double shape = aspect == 4 ? double(extent_.width) / extent_.height : aspect ? kShapes[aspect] : double(w) / h;
+    const double fit = std::min<double>(extent_.width, extent_.height * shape);
+    const i32 dw = std::max(1, static_cast<i32>(std::lround(fit))), dh = std::max(1, static_cast<i32>(std::lround(fit / shape)));
     const i32 dx = (static_cast<i32>(extent_.width) - dw) / 2, dy = (static_cast<i32>(extent_.height) - dh) / 2;
     window_.SetPicture(dx, dy, static_cast<u32>(dw), static_cast<u32>(dh));
     const VkImage dst = images_[index];
@@ -322,7 +333,7 @@ std::string Presenter::Present(const GuestFrame& frame, WorkLock* lock) {
         if (on_device && (frame.transform & 2)) std::swap(blit.srcOffsets[0].y, blit.srcOffsets[1].y);
         const bool same = dw == static_cast<i32>(w) && dh == static_cast<i32>(h);
         f.vkCmdBlitImage(cmd, src_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
-                         (linear_ && !same) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+                         (linear_ && !same && !options_.nearest) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
         ImageBarrier(f, cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0,
                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     }, why);
