@@ -12,6 +12,7 @@
 #include <array>
 #include <cstring>
 #include <random>
+#include <string_view>
 
 #include "horizon/services.h"
 #include "horizon/table_service.h"
@@ -76,6 +77,20 @@ constexpr Packed kPacked[] = {
     4}, {Wrinkle, 5, 20, 4}, {Makeup, 5, 24, 4}, {EyeX, 5, 28, 4}, {BrowScale, 6, 0, 4}, {BrowRotate, 6, 4, 4}, {BrowX, 6, 8, 4},
     {BrowY, 6, 12, 4}, {NoseScale, 6, 16, 4}, {MouthScale, 6, 20, 4}, {MustacheScale, 6, 24, 4}, {MoleScale, 6, 28, 4}};
 static_assert(std::size(kPacked) == FieldCount - 1);
+constexpr size_t kCore = 0x30; // CoreData: the packed features and the name
+void Pack(const CharInfo& m, u8* core) {
+    u32 words[7] = {};
+    for (const Packed& p : kPacked) words[p.word] |= ((p.field == BrowY ? m.f[p.field] - 3u : m.f[p.field]) & ((1u << p.width) - 1)) << p.bit;
+    std::memcpy(core, words, sizeof words);
+    std::memcpy(core + sizeof words, m.name.data(), kCore - sizeof words);
+}
+void Unpack(const u8* core, CharInfo& m) {
+    u32 words[7];
+    std::memcpy(words, core, sizeof words);
+    for (const Packed& p : kPacked) m.f[p.field] = static_cast<u8>(words[p.word] >> p.bit & ((1u << p.width) - 1));
+    m.f[BrowY] += 3;
+    std::memcpy(m.name.data(), core + sizeof words, kCore - sizeof words);
+}
 constexpr size_t kSlot = 0x44, kSlots = 100, kTail = 4 + kSlots * kSlot;
 u16 Crc(const u8* p, size_t n) { // CRC-16/CCITT
     u32 crc = 0;
@@ -93,16 +108,66 @@ std::vector<CharInfo> ReadDatabase(const std::vector<u8>& b) {
     for (size_t i = 0; i < b[kTail + 1]; ++i) {
         const u8* e = b.data() + 4 + i * kSlot;
         if (!Sealed(e, 0x40)) continue;
-        u32 words[7];
-        std::memcpy(words, e, sizeof words);
         CharInfo m;
-        for (const Packed& p : kPacked) m.f[p.field] = static_cast<u8>(words[p.word] >> p.bit & ((1u << p.width) - 1));
-        m.f[BrowY] += 3;
-        std::memcpy(m.name.data(), e + 0x1C, 20);
+        Unpack(e, m);
         std::memcpy(m.id.data(), e + 0x30, 16);
         if (Valid(m) && m.f[Type] == 0) out.push_back(m); // (special characters are listed only with a special key)
     }
     return out;
+}
+std::array<u8, kSlot> Stored(const CharInfo& m) { // StoreData, as in the database
+    std::array<u8, kSlot> d{};
+    Pack(m, d.data());
+    std::memcpy(d.data() + kCore, m.id.data(), 16);
+    auto seal = [&](size_t at, u16 c) { d[at] = static_cast<u8>(c >> 8); d[at + 1] = static_cast<u8>(c); };
+    seal(0x40, Crc(d.data(), 0x40));
+    // The console's own id, then as many zero bits as the data has: the id that NEXUS's Mii editor uses (app/mii.go)
+    u32 crc = 0;
+    const auto shift = [&crc] { crc <<= 1; if (crc & 0x10000) crc ^= 0x1021; };
+    for (char c : std::string_view("Eden Default UID")) { for (int k = 0; k < 8; ++k) shift(); crc ^= static_cast<u8>(c); }
+    for (size_t k = 0; k < kSlot * 8; ++k) shift();
+    seal(0x42, static_cast<u16>(crc));
+    return d;
+}
+// The characters of the 3DS and the Wii U (0x60 bytes, "Ver3"), which amiibo and transferred saves hold. Where each
+// feature is, and the few colours of then among those of now: Lichii's ver3_store_data.h and raw_data.cpp (the
+// numbers are the console's).
+struct Old { Field field; u8 at, bit, width; };
+constexpr Old kOld[] = {
+    {FontRegion, 0x01, 4, 2}, {Gender, 0x18, 0, 1}, {Color, 0x18, 10, 4}, {Height, 0x2E, 0, 8}, {Build, 0x2F, 0, 8}, {FaceType, 0x30, 1, 4}, {FaceColor, 0x30, 5, 3},
+    {Wrinkle, 0x31, 0, 4}, {Makeup, 0x31, 4, 4}, {Hair, 0x32, 0, 8}, {HairColor, 0x33, 0, 3}, {HairFlip, 0x33, 3, 1},
+    {Eye, 0x34, 0, 6}, {EyeColor, 0x34, 6, 3}, {EyeScale, 0x34, 9, 4}, {EyeAspect, 0x34, 13, 3}, {EyeRotate, 0x34, 16, 5}, {EyeX, 0x34, 21, 4}, {EyeY, 0x34, 25, 5},
+    {Brow, 0x38, 0, 5}, {BrowColor, 0x38, 5, 3}, {BrowScale, 0x38, 8, 4}, {BrowAspect, 0x38, 12, 3}, {BrowRotate, 0x38, 16, 4}, {BrowX, 0x38, 21, 4}, {BrowY, 0x38, 25, 5},
+    {Nose, 0x3C, 0, 5}, {NoseScale, 0x3C, 5, 4}, {NoseY, 0x3C, 9, 5}, {Mouth, 0x3E, 0, 6}, {MouthColor, 0x3E, 6, 3}, {MouthScale, 0x3E, 9, 4}, {MouthAspect, 0x3E, 13, 3},
+    {MouthY, 0x40, 0, 5}, {Mustache, 0x40, 5, 3}, {Beard, 0x42, 0, 3}, {BeardColor, 0x42, 3, 3}, {MustacheScale, 0x42, 6, 4}, {MustacheY, 0x42, 10, 5},
+    {Glass, 0x44, 0, 4}, {GlassColor, 0x44, 4, 3}, {GlassScale, 0x44, 7, 4}, {GlassY, 0x44, 11, 5}, {Mole, 0x46, 0, 1}, {MoleScale, 0x46, 1, 4}, {MoleX, 0x46, 5, 5}, {MoleY, 0x46, 10, 5}};
+CharInfo Random(u32 age, u32 gender, u32 race);
+constexpr size_t kOldSize = 0x60;
+bool FromOld(const std::array<u8, kOldSize>& d, CharInfo& m) {
+    static constexpr u8 hair[8] = {8, 1, 2, 3, 4, 5, 6, 7}, eye[6] = {8, 9, 10, 11, 12, 13}, mouth[5] = {19, 20, 21, 22, 23}, glass[6] = {8, 14, 15, 16, 17, 18};
+    if (d[0] != 3 && d[0] != 0) return false; // the version
+    for (const Old& o : kOld) {
+        u32 v = 0;
+        std::memcpy(&v, d.data() + o.at, std::min<size_t>(4, o.bit + o.width > 16 ? 4 : o.bit + o.width > 8 ? 2 : 1));
+        v = v >> o.bit & ((1u << o.width) - 1);
+        switch (o.field) {
+        case HairColor: case BrowColor: case BeardColor: v = hair[v]; break;
+        case FaceColor: if (v > 5) return false; break;
+        case EyeColor: if (v > 5) return false; v = eye[v]; break;
+        case MouthColor: if (v > 4) return false; v = mouth[v]; break;
+        case GlassColor: if (v > 5) return false; v = glass[v]; break;
+        case Glass: if (v > 8) return false; break;
+        default: break;
+        }
+        m.f[o.field] = static_cast<u8>(v);
+    }
+    u16 when; // born: month 4:1, day 9:5
+    std::memcpy(&when, d.data() + 0x18, 2);
+    if ((when >> 1 & 15) > 12) return false;
+    m.name = {};
+    std::memcpy(m.name.data(), d.data() + 0x1A, 20);
+    m.id = Random(3, 2, 3).id; // (it had none of this kind)
+    return Valid(m);
 }
 constexpr u32 kDefaults = 8;
 CharInfo Default(u32 i) { // eight characters of NEXUS's own: hair, colours and eyes differ
@@ -224,6 +289,54 @@ std::shared_ptr<kernel::ServiceObject> MakeDatabase(bool system, std::shared_ptr
         return kReplied;
     });
     s->On(22, [](CmifContext& c) { u32 v; return c.In(0, v) ? kReplied : c.Gap("mii: SetInterfaceVersion without its version"); });
+    auto stored = [flag, own](bool elements) { // Get2, Get3: as they are kept in the database, with their source or without
+        return [=](CmifContext& c) {
+            u32 f = 0;
+            if (!flag(c, f)) return c.Gap("mii: Get without its source");
+            const size_t each = kSlot + (elements ? 4 : 0);
+            std::vector<u8> out;
+            auto add = [&](const CharInfo& m, u8 source) {
+                const auto d = Stored(m);
+                out.insert(out.end(), d.begin(), d.end());
+                if (elements) out.insert(out.end(), {source, 0, 0, 0});
+            };
+            if (f & kFromDatabase) for (const CharInfo& m : *own) add(m, 0);
+            for (u32 i = 0; i < kDefaults && (f & kFromDefaults); ++i) add(Default(i), 1);
+            const size_t have = out.size() / each, n = std::min<size_t>(have, static_cast<size_t>(c.request.b.empty() ? 0 : c.request.b[0].size / each));
+            size_t w = 0;
+            if (n && !c.WriteOutBuffer(0, out.data(), n * each, &w)) return c.Gap("mii: Get: the buffer cannot be written");
+            if (n < have) return Fail(c, MiiError(2));
+            c.Out<u32>(static_cast<u32>(n));
+            return kReplied;
+        };
+    };
+    s->On(8, stored(true)).On(9, stored(false));
+    s->On(23, [](CmifContext& c) { // Convert: a character of the 3DS or the Wii U
+        std::array<u8, kOldSize> d;
+        if (!c.In(0, d)) return c.Gap("mii: Convert without its character");
+        CharInfo m = Plain();
+        if (!FromOld(d, m)) return Fail(c, MiiError(kInvalidCharInfo));
+        c.Out(m);
+        return kReplied;
+    });
+    s->On(24, [](CmifContext& c) { // ConvertCoreDataToCharInfo
+        std::array<u8, kCore> d;
+        if (!c.In(0, d)) return c.Gap("mii: ConvertCoreDataToCharInfo without its character");
+        CharInfo m = Random(3, 2, 3); // (for an id of its own)
+        Unpack(d.data(), m);
+        if (!Valid(m)) return Fail(c, MiiError(kInvalidCharInfo));
+        c.Out(m);
+        return kReplied;
+    });
+    s->On(25, [](CmifContext& c) { // ConvertCharInfoToCoreData
+        CharInfo m;
+        if (!c.In(0, m)) return c.Gap("mii: ConvertCharInfoToCoreData without its character");
+        if (!Valid(m)) return Fail(c, MiiError(kInvalidCharInfo));
+        std::array<u8, kCore> d{};
+        Pack(m, d.data());
+        c.Out(d);
+        return kReplied;
+    });
     auto refuse = [](u32 d) { return [d](CmifContext& c) { return Fail(c, MiiError(d)); }; };
     if (!system) for (u32 cmd : {10u, 12u, 13u, 14u, 20u}) s->On(cmd, refuse(kPermissionDenied)); // the Mii editor's commands
     for (u32 cmd : {15u, 16u, 17u}) s->On(cmd, refuse(kTestModeOnly));
