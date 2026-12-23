@@ -25,7 +25,9 @@ finished, all build and test jobs green.
 
 ## Current phase
 
-The remaining GPU items (list item 1 below).
+**The 0.9.14 packages were handed to the user on 23 Dec 2026**, made from `787bd0a` with every CI job green (the Android emulator job
+after one rerun: its emulator had not started NEXUS in time; nothing in the app had changed). Next: what the user finds on a PC and a Steam Deck.
+How the packages are made, and what was checked: `docs/stage2/PACKAGING.md`.
 
 ## Latest verified commit
 

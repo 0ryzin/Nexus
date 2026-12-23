@@ -11,6 +11,8 @@ Your tests are the first on a real graphics card.
 
 ## Before you start
 
+- To keep this build apart from the NEXUS you use, give it its own data: on Windows, make an empty file `portable.txt` beside
+  `NEXUS.exe`; on Linux, start it with `NEXUS_DATA=~/nexus-test` in front. Otherwise it opens your usual library, settings and saves.
 - Close NEXUS. Make a copy of your NEXUS data first (Settings shows the folder). NEXUS does not change your saves for this
   build, but this is a test build.
 - Update your graphics driver. The independent engine needs Vulkan 1.2.
@@ -39,6 +41,7 @@ Your tests are the first on a real graphics card.
 2. Extract the ZIP, open the folder `NEXUS` in it and start `./nexus`. Your data goes to `~/.local/share/NEXUS`, not into the folder.
 3. **The NEXUS Engine (the usual one) in it was compiled for ARM64 for the first time since 0.9.8.** It is less tested than on the other
    computers.
+4. If the window stays blank, start it with `WEBKIT_DISABLE_DMABUF_RENDERER=1 ./nexus`.
 
 Your library, users, settings, keys, firmware and saves are kept.
 
