@@ -561,6 +561,7 @@ void Session::Run() {
     std::unique_ptr<Saver> saver;
     // the game, and after it any program of its own it asks for, or itself again (am ExecuteProgram)
     bool fresh = false;
+    std::string homebrew; // an NRO on the SD card that another one started
     for (i32 program = 0; !stop_;) {
         i32 next = -1;
         if (fresh) { // nothing of the last program's memory is known to the new one's renderer
@@ -604,7 +605,7 @@ void Session::Run() {
         if (ReadFile(data / "nand" / "system" / "save" / "8000000000000030" / "MiiDatabase.dat", miis)) rt.config().mii_database.assign(miis.begin(), miis.end());
 
         // the game: packaged content with the user's keys, an ExeFS folder or an NRO
-        const fsys::path game = P(req_.game);
+        const fsys::path game = P(homebrew.empty() ? req_.game : homebrew);
         std::string ext = S(game.extension());
         for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         std::string load_error;
@@ -710,7 +711,12 @@ void Session::Run() {
             std::string shown_error;
             { std::lock_guard<std::mutex> l(m_); shown_error = present_error; }
             if (!shown_error.empty()) return Fail("present", shown_error);
-            if (r.kind == kernel::RunResult::AllExited) { next = rt.next_program(); break; }
+            if (r.kind == kernel::RunResult::AllExited) {
+                next = rt.next_program();
+                opt.homebrew_arguments.clear();
+                if (std::string f = next < 0 ? rt.next_homebrew(&opt.homebrew_arguments) : ""; !f.empty()) { homebrew = std::move(f); next = 0; }
+                break;
+            }
             if (r.kind == kernel::RunResult::Stopped) { // a NEXUS gap or a guest fault
                 Missing("(the game stopped here) " + r.message);
                 return Fail("engine", r.message);

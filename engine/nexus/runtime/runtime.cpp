@@ -43,6 +43,7 @@ Runtime::Runtime(const LaunchOptions& opt) {
     cfg->input = opt.input;
     cfg->user_channel = opt.user_channel;
     cfg->previous_program = opt.previous_program;
+    homebrew_arguments_ = opt.homebrew_arguments;
     cfg->romfs = [this](u64 program_id) -> fs::StoragePtr {
         if (process_ && process_->program_id == program_id) return romfs_;
         auto it = programs_.find(program_id);
@@ -96,6 +97,68 @@ kernel::Layout Runtime::DefaultLayout32(bool alias) {
     return l;
 }
 
+namespace {
+constexpr u64 kNextPath = 0x200, kNextArguments = 0x400; // in the page of settings: 0x200 and 0x800 bytes
+}
+// What the console's homebrew loader gives a program (switchbrew, Homebrew ABI): X0 a list of settings, X1 all ones, X30
+// where to go at the end; among the settings its own path on the SD card, from which it finds its data and its RomFS.
+// `at`: two free pages.
+std::string Runtime::HomebrewEnvironment(kernel::Thread& t, kernel::Handle main_thread, u64 at, std::span<const u8> file, const std::string& name) {
+    namespace fsys = std::filesystem;
+    const fsys::path host = PathOf(name), sd = PathOf(cfg_->sd_root);
+    std::error_code ec;
+    fsys::create_directories(sd / "switch", ec);
+    std::string leaf = Utf8Of(host.filename()), folder = Utf8Of(host.stem());
+    for (char& c : leaf) if (c == '"') c = '_';
+    // where it is on the card, or beside its data if there is a folder of its name
+    const std::string there = Utf8Of(fsys::weakly_canonical(host, ec).lexically_relative(fsys::weakly_canonical(sd, ec)).generic_u8string());
+    cfg_->program_path = !there.empty() && !there.starts_with("..") ? "/" + there : "/switch/" + (fsys::is_directory(sd / "switch" / PathOf(folder), ec) ? folder + "/" : "") + leaf;
+    cfg_->program_file = std::make_shared<fs::MemoryStorage>(std::vector<u8>(file.begin(), file.end()));
+    struct Entry { u32 key, flags; u64 value[2]; };
+    static_assert(sizeof(Entry) == 24);
+    constexpr u64 kArguments = 0xE00;
+    const Entry list[] = {{1, 0, {main_thread, 0}},
+                          {2, 0, {at + kNextPath, at + kNextArguments}}, // where it writes what to start after it
+                          {5, 0, {0, at + kArguments}},      // the command line
+                          {6, 0, {~u64{0}, ~u64{0}}},        // system calls that may be made
+                          {17, 0, {~u64{0}, 0}},
+                          {7, 0, {0, 0}},                    // it runs as an application
+                          {0, 0, {0, 0}}};
+    std::string arguments = homebrew_arguments_.empty() ? "\"sdmc:" + cfg_->program_path + "\"" : homebrew_arguments_;
+    arguments.resize(std::min<size_t>(arguments.size(), mem::kPageSize - kArguments - 1));
+    const u32 leave[2] = {0xD40000E1, 0x14000000}; // SVC ExitProcess; B .
+    auto& p = *process_;
+    namespace ms = kernel::memstate;
+    if (!kernel_->MapNew(p, at, mem::kPageSize, ms::Normal, mem::PermRW).ok() || !kernel_->MapNew(p, at + mem::kPageSize, mem::kPageSize, ms::Code, mem::PermRW).ok()) return "mapping the homebrew settings failed";
+    p.memory->Write(at, list, sizeof list);
+    p.memory->Write(at + kArguments, arguments.c_str(), arguments.size() + 1);
+    p.memory->Write(at + mem::kPageSize, leave, sizeof leave);
+    p.memory->Protect(at + mem::kPageSize, mem::kPageSize, mem::PermRX);
+    homebrew_settings_ = at;
+    t.context.x[0] = at;
+    t.context.x[1] = ~u64{0};
+    t.context.x[30] = at + mem::kPageSize;
+    return "";
+}
+
+std::string Runtime::next_homebrew(std::string* arguments) const {
+    if (!homebrew_settings_) return "";
+    auto text = [&](u64 at, size_t n) {
+        std::string s(n, '\0');
+        if (process_->memory->Read(at, s.data(), n) != MemFault::None) s.clear();
+        s.resize(std::min(s.size(), s.find('\0')));
+        return s;
+    };
+    std::string path = text(homebrew_settings_ + kNextPath, 0x200);
+    if (path.starts_with("sdmc:")) path.erase(0, 5);
+    if (path.empty() || path.find("..") != std::string::npos) return "";
+    const std::filesystem::path file = PathOf(cfg_->sd_root) / PathOf(path.substr(path.find_first_not_of('/') == std::string::npos ? path.size() : path.find_first_not_of('/')));
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(file, ec)) return "";
+    if (arguments) *arguments = text(homebrew_settings_ + kNextArguments, 0x800);
+    return Utf8Of(file);
+}
+
 std::string Runtime::LoadNro(std::span<const u8> file, const std::string& name, bool aarch32) {
     loader::NroInfo nro;
     if (std::string e = loader::ParseNro(file, nro); !e.empty()) return "NRO: " + e;
@@ -140,6 +203,9 @@ std::string Runtime::LoadNro(std::span<const u8> file, const std::string& name, 
     if (kernel::Result r = k.CreateThread(p, base, 0, stack_base + kMainStackSize, kMainThreadPriority, 0, &t, &h); !r.ok())
         return "creating the main thread failed";
     t->context.x[1] = h;
+    if (!aarch32 && !cfg_->sd_root.empty())
+        if (std::string e = HomebrewEnvironment(*t, h, stack_base + kMainStackSize + mem::kPageSize, file, name); !e.empty()) return e;
+    p.entry = base;
     k.StartThread(*t);
     k.Trace("loader: " + name + " loaded at 0x" + [](u64 v) { char b[20]; std::snprintf(b, sizeof b, "%llx", (unsigned long long)v); return std::string(b); }(base) +
             " (text " + std::to_string(nro.text_size) + ", ro " + std::to_string(nro.ro_size) + ", data " +
@@ -165,6 +231,7 @@ std::string Runtime::StartMainThread(u64 entry, u64 stack_size, i32 priority, i3
     kernel::Handle h = 0;
     if (kernel::Result r = k.CreateThread(p, entry, 0, sp, priority, core, &t, &h); !r.ok()) return "creating the main thread failed";
     t->context.x[1] = h;
+    p.entry = entry;
     k.StartThread(*t);
     return "";
 }
