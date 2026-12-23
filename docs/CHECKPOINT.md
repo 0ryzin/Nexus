@@ -36,6 +36,7 @@ nobody needs in real time; changed since.)
 |---|---|
 | **Programs NEXUS did not write** (23 Dec): devkitPro's switch-examples, built with their own toolchain; every 3D one draws, three programs end otherwise for known reasons | CI job `nexus-homebrew`, `tests/homebrew/expected.txt`; pictures not compared with a console's |
 | **A whole game** (23 Dec): QuakespasmNX with LibreQuake's data runs for the job's four minutes, with buttons pressed; also the homebrew menu and borealis' demo | CI job `nexus-homebrew`, part `apps`; judged by numbers about its pictures, which nobody has looked at; software Vulkan |
+| **The same game in the application** (23 Dec): started from the library, played for minutes inside NEXUS's own GTK window with keys through the user's bindings, paused under NEXUS Home and continued | `app/tools/uitest/native_app.py`, job `nexus-homebrew`, part `apps`; software Vulkan, an X server without a screen |
 | All eight file formats through the application: NSP, XCI, NRO, NSZ, XCZ, NUP, NCA, NSO (23 Dec) | `app/tools/uitest/independent_formats.sh`; made-up packages, compressed only with NEXUS's own test encoder |
 | Renderer: draws, clears, compute, textures (incl. depth and stencil, cube arrays, 1D arrays), surface cache, texture cache, batching, front face, depth clip range and clamp, depth-only draws, instancing, constant attributes, points, lines (incl. smooth), quads and polygons, 2D copies (point and bilinear) | `test_vk_renderer` 196 checks, `test_gpu_cp`; lavapipe only |
 | Draw state (23 Dec): vertex id and base vertex, restart at any index in any topology, provoking vertex, depth bias, polygon mode, depth bounds, clip planes, second blend source, read-only depth, conservative rasterisation; textures: coordinates in texels, min/max filters, own border colours, all clamp modes but one, header level bias and clamp, 4- and 5-bit formats, register offsets; viewport swizzles, output saturation, mirrored viewports; arrays of textures, texture and sampler handles kept apart, SHFL, lane masks and ballots; vertex programs A and B; ZF32_X24S8 targets, X formats; 2D copies and resolves on the device; ASTC unpacked where the device has none | `test_vk_renderer` 433 checks on llvmpipe (1,809 on SwiftShader) in both kinds of memory, 3,200 random texture programs without a difference; lavapipe only; window clip rectangles not tested |
@@ -80,7 +81,7 @@ nobody needs in real time; changed since.)
 2. **AudioRenderer:** done, except `audctl` (system volumes; few games use it) and manual execution mode.
 3. **xenOS:** the inventory is in `docs/stage2/SERVICES.md`. Still missing:
    - films: VP8 and H.265 (rare), interlaced H.264, `/dev/nvhost-nvjpg` (docs/stage2/VIDEO.md; H.264 and VP9 are done);
-   - `mii`: conversion from and to the 3DS and stored formats (gaps); the console's own default characters;
+   - `mii`: the console's own default characters (NEXUS has its own; the conversions are done);
    - rare SVCs: 0x23, 0x40-0x44, 0x50.
 4. **Input:** done (per-controller dead zones, calibration, triggers and vibration since 23 Dec: `test_pads` 48 checks,
    `pad_feel.py` 8 checks), except: keyboard bindings made in an "input profile" of the production engine for controllers.
@@ -131,7 +132,7 @@ None known. (The `arm64` crash since `6d2a4b2` was a decoder error, fixed in `cc
 | Review of the remaining refusals | 1–2 |
 | Rare services, graphics cases and settings | 1–3 |
 | Readiness checklist, soak, private build | 2–4 |
-| **Total** | **4–9** |
+| **Total** | **3–6** |
 
 ## Next exact actions
 
