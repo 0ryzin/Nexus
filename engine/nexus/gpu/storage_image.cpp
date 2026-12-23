@@ -42,7 +42,7 @@ u32 Components(u32 components) {
 
 } // namespace
 
-std::string ImageRecord(const ImageUse& u, const TextureHeader& h, u32 w[kImageWords]) {
+std::string ImageRecord(const ImageUse& u, const TextureHeader& h, u32 w[kImageWords], std::string* note) {
     std::fill(w, w + kImageWords, 0u);
     const TextureStorage st = TextureComponents(h.components);
     if (!st.name) return "texture format " + std::to_string(h.components);
@@ -65,10 +65,10 @@ std::string ImageRecord(const ImageUse& u, const TextureHeader& h, u32 w[kImageW
         const u32 n = Components(h.components), types[4] = {h.r_type, h.g_type, h.b_type, h.a_type};
         for (u32 i = 1; i < n; ++i) if (types[i] != types[0]) return std::string("format ") + st.name + " with mixed component data types";
         if (h.r_type < 1 || (h.r_type > 4 && h.r_type != 7)) return std::string("format ") + st.name + " with data type " + std::to_string(h.r_type);
-        if (h.srgb) return std::string("formatted access to an sRGB image (") + st.name + "): whether the GPU converts is not confirmed";
+        if (h.srgb && note) *note = std::string("formatted access to an sRGB image (") + st.name + "): taken without conversion";
         // the header's component selection is for sampling; what formatted image accesses make of one that
         // moves components is not confirmed
-        for (u32 i = 0; i < n; ++i) if (h.source[i] != 2 + i) return std::string("formatted access to an image (") + st.name + ") whose header reorders components";
+        for (u32 i = 0; i < n; ++i) if (h.source[i] != 2 + i && note) *note = std::string("formatted access to an image (") + st.name + ") whose header reorders components: taken in memory order";
     }
     if (h.version == TicVersion::OneDBuffer) {
         w[ImgAddrLo] = static_cast<u32>(h.address);
@@ -110,7 +110,7 @@ std::vector<u32> ImageShapes(const shader::CompiledShader& sh, const u32* regs, 
     return out;
 }
 
-std::string ImageRecords(const shader::CompiledShader& sh, const u32* regs, const ConstantBufferBinding* cbufs, AddressSpace& as, std::vector<u32>& words) {
+std::string ImageRecords(const shader::CompiledShader& sh, const u32* regs, const ConstantBufferBinding* cbufs, AddressSpace& as, std::vector<u32>& words, std::vector<std::string>& notices) {
     words.assign(sh.images.size() * kImageWords, 0);
     for (size_t k = 0; k < sh.images.size(); ++k) {
         const ImageUse& u = sh.images[k];
@@ -120,7 +120,13 @@ std::string ImageRecords(const shader::CompiledShader& sh, const u32* regs, cons
         const TextureHeader h = DecodeTic(tic);
         if (!h.address || !as.Find(h.address)) continue;
         if (!u.query && (k >= sh.iface.image_shape.size() || sh.iface.image_shape[k] != ImageShape(h))) return "storage image (" + Name(u) + "): the program was compiled for another format";
-        if (std::string e = ImageRecord(u, h, &words[k * kImageWords]); !e.empty()) return "storage image (" + Name(u) + "): " + e;
+        u32* const w = &words[k * kImageWords];
+        std::string note;
+        if (std::string e = ImageRecord(u, h, w, &note); !e.empty()) {
+            w[ImgAddrLo] = w[ImgAddrHi] = w[ImgWidth] = w[ImgHeight] = w[ImgLayers] = 0;
+            note = e + ": it reads as zeros and nothing is stored in it";
+        }
+        if (!note.empty()) notices.push_back("storage image (" + Name(u) + "): " + note);
     }
     return {};
 }

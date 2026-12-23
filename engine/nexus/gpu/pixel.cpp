@@ -104,7 +104,7 @@ PixelLayout PixelLayoutOf(u32 f) {
     case 0xF2: return {L::F16, 1};
     case 0xF3: return {L::Unorm8, 1};
     case 0xF4: return {L::Snorm8, 1};
-    case 0xF8: return {L::Packed1555, 4, true, false, true};
+    case 0xF8: case 0xFB: case 0xFC: return {L::Packed1555, 4, true, false, true};
     case 0xF9: return {L::Unorm8, 4, false, false, true};
     case 0xFA: return {L::Unorm8, 4, false, true, true};
     default: return {};
