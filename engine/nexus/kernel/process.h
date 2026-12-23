@@ -65,6 +65,9 @@ public:
     u64 tls_next = 0;       // next free TLS slot address in the tls region
     std::vector<u64> tls_free;
     u64 exception_context = 0; // GetInfo UserExceptionContextAddress (made when it is asked for)
+    u64 entry = 0;             // where the main thread began; bit 0: Thumb
+    std::weak_ptr<Thread> exception_thread; // in the program's exception handler until svcReturnFromException
+    std::string exception;     // the fault that it was entered for, for the report if the program ends then
 };
 
 } // namespace nexus::kernel
