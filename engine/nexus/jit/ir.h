@@ -50,6 +50,9 @@ enum class Opc : u8 {
     Load,       // aux = log2 size (0..3), a = address; zero-extended
     Store,      // aux = log2 size, a = address, b = value
     StoreExcl,  // I64: when c is not 0, stores b at a if memory still holds what the monitor read (in one step), and says 1; else 0
+    LoadPair,   // aux = log2 size (2 or 3) of each: the first of two values side by side; the instruction after it is its
+    Second,     // the other one
+    StorePair,  // aux = log2 size of each, a = address, b and c = values
     LoadV,      // aux = V register, or 32 / 33: a temporary of the context; a = address of 16 bytes, all or nothing
     StoreV,     // aux = V register; a = address of 16 bytes
     MoveV,      // aux = V register, imm = temporary 32 or 33

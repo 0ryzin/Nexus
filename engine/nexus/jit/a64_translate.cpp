@@ -72,6 +72,12 @@ struct Tr {
     void StoreV(u32 addr, unsigned r) { Inst x{Opc::StoreV}; x.aux = static_cast<u8>(r); x.a = addr; b.Emit(x); }
     void MoveV(unsigned r, unsigned from) { Inst x{Opc::MoveV}; x.aux = static_cast<u8>(r); x.imm = from; b.Emit(x); }
     void Fence(u8 kind) { Inst x{Opc::Fence}; x.aux = kind; b.Emit(x); }
+    u32 LoadPair(u32 addr, unsigned log2, u32& second) {
+        Inst x{Opc::LoadPair, Ty::I64}; x.aux = static_cast<u8>(log2); x.a = addr; const u32 v = b.Emit(x);
+        second = b.Emit(Inst{Opc::Second, Ty::I64});
+        return v;
+    }
+    void StorePair(u32 addr, unsigned log2, u32 v, u32 second) { Inst x{Opc::StorePair}; x.aux = static_cast<u8>(log2); x.a = addr; x.b = v; x.c = second; b.Emit(x); }
     void Store(u32 addr, unsigned log2, u32 v) { Inst x{Opc::Store}; x.aux = static_cast<u8>(log2); x.a = addr; x.b = v; b.Emit(x); }
 };
 
@@ -504,29 +510,28 @@ Result TranslateOne(Tr& t, const cpu::Inst& i) {
         const unsigned bytes = 1u << i.size;
         const u32 base = t.XSP(i.rn);
         const u32 addr = i.index == Index::PostIndex ? base : t.Op2(Opc::Add, Ty::I64, base, t.C(static_cast<u64>(i.imm)));
-        const u32 addr2 = t.Op2(Opc::Add, Ty::I64, addr, t.C(bytes));
         if (i.vec && i.size > 3) { // Q pair: two accesses of 16 bytes; both loads before either register
+            const u32 addr2 = t.Op2(Opc::Add, Ty::I64, addr, t.C(bytes));
             if (i.load) { t.LoadV(addr, 32); t.LoadV(addr2, 33); t.MoveV(i.rd, 32); t.MoveV(i.rt2, 33); }
             else { t.StoreV(addr, i.rd); t.StoreV(addr2, i.rt2); }
         } else if (i.vec) { // S or D pair
             if (i.load) {
-                const u32 a = t.Load(addr, i.size), c = t.Load(addr2, i.size);
+                u32 c;
+                const u32 a = t.LoadPair(addr, i.size, c);
                 t.SetV(i.rd, a);
                 t.SetV(i.rt2, c);
             } else {
                 const u32 a = t.GetV(i.rd, 0), c = t.GetV(i.rt2, 0);
-                t.Store(addr, i.size, a);
-                t.Store(addr2, i.size, c);
+                t.StorePair(addr, i.size, a, c);
             }
         } else if (i.load) {
-            u32 a = t.Load(addr, i.size), c = t.Load(addr2, i.size);
+            u32 c, a = t.LoadPair(addr, i.size, c);
             if (i.sign_extend) { a = t.Op1(Opc::SExt32, Ty::I64, a); c = t.Op1(Opc::SExt32, Ty::I64, c); }
             t.SetX(i.rd, a);
             t.SetX(i.rt2, c);
         } else {
             const u32 a = t.X(i.rd), c = t.X(i.rt2); // both read before either store, as the interpreter does
-            t.Store(addr, i.size, a);
-            t.Store(addr2, i.size, c);
+            t.StorePair(addr, i.size, a, c);
         }
         if (i.index != Index::Offset) t.SetSP(i.rn, t.Op2(Opc::Add, Ty::I64, base, t.C(static_cast<u64>(i.imm))));
         return Result::Continue;

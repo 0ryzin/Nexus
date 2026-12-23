@@ -229,8 +229,11 @@ struct Tr {
         for (unsigned r = 0; r < 16; ++r) if (list >> r & 1) regs[n++] = r;
         const auto at = [&](u32 k) { return k ? Op2(Opc::Add, start, C(4 * k)) : start; };
         if (!load) {
-            for (u32 k = 0; k < n; k += 2) {
-                if (k + 1 < n) { const u32 lo = R(regs[k]), hi = R(regs[k + 1]); Store(at(k), 3, Pair(lo, hi)); }
+            const auto two = [&](u32 k) { const u32 lo = R(regs[k]), hi = R(regs[k + 1]); return Pair(lo, hi); };
+            u32 k = 0;
+            for (; k + 3 < n; k += 4) { Inst x{Opc::StorePair}; x.aux = 3; x.b = two(k); x.c = two(k + 2); x.a = at(k); b.Emit(x); }
+            for (; k < n; k += 2) {
+                if (k + 1 < n) Store(at(k), 3, two(k));
                 else Store(at(k), 2, R(regs[k]));
             }
             if (wb != kNone) W(rn, wb);
@@ -243,7 +246,15 @@ struct Tr {
             target = Load(at(n), 2);
             CheckTarget(target);
         }
-        for (u32 k = 0; k < n; k += 2) {
+        u32 k = 0;
+        const auto two = [&](u32 v, u32 to) { W(regs[to], Low(v)); W(regs[to + 1], High(v)); };
+        for (; first == kNone && k + 3 < n; k += 4) {
+            Inst x{Opc::LoadPair, Ty::I64}; x.aux = 3; x.a = at(k);
+            const u32 v = b.Emit(x), second = b.Emit(Inst{Opc::Second, Ty::I64});
+            two(v, k);
+            two(second, k + 2);
+        }
+        for (; k < n; k += 2) {
             if (k + 1 < n) { const u32 v = k || first == kNone ? Load(at(k), 3) : first; W(regs[k], Low(v)); W(regs[k + 1], High(v)); }
             else W(regs[k], k || first == kNone ? Load(at(k), 2) : first);
         }

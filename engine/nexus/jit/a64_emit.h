@@ -58,6 +58,9 @@ public:
     void StoreR(Reg t, Reg base, Reg index, unsigned log2);
     void Ldp(Reg t, Reg t2, Reg base, i32 off);             // 64-bit pair, off a multiple of 8 in -512..504
     void Stp(Reg t, Reg t2, Reg base, i32 off);
+    void LoadStorePair(bool load, unsigned log2, Reg t, Reg t2, Reg base) { // 32-bit (log2 = 2, zero-extended) or 64-bit
+        I((log2 == 3 ? 0xA9000000u : 0x29000000u) | (load ? 1u << 22 : 0) | u32{t2} << 10 | u32{base} << 5 | t);
+    }
     void StpPre(Reg t, Reg t2, Reg base, i32 off);          // [base, off]!
     void LdpPost(Reg t, Reg t2, Reg base, i32 off);         // [base], off
 

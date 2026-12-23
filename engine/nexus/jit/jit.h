@@ -39,7 +39,7 @@ struct JitOptions {
     TranslateOptions translate;
     bool optimize = true;          // run the IR passes
     bool native_simd = true;       // floating point and SIMD on the host's own unit, where the back end can (simd.h)
-    size_t code_capacity = 64u << 20;
+    size_t code_capacity = 256u << 20; // for each emulated core; memory is only taken as it fills
     // Tests only: generate code for another host and run its blocks with `run_block` (tools/a64_host_sim.h
     // runs ARM64 code on any host).
     HostIsa isa = kHostIsa;

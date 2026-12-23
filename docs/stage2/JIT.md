@@ -241,10 +241,10 @@ switches are exactly the interpreter's.
 ## Executable memory and the code cache
 
 **`ExecArena`.**
-- Reserved with `mmap` / `VirtualAlloc`.
-- Code is copied in by making the pages RW, then switching them back to RX. No page is ever
-  writable and executable at once.
-- On Windows, `FlushInstructionCache` runs after each change.
+- One region per emulated core, 256 MiB of addresses; memory is only taken as it fills (since 23 Dec 2026; 64 MiB before, which a large
+  game would have filled again and again).
+- W^X: the region has two views, one to write and one to run (memfd on Linux, a section on Windows), so adding a block needs no
+  system call. Where the system refuses that, one view whose pages change from writable to executable.
 - `Reset()` happens only between blocks, when the arena fills or after `InvalidateAll`.
 
 **Block cache.** Keyed by guest PC (with the AArch32/Thumb bits for 32-bit code). Blocks never cross a 4 KiB guest page, and an index by page

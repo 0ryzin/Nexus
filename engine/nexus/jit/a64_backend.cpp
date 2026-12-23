@@ -374,16 +374,18 @@ std::string CompileA64(const Block& blk, const BlockEnv& env, Emitter& e) {
             g.live_flags = -1;
             e.Cbz(true, 0, interp_stop_at[cur]);
             break;
-        case Opc::Load: case Opc::Store: case Opc::StoreExcl: case Opc::LoadV: case Opc::StoreV: {
+        case Opc::Second: break; // (done with its pair)
+        case Opc::Load: case Opc::Store: case Opc::StoreExcl: case Opc::LoadPair: case Opc::StorePair: case Opc::LoadV: case Opc::StoreV: {
             // the TLB: a hit if the page of the access's last byte is the one the entry of its first byte holds
-            const bool load = x.op == Opc::Load || x.op == Opc::LoadV, vector = x.op == Opc::LoadV || x.op == Opc::StoreV;
+            const bool load = x.op == Opc::Load || x.op == Opc::LoadV || x.op == Opc::LoadPair, vector = x.op == Opc::LoadV || x.op == Opc::StoreV;
+            const bool pair = x.op == Opc::LoadPair || x.op == Opc::StorePair;
             if (!load) wrote = true;
             slow.push_back({i, {}, {}, cur, cur_pc});
             Slow& s = slow.back();
             const bool excl = x.op == Opc::StoreExcl;
             Label none, again;
             if (excl) { const Reg c = g.Use(x.c, 0); if (c != 0) e.MovRR(0, c); e.Cbz(false, 0, none, false); }
-            const u32 size = vector ? 16 : 1u << x.aux;
+            const u32 size = vector ? 16 : (pair ? 2u : 1u) << x.aux;
             const Reg used = g.Use(x.a, 1), a = used == ZR ? (e.MovRR(1, ZR), Reg{1}) : used;
             if (excl && size > 1) { e.LogicalImm(Logic::And, 2, a, size - 1); e.Cbz(true, 2, s.entry); } // (a fault)
             e.Ubfx(2, a, 12, 8);
@@ -399,6 +401,19 @@ std::string CompileA64(const Block& blk, const BlockEnv& env, Emitter& e) {
                 const u32 off = x.aux < 32 ? VOff(x.aux, 0) : kVtmp + 16 * (x.aux - 32u);
                 if (load) { e.LoadQR(0, 4, a); e.StoreQ(0, base, off); } else { e.LoadQ(0, base, off); e.StoreQR(0, 4, a); }
                 e.Bind(s.back);
+            } else if (pair) {
+                e.AddSub(false, false, 5, 4, a);
+                if (load) {
+                    const Reg d = g.Def(i, 0), d2 = g.Def(i + 1, 1);
+                    e.LoadStorePair(true, x.aux, d, d2, 5);
+                    e.Bind(s.back);
+                    g.Done(i, d);
+                    g.Done(i + 1, d2);
+                } else {
+                    const Reg v = g.Use(x.b, 0);
+                    e.LoadStorePair(false, x.aux, v, g.Use(x.c, 2), 5);
+                    e.Bind(s.back);
+                }
             } else if (excl) {
                 e.AddSub(false, false, 5, 4, a);
                 const Reg v = g.Use(x.b, 0);
@@ -477,6 +492,32 @@ std::string CompileA64(const Block& blk, const BlockEnv& env, Emitter& e) {
             e.Blr(16);
             e.Cbz(true, 0, interp_stop_at[s.cur]);
             for (Reg r = kFirstTemp; r <= kLastTemp; ++r) e.Load(r, SP, kTempSave + 8u * (r - kFirstTemp), 3);
+            e.B(s.back);
+            continue;
+        }
+        if (x.op == Opc::LoadPair || x.op == Opc::StorePair) { // one after the other
+            const bool load = x.op == Opc::LoadPair;
+            e.Store(g.Use(x.a, 1), SP, kTempSave + 8, 3);
+            if (!load) { e.Store(g.Use(x.b, 2), SP, kTempSave, 3); e.Store(g.Use(x.c, 2), SP, kTempSave + 16, 3); }
+            e.MovRI(0, s.pc);
+            e.Store(0, kCtx, kCurPc, 3);
+            for (u32 k = 0; k < 2; ++k) {
+                e.Load(1, SP, kTempSave + 8, 3);
+                if (k) e.AddSubImm(false, false, 1, 1, 1u << x.aux);
+                if (!load) e.Load(2, SP, kTempSave + 16 * k, 3);
+                e.MovRI(load ? 2 : 3, x.aux);
+                e.MovRR(0, kCtx);
+                e.MovRI(16, load ? reinterpret_cast<u64>(env.helpers.load) : reinterpret_cast<u64>(env.helpers.store));
+                e.Blr(16);
+                e.Load(1, kCtx, kStop, 0);
+                e.Cbz(true, 1, stop_at[s.cur], false);
+                if (load && !k) e.Store(0, SP, kTempSave, 3);
+            }
+            if (load) {
+                const Reg d = g.Def(s.inst, 0), d2 = g.Def(s.inst + 1, 1);
+                e.MovRR(d2, 0);
+                e.Load(d, SP, kTempSave, 3);
+            }
             e.B(s.back);
             continue;
         }

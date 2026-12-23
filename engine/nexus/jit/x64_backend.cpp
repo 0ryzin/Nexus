@@ -522,16 +522,18 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
             e.Test(RAX, RAX);
             e.Jcc(Cond::NE, interp_stop_at[cur]);
             break;
-        case Opc::Load: case Opc::Store: case Opc::StoreExcl: case Opc::LoadV: case Opc::StoreV: {
+        case Opc::Second: break; // (done with its pair)
+        case Opc::Load: case Opc::Store: case Opc::StoreExcl: case Opc::LoadPair: case Opc::StorePair: case Opc::LoadV: case Opc::StoreV: {
             // the TLB: a hit if the page of the access's last byte is the one the entry of its first byte holds
-            const bool load = x.op == Opc::Load || x.op == Opc::LoadV, vector = x.op == Opc::LoadV || x.op == Opc::StoreV;
+            const bool load = x.op == Opc::Load || x.op == Opc::LoadV || x.op == Opc::LoadPair, vector = x.op == Opc::LoadV || x.op == Opc::StoreV;
+            const bool pair = x.op == Opc::LoadPair || x.op == Opc::StorePair;
             if (!load) wrote = true;
             slow.push_back({i, {}, {}, cur, cur_pc});
             Slow& s = slow.back();
             const bool excl = x.op == Opc::StoreExcl;
             Label none;
             if (excl) { g.Ld(RAX, x.c); e.Test(RAX, RAX, false); e.Jcc(Cond::E, none); }
-            const i32 size = vector ? 16 : 1 << x.aux, tlb = load ? kTlbRead : kTlbWrite;
+            const i32 size = vector ? 16 : (pair ? 2 : 1) << x.aux, tlb = load ? kTlbRead : kTlbWrite;
             const Reg a = g.Use(x.a, RCX);
             if (excl && size > 1) { e.MovRR(RDX, a, false); e.AluRI(Alu::And, RDX, size - 1, false); e.Jcc(Cond::NE, s.entry); } // (a fault)
             e.MovRR(RDX, a, false);
@@ -549,6 +551,21 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
                 e.Movups(0, load ? at : v);
                 e.MovupsStore(load ? v : at, 0);
                 e.Bind(s.back);
+            } else if (pair) {
+                const u32 one = 1u << x.aux;
+                e.Lea(RDX, at);
+                if (load) {
+                    const Reg d = g.Def(i, RAX), d2 = g.Def(i + 1, RCX);
+                    e.Load(d, Mem{RDX, 0}, one);
+                    e.Load(d2, Mem{RDX, static_cast<i32>(one)}, one);
+                    e.Bind(s.back);
+                    g.Done(i, d);
+                    g.Done(i + 1, d2);
+                } else {
+                    e.Store(Mem{RDX, 0}, g.Use(x.b, RAX), one);
+                    e.Store(Mem{RDX, static_cast<i32>(one)}, g.Use(x.c, RAX), one);
+                    e.Bind(s.back);
+                }
             } else if (excl) {
                 e.Lea(RDX, at);
                 const Reg v = g.Use(x.b, RCX);
@@ -629,6 +646,34 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
             for (Reg r : kTemps) { e.Load(r, Mem{RSP, at}, 8); at += 8; }
             if (x.op == Opc::SimdOut && form) e.Load(g.Def(s.inst, RDX), Mem{RBX, VOff(0, 0) + 4 * form->out}, 4);
             else if (x.op == Opc::SimdOut) e.Load(g.Def(s.inst, RDX), Mem{RBX, XOff(reinterpret_cast<const cpu::Inst*>(x.imm)->rd)}, 8);
+            e.Jmp(s.back);
+            continue;
+        }
+        if (x.op == Opc::LoadPair || x.op == Opc::StorePair) { // one after the other
+            const bool load = x.op == Opc::LoadPair;
+            const Mem first{RSP, kTempSave}, address{RSP, kTempSave + 8}, second{RSP, kTempSave + 16};
+            g.Ld(RAX, x.a);
+            e.Store(address, RAX, 8);
+            if (!load) { g.Ld(RAX, x.b); e.Store(first, RAX, 8); g.Ld(RAX, x.c); e.Store(second, RAX, 8); }
+            e.MovRI(RAX, s.pc);
+            e.Store(Mem{R12, kCurPc}, RAX, 8);
+            for (int k = 0; k < 2; ++k) {
+                e.Load(kArg[1], address, 8);
+                if (k) e.AluRI(Alu::Add, kArg[1], 1 << x.aux);
+                if (!load) e.Load(kArg[2], k ? second : first, 8);
+                e.MovRR(kArg[0], R12);
+                e.MovRI(load ? kArg[2] : kArg[3], x.aux);
+                g.Call(load ? reinterpret_cast<const void*>(env.helpers.load) : reinterpret_cast<const void*>(env.helpers.store));
+                e.Load(RCX, Mem{R12, kStop}, 1);
+                e.Test(RCX, RCX, false);
+                e.Jcc(Cond::NE, stop_at[s.cur]);
+                if (load && !k) e.Store(first, RAX, 8);
+            }
+            if (load) {
+                const Reg d = g.Def(s.inst, RAX), d2 = g.Def(s.inst + 1, RCX);
+                if (d2 != RAX) e.MovRR(d2, RAX);
+                e.Load(d, first, 8);
+            }
             e.Jmp(s.back);
             continue;
         }

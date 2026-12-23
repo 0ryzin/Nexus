@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// NEXUS JIT executable memory. One reserved region per arena; code is appended through Commit(),
-// which makes the touched pages writable (not executable), copies the code, then makes them
-// executable (not writable) again: no page is ever writable and executable at the same time (W^X),
-// as hardened Linux kernels and Windows (with ACG-style policies) may require. Reset() discards all
-// code (the translation cache must be cleared first). Not thread-safe: the owner serialises
-// Commit/Reset against execution of code on the same pages.
+// NEXUS JIT executable memory. One region per arena; code is appended through Commit(). No page is ever writable and
+// executable through the same address (W^X), as hardened Linux kernels and Windows (with ACG-style policies) may
+// require: the region has a view to write to and one to run from, or, where the system refuses that, pages that change from
+// one to the other. Reset() discards all code (the translation cache must be cleared first). Not thread-safe: the owner
+// serialises Commit/Reset against execution of code on the same pages.
 #pragma once
 #include <cstddef>
 
@@ -30,8 +29,10 @@ public:
 
 private:
     bool Protect(size_t offset, size_t n, bool writable);
-    u8* base_ = nullptr;
-    size_t capacity_ = 0, used_ = 0;
+    bool Need(size_t n);
+    u8* base_ = nullptr;  // where the code runs
+    u8* write_ = nullptr; // where it is written; null: at base_, by changing the protection
+    size_t capacity_ = 0, used_ = 0, committed_ = 0;
 };
 
 } // namespace nexus::jit

@@ -32,6 +32,8 @@ it has not been tried on a real graphics card: see [the testing notes](docs/stag
   were carried out one by one by the slow path; a test program with many calls is about seven times as fast. Floating-point
   and vector code of 32-bit games runs on the computer's own unit, about fifty times as fast, and so do more of the vector instructions of
   64-bit games. Measured with test loops, not with a game.
+- **Large games no longer fill the memory for recompiled code again and again** on NEXUS's own engine: it is four times as large, and adding
+  to it no longer interrupts the other emulated cores.
 - **Mii characters of the 3DS and Wii U, and Miis that a game keeps, are converted** on NEXUS's own engine instead of stopping the game.
 - **Reports of a crash say where in the program it was called from.**
 - **Programs that deal with their own crashes can do so on NEXUS's own engine**, and the question whether a debugger watches is answered

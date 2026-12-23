@@ -24,37 +24,38 @@ Plan MakePlan(const Block& b, bool (*cond_ok)(Opc, unsigned)) {
     p.skip.assign(n, false);
     p.last.resize(n);
     for (u32 i = 0; i < n; ++i) p.last[i] = i;
-    std::vector<std::vector<u32>> users(n);
-    for (u32 i = 0; i < n; ++i) {
-        const Inst& x = b.code[i];
-        const u32 ops[3] = {x.a, x.b, x.c};
-        for (int k = 0; k < NumOperands(x.op); ++k) users[ops[k]].push_back(i);
-    }
+    // Each step asks whether every user of a value is of a kind; uses[v] counts them, other[v] says that one is not.
+    std::vector<u32> uses(n, 0);
+    std::vector<u8> other(n, 0);
+    const auto each_use = [&](auto&& f) {
+        for (u32 i = 0; i < n; ++i) {
+            const Inst& x = b.code[i];
+            const u32 ops[3] = {x.a, x.b, x.c};
+            for (int k = 0, e = NumOperands(x.op); k < e; ++k) f(ops[k], i, x, k);
+        }
+    };
     // conditions only used to choose: tested there
-    for (u32 i = 0; i < n; ++i) {
-        const Inst& x = b.code[i];
-        if (x.op != Opc::CondHolds || users[i].empty()) continue;
-        p.skip[i] = std::all_of(users[i].begin(), users[i].end(), [&](u32 u) { const Inst& s = b.code[u]; return (s.op == Opc::Select && s.a == i && s.b != i && s.c != i) || s.op == Opc::SkipUnless || s.op == Opc::InterpIf; });
-    }
+    each_use([&](u32 v, u32, const Inst& u, int k) {
+        ++uses[v];
+        other[v] |= !((u.op == Opc::Select && k == 0) || u.op == Opc::SkipUnless || u.op == Opc::InterpIf);
+    });
+    for (u32 i = 0; i < n; ++i) if (b.code[i].op == Opc::CondHolds && uses[i]) p.skip[i] = !other[i];
     // flags that are only stored or tested: no packed form
-    for (u32 i = 0; i < n; ++i) {
-        const Inst& x = b.code[i];
-        if (x.op != Opc::Nzcv || !Repeatable(b.code[x.a].op)) continue;
-        p.skip[i] = std::all_of(users[i].begin(), users[i].end(), [&](u32 u) {
-            const Inst& s = b.code[u];
-            return s.op == Opc::SetNZCV || (s.op == Opc::CondHolds && p.skip[u] && cond_ok(b.code[x.a].op, s.aux));
-        });
-    }
+    std::fill(other.begin(), other.end(), u8{0});
+    each_use([&](u32 v, u32 i, const Inst& u, int) {
+        if (b.code[v].op == Opc::Nzcv) other[v] |= !(u.op == Opc::SetNZCV || (u.op == Opc::CondHolds && p.skip[i] && cond_ok(b.code[b.code[v].a].op, u.aux)));
+    });
+    for (u32 i = 0; i < n; ++i) if (b.code[i].op == Opc::Nzcv && Repeatable(b.code[b.code[i].a].op)) p.skip[i] = !other[i];
     // an operation nobody wants the result or the packed flags of
-    for (u32 i = 0; i < n; ++i)
-        if (Repeatable(b.code[i].op)) p.skip[i] = std::all_of(users[i].begin(), users[i].end(), [&](u32 u) { return b.code[u].op == Opc::Nzcv && p.skip[u]; });
+    each_use([&](u32 v, u32 i, const Inst& u, int) { if (Repeatable(b.code[v].op)) other[v] |= !(u.op == Opc::Nzcv && p.skip[i]); });
+    for (u32 i = 0; i < n; ++i) if (Repeatable(b.code[i].op)) p.skip[i] = !other[i];
 
     if (n && b.code[n - 1].op == Opc::Exit && b.code[n - 1].aux == 1) p.leave = Plan::Indirect;
     else if (n >= 2 && b.code[n - 1].op == Opc::Exit && b.code[n - 2].op == Opc::SetPC) {
         const u32 v = b.code[n - 2].a;
         const Inst& s = b.code[v];
         if (s.op == Opc::Const) { p.leave = Plan::Direct; p.target = s.imm; }
-        else if (s.op == Opc::Select && users[v].size() == 1 && b.code[s.b].op == Opc::Const && b.code[s.c].op == Opc::Const) {
+        else if (s.op == Opc::Select && uses[v] == 1 && b.code[s.b].op == Opc::Const && b.code[s.c].op == Opc::Const) {
             p.leave = Plan::Either;
             p.exit_select = v;
             p.target = b.code[s.b].imm;
