@@ -125,6 +125,12 @@ jobs:
         run: |
           export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
           python3 engine/nexus/tests/homebrew/run_examples.py build/nexus_run apps --expect engine/nexus/tests/homebrew/expected_apps.txt --sd sd --timeout 150
+      # the same programs, shorter, with every Vulkan call checked by Khronos' validation layer
+      - name: Run them under the validation layer
+        run: |
+          sudo apt-get install -y vulkan-validationlayers
+          export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          .github/scripts/validation.sh "validation of the programs" python3 engine/nexus/tests/homebrew/run_examples.py build/nexus_run apps --expect engine/nexus/tests/homebrew/expected_apps.txt --sd sd --timeout 90
 
   # The same game in the application: from the library into NEXUS's own window
   linux:
