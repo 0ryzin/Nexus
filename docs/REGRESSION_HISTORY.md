@@ -1156,3 +1156,8 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    packages carry; the automatic Windows tests use Clang.
 2. **Fix:** `abi/nexus_engine.cpp`: the session is not destroyed at the end of a Windows process.
 3. **Tested:** `test_engine_abi` and `test_engine_abi leave` (quits during a game) under Wine; `engine_abi_leave` in the Windows job.
+
+## Independent engine (engine/nexus): play records (23 Dec 2026)
+1. **Problem (found by reading):** `pdm:qry` was missing, so a game that opens it stopped; `am` 110/111 always answered "nothing was played".
+2. **Fix:** `horizon/play_log.cpp`, counted by `abi::Session::CountPlay` (not while the game is paused), kept in `independent/play_log.txt`.
+3. **Tested:** `test_services.c` (libnx's IPC), and two sessions of a made-up package. That paused time is left out was not tested.

@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "abi/json.h"
+#include "horizon/play_log.h"
 #include "input/keyboard.h"
 #include "input/pads.h"
 
@@ -109,6 +110,12 @@ private:
     std::shared_ptr<gpu::shader::ShaderCache> shaders_;
     std::vector<std::string> missing_; // what the game asked for that NEXUS does not have (or could not show)
     std::string state_ = "starting", code_, message_, notes_, last_shot_;
+    // what is played (the session's thread only)
+    void CountPlay(bool save);
+    std::shared_ptr<horizon::PlayLog> play_log_;
+    std::chrono::steady_clock::time_point play_clock_{};
+    std::chrono::steady_clock::duration play_new_{};
+    u64 play_app_ = 0, play_user_[2] = {};
     u64 program_id_ = 0;
     std::deque<std::pair<u32, std::shared_ptr<horizon::Dialog>>> dialogs_; // the first one is open
     u32 dialog_ids_ = 0;

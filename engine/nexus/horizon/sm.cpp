@@ -101,6 +101,7 @@ void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg) {
     RegisterOfflineServices(k);
     RegisterContentServices(k, cfg);
     RegisterMoreServices(k, cfg);
+    RegisterPlayLogServices(k, cfg);
 }
 
 } // namespace nexus::horizon

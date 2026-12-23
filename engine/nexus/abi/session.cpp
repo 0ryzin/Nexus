@@ -154,6 +154,8 @@ Session::~Session() {
 }
 void Session::Start() { thread_ = std::thread([this] {
     Run();
+    CountPlay(true);
+    play_log_.reset();
     // what belongs to this thread ends with it
     window_.reset();
     native_ = 0;
@@ -341,9 +343,20 @@ void Session::Shortcuts(const input::HostInput& in) {
     pad_capture_ = capture;
 }
 
+void Session::CountPlay(bool save) { // the time since the last call, unless the game was paused
+    const auto now = clock::now();
+    const auto since = std::exchange(play_clock_, now);
+    if (!play_log_) return;
+    if (!suspended_) play_new_ += std::min<clock::duration>(now - since, std::chrono::seconds(1)); // (more: the computer slept)
+    if (!save && play_new_ < std::chrono::seconds(60)) return;
+    play_log_->Played(play_app_, play_user_, static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(play_new_).count()), static_cast<i64>(std::time(nullptr)));
+    play_new_ = {};
+    if (const std::string e = play_log_->Save(); !e.empty()) std::fprintf(stderr, "nexus engine: %s\n", e.c_str());
+}
 void Session::Loop() {
     const auto now = clock::now();
     if (now - last_loop_ < std::chrono::milliseconds(3)) return;
+    CountPlay(false);
     last_loop_ = now;
     if (!window_->Poll()) { stop_ = true; return; }
 
@@ -559,6 +572,7 @@ void Session::Run() {
         }
     };
     std::unique_ptr<Saver> saver;
+    std::shared_ptr<horizon::PlayLog> play_log;
     // the game, and after it any program of its own it asks for, or itself again (am ExecuteProgram)
     bool fresh = false;
     std::string homebrew; // an NRO on the SD card that another one started
@@ -651,6 +665,17 @@ void Session::Run() {
         if (!load_error.empty()) return Fail("load", program ? "the game went on to its program " + std::to_string(program) + ": " + load_error : load_error);
         if (stop_) return SetState("stopped");
         if (auto p = rt.process()) { std::lock_guard<std::mutex> g(m_); program_id_ = p->program_id; }
+        // (homebrew has no id, and no record)
+        cfg.play_log = play_log ? play_log : (play_log = std::make_shared<horizon::PlayLog>());
+        if (!play_log_ && program_id_) {
+            play_log->Open(S(own / "play_log.txt"));
+            play_app_ = horizon::ApplicationOf(program_id_);
+            std::memcpy(play_user_, cfg.user_id, sizeof play_user_);
+            play_log->Launched(play_app_, play_user_, static_cast<i64>(std::time(nullptr)));
+            play_clock_ = clock::now();
+            play_log_ = play_log;
+            CountPlay(true); // (the start is in the log even when the game crashes)
+        }
         if (!saver) { // (one application's programs share a cache)
             char title[24];
             std::snprintf(title, sizeof title, "%016llx", static_cast<unsigned long long>(program_id_ ? program_id_ : std::hash<std::string>{}(req_.game))); // (homebrew has no id)

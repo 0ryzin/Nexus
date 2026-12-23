@@ -15,6 +15,7 @@
 
 #include "fs/storage.h"
 #include "horizon/hid_layout.h"
+#include "horizon/play_log.h"
 #include "horizon/services.h"
 #include "kernel/event.h"
 #include "common/sha256.h"
@@ -183,6 +184,13 @@ struct World {
         hex(miis, 0);
         hex("0102a40a", 0x1A94);
         cfg->album_root = (dir / "album").string();
+        cfg->play_log = std::make_shared<horizon::PlayLog>();
+        const u64 other[2] = {7, 8};
+        cfg->play_log->Launched(0x0100000000001234ull, cfg->user_id, 1700000040);
+        cfg->play_log->Launched(0x0100000000001234ull, cfg->user_id, 1700000100);
+        cfg->play_log->Played(0x0100000000001234ull, cfg->user_id, 125'000'000'000, 1700000220);
+        cfg->play_log->Launched(0x0100000000001234ull, other, 1700000400);
+        cfg->play_log->Played(0x0100000000001234ull, other, 60'000'000'000, 1700000460);
         cfg->control.resize(0x4000);
         std::memcpy(cfg->control.data() + 0x3060, "3.2.1", 6);
         cfg->present = [this](const horizon::PresentedFrame& f) {

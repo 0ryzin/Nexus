@@ -4,6 +4,11 @@ All notable NEXUS changes will be recorded here.
 
 NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.9.14**, the first with NEXUS's own independent engine to try, is being prepared; **1.0.0** is a future milestone and has not been released. Version history: [VERSIONING.md](VERSIONING.md).
 
+## Unreleased (after the 0.9.14 packages)
+
+- **Games that ask how often and how long they were played get an answer on NEXUS's own engine**; one way of asking stopped the game
+  before, the other always said "never". It counts what is played on that engine from now on. Checked with test programs only.
+
 ## 0.9.14 (private testing build): NEXUS's own independent engine (engine/nexus)
 
 The independent engine comes beside the NEXUS Engine and is off until you turn it on. No commercial game has been run on it, and

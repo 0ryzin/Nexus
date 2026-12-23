@@ -580,6 +580,39 @@ static void smaller_services(void) {
     CHECK(get("nfc:mf:u", &s) == 0 && session(&s, 0, &o) == 0 && serviceDispatch(&o, 0) == 0 && out32(&o, 10, &n) == 0 && n == 1, "nfc:mf:u");
 }
 
+// (layouts of libnx's pdm.h, which is not among the vendored files)
+typedef struct { u64 uid[2]; } AccountUid;
+typedef struct { u64 application_id, playtime, total_launches; } PdmApplicationPlayStatistics;
+typedef struct { u64 program_id; u32 first_entry_index, pad; u64 first_timestamp_user, first_timestamp_network; u32 last_entry_index, pad2; u64 last_timestamp_user, last_timestamp_network, playtime; u32 total_launches, pad3; } PdmPlayStatistics;
+typedef struct { u64 application_id; u32 timestamp_user, timestamp_network, last_played_minutes; u8 flag, pad[3]; } PdmLastPlayTime;
+static u64 pdmPlayTimestampToPosix(u32 t) { return (u64)t * 60 + 946598400; }
+
+static void play_log(void) { // what test_ipc_harness.cpp put into the log: two users, one application
+    Service s;
+    const u64 ids[3] = {0x0100000000009999, 0x0100000000001234, 0x0100000000005678};
+    const AccountUid other = {{7, 8}};
+    const struct { u8 flag, pad[7]; AccountUid uid; } who = {0, {0}, other};
+    const u64 flag = 0;
+    PdmApplicationPlayStatistics st;
+    s32 n = -1;
+    nx_write(gaddr(0x100), ids, sizeof ids);
+    CHECK(get("pdm:qry", &s) == 0 && serviceDispatchInOut(&s, 18, flag, n, .buffer_attrs = { OUTMAP, INMAP }, .buffers = { { gbuf(0), 3 * sizeof st }, { gbuf(0x100), sizeof ids } }) == 0 && n == 1, "pdm:qry: one of three was played (%d)", n);
+    nx_read(gaddr(0), &st, sizeof st);
+    CHECK(st.application_id == ids[1] && st.playtime == 185000000000ull && st.total_launches == 3, "by all users: %llu ns", (unsigned long long)st.playtime);
+    CHECK(serviceDispatchInOut(&s, 19, who, n, .buffer_attrs = { OUTMAP, INMAP }, .buffers = { { gbuf(0), 3 * sizeof st }, { gbuf(0x100), sizeof ids } }) == 0 && n == 1, "by one user");
+    nx_read(gaddr(0), &st, sizeof st);
+    CHECK(st.playtime == 60000000000ull && st.total_launches == 1, "of one user: %llu ns", (unsigned long long)st.playtime);
+    const struct { u8 flag, pad[7]; u64 id; AccountUid uid; } one = {0, {0}, ids[1], other}, never = {0, {0}, ids[0], other};
+    PdmPlayStatistics p;
+    CHECK(sizeof p == 0x48 && serviceDispatchInOut(&s, 5, one, p) == 0 && p.program_id == ids[1] && p.first_timestamp_user == 1700000400 && p.last_timestamp_network == 1700000460 && p.playtime == 60000000000ull && p.total_launches == 1, "QueryPlayStatisticsByApplicationIdAndUserAccountId");
+    CHECK(serviceDispatchInOut(&s, 5, never, p) == 0 && !p.total_launches && !p.playtime, "never played");
+    PdmLastPlayTime last;
+    CHECK(serviceDispatchInOut(&s, 17, flag, n, .buffer_attrs = { OUTMAP, INMAP }, .buffers = { { gbuf(0), 3 * sizeof last }, { gbuf(0x100), sizeof ids } }) == 0 && n == 1, "QueryLastPlayTime");
+    nx_read(gaddr(0), &last, sizeof last);
+    CHECK(last.application_id == ids[1] && pdmPlayTimestampToPosix(last.timestamp_user) == 1700000460 / 60 * 60 && last.flag == 1 && last.last_played_minutes > 1000, "the last time");
+    serviceClose(&s);
+}
+
 int nx_service_tests(void) {
     tipcCreate(&g_sm, nx_connect_sm());
     tipcDispatch(&g_sm, 0, .in_send_pid = true);
@@ -591,6 +624,7 @@ int nx_service_tests(void) {
     applets();
     mii_and_irs();
     smaller_services();
+    play_log();
     printf("services: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

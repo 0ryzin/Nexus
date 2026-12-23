@@ -159,7 +159,8 @@ connected and nothing is pressed. Touch, mouse, keyboard and debug pad stay empt
 | `irs` | every camera reports "unsupported": no controller NEXUS offers has one | test_services.c |
 | `/dev/nvhost-nvdec`, `/dev/nvhost-vic` | films in games: H.264 and VP9, scaling and conversion (VIDEO.md); interlaced films, H.265 and VP8 are reported and not shown | test_video, test_nv.c |
 | `/dev/nvhost-nvjpg` | JPEG by hardware, rare | missing |
-| `ns:*`, `pdm:qry`, `lp2p:*`, `ec` | rare in games | missing |
+| `pdm:qry`, and `am` 110/111 | what was played, for how long and how often, on this engine only (`play_log.cpp`, `independent/play_log.txt`; since 23 Dec 2026). The lists of single events (0, 8 to 12) are gaps | test_services.c |
+| `ns:*`, `lp2p:*`, `ec` | rare in games | missing |
 | `hidbus` | an attached ring controller | reported as not attached |
 | manual audio rendering, audio input | rare | gap |
 | online play, local wireless | needs a network | by design: airplane mode |

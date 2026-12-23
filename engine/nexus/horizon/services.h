@@ -65,6 +65,7 @@ struct Dialog {
 };
 
 // Host-side settings the services need.
+class PlayLog;
 struct HostConfig {
     // The GPU's work runs on a thread of its own (docs/stage2/THREADS.md): faster, but two runs are no longer
     // the same step by step. `present` is then called on that thread.
@@ -126,6 +127,7 @@ struct HostConfig {
     i32 next_program = -1;     // (-1: nothing was asked for)
     std::vector<std::vector<u8>> user_channel, next_channel;
     std::string album_root;   // host folder for the screenshots a game takes ("" = not kept)
+    std::shared_ptr<PlayLog> play_log; // what was played (play_log.h); none: nothing yet
 };
 
 // The application a program belongs to: programs of one application differ in the lowest byte of their id.
@@ -155,6 +157,7 @@ void RegisterOfflineServices(kernel::Kernel& k);                                
 void RegisterContentServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg);         // content_services.cpp
 
 void RegisterMoreServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg);            // more_services.cpp
+void RegisterPlayLogServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg);         // play_log.cpp
 
 // Registers the services implemented so far: the "sm:" named port and the services sm: hands out.
 void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg = nullptr);

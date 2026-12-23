@@ -36,6 +36,7 @@
 #include <deque>
 
 #include "horizon/applets.h"
+#include "horizon/play_log.h"
 #include "horizon/services.h"
 #include "horizon/table_service.h"
 #include "kernel/kernel.h"
@@ -299,8 +300,12 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
             return kReplied;
         });
         s->On(65, Returns<u8>(0));   // IsGamePlayRecordingSupported
-        s->On(110, Returns<i32>(0)); // QueryApplicationPlayStatistics
-        s->On(111, Returns<i32>(0));
+        s->On(110, [cfg](CmifContext& c) { return AnswerPlayStatistics(c, cfg->play_log.get(), nullptr); }); // QueryApplicationPlayStatistics
+        s->On(111, [cfg](CmifContext& c) { // ...ByUid
+            u64 user[2] = {};
+            if (!c.In(0, user)) return c.Gap("QueryApplicationPlayStatisticsByUid: arguments");
+            return AnswerPlayStatistics(c, cfg->play_log.get(), user);
+        });
         s->On(121, [st](CmifContext&) { st->user_channel.clear(); return kReplied; });
         s->On(122, [st](CmifContext& c) { // UnpopToUserChannel
             auto d = TakeStorage(c);
