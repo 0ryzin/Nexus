@@ -132,8 +132,10 @@ inline u64 ApplicationOf(u64 program_id) { return program_id >= 0x01000000000100
 struct ConsoleSettings {
     u32 vsync = 2;      // 0 off, 1 mailbox, 2 on, 3 relaxed
     u32 aspect = 0;     // 0 the picture's own, 1 4:3, 2 21:9, 3 16:10, 4 the whole window
-    bool nearest = false; // scaled without smoothing
+    u32 filter = 1;       // how the picture is scaled: 0 nearest, 1 bilinear, 2 bicubic, 3 Gaussian, 4 Lanczos, 7 area (gpu/vk/picture_filter.h)
+    u32 antialiasing = 0; // 0 none, 1 FXAA, 2 SMAA (the same as 1 here)
     bool mono = false, muted = false, silent = false; // silent: no sound device wanted
+    int device = -1;    // the graphics card: its number in the Vulkan loader's list (app/gpu_select.go), -1 not chosen
     u32 anisotropy = 0; // 0 as the game asks, else at least this for textures with mipmaps
 };
 ConsoleSettings ReadConsoleSettings(const std::string& ini, HostConfig& cfg);

@@ -219,15 +219,15 @@ jobs:
           export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
           # loaded with dlopen as the application loads it; the guest test program runs to its exit
           # through a session (window, renderer, presenter, audio, real-time pacing)
-          NEXUS_AUDIO=none NEXUS_REQUIRE_DISPLAY=1 xvfb-run -a -s "-screen 0 1280x720x24" build/test_engine_abi
+          NEXUS_AUDIO=none NEXUS_REQUIRE_DISPLAY=1 xvfb-run -a -s "-screen 0 1280x720x24 -noreset" build/test_engine_abi
           # only the interface is exported
           nm -D --defined-only build/nexus_engine.so | awk '{print $3}' | grep -v '^_' | sort | tee exports.txt
           test "$(grep -c '^nexus_engine_' exports.txt)" -eq 18
       - name: A game inside the NEXUS window (Xvfb, lavapipe; the screen's own pixels)
         run: |
           export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
-          NEXUS_REQUIRE_DISPLAY=1 xvfb-run -a -s "-screen 0 1280x720x24" build/test_window
-          NEXUS_AUDIO=none NEXUS_REQUIRE_DISPLAY=1 xvfb-run -a -s "-screen 0 1280x720x24" build/test_engine_game
+          NEXUS_REQUIRE_DISPLAY=1 xvfb-run -a -s "-screen 0 1280x720x24 -noreset" build/test_window
+          NEXUS_AUDIO=none NEXUS_REQUIRE_DISPLAY=1 xvfb-run -a -s "-screen 0 1280x720x24 -noreset" build/test_engine_game
       - name: Geometry and tessellation stages, spirv-val and lavapipe draws against the IR interpreter
         run: |
           export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
@@ -276,7 +276,7 @@ jobs:
         run: |
           export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1) NEXUS_HARDWARE=
           mkdir -p shots
-          timeout 300 xvfb-run -a -s "-screen 0 1280x720x24" python3 app/tools/uitest/independent_engine.py \
+          timeout 300 xvfb-run -a -s "-screen 0 1280x720x24 -noreset" python3 app/tools/uitest/independent_engine.py \
             "$RUNNER_TEMP/nexus-ui" "$RUNNER_TEMP/e2e" "$PWD/build/nexus_engine.so" "$PWD/build/guest/game_test.nro" "$PWD/shots"
       - name: The console's dialogs in the interface (stand-in engine)
         working-directory: app

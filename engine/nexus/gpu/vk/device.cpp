@@ -51,11 +51,12 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     std::vector<VkPhysicalDevice> devs(n);
     f.vkEnumeratePhysicalDevices(d->instance_, &n, devs.data());
     int best = -1;
-    for (VkPhysicalDevice p : devs) {
+    for (const VkPhysicalDevice& p : devs) {
         VkPhysicalDeviceProperties pr;
         f.vkGetPhysicalDeviceProperties(p, &pr);
         if (pr.apiVersion < VK_API_VERSION_1_2) continue;
         int rank = Rank(pr.deviceType);
+        if (opt.index >= 0 && &p == &devs[0] + opt.index) rank += 50; // (NEXUS's choice; a name given for a test is stronger)
         if (!opt.prefer.empty() && std::strstr(pr.deviceName, opt.prefer.c_str())) rank += 100;
         if (rank > best) { best = rank; d->phys_ = p; }
     }

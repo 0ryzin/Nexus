@@ -66,6 +66,7 @@ struct Capabilities {
 };
 
 struct DeviceOptions {
+    int index = -1;                       // the device with this number in the loader's list, if it can be used; -1: the best
     std::string prefer;        // a substring of the device name to choose (NEXUS_VK_DEVICE)
     bool validation = false;   // enable VK_LAYER_KHRONOS_validation when present
     u32 least_anisotropy = 0;  // for textures with mipmaps, whatever the game asks (0: as it asks)

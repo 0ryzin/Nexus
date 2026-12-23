@@ -459,12 +459,13 @@ void Session::Run() {
     horizon::HostConfig unused;
     const horizon::ConsoleSettings shown = horizon::ReadConsoleSettings(settings, unused);
     dopt.least_anisotropy = shown.anisotropy;
+    dopt.index = shown.device;
     auto device = gpu::vk::Device::Create(dopt, why);
     if (!device) return Fail("vulkan", "no Vulkan device for the independent engine: " + why);
     auto renderer = std::make_unique<gpu::vk::VulkanRenderer>(*device);
     auto presenter = gpu::vk::Presenter::Create(*device, *window_, why);
     if (!presenter) return Fail("vulkan", "cannot present to the game window: " + why);
-    presenter->Set({shown.vsync, shown.aspect, shown.nearest});
+    presenter->Set({shown.vsync, shown.aspect, shown.filter, shown.antialiasing != 0});
     {
         std::string w;
         auto core = std::make_shared<audio::AudioCore>(shown.silent ? std::make_unique<audio::CaptureSink>(false) : audio::OpenDefaultSink(w));

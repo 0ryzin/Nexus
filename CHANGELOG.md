@@ -27,6 +27,8 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   Found by reading; checked with test programs only.
 - **Scenes without shadow maps are no longer all in shadow** on NEXUS's own engine, and rare drawing settings that it lacks are left out
   and named in the game's report instead of stopping the game.
+- **NEXUS's own engine uses the graphics card, upscaling filter and anti-aliasing chosen in NEXUS**, and the settings pages say which
+  settings it does not use yet. Before, a laptop with two graphics cards could have run games on the slower one.
 - **Six-channel sound output** (mixed to stereo) in NEXUS's own engine.
 - **NEXUS's own engine works in every desktop language.** With a language that writes 59,9 for 59.9, NEXUS's Linux window could
   not read the engine's state.

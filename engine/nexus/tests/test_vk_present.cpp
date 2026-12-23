@@ -2,7 +2,9 @@
 // Presentation (gpu/vk/presenter.h): frame conversion with no device, then guest frames presented
 // into a real host window and read back from the window system (X11: what the X server shows).
 // Skipped (77) without a display or a Vulkan device, unless NEXUS_REQUIRE_DISPLAY=1 (CI under Xvfb).
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -89,6 +91,24 @@ int main() {
     CHECK(!vk::ConvertFrame(f, out, ow, oh, why) && why.find("pixel format") != std::string::npos, "an unsupported pixel format refused");
     f.format = 1;
 
+    { // the weights of the scaling filters: they add up to 1, are the same both ways round, and leave a picture of the same size alone
+        for (const vk::ScaleFilter sf : {vk::ScaleFilter::Nearest, vk::ScaleFilter::Bilinear, vk::ScaleFilter::Bicubic, vk::ScaleFilter::Gaussian, vk::ScaleFilter::Lanczos, vk::ScaleFilter::Area})
+            for (const auto [from, to] : {std::pair(64u, 64u), std::pair(64u, 150u), std::pair(150u, 64u), std::pair(1280u, 1920u), std::pair(1920u, 300u)}) {
+                u32 taps = 0, taps2 = 0;
+                const std::vector<float> w = vk::ScaleWeights(sf, from, to, false, taps), m = vk::ScaleWeights(sf, from, to, true, taps2);
+                double worst = 0, lopsided = 0, moved = 0;
+                for (u32 k = 0; k < to; ++k) {
+                    double sum = 0, at = 0;
+                    for (u32 t = 0; t < taps; ++t) { sum += w[k * (taps + 1) + 1 + t]; at += w[k * (taps + 1) + 1 + t] * (w[k * (taps + 1)] + t); }
+                    worst = std::max(worst, std::fabs(sum - 1));
+                    moved = std::max(moved, std::fabs(at - ((k + 0.5) * from / to - 0.5)));
+                    for (u32 t = 0; t <= taps; ++t) lopsided += std::fabs(w[k * (taps + 1) + t] - m[(to - 1 - k) * (taps + 1) + t]);
+                }
+                CHECK(worst < 1e-5 && lopsided == 0 && taps == taps2 && moved < (sf == vk::ScaleFilter::Nearest ? 0.51 * std::max(1.0, double(from) / to) : sf == vk::ScaleFilter::Area || sf == vk::ScaleFilter::Gaussian ? 0.51 : 0.05),
+                      "filter %u, %u to %u: sum off by %g, off its place by %g", u32(sf), from, to, worst, moved);
+            }
+    }
+
     // ---- a real window ----
     const char* require = std::getenv("NEXUS_REQUIRE_DISPLAY");
     const bool must = require && require[0] == '1';
@@ -164,20 +184,63 @@ int main() {
         };
         CHECK(settle(half, px, letterbox), "a 64x16 BGRA frame shown between black bars (%s; pixel (5, 2) %08x, (5, 10) %08x)", why.c_str(), px.empty() ? 0 : px[2 * W + 5], px.empty() ? 0 : px[10 * W + 5]);
         // the user's choices: over the whole window, without smoothing, and without waiting for the display
-        presenter->Set({0, 4, true});
+        presenter->Set({0, 4, 0});
         auto stretched = [&](const std::vector<u32>& p) {
             for (u32 y = 0; y < H; ++y)
                 for (u32 x = 0; x < W; ++x) if (p[y * W + x] != Pattern(x, y / 2)) return false;
             return true;
         };
         CHECK(settle(half, px, stretched), "the 64x16 frame over the whole window (%s, present mode %d)", why.c_str(), int(presenter->mode()));
-        presenter->Set({1, 1, true}); // 4:3 in 64x32 is 43 wide
+        presenter->Set({1, 1, 0}); // 4:3 in 64x32 is 43 wide
         auto narrow = [&](const std::vector<u32>& p) {
             for (u32 y = 0; y < H; ++y)
                 for (u32 x = 0; x < W; ++x) if ((p[y * W + x] == 0xFF000000u) != (x < 10 || x >= 53)) return false;
             return true;
         };
         CHECK(settle(half, px, narrow), "the 64x16 frame as 4:3 (%s, present mode %d)", why.c_str(), int(presenter->mode()));
+        // better filters than the device's: the 64x16 frame over the whole window, each pixel the weighted sum worked out here
+        for (const u32 setting : {2u, 3u, 4u, 5u, 6u, 7u}) {
+            presenter->Set({0, 4, setting});
+            const vk::ScaleFilter sf = vk::FilterFor(setting);
+            u32 tx = 0, ty = 0;
+            const std::vector<float> wx = vk::ScaleWeights(sf, W, W, false, tx), wy = vk::ScaleWeights(sf, 16, H, false, ty);
+            int most = 999;
+            auto scaled = [&](const std::vector<u32>& p) {
+                most = 0;
+                for (u32 y = 0; y < H; ++y)
+                    for (u32 x = 0; x < W; ++x) {
+                        double c[3] = {};
+                        for (u32 j = 0; j < ty; ++j)
+                            for (u32 i = 0; i < tx; ++i) {
+                                const u32 v = Pattern(static_cast<u32>(std::clamp(wx[x * (tx + 1)] + i, 0.0f, W - 1.0f)), static_cast<u32>(std::clamp(wy[y * (ty + 1)] + j, 0.0f, 15.0f)));
+                                for (u32 k = 0; k < 3; ++k) c[k] += double(wx[x * (tx + 1) + 1 + i]) * wy[y * (ty + 1) + 1 + j] * ((v >> (8 * k)) & 0xFF);
+                            }
+                        for (u32 k = 0; k < 3; ++k) most = std::max(most, std::abs(int((p[y * W + x] >> (8 * k)) & 0xFF) - int(std::lround(std::clamp(c[k], 0.0, 255.0)))));
+                    }
+                return most <= 1;
+            };
+            CHECK(settle(half, px, scaled) && presenter->filter_problem().empty(), "filter setting %u: colours differ by %d (%s%s)", setting, most, why.c_str(), presenter->filter_problem().c_str());
+        }
+        { // smooth edges: a slanted edge between black and white gets greys beside it; flat places and a picture without edges stay as they are
+            std::vector<u32> slant(W * H);
+            for (u32 y = 0; y < H; ++y) for (u32 x = 0; x < W; ++x) slant[y * W + x] = x * 4 < 64 + y * 3 ? 0xFFFFFFFFu : 0xFF000000u;
+            vk::GuestFrame g;
+            g.width = W; g.height = H; g.pitch = W * 4; g.format = 1; g.layout = 1; g.data = reinterpret_cast<const u8*>(slant.data()); g.size = slant.size() * 4;
+            presenter->Set({2, 0, 1, true});
+            int greys = 0, wrong = 0;
+            auto smoothed = [&](const std::vector<u32>& p) {
+                greys = wrong = 0;
+                for (u32 y = 0; y < H; ++y)
+                    for (u32 x = 0; x < W; ++x) {
+                        const double off = x - (64 + y * 3) / 4.0;
+                        if (std::fabs(off) > 6) wrong += p[y * W + x] != slant[y * W + x];
+                        else greys += (p[y * W + x] & 0xFF) > 16 && (p[y * W + x] & 0xFF) < 240;
+                    }
+                return wrong == 0 && greys >= 24;
+            };
+            CHECK(settle(g, px, smoothed), "smooth edges: %d greys, %d pixels elsewhere changed (%s%s)", greys, wrong, why.c_str(), presenter->filter_problem().c_str());
+            CHECK(settle(f, px, exact), "a picture without edges is the same");
+        }
         presenter->Set({});
         CHECK(settle(half, px, letterbox) && presenter->mode() == VK_PRESENT_MODE_FIFO_KHR, "and as it is again");
         // a render target that is newer than guest memory: shown from the device's image, guest memory untouched

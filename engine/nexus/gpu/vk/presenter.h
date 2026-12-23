@@ -7,7 +7,7 @@
 // turn clockwise). When the renderer has it as an image (VulkanRenderer::FindFrame), it is copied from there on
 // the device; otherwise it is converted on the CPU to RGBA8 rows and uploaded. Then it is blitted to the
 // swapchain image, scaled to fit the window with its aspect ratio kept (black around it), with linear
-// filtering where the device supports it. The swapchain uses FIFO presentation (always available: the
+// filtering where the device supports it, or by PictureFilter when the user chose a better filter or smooth edges. The swapchain uses FIFO presentation (always available: the
 // display's refresh) and a UNORM format, so the guest's bytes reach the window unchanged. Other formats and
 // layouts are refused by name.
 #pragma once
@@ -17,6 +17,7 @@
 
 #include "gpu/renderer.h"
 #include "gpu/vk/device.h"
+#include "gpu/vk/picture_filter.h"
 #include "host/window.h"
 
 namespace nexus::gpu::vk {
@@ -44,7 +45,7 @@ bool ConvertFrame(const GuestFrame& f, std::vector<u8>& rgba, u32& out_w, u32& o
 class Presenter {
 public:
     // How frames are shown (horizon::ConsoleSettings has the numbers). Before the first Present, or at any time from its thread.
-    struct Options { u32 vsync = 2, aspect = 0; bool nearest = false; };
+    struct Options { u32 vsync = 2, aspect = 0, filter = 1; bool smooth_edges = false; };
     void Set(const Options& o) { stale_ |= o.vsync != options_.vsync; options_ = o; }
     VkPresentModeKHR mode() const { return mode_; }
     // The device must have been created with host::Window::VulkanExtensions() and swapchain = true.
@@ -58,6 +59,7 @@ public:
     std::string Present(const GuestFrame& f, WorkLock* lock = nullptr);
     u64 presented() const { return presented_; }
     u64 from_device() const { return from_device_; } // of those, without the CPU
+    const std::string& filter_problem() const { return filter_problem_; } // why frames are scaled plainly after all
 
 private:
     Presenter(Device& dev, host::Window& w) : dev_(dev), window_(w) {}
@@ -68,6 +70,8 @@ private:
 
     Device& dev_;
     host::Window& window_;
+    std::unique_ptr<PictureFilter> filter_;
+    std::string filter_problem_;
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
     VkFormat format_ = VK_FORMAT_UNDEFINED;

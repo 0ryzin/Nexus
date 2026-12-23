@@ -206,9 +206,9 @@ static void ConsoleSettings() {
     horizon::ReadConsoleSettings("[System]\nlanguage_index\\default=true\nlanguage_index=3\nregion_index=99\nuse_docked_mode=true\n", c);
     CHECK(c.docked && c.language == "en-US" && c.region == 1, "a default stays one, and so does a wrong number");
     horizon::ConsoleSettings s = horizon::ReadConsoleSettings("", c);
-    CHECK(s.vsync == 2 && s.aspect == 0 && !s.nearest && s.anisotropy == 0 && c.speed_percent == 100, "the picture as the game has it");
+    CHECK(s.vsync == 2 && s.aspect == 0 && s.filter == 1 && s.antialiasing == 0 && s.device == -1 && s.anisotropy == 0 && c.speed_percent == 100, "the picture as the game has it");
     s = horizon::ReadConsoleSettings("[Renderer]\nuse_vsync=1\naspect_ratio=4\nscaling_filter=0\nmax_anisotropy=5\n[Core]\nuse_speed_limit=true\nspeed_limit=150\n", c);
-    CHECK(s.vsync == 1 && s.aspect == 4 && s.nearest && s.anisotropy == 16 && c.speed_percent == 150, "the user's picture and speed");
+    CHECK(s.vsync == 1 && s.aspect == 4 && s.filter == 0 && s.anisotropy == 16 && c.speed_percent == 150, "the user's picture and speed");
     CHECK(!s.mono && !s.muted && !s.silent, "stereo, with sound");
     s = horizon::ReadConsoleSettings("[System]\nsound_index=0\n[Audio]\naudio_muted=true\noutput_engine=3\n", c);
     CHECK(s.mono && s.muted && s.silent, "mono, muted, no device");

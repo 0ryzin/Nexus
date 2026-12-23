@@ -45,8 +45,11 @@ controllers fit both engines):
   while it runs) and `nexus_engine_pad_live`, which the calibration page reads (`app/padfeel.go`, `web/padfeel.js`).
 - The console's and the picture's settings come from the session file (`horizon::ReadConsoleSettings`): docked, language,
   region, V-Sync, aspect ratio, unsmoothed scaling, anisotropic filtering, speed limit, mono, mute, no sound device. The user who plays comes with the
-  request: their save identity, name and picture (`app/consoleavatar.go`). Not carried out: resolution scaling, upscaling filters other than nearest and linear, anti-aliasing, HDR, frame
-  generation, texture quality, emulated clocks, memory layout, surround output, exclusive fullscreen.
+  request: their save identity, name and picture (`app/consoleavatar.go`). The upscaling filter (nearest, bilinear, bicubic, Lanczos, area; FSR and ScaleForce are shown as
+  Lanczos), anti-aliasing (one edge filter for FXAA and SMAA; both in `gpu/vk/picture_filter.h`) and the graphics card
+  (`vulkan_device`, the number in the loader's list) are carried out since 23 Dec 2026. Not carried out: resolution scaling, HDR, frame
+  generation, texture quality, emulated clocks, memory layout, surround output, exclusive fullscreen. While this engine is
+  chosen, the settings pages say so beside each such setting (`app/independentsettings.go`).
   With none chosen, the controller used last is player 1.
 - The application's button layout (`buttonMap`) for player 1; `controllerType` for how controllers appear.
 - Dead zones, a learnt rest position for each stick, motion sensors, vibration, player lights. A single

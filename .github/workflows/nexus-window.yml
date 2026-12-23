@@ -50,7 +50,7 @@ jobs:
           export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
           mkdir -p shots
           # (the runner allows no user namespaces, which WebKit's sandbox needs)
-          WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 timeout 400 dbus-run-session -- xvfb-run -a -s "-screen 0 1280x720x24" \
+          WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 timeout 400 dbus-run-session -- xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
             python3 app/tools/uitest/native_window.py /tmp/nexus /tmp/nexus-test build/nexus_engine.so build/guest/game_test.nro shots 2>&1 | tee result.txt
           # what it said, where the run's page shows it
           grep "^PASS" result.txt | tail -n 9 | sed 's/^/::notice::/'  || true

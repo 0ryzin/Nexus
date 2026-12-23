@@ -35,7 +35,7 @@ type EngineChoice struct {
 
 func (e *Emulator) baseSettingsView() SettingsView {
 	installed, _ := e.EngineAvailable()
-	v := SettingsView{Sections: NexusSections, Settings: NexusSettings,
+	v := SettingsView{Sections: NexusSections, Settings: e.settingsForView(),
 		Caps:   map[string]map[string]Support{engineID: e.hardwareCaps()},
 		Global: e.GlobalNexusSettings(), EngineValues: map[string]map[string]string{engineID: e.EngineValues()},
 		Engines:       []EngineChoice{{ID: engineID, Name: "NEXUS Engine", Installed: installed, FormatOK: true, Version: e.Builds.ActiveVersionLabel()}},

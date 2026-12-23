@@ -183,6 +183,7 @@ Presenter::~Presenter() {
     std::string why;
     dev_.Flush(why);
     DestroySwapchain();
+    filter_.reset();
     if (src_) f.vkDestroyImage(dev_.device(), src_, nullptr);
     if (src_memory_) f.vkFreeMemory(dev_.device(), src_memory_, nullptr);
     if (acquired_) f.vkDestroyFence(dev_.device(), acquired_, nullptr);
@@ -194,6 +195,7 @@ std::string Presenter::EnsureSource(u32 w, u32 h, VkFormat format) {
     const Functions& f = dev_.fn();
     std::string why;
     dev_.Flush(why);
+    filter_.reset(); // (it has a view of the image)
     if (src_) f.vkDestroyImage(dev_.device(), src_, nullptr);
     if (src_memory_) f.vkFreeMemory(dev_.device(), src_memory_, nullptr);
     src_ = VK_NULL_HANDLE;
@@ -205,7 +207,7 @@ std::string Presenter::EnsureSource(u32 w, u32 h, VkFormat format) {
     ii.mipLevels = ii.arrayLayers = 1;
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
     ii.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ii.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ii.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     if (VkResult r = f.vkCreateImage(dev_.device(), &ii, nullptr, &src_); r) return std::string("vkCreateImage (frame): ") + ResultName(r);
     VkMemoryRequirements req;
     f.vkGetImageMemoryRequirements(dev_.device(), src_, &req);
@@ -315,6 +317,16 @@ std::string Presenter::Present(const GuestFrame& frame, WorkLock* lock) {
     const i32 dx = (static_cast<i32>(extent_.width) - dw) / 2, dy = (static_cast<i32>(extent_.height) - dh) / 2;
     window_.SetPicture(dx, dy, static_cast<u32>(dw), static_cast<u32>(dh));
     const VkImage dst = images_[index];
+    const bool same = dw == static_cast<i32>(w) && dh == static_cast<i32>(h);
+    const ScaleFilter filter = FilterFor(options_.filter);
+    bool filtered = filter_problem_.empty() && (options_.smooth_edges || (!same && filter != ScaleFilter::Nearest && filter != ScaleFilter::Bilinear));
+    if (filtered) {
+        if (!filter_) filter_ = std::make_unique<PictureFilter>(dev_);
+        // (the CPU's conversion has turned the picture already)
+        filter_problem_ = filter_->Prepare({src_, src_format_, w, h, static_cast<u32>(dw), static_cast<u32>(dh), same ? ScaleFilter::Nearest : filter, options_.smooth_edges,
+                                            on_device && (frame.transform & 1), on_device && (frame.transform & 2)});
+        filtered = filter_problem_.empty();
+    }
     const bool ok = dev_.Submit([&](VkCommandBuffer cmd) {
         ImageBarrier(f, cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                      VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -323,17 +335,17 @@ std::string Presenter::Present(const GuestFrame& frame, WorkLock* lock) {
         f.vkCmdClearColorImage(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
         ImageBarrier(f, cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
                      VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        if (filtered) filter_->Record(cmd);
         VkImageBlit blit{};
         blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.srcOffsets[1] = {static_cast<i32>(w), static_cast<i32>(h), 1};
+        blit.srcOffsets[1] = filtered ? VkOffset3D{dw, dh, 1} : VkOffset3D{static_cast<i32>(w), static_cast<i32>(h), 1};
         blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         blit.dstOffsets[0] = {dx, dy, 0};
         blit.dstOffsets[1] = {dx + dw, dy + dh, 1};
-        if (on_device && (frame.transform & 1)) std::swap(blit.srcOffsets[0].x, blit.srcOffsets[1].x); // (the CPU's conversion has turned the others)
-        if (on_device && (frame.transform & 2)) std::swap(blit.srcOffsets[0].y, blit.srcOffsets[1].y);
-        const bool same = dw == static_cast<i32>(w) && dh == static_cast<i32>(h);
-        f.vkCmdBlitImage(cmd, src_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
-                         (linear_ && !same && !options_.nearest) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+        if (!filtered && on_device && (frame.transform & 1)) std::swap(blit.srcOffsets[0].x, blit.srcOffsets[1].x); // (the CPU's conversion has turned the others)
+        if (!filtered && on_device && (frame.transform & 2)) std::swap(blit.srcOffsets[0].y, blit.srcOffsets[1].y);
+        f.vkCmdBlitImage(cmd, filtered ? filter_->image() : src_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                         (linear_ && !same && !filtered && filter != ScaleFilter::Nearest) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
         ImageBarrier(f, cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0,
                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     }, why);

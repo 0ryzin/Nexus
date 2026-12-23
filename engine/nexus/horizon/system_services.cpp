@@ -279,7 +279,9 @@ ConsoleSettings ReadConsoleSettings(const std::string& ini, HostConfig& cfg) {
     cfg.speed_percent = number("[Core]/use_speed_limit", 1, 1) ? std::max(10u, number("[Core]/speed_limit", 1000, 100)) : 1000;
     s.vsync = number("[Renderer]/use_vsync", 3, s.vsync);
     s.aspect = number("[Renderer]/aspect_ratio", 4, 0);
-    s.nearest = number("[Renderer]/scaling_filter", 100, 1) == 0;
+    s.filter = number("[Renderer]/scaling_filter", 100, 1);
+    s.device = static_cast<int>(number("[Renderer]/vulkan_device", 63, ~0u));
+    s.antialiasing = number("[Renderer]/anti_aliasing", 100, 0);
     const u32 sound = number("[System]/sound_index", 2, 1); // 0 mono, 1 stereo, 2 surround (given out as stereo)
     s.mono = sound == 0;
     s.muted = number("[Audio]/audio_muted", 1, 0) != 0;
