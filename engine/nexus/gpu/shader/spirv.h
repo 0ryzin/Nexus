@@ -21,6 +21,7 @@
 
 #include <array>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -52,6 +53,9 @@ struct StageInterface {
     // each, X lowest; 0 zero, 2..5 R..A, 6 integer one, 7 float one): Vulkan's buffer views have no
     // swizzle, so it is compiled in.
     std::map<u32, u32> texture_buffer;
+    // Texture handles sampled with coordinates in texels (the header's NORMALIZED_COORDS off, or the sampler's
+    // FORCE_UNNORMALIZED_COORDS): the program divides them by the size.
+    std::set<u32> texture_rect;
     // Storage images: a uniform buffer { uvec4 w[4 * uses]; } with a record of ir::kImageWords words for
     // each use (CompiledShader::images), and what is compiled in of each (ir::kShapeKnown); empty until
     // the images have been looked up.
@@ -83,7 +87,13 @@ struct StageInterface {
     bool ignore_layer = false;
     // Pixel programs: SET_POINT_SPRITE_SELECT ORIGIN bottom: the point coordinate's t grows upwards.
     bool point_origin_bottom = false;
+    // Pixel programs: SET_BLEND_* uses the second source: colour output 1 is target 0's (index 1).
+    bool dual_source = false;
+    // The last program before rasterisation: SET_USER_CLIP_ENABLE, the clip distances that clip.
+    u8 clip_planes = 0xFF;
 };
+// Vertex programs that read their vertex id (CompiledShader::reads_vertex_id) have a push constant at offset 0:
+// an int that is added to Vulkan's vertex index, which counts from the draw's first vertex or base vertex.
 
 enum class SpirvStage {
     // Test entry point: a compute shader with one invocation. Binding 0 (set 0) is a storage

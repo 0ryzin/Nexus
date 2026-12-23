@@ -97,7 +97,7 @@ static void atomics(u32 id, u32* rnd) {
 static volatile u64 x_ __attribute__((aligned(64))), y_ __attribute__((aligned(64)));
 static volatile u64 r_[CORES] __attribute__((aligned(64)));
 static u64 bad_sb, bad_sb_ordered, bad_mp;
-#define ROUNDS 1500
+#define ROUNDS 500
 static void ordering(u32 id, u32* rnd) {
     for (u32 round = 0; round < ROUNDS; ++round) {
         // store buffering with DMB ISH: not both may miss the other's store

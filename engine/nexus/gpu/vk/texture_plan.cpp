@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstring>
 
 #include "gpu/vk/formats.h"
@@ -87,8 +88,8 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, sha
         out.texels = h.width;
         return {};
     }
-    if (!h.normalized_coords) return "textures with unnormalised coordinates";
-    if (h.mip_lod_bias || h.min_lod_clamp) return "texture header level bias or level clamp (format not confirmed)";
+    out.integer = kind != shader::AttrType::Float;
+    // (coordinates in texels are divided by the size in the program: StageInterface::texture_rect)
     if (!LayoutTexture(h, out.storage, out.layout, why)) return why;
 
     if (use.ms != (h.multi_sample_count != 0))
@@ -167,69 +168,98 @@ u8 StencilTexel(u32 c, const u8* p) {
     }
 }
 
-bool DepthTexel(u32 c, const u8* p, float& out) {
+bool DepthTexel(u32 c, const u8* p, float& out, bool any_range) {
     u32 w = 0;
     switch (c) {
     case 0x3a: { u16 v; std::memcpy(&v, p, 2); out = v / 65535.0f; return true; }        // Z16
     case 0x2a: case 0x2b: std::memcpy(&w, p, 4); out = (w & 0xFFFFFF) / 16777215.0f; return true; // X8Z24, S8Z24: depth 23:0
     case 0x29: std::memcpy(&w, p, 4); out = (w >> 8) / 16777215.0f; return true;      // Z24S8: depth 31:8
-    case 0x2f: case 0x30: std::memcpy(&out, p, 4); return out >= 0.0f && out <= 1.0f; // ZF32 (first word): only 0..1 uploads to D32_SFLOAT
+    case 0x2f: case 0x30: std::memcpy(&out, p, 4); return any_range ? out == out : out >= 0.0f && out <= 1.0f; // ZF32 (first word)
     default: return false;
     }
 }
 
-std::string PlanSampler(const u32 tsc[8], const TexturePlan& tex, const Capabilities& caps, VkSamplerCreateInfo& out) {
+VkResult SamplerPlan::Create(const Functions& f, VkDevice device, VkSampler& out) const {
+    VkSamplerCreateInfo ci = info;
+    VkSamplerReductionModeCreateInfo red{VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO};
+    red.reductionMode = reduction;
+    if (reduction != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) { red.pNext = ci.pNext; ci.pNext = &red; }
+    VkSamplerCustomBorderColorCreateInfoEXT bc{VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT};
+    bc.customBorderColor = border; // (format undefined: customBorderColorWithoutFormat)
+    if (custom_border) { bc.pNext = ci.pNext; ci.pNext = &bc; }
+    return f.vkCreateSampler(device, &ci, nullptr, &out);
+}
+
+std::string PlanSampler(const u32 tsc[8], const TexturePlan& tex, const Capabilities& caps, SamplerPlan& plan) {
     const SamplerState s = DecodeTsc(tsc);
-    out = VkSamplerCreateInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-    // depth comparison: the shader's comparing sample (TEX.DC and the like) and the sampler's
-    // DEPTH_COMPARE must agree (what the hardware does when they do not is not known); the TSC's
-    // DEPTH_COMPARE_FUNC 0..7 (never, less, equal, lequal, greater, notequal, gequal, always) is
-    // Vulkan's VkCompareOp order
-    if (s.depth_compare != tex.shadow)
-        return s.depth_compare ? "a depth-compare sampler used without a comparing sample" : "a comparing sample with a sampler whose DEPTH_COMPARE is off";
-    if (s.depth_compare) {
+    plan = SamplerPlan{};
+    VkSamplerCreateInfo& out = plan.info;
+    // Depth comparison: a comparing sample (TEX.DC and the like) needs the sampler's DEPTH_COMPARE. One that does not
+    // compare has no reference value: the sampler's DEPTH_COMPARE does nothing then (assumed). The TSC's
+    // DEPTH_COMPARE_FUNC 0..7 (never, less, equal, lequal, greater, notequal, gequal, always) is VkCompareOp's order.
+    if (tex.shadow && !s.depth_compare) return "a comparing sample with a sampler whose DEPTH_COMPARE is off";
+    if (tex.shadow) {
         if (!tex.depth) return "depth comparison on a colour texture";
         out.compareEnable = VK_TRUE;
         out.compareOp = static_cast<VkCompareOp>(s.compare_func & 7);
     }
-    if (s.reduction) return "min/max reduction samplers";
-    if (s.force_unnormalized) return "samplers forcing unnormalised coordinates";
+    if (s.reduction) { // REDUCTION_FILTER: 1 minimum, 2 maximum
+        if (s.reduction == 3) return "sampler reduction filter 3";
+        if (!caps.filter_minmax) return "min/max reduction samplers (the Vulkan device has none)";
+        if (!out.compareEnable) plan.reduction = s.reduction == 1 ? VK_SAMPLER_REDUCTION_MODE_MIN : VK_SAMPLER_REDUCTION_MODE_MAX; // (Vulkan has not both)
+        else return "min/max reduction of depth comparisons";
+    }
     auto filter = [](u32 f, VkFilter& o) { if (f == 1) { o = VK_FILTER_NEAREST; return true; } if (f == 2 || f == 3) { o = VK_FILTER_LINEAR; return true; } return false; };
     if (s.mag_filter == 3 || s.mag_filter == 4 || !filter(s.mag_filter, out.magFilter)) return "magnification filter " + std::to_string(s.mag_filter);
     if (!filter(s.min_filter, out.minFilter)) return "minification filter " + std::to_string(s.min_filter);
-    if (s.min_filter == 3 && s.max_anisotropy) {
+    if (s.min_filter == 3 && s.max_anisotropy && !tex.integer) {
         if (!caps.sampler_anisotropy) return "anisotropic filtering (the Vulkan device has none)";
         static const float kAniso[8] = {1, 2, 4, 6, 8, 10, 12, 16};
         out.anisotropyEnable = VK_TRUE;
         out.maxAnisotropy = kAniso[s.max_anisotropy];
     }
     // Level of detail: 12-bit clamps and the 13-bit signed bias are taken as fixed point with
-    // 8 fractional bits (assumed; open-gpu-doc gives the field widths only).
-    out.minLod = s.min_lod_clamp / 256.0f;
+    // 8 fractional bits (assumed; open-gpu-doc gives the field widths only). The header has a bias and a lower clamp of
+    // the same widths, which are taken to be in the same form and to add to the sampler's.
+    const auto bias = [](u32 v) { return static_cast<float>(static_cast<i32>(v << 19) >> 19) / 256.0f; };
+    out.minLod = std::max(s.min_lod_clamp, tex.header.min_lod_clamp) / 256.0f;
     out.maxLod = s.max_lod_clamp / 256.0f;
-    out.mipLodBias = static_cast<float>(static_cast<i32>(s.mip_lod_bias << 19) >> 19) / 256.0f;
-    if (s.min_lod_clamp_integer && (s.min_lod_clamp & 0xFF)) return "a fractional level clamp with integer-only clamping for nearest mip";
+    out.mipLodBias = std::clamp(bias(s.mip_lod_bias) + bias(tex.header.mip_lod_bias), -caps.limits.max_lod_bias, caps.limits.max_lod_bias);
+    if (s.min_lod_clamp_integer && s.mip_filter == 2) out.minLod = std::floor(out.minLod); // MIN_LOD_CLAMP_BEHAVIOR_FOR_NEAREST_MIP INTEGER_ONLY
     switch (s.mip_filter) {
     case 1: out.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST; out.minLod = 0; out.maxLod = 0.25f; break; // no mipmapping: level 0 only
     case 2: out.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST; break;
     case 3: out.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR; break;
     default: return "mip filter " + std::to_string(s.mip_filter);
     }
-    if (tex.depth && !tex.depth_linear && (out.magFilter == VK_FILTER_LINEAR || out.minFilter == VK_FILTER_LINEAR || out.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR))
+    out.maxLod = std::max(out.maxLod, out.minLod); // (the lower clamp is the last one applied: assumed)
+    if (tex.integer) { // integers are not filtered, whatever the sampler says (programs mostly fetch them)
+        out.magFilter = out.minFilter = VK_FILTER_NEAREST;
+        out.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        plan.reduction = VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+    }
+    const bool linear = out.magFilter == VK_FILTER_LINEAR || out.minFilter == VK_FILTER_LINEAR;
+    if (tex.depth && !tex.depth_linear && (linear || out.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR))
         return "linear filtering of a depth texture (the Vulkan device does not filter D32_SFLOAT)";
-    // Filtering across cube faces: Vulkan always filters seamlessly. Of the header's
-    // CUBEMAP_INTERFACE_FILTERING modes, AUTO_SPAN_SEAM and AUTO_CROSS_SEAM are taken to be seamless;
-    // USE_WRAP and OVERRIDE_WRAP are refused with linear filtering (nearest sampling never crosses).
-    if (tex.cube && s.cube_interface < 2 && (out.magFilter == VK_FILTER_LINEAR || out.minFilter == VK_FILTER_LINEAR))
-        return "linear filtering of a cube map with interface filtering mode " + std::to_string(s.cube_interface) + " (not seamless)";
-    // address modes for the coordinates the texture has
+    // Filtering across cube faces: of the header's CUBEMAP_INTERFACE_FILTERING modes, AUTO_SPAN_SEAM and AUTO_CROSS_SEAM
+    // are taken to be seamless, as Vulkan is; USE_WRAP and OVERRIDE_WRAP stay on their face (nearest sampling always does).
+    if (tex.cube && s.cube_interface < 2 && linear) {
+        if (!caps.non_seamless_cube) return "linear filtering of a cube map with interface filtering mode " + std::to_string(s.cube_interface) + " (the Vulkan device has no VK_EXT_non_seamless_cube_map)";
+        out.flags |= VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT;
+    }
+    // Address modes for the coordinates the texture has. OpenGL's old CLAMP (4) keeps the coordinate in 0..1 and then
+    // filters with the border's texels: that is CLAMP_TO_BORDER for coordinates that already are, and CLAMP_TO_EDGE without
+    // filtering. (A filtered one far outside gives the border alone here, half border and half edge on the console.)
+    // MIRROR_ONCE_BORDER and MIRROR_ONCE_CLAMP_OGL are the same after the mirror; without filtering the second is
+    // MIRROR_ONCE_CLAMP_TO_EDGE.
     const u32 dims = tex.image_type == VK_IMAGE_TYPE_1D ? 1 : tex.image_type == VK_IMAGE_TYPE_3D ? 3 : 2;
     const u32 modes[3] = {s.address_u, s.address_v, s.address_p};
     VkSamplerAddressMode* outs[3] = {&out.addressModeU, &out.addressModeV, &out.addressModeW};
     bool border = false;
     for (u32 i = 0; i < 3; ++i) {
         if (i >= dims) { *outs[i] = VK_SAMPLER_ADDRESS_MODE_REPEAT; continue; }
-        switch (modes[i]) {
+        const u32 mode = modes[i] == 4 ? (linear ? 3 : 2) : modes[i] == 7 && !linear ? 5 : modes[i];
+        switch (mode) {
         case 0: *outs[i] = VK_SAMPLER_ADDRESS_MODE_REPEAT; break;
         case 1: *outs[i] = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT; break;
         case 2: *outs[i] = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE; break;
@@ -238,16 +268,32 @@ std::string PlanSampler(const u32 tsc[8], const TexturePlan& tex, const Capabili
             if (!caps.mirror_clamp_to_edge) return "mirror-once addressing (the Vulkan device has none)";
             *outs[i] = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
             break;
-        default: return "texture address mode " + std::to_string(modes[i]) + " (OpenGL clamp, mirror-once to border) is not supported yet";
+        default: return "texture address mode " + std::to_string(modes[i]) + " (mirror once to the border) is not supported yet";
         }
     }
-    if (border) { // Vulkan's fixed border colours only (custom colours need an extension)
-        if (s.srgb) return "sRGB border colours";
+    if (border) {
         const float* b = s.border;
-        if (b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0) out.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-        else if (b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 1) out.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
-        else if (b[0] == 1 && b[1] == 1 && b[2] == 1 && b[3] == 1) out.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
-        else return "custom texture border colours";
+        u32 bits[4];
+        std::memcpy(bits, b, 16);
+        if (tex.integer || tex.stencil) { // (the border's words are integers then)
+            const auto all = [&](u32 rgb, u32 a) { return bits[0] == rgb && bits[1] == rgb && bits[2] == rgb && bits[3] == a; };
+            if (all(0, 0)) out.borderColor = VK_BORDER_COLOR_INT_TRANSPARENT_BLACK;
+            else if (all(0, 1)) out.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
+            else if (all(1, 1)) out.borderColor = VK_BORDER_COLOR_INT_OPAQUE_WHITE;
+            else { out.borderColor = VK_BORDER_COLOR_INT_CUSTOM_EXT; plan.custom_border = true; }
+        } else {
+            const auto all = [&](float rgb, float a) { return b[0] == rgb && b[1] == rgb && b[2] == rgb && b[3] == a; };
+            if (all(0, 0)) out.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+            else if (all(0, 1)) out.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+            else if (all(1, 1)) out.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+            else { out.borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT; plan.custom_border = true; }
+        }
+        if (plan.custom_border) {
+            if (!caps.custom_border_color) return "custom texture border colours (the Vulkan device has no VK_EXT_custom_border_color)";
+            // SRGB_CONVERSION: the border is then taken from its own 8-bit fields; nobody has confirmed how
+            if (s.srgb && tex.header.srgb) return "a custom border colour of an sRGB texture with the sampler's sRGB conversion";
+            std::memcpy(&plan.border, bits, 16);
+        }
     }
     return {};
 }

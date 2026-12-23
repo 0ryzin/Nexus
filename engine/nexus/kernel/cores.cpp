@@ -203,9 +203,10 @@ void Kernel::CoreMain(u32 index, u64 max_instructions) {
         if (stopped_) Halt(RunResult::Stopped, stop_message_);
         if (e.event == GuestEvent::Svc && e.halt.imm == 0x0B && t->state == ThreadState::Runnable) {
             // SleepThread that only yields: the thread waits for something another core does. That core may be waiting
-            // for this lock, or for a host processor.
+            // for this lock, or for a host processor (where every core has its own, only for the lock).
             Leave();
-            std::this_thread::yield();
+            if (HostHasRoom()) for (int i = 0; i < 50; ++i) Pause();
+            else std::this_thread::yield();
             Enter();
         }
     }

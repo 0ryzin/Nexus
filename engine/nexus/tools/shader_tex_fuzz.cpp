@@ -212,6 +212,10 @@ struct Gen {
                 if (l) bg.push_back(B(static_cast<float>(l)));
                 bg.push_back(pack(4));
                 Vector(ag, bg);
+                if (Rand(2)) { // the same offset, but not a constant to the compiler: exclusive-or with R100, twice
+                    const u32 r = 8 + static_cast<u32>(bg.size()) - 1;
+                    for (int k = 0; k < 2; ++k) a.Emit(0x5c47000000000000ull | u64{2} << 41 | u64{7} << 48 | u64{100} << 20 | u64{r} << 8 | r | u64{7} << 16);
+                }
                 a.Emit(TexV(l ? 3 : 1, false, mask, f, Dest(), 0, 8, h) | (u64{1} << 54));
             } else if (kind == 1) { // TLDS 2D LZ AOFFI: fetch a texel 4 away from the edges
                 const u32 x = 4 + Rand(f.w - 8 > 0 ? f.w - 8 : 1), y = 4 + Rand(f.h - 8 > 0 ? f.h - 8 : 1);

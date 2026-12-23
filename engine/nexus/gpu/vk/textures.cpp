@@ -57,17 +57,25 @@ std::string TextureSet::Add(const shader::CompiledShader& sh, VkShaderStageFlagB
         if (std::string e = PlanTexture(desc.tic, use, kind, dev_, t.plan); !e.empty())
             return "texture " + std::to_string(desc.tic_index) + " (handle " + std::to_string(handle) + "): " + e;
         if (t.plan.buffer) { texs_.push_back(std::move(t)); continue; } // no sampler: only fetched
-        if (std::string e = PlanSampler(desc.tsc, t.plan, dev_.caps(), t.sci); !e.empty())
+        if (std::string e = PlanSampler(desc.tsc, t.plan, dev_.caps(), t.sampling); !e.empty())
             return "sampler " + std::to_string(desc.tsc_index) + " (handle " + std::to_string(handle) + "): " + e;
-        if (t.sci.maxLod < t.sci.minLod) return "sampler " + std::to_string(desc.tsc_index) + " with a maximum level below its minimum";
-        if (t.sci.minFilter == VK_FILTER_LINEAR || t.sci.magFilter == VK_FILTER_LINEAR || t.sci.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR) {
+        if (sh.iface.texture_rect.count(handle) != static_cast<size_t>(!t.plan.header.normalized_coords || DecodeTsc(desc.tsc).force_unnormalized))
+            return "a texture whose coordinates (normalised or not) differ from what the shader was compiled for";
+        if (t.sampling.info.minFilter == VK_FILTER_LINEAR || t.sampling.info.magFilter == VK_FILTER_LINEAR || t.sampling.info.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR) {
             VkFormatProperties fp{};
             f.vkGetPhysicalDeviceFormatProperties(dev_.physical(), t.plan.format, &fp);
             if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
                 return std::string("the Vulkan device cannot filter texture format ") + t.plan.storage.name + " linearly";
         }
+        if (t.sampling.reduction != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) {
+            VkFormatProperties fp{};
+            f.vkGetPhysicalDeviceFormatProperties(dev_.physical(), t.plan.format, &fp);
+            if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT))
+                return std::string("the Vulkan device has no min/max filter for texture format ") + t.plan.storage.name;
+        }
         t.sampler_key.assign(desc.tsc, desc.tsc + 8);
-        t.sampler_key.push_back(t.plan.image_type);
+        t.sampler_key.push_back(t.plan.image_type | u32{t.plan.shadow} << 4 | u32{t.plan.integer || t.plan.stencil} << 5 | u32{t.plan.cube} << 6);
+        t.sampler_key.push_back(t.plan.header.min_lod_clamp | t.plan.header.mip_lod_bias << 16);
         texs_.push_back(std::move(t));
     }
     return {};
@@ -275,7 +283,7 @@ bool TextureSet::Match(Tex& t, const AddressSpace::Place& at, const std::vector<
         VkFormatProperties fp{};
         dev_.fn().vkGetPhysicalDeviceFormatProperties(dev_.physical(), over[0]->format, &fp);
         VkFormatFeatureFlags want = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-        if (t.sci.minFilter == VK_FILTER_LINEAR || t.sci.magFilter == VK_FILTER_LINEAR || t.sci.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR) want |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        if (t.sampling.info.minFilter == VK_FILTER_LINEAR || t.sampling.info.magFilter == VK_FILTER_LINEAR || t.sampling.info.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR) want |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
         if ((fp.optimalTilingFeatures & want) != want) return false;
         // parts that come from guest memory are converted to 32-bit floats, which only such a target takes
         if (out.size() != size_t{l.layers} * l.levels && over[0]->format != VK_FORMAT_D32_SFLOAT) return false;
@@ -414,8 +422,8 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
                                 *o++ = StencilTexel(p.header.components, in + lv.Offset(x, y, z));
                             } else if (p.depth) { // to a 32-bit float (texture_plan.h)
                                 float d;
-                                if (!DepthTexel(p.header.components, in + lv.Offset(x, y, z), d))
-                                    return "a 32-bit float depth texture at " + Hex(p.header.address) + " with a value outside 0..1 or not a number (cannot be uploaded to D32_SFLOAT)";
+                                if (!DepthTexel(p.header.components, in + lv.Offset(x, y, z), d, dev_.caps().depth_range_unrestricted))
+                                    return "a 32-bit float depth texture at " + Hex(p.header.address) + " with a value the device's D32_SFLOAT does not take (outside 0..1, or not a number)";
                                 std::memcpy(o, &d, 4);
                                 o += 4;
                             } else {
@@ -433,7 +441,7 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
         auto sit = samplers.find(t.sampler_key);
         if (sit == samplers.end()) {
             VkSampler smp;
-            if (VkResult r = f.vkCreateSampler(device, &t.sci, nullptr, &smp); r) return std::string("vkCreateSampler failed: ") + ResultName(r);
+            if (VkResult r = t.sampling.Create(f, device, smp); r) return std::string("vkCreateSampler failed: ") + ResultName(r);
             sit = samplers.emplace(t.sampler_key, smp).first;
         }
         t.sampler = sit->second;

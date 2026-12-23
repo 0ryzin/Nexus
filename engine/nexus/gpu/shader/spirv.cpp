@@ -48,7 +48,7 @@ enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment
              DecLocation = 30, DecComponent = 31, BuiltInPosition = 0, BuiltInPointSize = 1, BuiltInClipDistance = 3,
              BuiltInFragCoord = 15, BuiltInSampleMask = 20, BuiltInSampleId = 18, CapSampleRateShading = 35, ImgSample = 0x40, BuiltInVertexIndex = 42, BuiltInInstanceIndex = 43, CapDenormPreserve = 4464, CapDenormFlushToZero = 4465, CapSignedZeroInfNanPreserve = 4466,
              ModeDenormPreserve = 4459, ModeDenormFlushToZero = 4460, ModeSignedZeroInfNanPreserve = 4461, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScWorkgroup = 4, ScFunction = 7, ScStorageBuffer = 12,
-             DecBlock = 2, DecArrayStride = 6, DecNoContraction = 42, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35 };
+             DecBlock = 2, DecArrayStride = 6, DecNoContraction = 42, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35, DecIndex = 32, ScPushConstant = 9 };
 enum : u32 { GlslSin = 13, GlslCos = 14, GlslExp2 = 29, GlslRoundEven = 2, GlslTrunc = 3, GlslFloor = 8, GlslCeil = 9, GlslFindSMsb = 74, GlslFindUMsb = 75, GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80, GlslInterpolateAtOffset = 78, CapInterpolationFunction = 52, CapTransformFeedback = 53, ModeXfb = 11, DecXfbBuffer = 36, DecXfbStride = 37 };
 constexpr u32 kExitPc = 0xFFFFFFFFu, kKillPc = 0xFFFFFFFEu;
 
@@ -561,6 +561,51 @@ public:
         }
         std::vector<u32> c;
         for (u32 k = 0; k < nc; ++k) c.push_back(A(static_cast<int>(k)));
+        const auto size_at = [&](u32 level) { // the image's size in texels at a level (an int), a float for each coordinate
+            caps_.insert(CapImageQuery);
+            const u32 n = (t.dim == ir::TexDim::Cube ? 2 : nc) + (t.array ? 1 : 0);
+            const u32 size = Op(OpImageQuerySizeLod, n == 1 ? it : m.Vec(it, n), {Op(OpImage, img_t, {si}), level});
+            std::vector<u32> o;
+            for (u32 k = 0; k < nc; ++k) o.push_back(Op(OpConvertSToF, ft, {n == 1 ? size : Op(OpCompositeExtract, it, {size, k})}));
+            return o;
+        };
+        std::vector<u32> rect; // coordinates in texels: divided by these
+        if (iface_.texture_rect.count(t.handle) && t.dim != ir::TexDim::Cube) {
+            rect = size_at(m.Const(it, 0));
+            for (u32 k = 0; k < nc; ++k) c[k] = Op(OpFDiv, ft, {c[k], rect[k]});
+        }
+        if (t.offset_arg >= 0 && t.kind == ir::TexKind::Sample && t.dim != ir::TexDim::Cube) {
+            // A register offset of a sample, which Vulkan has not: added in texels of the level that is read. (Between
+            // two levels, the texels of the nearer one.)
+            u32 level = m.Const(it, 0);
+            const bool explicit_level = t.lod == ir::TexLod::Explicit || (t.lod == ir::TexLod::Bias && !frag);
+            u32 lod = 0;
+            if (explicit_level) lod = A(t.lod_arg);
+            else if (t.lod == ir::TexLod::Grad) { // log2 of the longer gradient, in texels of level 0
+                const std::vector<u32> full = size_at(m.Const(it, 0));
+                u32 square[2] = {};
+                for (int way = 0; way < 2; ++way)
+                    for (u32 k = 0; k < nc; ++k) {
+                        const u32 g = A(t.grad_arg + static_cast<int>(2 * k) + way), d = rect.empty() ? Op(OpFMul, ft, {g, full[k]}) : g, sq = Op(OpFMul, ft, {d, d});
+                        square[way] = square[way] ? Op(OpFAdd, ft, {square[way], sq}) : sq;
+                    }
+                lod = Op(OpFMul, ft, {Ext(GlslLog2, ft, {Ext(GlslNMax, ft, {Ext(GlslNMax, ft, {square[0], square[1]}), m.ConstF(1.0f)})}), m.ConstF(0.5f)});
+            }
+            else if (frag && t.lod != ir::TexLod::Zero && t.lod != ir::TexLod::Grad) {
+                lod = Op(OpCompositeExtract, ft, {OpV(OpImageQueryLod, m.Vec(ft, 2), {si, Vector(ft, c)}), 0});
+                if (t.lod == ir::TexLod::Bias) lod = Op(OpFAdd, ft, {lod, A(t.lod_arg)});
+            }
+            if (lod) {
+                const u32 last = Op(OpConvertSToF, ft, {Op(OpISub, it, {Op(OpImageQueryLevels, it, {Op(OpImage, img_t, {si})}), m.Const(it, 1)})});
+                level = Op(OpConvertFToS, it, {Ext(GlslNMin, ft, {Ext(GlslNMax, ft, {Op(OpFAdd, ft, {lod, m.ConstF(0.5f)}), m.ConstF(0.0f)}), last})});
+            }
+            const std::vector<u32> size = size_at(level);
+            const u32 off = offset_vec();
+            for (u32 k = 0; k < nc; ++k) {
+                const u32 o = Op(OpConvertSToF, ft, {nc == 1 ? off : Op(OpCompositeExtract, it, {off, k})});
+                c[k] = Op(OpFAdd, ft, {c[k], Op(OpFDiv, ft, {o, size[k]})});
+            }
+        }
         if (t.kind == ir::TexKind::QueryLod) {
             const u32 q = OpV(OpImageQueryLod, m.Vec(ft, 2), {si, Vector(ft, c)});
             return Op(OpCompositeConstruct, v4f, {Op(OpCompositeExtract, ft, {q, 0}), Op(OpCompositeExtract, ft, {q, 1}), m.ConstF(0.0f), m.ConstF(0.0f)});
@@ -592,11 +637,12 @@ public:
         case ir::TexLod::Grad: {
             std::vector<u32> dx, dy;
             for (u32 k = 0; k < nc; ++k) { dx.push_back(A(t.grad_arg + static_cast<int>(2 * k))); dy.push_back(A(t.grad_arg + static_cast<int>(2 * k + 1))); }
+            for (u32 k = 0; k < rect.size(); ++k) { dx[k] = Op(OpFDiv, ft, {dx[k], rect[k]}); dy[k] = Op(OpFDiv, ft, {dy[k], rect[k]}); }
             mask |= ImgGrad; ops.push_back(Vector(ft, dx)); ops.push_back(Vector(ft, dy));
             break;
         }
         }
-        offset_operand(mask, ops);
+        if (t.offset_const) offset_operand(mask, ops); // (register offsets are in the coordinates)
         if (mask) { args.push_back(mask); args.insert(args.end(), ops.begin(), ops.end()); }
         if (t.shadow) {
             const u32 d = OpV(implicit ? OpImageSampleDrefImplicitLod : OpImageSampleDrefExplicitLod, ft, args);
@@ -783,6 +829,11 @@ public:
                 if (!vin_var_.count(slot)) vin_var_[slot] = Var(ScInput, m.Vec(ScalarOf(iface_.vertex_input[slot]), 4), {{DecLocation, slot}});
             } else if (addr == 0x2FC) {
                 vertex_id_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInVertexIndex}});
+                const u32 st = m.Struct({m.I32()}, 0x56494400);
+                m.Put(m.decorations, OpDecorate, {st, DecBlock});
+                m.Put(m.decorations, OpMemberDecorate, {st, 0, DecOffset, 0});
+                vertex_id_offset_ = m.Id();
+                m.Put(m.globals, OpVariable, {m.Ptr(ScPushConstant, st), vertex_id_offset_, ScPushConstant});
             } else if (addr == 0x2F8) {
                 instance_id_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInInstanceIndex}});
             } else {
@@ -798,7 +849,7 @@ public:
         for (u32 addr : p_.outputs) {
             if (addr >= 0x70 && addr < 0x80) { if (!position_) position_ = Var(ScOutput, m.Vec(m.F32(), 4), {{DecBuiltIn, BuiltInPosition}}); }
             else if (addr == 0x6C) { if (!point_size_) point_size_ = Var(ScOutput, m.F32(), {{DecBuiltIn, BuiltInPointSize}}); }
-            else if (addr >= 0x2C0 && addr < 0x2E0) { if (!clip_var_) clip_var_ = Var(ScOutput, m.Array(m.F32(), 8), {{DecBuiltIn, BuiltInClipDistance}}); }
+            else if (addr >= 0x2C0 && addr < 0x2E0) { if (!clip_var_ && iface_.clip_planes) clip_var_ = Var(ScOutput, m.Array(m.F32(), 8), {{DecBuiltIn, BuiltInClipDistance}}); }
             else if (addr == 0x64 && iface_.ignore_layer) continue;
             else if (addr == 0x64 || addr == 0x68) {
                 if (addr == 0x64) layer_ = Var(ScOutput, m.I32(), {{DecBuiltIn, BuiltInLayer}});
@@ -981,7 +1032,10 @@ public:
         }
         // the interpolated perspective inputs also read FragCoord.w (the translator asks for it)
         for (u32 t = 0; t < 8; ++t)
-            if (p_.color_reg[t][0] >= 0) color_var_[t] = Var(ScOutput, m.Vec(ScalarOf(iface_.color_output[t]), 4), {{DecLocation, t}});
+            if (p_.color_reg[t][0] >= 0) {
+                if (!iface_.dual_source) color_var_[t] = Var(ScOutput, m.Vec(ScalarOf(iface_.color_output[t]), 4), {{DecLocation, t}});
+                else if (t < 2) color_var_[t] = Var(ScOutput, m.Vec(ScalarOf(iface_.color_output[0]), 4), {{DecLocation, 0}, {DecIndex, t}});
+            }
         if (p_.sample_mask_reg >= 0) sample_mask_ = Var(ScOutput, m.Array(m.I32(), 1), {{DecBuiltIn, BuiltInSampleMask}});
         if (p_.depth_reg >= 0) frag_depth_ = Var(ScOutput, m.F32(), {{DecBuiltIn, BuiltInFragDepth}});
         return true;
@@ -1017,7 +1071,7 @@ public:
             m.Put(b, OpLabel, {pass_label});
         }
         for (auto [t, var] : color_var_) {
-            const u32 scalar = ScalarOf(iface_.color_output[t]);
+            const u32 scalar = ScalarOf(iface_.color_output[iface_.dual_source ? 0 : t]);
             const u32 vec = m.Vec(scalar, 4);
             u32 c[4];
             for (u32 k = 0; k < 4; ++k) {
@@ -1060,7 +1114,7 @@ private:
     u32 main_ = 0;
     std::vector<u32> interface_;
     std::map<u32, u32> vin_var_, out_var_, in_var_, color_var_;
-    u32 vertex_id_ = 0, instance_id_ = 0, position_ = 0, point_size_ = 0, clip_var_ = 0, frag_coord_ = 0, sample_mask_ = 0, frag_depth_ = 0;
+    u32 vertex_id_offset_ = 0, vertex_id_ = 0, instance_id_ = 0, position_ = 0, point_size_ = 0, clip_var_ = 0, frag_coord_ = 0, sample_mask_ = 0, frag_depth_ = 0;
     u32 tess_outer_[2] = {}, tess_inner_[2] = {}, tess_coord_ = 0; // [0] input, [1] output
     std::map<u32, u32> patch_var_;
     u32 global_table_ = 0, translate_fn_ = 0, image_var_ = 0;
@@ -1150,7 +1204,11 @@ private:
         Module& m = m_;
         const u32 addr = in.imm, kind = in.aux & 0xF;
         if (stage_ == SpirvStage::Vertex) {
-            if (addr == 0x2FC || addr == 0x2F8) return ToU32(Op(OpLoad, m.I32(), {addr == 0x2FC ? vertex_id_ : instance_id_}), m.I32());
+            if (addr == 0x2F8) return ToU32(Op(OpLoad, m.I32(), {instance_id_}), m.I32());
+            if (addr == 0x2FC) {
+                const u32 at = Op(OpLoad, m.I32(), {Op(OpAccessChain, m.Ptr(ScPushConstant, m.I32()), {vertex_id_offset_, m.ConstU(0)})});
+                return ToU32(Op(OpIAdd, m.I32(), {Op(OpLoad, m.I32(), {vertex_id_}), at}), m.I32());
+            }
             const u32 slot = (addr - 0x80) / 16, scalar = ScalarOf(iface_.vertex_input[slot]);
             const u32 vec = Op(OpLoad, m.Vec(scalar, 4), {vin_var_.at(slot)});
             return ToU32(Op(OpCompositeExtract, scalar, {vec, (addr % 16) / 4}), scalar);
@@ -1192,12 +1250,16 @@ private:
         for (auto [a, v] : mirror_) if (a == addr) m.Put(m.body, OpStore, {v, Op(OpBitcast, m.F32(), {value})});
         if (addr == 0x64 && iface_.ignore_layer) return;
         if (addr == 0x64 || addr == 0x68) { m.Put(m.body, OpStore, {addr == 0x64 ? layer_ : viewport_, Op(OpBitcast, m.I32(), {value})}); return; }
-        const u32 f = Op(OpBitcast, m.F32(), {value});
+        u32 f = Op(OpBitcast, m.F32(), {value});
         const u32 fp = m.Ptr(ScOutput, m.F32());
         u32 ptr;
         if (addr >= 0x70 && addr < 0x80) ptr = Op(OpAccessChain, fp, {position_, m.ConstU((addr - 0x70) / 4)});
         else if (addr == 0x6C) ptr = point_size_;
-        else if (addr >= 0x2C0 && addr < 0x2E0) ptr = Op(OpAccessChain, fp, {clip_var_, m.ConstU((addr - 0x2C0) / 4)});
+        else if (addr >= 0x2C0 && addr < 0x2E0) {
+            if (!iface_.clip_planes) return; // (transform feedback has its copy already)
+            if (!(iface_.clip_planes >> ((addr - 0x2C0) / 4) & 1)) f = m.ConstF(0.0f); // a plane that is off clips nothing
+            ptr = Op(OpAccessChain, fp, {clip_var_, m.ConstU((addr - 0x2C0) / 4)});
+        }
         else ptr = out_var_.at(addr);
         m.Put(m.body, OpStore, {ptr, f});
     }

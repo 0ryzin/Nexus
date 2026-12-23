@@ -83,6 +83,9 @@ TextureStorage TextureComponents(u32 c) {
     case 0x09: return {"A2B10G10R10", 4};
     case 0x0c: return {"R16_G16", 4};
     case 0x0f: return {"R32", 4};
+    case 0x12: return {"A4B4G4R4", 2};
+    case 0x13: return {"A5B5G5R1", 2};
+    case 0x14: return {"A1B5G5R5", 2};
     case 0x15: return {"B5G6R5", 2};
     case 0x18: return {"G8R8", 2};
     case 0x1b: return {"R16", 2};

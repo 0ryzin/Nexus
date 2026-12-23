@@ -1213,7 +1213,6 @@ public:
         if (dref) { t.dref_arg = static_cast<i8>(a.size()); a.push_back(F(*dref)); }
         if (offset) {
             if (auto c = ConstValue(*offset)) { t.offset_const = true; t.offset_value = *c; }
-            else if (t.kind == TexKind::Sample) { Unsupported("a texel offset that is not a constant (Vulkan allows those only on gathers)"); }
             else { t.offset_arg = static_cast<i8>(a.size()); a.push_back(U(*offset)); }
         }
         if (!grads.empty()) { t.grad_arg = static_cast<i8>(a.size()); for (u32 g : grads) a.push_back(F(g)); }

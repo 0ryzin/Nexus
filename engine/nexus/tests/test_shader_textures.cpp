@@ -286,7 +286,11 @@ int main() {
             CHECK(q[3].info.offset_arg == 2 && q[3].args == (std::vector<u32>{0x1002, 0x1003, 0x1008}), "tld4: register offset in rb");
         }
         Spirv("offsets", p);
-        CHECK(Refused(Build({TexV(3, false, 1, 1, false, 20, 2, 8, 1) | (u64{1} << 54)}), "not a constant"), "sampling with a register offset refused");
+        for (u32 mode : {0u, 1u, 3u}) { // implicit, level zero, explicit (a bias needs a pixel program)
+            const ir::Program v = Build({TexV(mode, false, 1, 1, false, 20, 2, 8, 1) | (u64{1} << 54)});
+            CHECK(v.unsupported.empty() && !v.tex.empty() && v.tex[0].offset_arg >= 0 && !v.tex[0].offset_const, "sampling with a register offset (mode %u)", mode);
+            Spirv("register offset", v);
+        }
         { // TLD4.PTP: offsets (1, 2), (3, 4), (5, 6), (-1, 7) in r8, r9: four gathers, the last component of each
             const ir::Program g = Build({Tld4(0, false, 0xF, 1, false, 24, 2, 8, 4) | (u64{1} << 55)});
             ir::ThreadState t; Fill(t); t.r[8] = 0x04030201; t.r[9] = 0x07FF0605; std::vector<Request> r;
@@ -311,7 +315,9 @@ int main() {
         }
         Spirv("txd", p);
         CHECK(Refused(Build({txd(false, 0xF, 2, false, 20, 2, 8, 1)}), "3D or cube"), "txd 3d refused");
-        CHECK(Refused(Build({txd(true, 0x1, 1, true, 30, 2, 8, 2)}), "not a constant"), "txd with a register offset refused");
+        const ir::Program o = Build({txd(true, 0x1, 1, true, 30, 2, 8, 2)});
+        CHECK(o.unsupported.empty() && !o.tex.empty() && o.tex[0].offset_arg >= 0, "txd with a register offset");
+        Spirv("txd register offset", o);
     }
     CHECK(Refused(Build({TexV(6, false, 1, 1, false, 4, 2, 8, 1)}), "with clamp"), "tex lba");
     CHECK(Refused(Build({TexV(2, false, 1, 1, false, 4, 2, 8, 1)}), "LOD bias outside a pixel shader"), "bias in compute");

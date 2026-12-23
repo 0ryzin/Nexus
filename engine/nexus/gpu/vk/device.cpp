@@ -93,8 +93,16 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     VkPhysicalDeviceDepthClipControlFeaturesEXT have_clip{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
     VkPhysicalDeviceLineRasterizationFeaturesEXT have_lines{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT};
     VkPhysicalDeviceTransformFeedbackFeaturesEXT have_xfb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT};
+    VkPhysicalDeviceProvokingVertexFeaturesEXT have_provoking{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
+    VkPhysicalDeviceCustomBorderColorFeaturesEXT have_border{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
+    VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT have_seams{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT};
+    VkPhysicalDeviceProvokingVertexPropertiesEXT provoking{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT};
+    VkPhysicalDeviceDiscardRectanglePropertiesEXT rectangles{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DISCARD_RECTANGLE_PROPERTIES_EXT};
     {
         void** tail = &have12.pNext;
+        if (Has(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME)) { *tail = &have_provoking; tail = &have_provoking.pNext; }
+        if (Has(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME)) { *tail = &have_border; tail = &have_border.pNext; }
+        if (Has(VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME)) { *tail = &have_seams; tail = &have_seams.pNext; }
         if (Has(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME)) { *tail = &have_xfb; tail = &have_xfb.pNext; }
         if (Has(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME)) { *tail = &have_clip; tail = &have_clip.pNext; }
         if (Has(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME)) { *tail = &have_lines; tail = &have_lines.pNext; }
@@ -114,6 +122,8 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
             VkPhysicalDeviceSampleLocationsPropertiesEXT slp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT};
             if (Has(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) p11.pNext = &hostp;
             if (Has(VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME)) { slp.pNext = p11.pNext; p11.pNext = &slp; }
+            if (Has(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME)) { provoking.pNext = p11.pNext; p11.pNext = &provoking; }
+            if (Has(VK_EXT_DISCARD_RECTANGLES_EXTENSION_NAME)) { rectangles.pNext = p11.pNext; p11.pNext = &rectangles; }
             props2(d->phys_, &p2);
             // positions are multiples of 1/16 in 0..15/16: what the guest's registers can express
             if (slp.sampleLocationSampleCounts && slp.sampleLocationCoordinateRange[0] <= 0.0f && slp.sampleLocationCoordinateRange[1] >= 0.9375f &&
@@ -148,6 +158,9 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     want.sampleRateShading = c.sample_rate_shading = h.sampleRateShading;
     want.alphaToOne = c.alpha_to_one = h.alphaToOne;
     want.logicOp = c.logic_op = h.logicOp;
+    want.dualSrcBlend = c.dual_source_blend = h.dualSrcBlend;
+    want.depthBounds = c.depth_bounds = h.depthBounds;
+    want.depthBiasClamp = c.depth_bias_clamp = h.depthBiasClamp;
     want.fillModeNonSolid = c.fill_mode_non_solid = h.fillModeNonSolid;
     want.wideLines = c.wide_lines = h.wideLines;
     want.largePoints = c.large_points = h.largePoints;
@@ -159,6 +172,7 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     want.textureCompressionETC2 = c.texture_etc2 = h.textureCompressionETC2;
     VkPhysicalDeviceVulkan12Features want12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     want12.bufferDeviceAddress = c.buffer_device_address = have12.bufferDeviceAddress;
+    want12.samplerFilterMinmax = c.filter_minmax = have12.samplerFilterMinmax;
     want12.samplerMirrorClampToEdge = c.mirror_clamp_to_edge = have12.samplerMirrorClampToEdge;
 
     u32 qn = 0;
@@ -206,6 +220,33 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
         want_tail = &want_lines.pNext;
         c.smooth_lines = true;
     }
+    VkPhysicalDeviceProvokingVertexFeaturesEXT want_provoking{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
+    if (have_provoking.provokingVertexLast && provoking.provokingVertexModePerPipeline) { // (else one mode for a whole render pass)
+        enable.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
+        want_provoking.provokingVertexLast = VK_TRUE;
+        *want_tail = &want_provoking;
+        want_tail = &want_provoking.pNext;
+        c.provoking_vertex_last = true;
+    }
+    VkPhysicalDeviceCustomBorderColorFeaturesEXT want_border{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
+    if (have_border.customBorderColors && have_border.customBorderColorWithoutFormat) {
+        enable.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
+        want_border.customBorderColors = want_border.customBorderColorWithoutFormat = VK_TRUE;
+        *want_tail = &want_border;
+        want_tail = &want_border.pNext;
+        c.custom_border_color = true;
+    }
+    VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT want_seams{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT};
+    if (have_seams.nonSeamlessCubeMap) {
+        enable.push_back(VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME);
+        want_seams.nonSeamlessCubeMap = VK_TRUE;
+        *want_tail = &want_seams;
+        want_tail = &want_seams.pNext;
+        c.non_seamless_cube = true;
+    }
+    if (Has(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME)) { enable.push_back(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME); c.depth_range_unrestricted = true; }
+    if (Has(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME)) { enable.push_back(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME); c.conservative_raster = true; }
+    if (Has(VK_EXT_DISCARD_RECTANGLES_EXTENSION_NAME)) { enable.push_back(VK_EXT_DISCARD_RECTANGLES_EXTENSION_NAME); c.max_discard_rectangles = rectangles.maxDiscardRectangles; }
     VkPhysicalDeviceTransformFeedbackFeaturesEXT want_xfb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT};
     if (Has(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME) && have_xfb.transformFeedback) {
         enable.push_back(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
@@ -236,6 +277,10 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     if (c.host_import) {
         d->host_pointer_props_ = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(f.vkGetDeviceProcAddr(d->device_, "vkGetMemoryHostPointerPropertiesEXT"));
         if (!d->host_pointer_props_) c.host_import = false;
+    }
+    if (c.max_discard_rectangles) {
+        d->discard_rectangles_ = reinterpret_cast<PFN_vkCmdSetDiscardRectangleEXT>(f.vkGetDeviceProcAddr(d->device_, "vkCmdSetDiscardRectangleEXT"));
+        if (!d->discard_rectangles_) c.max_discard_rectangles = 0;
     }
     if (c.transform_feedback) {
         auto get = [&](const char* n) { return f.vkGetDeviceProcAddr(d->device_, n); };

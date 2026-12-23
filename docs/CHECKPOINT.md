@@ -26,14 +26,16 @@ The remaining GPU items (list item 1 below).
 ## Latest verified commit
 
 The head of `engine-dev` (this file is updated in the same commit as the work it describes).
-Every push goes through a full local run (release and ASan+UBSan, all tests). CI: `cc653ef` has every
-job green, `arm64` included.
+Every push goes through a full local run (release and ASan+UBSan, all tests). CI: `9338de3` has every
+job green, `arm64` included. (`101cf9b`: all checks pass, but two jobs failed because the harness wanted system calls that
+nobody needs in real time; changed since.)
 
 ## Completed (verified)
 
 | Item | Evidence |
 |---|---|
 | Renderer: draws, clears, compute, textures (incl. depth and stencil, cube arrays, 1D arrays), surface cache, texture cache, batching, front face, depth clip range and clamp, depth-only draws, instancing, constant attributes, points, lines (incl. smooth), quads and polygons, 2D copies (point and bilinear) | `test_vk_renderer` 196 checks, `test_gpu_cp`; lavapipe only |
+| Draw state (23 Dec): vertex id and base vertex, restart at any index in any topology, provoking vertex, depth bias, polygon mode, depth bounds, clip planes, second blend source, read-only depth, conservative rasterisation; textures: coordinates in texels, min/max filters, own border colours, all clamp modes but one, header level bias and clamp, 4- and 5-bit formats, register offsets | `test_vk_renderer` 325 checks in both kinds of memory, 3,200 random texture programs without a difference; lavapipe only; window clip rectangles not tested |
 | Texture buffers, multisampling and resolves, layered and multi-viewport rendering, all clears, storage images | `test_vk_renderer` 242 checks; `tests/deko3d` 30 checks with the real deko3d library; lavapipe only |
 | Shader compiler: all common instructions, functions, jump tables, storage images, handles in registers | `test_shader_ops` 392 checks; random programs, lavapipe against the IR interpreter: 0 differ |
 | Presentation in a host window | `test_vk_present`; `NEXUS_IPC_WINDOW=1 test_ipc` |

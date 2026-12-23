@@ -400,6 +400,7 @@ void TextureTypes(shader::StageInterface& iface, const shader::CompiledShader& s
         const TextureHeader h = DecodeTic(desc.tic);
         if (h.r_type == 3) iface.texture_kind[handle] = shader::AttrType::Sint;
         else if (h.r_type == 4) iface.texture_kind[handle] = shader::AttrType::Uint;
+        if (h.type != TicType::D1Buffer && (!h.normalized_coords || DecodeTsc(desc.tsc).force_unnormalized)) iface.texture_rect.insert(handle);
         if (h.type == TicType::D1Buffer) iface.texture_buffer[handle] = h.source[0] | h.source[1] << 3 | h.source[2] << 6 | h.source[3] << 9;
     }
     iface.image_shape = ImageShapes(sh, regs, cbufs, as); // storage images: formats and layouts
@@ -413,7 +414,9 @@ public:
     // Rendering starts enabled for the same reason, and samples are counted.
     Maxwell3D() {
         for (u32 m = 0x0FBC; m < 0x0FCC; m += 4) regs_[m / 4] = shadow_[m / 4] = 0xFFFF;
-        for (u32 m : {0x1558u, 0x1514u}) regs_[m / 4] = shadow_[m / 4] = 1;
+        // (sRGB targets are written encoded and polygon edges are edges: deko3d draws to sRGB targets without ever
+        // writing SET_SRGB_WRITE, and writes 1 to SET_EDGE_FLAG)
+        for (u32 m : {0x1558u, 0x1514u, 0x15B8u, 0x15E4u}) regs_[m / 4] = shadow_[m / 4] = 1;
     }
     u32 Class() const override { return 0xB197; }
 
@@ -535,7 +538,9 @@ private:
                 else if (fn >= 1 && fn <= 8) iface.alpha_func = fn - 1;
                 else return c.Gap("draw: alpha function " + Hex(fn));
                 iface.alpha_ref = std::bit_cast<float>(regs_[0x1310 / 4]);
+                if (iface.color_output[0] != shader::AttrType::Float) iface.alpha_func = 7; // (integers have no alpha test: OpenGL's rule)
             }
+            if (st.stage == shader::SpirvStage::Fragment) iface.dual_source = DualSource();
             // draws of points: the last program before rasterisation must write PointSize (Vulkan). From
             // the program when SET_ATTRIBUTE_POINT_SIZE (0x1910) is enabled, else SET_POINT_SIZE (0x1518)
             // (open-gpu-doc names; deko3d leaves the attribute on and sets the size register, so the
@@ -553,6 +558,7 @@ private:
                             iface.feedback[b << 16 | 4 * k] = 4 * Bits(regs_[(0x2800 + 128 * b + (k & ~3u)) / 4], 8 * (k % 4) + 7, 8 * (k % 4));
                     }
                 iface.ignore_layer = !Bits(regs_[0x15CC / 4], 16, 16); // SET_RT_LAYER: V_SELECTS_LAYER
+                iface.clip_planes = static_cast<u8>(regs_[0x1510 / 4]); // SET_USER_CLIP_ENABLE
                 if (points) {
                     const float ps = std::bit_cast<float>(regs_[0x1518 / 4]);
                     if (!(ps > 0.0f) || ps > 2048.0f) return c.Gap("draw: point size (SET_POINT_SIZE) " + Hex(regs_[0x1518 / 4]));
@@ -584,7 +590,7 @@ private:
             // textures with integer formats are sampled with integer types: compiled again with their handles
             // (a texture that cannot be read is left to the renderer, which names the reason)
             TextureTypes(iface, *st.shader, regs_.data(), st.cbufs.data(), c.as, -1);
-            if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.image_shape.empty()) {
+            if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.image_shape.empty()) {
                 st.shader = c.gpu.shader_cache->Get(st.stage, guest, iface);
                 if (!st.shader->Ok()) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + st.shader->error);
             }
@@ -594,6 +600,14 @@ private:
         if (!c.gpu.renderer) return c.Gap("draw: shaders compiled (" + summary + "), but no renderer is attached yet (GPU step E)");
         if (std::string e = c.gpu.renderer->Draw(d, c.as); !e.empty()) return c.Gap("draw: " + e);
         return Exec::Done;
+    }
+    // Whether blending into colour target 0 uses the pixel program's second colour (SRC1 factors).
+    bool DualSource() const {
+        const u32 rt = regs_[0x121C / 4] >> 4 & 7;
+        if (!(regs_[0x121C / 4] & 0xF) || !(regs_[(0x1360 + 4 * rt) / 4] & 1)) return false;
+        const auto src1 = [&](u32 m) { const u32 f = regs_[m / 4]; return (f >= 0xC900 && f <= 0xC903) || (f >= 0x10 && f <= 0x13); };
+        if (regs_[0x12E4 / 4] & 1) return src1(0x1E08 + 32 * rt) || src1(0x1E0C + 32 * rt) || ((regs_[(0x1E00 + 32 * rt) / 4] & 1) && (src1(0x1E14 + 32 * rt) || src1(0x1E18 + 32 * rt)));
+        return src1(0x1344) || src1(0x1348) || ((regs_[0x133C / 4] & 1) && (src1(0x1350) || src1(0x1358)));
     }
     // A geometry program's OutputTopology (its header's bits 123:120).
     static u32 ReadOutputTopology(const std::vector<u8>& guest) { return guest.size() < shader::ShaderHeader::kSize ? 0 : guest[15] & 0xF; }
@@ -922,7 +936,7 @@ private:
         if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
         // integer textures are sampled with integer types: compiled again with their handles (as for draws)
         TextureTypes(iface, *call.shader, regs_.data(), call.cbufs.data(), c.as, call.sampler_via_header);
-        if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.image_shape.empty()) {
+        if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.image_shape.empty()) {
             call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, guest, iface);
             if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
         }

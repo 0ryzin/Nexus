@@ -123,7 +123,7 @@ private:
         u32 binding = 0;
         VkShaderStageFlagBits stage = VK_SHADER_STAGE_VERTEX_BIT;
         TexturePlan plan;
-        VkSamplerCreateInfo sci{};
+        SamplerPlan sampling;
         std::vector<u32> sampler_key;
         VkImage image = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;

@@ -31,7 +31,7 @@
 namespace nexus::gpu::shader {
 
 // Bump whenever translation, optimisation or emission change what is generated.
-constexpr u32 kShaderCompilerVersion = 6; // 6: transform feedback (22 Dec 2026); 5: jump tables; 4: storage images, texture handles in registers, TMML, four gather offsets, half results (22 Dec 2026); 3: condition codes, functions, 25 more instructions, effects under a predicate (22 Dec 2026); 2: textures, depth, local memory, geometry, ... (16 Dec 2026)
+constexpr u32 kShaderCompilerVersion = 7; // 7: vertex id offset, dual source, clip planes; 6: transform feedback (22 Dec 2026); 5: jump tables; 4: storage images, texture handles in registers, TMML, four gather offsets, half results (22 Dec 2026); 3: condition codes, functions, 25 more instructions, effects under a predicate (22 Dec 2026); 2: textures, depth, local memory, geometry, ... (16 Dec 2026)
 
 struct CompiledShader {
     SpirvStage stage = SpirvStage::Vertex;
@@ -48,6 +48,7 @@ struct CompiledShader {
     u32 cbufs_used = 0;      // bit i: constant buffer slot i is read
     std::array<u32, 18> cbuf_bytes{}; // how far into each: a multiple of 16; 0x10000 when an offset is computed
     u32 input_slots = 0;     // bit i: generic input slot i is read (vertex: the vertex attributes)
+    bool reads_vertex_id = false;  // a vertex program reads its vertex id: it has the push constant of spirv.h
     bool reads_front_face = false; // a pixel program reads the front-face input (a[0x3FC])
     bool writes_layer = false, writes_viewport = false; // vertex, evaluation and geometry programs (a[0x64], a[0x68])
     bool uses_vote = false, interpolates_at_offset = false; // need device features (VOTE: subgroups; IPA at an offset)

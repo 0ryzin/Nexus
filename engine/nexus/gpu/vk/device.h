@@ -30,6 +30,14 @@ struct Capabilities {
     bool precise_occlusion = false, pipeline_statistics = false; // queries for the guest's counters
     bool transform_feedback = false;  // VK_EXT_transform_feedback
     bool vertex_layer = false;        // VK_EXT_shader_viewport_index_layer: layer and viewport from vertex and evaluation programs
+    bool dual_source_blend = false, depth_bounds = false, depth_bias_clamp = false;
+    bool provoking_vertex_last = false;   // VK_EXT_provoking_vertex, chosen for each pipeline
+    bool depth_range_unrestricted = false; // VK_EXT_depth_range_unrestricted
+    bool filter_minmax = false;           // samplerFilterMinmax (Vulkan 1.2)
+    bool custom_border_color = false;     // VK_EXT_custom_border_color, without naming the format
+    bool non_seamless_cube = false;       // VK_EXT_non_seamless_cube_map
+    bool conservative_raster = false;     // VK_EXT_conservative_rasterization
+    u32 max_discard_rectangles = 0;       // VK_EXT_discard_rectangles
     bool depth_clip_control = false;
     bool sample_rate_shading = false, alpha_to_one = false;
     // VK_EXT_sample_locations: the sample counts whose positions can be set
@@ -76,6 +84,7 @@ public:
         PFN_vkCmdEndTransformFeedbackEXT end = nullptr;
     };
     const FeedbackFunctions& feedback() const { return feedback_; }
+    PFN_vkCmdSetDiscardRectangleEXT set_discard_rectangles() const { return discard_rectangles_; } // (max_discard_rectangles > 0)
     VkDevice device() const { return device_; }
     VkInstance instance() const { return instance_; }
     VkPhysicalDevice physical() const { return phys_; }
@@ -210,6 +219,7 @@ private:
 
     Functions f_;
     FeedbackFunctions feedback_;
+    PFN_vkCmdSetDiscardRectangleEXT discard_rectangles_ = nullptr;
     PFN_vkGetMemoryHostPointerPropertiesEXT host_pointer_props_ = nullptr;
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice phys_ = VK_NULL_HANDLE;

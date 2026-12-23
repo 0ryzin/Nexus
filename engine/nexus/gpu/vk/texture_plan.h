@@ -38,10 +38,12 @@ struct TexturePlan {
     bool stencil = false;
     bool shadow = false;       // the shader samples it with a depth comparison
     bool depth_linear = false; // the device filters D32_SFLOAT linearly
+    bool integer = false;      // an integer format: never filtered
 };
 
-// The depth of one texel of a depth texture (TIC components `c`) as a float in 0..1, or false.
-bool DepthTexel(u32 c, const u8* texel, float& out);
+// The depth of one texel of a depth texture (TIC components `c`) as a float, or false when the image cannot hold it:
+// outside 0..1 without VK_EXT_depth_range_unrestricted (`any_range`), or not a number.
+bool DepthTexel(u32 c, const u8* texel, float& out, bool any_range);
 // The stencil of one texel of a depth-stencil texture (S8Z24 31:24, Z24S8 7:0, ZF32_X24S8 byte 4).
 u8 StencilTexel(u32 c, const u8* texel);
 
@@ -49,7 +51,15 @@ u8 StencilTexel(u32 c, const u8* texel);
 // `kind` is how the compiled shader samples it (float, or a signed or unsigned integer type).
 std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, shader::AttrType kind, const Device& dev, TexturePlan& out);
 
+struct SamplerPlan {
+    VkSamplerCreateInfo info = [] { VkSamplerCreateInfo i{}; i.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO; return i; }();
+    VkSamplerReductionMode reduction = VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+    bool custom_border = false;
+    VkClearColorValue border{};
+    // Creates it (the structures `info` needs are chained here).
+    VkResult Create(const Functions& f, VkDevice device, VkSampler& out) const;
+};
 // The sampler for `tsc`, used with a texture planned as `tex`. Returns an empty string, or why not.
-std::string PlanSampler(const u32 tsc[8], const TexturePlan& tex, const Capabilities& caps, VkSamplerCreateInfo& out);
+std::string PlanSampler(const u32 tsc[8], const TexturePlan& tex, const Capabilities& caps, SamplerPlan& out);
 
 } // namespace nexus::gpu::vk

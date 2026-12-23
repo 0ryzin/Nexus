@@ -16,6 +16,16 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+### Graphics state that was accepted and ignored (independent engine, 23 Dec 2026)
+
+- **Symptom:** none in the tests; in a game, shadows with stripes (no depth bias), filled wireframes, wrong flat colours.
+- **Cause:** the 3D engine stores every register; state that no code read was silently without effect: depth bias, polygon
+  mode, the provoking vertex, clip plane enables, read-only depth. Indexed draws with a vertex offset were refused, because
+  deko3d also writes `SET_VERTEX_ID_BASE` for them.
+- **Fix:** every state method of the class was compared with the code (docs/stage2/RENDERER.md, "State that the engine only
+  stores"): carried out, or refused when switched on (`UnsupportedState`). When a method is added to the engine's tables,
+  decide which of these it is.
+
 ### Threads of the independent engine: traps met while building them (22 Dec 2026)
 
 - One stopped GPU channel silenced all the others with the GPU thread on: the error was kept for the whole GPU. It

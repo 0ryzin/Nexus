@@ -19,6 +19,7 @@ struct Header {
 };
 inline u64 Top(u32 t) { return u64{t} << 48; }
 constexpr u64 kPT = u64{7} << 16;
+constexpr u32 kOutputSystemC = 576; // the header bit of clip distance 0
 inline u64 Ald(u32 rd, u32 addr, u32 words) { return Top(0xefd8) | rd | (u64{0xFF} << 8) | (u64{addr} << 20) | (u64{words - 1} << 47) | (u64{0xFF} << 39) | kPT; }
 inline u64 Ast(u32 rs, u32 addr, u32 words) { return Top(0xeff0) | rs | (u64{0xFF} << 8) | (u64{addr} << 20) | (u64{words - 1} << 47) | (u64{0xFF} << 39) | kPT; }
 inline u64 Ipa(u32 rd, u32 addr, u32 mode) { return Top(0xe000) | rd | (u64{0xFF} << 8) | (u64{addr} << 28) | (u64{0xFF} << 20) | (u64{0xFF} << 39) | (u64{mode} << 54) | (u64{7} << 47) | kPT; }
@@ -59,6 +60,58 @@ inline std::vector<unsigned char> Pixel(bool with_tex = false) {
     return Bytes(h, a);
 }
 
+// Vertex program: position = attribute 0, output 0 = the vertex id as it is (an integer), three times.
+inline std::vector<unsigned char> VertexId() {
+    Header h;
+    h.Set(0, 5, 1); h.Set(5, 5, 3); h.Set(10, 4, 1);
+    h.Set(192, 4, 0xF); h.Set(432, 4, 0xF); h.Set(428, 4, 0xF);
+    shader_asm::Asm a;
+    h.Set(336 + 15, 1, 1);
+    a.Emit(Ald(0, 0x80, 4));
+    a.Emit(Ald(4, 0x2FC, 1));
+    for (u32 c = 1; c < 4; ++c) a.Mov32i(4 + c, 0);
+    a.Emit(Ast(0, 0x70, 4));
+    a.Emit(Ast(4, 0x80, 4));
+    a.Exit();
+    return Bytes(h, a);
+}
+// Vertex program: as Vertex, and clip distance 1 = attribute 1's w.
+inline std::vector<unsigned char> VertexClip() {
+    Header h;
+    h.Set(0, 5, 1); h.Set(5, 5, 3); h.Set(10, 4, 1);
+    h.Set(192, 4, 0xF); h.Set(196, 4, 0xF); h.Set(432, 4, 0xF); h.Set(428, 4, 0xF);
+    h.Set(kOutputSystemC + 1, 1, 1);
+    shader_asm::Asm a;
+    a.Emit(Ald(0, 0x80, 4));
+    a.Emit(Ald(4, 0x90, 4));
+    a.Emit(Ast(0, 0x70, 4));
+    a.Emit(Ast(4, 0x80, 4));
+    a.Emit(Ast(7, 0x2C4, 1));
+    a.Exit();
+    return Bytes(h, a);
+}
+// Pixel program: colour 0 = input 0, not interpolated: the provoking vertex's values as they are.
+inline std::vector<unsigned char> PixelFlat() {
+    Header h;
+    h.Set(0, 5, 2); h.Set(5, 5, 3); h.Set(10, 4, 5);
+    for (u32 c = 0; c < 4; ++c) h.Set(192 + 2 * c, 2, 1);
+    h.Set(576, 4, 0xF);
+    shader_asm::Asm a;
+    for (u32 c = 0; c < 4; ++c) a.Emit(Ipa(c, 0x80 + 4 * c, 2));
+    a.Exit();
+    return Bytes(h, a);
+}
+// Pixel program: colour 0 = (0.5, 0.5, 0.5, 1), colour 1 = (1, 0.5, 0, 1).
+inline std::vector<unsigned char> PixelTwoColours() {
+    Header h;
+    h.Set(0, 5, 2); h.Set(5, 5, 3); h.Set(10, 4, 5);
+    h.Set(576, 8, 0xFF);
+    shader_asm::Asm a;
+    const u32 half = 0x3F000000, one = 0x3F800000, v[8] = {half, half, half, one, one, half, 0, one};
+    for (u32 c = 0; c < 8; ++c) a.Mov32i(c, v[c]);
+    a.Exit();
+    return Bytes(h, a);
+}
 // Pixel program: colour 0 = (front-face flag, 0, 0, 0) (reads a[0x3FC]).
 inline std::vector<unsigned char> PixelFrontFace() {
     Header h;

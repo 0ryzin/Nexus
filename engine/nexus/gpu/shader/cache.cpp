@@ -43,6 +43,8 @@ void HashIface(Hash& h, const StageInterface& i) {
     for (auto [handle, kind] : i.texture_kind) { h.U32(handle); h.U32(static_cast<u32>(kind)); }
     h.U32(static_cast<u32>(i.texture_buffer.size()));
     for (auto [handle, sources] : i.texture_buffer) { h.U32(handle); h.U32(sources); }
+    h.U32(static_cast<u32>(i.texture_rect.size()));
+    for (u32 handle : i.texture_rect) h.U32(handle);
     h.U32(static_cast<u32>(i.constants.size()));
     for (auto [at, v] : i.constants) { h.U32(at); h.U32(v); }
     h.U32(static_cast<u32>(i.feedback.size()));
@@ -57,22 +59,23 @@ void HashIface(Hash& h, const StageInterface& i) {
     h.U32(i.compute_local_bytes);
     h.U32(i.compute_shared_bytes);
     h.U32(std::bit_cast<u32>(i.point_size));
-    h.U32(u32{i.point_size_program} | u32{i.ignore_layer} << 1 | u32{i.point_origin_bottom} << 2);
+    h.U32(u32{i.point_size_program} | u32{i.ignore_layer} << 1 | u32{i.point_origin_bottom} << 2 | u32{i.dual_source} << 3 | u32{i.clip_planes} << 8);
 }
 bool SameIface(const StageInterface& a, const StageInterface& b) {
     return a.vertex_input == b.vertex_input && a.color_output == b.color_output && a.cbuf_binding_base == b.cbuf_binding_base &&
            a.texture_binding_base == b.texture_binding_base && a.y_negate == b.y_negate && a.geometry_input_vertices == b.geometry_input_vertices &&
            a.tess_domain == b.tess_domain && a.tess_spacing == b.tess_spacing && a.tess_cw == b.tess_cw && a.tess_points == b.tess_points &&
-           a.global_table_binding == b.global_table_binding && a.texture_kind == b.texture_kind && a.texture_buffer == b.texture_buffer &&
+           a.global_table_binding == b.global_table_binding && a.texture_kind == b.texture_kind && a.texture_buffer == b.texture_buffer && a.texture_rect == b.texture_rect &&
            a.image_binding == b.image_binding && a.image_shape == b.image_shape && a.constants == b.constants && a.feedback == b.feedback && a.feedback_stride == b.feedback_stride &&
            a.alpha_func == b.alpha_func && std::bit_cast<u32>(a.alpha_ref) == std::bit_cast<u32>(b.alpha_ref) &&
            std::equal(a.compute_block, a.compute_block + 3, b.compute_block) && a.compute_local_bytes == b.compute_local_bytes &&
            a.compute_shared_bytes == b.compute_shared_bytes && std::bit_cast<u32>(a.point_size) == std::bit_cast<u32>(b.point_size) &&
-           a.point_size_program == b.point_size_program && a.ignore_layer == b.ignore_layer && a.point_origin_bottom == b.point_origin_bottom;
+           a.point_size_program == b.point_size_program && a.ignore_layer == b.ignore_layer && a.point_origin_bottom == b.point_origin_bottom &&
+           a.dual_source == b.dual_source && a.clip_planes == b.clip_planes;
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 22; // 22: constant buffer sizes; 21: transform feedback; 20: jump tables; 19: storage images; 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
+constexpr u32 kFormat = 23; // 23: unnormalised textures, vertex id, dual source, clip planes; 22: constant buffer sizes; 21: transform feedback; 20: jump tables; 19: storage images; 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
                             // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input; 8: integer texture handles; 9: alpha test; 10: global memory base pointers; 11: compute; 12: biased sampling outside pixel programs;
                             // 13: shared memory of exactly the declared size; 14: a sorted global memory table of any length;
                             // 15: point size for draws of points
@@ -166,6 +169,7 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
         if (key & ir::kPatchKey) continue;
         if (a >= 0x80 && a < 0x280) out.input_slots |= 1u << ((a - 0x80) / 16);
         if (a == 0x3FC && stage == SpirvStage::Fragment) out.reads_front_face = true;
+        if (a == 0x2FC && stage == SpirvStage::Vertex) out.reads_vertex_id = true;
     }
     if (stage != SpirvStage::Fragment && stage != SpirvStage::TessControl)
         for (u32 a : p.outputs) {
@@ -248,6 +252,8 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             for (auto [handle, kind] : e->iface.texture_kind) { x.U32(handle); x.U32(static_cast<u32>(kind)); }
             x.U32(static_cast<u32>(e->iface.texture_buffer.size()));
             for (auto [handle, sources] : e->iface.texture_buffer) { x.U32(handle); x.U32(sources); }
+            x.U32(static_cast<u32>(e->iface.texture_rect.size()));
+            for (u32 handle : e->iface.texture_rect) x.U32(handle);
             x.U32(static_cast<u32>(e->iface.constants.size()));
             for (auto [at, v] : e->iface.constants) { x.U32(at); x.U32(v); }
             x.U32(static_cast<u32>(e->iface.feedback.size()));
@@ -262,7 +268,7 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             x.U32(e->iface.compute_local_bytes);
             x.U32(e->iface.compute_shared_bytes);
             x.U32(std::bit_cast<u32>(e->iface.point_size));
-            x.U32(u32{e->iface.point_size_program} | u32{e->iface.ignore_layer} << 1 | u32{e->iface.point_origin_bottom} << 2);
+            x.U32(u32{e->iface.point_size_program} | u32{e->iface.ignore_layer} << 1 | u32{e->iface.point_origin_bottom} << 2 | u32{e->iface.dual_source} << 3 | u32{e->iface.clip_planes} << 8);
             x.U32(static_cast<u32>(e->guest.size()));
             x.Bytes(e->guest.data(), e->guest.size());
             x.U32(static_cast<u32>(e->spirv.size()));
@@ -279,7 +285,7 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             x.U32(e->cbufs_used);
             for (u32 b : e->cbuf_bytes) x.U32(b);
             x.U32(e->input_slots);
-            x.U32(u32{e->reads_front_face} | u32{e->writes_layer} << 1 | u32{e->writes_viewport} << 2 | u32{e->uses_vote} << 3 | u32{e->interpolates_at_offset} << 4);
+            x.U32(u32{e->reads_front_face} | u32{e->writes_layer} << 1 | u32{e->writes_viewport} << 2 | u32{e->uses_vote} << 3 | u32{e->interpolates_at_offset} << 4 | u32{e->reads_vertex_id} << 5);
             x.U32(static_cast<u32>(e->global_bases.size()));
             for (auto [slot, off] : e->global_bases) { x.U32(slot); x.U32(off); }
             x.Str(e->global_unresolved);
@@ -365,6 +371,9 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         const u32 bn = x.U32();
         if (!x.ok || bn > 8192) { stopped = "bad entry " + std::to_string(k); break; }
         for (u32 i = 0; i < bn; ++i) { const u32 handle = x.U32(); e->iface.texture_buffer[handle] = x.U32() & 0xFFF; }
+        const u32 rn = x.U32();
+        if (!x.ok || rn > 4096) { stopped = "bad entry " + std::to_string(k); break; }
+        for (u32 i = 0; i < rn; ++i) e->iface.texture_rect.insert(x.U32());
         const u32 nk = x.U32();
         if (!x.ok || nk > 65536) { stopped = "bad entry " + std::to_string(k); break; }
         for (u32 i = 0; i < nk; ++i) { const u32 at = x.U32(); e->iface.constants[at] = x.U32(); }
@@ -386,6 +395,8 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         e->iface.point_size_program = flags & 1;
         e->iface.ignore_layer = flags & 2;
         e->iface.point_origin_bottom = flags & 4;
+        e->iface.dual_source = flags & 8;
+        e->iface.clip_planes = static_cast<u8>(flags >> 8);
         const u32 gn = x.U32();
         if (!x.ok || gn > payload.size()) { stopped = "bad entry " + std::to_string(k); break; }
         e->guest.resize(gn);
@@ -422,6 +433,7 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         e->input_slots = x.U32();
         const u32 uses = x.U32();
         e->reads_front_face = uses & 1;
+        e->reads_vertex_id = uses >> 5 & 1;
         e->writes_layer = uses & 2;
         e->writes_viewport = uses & 4;
         e->uses_vote = uses & 8;

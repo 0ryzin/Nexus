@@ -233,11 +233,10 @@ int main() {
                 if (mem[o + 3] != reinterpret_cast<const u8*>(before.data())[o + 3]) ++bad_alpha;
             }
         CHECK(bad_rgb == 0 && bad_alpha == 0, "write mask: %d colour, %d alpha differences", bad_rgb, bad_alpha);
-        // 4: state the renderer does not carry out stops the channel with a gap (dual-source blending)
-        r.Inc(0x1360, {1});                                    // SET_BLEND(0)
-        r.Inc(0x133C, {0, 0x8006, 0xC900, 0x4000});            // colour: add, SRC1COLOR, zero
+        // 4: state the renderer does not carry out stops the channel with a gap (line stipple)
+        r.Inc(0x166C, {1});
         r.Draw();
-        CHECK(!r.Submit(gap) && gap.find("dual-source") != std::string::npos, "dual-source blending refused: %s", gap.c_str());
+        CHECK(!r.Submit(gap) && gap.find("line stipple is not supported") != std::string::npos, "unsupported state refused: %s", gap.c_str());
     }
     { // 5: RF32_GF32_BF32_AF32 pitch target: exact float interpolation
         Rig r(&renderer);
@@ -314,9 +313,33 @@ int main() {
         CHECK(r.Submit(gap), "inline-index draw: %s", gap.c_str());
         check("inline 16-bit indices with a base vertex");
         r.Inc(0x1644, {1, 0xFF});
-        // restart with a list topology, and indices past the limit: gaps
-        r.Inc(0x17EC, {(4u << 28) | (6u << 16) | 0});
-        CHECK(!r.Submit(gap) && gap.find("primitive restart with list") != std::string::npos, "restart with a list refused: %s", gap.c_str());
+        // restart with a list topology: 0 1 | 0 1 2 | 3 and 2 1 3: the incomplete triangles are not drawn
+        const u8 idx_list[10] = {0, 1, 0xFF, 0, 1, 2, 0xFF, 2, 1, 3};
+        r.Put(kIndices, idx_list, sizeof idx_list);
+        r.Inc(0x17C8, {u32(kIndices >> 32), u32(kIndices), u32((kIndices + 9) >> 32), u32(kIndices + 9), 0, 0}); // 8-bit, first index 0
+        clear();
+        r.Inc(0x17EC, {(4u << 28) | (10u << 16) | 0});
+        CHECK(r.Submit(gap), "restart with a list: %s", gap.c_str());
+        check("8-bit indices with restart in a triangle list");
+        // a strip cut at another index than all ones, which is an index of its own
+        const u8 idx_other[7] = {0, 1, 2, 9, 1, 2, 3};
+        r.Put(kIndices, idx_other, sizeof idx_other);
+        r.Inc(0x1648, {9});
+        clear();
+        r.Inc(0x17EC, {(5u << 28) | (7u << 16) | 0});
+        CHECK(r.Submit(gap), "restart at index 9: %s", gap.c_str());
+        check("a strip cut at index 9");
+        // a restart index that 8-bit indices cannot hold cuts nothing; inline indices are cut as well
+        r.Inc(0x1648, {0x109});
+        r.Put(kIndices, idx_other, 3);
+        clear();
+        r.Inc(0x17EC, {(5u << 28) | (3u << 16) | 0});
+        CHECK(r.Submit(gap), "a restart index of nine bits: %s", gap.c_str());
+        r.Inc(0x1648, {0xFFFF});
+        clear();
+        r.Inc(0x1618, {5}); r.NonInc(0x15F0, {(1u << 16) | 0, (0xFFFFu << 16) | 2, (2u << 16) | 1, 3}); r.Inc(0x1614, {0});
+        CHECK(r.Submit(gap), "inline indices with restart: %s", gap.c_str());
+        check("inline indices with restart");
     }
     { // 7b: instancing. Attribute 1 (the colour) from stream 1, per instance (SET_VERTEX_STREAM_INSTANCE),
       // elements (1,0,0) (0,1,0) (0,0,1); each instance covers the whole target, so the last one shows.
@@ -473,7 +496,12 @@ int main() {
         r2.Target(0xD5, true, kW * 4);
         r2.Inc(0x2000 + 5 * 64, {5u << 4});
         r2.Draw();
-        CHECK(!r2.Submit(gap) && gap.find("no pixel program") != std::string::npos, "colour target without a pixel program refused: %s", gap.c_str());
+        std::vector<u32> old(kW * kH, 0xA1B2C3D4), now(kW * kH);
+        r2.Put(kTarget, old.data(), old.size() * 4);
+        r2.Draw();
+        CHECK(r2.Submit(gap), "colour target without a pixel program: %s", gap.c_str());
+        r2.Get(kTarget, now.data(), now.size() * 4);
+        CHECK(now == old, "a draw without a pixel program leaves the colour target alone");
     }
     { // 15c: depth clip range and clamping, with deko3d's SET_VIEWPORT_CLIP_CONTROL values (0x181D
       // without depth clamp, 0x101A with it). Depth-only ZF32 target cleared to 1, LESS_EQUAL.
@@ -702,6 +730,214 @@ int main() {
         CHECK(value(0x901, true) == 0xFFFFFFFFu, "front-face input: front again with the viewport flipped");
     }
 
+    { // 17b2: draw state. The vertex id, the base vertex of a draw without indices, the provoking vertex, depth bias,
+      // polygon mode, depth bounds, window clip rectangles, clip planes, the second blend source, read-only depth and
+      // conservative rasterisation.
+        const auto& caps = dev->caps();
+        struct V { float x, y; float c[4]; };
+        auto put = [&](Rig& r, const std::vector<V>& vs, float z = 0.5f) {
+            std::vector<float> v;
+            for (const V& p : vs) v.insert(v.end(), {p.x / (kW / 2.0f) - 1.0f, p.y / (kH / 2.0f) - 1.0f, z, 1.0f, p.c[0], p.c[1], p.c[2], p.c[3]});
+            r.Put(kVerts, v.data(), v.size() * 4);
+            r.Inc(0x1F00, {u32((kVerts + v.size() * 4 - 1) >> 32), u32(kVerts + v.size() * 4 - 1)});
+        };
+        auto go = [&](Rig& r, u32 topo, u32 first, u32 count) { r.Inc(0x1618, {topo}); r.Inc(0xD74, {first}); r.Inc(0xD78, {count}); r.Inc(0x1614, {0}); };
+        auto wipe = [&](Rig& r) { std::vector<u8> zero(kW * kH * 4, 0); r.Put(kTarget, zero.data(), zero.size()); };
+        std::vector<u32> px(kW * kH);
+        auto fetch = [&](Rig& r) { r.Get(kTarget, px.data(), px.size() * 4); };
+        auto count = [&] { int n = 0; for (u32 v : px) n += v != 0; return n; };
+        { // vertex ids: four points, each writes id + 1 (the target's clear value is 0: the id itself is compared)
+            Rig r(&renderer);
+            r.Setup(colours, 1.0f);
+            const auto vs = shader_programs::VertexId(), ps = shader_programs::PixelFlat();
+            r.Put(kRegion, vs.data(), vs.size());
+            r.Put(kRegion + 0x400, ps.data(), ps.size());
+            r.Target(0xE4, true, kW * 4);
+            r.Inc(0x1518, {Fb(1.0f)});
+            std::vector<V> pts;
+            for (u32 i = 0; i < 6; ++i) pts.push_back({8.0f * (i + 1) + 0.5f, 4.5f, {}});
+            put(r, pts);
+            auto ids = [&](const char* what, std::vector<std::pair<u32, u32>> want) { // the point's number, and its id
+                std::vector<u32> fill(kW * kH, 0xEEEEEEEE);
+                r.Put(kTarget, fill.data(), fill.size() * 4);
+                return [&, what, want] {
+                    CHECK(r.Submit(gap), "%s: %s", what, gap.c_str());
+                    fetch(r);
+                    int drawn = 0;
+                    for (u32 v : px) drawn += v != 0xEEEEEEEE;
+                    bool ok = drawn == static_cast<int>(want.size());
+                    for (auto [p, id] : want) ok &= px[4 * kW + 8 * (p + 1)] == id;
+                    CHECK(ok, "%s: %d points, ids %x %x %x %x %x %x", what, drawn, px[4 * kW + 8], px[4 * kW + 16], px[4 * kW + 24], px[4 * kW + 32], px[4 * kW + 40], px[4 * kW + 48]);
+                };
+            };
+            { auto done = ids("vertex ids of an array from 0", {{1, 0}, {2, 1}, {3, 2}}); go(r, 0, 1, 3); done(); }
+            r.Inc(0x164C, {0x1000}); // SET_DA_OUTPUT VERTEX_ID_USES_ARRAY_START
+            { auto done = ids("vertex ids of an array from its start", {{1, 1}, {2, 2}, {3, 3}}); go(r, 0, 1, 3); done(); }
+            r.Inc(0x1434, {2}); // the base vertex is added without indices too
+            { auto done = ids("an array with a base vertex", {{3, 1}, {4, 2}}); go(r, 0, 1, 2); done(); }
+            const u32 idx[3] = {2, 0, 1};
+            r.Put(kIndices, idx, sizeof idx);
+            r.Inc(0x17C8, {u32(kIndices >> 32), u32(kIndices), u32((kIndices + 11) >> 32), u32(kIndices + 11), 2, 0});
+            auto indexed = [&] { r.Inc(0x1618, {0}); r.Inc(0x17E0, {3}); r.Inc(0x1614, {0}); };
+            { auto done = ids("vertex ids are the indices", {{4, 2}, {2, 0}, {3, 1}}); indexed(); done(); }
+            r.Inc(0x1118, {2}); // SET_VERTEX_ID_BASE, as deko3d's indexed draws with a vertex offset
+            { auto done = ids("vertex ids with their base", {{4, 4}, {2, 2}, {3, 3}}); indexed(); done(); }
+        }
+        { // the provoking vertex: flat colours of triangles, quads, quad strips and polygons, last and first
+            for (bool last : {true, false}) {
+                if (last && !caps.provoking_vertex_last) continue;
+                Rig r(&renderer);
+                r.Setup(colours, 1.0f);
+                const auto ps = shader_programs::PixelFlat();
+                r.Put(kRegion + 0x400, ps.data(), ps.size());
+                r.Target(0xD5, true, kW * 4);
+                r.Inc(0x1684, {last});
+                const float g = 1.0f / 255;
+                std::vector<V> q; // colour = the vertex's number + 1 in red
+                const float at[8][2] = {{8, 4}, {24, 4}, {24, 20}, {8, 20}, {32, 4}, {48, 4}, {48, 20}, {32, 20}};
+                for (u32 i = 0; i < 8; ++i) q.push_back({at[i][0], at[i][1], {(i + 1) * g, 0, 0, 1}});
+                put(r, q);
+                auto reds = [&](u32 topo, u32 n, bool holes = false) { // the red values in the two rectangles; 0xFFFF where one has several
+                    wipe(r);
+                    go(r, topo, 0, n);
+                    if (!r.Submit(gap)) return std::pair<u32, u32>{0xBAD, 0xBAD};
+                    fetch(r);
+                    u32 v[2] = {};
+                    for (u32 side = 0; side < 2; ++side)
+                        for (u32 y = 4; y < 20; ++y) for (u32 x = 8 + 24 * side; x < 24 + 24 * side; ++x) {
+                            const u32 c = px[y * kW + x] & 0xFF;
+                            if (holes && !c) continue;
+                            v[side] = !v[side] || v[side] == c ? c : 0xFFFF;
+                        }
+                    return std::pair<u32, u32>{v[0], v[1]};
+                };
+                const char* const which = last ? "last" : "first";
+                auto same = [&](const char* what, std::pair<u32, u32> got, u32 a, u32 b) { CHECK(got.first == a && got.second == b, "flat colours of %s, %s vertex: %u %u: %s", what, which, got.first, got.second, gap.c_str()); };
+                same("quads", reds(7, 8), last ? 4 : 1, last ? 8 : 5);
+                same("a polygon", reds(9, 4), 1, 0);
+                same("a triangle", reds(4, 3, true), last ? 3 : 1, 0);
+                std::swap(q[2], q[3]); // as a strip: 8,4 24,4 8,20 24,20
+                put(r, q);
+                same("a quad strip", reds(8, 4), last ? 3 : 1, 0); // (its last vertex is the one swapped in: number 3)
+            }
+        }
+        { // depth bias on a ZF32 target: z 0.5 and 2^10 steps of 2^-24
+            Rig r(&renderer);
+            r.Setup(colours, 1.0f);
+            r.Inc(0x121C, {0});
+            const u64 kDepth = kGpu + 0xF0000;
+            r.Depth(0x0A, kDepth);
+            r.ClearValues(0, 0, 0, 0, 1.0f, 0);
+            r.Inc(0x12CC, {1}); r.Inc(0x12E8, {1}); r.Inc(0x130C, {0x207}); // depth test, writes, always
+            r.Inc(0x15BC, {Fb(2048.0f)}); // SET_DEPTH_BIAS: 1024 steps
+            float d = 0;
+            auto depth = [&] { r.Inc(0x19D0, {1}); r.Draw(); if (!r.Submit(gap)) return -1.0f; r.Get(kDepth, &d, 4); return d; };
+            CHECK(depth() == 0.5f, "a depth bias that is off: %.9g %s", d, gap.c_str());
+            r.Inc(0x0DC8, {1}); // SET_POLY_OFFSET_FILL
+            CHECK(depth() == 0.5f + 1024.0f / 16777216.0f, "a depth bias of 1024 steps: %.9g %s", d, gap.c_str());
+            if (caps.depth_bias_clamp) {
+                r.Inc(0x187C, {Fb(1.0f / 32768.0f)});
+                CHECK(depth() == 0.5f + 1.0f / 32768.0f, "a depth bias with its clamp: %.9g %s", d, gap.c_str());
+                r.Inc(0x187C, {0});
+            }
+            r.Inc(0x0DC8, {0}); r.Inc(0x0DC4, {1}); // for lines only: not this triangle
+            CHECK(depth() == 0.5f, "a depth bias for polygons drawn as lines: %.9g %s", d, gap.c_str());
+            // read-only depth (SET_ZT_READ_ONLY ENABLE_Z): the clear value stays
+            r.Inc(0x07F8, {1});
+            CHECK(depth() == 1.0f, "a read-only depth target: %.9g %s", d, gap.c_str());
+            r.Inc(0x07F8, {0});
+            if (caps.depth_bounds) { // the depth bounds test, against what is stored: 0.5
+                CHECK(depth() == 0.5f, "depth 0.5 before the bounds test");
+                auto bounds = [&](float lo, float hi) { // draws z 0.5 over a target cleared to 0.75
+                    r.ClearValues(0, 0, 0, 0, 0.75f, 0);
+                    r.Inc(0x0F9C, {Fb(lo), Fb(hi)});
+                    r.Inc(0x19BC, {1});
+                    const float z = depth();
+                    r.Inc(0x19BC, {0});
+                    return z;
+                };
+                CHECK(bounds(0.7f, 0.8f) == 0.5f, "the stored depth is inside the bounds: %.9g %s", d, gap.c_str());
+                CHECK(bounds(0.8f, 1.0f) == 0.75f, "the stored depth is outside the bounds: %.9g %s", d, gap.c_str());
+            } else std::printf("depth bounds: not on this device\n");
+        }
+        { // polygon mode, window rectangles, conservative rasterisation
+            Rig r(&renderer);
+            r.Setup(colours, 1.0f);
+            r.Target(0xD5, true, kW * 4);
+            r.Inc(0x13B0, {Fb(1.0f)});
+            const float w[4] = {1, 1, 1, 1};
+            auto white = [&](float x, float y) { return V{x, y, {w[0], w[1], w[2], w[3]}}; };
+            put(r, {white(4.5f, 4.5f), white(44.5f, 4.5f), white(4.5f, 24.5f)});
+            auto pixels = [&](u32 topo, u32 n) { wipe(r); go(r, topo, 0, n); if (!r.Submit(gap)) return -1; fetch(r); return count(); };
+            const int filled = pixels(4, 3);
+            CHECK(filled > 300, "a filled triangle: %d", filled);
+            if (caps.fill_mode_non_solid) {
+                r.Inc(0x0DAC, {0x1B01, 0x1B01});
+                const int lines = pixels(4, 3);
+                CHECK(lines > 60 && lines < 120 && px[4 * kW + 20] && !px[10 * kW + 10], "a triangle drawn as lines: %d pixels %s", lines, gap.c_str());
+                r.Inc(0x0DAC, {0x1B00, 0x1B00});
+                r.Inc(0x1518, {Fb(1.0f)});
+                const int points = pixels(4, 3);
+                CHECK(points == 3, "a triangle drawn as points: %d pixels %s", points, gap.c_str());
+                r.Inc(0x0DAC, {0x1B02, 0x1B02});
+            }
+            r.Draw(); // (the state is back)
+            if (caps.max_discard_rectangles >= 2) {
+                r.Inc(0x0D00, {8u | 16u << 16, 4u | 12u << 16, 20u | 24u << 16, 6u | 8u << 16}); // two rectangles: 8..16 x 4..12, 20..24 x 6..8
+                r.Inc(0x194C, {1, 0});
+                put(r, {white(-64.0f, 0), white(192.0f, 0), white(-64.0f, 192.0f)}); // (covers it all)
+                CHECK(pixels(4, 3) == 8 * 8 + 4 * 2 && px[4 * kW + 8] && !px[4 * kW + 7] && px[7 * kW + 23], "inside two window rectangles: %d pixels %s", count(), gap.c_str());
+                r.Inc(0x1950, {1});
+                CHECK(pixels(4, 3) == static_cast<int>(kW * kH) - 72 && !px[4 * kW + 8], "outside of them: %d pixels %s", count(), gap.c_str());
+                r.Inc(0x1950, {2});
+                CHECK(pixels(4, 3) == 0, "SET_WINDOW_CLIP_TYPE CLIPALL: %d pixels %s", count(), gap.c_str());
+                r.Inc(0x194C, {0});
+            } else std::printf("window rectangles: not on this device\n");
+            put(r, {white(10.1f, 10.1f), white(10.4f, 10.1f), white(10.1f, 10.4f)}); // inside pixel (10, 10), away from its centre
+            CHECK(pixels(4, 3) == 0, "a triangle without a pixel centre draws nothing");
+            r.Inc(0x1148, {1});
+            const int conservative = pixels(4, 3);
+            if (caps.conservative_raster) CHECK(conservative >= 1 && px[10 * kW + 10], "conservatively, its pixel: %d %s", conservative, gap.c_str());
+            else CHECK(conservative == -1 && gap.find("conservative") != std::string::npos, "conservative rasterisation refused without the extension: %s", gap.c_str());
+        }
+        { // clip distances clip only when their plane is on (SET_USER_CLIP_ENABLE): distance 1 is attribute 1's w
+            Rig r(&renderer);
+            const float side[3][4] = {{1, 1, 1, -1}, {1, 1, 1, 3}, {1, 1, 1, -1}}; // positive in the right half
+            r.Setup(side, 1.0f);
+            const auto vs = shader_programs::VertexClip();
+            r.Put(kRegion, vs.data(), vs.size());
+            r.Target(0xD5, true, kW * 4);
+            auto pixels = [&] { wipe(r); r.Draw(); if (!r.Submit(gap)) return -1; fetch(r); return count(); };
+            CHECK(pixels() == static_cast<int>(kW * kH), "no clip plane is on: %d pixels %s", count(), gap.c_str());
+            r.Inc(0x1510, {1});
+            CHECK(pixels() == static_cast<int>(kW * kH), "another clip plane is on: %d pixels %s", count(), gap.c_str());
+            r.Inc(0x1510, {2});
+            CHECK(pixels() == static_cast<int>(kW / 2 * kH) && !px[31] && px[32], "clip plane 1 is on: %d pixels %s", count(), gap.c_str());
+        }
+        if (caps.dual_source_blend) { // colour = src * src1 + dst * (1 - src1)
+            Rig r(&renderer);
+            r.Setup(colours, 1.0f);
+            const auto ps = shader_programs::PixelTwoColours();
+            r.Put(kRegion + 0x400, ps.data(), ps.size());
+            r.Target(0xD5, true, kW * 4);
+            std::vector<u32> fill(kW * kH, 0xFFFFFFFF);
+            r.Put(kTarget, fill.data(), fill.size() * 4);
+            r.Inc(0x1360, {1});
+            r.Inc(0x133C, {0, 0x8006, 0xC900, 0xC901}); // add, SRC1COLOR, INVSRC1COLOR (alpha likewise)
+            r.Draw();
+            CHECK(r.Submit(gap), "dual-source blending: %s", gap.c_str());
+            fetch(r);
+            const u32 red = px[0] & 0xFF, green = px[0] >> 8 & 0xFF, blue = px[0] >> 16 & 0xFF; // 0.5 * 1, 0.5 * 0.5 + 0.5, 1
+            CHECK(std::abs(int(red) - 128) <= 1 && std::abs(int(green) - 191) <= 1 && blue == 255 && px[kW * kH - 1] == px[0], "dual-source blending: %08x", px[0]);
+            // Direct3D 9's BOTHSRCALPHA: the source's factor decides both (as = 1: the source)
+            r.Inc(0x133C, {0, 1, 0xC, 1});
+            r.Draw();
+            CHECK(r.Submit(gap), "BOTHSRCALPHA: %s", gap.c_str());
+            fetch(r);
+            CHECK((px[0] & 0xFFFFFF) == 0x808080 || (px[0] & 0xFFFFFF) == 0x7F7F7F, "BOTHSRCALPHA: %08x", px[0]);
+        } else std::printf("dual-source blending: not on this device\n");
+    }
+
     { // 17c: primitive types. Points (SET_POINT_SIZE 1 and 3), a line strip against a line loop (the closing
       // edge), quads, a quad strip and a polygon (each a rectangle: the exact pixel count), a wide line,
       // and refusals (flat inputs with quads, a separate aliased line width, smooth points).
@@ -768,7 +1004,7 @@ int main() {
             auto ps = shader_programs::Pixel();
             ps[24] = static_cast<u8>((ps[24] & ~3u) | 1u); // input slot 0, component 0: CONSTANT (header bits 192..193)
             q.Put(kRegion + 0x400, ps.data(), ps.size());
-            CHECK(prim(q, 7, {{L, T}, {R2, T}, {R2, B}, {L, B}}) == -1 && gap.find("flat") != std::string::npos, "quads with a flat input refused: %s", gap.c_str());
+            CHECK(prim(q, 7, {{L, T}, {R2, T}, {R2, B}, {L, B}}) == 128, "quads with a flat input: %s", gap.c_str());
             Rig q2(&renderer);
             q2.Setup(colours, 1.0f);
             q2.Target(0xD5, true, kW * 4);
@@ -1271,8 +1507,11 @@ int main() {
             Rig r3(&renderer);
             const float two = 2.0f;
             r3.Put(kTexture, &two, 4);
-            CHECK(!launch(r3, fetch_prog, depth_tic(0x2f, 7, 8, 8, 2), nearest, 8, 8) && gap.find("outside 0..1") != std::string::npos,
-                  "depth texture: a float depth outside 0..1 refused: %s", gap.c_str());
+            const bool taken = launch(r3, fetch_prog, depth_tic(0x2f, 7, 8, 8, 2), nearest, 8, 8);
+            float first = 0;
+            r3.Get(kOut, &first, 4);
+            if (dev->caps().depth_range_unrestricted) CHECK(taken && first == 2.0f, "depth texture: a float depth of 2: %g %s", first, gap.c_str());
+            else CHECK(!taken && gap.find("outside 0..1") != std::string::npos, "depth texture: a float depth outside 0..1 refused: %s", gap.c_str());
         }
     }
 
@@ -2287,12 +2526,16 @@ int main() {
                 if (p[0] != 0x80000000u + x * 1000 + y || p[1] != 0 || p[2] != 0 || p[3] != 1) ++bad;
             }
         CHECK(bad == 0, "integer texture: %d pixels differ", bad);
-        // linear filtering of an integer texture: refused (Vulkan cannot filter integer formats)
+        // a sampler with linear filtering changes nothing: integers are not filtered
         Rig q(&renderer);
         texture_rig(q, tic_tsc::BlockLinear(0x0f, 4, kTexture, kW, kH, 1, 2), tic_tsc::Sampler(2, 2, 1));
         q.Target(0xC2, true, kW * 16);
         q.Draw();
-        CHECK(!q.Submit(gap) && gap.find("linearly") != std::string::npos, "linear filtering of an integer texture refused: %s", gap.c_str());
+        std::vector<u32> px2(kW * kH * 4);
+        q.Put(kTexture, mem.data(), mem.size());
+        CHECK(q.Submit(gap), "an integer texture with a linear sampler: %s", gap.c_str());
+        q.Get(kTarget, px2.data(), px2.size() * 4);
+        CHECK(px2 == px, "an integer texture with a linear sampler: the texels as they are");
     }
     { // 12d: stencil texturing. An S8Z24 texture (stencil in 31:24) whose header selects the stencil
       // (X source G, deko3d's DkDsSource_Stencil swizzle), sampled as an unsigned integer: the
@@ -2332,11 +2575,105 @@ int main() {
         r.Draw();
         CHECK(!r.Submit(gap) && gap.find("texture 5") != std::string::npos, "cube texture for a 2D sampler refused: %s", gap.c_str());
     }
-    { // 13: an OpenGL-clamp sampler: a gap
-        Rig r(&renderer);
-        texture_rig(r, bl_tic, tic_tsc::Sampler(1, 1, 1, 4));
-        r.Draw();
-        CHECK(!r.Submit(gap) && gap.find("address mode 4") != std::string::npos, "OpenGL clamp refused: %s", gap.c_str());
+    { // 13: samplers and headers beyond the ordinary. Pixel (x, y) samples (u0 + (u1 - u0) (x + 0.5) / kW, the same for v).
+        const auto& caps = dev->caps();
+        std::vector<u8> px(kW * kH * 4);
+        auto draw = [&](Rig& r, const std::vector<u8>& texels, const tic_tsc::Words& tic, const tic_tsc::Words& tsc, float u0, float u1, float v0, float v1) {
+            texture_rig(r, tic, tsc);
+            r.Put(kTexture, texels.data(), texels.size());
+            float v[3][8];
+            r.Get(kVerts, v, sizeof v);
+            const float at[3][2] = {{u0, v0}, {u0 + 2 * (u1 - u0), v0}, {u0, v0 + 2 * (v1 - v0)}};
+            for (int i = 0; i < 3; ++i) { v[i][4] = at[i][0]; v[i][5] = at[i][1]; }
+            r.Put(kVerts, v, sizeof v);
+            r.Draw();
+            if (!r.Submit(gap)) return false;
+            r.Get(kTarget, px.data(), px.size());
+            return true;
+        };
+        auto differ = [&](auto expected, int tolerance = 0) { // pixels that differ from expected(x, y)
+            int bad = 0;
+            for (u32 y = 0; y < kH; ++y)
+                for (u32 x = 0; x < kW; ++x) {
+                    const std::array<u8, 4> e = expected(x, y);
+                    for (int k = 0; k < 4; ++k) if (std::abs(int(px[(y * kW + x) * 4 + k]) - int(e[k])) > tolerance) { ++bad; break; }
+                }
+            return bad;
+        };
+        std::vector<u8> plain(kW * 4 * kH);
+        for (u32 y = 0; y < kH; ++y) for (u32 x = 0; x < kW; ++x) std::memcpy(&plain[(y * kW + x) * 4], texel0(x, y).data(), 4);
+        const auto pitch = tic_tsc::Pitch(0x08, 2, kTexture, kW, kH, kW * 4);
+        { // coordinates in texels, by the header and by the sampler
+            for (int by_sampler = 0; by_sampler < 2; ++by_sampler) {
+                auto tic = pitch;
+                auto tsc = tic_tsc::Sampler(1, 1, 1);
+                if (by_sampler) tsc.Set(57, 57, 1); else tic.Set(191, 191, 0);
+                Rig r(&renderer);
+                const bool ok = draw(r, plain, tic, tsc, 0, kW, 0, kH);
+                CHECK(ok && differ(texel0) == 0, "coordinates in texels (%s): %d pixels differ %s", by_sampler ? "sampler" : "header", ok ? differ(texel0) : -1, gap.c_str());
+            }
+        }
+        { // OpenGL's clamp without filtering is clamp to edge; u from -0.5 to 1.5
+            Rig r(&renderer);
+            const bool ok = draw(r, plain, pitch, tic_tsc::Sampler(1, 1, 1, 4), -0.5f, 1.5f, 0, 1);
+            auto want = [&](u32 x, u32 y) { return texel0(static_cast<u32>(std::clamp(static_cast<int>(2 * x + 1) - 32, 0, 63)), y); };
+            CHECK(ok && differ(want) == 0, "OpenGL clamp: %d pixels differ %s", ok ? differ(want) : -1, gap.c_str());
+        }
+        { // a border colour of its own; u from 1 to 2
+            auto tsc = tic_tsc::Sampler(1, 1, 1, 3);
+            const float border[4] = {0.2f, 0.4f, 0.6f, 0.8f};
+            for (u32 k = 0; k < 4; ++k) tsc.w[4 + k] = Fb(border[k]);
+            Rig r(&renderer);
+            const bool ok = draw(r, plain, pitch, tsc, 1, 2, 0, 1);
+            auto want = [](u32, u32) { return std::array<u8, 4>{51, 102, 153, 204}; };
+            if (caps.custom_border_color) CHECK(ok && differ(want) == 0, "a custom border colour: %d pixels differ %s", ok ? differ(want) : -1, gap.c_str());
+            else CHECK(!ok && gap.find("custom texture border") != std::string::npos, "a custom border colour refused: %s", gap.c_str());
+        }
+        for (u32 reduction : {1u, 2u}) { // the minimum and maximum of the texels a linear filter touches: two columns, 10 and 200
+            std::vector<u8> two(64, 0); // (pitch 32)
+            two[0] = 10; two[1] = 200;
+            auto tic = tic_tsc::Pitch(0x1d, 2, kTexture, 2, 1, 32); // (one component: the formats every device with this feature has it for)
+            tic.Set(24, 22, 2).Set(27, 25, 2).Set(30, 28, 2);
+            auto tsc = tic_tsc::Sampler(2, 2, 1);
+            tsc.Set(43, 42, reduction);
+            Rig r(&renderer);
+            const bool ok = draw(r, two, tic, tsc, 0.4f, 0.6f, 0, 1); // (always between the two)
+            const u8 v = reduction == 1 ? 10 : 200;
+            auto want = [&](u32, u32) { return std::array<u8, 4>{v, v, v, v}; };
+            if (caps.filter_minmax) CHECK(ok && differ(want) == 0, "sampler reduction %u: %d pixels differ (%d) %s", reduction, ok ? differ(want) : -1, px[0], gap.c_str());
+            else CHECK(!ok && gap.find("reduction") != std::string::npos, "sampler reduction refused: %s", gap.c_str());
+        }
+        { // the header's level bias and lower clamp: one level further, in the texture with two levels
+            std::vector<u8> mem(8192 + 2048, 0xEE);
+            const BlockLinear lv0{kW * 4, kH, 1, 2, 0}, lv1{kW * 2, kH / 2, 1, 1, 0};
+            for (u32 y = 0; y < kH; ++y) for (u32 x = 0; x < kW; ++x) std::memcpy(&mem[lv0.Offset(x * 4, y)], texel0(x, y).data(), 4);
+            for (u32 y = 0; y < kH / 2; ++y) for (u32 x = 0; x < kW / 2; ++x) std::memcpy(&mem[8192 + lv1.Offset(x * 4, y)], texel1(x, y).data(), 4);
+            auto half = [&](u32 x, u32 y) { return texel1(x / 2, y / 2); };
+            for (int clamp = 0; clamp < 2; ++clamp) {
+                auto tic = bl_tic;
+                if (clamp) tic.Set(247, 236, 256); else tic.Set(210, 198, 256);
+                Rig r(&renderer);
+                const bool ok = draw(r, mem, tic, tic_tsc::Sampler(1, 1, 2), 0, 1, 0, 1);
+                CHECK(ok && differ(half) == 0, "the texture header's level %s: %d pixels differ %s", clamp ? "clamp" : "bias", ok ? differ(half) : -1, gap.c_str());
+            }
+        }
+        { // the 16-bit formats with 4 and 5 bits to a component: 0xA5C3
+            const u32 v = 0xA5C3;
+            struct { u32 components; u32 r, g, b, a, max_a, max; const char* name; } f[3] = {
+                {0x12, v & 15, v >> 4 & 15, v >> 8 & 15, v >> 12, 15, 15, "A4B4G4R4"},
+                {0x13, v & 1, v >> 1 & 31, v >> 6 & 31, v >> 11, 31, 31, "A5B5G5R1"},
+                {0x14, v & 31, v >> 5 & 31, v >> 10 & 31, v >> 15, 1, 31, "A1B5G5R5"}};
+            for (const auto& c : f) {
+                std::vector<u8> t(64);
+                for (u32 i = 0; i < 32; ++i) { t[2 * i] = v & 0xFF; t[2 * i + 1] = v >> 8; }
+                Rig r(&renderer);
+                const bool ok = draw(r, t, tic_tsc::Pitch(c.components, 2, kTexture, 16, 2, 32), tic_tsc::Sampler(1, 1, 1), 0, 1, 0, 1);
+                auto to8 = [](u32 x, u32 m) { return static_cast<u8>(std::lround(x * 255.0 / m)); };
+                const u32 max_r = c.components == 0x13 ? 1 : c.max;
+                auto want = [&](u32, u32) { return std::array<u8, 4>{to8(c.r, max_r), to8(c.g, c.max), to8(c.b, c.max), to8(c.a, c.max_a)}; };
+                CHECK(ok && differ(want, 1) == 0, "%s: %d pixels differ (%d %d %d %d) %s", c.name, ok ? differ(want, 1) : -1, px[0], px[1], px[2], px[3], gap.c_str());
+            }
+        }
     }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

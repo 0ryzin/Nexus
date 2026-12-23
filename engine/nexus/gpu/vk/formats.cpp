@@ -142,6 +142,11 @@ VkFormat TextureFormat(const TextureHeader& h, bool& integer, std::string& why) 
     case 0x0c: f = pick(VK_FORMAT_R16G16_SNORM, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16_SINT, VK_FORMAT_R16G16_UINT, VK_FORMAT_R16G16_SFLOAT); break;
     case 0x0f: f = pick(U, U, VK_FORMAT_R32_SINT, VK_FORMAT_R32_UINT, VK_FORMAT_R32_SFLOAT); break;
     case 0x15: f = pick(U, VK_FORMAT_B5G6R5_UNORM_PACK16, U, U, U); break;
+    // The names list the highest bits first, as Vulkan's packed formats do; where Vulkan has the order only with R and B
+    // (or the whole) turned round, TextureSwizzle puts them back.
+    case 0x12: f = pick(U, VK_FORMAT_R4G4B4A4_UNORM_PACK16, U, U, U); break; // A 15:12 .. R 3:0: read as (A, B, G, R)
+    case 0x13: f = pick(U, VK_FORMAT_R5G5B5A1_UNORM_PACK16, U, U, U); break; // A 15:11, B, G, R 0: read as (A, B, G, R)
+    case 0x14: f = pick(U, VK_FORMAT_A1R5G5B5_UNORM_PACK16, U, U, U); break; // A 15, B 14:10, G, R 4:0: read as (B, G, R, A)
     case 0x18: f = pick(VK_FORMAT_R8G8_SNORM, VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_SINT, VK_FORMAT_R8G8_UINT, U, VK_FORMAT_R8G8_SRGB); break;
     case 0x1b: f = pick(VK_FORMAT_R16_SNORM, VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SINT, VK_FORMAT_R16_UINT, VK_FORMAT_R16_SFLOAT); break;
     case 0x1d: f = pick(VK_FORMAT_R8_SNORM, VK_FORMAT_R8_UNORM, VK_FORMAT_R8_SINT, VK_FORMAT_R8_UINT, U, VK_FORMAT_R8_SRGB); break;
@@ -182,14 +187,15 @@ VkFormat TextureFormat(const TextureHeader& h, bool& integer, std::string& why) 
 }
 
 bool TextureSwizzle(const TextureHeader& h, VkComponentMapping& out) {
+    // where the header's R, G, B and A are in the Vulkan format (TextureFormat)
+    constexpr VkComponentSwizzle R = VK_COMPONENT_SWIZZLE_R, G = VK_COMPONENT_SWIZZLE_G, B = VK_COMPONENT_SWIZZLE_B, A = VK_COMPONENT_SWIZZLE_A;
+    static constexpr VkComponentSwizzle kPlain[4] = {R, G, B, A}, kReversed[4] = {A, B, G, R}, kSwapped[4] = {B, G, R, A};
+    const VkComponentSwizzle* const at = h.components == 0x12 || h.components == 0x13 ? kReversed : h.components == 0x14 ? kSwapped : kPlain;
     VkComponentSwizzle s[4];
     for (int i = 0; i < 4; ++i) {
         switch (h.source[i]) {
         case 0: s[i] = VK_COMPONENT_SWIZZLE_ZERO; break;
-        case 2: s[i] = VK_COMPONENT_SWIZZLE_R; break;
-        case 3: s[i] = VK_COMPONENT_SWIZZLE_G; break;
-        case 4: s[i] = VK_COMPONENT_SWIZZLE_B; break;
-        case 5: s[i] = VK_COMPONENT_SWIZZLE_A; break;
+        case 2: case 3: case 4: case 5: s[i] = at[h.source[i] - 2]; break;
         case 6: case 7: s[i] = VK_COMPONENT_SWIZZLE_ONE; break;
         default: return false;
         }

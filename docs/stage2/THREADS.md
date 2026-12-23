@@ -76,7 +76,8 @@ Tests: `guest/smp_test.c` (19 checks: exclusives of all sizes, ordering, locks, 
 arbiter, events, pausing, preemption, moving, mappings) in both schedulers, with the interpreter and the recompiler;
 `test_cores` (code and mappings that change under a running core); the kernel test, the engine and the application
 in both. Removing the barrier, the lock prefix, the end of a turn, the wait after an unmap or the message to the other
-recompilers makes them fail. ThreadSanitizer reports nothing in NEXUS's code.
+recompilers makes them fail. ThreadSanitizer reports nothing in NEXUS's code. The checks also pass on
+CI's Windows machine and on its ARM64 processor, whose memory ordering is weaker than x86-64's (`101cf9b`).
 
 **Known cost.** A mutex that all cores want all the time is handed over through the host's scheduler. On the
 two-processor development machine that takes about 15 microseconds each time, so such a loop is 10 times slower than

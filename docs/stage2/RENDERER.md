@@ -371,52 +371,85 @@ refused, because Vulkan cannot filter integer formats.
 
 ## Refused for now (gaps)
 
-| Refused | When |
-|---|---|
-| Without `VK_EXT_external_memory_host` only: global memory accesses whose address is not traced to a constant-buffer base pointer (computed pointers, pointers loaded from memory, different bases meeting in one register, 32-bit addresses); a GPU mapping larger than `maxMemoryAllocationSize` | (device) |
-| Global stores in a stage where the device has none | (device) |
-| Textures with 16 samples or a coverage mode, multisampled textures with levels or sampled without `.MS`; non-square cube faces; texture buffers with a depth or compressed format, over the device's `maxTexelBufferElements` or over 256 MiB, or used other than by a 1D fetch | E3 |
-| Linear filtering of a cube map whose TSC interface filtering is USE_WRAP or OVERRIDE_WRAP | E3 |
-| Depth textures: a header selecting both depth and stencil; stencil sampled as a float; 32-bit float depth outside 0..1, the coverage (V/COV) depth formats, linear filtering where the device does not filter `D32_SFLOAT`; a comparing sample and a sampler's `DEPTH_COMPARE` that disagree; linear filtering of integer textures | E3/E4 |
-| Unnormalised coordinates (header or sampler); min/max reduction | E3 |
-| OpenGL clamp and mirror-once-to-border addressing; custom and sRGB border colours | E3 |
-| Header level bias or level clamp; a fractional level clamp with integer-only nearest-mip clamping | E3 |
-| VCAA magnification filters | E3 |
-| Block-linear textures with a block width, tile width, GOB3D or GOB depth offset | E3 |
-| A shader image type that does not match the header's texture type | (guest error or gap; reported) |
-| The alpha test with an integer colour target 0; depth bounds test; depth clamping at only one of the near and far planes | E4 |
-| Depth formats ZF32_X24S8, S8, V8Z24 and the coverage formats; depth clear values outside 0..1 | E4 |
-| Dual-source blend factors (SRC1) and D3D's BOTHSRCALPHA pair; blending into integer targets; `SET_BLEND_FLOAT_OPTION` zero-times-anything | E4 |
-| Different blend state per target where the device has no independent blending | (device) |
-| Logic operations on float or sRGB targets (Vulkan applies them to integer and normalised formats only), or without device support | (Vulkan) |
-| Clears of some colour components only, of integer targets, of array layers other than 0, with a reordered CT_SELECT list, or stencil clears that respect the stencil mask | E4 |
-| Depth or stencil clears without a depth target | (guest error or gap; reported) |
-| `SET_WINDOW_ORIGIN` MODE LOWER_LEFT (no source shows its effect); `SET_FRONT_FACE` values other than CW/CCW when facing is used | E4 |
-| Smooth points (no Vulkan equivalent; a documented limitation); smooth lines without `VK_EXT_line_rasterization` smoothLines; point sprite texture coordinates (`SET_POINT_SPRITE_SELECT` TEXTUREn GENERATE); a separate aliased line width that differs; line loops, quads and polygons with flat pixel inputs, primitive restart, or tessellation/geometry programs; points from tessellation or geometry programs are not given a size by NEXUS | E4 |
-| `SET_VERTEX_ID_BASE`; a per-instance stream with divisor 0 | E4 |
-| A base vertex with a non-indexed draw | E4 |
-| Primitive restart with list topologies, with a restart index other than all ones, or with inline indices | E4 |
-| Vertex arrays and inline indices in one BEGIN/END | E4 |
-| Indices past the index buffer's limit | (a guest error or NEXUS gap; reported) |
-| 16 samples and coverage modes (`SET_ANTI_ALIAS`); rasterising with more samples than the targets (`SET_TIR`); coverage to colour; sample masks or positions that differ between neighbouring pixels; programmed sample positions, or multisampled targets with `SET_ANTI_ALIAS_ENABLE` off, without `VK_EXT_sample_locations`; layered rendering (`SET_RT_LAYER`), lower-left window origin | E4 |
-| The −1..1 clip depth range without `VK_EXT_depth_clip_control`; depth ranges outside 0..1 (after `MIN_Z_ZERO_MAX_Z_ONE`); non-positive X viewport scale | E4 |
-| Rasterizer discard (`SET_RASTER_ENABLE` false) | E4 |
-| Draws with colour targets but no pixel program (what they write is undefined) | E4 |
-| Several targets with `SET_CT_MRT_ENABLE` false | E4 |
-| Write masks or blend state that differ between list position and target number in a reordered `CT_SELECT` | E4 |
+Everything here stops the channel with its reason. "Device" means that the Vulkan device decides: the feature or
+extension is named in the message. Checked against the code on 23 Dec 2026.
 
+**Textures and samplers**
+
+| Refused | Note |
+|---|---|
+| 16 samples and the coverage modes; multisampled textures with levels or without `.MS` | |
+| Block width, tile width (sparse), GOB3D and GOB depth offset in a header | |
+| A header that selects both depth and stencil, or stencil read as a float; the coverage (V/COV) depth formats | Vulkan views have one aspect |
+| A comparing sample with a sampler whose `DEPTH_COMPARE` is off, or of a colour format; comparison with min/max reduction | |
+| `MIRROR_ONCE_BORDER`, and `MIRROR_ONCE_CLAMP_OGL` with linear filtering | |
+| A border colour of its own in an sRGB texture with the sampler's `SRGB_CONVERSION` | how its 8-bit fields apply is not confirmed |
+| VCAA magnification filters | |
+| Cube faces that are not square; a shader image type that does not match the header's | (guest error or gap) |
+| Linear filtering of 32-bit float depth; min/max reduction; own border colours; cube maps that are not seamless; depth outside 0..1; texel buffers over the device's size | Device |
+
+**Draws**
+
+| Refused | Note |
+|---|---|
+| Depth clamping at only one of the near and far planes | |
+| Depth formats ZF32_X24S8, S8, V8Z24 and the coverage formats as targets | |
+| Depth clear values outside 0..1; colour clears with a reordered `CT_SELECT` list | |
+| `SET_WINDOW_ORIGIN` MODE LOWER_LEFT | no source shows its effect |
+| The viewport transform switched off; a viewport X scale of 0 or below | |
+| Front and back polygons filled in different ways without culling | |
+| Smooth points; an aliased line width that differs from the other one | |
+| Line loops, quads and polygons with tessellation, geometry programs or transform feedback | |
+| Vertex arrays and inline indices in one BEGIN/END; indices past the index buffer's limit | |
+| 16 samples, coverage modes, coverage to colour, rasterising with more samples than the targets, masks or positions that differ between neighbouring pixels | |
+| Write masks or blend state that differ between list position and target number in a reordered `CT_SELECT`; several targets with `SET_CT_MRT_ENABLE` false; two-source blending with several targets | |
+| The state in `UnsupportedState` (below) | |
+| Tessellation, geometry programs, several viewports, layers chosen by a vertex program, wide lines, large points, smooth lines, the -1..1 clip range, flat inputs from the last vertex, lines or points as polygon mode, depth bounds, a bias clamp, conservative rasterisation, window clip rectangles, a second blend source, transform feedback, stores in vertex or pixel programs | Device |
+
+## State that the engine only stores
+
+The 3D engine keeps every register that a program writes. Until 23 Dec 2026 state that no code looked at was ignored in
+silence, among it the depth bias. Each such method of the class was then gone through (`gpu/method_tables.inc` against
+the code):
+
+- **Carried out now:** depth bias (`SET_DEPTH_BIAS` in half steps, as deko3d and nouveau write it), polygon mode, the
+  provoking vertex (`VK_EXT_provoking_vertex`), depth bounds, read-only depth and stencil, clip plane enables, window clip
+  rectangles (`VK_EXT_discard_rectangles`; not tested: lavapipe does not have it), conservative rasterisation, the vertex
+  id's base and start.
+- **Refused when switched on** (`UnsupportedState`, gpu/vk/renderer.cpp): polygon smoothing, line and polygon stipple,
+  two-sided lighting, iterated blending, window offsets, constant colour rendering, `SET_SINGLE_CT_WRITE_CONTROL`, filling
+  through a triangle, target layers offset by the viewport, colour keys, sRGB targets written without encoding, inner
+  polygon edges, `SET_VERTEX_GLOBAL_BASE_OFFSET`, a vertex id from an attribute, pixel centres at integers, a separate
+  topology state, the clip id test.
+- **Ignored, with an effect that is not known or not visible:** `SET_COLOR_CLAMP`, `SET_PS_SATURATE` (they clamp what a
+  program writes to float targets), `SET_SHADER_CONTROL`'s NaN rules, `SET_BLEND_PER_FORMAT_ENABLE`,
+  `SET_ATTRIBUTE_DEFAULT`, the viewport coordinate swizzle, primitive id offsets, pixel shader interlock.
+- **No effect on results:** Z-cull, compression, cache control, buffer sizes and throttles, performance counters, the shadow
+  scratch registers, spare methods.
+
+**Vertex ids and base vertices.** From deko3d's draw macros (tested on the console): an indexed draw with a vertex offset
+writes the offset to both `SET_GLOBAL_BASE_VERTEX_INDEX` and `SET_VERTEX_ID_BASE`, so the id is the index plus
+`SET_VERTEX_ID_BASE`. Without indices the id counts from 0, or from the first vertex with `SET_DA_OUTPUT
+VERTEX_ID_USES_ARRAY_START` (rnndb describes it). Vulkan's index includes the base or first vertex, so a vertex program
+that reads its id gets the difference in a push constant.
+
+**Cuts.** `SET_DA_PRIMITIVE_RESTART` cuts at any index value and in any topology; what Vulkan does not do (lists, other
+values than all ones, converted topologies) is done to the index list, which is then uploaded for each draw.
+
+**Provoking vertices.** Quads, quad strips, line loops and polygons become lists whose primitives have OpenGL's provoking
+vertex in the place the mode names; a polygon's is always its first vertex.
 
 ## Depth-only draws, instancing, constant attributes (since 22 Dec 2026)
 
 - **Depth-only draws.** `CT_SELECT` with no colour targets draws into the depth (and stencil)
   target alone, with or without a pixel program (`SET_PIPELINE_SHADER(5)` disabled). Colour
-  targets with no pixel program are refused: what they would receive is undefined.
+  targets with no pixel program keep what they hold (what they would receive is undefined).
 - **Per-instance vertex streams.** `SET_VERTEX_STREAM_INSTANCE(s)` (rnndb
   `VERTEX_ARRAY_PER_INSTANCE`) with the divisor in the stream's fourth word, 0x1C0C + 16s (rnndb
   `VERTEX_ARRAY_DIVISOR`). The element read is `base_instance + instance / divisor`, with
   `SET_GLOBAL_BASE_INSTANCE_INDEX` (rnndb `VB_INSTANCE_BASE`) as the base. This is the OpenGL rule
   that nouveau programs these registers with; it is not checked on a Switch. The shader's
-  instance id does not include the base. Draws of consecutive instances are joined into one. A divisor of 0 is refused.
+  instance id does not include the base. Draws of consecutive instances are joined into one. A divisor of 0 reads the first element for every instance (assumed).
 - **Constant attributes.** An attribute with `SOURCE` INACTIVE reads (0, 0, 0, 1): float, or
   integer for SINT/UINT attributes. It comes from a stride-0 binding in the first unused stream
   slot. **Assumed:** the class headers have no method that sets this value (the Fermi-era

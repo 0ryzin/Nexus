@@ -178,8 +178,50 @@ bool BlendFactor(u32 v, VkBlendFactor& out) {
     case 0xC002: case 0xF: out = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR; return true;
     case 0xC003: out = VK_BLEND_FACTOR_CONSTANT_ALPHA; return true;
     case 0xC004: out = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA; return true;
+    case 0xC900: case 0x10: out = VK_BLEND_FACTOR_SRC1_COLOR; return true;
+    case 0xC901: case 0x11: out = VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR; return true;
+    case 0xC902: case 0x12: out = VK_BLEND_FACTOR_SRC1_ALPHA; return true;
+    case 0xC903: case 0x13: out = VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA; return true;
     default: return false;
     }
+}
+
+bool Src1(VkBlendFactor f) { return f >= VK_BLEND_FACTOR_SRC1_COLOR && f <= VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA; }
+// Direct3D 9's two factors for the source that decide the destination's too.
+void BothAlpha(u32& src, u32& dst) {
+    if (src == 0xC) { src = 0x5; dst = 0x6; }        // BOTHSRCALPHA: as, 1 - as
+    else if (src == 0xD) { src = 0x6; dst = 0x5; }   // BOTHINVSRCALPHA: 1 - as, as
+}
+
+// State that changes what a draw does and that this renderer does not carry out: refused when a program turns it
+// on, so that it is never ignored in silence. Everything else the engine only stores has no effect on results
+// (hints, buffer sizes, counters) or is read somewhere in this file (docs/stage2/RENDERER.md, "State").
+std::string UnsupportedState(const u32* regs) {
+    static constexpr struct { u32 method, mask, inert; const char* what; } kState[] = {
+        {0x0DB4, 1, 0, "polygon smoothing (SET_POLY_SMOOTH)"},
+        {0x0DD0, 3, 0, "iterated blending (SET_ITERATED_BLEND)"},
+        {0x0DF8, 0x1FFFF, 0, "a window offset (SET_WINDOW_OFFSET_X)"},
+        {0x0DFC, 0x3FFFF, 0, "a window offset (SET_WINDOW_OFFSET_Y)"},
+        {0x0F40, 1, 0, "constant colour rendering (SET_CONSTANT_COLOR_RENDERING)"},
+        {0x0F90, 1, 0, "SET_SINGLE_CT_WRITE_CONTROL"},
+        {0x113C, 3, 0, "filling through a triangle (SET_FILL_VIA_TRIANGLE)"},
+        {0x11F0, 1, 0, "target layers offset by the viewport (SET_OFFSET_RENDER_TARGET_INDEX)"},
+        {0x1354, 1, 0, "a colour key (SET_GLOBAL_COLOR_KEY)"},
+        {0x15B8, 1, 1, "writing sRGB targets without encoding (SET_SRGB_WRITE)"},
+        {0x15E4, 1, 1, "inner polygon edges (SET_EDGE_FLAG)"},
+        {0x15F4, 0xFF, 0, "SET_VERTEX_GLOBAL_BASE_OFFSET_A"},
+        {0x15F8, 0xFFFFFFFF, 0, "SET_VERTEX_GLOBAL_BASE_OFFSET_B"},
+        {0x161C, 1, 0, "a vertex id taken from an attribute (SET_VERTEX_ID_COPY)"},
+        {0x166C, 1, 0, "line stipple"},
+        {0x1688, 1, 0, "two-sided lighting"},
+        {0x168C, 1, 0, "polygon stipple"},
+        {0x1924, 1, 0, "pixel centres at integers (SET_VIEWPORT_PIXEL)"},
+        {0x1948, 1, 0, "a separate topology state (SET_PRIMITIVE_TOPOLOGY_CONTROL)"},
+        {0x197C, 1, 0, "the clip id test"},
+    };
+    for (const auto& s : kState)
+        if ((regs[s.method / 4] & s.mask) != s.inert) return std::string(s.what) + " is not supported yet";
+    return {};
 }
 
 // The multisample state of a draw. Registers: clb197.h (names below); the default sample positions,
@@ -402,9 +444,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // SET_GLOBAL_BASE_INSTANCE_INDEX (rnndb VB_INSTANCE_BASE) offsets per-instance vertex fetches
     // only (as nouveau uses it for OpenGL's base instance); the shader's instance id does not include it
     const u32 base_instance = reg(0x1438);
-    if (reg(0x1118)) return "renderer: SET_VERTEX_ID_BASE is not supported yet";
     const bool discard = !(reg(0x037C) & 1); // SET_RASTER_ENABLE false: the programs run (for their stores), nothing is drawn
-    if (reg(0x19BC) & 1) return "renderer: the depth bounds test is not supported yet";
+    if (std::string e = UnsupportedState(d.regs); !e.empty()) return "renderer: " + e;
     // ---- depth clipping and clamping. SET_VIEWPORT_Z_CLIP (0xD7C; rnndb DEPTH_CLIP_NEGATIVE_Z,
     // deko3d SetDepthMode) chooses the clip range: -w..w (OpenGL) or 0..w. SET_VIEWPORT_CLIP_CONTROL:
     // GEOMETRY_CLIP 13:11 says whether primitives are clipped in z (FRUSTUM_XYZ_CLIP 3, FRUSTUM_Z_CLIP
@@ -471,26 +512,27 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     if (!has_vertex) return "renderer: a draw without a vertex program";
     const u32 last_stage = geometry ? 4 : d.stages[3].enabled ? 3 : 1; // the last program before rasterisation
     const shader::CompiledShader* const last = d.stages[last_stage].shader.get();
-    // without a pixel program, colour targets would be left undefined; depth-only draws need none
-    if (!has_pixel && (reg(0x121C) & 0xF) && (reg(0x037C) & 1)) return "renderer: a draw with colour targets and no pixel program (the colour written is undefined)";
+    // (without a pixel program what a draw writes to colour targets is undefined: they are left as they are, and the
+    // draw is one of depth and stencil only)
     if (tess && !(d.stages[2].enabled && d.stages[3].enabled)) return "renderer: tessellation needs both tessellation programs";
     if (tess && !caps.tessellation) return "renderer: the Vulkan device has no tessellation shaders";
     if (geometry && !caps.geometry) return "renderer: the Vulkan device has no geometry shaders";
 
-    // ---- primitive type. Line loops, quads and quad strips are drawn from a 32-bit index list (below),
-    // polygons as triangle fans. Vulkan's provoking vertex for these differs from OpenGL's, so pixel
-    // programs with flat (constant) inputs are refused with them.
+    // ---- the provoking vertex, whose values flat inputs take (SET_PROVOKING_VERTEX: OpenGL's last or Direct3D's first)
+    const bool provoking_last = reg(0x1684) & 1;
+    const bool flat_inputs = has_pixel && HasFlatInputs(*d.stages[5].shader);
+    if (provoking_last && flat_inputs && !caps.provoking_vertex_last) return "renderer: flat inputs from the last vertex (the Vulkan device has no VK_EXT_provoking_vertex)";
+    // ---- primitive type. Line loops, quads, quad strips and polygons are drawn from a 32-bit index list (below) in
+    // whose primitives the provoking vertex is the one OpenGL names for the original.
     VkPrimitiveTopology topology;
-    u32 convert = 0; // 2 line loop, 7 quads, 8 quad strip
+    u32 convert = 0; // 2 line loop, 7 quads, 8 quad strip, 9 polygon
     if (!Topology(d.topology, topology)) {
         switch (d.topology) {
         case 2: topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; convert = 2; break;
-        case 7: case 8: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; convert = d.topology; break;
-        case 9: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN; break;
+        case 7: case 8: case 9: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; convert = d.topology; break;
         default: return "renderer: topology " + std::to_string(d.topology);
         }
         if (tess || geometry) return "renderer: line loops, quads or polygons with tessellation or geometry programs";
-        if (has_pixel && HasFlatInputs(*d.stages[5].shader)) return "renderer: line loops, quads or polygons with flat-shaded pixel inputs (the provoking vertex differs)";
     }
     // ---- points: the size comes from the vertex program (the 3D engine compiles SET_POINT_SIZE into it
     // when SET_ATTRIBUTE_POINT_SIZE is off); smooth points and generated texture coordinates are refused
@@ -543,20 +585,26 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         };
         auto state = [&](u32 i, VkPipelineColorBlendAttachmentState& b) -> std::string {
             b = VkPipelineColorBlendAttachmentState{};
-            b.colorWriteMask = mask(i);
-            if (!(reg(0x1360 + 4 * i) & 1)) return {};
+            b.colorWriteMask = has_pixel ? mask(i) : 0;
+            if (!(reg(0x1360 + 4 * i) & 1) || surf.colors[k].integer) return {}; // (integers are not blended: OpenGL's rule)
             b.blendEnable = VK_TRUE;
             // per target: 0x1E00 + 32 j (separate alpha, colour op/src/dst, alpha op/src/dst); otherwise the common state
             const u32 sep = per_target ? reg(0x1E00 + 32 * i) : reg(0x133C);
-            const u32 cop = per_target ? reg(0x1E04 + 32 * i) : reg(0x1340), csrc = per_target ? reg(0x1E08 + 32 * i) : reg(0x1344),
-                      cdst = per_target ? reg(0x1E0C + 32 * i) : reg(0x1348);
+            const u32 cop = per_target ? reg(0x1E04 + 32 * i) : reg(0x1340);
+            u32 csrc = per_target ? reg(0x1E08 + 32 * i) : reg(0x1344), cdst = per_target ? reg(0x1E0C + 32 * i) : reg(0x1348);
             u32 aop = per_target ? reg(0x1E10 + 32 * i) : reg(0x134C), asrc = per_target ? reg(0x1E14 + 32 * i) : reg(0x1350),
                 adst = per_target ? reg(0x1E18 + 32 * i) : reg(0x1358);
             if (!(sep & 1)) { aop = cop; asrc = csrc; adst = cdst; } // without separate alpha, alpha blends like colour
+            BothAlpha(csrc, cdst);
+            BothAlpha(asrc, adst);
             if (!BlendOp(cop, b.colorBlendOp) || !BlendOp(aop, b.alphaBlendOp)) return "blend operation " + Hex(cop) + "/" + Hex(aop);
             if (!BlendFactor(csrc, b.srcColorBlendFactor) || !BlendFactor(cdst, b.dstColorBlendFactor) ||
                 !BlendFactor(asrc, b.srcAlphaBlendFactor) || !BlendFactor(adst, b.dstAlphaBlendFactor))
-                return "blend factors " + Hex(csrc) + ", " + Hex(cdst) + ", " + Hex(asrc) + ", " + Hex(adst) + " (dual-source and D3D both-alpha factors are not supported yet)";
+                return "blend factors " + Hex(csrc) + ", " + Hex(cdst) + ", " + Hex(asrc) + ", " + Hex(adst);
+            if (Src1(b.srcColorBlendFactor) || Src1(b.dstColorBlendFactor) || Src1(b.srcAlphaBlendFactor) || Src1(b.dstAlphaBlendFactor)) { // the pixel program's second colour
+                if (!caps.dual_source_blend) return "dual-source blending (the Vulkan device has no dualSrcBlend)";
+                if (count > 1) return "dual-source blending with several colour targets (Vulkan guarantees one)";
+            }
             return {};
         };
         if (std::string e = state(k, blend[k]); !e.empty()) return "renderer: " + e;
@@ -564,8 +612,6 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         if (std::string e = state(surf.colors[k].index, other); !e.empty()) return "renderer: " + e;
         if (std::memcmp(&other, &blend[k], sizeof other) != 0)
             return "renderer: write masks or blend state that differ between list position and target number in a reordered CT_SELECT list";
-        if (blend[k].blendEnable && surf.colors[k].integer) return "renderer: blending into an integer colour target";
-        if (k == 0 && (reg(0x12EC) & 1) && surf.colors[k].integer) return "renderer: the alpha test with an integer colour target";
         if (k && std::memcmp(&blend[k], &blend[0], sizeof blend[0]) != 0 && !caps.independent_blend)
             return "renderer: different blend state per target (the Vulkan device has no independent blending)";
     }
@@ -577,15 +623,13 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         if (fn < 0x1500 || fn > 0x150F) return "renderer: logic operation " + Hex(fn);
         if (!caps.logic_op) return "renderer: logic operations (the Vulkan device has none)";
         logic_op = static_cast<VkLogicOp>(fn - 0x1500);
-        for (const ColorSurface& c : surf.colors) // Vulkan applies logic operations to integer and normalised formats only
-            if (!c.integer && (c.format == VK_FORMAT_R32G32B32A32_SFLOAT || c.format == VK_FORMAT_R16G16B16A16_SFLOAT || c.format == VK_FORMAT_R32G32_SFLOAT ||
-                               c.format == VK_FORMAT_R16G16_SFLOAT || c.format == VK_FORMAT_R32_SFLOAT || c.format == VK_FORMAT_R16_SFLOAT ||
-                               c.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || c.format == VK_FORMAT_R8G8B8A8_SRGB || c.format == VK_FORMAT_B8G8R8A8_SRGB))
-                return "renderer: a logic operation on a float or sRGB colour target";
+        // (float and sRGB targets are written as without one, in Vulkan as in OpenGL)
     }
     // ---- depth test ----
     const bool depth_test = surf.has_depth && (reg(0x12CC) & 1);  // without a depth target there is nothing to test against (assumed)
-    const bool depth_write = surf.has_depth && (reg(0x12E8) & 1);
+    const bool depth_write = surf.has_depth && (reg(0x12E8) & 1) && !(reg(0x07F8) & 1); // SET_ZT_READ_ONLY ENABLE_Z
+    const bool depth_bounds = surf.has_depth && (reg(0x19BC) & 1); // SET_DEPTH_BOUNDS_TEST: the stored depth against MIN..MAX
+    if (depth_bounds && !caps.depth_bounds) return "renderer: the depth bounds test (the Vulkan device has none)";
     VkCompareOp depth_op = VK_COMPARE_OP_ALWAYS;
     if (depth_test && !CompareOp(reg(0x130C), depth_op)) return "renderer: depth function " + Hex(reg(0x130C));
     // ---- stencil test (one-sided: the same state for both faces) ----
@@ -608,6 +652,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             sop_back.writeMask = reg(0x0F58) & 0xFF;
             sop_back.compareMask = reg(0x0F5C) & 0xFF;
         }
+        if (reg(0x07F8) & 0x10) sop.writeMask = sop_back.writeMask = 0; // SET_ZT_READ_ONLY ENABLE_STENCIL
     }
     // ---- facing: SET_FRONT_FACE (0x191C, OpenGL's CW 0x900 / CCW 0x901), culling (OGL_SET_CULL 0x1918,
     // OGL_SET_CULL_FACE 0x1920) and SET_WINDOW_ORIGIN FLIP_Y. The hardware decides facing from the
@@ -634,6 +679,42 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             default: return "renderer: OGL_SET_CULL_FACE " + Hex(reg(0x1920));
             }
         }
+    }
+
+    // ---- polygons: how they are filled (SET_FRONT/BACK_POLYGON_MODE), and their depth bias for that way of filling
+    const bool polygons = topology >= VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && topology != VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY && topology != VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY;
+    VkPolygonMode polygon_mode = VK_POLYGON_MODE_FILL;
+    if (polygons) {
+        const u32 front = reg(0x0DAC), back = reg(0x0DB0); // (0: never written)
+        const u32 mode = cull_mode == VK_CULL_MODE_FRONT_BIT ? back : front;
+        if (cull_mode == VK_CULL_MODE_NONE && front != back) return "renderer: front and back polygons filled in different ways (SET_FRONT_POLYGON_MODE, SET_BACK_POLYGON_MODE)";
+        if (mode == 0x1B00) polygon_mode = VK_POLYGON_MODE_POINT;
+        else if (mode == 0x1B01) polygon_mode = VK_POLYGON_MODE_LINE;
+        else if (mode != 0x1B02 && mode != 0) return "renderer: SET_FRONT_POLYGON_MODE " + Hex(mode);
+        if (polygon_mode != VK_POLYGON_MODE_FILL && !caps.fill_mode_non_solid) return "renderer: polygons drawn as lines or points (the Vulkan device has no fillModeNonSolid)";
+    }
+    // SET_POLY_OFFSET_POINT/LINE/FILL enable the bias for polygons drawn that way. SET_DEPTH_BIAS counts halves of the
+    // smallest step of the depth format: deko3d and nouveau both write twice the constant factor of their API.
+    const bool depth_bias = polygons && surf.has_depth && (reg(polygon_mode == VK_POLYGON_MODE_FILL ? 0x0DC8 : polygon_mode == VK_POLYGON_MODE_LINE ? 0x0DC4 : 0x0DC0) & 1);
+    const float bias_clamp = F(reg(0x187C));
+    if (depth_bias && bias_clamp != 0.0f && !caps.depth_bias_clamp) return "renderer: a depth bias clamp (the Vulkan device has no depthBiasClamp)";
+    // ---- conservative rasterisation (SET_CONSERVATIVE_RASTER)
+    const bool conservative = reg(0x1148) & 1;
+    if (conservative && !caps.conservative_raster) return "renderer: conservative rasterisation (the Vulkan device has no VK_EXT_conservative_rasterization)";
+    // ---- window clip rectangles (SET_WINDOW_CLIP_ENABLE, _TYPE, _HORIZONTAL/_VERTICAL(0..7)): draw only inside or only outside
+    std::vector<VkRect2D> windows;
+    bool windows_exclusive = false;
+    if (reg(0x194C) & 1) {
+        const u32 type = reg(0x1950) & 3;
+        if (type == 3) return "renderer: SET_WINDOW_CLIP_TYPE 3";
+        windows_exclusive = type == 1;
+        for (u32 n = 0; n < 8 && type != 2; ++n) {
+            const u32 h = reg(0x0D00 + 8 * n), v = reg(0x0D04 + 8 * n);
+            const u32 x0 = h & 0xFFFF, x1 = h >> 16, y0 = v & 0xFFFF, y1 = v >> 16;
+            if (x1 > x0 && y1 > y0) windows.push_back({{static_cast<i32>(x0), static_cast<i32>(y0)}, {x1 - x0, y1 - y0}});
+        }
+        if (type == 2 || (!windows_exclusive && windows.empty())) { ++draws_; return {}; } // CLIPALL, or inside of nothing
+        if (windows.size() > caps.max_discard_rectangles) return "renderer: " + std::to_string(windows.size()) + " window clip rectangles (the Vulkan device takes " + std::to_string(caps.max_discard_rectangles) + ")";
     }
 
     // ---- the layers (SET_RT_LAYER: the program chooses, or the register does: gpu/engines.cpp then
@@ -675,8 +756,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             vp.minDepth = std::clamp(vp.minDepth, 0.0f, 1.0f);
             vp.maxDepth = std::clamp(vp.maxDepth, 0.0f, 1.0f);
         }
-        if (!(vp.minDepth >= 0.0f && vp.minDepth <= 1.0f && vp.maxDepth >= 0.0f && vp.maxDepth <= 1.0f))
-            return "renderer: a depth range outside 0..1 is not supported yet";
+        if (!(vp.minDepth >= 0.0f && vp.minDepth <= 1.0f && vp.maxDepth >= 0.0f && vp.maxDepth <= 1.0f) &&
+            (!caps.depth_range_unrestricted || !std::isfinite(vp.minDepth) || !std::isfinite(vp.maxDepth)))
+            return "renderer: a depth range outside 0..1 (the Vulkan device has no VK_EXT_depth_range_unrestricted)";
         int x0 = 0, y0 = 0, x1 = static_cast<int>(fb_w), y1 = static_cast<int>(fb_h);
         const u32 ch = reg(0x0FF4), cv = reg(0x0FF8); // SET_SURFACE_CLIP: X 15:0, WIDTH 31:16
         x0 = std::max<int>(x0, ch & 0xFFFF); x1 = std::min<int>(x1, (ch & 0xFFFF) + (ch >> 16));
@@ -727,10 +809,10 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             st.address = (u64{reg(0x1C04 + 16 * s) & 0xFF} << 32) | reg(0x1C08 + 16 * s);
             if (reg(0x1880 + 4 * s) & 1) {
                 const u32 divisor = reg(0x1C0C + 16 * s);
-                if (divisor == 0) return "renderer: a per-instance vertex stream with divisor 0";
                 st.instance = true;
                 st.divisor = divisor;
-                st.address += (u64{base_instance} + d.instance / divisor) * st.stride;
+                // (0, which the class headers do not explain, is taken as Vulkan's: every instance reads the first element)
+                st.address += (u64{base_instance} + (divisor ? d.instance / divisor : 0)) * st.stride;
             }
             st.limit = (u64{reg(0x1F00 + 8 * s) & 0xFF} << 32) | reg(0x1F04 + 8 * s);
         }
@@ -739,22 +821,24 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     }
     // ---- indices (indexed draws): read here, so that the vertex streams are read up to the largest index ----
     std::vector<u8> indices;
-    bool restart = false;
-    const i32 base_vertex = static_cast<i32>(reg(0x1434)); // SET_GLOBAL_BASE_VERTEX_INDEX
-    u64 last_vertex = d.vertex_count ? u64{d.first_vertex} + d.vertex_count - 1 : 0;
+    bool restart = false; // Vulkan's: an index of all ones cuts a strip
+    bool cuts = false;    // the guest's where Vulkan's does not do: any index (SET_DA_PRIMITIVE_RESTART_INDEX) in any topology
+    const u32 cut_index = reg(0x1648);
+    // SET_GLOBAL_BASE_VERTEX_INDEX is added to every index. (To the vertices of a non-indexed draw too: assumed;
+    // deko3d and nouveau both take care to reset it for those.)
+    const i32 base_vertex = static_cast<i32>(reg(0x1434));
+    u64 last_vertex = 0;
     const StreamCache::Indices* kept_indices = nullptr;
     VkBuffer kept_index_buffer = VK_NULL_HANDLE;
     if (d.indexed) {
         if (d.index_size != 1 && d.index_size != 2 && d.index_size != 4) return "renderer: index size " + std::to_string(d.index_size);
-        if ((reg(0x1644) & 1) && d.inline_indices) return "renderer: primitive restart with inline indices is not supported yet";
-        if (reg(0x1644) & 1) { // SET_DA_PRIMITIVE_RESTART
+        const u32 all_ones = d.index_size == 4 ? 0xFFFFFFFFu : (1u << (8 * d.index_size)) - 1;
+        if ((reg(0x1644) & 1) && cut_index <= all_ones) { // (narrow indices never equal a wider restart index)
             const bool strip = topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
                                topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN || topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY ||
                                topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
-            const u32 all_ones = d.index_size == 4 ? 0xFFFFFFFFu : (1u << (8 * d.index_size)) - 1;
-            if (!strip) return "renderer: primitive restart with list topologies is not supported yet";
-            if (reg(0x1648) != all_ones) return "renderer: primitive restart index " + Hex(reg(0x1648)) + " (only all ones is supported yet)";
-            restart = true;
+            restart = strip && !convert && cut_index == all_ones;
+            cuts = !restart; // done to the indices below
         }
         if (d.inline_indices) { // DRAW_INLINE_INDEX*: the indices came in the pushbuffer
             if (d.index_size != 4 || d.inline_indices->size() != d.vertex_count) return "renderer: inline index count";
@@ -765,17 +849,16 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             if (bytes > (64u << 20)) return "renderer: more than 64 MiB of indices";
             if (bytes && (start < d.index_address || start + bytes - 1 > d.index_limit))
                 return "renderer: indices past the index buffer's limit (SET_INDEX_BUFFER_C/D)";
-            if (!convert) kept_indices = streams_.Find(as, start, bytes, d.index_size, restart);
+            if (!convert && !cuts) kept_indices = streams_.Find(as, start, bytes, d.index_size, restart);
             if (!kept_indices) indices.resize(bytes);
             if (bytes && !kept_indices && !as.Read(start, indices.data(), bytes)) return "renderer: the index buffer is in unmapped GPU memory";
         }
-        const u32 restart_value = d.index_size == 4 ? 0xFFFFFFFFu : (1u << (8 * d.index_size)) - 1;
         i64 lo = INT64_MAX, hi = -1;
         if (kept_indices) { lo = kept_indices->lo; hi = kept_indices->hi; kept_index_buffer = kept_indices->buffer.buffer; }
         for (u32 i = 0; i < d.vertex_count && !kept_indices; ++i) {
             u32 v = 0;
             std::memcpy(&v, &indices[u64{i} * d.index_size], d.index_size);
-            if (restart && v == restart_value) continue;
+            if ((restart || cuts) && v == cut_index) continue;
             lo = std::min<i64>(lo, v);
             hi = std::max<i64>(hi, v);
         }
@@ -789,18 +872,20 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             }
             indices.swap(wide);
         }
-        if (!kept_indices && !convert && !d.inline_indices && d.vertex_count)
+        if (!kept_indices && !convert && !cuts && !d.inline_indices && d.vertex_count)
             streams_.Keep(as, d.index_address + u64{d.first_vertex} * d.index_size, u64{d.vertex_count} * d.index_size, d.index_size, restart, indices, lo, hi);
-    } else if (base_vertex) {
-        // a vertex array with a base vertex: whether the GPU adds it to the vertex index is not confirmed
-        return "renderer: SET_GLOBAL_BASE_VERTEX_INDEX with a non-indexed draw is not supported yet";
+    } else {
+        const i64 from = i64{d.first_vertex} + base_vertex;
+        if (from < 0 || from + d.vertex_count > 0xFFFFFFFFll) return "renderer: a negative vertex index (first vertex + base vertex)";
+        if (d.vertex_count) last_vertex = static_cast<u64>(from) + d.vertex_count - 1;
     }
-    // ---- line loops, quads and quad strips: a 32-bit index list in Vulkan's primitives ----
+    // ---- line loops, quads, quad strips and polygons, and cuts that Vulkan does not make: a 32-bit index list ----
     bool indexed = d.indexed;
     u32 index_size = d.index_size == 1 ? 2 : d.index_size; // (8-bit indices were widened above)
-    u32 draw_count = d.vertex_count, first = d.first_vertex;
-    if (convert) {
-        if (restart) return "renderer: primitive restart with line loops, quads or quad strips is not supported yet";
+    u32 draw_count = d.vertex_count;
+    u64 guest_vertices = 0, guest_primitives = 0; // (of converted ones, for the counters)
+    const u32 first = d.first_vertex + static_cast<u32>(base_vertex); // (of a non-indexed draw)
+    if (convert || cuts) {
         std::vector<u32> src(d.vertex_count), out;
         for (u32 i = 0; i < d.vertex_count; ++i) {
             if (!indexed) { src[i] = d.first_vertex + i; continue; }
@@ -808,22 +893,58 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             std::memcpy(&v, &indices[u64{i} * index_size], index_size);
             src[i] = v;
         }
-        const u32 n = d.vertex_count;
-        if (convert == 2 && n >= 2) { // the strip, closed by the first vertex
-            out = src;
-            out.push_back(src[0]);
-        } else if (convert == 7) { // quad (a, b, c, e): triangles (a, b, c) and (a, c, e), the quad's winding
-            for (u32 q = 0; q + 3 < n; q += 4) out.insert(out.end(), {src[q], src[q + 1], src[q + 2], src[q], src[q + 2], src[q + 3]});
-        } else if (convert == 8) { // quad k of the strip has the outline 2k, 2k+1, 2k+3, 2k+2
-            for (u32 q = 0; q + 3 < n; q += 2) out.insert(out.end(), {src[q], src[q + 1], src[q + 3], src[q], src[q + 3], src[q + 2]});
+        // vertices to a primitive of a list; 0: a strip or fan, whose pieces Vulkan cuts at an index of all ones
+        u32 list = 0;
+        switch (topology) {
+        case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: list = 1; break;
+        case VK_PRIMITIVE_TOPOLOGY_LINE_LIST: list = 2; break;
+        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: list = 3; break;
+        case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY: list = 4; break;
+        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY: list = 6; break;
+        case VK_PRIMITIVE_TOPOLOGY_PATCH_LIST: list = patch_points; break;
+        default: break;
         }
+        out.reserve(src.size() * 2);
+        const auto piece = [&](const u32* s, u32 n) {
+            guest_vertices += n;
+            guest_primitives += convert == 2 ? (n >= 2 ? n : 0) : convert == 7 ? n / 4 : convert == 8 ? (n >= 4 ? (n - 2) / 2 : 0) : convert == 9 ? n >= 3 : 0;
+            const auto triangle = [&](u32 v0, u32 v1, u32 v2) { out.insert(out.end(), {v0, v1, v2}); };
+            if (convert == 7) { // quad (a, b, c, e), its winding: a is the first vertex and e the last
+                for (u32 q = 0; q + 3 < n; q += 4) {
+                    const u32 va = s[q], vb = s[q + 1], vc = s[q + 2], ve = s[q + 3];
+                    if (provoking_last) { triangle(va, vb, ve); triangle(vb, vc, ve); } else { triangle(va, vb, vc); triangle(va, vc, ve); }
+                }
+            } else if (convert == 8) { // quad k of the strip has the outline 2k, 2k+1, 2k+3, 2k+2: 2k is first, 2k+3 last
+                for (u32 q = 0; q + 3 < n; q += 2) {
+                    const u32 va = s[q], vb = s[q + 1], vc = s[q + 3], ve = s[q + 2];
+                    triangle(va, vb, vc);
+                    if (provoking_last) triangle(ve, va, vc); else triangle(va, vc, ve);
+                }
+            } else if (convert == 9) { // polygon: its first vertex gives the value, always
+                for (u32 q = 1; q + 1 < n; ++q) { if (provoking_last) triangle(s[q], s[q + 1], s[0]); else triangle(s[0], s[q], s[q + 1]); }
+            } else if (list) {
+                out.insert(out.end(), s, s + n / list * list);
+            } else if (n && (convert != 2 || n >= 2)) { // a strip or fan; a loop is a strip closed by its first vertex
+                if (!out.empty()) out.push_back(0xFFFFFFFFu);
+                out.insert(out.end(), s, s + n);
+                if (convert == 2) out.push_back(s[0]);
+            }
+        };
+        u32 from = 0;
+        for (u32 i = 0; i <= d.vertex_count; ++i)
+            if (i == d.vertex_count || (cuts && src[i] == cut_index)) { piece(src.data() + from, i - from); from = i + 1; }
+        restart = !list && cuts;
         indices.resize(out.size() * 4);
         if (!out.empty()) std::memcpy(indices.data(), out.data(), indices.size());
         indexed = true;
         index_size = 4;
         draw_count = static_cast<u32>(out.size());
-        first = 0;
     }
+    // What a vertex program reads as its vertex id: the index plus SET_VERTEX_ID_BASE (deko3d sets that to the base
+    // vertex, so that gl_VertexID includes it as OpenGL wants); without indices it counts from the first vertex if
+    // SET_DA_OUTPUT VERTEX_ID_USES_ARRAY_START, else from 0 (rnndb VERTEX_ID_GEN_MODE). Vulkan's vertex index has the
+    // base or first vertex in it: the program gets the difference.
+    const i32 vertex_id_offset = static_cast<i32>(reg(0x1118)) - base_vertex - (d.indexed || (reg(0x164C) & 0x1000) ? 0 : static_cast<i32>(d.first_vertex));
     if (d.instance_count > 1 && d.instance) return "renderer: several instances that do not start at 0"; // (the engine never asks)
     std::vector<VkVertexInputBindingDescription> bindings;
     VkDeviceSize vertex_bytes = 0;
@@ -913,6 +1034,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             key.push_back(u64{static_cast<u32>(o->failOp)} | u64{static_cast<u32>(o->passOp)} << 8 | u64{static_cast<u32>(o->depthFailOp)} << 16 |
                           u64{static_cast<u32>(o->compareOp)} << 24 | u64{o->compareMask} << 32 | u64{o->writeMask} << 40 | u64{o->reference} << 48);
     }
+    // (without flat inputs the provoking vertex is not seen, except by transform feedback)
+    const bool last_mode = provoking_last && caps.provoking_vertex_last;
+    key.push_back(u64{depth_bounds} | u64{depth_bias} << 1 | u64{static_cast<u32>(polygon_mode)} << 2 | u64{last_mode} << 4 | u64{conservative} << 5 | u64{windows_exclusive} << 6 | u64{windows.size()} << 8);
     key.push_back(u64{static_cast<u32>(front_face)} | u64{cull_mode} << 8 | u64{depth_clamp} << 16 | u64{negative_one_to_one} << 17 | u64{smooth_lines} << 18 | u64{discard} << 19);
     key.push_back(u64{msaa.samples} | u64{msaa.alpha_to_coverage} << 8 | u64{msaa.alpha_to_one} << 9 | u64{msaa.custom_positions} << 10 | u64{msaa.mask} << 32);
     key.push_back(std::bit_cast<u32>(msaa.min_shading));
@@ -937,6 +1061,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         pl.setLayoutCount = 1;
         pl.pSetLayouts = &p.set_layout;
+        const VkPushConstantRange vertex_id{VK_SHADER_STAGE_VERTEX_BIT, 0, 4};
+        pl.pushConstantRangeCount = 1;
+        pl.pPushConstantRanges = &vertex_id;
         if (VkResult r = f.vkCreatePipelineLayout(device, &pl, nullptr, &p.layout); r) return fail("vkCreatePipelineLayout", r);
 
         p.render_pass = RenderPass(surf, why_rp);
@@ -975,13 +1102,20 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
         rs.depthClampEnable = depth_clamp;
         rs.rasterizerDiscardEnable = discard;
-        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.polygonMode = polygon_mode;
+        rs.depthBiasEnable = depth_bias; // (the values are dynamic)
         rs.cullMode = cull_mode;
         rs.frontFace = front_face;
         rs.lineWidth = line_width;
         VkPipelineRasterizationLineStateCreateInfoEXT line_ci{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT};
         line_ci.lineRasterizationMode = VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_EXT;
         if (smooth_lines) rs.pNext = &line_ci;
+        VkPipelineRasterizationProvokingVertexStateCreateInfoEXT provoking_ci{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT};
+        provoking_ci.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+        if (last_mode) { provoking_ci.pNext = rs.pNext; rs.pNext = &provoking_ci; }
+        VkPipelineRasterizationConservativeStateCreateInfoEXT conservative_ci{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT};
+        conservative_ci.conservativeRasterizationMode = VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT;
+        if (conservative) { conservative_ci.pNext = rs.pNext; rs.pNext = &conservative_ci; }
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
         ms.rasterizationSamples = static_cast<VkSampleCountFlagBits>(msaa.samples);
         ms.sampleShadingEnable = msaa.min_shading > 0.0f;
@@ -1000,6 +1134,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         dss.depthWriteEnable = depth_write;
         dss.depthCompareOp = depth_op;
         dss.stencilTestEnable = stencil_test;
+        dss.depthBoundsTestEnable = depth_bounds; // (the values are dynamic)
         dss.front = sop;
         dss.back = sop_back;
         VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
@@ -1007,11 +1142,18 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         cb.pAttachments = blend.data();
         cb.logicOpEnable = logic;
         cb.logicOp = logic_op;
-        const VkDynamicState dyn[3] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+        std::vector<VkDynamicState> dyn{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+        if (depth_bias) dyn.push_back(VK_DYNAMIC_STATE_DEPTH_BIAS);
+        if (depth_bounds) dyn.push_back(VK_DYNAMIC_STATE_DEPTH_BOUNDS);
+        VkPipelineDiscardRectangleStateCreateInfoEXT windows_ci{VK_STRUCTURE_TYPE_PIPELINE_DISCARD_RECTANGLE_STATE_CREATE_INFO_EXT};
+        windows_ci.discardRectangleMode = windows_exclusive ? VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT : VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT;
+        windows_ci.discardRectangleCount = static_cast<u32>(windows.size());
+        if (!windows.empty()) dyn.push_back(VK_DYNAMIC_STATE_DISCARD_RECTANGLE_EXT);
         VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-        ds.dynamicStateCount = 3;
-        ds.pDynamicStates = dyn;
+        ds.dynamicStateCount = static_cast<u32>(dyn.size());
+        ds.pDynamicStates = dyn.data();
         VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        if (!windows.empty()) gi.pNext = &windows_ci;
         gi.stageCount = static_cast<u32>(stages.size());
         gi.pStages = stages.data();
         gi.pVertexInputState = &vi;
@@ -1056,11 +1198,11 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             if (!st.used || st.kept) continue;
             // bytes past SET_VERTEX_STREAM_LIMIT are not read (they stay zero: what the GPU returns there is not confirmed)
             const u64 avail = st.limit >= st.address ? st.limit - st.address + 1 : 0;
-            if (st.instance && d.instance_count > 1 && st.divisor > 1) { // each element for `divisor` instances
+            if (st.instance && d.instance_count > 1 && st.divisor != 1) { // each element for `divisor` instances
                 for (u32 k = 0; k < d.instance_count; ++k) {
                     u8* const to = static_cast<u8*>(vertices.map) + st.offset + u64{k} * st.stride;
-                    const u64 at = u64{k / st.divisor} * st.stride, m = at < avail ? std::min<u64>(st.element, avail - at) : 0;
-                    if (k % st.divisor) { if (st.stride) std::memcpy(to, to - st.stride, st.element); }
+                    const u64 at = st.divisor ? u64{k / st.divisor} * st.stride : 0, m = at < avail ? std::min<u64>(st.element, avail - at) : 0;
+                    if (st.divisor ? k % st.divisor : k) { if (st.stride) std::memcpy(to, to - st.stride, st.element); }
                     else if (m && !as.Read(st.address + at, to, m)) return fail("vertex stream " + std::to_string(s) + " is in unmapped GPU memory");
                 }
                 continue;
@@ -1165,10 +1307,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     queries.tess = tess;
     queries.geometry = geometry;
     if (convert) { // drawn as other primitives: the guest's own numbers
-        const u64 n = d.vertex_count;
         queries.exact_input = true;
-        queries.vertices = n;
-        queries.primitives = convert == 2 ? (n >= 2 ? n : 0) : convert == 7 ? n / 4 : n >= 4 ? (n - 2) / 2 : 0;
+        queries.vertices = guest_vertices;
+        queries.primitives = guest_primitives;
     }
 
     // ---- record: upload, draw, read back ----
@@ -1199,6 +1340,14 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             f.vkCmdSetScissor(cmd, 0, viewport_count, scissors.data());
             const float constants[4] = {F(reg(0x131C)), F(reg(0x1320)), F(reg(0x1324)), F(reg(0x1328))}; // SET_BLEND_CONST_*
             f.vkCmdSetBlendConstants(cmd, constants);
+            if (depth_bias) f.vkCmdSetDepthBias(cmd, F(reg(0x15BC)) / 2.0f, bias_clamp, F(reg(0x156C)));
+            if (depth_bounds) {
+                float lo = F(reg(0x0F9C)), hi = F(reg(0x0FA0)); // SET_DEPTH_BOUNDS_MIN, _MAX
+                if (!caps.depth_range_unrestricted) { lo = std::clamp(lo, 0.0f, 1.0f); hi = std::clamp(hi, 0.0f, 1.0f); }
+                f.vkCmdSetDepthBounds(cmd, lo, hi);
+            }
+            if (!windows.empty()) dev_.set_discard_rectangles()(cmd, 0, static_cast<u32>(windows.size()), windows.data());
+            if (d.stages[1].shader->reads_vertex_id) f.vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 4, &vertex_id_offset);
             if (feedback_on) {
                 for (u32 b = 0; b < 4; ++b) {
                     const VkDeviceSize zero = 0;
