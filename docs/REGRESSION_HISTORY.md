@@ -1033,6 +1033,19 @@ guard is now 20 thousand million with a host thread per core; the test's time li
 3. **Tested:** guest programs `kernel_test` (72 checks) and `smp_test` (20), interpreter and JIT; shader tests.
 4. **Recognise it:** the log names the call or the shader instruction as not supported.
 
+## Independent engine (engine/nexus): Mesa's OpenGL, deko3d and SDL2 programs (23 Dec 2026)
+1. **How it was found:** the CI job `nexus-homebrew` builds all of devkitPro's `switch-examples` with devkitPro's own toolchain and
+   runs them. Every program that used the GPU stopped, or drew wrong colours.
+2. **Problems and fixes:**
+   - SET_OBJECT was refused for classes that a program had not allocated; libnx allocates the 3D class only and binds them all.
+     `gpu/command_processor.cpp`.
+   - The start values of the 3D class were incomplete: a pixel program read the vertex program's constants, so lit objects came out in
+     one flat green. `gpu/start_values.inc`.
+   - `SET_SINGLE_CT_WRITE_CONTROL` (one write mask for all targets) was left out. `gpu/vk/renderer.cpp`.
+3. **Tested:** all of them run to their end on a software driver; the number of colours of each picture is printed. The pictures were
+   not compared with a console's. Regression: `test_gpu_draw`, `test_gpu_cp`, and the job itself.
+4. **Known:** `deko_console` fills rectangles through triangles (SET_FILL_VIA_TRIANGLE), which is left out and told.
+
 ## Independent engine (engine/nexus): programs built with the console's homebrew library (23 Dec 2026)
 1. **How it was found:** 45 of the example programs of libnx (devkitPro's `switch-examples`, commit 6697868), which NEXUS did not
    write, were built with a libnx compiled by clang and run. At first none got past its start. The project's own guest

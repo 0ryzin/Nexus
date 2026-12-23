@@ -23,6 +23,8 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   stopping it. Found by reading; checked with test programs only.
 - **Games packed with newer development kits, and games delivered together with an update,** can be opened by NEXUS's own engine.
   Checked with made-up archives.
+- **OpenGL, deko3d and SDL2 homebrew draws on NEXUS's own engine.** All 3D example programs of the usual toolkit stopped before, and
+  lit objects had wrong colours. Checked on a software renderer, not on a graphics card.
 - **Homebrew made with the usual toolkit runs on NEXUS's own engine.** The toolkit's own example programs stopped at once before; 43 of 45
   tried now run to their end. The same faults would have stopped nearly every game. Checked on a software renderer.
 - **A game no longer takes all of its memory from the computer at the start** on NEXUS's own engine, only what it uses.

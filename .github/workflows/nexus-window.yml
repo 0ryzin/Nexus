@@ -81,7 +81,7 @@ jobs:
           $env:PATH = "$llvm;$env:PATH"
           python -m pip install --quiet cryptography # (makes the test's packaged game)
           if ($LASTEXITCODE) { exit 1 }
-          cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl
+          cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl "-DPython3_EXECUTABLE=$((Get-Command python).Source)"
           if ($LASTEXITCODE) { exit 1 }
           cmake --build build --target nexus_engine guest_programs guest_game_nsp
           if ($LASTEXITCODE) { exit 1 }

@@ -669,11 +669,15 @@ applies the rule; they cannot show that the rule is the hardware's.
 
 ## Start values (since 23 Dec 2026)
 
-The console's driver does not write every register before a game draws, and what a new channel holds is not documented.
-`Maxwell3D`'s constructor sets what drivers were found to count on: deko3d (what it draws right without writing) and the
-values in docs/research/GPU_FACTS.md. In short: the rasteriser on, all colour components written, each output to its own
-target, blending add/one/zero, stencil keep and always, depth always, clockwise front faces, filled polygons, points and
-lines one pixel wide, inactive attributes, the layer chosen by the program, sRGB targets encoded. Everything else is zero.
+The console's driver does not write every register before a game draws; it counts on what a new channel holds. `Maxwell3D`'s
+constructor sets that from three sources, the later ones first where they differ:
+1. `gpu/start_values.inc`: the list with which the Linux driver nouveau starts Maxwell chips (`ctxgm107.c`, MIT). Mesa's OpenGL
+   for the Switch counts on it: it never writes, for example, that each stage reads a constant buffer group of its own.
+2. What deko3d draws right without ever writing.
+3. What games were found to count on (docs/research/GPU_FACTS.md): the rasteriser on, all colour components written, blending
+   add/one/zero, stencil keep and always, depth always, filled polygons, points and lines one pixel wide, the layer chosen by the
+   program, sRGB targets encoded.
+Left out of the first: surfaces, and `SET_CLEAR_SURFACE_CONTROL` (0x1010 there: clears stay inside the first viewport's clip).
 
 A register that no source names is kept and told once (`Gpu::on_unknown`): it appears in the game's report.
 
