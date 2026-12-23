@@ -171,6 +171,56 @@ inline std::vector<unsigned char> Geometry() {
     a.Exit();
     return Bytes(h, a);
 }
+inline u64 AldV(u32 rd, u32 addr, u32 words, u32 vreg, bool out = false) { return Top(0xefd8) | rd | (u64{0xFF} << 8) | (u64{addr} << 20) | (u64{words - 1} << 47) | (u64{vreg} << 39) | (u64{out} << 32) | kPT; }
+// Tessellation control program for patches of three vertices: each thread copies its own vertex's position and output 0.
+// The stores name no vertex (RZ), which means the thread's own. Levels: 2, 3 and 5 at the sides, 4 inside.
+inline std::vector<unsigned char> TessControl() {
+    Header h;
+    h.Set(0, 5, 1); h.Set(5, 5, 3); h.Set(10, 4, 2);
+    h.Set(88, 8, 3);
+    h.Set(192 - 4, 4, 0xF); h.Set(192, 4, 0xF); h.Set(428, 4, 0xF); h.Set(432, 4, 0xF);
+    shader_asm::Asm a;
+    a.Emit(Top(0xf0c8) | 0 | (u64{0x11} << 20) | kPT); // S2R r0 = the thread's number
+    a.Emit(Top(0xefd0) | 0 | (u64{0} << 8) | kPT);     // ISBERD r0 = r0
+    a.Emit(AldV(4, 0x70, 4, 0));
+    a.Emit(AldV(8, 0x80, 4, 0));
+    a.Emit(Ast(4, 0x70, 4));
+    a.Emit(Ast(8, 0x80, 4));
+    const u32 levels[4] = {0x40000000, 0x40400000, 0x40A00000, 0x40800000}; // 2, 3, 5, 4
+    for (u32 k = 0; k < 4; ++k) a.Mov32i(12 + k, levels[k]);
+    a.Emit(Ast(12, 0x000, 3) | (u64{1} << 31));
+    a.Emit(Ast(15, 0x010, 1) | (u64{1} << 31));
+    a.Exit();
+    return Bytes(h, a);
+}
+// Tessellation evaluation program: position and output 0 weighted by the place in the triangle, so the picture is that
+// of the triangle drawn as it is.
+inline std::vector<unsigned char> TessEvaluation() {
+    Header h;
+    h.Set(0, 5, 1); h.Set(5, 5, 3); h.Set(10, 4, 3);
+    h.Set(192 - 4, 4, 0xF); h.Set(192, 4, 0xF); h.Set(428, 4, 0xF); h.Set(432, 4, 0xF);
+    shader_asm::Asm a;
+    auto ffma = [&](u32 rd, u32 ra, u32 rb, u32 rc) { a.Emit(Top(0x59a0) | rd | (u64{ra} << 8) | (u64{rb} << 20) | (u64{rc} << 39) | kPT); };
+    a.Emit(Top(0xf0c8) | 0 | kPT);                     // S2R r0 = the lane
+    a.Emit(AldV(20, 0x2F0, 2, 0, true));               // u, v in r20, r21
+    a.Mov32i(1, 0x3F800000);
+    a.Mov32i(2, 0xBF800000);
+    ffma(22, 20, 2, 1);                                // r22 = 1 - u - v
+    ffma(22, 21, 2, 22);
+    for (u32 c = 0; c < 8; ++c) a.Mov32i(8 + c, 0);
+    for (u32 k = 0; k < 3; ++k) {
+        a.Mov32i(3, k);
+        a.Emit(Top(0xefd0) | 3 | (u64{3} << 8) | kPT); // ISBERD r3 = r3
+        a.Emit(AldV(4, 0x70, 4, 3));
+        for (u32 c = 0; c < 4; ++c) ffma(8 + c, 4 + c, 20 + k, 8 + c);
+        a.Emit(AldV(4, 0x80, 4, 3));
+        for (u32 c = 0; c < 4; ++c) ffma(12 + c, 4 + c, 20 + k, 12 + c);
+    }
+    a.Emit(Ast(8, 0x70, 4));
+    a.Emit(Ast(12, 0x80, 4));
+    a.Exit();
+    return Bytes(h, a);
+}
 // Pixel program sampling texture handle 3 (2D) at input 0's x, y: colour 0 = the texel.
 inline std::vector<unsigned char> PixelWithTexture() {
     Header h;

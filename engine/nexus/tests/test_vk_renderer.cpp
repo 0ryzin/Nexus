@@ -3564,6 +3564,36 @@ int main(int argc, char** argv) {
             CHECK(ok ? px[0] == 5 * 17 && px[1] == 10 * 17 : gap.find("G4R4") != std::string::npos, "G4R4: %d %d %s", px[0], px[1], gap.c_str());
         }
     }
+    // Tessellation: the triangle cut into smaller ones, which together give the triangle's own picture; the control
+    // program's stores name no vertex. Two of the three spacings change the cut and not the picture.
+    if (!dev->caps().tessellation) std::printf("tessellation: the device has none\n");
+    else for (u32 spacing = 0; spacing < 3; ++spacing) {
+        Rig r(&renderer);
+        r.Setup(colours, 1.0f);
+        const auto control = shader_programs::TessControl(), evaluation = shader_programs::TessEvaluation();
+        r.Put(kRegion + 0x800, control.data(), control.size());
+        r.Put(kRegion + 0x1000, evaluation.data(), evaluation.size());
+        r.Inc(0x2000 + 2 * 64, {1u | (2u << 4)}); r.Inc(0x2004 + 2 * 64, {0x800});
+        r.Inc(0x2000 + 3 * 64, {1u | (3u << 4)}); r.Inc(0x2004 + 3 * 64, {0x1000});
+        r.Inc(0x0320, {1u | (spacing << 4) | (2u << 8)});   // triangles
+        r.Inc(0x0DCC, {3});                                 // patches of three vertices
+        r.Target(0xD5, true, kW * 4);
+        r.Put(kTarget, std::vector<u8>(kW * kH * 4, 0).data(), kW * kH * 4);
+        r.Inc(0x1618, {14}); r.Inc(0xD74, {0}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0});
+        CHECK(r.Submit(gap), "tessellated draw: %s", gap.c_str());
+        std::vector<u8> px(kW * kH * 4);
+        r.Get(kTarget, px.data(), px.size());
+        int bad = 0;
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) {
+                float e[3];
+                Expected(colours, x, y, e);
+                const u8* p = &px[(y * kW + x) * 4];
+                for (int c = 0; c < 3; ++c) if (std::abs(p[c] - e[c] * 255.0f) > 2.0f) { ++bad; break; }
+                if (p[3] != 255) ++bad;
+            }
+        CHECK(bad == 0, "tessellation, spacing %u: %d pixels differ", spacing, bad);
+    }
     if (g_shaders) {
         const size_t made = renderer.pipeline_cache().made_in_draws();
         if (g_prebuilt) CHECK(made <= 2, "%zu pipelines were made at a draw though all were known", made); // (a test with a shader cache of its own)
