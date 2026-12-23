@@ -44,7 +44,7 @@ VkFormat ColorTargetFormat(u32 nv) {
     case 0xE4: return VK_FORMAT_R32_UINT;
     case 0xE5: return VK_FORMAT_R32_SFLOAT;
     case 0xE8: return VK_FORMAT_R5G6B5_UNORM_PACK16;
-    case 0xE9: case 0xF8: return VK_FORMAT_A1R5G5B5_UNORM_PACK16;
+    case 0xE9: case 0xF8: case 0xFB: case 0xFC: return VK_FORMAT_A1R5G5B5_UNORM_PACK16;
     case 0xEA: return VK_FORMAT_R8G8_UNORM;          // G8R8: R in the low byte
     case 0xEB: return VK_FORMAT_R8G8_SNORM;
     case 0xEC: return VK_FORMAT_R8G8_SINT;
@@ -58,7 +58,7 @@ VkFormat ColorTargetFormat(u32 nv) {
     case 0xF4: return VK_FORMAT_R8_SNORM;
     case 0xF5: return VK_FORMAT_R8_SINT;
     case 0xF6: return VK_FORMAT_R8_UINT;
-    // Not mapped: 15-bit colours with a constant in the unused bit (Z1, O1). Z8 and O8 leave the byte as it is, as X8.
+    // (Z8, O8, Z1 and O1, which have a constant there, leave the unused bits as they are, as X8 and X1.)
     default: return VK_FORMAT_UNDEFINED;
     }
 }
