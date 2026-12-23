@@ -37,4 +37,17 @@ def focus(w):
     X.XSetInputFocus(dpy, w, 2, 0); X.XSync(dpy, 0)
 def windows(pid=0): return children(root)
 def origin(w): return 0, 0 # (without a window manager)
+def grab(): # the screen: width, height, four bytes for each pixel (blue, green, red, -)
+    w, h = size(root)
+    return w, h, subprocess.run("import -window root ppm:- | convert ppm:- -depth 8 bgra:-", shell=True, capture_output=True).stdout
+def memory(pid): # MB of the process and of those that it started
+    total, parent = {}, {}
+    for p in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            s = dict(l.split(":\t", 1) for l in open(f"/proc/{p}/status").read().splitlines() if ":\t" in l)
+            parent[int(p)] = int(s["PPid"]); total[int(p)] = int(s.get("VmRSS", "0 kB").split()[0]) // 1024
+        except (OSError, ValueError, KeyError): pass
+    mine = {pid}
+    for _ in range(6): mine |= {p for p, q in parent.items() if q in mine}
+    return sum(total[p] for p in mine if p in total)
 def screenshot(path): subprocess.run(["import", "-window", "root", path])
