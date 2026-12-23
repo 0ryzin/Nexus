@@ -390,6 +390,18 @@ int main() {
             if (const char* dir = std::getenv("NEXUS_SPIRV_OUT"))
                 if (FILE* f = std::fopen((std::string(dir) + "/graphics_tess_control.spv").c_str(), "wb")) { std::fwrite(r.words.data(), 4, r.words.size(), f); std::fclose(f); }
         }
+        { // a store that names no vertex (RZ) writes the thread's own
+            Asm c;
+            c.Mov32i(4, B(5.0f));
+            c.Emit(ast(4, 0x80, 1, 0xFF, false));
+            c.Emit(ald(5, 0x80, 1, 0xFF, false, true));
+            c.Exit();
+            ir::Program pc = Build(c, h);
+            ir::ThreadState s;
+            s.special = [](u32 sr) { return sr == 0x11 ? 2u : 0u; };
+            CHECK(pc.Translated() && ir::Run(pc, s) == ir::RunResult::Exit && s.vertex_outputs.size() == 1 && s.vertex_outputs[(u64{2} << 32) | 0x80] == B(5.0f) && s.r[5] == B(5.0f),
+                  "a control store without a vertex writes the thread's own");
+        }
         // evaluation: tessellation coordinate (u, v) through the lane id, vertex 0's position, patch attribute 0.x
         Asm e;
         e.Emit((u64{0xf0c8} << 48) | 0 | (u64{0x00} << 20) | PT); // S2R r0 = lane id

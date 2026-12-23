@@ -59,6 +59,9 @@ struct GraphicBuffer {
     std::vector<u8> ints;
     template <typename T> T At(size_t off) const { T v{}; if (off + sizeof(T) <= ints.size()) std::memcpy(&v, ints.data() + off, sizeof v); return v; }
     u32 nvmap_id() const { return At<u32>(0x04); }
+    // The pixel format as the memory's own description has it: libnx gives none (0) outside of it once a window
+    // has been used before, and deko3d's programs that open one after another do that.
+    u32 pixel_format() const { const u32 f = At<u32>(0x1C); return f ? f : format; }
     u32 total_size() const { return At<u32>(0x28); }
     // plane 0 (NvSurface at word offset 0x34)
     u32 plane_width() const { return At<u32>(0x34 + 0x00); }
@@ -199,7 +202,7 @@ struct ViState {
         f.height = s.buffer.plane_height();
         f.stride = s.buffer.stride;
         f.pitch = s.buffer.pitch();
-        f.format = s.buffer.format;
+        f.format = s.buffer.pixel_format();
         f.color_format = s.buffer.color_format();
         f.layout = s.buffer.layout();
         f.block_height_log2 = s.buffer.block_height_log2();
