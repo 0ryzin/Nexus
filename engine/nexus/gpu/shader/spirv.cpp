@@ -1031,6 +1031,15 @@ public:
         }
         return DeclareOutputs(error);
     }
+    // Whether a program's generic attributes use the place that a fixed one gets.
+    template <typename Set> static bool Taken(const Set& all, u32 fixed) {
+        for (const auto& x : all) {
+            u32 a;
+            if constexpr (std::is_same_v<std::decay_t<decltype(x)>, u32>) a = x; else a = x.first;
+            if (!(a & ir::kPatchKey) && GenericAttribute(a & 0xFFFF) && VaryingLocation(a & 0xFFFF) == VaryingLocation(fixed)) return true;
+        }
+        return false;
+    }
     bool DeclareOutputs(std::string& error) {
         Module& m = m_;
         const bool gs = stage_ == SpirvStage::Geometry;
@@ -1052,8 +1061,9 @@ public:
                 if (!gs) viewport_index_layer_ = true;
                 else if (addr == 0x68) caps_.insert(CapMultiViewport);
             }
-            else if (addr >= 0x80 && addr < 0x280) {
-                const u32 slot = (addr - 0x80) / 16, comp = (addr % 16) / 4;
+            else if (Varying(addr)) {
+                const u32 slot = VaryingLocation(addr), comp = (addr % 16) / 4;
+                if (FixedAttribute(addr) && Taken(p_.outputs, addr)) { error = "OpenGL's fixed attributes beside generic ones in the same places"; return false; }
                 out_var_[addr] = Var(ScOutput, m.F32(), {{DecLocation, slot}, {DecComponent, comp}});
             } else {
                 error = "output " + std::to_string(addr) + " has no Vulkan equivalent here";
@@ -1073,7 +1083,7 @@ public:
         Module& m = m_;
         caps_.insert(CapTransformFeedback);
         std::set<u32> used, captured;
-        for (auto [addr, v] : out_var_) used.insert((addr - 0x80) / 4);
+        for (auto [addr, v] : out_var_) used.insert(VaryingLocation(addr) * 4 + addr % 16 / 4);
         auto capture = [&](u32 var, u32 at) {
             m.Put(m.decorations, OpDecorate, {var, DecXfbBuffer, at >> 16});
             m.Put(m.decorations, OpDecorate, {var, DecXfbStride, iface_.feedback_stride[(at >> 16) & 3]});
@@ -1103,8 +1113,8 @@ public:
         for (auto [addr, mode] : p_.inputs) {
             if (addr == 0x60) { primitive_id_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInPrimitiveId}}); continue; }
             if (addr >= 0x70 && addr < 0x80) { if (!gs_position_) gs_position_ = Var(ScInput, m.Array(m.Vec(m.F32(), 4), nv), {{DecBuiltIn, BuiltInPosition}}); continue; }
-            if (addr < 0x80 || addr >= 0x280) { error = "geometry input " + std::to_string(addr) + " has no Vulkan equivalent here"; return false; }
-            const u32 slot = (addr - 0x80) / 16, comp = (addr % 16) / 4;
+            if (!Varying(addr)) { error = "geometry input " + std::to_string(addr) + " has no Vulkan equivalent here"; return false; }
+            const u32 slot = VaryingLocation(addr), comp = (addr % 16) / 4;
             in_var_[addr] = Var(ScInput, m.Array(m.F32(), nv), {{DecLocation, slot}, {DecComponent, comp}});
         }
         if (p_.specials.count(0x11)) invocation_id_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInInvocationId}});
@@ -1131,8 +1141,8 @@ public:
             if (key & ir::kPatchKey) { if (tcs) continue; if (!patch_var(addr, ScInput)) return false; continue; }
             if (!tcs && (addr == 0x2F0 || addr == 0x2F4)) { if (!tess_coord_) tess_coord_ = Var(ScInput, m.Vec(m.F32(), 3), {{DecBuiltIn, BuiltInTessCoord}}); continue; }
             if (addr >= 0x70 && addr < 0x80) { if (!gs_position_) gs_position_ = Var(ScInput, m.Array(m.Vec(m.F32(), 4), kPatchVertices), {{DecBuiltIn, BuiltInPosition}}); continue; }
-            if (addr < 0x80 || addr >= 0x280) { error = "tessellation input " + std::to_string(addr) + " has no Vulkan equivalent here"; return false; }
-            const u32 slot = (addr - 0x80) / 16, comp = (addr % 16) / 4;
+            if (!Varying(addr)) { error = "tessellation input " + std::to_string(addr) + " has no Vulkan equivalent here"; return false; }
+            const u32 slot = VaryingLocation(addr), comp = (addr % 16) / 4;
             in_var_[addr] = Var(ScInput, m.Array(m.F32(), kPatchVertices), {{DecLocation, slot}, {DecComponent, comp}});
         }
         if (p_.specials.count(0x11)) invocation_id_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInInvocationId}});
@@ -1146,8 +1156,8 @@ public:
                 continue;
             }
             if (addr >= 0x70 && addr < 0x80) { if (!position_) position_ = Var(ScOutput, m.Array(m.Vec(m.F32(), 4), nout), {{DecBuiltIn, BuiltInPosition}}); continue; }
-            if (addr < 0x80 || addr >= 0x280) { error = "control output " + std::to_string(addr) + " has no Vulkan equivalent here"; return false; }
-            const u32 slot = (addr - 0x80) / 16, comp = (addr % 16) / 4;
+            if (!Varying(addr)) { error = "control output " + std::to_string(addr) + " has no Vulkan equivalent here"; return false; }
+            const u32 slot = VaryingLocation(addr), comp = (addr % 16) / 4;
             if (!out_locations.insert(slot * 4 + comp).second) { error = "location collision between a per-vertex and a patch output"; return false; }
             out_var_[addr] = Var(ScOutput, m.Array(m.F32(), nout), {{DecLocation, slot}, {DecComponent, comp}});
         }
@@ -1207,8 +1217,8 @@ public:
                 continue;
             }
             if (addr == 0x3FC) { front_facing_ = Var(ScInput, m.Bool(), {{DecBuiltIn, BuiltInFrontFacing}}); continue; }
-            if (addr < 0x80 || addr >= 0x280) { error = "pixel input " + std::to_string(addr) + " has no Vulkan equivalent here"; return false; }
-            const u32 slot = (addr - 0x80) / 16, comp = (addr % 16) / 4;
+            if (!Varying(addr)) { error = "pixel input " + std::to_string(addr) + " has no Vulkan equivalent here"; return false; }
+            const u32 slot = VaryingLocation(addr), comp = (addr % 16) / 4;
             const u32 kind = mode & 0xF;
             std::vector<std::vector<u32>> d = {{DecLocation, slot}, {DecComponent, comp}};
             if (kind == ir::InRaw) d.push_back({DecFlat});

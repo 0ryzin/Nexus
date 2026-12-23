@@ -185,6 +185,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     nexus::u32 program = 0;
+    std::string homebrew; // an NRO on the SD card that another one started
     for (bool restart = false;;) { // the program, and after it the one it asks for (am ExecuteProgram)
     if (restart && renderer) {
         renderer = std::make_unique<nexus::gpu::vk::VulkanRenderer>(*device);
@@ -218,13 +219,21 @@ int main(int argc, char** argv) {
     }
     else if (program) load_error = "the program it asked for (" + std::to_string(program) + ") is not in this file";
     else if (ext == ".nso") load_error = rt.LoadNsoFile(argv[1], argv[1]);
-    else load_error = exefs ? rt.LoadExeFs(files, "") : rt.LoadNro(bytes, argv[1], aarch32);
+    else load_error = exefs ? rt.LoadExeFs(files, "") : rt.LoadNro(bytes, homebrew.empty() ? argv[1] : homebrew, aarch32);
     if (const std::string& e = load_error; !e.empty()) { std::fprintf(stderr, "load failed: %s\n", e.c_str()); return 2; }
     const auto r = rt.Run(max);
     if (r.kind == nexus::kernel::RunResult::AllExited && rt.next_program() >= 0) {
         program = static_cast<nexus::u32>(rt.next_program());
         std::fprintf(stderr, "nexus_run: on to program %u\n", program);
         rt.LeaveTo(opt);
+        restart = true;
+        continue;
+    }
+    opt.homebrew_arguments.clear();
+    if (std::string f = r.kind == nexus::kernel::RunResult::AllExited ? rt.next_homebrew(&opt.homebrew_arguments) : ""; !f.empty()) {
+        std::fprintf(stderr, "nexus_run: on to %s\n", f.c_str());
+        if (!read(f, bytes)) { std::fprintf(stderr, "cannot read %s\n", f.c_str()); return 2; }
+        homebrew = f;
         restart = true;
         continue;
     }

@@ -13,6 +13,8 @@ _start:
     .word   0
     .space  0x70                    @ NRO header (mknro.py)
 1:
+    cmp     r0, #0                  @ the kernel comes here again when the program faults: R0 the kind, R1 the record
+    bne     nx_exception_entry
     mov     r4, r1                  @ main thread handle
     adr     r5, _start              @ load base
     mov     r0, r5
@@ -35,6 +37,18 @@ _start:
 4:  .word   _DYNAMIC - _start       @ link-time offsets: no relocation needed to find them
 5:  .word   __bss_start - _start
 6:  .word   __bss_end - _start
+
+nx_exception_entry:
+    push    {r8, r12}               @ (the kernel keeps R0..R7, LR, SP and PC)
+    bl      nx_exception            @ Result nx_exception(kind, record), ARM or Thumb
+    pop     {r8, r12}
+    svc     0x28                    @ ReturnFromException
+@ A program that has no handler of its own: "not handled".
+    .weak   nx_exception
+    .type   nx_exception, %function
+nx_exception:
+    movw    r0, #0xF801
+    bx      lr
 
     .balign 4
 __nx_mod0:

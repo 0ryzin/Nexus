@@ -64,7 +64,8 @@ struct StageInterface {
     u32 first_program = 0; // vertex programs A and B run as one: the bytes of A (its header too), which come first
     // Generic input components (slot * 4 + component) that the program before this one does not write: they read as
     // (0, 0, 0, 1) (Vulkan leaves them undefined; what the hardware gives is taken from OpenGL's default attribute).
-    std::array<u32, 4> missing_inputs{};
+    std::array<u32, kVaryingWords> missing_inputs{};
+    bool flat_colors = false; // a pixel program: SET_SHADE_MODE is flat
     std::set<u32> texture_rect;
     // Elements of an array of textures (Program::array_handles) that hold no texture the program can read: not bound,
     // and zeros if the program picks one after all.

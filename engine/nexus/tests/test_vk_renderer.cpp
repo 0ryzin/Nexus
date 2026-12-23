@@ -3607,6 +3607,30 @@ int main(int argc, char** argv) {
             }
         CHECK(bad == 0, "a rectangle from a triangle, test %u: %d pixels differ", test, bad);
     }
+    // OpenGL's fixed attributes: colours, fog and texture coordinates between the programs; colours flat when
+    // SET_SHADE_MODE says so.
+    for (u32 mode : {0x1D01u, 0x1D00u, 1u}) {
+        Rig r(&renderer);
+        r.Setup(colours, 1.0f);
+        const auto vs = shader_programs::VertexFixed(), ps = shader_programs::PixelFixed();
+        r.Put(kRegion, vs.data(), vs.size());
+        r.Put(kRegion + 0x400, ps.data(), ps.size());
+        r.Inc(0x12D4, {mode});
+        r.Target(0xD5, true, kW * 4);
+        r.Draw();
+        CHECK(r.Submit(gap), "a draw with fixed attributes: %s", gap.c_str());
+        std::vector<u8> px(kW * kH * 4);
+        r.Get(kTarget, px.data(), px.size());
+        int bad = 0;
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) {
+                float e[3];
+                Expected(colours, x, y, e);
+                const float want[4] = {mode == 0x1D01 ? e[0] : colours[0][0], mode == 0x1D01 ? e[1] : colours[0][1], e[2], e[0]};
+                for (int c = 0; c < 4; ++c) if (std::abs(px[(y * kW + x) * 4 + c] - want[c] * 255.0f) > 1.5f) { ++bad; break; }
+            }
+        CHECK(bad == 0, "fixed attributes, shade mode %x: %d pixels differ", mode, bad);
+    }
     // Tessellation: the triangle cut into smaller ones, which together give the triangle's own picture; the control
     // program's stores name no vertex. Two of the three spacings change the cut and not the picture.
     if (!dev->caps().tessellation) std::printf("tessellation: the device has none\n");

@@ -130,6 +130,9 @@ bool HasFlatInputs(const shader::CompiledShader& ps) {
         if (ps.input_slots >> slot & 1)
             for (u32 c = 0; c < 4; ++c)
                 if (h.pixel_input_mode[slot][c] == shader::PixelImap::Constant) return true;
+    for (u32 slot = 32; slot < shader::kVaryingSlots; ++slot)
+        for (shader::PixelImap m : h.pixel_input_mode[slot])
+            if (m == shader::PixelImap::Constant || (m != shader::PixelImap::Unused && slot < 36 && ps.iface.flat_colors)) return true;
     return false;
 }
 

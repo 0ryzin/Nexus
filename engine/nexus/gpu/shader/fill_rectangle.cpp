@@ -35,14 +35,14 @@ struct Code {
 
 } // namespace
 
-std::vector<u8> FillRectangleProgram(const std::array<u32, 4>& components, const std::array<u32, 4>& flat, bool provoking_last) {
+std::vector<u8> FillRectangleProgram(const std::array<u32, kVaryingWords>& components, const std::array<u32, kVaryingWords>& flat, bool provoking_last) {
     u32 header[20] = {};
     auto set = [&](u32 bit, u32 width, u32 v) { for (u32 k = 0; k < width; ++k) header[(bit + k) / 32] |= ((v >> k) & 1) << ((bit + k) % 32); };
     set(0, 5, 1); set(5, 5, 3); set(10, 4, 4); // a geometry program
     set(88, 8, 1);                            // run once for each triangle
     set(120, 4, 7); set(128, 12, 4);          // a triangle strip of four vertices
     set(188, 4, 0xF); set(428, 4, 0xF);       // the position, in and out
-    for (u32 k = 0; k < 128; ++k)
+    for (u32 k = 0; k < 128; ++k) // (the fixed ones are not looked for in the header)
         if (components[k / 32] >> (k % 32) & 1) { set(192 + k, 1, 1); set(432 + k, 1, 1); }
 
     // r0 the output vertex, r1..r3 the vertices' handles, r4..r15 x, y, z and 1/w of each, r16.. what follows
@@ -81,7 +81,7 @@ std::vector<u8> FillRectangleProgram(const std::array<u32, 4>& components, const
         c.Mul(kPos, x, kW); c.Mul(kPos + 1, y, kW); c.Mul(kPos + 2, kPos + 2, kW);
         for (u32 k = 0; k < 3; ++k) c.Store(kPos + k, 0x70 + 4 * k, kOut);
         c.Store(kW, 0x7C, kOut);
-        for (u32 k = 0; k < 128; ++k) {
+        for (u32 k = 0; k < 4 * kVaryingSlots; ++k) {
             if (!(components[k / 32] >> (k % 32) & 1)) continue;
             const u32 a = 0x80 + 4 * k;
             if (flat[k / 32] >> (k % 32) & 1) c.Load(kPos, a, kVertex + (provoking_last ? 2 : 0));
