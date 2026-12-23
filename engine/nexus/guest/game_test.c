@@ -3,12 +3,14 @@
 // NEXUS's services with libnx's own client code (tests/third_party/libnx: its IPC headers, parcel.c and
 // binder.c, unmodified), then draws one picture per display refresh with the CPU. The picture's colour
 // shows what it sees: blue, green while A is held, red while the screen is touched, white while the
-// controller is gone; a black square follows the left stick. A also vibrates the controller. Y asks for a name
+// controller is gone; a black square follows the left stick. It plays a tone of 1 kHz through the audio renderer
+// with libnx's own driver, louder while A is held. A also vibrates the controller. Y asks for a name
 // with the console's keyboard (yellow after "Zo\u00EB", grey after it was closed), L shows an error message. Minus starts it over
 // (ExecuteProgram) with a word for itself: it is then orange. Plus ends it.
 // tests/test_engine_game.cpp runs it through the NEXUS application's interface.
 #include <string.h>
 
+#include "switch/audio/driver.h"
 #include "switch/display/binder.h"
 #include "switch/display/buffer_producer.h"
 #include "switch/display/parcel.h"
@@ -32,8 +34,10 @@ void* armGetTls(void) { void* p; __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(p
 
 // what crt0.S and the compiler need
 void* memset(void* d, int c, size_t n) { u8* p = d; while (n--) *p++ = (u8)c; return d; }
+void* memmove(void* d, const void* s, size_t n) { u8* a = d; const u8* b = s; if (a < b) while (n--) *a++ = *b++; else while (n--) a[n] = b[n]; return d; }
 void* memcpy(void* d, const void* s, size_t n) { u8* a = d; const u8* b = s; while (n--) *a++ = *b++; return d; }
 int memcmp(const void* a, const void* b, size_t n) { const u8 *x = a, *y = b; for (; n--; ++x, ++y) if (*x != *y) return *x - *y; return 0; }
+char* strncpy(char* d, const char* s, size_t n) { size_t k = 0; for (; k < n && s[k]; ++k) d[k] = s[k]; for (; k < n; ++k) d[k] = 0; return d; }
 size_t strlen(const char* s) { size_t n = 0; while (s[n]) ++n; return n; }
 typedef struct { u64 offset, info; s64 addend; } Rela;
 void nx_relocate(u64 base, const u64* dyn) { // the program's own relative relocations
@@ -222,6 +226,59 @@ static void OpenApplets(void) {
     memcpy(error_message + 0x14, "The boat sank.", 15);
 }
 
+// ---- sound: libnx's audio driver on audren:u ----
+u32 g_audrenRevision = AUDREN_REVISION_4;
+static u8 audio_memory[0x20000] __attribute__((aligned(0x1000)));
+static size_t audio_used;
+void* __libnx_aligned_alloc(size_t alignment, size_t size) { // (never given back: the driver is made once)
+    const size_t at = (audio_used + alignment - 1) / alignment * alignment;
+    if (at + size > sizeof audio_memory) return 0;
+    audio_used = at + size;
+    return audio_memory + at;
+}
+void* __libnx_alloc(size_t size) { return __libnx_aligned_alloc(16, size); }
+void __libnx_free(void* p) { (void)p; }
+static Service audio;
+Result audrenRequestUpdateAudioRenderer(const void* in, size_t in_size, void* out, size_t out_size, void* perf, size_t perf_size) {
+    return serviceDispatch(&audio, 4, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out, SfBufferAttr_HipcMapAlias | SfBufferAttr_Out, SfBufferAttr_HipcMapAlias | SfBufferAttr_In },
+                           .buffers = { { out, out_size }, { perf, perf_size }, { in, in_size } });
+}
+static AudioDriver driver;
+static s16 tone[0x1000 / 2] __attribute__((aligned(0x1000)));
+static AudioDriverWaveBuf wave;
+static void OpenSound(u64 work_at) {
+    static const AudioRendererConfig config = { .output_rate = AudioRendererOutputRate_48kHz, .num_voices = 4, .num_effects = 0, .num_sinks = 1, .num_mix_objs = 1, .num_mix_buffers = 2 };
+    struct { s32 sample_rate, sample_count, mix_buffers, submixes, voices, sinks, effects, unk1; u8 unk2, pad[3]; s32 splitters, unk3, unk4; u32 revision; } param = {48000, 240, 2, 0, 4, 1, 0, 0, 0, {0}, 0, 0, 0, AUDREN_REVISION_4};
+    const u64 aruid = 0x100;
+    u64 size = 0;
+    Service manager;
+    Get("audren:u", &manager);
+    Need(serviceDispatchInOut(&manager, 1, param, size), "GetWorkBufferSize");
+    if (size > 0x80000) Need(1, "the audio renderer's work buffer");
+    Handle work = 0;
+    Need(svcCreateTransferMemory(&work, work_at, size, 0), "audio work memory");
+    const struct { __typeof__(param) p; u32 pad; u64 size, aruid; } in = {param, 0, size, aruid};
+    Need(serviceDispatchIn(&manager, 0, in, .in_send_pid = true, .in_num_handles = 2, .in_handles = { work, 0xFFFF8001 }, .out_num_objects = 1, .out_objects = &audio), "OpenAudioRenderer");
+    Need(audrvCreate(&driver, &config, 2), "audrvCreate");
+    static const u8 channels[] = {0, 1};
+    audrvDeviceSinkAdd(&driver, AUDREN_DEFAULT_DEVICE_NAME, 2, channels);
+    for (u32 i = 0; i < 960; ++i) tone[i] = i % 48 < 24 ? 8000 : -8000; // 20 ms of 1 kHz
+    const int pool = audrvMemPoolAdd(&driver, tone, sizeof tone);
+    audrvMemPoolAttach(&driver, pool);
+    wave.data_raw = tone;
+    wave.size = 960 * 2;
+    wave.end_sample_offset = 960;
+    wave.is_looping = true;
+    if (!audrvVoiceInit(&driver, 0, 1, PcmFormat_Int16, 48000)) Need(2, "audrvVoiceInit");
+    audrvVoiceSetDestinationMix(&driver, 0, AUDREN_FINAL_MIX_ID);
+    audrvVoiceSetMixFactor(&driver, 0, 0.5f, 0, 0);
+    audrvVoiceSetMixFactor(&driver, 0, 0.5f, 0, 1);
+    audrvVoiceAddWaveBuf(&driver, 0, &wave);
+    audrvVoiceStart(&driver, 0);
+    Need(audrvUpdate(&driver), "audrvUpdate");
+    Need(serviceDispatch(&audio, 5), "StartAudioRenderer");
+}
+
 static int WordFromBefore(void) { // what the program left for itself when it asked to be started over
     Service st, acc;
     const u32 channel = 1;
@@ -311,6 +368,7 @@ int nx_main(Handle main_thread) {
     Need(serviceDispatchIn(&hid, 103, aruid, .in_send_pid = true), "ActivateNpad");
     Need(serviceDispatchIn(&hid, 11, aruid, .in_send_pid = true), "ActivateTouchScreen");
     OpenApplets();
+    OpenSound(heap + 0x200000);
     Say("game_test: running\n");
 
     int requested[Buffers] = {0}, was_a = 0, let_go = 0, open = 0; // open: the console's keyboard (1) or error message (2)
@@ -320,6 +378,7 @@ int nx_main(Handle main_thread) {
         s32 which = 0;
         Need(svcWaitSynchronization(&which, &vsync, 1, 1000000000), "waiting for the display");
         svcResetSignal(vsync);
+        Need(audrvUpdate(&driver), "audrvUpdate");
         const HidNpadInternalState* one = &pad->npad.entries[0].internal_state;
         const HidNpadInternalState* hand = &pad->npad.entries[8].internal_state;
         const HidNpadCommonLifo* l = hand->style_set ? &hand->handheld_lifo : &one->full_key_lifo;
@@ -334,6 +393,8 @@ int nx_main(Handle main_thread) {
             const struct { u32 handle; HidVibrationValue v; u32 pad; u64 aruid; } vib = { hand->style_set ? 4 | 0x20 << 8 : 3, { a ? 0.5f : 0, 160, a ? 0.5f : 0, 320 }, 0, aruid };
             Need(serviceDispatchIn(&hid, 201, vib, .in_send_pid = true), "SendVibrationValue");
             was_a = a;
+            audrvVoiceSetMixFactor(&driver, 0, a ? 1.0f : 0.5f, 0, 0);
+            audrvVoiceSetMixFactor(&driver, 0, a ? 1.0f : 0.5f, 0, 1);
         }
         if (!open && s.buttons & HidNpadButton_Y) { StartApplet(&applet, 0x11, swkbd, sizeof swkbd); open = 1; }
         else if (!open && s.buttons & HidNpadButton_L) { StartApplet(&applet, 0x0E, error_message, sizeof error_message); open = 2; }

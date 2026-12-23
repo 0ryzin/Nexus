@@ -529,8 +529,14 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
     COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -std=gnu2x -fno-builtin -Wno-missing-field-initializers -isystem ${GUEST_DIR}/include -isystem ${NXC} -isystem ${NXC}/switch -c ${GUEST_DIR}/game_test.c -o ${GUEST_OUT}/game/game_test.o
     COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -std=gnu2x -w -isystem ${GUEST_DIR}/include -I ${NXC} -I ${NXC}/switch -c ${NXC}/display/parcel.c -o ${GUEST_OUT}/game/parcel.o
     COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -std=gnu2x -w -isystem ${GUEST_DIR}/include -I ${NXC} -I ${NXC}/switch -c ${NXC}/display/binder.c -o ${GUEST_OUT}/game/binder.o
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -std=gnu2x -w -isystem ${GUEST_DIR}/include -I ${NXC} -I ${NXC}/switch -c ${NXC}/audio/driver.c -o ${GUEST_OUT}/game/audio_driver.o
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -std=gnu2x -w -isystem ${GUEST_DIR}/include -I ${NXC} -I ${NXC}/switch -c ${NXC}/audio/mempool.c -o ${GUEST_OUT}/game/audio_mempool.o
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -std=gnu2x -w -isystem ${GUEST_DIR}/include -I ${NXC} -I ${NXC}/switch -c ${NXC}/audio/sink.c -o ${GUEST_OUT}/game/audio_sink.o
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -std=gnu2x -w -isystem ${GUEST_DIR}/include -I ${NXC} -I ${NXC}/switch -c ${NXC}/audio/voice.c -o ${GUEST_OUT}/game/audio_voice.o
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -std=gnu2x -w -isystem ${GUEST_DIR}/include -I ${NXC} -I ${NXC}/switch -c ${NXC}/audio/mix_object.c -o ${GUEST_OUT}/game/audio_mix_object.o
     COMMAND ${GUEST_LLD} -pie --no-dynamic-linker -z text -z norelro --hash-style=sysv -T ${GUEST_DIR}/link.ld ${GUEST_OUT}/game/crt0.o ${GUEST_OUT}/game/svc.o
-            ${GUEST_OUT}/game/game_test.o ${GUEST_OUT}/game/parcel.o ${GUEST_OUT}/game/binder.o -o ${GUEST_OUT}/game/game_test.elf
+            ${GUEST_OUT}/game/game_test.o ${GUEST_OUT}/game/parcel.o ${GUEST_OUT}/game/binder.o
+            ${GUEST_OUT}/game/audio_driver.o ${GUEST_OUT}/game/audio_mempool.o ${GUEST_OUT}/game/audio_sink.o ${GUEST_OUT}/game/audio_voice.o ${GUEST_OUT}/game/audio_mix_object.o -o ${GUEST_OUT}/game/game_test.elf
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py ${GUEST_OUT}/game/game_test.elf ${GUEST_OUT}/game_test.nro
     DEPENDS ${GUEST_DIR}/crt0.S ${GUEST_DIR}/svc.S ${GUEST_DIR}/game_test.c ${GUEST_DIR}/include/string.h ${GUEST_DIR}/link.ld ${NXC}/display/parcel.c ${NXC}/display/binder.c
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py

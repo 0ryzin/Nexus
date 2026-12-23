@@ -55,7 +55,7 @@ nobody needs in real time; changed since.)
 | Controllers: eight players, SDL 3 (Xbox, DualShock, DualSense, Pro, Joy-Con, Deck, generic), layouts, dead zones, motion, vibration, hot-plug; keyboard and mouse from the application's settings | `test_pads` 33, `test_keyboard` 38, `test_hid.c` 96 checks; SDL virtual controllers only, no real one |
 | The game inside the NEXUS window (`embed`, reveal, resize, NEXUS Home paused or in the background, shortcuts, screenshots, status) | `test_window` 22, `test_engine_game` 35 checks on X11 (Xvfb, lavapipe) with a guest program; Win32 only compiled; the Linux app's GTK side only compiled |
 | Shader and pipeline cache on disk per game (`<data>/independent/shaders`), written every 30 s and at the end, read at start with `loadStage`/`loadDone`/`loadTotal` | `test_disk_cache` 18 checks (next start, damaged files, another device); lavapipe only |
-| **The real application with the real engine**, from the library to playing inside the window, dialogs, Home and close | `app/tools/uitest/independent_engine.py` 13 checks (Xvfb, lavapipe, guest program); `GOPROXY=direct` builds the app here |
+| **The real application with the real engine**, from the library to playing inside the window, dialogs, Home and close | `app/tools/uitest/independent_engine.py` 27 checks, with sound, a virtual controller and unchanged production data (Xvfb, lavapipe, guest program); `GOPROXY=direct` builds the app here |
 | The console's keyboard and error message shown by NEXUS | `test_engine_game` 49, `game_dialog.py` 15 checks, `TestConsoleKeyboard` |
 | Floating point and SIMD on the host's unit | `jit_check --simd`: 3.4 million random instructions on x86-64, 1.7 million on the simulated ARM64 host |
 | Render targets stay on the device: guest memory watches and holds pages, targets are copied to textures without passing through it; draws share render passes and buffers | `test_vk_residency` (random work against plain memory, 34 seeds, no difference), `test_vk_renderer` in both kinds of memory, `test_memory`, `test_jit`; lavapipe only |
@@ -109,7 +109,7 @@ nobody needs in real time; changed since.)
 
 ## Blockers
 
-None needs a user decision. External limits:
+One needs the user's word: the check of the zstd decoder (next action 1). External limits:
 - no GPU, sound or controller hardware in the development workspace;
 - no Windows machine to run on;
 - no Steam Deck.
@@ -132,7 +132,10 @@ None known. (The `arm64` crash since `6d2a4b2` was a decoder error, fixed in `cc
 
 ## Next exact actions
 
-1. Review the refusals (`Gap(`, `Unsupported(`) in the shader compiler, the kernel and the loaders, as was done for the
-   services and the renderer on 23 Dec.
-2. The readiness checklist in `docs/stage2/READINESS.md`, item by item; a new soak run.
-3. The private build as drafts, with install and update notes and known issues.
+1. **NSZ and XCZ (compressed games) do not start on the independent engine; the production engine plays them.** Needed for the
+   milestone. A zstd/ZBIC decoder exists outside the repository, unverified: the check against the reference encoder was
+   blocked by the session's safety check on 23 Dec and needs the user's word. After it: `fs/ncz` (block and solid form; solid
+   needs a scratch file), ZBIC in `loader/nso.cpp` and `loader/nro.cpp`.
+2. Review the remaining refusals in the shader compiler (kernel and archive kinds were done on 23 Dec).
+3. The readiness checklist in `docs/stage2/READINESS.md`: items 1, 4 and 8 are open; a new soak run.
+4. The private build as drafts, with install and update notes and known issues.

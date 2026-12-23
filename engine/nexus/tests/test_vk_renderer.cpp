@@ -222,6 +222,39 @@ int main(int argc, char** argv) {
         r.Draw();
         CHECK(r.Submit(gap) && (g_prebuilt || renderer.pipelines() == 1) && renderer.draws() == 2, "pipeline reused: %s", gap.c_str());
     }
+    if (dev->caps().sample_rate_shading) { // 1b: one input read at the pixel's centre and at a covered place, either one first
+        for (u32 first = 0; first < 2; ++first) {
+            shader_programs::Header h;
+            h.Set(0, 5, 2); h.Set(5, 5, 3); h.Set(10, 4, 5);
+            for (u32 c = 0; c < 4; ++c) h.Set(192 + 2 * c, 2, 2);
+            h.Set(576, 4, 0xF);
+            shader_asm::Asm a;
+            const u64 centroid = u64{1} << 52;
+            a.Emit(shader_programs::Ipa(0, 0x80, 0) | (first ? centroid : 0));
+            a.Emit(shader_programs::Ipa(1, 0x84, 0));
+            a.Emit(shader_programs::Ipa(2, 0x80, 0) | (first ? 0 : centroid));
+            a.Emit(shader_programs::Ldc(3, 3, 8));
+            a.Exit();
+            const auto ps = shader_programs::Bytes(h, a);
+            Rig r(&renderer);
+            r.Setup(colours, 0.25f);
+            r.Put(kRegion + 0x400, ps.data(), ps.size());
+            r.Target(0xD5, true, kW * 4);
+            r.Draw();
+            CHECK(r.Submit(gap), "centre and centroid of one input: %s", gap.c_str());
+            std::vector<u8> px(kW * kH * 4);
+            r.Get(kTarget, px.data(), px.size());
+            int bad = 0;
+            for (u32 y = 0; y < kH; ++y)
+                for (u32 x = 0; x < kW; ++x) {
+                    float e[3];
+                    Expected(colours, x, y, e);
+                    const u8* p = &px[(y * kW + x) * 4];
+                    bad += std::fabs(p[0] - e[0] * 255.0f) > 1.01f || std::fabs(p[1] - e[1] * 255.0f) > 1.01f || std::abs(p[2] - p[0]) > 1;
+                }
+            CHECK(bad == 0, "centre and centroid: %d pixels differ", bad);
+        }
+    }
     { // 2: block-linear target (two-GOB blocks) with a scissor rectangle: pixels outside keep their bytes
         Rig r(&renderer);
         r.Setup(colours, 0.25f);

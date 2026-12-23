@@ -232,7 +232,7 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
             if (p.insts[id].op == ir::Opcode::Wide || p.insts[id].op == ir::Opcode::WideCmp) out.uses_float64 = true;
             if (p.insts[id].op == ir::Opcode::GetSpecial && (p.insts[id].imm == 0 || (p.insts[id].imm >= 0x38 && p.insts[id].imm <= 0x3C))) out.uses_lanes = true;
             if (p.insts[id].op == ir::Opcode::Shuffle) (p.insts[id].imm ? out.uses_quad : out.uses_shuffle) = true;
-            if (p.insts[id].op == ir::Opcode::GetInput && (p.insts[id].aux & ir::InOffset)) out.interpolates_at_offset = true;
+            if (p.insts[id].op == ir::Opcode::GetInput && ((p.insts[id].aux & ir::InOffset) || ((p.insts[id].aux & ir::InCentroid) && !(p.inputs.at(p.insts[id].imm) & ir::InCentroid)))) out.interpolates_at_offset = true;
         }
     if (p.uses_global) {
         const GlobalBases g = FindGlobalBases(p);

@@ -68,6 +68,8 @@ std::string Archives(const fs::StoragePtr& file, fs::KeySet& keys, std::vector<f
     if (std::string e = AddTickets(part, keys); !e.empty()) return e;
     const size_t before = out.size();
     for (const auto& e : part.entries())
+        if (e.name.size() > 4 && e.name.substr(e.name.size() - 4) == ".ncz") return "this is a compressed package (NSZ or XCZ), which NEXUS's own engine cannot read yet; the NEXUS Engine can";
+    for (const auto& e : part.entries())
         if (e.name.size() > 4 && e.name.substr(e.name.size() - 4) == ".nca") out.push_back(part.OpenFile(e));
     return out.size() == before ? "no NCA in the package" : "";
 }

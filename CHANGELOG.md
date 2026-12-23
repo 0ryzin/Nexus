@@ -21,6 +21,8 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   it lacks no longer stop a game. Checked by imitating such cards, not on one.
 - **More forms of system calls and shader instructions** that games use in passing are carried out by NEXUS's own engine instead of
   stopping it. Found by reading; checked with test programs only.
+- **Games packed with newer development kits, and games delivered together with an update,** can be opened by NEXUS's own engine.
+  Checked with made-up archives. Compressed games (NSZ, XCZ) cannot yet; the NEXUS Engine plays them as before.
 - **Six-channel sound output** (mixed to stereo) in NEXUS's own engine.
 - **NEXUS's own engine works in every desktop language.** With a language that writes 59,9 for 59.9, NEXUS's Linux window could
   not read the engine's state.

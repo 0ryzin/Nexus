@@ -11,10 +11,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 BIN, D, ENGINE, GAME = sys.argv[1:5]
 SHOTS = sys.argv[5] if len(sys.argv) > 5 else None
 os.environ["NEXUS_FAKE_ENGINE"] = "0"
-os.environ.setdefault("NEXUS_AUDIO", "none")
 import nexus_harness as H
 if os.name == "nt": from winscreen import *
 else: from xscreen import *
+sound_and_pad(D)
 
 fails = []
 def check(ok, msg):
@@ -75,6 +75,20 @@ async def main():
         check(await until(lambda: look() == GREEN), f"A ({a}) reaches the game ({look()})")
         key_down(a, False)
         check(await until(lambda: look() == BLUE), "and its release")
+        await asyncio.sleep(1)
+        heard = tone()
+        check(heard[0] > 500 and abs(heard[1] - 1000) < 60, f"the game is heard: {heard[1]} Hz, loudest {heard[0]}")
+        pad()
+        check(await until(lambda: any(p["connected"] for p in H.api("/api/controllers")["pads"])), "a controller is plugged in")
+        await asyncio.sleep(1)
+        got = None
+        for bit in (0, 1): # (which of the two is A is the user's layout)
+            pad(1 << bit)
+            if await until(lambda: look() == GREEN, 4): got = bit; break
+        check(got is not None and await until(rumble, 3), f"A on the controller (button {got}), and it vibrates")
+        pad()
+        check(await until(lambda: look() == BLUE), "and its release")
+        pad_gone()
         H.api("/api/emulator/suspend", {"on": True})
         check(await until(lambda: look() not in (BLUE, GREEN)), f"NEXUS shows again over the paused game ({look()})")
         await asyncio.sleep(0.5); shot("native-home-paused")

@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -24,6 +26,61 @@ using clock = std::chrono::steady_clock;
 std::mutex g_sdl; // the controller library, shared by a session and by the application's listing
 int g_users = 0;
 
+// For tests of the whole application, where no controller can be plugged in: with NEXUS_TEST_PAD=<path> a virtual
+// controller of SDL's is there while that file is. The file's text is its state: SDL's button bits, then the six
+// axes from -32768 to 32767. What vibrates is written to <path>.rumble.
+class TestPad {
+public:
+    void Update() {
+        static const char* const path = std::getenv("NEXUS_TEST_PAD");
+        if (!path) return;
+        unsigned buttons = 0;
+        int axis[6] = {0, 0, 0, 0, -32768, -32768};
+        std::FILE* f = std::fopen(path, "r");
+        const bool there = f != nullptr;
+        if (f) {
+            const int n = std::fscanf(f, "%u %d %d %d %d %d %d", &buttons, &axis[0], &axis[1], &axis[2], &axis[3], &axis[4], &axis[5]);
+            std::fclose(f);
+            if (n != 7) return; // (being written)
+        }
+        if (there && !joy_) {
+            SDL_VirtualJoystickDesc d;
+            SDL_INIT_INTERFACE(&d);
+            d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+            d.vendor_id = 0x045E;
+            d.product_id = 0x028E;
+            d.naxes = SDL_GAMEPAD_AXIS_COUNT;
+            d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+            d.name = "NEXUS test controller";
+            d.Rumble = [](void*, Uint16 low, Uint16 high) {
+                if (std::FILE* r = std::fopen((std::string(path) + ".rumble").c_str(), "w")) { std::fprintf(r, "%u %u\n", low, high); std::fclose(r); }
+                return true;
+            };
+            id_ = SDL_AttachVirtualJoystick(&d);
+            joy_ = SDL_OpenJoystick(id_);
+        } else if (!there && joy_) {
+            Remove();
+        }
+        if (!joy_) return;
+        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) SDL_SetJoystickVirtualButton(joy_, b, b < 32 && (buttons >> b & 1));
+        for (int i = 0; i < 6; ++i) SDL_SetJoystickVirtualAxis(joy_, i, static_cast<Sint16>(axis[i]));
+    }
+    void Remove() {
+        if (!joy_) return;
+        SDL_CloseJoystick(joy_);
+        SDL_DetachVirtualJoystick(id_);
+        joy_ = nullptr;
+    }
+private:
+    SDL_Joystick* joy_ = nullptr;
+    SDL_JoystickID id_ = 0;
+};
+TestPad g_test_pad;
+void UpdatePads() { // (g_sdl held)
+    g_test_pad.Update();
+    SDL_UpdateGamepads();
+}
+
 bool AddUser(std::string& why) { // (g_sdl held)
     if (g_users == 0) {
         SDL_SetMainReady();
@@ -36,11 +93,16 @@ bool AddUser(std::string& why) { // (g_sdl held)
         if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) { why = SDL_GetError(); return false; }
         SDL_SetGamepadEventsEnabled(false); // states are read directly
         SDL_SetJoystickEventsEnabled(false);
+        g_test_pad.Update();
     }
     ++g_users;
     return true;
 }
-void RemoveUser() { if (--g_users == 0) SDL_QuitSubSystem(SDL_INIT_GAMEPAD); }
+void RemoveUser() {
+    if (--g_users) return;
+    g_test_pad.Remove();
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+}
 
 const char* TypeName(SDL_GamepadType t) { // the names the application knows
     switch (t) {
@@ -129,7 +191,7 @@ public:
 
     void Poll(Frame& out) override {
         std::lock_guard<std::mutex> g(g_sdl);
-        SDL_UpdateGamepads();
+        UpdatePads();
         SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST); // (devices coming and going are read from the list)
         Refresh();
         for (auto& p : pads_) Shortcuts(*p);
@@ -159,7 +221,7 @@ public:
     }
     bool Live(const PadChoice& which, bool buzz, PadLive& out) override {
         std::lock_guard<std::mutex> g(g_sdl);
-        SDL_UpdateGamepads();
+        UpdatePads();
         SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
         Refresh();
         for (auto& p : pads_) {

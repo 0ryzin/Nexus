@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "common/sha256.h"
+#include "common/sha3.h"
 #include "fs/bucket_tree.h"
 
 namespace nexus::fs {
@@ -48,21 +49,24 @@ std::string Nca::Open(StoragePtr file, const KeySet& keys) {
         s.present = true;
         s.offset = u64{start} * 0x200;
         s.size = u64{end - start} * 0x200;
-        if (s.offset > file_->Size() || s.size > file_->Size() - s.offset) return "NCA section " + std::to_string(i) + " lies outside the file";
         if (Sha256::Hash(fs_headers_[i]) != *reinterpret_cast<const std::array<u8, 32>*>(&h[0x280 + 0x20 * i]))
             return "NCA section " + std::to_string(i) + " header fails its SHA-256 check";
         const u8* fh = fs_headers_[i].data();
         s.fs_type = fh[2];
         s.hash_type = fh[3];
         s.encryption = fh[4];
+        s.sparse = Get<u16>(fh + 0x148 + 0x28) != 0; // (its generation)
+        if (!s.sparse && (s.offset > file_->Size() || s.size > file_->Size() - s.offset)) return "NCA section " + std::to_string(i) + " lies outside the file";
         std::memcpy(s.upper_iv.data(), fh + 0x140, 8);
-        if (s.hash_type == 2) { // HierarchicalSha256: master hash, block size, layer count, then (offset, size) of the hash table (0x28) and of the PFS0 (0x38)
-            s.fs_offset = Get<u64>(fh + 0x8 + 0x38);
-            s.fs_size = Get<u64>(fh + 0x8 + 0x40);
-        } else if (s.hash_type == 3) { // IVFC: the last level (level 6 of 6) holds the data
+        if (s.hash_type == 2 || s.hash_type == 5) { // HierarchicalSha256: master hash, block size, layer count, then (offset, size) of each layer; the last holds the PFS0
+            const u32 layers = Get<u32>(fh + 0x8 + 0x24);
+            if (layers == 0 || layers > 5) return "NCA section " + std::to_string(i) + ": bad hash layer count";
+            s.fs_offset = Get<u64>(fh + 0x8 + 0x28 + 0x10 * (layers - 1));
+            s.fs_size = Get<u64>(fh + 0x8 + 0x30 + 0x10 * (layers - 1));
+        } else if (s.hash_type == 3 || s.hash_type == 6) { // IVFC: the last level (level 6 of 6) holds the data
             if (std::memcmp(fh + 0x8, "IVFC", 4) != 0) return "NCA section " + std::to_string(i) + ": IVFC header missing";
             const u32 levels = Get<u32>(fh + 0x8 + 0xC);
-            if (levels == 0 || levels > 7) return "NCA section " + std::to_string(i) + ": bad IVFC level count";
+            if (levels < 2 || levels > 7) return "NCA section " + std::to_string(i) + ": bad IVFC level count";
             const u8* last = fh + 0x8 + 0x10 + 0x18 * (levels - 2); // level headers follow the 0x10-byte IVFC header (master hash level excluded)
             s.fs_offset = Get<u64>(last);
             s.fs_size = Get<u64>(last + 8);
@@ -70,7 +74,7 @@ std::string Nca::Open(StoragePtr file, const KeySet& keys) {
             return "NCA section " + std::to_string(i) + " hash type " + std::to_string(s.hash_type) + " is not implemented in NEXUS";
         }
         // (an update's file system lies in the merged section, which is larger than what it stores itself)
-        if (s.encryption != 4 && (s.fs_offset > s.size || s.fs_size > s.size - s.fs_offset)) return "NCA section " + std::to_string(i) + ": file system outside the section";
+        if (!IsPatch(s) && (s.fs_offset > s.size || s.fs_size > s.size - s.fs_offset)) return "NCA section " + std::to_string(i) + ": file system outside the section";
     }
     // section key
     if (has_rights_) {
@@ -93,36 +97,72 @@ std::string Nca::Open(StoragePtr file, const KeySet& keys) {
     return "";
 }
 
-StoragePtr Nca::Decrypted(int i) const {
+namespace {
+// The counter's upper half: stored little-endian, used big-endian.
+std::array<u8, 8> Upper(const std::array<u8, 8>& iv) { std::array<u8, 8> up; std::reverse_copy(iv.begin(), iv.end(), up.begin()); return up; }
+
+// The parts of a section that lie before `at` come from one storage, the others from another.
+class SplitStorage final : public Storage {
+public:
+    SplitStorage(StoragePtr before, StoragePtr after, u64 at) : before_(std::move(before)), after_(std::move(after)), at_(at) {}
+    u64 Size() const override { return after_->Size(); }
+    bool Read(u64 off, void* dst, size_t n) const override {
+        const size_t first = off < at_ ? static_cast<size_t>(std::min<u64>(n, at_ - off)) : 0;
+        return (!first || before_->Read(off, dst, first)) && (first == n || after_->Read(off + first, static_cast<u8*>(dst) + first, n - first));
+    }
+private:
+    StoragePtr before_, after_;
+    u64 at_;
+};
+} // namespace
+
+std::string Nca::Raw(int i, StoragePtr& out) const {
     const NcaSection& s = sections_[i];
-    StoragePtr raw = Sub(file_, s.offset, s.size);
-    if (!raw) return nullptr;
-    if (s.encryption == 1) return raw;
-    if (s.encryption == 3) return std::make_shared<AesCtrStorage>(raw, ctr_key_, [&] {
-        std::array<u8, 8> up;
-        for (int k = 0; k < 8; ++k) up[k] = s.upper_iv[7 - k]; // stored little-endian, used big-endian
-        return up;
-    }(), s.offset);
-    return nullptr;
+    const std::string name = "NCA section " + std::to_string(i);
+    if (!s.sparse) {
+        out = Sub(file_, s.offset, s.size);
+        return out ? "" : name + " unreadable";
+    }
+    // sparse info: the range table (offset, size, header), where the data is in the archive, the table's generation
+    const u8* info = fs_headers_[i].data() + 0x148;
+    BucketTable table;
+    if (std::string e = table.Parse(info); !e.empty()) return name + ": " + e;
+    if (!table.entries) { out = Zeros(s.size); return ""; }
+    const u64 at = Get<u64>(info + 0x20);
+    if (table.offset > file_->Size() || table.size > file_->Size() - table.offset) return name + ": its sparse table is outside the archive";
+    StoragePtr data = Sub(file_, at, table.offset + table.size), packed = data ? Sub(data, table.offset, table.size) : nullptr;
+    if (!packed) return name + ": its sparse table is outside the archive";
+    std::array<u8, 8> iv = s.upper_iv; // the table's counter has a generation of its own
+    const u32 generation = u32{Get<u16>(info + 0x28)} << 16;
+    std::memcpy(iv.data(), &generation, 4);
+    const AesCtrStorage plain(packed, ctr_key_, Upper(iv), at + table.offset);
+    if (std::string e = OpenIndirect(data, Zeros(~u64{0} >> 1), plain, table.entries, out); !e.empty()) return name + ": " + e;
+    if (out->Size() < s.size) return name + ": its sparse table is too short";
+    return "";
+}
+
+std::string Nca::Decrypted(int i, StoragePtr& out) const {
+    const NcaSection& s = sections_[i];
+    if (std::string e = Raw(i, out); !e.empty()) return e;
+    if (s.encryption == 1) return "";
+    auto plain = std::make_shared<AesCtrStorage>(out, ctr_key_, Upper(s.upper_iv), s.offset);
+    if (s.encryption == 5) out = std::make_shared<SplitStorage>(out, plain, s.fs_offset); // the hash layers are not encrypted
+    else out = plain;
+    return "";
 }
 
 std::string Nca::Section(int i, const Nca* original, StoragePtr& out) const {
     const NcaSection& s = sections_[i];
     const std::string name = "NCA section " + std::to_string(i);
-    if (s.encryption != 1 && s.encryption != 3 && s.encryption != 4) return name + " encryption type " + std::to_string(s.encryption) + " is not implemented in NEXUS";
-    if (Get<u64>(fs_headers_[i].data() + 0x148 + 8)) return name + " is sparse (part of its data is only in the online shop's version), which is not implemented in NEXUS";
-    if (s.encryption != 4) {
-        out = Decrypted(i);
-        return out ? "" : name + " unreadable";
-    }
+    if (s.encryption != 1 && (s.encryption < 3 || s.encryption > 6)) return name + " encryption type " + std::to_string(s.encryption) + " is not implemented in NEXUS";
+    if (!IsPatch(s)) return Decrypted(i, out);
     // an update: its own data with changing counters, then the ranges that say what comes from where
-    StoragePtr raw = Sub(file_, s.offset, s.size);
+    StoragePtr raw;
+    if (std::string e = Raw(i, raw); !e.empty()) return e;
     BucketTable indirect, counters;
     if (std::string e = indirect.Parse(fs_headers_[i].data() + 0x100); !e.empty()) return name + ": " + e;
     if (std::string e = counters.Parse(fs_headers_[i].data() + 0x120); !e.empty()) return name + ": " + e;
-    std::array<u8, 8> up;
-    for (size_t k = 0; k < 8; ++k) up[k] = s.upper_iv[7 - k];
-    auto plain = std::make_shared<AesCtrStorage>(raw, ctr_key_, up, s.offset); // the tables themselves
+    auto plain = std::make_shared<AesCtrStorage>(raw, ctr_key_, Upper(s.upper_iv), s.offset); // the tables themselves
     StoragePtr t1 = Sub(plain, counters.offset, counters.size), t2 = Sub(plain, indirect.offset, indirect.size), own;
     if (!raw || !t1 || !t2 || !counters.size || !indirect.size) return name + ": an update without its tables";
     if (std::string e = OpenAesCtrEx(raw, *t1, counters.entries, ctr_key_, s.upper_iv, s.offset, own); !e.empty()) return name + ": " + e;
@@ -139,7 +179,7 @@ std::string Nca::OpenFs(int i, StoragePtr& out, const Nca* original) const {
     StoragePtr whole;
     if (std::string e = Section(i, original, whole); !e.empty()) return e;
     out = Sub(whole, s.fs_offset, s.fs_size);
-    if (!out) return "NCA section " + std::to_string(i) + (s.encryption == 4 ? ": file system outside the section" : " unreadable");
+    if (!out) return "NCA section " + std::to_string(i) + (IsPatch(s) ? ": file system outside the section" : " unreadable");
     BucketTable compressed;
     if (std::string e = compressed.Parse(fs_headers_[i].data() + 0x178); !e.empty()) return "NCA section " + std::to_string(i) + ": " + e;
     if (compressed.size) {
@@ -152,22 +192,24 @@ std::string Nca::OpenFs(int i, StoragePtr& out, const Nca* original) const {
 
 std::string Nca::VerifyPfs0Section(int i) const {
     const NcaSection& s = sections_[i];
-    if (!s.present || s.hash_type != 2) return "not a HierarchicalSha256 section";
-    StoragePtr d = Decrypted(i);
-    if (!d) return "section unreadable";
+    if (!s.present || (s.hash_type != 2 && s.hash_type != 5)) return "not a HierarchicalSha256 section";
     const u8* fh = fs_headers_[i].data() + 0x8;
+    if (s.sparse || Get<u32>(fh + 0x24) != 2) return ""; // (a part of the data is missing by design; other layer counts: not checked)
+    StoragePtr d;
+    if (std::string e = Decrypted(i, d); !e.empty()) return e;
+    auto hash = [&](const std::vector<u8>& v) { return s.hash_type == 5 ? Sha3_256(v) : Sha256::Hash(v); };
     const u32 block = Get<u32>(fh + 0x20);
     const u64 table_off = Get<u64>(fh + 0x28), table_size = Get<u64>(fh + 0x30);
     if (!block || table_size > (64u << 20)) return "bad hash table";
     std::vector<u8> table(static_cast<size_t>(table_size));
     if (!d->Read(table_off, table.data(), table.size())) return "hash table unreadable";
-    if (std::memcmp(Sha256::Hash(table).data(), fh, 32) != 0) return "hash table fails the master hash";
+    if (std::memcmp(hash(table).data(), fh, 32) != 0) return "hash table fails the master hash";
     std::vector<u8> buf;
     for (u64 off = 0, n = 0; off < s.fs_size; off += block, ++n) {
         const u64 len = std::min<u64>(block, s.fs_size - off);
         buf.resize(static_cast<size_t>(len));
         if (32 * (n + 1) > table.size() || !d->Read(s.fs_offset + off, buf.data(), buf.size())) return "data block unreadable";
-        if (std::memcmp(Sha256::Hash(buf).data(), table.data() + 32 * n, 32) != 0) return "data block " + std::to_string(n) + " fails its hash";
+        if (std::memcmp(hash(buf).data(), table.data() + 32 * n, 32) != 0) return "data block " + std::to_string(n) + " fails its hash";
     }
     return "";
 }

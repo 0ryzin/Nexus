@@ -47,6 +47,18 @@ public:
     std::vector<Source> source_;
     bool Part(size_t i, u64 off, u8* dst, size_t n) const override { return from_[source_[i].storage]->Read(source_[i].at + (off - starts_[i]), dst, n); }
 };
+class ZeroStorage final : public Storage {
+public:
+    explicit ZeroStorage(u64 size) : size_(size) {}
+    u64 Size() const override { return size_; }
+    bool Read(u64 off, void* dst, size_t n) const override {
+        if (off > size_ || n > size_ - off) return false;
+        std::memset(dst, 0, n);
+        return true;
+    }
+private:
+    u64 size_;
+};
 class Compressed final : public RangeStorage {
 public:
     StoragePtr data_;
@@ -137,6 +149,8 @@ std::string OpenAesCtrEx(StoragePtr raw, const Storage& table, u32 count, const 
     out = s;
     return {};
 }
+
+StoragePtr Zeros(u64 size) { return std::make_shared<ZeroStorage>(size); }
 
 std::string OpenIndirect(StoragePtr original, StoragePtr update, const Storage& table, u32 count, StoragePtr& out) {
     std::vector<u8> e; // {offset, offset in the source, source: 0 original, 1 update}, packed

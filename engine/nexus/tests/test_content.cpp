@@ -113,6 +113,34 @@ void Games(const std::string& dir) {
         for (size_t k = 0; k < r.size() && ok; ++k) ok = static_cast<u8>(r[k]) == k / 700;
         CHECK(ok && Text(g.romfs, "/noise.bin").size() == 40000, "its files (%zu, %zu)", z.size(), r.size());
     }
+    { // a game of which only what its update uses is there: the update gives the same files as with the whole game
+        GameContent whole, thin;
+        std::string e = OpenGame(open("base.nsp"), {open("update.nsp")}, keys, whole);
+        CHECK(e.empty(), "the whole game with its update: %s", e.c_str());
+        e = OpenGame(open("sparse.nsp"), {open("update.nsp")}, keys, thin);
+        CHECK(e.empty() && thin.notes.empty(), "a sparse game with its update: %s%s", e.c_str(), thin.notes.empty() ? "" : thin.notes[0].c_str());
+        std::vector<u8> a, b;
+        CHECK(whole.romfs && thin.romfs && whole.romfs->ReadAll(a) && thin.romfs->ReadAll(b) && a == b && !a.empty(), "the same RomFS (%zu, %zu bytes)", a.size(), b.size());
+        CHECK(Text(thin.romfs, "/hello.txt") == "hello from the update\n", "the update's file");
+    }
+    { // a compressed package is named as one
+        std::vector<u8> p(0x40, 0); // a PFS0 of one empty file "a.ncz"
+        std::memcpy(p.data(), "PFS0", 4);
+        p[4] = 1; p[8] = 8;
+        std::memcpy(p.data() + 0x28, "a.ncz", 5);
+        GameContent g;
+        CHECK(OpenGame(std::make_shared<fs::MemoryStorage>(p), {}, keys, g).find("compressed package") != std::string::npos, "NSZ is named");
+    }
+    { // SHA3-256 hashes, hash layers left unencrypted
+        GameContent g;
+        const std::string e = OpenGame(open("sha3.nca"), {}, keys, g);
+        CHECK(e.empty() && g.exefs.count("main") && Text(g.romfs, "/hello.txt") == "hello from a NEXUS RomFS\n", "an archive of a newer SDK: %s", e.c_str());
+        auto bad = Bytes(dir + "/sha3.nca");
+        const size_t at = 0xC00 + 0x2000; // inside the ExeFS
+        bad[at] ^= 1;
+        GameContent d;
+        CHECK(OpenGame(std::make_shared<fs::MemoryStorage>(bad), {}, keys, d).find("hash") != std::string::npos, "damage is noticed with SHA3 too");
+    }
     { // firmware: one archive in a file, one in parts
         Firmware f;
         CHECK(f.Open(dir + "/registered", keys) == 2, "two archives");

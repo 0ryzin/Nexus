@@ -125,12 +125,12 @@ def romfs(tree):
     body = h + dht + dmeta + fht + fmeta
     return body + bytes(o_data - len(body)) + data
 
-def sha_section(fs_blob, block=0x1000):
+def sha_section(fs_blob, block=0x1000, sha=hashlib.sha256):
     """HierarchicalSha256: hash table (one SHA-256 per block of the PFS0), then the PFS0."""
-    table = b"".join(hashlib.sha256(fs_blob[i:i + block]).digest() for i in range(0, len(fs_blob), block))
+    table = b"".join(sha(fs_blob[i:i + block]).digest() for i in range(0, len(fs_blob), block))
     pfs_off = align(len(table), 0x200)
     body = table + bytes(pfs_off - len(table)) + fs_blob
-    hd = hashlib.sha256(table).digest() + struct.pack("<II", block, 2) + struct.pack("<QQQQ", 0, len(table), pfs_off, len(fs_blob))
+    hd = sha(table).digest() + struct.pack("<II", block, 2) + struct.pack("<QQQQ", 0, len(table), pfs_off, len(fs_blob))
     return body, hd
 
 def ivfc_section(fs_blob, block_log2=14):
@@ -221,8 +221,10 @@ class Patched:
     """A section of an update (make_nca encrypts it): its own data in ranges of different generations."""
     def __init__(self, own, moves, end): self.own, self.moves, self.end = own, moves, end
 
-def make_nca(sections, program_id, rights_id=None, title_key=None, content=0, compressed=None):
-    """sections: list of (fs_type, hash_type, body, hash_data); body: bytes or Patched."""
+def make_nca(sections, program_id, rights_id=None, title_key=None, content=0, compressed=None, sparse=None, plain_hashes=None):
+    """sections: list of (fs_type, hash_type, body, hash_data); body: bytes or Patched. sparse: a section and
+    the ranges of it that are kept. plain_hashes: a section and where its file system starts; what is before
+    it stays unencrypted."""
     key_area = [rnd(16) for _ in range(4)]
     ctr_key = title_key if rights_id else key_area[2]
     hdr = bytearray(0xC00)
@@ -273,10 +275,29 @@ def make_nca(sections, program_id, rights_id=None, title_key=None, content=0, co
         fh[4] = 3                               # AES-CTR
         fh[8:8 + len(hd)] = hd
         fh[0x140:0x148] = upper
+        packed = ctr_enc(ctr_key, upper[::-1], off, sbody)
+        if plain_hashes and plain_hashes[0] == i:
+            fh[4] = 5
+            packed = sbody[:plain_hashes[1]] + packed[plain_hashes[1]:]
+        if sparse and sparse[0] == i: # only the kept ranges are stored, then the table of where they are
+            at, entries, kept = 0, [], b""
+            for lo, hi in sparse[1]:
+                if lo > at: entries.append((at, 0, 1))
+                entries.append((lo, len(kept), 0))
+                kept += packed[lo:hi]
+                at = hi
+            if at < len(packed): entries.append((at, 0, 1))
+            kept += bytes(align(len(kept), 0x200) - len(kept))
+            table, where = bucket(entries, "<QQI", len(packed)), 0xC00 + len(body)
+            generation = 7
+            iv = struct.pack("<I", generation << 16) + upper[4:]
+            fh[0x148:0x168] = bucket_header(len(kept), table, len(entries))
+            struct.pack_into("<QH", fh, 0x168, where, generation)
+            packed = kept + ctr_enc_at(ctr_key, iv, where + len(kept), table)
         hdr[0x400 + 0x200 * i:0x600 + 0x200 * i] = fh
         struct.pack_into("<II", hdr, 0x240 + 0x10 * i, off // 0x200, (off + len(sbody)) // 0x200)
         hdr[0x280 + 0x20 * i:0x2A0 + 0x20 * i] = hashlib.sha256(bytes(fh)).digest()
-        body += ctr_enc(ctr_key, upper[::-1], off, sbody)
+        body += packed
         off += len(sbody)
     struct.pack_into("<Q", hdr, 0x208, 0xC00 + len(body))
     return xts_enc_nintendo(header_key, bytes(hdr), 0) + body
@@ -331,6 +352,23 @@ open(os.path.join(a.out, "two.nsp"), "wb").write(package([meta(pid, 0, 0x80), tw
 open(os.path.join(a.out, "update.nsp"), "wb").write(package([meta(pid + 0x800, 0x20000, 0x81), upd, control(b"Game", b"1.2.0")]))
 open(os.path.join(a.out, "old_update.nsp"), "wb").write(package([meta(pid + 0x800, 0x10000, 0x81), upd, control(b"Game", b"1.1.0")]))
 open(os.path.join(a.out, "addon.nsp"), "wb").write(package([meta(pid + 0x1003, 0, 0x82), make_nca([(0, 3) + ivfc_section(romfs({"/extra.txt": b"an add-on\n"}))], pid + 0x1003, content=5)]))
+# ---- the game as the shop delivers it to someone who gets the update too: only what the update refers to
+used = []
+for k, m in enumerate(moves):
+    if m[2]: continue
+    lo = m[1] // 0x200 * 0x200
+    hi = min(align(m[1] + (moves[k + 1][0] if k + 1 < len(moves) else len(s1n)) - m[0], 0x200), align(len(s1[0]), 0x200))
+    used.append((lo, hi))
+merged = []
+for lo, hi in sorted(used):
+    if merged and lo <= merged[-1][1]: merged[-1] = (merged[-1][0], max(hi, merged[-1][1]))
+    else: merged.append((lo, hi))
+assert sum(hi - lo for lo, hi in merged) < len(s1[0]), "nothing left out"
+thin = make_nca([(1, 2) + s0, (0, 3) + s1], pid, sparse=(1, merged))
+open(os.path.join(a.out, "sparse.nsp"), "wb").write(package([meta(pid, 0, 0x80), thin, control(b"Game", b"1.0.0")]))
+# ---- the hashes of newer SDKs (SHA3-256), and hash layers that are not encrypted
+s0n = sha_section(exefs_blob, sha=hashlib.sha3_256)
+open(os.path.join(a.out, "sha3.nca"), "wb").write(make_nca([(1, 5) + s0n, (0, 6) + s1], pid, plain_hashes=(1, struct.unpack_from("<Q", s1[1], 0x10 + 0x18 * 5)[0])))
 # ---- a compressed RomFS (zeros, LZ4 and plain pieces)
 big = romfs({"/zeros.bin": bytes(70000), "/runs.bin": b"".join(bytes([k]) * 700 for k in range(100)), "/noise.bin": bytes(rng.randrange(256) for _ in range(40000))})
 packed, chead, kinds = compress_fs(big)

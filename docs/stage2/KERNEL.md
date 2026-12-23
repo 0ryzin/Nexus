@@ -206,7 +206,6 @@ waiters".
   +1 without a waiter, -1 when all that wait are woken, -2 when `count` is 0 or less, unchanged when some keep waiting.)
 - **SetThreadCoreMask's special cores** (23 Dec 2026): -1 any core of the mask, -2 the process's own core, -3 keep the ideal
   core and change only the mask.
-  They are not specified here from memory.
 - Timeouts are deadlines on the virtual clock. The scheduler wakes expired waiters when it picks
   the next thread, and shortens a slice budget so a deadline is not overshot by more than one
   slice.

@@ -26,6 +26,8 @@ struct BucketTable {
 std::string ReadBucketEntries(const Storage& table, u32 count, size_t entry_size, std::vector<u8>& out, u64& end);
 
 std::string OpenAesCtrEx(StoragePtr raw, const Storage& table, u32 count, const AesKey& key, const std::array<u8, 8>& upper_iv, u64 base_offset, StoragePtr& out);
+// A storage of zeros.
+StoragePtr Zeros(u64 size);
 std::string OpenIndirect(StoragePtr original, StoragePtr update, const Storage& table, u32 count, StoragePtr& out);
 std::string OpenCompressed(StoragePtr data, const Storage& table, u32 count, StoragePtr& out);
 

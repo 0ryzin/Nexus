@@ -19,7 +19,9 @@ and from the format specifications named in each file.
 | NSP (PFS0 + common tickets), XCI (secure HFS0 partition) | `runtime/runtime.cpp` `LoadContent` | NSP guest-execution-tested; XCI implemented, untested (no fixture yet) |
 | Updates (BKTR: AesCtrEx and indirect storage) and compressed NCAs | `fs/bucket_tree.*`, `fs/nca.*` | Implemented, tested with synthetic packages (`test_content`, `guest_content_update`); no real update tried |
 | Game + updates + add-on content, control data, firmware fonts | `runtime/content.*` | Implemented, tested the same way |
-| Sparse NCAs, NCA2/NCA0, XTS sections, personalized tickets, IVFC verification | — | Reported as not implemented |
+| Sparse sections (only what the update uses is stored; the rest reads as zeros), SHA3-256 hash kinds (5, 6), hash layers left unencrypted (encryption 5, 6) | implemented (23 Dec 2026) | `test_content`, synthetic archives |
+| **Compressed packages: NSZ, XCZ (`.ncz` archives)**; program segments compressed with ZBIC (flag bit 7, system 22.0.0+) | **missing** | The production engine plays NSZ and XCZ; a game in one of them cannot start on this engine yet. A zstd decoder is written but **not verified**, so it is not in the repository |
+| NCA2/NCA0, XTS sections, personalized tickets, IVFC verification | — | Reported as not implemented |
 
 **NSO.**
 - LZ4 block decompression, and the SHA-256 check of each decompressed segment when its flag is
@@ -77,7 +79,7 @@ and from the format specifications named in each file.
   the shared fonts.
 - **Unreadable files** are named in the engine's notes, and the game starts without them.
 
-`test_content` (71 checks) covers these with packages made by `tools/mknca.py` from synthetic keys,
+`test_content` (93 checks) covers these with packages made by `tools/mknca.py` from synthetic keys,
 including damaged tables. NEXUS's own tool writes those packages, so a real update is the next
 independent check. It has to be made on the user's computer.
 

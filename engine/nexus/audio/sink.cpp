@@ -4,6 +4,8 @@
 #include "audio/sink.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <future>
@@ -161,6 +163,30 @@ std::string HostSink::Using() const { std::lock_guard<std::mutex> g(m_); return 
 std::string HostSink::Why() const { std::lock_guard<std::mutex> g(m_); return why_; }
 
 namespace {
+// A file that takes the sound at the speed of a device (added to what it holds: a session may open it again).
+class FileSink final : public Sink {
+public:
+    explicit FileSink(const std::string& path) : Sink("file", kSampleRate / 5, kSampleRate / 100), file_(std::fopen(path.c_str(), "ab")) {}
+    ~FileSink() override { Close(); }
+    bool Open(std::string& why) {
+        if (!file_) { why = "the sound file cannot be made"; return false; }
+        next_ = std::chrono::steady_clock::now();
+        return StartThread(why);
+    }
+
+protected:
+    bool DeviceWrite(const i16* f, u32 count) override {
+        next_ += std::chrono::microseconds(u64{count} * 1000000 / kSampleRate);
+        std::this_thread::sleep_until(next_);
+        return std::fwrite(f, 2 * kChannels, count, file_) == count && std::fflush(file_) == 0;
+    }
+    void DeviceClose() override { if (file_) std::fclose(file_); file_ = nullptr; }
+
+private:
+    std::FILE* file_;
+    std::chrono::steady_clock::time_point next_;
+};
+
 std::unique_ptr<Sink> OpenBackEnd(const std::string& want, std::string& why) {
     std::string w;
     std::unique_ptr<Sink> s;
@@ -174,6 +200,10 @@ std::unique_ptr<Sink> OpenBackEnd(const std::string& want, std::string& why) {
         if (!s) w += (w.empty() ? "" : "; ") + w2;
     }
 #endif
+    if (!s && want.rfind("file:", 0) == 0) {
+        auto f = std::make_unique<FileSink>(want.substr(5));
+        if (f->Open(w)) s = std::move(f);
+    }
     if (!s) why = (w.empty() ? "no audio back end named " + want : w) + " (no sound)";
     return s;
 }

@@ -1032,3 +1032,10 @@ guard is now 20 thousand million with a host thread per core; the test's time li
 2. **Fix:** `kernel/svc_impl.cpp`, `gpu/shader/translate.cpp` (compiler version 10, so kept shaders are made anew).
 3. **Tested:** guest programs `kernel_test` (72 checks) and `smp_test` (20), interpreter and JIT; shader tests.
 4. **Recognise it:** the log names the call or the shader instruction as not supported.
+
+## Independent engine (engine/nexus): archives of newer SDKs and of games delivered with their update (23 Dec 2026)
+1. **Problem (found by reading, not reported):** a section with hash kind 5 or 6 or encryption kind 5 or 6, or a sparse one, was
+   refused, so such a game could not start.
+2. **Fix:** `fs/nca.cpp` (`Raw`, `Decrypted`), `common/sha3.h`.
+3. **Tested:** `test_content` with archives made by `tools/mknca.py`; not with a real one.
+4. **Still open:** NSZ and XCZ (see `docs/stage2/LOADERS.md`).

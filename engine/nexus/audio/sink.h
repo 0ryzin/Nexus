@@ -117,7 +117,8 @@ private:
 
 // The host's default output, as a HostSink: NEXUS_AUDIO=pulse|alsa|wasapi|none picks one; otherwise the
 // first that opens (Linux: PulseAudio, then ALSA; Windows: WASAPI). When none opens now, `why` says what
-// failed, and it is tried again every second. NEXUS_AUDIO=none: a silent sink.
+// failed, and it is tried again every second. NEXUS_AUDIO=none: a silent sink. NEXUS_AUDIO=file:<path>: what would be
+// played is written to that file as it would be played (16-bit stereo, 48 kHz, no header), for tests of the whole.
 std::unique_ptr<Sink> OpenDefaultSink(std::string& why);
 std::unique_ptr<Sink> OpenPulseSink(std::string& why);
 std::unique_ptr<Sink> OpenAlsaSink(std::string& why);

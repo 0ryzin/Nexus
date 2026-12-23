@@ -1100,7 +1100,8 @@ public:
     static bool Generic(u32 a) { return a >= 0x80 && a < 0x280; }
     u32 Input(u32 addr, u32 mode, Type t) {
         auto [it, fresh] = p_.inputs.emplace(addr, mode);
-        if (!fresh && it->second != mode) { Unsupported("attribute " + Hex(addr) + " read with two interpolation modes"); }
+        if (!fresh && (it->second ^ mode) == InCentroid) it->second &= ~static_cast<u32>(InCentroid); // both places: each read names its own
+        else if (!fresh && it->second != mode) { Unsupported("attribute " + Hex(addr) + " read with two interpolation modes"); }
         return Emit(Opcode::GetInput, t, {}, addr, mode);
     }
     bool Tess() const { return Stage() == ShaderType::TessellationInit || Stage() == ShaderType::Tessellation; }
