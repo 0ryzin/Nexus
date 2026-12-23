@@ -5,6 +5,7 @@
 // harness: the guest path (nvdrv ioctls from guest code) is tested by test_ipc. Original NEXUS code.
 #include "host_nv.h"
 
+#include <algorithm>
 #include <switch.h>
 
 #include <chrono>

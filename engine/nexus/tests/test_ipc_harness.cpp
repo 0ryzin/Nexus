@@ -3,6 +3,7 @@
 // test service ("nxtest"), and the two SVCs libnx's IPC headers call. A message libnx builds in the
 // host "TLS" buffer is copied to the guest thread's TLS, handled by NEXUS's svcSendSyncRequest
 // path (kernel/ipc.cpp), and the reply is copied back for libnx to parse.
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>

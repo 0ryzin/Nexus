@@ -2,6 +2,7 @@
 // The state an audio renderer's effect keeps between frames. Original NEXUS code; see renderer.h.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <vector>
 

@@ -24,7 +24,8 @@ struct GlobalBases {
 // predecessor leaves the same base in that register).
 GlobalBases FindGlobalBases(const ir::Program& p);
 
-// Which constant-buffer word each of `values` is a plain copy of (values that are not are left out).
-std::map<u32, std::pair<u32, u32>> TraceCbufWords(const ir::Program& p, const std::set<u32>& values);
+// What each of `values` is made of: constant-buffer words at fixed offsets, as they are or masked, shifted and combined
+// with OR (values that are something else are left out).
+std::map<u32, ir::HandleExpr> TraceCbufWords(const ir::Program& p, const std::set<u32>& values);
 
 } // namespace nexus::gpu::shader

@@ -253,7 +253,36 @@ int main() {
         }
         CHECK(p.textures.size() == 1, "bindless: one texture");
         Spirv("bindless", p);
-        CHECK(Refused(Build({ldc, 0x5c18000000000000ull | PT | 8 | (u64{8} << 8) | (u64{8} << 20), v(0xdeb8, 0xF, 20, 2, 8)}), "not a word read"), "a computed handle refused");
+        CHECK(Refused(Build({ldc, 0x5c18000000000000ull | PT | 8 | (u64{8} << 8) | (u64{8} << 20), v(0xdeb8, 0xF, 20, 2, 8)}), "not made of constant buffer words"), "a computed handle refused");
+        // A texture's word and a sampler's kept apart: tex & 0xFFFFF | sampler << 20, by TEX.B, and TXQ.B
+        const u64 ldc2 = 0xef94000000000000ull | PT | 9 | (u64{255} << 8) | (u64{0x30} << 20) | (u64{4} << 36);
+        const u64 mask = 0x0400000000000000ull | PT | 8 | (u64{8} << 8) | (u64{0xFFFFF} << 20); // LOP32I.AND
+        const u64 shl = 0x3848000000000000ull | PT | 9 | (u64{9} << 8) | (u64{20} << 20);
+        const u64 lor2 = 0x5c40000000000000ull | (u64{1} << 41) | PT | 8 | (u64{8} << 8) | (u64{9} << 20); // LOP.OR
+        const ir::Program two = Build({ldc, ldc2, mask, shl, lor2, v(0xdeb8, 0xF, 20, 2, 8) | (u64{3} << 37), v(0xdf50, 0x3, 32, 8, 0) | (u64{1} << 22)});
+        CHECK(two.Translated(), "two words: %s", two.Translated() ? "" : two.unsupported[0].what.c_str());
+        CHECK(two.handle_exprs.size() == 1 && two.textures.size() == 1 && two.textures.begin()->first == ir::kHandleExpr, "two words: one handle, one texture (%zu, %zu)", two.handle_exprs.size(), two.textures.size());
+        if (!two.handle_exprs.empty()) {
+            const ir::HandleExpr& x = two.handle_exprs[0];
+            CHECK(x.terms.size() == 2 && !x.constant && x.terms[0] == (ir::HandleExpr::Term{3, 0x24, 0xFFFFF, 0}) && x.terms[1] == (ir::HandleExpr::Term{4, 0x30, 0xFFF, 20}), "two words: the terms");
+        }
+        Spirv("bindless_two", two);
+        CHECK(Refused(Build({ldc, shl, lor2, v(0xdeb8, 0xF, 20, 2, 8)}), "not made of constant buffer words"), "an unknown word in a handle refused");
+        // An array: c[3][0x20 + 8 r4], the index not bounded, then masked to 0..3
+        const u64 shl3 = 0x3848000000000000ull | PT | 10 | (u64{4} << 8) | (u64{3} << 20), low = 0x0400000000000000ull | PT | 4 | (u64{4} << 8) | (u64{3} << 20);
+        const u64 at = 0xef94000000000000ull | PT | 8 | (u64{10} << 8) | (u64{0x20} << 20) | (u64{3} << 36);
+        for (const bool masked : {false, true}) {
+            const u64 nop = 0x50b0000000070f00ull;
+            const ir::Program arr = Build({masked ? low : nop, shl3, at, v(0xdeb8, 0xF, 20, 2, 8) | (u64{3} << 37)});
+            CHECK(arr.Translated() && arr.textures.size() == (masked ? 4u : 32u) && arr.array_handles.size() == arr.textures.size(), "an array: %zu elements %s", arr.textures.size(), arr.Translated() ? "" : arr.unsupported[0].what.c_str());
+            if (!arr.Translated()) continue;
+            CHECK(arr.handle_exprs[2].terms[0].offset == 0x30, "an array: where its third element is");
+            ir::ThreadState st; Fill(st); std::vector<Request> rq;
+            st.r[4] = 2;
+            st.cbuf = [](u32 slot, u32 off) { return slot == 3 ? 0x700u + off : 0u; };
+            CHECK(Run(arr, st, rq) && rq.size() == 1 && rq[0].info.handle == (ir::kHandleExpr | 2), "an array: the element read");
+            Spirv(masked ? "bindless_array4" : "bindless_array", arr);
+        }
     }
     { // TMML.LOD in a pixel program: 8.8 fixed point, the computed level then the one read
         ShaderHeader h{};

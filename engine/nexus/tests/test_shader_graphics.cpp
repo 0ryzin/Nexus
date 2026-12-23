@@ -231,7 +231,7 @@ int main() {
             Spirv("fragment_derivatives", p, SpirvStage::Fragment);
         }
         Asm b; b.Emit(Ipa(8, 0x80, 0)); b.Emit(shfl(9, 8, 1)); b.Emit(Fmul(0, 9, 8)); b.Exit();
-        CHECK(Refused(Build(b, PixelHeader(1, 1)), "SHFL result"), "shfl read by fmul refused");
+        { const ir::Program p = Build(b, PixelHeader(1, 1)); CHECK(p.Translated() && EmitSpirv(p, SpirvStage::Fragment).error.empty(), "shfl read by fmul: the neighbour's value"); }
         Asm c; c.Emit(Ipa(8, 0x80, 0)); c.Emit(shfl(9, 8, 1)); c.Emit(fswz(0, 9, 8, 0xa5)); c.Exit();
         CHECK(Refused(Build(c, PixelHeader(1, 1)), "quad operation"), "fswzadd d/dy op on a lane-1 shuffle refused");
         Asm d; d.Emit(Ipa(8, 0x80, 0)); d.Emit(shfl(9, 8, 1)); d.Mov32i(8, 0); d.Emit(fswz(0, 9, 8, 0x99)); d.Exit();

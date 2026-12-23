@@ -4,6 +4,7 @@
 //  - guest instruction words come from LLVM's assembler (tests/encodings.inc);
 //  - SVC handlers registered here are test fixtures that check the dispatch path; they are not
 //    kernel functionality and are not linked into anything else.
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

@@ -31,7 +31,7 @@
 namespace nexus::gpu::shader {
 
 // Bump whenever translation, optimisation or emission change what is generated.
-constexpr u32 kShaderCompilerVersion = 7; // 7: vertex id offset, dual source, clip planes; 6: transform feedback (22 Dec 2026); 5: jump tables; 4: storage images, texture handles in registers, TMML, four gather offsets, half results (22 Dec 2026); 3: condition codes, functions, 25 more instructions, effects under a predicate (22 Dec 2026); 2: textures, depth, local memory, geometry, ... (16 Dec 2026)
+constexpr u32 kShaderCompilerVersion = 8; // 8: position swizzle, colour saturation, sample offsets in registers, handles of several words; 7: vertex id offset, dual source, clip planes; 6: transform feedback (22 Dec 2026); 5: jump tables; 4: storage images, texture handles in registers, TMML, four gather offsets, half results (22 Dec 2026); 3: condition codes, functions, 25 more instructions, effects under a predicate (22 Dec 2026); 2: textures, depth, local memory, geometry, ... (16 Dec 2026)
 
 struct CompiledShader {
     SpirvStage stage = SpirvStage::Vertex;
@@ -51,10 +51,13 @@ struct CompiledShader {
     bool reads_vertex_id = false;  // a vertex program reads its vertex id: it has the push constant of spirv.h
     bool reads_front_face = false; // a pixel program reads the front-face input (a[0x3FC])
     bool writes_layer = false, writes_viewport = false; // vertex, evaluation and geometry programs (a[0x64], a[0x68])
+    bool uses_lanes = false, uses_shuffle = false, uses_quad = false; // subgroup features: lane masks (at most 32 lanes), shuffles, quad swaps
     bool uses_vote = false, interpolates_at_offset = false; // need device features (VOTE: subgroups; IPA at an offset)
     // Global memory: the constant-buffer base pointers the accesses were traced to (slot, offset of
     // the low word), why tracing failed (empty: every access traced), and whether the program writes.
     std::vector<std::pair<u32, u32>> global_bases;
+    std::set<u32> array_handles;               // Program::array_handles
+    std::vector<ir::HandleExpr> handle_exprs; // of texture and image handles with ir::kHandleExpr
     std::vector<u32> global_images;  // the image uses whose memory is accessed
     std::string global_unresolved;
     bool global_writes = false;

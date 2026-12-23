@@ -215,6 +215,8 @@ std::string UnsupportedState(const u32* regs) {
         {0x166C, 1, 0, "line stipple"},
         {0x1688, 1, 0, "two-sided lighting"},
         {0x168C, 1, 0, "polygon stipple"},
+        {0x1620, 0xFFFFFFFF, 0, "primitive ids with an offset (ADD_TO_PRIMITIVE_ID)"},
+        {0x1624, 0xFFFFFFFF, 0, "primitive ids with an offset (LOAD_PRIMITIVE_ID)"},
         {0x1924, 1, 0, "pixel centres at integers (SET_VIEWPORT_PIXEL)"},
         {0x1948, 1, 0, "a separate topology state (SET_PRIMITIVE_TOPOLOGY_CONTROL)"},
         {0x197C, 1, 0, "the clip id test"},
@@ -285,6 +287,13 @@ std::string ReadMultisample(const u32* regs, u32 samples, const Capabilities& ca
     return {};
 }
 
+// What a program's use of lanes asks of the device's subgroups.
+std::string SubgroupGap(const shader::CompiledShader& sh, const Capabilities& caps, VkShaderStageFlags stage) {
+    if (sh.uses_lanes && !(caps.lane_stages & stage)) return "renderer: lane masks (the Vulkan device has no subgroups of up to 32 threads with ballots in this stage)";
+    if (sh.uses_shuffle && !(caps.shuffle_stages & stage)) return "renderer: SHFL (the Vulkan device has no subgroup shuffles in this stage)";
+    if (sh.uses_quad && !(caps.quad_stages & stage)) return "renderer: SHFL within a quad (the Vulkan device has no quad operations in this stage)";
+    return {};
+}
 } // namespace
 
 VkRenderPass VulkanRenderer::RenderPass(const SurfaceSet& s, std::string& why) {
@@ -486,6 +495,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             if (s.shader->global_writes && (s.stage == shader::SpirvStage::Fragment ? !caps.fragment_stores_and_atomics : !caps.vertex_stores_and_atomics))
                 return "renderer: global memory writes in this stage (the Vulkan device does not allow stores there)";
         }
+        if (std::string e = SubgroupGap(*s.shader, caps, VkStage(s.stage)); !e.empty()) return e;
         if (s.shader->uses_vote && !(caps.vote_stages & VkStage(s.stage))) return "renderer: VOTE in this stage (the Vulkan device has no subgroup votes there)";
         if (s.shader->interpolates_at_offset && !caps.sample_rate_shading) return "renderer: interpolation at an offset (the Vulkan device has no sampleRateShading)";
         slots.push_back(j);
@@ -499,7 +509,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             StageResources r;
             r.uniform_buffers = static_cast<u32>(std::popcount(sh.cbufs_used)) + !sh.images.empty();
             r.storage_buffers = sh.uses_global ? 1 : 0;
-            r.textures = static_cast<u32>(sh.textures.size());
+            r.textures = static_cast<u32>(sh.textures.size() - sh.iface.texture_absent.size());
             if (std::string e = CheckStageResources(kStageName[j], r, caps.limits); !e.empty()) return "renderer: " + e;
             total.uniform_buffers += r.uniform_buffers;
             total.storage_buffers += r.storage_buffers;
@@ -736,7 +746,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     for (u32 n = 0; n < viewport_count; ++n) {
         VkViewport& vp = viewports[n];
         const u32 vb = 0x0A00 + n * 32;
-        const float sx = F(reg(vb)), sy = F(reg(vb + 4)), sz = F(reg(vb + 8));
+        const float sx = std::fabs(F(reg(vb))), sy = F(reg(vb + 4)), sz = F(reg(vb + 8)); // (a negative X scale: PositionSwizzle)
         const float ox = F(reg(vb + 0xC)), oy = F(reg(vb + 0x10)), oz = F(reg(vb + 0x14));
         if (viewport_count > 1 && (!(sx > 0.0f) || sy == 0.0f)) { // one the guest has not set: it covers nothing
             vp = {0, 0, 1, 1, 0, 1};
@@ -744,6 +754,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         }
         if (!(sx > 0.0f) || !(sy != 0.0f) || !std::isfinite(sx) || !std::isfinite(sy))
             return "renderer: viewport scale " + std::to_string(sx) + ", " + std::to_string(sy) + " is not supported yet";
+        if (PositionSwizzle(d.regs, n) != PositionSwizzle(d.regs, 0)) return "renderer: viewports with different coordinate swizzles or X directions";
         // window = scale * ndc + offset, as Vulkan's x + width/2 * (ndc + 1) with a negative height for a negative scale
         vp.x = ox - sx; vp.width = 2.0f * sx;
         vp.y = oy - sy; vp.height = 2.0f * sy;
@@ -1519,6 +1530,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     if (!c.shader || !c.shader->Ok()) return "renderer: a compute launch without a compiled program";
     const shader::CompiledShader& sh = *c.shader;
     if (sh.cbufs_used >> 8) return "renderer: a compute program reads a constant buffer slot above 7 (the QMD binds 0..7)";
+    if (std::string e = SubgroupGap(sh, caps, VK_SHADER_STAGE_COMPUTE_BIT); !e.empty()) return e;
     if (sh.uses_vote && !(caps.vote_stages & VK_SHADER_STAGE_COMPUTE_BIT)) return "renderer: VOTE in a compute program (the Vulkan device has no subgroup votes there)";
     if (sh.uses_global) {
         if (!sh.global_unresolved.empty() && !view_.available()) return "renderer: global memory: " + sh.global_unresolved;
@@ -1534,7 +1546,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
         StageResources res;
         res.uniform_buffers = static_cast<u32>(std::popcount(sh.cbufs_used & 0xFFu)) + !sh.images.empty();
         res.storage_buffers = sh.uses_global ? 1 : 0;
-        res.textures = static_cast<u32>(sh.textures.size());
+        res.textures = static_cast<u32>(sh.textures.size() - sh.iface.texture_absent.size());
         if (std::string e = CheckStageResources("compute program", res, caps.limits); !e.empty()) return "renderer: " + e;
     }
     if (!c.grid[0] || !c.grid[1] || !c.grid[2]) { ++dispatches_; return {}; } // an empty grid: nothing runs
@@ -1551,7 +1563,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
             if (sh.cbufs_used >> i & 1) lb.push_back({sh.iface.cbuf_binding_base + i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         if (sh.uses_global) lb.push_back({sh.iface.global_table_binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         for (u32 r = 0; r < sh.textures.size(); ++r)
-            lb.push_back({sh.iface.texture_binding_base + r, sh.iface.texture_buffer.count(sh.textures[r].first) ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            if (!sh.iface.texture_absent.count(sh.textures[r].first)) lb.push_back({sh.iface.texture_binding_base + r, sh.iface.texture_buffer.count(sh.textures[r].first) ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                           1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         if (!sh.images.empty()) lb.push_back({sh.iface.image_binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};

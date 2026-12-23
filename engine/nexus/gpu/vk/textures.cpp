@@ -44,11 +44,12 @@ std::string TextureSet::Add(const shader::CompiledShader& sh, VkShaderStageFlagB
                             AddressSpace& as, int sampler_via_header) {
     const Functions& f = dev_.fn();
     for (u32 r = 0; r < sh.textures.size(); ++r) {
-        if (r >= 32) return "more than 32 textures in one stage";
+        if (r >= kStageTextures) return "more than " + std::to_string(kStageTextures) + " textures in one stage";
         const auto& [handle, use] = sh.textures[r];
+        if (sh.iface.texture_absent.count(handle)) continue; // an array's element that holds none
         TextureDescriptors desc;
         std::string why;
-        if (!ReadTextureDescriptors(regs, cbufs, as, handle, desc, why, sampler_via_header)) return why;
+        if (!ReadTextureDescriptors(regs, cbufs, sh.handle_exprs, as, handle, desc, why, sampler_via_header)) return why;
         const auto kind_it = sh.iface.texture_kind.find(handle);
         const shader::AttrType kind = kind_it == sh.iface.texture_kind.end() ? shader::AttrType::Float : kind_it->second;
         Tex t;

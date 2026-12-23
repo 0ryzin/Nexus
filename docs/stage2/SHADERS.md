@@ -190,15 +190,16 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | POPC, FLO | R, C, I | invert, signed, .SH | |
 | I2F | R, C, I | 8/16/32-bit sources, byte select, signed abs/neg, to f32 | f16/f64, 64-bit sources, rounding modes |
 | F2I | R, C, I | f32 to 8/16/32-bit, round/floor/ceil/trunc, saturating, NaN to 0 | 64-bit, f16/f64 |
-| I2I | R, C, I | to 32 bits; narrower with .SAT | narrowing without .SAT |
+| I2I | R, C, I | to 32 bits; narrower with .SAT, or keeping the low bits (extended by the result's sign; not confirmed on hardware) | 64-bit |
 | F2F | R, C, I | f32: round/floor/ceil/trunc, .SAT; f16 to f32 (low or .H1 half); f32 to f16 nearest even | f64, other rounding to f16 |
 | IMAD | R, C, I, RC | low product, .HI with equal signedness | .SAT, .X, .CC, .HI mixed |
-| SHFL + FSWZADD | | the derivative pair (pixel shaders): fine d/dx, d/dy | any other use |
+| SHFL | | every mode, over the device's subgroup (at most 32 lanes); across a quad with quad swaps | |
+| FSWZADD | | the second half of a derivative (pixel shaders): fine d/dx, d/dy | any other use |
 | HADD2, HMUL2, HFMA2, HSET2, HSETP2 | R, C, I (HFMA2: C as b or c), and the _32I forms | per-lane operand selection (both, F32, H0_H0, H1_H1), neg, abs, .SAT, result modes, .BF, .H_AND | FMZ |
 | LDG, STG | | 8/16/32/64/128 bits, 32-bit or register-pair (.E) addresses with signed offsets, under a predicate; 8- and 16-bit stores by two atomics, so neighbours are kept | the LDG form with a predicate output |
 | ATOM, ATOM.CAS, RED | | 32-bit add, signed/unsigned min and max, and, or, xor, exchange, INC, DEC, F32 add, compare-and-swap | SAFEADD, 64-bit |
 | LDL, STL | | 8/16 (signed or not)/32/64/128 bits, register + 24-bit offset; size from the header (or the compute launch); under a predicate | programs declaring no local memory |
-| S2R | | thread and block indices (compute), Y direction (graphics, from the viewport state) | lane id, lane masks, clocks, invocation id, thread kill, others |
+| S2R | | thread and block indices (compute), Y direction (graphics, from the viewport state) ; packed thread id; lane id and lane masks (the device's subgroup); helper pixels | clocks, others |
 | FSET, ISET, PSETP | R, C, I | all comparisons, .BF, AND/OR/XOR | .CC, .X |
 | ALD, AST, AL2P | | vertex shaders: generic attributes, vertex/instance id, position, point size, clip distances, layer, viewport; geometry shaders: per-vertex inputs (vertex register), primitive id, outputs incl. layer and viewport; indexed access to the attributes the header declares; under a predicate | indexed patch attributes |
 | ALD/AST (tessellation) | | control: per-vertex inputs (ISBERD handle), per-vertex outputs by output vertex index, patch outputs (levels at 0x000/0x010, attributes from 0x020), outputs read back (.O, .P.O); evaluation: per-vertex and patch inputs, the tessellation coordinate (.O a[0x2F0/0x2F4] with the lane id as vertex) | indexed attributes, patch inputs in control shaders |
@@ -220,9 +221,9 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | SUATOM, SURED | | 32-bit add, min, max, inc, dec, and, or, xor, exchange, compare-and-swap | 64-bit; SURED types other than U32 (their field is not documented) |
 | BRX | | a jump table in a constant buffer whose index is limited by IMNMX or ISETP | other indirect jumps |
 | IADD3, IMUL, IMUL32I, IMAD32I, IMADSP, ISCADD32I, LEA, LEA.HI, SHF, PRMT, ICMP, FCMP, FCHK, P2R, R2P, PSET, CSET, CSETP | as the hardware has them | the fields envydis names | listed in translate.cpp |
-| VOTE, MEMBAR, CCTL | | VOTE.ALL/ANY/EQ to a predicate, over the device's subgroup | VOTE's thread mask (a guest warp has 32 threads) |
+| VOTE, MEMBAR, CCTL | | VOTE.ALL/ANY/EQ to a predicate, over the device's subgroup ; the mask of the threads (devices whose subgroups have at most 32) | VOTE.VTG |
 
-Still refused: doubles, the video instructions (VMAD and its family), IDP, general SHFL and
+Still refused: doubles, the video instructions (VMAD and its family), IDP, general
 FSWZADD, vertex program A, and the modifiers in the last column.
 
 **Effects under a predicate** (22 Dec 2026): stores, atomics, attribute writes and OUT under a
@@ -238,8 +239,18 @@ the words it read are part of the compiled program's key (`StageInterface::const
 **Texture handles in registers** (22 Dec 2026): the .B forms take the handle from a register. The
 compiler follows it back to the constant buffer word it was copied from
 (`TraceCbufWords`), and that word's place becomes the texture's name (`kHandleInCbuf`). The
-renderer reads the handle there for every draw. A handle computed any other way (an indexed
-array of textures, or a texture and a sampler combined from two words) is refused.
+renderer reads the handle there for every draw. Since 23 Dec 2026 a handle may also be put together
+from up to four such words, each masked and shifted, with OR (engines that keep textures and samplers
+apart): `HandleExpr`, evaluated by the renderer.
+
+**Arrays of textures** (23 Dec 2026): when the word's offset is an unknown index times a stride plus a
+constant, every element becomes a texture of its own (as many as a mask on the index allows, else 32).
+The program compares the handle it read with the elements' words and switches to the one that is equal,
+so nothing has to be known about the index. Implicit levels are computed before the switch, since the
+threads of a quad may take different elements. An element whose header cannot be read or is of another
+kind (dimensions, layers, samples) is left out (`StageInterface::texture_absent`) and gives zeros.
+Limits: elements past the 32nd of an array whose index is not masked give zeros too; two indices in one
+handle, arrays of storage images, and handles from other memory are refused.
 
 **Storage images** (22 Dec 2026): image instructions become global memory accesses. The program
 computes the texel's address in the image's own layout, block-linear or pitch, from a record of 16
@@ -303,8 +314,7 @@ Semantics chosen where the hardware's are not documented (each to be confirmed o
 .FMZ gives +0 for a zero operand (the sign is not documented); F2F to half writes zeros above the
 16-bit result. Derivatives are the pattern nouveau emits for DFDX/DFDY (SHFL.BFLY lane xor 1 or
 2 with bound 0x1c03, then FSWZADD 0x99 or 0xa5: SUB/SUBR per quad lane), translated as SPIR-V
-fine derivatives; nothing else may read the SHFL result, and the source must not change between
-the two. PCNT pushes a continue point; CONT pops what is above it and the entry and jumps there
+fine derivatives when the source does not change between the two. PCNT pushes a continue point; CONT pops what is above it and the entry and jumps there
 (nouveau places PCNT at the loop head, targeting itself).
 
 RRO with MUFU: RRO's output is a range-reduced value in a format the hardware does not document;

@@ -393,11 +393,15 @@ bool ReadProgramCached(ProgramCodeCache& cache, AddressSpace& as, u64 addr, u32 
 void TextureTypes(shader::StageInterface& iface, const shader::CompiledShader& sh, const u32* regs, const ConstantBufferBinding* cbufs, AddressSpace& as,
                   int sampler_via_header) {
     for (const auto& [handle, use] : sh.textures) {
-        (void)use;
         TextureDescriptors desc;
         std::string why;
-        if (!ReadTextureDescriptors(regs, cbufs, as, handle, desc, why, sampler_via_header)) continue;
+        const bool element = sh.array_handles.count(handle); // of an array: it may be none the program reads
+        if (!ReadTextureDescriptors(regs, cbufs, sh.handle_exprs, as, handle, desc, why, sampler_via_header)) {
+            if (element) iface.texture_absent.insert(handle);
+            continue;
+        }
         const TextureHeader h = DecodeTic(desc.tic);
+        if (element && !TextureFitsUse(h, use)) { iface.texture_absent.insert(handle); continue; }
         if (h.r_type == 3) iface.texture_kind[handle] = shader::AttrType::Sint;
         else if (h.r_type == 4) iface.texture_kind[handle] = shader::AttrType::Uint;
         if (h.type != TicType::D1Buffer && (!h.normalized_coords || DecodeTsc(desc.tsc).force_unnormalized)) iface.texture_rect.insert(handle);
@@ -519,9 +523,9 @@ private:
             shader::StageInterface iface;
             iface.constants = std::move(constants);
             iface.cbuf_binding_base = j * 18;
-            iface.texture_binding_base = 6 * 18 + j * 32; // after the 6 x 18 constant buffers; 32 per stage
-            iface.global_table_binding = 6 * 18 + 6 * 32 + j;
-            iface.image_binding = 6 * 18 + 6 * 32 + 6 + j;
+            iface.texture_binding_base = 6 * 18 + j * kStageTextures; // after the 6 x 18 constant buffers
+            iface.global_table_binding = 6 * 18 + 6 * kStageTextures + j;
+            iface.image_binding = 6 * 18 + 6 * kStageTextures + 6 + j;
             // integer vertex attributes and render targets are integers to the shader
             static const shader::AttrType kKind[3] = {shader::AttrType::Float, shader::AttrType::Sint, shader::AttrType::Uint};
             for (u32 i = 0; i < 32; ++i) iface.vertex_input[i] = kKind[static_cast<int>(VertexAttributeKind(regs_[(0x1160 + 4 * i) / 4]))];
@@ -541,6 +545,7 @@ private:
                 if (iface.color_output[0] != shader::AttrType::Float) iface.alpha_func = 7; // (integers have no alpha test: OpenGL's rule)
             }
             if (st.stage == shader::SpirvStage::Fragment) iface.dual_source = DualSource();
+            if (st.stage == shader::SpirvStage::Fragment) iface.color_saturate = regs_[0x13A8 / 4] & 0x33333333; // SET_PS_SATURATE
             // draws of points: the last program before rasterisation must write PointSize (Vulkan). From
             // the program when SET_ATTRIBUTE_POINT_SIZE (0x1910) is enabled, else SET_POINT_SIZE (0x1518)
             // (open-gpu-doc names; deko3d leaves the attribute on and sets the size register, so the
@@ -559,6 +564,7 @@ private:
                     }
                 iface.ignore_layer = !Bits(regs_[0x15CC / 4], 16, 16); // SET_RT_LAYER: V_SELECTS_LAYER
                 iface.clip_planes = static_cast<u8>(regs_[0x1510 / 4]); // SET_USER_CLIP_ENABLE
+                iface.position_swizzle = PositionSwizzle(regs_.data(), 0);
                 if (points) {
                     const float ps = std::bit_cast<float>(regs_[0x1518 / 4]);
                     if (!(ps > 0.0f) || ps > 2048.0f) return c.Gap("draw: point size (SET_POINT_SIZE) " + Hex(regs_[0x1518 / 4]));
@@ -590,7 +596,7 @@ private:
             // textures with integer formats are sampled with integer types: compiled again with their handles
             // (a texture that cannot be read is left to the renderer, which names the reason)
             TextureTypes(iface, *st.shader, regs_.data(), st.cbufs.data(), c.as, -1);
-            if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.image_shape.empty()) {
+            if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty() || !iface.image_shape.empty()) {
                 st.shader = c.gpu.shader_cache->Get(st.stage, guest, iface);
                 if (!st.shader->Ok()) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + st.shader->error);
             }
@@ -936,7 +942,7 @@ private:
         if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
         // integer textures are sampled with integer types: compiled again with their handles (as for draws)
         TextureTypes(iface, *call.shader, regs_.data(), call.cbufs.data(), c.as, call.sampler_via_header);
-        if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.image_shape.empty()) {
+        if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty() || !iface.image_shape.empty()) {
             call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, guest, iface);
             if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
         }

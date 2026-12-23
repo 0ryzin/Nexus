@@ -396,7 +396,7 @@ extension is named in the message. Checked against the code on 23 Dec 2026.
 | Depth formats ZF32_X24S8, S8, V8Z24 and the coverage formats as targets | |
 | Depth clear values outside 0..1; colour clears with a reordered `CT_SELECT` list | |
 | `SET_WINDOW_ORIGIN` MODE LOWER_LEFT | no source shows its effect |
-| The viewport transform switched off; a viewport X scale of 0 or below | |
+| The viewport transform switched off; a viewport X scale of 0; viewports of one draw with different coordinate swizzles | |
 | Front and back polygons filled in different ways without culling | |
 | Smooth points; an aliased line width that differs from the other one | |
 | Line loops, quads and polygons with tessellation, geometry programs or transform feedback | |
@@ -420,10 +420,10 @@ the code):
   two-sided lighting, iterated blending, window offsets, constant colour rendering, `SET_SINGLE_CT_WRITE_CONTROL`, filling
   through a triangle, target layers offset by the viewport, colour keys, sRGB targets written without encoding, inner
   polygon edges, `SET_VERTEX_GLOBAL_BASE_OFFSET`, a vertex id from an attribute, pixel centres at integers, a separate
-  topology state, the clip id test.
-- **Ignored, with an effect that is not known or not visible:** `SET_COLOR_CLAMP`, `SET_PS_SATURATE` (they clamp what a
-  program writes to float targets), `SET_SHADER_CONTROL`'s NaN rules, `SET_BLEND_PER_FORMAT_ENABLE`,
-  `SET_ATTRIBUTE_DEFAULT`, the viewport coordinate swizzle, primitive id offsets, pixel shader interlock.
+  topology state, the clip id test, primitive id offsets.
+- **Ignored, with an effect that is not known or not visible:** `SET_COLOR_CLAMP`, `SET_SHADER_CONTROL`'s NaN rules, `SET_BLEND_PER_FORMAT_ENABLE`,
+  `SET_ATTRIBUTE_DEFAULT`, pixel shader interlock. (`SET_PS_SATURATE`, the viewport coordinate swizzle and a negative
+  viewport X scale are compiled into the programs.)
 - **No effect on results:** Z-cull, compression, cache control, buffer sizes and throttles, performance counters, the shadow
   scratch registers, spare methods.
 

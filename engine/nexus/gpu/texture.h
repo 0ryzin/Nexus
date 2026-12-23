@@ -20,6 +20,7 @@
 
 #include "common/types.h"
 #include "gpu/block_linear.h"
+#include "gpu/shader/ir.h"
 
 namespace nexus::gpu {
 
@@ -127,7 +128,11 @@ struct TextureDescriptors {
     u32 tic[8] = {}, tsc[8] = {};
 };
 // `sampler_via_header`: -1 reads SET_SAMPLER_BINDING (3D); 0 or 1 is the compute QMD's SAMPLER_INDEX.
-bool ReadTextureDescriptors(const u32* regs, const ConstantBufferBinding* stage_cbufs, AddressSpace& as, u32 handle,
+constexpr u32 kStageTextures = 128; // texture bindings set aside for each stage
+// Whether a texture is of the kind the program reads (its dimensions, layers, samples and depth comparison).
+bool TextureFitsUse(const TextureHeader& h, const shader::ir::TexBinding& use);
+using HandleExprs = std::vector<shader::ir::HandleExpr>; // the compiled program's (CompiledShader::handle_exprs)
+bool ReadTextureDescriptors(const u32* regs, const ConstantBufferBinding* stage_cbufs, const HandleExprs& exprs, AddressSpace& as, u32 handle,
                             TextureDescriptors& out, std::string& why, int sampler_via_header = -1);
 
 } // namespace nexus::gpu

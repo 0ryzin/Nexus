@@ -3,6 +3,7 @@
 // dropped and counted), a device thread (every frame reaches the device, underruns filled with
 // silence and counted, a clean shutdown), the mix of several sources with clamping, and the
 // choice of host back end (on a machine without a sound server: a silent sink and the reason).
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>

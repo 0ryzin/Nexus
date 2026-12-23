@@ -8,6 +8,7 @@
 // With --thread the held side's GPU work runs on its own thread (docs/stage2/THREADS.md) while this one goes on:
 // writes to pages that no queued work uses are not waited for, and are made by recompiled guest code. Original
 // NEXUS code.
+#include <algorithm>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>

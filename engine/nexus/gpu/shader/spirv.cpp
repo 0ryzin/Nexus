@@ -2,6 +2,7 @@
 // NEXUS SPIR-V generation (see spirv.h). Original NEXUS code.
 #include "gpu/shader/spirv.h"
 
+#include <algorithm>
 #include <bit>
 #include <map>
 #include <set>
@@ -18,7 +19,7 @@ enum SpvOp : u32 {
     OpTypePointer = 32, OpTypeFunction = 33, OpConstantTrue = 41, OpConstantFalse = 42, OpConstant = 43, OpFunction = 54,
     OpFunctionEnd = 56, OpVariable = 59, OpLoad = 61, OpStore = 62, OpAccessChain = 65, OpDecorate = 71, OpMemberDecorate = 72,
     OpConvertFToU = 109, OpConvertFToS = 110, OpConvertSToF = 111, OpConvertUToF = 112, OpIMul = 132, OpBitCount = 205,
-    OpVectorExtractDynamic = 77, OpCompositeConstruct = 80, OpCompositeExtract = 81, OpBitcast = 124, OpSNegate = 126, OpIAdd = 128, OpFAdd = 129, OpFMul = 133, OpFDiv = 136,
+    OpVectorExtractDynamic = 77, OpCompositeConstruct = 80, OpCompositeExtract = 81, OpBitcast = 124, OpSNegate = 126, OpFNegate = 127, OpIAdd = 128, OpFAdd = 129, OpFMul = 133, OpFDiv = 136,
     OpIsNan = 156, OpLogicalNotEqual = 165, OpLogicalOr = 166, OpLogicalAnd = 167, OpLogicalNot = 168, OpSelect = 169,
     OpIEqual = 170, OpINotEqual = 171, OpUGreaterThan = 172, OpSGreaterThan = 173, OpUGreaterThanEqual = 174,
     OpSGreaterThanEqual = 175, OpULessThan = 176, OpSLessThan = 177, OpULessThanEqual = 178, OpSLessThanEqual = 179,
@@ -33,7 +34,7 @@ enum SpvOp : u32 {
     OpImageDrefGather = 97, OpImage = 100, OpImageQuerySizeLod = 103, OpImageQuerySize = 104, OpImageQueryLod = 105, OpImageQueryLevels = 106,
     OpConstantComposite = 44, OpConstantNull = 46, OpFunctionParameter = 55, OpFunctionCall = 57, OpUConvert = 113, OpConvertUToPtr = 120, OpISub = 130,
     OpAtomicExchange = 229, OpAtomicIAdd = 234, OpAtomicSMin = 236, OpAtomicUMin = 237, OpAtomicSMax = 238, OpAtomicUMax = 239,
-    OpAtomicAnd = 240, OpAtomicOr = 241, OpAtomicXor = 242, OpReturnValue = 254, OpEmitVertex = 218, OpFSub = 131, OpEndPrimitive = 219, OpControlBarrier = 224, OpMemoryBarrier = 225, OpAtomicLoad = 227, OpAtomicCompareExchange = 230, OpGroupNonUniformAll = 334, OpGroupNonUniformAny = 335, OpGroupNonUniformAllEqual = 336, OpUMulExtended = 151, OpSMulExtended = 152, OpDPdxFine = 210, OpDPdyFine = 211,
+    OpAtomicAnd = 240, OpAtomicOr = 241, OpAtomicXor = 242, OpReturnValue = 254, OpEmitVertex = 218, OpFSub = 131, OpEndPrimitive = 219, OpControlBarrier = 224, OpMemoryBarrier = 225, OpAtomicLoad = 227, OpAtomicCompareExchange = 230, OpGroupNonUniformBallot = 339, OpGroupNonUniformShuffle = 345, OpGroupNonUniformQuadSwap = 366, OpGroupNonUniformAll = 334, OpGroupNonUniformAny = 335, OpGroupNonUniformAllEqual = 336, OpUMulExtended = 151, OpSMulExtended = 152, OpDPdx = 207, OpDPdy = 208, OpDPdxFine = 210, OpDPdyFine = 211,
 };
 enum : u32 { CapSampled1D = 43, CapSampledBuffer = 46, DimBuffer = 5, CapSampledCubeArray = 45, CapImageQuery = 50, CapImageGatherExtended = 25, ScUniformConstant = 0, ImgBias = 1, ImgLod = 2, ImgGrad = 4, ImgConstOffset = 0x8, ImgOffset = 0x10,
              BuiltInFragDepth = 22, ModeDepthReplacing = 12, BuiltInWorkgroupId = 26, BuiltInFrontFacing = 17, CapGeometry = 2, ModelGeometry = 3, ModeInvocations = 0, ModeInputPoints = 19,
@@ -41,7 +42,7 @@ enum : u32 { CapSampled1D = 43, CapSampledBuffer = 46, DimBuffer = 5, CapSampled
              ModeOutputPoints = 27, ModeOutputLineStrip = 28, ModeOutputTriangleStrip = 29, BuiltInPrimitiveId = 7, BuiltInInvocationId = 8,
              BuiltInLayer = 9, BuiltInViewportIndex = 10, CapTessellation = 3, ModelTessControl = 1, ModelTessEval = 2,
              ModeSpacingEqual = 1, ModeVertexOrderCw = 4, ModeVertexOrderCcw = 5, ModePointMode = 10, CapMultiViewport = 57, CapGeometryPointSize = 24, CapTessellationPointSize = 23, CapShaderViewportIndexLayer = 5254, BuiltInPointCoord = 16, ModeQuads = 24, ModeIsolines = 25,
-             BuiltInTessLevelOuter = 11, BuiltInTessLevelInner = 12, BuiltInTessCoord = 13, DecPatch = 15, ScopeWorkgroup = 2, ScopeInvocation = 4, ScopeDevice = 1, ScopeSubgroup = 3, CapGroupNonUniform = 61, CapGroupNonUniformVote = 62, CapInt64 = 11, CapPhysicalStorageBufferAddresses = 5347,
+             BuiltInTessLevelOuter = 11, BuiltInTessLevelInner = 12, BuiltInTessCoord = 13, DecPatch = 15, ScopeWorkgroup = 2, ScopeInvocation = 4, ScopeDevice = 1, ScopeSubgroup = 3, CapGroupNonUniform = 61, CapGroupNonUniformVote = 62, CapGroupNonUniformBallot = 64, CapGroupNonUniformShuffle = 65, CapGroupNonUniformQuad = 68, BuiltInHelperInvocation = 23, BuiltInSubgroupLocalInvocationId = 41, CapInt64 = 11, CapPhysicalStorageBufferAddresses = 5347,
              AddrPhysicalStorageBuffer64 = 5348, ScPhysicalStorageBuffer = 5349, MemAligned = 2, DecNonWritable = 24, BuiltInLocalInvocationId = 27, CapDerivativeControl = 51, GlslPackHalf2x16 = 58, GlslUnpackHalf2x16 = 62 };
 enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment = 4, ModeOriginUpperLeft = 7,
              ScInput = 1, ScOutput = 3, DecBuiltIn = 11, DecNoPerspective = 13, DecFlat = 14, DecCentroid = 16,
@@ -154,12 +155,12 @@ public:
         DeclareTextures();
         DeclareImages();
         for (auto [handle, b] : p_.textures)
-            if (b.shadow && iface_.texture_kind.count(handle) && iface_.texture_kind.at(handle) != AttrType::Float) {
+            if (b.shadow && !iface_.texture_absent.count(handle) && iface_.texture_kind.count(handle) && iface_.texture_kind.at(handle) != AttrType::Float) {
                 r.error = "depth-compare sampling of an integer texture";
                 return r;
             }
         for (const ir::TexInfo& t : p_.tex)
-            if (t.half && iface_.texture_kind.count(t.handle) && iface_.texture_kind.at(t.handle) != AttrType::Float) {
+            if (t.half && !t.count && iface_.texture_kind.count(t.handle) && iface_.texture_kind.at(t.handle) != AttrType::Float) {
                 r.error = "half-precision results from an integer texture";
                 return r;
             }
@@ -210,6 +211,12 @@ public:
             m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), cas_tmp_, ScFunction});
             break;
         }
+        for (const ir::TexInfo& t : p_.tex)
+            if (t.count) { // what the switch over an array of textures gives
+                array_tmp_ = m.Id();
+                m.Put(b, OpVariable, {m.Ptr(ScFunction, m.Vec(m.F32(), 4)), array_tmp_, ScFunction});
+                break;
+            }
         if (stage_ == SpirvStage::TestCompute) LoadState();
         else { // graphics: registers start at zero, predicates false (the hardware leaves them undefined)
             for (auto [k, var] : reg_var_) m.Put(b, OpStore, {var, m.ConstU(0)});
@@ -255,7 +262,7 @@ public:
         m.Put(b, OpLabel, {merge});
         if (stage_ == SpirvStage::TestCompute) StoreState();
         if (stage_ == SpirvStage::Fragment) FragmentEpilogue();
-        if (stage_ == SpirvStage::Vertex || stage_ == SpirvStage::TessEval) RegisterPointSize();
+        if (stage_ == SpirvStage::Vertex || stage_ == SpirvStage::TessEval) { RegisterPointSize(); FinishPosition(); }
         m.Put(b, OpReturn, {});
         m.Put(b, OpFunctionEnd, {});
         if (translate_fn_) EmitTranslateFunction();
@@ -402,6 +409,7 @@ public:
         Module& m = m_;
         u32 index = 0;
         for (auto [handle, b] : p_.textures) {
+            if (iface_.texture_absent.count(handle)) { ++index; continue; } // its number stays unused
             static const u32 dims[] = {0, 1, 2, 3}; // SPIR-V Dim: 1D, 2D, 3D, Cube
             const auto kind_it = iface_.texture_kind.find(handle);
             const AttrType kind = kind_it == iface_.texture_kind.end() ? AttrType::Float : kind_it->second;
@@ -484,8 +492,67 @@ public:
     }
     // A texture operation: a vec4 of floats (or, for size queries, of integer bits as floats).
     u32 Texture(const ir::Inst& in) {
-        Module& m = m_;
         const ir::TexInfo& t = p_.tex.at(in.imm);
+        if (!t.count) return Texture(in, t);
+        // One of an array: the element whose handle has the value the program read, by a switch, as each may be of
+        // another component type. A sample's level is found before it: elements may differ between the pixels of a quad.
+        Module& m = m_;
+        const u32 ft = m.F32(), v4f = m.Vec(ft, 4), ut = m.U32();
+        ir::TexInfo one = t;
+        one.count = 0;
+        ir::Inst with = in;
+        if (stage_ == SpirvStage::Fragment && t.kind == ir::TexKind::Sample && (t.lod == ir::TexLod::Implicit || t.lod == ir::TexLod::Bias)) {
+            const u32 nc = ir::TexCoords(t.dim);
+            const u32 scale = t.lod == ir::TexLod::Bias ? Ext(GlslExp2, ft, {val_.at(in.args[t.lod_arg])}) : 0;
+            one.lod = ir::TexLod::Grad;
+            array_grads_.clear();
+            for (u32 k = 0; k < nc; ++k)
+                for (u32 op : {OpDPdx, OpDPdy}) {
+                    const u32 d = Op(op, ft, {val_.at(in.args[k])});
+                    array_grads_.push_back(scale ? Op(OpFMul, ft, {d, scale}) : d);
+                }
+        }
+        std::vector<u32> there; // the elements that can be read
+        for (u32 k = 0; k < t.count; ++k) if (!iface_.texture_absent.count(t.handle + k)) there.push_back(k);
+        const u32 none = m.ConstF(0.0f);
+        const u32 zero = Op(OpCompositeConstruct, v4f, {none, none, none, none});
+        if (there.empty()) { array_grads_.clear(); return zero; }
+        u32 which = m.ConstU(t.count);
+        for (auto k = there.rbegin(); k != there.rend(); ++k) {
+            const ir::HandleExpr& x = p_.handle_exprs.at((t.handle & ~ir::kHandleExpr) + *k);
+            u32 w = m.ConstU(x.constant);
+            for (const auto& term : x.terms) {
+                u32 c = ConstantWord(term.slot, m.ConstU(term.offset));
+                if (term.mask != ~0u) c = Op(OpBitwiseAnd, ut, {c, m.ConstU(term.mask)});
+                if (term.shift) c = Op(term.shift > 0 ? OpShiftLeftLogical : OpShiftRightLogical, ut, {c, m.ConstU(static_cast<u32>(term.shift > 0 ? term.shift : -term.shift))});
+                w = Op(OpBitwiseOr, ut, {w, c});
+            }
+            which = Op(OpSelect, ut, {Op(OpIEqual, m.Bool(), {w, val_.at(in.args[t.select_arg])}), m.ConstU(*k), which});
+        }
+        std::vector<u32>& b = m.body;
+        const u32 result = array_tmp_, merge = m.Id(), other = m.Id();
+        m.Put(b, OpStore, {result, zero});
+        m.Put(b, OpSelectionMerge, {merge, 0});
+        std::vector<u32> sw{which, other}, labels;
+        for (u32 k : there) { labels.push_back(m.Id()); sw.push_back(k); sw.push_back(labels.back()); }
+        b.push_back((static_cast<u32>(sw.size()) + 1) << 16 | OpSwitch);
+        b.insert(b.end(), sw.begin(), sw.end());
+        for (size_t i = 0; i < there.size(); ++i) {
+            m.Put(b, OpLabel, {labels[i]});
+            one.handle = t.handle + there[i];
+            m.Put(b, OpStore, {result, Texture(with, one)});
+            m.Put(b, OpBranch, {merge});
+        }
+        m.Put(b, OpLabel, {other});
+        m.Put(b, OpBranch, {merge});
+        m.Put(b, OpLabel, {merge});
+        array_grads_.clear();
+        return Op(OpLoad, v4f, {result});
+    }
+    u32 array_tmp_ = 0;
+    std::vector<u32> array_grads_; // while sampling one of an array: the gradients, in the order of TexInfo::grad_arg
+    u32 Texture(const ir::Inst& in, const ir::TexInfo& t) {
+        Module& m = m_;
         if (t.image >= 0) return RecordSize(t, val_.at(in.args[t.lod_arg]));
         const auto [var, img_t, si_t, comp_t, integer] = tex_var_.at(t.handle);
         const u32 ft = m.F32(), it = m.I32(), v4f = m.Vec(ft, 4);
@@ -495,6 +562,7 @@ public:
             return Op(OpBitcast, v4f, {OpV(op, m.Vec(comp_t, 4), args)});
         };
         auto A = [&](int k) { return val_.at(in.args[k]); };
+        auto G = [&](u32 k) { return array_grads_.empty() ? A(t.grad_arg + static_cast<int>(k)) : array_grads_[k]; };
         if (!si_t) return BufferFetch(t, in, var, img_t, comp_t, integer);
         const u32 si = Op(OpLoad, si_t, {var});
         const u32 nc = ir::TexCoords(t.dim);
@@ -586,7 +654,7 @@ public:
                 u32 square[2] = {};
                 for (int way = 0; way < 2; ++way)
                     for (u32 k = 0; k < nc; ++k) {
-                        const u32 g = A(t.grad_arg + static_cast<int>(2 * k) + way), d = rect.empty() ? Op(OpFMul, ft, {g, full[k]}) : g, sq = Op(OpFMul, ft, {d, d});
+                        const u32 g = G(2 * k + static_cast<u32>(way)), d = rect.empty() ? Op(OpFMul, ft, {g, full[k]}) : g, sq = Op(OpFMul, ft, {d, d});
                         square[way] = square[way] ? Op(OpFAdd, ft, {square[way], sq}) : sq;
                     }
                 lod = Op(OpFMul, ft, {Ext(GlslLog2, ft, {Ext(GlslNMax, ft, {Ext(GlslNMax, ft, {square[0], square[1]}), m.ConstF(1.0f)})}), m.ConstF(0.5f)});
@@ -636,7 +704,7 @@ public:
         case ir::TexLod::Explicit: mask |= ImgLod; ops.push_back(A(t.lod_arg)); break;
         case ir::TexLod::Grad: {
             std::vector<u32> dx, dy;
-            for (u32 k = 0; k < nc; ++k) { dx.push_back(A(t.grad_arg + static_cast<int>(2 * k))); dy.push_back(A(t.grad_arg + static_cast<int>(2 * k + 1))); }
+            for (u32 k = 0; k < nc; ++k) { dx.push_back(G(2 * k)); dy.push_back(G(2 * k + 1)); }
             for (u32 k = 0; k < rect.size(); ++k) { dx[k] = Op(OpFDiv, ft, {dx[k], rect[k]}); dy[k] = Op(OpFDiv, ft, {dy[k], rect[k]}); }
             mask |= ImgGrad; ops.push_back(Vector(ft, dx)); ops.push_back(Vector(ft, dy));
             break;
@@ -786,16 +854,33 @@ public:
         if (sr == 0x12) return m.ConstU(std::bit_cast<u32>(iface_.y_negate ? -1.0f : 1.0f));
         if (sr == ir::kSpecialSampleId) return Op(OpBitcast, ut, {Op(OpLoad, m.I32(), {sample_id_})});
         if (sr == ir::kSpecialCoverageMask) return Op(OpBitcast, ut, {Op(OpCompositeExtract, m.I32(), {Op(OpLoad, m.Array(m.I32(), 1), {coverage_in_}), 0})});
+        if (sr == 0x13) return Op(OpSelect, ut, {Op(OpLoad, m.Bool(), {helper_}), m.ConstU(~0u), m.ConstU(0)});
+        if (sr == 0x00 || (sr >= 0x38 && sr <= 0x3C)) { // the lane; the lanes equal to, below, up to, above, from this one
+            const u32 lane = Op(OpLoad, ut, {lane_id_});
+            if (sr == 0) return lane;
+            const u32 eq = Op(OpShiftLeftLogical, ut, {m.ConstU(1), lane}), lt = Op(OpISub, ut, {eq, m.ConstU(1)});
+            if (sr == 0x38) return eq;
+            if (sr == 0x39) return lt;
+            if (sr == 0x3A) return Op(OpBitwiseOr, ut, {eq, lt});
+            return Op(OpNot, ut, {sr == 0x3B ? Op(OpBitwiseOr, ut, {eq, lt}) : lt});
+        }
         if (sr == 0x11) return Op(OpBitcast, ut, {Op(OpLoad, m.I32(), {invocation_id_})});
         const bool tid = sr >= 0x21 && sr <= 0x23;
         u32& var = tid ? local_id_ : group_id_;
         const u32 vec = Op(OpLoad, m.Vec(ut, 3), {var});
         return Op(OpCompositeExtract, ut, {vec, sr - (tid ? 0x21u : 0x25u)});
     }
+    u32 helper_ = 0, lane_id_ = 0;
     void DeclareSpecials() {
         Module& m = m_;
         for (u32 sr : p_.specials) {
             if (sr >= 0x21 && sr <= 0x23 && !local_id_) local_id_ = Var(ScInput, m.Vec(m.U32(), 3), {{DecBuiltIn, BuiltInLocalInvocationId}});
+            if (sr == 0x13) helper_ = Var(ScInput, m.Bool(), {{DecBuiltIn, BuiltInHelperInvocation}});
+            if ((sr == 0 || (sr >= 0x38 && sr <= 0x3C)) && !lane_id_) {
+                caps_.insert(CapGroupNonUniform);
+                if (stage_ == SpirvStage::Fragment) lane_id_ = Var(ScInput, m.U32(), {{DecBuiltIn, BuiltInSubgroupLocalInvocationId}, {DecFlat}});
+                else lane_id_ = Var(ScInput, m.U32(), {{DecBuiltIn, BuiltInSubgroupLocalInvocationId}});
+            }
             if (sr == ir::kSpecialSampleId) {
                 sample_id_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInSampleId}, {DecFlat}});
                 caps_.insert(CapSampleRateShading);
@@ -1040,6 +1125,19 @@ public:
         if (p_.depth_reg >= 0) frag_depth_ = Var(ScOutput, m.F32(), {{DecBuiltIn, BuiltInFragDepth}});
         return true;
     }
+    // The viewport's coordinate swizzle, applied to the finished position (transform feedback has it as it was).
+    void FinishPosition() {
+        if (!position_ || iface_.position_swizzle == StageInterface::kPositionAsIs) return;
+        Module& m = m_;
+        const u32 v4 = m.Vec(m.F32(), 4), p = Op(OpLoad, v4, {position_});
+        u32 c[4];
+        for (u32 k = 0; k < 4; ++k) {
+            const u32 s = iface_.position_swizzle >> (4 * k) & 7;
+            c[k] = Op(OpCompositeExtract, m.F32(), {p, s >> 1});
+            if (s & 1) c[k] = Op(OpFNegate, m.F32(), {c[k]});
+        }
+        m.Put(m.body, OpStore, {position_, Op(OpCompositeConstruct, v4, {c[0], c[1], c[2], c[3]})});
+    }
     void FragmentEpilogue() {
         Module& m = m_;
         std::vector<u32>& b = m.body;
@@ -1078,6 +1176,8 @@ public:
                 const u32 v = m.Id();
                 m.Put(b, OpLoad, {u32t, v, reg_var_.at(p_.color_reg[t][k])});
                 c[k] = scalar == u32t ? v : Op(OpBitcast, scalar, {v});
+                if (const u32 sat = iface_.color_saturate >> (4 * t); scalar == m.F32() && (sat & 1)) // (a NaN becomes the lower bound)
+                    c[k] = Ext(GlslNMin, scalar, {Ext(GlslNMax, scalar, {c[k], m.ConstF(sat & 2 ? -1.0f : 0.0f)}), m.ConstF(1.0f)});
             }
             const u32 comp = m.Id();
             m.Put(b, OpCompositeConstruct, {vec, comp, c[0], c[1], c[2], c[3]});
@@ -1491,13 +1591,24 @@ private:
                 m.Put(m.body, OpMemoryBarrier, {m.ConstU(in.imm || stage_ != SpirvStage::Compute ? ScopeDevice : ScopeWorkgroup), m.ConstU(sem)});
                 break;
             }
+            case O::Ballot:
+                caps_.insert(CapGroupNonUniform);
+                caps_.insert(CapGroupNonUniformBallot);
+                v = Op(OpCompositeExtract, ut, {OpV(OpGroupNonUniformBallot, m.Vec(ut, 4), {m.ConstU(ScopeSubgroup), A(0)}), 0});
+                break;
+            case O::Shuffle:
+                caps_.insert(CapGroupNonUniform);
+                caps_.insert(in.imm ? CapGroupNonUniformQuad : CapGroupNonUniformShuffle);
+                v = in.imm ? Op(OpGroupNonUniformQuadSwap, ut, {m.ConstU(ScopeSubgroup), A(0), m.ConstU(in.imm - 1)})
+                           : Op(OpGroupNonUniformShuffle, ut, {m.ConstU(ScopeSubgroup), A(0), A(1)});
+                break;
             case O::Vote: { // over the device's subgroup: a guest warp is 32 threads, the device's may be another size
                 caps_.insert(CapGroupNonUniform);
                 caps_.insert(CapGroupNonUniformVote);
                 v = Op(in.imm == 0 ? OpGroupNonUniformAll : in.imm == 1 ? OpGroupNonUniformAny : OpGroupNonUniformAllEqual, bt, {m.ConstU(ScopeSubgroup), A(0)});
                 break;
             }
-            case O::EmitVertex: RegisterPointSize(); m.Put(m.body, OpEmitVertex, {}); break;
+            case O::EmitVertex: RegisterPointSize(); FinishPosition(); m.Put(m.body, OpEmitVertex, {}); break;
             case O::EndPrimitive: m.Put(m.body, OpEndPrimitive, {}); break;
             case O::Tex: v = Texture(in); break;
             case O::TexComp: v = Op(OpBitcast, ut, {Op(OpCompositeExtract, ft, {A(0), in.imm & 3})}); break;

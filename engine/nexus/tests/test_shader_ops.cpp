@@ -390,7 +390,6 @@ int main() {
         const SpirvResult r = EmitSpirv(p, SpirvStage::TestCompute);
         CHECK(r.error.empty() && CheckSpirvStructure(r.words).empty(), "s2r module");
         CHECK(Refused(s2r | (u64{0x50} << 20), "clock"), "s2r clock refused");
-        CHECK(Refused(s2r | (u64{0x00} << 20), "lane id"), "s2r laneid refused");
         CHECK(Refused(s2r | (u64{0x12} << 20), "Y direction in a compute"), "s2r y direction in compute refused");
     }
     // half-precision pairs: lane 0 = bits 15:0, lane 1 = bits 31:16
@@ -430,7 +429,9 @@ int main() {
     CHECK(Refused(R(0x5c28, 3, 1, 2) | Bit(40), ".BREV"), "shr.brev");
     CHECK(Refused(R(0x5cb8, 3, 0, 2) | F(8, 3) | F(10, 2), "other than 32-bit"), "i2f to f64");
     CHECK(Refused(R(0x5cb0, 3, 0, 2) | F(10, 2) | F(8, 3), "64-bit"), "f2i to u64");
-    CHECK(Refused(R(0x5ce0, 3, 0, 2) | F(8, 1) | F(10, 2), "without saturation"), "i2i narrowing without sat");
+    CHECK(R3(R(0x5ce0, 3, 0, 2) | F(8, 1) | F(10, 2), {{2, 0x1238765u}}) == 0x8765u, "i2i u32 -> u16");
+    CHECK(R3(R(0x5ce0, 3, 0, 2) | F(8, 1) | Bit(12) | F(10, 2) | Bit(13), {{2, 0x1238765u}}) == 0xFFFF8765u, "i2i s32 -> s16");
+    CHECK(R3(R(0x5ce0, 3, 0, 2) | F(8, 0) | Bit(12) | F(10, 2), {{2, 0x1238765u}}) == 0x65u, "i2i u32 -> s8");
     CHECK(Refused(R(0x5c20, 3, 1, 2) | F(43, 1), "extended IMNMX"), "imnmx.xlo");
     { // global memory base pointers: traced through registers and blocks to constant-buffer words
         auto ldc = [](u32 rd, u32 cb, u32 off) { return Top(0xef90) | rd | (u64{0xFF} << 8) | (u64{off} << 20) | (u64{cb} << 36) | (u64{4} << 48) | (u64{7} << 16); };
@@ -719,7 +720,7 @@ int main() {
             CHECK(!memory.count(0x90004 + 100 * 8), "buffer image: past the end");
         }
         CHECK(Refused(SustP(4, 0, 3, HandleImm(0)) & ~(u64{8} << 20), "some components"), "a partial formatted store");
-        CHECK(Refused(SuldP(4, 0, 3, HandleReg(9)), "not a word read from a constant buffer"), "a handle from nowhere");
+        CHECK(Refused(SuldP(4, 0, 3, HandleReg(9)), "not made of constant buffer words"), "a handle from nowhere");
     }
     { // BRX: a switch of four cases, its table in c[1][0x40], the index clamped by IMNMX; and limited by ISETP
         for (int clamp : {1, 0}) {

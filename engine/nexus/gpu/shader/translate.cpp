@@ -6,6 +6,7 @@
 #include "gpu/shader/translate.h"
 #include "gpu/shader/global_bases.h"
 
+#include <algorithm>
 #include <bit>
 #include <cstdio>
 #include <map>
@@ -57,8 +58,6 @@ public:
     u32 Reg(u32 r) {
         if (r == 255) return ImmU(0);
         if (laneid_.count(r)) Unsupported("the lane id (R" + std::to_string(r) + ") read other than as the tessellation coordinate's vertex");
-        if (shfl_.count(r) && !rro_read_ok_)
-            Unsupported("a SHFL result (R" + std::to_string(r) + ") read by something other than the FSWZADD of a derivative");
         if (auto it = rro_.find(r); it != rro_.end() && !rro_read_ok_)
             Unsupported("an RRO result (R" + std::to_string(r) + ") read by something other than MUFU (RRO's output format is not modelled)");
         p_.regs_used[r] = true;
@@ -653,7 +652,7 @@ public:
         if ((insn_.raw >> 48 & 0xFFF8) == 0x50E0) return Unsupported("VOTE.VTG");
         const u32 mode = insn_.Bits(48, 2);
         if (mode == 3) return Unsupported("mode 3");
-        if (insn_.rd != 255) return Unsupported("the mask of the threads (a guest warp has 32, the device's groups may have another number)");
+        if (insn_.rd != 255) SetReg(insn_.rd, Emit(Opcode::Ballot, Type::U32, {Pred(insn_.Bits(39, 3), insn_.Bit(42))}));
         SetPred(insn_.Bits(45, 3), Emit(Opcode::Vote, Type::U1, {Pred(insn_.Bits(39, 3), insn_.Bit(42))}, mode));
         return true;
     }
@@ -787,13 +786,17 @@ public:
         const u32 dsize = insn_.Bits(8, 2), ssize = insn_.Bits(10, 2);
         const bool dsign = insn_.Bit(12), ssign = insn_.Bit(13), sat = insn_.Bit(50);
         if (dsize == 3) return Unsupported("I2I to a 64-bit integer");
-        if (dsize != 2 && !sat) return Unsupported("I2I to a narrower type without saturation (wrapping semantics unconfirmed)");
         u32 v;
         if (!IntSource(ssize, ssign, v)) return false;
         if ((insn_.Bit(45) || insn_.Bit(49)) && !ssign) return Unsupported("negate or absolute value of an unsigned operand");
         if (insn_.Bit(49)) v = Sel(Cmp(I_Lt | kIcmpSigned, v, ImmU(0)), U(Opcode::INeg, {v}), v);
         if (insn_.Bit(45)) v = U(Opcode::INeg, {v});
-        SetReg(insn_.rd, sat ? Clamp(v, ssign, dsize, dsign) : v);
+        if (sat) v = Clamp(v, ssign, dsize, dsign);
+        else if (dsize != 2) { // the low bits, extended as the result's type is signed or not
+            const u32 up = dsize == 0 ? 24 : 16;
+            v = U(dsign ? Opcode::ShrS : Opcode::ShrU, {U(Opcode::Shl, {v, ImmU(up)}), ImmU(up)});
+        }
+        SetReg(insn_.rd, v);
         return true;
     }
     bool F2f() {
@@ -1198,9 +1201,11 @@ public:
     bool UseTexture(const TexInfo& t) {
         if (t.kind == TexKind::QuerySize || t.handle_value != ~0u) return true; // resolved in Finish()
         TexBinding b{t.dim, t.array, t.shadow, t.ms};
-        auto [it, fresh] = p_.textures.emplace(t.handle, b);
-        if (!fresh && (it->second.dim != b.dim || it->second.array != b.array || it->second.shadow != b.shadow || it->second.ms != b.ms))
-            return Unsupported("texture " + std::to_string(t.handle) + " used as two different image types");
+        for (u32 k = 0; k < std::max(t.count, 1u); ++k) {
+            auto [it, fresh] = p_.textures.emplace(t.handle + k, b);
+            if (!fresh && (it->second.dim != b.dim || it->second.array != b.array || it->second.shadow != b.shadow || it->second.ms != b.ms))
+                return Unsupported("texture " + std::to_string(t.handle + k) + " used as two different image types");
+        }
         return true;
     }
     // Emits the operation; args: coordinates then the optional ones in TexInfo's order.
@@ -1215,7 +1220,9 @@ public:
             if (auto c = ConstValue(*offset)) { t.offset_const = true; t.offset_value = *c; }
             else { t.offset_arg = static_cast<i8>(a.size()); a.push_back(U(*offset)); }
         }
+        if (t.handle_value != ~0u) t.select_arg = 0; // (its place: below)
         if (!grads.empty()) { t.grad_arg = static_cast<i8>(a.size()); for (u32 g : grads) a.push_back(F(g)); }
+        if (t.select_arg >= 0) { t.select_arg = static_cast<i8>(a.size()); a.push_back(t.handle_value); } // last: dropped when the handle turns out to be one texture's
         p_.tex.push_back(t);
         Inst in;
         in.op = Opcode::Tex;
@@ -1795,19 +1802,53 @@ public:
         for (const ImageUse& u : p_.images) if (u.handle_value != ~0u) values.insert(u.handle_value);
         if (values.empty()) return;
         const auto words = TraceCbufWords(p_, values);
-        auto resolve = [&](u32& value, u32& handle) {
+        auto resolve = [&](u32& value, u32& handle, u32* count) {
             auto it = words.find(value);
             if (it == words.end()) {
                 offset_ = p_.insts[value].guest_offset;
-                p_.unsupported.push_back({offset_, 0, "a texture handle at " + Hex(offset_) + " that is not a word read from a constant buffer at a fixed offset"});
+                p_.unsupported.push_back({offset_, 0, "a texture handle at " + Hex(offset_) + " that is not made of constant buffer words at fixed offsets"});
                 return false;
             }
-            handle = CbufHandle(it->second.first, it->second.second);
+            const ir::HandleExpr& x = it->second;
+            const auto indexed = std::find_if(x.terms.begin(), x.terms.end(), [](const auto& t) { return t.stride != 0; });
+            if (indexed != x.terms.end()) { // an array: a handle for each element, one after the other
+                if (!count) {
+                    offset_ = p_.insts[value].guest_offset;
+                    p_.unsupported.push_back({offset_, 0, "an array of storage images at " + Hex(offset_)});
+                    return false;
+                }
+                const u32 stride = indexed->stride, which = static_cast<u32>(indexed - x.terms.begin());
+                const u32 room = (0x10000 - indexed->offset + stride - 1) / stride;
+                *count = std::min({x.count ? x.count : kTextureArray, room, kTextureArray * 2});
+                std::vector<ir::HandleExpr> all(*count, x);
+                for (u32 k = 0; k < *count; ++k) {
+                    all[k].count = 0;
+                    all[k].terms[which].stride = 0;
+                    all[k].terms[which].offset += k * stride;
+                }
+                auto known = std::search(p_.handle_exprs.begin(), p_.handle_exprs.end(), all.begin(), all.end());
+                handle = kHandleExpr | static_cast<u32>(known - p_.handle_exprs.begin());
+                if (known == p_.handle_exprs.end()) p_.handle_exprs.insert(p_.handle_exprs.end(), all.begin(), all.end());
+                for (u32 k = 0; k < *count; ++k) p_.array_handles.insert(handle + k);
+                value = ~0u;
+                return true;
+            }
+            if (x.terms.size() == 1 && x.terms[0].mask == ~0u && !x.terms[0].shift && !x.constant) handle = CbufHandle(x.terms[0].slot, x.terms[0].offset);
+            else {
+                const auto known = std::find(p_.handle_exprs.begin(), p_.handle_exprs.end(), x);
+                handle = kHandleExpr | static_cast<u32>(known - p_.handle_exprs.begin());
+                if (known == p_.handle_exprs.end()) p_.handle_exprs.push_back(x);
+            }
             value = ~0u;
             return true;
         };
-        for (ImageUse& u : p_.images) if (u.handle_value != ~0u) resolve(u.handle_value, u.handle);
-        for (TexInfo& t : p_.tex) if (t.handle_value != ~0u && resolve(t.handle_value, t.handle)) UseTexture(t);
+        for (ImageUse& u : p_.images) if (u.handle_value != ~0u) resolve(u.handle_value, u.handle, nullptr);
+        for (TexInfo& t : p_.tex) if (t.handle_value != ~0u && resolve(t.handle_value, t.handle, &t.count)) UseTexture(t);
+        for (Inst& in : p_.insts)
+            if (in.op == Opcode::Tex && !p_.tex[in.imm].count && p_.tex[in.imm].select_arg >= 0) {
+                in.nargs = static_cast<u8>(p_.tex[in.imm].select_arg);
+                p_.tex[in.imm].select_arg = -1;
+            }
     }
 
     template <typename F2> bool Bindless(F2 f) { bindless_ = true; const bool ok = f(); bindless_ = false; return ok; }
@@ -1860,6 +1901,7 @@ public:
             offset_ = in.guest_offset;
             insn_ = Insn{};
             insn_.op = Op::TXQ;
+            if (it == p_.textures.end() && t.count) { Unsupported("a size query of an array of textures the program does not sample"); continue; }
             if (it == p_.textures.end()) { // a storage image, or a texture the program only asks about: its record answers
                 ImageUse u;
                 u.handle = t.handle;
@@ -1880,18 +1922,38 @@ public:
     // value, then FSWZADD of the shuffled and the own value with the quad operation SUB, SUBR, SUB,
     // SUBR (0x99); d/dy with lane xor 2 and SUB, SUB, SUBR, SUBR (0xa5) (nouveau's lowering of
     // DFDX/DFDY for Maxwell). NEXUS translates that pair as a fine derivative and refuses other uses
-    // of SHFL and FSWZADD (cross-lane operations in general need subgroup support).
+    // of FSWZADD. SHFL itself reads another lane of the device's subgroup (PTX ISA, "shfl": minimum and
+    // maximum lane from the bound and the mask, a thread's own value when the lane is outside them).
     bool Shfl() {
-        if (!IsPixel()) return Unsupported("SHFL outside a pixel shader");
-        if (guard_) return Unsupported("predicated SHFL");
-        if (insn_.Bits(30, 2) != 3 || insn_.Bits(28, 2) != 3) return Unsupported("SHFL other than a butterfly with immediate lane and bound");
-        const u32 lane = insn_.Bits(20, 5), bound = insn_.Bits(34, 13);
-        if ((lane != 1 && lane != 2) || bound != 0x1c03) return Unsupported("SHFL lane " + std::to_string(lane) + " bound " + Hex(bound) + " (only the quad derivative pattern)");
-        if (insn_.Bits(48, 3) != 7) return Unsupported("SHFL writing a predicate");
-        const u32 rd = insn_.Bits(0, 8), ra = insn_.Bits(8, 8);
-        if (rd == 255 || ra == 255 || rd == ra) return Unsupported("SHFL register use outside the derivative pattern");
-        SetReg(rd, Reg(ra)); // placeholder: only the FSWZADD below may read it
-        shfl_[rd] = {ra, lane};
+        const u32 mode = insn_.Bits(30, 2), rd = insn_.Bits(0, 8), ra = insn_.Bits(8, 8), pd = insn_.Bits(48, 3);
+        const bool imm_lane = insn_.Bit(28), imm_bound = insn_.Bit(29);
+        const u32 value = RegAt(ra, 0);
+        if (imm_lane && imm_bound && mode == 3 && insn_.Bits(34, 13) == 0x1c03 && insn_.Bits(20, 5) - 1 < 3) { // across the quad
+            const u32 lane = insn_.Bits(20, 5);
+            const u32 v = Emit(Opcode::Shuffle, Type::U32, {value, ImmU(0)}, lane);
+            SetPred(pd, ImmB(true));
+            SetReg(rd, v);
+            if (IsPixel() && !guard_ && rd != 255 && ra != 255 && rd != ra && lane < 3) shfl_[rd] = {ra, lane};
+            return true;
+        }
+        const u32 pick = U(Opcode::And, {imm_lane ? ImmU(insn_.Bits(20, 5)) : RegAt(insn_.Bits(20, 8), 0), ImmU(31)});
+        const u32 limits = imm_bound ? ImmU(insn_.Bits(34, 13)) : RegAt(insn_.Bits(39, 8), 0);
+        p_.specials.insert(0x00);
+        const u32 self = Emit(Opcode::GetSpecial, Type::U32, {}, 0x00);
+        const u32 mask = U(Opcode::And, {U(Opcode::ShrU, {limits, ImmU(8)}), ImmU(31)}), rest = U(Opcode::Xor, {mask, ImmU(31)});
+        const u32 first = U(Opcode::And, {self, mask});
+        const u32 last = U(Opcode::Or, {first, U(Opcode::And, {limits, rest})});
+        u32 lane = 0, inside = 0;
+        switch (mode) {
+        case 0: lane = U(Opcode::Or, {first, U(Opcode::And, {pick, rest})}); break;
+        case 1: lane = U(Opcode::IAdd, {self, U(Opcode::INeg, {pick})}); break;
+        case 2: lane = U(Opcode::IAdd, {self, pick}); break;
+        default: lane = U(Opcode::Xor, {self, pick}); break;
+        }
+        inside = mode == 1 ? Cmp(I_Ge | kIcmpSigned, lane, first) : Cmp(I_Le, lane, last);
+        const u32 v = Emit(Opcode::Shuffle, Type::U32, {value, Sel(inside, lane, self)}, 0);
+        SetPred(pd, inside);
+        SetReg(rd, v);
         return true;
     }
     bool Fswzadd() {
@@ -2089,9 +2151,16 @@ public:
             SetReg(insn_.rd, ImmU(0));
             if (insn_.rd != 255) laneid_.insert(insn_.rd);
             return true;
+        } else if (sr == 0x00 || (sr >= 0x38 && sr <= 0x3c)) { // over the device's subgroup, as VOTE
+        } else if (sr == 0x13 && IsPixel()) {
+        } else if (sr == 0x20 && compute) { // x 15:0, y 25:16, z 31:26
+            for (u32 r : {0x21u, 0x22u, 0x23u}) p_.specials.insert(r);
+            auto sp = [&](u32 r) { return Emit(Opcode::GetSpecial, Type::U32, {}, r); };
+            const u32 yz = U(Opcode::Or, {U(Opcode::Shl, {sp(0x22), ImmU(16)}), U(Opcode::Shl, {sp(0x23), ImmU(26)})});
+            SetReg(insn_.rd, U(Opcode::Or, {sp(0x21), yz}));
+            return true;
         } else {
-            static const std::map<u32, const char*> names = {{0x00, "lane id"}, {0x11, "invocation id"}, {0x13, "thread kill"}, {0x20, "packed thread id"},
-                                                            {0x38, "lane mask"}, {0x39, "lane mask"}, {0x3a, "lane mask"}, {0x3b, "lane mask"}, {0x3c, "lane mask"},
+            static const std::map<u32, const char*> names = {{0x11, "invocation id"}, {0x13, "thread kill"}, {0x20, "packed thread id"},
                                                             {0x50, "clock"}, {0x51, "clock"}, {0x52, "global timer"}, {0x53, "global timer"}};
             auto it = names.find(sr);
             return Unsupported("special register " + Hex(sr) + (it != names.end() ? std::string(" (") + it->second + ")" : std::string()));

@@ -132,6 +132,13 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
             c.max_allocation = p11.maxMemoryAllocationSize;
             c.host_import_align = hostp.minImportedHostPointerAlignment;
             c.driver_name = p12.driverName;
+            const VkSubgroupFeatureFlags ops = p11.subgroupSupportedOperations;
+            if (p11.subgroupSize <= 32) { // (a guest warp's masks have 32 bits)
+                if (ops & VK_SUBGROUP_FEATURE_BALLOT_BIT) c.lane_stages = p11.subgroupSupportedStages;
+                if (ops & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) c.shuffle_stages = p11.subgroupSupportedStages;
+            }
+            if (ops & VK_SUBGROUP_FEATURE_QUAD_BIT)
+                c.quad_stages = p11.subgroupSupportedStages & (p11.subgroupQuadOperationsInAllStages ? ~0u : VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT);
             if (p11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_VOTE_BIT) c.vote_stages = p11.subgroupSupportedStages;
             c.denorm_preserve32 = p12.shaderDenormPreserveFloat32;
             c.denorm_flush32 = p12.shaderDenormFlushToZeroFloat32;

@@ -134,6 +134,8 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
                 break;
             case Opcode::EmitVertex: s.emitted.push_back(s.outputs); break;
             case Opcode::MemoryBarrier: break;
+            case Opcode::Ballot: v[id] = v[a0] ? 1 : 0; break; // (a group of one thread, lane 0)
+            case Opcode::Shuffle: v[id] = v[a0]; break;
             case Opcode::Vote: v[id] = in.imm == 2 ? 1 : v[a0]; break; // a group of one thread
             case Opcode::EndPrimitive: s.cuts.push_back(s.emitted.size()); break;
             case Opcode::Barrier: break; // one invocation at a time: callers run the invocations of a patch themselves
@@ -237,8 +239,23 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
                 break;
             }
             case Opcode::Tex: {
-                u32 args[8] = {};
+                u32 args[9] = {};
                 for (u8 k = 0; k < in.nargs; ++k) args[k] = v[in.args[k]];
+                if (const ir::TexInfo& t = p.tex.at(in.imm); t.count) { // an array: the element whose handle this is
+                    ir::TexInfo one = t;
+                    one.count = 0;
+                    for (u32 k = 0; k < t.count && !one.count; ++k) {
+                        const ir::HandleExpr& x = p.handle_exprs.at((t.handle & ~kHandleExpr) + k);
+                        u32 w = x.constant;
+                        for (const auto& term : x.terms) {
+                            const u32 c = (s.cbuf ? s.cbuf(term.slot, term.offset) : 0) & term.mask;
+                            w |= term.shift >= 0 ? c << term.shift : c >> -term.shift;
+                        }
+                        if (w == args[t.select_arg]) { one.handle = t.handle + k; one.count = 1; }
+                    }
+                    v4[id] = one.count && s.texture ? s.texture(one, args) : std::array<u32, 4>{};
+                    break;
+                }
                 v4[id] = s.texture ? s.texture(p.tex.at(in.imm), args) : std::array<u32, 4>{};
                 break;
             }

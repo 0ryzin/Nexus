@@ -91,6 +91,14 @@ private:
     std::atomic<int> waiting_{0};
 };
 
+// How the last program before rasterisation must rearrange its position for viewport n: SET_VIEWPORT_COORDINATE_SWIZZLE
+// (shader::StageInterface::position_swizzle; a register that was never written, 0, is taken as x, y, z, w), with x
+// negated where the viewport's X scale is negative, which Vulkan's viewports cannot be.
+inline u16 PositionSwizzle(const u32* regs, u32 n) {
+    const u32 s = regs[(0x0A18 + 32 * n) / 4] & 0x7777;
+    return static_cast<u16>((s ? s : 0x6420u) ^ (regs[(0x0A00 + 32 * n) / 4] >> 31));
+}
+
 class Renderer {
 public:
     virtual ~Renderer() = default;

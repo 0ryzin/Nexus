@@ -4,6 +4,7 @@
 // (the timing is meaningless otherwise). Reports guest instructions per second for both, the
 // speed-up, translation cost and cache statistics. Times are wall-clock on this host, best of 3.
 //   jit_bench [iterations]
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>

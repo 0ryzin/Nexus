@@ -4,6 +4,7 @@
 // game's and the update's data with a counter that changes from range to range), add-ons, a compressed
 // RomFS, a firmware folder with a font and a version, damaged and mismatched files; and font decoding and
 // collections with fonts made here.
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>

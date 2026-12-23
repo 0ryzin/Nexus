@@ -16,6 +16,7 @@
 // writes case_<n>.vs.spv, case_<n>.fs.spv and case_<n>.gbin: u32 words of the vertex inputs (8),
 // constant buffers 0 and 1 (64 each, bound to both stages), the expected render targets (8),
 // what the IR defines about each (8; ir::Unspec) and whether the pixel is killed (1).
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

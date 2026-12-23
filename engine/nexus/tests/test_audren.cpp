@@ -4,6 +4,7 @@
 // volumes, sub mixes, splitters (with and without filters), every effect, device and circular buffer sinks,
 // the answers (memory pools, voices, effects, sinks), 32 kHz, the revisions' layouts, and refusals.
 // tests/test_audren_ipc.c drives the service with libnx's own audio driver instead.
+#include <algorithm>
 #include <cmath>
 #include <numbers>
 #include <cstdio>

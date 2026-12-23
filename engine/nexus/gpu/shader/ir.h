@@ -80,6 +80,8 @@ enum class Opcode : u16 {
     StoreShared,      // args: address, value
     SharedAtomic,     // U32 (the old value): args address, [comparand,] value; imm: GlobalAtomicOp
     MemoryBarrier,    // imm: 0 this thread block, 1 the device
+    Ballot,           // U32: the mask of the threads that run together for which args[0] (U1) holds, a bit for each lane
+    Shuffle,          // U32: args[0] of the thread in lane args[1]; imm 1..3: of the thread across the quad (1 horizontally, 2 vertically, 3 both)
     Vote,             // U1; imm: 0 all, 1 any, 2 equal, over the threads that run together, of args[0] (U1)
     // textures
     Tex,              // V4; imm: index into Program::tex (what and how); args as TexInfo describes
@@ -123,6 +125,10 @@ struct TexInfo {
     u32 offset_value = 0;
     // The handle is in a register (.B): its value, until the translation's end finds where it was read from.
     u32 handle_value = ~0u;
+    // An array of textures: `count` handles (Program::handle_exprs) from `handle` on, one of which has the value of
+    // the argument select_arg. (The value the program read tells which; elements that are equal are the same texture.)
+    i8 select_arg = -1;
+    u32 count = 0;
     // QuerySize of an image the program does not sample: answered from this storage image record.
     int image = -1;
 };
@@ -165,6 +171,23 @@ struct ImageUse {
 // this bit, the constant buffer word a program read the handle from (slot in bits 20:16, word index
 // in bits 13:0).
 constexpr u32 kHandleInCbuf = 0x80000000u;
+// Handles put together from several constant buffer words (a texture's and a sampler's, by engines that keep them
+// apart): the handle is an index into Program::handle_exprs.
+constexpr u32 kHandleExpr = 0x40000000u;
+struct HandleExpr { // the terms and the constant, combined with OR
+    struct Term {
+        u32 slot = 0, offset = 0;         // the constant buffer word
+        u32 mask = ~0u;                   // applied first
+        i32 shift = 0;                    // then left by this many bits (negative: right)
+        u32 stride = 0;                   // bytes from one element of an array of handles to the next (while tracing; 0: not indexed)
+        bool operator==(const Term&) const = default;
+    };
+    std::vector<Term> terms;
+    u32 constant = 0;
+    u32 count = 0; // elements an indexed term can reach at most, when the program bounds its index (0: not known)
+    bool operator==(const HandleExpr&) const = default;
+};
+constexpr u32 kTextureArray = 32;    // elements of an array of textures whose length the program does not tell (NVN has 32 textures in a stage)
 constexpr u32 CbufHandle(u32 slot, u32 offset) { return kHandleInCbuf | slot << 16 | (offset & 0xFFFF) >> 2; }
 constexpr u32 kSpecialSampleId = 0x100, kSpecialCoverageMask = 0x101;
 
@@ -199,7 +222,7 @@ struct Inst {
     Type type = Type::Void;
     u32 imm = 0;
     u8 nargs = 0;
-    std::array<u32, 8> args{};
+    std::array<u32, 9> args{};
     u32 aux = 0;          // second immediate (GetInput: InputMode)
     bool guarded = false; // an instruction with an effect: done only when its last argument (U1) holds; its result is 0 otherwise
     u32 guest_offset = 0; // the Maxwell instruction it came from
@@ -256,6 +279,8 @@ struct Program {
     std::vector<TexInfo> tex;
     std::map<u32, TexBinding> textures;
     std::vector<ImageUse> images; // one entry for each storage image instruction
+    std::set<u32> array_handles;          // textures that are elements of an array: one the program cannot use may never be read
+    std::vector<HandleExpr> handle_exprs; // of handles with kHandleExpr
 
     bool Translated() const { return unsupported.empty(); }
 };

@@ -2,6 +2,7 @@
 // NEXUS shader cache (see cache.h). Original NEXUS code.
 #include "gpu/shader/cache.h"
 
+#include <algorithm>
 #include <fstream>
 
 #include "common/paths.h"
@@ -45,6 +46,8 @@ void HashIface(Hash& h, const StageInterface& i) {
     for (auto [handle, sources] : i.texture_buffer) { h.U32(handle); h.U32(sources); }
     h.U32(static_cast<u32>(i.texture_rect.size()));
     for (u32 handle : i.texture_rect) h.U32(handle);
+    h.U32(static_cast<u32>(i.texture_absent.size()));
+    for (u32 handle : i.texture_absent) h.U32(handle);
     h.U32(static_cast<u32>(i.constants.size()));
     for (auto [at, v] : i.constants) { h.U32(at); h.U32(v); }
     h.U32(static_cast<u32>(i.feedback.size()));
@@ -59,23 +62,24 @@ void HashIface(Hash& h, const StageInterface& i) {
     h.U32(i.compute_local_bytes);
     h.U32(i.compute_shared_bytes);
     h.U32(std::bit_cast<u32>(i.point_size));
-    h.U32(u32{i.point_size_program} | u32{i.ignore_layer} << 1 | u32{i.point_origin_bottom} << 2 | u32{i.dual_source} << 3 | u32{i.clip_planes} << 8);
+    h.U32(u32{i.point_size_program} | u32{i.ignore_layer} << 1 | u32{i.point_origin_bottom} << 2 | u32{i.dual_source} << 3 | u32{i.clip_planes} << 8 | u32{i.position_swizzle} << 16);
+    h.U32(i.color_saturate);
 }
 bool SameIface(const StageInterface& a, const StageInterface& b) {
     return a.vertex_input == b.vertex_input && a.color_output == b.color_output && a.cbuf_binding_base == b.cbuf_binding_base &&
            a.texture_binding_base == b.texture_binding_base && a.y_negate == b.y_negate && a.geometry_input_vertices == b.geometry_input_vertices &&
            a.tess_domain == b.tess_domain && a.tess_spacing == b.tess_spacing && a.tess_cw == b.tess_cw && a.tess_points == b.tess_points &&
-           a.global_table_binding == b.global_table_binding && a.texture_kind == b.texture_kind && a.texture_buffer == b.texture_buffer && a.texture_rect == b.texture_rect &&
+           a.global_table_binding == b.global_table_binding && a.texture_kind == b.texture_kind && a.texture_buffer == b.texture_buffer && a.texture_rect == b.texture_rect && a.texture_absent == b.texture_absent &&
            a.image_binding == b.image_binding && a.image_shape == b.image_shape && a.constants == b.constants && a.feedback == b.feedback && a.feedback_stride == b.feedback_stride &&
            a.alpha_func == b.alpha_func && std::bit_cast<u32>(a.alpha_ref) == std::bit_cast<u32>(b.alpha_ref) &&
            std::equal(a.compute_block, a.compute_block + 3, b.compute_block) && a.compute_local_bytes == b.compute_local_bytes &&
            a.compute_shared_bytes == b.compute_shared_bytes && std::bit_cast<u32>(a.point_size) == std::bit_cast<u32>(b.point_size) &&
            a.point_size_program == b.point_size_program && a.ignore_layer == b.ignore_layer && a.point_origin_bottom == b.point_origin_bottom &&
-           a.dual_source == b.dual_source && a.clip_planes == b.clip_planes;
+           a.dual_source == b.dual_source && a.clip_planes == b.clip_planes && a.position_swizzle == b.position_swizzle && a.color_saturate == b.color_saturate;
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 23; // 23: unnormalised textures, vertex id, dual source, clip planes; 22: constant buffer sizes; 21: transform feedback; 20: jump tables; 19: storage images; 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
+constexpr u32 kFormat = 25; // 25: handles of several words; 24: position swizzle, colour saturation; 23: unnormalised textures, vertex id, dual source, clip planes; 22: constant buffer sizes; 21: transform feedback; 20: jump tables; 19: storage images; 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
                             // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input; 8: integer texture handles; 9: alpha test; 10: global memory base pointers; 11: compute; 12: biased sampling outside pixel programs;
                             // 13: shared memory of exactly the declared size; 14: a sorted global memory table of any length;
                             // 15: point size for draws of points
@@ -152,6 +156,8 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
     out.spirv = std::move(r.words);
     for (auto [h, b] : p.textures) out.textures.push_back({h, b});
     out.images = p.images;
+    out.handle_exprs = p.handle_exprs;
+    out.array_handles = p.array_handles;
     out.uses_global = p.uses_global;
     out.local_bytes = p.local_bytes;
     for (u32 i = 0; i < p.cbufs_used.size(); ++i) if (p.cbufs_used[i]) out.cbufs_used |= 1u << i;
@@ -179,6 +185,9 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
     for (const ir::Block& b : p.blocks)
         for (u32 id : b.code) {
             if (p.insts[id].op == ir::Opcode::Vote) out.uses_vote = true;
+            if (p.insts[id].op == ir::Opcode::Ballot) out.uses_lanes = true;
+            if (p.insts[id].op == ir::Opcode::GetSpecial && (p.insts[id].imm == 0 || (p.insts[id].imm >= 0x38 && p.insts[id].imm <= 0x3C))) out.uses_lanes = true;
+            if (p.insts[id].op == ir::Opcode::Shuffle) (p.insts[id].imm ? out.uses_quad : out.uses_shuffle) = true;
             if (p.insts[id].op == ir::Opcode::GetInput && (p.insts[id].aux & ir::InOffset)) out.interpolates_at_offset = true;
         }
     if (p.uses_global) {
@@ -254,6 +263,8 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             for (auto [handle, sources] : e->iface.texture_buffer) { x.U32(handle); x.U32(sources); }
             x.U32(static_cast<u32>(e->iface.texture_rect.size()));
             for (u32 handle : e->iface.texture_rect) x.U32(handle);
+            x.U32(static_cast<u32>(e->iface.texture_absent.size()));
+            for (u32 handle : e->iface.texture_absent) x.U32(handle);
             x.U32(static_cast<u32>(e->iface.constants.size()));
             for (auto [at, v] : e->iface.constants) { x.U32(at); x.U32(v); }
             x.U32(static_cast<u32>(e->iface.feedback.size()));
@@ -268,7 +279,8 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             x.U32(e->iface.compute_local_bytes);
             x.U32(e->iface.compute_shared_bytes);
             x.U32(std::bit_cast<u32>(e->iface.point_size));
-            x.U32(u32{e->iface.point_size_program} | u32{e->iface.ignore_layer} << 1 | u32{e->iface.point_origin_bottom} << 2 | u32{e->iface.dual_source} << 3 | u32{e->iface.clip_planes} << 8);
+            x.U32(u32{e->iface.point_size_program} | u32{e->iface.ignore_layer} << 1 | u32{e->iface.point_origin_bottom} << 2 | u32{e->iface.dual_source} << 3 | u32{e->iface.clip_planes} << 8 | u32{e->iface.position_swizzle} << 16);
+            x.U32(e->iface.color_saturate);
             x.U32(static_cast<u32>(e->guest.size()));
             x.Bytes(e->guest.data(), e->guest.size());
             x.U32(static_cast<u32>(e->spirv.size()));
@@ -280,12 +292,21 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             for (const ir::ImageUse& u : e->images) { x.U32(u.handle); x.U32(static_cast<u32>(u.dim) | u32{u.array} << 2 | u32{u.buffer} << 3 | u32{u.typed} << 4 | u32{u.query} << 5); }
             x.U32(static_cast<u32>(e->global_images.size()));
             for (u32 i : e->global_images) x.U32(i);
+            x.U32(static_cast<u32>(e->array_handles.size()));
+            for (u32 handle : e->array_handles) x.U32(handle);
+            x.U32(static_cast<u32>(e->handle_exprs.size()));
+            for (const ir::HandleExpr& h : e->handle_exprs) {
+                x.U32(static_cast<u32>(h.terms.size()));
+                for (const auto& t : h.terms) { x.U32(t.slot); x.U32(t.offset); x.U32(t.mask); x.U32(static_cast<u32>(t.shift)); }
+                x.U32(h.constant);
+            }
             x.U32(e->uses_global);
             x.U32(e->local_bytes);
             x.U32(e->cbufs_used);
             for (u32 b : e->cbuf_bytes) x.U32(b);
             x.U32(e->input_slots);
-            x.U32(u32{e->reads_front_face} | u32{e->writes_layer} << 1 | u32{e->writes_viewport} << 2 | u32{e->uses_vote} << 3 | u32{e->interpolates_at_offset} << 4 | u32{e->reads_vertex_id} << 5);
+            x.U32(u32{e->reads_front_face} | u32{e->writes_layer} << 1 | u32{e->writes_viewport} << 2 | u32{e->uses_vote} << 3 | u32{e->interpolates_at_offset} << 4 | u32{e->reads_vertex_id} << 5 |
+                  u32{e->uses_lanes} << 6 | u32{e->uses_shuffle} << 7 | u32{e->uses_quad} << 8);
             x.U32(static_cast<u32>(e->global_bases.size()));
             for (auto [slot, off] : e->global_bases) { x.U32(slot); x.U32(off); }
             x.Str(e->global_unresolved);
@@ -374,6 +395,9 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         const u32 rn = x.U32();
         if (!x.ok || rn > 4096) { stopped = "bad entry " + std::to_string(k); break; }
         for (u32 i = 0; i < rn; ++i) e->iface.texture_rect.insert(x.U32());
+        const u32 an = x.U32();
+        if (!x.ok || an > 4096) { stopped = "bad entry " + std::to_string(k); break; }
+        for (u32 i = 0; i < an && x.ok; ++i) e->iface.texture_absent.insert(x.U32());
         const u32 nk = x.U32();
         if (!x.ok || nk > 65536) { stopped = "bad entry " + std::to_string(k); break; }
         for (u32 i = 0; i < nk; ++i) { const u32 at = x.U32(); e->iface.constants[at] = x.U32(); }
@@ -397,6 +421,8 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         e->iface.point_origin_bottom = flags & 4;
         e->iface.dual_source = flags & 8;
         e->iface.clip_planes = static_cast<u8>(flags >> 8);
+        e->iface.position_swizzle = static_cast<u16>(flags >> 16);
+        e->iface.color_saturate = x.U32();
         const u32 gn = x.U32();
         if (!x.ok || gn > payload.size()) { stopped = "bad entry " + std::to_string(k); break; }
         e->guest.resize(gn);
@@ -425,6 +451,19 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         const u32 ng = x.U32();
         if (!x.ok || ng > ni) { stopped = "bad entry " + std::to_string(k); break; }
         for (u32 i = 0; i < ng; ++i) { e->global_images.push_back(x.U32()); if (e->global_images.back() >= ni) x.ok = false; }
+        const u32 na = x.U32();
+        if (!x.ok || na > 4096) { stopped = "bad entry " + std::to_string(k); break; }
+        for (u32 i = 0; i < na && x.ok; ++i) e->array_handles.insert(x.U32());
+        const u32 nh = x.U32();
+        if (!x.ok || nh > 1024) { stopped = "bad entry " + std::to_string(k); break; }
+        for (u32 i = 0; i < nh && x.ok; ++i) {
+            ir::HandleExpr h;
+            const u32 nt = x.U32();
+            if (nt > 4) { x.ok = false; break; }
+            for (u32 j = 0; j < nt; ++j) { ir::HandleExpr::Term t; t.slot = x.U32(); t.offset = x.U32(); t.mask = x.U32(); t.shift = static_cast<i32>(x.U32()); if (t.shift < -31 || t.shift > 31) x.ok = false; h.terms.push_back(t); }
+            h.constant = x.U32();
+            e->handle_exprs.push_back(h);
+        }
         if (!x.ok) { stopped = "bad entry " + std::to_string(k); break; }
         e->uses_global = x.U32() != 0;
         e->local_bytes = x.U32();
@@ -437,6 +476,9 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         e->writes_layer = uses & 2;
         e->writes_viewport = uses & 4;
         e->uses_vote = uses & 8;
+        e->uses_lanes = uses & 64;
+        e->uses_shuffle = uses & 128;
+        e->uses_quad = uses & 256;
         e->interpolates_at_offset = uses & 16;
         const u32 nb = x.U32();
         if (!x.ok || nb > 4096) { stopped = "bad entry " + std::to_string(k); break; }

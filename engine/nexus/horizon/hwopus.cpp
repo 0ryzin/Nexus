@@ -5,6 +5,7 @@
 // commands 4-9 of both interfaces, which libnx does not use, and the result codes from Lichii's service
 // tables. Decoding is done by libopus (third_party/opus, BSD), in host memory: the work buffer the
 // program lends is held for as long as the decoder lives, as on the console, but not used. Original NEXUS code.
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <memory>

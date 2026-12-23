@@ -208,7 +208,7 @@ int main() {
     CHECK(Refused(One(Top(0x5080) | R(3, 1, 0) | (u64{2} << 20), Regs({})), "EX2"), "mufu ex2");
     CHECK(Refused(One(Top(0x5c98) | R(3, 0, 1) | Rc(0x3), Regs({})), "lane mask"), "mov lane mask");
     CHECK(Refused(One(0xdf40000000070000ull, Regs({})), "not translated yet"), "txa");
-    CHECK(Refused(One(0xdeb80000a0170000ull, Regs({})), "not a word read from a constant buffer"), "tex.b with a handle from nowhere");
+    CHECK(Refused(One(0xdeb80000a0170000ull, Regs({})), "not made of constant buffer words"), "tex.b with a handle from nowhere");
     { Asm a; a.Sync(); a.Exit(); auto r = Go(a, Regs({})); CHECK(Refused(r, "control flow"), "control-flow error carried"); }
     std::printf("shader translate: %d checks, %d failures\n", checks, failures);
     return failures != 0;

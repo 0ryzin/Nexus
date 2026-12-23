@@ -4,6 +4,7 @@
 // test reads the guest memory back and compares the pixels with what the draw must produce.
 // Exits 77 (skipped) where there is no Vulkan device. In CI this runs on lavapipe, a software
 // rasteriser: a pass there says nothing about GPU hardware.
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <chrono>
@@ -914,6 +915,50 @@ int main() {
             r.Inc(0x1510, {2});
             CHECK(pixels() == static_cast<int>(kW / 2 * kH) && !px[31] && px[32], "clip plane 1 is on: %d pixels %s", count(), gap.c_str());
         }
+        { // a negative viewport X scale mirrors, and the viewport's coordinate swizzle turns
+            Rig r(&renderer);
+            r.Setup(colours, 1.0f);
+            r.Target(0xD5, true, kW * 4);
+            std::vector<V> t = {{8, 4, {1, 1, 1, 1}}, {24, 4, {1, 1, 1, 1}}, {8, 12, {1, 1, 1, 1}}}; // the right angle at (8, 4)
+            put(r, t);
+            auto at = [&](u32 x, u32 y) { return px[y * kW + x] != 0; };
+            wipe(r); r.Draw();
+            CHECK(r.Submit(gap), "a small triangle: %s", gap.c_str());
+            fetch(r);
+            const int plain = count();
+            CHECK(plain > 40 && at(9, 5) && !at(54, 5), "a small triangle: %d pixels", plain);
+            r.Inc(0x0A00, {Fb(-32.0f)});
+            wipe(r); r.Draw();
+            CHECK(r.Submit(gap), "a negative viewport X scale: %s", gap.c_str());
+            fetch(r);
+            CHECK(std::abs(count() - plain) <= 8 && !at(9, 5) && at(54, 5), "a negative viewport X scale: %d pixels", count());
+            r.Inc(0x0A00, {Fb(32.0f)});
+            r.Inc(0x0A18, {0x6402}); // x and y change places: (8, 4) is at (-0.75, -0.75), and so stays
+            wipe(r); r.Draw();
+            CHECK(r.Submit(gap), "a viewport coordinate swizzle: %s", gap.c_str());
+            fetch(r); // the corners are (-0.75, -0.25) and (-0.25, -0.75) then: 8, 12 and 24, 4 again, but turned over
+            CHECK(std::abs(count() - plain) <= 8 && at(9, 5), "x and y in each other's place: %d pixels", count());
+            r.Inc(0x0A18, {0x6430}); // y negated
+            wipe(r); r.Draw();
+            CHECK(r.Submit(gap), "a negated y: %s", gap.c_str());
+            fetch(r);
+            CHECK(std::abs(count() - plain) <= 8 && at(9, 26) && !at(9, 5), "a negated y: %d pixels", count());
+        }
+        { // SET_PS_SATURATE: what a program writes to a float target is clamped
+            const float big[3][4] = {{4, -4, 0.5f, 1}, {4, -4, 0.5f, 1}, {4, -4, 0.5f, 1}};
+            Rig r(&renderer);
+            r.Setup(big, 1.0f);
+            r.Target(0xC0, true, kW * 16);
+            auto first = [&](u32 saturate) {
+                r.Inc(0x13A8, {saturate});
+                r.Draw();
+                std::array<float, 4> c{};
+                if (r.Submit(gap)) r.Get(kTarget, c.data(), 16);
+                return c;
+            };
+            const auto off = first(0), on = first(1), both = first(3);
+            CHECK(off[0] == 4 && off[1] == -4 && on[0] == 1 && on[1] == 0 && on[2] == 0.5f && both[0] == 1 && both[1] == -1, "colour saturation: %g %g, %g %g, %g %g %s", off[0], off[1], on[0], on[1], both[0], both[1], gap.c_str());
+        }
         if (caps.dual_source_blend) { // colour = src * src1 + dst * (1 - src1)
             Rig r(&renderer);
             r.Setup(colours, 1.0f);
@@ -1446,6 +1491,56 @@ int main() {
             r.IncSub(1, 0x02BC, {3});
             return r.Submit(gap);
         };
+        { // lanes: 16 threads each write their lane, its five masks, the ballot of the odd threads, the packed thread
+          // id, and SHFL across the quad, up by 1, down by 3, and by an index in the bound's part of the group; the
+          // results are checked against the lanes the device reports
+            shader_asm::Asm la;
+            la.Emit(s2r(0, 0x21));                            // x
+            la.Emit(s2r(2, 0x00));
+            for (u32 k = 0; k < 5; ++k) la.Emit(s2r(3 + k, 0x38 + k));
+            la.Emit(Top(0x0400) | 16 | (u64{0} << 8) | (u64{1} << 20) | (u64{7} << 16)); // r16 = x & 1
+            la.Emit(Top(0x5b6a) | (u64{7} << 0) | (u64{0} << 3) | (u64{16} << 8) | (u64{255} << 20) | (u64{7} << 39) | (u64{7} << 16)); // ISETP.NE p0 = r16 != 0
+            la.Emit(Top(0x50d8) | 8 | (u64{7} << 45) | (u64{0} << 39) | (u64{7} << 16)); // VOTE.ALL r8 = the mask of p0
+            la.Emit(s2r(9, 0x20));
+            const auto shfl = [](u32 rd, u32 mode, u32 lane, u32 bound) { return Top(0xef17) | rd | (u64{7} << 16) | (u64{3} << 28) | (u64{mode} << 30) | (u64{lane} << 20) | (u64{bound} << 34); };
+            la.Emit(shfl(10, 3, 3, 0x1c03));
+            la.Emit(shfl(11, 1, 1, 0x001f));
+            la.Emit(shfl(12, 2, 3, 0x001f));
+            la.Emit(shfl(13, 0, 1, 0x1c03));
+            la.Emit(R(0x5c18, 14, 0, 0xFF) | (u64{6} << 39)); // r14 = x * 64
+            la.Emit(shader_programs::Ldc(24, 0, 0)); la.Emit(shader_programs::Ldc(25, 0, 4));
+            la.Emit(R(0x5c10, 24, 24, 14));
+            for (u32 k = 0; k < 12; ++k) la.Emit(mem(0xeedc, 2 + k, 24, 4 * k));
+            la.Exit();
+            Rig r(&renderer);
+            const auto words = la.Finish();
+            const bool ok = launch(r, words, tic_tsc::BlockLinear(0x08, 2, kTexture, 1, 1), tic_tsc::Sampler(1, 1, 1), 16, 1);
+            u32 out[16][16] = {};
+            r.Get(kOut, out, sizeof out);
+            if (!(dev->caps().lane_stages & VK_SHADER_STAGE_COMPUTE_BIT)) CHECK(!ok, "lanes refused without subgroups");
+            else {
+                CHECK(ok, "lanes: %s", gap.c_str());
+                // the threads that run together: those with consecutive ballots of the same lanes; x of each lane is
+                // found through the group's size (its threads are consecutive here)
+                u32 size = 0;
+                for (u32 x = 0; x < 16; ++x) size = std::max(size, out[x][0] + 1);
+                int bad[4] = {};
+                for (u32 x = 0; x < 16; ++x) {
+                    const u32 l = out[x][0], base = x - l, bit = 1u << l;
+                    bad[0] += out[x][1] != bit || out[x][2] != bit - 1 || out[x][3] != (bit | (bit - 1)) || out[x][4] != ~(bit | (bit - 1)) || out[x][5] != ~(bit - 1);
+                    u32 odd = 0;
+                    for (u32 k = 0; k < size; ++k) odd |= ((base + k) & 1) << k;
+                    bad[1] += out[x][6] != odd;
+                    bad[2] += out[x][7] != x;
+                    bad[3] += out[x][8] != base + (l ^ 3) || out[x][9] != (l ? x - 1 : x) || (l + 3 < size && out[x][10] != x + 3) || out[x][11] != base + ((l & ~3u) | 1);
+                }
+                CHECK(size == 8 || size == 4 || size == 16, "lanes: groups of %u", size);
+                CHECK(bad[0] == 0, "lane masks: %d threads differ", bad[0]);
+                CHECK(bad[1] == 0, "ballot: %d threads differ (%x)", bad[1], out[0][6]);
+                CHECK(bad[2] == 0, "packed thread id: %d differ", bad[2]);
+                CHECK(bad[3] == 0, "SHFL: %d threads differ (%u %u %u %u)", bad[3], out[1][8], out[1][9], out[1][10], out[1][11]);
+            }
+        }
         // a depth texture header: depth from R (from G for Z24S8), then 0, 0, 1
         auto depth_tic = [&](u32 comps, u32 type, u32 w, u32 h, u32 depth_src) {
             auto t = tic_tsc::BlockLinear(comps, type, kTexture, w, h, 1, 0);
@@ -2058,6 +2153,68 @@ int main() {
         sample_check("block-linear texture, level 0", 0, texel0);
         // 10: the view starts at level 1 (32x16): pixel (x, y) shows level 1's texel (x/2, y/2)
         sample_check("block-linear texture, level 1", 1, [&](u32 x, u32 y) { return texel1(x / 2, y / 2); });
+    }
+    // 10b: an array of textures, the element picked by each pixel's column (so neighbours in a quad differ), its
+    // sampler kept in a word of its own: handle = c[2][0x40 + 4 (x & 7)] | c[2][0x80] << 20. Element 0 is the texture
+    // above from its second level on, 5 holds integers, 6 is a cube map (nothing the program can read: zeros).
+    for (const bool bias : {false, true}) {
+        using namespace shader_asm;
+        using shader_programs::Ldc;
+        shader_programs::Header h;
+        h.Set(0, 5, 2); h.Set(5, 5, 3); h.Set(10, 4, 5);
+        for (u32 c = 0; c < 2; ++c) h.Set(192 + 2 * c, 2, 2);
+        h.Set(576, 4, 0xF);
+        Asm a;
+        for (u32 c = 0; c < 2; ++c) a.Emit(shader_programs::Ipa(c, 0x80 + 4 * c, 0));
+        a.Emit(0x1e00000000000000ull | (7ull << 16) | (u64{0x42800000u} << 20) | (0ull << 8) | 4);               // r4 = 64 u
+        a.Emit(0x5cb0000000000000ull | (7ull << 16) | (4ull << 20) | (3ull << 39) | (2ull << 10) | (2ull << 8) | 4); // to an integer
+        a.Emit(0x0400000000000000ull | (7ull << 16) | (7ull << 20) | (4ull << 8) | 4);                             // & 7
+        a.Emit(0x3848000000000000ull | (7ull << 16) | (2ull << 20) | (4ull << 8) | 4);                             // << 2
+        a.Emit(Ldc(5, 2, 0x40) - (u64{255} << 8) + (u64{4} << 8));
+        a.Emit(Ldc(6, 2, 0x80));
+        a.Emit(0x3848000000000000ull | (7ull << 16) | (20ull << 20) | (6ull << 8) | 6);
+        a.Emit(0x5c40000000000000ull | (1ull << 41) | (7ull << 16) | (6ull << 20) | (5ull << 8) | 8); // the handle, in r8
+        a.Mov32i(9, 0xC0800000u);                                                                      // a bias of -4: level 0 still
+        a.Emit((0xdeb8ull << 48) | (7ull << 16) | (0xFull << 31) | (1ull << 29) | (8ull << 20) | (bias ? 2ull << 37 : 0) | (0ull << 8) | 0);
+        a.Exit();
+        const auto ps = shader_programs::Bytes(h, a);
+        Rig r(&renderer);
+        auto level1 = bl_tic;
+        level1.Set(227, 224, 1);
+        texture_rig(r, level1, tic_tsc::Sampler(1, 1, 2));
+        r.Put(kRegion + 0x400, ps.data(), ps.size());
+        const BlockLinear lv1{kW * 2, kH / 2, 1, 1, 0};
+        std::vector<u8> mem(8192 + 2048, 0xEE);
+        for (u32 y = 0; y < kH / 2; ++y)
+            for (u32 x = 0; x < kW / 2; ++x) std::memcpy(&mem[8192 + lv1.Offset(x * 4, y)], texel1(x, y).data(), 4);
+        r.Put(kTexture, mem.data(), mem.size());
+        u32 words[17] = {5};
+        for (u32 k = 1; k < 8; ++k) {
+            words[k] = 7 + k; // (the pool has 16)
+            const u64 at = kTexture + 0x3000 + k * 0x200;
+            const u32 px = k == 5 ? 0x3F800000u : 0xFF000000u | k * 0x010203u * 8;
+            const auto tic = k == 6 ? tic_tsc::BlockLinear(0x08, 2, at, 4, 4, 3) : k == 5 ? tic_tsc::BlockLinear(0x0f, 4, at, 1, 1) : tic_tsc::BlockLinear(0x08, 2, at, 1, 1);
+            r.Put(kTicPool + (7 + k) * 32, tic.w, 32);
+            r.Put(at, &px, 4);
+        }
+        words[16] = 7; // the sampler
+        r.Put(kCbuf + 0x200 + 0x40, words, sizeof words);
+        r.Draw();
+        CHECK(r.Submit(gap), "an array of textures: %s", gap.c_str());
+        std::vector<u8> px(kW * kH * 4);
+        r.Get(kTarget, px.data(), px.size());
+        int bad[8] = {};
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) {
+                const u32 k = x & 7;
+                u8 want[4] = {u8(k * 0x18), u8(k * 0x10), u8(k * 8), 255};
+                if (k == 0) std::memcpy(want, texel1(x / 2, y / 2).data(), 4);
+                if (k == 6) std::memset(want, 0, 4);
+                // (the integer element: its header's sources give 1.0's bits in red, zeros and an integer one)
+                bad[k] += std::memcmp(&px[(y * kW + x) * 4], want, k == 5 ? 0 : 4) != 0 || (k == 5 && (px[(y * kW + x) * 4] != 255 || px[(y * kW + x) * 4 + 1] != 0));
+            }
+        for (u32 k = 0; k < 8; ++k)
+            CHECK(bad[k] == 0, "an array of textures%s, element %u: %d pixels differ (%02x %02x %02x %02x)", bias ? " with a bias" : "", k, bad[k], px[k * 4], px[k * 4 + 1], px[k * 4 + 2], px[k * 4 + 3]);
     }
     { // 11: a pitch texture with the red and blue sources swapped
         std::vector<u8> mem(kW * 4 * kH);

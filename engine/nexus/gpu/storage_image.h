@@ -14,7 +14,7 @@ namespace nexus::gpu {
 
 // A texture handle's header alone (no sampler: storage images have none). False, with the reason,
 // when it cannot be read.
-bool ReadTextureHeader(const u32* regs, const ConstantBufferBinding* stage_cbufs, AddressSpace& as, u32 handle, u32 tic[8], std::string& why);
+bool ReadTextureHeader(const u32* regs, const ConstantBufferBinding* stage_cbufs, const HandleExprs& exprs, AddressSpace& as, u32 handle, u32 tic[8], std::string& why);
 
 // One image: its shape, and the record of one use of it (what NEXUS cannot do, or an empty string).
 u32 ImageShape(const TextureHeader& h);

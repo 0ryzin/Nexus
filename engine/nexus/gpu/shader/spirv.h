@@ -56,6 +56,9 @@ struct StageInterface {
     // Texture handles sampled with coordinates in texels (the header's NORMALIZED_COORDS off, or the sampler's
     // FORCE_UNNORMALIZED_COORDS): the program divides them by the size.
     std::set<u32> texture_rect;
+    // Elements of an array of textures (Program::array_handles) that hold no texture the program can read: not bound,
+    // and zeros if the program picks one after all.
+    std::set<u32> texture_absent;
     // Storage images: a uniform buffer { uvec4 w[4 * uses]; } with a record of ir::kImageWords words for
     // each use (CompiledShader::images), and what is compiled in of each (ir::kShapeKnown); empty until
     // the images have been looked up.
@@ -91,6 +94,13 @@ struct StageInterface {
     bool dual_source = false;
     // The last program before rasterisation: SET_USER_CLIP_ENABLE, the clip distances that clip.
     u8 clip_planes = 0xFF;
+    // The last program before rasterisation: SET_VIEWPORT_COORDINATE_SWIZZLE, three bits for each of x (2:0), y (6:4),
+    // z (10:8) and w (14:12): which component of the position it takes (0 x, 2 y, 4 z, 6 w; odd: negated).
+    u16 position_swizzle = kPositionAsIs;
+    static constexpr u16 kPositionAsIs = 0x6420;
+    // Pixel programs: SET_PS_SATURATE, four bits for each colour output: 0 clamp what is written to a float target or a
+    // normalised one, 1 to -1..1 instead of 0..1.
+    u32 color_saturate = 0;
 };
 // Vertex programs that read their vertex id (CompiledShader::reads_vertex_id) have a push constant at offset 0:
 // an int that is added to Vulkan's vertex index, which counts from the draw's first vertex or base vertex.

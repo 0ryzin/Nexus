@@ -15,8 +15,8 @@ Nothing here is linked into the NEXUS Engine or runs a game.
 - **NEXUS's own graphics does far less work per frame.** A test frame with 1,000 draws takes 58 ms instead of 192 ms
   on a software graphics driver. No graphics card or game has been measured yet.
 - **NEXUS's own graphics no longer ignores settings it does not know.** Shadows' depth bias, wireframe drawing, clip
-  planes and several others now work, rare ones stop with a clear message, and many texture options were added. Checked
-  with test programs on a software graphics driver.
+  planes and several others now work, rare ones stop with a clear message, and many texture options were added,
+  among them arrays of textures picked by the shader. Checked with test programs on a software graphics driver.
 - **NEXUS's own engine runs the console's four processor cores at the same time** on computers with four or more
   processors. Checked with test programs on a two-processor machine, where independent work took half the time.
 - **NEXUS's own engine draws on a separate thread,** so a game's own code no longer waits while a frame is drawn. The
