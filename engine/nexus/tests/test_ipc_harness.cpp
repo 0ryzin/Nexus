@@ -11,10 +11,13 @@
 #include <filesystem>
 #include <system_error>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <string>
 
 #include "fs/storage.h"
 #include "horizon/hid_layout.h"
+#include "cpu/a64_interp.h"
 #include "horizon/play_log.h"
 #include "horizon/services.h"
 #include "kernel/event.h"
@@ -376,6 +379,33 @@ u32 nx_transfer_memory_at(u64 heap_offset, u64 size) {
 }
 u32 nx_transfer_memory(u64 size) { return nx_transfer_memory_at(0x200000, size); }
 u64 nx_heap(void) { return Runtime_heap(); }
+// Code memory over heap memory, as svcCreateCodeMemory makes it.
+u32 nx_code_memory(u64 heap_offset, u64 size) {
+    auto cm = std::make_shared<kernel::CodeMemory>();
+    cm->owner = g->p;
+    cm->address = Runtime_heap() + heap_offset;
+    cm->size = size;
+    g->p->memory->Retag(cm->address, size, kernel::memstate::TagOf(kernel::memstate::Normal, kernel::memstate::AttrLocked));
+    g->p->memory->Protect(cm->address, size, mem::PermNone);
+    Handle h = 0;
+    g->p->handles.Add(cm, &h);
+    return h;
+}
+// The test plug-in for jit:u, into the heap: its size, 0 when it was not built.
+size_t nx_jit_plugin(u64 heap_offset) {
+    std::ifstream f("guest/jit_plugin.nro", std::ios::binary);
+    const std::vector<char> b((std::istreambuf_iterator<char>(f)), {});
+    if (!b.empty() && g->p->memory->Write(Runtime_heap() + heap_offset, b.data(), b.size()) != MemFault::None) return 0;
+    return b.size();
+}
+// Calls a function of the emulated program: its result, or a number no function of the tests has.
+u64 nx_call(u64 function) {
+    cpu::Interpreter i(*g->p->memory);
+    i.state().pc = function;
+    i.state().x[30] = 0x10; // (nothing is there)
+    const auto h = i.Run(1000);
+    return h.reason == cpu::Halt::MemoryFault && h.addr == 0x10 ? i.state().x[0] : ~u64{0};
+}
 int nx_mapping(u64 addr, u32* perm, u32* state) {
     const auto r = g->p->memory->QueryRegion(addr);
     *perm = r.perm;

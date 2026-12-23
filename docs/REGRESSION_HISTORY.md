@@ -1167,3 +1167,9 @@ guard is now 20 thousand million with a host thread per core; the test's time li
 2. **Fix:** `horizon/offline_services.cpp`: counters that Read, Write, Poll and Select know. Reading an empty one never waits.
    (The order of the arguments is an interface fact taken from Lichii, GPL-3.0; libnx does not have the command.)
 3. **Tested:** `test_services.c`.
+
+## Independent engine (engine/nexus): plug-ins that make code, jit:u (23 Dec 2026)
+1. **Problem (found by comparing the services with Lichii's):** `jit:u` was missing; a game that opens it stopped.
+2. **Fix:** `horizon/jit_service.cpp`. The interface comes from Lichii (GPL-3.0, commit ec988e1); the code is NEXUS's own.
+3. **Tested:** `test_services.c` with `guest/jit_plugin.c`: loading and relocations, code made twice at one place, a plug-in that fails, that writes
+   outside what it was lent, that calls what is not there. No game's plug-in.

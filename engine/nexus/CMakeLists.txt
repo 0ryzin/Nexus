@@ -30,7 +30,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(nexus_memory PUBLIC Threads::Threads)
 
 add_library(nexus_kernel STATIC common/host_sleep.cpp kernel/handle_table.cpp kernel/svc.cpp kernel/cpu_bridge.cpp kernel/hipc.cpp
-  kernel/kernel.cpp kernel/cores.cpp kernel/svc32.cpp kernel/svc_impl.cpp kernel/ipc.cpp horizon/sm.cpp horizon/csrng.cpp horizon/host_fs.cpp horizon/fsp_srv.cpp horizon/am.cpp horizon/system_services.cpp horizon/time_service.cpp horizon/time_zone.cpp horizon/hid.cpp horizon/nvdrv.cpp horizon/vi.cpp horizon/audout.cpp horizon/audren.cpp horizon/offline_services.cpp horizon/content_services.cpp horizon/more_services.cpp horizon/play_log.cpp horizon/applets.cpp horizon/hwopus.cpp horizon/mii_irs.cpp audio/core.cpp audio/renderer.cpp audio/effects.cpp)
+  kernel/kernel.cpp kernel/cores.cpp kernel/svc32.cpp kernel/svc_impl.cpp kernel/ipc.cpp horizon/sm.cpp horizon/csrng.cpp horizon/host_fs.cpp horizon/fsp_srv.cpp horizon/am.cpp horizon/system_services.cpp horizon/time_service.cpp horizon/time_zone.cpp horizon/hid.cpp horizon/nvdrv.cpp horizon/vi.cpp horizon/audout.cpp horizon/audren.cpp horizon/offline_services.cpp horizon/content_services.cpp horizon/more_services.cpp horizon/play_log.cpp horizon/jit_service.cpp horizon/applets.cpp horizon/hwopus.cpp horizon/mii_irs.cpp audio/core.cpp audio/renderer.cpp audio/effects.cpp)
 target_include_directories(nexus_kernel PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_kernel PRIVATE ${NEXUS_WARNINGS})
 target_link_libraries(nexus_kernel PUBLIC nexus_cpu nexus_memory nexus_jit nexus_fs nexus_gpu nexus_audio nexus_video)
@@ -602,7 +602,17 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
       VERBATIM)
     list(APPEND GUEST_EXEFS ${d}/main ${d}/main.npdm)
   endforeach()
-  add_custom_target(guest_programs ALL DEPENDS ${GUEST_OUT}/kernel_test.nro ${GUEST_OUT}/smp_test.nro ${GUEST_OUT}/game_test.nro ${GUEST_OUT}/kernel_test_arm.nro ${GUEST_OUT}/kernel_test_thumb.nro ${GUEST_EXEFS})
+  add_custom_command( # a plug-in for jit:u (tests/test_services.c)
+    OUTPUT ${GUEST_OUT}/jit_plugin.nro
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${GUEST_OUT}
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -c ${GUEST_DIR}/jit_plugin_crt0.S -o ${GUEST_OUT}/jit_plugin_crt0.o
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -fPIC -c ${GUEST_DIR}/jit_plugin.c -o ${GUEST_OUT}/jit_plugin.o
+    COMMAND ${GUEST_LLD} -pie --export-dynamic --no-dynamic-linker -z text -z norelro --hash-style=sysv -T ${GUEST_DIR}/link.ld
+            ${GUEST_OUT}/jit_plugin_crt0.o ${GUEST_OUT}/jit_plugin.o -o ${GUEST_OUT}/jit_plugin.elf
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py ${GUEST_OUT}/jit_plugin.elf ${GUEST_OUT}/jit_plugin.nro
+    DEPENDS ${GUEST_DIR}/jit_plugin_crt0.S ${GUEST_DIR}/jit_plugin.c ${GUEST_DIR}/link.ld ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py
+    VERBATIM)
+  add_custom_target(guest_programs ALL DEPENDS ${GUEST_OUT}/jit_plugin.nro ${GUEST_OUT}/kernel_test.nro ${GUEST_OUT}/smp_test.nro ${GUEST_OUT}/game_test.nro ${GUEST_OUT}/kernel_test_arm.nro ${GUEST_OUT}/kernel_test_thumb.nro ${GUEST_EXEFS})
   # Packaged content (NCA, NSP) built from the 64-bit ExeFS with SYNTHETIC keys by tools/mknca.py,
   # which encrypts with Python's "cryptography" package (independent of NEXUS's AES). Skipped,
   # and said so, when that package is missing.

@@ -161,7 +161,7 @@ connected and nothing is pressed. Touch, mouse, keyboard and debug pad stay empt
 | `/dev/nvhost-nvjpg` | JPEG by hardware, rare | missing |
 | `pdm:qry`, and `am` 110/111 | what was played, for how long and how often, on this engine only (`play_log.cpp`, `independent/play_log.txt`; since 23 Dec 2026). The lists of single events (0, 8 to 12) are gaps | test_services.c |
 | `ns:*`, `lp2p:*`, `ec` | rare in games | missing |
-| `jit:u` | games that translate another machine's code (*Super Mario 3D All-Stars* is known to). The game brings a plug-in that the console runs apart from it | missing; next |
+| `jit:u` | games that translate another machine's code (*Super Mario 3D All-Stars* is known to): the game's plug-in runs on the interpreter, apart from the game (`jit_service.cpp`; since 23 Dec 2026). Not tried with a game's plug-in; its certificate is not checked | test_services.c, guest/jit_plugin.c |
 | `set` 7, 9, 12 (the layout of a keyboard) | the only known tables come from the console's firmware: not copied | gap |
 | `hidbus` | an attached ring controller | reported as not attached |
 | manual audio rendering, audio input | rare | gap |

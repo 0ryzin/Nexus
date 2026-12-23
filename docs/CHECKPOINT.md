@@ -144,6 +144,9 @@ None known. (The `arm64` crash since `6d2a4b2` was a decoder error, fixed in `cc
 
 ## Next exact actions
 
+0. (23 Dec, after the packages) The user's test results come first. Since then added: play records, EventFd, `jit:u` (SERVICES.md). They are not in
+   the packages of `787bd0a`. The commands compared with Lichii's lists that are left: `set` 7, 9 and 12, and those of the console's own menus.
+
 1. File formats (required by the user on 23 Dec 2026): **all eight done** and started from the library (LOADERS.md). Open: the
    zstd decoder has only read files of NEXUS's own encoder. Its comparison with the reference encoder was blocked by the
    session's safety check: not to be run, nor replaced by something like it, unless the user asks for that test.

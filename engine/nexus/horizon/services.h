@@ -157,6 +157,7 @@ void RegisterOfflineServices(kernel::Kernel& k);                                
 void RegisterContentServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg);         // content_services.cpp
 
 void RegisterMoreServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg);            // more_services.cpp
+void RegisterJitService(kernel::Kernel& k);                                                 // jit_service.cpp
 void RegisterPlayLogServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg);         // play_log.cpp
 
 // Registers the services implemented so far: the "sm:" named port and the services sm: hands out.

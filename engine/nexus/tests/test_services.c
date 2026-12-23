@@ -31,6 +31,9 @@ int nx_exit_requested(void);
 int nx_next_program(char* left, size_t n);
 void nx_go_on(void);
 int nx_dialog_closed(void);
+u32 nx_code_memory(u64 heap_offset, u64 size);
+size_t nx_jit_plugin(u64 heap_offset);
+u64 nx_call(u64 function);
 const void* nx_mii_slot(int i); // of the Mii database that the harness made
 
 static int checks, failures;
@@ -635,6 +638,54 @@ static void play_log(void) { // what test_ipc_harness.cpp put into the log: two 
     serviceClose(&s);
 }
 
+// jit:u with the plug-in of guest/jit_plugin.c, which makes a function that returns a sum.
+static void jit(void) {
+    enum { kPlugin = 0x300000, kRun = 0x340000, kRead = 0x350000, kLent = 0x360000 };
+    const size_t size = nx_jit_plugin(kPlugin);
+    if (!size) { printf("jit:u: skipped, the plug-in was not built\n"); return; }
+    Service s, env;
+    const struct { u64 run, read; } sizes = {0x2000, 0x1000};
+    const Handle run = nx_code_memory(kRun, 0x2000), read = nx_code_memory(kRead, 0x1000), lent = nx_transfer_memory_at(kLent, 0x1000);
+    CHECK(get("jit:u", &s) == 0 && serviceDispatchIn(&s, 0, sizes, .in_num_handles = 3, .in_handles = { 0xFFFF8001, run, read }, .out_num_objects = 1, .out_objects = &env) == 0, "CreateJitEnvironment");
+    struct { u64 run, read; } at = {0, 0};
+    u32 perm = 0, state = 0;
+    CHECK(serviceDispatchOut(&env, 1001, at) == 0 && nx_mapping(at.run + 0x1000, &perm, &state) && perm == 5 && state == 0x14 && nx_mapping(at.read, &perm, &state) && perm == 1, "GetCodeAddress: %llx, %llx", (unsigned long long)at.run, (unsigned long long)at.read);
+    const u64 most = 0x1000;
+    void* const plugin = (void*)(uintptr_t)(nx_heap() + kPlugin);
+    CHECK(serviceDispatchIn(&env, 1000, most, .in_num_handles = 1, .in_handles = { lent }, .buffer_attrs = { INMAP, INMAP }, .buffers = { { gbuf(0), 16 }, { plugin, size } }) == 0, "LoadPlugin");
+    // Control: the bytes come back changed, and after them what _init and OnPrepared left
+    u64 command = 0;
+    s32 ret = 9;
+    nx_write(gaddr(0), "ab", 2);
+    CHECK(serviceDispatchInOut(&env, 1, command, ret, .buffer_attrs = { INMAP, OUTMAP }, .buffers = { { gbuf(0), 2 }, { gbuf(0x100), 3 } }) == 0 && ret == 0, "Control");
+    u8 b[4] = {0};
+    nx_read(gaddr(0x100), b, 3);
+    CHECK(b[0] == ('a' ^ 0x55) && b[1] == ('b' ^ 0x55) && b[2] == 8, "its answer (%x %x %d)", b[0], b[1], b[2]);
+    // GenerateCode, twice at the same place: the new code runs, not the old
+    struct { u32 data_size, pad; u64 command, run, run_size, read, read_size, data[4]; } in = {3, 0, 1000, 0x1040, 0x100, 0x20, 0x10, {4, 0, 0, 0}};
+    struct { s32 ret, pad; u64 run, run_size, read, read_size; } out;
+    for (u32 k = 1; k <= 2; ++k) {
+        const u8 list[3] = {(u8)k, 20, 200};
+        nx_write(gaddr(0), list, 3);
+        memset(&out, 9, sizeof out);
+        CHECK(serviceDispatchInOut(&env, 0, in, out, .buffer_attrs = { OUTMAP, INMAP }, .buffers = { { gbuf(0x100), 1 }, { gbuf(0), 3 } }) == 0 && out.ret == 0 && out.run == 0x1040 && out.run_size == 8 && out.read == 0x20 && out.read_size == 4, "GenerateCode");
+        const u64 got = nx_call(at.run + 0x1040);
+        u32 kept = 0;
+        nx_read(at.read + 0x20, &kept, 4);
+        nx_read(gaddr(0x100), b, 1);
+        CHECK(got == 1220 + k && kept == 1220 + k && b[0] == 7, "the code it made returns %llu (%u, %d)", (unsigned long long)got, kept, b[0]);
+    }
+    command = 7;
+    CHECK(serviceDispatchInOut(&env, 1, command, ret) != 0, "a failure that the plug-in reports");
+    command = 8;
+    CHECK(serviceDispatchInOut(&env, 1, command, ret) == GAP, "it cannot write to what was not lent");
+    command = 9;
+    CHECK(serviceDispatchInOut(&env, 1, command, ret) == GAP, "it calls a function that nobody has");
+    serviceClose(&env);
+    CHECK(!nx_mapping(at.run, &perm, &state) && !nx_mapping(at.read, &perm, &state), "closed: the code is gone");
+    serviceClose(&s);
+}
+
 int nx_service_tests(void) {
     tipcCreate(&g_sm, nx_connect_sm());
     tipcDispatch(&g_sm, 0, .in_send_pid = true);
@@ -647,6 +698,7 @@ int nx_service_tests(void) {
     mii_and_irs();
     smaller_services();
     play_log();
+    jit();
     printf("services: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }
