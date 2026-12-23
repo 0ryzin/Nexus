@@ -268,14 +268,13 @@ bool TextureFitsUse(const TextureHeader& h, const shader::ir::TexBinding& use) {
     switch (h.components) { case 0x3a: case 0x2a: case 0x2b: case 0x29: case 0x2f: case 0x30: depth = true; break; default: break; }
     if (!h.address || (use.shadow && !depth) || use.ms != (h.multi_sample_count != 0)) return false;
     switch (h.type) {
-    case TicType::D1: return use.dim == TexDim::D1 && !use.array;
-    case TicType::D1Array: return use.dim == TexDim::D1 && use.array;
+    // (a plain texture is an array of one layer, and an array's or a cube's first layer a plain texture: texture_plan.cpp)
+    case TicType::D1: case TicType::D1Array: return use.dim == TexDim::D1;
     case TicType::D1Buffer: return use.dim == TexDim::D1 && !use.array && !use.shadow;
-    case TicType::D2: case TicType::D2NoMipmap: return use.dim == TexDim::D2 && !use.array;
-    case TicType::D2Array: return use.dim == TexDim::D2 && use.array;
+    case TicType::D2: case TicType::D2NoMipmap: return use.dim == TexDim::D2;
+    case TicType::D2Array: return use.dim == TexDim::D2 || (use.dim == TexDim::Cube && h.width == h.height && h.depth >= 6 && !use.ms);
     case TicType::D3: return use.dim == TexDim::D3;
-    case TicType::Cube: return use.dim == TexDim::Cube && !use.array;
-    case TicType::CubeArray: return use.dim == TexDim::Cube && use.array;
+    case TicType::Cube: case TicType::CubeArray: return use.dim == TexDim::Cube || use.dim == TexDim::D2;
     default: return false;
     }
 }

@@ -76,8 +76,7 @@ std::shared_ptr<kernel::ServiceObject> MakeApm(std::shared_ptr<HostConfig> cfg) 
             u32 mode = 0;
             c2.In(0, mode);
             auto it = configs->find(mode);
-            if (it == configs->end()) return c2.Gap("GetPerformanceConfiguration before one was set (the console's default ids are not known to NEXUS)");
-            c2.Out<u32>(it->second);
+            c2.Out<u32>(it == configs->end() ? 0x92220007 : it->second); // (the default: 1020 MHz CPU, 768 MHz GPU)
             return kReplied;
         });
         c.out_objects.push_back(ses);

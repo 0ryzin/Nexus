@@ -286,6 +286,11 @@ public:
     std::function<bool(const std::string&)> on_refusal;
     // Told of something the guest wrote whose meaning no source gives: it was kept, and the work goes on.
     std::function<void(const std::string&)> on_unknown;
+    // The same, once for each text.
+    void TellOnce(const std::string& what) {
+        std::lock_guard<std::mutex> g(told_lock_);
+        if (on_unknown && told_once_.size() < 256 && told_once_.insert(what).second) on_unknown(what);
+    }
     bool LeaveOut(const std::string& what) { return on_refusal && what.find("VK_ERROR") == std::string::npos && on_refusal(what); } // (a driver that failed is no gap)
     // GPU time in nanoseconds (semaphore timestamps); set by the host.
     std::function<u64()> clock_ns;
@@ -316,6 +321,8 @@ private:
     std::condition_variable wake_, progress_;
     std::deque<Queued> queue_;
     bool stop_ = false, idle_ = true, again_ = false;
+    std::mutex told_lock_;
+    std::set<std::string> told_once_;
     std::string gap_;                     // why a channel stopped, until somebody is told
     bool Told(std::string& gap) { if (gap_.empty()) return false; gap = std::move(gap_); gap_.clear(); return true; }
     std::atomic<int> interrupt_{0};       // somebody waits for the thread to leave the channels alone

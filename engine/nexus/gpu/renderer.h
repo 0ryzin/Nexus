@@ -156,6 +156,8 @@ public:
     // Carries out the draw. Returns an empty string, or what NEXUS cannot do yet (the channel then
     // stops with that gap).
     virtual std::string Draw(const DrawCall& draw, AddressSpace& as) = 0;
+    // What the last Draw or Dispatch put zeros for, for the user to be told of once; the caller empties it.
+    std::vector<std::string> notices;
     // A counter's report, and CLEAR_REPORT_VALUE (named by its SET_REPORT_SEMAPHORE_D number). An empty
     // string, or what NEXUS cannot count.
     virtual std::string Report(const ReportCall&, AddressSpace&) { return "this renderer has no counters"; }

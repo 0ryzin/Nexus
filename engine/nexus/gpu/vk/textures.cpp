@@ -225,7 +225,7 @@ std::string MakeImage(Device& dev, SampleCopier& copier, const TexturePlan& p, V
 }
 
 std::vector<u64> ViewKey(const TexturePlan& p) {
-    return {static_cast<u64>(p.view_type), static_cast<u64>(p.format), static_cast<u64>(p.swizzle.r), static_cast<u64>(p.swizzle.g), static_cast<u64>(p.swizzle.b), static_cast<u64>(p.swizzle.a), p.base_level, p.level_count};
+    return {static_cast<u64>(p.view_type), static_cast<u64>(p.format), static_cast<u64>(p.swizzle.r), static_cast<u64>(p.swizzle.g), static_cast<u64>(p.swizzle.b), static_cast<u64>(p.swizzle.a), p.base_level, p.level_count, p.view_layers};
 }
 
 std::string MakeView(Device& dev, const TexturePlan& p, VkImage image, VkImageView& view) {
@@ -234,7 +234,7 @@ std::string MakeView(Device& dev, const TexturePlan& p, VkImage image, VkImageVi
     vi.viewType = p.view_type;
     vi.format = p.format;
     vi.components = p.swizzle;
-    vi.subresourceRange = {Aspect(p), p.base_level, p.level_count, 0, p.layout.layers};
+    vi.subresourceRange = {Aspect(p), p.base_level, p.level_count, 0, p.view_layers};
     if (VkResult r = dev.fn().vkCreateImageView(dev.device(), &vi, nullptr, &view); r) return std::string("vkCreateImageView (texture) failed: ") + ResultName(r);
     return {};
 }

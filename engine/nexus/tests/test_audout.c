@@ -20,7 +20,6 @@ size_t nx_audio_take(s16* out, size_t max_samples); // what reached the host sin
 
 static int checks, failures;
 #define CHECK(c, ...) do { ++checks; if (!(c)) { ++failures; printf("FAIL " __VA_ARGS__); printf("\n"); } } while (0)
-#define GAP 0xF601u
 
 static s16 bufA[480 * 2], bufB[240 * 2];
 static s16 captured[48000 * 2];
@@ -120,18 +119,41 @@ int nx_audout_tests(void) {
     CHECK(serviceDispatchOut(&out, 11, flushed) == 0 && flushed == 1, "FlushAudioOutBuffers: something flushed");
     CHECK(serviceDispatchOut(&out, 9, n) == 0 && n == 0, "after the flush: none queued");
     CHECK(serviceDispatch(&out, 2) == 0 && serviceDispatchOut(&out, 0, state) == 0 && state == 1, "StopAudioOut");
-    // refusals: a data offset; another sample rate
+    // a full queue; another sample rate
     const u64 dbad[5] = {0, dataB, 0x1000, sizeof bufB, 16};
     nx_write(descB, dbad, sizeof dbad);
-    CHECK(serviceDispatchIn(&out, 3, descB, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In }, .buffers = { { (void*)(uintptr_t)descB, 0x28 } }) == GAP,
-          "a buffer with a data offset: a gap");
+    CHECK(serviceDispatchIn(&out, 3, descB, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In }, .buffers = { { (void*)(uintptr_t)descB, 0x28 } }) == 0,
+          "a buffer with a data offset");
+    int full = 1;
+    while (full < 40 && serviceDispatchIn(&out, 3, descB, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In }, .buffers = { { (void*)(uintptr_t)descB, 0x28 } }) == 0) ++full;
+    CHECK(full == 32, "32 buffers at once (%d)", full);
+    CHECK(serviceDispatchOut(&out, 11, flushed) == 0, "FlushAudioOutBuffers");
     const struct { u32 sample_rate, channel_count; u64 aruid; } in44 = {44100, 2u << 16, 0x100};
     Service out2;
     CHECK(serviceDispatchInOut(&mgr, 1, in44, o,
                                .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In, SfBufferAttr_HipcMapAlias | SfBufferAttr_Out },
                                .buffers = { { (void*)(uintptr_t)in_name, 0x100 }, { (void*)(uintptr_t)out_name, 0x100 } },
                                .in_send_pid = true, .in_num_handles = 1, .in_handles = { self },
-                               .out_num_objects = 1, .out_objects = &out2) == GAP, "OpenAudioOut at 44100 Hz: a gap");
+                               .out_num_objects = 1, .out_objects = &out2) == (153u | 3u << 9), "OpenAudioOut at 44100 Hz: invalid sample rate");
+    // six channels: mixed to two
+    const struct { u32 sample_rate, channel_count; u64 aruid; } in6 = {48000, 6, 0x100};
+    CHECK(serviceDispatchInOut(&mgr, 1, in6, o,
+                               .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In, SfBufferAttr_HipcMapAlias | SfBufferAttr_Out },
+                               .buffers = { { (void*)(uintptr_t)in_name, 0x100 }, { (void*)(uintptr_t)out_name, 0x100 } },
+                               .in_send_pid = true, .in_num_handles = 1, .in_handles = { self },
+                               .out_num_objects = 1, .out_objects = &out2) == 0 && o.channel_count == 6, "OpenAudioOut with 6 channels (%u)", o.channel_count);
+    for (int i = 0; i < 240; ++i) for (int k = 0; k < 6; ++k) bufA[6 * (i % 120) + k] = (s16)((k + 1) * 1000);
+    nx_write(dataB, bufA, 120 * 12);
+    nx_write(dataB + 120 * 12, bufA, 120 * 12);
+    const u64 d6[5] = {0, dataB, 0x1000, 240 * 12, 0};
+    nx_write(descB, d6, sizeof d6);
+    CHECK(serviceDispatchIn(&out2, 3, descB, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In }, .buffers = { { (void*)(uintptr_t)descB, 0x28 } }) == 0 && serviceDispatch(&out2, 1) == 0, "append and start");
+    nx_audio_take(captured, sizeof captured / sizeof captured[0]);
+    nx_advance_ms(5);
+    nx_audio_take(captured, sizeof captured / sizeof captured[0]);
+    // left 1000 + 0.707 * 3000 + 0.251 * 4000 + 0.707 * 5000, right 2000 + ... + 0.707 * 6000
+    CHECK(captured[0] == 7660 && captured[1] == 9367 && captured[478] == 7660, "mixed to two (%d %d %d)", captured[0], captured[1], captured[478]);
+    CHECK(serviceDispatchOut(&out2, 5, n, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out }, .buffers = { { (void*)(uintptr_t)relbuf, sizeof rel } }) == 0 && n == 1, "released after 240 frames");
     printf("audout: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

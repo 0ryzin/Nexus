@@ -22,6 +22,7 @@ struct TexturePlan {
     VkComponentMapping swizzle{};
     VkImageType image_type = VK_IMAGE_TYPE_2D;
     VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
+    u32 view_layers = 1; // what the program sees of them
     u32 base_level = 0, level_count = 1;
     // Multisampled textures (header MULTI_SAMPLE_COUNT): the layout's level counts texels, one per
     // sample; the image has width >> cell.x_log2 pixels a row (gpu/vk/ms_copy.h).

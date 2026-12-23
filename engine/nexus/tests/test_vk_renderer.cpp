@@ -2345,7 +2345,11 @@ int main(int argc, char** argv) {
             for (u32 i = 0; i < 2048; ++i) badi += bits[i * 4] != data[i] || bits[i * 4 + 1] != 0;
             CHECK(badi == 0, "texture buffer R32 UINT: %d elements differ", badi);
             Rig rc(&renderer);
-            CHECK(!run(rc, tic) && gap.find("texture 5") != std::string::npos, "a 1D fetch of a 2D texture refused: %s", gap.c_str());
+            std::string told;
+            rc.gpu.on_unknown = [&](const std::string& s) { told += s; };
+            CHECK(run(rc, tic) && told.find("read as zeros") != std::string::npos, "a 1D fetch of a 2D texture: %s", (gap + told).c_str());
+            rc.Get(kOut, bits.data(), bits.size() * 4);
+            CHECK(std::all_of(bits.begin(), bits.end(), [](u32 v) { return v == 0; }), "gives zeros");
         }
         // 22d: storage images. 64x32 threads: each loads its texel of image 3 (RGBA8 UNORM), stores it to
         // layer 1 of image 4 (an RGBA16F array, formatted), stores a byte x + y to image 6 (R8, raw), and
@@ -2428,10 +2432,12 @@ int main(int argc, char** argv) {
             CHECK(sum == kH * (kW * (kW - 1) / 2), "storage image, atomic adds: %u", sum);
             CHECK(size[0] == kW && size[1] == kH && size[2] == 2 && size[3] == 1, "the size of a storage image: %u %u %u %u", size[0], size[1], size[2], size[3]);
         }
-        // a cube map for the program's 2D fetch: refused with the texture named
+        // a 3D texture for the program's 2D fetch: zeros, and told
         Rig q(&renderer);
-        launch(q, tic_tsc::BlockLinear(0x08, 2, kTexture, 16, 16, 3));
-        CHECK(!q.Submit(gap) && gap.find("texture 5") != std::string::npos, "compute: mismatched texture refused: %s", gap.c_str());
+        std::string told;
+        q.gpu.on_unknown = [&](const std::string& s) { told += s; };
+        launch(q, tic_tsc::BlockLinear(0x08, 2, kTexture, 16, 16, 2));
+        CHECK(q.Submit(gap) && told.find("of type 2") != std::string::npos, "compute: a texture of another kind: %s", (gap + told).c_str());
     }
 
     // ---- textures: the pixel program samples handle 3 at the interpolated (u, v) = attribute 1 ----
@@ -2571,7 +2577,7 @@ int main(int argc, char** argv) {
             words[k] = 7 + k; // (the pool has 16)
             const u64 at = kTexture + 0x3000 + k * 0x200;
             const u32 px = k == 5 ? 0x3F800000u : 0xFF000000u | k * 0x010203u * 8;
-            const auto tic = k == 6 ? tic_tsc::BlockLinear(0x08, 2, at, 4, 4, 3) : k == 5 ? tic_tsc::BlockLinear(0x0f, 4, at, 1, 1) : tic_tsc::BlockLinear(0x08, 2, at, 1, 1);
+            const auto tic = k == 6 ? tic_tsc::BlockLinear(0x08, 2, at, 4, 4, 2) : k == 5 ? tic_tsc::BlockLinear(0x0f, 4, at, 1, 1) : tic_tsc::BlockLinear(0x08, 2, at, 1, 1);
             r.Put(kTicPool + (7 + k) * 32, tic.w, 32);
             r.Put(at, &px, 4);
         }
@@ -2860,6 +2866,13 @@ int main(int argc, char** argv) {
             int bad = 0;
             for (u32 i = 0; i < kW * kH; ++i) bad += std::memcmp(&px[i * 4], colour[f], 4) != 0;
             CHECK(bad == 0, "cube face %u: %d pixels differ", f, bad);
+            Rig a6(&renderer); // the same memory as a 2D array of six layers
+            texture_rig(a6, tic_tsc::BlockLinear(0x08, 2, kTexture, face, face, 5, 0, 0, 6), tic_tsc::Sampler(1, 1, 1));
+            a6.Setup(dir, 0.0f);
+            a6.Put(kRegion + 0x400, ps.data(), ps.size());
+            a6.Put(kTexture, mem.data(), mem.size());
+            a6.Draw();
+            CHECK(a6.Submit(gap) && std::memcmp(read_px(a6).data(), px.data(), px.size()) == 0, "face %u of an array of six layers: %s", f, gap.c_str());
         }
     }
     { // 12e: a cube array (TIC type CUBE_ARRAY, DEPTH = 2 cubes = 12 layers, deko3d's layout): each face of
@@ -3095,11 +3108,13 @@ int main(int argc, char** argv) {
             for (u32 y = 0; y < kH; ++y)
                 for (u32 x = 0; x < kW; ++x) { u32 v; std::memcpy(&v, &got[(y * kW + x) * 4], 4); bad += v != before[(2 * y + 1) * TW + 2 * x]; }
             CHECK(bad == 0, "TLD.MS sample 2: %d of 2048 pixels differ", bad);
-            // the same header with an ordinary sample: refused
+            // the same header with an ordinary sample: zeros, and told
             Rig n(&renderer);
+            std::string told;
+            n.gpu.on_unknown = [&](const std::string& s) { told += s; };
             texture_rig(n, tic, tic_tsc::Sampler(1, 1, 1));
             n.Draw();
-            CHECK(!n.Submit(gap) && gap.find("multisample") != std::string::npos, "a multisampled texture sampled without .MS refused: %s", gap.c_str());
+            CHECK(n.Submit(gap) && told.find("read as zeros") != std::string::npos, "a multisampled texture sampled without .MS: %s", (gap + told).c_str());
         }
         { // (f) the draw of (a), then deko3d's resolve (dkCmdBufResolveImage: the 2D engine, centre origin, bilinear,
           // SRC_X0 = SRC_Y0 = (2 - 1) / 2, two texels a pixel): each pixel
@@ -3207,11 +3222,49 @@ int main(int argc, char** argv) {
         q.Draw();
         CHECK(!q.Submit(gap) && gap.find("stencil") != std::string::npos, "stencil texture sampled as float refused: %s", gap.c_str());
     }
-    { // 12: a cube map bound where the shader samples a 2D texture: a gap naming the mismatch
-        Rig r(&renderer);
-        texture_rig(r, tic_tsc::BlockLinear(0x08, 2, kTexture, 16, 16, 3), tic_tsc::Sampler(1, 1, 1));
+    { // 12: what may be bound where the program samples a 2D texture: a cube map or an array give their first
+      // layer; what it cannot read, or nothing, gives zeros and is told once. The first layer is (10, 20, 30, 255).
+        std::vector<u32> texels(16 * 1024, 0xFF808080u);
+        for (u32 i = 0; i < 256; ++i) texels[i] = 0xFF1E140Au;
+        const struct { const char* what; tic_tsc::Words tic; bool there; const char* told; } cases[] = {
+            {"a cube map", tic_tsc::BlockLinear(0x08, 2, kTexture, 16, 16, 3), true, ""},
+            {"a cube map array", tic_tsc::BlockLinear(0x08, 2, kTexture, 16, 16, 8, 0, 0, 2), true, ""},
+            {"a 2D array", tic_tsc::BlockLinear(0x08, 2, kTexture, 16, 16, 5, 0, 0, 3), true, ""},
+            {"a 3D texture", tic_tsc::BlockLinear(0x08, 2, kTexture, 16, 16, 2), false, "of type 2"},
+            {"nothing", {}, false, "no address"},
+            {"an address that is not mapped", tic_tsc::BlockLinear(0x08, 2, 0x7000000000, 16, 16, 1), false, "unmapped address"},
+        };
+        for (const auto& c : cases) {
+            Rig r(&renderer);
+            std::vector<std::string> told;
+            r.gpu.on_unknown = [&](const std::string& s) { told.push_back(s); };
+            texture_rig(r, c.tic, tic_tsc::Sampler(1, 1, 1));
+            r.Put(kTexture, texels.data(), texels.size() * 4);
+            r.Draw();
+            r.Draw();
+            CHECK(r.Submit(gap), "%s for a 2D sampler: %s", c.what, gap.c_str());
+            CHECK(c.there ? told.empty() : told.size() == 1 && told[0].find(c.told) != std::string::npos, "%s: told %zu times: %s", c.what, told.size(), told.empty() ? "" : told[0].c_str());
+            const auto px = read_px(r);
+            const u8 want[2][4] = {{0, 0, 0, 0}, {10, 20, 30, 255}};
+            int bad = 0;
+            for (u32 i = 0; i < kW * kH; ++i) bad += std::memcmp(&px[i * 4], want[c.there], 4) != 0;
+            CHECK(bad == 0, "%s for a 2D sampler: %d pixels differ (%u %u %u %u)", c.what, bad, px[0], px[1], px[2], px[3]);
+        }
+        Rig r(&renderer); // a header past the pool's end, as a handle that was never set may name
+        texture_rig(r, {}, tic_tsc::Sampler(1, 1, 1));
+        const u32 beyond = 0xFFFFFu;
+        r.Put(kCbuf + 0x200 + 3 * 4, &beyond, 4);
         r.Draw();
-        CHECK(!r.Submit(gap) && gap.find("texture 5") != std::string::npos, "cube texture for a 2D sampler refused: %s", gap.c_str());
+        CHECK(r.Submit(gap), "a handle past the pool: %s", gap.c_str());
+        // the constant buffer with the handles is not mapped: every one is zero
+        Rig u(&renderer);
+        std::string told;
+        u.gpu.on_unknown = [&](const std::string& s) { told += s; };
+        texture_rig(u, {}, tic_tsc::Sampler(1, 1, 1));
+        u.Inc(0x2380, {0x100, 0x70, 0});
+        u.Inc(0x2410 + 4 * 32, {1u | (2u << 4)});
+        u.Draw();
+        CHECK(u.Submit(gap) && !told.empty(), "constants that are not mapped: %s", (gap + told).c_str());
     }
     { // 13: samplers and headers beyond the ordinary. Pixel (x, y) samples (u0 + (u1 - u0) (x + 0.5) / kW, the same for v).
         const auto& caps = dev->caps();

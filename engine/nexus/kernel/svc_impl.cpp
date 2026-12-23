@@ -87,7 +87,7 @@ struct SvcImpl {
             k.Requeue(T(c));
             return SvcStatus::Done;
         }
-        return Gap("svcSleepThread with timeout " + std::to_string(ns) + " (undocumented negative value)");
+        return SvcStatus::Done; // any other negative value does nothing
     }
     SvcStatus GetThreadPriority(SvcCall& c) {
         auto t = Get<Thread>(c, c.W(1));

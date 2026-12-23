@@ -64,7 +64,7 @@ struct Constants {
     std::vector<Part> parts;
     Device::Buffer buffer;
     void Add(const ConstantBufferBinding* b, u32 bytes) { parts.push_back({b, bytes ? bytes : kCbufBytes}); }
-    std::string Read(Device& dev, AddressSpace& as) {
+    std::string Read(Device& dev, AddressSpace& as, std::vector<std::string>& notices) {
         VkDeviceSize total = 0;
         for (Part& p : parts) { p.at = total; total += (p.bytes + 255u) & ~255u; } // (minUniformBufferOffsetAlignment is at most 256)
         if (!total) return {};
@@ -73,7 +73,11 @@ struct Constants {
         for (const Part& p : parts) {
             u8* const to = static_cast<u8*>(buffer.map) + p.at;
             const u32 n = p.b->valid ? std::min(p.b->size, p.bytes) : 0;
-            if (n && !p.b->Read(as, 0, to, n)) return "a constant buffer is in unmapped GPU memory";
+            if (n && !p.b->Read(as, 0, to, n)) { // left from work that is over; the program may never read it
+                notices.push_back("a constant buffer in unmapped GPU memory is read as zeros");
+                std::memset(to, 0, p.bytes);
+                continue;
+            }
             std::memset(to + n, 0, p.bytes - n);
         }
         return {};
@@ -1113,7 +1117,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     }
     if (std::string e = texset.Create(as, samplers_); !e.empty()) return fail(e);
     for (const Cbuf& c : cbufs) constants.Add(c.b, c.bytes);
-    if (std::string e = constants.Read(dev_, as); !e.empty()) return fail(e);
+    if (std::string e = constants.Read(dev_, as, notices); !e.empty()) return fail(e);
     VkDescriptorSet set;
     if (!dev_.AllocateSet(pipe.set_layout, set, why)) return fail(why);
     std::vector<VkDescriptorBufferInfo> infos(cbufs.size());
@@ -1578,7 +1582,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     std::vector<u32> slots;
     for (u32 i = 0; i < 8; ++i) if (sh.cbufs_used >> i & 1) slots.push_back(i);
     for (u32 k : slots) constants.Add(&c.cbufs[k], sh.cbuf_bytes[k]);
-    if (std::string e = constants.Read(dev_, as); !e.empty()) return fail(e);
+    if (std::string e = constants.Read(dev_, as, notices); !e.empty()) return fail(e);
     if (gw.in_place() && !gw.empty()) { // shaders reach guest memory directly, past the access hook
         if (std::string e = BeforeInPlace(gw, as); !e.empty()) return fail(e);
     }

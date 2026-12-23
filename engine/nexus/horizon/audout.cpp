@@ -26,6 +26,8 @@ constexpr u32 kStarted = 0, kStopped = 1; // AudioOutState
 constexpr u32 kPcmInt16 = 2;              // PcmFormat_Int16
 constexpr u32 kMaxBuffers = 32;           // buffers an output holds at once (the console's limit)
 constexpr size_t kNameBytes = 0x100;
+constexpr kernel::Result AudioError(u32 description) { return {153, description}; }
+constexpr kernel::Result kNotFound = AudioError(1), kInvalidSampleRate = AudioError(3), kBufferCountReached = AudioError(8), kInvalidChannelCount = AudioError(10);
 
 struct AudioOut final : audio::Source {
     struct Buf { u64 tag, address, bytes, played = 0; };
@@ -35,6 +37,7 @@ struct AudioOut final : audio::Source {
     std::shared_ptr<kernel::ReadableEvent> event = std::make_shared<kernel::ReadableEvent>();
     std::deque<Buf> queued;
     std::deque<u64> released;
+    u32 channels = audio::kChannels; // of the queued samples: 2, or 6 (front, centre, low frequency, back), which are mixed to 2
     u32 state = kStopped;
     float volume = 1.0f;
     u64 played_frames = 0;
@@ -51,18 +54,26 @@ struct AudioOut final : audio::Source {
         std::vector<i16> px;
         while (done < frames && !queued.empty()) {
             Buf& b = queued.front();
-            const u64 left = (b.bytes - b.played) / (audio::kChannels * 2);
+            const u64 left = (b.bytes - b.played) / (channels * 2);
             const u32 n = static_cast<u32>(std::min<u64>(left, frames - done));
-            px.resize(u64{n} * audio::kChannels);
+            px.resize(u64{n} * channels);
             if (n && memory->Read(b.address + b.played, px.data(), px.size() * 2, Access::Read) != MemFault::None) {
                 fault = "audout: a queued buffer is in unmapped memory";
                 px.assign(px.size(), 0);
             }
-            for (u32 i = 0; i < n * audio::kChannels; ++i) acc[u64{done} * audio::kChannels + i] += static_cast<i32>(px[i] * volume);
-            b.played += u64{n} * audio::kChannels * 2;
+            if (channels == 6) { // with the console's default coefficients (audio/renderer.h)
+                for (u32 i = 0; i < n; ++i) {
+                    const i16* s = &px[u64{i} * 6];
+                    const float middle = 0.707f * s[2] + 0.251f * s[3];
+                    for (u32 side = 0; side < 2; ++side) acc[(u64{done} + i) * 2 + side] += static_cast<i32>((s[side] + middle + 0.707f * s[4 + side]) * volume);
+                }
+            } else {
+                for (u32 i = 0; i < n * audio::kChannels; ++i) acc[u64{done} * audio::kChannels + i] += static_cast<i32>(px[i] * volume);
+            }
+            b.played += u64{n} * channels * 2;
             done += n;
             played_frames += n;
-            if ((b.bytes - b.played) < audio::kChannels * 2) { Release(b); queued.pop_front(); }
+            if ((b.bytes - b.played) < channels * 2) { Release(b); queued.pop_front(); }
         }
     }
 };
@@ -81,11 +92,11 @@ std::shared_ptr<kernel::ServiceObject> MakeAudioOutSession(std::shared_ptr<Audio
                 return c.Gap("AppendAudioOutBuffer without an AudioOutBuffer");
             u64 f[5];
             std::memcpy(f, desc.data(), sizeof f); // next, buffer, buffer_size, data_size, data_offset
-            if (f[4]) return c.Gap("AppendAudioOutBuffer with a data offset (what it does is not confirmed)");
+            // (the data offset, f[4], plays no part: as in Lichii)
             if (f[3] > f[2]) return c.Gap("AppendAudioOutBuffer with more data than the buffer holds");
             std::lock_guard<std::mutex> g(o->m);
-            if (o->queued.size() >= kMaxBuffers) return c.Gap("more than 32 audio output buffers queued");
-            o->queued.push_back({tag, f[1], f[3] - f[3] % (audio::kChannels * 2)});
+            if (o->queued.size() >= kMaxBuffers) { c.result = kBufferCountReached; return kReplied; }
+            o->queued.push_back({tag, f[1], f[3] - f[3] % (o->channels * 2)});
             if (o->queued.back().bytes == 0) { o->Release(o->queued.back()); o->queued.pop_back(); }
             return kReplied;
         };
@@ -156,14 +167,15 @@ std::shared_ptr<kernel::ServiceObject> MakeAudout(std::shared_ptr<HostConfig> cf
             std::vector<u8> in_name;
             if (autosel) c.ReadAutoBuffer(0, in_name); else c.ReadInBuffer(0, in_name, true);
             const std::string want(in_name.begin(), std::find(in_name.begin(), in_name.end(), u8{0}));
-            if (!want.empty() && want != kName) return c.Gap("OpenAudioOut of device \"" + want + "\" (NEXUS has DeviceOut)");
-            if (rate != 0 && rate != audio::kSampleRate) return c.Gap("OpenAudioOut at " + std::to_string(rate) + " Hz (NEXUS outputs 48000 Hz)");
+            if (!want.empty() && want != kName) { c.result = kNotFound; return kReplied; }
+            if (rate != 0 && rate != audio::kSampleRate) { c.result = kInvalidSampleRate; return kReplied; }
             // the channel count: libnx sends 2 << 16; the low half, where set, is taken as the count
             const u32 n = (channels & 0xFFFF) ? (channels & 0xFFFF) : (channels >> 16);
-            if (n != 0 && n != 2) return c.Gap("OpenAudioOut with " + std::to_string(n) + " channels (NEXUS outputs stereo)");
+            if (n != 0 && n != 2 && n != 6) { c.result = kInvalidChannelCount; return kReplied; }
             if (!cfg->audio) return c.Gap("audout: no audio core (the host configuration has none)");
             auto o = std::make_shared<AudioOut>();
             o->memory = c.client.memory;
+            if (n == 6) o->channels = 6;
             o->kernel = &c.kernel;
             cfg->audio->Add(o);
             cfg->audio->Start(c.kernel);
@@ -172,7 +184,7 @@ std::shared_ptr<kernel::ServiceObject> MakeAudout(std::shared_ptr<HostConfig> cf
             size_t w = 0;
             if (autosel) c.WriteAutoBuffer(0, name.data(), name.size(), &w); else c.WriteOutBuffer(0, name.data(), name.size(), &w);
             c.Out<u32>(audio::kSampleRate);
-            c.Out<u32>(audio::kChannels);
+            c.Out<u32>(o->channels);
             c.Out<u32>(kPcmInt16);
             c.Out<u32>(kStopped);
             c.out_objects.push_back(MakeAudioOutSession(o));

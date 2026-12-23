@@ -105,7 +105,7 @@ std::vector<u32> ImageShapes(const shader::CompiledShader& sh, const u32* regs, 
     for (size_t k = 0; k < out.size(); ++k) {
         u32 tic[8];
         std::string why;
-        if (ReadTextureHeader(regs, cbufs, sh.handle_exprs, as, sh.images[k].handle, tic, why)) out[k] = ImageShape(DecodeTic(tic));
+        if (ReadTextureHeader(regs, cbufs, sh.handle_exprs, as, sh.images[k].handle, tic, why)) if (const TextureHeader h = DecodeTic(tic); h.address && as.Find(h.address)) out[k] = ImageShape(h);
     }
     return out;
 }
@@ -116,8 +116,9 @@ std::string ImageRecords(const shader::CompiledShader& sh, const u32* regs, cons
         const ImageUse& u = sh.images[k];
         u32 tic[8];
         std::string why;
-        if (!ReadTextureHeader(regs, cbufs, sh.handle_exprs, as, u.handle, tic, why)) return "storage image (" + Name(u) + "): " + why;
+        if (!ReadTextureHeader(regs, cbufs, sh.handle_exprs, as, u.handle, tic, why)) continue; // no image: one of no size, whose loads give 0 and whose stores go nowhere (told by ImageShapes' caller)
         const TextureHeader h = DecodeTic(tic);
+        if (!h.address || !as.Find(h.address)) continue;
         if (!u.query && (k >= sh.iface.image_shape.size() || sh.iface.image_shape[k] != ImageShape(h))) return "storage image (" + Name(u) + "): the program was compiled for another format";
         if (std::string e = ImageRecord(u, h, &words[k * kImageWords]); !e.empty()) return "storage image (" + Name(u) + "): " + e;
     }

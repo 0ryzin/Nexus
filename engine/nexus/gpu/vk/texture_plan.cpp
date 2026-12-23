@@ -132,44 +132,39 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, sha
     // the shader's image type against the header's
     using shader::ir::TexDim;
     switch (h.type) {
-    case TicType::D1:
-        if (use.dim != TexDim::D1 || use.array) return "a 1D texture bound to a different image type in the shader";
+    // The program's kind of image decides the view, as far as the header's layers allow it: a plain texture is an
+    // array of one layer; a program without an array index sees an array's first layer (or cube), and one that reads
+    // a cube map as a 2D texture its first face.
+    case TicType::D1: case TicType::D1Array:
+        if (use.dim != TexDim::D1) return "a 1D texture bound to a different image type in the shader";
         out.image_type = VK_IMAGE_TYPE_1D;
-        out.view_type = VK_IMAGE_VIEW_TYPE_1D;
-        break;
-    case TicType::D2: case TicType::D2NoMipmap:
-        if (use.dim != TexDim::D2 || use.array) return "a 2D texture bound to a different image type in the shader";
-        out.view_type = VK_IMAGE_VIEW_TYPE_2D;
-        break;
-    case TicType::D2Array:
-        if (use.dim != TexDim::D2 || !use.array) return "a 2D array texture bound to a different image type in the shader";
-        out.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        out.view_type = use.array ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
+        out.view_layers = use.array ? out.layout.layers : 1;
         break;
     case TicType::D3:
         if (use.dim != TexDim::D3) return "a 3D texture bound to a different image type in the shader";
         out.image_type = VK_IMAGE_TYPE_3D;
         out.view_type = VK_IMAGE_VIEW_TYPE_3D;
         break;
-    case TicType::Cube:
-        // six faces stored as six layers (envytools: a cube is laid out as a 2D array of six), in the
+    case TicType::D2: case TicType::D2NoMipmap: case TicType::D2Array: case TicType::Cube: case TicType::CubeArray: {
+        // a cube's six faces are stored as six layers (envytools: a cube is laid out as a 2D array of six), in the
         // order +X, -X, +Y, -Y, +Z, -Z (as Vulkan's; assumed for the GPU)
-        if (use.dim != TexDim::Cube || use.array) return "a cube map bound to a different image type in the shader";
-        if (h.width != h.height) return "a cube map whose faces are not square";
-        out.view_type = VK_IMAGE_VIEW_TYPE_CUBE;
-        out.cube = true;
+        const bool cube_header = h.type == TicType::Cube || h.type == TicType::CubeArray;
+        if (cube_header && h.width != h.height) return "a cube map whose faces are not square";
+        if (use.dim == TexDim::D2) {
+            out.view_type = use.array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+            out.view_layers = use.array ? out.layout.layers : 1;
+            out.cube = cube_header && !use.ms;
+        } else if (use.dim == TexDim::Cube && h.width == h.height && out.layout.layers >= 6) {
+            if (use.array && !dev.caps().image_cube_array) return "cube array textures (the Vulkan device has no imageCubeArray)";
+            out.view_type = use.array ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE;
+            out.view_layers = use.array ? out.layout.layers / 6 * 6 : 6;
+            out.cube = true;
+        } else {
+            return "a 2D or cube texture bound to a different image type in the shader";
+        }
         break;
-    case TicType::D1Array:
-        if (use.dim != TexDim::D1 || !use.array) return "a 1D array texture bound to a different image type in the shader";
-        out.image_type = VK_IMAGE_TYPE_1D;
-        out.view_type = VK_IMAGE_VIEW_TYPE_1D_ARRAY;
-        break;
-    case TicType::CubeArray:
-        if (use.dim != TexDim::Cube || !use.array) return "a cube array texture bound to a different image type in the shader";
-        if (h.width != h.height) return "a cube array whose faces are not square";
-        if (!dev.caps().image_cube_array) return "cube array textures (the Vulkan device has no imageCubeArray)";
-        out.view_type = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
-        out.cube = true;
-        break;
+    }
     default:
         return "texture type " + std::to_string(static_cast<u32>(h.type)) + "";
     }

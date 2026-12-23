@@ -999,3 +999,20 @@ Earlier fixes: see `CHANGELOG.md` and `docs/SOURCE_AUDIT.md`.
    DISCONNECT frees the buffers; DETACH_BUFFER), `horizon/nvdrv.cpp`, `AddressSpace::SetKind`.
 4. **Tested:** `test_ipc` (vi 79, nvdrv 106 checks, with libnx's own client code) and `test_gpu`. Not with a commercial game.
 5. **Recognise it:** the log ends with "QUEUE_BUFFER with swap interval" or "SUBMIT_GPFIFO flags".
+
+## Independent engine (engine/nexus): draws refused for texture slots that hold nothing (23 Dec 2026)
+1. **Problem (found by comparing with Lichii's behaviour, not with a game):** a draw stopped the GPU when a texture that
+   its program *names* could not be read: an empty header, an address that is not mapped, a handle past the pool, a
+   texture of another kind. Games leave such slots where the program's path does not go.
+2. **Fix:** such a texture reads as zeros (`StageInterface::texture_absent`, which arrays of textures had already), a
+   storage image as one of no size, a constant buffer in unmapped memory as zeros. Each case is told once
+   (`Gpu::TellOnce`). An array's or a cube map's first layer serves a program that samples a plain 2D texture, and
+   the other way round, as far as the layers go.
+3. **Tested:** `test_vk_renderer` (cases 12, 12d, 22), software Vulkan only.
+4. **Recognise it:** the log says "a texture that a program names is read as zeros". If a picture is black or lacks
+   something at the same time, that line names the reason.
+
+## Independent engine (engine/nexus): the guard of `nexus_run` stopped a healthy run (23 Dec 2026)
+`guest_smp_jit_core-threads_gpu-thread` failed once with "instruction limit reached". 43 more runs ended by themselves
+after 43 to 957 million instructions: guest threads that wait for each other spin for as long as the host takes. The
+guard is now 20 thousand million with a host thread per core; the test's time limit still catches a hang.

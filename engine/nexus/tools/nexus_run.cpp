@@ -69,7 +69,7 @@ int main(int argc, char** argv) {
     std::string keys_path, title_keys_path, firmware_dir;
     std::vector<std::string> extra_paths;
     nexus::runtime::LaunchOptions opt;
-    unsigned long long max = 2'000'000'000ull;
+    unsigned long long max = 0; // (a guard against programs that never end)
     for (int i = 2; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--trace")) trace = true;
         else if (!std::strcmp(argv[i], "--stats")) stats = true;
@@ -90,6 +90,8 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--frames") && i + 1 < argc) frames_dir = argv[++i];
         else if (!std::strcmp(argv[i], "--window")) show = true;
     }
+    // With a host thread for each core, what waits by spinning counts for as long as the other threads take.
+    if (!max) max = opt.core_threads ? 20'000'000'000ull : 2'000'000'000ull;
     // --window: the frames the display shows, in a host window (gpu/vk/presenter.h). Closing the
     // window ends the run at once (the runtime has no way to stop a guest from outside yet).
     std::unique_ptr<nexus::host::Window> window;

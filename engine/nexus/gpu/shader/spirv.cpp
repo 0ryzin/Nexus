@@ -567,6 +567,10 @@ public:
     u32 Texture(const ir::Inst& in, const ir::TexInfo& t) {
         Module& m = m_;
         if (t.image >= 0) return RecordSize(t, val_.at(in.args[t.lod_arg]));
+        if (iface_.texture_absent.count(t.handle)) { // nothing the program can read is bound there
+            const u32 none = m.ConstF(0.0f);
+            return Op(OpCompositeConstruct, m.Vec(m.F32(), 4), {none, none, none, none});
+        }
         const auto [var, img_t, si_t, comp_t, integer] = tex_var_.at(t.handle);
         const u32 ft = m.F32(), it = m.I32(), v4f = m.Vec(ft, 4);
         // an integer image's texels: read as a vector of its component type, kept as bits

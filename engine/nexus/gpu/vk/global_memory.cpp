@@ -180,6 +180,7 @@ std::string GlobalWindows::Add(const shader::CompiledShader& sh, const ConstantB
 std::string GlobalWindows::AddImages(const shader::CompiledShader& sh, const std::vector<u32>& records, AddressSpace& as) {
     for (u32 k : sh.global_images) {
         const u32* w = &records.at(size_t{k} * shader::ir::kImageWords);
+        if (!w[shader::ir::ImgWidth]) continue; // no image
         const u64 addr = u64{w[shader::ir::ImgAddrLo]} | u64{w[shader::ir::ImgAddrHi]} << 32;
         u64 base = 0;
         const AddressSpace::Mapping* m = as.Find(addr, &base);
