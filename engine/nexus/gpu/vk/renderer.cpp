@@ -1051,6 +1051,25 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         for (u32 i = 0; i < 18; ++i)
             if (d.stages[j].shader->cbufs_used >> i & 1) cbufs.push_back({j * 18 + i, VkStage(d.stages[j].stage), &d.stages[j].cbufs[i], d.stages[j].shader->cbuf_bytes[i]});
 
+    // diagnostics: NEXUS_DRAW_DUMP=n prints the programs and constants of the first n draws, for tools/shader_dump
+    static std::atomic<int> dump{[] { const char* e = std::getenv("NEXUS_DRAW_DUMP"); return e ? std::atoi(e) : 0; }()};
+    if (dump > 0 && dump-- > 0) {
+        for (u32 j : slots) {
+            const auto& g = d.stages[j].shader->guest;
+            std::fprintf(stderr, "[draw] stage %u program %zu bytes:", j, g.size());
+            for (size_t k = 0; k + 8 <= g.size(); k += 8) { u64 w; std::memcpy(&w, &g[k], 8); std::fprintf(stderr, " %016llx", static_cast<unsigned long long>(w)); }
+            std::fprintf(stderr, "\n");
+        }
+        for (const Cbuf& c : cbufs) {
+            std::vector<u32> w(std::min<u32>({c.bytes, c.b->size, 0x400}) / 4);
+            if (!w.empty() && !as.Read(c.b->address, w.data(), w.size() * 4)) w.clear();
+            while (!w.empty() && !w.back()) w.pop_back();
+            std::fprintf(stderr, "[draw] constants %u.%u (%u of %u bytes):", c.binding / 18, c.binding % 18, c.bytes, c.b->size);
+            for (u32 x : w) std::fprintf(stderr, " %x", x);
+            std::fprintf(stderr, "\n");
+        }
+    }
+
     // ---- textures and samplers: handle -> TIC and TSC indices -> descriptors -> plans ----
     TextureSet texset(dev_, surfaces_.copier(), texture_cache_on_ ? &textures_ : nullptr, &surfaces_, as.id());
     for (u32 j : slots)

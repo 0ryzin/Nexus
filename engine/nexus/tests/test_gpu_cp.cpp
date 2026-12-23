@@ -153,9 +153,13 @@ void HostMethods() {
     e.Inc(1, 0x200, {1});
     CHECK(!e.Submit(e.ch, gap) && gap.find("no object bound") != std::string::npos, "method on an unbound subchannel: channel error");
     Rig e2;
-    e2.ch.classes = {0xB197};
+    e2.ch.classes = {};
     e2.Inc(0, 0x000, {0xB0B5});
-    CHECK(!e2.Submit(e2.ch, gap) && gap.find("did not allocate") != std::string::npos, "SET_OBJECT of an unallocated class: channel error");
+    CHECK(!e2.Submit(e2.ch, gap) && gap.find("allocated none") != std::string::npos, "SET_OBJECT without a graphics context: channel error");
+    Rig e5;
+    e5.ch.classes = {0xB197};
+    for (u32 k = 0; const u32 cls : {0xB197u, 0xB1C0u, 0xA140u, 0x902Du, 0xB0B5u}) e5.Inc(k++, 0x000, {cls});
+    CHECK(e5.Submit(e5.ch, gap), "with the 3D class allocated, every class can be bound (as libnx and Mesa do): %s", gap.c_str());
     Rig e3;
     e3.Entry();
     e3.entries.back().raw = (u64{0x2000} | (0x02ull << 32)) | (u64{4} << 42); // 4 words at an unmapped address

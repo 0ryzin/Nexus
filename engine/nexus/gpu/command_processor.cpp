@@ -115,7 +115,9 @@ Exec Dispatch(u32 subchannel, u32 method, u32 value, Ctx& c) {
     if (method == 0) { // SET_OBJECT binds a class to the subchannel
         const u32 cls = value & 0xFFFF, engine = (value >> 16) & 0x1F;
         if (engine == 0x1F) return c.Gap("SET_OBJECT for the software engine");
-        if (!ch.classes.count(cls)) return c.Gap("GPU channel error: SET_OBJECT of class " + Hex(cls) + ", which the channel did not allocate");
+        // One allocated class makes the graphics context, and with it every class of the engine can be bound: libnx and
+        // Mesa allocate the 3D class only, and bind compute, 2D, copies and inline uploads as well.
+        if (ch.classes.empty()) return c.Gap("GPU channel error: SET_OBJECT of class " + Hex(cls) + " on a channel that allocated none");
         auto& e = ch.engines[cls];
         if (!e) e = MakeEngine(cls);
         if (!e) return c.Gap("GPU class " + Hex(cls));
