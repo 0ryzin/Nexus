@@ -66,7 +66,7 @@ nobody needs in real time; changed since.)
 | A host thread per emulated core (default with four host processors or more) | `smp_test` 19 checks and the kernel test in both schedulers, `test_cores`, the engine tests and the real application with it; ThreadSanitizer without a report in NEXUS code; two host processors only |
 | ARM64 host back end of the recompiler | encoder against LLVM (90,000 forms), `test_jit --a64-host`, `jit_check --a64-host` (200,000 random programs), on the ARM64 CI runner's processor |
 | Films (23 Dec): H.264 and VP9 decoders of NEXUS's own, the console's decoder and scaler devices | `test_video` 44 checks: byte for byte ffmpeg's and libvpx's output, also through the console's structures and command lists; `test_nv.c` with libnx's channel code; no game |
-| SVCs: memory attributes, physical memory, resource limits, thread activity and context, transfer memory, user-buffer requests | guest program, 71 checks in every mode |
+| SVCs: memory attributes, physical memory, resource limits, thread activity and context, transfer memory, user-buffer requests, code memory, the program's own exception handler | guest program, 79 checks in every mode |
 | Engine library `nexus_engine` (ABI v2), session thread, keyboard input, real-time pacing | `test_engine_abi` (CI under Xvfb) |
 | App: setting `emulator.independentEngine`, `Engine/independent` packaging (Windows, Linux) | `nexus-linux-app` CI; full packaging not run yet (`main`/`build/**` only) |
 
