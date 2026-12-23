@@ -202,7 +202,6 @@ int main() {
     }
     // ---- refusals ---------------------------------------------------------------------------------
     CHECK(Refused(One(Top(0x5c58) | R(3, 1, 2) | Bit(47), Regs({})), "condition-code"), "fadd.cc");
-    CHECK(Refused(One(Top(0x5c58) | R(3, 1, 2) | (u64{1} << 39), Regs({})), "minus infinity"), "fadd.rm");
     CHECK(Refused(One(Top(0x5c68) | R(3, 1, 2) | (u64{1} << 41), Regs({})), "scale"), "fmul.d2");
     CHECK(Refused(One(Top(0x5080) | R(3, 1, 0) | (u64{1} << 20), Regs({})), "not fed by a matching RRO"), "mufu sin without rro");
     CHECK(Refused(One(Top(0x5080) | R(3, 1, 0) | (u64{2} << 20), Regs({})), "EX2"), "mufu ex2");

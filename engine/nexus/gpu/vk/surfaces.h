@@ -51,6 +51,7 @@ struct SurfaceLayers {
 
 struct ColorSurface {
     u32 index = 0;           // colour target number (SET_COLOR_TARGET_*(index))
+    u32 location = 0;        // the pixel program's output: the position in the CT_SELECT list
     u64 address = 0;
     u32 nv_format = 0;
     VkFormat format = VK_FORMAT_UNDEFINED;
@@ -258,7 +259,8 @@ public:
     void Written();                           // after the operation: the targets are dirty
     void Destroy();
 
-    std::vector<ColorSurface> colors;
+    std::vector<ColorSurface> colors;        // without the positions that have no target (format 0, DISABLED)
+    u32 locations = 0;                       // positions in the CT_SELECT list that were read, those included
     bool has_depth = false;
     DepthSurface depth;
     SampleCell cell;                         // SET_ANTI_ALIAS: samples per pixel of every target

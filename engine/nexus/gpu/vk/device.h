@@ -24,7 +24,7 @@ struct Capabilities {
     VkPhysicalDeviceType type = VK_PHYSICAL_DEVICE_TYPE_OTHER;
     bool cpu = false;                     // a software rasteriser (lavapipe, SwiftShader): not GPU hardware
     // features (enabled when supported)
-    bool geometry = false, tessellation = false, buffer_device_address = false, int64 = false;
+    bool geometry = false, tessellation = false, buffer_device_address = false, int64 = false, float64 = false;
     bool image_gather_extended = false, image_cube_array = false, independent_blend = false;
     VkShaderStageFlags lane_stages = 0, shuffle_stages = 0, quad_stages = 0; // subgroups of at most 32 lanes whose masks can be read; shuffles; quad swaps
     VkShaderStageFlags vote_stages = 0; // stages whose programs may vote over a subgroup

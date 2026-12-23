@@ -612,7 +612,7 @@ void Decoder::LoadCache() {
     for (int l = 0; l < (s_->type == 1 ? 2 : 1); ++l) {
         std::fill(std::begin(ref_[l]), std::end(ref_[l]), i8{-2});
         std::memset(mvdc_[l], 0, sizeof mvdc_[l]);
-        std::memset(mv_[l], 0, sizeof mv_[l]);
+        std::fill(std::begin(mv_[l]), std::end(mv_[l]), Mv{});
         const Mv* mv = pic_.mv[l].data();
         const i8* ref = pic_.ref[l].data();
         if (top_)

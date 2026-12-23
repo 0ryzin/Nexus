@@ -525,7 +525,7 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 		FullscreenKey: s.Emulator.FullscreenKey, ScreenshotKey: s.Emulator.ScreenshotKey, CaptureButton: s.Emulator.CaptureButton,
 		RecordKey:     recordKey(s),
 		ScreenshotDir: e.app.Media.ScreenshotsDir(), ScreenshotName: captureName(g),
-		RevealOnRequest: true, RevealTimeoutMs: 1500, Controllers: e.app.Controllers.ForSession(pr)}
+		RevealOnRequest: true, RevealTimeoutMs: 1500, Controllers: e.app.Controllers.ForSession(pr), KeepGoing: s.Emulator.IndependentKeepGoing}
 	if isSwitch2Title(g.TitleID) {
 		e.app.Log.Print(switch2SessionSummary(g, cfg, req.Contents))
 	}
@@ -1068,6 +1068,10 @@ func (e *Emulator) monitor(host EngineHost, st RunState, frameGenOn bool) {
 		}
 	}
 	result := map[string]any{"gameKey": st.GameKey, "title": st.Title, "seconds": secs, "mode": firstNonEmpty(st.Mode, "game"), "emulator": engineID}
+	if final.Missing > 0 {
+		result["missing"] = final.Missing
+		e.app.Log.Printf("engine: %s asked for %d thing(s) the independent engine does not have (last: %s)", st.Title, final.Missing, final.MissingLast)
+	}
 	if crashed {
 		tail := tailFile(filepath.Join(e.DataDir(), "log", "eden_log.txt"), 12, func(l string) bool {
 			return strings.Contains(l, "<Error>") || strings.Contains(l, "<Critical>")
@@ -1293,9 +1297,19 @@ func (e *Emulator) Status() map[string]any {
 // when NEXUS starts again), its version and any problem with its files.
 func (e *Emulator) independentStatus() map[string]any {
 	b := e.Builds
-	st := map[string]any{"present": b.IndependentPresent(), "selected": e.app.Settings.Get().Emulator.IndependentEngine}
+	st := map[string]any{"present": b.IndependentPresent(), "selected": e.app.Settings.Get().Emulator.IndependentEngine,
+		"keepGoing": e.app.Settings.Get().Emulator.IndependentKeepGoing}
 	if !b.IndependentPresent() {
 		return st
+	}
+	if r := lastMissingReport(e.DataDir()); r != nil {
+		for _, g := range e.app.Library.Games() {
+			if g.TitleID != "" && strings.EqualFold(g.TitleID, r.Name) {
+				r.Title = g.Title
+				break
+			}
+		}
+		st["report"] = r
 	}
 	m, err := verifyBuild(b.IndependentDir())
 	st["version"] = m.Version
@@ -1309,6 +1323,44 @@ func (e *Emulator) independentStatus() map[string]any {
 	return st
 }
 
+// MissingReport is what a session of the independent engine asked for that the engine does not have, or
+// could not show: written by the engine to independent/reports/<title id>.txt, one line each.
+type MissingReport struct {
+	Name  string   `json:"name"` // the title id, or a homebrew program's file name
+	Title string   `json:"title,omitempty"`
+	Time  int64    `json:"time"`
+	Lines []string `json:"lines"`
+}
+
+// lastMissingReport reads the newest one (nil when there is none).
+func lastMissingReport(dataDir string) *MissingReport {
+	dir := filepath.Join(dataDir, "independent", "reports")
+	entries, _ := os.ReadDir(dir)
+	var r *MissingReport
+	var newest time.Time
+	for _, en := range entries {
+		fi, err := en.Info()
+		if err != nil || !fi.Mode().IsRegular() || filepath.Ext(en.Name()) != ".txt" || (r != nil && !fi.ModTime().After(newest)) {
+			continue
+		}
+		newest = fi.ModTime()
+		r = &MissingReport{Name: strings.TrimSuffix(en.Name(), ".txt"), Time: newest.Unix()}
+	}
+	if r == nil {
+		return nil
+	}
+	b, err := os.ReadFile(filepath.Join(dir, r.Name+".txt"))
+	if err != nil {
+		return nil
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			r.Lines = append(r.Lines, l)
+		}
+	}
+	return r
+}
+
 // nexusLaunchError turns what the engine reports into a NEXUS message. The engine's own text
 // (which may name upstream components) is kept for the technical details and the diagnostic log.
 func nexusLaunchError(code, engineMsg string, started bool) *LaunchError {
@@ -1317,6 +1369,9 @@ func nexusLaunchError(code, engineMsg string, started bool) *LaunchError {
 	case "unsupported-file", "memory", "cpu", "gpu", "load":
 		// these messages are written by the NEXUS engine itself
 		le.Message = firstNonEmpty(engineMsg, "The game could not be started.")
+	case "engine": // the independent engine: it names what it does not have, or the game's own fault
+		le.Message = "The independent NEXUS engine could not go on with this game."
+		le.Detail = engineMsg + "\n\nThe production engine can be chosen again in Settings › NEXUS Engine."
 	default:
 		if started {
 			le.Message = "The game stopped unexpectedly."

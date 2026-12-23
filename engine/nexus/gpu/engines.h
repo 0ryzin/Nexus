@@ -33,7 +33,8 @@ struct Ctx {
     Channel& ch;
     AddressSpace& as;
     std::string stop;
-    Exec Gap(std::string what) { stop = std::move(what); return Exec::Stop; }
+    bool left_out = false; // the last Gap was told, and the work goes on without it
+    Exec Gap(std::string what); // engines.cpp
 };
 
 struct MethodName { u32 offset, stride; const char* name; };

@@ -149,7 +149,7 @@ bool Gpu::RunQueued(std::string& gap) {
     // the end of the submitted work: a synchronisation point for every channel
     for (Channel* ch : channels_)
         if (ch->address_space && ch->error.empty())
-            if (std::string e = Synchronise(*ch->address_space); !e.empty()) {
+            if (std::string e = Synchronise(*ch->address_space); !e.empty() && !LeaveOut(e)) {
                 gap = e;
                 ch->error = e;
                 ch->stopped = true;
@@ -179,7 +179,7 @@ Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
             }
             if (w.increment_syncpoint) {
                 ch.queue.pop_front();
-                if (std::string e = Synchronise(*as); !e.empty()) return stop(e);
+                if (std::string e = Synchronise(*as); !e.empty() && !LeaveOut(e)) return stop(e);
                 syncpoints.Increment(w.increment_syncpoint);
                 progress = true;
                 continue;

@@ -63,6 +63,10 @@ enum class Opcode : u16 {
     F32ToHalf,        // U32: the half nearest args[0] (ties to even) in bits 15:0, zero above
     FDeriv,           // F32; imm: 0 d/dx, 1 d/dy (fine: within the 2x2 pixel quad). Pixel shaders only
     IMulHi,           // U32: high 32 bits of the 64-bit product; imm: 1 both signed, 0 both unsigned
+    // 64-bit values, as (low, high) pairs of U32 arguments. The result is 64 bits too (aux 1: its high word, else the
+    // low one) or a 32-bit one. Shaders that use them need the device's 64-bit floats.
+    Wide,             // U32; imm: WideOp
+    WideCmp,          // U1: the double (args 0, 1) against the double (args 2, 3); imm: Fcmp condition
     // local memory (Program::local_bytes per thread, zero at the start) and special registers
     LoadLocal,        // U32: the word at byte address args[0] (low two bits ignored); outside: 0
     StoreLocal,       // args: byte address, value; outside the memory: dropped
@@ -209,6 +213,15 @@ enum InputMode : u32 { InRaw = 0, InPerspective = 1, InScreenLinear = 2, InFragC
 // Patch attributes are kept apart from per-vertex ones by this bit in Program::inputs/outputs keys
 // and in the interpreter's maps.
 constexpr u32 kPatchKey = 0x10000;
+
+enum WideOp : u32 {
+    W_FAdd, W_FMul, W_FFma, W_FMin, W_FMax,        // doubles; min and max of a NaN and a number: the number
+    W_FRound0, W_FRound1, W_FRound2, W_FRound3,    // a double: to nearest even, floor, ceil, towards zero
+    W_F32ToF64, W_S32ToF64, W_U32ToF64, W_S64ToF64, W_U64ToF64,
+    W_F64ToF32, W_S64ToF32, W_U64ToF32,            // 32-bit results (float bits)
+    W_F64ToS32, W_F64ToU32,                        // 32-bit results; towards zero, saturating, NaN gives 0
+    W_F64ToS64, W_F64ToU64,                        // the same, 64 bits
+};
 
 // Float comparisons as Maxwell encodes them: the low three bits are the less / equal / greater
 // relations, bit 3 adds "or unordered". 0 = false, 7 = ordered (num), 8 = unordered (nan), 15 = true.

@@ -151,6 +151,7 @@ int main(int argc, char** argv) {
     want12.bufferDeviceAddress = VK_TRUE;
     VkPhysicalDeviceFeatures want{};
     want.shaderInt64 = VK_TRUE;
+    want.shaderFloat64 = have2.features.shaderFloat64; // (doubles)
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &want12;
     dci.pEnabledFeatures = &want;

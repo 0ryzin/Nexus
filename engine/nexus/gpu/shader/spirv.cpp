@@ -20,7 +20,7 @@ enum SpvOp : u32 {
     OpFunctionEnd = 56, OpVariable = 59, OpLoad = 61, OpStore = 62, OpAccessChain = 65, OpDecorate = 71, OpMemberDecorate = 72,
     OpConvertFToU = 109, OpConvertFToS = 110, OpConvertSToF = 111, OpConvertUToF = 112, OpIMul = 132, OpBitCount = 205,
     OpVectorExtractDynamic = 77, OpCompositeConstruct = 80, OpCompositeExtract = 81, OpBitcast = 124, OpSNegate = 126, OpFNegate = 127, OpIAdd = 128, OpFAdd = 129, OpFMul = 133, OpFDiv = 136,
-    OpIsNan = 156, OpLogicalNotEqual = 165, OpLogicalOr = 166, OpLogicalAnd = 167, OpLogicalNot = 168, OpSelect = 169,
+    OpIsNan = 156, OpFConvert = 115, OpLogicalNotEqual = 165, OpLogicalOr = 166, OpLogicalAnd = 167, OpLogicalNot = 168, OpSelect = 169,
     OpIEqual = 170, OpINotEqual = 171, OpUGreaterThan = 172, OpSGreaterThan = 173, OpUGreaterThanEqual = 174,
     OpSGreaterThanEqual = 175, OpULessThan = 176, OpSLessThan = 177, OpULessThanEqual = 178, OpSLessThanEqual = 179,
     OpFOrdEqual = 180, OpFUnordEqual = 181, OpFOrdNotEqual = 182, OpFUnordNotEqual = 183, OpFOrdLessThan = 184,
@@ -42,7 +42,7 @@ enum : u32 { CapSampled1D = 43, CapSampledBuffer = 46, DimBuffer = 5, CapSampled
              ModeOutputPoints = 27, ModeOutputLineStrip = 28, ModeOutputTriangleStrip = 29, BuiltInPrimitiveId = 7, BuiltInInvocationId = 8,
              BuiltInLayer = 9, BuiltInViewportIndex = 10, CapTessellation = 3, ModelTessControl = 1, ModelTessEval = 2,
              ModeSpacingEqual = 1, ModeVertexOrderCw = 4, ModeVertexOrderCcw = 5, ModePointMode = 10, CapMultiViewport = 57, CapGeometryPointSize = 24, CapTessellationPointSize = 23, CapShaderViewportIndexLayer = 5254, BuiltInPointCoord = 16, ModeQuads = 24, ModeIsolines = 25,
-             BuiltInTessLevelOuter = 11, BuiltInTessLevelInner = 12, BuiltInTessCoord = 13, DecPatch = 15, ScopeWorkgroup = 2, ScopeInvocation = 4, ScopeDevice = 1, ScopeSubgroup = 3, CapGroupNonUniform = 61, CapGroupNonUniformVote = 62, CapGroupNonUniformBallot = 64, CapGroupNonUniformShuffle = 65, CapGroupNonUniformQuad = 68, BuiltInHelperInvocation = 23, BuiltInSubgroupLocalInvocationId = 41, CapInt64 = 11, CapPhysicalStorageBufferAddresses = 5347,
+             BuiltInTessLevelOuter = 11, BuiltInTessLevelInner = 12, BuiltInTessCoord = 13, DecPatch = 15, ScopeWorkgroup = 2, ScopeInvocation = 4, ScopeDevice = 1, ScopeSubgroup = 3, CapGroupNonUniform = 61, CapGroupNonUniformVote = 62, CapGroupNonUniformBallot = 64, CapGroupNonUniformShuffle = 65, CapGroupNonUniformQuad = 68, BuiltInHelperInvocation = 23, BuiltInSubgroupLocalInvocationId = 41, CapInt64 = 11, CapFloat64 = 10, CapPhysicalStorageBufferAddresses = 5347,
              AddrPhysicalStorageBuffer64 = 5348, ScPhysicalStorageBuffer = 5349, MemAligned = 2, DecNonWritable = 24, BuiltInLocalInvocationId = 27, CapDerivativeControl = 51, GlslPackHalf2x16 = 58, GlslUnpackHalf2x16 = 62 };
 enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment = 4, ModeOriginUpperLeft = 7,
              ScInput = 1, ScOutput = 3, DecBuiltIn = 11, DecNoPerspective = 13, DecFlat = 14, DecCentroid = 16,
@@ -91,6 +91,8 @@ public:
     u32 Ptr(u32 sc, u32 t) { return Type({OpTypePointer, sc, t}, OpTypePointer); }
     u32 Fn(u32 ret) { return Type({OpTypeFunction, ret}, OpTypeFunction); }
     u32 Fn1(u32 ret, u32 param) { return Type({OpTypeFunction, ret, param}, OpTypeFunction); }
+    u32 F64() { return Type({OpTypeFloat, 64}, OpTypeFloat); }
+    u32 I64() { return Type({OpTypeInt, 64, 1}, OpTypeInt); }
     u32 U64() { return Type({OpTypeInt, 64, 0}, OpTypeInt); }
     u32 Array(u32 elem, u32 n) { return Type({OpTypeArray, elem, ConstU(n)}, OpTypeArray); }
     u32 RuntimeArray(u32 elem) { return Type({OpTypeRuntimeArray, elem}, OpTypeRuntimeArray); }
@@ -289,8 +291,9 @@ public:
         // NaNs; Vulkan leaves both to the implementation unless the module asks (float controls)
         if (denorm_ != DenormMode::Unspecified) m.Put(h, OpCapability, {denorm_ == DenormMode::Preserve ? CapDenormPreserve : CapDenormFlushToZero});
         m.Put(h, OpCapability, {CapSignedZeroInfNanPreserve});
+        if (uses_wide_) m.Put(h, OpCapability, {CapFloat64});
+        if (p_.uses_global || uses_wide_) m.Put(h, OpCapability, {CapInt64});
         if (p_.uses_global) {
-            m.Put(h, OpCapability, {CapInt64});
             m.Put(h, OpCapability, {CapPhysicalStorageBufferAddresses});
         }
         m.PutString(h, OpExtension, {}, "SPV_KHR_float_controls", {});
@@ -858,6 +861,62 @@ public:
         return id;
     }
 
+    // ---- 64-bit values in pairs of 32-bit words ----
+    u32 Double(u32 lo, u32 hi) {
+        uses_wide_ = true;
+        return Op(OpBitcast, m_.F64(), {Op(OpCompositeConstruct, m_.Vec(m_.U32(), 2), {lo, hi})});
+    }
+    u32 ConstD(double v) {
+        const u64 bits = std::bit_cast<u64>(v);
+        auto it = constd_.find(bits);
+        if (it != constd_.end()) return it->second;
+        const u32 id = m_.Id();
+        m_.Put(m_.globals, OpConstant, {m_.F64(), id, static_cast<u32>(bits), static_cast<u32>(bits >> 32)});
+        return constd_[bits] = id;
+    }
+    template <typename Args>
+    u32 Wide(const ir::Inst& in, const Args& A) {
+        using namespace ir;
+        Module& m = m_;
+        uses_wide_ = true;
+        const u32 dt = m.F64(), ft = m.F32(), ut = m.U32(), bt = m.Bool(), v2 = m.Vec(ut, 2);
+        const auto d = [&](u32 k) { return Double(A(2 * k), A(2 * k + 1)); };
+        const auto whole = [&](u32 type) { return Op(OpBitcast, type, {Op(OpCompositeConstruct, v2, {A(0), A(1)})}); };
+        const auto word = [&](u32 x) { return Op(OpCompositeExtract, ut, {Op(OpBitcast, v2, {x}), in.aux}); };
+        const auto floats = [&](u32 op, u32 x) { return Op(OpBitcast, ut, {Op(op, ft, {x})}); };
+        // to an integer, towards zero: what is out of range is replaced before the conversion, which is undefined there
+        const auto integer = [&](u32 op, u32 type, double low, double limit, u32 most) {
+            const u32 x = Exact(Ext(GlslTrunc, dt, {d(0)})), high = Op(OpFOrdGreaterThanEqual, bt, {x, ConstD(limit)});
+            const u32 bad = Op(OpLogicalOr, bt, {high, Op(OpIsNan, bt, {x})});
+            const u32 in_range = Exact(Ext(GlslNMax, dt, {Op(OpSelect, dt, {bad, ConstD(0), x}), ConstD(low)}));
+            return Op(OpSelect, type, {high, most, Op(op, type, {in_range})});
+        };
+        switch (static_cast<WideOp>(in.imm)) {
+        case W_FAdd: return word(Exact(Op(OpFAdd, dt, {d(0), d(1)})));
+        case W_FMul: return word(Exact(Op(OpFMul, dt, {d(0), d(1)})));
+        case W_FFma: return word(Exact(Ext(GlslFma, dt, {d(0), d(1), d(2)})));
+        case W_FMin: return word(Exact(Ext(GlslNMin, dt, {d(0), d(1)})));
+        case W_FMax: return word(Exact(Ext(GlslNMax, dt, {d(0), d(1)})));
+        case W_FRound0: return word(Exact(Ext(GlslRoundEven, dt, {d(0)})));
+        case W_FRound1: return word(Exact(Ext(GlslFloor, dt, {d(0)})));
+        case W_FRound2: return word(Exact(Ext(GlslCeil, dt, {d(0)})));
+        case W_FRound3: return word(Exact(Ext(GlslTrunc, dt, {d(0)})));
+        case W_F32ToF64: return word(Op(OpFConvert, dt, {Op(OpBitcast, ft, {A(0)})}));
+        case W_S32ToF64: return word(Op(OpConvertSToF, dt, {Op(OpBitcast, m.I32(), {A(0)})}));
+        case W_U32ToF64: return word(Op(OpConvertUToF, dt, {A(0)}));
+        case W_S64ToF64: return word(Op(OpConvertSToF, dt, {whole(m.I64())}));
+        case W_U64ToF64: return word(Op(OpConvertUToF, dt, {whole(m.U64())}));
+        case W_F64ToF32: return floats(OpFConvert, d(0));
+        case W_S64ToF32: return floats(OpConvertSToF, whole(m.I64()));
+        case W_U64ToF32: return floats(OpConvertUToF, whole(m.U64()));
+        case W_F64ToS32: return Op(OpBitcast, ut, {integer(OpConvertFToS, m.I32(), -2147483648.0, 2147483648.0, Op(OpBitcast, m.I32(), {m.ConstU(0x7FFFFFFF)}))});
+        case W_F64ToU32: return integer(OpConvertFToU, ut, 0.0, 4294967296.0, m.ConstU(~0u));
+        case W_F64ToS64: return word(integer(OpConvertFToS, m.I64(), -0x1p63, 0x1p63, Op(OpBitcast, m.I64(), {Const64(~u64{0} >> 1)})));
+        case W_F64ToU64: return word(integer(OpConvertFToU, m.U64(), 0.0, 0x1p64, Const64(~u64{0})));
+        }
+        return m.ConstU(0);
+    }
+
     u32 Special(u32 sr) {
         Module& m = m_;
         const u32 ut = m.U32();
@@ -941,6 +1000,13 @@ public:
     bool DeclareOutputs(std::string& error) {
         Module& m = m_;
         const bool gs = stage_ == SpirvStage::Geometry;
+        if (iface_.clip_z) { // one more clip distance, in a place the program's own do not use
+            u32 used = 0, size = 1;
+            for (u32 addr : p_.outputs) if (addr >= 0x2C0 && addr < 0x2E0 && iface_.clip_planes) { used |= iface_.clip_planes & 1u << (addr - 0x2C0) / 4; size = 8; }
+            clip_z_index_ = static_cast<u32>(std::countr_one(used));
+            if (clip_z_index_ > 7) { error = "eight clip distances and depth clamped at one plane only"; return false; }
+            clip_var_ = Var(ScOutput, m.Array(m.F32(), size), {{DecBuiltIn, BuiltInClipDistance}});
+        }
         for (u32 addr : p_.outputs) {
             if (addr >= 0x70 && addr < 0x80) { if (!position_) position_ = Var(ScOutput, m.Vec(m.F32(), 4), {{DecBuiltIn, BuiltInPosition}}); }
             else if (addr == 0x6C) { if (!point_size_) point_size_ = Var(ScOutput, m.F32(), {{DecBuiltIn, BuiltInPointSize}}); }
@@ -1127,7 +1193,9 @@ public:
         }
         // the interpolated perspective inputs also read FragCoord.w (the translator asks for it)
         for (u32 t = 0; t < 8; ++t)
-            if (p_.color_reg[t][0] >= 0) {
+            if (iface_.color_broadcast) {
+                if (t < iface_.color_broadcast && WritesColor(0)) color_var_[t] = Var(ScOutput, m.Vec(ScalarOf(iface_.color_output[t]), 4), {{DecLocation, t}});
+            } else if (WritesColor(t)) {
                 if (!iface_.dual_source) color_var_[t] = Var(ScOutput, m.Vec(ScalarOf(iface_.color_output[t]), 4), {{DecLocation, t}});
                 else if (t < 2) color_var_[t] = Var(ScOutput, m.Vec(ScalarOf(iface_.color_output[0]), 4), {{DecLocation, 0}, {DecIndex, t}});
             }
@@ -1135,9 +1203,11 @@ public:
         if (p_.depth_reg >= 0) frag_depth_ = Var(ScOutput, m.F32(), {{DecBuiltIn, BuiltInFragDepth}});
         return true;
     }
-    // The viewport's coordinate swizzle, applied to the finished position (transform feedback has it as it was).
+    bool WritesColor(u32 t) const { return std::any_of(p_.color_reg[t].begin(), p_.color_reg[t].end(), [](int r) { return r >= 0; }); }
+    // The finished position (transform feedback has it as it was): the viewport's coordinate swizzle, window
+    // coordinates where the viewport transform is off, and the clip distance of a depth plane.
     void FinishPosition() {
-        if (!position_ || iface_.position_swizzle == StageInterface::kPositionAsIs) return;
+        if (!position_ || (iface_.position_swizzle == StageInterface::kPositionAsIs && !iface_.window_width && !iface_.clip_z)) return;
         Module& m = m_;
         const u32 v4 = m.Vec(m.F32(), 4), p = Op(OpLoad, v4, {position_});
         u32 c[4];
@@ -1146,7 +1216,14 @@ public:
             c[k] = Op(OpCompositeExtract, m.F32(), {p, s >> 1});
             if (s & 1) c[k] = Op(OpFNegate, m.F32(), {c[k]});
         }
+        if (iface_.window_width) // (the division by w is taken to happen as always: x / w is the pixel)
+            for (u32 k = 0; k < 2; ++k)
+                c[k] = Op(OpFSub, m.F32(), {Op(OpFMul, m.F32(), {c[k], m.ConstF(2.0f / static_cast<float>(std::max<u16>(k ? iface_.window_height : iface_.window_width, 1)))}), c[3]});
         m.Put(m.body, OpStore, {position_, Op(OpCompositeConstruct, v4, {c[0], c[1], c[2], c[3]})});
+        if (iface_.clip_z) {
+            const u32 at = Op(OpAccessChain, m.Ptr(ScOutput, m.F32()), {clip_var_, m.ConstU(clip_z_index_)});
+            m.Put(m.body, OpStore, {at, iface_.clip_z == StageInterface::kClipNear ? c[2] : Op(iface_.clip_z == StageInterface::kClipFar ? OpFSub : OpFAdd, m.F32(), {c[3], c[2]})});
+        }
     }
     void FragmentEpilogue() {
         Module& m = m_;
@@ -1183,8 +1260,10 @@ public:
             const u32 vec = m.Vec(scalar, 4);
             u32 c[4];
             for (u32 k = 0; k < 4; ++k) {
+                const int reg = p_.color_reg[iface_.color_broadcast ? 0 : t][k];
+                if (reg < 0) { c[k] = scalar == m.F32() ? m.ConstF(k == 3 ? 1.0f : 0.0f) : scalar == u32t ? m.ConstU(k == 3) : Op(OpBitcast, scalar, {m.ConstU(k == 3)}); continue; } // (a component the program does not write: undefined)
                 const u32 v = m.Id();
-                m.Put(b, OpLoad, {u32t, v, reg_var_.at(p_.color_reg[t][k])});
+                m.Put(b, OpLoad, {u32t, v, reg_var_.at(reg)});
                 c[k] = scalar == u32t ? v : Op(OpBitcast, scalar, {v});
                 if (const u32 sat = iface_.color_saturate >> (4 * t); scalar == m.F32() && (sat & 1)) // (a NaN becomes the lower bound)
                     c[k] = Ext(GlslNMin, scalar, {Ext(GlslNMax, scalar, {c[k], m.ConstF(sat & 2 ? -1.0f : 0.0f)}), m.ConstF(1.0f)});
@@ -1222,6 +1301,7 @@ private:
     StageInterface iface_;
     Module m_;
     u32 main_ = 0;
+    u32 clip_z_index_ = 0;
     std::vector<u32> interface_;
     std::map<u32, u32> vin_var_, out_var_, in_var_, color_var_;
     u32 vertex_id_offset_ = 0, vertex_id_ = 0, instance_id_ = 0, position_ = 0, point_size_ = 0, clip_var_ = 0, frag_coord_ = 0, sample_mask_ = 0, frag_depth_ = 0;
@@ -1229,7 +1309,8 @@ private:
     std::map<u32, u32> patch_var_;
     u32 global_table_ = 0, translate_fn_ = 0, image_var_ = 0;
     std::vector<std::pair<u32, u32>> mirror_; // outputs written again for transform feedback: address, variable
-    std::map<u64, u32> const64_;
+    std::map<u64, u32> const64_, constd_;
+    bool uses_wide_ = false;
     struct TexVar { u32 var, image_type, sampled_type, component_type; bool integer; }; // sampled_type 0: a texel buffer
     std::map<u32, TexVar> tex_var_;
     std::set<u32> caps_;
@@ -1367,7 +1448,10 @@ private:
         else if (addr == 0x6C) ptr = point_size_;
         else if (addr >= 0x2C0 && addr < 0x2E0) {
             if (!iface_.clip_planes) return; // (transform feedback has its copy already)
-            if (!(iface_.clip_planes >> ((addr - 0x2C0) / 4) & 1)) f = m.ConstF(0.0f); // a plane that is off clips nothing
+            if (!(iface_.clip_planes >> ((addr - 0x2C0) / 4) & 1)) { // a plane that is off clips nothing
+                if (iface_.clip_z && clip_z_index_ == (addr - 0x2C0) / 4) return;
+                f = m.ConstF(0.0f);
+            }
             ptr = Op(OpAccessChain, fp, {clip_var_, m.ConstU((addr - 0x2C0) / 4)});
         }
         else ptr = out_var_.at(addr);
@@ -1540,6 +1624,8 @@ private:
                 v = Op(OpCompositeExtract, ut, {Op(in.imm ? OpSMulExtended : OpUMulExtended, st, {A(0), A(1)}), 1});
                 break;
             }
+            case O::Wide: v = Wide(in, A); break;
+            case O::WideCmp: v = Fcmp(in.imm, Double(A(0), A(1)), Double(A(2), A(3))); break;
             case O::LoadLocal: case O::StoreLocal: {
                 const u32 w = Op(OpShiftRightLogical, ut, {A(0), m.ConstU(2)});
                 const u32 in_range = Op(OpULessThan, bt, {w, m.ConstU(local_words_)});

@@ -22,6 +22,8 @@ DeviceLimits DeviceLimits::From(const VkPhysicalDeviceLimits& l) {
     d.set_storage_buffers = l.maxDescriptorSetStorageBuffers;
     d.set_samplers = l.maxDescriptorSetSamplers;
     d.set_sampled_images = l.maxDescriptorSetSampledImages;
+    d.framebuffer_width = l.maxFramebufferWidth;
+    d.framebuffer_height = l.maxFramebufferHeight;
     d.framebuffer_layers = std::min(l.maxFramebufferLayers, l.maxImageArrayLayers);
     d.texel_buffer_elements = l.maxTexelBufferElements;
     d.max_lod_bias = l.maxSamplerLodBias;

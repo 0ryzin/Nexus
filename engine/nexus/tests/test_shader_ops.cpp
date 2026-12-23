@@ -229,8 +229,7 @@ int main() {
         CHECK(R3(narrow, {{2, B(1.0f)}}) == 0x3C00u && R3(narrow, {{2, B(65504.0f)}}) == 0x7BFFu && R3(narrow, {{2, B(1e6f)}}) == 0x7C00u, "f2f.f16.f32 exact, max, overflow");
         CHECK(R3(narrow, {{2, B(0.1f)}}) == 0x2E66u && R3(narrow, {{2, B(-std::ldexp(1.0f, -24))}}) == 0x8001u, "f2f.f16.f32 rounding, denormal");
         CHECK(R3(narrow, {{2, B(1.0f + std::ldexp(1.0f, -11))}}) == 0x3C00u && R3(narrow, {{2, B(1.0f + 3 * std::ldexp(1.0f, -11))}}) == 0x3C02u, "f2f.f16.f32 ties to even");
-        CHECK(Refused(narrow | F(39, 3), "rounding mode other than nearest"), "f2f to half rz");
-        CHECK(Refused(R(0x5ca8, 3, 0, 2) | F(8, 3) | F(10, 2), "other than 32-bit and half"), "f2f to f64");
+        CHECK(R3(narrow | F(39, 3), {{2, B(0.1f)}}) == 0x2E66u, "f2f to half, a directed rounding done as nearest");
     }
     // IMAD: low half, .HI unsigned and signed, immediate and constant-buffer forms
     CHECK(R3(R(0x5a00, 3, 1, 2) | F(39, 4), {{1, 7}, {2, 6}, {4, 5}}) == 47, "imad");
@@ -389,7 +388,7 @@ int main() {
         CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit && s.r[3] == 7 && s.r[4] == 9, "s2r tid.y, ctaid.x");
         const SpirvResult r = EmitSpirv(p, SpirvStage::TestCompute);
         CHECK(r.error.empty() && CheckSpirvStructure(r.words).empty(), "s2r module");
-        CHECK(Refused(s2r | (u64{0x50} << 20), "clock"), "s2r clock refused");
+        CHECK(R3(s2r | (u64{0x50} << 20) | 3, {{3, 5}}) == 0, "s2r clock reads as 0");
         CHECK(Refused(s2r | (u64{0x12} << 20), "Y direction in a compute"), "s2r y direction in compute refused");
     }
     // half-precision pairs: lane 0 = bits 15:0, lane 1 = bits 31:16
@@ -427,8 +426,27 @@ int main() {
     }
     // refusals
     CHECK(Refused(R(0x5c28, 3, 1, 2) | Bit(40), ".BREV"), "shr.brev");
-    CHECK(Refused(R(0x5cb8, 3, 0, 2) | F(8, 3) | F(10, 2), "other than 32-bit"), "i2f to f64");
-    CHECK(Refused(R(0x5cb0, 3, 0, 2) | F(10, 2) | F(8, 3), "64-bit"), "f2i to u64");
+    { // doubles: registers r2:r3 op r4:r5 -> r6:r7
+        const auto lo = [](double d) { return static_cast<u32>(std::bit_cast<u64>(d)); };
+        const auto hi = [](double d) { return static_cast<u32>(std::bit_cast<u64>(d) >> 32); };
+        const auto two = [&](u64 w, double a, double b) {
+            const Out o = Run(w, {{2, lo(a)}, {3, hi(a)}, {4, lo(b)}, {5, hi(b)}, {8, lo(0.5)}, {9, hi(0.5)}});
+            return o.ok ? u64{o.s.r[7]} << 32 | o.s.r[6] : 0xDEADDEADull;
+        };
+        const auto d = [](u64 v) { return std::bit_cast<double>(v); };
+        CHECK(d(two(R(0x5c70, 6, 2, 4), 1.0, 0x1p-52)) == 1.0 + 0x1p-52 && d(two(R(0x5c70, 6, 2, 4) | Bit(45), 3.0, 0.1)) == 3.0 - 0.1, "dadd, and with a negated operand");
+        CHECK(d(two(R(0x5c80, 6, 2, 4) | Bit(48), 3.0, 0.1)) == 3.0 * -0.1, "dmul");
+        CHECK(d(two(R(0x5b70, 6, 2, 4) | F(39, 8), 3.0, 0.1)) == std::fma(3.0, 0.1, 0.5), "dfma");
+        CHECK(d(two(R(0x5c50, 6, 2, 4) | F(39, 7), 3.0, -0.1)) == -0.1 && d(two(R(0x5c50, 6, 2, 4) | F(39, 7) | Bit(42), 3.0, -0.1)) == 3.0, "dmnmx: PT the smaller, !PT the larger");
+        CHECK(d(two(R(0x3870, 6, 2, 0) | F(20, 0x3FF80), 1.0, 0)) == 2.5, "dadd with an immediate (1.5)");
+        CHECK(static_cast<u32>(two(R(0x5900, 6, 2, 4) | F(39, 7) | F(48, 1), 1.0, 1.0 + 0x1p-52)) == ~0u && static_cast<u32>(two(R(0x5900, 6, 2, 4) | F(39, 7) | F(48, 1) | Bit(52), 1.0, 2.0)) == B(1.0f), "dset.lt, .bf");
+        CHECK(d(two(R(0x5cb8, 6, 0, 2) | F(8, 3) | F(10, 2) | Bit(13), std::bit_cast<double>(u64{0xFFFFFFFB}), 0)) == -5.0, "i2f to f64");
+        CHECK(two(R(0x5cb0, 6, 0, 2) | F(10, 3) | F(8, 3) | Bit(12) | F(39, 3), -1e15 - 0.5, 0) == static_cast<u64>(-1000000000000000ll), "f2i from f64 to s64");
+        CHECK(two(R(0x5cb0, 6, 0, 2) | F(10, 3) | F(8, 3) | F(39, 3), 1e30, 0) == ~0ull && static_cast<u32>(two(R(0x5cb0, 6, 0, 2) | F(10, 3) | F(8, 2) | F(39, 3), std::nan(""), 0)) == 0x80000000u, "f2i: saturation, NaN");
+        CHECK(static_cast<u32>(two(R(0x5ca8, 6, 0, 2) | F(8, 2) | F(10, 3), 0.1, 0)) == B(0.1f), "f2f from f64 to f32");
+        CHECK(d(two(R(0x5ca8, 6, 0, 2) | F(8, 3) | F(10, 3) | Bit(42) | F(39, 1), -2.5, 0)) == -3.0, "f2f f64.floor");
+        CHECK(static_cast<u32>(two(R(0x5cb8, 6, 0, 2) | F(8, 2) | F(10, 3) | Bit(13), std::bit_cast<double>(static_cast<u64>(-(1ll << 40))), 0)) == B(-0x1p40f), "i2f from s64");
+    }
     { // the scalar video instructions: a's part at bits 36..38, b's at 28..30, signs at 48 and 49, b a register with bit 50
         const std::initializer_list<std::pair<u32, u32>> in = {{1, 0x80FF7F05u}, {2, 0x00FE8003u}, {4, 0x11223344u}};
         const auto V = [&](u64 w) { return R3(w | 3 | (u64{1} << 8) | (u64{2} << 20) | (u64{4} << 39) | (u64{7} << 16) | Bit(50), in); };

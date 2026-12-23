@@ -36,6 +36,7 @@ struct Request { // app/enginehost.go EngineRequest
     std::string home_key, fullscreen_key, screenshot_key, record_key;
     bool home_button = true, capture_button = true;
     std::string screenshot_dir, screenshot_name = "NEXUS";
+    bool keep_going = false; // past what NEXUS does not have (kernel::KernelOptions)
     bool dialogs = false;              // the application shows the console's own dialogs (keyboard, error message)
     std::string controller_type;       // "" | pro | dual_joycon | handheld
     input::PadOptions pads;
@@ -76,6 +77,7 @@ private:
     void Loop(); // once every few milliseconds: window, controllers, shortcuts
     void Shortcuts(const input::HostInput& in);
     void Stage(const char* what, u32 done = 0, u32 total = 0);
+    void Missing(std::string_view what); // from the kernel's thread
     void SaveShot(const std::vector<u8>& rgba, u32 width, u32 height);
     void SetState(const char* s, std::string code = {}, std::string message = {});
     void Fail(const std::string& code, const std::string& message) { SetState("error", code, message); }
@@ -96,6 +98,7 @@ private:
     std::string stage_; // what is loading: "preparing", "shaders"
     u32 stage_done_ = 0, stage_total_ = 0;
     std::shared_ptr<gpu::shader::ShaderCache> shaders_;
+    std::vector<std::string> missing_; // what the game asked for that NEXUS does not have (or could not show)
     std::string state_ = "starting", code_, message_, notes_, last_shot_;
     u64 program_id_ = 0;
     std::deque<std::pair<u32, std::shared_ptr<horizon::Dialog>>> dialogs_; // the first one is open

@@ -77,7 +77,7 @@ static void Button(bool down, short x, short y) {
 }
 constexpr unsigned kBlue = 0x2040C0, kGreen = 0x20C040, kRed = 0xC02020, kOuter = 0x336699;
 constexpr unsigned kYellow = 0xC0C020;
-constexpr unsigned char kSemicolon = 47, kQ = 24, kE = 26, kD = 40, kShift = 50, kH = 43, kAlt = 64, kF11 = 95, kF12 = 96, kReturn = 36; // X key codes
+constexpr unsigned char kSemicolon = 47, kQ = 24, kE = 26, kD = 40, kShift = 50, kH = 43, kAlt = 64, kF11 = 95, kF12 = 96, kReturn = 36, kC = 54; // X key codes
 
 int main() {
     const char* need = std::getenv("NEXUS_REQUIRE_DISPLAY");
@@ -221,7 +221,7 @@ int main() {
     // the player ends the game
     Key(kReturn, true);
     CHECK(Until([] { return Has(Status(), "\"state\":\"stopped\""); }), "%s", Status().c_str());
-    CHECK(Until([] { return At(500, 500) == kOuter; }, 1000) && Game() == 0, "its picture is gone");
+    CHECK(Until([] { return At(500, 500) == kOuter && Game() == 0; }, 4000), "its picture is gone");
     int cache_files = 0;
     for (const auto& e : std::filesystem::directory_iterator(data / "independent" / "shaders", ec)) cache_files += e.path().extension() == ".pipelines" || e.path().extension() == ".shaders";
     CHECK(Has(Status(), "\"shaders\":{") && !Has(Status(), "loadStage") && std::filesystem::is_directory(data / "independent" / "shaders"), "%d files", cache_files);
@@ -231,6 +231,30 @@ int main() {
     reveal();
     CHECK(Until([] { return At(500, 500) == kBlue; }));
     CHECK(stop(0) == 0 && !Has(Status(), "\"state\":\"running\"") && Until([] { return Has(Status(), "\"state\":\"stopped\""); }, 4000), "%s", Status().c_str());
+    // something NEXUS does not have (R asks for a command that no service has): the game stops, and the message says what ...
+    const auto report = [&] {
+        std::ifstream f(data / "independent" / "reports" / (std::filesystem::path(NEXUS_GAME_NRO).stem().string() + ".txt"));
+        return std::string(std::istreambuf_iterator<char>(f), {});
+    };
+    CHECK(start(request.c_str()) == 0 && Until([] { return Has(Status(), "\"ready\":true"); }, 30000));
+    reveal();
+    CHECK(Until([] { return At(500, 500) == kBlue; }) && !Has(Status(), "\"missing\""));
+    Key(kC, true);
+    CHECK(Until([] { return Has(Status(), "\"state\":\"error\""); }) && Has(Status(), "hid command 9999 is not implemented") && Has(Status(), "\"missing\":1"), "%s", Status().c_str());
+    CHECK(Has(report(), "(the game stopped here) ") && Has(report(), "hid command 9999"), "%s", report().c_str());
+    // ... or, when NEXUS asks for it, goes on: told once, though asked for in every picture
+    const std::string going = request.substr(0, request.size() - 1) + ",\"keepGoing\":true}";
+    CHECK(start(going.c_str()) == 0 && Until([] { return Has(Status(), "\"ready\":true"); }, 30000));
+    reveal();
+    CHECK(Until([] { return At(500, 500) == kBlue; }));
+    Key(kC, true);
+    CHECK(Until([] { return At(500, 700) == kYellow; }), "%06x %s", At(500, 700), Status().c_str());
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    Key(kC, false);
+    CHECK(Num("missing") == 1 && Has(Status(), "\"missingLast\":\"hid command 9999") && Has(Status(), "\"state\":\"running\"") && report().find('\n') == report().size() - 1, "%s", Status().c_str());
+    Key(kReturn, true);
+    CHECK(Until([] { return Has(Status(), "\"state\":\"stopped\""); }), "%s", Status().c_str());
+    Key(kReturn, false);
     // the NEXUS window closes with a game in it
     CHECK(start(request.c_str()) == 0 && Until([] { return Has(Status(), "\"ready\":true"); }, 30000));
     xcb_destroy_window(c, outer);

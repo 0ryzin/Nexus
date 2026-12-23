@@ -37,9 +37,9 @@ Refused by name, with the reason, so that a game needing them shows a gap and no
   half-precision immediates, CAS/INC/DEC/SAFEADD and 64-bit or float atomics, shared memory
   (LDS/STS) and compute-only instructions, surfaces (SULD/SUST/SUATOM), bindless textures (TEX.B and
   friends), multisample fetch, four-offset gathers, texture level clamps, TXD on 3D/cube,
-  8/16-bit global stores, indexed attributes (ALD/AST with a register address), SHFL/FSWZADD
-  other than derivatives, VOTE, S2R registers other than those listed, double precision.
-- Pipeline: vertex program A (VERTEX_CULL_BEFORE_FETCH), partial colour masks, geometry output
+  8/16-bit global stores, indexed attributes (ALD/AST with a register address), VOTE.
+  (Most of these have been added since: the table below is current.)
+- Pipeline: vertex program A (VERTEX_CULL_BEFORE_FETCH), geometry output
   streams other than 0, transform feedback, compute dispatch (KeplerCompute).
 - Chosen semantics not confirmed on hardware (documented where they are used): FMZ's +0, half
   results above bit 15 of F2F, half-precision operand selections, vertex handles as indices and
@@ -170,9 +170,10 @@ Translated now, with the modifiers listed (everything else is refused with the r
 
 | Instruction | Forms | Modifiers translated | Refused for now |
 |---|---|---|---|
-| FADD, FADD32I | R, C, I, I32 | neg, abs, sat; ftz noted | .CC, rounding modes |
+| FADD, FADD32I | R, C, I, I32 | neg, abs, sat; ftz noted; other rounding modes done as nearest (noted) | .CC |
 | FMUL, FMUL32I | R, C, I, I32 | neg, sat, .FMZ (a zero operand gives +0); ftz noted | .CC, rounding, result scale |
 | FFMA, FFMA32I | R, C, I, RC, I32 | neg (product and addend), sat, fused rounding, .FMZ | .CC, rounding |
+| DADD, DMUL, DFMA, DMNMX, DSET, DSETP | R, C, I (DFMA: RC) | neg, abs, all comparisons, .BF; other rounding modes done as nearest; needs the device's 64-bit floats | .CC |
 | FMNMX | R, C, I | neg, abs, min/max predicate; ftz noted | .CC |
 | MUFU | | RCP, RSQ, LG2, SQRT with neg, abs, sat; SIN, COS, EX2 fed by RRO (below) | RCP64H, RSQ64H; SIN/COS/EX2 without a matching RRO |
 | RRO | R, C, I | .SINCOS, .EX2, neg, abs: only as the input of a MUFU SIN/COS/EX2 in the same block | any other reader of its result |
@@ -188,18 +189,18 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | ISCADD, IMNMX | R, C, I | shift, negates; signed/unsigned min/max | .PO, .XLO/.XMED/.XHI |
 | BFE, BFI | R, C, I (BFI: R, RC) | PTX bfe/bfi semantics, signed BFE | .BREV |
 | POPC, FLO | R, C, I | invert, signed, .SH | |
-| I2F | R, C, I | 8/16/32-bit sources, byte select, signed abs/neg, to f32 | f16/f64, 64-bit sources, rounding modes |
-| F2I | R, C, I | f32 to 8/16/32-bit, round/floor/ceil/trunc, saturating, NaN to 0 | 64-bit, f16/f64 |
+| I2F | R, C, I | 8/16/32-bit sources, byte select, signed abs/neg; to f16, f32, f64; 64-bit sources | |
+| F2I | R, C, I | f16, f32, f64 to 8/16/32/64-bit, round/floor/ceil/trunc, saturating; NaN to 0, or the lowest integer when one side is 64 bits | |
 | I2I | R, C, I | to 32 bits; narrower with .SAT, or keeping the low bits (extended by the result's sign; not confirmed on hardware) | 64-bit |
-| F2F | R, C, I | f32: round/floor/ceil/trunc, .SAT; f16 to f32 (low or .H1 half); f32 to f16 nearest even | f64, other rounding to f16 |
+| F2F | R, C, I | f32: round/floor/ceil/trunc, .SAT; f16 to f32 (low or .H1 half); f32 to f16 nearest even; to and from f64 | |
 | IMAD | R, C, I, RC | low product, .HI with equal signedness | .SAT, .X, .CC, .HI mixed |
 | SHFL | | every mode, over the device's subgroup (at most 32 lanes); across a quad with quad swaps | |
-| FSWZADD | | the second half of a derivative (pixel shaders): fine d/dx, d/dy | any other use |
+| FSWZADD | | the second half of a derivative (pixel shaders): fine d/dx, d/dy; any other use by the lane's place in its quad | |
 | HADD2, HMUL2, HFMA2, HSET2, HSETP2 | R, C, I (HFMA2: C as b or c), and the _32I forms | per-lane operand selection (both, F32, H0_H0, H1_H1), neg, abs, .SAT, result modes, .BF, .H_AND | FMZ |
 | LDG, STG | | 8/16/32/64/128 bits, 32-bit or register-pair (.E) addresses with signed offsets, under a predicate; 8- and 16-bit stores by two atomics, so neighbours are kept | the LDG form with a predicate output |
 | ATOM, ATOM.CAS, RED | | 32-bit add, signed/unsigned min and max, and, or, xor, exchange, INC, DEC, F32 add, compare-and-swap | SAFEADD, 64-bit |
 | LDL, STL | | 8/16 (signed or not)/32/64/128 bits, register + 24-bit offset; size from the header (or the compute launch); under a predicate | programs declaring no local memory |
-| S2R | | thread and block indices (compute), Y direction (graphics, from the viewport state) ; packed thread id; lane id and lane masks (the device's subgroup); helper pixels | clocks, others |
+| S2R | | thread and block indices (compute), Y direction (graphics, from the viewport state) ; packed thread id; lane id and lane masks (the device's subgroup); helper pixels; all others read 0 (noted) | |
 | FSET, ISET, PSETP | R, C, I | all comparisons, .BF, AND/OR/XOR | .CC, .X |
 | ALD, AST, AL2P | | vertex shaders: generic attributes, vertex/instance id, position, point size, clip distances, layer, viewport; geometry shaders: per-vertex inputs (vertex register), primitive id, outputs incl. layer and viewport; indexed access to the attributes the header declares; under a predicate | indexed patch attributes |
 | ALD/AST (tessellation) | | control: per-vertex inputs (ISBERD handle), per-vertex outputs by output vertex index, patch outputs (levels at 0x000/0x010, attributes from 0x020), outputs read back (.O, .P.O); evaluation: per-vertex and patch inputs, the tessellation coordinate (.O a[0x2F0/0x2F4] with the lane id as vertex) | indexed attributes, patch inputs in control shaders |
@@ -212,7 +213,7 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | TEXS | | 14 modes (1D/2D/3D/cube/2D array, implicit/zero/explicit level, depth compare), component selections, two destinations, half results | |
 | TLDS | | 1D/2D/3D, 2D array, level zero or explicit, offsets, multisample | |
 | TLD4S | | 2D gather, component, depth compare, offset, half results | |
-| TEX, TEX.B | | 1D/2D/3D/cube, arrays, implicit/zero/bias/explicit level, depth compare, mask, offsets (not cube); .B: a handle in a register (below) | level clamp (LBA/LLA), offsets that are not constants |
+| TEX, TEX.B | | 1D/2D/3D/cube, arrays, implicit/zero/bias/explicit level, depth compare, mask, offsets (not cube); .B: a handle in a register (below) ; LBA and LLA as bias and level | offsets that are not constants |
 | TLD, TLD.B | | 1D/2D/3D, arrays, level zero or explicit, mask, offsets, multisample, texture buffers | .CL, cube |
 | TLD4, TLD4.B | | 2D/cube gather, arrays, component, depth compare, mask, one offset or four (PTP: four gathers) | |
 | TXQ, TXQ.B | | dimensions (width, height, depth/layers, levels), also of a texture the program does not sample | other queries, components the texture does not have |
@@ -221,11 +222,11 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | SUATOM, SURED | | 32-bit add, min, max, inc, dec, and, or, xor, exchange, compare-and-swap | 64-bit; SURED types other than U32 (their field is not documented) |
 | BRX | | a jump table in a constant buffer whose index is limited by IMNMX or ISETP | other indirect jumps |
 | IADD3, IMUL, IMUL32I, IMAD32I, IMADSP, ISCADD32I, LEA, LEA.HI, SHF, PRMT, ICMP, FCMP, FCHK, P2R, R2P, PSET, CSET, CSETP | as the hardware has them | the fields envydis names | listed in translate.cpp |
-| VOTE, MEMBAR, CCTL | | VOTE.ALL/ANY/EQ to a predicate, over the device's subgroup ; the mask of the threads (devices whose subgroups have at most 32) | VOTE.VTG |
+| VOTE, MEMBAR, CCTL | | VOTE.ALL/ANY/EQ to a predicate, over the device's subgroup ; the mask of the threads (devices whose subgroups have at most 32); VOTE.VTG left out | |
 
 | VADD, VABSDIFF, VMNMX, VSET, VSETP, VMAD | | byte, half and word operands, the second operation (merge, add, min, max), VMAD's scaling | negated operands, .SAT of 32-bit operands and of VMAD, mixed signs with an unsigned word |
 
-Still refused: doubles, VSHL, VSHR, VABSDIFF4, general FSWZADD, and the modifiers in the last
+Still refused: VSHL, VSHR, VABSDIFF4 and the modifiers in the last
 column. (IDP is not an instruction of this GPU: envydis lists it for SM60.)
 
 **Vertex programs A and B** (23 Dec 2026): when pipeline slot 0 is on, its program is put in front of

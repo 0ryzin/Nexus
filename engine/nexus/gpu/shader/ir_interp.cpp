@@ -5,10 +5,54 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <unordered_map>
 #include <vector>
 
 namespace nexus::gpu::shader::ir {
+namespace {
+template <typename T>
+T Saturated(double x) { // towards zero; NaN gives 0
+    if (std::isnan(x)) return 0;
+    const double t = std::trunc(x), limit = std::ldexp(1.0, std::numeric_limits<T>::digits);
+    if (t >= limit) return std::numeric_limits<T>::max();
+    if (t <= static_cast<double>(std::numeric_limits<T>::min())) return std::numeric_limits<T>::min();
+    return static_cast<T>(t);
+}
+u64 EvalWide(const Inst& in, const std::vector<u32>& v) {
+    const auto w = [&](u32 k) { return u64{v[in.args[2 * k + 1]]} << 32 | v[in.args[2 * k]]; };
+    const auto d = [&](u32 k) { return std::bit_cast<double>(w(k)); };
+    const auto bits = [](double x) { return std::bit_cast<u64>(x); };
+    const u32 one = v[in.args[0]];
+    switch (static_cast<WideOp>(in.imm)) {
+    case W_FAdd: return bits(d(0) + d(1));
+    case W_FMul: return bits(d(0) * d(1));
+    case W_FFma: return bits(std::fma(d(0), d(1), d(2)));
+    case W_FMin: case W_FMax: {
+        const double x = d(0), y = d(1);
+        return bits(std::isnan(x) ? y : std::isnan(y) ? x : (in.imm == W_FMin ? y < x : x < y) ? y : x);
+    }
+    case W_FRound0: return bits(std::nearbyint(d(0)));
+    case W_FRound1: return bits(std::floor(d(0)));
+    case W_FRound2: return bits(std::ceil(d(0)));
+    case W_FRound3: return bits(std::trunc(d(0)));
+    case W_F32ToF64: return bits(std::bit_cast<float>(one));
+    case W_S32ToF64: return bits(static_cast<i32>(one));
+    case W_U32ToF64: return bits(one);
+    case W_S64ToF64: return bits(static_cast<double>(static_cast<i64>(w(0))));
+    case W_U64ToF64: return bits(static_cast<double>(w(0)));
+    case W_F64ToF32: return std::bit_cast<u32>(static_cast<float>(d(0)));
+    case W_S64ToF32: return std::bit_cast<u32>(static_cast<float>(static_cast<i64>(w(0))));
+    case W_U64ToF32: return std::bit_cast<u32>(static_cast<float>(w(0)));
+    case W_F64ToS32: return static_cast<u32>(Saturated<i32>(d(0)));
+    case W_F64ToU32: return Saturated<u32>(d(0));
+    case W_F64ToS64: return static_cast<u64>(Saturated<i64>(d(0)));
+    case W_F64ToU64: return Saturated<u64>(d(0));
+    }
+    return 0;
+}
+} // namespace
+
 
 bool EvalFcmp(u32 cond, float a, float b) {
     if (std::isnan(a) || std::isnan(b)) return cond & 8;
@@ -210,6 +254,12 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
                 v[id] = in.imm ? static_cast<u32>(static_cast<u64>(static_cast<i64>(static_cast<i32>(v[a0])) * static_cast<i32>(v[a1])) >> 32)
                                : static_cast<u32>((static_cast<u64>(v[a0]) * v[a1]) >> 32);
                 break;
+            case Opcode::Wide: { const u64 r = EvalWide(in, v); v[id] = static_cast<u32>(in.aux ? r >> 32 : r); break; }
+            case Opcode::WideCmp: {
+                const double x = std::bit_cast<double>(u64{v[in.args[1]]} << 32 | v[in.args[0]]), y = std::bit_cast<double>(u64{v[in.args[3]]} << 32 | v[in.args[2]]);
+                v[id] = std::isunordered(x, y) ? in.imm >> 3 & 1 : ((in.imm & 1) && x < y) || ((in.imm & 2) && x == y) || ((in.imm & 4) && x > y);
+                break;
+            }
             case Opcode::LoadLocal: { const u32 w = v[a0] >> 2; v[id] = w < s.local.size() ? s.local[w] : 0; break; }
             case Opcode::LoadShared: { const u32 w = v[a0] >> 2; v[id] = w < s.shared.size() ? s.shared[w] : 0; break; }
             case Opcode::StoreShared: { const u32 w = v[a0] >> 2; if (w < s.shared.size()) s.shared[w] = v[a1]; break; }
@@ -305,6 +355,25 @@ RunResult Run(const Program& p, ThreadState& s, u32 max_blocks, std::string* err
                 t[id] = worst == Arbitrary ? Arbitrary : Exact; // NaN: 0 / unordered
                 if (s.denormals_unspecified && AnyDenormalInput(in, v)) t[id] = Arbitrary;
                 break;
+            case Opcode::Wide: case Opcode::WideCmp: {
+                const u32 op = in.op == Opcode::Wide ? in.imm : ~0u;
+                const auto high = [&](u32 k) { return v[in.args[k]] & 0x7FFFFFFFu; };
+                bool open = worst == Arbitrary; // undefined words, and the words of a NaN (which NaN is not specified)
+                const bool from_double = op == ~0u || op <= W_FRound3 || op == W_F64ToF32 || op >= W_F64ToS32;
+                if (from_double && s.denormals_unspecified)
+                    for (u32 k = 1; k < in.nargs; k += 2) open |= high(k) < 0x00100000u && (high(k) || v[in.args[k - 1]]);
+                if (op == W_F32ToF64) open |= std::isnan(f(a0)) || (s.denormals_unspecified && Denormal(v[a0]));
+                if (op <= W_FRound3) {
+                    const u64 r = EvalWide(in, v);
+                    const u32 h = static_cast<u32>(r >> 32) & 0x7FFFFFFFu;
+                    open |= std::isnan(std::bit_cast<double>(r)) || (s.denormals_unspecified && h < 0x00100000u && r << 1);
+                    open |= op == W_FFma && s.fma_unspecified;
+                    open |= (op == W_FMin || op == W_FMax || s.minmax_zero_sign_unspecified) && r << 1 == 0; // (which zero: modules ask for signed zeros for 32-bit floats only)
+                }
+                if (op == W_F64ToF32) open |= std::isnan(std::bit_cast<float>(v[id])) || (s.denormals_unspecified && Denormal(v[id]));
+                t[id] = open ? Arbitrary : Exact;
+                break;
+            }
             case Opcode::HalfToF32: { // a half denormal may be flushed by the device (GLSL leaves it open)
                 const u32 h = in.imm ? v[a0] >> 16 : v[a0] & 0xFFFF;
                 t[id] = worst ? Arbitrary : ((h & 0x7C00) == 0 && (h & 0x3FF) != 0) ? Arbitrary : (h & 0x7FFF) > 0x7C00 ? AnyNaN : Exact;

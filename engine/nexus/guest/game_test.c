@@ -301,6 +301,10 @@ int nx_main(Handle main_thread) {
         }
         if (!open && s.buttons & HidNpadButton_Y) { StartApplet(&applet, 0x11, swkbd, sizeof swkbd); open = 1; }
         else if (!open && s.buttons & HidNpadButton_L) { StartApplet(&applet, 0x0E, error_message, sizeof error_message); open = 2; }
+        else if (!open && s.buttons & HidNpadButton_R) { // a command no service has: the engine stops here, or answers as the console does
+            const Result r = serviceDispatch(&hid, 9999);
+            background = r == MAKERESULT(10, 221) ? 0xFF20C0C0 : 0xFFFFFFFF;
+        }
         else if (open && AppletDone(&applet)) {
             background = open == 1 ? KeyboardColour(&applet) : 0xFFC04020;
             serviceClose(&applet);

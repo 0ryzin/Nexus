@@ -404,17 +404,14 @@ extension is named in the message. Checked against the code on 23 Dec 2026.
 
 | Refused | Note |
 |---|---|
-| Depth clamping at only one of the near and far planes | |
 | Depth formats S8, V8Z24 and the coverage formats as targets; colour format A8 and those with a constant in the unused bits (Z, O) | |
-| Colour clears with a reordered `CT_SELECT` list | |
-| `SET_WINDOW_ORIGIN` MODE LOWER_LEFT | no source shows its effect |
-| The viewport transform switched off; a viewport X scale of 0; viewports of one draw with different coordinate swizzles | |
+| A viewport X scale of 0; viewports of one draw with different coordinate swizzles | |
 | Front and back polygons filled in different ways without culling | |
 | Smooth points; an aliased line width that differs from the other one | |
 | Line loops, quads and polygons with tessellation, geometry programs or transform feedback | |
 | Vertex arrays and inline indices in one BEGIN/END; indices past the index buffer's limit | |
 | 16 samples, coverage modes, coverage to colour, rasterising with more samples than the targets, masks or positions that differ between neighbouring pixels | |
-| Write masks or blend state that differ between list position and target number in a reordered `CT_SELECT`; several targets with `SET_CT_MRT_ENABLE` false; two-source blending with several targets | |
+| Write masks or blend state that differ between list position and target number in a reordered `CT_SELECT`; two-source blending with several targets | |
 | The state in `UnsupportedState` (below) | |
 | Tessellation, geometry programs, several viewports, layers chosen by a vertex program, wide lines, large points, smooth lines, the -1..1 clip range, flat inputs from the last vertex, lines or points as polygon mode, depth bounds, a bias clamp, conservative rasterisation, window clip rectangles, a second blend source, transform feedback, stores in vertex or pixel programs | Device |
 
@@ -431,8 +428,8 @@ the code):
 - **Refused when switched on** (`UnsupportedState`, gpu/vk/renderer.cpp): polygon smoothing, line and polygon stipple,
   two-sided lighting, iterated blending, window offsets, constant colour rendering, `SET_SINGLE_CT_WRITE_CONTROL`, filling
   through a triangle, target layers offset by the viewport, colour keys, sRGB targets written without encoding, inner
-  polygon edges, `SET_VERTEX_GLOBAL_BASE_OFFSET`, a vertex id from an attribute, pixel centres at integers, a separate
-  topology state, the clip id test, primitive id offsets.
+  polygon edges, `SET_VERTEX_GLOBAL_BASE_OFFSET`, a vertex id from an attribute, pixel centres at integers,
+  the clip id test, primitive id offsets.
 - **Ignored, with an effect that is not known or not visible:** `SET_COLOR_CLAMP`, `SET_SHADER_CONTROL`'s NaN rules, `SET_BLEND_PER_FORMAT_ENABLE`,
   `SET_ATTRIBUTE_DEFAULT`, pixel shader interlock. (`SET_PS_SATURATE`, the viewport coordinate swizzle and a negative
   viewport X scale are compiled into the programs.)
@@ -649,6 +646,30 @@ Three sources agree on the clip range: open-gpu-doc `SET_VIEWPORT_Z_CLIP` (0xD7C
 None of this has been checked on a Switch by NEXUS. The lavapipe tests below show that NEXUS
 applies the rule; they cannot show that the rule is the hardware's.
 
+## Start values (since 23 Dec 2026)
+
+The console's driver does not write every register before a game draws, and what a new channel holds is not documented.
+`Maxwell3D`'s constructor sets what drivers were found to count on: deko3d (what it draws right without writing) and the
+values in docs/research/GPU_FACTS.md. In short: the rasteriser on, all colour components written, each output to its own
+target, blending add/one/zero, stencil keep and always, depth always, clockwise front faces, filled polygons, points and
+lines one pixel wide, inactive attributes, the layer chosen by the program, sRGB targets encoded. Everything else is zero.
+
+A register that no source names is kept and told once (`Gpu::on_unknown`): it appears in the game's report.
+
+## Window origin, positions in pixels, DRAW_TEXTURE (since 23 Dec 2026)
+
+- `SET_WINDOW_ORIGIN` LOWER_LEFT: row y of the window is the picture's row H - y, H the end of the surface clip. Viewports,
+  scissors, window clips and clear rectangles follow it (`WindowRows`), and a program's Y direction reads -1.
+- `SET_VIEWPORT_SCALE_OFFSET` off: the last program before the rasteriser turns pixels of the surface clip into clip
+  coordinates; depth is taken as 0..1 and scissors are left out.
+- Depth clamped at one plane: Vulkan clamps at both, and the program clips at the other with a clip distance of its own.
+- `DRAW_TEXTURE`: a rectangle drawn with two small programs of NEXUS's (`gpu/draw_texture.inc`) in the guest's state,
+  without its programs, depth, stencil and culling. Blending, write masks and scissor apply.
+- A colour target of format 0 is off: the position in the list stays, nothing is written. Without any target the draw runs
+  for the size of the surface clip, so that stores and sample counts are right.
+
+Tests 15d and 17c to 17g in `test_vk_renderer`; sources in docs/research/GPU_FACTS.md.
+
 ## Points, lines and the other primitive types (since 16 Dec 2026)
 
 - **Points.**
@@ -823,17 +844,13 @@ that needs one shows exactly which.
 - storage images;
 - point coordinates, point sizes from state.
 
-**Still open.** The brief of 22 Dec 2026 asks for each of these to be reviewed and implemented
-where a game can need it, so none is accepted as a limitation yet:
+**Done since (23 Dec 2026):** depth bounds, unnormalised coordinates, min/max reduction, border colours, header level
+clamp and bias, second blend source, blending with integer targets (not blended), the lower-left window origin, the
+viewport transform switched off, depth clamped at one plane, targets that are off, one output for all targets, draws
+without a target, `DRAW_TEXTURE`, a separate topology.
 
-| Item | Why it can wait |
-|---|---|
-| Smooth points; point sprite coordinates | No Vulkan equivalent; rare in games. |
-| Lower-left window origin | No source shows its effect; deko3d never sets it. |
-| Header level bias and clamp; `TRILIN_OPT` | deko3d leaves these fields at 0. `TRILIN_OPT`'s effect stays an open question (above). |
-| Dual-source blending, `ZERO_TIMES_ANYTHING`, blending into integer targets | Rare; each refusal names itself. |
-| Depth bounds test; depth formats V8Z24, S8 as targets | Rare. |
-| Unnormalised coordinates, min/max reduction, OpenGL clamp, custom/sRGB borders, VCAA | Rare in Switch titles; refused with a name. |
+**Still open:** the two tables under "Refused for now". Each is refused with its name, or listed in the game's report
+and left out when the user asks for that (Settings, "Go on past what the engine does not have").
 
 **Assumptions kept, with their evidence:** the cube face order (Vulkan, Gallium and deko3d's
 layer storage agree; the hardware's selection is not quoted from a source), and those listed in

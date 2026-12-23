@@ -412,6 +412,11 @@ void Kernel::HandleExit(const std::shared_ptr<Thread>& t, Process& p, const Gues
         case SvcStatus::ExitProcess: FinishProcess(p); return;
         case SvcStatus::Break: StopProcess(p, svc_gap_); return;
         case SvcStatus::NotImplemented:
+            if (opt_.keep_going) {
+                Notice(svc_gap_.empty() ? "SVC " + Hex(id) + " (" + SvcName(id) + ") is not implemented in NEXUS" : svc_gap_);
+                call.SetResult(result::NotImplemented);
+                return;
+            }
             StopProcess(p, svc_gap_.empty() ? "SVC " + Hex(id) + " (" + SvcName(id) + ") is not implemented in NEXUS"
                                             : svc_gap_);
             return;

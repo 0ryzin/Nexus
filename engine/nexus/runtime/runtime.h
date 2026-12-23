@@ -25,6 +25,7 @@ struct LaunchOptions {
     bool use_jit = false; // AArch64 code on the NEXUS recompiler instead of the interpreter
     bool core_threads = false; // a host thread per emulated core, in real time (kernel::KernelOptions)
     bool gpu_thread = false; // the GPU's work on a thread of its own (horizon::HostConfig::gpu_thread)
+    bool keep_going = false; // after something NEXUS does not have (kernel::KernelOptions)
     std::string sd_root;   // host folder used as the SD card ("" = no SD card)
     std::string save_root; // host folder for save data ("" = none); keep separate from the production engine's saves
     std::shared_ptr<gpu::shader::ShaderCache> shader_cache;     // compiled shaders (gpu/vk/disk_cache.h); none: kept for this run only

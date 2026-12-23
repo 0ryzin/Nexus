@@ -208,6 +208,12 @@ bool LayoutTexture(const TextureHeader& h, const TextureStorage& s, TextureLayou
     return true;
 }
 
+bool ConstantBufferBinding::Read(AddressSpace& as, u32 offset, void* to, size_t n) const {
+    if (!host) return as.Read(address + offset, to, n);
+    std::memcpy(to, reinterpret_cast<const u8*>(host->data()) + offset, n);
+    return true;
+}
+
 namespace {
 // The word a texture handle names: at a word index of the texture constant buffer (SET_BINDLESS_TEXTURE),
 // the constant buffer word a program reads it from (shader::ir::kHandleInCbuf), or one put together from several.
@@ -219,7 +225,7 @@ bool ReadHandle(const u32* regs, const ConstantBufferBinding* cbufs, const Handl
             why = "texture handle " + std::to_string(offset / 4) + " outside the bound texture constant buffer (slot " + std::to_string(slot) + ")";
             return false;
         }
-        if (!as.Read(cb.address + offset, &out, 4)) { why = "the texture constant buffer is in unmapped GPU memory"; return false; }
+        if (!cb.Read(as, offset, &out, 4)) { why = "the texture constant buffer is in unmapped GPU memory"; return false; }
         return true;
     };
     if (handle & shader::ir::kHandleInCbuf) return read(handle >> 16 & 0x1F, (handle & 0x3FFF) * 4, word);

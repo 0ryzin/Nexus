@@ -539,6 +539,43 @@ void TwoD() {
       CHECK(ok2 && out[0] == 100 && out[4] == 240, "2D copy, point sampling with the centre origin: %s (%u %u)", gap.c_str(), out[0], out[4]); }
 }
 
+// What NEXUS cannot carry out stops the channel, or is left out (told, and the rest carried out) when the host says so.
+void Refusals() {
+    for (int going = 0; going < 2; ++going) {
+        Rig r;
+        std::vector<std::string> told;
+        r.gpu.on_refusal = [&](const std::string& s) { told.push_back(s); return going == 1; };
+        r.Inc(3, 0, {0x902D});
+        r.Inc(3, 0x2AC, {5});                 // 2D: OPERATION, one that is not supported ...
+        r.Inc(3, 0x8C0, {0, 1, 0, 1});
+        r.Inc(3, 0x8DC, {0});                 // ... and the copy
+        r.Inc(0, 0x10, {u32(kData >> 32), u32(kData), 0x600D, 2 | 1 << 24}); // after it: a semaphore release
+        std::string gap;
+        const bool ok = r.Submit(r.ch, gap);
+        const u32 after = r.R32(kData);
+        CHECK(told.size() == 1 && told[0].find("2D operation 5") != std::string::npos, "one refusal told (%zu, %s)", told.size(), told.empty() ? "" : told[0].c_str());
+        if (going) CHECK(ok && after == 0x600D && r.ch.error.empty(), "left out, the rest carried out: %s, %x", gap.c_str(), after);
+        else CHECK(!ok && after == 0 && gap.find("2D operation 5") != std::string::npos && !r.ch.error.empty(), "the channel stops there: %s, %x", gap.c_str(), after);
+    }
+}
+
+// Registers that no source describes are kept and told, once each.
+void Unknown() {
+    Rig r;
+    std::vector<std::string> told;
+    r.gpu.on_unknown = [&](const std::string& s) { told.push_back(s); };
+    r.Inc(0, 0, {0xB197});
+    r.Inc(0, 0x0260, {5});
+    r.Inc(0, 0x0260, {6});
+    r.Inc(0, 0x3404, {1, 1});
+    r.Inc(0, 0x2310, {0x400000});
+    r.Inc(0, 0x2310, {0x400000});
+    r.Inc(0, 0x0270, {0});
+    std::string gap;
+    CHECK(r.Submit(r.ch, gap), "unknown registers: %s", gap.c_str());
+    CHECK(told.size() == 2 && told[0].find("3D method 0x260") != std::string::npos && told[1].find("hardware register 0x400000") != std::string::npos, "each told once (%zu)", told.size());
+}
+
 } // namespace
 
 int main() {
@@ -547,6 +584,8 @@ int main() {
     InlineAndCopy();
     ThreeD();
     TwoD();
+    Refusals();
+    Unknown();
     std::printf("gpu command processor: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

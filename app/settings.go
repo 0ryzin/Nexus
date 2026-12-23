@@ -120,6 +120,10 @@ type EmulatorSettings struct {
 	// build implemented by NEXUS itself, instead of the production engine. Off by default; takes
 	// effect when NEXUS starts. The production engine stays installed and is the fallback.
 	IndependentEngine bool `json:"independentEngine"`
+	// IndependentKeepGoing: a game on the independent engine goes on past something the engine does not
+	// have (a system service's command, a graphics feature); each is listed (independent/reports in the
+	// data folder). Off by default: the game stops there and the message names it.
+	IndependentKeepGoing bool `json:"independentKeepGoing"`
 	// HomePaddles: back buttons that open NEXUS Home ("l4" "r4" "l5" "r5": a Steam Deck's back
 	// buttons, an Elite or Edge controller's paddles), where the controller reports them
 	HomePaddles []string `json:"homePaddles"`

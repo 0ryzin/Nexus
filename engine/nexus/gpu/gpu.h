@@ -276,6 +276,12 @@ public:
     };
     void AddChannel(Channel* ch) { EditChannels([&] { channels_.push_back(ch); }); }
     void RemoveChannel(Channel* ch);
+    // Told of a command that NEXUS cannot carry out (or that the guest got wrong): true leaves it out and goes on, false
+    // (or no function) stops the channel there. Called on the GPU's thread.
+    std::function<bool(const std::string&)> on_refusal;
+    // Told of something the guest wrote whose meaning no source gives: it was kept, and the work goes on.
+    std::function<void(const std::string&)> on_unknown;
+    bool LeaveOut(const std::string& what) { return on_refusal && what.find("VK_ERROR") == std::string::npos && on_refusal(what); } // (a driver that failed is no gap)
     // GPU time in nanoseconds (semaphore timestamps); set by the host.
     std::function<u64()> clock_ns;
     // Shader compilation for draws (created on first use with the default configuration unless set)

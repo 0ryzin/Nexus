@@ -233,9 +233,9 @@ int main() {
         Asm b; b.Emit(Ipa(8, 0x80, 0)); b.Emit(shfl(9, 8, 1)); b.Emit(Fmul(0, 9, 8)); b.Exit();
         { const ir::Program p = Build(b, PixelHeader(1, 1)); CHECK(p.Translated() && EmitSpirv(p, SpirvStage::Fragment).error.empty(), "shfl read by fmul: the neighbour's value"); }
         Asm c; c.Emit(Ipa(8, 0x80, 0)); c.Emit(shfl(9, 8, 1)); c.Emit(fswz(0, 9, 8, 0xa5)); c.Exit();
-        CHECK(Refused(Build(c, PixelHeader(1, 1)), "quad operation"), "fswzadd d/dy op on a lane-1 shuffle refused");
+        CHECK(Build(c, PixelHeader(1, 1)).Translated() && Build(c, PixelHeader(1, 1)).specials.count(0), "fswzadd d/dy op on a lane-1 shuffle: by lane");
         Asm d; d.Emit(Ipa(8, 0x80, 0)); d.Emit(shfl(9, 8, 1)); d.Mov32i(8, 0); d.Emit(fswz(0, 9, 8, 0x99)); d.Exit();
-        CHECK(Refused(Build(d, PixelHeader(1, 1)), "second half of a derivative"), "source rewritten between shfl and fswzadd refused");
+        CHECK(Build(d, PixelHeader(1, 1)).Translated() && Build(d, PixelHeader(1, 1)).specials.count(0), "source rewritten between shfl and fswzadd: by lane");
     }
     // front face (a[0x3FC]): all ones when front-facing
     {
@@ -440,7 +440,9 @@ int main() {
             Spirv(mask ? "depth_mask" : "depth", p, SpirvStage::Fragment);
         }
     }
-    { Asm a; a.Exit(); Header h = PixelHeader(0, 0); h.Set(576, 4, 0x3); CHECK(Refused(Build(a, h), "partial component mask"), "partial mask"); }
+    { Asm a; a.Exit(); Header h = PixelHeader(0, 0); h.Set(576, 4, 0x3); h.Set(580, 4, 0xC); // red and green of target 0, blue and alpha of target 1: four registers each
+      const ir::Program p = Build(a, h);
+      CHECK(p.Translated() && p.color_reg[0][0] == 0 && p.color_reg[0][1] == 1 && p.color_reg[0][2] == -1 && p.color_reg[1][1] == -1 && p.color_reg[1][2] == 6 && p.color_reg[1][3] == 7, "partial component masks"); if (p.Translated()) Spirv("partial_colours", p, SpirvStage::Fragment); }
     { Asm a; a.Exit(); Header h = VertexHeader(0, 0, false); h.Set(10, 4, 4); h.Set(96 + 24, 4, 7); /* geometry, triangle strip, no vertex count */ CHECK(Refused(Build(a, h), "no output vertices"), "geometry stage without a vertex count"); }
     { Asm a; a.Exit(); Header h = VertexHeader(0, 0, false); h.Set(10, 4, 2); CHECK(Refused(Build(a, h), "no output vertices"), "tessellation control without output vertices"); }
     { Asm a; a.Emit(Ipa(0, 0x80, 3)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(2, 1)), "IPA.SC"), "ipa sc"); }

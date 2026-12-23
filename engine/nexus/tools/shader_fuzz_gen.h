@@ -54,7 +54,7 @@ inline u64 SrcB(u32 reg_top, u32 cb_top, u32 imm_top, bool is_float, u64& top) {
 
 inline u64 RandInsn() {
     u64 top = 0, w = 0;
-    switch (Rand(53)) {
+    switch (Rand(57)) {
     case 0: // FADD
         w = SrcB(0x5c58, 0x4c58, 0x3858, true, top) | Reg() | (u64{Reg()} << 8) | Guard();
         for (unsigned b : {45u, 46u, 48u, 49u, 50u}) if (Coin(25)) w |= Bit(b);
@@ -361,6 +361,62 @@ inline u64 RandInsn() {
         w = Guard() | (u64{codes[Rand(17)]} << 8) | (u64{Rand(3)} << 45) | (u64{Pred()} << 39) | (Coin(50) ? Bit(42) : 0);
         if (Coin(50)) return Top(0x5098) | w | Reg() | (Coin(50) ? Bit(44) : 0);
         return Top(0x50a0) | w | Rand(7) | (u64{Rand(7)} << 3);
+    }
+    case 53: { // doubles: DADD, DMUL, DMNMX
+        const u32 which = Rand(3);
+        w = which == 0 ? SrcB(0x5c70, 0x4c70, 0x3870, true, top) : which == 1 ? SrcB(0x5c80, 0x4c80, 0x3880, true, top) : SrcB(0x5c50, 0x4c50, 0x3850, true, top);
+        w |= Reg(); w |= u64{Reg()} << 8; w |= Guard();
+        for (unsigned b : {45u, 46u, 48u, 49u}) if (Coin(25) && (which != 1 || b == 48)) w |= Bit(b);
+        if (which == 2) { w |= u64{Pred()} << 39; if (Coin(50)) w |= Bit(42); }
+        return top | w;
+    }
+    case 54: { // DFMA in four forms
+        const u32 k = Rand(4);
+        const u32 tops[] = {0x5b70, 0x4b70, 0x3670, 0x5370};
+        w = Top(tops[k]) | Reg(); w |= u64{Reg()} << 8; w |= Guard(); w |= u64{Reg()} << 39;
+        if (k == 0) w |= u64{Reg()} << 20;
+        else if (k == 2) w |= u64{std::bit_cast<u32>(RandFloat()) >> 13} << 20;
+        else { w |= u64{Rand(2)} << 34; w |= u64{Rand(64)} << 20; }
+        for (unsigned b : {48u, 49u}) if (Coin(25)) w |= Bit(b);
+        return w;
+    }
+    case 55: { // DSETP, DSET
+        const bool to_register = Coin(50);
+        w = to_register ? SrcB(0x5900, 0x4900, 0x3200, true, top) : SrcB(0x5b80, 0x4b80, 0x3680, true, top);
+        w |= u64{Reg()} << 8; w |= Guard(); w |= u64{Rand(16)} << 48; w |= u64{Rand(3)} << 45; w |= u64{Pred()} << 39;
+        if (to_register) w |= Reg(); else { w |= Pred(); w |= u64{Pred()} << 3; }
+        for (unsigned b : {42u, 43u, 44u}) if (Coin(25)) w |= Bit(b);
+        if (Coin(25)) w |= Bit(to_register ? 53 : 6);
+        if (Coin(25)) w |= Bit(to_register ? 54 : 7);
+        if (to_register && Coin(50)) w |= Bit(52);
+        return top | w;
+    }
+    case 56: { // conversions with a double or a 64-bit integer on one side or both
+        const u32 which = Rand(3);
+        w = Reg(); w |= Guard();
+        if (which == 0) { // F2F
+            w |= SrcB(0x5ca8, 0x4ca8, 0x38a8, true, top);
+            const u32 k = Rand(3);
+            w |= u64{k == 0 ? 2u : 3u} << 8; w |= u64{k == 1 ? 2u : 3u} << 10;
+            if (k == 2 && Coin(70)) { w |= Bit(42); w |= u64{Rand(4)} << 39; }
+        } else if (which == 1) { // F2I
+            w |= SrcB(0x5cb0, 0x4cb0, 0x38b0, true, top);
+            const u32 k = Rand(3);
+            w |= u64{k == 0 ? Rand(3) : 3u} << 8; w |= u64{k == 1 ? 2u : 3u} << 10; w |= u64{Rand(4)} << 39;
+            if (Coin(50)) w |= Bit(12);
+        } else { // I2F
+            w |= SrcB(0x5cb8, 0x4cb8, 0x38b8, false, top);
+            const u32 k = Rand(3);
+            const bool sign = Coin(50);
+            w |= u64{k == 0 ? 2u : 3u} << 8; w |= u64{k == 1 ? 2u : 3u} << 10;
+            if (sign) w |= Bit(13);
+            if (sign && Coin(20)) w |= Bit(45);
+            if (sign && Coin(20)) w |= Bit(49);
+            return top | w;
+        }
+        if (Coin(20)) w |= Bit(45);
+        if (Coin(20)) w |= Bit(49);
+        return top | w;
     }
     case 52: { // IMADSP: register form
         w = Reg() | (u64{Reg()} << 8) | (u64{Reg()} << 20) | (u64{Reg()} << 39) | Guard() | (u64{Rand(8)} << 48) | (u64{Rand(4)} << 53) | (u64{Rand(3)} << 51);

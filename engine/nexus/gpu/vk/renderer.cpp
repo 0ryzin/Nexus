@@ -73,7 +73,7 @@ struct Constants {
         for (const Part& p : parts) {
             u8* const to = static_cast<u8*>(buffer.map) + p.at;
             const u32 n = p.b->valid ? std::min(p.b->size, p.bytes) : 0;
-            if (n && !as.Read(p.b->address, to, n)) return "a constant buffer is in unmapped GPU memory";
+            if (n && !p.b->Read(as, 0, to, n)) return "a constant buffer is in unmapped GPU memory";
             std::memset(to + n, 0, p.bytes - n);
         }
         return {};
@@ -218,7 +218,6 @@ std::string UnsupportedState(const u32* regs) {
         {0x1620, 0xFFFFFFFF, 0, "primitive ids with an offset (ADD_TO_PRIMITIVE_ID)"},
         {0x1624, 0xFFFFFFFF, 0, "primitive ids with an offset (LOAD_PRIMITIVE_ID)"},
         {0x1924, 1, 0, "pixel centres at integers (SET_VIEWPORT_PIXEL)"},
-        {0x1948, 1, 0, "a separate topology state (SET_PRIMITIVE_TOPOLOGY_CONTROL)"},
         {0x197C, 1, 0, "the clip id test"},
     };
     for (const auto& s : kState)
@@ -289,6 +288,7 @@ std::string ReadMultisample(const u32* regs, u32 samples, const Capabilities& ca
 
 // What a program's use of lanes asks of the device's subgroups.
 std::string SubgroupGap(const shader::CompiledShader& sh, const Capabilities& caps, VkShaderStageFlags stage) {
+    if (sh.uses_float64 && (!caps.float64 || !caps.int64)) return "renderer: doubles in a shader (the Vulkan device has no 64-bit floats)";
     if (sh.uses_lanes && !(caps.lane_stages & stage)) return "renderer: lane masks (the Vulkan device has no subgroups of up to 32 threads with ballots in this stage)";
     if (sh.uses_shuffle && !(caps.shuffle_stages & stage)) return "renderer: SHFL (the Vulkan device has no subgroup shuffles in this stage)";
     if (sh.uses_quad && !(caps.quad_stages & stage)) return "renderer: SHFL within a quad (the Vulkan device has no quad operations in this stage)";
@@ -298,15 +298,17 @@ std::string SubgroupGap(const shader::CompiledShader& sh, const Capabilities& ca
 
 VkRenderPass VulkanRenderer::RenderPass(const SurfaceSet& s, std::string& why) {
     std::vector<u32> key;
-    for (const ColorSurface& c : s.colors) key.push_back(c.format);
+    const u32 locations = std::max(s.locations, static_cast<u32>(s.colors.size()));
+    key.resize(locations);
+    for (const ColorSurface& c : s.colors) key[c.location] = c.format;
     key.push_back(s.has_depth ? s.depth.format : 0);
     key.push_back(s.cell.samples());
     const VkSampleCountFlagBits samples = static_cast<VkSampleCountFlagBits>(s.cell.samples());
     if (auto it = render_passes_.find(key); it != render_passes_.end()) return it->second;
     std::vector<VkAttachmentDescription> att;
-    std::vector<VkAttachmentReference> refs;
+    std::vector<VkAttachmentReference> refs(locations, {VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED});
     for (const ColorSurface& c : s.colors) {
-        refs.push_back({static_cast<u32>(att.size()), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
+        refs[c.location] = {static_cast<u32>(att.size()), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
         att.push_back({0, c.format, samples, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                        VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
     }
@@ -463,24 +465,25 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // Vulkan's depth clamp. deko3d sets 0x181D (XYZ clip, both clamps) or, with depth clamp, 0x101A
     // (XY clip, both clamps).
     const u32 clip_control = reg(0x193C);
-    const bool negative_one_to_one = !(reg(0x0D7C) & 1);
+    const bool negative_one_to_one = !(reg(0x0D7C) & 1) && (reg(0x192C) & 1);
     const u32 geometry_clip = (clip_control >> 11) & 7;
     const bool z_clipped = geometry_clip == 3 || geometry_clip == 5;
     const bool clamp_near = clip_control >> 3 & 1, clamp_far = clip_control >> 4 & 1;
     bool depth_clamp = false;
     if (!z_clipped && (clamp_near || clamp_far)) {
-        if (clamp_near != clamp_far) return "renderer: depth clamping at only one of the near and far planes is not supported";
+        // (at one plane only: the last program clips at the other, StageInterface::clip_z)
         if (!caps.depth_clamp) return "renderer: depth clamping (the Vulkan device has no depthClamp)";
         depth_clamp = true;
     }
+    // SET_VIEWPORT_SCALE_OFFSET off: positions are pixels already (StageInterface::window_width) and depths 0..1
+    const bool transform = reg(0x192C) & 1;
     if (negative_one_to_one && !caps.depth_clip_control) return "renderer: the -1..1 clip depth range needs VK_EXT_depth_clip_control on the Vulkan device";
     // (SET_BLEND_FLOAT_OPTION ZERO_TIMES_ANYTHING_IS_ZERO, 0x19C0, which deko3d always sets, matters only for
     // blending infinities and NaNs in float targets with a zero factor; Vulkan leaves that case open)
-    // SET_WINDOW_ORIGIN MODE (bit 0) LOWER_LEFT: no source we have shows what it does to positions and
-    // winding (neither deko3d nor nouveau sets it), so it is refused; FLIP_Y (bit 4) is handled below
-    if (reg(0x13AC) & 1) return "renderer: the lower-left window origin (SET_WINDOW_ORIGIN MODE) is not supported (its effect is not confirmed)";
+    // SET_WINDOW_ORIGIN MODE (bit 0) LOWER_LEFT: rows of the window count upwards from the bottom of the surface clip
+    // (WindowRows, renderer.h); FLIP_Y (bit 4) is handled below
     if (reg(0x13AC) & ~0x11u) return "renderer: SET_WINDOW_ORIGIN " + Hex(reg(0x13AC));
-    if (!(reg(0x192C) & 1)) return "renderer: draws with the viewport transform disabled are not supported yet";
+    const WindowRows rows(d.regs);
 
     // ---- stages ----
     std::vector<u32> slots; // pipeline slots in use (1 vertex, 2 tessellation init, 3 tessellation, 4 geometry, 5 pixel)
@@ -577,7 +580,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // ---- render targets: colour (CT_SELECT) and depth (SET_ZT_SELECT) ----
     SurfaceSet surf(dev_, surfaces_);
     if (std::string e = surf.Read(d.regs, true, {}, reg(0x1538) & 1); !e.empty()) return "renderer: " + e;
-    const u32 count = static_cast<u32>(surf.colors.size());
+    const u32 count = surf.locations;
     const u32 fb_w = surf.width, fb_h = surf.height;
     // ---- multisampling: the targets' mode is SET_ANTI_ALIAS (surf.cell) ----
     Multisample msaa;
@@ -587,7 +590,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // so the two must agree where the list is not in order.
     std::vector<VkPipelineColorBlendAttachmentState> blend(count);
     const bool per_target = reg(0x12E4) & 1;
-    for (u32 k = 0; k < count; ++k) {
+    for (const ColorSurface& target : surf.colors) {
+        const u32 k = target.location;
         auto mask = [&](u32 i) {
             const u32 w = reg(0x1A00 + 4 * i);
             return VkColorComponentFlags((w & 1 ? VK_COLOR_COMPONENT_R_BIT : 0) | (w & 0x10 ? VK_COLOR_COMPONENT_G_BIT : 0) |
@@ -595,9 +599,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         };
         auto state = [&](u32 i, VkPipelineColorBlendAttachmentState& b) -> std::string {
             b = VkPipelineColorBlendAttachmentState{};
-            const bool no_alpha = UnusedAlpha(surf.colors[k].nv_format);
+            const bool no_alpha = UnusedAlpha(target.nv_format);
             b.colorWriteMask = has_pixel ? mask(i) & ~(no_alpha ? VkColorComponentFlags(VK_COLOR_COMPONENT_A_BIT) : 0) : 0;
-            if (!(reg(0x1360 + 4 * i) & 1) || surf.colors[k].integer) return {}; // (integers are not blended: OpenGL's rule)
+            if (!(reg(0x1360 + 4 * i) & 1) || target.integer) return {}; // (integers are not blended: OpenGL's rule)
             b.blendEnable = VK_TRUE;
             // per target: 0x1E00 + 32 j (separate alpha, colour op/src/dst, alpha op/src/dst); otherwise the common state
             const u32 sep = per_target ? reg(0x1E00 + 32 * i) : reg(0x133C);
@@ -625,12 +629,13 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         };
         if (std::string e = state(k, blend[k]); !e.empty()) return "renderer: " + e;
         VkPipelineColorBlendAttachmentState other;
-        if (std::string e = state(surf.colors[k].index, other); !e.empty()) return "renderer: " + e;
+        if (std::string e = state(target.index, other); !e.empty()) return "renderer: " + e;
         if (std::memcmp(&other, &blend[k], sizeof other) != 0)
             return "renderer: write masks or blend state that differ between list position and target number in a reordered CT_SELECT list";
-        if (k && std::memcmp(&blend[k], &blend[0], sizeof blend[0]) != 0 && !caps.independent_blend)
+        if (std::memcmp(&blend[k], &blend[surf.colors[0].location], sizeof blend[0]) != 0 && !caps.independent_blend)
             return "renderer: different blend state per target (the Vulkan device has no independent blending)";
     }
+    if (!caps.independent_blend && !surf.colors.empty()) std::fill(blend.begin(), blend.end(), VkPipelineColorBlendAttachmentState(blend[surf.colors[0].location])); // (positions without a target too)
     // ---- logic operation (SET_LOGIC_OP, SET_LOGIC_OP_FUNC 0x1500..0x150F: the OpenGL order, which is Vulkan's) ----
     const bool logic = reg(0x19C4) & 1;
     VkLogicOp logic_op = VK_LOGIC_OP_COPY;
@@ -726,8 +731,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         windows_exclusive = type == 1;
         for (u32 n = 0; n < 8 && type != 2; ++n) {
             const u32 h = reg(0x0D00 + 8 * n), v = reg(0x0D04 + 8 * n);
-            const u32 x0 = h & 0xFFFF, x1 = h >> 16, y0 = v & 0xFFFF, y1 = v >> 16;
-            if (x1 > x0 && y1 > y0) windows.push_back({{static_cast<i32>(x0), static_cast<i32>(y0)}, {x1 - x0, y1 - y0}});
+            const u32 x0 = h & 0xFFFF, x1 = h >> 16;
+            const auto [y0, y1] = rows.Range(v & 0xFFFF, v >> 16);
+            if (x1 > x0 && y1 > y0) windows.push_back({{static_cast<i32>(x0), y0}, {x1 - x0, static_cast<u32>(y1 - y0)}});
         }
         if (type == 2 || (!windows_exclusive && windows.empty())) { ++draws_; return {}; } // CLIPALL, or inside of nothing
         if (windows.size() > caps.max_discard_rectangles) return "renderer: " + std::to_string(windows.size()) + " window clip rectangles (the Vulkan device takes " + std::to_string(caps.max_discard_rectangles) + ")";
@@ -754,19 +760,25 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         const u32 vb = 0x0A00 + n * 32;
         const float sx = std::fabs(F(reg(vb))), sy = F(reg(vb + 4)), sz = F(reg(vb + 8)); // (a negative X scale: PositionSwizzle)
         const float ox = F(reg(vb + 0xC)), oy = F(reg(vb + 0x10)), oz = F(reg(vb + 0x14));
-        if (viewport_count > 1 && (!(sx > 0.0f) || sy == 0.0f)) { // one the guest has not set: it covers nothing
+        if (!transform) {
+            const WindowSize size = SizeOfWindow(d.regs);
+            vp = {0, rows.lower_left ? static_cast<float>(rows.height) : 0.0f, static_cast<float>(size.width), rows.lower_left ? -static_cast<float>(size.height) : static_cast<float>(size.height), 0, 1};
+        } else if (viewport_count > 1 && (!(sx > 0.0f) || sy == 0.0f)) { // one the guest has not set: it covers nothing
             vp = {0, 0, 1, 1, 0, 1};
             continue;
         }
-        if (!(sx > 0.0f) || !(sy != 0.0f) || !std::isfinite(sx) || !std::isfinite(sy))
+        if (transform && (!(sx > 0.0f) || !(sy != 0.0f) || !std::isfinite(sx) || !std::isfinite(sy)))
             return "renderer: viewport scale " + std::to_string(sx) + ", " + std::to_string(sy) + " is not supported yet";
         if (PositionSwizzle(d.regs, n) != PositionSwizzle(d.regs, 0)) return "renderer: viewports with different coordinate swizzles or X directions";
-        // window = scale * ndc + offset, as Vulkan's x + width/2 * (ndc + 1) with a negative height for a negative scale
-        vp.x = ox - sx; vp.width = 2.0f * sx;
-        vp.y = oy - sy; vp.height = 2.0f * sy;
-        // window z = scale * ndc + offset, ndc in -1..1 or 0..1 (SET_VIEWPORT_Z_CLIP)
-        if (negative_one_to_one) { vp.minDepth = oz - sz; vp.maxDepth = oz + sz; }
-        else { vp.minDepth = oz; vp.maxDepth = oz + sz; }
+        if (transform) {
+            // window = scale * ndc + offset, as Vulkan's x + width/2 * (ndc + 1) with a negative height for a negative scale
+            vp.x = ox - sx; vp.width = 2.0f * sx;
+            vp.y = oy - sy; vp.height = 2.0f * sy;
+            if (rows.lower_left) { vp.y = static_cast<float>(rows.height) - vp.y; vp.height = -vp.height; }
+            // window z = scale * ndc + offset, ndc in -1..1 or 0..1 (SET_VIEWPORT_Z_CLIP)
+            if (negative_one_to_one) { vp.minDepth = oz - sz; vp.maxDepth = oz + sz; }
+            else { vp.minDepth = oz; vp.maxDepth = oz + sz; }
+        }
         // SET_VIEWPORT_CLIP_CONTROL MIN_Z_ZERO_MAX_Z_ONE (deko3d ForceDepthRangeZeroToOne): taken as
         // limiting the range to 0..1 (inferred from its names; docs/stage2/RENDERER.md)
         if (clip_control & 1) {
@@ -778,13 +790,16 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             return "renderer: a depth range outside 0..1 (the Vulkan device has no VK_EXT_depth_range_unrestricted)";
         int x0 = 0, y0 = 0, x1 = static_cast<int>(fb_w), y1 = static_cast<int>(fb_h);
         const u32 ch = reg(0x0FF4), cv = reg(0x0FF8); // SET_SURFACE_CLIP: X 15:0, WIDTH 31:16
-        x0 = std::max<int>(x0, ch & 0xFFFF); x1 = std::min<int>(x1, (ch & 0xFFFF) + (ch >> 16));
-        y0 = std::max<int>(y0, cv & 0xFFFF); y1 = std::min<int>(y1, (cv & 0xFFFF) + (cv >> 16));
+        if (ch >> 16 && cv >> 16) { // (0: never set)
+            x0 = std::max<int>(x0, ch & 0xFFFF); x1 = std::min<int>(x1, (ch & 0xFFFF) + (ch >> 16));
+            y0 = std::max<int>(y0, cv & 0xFFFF); y1 = std::min<int>(y1, (cv & 0xFFFF) + (cv >> 16));
+        }
         const u32 sb = 0x0E00 + n * 16;
-        if (reg(sb) & 1) { // SET_SCISSOR_ENABLE(n); XMIN 15:0, XMAX 31:16
+        if (transform && (reg(sb) & 1)) { // SET_SCISSOR_ENABLE(n); XMIN 15:0, XMAX 31:16. (With the transform off the Lichii renderer leaves the scissors out.)
             const u32 h = reg(sb + 4), v = reg(sb + 8);
+            const auto [top, bottom] = rows.Range(v & 0xFFFF, v >> 16);
             x0 = std::max<int>(x0, h & 0xFFFF); x1 = std::min<int>(x1, h >> 16);
-            y0 = std::max<int>(y0, v & 0xFFFF); y1 = std::min<int>(y1, v >> 16);
+            y0 = std::max(y0, top); y1 = std::min(y1, bottom);
         }
         scissors[n] = {{std::min(x0, static_cast<int>(fb_w)), std::min(y0, static_cast<int>(fb_h))}, {static_cast<u32>(std::max(0, x1 - x0)), static_cast<u32>(std::max(0, y1 - y0))}};
         any_area |= scissors[n].extent.width && scissors[n].extent.height;
@@ -1038,11 +1053,12 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     key.push_back(restart);
     key.push_back(std::bit_cast<u32>(line_width));
     for (u32 k = 0; k < count; ++k) {
-        key.push_back(static_cast<u32>(surf.colors[k].format));
         u64 b[4] = {};
         std::memcpy(b, &blend[k], std::min(sizeof b, sizeof blend[k]));
         for (u64 w : b) key.push_back(w);
     }
+    for (const ColorSurface& c : surf.colors) key.push_back(u64{c.location} << 32 | c.format);
+    key.push_back(~0ull);
     key.push_back(surf.has_depth ? surf.depth.format : 0);
     key.push_back(logic ? 0x100u | static_cast<u32>(logic_op) : 0u);
     key.push_back(u64{depth_test} | u64{depth_write} << 1 | u64{static_cast<u32>(depth_op)} << 2 | u64{stencil_test} << 8);
@@ -1448,27 +1464,30 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
     if (rgba) {
         const u32 ct = reg(0x121C);
         if (k >= (ct & 0xF)) return "renderer: CLEAR_SURFACE MRT_SELECT " + std::to_string(k) + " past SET_CT_SELECT's count";
-        if (((ct >> (4 + 3 * k)) & 7) != k) return "renderer: a colour clear with a reordered CT_SELECT list is not supported yet";
+        // (the position in the list, as OpenGL's draw buffers are; the class header does not say)
         pos.push_back(k);
     }
     const bool want_depth = z || st;
     if (want_depth && !(reg(0x1538) & 1)) return "renderer: a depth or stencil clear without a depth target (SET_ZT_SELECT)";
     SurfaceSet surf(dev_, surfaces_);
     if (std::string e = surf.Read(c.regs, false, pos, want_depth); !e.empty()) return "renderer: " + e;
-    if (layer >= surf.layers) { ++clears_; return {}; } // past the array: nothing there
+    if (layer >= surf.layers || (surf.colors.empty() && !surf.has_depth)) { ++clears_; return {}; } // past the array: nothing there
     surf.SelectLayers(layer, 1);
 
     int x0 = 0, y0 = 0, x1 = static_cast<int>(surf.width), y1 = static_cast<int>(surf.height);
     auto narrow = [&](int a0, int b0, int a1, int b1) { x0 = std::max(x0, a0); y0 = std::max(y0, b0); x1 = std::min(x1, a1); y1 = std::min(y1, b1); };
     {
         const u32 h = reg(0x0FF4), w = reg(0x0FF8);
-        narrow(h & 0xFFFF, w & 0xFFFF, (h & 0xFFFF) + (h >> 16), (w & 0xFFFF) + (w >> 16));
+        if (h >> 16 && w >> 16) narrow(h & 0xFFFF, w & 0xFFFF, (h & 0xFFFF) + (h >> 16), (w & 0xFFFF) + (w >> 16));
     }
-    if (control & 0x10) narrow(reg(0x0D6C) & 0xFFFF, reg(0x0D70) & 0xFFFF, reg(0x0D6C) >> 16, reg(0x0D70) >> 16);
-    if ((control & 0x100) && (reg(0x0E00) & 1)) narrow(reg(0x0E04) & 0xFFFF, reg(0x0E08) & 0xFFFF, reg(0x0E04) >> 16, reg(0x0E08) >> 16);
+    const WindowRows rows(c.regs);
+    auto window = [&](u32 h, u32 a, u32 b) { const auto [top, bottom] = rows.Range(a, b); narrow(h & 0xFFFF, top, h >> 16, bottom); };
+    if (control & 0x10) window(reg(0x0D6C), reg(0x0D70) & 0xFFFF, reg(0x0D70) >> 16);
+    if ((control & 0x100) && (reg(0x0E00) & 1)) window(reg(0x0E04), reg(0x0E08) & 0xFFFF, reg(0x0E08) >> 16);
     if (control & 0x1000) {
         const u32 h = reg(0x0C00), w = reg(0x0C04); // SET_VIEWPORT_CLIP_HORIZONTAL/VERTICAL(0): X0/Y0 15:0, WIDTH/HEIGHT 31:16
-        narrow(h & 0xFFFF, w & 0xFFFF, (h & 0xFFFF) + (h >> 16), (w & 0xFFFF) + (w >> 16));
+        window(h, w & 0xFFFF, (w & 0xFFFF) + (w >> 16));
+        x1 = std::min<int>(x1, (h & 0xFFFF) + (h >> 16));
     }
     if (x1 <= x0 || y1 <= y0) { ++clears_; return {}; } // an empty area
 
@@ -1482,7 +1501,7 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
     part.samples = surf.cell.samples();
     part.area = {{x0, y0}, {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)}};
     part.colors = static_cast<u32>(surf.colors.size());
-    if (rgba) { // the value's words are the target's type: floats, or integers for integer formats (deko3d copies them as they are)
+    if (!surf.colors.empty()) { // the value's words are the target's type: floats, or integers for integer formats (deko3d copies them as they are)
         const ColorSurface& c0 = surf.colors[0];
         const NumKind nk = ColorFormat(c0.nv_format).kind;
         part.kind = nk == NumKind::Sint ? SampleKind::Sint : nk == NumKind::Uint ? SampleKind::Uint : SampleKind::Float;

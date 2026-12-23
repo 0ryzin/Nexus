@@ -24,6 +24,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -46,6 +47,9 @@ struct KernelOptions {
     u64 slice_instructions = 20000;
     u64 random_seed = 0x4E455855535345ull; // svcGetInfo RandomEntropy and csrng draw from this (deterministic runs)
     bool core_threads = false; // a host thread per emulated core, in real time (not deterministic)
+    // Goes on after something NEXUS does not have: each is told once (Kernel::on_notice), a service's command and a
+    // system call answer with the console's "not known", a graphics or copy command is left out. Off: the program stops there.
+    bool keep_going = false;
     bool use_jit = false; // threads (AArch64 and AArch32) run on the NEXUS recompiler (one per process) instead of the interpreters
 };
 
@@ -121,7 +125,13 @@ public:
     void Trace(std::string_view s) { if (on_trace) on_trace(s); }
     // Something that did not work as on the console, though the program goes on.
     std::function<void(std::string_view)> on_notice;
-    void Notice(std::string_view s) { Trace(s); if (on_notice) on_notice(s); }
+    void Notice(std::string_view s) { // (the same text once)
+        if (notices_.size() >= 1000 || !notices_.emplace(s).second) return;
+        Trace(s);
+        if (on_notice) on_notice(s);
+    }
+    const std::set<std::string, std::less<>>& notices() const { return notices_; }
+    bool keep_going() const { return opt_.keep_going; }
     // With core_threads: called about every millisecond on the thread that called Run, inside the kernel's lock; it
     // must not wait. Otherwise: called by Run after each scheduling round with the emulated time (19.2 MHz ticks): hosts
     // that run in real time sleep here while emulated time is ahead of the wall clock. Returning
@@ -204,6 +214,7 @@ private:
     std::atomic<bool> any_posts_{false};
     void RunPosts();
     std::atomic<u64> shared_ticks_{0};
+    std::set<std::string, std::less<>> notices_;
     std::vector<std::function<void()>> at_shutdown_;
     u64 slice_start_ = 0;     // interpreter instruction count at the start of the current slice
     std::function<u64()> running_; // instruction count of the interpreter running a slice

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <map>
 #include <bit>
+#include <bitset>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -25,7 +26,16 @@
 
 namespace nexus::gpu {
 
+Exec Ctx::Gap(std::string what) {
+    left_out = gpu.LeaveOut(what);
+    if (left_out) return Exec::Done;
+    stop = std::move(what);
+    return Exec::Stop;
+}
+
+
 #include "gpu/method_tables.inc"
+#include "gpu/draw_texture.inc"
 
 namespace {
 
@@ -270,8 +280,12 @@ public:
                         if (carry_from_sub) return c.Gap("macro ADC after a subtraction (carry meaning not documented)");
                         const u64 s = u64{a} + b + carry; result = static_cast<u32>(s); carry = s >> 32; break;
                     }
-                    case 2: result = a - b; carry_from_sub = true; break;
-                    case 3: return c.Gap("macro SBB (borrow semantics not documented)");
+                    // SUB then SBB: the second takes one more off when the first borrowed (a 64-bit subtraction)
+                    case 2: result = a - b; carry = a < b; carry_from_sub = true; break;
+                    case 3: {
+                        if (!carry_from_sub) return c.Gap("macro SBB after an addition (carry meaning not documented)");
+                        const u64 s = u64{a} - b - carry; result = static_cast<u32>(s); carry = s >> 32 & 1; break;
+                    }
                     case 8: result = a ^ b; break;
                     case 9: result = a | b; break;
                     case 10: result = a & b; break;
@@ -347,7 +361,7 @@ public:
 bool ReadProgramCode(AddressSpace& as, u64 addr, u32 header_bytes, const ConstantBufferBinding* cbufs, std::vector<u8>& out, std::map<u32, u32>& constants, std::string& why) {
     shader::ConstantReader table = [&](u32 slot, u32 offset, u32& v) {
         offset &= 0xFFFF;
-        if (slot >= 18 || !cbufs[slot].valid || offset + 4 > cbufs[slot].size || !as.Read(cbufs[slot].address + offset, &v, 4)) return false;
+        if (slot >= 18 || !cbufs[slot].valid || offset + 4 > cbufs[slot].size || !cbufs[slot].Read(as, offset, &v, 4)) return false;
         constants[slot << 16 | offset] = v;
         return true;
     };
@@ -372,7 +386,7 @@ bool ReadProgramCached(ProgramCodeCache& cache, AddressSpace& as, u64 addr, u32 
         for (auto [at, v] : it->second.constants) {
             const ConstantBufferBinding& b = cbufs[at >> 16];
             u32 now = 0;
-            same = same && b.valid && (at & 0xFFFF) + 4 <= b.size && as.Read(b.address + (at & 0xFFFF), &now, 4) && now == v;
+            same = same && b.valid && (at & 0xFFFF) + 4 <= b.size && b.Read(as, at & 0xFFFF, &now, 4) && now == v;
         }
         if (same) { constants = it->second.constants; return true; }
     }
@@ -410,15 +424,38 @@ void TextureTypes(shader::StageInterface& iface, const shader::CompiledShader& s
 
 class Maxwell3D final : public Engine {
 public:
-    // Registers start at zero, except the sample masks (SET_SAMPLE_MASK_X*_Y*), which start with every
-    // sample on: a guest that never sets them expects its samples covered (deko3d and nouveau both
-    // write 0xFFFF at start-up; the hardware's own reset value is not documented).
-    // Rendering starts enabled for the same reason, and samples are counted.
+    // What a new channel's registers hold is not documented, and drivers count on some of it. Two sources: what
+    // deko3d (tested on the hardware) draws correctly without ever writing, and the values that games were found to
+    // count on, as the Lichii engine starts with (docs/stage2/RENDERER.md, "Start values"). Everything else is zero.
     Maxwell3D() {
-        for (u32 m = 0x0FBC; m < 0x0FCC; m += 4) regs_[m / 4] = shadow_[m / 4] = 0xFFFF;
-        // (sRGB targets are written encoded and polygon edges are edges: deko3d draws to sRGB targets without ever
-        // writing SET_SRGB_WRITE, and writes 1 to SET_EDGE_FLAG)
-        for (u32 m : {0x1558u, 0x1514u, 0x15B8u, 0x15E4u}) regs_[m / 4] = shadow_[m / 4] = 1;
+        const auto start = [this](u32 m, u32 v) { regs_[m / 4] = shadow_[m / 4] = v; };
+        const auto each = [&](u32 m, u32 stride, u32 n, u32 v) { for (u32 k = 0; k < n; ++k) start(m + k * stride, v); };
+        constexpr u32 one = 0x3F800000; // 1.0f
+        each(0x0FBC, 4, 4, 0xFFFF);  // SET_SAMPLE_MASK_X*_Y*: every sample
+        // rendering enabled, samples counted, sRGB targets written encoded, polygon edges are edges
+        for (u32 m : {0x1558u, 0x1514u, 0x15B8u, 0x15E4u}) start(m, 1);
+        // the rasteriser is on; each colour output has its own target; all components are written; the program chooses the layer
+        start(0x037C, 1);
+        start(0x0FAC, 1);
+        each(0x1A00, 4, 8, 0x1111);
+        start(0x15CC, 0x10000);
+        // blending: add, one, zero
+        for (u32 m : {0x1340u, 0x134Cu}) start(m, 1);
+        for (u32 m : {0x1344u, 0x1350u}) start(m, 2);
+        for (u32 m : {0x1348u, 0x1358u}) start(m, 1);
+        for (u32 k = 0; k < 8; ++k) for (u32 w = 0; w < 6; ++w) start(0x1E04 + 32 * k + 4 * w, w % 3 == 1 ? 2 : 1);
+        // stencil: keep, keep, keep, always, every bit; both faces have a state of their own
+        for (u32 m : {0x1384u, 0x1598u}) { each(m, 4, 3, 1); start(m + 12, 0x207); }
+        for (u32 m : {0x1398u, 0x139Cu, 0x0F58u, 0x0F5Cu}) start(m, 0xFFFFFFFF);
+        start(0x1594, 1);
+        start(0x130C, 0x207);        // SET_DEPTH_FUNC: always
+        start(0x191C, 0x900);        // front faces clockwise, back faces culled (once culling is on)
+        start(0x1920, 0x405);
+        for (u32 m : {0x0DACu, 0x0DB0u}) start(m, 0x1B02); // polygons filled
+        for (u32 m : {0x1518u, 0x13B0u, 0x13B4u}) start(m, one); // points and lines one pixel wide
+        each(0x0C0C, 16, 16, one);   // SET_VIEWPORT_CLIP_MAX_Z (MIN_Z is 0)
+        each(0x0A18, 32, 16, 0x6420); // SET_VIEWPORT_COORDINATE_SWIZZLE: x, y, z, w
+        each(0x1160, 4, 32, 1u << 6); // SET_VERTEX_ATTRIBUTE SOURCE INACTIVE: constants
     }
     u32 Class() const override { return 0xB197; }
 
@@ -446,6 +483,7 @@ public:
 
 private:
     inline static const std::vector<Plain> kPlain = PlainMethods(0xB197);
+    std::bitset<0x4000 / 4> unnamed_; // told already
 
     // Instances of one draw arrive as draws of their own (BEGIN_INSTANCE_ID, usually from a macro's loop). A
     // draw of instance 0 is held back until something else happens; the same draw with the next instance number,
@@ -478,6 +516,11 @@ private:
     Exec Draw(u32 topology, u32 first, u32 count, Ctx& c, u32 index_size, const std::vector<u32>* inline_indices, u32 instance, u32 instances) {
         bool on;
         if (const Exec e = RenderEnabled(regs_, 0x1550, 0x1944, c, on); e != Exec::Done || !on) return e;
+        if (regs_[0x1948 / 4] & 1) { // SET_PRIMITIVE_TOPOLOGY_CONTROL: the topology comes from SET_PRIMITIVE_TOPOLOGY
+            u32 other;
+            if (!SeparateTopology(regs_[0x1970 / 4] & 0xFFFF, topology, other)) return c.Gap("draw: SET_PRIMITIVE_TOPOLOGY " + Hex(regs_[0x1970 / 4]));
+            topology = other;
+        }
         DrawCall d;
         d.topology = topology;
         d.first_vertex = first;
@@ -580,6 +623,15 @@ private:
                 iface.ignore_layer = !Bits(regs_[0x15CC / 4], 16, 16); // SET_RT_LAYER: V_SELECTS_LAYER
                 iface.clip_planes = static_cast<u8>(regs_[0x1510 / 4]); // SET_USER_CLIP_ENABLE
                 iface.position_swizzle = PositionSwizzle(regs_.data(), 0);
+                if (!(regs_[0x192C / 4] & 1)) { // SET_VIEWPORT_SCALE_OFFSET
+                    const WindowSize size = SizeOfWindow(regs_.data());
+                    iface.window_width = static_cast<u16>(size.width);
+                    iface.window_height = static_cast<u16>(size.height);
+                }
+                // SET_VIEWPORT_CLIP_CONTROL: no clipping in z, and the depth clamped (PIXEL_MIN_Z 3, PIXEL_MAX_Z 4) at one plane only
+                const u32 clip = regs_[0x193C / 4], z_clip = Bits(clip, 13, 11);
+                if (z_clip != 3 && z_clip != 5 && Bits(clip, 3, 3) != Bits(clip, 4, 4))
+                    iface.clip_z = Bits(clip, 3, 3) ? shader::StageInterface::kClipFar : (regs_[0x0D7C / 4] & 1) || iface.window_width ? shader::StageInterface::kClipNear : shader::StageInterface::kClipNearW;
                 if (points) {
                     const float ps = std::bit_cast<float>(regs_[0x1518 / 4]);
                     if (!(ps > 0.0f) || ps > 2048.0f) return c.Gap("draw: point size (SET_POINT_SIZE) " + Hex(regs_[0x1518 / 4]));
@@ -587,6 +639,8 @@ private:
                     iface.point_size_program = regs_[0x1910 / 4] & 1;
                 }
             }
+            iface.y_negate = regs_[0x13AC / 4] & 1; // SET_WINDOW_ORIGIN MODE LOWER_LEFT: what a program reads as the Y direction
+            if (st.stage == shader::SpirvStage::Fragment && !(regs_[0x0FAC / 4] & 1) && (ct & 0xF) > 1) iface.color_broadcast = static_cast<u8>(std::min(ct & 0xF, 8u)); // SET_CT_MRT_ENABLE
             if (st.stage == shader::SpirvStage::Fragment) iface.point_origin_bottom = !Bits(regs_[0x1604 / 4], 2, 2); // SET_POINT_SPRITE_SELECT ORIGIN
             // tessellation state (SET_TESSELLATION_PARAMETERS) and the geometry input primitive
             const u32 tp = regs_[0x320 / 4];
@@ -623,6 +677,95 @@ private:
         if (!d.stages[1].enabled) return c.Gap("draw without a vertex program");
         if (!c.gpu.renderer) return c.Gap("draw: shaders compiled (" + summary + "), but no renderer is attached yet (GPU step E)");
         if (std::string e = c.gpu.renderer->Draw(d, c.as); !e.empty()) return c.Gap("draw: " + e);
+        return Exec::Done;
+    }
+    // SET_PRIMITIVE_TOPOLOGY's numbers (clb197.h) as BEGIN's; 0, never set, leaves BEGIN's.
+    static bool SeparateTopology(u32 v, u32 begin, u32& out) {
+        static constexpr u8 kPlainList[6] = {0, 0, 1, 3, 4, 5};              // POINTLIST, LINELIST, LINESTRIP, TRIANGLELIST, TRIANGLESTRIP
+        if (v == 0) { out = begin; return true; }
+        if (v <= 5) { out = kPlainList[v]; return true; }
+        if (v >= 0xA && v <= 0xE) { out = v; return true; }                  // with adjacency, patches
+        switch (v) { // LEGACY_*
+        case 0x1001: out = 0; return true;
+        case 0x1002: case 0x100F: out = 1; return true;
+        case 0x1010: case 0x1011: out = 3; return true;
+        case 0x1003: case 0x1012: out = 4; return true;
+        case 0x1013: case 0x1014: out = 5; return true;
+        case 0x1015: case 0x1016: case 0x1017: out = 6; return true;
+        default: return false;
+        }
+    }
+    // A texture drawn as a rectangle without the guest's programs (0x1080..0x10AC, which clb197.h leaves out: what the
+    // registers hold is taken from the Lichii engine; the effect is OpenGL's GL_NV_draw_texture). X0, Y0, WIDTH, HEIGHT
+    // of the rectangle in 1/4096 pixels; texels for each pixel in x and y, 32.32; sampler and texture header; the first
+    // texel's X, Y in 1/4096. Writing the last draws. Blending, the write mask and the scissor apply; depth and stencil
+    // tests and culling are left out.
+    Exec DrawTexture(Ctx& c) {
+        bool on;
+        if (const Exec e = RenderEnabled(regs_, 0x1550, 0x1944, c, on); e != Exec::Done || !on) return e;
+        if (!c.gpu.renderer) return c.Gap("DRAW_TEXTURE: no renderer is attached yet (GPU step E)");
+        const auto fixed = [&](u32 m) { return static_cast<double>(static_cast<i32>(regs_[m / 4])) / 4096.0; };
+        const auto step = [&](u32 m) { return static_cast<double>(static_cast<i64>(u64{regs_[m / 4 + 1]} << 32 | regs_[m / 4])) / 4294967296.0; };
+        const double x0 = fixed(0x1080), w = fixed(0x1088), h = fixed(0x108C);
+        const WindowRows rows(regs_.data());
+        const double y0 = rows.lower_left ? rows.height - fixed(0x1084) : fixed(0x1084); // the picture's row
+        const u32 texture = regs_[0x10A4 / 4], sampler = regs_[0x10A0 / 4];
+        u32 tic[8];
+        const u64 pool = (u64{regs_[0x1574 / 4] & 0xFF} << 32) | regs_[0x1578 / 4];
+        if (texture > (regs_[0x157C / 4] & 0x3FFFFF) || !c.as.Read(pool + u64{texture} * 32, tic, 32)) return c.Gap("GPU channel error: DRAW_TEXTURE with texture header " + std::to_string(texture));
+        const TextureHeader header = DecodeTic(tic);
+        const double tw = header.normalized_coords ? header.width : 1.0, th = header.normalized_coords ? header.height : 1.0;
+        const double u0 = fixed(0x10A8), v0 = fixed(0x10AC), u1 = u0 + step(0x1090) * w, v1 = v0 + step(0x1098) * h;
+        const WindowSize window = SizeOfWindow(regs_.data());
+        const float ww = static_cast<float>(window.width), wh = static_cast<float>(window.height);
+        auto corners = std::make_shared<std::vector<u32>>(); // of a triangle strip: position, then coordinates
+        for (u32 k = 0; k < 4; ++k) {
+            const double x = k & 1 ? x0 + w : x0, y = k & 2 ? y0 + h : y0, row = rows.lower_left ? rows.height - y : y;
+            for (double v : {x / ww * 2 - 1, row / wh * 2 - 1, 0.0, 1.0, (k & 1 ? u1 : u0) / tw, (k & 2 ? v1 : v0) / th, 0.0, 1.0}) corners->push_back(std::bit_cast<u32>(static_cast<float>(v)));
+        }
+        std::vector<u32> regs(regs_.begin(), regs_.end()); // the state as it is, but for the parts that the rectangle replaces
+        const auto set = [&](u32 m, u32 v) { regs[m / 4] = v; };
+        const auto setf = [&](u32 m, float v) { regs[m / 4] = std::bit_cast<u32>(v); };
+        set(0x192C, 1); set(0x193C, 0); set(0x0D7C, 1); set(0x0A18, 0x6420);
+        setf(0x0A00, ww / 2); setf(0x0A04, wh / 2); setf(0x0A08, 1); setf(0x0A0C, ww / 2); setf(0x0A10, wh / 2); setf(0x0A14, 0);
+        for (u32 m : {0x12CCu, 0x1380u, 0x1918u, 0x0744u, 0x12ECu, 0x1510u, 0x1148u, 0x19BCu, 0x0DC0u, 0x0DC4u, 0x0DC8u}) set(m, 0); // depth and stencil test, culling, feedback, alpha test, clip planes, conservative raster, depth bounds, polygon offset
+        set(0x037C, 1); set(0x0DAC, 0x1B02); set(0x0DB0, 0x1B02);
+        for (u32 k = 0; k < 16; ++k) set(0x1C00 + 16 * k, 0);
+        for (u32 k = 0; k < 32; ++k) set(0x1160 + 4 * k, 1u << 6);
+        set(0x2608, 2);
+        auto handle = std::make_shared<std::vector<u32>>(std::initializer_list<u32>{0, 0, 0, (texture & 0xFFFFF) | sampler << 20});
+        DrawCall d;
+        d.topology = 5;
+        d.vertex_count = 4;
+        d.instance_count = 1;
+        d.regs = regs.data();
+        if (!c.gpu.shader_cache) c.gpu.shader_cache = std::make_shared<shader::ShaderCache>();
+        const auto program = [&](u32 j, shader::SpirvStage stage, const u32* words, size_t bytes, shader::StageInterface iface, u32 slot, std::shared_ptr<const std::vector<u32>> data) {
+            DrawStage& st = d.stages[j];
+            st.enabled = true;
+            st.stage = stage;
+            st.binding_group = j == 5 ? 4 : 0;
+            st.cbufs[slot] = {true, 0, static_cast<u32>(data->size() * 4), data};
+            iface.cbuf_binding_base = j * 18;
+            iface.texture_binding_base = 6 * 18 + j * kStageTextures;
+            iface.global_table_binding = 6 * 18 + 6 * kStageTextures + j;
+            iface.image_binding = 6 * 18 + 6 * kStageTextures + 6 + j;
+            const std::vector<u8> guest(reinterpret_cast<const u8*>(words), reinterpret_cast<const u8*>(words) + bytes);
+            st.shader = c.gpu.shader_cache->Get(stage, guest, iface);
+            if (!st.shader->Ok()) return false;
+            TextureTypes(iface, *st.shader, regs.data(), st.cbufs.data(), c.as, -1);
+            if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty()) st.shader = c.gpu.shader_cache->Get(stage, guest, iface);
+            return st.shader->Ok();
+        };
+        shader::StageInterface vertex, pixel;
+        vertex.ignore_layer = true;
+        const u32 ct = regs_[0x121C / 4];
+        static const shader::AttrType kKind[3] = {shader::AttrType::Float, shader::AttrType::Sint, shader::AttrType::Uint};
+        for (u32 k = 0; k < 8; ++k) pixel.color_output[k] = kKind[static_cast<int>(ColorFormat(regs_[(0x0810 + (ct >> (4 + 3 * k) & 7) * 64) / 4] & 0xFF).kind)];
+        if ((ct & 0xF) > 1) pixel.color_broadcast = static_cast<u8>(std::min(ct & 0xF, 8u));
+        if (!program(1, shader::SpirvStage::Vertex, kRectVertex, sizeof kRectVertex, vertex, 1, corners) || !program(5, shader::SpirvStage::Fragment, kRectPixel, sizeof kRectPixel, pixel, 2, handle))
+            return c.Gap("DRAW_TEXTURE: " + (d.stages[5].shader ? d.stages[5].shader : d.stages[1].shader)->error);
+        if (std::string e = c.gpu.renderer->Draw(d, c.as); !e.empty()) return c.Gap("DRAW_TEXTURE: " + e);
         return Exec::Done;
     }
     // Whether blending into colour target 0 uses the pixel program's second colour (SRC1 factors).
@@ -757,6 +900,7 @@ private:
             ranges_.push_back({0, v > start ? (v - start) / stride : 0, 0});
             return Exec::Done;
         }
+        case 0x10AC: return DrawTexture(c);
         case 0x1530: return ClearCounter(v, c);
         case 0x1B0C: return ReportSemaphore(v, c);     // SET_REPORT_SEMAPHORE_D
         case 0x19D0: {                                  // CLEAR_SURFACE
@@ -780,6 +924,10 @@ private:
             return Exec::Done;
         }
         if (i2m_.Handles(m)) return i2m_.Write(m, v, regs_, c);
+        if (kPlain[m / 4] == Plain::Unnamed && v && !(m >= 0x1080 && m < 0x10B0) && !unnamed_[m / 4]) { // (DrawTexture reads those)
+            unnamed_[m / 4] = true;
+            if (c.gpu.on_unknown) c.gpu.on_unknown("3D method " + Hex(m) + ", which the class header does not name, written with " + Hex(v) + ": kept, its effect is not known");
+        }
         if (kPlain[m / 4] != Plain::Acts) return Exec::Done; // (a register the header does not name: recorded)
         const char* name = MethodNameOf(0xB197, m);
         return c.Gap(std::string("3D method ") + name + " (" + Hex(m) + "): drawing and the other 3D operations need the renderer");
@@ -789,14 +937,16 @@ private:
     // with the value and mask in SET_MME_SHADOW_SCRATCH(1) and (2), and sets SET_MME_SHADOW_SCRATCH(0) to 1
     // when it is done (deko3d's WriteHardwareReg macro waits for that). Registers deko3d's queue set-up
     // writes are accepted: they tune the hardware (their meaning is not documented) or are what NEXUS does
-    // anyway. Any other one is refused by number.
+    // anyway. Any other one is told by number and kept.
     Exec WriteHardwareRegister(u32 address, Ctx& c) {
         const u32 value = shadow_[0x3404 / 4], mask = shadow_[0x3408 / 4];
         switch (address) {
         case 0x418800: // bits 24:23: how far conservative rasterisation dilates (dkCmdBufBindRasterizerState's caller)
         case 0x404468: case 0x419A04: case 0x419A08: case 0x419F78:
         case 0x418E40: case 0x418E44: case 0x418E58: case 0x418E5C: case 0x418E60: case 0x418E64: case 0x418E68: case 0x418E6C: break;
-        default: return c.Gap("hardware register " + Hex(address) + " written through the graphics firmware (SET_FALCON04), value " + Hex(value) + ", mask " + Hex(mask));
+        default: // (the Lichii engine ignores every one of them, and games run)
+            if (!hardware_.count(address) && c.gpu.on_unknown)
+                c.gpu.on_unknown("hardware register " + Hex(address) + " written through the graphics firmware (SET_FALCON04), value " + Hex(value) + ", mask " + Hex(mask) + ": kept, its effect is not known");
         }
         u32& r = hardware_[address];
         r = (r & ~mask) | (value & mask);
@@ -1070,7 +1220,7 @@ private:
         const auto large = [](i64 v) { return v >= (i64{1} << 48) || v <= -(i64{1} << 48); };
         if (large(dudx) || large(dvdy) || large(su) || large(sv)) return c.Gap("2D copy with a step or an origin of 65536 pixels or more");
         Surf src, dst;
-        if (!Read(src, false, c) || !Read(dst, true, c)) return Exec::Stop;
+        if (!Read(src, false, c) || !Read(dst, true, c)) return c.left_out ? Exec::Done : Exec::Stop;
         if (!src.width || !src.height) return c.Gap("2D copy from an empty surface");
         const u32 dx0 = R(0x8B0), dy0 = R(0x8B4), w = R(0x8B8), h = R(0x8BC);
         u64 x0 = dx0, y0 = dy0, x1 = u64{dx0} + w, y1 = u64{dy0} + h;
@@ -1237,8 +1387,8 @@ private:
             dst.base = (u64{R(0x408) & 0xFF} << 32) | R(0x40C);
             src.pitch_bytes = R(0x410);
             dst.pitch_bytes = R(0x414);
-            if (!Bits(v, 7, 7) && !BlockSurface(src, R(0x728), R(0x72C), R(0x730), R(0x734), R(0x738), R(0x73C), src_unit, c)) return Exec::Stop;
-            if (!Bits(v, 8, 8) && !BlockSurface(dst, R(0x70C), R(0x710), R(0x714), R(0x718), R(0x71C), R(0x720), dst_unit, c)) return Exec::Stop;
+            if (!Bits(v, 7, 7) && !BlockSurface(src, R(0x728), R(0x72C), R(0x730), R(0x734), R(0x738), R(0x73C), src_unit, c)) return c.left_out ? Exec::Done : Exec::Stop;
+            if (!Bits(v, 8, 8) && !BlockSurface(dst, R(0x70C), R(0x710), R(0x714), R(0x718), R(0x71C), R(0x720), dst_unit, c)) return c.left_out ? Exec::Done : Exec::Stop;
             if (!multi && (!src.pitch || !dst.pitch)) return c.Gap("single-line copy with a block-linear surface");
             if (u64{count} * std::max(src_unit, dst_unit) * lines > (1ull << 30)) return c.Gap("a copy of more than 1 GiB");
             // block-linear sides are read and written as a whole, the lines between them one after the other

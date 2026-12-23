@@ -196,6 +196,8 @@ type EngineRequest struct {
 	Kbm *kbmRequest `json:"kbm,omitempty"`
 	// Dialogs: NEXUS shows the console's keyboard and error messages (DialogHost)
 	Dialogs bool `json:"dialogs,omitempty"`
+	// KeepGoing (independent engine): past what the engine does not have, each told once (Missing)
+	KeepGoing bool `json:"keepGoing,omitempty"`
 	// CapturePaddles (engine patch 0052): back buttons acting as the capture button
 	CapturePaddles []string `json:"capturePaddles,omitempty"`
 }
@@ -268,6 +270,9 @@ type EngineStatus struct {
 	FrameGen *FrameGenStatus `json:"frameGen,omitempty"`
 	// Dialog: the id of the console screen the game waits for (DialogHost), 0 when none
 	Dialog uint32 `json:"dialog,omitempty"`
+	// Missing: how many things the game asked for that the independent engine does not have, and the last one
+	Missing     int    `json:"missing,omitempty"`
+	MissingLast string `json:"missingLast,omitempty"`
 	// engine patch 0050: players and their controllers (nil from older engines)
 	Players *PlayersStatus `json:"players,omitempty"`
 	// engine patch 0053: the last frame times (ms, oldest first) and the 1% low frame rate

@@ -12,6 +12,11 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   window of their own, after NEXUS's loading screen. NEXUS Home, F11, screenshots and recording keys work
   as with the production engine. Checked with a small test program on Linux; Windows is built but not
   tried yet, and no real game has run.
+- **NEXUS's own engine can go on past what it does not have.** A new option for testing (Settings, NEXUS Engine; off by
+  default) lets a game continue where it would have stopped, and lists by name everything that was left out.
+- **NEXUS's own graphics starts from the state that games expect.** Games rely on settings that the console's graphics
+  driver never writes; NEXUS now begins with them. Pictures counted from the bottom, textures drawn without a shader,
+  64-bit numbers in shaders and several rarer drawing modes were added. Checked with test programs only.
 - **NEXUS's own engine plays the films in games** (H.264 and VP9, the formats of the console's video decoder). The
   decoders were checked byte for byte against ffmpeg and libvpx with films made for the purpose. No game has played one yet.
 - **NEXUS's own graphics does far less work per frame.** A test frame with 1,000 draws takes 58 ms instead of 192 ms

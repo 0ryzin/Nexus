@@ -215,18 +215,21 @@ std::string SurfaceSet::Read(const u32* regs, bool all_colors, const std::vector
     std::vector<u32> pos = positions;
     if (all_colors && pos.empty())
         for (u32 k = 0; k < count; ++k) pos.push_back(k);
-    if (pos.size() > 1 && !(reg(0x0FAC) & 1)) return "several colour targets with SET_CT_MRT_ENABLE false are not supported yet";
+    locations = static_cast<u32>(pos.size());
     width = ~0u;
     height = ~0u;
     layers = ~0u;
-    for (u32 k : pos) {
+    for (u32 at = 0; at < pos.size(); ++at) {
+        const u32 k = pos[at];
         if (k >= count) return "colour target position " + std::to_string(k) + " past SET_CT_SELECT's count " + std::to_string(count);
         ColorSurface t;
+        t.location = at;
         t.index = (ct >> (4 + 3 * k)) & 7;
         const u32 base = 0x0800 + t.index * 64;
         t.address = (u64{reg(base) & 0xFF} << 32) | reg(base + 4);
         const u32 w = reg(base + 8) & 0x0FFFFFFF, h = reg(base + 0xC) & 0x1FFFF;
         t.nv_format = reg(base + 0x10) & 0xFF;
+        if (!t.nv_format) continue; // SET_COLOR_TARGET_FORMAT V_DISABLED: what is written there goes nowhere
         const u32 mem = reg(base + 0x14);
         const ColorFormatInfo info = ColorFormat(t.nv_format);
         t.format = ColorTargetFormat(t.nv_format);
@@ -301,7 +304,12 @@ std::string SurfaceSet::Read(const u32* regs, bool all_colors, const std::vector
                                        z.address, z.bl, z.layers); !e.empty()) return e;
         layers = std::min(layers, z.layers.count);
     }
-    if (colors.empty() && !has_depth) return "no render targets";
+    if (colors.empty() && !has_depth) { // no targets: the programs run for the window (what they store, what is counted)
+        const u32 h = reg(0x0FF4), v = reg(0x0FF8), most = std::min(dev_.caps().limits.framebuffer_width, dev_.caps().limits.framebuffer_height);
+        width = std::clamp((h & 0xFFFF) + (h >> 16), 1u, most);
+        height = std::clamp((v & 0xFFFF) + (v >> 16), 1u, most);
+        layers = 1;
+    }
     SelectLayers(0, layers);
     return {};
 }

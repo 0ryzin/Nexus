@@ -752,6 +752,15 @@ public:
                         s->kernel->SignalEvent(*e.event);
                     }
             };
+            const auto tell = [k, thread = s_->thread](const std::string& what) {
+                if (thread) k->Post([k, what] { k->Notice(what); });
+                else k->Notice(what);
+            };
+            s_->gpu->on_unknown = tell;
+            if (k->keep_going()) s_->gpu->on_refusal = [tell, last = std::string()](const std::string& what) mutable { // (often the same one, draw after draw)
+                if (last != what) tell(last = what);
+                return true;
+            };
             if (s_->thread) {
                 s_->gpu->StartThread([k](std::function<void()> f) { k->Post(std::move(f)); }, [k](bool on) { k->host_work += on ? 1 : -1; });
                 k->AtShutdown([g = s_->gpu] { g->StopThread(); });
@@ -811,12 +820,8 @@ private:
     void VideoEngines(kernel::Kernel& k) {
         if (s_->host1x) return;
         s_->host1x = std::make_shared<video::Host1x>(s_->gpu);
-        auto told = std::make_shared<std::vector<std::string>>(); // each thing once
-        const auto tell = [&k, told](const std::string& m) {
-            if (told->size() < 100 && std::find(told->begin(), told->end(), m) == told->end()) { told->push_back(m); k.Notice(m); }
-        };
-        if (!s_->thread) { s_->host1x->report = tell; return; }
-        s_->host1x->report = [&k, tell](const std::string& m) { k.Post([tell, m] { tell(m); }); };
+        if (!s_->thread) { s_->host1x->report = [&k](const std::string& m) { k.Notice(m); }; return; }
+        s_->host1x->report = [&k](const std::string& m) { k.Post([&k, m] { k.Notice(m); }); };
         s_->host1x->Start([&k](bool on) { k.host_work += on ? 1 : -1; });
         k.AtShutdown([h = std::weak_ptr<video::Host1x>(s_->host1x)] { if (auto p = h.lock()) p->Stop(); });
     }

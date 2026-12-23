@@ -154,6 +154,7 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     want.geometryShader = c.geometry = h.geometryShader;
     want.tessellationShader = c.tessellation = h.tessellationShader;
     want.shaderInt64 = c.int64 = h.shaderInt64;
+    want.shaderFloat64 = c.float64 = h.shaderFloat64;
     want.shaderImageGatherExtended = c.image_gather_extended = h.shaderImageGatherExtended;
     want.imageCubeArray = c.image_cube_array = h.imageCubeArray;
     want.independentBlend = c.independent_blend = h.independentBlend;

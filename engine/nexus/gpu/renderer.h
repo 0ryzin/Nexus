@@ -4,7 +4,9 @@
 // renderer (GPU step E) implements it; tests implement it to observe draws. Original NEXUS code.
 #pragma once
 
+#include <algorithm>
 #include <mutex>
+#include <utility>
 #include <atomic>
 #include <array>
 #include <memory>
@@ -23,6 +25,9 @@ struct ConstantBufferBinding {
     bool valid = false;
     u64 address = 0; // GPU virtual address
     u32 size = 0;    // bytes
+    std::shared_ptr<const std::vector<u32>> host; // NEXUS's own data instead of guest memory (Maxwell3D::DrawTexture)
+    // n bytes from `offset` on, which the caller has checked against the size. False: unmapped memory.
+    bool Read(AddressSpace& as, u32 offset, void* to, size_t n) const;
 };
 
 struct DrawStage {
@@ -112,6 +117,27 @@ private:
 inline u16 PositionSwizzle(const u32* regs, u32 n) {
     const u32 s = regs[(0x0A18 + 32 * n) / 4] & 0x7777;
     return static_cast<u16>((s ? s : 0x6420u) ^ (regs[(0x0A00 + 32 * n) / 4] >> 31));
+}
+
+// SET_WINDOW_ORIGIN MODE LOWER_LEFT: window rows count upwards from the bottom of the surface clip, so row y is the
+// picture's row height - y. That viewports, scissors and clears follow it is taken from what the Lichii renderer does
+// with games (docs/stage2/RENDERER.md, "Window origin").
+struct WindowRows {
+    explicit WindowRows(const u32* regs) : lower_left(regs[0x13AC / 4] & 1), height(static_cast<int>((regs[0x0FF8 / 4] & 0xFFFF) + (regs[0x0FF8 / 4] >> 16))) {}
+    bool lower_left;
+    int height;
+    std::pair<int, int> Range(u32 from, u32 to) const { // rows from .. to - 1, as the picture has them
+        const int a = static_cast<int>(from), b = static_cast<int>(to);
+        return lower_left ? std::pair(height - b, height - a) : std::pair(a, b);
+    }
+};
+// The window that positions are pixels of when the viewport transform is off: the surface clip, or the first
+// colour target where none is set.
+struct WindowSize { u32 width, height; };
+inline WindowSize SizeOfWindow(const u32* regs) {
+    const u32 w = regs[0x0FF4 / 4] >> 16, h = regs[0x0FF8 / 4] >> 16;
+    if (w && h) return {w, h};
+    return {std::max(regs[0x0808 / 4] & 0xFFFF, 1u), std::max(regs[0x080C / 4] & 0xFFFF, 1u)};
 }
 
 class Renderer {

@@ -625,6 +625,31 @@ int main() {
             CHECK(all_depth(r, control == 0x101A ? 1.0f : 0.75f) == 0, "depth beyond the far plane with %x: %s", control, control == 0x101A ? "clamped to 1" : "clipped");
         }
     }
+    { // 15d: depth clamped at one plane only (XY clip, one of the clamps): beyond the other nothing is drawn
+        const BlockLinear zl{kW * 4, kH, 1, 0, 0};
+        for (int w_range = 0; w_range < 2; ++w_range)
+            for (const auto [control, z, want] : {std::tuple(0x100Au, 1.5f, -1.0f), {0x100Au, -1.5f, 0.0f}, {0x1012u, 1.5f, 1.0f}, {0x1012u, -1.5f, -1.0f}, {0x100Au, 0.5f, 0.5f}}) {
+                if (w_range && !dev->caps().depth_clip_control) continue;
+                Rig r(&renderer);
+                r.Setup(colours, 1.0f, z);
+                r.Inc(0x121C, {0});
+                r.Depth(0x0A, kDepth);
+                r.Inc(0x12CC, {1});
+                r.Inc(0x12E8, {1});
+                r.Inc(0x193C, {control});
+                if (w_range) { r.Inc(0x0D7C, {0}); r.Inc(0x0A08, {Fb(0.5f)}); r.Inc(0x0A14, {Fb(0.5f)}); }
+                r.ClearValues(0, 0, 0, 0, 0.75f, 0);
+                r.Inc(0x10F8, {0});
+                r.Inc(0x19D0, {0x01});
+                r.Inc(0x130C, {0x207});
+                r.Draw();
+                CHECK(r.Submit(gap), "one-sided depth clamp %x: %s", control, gap.c_str());
+                float d = 0;
+                r.Get(kDepth + zl.Offset(5 * 4, 5), &d, 4);
+                const float expect = want < 0 ? 0.75f : w_range && z == 0.5f ? 0.75f : want;
+                CHECK(std::fabs(d - expect) < 1e-6f, "one-sided depth clamp %x, z %g%s: %g, not %g", control, z, w_range ? " in -w..w" : "", d, expect);
+            }
+    }
     for (const u32 zfmt : {0x16u, 0x0Au, 0x19u}) { // 15: S8Z24, ZF32 and ZF32_X24S8 depth targets: clear, a passing and a failing draw
         Rig r(&renderer);
         r.Setup(colours, 0.25f, 0.5f);
@@ -764,7 +789,165 @@ int main() {
         CHECK(drawn(0x901, 0x405, 0, true) == all, "facing: a negative viewport Y scale reverses the winding (drawn)");
         CHECK(drawn(0x901, 0x405, 0x10, false) == all, "facing: SET_WINDOW_ORIGIN FLIP_Y reverses the winding (drawn)");
         CHECK(drawn(0x900, 0x405, 0x10, false) == 0, "facing: FLIP_Y with CW front: culled");
-        CHECK(drawn(0x900, 0x405, 1, false) == -1 && gap.find("lower-left") != std::string::npos, "facing: the lower-left window origin refused: %s", gap.c_str());
+        CHECK(drawn(0x900, 0x405, 1, false) == 0 && drawn(0x901, 0x405, 1, false) == all, "facing: the lower-left origin turns the picture over, and the winding with it: %s", gap.c_str());
+    }
+    { // 17c: SET_WINDOW_ORIGIN LOWER_LEFT: viewports, scissors and clear areas count rows from the bottom of the surface clip
+        Rig r(&renderer);
+        r.Setup(colours, 1.0f);
+        r.Target(0xD5, true, kW * 4);
+        std::vector<u8> px(kW * kH * 4);
+        auto rows = [&] { // which rows have something in them: the first and the last, -1 for none
+            r.Get(kTarget, px.data(), px.size());
+            int first = -1, last = -1;
+            for (int y = 0; y < int(kH); ++y) for (u32 x = 0; x < kW; ++x) if (px[(u32(y) * kW + x) * 4 + 3]) { if (first < 0) first = y; last = y; }
+            return std::pair(first, last);
+        };
+        auto wipe = [&] { std::fill(px.begin(), px.end(), u8{0}); r.Put(kTarget, px.data(), px.size()); };
+        r.Inc(0x13AC, {1});
+        r.Inc(0x0E00, {1, kW << 16, 10u << 16 | 2});                     // SET_SCISSOR 0: rows 2 to 9 from the bottom
+        wipe(); r.Draw();
+        CHECK(r.Submit(gap), "lower-left origin: %s", gap.c_str());
+        auto got = rows();
+        CHECK(got == std::pair(int(kH) - 10, int(kH) - 3), "lower-left scissor: rows %d to %d", got.first, got.second);
+        r.Inc(0x0E00, {0});
+        // a viewport over the bottom 8 rows: 8 high, its centre at 4 (the triangle is the lower left half of it, and beyond)
+        r.Inc(0x0A00, {Fb(kW / 2.0f), Fb(4.0f), Fb(1.0f), Fb(kW / 2.0f), Fb(4.0f), Fb(0.0f)});
+        wipe(); r.Draw();
+        CHECK(r.Submit(gap), "lower-left viewport: %s", gap.c_str());
+        got = rows();
+        CHECK(got == std::pair(int(kH) - 8, int(kH) - 1), "lower-left viewport: rows %d to %d", got.first, got.second);
+        r.Inc(0x0D6C, {kW << 16, 5u << 16 | 1});                         // SET_CLEAR_RECT: rows 1 to 4 from the bottom
+        r.ClearValues(1, 1, 1, 1, 1.0f, 0);
+        r.Inc(0x10F8, {0x10});
+        wipe(); r.Inc(0x19D0, {0x3C});
+        CHECK(r.Submit(gap), "lower-left clear: %s", gap.c_str());
+        got = rows();
+        CHECK(got == std::pair(int(kH) - 5, int(kH) - 2), "lower-left clear: rows %d to %d", got.first, got.second);
+    }
+    { // 17d: the viewport transform off (SET_VIEWPORT_SCALE_OFFSET 0): the positions are pixels
+        Rig r(&renderer);
+        r.Setup(colours, 1.0f);
+        r.Target(0xD5, true, kW * 4);
+        const float pos[3][2] = {{8, 4}, {24, 4}, {8, 20}};
+        for (int i = 0; i < 3; ++i) r.Put(kVerts + 32 * u64(i), pos[i], 8);
+        r.Inc(0x192C, {0});
+        r.Inc(0x0A00, {Fb(1.0f), Fb(1.0f), Fb(1.0f), Fb(1.0f), Fb(1.0f), Fb(0.0f)}); // (not used)
+        r.Draw();
+        CHECK(r.Submit(gap), "no viewport transform: %s", gap.c_str());
+        std::vector<u8> px(kW * kH * 4);
+        r.Get(kTarget, px.data(), px.size());
+        int n = 0, outside = 0;
+        for (u32 y = 0; y < kH; ++y) for (u32 x = 0; x < kW; ++x) if (px[(y * kW + x) * 4 + 3]) { ++n; outside += x < 8 || y < 4 || x + y >= 28; }
+        CHECK(n >= 120 && n <= 136 && !outside, "no viewport transform: %d pixels, %d outside the triangle", n, outside);
+    }
+    { // 17e: several targets: one that is off (format 0), the second output's own, all with output 0 (SET_CT_MRT_ENABLE
+      // off), a clear by position in a reordered list; and no target at all
+        const u64 second = kTarget + 0x4000, third = kTarget + 0x8000;
+        auto set = [&](Rig& r, u32 n, u64 at, u32 format) { r.Inc(0x0800 + 64 * n, {u32(at >> 32), u32(at), kW * 4, kH, format, 1u << 12}); };
+        auto pixel = [&](Rig& r, u64 at) { u32 v = 0; r.Get(at + (kW * 5 + 7) * 4, &v, 4); return v; };
+        Rig r(&renderer);
+        r.Setup(colours, 1.0f);
+        const auto ps = shader_programs::PixelTwoColours();
+        r.Put(kRegion + 0x400, ps.data(), ps.size());
+        std::vector<u8> zero(0xC000, 0);
+        r.Put(kTarget, zero.data(), zero.size());
+        set(r, 0, kTarget, 0); set(r, 1, second, 0xD5); set(r, 2, third, 0xD5);
+        r.Inc(0x121C, {2u | 0u << 4 | 1u << 7});                         // CT_SELECT: targets 0 and 1
+        r.Draw();
+        CHECK(r.Submit(gap), "a target that is off: %s", gap.c_str());
+        const u32 two = pixel(r, second);
+        CHECK(pixel(r, kTarget) == 0 && two != 0, "a target that is off: %08x, %08x", pixel(r, kTarget), two);
+        set(r, 0, kTarget, 0xD5);
+        r.Draw();
+        CHECK(r.Submit(gap), "two targets: %s", gap.c_str());
+        const u32 one = pixel(r, kTarget);
+        CHECK(one != two && pixel(r, second) == two, "two targets, two colours: %08x, %08x", one, pixel(r, second));
+        r.Inc(0x0FAC, {0});
+        r.Inc(0x121C, {3u | 0u << 4 | 1u << 7 | 2u << 10});
+        r.Draw();
+        CHECK(r.Submit(gap), "output 0 to every target: %s", gap.c_str());
+        CHECK(pixel(r, kTarget) == one && pixel(r, second) == one && pixel(r, third) == one, "output 0 to every target: %08x %08x %08x", pixel(r, kTarget), pixel(r, second), pixel(r, third));
+        r.Inc(0x0FAC, {1});
+        r.Inc(0x121C, {2u | 2u << 4 | 0u << 7});                         // position 1 is target 0
+        r.ClearValues(0, 0, 0, 0, 1.0f, 0);
+        r.Inc(0x10F8, {0});
+        r.Inc(0x19D0, {0x3C | 1u << 6});
+        CHECK(r.Submit(gap), "a clear by position: %s", gap.c_str());
+        CHECK(pixel(r, kTarget) == 0 && pixel(r, third) == one, "a clear by position: %08x %08x", pixel(r, kTarget), pixel(r, third));
+        r.Inc(0x121C, {0});                                              // nothing to draw to: the draw runs, its samples are counted
+        const u64 report = kGpu + 0xC8000;
+        r.Inc(0x1530, {1});                                              // CLEAR_REPORT_VALUE ZPASS_PIXEL_CNT
+        r.Draw();
+        r.Inc(0x1B00, {u32(report >> 32), u32(report), 0, 2u | 2u << 23});
+        CHECK(r.Submit(gap), "no targets: %s", gap.c_str());
+        u64 samples = 0;
+        r.Get(report, &samples, 8);
+        CHECK(samples == kW * kH, "no targets: %llu samples counted", static_cast<unsigned long long>(samples));
+    }
+    { // 17f: SET_PRIMITIVE_TOPOLOGY_CONTROL: the topology comes from SET_PRIMITIVE_TOPOLOGY, whatever BEGIN says
+        Rig r(&renderer);
+        r.Setup(colours, 1.0f);
+        r.Target(0xD5, true, kW * 4);
+        auto pixels = [&](u32 topology) {
+            std::vector<u8> px(kW * kH * 4, 0);
+            r.Put(kTarget, px.data(), px.size());
+            r.Inc(0x1948, {1});
+            r.Inc(0x1970, {topology});
+            r.Inc(0x1618, {0}); r.Inc(0xD74, {0}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0}); // three points
+            if (!r.Submit(gap)) return -1;
+            r.Get(kTarget, px.data(), px.size());
+            int n = 0;
+            for (u32 i = 0; i < kW * kH; ++i) n += px[i * 4 + 3] != 0;
+            return n;
+        };
+        const int all = int(kW * kH), list = pixels(4), legacy = pixels(0x1003), begin = pixels(0), points = pixels(1);
+        CHECK(list == all && legacy == all && begin <= 1 && points == begin, "a topology of its own: %d %d %d %d %s", list, legacy, begin, points, gap.c_str());
+        CHECK(pixels(0x77) == -1 && gap.find("SET_PRIMITIVE_TOPOLOGY 0x77") != std::string::npos, "an unknown one is refused: %s", gap.c_str());
+    }
+    { // 17g: DRAW_TEXTURE: a texture's rectangle without programs of the guest's, twice as large, blended, in either origin
+        Rig r(&renderer);
+        r.Setup(colours, 1.0f);
+        r.Target(0xD5, true, kW * 4);
+        u32 texels[4][16] = {};                                          // 4 x 4, pitch 64
+        for (u32 y = 0; y < 4; ++y) for (u32 x = 0; x < 4; ++x) texels[y][x] = 0xFF000000 | (x * 60) | (y * 60) << 8;
+        r.Put(kTexture, texels, sizeof texels);
+        const auto header = tic_tsc::Pitch(0x08, 2, kTexture, 4, 4, 64);
+        const auto nearest = tic_tsc::Sampler(1, 1, 1);
+        r.Put(kTicPool + 2 * 32, header.w, 32);
+        r.Put(kTscPool + 1 * 32, nearest.w, 32);
+        r.Inc(0x1574, {u32(kTicPool >> 32), u32(kTicPool), 7});
+        r.Inc(0x155C, {u32(kTscPool >> 32), u32(kTscPool), 7});
+        std::vector<u32> px(kW * kH);
+        auto rectangle = [&](int x, int y, int w, int h, int u, int v, int texels_for_a_pixel_shift) {
+            const u32 step = texels_for_a_pixel_shift ? 0x80000000u : 0u, whole = texels_for_a_pixel_shift ? 0 : 1;
+            std::fill(px.begin(), px.end(), 0u);
+            r.Put(kTarget, px.data(), px.size() * 4);
+            r.Inc(0x1080, {u32(x * 4096), u32(y * 4096), u32(w * 4096), u32(h * 4096), step, whole, step, whole, 1, 2, u32(u * 4096), u32(v * 4096)});
+            const bool ok = r.Submit(gap);
+            r.Get(kTarget, px.data(), px.size() * 4);
+            return ok;
+        };
+        auto wrong = [&](int x0, int y0, int w, int h, int u, int v, int shift, u32 alpha_and) {
+            int bad = 0;
+            for (int y = 0; y < int(kH); ++y) for (int x = 0; x < int(kW); ++x) {
+                const bool in = x >= x0 && x < x0 + w && y >= y0 && y < y0 + h;
+                const u32 tx = u32(u + ((x - x0) >> shift)), ty = u32(v + ((y - y0) >> shift));
+                bad += px[u32(y) * kW + u32(x)] != (in ? (0xFF000000 | (tx * 60) | (ty * 60) << 8) & alpha_and : 0u);
+            }
+            return bad;
+        };
+        CHECK(rectangle(10, 6, 8, 8, 0, 0, 1), "DRAW_TEXTURE: %s", gap.c_str());
+        CHECK(wrong(10, 6, 8, 8, 0, 0, 1, ~0u) == 0, "DRAW_TEXTURE, twice as large: %d wrong pixels (%08x)", wrong(10, 6, 8, 8, 0, 0, 1, ~0u), px[6 * kW + 10]);
+        CHECK(rectangle(3, 20, 2, 3, 1, 1, 0) && wrong(3, 20, 2, 3, 1, 1, 0, ~0u) == 0, "DRAW_TEXTURE, a part of the texture: %s", gap.c_str());
+        r.Inc(0x1A00, {0x1001});                                         // SET_CT_WRITE: red and alpha
+        CHECK(rectangle(3, 20, 4, 4, 0, 0, 0) && wrong(3, 20, 4, 4, 0, 0, 0, 0xFF0000FF) == 0, "DRAW_TEXTURE with a write mask: %s", gap.c_str());
+        r.Inc(0x1A00, {0x1111});
+        r.Inc(0x13AC, {1});
+        CHECK(rectangle(3, 20, 4, 4, 0, 0, 0) && wrong(3, int(kH) - 20, 4, 4, 0, 0, 0, ~0u) == 0, "DRAW_TEXTURE, lower-left origin: %s", gap.c_str());
+        r.Draw();                                                        // the guest's own state is as it was
+        CHECK(r.Submit(gap), "a draw after DRAW_TEXTURE: %s", gap.c_str());
+        r.Get(kTarget, px.data(), px.size() * 4);
+        CHECK(px[0] != 0 && px[kW * kH - 1] != 0, "a draw after DRAW_TEXTURE: %08x %08x", px[0], px[kW * kH - 1]);
     }
     { // 17a: an unknown SET_FRONT_FACE value with culling on: refused (a stopped channel stays stopped, hence its own rig)
         Rig r(&renderer);

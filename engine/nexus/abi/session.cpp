@@ -79,6 +79,7 @@ bool Request::Parse(const JsonValue& o, Request& r) {
     r.screenshot_dir = o.Str("screenshotDir");
     r.screenshot_name = o.Str("screenshotName", "NEXUS");
     r.dialogs = o.Flag("dialogs");
+    r.keep_going = o.Flag("keepGoing");
     r.controller_type = o.Str("controllerType");
     if (const auto* c = o.Find("controllers")) r.pads.players = ParsePlayers(*c);
     if (const auto* b = o.Find("buttonMap"); b && b->type == JsonValue::Object)
@@ -209,6 +210,10 @@ std::string Session::StatusJson() {
     if (dialog_) w.Num("dialog", dialog_.load());
     if (!code_.empty()) w.Str("code", code_);
     if (!message_.empty()) w.Str("message", Short(message_, 900));
+    if (!missing_.empty()) {
+        w.Num("missing", static_cast<double>(missing_.size()));
+        w.Str("missingLast", Short(missing_.back(), 200));
+    }
     if (!notes_.empty()) w.Str("notes", Short(notes_, 500)); // files that could not be used
     if (!stage_.empty()) { w.Str("loadStage", stage_); w.Num("loadDone", stage_done_); w.Num("loadTotal", stage_total_); }
     if (shaders_) {
@@ -346,6 +351,28 @@ void Session::SaveShot(const std::vector<u8>& rgba, u32 width, u32 height) {
     ++shots_;
 }
 
+// Kept for the status and written to independent/reports/<title id>.txt in NEXUS's data: one line each, the last
+// session's only. Names of commands and formats, nothing of the game's own data.
+void Session::Missing(std::string_view what) {
+    std::vector<std::string> all;
+    char title[32];
+    {
+        std::lock_guard<std::mutex> g(m_);
+        missing_.emplace_back(what);
+        all = missing_;
+        std::snprintf(title, sizeof title, "%016llX", static_cast<unsigned long long>(program_id_));
+    }
+    std::error_code ec;
+    const std::filesystem::path dir = P(req_.data_dir) / "independent" / "reports";
+    std::filesystem::create_directories(dir, ec);
+    const std::string name = program_id_ ? title : S(P(req_.game).stem()); // (homebrew has no id)
+    std::ofstream f(dir / P(name + ".txt"), std::ios::trunc);
+    for (std::string& s : all) {
+        std::replace(s.begin(), s.end(), '\n', ' ');
+        f << s << '\n';
+    }
+}
+
 void Session::Run() {
     namespace fsys = std::filesystem;
     if (!req_.applet.empty()) return Fail("unsupported", "the independent engine does not run system applets (" + req_.applet + ")");
@@ -416,6 +443,7 @@ void Session::Run() {
     opt.renderer = renderer.get();
     opt.shader_cache = disk->shaders();
     opt.audio = audio_;
+    opt.keep_going = req_.keep_going;
     std::string present_error;
     opt.present = [&](const horizon::PresentedFrame& f) {
         if (std::string e = presenter->Present(horizon::ForDisplay(f, renderer.get()), opt.gpu_thread ? &renderer->lock : nullptr); !e.empty()) {
@@ -527,6 +555,7 @@ void Session::Run() {
             if (const std::string e = disk.Save(); !e.empty()) std::fprintf(stderr, "nexus engine: %s\n", e.c_str());
         }
     } saver{*disk, {}, {}};
+    rt.kernel().on_notice = [this](std::string_view s) { Missing(s); };
     SetState("running");
 
     // real time: emulated time may run ahead of the wall clock by at most 2 ms; when it falls
@@ -572,7 +601,10 @@ void Session::Run() {
         { std::lock_guard<std::mutex> l(m_); shown_error = present_error; }
         if (!shown_error.empty()) return Fail("present", shown_error);
         if (r.kind == kernel::RunResult::AllExited) break;
-        if (r.kind == kernel::RunResult::Stopped) return Fail("engine", r.message); // a NEXUS gap or a guest fault
+        if (r.kind == kernel::RunResult::Stopped) { // a NEXUS gap or a guest fault
+            Missing("(the game stopped here) " + r.message);
+            return Fail("engine", r.message);
+        }
         if (r.kind == kernel::RunResult::Deadlock) return Fail("deadlock", r.message);
         Loop();
         while (opt.core_threads && suspended_ && !stop_) {

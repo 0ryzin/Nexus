@@ -105,6 +105,15 @@ struct StageInterface {
     // Pixel programs: SET_PS_SATURATE, four bits for each colour output: 0 clamp what is written to a float target or a
     // normalised one, 1 to -1..1 instead of 0..1.
     u32 color_saturate = 0;
+    // The last program before rasterisation, with the viewport transform off (SET_VIEWPORT_SCALE_OFFSET): its positions
+    // are pixels of a window of this size, which it turns into clip coordinates. 0: the transform is on.
+    u16 window_width = 0, window_height = 0;
+    // The last program before rasterisation: clips itself at the near (kClipNear, or kClipNearW where the depth range
+    // starts at -w) or far plane with a clip distance of its own. For depth that is clamped at the other plane only.
+    u8 clip_z = 0;
+    static constexpr u8 kClipNear = 1, kClipFar = 2, kClipNearW = 3;
+    // Pixel programs: SET_CT_MRT_ENABLE off: colour output 0 goes to this many targets. 0: each output to its own.
+    u8 color_broadcast = 0;
 };
 // Vertex programs that read their vertex id (CompiledShader::reads_vertex_id) have a push constant at offset 0:
 // an int that is added to Vulkan's vertex index, which counts from the draw's first vertex or base vertex.

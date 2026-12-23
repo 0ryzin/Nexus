@@ -51,6 +51,7 @@ struct CompiledShader {
     bool reads_vertex_id = false;  // a vertex program reads its vertex id: it has the push constant of spirv.h
     bool reads_front_face = false; // a pixel program reads the front-face input (a[0x3FC])
     bool writes_layer = false, writes_viewport = false; // vertex, evaluation and geometry programs (a[0x64], a[0x68])
+    bool uses_float64 = false;
     bool uses_lanes = false, uses_shuffle = false, uses_quad = false; // subgroup features: lane masks (at most 32 lanes), shuffles, quad swaps
     bool uses_vote = false, interpolates_at_offset = false; // need device features (VOTE: subgroups; IPA at an offset)
     // Global memory: the constant-buffer base pointers the accesses were traced to (slot, offset of

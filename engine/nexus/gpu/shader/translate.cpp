@@ -131,7 +131,9 @@ public:
     bool RoundingDefault(unsigned lo) {
         static const char* names[] = {"", "round towards minus infinity", "round towards plus infinity", "round towards zero"};
         const u32 r = insn_.Bits(lo, 2);
-        return r == 0 ? true : Unsupported(std::string("rounding mode ") + names[r]);
+        // (Vulkan has no such mode for a single operation: the last bit can differ. The Lichii compiler does the same.)
+        if (r) p_.notes.push_back(std::string(OpName(insn_.op)) + " at " + Hex(offset_) + ": " + names[r] + " done as round to nearest");
+        return true;
     }
     u32 Logic(u32 bop, u32 a, u32 b) {
         const Opcode op = bop == 0 ? Opcode::LAnd : bop == 1 ? Opcode::LOr : Opcode::LXor;
@@ -203,6 +205,65 @@ public:
         const u32 a = FMod(Reg(insn_.ra), false, insn_.Bit(56));
         const u32 c = FMod(Reg(insn_.rd), false, insn_.Bit(57)); // the addend is the destination register
         SetReg(insn_.rd, Sat(Fma(a, ImmF(insn_.imm), c), insn_.Bit(55)));
+        return true;
+    }
+    // ---- doubles: pairs of registers (fields as the 32-bit instructions' of the same shape) ----
+    struct Pair { u32 lo, hi; };
+    Pair RegPair(u32 r) { return {U(RegAt(r, 0)), U(RegAt(r, 1))}; }
+    Pair CbufPair() { return {Cbuf(insn_.cbuf_index, insn_.cbuf_offset), Cbuf(insn_.cbuf_index, insn_.cbuf_offset + 4)}; }
+    Pair SrcB64(bool is_float) {
+        switch (insn_.form) {
+        case Form::Reg: return RegPair(insn_.rb);
+        case Form::Cbuf: case Form::RegCbuf: return CbufPair();
+        default: // the 20 bits of the immediate: a double's highest, or a signed integer
+            if (is_float) return {ImmU(0), ImmU(insn_.FloatImm())};
+            return {ImmU(insn_.imm), ImmU(static_cast<u32>(static_cast<i32>(insn_.imm) >> 31))};
+        }
+    }
+    Pair DMod(Pair v, bool abs, bool neg) {
+        if (abs) v.hi = U(Opcode::And, {v.hi, ImmU(0x7FFFFFFF)});
+        if (neg) v.hi = U(Opcode::Xor, {v.hi, ImmU(0x80000000)});
+        return v;
+    }
+    u32 Wide1(u32 op, std::initializer_list<u32> args, u32 high = 0) { return Emit(Opcode::Wide, Type::U32, args, op, high); }
+    Pair Wide2(u32 op, std::initializer_list<u32> args) { return {Wide1(op, args, 0), Wide1(op, args, 1)}; }
+    void SetPair(Pair v) { SetReg(insn_.rd, v.lo); if (insn_.rd < 254) SetReg(insn_.rd + 1, v.hi); }
+    bool Dadd() {
+        if (!RejectBit(47, "condition-code write") || !RoundingDefault(39)) return false;
+        const Pair a = DMod(RegPair(insn_.ra), insn_.Bit(46), insn_.Bit(48)), b = DMod(SrcB64(true), insn_.Bit(49), insn_.Bit(45));
+        SetPair(Wide2(W_FAdd, {a.lo, a.hi, b.lo, b.hi}));
+        return true;
+    }
+    bool Dmul() {
+        if (!RejectBit(47, "condition-code write") || !RoundingDefault(39)) return false;
+        const Pair a = RegPair(insn_.ra), b = DMod(SrcB64(true), false, insn_.Bit(48));
+        SetPair(Wide2(W_FMul, {a.lo, a.hi, b.lo, b.hi}));
+        return true;
+    }
+    bool Dfma() {
+        if (!RejectBit(47, "condition-code write") || !RoundingDefault(50)) return false;
+        const bool rc = insn_.form == Form::RegCbuf;
+        const Pair a = RegPair(insn_.ra), b = DMod(rc ? RegPair(insn_.Bits(39, 8)) : SrcB64(true), false, insn_.Bit(48));
+        const Pair c = DMod(rc ? CbufPair() : RegPair(insn_.Bits(39, 8)), false, insn_.Bit(49));
+        SetPair(Wide2(W_FFma, {a.lo, a.hi, b.lo, b.hi, c.lo, c.hi}));
+        return true;
+    }
+    bool Dmnmx() {
+        if (!RejectBit(47, "condition-code write")) return false;
+        const Pair a = DMod(RegPair(insn_.ra), insn_.Bit(46), insn_.Bit(48)), b = DMod(SrcB64(true), insn_.Bit(49), insn_.Bit(45));
+        const u32 min = Pred(insn_.Bits(39, 3), insn_.Bit(42));
+        const Pair lo = Wide2(W_FMin, {a.lo, a.hi, b.lo, b.hi}), hi = Wide2(W_FMax, {a.lo, a.hi, b.lo, b.hi});
+        SetPair({Sel(min, lo.lo, hi.lo), Sel(min, lo.hi, hi.hi)});
+        return true;
+    }
+    bool Dcmp(bool to_register) { // DSET, DSETP
+        const u32 bop = insn_.Bits(45, 2);
+        if (bop == 3) return Unsupported("combining operation 3");
+        if (to_register && !RejectBit(47, "condition-code write")) return false;
+        const Pair a = DMod(RegPair(insn_.ra), insn_.Bit(to_register ? 54 : 7), insn_.Bit(43)), b = DMod(SrcB64(true), insn_.Bit(44), insn_.Bit(to_register ? 53 : 6));
+        const u32 r = Emit(Opcode::WideCmp, Type::U1, {a.lo, a.hi, b.lo, b.hi}, insn_.Bits(48, 4));
+        if (!to_register) { Setp(r, bop); return true; }
+        SetReg(insn_.rd, Sel(Logic(bop, r, Pred(insn_.Bits(39, 3), insn_.Bit(42))), ImmU(insn_.Bit(52) ? 0x3F800000u : 0xFFFFFFFFu), ImmU(0)));
         return true;
     }
     bool Fmnmx() {
@@ -743,7 +804,7 @@ public:
         return true;
     }
     bool Vote() {
-        if ((insn_.raw >> 48 & 0xFFF8) == 0x50E0) return Unsupported("VOTE.VTG");
+        if ((insn_.raw >> 48 & 0xFFF8) == 0x50E0) { p_.notes.push_back("VOTE.VTG at " + Hex(offset_) + ": left out (a hint to the hardware)"); return true; }
         const u32 mode = insn_.Bits(48, 2);
         if (mode == 3) return Unsupported("mode 3");
         if (insn_.rd != 255) SetReg(insn_.rd, Emit(Opcode::Ballot, Type::U32, {Pred(insn_.Bits(39, 3), insn_.Bit(42))}));
@@ -834,16 +895,40 @@ public:
         v = U(sign ? Opcode::ShrS : Opcode::ShrU, {v, ImmU(32 - bits)});
         return true;
     }
+    Pair Negated(Pair v) {
+        const u32 lo = U(Opcode::INeg, {v.lo});
+        return {lo, U(Opcode::IAdd, {U(Opcode::Not, {v.hi}), Sel(Cmp(I_Eq, v.lo, ImmU(0)), ImmU(1), ImmU(0))})};
+    }
+    Pair SelPair(u32 c, Pair a, Pair b) { return {Sel(c, a.lo, b.lo), Sel(c, a.hi, b.hi)}; }
     bool I2f() {
         if (!RejectBit(47, "condition-code write") || !RoundingDefault(39)) return false;
-        if (insn_.Bits(8, 2) != 2) return Unsupported("I2F to a float other than 32-bit");
         const bool sign = insn_.Bit(13);
+        const u32 to = insn_.Bits(8, 2); // 1 half, 2 single, 3 double
+        if (to == 0) return Unsupported("I2F to a float of size 0");
+        if (insn_.Bits(10, 2) == 3) { // from 64 bits
+            if (insn_.Bits(41, 2)) return Unsupported("byte select on a 64-bit operand");
+            Pair w = SrcB64(false);
+            if (insn_.Bit(49) || insn_.Bit(45)) {
+                if (!sign) return Unsupported("negate or absolute value of an unsigned operand");
+                const u32 below = Cmp(I_Lt | kIcmpSigned, w.hi, ImmU(0));
+                if (insn_.Bit(49)) w = SelPair(below, Negated(w), w);
+                if (insn_.Bit(45)) w = Negated(w);
+            }
+            if (to == 3) SetPair(Wide2(sign ? W_S64ToF64 : W_U64ToF64, {w.lo, w.hi}));
+            else {
+                const u32 f = Wide1(sign ? W_S64ToF32 : W_U64ToF32, {w.lo, w.hi});
+                SetReg(insn_.rd, to == 2 ? f : Emit(Opcode::F32ToHalf, Type::U32, {F(f)}));
+            }
+            return true;
+        }
         u32 v;
         if (!IntSource(insn_.Bits(10, 2), sign, v)) return false;
         if ((insn_.Bit(45) || insn_.Bit(49)) && !sign) return Unsupported("negate or absolute value of an unsigned operand");
         if (insn_.Bit(49)) v = Sel(Cmp(I_Lt | kIcmpSigned, v, ImmU(0)), U(Opcode::INeg, {v}), v);
         if (insn_.Bit(45)) v = U(Opcode::INeg, {v});
-        SetReg(insn_.rd, Emit(sign ? Opcode::CvtSToF : Opcode::CvtUToF, Type::F32, {v}));
+        if (to == 3) { SetPair(Wide2(sign ? W_S32ToF64 : W_U32ToF64, {v})); return true; }
+        const u32 f = Emit(sign ? Opcode::CvtSToF : Opcode::CvtUToF, Type::F32, {v});
+        SetReg(insn_.rd, to == 2 ? f : Emit(Opcode::F32ToHalf, Type::U32, {f}));
         return true;
     }
     // Clamps a 32-bit integer (signed or not) to the range of a narrower integer type.
@@ -861,14 +946,32 @@ public:
         if (src_signed) v = Sel(Cmp(I_Lt | kIcmpSigned, v, ImmU(lo)), ImmU(lo), v);
         return v;
     }
+    u32 HalfOperand() { return Emit(Opcode::HalfToF32, Type::F32, {U(SrcB(false))}, insn_.Bit(41)); } // .H1: the high half
     bool F2i() {
         if (!RejectBit(47, "condition-code write")) return false;
-        if (insn_.Bits(10, 2) != 2) return Unsupported("F2I from a float other than 32-bit");
-        const u32 size = insn_.Bits(8, 2);
+        const u32 from = insn_.Bits(10, 2), size = insn_.Bits(8, 2); // 1 half, 2 single, 3 double; 0..3: 8 to 64 bits
         const bool sign = insn_.Bit(12);
-        if (size == 3) return Unsupported("F2I to a 64-bit integer");
+        if (from == 0) return Unsupported("F2I from a float of size 0");
+        if (from == 3 || size == 3) { // by way of a double, which holds the others exactly
+            if (from != 3) Ftz(44);
+            Pair d;
+            if (from == 3) d = DMod(SrcB64(true), insn_.Bit(49), insn_.Bit(45));
+            else d = Wide2(W_F32ToF64, {U(FMod(from == 2 ? SrcB(true) : HalfOperand(), insn_.Bit(49), insn_.Bit(45)))});
+            const Pair t = Wide2(W_FRound0 + insn_.Bits(39, 2), {d.lo, d.hi});
+            // a NaN gives 0, but the lowest integer when exactly one of the two is 64 bits (as the Lichii compiler has it)
+            const u32 nan = Emit(Opcode::WideCmp, Type::U1, {d.lo, d.hi, d.lo, d.hi}, F_Nan);
+            if (size == 3) {
+                Pair w = Wide2(sign ? W_F64ToS64 : W_F64ToU64, {t.lo, t.hi});
+                if (from != 3) w = SelPair(nan, {ImmU(0), ImmU(0x80000000)}, w);
+                SetPair(w);
+            } else {
+                const u32 w = Clamp(Wide1(sign ? W_F64ToS32 : W_F64ToU32, {t.lo, t.hi}), sign, size, sign);
+                SetReg(insn_.rd, size == 2 ? Sel(nan, ImmU(0x80000000), w) : w);
+            }
+            return true;
+        }
         Ftz(44);
-        u32 x = FMod(SrcB(true), insn_.Bit(49), insn_.Bit(45));
+        u32 x = FMod(from == 2 ? SrcB(true) : HalfOperand(), insn_.Bit(49), insn_.Bit(45));
         static const u32 round_mode[4] = {0, 1, 2, 3}; // round (to nearest even), floor, ceil, trunc
         x = Emit(Opcode::FRound, Type::F32, {x}, round_mode[insn_.Bits(39, 2)]);
         u32 v = U(sign ? Opcode::CvtFToS : Opcode::CvtFToU, {x});
@@ -896,26 +999,45 @@ public:
     bool F2f() {
         if (!RejectBit(47, "condition-code write")) return false;
         const u32 dst = insn_.Bits(8, 2), src = insn_.Bits(10, 2); // 1 f16, 2 f32, 3 f64
+        if (dst == 0 || src == 0) return Unsupported("F2F of a float of size 0");
+        if (dst == 3 || src == 3) { // doubles
+            if (dst == 3 && src == 3) {
+                Pair d = DMod(SrcB64(true), insn_.Bit(49), insn_.Bit(45));
+                if (insn_.Bit(42)) d = Wide2(W_FRound0 + insn_.Bits(39, 2), {d.lo, d.hi});
+                SetPair(d);
+            } else if (dst == 3) {
+                Ftz(44);
+                SetPair(Wide2(W_F32ToF64, {U(FMod(src == 2 ? SrcB(true) : HalfOperand(), insn_.Bit(49), insn_.Bit(45)))}));
+            } else {
+                if (insn_.Bits(39, 2)) p_.notes.push_back("F2F at " + Hex(offset_) + ": a directed rounding done as round to nearest");
+                const Pair d = DMod(SrcB64(true), insn_.Bit(49), insn_.Bit(45));
+                const u32 x = Sat(F(Wide1(W_F64ToF32, {d.lo, d.hi})), insn_.Bit(50));
+                SetReg(insn_.rd, dst == 2 ? x : Emit(Opcode::F32ToHalf, Type::U32, {x}));
+            }
+            return true;
+        }
+        if (dst == 1 && src == 1) { // half to half
+            u32 x = FMod(HalfOperand(), insn_.Bit(49), insn_.Bit(45));
+            if (insn_.Bit(42)) x = Emit(Opcode::FRound, Type::F32, {x}, insn_.Bits(39, 2));
+            SetReg(insn_.rd, Emit(Opcode::F32ToHalf, Type::U32, {Sat(x, insn_.Bit(50))}));
+            return true;
+        }
         if (dst == 2 && src == 1) { // half to single: exact; .H1 (bit 41) takes the high half
-            if (insn_.Bits(39, 2) || insn_.Bit(42)) return Unsupported("rounding on a widening conversion");
             const u32 x = FMod(Emit(Opcode::HalfToF32, Type::F32, {U(SrcB(false))}, insn_.Bit(41)), insn_.Bit(49), insn_.Bit(45));
             SetReg(insn_.rd, Sat(x, insn_.Bit(50)));
             return true;
         }
         if (dst == 1 && src == 2) { // single to half, nearest even, into bits 15:0 (bits 31:16 zero: assumed)
-            if (insn_.Bits(39, 2) || insn_.Bit(42)) return Unsupported("F2F to half with a rounding mode other than nearest");
-            if (insn_.Bit(41)) return Unsupported("F2F to half with .H1");
+            if (insn_.Bits(39, 2)) p_.notes.push_back("F2F at " + Hex(offset_) + ": a directed rounding done as round to nearest");
             Ftz(44);
             const u32 x = Sat(FMod(SrcB(true), insn_.Bit(49), insn_.Bit(45)), insn_.Bit(50));
             SetReg(insn_.rd, Emit(Opcode::F32ToHalf, Type::U32, {x}));
             return true;
         }
-        if (dst != 2 || src != 2) return Unsupported("F2F between float sizes other than 32-bit and half");
         Ftz(44);
         u32 x = FMod(SrcB(true), insn_.Bit(49), insn_.Bit(45));
         const u32 r = insn_.Bits(39, 2);
         if (insn_.Bit(42)) x = Emit(Opcode::FRound, Type::F32, {x}, r); // ROUND, FLOOR, CEIL, TRUNC
-        else if (r == 1 || r == 2) return Unsupported("F2F rounding mode for a same-size conversion");
         SetReg(insn_.rd, Sat(x, insn_.Bit(50)));
         return true;
     }
@@ -1504,7 +1626,7 @@ public:
         const bool b = bindless_;
         const bool aoffi = insn_.Bit(b ? 36 : 54);
         const u32 lodm = insn_.Bits(b ? 37 : 55, 3);
-        if (lodm > 3) return Unsupported("LOD mode " + std::to_string(lodm) + " (with clamp)");
+        if (lodm == 4 || lodm == 5) return Unsupported("LOD mode " + std::to_string(lodm)); // (6, 7: LBA, LLA, read as LB and LL: as the Lichii compiler does)
         TexInfo t;
         t.kind = TexKind::Sample; t.dim = VecDim(); t.array = insn_.Bit(28); t.shadow = insn_.Bit(50);
         t.lod = lodm == 0 ? TexLod::Implicit : lodm == 1 ? TexLod::Zero : lodm == 2 ? TexLod::Bias : TexLod::Explicit;
@@ -2056,9 +2178,20 @@ public:
         Ftz(44);
         const u32 ra = insn_.Bits(8, 8), rb = insn_.Bits(20, 8), op = insn_.Bits(28, 8);
         auto it = shfl_.find(ra);
-        if (it == shfl_.end() || it->second.first != rb) return Unsupported("FSWZADD that is not the second half of a derivative");
-        const u32 lane = it->second.second;
-        if (!((lane == 1 && op == 0x99) || (lane == 2 && op == 0xa5))) return Unsupported("FSWZADD quad operation " + Hex(op) + " with lane " + std::to_string(lane));
+        const u32 lane = it == shfl_.end() || it->second.first != rb ? 0 : it->second.second;
+        if (!((lane == 1 && op == 0x99) || (lane == 2 && op == 0xa5))) {
+            // any other: each thread of the quad has two bits of `op`: -a - b, a - b, b - a, -b (the lane's place in the
+            // quad is its low two bits: subgroups hold whole quads)
+            p_.specials.insert(0);
+            const u32 at = U(Opcode::Shl, {U(Opcode::And, {Emit(Opcode::GetSpecial, Type::U32, {}, 0u), ImmU(3)}), ImmU(1)});
+            const u32 what = U(Opcode::And, {U(Opcode::ShrU, {ImmU(op), at}), ImmU(3)});
+            const u32 a = F(Reg(ra)), b = F(Reg(rb));
+            const u32 na = Emit(Opcode::FNeg, Type::F32, {a}), nb = Emit(Opcode::FNeg, Type::F32, {b});
+            const u32 x = Emit(Opcode::Select, Type::F32, {Cmp(I_Eq, what, ImmU(1)), a, Emit(Opcode::Select, Type::F32, {Cmp(I_Eq, what, ImmU(3)), ImmF(0), na})});
+            const u32 y = Emit(Opcode::Select, Type::F32, {Cmp(I_Eq, what, ImmU(2)), b, nb});
+            SetReg(insn_.Bits(0, 8), Emit(Opcode::FAdd, Type::F32, {x, y}));
+            return true;
+        }
         rro_read_ok_ = true;
         const u32 x = F(Reg(rb));
         rro_read_ok_ = false;
@@ -2254,10 +2387,10 @@ public:
             SetReg(insn_.rd, U(Opcode::Or, {sp(0x21), yz}));
             return true;
         } else {
-            static const std::map<u32, const char*> names = {{0x11, "invocation id"}, {0x13, "thread kill"}, {0x20, "packed thread id"},
-                                                            {0x50, "clock"}, {0x51, "clock"}, {0x52, "global timer"}, {0x53, "global timer"}};
-            auto it = names.find(sr);
-            return Unsupported("special register " + Hex(sr) + (it != names.end() ? std::string(" (") + it->second + ")" : std::string()));
+            // the others (clocks, counters, what the hardware's scheduler knows) read as 0
+            p_.notes.push_back("S2R at " + Hex(offset_) + ": special register " + Hex(sr) + " read as 0");
+            SetReg(insn_.rd, ImmU(0));
+            return true;
         }
         p_.specials.insert(sr);
         SetReg(insn_.rd, Emit(Opcode::GetSpecial, Type::U32, {}, sr));
@@ -2661,6 +2794,12 @@ public:
         case Op::FFMA32I: return Ffma32i();
         case Op::FMNMX: return Fmnmx();
         case Op::MUFU: return Mufu();
+        case Op::DADD: return Dadd();
+        case Op::DMUL: return Dmul();
+        case Op::DFMA: return Dfma();
+        case Op::DMNMX: return Dmnmx();
+        case Op::DSET: return Dcmp(true);
+        case Op::DSETP: return Dcmp(false);
         case Op::FSETP: return Fsetp();
         case Op::ISETP: return Isetp();
         case Op::IADD: return Iadd();
@@ -2868,8 +3007,9 @@ ir::Program Translate(const Cfg& cfg, const CodeReader& read, const ShaderHeader
         for (u32 t = 0; t < 8; ++t) {
             const u8 m = header.omap_target[t];
             if (m == 0) continue;
-            if (m != 0xF) return refuse("render target " + std::to_string(t) + " with a partial component mask (register packing unconfirmed)");
-            for (u32 c = 0; c < 4; ++c) { p.color_reg[t][c] = next; p.regs_used[next] = true; ++next; }
+            // (four registers for a target with any component, those of the missing ones unused: as the Lichii shader
+            // compiler reads them, docs/stage2/SHADERS.md)
+            for (u32 c = 0; c < 4; ++c, ++next) if (m >> c & 1) { p.color_reg[t][c] = next; p.regs_used[next] = true; }
         }
         // the sample mask follows the colours; depth is always one further (the register after the
         // sample mask's, whether or not there is one: nouveau's output assignment for Kepler and

@@ -39,6 +39,18 @@ bool CmifContext::WriteOutBuffer(unsigned index, const void* data, size_t n, siz
 }
 
 namespace {
+// KernelOptions::keep_going: a command NEXUS does not have is told once and answered as a service answers a command
+// number it does not know (2010-0221), with nothing returned.
+void Unknown(Kernel& k, CmifContext& ctx, std::string& gap) {
+    k.Notice(gap);
+    gap.clear();
+    ctx.gap.clear();
+    ctx.result = Result(10, 221);
+    ctx.out.clear();
+    ctx.out_copy.clear();
+    ctx.out_objects.clear();
+}
+
 // Sends the reply: handles first (sessions are moved, kernel objects copied), then the raw data.
 // For CMIF, `raw_payload` is placed at the first 16-byte boundary (16 bytes of padding in total);
 // for TIPC it starts right after the header and handle descriptor.
@@ -201,7 +213,8 @@ HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::s
         if (root.Dispatch(ctx) == HandlerStatus::NotImplemented) {
             gap = std::string(root.Name()) + " TIPC command " + std::to_string(ctx.command) + " is not implemented in NEXUS" +
                   (ctx.gap.empty() ? "" : ": " + ctx.gap);
-            return HandlerStatus::NotImplemented;
+            if (!k.keep_going()) return HandlerStatus::NotImplemented;
+            Unknown(k, ctx, gap);
         }
         k.Trace(std::string("ipc: ") + root.Name() + " TIPC command " + std::to_string(ctx.command) + " -> " + Hex(ctx.result.raw()));
         std::vector<u8> raw;
@@ -316,7 +329,8 @@ HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::s
         if (target->Dispatch(ctx) == HandlerStatus::NotImplemented) {
             gap = std::string(target->Name()) + " command " + std::to_string(cmd) + " is not implemented in NEXUS" +
                   (ctx.gap.empty() ? "" : ": " + ctx.gap);
-            return HandlerStatus::NotImplemented;
+            if (!k.keep_going()) return HandlerStatus::NotImplemented;
+            Unknown(k, ctx, gap);
         }
         k.Trace(std::string("ipc: ") + target->Name() + " command " + std::to_string(cmd) + " -> " + Hex(ctx.result.raw()));
     }

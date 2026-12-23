@@ -4973,9 +4973,13 @@ async function renderEngine(p) {
   const ind = e.independent || {};
   if (ind.present) {
     p.append(h('h3', {}, 'Independent NEXUS engine (testing)'));
-    p.append(h('p', { class: 'note' }, 'NEXUS\u2019s own engine, implemented independently, for testing. It is not yet compatible with most games: when it reaches something it does not support, the game stops and the message names it. It has its own save data and SD card (in the data folder\u2019s "independent" folder), reads your keys, and never changes the production engine\u2019s saves, NAND or settings. The production engine stays installed; switch back here at any time.'));
+    p.append(h('p', { class: 'note' }, 'NEXUS\u2019s own engine, implemented independently, for testing. It is not yet compatible with most games: when it reaches something it does not support, the game stops and the message names it (or goes on, below). It has its own save data and SD card (in the data folder\u2019s "independent" folder), reads your keys, and never changes the production engine\u2019s saves, NAND or settings. The production engine stays installed; switch back here at any time.'));
     p.append(rowToggle('Use the independent engine for games', !!ind.selected, async v => { await saveSettings({ emulator: { independentEngine: v } }); toast(v ? 'The independent engine is used after NEXUS restarts.' : 'The production engine is used after NEXUS restarts.', I.info); p.replaceChildren(); renderEngine(p); },
       `Version ${ind.version || '?'}. Takes effect when NEXUS starts again.` + (ind.inUse ? ' In use now.' : ind.loaded ? ' Not in use now.' : '')));
+    p.append(rowToggle('Go on past what the engine does not have', !!ind.keepGoing, async v => { await saveSettings({ emulator: { independentKeepGoing: v } }); },
+      'For testing: the game is told that a system function is not available, or a drawing step is left out, and it goes on instead of stopping. Pictures can be wrong and the game can still stop later. Everything left out is listed below. Takes effect with the next game.'));
+    if (ind.report) p.append(rowButton('What the last game needed', { value: String(ind.report.lines.length), sub: `${ind.report.title || ind.report.name} \u00b7 ${fmtDate(ind.report.time)}. System functions, graphics or films that the engine does not have yet.`,
+      onClick: () => alertDlg('What the last game needed', ind.report.lines.join('\n')) }));
     if (ind.problem) p.append(h('p', { class: 'note warn' }, 'The independent engine\u2019s files are damaged or incomplete: ' + ind.problem));
   }
 
@@ -5371,6 +5375,7 @@ function connectEvents() {
         const r = m.data;
         if (r.error) { Sound.play('error'); launchErrorDlg(r.title, r.error); }
         else if (r.mode === 'game' && r.seconds > 0) toast(`${r.title}: ${fmtPlay(r.seconds).replace('Played for', 'played for')}`, I.check, 3500);
+        if (r.missing && !r.error) toast(`The independent engine left out ${r.missing} thing${r.missing === 1 ? '' : 's'} in ${r.title}. Settings \u203a NEXUS Engine lists ${r.missing === 1 ? 'it' : 'them'}.`, I.info, 7000);
         if (r.mode === 'config') { await loadState(); }
         if (r.mode === 'applet' && MiiUI.makerFor && !r.error) { const pid = MiiUI.makerFor; MiiUI.makerFor = null; toast('Miis updated from the Mii Maker', I.check); MiiUI.page(pid); }
         refreshEngine();
