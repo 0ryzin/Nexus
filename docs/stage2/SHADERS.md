@@ -267,8 +267,8 @@ whether the image is block-linear are compiled in. So a store lands in guest mem
 Switch would put it, and accesses of another size, atomics, copies, later launches and draws all
 see it. Formatted loads and stores convert in the program: normalised values exactly as a
 division, halves to nearest even, integers clamped to the component's range (assumed). Loads
-outside the image give 0, stores and atomics there are dropped. sRGB images and headers that
-reorder components are refused for formatted accesses.
+outside the image give 0, stores and atomics there are dropped. Formatted accesses to sRGB images do not convert, and a header's
+order of components is ignored (both told). An image that NEXUS cannot use reads as zeros, told.
 
 Global memory: the program sees guest GPU addresses. The SPIR-V reads a translation table (a
 storage buffer at StageInterface::global_table_binding; since 16 Dec 2026, cache format 14):

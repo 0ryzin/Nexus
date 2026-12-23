@@ -6,6 +6,7 @@
 // by either: that for a pitch-layout colour target SET_COLOR_TARGET_WIDTH holds the pitch in bytes
 // (NEXUS assumes it; docs/stage2/RENDERER.md lists it among the unconfirmed semantics).
 #include "gpu/vk/renderer.h"
+#include "gpu/vk/disk_cache.h"
 #include "gpu/vk/presenter.h"
 
 #include <algorithm>
@@ -406,6 +407,7 @@ VulkanRenderer::~VulkanRenderer() {
     for (auto& [key, smp] : samplers_) dev_.fn().vkDestroySampler(dev_.device(), smp, nullptr);
 }
 
+std::shared_ptr<shader::ShaderCache> Renderer::NewShaderCache() { return std::make_shared<shader::ShaderCache>(ShaderConfig(dev_)); }
 std::string VulkanRenderer::TextureProblem(const u32 tic[8], const shader::ir::TexBinding& use) {
     std::array<u32, 9> key{};
     std::copy(tic, tic + 8, key.begin());
@@ -584,6 +586,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             b = VkPipelineColorBlendAttachmentState{};
             const bool no_alpha = UnusedAlpha(target.nv_format);
             if (target.nv_format == 0xFD || target.nv_format == 0xFE) notices.push_back("the constant in a colour target's unused byte (Z8, O8) is not written");
+            if (target.nv_format == 0xFB || target.nv_format == 0xFC) notices.push_back("the constant in a colour target's unused bit (Z1, O1) is not written");
             b.colorWriteMask = has_pixel ? mask(i) & ~(no_alpha ? VkColorComponentFlags(VK_COLOR_COMPONENT_A_BIT) : 0) : 0;
             if (AlphaOnly(target.nv_format)) b.colorWriteMask = b.colorWriteMask & VK_COLOR_COMPONENT_A_BIT ? VK_COLOR_COMPONENT_R_BIT : 0;
             if (!(reg(0x1360 + 4 * i) & 1) || target.integer) return {}; // (integers are not blended: OpenGL's rule)
@@ -1110,7 +1113,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         ImageBlock b;
         b.binding = sh.iface.image_binding;
         b.stage = VkStage(d.stages[j].stage);
-        if (std::string e = ImageRecords(sh, d.regs, d.stages[j].cbufs.data(), as, b.words); !e.empty()) return "renderer: " + e;
+        if (std::string e = ImageRecords(sh, d.regs, d.stages[j].cbufs.data(), as, b.words, notices); !e.empty()) return "renderer: " + e;
         if (std::string e = gw.AddImages(sh, b.words, as); !e.empty()) return "renderer: " + e;
         images.push_back(std::move(b));
     }
@@ -1278,18 +1281,27 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         dev_.DestroyBuffer(feedback_counters);
         if (feedback_query) dev_.Defer([&f, device, feedback_query] { f.vkDestroyQueryPool(device, feedback_query, nullptr); });
     }};
+    // what cannot be captured is drawn all the same, and told
+    std::string no_feedback;
     if ((reg(0x0744) & 1) && d.feedback_offset) {
-        if (!caps.transform_feedback) return fail("transform feedback (the Vulkan device has no VK_EXT_transform_feedback)");
-        if (convert) return fail("transform feedback of line loops, quads or polygons");
+        if (!caps.transform_feedback) no_feedback = "the Vulkan device has no VK_EXT_transform_feedback";
+        else if (convert) no_feedback = "line loops, quads or polygons";
+        for (u32 b = 0; b < 4 && no_feedback.empty(); ++b) {
+            if (!(reg(0x0380 + 32 * b) & 1)) continue;
+            const u64 size = reg(0x038C + 32 * b), at = d.feedback_offset[b];
+            if (!last->iface.feedback_stride[b] || last->iface.feedback_stride[b] % 4) no_feedback = "a stride of " + std::to_string(last->iface.feedback_stride[b]);
+            else if (size < at + 4) no_feedback = "a full buffer";
+            else if (size - at > (u64{64} << 20)) no_feedback = "a buffer of more than 64 MiB";
+        }
+        if (!no_feedback.empty()) notices.push_back("transform feedback captures nothing: " + no_feedback);
+    }
+    if ((reg(0x0744) & 1) && d.feedback_offset && no_feedback.empty()) {
         for (u32 b = 0; b < 4; ++b) {
             if (!(reg(0x0380 + 32 * b) & 1)) continue;
             Feedback& x = feedback[b];
             const u64 size = reg(0x038C + 32 * b), at = d.feedback_offset[b];
             x.address = (u64{reg(0x0384 + 32 * b) & 0xFF} << 32 | reg(0x0388 + 32 * b)) + at;
             x.size = size > at ? (size - at) & ~u64{3} : 0;
-            if (!last->iface.feedback_stride[b] || last->iface.feedback_stride[b] % 4) return fail("transform feedback with a stride of " + std::to_string(last->iface.feedback_stride[b]));
-            if (!x.size) return fail("transform feedback into a full buffer"); // (nothing would be captured, but the counters would move)
-            if (x.size > (u64{64} << 20)) return fail("transform feedback buffers of more than 64 MiB");
             if (!dev_.CreateBuffer(x.size, VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT, true, x.buf, why)) return fail(why);
             if (!as.Read(x.address, x.buf.map, x.size)) return fail("a transform feedback buffer is in unmapped GPU memory");
             x.on = feedback_on = true;
@@ -1679,7 +1691,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     ImageBlock images;
     images.binding = sh.iface.image_binding;
     if (!sh.images.empty()) {
-        if (std::string e = ImageRecords(sh, c.regs, c.cbufs.data(), as, images.words); !e.empty()) return "renderer: " + e;
+        if (std::string e = ImageRecords(sh, c.regs, c.cbufs.data(), as, images.words, notices); !e.empty()) return "renderer: " + e;
         if (std::string e = gw.AddImages(sh, images.words, as); !e.empty()) return "renderer: " + e;
     }
     Constants constants;

@@ -2,11 +2,12 @@
 
 All notable NEXUS changes will be recorded here.
 
-NEXUS is in preview. **0.9.12** is the latest private test build; **0.9.13** is in development; **1.0.0** is a future milestone and has not been released. Version history: [VERSIONING.md](VERSIONING.md).
+NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.9.14**, the first with NEXUS's own independent engine to try, is being prepared; **1.0.0** is a future milestone and has not been released. Version history: [VERSIONING.md](VERSIONING.md).
 
-## Stage 2 (engine/nexus, not part of any release build)
+## 0.9.14 (private testing build): NEXUS's own independent engine (engine/nexus)
 
-Nothing here is linked into the NEXUS Engine or runs a game.
+The independent engine comes beside the NEXUS Engine and is off until you turn it on. No commercial game has been run on it, and
+it has not been tried on a real graphics card: see [the testing notes](docs/stage2/TESTING_0.9.14.md).
 
 - **NEXUS's own engine follows the user and the console settings chosen in NEXUS.** Docked or handheld, language, region
   and the profile's name and identity were ignored before; a game's save now belongs to the user who plays.
