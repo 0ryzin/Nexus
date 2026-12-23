@@ -271,7 +271,10 @@ std::shared_ptr<const CompiledShader> ShaderCache::Get(SpirvStage stage, const s
         if (collided) ++stats_.collisions;
         ++stats_.misses;
     }
-    auto compiled = std::make_shared<const CompiledShader>(CompileGraphics(stage, guest, iface, config_.denorm));
+    StageInterface on_device = iface;
+    on_device.gather_nudge = config_.gather_nudge;
+    on_device.wide_lanes = config_.wide_lanes;
+    auto compiled = std::make_shared<const CompiledShader>(CompileGraphics(stage, guest, on_device, config_.denorm));
     std::lock_guard<std::mutex> l(lock_);
     entries_.emplace(key, compiled);
     return compiled;

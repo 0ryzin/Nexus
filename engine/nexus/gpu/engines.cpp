@@ -277,14 +277,13 @@ public:
                     switch (sub) {
                     case 0: { const u64 s = u64{a} + b; result = static_cast<u32>(s); carry = s >> 32; carry_from_sub = false; break; }
                     case 1: {
-                        if (carry_from_sub) return c.Gap("macro ADC after a subtraction (carry meaning not documented)");
-                        const u64 s = u64{a} + b + carry; result = static_cast<u32>(s); carry = s >> 32; break;
+                        // (after a subtraction the bit says that nothing was borrowed)
+                        const u64 s = u64{a} + b + (carry_from_sub ? !carry : carry); result = static_cast<u32>(s); carry = s >> 32; carry_from_sub = false; break;
                     }
                     // SUB then SBB: the second takes one more off when the first borrowed (a 64-bit subtraction)
                     case 2: result = a - b; carry = a < b; carry_from_sub = true; break;
                     case 3: {
-                        if (!carry_from_sub) return c.Gap("macro SBB after an addition (carry meaning not documented)");
-                        const u64 s = u64{a} - b - carry; result = static_cast<u32>(s); carry = s >> 32 & 1; break;
+                        const u64 s = u64{a} - b - (carry_from_sub ? carry : !carry); result = static_cast<u32>(s); carry = s >> 32 & 1; carry_from_sub = true; break;
                     }
                     case 8: result = a ^ b; break;
                     case 9: result = a | b; break;
@@ -1387,10 +1386,28 @@ private:
             dst.base = (u64{R(0x408) & 0xFF} << 32) | R(0x40C);
             src.pitch_bytes = R(0x410);
             dst.pitch_bytes = R(0x414);
-            if (!Bits(v, 7, 7) && !BlockSurface(src, R(0x728), R(0x72C), R(0x730), R(0x734), R(0x738), R(0x73C), src_unit, c)) return c.left_out ? Exec::Done : Exec::Stop;
-            if (!Bits(v, 8, 8) && !BlockSurface(dst, R(0x70C), R(0x710), R(0x714), R(0x718), R(0x71C), R(0x720), dst_unit, c)) return c.left_out ? Exec::Done : Exec::Stop;
-            if (!multi && (!src.pitch || !dst.pitch)) return c.Gap("single-line copy with a block-linear surface");
+            // (a single line has no layout: it is a run of addresses, see below)
+            if (multi && !Bits(v, 7, 7) && !BlockSurface(src, R(0x728), R(0x72C), R(0x730), R(0x734), R(0x738), R(0x73C), src_unit, c)) return c.left_out ? Exec::Done : Exec::Stop;
+            if (multi && !Bits(v, 8, 8) && !BlockSurface(dst, R(0x70C), R(0x710), R(0x714), R(0x718), R(0x71C), R(0x720), dst_unit, c)) return c.left_out ? Exec::Done : Exec::Stop;
             if (u64{count} * std::max(src_unit, dst_unit) * lines > (1ull << 30)) return c.Gap("a copy of more than 1 GiB");
+            // One line between memory of a block-linear kind (nvmap's or the mapping's) and pitch memory: the GPU shows
+            // each 512-byte GOB of the former row by row, 16-byte pieces of the addresses change places (a game that
+            // copies a texture into a buffer this way expects it; found in Lichii's MaxwellDMA::Launch).
+            if (!multi && !remap && c.as.BlockKind(src.base) != c.as.BlockKind(dst.base)) {
+                const bool from = c.as.BlockKind(src.base);
+                const auto in_gob = [](u64 a) { return (a & ~u64{0x1F0}) | (a & 0x40) >> 2 | (a & 0x10) << 1 | (a & 0x180) >> 1 | (a & 0x20) << 3; };
+                std::vector<u8> buf(count);
+                const auto pieces = [&](u64 base, bool write) {
+                    for (u64 k = 0; k < count;) {
+                        const u64 a = base + k, n = std::min<u64>(16 - (a & 15), count - k);
+                        if (!(write ? c.as.Write(in_gob(a), buf.data() + k, n) : c.as.Read(in_gob(a), buf.data() + k, n))) return false;
+                        k += n;
+                    }
+                    return true;
+                };
+                if (!(from ? pieces(src.base, false) : c.as.Read(src.base, buf.data(), count))) return c.Gap("GPU channel error: copy from unmapped GPU address " + Hex(src.base));
+                if (!(from ? c.as.Write(dst.base, buf.data(), count) : pieces(dst.base, true))) return c.Gap("GPU channel error: copy to unmapped GPU address " + Hex(dst.base));
+            } else {
             // block-linear sides are read and written as a whole, the lines between them one after the other
             const u64 in_row = u64{count} * src_unit, out_row = u64{count} * dst_unit;
             std::vector<u8> all_in, all_out, line_in, line_out;
@@ -1435,6 +1452,7 @@ private:
             }
             if (!dst.pitch && !WriteRect(c.as, dst.base, dst.bl, {dst.x0, dst.y0, dst.z, static_cast<u32>(out_row), lines}, all_out.data()))
                 return c.Gap("GPU channel error: copy to unmapped GPU memory (surface " + Hex(dst.base) + ")");
+            }
         }
         // semaphore after the copy: 1 one word, 2 four words (with a timestamp)
         const u32 st = Bits(v, 4, 3);

@@ -59,8 +59,12 @@ VkFormat ColorTargetFormat(u32 nv) {
 }
 
 VkFormat VertexAttributeFormat(u32 a) {
-    if (a >> 31) return VK_FORMAT_UNDEFINED; // SWAP_R_AND_B: not mapped yet
-    const u32 widths = (a >> 21) & 0x3F, type = (a >> 27) & 7;
+    const bool swapped = a >> 31; // SWAP_R_AND_B: the 4 x 8 and 10:10:10:2 layouts, which Vulkan has turned round too
+    u32 widths = (a >> 21) & 0x3F;
+    // the packed names (highest bits first) of layouts that are also there as bytes; X8 is read as it is (Lichii does the same)
+    if (widths == 0x2F || widths == 0x33) widths = 0x0A;
+    else if (widths == 0x32) widths = 0x18;
+    const u32 type = (a >> 27) & 7;
     // NUMERICAL_TYPE: 1 SNORM, 2 UNORM, 3 SINT, 4 UINT, 5 USCALED, 6 SSCALED, 7 FLOAT
     auto pick = [type](VkFormat snorm, VkFormat unorm, VkFormat sint, VkFormat uint, VkFormat uscaled,
                        VkFormat sscaled, VkFormat sfloat) {
@@ -71,6 +75,9 @@ VkFormat VertexAttributeFormat(u32 a) {
         }
     };
     constexpr VkFormat U = VK_FORMAT_UNDEFINED;
+    if (swapped && widths == 0x0A) return pick(VK_FORMAT_B8G8R8A8_SNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SINT, VK_FORMAT_B8G8R8A8_UINT, VK_FORMAT_B8G8R8A8_USCALED, VK_FORMAT_B8G8R8A8_SSCALED, U);
+    if (swapped && widths == 0x30) return pick(VK_FORMAT_A2R10G10B10_SNORM_PACK32, VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_FORMAT_A2R10G10B10_SINT_PACK32, VK_FORMAT_A2R10G10B10_UINT_PACK32, VK_FORMAT_A2R10G10B10_USCALED_PACK32, VK_FORMAT_A2R10G10B10_SSCALED_PACK32, U);
+    if (swapped) return U;
     switch (widths) {
     case 0x01: return pick(U, U, VK_FORMAT_R32G32B32A32_SINT, VK_FORMAT_R32G32B32A32_UINT, U, U, VK_FORMAT_R32G32B32A32_SFLOAT);
     case 0x02: return pick(U, U, VK_FORMAT_R32G32B32_SINT, VK_FORMAT_R32G32B32_UINT, U, U, VK_FORMAT_R32G32B32_SFLOAT);
@@ -98,7 +105,7 @@ VkFormat VertexAttributeFormat(u32 a) {
                            VK_FORMAT_A2B10G10R10_SINT_PACK32, VK_FORMAT_A2B10G10R10_UINT_PACK32,
                            VK_FORMAT_A2B10G10R10_USCALED_PACK32, VK_FORMAT_A2B10G10R10_SSCALED_PACK32, U);
     case 0x31: return type == 7 ? VK_FORMAT_B10G11R11_UFLOAT_PACK32 : U;
-    // Not mapped: A8B8G8R8 0x2F, G8R8 0x32, X8B8G8R8 0x33, A8 0x34 (component order not confirmed).
+    // Not mapped: A8 0x34 (which component it is, is not confirmed).
     default: return U;
     }
 }
@@ -111,7 +118,7 @@ VkFormat TextureFormat(const TextureHeader& h, bool& integer, std::string& why) 
     u32 n = 4;
     switch (h.components) {
     case 0x02: case 0x21: case 0x20: case 0x15: n = 3; break;
-    case 0x04: case 0x0c: case 0x18: case 0x28: case 0x1a: n = 2; break;
+    case 0x04: case 0x0c: case 0x1e: case 0x18: case 0x28: case 0x1a: n = 2; break;
     case 0x0f: case 0x1b: case 0x1d: case 0x27: case 0x19: n = 1; break;
     default: break;
     }
@@ -146,6 +153,7 @@ VkFormat TextureFormat(const TextureHeader& h, bool& integer, std::string& why) 
     case 0x12: f = pick(U, VK_FORMAT_R4G4B4A4_UNORM_PACK16, U, U, U); break; // A 15:12 .. R 3:0: read as (A, B, G, R)
     case 0x13: f = pick(U, VK_FORMAT_R5G5B5A1_UNORM_PACK16, U, U, U); break; // A 15:11, B, G, R 0: read as (A, B, G, R)
     case 0x14: f = pick(U, VK_FORMAT_A1R5G5B5_UNORM_PACK16, U, U, U); break; // A 15, B 14:10, G, R 4:0: read as (B, G, R, A)
+    case 0x1e: f = pick(U, VK_FORMAT_R4G4_UNORM_PACK8, U, U, U); break;      // G 7:4, R 3:0: read as (G, R)
     case 0x18: f = pick(VK_FORMAT_R8G8_SNORM, VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_SINT, VK_FORMAT_R8G8_UINT, U, VK_FORMAT_R8G8_SRGB); break;
     case 0x1b: f = pick(VK_FORMAT_R16_SNORM, VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SINT, VK_FORMAT_R16_UINT, VK_FORMAT_R16_SFLOAT); break;
     case 0x1d: f = pick(VK_FORMAT_R8_SNORM, VK_FORMAT_R8_UNORM, VK_FORMAT_R8_SINT, VK_FORMAT_R8_UINT, U, VK_FORMAT_R8_SRGB); break;
@@ -188,8 +196,8 @@ VkFormat TextureFormat(const TextureHeader& h, bool& integer, std::string& why) 
 bool TextureSwizzle(const TextureHeader& h, VkComponentMapping& out) {
     // where the header's R, G, B and A are in the Vulkan format (TextureFormat)
     constexpr VkComponentSwizzle R = VK_COMPONENT_SWIZZLE_R, G = VK_COMPONENT_SWIZZLE_G, B = VK_COMPONENT_SWIZZLE_B, A = VK_COMPONENT_SWIZZLE_A;
-    static constexpr VkComponentSwizzle kPlain[4] = {R, G, B, A}, kReversed[4] = {A, B, G, R}, kSwapped[4] = {B, G, R, A};
-    const VkComponentSwizzle* const at = h.components == 0x12 || h.components == 0x13 ? kReversed : h.components == 0x14 ? kSwapped : kPlain;
+    static constexpr VkComponentSwizzle kPlain[4] = {R, G, B, A}, kReversed[4] = {A, B, G, R}, kSwapped[4] = {B, G, R, A}, kTwoSwapped[4] = {G, R, B, A};
+    const VkComponentSwizzle* const at = h.components == 0x12 || h.components == 0x13 ? kReversed : h.components == 0x14 ? kSwapped : h.components == 0x1e ? kTwoSwapped : kPlain;
     VkComponentSwizzle s[4];
     for (int i = 0; i < 4; ++i) {
         switch (h.source[i]) {
@@ -225,6 +233,10 @@ u32 VertexFormatBytes(VkFormat f) {
     case VK_FORMAT_R16G16_USCALED: case VK_FORMAT_R16G16_SSCALED: case VK_FORMAT_R16G16_SFLOAT: return 4;
     case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_R8G8B8A8_UINT:
     case VK_FORMAT_R8G8B8A8_USCALED: case VK_FORMAT_R8G8B8A8_SSCALED: return 4;
+    case VK_FORMAT_B8G8R8A8_SNORM: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SINT: case VK_FORMAT_B8G8R8A8_UINT:
+    case VK_FORMAT_B8G8R8A8_USCALED: case VK_FORMAT_B8G8R8A8_SSCALED:
+    case VK_FORMAT_A2R10G10B10_SNORM_PACK32: case VK_FORMAT_A2R10G10B10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_SINT_PACK32:
+    case VK_FORMAT_A2R10G10B10_UINT_PACK32: case VK_FORMAT_A2R10G10B10_USCALED_PACK32: case VK_FORMAT_A2R10G10B10_SSCALED_PACK32:
     case VK_FORMAT_A2B10G10R10_SNORM_PACK32: case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2B10G10R10_SINT_PACK32:
     case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_A2B10G10R10_USCALED_PACK32:
     case VK_FORMAT_A2B10G10R10_SSCALED_PACK32: case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return 4;

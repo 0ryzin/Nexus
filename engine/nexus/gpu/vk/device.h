@@ -26,7 +26,7 @@ struct Capabilities {
     // features (enabled when supported)
     bool geometry = false, tessellation = false, buffer_device_address = false, int64 = false, float64 = false;
     bool image_gather_extended = false, image_cube_array = false, independent_blend = false;
-    VkShaderStageFlags lane_stages = 0, shuffle_stages = 0, quad_stages = 0; // subgroups of at most 32 lanes whose masks can be read; shuffles; quad swaps
+    VkShaderStageFlags lane_stages = 0, shuffle_stages = 0, quad_stages = 0; // subgroups whose masks can be read; shuffles; quad swaps
     VkShaderStageFlags vote_stages = 0; // stages whose programs may vote over a subgroup
     bool precise_occlusion = false, pipeline_statistics = false; // queries for the guest's counters
     bool transform_feedback = false;  // VK_EXT_transform_feedback
@@ -48,6 +48,8 @@ struct Capabilities {
     bool depth_clamp = false, multi_viewport = false, sampler_anisotropy = false, logic_op = false;
     bool fill_mode_non_solid = false, wide_lines = false, large_points = false, clip_distance = false;
     bool fragment_stores_and_atomics = false, vertex_stores_and_atomics = false;
+    bool rounds_depth24 = true; // 24-bit depth is kept as such (AMD's own driver offers it on hardware that has none: Lichii)
+    bool gather_nudge = false, wide_lanes = false; // of shader::StageInterface
     bool texture_bc = false, texture_astc_ldr = false, texture_etc2 = false, mirror_clamp_to_edge = false;
     // float controls (Vulkan 1.2)
     bool denorm_preserve32 = false, denorm_flush32 = false, signed_zero_inf_nan32 = false;
@@ -62,6 +64,7 @@ struct Capabilities {
 struct DeviceOptions {
     std::string prefer;        // a substring of the device name to choose (NEXUS_VK_DEVICE)
     bool validation = false;   // enable VK_LAYER_KHRONOS_validation when present
+    bool etc2 = true;          // the same for ETC2 (NEXUS_VK_ETC2=0)
     bool astc = true;          // use the device's ASTC support when present (NEXUS_VK_ASTC=0 turns it off: textures are unpacked)
     bool host_import = true;   // use VK_EXT_external_memory_host when present (NEXUS_VK_HOST_IMPORT=0 turns it off)
     // Presentation (gpu/vk/presenter.h): these instance extensions (VK_KHR_surface and the window

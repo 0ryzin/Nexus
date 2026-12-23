@@ -15,6 +15,10 @@ TextureHeader DecodeTic(const u32 w[8]) {
     auto B = [w](u32 hi, u32 lo) { return DescriptorBits(w, hi, lo); };
     TextureHeader h;
     h.components = B(6, 0);
+    // The colour names of depth-stencil texels: the same bits under another name (G24R8 is Z24S8, and so on).
+    if (h.components == 0x0e) h.components = 0x29;
+    else if (h.components == 0x0d) h.components = 0x2b;
+    else if (h.components == 0x05) h.components = 0x30;
     h.r_type = B(9, 7); h.g_type = B(12, 10); h.b_type = B(15, 13); h.a_type = B(18, 16);
     h.source[0] = B(21, 19); h.source[1] = B(24, 22); h.source[2] = B(27, 25); h.source[3] = B(30, 28);
     h.pack_components = B(31, 31);
@@ -90,6 +94,7 @@ TextureStorage TextureComponents(u32 c) {
     case 0x18: return {"G8R8", 2};
     case 0x1b: return {"R16", 2};
     case 0x1d: return {"R8", 1};
+    case 0x1e: return {"G4R4", 1};
     case 0x20: return {"E5B9G9R9_SHAREDEXP", 4};
     case 0x21: return {"BF10GF11RF11", 4};
     case 0x24: return {"DXT1", 8, 4, 4};

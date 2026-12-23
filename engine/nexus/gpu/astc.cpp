@@ -9,6 +9,8 @@
 #include <thread>
 #include <vector>
 
+#include "gpu/block_rows.h"
+
 namespace nexus::gpu {
 
 namespace {
@@ -394,14 +396,7 @@ void DecodeAstc(const u8* blocks, u32 width, u32 height, u32 bw, u32 bh, bool sr
         for (u32 bx = 0; bx < nx; ++bx)
             DecodeAstcBlock(blocks + (u64{by} * nx + bx) * 16, bw, bh, srgb, out + (u64{by} * bh * width + bx * bw) * 4, u64{width} * 4, width - bx * bw, height - by * bh);
     };
-    const u32 n = u64{nx} * ny < 2048 ? 1 : std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
-    if (n == 1) { for (u32 by = 0; by < ny; ++by) row(by); return; }
-    std::atomic<u32> next{0};
-    std::vector<std::thread> t;
-    const auto work = [&] { for (u32 by; (by = next.fetch_add(1)) < ny;) row(by); };
-    for (u32 k = 1; k < n; ++k) t.emplace_back(work);
-    work();
-    for (std::thread& x : t) x.join();
+    ForBlockRows(nx, ny, row);
 }
 
 } // namespace nexus::gpu

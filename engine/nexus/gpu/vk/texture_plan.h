@@ -36,7 +36,10 @@ struct TexturePlan {
     // Stencil texturing: a depth-stencil format whose header selects the stencil component (deko3d's
     // DkDsSource_Stencil swizzle). A VK_FORMAT_R8_UINT image with the stencil bytes (StencilTexel).
     bool stencil = false;
-    bool astc = false;         // ASTC blocks that the device cannot sample: unpacked to RGBA8 on upload (gpu/astc.h)
+    // Compressed blocks that the device cannot sample are unpacked on upload (gpu/astc.h, gpu/etc2.h) to texels of
+    // `unpacked` bytes (0: they are not).
+    u32 unpacked = 0;
+    void Unpack(const u8* blocks, u32 width, u32 height, u8* out) const;
     bool shadow = false;       // the shader samples it with a depth comparison
     bool depth_linear = false; // the device filters D32_SFLOAT linearly
     bool integer = false;      // an integer format: never filtered

@@ -289,7 +289,7 @@ std::string ReadMultisample(const u32* regs, u32 samples, const Capabilities& ca
 // What a program's use of lanes asks of the device's subgroups.
 std::string SubgroupGap(const shader::CompiledShader& sh, const Capabilities& caps, VkShaderStageFlags stage) {
     if (sh.uses_float64 && (!caps.float64 || !caps.int64)) return "renderer: doubles in a shader (the Vulkan device has no 64-bit floats)";
-    if (sh.uses_lanes && !(caps.lane_stages & stage)) return "renderer: lane masks (the Vulkan device has no subgroups of up to 32 threads with ballots in this stage)";
+    if (sh.uses_lanes && !(caps.lane_stages & stage)) return "renderer: lane masks (the Vulkan device has no subgroup ballots in this stage)";
     if (sh.uses_shuffle && !(caps.shuffle_stages & stage)) return "renderer: SHFL (the Vulkan device has no subgroup shuffles in this stage)";
     if (sh.uses_quad && !(caps.quad_stages & stage)) return "renderer: SHFL within a quad (the Vulkan device has no quad operations in this stage)";
     return {};
@@ -556,8 +556,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         const bool program_size = reg(0x1910) & 1;
         if ((program_size || F(reg(0x1518)) != 1.0f) && !caps.large_points) return "renderer: points larger than one pixel (the Vulkan device has no large points)";
     }
-    // ---- lines: SET_LINE_WIDTH_FLOAT; with SET_ALIASED_LINE_WIDTH_ENABLE (rnndb LINE_WIDTH_SEPARATE) and a
-    // different aliased width, which width applies is not confirmed (refused); smooth lines are refused
+    // ---- lines: SET_LINE_WIDTH_FLOAT; with SET_ALIASED_LINE_WIDTH_ENABLE (rnndb LINE_WIDTH_SEPARATE) lines that are
+    // not smooth have a width of their own (as Lichii takes it)
     float line_width = 1.0f;
     bool smooth_lines = false;
     if (topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST || topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
@@ -566,8 +566,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         // a Switch computes is not documented, so edge pixels may differ)
         smooth_lines = reg(0x1570) & 1;
         if (smooth_lines && !caps.smooth_lines) return "renderer: smooth lines (the Vulkan device has no VK_EXT_line_rasterization smoothLines)";
-        if ((reg(0x020C) & 1) && reg(0x13B4) != reg(0x13B0)) return "renderer: a separate aliased line width (which width applies is not confirmed)";
-        line_width = F(reg(0x13B0));
+        line_width = F(reg((reg(0x020C) & 1) && !smooth_lines ? 0x13B4 : 0x13B0));
         if (!(line_width > 0.0f) || line_width > 64.0f) return "renderer: line width " + Hex(reg(0x13B0));
         if (line_width != 1.0f && !caps.wide_lines) return "renderer: lines wider than one pixel (the Vulkan device has no wide lines)";
     }
@@ -702,16 +701,27 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         }
     }
 
+    if (face_pass_) cull_mode = face_pass_ == 1 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_FRONT_BIT;
+
     // ---- polygons: how they are filled (SET_FRONT/BACK_POLYGON_MODE), and their depth bias for that way of filling
     const bool polygons = topology >= VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && topology != VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY && topology != VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY;
     VkPolygonMode polygon_mode = VK_POLYGON_MODE_FILL;
     if (polygons) {
         const u32 front = reg(0x0DAC), back = reg(0x0DB0); // (0: never written)
         const u32 mode = cull_mode == VK_CULL_MODE_FRONT_BIT ? back : front;
-        if (cull_mode == VK_CULL_MODE_NONE && front != back) return "renderer: front and back polygons filled in different ways (SET_FRONT_POLYGON_MODE, SET_BACK_POLYGON_MODE)";
+        if (cull_mode == VK_CULL_MODE_NONE && front != back) { // drawn once for each side
+            for (face_pass_ = 1; face_pass_ <= 2; ++face_pass_)
+                if (std::string e = Draw(d, as); !e.empty()) { face_pass_ = 0; return e; }
+            face_pass_ = 0;
+            return {};
+        }
         if (mode == 0x1B00) polygon_mode = VK_POLYGON_MODE_POINT;
         else if (mode == 0x1B01) polygon_mode = VK_POLYGON_MODE_LINE;
         else if (mode != 0x1B02 && mode != 0) return "renderer: SET_FRONT_POLYGON_MODE " + Hex(mode);
+        if (polygon_mode == VK_POLYGON_MODE_LINE) { // SET_LINE_WIDTH_FLOAT holds for the outlines too
+            line_width = F(reg((reg(0x020C) & 1) && !(reg(0x1570) & 1) ? 0x13B4 : 0x13B0));
+            if (!(line_width > 0.0f) || line_width > 64.0f || !caps.wide_lines) line_width = 1.0f;
+        }
         if (polygon_mode != VK_POLYGON_MODE_FILL && !caps.fill_mode_non_solid) return "renderer: polygons drawn as lines or points (the Vulkan device has no fillModeNonSolid)";
     }
     // SET_POLY_OFFSET_POINT/LINE/FILL enable the bias for polygons drawn that way. SET_DEPTH_BIAS counts halves of the
@@ -834,7 +844,10 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         Stream& st = streams[s];
         if (!st.used) {
             const u32 fmt_reg = reg(0x1C00 + 16 * s);
-            if (!(fmt_reg & 0x1000)) return "renderer: a vertex attribute reads disabled stream " + std::to_string(s);
+            if (!(fmt_reg & 0x1000)) { // a stream that is switched off reads as zeros (Lichii binds nothing for it)
+                const_attrs.push_back({i, 0, fmt, 32});
+                continue;
+            }
             st.used = true;
             st.stride = fmt_reg & 0xFFF;
             if (st.stride > 2048) return "renderer: vertex stride " + std::to_string(st.stride) + " above Vulkan's guaranteed 2048";
@@ -879,11 +892,11 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         } else {
             const u64 start = d.index_address + u64{d.first_vertex} * d.index_size, bytes = u64{d.vertex_count} * d.index_size;
             if (bytes > (64u << 20)) return "renderer: more than 64 MiB of indices";
-            if (bytes && (start < d.index_address || start + bytes - 1 > d.index_limit))
-                return "renderer: indices past the index buffer's limit (SET_INDEX_BUFFER_C/D)";
-            if (!convert && !cuts) kept_indices = streams_.Find(as, start, bytes, d.index_size, restart);
+            // indices past SET_INDEX_BUFFER_C/D's limit are not read: they are 0 (what the GPU takes there is not confirmed)
+            const u64 inside = start < d.index_address || start > d.index_limit ? 0 : std::min(bytes, d.index_limit - start + 1);
+            if (!convert && !cuts && inside == bytes) kept_indices = streams_.Find(as, start, bytes, d.index_size, restart);
             if (!kept_indices) indices.resize(bytes);
-            if (bytes && !kept_indices && !as.Read(start, indices.data(), bytes)) return "renderer: the index buffer is in unmapped GPU memory";
+            if (inside && !kept_indices && !as.Read(start, indices.data(), inside)) return "renderer: the index buffer is in unmapped GPU memory";
         }
         i64 lo = INT64_MAX, hi = -1;
         if (kept_indices) { lo = kept_indices->lo; hi = kept_indices->hi; kept_index_buffer = kept_indices->buffer.buffer; }
@@ -904,7 +917,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             }
             indices.swap(wide);
         }
-        if (!kept_indices && !convert && !cuts && !d.inline_indices && d.vertex_count)
+        if (!kept_indices && !convert && !cuts && !d.inline_indices && d.vertex_count && d.index_address + (u64{d.first_vertex} + d.vertex_count) * d.index_size - 1 <= d.index_limit)
             streams_.Keep(as, d.index_address + u64{d.first_vertex} * d.index_size, u64{d.vertex_count} * d.index_size, d.index_size, restart, indices, lo, hi);
     } else {
         const i64 from = i64{d.first_vertex} + base_vertex;
@@ -987,8 +1000,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         bindings.push_back({s, st.instance && !per_instance ? 0u : st.stride, per_instance ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX});
         const u64 last = per_instance ? d.instance_count - 1 : st.instance ? 0 : last_vertex;
         st.element = st.need;
-        const u64 need = last * st.stride + st.need;
-        if (need > (64u << 20)) return "renderer: a vertex stream of more than 64 MiB";
+        // An index far outside (a cut index that is not switched on, or a wrong one) does not ask for gigabytes: its
+        // vertex is outside the buffer, where robustBufferAccess gives zeros or something that is there.
+        const u64 need = std::min<u64>(last * st.stride + st.need, 64u << 20);
         st.need = static_cast<u32>(need);
         if (!st.instance && st.limit >= st.address && need <= st.limit - st.address + 1)
             if (const Device::Buffer* kept = streams_.Vertices(as, st.address, need)) { st.kept = kept->buffer; st.offset = 0; continue; }
@@ -1006,7 +1020,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         bindings.push_back({const_binding, 0, VK_VERTEX_INPUT_RATE_VERTEX});
         for (auto& ca : const_attrs) { ca.binding = const_binding; attrs.push_back(ca); }
         const_offset = vertex_bytes;
-        vertex_bytes += 32;
+        vertex_bytes += 48; // the floats, the integers, and zeros
     }
 
     // ---- constant buffers ----

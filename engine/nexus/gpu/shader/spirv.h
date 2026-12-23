@@ -53,6 +53,12 @@ struct StageInterface {
     // each, X lowest; 0 zero, 2..5 R..A, 6 integer one, 7 float one): Vulkan's buffer views have no
     // swizzle, so it is compiled in.
     std::map<u32, u32> texture_buffer;
+    // The driver's gathers choose their four texels a hair differently from NVIDIA's (AMD's and Intel's: found in
+    // Lichii): their coordinates get 1/512 of a texel. Set by the cache, from its device; not part of the key.
+    bool gather_nudge = false;
+    // The device's subgroups can have more than the 32 threads of a guest warp (AMD: 64): each 32 of them are taken
+    // as one warp. Set like gather_nudge.
+    bool wide_lanes = false;
     // Texture handles sampled with coordinates in texels (the header's NORMALIZED_COORDS off, or the sampler's
     // FORCE_UNNORMALIZED_COORDS): the program divides them by the size.
     u32 first_program = 0; // vertex programs A and B run as one: the bytes of A (its header too), which come first

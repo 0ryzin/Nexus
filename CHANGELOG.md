@@ -12,6 +12,8 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   window of their own, after NEXUS's loading screen. NEXUS Home, F11, screenshots and recording keys work
   as with the production engine. Checked with a small test program on Linux; Windows is built but not
   tried yet, and no real game has run.
+- **NEXUS's own graphics is prepared for real graphics cards.** Texture formats that desktop cards lack, the wider thread
+  groups of AMD cards (the Steam Deck has one) and several driver differences are taken care of. Not tried on a card yet.
 - **NEXUS's own engine runs games made of several programs,** which start one another, and games that restart
   themselves; it stays the same game in the same window. The on-screen keyboard that games show beside the game, more
   save-data functions and several small console services were added. Checked with test programs only.

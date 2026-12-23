@@ -19,6 +19,8 @@ DiskCache::DiskCache(Device& dev) : dev_(dev) {
     shader::CacheConfig c;
     const Capabilities& caps = dev.caps();
     c.denorm = caps.denorm_mode;
+    c.gather_nudge = caps.gather_nudge;
+    c.wide_lanes = caps.wide_lanes;
     c.device = caps.device_name + " | " + caps.driver_name;
     shaders_ = std::make_shared<shader::ShaderCache>(c);
 }

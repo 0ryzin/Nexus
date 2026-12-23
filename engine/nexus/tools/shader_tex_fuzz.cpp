@@ -293,7 +293,9 @@ int main(int argc, char** argv) {
         const ir::ThreadState init = s;
         s.texture = [](const ir::TexInfo& t, const u32* args) { return Evaluate(t, args); };
         if (ir::Run(p, s) != ir::RunResult::Exit) { std::fprintf(stderr, "case %d: did not exit\n", c); return 1; }
-        const SpirvResult r = EmitSpirv(p, SpirvStage::TestCompute);
+        StageInterface iface;
+        iface.gather_nudge = std::getenv("NEXUS_VK_GATHER_NUDGE") != nullptr; // the results are to be the same
+        const SpirvResult r = EmitSpirv(p, SpirvStage::TestCompute, DenormMode::Preserve, &iface);
         if (!r.error.empty() || !CheckSpirvStructure(r.words).empty()) { std::fprintf(stderr, "case %d: SPIR-V: %s %s\n", c, r.error.c_str(), CheckSpirvStructure(r.words).c_str()); return 1; }
         if (dir != "-") {
             const std::string base = dir + "/case_" + std::to_string(c);

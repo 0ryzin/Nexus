@@ -278,13 +278,13 @@ std::string SurfaceSet::Read(const u32* regs, bool all_colors, const std::vector
             z.stencil = true;
             // (multisampled 24-bit depth is kept as floats: the samples are moved by shaders, whose way
             // through a D24 image is not exact; k / (2^24 - 1) as a 32-bit float is)
-            if (cell.samples() == 1 && CanUse(dev_, VK_FORMAT_D24_UNORM_S8_UINT, kDepthFeatures)) z.format = VK_FORMAT_D24_UNORM_S8_UINT;
+            if (cell.samples() == 1 && dev_.caps().rounds_depth24 && CanUse(dev_, VK_FORMAT_D24_UNORM_S8_UINT, kDepthFeatures)) z.format = VK_FORMAT_D24_UNORM_S8_UINT;
             else { z.format = VK_FORMAT_D32_SFLOAT_S8_UINT; z.z24_as_float = true; }
             break;
         case 0x15:
             z.layout = DepthLayout::X8Z24;
             z.bpp = 4;
-            if (cell.samples() == 1 && CanUse(dev_, VK_FORMAT_X8_D24_UNORM_PACK32, kDepthFeatures)) z.format = VK_FORMAT_X8_D24_UNORM_PACK32;
+            if (cell.samples() == 1 && dev_.caps().rounds_depth24 && CanUse(dev_, VK_FORMAT_X8_D24_UNORM_PACK32, kDepthFeatures)) z.format = VK_FORMAT_X8_D24_UNORM_PACK32;
             else { z.format = VK_FORMAT_D32_SFLOAT; z.z24_as_float = true; }
             break;
         default: return "depth target format " + Hex(z.nv_format) + " is not supported yet";

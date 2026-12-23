@@ -19,6 +19,11 @@ from the statement in this table and checked with tests of its own.
 | Macro SBB subtracts the borrow of the SUB before it | `macro.cpp` | `Mme` |
 | Pixel outputs take four registers for a target with any component | `exit_program.cpp` | `shader/translate.cpp` |
 | LOD modes 6 and 7 read as bias and level; special registers without a use read 0; FSWZADD's four operations; what F2I gives for a NaN with 64-bit sizes; which VOTE and rounding modes can be left out | `frontend/maxwell/translate/impl` | `shader/translate.cpp` |
+| A copy of one line between memory of a block-linear kind and pitch memory shows each GOB row by row (16-byte pieces change places) | `engines/maxwell_dma.cpp` | copy engine in `gpu/engines.cpp` |
+| Macro carry after a subtraction means "nothing borrowed" | `macro.cpp` | `Mme` |
+| Vertex attribute formats G8R8 and X8B8G8R8 are the byte formats; a disabled vertex stream reads as nothing; lines that are not smooth use the aliased width | `engines/maxwell_3d.h`, `maxwell_to_vk.cpp`, `buffer_cache.h`, `vk_rasterizer.cpp` | `gpu/vk/formats.cpp`, `gpu/vk/renderer.cpp` |
+| Texture formats G24R8, G8R24, R32_B24G8 are the depth-stencil formats by their colour names; G4R4 | `texture_cache/format_lookup_table.cpp` | `gpu/texture.cpp`, `gpu/vk/formats.cpp` |
+| Drivers: gathers on AMD, Intel and Qualcomm need 1/512 of a texel; AMD's subgroups are wider than a guest warp, each 32 threads stand for one; AMD's own Windows driver should not be asked for 24-bit depth | `vk_pipeline_cache.cpp`, `backend/spirv/emit_spirv_image.cpp`, `emit_spirv_warp.cpp`, `vulkan_device.cpp` | `gpu/shader/spirv.cpp`, `gpu/vk/device.cpp` |
 
 Two places where NEXUS differs on purpose:
 - With the lower-left origin, NEXUS mirrors a viewport about the window's height. Lichii's formula gives

@@ -7,7 +7,6 @@
 #include <cstdio>
 #include <cstring>
 
-#include "gpu/astc.h"
 #include "gpu/gpu.h"
 #include "gpu/surface_copy.h"
 #include "gpu/texture.h"
@@ -18,7 +17,7 @@ namespace {
 u64 LevelBytes(const TextureLevel& lv) { return (u64{lv.width_el} * lv.height_el * lv.depth * lv.element_bytes + 15) & ~u64{15}; }
 // What one level takes in the staging buffer: the guest's elements, or 32-bit floats for depth.
 u64 UploadBytes(const TexturePlan& p, const TextureLevel& lv) {
-    if (p.astc) return u64{lv.width} * lv.height * lv.depth * 4;
+    if (p.unpacked) return (u64{lv.width} * lv.height * lv.depth * p.unpacked + 15) & ~u64{15};
     if (p.depth || p.stencil) return (u64{lv.width_el} * lv.height_el * lv.depth * (p.stencil ? 1 : 4) + 15) & ~u64{15};
     return LevelBytes(lv);
 }
@@ -419,15 +418,15 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
                 const TextureLevel& lv = l.level[i];
                 const u8* in = t.guest.data() + u64{k} * l.layer_stride + lv.offset;
                 u8* o = out;
-                if (!p.stencil && !p.depth) { // the elements as they are, or ASTC blocks unpacked
+                if (!p.stencil && !p.depth) { // the elements as they are, or compressed blocks unpacked
                     const u32 row = lv.width_el * lv.element_bytes;
-                    std::vector<u8> blocks(p.astc ? u64{row} * lv.height_el : 0);
+                    std::vector<u8> blocks(p.unpacked ? u64{row} * lv.height_el : 0);
                     for (u32 z = 0; z < lv.depth; ++z) {
-                        u8* to = p.astc ? blocks.data() : o;
+                        u8* to = p.unpacked ? blocks.data() : o;
                         if (lv.block_linear) UnpackSlice(in, lv.bl, z, row, lv.height_el, to);
                         else for (u32 y = 0; y < lv.height_el; ++y) std::memcpy(to + u64{y} * row, in + lv.Offset(0, y, z), row);
-                        if (p.astc) DecodeAstc(to, lv.width, lv.height, p.storage.block_w, p.storage.block_h, p.header.srgb, o);
-                        o += p.astc ? u64{lv.width} * lv.height * 4 : u64{row} * lv.height_el;
+                        if (p.unpacked) p.Unpack(to, lv.width, lv.height, o);
+                        o += p.unpacked ? u64{lv.width} * lv.height * p.unpacked : u64{row} * lv.height_el;
                     }
                     out += UploadBytes(p, lv);
                     continue;

@@ -407,7 +407,7 @@ extension is named in the message. Checked against the code on 23 Dec 2026.
 | Depth formats S8, V8Z24 and the coverage formats as targets; colour format A8 and those with a constant in the unused bits (Z, O) | |
 | A viewport X scale of 0; viewports of one draw with different coordinate swizzles | |
 | Front and back polygons filled in different ways without culling | |
-| Smooth points; an aliased line width that differs from the other one | |
+| Smooth points | |
 | Line loops, quads and polygons with tessellation, geometry programs or transform feedback | |
 | Vertex arrays and inline indices in one BEGIN/END; indices past the index buffer's limit | |
 | 16 samples, coverage modes, coverage to colour, rasterising with more samples than the targets, masks or positions that differ between neighbouring pixels | |
@@ -708,7 +708,7 @@ Tests 15d and 17c to 17g in `test_vk_renderer`; sources in docs/research/GPU_FAC
   - two quads (256 pixels), a quad strip and a polygon (128 each), and an incomplete quad
     (nothing drawn);
   - a 3-pixel-wide line;
-  - refusals: flat inputs with quads, a separate aliased width, smooth points.
+  - refusals: smooth points. (A separate aliased width is used for lines that are not smooth, since 23 Dec 2026.)
   - Mutation checks (a wrong second quad triangle, the size not compiled in, the loop not
     closed) each fail one check.
 
@@ -820,6 +820,21 @@ NVIDIA's names in open-gpu-doc list components from the highest bits. S8Z24 has 
     detail. NEXUS does not handle that yet; to be checked (deko3d's default snap is 0).
 - The shader's instance id is the instance counter of BEGIN and the packed draws, with no base
   instance.
+
+## Real graphics cards and wrong input (23 Dec 2026)
+
+What the software driver never showed, taken care of before a graphics card is tried. None of it has run on one.
+
+- **ETC2 and EAC textures** are unpacked on the CPU (`gpu/etc2.cpp`) where the device cannot sample them, which is almost
+  every desktop card, as ASTC is. Checked against SwiftShader's own decoding with random blocks of all five formats, plain,
+  signed and sRGB (`test_vk_renderer` 10d). `NEXUS_VK_ETC2=0` turns the device's support off.
+- **Subgroups of 64 threads** (AMD, so the Steam Deck too): lane numbers, masks, ballots, shuffles and votes take each 32
+  threads as one guest warp. The renderer refused such programs there before. Test: the lane test runs both ways;
+  `NEXUS_VK_WIDE_LANES=1` forces the wide form.
+- **Gathers** get 1/512 of a texel on AMD, Intel and Qualcomm (`NEXUS_VK_GATHER_NUDGE`).
+- **Robust buffer access** is switched on. An index far outside, indices past the buffer's limit and attributes of a stream
+  that is off no longer stop the game: they read zeros, or something that is in the buffer.
+- **Two sides filled in different ways** are drawn once for each side.
 
 ## Review for the first integrated build (22 Dec 2026)
 

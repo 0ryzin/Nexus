@@ -415,17 +415,47 @@ int main() {
             CHECK(r.Submit(gap), "a draw, then another engine: %s", gap.c_str());
             CHECK(rgb_all(r, 255, 0, 0) == 0, "the held draw came before the other engine's write");
         }
+        { // a stream that is switched off gives zeros
+            Rig r(&renderer);
+            rig(r, 1);
+            r.Inc(0x1C00 + 16 * 1, {16u});
+            instanced(r, 1);
+            CHECK(r.Submit(gap) && rgb_all(r, 0, 0, 0) == 0, "an attribute of a stream that is off %s", gap.c_str());
+        }
+        { // an index far outside the vertices: the others are drawn
+            Rig r(&renderer);
+            r.Setup(colours, 1.0f);
+            r.Target(0xD5, true, kW * 4);
+            const u32 wild[6] = {0, 1, 2, 0, 1, 0x7FFFFFF0};
+            r.Put(kIndices, wild, sizeof wild);
+            r.Inc(0x17C8, {u32(kIndices >> 32), u32(kIndices), u32((kIndices + 23) >> 32), u32(kIndices + 23), 2, 0});
+            r.Inc(0x17EC, {(4u << 28) | 6u << 16});
+            CHECK(r.Submit(gap), "a wild index: %s", gap.c_str());
+        }
+        { // four bytes under each of their names, and with red and blue turned round (SWAP_R_AND_B)
+            const struct { u32 widths, swap, value; int red, green, blue; } forms[] = {
+                {0x0A, 0, 0xFF302010, 0x10, 0x20, 0x30}, {0x2F, 0, 0xFF302010, 0x10, 0x20, 0x30}, {0x33, 0, 0xFF302010, 0x10, 0x20, 0x30},
+                {0x32, 0, 0x00002010, 0x10, 0x20, 0}, {0x0A, 1, 0xFF302010, 0x30, 0x20, 0x10}, {0x30, 1, 0xFFF00000, 255, 0, 0}, {0x30, 0, 0xFFF00000, 0, 0, 255}};
+            for (const auto& f : forms) {
+                Rig r(&renderer);
+                rig(r, 1);
+                r.Put(kInst, &f.value, 4);
+                r.Inc(0x1160 + 4 * 1, {1u | f.widths << 21 | 2u << 27 | f.swap << 31});
+                instanced(r, 1);
+                CHECK(r.Submit(gap) && rgb_all(r, u8(f.red), u8(f.green), u8(f.blue)) == 0, "vertex format 0x%X%s %s", f.widths, f.swap ? " swapped" : "", gap.c_str());
+            }
+        }
         { Rig r(&renderer); rig(r, 1); r.Inc(0x1438, {2}); instanced(r, 1); CHECK(r.Submit(gap), "instancing (c): %s", gap.c_str()); CHECK(rgb_all(r, 0, 0, 255) == 0, "instancing (c): base instance 2, blue"); }
         { Rig r(&renderer); r.Setup(colours, 1.0f); r.Target(0xD5, true, kW * 4); r.Inc(0x1160 + 4 * 1, {0x40u | f32x4}); r.Draw();
           CHECK(r.Submit(gap), "constant attribute: %s", gap.c_str()); CHECK(rgb_all(r, 0, 0, 0) == 0, "constant attribute: (0, 0, 0, 1)"); }
     }
-    { // 8: indices past SET_INDEX_BUFFER_C/D: a gap (the channel stops, so a rig of its own)
+    { // 8: indices past SET_INDEX_BUFFER_C/D
         Rig r(&renderer);
         r.Setup(colours, 0.25f);
         r.Target(0xD5, true, kW * 4);
         r.Inc(0x17C8, {u32(kIndices >> 32), u32(kIndices), u32((kIndices + 5) >> 32), u32(kIndices + 5), 0, 0});
         r.Inc(0x17EC, {(4u << 28) | (16u << 16) | 0});
-        CHECK(!r.Submit(gap) && gap.find("limit") != std::string::npos, "indices past the limit refused: %s", gap.c_str());
+        CHECK(r.Submit(gap), "indices past the limit are not read: %s", gap.c_str());
     }
     // ---- clears, blending and depth ----
     constexpr u64 kDepth = kGpu + 0xF0000;
@@ -1132,6 +1162,12 @@ int main() {
                 r.Inc(0x1518, {Fb(1.0f)});
                 const int points = pixels(4, 3);
                 CHECK(points == 3, "a triangle drawn as points: %d pixels %s", points, gap.c_str());
+                // the two sides filled in different ways: one winding as lines, the other filled
+                r.Inc(0x0DAC, {0x1B01, 0x1B02});
+                const int side = pixels(4, 3);
+                put(r, {white(4.5f, 4.5f), white(4.5f, 24.5f), white(44.5f, 4.5f)});
+                const int other = pixels(4, 3);
+                CHECK(std::min(side, other) == lines && std::max(side, other) == filled, "front as lines, back filled: %d and %d pixels %s", side, other, gap.c_str());
                 r.Inc(0x0DAC, {0x1B02, 0x1B02});
             }
             r.Draw(); // (the state is back)
@@ -1305,10 +1341,10 @@ int main() {
             Rig q2(&renderer);
             q2.Setup(colours, 1.0f);
             q2.Target(0xD5, true, kW * 4);
-            q2.Inc(0x13B0, {Fb(1.0f)});
-            q2.Inc(0x13B4, {Fb(2.0f)});
+            q2.Inc(0x13B0, {Fb(20.0f)});
+            q2.Inc(0x13B4, {Fb(1.0f)});
             q2.Inc(0x020C, {1});
-            CHECK(prim(q2, 1, {{10.5f, 15.5f}, {50.5f, 15.5f}}) == -1 && gap.find("aliased line width") != std::string::npos, "a separate aliased line width refused: %s", gap.c_str());
+            CHECK(prim(q2, 1, {{10.5f, 15.5f}, {50.5f, 15.5f}}) / 2 == 20, "a separate width for lines that are not smooth: %s", gap.c_str());
             Rig q3(&renderer);
             q3.Setup(colours, 1.0f);
             q3.Target(0xD5, true, kW * 4);
@@ -1743,7 +1779,8 @@ int main() {
             r.IncSub(1, 0x02BC, {3});
             return r.Submit(gap);
         };
-        { // lanes: 16 threads each write their lane, its five masks, the ballot of the odd threads, the packed thread
+        for (const bool wide : {false, true}) { // (wide: as on devices whose subgroups have more than 32 threads)
+            // lanes: 16 threads each write their lane, its five masks, the ballot of the odd threads, the packed thread
           // id, and SHFL across the quad, up by 1, down by 3, and by an index in the bound's part of the group; the
           // results are checked against the lanes the device reports
             shader_asm::Asm la;
@@ -1763,8 +1800,16 @@ int main() {
             la.Emit(shader_programs::Ldc(24, 0, 0)); la.Emit(shader_programs::Ldc(25, 0, 4));
             la.Emit(R(0x5c10, 24, 24, 14));
             for (u32 k = 0; k < 12; ++k) la.Emit(mem(0xeedc, 2 + k, 24, 4 * k));
+            for (u32 k = 0; k < 4; ++k) { // votes: all, any and equal over the odd threads, all over everyone; not zero: yes
+                la.Emit(Top(0x50d8) | 255 | u64{1} << 45 | u64{k < 3 ? 0u : 7u} << 39 | u64{k < 3 ? k : 0u} << 48 | u64{7} << 16);
+                la.Emit(Top(0x5ca0) | 17 | 3 << 8 | u64{255} << 20 | u64{1} << 39 | u64{7} << 16);
+                la.Emit(mem(0xeedc, 17, 24, 48 + 4 * k));
+            }
             la.Exit();
             Rig r(&renderer);
+            shader::CacheConfig config;
+            config.wide_lanes = wide;
+            r.gpu.shader_cache = std::make_shared<shader::ShaderCache>(config);
             const auto words = la.Finish();
             const bool ok = launch(r, words, tic_tsc::BlockLinear(0x08, 2, kTexture, 1, 1), tic_tsc::Sampler(1, 1, 1), 16, 1);
             u32 out[16][16] = {};
@@ -1789,6 +1834,9 @@ int main() {
                 CHECK(size == 8 || size == 4 || size == 16, "lanes: groups of %u", size);
                 CHECK(bad[0] == 0, "lane masks: %d threads differ", bad[0]);
                 CHECK(bad[1] == 0, "ballot: %d threads differ (%x)", bad[1], out[0][6]);
+                int votes = 0;
+                for (u32 x = 0; x < 16; ++x) votes += out[x][12] || !out[x][13] || out[x][14] || !out[x][15];
+                CHECK(votes == 0, "votes: %d threads differ (%x %x %x %x)", votes, out[0][12], out[0][13], out[0][14], out[0][15]);
                 CHECK(bad[2] == 0, "packed thread id: %d differ", bad[2]);
                 CHECK(bad[3] == 0, "SHFL: %d threads differ (%u %u %u %u)", bad[3], out[1][8], out[1][9], out[1][10], out[1][11]);
             }
@@ -2570,6 +2618,49 @@ int main() {
                 CHECK(plainly > 12 * int(kW * kH) / 4, "ASTC %x: only %d texels are not the error colour", comps, plainly);
             }
     } else std::printf("note: ASTC decoding not compared (the device has none)\n");
+    if (dev->caps().texture_etc2) { // 10d: ETC2 and EAC: NEXUS's decoder against the device's, random blocks
+        std::string why;
+        vk::DeviceOptions without;
+        without.etc2 = false;
+        auto plain = vk::Device::Create(without, why);
+        CHECK(plain && !plain->caps().texture_etc2, "a device without ETC2: %s", why.c_str());
+        vk::VulkanRenderer other(*plain);
+        u32 seed = 7;
+        const auto rnd = [&] { seed = seed * 1664525 + 1013904223; return seed >> 8; };
+        for (const u32 comps : {0x06u, 0x0Au, 0x0Bu, 0x19u, 0x1Au})
+            for (const u32 kind : {2u, comps >= 0x19 ? 1u : 12u}) { // UNORM; SNORM, or sRGB
+                const bool srgb = kind == 12;
+                int bad = 0, worst = 0, varied = 0;
+                for (int round = 0; round < 24; ++round) {
+                    auto tic = tic_tsc::BlockLinear(comps, srgb ? 2 : kind, kTexture, kW, kH);
+                    if (srgb) tic.Set(150, 150, 1);
+                    TextureLayout l;
+                    CHECK(LayoutTexture(DecodeTic(tic.w), TextureComponents(comps), l, why), "ETC2 layout: %s", why.c_str());
+                    std::vector<u8> mem(l.total_bytes);
+                    for (u8& v : mem) v = u8(rnd());
+                    std::vector<u8> got[2];
+                    for (int d = 0; d < 2; ++d) {
+                        Rig r(d ? static_cast<Renderer*>(&other) : &renderer);
+                        texture_rig(r, tic, tic_tsc::Sampler(1, 1, 2));
+                        r.Target(srgb ? 0xD6 : 0xD5, true, kW * 4);
+                        if (srgb) r.Inc(0x15B8, {1});
+                        r.Put(kTexture, mem.data(), mem.size());
+                        r.Draw();
+                        CHECK(r.Submit(gap), "ETC2 %x: %s", comps, gap.c_str());
+                        got[d].resize(kW * kH * 4);
+                        r.Get(kTarget, got[d].data(), got[d].size());
+                    }
+                    for (size_t i = 0; i < got[0].size(); ++i) {
+                        const int e = std::abs(got[0][i] - got[1][i]);
+                        bad += e > 1;
+                        worst = std::max(worst, e);
+                        varied += got[1][i] != 0 && got[1][i] != 255;
+                    }
+                }
+                CHECK(bad == 0, "ETC2 %x, kind %u: %d of %u values differ (worst %d)", comps, kind, bad, 24 * kW * kH * 4, worst);
+                CHECK(varied > 24 * int(kW * kH) / 8, "ETC2 %x: only %d values between the ends", comps, varied);
+            }
+    } else std::printf("note: ETC2 decoding not compared (the device has none)\n");
     { // 11: a pitch texture with the red and blue sources swapped
         std::vector<u8> mem(kW * 4 * kH);
         for (u32 y = 0; y < kH; ++y)
@@ -3185,6 +3276,9 @@ int main() {
                 auto want = [&](u32, u32) { return std::array<u8, 4>{to8(c.r, max_r), to8(c.g, c.max), to8(c.b, c.max), to8(c.a, c.max_a)}; };
                 CHECK(ok && differ(want, 1) == 0, "%s: %d pixels differ (%d %d %d %d) %s", c.name, ok ? differ(want, 1) : -1, px[0], px[1], px[2], px[3], gap.c_str());
             }
+            Rig r(&renderer); // and with 4 bits to each of two: 0xA5
+            const bool ok = draw(r, std::vector<u8>(32, 0xA5), tic_tsc::Pitch(0x1e, 2, kTexture, 16, 2, 32), tic_tsc::Sampler(1, 1, 1), 0, 1, 0, 1);
+            CHECK(ok ? px[0] == 5 * 17 && px[1] == 10 * 17 : gap.find("G4R4") != std::string::npos, "G4R4: %d %d %s", px[0], px[1], gap.c_str());
         }
     }
     std::printf("%d checks, %d failures\n", checks, failures);

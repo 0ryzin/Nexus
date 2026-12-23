@@ -79,7 +79,7 @@ if(WIN32)
   target_link_libraries(nexus_audio PUBLIC ole32)
 endif()
 
-add_library(nexus_gpu STATIC gpu/gpu.cpp gpu/gpu_thread.cpp gpu/command_processor.cpp gpu/engines.cpp gpu/shader/maxwell_decode.cpp gpu/shader/shader_header.cpp gpu/shader/cfg.cpp gpu/shader/ir.cpp gpu/shader/translate.cpp gpu/shader/ir_interp.cpp gpu/shader/spirv.cpp gpu/shader/opt.cpp gpu/shader/cache.cpp gpu/shader/global_bases.cpp gpu/pixel.cpp gpu/astc.cpp gpu/texture.cpp gpu/storage_image.cpp)
+add_library(nexus_gpu STATIC gpu/gpu.cpp gpu/gpu_thread.cpp gpu/command_processor.cpp gpu/engines.cpp gpu/shader/maxwell_decode.cpp gpu/shader/shader_header.cpp gpu/shader/cfg.cpp gpu/shader/ir.cpp gpu/shader/translate.cpp gpu/shader/ir_interp.cpp gpu/shader/spirv.cpp gpu/shader/opt.cpp gpu/shader/cache.cpp gpu/shader/global_bases.cpp gpu/pixel.cpp gpu/astc.cpp gpu/etc2.cpp gpu/texture.cpp gpu/storage_image.cpp)
 # Films: H.264 and VP9 decoders, and the console's video engines (docs/stage2/VIDEO.md)
 add_library(nexus_video STATIC video/h264.cpp video/vp9.cpp video/host1x.cpp video/nvdec.cpp video/vic.cpp)
 target_compile_options(nexus_video PRIVATE ${NEXUS_WARNINGS})

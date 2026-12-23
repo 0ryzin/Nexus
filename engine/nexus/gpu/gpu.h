@@ -106,6 +106,8 @@ public:
     u64 Map(std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u64 size, u32 page_size, u32 kind, bool fixed, u64 gpu_addr);
     bool Unmap(u64 gpu_addr);
     const Mapping* Find(u64 gpu_addr, u64* base = nullptr) const;
+    // Whether the memory there is mapped with a block-linear kind (0 and 0xFD are the pitch ones).
+    bool BlockKind(u64 gpu_addr) const { const Mapping* m = Find(gpu_addr); return m && (m->kind & 0xFF) != 0 && (m->kind & 0xFF) != 0xFD; }
     // Copies through the mappings. False if part of the range is not mapped.
     bool Read(u64 gpu_addr, void* dst, size_t n) const;
     bool Write(u64 gpu_addr, const void* src, size_t n) const;

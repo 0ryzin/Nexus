@@ -2,6 +2,9 @@
 // Texture and sampler plans for the Vulkan renderer. Original NEXUS code; see texture_plan.h.
 #include "gpu/vk/texture_plan.h"
 
+#include "gpu/astc.h"
+#include "gpu/etc2.h"
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -10,6 +13,23 @@
 #include "gpu/vk/formats.h"
 
 namespace nexus::gpu::vk {
+
+namespace {
+bool EtcOf(const TextureHeader& h, EtcKind& k) {
+    switch (h.components) {
+    case 0x06: k = EtcKind::Rgb; return true;
+    case 0x0a: k = EtcKind::RgbA1; return true;
+    case 0x0b: k = EtcKind::Rgba; return true;
+    case 0x19: k = h.r_type == 1 ? EtcKind::R11Signed : EtcKind::R11; return true;
+    case 0x1a: k = h.r_type == 1 ? EtcKind::Rg11Signed : EtcKind::Rg11; return true;
+    default: return false;
+    }
+}
+} // namespace
+void TexturePlan::Unpack(const u8* blocks, u32 width, u32 height, u8* out) const {
+    if (EtcKind k; EtcOf(header, k)) DecodeEtc(blocks, width, height, k, out);
+    else DecodeAstc(blocks, width, height, storage.block_w, storage.block_h, header.srgb, out);
+}
 
 std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, shader::AttrType kind, const Device& dev, TexturePlan& out) {
     out = TexturePlan{};
@@ -71,8 +91,15 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, sha
         out.format = TextureFormat(h, integer, why);
         if (out.format == VK_FORMAT_UNDEFINED) return why;
         if (h.components >= 0x40 && !dev.caps().texture_astc_ldr) {
-            out.astc = true;
+            out.unpacked = 4;
             out.format = h.srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+        }
+        EtcKind etc;
+        if (EtcOf(h, etc) && !dev.caps().texture_etc2) {
+            out.unpacked = EtcTexelBytes(etc);
+            const bool snorm = h.r_type == 1;
+            out.format = h.components == 0x19 ? (snorm ? VK_FORMAT_R16_SNORM : VK_FORMAT_R16_UNORM) : h.components == 0x1a ? (snorm ? VK_FORMAT_R16G16_SNORM : VK_FORMAT_R16G16_UNORM)
+                       : h.srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
         }
         const shader::AttrType want = !integer ? shader::AttrType::Float : h.r_type == 3 ? shader::AttrType::Sint : shader::AttrType::Uint;
         if (want != kind) return "a texture whose integer or float format differs from the type the shader was compiled for";

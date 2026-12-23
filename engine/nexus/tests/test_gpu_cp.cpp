@@ -539,6 +539,34 @@ void TwoD() {
       CHECK(ok2 && out[0] == 100 && out[4] == 240, "2D copy, point sampling with the centre origin: %s (%u %u)", gap.c_str(), out[0], out[4]); }
 }
 
+// One line between block-linear and pitch memory: each GOB comes out row by row, and goes back the same way.
+void CopyBetweenKinds() {
+    Rig r;
+    std::string gap;
+    const u64 tex = kGpu + kSize, out = kData + 0x9000;
+    r.ch.address_space->Reserve(0x20000, 0x20000, 0, true, tex);
+    CHECK(r.ch.address_space->Map(r.mem, kCpu + 0x80000, 0x20000, 0x20000, 0xFE, true, tex) == tex, "a mapping of a block-linear kind");
+    std::vector<u8> pat(0x400);
+    for (size_t i = 0; i < pat.size(); ++i) pat[i] = static_cast<u8>(i * 7 + (i >> 8) * 31 + 3);
+    r.Put(kGpu + 0x80000, pat.data(), pat.size());
+    r.Inc(1, 0x000, {0xB0B5});
+    r.Inc(1, 0x400, {u32(tex >> 32), u32(tex), u32(out >> 32), u32(out), 0, 0, 1000, 1});
+    r.Inc(1, 0x300, {1 | 1 << 7 | 1 << 8});
+    r.Inc(1, 0x400, {u32(out >> 32), u32(out), u32(tex >> 32), u32(tex + 0x1000), 0, 0, 1000, 1});
+    r.Inc(1, 0x300, {1 | 1 << 7 | 1 << 8});
+    r.Inc(1, 0x400, {u32(tex >> 32), u32(tex), u32(tex >> 32), u32(tex + 0x2000), 0, 0, 1000, 1}); // (the same kind: as it is)
+    r.Inc(1, 0x300, {1 | 1 << 7 | 1 << 8});
+    CHECK(r.Submit(r.ch, gap), "copies between kinds: %s", gap.c_str());
+    int bad = 0, back_bad = 0, same_bad = 0;
+    for (u32 k = 0; k < 1000; ++k) {
+        const u32 at = (k & ~511u) + GobOffset(k & 63, k >> 6 & 7);
+        bad += r.R8(out + k) != pat[at];
+        back_bad += r.R8(kGpu + 0x81000 + at) != pat[at];
+        same_bad += r.R8(kGpu + 0x82000 + k) != pat[k];
+    }
+    CHECK(!bad && !back_bad && !same_bad, "GOBs row by row (%d wrong), back (%d), and within one kind (%d)", bad, back_bad, same_bad);
+}
+
 // What NEXUS cannot carry out stops the channel, or is left out (told, and the rest carried out) when the host says so.
 void Refusals() {
     for (int going = 0; going < 2; ++going) {
@@ -584,6 +612,7 @@ int main() {
     InlineAndCopy();
     ThreeD();
     TwoD();
+    CopyBetweenKinds();
     Refusals();
     Unknown();
     std::printf("gpu command processor: %d checks, %d failed\n", checks, failures);

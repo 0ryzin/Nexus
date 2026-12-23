@@ -102,6 +102,7 @@ private:
     VkRenderPass RenderPass(const SurfaceSet& s, std::string& why);
     // what keeps the shaders that a cached pipeline was built from alive (the key holds their addresses)
     std::vector<std::shared_ptr<const shader::CompiledShader>> keep_;
+    int face_pass_ = 0; // a draw whose two sides are filled in different ways: 1 its front faces, 2 its back faces
     u64 blits_ = 0, draws_ = 0, clears_ = 0, dispatches_ = 0;
     std::map<const shader::CompiledShader*, Pipeline> compute_pipelines_;
 };

@@ -687,6 +687,10 @@ public:
                 c[k] = Op(OpFAdd, ft, {c[k], Op(OpFDiv, ft, {o, size[k]})});
             }
         }
+        if (t.kind == ir::TexKind::Gather && iface_.gather_nudge && t.dim == ir::TexDim::D2) {
+            const std::vector<u32> size = size_at(m.Const(it, 0));
+            for (u32 k = 0; k < 2; ++k) c[k] = Op(OpFAdd, ft, {c[k], Op(OpFDiv, ft, {m.ConstF(0x1p-9f), size[k]})});
+        }
         if (t.kind == ir::TexKind::QueryLod) {
             const u32 q = OpV(OpImageQueryLod, m.Vec(ft, 2), {si, Vector(ft, c)});
             return Op(OpCompositeConstruct, v4f, {Op(OpCompositeExtract, ft, {q, 0}), Op(OpCompositeExtract, ft, {q, 1}), m.ConstF(0.0f), m.ConstF(0.0f)});
@@ -925,7 +929,7 @@ public:
         if (sr == ir::kSpecialCoverageMask) return Op(OpBitcast, ut, {Op(OpCompositeExtract, m.I32(), {Op(OpLoad, m.Array(m.I32(), 1), {coverage_in_}), 0})});
         if (sr == 0x13) return Op(OpSelect, ut, {Op(OpLoad, m.Bool(), {helper_}), m.ConstU(~0u), m.ConstU(0)});
         if (sr == 0x00 || (sr >= 0x38 && sr <= 0x3C)) { // the lane; the lanes equal to, below, up to, above, from this one
-            const u32 lane = Op(OpLoad, ut, {lane_id_});
+            const u32 lane = Lane();
             if (sr == 0) return lane;
             const u32 eq = Op(OpShiftLeftLogical, ut, {m.ConstU(1), lane}), lt = Op(OpISub, ut, {eq, m.ConstU(1)});
             if (sr == 0x38) return eq;
@@ -940,16 +944,28 @@ public:
         return Op(OpCompositeExtract, ut, {vec, sr - (tid ? 0x21u : 0x25u)});
     }
     u32 helper_ = 0, lane_id_ = 0;
+    u32 Invocation() { // the thread's number in the device's subgroup
+        if (!lane_id_) {
+            caps_.insert(CapGroupNonUniform);
+            if (stage_ == SpirvStage::Fragment) lane_id_ = Var(ScInput, m_.U32(), {{DecBuiltIn, BuiltInSubgroupLocalInvocationId}, {DecFlat}});
+            else lane_id_ = Var(ScInput, m_.U32(), {{DecBuiltIn, BuiltInSubgroupLocalInvocationId}});
+        }
+        return Op(OpLoad, m_.U32(), {lane_id_});
+    }
+    u32 Lane() { const u32 id = Invocation(); return iface_.wide_lanes ? Op(OpBitwiseAnd, m_.U32(), {id, m_.ConstU(31)}) : id; } // in its guest warp
+    u32 BallotOf(u32 predicate) { // the 32 bits of the thread's warp
+        Module& m = m_;
+        const u32 ut = m.U32();
+        caps_.insert(CapGroupNonUniform);
+        caps_.insert(CapGroupNonUniformBallot);
+        const u32 all = OpV(OpGroupNonUniformBallot, m.Vec(ut, 4), {m.ConstU(ScopeSubgroup), predicate});
+        return iface_.wide_lanes ? Op(OpVectorExtractDynamic, ut, {all, Op(OpShiftRightLogical, ut, {Invocation(), m.ConstU(5)})}) : Op(OpCompositeExtract, ut, {all, 0});
+    }
     void DeclareSpecials() {
         Module& m = m_;
         for (u32 sr : p_.specials) {
             if (sr >= 0x21 && sr <= 0x23 && !local_id_) local_id_ = Var(ScInput, m.Vec(m.U32(), 3), {{DecBuiltIn, BuiltInLocalInvocationId}});
             if (sr == 0x13) helper_ = Var(ScInput, m.Bool(), {{DecBuiltIn, BuiltInHelperInvocation}});
-            if ((sr == 0 || (sr >= 0x38 && sr <= 0x3C)) && !lane_id_) {
-                caps_.insert(CapGroupNonUniform);
-                if (stage_ == SpirvStage::Fragment) lane_id_ = Var(ScInput, m.U32(), {{DecBuiltIn, BuiltInSubgroupLocalInvocationId}, {DecFlat}});
-                else lane_id_ = Var(ScInput, m.U32(), {{DecBuiltIn, BuiltInSubgroupLocalInvocationId}});
-            }
             if (sr == ir::kSpecialSampleId) {
                 sample_id_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInSampleId}, {DecFlat}});
                 caps_.insert(CapSampleRateShading);
@@ -1688,17 +1704,22 @@ private:
                 break;
             }
             case O::Ballot:
-                caps_.insert(CapGroupNonUniform);
-                caps_.insert(CapGroupNonUniformBallot);
-                v = Op(OpCompositeExtract, ut, {OpV(OpGroupNonUniformBallot, m.Vec(ut, 4), {m.ConstU(ScopeSubgroup), A(0)}), 0});
+                v = BallotOf(A(0));
                 break;
             case O::Shuffle:
                 caps_.insert(CapGroupNonUniform);
                 caps_.insert(in.imm ? CapGroupNonUniformQuad : CapGroupNonUniformShuffle);
                 v = in.imm ? Op(OpGroupNonUniformQuadSwap, ut, {m.ConstU(ScopeSubgroup), A(0), m.ConstU(in.imm - 1)})
-                           : Op(OpGroupNonUniformShuffle, ut, {m.ConstU(ScopeSubgroup), A(0), A(1)});
+                           : Op(OpGroupNonUniformShuffle, ut, {m.ConstU(ScopeSubgroup), A(0), !iface_.wide_lanes ? A(1) : Op(OpBitwiseOr, ut, {Op(OpBitwiseAnd, ut, {A(1), m.ConstU(31)}), Op(OpBitwiseAnd, ut, {Invocation(), m.ConstU(~31u)})})});
                 break;
             case O::Vote: { // over the device's subgroup: a guest warp is 32 threads, the device's may be another size
+                if (iface_.wide_lanes) {
+                    const u32 yes = BallotOf(A(0)), none = Op(OpIEqual, bt, {yes, m.ConstU(0)});
+                    if (in.imm == 1) { v = Op(OpLogicalNot, bt, {none}); break; }
+                    v = Op(OpIEqual, bt, {yes, BallotOf(m.ConstB(true))}); // all; or none, when the threads are to agree
+                    if (in.imm != 0) v = Op(OpLogicalOr, bt, {v, none});
+                    break;
+                }
                 caps_.insert(CapGroupNonUniform);
                 caps_.insert(CapGroupNonUniformVote);
                 v = Op(in.imm == 0 ? OpGroupNonUniformAll : in.imm == 1 ? OpGroupNonUniformAny : OpGroupNonUniformAllEqual, bt, {m.ConstU(ScopeSubgroup), A(0)});

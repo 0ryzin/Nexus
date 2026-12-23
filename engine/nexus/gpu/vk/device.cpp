@@ -68,6 +68,8 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     c.api_version = pr.apiVersion;
     c.vendor_id = pr.vendorID;
     c.device_id = pr.deviceID;
+    c.gather_nudge = c.vendor_id == 0x1002 || c.vendor_id == 0x8086 || c.vendor_id == 0x5143; // AMD, Intel, Qualcomm
+    if (const char* e = std::getenv("NEXUS_VK_GATHER_NUDGE")) c.gather_nudge = *e == '1';
     c.type = pr.deviceType;
     c.cpu = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
     c.limits = DeviceLimits::From(pr.limits);
@@ -132,14 +134,15 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
             c.max_allocation = p11.maxMemoryAllocationSize;
             c.host_import_align = hostp.minImportedHostPointerAlignment;
             c.driver_name = p12.driverName;
+            c.rounds_depth24 = p12.driverID != VK_DRIVER_ID_AMD_PROPRIETARY;
             const VkSubgroupFeatureFlags ops = p11.subgroupSupportedOperations;
-            if (p11.subgroupSize <= 32) { // (a guest warp's masks have 32 bits)
-                if (ops & VK_SUBGROUP_FEATURE_BALLOT_BIT) c.lane_stages = p11.subgroupSupportedStages;
-                if (ops & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) c.shuffle_stages = p11.subgroupSupportedStages;
-            }
+            c.wide_lanes = p11.subgroupSize > 32; // (a guest warp has 32 threads)
+            if (std::getenv("NEXUS_VK_WIDE_LANES")) c.wide_lanes = true;
+            if (ops & VK_SUBGROUP_FEATURE_BALLOT_BIT) c.lane_stages = p11.subgroupSupportedStages;
+            if (ops & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) c.shuffle_stages = p11.subgroupSupportedStages;
             if (ops & VK_SUBGROUP_FEATURE_QUAD_BIT)
                 c.quad_stages = p11.subgroupSupportedStages & (p11.subgroupQuadOperationsInAllStages ? ~0u : VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT);
-            if (p11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_VOTE_BIT) c.vote_stages = p11.subgroupSupportedStages;
+            if (ops & (c.wide_lanes ? VK_SUBGROUP_FEATURE_BALLOT_BIT : VK_SUBGROUP_FEATURE_VOTE_BIT)) c.vote_stages = p11.subgroupSupportedStages;
             c.denorm_preserve32 = p12.shaderDenormPreserveFloat32;
             c.denorm_flush32 = p12.shaderDenormFlushToZeroFloat32;
             c.signed_zero_inf_nan32 = p12.shaderSignedZeroInfNanPreserveFloat32;
@@ -151,6 +154,7 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
 
     VkPhysicalDeviceFeatures want{};
     const VkPhysicalDeviceFeatures& h = have.features;
+    want.robustBufferAccess = h.robustBufferAccess; // indices and offsets a game gets wrong read nothing, instead of ending the device
     want.geometryShader = c.geometry = h.geometryShader;
     want.tessellationShader = c.tessellation = h.tessellationShader;
     want.shaderInt64 = c.int64 = h.shaderInt64;
@@ -179,6 +183,7 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     want.textureCompressionASTC_LDR = c.texture_astc_ldr = h.textureCompressionASTC_LDR;
     if (const char* off = std::getenv("NEXUS_VK_ASTC"); !opt.astc || (off && off[0] == '0')) c.texture_astc_ldr = false; // unpacked on the CPU, as for devices without
     want.textureCompressionETC2 = c.texture_etc2 = h.textureCompressionETC2;
+    if (const char* off = std::getenv("NEXUS_VK_ETC2"); !opt.etc2 || (off && off[0] == '0')) c.texture_etc2 = false;
     VkPhysicalDeviceVulkan12Features want12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     want12.bufferDeviceAddress = c.buffer_device_address = have12.bufferDeviceAddress;
     want12.samplerFilterMinmax = c.filter_minmax = have12.samplerFilterMinmax;
