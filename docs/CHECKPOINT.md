@@ -80,7 +80,7 @@ nobody needs in real time; changed since.)
 2. **AudioRenderer:** done, except `audctl` (system volumes; few games use it) and manual execution mode.
 3. **xenOS:** the inventory is in `docs/stage2/SERVICES.md`. Still missing:
    - films: VP8 and H.265 (rare), interlaced H.264, `/dev/nvhost-nvjpg` (docs/stage2/VIDEO.md; H.264 and VP9 are done);
-   - `mii`: conversion from and to the 3DS and stored formats (gaps); the console's own default characters;
+   - `mii`: the console's own default characters (NEXUS has its own; the conversions are done);
    - rare SVCs: 0x23, 0x40-0x44, 0x50.
 4. **Input:** done (per-controller dead zones, calibration, triggers and vibration since 23 Dec: `test_pads` 48 checks,
    `pad_feel.py` 8 checks), except: keyboard bindings made in an "input profile" of the production engine for controllers.
