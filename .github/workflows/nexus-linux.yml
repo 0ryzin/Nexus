@@ -30,11 +30,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # 0.9.8 targets Linux AMD64 (PCs and the Steam Deck) only; ARM64 builds are paused.
-          # To build them again add: - arch: arm64 / runner: ubuntu-24.04-arm
-          - arch: amd64
-            runner: ubuntu-24.04
+        # AMD64 (PCs and the Steam Deck); private test builds also ARM64
+        include: ${{ fromJSON(startsWith(github.ref, 'refs/heads/build/private-') && '[{"arch":"amd64","runner":"ubuntu-24.04"},{"arch":"arm64","runner":"ubuntu-24.04-arm"}]' || '[{"arch":"amd64","runner":"ubuntu-24.04"}]') }}
     env:
       CCACHE_DIR: ${{ github.workspace }}/engine-src/.ccache
       CCACHE_MAXSIZE: 3G
@@ -234,17 +231,13 @@ jobs:
   package:
     name: NEXUS for Linux ${{ matrix.arch }} (AppImage, tar.gz)
     needs: engine
-    if: ${{ always() && (needs.engine.result == 'success' || (inputs.engine_run && needs.engine.result == 'skipped')) }}
+    if: ${{ always() && (needs.engine.result == 'success' || (startsWith(github.ref, 'refs/heads/build/private-') && needs.engine.result == 'failure') || (inputs.engine_run && needs.engine.result == 'skipped')) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          # AMD64 only for 0.9.8 (see the engine job); ARM64: arch arm64, runner ubuntu-24.04-arm, ai aarch64
-          - arch: amd64
-            runner: ubuntu-24.04
-            ai: x86_64
+      matrix: # (as the engine job)
+        include: ${{ fromJSON(startsWith(github.ref, 'refs/heads/build/private-') && '[{"arch":"amd64","runner":"ubuntu-24.04","ai":"x86_64"},{"arch":"arm64","runner":"ubuntu-24.04-arm","ai":"aarch64"}]' || '[{"arch":"amd64","runner":"ubuntu-24.04","ai":"x86_64"}]') }}
     steps:
       - uses: actions/checkout@v4
 
