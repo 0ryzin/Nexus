@@ -1132,3 +1132,11 @@ guard is now 20 thousand million with a host thread per core; the test's time li
 2. **Fix:** `jit/a32_translate.cpp`, `jit/a32_tr.h`, `jit/a32_translate_fp.cpp`; docs/stage2/JIT.md.
 3. **Found on the way:** a fault of a T32 Advanced SIMD load named the A32 form of the instruction (`cpu/a32_thumb.cpp`, `Sub`).
 4. **Tested:** `jit_check --a32`, `--t32`, `--a32-fp`, `--t32-fp`, each also with `--a64-host`.
+
+## Independent engine (engine/nexus): Vulkan calls checked by the validation layer (23 Dec 2026)
+1. **Problem (found by the layer, no game run):** without a shader cache on disk (homebrew, or the cache switched off) programs were
+   compiled for a device that keeps subnormal numbers, whatever the device can do, and without its other particulars (gathering, wide
+   lanes). A graphics card's driver may refuse such a program.
+2. **Fix:** `Renderer::NewShaderCache` (`gpu/renderer.h`, `gpu/vk/renderer.cpp`), `NeedShaderCache` (`gpu/engines.cpp`).
+3. **Also:** a storage image that NEXUS cannot use, and transform feedback that cannot be captured, no longer stop the game (told).
+4. **Tested:** `nexus-vulkan-check` has no error left; software Vulkan only.

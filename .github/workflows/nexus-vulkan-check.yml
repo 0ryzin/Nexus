@@ -1,0 +1,44 @@
+# The renderer's own tests under Khronos' validation layer, with synchronisation validation: what NEXUS does that Vulkan
+# does not allow. A software driver forgives much of that; a graphics card's driver need not.
+name: nexus-vulkan-check
+
+on:
+  push:
+    branches: [engine-dev, "homebrew-3d-*"]
+    paths: ["engine/nexus/gpu/**", "engine/nexus/tests/test_vk*", ".github/workflows/nexus-vulkan-check.yml", ".github/scripts/validation.sh"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexus-vulkan-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validation:
+    name: Vulkan validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build cmake libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers libxcb1-dev xvfb xauth lld
+      - name: Build
+        run: |
+          cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target test_vk_device test_vk_renderer test_vk_present test_vk_residency
+      - name: Run the tests under the validation layer
+        run: |
+          export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          bad=0; run() { .github/scripts/validation.sh "$@" || bad=1; }
+          run device build/test_vk_device
+          run renderer build/test_vk_renderer
+          NEXUS_VK_BARE=1 run renderer_bare build/test_vk_renderer
+          NEXUS_TEST_TRACKED=1 run renderer_tracked build/test_vk_renderer
+          run residency build/test_vk_residency 300 1
+          run residency_thread build/test_vk_residency --thread 300 2
+          NEXUS_REQUIRE_DISPLAY=1 run present xvfb-run -a -s "-screen 0 640x480x24" build/test_vk_present
+          exit $bad

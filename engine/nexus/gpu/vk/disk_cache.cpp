@@ -32,15 +32,17 @@ std::string Replace(const std::string& path, const char (&magic)[8], const std::
 }
 }
 
-DiskCache::DiskCache(Device& dev) : dev_(dev) {
+shader::CacheConfig ShaderConfig(const Device& dev) {
     shader::CacheConfig c;
     const Capabilities& caps = dev.caps();
     c.denorm = caps.denorm_mode;
     c.gather_nudge = caps.gather_nudge;
     c.wide_lanes = caps.wide_lanes;
     c.device = caps.device_name + " | " + caps.driver_name;
-    shaders_ = std::make_shared<shader::ShaderCache>(c);
+    return c;
 }
+
+DiskCache::DiskCache(Device& dev) : dev_(dev), shaders_(std::make_shared<shader::ShaderCache>(ShaderConfig(dev))) {}
 
 std::string DiskCache::Load(const std::string& dir, const std::string& name, const std::function<void(u32, u32)>& progress) {
     std::error_code ec;

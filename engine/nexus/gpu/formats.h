@@ -22,7 +22,7 @@ struct ColorFormatInfo {
 // (what the GPU writes there is not confirmed).
 inline bool UnusedAlpha(u32 nv) {
     switch (nv) {
-    case 0xC3: case 0xC4: case 0xC5: case 0xCE: case 0xE6: case 0xE7: case 0xF8: case 0xF9: case 0xFA: case 0xFD: case 0xFE: return true;
+    case 0xC3: case 0xC4: case 0xC5: case 0xCE: case 0xE6: case 0xE7: case 0xF8: case 0xF9: case 0xFA: case 0xFB: case 0xFC: case 0xFD: case 0xFE: return true;
     default: return false;
     }
 }
@@ -58,7 +58,7 @@ inline ColorFormatInfo ColorFormat(u32 nv) {
         {0xF2, "RF16", 2, NumKind::Float}, {0xF3, "R8", 1, NumKind::Float},
         {0xF4, "RN8", 1, NumKind::Float}, {0xF5, "RS8", 1, NumKind::Sint},
         {0xF6, "RU8", 1, NumKind::Uint}, {0xF7, "A8", 1, NumKind::Float}, {0xFD, "Z8R8G8B8", 4, NumKind::Float}, {0xFE, "O8R8G8B8", 4, NumKind::Float}, {0xF9, "X8B8G8R8", 4, NumKind::Float},
-        {0xFA, "X8BL8GL8RL8", 4, NumKind::Float}, {0xF8, "X1R5G5B5", 2, NumKind::Float},
+        {0xFA, "X8BL8GL8RL8", 4, NumKind::Float}, {0xF8, "X1R5G5B5", 2, NumKind::Float}, {0xFB, "Z1R5G5B5", 2, NumKind::Float}, {0xFC, "O1R5G5B5", 2, NumKind::Float},
     };
     for (const E& e : t) if (e.nv == nv) return {e.nv, e.n, e.b, e.k};
     return {nv, nullptr, 0, NumKind::Float};

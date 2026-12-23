@@ -406,10 +406,10 @@ float; the coverage depth formats; cube faces that are not square; an image type
 
 | Refused | Note |
 |---|---|
-| Depth format V8Z24 and the coverage formats as targets; colour formats with 15 bits and a constant in the last (Z1, O1). (A8 is kept as red since 23 Dec 2026; Z8 and O8 leave the unused byte as it is, as X8 does) | |
+| Depth format V8Z24 and the coverage formats as targets; (A8 is kept as red since 23 Dec 2026; Z8, O8, Z1 and O1 leave the unused bits as they are, as X8 and X1 do) | |
 | Viewports of one draw with different coordinate swizzles | |
 | (Smooth points are drawn as squares, told.) | |
-| Line loops, quads and polygons with tessellation, geometry programs or transform feedback | |
+| Line loops, quads and polygons with tessellation or geometry programs. (Transform feedback of them, into a full buffer or without the device's extension captures nothing, told) | |
 | Vertex arrays and inline indices in one BEGIN/END | |
 | 16 samples and the coverage modes as targets. (Coverage to colour, rasterising with more samples than the targets, and masks or positions that differ between neighbouring pixels are left out and told.) | |
 | Write masks or blend state that differ between list position and target number in a reordered `CT_SELECT`; two-source blending with several targets | |
@@ -1007,6 +1007,12 @@ Tests:
   `test_vk_present`; moving the blit one pixel right failed the `test_ipc` window check.
 
 ## Validation
+
+**Khronos' validation layer** (since 23 Dec 2026, workflow `nexus-vulkan-check`, `.github/scripts/validation.sh`): the renderer's own
+tests, the random work of `test_vk_residency`, the presenter, and in `nexus-homebrew` the whole programs run with every Vulkan
+call checked, synchronisation validation included. The first run found one error: programs compiled for a cache that is not
+kept on disk declared `DenormPreserve` on devices without it (`Renderer::NewShaderCache` now gives them the device's own
+configuration). A software driver forgives such errors, a graphics card's driver need not.
 
 `tests/test_draw.c` runs inside `test_ipc` (8 checks), with libnx's own nvdrv client code
 (host-compiled, unmodified). The steps:
