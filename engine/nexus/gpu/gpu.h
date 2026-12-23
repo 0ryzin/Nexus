@@ -259,7 +259,8 @@ public:
     void StartThread(std::function<void(std::function<void()>)> post, std::function<void(bool)> busy);
     void StopThread(); // finishes nothing: queued work is dropped
     bool threaded() const { return threaded_.load(std::memory_order_relaxed); }
-    bool Idle(); // the thread has nothing left that it can do
+    bool Idle(); // the thread has nothing left that it can do, and neither have others that reach syncpoints
+    std::atomic<int> other_work{0}; // those (the video engines), while they have work
     // Something to do after all the work queued before it (showing a frame); at once without a thread.
     void Do(std::function<void()> job);
     // To be held by other threads around anything that the GPU's work uses: channels, address spaces, the

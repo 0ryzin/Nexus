@@ -4,13 +4,7 @@
 // Intel SDM.
 #include "jit/simd_x64.h"
 
-#if defined(__x86_64__) || defined(_M_X64)
-#if defined(_MSC_VER)
-#include <intrin.h>
-#else
-#include <cpuid.h>
-#endif
-#endif
+#include "common/host_cpu.h"
 
 namespace nexus::jit {
 
@@ -862,33 +856,7 @@ SimdKind KindOf(const Inst& i) {
 }
 } // namespace
 
-bool HostHasAvx2Fma() {
-#if defined(__x86_64__) || defined(_M_X64)
-    static const bool has = [] {
-        u32 r[4] = {};
-#if defined(_MSC_VER)
-        int t[4];
-        __cpuid(t, 1); for (int k = 0; k < 4; ++k) r[k] = static_cast<u32>(t[k]);
-#else
-        if (!__get_cpuid(1, &r[0], &r[1], &r[2], &r[3])) return false;
-#endif
-        if (!(r[2] >> 12 & 1) || !(r[2] >> 27 & 1) || !(r[2] >> 28 & 1)) return false; // FMA, OSXSAVE, AVX
-        u32 xcr0;
-#if defined(_MSC_VER)
-        xcr0 = static_cast<u32>(_xgetbv(0));
-        __cpuidex(t, 7, 0); for (int k = 0; k < 4; ++k) r[k] = static_cast<u32>(t[k]);
-#else
-        u32 high;
-        __asm__ volatile("xgetbv" : "=a"(xcr0), "=d"(high) : "c"(0));
-        if (!__get_cpuid_count(7, 0, &r[0], &r[1], &r[2], &r[3])) return false;
-#endif
-        return (xcr0 & 6) == 6 && (r[1] >> 5 & 1); // XMM and YMM state kept; AVX2
-    }();
-    return has;
-#else
-    return false;
-#endif
-}
+bool HostHasAvx2Fma() { return nexus::HostHasAvx2Fma(); }
 
 void FillSimdConsts(u64 (&c)[kSimdConsts][2]) {
     const auto set = [&](Const k, u64 lo, u64 hi) { c[k][0] = lo; c[k][1] = hi; };

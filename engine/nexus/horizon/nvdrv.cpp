@@ -31,6 +31,7 @@
 #include "horizon/services.h"
 #include "horizon/table_service.h"
 #include "kernel/kernel.h"
+#include "video/host1x.h"
 
 namespace nexus::horizon {
 
@@ -68,6 +69,7 @@ struct NvState {
     bool firmware_margin = false;
     struct Zbc { u32 color_ds[4], color_l2[4], depth, format, type; };
     std::vector<Zbc> zbc;
+    std::shared_ptr<video::Host1x> host1x; // the video engines, once a channel of theirs is open
 };
 
 // One ioctl as a device sees it.
@@ -434,6 +436,119 @@ private:
     std::shared_ptr<gpu::AddressSpace> as_;
 };
 
+// ---------------- /dev/nvhost-nvdec, /dev/nvhost-vic ----------------
+// Channels of the video engines (video/host1x.h): ioctls of type 0, by libnx's structures.
+class VideoChannel final : public Device {
+public:
+    VideoChannel(std::shared_ptr<NvState> s, const char* path, u32 cls) : s_(std::move(s)), path_(path), class_(cls) { syncpoint_ = s_->gpu->syncpoints.Allocate(); }
+    ~VideoChannel() override {
+        for (const u32 h : mapped_) s_->host1x->io.Unmap(h);
+        if (syncpoint_) { // what was submitted ends first
+            s_->host1x->WaitFor(syncpoint_, s_->gpu->syncpoints.Max(syncpoint_));
+            s_->gpu->syncpoints.Free(syncpoint_);
+        }
+    }
+    const char* Path() const override { return path_; }
+    u32 Ioctl(Io& io) override {
+        if (io.type == 0x48 && io.nr == 0x01) return NvSuccess; // SET_NVMAP_FD: checked by the session
+        if (io.type != 0) return Gap(io, std::string(Path()) + " " + IoName(io));
+        switch (io.nr) {
+        case 0x01: return Submit(io);
+        case 0x02: // GET_SYNCPOINT {module, out id}
+            if (!io.Need(8)) return NvInvalidSize;
+            if (!syncpoint_) return Gap(io, "no free syncpoint for a new channel");
+            io.Put<u32>(4, syncpoint_);
+            return NvSuccess;
+        case 0x03: // GET_WAITBASE {module, out id}: none
+            if (!io.Need(8)) return NvInvalidSize;
+            io.Put<u32>(4, 0);
+            return NvSuccess;
+        case 0x07: return NvSuccess; // SET_SUBMIT_TIMEOUT {timeout}
+        case 0x08: // SET_CLK_RATE {rate, module}: kept, for whoever asks
+            if (!io.Need(8)) return NvInvalidSize;
+            rate_ = io.Get<u32>(0);
+            return NvSuccess;
+        case 0x14:
+        case 0x23: // GET_CLK_RATE {out rate, module}
+            if (!io.Need(8)) return NvInvalidSize;
+            io.Put<u32>(0, rate_);
+            return NvSuccess;
+        case 0x09:   // MAP_BUFFER {count, reserved, compressed u8, pad, {handle, out address}[]}
+        case 0x0A: { // UNMAP_BUFFER
+            if (!io.Need(12)) return NvInvalidSize;
+            const u32 n = io.Get<u32>(0);
+            if (io.arg.size() < 12 + size_t{8} * n) return NvInvalidSize;
+            for (u32 i = 0; i < n; ++i) {
+                const u32 h = io.Get<u32>(12 + 8 * i);
+                if (io.nr == 0x0A) {
+                    const auto it = std::find(mapped_.begin(), mapped_.end(), h);
+                    if (it == mapped_.end()) continue;
+                    s_->host1x->WaitFor(syncpoint_, s_->gpu->syncpoints.Max(syncpoint_)); // (work that uses it)
+                    s_->host1x->io.Unmap(h);
+                    mapped_.erase(it);
+                    io.Put<u32>(12 + 8 * i + 4, 0);
+                    continue;
+                }
+                const gpu::NvMapObject* o = s_->gpu->nvmap.Find(h);
+                if (!o || !o->allocated) return NvBadValue;
+                const u32 at = s_->host1x->io.Map(h, *o);
+                if (!at) return NvInsufficientMemory;
+                mapped_.push_back(h);
+                io.Put<u32>(12 + 8 * i + 4, at);
+            }
+            return NvSuccess;
+        }
+        default: return Gap(io, std::string(Path()) + " " + IoName(io));
+        }
+    }
+
+private:
+    // {command buffers, relocations, syncpoint increments, fences (counts); {handle, offset, words}[];
+    //  relocations {16 bytes}[], shifts {4}[]; {syncpoint, increments, wait base, next, prev}[]; out threshold[]}
+    u32 Submit(Io& io) {
+        if (!io.Need(16)) return NvInvalidSize;
+        const u32 n = io.Get<u32>(0), relocs = io.Get<u32>(4), incrs = io.Get<u32>(8), fences = io.Get<u32>(12);
+        if (n > 0x400 || relocs > 0x400 || incrs > 0x100 || fences > 0x100) return NvBadValue;
+        const size_t reloc_at = 16 + size_t{12} * n, incr_at = reloc_at + size_t{20} * relocs, fence_at = incr_at + size_t{20} * incrs;
+        if (!io.Need(fence_at + size_t{4} * fences)) return NvInvalidSize;
+        const auto word = [&](u32 handle, u64 offset, size_t bytes, auto&& f) {
+            const gpu::NvMapObject* o = s_->gpu->nvmap.Find(handle);
+            if (!o || !o->allocated || offset + bytes > o->size) return false;
+            return f(*o->memory, o->addr + offset);
+        };
+        for (u32 i = 0; i < relocs; ++i) { // an address that the program left out: {command buffer, offset, target buffer, offset}, shift
+            const size_t at = reloc_at + size_t{16} * i;
+            const gpu::NvMapObject* o = s_->gpu->nvmap.Find(io.Get<u32>(at + 8));
+            if (!o || !o->allocated) return NvBadValue;
+            const u32 base = s_->host1x->io.Map(io.Get<u32>(at + 8), *o);
+            if (!base) return NvInsufficientMemory;
+            mapped_.push_back(io.Get<u32>(at + 8));
+            const u32 v = (base + io.Get<u32>(at + 12)) >> (io.Get<u32>(reloc_at + size_t{16} * relocs + size_t{4} * i) & 31);
+            if (!word(io.Get<u32>(at), io.Get<u32>(at + 4), 4, [&](GuestMemory& m, u64 a) { return m.Write(a, &v, 4) == MemFault::None; })) return NvBadValue;
+        }
+        std::vector<std::vector<u32>> gathers(n);
+        for (u32 i = 0; i < n; ++i) {
+            const u32 words = io.Get<u32>(16 + 12 * i + 8);
+            if (words > 0x40000) return NvBadValue;
+            gathers[i].resize(words);
+            if (words && !word(io.Get<u32>(16 + 12 * i), io.Get<u32>(16 + 12 * i + 4), size_t{4} * words, [&](GuestMemory& m, u64 a) { return m.Read(a, gathers[i].data(), size_t{4} * words) == MemFault::None; })) return NvBadValue;
+        }
+        std::vector<video::Host1x::Increment> increments(incrs);
+        for (u32 i = 0; i < incrs; ++i) {
+            increments[i] = {io.Get<u32>(incr_at + 20 * i), io.Get<u32>(incr_at + 20 * i + 4)};
+            if (!gpu::Syncpoints::Valid(increments[i].id) || increments[i].count > 0x1000) return NvBadValue;
+            const u32 value = s_->gpu->syncpoints.ReserveIncrements(increments[i].id, increments[i].count);
+            if (i < fences) io.Put<u32>(fence_at + 4 * i, value);
+        }
+        s_->host1x->Submit(class_, std::move(gathers), std::move(increments));
+        return NvSuccess;
+    }
+    std::shared_ptr<NvState> s_;
+    const char* path_;
+    u32 class_, syncpoint_ = 0, rate_ = 0;
+    std::vector<u32> mapped_;
+};
+
 // ---------------- /dev/nvhost-ctrl ----------------
 class Ctrl final : public Device {
 public:
@@ -528,10 +643,13 @@ public:
 
 private:
     u32 WouldBlock(Io& io, u32 id, u32 th) {
-        std::string gap; // queued GPU work that can run now may get the syncpoint there
-        bool reached = false;
-        if (!s_->gpu->WaitFor(id, th, reached, gap)) return Gap(io, gap);
-        if (reached) return NvSuccess;
+        for (int round = 0; round < 3; ++round) { // (the GPU's work may wait for the video engines', and the other way round)
+            std::string gap; // queued GPU work that can run now may get the syncpoint there
+            bool reached = false;
+            if (!s_->gpu->WaitFor(id, th, reached, gap)) return Gap(io, gap);
+            if (reached || (s_->host1x && s_->host1x->WaitFor(id, th))) return NvSuccess;
+            if (!s_->host1x) break;
+        }
         return Gap(io, "a blocking wait for syncpoint " + std::to_string(id) + " to reach " + std::to_string(th) + " (at " +
                            std::to_string(s_->gpu->syncpoints.Value(id)) + "): no queued GPU work can get it there");
     }
@@ -690,6 +808,18 @@ public:
     }
 
 private:
+    void VideoEngines(kernel::Kernel& k) {
+        if (s_->host1x) return;
+        s_->host1x = std::make_shared<video::Host1x>(s_->gpu);
+        auto told = std::make_shared<std::vector<std::string>>(); // each thing once
+        const auto tell = [&k, told](const std::string& m) {
+            if (told->size() < 100 && std::find(told->begin(), told->end(), m) == told->end()) { told->push_back(m); k.Notice(m); }
+        };
+        if (!s_->thread) { s_->host1x->report = tell; return; }
+        s_->host1x->report = [&k, tell](const std::string& m) { k.Post([tell, m] { tell(m); }); };
+        s_->host1x->Start([&k](bool on) { k.host_work += on ? 1 : -1; });
+        k.AtShutdown([h = std::weak_ptr<video::Host1x>(s_->host1x)] { if (auto p = h.lock()) p->Stop(); });
+    }
     HandlerStatus Open(CmifContext& c) {
         std::vector<u8> b;
         if (!c.ReadInBuffer(0, b, true)) return c.Gap("nvdrv Open: the path buffer is not readable");
@@ -701,7 +831,11 @@ private:
         else if (path == "/dev/nvhost-ctrl") d = std::make_shared<Ctrl>(s_);
         else if (path == "/dev/nvhost-ctrl-gpu") d = std::make_shared<CtrlGpu>(s_);
         else if (path == "/dev/nvhost-gpu") d = std::make_shared<ChannelDevice>(s_);
-        else if (path == "/dev/nvhost-as-gpu") {
+        else if (path == "/dev/nvhost-nvdec" || path == "/dev/nvhost-vic") {
+            VideoEngines(c.kernel);
+            const bool vic = path == "/dev/nvhost-vic";
+            d = std::make_shared<VideoChannel>(s_, vic ? "/dev/nvhost-vic" : "/dev/nvhost-nvdec", vic ? 0x5D : 0xF0);
+        } else if (path == "/dev/nvhost-as-gpu") {
             auto as = std::make_shared<AsGpu>(s_);
             as->find_channel = [this](u32 fd) -> ChannelDevice* {
                 auto it = fds_.find(fd);

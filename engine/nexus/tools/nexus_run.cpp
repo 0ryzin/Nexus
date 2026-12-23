@@ -170,6 +170,7 @@ int main(int argc, char** argv) {
         std::fwrite(s.data(), 1, s.size(), stdout);
         std::fflush(stdout);
     };
+    rt.kernel().on_notice = [](std::string_view s) { std::fprintf(stderr, "nexus_run: notice: %.*s\n", (int)s.size(), s.data()); };
     if (trace) rt.kernel().on_trace = [](std::string_view s) { std::fprintf(stderr, "[trace] %.*s\n", (int)s.size(), s.data()); };
     nexus::fs::KeySet keys;
     if (content) {

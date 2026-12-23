@@ -1,0 +1,53 @@
+# Films: the console's video hardware (engine/nexus/video)
+
+Games play films with the console's video decoder (NVDEC) and its scaler and converter (VIC). Their library (Nintendo's
+movie player, or a port of ffmpeg) reads the stream's headers itself, keeps track of the reference pictures, and hands
+over one picture at a time. NEXUS does what the hardware does with it, on the processor. Sound does not pass through here.
+
+| File | What it does |
+|---|---|
+| `video/host1x.{h,cpp}` | the engines' address space (nvmap buffers), command lists (SETCL, INCR, NONINCR, MASK, IMM), waits and increments of syncpoints, a thread for each engine |
+| `video/nvdec.cpp` | NVDEC's methods and structures; pictures to and from the program's surfaces; symbol counts and status |
+| `video/h264.{h,cpp}` | H.264 pictures: Baseline, Main and High, 8 bits, 4:2:0, frames |
+| `video/vp9.{h,cpp}` | VP9 pictures: profile 0, references of other sizes included |
+| `video/vic.cpp`, `vic_rows.inc` | VIC: up to eight pictures scaled, converted by a matrix, blended, into one |
+| `horizon/nvdrv.cpp` (`VideoChannel`) | `/dev/nvhost-nvdec`, `/dev/nvhost-vic` |
+
+## Sources
+
+- **H.264** from ITU-T H.264; the numbers of its entropy coding tables from Cisco's openh264 (BSD-2-Clause, commit
+  `d6f1960`). **VP9** from its bitstream specification, checked line by line against libvpx's behaviour; its tables from
+  libvpx (BSD-3-Clause, commit `91054f3`). Both notices stand in the `.inc` files. The decoders' code is NEXUS's own.
+- **Methods and structures** from NVIDIA's open-gpu-doc (`clc5b0.h`, `nvdec_drv.h`, MIT, commit `9fdf5c4`).
+- **VIC's structure for this chip**, how a program on the console fills everything in, the order of filters and counters:
+  read in averne's FFmpeg port for the console (branch `nvtegra`, commit `caeec83`, GPL-2.0-or-later). Facts only, no code.
+
+## Checks
+
+- `test_video`: 15 small films made for it (`tests/data/video/README.md`). Expected output from other decoders (ffmpeg 6.1
+  for H.264, libvpx for VP9), equal in every byte. Each film once more through NVDEC with the driver's structures and
+  command lists in guest memory: the surfaces, the status and the VP9 counters. VIC: a copy, BT.709 to RGB against
+  arithmetic, scaling, blending, a part of the output. Damaged films under the sanitisers.
+- Once, by hand (23 Dec 2026): 26 more H.264 streams by x264 (all partitions, weighted, temporal and spatial direct, 8x8,
+  scaling matrices, slices, constrained intra, open GOP, 1280x720), 80 random H.264 streams by syntax, 26 VP9 streams by
+  libvpx (lossless, segments, tiles, 1920x1080) and 24 whose size changes: no difference. 480 damaged VP9 and 420 damaged
+  H.264 streams under ASan and UBSan: no report. The test's structures against `nvdec_drv.h` itself: 289, no difference.
+- `test_nv.c` (GCC): both devices through libnx's channel functions: map, submit, wait for the fence, one H.264 picture
+  decoded and copied out of the decoder's layout.
+- **No game has played a film yet**, and no picture was compared with the console's own output.
+
+## What it does not do
+
+Each is reported once (`nexus_run: notice: ...`), and the game goes on:
+
+- H.264: interlaced pictures (fields, macroblock-adaptive), lossless, 4:4:4. Random streams whose slices have different
+  reference lists are decoded by the standard, but ffmpeg, which keeps one list per picture, does something else.
+- H.265, VP8, VC-1, MPEG-2, MPEG-4; 10 bits (this chip's VP9 has none); JPEG (`/dev/nvhost-nvjpg`: opening it is a gap).
+- VIC: deinterlacing, noise reduction, luma keys, clear rectangles, transposed output, replaced colours in blending. Its
+  filters are not published: scaling and the samples between chroma samples use two taps, so pixels can differ from the
+  console's by a little where a picture is scaled.
+- NVENC (`/dev/nvhost-msenc`): games do not use it.
+
+## Speed
+
+`docs/PERFORMANCE.md` has the measurements. Decoding is one thread's work; the picture before it is converted meanwhile.

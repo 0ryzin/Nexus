@@ -145,6 +145,16 @@ Vulkan itself is loaded at run time from the system.
 3-clause licence in `COPYING` there (also in the packages as `Licences/libopus-BSD-3-Clause.txt`).
 The independent engine decodes the console's Opus audio with it.
 
+## Tables of openh264 (Cisco) and libvpx (the WebM project)
+
+`engine/nexus/video/h264_tables.inc` holds the entropy coding tables of openh264
+(https://github.com/cisco/openh264, commit `d6f1960cdd746f6dc2702d90a4162d483b932782`, BSD-2-Clause), and
+`engine/nexus/video/vp9_tables.inc` and `engine/nexus/tests/vp9_defaults.inc` the constant tables of libvpx
+(https://github.com/webmproject/libvpx, commit `91054f38cbba222ec11a9a361c4fbbd636dbb921`, BSD-3-Clause), brought
+into another form by scripts. Both licences are in the files and in the packages
+(`Licences/openh264-BSD-2-Clause.txt`, `Licences/libvpx-BSD-3-Clause.txt`). The independent engine's film
+decoders use the numbers; their code is NEXUS's own.
+
 ## SDL 3 (Sam Lantinga and others)
 
 The independent engine links the controller parts of SDL 3.4.20 (https://github.com/libsdl-org/SDL,

@@ -61,8 +61,10 @@ inline void UnpackSlice(const u8* mem, const BlockLinear& bl, u32 z, u32 bytes, 
                [&](u64 at, u32 x, u32 y) { CopyGob<true>(const_cast<u8*>(mem) + at, out + u64{y} * bytes + x, bytes); });
 }
 
-// The rectangle as tightly packed rows (`out`: bytes * rows). False: unmapped memory.
-inline bool ReadRect(AddressSpace& as, u64 base, const BlockLinear& bl, const SurfaceRect& r, u8* out) {
+// The rectangle as tightly packed rows (`out`: bytes * rows). False: unmapped memory. (Space: a GPU address space, or
+// anything else with its Read and Write.)
+template <typename Space>
+bool ReadRect(Space& as, u64 base, const BlockLinear& bl, const SurfaceRect& r, u8* out) {
     // a stretch of runs with at most a GOB between them is read whole
     struct Run { u64 at; u32 x, y, n; }; // n 0: a GOB
     std::vector<Run> runs;
@@ -93,7 +95,8 @@ inline bool ReadRect(AddressSpace& as, u64 base, const BlockLinear& bl, const Su
 }
 
 // Tightly packed rows to the rectangle; nothing outside it is written.
-inline bool WriteRect(AddressSpace& as, u64 base, const BlockLinear& bl, const SurfaceRect& r, const u8* in) {
+template <typename Space>
+bool WriteRect(Space& as, u64 base, const BlockLinear& bl, const SurfaceRect& r, const u8* in) {
     constexpr u32 kChunk = 1u << 18;
     std::vector<u8> mem(std::min<u64>(kChunk, u64{r.bytes} * r.rows + kGobBytes) + kGobBytes);
     u64 lo = 0, n = 0;

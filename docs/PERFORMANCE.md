@@ -521,3 +521,18 @@ the order of its memory (`gpu/surface_copy.h`). A small program, same container,
 |---|---|---|
 | 8 MiB, pitch to block-linear (DMA engine) | 119 / 94 ms | 12.4 / 10.8 ms |
 | 1280x720, pitch to block-linear (2D engine, through guest memory) | 25.1 / 25.0 ms | 7.9 / 9.2 ms |
+
+## Films (23 Dec 2026, NEXUS's own engine, measured)
+
+ffmpeg's `mandelbrot` picture, 30 pictures, one thread of this container (Release, clang), two runs each:
+
+| Work for one picture | Time |
+|---|---|
+| H.264 High, 1920x1080 at 8 Mbit/s: decoding | 21.5 / 21.1 ms |
+| H.264 High, 1280x720 at 5 Mbit/s: decoding | 9.8 / 9.8 ms |
+| VP9, 1280x720 at 4 Mbit/s: decoding | 6.8 / 7.5 ms |
+| VIC, 1920x1080, the decoder's NV12 to RGB, with a colour matrix | 20-22 ms, then 9.1 / 9.2 ms with AVX2 |
+| VIC, 1920x1080, NV12 to NV12 | 2.5 / 2.5 ms |
+
+Decoding and conversion run on threads of their own, so what counts is the slower of the two. The times of 1080p films
+at 60 pictures a second (16.7 ms) are not reached on this container; at 30 they are.

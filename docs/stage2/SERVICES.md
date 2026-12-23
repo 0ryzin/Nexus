@@ -155,7 +155,8 @@ connected and nothing is pressed. Touch, mouse, keyboard and debug pad stay empt
 | `hwopus` | all decode commands, one and several streams; SetContext is a gap | test_opus.c |
 | `mii:u`, `mii:e` | list, random and ready-made characters; conversions of 3DS and stored data are gaps | test_services.c |
 | `irs` | every camera reports "unsupported": no controller NEXUS offers has one | test_services.c |
-| **video decoding** (`/dev/nvhost-nvdec`, `/dev/nvhost-vic`) | films in games | missing: opening the device stops the game; being written |
+| `/dev/nvhost-nvdec`, `/dev/nvhost-vic` | films in games: H.264 and VP9, scaling and conversion (VIDEO.md); interlaced films, H.265 and VP8 are reported and not shown | test_video, test_nv.c |
+| `/dev/nvhost-nvjpg` | JPEG by hardware, rare | missing |
 | `hidbus` | ring controller | missing |
 | `ns:*`, `pdm:qry`, `btm:u`, `lp2p:*`, `ec` | rare in games | missing |
 | inline software keyboard | drawn by the game itself | gap |

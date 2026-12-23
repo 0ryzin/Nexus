@@ -146,7 +146,7 @@ static void Session(void) {
     CHECK(serviceDispatchIn(&g_nv, 3, tmem_size, .in_num_handles = 2, .in_handles = { 0xFFFF8001, tmem }) == 0, "Initialize(transfer memory)");
     CHECK(serviceDispatchIn(&g_nv, 8, aruid, .in_send_pid = true) == 0, "SetAruid");
     CHECK(serviceCloneEx(&g_nv, 1, &g_nv_clone) == 0, "CloneCurrentObjectEx");
-    CHECK(nvOpen(&fd, "/dev/nvhost-nvdec") == NV_GAP, "a device NEXUS does not implement is a gap");
+    CHECK(nvOpen(&fd, "/dev/nvhost-msenc") == NV_GAP, "a device NEXUS does not implement is a gap");
     CHECK(nvClose(77) == (0x80000000u | 11), "Close of an unknown fd: BadValue");
 }
 
@@ -319,6 +319,85 @@ static void Channel(u32 map_fd, u32 as_fd) {
     CHECK(nvioctlChannel_SubmitGpfifo(fd, &e, 1, 2, &h) == NV_GAP, "after a stop, further work on the channel is refused (reported, not silently queued)");
 }
 
+#ifdef NX_GNU_C
+#include "video_picture.inc"
+// The video engines through libnx's channel functions: buffers mapped for them, command lists with a fence.
+static u32 g_list[256], g_words;
+static void Put3(u32 a, u32 b, u32 c) { g_list[g_words++] = a; g_list[g_words++] = b; g_list[g_words++] = c; }
+static void Method(u32 m, u32 v) { Put3(1u << 28 | 0x10u << 16 | 2, m >> 2, v); } // THI_METHOD0, METHOD1
+static nvioctl_fence Kick(u32 fd, u32 ctrl, u32 handle, u64 mem, u32 offset, u32 cls, u32 syncpt) {
+    u32 words[260];
+    words[0] = cls << 6; // SETCL
+    Method(0x300, 0x100);
+    memcpy(words + 1, g_list, g_words * 4);
+    words[g_words + 1] = 2u << 28 | 1; // THI_INCR_SYNCPT, when the work is done
+    words[g_words + 2] = 1u << 8 | syncpt;
+    nx_write(mem + offset, words, (g_words + 3) * 4);
+    const nvioctl_cmdbuf cmd = {handle, offset, g_words + 3};
+    const nvioctl_syncpt_incr incr = {syncpt, 1, 0xFFFFFFFF, 0, 0};
+    nvioctl_fence f = {0, 0};
+    CHECK(nvioctlChannel_Submit(fd, &cmd, 1, NULL, NULL, 0, &incr, 1, &f, 1) == 0 && f.id == syncpt, "SUBMIT to a video engine");
+    CHECK(nvioctlNvhostCtrl_SyncptWait(ctrl, f.id, f.value, 1000000) == 0, "its fence is reached");
+    g_words = 0;
+    return f;
+}
+static void VideoEngines(u32 map_fd) {
+    u32 vic = 0, dec = 0, ctrl = 0, sync_vic = 0, sync_dec = 0, h = 0, rate = 0;
+    CHECK(nvOpen(&vic, "/dev/nvhost-vic") == 0 && nvOpen(&dec, "/dev/nvhost-nvdec") == 0 && nvOpen(&ctrl, "/dev/nvhost-ctrl") == 0, "open the video engines");
+    CHECK(nvioctlChannel_SetNvmapFd(vic, map_fd) == 0 && nvioctlChannel_SetNvmapFd(dec, map_fd) == 0, "SET_NVMAP_FD");
+    CHECK(nvioctlChannel_GetSyncpt(vic, 0, &sync_vic) == 0 && nvioctlChannel_GetSyncpt(dec, 0, &sync_dec) == 0 && sync_vic && sync_dec && sync_vic != sync_dec, "each has a syncpoint of its own");
+    CHECK(nvioctlChannel_SetModuleClockRate(dec, 0x75, 998400) == 0 && nvioctlChannel_GetModuleClockRate(dec, 0x75, &rate) == 0 && rate == 998400, "clock rate");
+    CHECK(nvioctlChannel_SetSubmitTimeout(vic, 1000) == 0, "SET_SUBMIT_TIMEOUT");
+    const u64 mem = nx_buffer() + 0x40000; // (the test's nvmap memory again)
+    CHECK(nvioctlNvmap_Create(map_fd, 0x20000, &h) == 0 && nvioctlNvmap_Alloc(map_fd, h, 0, 0, 0x1000, 0, GPTR(mem)) == 0, "a buffer for them");
+    nvioctl_command_buffer_map mv = {h, 0}, md = {h, 0};
+    CHECK(nvioctlChannel_MapCommandBuffer(vic, &mv, 1, false) == 0 && mv.iova && !(mv.iova & 0xFFF), "MAP_BUFFER");
+    CHECK(nvioctlChannel_MapCommandBuffer(dec, &md, 1, false) == 0 && md.iova, "MAP_BUFFER for the other engine");
+    const u32 io = md.iova >> 8, setup = 0x0, slices = 0x1000, list = 0x5000, status = 0x6000, luma = 0x8000, chroma = 0xC000, config = 0x10000, out = 0x12000;
+    // a picture (blocks of 2 GOBs, 128 bytes a row)
+    u8 zero[0x38] = {0};
+    nx_write(mem + setup, kVideoSetup, sizeof kVideoSetup);
+    nx_write(mem + slices, kVideoSlices, sizeof kVideoSlices);
+    nx_write(mem + status, zero, sizeof zero);
+    Method(0x200, 3);
+    Method(0x404, io + (setup >> 8));
+    Method(0x408, io + (slices >> 8));
+    Method(0x424, io + (status >> 8));
+    Method(0x430, io + (luma >> 8));
+    Method(0x474, io + (chroma >> 8));
+    Kick(dec, ctrl, h, mem, list, 0xF0, sync_dec);
+    u32 st[4];
+    nx_read(mem + status, st, sizeof st);
+    CHECK(st[0] == 7 * 5 && !st[1] && !st[3], "NVDEC's status: %u blocks, %u bad, error %u", st[0], st[1], st[3]);
+    // out of the blocks with VIC: NV12 to rows of 256 bytes
+    static u8 c[0x610];
+#define BITS(at, from, n, v) do { u64 w_; memcpy(&w_, c + (at), 8); w_ |= (u64)(v) << (from); memcpy(c + (at), &w_, 8); (void)(n); } while (0)
+    BITS(0x18, 16, 14, 111); BITS(0x18, 48, 14, 79);                                       // the output's rectangle
+    BITS(0x20, 0, 7, 67); BITS(0x20, 32, 14, 111); BITS(0x20, 46, 14, 79);                 // NV12, 112 x 80
+    BITS(0x28, 0, 14, 255); BITS(0x28, 14, 14, 79); BITS(0x28, 32, 14, 127); BITS(0x28, 46, 14, 39);
+    BITS(0x90, 0, 1, 1); BITS(0xA0, 32, 10, 1023); BITS(0xA0, 42, 1, 1);
+    BITS(0xB0, 32, 30, 111u << 16); BITS(0xB8, 32, 30, 79u << 16);
+    BITS(0xC0, 16, 14, 111); BITS(0xC0, 48, 14, 79);
+    BITS(0xD0, 0, 7, 67); BITS(0xD0, 11, 4, 1); BITS(0xD0, 15, 4, 1); BITS(0xD0, 32, 14, 111); BITS(0xD0, 46, 14, 79);
+    BITS(0xD8, 0, 14, 127); BITS(0xD8, 14, 14, 95); BITS(0xD8, 32, 14, 63); BITS(0xD8, 46, 14, 47);
+    nx_write(mem + config, c, sizeof c);
+    Method(0x200, 0);
+    Method(0x704, 0x61 << 16);
+    Method(0x708, io + (config >> 8));
+    Method(0x400, io + (luma >> 8));
+    Method(0x404, io + (chroma >> 8));
+    Method(0x720, io + (out >> 8));
+    Method(0x724, io + ((out + 0x6000) >> 8));
+    Kick(vic, ctrl, h, mem, list, 0x5D, sync_vic);
+    u32 hash = 0;
+    for (u32 y = 0; y < 80; ++y) { u8 row[112]; nx_read(mem + out + y * 256, row, sizeof row); for (u32 x = 0; x < 112; ++x) hash = hash * 31 + row[x]; }
+    CHECK(hash == kVideoHash, "the picture is ffmpeg's (%08x)", hash);
+    CHECK(nvioctlChannel_UnmapCommandBuffer(vic, &mv, 1, false) == 0 && nvioctlChannel_UnmapCommandBuffer(dec, &md, 1, false) == 0, "UNMAP_BUFFER");
+    CHECK(nvClose(vic) == 0 && nvClose(dec) == 0 && nvClose(ctrl) == 0, "close the video engines");
+    CHECK(nvioctlNvmap_Free(map_fd, h) == 0, "FREE");
+}
+#endif
+
 // For the display test: an nvmap buffer over guest memory at `addr`; returns its id (0 on failure).
 u32 nx_nv_buffer(u32 size, u64 addr) {
     static u32 fd;
@@ -332,6 +411,9 @@ int nx_nv_tests(void) {
     Session();
     u32 map_fd = 0, handle = 0, as_fd = 0;
     NvMap(&map_fd, &handle);
+#ifdef NX_GNU_C
+    VideoEngines(map_fd);
+#endif
     AddressSpace(handle, &as_fd);
     Ctrl();
     CtrlGpu();

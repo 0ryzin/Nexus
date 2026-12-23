@@ -52,6 +52,7 @@ bool Gpu::WaitFor(u32 id, u32 threshold, bool& reached, std::string& gap) {
 }
 
 bool Gpu::Idle() {
+    if (other_work.load()) return false;
     std::lock_guard<std::mutex> g(queue_lock_);
     return idle_;
 }

@@ -38,6 +38,8 @@ Libraries compiled into NEXUS.exe
 
 Compiled into the independent engine (Engine/independent)
   libopus 1.5.2                 BSD-3-Clause              libopus-BSD-3-Clause.txt
+  Tables of openh264 (films)    BSD-2-Clause              openh264-BSD-2-Clause.txt
+  Tables of libvpx (films)      BSD-3-Clause              libvpx-BSD-3-Clause.txt
   SDL 3.4.20 (controllers)      Zlib                      SDL3-Zlib.txt
 
 Fonts

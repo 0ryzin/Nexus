@@ -55,6 +55,7 @@ nobody needs in real time; changed since.)
 | The GPU on its own thread (default when NEXUS runs a game) | `ipc_vs_libnx_gpu_thread`, `vk_residency_thread`, ThreadSanitizer on both with no report in NEXUS code; the real application 13 checks; lavapipe only |
 | A host thread per emulated core (default with four host processors or more) | `smp_test` 19 checks and the kernel test in both schedulers, `test_cores`, the engine tests and the real application with it; ThreadSanitizer without a report in NEXUS code; two host processors only |
 | ARM64 host back end of the recompiler | encoder against LLVM (90,000 forms), `test_jit --a64-host`, `jit_check --a64-host` (200,000 random programs), on the ARM64 CI runner's processor |
+| Films (23 Dec): H.264 and VP9 decoders of NEXUS's own, the console's decoder and scaler devices | `test_video` 44 checks: byte for byte ffmpeg's and libvpx's output, also through the console's structures and command lists; `test_nv.c` with libnx's channel code; no game |
 | SVCs: memory attributes, physical memory, resource limits, thread activity and context, transfer memory, user-buffer requests | guest program, 71 checks in every mode |
 | Engine library `nexus_engine` (ABI v2), session thread, keyboard input, real-time pacing | `test_engine_abi` (CI under Xvfb) |
 | App: setting `emulator.independentEngine`, `Engine/independent` packaging (Windows, Linux) | `nexus-linux-app` CI; full packaging not run yet (`main`/`build/**` only) |
@@ -67,8 +68,7 @@ nobody needs in real time; changed since.)
    - the rest of RENDERER.md "Review" one by one.
 2. **AudioRenderer:** done, except `audctl` (system volumes; few games use it) and manual execution mode.
 3. **xenOS:** the inventory is in `docs/stage2/SERVICES.md`. Still missing:
-   - **video decoding** (found missing on 23 Dec): the nvdec and vic devices, and a decoder of NEXUS's own for H.264 and
-     VP9, checked against ffmpeg's output on generated films. Many games show films;
+   - films: VP8 and H.265 (rare), interlaced H.264, `/dev/nvhost-nvjpg` (docs/stage2/VIDEO.md; H.264 and VP9 are done);
    - `mii`: conversion from and to the 3DS and stored formats (gaps); the console's own default characters;
    - rare SVCs: 0x23, 0x40-0x44, 0x4B/4C, 0x50.
 4. **Input:** done, except: a calibration page in the app (the engine learns each stick's rest position by

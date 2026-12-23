@@ -37,7 +37,11 @@ struct SvcImpl; // friend, defined in svc_impl.cpp
 
 Kernel::Kernel(KernelOptions opt) : opt_(opt), rng_(opt.random_seed ? opt.random_seed : 1) { RegisterSvcs(*this, svcs_); }
 Kernel::~Kernel() {
-    for (auto& fn : at_shutdown_) fn();
+    while (!at_shutdown_.empty()) { // the last one first
+        const auto fn = std::move(at_shutdown_.back());
+        at_shutdown_.pop_back();
+        fn();
+    }
 }
 
 void Kernel::Post(std::function<void()> fn) {

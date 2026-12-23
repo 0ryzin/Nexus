@@ -12,6 +12,8 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   window of their own, after NEXUS's loading screen. NEXUS Home, F11, screenshots and recording keys work
   as with the production engine. Checked with a small test program on Linux; Windows is built but not
   tried yet, and no real game has run.
+- **NEXUS's own engine plays the films in games** (H.264 and VP9, the formats of the console's video decoder). The
+  decoders were checked byte for byte against ffmpeg and libvpx with films made for the purpose. No game has played one yet.
 - **NEXUS's own graphics does far less work per frame.** A test frame with 1,000 draws takes 58 ms instead of 192 ms
   on a software graphics driver. No graphics card or game has been measured yet.
 - **NEXUS's own graphics no longer ignores settings it does not know.** Shadows' depth bias, wireframe drawing, clip
