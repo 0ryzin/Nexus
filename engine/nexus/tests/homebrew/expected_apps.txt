@@ -1,3 +1,5 @@
 # larger programs (run_examples.py, APPS): they go on until they are stopped
 quakespasm/run still running
+quakespasm/threads still running
 borealis/run still running
+borealis/threads still running
