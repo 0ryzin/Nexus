@@ -49,7 +49,8 @@ static std::string JsonEscape(const std::string& s) {
     return o;
 }
 
-int main() {
+int main(int argc, char**) {
+    const bool leave = argc > 1; // any argument: the program ends while the game runs, and must really end
     void* h = Open(NEXUS_ENGINE_PATH);
     if (!h) { std::printf("FAIL cannot load %s\n", NEXUS_ENGINE_PATH); return 1; }
     auto api = reinterpret_cast<I32Void>(Sym(h, "nexus_engine_api_version"));
@@ -83,6 +84,15 @@ int main() {
     const std::string req = "{\"game\":\"" + JsonEscape(NEXUS_GUEST_NRO) + "\",\"dataDir\":\"" + JsonEscape(data.string()) +
                             "\",\"title\":\"NEXUS engine test\",\"volume\":80,\"saveFolders\":{\"a\":{\"b\":\"c\"}},\"controllers\":[]}";
     CHECK(start(req.c_str()) == 0, "a session starts");
+    if (leave) {
+        for (int k = 0; k < 300; ++k) {
+            status(buf, sizeof buf);
+            if (std::string(buf).find("\"state\":\"starting\"") == std::string::npos) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        std::printf("leaving: %.60s\n", buf);
+        return failures ? 1 : 0;
+    }
     std::string st;
     for (int k = 0; k < 600; ++k) { // up to a minute
         status(buf, sizeof buf);

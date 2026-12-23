@@ -9,7 +9,9 @@ engine.json. NEXUS itself, its documents and the independent engine are new.
   Linux:    private_package.py linux --arch amd64 --version 0.9.14 --base <0.9.13 NEXUS folder> --bin nexus
                 --independent-engine nexus_engine.so --base-appimage <0.9.13 AppImage> --out out/
 
-The Linux ZIP holds the AppImage: the libraries (GTK, WebKitGTK, GStreamer) are those of the earlier AppImage.
+The Linux ZIP holds the AppImage: the libraries (GTK, WebKitGTK, GStreamer) are those of the earlier AppImage. Without
+--base-appimage it holds the NEXUS folder, which needs WebKitGTK 4.1 from the system. For ARM64, --base is a folder whose
+Engine/ was built from the same source for ARM64, with its engine.json.
 Needs patchelf, squashfs-tools and git.
 """
 import argparse, json, os, shutil, subprocess, sys, tempfile, zipfile
@@ -127,7 +129,21 @@ def linux(a):
         shutil.copytree(engine_dir, dest)
         return m
 
+    def other_processor(lib_path, dest, commit): # as make_linux.stage_independent, for a library that cannot be loaded here
+        os.makedirs(dest)
+        out = os.path.join(dest, "nexus_engine.so")
+        shutil.copy2(lib_path, out)
+        os.chmod(out, 0o755)
+        n = {"name": "NEXUS independent engine", "version": open(os.path.join(TOP, "engine", "nexus", "VERSION")).read().strip(),
+             "api": ml.nexus_api_version(), "commit": commit, "upstreamBase": "none (independently implemented)", "platform": "linux",
+             "files": {"nexus_engine.so": ml.sha256(out)}}
+        with open(os.path.join(dest, "engine.json"), "w") as f:
+            json.dump(n, f, indent=2)
+        return n
+
     ml.stage_engine = earlier_engine
+    if a.arch == "arm64" and os.uname().machine != "aarch64":
+        ml.stage_independent = other_processor
     a.engine_dir, a.engine_source, a.engine_patches = os.path.join(a.base, "Engine"), None, PATCHES
     st, root = ml.stage(a)
     lic = os.path.join(a.base, "Licences", "linux-libraries")
@@ -141,7 +157,10 @@ def linux(a):
     documents(top)
     shutil.copy2(os.path.join(HERE, "linux", "72-nexus-switch2.rules"), top)
     shutil.copy2(os.path.join(root, "RELEASE.json"), top)
-    appimage(root, os.path.abspath(a.base_appimage), os.path.join(top, name + ".AppImage"), st)
+    if a.base_appimage:
+        appimage(root, os.path.abspath(a.base_appimage), os.path.join(top, name + ".AppImage"), st)
+    else:
+        shutil.move(root, os.path.join(top, "NEXUS"))
     out = os.path.join(a.out, name + ".zip")
     zip_folder(top, out)
     shutil.rmtree(st)

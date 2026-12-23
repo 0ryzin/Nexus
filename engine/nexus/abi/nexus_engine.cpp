@@ -33,9 +33,16 @@ using namespace nexus;
 
 namespace {
 std::mutex g_mutex;
+#ifdef _WIN32
+// Never destroyed: Windows ends a process's threads before a library's objects, and what those threads held or waited for can
+// then not be cleaned up (GCC's condition variables wait for them for ever). The system takes everything back.
+std::unique_ptr<abi::Session>& g_session = *new std::unique_ptr<abi::Session>;
+std::unique_ptr<input::Pads>& g_looking = *new std::unique_ptr<input::Pads>; // controllers opened for nexus_engine_pad_live while no game runs
+#else
 std::unique_ptr<abi::Session> g_session;
-std::vector<std::pair<input::PadChoice, input::PadFeel>> g_feel; // nexus_engine_set_pad_feel
 std::unique_ptr<input::Pads> g_looking; // controllers opened for nexus_engine_pad_live while no game runs
+#endif
+std::vector<std::pair<input::PadChoice, input::PadFeel>> g_feel; // nexus_engine_set_pad_feel
 
 // Text into the application's buffer: the length, or -1 when it does not fit.
 int32_t Put(const std::string& s, char* buf, int32_t size) {

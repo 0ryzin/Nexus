@@ -1148,3 +1148,11 @@ guard is now 20 thousand million with a host thread per core; the test's time li
 2. **Fix:** `VaryingLocation` (`gpu/shader/shader_header.h`) uses 14 to 28; transform feedback's own outputs start below 116.
    `kShaderCompilerVersion` 15, so older caches are made anew.
 3. **Tested:** `test_vk_renderer`, the shader tests, and the example programs under the validation layer; software Vulkan only.
+
+## Independent engine (engine/nexus): the Windows process that did not end (23 Dec 2026)
+1. **Problem (found while checking the 0.9.14 package under Wine):** after a game had been played, the process hung for ever when it ended.
+   Windows stops all threads before it lets a library clean up, and `Session`'s sound output then waited for one of them
+   (`~condition_variable` in GCC's runtime). NEXUS would have stayed in the task manager. Only with the library built by GCC, which the
+   packages carry; the automatic Windows tests use Clang.
+2. **Fix:** `abi/nexus_engine.cpp`: the session is not destroyed at the end of a Windows process.
+3. **Tested:** `test_engine_abi` and `test_engine_abi leave` (quits during a game) under Wine; `engine_abi_leave` in the Windows job.

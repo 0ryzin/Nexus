@@ -32,7 +32,13 @@ Your tests are the first on a real graphics card.
    `chmod +x NEXUS-0.9.14-Linux-x86_64.AppImage`. Everything it needs is inside, except the graphics driver.
 3. For Gaming Mode: in Steam, **Games › Add a Non-Steam Game**, choose the AppImage. Try it in Desktop Mode first.
 
-**Linux, ARM64** (`NEXUS-0.9.14-Linux-arm64.zip`): see `README-FIRST.txt` in that ZIP.
+**Linux, ARM64** (`NEXUS-0.9.14-Linux-arm64.zip`; not for the Steam Deck)
+
+1. This one is a folder, not an AppImage, and needs WebKitGTK 4.1, GTK 3 and GStreamer from your system, and Ubuntu 24.04, Debian 13 or
+   newer: `sudo apt install libwebkit2gtk-4.1-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good`.
+2. Extract the ZIP, open the folder `NEXUS` in it and start `./nexus`. Your data goes to `~/.local/share/NEXUS`, not into the folder.
+3. **The NEXUS Engine (the usual one) in it was compiled for ARM64 for the first time since 0.9.8.** It is less tested than on the other
+   computers.
 
 Your library, users, settings, keys, firmware and saves are kept.
 
