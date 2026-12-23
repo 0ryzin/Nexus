@@ -1044,7 +1044,17 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    - `SET_SINGLE_CT_WRITE_CONTROL` (one write mask for all targets) was left out. `gpu/vk/renderer.cpp`.
 3. **Tested:** all of them run to their end on a software driver; the number of colours of each picture is printed. The pictures were
    not compared with a console's. Regression: `test_gpu_draw`, `test_gpu_cp`, and the job itself.
-4. **Known:** `deko_console` fills rectangles through triangles (SET_FILL_VIA_TRIANGLE), which is left out and told.
+4. **Found the same day with the same programs:**
+   - *Nothing drawn with tessellation* (`deko_examples` 05). A control program stores to its own output vertex without naming
+     one (vertex register RZ); NEXUS read RZ as 0, so every thread wrote vertex 0 and all patches had no area. RZ now means the
+     thread's own vertex, for control programs only (in a geometry program it is vertex 0). `gpu/shader/translate.cpp`,
+     `ControlVertex`. Tests: `test_shader_graphics`, and in `test_vk_renderer` a tessellated triangle that must give the plain
+     triangle's picture, which no test did before.
+   - *A black window from deko3d programs:* their window buffers name no format in the outer record (0), only in the native
+     handle. `horizon/vi.cpp`, `GraphicBuffer::pixel_format`. Test: `test_vi.c`.
+   - *Text consoles drawn as half squares:* SET_FILL_VIA_TRIANGLE (each triangle fills the rectangle around it) was left out.
+     NEXUS puts a geometry program of its own between the guest's. `gpu/shader/fill_rectangle.cpp`. Test: `test_vk_renderer`.
+5. **Recognise it by:** the job fails when a 3D program shows no more than its menu ("NOTHING DRAWN").
 
 ## Independent engine (engine/nexus): programs built with the console's homebrew library (23 Dec 2026)
 1. **How it was found:** 45 of the example programs of libnx (devkitPro's `switch-examples`, commit 6697868), which NEXUS did not

@@ -23,6 +23,8 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   stopping it. Found by reading; checked with test programs only.
 - **Games packed with newer development kits, and games delivered together with an update,** can be opened by NEXUS's own engine.
   Checked with made-up archives.
+- **Tessellated surfaces are drawn on NEXUS's own engine**; nothing of them was visible before. Text drawn by deko3d's console is
+  whole instead of half squares. Checked on a software renderer.
 - **OpenGL, deko3d and SDL2 homebrew draws on NEXUS's own engine.** All 3D example programs of the usual toolkit stopped before, and
   lit objects had wrong colours. Checked on a software renderer, not on a graphics card.
 - **Homebrew made with the usual toolkit runs on NEXUS's own engine.** The toolkit's own example programs stopped at once before; 43 of 45

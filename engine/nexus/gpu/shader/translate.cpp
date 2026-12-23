@@ -1202,6 +1202,13 @@ public:
             if (insn_.rd != 255) SetReg(insn_.rd + k <= 254 ? insn_.rd + k : 255, vals[k]);
         return true;
     }
+    // Which output vertex a control shader means: the register's, or without one (RZ) the thread's own, as nouveau
+    // compiles gl_out[gl_InvocationID].
+    u32 ControlVertex(u32 vreg) {
+        if (vreg != 255) return Reg(vreg);
+        p_.specials.insert(0x11);
+        return Emit(Opcode::GetSpecial, Type::U32, {}, 0x11);
+    }
     // Tessellation loads. Control shaders: per-vertex inputs of the input patch (vertex register: an
     // ISBERD handle), their own per-vertex outputs read back (.O; vertex register: the output vertex
     // index) and patch outputs read back (.P.O). Evaluation shaders: per-vertex inputs (ISBERD
@@ -1226,7 +1233,7 @@ public:
                 if (!Generic(a) && !(a >= 0x70 && a < 0x80)) return Unsupported("control output " + Hex(a) + " read back");
                 p_.outputs.insert(a);
                 p_.per_vertex_outputs = true;
-                vals.push_back(Emit(Opcode::GetInput, Type::U32, {Reg(vreg)}, a, InOutput));
+                vals.push_back(Emit(Opcode::GetInput, Type::U32, {ControlVertex(vreg)}, a, InOutput));
             } else if (out) {
                 if (a != 0x2F0 && a != 0x2F4) return Unsupported("evaluation output " + Hex(a) + " read");
                 if (vreg == 255 || !laneid_.count(vreg)) return Unsupported("tessellation coordinate without the lane id as its vertex");
@@ -1263,7 +1270,7 @@ public:
             } else {
                 p_.outputs.insert(a);
                 p_.per_vertex_outputs = true;
-                Effect(Opcode::SetOutput, Type::Void, {v, Reg(vreg)}, a);
+                Effect(Opcode::SetOutput, Type::Void, {v, ControlVertex(vreg)}, a);
             }
         }
         return true;

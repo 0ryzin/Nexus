@@ -3564,6 +3564,79 @@ int main(int argc, char** argv) {
             CHECK(ok ? px[0] == 5 * 17 && px[1] == 10 * 17 : gap.find("G4R4") != std::string::npos, "G4R4: %d %d %s", px[0], px[1], gap.c_str());
         }
     }
+    // SET_FILL_VIA_TRIANGLE: a triangle with half the target's corners fills all of the rectangle around it, for either
+    // way of turning, its colours continued beyond its edge; one that turns away is culled; a flat input is the
+    // provoking vertex's everywhere.
+    if (!dev->caps().geometry) std::printf("rectangles from triangles: the device has no geometry shaders\n");
+    else for (u32 test = 0; test < 6; ++test) {
+        const bool other_way = test & 1, flat = test >= 4;
+        Rig r(&renderer);
+        const float c[3][4] = {{0.25f, 0.5f, 0.0f, 1}, {0.75f, 0.5f, 0.0f, 1}, {0.25f, 0.5f, 0.5f, 1}};
+        r.Setup(c, 1.0f);
+        float v[3][8];
+        const float xy[3][2] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {-0.5f, 0.5f}};
+        for (u32 k = 0; k < 3; ++k) {
+            const u32 from = other_way && k ? 3 - k : k;
+            const float w = test == 2 || test == 3 ? 2.0f : 1.0f; // (the pixel program reads its inputs divided by w)
+            v[k][0] = xy[from][0] * w; v[k][1] = xy[from][1] * w; v[k][2] = 0.5f * w; v[k][3] = w;
+            for (u32 q = 0; q < 4; ++q) v[k][4 + q] = c[from][q];
+        }
+        r.Put(kVerts, v, sizeof v);
+        if (flat) { const auto ps = shader_programs::PixelFlat(); r.Put(kRegion + 0x400, ps.data(), ps.size()); }
+        r.Inc(0x113C, {2});
+        if (flat) r.Inc(0x1684, {1}); // SET_PROVOKING_VERTEX: the last
+        r.Inc(0x1918, {u32(test == 2 || test == 3), 0x901, 0x405}); // cull what turns clockwise
+        r.Target(0xD5, true, kW * 4);
+        r.Put(kTarget, std::vector<u8>(kW * kH * 4, 0).data(), kW * kH * 4);
+        renderer.notices.clear();
+        r.Draw();
+        CHECK(r.Submit(gap) && renderer.notices.empty(), "a rectangle from a triangle: %s", gap.c_str());
+        std::vector<u8> px(kW * kH * 4);
+        r.Get(kTarget, px.data(), px.size());
+        int bad = 0;
+        const u32 last = other_way ? 1 : 2; // (the third vertex sent)
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) {
+                const bool in = x >= kW / 4 && x < 3 * kW / 4 && y >= kH / 4 && y < 3 * kH / 4 && test != 2; // (down is +y: the first way turns clockwise)
+                const float b1 = (x + 0.5f - kW / 4.0f) / (kW / 2.0f), b2 = (y + 0.5f - kH / 4.0f) / (kH / 2.0f);
+                for (int q = 0; q < 4; ++q) {
+                    float e = !in ? 0 : flat ? c[last][q] : q == 3 ? 1 : (1 - b1 - b2) * c[0][q] + b1 * c[1][q] + b2 * c[2][q];
+                    if (test == 3 && q < 3) e /= 2;
+                    if (std::abs(px[(y * kW + x) * 4 + q] - e * 255.0f) > 1.5f) { ++bad; break; }
+                }
+            }
+        CHECK(bad == 0, "a rectangle from a triangle, test %u: %d pixels differ", test, bad);
+    }
+    // Tessellation: the triangle cut into smaller ones, which together give the triangle's own picture; the control
+    // program's stores name no vertex. Two of the three spacings change the cut and not the picture.
+    if (!dev->caps().tessellation) std::printf("tessellation: the device has none\n");
+    else for (u32 spacing = 0; spacing < 3; ++spacing) {
+        Rig r(&renderer);
+        r.Setup(colours, 1.0f);
+        const auto control = shader_programs::TessControl(), evaluation = shader_programs::TessEvaluation();
+        r.Put(kRegion + 0x800, control.data(), control.size());
+        r.Put(kRegion + 0x1000, evaluation.data(), evaluation.size());
+        r.Inc(0x2000 + 2 * 64, {1u | (2u << 4)}); r.Inc(0x2004 + 2 * 64, {0x800});
+        r.Inc(0x2000 + 3 * 64, {1u | (3u << 4)}); r.Inc(0x2004 + 3 * 64, {0x1000});
+        r.Inc(0x0320, {1u | (spacing << 4) | (2u << 8)});   // triangles
+        r.Inc(0x0DCC, {3});                                 // patches of three vertices
+        r.Target(0xD5, true, kW * 4);
+        r.Put(kTarget, std::vector<u8>(kW * kH * 4, 0).data(), kW * kH * 4);
+        r.Inc(0x1618, {14}); r.Inc(0xD74, {0}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0});
+        CHECK(r.Submit(gap), "tessellated draw: %s", gap.c_str());
+        std::vector<u8> px(kW * kH * 4);
+        r.Get(kTarget, px.data(), px.size());
+        int bad = 0;
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) {
+                float e[3];
+                Expected(colours, x, y, e);
+                const u8* p = &px[(y * kW + x) * 4];
+                for (int c = 0; c < 3; ++c) if (std::abs(p[c] - e[c] * 255.0f) > 2.0f) { ++bad; break; }
+                if (p[3] != 255) ++bad;
+            }
+        CHECK(bad == 0, "tessellation, spacing %u: %d pixels differ", spacing, bad);
+    }
     if (g_shaders) {
         const size_t made = renderer.pipeline_cache().made_in_draws();
         if (g_prebuilt) CHECK(made <= 2, "%zu pipelines were made at a draw though all were known", made); // (a test with a shader cache of its own)

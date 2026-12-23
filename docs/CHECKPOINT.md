@@ -34,6 +34,8 @@ nobody needs in real time; changed since.)
 
 | Item | Evidence |
 |---|---|
+| **Programs NEXUS did not write** (23 Dec): devkitPro's switch-examples, built with their own toolchain; every 3D one draws, three programs end otherwise for known reasons | CI job `nexus-homebrew`, `tests/homebrew/expected.txt`; pictures not compared with a console's |
+| All eight file formats through the application: NSP, XCI, NRO, NSZ, XCZ, NUP, NCA, NSO (23 Dec) | `app/tools/uitest/independent_formats.sh`; made-up packages, compressed only with NEXUS's own test encoder |
 | Renderer: draws, clears, compute, textures (incl. depth and stencil, cube arrays, 1D arrays), surface cache, texture cache, batching, front face, depth clip range and clamp, depth-only draws, instancing, constant attributes, points, lines (incl. smooth), quads and polygons, 2D copies (point and bilinear) | `test_vk_renderer` 196 checks, `test_gpu_cp`; lavapipe only |
 | Draw state (23 Dec): vertex id and base vertex, restart at any index in any topology, provoking vertex, depth bias, polygon mode, depth bounds, clip planes, second blend source, read-only depth, conservative rasterisation; textures: coordinates in texels, min/max filters, own border colours, all clamp modes but one, header level bias and clamp, 4- and 5-bit formats, register offsets; viewport swizzles, output saturation, mirrored viewports; arrays of textures, texture and sampler handles kept apart, SHFL, lane masks and ballots; vertex programs A and B; ZF32_X24S8 targets, X formats; 2D copies and resolves on the device; ASTC unpacked where the device has none | `test_vk_renderer` 433 checks on llvmpipe (1,809 on SwiftShader) in both kinds of memory, 3,200 random texture programs without a difference; lavapipe only; window clip rectangles not tested |
 | Start values, lower-left origin, positions in pixels, DRAW_TEXTURE, targets off or shared, separate topology, doubles in shaders, unknown registers told (23 Dec) | `test_vk_renderer` 480 checks, `test_shader_ops` 419, 6,000 random programs with doubles without a difference; sources: docs/research/GPU_FACTS.md; lavapipe only |
@@ -78,7 +80,7 @@ nobody needs in real time; changed since.)
 3. **xenOS:** the inventory is in `docs/stage2/SERVICES.md`. Still missing:
    - films: VP8 and H.265 (rare), interlaced H.264, `/dev/nvhost-nvjpg` (docs/stage2/VIDEO.md; H.264 and VP9 are done);
    - `mii`: conversion from and to the 3DS and stored formats (gaps); the console's own default characters;
-   - rare SVCs: 0x23, 0x40-0x44, 0x4B/4C, 0x50.
+   - rare SVCs: 0x23, 0x40-0x44, 0x50.
 4. **Input:** done (per-controller dead zones, calibration, triggers and vibration since 23 Dec: `test_pads` 48 checks,
    `pad_feel.py` 8 checks), except: keyboard bindings made in an "input profile" of the production engine for controllers.
 5. **Presentation inside NEXUS:** done for Windows and X11, and run in the application's own windows by CI (WebView2,

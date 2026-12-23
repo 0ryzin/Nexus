@@ -23,6 +23,7 @@
 #include "gpu/renderer.h"
 #include "gpu/shader/cache.h"
 #include "gpu/shader/cfg.h"
+#include "gpu/shader/fill_rectangle.h"
 
 namespace nexus::gpu {
 
@@ -578,9 +579,10 @@ private:
         std::vector<u8> program_a; // vertex program A
         std::array<u32, 4> written{}; // by the program before
         std::map<u32, u32> first_constants;
-        auto d_stage = [&](u32 j) { return Bits(regs_[(0x2000 + j * 64) / 4], 0, 0) != 0; };
+        auto d_stage = [&](u32 j) { return Bits(regs_[(0x2000 + j * 64) / 4], 0, 0) != 0 || (j == 4 && d.fills_rectangles); };
+        d.fills_rectangles = FillsRectangles(d, feedback, region, c);
         for (u32 j = 0; j < 6; ++j) {
-            const u32 sh = regs_[(0x2000 + j * 64) / 4]; // SET_PIPELINE_SHADER(j): ENABLE 0:0, TYPE 7:4
+            const u32 sh = j == 4 && d.fills_rectangles ? 1u | 4u << 4 : regs_[(0x2000 + j * 64) / 4]; // SET_PIPELINE_SHADER(j): ENABLE 0:0, TYPE 7:4
             if (!Bits(sh, 0, 0)) continue;
             const u32 type = Bits(sh, 7, 4);
             if ((j == 0) != (type == 0)) return c.Gap("GPU channel error: a program of type " + std::to_string(type) + " in pipeline slot " + std::to_string(j));
@@ -597,7 +599,8 @@ private:
             std::vector<u8> guest;
             std::string why;
             std::map<u32, u32> constants;
-            if (!ReadProgramCached(c.gpu.program_code, c.as, st.program_address, shader::ShaderHeader::kSize, st.cbufs.data(), guest, constants, why)) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + why);
+            if (j == 4 && d.fills_rectangles) guest = shader::FillRectangleProgram(written, FlatInputs(region, c.as), regs_[0x1684 / 4] & 1);
+            else if (!ReadProgramCached(c.gpu.program_code, c.as, st.program_address, shader::ShaderHeader::kSize, st.cbufs.data(), guest, constants, why)) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + why);
             if (j == 0) { // VERTEX_CULL_BEFORE_FETCH: compiled with the vertex program that follows it
                 if (!d_stage(1)) return c.Gap("draw: vertex program A without a vertex program B");
                 if (Bits(regs_[(0x2010 + 64) / 4], 2, 0) != st.binding_group) return c.Gap("draw: vertex programs A and B with different constant buffers");
@@ -713,6 +716,28 @@ private:
         if (!c.gpu.renderer) return c.Gap("draw: shaders compiled (" + summary + "), but no renderer is attached yet (GPU step E)");
         if (std::string e = Told(c.gpu, c.gpu.renderer->Draw(d, c.as)); !e.empty()) return c.Gap("draw: " + e);
         return Exec::Done;
+    }
+    // Whether NEXUS's own geometry program carries out SET_FILL_VIA_TRIANGLE_MODE_FILL_BBOX: filled triangles whose
+    // programs do nothing that it would lose.
+    bool FillsRectangles(const DrawCall& d, bool feedback, u64 region, Ctx& c) const {
+        if ((regs_[0x113C / 4] & 3) != 2 || feedback || (regs_[0x2000 / 4 + 4 * 16] & 1) || !c.gpu.renderer || !c.gpu.renderer->HasGeometryPrograms()) return false;
+        for (u32 m : {0x0DACu, 0x0DB0u}) if (regs_[m / 4] != 0x1B02 && regs_[m / 4]) return false; // SET_FRONT_, SET_BACK_POLYGON_MODE
+        const bool tess = regs_[0x2000 / 4 + 3 * 16] & 1;
+        u32 words[20];
+        shader::ShaderHeader h;
+        if (!c.as.Read(region + regs_[(0x2004 + (tess ? 3 : 1) * 64) / 4], words, sizeof words) || !shader::ParseShaderHeader(words, h).empty()) return false;
+        if ((h.output_system_b & 2 && regs_[0x15CC / 4] >> 16 & 1) || h.output_system_b & 4 || h.output_system_c & regs_[0x1510 / 4] & 0xFF) return false; // layer, viewport, clip distances
+        return tess ? Bits(regs_[0x320 / 4], 9, 8) >= 2 : d.topology >= 4 && d.topology <= 6;
+    }
+    // The pixel program's inputs that are not interpolated, a bit for each component.
+    std::array<u32, 4> FlatInputs(u64 region, AddressSpace& as) const {
+        std::array<u32, 4> flat{};
+        u32 words[20];
+        shader::ShaderHeader h;
+        if (!(regs_[(0x2000 + 5 * 64) / 4] & 1) || !as.Read(region + regs_[(0x2004 + 5 * 64) / 4], words, sizeof words) || !shader::ParseShaderHeader(words, h).empty()) return flat;
+        for (u32 k = 0; k < 128; ++k)
+            if (h.pixel_input_mode[k / 4][k % 4] == shader::PixelImap::Constant) flat[k / 32] |= 1u << (k % 32);
+        return flat;
     }
     // SET_PRIMITIVE_TOPOLOGY's numbers (clb197.h) as BEGIN's; 0, never set, leaves BEGIN's.
     static bool SeparateTopology(u32 v, u32 begin, u32& out) {

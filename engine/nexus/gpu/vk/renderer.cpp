@@ -201,7 +201,7 @@ void BothAlpha(u32& src, u32& dst) {
 // State that changes what a draw does and that this renderer does not carry out: refused when a program turns it
 // on, so that it is never ignored in silence. Everything else the engine only stores has no effect on results
 // (hints, buffer sizes, counters) or is read somewhere in this file (docs/stage2/RENDERER.md, "State").
-void UnsupportedState(const u32* regs, std::vector<std::string>& notices) {
+void UnsupportedState(const u32* regs, bool fills_rectangles, std::vector<std::string>& notices) {
     static constexpr struct { u32 method, mask, inert; const char* what; } kState[] = {
         {0x0DB4, 1, 0, "polygon smoothing (SET_POLY_SMOOTH)"},
         {0x0DD0, 3, 0, "iterated blending (SET_ITERATED_BLEND)"},
@@ -225,7 +225,7 @@ void UnsupportedState(const u32* regs, std::vector<std::string>& notices) {
         {0x197C, 1, 0, "the clip id test"},
     };
     for (const auto& s : kState)
-        if ((regs[s.method / 4] & s.mask) != s.inert) notices.push_back(std::string(s.what) + " is left out");
+        if ((regs[s.method / 4] & s.mask) != s.inert && !(s.method == 0x113C && fills_rectangles)) notices.push_back(std::string(s.what) + " is left out");
 }
 
 // The multisample state of a draw. Registers: clb197.h (names below); the default sample positions,
@@ -430,7 +430,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // only (as nouveau uses it for OpenGL's base instance); the shader's instance id does not include it
     const u32 base_instance = reg(0x1438);
     const bool discard = !(reg(0x037C) & 1); // SET_RASTER_ENABLE false: the programs run (for their stores), nothing is drawn
-    UnsupportedState(d.regs, notices);
+    UnsupportedState(d.regs, d.fills_rectangles, notices);
     // ---- depth clipping and clamping. SET_VIEWPORT_Z_CLIP (0xD7C; rnndb DEPTH_CLIP_NEGATIVE_Z,
     // deko3d SetDepthMode) chooses the clip range: -w..w (OpenGL) or 0..w. SET_VIEWPORT_CLIP_CONTROL:
     // GEOMETRY_CLIP 13:11 says whether primitives are clipped in z (FRUSTUM_XYZ_CLIP 3, FRUSTUM_Z_CLIP
@@ -1053,6 +1053,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // diagnostics: NEXUS_DRAW_DUMP=n prints the programs and constants of the first n draws, for tools/shader_dump
     static std::atomic<int> dump{[] { const char* e = std::getenv("NEXUS_DRAW_DUMP"); return e ? std::atoi(e) : 0; }()};
     if (dump > 0 && dump-- > 0) {
+        std::fprintf(stderr, "[draw] topology %u, %u from %u, instances %u; registers", d.topology, d.vertex_count, d.first_vertex, d.instance_count);
+        for (u32 m : {0x320u, 0x324u, 0x328u, 0x32Cu, 0x334u, 0x338u, 0x37Cu, 0xDCCu, 0xDACu, 0xDB0u, 0xDB4u, 0x1918u, 0x191Cu, 0x1920u, 0x12CCu, 0x192Cu, 0x193Cu}) std::fprintf(stderr, " %x=%x", m, d.regs[m / 4]);
+        std::fprintf(stderr, "\n");
         for (u32 j : slots) {
             const auto& g = d.stages[j].shader->guest;
             std::fprintf(stderr, "[draw] stage %u program %zu bytes:", j, g.size());

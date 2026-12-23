@@ -20,6 +20,8 @@ if a.expect:
     for l in open(a.expect):
         if l.strip() and not l.startswith("#"): expected[l.split()[0]] = l.split(None, 1)[1].strip()
 
+DRAWS = ("graphics/deko3d/", "graphics/opengl/", "graphics/sdl2/") # these must show more than a menu's two colours
+
 def picture(path):
     """What a frame shows, in numbers: colours, and how much of it is not the most frequent one."""
     d = open(path, "rb").read()
@@ -73,6 +75,7 @@ for p in programs:
           else: shown = picture(path(shots[-2 if len(shots) > 1 else -1]))
       fine = "all processes exited" in end
       ok = expected[name] in end if name in expected else fine
+      if ok and name.startswith(DRAWS) and not any(int(re.search(r"(\d+) colours", picture(path(f)))[1]) > 2 for f in shots): ok, shown = False, "NOTHING DRAWN: " + shown
       if not fine: end = re.sub(r"^.*?guest instructions: ", "", re.sub(r"process \S+: ", "", end))
       results.append((ok, fine, name, end, shown, notices))
       print("%s %-44s %s | %s" % ("ok  " if ok else "FAIL", name, "ended" if fine else end[:300], shown), flush=True)

@@ -415,6 +415,12 @@ float; the coverage depth formats; cube faces that are not square; an image type
 | Write masks or blend state that differ between list position and target number in a reordered `CT_SELECT`; two-source blending with several targets | |
 | Tessellation, geometry programs, several viewports, layers chosen by a vertex program, lines or points as polygon mode, window clip rectangles, a second blend source, transform feedback, stores in vertex or pixel programs | Device |
 
+**Rectangles from triangles** (SET_FILL_VIA_TRIANGLE, mode FILL_BBOX; since 23 Dec 2026): a geometry program made by
+`gpu/shader/fill_rectangle.cpp`, in the guest's machine language, so that the compiler, the cache and the state of the last program
+before rasterisation treat it as any other. Left out and told when the draw has a geometry program of its own, writes a layer, a viewport
+or clip distances, uses transform feedback or lines and points as polygon mode, when the device has no geometry shaders, and for mode
+FILL_ALL. That the attributes are continued over the triangle's plane follows NV_fill_rectangle; it was not compared with a console.
+
 **Memory that is not mapped** (since 23 Dec 2026): textures, vertices, indices and constant buffers there read as zeros, a
 global memory or image pointer into it leads to scratch memory, and each is told once. A *sparse* reservation
 (`ALLOC_SPACE` with bit 1, filled by `REMAP`) has holes by design: they read as zeros without a word, and writes to them
