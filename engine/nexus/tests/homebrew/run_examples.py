@@ -12,6 +12,7 @@ ap.add_argument("folder")
 ap.add_argument("--expect")
 ap.add_argument("--only")
 ap.add_argument("--frames")
+ap.add_argument("--dump", action="append", default=[]) # programs whose first draws are printed (NEXUS_DRAW_DUMP)
 ap.add_argument("--timeout", type=int, default=60)
 a = ap.parse_args()
 expected = {}
@@ -28,7 +29,8 @@ def picture(path):
     for i in range(0, len(px) - 2, 3 * 7): # (every seventh pixel)
         c = bytes(px[i:i + 3]); count[c] = count.get(c, 0) + 1
     total = sum(count.values())
-    return "%sx%s, %d colours, %.1f%% drawn" % (m[1].decode(), m[2].decode(), len(count), 100 - 100 * max(count.values()) / total)
+    often = sorted(count, key=count.get, reverse=True)[:4]
+    return "%sx%s, %d colours, %.1f%% drawn (%s)" % (m[1].decode(), m[2].decode(), len(count), 100 - 100 * max(count.values()) / total, " ".join(c.hex() for c in often))
 
 results = []
 programs = sorted(os.path.join(d, f) for d, _, fs in os.walk(a.folder) for f in fs if f.endswith(".nro"))
@@ -42,8 +44,10 @@ for p in programs:
         cmd = [a.run, p, "--jit", "--vulkan", "--sd", os.path.join(t, "sd"), "--saves", os.path.join(t, "save"), "--frames", frames, "--frame-every", "10",
                "--max-instructions", "40000000000", "--press", "0x1@30"] + [x for k in range(75, 400, 40) for x in ("--press", "0x400@%d" % k)]
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=a.timeout, env={**os.environ, "NEXUS_AUDIO": "none"})
-            said = [l for l in r.stderr.splitlines() if "Vulkan device" not in l and "audio to" not in l]
+            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=a.timeout, env={**os.environ, "NEXUS_AUDIO": "none", "NEXUS_DRAW_DUMP": "2" if name in a.dump else "0"})
+            said = [l for l in r.stderr.splitlines() if "Vulkan device" not in l and "audio to" not in l and not l.startswith("[draw]")]
+            draws = [l for l in r.stderr.splitlines() if l.startswith("[draw]")]
+            if draws and os.environ.get("GITHUB_ACTIONS"): print("::notice title=draws of %s::" % name + "%0A".join(draws)[:60000])
             end = said[-1] if said else ""
             notices = [l.split("notice: ", 1)[1] for l in said if "notice: " in l]
         except subprocess.TimeoutExpired:
