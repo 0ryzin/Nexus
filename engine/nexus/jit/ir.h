@@ -17,6 +17,7 @@
 
 #include "common/types.h"
 #include "cpu/a64_decode.h"
+#include "jit/simd.h"
 
 namespace nexus::jit {
 
@@ -58,7 +59,7 @@ enum class Opc : u8 {
     ClearExcl,
     ExclHolds,  // I1: the monitor holds address a and size aux
     GetField, SetField, // aux = StateField, one of the small parts of the State; SetField: a = value
-    GetS, SetS, // I32: 32 bits of the SIMD&FP registers, aux = 0..63 counted from V0's lowest (AArch32's S registers and
+    GetS, SetS, // I32: 32 bits of the SIMD&FP registers, aux = 0..127 counted from V0's lowest (AArch32's S registers and
                 // the halves of its D registers)
     Fence,      // aux: kFenceLoads (earlier loads before what follows), kFenceStores, kFenceFull, or kFenceWeak: a full
                 // one that only hosts with weaker ordering than x86-64 need
@@ -66,7 +67,7 @@ enum class Opc : u8 {
     // are read and written in the State. imm as for Interp, which it becomes for inputs the host treats differently
     Simd,
     SimdIn,     // a = the instruction's general register operand
-    SimdOut,    // the instruction's general register result, or its packed NZCV when aux = 1
+    SimdOut,    // the instruction's general register result, or its packed NZCV with bit 0 of aux
     // leaving the block / calling the interpreter
     // a part of the current guest instruction that is passed over: from here to its SkipEnd (one for all of an
     // instruction's). Values made in between are not used after it.
@@ -96,6 +97,8 @@ struct Block {
     u32 interp_fallbacks = 0;
     std::vector<Inst> code;
     std::vector<cpu::Inst> decoded; // decoded forms of the interpreted instructions (see Opc::Interp)
+    std::vector<SimdForm> forms;    // Simd, SimdIn and SimdOut with bit 1 of aux: imm is 1 + index into this
+    bool aarch32 = false;
 
     u32 Emit(const Inst& i) { code.push_back(i); return static_cast<u32>(code.size() - 1); }
 };

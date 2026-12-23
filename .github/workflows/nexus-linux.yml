@@ -14,7 +14,7 @@ on:
         default: ""
 
 permissions:
-  contents: read
+  contents: write # (private test builds go into a draft release)
   actions: read
 
 concurrency:
@@ -218,7 +218,14 @@ jobs:
           (cat ../app/engine.lock; cat ../engine/patches/*.patch) | sha256sum | cut -d' ' -f1 > ../engine-out/SOURCE
           ls -la ../engine-out
 
+      # private test builds hand the engine over through the cache, which only this branch's runs can read
+      - uses: actions/cache/save@v4
+        if: ${{ startsWith(github.ref, 'refs/heads/build/private-') }}
+        with:
+          path: engine-out
+          key: private-engine-${{ matrix.arch }}-${{ github.run_id }}
       - uses: actions/upload-artifact@v4
+        if: ${{ !startsWith(github.ref, 'refs/heads/build/private-') }}
         with:
           name: nexus-engine-linux-${{ matrix.arch }}
           path: engine-out
@@ -263,7 +270,14 @@ jobs:
         working-directory: engine-src
         run: git -c user.name="NEXUS CI" -c user.email="nexus-ci@users.noreply.github.com" am ../engine/patches/*.patch
 
+      - uses: actions/cache/restore@v4
+        if: ${{ startsWith(github.ref, 'refs/heads/build/private-') }}
+        with:
+          path: engine-out
+          key: private-engine-${{ matrix.arch }}-${{ github.run_id }}
+          fail-on-cache-miss: true
       - uses: actions/download-artifact@v4
+        if: ${{ !startsWith(github.ref, 'refs/heads/build/private-') }}
         with:
           name: nexus-engine-linux-${{ matrix.arch }}
           path: engine-out
@@ -408,12 +422,19 @@ jobs:
         run: |
           echo "appimage=$(ls out/NEXUS-*-Linux-${{ matrix.arch }}.AppImage)" >> "$GITHUB_OUTPUT"
           echo "tar=$(ls out/NEXUS-*-Linux-${{ matrix.arch }}.tar.gz)" >> "$GITHUB_OUTPUT"
+      - name: Put the downloads into the private draft
+        if: ${{ startsWith(github.ref, 'refs/heads/build/private-') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/private_draft.sh "$NEXUS_VERSION" "$GITHUB_SHA" out/NEXUS-*-Linux-${{ matrix.arch }}.AppImage out/NEXUS-*-Linux-${{ matrix.arch }}.AppImage.sha256 out/NEXUS-*-Linux-${{ matrix.arch }}.tar.gz out/NEXUS-*-Linux-${{ matrix.arch }}.tar.gz.sha256
       - uses: actions/upload-artifact@v7
+        if: ${{ !startsWith(github.ref, 'refs/heads/build/private-') }}
         with:
           path: ${{ steps.files.outputs.appimage }}
           archive: false
           retention-days: 14
       - uses: actions/upload-artifact@v7
+        if: ${{ !startsWith(github.ref, 'refs/heads/build/private-') }}
         with:
           path: ${{ steps.files.outputs.tar }}
           archive: false
@@ -422,7 +443,7 @@ jobs:
       # name says it is not a download: testers take the AppImage or tar.gz above, each on its own
       # (this bundle unpacks to out/ with both, which looked like one nested download)
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ always() && !startsWith(github.ref, 'refs/heads/build/private-') }}
         with:
           name: zz-release-bundle-linux-${{ matrix.arch }}-not-a-download
           path: |

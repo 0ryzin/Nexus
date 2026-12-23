@@ -402,6 +402,10 @@ as in the table above; before and after measured the same day): A32 branchy went
 branchy to **870** (15 to 18 times the interpreter), with no interpreted instruction left in them. The function calls and
 returns, PUSH/POP and conditional instructions of 32-bit programs were interpreted before.
 
+**32-bit floating point** (same day and machine): a function as compilers and vector libraries make them (saved registers,
+scalar and vector arithmetic, a comparison, vector loads and stores) runs at **776 MIPS** as A32 and 843 as T32, 57 and 49 times the interpreter,
+which ran all its floating point before.
+
 **What remains:** these loops fit in the caches and translate once, which a game does not.
 
 ## Global memory in place (16 Dec 2026, NEXUS's own Vulkan renderer, measured)

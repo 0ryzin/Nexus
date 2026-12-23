@@ -556,6 +556,7 @@ Result TranslateThumb32(Tr& t, u32 w) {
         t.DataOp(static_cast<unsigned>(dop), S, rn, rd, v, carry);
         return Result::Continue;
     }
+    if ((hw1 & 0xFF10) == 0xF900) return TranslateNeonLdSt(t, 0xF4000000u | (w & 0x00FFFFFF));
     if ((hw1 & 0xFE00) == 0xF800) { // load/store single
         const bool sign = B(hw1, 8), L = B(hw1, 4);
         const unsigned size = Bits(hw1, 6, 5), rn = Bits(hw1, 3, 0), rt = Bits(hw2, 15, 12);
@@ -625,7 +626,6 @@ Result TranslateThumb32(Tr& t, u32 w) {
         }
     }
     if ((hw1 & 0xEF00) == 0xEF00) return TranslateNeon(t, 0xF2000000u | Bits(hw1, 12, 12) << 24 | (w & 0x00FFFFFF));
-    if ((hw1 & 0xFF10) == 0xF900) return TranslateNeonLdSt(t, 0xF4000000u | (w & 0x00FFFFFF));
     if ((hw1 & 0xEC00) == 0xEC00) return B(hw1, 12) ? TranslateUnconditional(t, 0xF0000000u | (w & 0x0FFFFFFF)) : TranslateCoproc(t, 0xE0000000u | (w & 0x0FFFFFFF));
     return Result::Fallback;
 }
@@ -634,6 +634,7 @@ Result TranslateThumb32(Tr& t, u32 w) {
 Block TranslateA32(GuestMemory& mem, u32 pc, bool thumb, const TranslateOptions& opt) {
     Block b;
     b.pc = pc;
+    b.aarch32 = true;
     const u32 page_end = (pc | 0xFFF) + 1; // 0 when pc is in the last page of the 4 GiB space
     auto fits = [&](u32 a, unsigned n) { return page_end == 0 ? a <= 0xFFFFFFFFu - (n - 1) : a + n <= page_end && a + n > a; };
     auto interp = [&](u32 at, unsigned size, u32 index, u8 it_after = 0) {
@@ -707,20 +708,21 @@ Block TranslateA32(GuestMemory& mem, u32 pc, bool thumb, const TranslateOptions&
                 continue;
             }
             Tr t{b, at, thumb, size};
+            t.opt = &opt;
             t.it = it;
             t.it_after = after;
             if (it && (it >> 4) != 14) t.cond = t.CondHolds(it >> 4, t.Flags());
             if (!(thumb && size == 2 && (word >> 8) == 0xBF && (word & 15))) r = thumb ? (size == 2 ? TranslateThumb16(t, word) : TranslateThumb32(t, word)) : TranslateArm(t, word);
             if (r == Result::Continue) t.Finish();
-            if (r == Result::Fallback) b.code.resize(mark + 1); // drop anything emitted before giving up
+            if (r == Result::Fallback || r == Result::FallbackEnds) b.code.resize(mark + 1); // drop anything emitted before giving up
         }
         if (r == Result::EndBlock) return b;
-        if (r == Result::Fallback) {
+        if (r == Result::Fallback || r == Result::FallbackEnds) {
             b.code.resize(mark); // the helper below emits its own marker
             interp(at, size, n, after);
             // Halting instructions end the block (the helper stops it); everything else continues
             // unless the helper sees that the instruction changed the PC, state or IT block.
-            if (cls.reason != cpu::Halt::None) { b.Emit(Inst{Opc::Exit}); return b; }
+            if (cls.reason != cpu::Halt::None || r == Result::FallbackEnds) { b.Emit(Inst{Opc::Exit}); return b; }
         }
         it = after;
         at += size;

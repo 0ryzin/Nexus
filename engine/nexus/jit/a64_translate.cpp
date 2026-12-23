@@ -77,6 +77,83 @@ struct Tr {
 
 enum class Result { Continue, EndBlock, Fallback };
 
+// LD1-LD4, ST1-ST4, LD1R-LD4R and their single-element forms. 8- and 16-bit structures are only taken where whole
+// registers can be separated (LD2, LD4).
+Result TranslateStructures(Tr& t, const cpu::Inst& i) {
+    const bool q = i.raw >> 30 & 1;
+    const unsigned reg_bytes = q ? 16 : 8, es = i.size, count = i.opc, members = i.n ? 0 : i.imms;
+    const u32 bytes = i.n ? count << es : count * reg_bytes;
+    if (!i.n && members > 1 && es < 2 && (!i.load || members == 3)) return Result::Fallback;
+    if (!i.n && members > 1 && es == 3 && !q) return Result::Fallback; // (reserved)
+    const u32 base = t.XSP(i.rn);
+    const bool several = i.n ? count > 1 : count > 1 || members > 1;
+    if (several) { // the interpreter takes what crosses a page: a fault leaves nothing half done
+        t.b.decoded.push_back(i);
+        const u32 cross = t.Cond(8, t.Nzcv(t.Op2(Opc::SubF, Ty::I64, t.Op2(Opc::And, Ty::I64, base, t.C(0xFFF)), t.C(0x1000 - bytes))));
+        Inst x{Opc::InterpIf}; x.a = cross; x.imm = t.b.decoded.size(); t.b.Emit(x);
+    }
+    const auto at = [&](u32 off) { return off ? t.Op2(Opc::Add, Ty::I64, base, t.C(off)) : base; };
+    const auto reg = [&](unsigned j) { return (i.rd + j) & 31; };
+    const auto set_half = [&](unsigned r, unsigned half, u32 v) { Inst y{Opc::SetV}; y.aux = static_cast<u8>(r); y.a = v; y.imm = half; t.b.Emit(y); };
+    const auto set_word = [&](unsigned r, unsigned k, u32 v) { Inst y{Opc::SetS}; y.aux = static_cast<u8>(4 * r + k); y.a = v; t.b.Emit(y); };
+    const auto word = [&](unsigned r, unsigned k) { Inst y{Opc::GetS, Ty::I32}; y.aux = static_cast<u8>(4 * r + k); return t.b.Emit(y); };
+    const auto low = [&](u32 v) { return t.Op1(Opc::ZExt32, Ty::I32, v); };
+    if (i.n) {
+        for (unsigned j = 0; j < count; ++j) {
+            const unsigned r = reg(j), lane = i.amount, half = lane << es >> 3, shift = (lane << es & 7) * 8;
+            const u32 a = at(j << es);
+            const u64 mask = es == 3 ? ~u64{0} : (u64{1} << (8u << es)) - 1;
+            if (!i.load) { t.Store(a, es, es == 2 ? word(r, lane) : shift ? t.Op2(Opc::Lshr, Ty::I64, t.GetV(r, half), t.C(shift)) : t.GetV(r, half)); continue; }
+            const u32 v = t.Load(a, es);
+            if (i.sub) { // to all lanes
+                const u32 all = es == 3 ? v : t.Op2(Opc::Mul, Ty::I64, v, t.C(~u64{0} / mask));
+                set_half(r, 0, all);
+                set_half(r, 1, q ? all : t.C(0));
+            } else if (es == 3) set_half(r, lane, v);
+            else if (es == 2) set_word(r, lane, low(v));
+            else set_half(r, half, t.Op2(Opc::Or, Ty::I64, t.Op2(Opc::And, Ty::I64, t.GetV(r, half), t.C(~(mask << shift))), shift ? t.Op2(Opc::Shl, Ty::I64, v, t.C(shift)) : v));
+        }
+    } else if (members == 1 || (i.load && es < 2)) {
+        for (unsigned j = 0; j < count; ++j) {
+            if (q) { if (i.load) t.LoadV(at(16 * j), reg(j)); else t.StoreV(at(16 * j), reg(j)); }
+            else if (i.load) t.SetV(reg(j), t.Load(at(8 * j), 3));
+            else t.Store(at(8 * j), 3, t.GetV(reg(j), 0));
+        }
+        if (members > 1) { // separate them: the even and the odd elements of two registers, and for four once more
+            const auto unzip = [&](unsigned a, unsigned c) {
+                SimdForm f;
+                f.inst = cpu::Decode(0x0E001800u | u32{q} << 30 | es << 22 | reg(c) << 16 | reg(a) << 5 | reg(a)); // UZP1
+                f.extra = SimdForm::Both;
+                t.b.forms.push_back(f);
+                Inst x{Opc::Simd}; x.aux = 2; x.imm = t.b.forms.size(); t.b.Emit(x);
+            };
+            unzip(0, 1);
+            if (members == 4) { // 0: 0 2 4 .. of the first half, 1: 1 3 5 ..; 2 and 3 likewise of the second
+                unzip(2, 3);
+                unzip(0, 2);
+                unzip(1, 3);
+                // now 0: member 0, 2: member 2, 1: member 1, 3: member 3
+            }
+        }
+    } else if (es == 3) {
+        for (unsigned k = 0; k < 2; ++k) for (unsigned j = 0; j < members; ++j) {
+            const u32 a = at(8 * (k * members + j));
+            if (i.load) set_half(reg(j), k, t.Load(a, 3)); else t.Store(a, 3, t.GetV(reg(j), k));
+        }
+    } else { // words, two at a time
+        const unsigned lanes = reg_bytes / 4, n = lanes * members;
+        for (unsigned k = 0; k < n; k += 2) {
+            const unsigned r0 = reg(k % members), l0 = k / members, r1 = reg((k + 1) % members), l1 = (k + 1) / members;
+            if (i.load) { const u32 v = t.Load(at(4 * k), 3); set_word(r0, l0, low(v)); set_word(r1, l1, low(t.Op2(Opc::Lshr, Ty::I64, v, t.C(32)))); }
+            else { const u32 lo = word(r0, l0), hi = word(r1, l1); t.Store(at(4 * k), 3, t.Op2(Opc::Or, Ty::I64, t.Op1(Opc::ZExt32, Ty::I64, lo), t.Op2(Opc::Shl, Ty::I64, t.Op1(Opc::ZExt32, Ty::I64, hi), t.C(32)))); }
+        }
+        if (i.load && !q) for (unsigned j = 0; j < members; ++j) set_half(reg(j), 1, t.C(0));
+    }
+    if (i.index == cpu::Index::PostIndex) t.SetSP(i.rn, t.Op2(Opc::Add, Ty::I64, base, i.rm == 31 ? t.C(bytes) : t.X(i.rm)));
+    if (several) t.b.Emit(Inst{Opc::SkipEnd});
+    return Result::Continue;
+}
+
 constexpr u32 SysReg(u32 op0, u32 op1, u32 crn, u32 crm, u32 op2) { return op0 << 14 | op1 << 11 | crn << 7 | crm << 3 | op2; }
 constexpr u32 kTpidrEl0 = SysReg(3, 3, 13, 0, 2), kTpidrroEl0 = SysReg(3, 3, 13, 0, 3);
 
@@ -114,6 +191,18 @@ Result TranslateSimd(Tr& t, const cpu::Inst& i) {
         return Result::Continue;
     }
     default: break;
+    }
+    if (i.op == Op::FpCondCmp && scalar_fp) { // FCCMP, FCCMPE: the comparison is only made when the condition holds
+        const cpu::Inst cmp = cpu::Decode(0x1E202000u | i.ftype << 22 | i.rm << 16 | i.rn << 5 | (i.raw & 16));
+        if (!t.simd || t.simd(cmp) != SimdKind::Flags) return Result::Fallback;
+        const u32 holds = t.Cond(i.cond, t.GetNZCV());
+        t.SetNZCV(t.C(i.raw & 15, Ty::I8));
+        Inst s{Opc::SkipUnless}; s.a = holds; t.b.Emit(s);
+        t.b.decoded.push_back(cmp);
+        Inst x{Opc::SimdOut, Ty::I8}; x.aux = 1; x.imm = t.b.decoded.size();
+        t.SetNZCV(t.b.Emit(x));
+        t.b.Emit(Inst{Opc::SkipEnd});
+        return Result::Continue;
     }
     if (i.op == Op::Simd && (i.vclass == cpu::VClass::Copy || i.vclass == cpu::VClass::ScalarCopy)) { // one element to a register
         const u32 w = i.raw, imm5 = w >> 16 & 31, imm4 = w >> 11 & 15;
@@ -314,8 +403,9 @@ Result TranslateOne(Tr& t, const cpu::Inst& i) {
         if (acquire_release) t.Fence(kFenceWeak);
         return Result::Continue;
     }
+    case Op::VecLdSt: return t.simd ? TranslateStructures(t, i) : Result::Fallback;
     case Op::ClearExcl: t.b.Emit(Inst{Opc::ClearExcl}); return Result::Continue;
-    case Op::FpImm: case Op::FpData1: case Op::FpCompare: case Op::FpCondSel: case Op::FpData2: case Op::FpData3: case Op::FpConv: case Op::Simd:
+    case Op::FpImm: case Op::FpData1: case Op::FpCompare: case Op::FpCondCmp: case Op::FpCondSel: case Op::FpData2: case Op::FpData3: case Op::FpConv: case Op::Simd:
         return TranslateSimd(t, i);
     case Op::DataProc2: {
         if (i.opc >= 16) return Result::Fallback; // CRC32

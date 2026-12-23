@@ -1125,3 +1125,10 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    was refused. Several sampler settings that a graphics card lacks refused it too.
 2. **Fix:** `StageInterface::texture_compare` (the program compares), and the table in RENDERER.md, "Refused for now".
 3. **Tested:** `test_vk_renderer` (b2), software Vulkan only.
+
+## Independent engine (engine/nexus): 32-bit code left to the interpreter (23 Dec 2026)
+1. **Problem (measured, no game run):** calls, returns, conditional memory accesses, IT blocks, long multiplications and all floating
+   point of 32-bit programs were interpreted, so a 32-bit game would have been many times slower than a 64-bit one.
+2. **Fix:** `jit/a32_translate.cpp`, `jit/a32_tr.h`, `jit/a32_translate_fp.cpp`; docs/stage2/JIT.md.
+3. **Found on the way:** a fault of a T32 Advanced SIMD load named the A32 form of the instruction (`cpu/a32_thumb.cpp`, `Sub`).
+4. **Tested:** `jit_check --a32`, `--t32`, `--a32-fp`, `--t32-fp`, each also with `--a64-host`.

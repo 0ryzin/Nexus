@@ -460,7 +460,7 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
             slow.push_back({i, {}, {}, cur, cur_pc});
             Slow& s = slow.back();
             const Reg r = x.op == Opc::SimdIn ? g.Use(x.a, RDX) : x.op == Opc::SimdOut ? g.Def(i, RDX) : RDX;
-            GenerateSimdX64(*reinterpret_cast<const cpu::Inst*>(x.imm), &e, r, &s.entry, VOff(0, 0), kConsts);
+            GenerateSimdX64(x.aux & 2 ? *reinterpret_cast<const SimdForm*>(x.imm) : SimdForm{*reinterpret_cast<const cpu::Inst*>(x.imm)}, &e, r, &s.entry, VOff(0, 0), kConsts);
             e.Bind(s.back);
             if (x.op == Opc::SimdOut) g.Done(i, r);
             break;
@@ -619,14 +619,16 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
             for (Reg r : kTemps) { e.Store(Mem{RSP, at}, r, 8); at += 8; }
             e.MovRI(RAX, s.pc);
             e.Store(Mem{R12, kCurPc}, RAX, 8);
-            e.MovRI(RAX, x.imm);
+            const SimdForm* form = x.op != Opc::InterpIf && x.aux & 2 ? reinterpret_cast<const SimdForm*>(x.imm) : nullptr;
+            e.MovRI(RAX, form ? form->interp : x.imm);
             e.Store(Mem{R12, kCurInst}, RAX, 8);
             e.MovRR(kArg[0], R12);
             g.Call(reinterpret_cast<const void*>(env.helpers.interp));
             if (x.op == Opc::InterpIf) { e.Test(RAX, RAX); e.Jcc(Cond::NE, interp_stop_at[s.cur]); }
             at = kTempSave;
             for (Reg r : kTemps) { e.Load(r, Mem{RSP, at}, 8); at += 8; }
-            if (x.op == Opc::SimdOut) e.Load(g.Def(s.inst, RDX), Mem{RBX, XOff(reinterpret_cast<const cpu::Inst*>(x.imm)->rd)}, 8);
+            if (x.op == Opc::SimdOut && form) e.Load(g.Def(s.inst, RDX), Mem{RBX, VOff(0, 0) + 4 * form->out}, 4);
+            else if (x.op == Opc::SimdOut) e.Load(g.Def(s.inst, RDX), Mem{RBX, XOff(reinterpret_cast<const cpu::Inst*>(x.imm)->rd)}, 8);
             e.Jmp(s.back);
             continue;
         }

@@ -8,6 +8,6 @@ namespace nexus::jit {
 
 // Generates the instruction with its registers renamed: V0-V7 are scratch (AAPCS64), `state` holds the State, whose
 // V registers are at offset `v`. `gpr`: the general register operand or result.
-void GenerateSimdA64(const cpu::Inst& i, a64::Emitter& e, a64::Reg gpr, a64::Reg state, u32 v);
+void GenerateSimdA64(const SimdForm& f, a64::Emitter& e, a64::Reg gpr, a64::Reg state, u32 v);
 
 } // namespace nexus::jit

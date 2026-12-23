@@ -72,7 +72,7 @@ struct JitContext {
     FastEntry* fast = nullptr;  // kFastEntries of them
     cpu::HaltInfo halt;         // why it stopped
     u64 vtmp[2][2] = {};        // temporaries 32 and 33 of LoadV and MoveV
-    alignas(16) u64 consts[18][2] = {}; // the back end's constants (simd_x64.h)
+    alignas(16) u64 consts[20][2] = {}; // the back end's constants (simd_x64.h)
     TlbEntry tlb_read[kTlbEntries];
     TlbEntry tlb_write[kTlbEntries];
 };

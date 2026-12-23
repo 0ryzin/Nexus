@@ -34,12 +34,16 @@ u32 ThumbExpandImmC(u32 imm12, bool cin, bool& cout, bool& unpred) {
 
 HaltInfo A32Exec::Sub(u32 a32word, HaltInfo (A32Exec::*fn)()) {
     A32Exec e(I, (a32word & 0x0FFFFFFF) | 0xE0000000u, 4);
-    return (e.*fn)();
+    HaltInfo h = (e.*fn)();
+    h.word = w; // the instruction as it is in memory
+    return h;
 }
 
 HaltInfo A32Exec::SubRaw(u32 a32word, HaltInfo (A32Exec::*fn)()) {
     A32Exec e(I, a32word, 4);
-    return (e.*fn)();
+    HaltInfo h = (e.*fn)();
+    h.word = w;
+    return h;
 }
 
 HaltInfo A32Exec::LoadWritePC(u32 v) {

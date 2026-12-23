@@ -130,8 +130,9 @@ void RemoveRedundantState(Block& blk) {
         else if (x.op == Opc::SetField && x.aux == kFieldIt) { if (last_set_it >= 0) dead[last_set_it] = true; last_set_it = i; } // (never read here)
         else if (x.op == Opc::GetX) last_set_x[x.aux] = -1;  // the stored value is read: keep it
         else if (x.op == Opc::GetNZCV) last_set_nzcv = -1;
-        // (SimdIn: its instruction may run on the interpreter, which reads the register from the State)
-        else if (MayStop(x.op) || x.op == Opc::SimdIn || x.op == Opc::SkipUnless || x.op == Opc::InterpIf || x.op == Opc::SkipEnd || x.op == Opc::Exit || (x.op == Opc::GuestInst && stored)) {
+        // (SimdIn: its instruction may run on the interpreter, which reads the register from the State; for AArch32 also
+        // the flags and CPSR.IT)
+        else if (MayStop(x.op) || x.op == Opc::SimdIn || x.op == Opc::SkipUnless || x.op == Opc::InterpIf || x.op == Opc::SkipEnd || (blk.aarch32 && (x.op == Opc::Simd || x.op == Opc::SimdOut)) || x.op == Opc::Exit || (x.op == Opc::GuestInst && stored)) {
             stored = WritesMemory(x.op) || (stored && x.op != Opc::GuestInst);
             for (auto& k : last_set_x) k = -1;
             last_set_nzcv = last_set_it = -1;

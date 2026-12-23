@@ -63,6 +63,12 @@ public:
 
     void LoadQ(Reg t, Reg base, u32 off) { I(0x3DC00000u | (off >> 4) << 10 | u32{base} << 5 | t); }  // 128 bits, off a multiple of 16 below 65536
     void StoreQ(Reg t, Reg base, u32 off) { I(0x3D800000u | (off >> 4) << 10 | u32{base} << 5 | t); }
+    // an S, D or Q register (`bytes` 4, 8, 16), off a multiple of them below 4096 of them
+    void FpLoadStore(bool load, Reg t, Reg base, u32 off, unsigned bytes) {
+        const u32 op = bytes == 4 ? 0xBD000000u : bytes == 8 ? 0xFD000000u : 0x3D800000u;
+        I(op | (load ? 1u << 22 : 0) | (off / bytes) << 10 | u32{base} << 5 | t);
+    }
+    void WriteFpcr(Reg s) { I(0xD51B4400u | s); }
     void LoadQR(Reg t, Reg base, Reg index) { I(0x3CE06800u | u32{index} << 16 | u32{base} << 5 | t); }
     void StoreQR(Reg t, Reg base, Reg index) { I(0x3CA06800u | u32{index} << 16 | u32{base} << 5 | t); }
     void Clz(Reg d, Reg n, bool w) { I(0x5AC01000u | (w ? 1u << 31 : 0u) | u32{n} << 5 | d); }

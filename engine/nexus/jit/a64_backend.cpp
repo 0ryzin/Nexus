@@ -323,8 +323,8 @@ std::string CompileA64(const Block& blk, const BlockEnv& env, Emitter& e) {
         case Opc::MoveV: e.LoadQ(0, kCtx, kVtmp + 16 * static_cast<u32>(x.imm - 32)); e.StoreQ(0, kState, VOff(x.aux, 0)); break;
         case Opc::Simd: case Opc::SimdIn: case Opc::SimdOut: {
             const Reg r = x.op == Opc::SimdIn ? g.Use(x.a, 1) : x.op == Opc::SimdOut ? g.Def(i, 0) : Reg{0};
-            GenerateSimdA64(*reinterpret_cast<const cpu::Inst*>(x.imm), e, r, kState, VOff(0, 0));
-            if (x.op == Opc::SimdOut) { if (x.aux) g.live_flags = -1; g.Done(i, r); }
+            GenerateSimdA64(x.aux & 2 ? *reinterpret_cast<const SimdForm*>(x.imm) : SimdForm{*reinterpret_cast<const cpu::Inst*>(x.imm)}, e, r, kState, VOff(0, 0));
+            if (x.op == Opc::SimdOut) { if (x.aux & 1) g.live_flags = -1; g.Done(i, r); }
             break;
         }
         case Opc::CondHolds: {

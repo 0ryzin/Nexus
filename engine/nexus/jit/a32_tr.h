@@ -20,6 +20,7 @@ struct Tr {
     u8 it_after = 0; // and after it
     u32 cond = kNone; // I1 value: the instruction's condition holds (conditional instructions)
     bool part = false; // a part that may be passed over is open
+    const TranslateOptions* opt = nullptr;
     u32 flags = kNone; // NZCV at the start of the instruction (read once, lazily)
 
     u32 C(u64 v, Ty t = Ty::I32) { Inst x{Opc::Const, t}; x.imm = v; return b.Emit(x); }
@@ -65,6 +66,10 @@ struct Tr {
     void EndPart() { if (part) b.Emit(Inst{Opc::SkipEnd}); part = false; }
     // The instruction is complete: what its place in an IT block adds.
     void Finish() { EndPart(); if (it) SetField(kFieldIt, C(it_after)); }
+    u32 S(unsigned n) { Inst x{Opc::GetS, Ty::I32}; x.aux = static_cast<u8>(n); return b.Emit(x); } // n: 0..63 (see GetS)
+    void SetS(unsigned n, u32 v) { Inst x{Opc::SetS}; x.aux = static_cast<u8>(n); x.a = v; b.Emit(x); }
+    u32 D(unsigned n) { Inst x{Opc::GetV, Ty::I64}; x.aux = static_cast<u8>(n >> 1); x.imm = n & 1; return b.Emit(x); }
+    void SetD(unsigned n, u32 v) { Inst x{Opc::SetV}; x.aux = static_cast<u8>(n >> 1); x.imm = n & 1; x.a = v; b.Emit(x); }
     u32 Next() const { return pc + size; }
     void Exit() { b.Emit(Inst{Opc::Exit}); }
     u32 NonZero(u32 v, Ty t = Ty::I32) { return CondHolds(1, Op1(Opc::Nzcv, Op1(Opc::LogicF, v, t), Ty::I8)); }
@@ -311,7 +316,7 @@ struct Tr {
     }
 };
 
-enum class Result { Continue, EndBlock, Fallback };
+enum class Result { Continue, EndBlock, Fallback, FallbackEnds /* the interpreter runs it and the block ends */ };
 
 // Coprocessor 10 and 11 and Advanced SIMD instructions, in their A32 encoding (a32_translate_fp.cpp).
 Result TranslateVfp(Tr& t, u32 w);

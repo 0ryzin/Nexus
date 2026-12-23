@@ -12,7 +12,7 @@
 // With --a64-host the ARM64 back end's code runs in a simulated ARM64 host (a64_host_sim.h).
 // With --simd the programs are floating-point and SIMD instructions only, on registers full of the values that
 // matter: NaNs of every kind, infinities, zeros, subnormals, the integers' limits.
-//   jit_check [--a64-host] [--a32|--t32|--simd] [programs] [seed] [-v [only-this-program]]
+//   jit_check [--a64-host] [--a32|--t32|--a32-fp|--t32-fp|--simd] [programs] [seed] [-v [only-this-program]]
 #if defined(__linux__)
 #include <csignal>
 #include <dlfcn.h>
@@ -44,7 +44,7 @@ bool Wanted(Op op) {
     case Op::LogicalShift: case Op::AddSubShift: case Op::AddSubExt: case Op::AddSubCarry: case Op::CondCompare:
     case Op::CondSelect: case Op::DataProc1: case Op::DataProc2: case Op::DataProc3: case Op::LoadStoreImm:
     case Op::LoadStoreReg: case Op::LoadStorePair: case Op::LoadLiteral: case Op::LoadStoreExcl: case Op::Hint:
-    case Op::Barrier: case Op::Mrs: case Op::Msr: case Op::FpData2: case Op::FpCompare: case Op::Simd: case Op::Undefined:
+    case Op::Barrier: case Op::Mrs: case Op::Msr: case Op::FpData2: case Op::FpCompare: case Op::Simd: case Op::VecLdSt: case Op::Undefined:
         return true;
     default: return false;
     }
@@ -65,14 +65,15 @@ u32 RandomInst(std::mt19937_64& r, unsigned pos) {
         return f | (r() % 4 ? 3u : static_cast<u32>(r() % 4)) << 30 | st | 31u << 5 | static_cast<u32>(r() % 31);
     }
     for (;;) {
-        const u32 w = static_cast<u32>(r());
+        u32 w = static_cast<u32>(r());
+        if (r() % 16 == 0) w = (w & 0x41FFFFFF) | 0x0C000000u; // (structures are a small part of the encodings)
         const Inst i = Decode(w);
         if (!Wanted(i.op)) continue;
         if (i.op == Op::Undefined && r() % 20) continue; // a few undefined encodings, to test that halt path
         if ((i.op == Op::FpData2 || i.op == Op::FpCompare || i.op == Op::Simd || i.op == Op::Mrs || i.op == Op::Msr) && r() % 3) continue;
         // most loads/stores use SP (kept inside the data window) as the base, so programs run deep
         // instead of faulting on their first random address; the rest keep their random base
-        const bool ldst = i.op == Op::LoadStoreImm || i.op == Op::LoadStoreReg || i.op == Op::LoadStorePair || i.op == Op::LoadStoreExcl;
+        const bool ldst = i.op == Op::LoadStoreImm || i.op == Op::LoadStoreReg || i.op == Op::LoadStorePair || i.op == Op::LoadStoreExcl || i.op == Op::VecLdSt;
         if (ldst && r() % 4) {
             const u32 w2 = (w & ~(31u << 5)) | (31u << 5);
             if (Decode(w2).op == i.op) return w2;
@@ -122,7 +123,8 @@ void WatchForCrashes() {}
 bool g_simd = false; // --simd
 u32 RandomSimd(std::mt19937_64& r) {
     for (;;) {
-        const u32 w = static_cast<u32>(r()) | 7u << 25; // (bit 28: scalar or vector)
+        u32 w = static_cast<u32>(r()) | 7u << 25; // (bit 28: scalar or vector)
+        if (r() % 16 == 0) { w = (w & 0x41FFFFFF) | 0x0C000000u | 31u << 5; if (Decode(w).op == Op::VecLdSt) return w; continue; }
         const Inst i = Decode(w);
         switch (i.op) {
         case Op::FpData1: case Op::FpCompare: case Op::FpImm: case Op::FpCondCmp: case Op::FpData2: case Op::FpCondSel: case Op::FpData3: case Op::FpConv:
@@ -179,10 +181,32 @@ std::string Diff(const State& a, const State& b) {
     return "";
 }
 // ---- AArch32 programs
+bool g_fp32 = false; // --a32-fp, --t32-fp: floating-point and Advanced SIMD instructions
+u32 RandomA32Fp(std::mt19937_64& r, bool thumb) { // the A32 encoding
+    for (;;) {
+        u32 w = static_cast<u32>(r());
+        const u32 cond = thumb || r() % 3 ? 14u : static_cast<u32>(r() % 15);
+        switch (r() % 10) {
+        case 0: case 1: case 2: w = cond << 28 | 0x0E000A00u | (w & 0x00FFF1FFu); break;                                       // arithmetic, transfers
+        case 3: w = cond << 28 | 0x0C000A00u | (w & 0x01F0F13Fu) | 13u << 16 | (r() % 4 ? 0 : w & 0x000F0000u); break;       // loads and stores
+        case 4: w = 0xFE000A00u | (w & 0x00FFF1FFu); break;
+        case 5: w = 0xF4000000u | (w & 0x00EFFFFFu); if (r() % 8) w = (w & ~0x000F0000u) | 13u << 16; if (r() % 2) w &= ~0x30u; if (r() % 2) w |= 15; break;
+        default: w = 0xF2000000u | (w & 0x01FFFFFFu); break;
+        }
+        if (A32Interpreter::ClassifyArm(w).reason != Halt::None && r() % 50) continue;
+        return w;
+    }
+}
+u32 ToT32(u32 w) {
+    if ((w >> 25) == 0x79) return 0xEF000000u | (w >> 24 & 1) << 28 | (w & 0x00FFFFFFu);
+    if ((w >> 24) == 0xF4) return 0xF9000000u | (w & 0x00FFFFFFu);
+    return w;
+}
 u32 RandomA32(std::mt19937_64& r, unsigned pos) {
     const unsigned k = r() % 100;
     const i32 off = (r() % 4 == 0 && pos > 4) ? -static_cast<i32>(2 + r() % 5) : static_cast<i32>(r() % 6) - 1; // words from PC+8
     const u32 cond = r() % 3 ? 14u : static_cast<u32>(r() % 15);
+    if (g_fp32 && r() % 10 < 8) return RandomA32Fp(r, false);
     if (k < 6) return (cond << 28) | 0x0A000000u | (static_cast<u32>(r() & 1) << 24) | (static_cast<u32>(off) & 0xFFFFFF); // B/BL
     if (k < 7) return (cond << 28) | 0x012FFF1Eu; // BX LR
     for (;;) {
@@ -202,6 +226,12 @@ u32 RandomA32(std::mt19937_64& r, unsigned pos) {
 void RandomT32(std::mt19937_64& r, unsigned pos, std::vector<u16>& out) {
     const unsigned k = r() % 100;
     const i32 off = (r() % 4 == 0 && pos > 6) ? -static_cast<i32>(3 + r() % 6) : static_cast<i32>(r() % 8) - 1; // halfwords from PC+4
+    if (g_fp32 && k >= 12 && r() % 10 < 8) {
+        const u32 w = ToT32(RandomA32Fp(r, true));
+        out.push_back(static_cast<u16>(w >> 16));
+        out.push_back(static_cast<u16>(w));
+        return;
+    }
     if (k < 4) { out.push_back(static_cast<u16>(0xD000 | ((r() % 14) << 8) | (static_cast<u32>(off) & 0xFF))); return; } // B<c>
     if (k < 6) { out.push_back(static_cast<u16>(0xE000 | (static_cast<u32>(off) & 0x7FF))); return; }                    // B
     if (k < 8) { const u32 o = static_cast<u32>(r() % 12); out.push_back(static_cast<u16>(0xB100 | ((r() & 1) << 11) | ((o & 0x1F) << 3) | (r() % 8))); return; } // CBZ/CBNZ (forward)
@@ -273,9 +303,11 @@ int Check32(bool thumb, int programs, u64 seed, bool verbose, int only) {
         init.pc = kBase;
         init.n = rng() & 1; init.z = rng() & 1; init.c = rng() & 1; init.v = rng() & 1;
         init.q = rng() & 1; init.ge = static_cast<u8>(rng() % 16);
-        for (auto& v : init.vreg) { v[0] = rng(); v[1] = rng(); }
+        for (auto& v : init.vreg) { v[0] = g_fp32 ? RandomLanes(rng) : rng(); v[1] = g_fp32 ? RandomLanes(rng) : rng(); }
+        if (g_fp32 && rng() % 4 == 0) init.fpcr = static_cast<u32>(rng()) & 0x03C00000u;
         std::vector<u8> data(kSize - (kData - kBase));
         for (auto& b : data) b = static_cast<u8>(rng());
+        if (g_fp32) for (size_t k = 0; k < data.size(); k += 8) { const u64 v = RandomLanes(rng); std::memcpy(&data[k], &v, 8); }
         const u64 budget = 64 + rng() % 400;
         if (only >= 0 && p != only) continue;
         auto setup = [&](FlatMemory& m) {
@@ -355,8 +387,10 @@ int main(int argc, char** argv) {
     WatchForCrashes();
     if (argc > 1 && !std::strcmp(argv[1], "--a64-host")) { g_a64_host = true; --argc; ++argv; }
     if (!g_a64_host && !jit::Jit::HostSupported()) { std::printf("SKIP: no recompiler back end for this host\n"); return 77; }
-    if (argc > 1 && (!std::strcmp(argv[1], "--a32") || !std::strcmp(argv[1], "--t32"))) {
-        const bool thumb = !std::strcmp(argv[1], "--t32");
+    if (argc > 1 && (!std::strncmp(argv[1], "--a32", 5) || !std::strncmp(argv[1], "--t32", 5))) {
+        g_fp32 = !std::strcmp(argv[1] + 5, "-fp");
+        g_x86_underflow = g_fp32 && !g_a64_host && jit::kHostIsa == jit::HostIsa::X64;
+        const bool thumb = argv[1][2] == 't';
         return Check32(thumb, argc > 2 ? std::atoi(argv[2]) : 2000, argc > 3 ? std::strtoull(argv[3], nullptr, 0) : 1,
                        argc > 4 && !std::strcmp(argv[4], "-v"), argc > 5 ? std::atoi(argv[5]) : -1);
     }

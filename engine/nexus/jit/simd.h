@@ -29,4 +29,26 @@ using SimdSupport = SimdKind (*)(const cpu::Inst&);
 SimdKind SimdSupportX64(const cpu::Inst& i); // None for everything without AVX2 and FMA
 SimdKind SimdSupportA64(const cpu::Inst& i);
 
+// An AArch32 instruction as the AArch64 one that computes the same, and where it differs: a register field r names
+// the bytes from r * unit of the register file, and `unit` bytes of the destination are written, no more.
+struct SimdForm {
+    cpu::Inst inst;
+    u8 d = 16, n = 16, m = 16, a = 16; // units: 4 (S registers), 8 (D), 16 (Q, or an AArch64 register)
+    bool standard = false; // Advanced SIMD arithmetic: AArch32's "standard FPSCR", which flushes subnormals to zero
+    enum Extra : u8 {
+        None,
+        MulAdd,    // inst multiplies; the product (negated: neg_product) is added to the destination (negated: neg_d)
+        Both,      // inst is TRN1, UZP1 or ZIP1 of the destination and Rm; the second half of the result replaces Rm
+        OddTable,  // TBL whose last register only has its lower half
+        RecipStep, // 2 - n * m and
+        RSqrtStep, // (3 - n * m) / 2, with the product rounded
+    } extra = None;
+    bool neg_product = false, neg_d = false;
+    u8 out = 0;     // SimdOut: the S register that gets the result
+    u64 interp = 0; // Opc::Interp's immediate for the instruction
+};
+using SimdFormSupport = SimdKind (*)(const SimdForm&);
+SimdKind SimdFormSupportX64(const SimdForm& f);
+SimdKind SimdFormSupportA64(const SimdForm& f);
+
 } // namespace nexus::jit

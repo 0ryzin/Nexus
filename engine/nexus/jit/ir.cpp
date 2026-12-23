@@ -116,7 +116,7 @@ std::string Validate(const Block& b) {
             region = -1;
         }
         if ((x.op == Opc::GuestInst || x.op == Opc::Exit) && region >= 0) { std::snprintf(t, sizeof t, "%u: %s inside a passed-over part", i, OpcName(x.op)); return t; }
-        if (((x.op == Opc::GetS || x.op == Opc::SetS) && x.aux > 63) || ((x.op == Opc::GetField || x.op == Opc::SetField) && x.aux >= kStateFields)) { std::snprintf(t, sizeof t, "%u: part of the state", i); return t; }
+        if (((x.op == Opc::GetS || x.op == Opc::SetS) && x.aux > 127) || ((x.op == Opc::GetField || x.op == Opc::SetField) && x.aux >= kStateFields)) { std::snprintf(t, sizeof t, "%u: part of the state", i); return t; }
         if (x.op == Opc::Nzcv) {
             const Opc p = b.code[x.a].op;
             if (p != Opc::AddF && p != Opc::SubF && p != Opc::AdcF && p != Opc::SbcF && p != Opc::LogicF) {

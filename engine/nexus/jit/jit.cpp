@@ -40,6 +40,7 @@ Jit::Jit(GuestMemory& mem, const JitOptions& opt) : mem_(mem), opt_(opt), interp
     ctx_.owner = this;
     FillSimdConsts(ctx_.consts);
     if (opt_.native_simd && !opt_.translate.simd) opt_.translate.simd = opt_.isa == HostIsa::X64 ? &SimdSupportX64 : opt_.isa == HostIsa::A64 ? &SimdSupportA64 : nullptr;
+    if (opt_.native_simd && !opt_.translate.simd32) opt_.translate.simd32 = opt_.isa == HostIsa::X64 ? &SimdFormSupportX64 : opt_.isa == HostIsa::A64 ? &SimdFormSupportA64 : nullptr;
     ctx_.fast = fast_.data();
     MakeStub();
     interp_.read_counter = [this]() -> u64 { return read_counter ? read_counter() : interp_.state().cntvct_el0; };
@@ -309,14 +310,15 @@ const void* Jit::Lookup(u64 key) {
     ++stats_.cache_misses;
     const KeepHostFpFlags keep;
     const auto t0 = std::chrono::steady_clock::now();
-    const bool a32 = (key >> 62) & 1, other_fpcr = !a32 && (key & kOtherFpcr);
+    const bool a32 = (key >> 62) & 1, other_fpcr = (key & kOtherFpcr) != 0;
     const u64 pc = a32 ? key & 0xFFFFFFFFu : key & ~kOtherFpcr;
     if (shared_) {
         shared_->Translating(index_, pc >> 12);
         if (a32 && (pc & 0xFFF) > 0xFFC) shared_->Translating(index_, (pc + 3) >> 12);
     }
     TranslateOptions topt = opt_.translate;
-    if (other_fpcr && opt_.isa == HostIsa::X64) topt.simd = nullptr; // the interpreter knows every rounding mode
+    topt.nearest = !other_fpcr;
+    if (other_fpcr && opt_.isa == HostIsa::X64) { topt.simd = nullptr; topt.vfp = false; } // the interpreter knows every rounding mode
     Block b = a32 ? TranslateA32(mem_, static_cast<u32>(pc), (key >> 61) & 1, topt) : TranslateA64(mem_, pc, topt);
     if (opt_.optimize) {
         FoldConstants(b);
@@ -331,15 +333,19 @@ const void* Jit::Lookup(u64 key) {
     // decoded fallback instructions move to storage that lives as long as the code (until the arena
     // resets): a block invalidated while it runs may still call the interpreter for them
     for (Inst& x : b.code)
-        if (!a32 && (x.op == Opc::Interp || x.op == Opc::Simd || x.op == Opc::SimdIn || x.op == Opc::SimdOut) && x.imm) {
+        if ((x.op == Opc::Simd || x.op == Opc::SimdIn || x.op == Opc::SimdOut) && x.aux & 2) {
+            form_pool_.push_back(b.forms[x.imm - 1]);
+            x.imm = reinterpret_cast<u64>(&form_pool_.back());
+        } else if (!a32 && (x.op == Opc::Interp || x.op == Opc::InterpIf || x.op == Opc::Simd || x.op == Opc::SimdIn || x.op == Opc::SimdOut) && x.imm) {
             decoded_pool_.push_back(b.decoded[x.imm - 1]);
             x.imm = reinterpret_cast<u64>(&decoded_pool_.back());
         }
     BlockEnv env;
     env.helpers = kHelpers;
     // an address with a high bit set would alias another key: it leaves, and the interpreter reports the fetch
-    env.link = [&](u64 target) { return a32 ? LinkTo((target & 0xFFFFFFFFu) | (key & u64{3} << 61)) : target >> 60 ? &no_link_ : LinkTo(target | (key & kOtherFpcr)); };
-    env.link_computed = !other_fpcr;
+    env.link = [&](u64 target) { return a32 ? LinkTo((target & 0xFFFFFFFFu) | (key & (u64{3} << 61 | kOtherFpcr))) : target >> 60 ? &no_link_ : LinkTo(target | (key & kOtherFpcr)); };
+    env.link_computed = a32 || !other_fpcr;
+    env.key_low = other_fpcr;
     env.aarch32 = a32;
     const void* code = nullptr;
     size_t bytes = 0;
@@ -433,6 +439,7 @@ cpu::HaltInfo Jit::Run(u64 max_steps) {
             arena_.Reset();
             links_.clear();
             MakeStub();
+            form_pool_.clear();
             decoded_pool_.clear(); // no code that refers to it remains
             ++stats_.arena_resets;
             reset_pending_ = false;

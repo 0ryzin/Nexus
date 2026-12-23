@@ -76,8 +76,8 @@ back end never executes an x86 division that would trap.
 - Since 22 Dec 2026 also: 128-bit loads and stores (each all or nothing), LDXR/STXR/LDAR/STLR and CLREX, CLZ/CLS/
   RBIT/REV forms, the thread pointers, and floating point and SIMD (next section).
 
-Everything else runs through `Interp`: exclusive pairs, other system registers, CRC32, FCCMP, structure loads and
-stores (LD1-LD4), and what the next section leaves out. That is a performance gap, not a correctness gap.
+Everything else runs through `Interp`: exclusive pairs, other system registers, CRC32, some structure stores
+and loads of bytes and halfwords (ST2-ST4, LD3), and what the next section leaves out. That is a performance gap, not a correctness gap.
 
 ## Floating point and SIMD (`jit/simd.h`, since 22 Dec 2026)
 
@@ -93,8 +93,11 @@ IR operation (`Simd`, `SimdIn`, `SimdOut`) that works on the V registers in the 
   fit, infinity times 0 in FRECPS and FRSQRTS), a comparison finds out first and the interpreter runs that
   instruction.
 - Only for FPCR 0, the default. Blocks entered with another FPCR are kept apart and interpret their floating point.
-- Not taken yet: saturating forms, reciprocal estimates, half precision, cryptography, FMULX, pairwise minimum and
-  maximum, ADDV and similar.
+- Since 23 Dec 2026 also: saturating forms (an instruction in which something does saturate goes to the interpreter, which
+  sets FPSR.QC), halving and rounding ones, reciprocal estimates (the architecture's tables, read with a gather), pairwise
+  and across-vector operations, widening by an element, TBX, bytes multiplied, conversion to fixed point.
+- Not taken yet: shifts by a register that round or saturate, half precision, cryptography, FMULX, the scalar forms of
+  the saturating instructions.
 
 **Exception flags** collect in the host's status register and move to FPSR when generated code is left or the
 interpreter is called. One known difference on x86-64: FPSR.UFC stays clear when a result that is tiny before
@@ -128,8 +131,8 @@ between may be used after it (`Validate` checks that), and the redundancy pass k
 condition known before its first effect holds: an LDM or STM that is misaligned or crosses a page (so a fault has the
 interpreter's address and nothing is half done), a misaligned exclusive, a branch to an ARM address with bit 1 set.
 
-**Fallbacks.** The parallel add/subtract group, SEL, USAD8, the saturating QADD group, CRC32, MRS/MSR, most of CP15 and
-VFP/NEON run on the A32 interpreter from inside the block. After a fallback the block continues only when the PC is
+**Fallbacks.** The parallel add/subtract group, SEL, USAD8, the saturating QADD group, CRC32, MRS/MSR, most of CP15 and what the
+next paragraph leaves out run on the A32 interpreter from inside the block. After a fallback the block continues only when the PC is
 the next instruction, the state is unchanged and CPSR.IT is what the block expects; otherwise it leaves.
 
 **IT blocks.** Blocks are entered only outside IT blocks. An IT instruction and the one to four instructions it governs are
@@ -157,7 +160,21 @@ set is never looked up; the interpreter reports the fetch fault.
   first missed because the random T32 generator never produced `11110` first halfwords; the
   generator was fixed.
 
-**Not yet native.** VFP and NEON.
+**Floating point and Advanced SIMD (`jit/a32_translate_fp.cpp`).** Transfers, immediates, VMOV/VABS/VNEG, VSEL, loads and
+stores (VLD1-VLD4 and VST1-VST4 with words; VLD2 and VLD4 with any element) are ordinary IR. Arithmetic is the AArch64
+instruction that computes the same, on AArch32's registers: a `SimdForm` (`simd.h`) says how wide each operand is, and only
+the destination's own bytes are written. The two instruction sets number Advanced SIMD operations alike, so most of the
+translation is moving fields. What has no AArch64 counterpart is spelled out: VMLA and VMLS round the product, VRECPS and
+VRSQRTS too, VTRN/VUZP/VZIP write both registers.
+- Scalar (VFP) code follows FPSCR as AArch64 code follows FPCR: on x86-64 natively for FPSCR 0 only.
+- Advanced SIMD arithmetic has the "standard FPSCR" (subnormal numbers are zeros, default NaN). ARM64 hosts switch FPCR
+  around the instruction. x86-64 code sends subnormal operands and results, and products that may be tiny (by the sum of
+  the exponents), to the interpreter, so results and flags stay exact.
+- VMSR ends the block.
+- `jit_check --a32-fp` and `--t32-fp` test it like `--simd`: 600,000 random programs on x86-64 and 60,000 in the simulated
+  ARM64 host during development, no difference left but the underflow flag.
+
+**Not yet native.** Half precision, SHA and AES, VLD3 and VST2-VST4 of bytes and halfwords, VRSHL and VQSHL by a register.
 
 ## x86-64 back end (`jit/x64_backend.cpp`, `jit/x64_emit.cpp`)
 

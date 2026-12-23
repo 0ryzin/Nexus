@@ -112,11 +112,11 @@ private:
         void Wrote(u64 addr, size_t n);
         Jit& j_;
     };
-    // Block cache key: the guest PC, with bit 62 set for AArch32 blocks and bit 61 for Thumb ones, or bit 60 for
-    // AArch64 blocks run with an FPCR other than 0 (AArch64 PCs never use those bits; FPCR only changes at the end
+    // Block cache key: the guest PC, with bit 62 set for AArch32 blocks and bit 61 for Thumb ones, and bit 60 for
+    // blocks run with an FPCR other than 0 (AArch64 PCs never use those bits; FPCR only changes at the end
     // of a block).
     static constexpr u64 kOtherFpcr = u64{1} << 60;
-    static u64 Key(const cpu::State& s) { return s.aarch32 ? (s.pc & 0xFFFFFFFFu) | (u64{1} << 62) | (u64{s.thumb} << 61) : s.pc | (s.fpcr ? kOtherFpcr : 0); }
+    static u64 Key(const cpu::State& s) { return s.aarch32 ? (s.pc & 0xFFFFFFFFu) | (u64{1} << 62) | (u64{s.thumb} << 61) | (s.fpcr ? kOtherFpcr : 0) : s.pc | (s.fpcr ? kOtherFpcr : 0); }
     static unsigned FastIndex(u64 key) { return static_cast<unsigned>(key >> ((key >> 62) ? 1 : 2)) & (kFastEntries - 1); }
     const void* Lookup(u64 key); // the block's code; null: run one instruction on the interpreter
     const Link* LinkTo(u64 key);
@@ -141,6 +141,7 @@ private:
     cpu::A32Interpreter a32_{watch_, interp_.state()}; // shares the State
     ExecArena arena_;
     std::deque<cpu::Inst> decoded_pool_; // decoded fallback instructions; freed only with the arena
+    std::deque<SimdForm> form_pool_;     // likewise for AArch32's SIMD instructions
     std::unordered_map<u64, const void*> cache_;
     std::unordered_map<u64, std::unique_ptr<Link>> links_; // by target; freed only with the arena
     EnterFn enter_ = nullptr;
