@@ -92,6 +92,7 @@ public:
 
 private:
     std::string LoadModules(const std::map<std::string, std::vector<u8>>& files, const loader::Npdm& npdm, const std::string& name);
+    std::string HomebrewEnvironment(kernel::Thread& t, kernel::Handle main_thread, u64 at, std::span<const u8> file, const std::string& name);
     std::string StartMainThread(u64 entry, u64 stack_size, i32 priority, i32 core);
     std::unique_ptr<kernel::Kernel> kernel_;
     std::shared_ptr<kernel::Process> process_;

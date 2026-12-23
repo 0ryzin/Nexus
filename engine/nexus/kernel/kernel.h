@@ -67,6 +67,9 @@ public:
     // ---- setup (loader side) ----
     std::shared_ptr<Process> CreateProcess(std::string name, const Layout& layout, const Capabilities& caps,
                                            u64 program_id, u64 total_memory);
+    static std::string CallersOf(const cpu::State& s, GuestMemory& memory);
+    // A fault of thread t: the program's own handler runs (true), or there is none to run.
+    bool EnterUserException(const std::shared_ptr<Thread>& t, Process& p, const GuestExit& e, const std::string& what);
     Result CreateThread(Process& p, u64 entry, u64 arg, u64 stack_top, i32 priority, i32 core,
                         std::shared_ptr<Thread>* out, Handle* out_handle);
     void StartThread(Thread& t);
