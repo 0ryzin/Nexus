@@ -160,6 +160,8 @@ public:
     virtual std::string Draw(const DrawCall& draw, AddressSpace& as) = 0;
     // The device cannot take clip depths from -w to w: the last program before rasterisation makes them 0 to w
     // (kHalveDepth in its position swizzle).
+    // A shader cache whose programs suit this renderer's device (null: any does).
+    virtual std::shared_ptr<shader::ShaderCache> NewShaderCache() { return nullptr; }
     virtual bool HalvesDepth() const { return false; }
     virtual bool HasGeometryPrograms() const { return false; }
     // Why a texture (its header's eight words) cannot be sampled in this way; empty: it can.

@@ -15,6 +15,9 @@
 
 namespace nexus::gpu::vk {
 
+// What NEXUS's programs must be compiled for to run on the device.
+shader::CacheConfig ShaderConfig(const Device& dev);
+
 class DiskCache {
 public:
     // The shader cache for this device; empty until Load.
