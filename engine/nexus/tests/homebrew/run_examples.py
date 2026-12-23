@@ -21,7 +21,7 @@ if a.expect:
     for l in open(a.expect):
         if l.strip() and not l.startswith("#"): expected[l.split()[0]] = l.split(None, 1)[1].strip()
 
-DRAWS = ("graphics/deko3d/", "graphics/opengl/", "graphics/sdl2/") + tuple(k for k in ("quakespasm", "nx-hbmenu", "borealis")) # these must show more than a menu's two colours
+DRAWS = ("graphics/deko3d/", "graphics/opengl/", "graphics/sdl2/") + ("quakespasm", "nx-hbmenu", "borealis", "space", "plutonium") # these must show more than a menu's two colours
 
 def picture(path):
     """What a frame shows, in numbers: colours, and how much of it is not the most frequent one."""
@@ -41,6 +41,8 @@ def entry(k): # Down k times, A; Plus leaves the entry, then the menu
 # Larger programs (nexus-homebrew.yml, "apps"): buttons over some minutes, their pictures shown one after another; they are
 # ended from outside. (Quake begins with recorded play, then: a menu, a new game, forward and fire.)
 APPS = {"quakespasm": ["0x1@%d" % f for f in (200, 260, 320, 380)] + ["0x100@%d" % f for f in range(440, 3000, 30)] + ["0x200@%d" % f for f in range(455, 3000, 90)],
+        "space": ["0x1@60", "0x1@120"] + ["0x%x@%d" % (1 << 12 + k % 4, 160 + 20 * k) for k in range(100)], # (the directions in turn)
+        "plutonium": ["0x%x@%d" % (b, 60 + 30 * k) for k, b in enumerate([0x8000, 0x8000, 1, 2, 0x2000, 1, 2, 0x4000, 8, 4] * 6)],
         "nx-hbmenu": ["0x8000@%d" % f for f in range(60, 200, 30)] + ["0x400@400"],
         "borealis": ["0x8000@%d" % f for f in range(60, 400, 40)] + ["0x1@420", "0x2@520"] + ["0x4000@%d" % f for f in range(560, 700, 40)]}
 # Each once with everything on one thread and once as the application runs a game: the GPU and every core on a thread of its own.

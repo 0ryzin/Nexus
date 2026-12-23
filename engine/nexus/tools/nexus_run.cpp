@@ -145,7 +145,16 @@ int main(int argc, char** argv) {
         opt.audio = std::make_shared<nexus::audio::AudioCore>(std::move(sink));
     }
     if (!frames_dir.empty()) std::filesystem::create_directories(frames_dir);
-    if (!presses.empty()) opt.input = [&presses, &shown](nexus::u64& buttons, nexus::i32 sticks[4]) {
+    // A press's frame counts new pictures, and refreshes of the display too once there was none for a second (programs that
+    // draw only when something happens).
+    nexus::kernel::Kernel* clock = nullptr;
+    struct { unsigned long long pictures = 0, idle = 0; nexus::u64 since = 0; } still;
+    if (!presses.empty()) opt.input = [&presses, shown_now = &shown, &clock, &still](nexus::u64& buttons, nexus::i32 sticks[4]) {
+        constexpr nexus::u64 kSecond = 19'200'000, kRefresh = kSecond / 60;
+        const nexus::u64 now = clock ? clock->Ticks() : 0;
+        if (still.pictures != *shown_now || !*shown_now) { still.pictures = *shown_now; still.since = now; }
+        else while (now > still.since + kSecond) { ++still.idle; still.since += kRefresh; }
+        const unsigned long long shown = *shown_now + still.idle;
         buttons = 0;
         for (int k = 0; k < 4; ++k) sticks[k] = 0;
         for (const auto& [b, at] : presses) if (shown >= at && shown < at + 12) buttons |= b;
@@ -191,7 +200,10 @@ int main(int argc, char** argv) {
         renderer = std::make_unique<nexus::gpu::vk::VulkanRenderer>(*device);
         opt.renderer = renderer.get();
     }
+    clock = nullptr;
     nexus::runtime::Runtime rt(opt);
+    clock = &rt.kernel();
+    still.since = 0;
     rt.kernel().on_debug_output = [](const nexus::kernel::Process&, std::string_view s) {
         std::fwrite(s.data(), 1, s.size(), stdout);
         std::fflush(stdout);
