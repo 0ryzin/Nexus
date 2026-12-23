@@ -80,7 +80,9 @@ public:
     // 32-bit process (AArch32 code): alias (map) region 0x40000000 and heap region 0x80000000, each
     // 0x40000000 bytes, as the kernel places them without ASLR (switchbrew Memory layout); code at
     // 0x200000 and stack/TLS above the heap are NEXUS's choice.
-    static kernel::Layout DefaultLayout32();
+    static kernel::Layout DefaultLayout32(bool alias = true); // (without: its place goes to the heap)
+    // The 36-bit address space of 64-bit programs made with the first SDKs.
+    static kernel::Layout DefaultLayout36();
 
 private:
     std::string StartMainThread(u64 entry, u64 stack_size, i32 priority, i32 core);

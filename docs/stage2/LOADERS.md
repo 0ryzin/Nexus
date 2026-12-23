@@ -44,7 +44,8 @@ and from the format specifications named in each file.
   - the SVC set, priority range, core mask and handle table size;
   - the main thread's priority, core and stack size (a stack size of 0 starts the thread with
     sp = 0, as documented);
-  - the address space: 39-bit and 32-bit are implemented; 36-bit and 42-bit are reported as not
+  - the address space: 39 bits, 36 bits (64-bit programs of the first development kits), 32 bits with and without the
+    alias region (without it the heap has its place). 42 bits is reported as not implemented.
     implemented.
 
 ## Keys and content

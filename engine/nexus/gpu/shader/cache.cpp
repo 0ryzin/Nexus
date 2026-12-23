@@ -250,6 +250,7 @@ u64 ShaderCache::Key(const CacheConfig& c, SpirvStage stage, const std::vector<u
     h.U32(c.compiler_version);
     h.U32(static_cast<u32>(c.denorm));
     h.Str(c.device);
+    h.U32(static_cast<u32>(c.gather_nudge) | static_cast<u32>(c.wide_lanes) << 1);
     h.U32(static_cast<u32>(stage));
     HashIface(h, iface);
     h.U32(static_cast<u32>(guest.size()));
@@ -274,7 +275,8 @@ std::shared_ptr<const CompiledShader> ShaderCache::Get(SpirvStage stage, const s
     StageInterface on_device = iface;
     on_device.gather_nudge = config_.gather_nudge;
     on_device.wide_lanes = config_.wide_lanes;
-    auto compiled = std::make_shared<const CompiledShader>(CompileGraphics(stage, guest, on_device, config_.denorm));
+    auto compiled = std::make_shared<CompiledShader>(CompileGraphics(stage, guest, on_device, config_.denorm));
+    compiled->cache_key = key;
     std::lock_guard<std::mutex> l(lock_);
     entries_.emplace(key, compiled);
     return compiled;
@@ -556,6 +558,7 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         bool present = false;
         auto [lo, hi] = entries_.equal_range(key);
         for (auto it = lo; it != hi; ++it) present |= it->second->guest == e->guest && it->second->stage == e->stage && SameIface(it->second->iface, e->iface);
+        e->cache_key = key;
         if (!present) entries_.emplace(key, std::move(e));
         ++loaded;
     }

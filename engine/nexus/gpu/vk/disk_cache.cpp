@@ -13,6 +13,23 @@
 namespace nexus::gpu::vk {
 namespace {
 constexpr char kMagic[8] = {'N', 'X', 'P', 'I', 'P', 'E', '0', '1'}; // then the SHA-256 of the data, and the data
+constexpr char kListMagic[8] = {'N', 'X', 'D', 'R', 'A', 'W', '0', '1'}; // likewise
+
+// Writes a file and puts it in the place of the old one in one step.
+std::string Replace(const std::string& path, const char (&magic)[8], const std::vector<u8>& data) {
+    const auto sum = Sha256::Hash(data);
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream f(PathOf(tmp), std::ios::binary);
+        f.write(magic, sizeof magic);
+        f.write(reinterpret_cast<const char*>(sum.data()), 32);
+        f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        if (!f.flush()) return "cannot write " + tmp;
+    }
+    std::error_code ec;
+    std::filesystem::rename(PathOf(tmp), PathOf(path), ec);
+    return ec ? "cannot write " + path + ": " + ec.message() : "";
+}
 }
 
 DiskCache::DiskCache(Device& dev) : dev_(dev) {
@@ -30,6 +47,7 @@ std::string DiskCache::Load(const std::string& dir, const std::string& name, con
     std::filesystem::create_directories(PathOf(dir), ec);
     shader_file_ = dir + "/" + name + ".shaders";
     pipeline_file_ = dir + "/" + name + ".pipelines";
+    list_file_ = dir + "/" + name + ".draws";
     std::string why, out;
     shaders_->Load(shader_file_, &why, progress);
     saved_shaders_ = shaders_->size();
@@ -45,7 +63,49 @@ std::string DiskCache::Load(const std::string& dir, const std::string& name, con
         else if (!dev_.UsePipelineCache(data, why)) out += "; pipelines: " + why;
         else { out += "; pipelines: " + std::to_string(data.size() / 1024) + " KiB from the driver"; saved_pipelines_ = data.size(); }
     } else out += d.empty() ? "; pipelines: no file" : "; pipelines: not a NEXUS pipeline file";
-    return out;
+    return out + "; " + LoadList();
+}
+
+// The list of pipelines: magic, SHA-256 of the rest, then for each its counts, its programs' keys and its state's words.
+std::string DiskCache::LoadList() {
+    std::ifstream f(PathOf(list_file_), std::ios::binary);
+    std::vector<u8> d{std::istreambuf_iterator<char>(f), {}};
+    if (d.empty()) return "no list of pipelines";
+    if (d.size() < sizeof kListMagic + 32 || std::memcmp(d.data(), kListMagic, sizeof kListMagic) != 0) return "not a NEXUS list of pipelines";
+    const std::vector<u8> data(d.begin() + sizeof kListMagic + 32, d.end());
+    if (const auto sum = Sha256::Hash(data); std::memcmp(sum.data(), d.data() + sizeof kListMagic, 32) != 0) return "the list of pipelines is damaged";
+    size_t at = 0;
+    while (at + 8 <= data.size()) {
+        u32 n[2];
+        std::memcpy(n, &data[at], 8);
+        at += 8;
+        if (!n[0] || n[0] > 5 || n[1] > 4096 || data.size() - at < size_t{n[0]} * 8 + size_t{n[1]} * 4) return "the list of pipelines is damaged";
+        PipelineRecord r;
+        r.shaders.resize(n[0]);
+        r.state.resize(n[1]);
+        std::memcpy(r.shaders.data(), &data[at], size_t{n[0]} * 8);
+        at += size_t{n[0]} * 8;
+        if (n[1]) std::memcpy(r.state.data(), &data[at], size_t{n[1]} * 4);
+        at += size_t{n[1]} * 4;
+        pipelines_->Add(std::move(r));
+    }
+    saved_list_ = pipelines_->size();
+    return std::to_string(saved_list_) + " pipelines used before";
+}
+std::string DiskCache::SaveList() {
+    const std::vector<PipelineRecord> all = pipelines_->All();
+    if (all.size() == saved_list_) return {};
+    std::vector<u8> data;
+    const auto put = [&](const void* p, size_t n) { const auto* b = static_cast<const u8*>(p); data.insert(data.end(), b, b + n); };
+    for (const PipelineRecord& r : all) {
+        const u32 n[2] = {static_cast<u32>(r.shaders.size()), static_cast<u32>(r.state.size())};
+        put(n, 8);
+        put(r.shaders.data(), r.shaders.size() * 8);
+        put(r.state.data(), r.state.size() * 4);
+    }
+    if (std::string e = Replace(list_file_, kListMagic, data); !e.empty()) return e;
+    saved_list_ = all.size();
+    return {};
 }
 
 std::string DiskCache::Save() {
@@ -56,20 +116,10 @@ std::string DiskCache::Save() {
         if (!shaders_->Save(shader_file_, &error)) return error;
         saved_shaders_ = n;
     }
+    if (error = SaveList(); !error.empty()) return error;
     const std::vector<u8> data = dev_.PipelineCacheData();
     if (data.size() < 32 || data.size() == saved_pipelines_) return {}; // (a driver without a cache of its own gives the header alone)
-    const auto sum = Sha256::Hash(data);
-    const std::string tmp = pipeline_file_ + ".tmp";
-    {
-        std::ofstream f(PathOf(tmp), std::ios::binary);
-        f.write(kMagic, sizeof kMagic);
-        f.write(reinterpret_cast<const char*>(sum.data()), 32);
-        f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-        if (!f.flush()) return "cannot write " + tmp;
-    }
-    std::error_code ec;
-    std::filesystem::rename(PathOf(tmp), PathOf(pipeline_file_), ec); // replaced in one step
-    if (ec) return "cannot write " + pipeline_file_ + ": " + ec.message();
+    if (std::string e = Replace(pipeline_file_, kMagic, data); !e.empty()) return e;
     saved_pipelines_ = data.size();
     return {};
 }

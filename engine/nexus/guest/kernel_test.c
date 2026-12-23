@@ -468,7 +468,12 @@ int nx_main(Handle main_thread) {
     svcGetInfo(&used0, 17, CUR_PROCESS, 0);
     svcGetInfo(&alias_region, 2, CUR_PROCESS, 0);
     const uptr pm = (uptr)alias_region + 0x200000;
-    if (resource) { // (an ExeFS whose NPDM asks for one)
+    u64 alias_size = 0;
+    svcGetInfo(&alias_size, 3, CUR_PROCESS, 0);
+    if (resource && !alias_size) { // a 32-bit program without the alias region
+        CHECK(svcMapPhysicalMemory(pm, 0x1000) == 0xDC01, "MapPhysicalMemory without the alias region: InvalidMemoryRegion", 0, 0);
+        CHECK(svcUnmapPhysicalMemory(pm, 0x1000) == 0xDC01, "UnmapPhysicalMemory likewise", 0, 0);
+    } else if (resource) { // (an ExeFS whose NPDM asks for one)
         r = svcMapPhysicalMemory(pm + 0x1000, 0x1000);
         volatile u32* q = (volatile u32*)(pm + 0x1000);
         if (r == 0) *q = 77;

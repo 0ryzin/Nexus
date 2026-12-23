@@ -85,7 +85,7 @@ add_library(nexus_video STATIC video/h264.cpp video/vp9.cpp video/host1x.cpp vid
 target_compile_options(nexus_video PRIVATE ${NEXUS_WARNINGS})
 target_link_libraries(nexus_video PUBLIC nexus_gpu Threads::Threads)
 # Vulkan renderer (GPU step E): Khronos headers vendored, Vulkan loaded at run time
-add_library(nexus_vk STATIC gpu/vk/loader.cpp gpu/vk/device.cpp gpu/vk/formats.cpp gpu/vk/texture_plan.cpp gpu/vk/surfaces.cpp gpu/vk/ms_copy.cpp gpu/vk/masked_clear.cpp gpu/vk/stream_cache.cpp gpu/vk/global_memory.cpp gpu/vk/counters.cpp gpu/vk/textures.cpp gpu/vk/limits.cpp gpu/vk/renderer.cpp gpu/vk/presenter.cpp gpu/vk/disk_cache.cpp)
+add_library(nexus_vk STATIC gpu/vk/loader.cpp gpu/vk/device.cpp gpu/vk/formats.cpp gpu/vk/texture_plan.cpp gpu/vk/surfaces.cpp gpu/vk/ms_copy.cpp gpu/vk/masked_clear.cpp gpu/vk/stream_cache.cpp gpu/vk/global_memory.cpp gpu/vk/counters.cpp gpu/vk/textures.cpp gpu/vk/limits.cpp gpu/vk/renderer.cpp gpu/vk/pipelines.cpp gpu/vk/presenter.cpp gpu/vk/disk_cache.cpp)
 target_include_directories(nexus_vk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/Vulkan-Headers/include)
 target_link_libraries(nexus_vk PUBLIC nexus_gpu nexus_fs ${CMAKE_DL_LIBS})
 target_compile_options(nexus_vk PRIVATE ${NEXUS_WARNINGS} -Wno-missing-field-initializers) # ({sType} initialisers)
@@ -193,6 +193,8 @@ set_tests_properties(disk_cache PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(test_vk_renderer tests/test_vk_renderer.cpp)
 target_link_libraries(test_vk_renderer PRIVATE nexus_vk nexus_memory)
 add_test(NAME vk_renderer COMMAND test_vk_renderer)
+add_test(NAME vk_renderer_prebuilt COMMAND test_vk_renderer --twice) # pipelines made before the first draw
+set_tests_properties(vk_renderer_prebuilt PROPERTIES TIMEOUT 1500)
 add_test(NAME vk_renderer_tracked COMMAND test_vk_renderer)
 set_tests_properties(vk_renderer_tracked PROPERTIES ENVIRONMENT NEXUS_TEST_TRACKED=1 SKIP_RETURN_CODE 77)
 add_executable(test_vk_residency tests/test_vk_residency.cpp)
@@ -555,8 +557,16 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
   # The same programs as ExeFS directories (main.npdm + an LZ4-compressed, hash-checked "main"
   # NSO): exercises the NSO and NPDM loaders and the capabilities an NPDM grants.
   set(GUEST_EXEFS)
-  foreach(v 64 arm thumb)
-    if(v STREQUAL "64")
+  foreach(v 64 arm thumb 36 noalias)
+    if(v STREQUAL "36") # 64-bit code in the 36-bit address space of the first years' games
+      set(elf ${GUEST_OUT}/kernel_test.elf)
+      set(npdm_flags --space 1)
+      set(dep ${GUEST_OUT}/kernel_test.nro)
+    elseif(v STREQUAL "noalias")
+      set(elf ${GUEST_OUT}/arm/kernel_test.elf)
+      set(npdm_flags --32 --space 2)
+      set(dep ${GUEST_OUT}/kernel_test_arm.nro)
+    elseif(v STREQUAL "64")
       set(elf ${GUEST_OUT}/kernel_test.elf)
       set(npdm_flags)
       set(dep ${GUEST_OUT}/kernel_test.nro)
@@ -604,7 +614,7 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
     add_test(NAME content COMMAND test_content)
   endif()
   # ExeFS runs: same expectations as the NRO runs
-  foreach(v 64 arm thumb)
+  foreach(v 64 arm thumb 36 noalias)
     add_test(NAME guest_exefs_${v} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
              $<TARGET_FILE:nexus_run> ${GUEST_OUT}/exefs_${v} 71
              ArbitrateLock ArbitrateUnlock WaitProcessWideKeyAtomic SignalProcessWideKey WaitForAddress SignalToAddress

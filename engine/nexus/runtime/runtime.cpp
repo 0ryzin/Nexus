@@ -18,7 +18,7 @@ namespace nexus::runtime {
 namespace {
 constexpr u64 kMainStackSize = 0x100000;    // 1 MiB (NEXUS default when no NPDM gives one)
 constexpr i32 kMainThreadPriority = 44;     // NEXUS default when no NPDM gives one
-constexpr u64 kTotalMemory = 0xC0000000;    // 3 GiB budget for svcGetInfo TotalMemorySize (NEXUS default)
+constexpr u64 kTotalMemory = 0xCD500000;    // svcGetInfo TotalMemorySize: 3285 MiB, the application pool of a console with 4 GiB (switchbrew, Memory layout)
 } // namespace
 
 Runtime::Runtime(const LaunchOptions& opt) {
@@ -65,13 +65,24 @@ kernel::Layout Runtime::DefaultLayout39() {
     l.address_bits = 39;
     l.code = {0x0008000000, 0x0080000000};
     l.alias = {0x1000000000, 0x1000000000};
-    l.heap = {0x2000000000, 0x0180000000};
+    l.heap = {0x2000000000, 0x0200000000};
     l.stack = {0x3000000000, 0x0080000000};
     l.tls = {0x3800000000, 0x0010000000};
     return l;
 }
 
-kernel::Layout Runtime::DefaultLayout32() {
+kernel::Layout Runtime::DefaultLayout36() {
+    kernel::Layout l;
+    l.address_bits = 36;
+    l.code = {0x08000000, 0x60000000};
+    l.stack = {0x68000000, 0x17000000}; // (the console shares one region between the two, up to 0x80000000)
+    l.tls = {0x7F000000, 0x01000000};
+    l.alias = {0x080000000, 0x180000000};
+    l.heap = {0x200000000, 0x200000000};
+    return l;
+}
+
+kernel::Layout Runtime::DefaultLayout32(bool alias) {
     kernel::Layout l;
     l.address_bits = 32;
     l.code = {0x00200000, 0x3FE00000};
@@ -79,6 +90,7 @@ kernel::Layout Runtime::DefaultLayout32() {
     l.heap = {0x80000000, 0x40000000};
     l.stack = {0xC0000000, 0x20000000};
     l.tls = {0xE0000000, 0x01000000};
+    if (!alias) { l.alias.size = 0; l.heap = {0x40000000, 0x80000000}; }
     return l;
 }
 
@@ -150,7 +162,8 @@ std::string Runtime::LoadExeFs(const std::map<std::string, std::vector<u8>>& fil
     kernel::Layout layout;
     switch (npdm.address_space) {
     case 3: layout = DefaultLayout39(); break;
-    case 0: case 2: layout = DefaultLayout32(); break; // (the "no reserved" variant differs only above 0x40000000 in Horizon's map)
+    case 1: layout = DefaultLayout36(); break;
+    case 0: case 2: layout = DefaultLayout32(npdm.address_space == 0); break;
     default: return "process address space type " + std::to_string(npdm.address_space) + " is not implemented in NEXUS yet";
     }
     if (!npdm.is_64bit && layout.address_bits != 32) return "a 32-bit program in a 64-bit address space";

@@ -11,6 +11,7 @@
 
 #include "gpu/shader/cache.h"
 #include "gpu/vk/device.h"
+#include "gpu/vk/pipelines.h"
 
 namespace nexus::gpu::vk {
 
@@ -19,6 +20,10 @@ public:
     // The shader cache for this device; empty until Load.
     explicit DiskCache(Device& dev);
     const std::shared_ptr<shader::ShaderCache>& shaders() const { return shaders_; }
+
+    // The pipelines used so far, for the renderer to add to (Pipelines::list) and to make before a game starts
+    // (Pipelines::Prebuild): those of earlier runs after Load.
+    const std::shared_ptr<PipelineList>& pipelines() const { return pipelines_; }
 
     // Reads the files of `name` (a title id) in `dir`. `progress` hears of the shaders done and in all.
     // Returns what was found, for the log; a missing or refused file is not an error.
@@ -29,9 +34,12 @@ public:
 private:
     Device& dev_;
     std::shared_ptr<shader::ShaderCache> shaders_;
-    std::string shader_file_, pipeline_file_;
+    std::shared_ptr<PipelineList> pipelines_ = std::make_shared<PipelineList>();
+    std::string LoadList();
+    std::string SaveList();
+    std::string shader_file_, pipeline_file_, list_file_;
     std::mutex saving_;
-    size_t saved_shaders_ = 0;
+    size_t saved_shaders_ = 0, saved_list_ = 0;
     u64 saved_pipelines_ = 0;
 };
 

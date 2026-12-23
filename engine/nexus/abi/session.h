@@ -92,7 +92,7 @@ private:
     std::atomic<bool> embedded_{false}, fullscreen_{false};
     std::atomic<u32> asked_min_{0}, asked_max_{0}, asks_{0};
     std::atomic<u32> dialog_{0}; // the id of the open dialog; the game's window is hidden and gets no input meanwhile
-    std::atomic<u64> pipelines_{0};
+    std::atomic<u64> pipelines_{0}, prebuilt_{0};
     std::shared_ptr<audio::AudioCore> audio_;
 
     std::mutex m_; // below, for the status

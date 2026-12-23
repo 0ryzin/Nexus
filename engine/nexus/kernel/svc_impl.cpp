@@ -724,8 +724,10 @@ struct SvcImpl {
         case 3: return out(l.alias.size);
         case 4: return out(l.heap.base);
         case 5: return out(l.heap.size);
-        case 6: case 21: return out(p->total_memory);    // no system resource: non-system == total
-        case 7: case 22: return out(p->used_memory);
+        case 6: return out(p->total_memory);
+        case 7: return out(p->used_memory);
+        case 21: return out(p->total_memory - std::min(p->total_memory, p->system_resource)); // the same without the system resource
+        case 22: return out(p->used_memory - std::min(p->used_memory, p->system_resource_used));
         case 8: return out(0);                           // no debugger
         case 12: return out(l.code.base);                // ASLR region: from the code base to the end
         case 13: return out(p->memory->limit() - l.code.base);

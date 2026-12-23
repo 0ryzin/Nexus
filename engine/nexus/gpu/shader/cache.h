@@ -64,6 +64,7 @@ struct CompiledShader {
     std::string global_unresolved;
     bool global_writes = false;
     bool Ok() const { return error.empty(); }
+    u64 cache_key = 0; // ShaderCache::Key of it (0: not from a cache)
 };
 
 struct CacheConfig {
@@ -85,6 +86,13 @@ public:
 
     // The compiled shader for these bytes, from the cache or compiled now.
     std::shared_ptr<const CompiledShader> Get(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface);
+
+    // The one entry with this key; null if there is none, or more than one.
+    std::shared_ptr<const CompiledShader> Find(u64 key) const {
+        std::lock_guard<std::mutex> l(lock_);
+        const auto [lo, hi] = entries_.equal_range(key);
+        return lo != hi && std::next(lo) == hi ? lo->second : nullptr;
+    }
 
     // Persistence. Load returns false (with the reason) when nothing could be used; entries
     // already in memory stay. Save writes every entry.

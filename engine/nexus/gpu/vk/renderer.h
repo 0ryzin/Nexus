@@ -24,6 +24,7 @@
 #include "gpu/vk/surfaces.h"
 #include "gpu/vk/counters.h"
 #include "gpu/vk/masked_clear.h"
+#include "gpu/vk/pipelines.h"
 #include "gpu/vk/stream_cache.h"
 #include "gpu/vk/textures.h"
 
@@ -33,7 +34,7 @@ struct GuestFrame; // gpu/vk/presenter.h
 
 class VulkanRenderer final : public Renderer, public AccessObserver {
 public:
-    explicit VulkanRenderer(Device& device) : dev_(device), view_(device), surfaces_(device), masked_clear_(device), textures_(device), streams_(device, surfaces_), counters_(device) {
+    explicit VulkanRenderer(Device& device) : dev_(device), view_(device), surfaces_(device), masked_clear_(device), textures_(device), streams_(device, surfaces_), counters_(device), pipelines_(device) {
         surfaces_.pending = [this](const AddressSpace& as, u64 lo, u64 hi) { return dev_.batch_open() && counters_.Pending(as, lo, hi); };
     }
     ~VulkanRenderer() override;
@@ -64,20 +65,12 @@ public:
     u64 clears() const { return clears_; }
     u64 dispatches() const { return dispatches_; }
     size_t pipelines() const { return pipelines_.size(); }
+    Pipelines& pipeline_cache() { return pipelines_; }
     size_t samplers() const { return samplers_.size(); }
     // guest memory used in place by shaders (when the device can import host memory)
     const GuestMemoryView& guest_view() const { return view_; }
 
 private:
-    struct Pipeline {
-        VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
-        VkPipelineLayout layout = VK_NULL_HANDLE;
-        VkRenderPass render_pass = VK_NULL_HANDLE;
-        VkPipeline pipeline = VK_NULL_HANDLE;
-        std::vector<VkShaderModule> modules;
-    };
-    void Destroy(Pipeline& p);
-
     void Attach(AddressSpace& as);
     bool FlushBatch(std::string& why);
     // Before programs reach guest memory in place: render targets there are written back. After: what they
@@ -96,15 +89,11 @@ private:
     static bool TextureCacheDefault();
     std::set<AddressSpace*> observed_;
     std::string flush_error_;
-    std::map<std::vector<u64>, Pipeline> pipelines_;
+    Pipelines pipelines_;
     std::map<std::vector<u32>, VkSampler> samplers_; // by TSC words and image type
-    std::map<std::vector<u32>, VkRenderPass> render_passes_; // by attachment formats
-    VkRenderPass RenderPass(const SurfaceSet& s, std::string& why);
-    // what keeps the shaders that a cached pipeline was built from alive (the key holds their addresses)
-    std::vector<std::shared_ptr<const shader::CompiledShader>> keep_;
+    static std::vector<u32> TargetsOf(const SurfaceSet& s); // GraphicsState::targets
     int face_pass_ = 0; // a draw whose two sides are filled in different ways: 1 its front faces, 2 its back faces
     u64 blits_ = 0, draws_ = 0, clears_ = 0, dispatches_ = 0;
-    std::map<const shader::CompiledShader*, Pipeline> compute_pipelines_;
 };
 
 } // namespace nexus::gpu::vk

@@ -296,43 +296,12 @@ std::string SubgroupGap(const shader::CompiledShader& sh, const Capabilities& ca
 }
 } // namespace
 
-VkRenderPass VulkanRenderer::RenderPass(const SurfaceSet& s, std::string& why) {
-    std::vector<u32> key;
-    const u32 locations = std::max(s.locations, static_cast<u32>(s.colors.size()));
-    key.resize(locations);
+std::vector<u32> VulkanRenderer::TargetsOf(const SurfaceSet& s) {
+    std::vector<u32> key(std::max(s.locations, static_cast<u32>(s.colors.size())));
     for (const ColorSurface& c : s.colors) key[c.location] = c.format;
     key.push_back(s.has_depth ? s.depth.format : 0);
     key.push_back(s.cell.samples());
-    const VkSampleCountFlagBits samples = static_cast<VkSampleCountFlagBits>(s.cell.samples());
-    if (auto it = render_passes_.find(key); it != render_passes_.end()) return it->second;
-    std::vector<VkAttachmentDescription> att;
-    std::vector<VkAttachmentReference> refs(locations, {VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED});
-    for (const ColorSurface& c : s.colors) {
-        refs[c.location] = {static_cast<u32>(att.size()), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-        att.push_back({0, c.format, samples, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-                       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
-    }
-    VkAttachmentReference zref{static_cast<u32>(att.size()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
-    if (s.has_depth)
-        att.push_back({0, s.depth.format, samples, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_LOAD,
-                       VK_ATTACHMENT_STORE_OP_STORE, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL});
-    VkSubpassDescription sub{};
-    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    sub.colorAttachmentCount = static_cast<u32>(refs.size());
-    sub.pColorAttachments = refs.data();
-    sub.pDepthStencilAttachment = s.has_depth ? &zref : nullptr;
-    VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
-    rp.attachmentCount = static_cast<u32>(att.size());
-    rp.pAttachments = att.data();
-    rp.subpassCount = 1;
-    rp.pSubpasses = &sub;
-    VkRenderPass pass = VK_NULL_HANDLE;
-    if (VkResult r = dev_.fn().vkCreateRenderPass(dev_.device(), &rp, nullptr, &pass); r) {
-        why = std::string("vkCreateRenderPass failed: ") + ResultName(r);
-        return VK_NULL_HANDLE;
-    }
-    render_passes_.emplace(key, pass);
-    return pass;
+    return key;
 }
 
 bool VulkanRenderer::TextureCacheDefault() {
@@ -425,20 +394,7 @@ VulkanRenderer::~VulkanRenderer() {
     textures_.Clear();
     streams_.Clear();
     for (AddressSpace* as : observed_) { surfaces_.Flush(*as); as->SetAccessObserver(nullptr); }
-    for (auto& [key, p] : pipelines_) Destroy(p);
-    for (auto& [key, p] : compute_pipelines_) Destroy(p);
     for (auto& [key, smp] : samplers_) dev_.fn().vkDestroySampler(dev_.device(), smp, nullptr);
-    for (auto& [key, rp] : render_passes_) dev_.fn().vkDestroyRenderPass(dev_.device(), rp, nullptr);
-}
-
-void VulkanRenderer::Destroy(Pipeline& p) {
-    const Functions& f = dev_.fn();
-    VkDevice d = dev_.device();
-    if (p.pipeline) f.vkDestroyPipeline(d, p.pipeline, nullptr);
-    if (p.layout) f.vkDestroyPipelineLayout(d, p.layout, nullptr);
-    if (p.set_layout) f.vkDestroyDescriptorSetLayout(d, p.set_layout, nullptr);
-    for (VkShaderModule m : p.modules) f.vkDestroyShaderModule(d, m, nullptr);
-    p = Pipeline{};
 }
 
 std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
@@ -1058,167 +1014,54 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     }
     const bool global_writes = gw.writes();
 
-    // ---- pipeline (cached by everything it is built from) ----
-    std::vector<u64> key;
-    for (u32 j : slots) key.push_back(reinterpret_cast<u64>(d.stages[j].shader.get()));
-    key.push_back(~0ull);
-    key.push_back(topology);
-    key.push_back(tess ? patch_points : 0);
-    key.push_back(restart);
-    key.push_back(std::bit_cast<u32>(line_width));
-    for (u32 k = 0; k < count; ++k) {
-        u64 b[4] = {};
-        std::memcpy(b, &blend[k], std::min(sizeof b, sizeof blend[k]));
-        for (u64 w : b) key.push_back(w);
-    }
-    for (const ColorSurface& c : surf.colors) key.push_back(u64{c.location} << 32 | c.format);
-    key.push_back(~0ull);
-    key.push_back(surf.has_depth ? surf.depth.format : 0);
-    key.push_back(logic ? 0x100u | static_cast<u32>(logic_op) : 0u);
-    key.push_back(u64{depth_test} | u64{depth_write} << 1 | u64{static_cast<u32>(depth_op)} << 2 | u64{stencil_test} << 8);
-    if (stencil_test) {
-        for (const VkStencilOpState* o : {&sop, &sop_back})
-            key.push_back(u64{static_cast<u32>(o->failOp)} | u64{static_cast<u32>(o->passOp)} << 8 | u64{static_cast<u32>(o->depthFailOp)} << 16 |
-                          u64{static_cast<u32>(o->compareOp)} << 24 | u64{o->compareMask} << 32 | u64{o->writeMask} << 40 | u64{o->reference} << 48);
-    }
-    // (without flat inputs the provoking vertex is not seen, except by transform feedback)
-    const bool last_mode = provoking_last && caps.provoking_vertex_last;
-    key.push_back(u64{depth_bounds} | u64{depth_bias} << 1 | u64{static_cast<u32>(polygon_mode)} << 2 | u64{last_mode} << 4 | u64{conservative} << 5 | u64{windows_exclusive} << 6 | u64{windows.size()} << 8);
-    key.push_back(u64{static_cast<u32>(front_face)} | u64{cull_mode} << 8 | u64{depth_clamp} << 16 | u64{negative_one_to_one} << 17 | u64{smooth_lines} << 18 | u64{discard} << 19);
-    key.push_back(u64{msaa.samples} | u64{msaa.alpha_to_coverage} << 8 | u64{msaa.alpha_to_one} << 9 | u64{msaa.custom_positions} << 10 | u64{msaa.mask} << 32);
-    key.push_back(std::bit_cast<u32>(msaa.min_shading));
-    if (msaa.custom_positions) { u64 w[2]; std::memcpy(w, msaa.positions, 16); key.push_back(w[0]); key.push_back(w[1]); }
-    key.push_back(~0ull);
-    for (auto& b : bindings) key.push_back(u64{b.binding} << 32 | u64{b.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE} << 48 | b.stride);
-    for (auto& a : attrs) key.push_back(u64{a.location} << 48 | u64{a.binding} << 40 | u64{static_cast<u32>(a.format)} << 16 | a.offset);
-    std::string why_rp;
-    auto it = pipelines_.find(key);
-    if (it == pipelines_.end()) {
-        Pipeline p;
-        auto fail = [&](const char* what, VkResult r) { Destroy(p); return std::string("renderer: ") + what + " failed: " + ResultName(r); };
-        std::vector<VkDescriptorSetLayoutBinding> lb;
-        for (const Cbuf& c : cbufs) lb.push_back({c.binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, static_cast<VkShaderStageFlags>(c.stage), nullptr});
-        texset.AddLayoutBindings(lb);
-        for (const ImageBlock& b : images) lb.push_back({b.binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, static_cast<VkShaderStageFlags>(b.stage), nullptr});
-        for (auto [binding, stage] : gbindings) lb.push_back({binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, static_cast<VkShaderStageFlags>(stage), nullptr});
-        VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        sl.bindingCount = static_cast<u32>(lb.size());
-        sl.pBindings = lb.data();
-        if (VkResult r = f.vkCreateDescriptorSetLayout(device, &sl, nullptr, &p.set_layout); r) return fail("vkCreateDescriptorSetLayout", r);
-        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        pl.setLayoutCount = 1;
-        pl.pSetLayouts = &p.set_layout;
-        const VkPushConstantRange vertex_id{VK_SHADER_STAGE_VERTEX_BIT, 0, 4};
-        pl.pushConstantRangeCount = 1;
-        pl.pPushConstantRanges = &vertex_id;
-        if (VkResult r = f.vkCreatePipelineLayout(device, &pl, nullptr, &p.layout); r) return fail("vkCreatePipelineLayout", r);
-
-        p.render_pass = RenderPass(surf, why_rp);
-        if (!p.render_pass) { Destroy(p); return "renderer: " + why_rp; }
-
-        std::vector<VkPipelineShaderStageCreateInfo> stages;
-        for (u32 j : slots) {
-            const auto& spv = d.stages[j].shader->spirv;
-            VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-            mi.codeSize = spv.size() * 4;
-            mi.pCode = spv.data();
-            VkShaderModule m;
-            if (VkResult r = f.vkCreateShaderModule(device, &mi, nullptr, &m); r) return fail("vkCreateShaderModule", r);
-            p.modules.push_back(m);
-            VkPipelineShaderStageCreateInfo si{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-            si.stage = VkStage(d.stages[j].stage);
-            si.module = m;
-            si.pName = "main";
-            stages.push_back(si);
+    // ---- pipeline ----
+    std::vector<ShaderPtr> programs;
+    for (u32 j : slots) programs.push_back(d.stages[j].shader);
+    GraphicsState g;
+    g.topology = topology;
+    g.patch_points = tess ? patch_points : 0;
+    g.restart = restart;
+    g.viewports = viewport_count;
+    g.windows = static_cast<u32>(windows.size());
+    g.windows_exclusive = windows_exclusive;
+    g.depth_clamp = depth_clamp;
+    g.discard = discard;
+    g.polygon_mode = polygon_mode;
+    g.depth_bias = depth_bias;
+    g.cull_mode = cull_mode;
+    g.front_face = front_face;
+    g.smooth_lines = smooth_lines;
+    g.provoking_last = provoking_last && caps.provoking_vertex_last; // (without flat inputs it is not seen, except by transform feedback)
+    g.conservative = conservative;
+    g.negative_one_to_one = negative_one_to_one;
+    g.samples = msaa.samples;
+    g.min_shading = std::bit_cast<u32>(msaa.min_shading);
+    g.sample_mask = msaa.mask;
+    g.alpha_to_coverage = msaa.alpha_to_coverage;
+    g.alpha_to_one = msaa.alpha_to_one;
+    g.custom_positions = msaa.custom_positions;
+    if (msaa.custom_positions) std::memcpy(g.positions, msaa.positions, 16);
+    g.depth_test = depth_test;
+    g.depth_write = depth_write;
+    g.depth_op = depth_op;
+    g.stencil_test = stencil_test;
+    g.depth_bounds = depth_bounds;
+    if (stencil_test)
+        for (int side = 0; side < 2; ++side) {
+            const VkStencilOpState& o = side ? sop_back : sop;
+            const u32 v[4] = {static_cast<u32>(o.failOp), static_cast<u32>(o.passOp), static_cast<u32>(o.depthFailOp), static_cast<u32>(o.compareOp)};
+            std::memcpy(g.stencil[side], v, sizeof v);
         }
-        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-        vi.vertexBindingDescriptionCount = static_cast<u32>(bindings.size());
-        vi.pVertexBindingDescriptions = bindings.data();
-        vi.vertexAttributeDescriptionCount = static_cast<u32>(attrs.size());
-        vi.pVertexAttributeDescriptions = attrs.data();
-        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-        ia.topology = topology;
-        ia.primitiveRestartEnable = restart ? VK_TRUE : VK_FALSE;
-        VkPipelineTessellationStateCreateInfo ts{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
-        ts.patchControlPoints = patch_points;
-        VkPipelineViewportDepthClipControlCreateInfoEXT clip_ci{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT};
-        clip_ci.negativeOneToOne = VK_TRUE;
-        VkPipelineViewportStateCreateInfo vs{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-        if (negative_one_to_one) vs.pNext = &clip_ci;
-        vs.viewportCount = vs.scissorCount = viewport_count; // (part of the key through the shaders)
-        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-        rs.depthClampEnable = depth_clamp;
-        rs.rasterizerDiscardEnable = discard;
-        rs.polygonMode = polygon_mode;
-        rs.depthBiasEnable = depth_bias; // (the values are dynamic)
-        rs.cullMode = cull_mode;
-        rs.frontFace = front_face;
-        rs.lineWidth = line_width;
-        VkPipelineRasterizationLineStateCreateInfoEXT line_ci{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT};
-        line_ci.lineRasterizationMode = VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_EXT;
-        if (smooth_lines) rs.pNext = &line_ci;
-        VkPipelineRasterizationProvokingVertexStateCreateInfoEXT provoking_ci{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT};
-        provoking_ci.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
-        if (last_mode) { provoking_ci.pNext = rs.pNext; rs.pNext = &provoking_ci; }
-        VkPipelineRasterizationConservativeStateCreateInfoEXT conservative_ci{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT};
-        conservative_ci.conservativeRasterizationMode = VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT;
-        if (conservative) { conservative_ci.pNext = rs.pNext; rs.pNext = &conservative_ci; }
-        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-        ms.rasterizationSamples = static_cast<VkSampleCountFlagBits>(msaa.samples);
-        ms.sampleShadingEnable = msaa.min_shading > 0.0f;
-        ms.minSampleShading = msaa.min_shading;
-        ms.pSampleMask = &msaa.mask;
-        ms.alphaToCoverageEnable = msaa.alpha_to_coverage;
-        ms.alphaToOneEnable = msaa.alpha_to_one;
-        VkSampleLocationEXT at[16];
-        for (u32 i = 0; i < 16; ++i) at[i] = {(msaa.positions[i] & 0xF) / 16.0f, (msaa.positions[i] >> 4) / 16.0f};
-        VkPipelineSampleLocationsStateCreateInfoEXT locations{VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT};
-        locations.sampleLocationsEnable = VK_TRUE;
-        locations.sampleLocationsInfo = {VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT, nullptr, ms.rasterizationSamples, {1, 1}, msaa.samples, at};
-        if (msaa.custom_positions) ms.pNext = &locations;
-        VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-        dss.depthTestEnable = depth_test;
-        dss.depthWriteEnable = depth_write;
-        dss.depthCompareOp = depth_op;
-        dss.stencilTestEnable = stencil_test;
-        dss.depthBoundsTestEnable = depth_bounds; // (the values are dynamic)
-        dss.front = sop;
-        dss.back = sop_back;
-        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-        cb.attachmentCount = count;
-        cb.pAttachments = blend.data();
-        cb.logicOpEnable = logic;
-        cb.logicOp = logic_op;
-        std::vector<VkDynamicState> dyn{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS};
-        if (depth_bias) dyn.push_back(VK_DYNAMIC_STATE_DEPTH_BIAS);
-        if (depth_bounds) dyn.push_back(VK_DYNAMIC_STATE_DEPTH_BOUNDS);
-        VkPipelineDiscardRectangleStateCreateInfoEXT windows_ci{VK_STRUCTURE_TYPE_PIPELINE_DISCARD_RECTANGLE_STATE_CREATE_INFO_EXT};
-        windows_ci.discardRectangleMode = windows_exclusive ? VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT : VK_DISCARD_RECTANGLE_MODE_INCLUSIVE_EXT;
-        windows_ci.discardRectangleCount = static_cast<u32>(windows.size());
-        if (!windows.empty()) dyn.push_back(VK_DYNAMIC_STATE_DISCARD_RECTANGLE_EXT);
-        VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-        ds.dynamicStateCount = static_cast<u32>(dyn.size());
-        ds.pDynamicStates = dyn.data();
-        VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-        if (!windows.empty()) gi.pNext = &windows_ci;
-        gi.stageCount = static_cast<u32>(stages.size());
-        gi.pStages = stages.data();
-        gi.pVertexInputState = &vi;
-        gi.pInputAssemblyState = &ia;
-        gi.pTessellationState = tess ? &ts : nullptr;
-        gi.pViewportState = &vs;
-        gi.pRasterizationState = &rs;
-        gi.pMultisampleState = &ms;
-        gi.pColorBlendState = &cb;
-        gi.pDepthStencilState = surf.has_depth ? &dss : nullptr;
-        gi.pDynamicState = &ds;
-        gi.layout = p.layout;
-        gi.renderPass = p.render_pass;
-        if (VkResult r = f.vkCreateGraphicsPipelines(device, dev_.pipeline_cache(), 1, &gi, nullptr, &p.pipeline); r) return fail("vkCreateGraphicsPipelines", r);
-        for (u32 j : slots) keep_.push_back(d.stages[j].shader);
-        it = pipelines_.emplace(key, p).first;
-    }
-    const Pipeline& pipe = it->second;
+    g.logic = logic;
+    g.logic_op = logic ? logic_op : 0;
+    g.targets = TargetsOf(surf);
+    g.blend = std::move(blend);
+    g.bindings = std::move(bindings);
+    g.attributes = std::move(attrs);
+    std::string why_pipe;
+    const Pipeline* const made = pipelines_.Graphics(g, programs, why_pipe);
+    if (!made) return "renderer: " + why_pipe;
+    const Pipeline& pipe = *made;
 
     // ---- per-draw resources ----
     std::string why;
@@ -1387,6 +1230,15 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             f.vkCmdSetScissor(cmd, 0, viewport_count, scissors.data());
             const float constants[4] = {F(reg(0x131C)), F(reg(0x1320)), F(reg(0x1324)), F(reg(0x1328))}; // SET_BLEND_CONST_*
             f.vkCmdSetBlendConstants(cmd, constants);
+            f.vkCmdSetLineWidth(cmd, line_width);
+            if (stencil_test)
+                for (int side = 0; side < 2; ++side) {
+                    const VkStencilOpState& o = side ? sop_back : sop;
+                    const VkStencilFaceFlags face = side ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
+                    f.vkCmdSetStencilCompareMask(cmd, face, o.compareMask);
+                    f.vkCmdSetStencilWriteMask(cmd, face, o.writeMask);
+                    f.vkCmdSetStencilReference(cmd, face, o.reference);
+                }
             if (depth_bias) f.vkCmdSetDepthBias(cmd, F(reg(0x15BC)) / 2.0f, bias_clamp, F(reg(0x156C)));
             if (depth_bounds) {
                 float lo = F(reg(0x0F9C)), hi = F(reg(0x0FA0)); // SET_DEPTH_BOUNDS_MIN, _MAX
@@ -1506,7 +1358,7 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
     if (x1 <= x0 || y1 <= y0) { ++clears_; return {}; } // an empty area
 
     std::string why;
-    const VkRenderPass pass = RenderPass(surf, why);
+    const VkRenderPass pass = pipelines_.RenderPass(TargetsOf(surf), why);
     if (!pass) return "renderer: " + why;
     if (std::string e = surf.Acquire(as, pass); !e.empty()) return "renderer: " + e;
     std::vector<VkClearAttachment> atts;
@@ -1608,7 +1460,7 @@ bool VulkanRenderer::Blit(const BlitCall& b, AddressSpace& as, std::string& why)
     surf.width = c.width;
     surf.height = c.height;
     surf.layers = surf.layer_count = 1;
-    const VkRenderPass pass = RenderPass(surf, why);
+    const VkRenderPass pass = pipelines_.RenderPass(TargetsOf(surf), why);
     if (!pass) return false;
     CachedSurface* dst = nullptr;
     if (why = surf.Acquire(as, pass); !why.empty()) return false;
@@ -1697,45 +1549,10 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     const std::vector<DispatchPart> parts = SplitGrid(c.grid, caps.limits.workgroup_count);
     if (parts.empty()) return "renderer: the device reports a maxComputeWorkGroupCount of 0";
 
-    // pipeline, cached by program
-    auto it = compute_pipelines_.find(&sh);
-    if (it == compute_pipelines_.end()) {
-        Pipeline p;
-        auto failp = [&](const char* what, VkResult r) { Destroy(p); return std::string("renderer: ") + what + " failed: " + ResultName(r); };
-        std::vector<VkDescriptorSetLayoutBinding> lb;
-        for (u32 i = 0; i < 8; ++i)
-            if (sh.cbufs_used >> i & 1) lb.push_back({sh.iface.cbuf_binding_base + i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
-        if (sh.uses_global) lb.push_back({sh.iface.global_table_binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
-        for (u32 r = 0; r < sh.textures.size(); ++r)
-            if (!sh.iface.texture_absent.count(sh.textures[r].first)) lb.push_back({sh.iface.texture_binding_base + r, sh.iface.texture_buffer.count(sh.textures[r].first) ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
-        if (!sh.images.empty()) lb.push_back({sh.iface.image_binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
-        VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        sl.bindingCount = static_cast<u32>(lb.size());
-        sl.pBindings = lb.data();
-        if (VkResult r = f.vkCreateDescriptorSetLayout(device, &sl, nullptr, &p.set_layout); r) return failp("vkCreateDescriptorSetLayout", r);
-        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        pl.setLayoutCount = 1;
-        pl.pSetLayouts = &p.set_layout;
-        if (VkResult r = f.vkCreatePipelineLayout(device, &pl, nullptr, &p.layout); r) return failp("vkCreatePipelineLayout", r);
-        VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        mi.codeSize = sh.spirv.size() * 4;
-        mi.pCode = sh.spirv.data();
-        VkShaderModule m;
-        if (VkResult r = f.vkCreateShaderModule(device, &mi, nullptr, &m); r) return failp("vkCreateShaderModule", r);
-        p.modules.push_back(m);
-        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        ci.stage.module = m;
-        ci.stage.pName = "main";
-        ci.layout = p.layout;
-        ci.flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT; // large grids run as several vkCmdDispatchBase
-        if (VkResult r = f.vkCreateComputePipelines(device, dev_.pipeline_cache(), 1, &ci, nullptr, &p.pipeline); r) return failp("vkCreateComputePipelines", r);
-        keep_.push_back(c.shader);
-        it = compute_pipelines_.emplace(&sh, p).first;
-    }
-    const Pipeline& pipe = it->second;
+    std::string why_pipe;
+    const Pipeline* const made = pipelines_.Compute(c.shader, why_pipe);
+    if (!made) return "renderer: " + why_pipe;
+    const Pipeline& pipe = *made;
 
     // resources
     std::string why;

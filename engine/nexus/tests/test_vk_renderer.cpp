@@ -10,6 +10,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <random>
+#include <filesystem>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
@@ -20,6 +22,7 @@
 #include "gpu/shader/ir_interp.h"
 #include "memory/address_space.h"
 #include "gpu/block_linear.h"
+#include "gpu/vk/disk_cache.h"
 #include "gpu/vk/renderer.h"
 #include "gpu/texture.h"
 #include "shader_programs.h"
@@ -54,6 +57,10 @@ std::shared_ptr<GuestMemory> NewMemory(u64 base, u64 size) {
     m->MapNew(base, size, mem::PermRW);
     return m;
 }
+// With --cache: the shaders and pipelines of a run before this one (gpu/vk/disk_cache.h).
+std::shared_ptr<shader::ShaderCache> g_shaders;
+bool g_prebuilt = false;
+
 struct Rig {
     std::shared_ptr<GuestMemory> mem = NewMemory(kCpu, kSize);
     Gpu gpu;
@@ -69,6 +76,7 @@ struct Rig {
         gpu.AddChannel(&ch);
         gpu.clock_ns = [] { return u64{1}; };
         gpu.renderer = r;
+        gpu.shader_cache = g_shaders;
         Inc(0x000, {0xB197});
     }
     void W(u32 w) { mem->Write(kCpu + (pb - kGpu), &w, 4); pb += 4; }
@@ -148,7 +156,15 @@ u32 Pattern(u32 i) { return 0x9E3779B9u * (i + 1); }
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && !std::strcmp(argv[1], "--twice")) { // a run that writes the cache, and one that begins with it
+        const std::string dir = (std::filesystem::temp_directory_path() / ("nexus-renderer-cache-" + std::to_string(std::random_device{}()))).string();
+        int failed = 0;
+        for (int k = 0; k < 2; ++k) failed |= std::system(("\"" + std::string(argv[0]) + "\" --cache \"" + dir + "\"").c_str());
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        return failed != 0;
+    }
     std::string why;
     auto dev = vk::Device::Create({}, why);
     if (!dev) { std::printf("skipped: no Vulkan device (%s)\n", why.c_str()); return 77; }
@@ -160,6 +176,17 @@ int main() {
         std::printf("D24_UNORM_S8_UINT depth attachments: %s\n", (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) ? "yes" : "no (24-bit depth kept as float)");
     }
     vk::VulkanRenderer renderer(*dev);
+    vk::DiskCache disk(*dev);
+    if (argc > 2 && !std::strcmp(argv[1], "--cache")) {
+        std::printf("%s\n", disk.Load(argv[2], "test").c_str());
+        g_shaders = disk.shaders();
+        const auto before = disk.pipelines()->All();
+        renderer.pipeline_cache().list = disk.pipelines();
+        u32 last = 0, total = 0;
+        const size_t n = renderer.pipeline_cache().Prebuild(before, *disk.shaders(), [&](u32 d, u32 t) { last = d; total = t; return true; });
+        g_prebuilt = n > 0;
+        CHECK(n + 2 >= before.size() && last == total && renderer.pipelines() == n && renderer.pipeline_cache().made_in_draws() == 0, "%zu of %zu pipelines made before", n, before.size());
+    }
     const float colours[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
     std::string gap;
 
@@ -183,10 +210,10 @@ int main() {
                 if (p[3] != 64) ++bad;
             }
         CHECK(bad == 0, "pitch target: %d components differ", bad);
-        CHECK(renderer.draws() == 1 && renderer.pipelines() == 1, "one draw, one pipeline");
+        CHECK(renderer.draws() == 1 && (g_prebuilt || renderer.pipelines() == 1), "one draw, one pipeline");
         // the same draw again: the pipeline is reused
         r.Draw();
-        CHECK(r.Submit(gap) && renderer.pipelines() == 1 && renderer.draws() == 2, "pipeline reused: %s", gap.c_str());
+        CHECK(r.Submit(gap) && (g_prebuilt || renderer.pipelines() == 1) && renderer.draws() == 2, "pipeline reused: %s", gap.c_str());
     }
     { // 2: block-linear target (two-GOB blocks) with a scissor rectangle: pixels outside keep their bytes
         Rig r(&renderer);
@@ -3280,6 +3307,12 @@ int main() {
             const bool ok = draw(r, std::vector<u8>(32, 0xA5), tic_tsc::Pitch(0x1e, 2, kTexture, 16, 2, 32), tic_tsc::Sampler(1, 1, 1), 0, 1, 0, 1);
             CHECK(ok ? px[0] == 5 * 17 && px[1] == 10 * 17 : gap.find("G4R4") != std::string::npos, "G4R4: %d %d %s", px[0], px[1], gap.c_str());
         }
+    }
+    if (g_shaders) {
+        const size_t made = renderer.pipeline_cache().made_in_draws();
+        if (g_prebuilt) CHECK(made <= 2, "%zu pipelines were made at a draw though all were known", made); // (a test with a shader cache of its own)
+        else CHECK(made > 100 && disk.pipelines()->size() + 2 >= made, "%zu pipelines made, %zu noted", made, disk.pipelines()->size());
+        CHECK(disk.Save().empty(), "the cache is written");
     }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

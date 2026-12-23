@@ -227,8 +227,8 @@ std::string Session::StatusJson() {
         const auto s = shaders_->stats();
         JsonWriter j;
         j.Num("fromCache", 0); // (whether the driver had a pipeline ready is not known)
-        j.Num("fromPrebuild", 0);
-        j.Num("compiled", static_cast<double>(pipelines_.load()));
+        j.Num("fromPrebuild", static_cast<double>(prebuilt_.load()));
+        j.Num("compiled", static_cast<double>(pipelines_.load() - std::min<u64>(pipelines_, prebuilt_)));
         j.Num("programsReused", static_cast<double>(s.loaded));
         j.Num("programsTranslated", static_cast<double>(s.misses));
         w.Raw("shaders", j.Done());
@@ -572,9 +572,15 @@ void Session::Run() {
         if (!saver) { // (one application's programs share a cache)
             char title[24];
             std::snprintf(title, sizeof title, "%016llx", static_cast<unsigned long long>(program_id_ ? program_id_ : std::hash<std::string>{}(req_.game))); // (homebrew has no id)
-            const std::string found = disk->Load(S(own / "shaders"), title, [this](u32 done, u32 total) { Stage("shaders", done, total); });
+            const std::string found = disk->Load(S(own / "shaders"), title);
             std::fprintf(stderr, "nexus engine: %s\n", found.c_str());
         }
+        // the pipelines earlier runs used, made now instead of at their first draws
+        renderer->pipeline_cache().list = disk->pipelines();
+        if (const size_t n = renderer->pipeline_cache().Prebuild(disk->pipelines()->All(), *disk->shaders(), [this](u32 done, u32 total) { if (total) Stage("shaders", done, total); return !stop_; }))
+            std::fprintf(stderr, "nexus engine: %zu pipelines made before the start\n", n);
+        prebuilt_ = pipelines_ = renderer->pipelines();
+        if (stop_) return SetState("stopped");
         Stage("");
         if (!saver) saver = std::make_unique<Saver>(*disk);
         rt.kernel().on_notice = [this](std::string_view s) { Missing(s); };

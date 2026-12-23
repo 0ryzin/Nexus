@@ -9,6 +9,7 @@ import argparse, struct
 ap = argparse.ArgumentParser()
 ap.add_argument("out")
 ap.add_argument("--32", dest="is32", action="store_true")
+ap.add_argument("--space", type=int, default=-1) # 1: 36 bits, 2: 32 bits without the alias region (default: 39 or 32 bits)
 ap.add_argument("--svcs", default="0x01-0x7f")
 ap.add_argument("--priority", type=int, default=44)
 ap.add_argument("--core", type=int, default=0)
@@ -58,7 +59,7 @@ acid[0x200:0x204] = b"ACID"
 struct.pack_into("<I", acid, 0x204, len(acid) - 0x100)
 meta = bytearray(0x80)
 meta[0:4] = b"META"
-meta[0xC] = (0 if a.is32 else 1) | ((0 if a.is32 else 3) << 1)
+meta[0xC] = (0 if a.is32 else 1) | ((a.space if a.space >= 0 else 0 if a.is32 else 3) << 1)
 meta[0xE] = a.priority
 meta[0xF] = a.core
 struct.pack_into("<I", meta, 0x14, a.system_resource)

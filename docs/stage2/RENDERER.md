@@ -821,6 +821,15 @@ NVIDIA's names in open-gpu-doc list components from the highest bits. S8Z24 has 
 - The shader's instance id is the instance counter of BEGIN and the packed draws, with no base
   instance.
 
+## Pipelines made before the start (23 Dec 2026)
+
+`gpu/vk/pipelines.h` makes every pipeline from the programs and a `GraphicsState`, a plain description. Each new one is
+noted by its programs' keys in the shader cache and the description's words, in `<title>.draws` beside the shaders. At the
+next start `Pipelines::Prebuild` makes them all with several threads, while NEXUS shows "Building shaders from earlier
+sessions" with the numbers. A changed compiler, device or driver version changes the keys: such entries are skipped.
+Stencil masks and reference and the line width are set per draw now, so they no longer multiply the pipelines.
+Test: `vk_renderer_prebuilt` runs the renderer's whole test twice; the second run makes no pipeline at a draw.
+
 ## Real graphics cards and wrong input (23 Dec 2026)
 
 What the software driver never showed, taken care of before a graphics card is tried. None of it has run on one.

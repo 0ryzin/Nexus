@@ -37,6 +37,10 @@ nobody needs in real time; changed since.)
 | Renderer: draws, clears, compute, textures (incl. depth and stencil, cube arrays, 1D arrays), surface cache, texture cache, batching, front face, depth clip range and clamp, depth-only draws, instancing, constant attributes, points, lines (incl. smooth), quads and polygons, 2D copies (point and bilinear) | `test_vk_renderer` 196 checks, `test_gpu_cp`; lavapipe only |
 | Draw state (23 Dec): vertex id and base vertex, restart at any index in any topology, provoking vertex, depth bias, polygon mode, depth bounds, clip planes, second blend source, read-only depth, conservative rasterisation; textures: coordinates in texels, min/max filters, own border colours, all clamp modes but one, header level bias and clamp, 4- and 5-bit formats, register offsets; viewport swizzles, output saturation, mirrored viewports; arrays of textures, texture and sampler handles kept apart, SHFL, lane masks and ballots; vertex programs A and B; ZF32_X24S8 targets, X formats; 2D copies and resolves on the device; ASTC unpacked where the device has none | `test_vk_renderer` 433 checks on llvmpipe (1,809 on SwiftShader) in both kinds of memory, 3,200 random texture programs without a difference; lavapipe only; window clip rectangles not tested |
 | Start values, lower-left origin, positions in pixels, DRAW_TEXTURE, targets off or shared, separate topology, doubles in shaders, unknown registers told (23 Dec) | `test_vk_renderer` 480 checks, `test_shader_ops` 419, 6,000 random programs with doubles without a difference; sources: docs/research/GPU_FACTS.md; lavapipe only |
+| Pipelines of earlier runs made before the start (23 Dec) | `vk_renderer_prebuilt`, `test_disk_cache` 24 checks; lavapipe only |
+| Services found by comparing with Lichii: several programs per game, inline keyboard, save records, volumes, alarms and others (23 Dec) | `test_services.c` 168, `test_fsp.c`, `test_engine_game` 64 checks |
+| ETC2, 64-thread subgroups, memory kinds in copies, robust access (23 Dec) | `test_vk_renderer` 501 checks, ETC2 against SwiftShader |
+| Address spaces of 36 bits and of 32 bits without the alias region | `guest_exefs_36`, `guest_exefs_noalias` |
 | Going on past gaps (`emulator.independentKeepGoing`, `independent/reports`) | `test_engine_game` 58, `test_gpu_cp` 64 checks, `TestLastMissingReport` |
 | Texture buffers, multisampling and resolves, layered and multi-viewport rendering, all clears, storage images | `test_vk_renderer` 242 checks; `tests/deko3d` 30 checks with the real deko3d library; lavapipe only |
 | Shader compiler: all common instructions, functions, jump tables, storage images, handles in registers | `test_shader_ops` 392 checks; random programs, lavapipe against the IR interpreter: 0 differ |
@@ -76,8 +80,6 @@ nobody needs in real time; changed since.)
 4. **Input:** done, except: a calibration page in the app (the engine learns each stick's rest position by
    itself); keyboard bindings made in an "input profile" of the production engine for controllers.
 5. **Presentation inside NEXUS:** done for Windows and X11 (see Completed). Still to do:
-   - building the pipelines themselves before the game starts (needs a pipeline description on disk; today the
-     shaders and the driver's own cache are loaded, and a pipeline is made at its first use);
    - a run in the application's own windows (GTK, WebView2): the end-to-end test uses Chrome's window.
 6. **CPU:**
    - x86-64 Linux uses the JIT already (the session defaults to it; `guest_kernel_jit` passes on

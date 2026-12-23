@@ -90,6 +90,33 @@ int main() {
     }
     std::ofstream(pipelines, std::ios::binary).write(good.data(), 20);
     { vk::DiskCache c(*dev); CHECK(c.Load(at, name).find("not a NEXUS pipeline file") != std::string::npos); }
+    { // the list of pipelines: kept, refused when damaged, and words that are no description are not taken for one
+        std::ofstream(pipelines, std::ios::binary).write(good.data(), static_cast<std::streamsize>(good.size()));
+        const auto draws = dir / (name + ".draws");
+        vk::GraphicsState g;
+        g.targets = {VK_FORMAT_R8G8B8A8_UNORM, 0, 1};
+        g.blend.resize(1);
+        g.attributes.push_back({3, 1, VK_FORMAT_R32_SFLOAT, 8});
+        vk::PipelineRecord r{{1, 2}, {}}, c1{{3}, {}};
+        g.Write(r.state);
+        { vk::DiskCache c(*dev); c.Load(at, name); c.pipelines()->Add(r); c.pipelines()->Add(c1); c.pipelines()->Add(r); CHECK(c.Save().empty()); }
+        { vk::DiskCache c(*dev); CHECK(c.Load(at, name).find("2 pipelines used before") != std::string::npos && c.pipelines()->All() == (std::vector<vk::PipelineRecord>{r, c1}), "the list comes back");
+          vk::Pipelines p(*dev); CHECK(p.Prebuild(c.pipelines()->All(), *c.shaders()) == 0 && p.size() == 0, "programs that are not there"); }
+        std::vector<char> list = Bytes(draws);
+        list[60] = static_cast<char>(list[60] ^ 4);
+        std::ofstream(draws, std::ios::binary).write(list.data(), static_cast<std::streamsize>(list.size()));
+        { vk::DiskCache c(*dev); CHECK(c.Load(at, name).find("list of pipelines is damaged") != std::string::npos && c.pipelines()->size() == 0); }
+        vk::GraphicsState back;
+        CHECK(back.Read(r.state) && back.attributes.size() == 1 && back.attributes[0].offset == 8 && back.targets == g.targets, "a description read back");
+        u32 seed = 5, taken = 0;
+        for (int k = 0; k < 20000; ++k) {
+            std::vector<u32> w = r.state;
+            for (int n = 0; n < 2; ++n) { seed = seed * 1664525 + 1013904223; w[(seed >> 8) % w.size()] = seed % 3 ? seed >> 24 : seed; }
+            if (seed % 5 == 0) w.resize((seed >> 4) % (w.size() + 1));
+            taken += back.Read(w);
+        }
+        CHECK(taken < 20000, "%u damaged descriptions", taken);
+    }
     // another device's or driver version's data
     std::vector<u8> data(good.begin() + 40, good.end());
     data[16] ^= 0xFF; // its id
