@@ -295,6 +295,7 @@ void nx_event_clear(u32 handle) {
 }
 // The display's shown frames: count, and the n-th one's description and first bytes.
 unsigned nx_frame_format(unsigned long long i) { return i < g->frames.size() ? g->frames[static_cast<size_t>(i)].format : ~0u; }
+const void* nx_mii_slot(int i) { return g->cfg->mii_database.data() + 4 + 0x44 * i; }
 u64 nx_frame_count(void) { return g->frames.size(); }
 int nx_has_renderer(void) { return g_vk_renderer ? 1 : 0; }
 const char* nx_renderer_device(void) { return g_vk_device ? g_vk_device->caps().device_name.c_str() : ""; }
