@@ -1,6 +1,6 @@
-# NEXUS 0.9.14: private testing build of the independent engine
+# NEXUS 0.9.14: private testing build
 
-Private: for testing, not published. Built from commit @COMMIT@.
+Private: for testing, not published. The commit it was built from is in `RELEASE.json`.
 
 This build contains two engines. The one you know (the production engine) is unchanged and stays the one in use. The new one,
 NEXUS's own independent engine, is there for testing until you turn it on.
@@ -11,22 +11,28 @@ Your tests are the first on a real graphics card.
 
 ## Before you start
 
-- Close NEXUS. Make a copy of your NEXUS folder, or at least of its data. NEXUS does not change your saves for this build, but this is a
-  test build.
-- Update your graphics driver. The independent engine needs Vulkan.
+- Close NEXUS. Make a copy of your NEXUS data first (Settings shows the folder). NEXUS does not change your saves for this
+  build, but this is a test build.
+- Update your graphics driver. The independent engine needs Vulkan 1.2.
 
-## Install or update
+## Install
 
-| Computer | File | What to do |
-|---|---|---|
-| Windows, 64-bit | `NEXUS-0.9.14-Windows-x64.zip` | Extract the whole ZIP into a new folder and start `NEXUS.exe`. To update, extract it over your NEXUS folder. |
-| Linux, 64-bit (AMD64) | `NEXUS-0.9.14-Linux-amd64.AppImage` | Make it executable and start it. To update, replace the old file. |
-| Linux with WebKitGTK 4.1 | `NEXUS-0.9.14-Linux-amd64.tar.gz` | Extract it and start `nexus`. |
-| Linux, ARM64 | `NEXUS-0.9.14-Linux-arm64.AppImage` or `.tar.gz` | The same. Not tested on a device with a graphics chip. |
-| Steam Deck | the AMD64 AppImage above | Not tested on a Steam Deck with this engine. |
+**Windows, 64-bit** (`NEXUS-0.9.14-Windows-x64.zip`)
 
-Each file has a `.sha256` file beside it with its checksum. Everything NEXUS needs is inside, except your graphics driver (with Vulkan 1.2)
-and, for the tar.gz, WebKitGTK 4.1.
+1. Right-click the ZIP, choose **Extract All** and pick a new folder. Do not start NEXUS from inside the ZIP.
+2. Open the folder `NEXUS` and start `NEXUS.exe`. Windows may warn about an unknown publisher, because the program is not signed:
+   **More info**, then **Run anyway**.
+3. To update an older NEXUS instead, close it and extract over its folder. For a first try a new folder is safer: the old
+   version stays as it is.
+
+**Linux, 64-bit, and Steam Deck** (`NEXUS-0.9.14-Linux-x86_64.zip`)
+
+1. Extract the ZIP. (Steam Deck: in Desktop Mode, right-click the ZIP, **Extract**.)
+2. Start `NEXUS-0.9.14-Linux-x86_64.AppImage`. If it does not start: right-click, **Properties › Permissions › Is executable**, or
+   `chmod +x NEXUS-0.9.14-Linux-x86_64.AppImage`. Everything it needs is inside, except the graphics driver.
+3. For Gaming Mode: in Steam, **Games › Add a Non-Steam Game**, choose the AppImage. Try it in Desktop Mode first.
+
+**Linux, ARM64** (`NEXUS-0.9.14-Linux-arm64.zip`): see `README-FIRST.txt` in that ZIP.
 
 Your library, users, settings, keys, firmware and saves are kept.
 
@@ -67,6 +73,8 @@ It reads your keys and firmware where they are, and does not change them.
 
 ## Known issues
 
+- The Windows engine library in this ZIP was built with another compiler (GCC) than the one the automatic Windows tests use
+  (Clang). Its own tests passed under Wine, not on Windows itself.
 - Not tested on any real graphics card, sound device, controller, Steam Deck, or with a commercial game.
 - Compressed games (NSZ, XCZ) were only tested with files that NEXUS's own test tool made.
 - No Switch 2 games. Most NUP packages are for Switch 2.

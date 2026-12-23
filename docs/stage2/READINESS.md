@@ -4,7 +4,8 @@ The brief's thirteen items (section 10), checked one by one. **Met** means teste
 engine library and the project's own guest programs. A subsystem's own tests do not count as proof here. Nothing on this
 page was tested with a commercial game, on a graphics card, with a sound device, with a real controller or on a Steam Deck.
 
-State of 23 December 2026. The build is not to be made before every item is met or the user has decided about it.
+State of 23 December 2026. On 23 December the user decided to have the private packages made for their own tests,
+with items 1, 4 and 8 as they stand here.
 
 | # | Item | State | Evidence in the integrated application | What is missing |
 |---|---|---|---|---|

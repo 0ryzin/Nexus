@@ -56,12 +56,6 @@ jobs:
           grep "^PASS" result.txt | tail -n 9 | sed 's/^/::notice::/'  || true
           grep "^FAIL" result.txt | sed 's/^/::error::/' | head -9 || true
           grep -q "^PASS closed" result.txt && ! grep -q "^FAIL" result.txt
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: window-${{ matrix.arch }}
-          path: shots
-          if-no-files-found: ignore
 
   windows:
     name: The game inside NEXUS's Windows window
@@ -109,9 +103,3 @@ jobs:
           $bad | Select-Object -First 9 | ForEach-Object { "::error::$_" }
           if ($bad) { exit 1 }
           exit 0
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: window-windows
-          path: shots
-          if-no-files-found: ignore

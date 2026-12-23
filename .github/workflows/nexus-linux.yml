@@ -14,7 +14,7 @@ on:
         default: ""
 
 permissions:
-  contents: write # (private test builds go into a draft release)
+  contents: read
   actions: read
 
 concurrency:
@@ -30,8 +30,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # AMD64 (PCs and the Steam Deck); private test builds also ARM64
-        include: ${{ fromJSON(startsWith(github.ref, 'refs/heads/build/private-') && '[{"arch":"amd64","runner":"ubuntu-24.04"},{"arch":"arm64","runner":"ubuntu-24.04-arm"}]' || '[{"arch":"amd64","runner":"ubuntu-24.04"}]') }}
+        include:
+          # 0.9.8 targets Linux AMD64 (PCs and the Steam Deck) only; ARM64 builds are paused.
+          # To build them again add: - arch: arm64 / runner: ubuntu-24.04-arm
+          - arch: amd64
+            runner: ubuntu-24.04
     env:
       CCACHE_DIR: ${{ github.workspace }}/engine-src/.ccache
       CCACHE_MAXSIZE: 3G
@@ -215,14 +218,7 @@ jobs:
           (cat ../app/engine.lock; cat ../engine/patches/*.patch) | sha256sum | cut -d' ' -f1 > ../engine-out/SOURCE
           ls -la ../engine-out
 
-      # private test builds hand the engine over through the cache, which only this branch's runs can read
-      - uses: actions/cache/save@v4
-        if: ${{ startsWith(github.ref, 'refs/heads/build/private-') }}
-        with:
-          path: engine-out
-          key: private-engine-${{ matrix.arch }}-${{ github.run_id }}
       - uses: actions/upload-artifact@v4
-        if: ${{ !startsWith(github.ref, 'refs/heads/build/private-') }}
         with:
           name: nexus-engine-linux-${{ matrix.arch }}
           path: engine-out
@@ -231,13 +227,17 @@ jobs:
   package:
     name: NEXUS for Linux ${{ matrix.arch }} (AppImage, tar.gz)
     needs: engine
-    if: ${{ always() && (needs.engine.result == 'success' || (startsWith(github.ref, 'refs/heads/build/private-') && needs.engine.result == 'failure') || (inputs.engine_run && needs.engine.result == 'skipped')) }}
+    if: ${{ always() && (needs.engine.result == 'success' || (inputs.engine_run && needs.engine.result == 'skipped')) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix: # (as the engine job)
-        include: ${{ fromJSON(startsWith(github.ref, 'refs/heads/build/private-') && '[{"arch":"amd64","runner":"ubuntu-24.04","ai":"x86_64"},{"arch":"arm64","runner":"ubuntu-24.04-arm","ai":"aarch64"}]' || '[{"arch":"amd64","runner":"ubuntu-24.04","ai":"x86_64"}]') }}
+      matrix:
+        include:
+          # AMD64 only for 0.9.8 (see the engine job); ARM64: arch arm64, runner ubuntu-24.04-arm, ai aarch64
+          - arch: amd64
+            runner: ubuntu-24.04
+            ai: x86_64
     steps:
       - uses: actions/checkout@v4
 
@@ -263,14 +263,7 @@ jobs:
         working-directory: engine-src
         run: git -c user.name="NEXUS CI" -c user.email="nexus-ci@users.noreply.github.com" am ../engine/patches/*.patch
 
-      - uses: actions/cache/restore@v4
-        if: ${{ startsWith(github.ref, 'refs/heads/build/private-') }}
-        with:
-          path: engine-out
-          key: private-engine-${{ matrix.arch }}-${{ github.run_id }}
-          fail-on-cache-miss: true
       - uses: actions/download-artifact@v4
-        if: ${{ !startsWith(github.ref, 'refs/heads/build/private-') }}
         with:
           name: nexus-engine-linux-${{ matrix.arch }}
           path: engine-out
@@ -415,19 +408,12 @@ jobs:
         run: |
           echo "appimage=$(ls out/NEXUS-*-Linux-${{ matrix.arch }}.AppImage)" >> "$GITHUB_OUTPUT"
           echo "tar=$(ls out/NEXUS-*-Linux-${{ matrix.arch }}.tar.gz)" >> "$GITHUB_OUTPUT"
-      - name: Put the downloads into the private draft
-        if: ${{ startsWith(github.ref, 'refs/heads/build/private-') }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash .github/scripts/private_draft.sh "$NEXUS_VERSION" "$GITHUB_SHA" out/NEXUS-*-Linux-${{ matrix.arch }}.AppImage out/NEXUS-*-Linux-${{ matrix.arch }}.AppImage.sha256 out/NEXUS-*-Linux-${{ matrix.arch }}.tar.gz out/NEXUS-*-Linux-${{ matrix.arch }}.tar.gz.sha256
       - uses: actions/upload-artifact@v7
-        if: ${{ !startsWith(github.ref, 'refs/heads/build/private-') }}
         with:
           path: ${{ steps.files.outputs.appimage }}
           archive: false
           retention-days: 14
       - uses: actions/upload-artifact@v7
-        if: ${{ !startsWith(github.ref, 'refs/heads/build/private-') }}
         with:
           path: ${{ steps.files.outputs.tar }}
           archive: false
@@ -436,7 +422,7 @@ jobs:
       # name says it is not a download: testers take the AppImage or tar.gz above, each on its own
       # (this bundle unpacks to out/ with both, which looked like one nested download)
       - uses: actions/upload-artifact@v4
-        if: ${{ always() && !startsWith(github.ref, 'refs/heads/build/private-') }}
+        if: always()
         with:
           name: zz-release-bundle-linux-${{ matrix.arch }}-not-a-download
           path: |

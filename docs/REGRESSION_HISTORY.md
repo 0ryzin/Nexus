@@ -1140,3 +1140,11 @@ guard is now 20 thousand million with a host thread per core; the test's time li
 2. **Fix:** `Renderer::NewShaderCache` (`gpu/renderer.h`, `gpu/vk/renderer.cpp`), `NeedShaderCache` (`gpu/engines.cpp`).
 3. **Also:** a storage image that NEXUS cannot use, and transform feedback that cannot be captured, no longer stop the game (told).
 4. **Tested:** `nexus-vulkan-check` has no error left; software Vulkan only.
+
+## Independent engine (engine/nexus): OpenGL's older colours in the last output place (23 Dec 2026)
+1. **Problem (found by the validation layer with the example programs, no game run):** colours and texture coordinates of older OpenGL
+   took locations up to 31. With the position that is more than the 128 components most graphics cards allow
+   (`VUID-RuntimeSpirv-Location-06272`), so a driver may refuse the pipeline. lavapipe did not.
+2. **Fix:** `VaryingLocation` (`gpu/shader/shader_header.h`) uses 14 to 28; transform feedback's own outputs start below 116.
+   `kShaderCompilerVersion` 15, so older caches are made anew.
+3. **Tested:** `test_vk_renderer`, the shader tests, and the example programs under the validation layer; software Vulkan only.

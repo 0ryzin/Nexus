@@ -396,18 +396,9 @@ jobs:
           Get-Content $res
           if ($p.ExitCode -ne 0) { throw "NEXUS.exe --engine-check failed (exit $($p.ExitCode))" }
 
-      # private test builds: into a draft release, never an artifact (.github/scripts/private_draft.sh)
-      - name: Put the ZIP into the private draft
-        if: ${{ startsWith(github.ref, 'refs/heads/build/private-') }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash .github/scripts/private_draft.sh "$NEXUS_VERSION" "$GITHUB_SHA" out/NEXUS-$NEXUS_VERSION-Windows-x64.zip out/NEXUS-$NEXUS_VERSION-Windows-x64.zip.sha256
-
       # the ZIP with its checksum, for the release workflow (testers take the direct ZIP below; this
       # bundle unpacks to out/ with the ZIP inside). Not a check: a storage hiccup must not block.
       - uses: actions/upload-artifact@v4
-        if: ${{ !startsWith(github.ref, 'refs/heads/build/private-') }}
         continue-on-error: true
         timeout-minutes: 10
         with:
@@ -416,7 +407,6 @@ jobs:
           retention-days: 30
       # for testers: the ZIP on its own, as a direct file (not inside another ZIP)
       - uses: actions/upload-artifact@v7
-        if: ${{ !startsWith(github.ref, 'refs/heads/build/private-') }}
         continue-on-error: true
         timeout-minutes: 10
         with:

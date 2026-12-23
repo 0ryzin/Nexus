@@ -20,12 +20,13 @@ enum class PixelImap : u8 { Unused = 0, Constant = 1, Perspective = 2, ScreenLin
 
 // What programs pass to each other: the generic attributes and OpenGL's older fixed ones, colours (0x280: front, front
 // specular, back, back specular), fog (0x2E8) and ten texture coordinates (0x300). A component has the number
-// (address - 0x80) / 4. In Vulkan the fixed ones take the last locations, which such programs leave free.
+// (address - 0x80) / 4. In Vulkan the fixed ones take locations 14 to 28, which such programs leave
+// free. (Not the last ones: a graphics card counts the position, the point size and clip distances with them, 128 components in all.)
 constexpr u32 kVaryingSlots = 50, kVaryingWords = 7; // 50 x 4 components, a bit each
 constexpr bool GenericAttribute(u32 a) { return a >= 0x80 && a < 0x280; }
 constexpr bool FixedAttribute(u32 a) { return (a >= 0x280 && a < 0x2C0) || (a & ~3u) == 0x2E8 || (a >= 0x300 && a < 0x3A0); }
 constexpr bool Varying(u32 a) { return GenericAttribute(a) || FixedAttribute(a); }
-constexpr u32 VaryingLocation(u32 a) { return a < 0x280 ? (a - 0x80) / 16 : a < 0x2C0 ? 21 - (a - 0x280) / 16 : a < 0x300 ? 17 : 31 - (a - 0x300) / 16; }
+constexpr u32 VaryingLocation(u32 a) { return a < 0x280 ? (a - 0x80) / 16 : a < 0x2C0 ? 18 - (a - 0x280) / 16 : a < 0x300 ? 14 : 28 - (a - 0x300) / 16; }
 
 struct ShaderHeader {
     static constexpr u32 kSize = 80;

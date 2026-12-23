@@ -17,7 +17,11 @@ window**. The game must run on the independent engine throughout:
 
 The production engine stays installed, stays the default, and is the fallback. Its saves and keys
 are never overwritten. No public release, no tag, no change to `main` without explicit permission.
-**The build is not to be prepared until every mandatory item below is done and integrated.**
+
+**The user's instruction of 23 Dec 2026, 20:27, about delivery:** no GitHub release, draft, tag or uploaded binary. Complete
+packages for Windows x86-64, Linux x86-64 and Linux ARM64 are made outside GitHub, as ZIP files, and handed to the user directly
+(`app/tools/release/private_package.py`). Source code goes on being committed to `engine-dev`. Before packaging: validation
+finished, all build and test jobs green.
 
 ## Current phase
 
@@ -97,7 +101,7 @@ nobody needs in real time; changed since.)
      and SIMD: done, 25x in that loop.) A thread for the GPU, one per emulated core: done. Figures from software and from hardware kept apart.
 7. Cross-platform integration checks.
 8. Coordinated automated validation; the readiness checklist (brief section 10, items 1-13).
-9. The private 0.9.14 build as drafts, with install and update notes and known issues.
+9. The private 0.9.14 packages (ZIP files, not on GitHub), with install notes, known issues and changelog.
 
 ## Known problems and risks
 
@@ -144,4 +148,4 @@ None known. (The `arm64` crash since `6d2a4b2` was a decoder error, fixed in `cc
 2. (Refusals: reviewed on 23 Dec in services, nvdrv's devices, kernel, archives, shader compiler and renderer. What is left is
    listed in RENDERER.md, "Refused for now", and SHADERS.md.) Next: the rare services of SERVICES.md, "Known missing".
 3. The readiness checklist in `docs/stage2/READINESS.md`: items 1, 4 and 8 are open; a new soak run.
-4. The private build as drafts, with install and update notes and known issues.
+4. The private packages with `private_package.py`; the user tests them on a PC and a Steam Deck. What they report comes next.

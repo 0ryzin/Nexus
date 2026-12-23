@@ -1089,7 +1089,7 @@ public:
             m.Put(m.decorations, OpDecorate, {var, DecXfbStride, iface_.feedback_stride[(at >> 16) & 3]});
             m.Put(m.decorations, OpDecorate, {var, DecOffset, at & 0xFFFF});
         };
-        u32 free = 127;
+        u32 free = 115; // (below what the position and clip distances leave of 128 components)
         for (auto [at, addr] : iface_.feedback) {
             if (auto it = out_var_.find(addr); it != out_var_.end() && captured.insert(addr).second) { capture(it->second, at); continue; }
             while (free && used.count(free)) --free;
