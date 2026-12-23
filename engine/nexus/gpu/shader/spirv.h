@@ -117,6 +117,7 @@ struct StageInterface {
     // Pixel programs: SET_PS_SATURATE, four bits for each colour output: 0 clamp what is written to a float target or a
     // normalised one, 1 to -1..1 instead of 0..1.
     u32 color_saturate = 0;
+    u8 alpha_to_red = 0; // a pixel program: bit k, output k goes to a target of alpha only, which is kept as red
     // The last program before rasterisation, with the viewport transform off (SET_VIEWPORT_SCALE_OFFSET): its positions
     // are pixels of a window of this size, which it turns into clip coordinates. 0: the transform is on.
     u16 window_width = 0, window_height = 0;

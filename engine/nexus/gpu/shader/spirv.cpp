@@ -1313,6 +1313,7 @@ public:
                 if (const u32 sat = iface_.color_saturate >> (4 * t); scalar == m.F32() && (sat & 1)) // (a NaN becomes the lower bound)
                     c[k] = Ext(GlslNMin, scalar, {Ext(GlslNMax, scalar, {c[k], m.ConstF(sat & 2 ? -1.0f : 0.0f)}), m.ConstF(1.0f)});
             }
+            if (iface_.alpha_to_red >> t & 1) c[0] = c[3];
             const u32 comp = m.Id();
             m.Put(b, OpCompositeConstruct, {vec, comp, c[0], c[1], c[2], c[3]});
             m.Put(b, OpStore, {var, comp});

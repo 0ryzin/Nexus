@@ -3,6 +3,7 @@
 name: nexus-core
 on:
   push:
+    branches-ignore: ['homebrew-3d-*'] # (trial runs of nexus-homebrew)
     paths: ['engine/nexus/**', 'app/**', '.github/workflows/nexus-core.yml']
   workflow_dispatch:
 jobs:

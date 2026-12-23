@@ -332,9 +332,9 @@ int main(int argc, char** argv) {
     { // 6: a colour format NEXUS does not map: a gap naming it
         Rig r(&renderer);
         r.Setup(colours, 0.25f);
-        r.Target(0xFD, true, kW * 4); // Z8R8G8B8
+        r.Target(0xFB, true, kW * 4); // Z8R8G8B8
         r.Draw();
-        CHECK(!r.Submit(gap) && gap.find("0xFD") != std::string::npos, "unmapped format refused: %s", gap.c_str());
+        CHECK(!r.Submit(gap) && gap.find("0xFB") != std::string::npos, "unmapped format refused: %s", gap.c_str());
     }
     { // 6b: X8R8G8B8: the unused bits stay, and blending reads the target's alpha as 1 (source * 0.25 + target * destination alpha)
         Rig r(&renderer);
@@ -3606,6 +3606,30 @@ int main(int argc, char** argv) {
                 }
             }
         CHECK(bad == 0, "a rectangle from a triangle, test %u: %d pixels differ", test, bad);
+    }
+    // A target of alpha only (A8): its byte is the pixel's alpha, blended as alpha and not as colour, cleared to the
+    // clear value's alpha, written when the mask has alpha.
+    for (u32 test = 0; test < 4; ++test) {
+        Rig r(&renderer);
+        r.Setup(colours, 0.5f);
+        r.Target(0xF7, true, kW);
+        r.Put(kTarget, std::vector<u8>(kW * kH, 0x11).data(), kW * kH);
+        r.ClearValues(1.0f, 1.0f, 1.0f, 0.25f, 1.0f, 0);
+        r.Inc(0x19D0, {test == 3 ? 0x1Cu : 0x3Cu}); // CLEAR_SURFACE: red, green and blue; or all four
+        if (test == 1) { // colour would be added as it is; alpha: source x (1 - what is there) + what is there x its own alpha
+            r.Inc(0x1360, {1});
+            r.Inc(0x133C, {1, 0x8006, 0x4001, 0x4001, 0x8006, 0x4305});
+            r.Inc(0x1358, {0x4304});
+        }
+        if (test == 2) r.Inc(0x1A00, {0x0111});
+        if (test != 3) r.Draw();
+        CHECK(r.Submit(gap), "a target of alpha only: %s", gap.c_str());
+        std::vector<u8> px(kW * kH);
+        r.Get(kTarget, px.data(), px.size());
+        const float want = test == 0 ? 127.5f : test == 1 ? 255 * (0.5f * 0.75f + 0.25f * 0.25f) : test == 2 ? 63.75f : 0x11;
+        int bad = 0;
+        for (u8 p : px) bad += std::abs(p - want) > 1.5f;
+        CHECK(bad == 0, "a target of alpha only, test %u: %d pixels differ (%u, not %.1f)", test, bad, px[0], want);
     }
     // OpenGL's fixed attributes: colours, fog and texture coordinates between the programs; colours flat when
     // SET_SHADE_MODE says so.

@@ -406,7 +406,7 @@ float; the coverage depth formats; cube faces that are not square; an image type
 
 | Refused | Note |
 |---|---|
-| Depth format V8Z24 and the coverage formats as targets; colour format A8 and those with a constant in the unused bits (Z, O) | |
+| Depth format V8Z24 and the coverage formats as targets; colour formats with 15 bits and a constant in the last (Z1, O1). (A8 is kept as red since 23 Dec 2026; Z8 and O8 leave the unused byte as it is, as X8 does) | |
 | Viewports of one draw with different coordinate swizzles | |
 | (Smooth points are drawn as squares, told.) | |
 | Line loops, quads and polygons with tessellation, geometry programs or transform feedback | |

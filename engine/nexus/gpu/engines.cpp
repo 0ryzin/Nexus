@@ -628,6 +628,7 @@ private:
             for (u32 k = 0; k < 8; ++k) {
                 const u32 rt = (ct >> (4 + 3 * k)) & 7;
                 iface.color_output[k] = kKind[static_cast<int>(ColorFormat(regs_[(0x0810 + rt * 64) / 4] & 0xFF).kind)];
+                if (type == 5 && k < (ct & 0xF) && AlphaOnly(regs_[(0x0810 + rt * 64) / 4] & 0xFF)) iface.alpha_to_red |= 1u << k;
             }
             // the alpha test (SET_ALPHA_TEST, SET_ALPHA_REF, SET_ALPHA_FUNC in OpenGL or D3D numbering) is
             // carried out by the pixel program

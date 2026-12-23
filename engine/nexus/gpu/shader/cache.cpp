@@ -69,7 +69,7 @@ void HashIface(Hash& h, const StageInterface& i) {
     h.U32(u32{i.point_size_program} | u32{i.ignore_layer} << 1 | u32{i.point_origin_bottom} << 2 | u32{i.dual_source} << 3 | u32{i.clip_planes} << 8 | u32{i.position_swizzle} << 16);
     h.U32(i.color_saturate);
     h.U32(u32{i.window_width} | u32{i.window_height} << 16);
-    h.U32(u32{i.clip_z} | u32{i.color_broadcast} << 8 | u32{i.flat_colors} << 16);
+    h.U32(u32{i.clip_z} | u32{i.color_broadcast} << 8 | u32{i.flat_colors} << 16 | u32{i.alpha_to_red} << 24);
 }
 bool SameIface(const StageInterface& a, const StageInterface& b) {
     return a.vertex_input == b.vertex_input && a.color_output == b.color_output && a.cbuf_binding_base == b.cbuf_binding_base &&
@@ -82,11 +82,11 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
            a.compute_shared_bytes == b.compute_shared_bytes && std::bit_cast<u32>(a.point_size) == std::bit_cast<u32>(b.point_size) &&
            a.point_size_program == b.point_size_program && a.ignore_layer == b.ignore_layer && a.point_origin_bottom == b.point_origin_bottom &&
            a.dual_source == b.dual_source && a.clip_planes == b.clip_planes && a.position_swizzle == b.position_swizzle && a.color_saturate == b.color_saturate &&
-           a.window_width == b.window_width && a.window_height == b.window_height && a.clip_z == b.clip_z && a.color_broadcast == b.color_broadcast && a.flat_colors == b.flat_colors;
+           a.window_width == b.window_width && a.window_height == b.window_height && a.clip_z == b.clip_z && a.color_broadcast == b.color_broadcast && a.flat_colors == b.flat_colors && a.alpha_to_red == b.alpha_to_red;
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 27; // 27: OpenGL's fixed attributes, flat colours; 26: window size, near and far clipping, broadcast colour; 25: handles of several words; 24: position swizzle, colour saturation; 23: unnormalised textures, vertex id, dual source, clip planes; 22: constant buffer sizes; 21: transform feedback; 20: jump tables; 19: storage images; 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
+constexpr u32 kFormat = 28; // 28: targets of alpha only; 27: OpenGL's fixed attributes, flat colours; 26: window size, near and far clipping, broadcast colour; 25: handles of several words; 24: position swizzle, colour saturation; 23: unnormalised textures, vertex id, dual source, clip planes; 22: constant buffer sizes; 21: transform feedback; 20: jump tables; 19: storage images; 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
                             // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input; 8: integer texture handles; 9: alpha test; 10: global memory base pointers; 11: compute; 12: biased sampling outside pixel programs;
                             // 13: shared memory of exactly the declared size; 14: a sorted global memory table of any length;
                             // 15: point size for draws of points
@@ -342,7 +342,7 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             x.U32(u32{e->iface.point_size_program} | u32{e->iface.ignore_layer} << 1 | u32{e->iface.point_origin_bottom} << 2 | u32{e->iface.dual_source} << 3 | u32{e->iface.clip_planes} << 8 | u32{e->iface.position_swizzle} << 16);
             x.U32(e->iface.color_saturate);
             x.U32(u32{e->iface.window_width} | u32{e->iface.window_height} << 16);
-            x.U32(u32{e->iface.clip_z} | u32{e->iface.color_broadcast} << 8 | u32{e->iface.flat_colors} << 16);
+            x.U32(u32{e->iface.clip_z} | u32{e->iface.color_broadcast} << 8 | u32{e->iface.flat_colors} << 16 | u32{e->iface.alpha_to_red} << 24);
             x.U32(static_cast<u32>(e->guest.size()));
             x.Bytes(e->guest.data(), e->guest.size());
             x.U32(static_cast<u32>(e->spirv.size()));
@@ -498,6 +498,7 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         e->iface.clip_z = more & 3;
         e->iface.color_broadcast = static_cast<u8>(std::min(more >> 8 & 0xFF, 8u));
         e->iface.flat_colors = more >> 16 & 1;
+        e->iface.alpha_to_red = static_cast<u8>(more >> 24);
         const u32 gn = x.U32();
         if (!x.ok || gn > payload.size()) { stopped = "bad entry " + std::to_string(k); break; }
         e->guest.resize(gn);

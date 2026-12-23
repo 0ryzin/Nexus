@@ -24,7 +24,7 @@ Nothing here is linked into the NEXUS Engine or runs a game.
 - **Games packed with newer development kits, and games delivered together with an update,** can be opened by NEXUS's own engine.
   Checked with made-up archives.
 - **The first whole game runs on NEXUS's own engine: Quake** (an open-source version with the free data of LibreQuake), and with it the
-  homebrew menu. Checked by an automatic test on a software renderer; nobody has played it yet. Homebrew programs now find their own
+  homebrew menu. An automatic test plays it inside the NEXUS window on Windows and Linux, with software graphics; no person has played it yet. Homebrew programs now find their own
   folder and files (`sdmc/switch/<name>/` in the engine's folder) and can start one another. Programs that use OpenGL's older colours
   and texture coordinates draw.
 - **Mii characters of the 3DS and Wii U, and Miis that a game keeps, are converted** on NEXUS's own engine instead of stopping the game.

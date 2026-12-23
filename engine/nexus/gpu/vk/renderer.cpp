@@ -584,6 +584,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             b = VkPipelineColorBlendAttachmentState{};
             const bool no_alpha = UnusedAlpha(target.nv_format);
             b.colorWriteMask = has_pixel ? mask(i) & ~(no_alpha ? VkColorComponentFlags(VK_COLOR_COMPONENT_A_BIT) : 0) : 0;
+            if (AlphaOnly(target.nv_format)) b.colorWriteMask = b.colorWriteMask & VK_COLOR_COMPONENT_A_BIT ? VK_COLOR_COMPONENT_R_BIT : 0;
             if (!(reg(0x1360 + 4 * i) & 1) || target.integer) return {}; // (integers are not blended: OpenGL's rule)
             b.blendEnable = VK_TRUE;
             // per target: 0x1E00 + 32 j (separate alpha, colour op/src/dst, alpha op/src/dst); otherwise the common state
@@ -604,6 +605,17 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
                     if (*x == VK_BLEND_FACTOR_DST_ALPHA) *x = VK_BLEND_FACTOR_ONE;
                     else if (*x == VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA || *x == VK_BLEND_FACTOR_SRC_ALPHA_SATURATE) *x = VK_BLEND_FACTOR_ZERO;
                 }
+            if (AlphaOnly(target.nv_format)) { // red is blended as alpha is
+                auto red = [](VkBlendFactor f) {
+                    return f == VK_BLEND_FACTOR_DST_ALPHA ? VK_BLEND_FACTOR_DST_COLOR : f == VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA ? VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR
+                         : f == VK_BLEND_FACTOR_CONSTANT_COLOR ? VK_BLEND_FACTOR_CONSTANT_ALPHA : f == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR ? VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA
+                         : f == VK_BLEND_FACTOR_SRC1_COLOR ? VK_BLEND_FACTOR_SRC1_ALPHA : f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR ? VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA
+                         : f == VK_BLEND_FACTOR_SRC_ALPHA_SATURATE ? VK_BLEND_FACTOR_ONE : f; // (the source's red is its alpha)
+                };
+                b.colorBlendOp = b.alphaBlendOp;
+                b.srcColorBlendFactor = red(b.srcAlphaBlendFactor);
+                b.dstColorBlendFactor = red(b.dstAlphaBlendFactor);
+            }
             if (Src1(b.srcColorBlendFactor) || Src1(b.dstColorBlendFactor) || Src1(b.srcAlphaBlendFactor) || Src1(b.dstAlphaBlendFactor)) { // the pixel program's second colour
                 if (!caps.dual_source_blend) return "dual-source blending (the Vulkan device has no dualSrcBlend)";
                 if (count > 1) return "dual-source blending with several colour targets (Vulkan guarantees one)";
@@ -1473,7 +1485,10 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
         part.kind = nk == NumKind::Sint ? SampleKind::Sint : nk == NumKind::Uint ? SampleKind::Uint : SampleKind::Float;
         VkClearAttachment a{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
         for (int i = 0; i < 4; ++i) a.clearValue.color.uint32[i] = part.color[i] = reg(0x0D80 + 4 * i);
-        if (rgba == 0xF || (rgba == 7 && UnusedAlpha(c0.nv_format))) atts.push_back(a);
+        if (AlphaOnly(c0.nv_format)) {
+            a.clearValue.color.uint32[0] = part.color[0] = reg(0x0D8C);
+            if (rgba & 8) atts.push_back(a);
+        } else if (rgba == 0xF || (rgba == 7 && UnusedAlpha(c0.nv_format))) atts.push_back(a);
         else part.color_mask = rgba; // R 0, G 1, B 2, A 3, as Vulkan's
     }
     if (want_depth) {
