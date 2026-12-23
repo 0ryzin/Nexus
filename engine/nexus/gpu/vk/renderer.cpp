@@ -583,6 +583,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         auto state = [&](u32 i, VkPipelineColorBlendAttachmentState& b) -> std::string {
             b = VkPipelineColorBlendAttachmentState{};
             const bool no_alpha = UnusedAlpha(target.nv_format);
+            if (target.nv_format == 0xFD || target.nv_format == 0xFE) notices.push_back("the constant in a colour target's unused byte (Z8, O8) is not written");
             b.colorWriteMask = has_pixel ? mask(i) & ~(no_alpha ? VkColorComponentFlags(VK_COLOR_COMPONENT_A_BIT) : 0) : 0;
             if (AlphaOnly(target.nv_format)) b.colorWriteMask = b.colorWriteMask & VK_COLOR_COMPONENT_A_BIT ? VK_COLOR_COMPONENT_R_BIT : 0;
             if (!(reg(0x1360 + 4 * i) & 1) || target.integer) return {}; // (integers are not blended: OpenGL's rule)
