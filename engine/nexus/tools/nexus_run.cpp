@@ -38,18 +38,20 @@ namespace {
 // (BGRA_8888); NvLayout 1 (pitch) and 3 (block-linear, the buffer's block height). Others are
 // reported and skipped.
 void WriteFrame(const std::string& dir, const nexus::horizon::PresentedFrame& f) {
-    if ((f.format != 1 && f.format != 2 && f.format != 5) || (f.layout != 1 && f.layout != 3) || f.Data().empty()) {
+    if ((f.format != 1 && f.format != 2 && f.format != 4 && f.format != 5) || (f.layout != 1 && f.layout != 3) || f.Data().empty()) {
         std::fprintf(stderr, "nexus_run: frame %llu not written (format %u, layout %u)\n", (unsigned long long)f.frame, f.format, f.layout);
         return;
     }
-    const nexus::gpu::BlockLinear bl{f.pitch ? f.pitch : f.width * 4, f.height, 1, f.block_height_log2, 0};
+    const nexus::u32 bpp = f.format == 4 ? 2 : 4; // (4: RGB_565)
+    const nexus::gpu::BlockLinear bl{f.pitch ? f.pitch : f.width * bpp, f.height, 1, f.block_height_log2, 0};
     std::string out = "P6\n" + std::to_string(f.width) + " " + std::to_string(f.height) + "\n255\n";
     for (nexus::u32 y = 0; y < f.height; ++y)
         for (nexus::u32 x = 0; x < f.width; ++x) {
-            const nexus::u64 o = f.layout == 3 ? bl.Offset(x * 4, y) : nexus::u64{y} * f.pitch + x * 4;
-            if (o + 4 > f.Data().size()) { out.append(3, '\0'); continue; }
+            const nexus::u64 o = f.layout == 3 ? bl.Offset(x * bpp, y) : nexus::u64{y} * f.pitch + x * bpp;
+            if (o + bpp > f.Data().size()) { out.append(3, '\0'); continue; }
             const nexus::u8* p = &f.Data()[o];
-            if (f.format == 5) { out += char(p[2]); out += char(p[1]); out += char(p[0]); }
+            if (f.format == 4) { const nexus::u32 v = p[0] | p[1] << 8; out += char(v >> 11 << 3); out += char((v >> 5 & 63) << 2); out += char((v & 31) << 3); }
+            else if (f.format == 5) { out += char(p[2]); out += char(p[1]); out += char(p[0]); }
             else { out += char(p[0]); out += char(p[1]); out += char(p[2]); }
         }
     const std::string path = dir + "/frame_" + std::to_string(f.frame) + ".ppm";
@@ -61,11 +63,13 @@ void WriteFrame(const std::string& dir, const nexus::horizon::PresentedFrame& f)
 int main(int argc, char** argv) {
     bool aarch32 = false;
     if (argc < 2) {
-        std::fprintf(stderr, "usage: nexus_run <file.nro | exefs-dir | file.nca/.nsp/.xci> [--keys F] [--title-keys F] [--extra UPDATE-OR-ADDON]... [--firmware DIR] [--sd DIR] [--saves DIR] [--trace] [--stats] [--seed N] [--max-instructions N] [--aarch32] [--jit] [--core-threads] [--gpu-thread] [--keep-going] [--vulkan] [--frames DIR] [--window]\n");
+        std::fprintf(stderr, "usage: nexus_run <file.nro | exefs-dir | file.nca/.nsp/.xci> [--keys F] [--title-keys F] [--extra UPDATE-OR-ADDON]... [--firmware DIR] [--sd DIR] [--saves DIR] [--trace] [--stats] [--seed N] [--max-instructions N] [--aarch32] [--jit] [--core-threads] [--gpu-thread] [--keep-going] [--vulkan] [--frames DIR] [--frame-every N] [--press BUTTONS@FRAME]... [--window]\n");
         return 2;
     }
     bool trace = false, stats = false, vulkan = false, show = false;
     std::string frames_dir;
+    unsigned long long every = 1, shown = 0;
+    std::vector<std::pair<nexus::u64, unsigned long long>> presses; // held for 12 frames each
     std::string keys_path, title_keys_path, firmware_dir;
     std::vector<std::string> extra_paths;
     nexus::runtime::LaunchOptions opt;
@@ -88,6 +92,12 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--firmware") && i + 1 < argc) firmware_dir = argv[++i];
         else if (!std::strcmp(argv[i], "--vulkan")) vulkan = true;
         else if (!std::strcmp(argv[i], "--frames") && i + 1 < argc) frames_dir = argv[++i];
+        else if (!std::strcmp(argv[i], "--frame-every") && i + 1 < argc) every = std::max(1ull, std::strtoull(argv[++i], nullptr, 0));
+        else if (!std::strcmp(argv[i], "--press") && i + 1 < argc) {
+            char* at = nullptr;
+            const nexus::u64 buttons = std::strtoull(argv[++i], &at, 0);
+            presses.emplace_back(buttons, *at == '@' ? std::strtoull(at + 1, nullptr, 0) : 0);
+        }
         else if (!std::strcmp(argv[i], "--window")) show = true;
     }
     // With a host thread for each core, what waits by spinning counts for as long as the other threads take.
@@ -135,9 +145,15 @@ int main(int argc, char** argv) {
         opt.audio = std::make_shared<nexus::audio::AudioCore>(std::move(sink));
     }
     if (!frames_dir.empty()) std::filesystem::create_directories(frames_dir);
-    if (!frames_dir.empty() || show) {
-        opt.present = [frames_dir, &presenter, &renderer, &window](const nexus::horizon::PresentedFrame& f) {
-            if (!frames_dir.empty()) WriteFrame(frames_dir, f);
+    if (!presses.empty()) opt.input = [&presses, &shown](nexus::u64& buttons, nexus::i32 sticks[4]) {
+        buttons = 0;
+        for (int k = 0; k < 4; ++k) sticks[k] = 0;
+        for (const auto& [b, at] : presses) if (shown >= at && shown < at + 12) buttons |= b;
+    };
+    if (!frames_dir.empty() || show || !presses.empty()) {
+        opt.present = [frames_dir, every, &shown, &presenter, &renderer, &window](const nexus::horizon::PresentedFrame& f) {
+            if (!frames_dir.empty() && shown % every == 0) WriteFrame(frames_dir, f);
+            ++shown;
             if (!presenter) return;
             static std::string last;
             if (std::string e = presenter->Present(nexus::horizon::ForDisplay(f, renderer.get())); !e.empty() && e != last) { std::fprintf(stderr, "nexus_run: %s\n", e.c_str()); last = e; }

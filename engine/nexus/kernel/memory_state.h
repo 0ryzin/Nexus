@@ -5,7 +5,8 @@
 //
 // The kernel keeps each page's state and attributes in the AddressSpace page tag, so svcQueryMemory
 // answers from the same map the CPU uses:
-//   tag bits 27-0  MemoryState (bits 7-0 are the MemoryType; bits 27-8 the documented flags)
+//   tag bits 26-0  MemoryState (bits 7-0 are the MemoryType; bits 26-8 the documented flags)
+//   tag bit  27    MemoryAttribute bit 4 (PermissionLocked)
 //   tag bits 31-28 MemoryAttribute bits 3-0 (Locked, IpcLocked, DeviceShared, Uncached)
 #pragma once
 #include "common/types.h"
@@ -29,25 +30,29 @@ constexpr u32 Transfered = 0x015C3C0D;
 constexpr u32 SharedTransfered = 0x005C380E;
 constexpr u32 SharedCode = 0x0040380F;
 constexpr u32 Inaccessible = 0x00000010;
+constexpr u32 GeneratedCode = 0x04402214;
+constexpr u32 CodeOut = 0x04402015;
 
 // MemoryState flag bits
 constexpr u32 FlagCanReprotect = 1u << 8;
 constexpr u32 FlagCanAlias = 1u << 15;
 constexpr u32 FlagCanTransfer = 1u << 17;
 constexpr u32 FlagCanChangeAttribute = 1u << 24;
+constexpr u32 FlagCanCodeMemory = 1u << 25;
 
 // MemoryAttribute bits
 constexpr u32 AttrLocked = 1u << 0;
 constexpr u32 AttrIpcLocked = 1u << 1;
 constexpr u32 AttrDeviceShared = 1u << 2;
 constexpr u32 AttrUncached = 1u << 3;
+constexpr u32 AttrPermissionLocked = 1u << 4;
 
 // MemoryPermission bits (guest encoding: R 1, W 2, X 4; the same as mem::Perm)
 constexpr u32 PermDontCare = 1u << 28;
 
-constexpr u32 TagOf(u32 state, u32 attr) { return (state & 0x0FFFFFFF) | ((attr & 0xF) << 28); }
-constexpr u32 StateOf(u32 tag) { return tag & 0x0FFFFFFF; }
-constexpr u32 AttrOf(u32 tag) { return tag >> 28; }
+constexpr u32 TagOf(u32 state, u32 attr) { return (state & 0x07FFFFFF) | ((attr & 0x10) << 23) | ((attr & 0xF) << 28); }
+constexpr u32 StateOf(u32 tag) { return tag & 0x07FFFFFF; }
+constexpr u32 AttrOf(u32 tag) { return tag >> 28 | ((tag >> 23) & 0x10); }
 
 // arch::MemoryInfo as svcQueryMemory writes it (0x28 bytes).
 struct MemoryInfo {

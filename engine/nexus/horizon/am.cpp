@@ -168,7 +168,7 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
         s->On(67, Returns<u8>(0)); // IsIlluminanceAvailable
         s->On(66, Returns<float>(0.0f));
         s->On(71, [](CmifContext& c) { c.Out<u32>(0); c.Out<float>(0.0f); return kReplied; }); // GetCurrentIlluminanceEx
-        s->On(9, GivesEvent(st->never));
+        s->On(9, GivesEvent(st->ready)); // GetLibraryAppletLaunchableEvent: at any time (libnx waits for it before each one)
         s->On(44, [st](CmifContext& c) { const u64 layer = st->create_layer(); c.Out<u64>(layer); c.Out<u64>(st->create_layer()); return kReplied; }); // CreateManagedDisplaySeparableLayer -> the picture's, the recording's
         s->On(45, Ack()); // SetManagedDisplayLayerSeparationMode
         s->On(46, Ack()); // SetRecordingLayerCompositionEnabled

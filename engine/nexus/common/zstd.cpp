@@ -619,7 +619,8 @@ std::string ZstdDecompress(std::span<const u8> in, u8* out, size_t out_size) {
                 done += static_cast<size_t>(n);
             } else {
                 if (b.size > out_size - done) return "zstd: output larger than expected";
-                if (b.type == 0) std::memcpy(out + done, in.data() + at, b.size);
+                if (!b.size) {}
+                else if (b.type == 0) std::memcpy(out + done, in.data() + at, b.size);
                 else std::memset(out + done, in[at], b.size);
                 done += b.size;
             }

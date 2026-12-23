@@ -28,6 +28,11 @@ public:
             // switchbrew, so NEXUS reports the situation instead of inventing one.
             if (!registered_) return c.Gap("GetServiceHandle(\"" + name + "\") before RegisterClient");
             auto f = c.kernel.FindService(name);
+            if (!f && c.client.homebrew) { // it runs with a game's rights, and most programs go on without the system's services
+                c.kernel.Notice("this program asks for the service \"" + name + "\", which NEXUS does not have; it is told that it may not use it");
+                c.result = kernel::Result{21, 8}; // not allowed
+                return kernel::HandlerStatus::Replied;
+            }
             if (!f) return c.Gap("service \"" + name + "\" is not implemented in NEXUS");
             c.out_objects.push_back(f());
             c.kernel.Trace("sm: handed out a session to \"" + name + "\"");
@@ -73,8 +78,7 @@ void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg) {
     for (const char* name : {"nvdrv", "nvdrv:a"})
         k.RegisterService(name, [nv, n = std::string(name)] { return MakeNvdrv(n, nv); });
     auto vi = MakeViState(cfg, gpu);
-    // vi:s and vi:m (system and manager display services) are not implemented, so they are not offered
-    k.RegisterService("vi:u", [vi] { return MakeVi("vi:u", vi); });
+    for (const char* name : {"vi:u", "vi:s", "vi:m"}) k.RegisterService(name, [vi, n = std::string(name)] { return MakeVi(n, vi); });
     // am keeps one state per kernel (one application): every session to appletOE sees it; its
     // CreateManagedDisplayLayer makes the layer vi's OpenLayer then opens
     auto am = MakeAppletOE(cfg, [vi] { return ViCreateManagedLayer(vi); });

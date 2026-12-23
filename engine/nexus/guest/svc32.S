@@ -145,6 +145,15 @@ SVC_PLAIN svcUnmapPhysicalMemory, 0x2D
 SVC_PLAIN svcSetThreadActivity, 0x32
 SVC_PLAIN svcGetThreadContext3, 0x33
 SVC_PLAIN svcMapTransferMemory, 0x51
+SVC_OUT_R1 svcCreateCodeMemory, 0x4B
+FN svcControlCodeMemory              @ (handle, operation, addr, size, perm: [sp]) -> R2+R3 addr, R4+R5 size, R6 perm
+    push    {r4, r5, r6, lr}
+    mov     r4, r3
+    mov     r3, #0
+    mov     r5, #0
+    ldr     r6, [sp, #16]
+    svc     0x4C
+    pop     {r4, r5, r6, pc}
 SVC_PLAIN svcUnmapTransferMemory, 0x52
 .macro SVC_OUT64 name, id               @ (u64* out, R1, R2) -> out R1+R2
 FN \name

@@ -79,8 +79,19 @@ static void Sessions(void) {
     tipcDispatch(&sm, 0, .in_send_pid = true);
     Handle h = 0;
     u64 name = 0;
+    // the manager's service, which homebrew asks for first (libnx's viInitialize): 2 GetDisplayService(1) with its sub-services
     memcpy(&name, "vi:m", 4);
-    CHECK(tipcDispatchIn(&sm, 1, name, .out_handle_attrs = { SfOutHandleAttr_HipcMove }, .out_handles = &h) == NV_GAP, "vi:m is not offered (a gap)");
+    Service vim, mads, relay, sys, man, indirect;
+    const u32 manager = 1;
+    CHECK(tipcDispatchIn(&sm, 1, name, .out_handle_attrs = { SfOutHandleAttr_HipcMove }, .out_handles = &h) == 0, "vi:m from sm:");
+    serviceCreate(&vim, h);
+    CHECK(serviceDispatchIn(&vim, 2, manager, .out_num_objects = 1, .out_objects = &mads) == 0 && session(&mads, 100, &relay) == 0 && session(&mads, 101, &sys) == 0 &&
+          session(&mads, 102, &man) == 0 && session(&mads, 103, &indirect) == 0, "vi:m: the system's and the manager's display services");
+    const u64 display1 = 1;
+    struct { s32 w, h; } logical = {0, 0};
+    s64 zmax = 0;
+    CHECK(serviceDispatchInOut(&sys, 1203, display1, logical) == 0 && logical.w == 1280 && logical.h == 720 && serviceDispatchInOut(&sys, 1202, display1, zmax) == 0 && zmax > 0, "their view of the display");
+    serviceClose(&indirect); serviceClose(&man); serviceClose(&sys); serviceClose(&relay); serviceClose(&mads); serviceClose(&vim);
     memcpy(&name, "vi:u", 4);
     CHECK(tipcDispatchIn(&sm, 1, name, .out_handle_attrs = { SfOutHandleAttr_HipcMove }, .out_handles = &h) == 0, "vi:u from sm:");
     serviceCreate(&g_vi, h);
@@ -200,6 +211,7 @@ static void Queue(s32 binder_id, Handle vsync) {
     CHECK(bqQueueBuffer(&b, 1, &qin, &out) == 0 && out.numPendingBuffers == 2, "QUEUE slot 1: two pending");
     CHECK(bqDequeueBuffer(&b, true, W, H, PIXEL_FORMAT_RGBA_8888, gb[0].usage, &slot, &fence) == BINDER_ERR(WouldBlock), "asynchronous DEQUEUE with none free: WOULD_BLOCK");
     CHECK(bqDequeueBuffer(&b, false, W, H, PIXEL_FORMAT_RGBA_8888, gb[0].usage, &slot, &fence) == BINDER_ERR(WouldBlock), "synchronous DEQUEUE too");
+    CHECK(!nx_event_signaled(release.revent), "with none free the event is reset (libnx waits for it and does not reset it itself)");
     CHECK(bqQuery(&b, 9, &v) == 0 && v == 1 && bqQuery(&b, 3, &v) == 0 && v == 0, "QUERY: two pictures wait");
 
     const u64 f0 = nx_frame_count();

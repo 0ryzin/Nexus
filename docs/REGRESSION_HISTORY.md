@@ -1033,6 +1033,27 @@ guard is now 20 thousand million with a host thread per core; the test's time li
 3. **Tested:** guest programs `kernel_test` (72 checks) and `smp_test` (20), interpreter and JIT; shader tests.
 4. **Recognise it:** the log names the call or the shader instruction as not supported.
 
+## Independent engine (engine/nexus): programs built with the console's homebrew library (23 Dec 2026)
+1. **How it was found:** 45 of the example programs of libnx (devkitPro's `switch-examples`, commit 6697868), which NEXUS did not
+   write, were built with a libnx compiled by clang and run. At first none got past its start. The project's own guest
+   programs had passed, because they avoided what NEXUS lacked.
+2. **Problems and fixes:**
+   - `CNTPCT_EL0`, the tick counter that programs read for the time, was not implemented (only `CNTVCT_EL0`): almost any game
+     would have stopped. `cpu/a64_interp.cpp`, `cpu/a32_interp.cpp`.
+   - `svcSetMemoryAttribute` with the permission lock, which libnx's start-up code uses: `kernel/svc_impl.cpp`.
+   - An nvmap ALLOC whose alignment was larger than the address's was refused; it is the device's alignment. `horizon/nvdrv.cpp`.
+   - The display's buffer event stayed set with no buffer free, so a program waited by spinning. `horizon/vi.cpp` (`NoneFree`).
+   - The memory a program lends to the graphics service was never given back, so libnx waited for ever when it closed. `horizon/nvdrv.cpp`.
+   - The event that says a library applet may be opened was never set: keyboard, error and web dialogs hung. `horizon/am.cpp`.
+   - `vi:m` and `vi:s` (homebrew asks for them first), code memory (`svcCreateCodeMemory`), an NRO's own RomFS and control data were missing.
+   - Homebrew that asks for a system service NEXUS lacks is told that it may not use it, as a game would be, instead of being stopped.
+3. **Also:** guest memory was filled with zeros by hand, so a game's whole heap (up to 3.4 GB) took room in the computer's memory at
+   once; the system's own zeroed memory is used now (`common/host_alloc.h`). `svcQueryMemory` walked every page of the heap; it
+   skips 2 MB at a time (`memory/address_space.cpp`).
+4. **Tested:** 43 of the 45 run to their normal end (software only). `exception-handler` crashes on purpose (user exception handlers are not
+   implemented). `barrier` waits for ever through a mistake of its own (it closes a fifth thread that it did not make).
+   `simplegfx_moviemaker` needs the video recorder (missing). Regression checks: `test_vi.c`, `test_nv.c`, `test_services.c`, `guest/kernel_test.c`.
+
 ## Independent engine (engine/nexus): archives of newer SDKs and of games delivered with their update (23 Dec 2026)
 1. **Problem (found by reading, not reported):** a section with hash kind 5 or 6 or encryption kind 5 or 6, or a sparse one, was
    refused, so such a game could not start.

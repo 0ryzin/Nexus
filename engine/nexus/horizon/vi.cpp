@@ -148,6 +148,12 @@ struct ViState {
         s.released_at = ++l.release_seq;
         kernel->SignalEvent(*l.released);
     }
+    // The event says that a buffer can be had: libnx waits for it without resetting it, so it is reset here
+    // with the last one gone.
+    void NoneFree(Layer& l) {
+        for (const Slot& s : l.slots) if (s.state == Slot::Free && s.buffer.present) return;
+        l.released->signaled = false;
+    }
     // Takes a slot away from the queue and the display, which keeps its last picture.
     static void Forget(Layer& l, int slot) {
         std::erase(l.queued, slot);
@@ -342,6 +348,7 @@ bool Transact(ViState& vi, Layer& l, u32 code, const std::vector<u8>& in, std::v
         for (int i = 0; i < kSlots; ++i)
             if (l.slots[i].state == Slot::Free && l.slots[i].buffer.present && (best < 0 || l.slots[i].released_at < l.slots[best].released_at)) best = i;
         if (best < 0) {
+            vi.NoneFree(l);
             w.I32(-1); w.I32(0); w.I32(kWouldBlock);
             break;
         }
@@ -349,6 +356,7 @@ bool Transact(ViState& vi, Layer& l, u32 code, const std::vector<u8>& in, std::v
         if ((width && width != b.width) || (height && height != b.height))
             return fail("DEQUEUE_BUFFER of a different size than the preallocated buffer (reallocation)");
         l.slots[best].state = Slot::Dequeued;
+        vi.NoneFree(l);
         w.I32(best);
         w.I32(1);
         u8 fence[0x24] = {}; // the display does not write buffers, so a released buffer needs no wait
@@ -522,6 +530,94 @@ private:
     std::shared_ptr<ViState> s_;
 };
 
+HandlerStatus WriteWindow(CmifContext& c, Layer& l, bool stray) {
+    const auto w = NativeWindow(l.binder, c.client_pid);
+    size_t n = 0;
+    if (!c.WriteOutBuffer(0, w.data(), w.size(), &n) || n != w.size()) return c.Gap("the native window does not fit the client's buffer");
+    l.open = true;
+    if (stray) c.Out<u64>(l.id);
+    c.Out<u64>(w.size());
+    return kReplied;
+}
+HandlerStatus CreateStrayLayer(CmifContext& c, ViState& s) { // (flags, display id) + B buffer -> layer id, native window size
+    u32 flags = 0;
+    u64 display = 0;
+    if (!c.In(0, flags) || !c.In(8, display) || !s.displays.count(display)) return c.Gap("CreateStrayLayer arguments");
+    return WriteWindow(c, s.layers[s.CreateLayer(true, display)], true);
+}
+
+// ---------------- ISystemDisplayService, IManagerDisplayService ----------------
+// Offered to programs that ask for vi:s or vi:m, as homebrew does. NEXUS shows one layer over the whole
+// display, so a layer's place, size and order are taken and told when they would change the picture.
+class SystemDisplay final : public kernel::ServiceObject {
+public:
+    explicit SystemDisplay(std::shared_ptr<ViState> s) : s_(std::move(s)) {}
+    const char* Name() const override { return "vi:ISystemDisplayService"; }
+    HandlerStatus Dispatch(CmifContext& c) override {
+        if (!s_->pending_gap.empty()) return c.Gap(s_->pending_gap);
+        u64 id = 0;
+        switch (c.command) {
+        case 1200: c.Out<i64>(0); return kReplied;   // GetZOrderCountMin(display)
+        case 1202: c.Out<i64>(255); return kReplied; // GetZOrderCountMax
+        case 1203: c.Out<i32>(1280); c.Out<i32>(720); return kReplied; // GetDisplayLogicalResolution
+        case 1204: { // SetDisplayMagnification(x, y, width, height, display)
+            i32 r[4] = {};
+            for (u32 k = 0; k < 4; ++k) c.In(4 * k, r[k]);
+            if (r[0] || r[1] || r[2] != 1280 || r[3] != 720) c.kernel.Notice("a magnified part of the display: the whole is shown");
+            return kReplied;
+        }
+        case 2201: { // SetLayerPosition(f32 x, f32 y, layer)
+            float x = 0, y = 0;
+            if (!c.In(0, x) || !c.In(4, y) || !c.In(8, id) || !s_->layers.count(id)) return c.Gap("SetLayerPosition arguments");
+            if (x != 0 || y != 0) c.kernel.Notice("a layer beside the display's corner: it is shown over the whole display");
+            return kReplied;
+        }
+        case 2203: { // SetLayerSize(layer, s64 width, s64 height)
+            i64 w = 0, h = 0;
+            if (!c.In(0, id) || !c.In(8, w) || !c.In(16, h) || !s_->layers.count(id)) return c.Gap("SetLayerSize arguments");
+            if (w * 9 != h * 16 || w < 1280) c.kernel.Notice("a layer smaller than the display: it is shown over the whole display");
+            return kReplied;
+        }
+        case 2204: c.Out<i64>(0); return kReplied; // GetLayerZ
+        case 2205: return kReplied; // SetLayerZ: there is one
+        case 2207: { // SetLayerVisibility(bool, layer)
+            u8 on = 1;
+            c.In(0, on);
+            if (!on) c.kernel.Notice("a hidden layer: it stays visible");
+            return kReplied;
+        }
+        case 2010: { // CreateManagedLayer(flags, display id, aruid) -> layer id
+            u64 display = 0;
+            if (!c.In(8, display) || !s_->displays.count(display)) return c.Gap("CreateManagedLayer arguments");
+            c.Out<u64>(s_->CreateLayer(false, display));
+            return kReplied;
+        }
+        case 2011: // DestroyManagedLayer(layer id)
+            if (!c.In(0, id) || !s_->layers.count(id) || s_->layers[id].stray) return c.Gap("DestroyManagedLayer of a layer that is not one");
+            s_->layers.erase(id);
+            return kReplied;
+        case 2012: case 2312: return CreateStrayLayer(c, *s_);
+        case 4201: { // SetDisplayAlpha(f32, display)
+            float a = 1;
+            c.In(0, a);
+            if (a != 1) c.kernel.Notice("a display alpha: the picture stays opaque");
+            return kReplied;
+        }
+        case 4205: { // SetContentVisibility(bool)
+            u8 on = 1;
+            c.In(0, on);
+            if (!on) c.kernel.Notice("the display's content hidden: it stays visible");
+            return kReplied;
+        }
+        case 6000: return kReplied; // AddToLayerStack(stack, layer): screenshots, recordings and the display show the same
+        default: return HandlerStatus::NotImplemented;
+        }
+    }
+
+private:
+    std::shared_ptr<ViState> s_;
+};
+
 // ---------------- IApplicationDisplayService ----------------
 class DisplayService final : public kernel::ServiceObject {
 public:
@@ -531,9 +627,11 @@ public:
         if (!s_->pending_gap.empty()) return c.Gap(s_->pending_gap);
         switch (c.command) {
         case 100: c.out_objects.push_back(std::make_shared<BinderDriver>(s_)); return kReplied;
-        case 101: case 102: case 103:
-            if (privilege_ == 0) { c.result = kViNotAvailable; return kReplied; }
-            return c.Gap("vi system/manager sub-services (vi:s, vi:m)");
+        case 101: case 102: case 103: // the system's and the manager's display services, the relay for indirect layers
+            if (privilege_ < (c.command == 102 ? 2 : 1)) { c.result = kViNotAvailable; return kReplied; }
+            if (c.command == 103) c.out_objects.push_back(std::make_shared<BinderDriver>(s_));
+            else c.out_objects.push_back(std::make_shared<SystemDisplay>(s_));
+            return kReplied;
         case 1010: case 1011: { // OpenDisplay(DisplayName[0x40]) / OpenDefaultDisplay -> display id
             std::string name = "Default";
             if (c.command == 1010) {
@@ -575,13 +673,7 @@ public:
             it->second.open = false;
             return kReplied;
         }
-        case 2030: { // CreateStrayLayer(flags, display id) + B buffer -> layer id, native window size
-            u32 flags = 0;
-            u64 display = 0;
-            if (!c.In(0, flags) || !c.In(8, display) || !s_->displays.count(display)) return c.Gap("CreateStrayLayer arguments");
-            const u64 id = s_->CreateLayer(true, display);
-            return WriteWindow(c, s_->layers[id], true);
-        }
+        case 2030: return CreateStrayLayer(c, *s_);
         case 2031: { // DestroyStrayLayer(layer id)
             u64 layer = 0;
             auto it = c.In(0, layer) ? s_->layers.find(layer) : s_->layers.end();
@@ -635,17 +727,8 @@ public:
     }
 
 private:
-    HandlerStatus WriteWindow(CmifContext& c, Layer& l, bool stray) {
-        const auto w = NativeWindow(l.binder, c.client_pid);
-        size_t n = 0;
-        if (!c.WriteOutBuffer(0, w.data(), w.size(), &n) || n != w.size()) return c.Gap("the native window does not fit the client's buffer");
-        l.open = true;
-        if (stray) c.Out<u64>(l.id);
-        c.Out<u64>(w.size());
-        return kReplied;
-    }
     std::shared_ptr<ViState> s_;
-    int privilege_;
+    int privilege_; // 0 an application's, 1 the system's, 2 the manager's
 };
 
 // vi:u (command 0), vi:s (1), vi:m (2): GetDisplayService(u32 privilege).

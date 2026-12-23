@@ -70,6 +70,8 @@ SVC_PLAIN svcSetThreadActivity, 0x32
 SVC_PLAIN svcSetThreadCoreMask, 0x0F
 SVC_PLAIN svcGetThreadContext3, 0x33
 SVC_PLAIN svcMapTransferMemory, 0x51
+SVC_OUT1  svcCreateCodeMemory, 0x4B, "str w1,"
+SVC_PLAIN svcControlCodeMemory, 0x4C
 SVC_PLAIN svcUnmapTransferMemory, 0x52
 SVC_OUT1  svcGetResourceLimitLimitValue, 0x30, "str x1,"
 SVC_OUT1  svcGetResourceLimitCurrentValue, 0x31, "str x1,"

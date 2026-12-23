@@ -63,6 +63,8 @@ Result svcSetThreadCoreMask(Handle h, s32 core, u64 mask); // (AArch64 programs 
 Result svcGetThreadCoreMask(s32* core, u64* mask, Handle h); // (the same)
 Result svcSetThreadActivity(Handle h, u32 paused);
 Result svcGetThreadContext3(void* context, Handle h); // 0x320 bytes
+Result svcCreateCodeMemory(Handle* out, uptr addr, uptr size);
+Result svcControlCodeMemory(Handle h, u32 op, uptr addr, uptr size, u32 perm);
 Result svcMapTransferMemory(Handle h, uptr addr, uptr size, u32 perm);
 Result svcUnmapTransferMemory(Handle h, uptr addr, uptr size);
 Result svcSendSyncRequestWithUserBuffer(void* buffer, uptr size, Handle session);

@@ -346,7 +346,7 @@ void nx_main(Handle self) {
     check(map_errors == 0, "300 mappings come and go while three cores write", map_errors, 0);
 
     u64 last = 0, back = 0;
-    for (u32 i = 0; i < 1000; ++i) { u64 t; __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t)); if (t < last) ++back; last = t; const u64 s = svcGetSystemTick(); if (s < last) ++back; last = s; }
+    for (u32 i = 0; i < 1000; ++i) { u64 t; __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t)); if (t < last) ++back; last = t; __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(t)); if (t < last) ++back; last = t; const u64 s = svcGetSystemTick(); if (s < last) ++back; last = s; }
     check(back == 0, "time does not go back", back, 0);
 
     put("NEXUS-GUEST-TEST passed="); put_dec(passed); put(" failed="); put_dec(failed);

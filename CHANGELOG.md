@@ -23,6 +23,9 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   stopping it. Found by reading; checked with test programs only.
 - **Games packed with newer development kits, and games delivered together with an update,** can be opened by NEXUS's own engine.
   Checked with made-up archives.
+- **Homebrew made with the usual toolkit runs on NEXUS's own engine.** The toolkit's own example programs stopped at once before; 43 of 45
+  tried now run to their end. The same faults would have stopped nearly every game. Checked on a software renderer.
+- **A game no longer takes all of its memory from the computer at the start** on NEXUS's own engine, only what it uses.
 - **NEXUS's own engine opens NSP, NSZ, XCI, XCZ, NUP, NCA, NSO and NRO files**, with updates and add-ons, from the NEXUS library.
   Compressed games are unpacked while they load, with the progress on the loading screen. Checked with made-up games only;
   most games in NUP packages are for Switch 2, which this engine does not emulate.

@@ -199,6 +199,9 @@ private:
     struct Node;
 
     Page* Lookup(u64 pn) const;       // nullptr if its leaf does not exist
+    Node* Leaf(u64 pn) const;         // the node that holds the page; null if it does not exist
+    void Changed(u64 pn, u64 count);  // the permission or tag of these pages was written: what their leaves know is out of date
+    static bool Uniform(const Node& leaf); // every page mapped, with one permission and tag
     void SetPage(u64 pn, Page p);     // creates nodes as needed
     void ClearPage(u64 pn);           // clears the page, prunes empty nodes
     bool NextMappedIn(const Node* n, unsigned level, u64 base, u64 from, u64& out) const;

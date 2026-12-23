@@ -63,8 +63,6 @@ struct NvState {
     bool thread = false; // the GPU's work runs on a thread of its own (HostConfig::gpu_thread)
     kernel::Kernel* kernel = nullptr;
     CtrlEvent events[kEventSlots];
-    std::shared_ptr<kernel::TransferMemory> transfer_memory;
-    u32 transfer_memory_size = 0;
     bool initialized = false;
     bool firmware_margin = false;
     struct Zbc { u32 color_ds[4], color_l2[4], depth, format, type; };
@@ -144,7 +142,7 @@ public:
             if (align & (align - 1)) return NvBadValue;
             const u64 addr = io.Get<u64>(0x18);
             if (addr == 0) return Gap(io, "nvmap ALLOC without a CPU address (memory from the transfer memory)");
-            if (addr % align) return NvBadValue;
+            if (addr & 0xFFF) return NvBadValue; // (the alignment asked for is the device's, not this address's: libnx's frame buffer gives a page's)
             o.heap = io.Get<u32>(4);
             o.flags = io.Get<u32>(8);
             o.align = align;
@@ -843,8 +841,7 @@ public:
             auto tm = std::dynamic_pointer_cast<kernel::TransferMemory>(c.in_copy[1]);
             if (!tm || c.in_copy[0]->type() != kernel::ObjectType::Process) return c.Gap("nvdrv Initialize: handles are not a process and a transfer memory");
             if (tm->size < size) return c.Gap("nvdrv Initialize: transfer memory smaller than the size given");
-            s_->transfer_memory = tm;
-            s_->transfer_memory_size = size;
+            lent_ = tm; // until the program closes its sessions: libnx waits for that before it goes on
             s_->initialized = true;
             c.Out<u32>(NvSuccess);
             return HandlerStatus::Replied;
@@ -958,6 +955,7 @@ private:
     std::string name_;
     std::shared_ptr<NvState> s_;
     std::map<u32, DevicePtr> fds_;
+    std::shared_ptr<kernel::TransferMemory> lent_; // (NEXUS needs no memory of the program's for this)
     u32 next_fd_ = 1;
 };
 

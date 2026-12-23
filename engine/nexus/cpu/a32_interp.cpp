@@ -798,7 +798,7 @@ HaltInfo A32Exec::Coproc() {
         if (Bits(w, 27, 21) == 0x62) { // MRRC / MCRR (1100 010L)
             const bool L = Bit(w, 20);
             const unsigned rt2 = Bits(w, 19, 16), opc1 = Bits(w, 7, 4), crm = Bits(w, 3, 0);
-            if (L && opc1 == 1 && crm == 14) { // CNTVCT
+            if (L && opc1 <= 1 && crm == 14) { // CNTPCT, CNTVCT
                 if (rt == 15 || rt2 == 15 || rt == rt2 || (thumb && (rt == 13 || rt2 == 13))) return Unpred();
                 if (!exec) return Ok("mrrc");
                 const u64 v = I.read_counter ? I.read_counter() : s.cntvct_el0;

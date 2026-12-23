@@ -98,6 +98,9 @@ def romfs(tree):
         data_off[p] = len(data)
         data += tree[p]
     NONE = 0xFFFFFFFF
+    # the hash tables have one bucket each, which chains every entry
+    def chained(offsets): v = sorted(offsets); return {o: v[i + 1] if i + 1 < len(v) else NONE for i, o in enumerate(v)}
+    dir_next, file_next = chained(dir_off.values()), chained(file_off.values())
     dmeta = b""
     for d in order:
         parent = d.rpartition("/")[0] if d else ""
@@ -107,7 +110,7 @@ def romfs(tree):
         fl = files_by_dir[d]
         name = d.rpartition("/")[2].encode()
         dmeta += struct.pack("<IIIIII", dir_off[parent] if d else 0, dir_off[sib] if sib is not None else NONE,
-                             dir_off[children[0]] if children else NONE, file_off[fl[0]] if fl else NONE, NONE, len(name))
+                             dir_off[children[0]] if children else NONE, file_off[fl[0]] if fl else NONE, dir_next[dir_off[d]], len(name))
         dmeta += name + bytes(align(len(name), 4) - len(name))
     fmeta = b""
     for d in order:
@@ -115,11 +118,11 @@ def romfs(tree):
         for i, p in enumerate(fl):
             name = p.rpartition("/")[2].encode()
             nxt = file_off[fl[i + 1]] if i + 1 < len(fl) else NONE
-            fmeta += struct.pack("<IIQQII", dir_off[d], nxt, data_off[p], len(tree[p]), NONE, len(name))
+            fmeta += struct.pack("<IIQQII", dir_off[d], nxt, data_off[p], len(tree[p]), file_next[file_off[p]], len(name))
             fmeta += name + bytes(align(len(name), 4) - len(name))
     hdr_size = 0x50
-    dht = struct.pack("<I", NONE)
-    fht = struct.pack("<I", NONE)
+    dht = struct.pack("<I", 0)
+    fht = struct.pack("<I", 0 if file_off else NONE)
     o_dht = hdr_size
     o_dmeta = o_dht + len(dht)
     o_fht = o_dmeta + len(dmeta)

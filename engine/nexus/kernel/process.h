@@ -49,6 +49,7 @@ public:
     u64 program_id = 0;
     ProcessState state = ProcessState::Created;
     bool state_changed = false;
+    bool homebrew = false; // started without a game's metadata (NRO, single NSO)
     bool exit_requested = false; // set by a service (am's Exit): the process ends when the command returns
     Capabilities caps;
     Layout layout;

@@ -103,6 +103,19 @@ std::string Runtime::LoadNro(std::span<const u8> file, const std::string& name, 
     caps.allowed_svcs.set(); // homebrew: no NPDM to restrict it
     const kernel::Layout layout = aarch32 ? DefaultLayout32() : DefaultLayout39();
     process_ = kernel_->CreateProcess(name, layout, caps, 0, kTotalMemory);
+    process_->homebrew = true;
+    // what follows the program in the file ("ASET", switchbrew NRO): its icon, control data and RomFS
+    if (nro.file_size + 0x38 <= file.size() && !std::memcmp(file.data() + nro.file_size, "ASET", 4)) {
+        const auto rest = file.subspan(nro.file_size);
+        auto part = [&](size_t at) {
+            u64 off, size;
+            std::memcpy(&off, rest.data() + at, 8);
+            std::memcpy(&size, rest.data() + at + 8, 8);
+            return off <= rest.size() && size <= rest.size() - off ? rest.subspan(static_cast<size_t>(off), static_cast<size_t>(size)) : std::span<const u8>{};
+        };
+        if (const auto c = part(0x18); c.size() >= 0x4000) cfg_->control.assign(c.begin(), c.begin() + 0x4000);
+        if (const auto r = part(0x28); r.size() >= 0x50) romfs_ = std::make_shared<fs::MemoryStorage>(std::vector<u8>(r.begin(), r.end()));
+    }
     auto& k = *kernel_;
     auto& p = *process_;
     const u64 base = layout.code.base;
@@ -186,7 +199,9 @@ std::string Runtime::LoadNsoFile(const std::string& path, const std::string& nam
     npdm.svcs.set();
     npdm.main_stack_size = static_cast<u32>(kMainStackSize);
     npdm.main_priority = static_cast<u8>(kMainThreadPriority);
-    return LoadModules(files, npdm, name);
+    std::string e = LoadModules(files, npdm, name);
+    if (process_) process_->homebrew = true;
+    return e;
 }
 
 std::string Runtime::LoadModules(const std::map<std::string, std::vector<u8>>& files, const loader::Npdm& npdm, const std::string& name) {

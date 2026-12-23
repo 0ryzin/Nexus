@@ -398,9 +398,11 @@ struct SvcImpl {
         if (addr & mem::kPageMask) return Done(c, result::InvalidAddress);
         if (size == 0 || (size & mem::kPageMask)) return Done(c, result::InvalidSize);
         if ((mask | value) != mask || (mask & ~0x18u)) return Done(c, result::InvalidCombination);
-        if (mask & 0x10) return Gap("svcSetMemoryAttribute locking permissions");
+        if ((mask & 0x10) != (value & 0x10)) return Done(c, result::InvalidCombination); // (a lock stays)
         mem::RegionInfo r;
-        if (!RangeState(p, addr, size, r) || !r.mapped || !(memstate::StateOf(r.tag) & memstate::FlagCanChangeAttribute) || (memstate::AttrOf(r.tag) & ~memstate::AttrUncached))
+        if (!RangeState(p, addr, size, r) || !r.mapped || ((mask & memstate::AttrUncached) && !(memstate::StateOf(r.tag) & memstate::FlagCanChangeAttribute)) ||
+            ((mask & memstate::AttrPermissionLocked) && memstate::StateOf(r.tag) != memstate::CodeData && memstate::StateOf(r.tag) != memstate::AliasCodeData) ||
+            (memstate::AttrOf(r.tag) & ~(memstate::AttrUncached | memstate::AttrPermissionLocked)))
             return Done(c, result::InvalidCurrentMemory);
         // (NEXUS's memory is coherent with every device, so the attribute is only remembered)
         p.memory->Retag(addr, size, memstate::TagOf(memstate::StateOf(r.tag), (memstate::AttrOf(r.tag) & ~mask) | value));
@@ -520,6 +522,55 @@ struct SvcImpl {
         return Done(c, result::Success);
     }
 
+    SvcStatus CreateCodeMemory(SvcCall& c) { // (address, size) -> handle
+        const u64 addr = c.X(1), size = c.X(2);
+        Process& p = P(c);
+        if (addr & mem::kPageMask) return Done(c, result::InvalidAddress);
+        if (size == 0 || (size & mem::kPageMask)) return Done(c, result::InvalidSize);
+        mem::RegionInfo r;
+        if (addr + size < addr || !RangeState(p, addr, size, r) || !r.mapped || !(memstate::StateOf(r.tag) & memstate::FlagCanCodeMemory) || memstate::AttrOf(r.tag) || r.perm != mem::PermRW)
+            return Done(c, result::InvalidCurrentMemory);
+        auto cm = std::make_shared<CodeMemory>();
+        cm->owner = std::static_pointer_cast<Process>(p.shared_from_this());
+        cm->address = addr;
+        cm->size = size;
+        Handle h = 0;
+        if (Result e = p.handles.Add(cm, &h); !e.ok()) return Done(c, e);
+        p.memory->Retag(addr, size, memstate::TagOf(memstate::StateOf(r.tag), memstate::AttrLocked));
+        p.memory->Protect(addr, size, mem::PermNone);
+        c.SetResult(result::Success);
+        c.OutW(1, h);
+        return SvcStatus::Done;
+    }
+    // (handle, operation: 0 map to write, 1 map to execute, 2 and 3 unmap them, address, size, permission). The
+    // console lets a process do this only with another's memory; as Atmosphere does for homebrew, its own is taken.
+    SvcStatus ControlCodeMemory(SvcCall& c) {
+        const u32 op = c.W(1), perm = c.W(4);
+        const u64 addr = c.X(2), size = c.X(3);
+        Process& p = P(c);
+        if (addr & mem::kPageMask) return Done(c, result::InvalidAddress);
+        if (size == 0 || (size & mem::kPageMask)) return Done(c, result::InvalidSize);
+        auto cm = Get<CodeMemory>(c, c.W(0));
+        if (!cm) return Done(c, result::InvalidHandle);
+        if (op > 3) return Done(c, result::InvalidEnumValue);
+        if (cm->owner.lock().get() != &p) return Gap("svcControlCodeMemory of another process's memory");
+        const u32 side = op & 1, state = side ? memstate::GeneratedCode : memstate::CodeOut;
+        mem::RegionInfo r;
+        if (size != cm->size) return Done(c, result::InvalidSize);
+        if (op < 2) {
+            if (side ? perm != mem::PermR && perm != mem::PermRX : perm != mem::PermRW) return Done(c, result::InvalidNewMemoryPermission);
+            if (cm->mapped[side]) return Done(c, result::InvalidState);
+            if (addr + size < addr || !RangeState(p, addr, size, r) || r.mapped) return Done(c, result::InvalidCurrentMemory);
+            if (p.memory->Alias(addr, cm->address, size, static_cast<u8>(perm), memstate::TagOf(state, 0)) != mem::Result::Ok) return Done(c, result::InvalidCurrentMemory);
+        } else {
+            if (perm) return Done(c, result::InvalidNewMemoryPermission);
+            if (addr + size < addr || !RangeState(p, addr, size, r) || !r.mapped || memstate::StateOf(r.tag) != state) return Done(c, result::InvalidCurrentMemory);
+            p.memory->Unmap(addr, size);
+        }
+        cm->mapped[side] = op < 2;
+        return Done(c, result::Success);
+    }
+
     SvcStatus QueryMemory(SvcCall& c) {
         const u64 out = c.X(0), addr = c.X(2);
         Process& p = P(c);
@@ -553,7 +604,7 @@ struct SvcImpl {
         if (size == 0 || (size & mem::kPageMask)) return Done(c, result::InvalidSize);
         if (perm != 0 && perm != mem::PermR && perm != mem::PermRW) return Done(c, result::InvalidNewMemoryPermission);
         mem::RegionInfo ri;
-        if (!RangeState(p, addr, size, ri) || !ri.mapped || !(memstate::StateOf(ri.tag) & memstate::FlagCanReprotect))
+        if (!RangeState(p, addr, size, ri) || !ri.mapped || !(memstate::StateOf(ri.tag) & memstate::FlagCanReprotect) || memstate::AttrOf(ri.tag))
             return Done(c, result::InvalidCurrentMemory);
         p.memory->Protect(addr, size, static_cast<u8>(perm));
         return Done(c, result::Success);
@@ -868,11 +919,20 @@ void RegisterSvcs(Kernel& k, SvcTable& t) {
     reg(0x32, &SvcImpl::SetThreadActivity);
     reg(0x33, &SvcImpl::GetThreadContext3);
     reg(0x36, &SvcImpl::SynchronizePreemptionState);
+    reg(0x4B, &SvcImpl::CreateCodeMemory);
+    reg(0x4C, &SvcImpl::ControlCodeMemory);
     reg(0x51, &SvcImpl::MapTransferMemory);
     reg(0x52, &SvcImpl::UnmapTransferMemory);
     reg(0x34, &SvcImpl::WaitForAddress);
     reg(0x35, &SvcImpl::SignalToAddress);
     reg(0x45, &SvcImpl::CreateEvent);
+}
+
+CodeMemory::~CodeMemory() {
+    auto p = owner.lock();
+    if (!p || !p->memory) return;
+    p->memory->Retag(address, size, memstate::TagOf(memstate::Normal, 0));
+    p->memory->Protect(address, size, mem::PermRW);
 }
 
 TransferMemory::~TransferMemory() {

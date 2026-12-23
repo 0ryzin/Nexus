@@ -415,6 +415,7 @@ ServicePtr MakeMifare(const std::string& name) { // nfc:mf:u, MIFARE tags
 ServicePtr MakeAudin() {
     auto s = Table("audin:u");
     for (u32 cmd : {0u, 2u, 4u}) s->On(cmd, Returns<u32>(0)); // ListAudioIns: no microphone
+    for (u32 cmd : {1u, 3u}) s->On(cmd, [](CmifContext& c) { c.result = kernel::Result{153, 1}; return kReplied; }); // OpenAudioIn: no such device
     return s;
 }
 

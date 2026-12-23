@@ -54,6 +54,7 @@ struct AddressSpace::Node {
     std::vector<std::unique_ptr<Node>> kids;
     std::vector<Page> pages;
     unsigned used = 0;
+    mutable std::atomic<u8> uniform{0}; // of a leaf: 0 not looked at since it changed, 1 all pages are alike, 2 they are not
 };
 
 AddressSpace::AddressSpace(unsigned address_bits) : bits_(address_bits) {
@@ -65,14 +66,34 @@ AddressSpace::AddressSpace(unsigned address_bits) : bits_(address_bits) {
 AddressSpace::~AddressSpace() = default;
 
 AddressSpace::Page* AddressSpace::Lookup(u64 pn) const {
+    Node* n = Leaf(pn);
+    return n ? &n->pages[pn & (kFanout - 1)] : nullptr;
+}
+
+AddressSpace::Node* AddressSpace::Leaf(u64 pn) const {
     if (pn >> (bits_ - kPageShift)) return nullptr;
-    const Node* n = root_.get();
+    Node* n = root_.get();
     for (unsigned l = 0; l + 1 < levels_; ++l) {
         const unsigned idx = (pn >> (kLevelBits * (levels_ - 1 - l))) & (kFanout - 1);
         n = n->kids[idx].get();
         if (!n) return nullptr;
     }
-    return const_cast<Page*>(&n->pages[pn & (kFanout - 1)]);
+    return n;
+}
+
+void AddressSpace::Changed(u64 pn, u64 count) {
+    for (u64 at = pn & ~u64{kFanout - 1}; at < pn + count; at += kFanout)
+        if (Node* n = Leaf(at)) n->uniform.store(0, std::memory_order_relaxed);
+}
+
+bool AddressSpace::Uniform(const Node& n) {
+    u8 u = n.uniform.load(std::memory_order_relaxed);
+    if (!u) {
+        u = 1;
+        for (const Page& p : n.pages) if (!p.block || p.perm != n.pages[0].perm || p.tag != n.pages[0].tag) { u = 2; break; }
+        n.uniform.store(u, std::memory_order_relaxed); // (several readers may find the same)
+    }
+    return u == 1;
 }
 
 void AddressSpace::SetPage(u64 pn, Page p) {
@@ -90,6 +111,7 @@ void AddressSpace::SetPage(u64 pn, Page p) {
     Page& slot = n->pages[pn & (kFanout - 1)];
     if (!slot.block) { ++n->used; ++mapped_pages_; }
     slot = std::move(p);
+    n->uniform.store(0, std::memory_order_relaxed);
 }
 
 void AddressSpace::ClearPage(u64 pn) {
@@ -105,6 +127,7 @@ void AddressSpace::ClearPage(u64 pn) {
     Page& slot = n->pages[pn & (kFanout - 1)];
     if (!slot.block) return;
     slot = Page{};
+    n->uniform.store(0, std::memory_order_relaxed);
     --n->used;
     --mapped_pages_;
     // prune empty nodes bottom-up
@@ -200,6 +223,7 @@ Result AddressSpace::Protect(u64 addr, u64 size, u8 perm) {
         if (!p || !p->block) return Result::NotMapped;
     }
     for (u64 i = 0; i < count; ++i) Lookup(first + i)->perm = perm & 7;
+    Changed(first, count);
     lk.unlock();
     Settle();
     NotifyWrite(addr, size); // permissions changed: translated code from this range must be re-checked
@@ -216,6 +240,7 @@ Result AddressSpace::Retag(u64 addr, u64 size, u32 tag) {
         if (!p || !p->block) return Result::NotMapped;
     }
     for (u64 i = 0; i < count; ++i) Lookup(first + i)->tag = tag;
+    Changed(first, count);
     return Result::Ok;
 }
 
@@ -264,13 +289,25 @@ RegionInfo AddressSpace::QueryRegion(u64 addr) const {
     if (p && p->block) {
         const u8 perm = p->perm;
         const u32 tag = p->tag;
-        auto same = [&](u64 q) {
-            const Page* x = Lookup(q);
-            return x && x->block && x->perm == perm && x->tag == tag;
-        };
+        auto same = [&](const Page& x) { return x.block && x.perm == perm && x.tag == tag; };
         u64 lo = pn, hi = pn + 1;
-        while (lo > 0 && same(lo - 1)) --lo;
-        while (hi < total && same(hi)) ++hi;
+        for (;;) { // downwards, a leaf at a time (a game's heap has almost a million pages)
+            if (!lo) break;
+            const Node* n = Leaf(lo - 1);
+            if (!n) break;
+            const u64 first = (lo - 1) & ~u64{kFanout - 1};
+            if (Uniform(*n)) { if (!same(n->pages[0])) break; lo = first; continue; }
+            while (lo > first && same(n->pages[(lo - 1) & (kFanout - 1)])) --lo;
+            if (lo != first) break;
+        }
+        while (hi < total) {
+            const Node* n = Leaf(hi);
+            if (!n) break;
+            const u64 end = std::min(total, (hi & ~u64{kFanout - 1}) + kFanout);
+            if (Uniform(*n)) { if (!same(n->pages[0])) break; hi = end; continue; }
+            while (hi < end && same(n->pages[hi & (kFanout - 1)])) ++hi;
+            if (hi != end) break;
+        }
         r.base = lo << kPageShift; r.size = (hi - lo) << kPageShift;
         r.mapped = true; r.perm = perm; r.tag = tag;
         return r;

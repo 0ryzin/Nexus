@@ -611,7 +611,7 @@ public:
         }
         case 200: { // OpenDataStorageByCurrentProcess -> IStorage (the program's RomFS)
             auto rom = cfg_->romfs ? cfg_->romfs(c.client.program_id) : nullptr;
-            if (!rom) return c.Gap("OpenDataStorageByCurrentProcess: the program has no RomFS loaded");
+            if (!rom) { c.kernel.Trace("fsp-srv: the program has no RomFS"); c.result = R::TargetNotFound; return kOk; }
             c.out_objects.push_back(std::make_shared<IStorage>(rom));
             return kOk;
         }

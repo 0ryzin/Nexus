@@ -155,6 +155,9 @@ static void NvMap(u32* map_fd, u32* handle_out) {
     CHECK(nvOpen(&fd, "/dev/nvmap") == 0 && fd, "open /dev/nvmap");
     *map_fd = fd;
     CHECK(nvioctlNvmap_Create(fd, 0x20000, &h) == 0 && h, "nvmap CREATE");
+    CHECK(nvioctlNvmap_Alloc(fd, h, 0, 1, 0x20000, 0, GPTR(nx_buffer() + 0x41001)) == (0x80000000u | 11), "nvmap ALLOC of memory that is not page aligned: BadValue");
+    CHECK(nvioctlNvmap_Alloc(fd, h, 0, 1, 0x20000, 0, GPTR(nx_buffer() + 0x41000)) == 0, "nvmap ALLOC: a larger alignment is the device's, not the address's (libnx framebufferCreate)");
+    CHECK(nvioctlNvmap_Free(fd, h) == 0 && nvioctlNvmap_Create(fd, 0x20000, &h) == 0 && h, "FREE, CREATE again");
     CHECK(nvioctlNvmap_Alloc(fd, h, 0, 1, 0x1000, 0, GPTR(nx_buffer() + 0x40000)) == 0, "nvmap ALLOC");
     CHECK(nvioctlNvmap_Alloc(fd, h, 0, 1, 0x1000, 0, GPTR(nx_buffer() + 0x40000)) == (0x80000000u | 13), "second ALLOC: AlreadyAllocated");
     CHECK(nvioctlNvmap_Param(fd, h, NvMapParam_Size, &v) == 0 && v == 0x20000, "PARAM size %x", v);

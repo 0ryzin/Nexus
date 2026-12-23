@@ -276,6 +276,8 @@ static void applets(void) {
     const u64 pid = 0;
     CHECK(get("appletOE", &oe) == 0 && serviceConvertToDomain(&oe) == 0 && serviceDispatchIn(&oe, 0, pid, .in_send_pid = true, .in_num_handles = 1, .in_handles = { 0xFFFF8001 }, .out_num_objects = 1, .out_objects = &proxy) == 0 &&
           session(&proxy, 11, &creator) == 0 && session(&proxy, 20, &functions) == 0 && session(&proxy, 1, &self) == 0, "appletOE");
+    Handle launchable = 0;
+    CHECK(event(&self, 9, &launchable) == 0 && nx_event_signaled(launchable), "GetLibraryAppletLaunchableEvent: one may be opened (libnx waits for this first)");
     // ---- player select ----
     static u8 b[0x1100], out[0x2000];
     char text[256];

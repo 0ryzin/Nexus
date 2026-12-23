@@ -42,6 +42,7 @@ void nx_relocate(u32 base, const Dyn* dyn) {
 }
 #endif
 
+static u8 locked_page[0x1000] __attribute__((aligned(0x1000))); // its permission is locked for good
 static char line[256];
 static u32 pos;
 static void put(const char* s) { while (*s && pos < sizeof line - 1) line[pos++] = *s++; }
@@ -475,6 +476,11 @@ int nx_main(Handle main_thread) {
     svcQueryMemory(&ami, &api, heap_region);
     CHECK(ami.attr == 8 && ami.size == 0x1000, "QueryMemory shows the attribute", ami.attr, ami.size);
     CHECK(svcSetMemoryAttribute((uptr)heap_region, 0x1000, 8, 0) == 0 && svcSetMemoryAttribute((uptr)heap_region, 0x1000, 0, 8) == 0xE801, "and it is taken back; a value outside the mask: InvalidCombination", 0, 0);
+    CHECK(svcSetMemoryAttribute((uptr)heap_region, 0x1000, 0x10, 0x10) == 0xD401 && svcSetMemoryAttribute((uptr)locked_page, 0x1000, 0x10, 0) == 0xE801 &&
+          svcSetMemoryPermission((uptr)locked_page, 0x1000, 1) == 0 && svcSetMemoryAttribute((uptr)locked_page, 0x1000, 0x10, 0x10) == 0 &&
+          svcSetMemoryPermission((uptr)locked_page, 0x1000, 3) == 0xD401, "a permission lock (libnx's start-up locks its constants)", 0, 0);
+    svcQueryMemory(&ami, &api, (uptr)locked_page);
+    CHECK(ami.attr == 0x10 && ami.perm == 1, "QueryMemory shows it", ami.attr, ami.perm);
     u64 resource = 0, used0 = 0, alias_region = 0;
     svcGetInfo(&resource, 16, CUR_PROCESS, 0);
     svcGetInfo(&used0, 17, CUR_PROCESS, 0);
@@ -537,6 +543,20 @@ int nx_main(Handle main_thread) {
     CHECK(r == 0 && svcMapTransferMemory(tm, tm_at, 0x1000, 1) == 0xFA01 && svcMapTransferMemory(tm, tm_at, 0x1000, 0) == 0 && ((volatile u8*)tm_at)[5] == 9, "MapTransferMemory: the lent bytes", r, 0);
     svcQueryMemory(&ami, &api, tm_at);
     CHECK(ami.type == 0xD && svcUnmapTransferMemory(tm, tm_at, 0x1000) == 0 && svcCloseHandle(tm) == 0 && lent[5] == 9, "its state, UnmapTransferMemory", ami.type, 0);
+    // ---- code made by the program: written in one view, run in another ----
+    Handle cm = 0;
+    r = svcCreateCodeMemory(&cm, (uptr)lent, 0x1000);
+    const uptr cw = tm_at, cx = tm_at + 0x10000;
+    CHECK(r == 0 && svcControlCodeMemory(cm, 0, cw, 0x1000, 3) == 0 && svcControlCodeMemory(cm, 1, cx, 0x1000, 3) == 0xD801 && svcControlCodeMemory(cm, 1, cx, 0x1000, 5) == 0, "code memory: two views", r, 0);
+#ifdef __aarch64__
+    ((volatile u32*)cw)[0] = 0x528000E0; ((volatile u32*)cw)[1] = 0xD65F03C0; // mov w0, #7; ret
+    __asm__ volatile("dsb ish; ic ivau, %0; dsb ish; isb" :: "r"(cx));
+#else
+    ((volatile u32*)cw)[0] = 0xE3A00007; ((volatile u32*)cw)[1] = 0xE12FFF1E;
+#endif
+    const u32 seven = ((u32 (*)(void))cx)();
+    svcQueryMemory(&ami, &api, cx);
+    CHECK(seven == 7 && ami.type == 0x14 && ami.perm == 5 && svcControlCodeMemory(cm, 2, cw, 0x1000, 0) == 0 && svcControlCodeMemory(cm, 3, cx, 0x1000, 0) == 0 && svcCloseHandle(cm) == 0 && (lent[0] = 1) == 1, "it runs; the memory comes back", seven, ami.type);
     // ---- a request in a buffer of the program's own ----
     Handle sm2 = 0;
     u32* ub = (u32*)lent;

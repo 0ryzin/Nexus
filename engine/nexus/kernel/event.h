@@ -52,6 +52,18 @@ public:
     u32 state = 0; // the source's MemoryState, restored with the attribute cleared
 };
 
+// svcCreateCodeMemory: a range of the creating process's memory (locked meanwhile) that it can map twice, once
+// to write and once to execute; for programs that make code themselves.
+class CodeMemory final : public KObject {
+public:
+    static constexpr ObjectType kType = ObjectType::CodeMemory;
+    ObjectType type() const override { return kType; }
+    ~CodeMemory() override;
+    std::weak_ptr<Process> owner;
+    u64 address = 0, size = 0;
+    bool mapped[2] = {}; // the owner's view, the other one's
+};
+
 // What svcGetInfo's ResourceLimit handle names: the limits are the kernel's own (svc_impl.cpp).
 class ResourceLimit final : public KObject {
 public:

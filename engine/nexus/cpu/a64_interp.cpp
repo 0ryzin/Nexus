@@ -66,6 +66,7 @@ constexpr u32 SysReg(u32 op0, u32 op1, u32 crn, u32 crm, u32 op2) {
 constexpr u32 kTpidrEl0 = SysReg(3, 3, 13, 0, 2);
 constexpr u32 kTpidrroEl0 = SysReg(3, 3, 13, 0, 3);
 constexpr u32 kCntfrqEl0 = SysReg(3, 3, 14, 0, 0);
+constexpr u32 kCntpctEl0 = SysReg(3, 3, 14, 0, 1); // (what the console's own libraries read; no offset between the two)
 constexpr u32 kCntvctEl0 = SysReg(3, 3, 14, 0, 2);
 constexpr u32 kCtrEl0 = SysReg(3, 3, 0, 0, 1);
 constexpr u32 kDczidEl0 = SysReg(3, 3, 0, 0, 7);
@@ -434,7 +435,7 @@ HaltInfo Interpreter::Exec(const Inst& i) {
         case kTpidrEl0: v = s_.tpidr_el0; break;
         case kTpidrroEl0: v = s_.tpidrro_el0; break;
         case kCntfrqEl0: v = s_.cntfrq_el0; break;
-        case kCntvctEl0: v = read_counter ? read_counter() : s_.cntvct_el0; break;
+        case kCntpctEl0: case kCntvctEl0: v = read_counter ? read_counter() : s_.cntvct_el0; break;
         case kNzcv: v = (static_cast<u64>(s_.n) << 31) | (static_cast<u64>(s_.z) << 30) | (static_cast<u64>(s_.c) << 29) | (static_cast<u64>(s_.v) << 28); break;
         case kFpcr: v = s_.fpcr; break;
         case kFpsr: v = s_.fpsr; break;
