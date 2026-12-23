@@ -46,7 +46,7 @@ private:
 std::shared_ptr<kernel::ServiceObject> MakeCsrng();                                // csrng.cpp
 std::shared_ptr<kernel::ServiceObject> MakeFspSrv(std::shared_ptr<HostConfig> cfg); // fsp_srv.cpp
 std::shared_ptr<kernel::ServiceObject> MakeAppletOE(std::shared_ptr<HostConfig> cfg, std::function<u64()> create_layer); // am.cpp
-std::shared_ptr<kernel::ServiceObject> MakeTime(const std::string& name);               // time_service.cpp
+std::function<std::shared_ptr<kernel::ServiceObject>(const std::string&)> MakeTimeServices(std::shared_ptr<HostConfig> cfg); // time_service.cpp
 std::shared_ptr<kernel::ServiceObject> MakeHid(std::shared_ptr<HostConfig> cfg);      // hid.cpp
 std::shared_ptr<void> MakeNvState(std::shared_ptr<gpu::Gpu> gpu, bool thread);                      // nvdrv.cpp
 std::shared_ptr<kernel::ServiceObject> MakeNvdrv(const std::string& name, std::shared_ptr<void> state);
@@ -81,8 +81,9 @@ void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg) {
     k.RegisterService("appletOE", [am] { return am; });
     auto hid = MakeHid(cfg); // one controller state per kernel
     k.RegisterService("hid", [hid] { return hid; });
+    const auto time = MakeTimeServices(cfg); // one set of clocks per kernel
     for (const char* name : {"time:u", "time:a", "time:s"})
-        k.RegisterService(name, [n = std::string(name)] { return MakeTime(n); });
+        k.RegisterService(name, [time, n = std::string(name)] { return time(n); });
     k.RegisterService("audout:u", [cfg] { return MakeAudout(cfg); });
     auto audren = MakeAudren(cfg); // the output devices' volumes are shared by every session
     k.RegisterService("audren:u", [audren] { return audren; });

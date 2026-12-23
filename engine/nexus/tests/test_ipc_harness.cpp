@@ -154,6 +154,7 @@ struct World {
         std::filesystem::remove_all(dir, ec);
         std::filesystem::create_directories(dir, ec);
         cfg = std::make_shared<horizon::HostConfig>();
+        cfg->time_zone = std::getenv("NEXUS_TEST_ZONE") ? std::getenv("NEXUS_TEST_ZONE") : "UTC";
         cfg->sd_root = (dir / "sd").string();
         cfg->save_root = (dir / "save").string();
         std::vector<u8> rom(0x3000);

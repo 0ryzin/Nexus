@@ -76,6 +76,7 @@ struct HostConfig {
     // like a console's System Settings; not values read from any real console).
     std::string language = "en-US"; // set / am GetDesiredLanguage
     i32 region = 1;                 // set GetRegionCode: 0 Japan, 1 USA, 2 Europe, 3 Australia, 4 HK/TW/KR, 5 China
+    std::string time_zone;          // where the console is ("Europe/London"); "": where the computer is
     bool docked = false;            // am GetOperationMode / apm GetPerformanceMode
     // the one user account: id (two u64 halves, never all zero) and nickname
     u64 user_id[2] = {0x4E4558555345ull, 0x5245525F4E58ull};

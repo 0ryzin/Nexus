@@ -38,7 +38,7 @@ result.
 | `nifm:u/a/s`, `bsd:u/s`, `sfdnsres`, `nsd:u/a`, `ssl`, `ssl:s` | airplane mode, see below | test_services.c (nsd: none) |
 | `friend:*`, `prepo:*`, `bcat:*`, `ldn:u`, `pctl*`, `npns:u`, `ngct:u`, `ngc:u` | nobody, nothing sent, nothing delivered, no restrictions | test_services.c (npns, ngc: none) |
 | am library applets | keyboard, error, player select, controller support, web pages, amiibo settings, Mii editor | test_services.c |
-| `time:u` / `time:a` / `time:s` | 0-4, 100; ISystemClock 0, 2; ISteadyClock 0; ITimeZoneService 0, 2-4, 100, 101, 201, 202 | same |
+| `time:u` / `time:a` / `time:s` | 0-5, 20 (the shared memory games read the clocks from), 50, 51, 100-102, 200, 201, 300, 400, 401, 500, 501; ISystemClock 0-4; ISteadyClock 0, 2, 100-102, 200; ITimeZoneService 0-5, 100, 101, 201, 202: zones from the user's firmware or the system's database, the computer's own zone by default | test_boot.c, `time_zone` (16 zones against the C library, 1920 to 2099) |
 
 ## Start-up services (am, apm, set, lm, acc)
 

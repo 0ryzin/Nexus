@@ -79,6 +79,10 @@ struct CmifContext {
     // Writes to the index-th output buffer the client described: B (receive) descriptors first,
     // then C (receive list) entries. Returns false if there is no such buffer or it is not writable.
     bool WriteOutBuffer(unsigned index, const void* data, size_t n, size_t* written);
+    u64 OutBufferSize(unsigned index) const { // of that buffer; 0 when there is none
+        const size_t b = request.b.size();
+        return index < b ? request.b[index].size : index - b < request.c.size() ? request.c[index - b].size : 0;
+    }
     // Reads the index-th X (pointer) buffer, or with `send` the index-th A (send) buffer, from the
     // client (host services read client memory directly).
     bool ReadInBuffer(unsigned index, std::vector<u8>& out, bool send = false) const;

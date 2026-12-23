@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "switch/sf/service.h"
 #include "switch/sf/tipc.h"
@@ -16,6 +17,7 @@ u64 nx_buffer(void);
 void nx_read(u64 addr, void* dst, size_t n);
 int nx_host_exists(const char* rel);
 
+int nx_shared_read(u32 handle, u64 off, void* dst, size_t n);
 static int checks, failures;
 #define CHECK(c, ...) do { ++checks; if (!(c)) { ++failures; printf("FAIL " __VA_ARGS__); printf("\n"); } } while (0)
 static void* gbuf(u32 off) { return (void*)(uintptr_t)(nx_buffer() + 0x4000 + off); }
@@ -176,6 +178,43 @@ int nx_boot_tests(void) {
     CHECK(rc == 0, "LoadTimeZoneRule(UTC)");
     rc = serviceDispatchInOut(&tz, 100, leap, co, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In }, .buffers = { { gbuf(0x8000), 0x4000 } });
     CHECK(rc == 0 && !memcmp(co.cal, "\xd0\x07\x02\x1d\x01\x02\x03", 7), "ToCalendarTime with the loaded rule");
+
+    // the shared memory that games read the clocks from (as libnx's time.c does), and a snapshot of all of them
+    Handle shm = 0;
+    u8 page[0x110];
+    CHECK(serviceDispatch(&tm, 20, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &shm) == 0 && nx_shared_read(shm, 0, page, sizeof page), "GetSharedMemoryNativeHandle");
+    struct { s64 base; u8 src[16]; } st0;
+    struct { s64 offset; s64 tp; u8 src[16]; } local, network;
+    memcpy(&st0, page + 8 + (*(u32*)page & 1) * sizeof st0, sizeof st0);
+    memcpy(&local, page + 0x38 + 8 + (*(u32*)(page + 0x38) & 1) * sizeof local, sizeof local);
+    memcpy(&network, page + 0x80 + 8 + (*(u32*)(page + 0x80) & 1) * sizeof network, sizeof network);
+    CHECK(!memcmp(st0.src, local.src, 16) && !memcmp(st0.src, stp.src, 16) && !memcmp(&local, &ctx, sizeof local) && !memcmp(&local, &network, sizeof local), "one source, the same contexts");
+    const s64 shared_now = local.offset + st0.base / 1000000000; // (a few ticks have passed since tick 0)
+    CHECK(shared_now >= host_now - 60 && shared_now <= host_now + 60 && st0.base > 0, "the time from the shared memory (%lld)", (long long)shared_now);
+    u8 type = 1, snap[0xD0], snap2[0xD0];
+    for (int k = 0; k < 2; ++k)
+        CHECK(serviceDispatchIn(&tm, 400, type, .buffer_attrs = { SfBufferAttr_FixedSize | SfBufferAttr_HipcPointer | SfBufferAttr_Out }, .buffers = { { gbuf(0x3000 + 0x100 * k), 0xD0 } }) == 0, "GetClockSnapshot");
+    nx_read(nx_buffer() + 0x7000, snap, sizeof snap);
+    nx_read(nx_buffer() + 0x7100, snap2, sizeof snap2);
+    s64 snap_time = 0, span = -1, moved = -1;
+    memcpy(&snap_time, snap + 0x40, 8);
+    memcpy(&cal, snap + 0x50, 8);
+    CHECK(snap_time >= host_now - 5 && snap_time <= host_now + 5 && !memcmp(snap, &ctx, 0x20) && !memcmp(snap + 0x98, stp.src, 16) && !strcmp((char*)snap + 0xA8, "UTC") && snap[0xCD] == 1, "the snapshot's fields");
+    serviceDispatchInOut(&tz, 101, snap_time, co);
+    CHECK(!memcmp(co.cal, snap + 0x50, 8) && !memcmp(co.cal, snap + 0x58, 8) && !memcmp(co.info, snap + 0x60, 0x18) && !memcmp(co.info, snap + 0x78, 0x18), "its calendars");
+    for (u32 cmd = 500; cmd < 502; ++cmd)
+        rc = serviceDispatchOut(&tm, cmd, *(cmd == 500 ? &moved : &span), .buffer_attrs = { SfBufferAttr_FixedSize | SfBufferAttr_HipcPointer | SfBufferAttr_In, SfBufferAttr_FixedSize | SfBufferAttr_HipcPointer | SfBufferAttr_In },
+                                .buffers = { { gbuf(0x3000), 0xD0 }, { gbuf(0x3100), 0xD0 } });
+    CHECK(rc == 0 && moved == 0 && span >= 0 && span <= 5000000000ll, "the time between two snapshots");
+    char paris[0x24] = "Europe/Paris", nowhere[0x24] = "Europe/Atlantis";
+    CHECK(serviceDispatchIn(&tz, 4, nowhere, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out }, .buffers = { { gbuf(0x8000), 0x4000 } }) == MAKERESULT(116, 989), "a zone that does not exist");
+    if (access("/usr/share/zoneinfo/Europe/Paris", R_OK) == 0) {
+        rc = serviceDispatchIn(&tz, 4, paris, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out }, .buffers = { { gbuf(0x8000), 0x4000 } });
+        const s64 summer = 1783252800; // 2026-07-05 12:00:00 UTC
+        rc |= serviceDispatchInOut(&tz, 100, summer, co, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In }, .buffers = { { gbuf(0x8000), 0x4000 } });
+        memcpy(&cal, co.cal, 8); memcpy(&info, co.info, sizeof info);
+        CHECK(rc == 0 && cal.hour == 14 && !strcmp(info.name, "CEST") && info.dst == 1 && info.offset == 7200, "a summer day in Paris");
+    }
 
     printf("start-up services vs libnx client: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
