@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -86,6 +87,7 @@ func classifyID(id uint64) (base uint64, kind string) {
 
 // Switch titles start 01, Switch 2 titles 04 (Ocarina of Time 0400486024DEC000)
 var reTitleID = regexp.MustCompile(`(?i)\b(0[14][0-9a-f]{14})\b`)
+var reArchiveName = regexp.MustCompile(`(?i)^[0-9a-f]{32}$`)
 var reVersion = regexp.MustCompile(`(?i)\[v(\d+)\]`)
 
 // ---------- generic container parsing ----------
@@ -658,6 +660,10 @@ func IdentifyFile(path string, ks KeySet) (GameInfo, error) {
 	switch ext {
 	case "nro":
 		return identifyNRO(f, info)
+	case "nca":
+		return identifyNCA(f, ks, info)
+	case "nso":
+		return identifyNSO(f, path, info)
 	case "nup":
 		fi, err := f.Stat()
 		if err != nil {
@@ -677,6 +683,62 @@ func IdentifyFile(path string, ks KeySet) (GameInfo, error) {
 		}
 		return identifyEntries(f, entries, ks, info)
 	}
+	return info, nil
+}
+
+// identifyNCA: a single archive is a game only when it is a game's program. The others (names and icons,
+// manuals, data, the console's own programs) are kind "archive", which the library does not list.
+func identifyNCA(f io.ReaderAt, ks KeySet, info GameInfo) (GameInfo, error) {
+	info.Kind = "archive"
+	h, err := readNCAHeader(f, 0, ks)
+	if err != nil {
+		return info, err
+	}
+	if h.ContentType != 0 || h.ProgramID < 0x0100000000010000 {
+		return info, nil
+	}
+	b, kind := classifyID(h.ProgramID)
+	full := h.ProgramID
+	for i := 0; i < 4 && kind == "base"; i++ {
+		if enc := h.raw[0x404+0x200*i]; h.raw[0x240+0x10*i+4] != 0 && (enc == 4 || enc == 6) { // only what an update changes
+			kind, full = "update", b|0x800
+		}
+	}
+	info.TitleID, info.FullID, info.Kind, info.Source = fmtID(b), fmtID(full), kind, "nca"
+	return info, nil
+}
+
+// identifyNSO: the main module of a game's ExeFS folder (its main.npdm beside it says which game), or a
+// program by itself. A game's other modules are kind "archive".
+func identifyNSO(f io.ReaderAt, path string, info GameInfo) (GameInfo, error) {
+	info.Kind = "archive"
+	m, err := readAt(f, 0, 4)
+	if err != nil || string(m) != "NSO0" {
+		return info, errors.New("not an NSO")
+	}
+	dir := filepath.Dir(path)
+	name := strings.ToLower(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
+	npdm, err := os.ReadFile(filepath.Join(dir, "main.npdm"))
+	if err != nil {
+		info.Kind = "homebrew"
+		return info, nil
+	}
+	if name != "main" {
+		return info, nil
+	}
+	info.Kind = "homebrew"
+	if len(npdm) >= 0x80 && string(npdm[:4]) == "META" {
+		if at := int(binary.LittleEndian.Uint32(npdm[0x70:])); at >= 0x80 && at+0x18 <= len(npdm) {
+			if id := binary.LittleEndian.Uint64(npdm[at+0x10:]); id >= 0x0100000000010000 {
+				b, kind := classifyID(id)
+				info.TitleID, info.FullID, info.Kind, info.Source = fmtID(b), fmtID(id), kind, "npdm"
+			}
+		}
+	}
+	if strings.EqualFold(filepath.Base(dir), "exefs") {
+		dir = filepath.Dir(dir)
+	}
+	info.Name = CleanTitle(filepath.Base(dir) + ".x")
 	return info, nil
 }
 
@@ -861,6 +923,9 @@ func CleanTitle(file string) string {
 	s = strings.Join(strings.Fields(s), " ")
 	if s == "" {
 		s = strings.TrimSuffix(pathBase(file), pathExt(file))
+	}
+	if reArchiveName.MatchString(s) { // an archive under its own name, which is a hash
+		s = "Program " + strings.ToUpper(s[:8])
 	}
 	return s
 }

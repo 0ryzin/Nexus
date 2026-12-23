@@ -7,13 +7,18 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
 
+#include "common/zstd.h"
 #include "fs/bucket_tree.h"
+#include "fs/partition.h"
 #include "fs/romfs.h"
+#include "fs/romfs_build.h"
 #include "horizon/services.h"
+#include "loader/nso.h"
 #include "runtime/content.h"
 
 using namespace nexus;
@@ -129,7 +134,7 @@ void Games(const std::string& dir) {
         p[4] = 1; p[8] = 8;
         std::memcpy(p.data() + 0x28, "a.ncz", 5);
         GameContent g;
-        CHECK(OpenGame(std::make_shared<fs::MemoryStorage>(p), {}, keys, g).find("compressed package") != std::string::npos, "NSZ is named");
+        CHECK(OpenGame(std::make_shared<fs::MemoryStorage>(p), {}, keys, g).find("compressed archive is truncated") != std::string::npos, "an empty compressed archive");
     }
     { // SHA3-256 hashes, hash layers left unencrypted
         GameContent g;
@@ -195,6 +200,191 @@ void Fonts() {
     CHECK(one.size() == 44 + 8 + 4 && one[0] == 0 && one[1] == 1 && one[12 + 11] == 44 && one[28 + 11] == 52 && one[44] == 0x80 && one[52] == 0x90, "the second font of a collection as a file (%zu)", one.size());
     CHECK(FontFromCollection(c, 2).empty() && FontFromCollection(one) == one, "one that is not there; a plain font stays as it is");
 }
+
+// ---- zstd (tools/zstdenc.py makes the files: written with common/zstd.cpp, not by another tool)
+void Zstd(const std::string& dir) {
+    u32 seed = 1;
+    auto rnd = [&seed] { seed = seed * 1664525 + 1013904223; return seed >> 8; };
+    for (const char* name : {"text", "numbers", "runs", "noise", "patterns", "short", "one", "none"}) {
+        const auto raw = Bytes(dir + "/zstd/" + name + ".raw");
+        for (int k = 0; k < 4; ++k) {
+            const auto z = Bytes(dir + "/zstd/" + name + "." + std::to_string(k) + ".zst");
+            std::vector<u8> out;
+            std::string e = ZstdDecompress(z, raw.size(), out);
+            CHECK(!z.empty() && e.empty() && out == raw, "%s.%d: %s", name, k, e.c_str());
+            // as a stream, whose source gives it piece by piece
+            size_t at = 0;
+            std::vector<u8> all;
+            ZstdStream s([&](void* d, size_t n) { if (n > z.size() - at) return false; if (n) std::memcpy(d, z.data() + at, n); at += n; return true; });
+            for (std::span<const u8> part;;) {
+                e = s.Next(part);
+                if (!e.empty() || part.empty()) break;
+                all.insert(all.end(), part.begin(), part.end());
+            }
+            CHECK(e.empty() && all == raw && at == z.size(), "%s.%d as a stream: %s", name, k, e.c_str());
+            // damaged and cut off: said, or (without a checksum in the damaged part) other data, never a crash
+            if (raw.empty()) continue;
+            CHECK(!ZstdDecompress(std::span(z).first(z.size() - 1), raw.size(), out).empty() && !ZstdDecompress(z, raw.size() - 1, out).empty() && !ZstdDecompress(z, raw.size() + 1, out).empty(), "%s.%d cut off, and with wrong sizes", name, k);
+            int missed = 0;
+            for (int t = 0; t < 60; ++t) {
+                auto bad = z;
+                const size_t p = 5 + rnd() % (z.size() - 5);
+                bad[p] ^= static_cast<u8>(1u << (rnd() & 7));
+                if (ZstdDecompress(bad, raw.size(), out).empty() && out != raw) ++missed;
+            }
+            CHECK(!missed, "%s.%d: %d damaged files taken for good ones", name, k, missed);
+        }
+    }
+}
+
+// ---- compressed packages, game card images, NUP packages
+bool Same(const fs::StoragePtr& a, const fs::StoragePtr& b) {
+    std::vector<u8> x, y;
+    return a && b && a->Size() == b->Size() && a->ReadAll(x) && b->ReadAll(y) && x == y;
+}
+void Forms(const std::string& dir) {
+    fs::KeySet keys;
+    const auto text = Bytes(dir + "/test.keys");
+    keys.LoadText(std::string(text.begin(), text.end()));
+    auto open = [&](const std::string& n) -> fs::StoragePtr { return fs::FileStorage::Open(dir + "/" + n); };
+    // the archive inside is the original one, byte for byte, also read from the middle
+    auto inside = [&](const std::string& package, const char* ext, bool card) -> fs::StoragePtr {
+        fs::Partition root, p;
+        const auto f = open(package);
+        if (!f) return nullptr;
+        if (card) {
+            if (!root.Open(fs::Sub(f, 0xF000, f->Size() - 0xF000)).empty() || !root.Find("secure") || !p.Open(root.OpenFile(*root.Find("secure"))).empty()) return nullptr;
+        } else if (!p.Open(f).empty()) return nullptr;
+        for (const auto& e : p.entries()) if (e.name.ends_with(ext)) return p.OpenFile(e);
+        return nullptr;
+    };
+    const struct { const char *name, *original; bool card; } kPacked[] = {{"base.nsz", "program.nca", false}, {"base_blocks.nsz", "program.nca", false}, {"base.xcz", "program.nca", true}, {"update.nsz", "update.nca", false}};
+    for (const auto& c : kPacked) {
+        const auto original = open(c.original);
+        for (int order = 0; order < 2; ++order) {
+            fs::StoragePtr nca;
+            const std::string e = fs::OpenNcz(inside(c.name, ".ncz", c.card), {}, nca);
+            CHECK(e.empty(), "%s: %s", c.name, e.c_str());
+            if (!e.empty()) continue;
+            std::vector<u8> a(5000), b(5000);
+            u32 at = 12345;
+            bool same = true;
+            if (order) for (int k = 0; k < 200; ++k, at = (at * 7919 + 17) % static_cast<u32>(original->Size() - 5000)) same = same && nca->Read(at, a.data(), 1 + at % 5000) && original->Read(at, b.data(), 1 + at % 5000) && !std::memcmp(a.data(), b.data(), 1 + at % 5000);
+            CHECK(same && Same(nca, original) && !nca->Read(nca->Size() - 1, a.data(), 2), "%s holds the archive as it was", c.name);
+        }
+    }
+    const std::string add_on = "an add-on\n";
+    struct Case { const char* game; std::vector<const char*> extra; bool updated, add_on; };
+    for (const Case& c : {Case{"base.nsz", {}, false, false}, {"base.nsz", {"update.nsz", "addon.nsp"}, true, true}, {"base_blocks.nsz", {"update.nsp"}, true, false}, {"base.xci", {}, false, false},
+                          {"base.xci", {"update.nsz"}, true, false}, {"base.xcz", {}, false, false}, {"base.xcz", {"update.nsp"}, true, false}, {"base.nup", {}, false, false},
+                          {"base.nup", {"update.nup", "addon.nup"}, true, true}, {"all.nup", {}, true, true}}) {
+        std::vector<fs::StoragePtr> extra;
+        for (const char* x : c.extra) extra.push_back(open(x));
+        GameContent g;
+        const std::string e = OpenGame(open(c.game), extra, keys, g);
+        CHECK(e.empty() && g.program_id == 0x0100000000AB0000ull && g.notes.empty() && g.exefs.count("main") && g.exefs.count("main.npdm"), "%s: %s%s", c.game, e.c_str(), g.notes.empty() ? "" : g.notes[0].c_str());
+        CHECK(Text(g.romfs, "/hello.txt") == (c.updated ? "hello from the update\n" : "hello from a NEXUS RomFS\n") && Text(g.romfs, "/more/deeper/leaf.txt") == "leaf\n" && Version(g) == (c.updated ? "1.2.0" : "1.0.0") &&
+              g.exefs.count("update.txt") == c.updated && Text(g.romfs, "/data/numbers.bin").size() == (c.updated ? 70 * 256 + 3000u : 70 * 256u), "%s: its files (%s, %s)", c.game, Text(g.romfs, "/hello.txt").c_str(), Version(g).c_str());
+        CHECK(c.add_on ? g.add_ons.size() == 1 && Text(g.add_ons[0x0100000000AB1003ull], "/extra.txt") == add_on : g.add_ons.empty(), "%s: add-ons", c.game);
+    }
+    {
+        GameContent g;
+        const std::string e = OpenGame(open("game.nsz"), {}, keys, g);
+        CHECK(e.empty() && Text(g.romfs, "/hello.txt") == "hello from a NEXUS RomFS\n", "a compressed package with a title key: %s", e.c_str());
+    }
+    {
+        GameContent g;
+        CHECK(OpenGame(open("complete.nup"), {}, keys, g).empty() && Text(g.romfs, "/hello.txt") == "hello from the update\n" && Text(g.romfs, "/more/note.txt") == "(missing)", "an update that says it is complete");
+    }
+    {
+        GameContent g;
+        CHECK(OpenGame(open("switch2.nup"), {}, keys, g).empty() && g.notes.size() == 1 && g.notes[0].find("Switch 2") != std::string::npos, "a Switch 2 game is told");
+    }
+    {
+        GameContent g, h, i;
+        std::string e = OpenGame(open("control.nca"), {}, keys, g);
+        CHECK(e.find("name and icon") != std::string::npos, "an archive that is not a program: %s", e.c_str());
+        e = OpenGame(open("addon.nup"), {}, keys, h);
+        CHECK(e.find("add-ons only") != std::string::npos, "%s", e.c_str());
+        e = OpenGame(open("program.nca"), {}, keys, i);
+        CHECK(e.empty() && Text(i.romfs, "/hello.txt") == "hello from a NEXUS RomFS\n", "a program's archive alone: %s", e.c_str());
+    }
+    // damaged packages are refused or read as something else, without a crash
+    u32 seed = 7;
+    auto rnd = [&seed] { seed = seed * 1664525 + 1013904223; return seed >> 8; };
+    for (const char* n : {"base.nsz", "base_blocks.nsz", "base.xcz", "all.nup"}) {
+        const auto good = Bytes(dir + "/" + n);
+        for (int t = 0; t < 60; ++t) {
+            auto bad = good;
+            if (t % 6 == 0) bad.resize(rnd() % bad.size());
+            else for (int k = 0; k < 4; ++k) bad[rnd() % (t % 2 ? bad.size() : std::min<size_t>(bad.size(), 0x8000))] ^= static_cast<u8>(1 + rnd() % 255);
+            GameContent g;
+            const std::string e = OpenGame(std::make_shared<fs::MemoryStorage>(std::move(bad)), {}, keys, g);
+            if (e.empty()) Text(g.romfs, "/hello.txt");
+        }
+    }
+    ++checks;
+    // NSO modules of newer SDKs
+    loader::NsoImage zstd, zbic;
+    const std::string e1 = loader::LoadNso(Bytes(dir + "/main_zstd.nso"), zstd), e2 = loader::LoadNso(Bytes(dir + "/main_zbic.nso"), zbic);
+    CHECK(e1.empty() && e2.empty() && zstd.text.data == zbic.text.data && !zstd.text.data.empty(), "modules compressed with zstd: %s %s", e1.c_str(), e2.c_str()); // (their hashes are checked)
+}
+
+// A long stream goes through a temporary file, as far as it is read; what is told, and giving up.
+void Long(const std::string& dir) {
+    std::vector<u8> z = {0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x38}; // blocks of one byte repeated, 128 KiB window
+    const u32 blocks = 800, size = 128 * 1024;
+    for (u32 k = 0; k < blocks; ++k) { const u32 h = (k + 1 == blocks) | 1 << 1 | size << 3; z.insert(z.end(), {static_cast<u8>(h), static_cast<u8>(h >> 8), static_cast<u8>(h >> 16), static_cast<u8>(k)}); }
+    const u64 total = u64{blocks} * size;
+    fs::Unpack u;
+    u.folder = dir + "/unpacked";
+    u64 told = 0;
+    bool go_on = true;
+    std::string why;
+    u.progress = [&](u64 done, u64 all) { told = done; return all == total && go_on; };
+    u.failed = [&](const std::string& e) { why = e; };
+    {
+        fs::ZstdStorage s(std::make_shared<fs::MemoryStorage>(z), total, u);
+        u8 b[3];
+        CHECK(s.Read(size - 1, b, 3) && b[0] == 0 && b[1] == 1 && b[2] == 1 && told == 0, "the start, without the rest");
+        CHECK(s.Read(total - 1, b, 1) && b[0] == static_cast<u8>(blocks - 1) && told > total / 2, "the end");
+        CHECK(s.Read(300 * u64{size} - 1, b, 2) && b[0] == static_cast<u8>(299) && b[1] == static_cast<u8>(300) && !s.Read(total - 1, b, 2), "back in the middle");
+    }
+    go_on = false;
+    {
+        fs::ZstdStorage s(std::make_shared<fs::MemoryStorage>(z), total, u);
+        u8 b;
+        CHECK(!s.Read(total - 1, &b, 1) && why == "stopped" && s.error() == "stopped", "given up");
+    }
+    std::error_code ec;
+    CHECK(std::filesystem::is_empty(dir + "/unpacked", ec), "the temporary files are gone");
+}
+
+// The names' hash tables, as a game's own code looks files up.
+void Image() {
+    std::map<std::string, fs::StoragePtr> files;
+    for (int k = 0; k < 500; ++k) files["/d" + std::to_string(k % 23) + "/x/file " + std::to_string(k)] = std::make_shared<fs::MemoryStorage>(std::vector<u8>(static_cast<size_t>(k), static_cast<u8>(k)));
+    const auto s = fs::BuildRomFs(files);
+    std::vector<u8> d;
+    CHECK(s && s->ReadAll(d), "an image");
+    auto w = [&](u64 at) { u32 v; std::memcpy(&v, &d[static_cast<size_t>(at)], 4); return v; };
+    auto l = [&](u64 at) { u64 v; std::memcpy(&v, &d[static_cast<size_t>(at)], 8); return v; };
+    auto find = [&](int table, u32 parent, const std::string& name) { // (table 0: folders, 1: files)
+        const u64 hash = l(8 + 32 * static_cast<u64>(table)), n = l(16 + 32 * static_cast<u64>(table)) / 4, meta = l(24 + 32 * static_cast<u64>(table));
+        const u32 fields = table ? 0x20 : 0x18;
+        u32 h = parent ^ 123456789;
+        for (char c : name) h = (h >> 5 | h << 27) ^ static_cast<u8>(c);
+        for (u32 e = w(hash + 4 * (h % n)); e != ~0u; e = w(meta + e + fields - 8))
+            if (w(meta + e) == parent && w(meta + e + fields - 4) == name.size() && !std::memcmp(&d[static_cast<size_t>(meta + e + fields)], name.data(), name.size())) return e;
+        return ~0u;
+    };
+    int bad = 0;
+    for (int k = 0; k < 500; ++k) {
+        const u32 dir = find(0, 0, "d" + std::to_string(k % 23)), x = dir == ~0u ? dir : find(0, dir, "x"), f = x == ~0u ? x : find(1, x, "file " + std::to_string(k));
+        if (f == ~0u || l(l(56) + f + 16) != static_cast<u64>(k) || (k && d[static_cast<size_t>(l(0x48) + l(l(56) + f + 8) + static_cast<u64>(k) - 1)] != static_cast<u8>(k))) ++bad;
+    }
+    CHECK(!bad && find(1, 0, "none") == ~0u, "%d of 500 files not found by their hashes", bad);
+}
 } // namespace
 
 static void ConsoleSettings() {
@@ -220,7 +410,8 @@ int main(int argc, char** argv) {
     ConsoleSettings();
     Tables();
     Fonts();
-    if (argc > 1) Games(argv[1]);
+    Image();
+    if (argc > 1) { Games(argv[1]); Zstd(argv[1]); Forms(argv[1]); Long(argv[1]); }
     else std::printf("(no fixture directory: package tests skipped)\n");
     std::printf("content: %d checks, %d failures\n", checks, failures);
     return failures != 0;

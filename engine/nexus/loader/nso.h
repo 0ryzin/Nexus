@@ -29,7 +29,7 @@ struct NsoImage {
 };
 
 // Parses, decompresses and (where the flags ask for it) hash-checks an NSO. Returns "" or what is
-// wrong; zstd-compressed segments are reported as not implemented.
+// wrong.
 std::string LoadNso(std::span<const u8> file, NsoImage& out);
 
 } // namespace nexus::loader

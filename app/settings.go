@@ -176,7 +176,7 @@ func DefaultSettings() GlobalSettings {
 	s.Sound.Volume = 0.7
 	s.Library.Recursive = true
 	s.Library.ScanOnStart = true
-	s.Library.ShowFormats = []string{"nsp", "xci", "nro", "nsz", "xcz", "nup"}
+	s.Library.ShowFormats = []string{"nsp", "xci", "nro", "nsz", "xcz", "nup", "nca", "nso"}
 	s.Library.ReadKeysForIDs = true
 	s.Library.OnlineArtwork = true
 	s.Library.NlibURL = "https://api.nlib.cc"
@@ -205,7 +205,7 @@ var SupportedFormats = map[string]string{
 	"nsz": "Compressed NSP",
 	"xcz": "Compressed XCI",
 	"nup": "NUP package",
-	"nca": "Content archive",
+	"nca": "Content archive (a game's program)",
 	"nso": "Executable",
 }
 
@@ -273,6 +273,15 @@ func LoadSettings(p *Paths) (*SettingsStore, error) {
 			st.s.Emulator.HomeAction = "pause"
 		}
 		st.s.KeysVersion, changed = 5, true
+	}
+	if st.s.KeysVersion < 6 {
+		// 0.9.14: programs in single NCA and NSO files are shown in the library too
+		for _, f := range []string{"nca", "nso"} {
+			if len(st.s.Library.ShowFormats) > 0 && !slices.Contains(st.s.Library.ShowFormats, f) {
+				st.s.Library.ShowFormats = append(st.s.Library.ShowFormats, f)
+			}
+		}
+		st.s.KeysVersion, changed = 6, true
 	}
 	if st.s.KeysVersion < 6 {
 		// 0.9.8: R4 is the capture button (Steam Deck): tap for a screenshot, hold to record

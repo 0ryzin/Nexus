@@ -608,17 +608,23 @@ void Session::Run() {
         std::string ext = S(game.extension());
         for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         std::string load_error;
-        if (ext == ".nsp" || ext == ".xci" || ext == ".nca") {
+        const auto loading = std::make_shared<std::atomic<bool>>(true);
+        if (ext == ".nsp" || ext == ".xci" || ext == ".nca" || ext == ".nsz" || ext == ".xcz" || ext == ".nup") {
             fs::KeySet keys;
             std::string text;
-            if (!ReadFile(data / "keys" / "prod.keys", text)) return Fail("no-keys", "the independent engine needs your prod.keys (NEXUS's Engine/keys folder)");
-            if (std::string e = keys.LoadText(text); !e.empty()) return Fail("keys", "prod.keys: " + e);
+            if (!ReadFile(data / "keys" / "prod.keys", text)) { if (ext != ".nup") return Fail("no-keys", "the independent engine needs your prod.keys (NEXUS's Engine/keys folder)"); }
+            else if (std::string e = keys.LoadText(text); !e.empty()) return Fail("keys", "prod.keys: " + e);
             if (ReadFile(data / "keys" / "title.keys", text))
                 if (std::string e = keys.LoadTitleKeysText(text); !e.empty()) return Fail("keys", "title.keys: " + e);
             rt.UseFirmware(S(data / "nand" / "system" / "Contents" / "registered"), keys); // the user's, read only
+            fs::Unpack unpack; // of compressed packages, in the engine's own folder
+            unpack.folder = S(own / "unpacked");
+            unpack.progress = [this, loading](u64 done, u64 total) { if (*loading) Stage("unpacking", static_cast<u32>(done >> 20), static_cast<u32>(total >> 20)); return !stop_; };
+            unpack.failed = [this, loading](const std::string& e) { if (!stop_ && !*loading) Missing("(the compressed game cannot be read) " + e); };
             std::vector<fs::StoragePtr> extra;
             for (const std::string& f : req_.contents) extra.push_back(fs::FileStorage::Open(f));
-            load_error = rt.LoadContent(fs::FileStorage::Open(S(game)), keys, S(game.filename()), extra, static_cast<u32>(program));
+            load_error = rt.LoadContent(fs::FileStorage::Open(S(game)), keys, S(game.filename()), extra, static_cast<u32>(program), unpack);
+            if (stop_) return SetState("stopped");
             std::lock_guard<std::mutex> g(m_);
             for (const std::string& n : rt.notes()) notes_ += (notes_.empty() ? "" : "\n") + n;
         } else if (program) {
@@ -627,6 +633,8 @@ void Session::Run() {
             std::string bytes;
             if (!ReadFile(game, bytes)) return Fail("game", "cannot read " + S(game));
             load_error = rt.LoadNro(std::span<const u8>(reinterpret_cast<const u8*>(bytes.data()), bytes.size()), S(game.filename()));
+        } else if (ext == ".nso") {
+            load_error = rt.LoadNsoFile(S(game), S(game.filename()));
         } else if (fsys::is_directory(game)) {
             std::map<std::string, std::vector<u8>> files;
             for (const auto& e : fsys::directory_iterator(game)) {
@@ -637,7 +645,7 @@ void Session::Run() {
             }
             load_error = rt.LoadExeFs(files, S(game.filename()));
         } else {
-            return Fail("format", "the independent engine opens NSP, XCI, NCA, NRO and ExeFS folders (" + S(game.filename()) + ")");
+            return Fail("format", "the independent engine opens NSP, NSZ, XCI, XCZ, NUP, NCA, NRO and NSO files and ExeFS folders (" + S(game.filename()) + ")");
         }
         if (!load_error.empty()) return Fail("load", program ? "the game went on to its program " + std::to_string(program) + ": " + load_error : load_error);
         if (stop_) return SetState("stopped");
@@ -654,6 +662,7 @@ void Session::Run() {
             std::fprintf(stderr, "nexus engine: %zu pipelines made before the start\n", n);
         prebuilt_ = pipelines_ = renderer->pipelines();
         if (stop_) return SetState("stopped");
+        *loading = false;
         Stage("");
         if (!saver) saver = std::make_unique<Saver>(*disk);
         rt.kernel().on_notice = [this](std::string_view s) { Missing(s); };

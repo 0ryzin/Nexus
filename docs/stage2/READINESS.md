@@ -8,7 +8,7 @@ State of 23 December 2026. The build is not to be made before every item is met 
 
 | # | Item | State | Evidence in the integrated application | What is missing |
 |---|---|---|---|---|
-| 1 | A game is chosen and started through the existing NEXUS interface | **Partly** | `independent_engine.py` (library, details page, preparation screen, start), `native_window.py` in NEXUS's own windows | **NSZ and XCZ games do not start** (LOADERS.md); the production engine plays them |
+| 1 | A game is chosen and started through the existing NEXUS interface | **Done, with made-up games** | `independent_engine.py` (library, details page, preparation screen, start) with each of NSP, NSZ, XCI, XCZ, NUP, NCA, NSO and NRO (`independent_formats.sh`, 23 Dec 2026); `native_window.py` in NEXUS's own windows | a real game; NSZ and XCZ made by the usual tools (LOADERS.md) |
 | 2 | The independent engine executes it | **Met** | the guest program's own checks and pictures come back through the application; the session names its engine | a commercial game |
 | 3 | It appears inside NEXUS | **Met** on Windows and Linux (X11, XWayland) | `nexus-window` workflow: WebView2 on Windows; GTK on x86-64 and ARM64 | a Wayland desktop without XWayland |
 | 4 | The renderer supports the agreed functions | **Partly** | the guest program's draws; everything else only by the renderer's own tests (`test_vk_renderer`, `tests/deko3d`), software Vulkan | the open list in RENDERER.md; any graphics card |
@@ -24,7 +24,7 @@ State of 23 December 2026. The build is not to be made before every item is met 
 
 ## What to do for the open items
 
-1. Item 1: the user's word on the decoder check (CHECKPOINT.md), then the NCZ reader.
+1. Item 1: each file format started from the library by the application's test (CHECKPOINT.md).
 2. Items 4 and 8: the open lists in RENDERER.md and SERVICES.md; a first run with the user's own games will tell which gaps matter.
 
 The sound file and the virtual controller are test aids of the engine: `NEXUS_AUDIO=file:<path>` (`audio/sink.h`) and

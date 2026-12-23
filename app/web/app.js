@@ -1861,7 +1861,7 @@ function renderHome() {
     const scanning = S.library?.scanning;
     const empty = h('div', { class: 'tile empty', 'data-nav': true },
       h('h3', {}, scanning ? 'Looking for games…' : 'No games yet'),
-      h('p', {}, scanning ? 'NEXUS is scanning your game folders.' : `Put your own game dumps (NSP, XCI, NSZ, XCZ or NRO) in the Games folder, or add another folder in Settings › Game library.`),
+      h('p', {}, scanning ? 'NEXUS is scanning your game folders.' : `Put your own game dumps (NSP, XCI, NSZ, XCZ, NUP, NCA, NRO or NSO) in the Games folder, or add another folder in Settings › Game library.`),
       h('p', {}, h('b', {}, S.gamesDir || '')));
     empty.addEventListener('click', async () => {
       const which = await listPick('Add games', [{ v: 'open', l: 'Open the Games folder' }, { v: 'add', l: 'Add another folder…' }, { v: 'scan', l: 'Scan again' }]);
@@ -2967,7 +2967,7 @@ const Launch = {
   // stages: prepare = finding and converting the game's shaders in its files (before the engine
   // starts), precache = compiling them (engine boot), shaders = building the pipelines earlier
   // sessions recorded. Each is a different kind of work, so each has its own words.
-  STAGES: { prepare: ['Preparing shaders', 0], preparing: ['Preparing your session', 0], loading: ['Loading the game', 1], precache: ['Compiling the game’s shaders', 1], shaders: ['Building shaders from earlier sessions', 1], starting: ['Starting', 2] },
+  STAGES: { prepare: ['Preparing shaders', 0], preparing: ['Preparing your session', 0], loading: ['Loading the game', 1], unpacking: ['Unpacking the compressed game (MB)', 1], precache: ['Compiling the game’s shaders', 1], shaders: ['Building shaders from earlier sessions', 1], starting: ['Starting', 2] },
   PREP: { 'Reading game files': 'Reading the game’s files', 'Extracting shaders': 'Finding shaders in the game’s files', Converting: 'Converting the shader programs', Writing: 'Saving the prepared shaders' },
   // the selected icon on Home: a press, a bright pulse and a zoom toward the viewer, in place
   tileAnimation(key) {
@@ -3014,7 +3014,7 @@ const Launch = {
     if (st.stage === 'prepare' && st.prep?.stage) label = this.PREP[st.prep.stage] || st.prep.stage;
     // a determinate bar only when the engine measures progress (a count with a known total);
     // never invented: reading the game's files has no total, so it shows no bar
-    const measured = (st.stage === 'shaders' || st.stage === 'precache' || st.stage === 'prepare') && st.loadTotal > 0;
+    const measured = (st.stage === 'shaders' || st.stage === 'precache' || st.stage === 'unpacking' || st.stage === 'prepare') && st.loadTotal > 0;
     const skip = $('.lx-skip', el); if (skip) skip.hidden = st.stage !== 'precache' && st.stage !== 'prepare';
     $('.lx-status', el).textContent = measured ? `${label}: ${(st.loadDone || 0).toLocaleString()} of ${st.loadTotal.toLocaleString()}` : label + '…';
     const bar = $('.lx-bar', el); bar.classList.toggle('measured', measured);

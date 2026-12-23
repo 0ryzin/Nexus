@@ -250,7 +250,7 @@ type EngineStatus struct {
 	// HomePresses counts NEXUS Home requests from the game window (key or controller button)
 	HomePresses     uint64 `json:"homePresses,omitempty"`
 	HomeKeyConflict bool   `json:"homeKeyConflict,omitempty"`
-	// real loading progress: loadStage "preparing" | "shaders", loadDone of loadTotal
+	// real loading progress: loadStage "preparing" | "unpacking" (a compressed game, in MB) | "shaders", loadDone of loadTotal
 	LoadStage string `json:"loadStage,omitempty"`
 	LoadDone  uint64 `json:"loadDone,omitempty"`
 	LoadTotal uint64 `json:"loadTotal,omitempty"`

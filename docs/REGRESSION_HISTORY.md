@@ -1038,7 +1038,7 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    refused, so such a game could not start.
 2. **Fix:** `fs/nca.cpp` (`Raw`, `Decrypted`), `common/sha3.h`.
 3. **Tested:** `test_content` with archives made by `tools/mknca.py`; not with a real one.
-4. **Still open:** NSZ and XCZ (see `docs/stage2/LOADERS.md`).
+4. NSZ and XCZ: done the same day (see `docs/stage2/LOADERS.md`).
 
 ## Independent engine (engine/nexus): virtual memory of the GPU (23 Dec 2026)
 1. **Problem (found by comparing with Lichii's behaviour, not with a game):** `/dev/nvhost-as-gpu` had no `REMAP`, and a sparse

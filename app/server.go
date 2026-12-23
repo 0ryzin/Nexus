@@ -2126,7 +2126,7 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/games/{key}/updates/add", func(w http.ResponseWriter, r *http.Request) {
 		var b struct{ Path string }
 		_ = readBody(r, &b)
-		p, ok := pick(w, b.Path, "Choose a game update package", "Game update (*.nsp;*.nsz;*.xci;*.xcz;*.nup)|*.nsp;*.nsz;*.xci;*.xcz;*.nup|", false)
+		p, ok := pick(w, b.Path, "Choose a game update package", "Game update (*.nsp;*.nsz;*.xci;*.xcz;*.nup;*.nca)|*.nsp;*.nsz;*.xci;*.xcz;*.nup;*.nca|", false)
 		if !ok {
 			return
 		}

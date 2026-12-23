@@ -109,7 +109,7 @@ nobody needs in real time; changed since.)
 
 ## Blockers
 
-One needs the user's word: the check of the zstd decoder (next action 1). External limits:
+None needs a user decision. External limits:
 - no GPU, sound or controller hardware in the development workspace;
 - no Windows machine to run on;
 - no Steam Deck.
@@ -132,10 +132,9 @@ None known. (The `arm64` crash since `6d2a4b2` was a decoder error, fixed in `cc
 
 ## Next exact actions
 
-1. **NSZ and XCZ (compressed games) do not start on the independent engine; the production engine plays them.** Needed for the
-   milestone. A zstd/ZBIC decoder exists outside the repository, unverified: the check against the reference encoder was
-   blocked by the session's safety check on 23 Dec and needs the user's word. After it: `fs/ncz` (block and solid form; solid
-   needs a scratch file), ZBIC in `loader/nso.cpp` and `loader/nro.cpp`.
+1. File formats (required by the user on 23 Dec 2026): **all eight done** and started from the library (LOADERS.md). Open: the
+   zstd decoder has only read files of NEXUS's own encoder. Its comparison with the reference encoder was blocked by the
+   session's safety check: not to be run, nor replaced by something like it, unless the user asks for that test.
 2. (Refusals: reviewed on 23 Dec in services, nvdrv's devices, kernel, archives, shader compiler and renderer. What is left is
    listed in RENDERER.md, "Refused for now", and SHADERS.md.) Next: the rare services of SERVICES.md, "Known missing".
 3. The readiness checklist in `docs/stage2/READINESS.md`: items 1, 4 and 8 are open; a new soak run.

@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "common/sha256.h"
+#include "common/zstd.h"
 #include "loader/lz4.h"
 
 namespace nexus::loader {
@@ -24,7 +25,7 @@ u64 NsoImage::ImageSize() const {
 std::string LoadNso(std::span<const u8> file, NsoImage& out) {
     if (file.size() < 0x100 || std::memcmp(file.data(), "NSO0", 4) != 0) return "not an NSO (no NSO0 header)";
     const u32 flags = U32(file, 0xC);
-    if (flags & 0x80) return "zstd-compressed NSO segments (22.0.0+) are not implemented in NEXUS yet";
+    const bool zstd = flags & 0x80;
     static const char* const names[3] = {".text", ".rodata", ".data"};
     NsoSegment* segs[3] = {&out.text, &out.ro, &out.data};
     for (int i = 0; i < 3; ++i) {
@@ -37,7 +38,8 @@ std::string LoadNso(std::span<const u8> file, NsoImage& out) {
         const auto src = file.subspan(file_off, stored);
         segs[i]->memory_offset = mem_off;
         if (compressed) {
-            if (std::string e = Lz4Decompress(src, size, segs[i]->data); !e.empty()) return std::string(names[i]) + ": " + e;
+            if (size > 1u << 30) return std::string(names[i]) + " is too large";
+            if (std::string e = zstd ? ZstdDecompress(src, size, segs[i]->data) : Lz4Decompress(src, size, segs[i]->data); !e.empty()) return std::string(names[i]) + ": " + e;
         } else {
             segs[i]->data.assign(src.begin(), src.end());
         }

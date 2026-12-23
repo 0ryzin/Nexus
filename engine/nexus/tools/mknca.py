@@ -6,14 +6,18 @@
 # "cryptography" package, an implementation independent of NEXUS's own AES/XTS/CTR code.
 # Layouts from switchbrew (NCA, PFS0, RomFS, Ticket). Original NEXUS tool.
 #   mknca.py <exefs-dir> <out-dir> [--seed N]
-# Writes <out-dir>/test.keys, test.title.keys (empty), program.nca, game.nsp.
-import argparse, hashlib, os, random, struct
+# Writes <out-dir>/test.keys, test.title.keys (empty), program.nca, game.nsp, and the game in the other forms
+# users have it in: base.nsp, .nsz, .xci, .xcz, .nup, with updates and add-ons.
+import argparse, hashlib, os, random, struct, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import zstdenc
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 ap = argparse.ArgumentParser()
 ap.add_argument("exefs")
 ap.add_argument("out")
 ap.add_argument("--seed", type=int, default=1)
+ap.add_argument("--name", default="Game") # in the control data
 a = ap.parse_args()
 rng = random.Random(a.seed)
 def rnd(n): return bytes(rng.randrange(256) for _ in range(n))
@@ -221,6 +225,7 @@ class Patched:
     """A section of an update (make_nca encrypts it): its own data in ranges of different generations."""
     def __init__(self, own, moves, end): self.own, self.moves, self.end = own, moves, end
 
+LAYOUT = {} # what of an archive is encrypted how: (offset, size, type, key, counter)
 def make_nca(sections, program_id, rights_id=None, title_key=None, content=0, compressed=None, sparse=None, plain_hashes=None):
     """sections: list of (fs_type, hash_type, body, hash_data); body: bytes or Patched. sparse: a section and
     the ranges of it that are kept. plain_hashes: a section and where its file system starts; what is before
@@ -239,6 +244,7 @@ def make_nca(sections, program_id, rights_id=None, title_key=None, content=0, co
     else: hdr[0x300:0x340] = ecb_enc(kak_app, b"".join(key_area))
     body = b""
     off = 0xC00
+    layout = []
     for i, (fs_type, hash_type, sbody, hd) in enumerate(sections):
         upper = rnd(8)                          # stored little-endian in the header, used big-endian
         fh = bytearray(0x200)
@@ -254,7 +260,9 @@ def make_nca(sections, program_id, rights_id=None, title_key=None, content=0, co
             enc = b""
             for k, r in enumerate(ranges):
                 chunk = own[r[0]:r[0] + 0x1230] if r[0] < len(own) else b""
+                if chunk: layout.append((off + r[0], len(chunk), 1 if r[1] else 4, ctr_key, (struct.pack("<I", r[5]) + upper[4:])[::-1]))
                 enc += chunk if r[1] else ctr_enc_at(ctr_key, struct.pack("<I", r[5]) + upper[4:], off + r[0], chunk)
+            layout.append((off + len(own), len(t1 + t2), 3, ctr_key, upper[::-1]))
             sbody_enc = enc + ctr_enc(ctr_key, upper[::-1], off + len(own), t1 + t2)
             fh[0x100:0x120] = bucket_header(len(own), t1, len(p.moves))
             fh[0x120:0x140] = bucket_header(len(own) + len(t1), t2, len(ranges))
@@ -276,6 +284,7 @@ def make_nca(sections, program_id, rights_id=None, title_key=None, content=0, co
         fh[8:8 + len(hd)] = hd
         fh[0x140:0x148] = upper
         packed = ctr_enc(ctr_key, upper[::-1], off, sbody)
+        layout.append((off, len(sbody), 3, ctr_key, upper[::-1]))
         if plain_hashes and plain_hashes[0] == i:
             fh[4] = 5
             packed = sbody[:plain_hashes[1]] + packed[plain_hashes[1]:]
@@ -300,7 +309,86 @@ def make_nca(sections, program_id, rights_id=None, title_key=None, content=0, co
         body += packed
         off += len(sbody)
     struct.pack_into("<Q", hdr, 0x208, 0xC00 + len(body))
-    return xts_enc_nintendo(header_key, bytes(hdr), 0) + body
+    done = xts_enc_nintendo(header_key, bytes(hdr), 0) + body
+    LAYOUT[hashlib.sha256(done).digest()] = layout
+    return done
+
+def make_ncz(nca, block=None):
+    """The archive as the "nsz" tool compresses it (fs/unpack.h): one stream, or blocks of 2^block bytes."""
+    layout = LAYOUT[hashlib.sha256(nca).digest()]
+    plain = bytearray(nca)
+    for off, size, kind, key, counter in layout:
+        if kind != 1: plain[off:off + size] = ctr_enc_at(key, counter[::-1], off, bytes(plain[off:off + size]))
+    body = bytes(plain[0x4000:])
+    # the first section begins with the compressed part
+    cut = [(max(o, 0x4000), o + n - max(o, 0x4000), k, key, c) for o, n, k, key, c in layout if o + n > 0x4000]
+    head = nca[:0x4000] + b"NCZSECTN" + struct.pack("<Q", len(cut)) + b"".join(struct.pack("<QQQQ", o, n, k, 0) + key + c + bytes(8) for o, n, k, key, c in cut)
+    if block is None: return head + zstdenc.compress(body, window_log=20, size=False, checksum=False)
+    parts = []
+    for i in range(0, len(body), 1 << block):
+        c = body[i:i + (1 << block)]
+        z = zstdenc.compress(c, start=i >> block)
+        parts.append(z if len(z) < len(c) else c)
+    return head + b"NCZBLOCK" + struct.pack("<BBBBIQ", 2, 1, 0, block, len(parts), len(body)) + b"".join(struct.pack("<I", len(p)) for p in parts) + b"".join(parts)
+
+def hfs0(files):
+    names = b"".join(n.encode() + b"\0" for n, _ in files)
+    names += bytes(align(16 + 0x40 * len(files) + len(names), 0x200) - 16 - 0x40 * len(files) - len(names))
+    entries, data, at = b"", b"", 0
+    for n, d in files:
+        first = min(len(d), 0x200)
+        entries += struct.pack("<QQIIQ", len(data), len(d), at, first, 0) + hashlib.sha256(d[:first]).digest()
+        at += len(n) + 1
+        data += d + bytes(align(len(d), 0x200) - len(d))
+    return b"HFS0" + struct.pack("<III", len(files), len(names), 0) + entries + names + data
+def make_xci(files):
+    root = hfs0([("update", hfs0([])), ("normal", hfs0([])), ("secure", hfs0(files))])
+    head = bytearray(0xF000)
+    head[0x100:0x104] = b"HEAD"
+    struct.pack_into("<QQ", head, 0x130, 0xF000, 0x200)
+    return bytes(head) + root
+
+def make_nup(packages):
+    """packages: (title id, version, kind, flags, exefs, romfs, metadata); kinds 0 game, 1 update, 2 add-on."""
+    dirs, files, kids, names, blob, meta = [], [], [], b"", b"", []
+    def name(n):
+        nonlocal names
+        names += n.encode()
+        return struct.pack("<II", len(names) - len(n.encode()), len(n.encode()))
+    def put(d):
+        nonlocal blob
+        blob += bytes(align(len(blob), 16) - len(blob)) + d
+        return len(blob) - len(d)
+    def tree(n, t): # {"name": bytes or a tree}
+        me = len(dirs)
+        dirs.append(None)
+        mine = []
+        for k, v in sorted(t.items()):
+            if isinstance(v, dict): mine.append(("d", tree(k, v))); continue
+            z = zstdenc.compress(v, start=len(files)) if len(v) > 64 else v
+            packed = len(z) < len(v)
+            files.append((name(k), len(v), put(z if packed else v) if v else None, len(z if packed else v), packed, hashlib.sha256(v).digest()))
+            mine.append(("f", len(files) - 1))
+        dirs[me] = (name(n), mine)
+        return me
+    records = []
+    for tid, version, kind, flags, exefs, rom, tlv in packages:
+        root = tree("", {k: v for k, v in (("exefs", exefs), ("romfs", rom)) if v is not None})
+        find = lambda n: next((c for k, c in dirs[root][1] if k == "d" and names[struct.unpack("<II", dirs[c][0])[0]:][:5] == n), 0xFFFFFFFF)
+        records.append([tid, root, find(b"exefs"), find(b"romfs"), version, kind, flags, put(b"".join(struct.pack("<HHI", t, 0, len(d)) + d for t, d in tlv)) if tlv else None, sum(8 + len(d) for _, d in tlv)])
+    dtable = b""
+    for n, mine in dirs:
+        dtable += n + struct.pack("<IIQ", len(kids), len(mine), 0)
+        kids += [c if k == "d" else len(dirs) + c for k, c in mine]
+    size = 0x30 + 0x40 * len(records) + len(dtable) + 0x50 * len(files) + 4 * len(kids)
+    start = align(0x80 + size + len(names), 16)
+    toc = b"TOC\x01" + struct.pack("<IQQQQQ", len(records), len(dirs), len(files), size, len(names), 0)
+    for r in records: toc += struct.pack("<QIIIIBBHIQI20x", *r[:7], 0, 0, start + r[7] if r[7] is not None else 0, r[8])
+    toc += dtable
+    for n, full, at, stored, packed, sha in files: toc += n + struct.pack("<QQQ", full, start + at if at is not None else 0, stored if at is not None else 0) + sha + struct.pack("<BBH12x", packed, 0, 0)
+    toc += b"".join(struct.pack("<I", k) for k in kids) + names
+    head = b"NUP\x01" + struct.pack("<HHQQ", 0x80, 1, 0x80, len(toc)) + hashlib.sha256(toc).digest() + struct.pack("<QQII", start, start + len(blob), len(records), 0) + bytes(0x30)
+    return head + toc + bytes(start - 0x80 - len(toc)) + blob
 
 exefs_files = sorted((n, open(os.path.join(a.exefs, n), "rb").read()) for n in os.listdir(a.exefs))
 exefs_blob = pfs0(exefs_files)
@@ -345,12 +433,12 @@ def control(name, version, pid=pid):
     return make_nca([(0, 3) + ivfc_section(romfs({"/control.nacp": bytes(nacp)}))], pid, content=2)
 def package(files): return pfs0([(hashlib.sha256(f).hexdigest()[:32] + (".cnmt.nca" if k == 0 else ".nca"), f) for k, f in enumerate(files)])
 upd = make_nca([(1, 2) + sha_section(exefs2), (0, 3, Patched(own, moves, len(s1n)), hdn)], pid)
-open(os.path.join(a.out, "base.nsp"), "wb").write(package([meta(pid, 0, 0x80), nca, control(b"Game", b"1.0.0")]))
+open(os.path.join(a.out, "base.nsp"), "wb").write(package([meta(pid, 0, 0x80), nca, control(a.name.encode(), b"1.0.0")]))
 # a game of two programs: the second has a RomFS of its own and no control data
 two = make_nca([(1, 2) + s0, (0, 3) + ivfc_section(romfs({"/hello.txt": b"hello from the second program\n"}))], pid + 1)
-open(os.path.join(a.out, "two.nsp"), "wb").write(package([meta(pid, 0, 0x80), two, nca, control(b"Game", b"1.0.0")]))
-open(os.path.join(a.out, "update.nsp"), "wb").write(package([meta(pid + 0x800, 0x20000, 0x81), upd, control(b"Game", b"1.2.0")]))
-open(os.path.join(a.out, "old_update.nsp"), "wb").write(package([meta(pid + 0x800, 0x10000, 0x81), upd, control(b"Game", b"1.1.0")]))
+open(os.path.join(a.out, "two.nsp"), "wb").write(package([meta(pid, 0, 0x80), two, nca, control(a.name.encode(), b"1.0.0")]))
+open(os.path.join(a.out, "update.nsp"), "wb").write(package([meta(pid + 0x800, 0x20000, 0x81), upd, control(a.name.encode(), b"1.2.0")]))
+open(os.path.join(a.out, "old_update.nsp"), "wb").write(package([meta(pid + 0x800, 0x10000, 0x81), upd, control(a.name.encode(), b"1.1.0")]))
 open(os.path.join(a.out, "addon.nsp"), "wb").write(package([meta(pid + 0x1003, 0, 0x82), make_nca([(0, 3) + ivfc_section(romfs({"/extra.txt": b"an add-on\n"}))], pid + 0x1003, content=5)]))
 # ---- the game as the shop delivers it to someone who gets the update too: only what the update refers to
 used = []
@@ -365,7 +453,7 @@ for lo, hi in sorted(used):
     else: merged.append((lo, hi))
 assert sum(hi - lo for lo, hi in merged) < len(s1[0]), "nothing left out"
 thin = make_nca([(1, 2) + s0, (0, 3) + s1], pid, sparse=(1, merged))
-open(os.path.join(a.out, "sparse.nsp"), "wb").write(package([meta(pid, 0, 0x80), thin, control(b"Game", b"1.0.0")]))
+open(os.path.join(a.out, "sparse.nsp"), "wb").write(package([meta(pid, 0, 0x80), thin, control(a.name.encode(), b"1.0.0")]))
 # ---- the hashes of newer SDKs (SHA3-256), and hash layers that are not encrypted
 s0n = sha_section(exefs_blob, sha=hashlib.sha3_256)
 open(os.path.join(a.out, "sha3.nca"), "wb").write(make_nca([(1, 5) + s0n, (0, 6) + s1], pid, plain_hashes=(1, struct.unpack_from("<Q", s1[1], 0x10 + 0x18 * 5)[0])))
@@ -385,4 +473,77 @@ open(os.path.join(fw, "a.nca"), "wb").write(make_nca([(0, 3) + ivfc_section(romf
 ver = make_nca([(0, 3) + ivfc_section(romfs({"/file": bytes([17, 0, 1]).ljust(0x100, b"\0")}))], 0x0100000000000809, content=4)
 open(os.path.join(fw, "split.nca", "00"), "wb").write(ver[:5000])
 open(os.path.join(fw, "split.nca", "01"), "wb").write(ver[5000:])
+# ---- the same game in the other forms users have
+def compressed(files, block=None): return [(hashlib.sha256(f).hexdigest()[:32] + (".cnmt.nca" if k == 0 else ".ncz" if len(f) > 0x5000 and k != len(files) - 1 else ".nca"), make_ncz(f, block) if len(f) > 0x5000 and 0 < k < len(files) - 1 else f) for k, f in enumerate(files)]
+plain = lambda files: [(n, f) for n, f in ((hashlib.sha256(f).hexdigest()[:32] + (".cnmt.nca" if k == 0 else ".nca"), f) for k, f in enumerate(files))]
+parts = [meta(pid, 0, 0x80), nca, control(a.name.encode(), b"1.0.0")]
+parts_u = [meta(pid + 0x800, 0x20000, 0x81), upd, control(a.name.encode(), b"1.2.0")]
+write = lambda n, d: open(os.path.join(a.out, n), "wb").write(d)
+write("base.xci", make_xci(plain(parts)))
+write("base.nsz", pfs0(compressed(parts)))
+write("update.nsz", pfs0(compressed(parts_u)))
+write("base_blocks.nsz", pfs0(compressed(parts, 16)))
+write("base.xcz", make_xci(compressed(parts, 14)))
+write("update.nca", upd)
+write("control.nca", parts[2])
+title_ncz = pfs0([(n.replace(".nca", ".ncz"), make_ncz(d) if n.endswith(".nca") else d) for n, d in ((nca_name, nca2), (rights.hex() + ".tik", bytes(tik)))])
+write("game.nsz", title_ncz)
+def nacp(name, version): return (name.ljust(0x3060, b"\0") + version).ljust(0x4000, b"\0")
+exe = dict(exefs_files)
+npdm = exe.pop("main.npdm")
+files1 = {"hello.txt": b"hello from a NEXUS RomFS\n", "data": {"numbers.bin": bytes(range(256)) * 70, "empty": b""}, "more": {"note.txt": b"note\n", "deeper": {"leaf.txt": b"leaf\n"}}}
+files2 = {"hello.txt": b"hello from the update\n", "data": {"numbers.bin": bytes(range(256)) * 70 + b"longer now" * 300}, "new.bin": bytes(1000)}
+nup_base = (pid, 0, 0, 0, exe, files1, [(1, npdm), (2, nacp(a.name.encode(), b"1.0.0")), (4, b"1.0.0"), (5, a.name.encode())])
+nup_update = (pid + 0x800, 0x20000, 1, 0, {**exe, "main.npdm": npdm, "update.txt": b"from the update\n"}, files2, [(1, nacp(a.name.encode(), b"1.2.0")), (3, b"1.2.0")])
+write("base.nup", make_nup([nup_base]))
+write("update.nup", make_nup([nup_update]))
+write("all.nup", make_nup([nup_base, nup_update, (pid + 0x1003, 0, 2, 0, None, {"extra.txt": b"an add-on\n"}, [])]))
+write("complete.nup", make_nup([nup_base, nup_update[:3] + (1,) + nup_update[4:]]))
+write("addon.nup", make_nup([(pid + 0x1003, 0, 2, 0, None, {"extra.txt": b"an add-on\n"}, [])]))
+write("switch2.nup", make_nup([(0x0400000000AB0000,) + nup_base[1:]]))
+# ---- the program as a single NSO, with segments compressed as newer SDKs do
+def unlz4(b):
+    out, i = bytearray(), 0
+    def length(n):
+        nonlocal i
+        if n < 15: return n
+        while b[i] == 255: n += 255; i += 1
+        i += 1
+        return n + b[i - 1]
+    while True:
+        t = b[i]; i += 1
+        n = length(t >> 4)
+        out += b[i:i + n]; i += n
+        if i == len(b): return bytes(out)
+        off = b[i] | b[i + 1] << 8; i += 2
+        for _ in range(length(t & 15) + 4): out.append(out[-off])
+def zstd_nso(nso, zbic):
+    h = bytearray(nso[:0x100])
+    seg = [struct.unpack_from("<III", nso, 0x10 + 0x10 * i) for i in range(3)]
+    flags = struct.unpack_from("<I", nso, 0xC)[0]
+    body = b""
+    for i, (off, at, size) in enumerate(seg):
+        stored = struct.unpack_from("<I", nso, 0x60 + 4 * i)[0]
+        plain = unlz4(nso[off:off + stored]) if flags >> i & 1 else nso[off:off + size]
+        assert len(plain) == size
+        z = zstdenc.compress(plain, zbic=zbic, checksum=False, start=i)
+        struct.pack_into("<I", h, 0x10 + 0x10 * i, 0x100 + len(body))
+        struct.pack_into("<I", h, 0x60 + 4 * i, len(z))
+        body += z
+    struct.pack_into("<I", h, 0xC, flags | 0x87)
+    return bytes(h) + body
+write("main_zstd.nso", zstd_nso(exe["main"], False))
+write("main_zbic.nso", zstd_nso(exe["main"], True))
+os.makedirs(os.path.join(a.out, "exefs"), exist_ok=True) # and as a game's ExeFS folder
+write("exefs/main.nso", exe["main"])
+write("exefs/main.npdm", npdm)
+# ---- zstd by itself
+z = os.path.join(a.out, "zstd")
+os.makedirs(z, exist_ok=True)
+used = set()
+for name, d in zstdenc.samples(random.Random(5)):
+    write("zstd/%s.raw" % name, d)
+    for k, how in enumerate(({}, {"zbic": True}, {"window_log": 17, "size": False, "start": 2}, {"window_log": 12, "zbic": True, "start": 3})):
+        write("zstd/%s.%d.zst" % (name, k), zstdenc.compress(d, used=used, **how))
+assert len(used) == 15, used
 print("%s: program.nca %d bytes, game.nsp %d bytes (synthetic keys)" % (a.out, len(nca), len(nsp)))

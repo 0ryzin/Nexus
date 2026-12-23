@@ -16,6 +16,7 @@
 #include "horizon/services.h"
 #include "runtime/content.h"
 #include "kernel/kernel.h"
+#include "loader/npdm.h"
 
 namespace nexus::runtime {
 
@@ -55,12 +56,17 @@ public:
     // address space, the main thread's priority, core and stack size, and the SVCs and priorities
     // the process may use. "" on success.
     std::string LoadExeFs(const std::map<std::string, std::vector<u8>>& files, const std::string& name);
-    // Loads packaged content with the user's keys: a program NCA, an NSP (its tickets' title keys
-    // are added to `keys`; the program NCA is the one launched) or an XCI (its secure partition).
+    // Loads one NSO file. With a main.npdm beside it, it is a game's ExeFS folder, which is loaded whole (the
+    // modules' names with or without ".nso"; a romfs.bin beside them is its RomFS). Without, it is a program
+    // of its own, with what homebrew gets: a 64-bit process that may do everything.
+    std::string LoadNsoFile(const std::string& path, const std::string& name);
+    // Loads packaged content with the user's keys: a program NCA, an NSP or NSZ (its tickets' title keys
+    // are added to `keys`; the program NCA is the one launched), an XCI or XCZ (its secure partition), or a
+    // NUP container (which needs no keys).
     // The program's ExeFS (section 0) goes through LoadExeFs; its RomFS (section 1), if any, is
     // kept for the file-system services (romfs()). "" on success.
     // `extra`: the game's updates and add-ons (runtime/content.h); `program`: which of a game's programs.
-    std::string LoadContent(fs::StoragePtr file, fs::KeySet& keys, const std::string& name, const std::vector<fs::StoragePtr>& extra = {}, u32 program = 0);
+    std::string LoadContent(fs::StoragePtr file, fs::KeySet& keys, const std::string& name, const std::vector<fs::StoragePtr>& extra = {}, u32 program = 0, const fs::Unpack& unpack = {});
     // The user's installed firmware, for the shared fonts, system data and the system version; before a
     // game is started. The number of archives that could be opened.
     size_t UseFirmware(const std::string& registered_folder, const fs::KeySet& keys);
@@ -85,6 +91,7 @@ public:
     static kernel::Layout DefaultLayout36();
 
 private:
+    std::string LoadModules(const std::map<std::string, std::vector<u8>>& files, const loader::Npdm& npdm, const std::string& name);
     std::string StartMainThread(u64 entry, u64 stack_size, i32 priority, i32 core);
     std::unique_ptr<kernel::Kernel> kernel_;
     std::shared_ptr<kernel::Process> process_;

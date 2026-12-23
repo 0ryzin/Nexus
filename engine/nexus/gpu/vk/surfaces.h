@@ -177,12 +177,12 @@ public:
     void BeforeHeldAccess(const u8* host, u64 size) override;
     // Why a write-back made for someone else's access failed (once), or empty.
     std::string TakeError() { std::string e; e.swap(late_error_); return e; }
-    // The dirty surfaces over a place, other than `except`.
-    // The same for memory in several pieces: nothing newer on the device over any of them, nothing written since.
+    // For memory in several pieces: nothing newer on the device over any of them, nothing written since `stamp`.
     bool Quiet(AddressSpace& as, u64 address, u64 size, const std::vector<AddressSpace::Place>& pieces, GuestStamp& stamp) const {
         for (const auto& p : pieces) if (!DirtyOver(p).empty() || !Unchanged(as, address, size, p, stamp)) return false;
         return !pieces.empty();
     }
+    // The dirty surfaces over a place, other than `except`.
     std::vector<CachedSurface*> DirtyOver(const AddressSpace::Place& p, const CachedSurface* except = nullptr) const;
     // Whether guest bytes last known at `stamp` are still the same (false: they must be compared), and
     // stamping them now.

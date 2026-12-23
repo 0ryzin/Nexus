@@ -266,11 +266,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld llvm ninja-build cmake libvulkan-dev mesa-vulkan-drivers libxcb1-dev libudev-dev libxtst6 xvfb xauth imagemagick
-          pip install --quiet "playwright>=1.45,<2"
+          pip install --quiet "playwright>=1.45,<2" cryptography
       - name: Build the engine library, the guest program and the application
         run: |
           cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-          cmake --build build --target nexus_engine guest_programs
+          cmake --build build --target nexus_engine guest_programs guest_game_nsp
           cd app && go build -o "$RUNNER_TEMP/nexus-ui" .
       - name: Pick a game in NEXUS, play it inside the NEXUS window, answer its keyboard, go Home and back
         run: |
@@ -278,6 +278,11 @@ jobs:
           mkdir -p shots
           timeout 300 xvfb-run -a -s "-screen 0 1280x720x24 -noreset" python3 app/tools/uitest/independent_engine.py \
             "$RUNNER_TEMP/nexus-ui" "$RUNNER_TEMP/e2e" "$PWD/build/nexus_engine.so" "$PWD/build/guest/game_test.nro" "$PWD/shots"
+      - name: The same game as NSP, NSZ, XCI, XCZ, NUP, NCA, NSO and NRO
+        run: |
+          export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1) NEXUS_HARDWARE=
+          timeout 1200 xvfb-run -a -s "-screen 0 1280x720x24 -noreset" bash app/tools/uitest/independent_formats.sh \
+            "$RUNNER_TEMP/nexus-ui" "$RUNNER_TEMP/forms" "$PWD/build/nexus_engine.so" "$PWD/build/guest"
       - name: The console's dialogs in the interface (stand-in engine)
         working-directory: app
         run: |

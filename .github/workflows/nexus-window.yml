@@ -32,7 +32,7 @@ jobs:
       - name: Install what NEXUS and the engine are built with
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev clang lld llvm ninja-build cmake python3 libvulkan-dev mesa-vulkan-drivers libxcb1-dev libxtst6 locales xvfb xauth imagemagick
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev clang lld llvm ninja-build cmake python3 python3-cryptography libvulkan-dev mesa-vulkan-drivers libxcb1-dev libxtst6 locales xvfb xauth imagemagick
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
@@ -40,7 +40,7 @@ jobs:
       - name: The engine library and the guest program
         run: |
           cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target nexus_engine guest_programs
+          cmake --build build --target nexus_engine guest_programs guest_game_nsp
       - name: NEXUS with its own window
         working-directory: app
         run: CGO_ENABLED=1 go build -tags webkitgtk -o /tmp/nexus .
@@ -51,7 +51,7 @@ jobs:
           mkdir -p shots
           # (the runner allows no user namespaces, which WebKit's sandbox needs)
           WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 timeout 400 dbus-run-session -- xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
-            python3 app/tools/uitest/native_window.py /tmp/nexus /tmp/nexus-test build/nexus_engine.so build/guest/game_test.nro shots 2>&1 | tee result.txt
+            python3 app/tools/uitest/native_window.py /tmp/nexus /tmp/nexus-test build/nexus_engine.so build/guest/game_content/base.nsz shots 2>&1 | tee result.txt
           # what it said, where the run's page shows it
           grep "^PASS" result.txt | tail -n 9 | sed 's/^/::notice::/'  || true
           grep "^FAIL" result.txt | sed 's/^/::error::/' | head -9 || true
@@ -79,9 +79,11 @@ jobs:
         run: |
           $llvm = "C:\Program Files\LLVM\bin"
           $env:PATH = "$llvm;$env:PATH"
+          python -m pip install --quiet cryptography # (makes the test's packaged game)
+          if ($LASTEXITCODE) { exit 1 }
           cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl
           if ($LASTEXITCODE) { exit 1 }
-          cmake --build build --target nexus_engine guest_programs
+          cmake --build build --target nexus_engine guest_programs guest_game_nsp
           if ($LASTEXITCODE) { exit 1 }
       - name: NEXUS
         working-directory: app
@@ -99,7 +101,7 @@ jobs:
           $env:PATH = "$vk;$env:PATH"; $env:PYTHONUTF8 = "1"
           New-Item -ItemType Directory -Force shots | Out-Null
           $lib = (Get-ChildItem build -Filter nexus_engine.dll -Recurse | Select-Object -First 1).FullName
-          python app/tools/uitest/native_window.py "$env:RUNNER_TEMP\nexus.exe" "$env:RUNNER_TEMP\nexus-test" $lib build/guest/game_test.nro shots 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath result.txt
+          python app/tools/uitest/native_window.py "$env:RUNNER_TEMP\nexus.exe" "$env:RUNNER_TEMP\nexus-test" $lib build/guest/game_content/base.nsp shots 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath result.txt
           $r = Get-Content result.txt
           $r | Where-Object { $_ -match "^PASS" } | Select-Object -Last 9 | ForEach-Object { "::notice::$_" }
           $bad = @($r | Where-Object { $_ -match "^FAIL" })

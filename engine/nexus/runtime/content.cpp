@@ -11,8 +11,10 @@
 #include <iterator>
 
 #include "common/paths.h"
+#include "fs/nup.h"
 #include "fs/partition.h"
 #include "fs/romfs.h"
+#include "fs/romfs_build.h"
 
 namespace nexus::runtime {
 
@@ -47,7 +49,7 @@ std::string AddTickets(const fs::Partition& part, fs::KeySet& keys) {
 }
 
 // The archives of a package (NSP, XCI, or a single NCA).
-std::string Archives(const fs::StoragePtr& file, fs::KeySet& keys, std::vector<fs::StoragePtr>& out) {
+std::string Archives(const fs::StoragePtr& file, fs::KeySet& keys, const fs::Unpack& unpack, std::vector<fs::StoragePtr>& out) {
     if (!file) return "content unreadable";
     u8 magic[4] = {}, head[4] = {};
     file->Read(0, magic, 4);
@@ -67,19 +69,34 @@ std::string Archives(const fs::StoragePtr& file, fs::KeySet& keys, std::vector<f
     }
     if (std::string e = AddTickets(part, keys); !e.empty()) return e;
     const size_t before = out.size();
-    for (const auto& e : part.entries())
-        if (e.name.size() > 4 && e.name.substr(e.name.size() - 4) == ".ncz") return "this is a compressed package (NSZ or XCZ), which NEXUS's own engine cannot read yet; the NEXUS Engine can";
-    for (const auto& e : part.entries())
-        if (e.name.size() > 4 && e.name.substr(e.name.size() - 4) == ".nca") out.push_back(part.OpenFile(e));
+    for (const auto& e : part.entries()) {
+        const std::string ext = e.name.size() > 4 ? e.name.substr(e.name.size() - 4) : "";
+        if (ext == ".nca") out.push_back(part.OpenFile(e));
+        if (ext != ".ncz") continue; // (in NSZ and XCZ packages)
+        fs::StoragePtr nca;
+        if (std::string err = fs::OpenNcz(part.OpenFile(e), unpack, nca); !err.empty()) return err;
+        out.push_back(nca);
+    }
     return out.size() == before ? "no NCA in the package" : "";
 }
 
 struct Archive { std::shared_ptr<fs::Nca> nca; u32 version = 0; bool patch = false; };
 
+// Why there is nothing to start: what is there instead.
+std::string NoProgram(const std::vector<Archive>& all) {
+    if (all.size() != 1) return "no program NCA in the package";
+    switch (all[0].nca->content_type()) {
+    case fs::ContentType::Program: return "this archive holds a program's data only, not the program";
+    case fs::ContentType::Control: return "this archive holds only a game's name and icon, not the game; open the program's archive or the whole package";
+    case fs::ContentType::Manual: return "this archive holds only a game's manual, not the game; open the program's archive or the whole package";
+    default: return "this archive holds only data, not a game; open the program's archive or the whole package";
+    }
+}
+
 // Opens a package's archives; the versions come from its meta archives.
-std::string OpenPackage(const fs::StoragePtr& file, fs::KeySet& keys, std::vector<Archive>& out, std::vector<std::string>& notes) {
+std::string OpenPackage(const fs::StoragePtr& file, fs::KeySet& keys, const fs::Unpack& unpack, std::vector<Archive>& out, std::vector<std::string>& notes) {
     std::vector<fs::StoragePtr> files;
-    if (std::string e = Archives(file, keys, files); !e.empty()) return e;
+    if (std::string e = Archives(file, keys, unpack, files); !e.empty()) return e;
     std::string last;
     std::vector<Archive> list;
     u32 patch_version = 0;
@@ -109,21 +126,64 @@ std::string OpenPackage(const fs::StoragePtr& file, fs::KeySet& keys, std::vecto
     }
     return "";
 }
+
+// A game in NUP containers, which hold its files as they are. As Lichii reads them: the newest update's
+// ExeFS replaces the game's, its RomFS is laid over the game's, unless it says that it is complete.
+std::string OpenNupGame(const fs::StoragePtr& game, const std::vector<fs::StoragePtr>& extra, const fs::Unpack& unpack, GameContent& out) {
+    std::vector<fs::NupPackage> all;
+    if (std::string e = fs::OpenNup(game, unpack, all); !e.empty()) return e;
+    const fs::NupPackage *base = nullptr, *update = nullptr;
+    for (size_t k = 0; k < extra.size(); ++k) {
+        if (!extra[k] || !fs::IsNup(*extra[k])) { out.notes.push_back("extra file " + std::to_string(k + 1) + ": a game in a NUP package takes only NUP packages"); continue; }
+        std::vector<fs::NupPackage> more;
+        if (std::string e = fs::OpenNup(extra[k], unpack, more); !e.empty()) { out.notes.push_back("extra file " + std::to_string(k + 1) + ": " + e); continue; }
+        for (auto& p : more) if (p.kind != fs::NupPackage::Base) all.push_back(std::move(p));
+    }
+    for (const auto& p : all) if (p.kind == fs::NupPackage::Base && !base) base = &p;
+    const u64 mask = ~u64{0x1FFF};
+    for (const auto& p : all)
+        if (p.kind == fs::NupPackage::Update && (!base || (p.title_id & mask) == (base->title_id & mask)) && (!update || p.version > update->version)) update = &p;
+    if (!base && !update) return "the NUP package holds add-ons only, not a game";
+    const fs::NupPackage* const runs = update && update->exefs.count("main") ? update : base;
+    if (!runs || !runs->exefs.count("main")) return "the NUP package has no program (an ExeFS with a main module)";
+    out.program_id = base ? base->title_id : update->title_id & mask;
+    out.update_version = update ? std::max(update->version, 1u) : 0;
+    for (const auto& [name, f] : runs->exefs)
+        if (!f->ReadAll(out.exefs[name])) return "ExeFS file " + name + " unreadable";
+    if (!out.exefs.count("main.npdm")) {
+        const std::vector<u8>& npdm = !runs->npdm.empty() || !base ? runs->npdm : base->npdm;
+        if (npdm.empty()) return "the NUP package has no program metadata (NPDM)";
+        out.exefs["main.npdm"] = npdm;
+    }
+    out.control = update && !update->nacp.empty() ? update->nacp : base ? base->nacp : std::vector<u8>{};
+    std::map<std::string, fs::StoragePtr> files;
+    if (update) files = update->romfs;
+    if (base && !(update && update->complete)) files.insert(base->romfs.begin(), base->romfs.end()); // (what is there stays)
+    if ((base && base->has_romfs) || (update && update->has_romfs))
+        if (!(out.romfs = fs::BuildRomFs(files))) return "the NUP package's RomFS is too large";
+    out.programs[out.program_id] = out.romfs;
+    for (const auto& p : all)
+        if (p.kind == fs::NupPackage::AddOn && p.has_romfs) out.add_ons[p.title_id] = fs::BuildRomFs(p.romfs);
+    std::erase_if(out.add_ons, [](const auto& a) { return !a.second; });
+    if (out.program_id >> 56 == 4) out.notes.push_back("this is a Switch 2 game; NEXUS's own engine emulates the original Switch, so it is not expected to run. The NEXUS Engine is made for it");
+    return "";
+}
 } // namespace
 
-std::string OpenGame(fs::StoragePtr game, const std::vector<fs::StoragePtr>& extra, fs::KeySet& keys, GameContent& out, u32 program) {
+std::string OpenGame(fs::StoragePtr game, const std::vector<fs::StoragePtr>& extra, fs::KeySet& keys, GameContent& out, u32 program, const fs::Unpack& unpack) {
+    if (game && fs::IsNup(*game)) return program ? "the game has no program " + std::to_string(program) : OpenNupGame(game, extra, unpack, out);
     std::vector<Archive> all;
-    if (std::string e = OpenPackage(game, keys, all, out.notes); !e.empty()) return e;
+    if (std::string e = OpenPackage(game, keys, unpack, all, out.notes); !e.empty()) return e;
     const size_t own = all.size();
     for (size_t k = 0; k < extra.size(); ++k)
-        if (std::string e = OpenPackage(extra[k], keys, all, out.notes); !e.empty()) out.notes.push_back("extra file " + std::to_string(k + 1) + ": " + e);
+        if (std::string e = OpenPackage(extra[k], keys, unpack, all, out.notes); !e.empty()) out.notes.push_back("extra file " + std::to_string(k + 1) + ": " + e);
     // the game: the first program that is not an update (the lowest id, for games of several programs)
     const Archive* base = nullptr;
     for (size_t k = 0; k < own; ++k) {
         const Archive& a = all[k];
         if (a.nca->content_type() == fs::ContentType::Program && !a.patch && a.nca->section(0).present && (!base || a.nca->program_id() < base->nca->program_id())) base = &a;
     }
-    if (!base) return std::any_of(all.begin(), all.begin() + static_cast<long>(own), [](const Archive& a) { return a.patch; }) ? "this file is a game update; open the game itself" : "no program NCA in the package";
+    if (!base) return std::any_of(all.begin(), all.begin() + static_cast<long>(own), [](const Archive& a) { return a.patch; }) ? "this file is a game update; open the game itself" : NoProgram(all);
     const u64 first = base->nca->program_id();
     // one of the game's programs, and its newest update
     auto find = [&](u64 id, const Archive*& plain, const Archive*& newest) {

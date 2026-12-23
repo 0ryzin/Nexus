@@ -16,17 +16,29 @@ and from the format specifications named in each file.
 | PFS0 / HFS0 | `fs/partition.*` | Implemented, fixture-tested |
 | RomFS (IVFC data level) | `fs/romfs.*` | Implemented, fixture-tested |
 | NCA3 (header, key area, rights id, CTR sections, HierarchicalSha256 verification) | `fs/nca.*` | Implemented, fixture-tested, guest-execution-tested |
-| NSP (PFS0 + common tickets), XCI (secure HFS0 partition) | `runtime/runtime.cpp` `LoadContent` | NSP guest-execution-tested; XCI implemented, untested (no fixture yet) |
+| NSP (PFS0 + common tickets), XCI (secure HFS0 partition) | `runtime/runtime.cpp` `LoadContent` | Both guest-execution-tested with made-up packages |
 | Updates (BKTR: AesCtrEx and indirect storage) and compressed NCAs | `fs/bucket_tree.*`, `fs/nca.*` | Implemented, tested with synthetic packages (`test_content`, `guest_content_update`); no real update tried |
 | Game + updates + add-on content, control data, firmware fonts | `runtime/content.*` | Implemented, tested the same way |
 | Sparse sections (only what the update uses is stored; the rest reads as zeros), SHA3-256 hash kinds (5, 6), hash layers left unencrypted (encryption 5, 6) | implemented (23 Dec 2026) | `test_content`, synthetic archives |
-| **Compressed packages: NSZ, XCZ (`.ncz` archives)**; program segments compressed with ZBIC (flag bit 7, system 22.0.0+) | **missing** | The production engine plays NSZ and XCZ; a game in one of them cannot start on this engine yet. A zstd decoder is written but **not verified**, so it is not in the repository |
+| NSZ and XCZ (`.ncz` archives: one zstd stream, or blocks) | `fs/unpack.*`, `common/zstd.*` | Implemented; what comes out equals the original archive byte for byte (`test_content`, an update with its ranges included), guest-execution-tested. **Only with files of NEXUS's own small encoder** (`tools/zstdenc.py`): the decoder has not been compared with another zstd implementation or tried on a real NSZ |
+| Module segments compressed with zstd, or ZBIC, the console's variant (flag bit 7, system 22.0.0+) | `loader/nso.*`, `common/zstd.*` | The same |
+| NUP (Lichii's container of single files) | `fs/nup.*`, `fs/romfs_build.*` | Implemented, with updates and add-ons; guest-execution-tested with a made-up package. The games in NUP packages are mostly Switch 2 games, which this engine does not emulate: it says so and tries. Not read: further programs inside a package ("program1") and Switch 2 upgrade packs |
+| A single NSO | `runtime/runtime.cpp` `LoadNsoFile` | A game's ExeFS folder when `main.npdm` is beside it, else a program of its own; guest-execution-tested |
 | NCA2/NCA0, XTS sections, personalized tickets, IVFC verification | — | Reported as not implemented |
 
 **NSO.**
 - LZ4 block decompression, and the SHA-256 check of each decompressed segment when its flag is
   set.
-- zstd segments (flag bit 7, 22.0.0+) are reported as not implemented; they are not guessed at.
+- zstd or ZBIC segments (flag bit 7, 22.0.0+); the magic number of the data says which.
+
+**Compressed packages.** A stream can only be read from its start, so a long one (over 64 MB) is unpacked, as far as the
+game reads, into a temporary file in `<data>/independent/unpacked`, which is gone when the game ends, also after a crash.
+NEXUS's loading screen shows how far it is. It needs free disk space for the unpacked game and 1 GB more; without that
+the start fails and says how much is missing. Packages in blocks need no file. Speed here: 400 to 3000 MB/s of output.
+
+**From the library.** All eight forms (NSP, NSZ, XCI, XCZ, NUP, NCA, NSO, NRO) are started through the application by
+`app/tools/uitest/independent_formats.sh`. An NCA that is not a game's program, and a game's further modules, are not shown
+in the library; opened directly, the engine says what the file is.
 
 **NPDM.**
 - META: 64-bit flag, address space type, main thread priority/core/stack size, name.
@@ -89,7 +101,7 @@ independent check. It has to be made on the user's computer.
   - SHA-256: the FIPS 180-2 test vectors, including one million "a", and incremental updates.
   - LZ4: blocks written by hand from the block format description (length extensions,
     overlapping matches, malformed input).
-  - NSO: hash check, the zstd report, bounds.
+  - NSO: hash check, damaged zstd data, bounds.
   - NPDM: every decoded descriptor type, written by hand from switchbrew's table.
 - **Guest execution (`guest_exefs_64`, `guest_exefs_arm`, `guest_exefs_thumb`):** the guest test
   program is packed as an ExeFS:

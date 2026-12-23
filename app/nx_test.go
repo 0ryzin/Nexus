@@ -373,3 +373,47 @@ func TestXTSKnownVector(t *testing.T) {
 		t.Fatalf("xts mismatch: %x", data[:32])
 	}
 }
+
+func TestIdentifySingleArchives(t *testing.T) {
+	dir := t.TempDir()
+	k := testKeys{header: bytes.Repeat([]byte{0x11, 0x22}, 16), kak: bytes.Repeat([]byte{0x33}, 16), kek: bytes.Repeat([]byte{0x44}, 16)}
+	ks := LoadKeys(writeKeys(t, dir, k))
+	const id = 0x0100ABCD12340000
+	for _, c := range []struct {
+		content byte
+		id      uint64
+		kind    string
+	}{{0, id, "base"}, {2, id, "archive"}, {4, id, "archive"}, {0, 0x0100000000001000, "archive"}} { // a game, its icon, data, a program of the console
+		p := filepath.Join(dir, "0123456789abcdef0123456789abcdef.nca")
+		os.WriteFile(p, buildNCA(t, k, c.content, c.id, nil, nil, nil), 0o644)
+		info, err := IdentifyFile(p, ks)
+		if err != nil || info.Kind != c.kind || (c.kind == "base") != (info.TitleID == "0100ABCD12340000") {
+			t.Fatalf("type %d of %x: %+v %v", c.content, c.id, info, err)
+		}
+	}
+	if s := CleanTitle("0123456789abcdef0123456789abcdef.nca"); s != "Program 01234567" {
+		t.Fatal(s)
+	}
+	// executables: alone, and in a game's ExeFS folder
+	nso := append([]byte("NSO0"), make([]byte, 0xFC)...)
+	alone := filepath.Join(dir, "tool.nso")
+	os.WriteFile(alone, nso, 0o644)
+	if info, err := IdentifyFile(alone, ks); err != nil || info.Kind != "homebrew" {
+		t.Fatalf("%+v %v", info, err)
+	}
+	ex := filepath.Join(dir, "Some Game", "exefs")
+	os.MkdirAll(ex, 0o755)
+	npdm := make([]byte, 0x100)
+	copy(npdm, "META")
+	binary.LittleEndian.PutUint32(npdm[0x70:], 0x80)
+	binary.LittleEndian.PutUint64(npdm[0x90:], id)
+	os.WriteFile(filepath.Join(ex, "main.npdm"), npdm, 0o644)
+	for _, m := range []string{"main", "sdk"} {
+		p := filepath.Join(ex, m+".nso")
+		os.WriteFile(p, nso, 0o644)
+		info, err := IdentifyFile(p, ks)
+		if err != nil || (m == "main") != (info.Kind == "base" && info.Name == "Some Game" && info.TitleID == "0100ABCD12340000") || (m == "sdk") != (info.Kind == "archive") {
+			t.Fatalf("%s: %+v %v", m, info, err)
+		}
+	}
+}

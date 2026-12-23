@@ -54,7 +54,7 @@ func samePath(a, b string) bool {
 	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
 }
 
-var gameFileExts = map[string]bool{".nsp": true, ".xci": true, ".nsz": true, ".xcz": true, ".nup": true, ".nro": true}
+var gameFileExts = map[string]bool{".nsp": true, ".xci": true, ".nsz": true, ".xcz": true, ".nup": true, ".nro": true, ".nca": true, ".nso": true}
 
 type OlderGames struct {
 	Path  string   `json:"path"`

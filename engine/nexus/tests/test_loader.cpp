@@ -107,7 +107,7 @@ void Nso() {
     auto unchecked = MakeNso(text, 0x30);
     unchecked[0x100 + 5] ^= 1;
     CHECK(loader::LoadNso(unchecked, img).empty(), "unchecked segment loads despite a wrong hash");
-    CHECK(loader::LoadNso(MakeNso(text, 0xB8), img).find("zstd") != std::string::npos, "zstd segments reported");
+    CHECK(loader::LoadNso(MakeNso(text, 0xB9), img).find("zstd") != std::string::npos, "a zstd segment that holds none");
     auto trunc = MakeNso(text, 0x38);
     trunc.resize(0x400);
     CHECK(!loader::LoadNso(trunc, img).empty(), "segment outside the file rejected");

@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <random>
 
+#include "common/paths.h"
 #include "horizon/services.h"
 #include "kernel/memory_state.h"
 #include "loader/npdm.h"
@@ -159,6 +161,35 @@ std::string Runtime::LoadExeFs(const std::map<std::string, std::vector<u8>>& fil
     if (npdm_file == files.end()) return "ExeFS without main.npdm";
     loader::Npdm npdm;
     if (std::string e = loader::ParseNpdm(npdm_file->second, npdm); !e.empty()) return "main.npdm: " + e;
+    return LoadModules(files, npdm, name);
+}
+
+std::string Runtime::LoadNsoFile(const std::string& path, const std::string& name) {
+    const std::filesystem::path file = PathOf(path), dir = file.parent_path();
+    auto read = [](const std::filesystem::path& p, std::vector<u8>& out) { const auto s = fs::FileStorage::Open(Utf8Of(p)); return s && s->Size() <= 1u << 30 && s->ReadAll(out); };
+    std::error_code ec;
+    std::map<std::string, std::vector<u8>> files;
+    if (std::filesystem::is_regular_file(dir / "main.npdm", ec)) {
+        for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            if (!it->is_regular_file()) continue;
+            const std::string ext = Utf8Of(it->path().extension());
+            if (!ext.empty() && ext != ".nso" && ext != ".npdm") continue;
+            const std::string mod = ext == ".npdm" ? Utf8Of(it->path().filename()) : Utf8Of(it->path().stem());
+            if (!read(it->path(), files[mod])) return "cannot read " + mod;
+        }
+        if (std::filesystem::is_regular_file(dir / "romfs.bin", ec)) programs_[0] = romfs_ = fs::FileStorage::Open(Utf8Of(dir / "romfs.bin"));
+        return LoadExeFs(files, name);
+    }
+    if (!read(file, files["main"])) return "cannot read " + name;
+    loader::Npdm npdm;
+    npdm.name = name;
+    npdm.svcs.set();
+    npdm.main_stack_size = static_cast<u32>(kMainStackSize);
+    npdm.main_priority = static_cast<u8>(kMainThreadPriority);
+    return LoadModules(files, npdm, name);
+}
+
+std::string Runtime::LoadModules(const std::map<std::string, std::vector<u8>>& files, const loader::Npdm& npdm, const std::string& name) {
     kernel::Layout layout;
     switch (npdm.address_space) {
     case 3: layout = DefaultLayout39(); break;
@@ -211,9 +242,12 @@ std::string Runtime::LoadExeFs(const std::map<std::string, std::vector<u8>>& fil
     return StartMainThread(entry, npdm.main_stack_size, npdm.main_priority, npdm.main_core);
 }
 
-std::string Runtime::LoadContent(fs::StoragePtr file, fs::KeySet& keys, const std::string& name, const std::vector<fs::StoragePtr>& extra, u32 program) {
+std::string Runtime::LoadContent(fs::StoragePtr file, fs::KeySet& keys, const std::string& name, const std::vector<fs::StoragePtr>& extra, u32 program, const fs::Unpack& unpack) {
     GameContent g;
-    if (std::string e = OpenGame(std::move(file), extra, keys, g, program); !e.empty()) return e;
+    const auto why = std::make_shared<std::string>(); // an archive could not be unpacked
+    fs::Unpack u = unpack;
+    u.failed = [why, given = unpack.failed](const std::string& e) { if (why->empty()) *why = e; if (given) given(e); };
+    if (std::string e = OpenGame(std::move(file), extra, keys, g, program, u); !e.empty()) return why->empty() ? e : *why;
     for (const std::string& n : g.notes) kernel_->Trace("loader: " + n);
     notes_ = g.notes;
     romfs_ = g.romfs;
@@ -225,7 +259,7 @@ std::string Runtime::LoadContent(fs::StoragePtr file, fs::KeySet& keys, const st
     cfg_->programs = static_cast<u32>(std::max<size_t>(1, programs_.size()));
     char id[20];
     std::snprintf(id, sizeof id, "%016llx", static_cast<unsigned long long>(g.program_id));
-    kernel_->Trace(std::string("loader: program NCA ") + id + (romfs_ ? " with RomFS" : "") + (g.update_version ? ", update version " + std::to_string(g.update_version) : "") +
+    kernel_->Trace(std::string("loader: program ") + id + (romfs_ ? " with RomFS" : "") + (g.update_version ? ", update version " + std::to_string(g.update_version) : "") +
                    (add_ons_.empty() ? "" : ", " + std::to_string(add_ons_.size()) + " add-ons"));
     return LoadExeFs(g.exefs, name);
 }

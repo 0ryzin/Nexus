@@ -57,7 +57,7 @@ async def main():
         check(ind.get("present") and ind.get("selected") and not ind.get("problem"), f"the independent engine is chosen and intact {ind}")
         await until(lambda: H.api("/api/games").get("games"), 10)
         games = H.api("/api/games")["games"]
-        key = next(g["key"] for g in games if "Colour" in g["title"])
+        key = next(g["key"] for g in games if "Colour" in g["title"] and g["kind"] != "update")
         profile = H.api("/api/profiles")[0]["id"]
         H.api("/api/launch", {"key": key, "profileId": profile, "force": True}, timeout=60)
         ok = await until(lambda: look() == BLUE, 40)

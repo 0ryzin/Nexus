@@ -22,7 +22,12 @@ Nothing here is linked into the NEXUS Engine or runs a game.
 - **More forms of system calls and shader instructions** that games use in passing are carried out by NEXUS's own engine instead of
   stopping it. Found by reading; checked with test programs only.
 - **Games packed with newer development kits, and games delivered together with an update,** can be opened by NEXUS's own engine.
-  Checked with made-up archives. Compressed games (NSZ, XCZ) cannot yet; the NEXUS Engine plays them as before.
+  Checked with made-up archives.
+- **NEXUS's own engine opens NSP, NSZ, XCI, XCZ, NUP, NCA, NSO and NRO files**, with updates and add-ons, from the NEXUS library.
+  Compressed games are unpacked while they load, with the progress on the loading screen. Checked with made-up games only;
+  most games in NUP packages are for Switch 2, which this engine does not emulate.
+- **The library shows games in single NCA and NSO files** (for both engines; Settings, Game library, turns it off). Archives that are only a
+  part of a game are not shown.
 - **Games that stream their textures** through the console's virtual graphics memory no longer stop NEXUS's own engine.
   Found by reading; checked with test programs only.
 - **Scenes without shadow maps are no longer all in shadow** on NEXUS's own engine, and rare drawing settings that it lacks are left out

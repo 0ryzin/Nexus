@@ -158,7 +158,7 @@ int main(int argc, char** argv) {
     const bool exefs = std::filesystem::is_directory(argv[1]);
     std::string ext = std::filesystem::path(argv[1]).extension().string();
     for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    const bool content = ext == ".nca" || ext == ".nsp" || ext == ".xci";
+    const bool content = ext == ".nca" || ext == ".nsp" || ext == ".xci" || ext == ".nsz" || ext == ".xcz" || ext == ".nup";
     std::vector<nexus::u8> bytes;
     std::map<std::string, std::vector<nexus::u8>> files;
     if (exefs) {
@@ -184,7 +184,8 @@ int main(int argc, char** argv) {
     nexus::fs::KeySet keys;
     if (content) {
         std::vector<nexus::u8> text;
-        if (keys_path.empty() || !read(keys_path, text)) { std::fprintf(stderr, "packaged content needs the user's keys file (--keys)\n"); return 2; }
+        if (ext == ".nup" && keys_path.empty()) text.clear(); // (not encrypted)
+        else if (keys_path.empty() || !read(keys_path, text)) { std::fprintf(stderr, "packaged content needs the user's keys file (--keys)\n"); return 2; }
         if (std::string e = keys.LoadText(std::string(text.begin(), text.end())); !e.empty()) { std::fprintf(stderr, "keys file: %s\n", e.c_str()); return 2; }
         if (!title_keys_path.empty()) {
             if (!read(title_keys_path, text)) { std::fprintf(stderr, "cannot read %s\n", title_keys_path.c_str()); return 2; }
@@ -200,6 +201,7 @@ int main(int argc, char** argv) {
         for (const auto& n : rt.notes()) std::fprintf(stderr, "nexus_run: %s\n", n.c_str());
     }
     else if (program) load_error = "the program it asked for (" + std::to_string(program) + ") is not in this file";
+    else if (ext == ".nso") load_error = rt.LoadNsoFile(argv[1], argv[1]);
     else load_error = exefs ? rt.LoadExeFs(files, "") : rt.LoadNro(bytes, argv[1], aarch32);
     if (const std::string& e = load_error; !e.empty()) { std::fprintf(stderr, "load failed: %s\n", e.c_str()); return 2; }
     const auto r = rt.Run(max);

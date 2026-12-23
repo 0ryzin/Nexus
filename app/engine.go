@@ -816,7 +816,7 @@ func (e *Emulator) monitor(host EngineHost, st RunState, frameGenOn bool) {
 		})
 		if st.Phase == "starting" {
 			stage := map[string]string{"starting": "loading", "loading": "loading", "running": "starting"}[es.State]
-			if es.LoadStage == "shaders" || es.LoadStage == "precache" {
+			if es.LoadStage == "shaders" || es.LoadStage == "precache" || es.LoadStage == "unpacking" {
 				stage = es.LoadStage
 			}
 			if stage != "" && (stage != st.Stage || es.LoadDone != st.LoadDone || es.LoadTotal != st.LoadTotal || shaderStatusChanged(st.Shaders, es.Shaders)) {

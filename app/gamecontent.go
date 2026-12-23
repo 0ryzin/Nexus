@@ -128,8 +128,8 @@ func (c *GameContent) InspectUpdate(key, path string) (GameUpdate, error) {
 		return GameUpdate{}, err
 	}
 	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(path), "."))
-	if ext != "nsp" && ext != "nsz" && ext != "xci" && ext != "xcz" && ext != "nup" {
-		return GameUpdate{}, errors.New("Game updates are NSP, NSZ, XCI, XCZ or NUP packages.")
+	if ext != "nsp" && ext != "nsz" && ext != "xci" && ext != "xcz" && ext != "nup" && ext != "nca" {
+		return GameUpdate{}, errors.New("Game updates are NSP, NSZ, XCI, XCZ or NUP packages, or an NCA.")
 	}
 	fi, err := os.Stat(path)
 	if err != nil {

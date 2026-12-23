@@ -5,7 +5,7 @@
 # the screen; keys are typed through the X server.
 #
 #   xvfb-run -s "-screen 0 1280x720x24" python3 independent_engine.py \
-#       <NEXUS binary> <empty folder> <nexus_engine.so> <game_test.nro> [screenshot folder]
+#       <NEXUS binary> <empty folder> <nexus_engine.so> <game_test.nro, or the game in another form> [screenshot folder]
 import asyncio, ctypes, hashlib, json, os, shutil, subprocess, sys, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "perf"))
 BIN, D, ENGINE, GAME = sys.argv[1:5]
@@ -59,6 +59,7 @@ async def main():
             open(nand + "/progress.sav", "wb").write(bytes(range(256)) * 40)
             for f, t in (("keys/prod.keys", "made_up = 00\n"), ("nand/system/Contents/registered/a.nca", "made up")):
                 os.makedirs(os.path.dirname(os.path.join(D, "System", "Engine", f)), exist_ok=True)
+                if f.startswith("keys/") and not GAME.endswith((".nro", ".nso")): continue # (the test's own are there)
                 open(os.path.join(D, "System", "Engine", f), "w").write(t)
             kept = {k: tree(os.path.join(D, "System", "Engine", k)) for k in ("nand", "keys")}
             await H.enter(pg)
@@ -67,7 +68,7 @@ async def main():
             ind = H.api("/api/state")["emulator"]["independent"]
             check(ind.get("present") and ind.get("selected") and not ind.get("problem"), f"the independent engine is chosen and intact {ind}")
             shot("e2e-home")
-            await pg.evaluate("launchGame(S.games.find(g => g.title.includes('Colour')).key, true)")
+            await pg.evaluate("launchGame(S.games.find(g => g.title.includes('Colour') && g.kind !== 'update').key, true)")
             seen = set()
             for _ in range(60):
                 seen.add(await pg.evaluate("document.querySelector('.lx-status')?.textContent || ''"))
@@ -79,6 +80,10 @@ async def main():
             st = state()
             check(ok and st.get("embedded") and st.get("phase") == "playing", f"the game's picture is inside the NEXUS window ({pixel()}, embedded {st.get('embedded')})")
             check(len([w for w in children(root) if size(w)[0] > 300 and w not in before]) == 1, "no other window")
+            if os.environ.get("NEXUS_ONLY_START"): # (one game in all the forms users have it: independent_formats.sh)
+                H.api("/api/emulator/stop", {"force": False})
+                check(await until(lambda: not state().get("running"), 15), "closed")
+                return
             ini = open(D + "/System/Engine/config/session.ini").read() if os.path.exists(D + "/System/Engine/config/session.ini") else ""
             keys = {b: next((l.split("code:")[1].split(",")[0] for l in ini.splitlines() if l.startswith(f"player_0_button_{b}=") and "code:" in l), None) for b in ("a", "y", "plus")}
             names = {str(4 + i): chr(97 + i) for i in range(26)} | {"40": "Return", "51": "semicolon", "44": "space"} | {str(30 + i): str(i + 1) for i in range(9)}
@@ -158,3 +163,4 @@ async def main():
             await b.close()
     sys.exit(1 if fails else 0)
 asyncio.run(main())
+sys.exit(1 if fails else 0)

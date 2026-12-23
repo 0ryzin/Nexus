@@ -292,6 +292,7 @@ func (l *Library) scan(force bool, onlyPath string) error {
 
 	newCache := map[string]cacheEntry{}
 	byKey := map[string]*Game{}
+	parts := 0
 	for i, path := range files {
 		fi, err := os.Stat(path)
 		if err != nil {
@@ -348,6 +349,10 @@ func (l *Library) scan(force bool, onlyPath string) error {
 		}
 		ce.FirstSeen = first
 		newCache[path] = ce
+		if ce.Kind == "archive" { // a part of a game or of the firmware, not a game (identifyNCA)
+			parts++
+			continue
+		}
 		key := gameKey(GameInfo{TitleID: ce.TitleID, FullID: ce.FullID, Kind: ce.Kind}, path)
 		ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(path), "."))
 		g := Game{Key: key, Path: path, Dir: filepath.Dir(path), Format: ext, Size: fi.Size(),
@@ -396,6 +401,9 @@ func (l *Library) scan(force bool, onlyPath string) error {
 		}
 	}
 	l.app.Log.Printf("library: %d files, %d games, %d issues", len(files), len(games), len(errs))
+	if parts > 0 {
+		l.app.Log.Printf("library: %d NCA or NSO files are parts of games or of the firmware, not games; they are not shown", parts)
+	}
 	if n := l.app.Profiles.MergeStatAliases(l.statAliases()); n > 0 {
 		l.app.Log.Printf("library: merged %d play-time entries recorded under a game's old file-name key", n)
 	}

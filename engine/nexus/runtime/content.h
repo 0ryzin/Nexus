@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// A game's packaged content, put together from the user's own files: the game (NSP, XCI or a program
-// NCA), its updates and add-ons, and the parts of the console's firmware services need (fonts, the
+// A game's packaged content, put together from the user's own files: the game (NSP, NSZ, XCI, XCZ, NUP or a
+// program NCA), its updates and add-ons, and the parts of the console's firmware services need (fonts, the
 // system version). Everything is read in place, decrypted with the user's keys in memory; nothing is
 // written or copied. Original NEXUS code.
 #pragma once
@@ -12,6 +12,7 @@
 #include "fs/keys.h"
 #include "fs/nca.h"
 #include "fs/storage.h"
+#include "fs/unpack.h"
 
 namespace nexus::runtime {
 
@@ -29,7 +30,7 @@ struct GameContent {
 // `game` is the game itself, `extra` its updates and add-ons (a file for another game, or one that cannot
 // be opened, is left out with a note). `program`: which of the game's programs, for a game of several.
 // "" or why the game cannot be used.
-std::string OpenGame(fs::StoragePtr game, const std::vector<fs::StoragePtr>& extra, fs::KeySet& keys, GameContent& out, u32 program = 0);
+std::string OpenGame(fs::StoragePtr game, const std::vector<fs::StoragePtr>& extra, fs::KeySet& keys, GameContent& out, u32 program = 0, const fs::Unpack& unpack = {});
 
 // The user's installed firmware (the folder of registered NCAs).
 class Firmware {

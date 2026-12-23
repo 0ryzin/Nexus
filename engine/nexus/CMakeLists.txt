@@ -313,7 +313,7 @@ if(NEXUS_ENVYDIS AND Python3_FOUND)
            $<TARGET_FILE:shader_dump> ${NEXUS_ENVYDIS} 200000 1)
 endif()
 
-add_library(nexus_fs STATIC common/sha256.cpp common/aes.cpp fs/storage.cpp fs/keys.cpp fs/partition.cpp fs/romfs.cpp fs/nca.cpp fs/bucket_tree.cpp loader/lz4.cpp)
+add_library(nexus_fs STATIC common/sha256.cpp common/aes.cpp common/zstd.cpp fs/storage.cpp fs/keys.cpp fs/partition.cpp fs/romfs.cpp fs/romfs_build.cpp fs/unpack.cpp fs/nup.cpp fs/nca.cpp fs/bucket_tree.cpp loader/lz4.cpp)
 target_include_directories(nexus_fs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_fs PRIVATE ${NEXUS_WARNINGS})
 add_library(nexus_runtime STATIC runtime/content.cpp loader/nso.cpp loader/npdm.cpp loader/nro.cpp runtime/runtime.cpp)
@@ -603,16 +603,27 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
     add_custom_command(
       OUTPUT ${CONTENT_OUT}/program.nca ${CONTENT_OUT}/game.nsp ${CONTENT_OUT}/test.keys
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknca.py ${GUEST_OUT}/exefs_64 ${CONTENT_OUT}
-      DEPENDS ${GUEST_OUT}/exefs_64/main ${GUEST_OUT}/exefs_64/main.npdm ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknca.py
+      DEPENDS ${GUEST_OUT}/exefs_64/main ${GUEST_OUT}/exefs_64/main.npdm ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknca.py ${CMAKE_CURRENT_SOURCE_DIR}/tools/zstdenc.py
       VERBATIM)
     add_custom_target(guest_content ALL DEPENDS ${CONTENT_OUT}/program.nca)
+    # the very small game as a user has games: an NSP with control data, and its update (app/tools/uitest)
+    set(d ${GUEST_OUT}/exefs_game)
+    add_custom_command(
+      OUTPUT ${GUEST_OUT}/game_content/base.nsp
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${d}
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknso.py ${GUEST_OUT}/game/game_test.elf ${d}/main
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknpdm.py ${d}/main.npdm --program-id 0x0100000000AB0000 --services sm:,nvdrv,vi:u,hid,appletOE,acc:u0,audren:u
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknca.py ${d} ${GUEST_OUT}/game_content "--name=Colour Test"
+      DEPENDS ${GUEST_OUT}/game_test.nro ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknso.py ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknpdm.py ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknca.py ${CMAKE_CURRENT_SOURCE_DIR}/tools/zstdenc.py
+      VERBATIM)
+    add_custom_target(guest_game_nsp ALL DEPENDS ${GUEST_OUT}/game_content/base.nsp)
     add_test(NAME fs COMMAND test_fs ${CONTENT_OUT})
     add_test(NAME content COMMAND test_content ${CONTENT_OUT})
     # the game with its updates and an add-on: the update's program runs
     add_test(NAME guest_content_update COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
              $<TARGET_FILE:nexus_run> ${CONTENT_OUT}/base.nsp 72 --keys=${CONTENT_OUT}/test.keys --extra=${CONTENT_OUT}/update.nsp --extra=${CONTENT_OUT}/addon.nsp
              --firmware=${CONTENT_OUT}/registered SendSyncRequest CreateThread)
-    foreach(c program.nca game.nsp)
+    foreach(c program.nca game.nsp base.nsz base_blocks.nsz game.nsz base.xci base.xcz base.nup main_zstd.nso main_zbic.nso)
       add_test(NAME guest_content_${c} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
                $<TARGET_FILE:nexus_run> ${CONTENT_OUT}/${c} 72 --keys=${CONTENT_OUT}/test.keys SendSyncRequest CreateThread)
     endforeach()

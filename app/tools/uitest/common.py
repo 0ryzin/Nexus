@@ -21,7 +21,19 @@ def folder(D, ENGINE, GAME):
     json.dump({"version": "0.1.0-test", "api": 2, "files": {lib: sha}}, open(e + "/engine.json", "w"))
     games = os.path.abspath(D + "/Games")
     os.makedirs(games, exist_ok=True)
-    shutil.copy(GAME, games + "/Colour Test.nro")
+    if os.path.basename(GAME) == "main.nso": # with its main.npdm: a game's ExeFS folder
+        shutil.copytree(os.path.dirname(GAME), games + "/Colour Test/exefs")
+        return
+    form = os.path.splitext(GAME)[1]
+    if form in (".nro", ".nso"):
+        shutil.copy(GAME, games + "/Colour Test" + form)
+        return
+    # as users have games: the package, its update beside it, and the keys that open them (made up by engine/nexus/tools/mknca.py)
+    update = form if form in (".nsz", ".nup", ".nca") else ".nsp"
+    shutil.copy(GAME, games + "/Colour Test" + form)
+    shutil.copy(os.path.join(os.path.dirname(GAME), "update" + update), games + "/Colour Test update" + update)
+    os.makedirs(D + "/System/Engine/keys", exist_ok=True)
+    shutil.copy(os.path.join(os.path.dirname(GAME), "test.keys"), D + "/System/Engine/keys/prod.keys")
 
 
 # ---- what the engine plays, and a virtual controller (engine/nexus: audio/sink.h, input/pads_sdl.cpp) ----
