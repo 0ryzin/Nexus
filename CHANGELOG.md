@@ -27,6 +27,9 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   homebrew menu. An automatic test plays it inside the NEXUS window on Windows and Linux, with software graphics; no person has played it yet. Homebrew programs now find their own
   folder and files (`sdmc/switch/<name>/` in the engine's folder) and can start one another. Programs that use OpenGL's older colours
   and texture coordinates draw.
+- **32-bit games will run much faster on NEXUS's own engine.** Calls, returns, conditional instructions and long multiplications
+  were carried out one by one by the slow path; a test program with many calls is about seven times as fast. Measured with
+  test loops, not with a game.
 - **Mii characters of the 3DS and Wii U, and Miis that a game keeps, are converted** on NEXUS's own engine instead of stopping the game.
 - **Reports of a crash say where in the program it was called from.**
 - **Programs that deal with their own crashes can do so on NEXUS's own engine**, and the question whether a debugger watches is answered

@@ -37,7 +37,7 @@ public:
     static HaltInfo ClassifyArm(u32 word);
     // Same for T32: a 16-bit instruction in the low halfword (high halfword zero), or a 32-bit one as
     // hw1 << 16 | hw2. Classified outside an IT block.
-    static HaltInfo ClassifyThumb(u32 insn);
+    static HaltInfo ClassifyThumb(u32 insn, u8 itstate = 0);
 
 private:
     friend struct A32Exec;

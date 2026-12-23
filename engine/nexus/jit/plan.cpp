@@ -34,7 +34,7 @@ Plan MakePlan(const Block& b, bool (*cond_ok)(Opc, unsigned)) {
     for (u32 i = 0; i < n; ++i) {
         const Inst& x = b.code[i];
         if (x.op != Opc::CondHolds || users[i].empty()) continue;
-        p.skip[i] = std::all_of(users[i].begin(), users[i].end(), [&](u32 u) { const Inst& s = b.code[u]; return s.op == Opc::Select && s.a == i && s.b != i && s.c != i; });
+        p.skip[i] = std::all_of(users[i].begin(), users[i].end(), [&](u32 u) { const Inst& s = b.code[u]; return (s.op == Opc::Select && s.a == i && s.b != i && s.c != i) || s.op == Opc::SkipUnless || s.op == Opc::InterpIf; });
     }
     // flags that are only stored or tested: no packed form
     for (u32 i = 0; i < n; ++i) {
@@ -49,7 +49,8 @@ Plan MakePlan(const Block& b, bool (*cond_ok)(Opc, unsigned)) {
     for (u32 i = 0; i < n; ++i)
         if (Repeatable(b.code[i].op)) p.skip[i] = std::all_of(users[i].begin(), users[i].end(), [&](u32 u) { return b.code[u].op == Opc::Nzcv && p.skip[u]; });
 
-    if (n >= 2 && b.code[n - 1].op == Opc::Exit && b.code[n - 2].op == Opc::SetPC) {
+    if (n && b.code[n - 1].op == Opc::Exit && b.code[n - 1].aux == 1) p.leave = Plan::Indirect;
+    else if (n >= 2 && b.code[n - 1].op == Opc::Exit && b.code[n - 2].op == Opc::SetPC) {
         const u32 v = b.code[n - 2].a;
         const Inst& s = b.code[v];
         if (s.op == Opc::Const) { p.leave = Plan::Direct; p.target = s.imm; }
@@ -59,7 +60,7 @@ Plan MakePlan(const Block& b, bool (*cond_ok)(Opc, unsigned)) {
             p.target = b.code[s.b].imm;
             p.target_else = b.code[s.c].imm;
             p.skip[v] = true;
-        } else { p.leave = Plan::Indirect; p.exit_target = v; }
+        } else p.leave = Plan::Indirect;
         p.skip[n - 2] = p.leave != Plan::Indirect; // (the exit stores the PC)
     }
 
@@ -76,6 +77,7 @@ Plan MakePlan(const Block& b, bool (*cond_ok)(Opc, unsigned)) {
         p.calls_before[i + 1] = p.calls_before[i] + MayStop(x.op);
         if (p.skip[i]) continue;
         if (x.op == Opc::Select) { read_cond(x.a, i); read(x.b, i); read(x.c, i); continue; }
+        if (x.op == Opc::SkipUnless || x.op == Opc::InterpIf) { read_cond(x.a, i); continue; }
         if (x.op == Opc::SetNZCV && b.code[x.a].op == Opc::Nzcv && p.skip[x.a]) { read_flags_of(b.code[x.a].a, i); continue; }
         if (x.op == Opc::Exit) { if (p.leave == Plan::Either) read_cond(b.code[p.exit_select].a, i); continue; }
         const u32 ops[3] = {x.a, x.b, x.c};

@@ -397,8 +397,12 @@ two host threads costs about 12 microseconds each way there. Not measured on a m
 machine; the job's annotations; one run): ALU 2494, memory 1451, branchy 1137, FP mixed 1779, A32 ALU 1430 guest MIPS.
 This is a server processor: not a Switch, a handheld or a game.
 
-**What remains:** AArch32 BX and IT blocks are interpreted. These loops fit in the caches and translate once, which a
-game does not.
+**32-bit code without the interpreter** (23 Dec 2026, the two-processor test machine, which was about half as fast that day
+as in the table above; before and after measured the same day): A32 branchy went from about 132 to **925 MIPS** and T32
+branchy to **870** (15 to 18 times the interpreter), with no interpreted instruction left in them. The function calls and
+returns, PUSH/POP and conditional instructions of 32-bit programs were interpreted before.
+
+**What remains:** these loops fit in the caches and translate once, which a game does not.
 
 ## Global memory in place (16 Dec 2026, NEXUS's own Vulkan renderer, measured)
 

@@ -115,38 +115,30 @@ and `State::thumb` at every block boundary.
 `ClassifyThumb`). Only encodings it accepts are translated natively, so UNDEFINED and
 UNPREDICTABLE handling is exactly the interpreter's.
 
-**Native forms.**
-- **A32:**
-  - data processing (immediate, and register with an immediate shift, including RRX);
-  - MOVW/MOVT, MUL/MLA, UBFX/SBFX;
-  - LDR/STR/LDRB/STRB (immediate and register offsets);
-  - LDRH/STRH/LDRSB/LDRSH;
-  - B/BL.
+**Native forms.** All integer instructions that compilers use in both instruction sets: data processing with every kind of
+operand, multiplies (long, halfword and dual ones, too), division, bit fields, extension, reversal, SSAT/USAT, single,
+dual and multiple loads and stores with every addressing form, PUSH/POP, the exclusives and acquire/release forms,
+barriers, the thread ID registers, and every branch: BX/BLX, TBB/TBH, and data processing, LDR, LDM and POP to the PC.
 
-  Conditional instructions use `Select` on every state write. Conditional loads/stores fall back.
-- **T32 16-bit:**
-  - shifts by immediate, ADD/SUB (register and immediate), MOV/CMP/ADD/SUB with an 8-bit
-    immediate;
-  - the ALU group, except register-controlled shifts;
-  - high-register ADD/CMP/MOV;
-  - all single loads/stores, including literal and SP-relative;
-  - ADR, ADD/SUB SP, SXT/UXT;
-  - B, B<c>, CBZ/CBNZ.
-- **T32 32-bit:**
-  - data processing with a modified immediate (ThumbExpandImm_C) or a shifted register,
-    including ORN;
-  - ADDW/SUBW/ADR, MOVW/MOVT, UBFX/SBFX;
-  - single loads/stores in every addressing form except unprivileged;
-  - MUL/MLA;
-  - BL, B.W, B<c>.W.
+**Conditions.** A conditional instruction with simple results chooses between old and new values (`Select`). One that
+accesses memory, or has other effects, is passed over: `SkipUnless` jumps to the instruction's `SkipEnd`. No value made in
+between may be used after it (`Validate` checks that), and the redundancy pass keeps only what held before.
 
-**Fallbacks.** Everything else runs on the A32 interpreter from inside the block. Examples:
-LDM/STM/PUSH/POP, BX/BLX (they change the T bit), VFP/NEON, and writes to the PC other than plain
-branches. After a fallback the block continues only when the PC is the next instruction, the
-state is unchanged and CPSR.IT is 0; otherwise it leaves.
+**Rare cases stay with the interpreter.** `InterpIf` runs the instruction there instead of the code that follows, when a
+condition known before its first effect holds: an LDM or STM that is misaligned or crosses a page (so a fault has the
+interpreter's address and nothing is half done), a misaligned exclusive, a branch to an ARM address with bit 1 set.
 
-**IT blocks.** Blocks are entered only outside IT blocks. An IT instruction is a fallback and ends
-the block; the instructions inside the IT block are interpreted.
+**Fallbacks.** The parallel add/subtract group, SEL, USAD8, the saturating QADD group, CRC32, MRS/MSR, most of CP15 and
+VFP/NEON run on the A32 interpreter from inside the block. After a fallback the block continues only when the PC is
+the next instruction, the state is unchanged and CPSR.IT is what the block expects; otherwise it leaves.
+
+**IT blocks.** Blocks are entered only outside IT blocks. An IT instruction and the one to four instructions it governs are
+translated together, each with its condition; CPSR.IT is stored before anything that can stop, so a fault in the middle
+leaves the interpreter's state (it then runs the rest of the IT block). When they do not all fit in the block (its length
+limit, the end of the page), the IT instruction ends it.
+
+**Computed branches** look up the next block in generated code, as AArch64's do, with the key made from the PC and the
+Thumb bit.
 
 **Block keys.** AArch32 keys are the PC plus bit 62 (AArch32) and bit 61 (Thumb), so the same
 bytes executed as A32 and as T32 have separate translations. An AArch64 PC with any of bits 63..61
@@ -165,11 +157,7 @@ set is never looked up; the interpreter reports the fetch fault.
   first missed because the random T32 generator never produced `11110` first halfwords; the
   generator was fixed.
 
-**Not yet native.**
-- BX/BLX need a T-bit write op.
-- IT blocks would need static IT tracking within blocks plus an IT-state write op.
-- LDM/STM/PUSH/POP, register-controlled shifts, multiplies that set flags, the other media
-  instructions, and VFP/NEON are all fallbacks.
+**Not yet native.** VFP and NEON.
 
 ## x86-64 back end (`jit/x64_backend.cpp`, `jit/x64_emit.cpp`)
 
@@ -225,7 +213,7 @@ switches are exactly the interpreter's.
 - A constant target has a `Link`: a cell with the address of the target's code, or of the way out while there is
   none. Blocks jump through it. Dropping a block changes the cell and never the code, which stays W^X.
 - A computed target (BR, RET) is looked up in the direct-mapped table `Lookup` also uses.
-- Blocks that end in the interpreter, and AArch32 blocks with computed targets, leave.
+- Blocks that end in the interpreter leave.
 
 **Plan** (`jit/plan.h`). Before generating a block, the back end works out:
 - which flag results are only stored or tested: the host's own flags are used, and the comparison is repeated next

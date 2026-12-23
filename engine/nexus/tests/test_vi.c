@@ -108,11 +108,15 @@ typedef struct { char data[0x40]; } DisplayName;
 
 static void Display(u64* display_id, Handle* vsync) {
     DisplayName dn = {{0}};
+    strcpy(dn.data, "Television");
+    u64 id = 0, external = 0;
+    CHECK(serviceDispatchInOut(&g_ads, 1010, dn, id) == MAKERESULT(114, 7), "OpenDisplay of a name that the console does not have: NotFound");
+    memset(&dn, 0, sizeof dn);
     strcpy(dn.data, "External");
-    u64 id = 0;
-    CHECK(serviceDispatchInOut(&g_ads, 1010, dn, id) == NV_GAP, "OpenDisplay(External) is a gap");
+    CHECK(serviceDispatchInOut(&g_ads, 1010, dn, external) == 0 && external && serviceDispatchIn(&g_ads, 1020, external) == 0, "OpenDisplay(External), closed again");
+    memset(&dn, 0, sizeof dn);
     strcpy(dn.data, "Default");
-    CHECK(serviceDispatchInOut(&g_ads, 1010, dn, id) == 0 && id, "OpenDisplay(Default)");
+    CHECK(serviceDispatchInOut(&g_ads, 1010, dn, id) == 0 && id && id != external, "OpenDisplay(Default)");
     struct { s64 w, h; } res = {0, 0};
     CHECK(serviceDispatchInOut(&g_ads, 1102, id, res) == 0 && res.w == 1920 && res.h == 1080, "GetDisplayResolution: 1080p (switchbrew)");
     Handle ev = 0;

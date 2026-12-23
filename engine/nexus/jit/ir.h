@@ -57,6 +57,9 @@ enum class Opc : u8 {
     SetExcl,    // the exclusive monitor: aux = access size in bytes, a = address, b = the value read
     ClearExcl,
     ExclHolds,  // I1: the monitor holds address a and size aux
+    GetField, SetField, // aux = StateField, one of the small parts of the State; SetField: a = value
+    GetS, SetS, // I32: 32 bits of the SIMD&FP registers, aux = 0..63 counted from V0's lowest (AArch32's S registers and
+                // the halves of its D registers)
     Fence,      // aux: kFenceLoads (earlier loads before what follows), kFenceStores, kFenceFull, or kFenceWeak: a full
                 // one that only hosts with weaker ordering than x86-64 need
     // the current guest instruction, a floating-point or SIMD one, run by host SIMD code (simd.h); its V registers
@@ -65,10 +68,17 @@ enum class Opc : u8 {
     SimdIn,     // a = the instruction's general register operand
     SimdOut,    // the instruction's general register result, or its packed NZCV when aux = 1
     // leaving the block / calling the interpreter
+    // a part of the current guest instruction that is passed over: from here to its SkipEnd (one for all of an
+    // instruction's). Values made in between are not used after it.
+    SkipUnless, // a = I1: pass over unless it holds
+    InterpIf,   // a = I1: if it holds, the interpreter runs the instruction (as Interp, imm too) in place of the rest
+    SkipEnd,
     Interp,     // run the current guest instruction (GuestInst) on the interpreter; imm = 1 + index into
                 // Block::decoded (its decoded form), or 0 to fetch and decode it again
-    Exit,       // end of block: SetPC has been done; aux = 0 normal
+    Exit,       // end of block: SetPC has been done; aux = 1: the State's PC (and Thumb) are a computed branch's
 };
+
+enum StateField : u8 { kFieldThumb, kFieldIt, kFieldQ, kFieldGe, kFieldFpsr, kFieldFpcr, kStateFields };
 
 enum FenceKind : u8 { kFenceLoads = 1, kFenceStores = 2, kFenceFull = 3, kFenceWeak = 4 };
 

@@ -39,9 +39,11 @@ struct Helpers {
 struct BlockEnv {
     Helpers helpers;
     std::function<const Link*(u64 pc)> link; // the Link for a constant target in the block's execution state
-    // a computed target is looked up in ctx->fast at (pc >> 2) % kFastEntries with the PC as its key (AArch64;
-    // AArch32 blocks leave instead)
+    // a computed target is looked up in ctx->fast at (pc >> 2) % kFastEntries with the PC as its key
     bool link_computed = true;
+    // AArch32: the key is (4 | Thumb << 1 | key_low) << 60 | pc, at (pc >> 1) % kFastEntries
+    bool aarch32 = false;
+    u8 key_low = 0;
 };
 constexpr u32 kFrameSlots = 256; // 8-byte stack slots a block may use
 

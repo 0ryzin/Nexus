@@ -41,7 +41,8 @@ const char* OpcName(Opc o) {
     static const char* const n[] = {"guest_inst", "const", "get_x", "set_x", "get_sp", "set_sp", "get_nzcv", "set_nzcv", "set_pc", "get_v", "set_v",
                                     "add", "sub", "and", "or", "xor", "and_not", "not", "neg", "mul", "shl", "lshr", "ashr", "ror",
                                     "umulhi", "smulhi", "udiv", "sdiv", "sext8", "sext16", "sext32", "zext8", "zext16", "zext32",
-                                    "add.f", "sub.f", "adc.f", "sbc.f", "logic.f", "nzcv", "clz", "byteswap", "cond", "select", "load", "store", "store_excl", "load_v", "store_v", "move_v", "get_special", "set_excl", "clear_excl", "excl_holds", "fence", "simd", "simd_in", "simd_out", "interp", "exit"};
+                                    "add.f", "sub.f", "adc.f", "sbc.f", "logic.f", "nzcv", "clz", "byteswap", "cond", "select", "load", "store", "store_excl", "load_v", "store_v", "move_v", "get_special", "set_excl", "clear_excl", "excl_holds", "get_field", "set_field", "get_s", "set_s", "fence", "simd", "simd_in", "simd_out", "skip_unless", "interp_if", "skip_end", "interp", "exit"};
+    static_assert(sizeof n / sizeof *n == static_cast<size_t>(Opc::Exit) + 1);
     return n[static_cast<unsigned>(o)];
 }
 
@@ -49,6 +50,7 @@ bool HasValue(Opc o) {
     switch (o) {
     case Opc::GuestInst: case Opc::SetX: case Opc::SetSP: case Opc::SetNZCV: case Opc::SetPC: case Opc::SetV:
     case Opc::Store: case Opc::LoadV: case Opc::StoreV: case Opc::MoveV: case Opc::SetExcl: case Opc::ClearExcl: case Opc::Fence: case Opc::Simd: case Opc::SimdIn:
+    case Opc::SetField: case Opc::SetS: case Opc::SkipUnless: case Opc::InterpIf: case Opc::SkipEnd:
     case Opc::Interp: case Opc::Exit: return false;
     default: return true;
     }
@@ -58,6 +60,7 @@ bool HasSideEffects(Opc o) {
     switch (o) {
     case Opc::GuestInst: case Opc::SetX: case Opc::SetSP: case Opc::SetNZCV: case Opc::SetPC: case Opc::SetV:
     case Opc::Load: case Opc::Store: case Opc::StoreExcl: case Opc::LoadV: case Opc::StoreV: case Opc::MoveV: case Opc::SetExcl: case Opc::ClearExcl: case Opc::Fence: case Opc::Simd: case Opc::SimdIn: case Opc::SimdOut:
+    case Opc::SetField: case Opc::SetS: case Opc::SkipUnless: case Opc::InterpIf: case Opc::SkipEnd:
     case Opc::Interp: case Opc::Exit: return true;
     default: return false;
     }
@@ -74,11 +77,12 @@ bool WritesMemory(Opc o) { return o == Opc::Store || o == Opc::StoreExcl || o ==
 int NumOperands(Opc o) {
     switch (o) {
     case Opc::GuestInst: case Opc::Const: case Opc::GetX: case Opc::GetSP: case Opc::GetNZCV: case Opc::GetV: case Opc::Interp: case Opc::Exit:
-    case Opc::MoveV: case Opc::ClearExcl: case Opc::Fence: case Opc::GetSpecial: case Opc::Simd: case Opc::SimdOut: return 0;
+    case Opc::MoveV: case Opc::ClearExcl: case Opc::Fence: case Opc::GetSpecial: case Opc::Simd: case Opc::SimdOut: case Opc::GetField: case Opc::GetS: case Opc::SkipEnd: return 0;
     case Opc::SetX: case Opc::SetSP: case Opc::SetNZCV: case Opc::SetPC: case Opc::SetV: case Opc::Not: case Opc::Neg:
     case Opc::SExt8: case Opc::SExt16: case Opc::SExt32: case Opc::ZExt8: case Opc::ZExt16: case Opc::ZExt32:
     case Opc::LogicF: case Opc::Nzcv: case Opc::CondHolds: case Opc::Load:
-    case Opc::Clz: case Opc::ByteSwap: case Opc::LoadV: case Opc::StoreV: case Opc::ExclHolds: case Opc::SimdIn: return 1;
+    case Opc::Clz: case Opc::ByteSwap: case Opc::LoadV: case Opc::StoreV: case Opc::ExclHolds: case Opc::SimdIn:
+    case Opc::SetField: case Opc::SetS: case Opc::SkipUnless: case Opc::InterpIf: return 1;
     case Opc::AdcF: case Opc::SbcF: case Opc::Select: case Opc::StoreExcl: return 3;
     default: return 2;
     }
@@ -89,10 +93,12 @@ std::string Validate(const Block& b) {
     if (b.code.empty() || b.code.back().op != Opc::Exit) return "block does not end with exit";
     if (b.guest_insts == 0) return "block covers no guest instruction"; // it could never make progress
     bool seen_inst = false;
+    i64 region = -1;       // where the open passed-over part begins
+    std::vector<bool> hidden(b.code.size(), false); // defined in one that has ended
     for (u32 i = 0; i < b.code.size(); ++i) {
         const Inst& x = b.code[i];
         if (x.op == Opc::GuestInst) seen_inst = true;
-        if ((MayStop(x.op) || x.op == Opc::Simd || x.op == Opc::SimdIn || x.op == Opc::SimdOut) && !seen_inst) {
+        if ((MayStop(x.op) || x.op == Opc::Simd || x.op == Opc::SimdIn || x.op == Opc::SimdOut || x.op == Opc::SkipUnless || x.op == Opc::InterpIf) && !seen_inst) {
             std::snprintf(t, sizeof t, "%u: %s before any guest_inst", i, OpcName(x.op));
             return t;
         }
@@ -101,6 +107,16 @@ std::string Validate(const Block& b) {
             if (ops[k] >= i) { std::snprintf(t, sizeof t, "%u: %s uses %u, not defined before it", i, OpcName(x.op), ops[k]); return t; }
             if (!HasValue(b.code[ops[k]].op)) { std::snprintf(t, sizeof t, "%u: %s uses %u (%s), which has no value", i, OpcName(x.op), ops[k], OpcName(b.code[ops[k]].op)); return t; }
         }
+        for (int k = 0; k < NumOperands(x.op); ++k)
+            if (hidden[ops[k]]) { std::snprintf(t, sizeof t, "%u: %s uses %u, which may have been passed over", i, OpcName(x.op), ops[k]); return t; }
+        if ((x.op == Opc::SkipUnless || x.op == Opc::InterpIf) && region < 0) region = i;
+        if (x.op == Opc::SkipEnd) {
+            if (region < 0) { std::snprintf(t, sizeof t, "%u: skip_end without a beginning", i); return t; }
+            for (u32 k = static_cast<u32>(region); k < i; ++k) hidden[k] = b.code[k].op != Opc::Const;
+            region = -1;
+        }
+        if ((x.op == Opc::GuestInst || x.op == Opc::Exit) && region >= 0) { std::snprintf(t, sizeof t, "%u: %s inside a passed-over part", i, OpcName(x.op)); return t; }
+        if (((x.op == Opc::GetS || x.op == Opc::SetS) && x.aux > 63) || ((x.op == Opc::GetField || x.op == Opc::SetField) && x.aux >= kStateFields)) { std::snprintf(t, sizeof t, "%u: part of the state", i); return t; }
         if (x.op == Opc::Nzcv) {
             const Opc p = b.code[x.a].op;
             if (p != Opc::AddF && p != Opc::SubF && p != Opc::AdcF && p != Opc::SbcF && p != Opc::LogicF) {

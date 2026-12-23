@@ -35,6 +35,11 @@ constexpr u32 kTlbRead = offsetof(JitContext, tlb_read), kTlbWrite = offsetof(Ji
 static_assert(sizeof(TlbEntry) == 16 && offsetof(TlbEntry, offset) == 8 && kTlbEntries == 256 && kTlbWrite == kTlbRead + 4096 && kTlbRead <= 504 && kTlbRead % 8 == 0);
 constexpr u32 kVtmp = offsetof(JitContext, vtmp);
 static_assert(kVtmp % 16 == 0 && offsetof(State, vreg) % 16 == 0);
+// the parts of the State that GetField and SetField reach
+struct Field { u32 at; u8 log2; };
+constexpr Field kFields[kStateFields] = {{offsetof(State, thumb), 0}, {offsetof(State, itstate), 0}, {offsetof(State, q), 0}, {offsetof(State, ge), 0}, {offsetof(State, fpsr), 2}, {offsetof(State, fpcr), 2}};
+static_assert(sizeof(State::itstate) == 1 && sizeof(State::ge) == 1 && sizeof(State::fpsr) == 4 && sizeof(State::fpcr) == 4);
+constexpr u32 kTempSave = 8 * kFrameSlots; // where a way to the interpreter keeps X9-X15
 constexpr u64 kSpread = 0x08040201; // bits 3..0 <-> the lowest bits of four bytes, by multiplication (no carries)
 
 // Every AArch64 condition can be tested after repeating the operation: the flags are the guest's.
@@ -132,7 +137,7 @@ struct Gen {
 } // namespace
 
 void StubA64(Emitter& e, size_t& leave_at) {
-    constexpr u32 frame = 8 * kFrameSlots;
+    constexpr u32 frame = kTempSave + 64;
     static_assert(frame % 16 == 0 && frame < 4096);
     e.StpPre(29, 30, SP, -96);
     e.Stp(19, 20, SP, 16);
@@ -171,6 +176,8 @@ std::string CompileA64(const Block& blk, const BlockEnv& env, Emitter& e) {
     };
 
     struct Slow { u32 inst; Label entry, back; u32 cur; u64 pc; };
+    Label skip; // the end of the part being passed over
+    std::vector<size_t> skip_slow; // the slow paths that go there
     std::vector<Slow> slow; // the helper calls of loads and stores, after the block's own code
     slow.reserve(nvals);
     std::vector<Label> stop_at(blk.guest_insts + 1), interp_stop_at(blk.guest_insts + 1), smc_at(blk.guest_insts + 1);
@@ -335,6 +342,26 @@ std::string CompileA64(const Block& blk, const BlockEnv& env, Emitter& e) {
             g.Done(i, d);
             break;
         }
+        case Opc::GetField: { const Reg d = g.Def(i, 0); e.Load(d, kState, kFields[x.aux].at, kFields[x.aux].log2); g.Done(i, d); break; }
+        case Opc::SetField: e.Store(g.Use(x.a, 0), kState, kFields[x.aux].at, kFields[x.aux].log2); break;
+        case Opc::GetS: { const Reg d = g.Def(i, 0); e.Load(d, kState, VOff(0, 0) + 4 * x.aux, 2); g.Done(i, d); break; }
+        case Opc::SetS: e.Store(g.Use(x.a, 0), kState, VOff(0, 0) + 4 * x.aux, 2); break;
+        case Opc::SkipUnless: { const Cond c = g.Test(x.a); e.Bcond(static_cast<Cond>(static_cast<u8>(c) ^ 1), skip); break; }
+        case Opc::InterpIf: {
+            const Cond c = g.Test(x.a);
+            wrote = true;
+            slow.push_back({i, {}, {}, cur, cur_pc});
+            skip_slow.push_back(slow.size() - 1);
+            e.Bcond(c, slow.back().entry);
+            break;
+        }
+        case Opc::SkipEnd:
+            e.Bind(skip);
+            for (size_t k : skip_slow) e.Bind(slow[k].back);
+            skip = {};
+            skip_slow.clear();
+            g.live_flags = -1;
+            break;
         case Opc::Interp:
             wrote = true;
             e.MovRI(0, cur_pc);
@@ -416,7 +443,13 @@ std::string CompileA64(const Block& blk, const BlockEnv& env, Emitter& e) {
                 static_assert(kFastEntries == 4096);
                 e.Load(0, kState, kPcOff, 3);
                 e.Load(1, kCtx, kFast, 3);
-                e.Ubfx(2, 0, 2, 12);
+                e.Ubfx(2, 0, env.aarch32 ? 1 : 2, 12);
+                if (env.aarch32) {
+                    e.Load(3, kState, offsetof(State, thumb), 0);
+                    e.ShiftI(Shift::Lsl, 3, 3, 1);
+                    e.AddSubImm(false, false, 3, 3, 4u + env.key_low);
+                    e.Logical(Logic::Orr, 0, 0, 3, true, false, Shift::Lsl, 60);
+                }
                 e.AddSub(false, false, 1, 1, 2, true, Shift::Lsl, 4);
                 e.Ldp(2, 16, 1, 0);
                 e.AddSub(true, true, ZR, 2, 0);
@@ -433,6 +466,20 @@ std::string CompileA64(const Block& blk, const BlockEnv& env, Emitter& e) {
     for (Slow& s : slow) {
         const Inst& x = blk.code[s.inst];
         e.Bind(s.entry);
+        if (x.op == Opc::InterpIf) { // the interpreter runs the instruction; no value may be lost
+            for (Reg r = kFirstTemp; r <= kLastTemp; ++r) e.Store(r, SP, kTempSave + 8u * (r - kFirstTemp), 3);
+            e.MovRI(0, s.pc);
+            e.Store(0, kCtx, kCurPc, 3);
+            e.MovRI(0, x.imm);
+            e.Store(0, kCtx, kCurInst, 3);
+            e.MovRR(0, kCtx);
+            e.MovRI(16, reinterpret_cast<u64>(env.helpers.interp));
+            e.Blr(16);
+            e.Cbz(true, 0, interp_stop_at[s.cur]);
+            for (Reg r = kFirstTemp; r <= kLastTemp; ++r) e.Load(r, SP, kTempSave + 8u * (r - kFirstTemp), 3);
+            e.B(s.back);
+            continue;
+        }
         if (const Reg a = g.Use(x.a, 1); a != 1) e.MovRR(1, a); // the address: X1 already, or its register
         const bool load = x.op == Opc::Load || x.op == Opc::LoadV, vector = x.op == Opc::LoadV || x.op == Opc::StoreV;
         if (!load && !vector) if (const Reg v = g.Use(x.b, 2); v != 2) e.MovRR(2, v);

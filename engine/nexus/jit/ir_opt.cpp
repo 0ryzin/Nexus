@@ -81,6 +81,8 @@ void RemoveRedundantState(Block& blk) {
     std::vector<u32> repl(code.size());
     i64 known_x[31], known_nzcv = -1;
     for (auto& k : known_x) k = -1;
+    // a part that may be passed over: what was known before it and still holds is known after it
+    struct { bool open = false, interp = false; i64 x[31], nzcv; } before;
     for (u32 i = 0; i < code.size(); ++i) {
         repl[i] = i;
         Inst& x = code[i];
@@ -102,6 +104,15 @@ void RemoveRedundantState(Block& blk) {
             for (auto& k : known_x) k = -1;
             known_nzcv = -1;
             break;
+        case Opc::SkipUnless: case Opc::InterpIf:
+            if (!before.open) { before = {}; before.open = true; for (int r = 0; r < 31; ++r) before.x[r] = known_x[r]; before.nzcv = known_nzcv; }
+            before.interp |= x.op == Opc::InterpIf;
+            break;
+        case Opc::SkipEnd:
+            for (int r = 0; r < 31; ++r) if (before.interp || known_x[r] != before.x[r]) known_x[r] = -1;
+            if (before.interp || known_nzcv != before.nzcv) known_nzcv = -1;
+            before.open = false;
+            break;
         default: break;
         }
     }
@@ -109,20 +120,21 @@ void RemoveRedundantState(Block& blk) {
     // or exit can observe it). The start of the instruction after a store is such an exit: the block
     // leaves there when the store changed translated code.
     std::vector<bool> dead(code.size(), false);
-    i64 last_set_x[31], last_set_nzcv = -1;
+    i64 last_set_x[31], last_set_nzcv = -1, last_set_it = -1;
     bool stored = false;
     for (auto& k : last_set_x) k = -1;
     for (u32 i = 0; i < code.size(); ++i) {
         const Inst& x = code[i];
         if (x.op == Opc::SetX) { if (last_set_x[x.aux] >= 0) dead[last_set_x[x.aux]] = true; last_set_x[x.aux] = i; }
         else if (x.op == Opc::SetNZCV) { if (last_set_nzcv >= 0) dead[last_set_nzcv] = true; last_set_nzcv = i; }
+        else if (x.op == Opc::SetField && x.aux == kFieldIt) { if (last_set_it >= 0) dead[last_set_it] = true; last_set_it = i; } // (never read here)
         else if (x.op == Opc::GetX) last_set_x[x.aux] = -1;  // the stored value is read: keep it
         else if (x.op == Opc::GetNZCV) last_set_nzcv = -1;
         // (SimdIn: its instruction may run on the interpreter, which reads the register from the State)
-        else if (MayStop(x.op) || x.op == Opc::SimdIn || x.op == Opc::Exit || (x.op == Opc::GuestInst && stored)) {
+        else if (MayStop(x.op) || x.op == Opc::SimdIn || x.op == Opc::SkipUnless || x.op == Opc::InterpIf || x.op == Opc::SkipEnd || x.op == Opc::Exit || (x.op == Opc::GuestInst && stored)) {
             stored = WritesMemory(x.op) || (stored && x.op != Opc::GuestInst);
             for (auto& k : last_set_x) k = -1;
-            last_set_nzcv = -1;
+            last_set_nzcv = last_set_it = -1;
         }
     }
     for (u32 i = 0; i < code.size(); ++i)

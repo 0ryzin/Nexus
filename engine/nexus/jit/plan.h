@@ -20,7 +20,6 @@ struct Plan {
 
     enum Leave : u8 { Unknown /* the interpreter set the PC */, Direct, Either /* a condition chooses */, Indirect } leave = Unknown;
     u32 exit_select = 0;                    // Either: the Select
-    u32 exit_target = 0;                    // Indirect: the PC's value
     u64 target = 0, target_else = 0;        // Direct and Either
 
     // A value read across a helper call must survive it.

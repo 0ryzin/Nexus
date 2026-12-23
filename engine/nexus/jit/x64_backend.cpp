@@ -43,6 +43,10 @@ constexpr i32 kTlbRead = offsetof(JitContext, tlb_read), kTlbWrite = offsetof(Ji
 static_assert(sizeof(TlbEntry) == 16 && offsetof(TlbEntry, offset) == 8 && kTlbEntries == 256 && sizeof(FastEntry) == 16 && offsetof(FastEntry, code) == 8);
 constexpr i32 kVtmp = offsetof(JitContext, vtmp), kConsts = offsetof(JitContext, consts);
 static_assert(sizeof(JitContext::consts) == sizeof(u64) * 2 * kSimdConsts);
+// the parts of the State that GetField and SetField reach
+struct Field { i32 at; u8 log2; };
+constexpr Field kFields[kStateFields] = {{offsetof(State, thumb), 0}, {offsetof(State, itstate), 0}, {offsetof(State, q), 0}, {offsetof(State, ge), 0}, {offsetof(State, fpsr), 2}, {offsetof(State, fpcr), 2}};
+static_assert(sizeof(State::itstate) == 1 && sizeof(State::ge) == 1 && sizeof(State::fpsr) == 4 && sizeof(State::fpcr) == 4);
 constexpr i32 kSpread = 0x08040201; // bits 3..0 <-> the lowest bits of four bytes, by multiplication (no carries)
 
 // The x86 condition for an AArch64 one after repeating `op` (x86's carry after a subtraction is the borrow).
@@ -213,6 +217,8 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
     e.AluMI(Alu::Cmp, Mem{R12, kLeft}, static_cast<i32>(blk.guest_insts));
     e.Jcc(Cond::B, no_budget);
 
+    Label skip;       // the end of the part being passed over
+    std::vector<size_t> skip_slow; // the slow paths that go there
     struct Slow { u32 inst; Label entry, back; u32 cur; u64 pc; };
     std::vector<Slow> slow; // the helper calls of memory accesses and SIMD instructions, after the block's own code
     slow.reserve(nvals);
@@ -479,6 +485,32 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
             g.Done(i, d);
             break;
         }
+        case Opc::GetField: { const Reg d = g.Def(i, RAX); e.Load(d, Mem{RBX, kFields[x.aux].at}, 1u << kFields[x.aux].log2); g.Done(i, d); break; }
+        case Opc::SetField: {
+            const Mem at{RBX, kFields[x.aux].at};
+            const size_t before = e.size();
+            if (g.IsConst(x.a) && kFields[x.aux].log2 == 0) e.StoreImm8(at, static_cast<u8>(g.K(x.a))); else e.Store(at, g.Use(x.a, RAX), 1u << kFields[x.aux].log2);
+            if (g.flags_at == before) g.flags_at = e.size(); // MOV keeps the flags
+            break;
+        }
+        case Opc::GetS: { const Reg d = g.Def(i, RAX); e.Load(d, Mem{RBX, VOff(0, 0) + 4 * x.aux}, 4); g.Done(i, d); break; }
+        case Opc::SetS: if (g.IsConst(x.a)) e.StoreImm32(Mem{RBX, VOff(0, 0) + 4 * x.aux}, static_cast<i32>(g.K(x.a)), 4); else e.Store(Mem{RBX, VOff(0, 0) + 4 * x.aux}, g.Use(x.a, RAX), 4); break;
+        case Opc::SkipUnless: { const Cond c = g.Test(x.a); e.Jcc(Not(c), skip); break; }
+        case Opc::InterpIf: {
+            const Cond c = g.Test(x.a);
+            wrote = true;
+            slow.push_back({i, {}, {}, cur, cur_pc});
+            skip_slow.push_back(slow.size() - 1);
+            e.Jcc(c, slow.back().entry);
+            break;
+        }
+        case Opc::SkipEnd:
+            e.Bind(skip);
+            for (size_t k : skip_slow) e.Bind(slow[k].back);
+            skip = {};
+            skip_slow.clear();
+            g.live_flags = -1;
+            break;
         case Opc::Interp:
             wrote = true;
             e.MovRI(RAX, cur_pc);
@@ -559,8 +591,14 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
                 e.Load(RCX, Mem{RBX, kPcOff}, 8);
                 retire(blk.guest_insts);
                 e.MovRR(RAX, RCX, false);
-                e.ShiftI(Shift::Shl, RAX, 2, false);
+                e.ShiftI(Shift::Shl, RAX, env.aarch32 ? 3 : 2, false);
                 e.AluRI(Alu::And, RAX, static_cast<i32>((kFastEntries - 1) * 16), false); // (pc >> 2) % entries, 16 bytes each
+                if (env.aarch32) {
+                    e.Load(RDX, Mem{RBX, offsetof(State, thumb)}, 1);
+                    e.Lea(RDX, Mem{RDX, 4 + env.key_low, RDX, 0});
+                    e.ShiftI(Shift::Shl, RDX, 60);
+                    e.AluRR(Alu::Or, RCX, RDX);
+                }
                 e.AluRM(Alu::Add, RAX, Mem{R12, kFast});
                 e.AluRM(Alu::Cmp, RCX, Mem{RAX, 0});
                 e.Jcc(Cond::NE, miss);
@@ -576,7 +614,7 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
     for (Slow& s : slow) {
         const Inst& x = blk.code[s.inst];
         e.Bind(s.entry);
-        if (x.op == Opc::Simd || x.op == Opc::SimdIn || x.op == Opc::SimdOut) { // the interpreter runs it; no value may be lost
+        if (x.op == Opc::Simd || x.op == Opc::SimdIn || x.op == Opc::SimdOut || x.op == Opc::InterpIf) { // the interpreter runs it; no value may be lost
             i32 at = kTempSave;
             for (Reg r : kTemps) { e.Store(Mem{RSP, at}, r, 8); at += 8; }
             e.MovRI(RAX, s.pc);
@@ -585,6 +623,7 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
             e.Store(Mem{R12, kCurInst}, RAX, 8);
             e.MovRR(kArg[0], R12);
             g.Call(reinterpret_cast<const void*>(env.helpers.interp));
+            if (x.op == Opc::InterpIf) { e.Test(RAX, RAX); e.Jcc(Cond::NE, interp_stop_at[s.cur]); }
             at = kTempSave;
             for (Reg r : kTemps) { e.Load(r, Mem{RSP, at}, 8); at += 8; }
             if (x.op == Opc::SimdOut) e.Load(g.Def(s.inst, RDX), Mem{RBX, XOff(reinterpret_cast<const cpu::Inst*>(x.imm)->rd)}, 8);

@@ -274,13 +274,13 @@ u64 Jit::HInterp(JitContext* c) {
     s.pc = c->cur_pc;
     ++j.stats_.interp_fallback_insts;
     if (s.aarch32) {
-        // Interp immediate: instruction size | kA32InterpThumb (see a32_translate.h)
+        // the immediate: A32InterpArg (see a32_translate.h)
         const u64 arg = reinterpret_cast<u64>(c->cur_inst);
         const bool thumb = (arg & kA32InterpThumb) != 0;
         const cpu::HaltInfo h = j.a32_.Step();
         if (h.reason == cpu::Halt::None) {
-            // continue only if execution simply moved on, in the same state and outside an IT block
-            if (s.pc == ((c->cur_pc + (arg & 0xFF)) & 0xFFFFFFFFu) && s.thumb == thumb && s.itstate == 0) return 0;
+            // continue only if execution simply moved on, in the same state and where the block has it in an IT block
+            if (s.pc == ((c->cur_pc + (arg & 0xFF)) & 0xFFFFFFFFu) && s.thumb == thumb && s.itstate == (arg >> 16 & 0xFF)) return 0;
             c->halt = h;
             return 2;
         }
@@ -339,7 +339,8 @@ const void* Jit::Lookup(u64 key) {
     env.helpers = kHelpers;
     // an address with a high bit set would alias another key: it leaves, and the interpreter reports the fetch
     env.link = [&](u64 target) { return a32 ? LinkTo((target & 0xFFFFFFFFu) | (key & u64{3} << 61)) : target >> 60 ? &no_link_ : LinkTo(target | (key & kOtherFpcr)); };
-    env.link_computed = !a32 && !other_fpcr;
+    env.link_computed = !other_fpcr;
+    env.aarch32 = a32;
     const void* code = nullptr;
     size_t bytes = 0;
     if (opt_.isa == HostIsa::X64) {

@@ -1003,11 +1003,12 @@ HaltInfo A32Interpreter::Run(u64 max_steps) {
     return h;
 }
 
-HaltInfo A32Interpreter::ClassifyThumb(u32 insn) {
+HaltInfo A32Interpreter::ClassifyThumb(u32 insn, u8 itstate) {
     static FlatMemory dummy(0, 0x1000);
     A32Interpreter in(dummy);
     in.exec_ = false;
     in.s_.thumb = true;
+    in.s_.itstate = itstate;
     const bool wide = (insn >> 16) != 0;
     A32Exec e(in, insn, wide ? 4 : 2);
     return wide ? e.Thumb32() : e.Thumb16();

@@ -643,10 +643,14 @@ public:
                 std::memcpy(n, c.in.data(), 0x40);
                 name = n;
             }
-            if (name != "Default") return c.Gap("display \"" + name + "\" (NEXUS has the Default display)");
-            s_->displays[1] = name;
+            // The console's names (switchbrew); all of them show what the one display of NEXUS shows
+            static constexpr const char* kNames[] = {"Default", "External", "Edid", "Internal", "Null"};
+            const auto at = std::find(std::begin(kNames), std::end(kNames), name);
+            if (at == std::end(kNames)) { c.result = kernel::Result{114, 7}; return kReplied; } // NotFound
+            const u64 id = static_cast<u64>(at - std::begin(kNames)) + 1;
+            s_->displays[id] = name;
             s_->StartRefresh(c.kernel);
-            c.Out<u64>(1);
+            c.Out<u64>(id);
             return kReplied;
         }
         case 1020: { // CloseDisplay(id)
