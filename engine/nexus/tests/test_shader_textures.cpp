@@ -349,7 +349,6 @@ int main() {
         Spirv("txd register offset", o);
     }
     { const ir::Program lba = Build({TexV(6, false, 1, 1, false, 4, 2, 8, 1)}); CHECK(lba.unsupported.empty() && lba.tex.size() == 1 && lba.tex[0].lod == ir::TexLod::Bias, "tex lba: as .LB"); }
-    CHECK(Refused(Build({TexV(2, false, 1, 1, false, 4, 2, 8, 1)}), "LOD bias outside a pixel shader"), "bias in compute");
     { const auto g = Build({Tlds(6, 0, 4, 2, 3, RZ, 1)}); CHECK(!Refused(g, "multisample"), "tlds ms is translated"); }
 
     CHECK(Refused(Build({Texs(1, 0, 4, 2, 3, RZ, 1), Texs(10, 0, 4, 2, 3, RZ, 1)}), "two different image types"), "handle used as 2D and 3D");

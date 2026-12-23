@@ -75,7 +75,17 @@ int main() {
     std::memset(f.crop, 0, sizeof f.crop);
     f.transform = 8;
     CHECK(!vk::ConvertFrame(f, out, ow, oh, why) && why.find("transform") != std::string::npos, "an unknown transform refused: %s", why.c_str());
-    f.transform = 0; f.format = 4;
+    f.transform = 0;
+    { // 16-bit pixels, pitch and block-linear alike
+        const u16 texels[4] = {0xF800, 0x07E0, 0x001F, 0x8410};
+        std::vector<u8> small(64);
+        std::memcpy(small.data(), texels, 8);
+        vk::GuestFrame g;
+        g.width = 4; g.height = 1; g.pitch = 64; g.format = 4; g.layout = 1; g.data = small.data(); g.size = small.size();
+        const u8 want[16] = {255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 131, 129, 131, 255};
+        CHECK(vk::ConvertFrame(g, out, ow, oh, why) && ow == 4 && oh == 1 && !std::memcmp(out.data(), want, 16), "RGB_565: %u %u %u %s", out[12], out[13], out[14], why.c_str());
+    }
+    f.format = 3;
     CHECK(!vk::ConvertFrame(f, out, ow, oh, why) && why.find("pixel format") != std::string::npos, "an unsupported pixel format refused");
     f.format = 1;
 

@@ -341,7 +341,7 @@ public:
     bool Video() {
         const Op op = insn_.op;
         const bool sa = insn_.Bit(48), sb = insn_.Bit(49);
-        u32 a, b;
+        u32 a = 0, b = 0;
         bool wa = false, wb = false;
         if (op != Op::VSETP && op != Op::VSET && !RejectBit(47, "condition-code write")) return false;
         if (!VideoOperand(insn_.Bits(8, 8), 36, sa, a, wa)) return false;
@@ -1473,7 +1473,7 @@ public:
     bool TexCommon(TexInfo& t, bool ndv_bit, bool half_results) {
         t.half = half_results;
         if (half_results && t.kind == TexKind::Gather && t.shadow) return Unsupported("half-precision results of a comparing gather");
-        if (t.lod == TexLod::Bias && !IsPixel()) return Unsupported("LOD bias outside a pixel shader");
+        // (a bias outside a pixel shader is the level itself: the implicit level is 0 there)
         if (t.lod == TexLod::Implicit && t.kind == TexKind::Sample && !IsPixel())
             p_.notes.push_back(std::string(OpName(insn_.op)) + " at " + Hex(offset_) + ": implicit LOD outside a pixel shader sampled at level 0");
         (void)ndv_bit;
@@ -1629,7 +1629,7 @@ public:
         if (lodm == 4 || lodm == 5) return Unsupported("LOD mode " + std::to_string(lodm)); // (6, 7: LBA, LLA, read as LB and LL: as the Lichii compiler does)
         TexInfo t;
         t.kind = TexKind::Sample; t.dim = VecDim(); t.array = insn_.Bit(28); t.shadow = insn_.Bit(50);
-        t.lod = lodm == 0 ? TexLod::Implicit : lodm == 1 ? TexLod::Zero : lodm == 2 ? TexLod::Bias : TexLod::Explicit;
+        t.lod = lodm == 0 ? TexLod::Implicit : lodm == 1 ? TexLod::Zero : (lodm & 3) == 2 ? TexLod::Bias : TexLod::Explicit;
         if (b) SetHandle(t, RegAt(insn_.Bits(20, 8), 0)); else t.handle = insn_.Bits(36, 13);
         const u32 mask = insn_.Bits(31, 4);
         if (t.shadow && mask != 1) return Unsupported("depth-compare results other than the first component");

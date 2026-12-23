@@ -41,7 +41,7 @@ using kernel::CmifContext;
 using kernel::HandlerStatus;
 
 enum NvError : u32 {
-    NvSuccess = 0, NvNotImplemented = 1, NvNotSupported = 2, NvNotInitialized = 3, NvBadParameter = 4, NvTimeout = 5,
+    NvSuccess = 0, NvNotImplemented = 1, NvNotSupported = 2, NvNotInitialized = 3, NvBadParameter = 4, NvTimeout = 5, NvConfigVarNotFound = 0x30006,
     NvInsufficientMemory = 6, NvInvalidState = 8, NvInvalidAddress = 9, NvInvalidSize = 10, NvBadValue = 11,
     NvAlreadyAllocated = 13, NvBusy = 14, NvSharedMemoryTooSmall = 0x1000,
 };
@@ -270,6 +270,8 @@ public:
             io.Put<u16>(12, 0);
             io.Put<u16>(14, 0xFFFF); // status: always 0xFFFF (switchbrew)
             return NvSuccess;
+        case 0x1D: // SET_TIMESLICE {timeslice}: how long the channel may keep the GPU
+            return io.Need(4) ? NvSuccess : NvInvalidSize;
         case 0x1A: { // ALLOC_GPFIFO_EX2 {num_entries, num_jobs, flags, out fence {id, value}, reserved[3]}
             if (!io.Need(0x20)) return NvInvalidSize;
             if (ch.gpfifo_entries) return NvAlreadyAllocated;
@@ -576,72 +578,90 @@ public:
             if (io.Get<u32>(8) == 0) return NvTimeout;
             return WouldBlock(io, id, th);
         }
-        case 0x1C: { // EVENT_SIGNAL {event slot}: completes the slot's pending wait
+        case 0x1B: return NvConfigVarNotFound; // GET_CONFIG {domain[0x41], name[0x41], out value[0x101]}: a console sold to players has no settings here
+        case 0x1C: { // EVENT_SIGNAL {event id}: the wait is given up; whoever waits for the event goes on
             if (!io.Need(4)) return NvInvalidSize;
-            const u32 slot = io.Get<u32>(0) & 0xFF;
+            const u32 slot = Slot(io.Get<u32>(0));
             if (slot >= kEventSlots || !s_->events[slot].registered) return NvBadValue;
             s_->events[slot].armed = false;
             s_->kernel->SignalEvent(*s_->events[slot].event);
             return NvSuccess;
         }
-        case 0x1D:   // EVENT_WAIT {syncpt id, thresh, timeout (s32), value inout (in: event slot)}
-        case 0x1E: { // EVENT_WAIT_ASYNC {syncpt id, thresh, timeout, event slot}
+        // Waits do not block here: they fail with Timeout, and the client waits for the kernel event (QueryEvent) of the
+        // slot that was armed, as libnx does for both. EVENT_WAIT finds a slot by itself and gives its id:
+        // slot | syncpoint << 16 | 1 << 28; EVENT_WAIT_ASYNC is given one, and answers slot | syncpoint << 4.
+        case 0x1D:   // EVENT_WAIT {syncpt id, thresh, timeout (s32), out value}
+        case 0x1E: { // EVENT_WAIT_ASYNC {syncpt id, thresh, timeout, event slot (inout)}
             if (!io.Need(16)) return NvInvalidSize;
             const u32 id = io.Get<u32>(0), th = io.Get<u32>(4);
-            const i32 timeout = io.Get<i32>(8);
-            const u32 slot = io.Get<u32>(12) & 0xFF;
+            const bool find = io.nr == 0x1D;
             if (!sp.Valid(id)) return NvBadValue;
             if (sp.Reached(id, th)) {
                 io.Put<u32>(12, sp.Value(id));
                 return NvSuccess;
             }
-            // Not reached. switchbrew: Timeout, with value = slot | (syncpt id & 0xFFF) << 16 | valid << 28.
-            // The asynchronous form arms the slot's event, signaled when the syncpoint gets there.
-            if (io.nr == 0x1E || timeout == 0) {
-                if (slot >= kEventSlots || !s_->events[slot].registered) return NvBadValue;
-                if (io.nr == 0x1E) {
-                    CtrlEvent& e = s_->events[slot];
-                    e.armed = true;
-                    e.syncpoint = id;
-                    e.threshold = th;
-                }
-                if (io.nr == 0x1D) io.Put<u32>(12, slot | ((id & 0xFFF) << 16) | (1u << 28));
-                return NvTimeout;
-            }
-            const u32 r = WouldBlock(io, id, th);
-            if (r == NvSuccess) io.Put<u32>(12, sp.Value(id));
-            return r;
+            const u32 slot = find ? FreeSlot(id) : io.Get<u32>(12) & 0xFF;
+            if (slot >= kEventSlots) return NvBadParameter;
+            if (io.Get<i32>(8) == 0) { if (find) io.Put<u32>(12, 0); return NvTimeout; } // only asked
+            CtrlEvent& e = s_->events[slot];
+            if (!e.registered || e.armed) return NvBadParameter;
+            e.armed = true;
+            e.event->signaled = false; // (of the wait before: nobody waits for this one yet)
+            e.syncpoint = id;
+            e.threshold = th;
+            io.Put<u32>(12, find ? slot | (id & 0xFFF) << 16 | 1u << 28 : slot | id << 4);
+            return NvTimeout;
         }
-        case 0x1F:   // EVENT_REGISTER {slot}
-        case 0x20: { // EVENT_UNREGISTER {slot}
+        case 0x1F: { // EVENT_REGISTER {slot}: again: a new event
             if (!io.Need(4)) return NvInvalidSize;
             const u32 slot = io.Get<u32>(0);
-            if (slot >= kEventSlots) return NvBadValue;
-            CtrlEvent& e = s_->events[slot];
-            if (io.nr == 0x1F) {
-                if (e.registered) return NvAlreadyAllocated;
-                e = CtrlEvent{};
-                e.registered = true;
-                e.event = std::make_shared<kernel::ReadableEvent>();
-            } else {
-                if (!e.registered) return NvBadValue;
-                if (e.armed) return NvBusy;
-                e = CtrlEvent{};
-            }
+            if (slot >= kEventSlots) return NvBadParameter;
+            if (const u32 r = Free(slot); r != NvSuccess) return r;
+            Register(slot);
+            return NvSuccess;
+        }
+        case 0x20: // EVENT_UNREGISTER {slot}
+            if (!io.Need(4)) return NvInvalidSize;
+            return Free(io.Get<u32>(0) & 0xFF);
+        case 0x21: { // EVENT_UNREGISTER_BATCH {u64 mask of slots}
+            if (!io.Need(8)) return NvInvalidSize;
+            for (u64 mask = io.Get<u64>(0); mask; mask &= mask - 1)
+                if (const u32 r = Free(static_cast<u32>(std::countr_zero(mask))); r != NvSuccess) return r;
             return NvSuccess;
         }
         default: return Gap(io, std::string(Path()) + " " + IoName(io));
         }
     }
-    // QueryEvent: (1 << 28) | (syncpoint << 16) | slot (libnx's NV_EVENT_ID_CTRL__SYNCPT)
-    std::shared_ptr<kernel::ReadableEvent> Event(u32 id, u32& error, std::string& gap) override {
+    std::shared_ptr<kernel::ReadableEvent> Event(u32 id, u32& error, std::string& gap) override { // QueryEvent
         (void)gap;
-        const u32 slot = id & 0xFFFF;
-        if (!(id >> 28 & 1) || slot >= kEventSlots || !s_->events[slot].registered) { error = NvBadValue; return nullptr; }
+        const u32 slot = Slot(id);
+        if (slot >= kEventSlots || !s_->events[slot].registered) { error = NvBadValue; return nullptr; }
         return s_->events[slot].event;
     }
 
 private:
+    static u32 Slot(u32 id) { return id >> 28 & 1 ? id & 0xFFFF : id & 0xF; } // (both kinds of event id, above)
+    void Register(u32 slot) {
+        s_->events[slot] = CtrlEvent{};
+        s_->events[slot].registered = true;
+        s_->events[slot].event = std::make_shared<kernel::ReadableEvent>();
+    }
+    u32 Free(u32 slot) {
+        if (slot >= kEventSlots) return NvBadParameter;
+        if (s_->events[slot].armed) return NvBusy;
+        s_->events[slot] = CtrlEvent{};
+        return NvSuccess;
+    }
+    u32 FreeSlot(u32 syncpoint) { // one that waited for the syncpoint before, a new one, any that is not in use
+        u32 any = kEventSlots, fresh = kEventSlots;
+        for (u32 k = 0; k < kEventSlots; ++k) {
+            const CtrlEvent& e = s_->events[k];
+            if (!e.registered) fresh = std::min(fresh, k);
+            else if (!e.armed) { any = k; if (e.syncpoint == syncpoint) return k; }
+        }
+        if (fresh < kEventSlots) { Register(fresh); return fresh; }
+        return any;
+    }
     u32 WouldBlock(Io& io, u32 id, u32 th) {
         for (int round = 0; round < 3; ++round) { // (the GPU's work may wait for the video engines', and the other way round)
             std::string gap; // queued GPU work that can run now may get the syncpoint there
@@ -715,6 +735,20 @@ public:
             if (io.extra_out.size() >= 4) { const u32 m = 0x3; std::memcpy(io.extra_out.data(), &m, 4); }
             return NvSuccess;
         }
+        case 0x04: { // ZBC_QUERY_TABLE {color_ds[4], color_l2[4], depth, ref_count, format, type, index (in: 0: how many)}
+            if (!io.Need(52)) return NvInvalidSize;
+            const u32 index = io.Get<u32>(48), type = io.Get<u32>(44);
+            if (type == 0) { io.Put<u32>(48, 15); return NvSuccess; } // (the size of the table)
+            if (!index || index > s_->zbc.size()) return NvBadValue;
+            const NvState::Zbc& z = s_->zbc[index - 1];
+            for (u32 k = 0; k < 4; ++k) { io.Put<u32>(4 * k, z.color_ds[k]); io.Put<u32>(16 + 4 * k, z.color_l2[k]); }
+            io.Put<u32>(32, z.depth); io.Put<u32>(36, 1); io.Put<u32>(40, z.format);
+            return NvSuccess;
+        }
+        case 0x15: // PMU_GET_GPU_LOAD {out load}
+            if (!io.Need(4)) return NvInvalidSize;
+            io.Put<u32>(0, 500);
+            return NvSuccess;
         case 0x1C: { // GET_GPU_TIME {out timestamp (PTIMER: 1 tick = 1.625 ns, switchbrew), reserved}
             if (!io.Need(16)) return NvInvalidSize;
             // 19.2 MHz system ticks -> ns (x 625/12) -> PTIMER ticks (/ 1.625): x 1250/39

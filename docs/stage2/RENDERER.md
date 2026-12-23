@@ -922,8 +922,8 @@ instance extensions and `VK_KHR_swapchain` (`DeviceOptions::instance_extensions`
 
 Each frame:
 1. `ConvertFrame` turns the guest buffer into RGBA8: RGBA, RGBX (alpha set to 255) and BGRA
-   (swapped), pitch or block-linear, after the buffer's crop. A transform (flip or rotation) and
-   other formats are refused with a message; nothing is drawn wrongly instead.
+   (swapped) and the three 16-bit formats, pitch or block-linear, after the buffer's crop, with its transform (flips and
+   turns). Other formats are refused with a message.
 2. The pixels go through a staging buffer into a source image. The swapchain image is cleared to
    black, and the frame is blitted into it, scaled to fit with its aspect ratio kept and centred
    (linear filtering when scaled and the format allows it, nearest otherwise).

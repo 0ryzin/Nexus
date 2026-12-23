@@ -2,7 +2,7 @@
 // Shows presented guest frames in a host window through a Vulkan swapchain. Original NEXUS code.
 //
 // A guest frame (the display's buffer, as nvnflinger hands it over) in Android pixel format 1 (RGBA_8888),
-// 2 (RGBX_8888, alpha 1) or 5 (BGRA_8888), NvLayout 1 (pitch) or 3 (block-linear with the buffer's block
+// 2 (RGBX_8888, alpha 1), 4 (RGB_565), 5 (BGRA_8888), 6 (RGBA_5551) or 7 (RGBA_4444), NvLayout 1 (pitch) or 3 (block-linear with the buffer's block
 // height), cropped to the buffer's crop rectangle and turned as its transform says (flips, then a quarter
 // turn clockwise). When the renderer has it as an image (VulkanRenderer::FindFrame), it is copied from there on
 // the device; otherwise it is converted on the CPU to RGBA8 rows and uploaded. Then it is blitted to the

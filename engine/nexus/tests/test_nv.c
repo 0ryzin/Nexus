@@ -216,7 +216,7 @@ static void Ctrl(void) {
     u32 before = 0, after = 0;
     CHECK(nvioctlNvhostCtrl_SyncptRead(fd, sp, &before) == 0, "SYNCPT_READ");
     CHECK(nvioctlNvhostCtrl_EventRegister(fd, 5) == 0, "EVENT_REGISTER slot 5");
-    CHECK(nvioctlNvhostCtrl_EventRegister(fd, 5) == (0x80000000u | 13), "EVENT_REGISTER twice: AlreadyAllocated");
+    CHECK(nvioctlNvhostCtrl_EventRegister(fd, 5) == 0, "EVENT_REGISTER again: a new event");
     Handle ev = 0;
     CHECK(QueryEvent(fd, NV_EVENT_ID_CTRL__SYNCPT(5, sp), &ev) == 0 && ev, "QueryEvent for the slot");
     CHECK(QueryEvent(fd, NV_EVENT_ID_CTRL__SYNCPT(6, sp), &ev) == (0x80000000u | 11) || ev, "QueryEvent for an unregistered slot: BadValue");
@@ -230,9 +230,16 @@ static void Ctrl(void) {
     CHECK(nvioctlNvhostCtrl_SyncptWait(fd, sp, after + 1, 0) == (0x80000000u | 5), "SYNCPT_WAIT timeout 0 on a future value: Timeout");
     u32 out = 0;
     CHECK(nvioctlNvhostCtrl_EventWait(fd, sp, before + 1, -1, 5, &out) == 0 && out == after, "EVENT_WAIT reached: the syncpoint value");
-    CHECK(nvioctlNvhostCtrl_EventWait(fd, sp, after + 5, 0, 5, &out) == (0x80000000u | 5) && out == (5u | (sp << 16) | (1u << 28)),
-          "EVENT_WAIT timeout 0: Timeout, value = slot | syncpt << 16 | valid << 28 (%x)", out);
-    CHECK(nvioctlNvhostCtrl_EventWait(fd, sp, after + 5, 100, 5, &out) == NV_GAP, "a blocking wait nothing can satisfy is a gap");
+    CHECK(nvioctlNvhostCtrl_EventWait(fd, sp, after + 5, 0, 5, &out) == (0x80000000u | 5) && out == 0, "EVENT_WAIT that only asks: Timeout");
+    CHECK(nvioctlNvhostCtrl_EventWait(fd, sp, after + 1, 100, 5, &out) == (0x80000000u | 5) && (out & 0xFFFF0000u) == (sp << 16 | 1u << 28), "EVENT_WAIT arms a slot and gives its id (%x)", out);
+    Handle found = 0;
+    CHECK(QueryEvent(fd, out, &found) == 0 && found && !nx_event_signaled(found), "QueryEvent for that id");
+    CHECK(nvioctlNvhostCtrl_SyncptIncr(fd, sp) == 0 && nx_event_signaled(found), "its event, once the syncpoint is there");
+    CHECK(nvioctlNvhostCtrl_EventWait(fd, sp, after + 2, 100, 5, &out) == (0x80000000u | 5) && nvioctlNvhostCtrl_EventSignal(fd, out) == 0 && nvioctlNvhostCtrl_EventUnregister(fd, out & 0xFF) == 0, "EVENT_SIGNAL gives up a wait");
+    struct { char domain[0x41], name[0x41], value[0x101]; } config = {"nv", "NV_MEMORY_PROFILER", ""};
+    CHECK(nvIoctl(fd, _NV_IOWR(0x00, 0x1B, config), &config) == (0x80000000u | 0x30006), "GET_CONFIG: no such setting");
+    struct { u64 mask; } batch = {1u << 7};
+    CHECK(nvioctlNvhostCtrl_EventRegister(fd, 7) == 0 && nvIoctl(fd, _NV_IOWR(0x00, 0x21, batch), &batch) == 0 && nvioctlNvhostCtrl_EventWaitAsync(fd, sp, after + 9, -1, 7) == (0x80000000u | 4), "EVENT_UNREGISTER_BATCH");
     CHECK(nvioctlNvhostCtrl_EventUnregister(fd, 5) == 0, "EVENT_UNREGISTER");
 }
 

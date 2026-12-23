@@ -139,10 +139,12 @@ connected and nothing is pressed. Touch, mouse, keyboard and debug pad stay empt
 
 ## time
 
-- **Time zone.** The device is located in "UTC". The console's time zone database is firmware data
-  that NEXUS does not ship; other zones are a reported gap.
-- **Clocks.** The system clocks follow the host's UTC clock. The steady clock counts emulated
-  system ticks (19.2 MHz) since boot, and the clock context is consistent with it.
+- **Time zone.** The console is where the computer is (`HostConfig::time_zone` overrides it). Zones are TZif files from
+  the user's firmware (the time zone archive) or the system's database (`horizon/time_zone.h`). Without either, only UTC
+  is known. A zone that does not exist gives the console's own "not found" result.
+- **Clocks.** The system clocks follow the host's clock. The steady clock goes on between starts of NEXUS (games save its
+  time points); its source id is fixed. Setting a clock is refused, as for any game. Games read the clocks from the
+  shared memory of command 20, which holds them as offsets to the system tick.
 - **Calendar conversion.** Calendar times are computed with the standard era-based civil-date
   algorithm. The checks include a leap day, weekday and day of the year, and dates before 1970.
 - **Not implemented.** `GetSharedMemoryNativeHandle` (20) is a reported gap: the layout of that

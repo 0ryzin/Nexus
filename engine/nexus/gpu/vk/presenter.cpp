@@ -15,7 +15,7 @@ namespace {
 // What can be shown of a frame: its format, layout and transform are ones NEXUS has, and the crop rectangle
 // within the buffer (all zeros: the whole buffer).
 bool Visible(const GuestFrame& f, i32& l, i32& t, u32& w, u32& h, std::string& why) {
-    if (f.format != 1 && f.format != 2 && f.format != 5) { why = "presenting pixel format " + std::to_string(f.format) + " is not supported yet"; return false; }
+    if (!f.format || f.format == 3 || f.format > 7) { why = "presenting pixel format " + std::to_string(f.format) + " is not supported yet"; return false; }
     if (f.layout != 1 && f.layout != 3) { why = "presenting buffer layout " + std::to_string(f.layout) + " is not supported yet"; return false; }
     if (f.transform & ~7u) { why = "presenting with transform " + std::to_string(f.transform) + " is not supported yet"; return false; }
     if (!f.width || !f.height || (!f.data && !f.image)) { why = "an empty frame"; return false; }
@@ -39,8 +39,9 @@ bool ConvertFrame(const GuestFrame& f, std::vector<u8>& rgba, u32& out_w, u32& o
     u32 w = 0, h = 0;
     if (!Visible(f, l, t, w, h, why)) return false;
     if (!f.data) { why = "an empty frame"; return false; }
-    const u32 pitch = f.pitch ? f.pitch : f.width * 4;
-    if (pitch < f.width * 4) { why = "a frame pitch smaller than a row"; return false; }
+    const u32 bytes = f.format == 4 || f.format >= 6 ? 2 : 4; // of a pixel
+    const u32 pitch = f.pitch ? f.pitch : f.width * bytes;
+    if (pitch < f.width * bytes) { why = "a frame pitch smaller than a row"; return false; }
     const BlockLinear bl{pitch, f.height, 1, f.block_height_log2, 0};
     const u64 need = f.layout == 3 ? bl.size() : u64{pitch} * f.height;
     if (f.size < need) { why = "a frame buffer smaller than its size"; return false; }
@@ -56,8 +57,16 @@ bool ConvertFrame(const GuestFrame& f, std::vector<u8>& rgba, u32& out_w, u32& o
             if (f.transform & 2) sy = h - 1 - sy;
             sx += static_cast<u32>(l);
             sy += static_cast<u32>(t);
-            const u8* p = f.data + (f.layout == 3 ? bl.Offset(sx * 4, sy) : u64{sy} * pitch + u64{sx} * 4);
+            const u8* p = f.data + (f.layout == 3 ? bl.Offset(sx * bytes, sy) : u64{sy} * pitch + u64{sx} * bytes);
             u8* o = &rgba[(u64{y} * out_w + x) * 4];
+            if (bytes == 2) { // RGB_565, RGBA_5551, RGBA_4444: red in the highest bits, each component widened by its own top bits
+                const u32 v = p[0] | p[1] << 8;
+                const auto wide = [v](u32 at, u32 bits) { const u32 c = v >> at & ((1u << bits) - 1); return static_cast<u8>(c * 255 / ((1u << bits) - 1)); };
+                if (f.format == 4) { o[0] = wide(11, 5); o[1] = wide(5, 6); o[2] = wide(0, 5); o[3] = 0xFF; }
+                else if (f.format == 6) { o[0] = wide(11, 5); o[1] = wide(6, 5); o[2] = wide(1, 5); o[3] = wide(0, 1); }
+                else { o[0] = wide(12, 4); o[1] = wide(8, 4); o[2] = wide(4, 4); o[3] = wide(0, 4); }
+                continue;
+            }
             if (f.format == 5) { o[0] = p[2]; o[1] = p[1]; o[2] = p[0]; o[3] = p[3]; }
             else { std::memcpy(o, p, 4); }
             if (f.format == 2) o[3] = 0xFF;
@@ -228,7 +237,7 @@ std::string Presenter::Present(const GuestFrame& frame, WorkLock* lock) {
     u32 w = 0, h = 0;
     std::string why;
     i32 left = 0, top = 0;
-    const bool on_device = frame.image && !(frame.transform & ~3u);
+    const bool on_device = frame.image && !(frame.transform & ~3u) && (frame.format < 3 || frame.format == 5);
     if (on_device) {
         if (!Visible(frame, left, top, w, h, why)) return "present: " + why;
     } else if (!ConvertFrame(frame, rgba, w, h, why)) {
