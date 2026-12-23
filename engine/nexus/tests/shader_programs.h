@@ -60,6 +60,34 @@ inline std::vector<unsigned char> Pixel(bool with_tex = false) {
     return Bytes(h, a);
 }
 
+// Vertex programs A and B, run as one: A writes the position and leaves 0.5 in r9 (by two ways out, one of them taken
+// when r8 is 0, which it is), B writes output 0 = attribute 1 with r9 as its second component.
+inline std::vector<unsigned char> VertexA() {
+    Header h;
+    h.Set(0, 5, 1); h.Set(5, 5, 3); h.Set(10, 4, 1);
+    h.Set(192, 4, 0xF); h.Set(428, 4, 0xF);
+    shader_asm::Asm a;
+    a.Emit(Ald(0, 0x80, 4));
+    a.Emit(Ast(0, 0x70, 4));
+    a.Mov32i(9, 0x3F000000);
+    a.Mov32i(8, 0);
+    a.Emit(Top(0x5b65) | (u64{7} << 0) | (u64{0} << 3) | (u64{8} << 8) | (u64{255} << 20) | (u64{7} << 39) | kPT); // ISETP.EQ p0 = r8 == 0
+    a.Exit(0);
+    a.Mov32i(9, 0);
+    a.Exit();
+    return Bytes(h, a);
+}
+inline std::vector<unsigned char> VertexB() {
+    Header h;
+    h.Set(0, 5, 1); h.Set(5, 5, 3); h.Set(10, 4, 1);
+    h.Set(196, 4, 0xF); h.Set(432, 4, 0xF);
+    shader_asm::Asm a;
+    a.Emit(Ald(4, 0x90, 4));
+    a.Emit(Ast(4, 0x80, 4));
+    a.Emit(Ast(9, 0x84, 1));
+    a.Exit();
+    return Bytes(h, a);
+}
 // Vertex program: position = attribute 0, output 0 = the vertex id as it is (an integer), three times.
 inline std::vector<unsigned char> VertexId() {
     Header h;

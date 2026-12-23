@@ -223,8 +223,15 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | IADD3, IMUL, IMUL32I, IMAD32I, IMADSP, ISCADD32I, LEA, LEA.HI, SHF, PRMT, ICMP, FCMP, FCHK, P2R, R2P, PSET, CSET, CSETP | as the hardware has them | the fields envydis names | listed in translate.cpp |
 | VOTE, MEMBAR, CCTL | | VOTE.ALL/ANY/EQ to a predicate, over the device's subgroup ; the mask of the threads (devices whose subgroups have at most 32) | VOTE.VTG |
 
-Still refused: doubles, the video instructions (VMAD and its family), IDP, general
-FSWZADD, vertex program A, and the modifiers in the last column.
+| VADD, VABSDIFF, VMNMX, VSET, VSETP, VMAD | | byte, half and word operands, the second operation (merge, add, min, max), VMAD's scaling | negated operands, .SAT of 32-bit operands and of VMAD, mixed signs with an unsigned word |
+
+Still refused: doubles, VSHL, VSHR, VABSDIFF4, general FSWZADD, and the modifiers in the last
+column. (IDP is not an instruction of this GPU: envydis lists it for SM60.)
+
+**Vertex programs A and B** (23 Dec 2026): when pipeline slot 0 is on, its program is put in front of
+the vertex program (`ir::Join`): where A exits, B begins, with A's registers and outputs. That the two
+share registers is what other emulators' authors found with games; it is not confirmed here on
+hardware. Both must use the same constant buffer group.
 
 **Effects under a predicate** (22 Dec 2026): stores, atomics, attribute writes and OUT under a
 guard are instructions with a condition (`Inst::guarded`): a branch in SPIR-V, no effect and a

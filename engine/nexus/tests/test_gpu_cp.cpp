@@ -15,6 +15,8 @@
 
 #include "gpu/block_linear.h"
 #include "gpu/gpu.h"
+#include "gpu/pixel.h"
+#include "gpu/surface_copy.h"
 
 using namespace nexus;
 using namespace nexus::gpu;
@@ -435,8 +437,75 @@ void TwoD() {
         std::memcpy(f, out.data(), 16);
         CHECK(ok && f[0] == 1.0f && f[1] == -2.5f && f[2] == std::ldexp(1.0f, -24) && std::isinf(f[3]), "2D copy half floats to floats: %s (%g %g %g %g)", gap.c_str(), f[0], f[1], f[2], f[3]);
     }
-    CHECK(!copy(0xD5, 4, 8, 8, 0xE8, 2, 8, 8, one, one, 0, 0, 0, rgba_pattern, out) && gap.find("conversion") != std::string::npos,
-          "2D copy A8B8G8R8 to R5G6B5 (narrowing): gap (%s)", gap.c_str());
+    { // A8B8G8R8 to R5G6B5: red in the high bits
+        const bool ok = copy(0xD5, 4, 8, 8, 0xE8, 2, 8, 8, one, one, 0, 0, 0, [](Rig& q, u64 at) { for (u32 i = 0; i < 64; ++i) { const u32 v = 0x4080FFu + i; q.Put(at + i * 4, &v, 4); } }, out);
+        u16 v = 0;
+        std::memcpy(&v, out.data(), 2);
+        CHECK(ok && v == (31u << 11 | 32u << 5 | 8u), "2D copy A8B8G8R8 to R5G6B5: %s (%04x)", gap.c_str(), v);
+    }
+    { // mirrored: a negative step from the last texel
+        const bool ok = copy(0xD5, 4, 8, 8, 0xD5, 4, 8, 8, u64(-i64(one)), one, 7 * one + one / 2, one / 2, 1, rgba_pattern, out);
+        CHECK(ok && out[0] == 7 && out[7 * 4] == 0 && out[8 * 4] == 15, "2D copy mirrored: %s (%u %u)", gap.c_str(), out[0], out[28]);
+    }
+    { // past the source's edge: its last texel
+        const bool ok = copy(0xD5, 4, 8, 8, 0xD5, 4, 8, 8, one, one, 4 * one, 0, 1, rgba_pattern, out);
+        CHECK(ok && out[3 * 4] == 7 && out[7 * 4] == 7, "2D copy past the edge: %s (%u)", gap.c_str(), out[28]);
+    }
+    CHECK(!copy(0xE4, 4, 8, 8, 0xE5, 4, 8, 8, one, one, 0, 0, 0, rgba_pattern, out) && gap.find("integers") != std::string::npos, "2D copy of integers to floats refused: %s", gap.c_str());
+    { // every value of the small formats survives decoding and encoding
+        int bad = 0;
+        for (const u32 f : {0xE8u, 0xE9u, 0xEAu, 0xF2u, 0xEEu, 0xEFu, 0xF3u}) {
+            const PixelLayout l = PixelLayoutOf(f);
+            for (u32 v = 0; v < 65536; ++v) {
+                if (f == 0xF2 && (v & 0x7C00) == 0x7C00 && (v & 0x3FF)) continue; // NaNs keep their kind only
+                if (f == 0xEF && v == 0x8000) continue;                           // -32768 and -32767 are both -1
+                const u16 h = static_cast<u16>(v);
+                u16 back = 0;
+                float p[4];
+                DecodePixel(l, reinterpret_cast<const u8*>(&h), p);
+                EncodePixel(l, p, reinterpret_cast<u8*>(&back));
+                bad += back != (f == 0xF3 ? h & 0xFF : h);
+            }
+        }
+        for (const u32 f : {0xD1u, 0xDFu, 0xE0u, 0xD6u, 0xD0u})
+            for (u32 k = 0; k < 200000; ++k) {
+                const u32 v = k * 2654435761u;
+                if (f == 0xE0 && ((v >> 6 & 31) == 31 || (v >> 17 & 31) == 31 || v >> 27 == 31)) continue;
+                const PixelLayout l = PixelLayoutOf(f);
+                u32 back = 0;
+                float p[4];
+                DecodePixel(l, reinterpret_cast<const u8*>(&v), p);
+                EncodePixel(l, p, reinterpret_cast<u8*>(&back));
+                bad += back != v;
+            }
+        CHECK(bad == 0, "pixel formats: %d values changed", bad);
+    }
+    { // rectangles of block-linear surfaces: against the layout byte by byte
+        int bad = 0;
+        u32 seed = 12345;
+        const auto rnd = [&](u32 n) { seed = seed * 1664525 + 1013904223; return (seed >> 8) % n; };
+        for (int t = 0; t < 200; ++t) {
+            Rig q;
+            const BlockLinear bl{1 + rnd(200), 1 + rnd(60), 1 + rnd(3), rnd(3), rnd(2)};
+            if (bl.size() > 0x10000) continue;
+            SurfaceRect r{rnd(bl.width_bytes), rnd(bl.height), rnd(bl.depth), 0, 0};
+            r.bytes = 1 + rnd(bl.width_bytes - r.x);
+            r.rows = 1 + rnd(bl.height - r.y);
+            std::vector<u8> mem(bl.size()), rows(u64{r.bytes} * r.rows), want(mem);
+            for (u8& b : mem) b = u8(rnd(256));
+            q.Put(kData, mem.data(), mem.size());
+            AddressSpace& as = *q.ch.address_space;
+            bad += !ReadRect(as, kData, bl, r, rows.data());
+            for (u32 y = 0; y < r.rows; ++y) for (u32 x = 0; x < r.bytes; ++x) bad += rows[u64{y} * r.bytes + x] != mem[bl.Offset(r.x + x, r.y + y, r.z)];
+            want = mem;
+            for (u32 y = 0; y < r.rows; ++y) for (u32 x = 0; x < r.bytes; ++x) want[bl.Offset(r.x + x, r.y + y, r.z)] = rows[u64{y} * r.bytes + x] = u8(rnd(256));
+            bad += !WriteRect(as, kData, bl, r, rows.data());
+            std::vector<u8> got(mem.size());
+            as.Read(kData, got.data(), got.size());
+            bad += got != want;
+        }
+        CHECK(bad == 0, "rectangles of block-linear surfaces: %d differences", bad);
+    }
     // bilinear (SAMPLE_MODE 0x11: corner origin, FILTER BILINEAR). (a) 2x down as deko3d programs it:
     // each destination pixel lies midway between four source texels, so it is their average
     { auto even = [](Rig& q, u64 at) { for (u32 i = 0; i < 64; ++i) { const u32 v = 0xA0000000u | ((2 * i) << 8) | (2 * i); q.Put(at + i * 4, &v, 4); } };

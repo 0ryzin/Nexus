@@ -187,7 +187,7 @@ int main() {
             CHECK(g.enabled && g.stage == shader::SpirvStage::Geometry && g.shader && g.shader->Ok() && g.shader->iface.geometry_input_vertices == 3, "geometry stage, triangles");
             CHECK(r.rec.draws[1].stages[4].shader->iface.geometry_input_vertices == 6 && r.rec.draws[2].stages[4].shader->iface.geometry_input_vertices == 2,
                   "triangles with adjacency: 6 vertices; lines: 2");
-            CHECK(r.gpu.shader_cache->stats().misses == 5, "one geometry compile per input primitive (and vertex, pixel)");
+            CHECK(r.gpu.shader_cache->stats().misses == 6, "one geometry compile per input primitive (and vertex, and pixel twice: it reads inputs that the geometry program does not write) (%llu)", (unsigned long long)r.gpu.shader_cache->stats().misses);
         }
         r.Draw(7, 0, 4);   // quads: no geometry input primitive
         CHECK(!r.Submit(gap) && gap.find("geometry program with topology 7") != std::string::npos, "quads with a geometry program: %s", gap.c_str());

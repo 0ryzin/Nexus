@@ -265,6 +265,100 @@ public:
         Setp(insn_.Bit(43) ? CompareExtended(cond, a, b) : Emit(Opcode::ICmp, Type::U1, {a, b}, cond), bop);
         return true;
     }
+    // ---- the scalar video instructions (operand fields: envydis; meaning: the PTX ISA's vadd, vmad, ...) ----
+    // An operand: a byte, a half or the whole of a register, or a 16-bit constant (b only), widened by its own sign.
+    bool VideoOperand(u32 r, u32 field, bool sign, u32& v, bool& word) {
+        word = false;
+        const u32 part = insn_.Bits(field, 3);
+        if (part == 7) return Unsupported("video operand size 7");
+        v = RegAt(r, 0);
+        if (part == 6) { word = true; return true; }
+        const u32 bits = part < 4 ? 8 : 16, at = part < 4 ? 8 * part : 16 * (part - 4);
+        v = U(sign ? Opcode::ShrS : Opcode::ShrU, {U(Opcode::Shl, {v, ImmU(32 - bits - at)}), ImmU(32 - bits)});
+        return true;
+    }
+    bool Video() {
+        const Op op = insn_.op;
+        const bool sa = insn_.Bit(48), sb = insn_.Bit(49);
+        u32 a, b;
+        bool wa = false, wb = false;
+        if (op != Op::VSETP && op != Op::VSET && !RejectBit(47, "condition-code write")) return false;
+        if (!VideoOperand(insn_.Bits(8, 8), 36, sa, a, wa)) return false;
+        if (insn_.Bit(50)) { if (!VideoOperand(insn_.Bits(20, 8), 28, sb, b, wb)) return false; }
+        else b = ImmU(sb ? static_cast<u32>(static_cast<i32>(insn_.Bits(20, 16) << 16) >> 16) : insn_.Bits(20, 16));
+        // both fit a signed 32-bit integer, or are read the same way
+        const bool wide = (wa && !sa) || (wb && !sb), is_signed = sa || sb;
+        const auto both = [&] { return !(wide && is_signed) || Unsupported("operands of different signs, one of them unsigned 32-bit"); };
+        const u32 cs = wide ? 0u : static_cast<u32>(kIcmpSigned);
+        if (op == Op::VMAD) {
+            if (insn_.Bits(53, 2)) return Unsupported("VMAD with a negated product or addend (.PO)");
+            if (insn_.Bit(55)) return Unsupported("VMAD.SAT");
+            const u32 shift = insn_.Bits(51, 2);
+            if (shift == 3) return Unsupported("VMAD scale 3");
+            if (shift && (wa || wb)) return Unsupported("VMAD of 32-bit operands, scaled");
+            // the sum before the scaling must not lose a carry: halves scaled, then the parts' own carry added
+            const u32 product = U(Opcode::IMul, {a, b}), c = RegAt(insn_.Bits(39, 8), 0);
+            u32 v = U(Opcode::IAdd, {product, c});
+            if (shift) { // (product + c) >> n, over 33 bits
+                const u32 n = shift == 1 ? 7 : 15, low = ImmU((1u << n) - 1);
+                const Opcode down = is_signed ? Opcode::ShrS : Opcode::ShrU;
+                const u32 carry = U(Opcode::ShrU, {U(Opcode::IAdd, {U(Opcode::And, {product, low}), U(Opcode::And, {c, low})}), ImmU(n)});
+                v = U(Opcode::IAdd, {U(Opcode::IAdd, {U(down, {product, ImmU(n)}), U(down, {c, ImmU(n)})}), carry});
+            }
+            SetReg(insn_.rd, v);
+            return true;
+        }
+        u32 v = 0;
+        bool dest_signed = insn_.Bit(54);
+        switch (op) {
+        case Op::VADD:
+            if (insn_.Bits(56, 2)) return Unsupported("VADD with a negated operand");
+            v = U(Opcode::IAdd, {a, b});
+            break;
+        case Op::VABSDIFF: {
+            if (!both()) return false;
+            const u32 d = U(Opcode::IAdd, {a, U(Opcode::INeg, {b})});
+            v = Sel(Cmp(I_Lt | cs, a, b), U(Opcode::INeg, {d}), d);
+            break;
+        }
+        case Op::VMNMX:
+            if (!both()) return false;
+            v = Sel(Cmp((insn_.Bit(56) ? I_Gt : I_Lt) | cs, a, b), a, b);
+            break;
+        default: { // VSET, VSETP
+            if (!both()) return false;
+            const u32 cond = insn_.Bits(43, 2) | insn_.Bits(47, 1) << 2;
+            const u32 r = Cmp(cond | cs, a, b);
+            if (op == Op::VSETP) {
+                const u32 bop = insn_.Bits(45, 2);
+                if (bop == 3) return Unsupported("combining operation 3");
+                Setp(r, bop);
+                return true;
+            }
+            v = Sel(r, ImmU(1), ImmU(0));
+            dest_signed = is_signed;
+            break;
+        }
+        }
+        if (op != Op::VSET && insn_.Bit(55)) { // .SAT to the result's 32 bits
+            if (wa || wb) return Unsupported("a saturating video instruction of 32-bit operands");
+            if (!dest_signed) v = Sel(Cmp(I_Lt | kIcmpSigned, v, ImmU(0)), ImmU(0), v);
+        }
+        const u32 c = RegAt(insn_.Bits(39, 8), 0), ds = dest_signed ? static_cast<u32>(kIcmpSigned) : 0u;
+        const auto merge = [&](u32 mask, u32 at) { return U(Opcode::Or, {U(Opcode::And, {c, ImmU(~(mask << at))}), U(Opcode::Shl, {U(Opcode::And, {v, ImmU(mask)}), ImmU(at)})}); };
+        switch (insn_.Bits(51, 3)) { // the second operation, with c
+        case 0: v = merge(0xFFFF, 16); break;
+        case 1: v = merge(0xFFFF, 0); break;
+        case 2: v = merge(0xFF, 0); break;
+        case 3: v = merge(0xFF, 16); break;
+        case 4: v = U(Opcode::IAdd, {v, c}); break;
+        case 5: v = Sel(Cmp(I_Lt | ds, v, c), v, c); break;
+        case 6: v = Sel(Cmp(I_Gt | ds, v, c), v, c); break;
+        default: break;
+        }
+        SetReg(insn_.rd, v);
+        return true;
+    }
     // P[3:5] = r BOP c; P[0:2] = !r BOP c, with c the predicate in bits 39..42.
     void Setp(u32 r, u32 bop) {
         const u32 c = Pred(insn_.Bits(39, 3), insn_.Bit(42));
@@ -2598,6 +2692,7 @@ public:
         case Op::IMUL: case Op::IMUL32I: return Imul();
         case Op::IMAD32I: return Imad32i();
         case Op::IMADSP: return Imadsp();
+        case Op::VADD: case Op::VABSDIFF: case Op::VMNMX: case Op::VSET: case Op::VSETP: case Op::VMAD: return Video();
         case Op::ISCADD32I: return Iscadd32i();
         case Op::LEA: case Op::LEA_HI: return Lea();
         case Op::SHF_L: case Op::SHF_R: return Shf();

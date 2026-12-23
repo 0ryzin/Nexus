@@ -37,6 +37,8 @@ struct BlockLinear {
     // Bytes from the start of the surface to the start of slice z's block row 0 (one layer).
     u64 size() const { return block_bytes() * blocks_x() * blocks_y() * ((depth + block_slices() - 1) / block_slices()); }
 
+    u64 depth_offset(u32 z) const { return z ? Offset(0, 0, z) : 0; } // where slice z begins
+
     // Byte offset of byte column x (in bytes), row y, slice z.
     u64 Offset(u32 x, u32 y, u32 z = 0) const {
         const u64 block = (u64{z} / block_slices() * blocks_y() + y / block_rows()) * blocks_x() + x / kGobWidth;

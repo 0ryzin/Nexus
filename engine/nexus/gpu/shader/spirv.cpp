@@ -225,6 +225,16 @@ public:
         }
         if (stage_ == SpirvStage::TestCompute) // the condition codes are not part of the test's state
             for (auto [k, var] : pred_var_) if (k > 7) m.Put(b, OpStore, {var, m.ConstB(false)});
+        if (stage_ == SpirvStage::Vertex || stage_ == SpirvStage::TessEval || stage_ == SpirvStage::Geometry) {
+            // outputs that the program may leave unwritten (Vulkan: undefined): (0, 0, 0, 1), no clipping, layer 0
+            const u32 zero = m.ConstF(0.0f), one = m.ConstF(1.0f), v4 = m.Vec(m.F32(), 4);
+            if (position_) m.Put(b, OpStore, {position_, Op(OpCompositeConstruct, v4, {zero, zero, zero, one})});
+            for (auto [addr, var] : out_var_) m.Put(b, OpStore, {var, addr % 16 == 12 ? one : zero});
+            if (clip_var_) for (u32 k = 0; k < 8; ++k) m.Put(b, OpStore, {Op(OpAccessChain, m.Ptr(ScOutput, m.F32()), {clip_var_, m.ConstU(k)}), zero});
+            if (point_size_) m.Put(b, OpStore, {point_size_, one});
+            if (layer_) m.Put(b, OpStore, {layer_, m.Const(m.I32(), 0)});
+            if (viewport_) m.Put(b, OpStore, {viewport_, m.Const(m.I32(), 0)});
+        }
         if (local_var_) { // zero, as the interpreter starts it
             const u32 z = m.Id();
             m.Put(m.globals, OpConstantNull, {m.Array(u32t, local_words_ + 1), z});

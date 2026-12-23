@@ -16,7 +16,9 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   on a software graphics driver. No graphics card or game has been measured yet.
 - **NEXUS's own graphics no longer ignores settings it does not know.** Shadows' depth bias, wireframe drawing, clip
   planes and several others now work, rare ones stop with a clear message, and many texture options were added,
-  among them arrays of textures picked by the shader. Checked with test programs on a software graphics driver.
+  among them arrays of textures picked by the shader, a common combined depth and stencil format, and texture
+  uploads that take about a ninth of the time. ASTC textures, which most desktop graphics cards
+  cannot read, are unpacked. Checked with test programs on a software graphics driver.
 - **NEXUS's own engine runs the console's four processor cores at the same time** on computers with four or more
   processors. Checked with test programs on a two-processor machine, where independent work took half the time.
 - **NEXUS's own engine draws on a separate thread,** so a game's own code no longer waits while a frame is drawn. The

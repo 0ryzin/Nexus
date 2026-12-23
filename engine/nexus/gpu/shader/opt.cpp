@@ -156,6 +156,56 @@ u32 DeadValues(Program& p) {
 
 } // namespace
 
+std::string Join(const Program& first, Program& p) {
+    using E = shader::Block::End;
+    if (first.blocks.empty() || p.blocks.empty()) return "an empty program";
+    if (!first.images.empty() || !first.handle_exprs.empty()) return "storage images or combined texture handles in A";
+    constexpr u32 kSecond = 0x40000000; // guest offsets of p's blocks, out of the way of the first program's
+    const u32 values = static_cast<u32>(first.insts.size()), textures = static_cast<u32>(first.tex.size());
+    Program out = first;
+    const u32 entry = p.blocks[0].begin | kSecond;
+    for (Block& b : out.blocks) {
+        if (b.end == E::Exit) { b.end = E::Jump; b.target = entry; }
+        else if (b.end == E::CondExit) { b.end = E::CondJump; b.target = entry; }
+        else if (b.end == E::Switch && !b.has_fallthrough) { b.has_fallthrough = true; b.fallthrough = entry; }
+    }
+    for (Inst in : p.insts) {
+        for (u32 k = 0; k < in.nargs; ++k) in.args[k] += values;
+        if (in.op == Opcode::Tex) in.imm += textures;
+        out.insts.push_back(in);
+    }
+    for (Block b : p.blocks) {
+        b.begin |= kSecond;
+        b.target |= kSecond;
+        b.fallthrough |= kSecond;
+        for (u32& v : b.code) v += values;
+        if (b.end == E::CondJump || b.end == E::CondExit || b.end == E::CondKill || b.end == E::Switch) b.cond += values;
+        for (auto& [v, to] : b.cases) to |= kSecond;
+        out.blocks.push_back(std::move(b));
+    }
+    for (u32 r = 0; r < out.regs_used.size(); ++r) out.regs_used[r] |= p.regs_used[r];
+    for (u32 r = 0; r < out.preds_used.size(); ++r) out.preds_used[r] |= p.preds_used[r];
+    for (u32 r = 0; r < out.cbufs_used.size(); ++r) out.cbufs_used[r] |= p.cbufs_used[r];
+    out.notes.insert(out.notes.end(), p.notes.begin(), p.notes.end());
+    out.header = p.header;
+    out.inputs.insert(p.inputs.begin(), p.inputs.end());
+    out.outputs.insert(p.outputs.begin(), p.outputs.end());
+    out.local_bytes = std::max(out.local_bytes, p.local_bytes);
+    out.uses_global |= p.uses_global;
+    out.specials.insert(p.specials.begin(), p.specials.end());
+    out.tex.insert(out.tex.end(), p.tex.begin(), p.tex.end());
+    for (const auto& [handle, use] : p.textures) {
+        const auto [it, fresh] = out.textures.emplace(handle, use);
+        if (!fresh && (it->second.dim != use.dim || it->second.array != use.array || it->second.shadow != use.shadow || it->second.ms != use.ms))
+            return "texture " + std::to_string(handle) + " used as two different image types";
+    }
+    out.images = p.images;
+    out.array_handles = p.array_handles;
+    out.handle_exprs = p.handle_exprs;
+    p = std::move(out);
+    return {};
+}
+
 OptStats Optimize(Program& p, const LiveAtExit& live_at_exit) {
     OptStats s;
     if (!p.Translated()) return s;

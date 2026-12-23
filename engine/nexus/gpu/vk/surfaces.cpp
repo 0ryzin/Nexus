@@ -110,6 +110,7 @@ void PackDepth(const DepthSurface& z, const u8* guest, u8* zo, u8* so, u32 slice
         u32 w;
         std::memcpy(&w, p, 4);
         if (z.layout == DepthLayout::ZF32) { std::memcpy(zo + i * 4, &w, 4); return; }
+        if (z.layout == DepthLayout::ZF32X24S8) { std::memcpy(zo + i * 4, &w, 4); so[i] = p[4]; return; }
         const u32 d24 = z.layout == DepthLayout::Z24S8 ? w >> 8 : w & 0xFFFFFF;
         const u8 s8 = z.layout == DepthLayout::Z24S8 ? u8(w) : u8(w >> 24);
         if (z.z24_as_float) { const float fz = d24 / 16777215.0f; std::memcpy(zo + i * 4, &fz, 4); }
@@ -123,6 +124,7 @@ void UnpackDepth(const DepthSurface& z, u8* guest, const u8* zi, const u8* si, u
         const u64 i = u64{y} * z.width + x;
         if (z.layout == DepthLayout::Z16) { std::memcpy(p, zi + i * 2, 2); return; }
         if (z.layout == DepthLayout::ZF32) { std::memcpy(p, zi + i * 4, 4); return; }
+        if (z.layout == DepthLayout::ZF32X24S8) { std::memcpy(p, zi + i * 4, 4); p[4] = si[i]; return; }
         u32 d24;
         if (z.z24_as_float) {
             float fz;
@@ -266,6 +268,7 @@ std::string SurfaceSet::Read(const u32* regs, bool all_colors, const std::vector
         switch (z.nv_format) {
         case 0x13: z.layout = DepthLayout::Z16; z.format = VK_FORMAT_D16_UNORM; z.bpp = 2; break;
         case 0x0A: z.layout = DepthLayout::ZF32; z.format = VK_FORMAT_D32_SFLOAT; z.bpp = 4; break;
+        case 0x19: z.layout = DepthLayout::ZF32X24S8; z.format = VK_FORMAT_D32_SFLOAT_S8_UINT; z.bpp = 8; z.stencil = true; break;
         case 0x16: case 0x14:
             z.layout = z.nv_format == 0x16 ? DepthLayout::S8Z24 : DepthLayout::Z24S8;
             z.bpp = 4;
@@ -544,6 +547,20 @@ bool SurfaceCache::Unchanged(AddressSpace& as, u64 address, u64 size, const Addr
 void SurfaceCache::Stamp(AddressSpace& as, u64 address, u64 size, GuestStamp& stamp) const {
     as.Watch(address, size, stamp.cpu);
     stamp.in_place = in_place.now();
+}
+
+CachedSurface* SurfaceCache::FindDirty(const AddressSpace& as, const BlitSurface& b, u32& layer) const {
+    for (CachedSurface* s : dirty_) {
+        const ColorSurface& c = s->color;
+        if (s->is_depth || s->as_id != as.id() || s->layers.volume || c.bpp != b.bpp || c.pitch != b.pitch || b.address < s->address) continue;
+        if (c.pitch ? c.pitch_bytes != b.pitch_bytes || b.width > c.width || b.height > c.height
+                    : c.width != b.width || c.height != b.height || c.bl.block_height_log2 != b.bl.block_height_log2 || c.bl.block_depth_log2 != b.bl.block_depth_log2) continue;
+        const u64 off = b.address - s->address;
+        if (off && (!s->layers.stride || off % s->layers.stride || off / s->layers.stride >= s->layers.count)) continue;
+        layer = off ? static_cast<u32>(off / s->layers.stride) : 0;
+        return s;
+    }
+    return nullptr;
 }
 
 std::string SurfaceCache::Flush(AddressSpace& as, u64 lo, u64 hi) {

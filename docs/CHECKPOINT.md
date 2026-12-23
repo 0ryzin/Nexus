@@ -35,7 +35,7 @@ nobody needs in real time; changed since.)
 | Item | Evidence |
 |---|---|
 | Renderer: draws, clears, compute, textures (incl. depth and stencil, cube arrays, 1D arrays), surface cache, texture cache, batching, front face, depth clip range and clamp, depth-only draws, instancing, constant attributes, points, lines (incl. smooth), quads and polygons, 2D copies (point and bilinear) | `test_vk_renderer` 196 checks, `test_gpu_cp`; lavapipe only |
-| Draw state (23 Dec): vertex id and base vertex, restart at any index in any topology, provoking vertex, depth bias, polygon mode, depth bounds, clip planes, second blend source, read-only depth, conservative rasterisation; textures: coordinates in texels, min/max filters, own border colours, all clamp modes but one, header level bias and clamp, 4- and 5-bit formats, register offsets; viewport swizzles, output saturation, mirrored viewports; arrays of textures, texture and sampler handles kept apart, SHFL, lane masks and ballots | `test_vk_renderer` 358 checks in both kinds of memory, 3,200 random texture programs without a difference; lavapipe only; window clip rectangles not tested |
+| Draw state (23 Dec): vertex id and base vertex, restart at any index in any topology, provoking vertex, depth bias, polygon mode, depth bounds, clip planes, second blend source, read-only depth, conservative rasterisation; textures: coordinates in texels, min/max filters, own border colours, all clamp modes but one, header level bias and clamp, 4- and 5-bit formats, register offsets; viewport swizzles, output saturation, mirrored viewports; arrays of textures, texture and sampler handles kept apart, SHFL, lane masks and ballots; vertex programs A and B; ZF32_X24S8 targets, X formats; 2D copies and resolves on the device; ASTC unpacked where the device has none | `test_vk_renderer` 433 checks on llvmpipe (1,809 on SwiftShader) in both kinds of memory, 3,200 random texture programs without a difference; lavapipe only; window clip rectangles not tested |
 | Texture buffers, multisampling and resolves, layered and multi-viewport rendering, all clears, storage images | `test_vk_renderer` 242 checks; `tests/deko3d` 30 checks with the real deko3d library; lavapipe only |
 | Shader compiler: all common instructions, functions, jump tables, storage images, handles in registers | `test_shader_ops` 392 checks; random programs, lavapipe against the IR interpreter: 0 differ |
 | Presentation in a host window | `test_vk_present`; `NEXUS_IPC_WINDOW=1 test_ipc` |
@@ -62,7 +62,7 @@ nobody needs in real time; changed since.)
 
 1. **GPU:** in this order:
    - more deko3d tests: multisampled draw and resolve, blits, textures, compute, storage images;
-   - performance: GPU 2D copies (render-target textures, showing frames, instances, meshes: done);
+   - performance: (2D copies, render-target textures, showing frames, instances, meshes: done);
    - the rest of RENDERER.md "Review" one by one; a long-run stability test.
 2. **AudioRenderer:** done, except `audctl` (system volumes; few games use it) and manual execution mode.
 3. **xenOS:** the inventory is in `docs/stage2/SERVICES.md`. Still missing:

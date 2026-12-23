@@ -70,6 +70,7 @@ enum class DepthLayout : u8 {
     S8Z24,    // depth 23:0, stencil 31:24
     Z24S8,    // depth 31:8, stencil 7:0
     X8Z24,    // depth 23:0, bits 31:24 unused (kept)
+    ZF32X24S8, // 32-bit float depth, then stencil in the second word's bits 7:0 (31:8 unused, kept)
 };
 
 struct DepthSurface {
@@ -184,6 +185,8 @@ public:
     WorkLock* lock = nullptr; // what they take to get their pages back
     // Results still to be written to guest memory by recorded work (counters); set by the renderer.
     std::function<bool(const AddressSpace&, u64, u64)> pending;
+    // The dirty colour surface with one of whose layers a surface of the 2D engine coincides, or null.
+    CachedSurface* FindDirty(const AddressSpace& as, const BlitSurface& b, u32& layer) const;
     bool any_dirty() const { return !dirty_.empty(); }
     bool flushing() const { return flushing_; }
     // Drops every surface of an address space that is going away (dirty ones are lost with it).

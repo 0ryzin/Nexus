@@ -429,6 +429,29 @@ int main() {
     CHECK(Refused(R(0x5c28, 3, 1, 2) | Bit(40), ".BREV"), "shr.brev");
     CHECK(Refused(R(0x5cb8, 3, 0, 2) | F(8, 3) | F(10, 2), "other than 32-bit"), "i2f to f64");
     CHECK(Refused(R(0x5cb0, 3, 0, 2) | F(10, 2) | F(8, 3), "64-bit"), "f2i to u64");
+    { // the scalar video instructions: a's part at bits 36..38, b's at 28..30, signs at 48 and 49, b a register with bit 50
+        const std::initializer_list<std::pair<u32, u32>> in = {{1, 0x80FF7F05u}, {2, 0x00FE8003u}, {4, 0x11223344u}};
+        const auto V = [&](u64 w) { return R3(w | 3 | (u64{1} << 8) | (u64{2} << 20) | (u64{4} << 39) | (u64{7} << 16) | Bit(50), in); };
+        const u64 none = F(51, 7);
+        CHECK(V(Top(0x2000) | none | F(36, 0) | F(28, 0)) == 8, "vadd u8.b0 + u8.b0");
+        CHECK(V(Top(0x2000) | none | F(36, 3) | Bit(48) | F(28, 4) | Bit(49)) == static_cast<u32>(-128 - 32765), "vadd s8.b3 + s16.h0");
+        CHECK(V(Top(0x2000) | F(51, 4) | F(36, 6) | F(28, 5)) == 0x80FF7F05u + 0xFEu + 0x11223344u, "vadd u32 + u16.h1, acc");
+        CHECK(V(Top(0x2000) | F(51, 3) | F(36, 1) | F(28, 0)) == 0x11823344u, "vadd, merged into byte 2");
+        CHECK(V(Top(0x2000) | F(51, 0) | F(36, 1) | F(28, 0)) == 0x00823344u, "vadd, merged into the high half");
+        CHECK(V(Top(0x2000) | none | Bit(55) | F(36, 3) | Bit(48) | F(28, 0)) == 0, "vadd.sat to unsigned");
+        CHECK(V(Top(0x5400) | none | F(36, 0) | F(28, 4)) == 0x7FFE, "vabsdiff");
+        CHECK(V(Top(0x3A00) | none | F(36, 2) | F(28, 1)) == 0x80, "vmnmx: min of u8 0xFF and 0x80");
+        CHECK(V(Top(0x3B00) | none | F(36, 2) | F(28, 1)) == 0xFF, "vmnmx: max");
+        CHECK(V(Top(0x3B00) | none | F(36, 2) | Bit(48) | F(28, 1) | Bit(49)) == 0xFFFFFFFFu, "vmnmx: max of -1 and -128");
+        CHECK(V(Top(0x4000) | none | Bit(43) | F(36, 2) | F(28, 1)) == 0, "vset.lt u8");
+        CHECK(V(Top(0x4000) | none | Bit(47) | F(36, 2) | F(28, 1)) == 1, "vset.gt u8");
+        CHECK(V(Top(0x5F00) | F(36, 5) | F(28, 4)) == 0x80FFu * 0x8003u + 0x11223344u, "vmad u16.h1 * u16.h0 + c");
+        CHECK(V(Top(0x5F00) | F(51, 1) | F(36, 4) | F(28, 4)) == static_cast<u32>((u64{0x7F05} * 0x8003 + 0x11223344u) >> 7), "vmad.shr7");
+        CHECK(V(Top(0x5F00) | F(51, 2) | F(36, 4) | Bit(48) | F(28, 4) | Bit(49)) == static_cast<u32>((static_cast<long long>(0x7F05) * -32765 + 0x11223344) >> 15), "vmad.shr15, signed");
+        CHECK(R3(Top(0x5F00) | 3 | (u64{1} << 8) | (u64{0xFFFE} << 20) | (u64{4} << 39) | (u64{7} << 16) | Bit(49) | F(36, 0), in) == 0x11223344u - 10, "vmad u8 * -2 + c");
+        const Out p = Run(Top(0x50F0) | (u64{1} << 3) | 2 | (u64{1} << 8) | (u64{2} << 20) | (u64{7} << 39) | (u64{7} << 16) | Bit(50) | Bit(47) | F(36, 2) | F(28, 1), in);
+        CHECK(p.ok && p.s.p[1] && !p.s.p[2], "vsetp.gt");
+    }
     CHECK(R3(R(0x5ce0, 3, 0, 2) | F(8, 1) | F(10, 2), {{2, 0x1238765u}}) == 0x8765u, "i2i u32 -> u16");
     CHECK(R3(R(0x5ce0, 3, 0, 2) | F(8, 1) | Bit(12) | F(10, 2) | Bit(13), {{2, 0x1238765u}}) == 0xFFFF8765u, "i2i s32 -> s16");
     CHECK(R3(R(0x5ce0, 3, 0, 2) | F(8, 0) | Bit(12) | F(10, 2), {{2, 0x1238765u}}) == 0x65u, "i2i u32 -> s8");

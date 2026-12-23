@@ -8,23 +8,23 @@ namespace nexus::gpu::vk {
 
 VkFormat ColorTargetFormat(u32 nv) {
     switch (nv) {
-    case 0xC0: return VK_FORMAT_R32G32B32A32_SFLOAT; // RF32_GF32_BF32_AF32
-    case 0xC1: return VK_FORMAT_R32G32B32A32_SINT;
-    case 0xC2: return VK_FORMAT_R32G32B32A32_UINT;
+    case 0xC0: case 0xC3: return VK_FORMAT_R32G32B32A32_SFLOAT; // RF32_GF32_BF32_AF32
+    case 0xC1: case 0xC4: return VK_FORMAT_R32G32B32A32_SINT;
+    case 0xC2: case 0xC5: return VK_FORMAT_R32G32B32A32_UINT;
     case 0xC6: return VK_FORMAT_R16G16B16A16_UNORM;  // R16_G16_B16_A16
     case 0xC7: return VK_FORMAT_R16G16B16A16_SNORM;
     case 0xC8: return VK_FORMAT_R16G16B16A16_SINT;
     case 0xC9: return VK_FORMAT_R16G16B16A16_UINT;
-    case 0xCA: return VK_FORMAT_R16G16B16A16_SFLOAT;
+    case 0xCA: case 0xCE: return VK_FORMAT_R16G16B16A16_SFLOAT;
     case 0xCB: return VK_FORMAT_R32G32_SFLOAT;
     case 0xCC: return VK_FORMAT_R32G32_SINT;
     case 0xCD: return VK_FORMAT_R32G32_UINT;
-    case 0xCF: return VK_FORMAT_B8G8R8A8_UNORM;      // A8R8G8B8: bytes B, G, R, A
-    case 0xD0: return VK_FORMAT_B8G8R8A8_SRGB;       // A8RL8GL8BL8
+    case 0xCF: case 0xE6: return VK_FORMAT_B8G8R8A8_UNORM;      // A8R8G8B8: bytes B, G, R, A
+    case 0xD0: case 0xE7: return VK_FORMAT_B8G8R8A8_SRGB;       // A8RL8GL8BL8
     case 0xD1: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
     case 0xD2: return VK_FORMAT_A2B10G10R10_UINT_PACK32;
-    case 0xD5: return VK_FORMAT_R8G8B8A8_UNORM;      // A8B8G8R8: bytes R, G, B, A
-    case 0xD6: return VK_FORMAT_R8G8B8A8_SRGB;
+    case 0xD5: case 0xF9: return VK_FORMAT_R8G8B8A8_UNORM;      // A8B8G8R8: bytes R, G, B, A
+    case 0xD6: case 0xFA: return VK_FORMAT_R8G8B8A8_SRGB;
     case 0xD7: return VK_FORMAT_R8G8B8A8_SNORM;
     case 0xD8: return VK_FORMAT_R8G8B8A8_SINT;
     case 0xD9: return VK_FORMAT_R8G8B8A8_UINT;
@@ -39,7 +39,7 @@ VkFormat ColorTargetFormat(u32 nv) {
     case 0xE4: return VK_FORMAT_R32_UINT;
     case 0xE5: return VK_FORMAT_R32_SFLOAT;
     case 0xE8: return VK_FORMAT_R5G6B5_UNORM_PACK16;
-    case 0xE9: return VK_FORMAT_A1R5G5B5_UNORM_PACK16;
+    case 0xE9: case 0xF8: return VK_FORMAT_A1R5G5B5_UNORM_PACK16;
     case 0xEA: return VK_FORMAT_R8G8_UNORM;          // G8R8: R in the low byte
     case 0xEB: return VK_FORMAT_R8G8_SNORM;
     case 0xEC: return VK_FORMAT_R8G8_SINT;
@@ -53,8 +53,7 @@ VkFormat ColorTargetFormat(u32 nv) {
     case 0xF4: return VK_FORMAT_R8_SNORM;
     case 0xF5: return VK_FORMAT_R8_SINT;
     case 0xF6: return VK_FORMAT_R8_UINT;
-    // Not mapped: the X formats (what the GPU writes to the unused bits is not confirmed) and the
-    // rest of the list (Z formats, 64-bit and compressed layouts).
+    // Not mapped: A8, and the formats with a constant in the unused bits (Z, O).
     default: return VK_FORMAT_UNDEFINED;
     }
 }

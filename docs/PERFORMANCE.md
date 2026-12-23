@@ -511,3 +511,13 @@ the CPU reads is (1 write-back a frame instead of 3). Unchanged textures are no 
 
 At 1001 draws about three quarters of what is left is waiting for llvmpipe to rasterise (stack samples of the thread).
 Runs of this container differ by up to about a third when something else is running.
+
+## Copies into block-linear surfaces (23 Dec 2026, NEXUS's own engine, measured)
+
+The copy engine (texture uploads) read and wrote a block-linear side one byte at a time. It now walks the surface in
+the order of its memory (`gpu/surface_copy.h`). A small program, same container, two runs each:
+
+| Copy | Before | After |
+|---|---|---|
+| 8 MiB, pitch to block-linear (DMA engine) | 119 / 94 ms | 12.4 / 10.8 ms |
+| 1280x720, pitch to block-linear (2D engine, through guest memory) | 25.1 / 25.0 ms | 7.9 / 9.2 ms |

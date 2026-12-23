@@ -46,6 +46,8 @@ void HashIface(Hash& h, const StageInterface& i) {
     for (auto [handle, sources] : i.texture_buffer) { h.U32(handle); h.U32(sources); }
     h.U32(static_cast<u32>(i.texture_rect.size()));
     for (u32 handle : i.texture_rect) h.U32(handle);
+    h.U32(i.first_program);
+    for (u32 w : i.missing_inputs) h.U32(w);
     h.U32(static_cast<u32>(i.texture_absent.size()));
     for (u32 handle : i.texture_absent) h.U32(handle);
     h.U32(static_cast<u32>(i.constants.size()));
@@ -69,7 +71,7 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
     return a.vertex_input == b.vertex_input && a.color_output == b.color_output && a.cbuf_binding_base == b.cbuf_binding_base &&
            a.texture_binding_base == b.texture_binding_base && a.y_negate == b.y_negate && a.geometry_input_vertices == b.geometry_input_vertices &&
            a.tess_domain == b.tess_domain && a.tess_spacing == b.tess_spacing && a.tess_cw == b.tess_cw && a.tess_points == b.tess_points &&
-           a.global_table_binding == b.global_table_binding && a.texture_kind == b.texture_kind && a.texture_buffer == b.texture_buffer && a.texture_rect == b.texture_rect && a.texture_absent == b.texture_absent &&
+           a.global_table_binding == b.global_table_binding && a.texture_kind == b.texture_kind && a.texture_buffer == b.texture_buffer && a.texture_rect == b.texture_rect && a.texture_absent == b.texture_absent && a.first_program == b.first_program && a.missing_inputs == b.missing_inputs &&
            a.image_binding == b.image_binding && a.image_shape == b.image_shape && a.constants == b.constants && a.feedback == b.feedback && a.feedback_stride == b.feedback_stride &&
            a.alpha_func == b.alpha_func && std::bit_cast<u32>(a.alpha_ref) == std::bit_cast<u32>(b.alpha_ref) &&
            std::equal(a.compute_block, a.compute_block + 3, b.compute_block) && a.compute_local_bytes == b.compute_local_bytes &&
@@ -129,8 +131,30 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
         std::memcpy(words, guest.data(), ShaderHeader::kSize);
         if (std::string e = ParseShaderHeader(words, header); !e.empty()) { out.error = "shader header: " + e; return out; }
     }
-    const u8* code = guest.data() + (compute ? 0 : ShaderHeader::kSize);
-    const u32 code_size = static_cast<u32>(guest.size() - (compute ? 0 : ShaderHeader::kSize));
+    ir::Program first; // vertex program A
+    if (iface.first_program) {
+        if (stage != SpirvStage::Vertex || iface.first_program < ShaderHeader::kSize + 8 || iface.first_program > guest.size() - ShaderHeader::kSize - 8) {
+            out.error = "vertex program A: a bad size";
+            return out;
+        }
+        CodeReader read_a = [&guest, &iface](u32 o, u64& w) {
+            if (o + 8 > iface.first_program - ShaderHeader::kSize) return false;
+            std::memcpy(&w, guest.data() + ShaderHeader::kSize + o, 8);
+            return true;
+        };
+        ConstantReader constants_a = [&iface](u32 slot, u32 offset, u32& v) {
+            auto it = iface.constants.find(slot << 16 | (offset & 0xFFFF));
+            if (it != iface.constants.end()) v = it->second;
+            return it != iface.constants.end();
+        };
+        first = Translate(BuildCfg(read_a, 8, iface.first_program - ShaderHeader::kSize, constants_a), read_a, header);
+        if (!first.Translated()) { out.error = "vertex program A: " + first.unsupported[0].what; return out; }
+        u32 words[20];
+        std::memcpy(words, guest.data() + iface.first_program, ShaderHeader::kSize);
+        if (std::string e = ParseShaderHeader(words, header); !e.empty()) { out.error = "shader header: " + e; return out; }
+    }
+    const u8* code = guest.data() + iface.first_program + (compute ? 0 : ShaderHeader::kSize);
+    const u32 code_size = static_cast<u32>(guest.size() - iface.first_program - (compute ? 0 : ShaderHeader::kSize));
     CodeReader read = [code, code_size](u32 o, u64& w) {
         if (o + 8 > code_size) return false;
         std::memcpy(&w, code + o, 8);
@@ -148,6 +172,22 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
         out.error = p.unsupported[0].what;
         if (p.unsupported.size() > 1) out.error += " (and " + std::to_string(p.unsupported.size() - 1) + " more)";
         return out;
+    }
+    if (iface.first_program)
+        if (std::string e = ir::Join(first, p); !e.empty()) { out.error = "vertex programs A and B: " + e; return out; }
+    const auto generic = [](u32 key) { return !(key & ir::kPatchKey) && (key & 0xFFFF) >= 0x80 && (key & 0xFFFF) < 0x280; };
+    for (auto [key, mode] : p.inputs) if (generic(key)) out.generic_inputs[((key & 0xFFFF) - 0x80) / 128] |= 1u << ((key & 0xFFFF) - 0x80) / 4 % 32;
+    for (u32 key : p.outputs) if (generic(key)) out.generic_outputs[((key & 0xFFFF) - 0x80) / 128] |= 1u << ((key & 0xFFFF) - 0x80) / 4 % 32;
+    if (iface.missing_inputs != std::array<u32, 4>{} && stage != SpirvStage::Vertex) {
+        const auto missing = [&](u32 a) { return a >= 0x80 && a < 0x280 && (iface.missing_inputs[(a - 0x80) / 128] >> ((a - 0x80) / 4 % 32) & 1); };
+        for (ir::Inst& in : p.insts)
+            if (in.op == ir::Opcode::GetInput && !(in.aux & (ir::InPatch | ir::InOutput)) && missing(in.imm)) {
+                in.op = ir::Opcode::Imm;
+                in.imm = in.imm % 16 == 12 ? 0x3F800000u : 0;
+                in.nargs = 0;
+                in.aux = 0;
+            }
+        std::erase_if(p.inputs, [&](const auto& i) { return generic(i.first) && missing(i.first & 0xFFFF); });
     }
     ir::Optimize(p, LiveOutputs(p));
     SpirvResult r = EmitSpirv(p, stage, denorm, &iface);
@@ -263,6 +303,10 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             for (auto [handle, sources] : e->iface.texture_buffer) { x.U32(handle); x.U32(sources); }
             x.U32(static_cast<u32>(e->iface.texture_rect.size()));
             for (u32 handle : e->iface.texture_rect) x.U32(handle);
+            x.U32(e->iface.first_program);
+            for (u32 w : e->iface.missing_inputs) x.U32(w);
+            for (u32 w : e->generic_inputs) x.U32(w);
+            for (u32 w : e->generic_outputs) x.U32(w);
             x.U32(static_cast<u32>(e->iface.texture_absent.size()));
             for (u32 handle : e->iface.texture_absent) x.U32(handle);
             x.U32(static_cast<u32>(e->iface.constants.size()));
@@ -395,6 +439,10 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         const u32 rn = x.U32();
         if (!x.ok || rn > 4096) { stopped = "bad entry " + std::to_string(k); break; }
         for (u32 i = 0; i < rn; ++i) e->iface.texture_rect.insert(x.U32());
+        e->iface.first_program = x.U32();
+        for (u32& w : e->iface.missing_inputs) w = x.U32();
+        for (u32& w : e->generic_inputs) w = x.U32();
+        for (u32& w : e->generic_outputs) w = x.U32();
         const u32 an = x.U32();
         if (!x.ok || an > 4096) { stopped = "bad entry " + std::to_string(k); break; }
         for (u32 i = 0; i < an && x.ok; ++i) e->iface.texture_absent.insert(x.U32());

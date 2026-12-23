@@ -39,6 +39,8 @@ public:
     ~VulkanRenderer() override;
     std::string Draw(const DrawCall& draw, AddressSpace& as) override;
     std::string Clear(const ClearCall& clear, AddressSpace& as) override;
+    bool Blit(const BlitCall& blit, AddressSpace& as, std::string& why) override;
+    u64 blits() const { return blits_; }
     std::string Dispatch(const ComputeCall& call, AddressSpace& as) override;
     std::string Report(const ReportCall& r, AddressSpace& as) override;
     std::string ClearCounter(u32 report) override { return counters_.Clear(report); }
@@ -100,7 +102,7 @@ private:
     VkRenderPass RenderPass(const SurfaceSet& s, std::string& why);
     // what keeps the shaders that a cached pipeline was built from alive (the key holds their addresses)
     std::vector<std::shared_ptr<const shader::CompiledShader>> keep_;
-    u64 draws_ = 0, clears_ = 0, dispatches_ = 0;
+    u64 blits_ = 0, draws_ = 0, clears_ = 0, dispatches_ = 0;
     std::map<const shader::CompiledShader*, Pipeline> compute_pipelines_;
 };
 

@@ -102,7 +102,7 @@ names into `gpu/method_tables.inc`.
   reduction afterwards. Physical addresses and quarter-GOB blocks are gaps.
 - **Inline-to-memory (KEPLER_INLINE_TO_MEMORY_B, and inside 3D and compute).** Pitch and
   block-linear destinations, semaphore release or reduction on completion.
-- **2D (FERMI_TWOD_A).** PIXELS_FROM_MEMORY copies are carried out on the CPU (since 16 Dec
+- **2D (FERMI_TWOD_A).** PIXELS_FROM_MEMORY copies are carried out on the CPU, or on the device when the source was just drawn (RENDERER.md; since 16 Dec
   2026), point-sampled, pitch or block-linear (destination layer), with the clip rectangle.
   - **Position.** Destination pixel (x, y) samples SRC_X0 + (x − DST_X0) · DU_DX in 32.32 fixed
     point, likewise for y.

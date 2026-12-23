@@ -7,7 +7,9 @@
 #include <cstdio>
 #include <cstring>
 
+#include "gpu/astc.h"
 #include "gpu/gpu.h"
+#include "gpu/surface_copy.h"
 #include "gpu/texture.h"
 
 namespace nexus::gpu::vk {
@@ -16,6 +18,7 @@ namespace {
 u64 LevelBytes(const TextureLevel& lv) { return (u64{lv.width_el} * lv.height_el * lv.depth * lv.element_bytes + 15) & ~u64{15}; }
 // What one level takes in the staging buffer: the guest's elements, or 32-bit floats for depth.
 u64 UploadBytes(const TexturePlan& p, const TextureLevel& lv) {
+    if (p.astc) return u64{lv.width} * lv.height * lv.depth * 4;
     if (p.depth || p.stencil) return (u64{lv.width_el} * lv.height_el * lv.depth * (p.stencil ? 1 : 4) + 15) & ~u64{15};
     return LevelBytes(lv);
 }
@@ -247,7 +250,7 @@ bool TextureSet::Match(Tex& t, const AddressSpace::Place& at, const std::vector<
         if (!s->place || s->layers.volume || s->is_depth != p.depth || !(s->cell == p.cell)) return false;
         if (s->is_depth) {
             const u32 c = p.header.components; // (gpu/vk/texture_plan.h, DepthTexel)
-            const DepthLayout want = c == 0x3a ? DepthLayout::Z16 : c == 0x2a ? DepthLayout::X8Z24 : c == 0x2b ? DepthLayout::S8Z24 : c == 0x29 ? DepthLayout::Z24S8 : DepthLayout::ZF32;
+            const DepthLayout want = c == 0x3a ? DepthLayout::Z16 : c == 0x2a ? DepthLayout::X8Z24 : c == 0x2b ? DepthLayout::S8Z24 : c == 0x29 ? DepthLayout::Z24S8 : c == 0x30 ? DepthLayout::ZF32X24S8 : DepthLayout::ZF32;
             const bool same = s->depth.layout == want || (s->depth.layout == DepthLayout::S8Z24 && want == DepthLayout::X8Z24) || (s->depth.layout == DepthLayout::X8Z24 && want == DepthLayout::S8Z24);
             if (!same || l.level[0].element_bytes != s->depth.bpp || s->format != over[0]->format) return false;
         } else if (l.level[0].element_bytes != s->color.bpp || l.level[0].width_el != l.level[0].width || l.level[0].height_el != l.level[0].height) {
@@ -416,20 +419,30 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
                 const TextureLevel& lv = l.level[i];
                 const u8* in = t.guest.data() + u64{k} * l.layer_stride + lv.offset;
                 u8* o = out;
+                if (!p.stencil && !p.depth) { // the elements as they are, or ASTC blocks unpacked
+                    const u32 row = lv.width_el * lv.element_bytes;
+                    std::vector<u8> blocks(p.astc ? u64{row} * lv.height_el : 0);
+                    for (u32 z = 0; z < lv.depth; ++z) {
+                        u8* to = p.astc ? blocks.data() : o;
+                        if (lv.block_linear) UnpackSlice(in, lv.bl, z, row, lv.height_el, to);
+                        else for (u32 y = 0; y < lv.height_el; ++y) std::memcpy(to + u64{y} * row, in + lv.Offset(0, y, z), row);
+                        if (p.astc) DecodeAstc(to, lv.width, lv.height, p.storage.block_w, p.storage.block_h, p.header.srgb, o);
+                        o += p.astc ? u64{lv.width} * lv.height * 4 : u64{row} * lv.height_el;
+                    }
+                    out += UploadBytes(p, lv);
+                    continue;
+                }
                 for (u32 z = 0; z < lv.depth; ++z)
                     for (u32 y = 0; y < lv.height_el; ++y)
                         for (u32 x = 0; x < lv.width_el; ++x) {
                             if (p.stencil) {
                                 *o++ = StencilTexel(p.header.components, in + lv.Offset(x, y, z));
-                            } else if (p.depth) { // to a 32-bit float (texture_plan.h)
+                            } else { // depth, to a 32-bit float (texture_plan.h)
                                 float d;
                                 if (!DepthTexel(p.header.components, in + lv.Offset(x, y, z), d, dev_.caps().depth_range_unrestricted))
                                     return "a 32-bit float depth texture at " + Hex(p.header.address) + " with a value the device's D32_SFLOAT does not take (outside 0..1, or not a number)";
                                 std::memcpy(o, &d, 4);
                                 o += 4;
-                            } else {
-                                std::memcpy(o, in + lv.Offset(x, y, z), lv.element_bytes);
-                                o += lv.element_bytes;
                             }
                         }
                 out += UploadBytes(p, lv);

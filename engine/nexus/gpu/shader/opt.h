@@ -27,6 +27,9 @@ struct OptStats {
     u32 forwarded = 0, dead_writes = 0, dead_values = 0;
 };
 
+// Puts `first` in front of p: where it would end, p begins, with the registers and outputs it leaves (vertex
+// programs A and B, which the hardware runs one after the other). Returns why it cannot, or "".
+std::string Join(const Program& first, Program& p);
 OptStats Optimize(Program& p, const LiveAtExit& live_at_exit);
 
 } // namespace nexus::gpu::shader::ir

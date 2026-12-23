@@ -70,6 +70,10 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, sha
         bool integer = false;
         out.format = TextureFormat(h, integer, why);
         if (out.format == VK_FORMAT_UNDEFINED) return why;
+        if (h.components >= 0x40 && !dev.caps().texture_astc_ldr) {
+            out.astc = true;
+            out.format = h.srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+        }
         const shader::AttrType want = !integer ? shader::AttrType::Float : h.r_type == 3 ? shader::AttrType::Sint : shader::AttrType::Uint;
         if (want != kind) return "a texture whose integer or float format differs from the type the shader was compiled for";
         if (!TextureSwizzle(h, out.swizzle)) return "a texture component source the header does not define";

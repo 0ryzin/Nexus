@@ -346,7 +346,6 @@ The colour targets and vertex attribute formats are in `gpu/vk/formats.cpp`:
 Formats whose memory layout NEXUS has not confirmed are **not mapped**, and a draw that uses one
 stops with a gap that names the format:
 
-- the X formats (X8R8G8B8 and the like);
 - the RF32_GF32_BF32_X32 group;
 - vertex A8B8G8R8, G8R8, X8B8G8R8 and A8;
 - vertex attributes with SWAP_R_AND_B set.
@@ -363,11 +362,24 @@ sample it:
   - ETC2/EAC;
   - all fourteen 2D ASTC block sizes.
 
+**ASTC on devices without it** (most desktop graphics cards; 23 Dec 2026): the blocks are unpacked on the CPU to RGBA8 when
+the texture is uploaded (`gpu/astc.cpp`, written from the Khronos Data Format Specification; threads for large images).
+`NEXUS_VK_ASTC=0` forces it. Checked against SwiftShader's own decoder: 14 block sizes, plain and sRGB, 12 images of random
+blocks each, every texel within one step; void extents, partitions, both weight planes and the error colour among them.
+
 Integer (SINT/UINT) textures are supported since 16 Dec 2026. The 3D engine reads each texture
 handle's header before the draw, and compiles the program again with those handles sampled as
 signed or unsigned integers (`StageInterface::texture_kind`, part of the cache key; cache format
 8). The texels' bits reach the registers unchanged. Linear filtering of an integer texture is
 refused, because Vulkan cannot filter integer formats.
+
+**What programs leave unwritten.** Vulkan leaves outputs that a program does not write, and inputs that the program before
+does not write, undefined. NEXUS starts outputs at (0, 0, 0, 1), clip distances at 0 and point size at 1, and compiles
+inputs without a writer as (0, 0, 0, 1) (`StageInterface::missing_inputs`).
+
+**A second driver.** `test_vk_renderer` also runs on SwiftShader (the browser test package has it); it has no buffer device
+addresses or logic operations, so 56 of 1,809 checks fail for that reason and no other. It found that unwritten clip
+distances clipped everything, which llvmpipe did not show.
 
 ## Refused for now (gaps)
 
@@ -393,8 +405,8 @@ extension is named in the message. Checked against the code on 23 Dec 2026.
 | Refused | Note |
 |---|---|
 | Depth clamping at only one of the near and far planes | |
-| Depth formats ZF32_X24S8, S8, V8Z24 and the coverage formats as targets | |
-| Depth clear values outside 0..1; colour clears with a reordered `CT_SELECT` list | |
+| Depth formats S8, V8Z24 and the coverage formats as targets; colour format A8 and those with a constant in the unused bits (Z, O) | |
+| Colour clears with a reordered `CT_SELECT` list | |
 | `SET_WINDOW_ORIGIN` MODE LOWER_LEFT | no source shows its effect |
 | The viewport transform switched off; a viewport X scale of 0; viewports of one draw with different coordinate swizzles | |
 | Front and back polygons filled in different ways without culling | |
@@ -550,6 +562,15 @@ Test 12e: a 12-layer cube array where cube 1's six faces are each sampled and sh
 - **Smooth points** stay refused. Vulkan has no smooth points, and emulating them needs coverage
   in the pixel program. They are rare in games, so they are a documented limitation, not
   essential for the first integrated build.
+- **2D copies on the device** (23 Dec 2026, `VulkanRenderer::Blit`). A copy whose source is a render target that is newer
+  than guest memory, with whole texels at its edges, becomes a `vkCmdCopyImage` (same size and format), `vkCmdBlitImage`
+  (scaled, mirrored, another format) or `vkCmdResolveImage` (deko3d's resolve). The destination becomes a surface like a
+  render target. Everything else goes through guest memory (`TwoD::Copy`): any pair of formats that are not integers,
+  through floats (`gpu/pixel.h`); positions outside the source take its nearest texel. How the hardware rounds, and what
+  it does at the edges, is not confirmed. `test_vk_renderer` 13b compares the two ways; mutations not made yet.
+- **Formats with unused bits** (X8R8G8B8, RF16_GF16_BF16_X16, ...; 23 Dec 2026): draws leave the unused bits as they are and
+  blending reads the target's alpha as 1. What the hardware writes there is not confirmed.
+- **Depth clear values outside 0..1** are limited to that range, as OpenGL does.
 - **Filtered 2D copies.** `SAMPLE_MODE` FILTER BILINEAR with the corner origin (`gpu/engines.cpp`).
   - The weights are the usual bilinear ones around position − 0.5, with edges clamped, computed
     in float and rounded to the destination format.
@@ -810,7 +831,7 @@ where a game can need it, so none is accepted as a limitation yet:
 | Lower-left window origin | No source shows its effect; deko3d never sets it. |
 | Header level bias and clamp; `TRILIN_OPT` | deko3d leaves these fields at 0. `TRILIN_OPT`'s effect stays an open question (above). |
 | Dual-source blending, `ZERO_TIMES_ANYTHING`, blending into integer targets | Rare; each refusal names itself. |
-| Depth bounds test; depth formats V8Z24, S8, ZF32_X24S8 as targets | Rare. |
+| Depth bounds test; depth formats V8Z24, S8 as targets | Rare. |
 | Unnormalised coordinates, min/max reduction, OpenGL clamp, custom/sRGB borders, VCAA | Rare in Switch titles; refused with a name. |
 
 **Assumptions kept, with their evidence:** the cube face order (Vulkan, Gallium and deko3d's
@@ -948,7 +969,7 @@ memory back:
   every pixel outside keeps its old bytes.
 - **Colour write mask** with alpha off: the colour is written and alpha keeps its old bytes.
 - **RF32_GF32_BF32_AF32 target:** interpolation within 1e-4.
-- Dual-source blending and an unmapped format (X8R8G8B8) are refused with gaps that name them.
+- Dual-source blending and an unmapped format (Z8R8G8B8) are refused with gaps that name them.
 - **Clears and blending:**
   - A colour clear limited to the clear rectangle: inside, the clear colour; outside, the old
     bytes.

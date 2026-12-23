@@ -55,6 +55,10 @@ struct StageInterface {
     std::map<u32, u32> texture_buffer;
     // Texture handles sampled with coordinates in texels (the header's NORMALIZED_COORDS off, or the sampler's
     // FORCE_UNNORMALIZED_COORDS): the program divides them by the size.
+    u32 first_program = 0; // vertex programs A and B run as one: the bytes of A (its header too), which come first
+    // Generic input components (slot * 4 + component) that the program before this one does not write: they read as
+    // (0, 0, 0, 1) (Vulkan leaves them undefined; what the hardware gives is taken from OpenGL's default attribute).
+    std::array<u32, 4> missing_inputs{};
     std::set<u32> texture_rect;
     // Elements of an array of textures (Program::array_handles) that hold no texture the program can read: not bound,
     // and zeros if the program picks one after all.

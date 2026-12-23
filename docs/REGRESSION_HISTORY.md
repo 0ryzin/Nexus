@@ -16,6 +16,20 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+### Everything clipped away on one driver (independent engine, 23 Dec 2026)
+
+- **Symptom:** nothing drawn on SwiftShader when a program writes one of several enabled clip distances; fine on llvmpipe.
+- **Cause:** the other elements of `gl_ClipDistance` were never written, which Vulkan leaves undefined. Generic outputs and
+  inputs had the same hole.
+- **Fix:** defaults for all outputs, constants for inputs nobody writes (docs/stage2/RENDERER.md).
+- **Recognise it:** results that differ between drivers. Run the renderer tests on a second one.
+
+### A common depth format refused; texture uploads byte by byte (independent engine, 23 Dec 2026)
+
+- **Symptom:** a game with a 32-bit float depth and stencil target (ZF32_X24S8) would stop at its first draw; loading
+  would be slow. Found by reading the list of refusals, not by a game.
+- **Fix:** `DepthLayout::ZF32X24S8`; `gpu/surface_copy.h`. When a list of gaps is written, order it by how many games use each.
+
 ### Graphics state that was accepted and ignored (independent engine, 23 Dec 2026)
 
 - **Symptom:** none in the tests; in a game, shadows with stripes (no depth bias), filled wireframes, wrong flat colours.

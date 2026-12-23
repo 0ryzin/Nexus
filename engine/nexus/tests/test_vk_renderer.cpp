@@ -263,9 +263,27 @@ int main() {
     { // 6: a colour format NEXUS does not map: a gap naming it
         Rig r(&renderer);
         r.Setup(colours, 0.25f);
-        r.Target(0xE6, true, kW * 4); // X8R8G8B8
+        r.Target(0xFD, true, kW * 4); // Z8R8G8B8
         r.Draw();
-        CHECK(!r.Submit(gap) && gap.find("X8R8G8B8") != std::string::npos, "unmapped format refused: %s", gap.c_str());
+        CHECK(!r.Submit(gap) && gap.find("0xFD") != std::string::npos, "unmapped format refused: %s", gap.c_str());
+    }
+    { // 6b: X8R8G8B8: the unused bits stay, and blending reads the target's alpha as 1 (source * 0.25 + target * destination alpha)
+        Rig r(&renderer);
+        const float same[3][4] = {{0.4f, 0.8f, 0, 0}, {0.4f, 0.8f, 0, 0}, {0.4f, 0.8f, 0, 0}};
+        r.Setup(same, 0.25f);
+        r.Target(0xE6, true, kW * 4);
+        const std::vector<u32> before(kW * kH, 0x37202020u);
+        r.Put(kTarget, before.data(), before.size() * 4);
+        r.Inc(0x1360, {1});
+        r.Inc(0x133C, {0});
+        r.Inc(0x1340, {1, 5, 7}); // add, SRC_ALPHA, DST_ALPHA (as in the class header)
+        r.Draw();
+        CHECK(r.Submit(gap), "X8R8G8B8: %s", gap.c_str());
+        std::vector<u32> px(kW * kH);
+        r.Get(kTarget, px.data(), px.size() * 4);
+        int bad = 0;
+        for (u32 v : px) bad += v >> 24 != 0x37 || std::abs(int(v >> 16 & 255) - (32 + 26)) > 1 || std::abs(int(v >> 8 & 255) - (32 + 51)) > 1 || (v & 255) != 0x20;
+        CHECK(bad == 0, "X8R8G8B8: %d pixels differ (%08x)", bad, px[0]);
     }
     { // 7: indexed draws (16-bit with a base vertex and a first index; 8-bit strip with primitive restart; instance 1)
         Rig r(&renderer);
@@ -412,6 +430,54 @@ int main() {
     // ---- clears, blending and depth ----
     constexpr u64 kDepth = kGpu + 0xF0000;
     auto read_px = [&](Rig& r) { std::vector<u8> px(kW * kH * 4); r.Get(kTarget, px.data(), px.size()); return px; };
+    { // 13b: copies of the 2D engine whose source was just drawn: on the device, and again from guest memory; same results
+        struct T { const char* name; u32 df, dbpp, dw, dh; u64 dudx, dvdy, sx, sy; u32 mode; bool device; };
+        constexpr u64 one = u64{1} << 32, half = one / 2;
+        const T tests[] = {{"1:1", 0xD5, 4, kW, kH, one, one, half, half, 1, true},
+                           {"part, 1:1", 0xD5, 4, 24, 10, one, one, 5 * one + half, 3 * one + half, 1, true},
+                           {"halved, bilinear", 0xD5, 4, kW / 2, kH / 2, 2 * one, 2 * one, one, one, 0x11, true},
+                           {"doubled, point", 0xD5, 4, kW, kH, half, half, half / 2, half / 2, 1, true},
+                           {"mirrored", 0xD5, 4, kW, kH, u64(-i64(one)), one, (kW - 1) * one + half, half, 1, true},
+                           {"to half floats", 0xCA, 8, kW, kH, one, one, half, half, 1, true},
+                           {"between texels", 0xD5, 4, 20, 10, one, one, 3 * one + half / 2, one + half, 0x11, false},
+                           {"past the edge", 0xD5, 4, kW, kH, one, one, 8 * one + half, half, 1, false}};
+        for (const T& t : tests) {
+            std::vector<u8> got[2];
+            for (const bool device : {true, false}) {
+                Rig r(&renderer);
+                r.Setup(colours, 0.25f);
+                r.Target(0xD5, true, kW * 4);
+                const std::vector<u8> fill(kW * kH * 4, 0x55);
+                r.Put(kTarget, fill.data(), fill.size());
+                r.Draw();
+                const u64 dst = kGpu + 0xE8000;
+                std::vector<u8> old(u64{t.dw} * t.dh * t.dbpp + t.dw * t.dbpp, 0x77);
+                r.Put(dst, old.data(), old.size());
+                if (!device) { CHECK(r.Submit(gap), "2D copy source: %s", gap.c_str()); read_px(r); }
+                r.ch.classes.insert(0x902D);
+                r.IncSub(3, 0x000, {0x902D});
+                r.IncSub(3, 0x200, {t.df, 1, 0, 1, 0, t.dw * t.dbpp, t.dw, t.dh, u32(dst >> 32), u32(dst)});
+                r.IncSub(3, 0x230, {0xD5, 1, 0, 1});
+                r.IncSub(3, 0x244, {kW * 4, kW, kH, u32(kTarget >> 32), u32(kTarget)});
+                r.IncSub(3, 0x290, {0});
+                r.IncSub(3, 0x2AC, {3});
+                r.IncSub(3, 0x88C, {t.mode});
+                r.IncSub(3, 0x8B0, {0, 0, t.dw, t.dh, u32(t.dudx), u32(t.dudx >> 32), u32(t.dvdy), u32(t.dvdy >> 32), u32(t.sx), u32(t.sx >> 32), u32(t.sy)});
+                const u64 before = renderer.blits();
+                r.IncSub(3, 0x8DC, {u32(t.sy >> 32)});
+                CHECK(r.Submit(gap), "2D copy (%s): %s", t.name, gap.c_str());
+                CHECK((renderer.blits() != before) == (device && t.device), "2D copy (%s): %s the device", t.name, device && t.device ? "on" : "not on");
+                got[device].resize(old.size());
+                r.Get(dst, got[device].data(), old.size());
+            }
+            int bad = 0;
+            for (size_t i = 0; i < got[0].size(); ++i) bad += t.dbpp == 4 ? std::abs(int(got[0][i]) - int(got[1][i])) > (t.mode & 0x10 ? 1 : 0) : 0;
+            if (t.dbpp == 8)
+                for (size_t i = 0; i + 1 < got[0].size(); i += 2) { u16 x, y; std::memcpy(&x, &got[0][i], 2); std::memcpy(&y, &got[1][i], 2); bad += std::abs(int(x) - int(y)) > 1; }
+            CHECK(bad == 0, "2D copy (%s): %d values differ between the device and guest memory", t.name, bad);
+            CHECK(got[1][0] != 0x77 && got[1].back() == 0x77, "2D copy (%s): written, and nothing after it", t.name);
+        }
+    }
     { // 14: a colour clear through CLEAR_SURFACE, limited to the clear rectangle; then a blended draw
         Rig r(&renderer);
         r.Setup(colours, 0.25f);
@@ -559,12 +625,13 @@ int main() {
             CHECK(all_depth(r, control == 0x101A ? 1.0f : 0.75f) == 0, "depth beyond the far plane with %x: %s", control, control == 0x101A ? "clamped to 1" : "clipped");
         }
     }
-    for (const u32 zfmt : {0x16u, 0x0Au}) { // 15: S8Z24 and ZF32 depth targets: clear, a passing and a failing draw
+    for (const u32 zfmt : {0x16u, 0x0Au, 0x19u}) { // 15: S8Z24, ZF32 and ZF32_X24S8 depth targets: clear, a passing and a failing draw
         Rig r(&renderer);
         r.Setup(colours, 0.25f, 0.5f);
         r.Target(0xD5, true, kW * 4);
         r.Depth(zfmt, kDepth);
-        const BlockLinear zl{kW * 4, kH, 1, 0, 0};
+        const u32 zb = zfmt == 0x19 ? 8 : 4;
+        const BlockLinear zl{kW * zb, kH, 1, 0, 0};
         std::vector<u8> zmem(zl.size(), 0xCD);
         r.Put(kDepth, zmem.data(), zmem.size());
         r.ClearValues(0, 0, 0, 0, 0.625f, 0x5A);
@@ -574,15 +641,15 @@ int main() {
         r.Get(kDepth, zmem.data(), zmem.size());
         auto depth_at = [&](u32 x, u32 y) {
             u32 w;
-            std::memcpy(&w, &zmem[zl.Offset(x * 4, y)], 4);
-            return zfmt == 0x0A ? std::bit_cast<float>(w) : (w & 0xFFFFFF) / 16777215.0f;
+            std::memcpy(&w, &zmem[zl.Offset(x * zb, y)], 4);
+            return zfmt != 0x16 ? std::bit_cast<float>(w) : (w & 0xFFFFFF) / 16777215.0f;
         };
-        auto stencil_at = [&](u32 x, u32 y) { u32 w; std::memcpy(&w, &zmem[zl.Offset(x * 4, y)], 4); return w >> 24; };
+        auto stencil_at = [&](u32 x, u32 y) { u32 w; std::memcpy(&w, &zmem[zl.Offset(x * zb, y) + (zfmt == 0x19 ? 4 : 0)], 4); return zfmt == 0x19 ? w ^ 0xCDCDCD00 : w >> 24; }; // (bits 31:8 are kept)
         int bad = 0;
         for (u32 y = 0; y < kH; ++y)
             for (u32 x = 0; x < kW; ++x) {
                 if (std::fabs(depth_at(x, y) - 0.625f) > 1e-6f) ++bad;
-                if (zfmt == 0x16 && stencil_at(x, y) != 0x5A) ++bad;
+                if (zfmt != 0x0A && stencil_at(x, y) != 0x5A) ++bad;
             }
         CHECK(bad == 0, "depth clear (format %x): %d values differ", zfmt, bad);
         r.Inc(0x12CC, {1});                                             // SET_DEPTH_TEST
@@ -599,7 +666,7 @@ int main() {
                 Expected(colours, x, y, e);
                 for (int c = 0; c < 3; ++c) if (std::fabs(px[(y * kW + x) * 4 + c] - e[c] * 255.0f) > 1.01f) ++bad;
                 if (std::fabs(depth_at(x, y) - 0.5f) > 1.0f / 16777215.0f + 1e-7f) ++bad;
-                if (zfmt == 0x16 && stencil_at(x, y) != 0x5A) ++bad;
+                if (zfmt != 0x0A && stencil_at(x, y) != 0x5A) ++bad;
             }
         CHECK(bad == 0, "passing depth test (format %x): %d values differ", zfmt, bad);
         // a second triangle further away (z 0.75) in another colour: it fails the test everywhere
@@ -610,11 +677,12 @@ int main() {
         CHECK(read_px(r) == px, "failing depth test (format %x): pixels unchanged", zfmt);
     }
 
-    { // 16: stencil: a stencil-only clear inside a rectangle, then a draw that passes only where the stencil equals 0x5A
+    for (const u32 zfmt : {0x19u, 0x16u}) { // 16: stencil: a stencil-only clear inside a rectangle, then a draw that passes only where the stencil equals 0x5A
         Rig r(&renderer);
         r.Setup(colours, 0.25f);
         r.Target(0xD5, true, kW * 4);
-        r.Depth(0x16, kDepth);
+        r.Depth(zfmt, kDepth);
+        const u32 zb = zfmt == 0x19 ? 8 : 4;
         std::vector<u8> px0(kW * kH * 4, 0x33);
         r.Put(kTarget, px0.data(), px0.size());
         r.ClearValues(0, 0, 0, 0, 1.0f, 0);
@@ -627,7 +695,7 @@ int main() {
         r.Inc(0x1380, {1, 0x1E00, 0x1E00, 0x1E02, 0x202, 0x5A, 0xFF, 0xFF}); // test on: keep, keep, increment (clamped); EQUAL 0x5A
         r.Draw();
         CHECK(r.Submit(gap), "stencil draw: %s", gap.c_str());
-        const BlockLinear zl{kW * 4, kH, 1, 0, 0};
+        const BlockLinear zl{kW * zb, kH, 1, 0, 0};
         std::vector<u8> zmem(zl.size());
         r.Get(kDepth, zmem.data(), zmem.size());
         auto px = read_px(r);
@@ -636,8 +704,9 @@ int main() {
             for (u32 x = 0; x < kW; ++x) {
                 const bool in = x >= 10 && x < 50 && y >= 2 && y < 30;
                 u32 w;
-                std::memcpy(&w, &zmem[zl.Offset(x * 4, y)], 4);
-                if ((w >> 24) != (in ? 0x5Bu : 0u) || (w & 0xFFFFFF) != 0xFFFFFF) ++bad;
+                std::memcpy(&w, &zmem[zl.Offset(x * zb, y)], 4);
+                if (zfmt == 0x19) bad += zmem[zl.Offset(x * 8, y) + 4] != (in ? 0x5B : 0) || std::bit_cast<float>(w) != 1.0f;
+                else if ((w >> 24) != (in ? 0x5Bu : 0u) || (w & 0xFFFFFF) != 0xFFFFFF) ++bad;
                 const u8* p = &px[(y * kW + x) * 4];
                 if (in) {
                     float e[3];
@@ -650,7 +719,7 @@ int main() {
         CHECK(bad == 0, "stencil test: %d values differ", bad);
         // two-sided: front ALWAYS / REPLACE with 0x11, back (SET_BACK_STENCIL_*) ALWAYS / REPLACE with 0x22. The
         // triangle winds clockwise in framebuffer coordinates: front-facing under SET_FRONT_FACE CW, back under CCW
-        auto stencil_at = [&](u32 x, u32 y) { u32 w = 0; r.Get(kDepth + zl.Offset(x * 4, y), &w, 4); return w >> 24; };
+        auto stencil_at = [&](u32 x, u32 y) { u32 w = 0; r.Get(kDepth + zl.Offset(x * zb, y) + (zb - 4), &w, 4); return zb == 8 ? w & 0xFF : w >> 24; };
         r.Inc(0x1380, {1, 0x1E00, 0x1E00, 0x1E01, 0x207, 0x11, 0xFF, 0xFF});
         r.Inc(0x0F54, {0x22, 0xFF, 0xFF});
         r.Inc(0x1594, {1, 0x1E00, 0x1E00, 0x1E01, 0x207});
@@ -2154,6 +2223,49 @@ int main() {
         // 10: the view starts at level 1 (32x16): pixel (x, y) shows level 1's texel (x/2, y/2)
         sample_check("block-linear texture, level 1", 1, [&](u32 x, u32 y) { return texel1(x / 2, y / 2); });
     }
+    { // 10a: vertex programs A and B
+        const float colours[3][4] = {{1, 0, 0, 0}, {1, 0, 0, 0}, {1, 0, 0, 0}};
+        Rig r(&renderer);
+        r.Setup(colours, 1.0f);
+        r.Target(0xD5, true, kW * 4);
+        const auto a = shader_programs::VertexA(), b = shader_programs::VertexB();
+        r.Put(kRegion + 0x800, a.data(), a.size());
+        r.Put(kRegion + 0xC00, b.data(), b.size());
+        r.Inc(0x2000, {1u}); r.Inc(0x2004, {0x800}); r.Inc(0x2010, {0});
+        r.Inc(0x2000 + 1 * 64, {1u | (1u << 4)}); r.Inc(0x2004 + 1 * 64, {0xC00});
+        r.Draw();
+        CHECK(r.Submit(gap), "vertex programs A and B: %s", gap.c_str());
+        std::vector<u8> px(kW * kH * 4);
+        r.Get(kTarget, px.data(), px.size());
+        int bad = 0;
+        for (u32 i = 0; i < kW * kH; ++i) bad += px[i * 4] != 255 || (px[i * 4 + 1] != 127 && px[i * 4 + 1] != 128) || px[i * 4 + 2] != 0;
+        CHECK(bad == 0, "vertex programs A and B: %d pixels differ (%u %u %u)", bad, px[0], px[1], px[2]);
+    }
+    for (const u32 writes : {0u, 2u}) { // 10a2: a pixel program that reads what the vertex program does not write: (0, 0, 0, 1)
+        const float colours[3][4] = {{1, 1, 1, 0.5f}, {1, 1, 1, 0.5f}, {1, 1, 1, 0.5f}};
+        Rig r(&renderer);
+        r.Setup(colours, 1.0f);
+        r.Target(0xD5, true, kW * 4);
+        shader_programs::Header h;
+        h.Set(0, 5, 1); h.Set(5, 5, 3); h.Set(10, 4, 1);
+        h.Set(192, 4, 0xF); h.Set(196, 4, 0xF); h.Set(432, 4, writes); h.Set(428, 4, 0xF);
+        shader_asm::Asm a;
+        a.Emit(shader_programs::Ald(0, 0x80, 4));
+        a.Emit(shader_programs::Ald(4, 0x90, 4));
+        a.Emit(shader_programs::Ast(0, 0x70, 4));
+        if (writes) a.Emit(shader_programs::Ast(5, 0x84, 1));
+        a.Exit();
+        const auto vs = shader_programs::Bytes(h, a), ps = shader_programs::PixelFlat();
+        r.Put(kRegion, vs.data(), vs.size());
+        r.Put(kRegion + 0x400, ps.data(), ps.size());
+        r.Draw();
+        CHECK(r.Submit(gap), "inputs nobody writes: %s", gap.c_str());
+        std::vector<u32> px(kW * kH);
+        r.Get(kTarget, px.data(), px.size() * 4);
+        int bad = 0;
+        for (u32 v : px) bad += v != (writes ? 0xFF00FF00u : 0xFF000000u);
+        CHECK(bad == 0, "inputs nobody writes (%u): %d pixels differ (%08x)", writes, bad, px[0]);
+    }
     // 10b: an array of textures, the element picked by each pixel's column (so neighbours in a quad differ), its
     // sampler kept in a word of its own: handle = c[2][0x40 + 4 (x & 7)] | c[2][0x80] << 20. Element 0 is the texture
     // above from its second level on, 5 holds integers, 6 is a cube map (nothing the program can read: zeros).
@@ -2216,6 +2328,65 @@ int main() {
         for (u32 k = 0; k < 8; ++k)
             CHECK(bad[k] == 0, "an array of textures%s, element %u: %d pixels differ (%02x %02x %02x %02x)", bias ? " with a bias" : "", k, bad[k], px[k * 4], px[k * 4 + 1], px[k * 4 + 2], px[k * 4 + 3]);
     }
+    if (dev->caps().texture_astc_ldr) { // 10c: ASTC: NEXUS's decoder against the device's, random blocks of every size, plain and sRGB
+        std::string why;
+        vk::DeviceOptions without;
+        without.astc = false;
+        auto plain = vk::Device::Create(without, why);
+        CHECK(plain && !plain->caps().texture_astc_ldr, "a device without ASTC: %s", why.c_str());
+        vk::VulkanRenderer other(*plain);
+        u32 seed = 99;
+        const auto rnd = [&] { seed = seed * 1664525 + 1013904223; return seed >> 8; };
+        for (const u32 comps : {0x40u, 0x50u, 0x41u, 0x51u, 0x42u, 0x55u, 0x52u, 0x44u, 0x56u, 0x57u, 0x53u, 0x45u, 0x54u, 0x46u})
+            for (const bool srgb : {false, true}) {
+                int bad = 0, plainly = 0, worst = 0;
+                for (int round = 0; round < 12; ++round) {
+                    auto tic = tic_tsc::BlockLinear(comps, 2, kTexture, kW, kH);
+                    if (srgb) tic.Set(150, 150, 1);
+                    const TextureHeader th = DecodeTic(tic.w);
+                    CHECK(th.srgb == srgb, "the header's sRGB bit");
+                    TextureLayout l;
+                    CHECK(LayoutTexture(th, TextureComponents(comps), l, why), "ASTC layout: %s", why.c_str());
+                    std::vector<u8> mem(l.total_bytes);
+                    for (size_t i = 0; i + 16 <= mem.size(); i += 16) { // random blocks, half of them with a plausible mode
+                        for (u32 k = 0; k < 16; ++k) mem[i + k] = u8(rnd());
+                        const u32 r = rnd();
+                        if (r % 16 == 0) { mem[i] = 0xFC; mem[i + 1] = u8((mem[i + 1] & 0xE1) | 0x0D); std::memset(&mem[i + 2], 0xFF, 6); mem[i + 1] |= 0xF0; }
+                        else if (r & 16) { // 4 x 4 weights of 8 levels and endpoint modes the LDR profile has
+                            static const u8 kModes[10] = {0, 1, 4, 5, 6, 8, 9, 10, 12, 13};
+                            const u32 parts = (r >> 5) & 3, mode = 0x53 | (r >> 9 & 1 && parts < 3 ? 0x400 : 0);
+                            u32 w = 0;
+                            std::memcpy(&w, &mem[i], 4);
+                            w = (w & ~0x1FFFu) | (mode & 0x7FF) | parts << 11;
+                            const u32 cem = kModes[(r >> 12) % (parts ? 5 : 10)];
+                            if (parts) w = (w & ~(63u << 23)) | cem << 25;
+                            else w = (w & ~(15u << 13)) | cem << 13;
+                            std::memcpy(&mem[i], &w, 4);
+                        }
+                    }
+                    std::vector<u8> got[2];
+                    for (int d = 0; d < 2; ++d) {
+                        Rig r(d ? static_cast<Renderer*>(&other) : &renderer);
+                        texture_rig(r, tic, tic_tsc::Sampler(1, 1, 2));
+                        r.Target(srgb ? 0xD6 : 0xD5, true, kW * 4);
+                        if (srgb) r.Inc(0x15B8, {1}); // sRGB targets are written encoded
+                        r.Put(kTexture, mem.data(), mem.size());
+                        r.Draw();
+                        CHECK(r.Submit(gap), "ASTC %x: %s", comps, gap.c_str());
+                        got[d].resize(kW * kH * 4);
+                        r.Get(kTarget, got[d].data(), got[d].size());
+                    }
+                    for (size_t i = 0; i < got[0].size(); i += 4) {
+                        const int e = std::max({std::abs(got[0][i] - got[1][i]), std::abs(got[0][i + 1] - got[1][i + 1]), std::abs(got[0][i + 2] - got[1][i + 2]), std::abs(got[0][i + 3] - got[1][i + 3])});
+                        bad += e > 1;
+                        worst = std::max(worst, e);
+                        plainly += !(got[1][i] == 255 && got[1][i + 1] == 0 && got[1][i + 2] == 255 && got[1][i + 3] == 255);
+                    }
+                }
+                CHECK(bad == 0, "ASTC %x%s: %d of %u texels differ (worst %d)", comps, srgb ? " sRGB" : "", bad, 12 * kW * kH, worst);
+                CHECK(plainly > 12 * int(kW * kH) / 4, "ASTC %x: only %d texels are not the error colour", comps, plainly);
+            }
+    } else std::printf("note: ASTC decoding not compared (the device has none)\n");
     { // 11: a pitch texture with the red and blue sources swapped
         std::vector<u8> mem(kW * 4 * kH);
         for (u32 y = 0; y < kH; ++y)
@@ -2652,6 +2823,7 @@ int main() {
                     bad += std::abs(int(out[y * 64 + x] & 0xFF) - n * 255 / 4) > 1;
                 }
             CHECK(bad == 0, "4x resolve: %d of 2048 pixels differ", bad);
+            CHECK(renderer.blits() > 0, "4x resolve: on the device");
         }
         { // (g) 16 samples: refused
             Rig r(&renderer);

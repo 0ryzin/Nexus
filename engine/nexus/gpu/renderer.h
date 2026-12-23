@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "common/types.h"
+#include "gpu/block_linear.h"
 #include "gpu/shader/cache.h"
 
 namespace nexus::gpu {
@@ -67,6 +68,20 @@ struct ComputeCall {
     bool sampler_via_header = false;               // QMD SAMPLER_INDEX: VIA_HEADER_INDEX
 };
 
+// A copy of the 2D engine between whole texels: a rectangle of one surface to a rectangle of another.
+struct BlitSurface {
+    u32 format = 0, bpp = 0, width = 0, height = 0;
+    bool pitch = false;
+    u32 pitch_bytes = 0;
+    u64 address = 0;  // of the slice, when block-linear and an array's layer; else of the surface
+    BlockLinear bl;
+    i32 x0 = 0, y0 = 0, x1 = 0, y1 = 0; // the rectangle (x1 < x0: mirrored; only the source's)
+};
+struct BlitCall {
+    BlitSurface src, dst;
+    bool linear = false; // bilinear filtering
+};
+
 // SET_REPORT_SEMAPHORE_D: a counter (or, REPORT NONE, the payload) with the time, written to guest memory
 // when the work before it has run.
 struct ReportCall {
@@ -107,6 +122,9 @@ public:
     virtual void SetConcurrent(bool on) { (void)on; }
     // Runs a compute launch. Returns an empty string, or what NEXUS cannot do yet.
     virtual std::string Dispatch(const ComputeCall&, AddressSpace&) { return "this renderer does not run compute launches"; }
+    // Carries out a copy on the device when its source is newer there than in guest memory. False: it has not (the
+    // caller copies through guest memory), or, with `why` set, it failed.
+    virtual bool Blit(const BlitCall&, AddressSpace&, std::string& why) { (void)why; return false; }
     // Clears targets as CLEAR_SURFACE asks. Returns an empty string, or what NEXUS cannot do yet.
     virtual std::string Clear(const ClearCall&, AddressSpace&) { return "this renderer does not clear surfaces"; }
     // Carries out the draw. Returns an empty string, or what NEXUS cannot do yet (the channel then

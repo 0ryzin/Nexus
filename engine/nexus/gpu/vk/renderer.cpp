@@ -595,7 +595,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         };
         auto state = [&](u32 i, VkPipelineColorBlendAttachmentState& b) -> std::string {
             b = VkPipelineColorBlendAttachmentState{};
-            b.colorWriteMask = has_pixel ? mask(i) : 0;
+            const bool no_alpha = UnusedAlpha(surf.colors[k].nv_format);
+            b.colorWriteMask = has_pixel ? mask(i) & ~(no_alpha ? VkColorComponentFlags(VK_COLOR_COMPONENT_A_BIT) : 0) : 0;
             if (!(reg(0x1360 + 4 * i) & 1) || surf.colors[k].integer) return {}; // (integers are not blended: OpenGL's rule)
             b.blendEnable = VK_TRUE;
             // per target: 0x1E00 + 32 j (separate alpha, colour op/src/dst, alpha op/src/dst); otherwise the common state
@@ -611,6 +612,11 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             if (!BlendFactor(csrc, b.srcColorBlendFactor) || !BlendFactor(cdst, b.dstColorBlendFactor) ||
                 !BlendFactor(asrc, b.srcAlphaBlendFactor) || !BlendFactor(adst, b.dstAlphaBlendFactor))
                 return "blend factors " + Hex(csrc) + ", " + Hex(cdst) + ", " + Hex(asrc) + ", " + Hex(adst);
+            if (no_alpha) // the target's alpha reads as 1
+                for (VkBlendFactor* x : {&b.srcColorBlendFactor, &b.dstColorBlendFactor, &b.srcAlphaBlendFactor, &b.dstAlphaBlendFactor}) {
+                    if (*x == VK_BLEND_FACTOR_DST_ALPHA) *x = VK_BLEND_FACTOR_ONE;
+                    else if (*x == VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA || *x == VK_BLEND_FACTOR_SRC_ALPHA_SATURATE) *x = VK_BLEND_FACTOR_ZERO;
+                }
             if (Src1(b.srcColorBlendFactor) || Src1(b.dstColorBlendFactor) || Src1(b.srcAlphaBlendFactor) || Src1(b.dstAlphaBlendFactor)) { // the pixel program's second colour
                 if (!caps.dual_source_blend) return "dual-source blending (the Vulkan device has no dualSrcBlend)";
                 if (count > 1) return "dual-source blending with several colour targets (Vulkan guarantees one)";
@@ -1482,7 +1488,7 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
         part.kind = nk == NumKind::Sint ? SampleKind::Sint : nk == NumKind::Uint ? SampleKind::Uint : SampleKind::Float;
         VkClearAttachment a{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
         for (int i = 0; i < 4; ++i) a.clearValue.color.uint32[i] = part.color[i] = reg(0x0D80 + 4 * i);
-        if (rgba == 0xF) atts.push_back(a);
+        if (rgba == 0xF || (rgba == 7 && UnusedAlpha(c0.nv_format))) atts.push_back(a);
         else part.color_mask = rgba; // R 0, G 1, B 2, A 3, as Vulkan's
     }
     if (want_depth) {
@@ -1493,10 +1499,9 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
             else part.stencil_mask = stencil_mask;
             part.stencil = reg(0x0DA0) & 0xFF;
         }
-        a.clearValue.depthStencil = {F(reg(0x0D90)), reg(0x0DA0) & 0xFF};
+        a.clearValue.depthStencil = {std::clamp(F(reg(0x0D90)), 0.0f, 1.0f), reg(0x0DA0) & 0xFF}; // (as OpenGL limits it)
         if (a.aspectMask) atts.push_back(a);
-        if (z && !(a.clearValue.depthStencil.depth >= 0.0f && a.clearValue.depthStencil.depth <= 1.0f))
-            return "renderer: a depth clear value outside 0..1";
+        if (z && F(reg(0x0D90)) != F(reg(0x0D90))) return "renderer: a depth clear value that is not a number";
     }
     const bool partial = part.color_mask || part.stencil_mask;
     if (partial)
@@ -1517,6 +1522,112 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
     surfaces_.Trim();
     ++clears_;
     return {};
+}
+
+// A 2D engine copy whose source is a render target that is newer than guest memory. The destination becomes a
+// surface like a render target.
+bool VulkanRenderer::Blit(const BlitCall& b, AddressSpace& as, std::string& why) {
+    Attach(as);
+    dev_.BeginOperation();
+    u32 layer = 0;
+    CachedSurface* src = surfaces_.FindDirty(as, b.src, layer);
+    if (!src) return false;
+    ColorSurface c;
+    c.address = b.dst.address;
+    c.nv_format = b.dst.format;
+    c.format = ColorTargetFormat(b.dst.format);
+    const ColorFormatInfo di = ColorFormat(b.dst.format), si = ColorFormat(b.src.format);
+    const VkFormat read_as = ColorTargetFormat(b.src.format);
+    if (c.format == VK_FORMAT_UNDEFINED || read_as == VK_FORMAT_UNDEFINED) return false;
+    c.integer = di.kind != NumKind::Float;
+    c.bpp = b.dst.bpp;
+    c.width = b.dst.width;
+    c.height = b.dst.height;
+    c.pitch = b.dst.pitch;
+    c.pitch_bytes = b.dst.pitch_bytes;
+    c.bl = b.dst.bl;
+    if (c.pitch && (c.pitch_bytes % c.bpp || c.pitch_bytes < c.width * c.bpp)) return false;
+    const i32 sw = b.src.x1 - b.src.x0, sh = b.src.y1 - b.src.y0, dw = b.dst.x1 - b.dst.x0, dh = b.dst.y1 - b.dst.y0;
+    const bool ms = src->cell.samples() > 1; // only its samples averaged (deko3d's and NVN's way to resolve)
+    if (ms && !(b.linear && !c.integer && b.src.format == b.dst.format && src->format == c.format && sw == dw << src->cell.x_log2 && sh == dh << src->cell.y_log2 &&
+                !(b.src.x0 & ((1 << src->cell.x_log2) - 1)) && !(b.src.y0 & ((1 << src->cell.y_log2) - 1)))) return false;
+    const bool same = !ms && sw == dw && sh == dh && b.src.format == b.dst.format; // the bytes as they are
+    const auto inside = [](i32 a, i32 z, u32 n) { return std::min(a, z) >= 0 && std::max(a, z) <= static_cast<i32>(n); };
+    if (!inside(b.src.x0, b.src.x1, src->width) || !inside(b.src.y0, b.src.y1, src->height)) return false; // (edges repeated: on the CPU)
+    if (!same && !ms) {
+        // a blit converts, so the image must have the format the copy reads it as; alpha has no part in formats without
+        if (src->format != read_as || si.kind != di.kind || (b.linear && c.integer)) return false;
+        if (b.src.format != b.dst.format && (UnusedAlpha(b.src.format) || UnusedAlpha(b.dst.format))) return false;
+        VkFormatProperties sp{}, dp{};
+        dev_.fn().vkGetPhysicalDeviceFormatProperties(dev_.physical(), src->format, &sp);
+        dev_.fn().vkGetPhysicalDeviceFormatProperties(dev_.physical(), c.format, &dp);
+        if (!(sp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !(dp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) ||
+            (b.linear && !(sp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))) return false;
+    }
+    {   // the two may not share memory
+        const u64 bytes = c.ChunkBytes();
+        if (c.address < src->address + src->bytes && src->address < c.address + bytes) return false;
+        const AddressSpace::Place p = as.Resolve(c.address, bytes);
+        if (!p || !src->place || p.Overlaps(src->place)) return false;
+    }
+    SurfaceSet surf(dev_, surfaces_);
+    surf.colors.push_back(c);
+    surf.width = c.width;
+    surf.height = c.height;
+    surf.layers = surf.layer_count = 1;
+    const VkRenderPass pass = RenderPass(surf, why);
+    if (!pass) return false;
+    CachedSurface* dst = nullptr;
+    if (why = surf.Acquire(as, pass); !why.empty()) return false;
+    if (why = surfaces_.Get(as, c, SampleCell{}, dst); !why.empty()) return false;
+    const Functions& f = dev_.fn();
+    std::string record_error;
+    const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
+        if (record_error = surf.RecordUpload(cmd); !record_error.empty()) return;
+        const auto barrier = [&](CachedSurface& s, VkImageLayout to, VkAccessFlags access, bool back) {
+            VkImageMemoryBarrier m{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            m.srcAccessMask = back ? access : SurfaceAccess(s);
+            m.dstAccessMask = back ? SurfaceAccess(s) : access;
+            m.oldLayout = back ? to : SurfaceLayout(s);
+            m.newLayout = back ? SurfaceLayout(s) : to;
+            m.srcQueueFamilyIndex = m.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            m.image = s.image;
+            m.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+            f.vkCmdPipelineBarrier(cmd, back ? VkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT) : SurfaceStages(s),
+                                   back ? SurfaceStages(s) : VkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT), 0, 0, nullptr, 0, nullptr, 1, &m);
+        };
+        for (const bool back : {false, true}) {
+            if (back) {
+                if (ms) {
+                    const VkImageResolve r{{VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1}, {b.src.x0 >> src->cell.x_log2, b.src.y0 >> src->cell.y_log2, 0},
+                                           {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {b.dst.x0, b.dst.y0, 0}, {static_cast<u32>(dw), static_cast<u32>(dh), 1}};
+                    f.vkCmdResolveImage(cmd, src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+                } else if (same) {
+                    const VkImageCopy r{{VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1}, {b.src.x0, b.src.y0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                        {b.dst.x0, b.dst.y0, 0}, {static_cast<u32>(dw), static_cast<u32>(dh), 1}};
+                    f.vkCmdCopyImage(cmd, src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+                } else {
+                    VkImageBlit r{};
+                    r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1};
+                    r.srcOffsets[0] = {b.src.x0, b.src.y0, 0};
+                    r.srcOffsets[1] = {b.src.x1, b.src.y1, 1};
+                    r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    r.dstOffsets[0] = {b.dst.x0, b.dst.y0, 0};
+                    r.dstOffsets[1] = {b.dst.x1, b.dst.y1, 1};
+                    f.vkCmdBlitImage(cmd, src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r,
+                                     b.linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+                }
+            }
+            barrier(*src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, back);
+            barrier(*dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, back);
+        }
+    }, why);
+    if (!ok) return false;
+    if (!record_error.empty()) { why = record_error; return false; }
+    surf.Written();
+    surfaces_.Trim();
+    ++blits_;
+    return true;
 }
 
 // A compute launch: the program's constant buffers (the QMD's eight), its global memory and shared

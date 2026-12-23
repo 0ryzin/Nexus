@@ -62,6 +62,7 @@ struct Capabilities {
 struct DeviceOptions {
     std::string prefer;        // a substring of the device name to choose (NEXUS_VK_DEVICE)
     bool validation = false;   // enable VK_LAYER_KHRONOS_validation when present
+    bool astc = true;          // use the device's ASTC support when present (NEXUS_VK_ASTC=0 turns it off: textures are unpacked)
     bool host_import = true;   // use VK_EXT_external_memory_host when present (NEXUS_VK_HOST_IMPORT=0 turns it off)
     // Presentation (gpu/vk/presenter.h): these instance extensions (VK_KHR_surface and the window
     // system's surface extension) and VK_KHR_swapchain. Creation fails if the driver lacks them.
