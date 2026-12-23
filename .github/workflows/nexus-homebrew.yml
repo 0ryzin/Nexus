@@ -42,3 +42,8 @@ jobs:
         run: |
           export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
           python3 engine/nexus/tests/homebrew/run_examples.py build/nexus_run switch-examples --expect engine/nexus/tests/homebrew/expected.txt
+      - name: The deko3d ones once more
+        if: always()
+        run: |
+          export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          python3 engine/nexus/tests/homebrew/run_examples.py build/nexus_run switch-examples --only graphics/deko3d
