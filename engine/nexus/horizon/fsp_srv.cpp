@@ -152,6 +152,38 @@ private:
     std::FILE* f_;
 };
 
+// A file that is not in the host folder: only read.
+class IStorageFile final : public kernel::ServiceObject {
+public:
+    explicit IStorageFile(fs::StoragePtr s) : s_(std::move(s)) {}
+    const char* Name() const override { return "fsp-srv:IFile"; }
+    HandlerStatus Dispatch(CmifContext& c) override {
+        switch (c.command) {
+        case 0: { // Read, as IFile
+            i64 off = 0;
+            u64 size = 0;
+            if (!c.In(8, off) || !c.In(16, size)) return c.Gap("IFile::Read: short input");
+            if (off < 0) { c.result = R::InvalidOffset; return kOk; }
+            if (static_cast<u64>(off) > s_->Size()) { c.result = R::OutOfRange; return kOk; }
+            if (c.request.b.empty()) return c.Gap("IFile::Read without an output buffer");
+            std::vector<u8> buf(static_cast<size_t>(std::min<u64>({size, s_->Size() - static_cast<u64>(off), c.request.b[0].size})));
+            if (!buf.empty() && !s_->Read(static_cast<u64>(off), buf.data(), buf.size())) return c.Gap("IFile::Read: the program's file is unreadable");
+            if (!buf.empty() && !c.WriteOutBuffer(0, buf.data(), buf.size(), nullptr)) return c.Gap("IFile::Read: output buffer not writable");
+            c.Out<u64>(buf.size());
+            return kOk;
+        }
+        case 1: case 3: c.result = R::WriteNotPermitted; return kOk;
+        case 2: return kOk;
+        case 4: c.Out<i64>(static_cast<i64>(s_->Size())); return kOk;
+        case 5: return Operate(c);
+        default: return HandlerStatus::NotImplemented;
+        }
+    }
+
+private:
+    fs::StoragePtr s_;
+};
+
 class IDirectory final : public kernel::ServiceObject {
 public:
     IDirectory(std::vector<HostFileSystem::Entry> e, std::shared_ptr<void> keep) : entries_(std::move(e)), keep_(std::move(keep)) {}
@@ -192,8 +224,9 @@ private:
 class IFileSystem final : public kernel::ServiceObject {
 public:
     // `save`: a save data mount (Commit applies the working copy); null for the SD card.
-    IFileSystem(std::shared_ptr<HostFileSystem> fs, std::shared_ptr<SaveMount> save, std::string name)
-        : fs_(std::move(fs)), save_(std::move(save)), name_(std::move(name)) {}
+    // `program`: the configuration that names the running homebrew program, which the SD card holds (program_path).
+    IFileSystem(std::shared_ptr<HostFileSystem> fs, std::shared_ptr<SaveMount> save, std::string name, std::shared_ptr<HostConfig> program = nullptr)
+        : fs_(std::move(fs)), save_(std::move(save)), name_(std::move(name)), program_(std::move(program)) {}
     const char* Name() const override { return name_.c_str(); }
     HandlerStatus Dispatch(CmifContext& c) override {
         std::string p, q;
@@ -213,6 +246,7 @@ public:
             u32 t = 0;
             if (!PathArg(c, 0, p)) return kOk;
             c.result = fs_->GetEntryType(p, t);
+            if (!c.result.ok() && IsProgram(p)) { c.result = kernel::result::Success; t = 1; }
             if (c.result.ok()) c.Out<u32>(t);
             return kOk;
         }
@@ -222,7 +256,9 @@ public:
             if (!PathArg(c, 0, p)) return kOk;
             if (!(mode & 3) || (mode & ~7u)) { c.result = R::InvalidOpenMode; return kOk; }
             u32 type = 0;
-            if (Result r = fs_->GetEntryType(p, type); !r.ok() || type != 1) { c.result = R::PathNotFound; return kOk; }
+            const bool there = fs_->GetEntryType(p, type).ok();
+            if (!there && IsProgram(p) && !(mode & 6)) { c.out_objects.push_back(std::make_shared<IStorageFile>(program_->program_file)); return kOk; }
+            if (!there || type != 1) { c.result = R::PathNotFound; return kOk; }
             if (Result r = fs_->Acquire(p, mode & 2); !r.ok()) { c.result = r; return kOk; }
 #if defined(_WIN32)
             std::FILE* f = _wfopen(fs_->Host(p).c_str(), (mode & 2) ? L"r+b" : L"rb");
@@ -261,6 +297,7 @@ public:
             if (!PathArg(c, 0, p)) return kOk;
             u64 t = 0;
             c.result = fs_->GetTimeStamp(p, t);
+            if (!c.result.ok() && IsProgram(p)) c.result = kernel::result::Success;
             if (!c.result.ok()) return kOk;
             u8 out[0x20] = {};
             for (int i = 0; i < 3; ++i) std::memcpy(out + 8 * i, &t, 8); // the host keeps one time; NEXUS reports it for all three
@@ -300,9 +337,11 @@ private:
         stdfs::remove_all(previous, ec);
         return kernel::result::Success;
     }
+    bool IsProgram(const std::string& p) const { return program_ && program_->program_file && p == program_->program_path; }
     std::shared_ptr<HostFileSystem> fs_;
     std::shared_ptr<SaveMount> save_;
     std::string name_;
+    std::shared_ptr<HostConfig> program_;
 };
 
 class IStorage final : public kernel::ServiceObject {
@@ -487,7 +526,7 @@ public:
             if (cfg_->sd_root.empty()) return c.Gap("no SD card folder configured");
             std::error_code ec;
             stdfs::create_directories(PathOf(cfg_->sd_root), ec);
-            c.out_objects.push_back(std::make_shared<IFileSystem>(std::make_shared<HostFileSystem>(PathOf(cfg_->sd_root)), nullptr, "fsp-srv:IFileSystem(sdcard)"));
+            c.out_objects.push_back(std::make_shared<IFileSystem>(std::make_shared<HostFileSystem>(PathOf(cfg_->sd_root)), nullptr, "fsp-srv:IFileSystem(sdcard)", cfg_));
             return kOk;
         }
         case 22: { // CreateSaveDataFileSystem(SaveDataAttribute 0x40, SaveDataCreationInfo 0x40, SaveDataMetaInfo 0x10)

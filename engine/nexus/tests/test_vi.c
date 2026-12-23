@@ -26,6 +26,7 @@ int nx_event_signaled(u32 handle);
 void nx_event_clear(u32 handle);
 void nx_advance_ms(u64 ms);
 u64 nx_frame_count(void);
+u32 nx_frame_format(u64 index);
 int nx_frame(u64 i, u64* layer, u32* w, u32* h, u32* layout, u32* pitch, u8* first, size_t n);
 u32 nx_nv_buffer(u32 size, u64 addr); // test_nv.c
 

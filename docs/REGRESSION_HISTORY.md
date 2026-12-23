@@ -1033,6 +1033,15 @@ guard is now 20 thousand million with a host thread per core; the test's time li
 3. **Tested:** guest programs `kernel_test` (72 checks) and `smp_test` (20), interpreter and JIT; shader tests.
 4. **Recognise it:** the log names the call or the shader instruction as not supported.
 
+## Independent engine (engine/nexus): "is a debugger attached" was an error (23 Dec 2026)
+1. **Problem:** `svcGetInfo` 8 (DebuggerAttached) is asked for with handle 0. NEXUS wanted a process handle and answered
+   InvalidHandle, which a program may take for a broken console. The engine's own test had asked in the same wrong way.
+2. **How it was found:** libnx's exception entry asks, and gave up.
+3. **Fix:** `kernel/svc_impl.cpp`, `GetInfo`, compared with Atmosphere's `kern_svc_info.cpp` type by type; also AddressSpaceSize,
+   shadow stacks (none), InvalidCombination for a fifth random number, InvalidEnumValue for types that do not exist.
+4. **With it:** a program's own exception handler runs after a fault (`Kernel::EnterUserException`, svc 0x28); before, any fault
+   ended the program. **Test:** the guest kernel test (79 checks) in every mode and in AArch32; devkitPro's `exception-handler`.
+
 ## Independent engine (engine/nexus): Mesa's OpenGL, deko3d and SDL2 programs (23 Dec 2026)
 1. **How it was found:** the CI job `nexus-homebrew` builds all of devkitPro's `switch-examples` with devkitPro's own toolchain and
    runs them. Every program that used the GPU stopped, or drew wrong colours.
