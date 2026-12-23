@@ -726,6 +726,33 @@ struct SvcImpl {
         if (k.on_debug_output) k.on_debug_output(p, s);
         return Done(c, result::Success);
     }
+    SvcStatus ReturnFromException(SvcCall& c) {
+        Process& p = P(c);
+        const auto t = p.exception_thread.lock();
+        const auto end = [&](std::string why) { k.svc_gap_ = std::move(why); return SvcStatus::Break; };
+        if (!t || t.get() != c.thread()) return end("svcReturnFromException outside an exception handler");
+        p.exception_thread.reset();
+        if (static_cast<u32>(c.X(0))) return end(p.exception); // the program does not handle it
+        cpu::State& s = t->context;
+        const auto flags = [&s](u32 v) { s.n = v >> 31 & 1; s.z = v >> 30 & 1; s.c = v >> 29 & 1; s.v = v >> 28 & 1; };
+        if (!s.aarch32) {
+            u64 r[13]; // X0..X8, LR, SP, PC, PSTATE
+            if (p.memory->Read(p.exception_context + 0x1C0 - 0x78, r, sizeof r) != MemFault::None) return end(p.exception);
+            std::copy_n(r, 9, s.x);
+            s.x[30] = r[9]; s.sp = r[10]; s.pc = r[11];
+            flags(static_cast<u32>(r[12]));
+        } else {
+            u32 r[13]; // R0..R7, SP, LR, PC, flags, CPSR
+            if (p.memory->Read(p.exception_context + 0x1C0 - 0x48, r, sizeof r) != MemFault::None) return end(p.exception);
+            std::copy_n(r, 8, s.x);
+            s.x[13] = r[8]; s.x[14] = r[9]; s.pc = r[10];
+            const u32 v = r[12];
+            flags(v);
+            s.thumb = v >> 5 & 1; s.q = v >> 27 & 1; s.ge = v >> 16 & 15; s.itstate = static_cast<u8>((v >> 25 & 3) | (v >> 10 & 0x3F) << 2);
+        }
+        k.Trace("kernel: the program's exception handler has returned");
+        return SvcStatus::Done;
+    }
     SvcStatus Break(SvcCall& c) {
         const u64 reason = c.X(0);
         if (reason & 0x80000000) { // notification only (switchbrew): the call returns 0
@@ -743,8 +770,12 @@ struct SvcImpl {
         auto out = [&](u64 v) { c.SetResult(result::Success); c.OutX(1, v); return SvcStatus::Done; };
         if (type == 11) { // RandomEntropy: handle must be 0, sub-type 0..3
             if (h != 0) return Done(c, result::InvalidHandle);
-            if (sub > 3) return Done(c, result::OutOfRange);
+            if (sub > 3) return Done(c, result::InvalidCombination);
             return out(k.NextRandom());
+        }
+        if (type == 8) { // DebuggerAttached, of the caller: handle 0
+            if (h != 0) return Done(c, result::InvalidHandle);
+            return sub ? Done(c, result::InvalidCombination) : out(0);
         }
         auto ticks = [](u64 c2) { return c2 / 425 * 8 + (c2 % 425) * 8 / 425; }; // 1020 MHz cycles to 19.2 MHz ticks
         if (type == 10) { // IdleTickCount: handle 0, a core or -1 for this one
@@ -754,12 +785,8 @@ struct SvcImpl {
             const u64 busy = std::min(ticks(k.busy_cycles_[core]), k.Ticks());
             return out(k.Ticks() - busy);
         }
-        if (type == 19) { // InitialProcessIdRange: the kernel's own processes come before every other one
-            if (h != 0) return Done(c, result::InvalidHandle);
-            if (sub > 1) return Done(c, result::InvalidCombination);
-            return out(sub ? 0x50 : 1);
-        }
-        if (type == 25 || type == 0xF0000002) { // ThreadTickCount: a core, or -1 for the whole
+        if (type == 19 || type > 38) return Done(c, result::InvalidEnumValue); // InitialProcessIdRange went with 5.0.0; what a program tries to know the kernel by
+        if (type == 25) { // ThreadTickCount: a core, or -1 for the whole
             auto t = Get<Thread>(c, h);
             if (!t) return Done(c, result::InvalidHandle);
             return out(ticks(t->cpu_cycles));
@@ -793,7 +820,6 @@ struct SvcImpl {
         case 7: return out(p->used_memory);
         case 21: return out(p->total_memory - std::min(p->total_memory, p->system_resource)); // the same without the system resource
         case 22: return out(p->used_memory - std::min(p->used_memory, p->system_resource_used));
-        case 8: return out(0);                           // no debugger
         case 12: return out(l.code.base);                // ASLR region: from the code base to the end
         case 13: return out(p->memory->limit() - l.code.base);
         case 14: return out(l.stack.base);
@@ -808,6 +834,8 @@ struct SvcImpl {
         case 23: return out(1); // IsApplication
         case 24: return out(800 - std::min<u64>(800, p->threads.size())); // FreeThreadCount
         case 28: return out(0); // AliasRegionExtraSize
+        case 36: return out(u64{1} << p->layout.address_bits); // AddressSpaceSize
+        case 37: case 38: return out(0); // the region of shadow stacks, which this processor does not have
         default: (void)self; return Gap("svcGetInfo type " + std::to_string(type));
         }
     }
@@ -910,6 +938,7 @@ void RegisterSvcs(Kernel& k, SvcTable& t) {
     reg(0x24, &SvcImpl::GetProcessId);
     reg(0x25, &SvcImpl::GetThreadId);
     reg(0x26, &SvcImpl::Break);
+    reg(0x28, &SvcImpl::ReturnFromException);
     reg(0x27, &SvcImpl::OutputDebugString);
     reg(0x29, &SvcImpl::GetInfo);
     reg(0x2C, &SvcImpl::MapPhysicalMemory);
