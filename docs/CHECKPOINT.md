@@ -51,6 +51,7 @@ nobody needs in real time; changed since.)
 | The console's keyboard and error message shown by NEXUS | `test_engine_game` 49, `game_dialog.py` 15 checks, `TestConsoleKeyboard` |
 | Floating point and SIMD on the host's unit | `jit_check --simd`: 3.4 million random instructions on x86-64, 1.7 million on the simulated ARM64 host |
 | Render targets stay on the device: guest memory watches and holds pages, targets are copied to textures without passing through it; draws share render passes and buffers | `test_vk_residency` (random work against plain memory, 34 seeds, no difference), `test_vk_renderer` in both kinds of memory, `test_memory`, `test_jit`; lavapipe only |
+| Long runs (23 Dec): 400,000 random GPU operations with the same results as plain memory and flat memory use; the guest game in a window for 15 minutes | `test_vk_residency 400000 78` (once), `vk_residency_long` in ctest; lavapipe only |
 | The GPU on its own thread (default when NEXUS runs a game) | `ipc_vs_libnx_gpu_thread`, `vk_residency_thread`, ThreadSanitizer on both with no report in NEXUS code; the real application 13 checks; lavapipe only |
 | A host thread per emulated core (default with four host processors or more) | `smp_test` 19 checks and the kernel test in both schedulers, `test_cores`, the engine tests and the real application with it; ThreadSanitizer without a report in NEXUS code; two host processors only |
 | ARM64 host back end of the recompiler | encoder against LLVM (90,000 forms), `test_jit --a64-host`, `jit_check --a64-host` (200,000 random programs), on the ARM64 CI runner's processor |
@@ -63,9 +64,11 @@ nobody needs in real time; changed since.)
 1. **GPU:** in this order:
    - more deko3d tests: multisampled draw and resolve, blits, textures, compute, storage images;
    - performance: (2D copies, render-target textures, showing frames, instances, meshes: done);
-   - the rest of RENDERER.md "Review" one by one; a long-run stability test.
+   - the rest of RENDERER.md "Review" one by one.
 2. **AudioRenderer:** done, except `audctl` (system volumes; few games use it) and manual execution mode.
 3. **xenOS:** the inventory is in `docs/stage2/SERVICES.md`. Still missing:
+   - **video decoding** (found missing on 23 Dec): the nvdec and vic devices, and a decoder of NEXUS's own for H.264 and
+     VP9, checked against ffmpeg's output on generated films. Many games show films;
    - `mii`: conversion from and to the 3DS and stored formats (gaps); the console's own default characters;
    - rare SVCs: 0x23, 0x40-0x44, 0x4B/4C, 0x50.
 4. **Input:** done, except: a calibration page in the app (the engine learns each stick's rest position by

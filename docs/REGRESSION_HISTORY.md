@@ -16,6 +16,19 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+### What only a long run showed (independent engine, 23 Dec 2026)
+
+Found by 400,000 random operations (`test_vk_residency 400000 78`) and by the guest game in a window for minutes
+(`/proc/<pid>/maps`, VmRSS), not by any test that lasts seconds:
+
+- **Crash after about 100,000 draws on llvmpipe:** a descriptor pool was replaced only when the driver called it full, and
+  llvmpipe never does; each set there is a mapping, and Linux allows 65,530. `Device::AllocateSet` counts for itself.
+- **11 MB a second with a game that draws with the CPU only** (or shows a film): the presenter's upload buffers were
+  recycled at the next draw, which never came. The presenter begins an operation of its own.
+- **A wrong pixel in a halved 2D copy:** its point samples lie exactly between two texels, and `vkCmdBlitImage` took the
+  other one. Such copies go through guest memory.
+- Kept as tests: `vk_residency_long` (12,000 operations, and the number of mappings at the end).
+
 ### Everything clipped away on one driver (independent engine, 23 Dec 2026)
 
 - **Symptom:** nothing drawn on SwiftShader when a program writes one of several enabled clip distances; fine on llvmpipe.

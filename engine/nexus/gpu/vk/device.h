@@ -210,6 +210,7 @@ private:
     Pools<Buffer> chunks_;
     VkDeviceSize chunk_used_ = 0;         // bytes of the last used chunk
     Pools<VkDescriptorPool> set_pools_;
+    u32 pool_sets_ = 0;                   // sets taken from the last used pool
     bool in_pass_ = false;
     Pass pass_;
     u64 passes_ = 0;

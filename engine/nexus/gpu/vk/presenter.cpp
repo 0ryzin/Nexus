@@ -235,6 +235,7 @@ std::string Presenter::Present(const GuestFrame& frame, WorkLock* lock) {
         return "present: " + why;
     }
     if (std::string e = EnsureSource(w, h, on_device && frame.format == 5 ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM); !e.empty()) return "present: " + e;
+    dev_.BeginOperation(); // (a game that never draws has no other operations: buffers of earlier frames would never be used again)
     Device::Buffer staging;
     if (!on_device) {
         if (!dev_.Transient(rgba.size(), 16, staging, why)) return "present: " + why;

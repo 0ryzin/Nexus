@@ -256,10 +256,21 @@ u64 LanguageCodeValue(const std::string& code) {
 std::string SaveDataPath(const HostConfig& cfg, u8 space, u64 app, const u64 uid[2], u64 system_id, u8 type, u16 index); // fsp_srv.cpp
 
 std::string EnsureAccountSave(const HostConfig& cfg, u64 program_id, const u64 uid[2]) {
+    // the user's save, and what else the control data declares (control.nacp: device save size at 0x3090,
+    // temporary storage at 0x3168, cache storage at 0x3170)
+    const auto declared = [&](size_t at) { i64 v = 0; if (at + 8 <= cfg.control.size()) std::memcpy(&v, cfg.control.data() + at, 8); return v > 0; };
+    const u64 nobody[2] = {};
+    if (std::string e = CreateSave(cfg, 1, program_id, uid, 1, 0); !e.empty()) return e;
+    if (declared(0x3090)) if (std::string e = CreateSave(cfg, 1, program_id, nobody, 3, 0); !e.empty()) return e;
+    if (declared(0x3168)) if (std::string e = CreateSave(cfg, 3, program_id, nobody, 4, 0); !e.empty()) return e;
+    if (declared(0x3170)) if (std::string e = CreateSave(cfg, 1, program_id, nobody, 5, 0); !e.empty()) return e;
+    return "";
+}
+std::string CreateSave(const HostConfig& cfg, u8 space, u64 program_id, const u64 uid[2], u8 type, u16 index) {
     if (cfg.save_root.empty()) return "no save folder configured";
-    const std::filesystem::path dir = PathOf(SaveDataPath(cfg, 1, program_id, uid, 0, 1, 0));
+    const std::filesystem::path dir = PathOf(SaveDataPath(cfg, space, program_id, uid, 0, type, index));
     std::error_code ec;
-    if (std::filesystem::is_directory(dir / "committed", ec)) return "";
+    if (std::filesystem::is_directory(dir / "committed", ec) || std::filesystem::is_directory(dir / "previous", ec)) return "";
     std::filesystem::create_directories(dir / "committed", ec);
     return ec ? "cannot create " + Utf8Of(dir) : "";
 }

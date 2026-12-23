@@ -10,11 +10,12 @@ result.
 |---|---|---|
 | `sm:` | RegisterClient, GetServiceHandle (CMIF and TIPC) | `ipc_vs_libnx`, guest suite |
 | `csrng` | GenerateRandomBytes | guest suite |
-| `fsp-srv` | 1, 18, 22, 51, 200, 1003-1006 | `ipc_vs_libnx` (test_fsp.c) |
-| `fsp-srv` IFileSystem | 0-14 | same |
-| `fsp-srv` IFile | 0-4 | same |
+| `fsp-srv` | 1, 18, 22, 25, 51, 53, 60, 61, 67, 68, 200, 202, 203, 205, 400, 1003-1006, 1008, 1011 | `ipc_vs_libnx` (test_fsp.c) |
+| `fsp-srv` IFileSystem | 0-16 | same |
+| `fsp-srv` IFile | 0-5 | same |
 | `fsp-srv` IDirectory | 0-1 | same |
-| `fsp-srv` IStorage | 0, 4 (read-only RomFS) | same |
+| `fsp-srv` IStorage | 0-5 (read-only) | same |
+| `fsp-srv` ISaveDataInfoReader, IDeviceOperator | 0; 0, 200 | same |
 | `appletOE` (am, application side) | proxy 0-4, 11, 20, 1000 and the sub-interface commands listed in `am.cpp` | `ipc_vs_libnx` (test_boot.c) |
 | `apm` | 0, 1; ISession 0, 1 | same |
 | `set` | 0-6, 8, 11 | same |
@@ -102,9 +103,8 @@ launched from an NCA/NSP/XCI. Without one it is a NEXUS gap.
 
 ## Not yet implemented
 
-- The other fsp-srv commands, for example: BIS, game card, content storage, save data info
-  readers, system save data, `OpenPatchDataStorageByCurrentProcess`, and `OpenDataStorageByDataId`
-  (shared system archives).
+- The other fsp-srv commands, for example: BIS, game card, content storage and system save data.
+- A program that deletes one of its saves (25) has it moved to `<saves>/deleted/`, never erased.
 - Save size limits and journal sizes; free space reports the host disk.
 - Timestamps report the host's modification time for created, modified and accessed alike.
 
@@ -155,6 +155,7 @@ connected and nothing is pressed. Touch, mouse, keyboard and debug pad stay empt
 | `hwopus` | all decode commands, one and several streams; SetContext is a gap | test_opus.c |
 | `mii:u`, `mii:e` | list, random and ready-made characters; conversions of 3DS and stored data are gaps | test_services.c |
 | `irs` | every camera reports "unsupported": no controller NEXUS offers has one | test_services.c |
+| **video decoding** (`/dev/nvhost-nvdec`, `/dev/nvhost-vic`) | films in games | missing: opening the device stops the game; being written |
 | `hidbus` | ring controller | missing |
 | `ns:*`, `pdm:qry`, `btm:u`, `lp2p:*`, `ec` | rare in games | missing |
 | inline software keyboard | drawn by the game itself | gap |

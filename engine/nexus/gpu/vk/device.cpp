@@ -476,11 +476,12 @@ bool Device::AllocateSet(VkDescriptorSetLayout layout, VkDescriptorSet& out, std
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &layout;
+    constexpr u32 kSets = 512;
     for (int attempt = 0;; ++attempt) {
-        if (!set_pools_.used.empty()) {
+        if (!set_pools_.used.empty() && pool_sets_ < kSets) { // (counted here: a driver may let a pool grow for ever, llvmpipe does)
             ai.descriptorPool = set_pools_.used.back();
             const VkResult r = f_.vkAllocateDescriptorSets(device_, &ai, &out);
-            if (r == VK_SUCCESS) return true;
+            if (r == VK_SUCCESS) { ++pool_sets_; return true; }
             if (attempt || (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL)) { why = std::string("vkAllocateDescriptorSets failed: ") + ResultName(r); return false; }
         }
         VkDescriptorPool pool = VK_NULL_HANDLE;
@@ -489,7 +490,6 @@ bool Device::AllocateSet(VkDescriptorSetLayout layout, VkDescriptorSet& out, std
             set_pools_.free.pop_back();
             f_.vkResetDescriptorPool(device_, pool, 0);
         } else {
-            constexpr u32 kSets = 512;
             const VkDescriptorPoolSize ps[4] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kSets * 8}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kSets * 8},
                                                 {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSets * 5}, {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, kSets * 2}};
             VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -499,6 +499,7 @@ bool Device::AllocateSet(VkDescriptorSetLayout layout, VkDescriptorSet& out, std
             NEXUS_VK_TRY(f_.vkCreateDescriptorPool(device_, &pi, nullptr, &pool), "vkCreateDescriptorPool");
         }
         set_pools_.used.push_back(pool);
+        pool_sets_ = 0;
     }
 }
 

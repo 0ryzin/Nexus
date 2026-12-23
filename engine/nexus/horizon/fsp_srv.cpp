@@ -3,10 +3,11 @@
 // and cross-checked with libnx's fs.c (argument layouts). Original NEXUS code.
 //
 // fsp-srv commands: 1 SetCurrentProcess, 18 OpenSdCardFileSystem, 22 CreateSaveDataFileSystem,
-// 51 OpenSaveDataFileSystem, 200 OpenDataStorageByCurrentProcess, 1003 DisableAutoSaveDataCreation,
+// 25 DeleteSaveDataFileSystemBySaveDataSpaceId, 51 OpenSaveDataFileSystem, 53 the same read-only, 60/61/67/68 the
+// program's own saves, 205 OpenDataStorageByProgramIndex, 400 OpenDeviceOperator, 1008, 1011, 200 OpenDataStorageByCurrentProcess, 1003 DisableAutoSaveDataCreation,
 // 1004 SetGlobalAccessLogMode, 1005 GetGlobalAccessLogMode, 1006 OutputAccessLogToSdCard.
-// IFileSystem: 0-14 (CreateFile ... GetFileTimeStampRaw). IFile: 0 Read, 1 Write, 2 Flush,
-// 3 SetSize, 4 GetSize. IDirectory: 0 Read, 1 GetEntryCount. IStorage: 0 Read, 4 GetSize.
+// IFileSystem: 0-16 (CreateFile ... GetFileSystemAttribute). IFile: 0 Read, 1 Write, 2 Flush,
+// 3 SetSize, 4 GetSize, 5 OperateRange. IDirectory: 0 Read, 1 GetEntryCount. IStorage: 0-5.
 // Anything else is a reported NEXUS gap.
 //
 // Save data lives under the configured save root (never the production engine's saves), as
@@ -57,6 +58,16 @@ struct SaveMount {
         stdfs::remove_all(dir / "working", ec);
     }
 };
+
+// OperateRange(u32 operation, u32 pad, s64 offset, s64 size) -> QueryRangeInfo (0x40 bytes): drop cached data (2), or
+// how the range is stored (3): nothing special, all zeros.
+HandlerStatus Operate(CmifContext& c) {
+    u32 op = 0;
+    c.In(0, op);
+    if (op != 2 && op != 3 && op != 1) return c.Gap("OperateRange: operation " + std::to_string(op));
+    c.out.insert(c.out.end(), 0x40, u8{0});
+    return kOk;
+}
 
 class IFile final : public kernel::ServiceObject {
 public:
@@ -113,6 +124,7 @@ public:
             return kOk;
         }
         case 4: c.Out<i64>(static_cast<i64>(Size())); return kOk; // GetSize
+        case 5: return Operate(c);
         default: return HandlerStatus::NotImplemented;
         }
     }
@@ -254,6 +266,16 @@ public:
             c.out.insert(c.out.end(), out, out + sizeof out);
             return kOk;
         }
+        case 15: { // QueryEntry(u32 query) + path + A + B: 0 the archive bit for concatenated files (a hint for large files)
+            u32 query = 0;
+            c.In(0, query);
+            if (query != 0) return c.Gap("QueryEntry: query " + std::to_string(query));
+            return kOk;
+        }
+        case 16: { // GetFileSystemAttribute -> 0xC0 bytes: no limits declared
+            c.out.insert(c.out.end(), 0xC0, u8{0});
+            return kOk;
+        }
         default: return HandlerStatus::NotImplemented;
         }
     }
@@ -298,13 +320,102 @@ public:
             if (size && !c.WriteOutBuffer(0, buf.data(), buf.size(), &written)) return c.Gap("IStorage::Read: output buffer not writable");
             return kOk;
         }
+        case 1: c.result = R::WriteNotPermitted; return kOk;      // Write: these storages are read-only
+        case 2: return kOk;                                       // Flush
+        case 3: c.result = R::WriteNotPermitted; return kOk;      // SetSize
         case 4: c.Out<i64>(static_cast<i64>(s_->Size())); return kOk; // GetSize
+        case 5: return Operate(c);
         default: return HandlerStatus::NotImplemented;
         }
     }
 
 private:
     fs::StoragePtr s_;
+};
+
+// The saves in the save folder that a program may see: its own.
+struct SaveEntry { u8 space; stdfs::path dir; u64 id, app, uid[2], system; u8 type; u16 index; };
+std::vector<SaveEntry> ListSaves(const HostConfig& cfg, u64 app, int only_space) {
+    std::vector<SaveEntry> out;
+    std::error_code ec;
+    for (u32 space = 0; space <= 4; ++space) {
+        if (only_space >= 0 && static_cast<u32>(only_space) != space) continue;
+        const stdfs::path base = PathOf(cfg.save_root) / std::to_string(space) / Hex64(app);
+        if (cfg.save_root.empty() || !stdfs::is_directory(base, ec)) continue;
+        for (stdfs::directory_iterator it(base, ec), end; !ec && it != end; it.increment(ec)) {
+            if (!stdfs::is_directory(it->path() / "committed", ec)) continue;
+            unsigned type = 0, index = 0;
+            unsigned long long hi = 0, lo = 0, sys = 0;
+            const std::string name = Utf8Of(it->path().filename());
+            if (std::sscanf(name.c_str(), "%u_%16llx%16llx_%16llx_%u", &type, &hi, &lo, &sys, &index) != 5) continue;
+            SaveEntry e{static_cast<u8>(space), it->path(), 0xCBF29CE484222325ull, app, {lo, hi}, sys, static_cast<u8>(type), static_cast<u16>(index)};
+            for (char ch : std::to_string(space) + "/" + Hex64(app) + "/" + name) e.id = (e.id ^ static_cast<u8>(ch)) * 0x100000001B3ull; // always the same for a save
+            out.push_back(std::move(e));
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const SaveEntry& a, const SaveEntry& b) { return a.id < b.id; });
+    return out;
+}
+void AppendInfo(std::vector<u8>& out, const SaveEntry& e, const HostConfig& cfg) { // SaveDataInfo, 0x60 bytes
+    u8 d[0x60] = {};
+    i64 size = 0;
+    if (const size_t at = e.type == 3 ? 0x3090 : e.type == 5 ? 0x3170 : 0x3080; at + 8 <= cfg.control.size()) std::memcpy(&size, cfg.control.data() + at, 8);
+    if (size <= 0) size = 0x4000000;
+    std::memcpy(d, &e.id, 8);
+    d[8] = e.space;
+    d[9] = e.type;
+    std::memcpy(d + 0x10, e.uid, 16);
+    std::memcpy(d + 0x20, &e.system, 8);
+    std::memcpy(d + 0x28, &e.app, 8);
+    std::memcpy(d + 0x30, &size, 8);
+    std::memcpy(d + 0x38, &e.index, 2);
+    out.insert(out.end(), d, d + sizeof d);
+}
+// SaveDataFilter, 0x48 bytes: which attributes count (application, type, user, system id, index), then a SaveDataAttribute.
+bool Passes(const SaveEntry& e, const u8* f) {
+    u64 app, uid[2], sys;
+    u16 index;
+    std::memcpy(&app, f + 8, 8);
+    std::memcpy(uid, f + 0x10, 16);
+    std::memcpy(&sys, f + 0x20, 8);
+    std::memcpy(&index, f + 0x2A, 2);
+    return !(f[0] && app != e.app) && !(f[1] && f[0x28] != e.type) && !(f[2] && (uid[0] != e.uid[0] || uid[1] != e.uid[1])) && !(f[3] && sys != e.system) &&
+           !(f[4] && index != e.index);
+}
+class ISaveDataInfoReader final : public kernel::ServiceObject {
+public:
+    ISaveDataInfoReader(std::vector<SaveEntry> list, std::shared_ptr<HostConfig> cfg) : list_(std::move(list)), cfg_(std::move(cfg)) {}
+    const char* Name() const override { return "fsp-srv:ISaveDataInfoReader"; }
+    HandlerStatus Dispatch(CmifContext& c) override {
+        if (c.command != 0) return HandlerStatus::NotImplemented; // Read + B buffer -> s64 entries
+        if (c.request.b.empty()) return c.Gap("ISaveDataInfoReader::Read without a buffer");
+        std::vector<u8> out;
+        i64 n = 0;
+        for (; at_ < list_.size() && out.size() + 0x60 <= c.request.b[0].size; ++at_, ++n) AppendInfo(out, list_[at_], *cfg_);
+        if (!out.empty() && !c.WriteOutBuffer(0, out.data(), out.size(), nullptr)) return c.Gap("ISaveDataInfoReader::Read: buffer");
+        c.Out<i64>(n);
+        return kOk;
+    }
+
+private:
+    std::vector<SaveEntry> list_;
+    std::shared_ptr<HostConfig> cfg_;
+    size_t at_ = 0;
+};
+class IDeviceOperator final : public kernel::ServiceObject {
+public:
+    explicit IDeviceOperator(bool sd) : sd_(sd) {}
+    const char* Name() const override { return "fsp-srv:IDeviceOperator"; }
+    HandlerStatus Dispatch(CmifContext& c) override {
+        switch (c.command) {
+        case 0: c.Out<u8>(sd_); return kOk;   // IsSdCardInserted
+        case 200: c.Out<u8>(0); return kOk;   // IsGameCardInserted: games run as if they were installed
+        default: return HandlerStatus::NotImplemented;
+        }
+    }
+
+private:
+    bool sd_;
 };
 
 class FspSrv final : public kernel::ServiceObject {
@@ -336,6 +447,40 @@ public:
             c.kernel.Trace("fsp-srv: created save data " + Utf8Of(dir));
             return kOk;
         }
+        case 25: { // DeleteSaveDataFileSystemBySaveDataSpaceId(u8 space, u64 id): set aside, not erased
+            u64 id = 0;
+            if (!c.In(8, id)) return c.Gap("DeleteSaveDataFileSystemBySaveDataSpaceId: short input");
+            for (const SaveEntry& e : ListSaves(*cfg_, c.client.program_id, c.in[0])) {
+                if (e.id != id) continue;
+                if (cfg_->open_saves.count(Utf8Of(e.dir))) { c.result = R::TargetLocked; return kOk; }
+                std::error_code ec;
+                stdfs::path to = PathOf(cfg_->save_root) / "deleted" / Hex64(e.app);
+                stdfs::create_directories(to, ec);
+                u32 n = 0;
+                while (stdfs::exists(to / (Utf8Of(e.dir.filename()) + "." + std::to_string(n)), ec)) ++n;
+                stdfs::rename(e.dir, to / (Utf8Of(e.dir.filename()) + "." + std::to_string(n)), ec);
+                if (ec) return c.Gap("cannot set aside the save " + Utf8Of(e.dir));
+                c.kernel.Trace("fsp-srv: the program deleted its save " + Utf8Of(e.dir) + " (kept under " + Utf8Of(to) + ")");
+                return kOk;
+            }
+            c.result = R::TargetNotFound;
+            return kOk;
+        }
+        case 60: case 61: // OpenSaveDataInfoReader, ...BySaveDataSpaceId(u8 space) -> ISaveDataInfoReader
+            c.out_objects.push_back(std::make_shared<ISaveDataInfoReader>(ListSaves(*cfg_, c.client.program_id, c.command == 61 && !c.in.empty() ? c.in[0] : -1), cfg_));
+            return kOk;
+        case 67: case 68: { // FindSaveDataWithFilter(u8 space, SaveDataFilter) + B -> s64; OpenSaveDataInfoReaderWithFilter -> ISaveDataInfoReader
+            if (c.in.size() < 0x50) return c.Gap("a save data filter: short input");
+            std::vector<SaveEntry> list = ListSaves(*cfg_, c.client.program_id, c.in[0]);
+            std::erase_if(list, [&](const SaveEntry& e) { return !Passes(e, c.in.data() + 8); });
+            if (c.command == 68) { c.out_objects.push_back(std::make_shared<ISaveDataInfoReader>(std::move(list), cfg_)); return kOk; }
+            std::vector<u8> out;
+            if (!list.empty()) AppendInfo(out, list[0], *cfg_);
+            if (!out.empty() && !c.WriteOutBuffer(0, out.data(), out.size(), nullptr)) return c.Gap("FindSaveDataWithFilter: buffer");
+            c.Out<i64>(list.empty() ? 0 : 1);
+            return kOk;
+        }
+        case 53: // OpenReadOnlySaveDataFileSystem (what is written goes to a working copy; without Commit it is dropped)
         case 51: { // OpenSaveDataFileSystem(u8 space, pad[7], SaveDataAttribute) -> IFileSystem
             if (c.in.size() < 0x48) return c.Gap("OpenSaveDataFileSystem: short input");
             u8 attr[0x40];
@@ -379,6 +524,17 @@ public:
             c.out_objects.push_back(std::make_shared<IStorage>(rom));
             return kOk;
         }
+        case 205: { // OpenDataStorageByProgramIndex(u8 index): this program's own, or another one of the application
+            const u8 index = c.in.empty() ? 0 : c.in[0];
+            auto rom = cfg_->romfs ? cfg_->romfs((c.client.program_id & ~u64{0xFF}) + index) : nullptr;
+            if (!rom && index == (c.client.program_id & 0xFF)) rom = cfg_->romfs ? cfg_->romfs(c.client.program_id) : nullptr;
+            if (!rom) return c.Gap("the data of program " + std::to_string(index) + " of the application (not loaded)");
+            c.out_objects.push_back(std::make_shared<IStorage>(rom));
+            return kOk;
+        }
+        case 400: c.out_objects.push_back(std::make_shared<IDeviceOperator>(!cfg_->sd_root.empty())); return kOk; // OpenDeviceOperator
+        case 1008: return kOk;                                  // RegisterProgramIndexMapInfo
+        case 1011: c.Out<u32>(static_cast<u32>(c.client.program_id & 0xFF)); c.Out<u32>(1); return kOk; // GetProgramIndexForAccessLog -> index, programs
         case 1003: return kOk;                                  // DisableAutoSaveDataCreation
         case 1004: { u32 m = 0; c.In(0, m); log_mode_ = m; return kOk; } // SetGlobalAccessLogMode(u32)
         case 1005: c.Out<u32>(log_mode_); return kOk;           // GetGlobalAccessLogMode -> u32

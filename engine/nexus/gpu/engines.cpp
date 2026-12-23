@@ -1106,6 +1106,11 @@ private:
                 if (step & 1) return false;
                 const i64 a = start + centre + static_cast<i64>(from - origin) * step - step / 2, z = a + static_cast<i64>(n) * step;
                 if ((a | z) & 0xFFFFFFFF) return false;
+                if (!bilinear) // point samples on the edge of a texel (halving, for one): the device may take either side
+                    for (u32 k = 0; k < n; ++k) {
+                        const u32 part = static_cast<u32>(start + centre + static_cast<i64>(from - origin + k) * step);
+                        if (part < 1u << 27 || part > ~(1u << 27)) return false;
+                    }
                 lo = static_cast<i32>(a >> 32);
                 hi = static_cast<i32>(z >> 32);
                 return true;

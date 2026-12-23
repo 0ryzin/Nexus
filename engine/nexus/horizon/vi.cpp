@@ -559,6 +559,26 @@ public:
             s_->layers.erase(it);
             return kReplied;
         }
+        case 1000: { // ListDisplays + B buffer of DisplayInfo (0x60 bytes) -> s64 count: the one display
+            struct { char name[0x40]; u8 limited, pad[7]; i64 layers, width, height; } d{};
+            std::strcpy(d.name, "Default");
+            d.limited = 1;
+            d.layers = 1;
+            d.width = 1920;
+            d.height = 1080;
+            if (!c.WriteOutBuffer(0, &d, sizeof d, nullptr)) return c.Gap("ListDisplays: buffer");
+            c.Out<i64>(1);
+            return kReplied;
+        }
+        case 1101: return kReplied; // SetDisplayEnabled: it is on
+        case 2102: { // ConvertScalingMode(u32 NintendoScaleMode) -> u64: none, freeze, window, crop, keep the aspect ratio
+            u32 mode = 0;
+            c.In(0, mode);
+            static const u64 kTo[5] = {3, 0, 1, 2, 4};
+            if (mode > 4) return c.Gap("ConvertScalingMode: mode " + std::to_string(mode));
+            c.Out<u64>(kTo[mode]);
+            return kReplied;
+        }
         case 2101: { // SetLayerScalingMode(u64 scaling mode, u64 layer id)
             u64 mode = 0, layer = 0;
             if (!c.In(0, mode) || !c.In(8, layer) || !s_->layers.count(layer)) return c.Gap("SetLayerScalingMode arguments");

@@ -546,6 +546,16 @@ public:
     u32 Ioctl(Io& io) override {
         if (io.type != 0x47) return Gap(io, std::string(Path()) + " " + IoName(io));
         switch (io.nr) {
+        case 0x01: // ZCULL_GET_CTX_SIZE {out size}: a context NEXUS never reads (it has no Z-cull); not the console's number
+            if (!io.Need(4)) return NvInvalidSize;
+            io.Put<u32>(0, 1);
+            return NvSuccess;
+        case 0x07: return NvSuccess; // FLUSH_L2 {flush}: memory is coherent
+        case 0x14: // ZBC_GET_ACTIVE_SLOT_MASK {out slot: always 7, out mask: always 1 (switchbrew)}
+            if (!io.Need(8)) return NvInvalidSize;
+            io.Put<u32>(0, 7);
+            io.Put<u32>(4, 1);
+            return NvSuccess;
         case 0x02: { // ZCULL_GET_INFO: the values switchbrew and libnx document for the console
             if (!io.Need(40)) return NvInvalidSize;
             const u32 v[10] = {0x20, 0x20, 0x400, 0x800, 0x20, 0x20, 0xC0, 0x20, 0x40, 0x10};

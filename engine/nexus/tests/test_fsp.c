@@ -187,11 +187,52 @@ int nx_fsp_tests(void) {
           "interrupted commit recovered from the previous tree; stale working copy ignored");
     serviceClose(&sv);
 
+    // ---- the program's saves: listed, found by a filter, set aside when it deletes one ----
+    {
+        Service reader, dev;
+        u8 info[0x60];
+        s64 n = -1;
+        const u8 user_space = 1;
+        CHECK(serviceDispatchIn(&fsp, 61, user_space, .out_num_objects = 1, .out_objects = &reader) == 0, "OpenSaveDataInfoReaderBySaveDataSpaceId");
+        CHECK(serviceDispatchOut(&reader, 0, n, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out }, .buffers = { { gdata(), 0x100 } }) == 0 && n == 1, "one save");
+        nx_read(nx_buffer() + 0x2000, info, sizeof info);
+        u64 id, uid0, app;
+        memcpy(&id, info, 8); memcpy(&uid0, info + 0x10, 8); memcpy(&app, info + 0x28, 8);
+        CHECK(info[8] == 1 && info[9] == 1 && uid0 == 0x1111 && app == 0x0100000000001234, "SaveDataInfo: space, type, user, application");
+        CHECK(serviceDispatchOut(&reader, 0, n, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out }, .buffers = { { gdata(), 0x100 } }) == 0 && n == 0, "and no other");
+        serviceClose(&reader);
+        struct { u8 space, pad[7]; u8 by[8]; u8 attr[0x40]; } find;
+        memset(&find, 0, sizeof find);
+        find.space = 1;
+        find.by[1] = 1;          // by type
+        find.attr[0x20] = 5;     // cache storage
+        CHECK(serviceDispatchInOut(&fsp, 67, find, n, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out }, .buffers = { { gdata(), 0x60 } }) == 0 && n == 0, "FindSaveDataWithFilter: no cache storage");
+        find.attr[0x20] = 1;
+        CHECK(serviceDispatchInOut(&fsp, 67, find, n, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out }, .buffers = { { gdata(), 0x60 } }) == 0 && n == 1, "FindSaveDataWithFilter: the account save");
+        const struct { u8 space, pad[7]; u64 id; } gone = { 1, {0}, id }, wrong = { 1, {0}, id + 1 };
+        CHECK(serviceDispatchIn(&fsp, 25, wrong) == FSRES(1002), "deleting a save that is not there: TargetNotFound");
+        CHECK(serviceDispatchIn(&fsp, 25, gone) == 0 && save_attr_cmd(&fsp, 51, &sv) == FSRES(1002), "DeleteSaveDataFileSystemBySaveDataSpaceId");
+        CHECK(nx_host_exists("save/deleted/0100000000001234/1_00000000000022220000000000001111_0000000000000000_0.0/committed/slot0.sav"), "a deleted save is kept aside");
+        CHECK(save_attr_cmd(&fsp, 22, NULL) == 0, "created again");
+        u8 in = 9;
+        CHECK(serviceDispatch(&fsp, 400, .out_num_objects = 1, .out_objects = &dev) == 0 && serviceDispatchOut(&dev, 0, in) == 0 && in == 1 && serviceDispatchOut(&dev, 200, in) == 0 && in == 0,
+              "IDeviceOperator: an SD card, no game card");
+        serviceClose(&dev);
+        struct { u32 index, count; } programs;
+        CHECK(serviceDispatchOut(&fsp, 1011, programs) == 0 && programs.count == 1, "GetProgramIndexForAccessLog");
+    }
+
     // ---- RomFS ----
     Service st;
     rc = serviceDispatch(&fsp, 200, .out_num_objects = 1, .out_objects = &st);
     CHECK(rc == 0, "OpenDataStorageByCurrentProcess (0x%x)", rc);
     CHECK(serviceDispatchOut(&st, 4, size) == 0 && size == 0x3000, "IStorage::GetSize");
+    {
+        const struct { u32 op, pad; s64 off, size; } query = { 3, 0, 0, 0x3000 };
+        struct { u8 b[0x40]; } range;
+        memset(&range, 1, sizeof range);
+        CHECK(serviceDispatchInOut(&st, 5, query, range) == 0 && !range.b[0] && !range.b[0x3F], "IStorage::OperateRange (QueryRange)");
+    }
     const struct { s64 off; u64 size; } rin = { 0x1000, 0x20 };
     rc = serviceDispatchIn(&st, 0, rin, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out }, .buffers = { { gdata(), 0x20 } });
     u8 rb[0x20];

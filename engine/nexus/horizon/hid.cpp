@@ -97,6 +97,9 @@ struct HidState {
     float fusion[2] = {0.03f, 0.4f};
     bool fusion_on = true, vibration_permitted = true;
     u32 zero_drift = 1; // Standard
+    float accelerometer[2] = {0.0f, 1.0f};
+    u32 accelerometer_mode = 1;
+    bool passthrough = false, usb_pads = false, home_protection = true;
     std::map<u32, input::Rumble> vibration; // what was last sent, by device handle
     std::map<u32, std::shared_ptr<kernel::ReadableEvent>> style_events;
     bool timer = false;
@@ -350,7 +353,7 @@ std::shared_ptr<kernel::ServiceObject> MakeHidService(std::shared_ptr<HidState> 
         c.out_objects.push_back(r);
         return kReplied;
     });
-    for (u32 cmd : {1u, 11u, 21u, 31u, 32u, 91u, 66u, 67u, 126u, 127u, 132u, 134u, 135u, 136u, 207u, 209u, 210u}) s->On(cmd, Ack());
+    for (u32 cmd : {1u, 11u, 21u, 31u, 32u, 91u, 66u, 67u, 126u, 127u, 134u, 135u, 136u, 207u, 209u, 210u}) s->On(cmd, Ack());
     s->On(68, [st](CmifContext& c) { c.Out<u8>(st->fusion_on); return kReplied; }); // IsSixAxisSensorFusionEnabled
     s->On(69, [st](CmifContext& c) { u8 on = 1; c.In(0, on); st->fusion_on = on != 0; return kReplied; });
     s->On(70, [st](CmifContext& c) { c.In(4, st->fusion[0]); c.In(8, st->fusion[1]); return kReplied; });
@@ -369,6 +372,32 @@ std::shared_ptr<kernel::ServiceObject> MakeHidService(std::shared_ptr<HidState> 
         return kReplied;
     });
     s->On(83, Returns<u8>(0));  // IsFirmwareUpdateAvailableForSixAxisSensor
+    // Set, Get, ResetAccelerometerParameters and ...PlayMode: kept (motion is given to games as the controller reports it)
+    s->On(73, [st](CmifContext& c) { c.In(4, st->accelerometer[0]); c.In(8, st->accelerometer[1]); return kReplied; });
+    s->On(74, [st](CmifContext& c) { c.Out<float>(st->accelerometer[0]); c.Out<float>(st->accelerometer[1]); return kReplied; });
+    s->On(75, [st](CmifContext&) { st->accelerometer[0] = 0.0f; st->accelerometer[1] = 1.0f; return kReplied; });
+    s->On(76, [st](CmifContext& c) { c.In(4, st->accelerometer_mode); return kReplied; });
+    s->On(77, [st](CmifContext& c) { c.Out<u32>(st->accelerometer_mode); return kReplied; });
+    s->On(78, [st](CmifContext&) { st->accelerometer_mode = 1; return kReplied; });
+    s->On(84, [st](CmifContext& c) { u8 on = 0; c.In(0, on); st->passthrough = on != 0; return kReplied; }); // EnableSixAxisSensorUnalteredPassthrough
+    s->On(85, [st](CmifContext& c) { c.Out<u8>(st->passthrough); return kReplied; });
+    // the old pad interface of the first games: it has no pads (they use npads, as every game must)
+    s->On(40, GivesEvent(std::make_shared<kernel::ReadableEvent>())); // AcquireXpadIdEventHandle
+    s->On(55, Returns<i64>(0));                                       // GetXpadIds
+    // USB pads, batteries, how a controller is connected (NpadInterfaceType: 1 Bluetooth, 2 rail)
+    s->On(400, [st](CmifContext& c) { c.Out<u8>(st->usb_pads); return kReplied; });
+    s->On(401, [st](CmifContext& c) { u8 on = 0; c.In(0, on); st->usb_pads = on != 0; return kReplied; });
+    s->On(402, Returns<u8>(0));
+    s->On(403, Returns<u8>(1)); // HasBattery
+    s->On(404, [](CmifContext& c) { c.Out<u8>(1); c.Out<u8>(1); return kReplied; });
+    s->On(405, [](CmifContext& c) { u32 id = 0; c.In(0, id); c.Out<u8>(id == 0x20 ? 2 : 1); return kReplied; }); // GetNpadInterfaceType
+    s->On(406, [](CmifContext& c) { u32 id = 0; c.In(0, id); c.Out<u8>(id == 0x20 ? 2 : 1); c.Out<u8>(id == 0x20 ? 2 : 1); return kReplied; });
+    s->On(131, [st](CmifContext& c) { c.Out<u8>(st->home_protection); return kReplied; }); // IsUnintendedHomeButtonInputProtectionEnabled
+    s->On(132, [st](CmifContext& c) { u8 on = 0; c.In(0, on); st->home_protection = on != 0; return kReplied; });
+    // 41, 51, 56-65: the old pads; 89, 137, 212 (a GameCube controller's motor); 300-310: the console's own motion sensor (it has no readings);
+    // 522-525: Poke Ball Plus may be looked for (there is none)
+    for (u32 cmd : {41u, 51u, 56u, 64u, 65u, 89u, 137u, 212u, 300u, 301u, 302u, 303u, 304u, 305u, 306u, 307u, 308u, 310u, 522u, 523u, 525u}) s->On(cmd, Ack());
+    s->On(309, Returns<float>(1.0f)); // GetSevenSixAxisSensorFusionStrength
     s->On(100, [st](CmifContext& c) {
         u32 styles = 0;
         if (!c.In(0, styles)) return c.Gap("SetSupportedNpadStyleSet: input");

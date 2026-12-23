@@ -117,6 +117,8 @@ struct HostConfig {
 u64 LanguageCodeValue(const std::string& code);
 // Creates the account save data of a program for a user if missing (am EnsureSaveData); "" or error.
 std::string EnsureAccountSave(const HostConfig& cfg, u64 program_id, const u64 uid[2]);
+// An empty save of a type (1 account, 3 device, 4 temporary, 5 cache) unless it is there already.
+std::string CreateSave(const HostConfig& cfg, u8 space, u64 program_id, const u64 uid[2], u8 type, u16 index);
 
 // The parts of RegisterServices with files of their own.
 void RegisterOfflineServices(kernel::Kernel& k);                                          // offline_services.cpp

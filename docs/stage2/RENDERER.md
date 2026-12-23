@@ -567,7 +567,8 @@ Test 12e: a 12-layer cube array where cube 1's six faces are each sampled and sh
   (scaled, mirrored, another format) or `vkCmdResolveImage` (deko3d's resolve). The destination becomes a surface like a
   render target. Everything else goes through guest memory (`TwoD::Copy`): any pair of formats that are not integers,
   through floats (`gpu/pixel.h`); positions outside the source take its nearest texel. How the hardware rounds, and what
-  it does at the edges, is not confirmed. `test_vk_renderer` 13b compares the two ways; mutations not made yet.
+  it does at the edges, is not confirmed. `test_vk_renderer` 13b compares the two ways, and `test_vk_residency` mixes copies
+  into its random work. Point samples close to a texel's edge are left to the CPU (a device may take either side).
 - **Formats with unused bits** (X8R8G8B8, RF16_GF16_BF16_X16, ...; 23 Dec 2026): draws leave the unused bits as they are and
   blending reads the target's alpha as 1. What the hardware writes there is not confirmed.
 - **Depth clear values outside 0..1** are limited to that range, as OpenGL does.

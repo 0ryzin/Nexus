@@ -51,11 +51,12 @@ struct World {
         as->Map(mem, kCpu, kSize, 0x20000, 0, true, kGpu);
         ch.address_space = as;
         MapAlias();
-        ch.classes = {0xB197, 0xB1C0};
+        ch.classes = {0xB197, 0xB1C0, 0x902D};
         gpu.AddChannel(&ch);
         gpu.clock_ns = [] { return u64{1}; };
         gpu.renderer = r;
         Inc(0, {0xB197});
+        Sub(3, 0, {0x902D});
         Setup();
     }
     void MapAlias() {
@@ -63,6 +64,7 @@ struct World {
         ch.address_space->Map(mem, kCpu, kImagesEnd, 0x20000, 0, true, kAlias);
     }
     void Inc(u32 method, std::initializer_list<u32> d) { words.push_back((1u << 29) | (u32(d.size()) << 16) | (method / 4)); words.insert(words.end(), d); }
+    void Sub(u32 sub, u32 method, std::initializer_list<u32> d) { words.push_back((1u << 29) | (u32(d.size()) << 16) | (sub << 13) | (method / 4)); words.insert(words.end(), d); }
     void Put(u64 a, const void* p, size_t n) { mem->Write(kCpu + a, p, n); }
     bool Submit(std::string& gap) {
         gap.clear();
@@ -210,7 +212,29 @@ int main(int argc, char** argv) {
     u64 verts = 0;
     for (int op = 0; op < ops && !failures; ++op) {
         const u32 what = pick(100);
-        if (what < 70) { // a draw or a clear into a colour target, sometimes with a depth target
+        if (what >= 62 && what < 70) { // a copy by the 2D engine between colour targets: whole texels, as large, doubled or halved, or mirrored
+            std::vector<const Target*> list;
+            for (const Target& t : targets) if (!t.depth && t.bpp == 4 && t.format == 0xD5 && t.w >= 16) list.push_back(&t);
+            const Target &from = *list[pick(static_cast<u32>(list.size()))], &to = *list[pick(static_cast<u32>(list.size()))];
+            use(from.at, 0x20000); use(to.at, 0x20000);
+            const bool alias = pick(8) == 0;
+            if (alias) if (!submit(op)) break;
+            const u64 src = (alias ? kAlias : kGpu) + from.at, dst = kGpu + to.at;
+            constexpr u64 one = u64{1} << 32;
+            const u32 way = pick(4); // 0 as large, 1 doubled, 2 halved, 3 mirrored
+            const u32 w = 8u << pick(2), h = 8u << pick(2), x = pick(to.w - std::min(w, to.w) + 1), y = pick(to.h - std::min(h, to.h) + 1);
+            const u64 du = way == 1 ? one / 2 : way == 2 ? 2 * one : way == 3 ? ~one + 1 : one, dv = way == 3 ? one : du;
+            const u64 su = way == 3 ? (w - 1) * one + one / 2 : pick(4) * one + du / 2, sv = pick(4) * one + dv / 2;
+            for (World* o : both) {
+                o->Sub(3, 0x200, {to.format, 0, to.bh << 4, 1, 0, 0, to.w, to.h, u32(dst >> 32), u32(dst)});
+                o->Sub(3, 0x230, {from.format, 0, from.bh << 4, 1});
+                o->Sub(3, 0x244, {0, from.w, from.h, u32(src >> 32), u32(src)});
+                o->Sub(3, 0x290, {0}); o->Sub(3, 0x2AC, {3}); o->Sub(3, 0x88C, {1});
+                o->Sub(3, 0x8B0, {x, y, w, h, u32(du), u32(du >> 32), u32(dv), u32(dv >> 32), u32(su), u32(su >> 32), u32(sv)});
+                o->Sub(3, 0x8DC, {u32(sv >> 32)});
+            }
+            if (alias) if (!submit(op)) break;
+        } else if (what < 70) { // a draw or a clear into a colour target, sometimes with a depth target
             std::vector<const Target*> colours, depths;
             for (const Target& t : targets) (t.depth ? depths : colours).push_back(&t);
             const Target& c = *colours[pick(static_cast<u32>(colours.size()))];
@@ -308,6 +332,13 @@ int main(int argc, char** argv) {
         }
     }
     if (!failures) settle(ops);
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__)
+    { // nothing may pile up in a long run (400,000 operations need as many mappings as 5,000)
+        long maps = 0;
+        if (std::FILE* f = std::fopen("/proc/self/maps", "r")) { char line[1024]; while (std::fgets(line, sizeof line, f)) ++maps; std::fclose(f); }
+        CHECK(maps < 10000, "%ld memory mappings", maps);
+    }
+#endif
     b.gpu.StopThread();
     if (!failures) compare(ops, 0, kImagesEnd, 0);
     const auto st = held_renderer->surface_cache().stats(), sf = flat_renderer->surface_cache().stats();
@@ -315,7 +346,8 @@ int main(int argc, char** argv) {
     std::printf("held: %llu write-backs (flat %llu), %llu device copies, %llu surfaces and %llu textures unchanged without a look; %llu mesh ranges copied and %llu reused; %llu CPU writes without waiting; seed %u\n", (unsigned long long)st.write_backs, (unsigned long long)sf.write_backs,
                 (unsigned long long)st.copies, (unsigned long long)st.watched, (unsigned long long)tc.watched, (unsigned long long)held_renderer->stream_cache().copies,
                 (unsigned long long)held_renderer->stream_cache().reuses, (unsigned long long)not_waited, seed);
-    if (ops >= 800) CHECK(st.copies > 10 && st.watched > 0 && tc.watched > 0 && held_renderer->stream_cache().reuses > 5 && st.write_backs < sf.write_backs, "the ways under test were taken");
+    std::printf("%llu 2D copies on the device (flat %llu)\n", (unsigned long long)held_renderer->blits(), (unsigned long long)flat_renderer->blits());
+    if (ops >= 800) CHECK(held_renderer->blits() > 0 && st.copies > 10 && st.watched > 0 && tc.watched > 0 && held_renderer->stream_cache().reuses > 5 && st.write_backs < sf.write_backs, "the ways under test were taken");
     // the renderer goes first: what it still holds is written back, and memory works on without it
     b.gpu.renderer = a.gpu.renderer = nullptr;
     held_renderer.reset(); flat_renderer.reset();

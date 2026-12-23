@@ -226,9 +226,21 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
             c.Out<i64>(control(at + 8, 0x1000000));
             return kReplied;
         });
-        s->On(27, [](CmifContext& c) { c.Out<u32>(0); c.Out<u32>(0); c.Out<u64>(0); return kReplied; }); // CreateCacheStorage: made when it is opened
+        s->On(27, [cfg](CmifContext& c) { // CreateCacheStorage(u16 index, s64 size, s64 journal) -> u32 target (1: the console's memory), u64 required size
+            u16 index = 0;
+            c.In(0, index);
+            const u64 nobody[2] = {};
+            if (std::string e = CreateSave(*cfg, 1, c.client.program_id, nobody, 5, index); !e.empty()) return c.Gap("CreateCacheStorage: " + e);
+            c.Out<u32>(1); c.Out<u32>(0); c.Out<u64>(0);
+            return kReplied;
+        });
         s->On(28, [](CmifContext& c) { c.Out<i64>(0x100000000); c.Out<i64>(0x100000000); return kReplied; }); // GetSaveDataSizeMax
-        s->On(29, [](CmifContext& c) { c.Out<u32>(0); c.Out<u32>(0); c.Out<i64>(0x100000000); return kReplied; }); // GetCacheStorageMax
+        s->On(29, [cfg](CmifContext& c) { // GetCacheStorageMax -> u32 the highest index, s64 the largest size (control.nacp 0x3188, 0x3180)
+            u16 top = 0;
+            if (cfg->control.size() >= 0x318A) std::memcpy(&top, cfg->control.data() + 0x3188, 2);
+            c.Out<u32>(top); c.Out<u32>(0); c.Out<i64>(0x100000000);
+            return kReplied;
+        });
         for (u32 cmd : {30u, 31u, 32u, 33u, 60u, 66u, 68u, 90u, 100u, 101u, 102u, 124u, 131u, 170u, 190u}) s->On(cmd, Ack());
         s->On(50, [cfg](CmifContext& c) { // GetPseudoDeviceId: made of the user and the program, always the same
             c.Out<u64>(cfg->user_id[0] * 0x9E3779B97F4A7C15ull ^ c.client.program_id);
