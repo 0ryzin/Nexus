@@ -8,6 +8,7 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 
 - **Games that ask how often and how long they were played get an answer on NEXUS's own engine**; one way of asking stopped the game
   before, the other always said "never". It counts what is played on that engine from now on. Checked with test programs only.
+- **Games whose network code wakes itself through an event counter** no longer stop on NEXUS's own engine. Checked with test programs only.
 
 ## 0.9.14 (private testing build): NEXUS's own independent engine (engine/nexus)
 

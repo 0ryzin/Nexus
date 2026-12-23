@@ -1161,3 +1161,9 @@ guard is now 20 thousand million with a host thread per core; the test's time li
 1. **Problem (found by reading):** `pdm:qry` was missing, so a game that opens it stopped; `am` 110/111 always answered "nothing was played".
 2. **Fix:** `horizon/play_log.cpp`, counted by `abi::Session::CountPlay` (not while the game is paused), kept in `independent/play_log.txt`.
 3. **Tested:** `test_services.c` (libnx's IPC), and two sessions of a made-up package. That paused time is left out was not tested.
+
+## Independent engine (engine/nexus): event counters among the sockets (23 Dec 2026)
+1. **Problem (found by comparing the command lists with Lichii's):** `bsd` 31 (EventFd) was missing, so network code that makes one stopped the game.
+2. **Fix:** `horizon/offline_services.cpp`: counters that Read, Write, Poll and Select know. Reading an empty one never waits.
+   (The order of the arguments is an interface fact taken from Lichii, GPL-3.0; libnx does not have the command.)
+3. **Tested:** `test_services.c`.

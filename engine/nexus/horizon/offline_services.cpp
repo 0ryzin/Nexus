@@ -114,6 +114,12 @@ struct Socket {
     i32 domain = 0, type = 0, protocol = 0, flags = 0;
     std::vector<u8> name = {16, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; // sockaddr_in: length, AF_INET, port, 0.0.0.0
     std::map<std::pair<i32, i32>, std::vector<u8>> options;
+    // EventFd: a counter instead of a connection, shared by the copies of its number
+    struct Counter { u64 value = 0; bool one_by_one = false; };
+    std::shared_ptr<Counter> counter;
+    bool Readable() const { return counter && counter->value; }
+    bool Writable() const { return counter && counter->value < kFull; }
+    static constexpr u64 kFull = ~u64{0} - 1; // the highest a counter goes
 };
 struct Sockets { std::map<i32, Socket> open; u16 next_port = 49152; };
 
@@ -145,14 +151,39 @@ ServicePtr MakeBsd(const std::string& name, std::shared_ptr<Sockets> st) {
     s->On(2, open);
     s->On(3, open);
     s->On(4, [answer](CmifContext& c) { return answer(c, -1, kOpNotSupp); }); // Open
-    s->On(5, [answer](CmifContext& c) { for (unsigned k = 0; k < 3; ++k) ZeroBuffer(c, k); return answer(c, 0); }); // Select: nothing becomes ready
-    s->On(6, [answer](CmifContext& c) { // Poll: the entries come back with no event
+    s->On(5, [st, answer](CmifContext& c) { // Select: of the sockets nothing becomes ready, only counters
+        i32 ready = 0;
+        for (unsigned k = 0; k < 3; ++k) {
+            std::vector<u8> set;
+            if (!c.AutoBufferSize(k, true) || !c.ReadAutoBuffer(k, set) || set.empty()) { ZeroBuffer(c, k); continue; }
+            std::vector<u8> out(set.size(), 0);
+            for (const auto& [fd, s] : st->open) {
+                const size_t at = static_cast<size_t>(fd) / 8;
+                const u8 bit = static_cast<u8>(1u << fd % 8);
+                if (at < set.size() && (set[at] & bit) && (k == 0 ? s.Readable() : k == 1 && s.Writable())) { out[at] |= bit; ++ready; }
+            }
+            size_t w = 0;
+            if (!c.WriteAutoBuffer(k, out.data(), out.size(), &w)) return c.Gap("Select: a set cannot be written back");
+        }
+        return answer(c, ready);
+    });
+    s->On(6, [st, answer](CmifContext& c) { // Poll: the same
         std::vector<u8> f;
         c.ReadAutoBuffer(0, f);
-        for (size_t k = 0; k + 8 <= f.size(); k += 8) f[k + 6] = f[k + 7] = 0;
+        i32 ready = 0;
+        for (size_t k = 0; k + 8 <= f.size(); k += 8) { // s32 number, s16 wanted, s16 what happened (1 can be read, 4 can be written)
+            i32 fd = 0;
+            i16 want = 0, is = 0;
+            std::memcpy(&fd, &f[k], 4);
+            std::memcpy(&want, &f[k + 4], 2);
+            if (auto it = st->open.find(fd); it != st->open.end()) is = static_cast<i16>((it->second.Readable() ? 1 : 0) | (it->second.Writable() ? 4 : 0));
+            is &= want;
+            std::memcpy(&f[k + 6], &is, 2);
+            ready += is != 0;
+        }
         size_t w = 0;
         if (!f.empty() && !c.WriteAutoBuffer(0, f.data(), f.size(), &w)) return c.Gap("Poll: the entries cannot be written back");
-        return answer(c, 0);
+        return answer(c, ready);
     });
     s->On(7, [answer](CmifContext& c) { answer(c, -1, kOpNotSupp); c.Out<u32>(0); return kReplied; }); // Sysctl
     s->On(8, on([answer](CmifContext& c, Socket& k) { return answer(c, -1, k.type == 1 ? kNotConn : kAgain); }));  // Recv
@@ -210,8 +241,41 @@ ServicePtr MakeBsd(const std::string& name, std::shared_ptr<Sockets> st) {
     }));
     s->On(22, on([answer](CmifContext& c, Socket&) { return answer(c, -1, kNotConn); })); // Shutdown
     s->On(23, [answer](CmifContext& c) { return answer(c, 0); });                        // ShutdownAllSockets
-    s->On(24, on([answer](CmifContext& c, Socket&) { return answer(c, -1, kNotConn); })); // Write
-    s->On(25, on([answer](CmifContext& c, Socket&) { return answer(c, -1, kNotConn); })); // Read
+    s->On(24, on([answer](CmifContext& c, Socket& k) { // Write
+        if (!k.counter) return answer(c, -1, kNotConn);
+        std::vector<u8> in;
+        u64 v = 0;
+        if (!c.ReadAutoBuffer(0, in) || in.size() < 8) return answer(c, -1, kInval);
+        std::memcpy(&v, in.data(), 8);
+        if (v == ~u64{0}) return answer(c, -1, kInval);
+        if (v > Socket::kFull - k.counter->value) return answer(c, -1, kAgain);
+        k.counter->value += v;
+        return answer(c, 8);
+    }));
+    s->On(25, on([answer](CmifContext& c, Socket& k) { // Read. (An empty counter answers "again" at once, also when the program would rather wait.)
+        if (!k.counter) return answer(c, -1, kNotConn);
+        if (c.AutoBufferSize(0, true) < 8) return answer(c, -1, kInval);
+        if (!k.counter->value) return answer(c, -1, kAgain);
+        const u64 v = k.counter->one_by_one ? 1 : k.counter->value;
+        size_t w = 0;
+        if (!c.WriteAutoBuffer(0, &v, 8, &w)) return c.Gap("Read: the counter cannot be written");
+        k.counter->value -= v;
+        return answer(c, 8);
+    }));
+    s->On(31, [st, answer](CmifContext& c) { // EventFd(u32 flags: 1 one by one, 4 do not wait; u64 start)
+        u32 flags = 0;
+        Socket k;
+        k.counter = std::make_shared<Socket::Counter>();
+        if (!c.In(0, flags) || !c.In(8, k.counter->value)) return c.Gap("EventFd without its arguments");
+        if (st->open.size() >= kMaxSockets) return answer(c, -1, kMFile);
+        k.counter->one_by_one = flags & 1;
+        k.flags = flags & 4 ? 0x800 : 0;
+        i32 fd = 0;
+        while (st->open.count(fd)) ++fd;
+        st->open[fd] = std::move(k);
+        return answer(c, fd);
+    });
+    s->On(32, Ack()); // RegisterResourceStatisticsName
     s->On(26, [st, answer](CmifContext& c) { // Close
         i32 fd = -1;
         c.In(0, fd);

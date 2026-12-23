@@ -106,6 +106,28 @@ static void network(void) {
     CHECK(serviceDispatchInOut(&bsd, 20, in, r) == 0 && r.ret == 0x800, "fcntl F_GETFL (%x)", r.ret);
     CHECK(serviceDispatchInOut(&bsd, 26, fd, r) == 0 && r.ret == 0 && serviceDispatchInOut(&bsd, 26, fd, r) == 0 && r.ret == -1 && r.err == 9, "close, and once more");
     CHECK(serviceDispatchInOut(&bsd, 14, bad, r) == 0 && r.ret == -1 && r.err == 9, "a socket that is not open");
+    // a counter that wakes a thread up (EventFd)
+    const struct { u32 flags, pad; u64 start; } event = {4, 0, 0};
+    CHECK(serviceDispatchInOut(&bsd, 31, event, r) == 0 && r.ret == 1 && r.err == 0, "EventFd (%d, %d)", r.ret, r.err);
+    struct { s32 fd; s16 want, is; } wait[2] = {{0, 1, 9}, {1, 1, 9}};
+    const struct { u32 count; s32 ms; } poll = {2, 0};
+    u64 add = 5;
+#define POLL() (nx_write(gaddr(0x100), wait, sizeof wait), serviceDispatchInOut(&bsd, 6, poll, r, .buffer_attrs = { INBUF, OUTBUF }, .buffers = { { gbuf(0x100), sizeof wait }, { gbuf(0x100), sizeof wait } }) == 0 ? (nx_read(gaddr(0x100), wait, sizeof wait), r.ret) : -9)
+    CHECK(POLL() == 0 && !wait[1].is, "nothing yet");
+    CHECK(serviceDispatchInOut(&bsd, 25, fd, r, .buffer_attrs = { OUTBUF }, .buffers = { { gbuf(0x100), 8 } }) == 0 && r.ret == -1 && r.err == 11, "an empty counter (%d, %d)", r.ret, r.err);
+    nx_write(gaddr(0), &add, 8);
+    CHECK(serviceDispatchInOut(&bsd, 24, fd, r, .buffer_attrs = { INBUF }, .buffers = { { gbuf(0), 8 } }) == 0 && r.ret == 8 && serviceDispatchInOut(&bsd, 24, fd, r, .buffer_attrs = { INBUF }, .buffers = { { gbuf(0), 8 } }) == 0 && r.ret == 8, "write");
+    CHECK(POLL() == 1 && wait[1].is == 1 && !wait[0].is, "it can be read (%d)", r.ret);
+    u8 set[0x80] = {3};
+    const struct { s32 n, pad; u64 time[2]; u8 forever, pad2[7]; } sel = {2, 0, {0, 0}, 0, {0}};
+    nx_write(gaddr(0x200), set, sizeof set);
+    CHECK(serviceDispatchInOut(&bsd, 5, sel, r, .buffer_attrs = { INBUF, INBUF, INBUF, OUTBUF, OUTBUF, OUTBUF }, .buffers = { { gbuf(0x200), sizeof set }, { NULL, 0 }, { NULL, 0 }, { gbuf(0x200), sizeof set }, { NULL, 0 }, { NULL, 0 } }) == 0 && r.ret == 1, "select (%d)", r.ret);
+    nx_read(gaddr(0x200), set, sizeof set);
+    CHECK(set[0] == 2, "names it (%x)", set[0]);
+    CHECK(serviceDispatchInOut(&bsd, 25, fd, r, .buffer_attrs = { OUTBUF }, .buffers = { { gbuf(0x100), 8 } }) == 0 && r.ret == 8, "read");
+    nx_read(gaddr(0x100), &add, 8);
+    CHECK(add == 10 && POLL() == 0, "both writes at once, and empty again (%llu)", (unsigned long long)add);
+    CHECK(serviceDispatchInOut(&bsd, 26, fd, r) == 0 && r.ret == 0, "closed");
     struct { u32 nsd, cancel; u64 pid; } q = {0, 0, 0};
     struct { s32 v[3]; } a;
     CHECK(get("sfdnsres", &dns) == 0, "sfdnsres");
