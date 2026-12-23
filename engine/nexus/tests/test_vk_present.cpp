@@ -239,7 +239,11 @@ int main() {
                 return wrong == 0 && greys >= 24;
             };
             CHECK(settle(g, px, smoothed), "smooth edges: %d greys, %d pixels elsewhere changed (%s%s)", greys, wrong, why.c_str(), presenter->filter_problem().c_str());
-            CHECK(settle(f, px, exact), "a picture without edges is the same");
+            const bool same = settle(f, px, exact);
+            int differ = 0, by = 0;
+            for (u32 i = 0; i < px.size() && i < W * H; ++i)
+                if (px[i] != Pattern(i % W, i / W)) { ++differ; for (u32 k = 0; k < 3; ++k) by = std::max(by, std::abs(int(px[i] >> (8 * k) & 0xFF) - int(Pattern(i % W, i / W) >> (8 * k) & 0xFF))); }
+            CHECK(same || (differ && by <= 1), "a picture without edges is the same, to within rounding (%d pixels differ, by up to %d; %s)", differ, by, why.c_str());
         }
         presenter->Set({});
         CHECK(settle(half, px, letterbox) && presenter->mode() == VK_PRESENT_MODE_FIFO_KHR, "and as it is again");

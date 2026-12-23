@@ -332,9 +332,9 @@ int main(int argc, char** argv) {
     { // 6: a colour format NEXUS does not map: a gap naming it
         Rig r(&renderer);
         r.Setup(colours, 0.25f);
-        r.Target(0xFB, true, kW * 4); // Z8R8G8B8
+        r.Target(0xFF, true, kW * 4); // no format has this number
         r.Draw();
-        CHECK(!r.Submit(gap) && gap.find("0xFB") != std::string::npos, "unmapped format refused: %s", gap.c_str());
+        CHECK(!r.Submit(gap) && gap.find("0xFF") != std::string::npos, "unmapped format refused: %s", gap.c_str());
     }
     { // 6b: X8R8G8B8: the unused bits stay, and blending reads the target's alpha as 1 (source * 0.25 + target * destination alpha)
         Rig r(&renderer);

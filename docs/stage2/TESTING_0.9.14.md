@@ -1,6 +1,6 @@
 # NEXUS 0.9.14: private testing build of the independent engine
 
-**Draft.** This page goes with the build once it exists. No 0.9.14 build has been made yet.
+Private: for testing, not published. Built from commit @COMMIT@.
 
 This build contains two engines. The one you know (the production engine) is unchanged and stays the one in use. The new one,
 NEXUS's own independent engine, is there for testing until you turn it on.
@@ -22,7 +22,11 @@ Your tests are the first on a real graphics card.
 | Windows, 64-bit | `NEXUS-0.9.14-Windows-x64.zip` | Extract the whole ZIP into a new folder and start `NEXUS.exe`. To update, extract it over your NEXUS folder. |
 | Linux, 64-bit (AMD64) | `NEXUS-0.9.14-Linux-amd64.AppImage` | Make it executable and start it. To update, replace the old file. |
 | Linux with WebKitGTK 4.1 | `NEXUS-0.9.14-Linux-amd64.tar.gz` | Extract it and start `nexus`. |
-| Steam Deck | the AppImage above | Not tested on a Steam Deck with this engine. |
+| Linux, ARM64 | `NEXUS-0.9.14-Linux-arm64.AppImage` or `.tar.gz` | The same. Not tested on a device with a graphics chip. |
+| Steam Deck | the AMD64 AppImage above | Not tested on a Steam Deck with this engine. |
+
+Each file has a `.sha256` file beside it with its checksum. Everything NEXUS needs is inside, except your graphics driver (with Vulkan 1.2)
+and, for the tar.gz, WebKitGTK 4.1.
 
 Your library, users, settings, keys, firmware and saves are kept.
 
