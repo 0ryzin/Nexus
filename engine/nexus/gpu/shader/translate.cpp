@@ -1097,7 +1097,7 @@ public:
 
     // ---- attributes and constant buffers -------------------------------------------------------
     ShaderType Stage() const { return hdr_ ? hdr_->shader_type : ShaderType::Invalid; }
-    static bool Generic(u32 a) { return a >= 0x80 && a < 0x280; }
+    static bool Generic(u32 a) { return Varying(a); } // (OpenGL's fixed ones too)
     u32 Input(u32 addr, u32 mode, Type t) {
         auto [it, fresh] = p_.inputs.emplace(addr, mode);
         if (!fresh && (it->second ^ mode) == InCentroid) it->second &= ~static_cast<u32>(InCentroid); // both places: each read names its own
@@ -1188,7 +1188,7 @@ public:
         for (u32 k = 0; k < n; ++k) {
             const u32 a = base + 4 * k;
             if (st == ShaderType::Vertex) {
-                if (!Generic(a) && a != 0x2F8 && a != 0x2FC) return Unsupported("vertex input attribute " + Hex(a));
+                if (!GenericAttribute(a) && a != 0x2F8 && a != 0x2FC) return Unsupported("vertex input attribute " + Hex(a));
                 vals.push_back(Input(a, InRaw, Type::U32));
             } else if (a == 0x60) {
                 vals.push_back(Input(a, InRaw, Type::U32)); // primitive id (one per primitive)
@@ -1289,20 +1289,16 @@ public:
         for (u32 k = 0; k < n; ++k) {
             const u32 a = base + 4 * k;
             const bool layer = a == 0x64 || a == 0x68;
-            if (!Generic(a) && !(a >= 0x6C && a < 0x80) && !(a >= 0x2C0 && a < 0x2E0) && !layer && !Legacy(a))
+            if (!Generic(a) && !(a >= 0x6C && a < 0x80) && !(a >= 0x2C0 && a < 0x2E0) && !layer)
                 return Unsupported("output attribute " + Hex(a));
         }
         for (u32 k = 0; k < n; ++k) {
             const u32 r = insn_.rd == 255 ? 255 : insn_.rd + k;
-            if (Legacy(base + 4 * k)) continue;
             p_.outputs.insert(base + 4 * k);
             Effect(Opcode::SetOutput, Type::Void, {Reg(r <= 254 ? r : 255)}, base + 4 * k);
         }
         return true;
     }
-    // The colours, fog and texture coordinates of the fixed-function pipeline. A program that reads them is refused, so
-    // a write has nobody to see it.
-    static bool Legacy(u32 a) { return (a >= 0x280 && a < 0x2C0) || a == 0x2E8 || (a >= 0x300 && a < 0x3A0); }
     // The value of a pixel input as IPA delivers it, at the pixel's centre, a covered place (centroid) or an
     // offset from the centre: 16-bit x and y in 1/4096 of a pixel (nouveau's INTERP_OFFSET).
     std::optional<u32> PixelInput(u32 addr, u32 mode, u32 sample, u32 offset) {
@@ -1335,6 +1331,7 @@ public:
                 // Maxwell interpolates attribute / w linearly in screen space (programs multiply by
                 // w themselves): the perspective-correct value times FragCoord.w (= 1/w)
                 const u32 pc = at_offset(Input(addr, InPerspective | centroid, Type::F32), InPerspective);
+                if (mode == 3) return pc; // SC: as the state says, which is with perspective here (flat colours: the header's mode, set by the cache)
                 u32 w = Input(0x7C, InFragCoord, Type::F32);
                 if (sample == 2) w = FragCoordAt(w, offset);
                 return Emit(Opcode::FMul, Type::F32, {pc, w});
@@ -1359,7 +1356,6 @@ public:
         if (Stage() != ShaderType::Pixel) return Unsupported("IPA outside a pixel shader");
         const bool indexed = insn_.Bit(38);
         const u32 mode = insn_.Bits(54, 2), sample = insn_.Bits(52, 2);
-        if (mode == 3) return Unsupported("IPA.SC mode");
         if (sample == 3) return Unsupported("IPA sample mode 3");
         if (!indexed && (insn_.Bits(47, 3) != 7 || insn_.Bit(50))) return Unsupported("IPA with a predicate operand other than PT");
         if (indexed && sample == 2) return Unsupported("indexed IPA at an offset");
@@ -1367,7 +1363,7 @@ public:
         u32 v;
         if (indexed) { // ra + the offset in bits 28..37: one of the declared inputs (AL2P)
             std::vector<u32> from;
-            for (u32 s = 0; s < 32; ++s) for (u32 c = 0; c < 4; ++c) if (hdr_->pixel_input_mode[s][c] != PixelImap::Unused) from.push_back(0x80 + 16 * s + 4 * c);
+            for (u32 s = 0; s < kVaryingSlots; ++s) for (u32 c = 0; c < 4; ++c) if (hdr_->pixel_input_mode[s][c] != PixelImap::Unused) from.push_back(0x80 + 16 * s + 4 * c);
             const u32 a = U(Opcode::IAdd, {RegAt(insn_.ra, 0), ImmU(insn_.Bits(28, 10))});
             v = F(IndexedLoad(from, a, [&](u32 at) { return PixelInput(at, mode, sample, offset).value_or(ImmU(0)); }));
         } else {

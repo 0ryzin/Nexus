@@ -8,12 +8,13 @@
 #include <vector>
 
 #include "common/types.h"
+#include "gpu/shader/shader_header.h"
 
 namespace nexus::gpu::shader {
 
 // The geometry program, header and code, in the guest's own machine language, so that it is compiled and kept as any
 // other. components: the generic outputs of the program before (CompiledShader::generic_outputs); flat: those that the
 // pixel program does not interpolate, which come from the first vertex or the last.
-std::vector<u8> FillRectangleProgram(const std::array<u32, 4>& components, const std::array<u32, 4>& flat, bool provoking_last);
+std::vector<u8> FillRectangleProgram(const std::array<u32, kVaryingWords>& components, const std::array<u32, kVaryingWords>& flat, bool provoking_last);
 
 } // namespace nexus::gpu::shader

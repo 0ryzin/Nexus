@@ -457,7 +457,13 @@ int main() {
       CHECK(p.Translated() && p.color_reg[0][0] == 0 && p.color_reg[0][1] == 1 && p.color_reg[0][2] == -1 && p.color_reg[1][1] == -1 && p.color_reg[1][2] == 6 && p.color_reg[1][3] == 7, "partial component masks"); if (p.Translated()) Spirv("partial_colours", p, SpirvStage::Fragment); }
     { Asm a; a.Exit(); Header h = VertexHeader(0, 0, false); h.Set(10, 4, 4); h.Set(96 + 24, 4, 7); /* geometry, triangle strip, no vertex count */ CHECK(Refused(Build(a, h), "no output vertices"), "geometry stage without a vertex count"); }
     { Asm a; a.Exit(); Header h = VertexHeader(0, 0, false); h.Set(10, 4, 2); CHECK(Refused(Build(a, h), "no output vertices"), "tessellation control without output vertices"); }
-    { Asm a; a.Emit(Ipa(0, 0x80, 3)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(2, 1)), "IPA.SC"), "ipa sc"); }
+    { // SC, as the state says: with perspective already in it, not divided by w
+        Asm a; a.Emit(Ipa(0, 0x80, 3)); a.Exit();
+        const ir::Program p = Build(a, PixelHeader(2, 1));
+        ir::ThreadState s;
+        s.input = [](u32 addr, u32) { return addr == 0x80 ? B(6.0f) : B(0.5f); };
+        CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit && s.r[0] == B(6.0f), "ipa sc");
+    }
     { Asm a; a.Emit(Ipa(0, 0x80, 0)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(0, 1)), "does not declare"), "ipa undeclared"); }
     { // indexed attributes: r5 = AL2P(r4 + 0x90), then ALD.64 a[r5 + 8] and AST.64 a[r5 - 0x10]
         auto al2p = [](u32 rd, u32 ra, u32 off) { return Top(0xefa0) | rd | (u64{ra} << 8) | (u64{off & 0x7FF} << 20) | (u64{7} << 44) | PT; };

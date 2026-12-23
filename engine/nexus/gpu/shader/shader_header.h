@@ -18,6 +18,15 @@ enum class OutputTopology : u8 { None = 0, PointList = 1, LineStrip = 6, Triangl
 // How a pixel shader input is interpolated.
 enum class PixelImap : u8 { Unused = 0, Constant = 1, Perspective = 2, ScreenLinear = 3 };
 
+// What programs pass to each other: the generic attributes and OpenGL's older fixed ones, colours (0x280: front, front
+// specular, back, back specular), fog (0x2E8) and ten texture coordinates (0x300). A component has the number
+// (address - 0x80) / 4. In Vulkan the fixed ones take the last locations, which such programs leave free.
+constexpr u32 kVaryingSlots = 50, kVaryingWords = 7; // 50 x 4 components, a bit each
+constexpr bool GenericAttribute(u32 a) { return a >= 0x80 && a < 0x280; }
+constexpr bool FixedAttribute(u32 a) { return (a >= 0x280 && a < 0x2C0) || (a & ~3u) == 0x2E8 || (a >= 0x300 && a < 0x3A0); }
+constexpr bool Varying(u32 a) { return GenericAttribute(a) || FixedAttribute(a); }
+constexpr u32 VaryingLocation(u32 a) { return a < 0x280 ? (a - 0x80) / 16 : a < 0x2C0 ? 21 - (a - 0x280) / 16 : a < 0x300 ? 17 : 31 - (a - 0x300) / 16; }
+
 struct ShaderHeader {
     static constexpr u32 kSize = 80;
     std::array<u32, 20> words{};
@@ -38,7 +47,7 @@ struct ShaderHeader {
     // component mask per vector (bit 0 = x ... bit 3 = w). For pixel shaders, each input component
     // also has an interpolation mode.
     std::array<u8, 32> input_generic{}, output_generic{};
-    std::array<std::array<PixelImap, 4>, 32> pixel_input_mode{};
+    std::array<std::array<PixelImap, 4>, kVaryingSlots> pixel_input_mode{}; // by (address - 0x80) / 16
     u8 input_system_b = 0, output_system_b = 0;   // primitive id, layer, viewport, point size, position x..w
     u16 input_system_c = 0, output_system_c = 0;  // clip distances, point sprite, fog, tess coord, instance/vertex id
     u32 input_system_a = 0, output_system_a = 0;  // tessellation factors (bits 4..9 of the 24-bit field)

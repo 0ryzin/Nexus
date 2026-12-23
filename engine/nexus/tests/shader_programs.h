@@ -118,6 +118,36 @@ inline std::vector<unsigned char> VertexClip() {
     a.Exit();
     return Bytes(h, a);
 }
+// OpenGL's fixed attributes. Vertex program: position = attribute 0, the front colour (0x280) = attribute 1, texture
+// coordinate 3 (0x330) = attribute 1 the other way round, fog = its x.
+inline std::vector<unsigned char> VertexFixed() {
+    Header h;
+    h.Set(0, 5, 1); h.Set(5, 5, 3); h.Set(10, 4, 1);
+    h.Set(192, 4, 0xF); h.Set(196, 4, 0xF); h.Set(428, 4, 0xF); h.Set(560, 4, 0xF); h.Set(576 + 10, 1, 1); h.Set(592 + 12, 4, 0xF);
+    shader_asm::Asm a;
+    a.Emit(Ald(0, 0x80, 4));
+    a.Emit(Ald(4, 0x90, 4));
+    a.Emit(Ast(0, 0x70, 4));
+    a.Emit(Ast(4, 0x280, 4));
+    for (u32 c = 0; c < 4; ++c) a.Emit(Ast(4 + c, 0x330 + 4 * (3 - c), 1));
+    a.Emit(Ast(4, 0x2E8, 1));
+    a.Exit();
+    return Bytes(h, a);
+}
+// Pixel program: the colour's x and y (as the state says: IPA.SC), texture coordinate 3's y (attribute 1's z), and the fog.
+inline std::vector<unsigned char> PixelFixed() {
+    Header h;
+    h.Set(0, 5, 2); h.Set(5, 5, 3); h.Set(10, 4, 5);
+    h.Set(448, 4, 2 | 2 << 2); h.Set(464 + 10, 1, 1); h.Set(480 + 2 * 13, 2, 2);
+    h.Set(576, 4, 0xF);
+    shader_asm::Asm a;
+    a.Emit(Ipa(0, 0x280, 3));
+    a.Emit(Ipa(1, 0x284, 3));
+    a.Emit(Ipa(2, 0x334, 0));
+    a.Emit(Ipa(3, 0x2E8, 0));
+    a.Exit();
+    return Bytes(h, a);
+}
 // Pixel program: colour 0 = input 0, not interpolated: the provoking vertex's values as they are.
 inline std::vector<unsigned char> PixelFlat() {
     Header h;

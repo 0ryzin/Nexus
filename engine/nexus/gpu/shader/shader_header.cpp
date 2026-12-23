@@ -81,6 +81,9 @@ std::string ParseShaderHeader(const u32* w, ShaderHeader& h) {
             h.input_generic[i] = mask;
         }
         h.input_system_c = static_cast<u16>(h.Bits(464, 16));
+        for (u32 c = 0; c < 8; ++c) h.pixel_input_mode[32 + c / 4][c % 4] = static_cast<PixelImap>(h.Bits(448 + 2 * c, 2)); // ImapColor
+        for (u32 c = 0; c < 40; ++c) h.pixel_input_mode[40 + c / 4][c % 4] = static_cast<PixelImap>(h.Bits(480 + 2 * c, 2)); // ImapFixedFncTexture
+        if (h.input_system_c >> 10 & 1) h.pixel_input_mode[38][2] = PixelImap::Perspective; // fog
         for (u32 t = 0; t < 8; ++t) h.omap_target[t] = static_cast<u8>(h.Bits(576 + 4 * t, 4));
         h.omap_sample_mask = h.Bits(608, 1);
         h.omap_depth = h.Bits(609, 1);

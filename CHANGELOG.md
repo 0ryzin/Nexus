@@ -23,6 +23,13 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   stopping it. Found by reading; checked with test programs only.
 - **Games packed with newer development kits, and games delivered together with an update,** can be opened by NEXUS's own engine.
   Checked with made-up archives.
+- **The first whole game runs on NEXUS's own engine: Quake** (an open-source version with the free data of LibreQuake), and with it the
+  homebrew menu. Checked by an automatic test on a software renderer; nobody has played it yet. Homebrew programs now find their own
+  folder and files (`sdmc/switch/<name>/` in the engine's folder) and can start one another. Programs that use OpenGL's older colours
+  and texture coordinates draw.
+- **Reports of a crash say where in the program it was called from.**
+- **Programs that deal with their own crashes can do so on NEXUS's own engine**, and the question whether a debugger watches is answered
+  as on the console instead of with an error.
 - **Tessellated surfaces are drawn on NEXUS's own engine**; nothing of them was visible before. Text drawn by deko3d's console is
   whole instead of half squares. Checked on a software renderer.
 - **OpenGL, deko3d and SDL2 homebrew draws on NEXUS's own engine.** All 3D example programs of the usual toolkit stopped before, and

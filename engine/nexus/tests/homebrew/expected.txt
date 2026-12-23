@@ -1,6 +1,6 @@
 # switch-examples programs that do not end normally on NEXUS (run_examples.py)
-# it crashes on purpose; user exception handlers are not implemented
-exception-handler data abort
+# it crashes on purpose; its own handler writes the registers to a file and ends with svcBreak
+exception-handler svcBreak (reason 0x0, 0x0, 0x0); before that, handled by the program itself: data abort
 # the console's video recorder is missing
 graphics/simplegfx_moviemaker IApplicationFunctions command 1000
 # local wireless (lp2p:app) is missing; the program then uses a session that it never opened, and waits for ever
