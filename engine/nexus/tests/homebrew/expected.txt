@@ -1,7 +1,7 @@
 # switch-examples programs that do not end normally on NEXUS (run_examples.py)
 # it crashes on purpose; user exception handlers are not implemented
 exception-handler data abort
-# it waits for a fifth thread that it did not make
-misc/barrier deadlock
 # the console's video recorder is missing
 graphics/simplegfx_moviemaker IApplicationFunctions command 1000
+# local wireless (lp2p:app) is missing; the program then uses a session that it never opened, and waits for ever
+network/lp2p every thread is waiting

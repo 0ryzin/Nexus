@@ -453,10 +453,15 @@ void TextureTypes(Gpu& gpu, shader::StageInterface& iface, const shader::Compile
 
 class Maxwell3D final : public Engine {
 public:
-    // What a new channel's registers hold is not documented, and drivers count on some of it. Two sources: what
-    // deko3d (tested on the hardware) draws correctly without ever writing, and the values that games were found to
-    // count on, as the Lichii engine starts with (docs/stage2/RENDERER.md, "Start values"). Everything else is zero.
+    // Drivers count on what a new channel's registers hold: Mesa never says, for one, that a pixel program's constants
+    // are group 4. Three sources: the list the Linux driver starts these chips with (start_values.inc); and, before
+    // it, what deko3d (tested on the hardware) draws correctly without ever writing and what games were found to count
+    // on, as the Lichii engine starts with (docs/stage2/RENDERER.md, "Start values"). Everything else is zero.
     Maxwell3D() {
+        static constexpr struct { u32 method, count, stride, value; } kStart[] = {
+#include "gpu/start_values.inc"
+        };
+        for (const auto& s : kStart) for (u32 k = 0; k < s.count; ++k) regs_[(s.method + k * s.stride) / 4] = shadow_[(s.method + k * s.stride) / 4] = s.value;
         const auto start = [this](u32 m, u32 v) { regs_[m / 4] = shadow_[m / 4] = v; };
         const auto each = [&](u32 m, u32 stride, u32 n, u32 v) { for (u32 k = 0; k < n; ++k) start(m + k * stride, v); };
         constexpr u32 one = 0x3F800000; // 1.0f

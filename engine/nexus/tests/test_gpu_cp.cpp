@@ -153,9 +153,13 @@ void HostMethods() {
     e.Inc(1, 0x200, {1});
     CHECK(!e.Submit(e.ch, gap) && gap.find("no object bound") != std::string::npos, "method on an unbound subchannel: channel error");
     Rig e2;
-    e2.ch.classes = {0xB197};
+    e2.ch.classes = {};
     e2.Inc(0, 0x000, {0xB0B5});
-    CHECK(!e2.Submit(e2.ch, gap) && gap.find("did not allocate") != std::string::npos, "SET_OBJECT of an unallocated class: channel error");
+    CHECK(!e2.Submit(e2.ch, gap) && gap.find("allocated none") != std::string::npos, "SET_OBJECT without a graphics context: channel error");
+    Rig e5;
+    e5.ch.classes = {0xB197};
+    for (u32 k = 0; const u32 cls : {0xB197u, 0xB1C0u, 0xA140u, 0x902Du, 0xB0B5u}) e5.Inc(k++, 0x000, {cls});
+    CHECK(e5.Submit(e5.ch, gap), "with the 3D class allocated, every class can be bound (as libnx and Mesa do): %s", gap.c_str());
     Rig e3;
     e3.Entry();
     e3.entries.back().raw = (u64{0x2000} | (0x02ull << 32)) | (u64{4} << 42); // 4 words at an unmapped address
@@ -346,7 +350,7 @@ void ThreeD() {
     d.Inc(0, 0x1618, {4}); // BEGIN
     d.Inc(0, 0xD78, {3});  // DRAW_VERTEX_ARRAY
     d.Inc(0, 0x1614, {0}); // END
-    CHECK(!d.Submit(d.ch, gap) && gap.find("draw without a vertex program") != std::string::npos, "draw without programs: gap (%s)", gap.c_str());
+    CHECK(!d.Submit(d.ch, gap) && gap.find("vertex program at 0x0: unmapped") != std::string::npos, "draw without programs: gap (%s)", gap.c_str()); // (the stage starts enabled)
     Rig k;
     k.Inc(0, 0x000, {0xB1C0});
     k.Inc(0, 0x2BC, {1}); // SEND_SIGNALING_PCAS_B (launch)
