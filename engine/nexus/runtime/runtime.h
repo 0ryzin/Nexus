@@ -36,6 +36,7 @@ struct LaunchOptions {
     // For a program another one started (Runtime::LeaveTo): that one's index, and what it left (am's user channel).
     i32 previous_program = -1;
     std::vector<std::vector<u8>> user_channel;
+    std::string homebrew_arguments; // the command line of an NRO that another one started ("": its own path only)
     // Controller input for the connected npad (see horizon::HostConfig::input).
     std::function<void(u64& buttons, i32 sticks[4])> input;
 };
@@ -79,6 +80,8 @@ public:
     // It runs in a Runtime of its own, made with options that LeaveTo() has filled in.
     i32 next_program() const { return cfg_->next_program; }
     void LeaveTo(LaunchOptions& next) const;
+    // Likewise for homebrew: the NRO file on this computer that it asked its loader to start next; "": none.
+    std::string next_homebrew(std::string* arguments = nullptr) const;
     kernel::RunResult Run(u64 max_instructions) { return kernel_->Run(max_instructions); }
 
     // Process layout NEXUS uses for programs without NPDM metadata (NRO). See KERNEL.md section 4.
@@ -92,7 +95,10 @@ public:
 
 private:
     std::string LoadModules(const std::map<std::string, std::vector<u8>>& files, const loader::Npdm& npdm, const std::string& name);
+    std::string HomebrewEnvironment(kernel::Thread& t, kernel::Handle main_thread, u64 at, std::span<const u8> file, const std::string& name);
     std::string StartMainThread(u64 entry, u64 stack_size, i32 priority, i32 core);
+    std::string homebrew_arguments_;
+    u64 homebrew_settings_ = 0; // (HomebrewEnvironment's page)
     std::unique_ptr<kernel::Kernel> kernel_;
     std::shared_ptr<kernel::Process> process_;
     fs::StoragePtr romfs_;
