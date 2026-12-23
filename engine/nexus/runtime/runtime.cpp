@@ -140,6 +140,7 @@ std::string Runtime::LoadNro(std::span<const u8> file, const std::string& name, 
     if (kernel::Result r = k.CreateThread(p, base, 0, stack_base + kMainStackSize, kMainThreadPriority, 0, &t, &h); !r.ok())
         return "creating the main thread failed";
     t->context.x[1] = h;
+    p.entry = base;
     k.StartThread(*t);
     k.Trace("loader: " + name + " loaded at 0x" + [](u64 v) { char b[20]; std::snprintf(b, sizeof b, "%llx", (unsigned long long)v); return std::string(b); }(base) +
             " (text " + std::to_string(nro.text_size) + ", ro " + std::to_string(nro.ro_size) + ", data " +
@@ -165,6 +166,7 @@ std::string Runtime::StartMainThread(u64 entry, u64 stack_size, i32 priority, i3
     kernel::Handle h = 0;
     if (kernel::Result r = k.CreateThread(p, entry, 0, sp, priority, core, &t, &h); !r.ok()) return "creating the main thread failed";
     t->context.x[1] = h;
+    p.entry = entry;
     k.StartThread(*t);
     return "";
 }
