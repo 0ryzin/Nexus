@@ -102,7 +102,7 @@ process, and that fits the same split. One step of a core:
 |---|---|---|
 | `Svc` | `SVC #imm` (PC already after it) | Capability check (the SVC must be allowed by the process's NPDM), then `SvcTable::Dispatch` |
 | `SliceEnd` | budget used | Preemption point: back to the scheduler |
-| `DataAbort`, `InstructionAbort` | `HaltInfo::addr/access/fault` | On hardware this is a user exception. Horizon either delivers it to the process's exception handler (when the process has one) or terminates the process. NEXUS implements this delivery when `svcReturnFromException` is implemented; until then the process is stopped with the faulting address and access in the diagnostic |
+| `DataAbort`, `InstructionAbort` | `HaltInfo::addr/access/fault` | The program's own exception handler: its entry point is run again with the kind of fault in X0 and a record in the process local region in X1; `svcReturnFromException` puts back what the record then holds, or ends the program (`Kernel::EnterUserException`, since 23 Dec 2026). One thread at a time. A second fault in the handler ends the program; the report names the first fault too |
 | `UndefinedInstruction` | `UDF`, invalid encodings | As for aborts: a guest exception |
 | `Breakpoint` | `BRK` | Debugger if attached, otherwise a guest exception |
 | `NotImplementedInstruction` | an instruction NEXUS does not implement | **Not a guest event.** Stop the process and report the instruction (`HaltInfo::what`). Never skipped |
