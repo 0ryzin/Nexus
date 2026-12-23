@@ -1,0 +1,81 @@
+# The renderer's own tests under Khronos' validation layer, with synchronisation validation: what NEXUS does that Vulkan
+# does not allow. A software driver forgives much of that; a graphics card's driver need not.
+name: nexus-vulkan-check
+
+on:
+  push:
+    branches: [engine-dev, "homebrew-3d-*"]
+    paths: ["engine/nexus/gpu/**", "engine/nexus/tests/test_vk*", ".github/workflows/nexus-vulkan-check.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexus-vulkan-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validation:
+    name: Vulkan validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build cmake libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers libxcb1-dev xvfb xauth lld
+      - name: Build
+        run: |
+          cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target test_vk_device test_vk_renderer test_vk_present test_vk_residency
+      - name: Run the tests under the validation layer
+        run: |
+          set +e -uo pipefail
+          export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+          mkdir -p v; bad=0
+          run() { # name, command...
+            local n=$1; shift
+            mkdir -p "v/$n"
+            cat > "v/$n/vk_layer_settings.txt" <<S
+          khronos_validation.debug_action = VK_DBG_LAYER_ACTION_LOG_MSG
+          khronos_validation.report_flags = error
+          khronos_validation.log_filename = $PWD/v/$n.log
+          khronos_validation.enables = VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          khronos_validation.validate_sync = true
+          khronos_validation.enable_message_limit = true
+          khronos_validation.duplicate_message_limit = 4
+          S
+            sed -i 's/^ *//' "v/$n/vk_layer_settings.txt"
+            : > "v/$n.log"
+            VK_LAYER_SETTINGS_PATH="$PWD/v/$n/vk_layer_settings.txt" timeout 1200 "$@" > "v/$n.out" 2>&1; local s=$?
+            local ids; ids=$(grep -oE '(VUID|SYNC-HAZARD|UNASSIGNED)[-A-Za-z0-9_]*' "v/$n.log" | sort | uniq -c | sort -rn)
+            echo "== $n: exit $s, $(tail -1 "v/$n.out")"; echo "$ids"
+            if [ -n "$ids" ]; then
+              bad=1
+              # one message of each kind
+              python3 - "$n" "v/$n.log" <<'P'
+          import re, sys
+          name, text = sys.argv[1], open(sys.argv[2], errors="replace").read()
+          seen = {}
+          for m in re.split(r"(?m)^(?=\S+\((?:ERROR|WARN))|^(?=Validation Error)", text):
+              k = re.search(r"(VUID|SYNC-HAZARD|UNASSIGNED)[-A-Za-z0-9_]*", m)
+              if k and k.group(0) not in seen: seen[k.group(0)] = " ".join(m.split())
+          out = "%d kinds: " % len(seen) + ", ".join(seen)
+          print("::warning title=%s::%s" % (name, out[:3500]))
+          items = [re.sub(r"\(https?://\S+\)", "", v)[:800] for v in seen.values()]
+          for i in range(0, min(len(items), 32), 4): print("::warning title=%s %d::%s" % (name, i, "%0A".join(items[i:i + 4])))
+          P
+            fi
+            [ $s -eq 0 ] || { bad=1; echo "::warning title=$n::exit $s: $(grep -v '^ok' "v/$n.out" | tail -5 | tr '\n' ' ' | cut -c1-1500)"; }
+          }
+          run device build/test_vk_device
+          run renderer build/test_vk_renderer
+          run residency build/test_vk_residency 300 1
+          run residency_thread build/test_vk_residency --thread 300 2
+          NEXUS_REQUIRE_DISPLAY=1 run present xvfb-run -a -s "-screen 0 640x480x24" build/test_vk_present
+          grep -c . v/*.log || true
+          echo "::notice title=summary::$(for f in v/*.log; do echo -n "$(basename $f) $(grep -c 'Validation Error' $f) errors; "; done)"
+          exit $bad
