@@ -10,11 +10,13 @@ result.
 |---|---|---|
 | `sm:` | RegisterClient, GetServiceHandle (CMIF and TIPC) | `ipc_vs_libnx`, guest suite |
 | `csrng` | GenerateRandomBytes | guest suite |
-| `fsp-srv` | 1, 18, 22, 25, 51, 53, 60, 61, 67, 68, 200, 202, 203, 205, 400, 1003-1006, 1008, 1011 | `ipc_vs_libnx` (test_fsp.c) |
+| `fsp-srv` | 1, 18, 22, 25, 27, 32, 34, 51, 53, 57-62, 67-71, 83, 200, 202, 203, 205, 400, 631, 1003-1006, 1008, 1011, 1014, 1016, 1017, 1200 (several saves committed together) | `ipc_vs_libnx` (test_fsp.c) |
 | `fsp-srv` IFileSystem | 0-16 | same |
 | `fsp-srv` IFile | 0-5 | same |
 | `fsp-srv` IDirectory | 0-1 | same |
 | `fsp-srv` IStorage | 0-5 (read-only) | same |
+| `audctl`, `hidbus`, `ectx:aw/w/r`, `notif:a`, `btm:u`, `psm`, `ts`, `arp:r` | `more_services.cpp`: volumes, nothing on the Joy-Con's rail, error context (dropped), alarms (kept, never rung), Bluetooth LE (nothing found), a full battery | test_services.c (ts: none) |
+| `nfc:mf:u` | a console without a reader | test_services.c |
 | `fsp-srv` ISaveDataInfoReader, IDeviceOperator | 0; 0, 200 | same |
 | `appletOE` (am, application side) | proxy 0-4, 11, 20, 1000 and the sub-interface commands listed in `am.cpp` | `ipc_vs_libnx` (test_boot.c) |
 | `apm` | 0, 1; ISession 0, 1 | same |
@@ -147,8 +149,6 @@ connected and nothing is pressed. Touch, mouse, keyboard and debug pad stay empt
   shared memory of command 20, which holds them as offsets to the system tick.
 - **Calendar conversion.** Calendar times are computed with the standard era-based civil-date
   algorithm. The checks include a leap day, weekday and day of the year, and dates before 1970.
-- **Not implemented.** `GetSharedMemoryNativeHandle` (20) is a reported gap: the layout of that
-  shared memory is not publicly documented, and NEXUS does not guess it.
 
 ## Known missing
 
@@ -159,9 +159,8 @@ connected and nothing is pressed. Touch, mouse, keyboard and debug pad stay empt
 | `irs` | every camera reports "unsupported": no controller NEXUS offers has one | test_services.c |
 | `/dev/nvhost-nvdec`, `/dev/nvhost-vic` | films in games: H.264 and VP9, scaling and conversion (VIDEO.md); interlaced films, H.265 and VP8 are reported and not shown | test_video, test_nv.c |
 | `/dev/nvhost-nvjpg` | JPEG by hardware, rare | missing |
-| `hidbus` | ring controller | missing |
-| `ns:*`, `pdm:qry`, `btm:u`, `lp2p:*`, `ec` | rare in games | missing |
-| inline software keyboard | drawn by the game itself | gap |
+| `ns:*`, `pdm:qry`, `lp2p:*`, `ec` | rare in games | missing |
+| `hidbus` | an attached ring controller | reported as not attached |
 | manual audio rendering, audio input | rare | gap |
 | online play, local wireless | needs a network | by design: airplane mode |
 
@@ -184,6 +183,19 @@ A game opens the console's own screens as library applets (`horizon/applets.cpp`
 and error messages go to the front end when it offers dialogs (`HostConfig::dialog`); the game keeps
 running meanwhile. Without a front end, the keyboard answers with its initial text or the player's name.
 The NEXUS application shows both (`nexus_engine_dialog`, INTEGRATION.md).
+
+**The inline keyboard** (since 23 Dec 2026) stays open beside the game, which tells it when to appear and draws its
+picture itself. NEXUS answers its requests, but shows its own keyboard: there is no picture for the game to draw
+(`GetIndirectLayerImageMap` gives the console's "nothing yet"). What the player types arrives as one change of the
+text followed by the confirmation. A game that takes the keyboard away closes the NEXUS dialog too.
+
+## Games of several programs (since 23 Dec 2026)
+
+`ExecuteProgram` starts another program of the application (by its index) or the same one again, with the storages the
+game left in the user channel. The process ends, and whoever runs it (`Session::Run`, `nexus_run`) starts the next
+program in a new `Runtime` with a new renderer; window, controllers, sound and shader cache stay. All programs of an
+application share its saves (`ApplicationOf`) and can read each other's data (`OpenDataStorageByProgramIndex`).
+Checked by `test_engine_game` (a program that starts itself over inside the NEXUS window) and `test_content`.
 
 ## Shared fonts (since 22 Dec 2026)
 

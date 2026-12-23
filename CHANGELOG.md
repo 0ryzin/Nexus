@@ -12,6 +12,9 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   window of their own, after NEXUS's loading screen. NEXUS Home, F11, screenshots and recording keys work
   as with the production engine. Checked with a small test program on Linux; Windows is built but not
   tried yet, and no real game has run.
+- **NEXUS's own engine runs games made of several programs,** which start one another, and games that restart
+  themselves; it stays the same game in the same window. The on-screen keyboard that games show beside the game, more
+  save-data functions and several small console services were added. Checked with test programs only.
 - **NEXUS's own engine can go on past what it does not have.** A new option for testing (Settings, NEXUS Engine; off by
   default) lets a game continue where it would have stopped, and lists by name everything that was left out.
 - **NEXUS's own graphics starts from the state that games expect.** Games rely on settings that the console's graphics

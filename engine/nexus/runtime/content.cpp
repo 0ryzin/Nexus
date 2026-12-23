@@ -109,7 +109,7 @@ std::string OpenPackage(const fs::StoragePtr& file, fs::KeySet& keys, std::vecto
 }
 } // namespace
 
-std::string OpenGame(fs::StoragePtr game, const std::vector<fs::StoragePtr>& extra, fs::KeySet& keys, GameContent& out) {
+std::string OpenGame(fs::StoragePtr game, const std::vector<fs::StoragePtr>& extra, fs::KeySet& keys, GameContent& out, u32 program) {
     std::vector<Archive> all;
     if (std::string e = OpenPackage(game, keys, all, out.notes); !e.empty()) return e;
     const size_t own = all.size();
@@ -122,11 +122,21 @@ std::string OpenGame(fs::StoragePtr game, const std::vector<fs::StoragePtr>& ext
         if (a.nca->content_type() == fs::ContentType::Program && !a.patch && a.nca->section(0).present && (!base || a.nca->program_id() < base->nca->program_id())) base = &a;
     }
     if (!base) return std::any_of(all.begin(), all.begin() + static_cast<long>(own), [](const Archive& a) { return a.patch; }) ? "this file is a game update; open the game itself" : "no program NCA in the package";
-    out.program_id = base->nca->program_id();
-    // its newest update
+    const u64 first = base->nca->program_id();
+    // one of the game's programs, and its newest update
+    auto find = [&](u64 id, const Archive*& plain, const Archive*& newest) {
+        plain = newest = nullptr;
+        for (size_t k = 0; k < all.size(); ++k) {
+            const Archive& a = all[k];
+            if (a.nca->content_type() != fs::ContentType::Program || a.nca->program_id() != id) continue;
+            if (a.patch) { if (!newest || a.version > newest->version) newest = &a; }
+            else if (k < own && a.nca->section(0).present && !plain) plain = &a;
+        }
+        return plain != nullptr;
+    };
     const Archive* update = nullptr;
-    for (const Archive& a : all)
-        if (a.patch && a.nca->content_type() == fs::ContentType::Program && a.nca->program_id() == out.program_id && (!update || a.version > update->version)) update = &a;
+    if (!find(first + program, base, update)) return "the game has no program " + std::to_string(program);
+    out.program_id = first + program;
     auto load = [&](const Archive& a, std::map<std::string, std::vector<u8>>& files, fs::StoragePtr& romfs) -> std::string {
         fs::StoragePtr image;
         if (std::string e = a.nca->OpenFs(0, image, base->nca.get()); !e.empty()) return "program NCA ExeFS: " + e;
@@ -158,10 +168,20 @@ std::string OpenGame(fs::StoragePtr game, const std::vector<fs::StoragePtr>& ext
     if (!update)
         if (std::string e = load(*base, out.exefs, out.romfs); !e.empty()) return e;
     if (!out.romfs && base->nca->section(1).present) base->nca->OpenFs(1, out.romfs);
-    // its control data (the update's first) and its add-ons
-    for (int pass = 0; pass < 2 && out.control.empty(); ++pass)
+    // the data of the game's other programs, which any of them may read
+    for (u64 id = first; id < first + 0x100; ++id) {
+        const Archive *plain, *newest;
+        if (!find(id, plain, newest)) continue;
+        fs::StoragePtr r;
+        if (id == out.program_id) r = out.romfs;
+        else if (!(newest && newest->nca->section(1).present && newest->nca->OpenFs(1, r, plain->nca.get()).empty()) && plain->nca->section(1).present) plain->nca->OpenFs(1, r);
+        out.programs[id] = r;
+    }
+    // its control data (the update's first; a program without its own has the first program's) and its add-ons
+    for (int pass = 0; pass < 4 && out.control.empty(); ++pass)
         for (const Archive& a : all) {
-            if (a.nca->content_type() != fs::ContentType::Control || a.nca->program_id() != out.program_id || a.patch != (pass == 0) || (a.patch && (!update || a.version != update->version))) continue;
+            const bool of_update = pass % 2 == 0;
+            if (a.nca->content_type() != fs::ContentType::Control || a.nca->program_id() != (pass < 2 ? out.program_id : first) || a.patch != of_update || (a.patch && (!update || a.version != update->version))) continue;
             fs::StoragePtr image;
             fs::RomFs r;
             fs::RomFs::File f;

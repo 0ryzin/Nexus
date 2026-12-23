@@ -28,6 +28,9 @@ void nx_dialogs(int on);                         // the front end shows dialogs 
 int nx_dialog(char* text, size_t n);             // the dialog waiting: 0 none, 1 keyboard, 2 error; its text
 void nx_answer(int ok, const char* text);
 int nx_exit_requested(void);
+int nx_next_program(char* left, size_t n);
+void nx_go_on(void);
+int nx_dialog_closed(void);
 
 static int checks, failures;
 #define CHECK(c, ...) do { ++checks; if (!(c)) { ++failures; printf("FAIL %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -338,6 +341,45 @@ static void applets(void) {
     nx_answer(0, "");
     nx_advance_ms(20);
     CHECK(session(&a, 101, &s) == 0 && storage_read(&s, out, sizeof out) && out[0] == 1, "closed: the answer says so");
+    // ---- the keyboard beside the game (inline): requests and replies as libnx's swkbd.c has them ----
+    const struct { u32 id, mode; } beside = {0x11, 1};
+    static u8 calc[4 + 0x4A0];
+    const u32 flags_at = 4 + 8, text_at = 4 + 0x68, size_of = 0x4A0;
+    u64 f = 1 | 0x20;
+    u32 reply[2] = {9, 9};
+    u8 init[8] = {0};
+#define REPLY(st, ty) (session(&a, 104, &s) == 0 && storage_read(&s, out, sizeof out) >= 8 && (memcpy(reply, out, 8), reply[0] == (st) && reply[1] == (ty)))
+    nx_dialogs(1);
+    CHECK(serviceDispatchIn(&creator, 0, beside, .out_num_objects = 1, .out_objects = &a) == 0 && push(&a, 100, common, 32) && push(&a, 100, init, 8) && event(&a, 106, &inter) == 0 && serviceDispatch(&a, 10) == 0 && serviceDispatch(&a, 104) == RES(128, 2), "inline keyboard started");
+    memset(calc, 0, sizeof calc);
+    calc[0] = 0xA;
+    memcpy(calc + 8, &size_of, 2);
+    memcpy(calc + flags_at, &f, 8);
+    calc[4 + 0x45C] = 1; // UTF-8
+    CHECK(push(&a, 103, calc, sizeof calc) && nx_event_signaled(inter) && REPLY(1, 0) && !nx_event_signaled(inter), "initialized (%u %u)", reply[0], reply[1]);
+    f = 8 | 4;
+    memcpy(calc + flags_at, &f, 8);
+    utf16(calc + text_at, "Ship");
+    const s32 most = 10, least = -1;
+    memcpy(calc + 4 + 0x20 + 0x20, &most, 4);
+    memcpy(calc + 4 + 0x20 + 0x24, &least, 4);
+    CHECK(push(&a, 103, calc, sizeof calc) && REPLY(2, 1) && REPLY(3, 1) && nx_dialog(text, sizeof text) == 1 && !strcmp(text, "|Ship|10"), "it appears, with the game's text (%s)", text);
+    nx_answer(1, "Ships \xC3\xA9");
+    nx_advance_ms(20);
+    s32 num[4];
+    CHECK(REPLY(3, 7) && !strcmp((char*)out + 8, "Ships \xC3\xA9") && (memcpy(num, out + 8 + 0x7D4, 16), num[0] == 7 && num[1] == -1 && num[3] == 7), "ChangedString (%d)", num[0]);
+    CHECK(REPLY(4, 9) && !strcmp((char*)out + 8, "Ships \xC3\xA9") && REPLY(1, 1) && !nx_event_signaled(inter), "DecidedEnter, then hidden");
+    f = 4;
+    memcpy(calc + flags_at, &f, 8);
+    CHECK(push(&a, 103, calc, sizeof calc) && REPLY(2, 1) && REPLY(3, 1), "again");
+    f = 0x80;
+    memcpy(calc + flags_at, &f, 8);
+    CHECK(push(&a, 103, calc, sizeof calc) && REPLY(4, 1) && REPLY(1, 1) && nx_dialog_closed(), "and taken away by the game");
+    nx_answer(1, "late");
+    nx_advance_ms(20);
+    CHECK(serviceDispatch(&a, 104) == RES(128, 2) && event(&a, 0, &state) == 0 && !nx_event_signaled(state), "a late answer goes nowhere");
+    const u32 finalize = 4;
+    CHECK(push(&a, 103, &finalize, 4) && nx_event_signaled(state) && serviceDispatch(&a, 30) == 0, "Finalize");
     // ---- an application's error message ----
     memset(b, 0, sizeof b);
     b[0] = 2;
@@ -355,6 +397,23 @@ static void applets(void) {
     const u32 channel = 1;
     CHECK(serviceDispatchIn(&functions, 1, channel, .out_num_objects = 1, .out_objects = &s) == RES(128, 2), "an empty user channel");
     CHECK(storage(&s, "parcel", 7) && serviceDispatch(&functions, 122, .in_num_objects = 1, .in_objects = { &s }) == 0 && serviceDispatchIn(&functions, 1, channel, .out_num_objects = 1, .out_objects = &s) == 0 && storage_read(&s, text, 7) == 7 && !strcmp(text, "parcel"), "and one with a storage");
+    // a program of a game starts another one of it, which finds what was left for it
+    s32 before = 0;
+    CHECK(serviceDispatchOut(&functions, 123, before) == 0 && before == -1 && nx_next_program(0, 0) == -1, "started by no other program");
+    const struct { u32 kind, pad; u64 value; } other = {0, 0, 3}, far = {0, 0, 0x1000};
+    CHECK(storage(&s, "first", 6) && serviceDispatch(&functions, 122, .in_num_objects = 1, .in_objects = { &s }) == 0 && storage(&s, "second", 7) && serviceDispatch(&functions, 122, .in_num_objects = 1, .in_objects = { &s }) == 0, "two storages");
+    CHECK(serviceDispatchIn(&functions, 120, far) == GAP && !nx_exit_requested(), "ExecuteProgram: no such program");
+    CHECK(serviceDispatchIn(&functions, 120, other) == 0 && nx_exit_requested() && nx_next_program(text, sizeof text) == 3 && !strcmp(text, "second"), "ExecuteProgram ends this one (%s)", text);
+    nx_go_on();
+    // the system's buttons: free to take, once
+    Service common_state, lock;
+    u8 got = 9;
+    const u8 with = 1;
+    Handle freed = 0;
+    CHECK(session(&proxy, 0, &common_state) == 0 && session(&common_state, 30, &lock) == 0, "GetHomeButtonReaderLockAccessor");
+    CHECK(serviceDispatchInOut(&lock, 1, with, got, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &freed) == 0 && got == 1 && freed && serviceDispatchOut(&lock, 4, got) == 0 && got == 1, "TryLock");
+    const u8 without = 0;
+    CHECK(serviceDispatchInOut(&lock, 1, without, got) == 0 && got == 0 && serviceDispatch(&lock, 2) == 0 && serviceDispatchOut(&lock, 4, got) == 0 && got == 0, "held, then freed");
     CHECK(!nx_exit_requested() && serviceDispatch(&self, 0) == 0 && nx_exit_requested(), "Exit ends the program");
 }
 
@@ -456,6 +515,44 @@ static void mii_and_irs(void) {
     serviceClose(&db); serviceClose(&st); serviceClose(&irs);
 }
 
+static void smaller_services(void) {
+    Service s, o;
+    s32 v = -1, w = -1;
+    u8 b = 9;
+    u32 n = 9;
+    const struct { u32 target; s32 volume; } set = {1, 9}, loud = {1, 99};
+    const u32 one = 1, two = 2;
+    CHECK(get("audctl", &s) == 0 && serviceDispatchInOut(&s, 0, two, v) == 0 && v == 15 && serviceDispatchIn(&s, 1, set) == 0 && serviceDispatchInOut(&s, 0, one, v) == 0 && v == 9, "audctl: volumes (%d)", v);
+    CHECK(serviceDispatchIn(&s, 1, loud) == 0 && serviceDispatchInOut(&s, 0, one, v) == 0 && v == 15 && serviceDispatchOut(&s, 2, v) == 0 && v == 0 && serviceDispatchOut(&s, 3, w) == 0 && w == 15, "within their range");
+    const struct { u32 mute, target; } mute = {1, 1};
+    CHECK(serviceDispatchIn(&s, 5, mute) == 0 && serviceDispatchInOut(&s, 4, one, b) == 0 && b == 1 && serviceDispatchInOut(&s, 4, two, b) == 0 && b == 0, "mute");
+    const struct { u32 npad, pad; u64 bus, aruid; } bus = {0, 0, 1, 0};
+    struct { u8 flag, pad[7]; u64 handle; } rail = {9, {0}, 9};
+    CHECK(get("hidbus", &s) == 0 && serviceDispatchInOut(&s, 1, bus, rail) == 0 && !rail.flag && !rail.handle, "hidbus: nothing on the rail");
+    // ---- an alarm: set, listed, changed, gone ----
+    u8 alarm[0x40] = {0}, back[0x80];
+    alarm[0x20] = 0x34;
+    alarm[0x30] = 7;
+    nx_write(gaddr(0), alarm, sizeof alarm);
+    nx_write(gaddr(0x100), "to do", 6);
+    u16 id = 0;
+    CHECK(get("notif:a", &s) == 0 && serviceDispatchOut(&s, 500, id, .buffer_attrs = { INMAP, INMAP }, .buffers = { { gbuf(0), 0x40 }, { gbuf(0x100), 6 } }) == 0 && id == 1, "RegisterAlarmSetting");
+    CHECK(serviceDispatchOut(&s, 520, v, .buffer_attrs = { OUTMAP }, .buffers = { { gbuf(0x200), sizeof back } }) == 0 && v == 1, "ListAlarmSettings");
+    nx_read(gaddr(0x200), back, 0x40);
+    CHECK(back[0] == 1 && back[0x20] == 0x34 && back[0x30] == 7, "as it was set");
+    CHECK(serviceDispatchInOut(&s, 530, id, n, .buffer_attrs = { OUTMAP }, .buffers = { { gbuf(0x200), 0x80 } }) == 0 && n == 6, "LoadApplicationParameter");
+    nx_read(gaddr(0x200), back, 6);
+    CHECK(!memcmp(back, "to do", 6) && serviceDispatchIn(&s, 540, id) == 0 && serviceDispatchOut(&s, 520, v, .buffer_attrs = { OUTMAP }, .buffers = { { gbuf(0x200), sizeof back } }) == 0 && v == 0, "and deleted");
+    Handle h = 0;
+    CHECK(get("btm:u", &s) == 0 && session(&s, 0, &o) == 0 && serviceDispatchOut(&o, 0, b, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &h) == 0 && b == 1 && h && !nx_event_signaled(h), "btm:u: a scan that finds nothing");
+    CHECK(get("psm", &s) == 0 && out32(&s, 0, &n) == 0 && n == 100 && session(&s, 7, &o) == 0 && event(&o, 0, &h) == 0, "psm: a full battery");
+    CHECK(get("ectx:aw", &s) == 0 && session(&s, 0, &o) == 0 && serviceDispatchInOut(&o, 0, one, n) == 0 && n == 0, "ectx:aw");
+    const u64 other = 0x0100000000009999;
+    struct { u64 id; u32 version; u8 base, update; u16 pad; } launch;
+    CHECK(get("arp:r", &s) == 0 && serviceDispatchInOut(&s, 1, other, launch) != 0, "arp:r: a program that does not run");
+    CHECK(get("nfc:mf:u", &s) == 0 && session(&s, 0, &o) == 0 && serviceDispatch(&o, 0) == 0 && out32(&o, 10, &n) == 0 && n == 1, "nfc:mf:u");
+}
+
 int nx_service_tests(void) {
     tipcCreate(&g_sm, nx_connect_sm());
     tipcDispatch(&g_sm, 0, .in_send_pid = true);
@@ -466,6 +563,7 @@ int nx_service_tests(void) {
     system_services();
     applets();
     mii_and_irs();
+    smaller_services();
     printf("services: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

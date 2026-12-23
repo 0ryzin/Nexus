@@ -32,6 +32,9 @@ struct LaunchOptions {
     gpu::Renderer* renderer = nullptr;                          // where draws go (none: draws stop with a gap)
     std::function<void(const horizon::PresentedFrame&)> present; // each frame the display shows
     std::shared_ptr<audio::AudioCore> audio;                     // where guest audio goes (none: audio outputs are gaps)
+    // For a program another one started (Runtime::LeaveTo): that one's index, and what it left (am's user channel).
+    i32 previous_program = -1;
+    std::vector<std::vector<u8>> user_channel;
     // Controller input for the connected npad (see horizon::HostConfig::input).
     std::function<void(u64& buttons, i32 sticks[4])> input;
 };
@@ -56,8 +59,8 @@ public:
     // are added to `keys`; the program NCA is the one launched) or an XCI (its secure partition).
     // The program's ExeFS (section 0) goes through LoadExeFs; its RomFS (section 1), if any, is
     // kept for the file-system services (romfs()). "" on success.
-    // `extra`: the game's updates and add-ons (runtime/content.h).
-    std::string LoadContent(fs::StoragePtr file, fs::KeySet& keys, const std::string& name, const std::vector<fs::StoragePtr>& extra = {});
+    // `extra`: the game's updates and add-ons (runtime/content.h); `program`: which of a game's programs.
+    std::string LoadContent(fs::StoragePtr file, fs::KeySet& keys, const std::string& name, const std::vector<fs::StoragePtr>& extra = {}, u32 program = 0);
     // The user's installed firmware, for the shared fonts, system data and the system version; before a
     // game is started. The number of archives that could be opened.
     size_t UseFirmware(const std::string& registered_folder, const fs::KeySet& keys);
@@ -66,6 +69,10 @@ public:
     // Files given to LoadContent that could not be used, and why.
     const std::vector<std::string>& notes() const { return notes_; }
     fs::StoragePtr romfs() const { return romfs_; }
+    // Once the program has ended: the one it asked to be started next (am ExecuteProgram), by its index; -1: none.
+    // It runs in a Runtime of its own, made with options that LeaveTo() has filled in.
+    i32 next_program() const { return cfg_->next_program; }
+    void LeaveTo(LaunchOptions& next) const;
     kernel::RunResult Run(u64 max_instructions) { return kernel_->Run(max_instructions); }
 
     // Process layout NEXUS uses for programs without NPDM metadata (NRO). See KERNEL.md section 4.
@@ -81,7 +88,7 @@ private:
     std::shared_ptr<kernel::Process> process_;
     fs::StoragePtr romfs_;
     std::shared_ptr<horizon::HostConfig> cfg_;
-    std::map<u64, fs::StoragePtr> add_ons_;
+    std::map<u64, fs::StoragePtr> add_ons_, programs_;
     Firmware firmware_;
     std::vector<std::string> notes_;
 };

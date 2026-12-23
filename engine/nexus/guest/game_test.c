@@ -4,7 +4,8 @@
 // binder.c, unmodified), then draws one picture per display refresh with the CPU. The picture's colour
 // shows what it sees: blue, green while A is held, red while the screen is touched, white while the
 // controller is gone; a black square follows the left stick. A also vibrates the controller. Y asks for a name
-// with the console's keyboard (yellow after "Zo\u00EB", grey after it was closed), L shows an error message. Plus ends it.
+// with the console's keyboard (yellow after "Zo\u00EB", grey after it was closed), L shows an error message. Minus starts it over
+// (ExecuteProgram) with a word for itself: it is then orange. Plus ends it.
 // tests/test_engine_game.cpp runs it through the NEXUS application's interface.
 #include <string.h>
 
@@ -196,6 +197,7 @@ static u32 KeyboardColour(Service* applet) { // from its answer
     static const u8 zoe[] = { 'Z', 0, 'o', 0, 0xEB, 0, 0, 0 };
     return memcmp(text + 4, zoe, sizeof zoe) ? 0xFF000080 : 0xFF20C0C0;
 }
+static Service functions;
 static void OpenApplets(void) {
     Service oe, proxy;
     const u64 pid = 0;
@@ -203,6 +205,7 @@ static void OpenApplets(void) {
     Need(serviceConvertToDomain(&oe), "appletOE domain");
     Need(serviceDispatchIn(&oe, 0, pid, .in_send_pid = true, .in_num_handles = 1, .in_handles = { 0xFFFF8001 }, .out_num_objects = 1, .out_objects = &proxy), "application proxy");
     Need(OBJ(&proxy, 11, &creator), "library applet creator");
+    Need(OBJ(&proxy, 20, &functions), "application functions");
     static const char title[] = "Your name";
     for (u32 i = 0; i < sizeof title; ++i) swkbd[0x24 + 2 * i] = (u8)title[i];
     swkbd[0x3AC] = 8; // at most, at least
@@ -210,6 +213,30 @@ static void OpenApplets(void) {
     error_message[0] = 2;
     error_message[8] = 42;
     memcpy(error_message + 0x14, "The boat sank.", 15);
+}
+
+static int WordFromBefore(void) { // what the program left for itself when it asked to be started over
+    Service st, acc;
+    const u32 channel = 1;
+    const s64 off = 0;
+    char word[8] = {0};
+    if (serviceDispatchIn(&functions, 1, channel, .out_num_objects = 1, .out_objects = &st)) return 0;
+    Need(OBJ(&st, 0, &acc), "storage Open");
+    Need(serviceDispatchIn(&acc, 11, off, .buffer_attrs = { SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out }, .buffers = { { word, sizeof word } }), "storage Read");
+    s32 before = -5;
+    Need(serviceDispatchOut(&functions, 123, before), "GetPreviousProgramIndex");
+    return memcmp(word, "again!!", 8) == 0 && before == 0;
+}
+static void StartOver(void) {
+    Service st, acc;
+    const s64 size = 8, off = 0;
+    Need(serviceDispatchIn(&creator, 10, size, .out_num_objects = 1, .out_objects = &st), "CreateStorage");
+    Need(OBJ(&st, 0, &acc), "storage Open");
+    Need(serviceDispatchIn(&acc, 10, off, .buffer_attrs = { SfBufferAttr_HipcAutoSelect | SfBufferAttr_In }, .buffers = { { "again!!", 8 } }), "storage Write");
+    Need(serviceDispatch(&functions, 122, .in_num_objects = 1, .in_objects = { &st }), "UnpopToUserChannel");
+    const struct { u32 kind, pad; u64 value; } self = { 2, 0, 0 };
+    Need(serviceDispatchIn(&functions, 120, self), "ExecuteProgram");
+    for (;;) svcWaitSynchronization(0, 0, 0, 1000000000);
 }
 
 int nx_main(Handle main_thread) {
@@ -279,8 +306,8 @@ int nx_main(Handle main_thread) {
     OpenApplets();
     Say("game_test: running\n");
 
-    int requested[Buffers] = {0}, was_a = 0, open = 0; // open: the console's keyboard (1) or error message (2)
-    u32 background = 0xFFC04020;
+    int requested[Buffers] = {0}, was_a = 0, let_go = 0, open = 0; // open: the console's keyboard (1) or error message (2)
+    u32 background = WordFromBefore() ? 0xFF0080FF : 0xFFC04020;
     Service applet;
     for (;;) {
         s32 which = 0;
@@ -293,6 +320,8 @@ int nx_main(Handle main_thread) {
         const HidNpadCommonState s = l->storage[l->header.tail].state;
         const s32 touches = pad->touchscreen.lifo.storage[pad->touchscreen.lifo.header.tail].state.count;
         if (s.buttons & HidNpadButton_Plus) break;
+        if (!(s.buttons & HidNpadButton_Minus)) let_go = 1; // (the key may still be held from the run before)
+        else if (let_go) StartOver();
         const int a = (s.buttons & HidNpadButton_A) != 0;
         if (a != was_a) {
             const struct { u32 handle; HidVibrationValue v; u32 pad; u64 aruid; } vib = { hand->style_set ? 4 | 0x20 << 8 : 3, { a ? 0.5f : 0, 160, a ? 0.5f : 0, 320 }, 0, aruid };

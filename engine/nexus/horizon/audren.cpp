@@ -34,6 +34,7 @@ struct Devices {
     std::array<float, kDeviceCount> volume{1, 1, 1, 1};
     std::shared_ptr<std::atomic<float>> active_volume = std::make_shared<std::atomic<float>>(1.0f);
     std::shared_ptr<HostConfig> cfg;
+    bool auto_tune = false;
     size_t Active() const { return cfg->docked ? 2 : 1; }
     void Apply() { active_volume->store(volume[Active()], std::memory_order_relaxed); }
 };
@@ -143,6 +144,12 @@ std::shared_ptr<kernel::ServiceObject> MakeAudioDevice(std::shared_ptr<Devices> 
     // the output and input devices of a running program do not change in NEXUS, so these stay unsignalled
     s->On(4, GivesEvent(std::make_shared<kernel::ReadableEvent>()));  // QueryAudioDeviceSystemEvent
     s->On(5, Returns<u32>(audio::kChannels));                        // GetActiveChannelCount
+    s->On(13, active(false)).On(14, list(false));                    // the output devices alone: all of these are
+    for (u32 cmd : {15u, 17u}) s->On(cmd, GivesEvent(std::make_shared<kernel::ReadableEvent>())); // Acquire(Input,Output)DeviceNotification
+    s->On(16, Ack()).On(18, Ack());
+    s->On(19, [d](CmifContext& c) { u8 on = 0; c.In(0, on); d->auto_tune = on != 0; return kReplied; }); // SetAudioDeviceOutputVolumeAutoTuneEnabled
+    s->On(20, [d](CmifContext& c) { c.Out<u8>(d->auto_tune); return kReplied; });
+    s->On(21, Returns<u8>(1)); // IsActiveOutputDeviceEstimatedLowLatency
     s->On(11, GivesEvent(std::make_shared<kernel::ReadableEvent>())); // QueryAudioDeviceInputEvent
     s->On(12, GivesEvent(std::make_shared<kernel::ReadableEvent>())); // QueryAudioDeviceOutputEvent
     return s;

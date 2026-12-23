@@ -66,6 +66,7 @@ public:
     void SetPlayers(std::vector<input::PadChoice> players);
     // The console dialog the game is waiting for ("" when none), and the user's answer to it: 0, -1 when it is not
     // open any more, -2 when the text's length is outside the dialog's limits.
+    void DropClosedDialogs();
     std::string DialogJson();
     int AnswerDialog(u32 id, bool ok, const std::string& text);
     // The controllers as the running game's session knows them; false when it has none open.

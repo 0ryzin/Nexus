@@ -16,6 +16,20 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+### Three waits and settings games rely on (independent engine, 23 Dec 2026)
+
+Found by comparing with Lichii what games ask for, not by a game; none was visible in the tests before.
+
+- **A GPU fence wait held the whole service call.** `/dev/nvhost-ctrl` waited inside the ioctl. The console arms an event
+  and returns "timeout" at once; the game then waits on the event. Files: `horizon/nvdrv.cpp`. Test: `test_nv.c`.
+  An event used again while still signalled had to be cleared when armed.
+- **Drawing began from zeroed GPU registers.** Games never write some that the console's driver sets. Files:
+  `gpu/engines.h` (`Maxwell3D`), docs/research/GPU_FACTS.md. Recognise it by: pictures missing entirely, or drawn
+  with one colour channel or no depth range.
+- **`time` had no shared memory (command 20).** Every game made with a current SDK reads its clocks there.
+- **Status froze with a dialog closed by the game:** `StatusJson` took its lock twice (never committed; caught by
+  `test_engine_game`).
+
 ### Threads that hang when one is moved between cores (independent engine, 23 Dec 2026)
 
 `guest_smp_jit_core-threads` ran for ever in about 1 of 15 runs (a host thread per core only). Found with the stacks of

@@ -48,7 +48,8 @@ ServicePtr MakeAoc(std::shared_ptr<HostConfig> cfg) {
         s->On(2, QuietEvent());
         s->On(3, Fails(Result{164, 400})); // PopPurchasedProductInfo: none
         s->On(4, Fails(Result{164, 400}));
-        return s;
+        s->On(200, Ack()); // SetRequiredAddOnContentsOnContentsAvailabilityTransition
+    return s;
     };
     auto s = Table("aoc:u");
     s->On(2, [mine](CmifContext& c) { c.Out<u32>(static_cast<u32>(mine(c).size())); return kReplied; }); // CountAddOnContent
@@ -349,6 +350,7 @@ ServicePtr MakeCapsList(const std::string& name) { // caps:u, caps:c: the game's
     s->On(32, Ack());
     s->On(33, Ack());
     for (u32 cmd : {102u, 140u, 141u, 142u, 143u, 144u}) s->On(cmd, Returns<u64>(0));
+    s->On(130, Ack()); // PrecheckToCreateContentsByAruid: there is room
     return s;
 }
 
@@ -393,6 +395,23 @@ ServicePtr MakeNfc(const std::string& name) {
     return s;
 }
 
+ServicePtr MakeMifare(const std::string& name) { // nfc:mf:u, MIFARE tags
+    auto user = [] {
+        auto st = std::make_shared<u32>(0);
+        auto s = Table("nfc:mf:IUser");
+        const Result none{161, 64};
+        s->On(0, [st](CmifContext&) { *st = 1; return kReplied; });
+        s->On(1, [st](CmifContext&) { *st = 0; return kReplied; });
+        for (u32 cmd : {2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 11u, 12u}) s->On(cmd, Fails(none)); // ListDevices, and all that needs one
+        s->On(10, [st](CmifContext& c) { c.Out<u32>(*st); return kReplied; }); // GetState
+        s->On(13, QuietEvent()); // GetAvailabilityChangeEventHandle
+        return s;
+    };
+    auto s = Table(name);
+    s->On(0, Opens(user));
+    return s;
+}
+
 ServicePtr MakeAudin() {
     auto s = Table("audin:u");
     for (u32 cmd : {0u, 2u, 4u}) s->On(cmd, Returns<u32>(0)); // ListAudioIns: no microphone
@@ -430,6 +449,7 @@ void RegisterContentServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg)
     for (const char* n : {"caps:u", "caps:c"}) k.RegisterService(n, [n = std::string(n)] { return MakeCapsList(n); });
     k.RegisterService("nfp:user", [] { return MakeNfp("nfp:user"); });
     k.RegisterService("nfc:user", [] { return MakeNfc("nfc:user"); });
+    k.RegisterService("nfc:mf:u", [] { return MakeMifare("nfc:mf:u"); });
     k.RegisterService("audin:u", [] { return MakeAudin(); });
     k.RegisterService("fatal:u", [] { return MakeFatal(); });
     k.RegisterService("erpt:c", [] { return MakeErpt(); });

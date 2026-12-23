@@ -166,6 +166,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "cannot open %s\n", argv[1]);
         return 2;
     }
+    nexus::u32 program = 0;
+    for (bool restart = false;;) { // the program, and after it the one it asks for (am ExecuteProgram)
+    if (restart && renderer) {
+        renderer = std::make_unique<nexus::gpu::vk::VulkanRenderer>(*device);
+        opt.renderer = renderer.get();
+    }
     nexus::runtime::Runtime rt(opt);
     rt.kernel().on_debug_output = [](const nexus::kernel::Process&, std::string_view s) {
         std::fwrite(s.data(), 1, s.size(), stdout);
@@ -188,12 +194,20 @@ int main(int argc, char** argv) {
         if (!firmware_dir.empty()) std::fprintf(stderr, "nexus_run: %zu firmware archives\n", rt.UseFirmware(firmware_dir, keys));
         std::vector<nexus::fs::StoragePtr> extra;
         for (const auto& p : extra_paths) extra.push_back(nexus::fs::FileStorage::Open(p));
-        load_error = rt.LoadContent(nexus::fs::FileStorage::Open(argv[1]), keys, "", extra);
+        load_error = rt.LoadContent(nexus::fs::FileStorage::Open(argv[1]), keys, "", extra, program);
         for (const auto& n : rt.notes()) std::fprintf(stderr, "nexus_run: %s\n", n.c_str());
     }
+    else if (program) load_error = "the program it asked for (" + std::to_string(program) + ") is not in this file";
     else load_error = exefs ? rt.LoadExeFs(files, "") : rt.LoadNro(bytes, argv[1], aarch32);
     if (const std::string& e = load_error; !e.empty()) { std::fprintf(stderr, "load failed: %s\n", e.c_str()); return 2; }
     const auto r = rt.Run(max);
+    if (r.kind == nexus::kernel::RunResult::AllExited && rt.next_program() >= 0) {
+        program = static_cast<nexus::u32>(rt.next_program());
+        std::fprintf(stderr, "nexus_run: on to program %u\n", program);
+        rt.LeaveTo(opt);
+        restart = true;
+        continue;
+    }
     if (stats) {
         const auto& n = rt.kernel().svc_counts();
         for (nexus::u32 i = 0; i < n.size(); ++i)
@@ -203,4 +217,5 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "nexus_run: %s after %llu guest instructions%s%s\n", kinds[r.kind], (unsigned long long)r.instructions,
                  r.message.empty() ? "" : ": ", r.message.c_str());
     return r.kind == nexus::kernel::RunResult::AllExited ? 0 : 1;
+    }
 }

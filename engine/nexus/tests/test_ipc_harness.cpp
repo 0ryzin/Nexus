@@ -385,6 +385,12 @@ void nx_answer(int ok, const char* text) { // from another thread, as a front en
     if (g->dialogs.empty()) return;
     std::thread([ok, t = std::string(text)] { g->dialogs.back().answer({ok != 0, t}); }).join();
 }
+int nx_next_program(char* left, size_t n) { // what ExecuteProgram asked for, and the last storage left for it
+    if (n) std::snprintf(left, n, "%s", g->cfg->next_channel.empty() ? "" : reinterpret_cast<const char*>(g->cfg->next_channel.back().data()));
+    return g->cfg->next_program;
+}
+int nx_dialog_closed(void) { return !g->dialogs.empty() && g->dialogs.back().closed->load(); }
+void nx_go_on(void) { g->p->exit_requested = false; }
 int nx_exit_requested(void) { return g->p->exit_requested ? 1 : 0; }
 int nx_service_tests(void); // test_services.c
 int nx_opus_tests(void); // test_opus.c

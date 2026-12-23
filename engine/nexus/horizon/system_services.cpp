@@ -230,6 +230,9 @@ std::shared_ptr<kernel::ServiceObject> MakeAccU0(const std::string& name, std::s
     });
     s->On(50, Returns<u8>(0)); // IsUserRegistrationRequestPermitted
     s->On(51, [cfg](CmifContext& c) { c.Out<u64>(cfg->user_id[0]); c.Out<u64>(cfg->user_id[1]); return kReplied; }); // TrySelectUserWithoutInteraction: the only user
+    s->On(52, [cfg](CmifContext& c) { c.Out<u64>(cfg->user_id[0]); c.Out<u64>(cfg->user_id[1]); return kReplied; }); // (as 51)
+    s->On(60, list); // ListOpenContextStoredUsers
+    s->On(401, Returns<i32>(0)); // GetPinCodeLength: none
     s->On(6, [](CmifContext& c) { for (int k = 0; k < 2; ++k) c.Out<u64>(0); return kReplied; }); // GetProfileDigest: the profile never changes
     s->On(100, Ack());
     s->On(140, Ack());

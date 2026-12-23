@@ -21,13 +21,15 @@ struct GameContent {
     std::map<std::string, std::vector<u8>> exefs;    // the update's, when there is one
     fs::StoragePtr romfs;                            // null: none
     std::vector<u8> control;                         // control.nacp ("" when missing)
+    std::map<u64, fs::StoragePtr> programs;          // the RomFS of every program of the game by program id (null: none)
     std::map<u64, fs::StoragePtr> add_ons;           // RomFS images by title id
     std::vector<std::string> notes;                  // files that could not be used, and why
 };
 
 // `game` is the game itself, `extra` its updates and add-ons (a file for another game, or one that cannot
-// be opened, is left out with a note). "" or why the game cannot be used.
-std::string OpenGame(fs::StoragePtr game, const std::vector<fs::StoragePtr>& extra, fs::KeySet& keys, GameContent& out);
+// be opened, is left out with a note). `program`: which of the game's programs, for a game of several.
+// "" or why the game cannot be used.
+std::string OpenGame(fs::StoragePtr game, const std::vector<fs::StoragePtr>& extra, fs::KeySet& keys, GameContent& out, u32 program = 0);
 
 // The user's installed firmware (the folder of registered NCAs).
 class Firmware {

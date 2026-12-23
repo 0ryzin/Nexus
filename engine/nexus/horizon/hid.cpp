@@ -385,6 +385,14 @@ std::shared_ptr<kernel::ServiceObject> MakeHidService(std::shared_ptr<HidState> 
     s->On(40, GivesEvent(std::make_shared<kernel::ReadableEvent>())); // AcquireXpadIdEventHandle
     s->On(55, Returns<i64>(0));                                       // GetXpadIds
     // USB pads, batteries, how a controller is connected (NpadInterfaceType: 1 Bluetooth, 2 rail)
+    s->On(26, Ack());               // ActivateDebugMouse
+    s->On(59, Returns<i64>(0));     // GetJoyXpadIds: none
+    for (u32 cmd : {60u, 61u, 63u, 86u, 92u, 1002u, 1004u}) s->On(cmd, Ack()); // Xpad motion, StoreSixAxisSensorCalibrationParameter, SetGestureOutputRanges, SetTouchScreenConfiguration, -Resolution
+    s->On(1003, Returns<u8>(0));    // IsFirmwareUpdateNeededForNotification
+    s->On(407, Returns<u32>(0));    // GetNpadOfHighestBatteryLevel
+    // the Poke Ball Plus: none is connected, so there is no handle, and nothing to do with one
+    for (u32 cmd = 500; cmd <= 528; ++cmd)
+        if (cmd != 522 && cmd != 523 && cmd != 525) s->On(cmd, [](CmifContext& c) { c.result = kernel::Result{202, 3302}; return kReplied; });
     s->On(400, [st](CmifContext& c) { c.Out<u8>(st->usb_pads); return kReplied; });
     s->On(401, [st](CmifContext& c) { u8 on = 0; c.In(0, on); st->usb_pads = on != 0; return kReplied; });
     s->On(402, Returns<u8>(0));

@@ -168,13 +168,14 @@ struct Applet : std::enable_shared_from_this<Applet> {
             std::lock_guard<std::mutex> l(s->m);
             s->answer = std::make_shared<DialogAnswer>(std::move(a));
         };
+        const auto closed = d.closed;
         cfg->dialog(std::move(d));
-        kernel->AddHostTimer(19'200 * 10, [self, k = kernel, waiting = std::make_shared<bool>(true)] { // looked for every 10 ms
+        kernel->AddHostTimer(19'200 * 10, [self, closed, k = kernel, waiting = std::make_shared<bool>(true)] { // looked for every 10 ms
             if (!*waiting) return;
             auto s = self.lock();
             std::shared_ptr<DialogAnswer> a;
             if (s) { std::lock_guard<std::mutex> l(s->m); a = std::move(s->answer); }
-            if (s && !a && !s->done) return;
+            if (s && !a && !s->done && !*closed) return;
             *waiting = false;
             --k->host_input;
             if (a) s->Answered(*a);
@@ -183,7 +184,7 @@ struct Applet : std::enable_shared_from_this<Applet> {
 
     // ---- software keyboard ----
     std::string StartKeyboard() {
-        if (mode != 0) return "the software keyboard drawn by the game itself (inline mode)";
+        if (mode != 0) return {}; // the inline keyboard: what it does comes as requests (Inline)
         if (in.size() < 2 || in[1].size() < 0x3D4) return "the software keyboard without its configuration";
         const std::vector<u8>& c = in[1]; // SwkbdArgCommon
         auto word = [&](size_t o) { u32 v; std::memcpy(&v, c.data() + o, 4); return v; };
@@ -211,6 +212,7 @@ struct Applet : std::enable_shared_from_this<Applet> {
         DialogAnswer a{true, text.empty() ? cfg->user_nickname : text};
         while (a.text.size() < text_min) a.text += 'X';
         if (text_max && ToUtf16(a.text).size() > text_max) a.text.resize(text_max); // (names are ASCII unless the user chose otherwise)
+        shown_dialog = d.closed;
         if (!problem.empty()) a.ok = false; // refused once, and nobody to ask
         Ask(std::move(d), a);
     }
@@ -223,6 +225,7 @@ struct Applet : std::enable_shared_from_this<Applet> {
     void Answered(const DialogAnswer& a) {
         if (done) return;
         if (id == Error) { Finish(); return; }
+        if (mode != 0) { InlineAnswered(a); return; }
         if (!a.ok) { // closed: the first word says so
             auto b = TextBytes("", 4, 0x7D4);
             b[0] = 1;
@@ -242,6 +245,7 @@ struct Applet : std::enable_shared_from_this<Applet> {
         Finish();
     }
     std::string Interactive(const std::vector<u8>& b) { // the game's verdict: u32, then a message
+        if (id == Keyboard && mode != 0) return Inline(b);
         if (id != Keyboard || !text_check || b.size() < 4) return "interactive data for library applet " + std::to_string(id);
         u32 verdict;
         std::memcpy(&verdict, b.data(), 4);
@@ -251,6 +255,99 @@ struct Applet : std::enable_shared_from_this<Applet> {
             Finish();
         } else AskText(message.empty() ? "This text cannot be used." : message);
         return {};
+    }
+
+    // ---- the inline keyboard: it stays open beside the game, which tells it when to appear. NEXUS shows its
+    // own keyboard then, and what was typed comes back as if typed at once. Requests and replies: libnx's
+    // swkbd.h (ISC, read, not copied); the later layout of the request, and reply 1, from Lichii as facts. ----
+    enum InlineState : u32 { kHidden = 1, kAppearing = 2, kShown = 3, kDisappearing = 4 };
+    u32 inline_state = 0;
+    bool utf8 = false, changed_v2 = false, cursor_v2 = false;
+    std::shared_ptr<std::atomic<bool>> shown_dialog;
+    void Reply(u32 type, std::vector<u8> data = {}) {
+        std::vector<u8> b(8 + data.size());
+        std::memcpy(b.data(), &inline_state, 4);
+        std::memcpy(b.data() + 4, &type, 4);
+        if (!data.empty()) std::memcpy(b.data() + 8, data.data(), data.size());
+        Push(interactive, interactive_ready, std::move(b));
+    }
+    void InlineStateIs(u32 s) { if (inline_state != s) { inline_state = s; Reply(1); } }
+    // the text (UTF-8 or UTF-16, in a field of a fixed size), then the reply's numbers
+    std::vector<u8> InlineText(std::initializer_list<i32> numbers) const {
+        const size_t field = utf8 ? 0x7D4 : 0x3EC;
+        std::vector<u8> b(field + numbers.size() * 4, 0);
+        if (utf8) std::memcpy(b.data(), text.data(), std::min(text.size(), field - 1));
+        else { const auto u = ToUtf16(text); if (!u.empty()) std::memcpy(b.data(), u.data(), std::min(u.size() * 2, field - 2)); }
+        size_t at = field;
+        for (const i32 n : numbers) { std::memcpy(b.data() + at, &n, 4); at += 4; }
+        return b;
+    }
+    void ReplyChanged() {
+        const i32 n = static_cast<i32>(ToUtf16(text).size());
+        auto b = InlineText({n, -1, -1, n}); // length, the word being converted (none), the cursor
+        if (changed_v2) b.push_back(0);
+        Reply(changed_v2 ? (utf8 ? 0xFu : 0xDu) : (utf8 ? 7u : 2u), std::move(b));
+    }
+    void InlineAnswered(const DialogAnswer& a) {
+        shown_dialog = nullptr;
+        if (inline_state != kShown) return; // the game took the keyboard away meanwhile
+        if (a.ok) {
+            text = a.text;
+            ReplyChanged();
+            inline_state = kDisappearing;
+            Reply(utf8 ? 9u : 5u, InlineText({static_cast<i32>(ToUtf16(text).size())})); // DecidedEnter
+        } else {
+            inline_state = kDisappearing;
+            Reply(6); // DecidedCancel
+        }
+        InlineStateIs(kHidden);
+    }
+    std::string InlineCalc(const u8* p, size_t n) {
+        u16 size = 0;
+        u64 flags = 0;
+        if (n >= 0x18) { std::memcpy(&size, p + 4, 2); std::memcpy(&flags, p + 8, 8); }
+        const bool later = size >= 0x4C8; // (a longer description of the keyboard, before the volume and the cursor)
+        const size_t appear = later ? 0x18 : 0x20, field = later ? 0x90 : 0x68;
+        if (size < 0x4A0 || size > n) return "the inline keyboard's request of " + std::to_string(size) + " bytes";
+        auto word = [&](size_t o) { u32 v; std::memcpy(&v, p + o, 4); return v; };
+        if (flags & 1) { inline_state = kHidden; Reply(0); } // FinishedInitialize
+        if (flags & 0x20) utf8 = p[field + 0x3F4] != 0;
+        if (flags & 0x40) Reply(0xA);                         // UnsetCustomizeDic
+        if (flags & 0x400) Reply(0xB);                        // the user's words are given back
+        if (flags & 8) { text = ToUtf8(p + field, 0x3F4); if (inline_state == kShown) ReplyChanged(); }
+        if (flags & 4 && inline_state != kShown) {
+            const u32 most = word(appear + 0x20), least = word(appear + 0x24);
+            text_max = static_cast<i32>(most) > 0 ? most : 0;
+            text_min = static_cast<i32>(least) > 0 ? least : 0;
+            multi_line = p[appear + 0x28] != 0;
+            InlineStateIs(kAppearing);
+            InlineStateIs(kShown);
+            AskText("");
+        }
+        if (flags & 0x80 && inline_state >= kAppearing) {
+            if (shown_dialog) shown_dialog->store(true);
+            inline_state = kDisappearing;
+            Reply(1);
+            InlineStateIs(kHidden);
+        }
+        return {};
+    }
+    std::string Inline(const std::vector<u8>& b) {
+        u32 command = 0;
+        if (b.size() >= 4) std::memcpy(&command, b.data(), 4);
+        switch (command) {
+        case 4: // Finalize
+            if (shown_dialog) shown_dialog->store(true);
+            inline_state = 0;
+            Finish();
+            return {};
+        case 6: case 7: case 0xB: return {}; // words to suggest: NEXUS's keyboard suggests none
+        case 0xC: Reply(0xC); return {};
+        case 0xA: return InlineCalc(b.data() + 4, b.size() - 4);
+        case 0xD: changed_v2 = b.size() > 4 && b[4]; return {};
+        case 0xE: cursor_v2 = b.size() > 4 && b[4]; return {}; // (the cursor only moves with the text here)
+        default: return "the inline keyboard's request " + std::to_string(command);
+        }
     }
 
     // ---- error message ----
@@ -348,6 +445,7 @@ std::shared_ptr<kernel::ServiceObject> MakeLibraryApplet(u32 id, u32 mode, kerne
     s->On(1, [a](CmifContext& c) { c.Out<u8>(a->done ? 1 : 0); return kReplied; });
     s->On(10, [a](CmifContext& c) { const std::string e = a->Start(); return e.empty() ? kReplied : c.Gap(e); });
     auto end = [a](CmifContext&) { a->Finish(kAppletCanceled); return kReplied; };
+    s->On(160, Returns<u64>(1)); // GetIndirectLayerConsumerHandle (vi GetIndirectLayerImageMap: there is no picture to draw)
     s->On(20, end); // RequestExit
     s->On(25, end); // Terminate
     s->On(30, [a](CmifContext& c) { c.result = a->result; return kReplied; });

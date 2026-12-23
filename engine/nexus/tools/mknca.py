@@ -317,7 +317,7 @@ assert any(m[2] == 0 for m in moves) and any(m[2] == 1 for m in moves) and len(o
 exefs2 = pfs0(exefs_files + [("update.txt", b"from the update\n")])
 def meta(title, version, kind): # a meta archive: a PFS0 with one .cnmt
     return make_nca([(1, 2) + sha_section(pfs0([("x.cnmt", struct.pack("<QIBBHII", title, version, kind, 0, 0, 0, 0).ljust(0x20, b"\0"))]))], title, content=1)
-def control(name, version):
+def control(name, version, pid=pid):
     nacp = bytearray(0x4000)
     nacp[0:len(name)] = name
     nacp[0x3060:0x3060 + len(version)] = version
@@ -325,6 +325,9 @@ def control(name, version):
 def package(files): return pfs0([(hashlib.sha256(f).hexdigest()[:32] + (".cnmt.nca" if k == 0 else ".nca"), f) for k, f in enumerate(files)])
 upd = make_nca([(1, 2) + sha_section(exefs2), (0, 3, Patched(own, moves, len(s1n)), hdn)], pid)
 open(os.path.join(a.out, "base.nsp"), "wb").write(package([meta(pid, 0, 0x80), nca, control(b"Game", b"1.0.0")]))
+# a game of two programs: the second has a RomFS of its own and no control data
+two = make_nca([(1, 2) + s0, (0, 3) + ivfc_section(romfs({"/hello.txt": b"hello from the second program\n"}))], pid + 1)
+open(os.path.join(a.out, "two.nsp"), "wb").write(package([meta(pid, 0, 0x80), two, nca, control(b"Game", b"1.0.0")]))
 open(os.path.join(a.out, "update.nsp"), "wb").write(package([meta(pid + 0x800, 0x20000, 0x81), upd, control(b"Game", b"1.2.0")]))
 open(os.path.join(a.out, "old_update.nsp"), "wb").write(package([meta(pid + 0x800, 0x10000, 0x81), upd, control(b"Game", b"1.1.0")]))
 open(os.path.join(a.out, "addon.nsp"), "wb").write(package([meta(pid + 0x1003, 0, 0x82), make_nca([(0, 3) + ivfc_section(romfs({"/extra.txt": b"an add-on\n"}))], pid + 0x1003, content=5)]))

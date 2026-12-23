@@ -4,6 +4,7 @@
 // commands listed in its file; anything else is reported as a NEXUS gap, never answered with an
 // invented result.
 #pragma once
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <set>
@@ -60,6 +61,7 @@ struct Dialog {
     u32 min = 0, max = 0;                 // the text's length in UTF-16 units (0: no limit)
     bool password = false, multi_line = false;
     std::function<void(DialogAnswer)> answer;
+    std::shared_ptr<std::atomic<bool>> closed = std::make_shared<std::atomic<bool>>(false); // the game took it away: not to be shown any more
 };
 
 // Host-side settings the services need.
@@ -111,9 +113,17 @@ struct HostConfig {
     std::function<u32()> players;       // how many controllers are connected (unset: 1)
     std::vector<u8> mii_database; // the player's MiiDatabase.dat (mii_irs.cpp); empty: no Miis of their own
     std::function<void(u32 min, u32 max)> controllers_asked; // the game showed its "connect controllers" screen
+    // A game of several programs, and a game that starts over: what it asked for (am ExecuteProgram); it then
+    // ends, and whoever runs it starts program `next_program` with `next_channel` as its user_channel.
+    u32 programs = 1;          // how many programs the application has
+    i32 previous_program = -1; // the index of the program that started this one (-1: none)
+    i32 next_program = -1;     // (-1: nothing was asked for)
+    std::vector<std::vector<u8>> user_channel, next_channel;
     std::string album_root;   // host folder for the screenshots a game takes ("" = not kept)
 };
 
+// The application a program belongs to: programs of one application differ in the lowest byte of their id.
+inline u64 ApplicationOf(u64 program_id) { return program_id >= 0x0100000000010000ull && !(program_id & 0xF00) ? program_id & ~u64{0xFF} : program_id; }
 // Packs a language code ("en-US") into the u64 the settings services use (bytes in order, zero padded).
 u64 LanguageCodeValue(const std::string& code);
 // Creates the account save data of a program for a user if missing (am EnsureSaveData); "" or error.
@@ -124,6 +134,8 @@ std::string CreateSave(const HostConfig& cfg, u8 space, u64 program_id, const u6
 // The parts of RegisterServices with files of their own.
 void RegisterOfflineServices(kernel::Kernel& k);                                          // offline_services.cpp
 void RegisterContentServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg);         // content_services.cpp
+
+void RegisterMoreServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg);            // more_services.cpp
 
 // Registers the services implemented so far: the "sm:" named port and the services sm: hands out.
 void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg = nullptr);

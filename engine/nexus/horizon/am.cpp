@@ -64,6 +64,39 @@ struct AmState {
     void Update() { message_event->signaled = !messages.empty(); }
 };
 
+std::shared_ptr<TableService> MakeLockAccessor() { // ILockAccessor: free, as no other program runs
+    struct Lock { bool held = false; std::shared_ptr<kernel::ReadableEvent> free = std::make_shared<kernel::ReadableEvent>(); };
+    auto l = std::make_shared<Lock>();
+    l->free->signaled = true;
+    auto s = std::make_shared<TableService>("am:ILockAccessor");
+    s->On(1, [l](CmifContext& c) { // TryLock(u8 with an event) -> u8 locked, the event
+        u8 with = 0;
+        c.In(0, with);
+        c.Out<u8>(l->held ? 0 : 1);
+        l->held = true;
+        if (with) c.out_copy.push_back(l->free);
+        return kReplied;
+    });
+    s->On(2, [l](CmifContext&) { l->held = false; return kReplied; });
+    s->On(3, GivesEvent(l->free));
+    s->On(4, [l](CmifContext& c) { c.Out<u8>(l->held); return kReplied; });
+    return s;
+}
+// ExecuteProgram(u32 kind, u64 value): another program of the application (0, by its index), or this one again (2)
+HandlerStatus ExecuteProgram(AmState& st, CmifContext& c) {
+    u32 kind = 0;
+    u64 value = 0;
+    if (!c.In(0, kind) || !c.In(8, value)) return c.Gap("ExecuteProgram: input");
+    const u32 own = static_cast<u32>(c.client.program_id - ApplicationOf(c.client.program_id));
+    if (kind != 0 && kind != 2) return c.Gap("ExecuteProgram: kind " + std::to_string(kind)); // (1: only on development consoles)
+    if (kind == 0 && value > 0xFF) return c.Gap("ExecuteProgram: program " + std::to_string(value));
+    st.cfg->next_program = static_cast<i32>(kind == 2 ? own : value);
+    st.cfg->next_channel = std::move(st.user_channel);
+    c.kernel.Trace("am: the program ends to start program " + std::to_string(st.cfg->next_program) + " of the application");
+    c.client.exit_requested = true;
+    return kReplied;
+}
+
 std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmState> st) {
     auto cfg = st->cfg;
     auto common = [st, cfg] {
@@ -85,6 +118,21 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
         s->On(8, Returns<u8>(0));        // GetBootMode: normal
         s->On(10, [st](CmifContext& c) { c.kernel.SignalEvent(*st->sleep_lock); return kReplied; }); // RequestToAcquireSleepLock: granted
         s->On(11, Ack());
+        s->On(7, Returns<u8>(0));        // GetCradleStatus: none
+        s->On(20, [st](CmifContext& c) { // PushToGeneralChannel
+            auto d = TakeStorage(c);
+            if (!d) return c.Gap("PushToGeneralChannel without a storage");
+            c.kernel.Trace("am: PushToGeneralChannel (nothing here reads it)");
+            return kReplied;
+        });
+        // the buttons of the system (home, capture) other programs could hold: 30 GetHomeButtonReaderLockAccessor,
+        // 31 GetReaderLockAccessorEx(u32 button), 32 GetWriterLockAccessorEx(u32 button)
+        for (u32 cmd : {30u, 31u, 32u}) s->On(cmd, Opens(MakeLockAccessor));
+        s->On(40, [](CmifContext& c) { for (int k = 0; k < 4; ++k) c.Out<u32>(0); return kReplied; }); // GetCradleFwVersion
+        s->On(91, [cfg](CmifContext& c) { c.Out<u32>(cfg->docked ? 0x00020001u : 0x00020003u); return kReplied; }); // GetCurrentPerformanceConfiguration
+        s->On(110, Opens([] { return std::make_shared<TableService>("am:IMyGpuErrorHandler"); }));     // OpenMyGpuErrorHandler
+        s->On(120, Returns<i32>(0));     // GetAppletLaunchedHistory: none
+        s->On(200, Returns<u32>(0));     // GetOperationModeSystemInfo
         s->On(12, Ack());
         s->On(13, GivesEvent(st->sleep_lock));
         s->On(14, Returns<u64>(0));      // GetWakeupCount
@@ -121,6 +169,9 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
         s->On(66, Returns<float>(0.0f));
         s->On(71, [](CmifContext& c) { c.Out<u32>(0); c.Out<float>(0.0f); return kReplied; }); // GetCurrentIlluminanceEx
         s->On(9, GivesEvent(st->never));
+        s->On(44, [st](CmifContext& c) { const u64 layer = st->create_layer(); c.Out<u64>(layer); c.Out<u64>(st->create_layer()); return kReplied; }); // CreateManagedDisplaySeparableLayer -> the picture's, the recording's
+        s->On(45, Ack()); // SetManagedDisplayLayerSeparationMode
+        s->On(46, Ack()); // SetRecordingLayerCompositionEnabled
         s->On(40, [st](CmifContext& c) { c.Out<u64>(st->create_layer()); return kReplied; }); // CreateManagedDisplayLayer -> layer id (vi)
         s->On(63, Returns<u32>(0));
         s->On(69, Returns<u8>(0));
@@ -257,7 +308,15 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
             st->user_channel.push_back(d->data->All());
             return kReplied;
         });
-        s->On(123, Returns<i32>(-1)); // GetPreviousProgramIndex
+        s->On(120, [st](CmifContext& c) { return ExecuteProgram(*st, c); });
+        s->On(123, Returns<i32>(cfg->previous_program)); // GetPreviousProgramIndex
+        s->On(24, Returns<u64>(0));  // GetLaunchStorageInfoForDebug: the program's own storage, no update's
+        s->On(35, [](CmifContext& c) { c.Out<i64>(0x100000000); c.Out<i64>(0x100000000); return kReplied; }); // GetDeviceSaveDataSizeMax
+        s->On(36, Returns<u32>(0));           // GetLimitedApplicationLicense: not limited
+        s->On(37, GivesEvent(st->never));     // GetLimitedApplicationLicenseUpgradableEvent
+        for (u32 cmd : {70u, 71u, 80u})       // RequestToShutdown, RequestToReboot, ExitAndRequestToShowThanksMessage: the game ends
+            s->On(cmd, [](CmifContext& c) { c.client.exit_requested = true; return kReplied; });
+        for (u32 cmd : {72u, 181u, 1001u}) s->On(cmd, Ack()); // RequestToSleep (NEXUS does not sleep), UpgradeLaunchRequiredVersion, PrepareForJit
         s->On(140, GivesEvent(st->never));
         s->On(141, [](CmifContext& c) { c.result = kNoDataInChannel; return kReplied; });
         s->On(150, GivesEvent(st->never));
@@ -268,10 +327,15 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
         s->On(210, GivesEvent(st->never));
         return s;
     };
+    auto winding = [] {
+        auto s = std::make_shared<TableService>("am:IProcessWindingController");
+        s->On(0, Returns<u32>(0)); // GetLaunchReason: a normal start
+        return s;
+    };
     auto debug = [] { return std::make_shared<TableService>("am:IDebugFunctions"); };
     auto proxy = std::make_shared<TableService>("am:IApplicationProxy");
     proxy->On(0, Opens(common)).On(1, Opens(self)).On(2, Opens(window)).On(3, Opens(audio)).On(4, Opens(display))
-        .On(11, Opens(creator)).On(20, Opens(functions)).On(1000, Opens(debug));
+        .On(11, Opens(creator)).On(20, Opens(functions)).On(10, Opens(winding)).On(1000, Opens(debug));
     return proxy;
 }
 } // namespace
@@ -280,6 +344,7 @@ std::shared_ptr<kernel::ServiceObject> MakeAppletOE(std::shared_ptr<HostConfig> 
     auto st = std::make_shared<AmState>();
     st->cfg = std::move(cfg);
     st->create_layer = std::move(create_layer);
+    st->user_channel = std::move(st->cfg->user_channel); // what the program before it left
     st->ready->signaled = true;
     st->messages.push_back(kMsgFocusStateChanged);
     st->Update();

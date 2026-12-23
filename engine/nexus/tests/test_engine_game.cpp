@@ -76,8 +76,8 @@ static void Button(bool down, short x, short y) {
     xcb_flush(c);
 }
 constexpr unsigned kBlue = 0x2040C0, kGreen = 0x20C040, kRed = 0xC02020, kOuter = 0x336699;
-constexpr unsigned kYellow = 0xC0C020;
-constexpr unsigned char kSemicolon = 47, kQ = 24, kE = 26, kD = 40, kShift = 50, kH = 43, kAlt = 64, kF11 = 95, kF12 = 96, kReturn = 36, kC = 54; // X key codes
+constexpr unsigned kYellow = 0xC0C020, kOrange = 0xFF8000;
+constexpr unsigned char kSemicolon = 47, kQ = 24, kE = 26, kD = 40, kShift = 50, kH = 43, kAlt = 64, kF11 = 95, kF12 = 96, kReturn = 36, kTab = 23, kC = 54; // X key codes
 
 int main() {
     const char* need = std::getenv("NEXUS_REQUIRE_DISPLAY");
@@ -225,6 +225,18 @@ int main() {
     int cache_files = 0;
     for (const auto& e : std::filesystem::directory_iterator(data / "independent" / "shaders", ec)) cache_files += e.path().extension() == ".pipelines" || e.path().extension() == ".shaders";
     CHECK(Has(Status(), "\"shaders\":{") && !Has(Status(), "loadStage") && std::filesystem::is_directory(data / "independent" / "shaders"), "%d files", cache_files);
+    // the game starts itself over, with a word for its next run (am ExecuteProgram): still the same session
+    Key(kReturn, false);
+    CHECK(start(request.c_str()) == 0 && Until([] { return Has(Status(), "\"ready\":true"); }, 30000));
+    reveal();
+    CHECK(Until([] { return At(500, 500) == kBlue; }));
+    Key(kTab, true);
+    CHECK(Until([] { return At(500, 700) == kOrange; }, 10000), "%06x %s", At(500, 700), Status().c_str());
+    Key(kTab, false);
+    CHECK(Has(Status(), "\"state\":\"running\"") && Has(Status(), "\"shown\":true"), "%s", Status().c_str());
+    const double f3 = Num("frames");
+    CHECK(Until([&] { return Num("frames") > f3 + 10; }), "and plays on");
+    CHECK(stop(0) == 0 && Until([] { return Has(Status(), "\"state\":\"stopped\""); }, 4000), "%s", Status().c_str());
     // again, ended by NEXUS while it plays
     CHECK(start(request.c_str()) == 0 && start(request.c_str()) == -1, "one game at a time");
     CHECK(Until([] { return Has(Status(), "\"ready\":true"); }, 30000));

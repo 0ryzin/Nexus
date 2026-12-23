@@ -209,6 +209,37 @@ int nx_fsp_tests(void) {
         CHECK(serviceDispatchInOut(&fsp, 67, find, n, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out }, .buffers = { { gdata(), 0x60 } }) == 0 && n == 0, "FindSaveDataWithFilter: no cache storage");
         find.attr[0x20] = 1;
         CHECK(serviceDispatchInOut(&fsp, 67, find, n, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out }, .buffers = { { gdata(), 0x60 } }) == 0 && n == 1, "FindSaveDataWithFilter: the account save");
+        // the console's record of the save, by its id and by its attribute; what is written there stays
+        const struct { u8 space, pad[7]; u64 id; } which = { 1, {0}, id };
+        static u8 extra[0x200], mask[0x200];
+        CHECK(serviceDispatchIn(&fsp, 57, which, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out }, .buffers = { { gdata(), sizeof extra } }) == 0, "ReadSaveDataFileSystemExtraDataBySaveDataSpaceId");
+        nx_read(nx_buffer() + 0x2000, extra, sizeof extra);
+        memcpy(&app, extra, 8); memcpy(&uid0, extra + 8, 8);
+        CHECK(app == 0x0100000000001234 && uid0 == 0x1111 && extra[0x20] == 1 && extra[0x5B], "its attribute, and a size");
+        extra[0x50] = 7;
+        extra[0x40] = 0x99;
+        nx_write(nx_buffer() + 0x2000, extra, sizeof extra);
+        mask[0x50] = 0xFF;
+        nx_write(nx_buffer() + 0x2800, mask, sizeof mask);
+        struct { u8 space, pad[7]; u8 attr[0x40]; } by;
+        memset(&by, 0, sizeof by);
+        by.space = 1;
+        memcpy(by.attr, extra, 0x40);
+        CHECK(serviceDispatchIn(&fsp, 70, by, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In, SfBufferAttr_HipcMapAlias | SfBufferAttr_In }, .buffers = { { gdata(), sizeof extra }, { (char*)gdata() + 0x800, sizeof mask } }) == 0, "WriteSaveDataFileSystemExtraDataWithMaskBySaveDataAttribute");
+        CHECK(serviceDispatchIn(&fsp, 69, by, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out }, .buffers = { { gdata(), sizeof extra } }) == 0, "ReadSaveDataFileSystemExtraDataBySaveDataAttribute");
+        nx_read(nx_buffer() + 0x2000, extra, sizeof extra);
+        CHECK(extra[0x50] == 7 && extra[0x40] == 0x34, "the flags were written, the owner not");
+        // two mounts committed together (one here): what was written is there after closing
+        Service many, sd;
+        CHECK(serviceDispatch(&fsp, 1200, .out_num_objects = 1, .out_objects = &many) == 0 && save_attr_cmd(&fsp, 51, &sv) == 0 && serviceDispatch(&fsp, 18, .out_num_objects = 1, .out_objects = &sd) == 0 && fs_create_file(&sv, "/both", 4) == 0, "OpenMultiCommitManager");
+        CHECK(serviceDispatch(&many, 1, .in_num_objects = 1, .in_objects = { &sv }) == 0 && serviceDispatch(&many, 1, .in_num_objects = 1, .in_objects = { &sd }) == 0 && serviceDispatch(&many, 2) == 0, "Add, Commit");
+        serviceClose(&many); serviceClose(&sd); serviceClose(&sv);
+        CHECK(save_attr_cmd(&fsp, 51, &sv) == 0 && fs_entry_type(&sv, "/both", &t) == 0, "committed");
+        serviceClose(&sv);
+        u8 there = 9;
+        u16 first = 0;
+        s64 sizes[2];
+        CHECK(serviceDispatchOut(&fsp, 631, there) == 0 && there == 1 && serviceDispatchOut(&fsp, 27, there) == 0 && there == 1 && serviceDispatchInOut(&fsp, 34, first, sizes) == FSRES(1002), "an SD card, exFAT, no cache storage");
         const struct { u8 space, pad[7]; u64 id; } gone = { 1, {0}, id }, wrong = { 1, {0}, id + 1 };
         CHECK(serviceDispatchIn(&fsp, 25, wrong) == FSRES(1002), "deleting a save that is not there: TargetNotFound");
         CHECK(serviceDispatchIn(&fsp, 25, gone) == 0 && save_attr_cmd(&fsp, 51, &sv) == FSRES(1002), "DeleteSaveDataFileSystemBySaveDataSpaceId");

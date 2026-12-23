@@ -585,6 +585,14 @@ public:
             s_->layers[layer].scaling_mode = static_cast<u32>(mode);
             return kReplied;
         }
+        case 2450: c.result = kernel::Result{114, 11}; return kReplied; // GetIndirectLayerImageMap: a system applet's picture for the game to draw; NEXUS shows its own instead
+        case 2460: { // GetIndirectLayerImageRequiredMemoryInfo(s64 width, s64 height) -> size, alignment
+            i64 w = 0, h = 0;
+            if (!c.In(0, w) || !c.In(8, h) || w <= 0 || h <= 0 || w > 8192 || h > 8192) return c.Gap("GetIndirectLayerImageRequiredMemoryInfo: input");
+            c.Out<i64>((w * h * 4 + 0x1FFFF) & ~i64{0x1FFFF});
+            c.Out<i64>(0x1000);
+            return kReplied;
+        }
         case 5202: { // GetDisplayVsyncEvent(display id) -> event
             u64 id = 0;
             if (!c.In(0, id) || !s_->displays.count(id)) return c.Gap("GetDisplayVsyncEvent of a display that is not open");

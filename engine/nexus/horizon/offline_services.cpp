@@ -447,6 +447,10 @@ ServicePtr MakePctl(const std::string& name) {
         // everything asked for is allowed: Initialize, communication, launching, posting, settings, stereo, timers
         for (u32 cmd : {1u, 1001u, 1002u, 1003u, 1004u, 1005u, 1013u, 1014u, 1015u, 1016u, 1017u, 1018u, 1019u, 1063u, 1064u, 1451u, 1452u}) s->On(cmd, Ack());
         for (u32 cmd : {1006u, 1010u, 1031u, 1062u, 1403u, 1453u, 1455u, 1458u}) s->On(cmd, Returns<u8>(0)); // no restriction, no pairing, no play timer
+        s->On(1061, Ack());            // ConfirmStereoVisionRestrictionConfigurable
+        s->On(1454, Returns<i64>(0));  // GetPlayTimerRemainingTime
+        s->On(1456, [](CmifContext& c) { c.out.resize(c.out.size() + 0x34); return kReplied; });   // GetPlayTimerSettings: none set
+        s->On(145601, [](CmifContext& c) { c.out.resize(c.out.size() + 0x44); return kReplied; }); // (as it is from 18.0.0 on)
         s->On(1065, Returns<u8>(1));   // IsStereoVisionPermitted
         s->On(1032, Returns<u32>(0));  // GetSafetyLevel: none
         s->On(1035, [](CmifContext& c) { for (int k = 0; k < 3; ++k) c.Out<u8>(0); return kReplied; }); // GetCurrentSettings

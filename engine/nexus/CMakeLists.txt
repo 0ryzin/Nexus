@@ -29,7 +29,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(nexus_memory PUBLIC Threads::Threads)
 
 add_library(nexus_kernel STATIC common/host_sleep.cpp kernel/handle_table.cpp kernel/svc.cpp kernel/cpu_bridge.cpp kernel/hipc.cpp
-  kernel/kernel.cpp kernel/cores.cpp kernel/svc32.cpp kernel/svc_impl.cpp kernel/ipc.cpp horizon/sm.cpp horizon/csrng.cpp horizon/host_fs.cpp horizon/fsp_srv.cpp horizon/am.cpp horizon/system_services.cpp horizon/time_service.cpp horizon/time_zone.cpp horizon/hid.cpp horizon/nvdrv.cpp horizon/vi.cpp horizon/audout.cpp horizon/audren.cpp horizon/offline_services.cpp horizon/content_services.cpp horizon/applets.cpp horizon/hwopus.cpp horizon/mii_irs.cpp audio/core.cpp audio/renderer.cpp audio/effects.cpp)
+  kernel/kernel.cpp kernel/cores.cpp kernel/svc32.cpp kernel/svc_impl.cpp kernel/ipc.cpp horizon/sm.cpp horizon/csrng.cpp horizon/host_fs.cpp horizon/fsp_srv.cpp horizon/am.cpp horizon/system_services.cpp horizon/time_service.cpp horizon/time_zone.cpp horizon/hid.cpp horizon/nvdrv.cpp horizon/vi.cpp horizon/audout.cpp horizon/audren.cpp horizon/offline_services.cpp horizon/content_services.cpp horizon/more_services.cpp horizon/applets.cpp horizon/hwopus.cpp horizon/mii_irs.cpp audio/core.cpp audio/renderer.cpp audio/effects.cpp)
 target_include_directories(nexus_kernel PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_kernel PRIVATE ${NEXUS_WARNINGS})
 target_link_libraries(nexus_kernel PUBLIC nexus_cpu nexus_memory nexus_jit nexus_fs nexus_gpu nexus_audio nexus_video)

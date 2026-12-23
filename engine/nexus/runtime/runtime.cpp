@@ -39,8 +39,12 @@ Runtime::Runtime(const LaunchOptions& opt) {
     cfg->present = opt.present;
     cfg->audio = opt.audio;
     cfg->input = opt.input;
+    cfg->user_channel = opt.user_channel;
+    cfg->previous_program = opt.previous_program;
     cfg->romfs = [this](u64 program_id) -> fs::StoragePtr {
-        return process_ && process_->program_id == program_id ? romfs_ : nullptr;
+        if (process_ && process_->program_id == program_id) return romfs_;
+        auto it = programs_.find(program_id);
+        return it == programs_.end() ? nullptr : it->second;
     };
     cfg->data_content = [this](u64 title) -> fs::StoragePtr {
         auto it = add_ons_.find(title);
@@ -194,9 +198,9 @@ std::string Runtime::LoadExeFs(const std::map<std::string, std::vector<u8>>& fil
     return StartMainThread(entry, npdm.main_stack_size, npdm.main_priority, npdm.main_core);
 }
 
-std::string Runtime::LoadContent(fs::StoragePtr file, fs::KeySet& keys, const std::string& name, const std::vector<fs::StoragePtr>& extra) {
+std::string Runtime::LoadContent(fs::StoragePtr file, fs::KeySet& keys, const std::string& name, const std::vector<fs::StoragePtr>& extra, u32 program) {
     GameContent g;
-    if (std::string e = OpenGame(std::move(file), extra, keys, g); !e.empty()) return e;
+    if (std::string e = OpenGame(std::move(file), extra, keys, g, program); !e.empty()) return e;
     for (const std::string& n : g.notes) kernel_->Trace("loader: " + n);
     notes_ = g.notes;
     romfs_ = g.romfs;
@@ -204,11 +208,18 @@ std::string Runtime::LoadContent(fs::StoragePtr file, fs::KeySet& keys, const st
     cfg_->add_ons.clear();
     for (const auto& [id, data] : g.add_ons) cfg_->add_ons.push_back(id);
     add_ons_ = g.add_ons;
+    programs_ = g.programs;
+    cfg_->programs = static_cast<u32>(std::max<size_t>(1, programs_.size()));
     char id[20];
     std::snprintf(id, sizeof id, "%016llx", static_cast<unsigned long long>(g.program_id));
     kernel_->Trace(std::string("loader: program NCA ") + id + (romfs_ ? " with RomFS" : "") + (g.update_version ? ", update version " + std::to_string(g.update_version) : "") +
                    (add_ons_.empty() ? "" : ", " + std::to_string(add_ons_.size()) + " add-ons"));
     return LoadExeFs(g.exefs, name);
+}
+
+void Runtime::LeaveTo(LaunchOptions& next) const {
+    next.user_channel = cfg_->next_channel;
+    next.previous_program = process_ ? static_cast<i32>(process_->program_id - horizon::ApplicationOf(process_->program_id)) : -1;
 }
 
 size_t Runtime::UseFirmware(const std::string& registered_folder, const fs::KeySet& keys) {

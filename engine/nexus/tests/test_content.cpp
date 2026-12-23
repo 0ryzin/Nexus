@@ -50,6 +50,14 @@ void Games(const std::string& dir) {
         CHECK(e.empty() && g.program_id == 0x0100000000AB0000ull && g.update_version == 0 && g.notes.empty(), "the game alone: %s", e.c_str());
         CHECK(Text(g.romfs, "/hello.txt") == "hello from a NEXUS RomFS\n" && Version(g) == "1.0.0" && !g.exefs.count("update.txt") && g.exefs.count("main"), "its files (%s, %s)", Text(g.romfs, "/hello.txt").c_str(), Version(g).c_str());
     }
+    for (u32 program = 0; program < 3; ++program) { // a game of two programs
+        GameContent g;
+        const std::string e = OpenGame(open("two.nsp"), {}, keys, g, program);
+        if (program == 2) { CHECK(e == "the game has no program 2", "%s", e.c_str()); continue; }
+        CHECK(e.empty() && g.program_id == 0x0100000000AB0000ull + program && Version(g) == "1.0.0", "program %u (%s, %s)", program, e.c_str(), Version(g).c_str());
+        CHECK(Text(g.romfs, "/hello.txt") == (program ? "hello from the second program\n" : "hello from a NEXUS RomFS\n"), "its own data");
+        CHECK(g.programs.size() == 2 && Text(g.programs[0x0100000000AB0001ull], "/hello.txt") == "hello from the second program\n" && Text(g.programs[0x0100000000AB0000ull], "/hello.txt") == "hello from a NEXUS RomFS\n", "and the other's");
+    }
     for (int order = 0; order < 2; ++order) {
         GameContent g;
         const std::string e = OpenGame(game, order ? std::vector<fs::StoragePtr>{update, addon, old} : std::vector<fs::StoragePtr>{old, addon, update}, keys, g);

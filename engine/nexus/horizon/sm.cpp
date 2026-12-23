@@ -96,6 +96,7 @@ void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg) {
         k.RegisterService(name, [cfg, n = std::string(name)] { return MakeSystemService(n, cfg); });
     RegisterOfflineServices(k);
     RegisterContentServices(k, cfg);
+    RegisterMoreServices(k, cfg);
 }
 
 } // namespace nexus::horizon

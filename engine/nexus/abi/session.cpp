@@ -176,6 +176,12 @@ std::string Session::DialogJson() {
     }
     return w.Done();
 }
+void Session::DropClosedDialogs() { // those the game took away itself
+    if (!dialog_) return;
+    std::lock_guard<std::mutex> g(m_);
+    std::erase_if(dialogs_, [](const auto& d) { return d.second->closed->load(); });
+    dialog_ = dialogs_.empty() ? 0 : dialogs_.front().first;
+}
 int Session::AnswerDialog(u32 id, bool ok, const std::string& text) {
     std::shared_ptr<horizon::Dialog> d;
     {
@@ -195,6 +201,7 @@ int Session::AnswerDialog(u32 id, bool ok, const std::string& text) {
 }
 
 std::string Session::StatusJson() {
+    DropClosedDialogs();
     std::lock_guard<std::mutex> g(m_);
     JsonWriter w;
     w.Str("state", state_);
@@ -293,6 +300,7 @@ void Session::Loop() {
         fullscreen_ = window_->fullscreen();
         shown_ = true;
     }
+    DropClosedDialogs();
     const bool want = shown_ && !suspended_ && !background_ && !dialog_;
     if (want != visible_) {
         window_->Show(want);
@@ -469,81 +477,13 @@ void Session::Run() {
             if (req_.screenshot_dir.empty() || !gpu::vk::ConvertFrame(horizon::WithPixels(f), rgba, w, h, e)) ++shot_failures_; else SaveShot(rgba, w, h);
         }
     };
-    Stage("preparing");
-    runtime::Runtime rt(opt);
-    horizon::HostConfig& cfg = rt.config();
-    cfg.album_root = req_.screenshot_dir.empty() ? S(own / "album") : req_.screenshot_dir;
-    cfg.present_as = req_.controller_type == "pro" ? input::Present::Pro : req_.controller_type == "dual_joycon" ? input::Present::JoyPair
-                   : req_.controller_type == "handheld" ? input::Present::Handheld : input::Present::Automatic;
-    // (with a thread per core this runs on any of them; the window belongs to this one, whose pacer calls Loop)
-    cfg.controllers = [this, own = std::this_thread::get_id()](input::Frame& f) { if (std::this_thread::get_id() == own) Loop(); f = players_; };
-    cfg.rumble = [this](u32 player, bool right, const input::Rumble& r) {
-        if (req_.keyboard.player1) { if (!player) return; --player; }
-        if (pads_) pads_->SetRumble(player, right, r);
-    };
-    cfg.players = [this] { u32 n = 0; for (const input::PadState& p : players_.pads) n += p.connected; return n; };
-    if (req_.dialogs) cfg.dialog = [this](horizon::Dialog d) {
-        std::lock_guard<std::mutex> g(m_);
-        if (!++dialog_ids_) ++dialog_ids_;
-        dialogs_.emplace_back(dialog_ids_, std::make_shared<horizon::Dialog>(std::move(d)));
-        dialog_ = dialogs_.front().first;
-    };
-    cfg.controllers_asked = [this](u32 min, u32 max) { asked_min_ = min; asked_max_ = max; ++asks_; };
-
-    // the user's Miis, which NEXUS writes before each game (app/mii.go); read only
-    std::string miis;
-    if (ReadFile(data / "nand" / "system" / "save" / "8000000000000030" / "MiiDatabase.dat", miis)) rt.config().mii_database.assign(miis.begin(), miis.end());
-
-    // the game: packaged content with the user's keys, an ExeFS folder or an NRO
-    const fsys::path game = P(req_.game);
-    std::string ext = S(game.extension());
-    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    std::string load_error;
-    if (ext == ".nsp" || ext == ".xci" || ext == ".nca") {
-        fs::KeySet keys;
-        std::string text;
-        if (!ReadFile(data / "keys" / "prod.keys", text)) return Fail("no-keys", "the independent engine needs your prod.keys (NEXUS's Engine/keys folder)");
-        if (std::string e = keys.LoadText(text); !e.empty()) return Fail("keys", "prod.keys: " + e);
-        if (ReadFile(data / "keys" / "title.keys", text))
-            if (std::string e = keys.LoadTitleKeysText(text); !e.empty()) return Fail("keys", "title.keys: " + e);
-        rt.UseFirmware(S(data / "nand" / "system" / "Contents" / "registered"), keys); // the user's, read only
-        std::vector<fs::StoragePtr> extra;
-        for (const std::string& f : req_.contents) extra.push_back(fs::FileStorage::Open(f));
-        load_error = rt.LoadContent(fs::FileStorage::Open(S(game)), keys, S(game.filename()), extra);
-        std::lock_guard<std::mutex> g(m_);
-        for (const std::string& n : rt.notes()) notes_ += (notes_.empty() ? "" : "\n") + n;
-    } else if (ext == ".nro") {
-        std::string bytes;
-        if (!ReadFile(game, bytes)) return Fail("game", "cannot read " + S(game));
-        load_error = rt.LoadNro(std::span<const u8>(reinterpret_cast<const u8*>(bytes.data()), bytes.size()), S(game.filename()));
-    } else if (fsys::is_directory(game)) {
-        std::map<std::string, std::vector<u8>> files;
-        for (const auto& e : fsys::directory_iterator(game)) {
-            if (!e.is_regular_file()) continue;
-            std::string b;
-            if (!ReadFile(e.path(), b)) return Fail("game", "cannot read " + S(e.path()));
-            files[S(e.path().filename())].assign(b.begin(), b.end());
-        }
-        load_error = rt.LoadExeFs(files, S(game.filename()));
-    } else {
-        return Fail("format", "the independent engine opens NSP, XCI, NCA, NRO and ExeFS folders (" + S(game.filename()) + ")");
-    }
-    if (!load_error.empty()) return Fail("load", load_error);
-    if (stop_) return SetState("stopped");
-    if (auto p = rt.process()) { std::lock_guard<std::mutex> g(m_); program_id_ = p->program_id; }
-    {
-        char title[24];
-        std::snprintf(title, sizeof title, "%016llx", static_cast<unsigned long long>(program_id_ ? program_id_ : std::hash<std::string>{}(req_.game))); // (homebrew has no id)
-        const std::string found = disk->Load(S(own / "shaders"), title, [this](u32 done, u32 total) { Stage("shaders", done, total); });
-        std::fprintf(stderr, "nexus engine: %s\n", found.c_str());
-    }
-    Stage("");
     // new shaders are written now and then, so that a crash does not lose them
     struct Saver {
         gpu::vk::DiskCache& disk;
         std::mutex m;
         std::condition_variable wake;
         bool end = false;
+        explicit Saver(gpu::vk::DiskCache& d) : disk(d) {}
         std::thread t{[this] {
             std::unique_lock<std::mutex> l(m);
             while (!wake.wait_for(l, std::chrono::seconds(30), [this] { return end; })) { l.unlock(); disk.Save(); l.lock(); }
@@ -554,65 +494,153 @@ void Session::Run() {
             t.join();
             if (const std::string e = disk.Save(); !e.empty()) std::fprintf(stderr, "nexus engine: %s\n", e.c_str());
         }
-    } saver{*disk, {}, {}};
-    rt.kernel().on_notice = [this](std::string_view s) { Missing(s); };
-    SetState("running");
+    };
+    std::unique_ptr<Saver> saver;
+    // the game, and after it any program of its own it asks for, or itself again (am ExecuteProgram)
+    bool fresh = false;
+    for (i32 program = 0; !stop_;) {
+        i32 next = -1;
+        if (fresh) { // nothing of the last program's memory is known to the new one's renderer
+            renderer = std::make_unique<gpu::vk::VulkanRenderer>(*device);
+            opt.renderer = renderer.get();
+            fresh = false;
+        }
+        Stage("preparing");
+        runtime::Runtime rt(opt);
+        horizon::HostConfig& cfg = rt.config();
+        cfg.album_root = req_.screenshot_dir.empty() ? S(own / "album") : req_.screenshot_dir;
+        cfg.present_as = req_.controller_type == "pro" ? input::Present::Pro : req_.controller_type == "dual_joycon" ? input::Present::JoyPair
+                       : req_.controller_type == "handheld" ? input::Present::Handheld : input::Present::Automatic;
+        // (with a thread per core this runs on any of them; the window belongs to this one, whose pacer calls Loop)
+        cfg.controllers = [this, own = std::this_thread::get_id()](input::Frame& f) { if (std::this_thread::get_id() == own) Loop(); f = players_; };
+        cfg.rumble = [this](u32 player, bool right, const input::Rumble& r) {
+            if (req_.keyboard.player1) { if (!player) return; --player; }
+            if (pads_) pads_->SetRumble(player, right, r);
+        };
+        cfg.players = [this] { u32 n = 0; for (const input::PadState& p : players_.pads) n += p.connected; return n; };
+        if (req_.dialogs) cfg.dialog = [this](horizon::Dialog d) {
+            std::lock_guard<std::mutex> g(m_);
+            if (!++dialog_ids_) ++dialog_ids_;
+            dialogs_.emplace_back(dialog_ids_, std::make_shared<horizon::Dialog>(std::move(d)));
+            dialog_ = dialogs_.front().first;
+        };
+        cfg.controllers_asked = [this](u32 min, u32 max) { asked_min_ = min; asked_max_ = max; ++asks_; };
 
-    // real time: emulated time may run ahead of the wall clock by at most 2 ms; when it falls
-    // more than 100 ms behind (the guest is slower than the console), the gap is not made up
-    auto base_wall = clock::now();
-    u64 base_ticks = rt.kernel().Ticks();
-    if (opt.core_threads) rt.kernel().pacer = [&](u64) { // emulated time is the wall clock; Run stops it when it ends
-        Loop();
-        std::lock_guard<std::mutex> l(m_);
-        return !stop_ && !suspended_ && present_error.empty();
-    };
-    else rt.kernel().pacer = [&](u64 ticks) {
-        Loop();
-        while (suspended_ && !stop_) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            Loop();
-            base_wall = clock::now();
-            { std::lock_guard<std::mutex> l(m_); last_frame_ = base_wall; }
-            base_ticks = ticks;
+        // the user's Miis, which NEXUS writes before each game (app/mii.go); read only
+        std::string miis;
+        if (ReadFile(data / "nand" / "system" / "save" / "8000000000000030" / "MiiDatabase.dat", miis)) rt.config().mii_database.assign(miis.begin(), miis.end());
+
+        // the game: packaged content with the user's keys, an ExeFS folder or an NRO
+        const fsys::path game = P(req_.game);
+        std::string ext = S(game.extension());
+        for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        std::string load_error;
+        if (ext == ".nsp" || ext == ".xci" || ext == ".nca") {
+            fs::KeySet keys;
+            std::string text;
+            if (!ReadFile(data / "keys" / "prod.keys", text)) return Fail("no-keys", "the independent engine needs your prod.keys (NEXUS's Engine/keys folder)");
+            if (std::string e = keys.LoadText(text); !e.empty()) return Fail("keys", "prod.keys: " + e);
+            if (ReadFile(data / "keys" / "title.keys", text))
+                if (std::string e = keys.LoadTitleKeysText(text); !e.empty()) return Fail("keys", "title.keys: " + e);
+            rt.UseFirmware(S(data / "nand" / "system" / "Contents" / "registered"), keys); // the user's, read only
+            std::vector<fs::StoragePtr> extra;
+            for (const std::string& f : req_.contents) extra.push_back(fs::FileStorage::Open(f));
+            load_error = rt.LoadContent(fs::FileStorage::Open(S(game)), keys, S(game.filename()), extra, static_cast<u32>(program));
+            std::lock_guard<std::mutex> g(m_);
+            for (const std::string& n : rt.notes()) notes_ += (notes_.empty() ? "" : "\n") + n;
+        } else if (program) {
+            load_error = "it is not in this file";
+        } else if (ext == ".nro") {
+            std::string bytes;
+            if (!ReadFile(game, bytes)) return Fail("game", "cannot read " + S(game));
+            load_error = rt.LoadNro(std::span<const u8>(reinterpret_cast<const u8*>(bytes.data()), bytes.size()), S(game.filename()));
+        } else if (fsys::is_directory(game)) {
+            std::map<std::string, std::vector<u8>> files;
+            for (const auto& e : fsys::directory_iterator(game)) {
+                if (!e.is_regular_file()) continue;
+                std::string b;
+                if (!ReadFile(e.path(), b)) return Fail("game", "cannot read " + S(e.path()));
+                files[S(e.path().filename())].assign(b.begin(), b.end());
+            }
+            load_error = rt.LoadExeFs(files, S(game.filename()));
+        } else {
+            return Fail("format", "the independent engine opens NSP, XCI, NCA, NRO and ExeFS folders (" + S(game.filename()) + ")");
         }
-        if (stop_) return false;
-        const double guest_ms = static_cast<double>(ticks - base_ticks) / 19200.0;
-        const double wall_ms = std::chrono::duration<double, std::milli>(clock::now() - base_wall).count();
-        if (guest_ms > wall_ms + 2.0) std::this_thread::sleep_for(std::chrono::microseconds(static_cast<i64>((guest_ms - wall_ms) * 1000)));
-        else if (wall_ms > guest_ms + 100.0) { base_wall = clock::now(); base_ticks = ticks; }
-        return !stop_;
-    };
-    if (opt.gpu_thread && !opt.core_threads) rt.kernel().idler = [&](u64 until) -> u64 { // no guest thread can run: wait for the clock, or the GPU
-        for (;;) {
-            Loop();
-            const u64 ticks = rt.kernel().Ticks();
-            if (stop_ || suspended_) return ticks;
-            const auto wall = std::chrono::duration<double, std::milli>(clock::now() - base_wall).count();
-            const u64 now = base_ticks + static_cast<u64>(std::max(wall, 0.0) * 19200.0);
-            if (now >= until) return until;
-            if (rt.kernel().WaitForPost(std::chrono::microseconds(std::min<u64>((until - now) * 10 / 192 + 1, 3000)))) return std::max(now, ticks);
+        if (!load_error.empty()) return Fail("load", program ? "the game went on to its program " + std::to_string(program) + ": " + load_error : load_error);
+        if (stop_) return SetState("stopped");
+        if (auto p = rt.process()) { std::lock_guard<std::mutex> g(m_); program_id_ = p->program_id; }
+        if (!saver) { // (one application's programs share a cache)
+            char title[24];
+            std::snprintf(title, sizeof title, "%016llx", static_cast<unsigned long long>(program_id_ ? program_id_ : std::hash<std::string>{}(req_.game))); // (homebrew has no id)
+            const std::string found = disk->Load(S(own / "shaders"), title, [this](u32 done, u32 total) { Stage("shaders", done, total); });
+            std::fprintf(stderr, "nexus engine: %s\n", found.c_str());
         }
-    };
-    while (!stop_) {
-        const auto r = rt.Run(opt.core_threads ? ~u64{0} : 20'000'000);
-        if (stop_) break;
-        std::string shown_error;
-        { std::lock_guard<std::mutex> l(m_); shown_error = present_error; }
-        if (!shown_error.empty()) return Fail("present", shown_error);
-        if (r.kind == kernel::RunResult::AllExited) break;
-        if (r.kind == kernel::RunResult::Stopped) { // a NEXUS gap or a guest fault
-            Missing("(the game stopped here) " + r.message);
-            return Fail("engine", r.message);
-        }
-        if (r.kind == kernel::RunResult::Deadlock) return Fail("deadlock", r.message);
-        Loop();
-        while (opt.core_threads && suspended_ && !stop_) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        Stage("");
+        if (!saver) saver = std::make_unique<Saver>(*disk);
+        rt.kernel().on_notice = [this](std::string_view s) { Missing(s); };
+        SetState("running");
+
+        // real time: emulated time may run ahead of the wall clock by at most 2 ms; when it falls
+        // more than 100 ms behind (the guest is slower than the console), the gap is not made up
+        auto base_wall = clock::now();
+        u64 base_ticks = rt.kernel().Ticks();
+        if (opt.core_threads) rt.kernel().pacer = [&](u64) { // emulated time is the wall clock; Run stops it when it ends
             Loop();
             std::lock_guard<std::mutex> l(m_);
-            last_frame_ = clock::now();
+            return !stop_ && !suspended_ && present_error.empty();
+        };
+        else rt.kernel().pacer = [&](u64 ticks) {
+            Loop();
+            while (suspended_ && !stop_) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                Loop();
+                base_wall = clock::now();
+                { std::lock_guard<std::mutex> l(m_); last_frame_ = base_wall; }
+                base_ticks = ticks;
+            }
+            if (stop_) return false;
+            const double guest_ms = static_cast<double>(ticks - base_ticks) / 19200.0;
+            const double wall_ms = std::chrono::duration<double, std::milli>(clock::now() - base_wall).count();
+            if (guest_ms > wall_ms + 2.0) std::this_thread::sleep_for(std::chrono::microseconds(static_cast<i64>((guest_ms - wall_ms) * 1000)));
+            else if (wall_ms > guest_ms + 100.0) { base_wall = clock::now(); base_ticks = ticks; }
+            return !stop_;
+        };
+        if (opt.gpu_thread && !opt.core_threads) rt.kernel().idler = [&](u64 until) -> u64 { // no guest thread can run: wait for the clock, or the GPU
+            for (;;) {
+                Loop();
+                const u64 ticks = rt.kernel().Ticks();
+                if (stop_ || suspended_) return ticks;
+                const auto wall = std::chrono::duration<double, std::milli>(clock::now() - base_wall).count();
+                const u64 now = base_ticks + static_cast<u64>(std::max(wall, 0.0) * 19200.0);
+                if (now >= until) return until;
+                if (rt.kernel().WaitForPost(std::chrono::microseconds(std::min<u64>((until - now) * 10 / 192 + 1, 3000)))) return std::max(now, ticks);
+            }
+        };
+        while (!stop_) {
+            const auto r = rt.Run(opt.core_threads ? ~u64{0} : 20'000'000);
+            if (stop_) break;
+            std::string shown_error;
+            { std::lock_guard<std::mutex> l(m_); shown_error = present_error; }
+            if (!shown_error.empty()) return Fail("present", shown_error);
+            if (r.kind == kernel::RunResult::AllExited) { next = rt.next_program(); break; }
+            if (r.kind == kernel::RunResult::Stopped) { // a NEXUS gap or a guest fault
+                Missing("(the game stopped here) " + r.message);
+                return Fail("engine", r.message);
+            }
+            if (r.kind == kernel::RunResult::Deadlock) return Fail("deadlock", r.message);
+            Loop();
+            while (opt.core_threads && suspended_ && !stop_) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                Loop();
+                std::lock_guard<std::mutex> l(m_);
+                last_frame_ = clock::now();
+            }
         }
+        if (stop_ || next < 0) break;
+        std::fprintf(stderr, "nexus engine: the game goes on to its program %d\n", next);
+        rt.LeaveTo(opt);
+        program = next;
+        fresh = true;
     }
     SetState("stopped");
 }
