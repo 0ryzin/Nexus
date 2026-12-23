@@ -399,6 +399,11 @@ bool ReadProgramCached(ProgramCodeCache& cache, AddressSpace& as, u64 addr, u32 
 }
 
 // ---------------- MAXWELL_B (0xB197) ----------------
+// Without a cache kept on disk: one of this run, whose programs are made for the renderer's device all the same.
+void NeedShaderCache(Gpu& gpu) {
+    if (!gpu.shader_cache && gpu.renderer) gpu.shader_cache = gpu.renderer->NewShaderCache();
+    if (!gpu.shader_cache) gpu.shader_cache = std::make_shared<shader::ShaderCache>();
+}
 // Tells what the renderer put zeros for, and hands its answer on.
 std::string Told(Gpu& gpu, std::string answer) {
     for (const std::string& what : gpu.renderer->notices) gpu.TellOnce(what);
@@ -572,7 +577,7 @@ private:
         const bool feedback = regs_[0x0744 / 4] & 1; // SET_STREAM_OUTPUT
         d.feedback_offset = feedback_offset_.data();
         d.regs = regs_.data();
-        if (!c.gpu.shader_cache) c.gpu.shader_cache = std::make_shared<shader::ShaderCache>();
+        NeedShaderCache(c.gpu);
         const u64 region = (u64{regs_[0x1608 / 4] & 0xFF} << 32) | regs_[0x160C / 4];
         static const char* kSlot[6] = {"vertex A", "vertex", "tessellation init", "tessellation", "geometry", "pixel"};
         std::string summary;
@@ -801,7 +806,7 @@ private:
         d.vertex_count = 4;
         d.instance_count = 1;
         d.regs = regs.data();
-        if (!c.gpu.shader_cache) c.gpu.shader_cache = std::make_shared<shader::ShaderCache>();
+        NeedShaderCache(c.gpu);
         const auto program = [&](u32 j, shader::SpirvStage stage, const u32* words, size_t bytes, shader::StageInterface iface, u32 slot, std::shared_ptr<const std::vector<u32>> data) {
             DrawStage& st = d.stages[j];
             st.enabled = true;
@@ -1136,7 +1141,7 @@ private:
     // no header. After the launch, the QMD's semaphore releases (without reductions) are written.
     Exec Launch(Ctx& c) {
         if (!c.gpu.renderer) return c.Gap("compute launch: no renderer is attached yet (GPU step E)");
-        if (!c.gpu.shader_cache) c.gpu.shader_cache = std::make_shared<shader::ShaderCache>();
+        NeedShaderCache(c.gpu);
         const u64 qmd_addr = u64{regs_[0x02B4 / 4]} << 8;
         u32 q[64];
         if (!c.as.Read(qmd_addr, q, sizeof q)) return c.Gap("GPU channel error: QMD at unmapped GPU address " + Hex(qmd_addr));
