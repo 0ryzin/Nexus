@@ -453,10 +453,15 @@ void TextureTypes(Gpu& gpu, shader::StageInterface& iface, const shader::Compile
 
 class Maxwell3D final : public Engine {
 public:
-    // What a new channel's registers hold is not documented, and drivers count on some of it. Two sources: what
-    // deko3d (tested on the hardware) draws correctly without ever writing, and the values that games were found to
-    // count on, as the Lichii engine starts with (docs/stage2/RENDERER.md, "Start values"). Everything else is zero.
+    // Drivers count on what a new channel's registers hold: Mesa never says, for one, that a pixel program's constants
+    // are group 4. Three sources: the list the Linux driver starts these chips with (start_values.inc); and, before
+    // it, what deko3d (tested on the hardware) draws correctly without ever writing and what games were found to count
+    // on, as the Lichii engine starts with (docs/stage2/RENDERER.md, "Start values"). Everything else is zero.
     Maxwell3D() {
+        static constexpr struct { u32 method, count, stride, value; } kStart[] = {
+#include "gpu/start_values.inc"
+        };
+        for (const auto& s : kStart) for (u32 k = 0; k < s.count; ++k) regs_[(s.method + k * s.stride) / 4] = shadow_[(s.method + k * s.stride) / 4] = s.value;
         const auto start = [this](u32 m, u32 v) { regs_[m / 4] = shadow_[m / 4] = v; };
         const auto each = [&](u32 m, u32 stride, u32 n, u32 v) { for (u32 k = 0; k < n; ++k) start(m + k * stride, v); };
         constexpr u32 one = 0x3F800000; // 1.0f
@@ -1186,7 +1191,12 @@ private:
 // - Gaps: filtering or converting integers, ROP and blending, colour keys.
 class TwoD final : public Engine {
 public:
-    TwoD() { regs_[0x026C / 4] = 1; } // rendering (copies) enabled
+    TwoD() {
+        regs_[0x026C / 4] = 1; // rendering (copies) enabled
+        // the surfaces a new channel holds (nouveau, ctxgf100.c, gf100_grctx_init_902d_0): linear, 256x256, A8R8G8B8
+        for (const auto& [m, v] : {std::pair{0x200u, 0xCFu}, {0x204u, 1u}, {0x208u, 0x20u}, {0x20Cu, 1u}, {0x214u, 0x80u}, {0x218u, 0x100u}, {0x21Cu, 0x100u},
+                                   {0x230u, 0xCFu}, {0x234u, 1u}, {0x238u, 0x20u}, {0x23Cu, 1u}, {0x244u, 0x80u}, {0x248u, 0x100u}, {0x24Cu, 0x100u}}) regs_[m / 4] = v;
+    }
     u32 Class() const override { return 0x902D; }
     Exec Write(u32 m, u32 v, Ctx& c) override {
         if (m / 4 >= regs_.size()) return c.Gap("GPU channel error: 2D method " + Hex(m));
