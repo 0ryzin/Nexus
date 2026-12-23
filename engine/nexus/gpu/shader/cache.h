@@ -31,7 +31,7 @@
 namespace nexus::gpu::shader {
 
 // Bump whenever translation, optimisation or emission change what is generated.
-constexpr u32 kShaderCompilerVersion = 13; // 13: control stores without a vertex; 12: comparisons in the program; 10: MUFU apart from its RRO, FMUL's scale, textures that are not there; 9: start values, doubles, gather offsets for AMD and Intel (23 Dec 2026); 8: position swizzle, colour saturation, sample offsets in registers, handles of several words; 7: vertex id offset, dual source, clip planes; 6: transform feedback (22 Dec 2026); 5: jump tables; 4: storage images, texture handles in registers, TMML, four gather offsets, half results (22 Dec 2026); 3: condition codes, functions, 25 more instructions, effects under a predicate (22 Dec 2026); 2: textures, depth, local memory, geometry, ... (16 Dec 2026)
+constexpr u32 kShaderCompilerVersion = 14; // 14: OpenGL's fixed attributes; 13: control stores without a vertex; 12: comparisons in the program; 10: MUFU apart from its RRO, FMUL's scale, textures that are not there; 9: start values, doubles, gather offsets for AMD and Intel (23 Dec 2026); 8: position swizzle, colour saturation, sample offsets in registers, handles of several words; 7: vertex id offset, dual source, clip planes; 6: transform feedback (22 Dec 2026); 5: jump tables; 4: storage images, texture handles in registers, TMML, four gather offsets, half results (22 Dec 2026); 3: condition codes, functions, 25 more instructions, effects under a predicate (22 Dec 2026); 2: textures, depth, local memory, geometry, ... (16 Dec 2026)
 
 struct CompiledShader {
     SpirvStage stage = SpirvStage::Vertex;
@@ -59,7 +59,7 @@ struct CompiledShader {
     std::vector<std::pair<u32, u32>> global_bases;
     std::set<u32> array_handles;               // Program::array_handles
     std::vector<ir::HandleExpr> handle_exprs; // of texture and image handles with ir::kHandleExpr
-    std::array<u32, 4> generic_inputs{}, generic_outputs{}; // components read and written (StageInterface::missing_inputs)
+    std::array<u32, kVaryingWords> generic_inputs{}, generic_outputs{}; // components read and written (StageInterface::missing_inputs)
     std::vector<u32> global_images;  // the image uses whose memory is accessed
     std::string global_unresolved;
     bool global_writes = false;

@@ -577,7 +577,7 @@ private:
         static const char* kSlot[6] = {"vertex A", "vertex", "tessellation init", "tessellation", "geometry", "pixel"};
         std::string summary;
         std::vector<u8> program_a; // vertex program A
-        std::array<u32, 4> written{}; // by the program before
+        decltype(shader::CompiledShader::generic_outputs) written{}; // by the program before
         std::map<u32, u32> first_constants;
         auto d_stage = [&](u32 j) { return Bits(regs_[(0x2000 + j * 64) / 4], 0, 0) != 0 || (j == 4 && d.fills_rectangles); };
         d.fills_rectangles = FillsRectangles(d, feedback, region, c);
@@ -640,6 +640,7 @@ private:
                 if (iface.color_output[0] != shader::AttrType::Float) iface.alpha_func = 7; // (integers have no alpha test: OpenGL's rule)
             }
             if (st.stage == shader::SpirvStage::Fragment) iface.dual_source = DualSource();
+            if (st.stage == shader::SpirvStage::Fragment) iface.flat_colors = regs_[0x12D4 / 4] == 1 || regs_[0x12D4 / 4] == 0x1D00; // SET_SHADE_MODE
             if (st.stage == shader::SpirvStage::Fragment) iface.color_saturate = regs_[0x13A8 / 4] & 0x33333333; // SET_PS_SATURATE
             // draws of points: the last program before rasterisation must write PointSize (Vulkan). From
             // the program when SET_ATTRIBUTE_POINT_SIZE (0x1910) is enabled, else SET_POINT_SIZE (0x1518)
@@ -703,9 +704,9 @@ private:
             // textures with integer formats are sampled with integer types: compiled again with their handles
             // (a texture that cannot be read is left to the renderer, which names the reason)
             TextureTypes(c.gpu, iface, *st.shader, regs_.data(), st.cbufs.data(), c.as, -1);
-            const std::array<u32, 4> read = st.shader->generic_inputs;
-            if (j > 1) for (u32 k = 0; k < 4; ++k) iface.missing_inputs[k] = read[k] & ~written[k];
-            if (iface.missing_inputs != std::array<u32, 4>{} || !iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty() || !iface.texture_compare.empty() || !iface.image_shape.empty()) {
+            const auto read = st.shader->generic_inputs;
+            if (j > 1) for (u32 k = 0; k < read.size(); ++k) iface.missing_inputs[k] = read[k] & ~written[k];
+            if (iface.missing_inputs != decltype(iface.missing_inputs){} || !iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty() || !iface.texture_compare.empty() || !iface.image_shape.empty()) {
                 st.shader = c.gpu.shader_cache->Get(st.stage, guest, iface);
                 if (!st.shader->Ok()) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + st.shader->error);
             }
@@ -730,12 +731,12 @@ private:
         return tess ? Bits(regs_[0x320 / 4], 9, 8) >= 2 : d.topology >= 4 && d.topology <= 6;
     }
     // The pixel program's inputs that are not interpolated, a bit for each component.
-    std::array<u32, 4> FlatInputs(u64 region, AddressSpace& as) const {
-        std::array<u32, 4> flat{};
+    decltype(shader::CompiledShader::generic_inputs) FlatInputs(u64 region, AddressSpace& as) const {
+        decltype(shader::CompiledShader::generic_inputs) flat{};
         u32 words[20];
         shader::ShaderHeader h;
         if (!(regs_[(0x2000 + 5 * 64) / 4] & 1) || !as.Read(region + regs_[(0x2004 + 5 * 64) / 4], words, sizeof words) || !shader::ParseShaderHeader(words, h).empty()) return flat;
-        for (u32 k = 0; k < 128; ++k)
+        for (u32 k = 0; k < 4 * shader::kVaryingSlots; ++k)
             if (h.pixel_input_mode[k / 4][k % 4] == shader::PixelImap::Constant) flat[k / 32] |= 1u << (k % 32);
         return flat;
     }

@@ -70,6 +70,10 @@ struct HostConfig {
     // the same step by step. `present` is then called on that thread.
     bool gpu_thread = false;
     std::string sd_root;   // host folder used as the SD card ("" = none)
+    // The homebrew program that runs, as it finds itself on its SD card, wherever the file is on this computer:
+    // the path ("/switch/name.nro") and the whole file, which can be read there.
+    std::string program_path;
+    fs::StoragePtr program_file;
     std::string save_root; // host folder for save data ("" = none); never the production engine's
     std::function<fs::StoragePtr(u64 program_id)> romfs; // the RomFS of a loaded program, if any
     std::set<std::string> open_saves; // (fsp-srv bookkeeping: save data currently mounted)
