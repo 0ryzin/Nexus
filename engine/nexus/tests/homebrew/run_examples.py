@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+# Runs homebrew programs (NRO files) that others wrote on NEXUS and says how each one ended. Meant for
+# devkitPro's switch-examples, built with their own toolchain in CI (not part of NEXUS): programs that show
+# something, take a controller's buttons and end when Plus is pressed. Original NEXUS tool.
+#   run_examples.py <nexus_run> <folder with .nro files> [--expect expected.txt] [--only NAME] [--frames DIR]
+# expected.txt: "<name> <how it ends>" for those that do not end normally: a part of what nexus_run says.
+import argparse, os, re, subprocess, sys, tempfile
+
+ap = argparse.ArgumentParser()
+ap.add_argument("run")
+ap.add_argument("folder")
+ap.add_argument("--expect")
+ap.add_argument("--only")
+ap.add_argument("--frames")
+ap.add_argument("--timeout", type=int, default=60)
+a = ap.parse_args()
+expected = {}
+if a.expect:
+    for l in open(a.expect):
+        if l.strip() and not l.startswith("#"): expected[l.split()[0]] = l.split(None, 1)[1].strip()
+
+def picture(path):
+    """What a frame shows, in numbers: colours, and how much of it is not the most frequent one."""
+    d = open(path, "rb").read()
+    m = re.match(rb"P6\n(\d+) (\d+)\n255\n", d)
+    px = memoryview(d)[m.end():]
+    count = {}
+    for i in range(0, len(px) - 2, 3 * 7): # (every seventh pixel)
+        c = bytes(px[i:i + 3]); count[c] = count.get(c, 0) + 1
+    total = sum(count.values())
+    return "%sx%s, %d colours, %.1f%% drawn" % (m[1].decode(), m[2].decode(), len(count), 100 - 100 * max(count.values()) / total)
+
+results = []
+programs = sorted(os.path.join(d, f) for d, _, fs in os.walk(a.folder) for f in fs if f.endswith(".nro"))
+for p in programs:
+    name = os.path.relpath(os.path.dirname(p), a.folder).replace(os.sep, "/")
+    if name == ".": name = os.path.basename(p)[:-4]
+    if a.only and a.only not in name: continue
+    with tempfile.TemporaryDirectory() as t:
+        frames = os.path.join(a.frames, name.replace("/", "_")) if a.frames else os.path.join(t, "frames")
+        os.makedirs(os.path.join(t, "sd", "switch"))
+        cmd = [a.run, p, "--jit", "--vulkan", "--sd", os.path.join(t, "sd"), "--saves", os.path.join(t, "save"), "--frames", frames, "--frame-every", "10",
+               "--max-instructions", "40000000000", "--press", "0x1@30"] + [x for k in range(75, 400, 40) for x in ("--press", "0x400@%d" % k)]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=a.timeout, env={**os.environ, "NEXUS_AUDIO": "none"})
+            said = [l for l in r.stderr.splitlines() if "Vulkan device" not in l and "audio to" not in l]
+            end = said[-1] if said else ""
+            notices = [l.split("notice: ", 1)[1] for l in said if "notice: " in l]
+        except subprocess.TimeoutExpired:
+            end, notices = "still running after %d seconds" % a.timeout, []
+        shots = sorted(os.listdir(frames), key=lambda f: int(re.sub(r"\D", "", f) or 0)) if os.path.isdir(frames) else []
+        shown = picture(os.path.join(frames, shots[-2 if len(shots) > 1 else -1])) if shots else "no picture"
+    fine = "all processes exited" in end
+    ok = expected[name] in end if name in expected else fine
+    if not fine: end = re.sub(r"^.*?guest instructions: ", "", re.sub(r"process \S+: ", "", end))
+    results.append((ok, fine, name, end, shown, notices))
+    print("%s %-44s %s | %s" % ("ok  " if ok else "FAIL", name, "ended" if fine else end[:300], shown), flush=True)
+    for n in notices[:6]: print("       told: " + n[:240])
+bad = [r for r in results if not r[0]]
+print("%d programs: %d ended normally, %d otherwise as expected, %d failures" % (len(results), sum(r[1] for r in results), sum(r[0] and not r[1] for r in results), len(bad)))
+if os.environ.get("GITHUB_ACTIONS"): # where the run's page shows it (ten lines at most)
+    lines = ["%s %s: %s | %s%s" % ("ok" if ok else "FAIL", n, "ended" if f else e[:220], s, " | told: " + "; ".join(x[:110] for x in t[:3]) if t else "") for ok, f, n, e, s, t in results]
+    step = max(1, (len(lines) + 8) // 9)
+    for i in range(0, len(lines), step): print("::notice title=programs::" + "%0A".join(lines[i:i + step]))
+sys.exit(bool(bad) or not results)

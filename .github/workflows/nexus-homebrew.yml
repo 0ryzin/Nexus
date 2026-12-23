@@ -1,0 +1,44 @@
+# Programs that NEXUS did not write, on NEXUS's own engine: devkitPro's switch-examples (libnx, deko3d, Mesa's
+# OpenGL, SDL2), built with devkitPro's toolchain from its container and run on a software Vulkan driver.
+# They are fetched and built here only and are not part of NEXUS. This is not a test on a graphics card.
+name: nexus-homebrew
+on:
+  push:
+    paths: ['engine/nexus/**', '.github/workflows/nexus-homebrew.yml']
+  workflow_dispatch:
+jobs:
+  switch-examples:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      EXAMPLES_COMMIT: 6697868
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build cmake python3 python3-cryptography libvulkan-dev mesa-vulkan-drivers libxcb1-dev lld
+      - name: Build the examples (devkitPro's container)
+        run: |
+          git clone -q https://github.com/switchbrew/switch-examples.git
+          git -C switch-examples checkout -q "$EXAMPLES_COMMIT"
+          cat > switch-examples/all.sh <<'S'
+          source /etc/profile.d/devkit-env.sh
+          dkp-pacman -Q | grep -E "libnx|deko3d|devkitA64 |switch-mesa|switch-sdl2 " || true
+          for m in $(find . -name Makefile | sort); do
+            d=$(dirname "$m"); [ -d "$d/source" ] || continue
+            make -C "$d" -j4 > /tmp/log 2>&1 || { echo "not built: $d: $(grep -m1 -i error /tmp/log)"; }
+          done
+          chmod -R a+rwX .
+          S
+          docker run --rm -v "$PWD/switch-examples:/src" -w /src devkitpro/devkita64 bash all.sh | tee built.txt
+          find switch-examples -name "*.nro" | wc -l
+          sed 's/^/::notice title=build::/' built.txt | head -9
+      - name: Build NEXUS
+        run: |
+          cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build --target nexus_run
+      - name: Run them
+        run: |
+          export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          python3 engine/nexus/tests/homebrew/run_examples.py build/nexus_run switch-examples --expect engine/nexus/tests/homebrew/expected.txt
