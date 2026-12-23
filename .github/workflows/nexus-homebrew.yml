@@ -97,4 +97,21 @@ jobs:
       - name: Run them
         run: |
           export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
-          python3 engine/nexus/tests/homebrew/run_examples.py build/nexus_run apps --expect engine/nexus/tests/homebrew/expected_apps.txt --sd sd --timeout 240
+          python3 engine/nexus/tests/homebrew/run_examples.py build/nexus_run apps --expect engine/nexus/tests/homebrew/expected_apps.txt --sd sd --timeout 150
+      # The same game in the application: from the library into NEXUS's own window
+      - uses: actions/setup-go@v5
+        if: always()
+        with:
+          go-version: "1.24"
+          cache-dependency-path: app/go.sum
+      - name: Quake in the NEXUS window
+        if: always()
+        run: |
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libxtst6 xvfb xauth imagemagick
+          cmake --build build --target nexus_engine
+          (cd app && CGO_ENABLED=1 go build -tags webkitgtk -o /tmp/nexus .)
+          export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 timeout 900 dbus-run-session -- xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
+            python3 app/tools/uitest/native_app.py /tmp/nexus /tmp/nexus-test build/nexus_engine.so apps/quakespasm/quakespasmnx.nro sd/switch/quakespasmnx 300 2>&1 | tee result.txt || true
+          echo "::notice title=programs::window $(grep "^PASS" result.txt | tr '\n' '~' | sed 's/~/%0A/g')"
+          if ! grep -q "^PASS closed" result.txt || grep -q "^FAIL" result.txt; then grep -v "^PASS" result.txt | tail -c 3500 | tr '\n' '~' | sed 's/~/%0A/g; s/^/::error title=programs::window /'; exit 1; fi
