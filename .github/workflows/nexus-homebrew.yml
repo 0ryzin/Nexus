@@ -42,3 +42,59 @@ jobs:
         run: |
           export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
           python3 engine/nexus/tests/homebrew/run_examples.py build/nexus_run switch-examples --expect engine/nexus/tests/homebrew/expected.txt
+
+  # Larger programs that others wrote, and one whole game: QuakespasmNX (GPL) with the data of LibreQuake, a free game (BSD).
+  # They are built and fetched on the runner only; nothing of them is in this repository or in NEXUS.
+  apps:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build cmake python3 python3-cryptography libvulkan-dev mesa-vulkan-drivers libxcb1-dev lld
+      - name: Build the programs (devkitPro's container)
+        run: |
+          mkdir -p src apps/quakespasm apps/nx-hbmenu apps/borealis
+          get() { git clone -q "https://github.com/$1.git" "src/$2"; git -C "src/$2" checkout -q "$3"; git -C "src/$2" submodule update -q --init --recursive; }
+          get fgsfdsfgs/QuakespasmNX quake 85af2dc50e680c85a2ea36ebb8d6e0e802d9b426
+          get switchbrew/nx-hbmenu hbmenu 6a532bc
+          get natinusala/borealis borealis 20e2d33
+          cat > src/all.sh <<'S'
+          source /etc/profile.d/devkit-env.sh
+          git config --global --add safe.directory '*'
+          b() { ( cd "$1"; shift; "$@" ) > /tmp/log 2>&1 || { echo "not built: $1 $*: $(grep -m3 -i "error\|not found" /tmp/log | tr '\n' ' ')"; }; }
+          # (written for older compilers)
+          sed -i 's/:=\t-g -Wall -O3/:=\t-std=gnu17 -g -Wall -O3/' quake/quakespasm/Makefile.nx
+          sed -i 's/-std=c++1z -O2/-std=c++1z -include optional -O2/' borealis/Makefile
+          b quake/quakespasm make -f Makefile.nx -j4
+          (cd hbmenu && mkdir -p romfs && python3 -c "import zipfile,os; z=zipfile.ZipFile('romfs/assets.zip','w'); [z.write('assets/'+f,f) for f in sorted(os.listdir('assets'))]" || (command -v zip && zip -rjq romfs/assets.zip assets))
+          b hbmenu make nx
+          b borealis make -j4
+          find . -name "*.nro"
+          chmod -R a+rwX .
+          S
+          docker run --rm -v "$PWD/src:/src" -w /src devkitpro/devkita64 bash all.sh | tee built.txt
+          sed 's/^/::notice title=build::/' built.txt | head -9
+          cp src/quake/quakespasm/*.nro apps/quakespasm/ || true
+          cp src/hbmenu/*.nro apps/nx-hbmenu/ || true
+          cp src/borealis/*.nro apps/borealis/ || true
+      - name: LibreQuake's data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p lq sd
+          gh release download v0.09-beta -R lavenderdotpet/LibreQuake -p 'full.zip' -D lq
+          (cd lq && unzip -q full.zip)
+          D=$(dirname "$(find lq -iname pak0.pak | head -1)")
+          cp -r "$D" sd/id1
+          echo "::notice title=data::$(ls -la sd/id1 | tr '\n' ';' | cut -c1-600)"
+      - name: Build NEXUS
+        run: |
+          cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build --target nexus_run
+      - name: Run them
+        run: |
+          export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          python3 engine/nexus/tests/homebrew/run_examples.py build/nexus_run apps --expect engine/nexus/tests/homebrew/expected_apps.txt --sd sd --timeout 240

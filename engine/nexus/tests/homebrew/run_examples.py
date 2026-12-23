@@ -4,7 +4,7 @@
 # something, take a controller's buttons and end when Plus is pressed. Original NEXUS tool.
 #   run_examples.py <nexus_run> <folder with .nro files> [--expect expected.txt] [--only NAME] [--frames DIR]
 # expected.txt: "<name> <how it ends>" for those that do not end normally: a part of what nexus_run says.
-import argparse, os, re, subprocess, sys, tempfile
+import argparse, os, re, shutil, signal, subprocess, sys, tempfile
 
 ap = argparse.ArgumentParser()
 ap.add_argument("run")
@@ -14,13 +14,14 @@ ap.add_argument("--only")
 ap.add_argument("--frames")
 ap.add_argument("--dump", action="append", default=[]) # programs whose first draws are printed (NEXUS_DRAW_DUMP)
 ap.add_argument("--timeout", type=int, default=60)
+ap.add_argument("--sd") # a folder whose files each program finds on its SD card
 a = ap.parse_args()
 expected = {}
 if a.expect:
     for l in open(a.expect):
         if l.strip() and not l.startswith("#"): expected[l.split()[0]] = l.split(None, 1)[1].strip()
 
-DRAWS = ("graphics/deko3d/", "graphics/opengl/", "graphics/sdl2/") # these must show more than a menu's two colours
+DRAWS = ("graphics/deko3d/", "graphics/opengl/", "graphics/sdl2/") + tuple(k for k in ("quakespasm", "nx-hbmenu", "borealis")) # these must show more than a menu's two colours
 
 def picture(path):
     """What a frame shows, in numbers: colours, and how much of it is not the most frequent one."""
@@ -37,7 +38,12 @@ def picture(path):
 # A program with a menu: runs of its own for each entry. (name, buttons pressed at which frame)
 def entry(k): # Down k times, A; Plus leaves the entry, then the menu
     return ["0x8000@%d" % (20 + 24 * i) for i in range(k)] + ["0x1@%d" % (20 + 24 * k)] + ["0x400@%d" % f for f in range(24 * k + 160, 24 * k + 500, 40)]
-MENUS = {"graphics/deko3d/deko_examples": [("%02d" % (k + 1), entry(k)) for k in range(9)]}
+# Larger programs (nexus-homebrew.yml, "apps"): buttons over some minutes, their pictures shown one after another; they are
+# ended from outside. (Quake begins with recorded play, then: a menu, a new game, forward and fire.)
+APPS = {"quakespasm": ["0x1@%d" % f for f in (200, 260, 320, 380)] + ["0x100@%d" % f for f in range(440, 3000, 30)] + ["0x200@%d" % f for f in range(455, 3000, 90)],
+        "nx-hbmenu": ["0x8000@%d" % f for f in range(60, 200, 30)] + ["0x400@400"],
+        "borealis": ["0x8000@%d" % f for f in range(60, 400, 40)] + ["0x1@420", "0x2@520"] + ["0x4000@%d" % f for f in range(560, 700, 40)]}
+MENUS = {**{k: [("run", v)] for k, v in APPS.items()}, "graphics/deko3d/deko_examples": [("%02d" % (k + 1), entry(k)) for k in range(9)]}
 
 results = []
 programs = sorted(os.path.join(d, f) for d, _, fs in os.walk(a.folder) for f in fs if f.endswith(".nro"))
@@ -51,16 +57,18 @@ for p in programs:
       with tempfile.TemporaryDirectory() as t:
           frames = os.path.join(a.frames, name.replace("/", "_")) if a.frames else os.path.join(t, "frames")
           os.makedirs(os.path.join(t, "sd", "switch"))
+          if a.sd: shutil.copytree(a.sd, os.path.join(t, "sd"), dirs_exist_ok=True)
           cmd = [a.run, p, "--jit", "--vulkan", "--sd", os.path.join(t, "sd"), "--saves", os.path.join(t, "save"), "--frames", frames, "--frame-every", "10",
-                 "--max-instructions", "40000000000", ] + [x for q in presses for x in ("--press", q)]
+                 "--max-instructions", "40000000000" if base not in APPS else "4000000000000"] + [x for q in presses for x in ("--press", q)]
           try:
-              r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=a.timeout, env={**os.environ, "NEXUS_AUDIO": "none", "NEXUS_DRAW_DUMP": "2" if name in a.dump else "0"})
+              r = subprocess.run(["timeout", "-s", "INT", str(a.timeout)] + cmd, capture_output=True, text=True, errors="replace", timeout=a.timeout + 20, env={**os.environ, "NEXUS_AUDIO": "none", "NEXUS_DRAW_DUMP": "2" if name in a.dump else "0"})
               said = [l for l in r.stderr.splitlines() if "Vulkan device" not in l and "audio to" not in l and not l.startswith("[draw]")]
               draws = [l for l in r.stderr.splitlines() if l.startswith("[draw]")]
               if draws and os.environ.get("GITHUB_ACTIONS"):
                   text = "%0A".join(l[7:] for l in draws).replace(" 0000000000000000", " 0") # (a message holds 4 KB, a step ten of them)
                   for k in range(0, min(len(text), 8 * 3900), 3900): print("::notice title=draws::~%02d~" % (k // 3900) + text[k:k + 3900])
               end = said[-1] if said else ""
+              if r.returncode == 124: end = "still running after %d seconds" % a.timeout
               notices = [l.split("notice: ", 1)[1] for l in said if "notice: " in l]
               lost = [l for l in said if " not written " in l]
               if lost: notices.insert(0, "%d frames not written: %s" % (len(lost), lost[0].split(": ", 1)[-1]))
@@ -68,6 +76,7 @@ for p in programs:
               end, notices = "still running after %d seconds" % a.timeout, []
           shots = sorted(os.listdir(frames), key=lambda f: int(re.sub(r"\D", "", f) or 0)) if os.path.isdir(frames) else []
           path = lambda f: os.path.join(frames, f)
+          colours = max((int(re.search(r"(\d+) colours", picture(path(f)))[1]) for f in shots), default=0) if name.startswith(DRAWS) else 0
           if not shots: shown = "no picture"
           elif part: # what came one after another; its menu has two colours
               pics = [picture(path(f)) for f in shots]
@@ -75,7 +84,7 @@ for p in programs:
           else: shown = picture(path(shots[-2 if len(shots) > 1 else -1]))
       fine = "all processes exited" in end
       ok = expected[name] in end if name in expected else fine
-      if ok and name.startswith(DRAWS) and not any(int(re.search(r"(\d+) colours", picture(path(f)))[1]) > 2 for f in shots): ok, shown = False, "NOTHING DRAWN: " + shown
+      if ok and name.startswith(DRAWS) and colours <= 2: ok, shown = False, "NOTHING DRAWN: " + shown
       if not fine: end = re.sub(r"^.*?guest instructions: ", "", re.sub(r"process \S+: ", "", end))
       results.append((ok, fine, name, end, shown, notices))
       print("%s %-44s %s | %s" % ("ok  " if ok else "FAIL", name, "ended" if fine else end[:300], shown), flush=True)
