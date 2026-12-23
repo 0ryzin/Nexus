@@ -262,11 +262,14 @@ bool ReadTextureHeader(const u32* regs, const ConstantBufferBinding* cbufs, cons
     return ReadHandle(regs, cbufs, exprs, as, handle, word, why) && ReadHeader(regs, as, word & 0xFFFFF, tic, why);
 }
 
+bool IsDepthFormat(u32 components) {
+    switch (components) { case 0x3a: case 0x2a: case 0x2b: case 0x29: case 0x2f: case 0x30: return true; default: return false; }
+}
+
 bool TextureFitsUse(const TextureHeader& h, const shader::ir::TexBinding& use) {
     using shader::ir::TexDim;
-    bool depth = false;
-    switch (h.components) { case 0x3a: case 0x2a: case 0x2b: case 0x29: case 0x2f: case 0x30: depth = true; break; default: break; }
-    if (!h.address || (use.shadow && !depth) || use.ms != (h.multi_sample_count != 0)) return false;
+    const bool whole = h.r_type == 3 || h.r_type == 4; // integers are not compared
+    if (!h.address || (use.shadow && whole && !IsDepthFormat(h.components)) || use.ms != (h.multi_sample_count != 0)) return false;
     switch (h.type) {
     // (a plain texture is an array of one layer, and an array's or a cube's first layer a plain texture: texture_plan.cpp)
     case TicType::D1: case TicType::D1Array: return use.dim == TexDim::D1;

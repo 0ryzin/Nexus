@@ -202,9 +202,23 @@ static void AddressSpace(u32 map_handle, u32* as_fd_out) {
           other >= r[0].offset && other < r[1].offset, "MAP_BUFFER_EX at a free address (small pages)");
     CHECK(nvioctlNvhostAsGpu_MapBufferEx(fd, 0, -1, map_handle, 0x1000, 0x1000, 0x1800, 0, &other) == NV_GAP, "unaligned mapping size is a gap (the console panics)");
     CHECK(nvioctlNvhostAsGpu_UnmapBuffer(fd, other) == 0, "UNMAP_BUFFER");
-    CHECK(nvioctlNvhostAsGpu_UnmapBuffer(fd, other) == (0x80000000u | 11), "UNMAP_BUFFER twice: BadValue");
+    CHECK(nvioctlNvhostAsGpu_UnmapBuffer(fd, other) == 0, "UNMAP_BUFFER twice: no error, as the driver");
     CHECK(nvioctlNvhostAsGpu_FreeSpace(fd, off, 4, 0x10000) == 0, "FREE_SPACE (with its mapping)");
-    CHECK(nvioctlNvhostAsGpu_UnmapBuffer(fd, mapped) == (0x80000000u | 11), "the mapping went with its reservation");
+    CHECK(nvioctlNvhostAsGpu_MapBufferEx(fd, NvMapBufferFlags_FixedOffset, -1, map_handle, 0, 0, 0x20000, off + 0x10000, &other) == (0x80000000u | 11), "the mapping went with its reservation");
+    // a sparse reservation, filled piece by piece (REMAP), as virtual memory pools are
+    struct { u16 flags, kind; u32 handle, from, to, pages; } e[2];
+    CHECK(nvioctlNvhostAsGpu_AllocSpace(fd, 8, 0x10000, 3 - 1, 0x10000, &off) == 0, "ALLOC_SPACE, sparse");
+    memset(e, 0, sizeof e);
+    e[0].kind = 0xFE; e[0].handle = map_handle; e[0].from = 1; e[0].to = (u32)(off >> 16) + 2; e[0].pages = 1;
+    e[1] = e[0]; e[1].from = 0; e[1].to += 3;
+    CHECK(nvIoctl(fd, _NV_IOC(_NV_IOC_WRITE, 0x41, 0x14, sizeof e), e) == 0, "REMAP: two pieces");
+    e[0].handle = 0;
+    CHECK(nvIoctl(fd, _NV_IOC(_NV_IOC_WRITE, 0x41, 0x14, sizeof e[0]), e) == 0, "REMAP: nothing in the place of the first");
+    e[1].from = 0x7000;
+    CHECK(nvIoctl(fd, _NV_IOC(_NV_IOC_WRITE, 0x41, 0x14, sizeof e[1]), &e[1]) == (0x80000000u | 11), "REMAP past the end of the object: BadValue");
+    e[1].from = 0; e[1].to += 8;
+    CHECK(nvIoctl(fd, _NV_IOC(_NV_IOC_WRITE, 0x41, 0x14, sizeof e[1]), &e[1]) == (0x80000000u | 11), "REMAP outside a sparse reservation: BadValue");
+    CHECK(nvioctlNvhostAsGpu_FreeSpace(fd, off, 8, 0x10000) == 0, "FREE_SPACE");
 }
 
 static void Ctrl(void) {
@@ -276,6 +290,14 @@ static void Channel(u32 map_fd, u32 as_fd) {
     CHECK(nvioctlChannel_AllocObjCtx(fd, NvClassNumber_3D, 0, &obj) == NV_GAP, "ALLOC_OBJ_CTX before binding an address space is a gap");
     CHECK(nvioctlNvhostAsGpu_BindChannel(as_fd, fd) == 0, "BIND_CHANNEL");
     nvioctl_fence f = {0, 0};
+    { // the first development kits' form of the same call, and the wait base that no channel has
+        u32 old = 0;
+        struct { u32 n, jobs, flags, id, value, r[3]; } first = {0x800, 0, 0, 0, 0, {0}};
+        struct { u32 module, value; } base = {1, 9};
+        CHECK(nvOpen(&old, "/dev/nvhost-gpu") == 0 && nvIoctl(old, _NV_IOWR(0x48, 0x18, first), &first) == 0 && first.id > 0 && first.id < 192, "ALLOC_GPFIFO_EX");
+        CHECK(nvIoctl(old, _NV_IOWR(0x00, 0x03, base), &base) == 0 && base.value == 0, "GET_WAITBASE");
+        nvClose(old);
+    }
     CHECK(nvioctlChannel_AllocGpfifoEx2(fd, 0x800, 1, 0, 0, 0, 0, &f) == 0 && f.id > 0 && f.id < 192, "ALLOC_GPFIFO_EX2 returns the channel's syncpoint");
     CHECK(nvioctlChannel_AllocObjCtx(fd, NvClassNumber_3D, 0, &obj) == 0, "ALLOC_OBJ_CTX 3D");
     CHECK(nvioctlChannel_AllocObjCtx(fd, NvClassNumber_3D, 0, &obj) == (0x80000000u | 13), "ALLOC_OBJ_CTX 3D twice: AlreadyAllocated");

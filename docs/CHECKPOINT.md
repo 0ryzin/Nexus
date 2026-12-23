@@ -136,6 +136,7 @@ None known. (The `arm64` crash since `6d2a4b2` was a decoder error, fixed in `cc
    milestone. A zstd/ZBIC decoder exists outside the repository, unverified: the check against the reference encoder was
    blocked by the session's safety check on 23 Dec and needs the user's word. After it: `fs/ncz` (block and solid form; solid
    needs a scratch file), ZBIC in `loader/nso.cpp` and `loader/nro.cpp`.
-2. Review the remaining refusals in the shader compiler (kernel and archive kinds were done on 23 Dec).
+2. (Refusals: reviewed on 23 Dec in services, nvdrv's devices, kernel, archives, shader compiler and renderer. What is left is
+   listed in RENDERER.md, "Refused for now", and SHADERS.md.) Next: the rare services of SERVICES.md, "Known missing".
 3. The readiness checklist in `docs/stage2/READINESS.md`: items 1, 4 and 8 are open; a new soak run.
 4. The private build as drafts, with install and update notes and known issues.

@@ -293,6 +293,7 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     if (const char* on = std::getenv("NEXUS_VK_BARE"); opt.bare || (on && on[0] == '1')) {
         c.smooth_lines = c.wide_lines = c.large_points = c.provoking_vertex_last = c.conservative_raster = c.depth_range_unrestricted = false;
         c.sample_locations = c.alpha_to_one = c.depth_bias_clamp = c.depth_bounds = c.vertex_formats = c.odd_formats = false;
+        c.depth_clip_control = c.filter_minmax = c.custom_border_color = c.non_seamless_cube = c.mirror_clamp_to_edge = c.sampler_anisotropy = false;
     }
     if (!LoadDevice(f, d->device_, why)) return nullptr;
     f.vkGetDeviceQueue(d->device_, d->family_, 0, &d->queue_);

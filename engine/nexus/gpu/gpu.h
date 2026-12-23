@@ -100,13 +100,16 @@ public:
 
     // Reserves `size` bytes. With `fixed`, at `addr`; otherwise the lowest free range aligned to
     // `align` in the region whose page size is `page_size`. Returns the address, or 0 on failure.
-    u64 Reserve(u64 size, u32 page_size, u64 align, bool fixed, u64 addr);
+    // A sparse reservation may be used where nothing is mapped: it reads as zeros, writes to it are lost.
+    u64 Reserve(u64 size, u32 page_size, u64 align, bool fixed, u64 addr, bool sparse = false);
     bool Unreserve(u64 addr, u64 size);
     // Maps [cpu_addr, cpu_addr+size) of `memory` at `gpu_addr` (or a free address). Returns the GPU
     // address or 0. A fixed mapping must lie inside a reservation; a free one gets its own.
     u64 Map(std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u64 size, u32 page_size, u32 kind, bool fixed, u64 gpu_addr);
     // Gives [offset, offset + size) of the mapping at `gpu_addr` another kind; Unmap still takes the whole away.
     bool SetKind(u64 gpu_addr, u64 offset, u64 size, u32 kind);
+    // Puts memory (or nothing, with a null `memory`) at a part of a sparse reservation, in place of what was there.
+    bool Remap(u64 gpu_addr, u64 size, std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u32 kind);
     bool Unmap(u64 gpu_addr);
     const Mapping* Find(u64 gpu_addr, u64* base = nullptr) const;
     // Whether the memory there is mapped with a block-linear kind (0 and 0xFD are the pitch ones).
@@ -114,6 +117,8 @@ public:
     // Copies through the mappings. False if part of the range is not mapped.
     bool Read(u64 gpu_addr, void* dst, size_t n) const;
     bool Write(u64 gpu_addr, const void* src, size_t n) const;
+    // Read, with zeros for what is not mapped; false if there was such a part (outside sparse reservations).
+    bool ReadZeros(u64 gpu_addr, void* dst, size_t n) const;
     // Watching memory instead of comparing it (GuestMemory::Watch). Watch: starts, and stamps `out` with
     // now; false if some of it cannot be watched. Unchanged: nothing in the range was written (other than
     // in place by programs) or mapped anew since the stamp; it may note in the stamp that it looked.
@@ -129,6 +134,8 @@ public:
         bool Overlaps(const Place& o) const { return memory && memory == o.memory && lo < o.hi && o.lo < hi; }
     };
     Place Resolve(u64 gpu_addr, u64 size) const;
+    // The pieces of memory behind a range, without a sparse reservation's holes. Empty if some of it is not mapped.
+    std::vector<Place> Places(u64 gpu_addr, u64 size) const;
     // GuestMemory::Hold over the mappings. False, and nothing held, if some of it cannot be.
     bool Hold(u64 gpu_addr, u64 size, DeviceHolder& holder, std::vector<HeldRange>& out) const;
     // Every mapping by GPU address, and a number that changes whenever one is added or removed
@@ -138,11 +145,14 @@ public:
     u64 writes() const { return writes_; } // how many Write calls so far
 
 private:
-    struct Reservation { u64 size = 0; u32 page_size = 0; bool auto_for_map = false; };
+    struct Reservation { u64 size = 0; u32 page_size = 0; bool auto_for_map = false, sparse = false; };
     bool Free(u64 addr, u64 size) const; // no reservation overlaps
     bool InsideReservation(u64 addr, u64 size) const;
+    u64 HoleEnd(u64 gpu_addr) const; // of an unmapped place in a sparse reservation: where the hole ends; otherwise 0
+    void Split(u64 at);              // a mapping starts at `at`, if one covers it
     // fn(memory, cpu address, bytes) for each mapped piece; false if one is missing or fn says so
-    template <typename F> bool Pieces(u64 gpu_addr, u64 size, F&& fn) const;
+    // (`holes`: those of a sparse reservation are passed over)
+    template <typename F> bool Pieces(u64 gpu_addr, u64 size, bool holes, F&& fn) const;
     Region small_, big_;
     bool initialized_ = false;
     std::map<u64, Reservation> reservations_;

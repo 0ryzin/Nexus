@@ -169,9 +169,7 @@ std::string GlobalWindows::Add(const shader::CompiledShader& sh, const ConstantB
             reach_.push_back(r);
             continue;
         }
-        if (!cb.valid || u64{off} + 8 > cb.size) return "a global memory base pointer outside its constant buffer (c[" + std::to_string(slot) + "][" + Hex(off) + "])";
-        if (!readable) return "the constant buffer holding a global memory base pointer is in unmapped GPU memory";
-        if (!m) return "a global memory base pointer (" + Hex(addr) + ") into unmapped GPU memory";
+        if (!m) continue; // a buffer that the program names and the game left empty: what is read there goes to scratch memory of zeros
         ranges_.push_back({mbase, m->size, {}}); // the whole mapping: accesses before and after the pointer
     }
     return {};
@@ -184,7 +182,7 @@ std::string GlobalWindows::AddImages(const shader::CompiledShader& sh, const std
         const u64 addr = u64{w[shader::ir::ImgAddrLo]} | u64{w[shader::ir::ImgAddrHi]} << 32;
         u64 base = 0;
         const AddressSpace::Mapping* m = as.Find(addr, &base);
-        if (!m) return "a storage image at " + Hex(addr) + " is in unmapped GPU memory";
+        if (!m) continue; // (as a buffer that is not there)
         ranges_.push_back({base, m->size, {}});
         u64 size = u64{w[shader::ir::ImgWidth]} * 16; // a buffer: at most 16 bytes an element
         if (w[shader::ir::ImgSliceBytes]) {

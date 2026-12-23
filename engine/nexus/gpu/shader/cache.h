@@ -31,7 +31,7 @@
 namespace nexus::gpu::shader {
 
 // Bump whenever translation, optimisation or emission change what is generated.
-constexpr u32 kShaderCompilerVersion = 11; // 10: MUFU apart from its RRO, FMUL's scale, textures that are not there; 9: start values, doubles, gather offsets for AMD and Intel (23 Dec 2026); 8: position swizzle, colour saturation, sample offsets in registers, handles of several words; 7: vertex id offset, dual source, clip planes; 6: transform feedback (22 Dec 2026); 5: jump tables; 4: storage images, texture handles in registers, TMML, four gather offsets, half results (22 Dec 2026); 3: condition codes, functions, 25 more instructions, effects under a predicate (22 Dec 2026); 2: textures, depth, local memory, geometry, ... (16 Dec 2026)
+constexpr u32 kShaderCompilerVersion = 12; // 12: comparisons in the program; 10: MUFU apart from its RRO, FMUL's scale, textures that are not there; 9: start values, doubles, gather offsets for AMD and Intel (23 Dec 2026); 8: position swizzle, colour saturation, sample offsets in registers, handles of several words; 7: vertex id offset, dual source, clip planes; 6: transform feedback (22 Dec 2026); 5: jump tables; 4: storage images, texture handles in registers, TMML, four gather offsets, half results (22 Dec 2026); 3: condition codes, functions, 25 more instructions, effects under a predicate (22 Dec 2026); 2: textures, depth, local memory, geometry, ... (16 Dec 2026)
 
 struct CompiledShader {
     SpirvStage stage = SpirvStage::Vertex;

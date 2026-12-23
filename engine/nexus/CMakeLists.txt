@@ -197,6 +197,8 @@ add_test(NAME vk_renderer_prebuilt COMMAND test_vk_renderer --twice) # pipelines
 set_tests_properties(vk_renderer_prebuilt PROPERTIES TIMEOUT 1500 SKIP_RETURN_CODE 77)
 add_test(NAME vk_renderer_tracked COMMAND test_vk_renderer)
 set_tests_properties(vk_renderer_tracked PROPERTIES ENVIRONMENT NEXUS_TEST_TRACKED=1 SKIP_RETURN_CODE 77)
+add_test(NAME vk_renderer_bare COMMAND test_vk_renderer) # as on a device without the optional features
+set_tests_properties(vk_renderer_bare PROPERTIES ENVIRONMENT NEXUS_VK_BARE=1 SKIP_RETURN_CODE 77)
 add_executable(test_vk_residency tests/test_vk_residency.cpp)
 target_link_libraries(test_vk_residency PRIVATE nexus_vk nexus_jit nexus_memory)
 target_compile_options(test_vk_residency PRIVATE ${NEXUS_WARNINGS} -Wno-missing-field-initializers)

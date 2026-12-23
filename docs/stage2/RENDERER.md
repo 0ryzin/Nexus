@@ -383,36 +383,43 @@ distances clipped everything, which llvmpipe did not show.
 
 ## Refused for now (gaps)
 
-Everything here stops the channel with its reason. "Device" means that the Vulkan device decides: the feature or
+What is listed as refused stops the channel with its reason. "Device" means that the Vulkan device decides: the feature or
 extension is named in the message. Checked against the code on 23 Dec 2026.
 
-**Textures and samplers**
+**Textures and samplers** (since 23 Dec 2026 none of these stops the game)
 
-| Refused | Note |
+A texture that cannot be sampled as the program asks reads as zeros, and the reason is told once
+(`Renderer::TextureProblem`, `StageInterface::texture_absent`): 16 samples and the coverage modes; multisampled textures
+with levels or without `.MS`; block width, sparse tile width, GOB3D and GOB depth offset in a header; stencil read as a
+float; the coverage depth formats; cube faces that are not square; an image type that does not match the header's.
+
+| Case | What NEXUS does |
 |---|---|
-| 16 samples and the coverage modes; multisampled textures with levels or without `.MS` | |
-| Block width, tile width (sparse), GOB3D and GOB depth offset in a header | |
-| A header that selects both depth and stencil, or stencil read as a float; the coverage (V/COV) depth formats | Vulkan views have one aspect |
-| A comparing sample with a sampler whose `DEPTH_COMPARE` is off, or of a colour format; comparison with min/max reduction | |
-| `MIRROR_ONCE_BORDER`, and `MIRROR_ONCE_CLAMP_OGL` with linear filtering | |
-| A border colour of its own in an sRGB texture with the sampler's `SRGB_CONVERSION` | how its 8-bit fields apply is not confirmed |
-| VCAA magnification filters | |
-| Cube faces that are not square; a shader image type that does not match the header's | (guest error or gap) |
-| Linear filtering of 32-bit float depth; min/max reduction; own border colours; cube maps that are not seamless; depth outside 0..1; texel buffers over the device's size | Device |
+| A comparing sample of a colour texture (games put a white one where no shadow map is), or with a sampler whose `DEPTH_COMPARE` is off | the program compares what it reads, after filtering instead of before; without `DEPTH_COMPARE` it gets the value (`StageInterface::texture_compare`; that the hardware does so is assumed) |
+| A header that selects both depth and stencil | the one that comes first; the other reads as zero, told |
+| `MIRROR_ONCE_BORDER`, and `MIRROR_ONCE_CLAMP_OGL` with linear filtering | the edge instead of the border, told |
+| A border colour of its own in an sRGB texture with the sampler's `SRGB_CONVERSION` | taken as written, told |
+| The device lacks filtering of a format, min/max filters, own border colours, edges of cube maps that are not seamless, mirror-once addressing, depths outside 0..1 | nearest texels, an average, the nearest of black, white and clear, seamless edges, mirroring, limited depths; told |
+| VCAA magnification filters; texel buffers over the device's size | still refused |
 
 **Draws**
 
 | Refused | Note |
 |---|---|
 | Depth format V8Z24 and the coverage formats as targets; colour format A8 and those with a constant in the unused bits (Z, O) | |
-| A viewport X scale of 0; viewports of one draw with different coordinate swizzles | |
+| Viewports of one draw with different coordinate swizzles | |
 | Smooth points | |
 | Line loops, quads and polygons with tessellation, geometry programs or transform feedback | |
 | Vertex arrays and inline indices in one BEGIN/END | |
-| 16 samples, coverage modes, coverage to colour, rasterising with more samples than the targets, masks or positions that differ between neighbouring pixels | |
+| 16 samples and the coverage modes as targets. (Coverage to colour, rasterising with more samples than the targets, and masks or positions that differ between neighbouring pixels are left out and told.) | |
 | Write masks or blend state that differ between list position and target number in a reordered `CT_SELECT`; two-source blending with several targets | |
-| The state in `UnsupportedState` (below) | |
-| Tessellation, geometry programs, several viewports, layers chosen by a vertex program, wide lines, large points, smooth lines, the -1..1 clip range, flat inputs from the last vertex, lines or points as polygon mode, depth bounds, a bias clamp, conservative rasterisation, window clip rectangles, a second blend source, transform feedback, stores in vertex or pixel programs | Device |
+| Tessellation, geometry programs, several viewports, layers chosen by a vertex program, lines or points as polygon mode, window clip rectangles, a second blend source, transform feedback, stores in vertex or pixel programs | Device |
+
+**Memory that is not mapped** (since 23 Dec 2026): textures, vertices, indices and constant buffers there read as zeros, a
+global memory or image pointer into it leads to scratch memory, and each is told once. A *sparse* reservation
+(`ALLOC_SPACE` with bit 1, filled by `REMAP`) has holes by design: they read as zeros without a word, and writes to them
+are lost. A texture in several pieces is kept in the texture cache as any other (`SurfaceCache::Quiet`), but is not matched
+with render targets. What the command processor itself needs (pushbuffers, semaphores, reports) must be mapped.
 
 ## What a Vulkan device may lack (23 Dec 2026)
 
@@ -423,9 +430,10 @@ The software driver that the tests run on has nearly everything, so a device wit
 |---|---|---|---|
 | a vertex format (AMD: often three components of 8 or 16 bits; others: scaled integers), an attribute offset above 2047, a stride above 2048 | widens the stream to 32-bit components on the CPU and keeps the result (`DecodeVertex`, `StreamCache`) | `NEXUS_VK_VERTEX_FORMATS=0` | every format, same picture |
 | small packed, 96-bit or 8-bit sRGB textures | unpacks them on upload | `NEXUS_VK_ODD_FORMATS=0` | 10e |
+| clip depths from -w to w | the last program before rasterisation makes them 0 to w (`StageInterface::kHalveDepth`) | `NEXUS_VK_BARE=1` | the bare device |
 | ASTC, ETC2 | decodes them | `NEXUS_VK_ASTC=0`, `NEXUS_VK_ETC2=0` | 10c, 10d |
 | smooth or wide lines, large points, conservative rasterisation, the depth bounds test, a depth bias clamp, alpha to one, programmed sample positions, the last vertex as the provoking one, depth ranges outside 0..1 | draws without it and tells the user once (`Renderer::notices`) | `NEXUS_VK_BARE=1` | the bare device |
-| geometry or tessellation shaders, buffer device addresses, 64-bit integers, transform feedback, layers from a vertex program, dual-source blending, the -1..1 clip range, BC textures | refuses the draw and names it: the picture would be wrong | | |
+| geometry or tessellation shaders, buffer device addresses, 64-bit integers, transform feedback, layers from a vertex program, dual-source blending, BC textures | refuses the draw and names it: the picture would be wrong | | |
 
 ## State that the engine only stores
 
@@ -437,7 +445,8 @@ the code):
   provoking vertex (`VK_EXT_provoking_vertex`), depth bounds, read-only depth and stencil, clip plane enables, window clip
   rectangles (`VK_EXT_discard_rectangles`; not tested: lavapipe does not have it), conservative rasterisation, the vertex
   id's base and start.
-- **Refused when switched on** (`UnsupportedState`, gpu/vk/renderer.cpp): polygon smoothing, line and polygon stipple,
+- **Left out, and told once** (`UnsupportedState`, gpu/vk/renderer.cpp; refused until 23 Dec 2026, but games run on the Lichii
+  engine, which ignores most of these): polygon smoothing, line and polygon stipple,
   two-sided lighting, iterated blending, window offsets, constant colour rendering, `SET_SINGLE_CT_WRITE_CONTROL`, filling
   through a triangle, target layers offset by the viewport, colour keys, sRGB targets written without encoding, inner
   polygon edges, `SET_VERTEX_GLOBAL_BASE_OFFSET`, a vertex id from an attribute, pixel centres at integers,

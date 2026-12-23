@@ -129,6 +129,8 @@ struct TextureDescriptors {
 };
 // `sampler_via_header`: -1 reads SET_SAMPLER_BINDING (3D); 0 or 1 is the compute QMD's SAMPLER_INDEX.
 constexpr u32 kStageTextures = 128; // texture bindings set aside for each stage
+// Whether a header's component sizes are those of a depth format.
+bool IsDepthFormat(u32 components);
 // Whether a texture is of the kind the program reads (its dimensions, layers, samples and depth comparison).
 bool TextureFitsUse(const TextureHeader& h, const shader::ir::TexBinding& use);
 using HandleExprs = std::vector<shader::ir::HandleExpr>; // the compiled program's (CompiledShader::handle_exprs)

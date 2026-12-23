@@ -114,6 +114,7 @@ private:
 // How the last program before rasterisation must rearrange its position for viewport n: SET_VIEWPORT_COORDINATE_SWIZZLE
 // (shader::StageInterface::position_swizzle; a register that was never written, 0, is taken as x, y, z, w), with x
 // negated where the viewport's X scale is negative, which Vulkan's viewports cannot be.
+constexpr u16 kHalveDepth = shader::StageInterface::kHalveDepth;
 inline u16 PositionSwizzle(const u32* regs, u32 n) {
     const u32 s = regs[(0x0A18 + 32 * n) / 4] & 0x7777;
     return static_cast<u16>((s ? s : 0x6420u) ^ (regs[(0x0A00 + 32 * n) / 4] >> 31));
@@ -156,6 +157,11 @@ public:
     // Carries out the draw. Returns an empty string, or what NEXUS cannot do yet (the channel then
     // stops with that gap).
     virtual std::string Draw(const DrawCall& draw, AddressSpace& as) = 0;
+    // The device cannot take clip depths from -w to w: the last program before rasterisation makes them 0 to w
+    // (kHalveDepth in its position swizzle).
+    virtual bool HalvesDepth() const { return false; }
+    // Why a texture (its header's eight words) cannot be sampled in this way; empty: it can.
+    virtual std::string TextureProblem(const u32 tic[8], const shader::ir::TexBinding& use) { (void)tic; (void)use; return {}; }
     // What the last Draw or Dispatch put zeros for, for the user to be told of once; the caller empties it.
     std::vector<std::string> notices;
     // A counter's report, and CLEAR_REPORT_VALUE (named by its SET_REPORT_SEMAPHORE_D number). An empty

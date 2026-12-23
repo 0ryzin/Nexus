@@ -95,6 +95,14 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, sha
     bool wants_stencil = false;
     if (stencil_comp >= 0)
         for (u32 src : h.source) if (src == 2u + static_cast<u32>(stencil_comp)) wants_stencil = true;
+    // A header that selects both: Vulkan's views have one of them, the one that the first of the two sources names;
+    // the other reads as zero.
+    const char* const kOne = "of a depth-stencil texture whose header selects both, the program gets one: the other reads as zero";
+    if (wants_stencil)
+        for (u32 src : h.source) {
+            if (src == 2u + static_cast<u32>(stencil_comp)) break;
+            if (depth_comp >= 0 && src == 2u + static_cast<u32>(depth_comp)) { wants_stencil = false; break; }
+        }
     if (wants_stencil) {
         VkComponentSwizzle s[4];
         for (int i = 0; i < 4; ++i) {
@@ -102,7 +110,7 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, sha
             if (src == 2u + static_cast<u32>(stencil_comp)) s[i] = VK_COMPONENT_SWIZZLE_R;
             else if (src == 0) s[i] = VK_COMPONENT_SWIZZLE_ZERO;
             else if (src == 6 || src == 7) s[i] = VK_COMPONENT_SWIZZLE_ONE;
-            else return std::string("a depth-stencil texture (") + out.storage.name + ") whose header selects both stencil and depth";
+            else { s[i] = VK_COMPONENT_SWIZZLE_ZERO; out.left_out = kOne; }
         }
         if (kind != shader::AttrType::Uint) return "a stencil texture sampled as a float or signed texture (stencil is read as an unsigned integer)";
         if (use.shadow) return "depth-compare sampling of a stencil texture";
@@ -113,7 +121,6 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, sha
         const u32 types[4] = {h.r_type, h.g_type, h.b_type, h.a_type};
         if (types[depth_comp] != depth_type) return std::string("depth texture ") + out.storage.name + " whose depth component has another data type";
         if (kind != shader::AttrType::Float) return "a depth texture sampled as an integer texture";
-        if (h.srgb) return "an sRGB depth texture";
         out.depth = true;
         out.format = VK_FORMAT_D32_SFLOAT;
         // the header's sources may select the depth component or constants; Vulkan returns depth in R
@@ -123,12 +130,11 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, sha
             if (src == 2u + static_cast<u32>(depth_comp)) s[i] = VK_COMPONENT_SWIZZLE_R;
             else if (src == 0) s[i] = VK_COMPONENT_SWIZZLE_ZERO;
             else if (src == 6 || src == 7) s[i] = VK_COMPONENT_SWIZZLE_ONE;
-            else return std::string("a depth texture (") + out.storage.name + ") whose header selects the stencil or an unused component";
+            else { s[i] = VK_COMPONENT_SWIZZLE_ZERO; if (stencil_comp >= 0 && src == 2u + static_cast<u32>(stencil_comp)) out.left_out = kOne; }
         }
         out.swizzle = {s[0], s[1], s[2], s[3]};
         out.shadow = use.shadow;
     } else {
-        if (h.depth_texture) return "a colour format with the header's DEPTH_TEXTURE bit set";
         if (use.shadow) return "depth-compare (shadow) sampling of a colour texture";
         bool integer = false;
         out.format = TextureFormat(h, integer, why);
@@ -225,7 +231,7 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, sha
     // the levels the view shows (RES_VIEW_MIN/MAX_MIP_LEVEL, within the texture's levels)
     out.base_level = h.view_min_mip;
     const u32 last = std::min(h.view_max_mip, out.layout.levels - 1);
-    if (out.base_level > last) return "a texture view with no levels (RES_VIEW_MIN_MIP_LEVEL above the last level)";
+    out.base_level = std::min(out.base_level, last); // (a view that starts past the last level: the last one)
     out.level_count = last - out.base_level + 1;
 
     VkFormatProperties fp{};
@@ -270,7 +276,7 @@ VkResult SamplerPlan::Create(const Functions& f, VkDevice device, VkSampler& out
     return f.vkCreateSampler(device, &ci, nullptr, &out);
 }
 
-std::string PlanSampler(const u32 tsc[8], const TexturePlan& tex, const Capabilities& caps, SamplerPlan& plan) {
+std::string PlanSampler(const u32 tsc[8], const TexturePlan& tex, const Capabilities& caps, SamplerPlan& plan, std::vector<std::string>& notices) {
     const SamplerState s = DecodeTsc(tsc);
     plan = SamplerPlan{};
     VkSamplerCreateInfo& out = plan.info;
@@ -285,17 +291,16 @@ std::string PlanSampler(const u32 tsc[8], const TexturePlan& tex, const Capabili
     }
     if (s.reduction) { // REDUCTION_FILTER: 1 minimum, 2 maximum
         if (s.reduction == 3) return "sampler reduction filter 3";
-        if (!caps.filter_minmax) return "min/max reduction samplers (the Vulkan device has none)";
-        if (!out.compareEnable) plan.reduction = s.reduction == 1 ? VK_SAMPLER_REDUCTION_MODE_MIN : VK_SAMPLER_REDUCTION_MODE_MAX; // (Vulkan has not both)
-        else return "min/max reduction of depth comparisons";
+        if (!caps.filter_minmax) notices.push_back("minimum and maximum filters average instead (the Vulkan device has no samplerFilterMinmax)");
+        else if (!out.compareEnable) plan.reduction = s.reduction == 1 ? VK_SAMPLER_REDUCTION_MODE_MIN : VK_SAMPLER_REDUCTION_MODE_MAX; // (Vulkan has not both)
+        else notices.push_back("a minimum or maximum filter of depth comparisons averages instead");
     }
     auto filter = [](u32 f, VkFilter& o) { if (f == 1) { o = VK_FILTER_NEAREST; return true; } if (f == 2 || f == 3) { o = VK_FILTER_LINEAR; return true; } return false; };
     if (s.mag_filter == 3 || s.mag_filter == 4 || !filter(s.mag_filter, out.magFilter)) return "magnification filter " + std::to_string(s.mag_filter);
     if (!filter(s.min_filter, out.minFilter)) return "minification filter " + std::to_string(s.min_filter);
     if (s.min_filter == 3 && s.max_anisotropy && !tex.integer) {
-        if (!caps.sampler_anisotropy) return "anisotropic filtering (the Vulkan device has none)";
         static const float kAniso[8] = {1, 2, 4, 6, 8, 10, 12, 16};
-        out.anisotropyEnable = VK_TRUE;
+        out.anisotropyEnable = caps.sampler_anisotropy; // (a device without it filters as it does otherwise)
         out.maxAnisotropy = kAniso[s.max_anisotropy];
     }
     // the user's choice: textures with mipmaps that are filtered anyway; not shadows, whose result would change
@@ -324,14 +329,17 @@ std::string PlanSampler(const u32 tsc[8], const TexturePlan& tex, const Capabili
         out.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
         plan.reduction = VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
     }
+    if (tex.depth && !tex.depth_linear && (out.magFilter == VK_FILTER_LINEAR || out.minFilter == VK_FILTER_LINEAR || out.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR)) {
+        notices.push_back("depth textures are not filtered (the Vulkan device does not filter D32_SFLOAT)");
+        out.magFilter = out.minFilter = VK_FILTER_NEAREST;
+        out.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    }
     const bool linear = out.magFilter == VK_FILTER_LINEAR || out.minFilter == VK_FILTER_LINEAR;
-    if (tex.depth && !tex.depth_linear && (linear || out.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR))
-        return "linear filtering of a depth texture (the Vulkan device does not filter D32_SFLOAT)";
     // Filtering across cube faces: of the header's CUBEMAP_INTERFACE_FILTERING modes, AUTO_SPAN_SEAM and AUTO_CROSS_SEAM
     // are taken to be seamless, as Vulkan is; USE_WRAP and OVERRIDE_WRAP stay on their face (nearest sampling always does).
     if (tex.cube && s.cube_interface < 2 && linear) {
-        if (!caps.non_seamless_cube) return "linear filtering of a cube map with interface filtering mode " + std::to_string(s.cube_interface) + " (the Vulkan device has no VK_EXT_non_seamless_cube_map)";
-        out.flags |= VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT;
+        if (!caps.non_seamless_cube) notices.push_back("cube maps are filtered across their edges (the Vulkan device has no VK_EXT_non_seamless_cube_map)");
+        else out.flags |= VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT;
     }
     // Address modes for the coordinates the texture has. OpenGL's old CLAMP (4) keeps the coordinate in 0..1 and then
     // filters with the border's texels: that is CLAMP_TO_BORDER for coordinates that already are, and CLAMP_TO_EDGE without
@@ -350,11 +358,12 @@ std::string PlanSampler(const u32 tsc[8], const TexturePlan& tex, const Capabili
         case 1: *outs[i] = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT; break;
         case 2: *outs[i] = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE; break;
         case 3: *outs[i] = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER; border = true; break;
-        case 5:
-            if (!caps.mirror_clamp_to_edge) return "mirror-once addressing (the Vulkan device has none)";
-            *outs[i] = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+        default: // 5 mirror once, then the edge; 6, 7 then the border, which Vulkan has not
+            if (mode != 5) notices.push_back("a texture that is mirrored once shows its edge instead of the border colour outside");
+            if (caps.mirror_clamp_to_edge) { *outs[i] = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE; break; }
+            notices.push_back("a texture that is mirrored once is mirrored on and on (the Vulkan device has no samplerMirrorClampToEdge)");
+            *outs[i] = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
             break;
-        default: return "texture address mode " + std::to_string(modes[i]) + " (mirror once to the border) is not supported yet";
         }
     }
     if (border) {
@@ -375,10 +384,17 @@ std::string PlanSampler(const u32 tsc[8], const TexturePlan& tex, const Capabili
             else { out.borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT; plan.custom_border = true; }
         }
         if (plan.custom_border) {
-            if (!caps.custom_border_color) return "custom texture border colours (the Vulkan device has no VK_EXT_custom_border_color)";
             // SRGB_CONVERSION: the border is then taken from its own 8-bit fields; nobody has confirmed how
-            if (s.srgb && tex.header.srgb) return "a custom border colour of an sRGB texture with the sampler's sRGB conversion";
+            if (s.srgb && tex.header.srgb) notices.push_back("the border colour of an sRGB texture is taken as it is written");
             std::memcpy(&plan.border, bits, 16);
+            if (!caps.custom_border_color) { // the nearest of the three that every device has
+                notices.push_back("texture borders are black, white or clear instead of the game's colour (the Vulkan device has no VK_EXT_custom_border_color)");
+                plan.custom_border = false;
+                const bool whole = tex.integer || tex.stencil;
+                const bool opaque = whole ? bits[3] != 0 : b[3] >= 0.5f, bright = whole ? bits[0] != 0 : b[0] + b[1] + b[2] >= 1.5f;
+                out.borderColor = whole ? (!opaque ? VK_BORDER_COLOR_INT_TRANSPARENT_BLACK : bright ? VK_BORDER_COLOR_INT_OPAQUE_WHITE : VK_BORDER_COLOR_INT_OPAQUE_BLACK)
+                                        : (!opaque ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK : bright ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK);
+            }
         }
     }
     return {};

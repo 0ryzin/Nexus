@@ -429,6 +429,20 @@ void TextureTypes(Gpu& gpu, shader::StageInterface& iface, const shader::Compile
                                                 std::to_string(h.components) + ", which the program's kind of sampling does not take");
             continue;
         }
+        if (use.shadow) {
+            const SamplerState sampler = DecodeTsc(desc.tsc);
+            if (!sampler.depth_compare) iface.texture_compare[handle] = 8;
+            else if (!IsDepthFormat(h.components)) iface.texture_compare[handle] = sampler.compare_func & 7;
+        }
+        // what else the renderer cannot sample, such as a format that Vulkan has not
+        shader::ir::TexBinding as_read = use;
+        if (iface.texture_compare.count(handle)) as_read.shadow = false;
+        if (const std::string e = gpu.renderer ? gpu.renderer->TextureProblem(desc.tic, as_read) : std::string(); !e.empty()) {
+            iface.texture_absent.insert(handle);
+            iface.texture_compare.erase(handle);
+            if (!element) gpu.TellOnce("a texture that a program names is read as zeros: " + e);
+            continue;
+        }
         if (h.r_type == 3) iface.texture_kind[handle] = shader::AttrType::Sint;
         else if (h.r_type == 4) iface.texture_kind[handle] = shader::AttrType::Uint;
         if (h.type != TicType::D1Buffer && (!h.normalized_coords || DecodeTsc(desc.tsc).force_unnormalized)) iface.texture_rect.insert(handle);
@@ -638,6 +652,7 @@ private:
                 iface.ignore_layer = !Bits(regs_[0x15CC / 4], 16, 16); // SET_RT_LAYER: V_SELECTS_LAYER
                 iface.clip_planes = static_cast<u8>(regs_[0x1510 / 4]); // SET_USER_CLIP_ENABLE
                 iface.position_swizzle = PositionSwizzle(regs_.data(), 0);
+                if (!(regs_[0x0D7C / 4] & 1) && (regs_[0x192C / 4] & 1) && c.gpu.renderer && c.gpu.renderer->HalvesDepth()) iface.position_swizzle |= kHalveDepth;
                 if (!(regs_[0x192C / 4] & 1)) { // SET_VIEWPORT_SCALE_OFFSET
                     const WindowSize size = SizeOfWindow(regs_.data());
                     iface.window_width = static_cast<u16>(size.width);
@@ -682,7 +697,7 @@ private:
             TextureTypes(c.gpu, iface, *st.shader, regs_.data(), st.cbufs.data(), c.as, -1);
             const std::array<u32, 4> read = st.shader->generic_inputs;
             if (j > 1) for (u32 k = 0; k < 4; ++k) iface.missing_inputs[k] = read[k] & ~written[k];
-            if (iface.missing_inputs != std::array<u32, 4>{} || !iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty() || !iface.image_shape.empty()) {
+            if (iface.missing_inputs != std::array<u32, 4>{} || !iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty() || !iface.texture_compare.empty() || !iface.image_shape.empty()) {
                 st.shader = c.gpu.shader_cache->Get(st.stage, guest, iface);
                 if (!st.shader->Ok()) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + st.shader->error);
             }
@@ -769,7 +784,7 @@ private:
             st.shader = c.gpu.shader_cache->Get(stage, guest, iface);
             if (!st.shader->Ok()) return false;
             TextureTypes(c.gpu, iface, *st.shader, regs.data(), st.cbufs.data(), c.as, -1);
-            if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty()) st.shader = c.gpu.shader_cache->Get(stage, guest, iface);
+            if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty() || !iface.texture_compare.empty()) st.shader = c.gpu.shader_cache->Get(stage, guest, iface);
             return st.shader->Ok();
         };
         shader::StageInterface vertex, pixel;
@@ -1125,7 +1140,7 @@ private:
         if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
         // integer textures are sampled with integer types: compiled again with their handles (as for draws)
         TextureTypes(c.gpu, iface, *call.shader, regs_.data(), call.cbufs.data(), c.as, call.sampler_via_header);
-        if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty() || !iface.image_shape.empty()) {
+        if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty() || !iface.texture_compare.empty() || !iface.image_shape.empty()) {
             call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, guest, iface);
             if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
         }

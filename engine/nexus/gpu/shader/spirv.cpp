@@ -157,7 +157,7 @@ public:
         DeclareTextures();
         DeclareImages();
         for (auto [handle, b] : p_.textures)
-            if (b.shadow && !iface_.texture_absent.count(handle) && iface_.texture_kind.count(handle) && iface_.texture_kind.at(handle) != AttrType::Float) {
+            if (b.shadow && !iface_.texture_compare.count(handle) && !iface_.texture_absent.count(handle) && iface_.texture_kind.count(handle) && iface_.texture_kind.at(handle) != AttrType::Float) {
                 r.error = "depth-compare sampling of an integer texture";
                 return r;
             }
@@ -438,7 +438,7 @@ public:
                 caps_.insert(CapImageQuery);
                 continue;
             }
-            const u32 img = m.Type({OpTypeImage, sampled_t, dims[static_cast<int>(b.dim)], b.shadow ? 1u : 0u, b.array ? 1u : 0u, b.ms ? 1u : 0u, 1, 0}, OpTypeImage);
+            const u32 img = m.Type({OpTypeImage, sampled_t, dims[static_cast<int>(b.dim)], b.shadow && !iface_.texture_compare.count(handle) ? 1u : 0u, b.array ? 1u : 0u, b.ms ? 1u : 0u, 1, 0}, OpTypeImage);
             const u32 sampled = m.Type({OpTypeSampledImage, img}, OpTypeSampledImage);
             const u32 var = m.Id();
             m.Put(m.decorations, OpDecorate, {var, DecDescriptorSet, 0});
@@ -566,6 +566,20 @@ public:
     std::vector<u32> array_grads_; // while sampling one of an array: the gradients, in the order of TexInfo::grad_arg
     u32 Texture(const ir::Inst& in, const ir::TexInfo& t) {
         Module& m = m_;
+        if (const auto c = iface_.texture_compare.find(t.handle); t.shadow && c != iface_.texture_compare.end()) { // read plainly, compared here
+            ir::TexInfo plain = t;
+            plain.shadow = false;
+            plain.gather_comp = 0;
+            const u32 texel = Texture(in, plain), ft = m.F32(), v4f = m.Vec(ft, 4), one = m.ConstF(1.0f), zero = m.ConstF(0.0f);
+            const u32 ref = val_.at(in.args[t.dref_arg]);
+            u32 out[4] = {zero, zero, zero, zero};
+            for (u32 k = 0; k < (t.kind == ir::TexKind::Gather ? 4u : 1u); ++k) {
+                const u32 v = Op(OpCompositeExtract, ft, {texel, k});
+                static constexpr u32 kOps[8] = {0, OpFOrdLessThan, OpFOrdEqual, OpFOrdLessThanEqual, OpFOrdGreaterThan, OpFOrdNotEqual, OpFOrdGreaterThanEqual, 0};
+                out[k] = c->second == 0 ? zero : c->second == 7 ? one : c->second > 7 ? v : Op(OpSelect, ft, {Op(kOps[c->second], m.Bool(), {ref, v}), one, zero});
+            }
+            return Op(OpCompositeConstruct, v4f, {out[0], out[1], out[2], out[3]});
+        }
         if (t.image >= 0) return RecordSize(t, val_.at(in.args[t.lod_arg]));
         if (iface_.texture_absent.count(t.handle)) { // nothing the program can read is bound there
             const u32 none = m.ConstF(0.0f);
@@ -1239,7 +1253,8 @@ public:
         if (iface_.window_width) // (the division by w is taken to happen as always: x / w is the pixel)
             for (u32 k = 0; k < 2; ++k)
                 c[k] = Op(OpFSub, m.F32(), {Op(OpFMul, m.F32(), {c[k], m.ConstF(2.0f / static_cast<float>(std::max<u16>(k ? iface_.window_height : iface_.window_width, 1)))}), c[3]});
-        m.Put(m.body, OpStore, {position_, Op(OpCompositeConstruct, v4, {c[0], c[1], c[2], c[3]})});
+        const u32 z = iface_.position_swizzle & StageInterface::kHalveDepth ? Op(OpFMul, m.F32(), {Op(OpFAdd, m.F32(), {c[2], c[3]}), m.ConstF(0.5f)}) : c[2];
+        m.Put(m.body, OpStore, {position_, Op(OpCompositeConstruct, v4, {c[0], c[1], z, c[3]})});
         if (iface_.clip_z) {
             const u32 at = Op(OpAccessChain, m.Ptr(ScOutput, m.F32()), {clip_var_, m.ConstU(clip_z_index_)});
             m.Put(m.body, OpStore, {at, iface_.clip_z == StageInterface::kClipNear ? c[2] : Op(iface_.clip_z == StageInterface::kClipFar ? OpFSub : OpFAdd, m.F32(), {c[3], c[2]})});

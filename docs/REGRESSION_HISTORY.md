@@ -1039,3 +1039,21 @@ guard is now 20 thousand million with a host thread per core; the test's time li
 2. **Fix:** `fs/nca.cpp` (`Raw`, `Decrypted`), `common/sha3.h`.
 3. **Tested:** `test_content` with archives made by `tools/mknca.py`; not with a real one.
 4. **Still open:** NSZ and XCZ (see `docs/stage2/LOADERS.md`).
+
+## Independent engine (engine/nexus): virtual memory of the GPU (23 Dec 2026)
+1. **Problem (found by comparing with Lichii's behaviour, not with a game):** `/dev/nvhost-as-gpu` had no `REMAP`, and a sparse
+   reservation was treated as an ordinary one. Games that stream textures through virtual memory pools would have
+   stopped. Any texture, vertex or index in memory that is not mapped stopped the GPU as well.
+2. **Why it was missed:** the earlier review compared the services' commands; the ioctls behind `nvdrv` are commands of
+   their own. All devices were now compared number by number: `ALLOC_GPFIFO_EX` and `GET_WAITBASE` were missing too.
+3. **Fix:** `AddressSpace::Remap`, `HoleEnd`, `Places`, `ReadZeros` (`gpu/gpu.cpp`), `horizon/nvdrv.cpp`, `gpu/vk/textures.cpp`.
+4. **Tested:** `test_gpu` (38 checks), `test_nv.c` (114), `test_vk_renderer` case 10s with and without watched memory;
+   software Vulkan only, no game.
+5. **Recognise it:** the log named "/dev/nvhost-as-gpu ioctl 0x14" or "is in unmapped GPU memory".
+
+## Independent engine (engine/nexus): shadow maps that are not there (23 Dec 2026)
+1. **Problem (found by reading):** a comparing sample of a colour texture read as zeros, so everything would have been in
+   shadow. Engines put a small white texture there while shadows are off. With `DEPTH_COMPARE` off in the sampler the draw
+   was refused. Several sampler settings that a graphics card lacks refused it too.
+2. **Fix:** `StageInterface::texture_compare` (the program compares), and the table in RENDERER.md, "Refused for now".
+3. **Tested:** `test_vk_renderer` (b2), software Vulkan only.

@@ -23,6 +23,10 @@ Nothing here is linked into the NEXUS Engine or runs a game.
   stopping it. Found by reading; checked with test programs only.
 - **Games packed with newer development kits, and games delivered together with an update,** can be opened by NEXUS's own engine.
   Checked with made-up archives. Compressed games (NSZ, XCZ) cannot yet; the NEXUS Engine plays them as before.
+- **Games that stream their textures** through the console's virtual graphics memory no longer stop NEXUS's own engine.
+  Found by reading; checked with test programs only.
+- **Scenes without shadow maps are no longer all in shadow** on NEXUS's own engine, and rare drawing settings that it lacks are left out
+  and named in the game's report instead of stopping the game.
 - **Six-channel sound output** (mixed to stereo) in NEXUS's own engine.
 - **NEXUS's own engine works in every desktop language.** With a language that writes 59,9 for 59.9, NEXUS's Linux window could
   not read the engine's state.

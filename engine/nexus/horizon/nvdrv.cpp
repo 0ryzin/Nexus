@@ -225,6 +225,11 @@ public:
             io.Put<u64>(0, ch.user_data);
             return NvSuccess;
         }
+        if (io.type == 0x00 && io.nr == 0x03) { // GET_WAITBASE {module, out id}: none
+            if (!io.Need(8)) return NvInvalidSize;
+            io.Put<u32>(4, 0);
+            return NvSuccess;
+        }
         if (io.type != 0x48) return Gap(io, std::string(Path()) + " " + IoName(io));
         if (io.nr == 0x08) return Submit(io, false); // SUBMIT_GPFIFO
         if (io.nr == 0x1B) return Submit(io, true);  // KICKOFF_PB (entries in Ioctl2's extra buffer)
@@ -272,6 +277,7 @@ public:
             return NvSuccess;
         case 0x1D: // SET_TIMESLICE {timeslice}: how long the channel may keep the GPU
             return io.Need(4) ? NvSuccess : NvInvalidSize;
+        case 0x18:   // ALLOC_GPFIFO_EX, the same for the first development kits
         case 0x1A: { // ALLOC_GPFIFO_EX2 {num_entries, num_jobs, flags, out fence {id, value}, reserved[3]}
             if (!io.Need(0x20)) return NvInvalidSize;
             if (ch.gpfifo_entries) return NvAlreadyAllocated;
@@ -359,7 +365,7 @@ public:
             if (!Init()) return NvNotInitialized;
             const u32 pages = io.Get<u32>(0), page_size = io.Get<u32>(4), flags = io.Get<u32>(8);
             if (flags & ~3u) return Gap(io, "ALLOC_SPACE flags " + std::to_string(flags));
-            const u64 at = as_->Reserve(u64{pages} * page_size, page_size, io.Get<u64>(0x10), flags & 1, io.Get<u64>(0x10));
+            const u64 at = as_->Reserve(u64{pages} * page_size, page_size, io.Get<u64>(0x10), flags & 1, io.Get<u64>(0x10), flags & 2);
             if (!at) return NvBadValue;
             io.Put<u64>(0x10, at);
             return NvSuccess;
@@ -370,8 +376,27 @@ public:
         }
         case 0x05: // UNMAP_BUFFER {offset u64}
             if (!io.Need(8)) return NvInvalidSize;
-            return as_->Unmap(io.Get<u64>(0)) ? NvSuccess : NvBadValue;
+            as_->Unmap(io.Get<u64>(0)); // (nothing there: no error, as with the driver)
+            return NvSuccess;
         case 0x06: return MapBufferEx(io);
+        case 0x14: { // REMAP: entries of {flags u16, kind u16, nvmap handle (0: nothing), offset in it, place, count}, in big pages
+            if (!Init()) return NvNotInitialized;
+            const u64 big = as_->big_page_size();
+            for (size_t at = 0; at + 20 <= io.arg.size(); at += 20) {
+                const u32 handle = io.Get<u32>(at + 4);
+                const u64 from = io.Get<u32>(at + 8) * big, to = io.Get<u32>(at + 12) * big, size = io.Get<u32>(at + 16) * big;
+                std::shared_ptr<GuestMemory> memory;
+                u64 cpu = 0;
+                if (handle) {
+                    const auto it = s_->gpu->nvmap.objects.find(handle);
+                    if (it == s_->gpu->nvmap.objects.end() || !it->second.allocated || from + size > it->second.size) return NvBadValue;
+                    memory = it->second.memory;
+                    cpu = it->second.addr + from;
+                }
+                if (!as_->Remap(to, size, std::move(memory), cpu, io.Get<u16>(at + 2))) return NvBadValue;
+            }
+            return NvSuccess;
+        }
         case 0x08: { // GET_VA_REGIONS {not_used u64, bufsize (inout), pad, regions[2] {offset u64, page_size, pad, pages u64}}
             if (!io.Need(0x40)) return NvInvalidSize;
             if (!Init()) return NvNotInitialized;

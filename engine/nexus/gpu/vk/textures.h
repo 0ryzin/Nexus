@@ -98,6 +98,7 @@ public:
     // for this operation and destroyed with it.
     TextureSet(Device& dev, SampleCopier& copier, TextureCache* cache = nullptr, SurfaceCache* surfaces = nullptr, u64 as_id = 0)
         : dev_(dev), copier_(copier), cache_(cache), surfaces_(surfaces), as_id_(as_id) {}
+    std::vector<std::string> notices; // what was done without (Renderer::notices)
     ~TextureSet() { Destroy(); }
     TextureSet(const TextureSet&) = delete;
     TextureSet& operator=(const TextureSet&) = delete;

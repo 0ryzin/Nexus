@@ -301,10 +301,12 @@ int main(int argc, char** argv) {
                 if (mem[o + 3] != reinterpret_cast<const u8*>(before.data())[o + 3]) ++bad_alpha;
             }
         CHECK(bad_rgb == 0 && bad_alpha == 0, "write mask: %d colour, %d alpha differences", bad_rgb, bad_alpha);
-        // 4: state the renderer does not carry out stops the channel with a gap (line stipple)
+        // 4: state the renderer does not carry out is left out, and told (line stipple)
+        std::string told;
+        r.gpu.on_unknown = [&](const std::string& m) { told += m; };
         r.Inc(0x166C, {1});
         r.Draw();
-        CHECK(!r.Submit(gap) && gap.find("line stipple is not supported") != std::string::npos, "unsupported state refused: %s", gap.c_str());
+        CHECK(r.Submit(gap) && told.find("line stipple is left out") != std::string::npos, "unsupported state told: %s%s", gap.c_str(), told.c_str());
     }
     { // 5: RF32_GF32_BF32_AF32 pitch target: exact float interpolation
         Rig r(&renderer);
@@ -747,8 +749,7 @@ int main(int argc, char** argv) {
             clear_to(r, 1.0f);
             r.Draw();
             const bool ok = r.Submit(gap);
-            if (!ok && gap.find("VK_EXT_depth_clip_control") != std::string::npos) std::printf("note: -1..1 clip depth not tested (%s)\n", gap.c_str());
-            else { CHECK(ok, "-1..1 depth: %s", gap.c_str()); CHECK(all_depth(r, 0.25f) == 0, "-1..1 depth: z -0.5 at depth 0.25"); }
+            { CHECK(ok, "-1..1 depth: %s", gap.c_str()); CHECK(all_depth(r, 0.25f) == 0, "-1..1 depth: z -0.5 at depth 0.25"); }
         }
         for (const u32 control : {0x101Au, 0x181Du}) {
             Rig r(&renderer);
@@ -2021,13 +2022,35 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 8; ++i) bad += res[i] != want[i];
             CHECK(ok && bad == 0, "depth compare LEQUAL: %s (%d differ: %g %g %g %g %g %g %g %g)", gap.c_str(), bad, res[0], res[1], res[2], res[3], res[4], res[5], res[6], res[7]);
         }
-        { // (c) refusals
+        { // (b2) comparisons that the device cannot make: of a colour texture (white, as games put it where no shadow map
+          // is; then a grey), and with a sampler whose DEPTH_COMPARE is off (the value itself)
+            const float refs[8] = {0.25f, 0.75f, 0.0f, 1.0f, 0.4999f, 0.5001f, -1.0f, 2.0f};
+            auto cmp = nearest;
+            cmp.Set(9, 9, 1).Set(12, 10, 3);
+            const auto look = [&](const char* what, u32 texel, const tic_tsc::Words& tic, const tic_tsc::Words& tsc, auto want) {
+                const BlockLinear tl{4 * 4, 4, 1, 0, 0};
+                std::vector<u8> tex(tl.size());
+                for (u32 y = 0; y < 4; ++y) for (u32 x = 0; x < 4; ++x) std::memcpy(&tex[tl.Offset(x * 4, y)], &texel, 4);
+                Rig r(&renderer);
+                r.Put(kTexture, tex.data(), tex.size());
+                r.Put(kOut, refs, sizeof refs);
+                const bool ok = launch(r, shadow_prog, tic, tsc, 8, 1);
+                float res[8] = {};
+                r.Get(kOut + 256, res, sizeof res);
+                int bad = 0;
+                for (int i = 0; i < 8; ++i) bad += std::fabs(res[i] - want(refs[i])) > 1e-6f;
+                CHECK(ok && bad == 0, "%s: %s (%d differ: %g %g %g %g %g %g %g %g)", what, gap.c_str(), bad, res[0], res[1], res[2], res[3], res[4], res[5], res[6], res[7]);
+            };
+            const auto colour = tic_tsc::BlockLinear(0x08, 2, kTexture, 4, 4, 1, 0);
+            look("a comparing sample of white", 0xFFFFFFFFu, colour, cmp, [](float ref) { return ref <= 1.0f ? 1.0f : 0.0f; });
+            look("a comparing sample of grey", 0xFF808080u, colour, cmp, [](float ref) { return ref <= 128 / 255.0f ? 1.0f : 0.0f; });
+            look("a comparing sample with DEPTH_COMPARE off", 0x400000u, depth_tic(0x2b, 2, 4, 4, 2), nearest, [](float) { return 0x400000 / 16777215.0f; });
+        }
+        { // (c) what is done without
             Rig r1(&renderer);
-            CHECK(!launch(r1, fetch_prog, depth_tic(0x2b, 2, 8, 8, 3), nearest, 8, 8) && gap.find("stencil") != std::string::npos,
-                  "depth texture: a header selecting the stencil refused: %s", gap.c_str());
-            Rig r2(&renderer);
-            CHECK(!launch(r2, shadow_prog, depth_tic(0x2b, 2, 4, 4, 2), nearest, 8, 1) && gap.find("DEPTH_COMPARE") != std::string::npos,
-                  "depth texture: a comparing sample with DEPTH_COMPARE off refused: %s", gap.c_str());
+            std::string told;
+            r1.gpu.on_unknown = [&](const std::string& m) { told += m; };
+            CHECK(launch(r1, fetch_prog, depth_tic(0x2b, 2, 8, 8, 3), nearest, 8, 8) && told.find("stencil") != std::string::npos, "the stencil read as a float: zeros, and told %s%s", gap.c_str(), told.c_str());
             Rig r3(&renderer);
             const float two = 2.0f;
             r3.Put(kTexture, &two, 4);
@@ -2035,7 +2058,7 @@ int main(int argc, char** argv) {
             float first = 0;
             r3.Get(kOut, &first, 4);
             if (dev->caps().depth_range_unrestricted) CHECK(taken && first == 2.0f, "depth texture: a float depth of 2: %g %s", first, gap.c_str());
-            else CHECK(!taken && gap.find("outside 0..1") != std::string::npos, "depth texture: a float depth outside 0..1 refused: %s", gap.c_str());
+            else CHECK(taken && first == 1.0f, "depth texture: a float depth of 2 limited to 1: %g %s", first, gap.c_str());
         }
     }
 
@@ -2589,6 +2612,39 @@ int main(int argc, char** argv) {
         // 10: the view starts at level 1 (32x16): pixel (x, y) shows level 1's texel (x/2, y/2)
         sample_check("block-linear texture, level 1", 1, [&](u32 x, u32 y) { return texel1(x / 2, y / 2); });
     }
+    { // 10s: a streamed texture: 256 x 256 in a sparse reservation of two big pages, of which only the first has memory
+        Rig r(&renderer);
+        AddressSpace& as = *r.ch.address_space;
+        const u64 at = as.Reserve(0x40000, 0x20000, 0, false, 0, true);
+        CHECK(at && as.Remap(at, 0x20000, r.mem, kCpu + 0x40000, 0xFE), "the first page");
+        texture_rig(r, tic_tsc::BlockLinear(0x08, 2, at, 256, 256, 1, 2, 0), tic_tsc::Sampler(1, 1, 1));
+        const BlockLinear bl{256 * 4, 256, 1, 2, 0};
+        const auto texel = [](u32 x, u32 y) { return std::array<u8, 4>{u8(x), u8(y), 9, 255}; };
+        std::vector<u8> page(0x20000);
+        for (u32 y = 0; y < 128; ++y) for (u32 x = 0; x < 256; ++x) std::memcpy(&page[bl.Offset(x * 4, y)], texel(x, y).data(), 4);
+        r.Put(kGpu + 0x40000, page.data(), page.size());
+        auto look = [&](const char* what, bool second) {
+            r.Draw();
+            CHECK(r.Submit(gap), "%s: %s", what, gap.c_str());
+            std::vector<u8> px(kW * kH * 4);
+            r.Get(kTarget, px.data(), px.size());
+            int bad = 0;
+            for (u32 y = 0; y < kH; ++y)
+                for (u32 x = 0; x < kW; ++x) {
+                    const auto e = y < 16 || second ? texel(x * 4 + 2, y % 16 * 8 + 4) : std::array<u8, 4>{};
+                    bad += std::memcmp(&px[(y * kW + x) * 4], e.data(), 4) != 0;
+                }
+            CHECK(bad == 0, "%s: %d pixels differ", what, bad);
+        };
+        look("half of a sparse texture", false);
+        const u64 uploads = renderer.texture_cache().uploads, watched = renderer.texture_cache().watched;
+        look("the same again", false);
+        CHECK(renderer.texture_cache().uploads == uploads && (!std::getenv("NEXUS_TEST_TRACKED") || renderer.texture_cache().watched > watched), "kept, without being read again where memory can be watched");
+        CHECK(as.Remap(at + 0x20000, 0x20000, r.mem, kCpu + 0x40000, 0xFE), "the second page");
+        look("the whole of it", true);
+        CHECK(as.Remap(at + 0x20000, 0x20000, nullptr, 0, 0), "taken away");
+        look("half of it again", false);
+    }
     { // 10a: vertex programs A and B
         const float colours[3][4] = {{1, 0, 0, 0}, {1, 0, 0, 0}, {1, 0, 0, 0}};
         Rig r(&renderer);
@@ -3093,9 +3149,11 @@ int main(int argc, char** argv) {
             for (u32 Y = 0; Y < TH; ++Y)
                 for (u32 X = 0; X < TW; ++X) bad += px[Y * TW + X] != ((X & 1) ? before[Y * TW + X] : kRed);
             CHECK(bad == 0, "4x sample mask 0101: %d texels differ", bad);
+            std::string told;
+            r.gpu.on_unknown = [&](const std::string& m) { told += m; };
             r.Inc(0x0FBC, {5, 1, 5, 5});
             r.Draw();
-            CHECK(!r.Submit(gap) && gap.find("sample masks") != std::string::npos, "differing sample masks refused: %s", gap.c_str());
+            CHECK(r.Submit(gap) && told.find("sample masks") != std::string::npos, "differing sample masks told: %s%s", gap.c_str(), told.c_str());
         }
         { // (c) SET_ANTI_ALIAS_ENABLE off: every sample follows the pixel's centre
             Rig r(&renderer);
@@ -3104,7 +3162,7 @@ int main(int argc, char** argv) {
             r.Put(kTarget, before.data(), before.size() * 4);
             r.Draw();
             const bool ok = r.Submit(gap);
-            if (!ok && gap.find("VK_EXT_sample_locations") != std::string::npos) std::printf("note: disabled multisampling refused (%s)\n", gap.c_str());
+            if (!dev->caps().sample_locations) CHECK(ok, "4x target, multisampling off, on a device with fixed sample positions: %s", gap.c_str());
             else {
                 CHECK(ok, "4x target, multisampling off: %s", gap.c_str());
                 r.Get(kTarget, px.data(), px.size() * 4);
@@ -3327,7 +3385,9 @@ int main(int argc, char** argv) {
         Rig q(&renderer);
         texture_rig(q, ftic, tic_tsc::Sampler(1, 1, 1));
         q.Draw();
-        CHECK(!q.Submit(gap) && gap.find("stencil") != std::string::npos, "stencil texture sampled as float refused: %s", gap.c_str());
+        std::string told;
+        q.gpu.on_unknown = [&](const std::string& m) { told += m; };
+        CHECK(q.Submit(gap) && told.find("stencil") != std::string::npos, "stencil texture sampled as float: zeros, and told %s%s", gap.c_str(), told.c_str());
     }
     for (int k = 0; k < 2; ++k) { // 11b: a viewport without a width, or without a height, covers nothing
         Rig r(&renderer);
@@ -3435,7 +3495,7 @@ int main(int argc, char** argv) {
             const bool ok = draw(r, plain, pitch, tsc, 1, 2, 0, 1);
             auto want = [](u32, u32) { return std::array<u8, 4>{51, 102, 153, 204}; };
             if (caps.custom_border_color) CHECK(ok && differ(want) == 0, "a custom border colour: %d pixels differ %s", ok ? differ(want) : -1, gap.c_str());
-            else CHECK(!ok && gap.find("custom texture border") != std::string::npos, "a custom border colour refused: %s", gap.c_str());
+            else CHECK(ok, "a custom border colour: %s", gap.c_str());
         }
         { // the user's least anisotropy: only for textures with mipmaps that are filtered throughout
             vk::Capabilities more = caps;
@@ -3446,7 +3506,8 @@ int main(int argc, char** argv) {
                 tsc.Set(22, 20, asked);
                 vk::TexturePlan tex;
                 vk::SamplerPlan plan;
-                if (const std::string e = vk::PlanSampler(tsc.w, tex, more, plan); !e.empty()) return -1.0f;
+                std::vector<std::string> left_out;
+                if (const std::string e = vk::PlanSampler(tsc.w, tex, more, plan, left_out); !e.empty()) return -1.0f;
                 return plan.info.anisotropyEnable ? plan.info.maxAnisotropy : 0.0f;
             };
             CHECK(got(2, 3, 0) == 8 && got(3, 3, 1) == 8 && got(3, 3, 7) == 16, "at least 8: %g %g %g", got(2, 3, 0), got(3, 3, 1), got(3, 3, 7));
@@ -3466,7 +3527,7 @@ int main(int argc, char** argv) {
             const u8 v = reduction == 1 ? 10 : 200;
             auto want = [&](u32, u32) { return std::array<u8, 4>{v, v, v, v}; };
             if (caps.filter_minmax) CHECK(ok && differ(want) == 0, "sampler reduction %u: %d pixels differ (%d) %s", reduction, ok ? differ(want) : -1, px[0], gap.c_str());
-            else CHECK(!ok && gap.find("reduction") != std::string::npos, "sampler reduction refused: %s", gap.c_str());
+            else CHECK(ok, "sampler reduction on a device without: %s", gap.c_str());
         }
         { // the header's level bias and lower clamp: one level further, in the texture with two levels
             std::vector<u8> mem(8192 + 2048, 0xEE);

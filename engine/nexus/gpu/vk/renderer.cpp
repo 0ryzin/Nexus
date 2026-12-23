@@ -30,6 +30,7 @@
 namespace nexus::gpu::vk {
 
 namespace {
+const char* const kNoVertices = "vertices in unmapped GPU memory are read as zeros";
 
 // The storage image records of one program (gpu/storage_image.h), in a uniform buffer of their own.
 struct ImageBlock {
@@ -200,7 +201,7 @@ void BothAlpha(u32& src, u32& dst) {
 // State that changes what a draw does and that this renderer does not carry out: refused when a program turns it
 // on, so that it is never ignored in silence. Everything else the engine only stores has no effect on results
 // (hints, buffer sizes, counters) or is read somewhere in this file (docs/stage2/RENDERER.md, "State").
-std::string UnsupportedState(const u32* regs) {
+void UnsupportedState(const u32* regs, std::vector<std::string>& notices) {
     static constexpr struct { u32 method, mask, inert; const char* what; } kState[] = {
         {0x0DB4, 1, 0, "polygon smoothing (SET_POLY_SMOOTH)"},
         {0x0DD0, 3, 0, "iterated blending (SET_ITERATED_BLEND)"},
@@ -225,8 +226,7 @@ std::string UnsupportedState(const u32* regs) {
         {0x197C, 1, 0, "the clip id test"},
     };
     for (const auto& s : kState)
-        if ((regs[s.method / 4] & s.mask) != s.inert) return std::string(s.what) + " is not supported yet";
-    return {};
+        if ((regs[s.method / 4] & s.mask) != s.inert) notices.push_back(std::string(s.what) + " is left out");
 }
 
 // The multisample state of a draw. Registers: clb197.h (names below); the default sample positions,
@@ -246,9 +246,9 @@ std::string ReadMultisample(const u32* regs, u32 samples, const Capabilities& ca
     const bool enable = reg(0x1534) & 1; // SET_ANTI_ALIAS_ENABLE
     if (reg(0x0FB4) & 1) { // SET_TIR: rasterising at another rate than the targets'
         SampleCell r;
-        if (!SampleCellOf(reg(0x0FB8) & 7, r) || r.samples() != samples) return "rasterising with more samples than the targets have (SET_TIR, SET_ANTI_ALIAS_RASTER)";
+        if (!SampleCellOf(reg(0x0FB8) & 7, r) || r.samples() != samples) notices.push_back("rasterising with more samples than the targets have (SET_TIR, SET_ANTI_ALIAS_RASTER) is left out");
     }
-    if (reg(0x11F8) & 1) return "coverage to colour (SET_COVERAGE_TO_COLOR)";
+    if (reg(0x11F8) & 1) notices.push_back("coverage to colour (SET_COVERAGE_TO_COLOR) is left out");
     if (samples > 1) {
         const u32 passes = reg(0x0754) & 0xF; // SET_HYBRID_ANTI_ALIAS_CONTROL PASSES (rnndb SAMPLE_SHADING MIN_SAMPLES)
         if (passes > 1) {
@@ -262,7 +262,7 @@ std::string ReadMultisample(const u32* regs, u32 samples, const Capabilities& ca
     if (enable) { // SET_SAMPLE_MASK_X0_Y0 .. X1_Y1: one mask for each pixel of a 2x2 block
         const u32 m = reg(0x0FBC) & 0xFFFF;
         for (u32 i = 1; i < 4; ++i)
-            if (((reg(0x0FBC + 4 * i) ^ m) & ((1u << samples) - 1)) != 0) return "sample masks that differ between neighbouring pixels";
+            if (((reg(0x0FBC + 4 * i) ^ m) & ((1u << samples) - 1)) != 0) { notices.push_back("sample masks that differ between neighbouring pixels: the first is taken for all"); break; }
         out.mask = m;
     }
     // positions: the pattern repeats over the 16 entries (they serve several pixels of a block)
@@ -404,6 +404,18 @@ VulkanRenderer::~VulkanRenderer() {
     for (auto& [key, smp] : samplers_) dev_.fn().vkDestroySampler(dev_.device(), smp, nullptr);
 }
 
+std::string VulkanRenderer::TextureProblem(const u32 tic[8], const shader::ir::TexBinding& use) {
+    std::array<u32, 9> key{};
+    std::copy(tic, tic + 8, key.begin());
+    key[8] = static_cast<u32>(use.dim) | u32{use.array} << 4 | u32{use.shadow} << 5 | u32{use.ms} << 6;
+    if (const auto it = texture_problems_.find(key); it != texture_problems_.end()) return it->second;
+    const TextureHeader h = DecodeTic(tic);
+    TexturePlan plan;
+    std::string e = PlanTexture(tic, use, h.r_type == 3 ? shader::AttrType::Sint : h.r_type == 4 ? shader::AttrType::Uint : shader::AttrType::Float, dev_, plan);
+    if (texture_problems_.size() > 8192) texture_problems_.clear();
+    return texture_problems_[key] = std::move(e);
+}
+
 std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     Attach(as);
     dev_.BeginOperation();
@@ -419,7 +431,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // only (as nouveau uses it for OpenGL's base instance); the shader's instance id does not include it
     const u32 base_instance = reg(0x1438);
     const bool discard = !(reg(0x037C) & 1); // SET_RASTER_ENABLE false: the programs run (for their stores), nothing is drawn
-    if (std::string e = UnsupportedState(d.regs); !e.empty()) return "renderer: " + e;
+    UnsupportedState(d.regs, notices);
     // ---- depth clipping and clamping. SET_VIEWPORT_Z_CLIP (0xD7C; rnndb DEPTH_CLIP_NEGATIVE_Z,
     // deko3d SetDepthMode) chooses the clip range: -w..w (OpenGL) or 0..w. SET_VIEWPORT_CLIP_CONTROL:
     // GEOMETRY_CLIP 13:11 says whether primitives are clipped in z (FRUSTUM_XYZ_CLIP 3, FRUSTUM_Z_CLIP
@@ -440,7 +452,6 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     }
     // SET_VIEWPORT_SCALE_OFFSET off: positions are pixels already (StageInterface::window_width) and depths 0..1
     const bool transform = reg(0x192C) & 1;
-    if (negative_one_to_one && !caps.depth_clip_control) return "renderer: the -1..1 clip depth range needs VK_EXT_depth_clip_control on the Vulkan device";
     // (SET_BLEND_FLOAT_OPTION ZERO_TIMES_ANYTHING_IS_ZERO, 0x19C0, which deko3d always sets, matters only for
     // blending infinities and NaNs in float targets with a zero factor; Vulkan leaves that case open)
     // SET_WINDOW_ORIGIN MODE (bit 0) LOWER_LEFT: rows of the window count upwards from the bottom of the surface clip
@@ -757,9 +768,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             vp = {0, 0, 1, 1, 0, 1};
             continue;
         }
-        if (transform && (sx == 0.0f || sy == 0.0f)) { vp = {0, 0, 1, 1, 0, 1}; continue; } // without a width or height: nothing is covered (the scissor stays empty)
-        if (transform && (!std::isfinite(sx) || !std::isfinite(sy)))
-            return "renderer: viewport scale " + std::to_string(sx) + ", " + std::to_string(sy) + " is not supported yet";
+        if (transform && (sx == 0.0f || sy == 0.0f || !std::isfinite(sx) || !std::isfinite(sy))) { vp = {0, 0, 1, 1, 0, 1}; continue; } // without a width or height: nothing is covered (the scissor stays empty)
         if (PositionSwizzle(d.regs, n) != PositionSwizzle(d.regs, 0)) return "renderer: viewports with different coordinate swizzles or X directions";
         if (transform) {
             // window = scale * ndc + offset, as Vulkan's x + width/2 * (ndc + 1) with a negative height for a negative scale
@@ -901,7 +910,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             const u64 inside = start < d.index_address || start > d.index_limit ? 0 : std::min(bytes, d.index_limit - start + 1);
             if (!convert && !cuts && inside == bytes) kept_indices = streams_.Find(as, start, bytes, d.index_size, restart);
             if (!kept_indices) indices.resize(bytes);
-            if (inside && !kept_indices && !as.Read(start, indices.data(), inside)) return "renderer: the index buffer is in unmapped GPU memory";
+            if (inside && !kept_indices && !as.ReadZeros(start, indices.data(), inside)) notices.push_back("indices in unmapped GPU memory are read as zeros");
         }
         i64 lo = INT64_MAX, hi = -1;
         if (kept_indices) { lo = kept_indices->lo; hi = kept_indices->hi; kept_index_buffer = kept_indices->buffer.buffer; }
@@ -1089,7 +1098,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     g.smooth_lines = smooth_lines;
     g.provoking_last = provoking_last && caps.provoking_vertex_last; // (without flat inputs it is not seen, except by transform feedback)
     g.conservative = conservative;
-    g.negative_one_to_one = negative_one_to_one;
+    g.negative_one_to_one = negative_one_to_one && caps.depth_clip_control; // (otherwise the program has halved the depths: HalvesDepth)
     g.samples = msaa.samples;
     g.min_shading = std::bit_cast<u32>(msaa.min_shading);
     g.sample_mask = msaa.mask;
@@ -1157,13 +1166,13 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
                     u8* const to = base + u64{k} * st.stride;
                     const u64 at = st.divisor ? u64{k / st.divisor} * st.stride : 0, m = at < avail ? std::min<u64>(st.element, avail - at) : 0;
                     if (st.divisor ? k % st.divisor : k) { if (st.stride) std::memcpy(to, to - st.stride, st.element); }
-                    else if (m && !as.Read(st.address + at, to, m)) return fail("vertex stream " + std::to_string(s) + " is in unmapped GPU memory");
+                    else if (m && !as.ReadZeros(st.address + at, to, m)) notices.push_back(kNoVertices);
                 }
                 widen();
                 continue;
             }
             const u64 n = std::min<u64>(st.need, avail);
-            if (n && !as.Read(st.address, base, n)) return fail("vertex stream " + std::to_string(s) + " is in unmapped GPU memory");
+            if (n && !as.ReadZeros(st.address, base, n)) notices.push_back(kNoVertices);
             widen();
         }
         if (const_binding < 16) {
@@ -1178,6 +1187,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         std::memcpy(index_buffer.map, indices.data(), indices.size());
     }
     if (std::string e = texset.Create(as, samplers_); !e.empty()) return fail(e);
+    notices.insert(notices.end(), texset.notices.begin(), texset.notices.end());
     for (const Cbuf& c : cbufs) constants.Add(c.b, c.bytes);
     if (std::string e = constants.Read(dev_, as, notices); !e.empty()) return fail(e);
     VkDescriptorSet set;
@@ -1450,9 +1460,8 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
             else part.stencil_mask = stencil_mask;
             part.stencil = reg(0x0DA0) & 0xFF;
         }
-        a.clearValue.depthStencil = {std::clamp(F(reg(0x0D90)), 0.0f, 1.0f), reg(0x0DA0) & 0xFF}; // (as OpenGL limits it)
+        a.clearValue.depthStencil = {F(reg(0x0D90)) > 0.0f ? std::min(F(reg(0x0D90)), 1.0f) : 0.0f, reg(0x0DA0) & 0xFF}; // (as OpenGL limits it; not a number: 0)
         if (a.aspectMask) atts.push_back(a);
-        if (z && F(reg(0x0D90)) != F(reg(0x0D90))) return "renderer: a depth clear value that is not a number";
     }
     const bool partial = part.color_mask || part.stencil_mask;
     if (partial)
@@ -1650,6 +1659,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     }
     if (std::string e = gw.Create(as); !e.empty()) return fail(e);
     if (std::string e = texset.Create(as, samplers_); !e.empty()) return fail(e);
+    notices.insert(notices.end(), texset.notices.begin(), texset.notices.end());
     VkDescriptorSet set;
     if (!dev_.AllocateSet(pipe.set_layout, set, why)) return fail(why);
     std::vector<VkDescriptorBufferInfo> infos(slots.size() + 1);

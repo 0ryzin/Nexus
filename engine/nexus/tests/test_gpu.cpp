@@ -68,6 +68,23 @@ static void AddressSpaceTests() {
         CHECK(!g.SetKind(m, 0x3000, 0x2000, 0) && !g.SetKind(m, ~u64{0xFFF}, 0x1000, 0) && !g.SetKind(m + 0x1000, 0, 0x1000, 0) && !g.SetKind(m, 0x80, 0x1000, 0), "not outside it, nor a part of a part");
         CHECK(!g.Unmap(m + 0x1000) && g.Unmap(m) && !g.Find(m) && !g.Find(m + 0x1000) && !g.Find(m + 0x3FFF), "unmapped as one");
     }
+    { // a sparse reservation: holes read as zeros and take writes without keeping them
+        const u64 s = g.Reserve(0x40000, 0x10000, 0, false, 0, true);
+        u8 zeros[sizeof back] = {};
+        std::memset(back, 0xAA, sizeof back);
+        CHECK(s && g.Read(s + 0x100, back, sizeof back) && !std::memcmp(back, zeros, sizeof back) && g.Write(s, pattern, sizeof pattern) && g.Read(s, back, sizeof back) && !std::memcmp(back, zeros, sizeof back), "nothing there: zeros");
+        CHECK(!g.Read(s + 0x40000 - 4, back, 8), "but not past its end");
+        CHECK(g.Remap(s + 0x10000, 0x20000, cpu, 0x10040000, 0xFE) && g.Write(s + 0x10000, pattern, sizeof pattern), "memory in the middle");
+        CHECK(g.Read(s + 0x10000 - 0x80, back, sizeof back) && !std::memcmp(back, zeros, 0x80) && !std::memcmp(back + 0x80, pattern, 0x80), "a read across the edge");
+        CHECK(!g.Resolve(s, 0x20000) && g.Places(s, 0x40000).size() == 1 && g.Places(s, 0x40000)[0].hi - g.Places(s, 0x40000)[0].lo == 0x20000 && g.Places(s, 0x50000).empty(), "its pieces");
+        CHECK(g.Remap(s + 0x20000, 0x10000, cpu, 0x10020000, 0xDB) && g.Places(s, 0x40000).size() == 2 && g.Find(s + 0x10000)->kind == 0xFE && g.Find(s + 0x20000)->kind == 0xDB, "a part changed for other memory");
+        CHECK(g.Remap(s + 0x10000, 0x10000, nullptr, 0, 0) && g.Read(s + 0x10000, back, sizeof back) && !std::memcmp(back, zeros, sizeof back), "taken away again");
+        CHECK(!g.Remap(r, 0x10000, cpu, 0x10000000, 0) && !g.Remap(s + 0x30000, 0x20000, cpu, 0x10000000, 0) && !g.Remap(s, 0x800, cpu, 0x10000000, 0), "only inside a sparse reservation, in pages");
+        u8 mixed[0x2000];
+        std::memset(mixed, 0xAA, sizeof mixed);
+        CHECK(g.ReadZeros(s, mixed, sizeof mixed) && !g.ReadZeros(s + 0x40000 - 0x1000, mixed, sizeof mixed) && !mixed[0x1FFF], "zeros for what is not mapped at all, and told");
+        CHECK(g.Unreserve(s, 0x40000) && !g.Read(s, back, 4), "and all of it gone");
+    }
     CHECK(g.Unreserve(r, 0x40000) && !g.Find(r), "unreserving removes the mappings inside");
 }
 

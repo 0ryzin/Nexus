@@ -15,6 +15,7 @@
 namespace nexus::gpu::vk {
 
 struct TexturePlan {
+    std::string left_out; // what the program does not get, for the user to know
     TextureHeader header;
     TextureStorage storage;
     TextureLayout layout;
@@ -66,6 +67,7 @@ struct SamplerPlan {
     VkResult Create(const Functions& f, VkDevice device, VkSampler& out) const;
 };
 // The sampler for `tsc`, used with a texture planned as `tex`. Returns an empty string, or why not.
-std::string PlanSampler(const u32 tsc[8], const TexturePlan& tex, const Capabilities& caps, SamplerPlan& out);
+// `notices`: what is done without.
+std::string PlanSampler(const u32 tsc[8], const TexturePlan& tex, const Capabilities& caps, SamplerPlan& out, std::vector<std::string>& notices);
 
 } // namespace nexus::gpu::vk

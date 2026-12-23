@@ -11,6 +11,7 @@
 // Original NEXUS code.
 #pragma once
 
+#include <array>
 #include <map>
 #include <set>
 #include <memory>
@@ -43,6 +44,8 @@ public:
     bool Blit(const BlitCall& blit, AddressSpace& as, std::string& why) override;
     u64 blits() const { return blits_; }
     std::string Dispatch(const ComputeCall& call, AddressSpace& as) override;
+    bool HalvesDepth() const override { return !dev_.caps().depth_clip_control; }
+    std::string TextureProblem(const u32 tic[8], const shader::ir::TexBinding& use) override;
     std::string Report(const ReportCall& r, AddressSpace& as) override;
     std::string ClearCounter(u32 report) override { return counters_.Clear(report); }
     std::string Flush(AddressSpace& as) override;
@@ -72,6 +75,7 @@ public:
 
 private:
     void Attach(AddressSpace& as);
+    std::map<std::array<u32, 9>, std::string> texture_problems_; // what TextureProblem found
     bool FlushBatch(std::string& why);
     // Before programs reach guest memory in place: render targets there are written back. After: what they
     // may have written is noted.

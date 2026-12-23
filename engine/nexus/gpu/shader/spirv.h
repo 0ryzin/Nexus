@@ -69,6 +69,10 @@ struct StageInterface {
     // Elements of an array of textures (Program::array_handles) that hold no texture the program can read: not bound,
     // and zeros if the program picks one after all.
     std::set<u32> texture_absent;
+    // Comparing samples of a texture that the device cannot compare (a colour texture: games put a white one where
+    // no shadow map is), or whose sampler has DEPTH_COMPARE off: the program compares what it reads, by
+    // DEPTH_COMPARE_FUNC 0..7, after filtering; 8: no comparison, the value itself.
+    std::map<u32, u32> texture_compare;
     // Storage images: a uniform buffer { uvec4 w[4 * uses]; } with a record of ir::kImageWords words for
     // each use (CompiledShader::images), and what is compiled in of each (ir::kShapeKnown); empty until
     // the images have been looked up.
@@ -106,6 +110,7 @@ struct StageInterface {
     u8 clip_planes = 0xFF;
     // The last program before rasterisation: SET_VIEWPORT_COORDINATE_SWIZZLE, three bits for each of x (2:0), y (6:4),
     // z (10:8) and w (14:12): which component of the position it takes (0 x, 2 y, 4 z, 6 w; odd: negated).
+    static constexpr u16 kHalveDepth = 0x0800; // in z's place: z becomes (z + w) / 2, clip depths from -w to w for a device that takes 0 to w
     u16 position_swizzle = kPositionAsIs;
     static constexpr u16 kPositionAsIs = 0x6420;
     // Pixel programs: SET_PS_SATURATE, four bits for each colour output: 0 clamp what is written to a float target or a

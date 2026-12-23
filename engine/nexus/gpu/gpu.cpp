@@ -66,13 +66,13 @@ bool AddressSpace::InsideReservation(u64 addr, u64 size) const {
     return addr >= it->first && addr + size <= it->first + it->second.size;
 }
 
-u64 AddressSpace::Reserve(u64 size, u32 page_size, u64 align, bool fixed, u64 addr) {
+u64 AddressSpace::Reserve(u64 size, u32 page_size, u64 align, bool fixed, u64 addr, bool sparse) {
     const Region* r = page_size == small_.page_size ? &small_ : page_size == big_.page_size ? &big_ : nullptr;
     if (!r || size == 0 || !Aligned(size, page_size)) return 0;
     if (fixed) {
         if (!Aligned(addr, page_size) || addr < small_.base || addr + size > big_.base + big_.size || addr + size < addr) return 0;
         if (!Free(addr, size)) return 0;
-        reservations_[addr] = {size, page_size, false};
+        reservations_[addr] = {size, page_size, false, sparse};
         return addr;
     }
     align = std::max<u64>(align, page_size);
@@ -85,7 +85,7 @@ u64 AddressSpace::Reserve(u64 size, u32 page_size, u64 align, bool fixed, u64 ad
             if (prev->first + prev->second.size > at) { at = AlignUp(prev->first + prev->second.size, align); continue; }
         }
         if (it != reservations_.end() && it->first < at + size) { at = AlignUp(it->first + it->second.size, align); continue; }
-        reservations_[at] = {size, page_size, false};
+        reservations_[at] = {size, page_size, false, sparse};
         return at;
     }
     return 0;
@@ -120,23 +120,50 @@ u64 AddressSpace::Map(std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u64 siz
     return gpu_addr;
 }
 
+void AddressSpace::Split(u64 at) {
+    auto m = mappings_.upper_bound(at);
+    if (m == mappings_.begin()) return;
+    --m;
+    const u64 front = at - m->first;
+    if (!front || front >= m->second.size) return;
+    Mapping rest = m->second;
+    rest.whole = 0;
+    rest.cpu_addr += front;
+    rest.size -= front;
+    m->second.size = front;
+    mappings_.emplace(at, std::move(rest));
+}
+
+u64 AddressSpace::HoleEnd(u64 gpu_addr) const {
+    auto r = reservations_.upper_bound(gpu_addr);
+    if (r == reservations_.begin()) return 0;
+    --r;
+    u64 end = r->first + r->second.size;
+    if (!r->second.sparse || gpu_addr >= end) return 0;
+    const auto m = mappings_.upper_bound(gpu_addr);
+    if (m != mappings_.end()) end = std::min(end, m->first);
+    return end;
+}
+
+bool AddressSpace::Remap(u64 gpu_addr, u64 size, std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u32 kind) {
+    if (!size || !Aligned(gpu_addr | size, kSmallPage) || gpu_addr + size < gpu_addr) return false;
+    const auto r = reservations_.upper_bound(gpu_addr);
+    if (r == reservations_.begin() || !InsideReservation(gpu_addr, size) || !std::prev(r)->second.sparse) return false;
+    if (observer_) observer_->BeforeAccess(*this, gpu_addr, size);
+    Split(gpu_addr);
+    Split(gpu_addr + size);
+    mappings_.erase(mappings_.lower_bound(gpu_addr), mappings_.lower_bound(gpu_addr + size));
+    if (memory) mappings_[gpu_addr] = {size, std::move(memory), cpu_addr, kind, size};
+    generation_ = NextMapGeneration();
+    return true;
+}
+
 bool AddressSpace::SetKind(u64 gpu_addr, u64 offset, u64 size, u32 kind) {
     const auto it = mappings_.find(gpu_addr);
     if (it == mappings_.end() || !size || !Aligned(offset | size, kSmallPage) || offset > it->second.whole || size > it->second.whole - offset) return false;
     if (observer_) observer_->BeforeAccess(*this, gpu_addr + offset, size);
-    const auto split = [&](u64 at) { // a mapping starts at `at`
-        const auto m = std::prev(mappings_.upper_bound(at));
-        const u64 front = at - m->first;
-        if (!front || front >= m->second.size) return;
-        Mapping rest = m->second;
-        rest.whole = 0;
-        rest.cpu_addr += front;
-        rest.size -= front;
-        m->second.size = front;
-        mappings_.emplace(at, std::move(rest));
-    };
-    split(gpu_addr + offset);
-    split(gpu_addr + offset + size);
+    Split(gpu_addr + offset);
+    Split(gpu_addr + offset + size);
     for (auto m = mappings_.find(gpu_addr + offset); m != mappings_.end() && m->first < gpu_addr + offset + size; ++m) m->second.kind = kind;
     generation_ = NextMapGeneration();
     return true;
@@ -163,11 +190,18 @@ const AddressSpace::Mapping* AddressSpace::Find(u64 gpu_addr, u64* base) const {
     return &it->second;
 }
 
-template <typename F> bool AddressSpace::Pieces(u64 gpu_addr, u64 size, F&& fn) const {
+template <typename F> bool AddressSpace::Pieces(u64 gpu_addr, u64 size, bool holes, F&& fn) const {
     while (size) {
         u64 base = 0;
         const Mapping* m = Find(gpu_addr, &base);
-        if (!m) return false;
+        if (!m) {
+            const u64 end = holes ? HoleEnd(gpu_addr) : 0;
+            if (!end) return false;
+            const u64 n = std::min(size, end - gpu_addr);
+            gpu_addr += n;
+            size -= n;
+            continue;
+        }
         const u64 n = std::min(size, base + m->size - gpu_addr);
         if (!fn(*m->memory, m->cpu_addr + (gpu_addr - base), n)) return false;
         gpu_addr += n;
@@ -178,7 +212,7 @@ template <typename F> bool AddressSpace::Pieces(u64 gpu_addr, u64 size, F&& fn) 
 
 bool AddressSpace::Watch(u64 gpu_addr, u64 size, Stamp& out) const {
     out = Stamp{};
-    if (!Pieces(gpu_addr, size, [](GuestMemory& m, u64 a, u64 n) { return m.Watch(a, n); })) return false;
+    if (!Pieces(gpu_addr, size, true, [](GuestMemory& m, u64 a, u64 n) { return m.Watch(a, n); })) return false;
     out = {true, GuestWriteSerial().load(), GuestWriteSerial().load(), NextMapGeneration()};
     return true;
 }
@@ -187,14 +221,14 @@ bool AddressSpace::Unchanged(u64 gpu_addr, u64 size, Stamp& stamp) const {
     if (!stamp.valid || generation_ > stamp.maps) return false;
     const u64 now = GuestWriteSerial().load();
     const bool quiet = now == stamp.looked; // no watched page anywhere was written: only the mappings are looked at
-    if (!Pieces(gpu_addr, size, [&](GuestMemory& m, u64 a, u64 n) { return m.MapGeneration() < stamp.maps && (quiet || m.Unwritten(a, n, stamp.serial)); })) return false;
+    if (!Pieces(gpu_addr, size, true, [&](GuestMemory& m, u64 a, u64 n) { return m.MapGeneration() < stamp.maps && (quiet || m.Unwritten(a, n, stamp.serial)); })) return false;
     stamp.looked = now;
     return true;
 }
 
 AddressSpace::Place AddressSpace::Resolve(u64 gpu_addr, u64 size) const {
     Place r;
-    if (!Pieces(gpu_addr, size, [&r](GuestMemory& m, u64 a, u64 n) {
+    if (!Pieces(gpu_addr, size, false, [&r](GuestMemory& m, u64 a, u64 n) {
             if (r.memory && (r.memory != &m || r.hi != a)) return false;
             if (!r.memory) { r.memory = &m; r.lo = a; }
             r.hi = a + n;
@@ -203,9 +237,19 @@ AddressSpace::Place AddressSpace::Resolve(u64 gpu_addr, u64 size) const {
     return r;
 }
 
+std::vector<AddressSpace::Place> AddressSpace::Places(u64 gpu_addr, u64 size) const {
+    std::vector<Place> out;
+    if (!Pieces(gpu_addr, size, true, [&out](GuestMemory& m, u64 a, u64 n) {
+            if (!out.empty() && out.back().memory == &m && out.back().hi == a) out.back().hi = a + n;
+            else out.push_back({&m, a, a + n});
+            return true;
+        })) return {};
+    return out;
+}
+
 bool AddressSpace::Hold(u64 gpu_addr, u64 size, DeviceHolder& holder, std::vector<HeldRange>& out) const {
     std::vector<HeldRange> got;
-    if (!Pieces(gpu_addr, size, [&](GuestMemory& m, u64 a, u64 n) { return m.Hold(a, n, holder, got); })) return false;
+    if (!Pieces(gpu_addr, size, false, [&](GuestMemory& m, u64 a, u64 n) { return m.Hold(a, n, holder, got); })) return false;
     out.insert(out.end(), std::make_move_iterator(got.begin()), std::make_move_iterator(got.end()));
     return true;
 }
@@ -216,12 +260,31 @@ bool AddressSpace::Read(u64 gpu_addr, void* dst, size_t n) const {
     while (n) {
         u64 base = 0;
         const Mapping* m = Find(gpu_addr, &base);
-        if (!m) return false;
+        if (!m) {
+            const u64 end = HoleEnd(gpu_addr);
+            if (!end) return false;
+            const size_t zeros = static_cast<size_t>(std::min<u64>(n, end - gpu_addr));
+            std::memset(out, 0, zeros);
+            out += zeros; gpu_addr += zeros; n -= zeros;
+            continue;
+        }
         const size_t chunk = static_cast<size_t>(std::min<u64>(n, base + m->size - gpu_addr));
         if (m->memory->Read(m->cpu_addr + (gpu_addr - base), out, chunk) != MemFault::None) return false;
         out += chunk; gpu_addr += chunk; n -= chunk;
     }
     return true;
+}
+
+bool AddressSpace::ReadZeros(u64 gpu_addr, void* dst, size_t n) const {
+    if (Read(gpu_addr, dst, n)) return true;
+    bool all = true;
+    u8* out = static_cast<u8*>(dst);
+    while (n) { // page by page, as far as it goes
+        const size_t k = static_cast<size_t>(std::min<u64>(n, kSmallPage - gpu_addr % kSmallPage));
+        if (!Read(gpu_addr, out, k)) { std::memset(out, 0, k); all = false; }
+        out += k; gpu_addr += k; n -= k;
+    }
+    return all;
 }
 
 bool AddressSpace::Write(u64 gpu_addr, const void* src, size_t n) const {
@@ -231,7 +294,13 @@ bool AddressSpace::Write(u64 gpu_addr, const void* src, size_t n) const {
     while (n) {
         u64 base = 0;
         const Mapping* m = Find(gpu_addr, &base);
-        if (!m) return false;
+        if (!m) {
+            const u64 end = HoleEnd(gpu_addr);
+            if (!end) return false;
+            const size_t lost = static_cast<size_t>(std::min<u64>(n, end - gpu_addr));
+            in += lost; gpu_addr += lost; n -= lost;
+            continue;
+        }
         const size_t chunk = static_cast<size_t>(std::min<u64>(n, base + m->size - gpu_addr));
         if (m->memory->Write(m->cpu_addr + (gpu_addr - base), in, chunk) != MemFault::None) return false;
         in += chunk; gpu_addr += chunk; n -= chunk;

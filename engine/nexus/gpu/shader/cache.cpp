@@ -50,6 +50,8 @@ void HashIface(Hash& h, const StageInterface& i) {
     for (u32 w : i.missing_inputs) h.U32(w);
     h.U32(static_cast<u32>(i.texture_absent.size()));
     for (u32 handle : i.texture_absent) h.U32(handle);
+    h.U32(static_cast<u32>(i.texture_compare.size()));
+    for (auto [handle, func] : i.texture_compare) { h.U32(handle); h.U32(func); }
     h.U32(static_cast<u32>(i.constants.size()));
     for (auto [at, v] : i.constants) { h.U32(at); h.U32(v); }
     h.U32(static_cast<u32>(i.feedback.size()));
@@ -73,7 +75,7 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
     return a.vertex_input == b.vertex_input && a.color_output == b.color_output && a.cbuf_binding_base == b.cbuf_binding_base &&
            a.texture_binding_base == b.texture_binding_base && a.y_negate == b.y_negate && a.geometry_input_vertices == b.geometry_input_vertices &&
            a.tess_domain == b.tess_domain && a.tess_spacing == b.tess_spacing && a.tess_cw == b.tess_cw && a.tess_points == b.tess_points &&
-           a.global_table_binding == b.global_table_binding && a.texture_kind == b.texture_kind && a.texture_buffer == b.texture_buffer && a.texture_rect == b.texture_rect && a.texture_absent == b.texture_absent && a.first_program == b.first_program && a.missing_inputs == b.missing_inputs &&
+           a.global_table_binding == b.global_table_binding && a.texture_kind == b.texture_kind && a.texture_buffer == b.texture_buffer && a.texture_rect == b.texture_rect && a.texture_absent == b.texture_absent && a.texture_compare == b.texture_compare && a.first_program == b.first_program && a.missing_inputs == b.missing_inputs &&
            a.image_binding == b.image_binding && a.image_shape == b.image_shape && a.constants == b.constants && a.feedback == b.feedback && a.feedback_stride == b.feedback_stride &&
            a.alpha_func == b.alpha_func && std::bit_cast<u32>(a.alpha_ref) == std::bit_cast<u32>(b.alpha_ref) &&
            std::equal(a.compute_block, a.compute_block + 3, b.compute_block) && a.compute_local_bytes == b.compute_local_bytes &&
@@ -318,6 +320,8 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             for (u32 w : e->generic_outputs) x.U32(w);
             x.U32(static_cast<u32>(e->iface.texture_absent.size()));
             for (u32 handle : e->iface.texture_absent) x.U32(handle);
+            x.U32(static_cast<u32>(e->iface.texture_compare.size()));
+            for (auto [handle, func] : e->iface.texture_compare) { x.U32(handle); x.U32(func); }
             x.U32(static_cast<u32>(e->iface.constants.size()));
             for (auto [at, v] : e->iface.constants) { x.U32(at); x.U32(v); }
             x.U32(static_cast<u32>(e->iface.feedback.size()));
@@ -457,6 +461,9 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         const u32 an = x.U32();
         if (!x.ok || an > 4096) { stopped = "bad entry " + std::to_string(k); break; }
         for (u32 i = 0; i < an && x.ok; ++i) e->iface.texture_absent.insert(x.U32());
+        const u32 cn = x.U32();
+        if (!x.ok || cn > 4096) { stopped = "bad entry " + std::to_string(k); break; }
+        for (u32 i = 0; i < cn && x.ok; ++i) { const u32 handle = x.U32(); e->iface.texture_compare[handle] = std::min(x.U32(), 8u); }
         const u32 nk = x.U32();
         if (!x.ok || nk > 65536) { stopped = "bad entry " + std::to_string(k); break; }
         for (u32 i = 0; i < nk; ++i) { const u32 at = x.U32(); e->iface.constants[at] = x.U32(); }

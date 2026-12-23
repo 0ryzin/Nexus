@@ -30,9 +30,10 @@ documented values) and libnx's client (`nv.c`, `nvidia/ioctl/*.c`, ISC).
   CloneCurrentObjectEx sessions share the file descriptors (libnx sends some ioctls through the clone).
 - `/dev/nvmap`: CREATE, FROM_ID, ALLOC (CPU address and alignment), FREE (reference counted; the
   address comes back on the last free), PARAM (size, alignment, heap 0x40000000, kind), GET_ID.
-- `/dev/nvhost-as-gpu`: INITIALIZE_EX/ALLOC_AS_EX, ALLOC_SPACE (fixed or first fit, sparse flag
-  accepted), FREE_SPACE (its mappings go with it), MAP_BUFFER_EX (fixed inside a reservation, or
-  at a free address), UNMAP_BUFFER, GET_VA_REGIONS, BIND_CHANNEL.
+- `/dev/nvhost-as-gpu`: INITIALIZE_EX/ALLOC_AS_EX, ALLOC_SPACE (fixed or first fit; sparse),
+  FREE_SPACE (its mappings go with it), MAP_BUFFER_EX (fixed inside a reservation, at a free address, or another kind
+  for a part of a mapping), REMAP (memory or nothing for a part of a sparse reservation), UNMAP_BUFFER,
+  GET_VA_REGIONS, BIND_CHANNEL.
 - `/dev/nvhost-ctrl`: SYNCPT_READ/INCR/WAIT, EVENT_REGISTER/UNREGISTER (64 slots), QueryEvent for a
   slot, EVENT_WAIT and EVENT_WAIT_ASYNC (Timeout with switchbrew's value encoding when not reached;
   the asynchronous form signals the slot's event when the syncpoint gets there), EVENT_SIGNAL.
@@ -60,10 +61,10 @@ documented values) and libnx's client (`nv.c`, `nvidia/ioctl/*.c`, ISC).
 
 ### Reported as gaps (the program stops with the reason)
 
-- Devices other than the five above (nvdec, nvjpg, vic, nvdisp, dbg, prof, ...), and any ioctl not
+- Devices other than those above and the video ones (VIDEO.md): nvjpg, nvdisp, dbg, prof, ...; and any ioctl not
   listed.
 - nvmap ALLOC without a CPU address; PARAM 3 (BASE) and 6.
-- MAP_BUFFER_EX with the modify flag, or with an unaligned size (the console panics).
+- MAP_BUFFER_EX with an unaligned size (the console panics).
 - A blocking syncpoint wait nothing pending can satisfy; a GPFIFO submission waiting on such a fence.
 - ZCULL_GET_CTX_SIZE, ZBC_GET_ACTIVE_SLOT_MASK, ZBC_QUERY_TABLE, GET_CONFIG: values not documented.
 - GPU work itself is covered in "Command processor" above.
