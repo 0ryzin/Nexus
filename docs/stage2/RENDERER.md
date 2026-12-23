@@ -408,7 +408,7 @@ float; the coverage depth formats; cube faces that are not square; an image type
 |---|---|
 | Depth format V8Z24 and the coverage formats as targets; colour format A8 and those with a constant in the unused bits (Z, O) | |
 | Viewports of one draw with different coordinate swizzles | |
-| Smooth points | |
+| (Smooth points are drawn as squares, told.) | |
 | Line loops, quads and polygons with tessellation, geometry programs or transform feedback | |
 | Vertex arrays and inline indices in one BEGIN/END | |
 | 16 samples and the coverage modes as targets. (Coverage to colour, rasterising with more samples than the targets, and masks or positions that differ between neighbouring pixels are left out and told.) | |

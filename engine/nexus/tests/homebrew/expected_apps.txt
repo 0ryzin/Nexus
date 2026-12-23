@@ -3,3 +3,7 @@ quakespasm/run still running
 quakespasm/threads still running
 borealis/run still running
 borealis/threads still running
+space/run still running
+space/threads still running
+plutonium/run still running
+plutonium/threads still running

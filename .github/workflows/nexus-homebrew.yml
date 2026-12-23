@@ -56,11 +56,13 @@ jobs:
           sudo apt-get install -y clang ninja-build cmake python3 python3-cryptography libvulkan-dev mesa-vulkan-drivers libxcb1-dev lld
       - name: Build the programs (devkitPro's container)
         run: |
-          mkdir -p src apps/quakespasm apps/nx-hbmenu apps/borealis
+          mkdir -p src apps/quakespasm apps/nx-hbmenu apps/borealis apps/space apps/plutonium
           get() { git clone -q "https://github.com/$1.git" "src/$2"; git -C "src/$2" checkout -q "$3"; git -C "src/$2" submodule update -q --init --recursive; }
           get fgsfdsfgs/QuakespasmNX quake 85af2dc50e680c85a2ea36ebb8d6e0e802d9b426
           get switchbrew/nx-hbmenu hbmenu 6a532bc
           get natinusala/borealis borealis 20e2d33
+          get vgmoose/space-nx space a491e29
+          get XorTroll/Plutonium plutonium c98c7e1
           (cd src/hbmenu && mkdir -p romfs && zip -qrj romfs/assets.zip assets)
           cat > src/all.sh <<'S'
           source /etc/profile.d/devkit-env.sh
@@ -74,12 +76,15 @@ jobs:
           b quake/quakespasm make -f Makefile.nx -j4
           b hbmenu make -f Makefile.nx -j4
           b borealis make -j4
+          b space make -f Makefile.switch -j4
+          b plutonium make -j4
+          b plutonium/example make -j4
           find . -name "*.nro"
           chmod -R a+rwX .
           S
           docker run --rm -v "$PWD/src:/src" -w /src devkitpro/devkita64 bash all.sh | tee built.txt
           sed 's/^/::notice title=build::/' built.txt | head -9
-          for f in nro elf; do cp src/quake/quakespasm/*.$f apps/quakespasm/; cp src/hbmenu/*.$f apps/nx-hbmenu/; cp src/borealis/*.$f apps/borealis/; done || true
+          for f in nro elf; do cp src/quake/quakespasm/*.$f apps/quakespasm/; cp src/hbmenu/*.$f apps/nx-hbmenu/; cp src/borealis/*.$f apps/borealis/; cp src/space/*.$f apps/space/; find src/plutonium -name "*.$f" -exec cp {} apps/plutonium/ \;; done || true
       - name: LibreQuake's data
         env:
           GH_TOKEN: ${{ github.token }}
