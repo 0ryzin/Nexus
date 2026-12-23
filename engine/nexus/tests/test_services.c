@@ -31,6 +31,7 @@ int nx_exit_requested(void);
 int nx_next_program(char* left, size_t n);
 void nx_go_on(void);
 int nx_dialog_closed(void);
+const void* nx_mii_slot(int i); // of the Mii database that the harness made
 
 static int checks, failures;
 #define CHECK(c, ...) do { ++checks; if (!(c)) { ++failures; printf("FAIL %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -497,6 +498,30 @@ static void mii_and_irs(void) {
     CHECK(serviceDispatchInOut(&db, 21, last, at) == RES(126, 4), "GetIndex: not found");
     last.f[14] = 60;
     CHECK(serviceDispatchInOut(&db, 21, last, at) == RES(126, 100), "GetIndex: an eye that does not exist");
+    { // the other forms of a character: packed (CoreData), stored (StoreData), and the 3DS's
+        struct { u8 b[0x30]; } core;
+        Mii back;
+        CHECK(serviceDispatchInOut(&db, 25, mine[1].m, core) == 0 && serviceDispatchInOut(&db, 24, core, back) == 0 && !memcmp(back.name, mine[1].m.name, 22) && !memcmp(back.f, want, 50) &&
+              memcmp(back.id, mine[1].m.id, 16) && mii_valid(&back), "CoreData and back: the same face and name, a new id");
+        struct { u8 b[0x44]; } kept[2];
+        CHECK(serviceDispatchInOut(&db, 9, own, nm, .buffer_attrs = { OUTMAP }, .buffers = { { gbuf(0), sizeof kept } }) == 0 && nm == 2, "Get3: as stored");
+        nx_read(gaddr(0), kept, sizeof kept);
+        CHECK(!memcmp(kept[1].b, core.b, 0x30) && !memcmp(kept[1].b + 0x30, mine[1].m.id, 16) && !memcmp(kept, nx_mii_slot(0), sizeof kept), "byte for byte the database's, checksums too");
+        struct { u8 b[0x60]; } old = {{3}};
+        static const u16 name[4] = {'O', 'l', 'd', 0};
+        const u32 eye = 5 | 2 << 6 | 6u << 9 | 1u << 13 | 3u << 16 | 4u << 21 | 11u << 25, brow = 7 | 6 << 5 | 5u << 8 | 2u << 12 | 8u << 16 | 3u << 21 | 9u << 25;
+        const u16 born = 1 | 12 << 1 | 31 << 5 | 7 << 10, nose = 4 | 5 << 5 | 6 << 9, mouth = 30 | 3 << 6 | 2 << 9 | 4 << 13, chin = 15 | 2 << 5, beard = 1 | 5 << 3 | 3 << 6 | 11 << 10, glass = 6 | 5 << 4 | 3 << 7 | 12 << 11, mole = 1 | 7 << 1 | 9 << 5 | 22 << 10;
+        old.b[1] = 2 << 4;
+        memcpy(old.b + 0x18, &born, 2); memcpy(old.b + 0x1A, name, 8);
+        old.b[0x2E] = 100; old.b[0x2F] = 20; old.b[0x30] = 9 << 1 | 4 << 5; old.b[0x31] = 8 | 3 << 4; old.b[0x32] = 131; old.b[0x33] = 0 | 1 << 3;
+        memcpy(old.b + 0x34, &eye, 4); memcpy(old.b + 0x38, &brow, 4); memcpy(old.b + 0x3C, &nose, 2); memcpy(old.b + 0x3E, &mouth, 2); memcpy(old.b + 0x40, &chin, 2);
+        memcpy(old.b + 0x42, &beard, 2); memcpy(old.b + 0x44, &glass, 2); memcpy(old.b + 0x46, &mole, 2);
+        static const u8 is[50] = {2, 7, 1, 100, 20, 0, 0, 9, 4, 8, 3, 131, 8, 1, 5, 10, 6, 1, 3, 4, 11, 7, 6, 5, 2, 8, 3, 9,
+                                  4, 5, 6, 30, 22, 2, 4, 15, 5, 1, 2, 3, 11, 6, 18, 3, 12, 1, 7, 9, 22, 0};
+        CHECK(serviceDispatchInOut(&db, 23, old, back) == 0 && !memcmp(back.f, is, 50) && !memcmp(back.name, name, 8) && mii_valid(&back), "Convert: a character of the 3DS");
+        old.b[0x35] |= 1; old.b[0x34] |= 0xC0; // eye colour 7: there were six
+        CHECK(serviceDispatchInOut(&db, 23, old, back) == RES(126, 100), "Convert refuses a colour that did not exist");
+    }
     CHECK(serviceDispatch(&db, 17) == RES(126, 204) && serviceDispatch(&db, 20) == RES(126, 203), "Format and the editor's commands are refused");
     CHECK(serviceDispatchIn(&db, 23, all) == GAP, "Convert (3DS data) is a gap");
 

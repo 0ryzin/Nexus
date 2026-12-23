@@ -43,7 +43,8 @@ def entry(k): # Down k times, A; Plus leaves the entry, then the menu
 APPS = {"quakespasm": ["0x1@%d" % f for f in (200, 260, 320, 380)] + ["0x100@%d" % f for f in range(440, 3000, 30)] + ["0x200@%d" % f for f in range(455, 3000, 90)],
         "nx-hbmenu": ["0x8000@%d" % f for f in range(60, 200, 30)] + ["0x400@400"],
         "borealis": ["0x8000@%d" % f for f in range(60, 400, 40)] + ["0x1@420", "0x2@520"] + ["0x4000@%d" % f for f in range(560, 700, 40)]}
-MENUS = {**{k: [("run", v)] for k, v in APPS.items()}, "graphics/deko3d/deko_examples": [("%02d" % (k + 1), entry(k)) for k in range(9)]}
+# Each once with everything on one thread and once as the application runs a game: the GPU and every core on a thread of its own.
+MENUS = {**{k: [("run", v), ("threads", v)] for k, v in APPS.items()}, "graphics/deko3d/deko_examples": [("%02d" % (k + 1), entry(k)) for k in range(9)]}
 
 def functions(program, said):
     """The names of the functions that a report's addresses lie in, from the program's ELF file beside it."""
@@ -68,7 +69,7 @@ for p in programs:
           os.makedirs(os.path.join(t, "sd", "switch"))
           if a.sd: shutil.copytree(a.sd, os.path.join(t, "sd"), dirs_exist_ok=True)
           cmd = [a.run, p, "--jit", "--vulkan", "--sd", os.path.join(t, "sd"), "--saves", os.path.join(t, "save"), "--frames", frames, "--frame-every", "10",
-                 "--max-instructions", "40000000000" if base not in APPS else "4000000000000"] + [x for q in presses for x in ("--press", q)]
+                 "--max-instructions", "40000000000" if base not in APPS else "4000000000000"] + [x for q in presses for x in ("--press", q)] + (["--gpu-thread", "--core-threads"] if part == "threads" else [])
           try:
               r = subprocess.run(["timeout", "-s", "INT", str(a.timeout)] + cmd, capture_output=True, text=True, errors="replace", timeout=a.timeout + 20, env={**os.environ, "NEXUS_AUDIO": "none", "NEXUS_DRAW_DUMP": "2" if name in a.dump else "0"})
               said = [l for l in r.stderr.splitlines() if "Vulkan device" not in l and "audio to" not in l and not l.startswith("[draw]")]
