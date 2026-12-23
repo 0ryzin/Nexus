@@ -50,6 +50,7 @@ struct Rig {
         gpu.clock_ns = [] { return u64{1}; };
         gpu.renderer = &rec;
         Inc(0x000, {0xB197});
+        Inc(0x2140, {5u << 4}); // the pixel stage starts enabled; here only where a test says so
     }
     void W(u32 w) { mem->Write(kCpu + (pb - kGpu), &w, 4); pb += 4; }
     void Inc(u32 method, std::initializer_list<u32> d) { W((1u << 29) | (u32(d.size()) << 16) | (method / 4)); for (u32 v : d) W(v); }
@@ -90,7 +91,8 @@ int main() {
         r.Put(kRegion + 0x400, ps);
         r.Inc(0x1608, {u32(kRegion >> 32), u32(kRegion)}); // SET_PROGRAM_REGION_A/B
         r.Stage(1, 1, 0x0, 0);                             // vertex, binding group 0
-        r.Stage(5, 5, 0x400, 4);                           // pixel, binding group 4
+        r.Inc(0x2140, {1u | (5u << 4)});                   // pixel; its binding group is not written, as by Mesa:
+        r.Inc(0x2144, {0x400});                            // a new channel has it at group 4 (gpu/start_values.inc)
         r.BindCbuf(4, 3, kCbuf, 0x100);
         r.BindCbuf(0, 1, kCbuf + 0x100, 0x40);
         r.Draw(4, 5, 3);
