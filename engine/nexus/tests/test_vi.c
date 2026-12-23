@@ -190,7 +190,7 @@ static void Queue(s32 binder_id, Handle vsync) {
         const u32 id = nx_nv_buffer(0x1000, mem[i]);
         CHECK(id != 0, "nvmap buffer %d", i);
         FillBuffer(&gb[i], id, W, H);
-        BqGraphicBuffer bg = {W, H, W, PIXEL_FORMAT_RGBA_8888, gb[i].usage, &gb[i].header};
+        BqGraphicBuffer bg = {W, H, W, i ? 0 : PIXEL_FORMAT_RGBA_8888, gb[i].usage, &gb[i].header}; // (the second as libnx sends it for a window used before)
         CHECK(bqSetPreallocatedBuffer(&b, i, &bg) == 0, "SET_PREALLOCATED_BUFFER %d", i);
     }
     CHECK(bqDequeueBuffer(&b, true, W, H, PIXEL_FORMAT_RGBA_8888, gb[0].usage, &slot, &fence) == 0 && slot == 0, "DEQUEUE: slot 0");
@@ -226,6 +226,7 @@ static void Queue(s32 binder_id, Handle vsync) {
     CHECK(!nx_event_signaled(release.revent) && nx_event_signaled(vsync), "first refresh: nothing released yet, vsync signaled");
     nx_advance_ms(17);
     CHECK(nx_frame_count() == f0 + 2 && nx_frame(f0 + 1, &layer, &fw, &fh, &layout, &pitch, first, 16) && first[0] == 0x55, "next refresh shows slot 1");
+    CHECK(nx_frame_format(f0 + 1) == PIXEL_FORMAT_RGBA_8888, "with the format of its memory, not the missing one beside it (%u)", nx_frame_format(f0 + 1));
     CHECK(nx_event_signaled(release.revent), "showing slot 1 released slot 0 (event signaled)");
     CHECK(bqDequeueBuffer(&b, true, W, H, PIXEL_FORMAT_RGBA_8888, gb[0].usage, &slot, &fence) == 0 && slot == 0 && fence.num_fences == 0, "DEQUEUE after release: slot 0");
     CHECK(bqCancelBuffer(&b, slot, &fence) == 0, "CANCEL_BUFFER");

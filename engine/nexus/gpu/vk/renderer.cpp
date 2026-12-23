@@ -1053,6 +1053,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // diagnostics: NEXUS_DRAW_DUMP=n prints the programs and constants of the first n draws, for tools/shader_dump
     static std::atomic<int> dump{[] { const char* e = std::getenv("NEXUS_DRAW_DUMP"); return e ? std::atoi(e) : 0; }()};
     if (dump > 0 && dump-- > 0) {
+        std::fprintf(stderr, "[draw] topology %u, %u from %u, instances %u; registers", d.topology, d.vertex_count, d.first_vertex, d.instance_count);
+        for (u32 m : {0x320u, 0x324u, 0x328u, 0x32Cu, 0x334u, 0x338u, 0x37Cu, 0xDCCu, 0xDACu, 0xDB0u, 0xDB4u, 0x1918u, 0x191Cu, 0x1920u, 0x12CCu, 0x192Cu, 0x193Cu}) std::fprintf(stderr, " %x=%x", m, d.regs[m / 4]);
+        std::fprintf(stderr, "\n");
         for (u32 j : slots) {
             const auto& g = d.stages[j].shader->guest;
             std::fprintf(stderr, "[draw] stage %u program %zu bytes:", j, g.size());
