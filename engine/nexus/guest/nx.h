@@ -60,6 +60,7 @@ Result svcUnmapPhysicalMemory(uptr addr, uptr size);
 Result svcGetResourceLimitLimitValue(u64* out, Handle limit, u32 which);
 Result svcGetResourceLimitCurrentValue(u64* out, Handle limit, u32 which);
 Result svcSetThreadCoreMask(Handle h, s32 core, u64 mask); // (AArch64 programs only)
+Result svcGetThreadCoreMask(s32* core, u64* mask, Handle h); // (the same)
 Result svcSetThreadActivity(Handle h, u32 paused);
 Result svcGetThreadContext3(void* context, Handle h); // 0x320 bytes
 Result svcMapTransferMemory(Handle h, uptr addr, uptr size, u32 perm);

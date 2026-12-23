@@ -49,14 +49,22 @@ StreamCache::Entry& StreamCache::Look(AddressSpace& as, const Key& key, u64 addr
     return e;
 }
 
-const Device::Buffer* StreamCache::Vertices(AddressSpace& as, u64 address, u64 bytes) {
+const Device::Buffer* StreamCache::Vertices(AddressSpace& as, u64 address, u64 bytes, u64 layout, const Make& make) {
     if (bytes < kSmallest) return nullptr;
     bool unchanged = false;
-    Entry& e = Look(as, Key{as.id(), address, 0, 0}, address, bytes, unchanged);
+    Entry& e = Look(as, Key{as.id(), address, layout ? kWide : 0, layout}, address, bytes, unchanged);
     if (!unchanged) return nullptr;
     if (!e.has) {
         std::string why;
-        if (!dev_.CreateBuffer(e.bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true, e.kept.buffer, why) || !as.Read(address, e.kept.buffer.map, e.bytes)) {
+        std::vector<u8> wide;
+        if (layout) {
+            std::vector<u8> guest(e.bytes);
+            if (!as.Read(address, guest.data(), guest.size())) return nullptr;
+            wide = make(guest);
+        }
+        const bool made = dev_.CreateBuffer(layout ? wide.size() : e.bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true, e.kept.buffer, why);
+        if (made && layout) std::memcpy(e.kept.buffer.map, wide.data(), wide.size());
+        if (!made || (!layout && !as.Read(address, e.kept.buffer.map, e.bytes))) {
             if (e.kept.buffer.buffer) dev_.DestroyBuffer(e.kept.buffer);
             e.kept.buffer = Device::Buffer{};
             return nullptr;

@@ -40,6 +40,7 @@ struct TexturePlan {
     // Compressed blocks that the device cannot sample are unpacked on upload (gpu/astc.h, gpu/etc2.h) to texels of
     // `unpacked` bytes (0: they are not).
     u32 unpacked = 0;
+    VkFormat odd = VK_FORMAT_UNDEFINED; // the uncompressed format that is unpacked, its components kept in their places
     void Unpack(const u8* blocks, u32 width, u32 height, u8* out) const;
     bool shadow = false;       // the shader samples it with a depth comparison
     bool depth_linear = false; // the device filters D32_SFLOAT linearly

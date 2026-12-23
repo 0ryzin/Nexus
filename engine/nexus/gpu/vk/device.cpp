@@ -176,6 +176,7 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     want.depthBiasClamp = c.depth_bias_clamp = h.depthBiasClamp;
     want.fillModeNonSolid = c.fill_mode_non_solid = h.fillModeNonSolid;
     want.wideLines = c.wide_lines = h.wideLines;
+    if (h.wideLines) std::memcpy(c.line_widths, pr.limits.lineWidthRange, sizeof c.line_widths);
     want.largePoints = c.large_points = h.largePoints;
     want.shaderClipDistance = c.clip_distance = h.shaderClipDistance;
     want.fragmentStoresAndAtomics = c.fragment_stores_and_atomics = h.fragmentStoresAndAtomics;
@@ -184,6 +185,8 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     want.textureCompressionASTC_LDR = c.texture_astc_ldr = h.textureCompressionASTC_LDR;
     if (const char* off = std::getenv("NEXUS_VK_ASTC"); !opt.astc || (off && off[0] == '0')) c.texture_astc_ldr = false; // unpacked on the CPU, as for devices without
     want.textureCompressionETC2 = c.texture_etc2 = h.textureCompressionETC2;
+    if (const char* off = std::getenv("NEXUS_VK_VERTEX_FORMATS"); !opt.vertex_formats || (off && off[0] == '0')) c.vertex_formats = false;
+    if (const char* off = std::getenv("NEXUS_VK_ODD_FORMATS"); !opt.odd_formats || (off && off[0] == '0')) c.odd_formats = false;
     if (const char* off = std::getenv("NEXUS_VK_ETC2"); !opt.etc2 || (off && off[0] == '0')) c.texture_etc2 = false;
     VkPhysicalDeviceVulkan12Features want12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     want12.bufferDeviceAddress = c.buffer_device_address = have12.bufferDeviceAddress;
@@ -287,6 +290,10 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     dci.ppEnabledExtensionNames = enable.data();
     r = f.vkCreateDevice(d->phys_, &dci, nullptr, &d->device_);
     if (r != VK_SUCCESS) { why = std::string("vkCreateDevice: ") + ResultName(r); return nullptr; }
+    if (const char* on = std::getenv("NEXUS_VK_BARE"); opt.bare || (on && on[0] == '1')) {
+        c.smooth_lines = c.wide_lines = c.large_points = c.provoking_vertex_last = c.conservative_raster = c.depth_range_unrestricted = false;
+        c.sample_locations = c.alpha_to_one = c.depth_bias_clamp = c.depth_bounds = c.vertex_formats = c.odd_formats = false;
+    }
     if (!LoadDevice(f, d->device_, why)) return nullptr;
     f.vkGetDeviceQueue(d->device_, d->family_, 0, &d->queue_);
     if (c.host_import) {

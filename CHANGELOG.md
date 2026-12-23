@@ -17,6 +17,10 @@ Nothing here is linked into the NEXUS Engine or runs a game.
 - **Games that show 30 pictures a second no longer stop on NEXUS's own engine**, nor games that make their window anew or
   count their own graphics work, as the console's graphics library does. Found by reading; no game has been run yet.
 - **Empty texture slots no longer stop NEXUS's own engine.** What a game leaves unset reads as black, and the log says so once.
+- **NEXUS's own engine copes with more graphics cards**: vertex and texture formats a card lacks are converted, and drawing features
+  it lacks no longer stop a game. Checked by imitating such cards, not on one.
+- **More forms of system calls and shader instructions** that games use in passing are carried out by NEXUS's own engine instead of
+  stopping it. Found by reading; checked with test programs only.
 - **Six-channel sound output** (mixed to stereo) in NEXUS's own engine.
 - **NEXUS's own engine works in every desktop language.** With a language that writes 59,9 for 59.9, NEXUS's Linux window could
   not read the engine's state.

@@ -23,6 +23,7 @@
 #include "memory/address_space.h"
 #include "gpu/block_linear.h"
 #include "gpu/vk/disk_cache.h"
+#include "gpu/vk/formats.h"
 #include "gpu/vk/renderer.h"
 #include "gpu/texture.h"
 #include "shader_programs.h"
@@ -477,6 +478,45 @@ int main(int argc, char** argv) {
                 instanced(r, 1);
                 CHECK(r.Submit(gap) && rgb_all(r, u8(f.red), u8(f.green), u8(f.blue)) == 0, "vertex format 0x%X%s %s", f.widths, f.swap ? " swapped" : "", gap.c_str());
             }
+        }
+        { // every format, read by the device and widened by NEXUS as for a device that cannot: the same picture
+            std::string why;
+            vk::DeviceOptions without;
+            without.vertex_formats = false;
+            auto plain = vk::Device::Create(without, why);
+            CHECK(plain && !plain->caps().vertex_formats, "a device without vertex formats: %s", why.c_str());
+            vk::VulkanRenderer other(*plain);
+            u32 seed = 5, compared = 0;
+            for (const u32 widths : {0x01u, 0x02u, 0x04u, 0x12u, 0x03u, 0x05u, 0x0Fu, 0x1Bu, 0x0Au, 0x13u, 0x18u, 0x1Du, 0x30u, 0x31u, 0x0Au | 1u << 10, 0x30u | 1u << 10})
+                for (const u32 type : {1u, 2u, 3u, 4u, 5u, 6u, 7u}) {
+                    const u32 a = 1u | (widths & 0x3F) << 21 | type << 27 | (widths >> 10) << 31;
+                    const VkFormat format = vk::VertexAttributeFormat(a);
+                    VkFormatProperties fp{};
+                    if (format == VK_FORMAT_UNDEFINED) continue;
+                    dev->fn().vkGetPhysicalDeviceFormatProperties(dev->physical(), format, &fp);
+                    if (!(fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) continue;
+                    ++compared;
+                    for (int round = 0; round < 3; ++round) {
+                        u32 bytes[4];
+                        for (u32& b : bytes) { seed = seed * 1664525 + 1013904223; b = seed ^ seed >> 13; }
+                        // floats that show: 16 and 32 bits between 1/4 and 1
+                        if (type == 7) for (u32& b : bytes) b = (widths & 0x3F) <= 0x04 && widths != 3 ? 0x3E800000 | (b & 0xFFFFFF) : widths == 0x12 ? 0x3E800000 | (b & 0xFFFFFF) : 0x34003400u | (b & 0x07FF07FF);
+                        std::vector<u8> shown[2];
+                        for (int k = 0; k < 2; ++k) {
+                            Rig r(k ? static_cast<Renderer*>(&other) : &renderer);
+                            rig(r, 1);
+                            r.Put(kInst, bytes, 16);
+                            r.Inc(0x1160 + 4 * 1, {a});
+                            instanced(r, 1);
+                            CHECK(r.Submit(gap), "vertex format 0x%X type %u: %s", widths, type, gap.c_str());
+                            shown[k].resize(kW * kH * 4);
+                            r.Get(kTarget, shown[k].data(), shown[k].size());
+                        }
+                        CHECK(shown[0] == shown[1], "vertex format 0x%X type %u, %08x %08x: %02x %02x %02x, widened %02x %02x %02x", widths, type, bytes[0], bytes[1],
+                              shown[0][0], shown[0][1], shown[0][2], shown[1][0], shown[1][1], shown[1][2]);
+                    }
+                }
+            CHECK(compared > 50, "%u vertex formats compared", compared);
         }
         { Rig r(&renderer); rig(r, 1); r.Inc(0x1438, {2}); instanced(r, 1); CHECK(r.Submit(gap), "instancing (c): %s", gap.c_str()); CHECK(rgb_all(r, 0, 0, 255) == 0, "instancing (c): base instance 2, blue"); }
         { Rig r(&renderer); r.Setup(colours, 1.0f); r.Target(0xD5, true, kW * 4); r.Inc(0x1160 + 4 * 1, {0x40u | f32x4}); r.Draw();
@@ -1222,7 +1262,7 @@ int main(int argc, char** argv) {
             r.Inc(0x1148, {1});
             const int conservative = pixels(4, 3);
             if (caps.conservative_raster) CHECK(conservative >= 1 && px[10 * kW + 10], "conservatively, its pixel: %d %s", conservative, gap.c_str());
-            else CHECK(conservative == -1 && gap.find("conservative") != std::string::npos, "conservative rasterisation refused without the extension: %s", gap.c_str());
+            else CHECK(conservative == 0, "without the extension: as an ordinary triangle (%d) %s", conservative, gap.c_str());
         }
         { // clip distances clip only when their plane is on (SET_USER_CLIP_ENABLE): distance 1 is attribute 1's w
             Rig r(&renderer);
@@ -1358,14 +1398,14 @@ int main(int argc, char** argv) {
         // a smooth line (SET_ANTI_ALIASED_LINE, Vulkan's smooth rectangular lines): drawn along its
         // length, nothing far from it; the edge coverage is the driver's (not compared)
         r.Inc(0x1570, {1});
-        std::printf("smooth lines: %s\n", caps.smooth_lines ? "device support, tested" : "no device support, refusal tested");
+        std::printf("smooth lines: %s\n", caps.smooth_lines ? "device support, tested" : "no device support, hard ones tested");
         {
             const int n = prim(r, 1, {{10.5f, 15.5f}, {50.5f, 15.5f}});
             if (caps.smooth_lines) CHECK(n >= 39 && at(20, 15) && at(40, 15) && !at(30, 12) && !at(30, 18), "a smooth line (%d pixels): %s", n, gap.c_str());
-            else CHECK(n == -1 && gap.find("smooth lines") != std::string::npos, "smooth lines refused without device support: %s", gap.c_str());
+            else CHECK(n >= 39 && at(20, 15) && at(40, 15), "a smooth line without device support is a hard one (%d pixels): %s", n, gap.c_str());
         }
         r.Inc(0x1570, {0});
-        { // refusals, each in its own rig (a refusal stops the channel)
+        {
             Rig q(&renderer);
             q.Setup(colours, 1.0f);
             q.Target(0xD5, true, kW * 4);
@@ -1385,7 +1425,28 @@ int main(int argc, char** argv) {
             q3.Target(0xD5, true, kW * 4);
             q3.Inc(0x1518, {Fb(1.0f)});
             q3.Inc(0x1658, {1});
-            CHECK(prim(q3, 0, {{10.5f, 5.5f}}) == -1 && gap.find("smooth points") != std::string::npos, "smooth points refused: %s", gap.c_str());
+            std::string told;
+            q3.gpu.on_unknown = [&](const std::string& s) { told += s; };
+            CHECK(prim(q3, 0, {{10.5f, 5.5f}}) == 1 && told.find("smooth points") != std::string::npos, "a smooth point: %s %s", gap.c_str(), told.c_str());
+        }
+        { // a device without what NEXUS can do nearly without: the draw is made, and each thing told once
+            std::string why;
+            vk::DeviceOptions o;
+            o.bare = true;
+            auto bare = vk::Device::Create(o, why);
+            CHECK(bare && !bare->caps().wide_lines && !bare->caps().smooth_lines, "a bare device: %s", why.c_str());
+            vk::VulkanRenderer other(*bare);
+            Rig q(&other);
+            std::vector<std::string> told;
+            q.gpu.on_unknown = [&](const std::string& s) { told.push_back(s); };
+            q.Setup(colours, 1.0f);
+            q.Target(0xD5, true, kW * 4);
+            q.Inc(0x13B0, {Fb(5.0f)}); // SET_LINE_WIDTH_FLOAT
+            q.Inc(0x1570, {1});        // smooth
+            q.Inc(0x1148, {1});        // conservative
+            CHECK(prim(q, 1, {{10.5f, 15.5f}, {50.5f, 15.5f}}) == 40, "a line one pixel wide: %s", gap.c_str());
+            CHECK(told.size() == 3, "told: %zu things", told.size());
+            CHECK(prim(q, 1, {{10.5f, 15.5f}, {50.5f, 15.5f}}) == 40 && told.size() == 3, "and not again (%zu)", told.size());
         }
     }
 
@@ -2659,6 +2720,43 @@ int main(int argc, char** argv) {
                 CHECK(plainly > 12 * int(kW * kH) / 4, "ASTC %x: only %d texels are not the error colour", comps, plainly);
             }
     } else std::printf("note: ASTC decoding not compared (the device has none)\n");
+    // Random texels of a format, drawn by this renderer and by one for a device without it (NEXUS unpacks them there).
+    const auto unpacked_alike = [&](const char* name, Renderer& other, u32 comps, u32 kind) { // kind 12: sRGB
+        std::string why;
+        u32 seed = 7;
+        const auto rnd = [&] { seed = seed * 1664525 + 1013904223; return seed >> 8; };
+        const bool srgb = kind == 12;
+        int bad = 0, worst = 0, varied = 0;
+        for (int round = 0; round < 24; ++round) {
+            auto tic = tic_tsc::BlockLinear(comps, srgb ? 2 : kind, kTexture, kW, kH);
+            if (srgb) tic.Set(150, 150, 1);
+            TextureLayout l;
+            CHECK(LayoutTexture(DecodeTic(tic.w), TextureComponents(comps), l, why), "%s layout: %s", name, why.c_str());
+            std::vector<u8> mem(l.total_bytes);
+            for (u8& v : mem) v = u8(rnd());
+            if (comps == 0x02) for (size_t k = 0; k + 4 <= mem.size(); k += 4) { const u32 f = 0x3E800000 | (rnd() & 0xFFFFFF); std::memcpy(&mem[k], &f, 4); } // floats that show
+            std::vector<u8> got[2];
+            for (int d = 0; d < 2; ++d) {
+                Rig r(d ? &other : static_cast<Renderer*>(&renderer));
+                texture_rig(r, tic, tic_tsc::Sampler(1, 1, 2));
+                r.Target(srgb ? 0xD6 : 0xD5, true, kW * 4);
+                if (srgb) r.Inc(0x15B8, {1});
+                r.Put(kTexture, mem.data(), mem.size());
+                r.Draw();
+                CHECK(r.Submit(gap), "%s %x: %s", name, comps, gap.c_str());
+                got[d].resize(kW * kH * 4);
+                r.Get(kTarget, got[d].data(), got[d].size());
+            }
+            for (size_t i = 0; i < got[0].size(); ++i) {
+                const int e = std::abs(got[0][i] - got[1][i]);
+                bad += e > 1;
+                worst = std::max(worst, e);
+                varied += got[1][i] != 0 && got[1][i] != 255;
+            }
+        }
+        CHECK(bad == 0, "%s %x, kind %u: %d of %u values differ (worst %d)", name, comps, kind, bad, 24 * kW * kH * 4, worst);
+        CHECK(varied > 24 * int(kW * kH) / 8, "%s %x: only %d values between the ends", name, comps, varied);
+    };
     if (dev->caps().texture_etc2) { // 10d: ETC2 and EAC: NEXUS's decoder against the device's, random blocks
         std::string why;
         vk::DeviceOptions without;
@@ -2666,42 +2764,18 @@ int main(int argc, char** argv) {
         auto plain = vk::Device::Create(without, why);
         CHECK(plain && !plain->caps().texture_etc2, "a device without ETC2: %s", why.c_str());
         vk::VulkanRenderer other(*plain);
-        u32 seed = 7;
-        const auto rnd = [&] { seed = seed * 1664525 + 1013904223; return seed >> 8; };
         for (const u32 comps : {0x06u, 0x0Au, 0x0Bu, 0x19u, 0x1Au})
-            for (const u32 kind : {2u, comps >= 0x19 ? 1u : 12u}) { // UNORM; SNORM, or sRGB
-                const bool srgb = kind == 12;
-                int bad = 0, worst = 0, varied = 0;
-                for (int round = 0; round < 24; ++round) {
-                    auto tic = tic_tsc::BlockLinear(comps, srgb ? 2 : kind, kTexture, kW, kH);
-                    if (srgb) tic.Set(150, 150, 1);
-                    TextureLayout l;
-                    CHECK(LayoutTexture(DecodeTic(tic.w), TextureComponents(comps), l, why), "ETC2 layout: %s", why.c_str());
-                    std::vector<u8> mem(l.total_bytes);
-                    for (u8& v : mem) v = u8(rnd());
-                    std::vector<u8> got[2];
-                    for (int d = 0; d < 2; ++d) {
-                        Rig r(d ? static_cast<Renderer*>(&other) : &renderer);
-                        texture_rig(r, tic, tic_tsc::Sampler(1, 1, 2));
-                        r.Target(srgb ? 0xD6 : 0xD5, true, kW * 4);
-                        if (srgb) r.Inc(0x15B8, {1});
-                        r.Put(kTexture, mem.data(), mem.size());
-                        r.Draw();
-                        CHECK(r.Submit(gap), "ETC2 %x: %s", comps, gap.c_str());
-                        got[d].resize(kW * kH * 4);
-                        r.Get(kTarget, got[d].data(), got[d].size());
-                    }
-                    for (size_t i = 0; i < got[0].size(); ++i) {
-                        const int e = std::abs(got[0][i] - got[1][i]);
-                        bad += e > 1;
-                        worst = std::max(worst, e);
-                        varied += got[1][i] != 0 && got[1][i] != 255;
-                    }
-                }
-                CHECK(bad == 0, "ETC2 %x, kind %u: %d of %u values differ (worst %d)", comps, kind, bad, 24 * kW * kH * 4, worst);
-                CHECK(varied > 24 * int(kW * kH) / 8, "ETC2 %x: only %d values between the ends", comps, varied);
-            }
+            for (const u32 kind : {2u, comps >= 0x19 ? 1u : 12u}) unpacked_alike("ETC2", other, comps, kind); // UNORM; SNORM, or sRGB
     } else std::printf("note: ETC2 decoding not compared (the device has none)\n");
+    { // 10e: the small, 96-bit and 8-bit sRGB formats that some devices lack
+        std::string why;
+        vk::DeviceOptions without;
+        without.odd_formats = false;
+        auto plain = vk::Device::Create(without, why);
+        CHECK(plain && !plain->caps().odd_formats, "a device without odd formats: %s", why.c_str());
+        vk::VulkanRenderer other(*plain);
+        for (const auto& [comps, kind] : {std::pair{0x12u, 2u}, {0x13u, 2u}, {0x14u, 2u}, {0x15u, 2u}, {0x1Eu, 2u}, {0x1Du, 12u}, {0x18u, 12u}, {0x02u, 7u}}) unpacked_alike("odd format", other, comps, kind);
+    }
     { // 11: a pitch texture with the red and blue sources swapped
         std::vector<u8> mem(kW * 4 * kH);
         for (u32 y = 0; y < kH; ++y)
@@ -3221,6 +3295,16 @@ int main(int argc, char** argv) {
         texture_rig(q, ftic, tic_tsc::Sampler(1, 1, 1));
         q.Draw();
         CHECK(!q.Submit(gap) && gap.find("stencil") != std::string::npos, "stencil texture sampled as float refused: %s", gap.c_str());
+    }
+    for (int k = 0; k < 2; ++k) { // 11b: a viewport without a width, or without a height, covers nothing
+        Rig r(&renderer);
+        r.Setup(colours, 1.0f);
+        r.Target(0xD5, true, kW * 4);
+        r.Inc(0x0A00, {Fb(k ? kW / 2.0f : 0.0f), Fb(k ? 0.0f : kH / 2.0f)});
+        r.Draw();
+        CHECK(r.Submit(gap), "an empty viewport: %s", gap.c_str());
+        const auto px = read_px(r);
+        CHECK(std::all_of(px.begin(), px.end(), [](u8 v) { return v == 0; }), "an empty viewport covers nothing");
     }
     { // 12: what may be bound where the program samples a 2D texture: a cube map or an array give their first
       // layer; what it cannot read, or nothing, gives zeros and is told once. The first layer is (10, 20, 30, 255).

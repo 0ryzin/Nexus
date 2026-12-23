@@ -1016,3 +1016,19 @@ Earlier fixes: see `CHANGELOG.md` and `docs/SOURCE_AUDIT.md`.
 `guest_smp_jit_core-threads_gpu-thread` failed once with "instruction limit reached". 43 more runs ended by themselves
 after 43 to 957 million instructions: guest threads that wait for each other spin for as long as the host takes. The
 guard is now 20 thousand million with a host thread per core; the test's time limit still catches a hang.
+
+## Independent engine (engine/nexus): draws refused for what a graphics card lacks (23 Dec 2026)
+1. **Problem (found by reading):** a draw stopped when the card could not read a vertex format, sample a small texture
+   format, or draw smooth lines and the like. The tests' software driver has all of them, so nothing showed it.
+2. **Fix:** see "What a Vulkan device may lack" in `docs/stage2/RENDERER.md`.
+3. **Tested:** with imitated devices on software Vulkan; not on a card that really lacks them.
+4. **Recognise it:** the log says "the Vulkan device has no ..." once, or names the draw it refuses.
+
+## Independent engine (engine/nexus): kernel calls and shaders refused in ordinary forms (23 Dec 2026)
+1. **Problem (found by comparing with Lichii's behaviour, not with a game):** `svcSetThreadCoreMask` refused the special
+   cores -1, -2 and -3, `svcSignalToAddress` the type "modify by waiting count", and the shader compiler SIN, COS and EX2
+   without a range reduction beside them, FMUL with a result scale, a predicated MEMBAR, and writes to outputs of the old
+   fixed-function pipeline.
+2. **Fix:** `kernel/svc_impl.cpp`, `gpu/shader/translate.cpp` (compiler version 10, so kept shaders are made anew).
+3. **Tested:** guest programs `kernel_test` (72 checks) and `smp_test` (20), interpreter and JIT; shader tests.
+4. **Recognise it:** the log names the call or the shader instruction as not supported.

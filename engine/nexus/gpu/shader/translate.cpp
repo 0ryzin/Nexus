@@ -180,8 +180,11 @@ public:
     }
     bool Fmul() {
         if (!RejectBit(47, "condition-code write") || !RoundingDefault(39) || !FmulMode(44)) return false;
-        if (insn_.Bits(41, 3)) return Unsupported("result scale (D2..M2)");
-        const u32 a = F(Reg(insn_.ra));
+        const u32 scale = insn_.Bits(41, 3); // none, D2, D4, D8, M8, M4, M2: the product times 1/2, 1/4, 1/8, 8, 4 or 2
+        if (scale == 7) return Unsupported("result scale 7");
+        static constexpr float kScale[7] = {1.0f, 0.5f, 0.25f, 0.125f, 8.0f, 4.0f, 2.0f};
+        u32 a = F(Reg(insn_.ra));
+        if (scale) a = Emit(Opcode::FMul, Type::F32, {a, ImmF(std::bit_cast<u32>(kScale[scale]))}); // (on an operand, as the Lichii compiler does: past the ends of the range the two differ)
         const u32 b = FMod(SrcB(true), false, insn_.Bit(48));
         SetReg(insn_.rd, Sat(Mul(a, b), insn_.Bit(50)));
         return true;
@@ -287,15 +290,11 @@ public:
         case 8: op = Opcode::FSqrt; break;
         case 0: case 1: case 2: {
             // MUFU.SIN/COS/EX2 take RRO's output. Together (RRO.SINCOS + MUFU.SIN is what compilers emit
-            // for sin(x)) they compute the function of RRO's input; RRO's own output format is not
-            // modelled, so the pair is required, in the same block, with nothing else reading RRO's result.
-            auto it = rro_.find(insn_.ra);
-            if (it == rro_.end() || it->second != (fn == 2 ? 1u : 0u))
-                return Unsupported(std::string(fn == 2 ? "EX2" : fn == 1 ? "SIN" : "COS") + " not fed by a matching RRO in the same block");
-            if (insn_.Bit(46) || insn_.Bit(48)) return Unsupported("negate or absolute value on MUFU's RRO input");
-            if (guard_) return Unsupported("predicated MUFU after RRO (when it does not run, RRO's output stays in the register)");
+            // for sin(x)) they compute the function of RRO's input. RRO's own output format is not modelled:
+            // here RRO hands its input on and MUFU takes it as it is, so the two need not stand together (as in
+            // the Lichii compiler). Nothing else may read RRO's result.
             rro_read_ok_ = true;
-            const u32 x = F(Reg(insn_.ra));
+            const u32 x = FMod(Reg(insn_.ra), insn_.Bit(46), insn_.Bit(48));
             rro_read_ok_ = false;
             const u32 r = Emit(fn == 0 ? Opcode::FCos : fn == 1 ? Opcode::FSin : Opcode::FExp2, Type::F32, {x});
             SetReg(insn_.rd, Sat(r, insn_.Bit(50)));
@@ -812,7 +811,7 @@ public:
         return true;
     }
     bool Membar() {
-        if (guard_) return Unsupported("predicated MEMBAR");
+        // (with a predicate that is false it does nothing; here it is always carried out, which only orders more)
         const u32 scope = insn_.Bits(8, 2); // CTA, GL, SYS, VC
         Emit(Opcode::MemoryBarrier, Type::Void, {}, scope == 0 ? 0 : 1);
         return true;
@@ -1282,16 +1281,20 @@ public:
         for (u32 k = 0; k < n; ++k) {
             const u32 a = base + 4 * k;
             const bool layer = a == 0x64 || a == 0x68;
-            if (!Generic(a) && !(a >= 0x6C && a < 0x80) && !(a >= 0x2C0 && a < 0x2E0) && !layer)
+            if (!Generic(a) && !(a >= 0x6C && a < 0x80) && !(a >= 0x2C0 && a < 0x2E0) && !layer && !Legacy(a))
                 return Unsupported("output attribute " + Hex(a));
         }
         for (u32 k = 0; k < n; ++k) {
             const u32 r = insn_.rd == 255 ? 255 : insn_.rd + k;
+            if (Legacy(base + 4 * k)) continue;
             p_.outputs.insert(base + 4 * k);
             Effect(Opcode::SetOutput, Type::Void, {Reg(r <= 254 ? r : 255)}, base + 4 * k);
         }
         return true;
     }
+    // The colours, fog and texture coordinates of the fixed-function pipeline. A program that reads them is refused, so
+    // a write has nobody to see it.
+    static bool Legacy(u32 a) { return (a >= 0x280 && a < 0x2C0) || a == 0x2E8 || (a >= 0x300 && a < 0x3A0); }
     // The value of a pixel input as IPA delivers it, at the pixel's centre, a covered place (centroid) or an
     // offset from the centre: 16-bit x and y in 1/4096 of a pixel (nouveau's INTERP_OFFSET).
     std::optional<u32> PixelInput(u32 addr, u32 mode, u32 sample, u32 offset) {

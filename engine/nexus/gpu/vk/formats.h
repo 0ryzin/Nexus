@@ -26,5 +26,9 @@ bool TextureSwizzle(const TextureHeader& h, VkComponentMapping& out);
 
 // Size in bytes of a vertex attribute of `format` (0 for an unmapped one).
 u32 VertexFormatBytes(VkFormat format);
+// For a device that cannot read a vertex format: one vertex's value as four 32-bit components (absent ones: 0, 0, 0, 1), and
+// the format of those. VertexAttributeFormat's formats.
+VkFormat WideVertexFormat(VkFormat f);
+void DecodeVertex(VkFormat f, const u8* in, u32 out[4]);
 
 } // namespace nexus::gpu::vk

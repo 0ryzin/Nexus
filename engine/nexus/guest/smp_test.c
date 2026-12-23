@@ -327,6 +327,17 @@ void nx_main(Handle self) {
     const u64 since = spins[8];
     while (spins[8] < since + 100) svcSleepThread(1000000);
     check(seen_cores == 1u << 2, "the thread runs on its new core only", seen_cores, 4);
+    { // no ideal core (-1), as it is (-3), the process's (-2)
+        s32 ideal = 9; u64 mask = 0;
+        u32 wrong = svcSetThreadCoreMask(m, -1, 3) != 0 || svcGetThreadCoreMask(&ideal, &mask, m) != 0 || ideal != -1 || mask != 3;
+        wrong |= (svcSetThreadCoreMask(m, -3, 1) != 0 || svcGetThreadCoreMask(&ideal, &mask, m) != 0 || ideal != -1 || mask != 1) << 1;
+        wrong |= (svcSetThreadCoreMask(m, 1, 6) != 0 || svcSetThreadCoreMask(m, -3, 2) != 0 || svcGetThreadCoreMask(&ideal, &mask, m) != 0 || ideal != 1 || mask != 2) << 2;
+        wrong |= (svcSetThreadCoreMask(m, -3, 4) == 0 || svcSetThreadCoreMask(m, -1, 0) == 0 || svcSetThreadCoreMask(m, -4, 1) == 0) << 3;
+        wrong |= (svcSetThreadCoreMask(m, -2, 0) != 0 || svcGetThreadCoreMask(&ideal, &mask, m) != 0 || ideal < 0 || mask != 1u << ideal) << 4;
+        check(wrong == 0, "SetThreadCoreMask without an ideal core, as it is, and the process's", wrong, 0);
+        const u64 at = spins[8];
+        while (spins[8] < at + 10) svcSleepThread(1000000);
+    }
     stop_spinning = 1;
     finish(8);
 

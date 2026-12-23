@@ -46,7 +46,10 @@ struct Capabilities {
     VkSampleCountFlags sample_location_counts = 0;
     bool smooth_lines = false;        // VK_EXT_line_rasterization smoothLines  // VK_EXT_depth_clip_control (the -1..1 clip depth range)
     bool depth_clamp = false, multi_viewport = false, sampler_anisotropy = false, logic_op = false;
+    bool odd_formats = true;              // small packed, 96-bit and 8-bit sRGB textures as they are where the device can (DeviceOptions)
+    bool vertex_formats = true;           // read as the guest has them where the device can (DeviceOptions)
     u32 least_anisotropy = 0;             // DeviceOptions, as far as the device goes
+    float line_widths[2] = {1.0f, 1.0f};  // with wide_lines: the narrowest and widest line
     bool fill_mode_non_solid = false, wide_lines = false, large_points = false, clip_distance = false;
     bool fragment_stores_and_atomics = false, vertex_stores_and_atomics = false;
     bool rounds_depth24 = true; // 24-bit depth is kept as such (AMD's own driver offers it on hardware that has none: Lichii)
@@ -66,6 +69,9 @@ struct DeviceOptions {
     std::string prefer;        // a substring of the device name to choose (NEXUS_VK_DEVICE)
     bool validation = false;   // enable VK_LAYER_KHRONOS_validation when present
     u32 least_anisotropy = 0;  // for textures with mipmaps, whatever the game asks (0: as it asks)
+    bool vertex_formats = true; // false: every vertex stream is widened (NEXUS_VK_VERTEX_FORMATS=0)
+    bool bare = false;         // as a device without the features that NEXUS can do nearly without (NEXUS_VK_BARE=1; VulkanRenderer::notices)
+    bool odd_formats = true;   // false: the texture formats that some devices lack are unpacked (NEXUS_VK_ODD_FORMATS=0)
     bool etc2 = true;          // the same for ETC2 (NEXUS_VK_ETC2=0)
     bool astc = true;          // use the device's ASTC support when present (NEXUS_VK_ASTC=0 turns it off: textures are unpacked)
     bool host_import = true;   // use VK_EXT_external_memory_host when present (NEXUS_VK_HOST_IMPORT=0 turns it off)

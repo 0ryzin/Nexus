@@ -240,7 +240,7 @@ struct Multisample {
     bool custom_positions = false;  // positions[] differ from the standard ones
     u8 positions[16] = {};
 };
-std::string ReadMultisample(const u32* regs, u32 samples, const Capabilities& caps, Multisample& out) {
+std::string ReadMultisample(const u32* regs, u32 samples, const Capabilities& caps, Multisample& out, std::vector<std::string>& notices) {
     auto reg = [regs](u32 m) { return regs[m / 4]; };
     out.samples = samples;
     const bool enable = reg(0x1534) & 1; // SET_ANTI_ALIAS_ENABLE
@@ -258,7 +258,7 @@ std::string ReadMultisample(const u32* regs, u32 samples, const Capabilities& ca
         out.alpha_to_coverage = enable && (reg(0x153C) & 1); // SET_ANTI_ALIAS_ALPHA_CONTROL
     }
     out.alpha_to_one = enable && (reg(0x153C) >> 4 & 1);
-    if (out.alpha_to_one && !caps.alpha_to_one) return "alpha to one (the Vulkan device has no alphaToOne)";
+    if (out.alpha_to_one && !caps.alpha_to_one) { notices.push_back("alpha to one is left out (the Vulkan device has no alphaToOne)"); out.alpha_to_one = false; }
     if (enable) { // SET_SAMPLE_MASK_X0_Y0 .. X1_Y1: one mask for each pixel of a 2x2 block
         const u32 m = reg(0x0FBC) & 0xFFFF;
         for (u32 i = 1; i < 4; ++i)
@@ -284,8 +284,11 @@ std::string ReadMultisample(const u32* regs, u32 samples, const Capabilities& ca
     }
     if (std::equal(standard, standard + samples, out.positions)) return {};
     if (!caps.sample_locations || !(caps.sample_location_counts & samples))
-        return enable ? "programmed sample positions (the Vulkan device has no VK_EXT_sample_locations for " + std::to_string(samples) + " samples)"
-                      : "multisampled targets with SET_ANTI_ALIAS_ENABLE off (the Vulkan device has no VK_EXT_sample_locations)";
+    {
+        notices.push_back(enable ? "the samples keep the standard positions instead of the game's (the Vulkan device has no VK_EXT_sample_locations for " + std::to_string(samples) + " samples)"
+                                 : "multisampled targets with SET_ANTI_ALIAS_ENABLE off get smoothed edges (the Vulkan device has no VK_EXT_sample_locations)");
+        return {};
+    }
     out.custom_positions = true;
     return {};
 }
@@ -494,7 +497,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // ---- the provoking vertex, whose values flat inputs take (SET_PROVOKING_VERTEX: OpenGL's last or Direct3D's first)
     const bool provoking_last = reg(0x1684) & 1;
     const bool flat_inputs = has_pixel && HasFlatInputs(*d.stages[5].shader);
-    if (provoking_last && flat_inputs && !caps.provoking_vertex_last) return "renderer: flat inputs from the last vertex (the Vulkan device has no VK_EXT_provoking_vertex)";
+    if (provoking_last && flat_inputs && !caps.provoking_vertex_last) notices.push_back("flat inputs come from the first vertex instead of the last (the Vulkan device has no VK_EXT_provoking_vertex)");
     // ---- primitive type. Line loops, quads, quad strips and polygons are drawn from a 32-bit index list (below) in
     // whose primitives the provoking vertex is the one OpenGL names for the original.
     VkPrimitiveTopology topology;
@@ -510,25 +513,33 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // ---- points: the size comes from the vertex program (the 3D engine compiles SET_POINT_SIZE into it
     // when SET_ATTRIBUTE_POINT_SIZE is off); smooth points and generated texture coordinates are refused
     if (topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST && !tess && !geometry) {
-        if (reg(0x1658) & 1) return "renderer: smooth points (SET_POINT_SMOOTH) are not supported yet";
+        if (reg(0x1658) & 1) notices.push_back("smooth points (SET_POINT_SMOOTH) are drawn as squares");
         // (SET_POINT_SPRITE_SELECT TEXTUREn GENERATE fills the fixed-function texture coordinates, a[0x300]..,
         // which the shader compiler refuses in a pixel program that reads them)
         const bool program_size = reg(0x1910) & 1;
-        if ((program_size || F(reg(0x1518)) != 1.0f) && !caps.large_points) return "renderer: points larger than one pixel (the Vulkan device has no large points)";
+        if ((program_size || F(reg(0x1518)) != 1.0f) && !caps.large_points) notices.push_back("points are drawn one pixel large (the Vulkan device has no large points)");
     }
     // ---- lines: SET_LINE_WIDTH_FLOAT; with SET_ALIASED_LINE_WIDTH_ENABLE (rnndb LINE_WIDTH_SEPARATE) lines that are
     // not smooth have a width of their own (as Lichii takes it)
     float line_width = 1.0f;
+    const auto limit_width = [&](float& w) { // to what the device draws
+        if (!(w > 0.0f)) w = 1.0f;
+        const float to = caps.wide_lines ? std::clamp(w, caps.line_widths[0], caps.line_widths[1]) : 1.0f;
+        if (to != w) notices.push_back("lines are drawn " + std::to_string(to) + " pixels wide at the most (the Vulkan device draws no wider ones)");
+        w = to;
+    };
     bool smooth_lines = false;
     if (topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST || topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
         topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY || topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY) {
         // SET_ANTI_ALIASED_LINE: Vulkan's smooth rectangular lines (coverage into alpha; the coverage
         // a Switch computes is not documented, so edge pixels may differ)
         smooth_lines = reg(0x1570) & 1;
-        if (smooth_lines && !caps.smooth_lines) return "renderer: smooth lines (the Vulkan device has no VK_EXT_line_rasterization smoothLines)";
         line_width = F(reg((reg(0x020C) & 1) && !smooth_lines ? 0x13B4 : 0x13B0));
-        if (!(line_width > 0.0f) || line_width > 64.0f) return "renderer: line width " + Hex(reg(0x13B0));
-        if (line_width != 1.0f && !caps.wide_lines) return "renderer: lines wider than one pixel (the Vulkan device has no wide lines)";
+        if (smooth_lines && !caps.smooth_lines) {
+            notices.push_back("smooth lines are drawn with hard edges (the Vulkan device has no VK_EXT_line_rasterization smoothLines)");
+            smooth_lines = false;
+        }
+        limit_width(line_width);
     }
     if ((topology >= VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY && topology <= VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY) && !caps.geometry)
         return "renderer: adjacency topologies need geometry shaders on the Vulkan device";
@@ -543,7 +554,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     const u32 fb_w = surf.width, fb_h = surf.height;
     // ---- multisampling: the targets' mode is SET_ANTI_ALIAS (surf.cell) ----
     Multisample msaa;
-    if (std::string e = ReadMultisample(d.regs, surf.cell.samples(), caps, msaa); !e.empty()) return "renderer: " + e;
+    if (std::string e = ReadMultisample(d.regs, surf.cell.samples(), caps, msaa, notices); !e.empty()) return "renderer: " + e;
     // SET_CT_WRITE(i), SET_BLEND(i) and the per-target blend state are read per position in the
     // CT_SELECT list. Whether the index is the position or the target number is not confirmed,
     // so the two must agree where the list is not in order.
@@ -608,8 +619,11 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // ---- depth test ----
     const bool depth_test = surf.has_depth && surf.depth.has_depth() && (reg(0x12CC) & 1);  // without a depth target there is nothing to test against (assumed)
     const bool depth_write = surf.has_depth && (reg(0x12E8) & 1) && !(reg(0x07F8) & 1); // SET_ZT_READ_ONLY ENABLE_Z
-    const bool depth_bounds = surf.has_depth && surf.depth.has_depth() && (reg(0x19BC) & 1); // SET_DEPTH_BOUNDS_TEST: the stored depth against MIN..MAX
-    if (depth_bounds && !caps.depth_bounds) return "renderer: the depth bounds test (the Vulkan device has none)";
+    bool depth_bounds = surf.has_depth && surf.depth.has_depth() && (reg(0x19BC) & 1); // SET_DEPTH_BOUNDS_TEST: the stored depth against MIN..MAX
+    if (depth_bounds && !caps.depth_bounds) { // games use it to leave work out: more is shaded, mostly with the same result
+        notices.push_back("the depth bounds test is left out (the Vulkan device has none)");
+        depth_bounds = false;
+    }
     VkCompareOp depth_op = VK_COMPARE_OP_ALWAYS;
     if (depth_test && !CompareOp(reg(0x130C), depth_op)) return "renderer: depth function " + Hex(reg(0x130C));
     // ---- stencil test (one-sided: the same state for both faces) ----
@@ -680,18 +694,24 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         else if (mode != 0x1B02 && mode != 0) return "renderer: SET_FRONT_POLYGON_MODE " + Hex(mode);
         if (polygon_mode == VK_POLYGON_MODE_LINE) { // SET_LINE_WIDTH_FLOAT holds for the outlines too
             line_width = F(reg((reg(0x020C) & 1) && !(reg(0x1570) & 1) ? 0x13B4 : 0x13B0));
-            if (!(line_width > 0.0f) || line_width > 64.0f || !caps.wide_lines) line_width = 1.0f;
+            limit_width(line_width);
         }
         if (polygon_mode != VK_POLYGON_MODE_FILL && !caps.fill_mode_non_solid) return "renderer: polygons drawn as lines or points (the Vulkan device has no fillModeNonSolid)";
     }
     // SET_POLY_OFFSET_POINT/LINE/FILL enable the bias for polygons drawn that way. SET_DEPTH_BIAS counts halves of the
     // smallest step of the depth format: deko3d and nouveau both write twice the constant factor of their API.
     const bool depth_bias = polygons && surf.has_depth && (reg(polygon_mode == VK_POLYGON_MODE_FILL ? 0x0DC8 : polygon_mode == VK_POLYGON_MODE_LINE ? 0x0DC4 : 0x0DC0) & 1);
-    const float bias_clamp = F(reg(0x187C));
-    if (depth_bias && bias_clamp != 0.0f && !caps.depth_bias_clamp) return "renderer: a depth bias clamp (the Vulkan device has no depthBiasClamp)";
+    float bias_clamp = F(reg(0x187C));
+    if (depth_bias && bias_clamp != 0.0f && !caps.depth_bias_clamp) {
+        notices.push_back("the depth bias has no upper limit (the Vulkan device has no depthBiasClamp)");
+        bias_clamp = 0.0f;
+    }
     // ---- conservative rasterisation (SET_CONSERVATIVE_RASTER)
-    const bool conservative = reg(0x1148) & 1;
-    if (conservative && !caps.conservative_raster) return "renderer: conservative rasterisation (the Vulkan device has no VK_EXT_conservative_rasterization)";
+    bool conservative = reg(0x1148) & 1;
+    if (conservative && !caps.conservative_raster) {
+        notices.push_back("conservative rasterisation is left out: pixels that are only touched are not drawn (the Vulkan device has no VK_EXT_conservative_rasterization)");
+        conservative = false;
+    }
     // ---- window clip rectangles (SET_WINDOW_CLIP_ENABLE, _TYPE, _HORIZONTAL/_VERTICAL(0..7)): draw only inside or only outside
     std::vector<VkRect2D> windows;
     bool windows_exclusive = false;
@@ -737,7 +757,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             vp = {0, 0, 1, 1, 0, 1};
             continue;
         }
-        if (transform && (!(sx > 0.0f) || !(sy != 0.0f) || !std::isfinite(sx) || !std::isfinite(sy)))
+        if (transform && (sx == 0.0f || sy == 0.0f)) { vp = {0, 0, 1, 1, 0, 1}; continue; } // without a width or height: nothing is covered (the scissor stays empty)
+        if (transform && (!std::isfinite(sx) || !std::isfinite(sy)))
             return "renderer: viewport scale " + std::to_string(sx) + ", " + std::to_string(sy) + " is not supported yet";
         if (PositionSwizzle(d.regs, n) != PositionSwizzle(d.regs, 0)) return "renderer: viewports with different coordinate swizzles or X directions";
         if (transform) {
@@ -756,8 +777,11 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             vp.maxDepth = std::clamp(vp.maxDepth, 0.0f, 1.0f);
         }
         if (!(vp.minDepth >= 0.0f && vp.minDepth <= 1.0f && vp.maxDepth >= 0.0f && vp.maxDepth <= 1.0f) &&
-            (!caps.depth_range_unrestricted || !std::isfinite(vp.minDepth) || !std::isfinite(vp.maxDepth)))
-            return "renderer: a depth range outside 0..1 (the Vulkan device has no VK_EXT_depth_range_unrestricted)";
+            (!caps.depth_range_unrestricted || !std::isfinite(vp.minDepth) || !std::isfinite(vp.maxDepth))) { // as near as the device can
+            notices.push_back("a depth range outside 0..1 is limited to it (the Vulkan device has no VK_EXT_depth_range_unrestricted)");
+            vp.minDepth = vp.minDepth > 0.0f ? std::min(vp.minDepth, 1.0f) : 0.0f; // (not a number: 0)
+            vp.maxDepth = vp.maxDepth > 0.0f ? std::min(vp.maxDepth, 1.0f) : 0.0f;
+        }
         int x0 = 0, y0 = 0, x1 = static_cast<int>(fb_w), y1 = static_cast<int>(fb_h);
         const u32 ch = reg(0x0FF4), cv = reg(0x0FF8); // SET_SURFACE_CLIP: X 15:0, WIDTH 31:16
         if (ch >> 16 && cv >> 16) { // (0: never set)
@@ -780,7 +804,20 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // element base_instance + instance / divisor (rnndb VERTEX_ARRAY_DIVISOR at 0x1C0C, the OpenGL
     // rule nouveau programs it with). For one instance that element is uploaded and bound with stride 0; for
     // several (always from instance 0) the elements are, one for each instance, bound per instance.
-    struct Stream { u32 stride = 0; u64 address = 0, limit = 0; u32 need = 0; VkDeviceSize offset = 0; bool used = false, instance = false; u32 divisor = 1, element = 0; VkBuffer kept = VK_NULL_HANDLE; };
+    struct Stream { u32 stride = 0; u64 address = 0, limit = 0; u32 need = 0; VkDeviceSize offset = 0; bool used = false, instance = false; u32 divisor = 1, element = 0; VkBuffer kept = VK_NULL_HANDLE;
+        // A stream that the device cannot read as it is (a format, an offset or a stride): its attributes one after the other
+        // as four 32-bit components each, `host_stride` a vertex (gpu/vk/formats.h, DecodeVertex).
+        bool wide = false; u32 host_stride = 0; std::vector<std::pair<u32, VkFormat>> parts;
+        std::vector<u8> Widen(const u8* in, u64 bytes) const {
+            const u64 n = stride ? bytes / stride + 1 : 1; // (the last may be a part; what is missing is zeros)
+            std::vector<u8> out(n * 16 * parts.size());
+            for (u64 v = 0; v < n; ++v)
+                for (size_t k = 0; k < parts.size(); ++k) {
+                    const u64 at = v * stride + parts[k].first, len = VertexFormatBytes(parts[k].second);
+                    if (at + len <= bytes) DecodeVertex(parts[k].second, in + at, reinterpret_cast<u32*>(&out[(v * parts.size() + k) * 16]));
+                }
+            return out;
+        } };
     std::array<Stream, 16> streams{};
     std::vector<VkVertexInputAttributeDescription> attrs, const_attrs;
     const u32 inputs = d.stages[1].shader->input_slots;
@@ -799,18 +836,17 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         if (fmt == VK_FORMAT_UNDEFINED) return "renderer: vertex attribute format " + Hex(a) + " is not supported yet";
         VkFormatProperties fp{};
         f.vkGetPhysicalDeviceFormatProperties(dev_.physical(), fmt, &fp);
-        if (!(fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) return "renderer: the Vulkan device cannot read vertex format " + Hex(a);
-        if (offset > 2047) return "renderer: vertex attribute offset " + std::to_string(offset) + " above Vulkan's guaranteed 2047";
+        const bool direct = (fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) && offset <= 2047 && caps.vertex_formats;
         Stream& st = streams[s];
         if (!st.used) {
             const u32 fmt_reg = reg(0x1C00 + 16 * s);
             if (!(fmt_reg & 0x1000)) { // a stream that is switched off reads as zeros (Lichii binds nothing for it)
-                const_attrs.push_back({i, 0, fmt, 32});
+                const_attrs.push_back({i, 0, direct ? fmt : WideVertexFormat(fmt), 32});
                 continue;
             }
             st.used = true;
             st.stride = fmt_reg & 0xFFF;
-            if (st.stride > 2048) return "renderer: vertex stride " + std::to_string(st.stride) + " above Vulkan's guaranteed 2048";
+            st.wide = st.stride > 2048; // (what every device has)
             st.address = (u64{reg(0x1C04 + 16 * s) & 0xFF} << 32) | reg(0x1C08 + 16 * s);
             if (reg(0x1880 + 4 * s) & 1) {
                 const u32 divisor = reg(0x1C0C + 16 * s);
@@ -822,8 +858,17 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             st.limit = (u64{reg(0x1F00 + 8 * s) & 0xFF} << 32) | reg(0x1F04 + 8 * s);
         }
         st.need = std::max(st.need, offset + VertexFormatBytes(fmt));
+        st.wide |= !direct;
         attrs.push_back({i, s, fmt, offset});
     }
+    for (VkVertexInputAttributeDescription& at : attrs) {
+        Stream& st = streams[at.binding];
+        if (!st.wide) continue;
+        st.parts.push_back({at.offset, at.format});
+        at.offset = static_cast<u32>(st.parts.size() - 1) * 16;
+        at.format = WideVertexFormat(at.format);
+    }
+    for (Stream& st : streams) st.host_stride = !st.wide ? st.stride : st.stride ? static_cast<u32>(st.parts.size()) * 16 : 0;
     // ---- indices (indexed draws): read here, so that the vertex streams are read up to the largest index ----
     std::vector<u8> indices;
     bool restart = false; // Vulkan's: an index of all ones cuts a strip
@@ -957,17 +1002,24 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         Stream& st = streams[s];
         if (!st.used) continue;
         const bool per_instance = st.instance && d.instance_count > 1;
-        bindings.push_back({s, st.instance && !per_instance ? 0u : st.stride, per_instance ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX});
+        bindings.push_back({s, st.instance && !per_instance ? 0u : st.host_stride, per_instance ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX});
         const u64 last = per_instance ? d.instance_count - 1 : st.instance ? 0 : last_vertex;
         st.element = st.need;
         // An index far outside (a cut index that is not switched on, or a wrong one) does not ask for gigabytes: its
         // vertex is outside the buffer, where robustBufferAccess gives zeros or something that is there.
         const u64 need = std::min<u64>(last * st.stride + st.need, 64u << 20);
         st.need = static_cast<u32>(need);
-        if (!st.instance && st.limit >= st.address && need <= st.limit - st.address + 1)
-            if (const Device::Buffer* kept = streams_.Vertices(as, st.address, need)) { st.kept = kept->buffer; st.offset = 0; continue; }
+        if (!st.instance && st.limit >= st.address && need <= st.limit - st.address + 1) {
+            u64 layout = 0;
+            if (st.wide) {
+                layout = 0xCBF29CE484222325ull ^ st.stride;
+                for (const auto& [at, format] : st.parts) layout = (layout ^ (at | u64{static_cast<u32>(format)} << 16)) * 0x100000001B3ull;
+                layout |= 1;
+            }
+            if (const Device::Buffer* kept = streams_.Vertices(as, st.address, need, layout, [&st](const std::vector<u8>& g) { return st.Widen(g.data(), g.size()); })) { st.kept = kept->buffer; st.offset = 0; continue; }
+        }
         st.offset = vertex_bytes;
-        vertex_bytes += (need + 15) & ~u64{15};
+        vertex_bytes += st.wide ? (st.stride ? need / st.stride + 1 : 1) * 16 * st.parts.size() : (need + 15) & ~u64{15};
     }
     // Attributes whose source is inactive read a constant: (0, 0, 0, 1) as floats or integers, from a
     // stride-0 binding in the first unused stream slot. The class headers have no method to set the
@@ -1092,17 +1144,27 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             if (!st.used || st.kept) continue;
             // bytes past SET_VERTEX_STREAM_LIMIT are not read (they stay zero: what the GPU returns there is not confirmed)
             const u64 avail = st.limit >= st.address ? st.limit - st.address + 1 : 0;
+            // (a wide stream: into a copy first)
+            std::vector<u8> guest(st.wide ? st.need : 0);
+            u8* const base = st.wide ? guest.data() : static_cast<u8*>(vertices.map) + st.offset;
+            const auto widen = [&] {
+                if (!st.wide) return;
+                const std::vector<u8> out = st.Widen(guest.data(), guest.size());
+                std::memcpy(static_cast<u8*>(vertices.map) + st.offset, out.data(), out.size());
+            };
             if (st.instance && d.instance_count > 1 && st.divisor != 1) { // each element for `divisor` instances
                 for (u32 k = 0; k < d.instance_count; ++k) {
-                    u8* const to = static_cast<u8*>(vertices.map) + st.offset + u64{k} * st.stride;
+                    u8* const to = base + u64{k} * st.stride;
                     const u64 at = st.divisor ? u64{k / st.divisor} * st.stride : 0, m = at < avail ? std::min<u64>(st.element, avail - at) : 0;
                     if (st.divisor ? k % st.divisor : k) { if (st.stride) std::memcpy(to, to - st.stride, st.element); }
                     else if (m && !as.Read(st.address + at, to, m)) return fail("vertex stream " + std::to_string(s) + " is in unmapped GPU memory");
                 }
+                widen();
                 continue;
             }
             const u64 n = std::min<u64>(st.need, avail);
-            if (n && !as.Read(st.address, static_cast<u8*>(vertices.map) + st.offset, n)) return fail("vertex stream " + std::to_string(s) + " is in unmapped GPU memory");
+            if (n && !as.Read(st.address, base, n)) return fail("vertex stream " + std::to_string(s) + " is in unmapped GPU memory");
+            widen();
         }
         if (const_binding < 16) {
             const float fone[4] = {0, 0, 0, 1.0f};

@@ -2,6 +2,11 @@
 // Guest formats as Vulkan formats. Original NEXUS code; see formats.h for the sources.
 #include "gpu/vk/formats.h"
 
+#include "gpu/pixel.h"
+
+#include <algorithm>
+#include <bit>
+#include <cstring>
 #include <cstdio>
 
 namespace nexus::gpu::vk {
@@ -243,6 +248,63 @@ u32 VertexFormatBytes(VkFormat f) {
     case VK_FORMAT_R16_SNORM: case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SINT: case VK_FORMAT_R16_UINT:
     case VK_FORMAT_R16_USCALED: case VK_FORMAT_R16_SSCALED: case VK_FORMAT_R16_SFLOAT: return 2;
     default: return 0;
+    }
+}
+
+namespace {
+// Vulkan numbers a layout's formats in this order (the specification fixes the numbers).
+enum class VertexKind { Unorm, Snorm, Uscaled, Sscaled, Uint, Sint, Sfloat };
+struct VertexLayout { u32 n = 0, bits = 0; VertexKind kind = VertexKind::Sfloat; bool swapped = false; };
+VertexLayout LayoutOf(VkFormat f) {
+    static constexpr struct { VkFormat first; u32 n, bits; bool swapped; } kFamilies[] = {
+        {VK_FORMAT_R8_UNORM, 1, 8, false}, {VK_FORMAT_R8G8_UNORM, 2, 8, false}, {VK_FORMAT_R8G8B8_UNORM, 3, 8, false}, {VK_FORMAT_R8G8B8A8_UNORM, 4, 8, false},
+        {VK_FORMAT_B8G8R8A8_UNORM, 4, 8, true}, {VK_FORMAT_A2R10G10B10_UNORM_PACK32, 4, 10, true}, {VK_FORMAT_A2B10G10R10_UNORM_PACK32, 4, 10, false},
+        {VK_FORMAT_R16_UNORM, 1, 16, false}, {VK_FORMAT_R16G16_UNORM, 2, 16, false}, {VK_FORMAT_R16G16B16_UNORM, 3, 16, false}, {VK_FORMAT_R16G16B16A16_UNORM, 4, 16, false}};
+    for (const auto& a : kFamilies)
+        if (const int k = static_cast<int>(f) - static_cast<int>(a.first); k >= 0 && k < (a.bits == 16 ? 7 : 6)) return {a.n, a.bits, static_cast<VertexKind>(k), a.swapped};
+    for (u32 n = 1; n <= 4; ++n) // (UINT, SINT, SFLOAT)
+        if (const int k = static_cast<int>(f) - static_cast<int>(VK_FORMAT_R32_UINT) - 3 * static_cast<int>(n - 1); k >= 0 && k < 3) return {n, 32, static_cast<VertexKind>(static_cast<int>(VertexKind::Uint) + k), false};
+    return {3, 11, VertexKind::Sfloat, false}; // B10G11R11_UFLOAT
+}
+} // namespace
+
+VkFormat WideVertexFormat(VkFormat f) {
+    const VertexKind k = LayoutOf(f).kind;
+    return k == VertexKind::Uint ? VK_FORMAT_R32G32B32A32_UINT : k == VertexKind::Sint ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT;
+}
+
+void DecodeVertex(VkFormat f, const u8* in, u32 out[4]) {
+    const VertexLayout l = LayoutOf(f);
+    const auto word = [](float v) { return std::bit_cast<u32>(v); };
+    out[0] = out[1] = out[2] = 0;
+    out[3] = l.kind == VertexKind::Uint || l.kind == VertexKind::Sint ? 1 : word(1.0f);
+    if (l.bits == 32) { std::memcpy(out, in, l.n * 4); return; }
+    if (l.bits == 11) { // R 10:0, G 21:11, B 31:22: small floats without a sign
+        u32 v;
+        std::memcpy(&v, in, 4);
+        out[0] = word(HalfToF32(static_cast<u16>((v & 0x7FF) << 4)));
+        out[1] = word(HalfToF32(static_cast<u16>((v >> 11 & 0x7FF) << 4)));
+        out[2] = word(HalfToF32(static_cast<u16>((v >> 22) << 5)));
+        return;
+    }
+    u32 packed = 0;
+    if (l.bits == 10) std::memcpy(&packed, in, 4);
+    for (u32 i = 0; i < l.n; ++i) {
+        const u32 bits = l.bits == 10 && i == 3 ? 2 : l.bits;
+        u32 u = 0;
+        if (l.bits == 10) u = packed >> (10 * i) & ((1u << bits) - 1);
+        else std::memcpy(&u, in + i * (bits / 8), bits / 8);
+        const i32 s = static_cast<i32>(u << (32 - bits)) >> (32 - bits);
+        u32& to = out[l.swapped && i < 3 ? 2 - i : i];
+        switch (l.kind) {
+        case VertexKind::Unorm: to = word(static_cast<float>(u) / static_cast<float>((1u << bits) - 1)); break;
+        case VertexKind::Snorm: to = word(std::max(static_cast<float>(s) / static_cast<float>((1u << (bits - 1)) - 1), -1.0f)); break;
+        case VertexKind::Uscaled: to = word(static_cast<float>(u)); break;
+        case VertexKind::Sscaled: to = word(static_cast<float>(s)); break;
+        case VertexKind::Uint: to = u; break;
+        case VertexKind::Sint: to = static_cast<u32>(s); break;
+        case VertexKind::Sfloat: to = word(HalfToF32(static_cast<u16>(u))); break;
+        }
     }
 }
 

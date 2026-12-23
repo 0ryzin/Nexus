@@ -414,6 +414,19 @@ extension is named in the message. Checked against the code on 23 Dec 2026.
 | The state in `UnsupportedState` (below) | |
 | Tessellation, geometry programs, several viewports, layers chosen by a vertex program, wide lines, large points, smooth lines, the -1..1 clip range, flat inputs from the last vertex, lines or points as polygon mode, depth bounds, a bias clamp, conservative rasterisation, window clip rectangles, a second blend source, transform feedback, stores in vertex or pixel programs | Device |
 
+## What a Vulkan device may lack (23 Dec 2026)
+
+The software driver that the tests run on has nearly everything, so a device without something is imitated there
+(`DeviceOptions`, or the environment variable). None of this was run on such a device.
+
+| The device lacks | NEXUS then | Imitated with | Test |
+|---|---|---|---|
+| a vertex format (AMD: often three components of 8 or 16 bits; others: scaled integers), an attribute offset above 2047, a stride above 2048 | widens the stream to 32-bit components on the CPU and keeps the result (`DecodeVertex`, `StreamCache`) | `NEXUS_VK_VERTEX_FORMATS=0` | every format, same picture |
+| small packed, 96-bit or 8-bit sRGB textures | unpacks them on upload | `NEXUS_VK_ODD_FORMATS=0` | 10e |
+| ASTC, ETC2 | decodes them | `NEXUS_VK_ASTC=0`, `NEXUS_VK_ETC2=0` | 10c, 10d |
+| smooth or wide lines, large points, conservative rasterisation, the depth bounds test, a depth bias clamp, alpha to one, programmed sample positions, the last vertex as the provoking one, depth ranges outside 0..1 | draws without it and tells the user once (`Renderer::notices`) | `NEXUS_VK_BARE=1` | the bare device |
+| geometry or tessellation shaders, buffer device addresses, 64-bit integers, transform feedback, layers from a vertex program, dual-source blending, the -1..1 clip range, BC textures | refuses the draw and names it: the picture would be wrong | | |
+
 ## State that the engine only stores
 
 The 3D engine keeps every register that a program writes. Until 23 Dec 2026 state that no code looked at was ignored in

@@ -398,6 +398,18 @@ int nx_main(Handle main_thread) {
     svcWaitSynchronization(&idx, &td, 1, -1);
     CHECK(d1.result == 0 && d1.progress == 7, "WaitForAddress woken by SignalToAddress", d1.result, d1.progress);
 
+    // the signal that also tells through the word who still waits: 1 more without a waiter, 1 less when all that wait are woken
+    Work d2; memset(&d2, 0, sizeof d2);
+    d2.kind = 4; d2.addr = &word; d2.result = 1;
+    word = 0;
+    Handle td2 = start_worker(&d2, 1);
+    let_it_get_there(&d2);
+    r = svcSignalToAddress(&word, 2, 0, 1);
+    const u32 after_one = word;
+    svcWaitSynchronization(&idx, &td2, 1, -1);
+    const Result nobody = svcSignalToAddress(&word, 2, (s32)after_one, 1), wrong_value = svcSignalToAddress(&word, 2, 5, 1);
+    CHECK(r == 0 && d2.result == 0 && after_one == 0xFFFFFFFFu && nobody == 0 && word == 0 && wrong_value != 0, "SignalAndModifyByWaitingCountIfEqual", after_one, word);
+
     // ---- handles ----
     CHECK(svcCloseHandle(w3) == 0 && svcCloseHandle(w3) == INVALID_HANDLE, "CloseHandle, then the handle is invalid", 0, 0);
     CHECK(svcSignalEvent(w3) == INVALID_HANDLE, "a closed event handle cannot be signaled", 0, 0);

@@ -111,18 +111,26 @@ struct SvcImpl {
         auto t = Get<Thread>(c, c.W(2));
         if (!t) return Done(c, result::InvalidHandle);
         c.SetResult(result::Success);
-        c.OutW(1, static_cast<u32>(t->ideal_core));
+        c.OutW(1, static_cast<u32>(t->any_core ? -1 : t->ideal_core));
         c.OutX(2, t->affinity_mask);
         return SvcStatus::Done;
     }
     SvcStatus SetThreadCoreMask(SvcCall& c) {
         auto t = Get<Thread>(c, c.W(0));
-        const i32 core = static_cast<i32>(c.W(1));
-        const u64 mask = c.X(2);
+        i32 core = static_cast<i32>(c.W(1)); // or -1: any, -2: the process's, -3: as it is
+        u64 mask = c.X(2);
+        if (core == -2) { core = P(c).caps.default_core; mask = u64{1} << core; }
+        if (mask & ~P(c).caps.core_mask) return Done(c, result::InvalidCoreId);
+        if (mask == 0) return Done(c, result::InvalidCombination);
+        if (core >= static_cast<i32>(kCoreCount) || core < -3) return Done(c, result::InvalidCoreId);
+        if (core >= 0 && !((mask >> core) & 1)) return Done(c, result::InvalidCombination);
         if (!t) return Done(c, result::InvalidHandle);
-        if (core < 0) return Gap("svcSetThreadCoreMask with a negative core id (" + std::to_string(core) + ")");
-        if (core >= static_cast<i32>(kCoreCount) || (mask & ~P(c).caps.core_mask) || mask == 0) return Done(c, result::InvalidCoreId);
-        if (!((mask >> core) & 1)) return Done(c, result::InvalidCombination);
+        if (core == -3) {
+            if (t->any_core) core = -1;
+            else if (!((mask >> (core = t->ideal_core)) & 1)) return Done(c, result::InvalidCombination);
+        }
+        t->any_core = core < 0;
+        if (core < 0) core = (mask >> t->ideal_core) & 1 ? t->ideal_core : 63 - std::countl_zero(mask); // where it is, else the last one allowed
         t->ideal_core = core;
         t->affinity_mask = mask;
         k.Kick(*t);
@@ -337,6 +345,12 @@ struct SvcImpl {
         if (type == 1) { // SignalAndIncrementIfEqual
             u32 cur = 0;
             if (!Update32(p, addr, cur, [&](u32 v, u32& to) { to = v + 1; return static_cast<i32>(v) == value; })) return Done(c, result::InvalidCurrentMemory);
+            if (static_cast<i32>(cur) != value) return Done(c, result::InvalidState);
+        } else if (type == 2) { // SignalAndModifyByWaitingCountIfEqual: the word then says who still waits (as in Lichii)
+            const i32 waiting = static_cast<i32>(k.Waiters(p, WaitKind::Address, addr).size());
+            const i32 change = !waiting ? 1 : count <= 0 ? -2 : waiting <= count ? -1 : 0;
+            u32 cur = 0;
+            if (!Update32(p, addr, cur, [&](u32 v, u32& to) { to = v + static_cast<u32>(change); return change && static_cast<i32>(v) == value; })) return Done(c, result::InvalidCurrentMemory);
             if (static_cast<i32>(cur) != value) return Done(c, result::InvalidState);
         } else if (type != 0) {
             return Gap("svcSignalToAddress signal type " + std::to_string(type));
@@ -711,7 +725,7 @@ struct SvcImpl {
         }
         std::shared_ptr<Process> p = Get<Process>(c, h);
         if (!p) return Done(c, result::InvalidHandle);
-        if (sub != 0) return Gap("svcGetInfo type " + std::to_string(type) + " with sub-type " + Hex(sub));
+        if (sub != 0) return Done(c, result::InvalidCombination);
         const Layout& l = p->layout;
         switch (type) {
         case 0: return out(p->caps.core_mask);

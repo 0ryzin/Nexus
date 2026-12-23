@@ -73,6 +73,14 @@ SVC_PLAIN svcMapTransferMemory, 0x51
 SVC_PLAIN svcUnmapTransferMemory, 0x52
 SVC_OUT1  svcGetResourceLimitLimitValue, 0x30, "str x1,"
 SVC_OUT1  svcGetResourceLimitCurrentValue, 0x31, "str x1,"
+    .global svcGetThreadCoreMask    // (s32* core, u64* mask, Handle)
+svcGetThreadCoreMask:
+    stp     x0, x1, [sp, #-16]!
+    svc     #0x0E
+    ldp     x3, x4, [sp], #16
+    str     w1, [x3]
+    str     x2, [x4]
+    ret
     .global svcCreateEvent          // (u32* writable, u32* readable)
 svcCreateEvent:
     stp     x0, x1, [sp, #-16]!

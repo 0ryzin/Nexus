@@ -26,7 +26,50 @@ bool EtcOf(const TextureHeader& h, EtcKind& k) {
     }
 }
 } // namespace
+namespace {
+// What an uncompressed format that a device may lack becomes, and how many bytes its texels then have.
+VkFormat OddFormat(VkFormat f, u32& bytes) {
+    switch (f) {
+    case VK_FORMAT_R32G32B32_SFLOAT: bytes = 16; return VK_FORMAT_R32G32B32A32_SFLOAT;
+    case VK_FORMAT_R32G32B32_UINT: bytes = 16; return VK_FORMAT_R32G32B32A32_UINT;
+    case VK_FORMAT_R32G32B32_SINT: bytes = 16; return VK_FORMAT_R32G32B32A32_SINT;
+    case VK_FORMAT_R8_SRGB: case VK_FORMAT_R8G8_SRGB: bytes = 4; return VK_FORMAT_R8G8B8A8_SRGB;
+    case VK_FORMAT_R4G4_UNORM_PACK8: case VK_FORMAT_R4G4B4A4_UNORM_PACK16: case VK_FORMAT_R5G5B5A1_UNORM_PACK16: case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
+    case VK_FORMAT_B5G6R5_UNORM_PACK16: bytes = 8; return VK_FORMAT_R16G16B16A16_UNORM; // (5 and 6 bits are not whole parts of 8)
+    default: return VK_FORMAT_UNDEFINED;
+    }
+}
+void UnpackOdd(VkFormat f, const u8* in, u64 texels, u8* out) {
+    struct Field { u8 at, bits; };
+    const auto packed = [&](u32 size, std::initializer_list<Field> fields) {
+        for (u64 i = 0; i < texels; ++i, in += size, out += 8) {
+            u32 v = 0;
+            std::memcpy(&v, in, size);
+            u16 px[4] = {0, 0, 0, 0xFFFF};
+            size_t k = 0;
+            for (const Field& c : fields) { const u32 top = (1u << c.bits) - 1; px[k++] = static_cast<u16>(((v >> c.at & top) * 65535u + top / 2) / top); }
+            std::memcpy(out, px, 8);
+        }
+    };
+    switch (f) {
+    case VK_FORMAT_R4G4_UNORM_PACK8: return packed(1, {{4, 4}, {0, 4}});
+    case VK_FORMAT_R4G4B4A4_UNORM_PACK16: return packed(2, {{12, 4}, {8, 4}, {4, 4}, {0, 4}});
+    case VK_FORMAT_R5G5B5A1_UNORM_PACK16: return packed(2, {{11, 5}, {6, 5}, {1, 5}, {0, 1}});
+    case VK_FORMAT_A1R5G5B5_UNORM_PACK16: return packed(2, {{10, 5}, {5, 5}, {0, 5}, {15, 1}});
+    case VK_FORMAT_B5G6R5_UNORM_PACK16: return packed(2, {{0, 5}, {5, 6}, {11, 5}});
+    case VK_FORMAT_R8_SRGB: case VK_FORMAT_R8G8_SRGB:
+        for (u32 n = f == VK_FORMAT_R8_SRGB ? 1 : 2; texels; --texels, in += n, out += 4) { out[0] = in[0]; out[1] = n > 1 ? in[1] : 0; out[2] = 0; out[3] = 255; }
+        return;
+    default: { // three 32-bit components
+        const u32 one = f == VK_FORMAT_R32G32B32_SFLOAT ? 0x3F800000 : 1;
+        for (; texels; --texels, in += 12, out += 16) { std::memcpy(out, in, 12); std::memcpy(out + 12, &one, 4); }
+    }
+    }
+}
+} // namespace
+
 void TexturePlan::Unpack(const u8* blocks, u32 width, u32 height, u8* out) const {
+    if (odd != VK_FORMAT_UNDEFINED) return UnpackOdd(odd, blocks, u64{width} * height, out);
     if (EtcKind k; EtcOf(header, k)) DecodeEtc(blocks, width, height, k, out);
     else DecodeAstc(blocks, width, height, storage.block_w, storage.block_h, header.srgb, out);
 }
@@ -101,6 +144,17 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, sha
             out.format = h.components == 0x19 ? (snorm ? VK_FORMAT_R16_SNORM : VK_FORMAT_R16_UNORM) : h.components == 0x1a ? (snorm ? VK_FORMAT_R16G16_SNORM : VK_FORMAT_R16G16_UNORM)
                        : h.srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
         }
+        if (u32 bytes = 0; h.type != TicType::D1Buffer && !h.multi_sample_count)
+            if (const VkFormat other = OddFormat(out.format, bytes); other != VK_FORMAT_UNDEFINED) {
+                VkFormatProperties fp{};
+                dev.fn().vkGetPhysicalDeviceFormatProperties(dev.physical(), out.format, &fp);
+                constexpr VkFormatFeatureFlags kWant = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+                if (!dev.caps().odd_formats || (fp.optimalTilingFeatures & (integer ? kWant & ~VkFormatFeatureFlags(VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) : kWant)) != (integer ? kWant & ~VkFormatFeatureFlags(VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) : kWant)) {
+                    out.odd = out.format;
+                    out.format = other;
+                    out.unpacked = bytes;
+                }
+            }
         const shader::AttrType want = !integer ? shader::AttrType::Float : h.r_type == 3 ? shader::AttrType::Sint : shader::AttrType::Uint;
         if (want != kind) return "a texture whose integer or float format differs from the type the shader was compiled for";
         if (!TextureSwizzle(h, out.swizzle)) return "a texture component source the header does not define";

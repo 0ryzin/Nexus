@@ -8,6 +8,7 @@
 // watching costs its writer a little. Buffers go when they are not used for long, past `kBudget` bytes.
 #pragma once
 
+#include <functional>
 #include <map>
 #include <string>
 #include <tuple>
@@ -33,7 +34,11 @@ public:
     void BeginOperation();
     // The first `bytes` bytes at `address` in a buffer, or null: copy them for this draw. The bytes must be
     // mapped.
-    const Device::Buffer* Vertices(AddressSpace& as, u64 address, u64 bytes);
+    const Device::Buffer* Vertices(AddressSpace& as, u64 address, u64 bytes) { return Vertices(as, address, bytes, 0, nullptr); }
+    // The same for vertices that are kept in another form, which `layout` (not 0) stands for: `make` gives it for so many
+    // bytes of the guest's.
+    using Make = std::function<std::vector<u8>(const std::vector<u8>& guest)>;
+    const Device::Buffer* Vertices(AddressSpace& as, u64 address, u64 bytes, u64 layout, const Make& make);
 
     // Indices as they are bound: 8-bit ones widened, and the smallest and largest index (lo > hi: none).
     struct Indices { Device::Buffer buffer; i64 lo = INT64_MAX, hi = -1; };
@@ -47,7 +52,8 @@ public:
     size_t entries() const { return entries_.size(); }
 
 private:
-    using Key = std::tuple<u64, u64, u64, u32>; // address space, address, bytes of indices (0: vertices), index size and restart
+    using Key = std::tuple<u64, u64, u64, u64>; // address space, address, bytes of indices (0: vertices; kWide: in another form), index size and restart (or the form)
+    static constexpr u64 kWide = ~u64{0};
     struct Entry {
         AddressSpace::Place place;
         u64 bytes = 0;       // the stamp's range; `buffer` holds as many

@@ -171,11 +171,11 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | Instruction | Forms | Modifiers translated | Refused for now |
 |---|---|---|---|
 | FADD, FADD32I | R, C, I, I32 | neg, abs, sat; ftz noted; other rounding modes done as nearest (noted) | .CC |
-| FMUL, FMUL32I | R, C, I, I32 | neg, sat, .FMZ (a zero operand gives +0); ftz noted | .CC, rounding, result scale |
+| FMUL, FMUL32I | R, C, I, I32 | neg, sat, .FMZ (a zero operand gives +0); ftz noted | .CC, rounding; the result scale (D2, D4, D8, M8, M4, M2) is carried out |
 | FFMA, FFMA32I | R, C, I, RC, I32 | neg (product and addend), sat, fused rounding, .FMZ | .CC, rounding |
 | DADD, DMUL, DFMA, DMNMX, DSET, DSETP | R, C, I (DFMA: RC) | neg, abs, all comparisons, .BF; other rounding modes done as nearest; needs the device's 64-bit floats | .CC |
 | FMNMX | R, C, I | neg, abs, min/max predicate; ftz noted | .CC |
-| MUFU | | RCP, RSQ, LG2, SQRT with neg, abs, sat; SIN, COS, EX2 fed by RRO (below) | RCP64H, RSQ64H; SIN/COS/EX2 without a matching RRO |
+| MUFU | | RCP, RSQ, LG2, SQRT with neg, abs, sat; SIN, COS, EX2 fed by RRO (below) | RCP64H, RSQ64H. SIN/COS/EX2 without an RRO in the same block take the value as RRO leaves it |
 | RRO | R, C, I | .SINCOS, .EX2, neg, abs: only as the input of a MUFU SIN/COS/EX2 in the same block | any other reader of its result |
 | XMAD | R, I16, C, RC | signed/unsigned halves, .H1 (a, b), .PSL, .MRG, addend .CLO/.CHI/.CBCC | .CSFU, .X, .CC |
 | FSETP | R, C, I | all 16 comparisons, neg, abs, AND/OR/XOR with a predicate, both outputs | |

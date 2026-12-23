@@ -45,6 +45,7 @@ public:
     // Horizon priorities: 0 (highest) .. 63 (lowest).
     i32 priority = 0;
     i32 ideal_core = 0;
+    bool any_core = false;   // the guest named no ideal core (-1): `ideal_core` is one that NEXUS took
     u64 affinity_mask = 1;
     bool paused = false;     // svcSetThreadActivity: not scheduled until resumed
     i32 on_core = -1;        // with a host thread per core: the one whose generated code has the registers now

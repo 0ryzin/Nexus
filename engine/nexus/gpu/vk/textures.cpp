@@ -243,7 +243,7 @@ std::string MakeView(Device& dev, const TexturePlan& p, VkImage image, VkImageVi
 bool TextureSet::Match(Tex& t, const AddressSpace::Place& at, const std::vector<CachedSurface*>& over, std::vector<TextureSource>& out) const {
     const TexturePlan& p = t.plan;
     const TextureLayout& l = p.layout;
-    if (p.stencil || p.image_type != VK_IMAGE_TYPE_2D) return false;
+    if (p.stencil || p.unpacked || p.image_type != VK_IMAGE_TYPE_2D) return false;
     out.clear();
     for (CachedSurface* s : over) {
         if (!s->place || s->layers.volume || s->is_depth != p.depth || !(s->cell == p.cell)) return false;

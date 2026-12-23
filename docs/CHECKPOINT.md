@@ -81,8 +81,8 @@ nobody needs in real time; changed since.)
    - rare SVCs: 0x23, 0x40-0x44, 0x4B/4C, 0x50.
 4. **Input:** done (per-controller dead zones, calibration, triggers and vibration since 23 Dec: `test_pads` 48 checks,
    `pad_feel.py` 8 checks), except: keyboard bindings made in an "input profile" of the production engine for controllers.
-5. **Presentation inside NEXUS:** done for Windows and X11 (see Completed). Still to do:
-   - a run in the application's own windows (GTK, WebView2): the end-to-end test uses Chrome's window.
+5. **Presentation inside NEXUS:** done for Windows and X11, and run in the application's own windows by CI (WebView2,
+   GTK on x86-64 and ARM64; see Completed). Still to do: a Wayland desktop without XWayland.
 6. **CPU:**
    - x86-64 Linux uses the JIT already (the session defaults to it; `guest_kernel_jit` passes on
      Linux CI). This still needs a check that System V, W^X and invalidation are covered by tests.
@@ -100,8 +100,8 @@ nobody needs in real time; changed since.)
 - **All GPU validation is on lavapipe**, a software driver. No real GPU has run any of it.
 - **No real sound device has been tried.** WASAPI and Win32 have only been compiled by CI, never
   run.
-- **The app's own window (GTK, WebView2) has not been run with the independent engine**, only the app with its
-  interface in Chrome.
+- **Refusals inside services and the renderer:** the review of 23 Dec found several that ordinary games would have met
+  (REGRESSION_HISTORY). A first real game may well find more.
 - **On a Wayland-only desktop** (no XWayland) the game would open a window of its own; everywhere else it is
   inside NEXUS.
 - **Speed.** The threads were only run on two host processors. The recompiler itself is fast in small
@@ -125,13 +125,14 @@ None known. (The `arm64` crash since `6d2a4b2` was a decoder error, fixed in `cc
 
 | Phase | Sessions |
 |---|---|
-| GPU: performance and mandatory items | 2–4 |
-| CPU and GPU threads | 2–3 |
-| xenOS services and content (what real games turn up) | 1–3 |
-| App integration, validation and build | 3–4 |
-| **Total** | **8–14** |
+| Review of the remaining refusals | 1–2 |
+| Rare services, graphics cases and settings | 1–3 |
+| Readiness checklist, soak, private build | 2–4 |
+| **Total** | **4–9** |
 
 ## Next exact actions
 
-1. RENDERER.md "Refused for now", one by one; more deko3d tests; a long-run stability test; pipelines prepared at boot.
-2. The rest of the list above, the readiness checklist, then the private build.
+1. Review the refusals (`Gap(`, `Unsupported(`) in the shader compiler, the kernel and the loaders, as was done for the
+   services and the renderer on 23 Dec.
+2. The readiness checklist in `docs/stage2/READINESS.md`, item by item; a new soak run.
+3. The private build as drafts, with install and update notes and known issues.

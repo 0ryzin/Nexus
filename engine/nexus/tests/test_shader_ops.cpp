@@ -166,7 +166,13 @@ int main() {
         auto read = [w](u32 o, u64& v) { if (o / 8 >= w.size()) return false; v = w[o / 8]; return true; };
         const ir::Program p = Translate(BuildCfg(read, 8, static_cast<u32>(w.size() * 8)), read);
         CHECK(!p.Translated() && p.unsupported[0].what.find("RRO result") != std::string::npos, "rro read by fadd refused");
-        CHECK(Refused(R(0x5080, 3, 2, 0) | F(20, 2), "EX2 not fed by a matching RRO"), "ex2 without rro");
+    }
+    { // MUFU.SIN and EX2 without an RRO beside them take the value as it is, with its own modifiers
+        CHECK(R3(R(0x5080, 3, 2, 0) | F(20, 1), {{2, B(0.5f)}}) == B(std::sin(0.5f)), "sin on its own");
+        CHECK(R3(R(0x5080, 3, 2, 0) | F(20, 2) | Bit(48), {{2, B(1.5f)}}) == B(std::exp2(-1.5f)), "ex2 of a negated value");
+        // FMUL's scale: D2, D4, D8, M8, M4, M2
+        const float scales[7] = {1, 0.5f, 0.25f, 0.125f, 8, 4, 2};
+        for (u32 k = 0; k < 7; ++k) CHECK(R3(R(0x5c68, 3, 1, 2) | F(41, k), {{1, B(3.0f)}, {2, B(5.0f)}}) == B(15.0f * scales[k]), "fmul scale %u", k);
     }
     // XMAD: register form. a.lo * b.lo + c
     CHECK(R3(R(0x5b00, 3, 1, 2) | F(39, 4), {{1, 0x12340003}, {2, 0x56780005}, {4, 100}}) == 115, "xmad lo*lo + c");

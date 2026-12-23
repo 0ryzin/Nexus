@@ -18,7 +18,7 @@ derived from the upstream kernel code.
 | SVC dispatch, CPU-to-kernel boundary | implemented, unit-tested | `kernel/svc.*`, `kernel/cpu_bridge.*` |
 | HIPC layout | implemented, unit-tested; now also used by real guest IPC | `kernel/hipc.*` |
 | Processes, threads, deterministic scheduler, virtual clock | implemented, **guest-execution-tested** | `kernel/kernel.*`, `kernel/process.h`, `kernel/thread.h` |
-| SVCs added 22 Dec 2026: SetMemoryAttribute, Map/UnmapPhysicalMemory (from the NPDM's system resource), GetResourceLimitLimitValue/CurrentValue, SetThreadActivity, GetThreadContext3, Map/UnmapTransferMemory, SendSyncRequestWithUserBuffer; GetInfo's resource limit, idle ticks, system resource sizes, exception context, application flag, thread ticks | implemented, **guest-execution-tested** (71 checks per program: AArch64, ARM and Thumb; interpreter and JIT; with and without a system resource) | `kernel/svc_impl.cpp` |
+| SVCs added 22 Dec 2026: SetMemoryAttribute, Map/UnmapPhysicalMemory (from the NPDM's system resource), GetResourceLimitLimitValue/CurrentValue, SetThreadActivity, GetThreadContext3, Map/UnmapTransferMemory, SendSyncRequestWithUserBuffer; GetInfo's resource limit, idle ticks, system resource sizes, exception context, application flag, thread ticks | implemented, **guest-execution-tested** (72 checks per program: AArch64, ARM and Thumb; interpreter and JIT; with and without a system resource) | `kernel/svc_impl.cpp` |
 | SVCs (37 before that): heap, QueryMemory, SetMemoryPermission, Map/UnmapMemory, threads, priorities, core masks, events, WaitSynchronization, CancelSynchronization, ArbitrateLock/Unlock, condition variables, WaitForAddress/SignalToAddress (types 0-2 / 0-1), GetSystemTick, GetInfo (documented types used by programs), OutputDebugString, Break, ConnectToNamedPort, SendSyncRequest, ExitThread/ExitProcess | implemented, **guest-execution-tested** (each one called by `guest/kernel_test.c`, counted by the test) | `kernel/svc_impl.cpp` |
 | IPC to host services: HIPC parse, CMIF framing, move/copy handles, B/C output buffers, CMIF control QueryPointerBufferSize | implemented, guest-execution-tested | `kernel/ipc.*` |
 | Services: `sm:` (RegisterClient, GetServiceHandle), `csrng` (GenerateRandomBytes) | implemented, guest-execution-tested | `horizon/` |
@@ -202,6 +202,10 @@ waiters".
   WaitForAddress/SignalToAddress (address-based waits). These operate on guest memory words through
   the AddressSpace, under the scheduler lock. **The exact word formats (owner handle, waiter bit)
   and the arbitration/signal type numbers must be taken from documentation before implementation.**
+  (Done since: wait types 0 to 2, signal types 0 to 2. Type 2 also changes the word so that it says who still waits:
+  +1 without a waiter, -1 when all that wait are woken, -2 when `count` is 0 or less, unchanged when some keep waiting.)
+- **SetThreadCoreMask's special cores** (23 Dec 2026): -1 any core of the mask, -2 the process's own core, -3 keep the ideal
+  core and change only the mask.
   They are not specified here from memory.
 - Timeouts are deadlines on the virtual clock. The scheduler wakes expired waiters when it picks
   the next thread, and shortens a slice budget so a deadline is not overshot by more than one
