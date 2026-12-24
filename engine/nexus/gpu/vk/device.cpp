@@ -4,6 +4,7 @@
 
 #include "common/host_alloc.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>

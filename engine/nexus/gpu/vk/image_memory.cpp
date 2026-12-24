@@ -3,6 +3,7 @@
 #include "gpu/vk/image_memory.h"
 
 #include <algorithm>
+#include <iterator>
 
 namespace nexus::gpu::vk {
 
