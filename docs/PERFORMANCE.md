@@ -632,3 +632,19 @@ images in 2 allocations, 278 to 281 MiB of RAM at most.
 
 **Translating a shader** (random programs, one core): 100 instructions 0.6 ms, 300 1.5 ms, 700 3.4 ms, 1,500 7.8 ms, once for each program that no earlier run left in the
 cache. The check of the generated code was a fifth of it; it uses tables instead of trees now.
+
+## Films, calls and system calls in the independent engine (24 Dec 2026)
+
+**VP9** (decoded on the processor, one thread; films made with libvpx, 90 pictures each; milliseconds a picture, three runs, other work on the machine):
+
+| Film | Before | Now (`video/pixels.h`: eight samples at a time) |
+|---|---|---|
+| 1280x720, 6 Mbit/s | 8.7 to 11.4 | 5.8 to 7.0 |
+| 1920x1080, 10 Mbit/s | 17.1 to 24.3 | 11.7 to 14.2 |
+
+Instructions for the 720p film: 7.32 thousand million before, 4.49 now. The output is libvpx's, bit for bit, for four films (two of them also with the ARM64 code, emulated) and the
+five in `tests/data/video`.
+
+**The recompiler on what games do** (`jit_bench`, million guest instructions a second): calls that save registers 1,117, calls through tables 1,004, a lock taken and given
+back with exclusives 434. **System calls** (`nexus_run --jit --core-threads`): a yield 0.55 to 0.63 us, signal and reset of an event 0.75 to 1.0, a service call on a domain object 1.2 to 1.9,
+two threads waking each other 2.7 to 3.6 there and back on one core and 38 on two (2 host processors: the engine does not spin there).

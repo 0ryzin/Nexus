@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // VP9 decoding. Original NEXUS code; see vp9.h.
 #include "video/vp9.h"
+#include "video/pixels.h"
 
 #include <algorithm>
 #include <array>
@@ -950,6 +951,16 @@ void Decoder::PredictIntra(int plane, int x4, int y4, int tx, int mode, int w4) 
 
 // ---- inter prediction ----
 
+namespace {
+// A row of `w` samples through one filter; false: not in this width (the plain loop does it).
+inline bool TapsRow(const u8* s, ptrdiff_t step, const i16* f, u8* o, int w, bool average) {
+    if (!pixels::kFast || (w != 4 && w % 8)) return false;
+    if (w == 4) { pixels::Taps<4>(s, step, f, o, average); return true; }
+    for (int i = 0; i < w; i += 8) pixels::Taps<8>(s + i, step, f, o + i, average);
+    return true;
+}
+} // namespace
+
 void Decoder::PredictInterBlock(int plane, int x, int y, int w, int h, int bw, int bh, Mv mv, const Vp9Picture& ref, bool average, int filter) {
     const int ss = plane ? 1 : 0, sh = plane ? 2 : 3;
     const int width = static_cast<int>((ref.width + static_cast<u32>(ss)) >> ss), height = static_cast<int>((ref.height + static_cast<u32>(ss)) >> ss);
@@ -1003,7 +1014,7 @@ void Decoder::PredictInterBlock(int plane, int x, int y, int w, int h, int bw, i
         }
         const i16* f = k + fx * 8;
         for (int j = 0; j < h; ++j, s += ss_, d += st)
-            for (int i = 0; i < w; ++i) store(d + i, ClipU8((s[i - 3] * f[0] + s[i - 2] * f[1] + s[i - 1] * f[2] + s[i] * f[3] + s[i + 1] * f[4] + s[i + 2] * f[5] + s[i + 3] * f[6] + s[i + 4] * f[7] + 64) >> 7));
+            if (!TapsRow(s - 3, 1, f, d, w, average)) for (int i = 0; i < w; ++i) store(d + i, ClipU8((s[i - 3] * f[0] + s[i - 2] * f[1] + s[i - 1] * f[2] + s[i] * f[3] + s[i + 1] * f[4] + s[i + 2] * f[5] + s[i + 3] * f[6] + s[i + 4] * f[7] + 64) >> 7));
         return;
     }
     alignas(16) u8 mid[(64 * 2 + 16) * 64];
@@ -1015,7 +1026,7 @@ void Decoder::PredictInterBlock(int plane, int x, int y, int w, int h, int bw, i
             u8* o = mid + j * 64;
             if (xs == 16) {
                 const i16* f = k + fx * 8;
-                for (int i = 0; i < w; ++i) o[i] = ClipU8((r[i - 3] * f[0] + r[i - 2] * f[1] + r[i - 1] * f[2] + r[i] * f[3] + r[i + 1] * f[4] + r[i + 2] * f[5] + r[i + 3] * f[6] + r[i + 4] * f[7] + 64) >> 7);
+                if (!TapsRow(r - 3, 1, f, o, w, false)) for (int i = 0; i < w; ++i) o[i] = ClipU8((r[i - 3] * f[0] + r[i - 2] * f[1] + r[i - 1] * f[2] + r[i] * f[3] + r[i + 1] * f[4] + r[i + 2] * f[5] + r[i + 3] * f[6] + r[i + 4] * f[7] + 64) >> 7);
             } else
                 for (int i = 0, at = fx; i < w; ++i, at += xs) {
                     const u8* q = r + (at >> 4) - 3;
@@ -1031,7 +1042,7 @@ void Decoder::PredictInterBlock(int plane, int x, int y, int w, int h, int bw, i
     for (int j = 0, at = fy; j < h; ++j, at += ys, d += st) {
         const u8* q = m + static_cast<size_t>(at >> 4) * ms;
         const i16* f = k + (at & 15) * 8;
-        for (int i = 0; i < w; ++i) store(d + i, ClipU8((q[i] * f[0] + q[ms + i] * f[1] + q[2 * ms + i] * f[2] + q[3 * ms + i] * f[3] + q[4 * ms + i] * f[4] + q[5 * ms + i] * f[5] + q[6 * ms + i] * f[6] + q[7 * ms + i] * f[7] + 64) >> 7));
+        if (!TapsRow(q, static_cast<ptrdiff_t>(ms), f, d, w, average)) for (int i = 0; i < w; ++i) store(d + i, ClipU8((q[i] * f[0] + q[ms + i] * f[1] + q[2 * ms + i] * f[2] + q[3 * ms + i] * f[3] + q[4 * ms + i] * f[4] + q[5 * ms + i] * f[5] + q[6 * ms + i] * f[6] + q[7 * ms + i] * f[7] + 64) >> 7));
     }
 }
 
@@ -1133,6 +1144,7 @@ void Decoder::FilterPlane(int plane, int row, int col) { // one block of 64x64
         int limit = lvl >> ((sharp > 0) + (sharp > 4));
         if (sharp > 0) limit = std::min(limit, 9 - sharp);
         limit = std::max(limit, 1);
+        if (pixels::kFast) { pixels::Edge(p, across, along, size, limit, 2 * (lvl + 2) + limit, lvl >> 4); return; }
         for (int k = 0; k < 8; ++k) FilterLine(p + k * along, across, size, limit, 2 * (lvl + 2) + limit, lvl >> 4);
     };
     const int ys = (rows + ss) >> ss, xs = (cols + ss) >> ss;

@@ -52,6 +52,63 @@ W = {
 4:  add x4, x4, #1
     ret
 """,
+"calls": """
+    mov sp, x22
+    add sp, sp, #2048
+1:  mov x0, x20
+    bl 2f
+    add x19, x19, x0
+    subs x20, x20, #1
+    b.ne 1b
+    brk #0
+2:  stp x29, x30, [sp, #-32]!
+    mov x29, sp
+    str x19, [sp, #16]
+    mov x19, x0
+    bl 3f
+    add x0, x0, x19
+    bl 3f
+    ldr x19, [sp, #16]
+    ldp x29, x30, [sp], #32
+    ret
+3:  eor x0, x0, x0, lsr #7
+    add x0, x0, #3
+    ret
+""",
+"virtual": """
+    adr x9, 4f
+    adr x10, 5f
+    adr x11, 6f
+    stp x9, x10, [x22]
+    stp x11, x9, [x22, #16]
+1:  and x3, x20, #3
+    ldr x8, [x22, x3, lsl #3]
+    blr x8
+    subs x20, x20, #1
+    b.ne 1b
+    brk #0
+4:  add x0, x0, #1
+    ret
+5:  eor x0, x0, x20
+    ret
+6:  sub x0, x0, #7
+    ret
+""",
+"locks": """
+    add x4, x22, #64
+    mov w6, #1
+1:  ldaxr w0, [x4]
+    cbnz w0, 1b
+    stxr w1, w6, [x4]
+    cbnz w1, 1b
+    ldr x2, [x22, #128]
+    add x2, x2, #1
+    str x2, [x22, #128]
+    stlr wzr, [x4]
+    subs x20, x20, #1
+    b.ne 1b
+    brk #0
+""",
 "fp_mixed": """
 1:  fadd d0, d0, d1
     fmul d2, d0, d1
