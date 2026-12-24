@@ -69,6 +69,7 @@ VkFormat VertexAttributeFormat(u32 a) {
     // the packed names (highest bits first) of layouts that are also there as bytes; X8 is read as it is (Lichii does the same)
     if (widths == 0x2F || widths == 0x33) widths = 0x0A;
     else if (widths == 0x32) widths = 0x18;
+    else if (widths == 0x34) widths = 0x1D; // A8, as R8 (Lichii does the same; not confirmed on hardware)
     const u32 type = (a >> 27) & 7;
     // NUMERICAL_TYPE: 1 SNORM, 2 UNORM, 3 SINT, 4 UINT, 5 USCALED, 6 SSCALED, 7 FLOAT
     auto pick = [type](VkFormat snorm, VkFormat unorm, VkFormat sint, VkFormat uint, VkFormat uscaled,
@@ -110,7 +111,6 @@ VkFormat VertexAttributeFormat(u32 a) {
                            VK_FORMAT_A2B10G10R10_SINT_PACK32, VK_FORMAT_A2B10G10R10_UINT_PACK32,
                            VK_FORMAT_A2B10G10R10_USCALED_PACK32, VK_FORMAT_A2B10G10R10_SSCALED_PACK32, U);
     case 0x31: return type == 7 ? VK_FORMAT_B10G11R11_UFLOAT_PACK32 : U;
-    // Not mapped: A8 0x34 (which component it is, is not confirmed).
     default: return U;
     }
 }

@@ -386,6 +386,8 @@ static nvioctl_fence Kick(u32 fd, u32 ctrl, u32 handle, u64 mem, u32 offset, u32
 static void VideoEngines(u32 map_fd) {
     u32 vic = 0, dec = 0, ctrl = 0, sync_vic = 0, sync_dec = 0, h = 0, rate = 0;
     CHECK(nvOpen(&vic, "/dev/nvhost-vic") == 0 && nvOpen(&dec, "/dev/nvhost-nvdec") == 0 && nvOpen(&ctrl, "/dev/nvhost-ctrl") == 0, "open the video engines");
+    u32 jpg = 0, sync_jpg = 0;
+    CHECK(nvOpen(&jpg, "/dev/nvhost-nvjpg") == 0 && nvioctlChannel_SetNvmapFd(jpg, map_fd) == 0 && nvioctlChannel_GetSyncpt(jpg, 0, &sync_jpg) == 0 && sync_jpg && nvClose(jpg) == 0, "the JPEG unit can be opened");
     CHECK(nvioctlChannel_SetNvmapFd(vic, map_fd) == 0 && nvioctlChannel_SetNvmapFd(dec, map_fd) == 0, "SET_NVMAP_FD");
     CHECK(nvioctlChannel_GetSyncpt(vic, 0, &sync_vic) == 0 && nvioctlChannel_GetSyncpt(dec, 0, &sync_dec) == 0 && sync_vic && sync_dec && sync_vic != sync_dec, "each has a syncpoint of its own");
     CHECK(nvioctlChannel_SetModuleClockRate(dec, 0x75, 998400) == 0 && nvioctlChannel_GetModuleClockRate(dec, 0x75, &rate) == 0 && rate == 998400, "clock rate");

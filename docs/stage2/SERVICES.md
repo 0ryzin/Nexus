@@ -53,7 +53,7 @@ programs, libnx's and devkitPro's examples. It does not say that a game works.
 | **Full** | `sm:`, `csrng`, `fsp-srv` as games use it, `apm`, `lm`, `pl:u/s`, `ldr:ro`, `ro:1`, `mm:u`, `audout:u`, `time:u/a/s`, `aoc:u`, `vi:m/s/u`, `appletOE`'s application side, `acc:u0/u1` without a linked account, `mii:e/u`, `hwopus` but SetContext, `ectx:*`, `psm`, `ts`, `arp:r` |
 | **Partial** | `hid` (see its section; nothing on the Joy-Con's rail), `audren:u` (no manual rendering), `nvdrv` (no JPEG unit; H.264 and VP9 only), `set` (no keyboard tables), `set:sys` (what games ask), `caps:*` (pictures are written, lists are empty), `pdm:qry` (totals, no single events), `jit:u`, library applets (keyboard, error, player choice, controllers, web page, Mii editor; others are gaps) |
 | **There, but answers that there is nothing** | network (`nifm`, `bsd`, `sfdnsres`, `nsd`, `ssl`: airplane mode), `friend`, `prepo`, `bcat`, `ldn:u`, `pctl`, `npns:u`, `ngct:u`, `ngc:u`, `nfc`, `nfp` (no reader), `irs`, `hidbus`, `audin:u`, `btm:u`, `notif:a`, `erpt:c` |
-| **Missing** | `ns:*`, `lp2p:*`, `ec`, `/dev/nvhost-nvjpg`; system calls for a program's own ports and sessions (0x40 to 0x44, 0x70 to 0x72) and 0x23; everything of the Switch 2 (`nx2:*`) |
+| **Missing** | `ns:*`, `lp2p:*`, `ec`; system calls for a program's own ports and sessions (0x40 to 0x44, 0x70 to 0x72) and 0x23; everything of the Switch 2 (`nx2:*`) |
 
 Known limitations of all: 32-bit games run on an interpreter; timing is the host's; and see each section. When a game asks for something that is missing, it
 stops with its name, or goes on with an error if the user chose so; both are in `independent/reports`.
@@ -173,7 +173,7 @@ connected and nothing is pressed. Touch, mouse, keyboard and debug pad stay empt
 | `mii:u`, `mii:e` | list, random and ready-made characters, and all their other forms: packed, as stored, and those of the 3DS and Wii U (since 23 Dec 2026; the editor's commands are refused as on a console) | test_services.c |
 | `irs` | every camera reports "unsupported": no controller NEXUS offers has one | test_services.c |
 | `/dev/nvhost-nvdec`, `/dev/nvhost-vic` | films in games: H.264 and VP9, scaling and conversion (VIDEO.md); interlaced films, H.265 and VP8 are reported and not shown | test_video, test_nv.c |
-| `/dev/nvhost-nvjpg` | JPEG by hardware, rare | missing |
+| `/dev/nvhost-nvjpg` | JPEG by hardware, rare | can be opened and its fences are reached (24 Dec 2026); what it is given is not decoded, and told |
 | `pdm:qry`, and `am` 110/111 | what was played, for how long and how often, on this engine only (`play_log.cpp`, `independent/play_log.txt`; since 23 Dec 2026). The lists of single events (0, 8 to 12) are gaps | test_services.c |
 | `ns:*`, `lp2p:*`, `ec` | rare in games | missing |
 | `jit:u` | games that translate another machine's code (*Super Mario 3D All-Stars* is known to): the game's plug-in runs on the interpreter, apart from the game (`jit_service.cpp`; since 23 Dec 2026). Not tried with a game's plug-in; its certificate is not checked | test_services.c, guest/jit_plugin.c |

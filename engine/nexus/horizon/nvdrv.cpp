@@ -893,10 +893,10 @@ private:
         else if (path == "/dev/nvhost-ctrl") d = std::make_shared<Ctrl>(s_);
         else if (path == "/dev/nvhost-ctrl-gpu") d = std::make_shared<CtrlGpu>(s_);
         else if (path == "/dev/nvhost-gpu") d = std::make_shared<ChannelDevice>(s_);
-        else if (path == "/dev/nvhost-nvdec" || path == "/dev/nvhost-vic") {
+        else if (path == "/dev/nvhost-nvdec" || path == "/dev/nvhost-vic" || path == "/dev/nvhost-nvjpg") { // (nvjpg: opened by some games; its work is told, not done)
             VideoEngines(c.kernel);
             const bool vic = path == "/dev/nvhost-vic";
-            d = std::make_shared<VideoChannel>(s_, vic ? "/dev/nvhost-vic" : "/dev/nvhost-nvdec", vic ? 0x5D : 0xF0);
+            d = path == "/dev/nvhost-nvjpg" ? std::make_shared<VideoChannel>(s_, "/dev/nvhost-nvjpg", 0xC0) : std::make_shared<VideoChannel>(s_, vic ? "/dev/nvhost-vic" : "/dev/nvhost-nvdec", vic ? 0x5D : 0xF0);
         } else if (path == "/dev/nvhost-as-gpu") {
             auto as = std::make_shared<AsGpu>(s_);
             as->find_channel = [this](u32 fd) -> ChannelDevice* {

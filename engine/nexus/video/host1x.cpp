@@ -131,7 +131,7 @@ void Host1x::WaitSyncpoint(u32 id, u32 threshold) {
 // (offset, mask of registers), 4 IMM (offset, 16 bits of data).
 void Host1x::Run(const Job& job) {
     // (a job uses the engine of its channel only: the other one's thread may be at work)
-    constexpr u32 kHost = 0x01, kVic = 0x5D, kNvdec = 0xF0;
+    constexpr u32 kHost = 0x01, kVic = 0x5D, kNvdec = 0xF0, kNvjpg = 0xC0;
     u32 cls = job.cls, method = 0, payload = 0;
     std::map<u32, u32> seen; // increments that the commands themselves made
     const auto increment = [&](u32 id) {
@@ -153,6 +153,10 @@ void Host1x::Run(const Job& job) {
                 return e.Method(method * 4, v);
             }
             if (reg == 0x20 / 4 || reg == 0x0C / 4 || reg == 0x28 / 4 || reg == 0x7C / 4) return; // context switches, interrupts
+        } else if (cls == job.cls && cls == kNvjpg) { // fences are kept, nothing is decoded
+            if (reg == 0) return increment(v & 0xFF);
+            if (report) report("the JPEG unit (/dev/nvhost-nvjpg): the pictures it was given are not decoded");
+            return;
         }
         if (report) report("host1x class " + std::to_string(cls) + " register " + std::to_string(reg));
     };
