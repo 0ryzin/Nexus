@@ -122,6 +122,22 @@ ServicePtr MakePl(const std::string& name, std::shared_ptr<Fonts> f) {
     s->On(2, one([](const Fonts::Place& p) { return p.size; }));
     s->On(3, one([](const Fonts::Place& p) { return p.offset; }));
     s->On(4, [f](CmifContext& c) { f->Load(); c.out_copy.push_back(f->memory); return kReplied; }); // GetSharedMemoryNativeHandle
+    s->On(2000, [f](CmifContext& c) { // (Switch 2) GetBuiltInFontSharedMemory -> its size, the memory: here the same as 4's
+        if (!f->Load()) return c.Gap(kNone);
+        c.out_copy.push_back(f->memory);
+        c.Out<u32>(static_cast<u32>(f->memory->block->size()));
+        return kReplied;
+    });
+    s->On(2010, [f](CmifContext& c) { // (Switch 2) GetBuiltInFontData {u8 type, u8} -> is there one, flags, offset, size
+        u8 type = 0;
+        c.In(0, type);
+        const bool found = type < kFontTypes && f->Load();
+        c.Out<u32>(found);
+        c.Out<u32>(0);
+        c.Out<u32>(found ? f->place[type].offset : 0);
+        c.Out<u32>(found ? f->place[type].size : 0);
+        return kReplied;
+    });
     auto ordered = [f](CmifContext& c) { // GetSharedFontInOrderOfPriority(u64 language) -> u8 loaded, s32 count; types, offsets, sizes
         u64 lang = 0;
         c.In(0, lang);
@@ -438,6 +454,8 @@ ServicePtr MakeErpt() {
     return s;
 }
 } // namespace
+
+std::shared_ptr<kernel::ServiceObject> MakeAudinManager() { return MakeAudin(); }
 
 void RegisterContentServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg) {
     k.RegisterService("aoc:u", [cfg] { return MakeAoc(cfg); });

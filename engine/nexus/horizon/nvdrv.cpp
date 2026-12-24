@@ -464,7 +464,7 @@ public:
             if (as_->initialized()) return NvAlreadyAllocated;
             const u32 w0 = io.Get<u32>(0), w2 = io.Get<u32>(8);
             auto valid = [](u32 v) { return v == 0x10000 || v == 0x20000; };
-            u32 big = valid(w0) ? w0 : (w0 <= 1 && (valid(w2) || w2 == 0)) ? w2 : ~0u;
+            u32 big = valid(w0) ? w0 : ((w0 <= 1 || io.c.client.switch2) && (valid(w2) || w2 == 0)) ? w2 : ~0u;
             if (big == ~0u) return NvBadValue;
             if (big == 0) big = 0x20000;
             u64 start = io.Get<u64>(0x10), end = io.Get<u64>(0x18), split = io.Get<u64>(0x20);
@@ -912,10 +912,13 @@ public:
                 else k->Notice(what);
             };
             s_->gpu->on_unknown = tell;
-            if (k->keep_going()) s_->gpu->on_refusal = [tell, last = std::string()](const std::string& what) mutable { // (often the same one, draw after draw)
+            // (for a Switch 2 game always: that support is young, and one draw left out - and named in the report - says more than a stop)
+            if (k->keep_going() || c.client.switch2) s_->gpu->on_refusal = [tell, last = std::string()](const std::string& what) mutable { // (often the same one, draw after draw)
                 if (last != what) tell(last = what);
                 return true;
             };
+            if (!s_->thread && c.client.switch2) // (with a thread of its own the GPU looks itself)
+                k->AddHostTimer(1920, [w, k] { if (const auto s = w.lock(); s && s->gpu->polls()) if (std::string gap; !s->gpu->Run(gap)) k->Notice(gap); });
             if (s_->thread) {
                 s_->gpu->StartThread([k](std::function<void()> f) { k->Post(std::move(f)); }, [k](bool on) { k->host_work += on ? 1 : -1; });
                 k->AtShutdown([g = s_->gpu] { g->StopThread(); });
@@ -983,8 +986,8 @@ private:
         std::vector<u8> b;
         if (!c.ReadInBuffer(0, b, true)) return c.Gap("nvdrv Open: the path buffer is not readable");
         const std::string path(reinterpret_cast<const char*>(b.data()), strnlen(reinterpret_cast<const char*>(b.data()), b.size()));
-        // switchbrew documents no result for Open before Initialize, so NEXUS reports it.
-        if (!s_->initialized) return c.Gap("nvdrv Open(\"" + path + "\") before Initialize");
+        // switchbrew documents no result for Open before Initialize, so NEXUS reports it. (The Switch 2 hands the session out ready.)
+        if (!s_->initialized && !c.client.switch2) return c.Gap("nvdrv Open(\"" + path + "\") before Initialize");
         DevicePtr d;
         if (path == "/dev/nvmap") d = std::make_shared<NvMap>(s_);
         else if (path == "/dev/nvhost-ctrl") d = std::make_shared<Ctrl>(s_);

@@ -3,13 +3,17 @@
 // in the table are NEXUS gaps (the client stops with the service and command named). Original
 // NEXUS code.
 #pragma once
+#include <array>
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 
 #include "kernel/event.h"
 #include "kernel/ipc.h"
+#include "kernel/kernel.h"
+#include "kernel/process.h"
 
 namespace nexus::horizon {
 
@@ -25,6 +29,7 @@ public:
         auto it = table_.find(c.command);
         return it == table_.end() ? HandlerStatus::NotImplemented : it->second(c);
     }
+    bool Has(u32 cmd) const { return table_.count(cmd) != 0; }
     TableService& On(u32 cmd, Fn f) { table_[cmd] = std::move(f); return *this; }
 
 private:
@@ -43,6 +48,17 @@ inline TableService::Fn Opens(std::function<std::shared_ptr<kernel::ServiceObjec
 // A command that returns a copy handle to `ev` (the readable side of a kernel event).
 inline TableService::Fn GivesEvent(std::shared_ptr<kernel::ReadableEvent> ev) {
     return [ev](CmifContext& c) { c.out_copy.push_back(ev); return kReplied; };
+}
+
+// A command of the Switch 2's version of a service whose purpose nobody has published; the production engine answers it with
+// zeros and games go on. So here: zeros, and its name in the report.
+inline TableService::Fn UnknownForSwitch2(std::string service) {
+    return [service = std::move(service), told = std::make_shared<std::set<u32>>()](CmifContext& c) {
+        if (!c.client.switch2) return HandlerStatus::NotImplemented;
+        if (told->insert(c.command).second) c.kernel.Notice(service + " command " + std::to_string(c.command) + " (Switch 2) is acknowledged; what it does is not known");
+        c.Out(std::array<u64, 4>{});
+        return kReplied;
+    };
 }
 
 } // namespace nexus::horizon

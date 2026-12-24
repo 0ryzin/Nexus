@@ -132,7 +132,12 @@ bool Gpu::Yield() {
 void Gpu::Work() {
     std::unique_lock<std::mutex> l(queue_lock_);
     for (;;) {
-        wake_.wait(l, [this] { return stop_ || ((!queue_.empty() || again_) && !interrupt_.load()); });
+        const auto ready = [this] { return stop_ || ((!queue_.empty() || again_) && !interrupt_.load()); };
+        if (!polls_) wake_.wait(l, ready);
+        else if (!wake_.wait_for(l, std::chrono::microseconds(100), ready)) { // a word that the CPU writes: nobody tells
+            if (interrupt_.load()) continue;
+            if (idle_) { idle_ = false; if (busy_) busy_(true); }
+        }
         if (stop_) return;
         again_ = false;
         Queued q;

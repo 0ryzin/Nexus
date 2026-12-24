@@ -23,6 +23,7 @@ struct Base {
 };
 constexpr Base kNone{Base::None, 0, 0};
 constexpr u32 kImageSlot = 0x100; // slots from here: storage image records
+constexpr u32 kDescriptor = GlobalBases::kDescriptor;
 constexpr u32 kExprSlot = 0x10000; // this slot: `offset` numbers an expression of several words (Tracer::exprs)
 
 Base Meet(const Base& a, const Base& b) {
@@ -101,7 +102,7 @@ public:
             if ((in.imm & 15) <= ir::ImgAddrHi && !exact_) r = Base{Base::Known, kImageSlot + (in.imm >> 4), 4 * (in.imm & 15)};
             break;
         case Opcode::Or: case Opcode::And: case Opcode::Shl: case Opcode::ShrU: {
-            if (!exact_) break;
+            if (!exact_) { r = Descriptor(in); break; }
             const Base a = Of(in.args[0]), b = Of(in.args[1]);
             if (a.kind == Base::Top || b.kind == Base::Top) { r = Base{}; break; }
             ir::HandleExpr x, y;
@@ -183,6 +184,26 @@ public:
     }
 
 private:
+    // The address in an Ampere constant buffer descriptor (two words, bits 44:0 address / 16), as the translator
+    // takes it out: low << 4, and (high & 0x1FFF) << 4 | low >> 28.
+    Base Descriptor(const ir::Inst& in) {
+        const auto arg = [&](const ir::Inst& i, u32 k) -> const ir::Inst& { return p_.insts[i.args[k]]; };
+        const auto imm = [&](const ir::Inst& i, u32 v) { return arg(i, 1).op == Opcode::Imm && arg(i, 1).imm == v; };
+        const auto word = [&](u32 v) { const Base b = Of(v); return b.kind == Base::Known && b.slot >= kDescriptor ? kNone : b; };
+        if (in.op == Opcode::Shl && imm(in, 4)) {
+            if (arg(in, 0).op == Opcode::And) return kNone;
+            Base b = word(in.args[0]);
+            if (b.kind == Base::Known) b.slot += kDescriptor;
+            return b;
+        }
+        if (in.op != Opcode::Or) return kNone;
+        const ir::Inst &up = arg(in, 0), &down = arg(in, 1);
+        if (up.op != Opcode::Shl || !imm(up, 4) || arg(up, 0).op != Opcode::And || !imm(arg(up, 0), 0x1FFF) || down.op != Opcode::ShrU || !imm(down, 28)) return kNone;
+        const Base hi = word(arg(up, 0).args[0]), lo = word(down.args[0]);
+        if (hi.kind == Base::Top || lo.kind == Base::Top) return Base{};
+        if (hi.kind != Base::Known || lo.kind != Base::Known || hi.slot != lo.slot || hi.offset != lo.offset + 4) return kNone;
+        return Base{Base::Known, hi.slot + kDescriptor, hi.offset};
+    }
     // Any value as a multiple of something plus a constant (at worst a multiple of 1).
     Base AsMultiple(const Base& b) const {
         if (b.kind == Base::Top || b.kind == Base::Multiple) return b;

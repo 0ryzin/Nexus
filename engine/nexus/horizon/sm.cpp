@@ -63,6 +63,8 @@ u64 ViCreateManagedLayer(const std::shared_ptr<void>& state);
 std::shared_ptr<kernel::ServiceObject> MakeVi(const std::string& name, std::shared_ptr<void> state);
 std::shared_ptr<kernel::ServiceObject> MakeAudout(std::shared_ptr<HostConfig> cfg); // audout.cpp
 std::shared_ptr<kernel::ServiceObject> MakeAudren(std::shared_ptr<HostConfig> cfg); // audren.cpp
+std::shared_ptr<kernel::ServiceObject> MakeAudinManager(); // content_services.cpp
+void RegisterSwitch2Audio(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg, std::function<std::shared_ptr<kernel::ServiceObject>(const char*)> manager); // nx2_audio.cpp
 std::shared_ptr<kernel::ServiceObject> MakeHwopus();                                // hwopus.cpp
 std::shared_ptr<kernel::ServiceObject> MakeMii(bool system, std::shared_ptr<HostConfig> cfg); // mii_irs.cpp
 std::shared_ptr<kernel::ServiceObject> MakeIrs();
@@ -94,6 +96,9 @@ void RegisterServices(kernel::Kernel& k, std::shared_ptr<HostConfig> cfg) {
     k.RegisterService("audout:u", [cfg] { return MakeAudout(cfg); });
     auto audren = MakeAudren(cfg); // the output devices' volumes are shared by every session
     k.RegisterService("audren:u", [audren] { return audren; });
+    RegisterSwitch2Audio(k, cfg, [cfg, audren](const char* name) -> std::shared_ptr<kernel::ServiceObject> {
+        return !std::strcmp(name, "audren:u") ? audren : !std::strcmp(name, "audout:u") ? MakeAudout(cfg) : MakeAudinManager();
+    });
     k.RegisterService("hwopus", [] { return MakeHwopus(); });
     k.RegisterService("mii:u", [cfg] { return MakeMii(false, cfg); });
     k.RegisterService("mii:e", [cfg] { return MakeMii(true, cfg); });

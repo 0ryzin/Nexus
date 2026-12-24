@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The Switch 2's engine classes end to end: pushbuffers for the 0xC797 (3D), 0xC7C0 (compute) and 0xC7B5 (copy) classes and
+// the 0xC56F channel's own methods, Turing macros, and Ampere programs that the Vulkan renderer draws and launches. The
+// test reads guest memory back and compares it with what must be there. Exits 77 (skipped) without a Vulkan device.
+// On lavapipe, a software rasteriser: a pass says nothing about GPU hardware, nor about a game.
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+#include "ampere_asm.h"
+#include "gpu/block_linear.h"
+#include "gpu/gpu.h"
+#include "gpu/vk/renderer.h"
+#include "shader_programs.h"
+#include "tic_tsc.h"
+
+using namespace nexus;
+using namespace nexus::gpu;
+namespace a = ampere_asm;
+
+static int checks, failures;
+#define CHECK(c, ...) do { ++checks; if (!(c)) { ++failures; std::printf("FAIL " __VA_ARGS__); std::printf("\n"); } } while (0)
+
+namespace {
+constexpr u64 kCpu = 0x10000000, kSize = 0x100000, kGpu = 0x100000000;
+constexpr u64 kPrograms = kGpu + 0x80000, kVerts = kGpu + 0xA0000, kCbuf = kGpu + 0xC0000, kTarget = kGpu + 0xD0000;
+constexpr u64 kTicPool = kGpu + 0xE0000, kTscPool = kGpu + 0xE1000, kTexture = kGpu + 0xE4000, kQmd = kGpu + 0xF0000, kBuf = kGpu + 0xF8000;
+constexpr u32 kW = 64, kH = 32;
+u32 Fb(float f) { return std::bit_cast<u32>(f); }
+
+struct Rig {
+    std::shared_ptr<GuestMemory> mem = std::make_shared<FlatMemory>(kCpu, kSize);
+    Gpu gpu;
+    Channel ch;
+    u64 pb = kGpu, start = kGpu;
+    std::vector<GpfifoEntry> entries;
+    explicit Rig(Renderer* r) {
+        auto as = std::make_shared<AddressSpace>();
+        as->Configure(0x20000, 0x1000000, 0x100000000, 1ull << 40);
+        as->Reserve(kSize, 0x20000, 0, true, kGpu);
+        as->Map(mem, kCpu, kSize, 0x20000, 0, true, kGpu);
+        ch.address_space = as;
+        ch.ampere = true;
+        ch.classes = {0xC797, 0xC7C0, 0xC7B5, 0xC56F};
+        gpu.AddChannel(&ch);
+        gpu.clock_ns = [] { return u64{1}; };
+        gpu.renderer = r;
+        Inc(0, 0, {0xC797}); Inc(1, 0, {0xC7C0}); Inc(4, 0, {0xC7B5});
+    }
+    void W(u32 w) { mem->Write(kCpu + (pb - kGpu), &w, 4); pb += 4; }
+    void Inc(u32 sub, u32 m, std::initializer_list<u32> d) { W((1u << 29) | (u32(d.size()) << 16) | (sub << 13) | (m / 4)); for (u32 v : d) W(v); }
+    void NonInc(u32 sub, u32 m, const std::vector<u32>& d) { W((3u << 29) | (u32(d.size()) << 16) | (sub << 13) | (m / 4)); for (u32 v : d) W(v); }
+    void Entry() { // what follows is another entry
+        GpfifoEntry e;
+        e.raw = (start & 0xFFFFFFFC) | (((start >> 32) & 0xFF) << 32) | (u64{(pb - start) / 4} << 42);
+        entries.push_back(e);
+        start = pb;
+    }
+    bool Submit(std::string& gap) {
+        Entry();
+        std::vector<GpfifoEntry> v;
+        v.swap(entries);
+        gap.clear();
+        return gpu.Submit(ch, v, false, gap) && gpu.Run(gap) && gap.empty();
+    }
+    void Put(u64 at, const void* p, size_t n) { mem->Write(kCpu + (at - kGpu), p, n); }
+    void Get(u64 at, void* p, size_t n) { mem->Read(kCpu + (at - kGpu), p, n, Access::Read); }
+    u32 R32(u64 at) { u32 v = 0; Get(at, &v, 4); return v; }
+    void Program(u64 at, const shader_programs::Header* h, a::Asm& code) { // (headers are 128 bytes)
+        const std::vector<u64> w = code.Finish();
+        std::vector<u8> b(128 + w.size() * 8);
+        if (h) std::memcpy(b.data(), h->w, 80);
+        std::memcpy(b.data() + 128, w.data(), w.size() * 8);
+        Put(h ? at : at - 128, b.data(), b.size());
+    }
+    void Root(u32 table, u32 byte, const std::vector<u32>& words) { Inc(0, 0x504, {table | byte << 8}); NonInc(0, 0x508, words); }
+    // Position from attribute 0, colour from attribute 1; three vertices over the whole target; viewport, scissor, target.
+    void Setup(const float colours[3][4]) {
+        shader_programs::Header h;
+        h.Set(0, 5, 1); h.Set(5, 5, 3); h.Set(10, 4, 1);
+        h.Set(192, 4, 0xF); h.Set(196, 4, 0xF); h.Set(432, 4, 0xF); h.Set(428, 4, 0xF);
+        a::Asm vs;
+        vs << a::Ald(0, 0x80, 4) << a::Ald(4, 0x90, 4) << a::Ast(0, 0x70, 4) << a::Ast(4, 0x80, 4) << a::Exit();
+        Program(kPrograms, &h, vs);
+        Shader(1, 1, kPrograms, 0);
+        Shader(5, 5, kPrograms + 0x1000, 4);
+        const float pos[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
+        float v[3][8];
+        for (int i = 0; i < 3; ++i) {
+            v[i][0] = pos[i][0]; v[i][1] = pos[i][1]; v[i][2] = 0.5f; v[i][3] = 1.0f;
+            for (int c = 0; c < 4; ++c) v[i][4 + c] = colours[i][c];
+        }
+        Put(kVerts, v, sizeof v);
+        const u32 f32x4 = (1u << 21) | (7u << 27);
+        Inc(0, 0x1160, {f32x4, (16u << 7) | f32x4});
+        Inc(0, 0x1C00, {32u | (1u << 12), u32(kVerts >> 32), u32(kVerts)});
+        Inc(0, 0x0600, {0, sizeof v}); // SET_VERTEX_STREAM_SIZE_A, _B
+        Inc(0, 0x192C, {1}); Inc(0, 0x193C, {1}); Inc(0, 0x0D7C, {1});
+        Inc(0, 0x0A00, {Fb(kW / 2.0f), Fb(kH / 2.0f), Fb(1.0f), Fb(kW / 2.0f), Fb(kH / 2.0f), Fb(0.0f)});
+        Inc(0, 0x0FF4, {kW << 16, kH << 16});
+        Inc(0, 0x121C, {1});
+        Inc(0, 0x0800, {u32(kTarget >> 32), u32(kTarget), kW * 4, kH, 0xD5, 1u << 12});
+    }
+    void Shader(u32 j, u32 type, u64 at, u32 group) { Inc(0, 0x2000 + j * 64, {1u | type << 4}); Inc(0, 0x2010 + j * 64, {group, u32(at >> 32), u32(at)}); }
+    void Draw() { Inc(0, 0x260, {4}); Inc(0, 0x270, {0, 3}); } // SET_DRAW_CONTROL_A: triangles; DRAW_VERTEX_ARRAY_BEGIN_END_A, _B
+};
+shader_programs::Header PixelHeader() {
+    shader_programs::Header h;
+    h.Set(0, 5, 2); h.Set(5, 5, 3); h.Set(10, 4, 5);
+    for (u32 c = 0; c < 4; ++c) h.Set(192 + 2 * c, 2, 2);
+    h.Set(576, 4, 0xF);
+    return h;
+}
+u64 Descriptor(u64 at, u32 bytes) { return at >> 4 | u64{bytes >> 4} << 45; }
+a::I Uldc(u32 rd, u32 slot, u32 offset, bool two) { return a::Raw(0xAB9).F(16, 6, rd).F(38, 16, offset).F(54, 5, slot).F(73, 3, two ? 5 : 4); }
+a::S InDescriptor(a::I& i, u32 ur, u32 offset) { i.F(91, 1, 1).F(32, 6, ur).F(38, 16, offset); return {}; }
+// FMUL rd = ra * cx[ur][offset]
+a::I FmulCx(u32 rd, u32 ra, u32 ur, u32 offset) { a::I i = a::Raw(0x20).F(16, 8, rd).F(24, 8, ra).F(84, 3, 4).F(9, 3, 5); InDescriptor(i, ur, offset); return i; }
+
+// The macro language: instructions of 96 bits, most significant word first (as mme_turing.h reads them).
+struct Mme {
+    u32 w[3] = {};
+    Mme& F(u32 at, u32 n, u32 v) { for (u32 k = 0; k < n; ++k) if (v >> k & 1) w[(at + k) / 32] |= 1u << ((at + k) % 32); return *this; }
+    // lane: op, dst, src0, src1
+    Mme& Alu(u32 lane, u32 op, u32 dst, u32 s0, u32 s1) { const u32 b = lane ? 46 : 10; return F(b, 5, op).F(b + 5, 5, dst).F(b + 10, 5, s0).F(b + 15, 5, s1); }
+    Mme& Imm(u32 lane, u32 v) { return F(lane ? 66 : 30, 16, v); }
+    Mme& Out(u32 lane, u32 method, u32 emit) { const u32 b = lane ? 89 : 82; return F(b, 3, method).F(b + 3, 4, emit); }
+    static Mme New() { Mme m; m.Alu(0, 0, 24, 24, 24).Alu(1, 0, 24, 24, 24); m.F(5, 5, 24); return m; }
+};
+} // namespace
+
+int main() {
+    std::string why, gap;
+    auto dev = vk::Device::Create({}, why);
+    if (!dev) { std::printf("skipped: no Vulkan device (%s)\n", why.c_str()); return 77; }
+    std::printf("device: %s\n", dev->caps().device_name.c_str());
+    vk::VulkanRenderer renderer(*dev);
+    renderer.sampler_limit = 4;
+    const float colours[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+    const auto expected = [&](u32 x, u32 y, float out[3]) {
+        const float nx = (x + 0.5f - kW / 2.0f) / (kW / 2.0f), ny = (y + 0.5f - kH / 2.0f) / (kH / 2.0f);
+        const float b1 = (nx + 1) / 4, b2 = (ny + 1) / 4, b0 = 1 - b1 - b2;
+        for (int k = 0; k < 3; ++k) out[k] = b0 * colours[0][k] + b1 * colours[1][k] + b2 * colours[2][k];
+    };
+    const auto compare = [&](Rig& r, const float scale[4], const char* what) {
+        std::vector<u8> px(kW * kH * 4);
+        r.Get(kTarget, px.data(), px.size());
+        int bad = 0;
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) {
+                float e[3];
+                expected(x, y, e);
+                const u8* p = &px[(y * kW + x) * 4];
+                for (int k = 0; k < 3; ++k) bad += std::fabs(p[k] - e[k] * scale[k] * 255.0f) > 1.01f;
+                bad += std::fabs(p[3] - scale[3] * 255.0f) > 0.51f;
+            }
+        CHECK(!bad, "%s: %d components differ (first pixel %02x%02x%02x%02x)", what, bad, px[0], px[1], px[2], px[3]);
+    };
+
+    // 1: a draw with programs by address and buffers by size. The pixel program reads alpha from a root table (constant
+    // buffer 24) and scales the colour by words of a buffer whose descriptor is in that table. Once by plain methods, once
+    // through a macro that takes the vertex count from its parameters, cut in two entries.
+    for (u32 round = 0; round < 3; ++round) {
+        Rig r(&renderer);
+        r.Setup(colours);
+        shader_programs::Header h = PixelHeader();
+        a::Asm ps;
+        ps << a::Ipa(0, 0x80) << a::Ipa(1, 0x84) << a::Ipa(2, 0x88) << Uldc(4, 24, 0x10, true) << FmulCx(0, 0, 4, 0) << FmulCx(1, 1, 4, 4) << FmulCx(2, 2, 4, 8) << a::Mov(3, a::cb(24, 0x20)) << a::Exit();
+        r.Program(kPrograms + 0x1000, &h, ps);
+        const float scale[4] = {0.5f, 0.75f, 0.25f * float(round + 1), 0.6f};
+        r.Put(kCbuf + 0x100, scale, 12);
+        const u64 d = Descriptor(kCbuf + 0x100, 256);
+        r.Root(0, 0x10, {u32(d), u32(d >> 32)});
+        r.Root(0, 0x20, {Fb(scale[3])});
+        if (round < 1) r.Draw();
+        else {
+            // two instructions: SET_DRAW_CONTROL_A = parameter 0; BEGIN_END_A, _B = 0, parameter 1. Loads are registers 28, 29.
+            const Mme code[2] = {Mme::New().Imm(0, 0x260 / 4).Imm(1, 0x1000 | 0x270 / 4).Out(0, 5, 3).Out(1, 6, 1).F(0, 1, 1), Mme::New().Out(0, 0, 3)};
+            r.Inc(0, 0x114, {0x40});
+            std::vector<u32> w;
+            for (const Mme& m : code) w.insert(w.end(), {m.w[2], m.w[1], m.w[0]});
+            r.NonInc(0, 0x118, w);
+            r.Inc(0, 0x11C, {7});
+            r.Inc(0, 0x120, {0x40});
+            r.W((5u << 29) | (2u << 16) | ((0x3800 + 8 * 7) / 4)); // one method, then the next: CALL_MME_MACRO(7), CALL_MME_DATA(7)
+            r.W(4);
+            if (round == 2) r.Entry(); // (the second word in the next entry)
+            r.W(3);
+        }
+        CHECK(r.Submit(gap), "draw %u: %s", round, gap.c_str());
+        compare(r, scale, round ? "a draw by a macro" : "a draw");
+    }
+    { // 2: a texture whose handle comes from a root table through a uniform register (TEX.B), and one from constant buffer 1's word
+        Rig r(&renderer);
+        r.Setup(colours);
+        std::vector<u32> texels(16 * 8);
+        for (u32 k = 0; k < texels.size(); ++k) texels[k] = 0x01010101u * k;
+        BlockLinear bl{16 * 4, 8, 1, 0, 0};
+        std::vector<u8> block(bl.size());
+        for (u32 y = 0; y < 8; ++y) for (u32 x = 0; x < 16; ++x) std::memcpy(&block[bl.Offset(x * 4, y)], &texels[y * 16 + x], 4);
+        r.Put(kTexture, block.data(), block.size());
+        const auto tic = tic_tsc::BlockLinear(8, 2, kTexture, 16, 8);
+        const auto tsc = tic_tsc::Sampler(1, 1, 1);
+        r.Put(kTicPool + 3 * 32, tic.w, 32);
+        r.Put(kTscPool + 2 * 32, tsc.w, 32);
+        r.Inc(0, 0x155C, {u32(kTscPool >> 32), u32(kTscPool), 7});
+        r.Inc(0, 0x1574, {u32(kTicPool >> 32), u32(kTicPool), 7});
+        shader_programs::Header h = PixelHeader();
+        a::Asm ps; // coordinates: the target's, from the colours: x = green * 2, y = blue * 2 (0..1)
+        ps << a::Ipa(0, 0x84) << a::Ipa(1, 0x88) << a::Fmul(0, a::r(0), a::f(2.0f)) << a::Fmul(1, a::r(1), a::f(2.0f)) << Uldc(6, 24, 0x30, false)
+           << a::Raw(0xF60).F(16, 8, 4).F(24, 8, 0).F(32, 8, 1).F(40, 6, 6).F(61, 3, 1).F(64, 8, 6).F(72, 4, 0xF).F(81, 3, 7) // r4, r5, r6, r7
+           << a::Mov(0, a::r(4)) << a::Mov(1, a::r(5)) << a::Mov(2, a::r(6)) << a::Mov(3, a::r(7)) << a::Exit();
+        r.Program(kPrograms + 0x1000, &h, ps);
+        r.Root(0, 0x30, {3u | 2u << 20});
+        r.Draw();
+        const bool ok = r.Submit(gap);
+        CHECK(ok, "textured draw: %s", gap.c_str());
+        std::vector<u32> px(kW * kH);
+        r.Get(kTarget, px.data(), px.size() * 4);
+        int bad = 0;
+        for (u32 y = 0; y < kH; ++y) for (u32 x = 0; x < kW; ++x) bad += px[y * kW + x] != texels[(y * 8 / kH) * 16 + x * 16 / kW];
+        CHECK(!bad, "textured draw: %d pixels differ (%08x)", bad, px[0]);
+    }
+    { // 3: a compute launch from a launch description of version 03_00 sent with methods, which when done schedules another
+      // that reads what the first stored; each writes a semaphore.
+        Rig r(&renderer);
+        // r0 = thread; address = descriptor-free pointer pair at c[0][0]; out[i] = in[i] * 3 + c[0][8]
+        a::Asm cs;
+        cs << a::Raw(0x919).F(16, 8, 0).F(72, 8, 0x21).F(81, 3, 7) // S2R r0 = tid.x
+           << a::Mov(2, a::cb(0, 0)) << a::Mov(3, a::cb(0, 4))
+           << a::Raw(0x825).F(16, 8, 4).F(24, 8, 0).F(32, 32, 4).F(64, 8, 2).F(73, 1, 0).F(81, 3, 7).F(87, 4, 15) // IMAD.WIDE.U32 r4 = r0 * 4 + r2
+           << a::Raw(0x381).F(16, 8, 6).F(24, 8, 4).F(72, 1, 1).F(73, 3, 4)      // LDG.E r6 = [r4]
+           << a::Mov(7, a::imm(3)) << a::Imad(6, a::r(6), a::r(7), a::cb(0, 8))
+           << a::Raw(0x386).F(24, 8, 4).F(32, 8, 6).F(40, 24, 0x100).F(72, 1, 1).F(73, 3, 4) // STG.E [r4 + 0x100] = r6
+           << a::Exit();
+        r.Program(kPrograms + 0x2000, nullptr, cs);
+        std::vector<u32> in(64), out(64);
+        for (u32 i = 0; i < 64; ++i) in[i] = 100 + i;
+        r.Put(kBuf, in.data(), 256);
+        u32 q[2][64] = {};
+        for (u32 n = 0; n < 2; ++n) {
+            const auto set = [&](u32 hi, u32 lo, u64 v) { for (u32 b = lo; b <= hi; ++b) if (v >> (b - lo) & 1) q[n][b / 32] |= 1u << (b % 32); };
+            const u64 cb = kCbuf + 0x200 + n * 0x100, data = kBuf + n * 0x100, sem = kBuf + 0x800 + n * 16;
+            const u32 words[3] = {u32(data), u32(data >> 32), 7 + n};
+            r.Put(cb, words, 12);
+            set(583, 580, 3);
+            set(1567, 1536, u32(kPrograms + 0x2000)); set(1584, 1568, (kPrograms + 0x2000) >> 32);
+            set(415, 384, 1); set(431, 416, 1); set(463, 448, 1);
+            set(607, 592, 64); set(623, 608, 1); set(639, 624, 1);
+            set(640, 640, 1); set(1055, 1024, u32(cb)); set(1072, 1056, cb >> 32); set(1087, 1075, 0x10);
+            q[n][24] = u32(sem); q[n][25] = u32(sem >> 32) | 1u << 23 | 1u << 30; q[n][26] = 0xC0DE + n;
+            if (!n) { set(512, 512, 1); set(515, 513, 3); q[0][15] = u32((kQmd + 0x100) >> 8); }
+        }
+        r.Put(kQmd + 0x100, q[1], 256);
+        r.Inc(1, 0x318, {u32(kQmd >> 40), u32(kQmd >> 8)});
+        r.W((1u << 29) | (64u << 16) | (1u << 13) | (0x320 / 4));
+        for (u32 w : q[0]) r.W(w);
+        CHECK(r.Submit(gap), "compute launch: %s", gap.c_str());
+        r.Get(kBuf + 0x200, out.data(), 256);
+        int bad = 0;
+        for (u32 i = 0; i < 64; ++i) bad += out[i] != (in[i] * 3 + 7) * 3 + 8;
+        CHECK(!bad, "compute: %d words differ (%u)", bad, out[0]);
+        CHECK(r.R32(kBuf + 0x800) == 0xC0DE && r.R32(kBuf + 0x810) == 0xC0DF, "compute: semaphores %x %x", r.R32(kBuf + 0x800), r.R32(kBuf + 0x810));
+    }
+    { // 4: the copy class: lines into a block-linear surface at an origin of 32-bit coordinates, and the channel's semaphores
+        Rig r(&renderer);
+        std::vector<u32> src(8 * 4);
+        for (u32 k = 0; k < src.size(); ++k) src[k] = 0xA0000000 + k;
+        r.Put(kBuf, src.data(), src.size() * 4);
+        r.Inc(4, 0x400, {u32(kBuf >> 32), u32(kBuf), u32(kTarget >> 32), u32(kTarget), 32, 0, 32, 4});
+        r.Inc(4, 0x70C, {0x1000, 64 * 4, 32, 1, 0}); // destination: GOBs of 8 lines, 256 bytes wide, 32 high
+        r.Inc(4, 0x74C, {16 * 4, 5});                // SET_DST_ORIGIN_X, _Y
+        r.Inc(4, 0x300, {2u | 1u << 2 | 1u << 7 | 1u << 9}); // LAUNCH_DMA: non-pipelined, flush, source pitch, destination blocks, lines
+        r.Inc(0, 0x5C, {u32(kBuf + 0x400), u32((kBuf + 0x400) >> 32), 0x1234, 0x5678, 1u | 1u << 24}); // release 64 bits
+        r.Inc(0, 0x5C, {u32(kBuf + 0x400), u32((kBuf + 0x400) >> 32), 0x1234, 0, 0u});                  // acquire: equal
+        r.Inc(0, 0x5C, {u32(kBuf + 0x410), u32((kBuf + 0x410) >> 32), 9, 0, 1u});
+        CHECK(r.Submit(gap), "copy and channel semaphores: %s", gap.c_str());
+        BlockLinear bl{64 * 4, 32, 1, 0, 0};
+        int bad = 0;
+        for (u32 y = 0; y < 4; ++y) for (u32 x = 0; x < 8; ++x) bad += r.R32(kTarget + bl.Offset((16 + x) * 4, 5 + y)) != src[y * 8 + x];
+        CHECK(!bad, "copy: %d words differ", bad);
+        CHECK(r.R32(kBuf + 0x400) == 0x1234 && r.R32(kBuf + 0x404) == 0x5678 && r.R32(kBuf + 0x410) == 9, "channel semaphores: %x %x %x", r.R32(kBuf + 0x400), r.R32(kBuf + 0x404), r.R32(kBuf + 0x410));
+    }
+    std::printf("vk_ampere: %d checks, %d failures\n", checks, failures);
+    return failures != 0;
+}

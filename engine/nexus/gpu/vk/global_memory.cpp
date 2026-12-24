@@ -9,6 +9,7 @@
 
 #include "common/host_alloc.h"
 #include "gpu/gpu.h"
+#include "gpu/shader/global_bases.h"
 
 namespace nexus::gpu::vk {
 
@@ -156,15 +157,19 @@ std::string GlobalWindows::Add(const shader::CompiledShader& sh, const ConstantB
     writes_ |= sh.global_writes;
     if (view_ && !sh.global_unresolved.empty()) notify_all_ = reach_all_ = true; // stores anywhere: every mapping is told
     for (auto [slot, off] : sh.global_bases) {
-        const ConstantBufferBinding& cb = cbufs[slot];
+        constexpr u32 kDescriptor = shader::GlobalBases::kDescriptor;
+        const ConstantBufferBinding& cb = cbufs[slot % kDescriptor];
         u64 addr = 0, mbase = 0;
-        const bool readable = cb.valid && u64{off} + 8 <= cb.size && as.Read(cb.address + off, &addr, 8);
+        const bool readable = cb.valid && u64{off} + 8 <= cb.size && cb.Read(as, off, &addr, 8);
+        u32 bytes = 0; // that a descriptor covers
+        if (slot >= kDescriptor) { bytes = static_cast<u32>(std::min<u64>(addr >> 45 << 4, 0x10000)); addr = (addr & ((u64{1} << 45) - 1)) << 4; }
         const AddressSpace::Mapping* m = readable ? as.Find(addr, &mbase) : nullptr;
         if (view_) { // only for the notification: any address works through the view
             if (!m) { notify_all_ = reach_all_ = true; continue; }
             ranges_.push_back({mbase, m->size, {}});
             Reach r{mbase, m->size, sh.global_writes};
-            if (u32 size = 0; slot == 0 && off % 16 == 0 && u64{off} + 12 <= cb.size && as.Read(cb.address + off + 8, &size, 4) && size && u64{size} <= mbase + m->size - addr)
+            if (bytes && bytes <= mbase + m->size - addr) r = {addr, bytes, sh.global_writes};
+            else if (u32 size = 0; slot == 0 && off % 16 == 0 && u64{off} + 12 <= cb.size && as.Read(cb.address + off + 8, &size, 4) && size && u64{size} <= mbase + m->size - addr)
                 r = {addr, size, sh.global_writes};
             reach_.push_back(r);
             continue;

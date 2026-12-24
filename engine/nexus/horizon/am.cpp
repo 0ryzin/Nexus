@@ -190,7 +190,7 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
             c.out_copy.push_back(std::move(session));
             return kReplied;
         }));
-        s->On(2400, ForSwitch2(Ack())); // (what it sets is not known)
+        for (u32 cmd : {73u, 211u, 220u, 221u, 230u, 240u, 2100u, 2200u, 2300u, 2400u, 2401u, 2402u}) s->On(cmd, UnknownForSwitch2("ISelfController"));
         return s;
     };
     auto window = [] {
@@ -350,6 +350,7 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
         s->On(210, GivesEvent(st->never));
         s->On(320, ForSwitch2(Returns<u16>(0))); // asked at the start, in nn::oe::Initialize; what the bytes mean is not known
         s->On(321, ForSwitch2(Returns<u8>(0)));
+        for (u32 cmd : {112u, 113u, 220u, 230u, 310u, 330u}) if (!s->Has(cmd)) s->On(cmd, UnknownForSwitch2("IApplicationFunctions"));
         return s;
     };
     auto winding = [] {

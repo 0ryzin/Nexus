@@ -507,7 +507,18 @@ std::shared_ptr<kernel::ServiceObject> MakeHidService(std::shared_ptr<HidState> 
     s->On(202, [st](CmifContext& c) { u32 h = 0; c.In(0, h); const auto it = st->vibration.find(h & 0xFFFFFF); c.Out(it == st->vibration.end() ? input::Rumble{} : it->second); return kReplied; });
     s->On(204, [st](CmifContext& c) { u8 on = 1; c.In(0, on); st->vibration_permitted = on != 0; if (!on) for (const auto& [h, r] : std::map(st->vibration)) st->Vibrate(h, r); return kReplied; });
     s->On(205, [st](CmifContext& c) { c.Out<u8>(st->vibration_permitted); return kReplied; });
-    s->On(206, [st](CmifContext& c) { // SendVibrationValues: a list of handles and one of values
+    for (u32 cmd : {137u, 138u, 139u, 140u, 150u, 151u, 160u, 311u, 312u, 320u, 321u, 322u, 323u, 324u, 3114u, 3134u, 3135u, 3136u, 3137u, 3138u, 3141u, 3142u, 3143u, 3144u, 3145u, 3146u, 3147u, 3148u, 3149u})
+        if (!s->Has(cmd)) s->On(cmd, UnknownForSwitch2("hid"));
+    s->On(3150, Ack()); // SetMouseLibraryVersion
+    s->On(213, [st](CmifContext& c) { // SendVibrationValueInMode(mode, handle, value) (the first two in an order not known: a handle begins with a style, which is not 0 or 2)
+        u32 a[2] = {};
+        input::Rumble r;
+        if (!c.In(0, a[0]) || !c.In(4, a[1]) || !c.In(8, r)) return c.Gap("SendVibrationValueInMode without its value");
+        st->Vibrate(a[1] > 2 ? a[1] : a[0], r);
+        return kReplied;
+    });
+    s->On(220, [st](CmifContext& c) { u32 h = 0; c.In(0, h); c.Out<u8>(st->OfHandle(h) != nullptr); return kReplied; }); // IsOunceVibrationDeviceMounted
+    const TableService::Fn several = [st](CmifContext& c) { // SendVibrationValues: a list of handles and one of values
         std::vector<u8> handles, values;
         if (!c.ReadInBuffer(0, handles) || !c.ReadInBuffer(1, values)) return c.Gap("SendVibrationValues without its lists");
         for (size_t i = 0; i * 4 + 4 <= handles.size() && (i + 1) * sizeof(input::Rumble) <= values.size(); ++i) {
@@ -518,7 +529,8 @@ std::shared_ptr<kernel::ServiceObject> MakeHidService(std::shared_ptr<HidState> 
             st->Vibrate(h, r);
         }
         return kReplied;
-    });
+    };
+    s->On(206, several).On(214, several); // (214: the same in a mode)
     s->On(208, Returns<u64>(0)); // GetActualVibrationGcErmCommand: a GameCube controller's motor, stopped
     s->On(211, [st](CmifContext& c) { u32 h = 0; c.In(0, h); c.Out<u8>(st->OfHandle(h) != nullptr); return kReplied; }); // IsVibrationDeviceMounted
     s->On(1000, [st](CmifContext& c) { c.In(8, st->communication_mode); return kReplied; });

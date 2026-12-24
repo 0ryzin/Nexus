@@ -65,7 +65,9 @@
             if ((regs_[0x29C / 4] >> 24 & 1) || !(regs_[0x320 / 4 + 4] >> 12 & 1)) r = Signal(at, 3, 1, c);
             return true;
         }
-        default: return TuringMmeDma(m, v, regs_, s, fifo_, c, r);
+        default:
+            if (m >= 0x320 && m < 0x41C) return true; // LOAD_INLINE_QMD_DATA
+            return TuringMmeDma(m, v, regs_, s, fifo_, c, r);
         }
     }
     Exec Report(u64 addr, u64 payload, u32 op, u32 report, u32 size, bool wide, bool reduce, u32 reduction, u32 format, Ctx& c) {
@@ -90,7 +92,7 @@
             if (n > 4096) return c.Gap("a chain of more than 4096 compute launches");
             const Next x = todo.front();
             todo.pop_front();
-            Gpu::Launch& l = c.gpu.launches[{c.as.id(), x.address}];
+            Gpu::Launch& l = c.gpu.launches[x.address];
             u32 q[64];
             switch (x.action) {
             case 0: case 1: case 8: continue; // NOP, INVALIDATE, PREFETCH

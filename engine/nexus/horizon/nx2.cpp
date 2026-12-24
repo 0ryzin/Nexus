@@ -35,7 +35,7 @@ constexpr kernel::Result kInvalidHandle = kernel::result::InvalidHandle;
 constexpr u32 kModuleVi = 114;
 
 struct NativeMemory { u64 size = 0, address = 0, bound = 0; u32 parent = 0; u64 parent_offset = 0; };
-struct NativeImage { u32 memory = 0, count = 1; std::array<u32, 16> preference{}; };
+struct NativeImage { u32 memory = 0, count = 1; std::array<u32, 16> preference{}; bool decoder = false; u64 offset = 0; }; // (offset: of a decoder's)
 
 // What nx2:gpu keeps of the GPU's memory.
 struct GpuMemory { u64 address = 0, size = 0; };
@@ -338,7 +338,8 @@ public:
         On(228, [](CmifContext& c) { c.Out<u64>(0x7FFF); c.Out<u64>(0); c.Out<u64>(0); return kReplied; }); // a buffer given back unshown
         On(229, [this](CmifContext& c) { return Present(c); });
         On(301, Ack()); // what the game can show (120 Hz, variable refresh): this display has 60 Hz only
-        for (u32 cmd : {51u, 101u, 111u, 201u, 251u}) On(cmd, Unknown(s_, "nx2:vi2"));
+        On(105, Returns<u32>(80)); // the brightness of paper white, in nits (without HDR it says nothing)
+        for (u32 cmd : {13u, 51u, 101u, 102u, 107u, 108u, 111u, 112u, 113u, 201u, 202u, 230u, 231u, 232u, 251u, 252u, 302u, 351u, 352u, 353u, 354u, 355u, 356u, 358u, 359u}) On(cmd, Unknown(s_, "nx2:vi2"));
         for (auto& e : events_) e = std::make_shared<kernel::ReadableEvent>();
     }
 
@@ -442,6 +443,9 @@ private:
     EventPtr never_ = std::make_shared<kernel::ReadableEvent>();
 };
 
+// ---------------- nx2:vdec ----------------
+#include "horizon/nx2_video.inc"
+
 // ---------------- nx2:gsv ----------------
 // 204: {u32 version 1, u32 syncpoints} with two transfer memories: 4 KiB the game writes and 8 KiB it reads. In the second, a
 // header: version, first number, count, then where things are: the values (u64 each), the game's summary, ours, the game's bits,
@@ -496,10 +500,11 @@ private:
 std::shared_ptr<kernel::ServiceObject> MakeGsv(StatePtr s) {
     auto t = std::make_shared<TableService>("nx2:gsv");
     t->On(0, Handshake);
-    for (u32 cmd : {4u, 101u}) t->On(cmd, Unknown(s, "nx2:gsv"));
+    for (u32 cmd : {4u, 5u, 11u, 101u}) t->On(cmd, Unknown(s, "nx2:gsv"));
+    AddVideo(*t, s);
     t->On(115, [](CmifContext& c) { u64 wanted = 0; c.In(0, wanted); c.Out(wanted); return kReplied; }); // features asked for -> granted
     t->On(126, Returns<u32>(0));
-    for (u32 cmd : {201u, 301u, 401u, 402u, 403u, 1101u, 1102u, 1501u, 1502u, 1503u}) t->On(cmd, Ack()); // may the game use a feature: yes
+    for (u32 cmd : {201u, 301u, 401u, 402u, 403u, 494u, 801u, 1101u, 1102u, 1501u, 1502u, 1503u, 1601u}) t->On(cmd, Ack()); // may the game use a feature: yes
     t->On(202, OpensSession([s] { return MakeSyncpt(s); }));
     t->On(305, OpensSession([s] { return std::make_shared<Vi2>(s); }));
     t->On(497, OpensSession([s] { return std::make_shared<Gpu2>(s); }));
@@ -547,6 +552,17 @@ std::shared_ptr<kernel::ServiceObject> MakeGsv(StatePtr s) {
         s->next_image += im.count; // (the numbers after it are the other images')
         s->images[id] = im;
         c.Out(id);
+        return kReplied;
+    });
+    for (u32 cmd : {435u, 1510u}) t->On(cmd, [](CmifContext& c) { // {16 words that describe an image, u32 count} -> the memory it needs (1510: and its alignment)
+        std::array<u32, 16> w;
+        u32 count = 0;
+        if (!c.In(0, w) || !c.In(64, count)) return c.Gap("an image without its description");
+        const u32 bytes = w[6] == 5 ? 8 : 4, width = (w[2] & 0xFFFF) + 1, height = (w[2] >> 16) + 1;
+        const bool said = w[4] <= 8 && w[5] >= (width * bytes + 63) / 64 && w[5] <= 4096;
+        const u64 rows = u64{1} << (said ? w[4] : 7), pitch = said ? u64{w[5]} * 64 : (u64{width} * bytes + 63) & ~u64{63};
+        c.Out<u64>(pitch * ((height + rows - 1) / rows * rows) * (c.command == 435 ? std::clamp(count, 1u, 1024u) : 1));
+        if (c.command == 1510) c.Out<u64>(std::max<u64>(64 * rows, 0x1000));
         return kReplied;
     });
     t->On(430, [s](CmifContext& c) { u32 id = 0; c.In(0, id); s->images.erase(id); return kReplied; });

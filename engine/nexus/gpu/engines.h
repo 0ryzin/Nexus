@@ -82,6 +82,8 @@ bool Release64(Gpu& gpu, AddressSpace& as, u64 addr, u64 payload, bool timestamp
 // Whether the word at `addr` lets a wait for `payload` end. False: unmapped.
 enum AcquireTest : u32 { AcqEqual, AcqStrictGeq, AcqCircularGeq, AcqAnd, AcqNor };
 bool Acquire(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, u32 test, bool& met);
+// The channel waits until the word (or two) at `addr` meets `want`: Done, or Blocked and the method comes again later.
+Exec Await(Ctx& c, u64 addr, u64 want, u32 test, bool wide);
 } // namespace semaphore
 
 } // namespace nexus::gpu

@@ -266,6 +266,9 @@ struct Channel {
     std::array<u32, 5> sem{};      // the Switch 2's host semaphore: address low, high, payload low, high
     bool ampere = false;           // its GPFIFO class is the Switch 2's (0xC56F)
     std::shared_ptr<AmpereShared> ampere_shared; // made by the first engine that needs it
+    // The word this channel waits for (a semaphore acquire that was not met). A release elsewhere that meets it lets the
+    // channel go on even if the word has moved on again before the channel looks.
+    struct Waiting { bool on = false, met = false, wide = false; u64 address = 0, want = 0; u32 test = 0; } waiting;
     u32 reference = 0;
     std::atomic<bool> stopped{false}; // `error` is set (it does not change after that)
     std::string error; // set when the channel stopped (a NEXUS gap or a channel error)
@@ -286,10 +289,10 @@ public:
     ProgramCodeCache program_code;
     Syncpoints syncpoints;
     SemaphorePages semaphore_pages;
-    // The Switch 2's compute launches: what the hardware's scheduler knows of each launch description (QMD), by address
-    // space and address. A launch runs once it is scheduled and nothing it waits for is left (gpu/engines.cpp).
+    // The Switch 2's compute launches: what the hardware's scheduler knows of each launch description (QMD), by its
+    // address (the same in every address space there). A launch runs once it is scheduled and nothing it waits for is left (gpu/engines.cpp).
     struct Launch { i32 waits_for = 0, early = 0; bool loaded = false, scheduled = false, done = false; };
-    std::map<std::pair<u64, u64>, Launch> launches;
+    std::map<u64, Launch> launches;
     NvMap nvmap;
     // Queues the entries on the channel (and, with `fence_syncpoint`, the driver's syncpoint
     // increment after them; with `wait`, the wait for that fence before them) and runs every channel as far
@@ -307,6 +310,7 @@ public:
     // (syncpoint events), and `busy` is told when there is work (true) and when there is none left.
     void StartThread(std::function<void(std::function<void()>)> post, std::function<void(bool)> busy);
     void StopThread(); // finishes nothing: queued work is dropped
+    bool polls() const { return polls_; } // some channel waits for a word that the CPU may write
     bool threaded() const { return threaded_.load(std::memory_order_relaxed); }
     bool Idle(); // the thread has nothing left that it can do, and neither have others that reach syncpoints
     std::atomic<int> other_work{0}; // those (the video engines), while they have work
@@ -323,6 +327,8 @@ public:
     private:
         WorkLock* l_;
     };
+    // After a write to a semaphore: whoever waits for that value has seen it.
+    void MeetWaiting(AddressSpace& as);
     void AddChannel(Channel* ch) { EditChannels([&] { channels_.push_back(ch); }); }
     void RemoveChannel(Channel* ch);
     // Told of a command that NEXUS cannot carry out (or that the guest got wrong): true leaves it out and goes on, false
@@ -363,6 +369,7 @@ private:
     void EditChannels(const std::function<void()>& edit); // while the thread is not running any
     bool Yield(); // between methods, on the thread; false: stop this run
     std::vector<Channel*> channels_;
+    bool polls_ = false; // a channel waits for a word in memory, which the CPU may write at any time
 
     WorkLock own_lock_;
     std::thread thread_;

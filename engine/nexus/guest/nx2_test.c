@@ -10,6 +10,7 @@ Result svcConnectToNamedPort(Handle* out, const char* name);
 Result svcOutputDebugString(const char* s, u64 n);
 Result svcCreateTransferMemory(Handle* out, u64 addr, u64 size, u32 perm);
 Result svcSignalEvent(Handle h);
+void svcSleepThread(s64 nano);
 Result svcResetSignal(Handle h);
 Result svcWaitSynchronization(s32* index, const Handle* handles, s32 count, s64 timeout);
 u64 svcGetSystemTick(void);
@@ -40,6 +41,95 @@ static void done(void) { put("NEXUS-GUEST-TEST passed="); put_dec(passed); put("
 static u8 pages[0x3000] __attribute__((aligned(0x1000)));
 static int comes(Handle h, s64 ns) { s32 i; return svcWaitSynchronization(&i, &h, 1, ns) == 0; }
 #define OPEN(of, cmd, out) (!tipcDispatch(of, cmd, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &h) && h && (tipcCreate(out, h), 1))
+
+// ---- nvdrv as the Switch 2's driver uses it, and a frame made with it ----
+static u8 heap[0x40000] __attribute__((aligned(0x20000)));   // for the GPU: words, commands, launch descriptions
+static u8 picture[0x40000] __attribute__((aligned(0x20000))); // 128 x 128 pixels of four bytes, in blocks
+static Service nv;
+static u32 nv_open(const char* path) {
+    u32 out[2] = { ~0u, ~0u };
+    serviceDispatchOut(&nv, 0, out, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In }, .buffers = { { path, strlen(path) } });
+    return out[1] ? ~0u : out[0];
+}
+static u32 nv_ioctl(u32 fd, u32 type, u32 nr, void* arg, u32 size) {
+    const u32 in[2] = { fd, 0xC0000000u | size << 16 | type << 8 | nr };
+    u32 error = ~0u;
+    const Result r = serviceDispatchInOut(&nv, 1, in, error, .buffer_attrs = { SfBufferAttr_HipcAutoSelect | SfBufferAttr_In, SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out },
+                                          .buffers = { { arg, size }, { arg, size } });
+    return r ? r : error;
+}
+static u32* at;
+static void inc(u32 sub, u32 method, u32 n, const u32* d) { *at++ = 1u << 29 | n << 16 | sub << 13 | method / 4; while (n--) *at++ = *d++; }
+#define INC(sub, method, ...) do { const u32 d_[] = { __VA_ARGS__ }; inc(sub, method, sizeof d_ / 4, d_); } while (0)
+static int soon(const volatile u32* w, u32 v) { for (u32 k = 0; k < 400; ++k) { if (*w == v) return 1; svcSleepThread(5000000); } return 0; }
+
+static void draws(TipcService* gsv, TipcService* gpu, TipcService* vi, u32 unused) {
+    (void)unused;
+    Handle h = 0;
+    check(!tipcDispatch(gsv, 1402, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &h) && h, "the driver's session", h);
+    serviceCreate(&nv, h);
+    // the program's memory for the GPU, at its own address; the first word page of a two-page range is written by the queues
+    const u64 words = (u64)heap, commands = (u64)heap + 0x4000, place = (u64)picture;
+    const u64 ranges[2][2] = { { words, words + sizeof heap - 1 }, { place, place + sizeof picture - 1 } };
+    u32 id[2] = { 0, 0 };
+    check(!tipcDispatchInOut(gpu, 101, ranges[0], id[0]) && !tipcDispatchInOut(gpu, 101, ranges[1], id[1]) && id[0] && id[1] && id[0] != id[1], "memory for the GPU", id[1]);
+    const u32 space = nv_open("/dev/nvhost-as-gpu"), group = nv_open("/dev/nvhost-tsg-gpu"), channel = nv_open("/dev/nvhost-gpu");
+    check(space != ~0u && group != ~0u && channel != ~0u, "devices", channel);
+    struct { u32 flags, fd, big, pad; u64 start, end, split; } as = { 5, 0, 0, 0, 0x8000000, 0xC000000000ull, 0 };
+    u32 fd = channel, priority[2] = { 0, 0 }, join[6] = { channel, 0, 0, 0, 0, 0 };
+    struct { u32 cls, flags; u64 id; } object = { 0xC797, 0, 0 };
+    struct { u32 entries, jobs, flags, fence[2], pad[3]; } fifo = { 0x800, 0, 0, { 0, 0 }, { 0, 0, 0 } };
+    check(!nv_ioctl(space, 0x41, 0x09, &as, sizeof as) && !nv_ioctl(channel, 0x48, 0x20, priority, 4) && !nv_ioctl(space, 0x41, 0x01, &fd, 4) && !nv_ioctl(group, 0x54, 0x0B, join, sizeof join),
+          "an address space, a group", 0);
+    check(!nv_ioctl(channel, 0x48, 0x1A, &fifo, sizeof fifo) && !nv_ioctl(channel, 0x48, 0x09, &object, sizeof object), "a queue", fifo.fence[0]);
+    // colour target 0: 128 x 128 RGBA8 in blocks of 8 GOBs, cleared; then a word that says so
+    volatile u32* const said = (volatile u32*)heap;
+    said[0] = said[4] = 0;
+    at = (u32*)commands;
+    INC(0, 0, 0xC797);
+    INC(1, 0, 0); // (nothing)
+    INC(0, 0x800, (u32)(place >> 32), (u32)place, 128, 128, 0xD5, 3 << 4);
+    INC(0, 0x121C, 1);
+    INC(0, 0xFF4, 128 << 16, 128 << 16);
+    INC(0, 0xD80, 0x3F800000, 0x3F000000, 0, 0x3F800000); // red 1, green 0.5, blue 0
+    INC(0, 0x19D0, 0x3C);
+    INC(0, 0x5C, (u32)words, (u32)(words >> 32), 0x600D, 0, 1u); // SEM_EXECUTE: release, one word
+    const u64 middle = (u64)at;
+    // a second entry waits for a word that the program writes later
+    INC(0, 0x5C, (u32)(words + 16), (u32)((words + 16) >> 32), 7, 0, 0u | 1u << 12); // acquire: equal
+    INC(0, 0x5C, (u32)(words + 32), (u32)((words + 32) >> 32), 0x900D, 0, 1u);
+    const u64 end = (u64)at;
+    struct { u64 fifo; u32 n, flags, fence[2]; u64 entry[2]; } submit = { 0, 2, 0x102, { 0, 1 }, { commands | (middle - commands) / 4 << 42, middle | (end - middle) / 4 << 42 } };
+    check(!nv_ioctl(channel, 0x48, 0x08, &submit, sizeof submit), "work for it", submit.fence[1]);
+    check(soon(&said[0], 0x600D), "the GPU's word", said[0]);
+    check(((volatile u32*)picture)[0] == 0xFF0080FF || ((volatile u32*)picture)[0] == 0xFF007FFF, "a cleared target", ((volatile u32*)picture)[0]);
+    check(said[8] == 0, "a queue that waits", said[8]);
+    said[4] = 7;
+    check(soon(&said[8], 0x900D), "and goes on", said[8]);
+    // shown: an image of that memory
+    const struct __attribute__((packed)) { u32 mode; u64 size; } make = { 3, sizeof picture };
+    u32 memory = 0, image = 0;
+    tipcDispatchInOut(gsv, 111, make, memory);
+    const struct __attribute__((packed)) { u32 id; u64 address, size; u32 parent; u64 offset; } bind = { memory, place, sizeof picture, id[1], 0 };
+    struct { u32 about[16], count, memory; } im = { { 0, 2, 127 | 127 << 16, 0, 6, 8, 1, 1 }, 1, memory };
+    check(!tipcDispatchIn(gsv, 423, bind) && !tipcDispatchInOut(gsv, 429, im, image) && image, "an image of it", image);
+    struct { u64 token; u32 slot, image, w4, size, w6[4], interval, w11[5], recorder, w17[3], counter, w21, value, w23, w24, w25; } frame = { 0 };
+    frame.image = image;
+    frame.size = 127 | 127 << 16;
+    frame.interval = 1 << 16;
+    frame.recorder = 1;
+    frame.counter = ~submit.fence[0];
+    frame.value = submit.fence[1];
+    struct { u64 free; u32 counter, w3, value, w5; } shown = { 0 };
+    check(!tipcDispatchInOut(vi, 229, frame, shown) && shown.free, "a frame", shown.value);
+    struct { u32 slot, counter; u64 value; u32 mode, pad; } wait = { 6, shown.counter, shown.value, 0, 0 };
+    Handle ev = 0;
+    const u32 slot = 6;
+    TipcService sync;
+    tipcDispatch(gsv, 202, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &h);
+    tipcCreate(&sync, h);
+    check(!tipcDispatchIn(&sync, 22, slot, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &ev) && !tipcDispatchIn(&sync, 201, wait) && comes(ev, 2000000000), "the frame was taken", shown.value);
+}
 
 int nx_main(Handle main_thread) {
     (void)main_thread;
@@ -135,6 +225,7 @@ int nx_main(Handle main_thread) {
     check(!tipcDispatchInOut(&gsv, 429, im, image) && image && !tipcDispatchIn(&gsv, 315, image), "an image for the window", image);
     im.memory = memory + 7;
     check(tipcDispatchInOut(&gsv, 429, im, image) == 0xE401, "an image of memory that is not there", 0);
+    draws(&gsv, &gpu, &vi, 0);
     done();
     return 0;
 }

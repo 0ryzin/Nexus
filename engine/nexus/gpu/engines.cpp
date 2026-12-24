@@ -110,24 +110,28 @@ bool Reduce(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, u32 op, bool is_s
     }
     if (!as.Write(addr, &r, 4)) return false;
     gpu.semaphore_pages.Released(as, addr, 4);
+    gpu.MeetWaiting(as);
     return true;
 }
 bool Release(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, bool four_words) {
     if (!four_words) {
         if (!as.Write(addr, &payload, 4)) return false;
         gpu.semaphore_pages.Released(as, addr, 4);
+        gpu.MeetWaiting(as);
         return true;
     }
     const u64 t = gpu.clock_ns ? gpu.clock_ns() : 0;
     const u32 w[4] = {payload, 0, static_cast<u32>(t), static_cast<u32>(t >> 32)};
     if (!as.Write(addr, w, sizeof w)) return false;
     gpu.semaphore_pages.Released(as, addr, sizeof w);
+    gpu.MeetWaiting(as);
     return true;
 }
 bool Release64(Gpu& gpu, AddressSpace& as, u64 addr, u64 payload, bool timestamp) {
     const u64 w[2] = {payload, gpu.clock_ns ? gpu.clock_ns() : 0};
     if (!as.Write(addr, w, timestamp ? 16 : 8)) return false;
     gpu.semaphore_pages.Released(as, addr, timestamp ? 16 : 8);
+    gpu.MeetWaiting(as);
     return true;
 }
 bool Acquire(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, u32 test, bool& met) {
@@ -166,6 +170,30 @@ u32 SemaphorePages::Seen(AddressSpace&, u64 addr, u32 in_memory) {
     if (it == apart_.end()) return in_memory;
     if (it->second.memory != in_memory) { apart_.erase(it); return in_memory; } // written since: newer
     return it->second.value;
+}
+
+namespace semaphore {
+bool Test(Gpu& gpu, AddressSpace& as, u64 addr, u64 want, u32 test, bool wide, bool& met) {
+    if (!wide) return Acquire(gpu, as, addr, static_cast<u32>(want), test, met);
+    u64 now = 0;
+    if (!as.Read(addr, &now, 8)) return false;
+    met = test == AcqEqual ? now == want : test == AcqStrictGeq ? now >= want : test == AcqCircularGeq ? static_cast<i64>(now - want) >= 0 : test == AcqAnd ? (now & want) != 0 : (now & want) == 0;
+    return true;
+}
+Exec Await(Ctx& c, u64 addr, u64 want, u32 test, bool wide) {
+    Channel::Waiting& w = c.ch.waiting;
+    bool met = false;
+    if (w.on && w.met && w.address == addr && w.want == want) met = true;
+    else if (!Test(c.gpu, c.as, addr, want, test, wide, met)) return c.Gap("GPU channel error: semaphore acquire at unmapped GPU address " + Hex(addr));
+    c.ch.push.words = 0; // (what follows may have been written while this waited)
+    if (met) { w.on = false; return Exec::Done; }
+    w = {true, false, wide, addr, want, test};
+    return Exec::Blocked;
+}
+} // namespace semaphore
+void Gpu::MeetWaiting(AddressSpace& as) {
+    for (Channel* ch : channels_)
+        if (Channel::Waiting& w = ch->waiting; w.on && !w.met) semaphore::Test(*this, as, w.address, w.want, w.test, w.wide, w.met);
 }
 
 // SET_RENDER_ENABLE_A..C (a GPU address and MODE 2:0) with SET_RENDER_ENABLE_OVERRIDE: whether draws,
@@ -653,7 +681,7 @@ private:
             }
             root_at_ += 4;
             return true;
-        case 0x7B0: case 0x1270: case 0x1274: return true;
+        case 0x268: case 0x270: case 0x7B0: case 0x1270: case 0x1274: return true;
         default: return TuringMmeDma(m, v, regs_, s, fifo_, c, r);
         }
     }
@@ -1223,10 +1251,7 @@ private:
             return Exec::Done;
         }
         if (op == 1) {
-            u32 cur = 0;
-            if (!c.as.Read(addr, &cur, 4)) return c.Gap("GPU channel error: report semaphore at unmapped GPU address " + Hex(addr));
-            const bool ok = Bits(v, 16, 16) ? static_cast<i32>(cur - payload) >= 0 : cur == payload;
-            return ok ? Exec::Done : Exec::Blocked;
+            return semaphore::Await(c, addr, payload, Bits(v, 16, 16) ? semaphore::AcqCircularGeq : semaphore::AcqEqual, false);
         }
         if (op == 2) return Counter(v, c);
         return c.Gap("3D report semaphore operation " + std::to_string(op));

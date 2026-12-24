@@ -56,14 +56,7 @@ Exec SemExecute(u32 v, Ctx& c) {
     }
     if (op == 7) return c.Gap("host semaphore operation 7");
     static constexpr u32 kTest[6] = {semaphore::AcqEqual, 0, semaphore::AcqStrictGeq, semaphore::AcqCircularGeq, semaphore::AcqAnd, semaphore::AcqNor};
-    bool met = false;
-    if (wide) { // the whole 64 bits
-        u64 now = 0;
-        const u64 want = u64{c.ch.sem[3]} << 32 | payload;
-        if (!c.as.Read(addr, &now, 8)) return c.Gap("GPU channel error: semaphore acquire at unmapped GPU address " + Hex(addr));
-        met = op == 0 ? now == want : op == 2 ? now >= want : op == 3 ? static_cast<i64>(now - want) >= 0 : op == 4 ? (now & want) != 0 : (now & want) == 0;
-    } else if (!semaphore::Acquire(c.gpu, c.as, addr, payload, kTest[op], met)) return c.Gap("GPU channel error: semaphore acquire at unmapped GPU address " + Hex(addr));
-    return met ? Exec::Done : Exec::Blocked;
+    return semaphore::Await(c, addr, wide ? u64{c.ch.sem[3]} << 32 | payload : payload, kTest[op], wide);
 }
 
 // The host class's methods (clb06f.h, cla26f.h for SYNCPOINTA/B).
@@ -91,12 +84,9 @@ Exec HostMethod(u32 method, u32 value, Ctx& c) {
         const bool four_byte = (value >> 24) & 1;
         const u32 reduction = (value >> 27) & 0xF;
         const bool is_unsigned = (value >> 31) & 1;
-        bool met = false;
         switch (op) {
         case 1: case 4: case 8: // ACQUIRE (==), ACQ_GEQ, ACQ_AND
-            if (!semaphore::Acquire(c.gpu, c.as, addr, payload, op == 1 ? semaphore::AcqEqual : op == 4 ? semaphore::AcqCircularGeq : semaphore::AcqAnd, met))
-                return c.Gap("GPU channel error: semaphore acquire at unmapped GPU address " + Hex(addr));
-            return met ? Exec::Done : Exec::Blocked;
+            return semaphore::Await(c, addr, payload, op == 1 ? semaphore::AcqEqual : op == 4 ? semaphore::AcqCircularGeq : semaphore::AcqAnd, false);
         case 2: // RELEASE: 16-byte form {payload, 0, timestamp} unless RELEASE_SIZE is 4 bytes
             if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
             if (!semaphore::Release(c.gpu, c.as, addr, payload, !four_byte))
@@ -163,6 +153,11 @@ Exec Dispatch(u32 subchannel, u32 method, u32 value, Ctx& c) {
     }
     if (method < kHostMethodsEnd) return HostMethod(method, value, c);
     Engine* e = ch.subchannels[subchannel];
+    if (!e && ch.ampere && subchannel == 2) { // (NVN2 sends its inline uploads here and binds nothing)
+        auto& upload = ch.engines[0xA140];
+        if (!upload) upload = MakeEngine(0xA140);
+        ch.subchannels[subchannel] = e = upload.get();
+    }
     if (!e) return c.Gap("GPU channel error: method " + Hex(method) + " on subchannel " + std::to_string(subchannel) + " with no object bound");
     ch.last_engine = e;
     return e->Write(method, value, c);
@@ -170,6 +165,7 @@ Exec Dispatch(u32 subchannel, u32 method, u32 value, Ctx& c) {
 } // namespace
 
 bool Gpu::RunQueued(std::string& gap) {
+    bool any = false;
     struct InRun { bool& b; bool was = b; explicit InRun(bool& x) : b(x) { b = true; } ~InRun() { b = was; } } in(in_run_);
     for (bool progress = true; progress;) {
         progress = false;
@@ -182,9 +178,12 @@ bool Gpu::RunQueued(std::string& gap) {
                 return false;
             }
             progress |= p;
+            any |= p;
             if (interrupt_.load(std::memory_order_relaxed)) return true; // (gpu_thread.cpp: this goes on later)
         }
     }
+    polls_ = std::any_of(channels_.begin(), channels_.end(), [](const Channel* ch) { return ch->waiting.on && ch->error.empty(); });
+    if (!any) return true;
     // the end of the submitted work: a synchronisation point for every channel
     for (Channel* ch : channels_)
         if (ch->address_space && ch->error.empty())
