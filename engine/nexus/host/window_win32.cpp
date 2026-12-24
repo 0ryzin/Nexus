@@ -168,7 +168,9 @@ private:
                 case 0x5C: code = 126; break; case 0x5D: code = 127; break; default: code = 0; break;
                 }
             } else if (code > 88) code = 0;
-            self->Key(UsageOfEvdev(code), msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+            const u32 usage = UsageOfEvdev(code);
+            if (usage < 256) self->virtual_key_[usage] = static_cast<u8>(wp);
+            self->Key(usage, msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
             return 0;
         }
         case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: self->Pressed(0, true, lp); return 0;
@@ -190,8 +192,19 @@ private:
             break; // (DefWindowProc frees it)
         }
         case WM_SETCURSOR: if (self->captured_ && LOWORD(lp) == HTCLIENT) { SetCursor(nullptr); return TRUE; } break;
-        case WM_SETFOCUS: self->Focus(true); return 0;
-        case WM_KILLFOCUS: self->CaptureMouse(false); self->Focus(false); return 0;
+        case WM_SETFOCUS:
+            self->Focus(true);
+            // The page of the NEXUS window can have the keyboard for a moment. A key that was held before and still is goes on; one that was
+            // pressed elsewhere does not become the game's.
+            if (GetTickCount64() - self->left_at_ < 500)
+                for (u32 k = 1; k < 256; ++k) if (self->left_with_[k] && self->virtual_key_[k] && (GetAsyncKeyState(self->virtual_key_[k]) & 0x8000)) self->StillHeld(k);
+            return 0;
+        case WM_KILLFOCUS:
+            self->left_with_ = self->held();
+            self->left_at_ = GetTickCount64();
+            self->CaptureMouse(false);
+            self->Focus(false);
+            return 0;
         default: break;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -199,6 +212,9 @@ private:
     HINSTANCE instance_ = nullptr;
     HWND hwnd_ = nullptr, parent_ = nullptr;
     WINDOWPLACEMENT before_{sizeof(WINDOWPLACEMENT)};
+    u8 virtual_key_[256] = {};        // of each key, as Windows last named it
+    std::bitset<256> left_with_;      // the keys held when the keyboard went elsewhere, and when that was
+    ULONGLONG left_at_ = 0;
     bool closed_ = false, captured_ = false, shown_ = false;
     u32 polls_ = 0;
 };

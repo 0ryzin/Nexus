@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // H.264 decoding. Original NEXUS code from ITU-T H.264 (clause numbers in the comments); see h264.h.
 #include "video/h264.h"
+#include "video/pixels.h"
 
 #include <algorithm>
 #include <array>
@@ -1497,15 +1498,22 @@ const u8* Window(const View& v, int x, int y, int w, int h, u8* tmp, size_t& str
 inline int Tap(int a, int b, int c, int d, int e, int f) { return a - 5 * b + 20 * c + 20 * d - 5 * e + f; }
 
 void HalfH(const u8* s, size_t ss, u8* d, int w, int h) { // d: 16 bytes a row
+    if (pixels::kFast) { for (int y = 0; y < h; ++y, s += ss, d += 16) pixels::Parts(w, [&]<int n>(int x) { pixels::HalfRow<n>(s + x, 1, d + x); }); return; }
     for (int y = 0; y < h; ++y, s += ss, d += 16) for (int x = 0; x < w; ++x) d[x] = ClipU8((Tap(s[x - 2], s[x - 1], s[x], s[x + 1], s[x + 2], s[x + 3]) + 16) >> 5);
 }
 void HalfV(const u8* s, size_t ss, u8* d, int w, int h) {
     const ptrdiff_t t = static_cast<ptrdiff_t>(ss);
+    if (pixels::kFast) { for (int y = 0; y < h; ++y, s += ss, d += 16) pixels::Parts(w, [&]<int n>(int x) { pixels::HalfRow<n>(s + x, t, d + x); }); return; }
     for (int y = 0; y < h; ++y, s += ss, d += 16) for (int x = 0; x < w; ++x) d[x] = ClipU8((Tap(s[x - 2 * t], s[x - t], s[x], s[x + t], s[x + 2 * t], s[x + 3 * t]) + 16) >> 5);
 }
 void HalfHV(const u8* s, size_t ss, u8* d, int w, int h) {
     i16 t[21][16];
     const u8* r = s - 2 * ss;
+    if (pixels::kFast) {
+        for (int y = 0; y < h + 5; ++y, r += ss) pixels::Parts(w, [&]<int n>(int x) { pixels::SixRow<n>(r + x, &t[y][x]); });
+        for (int y = 0; y < h; ++y, d += 16) pixels::Parts(w, [&]<int n>(int x) { pixels::MiddleRow<n>(&t[y][x], d + x); });
+        return;
+    }
     for (int y = 0; y < h + 5; ++y, r += ss) for (int x = 0; x < w; ++x) t[y][x] = static_cast<i16>(Tap(r[x - 2], r[x - 1], r[x], r[x + 1], r[x + 2], r[x + 3]));
     for (int y = 0; y < h; ++y, d += 16) for (int x = 0; x < w; ++x) d[x] = ClipU8((Tap(t[y][x], t[y + 1][x], t[y + 2][x], t[y + 3][x], t[y + 4][x], t[y + 5][x]) + 512) >> 10);
 }
@@ -1523,7 +1531,10 @@ void LumaBlock(const View& v, int x, int y, Mv mv, int w, int h, u8* d) { // 8.4
     }
     s = Window(v, x - 2, y - 2, w + 5, h + 5, tmp, ss) + 2 * ss + 2;
     u8 a[256], b[256];
-    const auto average = [&](const u8* q, size_t qs, const u8* r) { for (int j = 0; j < h; ++j) for (int i = 0; i < w; ++i) d[j * 16 + i] = static_cast<u8>((q[static_cast<size_t>(j) * qs + static_cast<size_t>(i)] + r[j * 16 + i] + 1) >> 1); };
+    const auto average = [&](const u8* q, size_t qs, const u8* r) {
+        if (pixels::kFast) { for (int j = 0; j < h; ++j) pixels::Parts(w, [&]<int n>(int i) { pixels::MeanRow<n>(q + static_cast<size_t>(j) * qs + i, r + j * 16 + i, d + j * 16 + i); }); return; }
+        for (int j = 0; j < h; ++j) for (int i = 0; i < w; ++i) d[j * 16 + i] = static_cast<u8>((q[static_cast<size_t>(j) * qs + static_cast<size_t>(i)] + r[j * 16 + i] + 1) >> 1);
+    };
     if (!fy) {
         if (fx == 2) return HalfH(s, ss, d, w, h);
         HalfH(s, ss, a, w, h);
@@ -1546,6 +1557,10 @@ void ChromaBlock(const View& v, int x, int y, Mv mv, int w, int h, u8* d) { // 8
     u8 tmp[32 * 10];
     size_t ss;
     const u8* s = Window(v, x + (mv.x >> 3), y + (mv.y >> 3), w + 1, h + 1, tmp, ss);
+    if (pixels::kFast) {
+        for (int j = 0; j < h; ++j, s += ss) pixels::Parts(w, [&]<int n>(int i) { pixels::ChromaRow<n>(s + i, static_cast<ptrdiff_t>(ss), (8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy, d + j * 16 + i); });
+        return;
+    }
     for (int j = 0; j < h; ++j, s += ss)
         for (int i = 0; i < w; ++i) d[j * 16 + i] = static_cast<u8>(((8 - fx) * (8 - fy) * s[i] + fx * (8 - fy) * s[i + 1] + (8 - fx) * fy * s[ss + static_cast<size_t>(i)] + fx * fy * s[ss + static_cast<size_t>(i) + 1] + 32) >> 6);
 }
@@ -1570,7 +1585,8 @@ void Decoder::PredictBlock(int x, int y, int w, int h) { // in 4x4 blocks
         if (both) {
             const u8 *a = p[0][c], *b = p[1][c];
             if (!mode || (mode == 2 && s.implicit[ref[0]][ref[1]] == 32)) {
-                for (int j = 0; j < ph; ++j, d += st, a += 16, b += 16) for (int i = 0; i < pw; ++i) d[i] = static_cast<u8>((a[i] + b[i] + 1) >> 1);
+                if (pixels::kFast) for (int j = 0; j < ph; ++j, d += st, a += 16, b += 16) pixels::Parts(pw, [&]<int n>(int i) { pixels::MeanRow<n>(a + i, b + i, d + i); });
+                else for (int j = 0; j < ph; ++j, d += st, a += 16, b += 16) for (int i = 0; i < pw; ++i) d[i] = static_cast<u8>((a[i] + b[i] + 1) >> 1);
                 continue;
             }
             int w0, w1, o = 0, log = 5;

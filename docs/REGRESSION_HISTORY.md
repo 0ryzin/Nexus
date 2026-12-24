@@ -39,6 +39,12 @@ Both stopped within five seconds; two unrelated causes.
 The test took "confined to less than the screen" for "held"; a NEXUS window that fills the runner's screen confines the cursor to
 all of it. The test now also asks whether the cursor is hidden, and says what it found.
 
+### Quake stood still in the Windows window once (CI, 24 Dec 2026, `de08009`)
+
+3 different pictures of 21, where nine runs before had 23 of 23; the film decoders were the only change. Not explained: the pictures' colours point to its menu, that is a
+simulated key press that did not arrive. The test now records the frame rate as well, which tells a menu from a game that stopped. Found while looking, and fixed: a
+key held while the keyboard went to NEXUS's page and back was forgotten (`host/window_win32.cpp`).
+
 ### Which engine ran was not said, and could be the wrong one (NEXUS, 24 Dec 2026)
 
 - **Seen:** the user measured the production engine for an hour believing it was the independent one. The setting takes effect when NEXUS starts

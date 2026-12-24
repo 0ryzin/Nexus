@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 NEXUS Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Eight samples at a time, for the inner loops of the VP9 decoder: the eight-tap filters and the loop filter.
-// Every function gives what its plain counterpart in vp9.cpp gives, bit for bit. Original NEXUS code.
+// Eight samples at a time, for the inner loops of the decoders: VP9's eight-tap filters and loop filter, H.264's half samples.
+// Every function gives what its plain counterpart in vp9.cpp or h264.cpp gives, bit for bit. Original NEXUS code.
 #pragma once
 #include <cstddef>
 #include <cstring>
@@ -162,10 +162,54 @@ inline void Edge(u8* p, ptrdiff_t across, ptrdiff_t along, int size, int limit, 
         for (int k = 0; k < 8; ++k) Store(p + k * along - 4, t[k]);
     } else for (int k = from; k < to; ++k) Store(p + (k - 4) * across, out[k]);
 }
+// ---- H.264's half samples: `n` (2, 4 or 8) at a time, nothing read past the last one needed ----
+template <int n> inline V Few(const u8* p) { B8 b = {}; std::memcpy(&b, p, n); return __builtin_convertvector(b, V); }
+template <int n> inline void Put(u8* p, V v) { const B8 b = __builtin_convertvector(v, B8); std::memcpy(p, &b, n); }
+inline V Clip8(V v) { v = v & ~(v < 0); return Pick(v > 255, v - v + 255, v); }
+inline V Six(V a, V b, V c, V d, V e, V f) { return a + f - 5 * (b + e) + 20 * (c + d); }
+template <int n> inline void HalfRow(const u8* s, ptrdiff_t step, u8* d) { // between s[0] and s[step]
+    Put<n>(d, Clip8((Six(Few<n>(s - 2 * step), Few<n>(s - step), Few<n>(s), Few<n>(s + step), Few<n>(s + 2 * step), Few<n>(s + 3 * step)) + 16) >> 5));
+}
+template <int n> inline void SixRow(const u8* s, i16* t) { // the same, not yet rounded, for the ones in the middle of four
+    const V v = Six(Few<n>(s - 2), Few<n>(s - 1), Few<n>(s), Few<n>(s + 1), Few<n>(s + 2), Few<n>(s + 3));
+    std::memcpy(t, &v, 2 * n);
+}
+template <int n> inline void MiddleRow(const i16* t, u8* d) { // t: six rows of 16
+    typedef i32 W __attribute__((vector_size(16)));
+    typedef i16 H4 __attribute__((vector_size(8)));
+    i32 r[8] = {};
+    for (int half = 0; half < n; half += 4) {
+        W w[6];
+        for (int k = 0; k < 6; ++k) { H4 h = {}; std::memcpy(&h, t + 16 * k + half, 2 * (n < 4 ? n : 4)); w[k] = __builtin_convertvector(h, W); }
+        const W five = w[1] + w[4], twenty = w[2] + w[3];
+        const W v = (w[0] + w[5] - ((five << 2) + five) + (twenty << 4) + (twenty << 2) + 512) >> 10;
+        std::memcpy(r + half, &v, 16);
+    }
+    V v;
+    for (int k = 0; k < 8; ++k) v[k] = static_cast<i16>(r[k]);
+    Put<n>(d, Clip8(v));
+}
+template <int n> inline void MeanRow(const u8* a, const u8* b, u8* d) { Put<n>(d, (Few<n>(a) + Few<n>(b) + 1) >> 1); }
+template <int n> inline void ChromaRow(const u8* s, ptrdiff_t below, int a, int b, int c, int e, u8* d) { // weights of the four around, 64 in all
+    const auto by = [](V v, int k) { return v * (v - v + static_cast<i16>(k)); };
+    Put<n>(d, (by(Few<n>(s), a) + by(Few<n>(s + 1), b) + by(Few<n>(s + below), c) + by(Few<n>(s + below + 1), e) + 32) >> 6);
+}
+// Calls f with the number of samples in the type (2, 4, 8) for each part of a row of w = 2, 4, 8 or 16.
+template <typename F> inline void Parts(int w, const F& f) {
+    if (w == 2) f.template operator()<2>(0);
+    else if (w == 4) f.template operator()<4>(0);
+    else for (int x = 0; x < w; x += 8) f.template operator()<8>(x);
+}
 #else
 constexpr bool kFast = false;
 template <int n> inline void Taps(const u8*, ptrdiff_t, const i16*, u8*, bool) {}
 inline void Edge(u8*, ptrdiff_t, ptrdiff_t, int, int, int, int) {}
+template <int n> inline void HalfRow(const u8*, ptrdiff_t, u8*) {}
+template <int n> inline void SixRow(const u8*, i16*) {}
+template <int n> inline void MiddleRow(const i16*, u8*) {}
+template <int n> inline void MeanRow(const u8*, const u8*, u8*) {}
+template <int n> inline void ChromaRow(const u8*, ptrdiff_t, int, int, int, int, u8*) {}
+template <typename F> inline void Parts(int, const F&) {}
 #endif
 
 } // namespace nexus::video::pixels

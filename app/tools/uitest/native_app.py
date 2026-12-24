@@ -48,7 +48,7 @@ async def main():
         early = []
         for _ in range(20): early.append(picture()[0]); await asyncio.sleep(1)
         print("PASS colours in the first seconds: " + " ".join(map(str, early)) + "; most: " + common(), flush=True)
-        begin, first, seen = time.time(), used(), set()
+        begin, first, seen, fps = time.time(), used(), set(), []
         focus([w for w in windows(proc.pid) if size(w)[0] > 600][0])
         ini = open(D + "/System/Engine/config/session.ini", encoding="utf-8").read()
         def bound(what): # the key that the user's bindings give this button or stick direction
@@ -63,14 +63,14 @@ async def main():
         await asyncio.sleep(10)
         key_down(turn, True) # (from here on the picture changes all the time)
         while time.time() - begin < float(SECONDS):
-            c, h = picture(); seen.add(h); colours.append(c)
+            c, h = picture(); seen.add(h); colours.append(c); fps.append(H.api("/api/perf")["sample"].get("fps"))
             if len(colours) % 10 == 0: grown.append(used())
             if not state().get("running"): break
             await asyncio.sleep(5)
         last = used()
         st = state()
         check(st.get("running"), f"it still runs after {int(time.time() - begin)} seconds {'' if st.get('running') else st}")
-        check(min(colours) > 256 and len(seen) > len(colours) // 2, f"{len(seen)} different pictures of {len(colours)}, {min(colours)} to {max(colours)} colours; before it {home[0]}")
+        check(min(colours) > 256 and len(seen) > len(colours) // 2, f"{len(seen)} different pictures of {len(colours)}, {min(colours)} to {max(colours)} colours; before it {home[0]}; frames a second: {" ".join("-" if x is None else f"{x:.0f}" for x in fps)}")
         check(last < first + 150, f"memory: {first} MB at the start, {last} MB at the end ({' '.join(map(str, grown))} on the way)")
         print("PASS its status: " + ", ".join(f"{k} {v}" for k, v in st.items() if v not in (None, "", False, 0) and len(str(v)) < 90), flush=True)
         H.api("/api/emulator/suspend", {"on": True})

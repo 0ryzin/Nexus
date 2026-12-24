@@ -645,6 +645,9 @@ cache. The check of the generated code was a fifth of it; it uses tables instead
 Instructions for the 720p film: 7.32 thousand million before, 4.49 now. The output is libvpx's, bit for bit, for four films (two of them also with the ARM64 code, emulated) and the
 five in `tests/data/video`.
 
+**H.264** (as above, libx264, two B pictures in a row): 1280x720 11.3 to 12.7 ms before, 9.8 to 10.2 now; 1920x1080 24.6 to 25.7 before, 21.6 to 24.7 now; instructions for the 720p
+film 9.2 thousand million before, 7.1 now. ffmpeg's output bit for bit for three films, also with the ARM64 code. What is left is mostly the arithmetic decoder, which goes bit by bit.
+
 **The recompiler on what games do** (`jit_bench`, million guest instructions a second): calls that save registers 1,117, calls through tables 1,004, a lock taken and given
 back with exclusives 434. **System calls** (`nexus_run --jit --core-threads`): a yield 0.55 to 0.63 us, signal and reset of an event 0.75 to 1.0, a service call on a domain object 1.2 to 1.9,
 two threads waking each other 2.7 to 3.6 there and back on one core and 38 on two (2 host processors: the engine does not spin there).

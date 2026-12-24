@@ -66,6 +66,8 @@ protected:
     void Moved(i32 dx, i32 dy) { seen_.dx += dx; seen_.dy += dy; }
     void Wheel(i32 steps) { seen_.wheel += steps; }
     void Focus(bool on);
+    const std::bitset<256>& held() const { return seen_.keys; }
+    void StillHeld(u32 usage) { if (usage && usage < 256) seen_.keys[usage] = true; } // (no new press)
     // The USB usage of a key by its number in Linux's evdev, which PC/AT set 1 scan codes share up to 88.
     static u32 UsageOfEvdev(u32 code);
     bool focused() const { return seen_.focused; }
