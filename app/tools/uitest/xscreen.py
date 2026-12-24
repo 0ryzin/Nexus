@@ -12,6 +12,7 @@ X.XStringToKeysym.argtypes = [ctypes.c_char_p]; X.XStringToKeysym.restype = ctyp
 X.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
 X.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
 T.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+X.XInitThreads() # (the mouse is moved beside the rest)
 dpy = X.XOpenDisplay(None)
 root = X.XDefaultRootWindow(dpy)
 # a window that has just gone while it is looked at is no reason to end the test (Xlib would end the process)

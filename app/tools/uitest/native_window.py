@@ -5,7 +5,7 @@
 #
 #   xvfb-run -s "-screen 0 1280x720x24" python3 native_window.py \
 #       <NEXUS binary> <empty folder> <nexus_engine.so> <game_test.nro> [screenshot folder]
-import asyncio, json, os, subprocess, sys
+import asyncio, json, os, subprocess, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "perf"))
 BIN, D, ENGINE, GAME = sys.argv[1:5]
@@ -79,14 +79,23 @@ async def main():
         check(await until(lambda: look() == BLUE), "and its release")
         # the mouse turns the camera (the right stick) while the game has it; it is free while NEXUS is not in front, and
         # the game takes it again when NEXUS comes back, without a click
-        async def turns(s=6):
-            seen = []
-            for k in range(int(s / 0.03)):
-                mouse_moved(14 if k // 10 % 2 else -14, 0)
-                await asyncio.sleep(0.03)
-                if k % 4 == 3:
-                    seen.append(look())
+        async def turns(s=10):
+            """The mouse goes to and fro while the picture is looked at (a look takes long on a slow computer, and the camera stops with the mouse)."""
+            going = True
+            def move():
+                k = 0
+                while going:
+                    mouse_moved(14 if k // 10 % 2 else -14, 0)
+                    k += 1
+                    time.sleep(0.03)
+            mover = threading.Thread(target=move); mover.start()
+            seen, end = [], time.time() + s
+            try:
+                while time.time() < end:
+                    seen.append(await asyncio.to_thread(look))
                     if seen[-1] == VIOLET: return True
+            finally:
+                going = False; mover.join()
             print("  seen:", *dict.fromkeys(seen))
             return False
         check(await turns(), "the mouse turns the camera")
