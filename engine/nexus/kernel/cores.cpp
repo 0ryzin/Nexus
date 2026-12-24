@@ -184,6 +184,11 @@ void Kernel::CoreMain(u32 index, u64 max_instructions) {
         t->on_core = static_cast<i32>(index);
         core.current = t;
         const u64 started = Ticks();
+        // For the SDK's own reckoning of a thread's processor time: this, plus the clock when it asks (Lichii: k_thread.cpp, thread_cpu_time)
+        if (p->switch2) {
+            const u64 spent = p->GuestTicks(t->cpu_ticks) - p->GuestTicks(started);
+            p->memory->Write(t->tls_address + 0x108, &spent, 8);
+        }
         cpu::HaltInfo h;
         u64 n = 0;
         bool turn_over = false;
@@ -223,6 +228,7 @@ void Kernel::CoreMain(u32 index, u64 max_instructions) {
         core.current.reset();
         const u64 ran = Ticks() - started, cycles = TicksToCycles(ran);
         t->turn_ticks += ran;
+        t->cpu_ticks += ran;
         t->cpu_cycles += cycles;
         busy_cycles_[index] += cycles;
         result_.instructions += n;

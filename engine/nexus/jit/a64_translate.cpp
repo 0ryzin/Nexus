@@ -506,6 +506,15 @@ Result TranslateOne(Tr& t, const cpu::Inst& i) {
         else t.SetX(i.rd, v);
         return Result::Continue;
     }
+    case Op::Sys: { // imm = op1:CRn:CRm:op2; the cache operations are op1 3, CRn 7, op2 1
+        const u32 crm = static_cast<u32>(i.imm) >> 3 & 15;
+        if ((static_cast<u32>(i.imm) & ~(15u << 3)) != (3u << 11 | 7u << 7 | 1)) return Result::Fallback;
+        if (crm == 10 || crm == 11 || crm == 14) return Result::Continue; // DC CVAC, CVAU, CIVAC: memory is coherent
+        if (crm != 4) return Result::Fallback;
+        const u32 block = t.Op2(Opc::And, Ty::I64, t.X(i.rd), t.C(~u64{63})), zero = t.C(0); // DC ZVA: what large memsets are made of
+        for (u64 at = 0; at < 64; at += 16) t.StorePair(at ? t.Op2(Opc::Add, Ty::I64, block, t.C(at)) : block, 3, zero, zero);
+        return Result::Continue;
+    }
     case Op::LoadStorePair: {
         const unsigned bytes = 1u << i.size;
         const u32 base = t.XSP(i.rn);

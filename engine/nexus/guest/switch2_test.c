@@ -53,7 +53,10 @@ static u64 pair[2] __attribute__((aligned(16)));
 static u32 lock, plain, ready;
 static u8 stacks[3][0x2000] __attribute__((aligned(16)));
 enum { kRounds = 20000 };
+static u32 own[3];
+static u32 own_handle(void) { u8* t; __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(t)); return *(volatile u32*)(t + 0x110); }
 static void worker(void* arg) {
+    own[(u64)arg] = own_handle();
     __asm__ volatile("ldaddal %w0, wzr, [%1]" :: "r"(1), "r"(&ready) : "memory");
     while (*(volatile u32*)&ready < 3) svcSleepThread(0);
     for (u32 n = 0; n < kRounds; ++n) {
@@ -78,7 +81,6 @@ static void worker(void* arg) {
 __attribute__((noinline, target("branch-protection=pac-ret"))) static u64 twice(u64 v) { return svcGetSystemTick() ? 2 * v : 0; } // (signs its return address)
 
 int nx_main(Handle main_thread) {
-    (void)main_thread;
     u64 v = 0, granule = 0;
     const Result kind = svcGetInfo(&granule, 33, CUR_PROCESS, 0);
     u64 hz;
@@ -111,8 +113,9 @@ int nx_main(Handle main_thread) {
     CHECK(hz == 31250000 && t1 - t0 >= 625000 && t1 - t0 < 62500000 && t0 >= s0 && s1 >= t1, "a counter of 31.25 MHz: 20 ms", t1 - t0, hz);
 
     Handle h[3] = {0, 0, 0};
-    for (s32 k = 0; k < 3; ++k) if (svcCreateThread(&h[k], worker, 0, stacks[k] + sizeof stacks[k], 44, k + 3) || svcStartThread(h[k])) svcBreak(0, 1, (u64)k);
+    for (s32 k = 0; k < 3; ++k) if (svcCreateThread(&h[k], worker, (void*)(u64)k, stacks[k] + sizeof stacks[k], 44, k + 3) || svcStartThread(h[k])) svcBreak(0, 1, (u64)k);
     for (u32 k = 0; k < 3; ++k) { s32 index; svcWaitSynchronization(&index, &h[k], 1, -1); }
+    CHECK(main_thread && own_handle() == main_thread && own[0] == h[0] && own[1] == h[1] && own[2] == h[2], "each thread's handle in its local region: the owner of the SDK's mutexes", own_handle(), own[0]);
     CHECK(counter == 3 * kRounds, "LDADD on three cores", counter, 3 * kRounds);
     CHECK(pair[0] == 3 * kRounds && pair[1] == 9 * kRounds, "CASP on three cores", pair[0], pair[1]);
     CHECK(plain == 3 * kRounds, "a lock made of SWPA and STLR", plain, 3 * kRounds);

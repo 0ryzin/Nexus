@@ -1259,6 +1259,13 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 11 showed** (24 Dec 2026). *Ocarina of Time*: the noted instructions ("steps:") show a mutex in the new heap that is tried 170 times and never
+  taken; the function that names its owner reads a word of the thread's local region and gets 0. The console's newer kernels leave the thread's own
+  handle there, at 0x110 (Lichii: `k_process.cpp`, `svc_thread.cpp`), and the Switch 2's SDK relies on it. **Fixed** in `Kernel::CreateThread`; also the thread's processor
+  time at 0x108. **Test:** `guest_switch2` compares the handles of four threads. *Final Fantasy Resonance*: the fix for the pool of 0x21000 bytes was right; it
+  now queues a first picture and asked the window for its history of buffers (transaction 17), which was missing (`horizon/vi.cpp`, `test_vi.c`). **Also:** `DC ZVA`, of which
+  large memsets are made, went through the interpreter one block at a time: 1 GiB took 1.6 to 2.1 s, now 0.3 to 0.4 s (2-core build machine); Ocarina clears
+  about 7 GB at its start. **Not yet run with the games.**
 - **What test build 10 showed** (24 Dec 2026, both games ended themselves again). *Final Fantasy Resonance* loads in 5.7 s now (34 s before) and opens the
   graphics driver. The trail shows its memory pools being made: two calls of the driver, the memory marked as uncached, more calls. The last pool, of
   0x21000 bytes, had its mark taken back after three calls, and the program gave up. It is the only one whose size is no multiple of a big page.

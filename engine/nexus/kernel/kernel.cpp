@@ -229,6 +229,9 @@ Result Kernel::CreateThread(Process& p, u64 entry, u64 arg, u64 stack_top, i32 p
         p.tls_free.push_back(tls);
         return r;
     }
+    // The thread's own handle, which the console's newer kernels leave in its local region (fact from Lichii: k_process.cpp, svc_thread.cpp).
+    // The Switch 2's SDK has the owner of every mutex from there.
+    if (p.switch2) p.memory->Write(tls + 0x110, &h, 4); // (homebrew for the first console has that place for itself)
     p.threads.push_back(t);
     if (out) *out = t;
     if (out_handle) *out_handle = h;
@@ -588,7 +591,7 @@ void Kernel::DescribeBreak(const cpu::State& s, GuestMemory& memory, const Threa
             line += " " + Hex(e.pc).substr(2);
             for (int i = 0; i < 2; ++i) if (e.reg[i] != 0xFF) line += (e.reg[i] == 31 ? std::string(":sp=") : ":x" + std::to_string(e.reg[i]) + "=") + Hex(e.value[i]).substr(2);
             if (e.flags != flags) line += ":f" + std::to_string(flags = e.flags);
-            if (line.size() > 700) { Trace("steps:" + line); line.clear(); }
+            if (line.size() > 350) { Trace("steps:" + line); line.clear(); }
         }
         if (!line.empty()) Trace("steps:" + line);
         Trace("steps: " + std::to_string(t->stepped) + " noted in all" + (t->steps_left ? "" : "; the last ones before the end are not among them"));

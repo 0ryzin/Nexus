@@ -247,6 +247,21 @@ void HighPcTest() {
     CHECK(d.empty(), "AArch64 PC 0x%llx: %s", (unsigned long long)s.x[30], d.c_str());
 }
 
+// DC ZVA (translated) against the interpreter: every place within a block, and memory that is not there
+void ZeroBlockTest() {
+    for (const u64 at : {kBase + 0x2000, kBase + 0x2001, kBase + 0x203F, kBase + 0x2FF8, kBase + kSize - 1, kBase + kSize + 0x40}) {
+        Pair p;
+        p.Load({0xD50B7421, 0xD50B7A21, 0x91010021, 0xD4200000}); // dc zva, x1; dc cvac, x1; add x1, x1, #64; brk
+        const std::vector<u8> full(0xE000, 0xA5);
+        p.mi.Write(kBase + 0x2000, full.data(), full.size());
+        p.mj.Write(kBase + 0x2000, full.data(), full.size());
+        State s; s.pc = kBase; s.x[1] = at;
+        p.Set(s);
+        const std::string d = p.Run(5);
+        CHECK(d.empty(), "DC ZVA at %llx: %s", (unsigned long long)at, d.c_str());
+    }
+}
+
 struct Pair32 {
     FlatMemory mi{kBase, kSize}, mj{kBase, kSize};
     A32Interpreter ref{mi};
@@ -335,6 +350,7 @@ int main(int argc, char** argv) {
     WatchTest();
     BudgetTests();
     HighPcTest();
+    ZeroBlockTest();
     A32Tests();
     std::printf("jit directed tests: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

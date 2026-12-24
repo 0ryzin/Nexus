@@ -476,6 +476,12 @@ bool Transact(ViState& vi, Layer& l, u32 code, const std::vector<u8>& in, std::v
         s.buffer = std::move(b);
         break;
     }
+    case 17: { // GET_BUFFER_HISTORY(how many at most) -> status, how many, {frame, queued at, shown at, state} each. None are kept (Lichii answers so too, unless told otherwise).
+        r.I32();
+        w.I32(kNoError);
+        w.I32(0);
+        break;
+    }
     default: return fail("transaction " + std::to_string(code));
     }
     reply = w.Serialize();

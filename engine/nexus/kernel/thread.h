@@ -49,6 +49,7 @@ public:
     u64 affinity_mask = 1;
     bool paused = false;     // svcSetThreadActivity: not scheduled until resumed
     i32 on_core = -1;        // with a host thread per core: the one whose generated code has the registers now
+    u64 cpu_ticks = 0;         // of the processor, in all (with a host thread per core)
     u64 turn_instructions = 0; // the same, in the deterministic scheduler
     // The last instructions of a program that is starting: where, and what each one changed. A program that gives up right
     // after a call of the kernel is explained by them (Kernel::DescribeBreak).

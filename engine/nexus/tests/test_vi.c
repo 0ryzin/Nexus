@@ -235,6 +235,14 @@ static void Queue(s32 binder_id, Handle vsync) {
     CHECK(nx_event_signaled(release.revent), "showing slot 1 released slot 0 (event signaled)");
     CHECK(bqDequeueBuffer(&b, true, W, H, PIXEL_FORMAT_RGBA_8888, gb[0].usage, &slot, &fence) == 0 && slot == 0 && fence.num_fences == 0, "DEQUEUE after release: slot 0");
     CHECK(bqCancelBuffer(&b, slot, &fence) == 0, "CANCEL_BUFFER");
+    { // what FINAL FANTASY RESONANCE asks after its first picture
+        Parcel in, answer;
+        parcelCreate(&in);
+        parcelCreate(&answer);
+        parcelWriteInterfaceToken(&in, "android.gui.IGraphicBufferProducer");
+        parcelWriteInt32(&in, 8);
+        CHECK(parcelTransact(&b, 17, &in, &answer) == 0 && parcelReadInt32(&answer) == 0 && parcelReadInt32(&answer) == 0, "GET_BUFFER_HISTORY: none");
+    }
     nx_advance_ms(17);
     CHECK(nx_frame_count() == f0 + 2, "no new frame without a queued buffer");
     // a swap interval of 2: each picture stays for two refreshes (a game with 30 pictures a second)
