@@ -377,25 +377,27 @@ bool ReadProgramCode(AddressSpace& as, u64 addr, u32 header_bytes, const Constan
 }
 // The same, without the analysis when the code and the constants it depended on are still what they were
 // at that address the last time (the usual case: programs are drawn with again and again).
-bool ReadProgramCached(ProgramCodeCache& cache, AddressSpace& as, u64 addr, u32 header_bytes, const ConstantBufferBinding* cbufs, std::vector<u8>& out,
-                       std::map<u32, u32>& constants, std::string& why) {
+// The code stays where it is until the next call.
+const ProgramCode* ReadProgramCached(ProgramCodeCache& cache, AddressSpace& as, u64 addr, u32 header_bytes, const ConstantBufferBinding* cbufs, std::string& why) {
     auto it = cache.find({as.id(), addr});
     if (it != cache.end() && it->second.header_bytes == header_bytes) {
-        out.resize(it->second.code.size());
-        bool same = as.Read(addr, out.data(), out.size()) && out == it->second.code;
+        const std::vector<u8>& code = it->second.code;
+        static thread_local std::vector<u8> now_there; // (only ever grows: nothing is cleared at each draw)
+        if (now_there.size() < code.size()) now_there.resize(code.size());
+        bool same = as.Read(addr, now_there.data(), code.size()) && !std::memcmp(now_there.data(), code.data(), code.size());
         for (auto [at, v] : it->second.constants) {
             const ConstantBufferBinding& b = cbufs[at >> 16];
             u32 now = 0;
             same = same && b.valid && (at & 0xFFFF) + 4 <= b.size && b.Read(as, at & 0xFFFF, &now, 4) && now == v;
         }
-        if (same) { constants = it->second.constants; return true; }
+        if (same) return &it->second;
     }
-    out.clear();
-    constants.clear();
-    if (!ReadProgramCode(as, addr, header_bytes, cbufs, out, constants, why)) return false;
+    ProgramCode p;
+    p.header_bytes = header_bytes;
+    if (!ReadProgramCode(as, addr, header_bytes, cbufs, p.code, p.constants, why)) return nullptr;
+    p.hash = shader::ShaderCache::HashCode(p.code);
     if (cache.size() >= 4096) cache.clear();
-    cache[{as.id(), addr}] = {header_bytes, out, constants};
-    return true;
+    return &(cache[{as.id(), addr}] = std::move(p));
 }
 
 // ---------------- MAXWELL_B (0xB197) ----------------
@@ -601,15 +603,18 @@ private:
             st.binding_group = Bits(regs_[(0x2010 + j * 64) / 4], 2, 0);   // SET_PIPELINE_BINDING(j)
             if (st.binding_group >= 5) return c.Gap("GPU channel error: binding group " + std::to_string(st.binding_group));
             st.cbufs = cbuf_bind_[st.binding_group];
-            std::vector<u8> guest;
+            std::vector<u8> made; // a program that is not one of the guest's as it is
+            const std::vector<u8>* code = &made;
+            u64 code_hash = 0;
             std::string why;
             std::map<u32, u32> constants;
-            if (j == 4 && d.fills_rectangles) guest = shader::FillRectangleProgram(written, FlatInputs(region, c.as), regs_[0x1684 / 4] & 1);
-            else if (!ReadProgramCached(c.gpu.program_code, c.as, st.program_address, shader::ShaderHeader::kSize, st.cbufs.data(), guest, constants, why)) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + why);
+            if (j == 4 && d.fills_rectangles) made = shader::FillRectangleProgram(written, FlatInputs(region, c.as), regs_[0x1684 / 4] & 1);
+            else if (const ProgramCode* p = ReadProgramCached(c.gpu.program_code, c.as, st.program_address, shader::ShaderHeader::kSize, st.cbufs.data(), why)) { code = &p->code; code_hash = p->hash; constants = p->constants; }
+            else return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + why);
             if (j == 0) { // VERTEX_CULL_BEFORE_FETCH: compiled with the vertex program that follows it
                 if (!d_stage(1)) return c.Gap("draw: vertex program A without a vertex program B");
                 if (Bits(regs_[(0x2010 + 64) / 4], 2, 0) != st.binding_group) return c.Gap("draw: vertex programs A and B with different constant buffers");
-                program_a = std::move(guest);
+                program_a = *code;
                 first_constants = std::move(constants);
                 st.enabled = false;
                 continue;
@@ -618,8 +623,10 @@ private:
             iface.constants = std::move(constants);
             if (j == 1 && !program_a.empty()) {
                 iface.first_program = static_cast<u32>(program_a.size());
-                program_a.insert(program_a.end(), guest.begin(), guest.end());
-                guest = std::move(program_a);
+                program_a.insert(program_a.end(), code->begin(), code->end());
+                made = std::move(program_a);
+                code = &made;
+                code_hash = 0;
                 iface.constants.merge(first_constants);
             }
             iface.cbuf_binding_base = j * 18;
@@ -653,7 +660,7 @@ private:
             // (open-gpu-doc names; deko3d leaves the attribute on and sets the size register, so the
             // register decides unless the program writes a size)
             const u32 last_vtg = d_stage(4) ? 4u : d_stage(3) ? 3u : 1u;
-            const bool points = j == 4 ? ReadOutputTopology(guest) == 1 : j == 3 ? Bits(regs_[0x320 / 4], 9, 8) == 0 : d.topology == 0;
+            const bool points = j == 4 ? ReadOutputTopology(*code) == 1 : j == 3 ? Bits(regs_[0x320 / 4], 9, 8) == 0 : d.topology == 0;
             if (j == last_vtg) {
                 if (feedback)
                     for (u32 b = 0; b < 4; ++b) { // SET_STREAM_OUT_BUFFER_ENABLE, _CONTROL_COMPONENT_COUNT, _STRIDE, _LAYOUT_SELECT
@@ -705,7 +712,7 @@ private:
                 if (nv == 0) return c.Gap("draw: a geometry program with topology " + std::to_string(topology));
                 iface.geometry_input_vertices = nv;
             }
-            st.shader = c.gpu.shader_cache->Get(st.stage, guest, iface);
+            st.shader = c.gpu.shader_cache->Get(st.stage, *code, iface, code_hash);
             if (!st.shader->Ok()) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + st.shader->error);
             // textures with integer formats are sampled with integer types: compiled again with their handles
             // (a texture that cannot be read is left to the renderer, which names the reason)
@@ -713,7 +720,7 @@ private:
             const auto read = st.shader->generic_inputs;
             if (j > 1) for (u32 k = 0; k < read.size(); ++k) iface.missing_inputs[k] = read[k] & ~written[k];
             if (iface.missing_inputs != decltype(iface.missing_inputs){} || !iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty() || !iface.texture_compare.empty() || !iface.image_shape.empty()) {
-                st.shader = c.gpu.shader_cache->Get(st.stage, guest, iface);
+                st.shader = c.gpu.shader_cache->Get(st.stage, *code, iface, code_hash);
                 if (!st.shader->Ok()) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + st.shader->error);
             }
             written = st.shader->generic_outputs;
@@ -1151,7 +1158,6 @@ private:
         if (F(1495, 1472)) return c.Gap("compute launch: SHADER_LOCAL_MEMORY_HIGH_SIZE (call-return stack memory)");
         const u64 region = (u64{regs_[0x1608 / 4] & 0xFF} << 32) | regs_[0x160C / 4];
         const u64 program = region + F(287, 256);
-        std::vector<u8> guest;
         std::string why;
         ComputeCall call;
         for (u32 i = 0; i < 8; ++i) {
@@ -1161,7 +1167,9 @@ private:
             b.size = F(991 + i * 64, 975 + i * 64);
         }
         shader::StageInterface iface;
-        if (!ReadProgramCached(c.gpu.program_code, c.as, program, 0, call.cbufs.data(), guest, iface.constants, why)) return c.Gap("compute launch: program at " + Hex(program) + ": " + why);
+        const ProgramCode* const code = ReadProgramCached(c.gpu.program_code, c.as, program, 0, call.cbufs.data(), why);
+        if (code) iface.constants = code->constants;
+        else return c.Gap("compute launch: program at " + Hex(program) + ": " + why);
         iface.cbuf_binding_base = 0;
         iface.texture_binding_base = 18;
         iface.global_table_binding = 18 + 32;
@@ -1173,12 +1181,12 @@ private:
         iface.compute_shared_bytes = F(561, 544);
         call.regs = regs_.data();
         call.sampler_via_header = F(382, 382);
-        call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, guest, iface);
+        call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, code->code, iface, code->hash);
         if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
         // integer textures are sampled with integer types: compiled again with their handles (as for draws)
         TextureTypes(c.gpu, iface, *call.shader, regs_.data(), call.cbufs.data(), c.as, call.sampler_via_header);
         if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty() || !iface.texture_compare.empty() || !iface.image_shape.empty()) {
-            call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, guest, iface);
+            call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, code->code, iface, code->hash);
             if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
         }
         call.grid[0] = F(415, 384);

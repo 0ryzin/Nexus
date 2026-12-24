@@ -3,7 +3,7 @@
 // of a 1280x720 colour target and its depth target, `draws` small textured triangles (16 textures,
 // each draw with its own vertices and constants), one full-screen triangle that samples the first
 // target into a second one, and the CPU's read of the picture (as vi does for the window).
-// gpu_bench [frames] [draws] [cpu-read 0|1]. With lavapipe the times say what NEXUS and a software
+// gpu_bench [frames] [draws] [cpu-read 0|1] [program KiB]: programs of games have some kilobytes, these fill up with NOPs. With lavapipe the times say what NEXUS and a software
 // rasteriser cost on this processor, nothing about a GPU. Original NEXUS code.
 #include <bit>
 #include <chrono>
@@ -35,6 +35,7 @@ struct Bench {
     Gpu gpu;
     Channel ch;
     std::vector<u32> words;
+    u32 program_kib = 0;
     Bench(Renderer* r) {
         mem->MapNew(kCpu, kSize, mem::PermRW);
         auto as = std::make_shared<AddressSpace>();
@@ -63,12 +64,18 @@ struct Bench {
     void Handle(u32 tic) { Inc(0x238C, {0x0C, tic | (0u << 20)}); } // LOAD_CONSTANT_BUFFER: the handle at c[2][0xC]
     void Draw() { Inc(0x1618, {4}); Inc(0xD74, {0, 3}); Inc(0x1614, {0}); }
     void Setup() {
-        const auto vs = shader_programs::Vertex(), ps = shader_programs::PixelWithTexture();
+        auto vs = shader_programs::Vertex(), ps = shader_programs::PixelWithTexture();
+        for (auto* p : {&vs, &ps}) {
+            std::vector<u64> fill; // after the header: a scheduling word and three instructions
+            for (u32 k = 0; k < program_kib * 32; ++k) fill.insert(fill.end(), {0, 0x50b0000000070f00ull, 0x50b0000000070f00ull, 0x50b0000000070f00ull});
+            const u8* const b = reinterpret_cast<const u8*>(fill.data());
+            p->insert(p->begin() + 0x50, b, b + fill.size() * 8);
+        }
         Put(kPrograms, vs.data(), vs.size());
-        Put(kPrograms + 0x400, ps.data(), ps.size());
+        Put(kPrograms + 0x8000, ps.data(), ps.size());
         Inc(0x1608, {u32(kPrograms >> 32), u32(kPrograms)});
         Inc(0x2000 + 64, {1u | (1u << 4)}); Inc(0x2004 + 64, {0}); Inc(0x2010 + 64, {0});
-        Inc(0x2000 + 5 * 64, {1u | (5u << 4)}); Inc(0x2004 + 5 * 64, {0x400}); Inc(0x2010 + 5 * 64, {4});
+        Inc(0x2000 + 5 * 64, {1u | (5u << 4)}); Inc(0x2004 + 5 * 64, {0x8000}); Inc(0x2010 + 5 * 64, {4});
         Inc(0x2380, {0x100, u32(kCbuf >> 32), u32(kCbuf)});
         Inc(0x2410 + 4 * 32, {1u | (2u << 4)});
         Inc(0x2608, {2});
@@ -126,6 +133,7 @@ int main(int argc, char** argv) {
     if (!dev) { std::printf("skipped: no Vulkan device (%s)\n", why.c_str()); return 77; }
     vk::VulkanRenderer renderer(*dev);
     Bench b(&renderer);
+    b.program_kib = argc > 4 ? std::min(std::atoi(argv[4]), 28) : 0;
     b.Setup();
     std::vector<u8> screen(BlockLinear{kW * 4, kH, 1, kBh, 0}.size());
     using clock = std::chrono::steady_clock;

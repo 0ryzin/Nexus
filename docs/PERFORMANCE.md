@@ -607,3 +607,9 @@ Decryption alone: 87 MiB/s before, 1,300 to 2,000 MiB/s now (one core).
 249 million now. The driver was asked for the properties of a format at every draw, for each vertex attribute and texture (12%), and the pixel
 program's header was read again each time (8%). Largest parts left: descriptor sets (lavapipe's own allocation), memory allocation (about 15%),
 the shader cache's key (4%).
+
+**Programs of a real size.** The benchmark's programs have some hundred bytes, a game's have kilobytes, and the engine copied and hashed the whole
+program at each draw, byte by byte, once or twice for each stage. `gpu_bench` can now fill its programs up (fourth argument, in KiB). One lookup in the
+shader cache: 12 KiB 24.1 us before, 1.5 us with a hash of 32 bytes at a time, and next to nothing now that the hash is kept with the code (the code in guest
+memory is still compared at each draw). `gpu_bench 40 600 0 12`: 63.9 to 64.9 ms a frame before, 38.9 to 49.9 ms now, on 2 cores with software Vulkan, which
+draws most of that time itself.

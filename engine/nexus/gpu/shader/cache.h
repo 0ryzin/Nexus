@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "gpu/shader/opt.h"
@@ -89,7 +90,8 @@ public:
     explicit ShaderCache(CacheConfig config = {}) : config_(std::move(config)) {}
 
     // The compiled shader for these bytes, from the cache or compiled now.
-    std::shared_ptr<const CompiledShader> Get(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface);
+    std::shared_ptr<const CompiledShader> Get(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, u64 code_hash = 0); // code_hash: HashCode(guest), if known
+    static u64 HashCode(const std::vector<u8>& guest);
 
     // The one entry with this key; null if there is none, or more than one.
     std::shared_ptr<const CompiledShader> Find(u64 key) const {
@@ -113,7 +115,9 @@ public:
 private:
     CacheConfig config_;
     mutable std::mutex lock_;
-    std::multimap<u64, std::shared_ptr<const CompiledShader>> entries_;
+    static u64 Quick(SpirvStage stage, u64 code_hash, const StageInterface& iface); // of this run only: Key is what the file has
+    std::multimap<u64, std::shared_ptr<const CompiledShader>> entries_;                  // by Key
+    std::unordered_multimap<u64, std::shared_ptr<const CompiledShader>> quick_;         // the same ones, by Quick: looked up at every draw
     Stats stats_;
 };
 

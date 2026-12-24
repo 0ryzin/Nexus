@@ -29,7 +29,22 @@ struct Hash {
     void Str(const std::string& s) { U32(static_cast<u32>(s.size())); Bytes(s.data(), s.size()); }
 };
 
-void HashIface(Hash& h, const StageInterface& i) {
+// The same for this run's memory, where it is needed at every draw: 32 bytes at a time.
+struct QuickHash {
+    u64 h = 0x9E3779B97F4A7C15ull;
+    static u64 Mix(u64 a, u64 b) { a = (a ^ b) * 0xD6E8FEB86659FD93ull; return a ^ a >> 32; }
+    void U32(u32 v) { h = Mix(h, v); }
+    void Bytes(const u8* p, size_t n) {
+        u64 lane[4] = {h, h ^ 0xA0761D6478BD642Full, h ^ 0xE7037ED1A0B428DBull, h ^ 0x8EBC6AF09C88C6E3ull}, w[4];
+        for (; n >= 32; p += 32, n -= 32) {
+            std::memcpy(w, p, 32);
+            for (int k = 0; k < 4; ++k) lane[k] = Mix(lane[k], w[k]);
+        }
+        for (u64 l : lane) h = Mix(h, l);
+        for (; n; ++p, --n) h = Mix(h, *p);
+    }
+};
+template <typename H> void HashIface(H& h, const StageInterface& i) {
     for (AttrType t : i.vertex_input) h.U32(static_cast<u32>(t));
     for (AttrType t : i.color_output) h.U32(static_cast<u32>(t));
     h.U32(i.cbuf_binding_base);
@@ -264,6 +279,20 @@ u64 ShaderCache::Key(const CacheConfig& c, SpirvStage stage, const std::vector<u
     return h.h;
 }
 
+u64 ShaderCache::HashCode(const std::vector<u8>& guest) {
+    QuickHash h;
+    h.U32(static_cast<u32>(guest.size()));
+    h.Bytes(guest.data(), guest.size());
+    return h.h ? h.h : 1;
+}
+u64 ShaderCache::Quick(SpirvStage stage, u64 code_hash, const StageInterface& iface) {
+    QuickHash h;
+    h.h = QuickHash::Mix(h.h, code_hash);
+    h.U32(static_cast<u32>(stage));
+    HashIface(h, iface);
+    return h.h;
+}
+
 void NoteFlatInputs(CompiledShader& ps) {
     ps.flat_inputs = false;
     if (ps.stage != SpirvStage::Fragment) return;
@@ -283,11 +312,11 @@ void NoteFlatInputs(CompiledShader& ps) {
     ps.flat_inputs = false;
 }
 
-std::shared_ptr<const CompiledShader> ShaderCache::Get(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface) {
-    const u64 key = Key(config_, stage, guest, iface);
+std::shared_ptr<const CompiledShader> ShaderCache::Get(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, u64 code_hash) {
+    const u64 quick = Quick(stage, code_hash ? code_hash : HashCode(guest), iface);
     {
         std::lock_guard<std::mutex> l(lock_);
-        auto [lo, hi] = entries_.equal_range(key);
+        auto [lo, hi] = quick_.equal_range(quick);
         bool collided = false;
         for (auto it = lo; it != hi; ++it) {
             const CompiledShader& e = *it->second;
@@ -302,11 +331,12 @@ std::shared_ptr<const CompiledShader> ShaderCache::Get(SpirvStage stage, const s
     on_device.wide_lanes = config_.wide_lanes;
     const auto from = std::chrono::steady_clock::now();
     auto compiled = std::make_shared<CompiledShader>(CompileGraphics(stage, guest, on_device, config_.denorm));
-    compiled->cache_key = key;
+    const u64 key = compiled->cache_key = Key(config_, stage, guest, iface);
     NoteFlatInputs(*compiled);
     std::lock_guard<std::mutex> l(lock_);
     stats_.compile_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
     entries_.emplace(key, compiled);
+    quick_.emplace(quick, compiled);
     return compiled;
 }
 
@@ -595,7 +625,10 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         for (auto it = lo; it != hi; ++it) present |= it->second->guest == e->guest && it->second->stage == e->stage && SameIface(it->second->iface, e->iface);
         e->cache_key = key;
         NoteFlatInputs(*e);
-        if (!present) entries_.emplace(key, std::move(e));
+        if (!present) {
+            quick_.emplace(Quick(e->stage, HashCode(e->guest), e->iface), e);
+            entries_.emplace(key, std::move(e));
+        }
         ++loaded;
     }
     {

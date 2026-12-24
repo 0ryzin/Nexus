@@ -248,6 +248,7 @@ struct Channel {
 struct ProgramCode {
     u32 header_bytes = 0;
     std::vector<u8> code;
+    u64 hash = 0;          // ShaderCache::HashCode of it
     std::map<u32, u32> constants; // constant buffer words the code's extent depended on (jump tables)
 };
 using ProgramCodeCache = std::map<std::pair<u64, u64>, ProgramCode>;
