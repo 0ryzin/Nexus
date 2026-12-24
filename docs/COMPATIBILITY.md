@@ -26,7 +26,9 @@ Only what was seen on a user's computer. A start is not "works".
 | Final Fantasy Resonance (0100606026F12000) | 1.0.0 | 0.9.14 (`787bd0a`) | Windows, RTX 4060 | Stopped after 5 s, no picture: a cloned file system session. Fixed in source, **not tried again** |
 | Final Fantasy Resonance (0100606026F12000) | 1.0.0 | 0.9.14 test 7 (`a1bed6a`) | Windows, RTX 4060 | Further (24 Dec, 17:31): loads its modules, opens its files, reads from them; 1.1 s after its start it ends itself (`SetTerminateResult`, `svcBreak`), before its first picture. The production engine shows its title screen. Cause not known yet; the report tells more since the next build. |
 | Final Fantasy Resonance (0100606026F12000) | 1.0.0 | 0.9.14 test 8 (`74dcbda`) | Windows, RTX 4060 | The same place (24 Dec, 18:26), and the cause: `MapPhysicalMemory` refused 6 MiB, wrongly (docs/REGRESSION_HISTORY.md). Fixed after build 8; to be tried with build 9 |
+| Final Fantasy Resonance (0100606026F12000) | 1.0.0 | 0.9.14 test 9 (`adf4f37`) | Windows, RTX 4060 | Further (24 Dec, 19:40): reads its data and starts its threads; ends itself after 3.6 s with 2162-0001, no picture yet. Cause found (sockets) and fixed after build 9 |
 | Zelda: Ocarina of Time (0400486024DEC000) | v131072 | 0.9.14 (`787bd0a`) | Windows, RTX 4060 | Cannot run: a Switch 2 game. The independent engine is for the original Switch |
+| Zelda: Ocarina of Time (0400486024DEC000) | v131072 | 0.9.14 test 9 (`adf4f37`) | Windows, RTX 4060 | Starts as a Switch 2 game and stops at its first request to the system, no picture (24 Dec, 19:40). What follows it was written since; to be tried with build 10 |
 
 ## Local multiplayer (0.9.8, engine patch 0050)
 

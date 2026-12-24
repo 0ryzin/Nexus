@@ -3,6 +3,7 @@
 // the 0xC56F channel's own methods, Turing macros, and Ampere programs that the Vulkan renderer draws and launches. The
 // test reads guest memory back and compares it with what must be there. Exits 77 (skipped) without a Vulkan device.
 // On lavapipe, a software rasteriser: a pass says nothing about GPU hardware, nor about a game.
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -60,7 +61,7 @@ struct Rig {
         start = pb;
     }
     bool Submit(std::string& gap) {
-        Entry();
+        if (pb != start) Entry();
         std::vector<GpfifoEntry> v;
         v.swap(entries);
         gap.clear();
@@ -265,6 +266,48 @@ int main() {
         CHECK(!bad, "compute: %d words differ (%u)", bad, out[0]);
         CHECK(r.R32(kBuf + 0x800) == 0xC0DE && r.R32(kBuf + 0x810) == 0xC0DF, "compute: semaphores %x %x", r.R32(kBuf + 0x800), r.R32(kBuf + 0x810));
     }
+    { // 3b: REDUX and MATCH: one value of all threads that run together (as many as the device puts in a subgroup)
+        Rig r(&renderer);
+        a::Asm cs;
+        cs << a::Raw(0x919).F(16, 8, 0).F(72, 8, 0x21).F(81, 3, 7) << a::Mov(2, a::cb(0, 0)) << a::Mov(3, a::cb(0, 4))
+           << a::Raw(0x825).F(16, 8, 4).F(24, 8, 0).F(32, 32, 32).F(64, 8, 2).F(81, 3, 7).F(87, 4, 15) // r4 = r0 * 32 + r2
+           << a::Raw(0x381).F(16, 8, 6).F(24, 8, 4).F(72, 1, 1).F(73, 3, 4);
+        const auto store = [&](u32 reg, u32 at) { cs << a::Raw(0x386).F(24, 8, 4).F(32, 8, reg).F(40, 24, at).F(72, 1, 1).F(73, 3, 4); };
+        const u32 kinds[6][2] = {{0, 0}, {1, 0}, {2, 0}, {3, 0}, {4, 1}, {5, 0}}; // and, or, xor, sum, least (signed), most (unsigned)
+        for (u32 n = 0; n < 6; ++n) { cs << a::Raw(0x3C4).F(16, 6, 8).F(24, 8, 6).F(73, 1, kinds[n][1]).F(78, 3, kinds[n][0]) << a::Mov(9, a::ur(8)); store(9, 4 + 4 * n); }
+        cs << a::Raw(0x3A1).F(16, 8, 9).F(24, 8, 6).F(79, 1, 1).F(81, 3, 7);
+        store(9, 28);
+        cs << a::Exit();
+        r.Program(kPrograms + 0x2000, nullptr, cs);
+        std::vector<u32> b(64 * 8), x(64);
+        for (u32 i = 0; i < 64; ++i) b[i * 8] = x[i] = i % 4 == 3 ? 0x80000005u : (i % 4) * 0x01234567u + 0x10;
+        r.Put(kBuf, b.data(), b.size() * 4);
+        const u32 words[2] = {u32(kBuf), u32(kBuf >> 32)};
+        r.Put(kCbuf + 0x200, words, 8);
+        u32 q[64] = {};
+        const auto set = [&](u32 hi, u32 lo, u64 v) { for (u32 k = lo; k <= hi; ++k) if (v >> (k - lo) & 1) q[k / 32] |= 1u << (k % 32); };
+        set(583, 580, 3); set(1567, 1536, u32(kPrograms + 0x2000)); set(1584, 1568, (kPrograms + 0x2000) >> 32);
+        set(415, 384, 1); set(431, 416, 1); set(463, 448, 1); set(607, 592, 64); set(623, 608, 1); set(639, 624, 1);
+        set(640, 640, 1); set(1055, 1024, u32(kCbuf + 0x200)); set(1072, 1056, (kCbuf + 0x200) >> 32); set(1087, 1075, 0x10);
+        r.Put(kQmd, q, 256);
+        r.Inc(1, 0x2B4, {u32(kQmd >> 8)}); r.Inc(1, 0x2BC, {3});
+        CHECK(r.Submit(gap), "reductions: %s", gap.c_str());
+        r.Get(kBuf, b.data(), b.size() * 4);
+        bool fits = false;
+        for (u32 group = 4; group <= 32; group *= 2) {
+            int bad = 0;
+            for (u32 i = 0; i < 64; ++i) {
+                u32 e[7] = {~0u, 0, 0, 0, 0x7FFFFFFF, 0, 0};
+                for (u32 k = i / group * group; k < i / group * group + group; ++k) {
+                    e[0] &= x[k]; e[1] |= x[k]; e[2] ^= x[k]; e[3] += x[k]; e[4] = u32(std::min(i32(e[4]), i32(x[k]))); e[5] = std::max(e[5], x[k]);
+                    if (x[k] == x[i]) e[6] |= 1u << (k % group);
+                }
+                for (u32 k = 0; k < 7; ++k) bad += b[i * 8 + 1 + k] != e[k];
+            }
+            fits |= !bad;
+        }
+        CHECK(fits, "reductions fit no size of a subgroup (%x %x %x %x %x %x %x)", b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+    }
     { // 4: the copy class: lines into a block-linear surface at an origin of 32-bit coordinates, and the channel's semaphores
         Rig r(&renderer);
         std::vector<u32> src(8 * 4);
@@ -283,6 +326,21 @@ int main() {
         for (u32 y = 0; y < 4; ++y) for (u32 x = 0; x < 8; ++x) bad += r.R32(kTarget + bl.Offset((16 + x) * 4, 5 + y)) != src[y * 8 + x];
         CHECK(!bad, "copy: %d words differ", bad);
         CHECK(r.R32(kBuf + 0x400) == 0x1234 && r.R32(kBuf + 0x404) == 0x5678 && r.R32(kBuf + 0x410) == 9, "channel semaphores: %x %x %x", r.R32(kBuf + 0x400), r.R32(kBuf + 0x404), r.R32(kBuf + 0x410));
+    }
+    { // 5: an entry that ends inside a method's data, a call of another list, then the rest of the data
+        Rig r(&renderer);
+        r.Entry();
+        r.entries.clear();
+        const u64 list = r.pb;
+        r.W((1u << 29) | (5u << 16) | (0x5C / 4)); // SEM_ADDR_LO .. SEM_EXECUTE: two of its five words here
+        r.W(u32(kBuf)); r.W(u32(kBuf >> 32));
+        r.Entry();
+        r.W(77); r.W(0); r.W(1);                     // (where the first one ended)
+        r.Entry();
+        r.Inc(0, 0x50, {0x55});                      // SET_REFERENCE: the called list
+        r.Entry();
+        std::swap(r.entries[1], r.entries[2]);
+        CHECK(r.Submit(gap) && list && r.R32(kBuf) == 77 && r.ch.reference == 0x55, "a method cut by a call: %s, %u, %x", gap.c_str(), r.R32(kBuf), r.ch.reference);
     }
     std::printf("vk_ampere: %d checks, %d failures\n", checks, failures);
     return failures != 0;

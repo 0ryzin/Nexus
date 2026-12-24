@@ -1271,6 +1271,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             if (std::string e = BeforeInPlace(gw, as); !e.empty()) return fail(e);
         }
         if (std::string e = gw.Create(as); !e.empty()) return fail(e);
+        if (gw.in_place() && !view_.left_out.empty()) notices.push_back(view_.left_out);
         table_info = gw.table();
         for (auto [binding, stage] : gbindings) {
             (void)stage;
@@ -1728,6 +1729,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
         if (std::string e = BeforeInPlace(gw, as); !e.empty()) return fail(e);
     }
     if (std::string e = gw.Create(as); !e.empty()) return fail(e);
+    if (gw.in_place() && !view_.left_out.empty()) notices.push_back(view_.left_out);
     if (std::string e = texset.Create(as, samplers_); !e.empty()) return fail(e);
     notices.insert(notices.end(), texset.notices.begin(), texset.notices.end());
     VkDescriptorSet set;

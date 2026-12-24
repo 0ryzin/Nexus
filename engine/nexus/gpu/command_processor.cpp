@@ -217,6 +217,7 @@ Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
             }
             if (w.increment_syncpoint) {
                 ch.queue.pop_front();
+                ch.parked.clear(); // (the end of what was sent together)
                 if (std::string e = Synchronise(*as); !e.empty() && !LeaveOut(e)) return stop(e);
                 syncpoints.Increment(w.increment_syncpoint);
                 progress = true;
@@ -230,8 +231,21 @@ Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
                 progress = true;
                 continue;
             }
-            if (p.count) { p.at = p.writes = 0; p.words = 0; } // (the method whose data the last entry cut)
-            else p = {};
+            if (p.count && e.address() != p.addr && p.method * 4 < 0x3800 && e.words() != p.count &&
+                std::any_of(ch.queue.begin() + 1, ch.queue.end(), [&](const WorkItem& later) { return later.entry.words() && later.entry.address() == p.addr; })) {
+                // the last entry cut a method, and this one is a call: the rest of the data comes at the old place later
+                if (ch.parked.size() >= 8) ch.parked.erase(ch.parked.begin());
+                ch.parked.push_back({p.addr, p.method, p.subchannel, p.count, p.mode});
+                p.count = 0;
+            }
+            if (p.count) { p.at = p.writes = 0; p.words = 0; } // (goes on here)
+            else {
+                p = {};
+                if (const auto k = std::find_if(ch.parked.begin(), ch.parked.end(), [&](const Channel::Parked& x) { return x.resume == e.address(); }); k != ch.parked.end()) {
+                    p.method = k->method; p.subchannel = k->subchannel; p.count = k->count; p.mode = k->mode;
+                    ch.parked.erase(k);
+                }
+            }
             p.active = true;
             p.addr = e.address();
             p.left = e.words();

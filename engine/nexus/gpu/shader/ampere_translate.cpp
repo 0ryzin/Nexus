@@ -704,6 +704,51 @@ private:
         if (i_.Bits(81, 3) != 7) SetP(81, Emit(Opcode::Vote, Type::U1, {v}, mode));
         return true;
     }
+    // The threads that run together of which bit k of x is set.
+    u32 WithBit(u32 x, u32 k) { return Emit(Opcode::Ballot, Type::U32, {Cmp(I_Ne, U(Opcode::And, {x, ImmU(1u << k)}), ImmU(0))}); }
+    u32 Everyone() { return Emit(Opcode::Ballot, Type::U32, {ImmB(true)}); }
+    bool ReduxOf() { // a value of every thread made one, bit by bit
+        const u32 op = i_.Bits(78, 3), flip = op < 4 ? 0 : (i_.Bit(73) ? 0x80000000u : 0) ^ (op == 4 ? ~0u : 0); // (the least is the most of the others)
+        if (op > 5) return Unsupported("operation " + std::to_string(op));
+        u32 x = Reg(i_.Bits(24, 8)), out = ImmU(0), left = Everyone();
+        const u32 all = left;
+        if (flip) x = U(Opcode::Xor, {x, ImmU(flip)});
+        for (u32 n = 0; n < 32; ++n) {
+            const u32 k = 31 - n, with = WithBit(x, k), bit = ImmU(1u << k);
+            if (op == 3) { out = U(Opcode::IAdd, {out, U(Opcode::Shl, {U(Opcode::Popc, {with}), ImmU(k)})}); continue; }
+            u32 on;
+            if (op == 0) on = Cmp(I_Eq, with, all);
+            else if (op == 1) on = Cmp(I_Ne, with, ImmU(0));
+            else if (op == 2) on = Cmp(I_Ne, U(Opcode::And, {U(Opcode::Popc, {with}), ImmU(1)}), ImmU(0));
+            else {
+                const u32 still = U(Opcode::And, {with, left});
+                on = Cmp(I_Ne, still, ImmU(0));
+                left = Sel(on, still, left);
+            }
+            out = U(Opcode::Or, {out, Sel(on, bit, ImmU(0))});
+        }
+        if (flip) out = U(Opcode::Xor, {out, ImmU(flip)});
+        u_ = true;
+        SetD(out);
+        return true;
+    }
+    bool MatchOf() { // the threads with the same value (.ANY), or all of them if they all have it (.ALL)
+        const bool any = i_.Bit(79);
+        const u32 all = Everyone();
+        u32 same = all;
+        for (u32 word = 0; word < (i_.Bit(73) ? 2u : 1u); ++word) {
+            const u32 x = RegAt(i_.Bits(24, 8), word);
+            for (u32 k = 0; k < 32; ++k) {
+                const u32 with = WithBit(x, k), mine = Cmp(I_Ne, U(Opcode::And, {x, ImmU(1u << k)}), ImmU(0));
+                same = U(Opcode::And, {same, Sel(mine, with, U(Opcode::Xor, {with, all}))});
+            }
+        }
+        if (any) { SetD(same); return true; }
+        const u32 agree = Emit(Opcode::Vote, Type::U1, {Cmp(I_Eq, same, all)}, 0);
+        SetD(Sel(agree, all, ImmU(0)));
+        if (i_.Bits(81, 3) != 7) SetP(81, agree);
+        return true;
+    }
     bool ShflOf() {
         const u32 op = i_.Op();
         const bool lane_imm = op == 0x989 || op == 0xF89, bound_imm = op == 0x589 || op == 0xF89;
@@ -1192,6 +1237,8 @@ private:
         case 0x80D: SetP(81, ImmB(false)); SetP(84, ImmB(false)); return true;             // CSMTEST (coarse shading's state: none)
         case 0x3C2: u_ = true; SetD(Reg(i_.Bits(24, 8))); return true;                    // R2UR: the first thread's value; a program that lets others differ asks again for each
         case 0xB82: case 0x582: case 0xAB9: case 0xABB: return LoadConstant();
+        case 0x3C4: return ReduxOf();
+        case 0x3A1: return MatchOf();
         case 0x822: return Fswzadd();
         case 0x389: case 0x589: case 0x989: case 0xF89: return ShflOf();
         case 0x992: Emit(Opcode::MemoryBarrier, Type::Void, {}, i_.Bits(76, 3) ? 1 : 0); return true;

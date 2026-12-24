@@ -13,14 +13,14 @@ The production engine (Lichii) has every row. Its source is read for facts, neve
 | Program life (am, applets) | start, focus, messages, launch parameters, keyboard and error applets | library applets of the system are answered by NEXUS's own dialogs | Switch 2 commands (320, 321, 2000, 2400) | T H G |
 | Files (fsp, saves, add-ons) | RomFS, saves, SD card, add-on content, updates | | | T H G |
 | Accounts, time, settings, ns, pctl, nifm, friends | what games asked for so far | online functions answer "not connected" | | T H G |
-| Sound | audren (DSP in software), audout, audin, opus | | the Switch 2 client | T H G |
-| Input | players, keyboard, mouse, touch, motion, vibration, amiibo from the user's own files | | the Switch 2 additions | T H G |
-| nvdrv, vi | nvmap, address spaces, channels, video decoding, layers | | `nvhost-tsg-gpu`, chip 0x17E | T H G |
-| `nx2:*` (the Switch 2's graphics system) | | sessions, syncpoint events, display events, memory and image numbers | GPU memory, showing pictures, decoder | |
+| Sound | audren (DSP in software), audout, audin, opus; the Switch 2's streams | | recording | T H G |
+| Input | players, keyboard, mouse, touch, motion, vibration, amiibo from the user's own files; the Switch 2's vibration | | | T H G |
+| nvdrv, vi | nvmap, address spaces, channels, video decoding, layers; the Switch 2's channel groups and chip | | | T H G |
+| `nx2:*` (the Switch 2's graphics system) | sessions, syncpoints, GPU memory, images, the display's frames | movies come out black | AV1, GameChat, camera | T |
 | 3D, compute, copy: Maxwell classes | draws, tessellation, geometry shaders, compute, copies, queries | see `RENDERER.md` | | T H G |
-| 3D, compute, copy: Ampere classes | | | all | |
+| 3D, compute, copy: Ampere classes | draws, macros, compute launches, copies, semaphores | | mesh programs, tensor operations | T |
 | Shaders, Maxwell | decoder, analysis, SPIR-V | a few instructions Lichii refuses too | | T Q H G |
-| Shaders, Ampere | | | all | |
+| Shaders, Ampere | arithmetic, memory, textures, images, control flow | never seen a game's | tensor, ray and mesh instructions, 64-bit atomics | T |
 | Films | VP9, H.264, VP8 | | AV1 through the Switch 2's system | T |
 | Several processes, system applets as programs | several programs of one game | | the system's own applets | T |
 
@@ -28,9 +28,9 @@ The production engine (Lichii) has every row. Its source is read for facts, neve
 
 | | Final Fantasy Resonance | Ocarina of Time (Switch 2) |
 |---|---|---|
-| Stops with | `svcBreak` reason 0: the game gives up; the break is its way to say so | a message: Switch 2 games do not run yet |
-| Cause | `MapPhysicalMemory` refused memory that was there (build 8's report) | the console's graphics system and GPU are missing |
-| Component | kernel: the program's memory counted against its system resource | am, `nx2:*`, GPU classes, shader compiler |
-| State | fixed, with a test of its own; to be tried with the game in build 9 | `SWITCH2.md`: step 2 begun |
-| General or special | general: games with a system resource, Unreal Engine 5's above all | general: every Switch 2 game |
+| Stopped with (build 9) | 2162-0001 after 3.6 s | the first request of a Switch 2 game, `appletOE` 10 |
+| Cause | an error number where there was none (`bsd:s` RegisterClient) | the console's graphics system and GPU were missing |
+| Component | network sockets | am, `nx2:*`, driver, GPU classes, shader compiler |
+| State | fixed, with a test; to be tried with build 10 | written and tested with programs of our own; to be tried with build 10 |
+| General or special | general: every game that starts Nintendo's socket library | general: every Switch 2 game |
 | Production engine | reaches the title | reaches the title |

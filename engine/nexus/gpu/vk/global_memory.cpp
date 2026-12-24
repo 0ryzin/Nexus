@@ -94,6 +94,8 @@ std::string GuestMemoryView::Rebuild(AddressSpace& as) {
     if (!piece) return "the device's maxMemoryAllocationSize is smaller than one host allocation unit";
 
     for (auto& [key, imp] : imports_) imp.used = false;
+    left_out.clear();
+    u64 refused = 0;
     memory_generations_.clear();
     std::vector<Entry> entries;
     std::vector<HostRun> runs;
@@ -118,7 +120,13 @@ std::string GuestMemoryView::Rebuild(AddressSpace& as) {
                     std::string why;
                     if (!dev_.ImportHost(r.alloc + p0, psize, imp.buf, why)) {
                         imports_.erase({r.alloc, p0});
-                        return "global memory: importing guest memory: " + why;
+                        if (imports_.empty()) return "global memory: importing guest memory: " + why;
+                        refused += psize; // (the rest still works)
+                        left_out = why;
+                        off += n;
+                        left -= n;
+                        guest += n;
+                        continue;
                     }
                     imp.owner = r.owner ? r.owner : std::shared_ptr<const void>(m.memory);
                 }
@@ -130,6 +138,7 @@ std::string GuestMemoryView::Rebuild(AddressSpace& as) {
             }
         }
     }
+    if (refused) left_out = "global memory: programs read zeros in " + std::to_string(refused >> 20) + " MiB that the Vulkan device does not take in (" + left_out + ")";
     // pieces no mapping uses any more: the memory is released, then the owner
     for (auto it = imports_.begin(); it != imports_.end();) {
         if (it->second.used) { ++it; continue; }

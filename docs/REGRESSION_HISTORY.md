@@ -1259,6 +1259,11 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **Five faults on the way of a Switch 2 game, found before a game met them** (24 Dec 2026, after build 9), by a program that uses the console's driver as
+  Ocarina does in the production engine's log: the driver's session was refused without Initialize; an address space with flags 5 was a bad value; a queue
+  that waits for a word that the program writes was never looked at again; words behind such a wait could be old ones, read ahead; a compute launch could
+  not be told from another address space's. And one by comparing with Mesa's simulator: the condition of a macro instruction was the wrong way round.
+  **Tests:** `guest_nx2`, `vk_ampere`. **Not yet run with a game.**
 - **Final Fantasy Resonance ended itself when its network thread began** (24 Dec 2026, test build 9; 2162-0001, 3.6 s after its start). The memory fix
   below worked: it reads its data and starts its threads. **Cause:** `bsd:s` RegisterClient answered with the process number (81), as libnx's source names
   that word; the console's SDK takes the first word for an error number, so its socket library gave up at the start and the first EventFd ended the game.

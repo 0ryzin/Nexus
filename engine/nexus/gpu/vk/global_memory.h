@@ -50,6 +50,8 @@ public:
         u64 imported_bytes = 0; // their total size (host memory, not copies)
     };
     Stats stats() const;
+    // What the device would not take in when the table was last built (empty: nothing). Programs read zeros there.
+    std::string left_out;
     // Drops every import and the table (the next Prepare starts again).
     void Reset();
 

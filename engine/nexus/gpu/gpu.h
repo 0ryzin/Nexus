@@ -258,6 +258,9 @@ struct Channel {
         u64 at = 0, writes = 0;
         u32 words = 0;
     } push;
+    // Methods cut by the end of an entry whose data goes on after the entries of a called list (the Switch 2's driver).
+    struct Parked { u64 resume = 0; u32 method = 0, subchannel = 0, count = 0; u8 mode = 0; };
+    std::vector<Parked> parked;
     std::map<u32, std::unique_ptr<Engine>> engines; // by class
     Engine* subchannels[8] = {};
     Engine* last_engine = nullptr; // the one written last: it may hold something back (EndOfSegment)

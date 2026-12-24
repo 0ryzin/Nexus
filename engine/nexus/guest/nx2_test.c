@@ -45,6 +45,7 @@ static int comes(Handle h, s64 ns) { s32 i; return svcWaitSynchronization(&i, &h
 // ---- nvdrv as the Switch 2's driver uses it, and a frame made with it ----
 static u8 heap[0x40000] __attribute__((aligned(0x20000)));   // for the GPU: words, commands, launch descriptions
 static u8 picture[0x40000] __attribute__((aligned(0x20000))); // 128 x 128 pixels of four bytes, in blocks
+static u8 marks[0x2000] __attribute__((aligned(0x1000))); // where queues have their semaphores: written in the second page, read in the first
 static Service nv;
 static u32 nv_open(const char* path) {
     u32 out[2] = { ~0u, ~0u };
@@ -106,6 +107,40 @@ static void draws(TipcService* gsv, TipcService* gpu, TipcService* vi, u32 unuse
     check(said[8] == 0, "a queue that waits", said[8]);
     said[4] = 7;
     check(soon(&said[8], 0x900D), "and goes on", said[8]);
+    // memory of the GPU's own, drawn to by the first queue and copied out by a second one, which waits for the first
+    const u64 mark = (u64)marks, own = 0x8100000000ull, range[2] = { mark, mark + sizeof marks - 1 };
+    const struct __attribute__((packed)) { u32 space; u64 first, last; u32 flags, w[3], slot; } region = { 1, own, own + 0x1FFFFF, 0, { 0, 0, 0 }, 4 };
+    u32 id2 = 0, four = 4;
+    Handle built = 0;
+    check(!tipcDispatchInOut(gpu, 101, range, id2) && !tipcDispatchIn(gpu, 12, four, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &built), "semaphores' pages", id2);
+    svcResetSignal(built);
+    check(!tipcDispatchIn(gpu, 214, region) && comes(built, 1000000000), "a region of the GPU's own", 0);
+    const u32 group2 = nv_open("/dev/nvhost-tsg-gpu"), channel2 = nv_open("/dev/nvhost-gpu");
+    join[0] = fd = channel2;
+    object.cls = 0xC7B5;
+    fifo.entries = 0x800;
+    check(!nv_ioctl(channel2, 0x48, 0x20, priority, 4) && !nv_ioctl(space, 0x41, 0x01, &fd, 4) && !nv_ioctl(group2, 0x54, 0x0B, join, sizeof join) && !nv_ioctl(channel2, 0x48, 0x1A, &fifo, sizeof fifo) &&
+          !nv_ioctl(channel2, 0x48, 0x09, &object, sizeof object), "a second queue", channel2);
+    volatile u32* const word = (volatile u32*)marks;
+    at = (u32*)(heap + 0x6000);
+    const u64 copy = (u64)at;
+    INC(4, 0, 0xC7B5);
+    INC(0, 0x5C, (u32)(mark + 0x10), (u32)((mark + 0x10) >> 32), 3, 0, 3u | 1u << 12); // from 3 on
+    INC(4, 0x400, (u32)(own >> 32), (u32)own, (u32)((words + 0x8000) >> 32), (u32)(words + 0x8000), 512, 512, 512, 8);
+    INC(4, 0x300, 2u | 1u << 2 | 1u << 7 | 1u << 8 | 1u << 9);
+    INC(0, 0x5C, (u32)(mark + 0x1020), (u32)((mark + 0x1020) >> 32), 5, 0, 1u);
+    const u64 copied = (u64)at;
+    INC(0, 0x800, (u32)(own >> 32), (u32)own, 512, 8, 0xD5, 1 << 12); // rows
+    INC(0, 0xD80, 0, 0, 0x3F800000, 0x3F800000);
+    INC(0, 0x19D0, 0x3C);
+    INC(0, 0x5C, (u32)(mark + 0x1010), (u32)((mark + 0x1010) >> 32), 3, 0, 1u);
+    const u64 drawn = (u64)at;
+    struct { u64 fifo; u32 n, flags, fence[2]; u64 entry; } one = { 0, 1, 0x100, { 0, 0 }, copy | (copied - copy) / 4 << 42 };
+    const u32 first = nv_ioctl(channel2, 0x48, 0x08, &one, sizeof one);
+    one.fence[0] = one.fence[1] = 0;
+    one.entry = copied | (drawn - copied) / 4 << 42;
+    check(!first && !nv_ioctl(channel, 0x48, 0x08, &one, sizeof one), "work for both", 0);
+    check(soon(&word[8], 5) && word[4] == 3 && ((volatile u32*)(heap + 0x8000))[5] == 0xFFFF0000, "one after the other", ((volatile u32*)(heap + 0x8000))[5]);
     // shown: an image of that memory
     const struct __attribute__((packed)) { u32 mode; u64 size; } make = { 3, sizeof picture };
     u32 memory = 0, image = 0;
