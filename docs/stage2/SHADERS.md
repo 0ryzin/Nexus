@@ -181,7 +181,7 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | FSETP | R, C, I | all 16 comparisons, neg, abs, AND/OR/XOR with a predicate, both outputs | |
 | ISETP | R, C, I | 8 comparisons, signed/unsigned, AND/OR/XOR, both outputs, .X (with the condition codes of the low half) | |
 | IADD, IADD32I | R, C, I, I32 | neg of either operand, .PO, .SAT, .CC and .X (condition codes are state: they live across blocks) | both operands negated |
-| MOV, MOV32I, SEL, LOP32I | all | LOP32I AND/OR/XOR/PASS_B with inverts | lane masks, .CC, .X |
+| MOV, MOV32I, SEL, LOP32I | all | LOP32I AND/OR/XOR/PASS_B with inverts | lane masks but 1, .CC, .X |
 | NOP, BRA, SSY, SYNC, PBK, BRK, PCNT, CONT, EXIT, KIL | | through the control-flow analysis | see "Control flow" |
 | SHL, SHR | R, C, I | .W, signed/unsigned (32 or more: 0 or the sign) | .CC, .X, .BREV |
 | LOP | R, C, I | AND/OR/XOR/PASS_B, inverts, .T/.Z/.NZ predicate | .CC, .X |
@@ -199,14 +199,14 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | HADD2, HMUL2, HFMA2, HSET2, HSETP2 | R, C, I (HFMA2: C as b or c), and the _32I forms | per-lane operand selection (both, F32, H0_H0, H1_H1), neg, abs, .SAT, result modes, .BF, .H_AND | FMZ |
 | LDG, STG | | 8/16/32/64/128 bits, 32-bit or register-pair (.E) addresses with signed offsets, under a predicate; 8- and 16-bit stores by two atomics, so neighbours are kept | the LDG form with a predicate output |
 | ATOM, ATOM.CAS, RED | | 32-bit add, signed/unsigned min and max, and, or, xor, exchange, INC, DEC, F32 add, compare-and-swap | SAFEADD, 64-bit |
-| LDL, STL | | 8/16 (signed or not)/32/64/128 bits, register + 24-bit offset; size from the header (or the compute launch); under a predicate | programs declaring no local memory |
+| LDL, STL | | 8/16 (signed or not)/32/64/128 bits, register + 24-bit offset; size from the header (or the compute launch); under a predicate | |
 | S2R | | thread and block indices (compute), Y direction (graphics, from the viewport state) ; packed thread id; lane id and lane masks (the device's subgroup); helper pixels; all others read 0 (noted) | |
 | FSET, ISET, PSETP | R, C, I | all comparisons, .BF, AND/OR/XOR | .CC, .X |
 | ALD, AST, AL2P | | vertex shaders: generic attributes, vertex/instance id, position, point size, clip distances, layer, viewport; geometry shaders: per-vertex inputs (vertex register), primitive id, outputs incl. layer and viewport; indexed access to the attributes the header declares; under a predicate | indexed patch attributes |
 | ALD/AST (tessellation) | | control: per-vertex inputs (ISBERD handle), per-vertex outputs by output vertex index, patch outputs (levels at 0x000/0x010, attributes from 0x020), outputs read back (.O, .P.O); evaluation: per-vertex and patch inputs, the tessellation coordinate (.O a[0x2F0/0x2F4] with the lane id as vertex) | indexed attributes, patch inputs in control shaders |
 | BAR | | SYNC with barrier 0 and all threads (tessellation control) | other barriers, compute |
 | ISBERD, OUT | | geometry shaders: vertex handles (modelled as the vertex index), emit, cut, emit-then-cut on stream 0 | other streams, register or constant-buffer streams |
-| IPA | | pixel shaders: FragCoord, generic inputs per header interpolation, pass/multiply/constant, centroid, at an offset, indexed, .SAT | .SC, indexed at an offset |
+| IPA | | pixel shaders: FragCoord, primitive id, generic inputs per header interpolation, pass/multiply/constant, centroid, at an offset, indexed, .SAT | .SC, indexed at an offset |
 | LDC | | 8/16/32/64-bit, index register, .IL/.IS/.ISL (a register chooses the buffer), out of range reads 0 | |
 | DEPBAR | | (no effect for one thread) | |
 | TXD, TXD.B | | 1D/2D and 2D arrays, explicit gradients, offsets (in the layer register's upper half) | 3D and cube (nouveau emulates those with TEX) |
@@ -218,7 +218,7 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | TLD4, TLD4.B | | 2D/cube gather, arrays, component, depth compare, mask, one offset or four (PTP: four gathers) | |
 | TXQ, TXQ.B | | dimensions (width, height, depth/layers, levels), also of a texture the program does not sample | other queries, components the texture does not have |
 | TMML, TMML.B | | the computed and the used level of detail, 8.8 fixed point | outside pixel shaders |
-| SULD, SUST | | formatted (16 formats) and raw (8 to 128 bits, .BA), 1D/2D/3D, arrays, buffers | formatted stores of some components, compressed and depth formats |
+| SULD, SUST | | formatted (16 formats) and raw (8 to 128 bits, .BA), 1D/2D/3D, arrays, buffers | compressed and depth formats |
 | SUATOM, SURED | | 32-bit add, min, max, inc, dec, and, or, xor, exchange, compare-and-swap | 64-bit; SURED types other than U32 (their field is not documented) |
 | BRX | | a jump table in a constant buffer whose index is limited by IMNMX or ISETP | other indirect jumps |
 | IADD3, IMUL, IMUL32I, IMAD32I, IMADSP, ISCADD32I, LEA, LEA.HI, SHF, PRMT, ICMP, FCMP, FCHK, P2R, R2P, PSET, CSET, CSETP | as the hardware has them | the fields envydis names | listed in translate.cpp |
@@ -228,6 +228,17 @@ Translated now, with the modifiers listed (everything else is refused with the r
 
 Still refused: VSHL, VSHR, VABSDIFF4 and the modifiers in the last
 column. (IDP is not an instruction of this GPU: envydis lists it for SM60.)
+
+**What the Lichii shader compiler takes and NEXUS refused** (24 Dec 2026). That compiler has run most games, so its list of refusals
+(`src/shader_recompiler/frontend/maxwell`, GPL-3.0; read for the facts, no code taken) was compared with this one. Since then:
+
+- a comparing sample read as a vector gives the result three times, then 1 (TEX, TEXS);
+- `IADD3.RS` shifts the 33-bit sum; a MOV with lane mask 1 moves the register; SAM and RAM do nothing;
+- a formatted store of some components takes them from one register after the other and writes the others as zero;
+- a pixel program can read the primitive id (0x60), and an attribute its header does not declare (as its vector's others, or with perspective);
+- local memory in a program that declares none reads as 0, and stores to it are dropped.
+
+None of these is confirmed on hardware. XMAD's .X, .CC and .CSFU, RCP64H, RSQ64H, VSHL, VSHR and VABSDIFF4 are refused by both, so games do not seem to need them.
 
 **Vertex programs A and B** (23 Dec 2026): when pipeline slot 0 is on, its program is put in front of
 the vertex program (`ir::Join`): where A exits, B begins, with A's registers and outputs. That the two

@@ -259,10 +259,11 @@ private:
                 return;
             }
             case Op::JMX: case Op::JMP: case Op::JCAL:
-            case Op::PLONGJMP: case Op::LONGJMP: case Op::PEXIT: case Op::BPT: case Op::RAM: case Op::SAM:
+            case Op::PLONGJMP: case Op::LONGJMP: case Op::PEXIT: case Op::BPT:
             case Op::RTT: case Op::IDE: case Op::SETCRSPTR: case Op::GETCRSPTR:
                 Fail(at, std::string(OpName(i.op)) + " at " + Hex(at) + " is not supported by the control-flow analysis yet");
                 return;
+            // (SAM, RAM: which threads run is kept and restored, which a program for one thread does not see)
             default:
                 go_on();
                 continue;

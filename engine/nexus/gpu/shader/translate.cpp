@@ -529,13 +529,15 @@ public:
         default: return Unsupported("condition-code test " + Hex(code) + " (floating-point relations and clip masks)");
         }
     }
+    // MOV's mask: all four, or 1, which compilers write as well and the Lichii compiler takes for the whole register.
+    bool LaneMask(u32 mask) { return mask == 0xF || mask == 1 || Unsupported("lane mask " + Hex(mask)); }
     bool Mov() {
-        if (insn_.Bits(39, 4) != 0xF) return Unsupported("lane mask other than all four");
+        if (!LaneMask(insn_.Bits(39, 4))) return false;
         SetReg(insn_.rd, SrcB(false));
         return true;
     }
     bool Mov32i() {
-        if (insn_.Bits(12, 4) != 0xF) return Unsupported("lane mask other than all four");
+        if (!LaneMask(insn_.Bits(12, 4))) return false;
         SetReg(insn_.rd, ImmU(insn_.imm));
         return true;
     }
@@ -629,8 +631,11 @@ public:
         if (insn_.Bit(50)) b = U(Opcode::INeg, {b});
         if (insn_.Bit(49)) c = U(Opcode::INeg, {c});
         const u32 shift = insn_.form == Form::Reg ? insn_.Bits(37, 2) : 0;
-        if (shift == 1) return Unsupported(".RS (whether the first sum's carry is shifted in is not known)");
-        u32 r = U(Opcode::IAdd, {a, b});
+        u32 r;
+        if (shift == 1) { // .RS: the sum's 33 bits (the Lichii compiler; found with games there)
+            const Sum s = AddWithCarry(a, b, ImmB(false));
+            r = U(Opcode::Or, {U(Opcode::ShrU, {s.value, ImmU(16)}), Sel(s.carry, ImmU(0x10000), ImmU(0))});
+        } else r = U(Opcode::IAdd, {a, b});
         if (shift == 2) r = U(Opcode::Shl, {r, ImmU(16)});
         SetReg(insn_.rd, U(Opcode::IAdd, {r, c}));
         return true;
@@ -1313,8 +1318,8 @@ public:
             if (mode == 1) { Unsupported("IPA.MULTIPLY of the front-face flag"); return std::nullopt; }
             return Input(addr, InRaw, Type::U32);
         }
-        if (addr == 0x64 || addr == 0x68) { // layer, viewport index: integers
-            if (mode == 1) { Unsupported("IPA.MULTIPLY of the layer or viewport index"); return std::nullopt; }
+        if (addr == 0x60 || addr == 0x64 || addr == 0x68) { // primitive id, layer, viewport index: integers
+            if (mode == 1) { Unsupported("IPA.MULTIPLY of the primitive id, layer or viewport index"); return std::nullopt; }
             return Input(addr, InRaw, Type::U32);
         }
         if (addr == 0x2E0 || addr == 0x2E4) return Input(addr, InScreenLinear, Type::F32); // the coordinate within a point (UAM: gl_PointCoord)
@@ -1325,7 +1330,12 @@ public:
         }
         if (Generic(addr) && addr % 4 == 0) {
             const u32 slot = (addr - 0x80) / 16, comp = (addr % 16) / 4;
-            const PixelImap m = hdr_->pixel_input_mode[slot][comp];
+            PixelImap m = hdr_->pixel_input_mode[slot][comp];
+            if (m == PixelImap::Unused) { // not declared: as the vector's other components, or with perspective (the Lichii compiler)
+                for (PixelImap other : hdr_->pixel_input_mode[slot]) if (other != PixelImap::Unused && m == PixelImap::Unused) m = other;
+                if (m == PixelImap::Unused) m = PixelImap::Perspective;
+                p_.notes.push_back("IPA at " + Hex(offset_) + " of attribute " + Hex(addr) + ", which the header does not declare");
+            }
             if (mode == 2 || m == PixelImap::Constant) return F(Input(addr, InRaw, Type::U32));
             if (m == PixelImap::Perspective) {
                 // Maxwell interpolates attribute / w linearly in screen space (programs multiply by
@@ -1337,8 +1347,6 @@ public:
                 return Emit(Opcode::FMul, Type::F32, {pc, w});
             }
             if (m == PixelImap::ScreenLinear) return at_offset(Input(addr, InScreenLinear | centroid, Type::F32), InScreenLinear);
-            Unsupported("IPA of attribute " + Hex(addr) + ", which the header does not declare");
-            return std::nullopt;
         }
         Unsupported("pixel input attribute " + Hex(addr));
         return std::nullopt;
@@ -1502,10 +1510,17 @@ public:
         if (n == 3) return {RegAt(ra, 0), RegAt(ra, 1), RegAt(rb, 0)};
         return {RegAt(ra, 0), RegAt(ra, 1), RegAt(rb, 0), RegAt(rb, 1)};
     }
+    // A component of a sample. With a depth comparison, which has one result: the result three times, then 1 (as the Lichii
+    // compiler reads them; OpenGL's shadow2D gave such a vector).
+    u32 SampleComp(u32 tex, u32 c) {
+        const TexInfo& t = p_.tex[p_.insts[tex].imm];
+        if (!t.shadow || t.kind != TexKind::Sample) return Comp(tex, c);
+        return c < 3 ? Comp(tex, 0) : ImmF(0x3F800000u);
+    }
     void ScalarResults(u32 tex, const std::vector<u32>& comps) {
         const u32 rd = insn_.Bits(0, 8), rd2 = insn_.Bits(28, 8);
         std::vector<u32> vals;
-        for (u32 c : comps) vals.push_back(Comp(tex, c)); // all read before any register is written
+        for (u32 c : comps) vals.push_back(SampleComp(tex, c)); // all read before any register is written
         if (p_.tex[p_.insts[tex].imm].half) { // two halves in each register: the first two components in rd, the others in the second one
             for (u32& v : vals) v = Emit(Opcode::F32ToHalf, Type::U32, {F(v)});
             for (size_t k = 0; k < vals.size(); k += 2)
@@ -1546,7 +1561,6 @@ public:
         t.kind = TexKind::Sample; t.dim = m.dim; t.array = m.array; t.shadow = m.dc; t.lod = m.lod; t.handle = insn_.Bits(36, 13);
         std::vector<u32> comps;
         if (!ScalarMask(comps)) return false;
-        if (m.dc && comps != std::vector<u32>{0}) return Unsupported("depth-compare results other than the first component");
         if (!TexCommon(t, false, !insn_.Bit(59))) return false; // bit 59 clear: half-precision results
         // sources: [layer], coordinates, [level], [depth reference]
         const u32 nc = TexCoords(m.dim);
@@ -1619,7 +1633,7 @@ public:
     TexDim VecDim() const { const u32 d = insn_.Bits(29, 2); return d == 0 ? TexDim::D1 : d == 1 ? TexDim::D2 : d == 2 ? TexDim::D3 : TexDim::Cube; }
     void VectorResults(u32 tex, u32 mask) {
         std::vector<u32> vals;
-        for (u32 c = 0; c < 4; ++c) if (mask >> c & 1) vals.push_back(Comp(tex, c));
+        for (u32 c = 0; c < 4; ++c) if (mask >> c & 1) vals.push_back(SampleComp(tex, c));
         const u32 rd = insn_.Bits(0, 8);
         for (size_t k = 0; k < vals.size(); ++k) SetReg(rd == 255 || rd + k >= 255 ? 255 : rd + static_cast<u32>(k), vals[k]);
     }
@@ -1645,7 +1659,6 @@ public:
         t.lod = lodm == 0 ? TexLod::Implicit : lodm == 1 ? TexLod::Zero : (lodm & 3) == 2 ? TexLod::Bias : TexLod::Explicit;
         if (b) SetHandle(t, RegAt(insn_.Bits(20, 8), 0)); else t.handle = insn_.Bits(36, 13);
         const u32 mask = insn_.Bits(31, 4);
-        if (t.shadow && mask != 1) return Unsupported("depth-compare results other than the first component");
         if (t.dim == TexDim::D3 && t.array) return Unsupported("3D array texture");
         if (!TexCommon(t, insn_.Bit(35), false)) return false;
         if (aoffi && t.dim == TexDim::Cube) return Unsupported("texel offsets on a cube texture");
@@ -1980,7 +1993,10 @@ public:
             for (u32 k = 0; k < n; ++k) { const auto ak = Offset4(a.addr, k); Within(Opcode::GlobalStore, Type::Void, {ak.first, ak.second, RegAt(rs, k)}, a.inside); }
             return true;
         }
-        if (insn_.Bits(20, 4) != 0xF) return Unsupported("a formatted store of some components only");
+        // the components in the mask come from one register after the other; the others are written as zero (the Lichii compiler)
+        const u32 mask = insn_.Bits(20, 4);
+        if (!mask) return Unsupported("a formatted store of no component");
+        const auto component = [&](u32 c) { return mask >> c & 1 ? RegAt(rs, static_cast<u32>(std::popcount(mask & ((1u << c) - 1)))) : ImmU(0); };
         if (!Image(true, false, 0, a)) return false;
         const Layout l = FormatLayout(a.shape & 0x7F);
         const u32 type = a.shape >> 7 & 7, bytes = ShapeBytes(a.shape);
@@ -1988,7 +2004,7 @@ public:
         std::vector<u32> w((bytes + 3) / 4, ~0u);
         u32 at = 0;
         for (u32 c = 0; c < l.n; ++c) {
-            u32 v = Encode(RegAt(rs, c), l.bits[c], type);
+            u32 v = Encode(component(c), l.bits[c], type);
             if (at % 32) v = U(Opcode::Shl, {v, ImmU(at % 32)});
             u32& word = w[at / 32];
             word = word == ~0u ? v : U(Opcode::Or, {word, v});
@@ -2320,8 +2336,8 @@ public:
         return a;
     }
     bool LocalCommon() {
-        if (local_bytes_ == 0) return Unsupported("local memory access in a program that declares none");
-        p_.local_bytes = local_bytes_;
+        if (local_bytes_ == 0) p_.notes.push_back("local memory used at " + Hex(offset_) + " by a program that declares none: reads as 0"); // (games do this)
+        p_.local_bytes = std::max(local_bytes_, 4u);
         return true;
     }
     bool Ldl() {
@@ -2799,7 +2815,7 @@ public:
 
     bool One() {
         switch (insn_.op) {
-        case Op::NOP: return true;
+        case Op::NOP: case Op::SAM: case Op::RAM: return true;
         case Op::FADD: return Fadd();
         case Op::FADD32I: return Fadd32i();
         case Op::FMUL: return Fmul();

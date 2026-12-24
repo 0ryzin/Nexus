@@ -357,7 +357,12 @@ int main() {
         CHECK(two.tex.size() == 4 && two.tex[0].handle == two.tex[2].handle && two.tex[1].handle == two.tex[3].handle, "each kind once");
         Spirv("one handle, two kinds", two);
     }
-    CHECK(Refused(Build({Texs(4, 4, 4, 2, 8, RZ, 1)}), "depth-compare results"), "texs dc rg");
+    { // a comparison read as a vector: the result three times, then 1
+        const ir::Program p = Build({Texs(4, 5, 4, 2, 8, RZ, 1), Texs(6, 4, 10, 2, 8, 12, 1)}); // red and alpha; all four
+        ir::ThreadState s; Fill(s); std::vector<Request> q;
+        CHECK(Run(p, s, q) && q.size() == 2 && s.r[4] == 0xA0 && s.r[5] == B(1.0f) && s.r[10] == 0xB0 && s.r[11] == 0xB0 && s.r[12] == 0xB0 && s.r[13] == B(1.0f), "texs dc as a vector");
+        Spirv("compare as a vector", p);
+    }
     CHECK(Refused(Build({Texs(14, 0, 4, 2, 3, RZ, 1)}), "TEXS mode 14"), "texs mode 14");
 
     std::printf("shader textures: %d checks, %d failures (%d SPIR-V modules)\n", checks, failures, spirv_count);

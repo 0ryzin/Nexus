@@ -392,7 +392,8 @@ int main() {
         CHECK(ok && s.r[10] == 0xAABBCCDD && s.r[11] == 0x01020304 && s.r[12] == 0xFFFFFFDD && s.r[13] == 0, "ldl/stl 64 bits, signed byte, out of range");
         CHECK(p.local_bytes == 64, "local size recorded");
         ir::ThreadState s2;
-        CHECK(!run({ldl(4, 3, 255, 0)}, 0, s2).first, "local memory without a declared size refused");
+        s2.r[3] = 7;
+        CHECK(run({ldl(4, 3, 255, 0)}, 0, s2).first && s2.r[3] == 0, "local memory without a declared size reads 0");
     }
     // S2R: thread and block indices in compute programs; others refused by name
     {
@@ -564,6 +565,10 @@ int main() {
     CHECK(R3(R(0x5cc0, 3, 1, 2) | F(39, 4) | Bit(50) | Bit(49), {{1, 1000}, {2, 20}, {4, 300}}) == 680, "iadd3 a - b - c");
     CHECK(R3(R(0x5cc0, 3, 1, 2) | F(39, 4) | F(35, 2) | F(33, 1) | F(31, 2), {{1, 0x00050000}, {2, 0xABCD0007}, {4, 0x000B1234}}) == 5 + 7 + 11, "iadd3 halves");
     CHECK(R3(R(0x5cc0, 3, 1, 2) | F(39, 4) | F(37, 2), {{1, 1}, {2, 2}, {4, 5}}) == 0x30005, "iadd3.ls");
+    CHECK(R3(R(0x5cc0, 3, 1, 2) | F(39, 4) | F(37, 1), {{1, 0xFFFF0000}, {2, 0x00030000}, {4, 5}}) == 0x10002 + 5, "iadd3.rs, with the carry");
+    CHECK(R3(R(0x5cc0, 3, 1, 2) | F(39, 4) | F(37, 1), {{1, 0x00050001}, {2, 0x00030002}, {4, 5}}) == 8 + 5, "iadd3.rs");
+    CHECK(R3(R(0x5c98, 3, 0, 2) | F(39, 1), {{2, 77}}) == 77, "mov with mask 1");
+    CHECK(Run(Top(0xe370) | (u64{7} << 16), {}).ok && Run(Top(0xe380) | (u64{7} << 16), {}).ok, "sam, ram");
     CHECK(R3(R(0x5c38, 3, 1, 2) | Bit(39) | Bit(40) | Bit(41), {{1, static_cast<u32>(-3)}, {2, 0x40000000}}) == 0xFFFFFFFFu, "imul.hi s32");
     CHECK(R3(R(0x5c38, 3, 1, 2) | Bit(39), {{1, 0xFFFFFFFFu}, {2, 0xFFFFFFFFu}}) == 0xFFFFFFFEu, "imul.hi u32");
     CHECK(R3(R(0x5c38, 3, 1, 2) | Bit(39) | Bit(40), {{1, 0xFFFFFFFFu}, {2, 0xFFFFFFFFu}}) == 0xFFFFFFFFu, "imul.hi s32 x u32: -1 * 4294967295");
@@ -779,7 +784,8 @@ int main() {
             CHECK(memory[0x90004 + 99 * 8] == 0x11223344 && memory[0x90008 + 99 * 8] == 0x55667788 && s.r[34] == 0x11223344 && s.r[35] == 0x55667788, "buffer image: 64 bits");
             CHECK(!memory.count(0x90004 + 100 * 8), "buffer image: past the end");
         }
-        CHECK(Refused(SustP(4, 0, 3, HandleImm(0)) & ~(u64{8} << 20), "some components"), "a partial formatted store");
+        CHECK(!Refused(SustP(4, 0, 3, HandleImm(0)) & ~(u64{8} << 20), "some components"), "a partial formatted store is translated");
+        CHECK(Refused(SustP(4, 0, 3, HandleImm(0)) & ~(u64{15} << 20), "no component"), "one of nothing is not");
         CHECK(Refused(SuldP(4, 0, 3, HandleReg(9)), "not made of constant buffer words"), "a handle from nowhere");
     }
     { // BRX: a switch of four cases, its table in c[1][0x40], the index clamped by IMNMX; and limited by ISETP

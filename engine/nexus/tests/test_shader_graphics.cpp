@@ -464,7 +464,14 @@ int main() {
         s.input = [](u32 addr, u32) { return addr == 0x80 ? B(6.0f) : B(0.5f); };
         CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit && s.r[0] == B(6.0f), "ipa sc");
     }
-    { Asm a; a.Emit(Ipa(0, 0x80, 0)); a.Exit(); CHECK(Refused(Build(a, PixelHeader(0, 1)), "does not declare"), "ipa undeclared"); }
+    { // an attribute that the header does not declare: with perspective
+        Asm a; a.Emit(Ipa(0, 0x80, 0)); a.Emit(Ipa(1, 0x60, 0)); a.Exit(); // and the primitive's number
+        const ir::Program p = Build(a, PixelHeader(0, 1));
+        ir::ThreadState s;
+        s.input = [](u32 addr, u32) { return addr == 0x80 ? B(6.0f) : addr == 0x60 ? 41u : B(0.5f); };
+        CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit && s.r[0] == B(3.0f) && s.r[1] == 41, "ipa undeclared, primitive id");
+        if (p.Translated()) Spirv("pixel_primitive_id", p, SpirvStage::Fragment);
+    }
     { // indexed attributes: r5 = AL2P(r4 + 0x90), then ALD.64 a[r5 + 8] and AST.64 a[r5 - 0x10]
         auto al2p = [](u32 rd, u32 ra, u32 off) { return Top(0xefa0) | rd | (u64{ra} << 8) | (u64{off & 0x7FF} << 20) | (u64{7} << 44) | PT; };
         auto at = [](u64 w, u32 ra) { return (w & ~(u64{0xFF} << 8)) | (u64{ra} << 8); };

@@ -1211,6 +1211,7 @@ public:
                 continue;
             }
             if (addr == 0x2E0 || addr == 0x2E4) { if (!point_coord_) point_coord_ = Var(ScInput, m.Vec(m.F32(), 2), {{DecBuiltIn, BuiltInPointCoord}}); continue; }
+            if (addr == 0x60) { primitive_id_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInPrimitiveId}, {DecFlat}}); caps_.insert(CapGeometry); continue; }
             if (addr == 0x64 || addr == 0x68) {
                 if (addr == 0x64) layer_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInLayer}, {DecFlat}});
                 else viewport_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInViewportIndex}, {DecFlat}});
@@ -1463,6 +1464,7 @@ private:
             else ptr = Op(OpAccessChain, m.Ptr(ScInput, m.F32()), {in_var_.at(addr), idx});
             return ToU32(Op(OpLoad, m.F32(), {ptr}), m.F32());
         }
+        if (stage_ == SpirvStage::Fragment && addr == 0x60) return ToU32(Op(OpLoad, m.I32(), {primitive_id_}), m.I32());
         if (stage_ == SpirvStage::Fragment && (addr == 0x64 || addr == 0x68)) return ToU32(Op(OpLoad, m.I32(), {addr == 0x64 ? layer_ : viewport_}), m.I32());
         if (addr == 0x2E0 || addr == 0x2E4) {
             u32 c = Op(OpCompositeExtract, m.F32(), {Op(OpLoad, m.Vec(m.F32(), 2), {point_coord_}), (addr - 0x2E0) / 4});
