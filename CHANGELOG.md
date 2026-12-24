@@ -6,6 +6,9 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 
 ## Unreleased (after the 0.9.14 packages)
 
+- **Games that take their memory in many small pieces, as Unreal Engine 5 does, no longer give up at the start on NEXUS's own engine.** *Final
+  Fantasy Resonance* stopped there: NEXUS counted the memory a game maps against the few megabytes the kernel keeps for its own records. The same
+  games also needed up to 16 times the computer's memory. (Tested with a program of our own; not yet with the game.)
 - **Switch 2 games on NEXUS's own engine: the first stage.** They are recognised, loaded and started as Switch 2 programs (the newer processor's
   instructions, its clock, its memory), and stop where the engine's support ends, with a message that names it. None runs yet; the NEXUS Engine is
   still the one to play them on. The loading screen now also says which console a game is made for.

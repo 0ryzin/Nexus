@@ -734,6 +734,7 @@ public:
         }
         case 0x05: { // GET_CHARACTERISTICS {buf_size u64 (inout, set to 0xA0), buf_addr u64, characteristics}
             if (!io.Need(0x10 + 0xA0)) return NvInvalidSize;
+            if (io.c.client.switch2) return Gap(io, "the characteristics of the Switch 2's graphics chip (docs/stage2/SWITCH2.md)");
             io.Put<u64>(0, 0xA0);
             u8* g = io.arg.data() + 0x10;
             std::memset(g, 0, 0xA0);
@@ -804,6 +805,7 @@ public:
             s_->gpu->syncpoints.on_increment = [w](u32 id, u32 value) {
                 auto s = w.lock();
                 if (!s) return;
+                for (const auto& f : s->gpu->syncpoints.listeners) f(id, value);
                 for (CtrlEvent& e : s->events)
                     if (e.armed && e.syncpoint == id && gpu::Syncpoints::ValueReached(value, e.threshold)) {
                         e.armed = false;

@@ -16,7 +16,7 @@ The production engine (Lichii) has every row. Its source is read for facts, neve
 | Sound | audren (DSP in software), audout, audin, opus | | the Switch 2 client | T H G |
 | Input | players, keyboard, mouse, touch, motion, vibration, amiibo from the user's own files | | the Switch 2 additions | T H G |
 | nvdrv, vi | nvmap, address spaces, channels, video decoding, layers | | `nvhost-tsg-gpu`, chip 0x17E | T H G |
-| `nx2:*` (the Switch 2's graphics system) | | | all | |
+| `nx2:*` (the Switch 2's graphics system) | | sessions, syncpoint events, display events, memory and image numbers | GPU memory, showing pictures, decoder | |
 | 3D, compute, copy: Maxwell classes | draws, tessellation, geometry shaders, compute, copies, queries | see `RENDERER.md` | | T H G |
 | 3D, compute, copy: Ampere classes | | | all | |
 | Shaders, Maxwell | decoder, analysis, SPIR-V | a few instructions Lichii refuses too | | T Q H G |
@@ -28,10 +28,9 @@ The production engine (Lichii) has every row. Its source is read for facts, neve
 
 | | Final Fantasy Resonance | Ocarina of Time (Switch 2) |
 |---|---|---|
-| Stops with | `svcBreak` reason 0, result 0, called by the program's own check | a message: Switch 2 games do not run yet |
-| Meaning | the game gives up; the break is its way to say so, not a call that NEXUS lacks | the console's graphics system and GPU are missing |
-| Where | between the reading of 12 small pieces of its data and the next service call (GetDesiredLanguage on the production engine) | first missing call: `ISelfController` 2000 or a command before it |
-| Component | what it read or what it computed from it: not known yet; every service call before it succeeded | am, `nx2:*`, GPU classes, shader compiler |
-| Next | the report of test build 8 names the files, the text of the condition and the last 256 system calls | `SWITCH2.md`, step 2 |
-| General or special | not known yet | general: every Switch 2 game |
+| Stops with | `svcBreak` reason 0: the game gives up; the break is its way to say so | a message: Switch 2 games do not run yet |
+| Cause | `MapPhysicalMemory` refused memory that was there (build 8's report) | the console's graphics system and GPU are missing |
+| Component | kernel: the program's memory counted against its system resource | am, `nx2:*`, GPU classes, shader compiler |
+| State | fixed, with a test of its own; to be tried with the game in build 9 | `SWITCH2.md`: step 2 begun |
+| General or special | general: games with a system resource, Unreal Engine 5's above all | general: every Switch 2 game |
 | Production engine | reaches the title | reaches the title |

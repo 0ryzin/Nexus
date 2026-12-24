@@ -375,7 +375,7 @@ struct SvcImpl {
         if (size > heap.size) return Done(c, result::OutOfMemory);
         if (size > p.heap_size) {
             const u64 grow = size - p.heap_size;
-            if (p.used_memory + grow > p.total_memory) return Done(c, result::LimitReached);
+            if (p.UsedMemory() + grow > p.total_memory) return Done(c, result::LimitReached);
             if (Result r = k.MapNew(p, heap.base + p.heap_size, grow, memstate::Normal, mem::PermRW); !r.ok())
                 return Done(c, result::InvalidCurrentMemory);
         } else if (size < p.heap_size) {
@@ -408,7 +408,7 @@ struct SvcImpl {
         p.memory->Retag(addr, size, memstate::TagOf(memstate::StateOf(r.tag), (memstate::AttrOf(r.tag) & ~mask) | value));
         return Done(c, result::Success);
     }
-    // Memory from the program's own system resource, at addresses it chooses in the alias region. Pages
+    // Memory of the program (for those that have a system resource), at addresses it chooses in the alias region. Pages
     // that are mapped already (map) or not (unmap) are left as they are.
     SvcStatus PhysicalMemory(SvcCall& c, bool map) {
         const u64 addr = c.X(0), size = c.X(1);
@@ -427,13 +427,38 @@ struct SvcImpl {
             if (r.mapped != map) { parts.emplace_back(at, end - at); bytes += end - at; }
             at = end;
         }
-        if (map && p.system_resource_used + bytes > p.system_resource) return Done(c, result::OutOfResource);
-        if (map && p.used_memory + bytes > p.total_memory) return Done(c, result::LimitReached);
+        if (map && p.UsedMemory() + bytes > p.total_memory) return Done(c, result::LimitReached);
         for (const auto& [at, n] : parts) {
-            if (map) k.MapNew(p, at, n, memstate::Normal, mem::PermRW);
-            else { p.memory->Unmap(at, n); p.used_memory -= n; }
+            if (!map) { p.memory->Unmap(at, n); p.used_memory -= n; }
+            for (u64 a = at; a < at + n;) {
+                u64 end = std::min(at + n, (a | 0x1FFFFF) + 1);
+                if (map && !(a & 0x1FFFFF)) { // whole ones together, in one piece of the host's memory
+                    const u64 whole = (at + n - a) & ~u64{0x1FFFFF};
+                    if (whole) {
+                        if (Result e = k.MapNew(p, a, whole, memstate::Normal, mem::PermRW); !e.ok()) return Done(c, e);
+                        for (end = a + whole; a < end; a += 0x200000) p.physical[a >> 21] = {512, nullptr, {}};
+                        continue;
+                    }
+                }
+                Process::PhysicalChunk& chunk = p.physical[a >> 21];
+                const u32 count = static_cast<u32>((end - a) >> 12);
+                if (!map) {
+                    if (chunk.pages <= count) p.physical.erase(a >> 21); else chunk.pages -= count;
+                } else {
+                    if (!chunk.block) { chunk.block = std::make_shared<mem::MemoryBlock>(0x200000); chunk.used.reset(); }
+                    if (p.memory->Map(a, end - a, chunk.block, a & 0x1FFFFF, mem::PermRW, memstate::TagOf(memstate::Normal, 0)) != mem::Result::Ok) return Done(c, result::InvalidCurrentMemory);
+                    p.used_memory += end - a;
+                    chunk.pages += count;
+                    static const u8 zeros[0x1000] = {};
+                    for (u64 page = a; page < end; page += 0x1000) { // new memory is empty
+                        const size_t n2 = page >> 12 & 511;
+                        if (chunk.used[n2]) p.memory->Write(page, zeros, sizeof zeros);
+                        chunk.used[n2] = true;
+                    }
+                }
+                a = end;
+            }
         }
-        if (map) p.system_resource_used += bytes; else p.system_resource_used -= std::min(bytes, p.system_resource_used);
         return Done(c, result::Success);
     }
     SvcStatus MapPhysicalMemory(SvcCall& c) { return PhysicalMemory(c, true); }
@@ -448,7 +473,7 @@ struct SvcImpl {
         auto p = r->process.lock();
         if (which > 4 || !p) return Done(c, result::InvalidEnumValue); // InvalidEnumValue
         static const u64 kLimits[5] = {0, 800, 900, 200, 1133};
-        u64 used = p->used_memory;
+        u64 used = p->UsedMemory();
         if (which == 1) used = static_cast<u64>(std::count_if(p->threads.begin(), p->threads.end(), [](const auto& t) { return t->state != ThreadState::Terminated; }));
         else if (which) used = p->handles.CountOf(which == 2 ? ObjectType::ReadableEvent : which == 3 ? ObjectType::TransferMemory : ObjectType::ClientSession);
         c.SetResult(result::Success);
@@ -822,15 +847,15 @@ struct SvcImpl {
         case 4: return out(l.heap.base);
         case 5: return out(l.heap.size);
         case 6: return out(p->total_memory);
-        case 7: return out(p->used_memory);
+        case 7: return out(p->UsedMemory());
         case 21: return out(p->total_memory - std::min(p->total_memory, p->system_resource)); // the same without the system resource
-        case 22: return out(p->used_memory - std::min(p->used_memory, p->system_resource_used));
+        case 22: return out(p->used_memory);
         case 12: return out(l.code.base);                // ASLR region: from the code base to the end
         case 13: return out(p->memory->limit() - l.code.base);
         case 14: return out(l.stack.base);
         case 15: return out(l.stack.size);
         case 16: return out(p->system_resource);
-        case 17: return out(p->system_resource_used);
+        case 17: return out(p->SystemResourceUsed());
         case 18: return out(p->program_id);
         case 20: // UserExceptionContextAddress
             if (!p->exception_context)

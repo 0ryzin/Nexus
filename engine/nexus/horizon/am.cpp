@@ -52,9 +52,15 @@ constexpr kernel::Result kNoDataInChannel{kModuleAm, 2}; // 0x480: nothing to po
 constexpr u32 kMsgFocusStateChanged = 15;
 constexpr u64 kAppletResourceUserId = 0x100; // NEXUS's id for the application applet
 
+// A command only the Switch 2 has
+TableService::Fn ForSwitch2(TableService::Fn f) {
+    return [f = std::move(f)](CmifContext& c) { return c.client.switch2 ? f(c) : HandlerStatus::NotImplemented; };
+}
+
 struct AmState {
     std::shared_ptr<HostConfig> cfg;
     std::function<u64()> create_layer; // vi's managed layers
+    std::function<std::shared_ptr<kernel::ServiceObject>()> graphics_system; // the Switch 2's (nx2.cpp)
     std::deque<u32> messages;
     std::shared_ptr<kernel::ReadableEvent> message_event = std::make_shared<kernel::ReadableEvent>();
     std::shared_ptr<kernel::ReadableEvent> never = std::make_shared<kernel::ReadableEvent>(); // events nothing in NEXUS signals yet
@@ -178,6 +184,13 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
         s->On(69, Returns<u8>(0));
         s->On(90, Returns<u64>(0)); // no suspension so far
         s->On(91, GivesEvent(st->never));
+        s->On(2000, ForSwitch2([st](CmifContext& c) { // the graphics system, as a handle even in a domain
+            auto session = std::make_shared<kernel::ClientSession>();
+            session->service = st->graphics_system();
+            c.out_copy.push_back(std::move(session));
+            return kReplied;
+        }));
+        s->On(2400, ForSwitch2(Ack())); // (what it sets is not known)
         return s;
     };
     auto window = [] {
@@ -335,6 +348,8 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
         s->On(180, Returns<u32>(0));
         s->On(200, Returns<u32>(0)); // GetLastApplicationExitReason
         s->On(210, GivesEvent(st->never));
+        s->On(320, ForSwitch2(Returns<u16>(0))); // asked at the start, in nn::oe::Initialize; what the bytes mean is not known
+        s->On(321, ForSwitch2(Returns<u8>(0)));
         return s;
     };
     auto winding = [] {
@@ -343,17 +358,26 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
         return s;
     };
     auto debug = [] { return std::make_shared<TableService>("am:IDebugFunctions"); };
+    const auto scale = [] { // the Switch 2's: how large the console wants pictures; 10, 20 or 30, and here it never changes
+        auto s = std::make_shared<TableService>("am:IGraphicsScaleController");
+        s->On(10, [](CmifContext& c) { c.Out<u32>(10); c.Out<u32>(0); c.Out<u32>(0); return kReplied; });
+        s->On(1050, Ack());
+        return s;
+    };
     auto proxy = std::make_shared<TableService>("am:IApplicationProxy");
+    proxy->On(40, ForSwitch2(Opens([] { return std::make_shared<TableService>("am:IApplicationProxy 40"); }))).On(60, ForSwitch2(Opens(scale)));
     proxy->On(0, Opens(common)).On(1, Opens(self)).On(2, Opens(window)).On(3, Opens(audio)).On(4, Opens(display))
         .On(11, Opens(creator)).On(20, Opens(functions)).On(10, Opens(winding)).On(1000, Opens(debug));
     return proxy;
 }
 } // namespace
 
-std::shared_ptr<kernel::ServiceObject> MakeAppletOE(std::shared_ptr<HostConfig> cfg, std::function<u64()> create_layer) {
+std::shared_ptr<kernel::ServiceObject> MakeAppletOE(std::shared_ptr<HostConfig> cfg, std::function<u64()> create_layer,
+                                                    std::function<std::shared_ptr<kernel::ServiceObject>()> graphics_system) {
     auto st = std::make_shared<AmState>();
     st->cfg = std::move(cfg);
     st->create_layer = std::move(create_layer);
+    st->graphics_system = std::move(graphics_system);
     st->user_channel = std::move(st->cfg->user_channel); // what the program before it left
     st->ready->signaled = true;
     st->messages.push_back(kMsgFocusStateChanged);

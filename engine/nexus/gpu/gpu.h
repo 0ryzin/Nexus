@@ -57,6 +57,7 @@ public:
     bool FenceReached(const Fence& f) const { return !Valid(f.id) || Reached(f.id, f.value); }
     // Called after every increment (nvhost-ctrl's asynchronous waits signal their events from it).
     std::function<void(u32 id, u32 value)> on_increment;
+    std::vector<std::function<void(u32 id, u32 value)>> listeners; // on_increment calls them too (on the kernel's thread)
 
 private:
     std::atomic<u32> value_[kSyncpointCount] = {}, max_[kSyncpointCount] = {}; // (the GPU's thread increments)

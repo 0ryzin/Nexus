@@ -5,6 +5,8 @@
 // writes through GuestMemory), one handle table, its threads, and the limits its metadata grants
 // it. Layout and capabilities come from the loader (NPDM for titles; documented defaults for NRO).
 #pragma once
+#include <algorithm>
+#include <map>
 #include <bitset>
 #include <memory>
 #include <string>
@@ -65,8 +67,20 @@ public:
 
     u64 heap_size = 0;
     u64 used_memory = 0;    // bytes mapped for the process by the kernel (aliases not counted)
-    u64 system_resource = 0; // bytes the program may map with svcMapPhysicalMemory (its NPDM), and has mapped
-    u64 system_resource_used = 0;
+    // The program's own system resource (its NPDM): memory the kernel sets aside of the program's to keep the records of its
+    // address space in, page tables above all. It is not what svcMapPhysicalMemory maps: that comes from the program's memory.
+    u64 system_resource = 0;
+    // What svcMapPhysicalMemory has mapped, for each 2 MiB: how many pages, and the host memory behind those that came in small
+    // pieces. Unreal Engine maps page after page; an allocation of the host for each would cost 16 times the memory.
+    struct PhysicalChunk { u32 pages = 0; mem::BlockPtr block; std::bitset<512> used; };
+    std::map<u64, PhysicalChunk> physical;
+    // (a table for each 2 MiB in use and one for each GiB of them; the console counts a few smaller records too)
+    u64 SystemResourceUsed() const {
+        u64 pages = 0, gib = ~u64{0};
+        for (const auto& [at, chunk] : physical) { ++pages; if (at >> 9 != gib) { gib = at >> 9; ++pages; } }
+        return std::min(pages * 0x1000, system_resource);
+    }
+    u64 UsedMemory() const { return used_memory + system_resource; }
     u64 total_memory = 0;   // svcGetInfo TotalMemorySize
     u64 tls_next = 0;       // next free TLS slot address in the tls region
     std::vector<u64> tls_free;

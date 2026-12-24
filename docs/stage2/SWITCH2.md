@@ -14,7 +14,7 @@ Lichii build 316.
 | Switch 2: format recognised | yes: packages, metadata, title; the app is told `system: switch2` | `test_content`, `guest_switch2` |
 | Switch 2: executable loaded | yes: modules, metadata, 12 GiB memory arrangement | `guest_switch2` (a program of our own), Ocarina loads on the user's PC |
 | Switch 2: processor | the instructions of the Cortex-A78C, checked against QEMU | `a64_v82_vs_qemu_*` |
-| Switch 2: system | kernel queries and the counter; **no `nx2:*` service, no GPU device nodes of that console** | below |
+| Switch 2: system | kernel queries and the counter; the first part of `nx2:*` (sessions, syncpoints, display events); **no GPU memory, no device nodes of that console** | below |
 | Switch 2: graphics | **nothing** of its GPU (classes C797, C7C0, C7B5; its shader instructions) | below |
 | Switch 2: a game runs | **no.** None has shown a picture on this engine | |
 
@@ -33,8 +33,8 @@ changes the engine by itself.
 | Counter | CNTFRQ 31.25 MHz (log) | host clock at that rate | the kernel's 19.2 MHz count, shown at 31.25 MHz |
 | Memory | 12 GiB; heaps over 8 GiB | 12 GiB arrangement, application pool 9809 MiB, heap region 16 GiB (source) | the same total and heap region |
 | Kernel | svcGetInfo 29 to 33 (log: 29, 30, 31, 32, 33 are asked) | half the alias region, 0, 0, one page; their meaning is inferred from use | the same answers, for Switch 2 programs only |
-| am | IApplicationProxy 40, IApplicationFunctions 320 and 321, ISelfController 2000 (hands out the graphics system) and 2400, graphics scale (log) | replies, partly placeholders | missing |
-| Graphics system | `nx2:gsv` (log: 4, 101, 111 native memory, 115, 202, 204, 305, 315, 423, 429 native image, 434, 497, 1402), `nx2:syncpt` (1, 21, 22), `nx2:gpu` (11, 12, 21, 22, 33, 41, 202, 203, 214, 216), `nx2:vi2` (1, 3, 5, 11, 31, 32, 51, 101, 111, 201, 251, 261, 301): a new way to make, map and show pictures beside nvdrv and vi | about 5800 lines | missing. **The next stage** |
+| am | IApplicationProxy 40, IApplicationFunctions 320 and 321, ISelfController 2000 (hands out the graphics system) and 2400, graphics scale (log) | replies, partly placeholders | the same commands, for Switch 2 programs only |
+| Graphics system | `nx2:gsv` (log: 4, 101, 111 native memory, 115, 202, 204, 305, 315, 423, 429 native image, 434, 497, 1402), `nx2:syncpt` (1, 21, 22), `nx2:gpu` (11, 12, 21, 22, 33, 41, 202, 203, 214, 216), `nx2:vi2` (1, 3, 5, 11, 31, 32, 51, 101, 111, 201, 251, 261, 301): a new way to make, map and show pictures beside nvdrv and vi | about 5800 lines | begun (`horizon/nx2.cpp`): a game gets as far as asking for the graphics chip's characteristics. **In work** |
 | nvdrv | `/dev/nvhost-tsg-gpu`; chip 0x17E in the characteristics; an address space to 0xC100000000 with a page for syncpoints; engine information (log) | extended | missing |
 | GPU engines | 3D C797, compute C7C0, copy C7B5 (log). Methods mostly as in Maxwell's classes, with new ones (native report semaphores, compute through a new launch structure) | translated to its Maxwell engines, with additions | missing |
 | Shaders | Ampere's instruction set: 128-bit instructions, uniform registers, bindless handles; unlike Maxwell's 64-bit ones | a second decoder | missing. **The largest part** |

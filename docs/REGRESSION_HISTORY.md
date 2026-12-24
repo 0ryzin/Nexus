@@ -1259,6 +1259,13 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **Final Fantasy Resonance gave up with svcBreak** (24 Dec 2026, test builds 7 and 8). The report of build 8 named it: `MapPhysicalMemory` of 0x5ef000
+  bytes failed with 0xCE01 (out of resource) while Unreal Engine 5 read `FFRS-Switch.utoc`; it then asked for its system resource (20 MiB, 19.4 of it
+  used) and ended itself in `NintendoPlatformMemory.cpp`. **Cause:** `kernel/svc_impl.cpp` counted what svcMapPhysicalMemory maps against the program's
+  system resource. That resource only holds the kernel's records (page tables); the memory comes from the program's own. The guest test had the same
+  mistake built in. **Fix:** the limit is the program's memory; svcGetInfo 7, 16, 17, 21 and 22 say what the console's kernel says. General: every game with
+  a system resource. **Second fault found by it:** each 4 KiB page took a host allocation of 64 KiB; small pieces now share 2 MiB. **Test:**
+  `guest/kernel_test.c`: twice the resource is mapped; 1536 single pages in no order, given back and taken again. **Not yet run with the game.**
 - **Half-precision numbers with FPCR.FZ16 set** (24 Dec 2026; found by comparing with QEMU, no game of the first Switch can set it): a denormal
   input raised the "input denormal" flag, which half precision never does, and conversions between precisions flushed it. `cpu/softfloat.cpp`; the
   project's own Python model of the arithmetic had the same mistake and is corrected too. Test: `a64_v82_vs_qemu_*`.

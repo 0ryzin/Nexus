@@ -515,10 +515,38 @@ int nx_main(Handle main_thread) {
         r |= svcMapPhysicalMemory(pm, 0x4000); // the page in the middle stays
         u64 used = 0;
         svcGetInfo(&used, 17, CUR_PROCESS, 0);
-        CHECK(r == 0 && *q == 77 && *(volatile u32*)(pm + 0x3000) == 0 && used == used0 + 0x4000, "MapPhysicalMemory around a mapped page", r, used);
+        CHECK(r == 0 && *q == 77 && *(volatile u32*)(pm + 0x3000) == 0 && used >= used0 && used <= used0 + 0x10000, "MapPhysicalMemory around a mapped page", r, used);
         r = svcUnmapPhysicalMemory(pm, 0x4000);
         svcQueryMemory(&ami, &api, pm);
-        CHECK(r == 0 && ami.type == 0 && svcMapPhysicalMemory(pm, (uptr)resource + 0x1000) == 0xCE01, "UnmapPhysicalMemory; more than the resource: OutOfResource", r, ami.type);
+        // Page by page, in no order, some given back and taken again: each is empty when it comes and keeps what is written.
+        int fine = 1;
+        for (u32 k = 0; k < 1536; ++k) {
+            volatile u32* at = (volatile u32*)(pm + (uptr)(k * 1019 % 1536) * 0x1000);
+            fine &= svcMapPhysicalMemory((uptr)at, 0x1000) == 0 && at[0] == 0 && at[1023] == 0;
+            if (!fine) break;
+            at[0] = at[1023] = k + 1;
+        }
+        for (u32 k = 0; fine && k < 1536; k += 3) fine &= svcUnmapPhysicalMemory(pm + (uptr)(k * 1019 % 1536) * 0x1000, 0x1000) == 0;
+        for (u32 k = 0; fine && k < 1536; ++k) {
+            volatile u32* at = (volatile u32*)(pm + (uptr)(k * 1019 % 1536) * 0x1000);
+            if (k % 3 == 0) fine &= svcMapPhysicalMemory((uptr)at, 0x1000) == 0 && at[0] == 0 && at[1023] == 0;
+            else fine &= at[0] == k + 1 && at[1023] == k + 1;
+        }
+        r |= !fine || svcUnmapPhysicalMemory(pm, 1536 * 0x1000);
+        // What is mapped is the program's memory, not its system resource, which only holds the records: twice the resource, as Unreal
+        // Engine's games do in small pieces. More than there is fails with the limit's error (or the region's, where that is smaller).
+        u64 before = 0, after = 0, total = 0, records = 0;
+        svcGetInfo(&before, 7, CUR_PROCESS, 0);
+        svcGetInfo(&total, 6, CUR_PROCESS, 0);
+        for (uptr at = 0; at < 2 * (uptr)resource; at += 0x100000) r |= svcMapPhysicalMemory(pm + at, 0x100000);
+        if (r == 0) { *(volatile u32*)(pm + 2 * (uptr)resource - 4) = 99; r = *(volatile u32*)(pm + 2 * (uptr)resource - 4) != 99; }
+        svcGetInfo(&after, 7, CUR_PROCESS, 0);
+        svcGetInfo(&records, 17, CUR_PROCESS, 0);
+        const Result over = svcMapPhysicalMemory(pm, (uptr)total);
+        const int undone = svcUnmapPhysicalMemory(pm, 2 * (uptr)resource) == 0;
+        svcGetInfo(&used, 7, CUR_PROCESS, 0);
+        CHECK(r == 0 && ami.type == 0 && after == before + 2 * resource && records < resource / 16 && (over == 0x10801 || over == 0xDC01) && undone && used == before,
+              "MapPhysicalMemory of more than the system resource", r, over);
     } else {
         CHECK(svcMapPhysicalMemory(pm, 0x1000) == 0xFA01, "MapPhysicalMemory without a system resource: InvalidState", 0, 0);
         CHECK(svcUnmapPhysicalMemory(pm, 0x1000) == 0xFA01, "UnmapPhysicalMemory likewise", 0, 0);
