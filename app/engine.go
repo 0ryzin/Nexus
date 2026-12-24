@@ -30,6 +30,9 @@ type RunState struct {
 	Emulator  string `json:"emulator,omitempty"`
 	EmuName   string `json:"emuName,omitempty"`
 	Volume    int    `json:"volume"`
+	// EngineName: the engine the game runs on, in full; Independent: it is the independent one
+	EngineName  string `json:"engineName,omitempty"`
+	Independent bool   `json:"independent,omitempty"`
 	// Suspended: the game is paused and hidden while NEXUS Home is shown (session kept).
 	Suspended bool `json:"suspended,omitempty"`
 	// Background: while suspended, the game keeps running (muted, no input) behind NEXUS
@@ -501,6 +504,9 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 	if err != nil {
 		return &LaunchError{Code: "no-engine", Message: "The NEXUS engine could not be loaded.", Detail: err.Error()}
 	}
+	if err := e.engineMismatch(); err != nil {
+		return err
+	}
 	if err := engineFree(host); err != nil {
 		return err
 	}
@@ -567,7 +573,8 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 		req.ButtonMap, req.ControllerType = layout.Resolve(), layout.ControllerType
 	}
 	_ = os.MkdirAll(e.DataDir(), 0o755)
-	e.app.Log.Printf("engine: start %s (%s)", g.Title, g.Path)
+	who := e.Identity()
+	e.app.Log.Printf("engine: start %s (%s) on the %s", g.Title, g.Path, who.Name())
 	// diagnostics (0.9.9): which release, which renderer and which input devices this session has
 	{
 		cfgVals, _ := LoadIni(cfg)
@@ -599,9 +606,9 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 		req.SaveFolders = e.app.Saves.SaveFolders(profileID)
 	}
 	st := RunState{Running: true, Phase: "starting", Stage: "preparing", Started: nowUnix(), ProfileID: profileID, Mode: "game",
-		GameKey: g.Key, Title: g.Title, Emulator: engineID, EmuName: "NEXUS", Volume: vol}
+		GameKey: g.Key, Title: g.Title, Emulator: engineID, EmuName: "NEXUS", EngineName: who.Name(), Independent: who.Independent, Volume: vol}
 	e.crash.begin(sessionRecord{Game: g.Title, GameKey: g.Key, TitleID: g.TitleID, Phase: st.Phase, Stage: st.Stage,
-		Engine: e.Builds.ActiveVersionLabel(), EngineDir: e.Builds.ActiveDir(), EngineSHA: engineDLLHash(e.Builds.ActiveDir()),
+		Engine: who.Label(), EngineDir: e.Builds.ActiveDir(), EngineSHA: engineDLLHash(e.Builds.ActiveDir()),
 		Commit: engineCommit(e.Builds.ActiveDir()), Settings: sessionSettings(cfg)})
 	if g.TitleID != "" {
 		go func() { // what the shader cache really holds for this game, for the loading screen (0.9.9)
@@ -1400,7 +1407,7 @@ func (e *Emulator) writeDiagnostic(st RunState, le *LaunchError, tail string) st
 	name := "session-" + time.Now().Format("20060102-150405") + ".txt"
 	var b strings.Builder
 	fmt.Fprintf(&b, "NEXUS %s diagnostic log\n%s\n\n", AppVersion, time.Now().Format(time.RFC1123))
-	fmt.Fprintf(&b, "Game: %s (%s)\nUser: %s\nEngine: %s\n\n", st.Title, st.GameKey, st.ProfileID, e.Builds.ActiveVersionLabel())
+	fmt.Fprintf(&b, "Game: %s (%s)\nUser: %s\nEngine: %s\n\n", st.Title, st.GameKey, st.ProfileID, e.Identity().Name())
 	fmt.Fprintf(&b, "Shown to the user: %s\n%s\n\n%s\n", le.Message, le.Detail, le.Technical)
 	if tail == "" {
 		b.WriteString("\n(no error lines in the engine log)\n")

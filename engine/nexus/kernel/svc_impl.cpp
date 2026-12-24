@@ -760,6 +760,9 @@ struct SvcImpl {
             return Done(c, result::Success);
         }
         k.svc_gap_ = "svcBreak (reason " + Hex(reason) + ", " + Hex(c.X(1)) + ", " + Hex(c.X(2)) + ")";
+        u32 why = 0; // a program that gives up on a result passes it here
+        if (c.X(2) == 4 && P(c).memory->Read(c.X(1), &why, 4) == MemFault::None) k.svc_gap_ += ", result " + Hex(why) + " (" + std::to_string(2000 + (why & 0x1FF)) + "-" + std::to_string(10000 + (why >> 9 & 0x1FFF)).substr(1) + ")";
+        k.svc_gap_ += Kernel::CallersOf(c.regs(), *P(c).memory);
         return SvcStatus::Break;
     }
     SvcStatus GetInfo(SvcCall& c) {

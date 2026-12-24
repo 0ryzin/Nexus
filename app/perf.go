@@ -22,6 +22,7 @@ import (
 
 type PerfSample struct {
 	At         int64         `json:"at"`
+	Engine     string        `json:"engine,omitempty"` // INDEPENDENT or PRODUCTION while a game runs: a reading belongs to one of the two
 	FPS        *float64      `json:"fps"`              // presented frames per second (nil: no game)
 	FrameMs    *float64      `json:"frameMs"`          // average frame time over the last second
 	CPU        *float64      `json:"cpu"`              // % of all cores
@@ -165,6 +166,10 @@ func (p *perfSampler) Sample(e *Emulator) PerfSample {
 				p.lastFrames, p.lastAt = es.Frames, now
 			}
 			s.Shaders = es.Shaders
+			s.Engine = "PRODUCTION"
+			if e.Identity().Independent {
+				s.Engine = "INDEPENDENT"
+			}
 			if p.haveFPS {
 				s.FPS = fptr(p.fps)
 				if p.genFPS > 0 {
@@ -226,6 +231,9 @@ func formatPerf(s PerfSample, metrics []string, sep string) string {
 		return fmt.Sprintf(format, *v)
 	}
 	var parts []string
+	if s.Engine != "" {
+		parts = append(parts, "Engine "+strings.ToLower(s.Engine))
+	}
 	for _, m := range metrics {
 		switch m {
 		case "fps":
@@ -309,6 +317,9 @@ func perfSegments(s PerfSample, metrics []string) []PerfSeg {
 		has[m] = true
 	}
 	var out []PerfSeg
+	if s.Engine != "" {
+		out = append(out, PerfSeg{Kind: "info", Label: "ENGINE", Value: s.Engine})
+	}
 	for _, m := range metrics {
 		switch m {
 		case "fps":

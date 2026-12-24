@@ -112,7 +112,7 @@ target_include_directories(nexus_window PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMA
 target_compile_options(nexus_window PRIVATE ${NEXUS_WARNINGS} -Wno-missing-field-initializers) # ({sType} initialisers)
 # The independent engine as the NEXUS application loads it (abi/nexus_engine.cpp): nexus_engine.dll /
 # nexus_engine.so with the application's C interface; only that interface is exported.
-add_library(nexus_engine SHARED abi/nexus_engine.cpp abi/session.cpp abi/perf_log.cpp common/host_stats.cpp common/png.cpp)
+add_library(nexus_engine SHARED abi/nexus_engine.cpp abi/session.cpp abi/perf_log.cpp abi/trail.cpp common/host_stats.cpp common/png.cpp)
 target_link_libraries(nexus_engine PRIVATE nexus_runtime nexus_vk nexus_window nexus_input nexus_audio)
 target_compile_options(nexus_engine PRIVATE ${NEXUS_WARNINGS})
 set_target_properties(nexus_engine PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)

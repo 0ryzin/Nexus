@@ -44,7 +44,7 @@ func engineCheck(root, out string) int {
 	}
 	res["engineConfig"] = fileExists(app.Emu.ConfigPath())
 	res["bundledPresent"] = app.Emu.Builds.BundledPresent()
-	res["version"] = app.Emu.Builds.ActiveVersionLabel()
+	res["version"] = app.Emu.Identity().Label()
 	ok, msg := app.Emu.EngineAvailable()
 	if !ok {
 		res["error"] = msg

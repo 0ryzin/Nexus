@@ -16,6 +16,34 @@ Newest first.
 
 ## Stage 2 (engine/nexus, not in any release build)
 
+### The first two commercial games on the independent engine (24 Dec 2026, the user's Windows PC, RTX 4060)
+
+Both stopped within five seconds; two unrelated causes.
+
+- **Final Fantasy Resonance (0100606026F12000, 1.0.0): "message to fsp-srv without the SFCI magic", then `svcBreak`.**
+  Cause: `CloneCurrentObject(Ex)` on a session that had been made a domain gave a session that was no domain. The clone must reach
+  the same domain; a program opens several sessions to `fsp-srv` this way and uses an object's id on any of them. The next message on
+  the clone starts with a domain header, which NEXUS read as a CMIF header. Files: `kernel/ipc.cpp`, `kernel/kernel.cpp`.
+  Test: `guest/game_test.c` ("clone of a domain session"): stopped with the same message before the fix. Whether the game then goes on
+  is **not known**: it has to be tried again.
+  Why no test had it: homebrew uses the clones of a domain only when several threads wait for files at once.
+- **Zelda: Ocarina of Time (0400486024DEC000): "pointer authentication branch" at the program's start.** Not a fault: the game is made
+  for the Switch 2, whose processor (ARMv8.3 and later) has instructions the Switch's Cortex-A57 does not; its graphics
+  and system calls differ too. The independent engine now says that it is a Switch 2 game before starting it.
+- **What the next stop leaves behind:** `Engine/independent/reports/<title id>.trail.txt`: the last requests with their results, where modules
+  were loaded, and where every thread was. `svcBreak`'s message has the result code the game gave up with and the callers.
+
+### Which engine ran was not said, and could be the wrong one (NEXUS, 24 Dec 2026)
+
+- **Seen:** the user measured the production engine for an hour believing it was the independent one. The setting takes effect when NEXUS starts
+  again; until then games started on the old engine without a word. NEXUS's log, the diagnostic files and the compatibility records
+  said "0.8.0" for sessions on either engine.
+- **Checked:** the choice is saved, read at the start, and survives a restart (the 01:10 session loaded the right library). There is no path that
+  falls back to the production engine after an error.
+- **Fix:** `Emulator.Identity()` names the loaded engine and is used everywhere (loading screen, running game's card, performance
+  bar, Settings, log, diagnostics, compatibility records); a game does not start while the loaded engine is not the chosen one.
+  Test: `TestEngineIdentity`.
+
 ### Three waits and settings games rely on (independent engine, 23 Dec 2026)
 
 Found by comparing with Lichii what games ask for, not by a game; none was visible in the tests before.

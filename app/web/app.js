@@ -2990,7 +2990,7 @@ const Launch = {
     const el = h('div', { class: 'launchfx' + (S.anim === 'off' ? ' no-anim' : '') + (fromTile ? ' from-tile loading' : ''), role: 'status' },
       h('div', { class: 'lx-backdrop', style: g.artSource ? { backgroundImage: `url("/art/${g.key}?v=${g.artRev || 0}&w=640")` } : {} }),
       h('div', { class: 'lx-stage' }, h('div', { class: 'lx-artwrap' }, ghost, art),
-        h('div', { class: 'lx-info' }, h('h1', {}, g.title), h('div', { class: 'lx-status' }, ''), h('div', { class: 'lx-bar' }, h('i')), h('div', { class: 'lx-eta', 'aria-live': 'polite' }), steps, h('div', { class: 'lx-shaders', 'aria-live': 'polite' }))),
+        h('div', { class: 'lx-info' }, h('h1', {}, g.title), h('div', { class: 'lx-status' }, ''), h('div', { class: 'lx-bar' }, h('i')), h('div', { class: 'lx-eta', 'aria-live': 'polite' }), steps, h('div', { class: 'lx-engine' }), h('div', { class: 'lx-shaders', 'aria-live': 'polite' }))),
       h('div', { class: 'lx-brand' }, h('span', { class: 'lx-mark' }), 'NEXUS'));
     const cancel = h('button', { class: 'btn lx-cancel', 'data-nav': true }, 'Cancel');
     cancel.addEventListener('click', () => this.cancel());
@@ -3020,6 +3020,8 @@ const Launch = {
     const bar = $('.lx-bar', el); bar.classList.toggle('measured', measured);
     if (measured) bar.firstChild.style.width = `${Math.min(100, Math.round((st.loadDone || 0) / st.loadTotal * 100))}%`; else bar.firstChild.style.width = '';
     $$('.lx-steps span', el).forEach((s, i) => { s.classList.toggle('done', i < idx); s.classList.toggle('on', i === idx); });
+    // which of the two engines runs the game: never left to guess
+    const en = $('.lx-engine', el); en.textContent = st.engineName ? 'Runs on: ' + st.engineName : ''; en.classList.toggle('independent', !!st.independent);
     this.shaders(st.shaders);
     this.eta(st, measured, label);
     if (st.phase === 'playing') this.enter();
@@ -3125,7 +3127,7 @@ function showPlaying(justLaunched = false) {
   if (g) { const t = gameTile(g); t.removeAttribute('data-nav'); art.append(t); }
   else art.append(h('div', { class: 'tile all' }, svg(I.chip, 'all-ic')));
   $('#play-title').textContent = st.title || 'NEXUS';
-  $('#play-sub').textContent = st.phase === 'playing' ? `Playing as ${S.profile?.name || ''} · NEXUS Engine` : 'Starting the NEXUS engine…';
+  $('#play-sub').textContent = st.phase === 'playing' ? `Playing as ${S.profile?.name || ''} · ${st.engineName || 'NEXUS Engine'}` : `Starting the ${st.engineName || 'NEXUS engine'}…`;
   const hk = S.settings.emulator?.homeKey;
   $('#play-tip').textContent = (hk && !st.homeKeyConflict ? `Press ${hk} or the controller\u2019s Home button` : 'Press the controller\u2019s Home button') + ' to go back to NEXUS Home; the game keeps running.' + (S.settings.emulator?.fullscreenKey ? ` ${S.settings.emulator.fullscreenKey}: full screen / window.` : '') + (S.settings.emulator?.screenshotKey ? ` ${S.settings.emulator.screenshotKey}: screenshot.` : '') + (st.homeKeyConflict ? ` (${hk} is one of this game\u2019s controls, so it goes to the game. You can choose another Home key in Settings \u203a Game sessions.)` : '') + (S.settings.emulator?.quitCombo ? ' Hold View + Menu (Back + Start) to close the game.' : '') + frameGenNote(st.frameGen);
   // no menu here: Home goes straight to the Home screen, where the game's tile resumes it and
@@ -4974,7 +4976,8 @@ async function renderEngine(p) {
   if (ind.present) {
     p.append(h('h3', {}, 'Independent NEXUS engine (testing)'));
     p.append(h('p', { class: 'note' }, 'NEXUS\u2019s own engine, implemented independently, for testing. It is not yet compatible with most games: when it reaches something it does not support, the game stops and the message names it (or goes on, below). It has its own save data and SD card (in the data folder\u2019s "independent" folder), reads your keys, and never changes the production engine\u2019s saves, NAND or settings. The production engine stays installed; switch back here at any time.'));
-    p.append(rowToggle('Use the independent engine for games', !!ind.selected, async v => { await saveSettings({ emulator: { independentEngine: v } }); toast(v ? 'The independent engine is used after NEXUS restarts.' : 'The production engine is used after NEXUS restarts.', I.info); p.replaceChildren(); renderEngine(p); },
+    p.append(infoRow('Games run on', !ind.loaded ? 'Not loaded yet' : ind.inUse ? `Independent NEXUS engine ${ind.version || ''}` : 'Production NEXUS Engine', ind.loaded && !!ind.selected !== !!ind.inUse ? `You chose the ${ind.selected ? 'independent' : 'production'} engine: close NEXUS and open it again to use it.` : 'The loading screen, the running game\u2019s card, the performance bar and the log name it too.'));
+    p.append(rowToggle('Use the independent engine for games', !!ind.selected, async v => { await saveSettings({ emulator: { independentEngine: v } }); p.replaceChildren(); await renderEngine(p); if (ind.loaded && v !== !!ind.inUse) alertDlg('Close NEXUS and open it again', `NEXUS changes engines when it starts. Until then no game starts, so that none runs on the wrong engine. After that, games run on the ${v ? 'independent' : 'production'} engine; the loading screen names it.`); },
       `Version ${ind.version || '?'}. Takes effect when NEXUS starts again.` + (ind.inUse ? ' In use now.' : ind.loaded ? ' Not in use now.' : '')));
     p.append(rowToggle('Go on past what the engine does not have', !!ind.keepGoing, async v => { await saveSettings({ emulator: { independentKeepGoing: v } }); },
       'For testing: the game is told that a system function is not available, or a drawing step is left out, and it goes on instead of stopping. Pictures can be wrong and the game can still stop later. Everything left out is listed below. Takes effect with the next game.'));

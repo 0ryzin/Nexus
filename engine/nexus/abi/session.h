@@ -15,6 +15,7 @@
 
 #include "abi/json.h"
 #include "abi/perf_log.h"
+#include "abi/trail.h"
 #include "horizon/play_log.h"
 #include "input/keyboard.h"
 #include "input/pads.h"
@@ -87,6 +88,8 @@ private:
     void Loop(); // once every few milliseconds: window, controllers, shortcuts
     void Shortcuts(const input::HostInput& in);
     void Stage(const char* what, u32 done = 0, u32 total = 0);
+    Trail trail_;
+    std::string ReportPath(const char* ending) const; // independent/reports/<title id><ending>
     void Missing(std::string_view what); // from the kernel's thread
     void SaveShot(const std::vector<u8>& rgba, u32 width, u32 height);
     void SetState(const char* s, std::string code = {}, std::string message = {});

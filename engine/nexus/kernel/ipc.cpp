@@ -55,7 +55,8 @@ void Unknown(Kernel& k, CmifContext& ctx, std::string& gap) {
 // For CMIF, `raw_payload` is placed at the first 16-byte boundary (16 bytes of padding in total);
 // for TIPC it starts right after the header and handle descriptor.
 HandlerStatus Reply(Kernel& k, Process& p, u64 at, u64 size, Thread& t, const CmifContext& ctx, const std::vector<u8>& raw_payload, bool cmif,
-                    const std::vector<std::shared_ptr<ServiceObject>>& move_sessions, std::string& gap, const char* name) {
+                    const std::vector<std::shared_ptr<ServiceObject>>& move_sessions, std::string& gap, const char* name,
+                    const std::shared_ptr<Domain>& clone_domain = nullptr) {
     cpu::State& regs = t.context;
     hipc::Message reply;
     reply.type = hipc::MessageType::Invalid;
@@ -65,7 +66,7 @@ HandlerStatus Reply(Kernel& k, Process& p, u64 at, u64 size, Thread& t, const Cm
         reply.copy_handles.push_back(nh);
     }
     for (auto& s : move_sessions) {
-        const Handle nh = k.AddSessionHandle(p, s);
+        const Handle nh = k.AddSessionHandle(p, s, clone_domain);
         if (!nh) { regs.x[0] = result::OutOfHandles.raw(); return HandlerStatus::Replied; }
         reply.move_handles.push_back(nh);
     }
@@ -293,6 +294,7 @@ HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::s
     ctx.in_objects = std::move(in_objects);
     if (!TakeInHandles(p, t, msg, ctx)) { regs.x[0] = result::InvalidHandle.raw(); return HandlerStatus::Replied; }
     std::vector<std::shared_ptr<ServiceObject>> move_sessions;
+    std::shared_ptr<Domain> clone_domain;
     if (control) {
         switch (cmd) {
         case 0: // ConvertCurrentObjectToDomain -> object id
@@ -317,7 +319,10 @@ HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::s
         }
         case 2: // CloneCurrentObject -> moved session handle to the same object
         case 4: // CloneCurrentObjectEx(u32 tag)
+            // A clone of a domain reaches the same domain: games open several sessions to fsp-srv this way
+            // and use an object's id on any of them.
             move_sessions.push_back(session->service);
+            clone_domain = session->domain;
             break;
         case 3: ctx.Out<u16>(kHostPointerBufferSize); break; // QueryPointerBufferSize
         default:
@@ -353,7 +358,7 @@ HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::s
     } else {
         ctx.out_copy.clear(); // a failed command returns no data, objects or handles
     }
-    return Reply(k, p, at, size, t, ctx, payload, true, move_sessions, gap, target->Name());
+    return Reply(k, p, at, size, t, ctx, payload, true, move_sessions, gap, target->Name(), clone_domain);
 }
 
 } // namespace nexus::kernel

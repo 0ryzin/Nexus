@@ -208,6 +208,17 @@ static void OpenApplets(void) {
     Get("appletOE", &oe);
     Need(serviceConvertToDomain(&oe), "appletOE domain");
     Need(serviceDispatchIn(&oe, 0, pid, .in_send_pid = true, .in_num_handles = 1, .in_handles = { 0xFFFF8001 }, .out_num_objects = 1, .out_objects = &proxy), "application proxy");
+    // As games do with fsp-srv: a clone of a domain's session reaches the same domain, both ways.
+    Service copy, self, common;
+    u8 focus = 0;
+    Need(serviceClone(&proxy, &copy), "clone of a domain session");
+    Need(OBJ(&copy, 0, &self), "the clone knows the domain's object");
+    copy = self;
+    copy.session = proxy.session;
+    const Handle cloned = self.session;
+    Need(serviceDispatchOut(&copy, 9, focus), "the domain knows the clone's object");
+    svcCloseHandle(cloned);
+    Need(OBJ(&proxy, 0, &common), "the domain is there after the clone's end");
     Need(OBJ(&proxy, 11, &creator), "library applet creator");
     Need(OBJ(&proxy, 20, &functions), "application functions");
     Service acc; // a save for the user who plays, as games make one at their start

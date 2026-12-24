@@ -17,6 +17,15 @@ NEXUS host (window embedding, hidden start, input, save folder per user) or from
 A fix for one generation says nothing about the other. Test plan: `docs/PERFORMANCE.md` (benchmark
 scenes) and the list below.
 
+## The independent engine (engine/nexus)
+
+Only what was seen on a user's computer. A start is not "works".
+
+| Game | Version | NEXUS | System | Result |
+|---|---|---|---|---|
+| Final Fantasy Resonance (0100606026F12000) | 1.0.0 | 0.9.14 (`787bd0a`) | Windows, RTX 4060 | Stopped after 5 s, no picture: a cloned file system session. Fixed in source, **not tried again** |
+| Zelda: Ocarina of Time (0400486024DEC000) | v131072 | 0.9.14 (`787bd0a`) | Windows, RTX 4060 | Cannot run: a Switch 2 game. The independent engine is for the original Switch |
+
 ## Local multiplayer (0.9.8, engine patch 0050)
 
 Players 1-8 are mapped to the controllers chosen in NEXUS (Controllers › Players), in order; one

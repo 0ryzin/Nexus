@@ -6,6 +6,11 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 
 ## Unreleased (after the 0.9.14 packages)
 
+- **NEXUS says which engine runs a game**: on the loading screen, the running game's card, the performance bar, in Settings and in the logs. After
+  changing the engine, games do not start until NEXUS has been closed and opened again; before, they ran on the old engine without a word.
+- **Games that open several connections to the file system** no longer stop on NEXUS's own engine (*Final Fantasy Resonance* stopped there; not
+  tried again yet).
+- **A game that stops on NEXUS's own engine leaves a trail** of what it asked for, beside its report (`Engine/independent/reports`).
 - **Games that ask how often and how long they were played get an answer on NEXUS's own engine**; one way of asking stopped the game
   before, the other always said "never". It counts what is played on that engine from now on. Checked with test programs only.
 - **Games whose network code wakes itself through an event counter** no longer stop on NEXUS's own engine. Checked with test programs only.

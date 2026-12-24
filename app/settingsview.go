@@ -38,7 +38,7 @@ func (e *Emulator) baseSettingsView() SettingsView {
 	v := SettingsView{Sections: NexusSections, Settings: e.settingsForView(),
 		Caps:   map[string]map[string]Support{engineID: e.hardwareCaps()},
 		Global: e.GlobalNexusSettings(), EngineValues: map[string]map[string]string{engineID: e.EngineValues()},
-		Engines:       []EngineChoice{{ID: engineID, Name: "NEXUS Engine", Installed: installed, FormatOK: true, Version: e.Builds.ActiveVersionLabel()}},
+		Engines:       []EngineChoice{{ID: engineID, Name: "NEXUS Engine", Installed: installed, FormatOK: true, Version: e.Identity().Label()}},
 		DefaultEngine: engineID, InputProfiles: e.InputProfiles()}
 	if fi, st := e.app.Sys.FirmwareStatus(); fi != nil && st == "ok" {
 		v.Firmware = fi.Version

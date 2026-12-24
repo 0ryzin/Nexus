@@ -108,6 +108,71 @@ func (b *EngineBuilds) ActiveVersionLabel() string {
 	return v
 }
 
+// EngineIdentity says which of the two engines games run on: the one that is loaded, else the one that
+// will be. Before 0.9.15 every place showed the production engine's version number, also while the
+// independent engine ran.
+type EngineIdentity struct {
+	Independent bool
+	Version     string
+}
+
+// Name is what people read, everywhere the same.
+func (i EngineIdentity) Name() string {
+	if i.Independent {
+		return "Independent NEXUS engine " + i.Version
+	}
+	return "Production NEXUS Engine " + i.Version
+}
+
+// Label is the short form results are kept under: the production engine's version alone, as always.
+func (i EngineIdentity) Label() string {
+	if i.Independent {
+		return independentLabel + i.Version
+	}
+	return i.Version
+}
+
+const independentLabel = "independent "
+
+// Identity of the engine that games run on.
+func (e *Emulator) Identity() EngineIdentity {
+	e.mu.Lock()
+	dir := ""
+	if e.host != nil {
+		dir = e.hostDir
+	}
+	e.mu.Unlock()
+	return e.Builds.identityOf(dir)
+}
+
+func (b *EngineBuilds) identityOf(dir string) EngineIdentity {
+	if dir == "" {
+		dir = b.ActiveDir()
+	}
+	if dir != "" && dir == b.IndependentDir() {
+		m, _ := readManifest(dir)
+		return EngineIdentity{Independent: true, Version: m.Version}
+	}
+	if m, err := readManifest(dir); err == nil && m.Version != "" {
+		return EngineIdentity{Version: m.Version}
+	}
+	return EngineIdentity{Version: b.ActiveVersionLabel()}
+}
+
+// engineMismatch: the engine that is loaded is not the one chosen in Settings (it was changed since NEXUS
+// started). A game must not run on the other one without a word.
+func (e *Emulator) engineMismatch() *LaunchError {
+	e.mu.Lock()
+	loaded, dir := e.host != nil, e.hostDir
+	e.mu.Unlock()
+	if !loaded || dir == e.Builds.ActiveDir() {
+		return nil
+	}
+	now, chosen := e.Builds.identityOf(dir), e.Builds.identityOf("")
+	return &LaunchError{Code: "engine-restart", Message: "Close and open NEXUS again first.",
+		Detail: "You chose the " + chosen.Name() + ", but the " + now.Name() + " is still loaded. NEXUS changes engines when it starts, so the game was not started on the wrong one."}
+}
+
 // IndependentDir is where the independent NEXUS engine ships inside the NEXUS folder (testing builds).
 func (b *EngineBuilds) IndependentDir() string { return filepath.Join(b.Root(), "independent") }
 

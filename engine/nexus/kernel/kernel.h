@@ -67,6 +67,8 @@ public:
     // ---- setup (loader side) ----
     std::shared_ptr<Process> CreateProcess(std::string name, const Layout& layout, const Capabilities& caps,
                                            u64 program_id, u64 total_memory);
+    // One line for each thread: what it does or waits for, and where it was called from. While no guest code runs.
+    std::vector<std::string> DescribeThreads() const;
     static std::string CallersOf(const cpu::State& s, GuestMemory& memory);
     // A fault of thread t: the program's own handler runs (true), or there is none to run.
     bool EnterUserException(const std::shared_ptr<Thread>& t, Process& p, const GuestExit& e, const std::string& what);
@@ -96,7 +98,8 @@ public:
     u64 NextRandom();
 
     // ---- used by services (ipc.cpp) ----
-    Handle AddSessionHandle(Process& p, std::shared_ptr<ServiceObject> s);
+    // `domain`: the session is a clone of one that was made a domain, and reaches the same objects.
+    Handle AddSessionHandle(Process& p, std::shared_ptr<ServiceObject> s, std::shared_ptr<Domain> domain = nullptr);
     // Signals an event from the host side and wakes its waiters.
     void SignalEvent(ReadableEvent& e);
     // Calls fn every period_ticks of emulated time (19.2 MHz ticks), from the scheduler, between

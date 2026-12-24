@@ -265,7 +265,7 @@ func compatHistory(v *CompatView, engine string) {
 	}
 	tid := strings.ToUpper(strings.TrimPrefix(v.Key, "t-"))
 	for _, f := range knownFixes[tid] {
-		if engine == "" || CompareVersions(engine, f.Engine) >= 0 {
+		if engine == "" || (!strings.HasPrefix(engine, independentLabel) && CompareVersions(engine, f.Engine) >= 0) { // (the production engine's fixes)
 			v.Why += " " + f.Text
 		}
 	}

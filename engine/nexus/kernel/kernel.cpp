@@ -190,9 +190,10 @@ ServiceFactory Kernel::FindNamedPort(const std::string& name) const {
     return it == named_ports_.end() ? ServiceFactory{} : it->second;
 }
 
-Handle Kernel::AddSessionHandle(Process& p, std::shared_ptr<ServiceObject> s) {
+Handle Kernel::AddSessionHandle(Process& p, std::shared_ptr<ServiceObject> s, std::shared_ptr<Domain> domain) {
     auto cs = std::make_shared<ClientSession>();
     cs->service = std::move(s);
+    cs->domain = std::move(domain);
     Handle h = 0;
     return p.handles.Add(cs, &h).ok() ? h : 0;
 }
@@ -433,6 +434,19 @@ void Kernel::HandleExit(const std::shared_ptr<Thread>& t, Process& p, const Gues
         return;
     }
     }
+}
+
+std::vector<std::string> Kernel::DescribeThreads() const {
+    static const char* const states[] = {"created", "runnable", "waiting", "ended"};
+    static const char* const waits[] = {"", " for objects", " (sleep)", " for a mutex", " for a condition variable", " for an address"};
+    std::vector<std::string> out;
+    for (const auto& p : processes_)
+        for (const auto& t : p->threads) {
+            if (!t || t->state == ThreadState::Terminated) continue;
+            out.push_back("thread " + std::to_string(t->thread_id) + " " + states[static_cast<unsigned>(t->state)] + (t->state == ThreadState::Waiting ? waits[static_cast<unsigned>(t->wait.kind)] : "") +
+                          (t->paused ? ", paused" : "") + ", priority " + std::to_string(t->priority) + ", core " + std::to_string(t->ideal_core) + ", pc " + Hex(t->context.pc) + CallersOf(t->context, *p->memory));
+        }
+    return out;
 }
 
 // Where the function that stopped was called from, as far as the chain of frame records (X29) tells.

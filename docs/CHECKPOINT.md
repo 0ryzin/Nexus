@@ -25,6 +25,12 @@ finished, all build and test jobs green.
 
 ## Current phase
 
+**Engine optimisation and compatibility (the user's briefs of 24 Dec 2026, 00:56 and 01:13).** Only the engine: no updater, installer, NEXUS Native,
+ports, new interface features or release work. Order: (1) the two games that stopped (docs/REGRESSION_HISTORY.md, docs/COMPATIBILITY.md),
+(2) which engine runs, said plainly, (3) mouse camera, (4) a new baseline on the independent engine (`independent_performance.txt`), then processor,
+graphics, memory and shader work by what it shows. The hour of numbers from 00:32 is of the **production** engine. Do not replace the production engine
+or change the default without the user's approval.
+
 **The 0.9.14 packages were handed to the user on 23 Dec 2026**, made from `787bd0a` with every CI job green (the Android emulator job
 after one rerun: its emulator had not started NEXUS in time; nothing in the app had changed). Next: what the user finds on a PC and a Steam Deck.
 How the packages are made, and what was checked: `docs/stage2/PACKAGING.md`.

@@ -232,11 +232,7 @@ func StartCore(o CoreOptions) (*Core, error) {
 		if !ok {
 			app.Log.Printf("engine: %s", msg)
 		} else {
-			name := "NEXUS Engine" // the log says which of the two runs: their version numbers alone do not
-			if app.Emu.Builds.independentSelected() {
-				name = "independent NEXUS engine"
-			}
-			app.Log.Printf("engine: ready (%s %s)", name, app.Emu.Builds.ActiveVersionLabel())
+			app.Log.Printf("engine: ready (%s)", app.Emu.Identity().Name())
 		}
 		app.Events.Emit("engine.ready", map[string]any{"installed": ok, "problem": msg})
 	})

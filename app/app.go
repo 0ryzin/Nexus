@@ -211,7 +211,7 @@ func NewAppWithPaths(p *Paths) (*App, error) {
 	a.Discord = NewDiscord(a)
 	a.GameBanana = newGameBanana(a)
 	a.Compat = NewCompatStore(p.Settings)
-	a.Compat.SetEngine(func() string { return a.Emu.Builds.ActiveVersionLabel() })
+	a.Compat.SetEngine(func() string { return a.Emu.Identity().Label() })
 	a.Saves = NewSaveOrganizer(a)
 	a.MP = newMultiplayer(a)
 	a.Amiibo = NewAmiiboStore(a, filepath.Join(p.UserData, "Amiibo"))

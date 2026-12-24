@@ -430,22 +430,25 @@ void Session::SaveShot(const std::vector<u8>& rgba, u32 width, u32 height) {
     ++shots_;
 }
 
+std::string Session::ReportPath(const char* ending) const {
+    std::error_code ec;
+    const std::filesystem::path dir = P(req_.data_dir) / "independent" / "reports";
+    std::filesystem::create_directories(dir, ec);
+    char title[32];
+    std::snprintf(title, sizeof title, "%016llX", static_cast<unsigned long long>(program_id_));
+    return S(dir / P((program_id_ ? title : S(P(req_.game).stem())) + ending)); // (homebrew has no id)
+}
+
 // Kept for the status and written to independent/reports/<title id>.txt in NEXUS's data: one line each, the last
 // session's only. Names of commands and formats, nothing of the game's own data.
 void Session::Missing(std::string_view what) {
     std::vector<std::string> all;
-    char title[32];
     {
         std::lock_guard<std::mutex> g(m_);
         missing_.emplace_back(what);
         all = missing_;
-        std::snprintf(title, sizeof title, "%016llX", static_cast<unsigned long long>(program_id_));
     }
-    std::error_code ec;
-    const std::filesystem::path dir = P(req_.data_dir) / "independent" / "reports";
-    std::filesystem::create_directories(dir, ec);
-    const std::string name = program_id_ ? title : S(P(req_.game).stem()); // (homebrew has no id)
-    std::ofstream f(dir / P(name + ".txt"), std::ios::trunc);
+    std::ofstream f(P(ReportPath(".txt")), std::ios::trunc);
     for (std::string& s : all) {
         std::replace(s.begin(), s.end(), '\n', ' ');
         f << s << '\n';
@@ -592,6 +595,15 @@ void Session::Run() {
         }
         Stage("preparing");
         runtime::Runtime rt(opt);
+        trail_.Clear();
+        rt.kernel().on_trace = [this](std::string_view s) { trail_.Add(s); };
+        rt.kernel().on_debug_output = [this](const kernel::Process&, std::string_view s) { trail_.Add("program: " + std::string(s)); };
+        struct AtEnd { std::function<void()> fn; ~AtEnd() { fn(); } } write_trail{[this, &rt] { // however it ends
+            rt.kernel().on_trace = nullptr;
+            std::string why;
+            { std::lock_guard<std::mutex> l(m_); why = missing_.empty() ? "" : "\n" + missing_.back(); }
+            std::ofstream(P(ReportPath(".trail.txt")), std::ios::trunc | std::ios::binary) << trail_.Text("NEXUS independent engine " NEXUS_ENGINE_VERSION ", " + S(P(req_.game).filename()) + why, rt.kernel().DescribeThreads());
+        }};
         horizon::HostConfig& cfg = rt.config();
         // the console as NEXUS's settings have it, and who plays
         horizon::ReadConsoleSettings(settings, cfg);
