@@ -626,3 +626,9 @@ draws most of that time itself.
 - **RAM.** Each texture kept a copy of its bytes to see whether they had changed; 16 bytes stand for them now. 1 GiB of textures: 1 GiB of RAM less.
 - **Long sessions** (the guest game, software Vulkan): 30 games started and ended in one process: 104 MiB after the first, 135 after the 20th, 136 after the 30th; threads
   and open files back to what they were each time. 240 s of play: 14,394 frames, 169 to 170 MiB. It draws no 3D: a real game says more.
+
+**Streaming** (`gpu_bench N 50 0 0 16`: 16 new textures of changing sizes and places in every frame): 3,248, 16,048 and 48,048 textures in all; each time 769 kept, 88 MiB of
+images in 2 allocations, 278 to 281 MiB of RAM at most.
+
+**Translating a shader** (random programs, one core): 100 instructions 0.6 ms, 300 1.5 ms, 700 3.4 ms, 1,500 7.8 ms, once for each program that no earlier run left in the
+cache. The check of the generated code was a fifth of it; it uses tables instead of trees now.

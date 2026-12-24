@@ -3,7 +3,7 @@
 // of a 1280x720 colour target and its depth target, `draws` small textured triangles (16 textures,
 // each draw with its own vertices and constants), one full-screen triangle that samples the first
 // target into a second one, and the CPU's read of the picture (as vi does for the window).
-// gpu_bench [frames] [draws] [cpu-read 0|1] [program KiB]: programs of games have some kilobytes, these fill up with NOPs. With lavapipe the times say what NEXUS and a software
+// gpu_bench [frames] [draws] [cpu-read 0|1] [program KiB] [new textures a frame, for a game that streams]: programs of games have some kilobytes, these fill up with NOPs. With lavapipe the times say what NEXUS and a software
 // rasteriser cost on this processor, nothing about a GPU. Original NEXUS code.
 #include <bit>
 #include <chrono>
@@ -103,7 +103,17 @@ struct Bench {
         }
         Put(kTic + 16 * 32, tic_tsc::BlockLinear(0x08, 2, kColour, kW, kH, 1, kBh).w, 32);
     }
+    u32 streams = 0, streamed = 0;
     void Frame(u32 frame, u32 draws) {
+        for (u32 k = 0; k < streams; ++k) { // a texture is replaced by another one, somewhere else and of another size
+            const u32 slot = streamed % 16, size = 64u << streamed * 7 % 3, place = streamed * 13 % 480;
+            const BlockLinear bl{size * 4, size, 1, 2, 0};
+            std::vector<u32> t(bl.size() / 4, 0xFF000000u | streamed * 2654435761u >> 8);
+            Put(kTextures + 0x1C00000 + place * 0x10000 % 0x1800000, t.data(), t.size() * 4);
+            Put(kTic + slot * 32, tic_tsc::BlockLinear(0x08, 2, kTextures + 0x1C00000 + place * 0x10000 % 0x1800000 + (streamed / 16 % 4) * 0x200, size, size, 1, 2).w, 32);
+            ++streamed;
+        }
+        if (streams) Inc(0x1330, {0}); // INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI
         std::vector<float> v;
         auto vert = [&](float x, float y, float z, float u, float w) { v.insert(v.end(), {x, y, z, 1, u, w, 0, 0}); };
         for (u32 i = 0; i < draws; ++i) {
@@ -134,6 +144,7 @@ int main(int argc, char** argv) {
     vk::VulkanRenderer renderer(*dev);
     Bench b(&renderer);
     b.program_kib = argc > 4 ? std::min(std::atoi(argv[4]), 28) : 0;
+    b.streams = argc > 5 ? std::atoi(argv[5]) : 0;
     b.Setup();
     std::vector<u8> screen(BlockLinear{kW * 4, kH, 1, kBh, 0}.size());
     using clock = std::chrono::steady_clock;
@@ -156,6 +167,9 @@ int main(int argc, char** argv) {
             std::fclose(p);
         }
     }
+    if (b.streams)
+        std::printf("streaming: %u textures; %zu kept, %.0f MiB of images in %zu allocations, the driver gave %.0f MiB\n", b.streamed, renderer.texture_cache().entries(), double(renderer.texture_cache().bytes()) / 1048576,
+                    dev->image_memory().allocations(), double(dev->image_memory().reserved()) / 1048576);
     const auto s = renderer.surface_cache().stats();
     std::printf("%s: %u draws a frame, %.2f ms a frame (%.1f fps); per frame: %.1f write-backs, %.1f surface uploads; the device worked %.2f ms a frame; checksum %016llx\n", dev->caps().device_name.c_str(), draws + 1, ms, 1000 / ms,
                 double(s.write_backs) / (frames + 3), double(s.uploads) / (frames + 3), double(dev->busy_ns()) / 1e6 / (frames + 3), (unsigned long long)sum);

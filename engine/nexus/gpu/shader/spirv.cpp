@@ -82,11 +82,11 @@ public:
         types_[key] = id;
         return id;
     }
-    u32 Void() { return Type({OpTypeVoid}, OpTypeVoid); }
-    u32 Bool() { return Type({OpTypeBool}, OpTypeBool); }
-    u32 U32() { return Type({OpTypeInt, 32, 0}, OpTypeInt); }
-    u32 F32() { return Type({OpTypeFloat, 32}, OpTypeFloat); }
-    u32 I32() { return Type({OpTypeInt, 32, 1}, OpTypeInt); }
+    u32 Void() { return plain_[kVoid] ? plain_[kVoid] : plain_[kVoid] = Type({OpTypeVoid}, OpTypeVoid); }
+    u32 Bool() { return plain_[kBool] ? plain_[kBool] : plain_[kBool] = Type({OpTypeBool}, OpTypeBool); }
+    u32 U32() { return plain_[kU32] ? plain_[kU32] : plain_[kU32] = Type({OpTypeInt, 32, 0}, OpTypeInt); }
+    u32 F32() { return plain_[kF32] ? plain_[kF32] : plain_[kF32] = Type({OpTypeFloat, 32}, OpTypeFloat); }
+    u32 I32() { return plain_[kI32] ? plain_[kI32] : plain_[kI32] = Type({OpTypeInt, 32, 1}, OpTypeInt); }
     u32 Vec(u32 elem, u32 n) { return Type({OpTypeVector, elem, n}, OpTypeVector); }
     u32 Ptr(u32 sc, u32 t) { return Type({OpTypePointer, sc, t}, OpTypePointer); }
     u32 Fn(u32 ret) { return Type({OpTypeFunction, ret}, OpTypeFunction); }
@@ -128,6 +128,8 @@ public:
 
 private:
     u32 next_id_ = 1;
+    enum { kVoid, kBool, kU32, kF32, kI32, kPlain };
+    u32 plain_[kPlain] = {}; // the types that nearly every instruction needs
     std::map<std::vector<u32>, u32> types_;
     std::map<std::pair<std::vector<u32>, u32>, u32> structs_;
     std::map<std::pair<u32, u32>, u32> consts_;
@@ -1833,13 +1835,21 @@ SpirvResult EmitSpirv(const ir::Program& p, SpirvStage stage, DenormMode denorm,
 std::string CheckSpirvStructure(const std::vector<u32>& w) {
     if (w.size() < 5 || w[0] != 0x07230203u) return "bad header";
     const u32 bound = w[3];
-    std::set<u32> defined;
+    if (bound > 1u << 22) return "too many ids";
+    std::vector<bool> defined(bound);
     // opcodes whose result id is operand 0 (types, labels, ext import, decoration-free globals) or operand 1
     static const std::set<u32> result_first = {OpExtInstImport, OpTypeVoid, OpTypeBool, OpTypeInt, OpTypeFloat, OpTypeVector,
                                                OpTypeArray, OpTypeRuntimeArray, OpTypeStruct, OpTypePointer, OpTypeFunction, OpLabel, OpTypeImage, OpTypeSampledImage};
     static const std::set<u32> no_result = {OpDebugName, OpExtension, OpKill, OpEmitVertex, OpEndPrimitive, OpControlBarrier, OpMemoryBarrier, OpReturnValue, OpMemoryModel, OpEntryPoint, OpExecutionMode, OpCapability, OpFunctionEnd, OpStore,
                                             OpDecorate, OpMemberDecorate, OpLoopMerge, OpSelectionMerge, OpBranch,
                                             OpBranchConditional, OpSwitch, OpReturn};
+    // what is looked up at every word: by number (the opcodes used here are all below)
+    struct Kinds {
+        enum : u32 { kOps = 1024 };
+        std::vector<u8> of = std::vector<u8>(kOps);
+        Kinds() { for (u32 o : result_first) of[o] = 1; for (u32 o : no_result) of[o] = 2; }
+    };
+    static const Kinds kinds;
     std::set<std::vector<u32>> decorations;
     for (size_t k = 5; k < w.size();) {
         const u32 n = w[k] >> 16, op = w[k] & 0xFFFF;
@@ -1848,12 +1858,13 @@ std::string CheckSpirvStructure(const std::vector<u32>& w) {
             std::vector<u32> key(w.begin() + static_cast<long>(k), w.begin() + static_cast<long>(k) + (op == OpDecorate ? 3 : 4));
             if (!decorations.insert(key).second) return "decoration repeated at word " + std::to_string(k);
         }
-        if (!no_result.count(op)) {
-            const size_t at = result_first.count(op) ? 1 : 2;
+        if (const u8 kind = op < Kinds::kOps ? kinds.of[op] : u8{0}; kind != 2) {
+            const size_t at = kind == 1 ? 1 : 2;
             if (at >= n) return "missing result id at word " + std::to_string(k);
             const u32 id = w[k + at];
             if (id == 0 || id >= bound) return "result id out of bound at word " + std::to_string(k);
-            if (!defined.insert(id).second) return "result id " + std::to_string(id) + " defined twice";
+            if (defined[id]) return "result id " + std::to_string(id) + " defined twice";
+            defined[id] = true;
         }
         k += n;
     }
