@@ -2,6 +2,7 @@
 // Textures and samplers of one draw or launch. Original NEXUS code; see textures.h. (Moved out of
 // renderer.cpp so that draws and compute launches share it.)
 #include "gpu/vk/textures.h"
+#include "common/quick_hash.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -28,12 +29,14 @@ VkImageAspectFlags WholeAspect(const TexturePlan& p) {
     return VK_IMAGE_ASPECT_DEPTH_BIT | (stencil ? VkImageAspectFlags(VK_IMAGE_ASPECT_STENCIL_BIT) : 0);
 }
 VkImageAspectFlags Aspect(const TexturePlan& p) { return p.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT; }
-void DestroyMs(const Functions& f, VkDevice device, const MsTexture& m) {
+void DestroyMs(Device& dev, const MsTexture& m) {
+    const Functions& f = dev.fn();
+    const VkDevice device = dev.device();
     for (const auto* list : {&m.ms, &m.flats})
         for (const SampleCopier::Side& s : *list)
             for (VkImageView v : {s.attachment, s.sampled}) if (v) f.vkDestroyImageView(device, v, nullptr);
     if (m.flat) f.vkDestroyImage(device, m.flat, nullptr);
-    if (m.memory) f.vkFreeMemory(device, m.memory, nullptr);
+    dev.FreeImage(m.memory);
 }
 } // namespace
 
@@ -130,11 +133,11 @@ void TextureCache::Release(Entry& e) {
     std::vector<VkImageView> views;
     for (auto& [k, v] : e.views) views.push_back(v);
     // after the batches that sample it (gpu/vk/device.h)
-    dev_.Defer([&f, device, views, image = e.image, memory = e.memory, ms = e.ms] {
-        DestroyMs(f, device, ms);
+    dev_.Defer([&f, &dev = dev_, device, views, image = e.image, memory = e.memory, ms = e.ms] {
+        DestroyMs(dev, ms);
         for (VkImageView v : views) f.vkDestroyImageView(device, v, nullptr);
         if (image) f.vkDestroyImage(device, image, nullptr);
-        if (memory) f.vkFreeMemory(device, memory, nullptr);
+        dev.FreeImage(memory);
     });
     bytes_ -= e.bytes;
     e = Entry{};
@@ -164,7 +167,7 @@ TextureCache::~TextureCache() { Clear(); }
 // ---- one operation's textures ----
 
 namespace {
-std::string OneImage(Device& dev, const TexturePlan& p, bool flat, VkImage& image, VkDeviceMemory& memory, VkDeviceSize& bytes) {
+std::string OneImage(Device& dev, const TexturePlan& p, bool flat, VkImage& image, ImageMemory& memory, VkDeviceSize& bytes) {
     const Functions& f = dev.fn();
     const VkDevice device = dev.device();
     auto failr = [](const char* what, VkResult r) { return std::string(what) + " failed: " + ResultName(r); };
@@ -194,20 +197,12 @@ std::string OneImage(Device& dev, const TexturePlan& p, bool flat, VkImage& imag
     }
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (VkResult r = f.vkCreateImage(device, &ii, nullptr, &image); r) return failr("vkCreateImage (texture)", r);
-    VkMemoryRequirements req;
-    f.vkGetImageMemoryRequirements(device, image, &req);
-    u32 type = dev.MemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (type == ~0u) type = dev.MemoryType(req.memoryTypeBits, 0);
-    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    ai.allocationSize = req.size;
-    ai.memoryTypeIndex = type;
-    if (VkResult r = f.vkAllocateMemory(device, &ai, nullptr, &memory); r) return failr("vkAllocateMemory (texture)", r);
-    bytes += req.size;
-    if (VkResult r = f.vkBindImageMemory(device, image, memory, 0); r) return failr("vkBindImageMemory (texture)", r);
+    if (VkResult r = dev.BindImage(image, memory); r) return failr("memory for a texture", r);
+    bytes += memory.size;
     return {};
 }
 
-std::string MakeImage(Device& dev, SampleCopier& copier, const TexturePlan& p, VkImage& image, VkDeviceMemory& memory, MsTexture& ms, VkDeviceSize& bytes) {
+std::string MakeImage(Device& dev, SampleCopier& copier, const TexturePlan& p, VkImage& image, ImageMemory& memory, MsTexture& ms, VkDeviceSize& bytes) {
     bytes = 0;
     if (std::string e = OneImage(dev, p, false, image, memory, bytes); !e.empty()) return e;
     if (p.cell.samples() == 1) return {};
@@ -384,13 +379,14 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
         // recorded forgets it again (Destroy)
         const bool same_parts = e->sources.size() == sources.size() &&
                                 std::equal(sources.begin(), sources.end(), e->sources.begin(), [](const TextureSource& a, const TextureSource& b) { return a.SamePart(b); });
-        t.upload = !(all_copied || known || (e->initialised && same_parts && e->shadow == t.guest));
+        const std::array<u64, 2> now = all_copied || known ? std::array<u64, 2>{} : QuickHash::Of(t.guest.data(), t.guest.size());
+        t.upload = !(all_copied || known || (e->initialised && same_parts && e->seen == now));
         for (size_t i = 0; i < sources.size(); ++i)
             if (t.upload || !e->initialised || !same_parts || !(e->sources[i] == sources[i])) { t.copies.push_back(sources[i]); surfaces_->CountCopy(); }
         if (t.upload) ++cache_->uploads; else if (t.copies.empty()) ++cache_->hits;
-        if (all_copied) { e->shadow.clear(); e->stamp = {}; }
+        if (all_copied) { e->seen = {}; e->stamp = {}; }
         else if (!known) {
-            if (t.upload) e->shadow = t.guest;
+            if (t.upload) e->seen = now;
             e->stamp = stamp;
         }
         e->sources = std::move(sources);
@@ -616,18 +612,18 @@ void TextureSet::Destroy() {
         }
         if (t.cached) {
             if ((t.upload || !t.copies.empty()) && !recorded_ && cache_) // never made: the cache must not believe it holds this
-                if (TextureCache::Entry* e = cache_->Find(t.key)) { e->shadow.clear(); e->sources.clear(); e->stamp = {}; e->initialised = t.initialised; }
+                if (TextureCache::Entry* e = cache_->Find(t.key)) { e->seen = {}; e->sources.clear(); e->stamp = {}; e->initialised = t.initialised; }
             t.view = VK_NULL_HANDLE; t.image = VK_NULL_HANDLE;
             continue;
         }
         // after the batch that samples it (gpu/vk/device.h)
-        dev_.Defer([&f, device, view = t.view, image = t.image, memory = t.memory, ms = t.ms] {
-            DestroyMs(f, device, ms);
+        dev_.Defer([&f, &dev = dev_, device, view = t.view, image = t.image, memory = t.memory, ms = t.ms] {
+            DestroyMs(dev, ms);
             if (view) f.vkDestroyImageView(device, view, nullptr);
             if (image) f.vkDestroyImage(device, image, nullptr);
-            if (memory) f.vkFreeMemory(device, memory, nullptr);
+            dev.FreeImage(memory);
         });
-        t.view = VK_NULL_HANDLE; t.image = VK_NULL_HANDLE; t.memory = VK_NULL_HANDLE;
+        t.view = VK_NULL_HANDLE; t.image = VK_NULL_HANDLE; t.memory = {};
     }
     texs_.clear();
     dev_.DestroyBuffer(staging_);

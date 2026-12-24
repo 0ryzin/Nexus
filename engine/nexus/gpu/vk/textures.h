@@ -5,6 +5,7 @@
 // sampler at the program's binding. Samplers are cached by the renderer. Original NEXUS code.
 #pragma once
 
+#include <array>
 #include <map>
 #include <string>
 #include <vector>
@@ -20,7 +21,7 @@ namespace nexus::gpu::vk {
 // (gpu/vk/ms_copy.h), one pair for each layer.
 struct MsTexture {
     VkImage flat = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
+    ImageMemory memory;
     std::vector<SampleCopier::Side> ms, flats;
 };
 
@@ -53,10 +54,10 @@ public:
     struct Entry {
         std::vector<u64> key;
         VkImage image = VK_NULL_HANDLE;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
+        ImageMemory memory;
         VkDeviceSize bytes = 0;
-        std::vector<u8> shadow;           // the guest bytes the image holds (zeros for `sources`)
-        GuestStamp stamp;                 // of `shadow`
+        std::array<u64, 2> seen{};        // QuickHash::Of the guest bytes the image holds (zeros for `sources`)
+        GuestStamp stamp;                 // of those bytes
         std::vector<TextureSource> sources; // the parts copied from render targets
         bool initialised = false;         // has been uploaded at least once (layout SHADER_READ_ONLY)
         std::map<std::vector<u64>, VkImageView> views;
@@ -127,7 +128,7 @@ private:
         SamplerPlan sampling;
         std::vector<u32> sampler_key;
         VkImage image = VK_NULL_HANDLE;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
+        ImageMemory memory;
         VkImageView view = VK_NULL_HANDLE;
         VkSampler sampler = VK_NULL_HANDLE;
         VkDeviceSize staging_offset = 0;

@@ -725,6 +725,7 @@ void Session::Run() {
         perf_now_ = [this, &rt, &device, &renderer, shaders = disk->shaders(), base = disk->shaders()->stats()] {
             PerfLog::Counters c;
             c.gpu_wait_ns = device->wait_ns();
+            c.gpu_busy_ns = device->busy_ns();
             c.batches = device->batches();
             c.draws = perf_draws_;
             const auto s = shaders->stats();

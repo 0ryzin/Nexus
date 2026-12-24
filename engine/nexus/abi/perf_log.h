@@ -20,6 +20,7 @@ public:
     // What has been counted since the session began.
     struct Counters {
         u64 gpu_wait_ns = 0;              // the renderer waited for the graphics device
+        u64 gpu_busy_ns = 0;              // the graphics device worked (0: not known)
         u64 batches = 0, draws = 0;
         u64 programs = 0, program_ns = 0; // shader programs translated while playing
         u64 pipelines = 0, pipeline_ns = 0, pipeline_worst_ns = 0, left_out = 0; // (draws left out while theirs was made); pipelines made while playing

@@ -583,6 +583,7 @@ With the picture read by the processor in every frame: 30.0 and 28.0 ms before, 
 |---|---|
 | fps, 1%low, worst ms, >50ms | pictures shown; the rate of the slowest hundredth of the frames; the slowest; how many took over 50 ms |
 | cpu % | processor time of NEXUS's process, 100 for each processor fully used |
+| gpu ms/f | how long the graphics card worked for a frame (its own clock; 0: it has none). Near the frame time: the card is the limit |
 | gpu wait % | how much of the time the renderer stood still for the graphics card. High: the card is the limit. Near 0: the processor is |
 | draws/frame, programs, pipelines, shaders ms | draws; shader programs translated and pipelines made while playing, and the time that took from the frames |
 | RAM, VRAM MiB | of NEXUS's process (without the page's own processes); VRAM where the driver tells (VK_EXT_memory_budget) |
@@ -613,3 +614,15 @@ program at each draw, byte by byte, once or twice for each stage. `gpu_bench` ca
 shader cache: 12 KiB 24.1 us before, 1.5 us with a hash of 32 bytes at a time, and next to nothing now that the hash is kept with the code (the code in guest
 memory is still compared at each draw). `gpu_bench 40 600 0 12`: 63.9 to 64.9 ms a frame before, 38.9 to 49.9 ms now, on 2 cores with software Vulkan, which
 draws most of that time itself.
+
+## Memory of the independent engine (24 Dec 2026)
+
+- **Allocations.** Every texture and render target had an allocation of its own. Drivers allow a limited number (`maxMemoryAllocationCount`, often 4096), so a game
+  with thousands of textures would have failed with memory to spare. Images up to 16 MiB now share blocks of 64 MiB (`gpu/vk/image_memory.*`): 3,000 images in
+  6 allocations (`test_vk_device`). When the card is full, an image goes to the computer's memory instead of stopping the game.
+- **Limits.** Textures were kept up to 512 MiB and render targets up to 1 GiB on every card. Now both together may have what the driver says this process may use, less
+  a tenth and less what is not images, 6 GiB at most; looked at twice a second, so they shrink when other programs need the card (`Device::ImageBudget`).
+  A card that shares the computer's memory: 1.75 GiB.
+- **RAM.** Each texture kept a copy of its bytes to see whether they had changed; 16 bytes stand for them now. 1 GiB of textures: 1 GiB of RAM less.
+- **Long sessions** (the guest game, software Vulkan): 30 games started and ended in one process: 104 MiB after the first, 135 after the 20th, 136 after the 30th; threads
+  and open files back to what they were each time. 240 s of play: 14,394 frames, 169 to 170 MiB. It draws no 3D: a real game says more.

@@ -134,7 +134,7 @@ struct CachedSurface {
     VkImageAspectFlags aspect = 0;
     u32 width = 0, height = 0;
     VkImage image = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
+    ImageMemory memory;
     std::map<std::pair<u32, u32>, VkImageView> views; // attachment views by (first layer, layers)
     VkDeviceSize image_size = 0;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -144,7 +144,7 @@ struct CachedSurface {
     SampleCell cell;
     SampleKind kind = SampleKind::Float;
     VkImage flat = VK_NULL_HANDLE;
-    VkDeviceMemory flat_memory = VK_NULL_HANDLE;
+    ImageMemory flat_memory;
     std::vector<SampleCopier::Side> ms_side, flat_side; // by layer
     std::vector<u8> shadow;  // the guest ranges, one after another, as NEXUS last uploaded or wrote back
     bool known = false;      // `shadow` holds them
@@ -159,6 +159,7 @@ class SurfaceCache final : public DeviceHolder {
 public:
     explicit SurfaceCache(Device& dev) : dev_(dev), copier_(dev) {}
     SampleCopier& copier() { return copier_; }
+    void set_budget(u64 b) { budget_ = b; }
     ~SurfaceCache() override;
     SurfaceCache(const SurfaceCache&) = delete;
     SurfaceCache& operator=(const SurfaceCache&) = delete;
@@ -221,7 +222,7 @@ public:
     void CountCopy() { ++stats_.copies; }
     void CountCompare(bool changed) { changed ? ++stats_.uploads : ++stats_.unchanged; }
 
-    static constexpr u64 kBudget = u64{1} << 30; // image memory kept for clean surfaces (1 GiB)
+    u64 budget_ = u64{1} << 30; // image memory kept for clean surfaces
 
 private:
     std::string Create(CachedSurface& s);

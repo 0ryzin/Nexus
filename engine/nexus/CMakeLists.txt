@@ -86,7 +86,7 @@ add_library(nexus_video STATIC video/h264.cpp video/vp9.cpp video/host1x.cpp vid
 target_compile_options(nexus_video PRIVATE ${NEXUS_WARNINGS})
 target_link_libraries(nexus_video PUBLIC nexus_gpu Threads::Threads)
 # Vulkan renderer (GPU step E): Khronos headers vendored, Vulkan loaded at run time
-add_library(nexus_vk STATIC gpu/vk/loader.cpp gpu/vk/device.cpp gpu/vk/formats.cpp gpu/vk/texture_plan.cpp gpu/vk/surfaces.cpp gpu/vk/ms_copy.cpp gpu/vk/masked_clear.cpp gpu/vk/stream_cache.cpp gpu/vk/global_memory.cpp gpu/vk/counters.cpp gpu/vk/textures.cpp gpu/vk/limits.cpp gpu/vk/renderer.cpp gpu/vk/pipelines.cpp gpu/vk/presenter.cpp gpu/vk/picture_filter.cpp gpu/vk/disk_cache.cpp)
+add_library(nexus_vk STATIC gpu/vk/loader.cpp gpu/vk/device.cpp gpu/vk/formats.cpp gpu/vk/texture_plan.cpp gpu/vk/surfaces.cpp gpu/vk/ms_copy.cpp gpu/vk/masked_clear.cpp gpu/vk/stream_cache.cpp gpu/vk/global_memory.cpp gpu/vk/counters.cpp gpu/vk/textures.cpp gpu/vk/limits.cpp gpu/vk/renderer.cpp gpu/vk/pipelines.cpp gpu/vk/image_memory.cpp gpu/vk/presenter.cpp gpu/vk/picture_filter.cpp gpu/vk/disk_cache.cpp)
 target_include_directories(nexus_vk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/Vulkan-Headers/include)
 target_link_libraries(nexus_vk PUBLIC nexus_gpu nexus_fs ${CMAKE_DL_LIBS})
 target_compile_options(nexus_vk PRIVATE ${NEXUS_WARNINGS} -Wno-missing-field-initializers) # ({sType} initialisers)

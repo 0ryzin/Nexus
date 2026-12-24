@@ -322,6 +322,11 @@ std::string VulkanRenderer::Flush(AddressSpace& as) {
     if (batch_in_place_ || !Overlapped() ? !FlushBatch(why) : !dev_.Kick(why)) return "renderer: " + why;
     if (std::string e = surfaces_.Synchronise(as); !e.empty()) return "renderer: " + e;
     if (std::string e = surfaces_.TakeError(); !e.empty()) return "renderer: " + e;
+    if (const auto now = std::chrono::steady_clock::now(); now - budget_looked_ > std::chrono::milliseconds(500)) { // other programs come and go
+        budget_looked_ = now;
+        const VkDeviceSize all = dev_.ImageBudget();
+        if (!fixed_budgets) { textures_.set_budget(all / 8 * 5); surfaces_.set_budget(all / 8 * 3); }
+    }
     return {};
 }
 

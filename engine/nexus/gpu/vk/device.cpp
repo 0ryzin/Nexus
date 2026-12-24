@@ -316,6 +316,25 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
         if (!d->feedback_.bind || !d->feedback_.begin || !d->feedback_.end) c.transform_feedback = false;
     }
     f.vkGetPhysicalDeviceMemoryProperties(d->phys_, &d->memory_);
+    {
+        VkPhysicalDeviceProperties p{};
+        f.vkGetPhysicalDeviceProperties(d->phys_, &p);
+        u32 n = 0;
+        f.vkGetPhysicalDeviceQueueFamilyProperties(d->phys_, &n, nullptr);
+        std::vector<VkQueueFamilyProperties> q(n);
+        f.vkGetPhysicalDeviceQueueFamilyProperties(d->phys_, &n, q.data());
+        const u32 bits = d->family_ < n ? q[d->family_].timestampValidBits : 0;
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qi.queryCount = 2 * kSlots;
+        if (bits && p.limits.timestampPeriod > 0 && f.vkCreateQueryPool(d->device_, &qi, nullptr, &d->times_) == VK_SUCCESS) {
+            d->tick_ns_ = static_cast<double>(p.limits.timestampPeriod);
+            d->time_mask_ = bits >= 64 ? ~u64{0} : (u64{1} << bits) - 1;
+        } else {
+            d->times_ = VK_NULL_HANDLE;
+        }
+    }
+    d->images_.Init(&d->f_, d->device_);
     d->formats_.resize(VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1);
     for (size_t k = 0; k < d->formats_.size(); ++k) f.vkGetPhysicalDeviceFormatProperties(d->phys_, static_cast<VkFormat>(k), &d->formats_[k]);
 
@@ -355,8 +374,10 @@ Device::~Device() {
         for (auto* list : {&chunks_.used, &chunks_.free}) for (Buffer& b : *list) DestroyBufferNow(b);
         for (auto* list : {&set_pools_.used, &set_pools_.free}) for (VkDescriptorPool p : *list) f_.vkDestroyDescriptorPool(device_, p, nullptr);
         if (pipeline_cache_) f_.vkDestroyPipelineCache(device_, pipeline_cache_, nullptr);
+        if (times_) f_.vkDestroyQueryPool(device_, times_, nullptr);
         for (Slot& s : slots_) if (s.fence) f_.vkDestroyFence(device_, s.fence, nullptr);
         if (pool_) f_.vkDestroyCommandPool(device_, pool_, nullptr);
+        images_.Clear();
         f_.vkDestroyDevice(device_, nullptr);
     }
     if (instance_) f_.vkDestroyInstance(instance_, nullptr);
@@ -595,6 +616,12 @@ bool Device::Retire(bool wait, std::string& why) {
     }
     --flying_;
     s.number = 0;
+    u64 t[2];
+    if (times_ && r == VK_SUCCESS && f_.vkGetQueryPoolResults(device_, times_, 2 * static_cast<u32>(&s - slots_), 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        const u64 begin = std::max(t[0] & time_mask_, last_end_), end = t[1] & time_mask_; // (one may begin while the one before ends)
+        if (end > begin && static_cast<double>(end - begin) * tick_ns_ < 10e9) busy_ns_ += static_cast<u64>(static_cast<double>(end - begin) * tick_ns_);
+        last_end_ = end;
+    }
     if (r == VK_SUCCESS) r = f_.vkResetFences(device_, 1, &s.fence);
     if (r == VK_SUCCESS) r = f_.vkResetCommandBuffer(s.cmd, 0);
     if (r != VK_SUCCESS && lost_.empty()) lost_ = std::string("waiting for the device: ") + ResultName(r);
@@ -623,6 +650,7 @@ bool Device::Kick(std::string& why, const Semaphores& sem) {
     s.number = ++batches_;
     slot_ = (slot_ + 1) % kSlots;
     ++flying_;
+    if (times_) f_.vkCmdWriteTimestamp(s.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, times_, 2 * static_cast<u32>(&s - slots_) + 1);
     VkResult r = f_.vkEndCommandBuffer(s.cmd);
     if (r == VK_SUCCESS) {
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -676,21 +704,50 @@ bool Device::BeginOneTime(std::string& why) {
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     NEXUS_VK_TRY(f_.vkBeginCommandBuffer(cmd_, &begin), "vkBeginCommandBuffer");
+    if (times_) {
+        f_.vkCmdResetQueryPool(cmd_, times_, 2 * slot_, 2);
+        f_.vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, times_, 2 * slot_);
+    }
     if (flying_) Serialise(); // after those before it
     return true;
 }
 
-u64 Device::VideoMemoryInUse() const {
-    if (!budget_known_) return 0;
+Device::VideoMemory Device::GetVideoMemory() const {
+    VideoMemory v;
+    for (u32 h = 0; h < memory_.memoryHeapCount; ++h) if (memory_.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) v.size += memory_.memoryHeaps[h].size;
+    if (!budget_known_) return v;
     const auto get = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties2>(f_.vkGetInstanceProcAddr(instance_, "vkGetPhysicalDeviceMemoryProperties2"));
-    if (!get) return 0;
+    if (!get) return v;
     VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
     VkPhysicalDeviceMemoryProperties2 m{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
     m.pNext = &budget;
     get(phys_, &m);
-    u64 n = 0;
-    for (u32 h = 0; h < m.memoryProperties.memoryHeapCount; ++h) if (m.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) n += budget.heapUsage[h];
-    return n;
+    for (u32 h = 0; h < memory_.memoryHeapCount; ++h)
+        if (memory_.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) { v.used += budget.heapUsage[h]; v.budget += budget.heapBudget[h]; }
+    return v;
+}
+
+VkDeviceSize Device::ImageBudget() const {
+    constexpr VkDeviceSize kMiB = 1u << 20, kLeast = 512 * kMiB;
+    // memory that the processor uses too: no more than was always taken
+    if (caps_.type != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) return 1792 * kMiB;
+    const VideoMemory v = GetVideoMemory();
+    if (!v.budget) return std::clamp<VkDeviceSize>(v.size / 2, kLeast, 6144 * kMiB);
+    // a tenth stays free, for what is not images and for other programs
+    const VkDeviceSize mine = std::min<VkDeviceSize>(images_.reserved(), v.used), others = v.used - mine, most = v.budget / 10 * 9;
+    return std::clamp<VkDeviceSize>(most > others ? most - others : 0, kLeast, 6144 * kMiB);
+}
+
+VkResult Device::BindImage(VkImage image, ImageMemory& out) {
+    VkMemoryRequirements req;
+    f_.vkGetImageMemoryRequirements(device_, image, &req);
+    VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (const u32 type = MemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT); type != ~0u) r = images_.Allocate(req.size, req.alignment, type, out);
+    for (u32 k = 0; r != VK_SUCCESS && k < memory_.memoryTypeCount; ++k)
+        if (req.memoryTypeBits >> k & 1 && !(memory_.memoryTypes[k].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) r = images_.Allocate(req.size, req.alignment, k, out);
+    if (r == VK_SUCCESS) r = f_.vkBindImageMemory(device_, image, out.memory, out.offset);
+    if (r != VK_SUCCESS) images_.Free(out);
+    return r;
 }
 
 } // namespace nexus::gpu::vk

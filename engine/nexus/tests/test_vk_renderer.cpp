@@ -2942,6 +2942,7 @@ int main(int argc, char** argv) {
         shows("a render target cleared at the texture", [](u32, u32) { return std::array<u8, 4>{0, 51, 255, 128}; });
         // (e) eviction
         const VkDeviceSize budget = tc.budget();
+        renderer.fixed_budgets = true;
         tc.set_budget(1);
         const u64 e0 = tc.evictions;
         auto tic2 = tic_tsc::Pitch(0x08, 2, kTexture + 0x8000, kW, kH, kW * 4);
@@ -2959,6 +2960,7 @@ int main(int argc, char** argv) {
         CHECK(tc.evictions >= e0 + 2 && tc.creates == c1 + 1 && tc.entries() == 1, "budget of one image: evicted and made again (evictions %llu, entries %zu)",
               (unsigned long long)(tc.evictions - e0), tc.entries());
         tc.set_budget(budget);
+        renderer.fixed_budgets = false;
     }
     // Texture benchmark (NEXUS_BENCH only; printed, not checked): a 1024x1024 pitch RGBA8 texture
     // (4 MiB) sampled into the 64x32 target, 20 submissions of one draw each, with the texture cache

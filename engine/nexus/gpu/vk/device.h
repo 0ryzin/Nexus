@@ -15,6 +15,7 @@
 
 #include "common/types.h"
 #include "gpu/shader/spirv.h"
+#include "gpu/vk/image_memory.h"
 #include "gpu/vk/limits.h"
 #include "gpu/vk/vk.h"
 
@@ -113,6 +114,13 @@ public:
 
     // Memory type with all of `want` among `bits`, or ~0u.
     u32 MemoryType(u32 bits, VkMemoryPropertyFlags want) const;
+
+    // Binds memory to a new image: the device's own, or any other when that is full (slower, but the game goes on).
+    VkResult BindImage(VkImage image, ImageMemory& out);
+    void FreeImage(ImageMemory m) { images_.Free(m); }
+    const ImageAllocator& image_memory() const { return images_; }
+    // How much the caches of images may have together, by what the device has and what others use of it.
+    VkDeviceSize ImageBudget() const;
 
     // A buffer with its own memory (host-visible and mapped when `host`).
     struct Buffer {
@@ -215,11 +223,15 @@ public:
     u64 submitted() const { return batches_; }
     bool WaitFor(u64 batch, std::string& why);
     u64 batches() const { return batches_; } // batches submitted
+    u64 busy_ns() const { return busy_ns_.load(std::memory_order_relaxed); } // how long the device worked on the batches (0: it has no clock)
     u64 wait_ns() const { return wait_ns_.load(std::memory_order_relaxed); } // how long the renderer waited for the device
-    u64 VideoMemoryInUse() const; // of this process, on the device's own heaps (VK_EXT_memory_budget; 0: not known)
+    struct VideoMemory { u64 used = 0, budget = 0, size = 0; }; // `budget`: what this process may have now
+    VideoMemory GetVideoMemory() const;
+    u64 VideoMemoryInUse() const { return GetVideoMemory().used; } // of this process, on the device's own heaps (VK_EXT_memory_budget; 0: not known)
     static constexpr u32 kMaxBatch = 2048;    // operations in one batch at most
 
 private:
+    ImageAllocator images_;
     std::vector<VkFormatProperties> formats_; // of the core formats, by number
     mutable std::mutex more_formats_lock_;
     mutable std::map<VkFormat, VkFormatProperties> more_formats_;
@@ -267,7 +279,10 @@ private:
     bool open_ = false;
     u32 recorded_ = 0;
     u64 batches_ = 0;
-    std::atomic<u64> wait_ns_{0};
+    std::atomic<u64> wait_ns_{0}, busy_ns_{0};
+    VkQueryPool times_ = VK_NULL_HANDLE; // the start and the end of each slot's batch
+    double tick_ns_ = 0;
+    u64 time_mask_ = 0, last_end_ = 0;
     bool budget_known_ = false;
     std::vector<std::function<void()>> deferred_;
 

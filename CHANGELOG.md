@@ -13,6 +13,9 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 - **Loading no longer stops the game on NEXUS's own engine.** Reads ran inside the lock that every processor core of the console needs, and the data
   was decrypted without the processor's AES instructions. 48 MiB of encrypted data: 600 ms before, 50 ms now; other threads were held up for 76 to
   114 ms, now 8 to 16 ms (a test program, 2 cores).
+- **NEXUS's own engine uses the graphics card's memory by what the card has**, instead of 512 MiB of textures on every card; thousands of textures no longer reach
+  the driver's limit of allocations; and textures are not kept a second time in RAM.
+- **The performance log says how long the graphics card works for a frame.**
 - **Drawing takes much less of the processor on NEXUS's own engine.** At every draw it hashed the whole shader programs and asked the driver what formats
   it has. With programs of a game's size: 64 ms a frame before, about 40 ms now (600 draws, a test program, software graphics).
 - **NEXUS's own engine follows "Compile shaders in the background while playing"**: a piece of the scene appears a moment later instead of stopping

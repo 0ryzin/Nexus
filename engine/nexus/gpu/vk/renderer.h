@@ -12,6 +12,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <map>
 #include <set>
 #include <memory>
@@ -67,6 +68,7 @@ public:
     u64 batches() const { return dev_.batches(); }
 
     u64 draws() const { return draws_; }
+    bool fixed_budgets = false; // (tests: the caches' limits stay as they were set)
     u64 left_out() const { return left_out_; } // draws that did not wait for their pipeline (Pipelines::background)
     u64 clears() const { return clears_; }
     u64 dispatches() const { return dispatches_; }
@@ -101,6 +103,7 @@ private:
     std::map<std::vector<u32>, VkSampler> samplers_; // by TSC words and image type
     static std::vector<u32> TargetsOf(const SurfaceSet& s); // GraphicsState::targets
     int face_pass_ = 0; // a draw whose two sides are filled in different ways: 1 its front faces, 2 its back faces
+    std::chrono::steady_clock::time_point budget_looked_{};
     u64 blits_ = 0, draws_ = 0, left_out_ = 0, clears_ = 0, dispatches_ = 0;
 };
 

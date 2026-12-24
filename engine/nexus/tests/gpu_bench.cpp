@@ -157,7 +157,7 @@ int main(int argc, char** argv) {
         }
     }
     const auto s = renderer.surface_cache().stats();
-    std::printf("%s: %u draws a frame, %.2f ms a frame (%.1f fps); per frame: %.1f write-backs, %.1f surface uploads; checksum %016llx\n", dev->caps().device_name.c_str(), draws + 1, ms, 1000 / ms,
-                double(s.write_backs) / (frames + 3), double(s.uploads) / (frames + 3), (unsigned long long)sum);
+    std::printf("%s: %u draws a frame, %.2f ms a frame (%.1f fps); per frame: %.1f write-backs, %.1f surface uploads; the device worked %.2f ms a frame; checksum %016llx\n", dev->caps().device_name.c_str(), draws + 1, ms, 1000 / ms,
+                double(s.write_backs) / (frames + 3), double(s.uploads) / (frames + 3), double(dev->busy_ns()) / 1e6 / (frames + 3), (unsigned long long)sum);
     return 0;
 }

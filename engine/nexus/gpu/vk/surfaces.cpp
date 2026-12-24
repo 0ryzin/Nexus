@@ -347,7 +347,7 @@ std::string SurfaceCache::Create(CachedSurface& s) {
     const bool ms = s.cell.samples() > 1;
     const VkFormat copy = CopyFormat(s.format);
     const VkImageUsageFlags attach = s.is_depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    auto image = [&](u32 w, u32 h, u32 samples, VkImageUsageFlags usage, VkImage& out, VkDeviceMemory& memory) -> std::string {
+    auto image = [&](u32 w, u32 h, u32 samples, VkImageUsageFlags usage, VkImage& out, ImageMemory& memory) -> std::string {
         VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ii.imageType = VK_IMAGE_TYPE_2D;
         ii.format = s.format;
@@ -366,17 +366,9 @@ std::string SurfaceCache::Create(CachedSurface& s) {
             if (r || !(ip.sampleCounts & samples) || ip.maxArrayLayers < s.layers.count) return "the Vulkan device has no " + std::to_string(samples) + "-sample render targets of this format and layer count (VkFormat " + std::to_string(s.format) + ")";
         }
         if (VkResult r = f.vkCreateImage(device, &ii, nullptr, &out); r) return std::string("vkCreateImage failed: ") + ResultName(r);
-        VkMemoryRequirements req;
-        f.vkGetImageMemoryRequirements(device, out, &req);
-        u32 type = dev_.MemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (type == ~0u) type = dev_.MemoryType(req.memoryTypeBits, 0);
-        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        ai.allocationSize = req.size;
-        ai.memoryTypeIndex = type;
-        if (VkResult r = f.vkAllocateMemory(device, &ai, nullptr, &memory); r) return std::string("vkAllocateMemory failed: ") + ResultName(r);
-        s.image_size += req.size;
-        image_bytes_ += req.size;
-        if (VkResult r = f.vkBindImageMemory(device, out, memory, 0); r) return std::string("vkBindImageMemory failed: ") + ResultName(r);
+        if (VkResult r = dev_.BindImage(out, memory); r) return std::string("memory for a render target: ") + ResultName(r);
+        s.image_size += memory.size;
+        image_bytes_ += memory.size;
         return {};
     };
     if (!ms) {
@@ -430,20 +422,20 @@ void SurfaceCache::DestroySurface(CachedSurface& s) {
     for (auto [range, view] : s.views) views.push_back(view);
     for (auto* sides : {&s.ms_side, &s.flat_side})
         for (const SampleCopier::Side& x : *sides) views.insert(views.end(), {x.attachment, x.sampled, x.stencil});
-    dev_.Defer([&f, device, views, image = s.image, memory = s.memory, flat = s.flat, flat_memory = s.flat_memory] { // after the batch that uses it
+    dev_.Defer([&f, &dev = dev_, device, views, image = s.image, memory = s.memory, flat = s.flat, flat_memory = s.flat_memory] { // after the batch that uses it
         for (VkImageView v : views) if (v) f.vkDestroyImageView(device, v, nullptr);
         for (VkImage i : {image, flat}) if (i) f.vkDestroyImage(device, i, nullptr);
-        for (VkDeviceMemory m : {memory, flat_memory}) if (m) f.vkFreeMemory(device, m, nullptr);
+        for (const ImageMemory& m : {memory, flat_memory}) dev.FreeImage(m);
     });
     s.flat = VK_NULL_HANDLE;
-    s.flat_memory = VK_NULL_HANDLE;
+    s.flat_memory = {};
     s.ms_side.clear();
     s.flat_side.clear();
     image_bytes_ -= s.image_size;
     Clean(&s);
     s.views.clear();
     s.image = VK_NULL_HANDLE;
-    s.memory = VK_NULL_HANDLE;
+    s.memory = {};
     s.image_size = 0;
 }
 
@@ -685,7 +677,7 @@ void SurfaceCache::Forget(u64 as_id) {
 }
 
 void SurfaceCache::Trim() {
-    while (image_bytes_ > kBudget) {
+    while (image_bytes_ > budget_) {
         auto victim = surfaces_.end();
         for (auto it = surfaces_.begin(); it != surfaces_.end(); ++it)
             if (it->second->last_use < serial_ && (victim == surfaces_.end() || it->second->last_use < victim->second->last_use)) victim = it;

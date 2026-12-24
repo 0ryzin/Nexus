@@ -3,10 +3,13 @@
 // queue. Exits 77 (skipped) where there is no Vulkan 1.2. On lavapipe in CI this is software
 // rendering, not GPU hardware. Original NEXUS code.
 #include <cstdio>
+#include <algorithm>
 #include <cstring>
+#include <vector>
 
 #include "gpu/vk/device.h"
 
+using namespace nexus;
 using namespace nexus::gpu::vk;
 
 static int checks, failures;
@@ -33,6 +36,39 @@ int main() {
     }
     dev->DestroyBuffer(a);
     dev->DestroyBuffer(b);
+    { // memory for images: thousands of small ones in few allocations, none over another, and all of it given back
+        ImageAllocator pool;
+        pool.Init(&dev->fn(), dev->device());
+        const u32 type = dev->MemoryType(~0u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        std::vector<ImageMemory> live;
+        u32 rnd = 12345;
+        const auto next = [&] { rnd ^= rnd << 13; rnd ^= rnd >> 17; rnd ^= rnd << 5; return rnd; };
+        bool ok = true;
+        size_t most = 0;
+        for (int k = 0; k < 20000 && ok; ++k) {
+            if (live.size() < 3000 && next() % 3) {
+                ImageMemory m;
+                const VkDeviceSize align = VkDeviceSize{256} << next() % 9, size = (next() % 60000 + 1) * (next() % 50 ? 1 : 100);
+                ok = pool.Allocate(size, align, type, m) == VK_SUCCESS && m.offset % align == 0 && m.offset + size <= (m.shared ? ImageAllocator::kBlock : size);
+                live.push_back(m);
+            } else if (!live.empty()) {
+                const size_t at = next() % live.size();
+                pool.Free(live[at]);
+                live[at] = live.back();
+                live.pop_back();
+            }
+            most = std::max(most, pool.allocations());
+            if (k % 1000 == 0) { // no two share a byte
+                auto all = live;
+                std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.memory != b.memory ? a.memory < b.memory : a.offset < b.offset; });
+                for (size_t n = 1; n < all.size(); ++n) ok = ok && (all[n - 1].memory != all[n].memory || all[n - 1].offset + all[n - 1].size <= all[n].offset);
+            }
+        }
+        CHECK(ok && most < 20, "3000 images in at most %zu allocations", most);
+        for (auto& m : live) pool.Free(m);
+        CHECK(pool.allocations() <= 1 && pool.reserved() <= ImageAllocator::kBlock, "%zu allocations left at the end", pool.allocations());
+        std::printf("%zu allocations at most for 3000 images; image budget here %llu MiB\n", most, static_cast<unsigned long long>(dev->ImageBudget() >> 20));
+    }
     std::printf("vk device: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
