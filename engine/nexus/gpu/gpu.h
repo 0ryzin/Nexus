@@ -112,6 +112,11 @@ public:
     // Puts memory (or nothing, with a null `memory`) at a part of a sparse reservation, in place of what was there.
     bool Remap(u64 gpu_addr, u64 size, std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u32 kind);
     bool Unmap(u64 gpu_addr);
+    // Without reservations, in place of whatever is there: how the Switch 2's graphics system maps (Gpu::unified).
+    void MapOver(u64 gpu_addr, u64 size, std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u32 kind); // (null memory: nothing)
+    // Where nothing is mapped, reads there are zeros and writes are lost.
+    void SetSparse(u64 gpu_addr, u64 size, bool on);
+    void CopyTo(AddressSpace& o) const; // what those two made
     const Mapping* Find(u64 gpu_addr, u64* base = nullptr) const;
     // Whether the memory there is mapped with a block-linear kind (0 and 0xFD are the pitch ones).
     bool BlockKind(u64 gpu_addr) const { const Mapping* m = Find(gpu_addr); return m && (m->kind & 0xFF) != 0 && (m->kind & 0xFF) != 0xFD; }
@@ -162,6 +167,7 @@ private:
     u64 id_ = NextMapGeneration();
     AccessObserver* observer_ = nullptr;
     mutable u64 writes_ = 0;
+    std::map<u64, u64> sparse_; // SetSparse
 };
 
 // A GPFIFO entry (clb06f.h NVB06F_GP_ENTRY0/1): entry0 bit 0 FETCH (conditional), bits 31:2 GET
@@ -263,7 +269,7 @@ public:
     // increment after them; with `wait`, the wait for that fence before them) and runs every channel as far
     // as it can. Returns false with `gap` set when a channel stops on something NEXUS does not implement or
     // on a channel error. With a thread (below) the work runs there, and a gap comes back later.
-    bool Submit(Channel& ch, const std::vector<GpfifoEntry>& entries, bool increment_syncpoint, std::string& gap, Fence wait = {});
+    bool Submit(Channel& ch, const std::vector<GpfifoEntry>& entries, u32 syncpoint_increments, std::string& gap, Fence wait = {});
     // Runs queued work on every channel until each is empty or waiting. False with `gap` if one stops.
     bool Run(std::string& gap);
     bool Pending(const Channel& ch) const { return !ch.queue.empty() || ch.push.active; } // (without a thread)
@@ -306,6 +312,13 @@ public:
     bool LeaveOut(const std::string& what) { return on_refusal && what.find("VK_ERROR") == std::string::npos && on_refusal(what); } // (a driver that failed is no gap)
     // GPU time in nanoseconds (semaphore timestamps); set by the host.
     std::function<u64()> clock_ns;
+    // The memory that the Switch 2's graphics system maps for a program: the same in all of its address spaces, also those made
+    // later. Changes happen in the order of the GPU's work.
+    void MapUnified(u64 gpu_addr, u64 size, std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u32 kind);
+    void SparseUnified(u64 gpu_addr, u64 size, bool on);
+    void UnmapUnified(std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u64 size); // wherever this memory is
+    const AddressSpace& Unified() const { return *unified_; } // (for a job of Do)
+    void AddUnifiedSpace(const std::shared_ptr<AddressSpace>& as);
     // Shader compilation for draws (created on first use with the default configuration unless set)
     // and the renderer draws go to (none: draws stop the channel with a gap naming what is missing).
     std::shared_ptr<shader::ShaderCache> shader_cache;
@@ -315,6 +328,8 @@ public:
     ~Gpu() { StopThread(); }
 
 private:
+    std::vector<std::weak_ptr<AddressSpace>> unified_spaces_; // (these under the work lock)
+    std::shared_ptr<AddressSpace> unified_ = std::make_shared<AddressSpace>(); // what all of them have
     bool RunQueued(std::string& gap);
     Exec RunChannel(Channel& ch, std::string& gap, bool& progress);
     WorkLock& Lock() { return renderer ? renderer->lock : own_lock_; }

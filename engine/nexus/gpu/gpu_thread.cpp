@@ -6,12 +6,12 @@
 
 namespace nexus::gpu {
 
-bool Gpu::Submit(Channel& ch, const std::vector<GpfifoEntry>& entries, bool increment_syncpoint, std::string& gap, Fence wait) {
+bool Gpu::Submit(Channel& ch, const std::vector<GpfifoEntry>& entries, u32 increments, std::string& gap, Fence wait) {
     std::vector<WorkItem> items;
     items.reserve(entries.size() + 2);
     if (Syncpoints::Valid(wait.id)) { WorkItem w; w.wait = wait; items.push_back(w); }
     for (const GpfifoEntry& e : entries) { WorkItem w; w.entry = e; items.push_back(w); }
-    if (increment_syncpoint) { WorkItem w; w.increment_syncpoint = ch.syncpoint; items.push_back(w); }
+    for (u32 n = 0; n < increments; ++n) { WorkItem w; w.increment_syncpoint = ch.syncpoint; items.push_back(w); }
     if (ch.stopped) { // a stopped channel runs nothing more (on the console it would be in error)
         std::lock_guard<std::mutex> g(queue_lock_);
         if (!Told(gap)) gap = "submission to a GPU channel that stopped earlier: " + ch.error;

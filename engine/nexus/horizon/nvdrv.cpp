@@ -242,9 +242,10 @@ public:
         case 0x09: { // ALLOC_OBJ_CTX {class_num, flags, out obj_id u64}
             if (!io.Need(16)) return NvInvalidSize;
             const u32 cls = io.Get<u32>(0);
-            static const u32 kClasses[] = {0x902D, 0xB197, 0xB1C0, 0xA140, 0xB0B5, 0xB06F};
+            static const u32 kClasses[] = {0x902D, 0xB197, 0xB1C0, 0xA140, 0xB0B5, 0xB06F}, kClasses2[] = {0xC797, 0xC7C0, 0xC7B5, 0xC56F, 0x902D, 0xA140};
             bool known = false;
-            for (u32 k : kClasses) known |= k == cls;
+            if (io.c.client.switch2) { for (u32 k : kClasses2) known |= k == cls; }
+            else for (u32 k : kClasses) known |= k == cls;
             if (!known) return NvBadValue;
             // "an address space must be bound first" (switchbrew); the error for it is not documented
             if (!ch.address_space) return Gap(io, "ALLOC_OBJ_CTX before an address space is bound to the channel");
@@ -273,6 +274,10 @@ public:
             io.Put<u16>(12, 0);
             io.Put<u16>(14, 0xFFFF); // status: always 0xFFFF (switchbrew)
             return NvSuccess;
+        case 0x1F: // (Switch 2) what it sets up is not known; it gives back what it was given
+        case 0x20: // (Switch 2) likewise
+            if (!io.c.client.switch2) return Gap(io, std::string(Path()) + " " + IoName(io));
+            return NvSuccess;
         case 0x1D: // SET_TIMESLICE {timeslice}: how long the channel may keep the GPU
             return io.Need(4) ? NvSuccess : NvInvalidSize;
         case 0x18:   // ALLOC_GPFIFO_EX, the same for the first development kits
@@ -295,7 +300,7 @@ public:
         // 1 SmException_BptIntReport, 2 SmException_BptPauseReport, 3 ErrorNotifierEvent (switchbrew).
         // NEXUS raises none of these yet: the events exist and stay clear.
         (void)gap;
-        if (id < 1 || id > 3) { error = NvBadValue; return nullptr; }
+        if (id < 1 || id > 7) { error = NvBadValue; return nullptr; } // (7: the Switch 2's driver waits for it with others)
         auto& e = events_[id];
         if (!e) e = std::make_shared<kernel::ReadableEvent>();
         return e;
@@ -330,13 +335,54 @@ private:
         const u32 own = flags & 0x100u ? io.Get<u32>(0x14) : 0;
         const u32 fence_value = s_->gpu->syncpoints.ReserveIncrements(ch.syncpoint, own + fence);
         std::string gap;
-        if (!s_->gpu->Submit(ch, entries, fence, gap, wait)) return Gap(io, gap);
+        // (the Switch 2's commands raise no syncpoint: its driver does that after them, as often as it was told)
+        if (!s_->gpu->Submit(ch, entries, u32{fence} + (io.c.client.switch2 ? own : 0), gap, wait)) return Gap(io, gap);
         io.Put<u32>(0x10, ch.syncpoint);
         io.Put<u32>(0x14, fence_value);
         return NvSuccess;
     }
     std::shared_ptr<NvState> s_;
-    std::shared_ptr<kernel::ReadableEvent> events_[4];
+    std::shared_ptr<kernel::ReadableEvent> events_[8];
+};
+
+// ---------------- /dev/nvhost-tsg-gpu ----------------
+// The Switch 2's driver puts its channels into groups. What a group decides (time slices, preemption, subcontexts) changes no
+// result here, so the calls are taken and give back what they were given; facts from Lichii's log and its stub of the device.
+class ChannelGroup final : public Device {
+public:
+    explicit ChannelGroup(std::shared_ptr<NvState> s) : s_(std::move(s)) {}
+    const char* Path() const override { return "/dev/nvhost-tsg-gpu"; }
+    u32 Ioctl(Io& io) override {
+        if (io.type != 0x54) return Gap(io, std::string(Path()) + " " + IoName(io));
+        switch (io.nr) {
+        case 0x01: case 0x02: case 0x08: case 0x0B: case 0x0C: case 0x03: case 0x04: case 0x05: case 0x07: case 0x09: case 0x0A: return NvSuccess;
+        default: return Gap(io, std::string(Path()) + " " + IoName(io));
+        }
+    }
+    std::shared_ptr<kernel::ReadableEvent> Event(u32 id, u32&, std::string&) override { auto& e = events_[id]; if (!e) e = std::make_shared<kernel::ReadableEvent>(); return e; }
+private:
+    std::shared_ptr<NvState> s_;
+    std::map<u32, std::shared_ptr<kernel::ReadableEvent>> events_;
+};
+
+// A page of the Switch 2's GPU addresses that is the syncpoints: a word each, reading gives the value, writing raises it.
+class SyncpointPage final : public GuestMemory {
+public:
+    explicit SyncpointPage(gpu::Syncpoints& s) : s_(s) {}
+    MemFault Read(u64 addr, void* dst, size_t n, Access) override {
+        if (n > 0x1000 || addr > 0x1000 - n) return MemFault::Unmapped;
+        u8 all[0x1000] = {};
+        for (u32 id = static_cast<u32>(addr / 4); id < gpu::kSyncpointCount && id * 4 < addr + n; ++id) { const u32 v = s_.Value(id); std::memcpy(all + 4 * id, &v, 4); }
+        std::memcpy(dst, all + addr, n);
+        return MemFault::None;
+    }
+    MemFault Write(u64 addr, const void*, size_t n) override {
+        if (n > 0x1000 || addr > 0x1000 - n) return MemFault::Unmapped;
+        for (u32 id = static_cast<u32>(addr / 4); id * 4 < addr + n; ++id) s_.Increment(id);
+        return MemFault::None;
+    }
+private:
+    gpu::Syncpoints& s_;
 };
 
 // ---------------- /dev/nvhost-as-gpu ----------------
@@ -421,11 +467,27 @@ public:
             u32 big = valid(w0) ? w0 : (w0 <= 1 && (valid(w2) || w2 == 0)) ? w2 : ~0u;
             if (big == ~0u) return NvBadValue;
             if (big == 0) big = 0x20000;
-            const u64 start = io.Get<u64>(0x10), end = io.Get<u64>(0x18), split = io.Get<u64>(0x20);
+            u64 start = io.Get<u64>(0x10), end = io.Get<u64>(0x18), split = io.Get<u64>(0x20);
             bool ok;
+            if (io.c.client.switch2 && start && !split) { // small pages up to the end; the big ones, which nobody asks for, after it
+                split = end;
+                end += u64{4} << 30;
+            }
             if (start == 0 && end == 0 && split == 0) ok = as_->Configure(big, as_->small().base, as_->big().base, as_->big().base + as_->big().size);
             else ok = as_->Configure(big, start, split, end);
+            if (ok && io.c.client.switch2) s_->gpu->AddUnifiedSpace(as_);
             return ok ? NvSuccess : NvBadValue;
+        }
+        case 0x0B: { // (Switch 2) where the syncpoints are: {out address u64, bytes for each u32, how many u32}
+            if (!io.c.client.switch2) return Gap(io, std::string(Path()) + " " + IoName(io));
+            if (!io.Need(16)) return NvInvalidSize;
+            if (!Init()) return NvNotInitialized;
+            const u64 at = as_->big().base + as_->big().size - 0x1000;
+            as_->MapOver(at, 0x1000, std::make_shared<SyncpointPage>(s_->gpu->syncpoints), 0, 0);
+            io.Put<u64>(0, at);
+            io.Put<u32>(8, 4);
+            io.Put<u32>(12, gpu::kSyncpointCount);
+            return NvSuccess;
         }
         default: return Gap(io, std::string(Path()) + " " + IoName(io));
         }
@@ -734,7 +796,7 @@ public:
         }
         case 0x05: { // GET_CHARACTERISTICS {buf_size u64 (inout, set to 0xA0), buf_addr u64, characteristics}
             if (!io.Need(0x10 + 0xA0)) return NvInvalidSize;
-            if (io.c.client.switch2) return Gap(io, "the characteristics of the Switch 2's graphics chip (docs/stage2/SWITCH2.md)");
+            if (io.c.client.switch2 && io.Get<u64>(0) >= 0xD0) return Characteristics2(io);
             io.Put<u64>(0, 0xA0);
             u8* g = io.arg.data() + 0x10;
             std::memset(g, 0, 0xA0);
@@ -752,6 +814,9 @@ public:
             if (!io.extra_out.empty()) std::memcpy(io.extra_out.data(), g, std::min<size_t>(io.extra_out.size(), 0xA0));
             return NvSuccess;
         }
+        case 0x1F: // GET_ENGINE_INFO (Switch 2)
+            if (!io.c.client.switch2) return Gap(io, std::string(Path()) + " " + IoName(io));
+            return EngineInfo(io);
         case 0x06: { // GET_TPC_MASKS {mask_buf_size, reserved[3], out mask_buf u64: one u32 TPC mask per GPC}
             if (!io.Need(0x18)) return NvInvalidSize;
             // One GPC with two TPCs (num_gpc 1, num_tpc_per_gpc 2 in the characteristics).
@@ -787,6 +852,36 @@ public:
     }
 
 private:
+    // The Switch 2's graphics chip, a GA10F: what its driver accepts and what it switches on, from Lichii (nvhost_ctrl_gpu.cpp).
+    // The driver asks for 0xD0 bytes; the first 0xA0 are laid out as the Switch's but for nine version numbers at 0x70.
+    u32 Characteristics2(Io& io) {
+        u8 g[0xD0] = {};
+        auto w32 = [&](size_t o, u32 v) { std::memcpy(g + o, &v, 4); };
+        auto w64 = [&](size_t o, u64 v) { std::memcpy(g + o, &v, 8); };
+        w32(0x00, 0x170); w32(0x04, 0xE); w32(0x08, 0xA1); w32(0x0C, 1);
+        w64(0x10, 0x40000); w64(0x18, 0);
+        w32(0x20, 6); w32(0x24, 0x20); w32(0x28, 0x20000); w32(0x2C, 0x20000); w32(0x30, 0x1B); w32(0x34, 0x30000);
+        w32(0x38, 1); w32(0x3C, 0x808); w32(0x40, 0x808); w32(0x44, 0x80); w32(0x48, 0x28); w32(0x4C, 0);
+        // flags: channel groups (8), subcontexts (22), the syncpoints' page (26), a mapping's kind can be changed (34), sparse
+        // mappings (35), and the engines there are (40 to 44)
+        w64(0x50, 0x55 | u64{1} << 8 | u64{1} << 22 | u64{1} << 26 | u64{1} << 34 | u64{1} << 35 | u64{0x1F} << 40);
+        w32(0x58, 0x902D); w32(0x5C, 0xC797); w32(0x60, 0xC7C0); w32(0x64, 0xC56F); w32(0x68, 0xA140); w32(0x6C, 0xC7B5);
+        for (size_t o = 0x70; o <= 0x80; o += 2) { const u16 v = 0x40; std::memcpy(g + o, &v, 2); }
+        w32(0x84, 1); w32(0x88, 0x21D70); w32(0x8C, 0);
+        w64(0x90, 0x6631306167ull); w64(0x98, 0); // "ga10f"
+        w32(0xB4, 64); w32(0xB8, 3); w32(0xBC, 7); // subcontexts of a group; how graphics and compute can be interrupted
+        io.Put<u64>(0, 0xD0);
+        std::memcpy(io.arg.data() + 0x10, g, std::min<size_t>(io.arg.size() - 0x10, sizeof g));
+        if (!io.extra_out.empty()) std::memcpy(io.extra_out.data(), g, std::min(io.extra_out.size(), sizeof g));
+        return NvSuccess;
+    }
+    // GET_ENGINE_INFO {u32 bytes (inout), u32 pad, u64 address}: {engine, instance, run list, 0} each: graphics on 0, copies on 1
+    u32 EngineInfo(Io& io) {
+        const u32 items[8] = {0, 0, 0, 0, 2, 0, 1, 0};
+        if (io.Get<u32>(0) >= sizeof items && io.extra_out.size() >= sizeof items) std::memcpy(io.extra_out.data(), items, sizeof items);
+        io.Put<u32>(0, sizeof items);
+        return NvSuccess;
+    }
     std::shared_ptr<NvState> s_;
 };
 
@@ -895,6 +990,7 @@ private:
         else if (path == "/dev/nvhost-ctrl") d = std::make_shared<Ctrl>(s_);
         else if (path == "/dev/nvhost-ctrl-gpu") d = std::make_shared<CtrlGpu>(s_);
         else if (path == "/dev/nvhost-gpu") d = std::make_shared<ChannelDevice>(s_);
+        else if (path == "/dev/nvhost-tsg-gpu" && c.client.switch2) d = std::make_shared<ChannelGroup>(s_);
         else if (path == "/dev/nvhost-nvdec" || path == "/dev/nvhost-vic" || path == "/dev/nvhost-nvjpg") { // (nvjpg: opened by some games; its work is told, not done)
             VideoEngines(c.kernel);
             const bool vic = path == "/dev/nvhost-vic";

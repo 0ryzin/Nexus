@@ -105,7 +105,7 @@ int nx_main(Handle main_thread) {
     u64 va[3] = { 0, 0, 0 };
     const u64 label[3] = { 0x7570476D52764Eull, 0, 0 };
     check(!tipcDispatchOut(&gpu, 11, range) && !range[0] && range[1] == 31 && !tipcDispatchOut(&gpu, 33, space) && space, "events, an address space", range[1]);
-    check(!tipcDispatchOut(&gpu, 203, va) && va[1] == 0x8000000 && va[1] + va[2] == 0xC100000000ull && !tipcDispatchInOut(&gpu, 41, label, device) && device == 1, "its addresses, a device", device);
+    check(!tipcDispatchOut(&gpu, 203, va) && va[1] == 0x8000000 && va[1] + va[2] == 0xC000000000ull && !tipcDispatchInOut(&gpu, 41, label, device) && device == 1, "its addresses, a device", device);
     const u32 job = 2;
     ev = 0;
     check(!tipcDispatchIn(&gpu, 12, job, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &ev) && !comes(ev, 0) && !tipcDispatchIn(&gpu, 21, job) && comes(ev, 0), "a job's event", 0);

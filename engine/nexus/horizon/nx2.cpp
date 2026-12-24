@@ -14,6 +14,8 @@
 // is acknowledged and named in the report (Unknown). Any other command that is not here stops the game with its name.
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <deque>
 #include <cstring>
 #include <map>
 #include <set>
@@ -35,7 +37,12 @@ constexpr u32 kModuleVi = 114;
 struct NativeMemory { u64 size = 0, address = 0, bound = 0; u32 parent = 0; u64 parent_offset = 0; };
 struct NativeImage { u32 memory = 0, count = 1; std::array<u32, 16> preference{}; };
 
+// What nx2:gpu keeps of the GPU's memory.
+struct GpuMemory { u64 address = 0, size = 0; };
 struct State {
+    std::map<u32, GpuMemory> gpu_memories; // by the number that 101 gives
+    u32 next_gpu_memory = 1;
+    std::shared_ptr<mem::AddressSpace> own; // regions the system gives the GPU memory for (214), at their GPU addresses
     std::shared_ptr<HostConfig> cfg;
     std::shared_ptr<gpu::Gpu> gpu;
     std::function<std::shared_ptr<kernel::ServiceObject>()> nvdrv;
@@ -128,7 +135,7 @@ std::shared_ptr<kernel::ServiceObject> MakeSyncpt(StatePtr s) {
 }
 
 // ---------------- nx2:gpu ----------------
-constexpr u64 kVaStart = 0x8000000, kVaEnd = 0xC100000000; // what the GPU's address spaces cover (log)
+constexpr u64 kVaStart = 0x8000000, kVaEnd = 0xC000000000; // what the GPU's address spaces cover (log)
 class Gpu2 final : public TableService {
 public:
     static constexpr u32 kIds = 32;
@@ -165,10 +172,124 @@ public:
         On(201, [](CmifContext& c) { c.Out(kVaStart); c.Out(kVaEnd - kVaStart); return kReplied; }); // the game's part of the addresses
         On(202, [](CmifContext& c) { c.Out(~u64{0}); c.Out<u64>(0); return kReplied; });              // the system's: empty is (all ones, 0)
         On(203, [](CmifContext& c) { c.Out<u64>(1); c.Out(kVaStart); c.Out(kVaEnd - kVaStart); return kReplied; });
+        // ---- the GPU's memory. A job names the slot of the event that tells its end.
+        On(101, [this](CmifContext& c) { // the program's memory [first, last] for the GPU, at the same address -> its number
+            u64 first = 0, last = 0;
+            if (!c.In(0, first) || !c.In(8, last) || last < first) return c.Gap("GPU memory without its place");
+            const u32 id = s_->next_gpu_memory++;
+            s_->gpu_memories[id] = {first, last - first + 1};
+            s_->gpu->MapUnified(first, last - first + 1, c.client.memory, first, 0);
+            c.Out(id);
+            return kReplied;
+        });
+        On(102, [this](CmifContext& c) { // {number, slot}: no longer
+            u32 id = 0, slot = 0;
+            c.In(0, id); c.In(4, slot);
+            if (const auto m = s_->gpu_memories.find(id); m != s_->gpu_memories.end()) {
+                s_->gpu->UnmapUnified(c.client.memory, m->second.address, m->second.size);
+                s_->gpu_memories.erase(m);
+            }
+            Finish(c, slot);
+            return kReplied;
+        });
+        On(211, [this](CmifContext& c) { // {space, u64 first, u64 last, number, u64 offset, kinds .., slot (word 15)}: at a GPU address too
+            u64 first = 0, last = 0, offset = 0;
+            u32 id = 0, slot = 0;
+            if (!c.In(4, first) || !c.In(12, last) || !c.In(20, id) || !c.In(24, offset) || !c.In(60, slot) || last < first) return c.Gap("a map job without its arguments");
+            const auto m = s_->gpu_memories.find(id);
+            if (m == s_->gpu_memories.end() || last - first >= m->second.size || offset > m->second.size - (last - first + 1)) return Refuse(c, kernel::result::NotFound);
+            s_->gpu->MapUnified(first, last - first + 1, c.client.memory, m->second.address + offset, 0);
+            Finish(c, slot);
+            return kReplied;
+        });
+        On(212, [this](CmifContext& c) { // {space, u64 first, u64 last, kind, second choice, flag, slot} -> the kind: compression is not modelled
+            u32 kind = 0, slot = 0;
+            if (!c.In(20, kind) || !c.In(32, slot)) return c.Gap("a kind job without its arguments");
+            Finish(c, slot);
+            c.Out<u32>(kind & 0xFF);
+            return kReplied;
+        });
+        On(213, [this](CmifContext& c) { // {space, u64 first, u64 last, .., slot (word 6)}
+            u64 first = 0, last = 0;
+            u32 slot = 0;
+            if (!c.In(4, first) || !c.In(12, last) || !c.In(24, slot) || last < first) return c.Gap("an unmap job without its arguments");
+            s_->gpu->MapUnified(first, last - first + 1, nullptr, 0, 0);
+            Finish(c, slot);
+            return kReplied;
+        });
+        On(214, [this](CmifContext& c) { // {space, u64 first, u64 last, flags (0x200: the game maps memory into it itself, 216), .., slot (word 9)}
+            u64 first = 0, last = 0;
+            u32 flags = 0, slot = 0;
+            if (!c.In(4, first) || !c.In(12, last) || !c.In(20, flags) || !c.In(36, slot) || last < first || ((last + 1 - first) & 0xFFF)) return c.Gap("a region without its place");
+            const u64 size = last + 1 - first;
+            Drop(first);
+            regions_[first] = {size, !(flags & 0x200)};
+            if (flags & 0x200) s_->gpu->SparseUnified(first, size, true);
+            else {
+                if (!s_->own) s_->own = std::make_shared<mem::AddressSpace>(40);
+                if (s_->own->MapNew(first, size, mem::PermRW, 0) != mem::Result::Ok) return Refuse(c, kernel::result::OutOfResource);
+                s_->gpu->MapUnified(first, size, s_->own, first, 0);
+            }
+            Finish(c, slot);
+            return kReplied;
+        });
+        On(215, [this](CmifContext& c) { // {space, u64 first, u64 last, .., slot (word 6)}
+            u64 first = 0;
+            u32 slot = 0;
+            if (!c.In(4, first) || !c.In(24, slot)) return c.Gap("a region without its place");
+            Drop(first);
+            Finish(c, slot);
+            return kReplied;
+        });
+        On(216, [this](CmifContext& c) { // an A buffer of requests, a B buffer for the kinds they got; {.., slot (word 12)} -> how many (u64)
+            struct Request { u64 address, size; u8 no_write, cached, r12, kind, kind2, r15; u16 r16; u32 memory, r1c; u64 offset; };
+            static_assert(sizeof(Request) == 40);
+            std::vector<u8> raw;
+            u32 slot = 0;
+            if (!c.In(48, slot) || !c.ReadInBuffer(0, raw, true)) return c.Gap("map requests that cannot be read");
+            std::vector<u8> kinds;
+            for (size_t at = 0; at + sizeof(Request) <= raw.size(); at += sizeof(Request)) {
+                Request q;
+                std::memcpy(&q, raw.data() + at, sizeof q);
+                kinds.push_back(q.kind);
+                if (!q.size || q.address + q.size < q.address) continue;
+                const auto m = s_->gpu_memories.find(q.memory);
+                if (q.memory && (m == s_->gpu_memories.end() || q.offset > m->second.size || q.size > m->second.size - q.offset)) continue;
+                const u64 region = RegionOf(q.address);
+                if (q.memory) s_->gpu->MapUnified(q.address, q.size, c.client.memory, m->second.address + q.offset, q.kind);
+                else if (region && regions_[region].own) s_->gpu->MapUnified(q.address, q.size, s_->own, q.address, 0); // its own memory again
+                else s_->gpu->MapUnified(q.address, q.size, nullptr, 0, 0);
+            }
+            size_t w = 0;
+            if (!c.request.b.empty()) c.WriteOutBuffer(0, kinds.data(), kinds.size(), &w);
+            Finish(c, slot);
+            c.Out<u64>(kinds.size());
+            return kReplied;
+        });
         for (auto& e : events_) e = std::make_shared<kernel::ReadableEvent>();
     }
 
 private:
+    struct Region { u64 size = 0; bool own = false; };
+    std::map<u64, Region> regions_; // 214's
+    u64 RegionOf(u64 at) const {
+        auto r = regions_.upper_bound(at);
+        return r != regions_.begin() && at - (--r)->first < r->second.size ? r->first : 0;
+    }
+    void Drop(u64 first) {
+        const auto r = regions_.find(first);
+        if (r == regions_.end()) return;
+        s_->gpu->MapUnified(first, r->second.size, nullptr, 0, 0);
+        if (r->second.own) s_->gpu->Do([own = s_->own, first, size = r->second.size] { own->Unmap(first, size); });
+        else s_->gpu->SparseUnified(first, r->second.size, false);
+        regions_.erase(r);
+    }
+    // The end of a job: once the GPU has done all that was queued before it.
+    void Finish(CmifContext& c, u32 slot) {
+        s_->gpu->Do([threaded = s_->gpu->threaded(), k = &c.kernel, e = events_[slot % kIds]] {
+            if (threaded) k->Post([k, e] { k->SignalEvent(*e); }); else k->SignalEvent(*e);
+        });
+    }
     StatePtr s_;
     std::array<EventPtr, kIds> events_;
     std::array<bool, 64> devices_{};
@@ -199,25 +320,109 @@ public:
             c.Out<u64>(s_->cfg->docked ? 4 : 2);
             return kReplied;
         });
+        On(53, [this](CmifContext& c) { // when a frame was shown: {.., u32 recorder (word 3), u64 which times, u64 at most} -> bytes, not yet
+            u32 n = 0;
+            u64 which = 0, most = 0;
+            if (!c.In(12, n) || !c.In(16, which) || !c.In(24, most)) return c.Gap("times of a frame without its recorder");
+            const u64 t = n < 7 ? shown_[n] : 0;
+            const std::vector<u64> ticks(t ? std::min<u64>(static_cast<u64>(std::popcount(which & 0x1F)), most) : 0, t);
+            size_t w = 0;
+            if (!ticks.empty() && !c.WriteOutBuffer(0, ticks.data(), std::min<u64>(ticks.size() * 8, c.OutBufferSize(0)), &w)) return c.Gap("times that cannot be written");
+            c.Out<u64>(w);
+            c.Out<u32>(t ? 0 : 1);
+            return kReplied;
+        });
+        On(212, Returns<u64>(0x7FFF)); // the buffers that may be used
+        On(228, [](CmifContext& c) { c.Out<u64>(0x7FFF); c.Out<u64>(0); c.Out<u64>(0); return kReplied; }); // a buffer given back unshown
+        On(229, [this](CmifContext& c) { return Present(c); });
         On(301, Ack()); // what the game can show (120 Hz, variable refresh): this display has 60 Hz only
         for (u32 cmd : {51u, 101u, 111u, 201u, 251u}) On(cmd, Unknown(s_, "nx2:vi2"));
         for (auto& e : events_) e = std::make_shared<kernel::ReadableEvent>();
     }
 
 private:
+    // {u64 token, u32 slot, u32 image, .., u32 size shown (word 5), .., u32 interval (word 10), .., u32 recorder (word 16), .., the
+    // frame's fence: counter (word 20), .., value (word 22)} -> buffers that may be used, and the fence after which this one is free
+    struct Frame { u32 image = 0, size = 0, interval = 1, recorder = 0; gpu::Fence fence, release; };
+    HandlerStatus Present(CmifContext& c) {
+        Frame f;
+        u32 interval = 0, counter = 0;
+        if (!c.In(12, f.image) || !c.In(20, f.size) || !c.In(40, interval) || !c.In(64, f.recorder) || !c.In(80, counter) || !c.In(88, f.fence.value)) return c.Gap("a frame without its description");
+        f.fence.id = ~counter;
+        f.interval = std::clamp<u32>(interval >> 16, 1, 60);
+        if (!s_->images.count(f.image)) return Refuse(c, kInvalidHandle);
+        if (!release_) release_ = std::shared_ptr<u32>(new u32(s_->gpu->syncpoints.Allocate()), [g = s_->gpu](u32* id) { g->syncpoints.Free(*id); delete id; });
+        if (!*release_) return c.Gap("no free syncpoint for the display");
+        f.release = {*release_, s_->gpu->syncpoints.ReserveIncrements(*release_, 1)};
+        frames_.push_back(f);
+        Tick(c.kernel);
+        c.Out<u64>(0x7FFF);
+        c.Out<u32>(~f.release.id);
+        c.Out<u32>(0);
+        c.Out<u32>(f.release.value);
+        c.Out<u32>(0);
+        return kReplied;
+    }
+    void Refresh(kernel::Kernel& k) {
+        ++refreshes_;
+        if (frames_.empty() || refreshes_ < hold_until_ || !s_->gpu->syncpoints.FenceReached(frames_.front().fence)) return;
+        const Frame f = frames_.front();
+        frames_.pop_front();
+        hold_until_ = refreshes_ + f.interval;
+        if (f.recorder & 15) shown_[((f.recorder & 15) - 1) % 7] = k.Ticks() / 384 * 625;
+        const auto image = s_->images.find(f.image);
+        const NativeMemory* m = nullptr;
+        if (image != s_->images.end()) if (const auto it = s_->memories.find(image->second.memory); it != s_->memories.end()) m = &it->second;
+        PresentedFrame p;
+        u64 at = 0;
+        if (m) {
+            const auto& w = image->second.preference; // [2] width - 1, height - 1; [4] log2 of a block's rows; [5] pitch in 64 bytes; [6] format
+            at = m->address;
+            p.frame = refreshes_;
+            p.layer = 1;
+            p.width = (w[2] & 0xFFFF) + 1;
+            p.height = (w[2] >> 16) + 1;
+            const u32 bytes = w[6] == 5 ? 8 : 4, rows = w[4] <= 8 ? w[4] : 7;
+            p.pitch = w[5] && w[5] <= 4096 ? w[5] * 64 : (p.width * bytes + 63) & ~63u;
+            p.stride = p.pitch / bytes;
+            p.format = w[6] == 4 ? kRgb10A2 : w[6] == 5 ? kRgba16F : 1;
+            p.layout = 3;
+            p.block_height_log2 = rows > 3 ? rows - 3 : 0;
+            p.size = u64{p.pitch} * ((p.height + (1u << rows) - 1) >> rows << rows);
+            if (f.size && (f.size & 0xFFFF) < p.width && (f.size >> 16) < p.height) { p.crop[2] = static_cast<i32>((f.size & 0xFFFF) + 1); p.crop[3] = static_cast<i32>((f.size >> 16) + 1); }
+            p.swap_interval = f.interval;
+        }
+        s_->gpu->Do([g = s_->gpu, cfg = s_->cfg, p, at, id = f.release.id]() mutable {
+            u64 base = 0;
+            if (const auto* map = p.size ? g->Unified().Find(at, &base) : nullptr; map && cfg->present) {
+                p.memory = map->memory;
+                p.address = map->cpu_addr + (at - base);
+                cfg->present(p);
+            }
+            g->syncpoints.Increment(id); // the picture has been taken: the buffer is free
+        });
+    }
+    void Tick(kernel::Kernel& kernel) {
+        if (ticking_) return;
+        ticking_ = true;
+        const u32 percent = std::clamp(s_->cfg->speed_percent, 10u, 1000u);
+        kernel.AddHostTimer(19'200'000ull / 60 * 100 / percent, [w = weak_from_this(), this, k = &kernel] {
+            const auto alive = w.lock();
+            if (!alive) return;
+            for (u32 i = 0; i < kSlots; ++i) if (vsync_[i]) k->SignalEvent(*events_[i]);
+            Refresh(*k);
+        });
+    }
+    static constexpr u32 kRgb10A2 = 0x2B, kRgba16F = 0x16; // (HAL_PIXEL_FORMAT_RGBA_1010102, _RGBA_FP16)
+    std::deque<Frame> frames_;
+    std::shared_ptr<u32> release_;
+    std::array<u64, 7> shown_{};
+    u64 refreshes_ = 0, hold_until_ = 0;
     HandlerStatus Native(CmifContext& c) {
         u32 n = 0;
         if (!c.In(0, n) || n >= kSlots) return c.Gap("a display event with number " + std::to_string(n));
         if (!used_[n]) used_[n] = vsync_[n] = true; // (until it is bound to something, at every refresh)
-        if (!ticking_) {
-            ticking_ = true;
-            const u32 percent = std::clamp(s_->cfg->speed_percent, 10u, 1000u);
-            c.kernel.AddHostTimer(19'200'000ull / 60 * 100 / percent, [w = weak_from_this(), this, k = &c.kernel] {
-                const auto alive = w.lock();
-                if (!alive) return;
-                for (u32 i = 0; i < kSlots; ++i) if (vsync_[i]) k->SignalEvent(*events_[i]);
-            });
-        }
+        Tick(c.kernel);
         c.out_copy.push_back(events_[n]);
         return kReplied;
     }

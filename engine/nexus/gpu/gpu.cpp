@@ -134,7 +134,66 @@ void AddressSpace::Split(u64 at) {
     mappings_.emplace(at, std::move(rest));
 }
 
+void AddressSpace::MapOver(u64 gpu_addr, u64 size, std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u32 kind) {
+    if (!size) return;
+    if (observer_) observer_->BeforeAccess(*this, gpu_addr, size);
+    Split(gpu_addr);
+    Split(gpu_addr + size);
+    mappings_.erase(mappings_.lower_bound(gpu_addr), mappings_.lower_bound(gpu_addr + size));
+    if (memory) mappings_[gpu_addr] = {size, std::move(memory), cpu_addr, kind, size};
+    generation_ = NextMapGeneration();
+}
+
+void AddressSpace::SetSparse(u64 gpu_addr, u64 size, bool on) {
+    if (on) sparse_[gpu_addr] = size; else sparse_.erase(gpu_addr);
+    generation_ = NextMapGeneration();
+}
+
+void AddressSpace::CopyTo(AddressSpace& o) const {
+    for (const auto& [at, m] : mappings_) o.MapOver(at, m.size, m.memory, m.cpu_addr, m.kind);
+    for (const auto& [at, n] : sparse_) o.SetSparse(at, n, true);
+}
+
+void Gpu::MapUnified(u64 gpu_addr, u64 size, std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u32 kind) {
+    Do([this, gpu_addr, size, memory = std::move(memory), cpu_addr, kind] {
+        unified_->MapOver(gpu_addr, size, memory, cpu_addr, kind);
+        for (const auto& w : unified_spaces_) if (const auto as = w.lock()) as->MapOver(gpu_addr, size, memory, cpu_addr, kind);
+    });
+}
+void Gpu::UnmapUnified(std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u64 size) {
+    Do([this, memory = std::move(memory), cpu_addr, size] {
+        std::vector<std::pair<u64, u64>> gone;
+        for (const auto& [at, m] : unified_->mappings()) {
+            if (m.memory != memory || m.cpu_addr >= cpu_addr + size || m.cpu_addr + m.size <= cpu_addr) continue;
+            const u64 from = std::max(m.cpu_addr, cpu_addr), to = std::min(m.cpu_addr + m.size, cpu_addr + size);
+            gone.emplace_back(at + (from - m.cpu_addr), to - from);
+        }
+        for (const auto& [at, n] : gone) {
+            unified_->MapOver(at, n, nullptr, 0, 0);
+            for (const auto& w : unified_spaces_) if (const auto as = w.lock()) as->MapOver(at, n, nullptr, 0, 0);
+        }
+    });
+}
+void Gpu::SparseUnified(u64 gpu_addr, u64 size, bool on) {
+    Do([this, gpu_addr, size, on] {
+        unified_->SetSparse(gpu_addr, size, on);
+        for (const auto& w : unified_spaces_) if (const auto as = w.lock()) as->SetSparse(gpu_addr, size, on);
+    });
+}
+void Gpu::AddUnifiedSpace(const std::shared_ptr<AddressSpace>& as) {
+    Do([this, as] {
+        std::erase_if(unified_spaces_, [](const auto& w) { return w.expired(); });
+        unified_->CopyTo(*as);
+        unified_spaces_.push_back(as);
+    });
+}
+
 u64 AddressSpace::HoleEnd(u64 gpu_addr) const {
+    if (auto s = sparse_.upper_bound(gpu_addr); s != sparse_.begin() && gpu_addr - (--s)->first < s->second) {
+        u64 end = s->first + s->second;
+        if (const auto m = mappings_.upper_bound(gpu_addr); m != mappings_.end()) end = std::min(end, m->first);
+        return end;
+    }
     auto r = reservations_.upper_bound(gpu_addr);
     if (r == reservations_.begin()) return 0;
     --r;
