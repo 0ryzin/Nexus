@@ -3,14 +3,14 @@
 # the same capabilities (NEXUS does not verify the signature, which is zero) and an ACI0 with
 # ThreadInfo, EnableSystemCalls and HandleTableSize kernel capability descriptors and the given
 # service access list. Original NEXUS tool.
-#   mknpdm.py <out.npdm> [--32] [--svcs 0x01-0x7f] [--priority 44] [--core 0] [--stack 0x100000] [--services sm:,csrng]
+#   mknpdm.py <out.npdm> [--32] [--svcs 0x01-0x80] [--priority 44] [--core 0] [--stack 0x100000] [--services sm:,csrng]
 import argparse, struct
 
 ap = argparse.ArgumentParser()
 ap.add_argument("out")
 ap.add_argument("--32", dest="is32", action="store_true")
 ap.add_argument("--space", type=int, default=-1) # 1: 36 bits, 2: 32 bits without the alias region (default: 39 or 32 bits)
-ap.add_argument("--svcs", default="0x01-0x7f")
+ap.add_argument("--svcs", default="0x01-0x80")
 ap.add_argument("--priority", type=int, default=44)
 ap.add_argument("--core", type=int, default=0)
 ap.add_argument("--stack", type=lambda v: int(v, 0), default=0x100000)
@@ -25,7 +25,7 @@ for part in a.svcs.split(","):
     svcs.update(range(int(lo, 0), int(hi or lo, 0) + 1))
 kc = []
 kc.append(0b0111 | (63 << 4) | (24 << 10) | (0 << 16) | ((5 if a.program_id >> 56 == 4 else 3) << 24))  # ThreadInfo: priorities 24..63, cores 0..3 (Switch 2: 0..5)
-for index in range(6):
+for index in range(8):
     mask = sum(1 << (s - 24 * index) for s in svcs if 24 * index <= s < 24 * index + 24)
     if mask: kc.append(0b01111 | (mask << 5) | (index << 29))
 kc.append(0x7FFF | (256 << 16))  # HandleTableSize 256

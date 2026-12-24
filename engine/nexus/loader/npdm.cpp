@@ -58,7 +58,7 @@ std::string ParseNpdm(std::span<const u8> f, Npdm& out) {
         case 4: { // EnableSystemCalls: 24 SVC bits per index
             const u32 mask = (d >> 5) & 0xFFFFFF, index = d >> 29;
             for (u32 b = 0; b < 24; ++b)
-                if ((mask >> b) & 1 && index * 24 + b < 128) out.svcs.set(index * 24 + b);
+                if ((mask >> b) & 1) out.svcs.set(index * 24 + b);
             break;
         }
         case 6: i += 4; break; // MemoryMap: a pair of entries (not used by NEXUS yet)

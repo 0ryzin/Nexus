@@ -103,6 +103,18 @@ int nx_main(Handle main_thread) {
     const Result m = svcMapPhysicalMemory(at, 0x200000);
     if (!m) *(volatile u64*)(at + 0x1FFFF8) = 5;
     CHECK(m == 0 && *(volatile u64*)(at + 0x1FFFF8) == 5, "memory in that region", m, at);
+    { // memory for the graphics chip (0x20), part of it uncached (8) as well
+        MemoryInfo i, i2;
+        u32 page;
+        Result r = svcSetMemoryAttribute(at + 0x1000, 0x1000, 8, 8);
+        r |= svcSetGpuMemoryAttribute(at, 0x4000, 0x20, 0x20);
+        svcQueryMemory(&i, &page, at);
+        svcQueryMemory(&i2, &page, at + 0x1000);
+        CHECK(!r && i.attr == 0x20 && i2.attr == 0x28 && svcSetGpuMemoryAttribute(at, 0x4000, 0x21, 1) == 0xE801, "memory that the graphics chip may use", i.attr, i2.attr);
+        r = svcSetGpuMemoryAttribute(at, 0x4000, 0x20, 0);
+        svcQueryMemory(&i2, &page, at + 0x1000);
+        CHECK(!r && i2.attr == 8 && svcSetMemoryAttribute(at + 0x1000, 0x1000, 8, 0) == 0, "and no longer", r, i2.attr);
+    }
 
     u64 t0, t1;
     const u64 s0 = svcGetSystemTick();

@@ -27,7 +27,7 @@ struct Npdm {
     // kernel capabilities (ACI0)
     bool has_thread_info = false;
     u8 lowest_priority = 63, highest_priority = 0, min_core = 0, max_core = 3;
-    std::bitset<128> svcs;
+    std::bitset<192> svcs;
     u32 handle_table_size = 0; // 0: not given
     u8 program_type = 0;       // 0 system, 1 application, 2 applet
     u16 kernel_major = 0, kernel_minor = 0;

@@ -399,13 +399,34 @@ struct SvcImpl {
         if (size == 0 || (size & mem::kPageMask)) return Done(c, result::InvalidSize);
         if ((mask | value) != mask || (mask & ~0x18u)) return Done(c, result::InvalidCombination);
         if ((mask & 0x10) != (value & 0x10)) return Done(c, result::InvalidCombination); // (a lock stays)
-        mem::RegionInfo r;
-        if (!RangeState(p, addr, size, r) || !r.mapped || ((mask & memstate::AttrUncached) && !(memstate::StateOf(r.tag) & memstate::FlagCanChangeAttribute)) ||
-            ((mask & memstate::AttrPermissionLocked) && memstate::StateOf(r.tag) != memstate::CodeData && memstate::StateOf(r.tag) != memstate::AliasCodeData) ||
-            (memstate::AttrOf(r.tag) & ~(memstate::AttrUncached | memstate::AttrPermissionLocked)))
-            return Done(c, result::InvalidCurrentMemory);
-        // (NEXUS's memory is coherent with every device, so the attribute is only remembered)
-        p.memory->Retag(addr, size, memstate::TagOf(memstate::StateOf(r.tag), (memstate::AttrOf(r.tag) & ~mask) | value));
+        return Attribute(c, p, addr, size, mask, value);
+    }
+    // The Switch 2: memory that its graphics chip may use (facts from Lichii, svc.cpp). Only remembered, as above.
+    SvcStatus SetGpuMemoryAttribute(SvcCall& c) {
+        const u64 addr = c.X(0), size = c.X(1);
+        const u32 mask = c.W(2), value = c.W(3);
+        Process& p = P(c);
+        if (!p.switch2) return SvcStatus::NotImplemented;
+        if (addr & mem::kPageMask) return Done(c, result::InvalidAddress);
+        if (size == 0 || (size & mem::kPageMask)) return Done(c, result::InvalidSize);
+        if ((value & ~mask) || (mask & ~memstate::AttrGpuAccessible)) return Done(c, result::InvalidCombination);
+        return Attribute(c, p, addr, size, mask, value);
+    }
+    SvcStatus Attribute(SvcCall& c, Process& p, u64 addr, u64 size, u32 mask, u32 value) {
+        if (addr + size <= addr || addr + size > p.memory->limit()) return Done(c, result::InvalidCurrentMemory);
+        for (int turn = 0; turn < 2; ++turn) // all of it is looked at before any of it is changed; the parts may have different attributes
+            for (u64 at = addr; at < addr + size;) {
+                const mem::RegionInfo r = p.memory->QueryRegion(at);
+                const u64 end = std::min(r.base + r.size, addr + size);
+                const u32 state = memstate::StateOf(r.tag), attr = memstate::AttrOf(r.tag);
+                // (NEXUS's memory is coherent with every device, so the attribute is only remembered)
+                if (turn) p.memory->Retag(at, end - at, memstate::TagOf(state, (attr & ~mask) | value));
+                else if (!r.mapped || end <= at || ((mask & (memstate::AttrUncached | memstate::AttrGpuAccessible)) && !(state & memstate::FlagCanChangeAttribute)) ||
+                         ((mask & memstate::AttrPermissionLocked) && state != memstate::CodeData && state != memstate::AliasCodeData) ||
+                         (attr & ~(memstate::AttrUncached | memstate::AttrPermissionLocked | memstate::AttrGpuAccessible)))
+                    return Done(c, result::InvalidCurrentMemory);
+                at = end;
+            }
         return Done(c, result::Success);
     }
     // Memory of the program (for those that have a system resource), at addresses it chooses in the alias region. Pages
@@ -942,6 +963,7 @@ void RegisterSvcs(Kernel& k, SvcTable& t) {
     reg(0x02, &SvcImpl::SetMemoryPermission);
     reg(0x03, &SvcImpl::SetMemoryAttribute);
     reg(0x04, &SvcImpl::MapMemory);
+    reg(0x80, &SvcImpl::SetGpuMemoryAttribute);
     reg(0x05, &SvcImpl::UnmapMemory);
     reg(0x06, &SvcImpl::QueryMemory);
     t.Register(0x07, [](SvcCall&) { return SvcStatus::ExitProcess; });

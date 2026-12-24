@@ -60,7 +60,7 @@ using SvcHandler = std::function<SvcStatus(SvcCall&)>;
 
 class SvcTable {
 public:
-    static constexpr u32 kCount = 0x80; // SVC numbers 0x00..0x7F (the SVC immediate is 16 bits; higher are invalid)
+    static constexpr u32 kCount = 0xC0; // SVC numbers 0x00..0xBF: what a program's capabilities can name (8 times 24); the first console has 0x80 of them
     void Register(u32 id, SvcHandler h);
     bool IsRegistered(u32 id) const { return id < kCount && static_cast<bool>(handlers_[id]); }
     SvcStatus Dispatch(SvcCall& call) const;

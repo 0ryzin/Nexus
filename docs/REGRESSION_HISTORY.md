@@ -1259,6 +1259,11 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 12 showed** (24 Dec 2026). *Ocarina of Time* gets through its start and the graphics system's; it stopped at svc 0x80, SetGpuMemoryAttribute, because the
+  program's list of allowed calls was read for the first console's 128 numbers only, and the call was missing. **Fixed** (`loader/npdm.cpp`, `kernel/svc_impl.cpp`; `guest_switch2`). Attributes can
+  now be set over parts that differ, as the console allows. *Final Fantasy Resonance* shows 70 (black) pictures; then its main thread stays in a loop of five cache lines of the SDK and calls
+  nothing. **The cause is not known.** The report now names functions by what the modules export, lists each kind of request once with its time, tells refused system calls, and looks at a thread that calls nothing for 3 s: its
+  instructions are noted, and after 8 s the interpreter runs it for a while, should the recompiler be what keeps it there ("loop:").
 - **What test build 11 showed** (24 Dec 2026). *Ocarina of Time*: the noted instructions ("steps:") show a mutex in the new heap that is tried 170 times and never
   taken; the function that names its owner reads a word of the thread's local region and gets 0. The console's newer kernels leave the thread's own
   handle there, at 0x110 (Lichii: `k_process.cpp`, `svc_thread.cpp`), and the Switch 2's SDK relies on it. **Fixed** in `Kernel::CreateThread`; also the thread's processor

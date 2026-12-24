@@ -123,8 +123,8 @@ cpu::HaltInfo Kernel::NoteSteps(Thread& t, cpu::Interpreter& cpu) {
     if (t.steps.empty()) t.steps.resize(Thread::kSteps);
     cpu::State& s = cpu.state();
     cpu::HaltInfo h;
-    u64 old[32];
-    const auto registers = [&](u64* to) { std::copy(s.x, s.x + 31, to); to[31] = s.sp; };
+    u64 old[64];
+    const auto registers = [&](u64* to) { std::copy(s.x, s.x + 31, to); to[31] = s.sp; for (int r = 0; r < 32; ++r) to[32 + r] = s.vreg[r][0]; };
     registers(old);
     i64 count = 0;
     while (t.steps_left && h.reason == cpu::Halt::None) {
@@ -133,9 +133,9 @@ cpu::HaltInfo Kernel::NoteSteps(Thread& t, cpu::Interpreter& cpu) {
         Thread::Step& note = t.steps[t.stepped++ % Thread::kSteps];
         note = {s.pc, {}, {0xFF, 0xFF}, 0};
         h = cpu.Step();
-        u64 now[32];
+        u64 now[64];
         registers(now);
-        for (u8 r = 0; r < 32; ++r) if (now[r] != old[r]) { const int at = note.reg[0] != 0xFF; note.reg[at] = r; note.value[at] = old[r] = now[r]; }
+        for (u8 r = 0; r < 64; ++r) if (now[r] != old[r]) { const int at = note.reg[0] != 0xFF; note.reg[at] = r; note.value[at] = old[r] = now[r]; }
         note.flags = static_cast<u8>(s.n << 3 | s.z << 2 | s.c << 1 | s.v);
     }
     steps_budget_.fetch_sub(count, std::memory_order_relaxed);
@@ -229,6 +229,16 @@ void Kernel::CoreMain(u32 index, u64 max_instructions) {
         const u64 ran = Ticks() - started, cycles = TicksToCycles(ran);
         t->turn_ticks += ran;
         t->cpu_ticks += ran;
+        t->quiet_ticks += ran;
+        if (t->tell_steps && !t->steps_left) {
+            t->tell_steps = false;
+            Trace("loop: thread " + std::to_string(t->thread_id) + " has run for " + std::to_string(t->quiet_ticks / 19'200'000) + " s without a call of the kernel, in " + NamesOf(*p, t->context, *p->memory));
+            TraceSteps(*t, 3000);
+        } else if (on_trace && p->note_steps && !t->context.aarch32 && t->quiet_told < 2 && t->quiet_ticks > (t->quiet_told ? u64{8} : u64{3}) * 19'200'000) {
+            // What does it do? Then for a while with the interpreter alone, should it be the recompiler that keeps it there.
+            t->steps_left = t->quiet_told++ ? 40'000'000 : 4'000;
+            t->tell_steps = true;
+        }
         t->cpu_cycles += cycles;
         busy_cycles_[index] += cycles;
         result_.instructions += n;

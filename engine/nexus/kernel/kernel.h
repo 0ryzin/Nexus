@@ -139,6 +139,8 @@ public:
     // What led to the end of a program that gives up (svcBreak): the last system calls with their arguments and results, and text that its
     // registers and stack point to, such as the condition that did not hold. Told as trace lines.
     void DescribeBreak(const cpu::State& s, GuestMemory& memory, const Thread* t);
+    void TraceSteps(const Thread& t, u64 most);
+    static std::string NamesOf(const Process& p, const cpu::State& s, GuestMemory& memory); // of the functions it is in, from the innermost
     void Trace(std::string_view s) { if (on_trace) on_trace(s); }
     // Something that did not work as on the console, though the program goes on.
     std::function<void(std::string_view)> on_notice;
@@ -158,6 +160,7 @@ public:
 private:
     struct SvcNote { u64 thread = 0, ticks = 0, in[4] = {}, x0 = 0, x1 = 0; u32 id = 0, times = 0; bool done = false; };
     std::array<SvcNote, 256> svc_notes_{}; // the last calls
+    u32 svc_refusals_ = 0; // told so far
     std::atomic<i64> steps_budget_{20'000'000}; // instructions noted one by one (Thread::steps), over the whole run
     cpu::HaltInfo NoteSteps(Thread& t, cpu::Interpreter& cpu);
     size_t svc_noted_ = 0;

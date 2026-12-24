@@ -10,17 +10,19 @@ void Trail::Clear() {
     std::lock_guard<std::mutex> g(m_);
     pinned_.clear();
     last_.clear();
+    seen_.clear();
     start_ = std::chrono::steady_clock::now();
 }
 
 void Trail::Add(std::string_view s) {
-    if (s.size() > 400) s = s.substr(0, 400);
+    if (s.size() > 1600) s = s.substr(0, 1600);
     std::lock_guard<std::mutex> g(m_);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start_).count();
     if (!last_.empty() && last_.back().text == s) { ++last_.back().times; return; }
     const size_t arrow = s.rfind(" -> 0x");
     const bool failed = arrow != std::string_view::npos && s.substr(arrow) != " -> 0x0";
-    if ((failed || s.rfind("ipc:", 0) != 0) && pinned_.size() < kPinned) pinned_.push_back({ms, std::string(s)});
+    const bool first = s.rfind("ipc:", 0) == 0 && seen_.size() < 1000 && seen_.insert(std::string(s)).second; // (each kind of request once)
+    if ((failed || first || s.rfind("ipc:", 0) != 0) && pinned_.size() < kPinned) pinned_.push_back({ms, std::string(s)});
     last_.push_back({ms, std::string(s)});
     if (last_.size() > kLast) last_.pop_front();
 }

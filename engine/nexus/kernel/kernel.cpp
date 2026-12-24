@@ -487,7 +487,12 @@ void Kernel::HandleExit(const std::shared_ptr<Thread>& t, Process& p, const Gues
             ++note->times;
             note->ticks = Ticks();
         }
+        t->quiet_ticks = 0;
+        const std::array<u64, 4> given{t->context.x[0], t->context.x[1], t->context.x[2], t->context.x[3]};
         const SvcStatus st = svcs_.Dispatch(call);
+        // (0xEA01 and 0xEC01: a wait that ended without what it waited for)
+        if (const u32 r = static_cast<u32>(t->context.x[0]); on_trace && st == SvcStatus::Done && r && id != 0x10 && id != 0x1E && id != 0x1D && r != 0xEA01 && r != 0xEC01 && svc_refusals_ < 200)
+            ++svc_refusals_, Trace("svc: thread " + std::to_string(t->thread_id) + ": " + SvcName(id) + "(" + Hex(given[0]) + ", " + Hex(given[1]) + ", " + Hex(given[2]) + ", " + Hex(given[3]) + ") -> " + Hex(r));
         if (note) { note->done = st == SvcStatus::Done; note->x0 = t->context.x[0]; note->x1 = t->context.x[1]; }
         if (a32) Svc32Leave(id, t->context, saved);
         // (what follows a new heap decides whether a Switch 2 program starts at all; otherwise a little after each call)
@@ -548,6 +553,7 @@ std::vector<std::string> Kernel::DescribeThreads() const {
             if (!t || t->state == ThreadState::Terminated) continue;
             out.push_back("thread " + std::to_string(t->thread_id) + " " + states[static_cast<unsigned>(t->state)] + (t->state == ThreadState::Waiting ? waits[static_cast<unsigned>(t->wait.kind)] : "") +
                           (t->paused ? ", paused" : "") + ", priority " + std::to_string(t->priority) + ", core " + std::to_string(t->ideal_core) + ", pc " + Hex(t->context.pc) + CallersOf(t->context, *p->memory));
+            if (const std::string names = NamesOf(*p, t->context, *p->memory); !names.empty()) out.back() += "\n    in " + names;
         }
     return out;
 }
@@ -560,6 +566,43 @@ std::string Kernel::CallersOf(const cpu::State& s, GuestMemory& memory) {
     for (int k = 0; k < 12 && at && !(at & 7) && memory.Read(at, frame, sizeof frame, Access::Read) == MemFault::None; ++k) {
         if (frame[1] && frame[1] != last) out += " " + Hex(last = frame[1]);
         if (frame[0] <= at) break; // (the stack grows down)
+        at = frame[0];
+    }
+    return out;
+}
+
+// The last instructions: address, then the register that changed and its value, then the flags if they did.
+void Kernel::TraceSteps(const Thread& t, u64 most) {
+    if (!t.stepped) return;
+    const u64 count = std::min<u64>({t.stepped, Thread::kSteps, most});
+    std::string line;
+    u8 flags = 0xFF;
+    for (u64 k = t.stepped - count; k < t.stepped; ++k) {
+        const Thread::Step& e = t.steps[k % Thread::kSteps];
+        line += " " + Hex(e.pc).substr(2);
+        for (int i = 0; i < 2; ++i) if (e.reg[i] != 0xFF) line += (e.reg[i] == 31 ? std::string(":sp=") : e.reg[i] >= 32 ? ":d" + std::to_string(e.reg[i] - 32) + "=" : ":x" + std::to_string(e.reg[i]) + "=") + Hex(e.value[i]).substr(2);
+        if (e.flags != flags) line += ":f" + std::to_string(flags = e.flags);
+        if (line.size() > 350) { Trace("steps:" + line); line.clear(); }
+    }
+    if (!line.empty()) Trace("steps:" + line);
+    Trace("steps: " + std::to_string(t.stepped) + " noted in all" + (t.steps_left ? "" : "; the last ones before the end are not among them"));
+}
+
+std::string Kernel::NamesOf(const Process& p, const cpu::State& s, GuestMemory& memory) {
+    if (p.symbols.empty() || s.aarch32) return "";
+    std::string out;
+    const auto name = [&](u64 at) {
+        auto it = std::upper_bound(p.symbols.begin(), p.symbols.end(), at, [](u64 v, const auto& e) { return v < e.first; });
+        out += out.empty() ? "" : " < ";
+        if (it == p.symbols.begin() || at - (--it)->first > 0x8000) out += "?";
+        else out += it->second.substr(0, 120) + "+" + Hex(at - it->first);
+    };
+    name(s.pc);
+    u64 frame[2], at = s.x[29], last = 0;
+    if (s.x[30]) name(last = s.x[30]);
+    for (int k = 0; k < 12 && at && !(at & 7) && memory.Read(at, frame, sizeof frame, Access::Read) == MemFault::None; ++k) {
+        if (frame[1] && frame[1] != last) name(last = frame[1]);
+        if (frame[0] <= at) break;
         at = frame[0];
     }
     return out;
@@ -582,20 +625,7 @@ void Kernel::DescribeBreak(const cpu::State& s, GuestMemory& memory, const Threa
     std::string regs = "registers at the end:";
     for (int k = 0; k < 31; ++k) regs += " " + Hex(s.x[k]);
     Trace(regs);
-    if (t && t->stepped) { // the last instructions: address, then the register that changed and its value, then the flags if they did
-        const u64 count = std::min<u64>(t->stepped, Thread::kSteps);
-        std::string line;
-        u8 flags = 0xFF;
-        for (u64 k = t->stepped - count; k < t->stepped; ++k) {
-            const Thread::Step& e = t->steps[k % Thread::kSteps];
-            line += " " + Hex(e.pc).substr(2);
-            for (int i = 0; i < 2; ++i) if (e.reg[i] != 0xFF) line += (e.reg[i] == 31 ? std::string(":sp=") : ":x" + std::to_string(e.reg[i]) + "=") + Hex(e.value[i]).substr(2);
-            if (e.flags != flags) line += ":f" + std::to_string(flags = e.flags);
-            if (line.size() > 350) { Trace("steps:" + line); line.clear(); }
-        }
-        if (!line.empty()) Trace("steps:" + line);
-        Trace("steps: " + std::to_string(t->stepped) + " noted in all" + (t->steps_left ? "" : "; the last ones before the end are not among them"));
-    }
+    if (t) TraceSteps(*t, Thread::kSteps);
     std::string stack = "stack at the end:";
     for (u64 k = 0; k < 160; ++k) {
         u64 v = 0;

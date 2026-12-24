@@ -42,7 +42,8 @@ constexpr u32 FlagCanCodeMemory = 1u << 25;
 
 // MemoryAttribute bits
 constexpr u32 AttrLocked = 1u << 0;
-constexpr u32 AttrIpcLocked = 1u << 1;
+constexpr u32 AttrIpcLocked = 1u << 1; // (never set here: its place in the tag has the next one)
+constexpr u32 AttrGpuAccessible = 1u << 5; // (Switch 2, svc 0x80)
 constexpr u32 AttrDeviceShared = 1u << 2;
 constexpr u32 AttrUncached = 1u << 3;
 constexpr u32 AttrPermissionLocked = 1u << 4;
@@ -50,9 +51,9 @@ constexpr u32 AttrPermissionLocked = 1u << 4;
 // MemoryPermission bits (guest encoding: R 1, W 2, X 4; the same as mem::Perm)
 constexpr u32 PermDontCare = 1u << 28;
 
-constexpr u32 TagOf(u32 state, u32 attr) { return (state & 0x07FFFFFF) | ((attr & 0x10) << 23) | ((attr & 0xF) << 28); }
+constexpr u32 TagOf(u32 state, u32 attr) { return (state & 0x07FFFFFF) | ((attr & 0x10) << 23) | ((attr & 0xD) << 28) | ((attr & 0x20) << 24); }
 constexpr u32 StateOf(u32 tag) { return tag & 0x07FFFFFF; }
-constexpr u32 AttrOf(u32 tag) { return tag >> 28 | ((tag >> 23) & 0x10); }
+constexpr u32 AttrOf(u32 tag) { return (tag >> 28 & 0xD) | ((tag >> 23) & 0x10) | ((tag >> 24) & 0x20); }
 
 // arch::MemoryInfo as svcQueryMemory writes it (0x28 bytes).
 struct MemoryInfo {

@@ -55,6 +55,7 @@ Result svcWaitForAddress(u32* addr, u32 type, s32 value, s64 timeout);
 Result svcSignalToAddress(u32* addr, u32 type, s32 value, s32 count);
 Result svcCreateEvent(Handle* writable, Handle* readable);
 Result svcSetMemoryAttribute(uptr addr, uptr size, u32 mask, u32 value);
+Result svcSetGpuMemoryAttribute(u64 addr, u64 size, u32 mask, u32 value); // (Switch 2)
 Result svcMapPhysicalMemory(uptr addr, uptr size);
 Result svcUnmapPhysicalMemory(uptr addr, uptr size);
 Result svcGetResourceLimitLimitValue(u64* out, Handle limit, u32 which);

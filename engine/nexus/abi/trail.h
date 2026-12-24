@@ -4,6 +4,7 @@
 #include <chrono>
 #include <deque>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -19,7 +20,7 @@ public:
     void Add(std::string_view line); // from any thread
     // The lines that are kept for the whole session (loading, threads, failures), then the last ones of all.
     std::string Text(std::string_view head, const std::vector<std::string>& threads) const;
-    static constexpr size_t kPinned = 1500, kLast = 4000;
+    static constexpr size_t kPinned = 5000, kLast = 4000;
 
 private:
     struct Line { double ms; std::string text; unsigned times = 1; };
@@ -27,6 +28,7 @@ private:
     mutable std::mutex m_;
     std::vector<Line> pinned_;
     std::deque<Line> last_;
+    std::set<std::string> seen_;
     std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
 };
 

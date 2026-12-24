@@ -151,7 +151,7 @@ static void TestSvcNames() {
           !std::strcmp(SvcName(0x70), "CreatePort") && !std::strcmp(SvcName(0x7F), "CallSecureMonitor") &&
           !std::strcmp(SvcName(0x200), ""),
           "svc names");
-    CHECK(named == 128 - 6, "named svc count %d", named); // unassigned in the table: 0x00 0x38 0x3B 0x3E 0x3F 0x6E
+    CHECK(named == 128 - 6 + 1, "named svc count %d", named); // 0x80 is the Switch 2's; unassigned in the table: 0x00 0x38 0x3B 0x3E 0x3F 0x6E
 }
 
 // Runs the guest program through RunSlice + SvcTable exactly as a core runner would.

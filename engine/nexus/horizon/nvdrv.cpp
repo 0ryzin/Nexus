@@ -1083,6 +1083,7 @@ private:
     void Note(kernel::Kernel& k, const Device& d, const Io& io, const std::vector<u8>& asked, u32 err) {
         const u32 key = (io.type << 8) | io.nr;
         u32& times = noted_[{d.Path(), key}];
+        if (err == NvTimeout) return; // (the answer to a wait that has begun)
         if (err == NvSuccess ? times >= 24 : refused_ >= 200) return;
         ++(err == NvSuccess ? times : refused_);
         const auto words = [](const std::vector<u8>& v) {

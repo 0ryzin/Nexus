@@ -95,6 +95,7 @@ public:
     static kernel::Layout DefaultLayout36();
 
 private:
+    static void ReadSymbols(kernel::Process& p, u64 base, u64 size);
     std::string LoadModules(const std::map<std::string, std::vector<u8>>& files, const loader::Npdm& npdm, const std::string& name);
     std::string HomebrewEnvironment(kernel::Thread& t, kernel::Handle main_thread, u64 at, std::span<const u8> file, const std::string& name);
     std::string StartMainThread(u64 entry, u64 stack_size, i32 priority, i32 core);

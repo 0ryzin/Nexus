@@ -33,6 +33,7 @@ svcQueryMemory:
     str     w1, [x2]
     ret
 SVC_PLAIN svcExitProcess, 0x07
+SVC_PLAIN svcSetGpuMemoryAttribute, 0x80
 SVC_OUT1  svcCreateThread, 0x08, "str w1,"
 SVC_PLAIN svcStartThread, 0x09
 SVC_PLAIN svcExitThread, 0x0A

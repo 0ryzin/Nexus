@@ -24,7 +24,7 @@ struct Capabilities {
     u64 core_mask = 0xF;
     i32 highest_priority = 0;  // numerically lowest allowed
     i32 lowest_priority = 63;
-    std::bitset<128> allowed_svcs; // an SVC outside this set is refused before dispatch
+    std::bitset<192> allowed_svcs; // an SVC outside this set is refused before dispatch
     u32 handle_table_size = HandleTable::kMaxCapacity;
     i32 default_core = 0;          // svcCreateThread core -2
 };
@@ -60,6 +60,7 @@ public:
     u64 CounterHz() const { return switch2 ? 31'250'000 : 19'200'000; }
     // The kernel counts in the Switch's 19.2 MHz ticks; what the program is shown (31.25 / 19.2 = 625 / 384)
     u64 GuestTicks(u64 t) const { return switch2 ? t / 384 * 625 + t % 384 * 625 / 384 : t; }
+    std::vector<std::pair<u64, std::string>> symbols; // the functions that the program's modules export, by address: names for the report
     bool note_steps = true; // keep the last instructions while it starts (Thread::steps)
     bool homebrew = false; // started without a game's metadata (NRO, single NSO)
     bool exit_requested = false; // set by a service (am's Exit): the process ends when the command returns

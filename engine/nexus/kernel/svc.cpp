@@ -48,7 +48,7 @@ const char* const kNames[SvcTable::kCount] = {
 };
 } // namespace
 
-const char* SvcName(u32 id) { return id < SvcTable::kCount ? kNames[id] : ""; }
+const char* SvcName(u32 id) { return id == 0x80 ? "SetGpuMemoryAttribute" : id < SvcTable::kCount && kNames[id] ? kNames[id] : ""; }
 
 void SvcTable::Register(u32 id, SvcHandler h) {
     if (id < kCount) handlers_[id] = std::move(h);

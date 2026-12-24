@@ -273,6 +273,35 @@ std::string Runtime::LoadNsoFile(const std::string& path, const std::string& nam
     return e;
 }
 
+// The names of the functions a module exports (switchbrew: NSO, MOD0; the ELF's dynamic section).
+void Runtime::ReadSymbols(kernel::Process& p, u64 base, u64 size) {
+    const auto word = [&](u64 at, auto& v) { return at + sizeof v <= size && p.memory->Read(base + at, &v, sizeof v, Access::Read) == MemFault::None; };
+    u32 mod = 0, magic = 0;
+    i32 dynamic = 0;
+    if (!word(4, mod) || !word(mod, magic) || magic != 0x30444F4D || !word(u64{mod} + 4, dynamic)) return;
+    u64 symbols = 0, strings = 0, string_size = 0, hash = 0;
+    for (u64 at = mod + static_cast<i64>(dynamic), k = 0; k < 256; ++k, at += 16) {
+        u64 tag = 0, value = 0;
+        if (!word(at, tag) || !word(at + 8, value) || !tag) break;
+        (tag == 4 ? hash : tag == 5 ? strings : tag == 6 ? symbols : tag == 10 ? string_size : tag) = value;
+    }
+    u32 count = 0;
+    if (!symbols || !strings || !string_size || string_size > size) return;
+    if (hash) word(hash + 4, count);
+    if (!count && strings > symbols) count = static_cast<u32>((strings - symbols) / 24);
+    if (u64{count} * 24 > size) return;
+    std::vector<u8> table(u64{count} * 24), text(string_size);
+    if (!count || p.memory->Read(base + symbols, table.data(), table.size(), Access::Read) != MemFault::None || p.memory->Read(base + strings, text.data(), text.size(), Access::Read) != MemFault::None) return;
+    text.back() = 0;
+    for (u32 k = 0; k < count; ++k) {
+        u32 name = 0;
+        u64 value = 0;
+        std::memcpy(&name, &table[24 * size_t{k}], 4);
+        std::memcpy(&value, &table[24 * size_t{k} + 8], 8);
+        if ((table[24 * size_t{k} + 4] & 15) == 2 && value && value < size && name < text.size()) p.symbols.emplace_back(base + value, reinterpret_cast<const char*>(&text[name]));
+    }
+}
+
 std::string Runtime::LoadModules(const std::map<std::string, std::vector<u8>>& files, const loader::Npdm& npdm, const std::string& name) {
     kernel::Layout layout;
     switch (npdm.address_space) {
@@ -329,9 +358,11 @@ std::string Runtime::LoadModules(const std::map<std::string, std::vector<u8>>& f
             p.memory->Protect(at + r.off, r.size, r.perm);
         }
         k.Trace(std::string("loader: ") + mod + " loaded at " + Hex(at) + " (" + Hex(size) + " bytes)");
+        ReadSymbols(p, at, size);
         if (!entry) entry = at;
         at += size;
     }
+    std::sort(p.symbols.begin(), p.symbols.end());
     return StartMainThread(entry, npdm.main_stack_size, npdm.main_priority, npdm.main_core);
 }
 
