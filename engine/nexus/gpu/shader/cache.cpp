@@ -10,6 +10,7 @@
 
 #include <bit>
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 
@@ -280,9 +281,11 @@ std::shared_ptr<const CompiledShader> ShaderCache::Get(SpirvStage stage, const s
     StageInterface on_device = iface;
     on_device.gather_nudge = config_.gather_nudge;
     on_device.wide_lanes = config_.wide_lanes;
+    const auto from = std::chrono::steady_clock::now();
     auto compiled = std::make_shared<CompiledShader>(CompileGraphics(stage, guest, on_device, config_.denorm));
     compiled->cache_key = key;
     std::lock_guard<std::mutex> l(lock_);
+    stats_.compile_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
     entries_.emplace(key, compiled);
     return compiled;
 }

@@ -24,6 +24,7 @@ struct GameContent {
     std::vector<u8> control;                         // control.nacp ("" when missing)
     std::map<u64, fs::StoragePtr> programs;          // the RomFS of every program of the game by program id (null: none)
     std::map<u64, fs::StoragePtr> add_ons;           // RomFS images by title id
+    bool switch2 = false;                            // made for the Switch 2: not to be run here
     std::vector<std::string> notes;                  // files that could not be used, and why
 };
 

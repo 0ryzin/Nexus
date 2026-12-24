@@ -42,6 +42,23 @@ def focus(w):
 def key_down(name, down):
     vk = {"Return": 0x0D, "space": 0x20, "semicolon": 0xBA}.get(name) or ord(name.upper())
     U.keybd_event(vk, U.MapVirtualKeyW(vk, 0), 0 if down else 2, 0)
+def mouse_moved(dx, dy): U.mouse_event(1, dx, dy, 0, 0) # by so much, as the mouse itself reports it
+def mouse_free(): # the cursor may go anywhere on the screen
+    r = wt.RECT(); U.GetClipCursor(ctypes.byref(r))
+    return r.right - r.left >= U.GetSystemMetrics(0) and r.bottom - r.top >= U.GetSystemMetrics(1)
+_other = None
+def leave(): # another program comes to the front
+    global _other
+    if _other is None:
+        import subprocess
+        _other = subprocess.Popen(["notepad.exe"])
+        for _ in range(100):
+            time.sleep(0.1)
+            if U.FindWindowW("Notepad", None): break
+    U.FindWindowW.restype = ctypes.c_void_p
+    focus(U.FindWindowW("Notepad", None))
+def left_closed():
+    if _other: _other.kill()
 def grab(): # the screen: width, height, four bytes for each pixel (blue, green, red, -)
     w, h = U.GetSystemMetrics(0), U.GetSystemMetrics(1)
     dc = U.GetDC(None); m = G.CreateCompatibleDC(dc); b = G.CreateCompatibleBitmap(dc, w, h); G.SelectObject(m, b)

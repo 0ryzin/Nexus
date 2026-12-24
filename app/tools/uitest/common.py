@@ -1,7 +1,7 @@
 # What the end-to-end tests share on every system.
 import array, asyncio, hashlib, json, os, shutil, time
 
-BLUE, GREEN, YELLOW, BLACK = "2040c0", "20c040", "c0c020", "000000" # the guest program's colours (engine/nexus/guest/game_test.c)
+BLUE, GREEN, YELLOW, BLACK, VIOLET = "2040c0", "20c040", "c0c020", "000000", "c020c0" # the guest program's colours (engine/nexus/guest/game_test.c)
 
 async def until(f, s=10):
     end = time.time() + s

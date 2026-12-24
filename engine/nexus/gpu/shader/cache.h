@@ -99,7 +99,7 @@ public:
     bool Save(const std::string& path, std::string* error = nullptr) const;
     bool Load(const std::string& path, std::string* reason = nullptr, const std::function<void(u32 done, u32 total)>& progress = {});
 
-    struct Stats { u64 hits = 0, misses = 0, loaded = 0, rejected_files = 0, collisions = 0; };
+    struct Stats { u64 hits = 0, compile_ns = 0, misses = 0, loaded = 0, rejected_files = 0, collisions = 0; };
     Stats stats() const { std::lock_guard<std::mutex> l(lock_); return stats_; }
     size_t size() const { std::lock_guard<std::mutex> l(lock_); return entries_.size(); }
     const CacheConfig& config() const { return config_; }

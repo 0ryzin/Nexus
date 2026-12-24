@@ -75,6 +75,28 @@ async def main():
         check(await until(lambda: look() == GREEN), f"A ({a}) reaches the game ({look()})")
         key_down(a, False)
         check(await until(lambda: look() == BLUE), "and its release")
+        # the mouse turns the camera (the right stick) while the game has it; it is free while NEXUS is not in front, and
+        # the game takes it again when NEXUS comes back, without a click
+        async def turns(s=6):
+            seen = []
+            for k in range(int(s / 0.03)):
+                mouse_moved(14 if k // 10 % 2 else -14, 0)
+                await asyncio.sleep(0.03)
+                if k % 4 == 3:
+                    seen.append(look())
+                    if seen[-1] == VIOLET: return True
+            print("  seen:", *dict.fromkeys(seen))
+            return False
+        check(await turns(), "the mouse turns the camera")
+        check(not mouse_free(), "the game holds the mouse")
+        check(await until(lambda: look() == BLUE), "and the camera stops with it")
+        leave()
+        check(await until(mouse_free), "another program in front: the mouse is free")
+        focus(win)
+        check(await until(lambda: not mouse_free()), "NEXUS in front again: the game takes it back")
+        check(await turns(), "and it turns the camera again")
+        left_closed()
+        await until(lambda: look() == BLUE)
         await asyncio.sleep(1)
         heard = tone()
         check(heard[0] > 500 and abs(heard[1] - 1000) < 60, f"the game is heard: {heard[1]} Hz, loudest {heard[0]}")
@@ -91,6 +113,7 @@ async def main():
         pad_gone()
         H.api("/api/emulator/suspend", {"on": True})
         check(await until(lambda: look() not in (BLUE, GREEN)), f"NEXUS shows again over the paused game ({look()})")
+        check(await until(mouse_free), "and the mouse is free")
         await asyncio.sleep(0.5); shot("native-home-paused")
         H.api("/api/emulator/suspend", {"on": False})
         check(await until(lambda: look() == BLUE), "and the game after it")

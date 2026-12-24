@@ -107,8 +107,8 @@ std::string Presenter::Init() {
     f.vkGetPhysicalDeviceFormatProperties(dev_.physical(), VK_FORMAT_R8G8B8A8_UNORM, &fp);
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) return "the Vulkan device cannot blit from RGBA8 images";
     linear_ = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
-    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    if (VkResult r = f.vkCreateFence(d, &fi, nullptr, &acquired_); r) return std::string("vkCreateFence: ") + ResultName(r);
+    const VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    for (VkSemaphore& s : acquired_) if (VkResult r = f.vkCreateSemaphore(d, &si, nullptr, &s); r) return std::string("vkCreateSemaphore: ") + ResultName(r);
     return CreateSwapchain();
 }
 
@@ -164,6 +164,9 @@ std::string Presenter::CreateSwapchain() {
     swapchain_images_(dev_.device(), swapchain_, &n, nullptr);
     images_.resize(n);
     swapchain_images_(dev_.device(), swapchain_, &n, images_.data());
+    drawn_.assign(n, VK_NULL_HANDLE);
+    const VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    for (VkSemaphore& s : drawn_) if (VkResult r = f.vkCreateSemaphore(dev_.device(), &si, nullptr, &s); r) return std::string("vkCreateSemaphore: ") + ResultName(r);
     stale_ = false;
     return {};
 }
@@ -174,6 +177,8 @@ void Presenter::DestroySwapchain() {
         dev_.fn().vkDeviceWaitIdle(dev_.device());
         destroy_swapchain_(dev_.device(), swapchain_, nullptr);
     }
+    for (VkSemaphore s : drawn_) if (s) dev_.fn().vkDestroySemaphore(dev_.device(), s, nullptr);
+    drawn_.clear();
     swapchain_ = VK_NULL_HANDLE;
     images_.clear();
 }
@@ -186,7 +191,7 @@ Presenter::~Presenter() {
     filter_.reset();
     if (src_) f.vkDestroyImage(dev_.device(), src_, nullptr);
     if (src_memory_) f.vkFreeMemory(dev_.device(), src_memory_, nullptr);
-    if (acquired_) f.vkDestroyFence(dev_.device(), acquired_, nullptr);
+    for (VkSemaphore s : acquired_) if (s) f.vkDestroySemaphore(dev_.device(), s, nullptr);
     if (surface_ && destroy_surface_) destroy_surface_(dev_.instance(), surface_, nullptr);
 }
 
@@ -263,7 +268,7 @@ std::string Presenter::Present(const GuestFrame& frame, WorkLock* lock) {
     // the picture into an image of the presenter's own, while the target is certain to be there
     if (!dev_.Record([&](VkCommandBuffer cmd) {
         ImageBarrier(f, cmd, src_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         if (on_device) { // the texels' bytes as they are, whatever the target's format is called
             ImageBarrier(f, cmd, frame.image, frame.image_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, frame.image_access, VK_ACCESS_TRANSFER_READ_BIT,
                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, frame.layer);
@@ -293,10 +298,12 @@ std::string Presenter::Present(const GuestFrame& frame, WorkLock* lock) {
         if (!swapchain_) return {}; // minimised
     }
     u32 index = 0;
+    if (!dev_.WaitFor(shown_[frame_ % kFrames], why)) return "present: " + why;
+    const VkSemaphore acquired = acquired_[frame_ % (kFrames + 1)];
     {
     const Released released(lock);
     for (int attempt = 0;; ++attempt) {
-        const VkResult r = acquire_(d, swapchain_, UINT64_MAX, VK_NULL_HANDLE, acquired_, &index);
+        const VkResult r = acquire_(d, swapchain_, UINT64_MAX, acquired, VK_NULL_HANDLE, &index);
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) break;
         if (r == VK_ERROR_OUT_OF_DATE_KHR && attempt == 0) {
             if (std::string e = CreateSwapchain(); !e.empty()) return "present: " + e;
@@ -305,8 +312,6 @@ std::string Presenter::Present(const GuestFrame& frame, WorkLock* lock) {
         }
         return std::string("present: vkAcquireNextImageKHR: ") + ResultName(r);
     }
-    f.vkWaitForFences(d, 1, &acquired_, VK_TRUE, UINT64_MAX);
-    f.vkResetFences(d, 1, &acquired_);
     }
     // fit the window; the picture has its own shape unless the user wants another
     static constexpr double kShapes[5] = {0, 4.0 / 3, 21.0 / 9, 16.0 / 10, 0};
@@ -327,9 +332,9 @@ std::string Presenter::Present(const GuestFrame& frame, WorkLock* lock) {
                                             on_device && (frame.transform & 1), on_device && (frame.transform & 2)});
         filtered = filter_problem_.empty();
     }
-    const bool ok = dev_.Submit([&](VkCommandBuffer cmd) {
+    const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
         ImageBarrier(f, cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT); // (after the stage that waits for `acquired`)
         const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
         const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         f.vkCmdClearColorImage(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
@@ -348,10 +353,12 @@ std::string Presenter::Present(const GuestFrame& frame, WorkLock* lock) {
                          (linear_ && !same && !filtered && filter != ScaleFilter::Nearest) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
         ImageBarrier(f, cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0,
                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-    }, why);
+    }, why) && dev_.Kick(why, {acquired, VK_PIPELINE_STAGE_TRANSFER_BIT, drawn_[index]});
     if (!ok) return "present: " + why;
-    // the copy has completed (Submit waits), so the presentation needs no semaphore
+    shown_[frame_++ % kFrames] = dev_.submitted();
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    pi.waitSemaphoreCount = 1;
+    pi.pWaitSemaphores = &drawn_[index];
     pi.swapchainCount = 1;
     pi.pSwapchains = &swapchain_;
     pi.pImageIndices = &index;

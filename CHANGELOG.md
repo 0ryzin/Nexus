@@ -11,6 +11,13 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 - **Games whose network code wakes itself through an event counter** no longer stop on NEXUS's own engine. Checked with test programs only.
 - **Games that translate another console's code** (`jit:u`; *Super Mario 3D All-Stars* is known to use it) find that service on NEXUS's own engine.
   Checked with a plug-in made for the test, not with a game.
+- **NEXUS's own engine draws while the graphics card works.** It waited for the card after every batch before. 7 to 12% faster with software
+  graphics; not yet measured on a card.
+- **The mouse turns the camera again after Alt+Tab** on NEXUS's own engine, without a click. (The production engine loses it in the same way; not
+  changed yet.)
+- **NEXUS's own engine keeps a performance log** (`Engine/log/independent_performance.txt`): frame rate, slowest frames, processor, waiting for the
+  graphics card, shaders, memory.
+- **Switch 2 games are refused by NEXUS's own engine with a message that says so**, and NEXUS's log names the engine that runs.
 
 ## 0.9.14 (private testing build): NEXUS's own independent engine (engine/nexus)
 

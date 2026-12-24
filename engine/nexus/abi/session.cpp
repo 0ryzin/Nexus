@@ -156,6 +156,7 @@ void Session::Start() { thread_ = std::thread([this] {
     Run();
     CountPlay(true);
     play_log_.reset();
+    perf_.Close();
     // what belongs to this thread ends with it
     window_.reset();
     native_ = 0;
@@ -357,6 +358,10 @@ void Session::Loop() {
     const auto now = clock::now();
     if (now - last_loop_ < std::chrono::milliseconds(3)) return;
     CountPlay(false);
+    if (perf_now_ && now - perf_asked_ > std::chrono::milliseconds(200)) {
+        perf_asked_ = now;
+        perf_.Tick(perf_now_(), !suspended_);
+    }
     last_loop_ = now;
     if (!window_->Poll()) { stop_ = true; return; }
 
@@ -540,11 +545,13 @@ void Session::Run() {
         else {
             std::lock_guard<std::mutex> l(m_);
             frame_times_.push_back(std::chrono::duration<float, std::milli>(now - last_frame_).count());
+            perf_.Frame(std::chrono::duration<double, std::milli>(now - last_frame_).count());
             if (frame_times_.size() > kFrameTimes) frame_times_.pop_front();
         }
         { std::lock_guard<std::mutex> l(m_); last_frame_ = now; }
         ++frames_;
         pipelines_ = renderer->pipelines();
+        perf_draws_ = renderer->draws() + renderer->dispatches();
         if (shots_done_ != shots_wanted_) { // one picture for all that was asked for since the last frame
             shots_done_ = shots_wanted_;
             std::vector<u8> rgba;
@@ -662,6 +669,8 @@ void Session::Run() {
         } else {
             return Fail("format", "the independent engine opens NSP, NSZ, XCI, XCZ, NUP, NCA, NRO and NSO files and ExeFS folders (" + S(game.filename()) + ")");
         }
+        if (rt.switch2()) // (whatever the package: the console it is made for has another processor, graphics and system)
+            return Fail("unsupported-file", "This is a Nintendo Switch 2 game. NEXUS's independent engine runs games of the original Switch only. The NEXUS Engine is made for it: switch the independent engine off in Settings, NEXUS Engine, and restart NEXUS.");
         if (!load_error.empty()) return Fail("load", program ? "the game went on to its program " + std::to_string(program) + ": " + load_error : load_error);
         if (stop_) return SetState("stopped");
         if (auto p = rt.process()) { std::lock_guard<std::mutex> g(m_); program_id_ = p->program_id; }
@@ -693,6 +702,29 @@ void Session::Run() {
         if (!saver) saver = std::make_unique<Saver>(*disk);
         rt.kernel().on_notice = [this](std::string_view s) { Missing(s); };
         SetState("running");
+        if (!perf_now_) { // (one application's programs share a log)
+            char head[400];
+            std::snprintf(head, sizeof head, "NEXUS independent engine %s, %s, game %016llx, %s, %u processors, a thread for each core: %s", NEXUS_ENGINE_VERSION, device->caps().device_name.c_str(),
+                          static_cast<unsigned long long>(program_id_), opt.use_jit ? "recompiler" : "interpreter", std::thread::hardware_concurrency(), opt.core_threads ? "yes" : "no");
+            if (const std::string e = perf_.Open(S(data / "log" / "independent_performance.txt"), head); !e.empty()) std::fprintf(stderr, "nexus engine: %s\n", e.c_str());
+        }
+        perf_.NewCounters();
+        perf_now_ = [this, &device, &renderer, shaders = disk->shaders(), base = disk->shaders()->stats()] {
+            PerfLog::Counters c;
+            c.gpu_wait_ns = device->wait_ns();
+            c.batches = device->batches();
+            c.draws = perf_draws_;
+            const auto s = shaders->stats();
+            c.programs = s.misses - base.misses;
+            c.program_ns = s.compile_ns - base.compile_ns;
+            const gpu::vk::Pipelines& p = renderer->pipeline_cache();
+            c.pipelines = p.made_in_draws();
+            c.pipeline_ns = p.made_ns();
+            c.pipeline_worst_ns = p.worst_ns();
+            c.video_memory = device->VideoMemoryInUse();
+            return c;
+        };
+        struct PerfEnd { Session& s; ~PerfEnd() { s.perf_now_ = nullptr; } } perf_end{*this};
 
         // real time: emulated time may run ahead of the wall clock by at most 2 ms; when it falls
         // more than 100 ms behind (the guest is slower than the console), the gap is not made up

@@ -33,6 +33,16 @@ def pixel(x=900, y=600):
     return out[:3].hex()
 def key_down(name, down):
     T.XTestFakeKeyEvent(dpy, X.XKeysymToKeycode(dpy, X.XStringToKeysym(name.encode())), int(down), 0); X.XSync(dpy, 0)
+T.XTestFakeRelativeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
+def mouse_moved(dx, dy): T.XTestFakeRelativeMotionEvent(dpy, dx, dy, 0); X.XSync(dpy, 0)
+X.XGrabPointer.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+X.XUngrabPointer.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+def mouse_free(): # nobody has taken the pointer
+    ok = X.XGrabPointer(dpy, root, 0, 0, 1, 1, 0, 0, 0) == 0
+    if ok: X.XUngrabPointer(dpy, 0); X.XSync(dpy, 0)
+    return ok
+def leave(): X.XSetInputFocus(dpy, 1, 0, 0); X.XSync(dpy, 0) # nobody has the keyboard
+def left_closed(): pass
 def focus(w):
     X.XSetInputFocus(dpy, w, 2, 0); X.XSync(dpy, 0)
 def windows(pid=0): return children(root)

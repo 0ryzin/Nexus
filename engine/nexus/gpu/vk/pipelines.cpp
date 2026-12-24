@@ -288,8 +288,9 @@ const Pipeline* Pipelines::Graphics(const GraphicsState& s, const std::vector<Sh
         const VkRenderPass pass = RenderPass(s.targets, why);
         if (!pass) return nullptr;
         Pipeline p;
+        const auto from = clock::now();
         if (why = Make(&s, shaders, pass, p); !why.empty()) return nullptr;
-        ++made_;
+        Made(from);
         keep_.insert(keep_.end(), shaders.begin(), shaders.end());
         it = graphics_.emplace(key, p).first;
         Note(&s, shaders);
@@ -301,8 +302,9 @@ const Pipeline* Pipelines::Compute(const ShaderPtr& sh, std::string& why) {
     auto it = compute_.find(sh.get());
     if (it == compute_.end()) {
         Pipeline p;
+        const auto from = clock::now();
         if (why = Make(nullptr, {sh}, VK_NULL_HANDLE, p); !why.empty()) return nullptr;
-        ++made_;
+        Made(from);
         keep_.push_back(sh);
         it = compute_.emplace(sh.get(), p).first;
         Note(nullptr, {sh});

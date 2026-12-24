@@ -544,3 +544,45 @@ ffmpeg's `mandelbrot` picture, 30 pictures, one thread of this container (Releas
 
 Decoding and conversion run on threads of their own, so what counts is the slower of the two. The times of 1080p films
 at 60 pictures a second (16.7 ms) are not reached on this container; at 30 they are.
+
+## A Switch 2 game on a real PC, production engine (24 Dec 2026, measured by the engine's own log)
+
+The user's PC (RTX 4060 8 GB, driver 621.47, 16 GB RAM, Windows), NEXUS 0.9.14 with the **production** engine 0.8.0, Ocarina of Time
+(0400486024DEC000), 120 FPS chosen for the game, resolution 1x. From `eden_log.txt`, 37,200 frames after the menus:
+
+| | |
+|---|---|
+| Frames a second, mean | 35.4 |
+| Means of 600 frames: lowest, median, highest | 19, 38, 50 |
+| Freezes over 100 ms | 43 (the longest 6.2 s) |
+| Waiting for the graphics card, mean of 600 frames | 0 to 0.2 ms: the processor side is the limit |
+| Pipelines made while playing | 75; the driver took 0.36 s for the median one, 10.5 s for the slowest |
+| Draws held back for them | 45.7 s in all |
+| Guest memory resident | 7,089 MiB (the console has 12 GiB) |
+
+This says nothing about the independent engine, which does not run Switch 2 games.
+
+## Drawing while the next batch is made (24 Dec 2026, NEXUS's own engine, measured)
+
+`gpu_bench 60 300 0` (301 draws a frame, nobody reads the picture), container with 2 processors, llvmpipe: a **software** device that shares those
+two processors, so this shows little of what a graphics card would gain. The last picture is the same.
+
+| Run | Each batch waited for (`NEXUS_VK_OVERLAP=0`) | Overlapped |
+|---|---|---|
+| 1 | 21.5 ms | 18.9 ms |
+| 2 | 21.2 ms | 19.8 ms |
+| 3 | 20.4 ms | 18.5 ms |
+
+With the picture read by the processor in every frame: 30.0 and 28.0 ms before, 26.7 and 25.8 ms after.
+
+## The performance log of a session (independent engine, since 24 Dec 2026)
+
+`Engine/log/independent_performance.txt` (the session before: `.old`). A line for every 10 seconds of play:
+
+| Column | What |
+|---|---|
+| fps, 1%low, worst ms, >50ms | pictures shown; the rate of the slowest hundredth of the frames; the slowest; how many took over 50 ms |
+| cpu % | processor time of NEXUS's process, 100 for each processor fully used |
+| gpu wait % | how much of the time the renderer stood still for the graphics card. High: the card is the limit. Near 0: the processor is |
+| draws/frame, programs, pipelines, shaders ms | draws; shader programs translated and pipelines made while playing, and the time that took from the frames |
+| RAM, VRAM MiB | of NEXUS's process (without the page's own processes); VRAM where the driver tells (VK_EXT_memory_budget) |

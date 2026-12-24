@@ -75,6 +75,7 @@ public:
     horizon::HostConfig& config() { return *cfg_; }
     // Files given to LoadContent that could not be used, and why.
     const std::vector<std::string>& notes() const { return notes_; }
+    bool switch2() const { return switch2_; } // the content is a Switch 2 game
     fs::StoragePtr romfs() const { return romfs_; }
     // Once the program has ended: the one it asked to be started next (am ExecuteProgram), by its index; -1: none.
     // It runs in a Runtime of its own, made with options that LeaveTo() has filled in.
@@ -106,6 +107,7 @@ private:
     std::map<u64, fs::StoragePtr> add_ons_, programs_;
     Firmware firmware_;
     std::vector<std::string> notes_;
+    bool switch2_ = false;
 };
 
 } // namespace nexus::runtime

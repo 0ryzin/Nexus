@@ -1173,3 +1173,23 @@ guard is now 20 thousand million with a host thread per core; the test's time li
 2. **Fix:** `horizon/jit_service.cpp`. The interface comes from Lichii (GPL-3.0, commit ec988e1); the code is NEXUS's own.
 3. **Tested:** `test_services.c` with `guest/jit_plugin.c`: loading and relocations, code made twice at one place, a plug-in that fails, that writes
    outside what it was lent, that calls what is not there. No game's plug-in.
+
+## Mouse camera that does not come back (24 Dec 2026)
+1. **Problem (the user's PC, 0.9.14, production engine 0.8.0; from its log):** the game took the mouse when it appeared (196.8 s), lost it at
+   223.3 s and never took it again in 19 minutes.
+2. **Cause (by reading):** the game's window is inside the NEXUS window. SDL 3.4.20 (`WIN_UpdateFocus`) counts a window as focused only when it is
+   the foreground window itself, which an embedded one never is. After the first loss of focus (Alt+Tab, a notification) `SDL_WINDOW_INPUT_FOCUS`
+   stays off, and the engine asks for it before it takes the mouse. `KeepEmbeddedFocus` gives the window the keyboard back, not SDL's flag.
+   NEXUS itself hands the keyboard to its page at each activation (`app_windows.go`, WM_ACTIVATE), which is what takes it from the game.
+3. **Production engine:** not fixed: the fix (SDL's test must accept the root window of an embedded one) changes the engine's build. The user decides.
+   Way round it: the game in a window of its own.
+4. **Independent engine:** it had the same gap in another form: on Windows nothing gave the game the keyboard back, so keys and mouse waited for a
+   click. Fixed in `host/window_win32.cpp` (`Poll`); X11 had `FollowFocus` already.
+5. **Tested:** `native_window.py`: the mouse turns the camera, is free while another program is in front, is taken again after, and is free over NEXUS Home.
+
+## Independent engine (engine/nexus): the processor waited for the graphics card after every batch (24 Dec 2026)
+1. **Problem (found by reading; not measured on a card):** every batch was submitted and waited for, so a frame took the processor's time and the
+   card's time one after the other.
+2. **Fix:** `gpu/vk/device.h` (`Kick`, `DeferResult`, eight batches on their way), `VulkanRenderer::Flush`, semaphores in the presenter, two frames at most.
+   Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
+3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.

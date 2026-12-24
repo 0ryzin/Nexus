@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "common/host_stats.h"
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <psapi.h>
+#else
+#include <cstdio>
+#include <ctime>
+#include <unistd.h>
+#endif
+
+namespace nexus {
+HostStats HostStats::Now() {
+    HostStats s;
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS m{};
+    m.cb = sizeof m;
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &m, sizeof m)) s.memory = m.WorkingSetSize;
+    FILETIME a, b, k, u;
+    if (GetProcessTimes(GetCurrentProcess(), &a, &b, &k, &u)) {
+        auto t = [](const FILETIME& f) { return static_cast<double>(u64{f.dwHighDateTime} << 32 | f.dwLowDateTime) / 1e7; };
+        s.cpu = t(k) + t(u);
+    }
+#else
+    if (std::FILE* f = std::fopen("/proc/self/statm", "r")) {
+        unsigned long long all = 0, resident = 0;
+        if (std::fscanf(f, "%llu %llu", &all, &resident) == 2) s.memory = resident * static_cast<u64>(sysconf(_SC_PAGESIZE));
+        std::fclose(f);
+    }
+    timespec t{};
+    if (!clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t)) s.cpu = static_cast<double>(t.tv_sec) + static_cast<double>(t.tv_nsec) / 1e9;
+#endif
+    return s;
+}
+} // namespace nexus

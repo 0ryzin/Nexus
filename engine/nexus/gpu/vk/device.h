@@ -5,6 +5,7 @@
 // command buffers. Headless: presentation is added on top. Original NEXUS code.
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <functional>
 #include <memory>
@@ -192,18 +193,48 @@ public:
     u64 passes() const { return passes_; } // render passes begun by RecordPass
     // Records, then submits everything recorded and waits.
     template <typename F> bool Submit(F&& record, std::string& why) { return Record(record, why) && Flush(why); }
-    // Submits the batch (if any), waits, then runs the deferred work.
+    // Submits the batch (if any), waits for it and all before it, then runs the deferred work.
     bool Flush(std::string& why);
-    // Runs `f` once the open batch has completed, or now when none is open.
+    // Submits the batch (if any) and goes on: the device works while the next batch is recorded. Its shared buffers and deferred
+    // work wait until it has completed. As Flush when something waits for its results (DeferResult). A full memory barrier starts the next
+    // batch, so what is recorded later still sees all of it.
+    struct Semaphores { VkSemaphore wait = VK_NULL_HANDLE; VkPipelineStageFlags stage = 0; VkSemaphore signal = VK_NULL_HANDLE; };
+    bool Kick(std::string& why) { return Kick(why, Semaphores{}); }
+    bool Kick(std::string& why, const Semaphores& s);
+    // Runs `f` once the work so far has completed, or now when there is none: for what that work may still use.
     void Defer(std::function<void()> f);
+    // The same for a result that others look for at the next synchronisation point (a report in guest memory).
+    void DeferResult(std::function<void()> f) { results_ = results_ || busy(); Defer(std::move(f)); }
+    bool results_wanted() const { return results_; }
     bool batch_open() const { return open_; }
+    bool busy() const { return open_ || flying_; }   // work was recorded that may not have completed
+    // Batches are numbered as they are submitted; waits until this one and those before it have completed.
+    u64 submitted() const { return batches_; }
+    bool WaitFor(u64 batch, std::string& why);
     u64 batches() const { return batches_; } // batches submitted
+    u64 wait_ns() const { return wait_ns_.load(std::memory_order_relaxed); } // how long the renderer waited for the device
+    u64 VideoMemoryInUse() const; // of this process, on the device's own heaps (VK_EXT_memory_budget; 0: not known)
     static constexpr u32 kMaxBatch = 2048;    // operations in one batch at most
 
 private:
     Device() = default;
+    // A batch on its way through the device.
+    struct Slot {
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        u64 number = 0;                          // (0: free)
+        std::vector<Buffer> chunks;
+        std::vector<VkDescriptorPool> pools;
+        std::vector<std::function<void()>> deferred;
+    };
+    static constexpr u32 kSlots = 8, kMostFlying = kSlots - 1;
+    std::string lost_; // why the device is of no use any more
+    Slot slots_[kSlots];
+    u32 slot_ = 0;                               // the one being recorded, or the next
+    u32 flying_ = 0;                             // submitted, not known to have completed: the ones before slot_
+    bool results_ = false;                       // of the open batch, or of one that flies
+    bool Retire(bool wait, std::string& why);    // the oldest one; false when it has not completed (or failed: why)
     bool BeginOneTime(std::string& why);
-    bool EndOneTime(std::string& why);
     void Serialise();
     void BeginPass(const Pass& p);
     void DestroyBufferNow(Buffer& b);
@@ -213,8 +244,8 @@ private:
         std::vector<T> used, free;
         size_t first = 0;                 // index in `used` of the pool the current operation started in
     };
-    template <typename T> static void Recycle(Pools<T>& p) { // everything before the current operation is free
-        p.free.insert(p.free.end(), p.used.begin(), p.used.begin() + static_cast<std::ptrdiff_t>(p.first));
+    template <typename T> static void Recycle(Pools<T>& p, std::vector<T>& to) { // everything before the current operation goes with the batch
+        to.insert(to.end(), p.used.begin(), p.used.begin() + static_cast<std::ptrdiff_t>(p.first));
         p.used.erase(p.used.begin(), p.used.begin() + static_cast<std::ptrdiff_t>(p.first));
         p.first = 0;
     }
@@ -230,6 +261,8 @@ private:
     bool open_ = false;
     u32 recorded_ = 0;
     u64 batches_ = 0;
+    std::atomic<u64> wait_ns_{0};
+    bool budget_known_ = false;
     std::vector<std::function<void()>> deferred_;
 
     Functions f_;
@@ -246,7 +279,6 @@ private:
     Capabilities caps_;
     VkCommandPool pool_ = VK_NULL_HANDLE;
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;
-    VkFence fence_ = VK_NULL_HANDLE;
 };
 
 } // namespace nexus::gpu::vk

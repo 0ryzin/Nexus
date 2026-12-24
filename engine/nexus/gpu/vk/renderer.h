@@ -36,7 +36,7 @@ struct GuestFrame; // gpu/vk/presenter.h
 class VulkanRenderer final : public Renderer, public AccessObserver {
 public:
     explicit VulkanRenderer(Device& device) : dev_(device), view_(device), surfaces_(device), masked_clear_(device), textures_(device), streams_(device, surfaces_), counters_(device), pipelines_(device) {
-        surfaces_.pending = [this](const AddressSpace& as, u64 lo, u64 hi) { return dev_.batch_open() && counters_.Pending(as, lo, hi); };
+        surfaces_.pending = [this](const AddressSpace& as, u64 lo, u64 hi) { return dev_.busy() && counters_.Pending(as, lo, hi); };
     }
     ~VulkanRenderer() override;
     std::string Draw(const DrawCall& draw, AddressSpace& as) override;
@@ -77,6 +77,7 @@ public:
 
 private:
     void Attach(AddressSpace& as);
+    static bool Overlapped();
     std::map<std::array<u32, 9>, std::string> texture_problems_; // what TextureProblem found
     bool FlushBatch(std::string& why);
     // Before programs reach guest memory in place: render targets there are written back. After: what they

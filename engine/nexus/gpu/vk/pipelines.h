@@ -3,6 +3,9 @@
 // descriptions are kept on disk (gpu/vk/disk_cache.h), so that the pipelines a game used before are made before it
 // starts instead of at their first draw. Original NEXUS code.
 #pragma once
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <functional>
 #include <map>
 #include <memory>
@@ -84,6 +87,8 @@ public:
     size_t Prebuild(const std::vector<PipelineRecord>& records, const shader::ShaderCache& cache, const std::function<bool(u32 done, u32 total)>& progress = {});
 
     size_t size() const { return graphics_.size() + compute_.size(); }
+    u64 made_ns() const { return made_ns_; }       // how long making those took
+    u64 worst_ns() const { return worst_ns_; }     // the slowest of them
     size_t made_in_draws() const { return made_; } // those that were not there when a draw or dispatch asked
 
 private:
@@ -98,7 +103,15 @@ private:
     std::vector<ShaderPtr> keep_; // the programs, whose addresses are in the keys
     std::vector<u32> last_key_;
     const Pipeline* last_ = nullptr;
-    size_t made_ = 0;
+    using clock = std::chrono::steady_clock;
+    void Made(clock::time_point from) {
+        const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - from).count());
+        ++made_;
+        made_ns_ += ns;
+        worst_ns_ = std::max(worst_ns_.load(), ns);
+    }
+    std::atomic<size_t> made_{0}; // (read by the session's thread)
+    std::atomic<u64> made_ns_{0}, worst_ns_{0};
 };
 
 } // namespace nexus::gpu::vk

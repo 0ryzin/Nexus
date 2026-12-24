@@ -80,7 +80,7 @@ std::string GuestMemoryView::Prepare(AddressSpace& as) {
     }
     if (same) return {};
     // a new table: recorded work still reads the old one and the imports it names
-    if (dev_.batch_open() && !dev_.Flush(why)) return "global memory: " + why;
+    if (dev_.busy() && !dev_.Flush(why)) return "global memory: " + why;
     return Rebuild(as);
 }
 

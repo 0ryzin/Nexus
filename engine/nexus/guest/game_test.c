@@ -2,7 +2,7 @@
 // A very small game, as guest code: it opens the display, the GPU driver and the controllers through
 // NEXUS's services with libnx's own client code (tests/third_party/libnx: its IPC headers, parcel.c and
 // binder.c, unmodified), then draws one picture per display refresh with the CPU. The picture's colour
-// shows what it sees: blue, green while A is held, red while the screen is touched, white while the
+// shows what it sees: blue, green while A is held, violet while the right stick is pushed, red while the screen is touched, white while the
 // controller is gone; a black square follows the left stick. It plays a tone of 1 kHz through the audio renderer
 // with libnx's own driver, louder while A is held. A also vibrates the controller. Y asks for a name
 // with the console's keyboard (yellow after "Zo\u00EB", grey after it was closed), L shows an error message. Minus starts it over
@@ -410,7 +410,9 @@ int nx_main(Handle main_thread) {
         const s32 slot = Dequeue();
         if (slot < 0 || slot >= Buffers) continue;
         if (!requested[slot]) { Request(slot); requested[slot] = 1; }
-        const u32 colour = !connected ? 0xFFFFFFFF : touches ? 0xFF2020C0 : a ? 0xFF40C020 : background; // ABGR
+        const s32 lx = s.analog_stick_r.x, ly = s.analog_stick_r.y;
+        const int looks = lx > 3000 || lx < -3000 || ly > 3000 || ly < -3000; // the camera stick: the mouse
+        const u32 colour = !connected ? 0xFFFFFFFF : touches ? 0xFF2020C0 : a ? 0xFF40C020 : looks ? 0xFFC020C0 : background; // ABGR
         for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) pixels[slot][y][x] = colour;
         const int cx = W / 2 + s.analog_stick_l.x * (W / 2 - 20) / 32767, cy = H / 4 - s.analog_stick_l.y * (H / 4 - 20) / 32767;
         for (int y = cy - 10; y < cy + 10; ++y) for (int x = cx - 10; x < cx + 10; ++x) pixels[slot][y][x] = 0xFF000000;

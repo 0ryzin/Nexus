@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "abi/json.h"
+#include "abi/perf_log.h"
 #include "horizon/play_log.h"
 #include "input/keyboard.h"
 #include "input/pads.h"
@@ -112,6 +113,10 @@ private:
     std::string state_ = "starting", code_, message_, notes_, last_shot_;
     // what is played (the session's thread only)
     void CountPlay(bool save);
+    PerfLog perf_;
+    std::atomic<u64> perf_draws_{0};
+    std::function<PerfLog::Counters()> perf_now_;
+    clock::time_point perf_asked_{};
     std::shared_ptr<horizon::PlayLog> play_log_;
     std::chrono::steady_clock::time_point play_clock_{};
     std::chrono::steady_clock::duration play_new_{};

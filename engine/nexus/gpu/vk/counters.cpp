@@ -60,7 +60,7 @@ std::string Counters::Report(const ReportCall& r, AddressSpace& as) {
     if (!as.Read(r.address, probe, bytes)) return "a report at an unmapped GPU address";
     const u64 id = next_id_++;
     waiting_[id] = {&as, r.address, bytes};
-    dev_.Defer([this, id, r] {
+    dev_.DeferResult([this, id, r] {
         auto it = waiting_.find(id);
         if (it == waiting_.end()) return; // the address space has gone
         AddressSpace& to = *it->second.as;
@@ -77,6 +77,12 @@ std::string Counters::Report(const ReportCall& r, AddressSpace& as) {
     return {};
 }
 
+std::string Counters::Release(const ReportCall& r, AddressSpace& as) {
+    const u64 w[2] = {r.payload, r.time};
+    const u32 one = r.high_word ? 0 : static_cast<u32>(r.payload);
+    return (r.four_words ? as.Write(r.address, w, 16) : as.Write(r.address, &one, 4)) ? std::string() : "a report at an unmapped GPU address";
+}
+
 std::string Counters::Clear(u32 report) {
     if (std::string e = Want(report); !e.empty()) return e;
     dev_.Defer([this, report] {
@@ -88,7 +94,7 @@ std::string Counters::Clear(u32 report) {
 }
 
 std::string Counters::Prepare(bool samples, Queries& q) {
-    if (!dev_.batch_open()) next_ = 0; // every query of an earlier batch has been read
+    if (!dev_.busy()) next_ = 0; // every query of an earlier batch has been read
     if (!(count_samples_ && samples) && !count_statistics_) return {};
     std::string why;
     if (next_ == kQueries) {

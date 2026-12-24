@@ -83,7 +83,11 @@ private:
     VkFormat src_format_ = VK_FORMAT_UNDEFINED;
     u64 from_device_ = 0;
     bool linear_ = false;
-    VkFence acquired_ = VK_NULL_HANDLE;
+    // The device draws a frame into the window while the next one is made; two at most, so that what is played stays close to what is seen.
+    static constexpr u32 kFrames = 2;
+    VkSemaphore acquired_[kFrames + 1] = {};     // the window's picture is free
+    std::vector<VkSemaphore> drawn_;             // it has the frame (one for each of its pictures)
+    u64 frame_ = 0, shown_[kFrames] = {};        // the batches of the last frames
     bool stale_ = false;
     Options options_;
     VkPresentModeKHR mode_ = VK_PRESENT_MODE_FIFO_KHR;

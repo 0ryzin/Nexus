@@ -319,6 +319,11 @@ bool VulkanRenderer::TextureCacheDefault() {
     return !(e && e[0] == '0');
 }
 
+bool VulkanRenderer::Overlapped() { // NEXUS_VK_OVERLAP=0: every batch is waited for
+    static const bool on = [] { const char* e = std::getenv("NEXUS_VK_OVERLAP"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
 void VulkanRenderer::Attach(AddressSpace& as) {
     if (as.access_observer() == this) return;
     as.SetAccessObserver(this);
@@ -326,8 +331,11 @@ void VulkanRenderer::Attach(AddressSpace& as) {
 }
 
 std::string VulkanRenderer::Flush(AddressSpace& as) {
+    // The game may look at what was drawn from here on. Render targets are guarded: guest memory holds their pages, and whoever
+    // touches one waits for the device then (SurfaceCache::BeforeHeldAccess; the others are written back below). So the device can go on
+    // by itself, unless programs use guest memory in place, or a report is on its way there.
     std::string why;
-    if (!FlushBatch(why)) return "renderer: " + why;
+    if (batch_in_place_ || !Overlapped() ? !FlushBatch(why) : !dev_.Kick(why)) return "renderer: " + why;
     if (std::string e = surfaces_.Synchronise(as); !e.empty()) return "renderer: " + e;
     if (std::string e = surfaces_.TakeError(); !e.empty()) return "renderer: " + e;
     return {};
@@ -335,6 +343,10 @@ std::string VulkanRenderer::Flush(AddressSpace& as) {
 
 std::string VulkanRenderer::Report(const ReportCall& r, AddressSpace& as) {
     Attach(as);
+    if (!r.report && !batch_in_place_ && Overlapped() && !dev_.results_wanted()) { // only a value that says "this far": as a syncpoint
+        if (std::string e = Flush(as); !e.empty()) return e;
+        return counters_.Release(r, as);
+    }
     return counters_.Report(r, as);
 }
 
@@ -379,11 +391,11 @@ void VulkanRenderer::AfterInPlace(const GlobalWindows& gw, const AddressSpace& a
 
 bool VulkanRenderer::BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size) {
     // recorded work that reads or writes guest memory in place must run before anything else touches it
-    if (batch_in_place_ && dev_.batch_open() && !surfaces_.flushing()) {
+    if (batch_in_place_ && dev_.busy() && !surfaces_.flushing()) {
         if (!FlushBatch(flush_error_)) return false;
     }
     const u64 end = gpu_addr + size < gpu_addr ? ~u64{0} : gpu_addr + size;
-    if (dev_.batch_open() && counters_.Pending(as, gpu_addr, end) && !FlushBatch(flush_error_)) return false; // a report that is still to be written
+    if (dev_.busy() && counters_.Pending(as, gpu_addr, end) && !FlushBatch(flush_error_)) return false; // a report that is still to be written
     if (!surfaces_.any_dirty() || surfaces_.flushing()) return true;
     flush_error_ = surfaces_.Flush(as, gpu_addr, end);
     return flush_error_.empty();

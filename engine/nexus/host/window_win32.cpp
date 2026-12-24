@@ -53,6 +53,7 @@ public:
         return true;
     }
     void Show(bool on) override {
+        shown_ = on;
         if (on) {
             ShowWindow(hwnd_, SW_SHOW);
             SetWindowPos(hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
@@ -103,6 +104,14 @@ public:
             GetClientRect(hwnd_, &have);
             if (want.right > 0 && want.bottom > 0 && (want.right != have.right || want.bottom != have.bottom))
                 SetWindowPos(hwnd_, nullptr, 0, 0, want.right, want.bottom, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        // The NEXUS window gives the keyboard to its own page whenever it comes to the front (app_windows.go, WM_ACTIVATE): while the
+        // game shows, the game takes it, and with it the mouse. (Not while a button is held somewhere.)
+        if (parent_ && shown_ && ++polls_ % 8 == 0 && GetFocus() != hwnd_) {
+            const HWND front = GetAncestor(hwnd_, GA_ROOT);
+            GUITHREADINFO gi{};
+            gi.cbSize = sizeof gi;
+            if (front && GetForegroundWindow() == front && !IsIconic(front) && (!GetGUIThreadInfo(GetWindowThreadProcessId(front, nullptr), &gi) || !gi.hwndCapture)) SetFocus(hwnd_);
         }
         if (captured_) Confine();
         return true;
@@ -190,7 +199,8 @@ private:
     HINSTANCE instance_ = nullptr;
     HWND hwnd_ = nullptr, parent_ = nullptr;
     WINDOWPLACEMENT before_{sizeof(WINDOWPLACEMENT)};
-    bool closed_ = false, captured_ = false;
+    bool closed_ = false, captured_ = false, shown_ = false;
+    u32 polls_ = 0;
 };
 
 } // namespace

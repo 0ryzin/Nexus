@@ -4,6 +4,7 @@
 
 #include "common/host_alloc.h"
 
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 
@@ -89,6 +90,7 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
             if (!std::strcmp(e.extensionName, name)) return true;
         return false;
     };
+    d->budget_known_ = Has(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     // what the device supports
     VkPhysicalDeviceVulkan12Features have12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceFeatures2 have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -324,11 +326,13 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     cba.commandPool = d->pool_;
     cba.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cba.commandBufferCount = 1;
-    r = f.vkAllocateCommandBuffers(d->device_, &cba, &d->cmd_);
-    if (r != VK_SUCCESS) { why = std::string("vkAllocateCommandBuffers: ") + ResultName(r); return nullptr; }
-    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    r = f.vkCreateFence(d->device_, &fci, nullptr, &d->fence_);
-    if (r != VK_SUCCESS) { why = std::string("vkCreateFence: ") + ResultName(r); return nullptr; }
+    const VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    for (Slot& s : d->slots_) {
+        r = f.vkAllocateCommandBuffers(d->device_, &cba, &s.cmd);
+        if (r != VK_SUCCESS) { why = std::string("vkAllocateCommandBuffers: ") + ResultName(r); return nullptr; }
+        r = f.vkCreateFence(d->device_, &fci, nullptr, &s.fence);
+        if (r != VK_SUCCESS) { why = std::string("vkCreateFence: ") + ResultName(r); return nullptr; }
+    }
     if (!d->UsePipelineCache({}, why)) return nullptr;
     return d;
 }
@@ -341,7 +345,7 @@ Device::~Device() {
         for (auto* list : {&chunks_.used, &chunks_.free}) for (Buffer& b : *list) DestroyBufferNow(b);
         for (auto* list : {&set_pools_.used, &set_pools_.free}) for (VkDescriptorPool p : *list) f_.vkDestroyDescriptorPool(device_, p, nullptr);
         if (pipeline_cache_) f_.vkDestroyPipelineCache(device_, pipeline_cache_, nullptr);
-        if (fence_) f_.vkDestroyFence(device_, fence_, nullptr);
+        for (Slot& s : slots_) if (s.fence) f_.vkDestroyFence(device_, s.fence, nullptr);
         if (pool_) f_.vkDestroyCommandPool(device_, pool_, nullptr);
         f_.vkDestroyDevice(device_, nullptr);
     }
@@ -542,7 +546,7 @@ void Device::EndPass() {
 
 void Device::DestroyBuffer(Buffer& b) {
     if (b.transient) { b = Buffer{}; return; } // the shared buffer stays
-    if (open_ && (b.buffer || b.memory)) { // the batch may use it
+    if (busy() && (b.buffer || b.memory)) { // recorded work may use it
         Buffer held = b;
         deferred_.push_back([this, held]() mutable { DestroyBufferNow(held); });
         b = Buffer{};
@@ -559,7 +563,7 @@ void Device::DestroyBufferNow(Buffer& b) {
 }
 
 void Device::Defer(std::function<void()> f) {
-    if (open_) deferred_.push_back(std::move(f));
+    if (busy()) deferred_.push_back(std::move(f)); // (with the next batch, when those on their way are the last ones: Flush runs it too)
     else f();
 }
 
@@ -570,43 +574,113 @@ void Device::Serialise() {
     f_.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
-bool Device::Flush(std::string& why) {
-    bool ok = true;
-    if (open_) {
-        EndPass();
-        open_ = false;
-        recorded_ = 0;
-        ++batches_;
-        ok = EndOneTime(why);
-        Recycle(chunks_);
-        Recycle(set_pools_);
+bool Device::Retire(bool wait, std::string& why) {
+    Slot& s = slots_[(slot_ + kSlots - flying_) % kSlots];
+    VkResult r = f_.vkGetFenceStatus(device_, s.fence);
+    if (r == VK_NOT_READY) {
+        if (!wait) return false;
+        const auto from = std::chrono::steady_clock::now();
+        r = f_.vkWaitForFences(device_, 1, &s.fence, VK_TRUE, UINT64_MAX);
+        wait_ns_ += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
     }
+    --flying_;
+    s.number = 0;
+    if (r == VK_SUCCESS) r = f_.vkResetFences(device_, 1, &s.fence);
+    if (r == VK_SUCCESS) r = f_.vkResetCommandBuffer(s.cmd, 0);
+    if (r != VK_SUCCESS && lost_.empty()) lost_ = std::string("waiting for the device: ") + ResultName(r);
+    chunks_.free.insert(chunks_.free.end(), s.chunks.begin(), s.chunks.end());
+    set_pools_.free.insert(set_pools_.free.end(), s.pools.begin(), s.pools.end());
+    s.chunks.clear();
+    s.pools.clear();
     // deferred work runs even after a failure: the device is idle or lost either way
     std::vector<std::function<void()>> run;
+    run.swap(s.deferred);
+    for (auto& f : run) f();
+    if (lost_.empty()) return true;
+    why = lost_;
+    return false;
+}
+
+bool Device::Kick(std::string& why, const Semaphores& sem) {
+    if (!open_) return results_ ? Flush(why) : true;
+    EndPass();
+    open_ = false;
+    recorded_ = 0;
+    Slot& s = slots_[slot_];
+    Recycle(chunks_, s.chunks);
+    Recycle(set_pools_, s.pools);
+    s.deferred.swap(deferred_);
+    s.number = ++batches_;
+    slot_ = (slot_ + 1) % kSlots;
+    ++flying_;
+    VkResult r = f_.vkEndCommandBuffer(s.cmd);
+    if (r == VK_SUCCESS) {
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &s.cmd;
+        if (sem.wait) { si.waitSemaphoreCount = 1; si.pWaitSemaphores = &sem.wait; si.pWaitDstStageMask = &sem.stage; }
+        if (sem.signal) { si.signalSemaphoreCount = 1; si.pSignalSemaphores = &sem.signal; }
+        std::lock_guard<std::mutex> g(queue_lock_);
+        r = f_.vkQueueSubmit(queue_, 1, &si, s.fence);
+    }
+    if (r != VK_SUCCESS) { // nothing will ever signal its fence
+        why = std::string("vkQueueSubmit failed: ") + ResultName(r);
+        std::string ignored;
+        while (flying_ > 1) Retire(true, ignored);
+        flying_ = 0;
+        s.number = 0;
+        chunks_.free.insert(chunks_.free.end(), s.chunks.begin(), s.chunks.end());
+        set_pools_.free.insert(set_pools_.free.end(), s.pools.begin(), s.pools.end());
+        s.chunks.clear();
+        s.pools.clear();
+        std::vector<std::function<void()>> run;
+        run.swap(s.deferred);
+        for (auto& f : run) f();
+        results_ = false;
+        return false;
+    }
+    if (results_) return Flush(why);
+    while (flying_ && Retire(false, why)) {} // what has completed meanwhile
+    if (!lost_.empty()) { why = lost_; return false; }
+    while (flying_ > kMostFlying) if (!Retire(true, why)) return false;
+    return true;
+}
+
+bool Device::Flush(std::string& why) {
+    results_ = false;
+    bool ok = Kick(why);
+    while (flying_) if (!Retire(true, why)) ok = false;
+    std::vector<std::function<void()>> run; // (put off since the last batch, for those that were on their way)
     run.swap(deferred_);
     for (auto& f : run) f();
     return ok;
 }
 
-bool Device::BeginOneTime(std::string& why) {
-    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    NEXUS_VK_TRY(f_.vkBeginCommandBuffer(cmd_, &begin), "vkBeginCommandBuffer");
+bool Device::WaitFor(u64 batch, std::string& why) {
+    while (flying_ && slots_[(slot_ + kSlots - flying_) % kSlots].number <= batch) if (!Retire(true, why)) return false;
     return true;
 }
 
-bool Device::EndOneTime(std::string& why) {
-    NEXUS_VK_TRY(f_.vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd_;
-    VkResult submitted;
-    { std::lock_guard<std::mutex> g(queue_lock_); submitted = f_.vkQueueSubmit(queue_, 1, &si, fence_); }
-    NEXUS_VK_TRY(submitted, "vkQueueSubmit");
-    NEXUS_VK_TRY(f_.vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
-    NEXUS_VK_TRY(f_.vkResetFences(device_, 1, &fence_), "vkResetFences");
-    NEXUS_VK_TRY(f_.vkResetCommandBuffer(cmd_, 0), "vkResetCommandBuffer");
+bool Device::BeginOneTime(std::string& why) {
+    cmd_ = slots_[slot_].cmd; // (free: at most kMostFlying are on their way)
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    NEXUS_VK_TRY(f_.vkBeginCommandBuffer(cmd_, &begin), "vkBeginCommandBuffer");
+    if (flying_) Serialise(); // after those before it
     return true;
+}
+
+u64 Device::VideoMemoryInUse() const {
+    if (!budget_known_) return 0;
+    const auto get = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties2>(f_.vkGetInstanceProcAddr(instance_, "vkGetPhysicalDeviceMemoryProperties2"));
+    if (!get) return 0;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 m{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+    m.pNext = &budget;
+    get(phys_, &m);
+    u64 n = 0;
+    for (u32 h = 0; h < m.memoryProperties.memoryHeapCount; ++h) if (m.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) n += budget.heapUsage[h];
+    return n;
 }
 
 } // namespace nexus::gpu::vk

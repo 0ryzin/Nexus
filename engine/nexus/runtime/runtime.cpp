@@ -332,6 +332,7 @@ std::string Runtime::LoadContent(fs::StoragePtr file, fs::KeySet& keys, const st
     if (std::string e = OpenGame(std::move(file), extra, keys, g, program, u); !e.empty()) return why->empty() ? e : *why;
     for (const std::string& n : g.notes) kernel_->Trace("loader: " + n);
     notes_ = g.notes;
+    switch2_ = g.switch2;
     romfs_ = g.romfs;
     cfg_->control = g.control;
     cfg_->add_ons.clear();

@@ -25,6 +25,7 @@ public:
 
     // SET_REPORT_SEMAPHORE_D REPORT numbers. Empty, or why this counter cannot be given.
     std::string Report(const ReportCall& r, AddressSpace& as);
+    std::string Release(const ReportCall& r, AddressSpace& as); // a value that is no counter, now
     std::string Clear(u32 report);
 
     struct Queries {

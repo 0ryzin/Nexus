@@ -165,7 +165,8 @@ std::string OpenNupGame(const fs::StoragePtr& game, const std::vector<fs::Storag
     for (const auto& p : all)
         if (p.kind == fs::NupPackage::AddOn && p.has_romfs) out.add_ons[p.title_id] = fs::BuildRomFs(p.romfs);
     std::erase_if(out.add_ons, [](const auto& a) { return !a.second; });
-    if (out.program_id >> 56 == 4) out.notes.push_back("this is a Switch 2 game; NEXUS's own engine emulates the original Switch, so it is not expected to run. The NEXUS Engine is made for it");
+    out.switch2 = out.program_id >> 56 == 4;
+    if (out.switch2) out.notes.push_back("this is a Switch 2 game; NEXUS's own engine emulates the original Switch, so it is not expected to run. The NEXUS Engine is made for it");
     return "";
 }
 } // namespace
@@ -199,6 +200,7 @@ std::string OpenGame(fs::StoragePtr game, const std::vector<fs::StoragePtr>& ext
     const Archive* update = nullptr;
     if (!find(first + program, base, update)) return "the game has no program " + std::to_string(program);
     out.program_id = first + program;
+    out.switch2 = out.program_id >> 56 == 4;
     auto load = [&](const Archive& a, std::map<std::string, std::vector<u8>>& files, fs::StoragePtr& romfs) -> std::string {
         fs::StoragePtr image;
         if (std::string e = a.nca->OpenFs(0, image, base->nca.get()); !e.empty()) return "program NCA ExeFS: " + e;
