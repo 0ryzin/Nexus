@@ -23,6 +23,7 @@
 #include "common/png.h"
 #include "fs/keys.h"
 #include "fs/storage.h"
+#include "fs/romfs.h"
 #include "gpu/vk/disk_cache.h"
 #include "gpu/vk/presenter.h"
 #include "horizon/present_vk.h"
@@ -600,6 +601,15 @@ void Session::Run() {
         rt.kernel().on_trace = [this](std::string_view s) { trail_.Add(s); };
         rt.kernel().on_debug_output = [this](const kernel::Process&, std::string_view s) { trail_.Add("program: " + std::string(s)); };
         struct AtEnd { std::function<void()> fn; ~AtEnd() { fn(); } } write_trail{[this, &rt] { // however it ends
+            if (const auto& reads = rt.config().recent_reads; !reads.empty() && Finished()) { // (only when it stopped by itself)
+                fs::RomFs names;
+                if (const auto image = rt.config().romfs ? rt.config().romfs(program_id_) : nullptr; image && names.Open(image).empty())
+                    for (const auto& [at, size] : reads) {
+                        u64 within = 0;
+                        const std::string path = names.FileAt(at, &within);
+                        trail_.Add("read: " + std::to_string(size) + " bytes of " + (path.empty() ? "the list of files" : path + " at " + std::to_string(within)));
+                    }
+            }
             rt.kernel().on_trace = nullptr;
             std::string why;
             { std::lock_guard<std::mutex> l(m_); why = missing_.empty() ? "" : "\n" + missing_.back(); }

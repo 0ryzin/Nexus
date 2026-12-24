@@ -85,32 +85,37 @@ std::array<std::array<u8, 3>, 128> MakeQuints() {
 const auto kTrits = MakeTrits();
 const auto kQuints = MakeQuints();
 
-// n values of a range from `at` on, of a sequence that ends at `end` (bits past it are zeros).
-void ReadSequence(const Bits128& data, u32 at, u32 end, const Range& r, u32 n, Value* out) {
-    const auto take = [&](u32 k) {
-        u32 v = 0;
-        if (at < end) v = data.Get(at, std::min(k, end - at));
-        at += k;
+// n values of a range from `at` on, of a sequence that ends at `end` (bits past it are zeros); each as digit << bits | bits.
+void ReadSequence(const Bits128& data, u32 at, u32 end, const Range& r, u32 n, u8* out) {
+    // what is left, from its lowest bit
+    u64 lo = at >= 64 ? data.hi >> (at - 64) : at ? data.lo >> at | data.hi << (64 - at) : data.lo, hi = at >= 64 ? 0 : data.hi >> at;
+    const u32 left = end - at;
+    if (left < 64) { lo &= (u64{1} << left) - 1; hi = 0; } else if (left < 128) hi &= (u64{1} << (left - 64)) - 1;
+    const auto take = [&](u32 k) { // 1 to 8 bits
+        const u32 v = static_cast<u32>(lo) & ((1u << k) - 1);
+        lo = lo >> k | hi << (64 - k);
+        hi >>= k;
         return v;
     };
+    const u32 bits = r.bits;
     if (r.trits) {
-        static constexpr u8 kSplit[5] = {2, 2, 1, 2, 1};
         for (u32 i = 0; i < n; i += 5) {
-            u32 t = 0, got = 0;
-            u8 low[5];
-            for (u32 k = 0; k < 5; ++k) { low[k] = static_cast<u8>(take(r.bits)); t |= take(kSplit[k]) << got; got += kSplit[k]; }
-            for (u32 k = 0; k < 5 && i + k < n; ++k) out[i + k] = {low[k], kTrits[t][k]};
+            u32 low[5] = {}, t = 0;
+            const auto one = [&](u32 k, u32 from, u32 digits) { if (bits) low[k] = take(bits); t |= take(digits) << from; };
+            one(0, 0, 2); one(1, 2, 2); one(2, 4, 1); one(3, 5, 2); one(4, 7, 1);
+            const auto& d = kTrits[t];
+            for (u32 k = 0; k < 5 && i + k < n; ++k) out[i + k] = static_cast<u8>(u32{d[k]} << bits | low[k]);
         }
     } else if (r.quints) {
-        static constexpr u8 kSplit[3] = {3, 2, 2};
         for (u32 i = 0; i < n; i += 3) {
-            u32 q = 0, got = 0;
-            u8 low[3];
-            for (u32 k = 0; k < 3; ++k) { low[k] = static_cast<u8>(take(r.bits)); q |= take(kSplit[k]) << got; got += kSplit[k]; }
-            for (u32 k = 0; k < 3 && i + k < n; ++k) out[i + k] = {low[k], kQuints[q][k]};
+            u32 low[3] = {}, q = 0;
+            const auto one = [&](u32 k, u32 from, u32 digits) { if (bits) low[k] = take(bits); q |= take(digits) << from; };
+            one(0, 0, 3); one(1, 3, 2); one(2, 5, 2);
+            const auto& d = kQuints[q];
+            for (u32 k = 0; k < 3 && i + k < n; ++k) out[i + k] = static_cast<u8>(u32{d[k]} << bits | low[k]);
         }
     } else {
-        for (u32 i = 0; i < n; ++i) out[i] = {static_cast<u8>(take(r.bits)), 0};
+        for (u32 i = 0; i < n; ++i) out[i] = static_cast<u8>(take(bits));
     }
 }
 
@@ -348,10 +353,10 @@ void DecodeAstcBlock(const u8 in[16], u32 bw, u32 bh, bool srgb, u8* out, u64 st
     u32 cr = 21;
     while (cr-- > 4) if (SequenceBits(kRanges[cr], values) <= below - start) break;
     if (cr < 4 || SequenceBits(kRanges[cr], values) > below - start) return fill(kError); // fewer than 6 levels
-    Value seq[80];
+    u8 seq[80];
     ReadSequence(b, start, start + SequenceBits(kRanges[cr], values), kRanges[cr], values, seq);
     u8 cv[18 + 8] = {};
-    for (u32 k = 0; k < values; ++k) cv[k] = kTables.colour[cr][seq[k].digit << kRanges[cr].bits | seq[k].bits];
+    for (u32 k = 0; k < values; ++k) cv[k] = kTables.colour[cr][seq[k]];
     Pair ends[4];
     bool hdr[4] = {};
     for (u32 k = 0, at = 0; k < parts; ++k) { hdr[k] = !ReadEndpoints(modes[k], cv + at, ends[k]); at += (modes[k] / 4 + 1) * 2; }
@@ -364,28 +369,46 @@ void DecodeAstcBlock(const u8 in[16], u32 bw, u32 bh, bool srgb, u8* out, u64 st
     // weights: stored from the top bit down
     const Bits128 r{Reverse64(b.hi), Reverse64(b.lo)};
     ReadSequence(r, 0, weight_bits, wr, weights, seq);
-    u8 grid[2][12 * 13 + 14] = {}; // (one row and column more than read: their weight in the interpolation is 0)
-    for (u32 k = 0; k < weights; ++k) grid[k % planes][k / planes] = kTables.weight[m.range][seq[k].digit << wr.bits | seq[k].bits];
+    u8 grid[2][64 + 16]; // (a row and a column more than there are are looked at: their weight in the interpolation is 0)
+    std::memset(grid[0] + weights / planes, 0, 16);
+    if (planes == 1) for (u32 k = 0; k < weights; ++k) grid[0][k] = kTables.weight[m.range][seq[k]];
+    else {
+        std::memset(grid[1] + weights / planes, 0, 16);
+        for (u32 k = 0; k < weights; ++k) grid[k & 1][k >> 1] = kTables.weight[m.range][seq[k]];
+    }
     const bool whole = m.w == bw && m.h == bh;
     const u32 ds = (1024 + bw / 2) / (bw - 1), dt = (1024 + bh / 2) / (bh - 1);
     const Partitioner part(parts > 1 ? b.Get(13, 10) : 0, parts, bw * bh < 31);
+    // Four components at once: (from * 64 + (to - from) * weight + 32) >> 14 gives the high byte of the 16-bit mean.
+    // (vectors of the compiler: SSE2, NEON or plain code)
+    typedef i32 Four __attribute__((vector_size(16)));
+    Four first[4], slope[4];
+    for (u32 k = 0; k < parts; ++k)
+        for (u32 c = 0; c < 4; ++c) { first[k][c] = from[k][0][c] * 64 + 32; slope[k][c] = from[k][1][c] - from[k][0][c]; }
+    const Four plane = {second == 0 ? -1 : 0, second == 1 ? -1 : 0, second == 2 ? -1 : 0, second == 3 ? -1 : 0};
+    struct Step { u16 at; u8 part; } steps[12]; // where each column is in the grid of weights
+    if (!whole) for (u32 x = 0; x < w; ++x) { const u32 gs = (ds * x * (m.w - 1) + 32) >> 6; steps[x] = {static_cast<u16>(gs >> 4), static_cast<u8>(gs & 15)}; }
     for (u32 y = 0; y < h; ++y) {
-        const u32 gt = (dt * y * (m.h - 1) + 32) >> 6, jt = gt >> 4, ft = gt & 15;
+        i32 wt[2][12];
+        if (whole) for (u32 p = 0; p < planes; ++p) for (u32 x = 0; x < w; ++x) wt[p][x] = grid[p][y * bw + x];
+        else {
+            const u32 gt = (dt * y * (m.h - 1) + 32) >> 6, jt = gt >> 4, ft = gt & 15;
+            for (u32 x = 0; x < w; ++x) {
+                const u32 fs = steps[x].part, w11 = (fs * ft + 8) >> 4, w10 = ft - w11, w01 = fs - w11, w00 = 16 - fs - ft + w11, at = steps[x].at + jt * m.w;
+                for (u32 p = 0; p < planes; ++p)
+                    wt[p][x] = static_cast<i32>((grid[p][at] * w00 + grid[p][at + 1] * w01 + grid[p][at + m.w] * w10 + grid[p][at + m.w + 1] * w11 + 8) >> 4);
+            }
+        }
         u8* o = out + y * stride;
         for (u32 x = 0; x < w; ++x, o += 4) {
-            u32 wt[2];
-            if (whole) for (u32 p = 0; p < planes; ++p) wt[p] = grid[p][y * bw + x];
-            else {
-                const u32 gs = (ds * x * (m.w - 1) + 32) >> 6, js = gs >> 4, fs = gs & 15;
-                const u32 w11 = (fs * ft + 8) >> 4, w10 = ft - w11, w01 = fs - w11, w00 = 16 - fs - ft + w11, at = js + jt * m.w;
-                for (u32 p = 0; p < planes; ++p) wt[p] = (grid[p][at] * w00 + grid[p][at + 1] * w01 + grid[p][at + m.w] * w10 + grid[p][at + m.w + 1] * w11 + 8) >> 4;
-            }
             const u32 k = parts > 1 ? part.Of(x, y) : 0;
             if (hdr[k]) { std::memcpy(o, kError, 4); continue; }
-            for (u32 c = 0; c < 4; ++c) {
-                const i32 i = static_cast<i32>(wt[c == second]);
-                o[c] = static_cast<u8>((from[k][0][c] * (64 - i) + from[k][1][c] * i + 32) >> 6 >> 8);
-            }
+            const i32 a = wt[0][x];
+            Four i = {a, a, a, a};
+            if (planes > 1) { const i32 z = wt[1][x]; i = (i & ~plane) | (Four{z, z, z, z} & plane); }
+            const Four v = (first[k] + slope[k] * i) >> 14;
+            const u32 texel = static_cast<u32>(v[0]) | static_cast<u32>(v[1]) << 8 | static_cast<u32>(v[2]) << 16 | static_cast<u32>(v[3]) << 24;
+            std::memcpy(o, &texel, 4);
         }
     }
 }

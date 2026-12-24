@@ -5,6 +5,7 @@
 // invented result.
 #pragma once
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <set>
@@ -78,6 +79,7 @@ struct HostConfig {
     std::string program_path;
     fs::StoragePtr program_file;
     std::string save_root; // host folder for save data ("" = none); never the production engine's
+    std::deque<std::pair<u64, u64>> recent_reads; // of the program's RomFS: offset, size (for the report of a game that stopped)
     std::function<fs::StoragePtr(u64 program_id)> romfs; // the RomFS of a loaded program, if any
     std::set<std::string> open_saves; // (fsp-srv bookkeeping: save data currently mounted)
 

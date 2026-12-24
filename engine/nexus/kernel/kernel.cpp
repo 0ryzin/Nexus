@@ -4,6 +4,7 @@
 #include "kernel/kernel.h"
 #include "kernel/svc32.h"
 
+#include <set>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -467,7 +468,20 @@ void Kernel::HandleExit(const std::shared_ptr<Thread>& t, Process& p, const Gues
         if (a32) Svc32Enter(id, t->context, saved);
         SvcCall call(id, t->context, t.get());
         svc_gap_.clear();
+        SvcNote* note = nullptr;
+        if (on_trace) {
+            const cpu::State& s = t->context;
+            SvcNote& before = svc_notes_[(svc_noted_ + svc_notes_.size() - 1) % svc_notes_.size()];
+            if (before.times && before.id == id && before.thread == t->thread_id && before.in[0] == s.x[0] && before.in[1] == s.x[1] && before.in[2] == s.x[2]) note = &before;
+            else {
+                note = &svc_notes_[svc_noted_++ % svc_notes_.size()];
+                *note = {t->thread_id, 0, {s.x[0], s.x[1], s.x[2], s.x[3]}, 0, 0, id, 0, false};
+            }
+            ++note->times;
+            note->ticks = Ticks();
+        }
         const SvcStatus st = svcs_.Dispatch(call);
+        if (note) { note->done = st == SvcStatus::Done; note->x0 = t->context.x[0]; note->x1 = t->context.x[1]; }
         if (a32) Svc32Leave(id, t->context, saved);
         switch (st) {
         case SvcStatus::Done:
@@ -523,6 +537,48 @@ std::string Kernel::CallersOf(const cpu::State& s, GuestMemory& memory) {
         at = frame[0];
     }
     return out;
+}
+
+void Kernel::DescribeBreak(const cpu::State& s, GuestMemory& memory) {
+    if (!on_trace) return;
+    const size_t n = std::min(svc_noted_, svc_notes_.size());
+    const u64 now = Ticks();
+    for (size_t k = svc_noted_ - n; k < svc_noted_; ++k) {
+        const SvcNote& c = svc_notes_[k % svc_notes_.size()];
+        char ago[32];
+        std::snprintf(ago, sizeof ago, "%.2f", static_cast<double>(now - c.ticks) / 19200.0);
+        std::string line = "before the end: " + std::string(ago) + " ms, thread " + std::to_string(c.thread) + ", " + SvcName(c.id) + "(" + Hex(c.in[0]) + ", " + Hex(c.in[1]) + ", " + Hex(c.in[2]) + ", " + Hex(c.in[3]) + ")";
+        line += c.done ? " = " + Hex(static_cast<u32>(c.x0)) + ", " + Hex(c.x1) : std::string(" (waited)");
+        if (c.times > 1) line += ", " + std::to_string(c.times) + " times";
+        Trace(line);
+    }
+    if (s.aarch32) return;
+    std::string regs = "registers at the end:";
+    for (int k = 0; k < 31; ++k) regs += " " + Hex(s.x[k]);
+    Trace(regs);
+    // Readable text, at most 200 characters of it, that a register or the stack points to (one step further for the start of an object)
+    std::set<u64> seen;
+    int left = 60;
+    const auto text = [&](u64 at, const std::string& where) {
+        char b[200];
+        size_t got = 0;
+        while (got < sizeof b - 1 && memory.Read(at + got, b + got, 1, Access::Read) == MemFault::None && static_cast<u8>(b[got]) >= 0x20 && static_cast<u8>(b[got]) < 0x7F) ++got;
+        if (got < 6 || (got < sizeof b - 1 && b[got] != 0 && b[got] != '\n')) return false;
+        Trace("text near the end (" + where + "): " + std::string(b, got));
+        --left;
+        return true;
+    };
+    const auto look = [&](u64 v, const std::string& where) {
+        if (left <= 0 || v < 0x1000 || !seen.insert(v).second || text(v, where)) return;
+        u64 inner = 0;
+        if (!(v & 7) && memory.Read(v, &inner, 8, Access::Read) == MemFault::None && inner >= 0x1000 && seen.insert(inner).second) text(inner, where + ", by a pointer");
+    };
+    for (int k = 0; k < 31; ++k) look(s.x[k], "X" + std::to_string(k));
+    for (u64 k = 0; k < 1024 && left > 0; ++k) {
+        u64 v = 0;
+        if (memory.Read(s.sp + 8 * k, &v, 8, Access::Read) != MemFault::None) break;
+        look(v, "stack + " + Hex(8 * k));
+    }
 }
 
 // What Horizon does with a fault (facts: Atmosphere's kern_exception_handlers.cpp, svc_types_common.hpp; switchbrew):

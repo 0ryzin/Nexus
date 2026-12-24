@@ -77,4 +77,12 @@ bool RomFs::ListDir(const std::string& path, std::vector<std::string>& dirs, std
     return true;
 }
 
+std::string RomFs::FileAt(u64 offset, u64* within) const {
+    if (offset < data_offset_) return "";
+    offset -= data_offset_;
+    for (const auto& [path, f] : files_)
+        if (offset >= f.offset && offset - f.offset < f.size) { if (within) *within = offset - f.offset; return path; }
+    return "";
+}
+
 } // namespace nexus::fs

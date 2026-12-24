@@ -22,7 +22,7 @@ namespace nexus::gpu::vk {
 inline u32 PickHostMemory(const VkPhysicalDeviceMemoryProperties& m, u32 bits, bool read) {
     constexpr VkMemoryPropertyFlags kHost = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                                     kNot = VK_MEMORY_PROPERTY_PROTECTED_BIT | VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
-    for (const VkMemoryPropertyFlags want : {kHost | (read ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0u), kHost})
+    for (const VkMemoryPropertyFlags want : {read ? kHost | VK_MEMORY_PROPERTY_HOST_CACHED_BIT : kHost, kHost})
         for (u32 i = 0; i < m.memoryTypeCount; ++i)
             if ((bits >> i & 1) && (m.memoryTypes[i].propertyFlags & want) == want && !(m.memoryTypes[i].propertyFlags & kNot)) return i;
     return ~0u;

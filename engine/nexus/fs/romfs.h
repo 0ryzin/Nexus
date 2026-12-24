@@ -22,6 +22,7 @@ public:
     bool FindFile(const std::string& path, File& out) const;
     bool ListDir(const std::string& path, std::vector<std::string>& dirs, std::vector<std::string>& files) const;
     StoragePtr OpenFile(const File& f) const { return Sub(s_, data_offset_ + f.offset, f.size); }
+    std::string FileAt(u64 offset, u64* within = nullptr) const; // the path of the file with this byte of the image; "" for the tables
     size_t file_count() const { return files_.size(); }
 
 private:

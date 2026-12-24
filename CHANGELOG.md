@@ -16,6 +16,7 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 - **NEXUS's own engine uses the graphics card's memory by what the card has**, instead of 512 MiB of textures on every card; thousands of textures no longer reach
   the driver's limit of allocations; and textures are not kept a second time in RAM.
 - **Films (VP9) take about 40% less of the processor on NEXUS's own engine**; the pictures are the same, bit for bit.
+- **When a game gives up on NEXUS's own engine**, the report names the text of the condition that did not hold, the last system calls and the files it read last.
 - **NEXUS's own engine on real graphics cards:** pictures that a game reads back go through faster memory, and large scenes no longer run into the driver's limit of about 4,000 allocations.
 - **Seven more things that shaders do** (found by comparing with Lichii's shader compiler) no longer stop a game on NEXUS's own engine, among them shadow samples read as a vector and the number of the triangle.
 - **Shaders that read one texture in two ways** (a shadow map also as a plain picture, for example) no longer stop a game on NEXUS's own engine.

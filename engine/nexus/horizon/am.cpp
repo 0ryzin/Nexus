@@ -256,7 +256,12 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
             return kReplied;
         });
         s->On(21, [cfg](CmifContext& c) { c.Out<u64>(LanguageCodeValue(cfg->language)); return kReplied; });
-        s->On(22, Ack());          // SetTerminateResult
+        s->On(22, [](CmifContext& c) { // SetTerminateResult(u32): why the program is about to end
+            u32 r = 0;
+            c.In(0, r);
+            c.kernel.Trace("am: the program gives the reason for its end: " + std::to_string(2000 + (r & 0x1FF)) + "-" + std::to_string(10000 + (r >> 9 & 0x1FFF)).substr(1));
+            return kReplied;
+        });
         s->On(40, Returns<u8>(0)); // NotifyRunning
         s->On(67, Ack());          // SetGamePlayRecordingState
         s->On(130, GivesEvent(st->never));

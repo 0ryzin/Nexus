@@ -132,6 +132,9 @@ public:
     // thread can run. It waits until the wall clock is there or something was posted, and returns the emulated time
     // it is then (at most `until`).
     std::function<u64(u64 until)> idler;
+    // What led to the end of a program that gives up (svcBreak): the last system calls with their arguments and results, and text that its
+    // registers and stack point to, such as the condition that did not hold. Told as trace lines.
+    void DescribeBreak(const cpu::State& s, GuestMemory& memory);
     void Trace(std::string_view s) { if (on_trace) on_trace(s); }
     // Something that did not work as on the console, though the program goes on.
     std::function<void(std::string_view)> on_notice;
@@ -149,6 +152,9 @@ public:
     std::function<bool(u64 ticks)> pacer;
 
 private:
+    struct SvcNote { u64 thread = 0, ticks = 0, in[4] = {}, x0 = 0, x1 = 0; u32 id = 0, times = 0; bool done = false; };
+    std::array<SvcNote, 256> svc_notes_{}; // the last calls
+    size_t svc_noted_ = 0;
     ReadStats read_stats_;
     struct Readers;
     std::shared_ptr<Readers> readers_; // host threads, once there is something to read

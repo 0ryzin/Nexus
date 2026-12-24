@@ -350,7 +350,7 @@ private:
 
 class IStorage final : public kernel::ServiceObject {
 public:
-    explicit IStorage(fs::StoragePtr s) : s_(std::move(s)) {}
+    explicit IStorage(fs::StoragePtr s, std::shared_ptr<HostConfig> notes = nullptr) : s_(std::move(s)), notes_(std::move(notes)) {} // `notes`: of the program's own RomFS
     const char* Name() const override { return "fsp-srv:IStorage"; }
     HandlerStatus Dispatch(CmifContext& c) override {
         switch (c.command) {
@@ -361,6 +361,7 @@ public:
             if (off < 0) { c.result = R::InvalidOffset; return kOk; }
             if (static_cast<u64>(off) > s_->Size() || size > s_->Size() - static_cast<u64>(off)) { c.result = R::OutOfRange; return kOk; }
             if (c.request.b.empty() || c.request.b[0].size < size) return c.Gap("IStorage::Read: output buffer smaller than the read");
+            if (notes_) { notes_->recent_reads.emplace_back(off, size); if (notes_->recent_reads.size() > 100) notes_->recent_reads.pop_front(); }
             if (size >= 0x4000 && c.kernel.core_threads()) {
                 c.slow = {[s = s_, off](u64 at, void* to, size_t n) { return s->Read(static_cast<u64>(off) + at, to, n); }, c.request.b[0].address, size, "IStorage::Read: content unreadable (decryption or I/O)"};
                 return kOk;
@@ -382,6 +383,7 @@ public:
 
 private:
     fs::StoragePtr s_;
+    std::shared_ptr<HostConfig> notes_;
 };
 
 // The saves in the save folder that a program may see: its own.
@@ -659,7 +661,7 @@ public:
         case 200: { // OpenDataStorageByCurrentProcess -> IStorage (the program's RomFS)
             auto rom = cfg_->romfs ? cfg_->romfs(c.client.program_id) : nullptr;
             if (!rom) { c.kernel.Trace("fsp-srv: the program has no RomFS"); c.result = R::TargetNotFound; return kOk; }
-            c.out_objects.push_back(std::make_shared<IStorage>(rom));
+            c.out_objects.push_back(std::make_shared<IStorage>(rom, cfg_));
             return kOk;
         }
         case 201: { // OpenDataStorageByProgramId(u64): the RomFS of a program that is there; the console's own applets are not
