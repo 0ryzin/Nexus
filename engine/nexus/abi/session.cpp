@@ -613,7 +613,7 @@ void Session::Run() {
             rt.kernel().on_trace = nullptr;
             std::string why;
             { std::lock_guard<std::mutex> l(m_); why = missing_.empty() ? "" : "\n" + missing_.back(); }
-            std::ofstream(P(ReportPath(".trail.txt")), std::ios::trunc | std::ios::binary) << trail_.Text("NEXUS independent engine " NEXUS_ENGINE_VERSION ", " + S(P(req_.game).filename()) + why, rt.kernel().DescribeThreads());
+            std::ofstream(P(ReportPath(".trail.txt")), std::ios::trunc | std::ios::binary) << trail_.Text("NEXUS independent engine " NEXUS_ENGINE_VERSION ", " + S(P(req_.game).filename()) + why, [&] { auto t = rt.kernel().DescribeThreads(); for (std::string& w : rt.kernel().DescribeWork()) t.push_back(std::move(w)); return t; }());
         }};
         horizon::HostConfig& cfg = rt.config();
         // the console as NEXUS's settings have it, and who plays

@@ -130,6 +130,11 @@ int nx_main(Handle main_thread) {
     u32 half = 0;
     __asm__ volatile("fmov v1.8h, #1.5\n fmov v2.8h, #2.0\n fmul v1.8h, v1.8h, v2.8h\n fcvtzs v1.8h, v1.8h\n addv h1, v1.8h\n fmov %w0, s1" : "=r"(half) :: "v1", "v2");
     CHECK(half == 24 && !undefined, "half precision, eight at a time", half, undefined);
+    u64 heap = 0; // more than the first console's 4 GiB: what Ocarina of Time asks for
+    const Result big = svcSetHeapSize(&heap, 0x1ACC00000ull);
+    if (!big) { *(volatile u32*)heap = 1; *(volatile u32*)(heap + 0x1ACBFFFFCull) = 2; }
+    CHECK(!big && *(volatile u32*)(heap + 0x1ACBFFFFCull) == 2, "a heap of 6.7 GiB", big, heap);
+    svcSetHeapSize(&heap, 0);
     put("NEXUS-GUEST-TEST passed="); put_dec(passed); put(" failed="); put_dec(failed); flush();
     return 0;
 }

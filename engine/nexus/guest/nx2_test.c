@@ -76,6 +76,12 @@ static void draws(TipcService* gsv, TipcService* gpu, TipcService* vi, u32 unuse
     check(!tipcDispatchInOut(gpu, 101, ranges[0], id[0]) && !tipcDispatchInOut(gpu, 101, ranges[1], id[1]) && id[0] && id[1] && id[0] != id[1], "memory for the GPU", id[1]);
     const u32 space = nv_open("/dev/nvhost-as-gpu"), group = nv_open("/dev/nvhost-tsg-gpu"), channel = nv_open("/dev/nvhost-gpu");
     check(space != ~0u && group != ~0u && channel != ~0u, "devices", channel);
+    const u32 control = nv_open("/dev/nvhost-ctrl-gpu"), map_in[2] = { control, 0xC0084713 };
+    u8 arg[8] = { 0 }, places[24];
+    u32 failed_with = ~0u;
+    memset(places, 0xC0, sizeof places);
+    check(!serviceDispatchInOut(&nv, 12, map_in, failed_with, .buffer_attrs = { SfBufferAttr_HipcAutoSelect | SfBufferAttr_In, SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out, SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out },
+                                .buffers = { { arg, 8 }, { arg, 8 }, { places, sizeof places } }) && !failed_with && !places[0] && !places[1] && places[23] == 5, "where the shader processors are", places[23]);
     struct { u32 flags, fd, big, pad; u64 start, end, split; } as = { 5, 0, 0, 0, 0x8000000, 0xC000000000ull, 0 };
     u32 fd = channel, priority[2] = { 0, 0 }, join[6] = { channel, 0, 0, 0, 0, 0 };
     struct { u32 cls, flags; u64 id; } object = { 0xC797, 0, 0 };

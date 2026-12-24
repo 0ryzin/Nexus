@@ -195,6 +195,7 @@ void Kernel::CoreMain(u32 index, u64 max_instructions) {
         if (t->state != ThreadState::Runnable) continue; // its process ended meanwhile
         const GuestExit e = Classify(h);
         if (e.event == GuestEvent::SliceEnd) {
+            if (places_.size() < 100'000) ++places_[t->context.pc / 64];
             if (turn_over) Requeue(*t);
             continue;
         }

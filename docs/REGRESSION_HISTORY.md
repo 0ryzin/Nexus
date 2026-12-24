@@ -1259,6 +1259,12 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 9b showed** (24 Dec 2026, both games ended themselves). *Ocarina of Time*: `SetHeapSize(0x1ACC00000)` failed with 0xCA01, because the
+  first console's limit of 4 GiB was applied to a Switch 2 game (`kernel/svc_impl.cpp`; now the size of its heap region; `guest_switch2` asks for the
+  same size). *Final Fantasy Resonance*: `/dev/nvhost-ctrl-gpu` 0x13 (VSMS_MAPPING: which cluster each shader processor is in) was missing (`horizon/nvdrv.cpp`;
+  `guest_nx2`). Its loading took 28 s where the production engine takes 3: Poll came back at once whatever its timeout, so a network thread asked
+  thousands of times; and reads from 16 KiB on went through another thread (now from 64 KiB on). Whether that was all of it, build 10's trail says: it lists the
+  requests that took longest and where the program spent its time. **Not yet run with the games.**
 - **Five faults on the way of a Switch 2 game, found before a game met them** (24 Dec 2026, after build 9), by a program that uses the console's driver as
   Ocarina does in the production engine's log: the driver's session was refused without Initialize; an address space with flags 5 was a bad value; a queue
   that waits for a word that the program writes was never looked at again; words behind such a wait could be old ones, read ahead; a compute launch could

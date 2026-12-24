@@ -188,6 +188,8 @@ ServicePtr MakeBsd(const std::string& name, std::shared_ptr<Sockets> st) {
         }
         size_t w = 0;
         if (!f.empty() && !c.WriteAutoBuffer(0, f.data(), f.size(), &w)) return c.Gap("Poll: the entries cannot be written back");
+        i32 wait = 0; // ms, -1 without end; here at most 5, after which the caller looks again (it would otherwise ask without a pause)
+        if (!ready && c.In(4, wait) && wait) c.wait_ns = (wait < 0 ? 5 : std::min(wait, 5)) * 1'000'000ll;
         return answer(c, ready);
     });
     s->On(7, [answer](CmifContext& c) { answer(c, -1, kOpNotSupp); c.Out<u32>(0); return kReplied; }); // Sysctl

@@ -814,6 +814,20 @@ public:
             if (!io.extra_out.empty()) std::memcpy(io.extra_out.data(), g, std::min<size_t>(io.extra_out.size(), 0xA0));
             return NvSuccess;
         }
+        case 0x12: // NUM_VSMS {out how many shader processors, reserved}
+            if (!io.Need(8)) return NvInvalidSize;
+            io.Put<u32>(0, io.c.client.switch2 ? 12 : 2);
+            io.Put<u32>(4, 0);
+            return NvSuccess;
+        case 0x13: { // VSMS_MAPPING {address}: {u8 GPC, u8 TPC} for each shader processor (one a TPC; the Switch 2: two)
+            if (!io.Need(8) || io.extra_out.size() < 2) return NvInvalidSize;
+            const u32 each = io.c.client.switch2 ? 2 : 1, tpcs = io.c.client.switch2 ? 6 : 2;
+            for (size_t k = 0; k + 1 < io.extra_out.size(); k += 2) {
+                io.extra_out[k] = 0;
+                io.extra_out[k + 1] = static_cast<u8>(std::min<size_t>(k / 2 / each, tpcs - 1));
+            }
+            return NvSuccess;
+        }
         case 0x1F: // GET_ENGINE_INFO (Switch 2)
             if (!io.c.client.switch2) return Gap(io, std::string(Path()) + " " + IoName(io));
             return EngineInfo(io);

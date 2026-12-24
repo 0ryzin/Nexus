@@ -69,6 +69,9 @@ public:
                                            u64 program_id, u64 total_memory);
     // One line for each thread: what it does or waits for, and where it was called from. While no guest code runs.
     std::vector<std::string> DescribeThreads() const;
+    // Where the time went, for the report: the requests that took the services longest, and where in the program slices ended.
+    std::vector<std::string> DescribeWork() const;
+    void CountRequest(const char* service, u32 command, u64 ns) { auto& c = request_costs_[{service, command}]; ++c.first; c.second += ns; }
     static std::string CallersOf(const cpu::State& s, GuestMemory& memory);
     // A fault of thread t: the program's own handler runs (true), or there is none to run.
     bool EnterUserException(const std::shared_ptr<Thread>& t, Process& p, const GuestExit& e, const std::string& what);
@@ -116,6 +119,7 @@ public:
     std::atomic<int> host_work{0};
     // `t` waits until the data is in the client's memory.
     void ReadSlowly(Process& p, Thread& t, SlowRead r);
+    void HoldBack(Thread& t, i64 ns) { Block(t, WaitKind::Sleep, ns); } // a reply that is already there
     struct ReadStats { std::atomic<u64> bytes{0}, ns{0}, worst_ns{0}; }; // of those; the time is what threads waited
     const ReadStats& read_stats() const { return read_stats_; }
     // From other host threads: runs `fn` on this kernel's thread before the next guest slice, and ends the
@@ -156,6 +160,8 @@ private:
     std::array<SvcNote, 256> svc_notes_{}; // the last calls
     size_t svc_noted_ = 0;
     ReadStats read_stats_;
+    std::map<std::pair<std::string, u32>, std::pair<u64, u64>> request_costs_; // how often, ns
+    std::unordered_map<u64, u32> places_; // of slices' ends: pc / 64
     struct Readers;
     std::shared_ptr<Readers> readers_; // host threads, once there is something to read
     friend struct SvcImpl;

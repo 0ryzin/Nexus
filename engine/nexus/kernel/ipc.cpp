@@ -3,6 +3,7 @@
 // parsing (hipc.h), CMIF request/response framing, handle transfer. Original NEXUS code.
 // CMIF framing from https://switchbrew.org/wiki/HIPC ("SFCI"/"SFCO" headers, 16-byte aligned raw
 // data with 0x10 bytes of padding in total).
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <span>
@@ -331,7 +332,10 @@ HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::s
         }
         k.Trace(std::string("ipc: ") + root.Name() + " control " + std::to_string(cmd));
     } else {
-        if (target->Dispatch(ctx) == HandlerStatus::NotImplemented) {
+        const auto from = std::chrono::steady_clock::now();
+        const HandlerStatus answered = target->Dispatch(ctx);
+        k.CountRequest(target->Name(), cmd, static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count()));
+        if (answered == HandlerStatus::NotImplemented) {
             gap = std::string(target->Name()) + " command " + std::to_string(cmd) + " is not implemented in NEXUS" +
                   (ctx.gap.empty() ? "" : ": " + ctx.gap);
             if (!k.keep_going()) return HandlerStatus::NotImplemented;
@@ -360,6 +364,7 @@ HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::s
     }
     const HandlerStatus sent = Reply(k, p, at, size, t, ctx, payload, true, move_sessions, gap, target->Name(), clone_domain);
     if (sent == HandlerStatus::Replied && ctx.slow.size && ctx.result.ok()) k.ReadSlowly(p, t, std::move(ctx.slow));
+    else if (sent == HandlerStatus::Replied && ctx.wait_ns > 0) k.HoldBack(t, ctx.wait_ns);
     return sent;
 }
 

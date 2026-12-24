@@ -370,8 +370,8 @@ struct SvcImpl {
     SvcStatus SetHeapSize(SvcCall& c) {
         const u64 size = c.X(1);
         Process& p = P(c);
-        const Region& heap = p.layout.heap;
-        if (size % 0x200000 || size > (u64{1} << 32)) return Done(c, result::InvalidSize);
+        const Region& heap = p.layout.heap; // (the first console allows 4 GiB; games of the Switch 2 ask for more)
+        if (size % 0x200000 || size > (p.switch2 ? heap.size : u64{1} << 32)) return Done(c, result::InvalidSize);
         if (size > heap.size) return Done(c, result::OutOfMemory);
         if (size > p.heap_size) {
             const u64 grow = size - p.heap_size;

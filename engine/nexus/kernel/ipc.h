@@ -72,6 +72,7 @@ struct CmifContext {
     std::vector<ObjectPtr> out_copy; // kernel objects whose handles are copied to the client
     std::vector<std::shared_ptr<ServiceObject>> in_objects; // domain input objects (in the order sent)
     bool tipc = false;              // the request came as TIPC
+    i64 wait_ns = 0;                // the client gets the reply after this time
     SlowRead slow;                  // with a reply that is otherwise complete (Kernel::core_threads only)
     std::string gap;                // set with NotImplemented: what is missing
 

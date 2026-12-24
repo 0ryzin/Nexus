@@ -113,7 +113,7 @@ public:
             if (static_cast<u64>(off) > fsize) { c.result = R::OutOfRange; return kOk; }
             if (c.request.b.empty()) return c.Gap("IFile::Read without an output buffer");
             const u64 n = std::min<u64>({size, fsize - static_cast<u64>(off), c.request.b[0].size});
-            if (n >= 0x4000 && c.kernel.core_threads()) {
+            if (n > 0x10000 && c.kernel.core_threads()) {
                 c.slow = {[f = f_, off](u64 at, void* to, size_t k) { return f->Read(static_cast<u64>(off) + at, to, k); }, c.request.b[0].address, n, "host read failed on " + path_};
                 c.Out<u64>(n);
                 return kOk;
@@ -362,7 +362,7 @@ public:
             if (static_cast<u64>(off) > s_->Size() || size > s_->Size() - static_cast<u64>(off)) { c.result = R::OutOfRange; return kOk; }
             if (c.request.b.empty() || c.request.b[0].size < size) return c.Gap("IStorage::Read: output buffer smaller than the read");
             if (notes_) { notes_->recent_reads.emplace_back(off, size); if (notes_->recent_reads.size() > 100) notes_->recent_reads.pop_front(); }
-            if (size >= 0x4000 && c.kernel.core_threads()) {
+            if (size > 0x10000 && c.kernel.core_threads()) {
                 c.slow = {[s = s_, off](u64 at, void* to, size_t n) { return s->Read(static_cast<u64>(off) + at, to, n); }, c.request.b[0].address, size, "IStorage::Read: content unreadable (decryption or I/O)"};
                 return kOk;
             }

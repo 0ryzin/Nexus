@@ -517,6 +517,23 @@ void Kernel::HandleExit(const std::shared_ptr<Thread>& t, Process& p, const Gues
     }
 }
 
+std::vector<std::string> Kernel::DescribeWork() const {
+    std::vector<std::string> out;
+    std::vector<std::pair<std::pair<std::string, u32>, std::pair<u64, u64>>> c(request_costs_.begin(), request_costs_.end());
+    std::sort(c.begin(), c.end(), [](const auto& a, const auto& b) { return a.second.second > b.second.second; });
+    for (size_t k = 0; k < std::min<size_t>(c.size(), 12); ++k)
+        out.push_back("requests: " + c[k].first.first + " command " + std::to_string(c[k].first.second) + ": " + std::to_string(c[k].second.first) + " times, " + std::to_string(c[k].second.second / 1'000'000) + " ms in the service");
+    out.push_back("reads by another thread: " + std::to_string(read_stats_.bytes / 1024) + " KiB, " + std::to_string(read_stats_.ns / 1'000'000) + " ms waited");
+    std::vector<std::pair<u64, u32>> p(places_.begin(), places_.end());
+    std::sort(p.begin(), p.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    u64 all = 0;
+    for (const auto& x : p) all += x.second;
+    for (size_t k = 0; k < std::min<size_t>(p.size(), 20); ++k) out.push_back("code: " + Hex(p[k].first * 64) + ": " + std::to_string(p[k].second) + " of " + std::to_string(all) + " looks");
+    for (const auto& pr : processes_)
+        for (const auto& t : pr->threads) if (t->cpu_cycles / 1'020'000 >= 100) out.push_back("thread " + std::to_string(t->thread_id) + " ran " + std::to_string(t->cpu_cycles / 1'020'000) + " ms");
+    return out;
+}
+
 std::vector<std::string> Kernel::DescribeThreads() const {
     static const char* const states[] = {"created", "runnable", "waiting", "ended"};
     static const char* const waits[] = {"", " for objects", " (sleep)", " for a mutex", " for a condition variable", " for an address", " for data"};
