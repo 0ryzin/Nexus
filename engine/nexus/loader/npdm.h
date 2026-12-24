@@ -23,6 +23,7 @@ struct Npdm {
     u32 system_resource_size = 0, main_stack_size = 0;
     std::string name;
     u64 program_id = 0;
+    bool switch2() const { return program_id >> 56 == 4; } // Nintendo numbers the programs for the Switch 2 04..., the Switch's 01...
     // kernel capabilities (ACI0)
     bool has_thread_info = false;
     u8 lowest_priority = 63, highest_priority = 0, min_core = 0, max_core = 3;

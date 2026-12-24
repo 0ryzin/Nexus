@@ -33,6 +33,8 @@ type RunState struct {
 	// EngineName: the engine the game runs on, in full; Independent: it is the independent one
 	EngineName  string `json:"engineName,omitempty"`
 	Independent bool   `json:"independent,omitempty"`
+	// System: the console the game is made for: switch1 | switch2 (by its title number); empty for homebrew
+	System string `json:"system,omitempty"`
 	// Suspended: the game is paused and hidden while NEXUS Home is shown (session kept).
 	Suspended bool `json:"suspended,omitempty"`
 	// Background: while suspended, the game keeps running (muted, no input) behind NEXUS
@@ -606,7 +608,7 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 		req.SaveFolders = e.app.Saves.SaveFolders(profileID)
 	}
 	st := RunState{Running: true, Phase: "starting", Stage: "preparing", Started: nowUnix(), ProfileID: profileID, Mode: "game",
-		GameKey: g.Key, Title: g.Title, Emulator: engineID, EmuName: "NEXUS", EngineName: who.Name(), Independent: who.Independent, Volume: vol}
+		GameKey: g.Key, Title: g.Title, Emulator: engineID, EmuName: "NEXUS", EngineName: who.Name(), Independent: who.Independent, System: titleSystem(g.TitleID), Volume: vol}
 	e.crash.begin(sessionRecord{Game: g.Title, GameKey: g.Key, TitleID: g.TitleID, Phase: st.Phase, Stage: st.Stage,
 		Engine: who.Label(), EngineDir: e.Builds.ActiveDir(), EngineSHA: engineDLLHash(e.Builds.ActiveDir()),
 		Commit: engineCommit(e.Builds.ActiveDir()), Settings: sessionSettings(cfg)})

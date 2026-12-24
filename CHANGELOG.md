@@ -6,6 +6,9 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 
 ## Unreleased (after the 0.9.14 packages)
 
+- **Switch 2 games on NEXUS's own engine: the first stage.** They are recognised, loaded and started as Switch 2 programs (the newer processor's
+  instructions, its clock, its memory), and stop where the engine's support ends, with a message that names it. None runs yet; the NEXUS Engine is
+  still the one to play them on. The loading screen now also says which console a game is made for.
 - **NEXUS says which engine runs a game**: on the loading screen, the running game's card, the performance bar, in Settings and in the logs. After
   changing the engine, games do not start until NEXUS has been closed and opened again; before, they ran on the old engine without a word.
 - **Games that open several connections to the file system** no longer stop on NEXUS's own engine (*Final Fantasy Resonance* stopped there; not

@@ -12,6 +12,7 @@ namespace nexus::jit {
 struct TranslateOptions {
     u32 max_insts = 32;       // block length limit
     bool interp_only = false; // translate every instruction as Interp (for testing the plumbing)
+    bool a78c = false;       // the Switch 2's processor (cpu::Features::a78c)
     SimdSupport simd = nullptr; // the floating-point and SIMD instructions the back end takes (none: all interpreted)
     SimdFormSupport simd32 = nullptr; // the same for AArch32
     bool vfp = true;            // AArch32: the back end does FPSCR's mode (Advanced SIMD arithmetic has its own)

@@ -56,6 +56,11 @@ enum class Op : u8 {
     FpCondSel,    // FCSEL
     FpData3,      // FMADD, FMSUB, FNMADD, FNMSUB
     FpConv,       // FCVT[NPMZA][SU], SCVTF, UCVTF (integer and fixed-point), FMOV general <-> FP
+    // Armv8.1 to 8.5, which the Switch 2's processor (Cortex-A78C) has and the Switch's does not
+    Atomic,       // LDADD, LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN, LDUMAX, LDUMIN (opc 0-7), SWP (8)
+    CompareSwap,  // CAS; sub: CASP
+    PointerAuth,  // PACIA ... AUTDZB, XPACI, XPACD (opc: the opcode field), PACGA (opc 64)
+    FlagOp,       // RMIF (opc 0), SETF8 (1), SETF16 (2), CFINV (3), XAFLAG (4), AXFLAG (5)
     Simd,         // Advanced SIMD (NEON); Inst::vclass says which instruction group
     VecLdSt,      // LD1-LD4 / ST1-ST4 (multiple and single structure) and LD1R-LD4R; see DecodeSimdLdSt
 };
@@ -66,6 +71,7 @@ enum class VClass : u8 {
     None,
     ThreeSame, Copy, ModImm, Permute, Extract, TableLookup,
     TwoRegMisc, AcrossLanes, ThreeDifferent, ShiftImm, IndexedElem,
+    ThreeExtra, // SQRDMLAH, SQRDMLSH, SDOT, UDOT
     ScalarCopy, ScalarThreeSame, ScalarTwoRegMisc, ScalarPairwise, ScalarThreeDifferent,
     ScalarShiftImm, ScalarIndexed,
     LdStMulti, LdStSingle,
@@ -92,6 +98,7 @@ struct Inst {
     u64 wmask = 0, tmask = 0; // bitmask immediate and bitfield masks
     u8 size = 0;           // load/store: log2 of the access size in bytes
     bool load = false;
+    bool ordered = false;  // LDAPUR and STLUR: acquire, release
     bool sign_extend = false; // a signed load
     bool to_64 = false;    // a signed load that sign-extends into a 64-bit register
     Index index = Index::Offset;
@@ -99,6 +106,7 @@ struct Inst {
     u8 ftype = 0;          // scalar FP: 0 single, 1 double, 3 half (2: the FMOV Vd.D[1] forms)
     VClass vclass = VClass::None; // Op::Simd: which group
     u8 fbits = 0;          // FpConv fixed-point: number of fraction bits (0 for integer conversions)
+    bool a78c = false;     // an instruction (or field) the Switch's Cortex-A57 lacks and the Switch 2's Cortex-A78C, or a later one, has
     const char* name = "";  // the canonical mnemonic family, for diagnostics and decoder tests
 };
 
@@ -110,6 +118,15 @@ Inst DecodeSimd(u32 word);
 // multiple; imms = interleave factor (multiple structures); size = log2 element bytes; amount = element
 // index (single structure); sub = load-and-replicate; n = single structure form; load; index/rm = post-index.
 Inst DecodeSimdLdSt(u32 word);
+
+// The SIMD instructions among those of Inst::a78c: half precision (FEAT_FP16),
+// FEAT_RDM, FEAT_DotProd. The recompilers leave these to the interpreter.
+inline bool IsNewSimd(const Inst& i) {
+    if (i.op != Op::Simd) return false;
+    const u32 opcode = i.raw >> 12 & 15;
+    return i.ftype == 3 || i.vclass == VClass::ThreeExtra ||
+           ((i.vclass == VClass::IndexedElem || i.vclass == VClass::ScalarIndexed) && (opcode == 14 || ((opcode == 13 || opcode == 15) && (i.raw >> 29 & 1))));
+}
 
 // Decode one 32-bit instruction word. Never fails: unallocated encodings give Op::Undefined.
 Inst Decode(u32 word);

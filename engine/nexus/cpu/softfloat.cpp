@@ -113,7 +113,7 @@ Un Unpack(Fmt f, u64 bits, Ctx& c, bool conversion = false) {
     }
     if (ex == 0) {
         if (frac == 0) { u.k = K::Zero; return u; }
-        if (c.fz(f)) { c.flags |= kIDC; u.k = K::Zero; return u; }
+        if (c.fz(f)) { if (f != Fmt::Half) c.flags |= kIDC; u.k = K::Zero; return u; }
         m = frac;
         e = fi.emin - static_cast<int>(fi.F);
     } else {
@@ -500,7 +500,9 @@ u64 RoundInt(Fmt f, u64 a, Rnd mode, bool exact, Ctx& c) {
     return r;
 }
 
-u64 ConvertMode(Fmt from, Fmt to, u64 a, Ctx& c, Rnd mode) {
+u64 ConvertMode(Fmt from, Fmt to, u64 a, Ctx& outer, Rnd mode) {
+    // conversions take and give half-precision denormals whatever FPCR.FZ16 is (FPUnpackCV, FPRoundCV)
+    struct Local : Ctx { Ctx& o; explicit Local(Ctx& x) : Ctx{x.fpcr & ~kFZ16, 0}, o(x) {} ~Local() { o.flags |= flags; } } c(outer);
     const Un x = Unpack(from, a, c, true);
     const bool to_ahp = to == Fmt::Half && c.ahp();
     const Info fs = Inf(from), fd = Inf(to);

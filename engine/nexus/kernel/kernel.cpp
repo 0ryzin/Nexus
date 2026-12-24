@@ -219,6 +219,7 @@ Result Kernel::CreateThread(Process& p, u64 entry, u64 arg, u64 stack_top, i32 p
         t->context.sp = stack_top;
     }
     t->context.tpidrro_el0 = tls;
+    t->context.cntfrq_el0 = p.CounterHz();
     t->tls_address = tls;
     t->priority = priority;
     t->ideal_core = core;
@@ -406,7 +407,8 @@ cpu::Interpreter& Kernel::InterpreterFor(Process& p, u32 core) {
     auto& slots = cores_[&p];
     if (!slots[core]) {
         slots[core] = std::make_unique<cpu::Interpreter>(*p.memory);
-        slots[core]->read_counter = [this] { return Ticks(); };
+        slots[core]->features = {.a78c = p.switch2, .fp16 = p.switch2};
+        slots[core]->read_counter = [this, &p] { return p.GuestTicks(Ticks()); };
     }
     return *slots[core];
 }
@@ -433,8 +435,10 @@ jit::Jit& Kernel::JitFor(Process& p, u32 core) {
     }
     auto& j = code->jits[core];
     if (!j) {
-        j = std::make_unique<jit::Jit>(*p.memory);
-        j->read_counter = [this] { return Ticks(); };
+        jit::JitOptions o;
+        o.translate.a78c = p.switch2;
+        j = std::make_unique<jit::Jit>(*p.memory, o);
+        j->read_counter = [this, &p] { return p.GuestTicks(Ticks()); };
         j->on_icache_invalidate = [c = code.get()](u64 addr) { c->shared.Changed(addr & ~u64{63}, 64); };
         j->Share(code->shared);
     }

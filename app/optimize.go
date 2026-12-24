@@ -333,6 +333,17 @@ func recommend(h Hardware, c DeviceClass, p OptProfile, demand string) (map[stri
 	return v, why
 }
 
+// titleSystem names the console a title is made for as the engine does: switch1, switch2, or "" when the number does not say.
+func titleSystem(id string) string {
+	switch {
+	case isSwitch2Title(id):
+		return "switch2"
+	case len(id) == 16 && strings.HasPrefix(id, "01"):
+		return "switch1"
+	}
+	return ""
+}
+
 // isSwitch2Title reports whether a title ID belongs to a Switch 2 program (04xxxxxxxxxxxxxx).
 func isSwitch2Title(id string) bool {
 	return len(id) == 16 && strings.HasPrefix(strings.ToUpper(id), "04")

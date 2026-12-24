@@ -49,6 +49,12 @@ public:
     u64 program_id = 0;
     ProcessState state = ProcessState::Created;
     bool state_changed = false;
+    // A program for the Switch 2: its threads have the newer processor's instructions and see a counter of 31.25 MHz, and
+    // svcGetInfo has the types that console added.
+    bool switch2 = false;
+    u64 CounterHz() const { return switch2 ? 31'250'000 : 19'200'000; }
+    // The kernel counts in the Switch's 19.2 MHz ticks; what the program is shown (31.25 / 19.2 = 625 / 384)
+    u64 GuestTicks(u64 t) const { return switch2 ? t / 384 * 625 + t % 384 * 625 / 384 : t; }
     bool homebrew = false; // started without a game's metadata (NRO, single NSO)
     bool exit_requested = false; // set by a service (am's Exit): the process ends when the command returns
     Capabilities caps;

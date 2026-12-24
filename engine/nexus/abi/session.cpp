@@ -267,7 +267,7 @@ std::string Session::StatusJson() {
         char b[24];
         std::snprintf(b, sizeof b, "%016llX", static_cast<unsigned long long>(program_id_));
         w.Str("programId", b);
-        w.Str("system", "switch1");
+        w.Str("system", switch2_ ? "switch2" : "switch1");
     }
     w.Bool("suspended", suspended_ || background_); // (NEXUS Home is showing in both)
     w.Bool("background", background_);
@@ -692,11 +692,17 @@ void Session::Run() {
         } else {
             return Fail("format", "the independent engine opens NSP, NSZ, XCI, XCZ, NUP, NCA, NRO and NSO files and ExeFS folders (" + S(game.filename()) + ")");
         }
-        if (rt.switch2()) // (whatever the package: the console it is made for has another processor, graphics and system)
-            return Fail("unsupported-file", "This is a Nintendo Switch 2 game. NEXUS's independent engine runs games of the original Switch only. The NEXUS Engine is made for it: switch the independent engine off in Settings, NEXUS Engine, and restart NEXUS.");
         if (!load_error.empty()) return Fail("load", program ? "the game went on to its program " + std::to_string(program) + ": " + load_error : load_error);
         if (stop_) return SetState("stopped");
-        if (auto p = rt.process()) { std::lock_guard<std::mutex> g(m_); program_id_ = p->program_id; }
+        if (auto p = rt.process()) { std::lock_guard<std::mutex> g(m_); program_id_ = p->program_id; switch2_ = p->switch2; }
+        // A Switch 2 game starts as one (its processor, clock and memory), and stops where the first thing is missing. What
+        // that was is in the report; the player is told that such games do not run here yet.
+        const auto fail2 = [this](const std::string& at) {
+            return Fail("unsupported-file", "This is a Nintendo Switch 2 game, and NEXUS's independent engine cannot run those yet. It stopped at: " + Short(at, 200) +
+                                                "\nThe NEXUS Engine is made for it: switch the independent engine off in Settings, NEXUS Engine, and restart NEXUS.");
+        };
+        if (switch2_) { std::lock_guard<std::mutex> g(m_); notes_ += std::string(notes_.empty() ? "" : "\n") + "Switch 2 game: support for these is being built and is not complete"; }
+        const auto started = clock::now();
         // (homebrew has no id, and no record)
         cfg.play_log = play_log ? play_log : (play_log = std::make_shared<horizon::PlayLog>());
         if (!play_log_ && program_id_) {
@@ -804,9 +810,11 @@ void Session::Run() {
             }
             if (r.kind == kernel::RunResult::Stopped) { // a NEXUS gap or a guest fault
                 Missing("(the game stopped here) " + r.message);
+                if (switch2_) return fail2(r.message);
                 return Fail("engine", r.message);
             }
-            if (r.kind == kernel::RunResult::Deadlock) return Fail("deadlock", r.message);
+            if (r.kind == kernel::RunResult::Deadlock) return switch2_ ? fail2("every part of the game waits for something that does not come") : Fail("deadlock", r.message);
+            if (switch2_ && !frames_ && clock::now() - started > std::chrono::minutes(2)) return fail2("two minutes without a picture");
             Loop();
             while (opt.core_threads && suspended_ && !stop_) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));

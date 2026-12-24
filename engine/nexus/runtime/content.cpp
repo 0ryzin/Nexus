@@ -166,7 +166,6 @@ std::string OpenNupGame(const fs::StoragePtr& game, const std::vector<fs::Storag
         if (p.kind == fs::NupPackage::AddOn && p.has_romfs) out.add_ons[p.title_id] = fs::BuildRomFs(p.romfs);
     std::erase_if(out.add_ons, [](const auto& a) { return !a.second; });
     out.switch2 = out.program_id >> 56 == 4;
-    if (out.switch2) out.notes.push_back("this is a Switch 2 game; NEXUS's own engine emulates the original Switch, so it is not expected to run. The NEXUS Engine is made for it");
     return "";
 }
 } // namespace

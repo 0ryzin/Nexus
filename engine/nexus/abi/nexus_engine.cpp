@@ -61,7 +61,7 @@ NEXUS_EXPORT const char* nexus_engine_info(void) {
         w.Str("version", NEXUS_ENGINE_VERSION);
         w.Num("api", 2);
         w.Raw("upstream", "{\"commit\":\"" NEXUS_ENGINE_COMMIT "\",\"base\":\"none (independently implemented)\"}");
-        w.Raw("systems", "[{\"id\":\"switch1\",\"name\":\"Nintendo Switch\",\"status\":\"testing\"}]");
+        w.Raw("systems", "[{\"id\":\"switch1\",\"name\":\"Nintendo Switch\",\"status\":\"testing\"},{\"id\":\"switch2\",\"name\":\"Nintendo Switch 2\",\"status\":\"building\"}]");
         w.Raw("renderers", "[\"vulkan\"]");
         w.Raw("components", "[\"cpu\",\"kernel\",\"services\",\"gpu\",\"audio\",\"input\"]");
         return w.Done();

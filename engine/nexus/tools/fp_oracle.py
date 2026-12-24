@@ -51,7 +51,7 @@ def unpack(f, bits, fpcr, conv=False):
         return (('qnan' if (frac >> (F - 1)) & 1 else 'snan'), sign, Fr(0)), 0
     if exp == 0:
         if frac == 0: return ('zero', sign, Fr(0)), 0
-        if fz_on(f, fpcr): return ('zero', sign, Fr(0)), IDC
+        if fz_on(f, fpcr) and not (conv and f == 'h'): return ('zero', sign, Fr(0)), 0 if f == 'h' else IDC # (half precision: no flag)
         return ('fin', sign, Fr(frac) * Fr(2) ** (emin - F)), 0
     return ('fin', sign, (1 + Fr(frac, 2 ** F)) * Fr(2) ** (exp - bias)), 0
 
@@ -266,6 +266,7 @@ def op_roundint(f, a, fpcr, rnd, exact):
     return res, fl
 
 def op_convert(f, g, a, fpcr):  # f -> g
+    fpcr &= ~(1 << 19) # conversions do not flush half precision (FPUnpackCV, FPRoundCV)
     ta, fa = unpack(f, a, fpcr, conv=True)
     E, F, _, _ = info(f); E2, F2, _, _ = info(g)
     to_ahp = g == 'h' and ahp_on(fpcr)

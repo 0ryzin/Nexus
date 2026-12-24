@@ -31,6 +31,7 @@ bool IsPmull64(const Inst& i) { return i.vclass == VClass::ThreeDifferent && (i.
 } // namespace
 
 SimdKind SimdSupportA64(const Inst& i) {
+    if (cpu::IsNewSimd(i)) return SimdKind::None;
     if (i.op == Op::Simd) {
         if (!HostHas(i.vclass) || IsPmull64(i)) return SimdKind::None;
         if (i.vclass == VClass::ModImm && (i.raw >> 11 & 1)) return SimdKind::None; // half-precision FMOV (FEAT_FP16)

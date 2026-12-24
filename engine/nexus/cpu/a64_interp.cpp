@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "cpu/a64_interp.h"
 
+#include <atomic>
 #include <cstring>
 
 #include <bit>
@@ -148,6 +149,7 @@ HaltInfo Interpreter::Exec(const Inst& i) {
         return h;
     };
 
+    if (i.a78c && !features.a78c) return halt(Halt::Undefined, "an instruction of the Switch 2's processor");
     switch (i.op) {
     case Op::Undefined: return halt(Halt::Undefined, i.name);
     case Op::Unsupported: return halt(Halt::Unsupported, i.name);
@@ -389,6 +391,53 @@ HaltInfo Interpreter::Exec(const Inst& i) {
         if (bit == (i.opc == 1)) next = s_.pc + static_cast<u64>(i.imm);
         return done();
     }
+    case Op::PointerAuth: {
+        // A pointer is never signed: PAC* leave it as it is, AUT* find it so, and every check holds. Programs sign and check with keys
+        // they cannot see, so they cannot tell, but for a signature made to be compared (PACGA), which is one of the same operands always.
+        if (i.opc == 64) { // PACGA: 32 bits in the upper half
+            u64 h = ReadX(i.rn) ^ 0x9E3779B97F4A7C15ull;
+            h = (h ^ h >> 30) * 0xBF58476D1CE4E5B9ull;
+            h ^= ReadSP(i.rm);
+            h = (h ^ h >> 27) * 0x94D049BB133111EBull;
+            WriteX(i.rd, (h ^ h >> 31) & 0xFFFFFFFF00000000ull, true);
+        } else if (i.opc >= 16) { // XPACI, XPACD: the bits of a signature become copies of bit 55
+            const u64 v = ReadX(i.rd), bits = i.opc == 16 ? 0xFFFF000000000000ull : 0x007F000000000000ull; // (data pointers keep their tag)
+            WriteX(i.rd, v >> 55 & 1 ? v | bits : v & ~bits, true);
+        }
+        return done();
+    }
+    case Op::FlagOp:
+        switch (i.opc) {
+        case 0: { // RMIF: bits of a rotated register into the flags of a mask
+            const u32 r = i.raw >> 15 & 63, mask = i.raw & 15;
+            const u64 x = ReadX(i.rn), v = r ? x >> r | x << (64 - r) : x;
+            if (mask & 8) s_.n = v >> 3 & 1;
+            if (mask & 4) s_.z = v >> 2 & 1;
+            if (mask & 2) s_.c = v >> 1 & 1;
+            if (mask & 1) s_.v = v & 1;
+            break;
+        }
+        case 1: case 2: { // SETF8, SETF16
+            const u32 top = i.opc == 1 ? 7 : 15;
+            const u64 x = ReadX(i.rn);
+            s_.n = x >> top & 1;
+            s_.z = !(x & ((u64{2} << top) - 1));
+            s_.v = (x >> top & 1) != (x >> (top + 1) & 1);
+            break;
+        }
+        case 3: s_.c = !s_.c; break; // CFINV
+        case 4: { // XAFLAG
+            const bool n = !s_.c && !s_.z, z = s_.z && s_.c, c = s_.c || s_.z, v = !s_.c && s_.z;
+            s_.n = n; s_.z = z; s_.c = c; s_.v = v;
+            break;
+        }
+        default: { // AXFLAG
+            const bool z = s_.z || s_.v, c = s_.c && !s_.v;
+            s_.n = false; s_.z = z; s_.c = c; s_.v = false;
+            break;
+        }
+        }
+        return done();
     case Op::BranchReg: {
         const u64 target = ReadX(i.rn);
         if (i.opc == 1) WriteX(30, s_.pc + 4, true);
@@ -464,8 +513,10 @@ HaltInfo Interpreter::Exec(const Inst& i) {
     case Op::LoadLiteral:
     case Op::LoadStorePair:
     case Op::LoadStoreImm:
+        if (i.ordered) std::atomic_thread_fence(std::memory_order_seq_cst);
+        [[fallthrough]];
     case Op::LoadStoreReg:
-    case Op::LoadStoreExcl: return ExecLoadStore(i);
+    case Op::LoadStoreExcl: case Op::Atomic: case Op::CompareSwap: return ExecLoadStore(i);
     }
     return halt(Halt::Unsupported, "unhandled op");
 }
@@ -538,6 +589,63 @@ HaltInfo Interpreter::ExecLoadStore(const Inst& i) {
         if (!load(addr, bytes, v, err)) return err;
         if (i.opc == 2) { WriteX(i.rd, static_cast<u64>(SExt(v, 32)), true); }
         else WriteX(i.rd, v, i.opc == 1);
+        return commit();
+    }
+
+    if (i.op == Op::Atomic) { // one step for all others: tried again when another core was faster
+        const unsigned bytes = 1u << i.size;
+        const u64 addr = ReadSP(i.rn), operand = ReadX(i.rm), mask = bytes == 8 ? ~u64{0} : (u64{1} << 8 * bytes) - 1;
+        for (;;) {
+            u64 old;
+            if (!load(addr, bytes, old, err)) return err;
+            const auto sign = [&](u64 x) { return SExt(x, 8 * bytes); };
+            u64 v = 0;
+            switch (i.opc) {
+            case 0: v = old + operand; break;
+            case 1: v = old & ~operand; break;
+            case 2: v = old ^ operand; break;
+            case 3: v = old | operand; break;
+            case 4: v = sign(old) > sign(operand) ? old : operand; break;
+            case 5: v = sign(old) < sign(operand) ? old : operand; break;
+            case 6: v = (old & mask) > (operand & mask) ? old : operand; break;
+            case 7: v = (old & mask) < (operand & mask) ? old : operand; break;
+            default: v = operand; break; // SWP
+            }
+            v &= mask;
+            bool ok = false;
+            const u64 expected[2] = {old, 0};
+            if (const auto f = mem_.CompareExchange(addr, expected, &v, bytes, ok); f != MemFault::None) return Fault(i, f, addr, Access::Write);
+            if (!ok) continue;
+            if (i.rd != 31) WriteX(i.rd, old, i.size == 3);
+            return commit();
+        }
+    }
+    if (i.op == Op::CompareSwap) { // Rs (and its neighbour): what is expected, then what was there; Rt: the new value
+        const unsigned eb = 1u << i.size, bytes = i.sub ? 2 * eb : eb;
+        const u64 addr = ReadSP(i.rn);
+        u8 want[16] = {}, with[16] = {}, found[16] = {};
+        for (unsigned k = 0; k <= unsigned{i.sub}; ++k) {
+            const u64 e = ReadX(static_cast<u8>(i.rm + k)), n = ReadX(static_cast<u8>(i.rd + k));
+            std::memcpy(want + k * eb, &e, eb);
+            std::memcpy(with + k * eb, &n, eb);
+        }
+        for (;;) {
+            bool ok = false;
+            if (const auto f = mem_.CompareExchange(addr, want, with, bytes, ok); f != MemFault::None) return Fault(i, f, addr, Access::Write);
+            if (ok) { std::memcpy(found, want, bytes); break; }
+            // the value that was there: read in one piece, or once more when it is the expected one by now
+            u8 again[16] = {};
+            if (const auto f = mem_.Read(addr, found, bytes); f != MemFault::None) return Fault(i, f, addr, Access::Read);
+            if (!std::memcmp(found, want, bytes)) continue;
+            if (!i.sub) break;
+            if (const auto f = mem_.Read(addr, again, bytes); f != MemFault::None) return Fault(i, f, addr, Access::Read);
+            if (!std::memcmp(found, again, bytes)) break; // (a pair may be read in two halves)
+        }
+        for (unsigned k = 0; k <= unsigned{i.sub}; ++k) {
+            u64 v = 0;
+            std::memcpy(&v, found + k * eb, eb);
+            WriteX(static_cast<u8>(i.rm + k), v, i.size == 3);
+        }
         return commit();
     }
 

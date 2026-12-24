@@ -538,6 +538,7 @@ Result TranslateOne(Tr& t, const cpu::Inst& i) {
     }
     case Op::LoadStoreImm:
     case Op::LoadStoreReg: {
+        if (i.ordered && !i.load) t.Fence(kFenceWeak); // STLUR: like STLR above
         const u32 base = t.XSP(i.rn);
         u32 addr;
         if (i.op == Op::LoadStoreReg) addr = t.Op2(Opc::Add, Ty::I64, base, t.Extend(t.X(i.rm), i.shift == 3 ? 3 : i.shift, i.amount, true));
@@ -558,6 +559,7 @@ Result TranslateOne(Tr& t, const cpu::Inst& i) {
         } else {
             t.Store(addr, i.size, t.X(i.rd));
         }
+        if (i.ordered) t.Fence(i.load ? kFenceLoads : kFenceFull);
         if (i.op == Op::LoadStoreImm && i.index != Index::Offset) t.SetSP(i.rn, t.Op2(Opc::Add, Ty::I64, base, t.C(static_cast<u64>(i.imm))));
         return Result::Continue;
     }
@@ -611,7 +613,7 @@ Block TranslateA64(GuestMemory& mem, u64 pc, const TranslateOptions& opt) {
         g.aux = static_cast<u8>(n);
         b.Emit(g);
         b.guest_insts = n + 1;
-        const Result r = opt.interp_only ? Result::Fallback : TranslateOne(t, i);
+        const Result r = opt.interp_only || (i.a78c && !opt.a78c) ? Result::Fallback : TranslateOne(t, i);
         if (r == Result::EndBlock) return b;
         if (r == Result::Fallback) {
             b.decoded.push_back(i);
@@ -619,7 +621,7 @@ Block TranslateA64(GuestMemory& mem, u64 pc, const TranslateOptions& opt) {
             f.imm = b.decoded.size(); // 1 + index
             b.Emit(f);
             ++b.interp_fallbacks;
-            if (EndsBlockWhenInterpreted(i.op)) {
+            if (EndsBlockWhenInterpreted(i.op) || (i.a78c && !opt.a78c)) {
                 // the interpreter has set the PC; the block just leaves
                 b.Emit(Inst{Opc::Exit});
                 return b;

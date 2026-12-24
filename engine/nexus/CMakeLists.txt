@@ -367,6 +367,8 @@ add_executable(x64_dump tools/x64_dump.cpp)
 target_link_libraries(x64_dump PRIVATE nexus_jit)
 add_executable(a64_dump tools/a64_dump.cpp)
 target_link_libraries(a64_dump PRIVATE nexus_jit)
+add_executable(a64_flat_run tools/a64_flat_run.cpp)
+target_link_libraries(a64_flat_run PRIVATE nexus_jit)
 add_executable(vfp_vs_a64 tools/vfp_vs_a64.cpp)
 target_link_libraries(vfp_vs_a64 PRIVATE nexus_cpu)
 add_executable(t32_vs_a32 tools/t32_vs_a32.cpp)
@@ -487,7 +489,17 @@ if(LLVM_MC AND Python3_FOUND)
   find_program(QEMU_ARM NAMES qemu-arm qemu-arm-static)
   find_program(LLD_FOR_TESTS NAMES ld.lld)
   find_program(OBJCOPY_FOR_TESTS NAMES llvm-objcopy)
+  find_program(QEMU_AARCH64 NAMES qemu-aarch64 qemu-aarch64-static)
   if(LLD_FOR_TESTS AND OBJCOPY_FOR_TESTS)
+    # what the Switch 2's processor adds (atomics, pointer authentication, half precision, ...), against QEMU too
+    set(QEMU_A64_ARG none)
+    if(QEMU_AARCH64)
+      set(QEMU_A64_ARG ${QEMU_AARCH64})
+    endif()
+    foreach(mode interp jit)
+      add_test(NAME a64_v82_vs_qemu_${mode} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/a64_qemu_check.py $<TARGET_FILE:a64_flat_run> ${mode} ${QEMU_A64_ARG} 6000 1)
+    endforeach()
+    set_tests_properties(a64_v82_vs_qemu_jit PROPERTIES SKIP_RETURN_CODE 77)
     if(QEMU_ARM)
       foreach(seed 1 2 3)
         add_test(NAME a32_vs_qemu_${seed} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/a32_qemu_check.py
@@ -578,6 +590,22 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py ${GUEST_OUT}/break/break_test.elf ${GUEST_OUT}/break_test.nro
     DEPENDS ${GUEST_DIR}/crt0.S ${GUEST_DIR}/svc.S ${GUEST_DIR}/break_test.c ${GUEST_DIR}/include/string.h ${GUEST_DIR}/link.ld ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py
     VERBATIM)
+  # A program for the Switch 2, and the same one with a number of the first Switch (guest/switch2_test.c)
+  string(REPLACE "-march=armv8-a+crc" "-mcpu=cortex-a78c" GUEST2_CFLAGS "${GUEST_CFLAGS}")
+  set(o ${GUEST_OUT}/switch2)
+  add_custom_command(
+    OUTPUT ${o}/exefs/main ${o}/exefs/main.npdm ${o}/exefs1/main ${o}/exefs1/main.npdm
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${o}/exefs ${o}/exefs1
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -c ${GUEST_DIR}/crt0.S -o ${o}/crt0.o
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -c ${GUEST_DIR}/svc.S -o ${o}/svc.o
+    COMMAND ${GUEST_CLANG} ${GUEST2_CFLAGS} -c ${GUEST_DIR}/switch2_test.c -o ${o}/switch2_test.o
+    COMMAND ${GUEST_LLD} -pie --no-dynamic-linker -z text -z norelro --hash-style=sysv -T ${GUEST_DIR}/link.ld ${o}/crt0.o ${o}/svc.o ${o}/switch2_test.o -o ${o}/switch2_test.elf
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknso.py ${o}/switch2_test.elf ${o}/exefs/main
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknpdm.py ${o}/exefs/main.npdm --program-id 0x0400000000001000 --system-resource 0x1000000 --services sm:
+    COMMAND ${CMAKE_COMMAND} -E copy ${o}/exefs/main ${o}/exefs1/main
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknpdm.py ${o}/exefs1/main.npdm --system-resource 0x1000000 --services sm:
+    DEPENDS ${GUEST_DIR}/crt0.S ${GUEST_DIR}/svc.S ${GUEST_DIR}/switch2_test.c ${GUEST_DIR}/nx.h ${GUEST_DIR}/link.ld ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknso.py ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknpdm.py
+    VERBATIM)
   # The same program as AArch32 code (ARM, and Thumb-2 for the C part), run in a 32-bit process:
   # exercises the AArch32 interpreter, ARM/Thumb interworking and the 32-bit SVC convention.
   set(GUEST32_CFLAGS --target=armv8a-none-eabi -mfloat-abi=soft -O2 -ffreestanding -fPIE -fvisibility=hidden
@@ -638,7 +666,7 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py ${GUEST_OUT}/jit_plugin.elf ${GUEST_OUT}/jit_plugin.nro
     DEPENDS ${GUEST_DIR}/jit_plugin_crt0.S ${GUEST_DIR}/jit_plugin.c ${GUEST_DIR}/link.ld ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py
     VERBATIM)
-  add_custom_target(guest_programs ALL DEPENDS ${GUEST_OUT}/jit_plugin.nro ${GUEST_OUT}/kernel_test.nro ${GUEST_OUT}/smp_test.nro ${GUEST_OUT}/load_test.nro ${GUEST_OUT}/break_test.nro ${GUEST_OUT}/game_test.nro ${GUEST_OUT}/kernel_test_arm.nro ${GUEST_OUT}/kernel_test_thumb.nro ${GUEST_EXEFS})
+  add_custom_target(guest_programs ALL DEPENDS ${GUEST_OUT}/jit_plugin.nro ${GUEST_OUT}/kernel_test.nro ${GUEST_OUT}/smp_test.nro ${GUEST_OUT}/load_test.nro ${GUEST_OUT}/break_test.nro ${GUEST_OUT}/switch2/exefs/main ${GUEST_OUT}/game_test.nro ${GUEST_OUT}/kernel_test_arm.nro ${GUEST_OUT}/kernel_test_thumb.nro ${GUEST_EXEFS})
   # Packaged content (NCA, NSP) built from the 64-bit ExeFS with SYNTHETIC keys by tools/mknca.py,
   # which encrypts with Python's "cryptography" package (independent of NEXUS's AES). Skipped,
   # and said so, when that package is missing.
@@ -702,6 +730,12 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
     add_test(NAME ${name} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
              $<TARGET_FILE:nexus_run> ${GUEST_OUT}/smp_test.nro 20 ${mode} SetThreadCoreMask GetThreadCoreMask SetThreadActivity MapMemory ${waits})
   endforeach()
+  foreach(mode "" "--jit" "--jit;--core-threads")
+    string(REPLACE ";" "" name "guest_switch2${mode}")
+    string(REPLACE "--" "_" name "${name}")
+    add_test(NAME ${name} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py $<TARGET_FILE:nexus_run> ${GUEST_OUT}/switch2/exefs 12 ${mode})
+  endforeach()
+  add_test(NAME guest_switch2_as_switch COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py $<TARGET_FILE:nexus_run> ${GUEST_OUT}/switch2/exefs1 3 --jit --core-threads)
   add_test(NAME guest_break COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_break_test.py $<TARGET_FILE:nexus_run> ${GUEST_OUT}/break_test.nro --jit --core-threads)
   foreach(mode "" "--jit" "--jit;--core-threads")
     string(REPLACE ";" "" name "guest_load${mode}")

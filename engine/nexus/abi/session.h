@@ -125,6 +125,7 @@ private:
     std::chrono::steady_clock::duration play_new_{};
     u64 play_app_ = 0, play_user_[2] = {};
     u64 program_id_ = 0;
+    bool switch2_ = false; // made for the Switch 2
     std::deque<std::pair<u32, std::shared_ptr<horizon::Dialog>>> dialogs_; // the first one is open
     u32 dialog_ids_ = 0;
     std::deque<float> frame_times_; // milliseconds, oldest first

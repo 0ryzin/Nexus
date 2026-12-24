@@ -83,6 +83,19 @@ u64 DoublingMulHigh(u64 a, u64 b, unsigned bits, bool round, bool& q) {
     return Sat(p >> bits, bits, true, q);
 }
 
+// SQRDMLAH / SQRDMLSH: the accumulator takes part before the one rounding and the one saturation
+u64 RoundingMulAcc(u64 acc, u64 a, u64 b, unsigned bits, bool sub, bool& q) {
+    const i128 p = SExt(a, bits) * SExt(b, bits) * 2;
+    const i128 v = (SExt(acc, bits) << bits) + (sub ? -p : p) + (static_cast<i128>(1) << (bits - 1));
+    return Sat(v >> bits, bits, true, q);
+}
+// SDOT / UDOT: four products of bytes added to a 32-bit element
+u64 Dot(u64 a, u64 b, u64 acc, bool u) {
+    i128 v = static_cast<i128>(acc);
+    for (unsigned k = 0; k < 4; ++k) v += Val(a >> 8 * k & 0xFF, 8, !u) * Val(b >> 8 * k & 0xFF, 8, !u);
+    return static_cast<u64>(v) & 0xFFFFFFFF;
+}
+
 u64 IntLane(unsigned opcode, bool u, unsigned bits, u64 a, u64 b, u64 acc, bool& q) {
     const bool s = !u;
     const i128 x = Val(a, bits, s), y = Val(b, bits, s);
@@ -128,11 +141,12 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
         return h;
     };
     const u32 w = i.raw;
-    const bool scalar = i.vclass >= VClass::ScalarCopy && i.vclass <= VClass::ScalarIndexed;
+    const bool scalar = (i.vclass >= VClass::ScalarCopy && i.vclass <= VClass::ScalarIndexed) || (i.vclass == VClass::ThreeExtra && ((i.raw >> 28) & 1));
     const bool q = scalar ? false : (w >> 30) & 1;
     const bool u = (w >> 29) & 1;
     const unsigned size = (w >> 22) & 3;
     const unsigned total = q ? 16 : 8;
+    const bool half = i.ftype == 3; // half precision: the element size is not in `size`, whose upper bit still means the same
     // Scalar forms operate on lane 0 only: element counts collapse to one.
     auto LN = [&](unsigned eb_) { return scalar ? 1u : total / eb_; };
     auto NL = [&](unsigned eb_) { return scalar ? 1u : 8 / eb_; };
@@ -185,7 +199,7 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
         break;
     }
     case VClass::ThreeSame: {
-        const unsigned opcode = (w >> 11) & 31;
+        const unsigned opcode = ((w >> 11) & 31) | (half ? 24 : 0);
         if (opcode == 3) { // logical; Q selects 8B/16B
             for (unsigned k = 0; k < 16; ++k) {
                 const u8 n = a[k], m = b[k], dd = d[k];
@@ -203,8 +217,8 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
         if (opcode >= 24) {
             // floating point
             const bool sz = size & 1, hi = size >> 1;
-            const Fmt f = sz ? Fmt::Double : Fmt::Single;
-            const unsigned eb = sz ? 8 : 4, lanes = LN(eb);
+            const Fmt f = half ? Fmt::Half : sz ? Fmt::Double : Fmt::Single;
+            const unsigned eb = half ? 2 : sz ? 8 : 4, lanes = LN(eb);
             Ctx c;
             c.fpcr = s_.fpcr;
             auto cmp = [&](u64 x, u64 y, bool signalling) { return fp::Compare(f, x, y, signalling, c); };
@@ -502,8 +516,8 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
             flags = c.flags;
             break;
         }
-        const Fmt f = F(sz);
-        const unsigned fb = sz ? 8 : 4, fl = LN(fb);
+        const Fmt f = half ? Fmt::Half : F(sz);
+        const unsigned fb = half ? 2 : sz ? 8 : 4, fl = LN(fb);
         const u64 full = Mask(fb * 8);
         const unsigned intbits = fb * 8;
         for (unsigned k = 0; k < fl; ++k) {
@@ -557,8 +571,8 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
         const unsigned opcode = (w >> 12) & 31;
         if (opcode == 0x1B) { SetLane(r, 8, 0, GetLane(a, 8, 0) + GetLane(a, 8, 1)); break; }
         const bool sz = size & 1, hi = size >> 1;
-        const Fmt f = sz ? Fmt::Double : Fmt::Single;
-        const unsigned eb = sz ? 8 : 4;
+        const Fmt f = half ? Fmt::Half : sz ? Fmt::Double : Fmt::Single;
+        const unsigned eb = half ? 2 : sz ? 8 : 4;
         Ctx c;
         c.fpcr = s_.fpcr;
         const u64 x = GetLane(a, eb, 0), y = GetLane(a, eb, 1);
@@ -577,15 +591,19 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
         if (opcode == 0x0C || opcode == 0x0F) {
             Ctx c;
             c.fpcr = s_.fpcr;
-            u64 e[4];
-            for (unsigned k = 0; k < 4; ++k) e[k] = GetLane(a, 4, k);
+            const Fmt f = half ? Fmt::Half : Fmt::Single;
+            const unsigned fb = half ? 2 : 4;
             auto op = [&](u64 x, u64 y) {
                 const bool mn = size >> 1;
-                if (opcode == 0x0C) return mn ? fp::MinNum(Fmt::Single, x, y, c) : fp::MaxNum(Fmt::Single, x, y, c);
-                return mn ? fp::Min(Fmt::Single, x, y, c) : fp::Max(Fmt::Single, x, y, c);
+                if (opcode == 0x0C) return mn ? fp::MinNum(f, x, y, c) : fp::MaxNum(f, x, y, c);
+                return mn ? fp::Min(f, x, y, c) : fp::Max(f, x, y, c);
             };
-            const u64 v = op(op(e[0], e[1]), op(e[2], e[3]));
-            SetLane(acc, 4, 0, v);
+            u64 e[8];
+            unsigned n = total / fb;
+            for (unsigned k = 0; k < n; ++k) e[k] = GetLane(a, fb, k);
+            for (; n > 1; n /= 2) for (unsigned k = 0; k < n / 2; ++k) e[k] = op(e[2 * k], e[2 * k + 1]); // in pairs, as the architecture does
+            const u64 v = e[0];
+            SetLane(acc, fb, 0, v);
             flags = c.flags;
         } else {
             i128 sum = 0, best = 0;
@@ -734,8 +752,8 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
         }
         case 0x1C: case 0x1F: { // fixed-point SCVTF/UCVTF, FCVTZS/FCVTZU
             const bool dbl = immh >> 3;
-            const Fmt f = dbl ? Fmt::Double : Fmt::Single;
-            const unsigned fb = dbl ? 8 : 4, n = LN(fb), ib = fb * 8, fbits = 2 * ib - immhb;
+            const Fmt f = half ? Fmt::Half : dbl ? Fmt::Double : Fmt::Single;
+            const unsigned fb = half ? 2 : dbl ? 8 : 4, n = LN(fb), ib = fb * 8, fbits = 2 * ib - immhb;
             Ctx c;
             c.fpcr = s_.fpcr;
             for (unsigned k = 0; k < n; ++k) {
@@ -754,14 +772,14 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
         const unsigned opcode = (w >> 12) & 15;
         const unsigned hbit = (w >> 11) & 1, lbit = (w >> 21) & 1, mbit = (w >> 20) & 1;
         unsigned idx, mreg;
-        if (size == 1) { idx = (hbit << 2) | (lbit << 1) | mbit; mreg = (w >> 16) & 15; }
+        if (size == 1 || half) { idx = (hbit << 2) | (lbit << 1) | mbit; mreg = (w >> 16) & 15; }
         else { idx = size == 3 ? hbit : (hbit << 1) | lbit; mreg = (mbit << 4) | ((w >> 16) & 15); }
         u8 e[16] = {};
         ReadVBytes(mreg, 16, e);
         if (opcode == 0x1 || opcode == 0x5 || opcode == 0x9) { // FMLA, FMLS, FMUL, FMULX
             const bool dbl = size == 3;
-            const Fmt f = dbl ? Fmt::Double : Fmt::Single;
-            const unsigned eb = dbl ? 8 : 4, lanes = LN(eb);
+            const Fmt f = half ? Fmt::Half : dbl ? Fmt::Double : Fmt::Single;
+            const unsigned eb = half ? 2 : dbl ? 8 : 4, lanes = LN(eb);
             const u64 m = GetLane(e, eb, idx);
             Ctx c;
             c.fpcr = s_.fpcr;
@@ -777,6 +795,11 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
         }
         const unsigned eb = 1u << size, bits = eb * 8;
         const u64 m = GetLane(e, eb, idx);
+        if (opcode == 0xE || (u && (opcode == 0xD || opcode == 0xF))) { // SDOT, UDOT ; SQRDMLAH, SQRDMLSH
+            for (unsigned k = 0; k < LN(eb); ++k)
+                SetLane(r, eb, k, opcode == 0xE ? Dot(GetLane(a, 4, k), m, GetLane(d, 4, k), u) : RoundingMulAcc(GetLane(d, eb, k), GetLane(a, eb, k), m, bits, opcode == 0xF, qc));
+            break;
+        }
         if (opcode == 0x0 || opcode == 0x4 || opcode == 0x8 || opcode == 0xC || opcode == 0xD) {
             const unsigned lanes = LN(eb);
             for (unsigned k = 0; k < lanes; ++k) {
@@ -811,6 +834,14 @@ HaltInfo Interpreter::ExecSimd(const Inst& i) {
                 else v = Sat(opcode == 0x3 ? SExt(dd, wb) + SExt(prod, wb) : SExt(dd, wb) - SExt(prod, wb), wb, true, qc);
             }
             SetLane(r, 2 * eb, k, v & Mask(wb));
+        }
+        break;
+    }
+    case VClass::ThreeExtra: {
+        const unsigned opcode = (w >> 11) & 15, eb = 1u << size;
+        for (unsigned k = 0; k < LN(eb); ++k) {
+            const u64 x = GetLane(a, eb, k), y = GetLane(b, eb, k), acc = GetLane(d, eb, k);
+            SetLane(r, eb, k, opcode == 2 ? Dot(x, y, acc, u) : RoundingMulAcc(acc, x, y, eb * 8, opcode == 1, qc));
         }
         break;
     }

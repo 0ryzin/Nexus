@@ -1259,5 +1259,8 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **Half-precision numbers with FPCR.FZ16 set** (24 Dec 2026; found by comparing with QEMU, no game of the first Switch can set it): a denormal
+  input raised the "input denormal" flag, which half precision never does, and conversions between precisions flushed it. `cpu/softfloat.cpp`; the
+  project's own Python model of the arithmetic had the same mistake and is corrected too. Test: `a64_v82_vs_qemu_*`.
 - **`9dea9f8` did not compile with Microsoft's C++ library** (24 Dec 2026): `gpu/vk/device.cpp` used `std::clamp` without `<algorithm>`, which GCC's library brings along.
   The hand-made Windows packages are built with GCC and did not show it; the CI's Windows jobs did.

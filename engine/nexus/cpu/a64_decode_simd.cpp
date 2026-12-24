@@ -36,6 +36,8 @@ Inst Base(Op op, u32 w, const char* name, VClass vc) {
 Inst Undef(u32 w) { return Base(Op::Undefined, w, "undefined", VClass::None); }
 Inst Unsup(u32 w, const char* what) { return Base(Op::Unsupported, w, what, VClass::None); }
 Inst Ok(u32 w, const char* name, VClass vc) { return Base(Op::Simd, w, name, vc); }
+// The half-precision forms (FEAT_FP16) share a class with the others; ftype 3 marks them.
+Inst Half(u32 w, const char* name, VClass vc) { Inst i = Base(Op::Simd, w, name, vc); i.ftype = 3; return i; }
 
 // 0 Q U 01110 size 1 Rm opcode 1 Rn Rd
 Inst DecodeThreeSame(u32 w) {
@@ -173,7 +175,7 @@ Inst DecodeAcrossLanes(u32 w) {
     case 0x03: case 0x0A: case 0x1A: ok = size <= 2 && !(size == 2 && !q); break;
     case 0x1B: ok = !u && size <= 2 && !(size == 2 && !q); break;
     case 0x0C: case 0x0F:
-        if (!u) return (size & 1) ? Undef(w) : Unsup(w, "half-precision across lanes (FEAT_FP16)");
+        if (!u) return (size & 1) ? Undef(w) : Half(w, "simd across lanes (half)", VClass::AcrossLanes);
         ok = !(size & 1) && q; break;   // FMAXNMV/FMINNMV/FMAXV/FMINV: 4S only
     default: ok = false;
     }
@@ -209,7 +211,7 @@ Inst DecodeShiftImm(u32 w) {
     case 0x12: case 0x13: ok = !d64; break;                      // SQSHRN / UQSHRN, ...
     case 0x14: ok = !d64; break;                                 // SSHLL / USHLL
     case 0x1C: case 0x1F:                                        // SCVTF/UCVTF, FCVTZS/FCVTZU fixed-point
-        if ((immh >> 2) == 0) return (immh >> 1) ? Unsup(w, "half-precision fixed-point convert (FEAT_FP16)") : Undef(w);
+        if ((immh >> 2) == 0) return (immh >> 1) ? Half(w, "simd shift by immediate (half)", VClass::ShiftImm) : Undef(w);
         ok = !(d64 && !q);
         break;
     default: ok = false;
@@ -235,7 +237,7 @@ Inst DecodeIndexed(u32 w) {
         return size == 2 ? Unsup(w, "fmlsl2 by element (FEAT_FHM)") : Undef(w);
     case 0x1: case 0x5: case 0x9: { // FMLA / FMLS / FMUL(X); FCMLA by element for U=1 (0x1)
         if (u && opcode != 0x9) return hw ? Unsup(w, "fcmla by element (FEAT_FCMA)") : Undef(w);
-        if (size == 0) return Unsup(w, "half-precision by element (FEAT_FP16)");
+        if (size == 0) return Half(w, "simd indexed element (half)", VClass::IndexedElem);
         if (size == 1) return Undef(w);
         if (size == 3 && (l || !q)) return Undef(w);
         return Ok(w, name, VClass::IndexedElem);
@@ -246,9 +248,9 @@ Inst DecodeIndexed(u32 w) {
     case 0x2: case 0x6: case 0xA: return hw ? Ok(w, name, VClass::IndexedElem) : Undef(w);
     case 0xD: // SQRDMULH (U=0); SQRDMLAH (U=1)
         if (!u) return hw ? Ok(w, name, VClass::IndexedElem) : Undef(w);
-        return hw ? Unsup(w, "sqrdmlah by element (FEAT_RDM)") : Undef(w);
-    case 0xF: return (u && hw) ? Unsup(w, "sqrdmlsh by element (FEAT_RDM)") : Undef(w);
-    case 0xE: return (size == 2) ? Unsup(w, "sdot/udot by element (FEAT_DotProd)") : Undef(w);
+        return hw ? Ok(w, name, VClass::IndexedElem) : Undef(w);
+    case 0xF: return (u && hw) ? Ok(w, name, VClass::IndexedElem) : Undef(w);
+    case 0xE: return (size == 2) ? Ok(w, "sdot/udot by element", VClass::IndexedElem) : Undef(w);
     default: return Undef(w);
     }
 }
@@ -358,8 +360,8 @@ Inst DecodeScalarPairwise(u32 w) {
     const u32 size = Bits(w, 23, 22), opcode = Bits(w, 16, 12);
     if (opcode == 0x1B) return (!u && size == 3) ? Ok(w, "addp (scalar)", VClass::ScalarPairwise) : Undef(w);
     if (opcode == 0x0C || opcode == 0x0D || opcode == 0x0F) {
-        if (!u) return (size & 1) ? Undef(w) : Unsup(w, "half-precision scalar pairwise (FEAT_FP16)");
         if (opcode == 0x0D && (size >> 1)) return Undef(w);
+        if (!u) return (size & 1) ? Undef(w) : Half(w, "fp pairwise (scalar, half)", VClass::ScalarPairwise);
         return Ok(w, "fp pairwise (scalar)", VClass::ScalarPairwise);
     }
     return Undef(w);
@@ -392,7 +394,7 @@ Inst DecodeScalarShiftImm(u32 w) {
     case 0x10: case 0x11: ok = u && !d64; break;
     case 0x12: case 0x13: ok = !d64; break;
     case 0x1C: case 0x1F:
-        if ((immh >> 2) == 0) return (immh >> 1) ? Unsup(w, "half-precision fixed-point convert (FEAT_FP16)") : Undef(w);
+        if ((immh >> 2) == 0) return (immh >> 1) ? Half(w, "simd scalar shift by immediate (half)", VClass::ScalarShiftImm) : Undef(w);
         ok = true;
         break;
     default: ok = false;
@@ -408,14 +410,58 @@ Inst DecodeScalarIndexed(u32 w) {
     switch (opcode) {
     case 0x1: case 0x5: case 0x9:
         if (u && opcode != 0x9) return Undef(w);
-        if (size == 0) return Unsup(w, "half-precision scalar by element (FEAT_FP16)");
+        if (size == 0) return Half(w, "simd scalar indexed element (half)", VClass::ScalarIndexed);
         if (size == 1 || (size == 3 && l)) return Undef(w);
         return Ok(w, name, VClass::ScalarIndexed);
     case 0x3: case 0x7: case 0xB: case 0xC: return (!u && hw) ? Ok(w, name, VClass::ScalarIndexed) : Undef(w);
-    case 0xD: return hw ? (u ? Unsup(w, "sqrdmlah by element (FEAT_RDM)") : Ok(w, name, VClass::ScalarIndexed)) : Undef(w);
-    case 0xF: return (u && hw) ? Unsup(w, "sqrdmlsh by element (FEAT_RDM)") : Undef(w);
+    case 0xD: return hw ? (u ? Ok(w, name, VClass::ScalarIndexed) : Ok(w, name, VClass::ScalarIndexed)) : Undef(w);
+    case 0xF: return (u && hw) ? Ok(w, name, VClass::ScalarIndexed) : Undef(w);
     default: return Undef(w);
     }
+}
+
+// Half precision, three registers: 0 Q U 01110 a 10 Rm 00 opcode 1 Rn Rd (bit 28 set: scalar)
+Inst DecodeThreeSameHalf(u32 w, bool scalar) {
+    const bool u = Bit(w, 29), hi = Bit(w, 23);
+    bool ok = false;
+    switch (Bits(w, 13, 11)) {
+    case 0: case 6: ok = !scalar; break;                         // FMAXNM, FMINNM, FMAX, FMIN and their pairwise forms
+    case 1: ok = !scalar && !u; break;                           // FMLA, FMLS
+    case 2: ok = scalar ? u && hi : true; break;                 // FADD, FSUB, FADDP, FABD
+    case 3: ok = !hi && !(scalar && u); break;                   // FMULX, FMUL
+    case 4: ok = u || !hi; break;                                // FCMEQ ; FCMGE, FCMGT
+    case 5: ok = u; break;                                       // FACGE, FACGT
+    default: ok = u ? !hi && !scalar : true; break;              // FRECPS, FRSQRTS ; FDIV
+    }
+    return ok ? Half(w, "simd three same (half)", scalar ? VClass::ScalarThreeSame : VClass::ThreeSame) : Undef(w);
+}
+
+// Half precision, two registers: 0 Q U 01110 a 111100 opcode 10 Rn Rd (bit 28 set: scalar)
+Inst DecodeTwoRegMiscHalf(u32 w, bool scalar) {
+    const bool u = Bit(w, 29), hi = Bit(w, 23);
+    bool ok = false;
+    switch (Bits(w, 16, 12)) {
+    case 12: case 13: ok = hi; break;                            // FCMGT, FCMGE, FCMEQ, FCMLE (zero)
+    case 14: ok = !u && hi; break;                               // FCMLT (zero)
+    case 15: ok = hi && !scalar; break;                          // FABS, FNEG
+    case 24: ok = !scalar && !(u && hi); break;                  // FRINTN, FRINTP, FRINTA
+    case 25: ok = !scalar; break;                                // FRINTM, FRINTZ, FRINTX, FRINTI
+    case 26: case 27: case 29: ok = true; break;                 // FCVTxx ; SCVTF, UCVTF, FRECPE, FRSQRTE
+    case 28: ok = !hi; break;                                    // FCVTAS, FCVTAU
+    case 31: ok = hi && (scalar ? !u : u); break;                // FRECPX ; FSQRT
+    default: break;
+    }
+    return ok ? Half(w, "simd two-register misc (half)", scalar ? VClass::ScalarTwoRegMisc : VClass::TwoRegMisc) : Undef(w);
+}
+
+// 0 Q U 01110 size 0 Rm 1 opcode 1 Rn Rd (bit 28 set: scalar)
+Inst DecodeThreeExtra(u32 w, bool scalar) {
+    const bool u = Bit(w, 29);
+    const u32 size = Bits(w, 23, 22), opcode = Bits(w, 14, 11);
+    if (opcode <= 1) return u && (size == 1 || size == 2) ? Ok(w, "sqrdmlah/sqrdmlsh", VClass::ThreeExtra) : Undef(w);
+    if (scalar) return Undef(w);
+    if (opcode == 2) return size == 2 ? Ok(w, "sdot/udot", VClass::ThreeExtra) : Undef(w);
+    return Unsup(w, "Advanced SIMD three-register extension (FCMLA, FCADD, matrix multiply, BFloat16)");
 }
 
 } // namespace
@@ -446,9 +492,9 @@ Inst DecodeSimd(u32 w) {
     }
     if (M(op0, "01x1")) {
         if (M(op1, "00") && M(op2, "00xx") && M(op3, "xxx0xxxx1")) return DecodeScalarCopy(w);
-        if (M(op1, "0x") && M(op2, "10xx") && M(op3, "xxx00xxx1")) return Unsup(w, "Advanced SIMD scalar three same FP16");
-        if (M(op1, "0x") && M(op2, "1111") && M(op3, "00xxxxx10")) return Unsup(w, "Advanced SIMD scalar two-register misc FP16");
-        if (M(op1, "0x") && M(op2, "x0xx") && M(op3, "xxx1xxxx1")) return Unsup(w, "Advanced SIMD scalar three same extra");
+        if (M(op1, "0x") && M(op2, "10xx") && M(op3, "xxx00xxx1")) return DecodeThreeSameHalf(w, true);
+        if (M(op1, "0x") && M(op2, "1111") && M(op3, "00xxxxx10")) return DecodeTwoRegMiscHalf(w, true);
+        if (M(op1, "0x") && M(op2, "x0xx") && M(op3, "xxx1xxxx1")) return DecodeThreeExtra(w, true);
         if (M(op1, "0x") && M(op2, "x100") && M(op3, "00xxxxx10")) return DecodeScalarTwoRegMisc(w);
         if (M(op1, "0x") && M(op2, "x110") && M(op3, "00xxxxx10")) return DecodeScalarPairwise(w);
         if (M(op1, "0x") && M(op2, "x1xx") && M(op3, "xxxxxxx00")) return DecodeScalarThreeDifferent(w);
@@ -464,9 +510,9 @@ Inst DecodeSimd(u32 w) {
     }
     if (M(op0, "0xx0")) {
         if (M(op1, "00") && M(op2, "00xx") && M(op3, "xxx0xxxx1")) return DecodeCopy(w);
-        if (M(op1, "0x") && M(op2, "10xx") && M(op3, "xxx00xxx1")) return Unsup(w, "Advanced SIMD three same FP16");
-        if (M(op1, "0x") && M(op2, "1111") && M(op3, "00xxxxx10")) return Unsup(w, "Advanced SIMD two-register misc FP16");
-        if (M(op1, "0x") && M(op2, "x0xx") && M(op3, "xxx1xxxx1")) return Unsup(w, "Advanced SIMD three-register extension");
+        if (M(op1, "0x") && M(op2, "10xx") && M(op3, "xxx00xxx1")) return DecodeThreeSameHalf(w, false);
+        if (M(op1, "0x") && M(op2, "1111") && M(op3, "00xxxxx10")) return DecodeTwoRegMiscHalf(w, false);
+        if (M(op1, "0x") && M(op2, "x0xx") && M(op3, "xxx1xxxx1")) return DecodeThreeExtra(w, false);
         if (M(op1, "0x") && M(op2, "x100") && M(op3, "00xxxxx10")) return DecodeTwoRegMisc(w);
         if (M(op1, "0x") && M(op2, "x110") && M(op3, "00xxxxx10")) return DecodeAcrossLanes(w);
         if (M(op1, "0x") && M(op2, "x1xx") && M(op3, "xxxxxxx00")) return DecodeThreeDifferent(w);

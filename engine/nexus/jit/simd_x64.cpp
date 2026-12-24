@@ -1367,6 +1367,7 @@ void FillSimdConsts(u64 (&c)[kSimdConsts][2]) {
 }
 
 bool GenerateSimdX64(const SimdForm& f, Emitter* e, Reg gpr, Label* slow, i32 v, i32 consts) {
+    if (cpu::IsNewSimd(f.inst)) return false;
     S s{f.inst, e, gpr, slow, v, consts};
     s.Registers(f);
     s.standard = f.standard;

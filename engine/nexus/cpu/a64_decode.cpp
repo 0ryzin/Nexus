@@ -168,12 +168,29 @@ Inst DecodeBranchSys(u32 w) {
                 i.imm = (static_cast<i64>(op0s) << 14) | (op1s << 11) | (crn << 7) | (crm << 3) | op2s;
                 return i;
             }
+            if (op0s == 0 && !l && crn == 4 && Bits(w, 4, 0) == 31) { // MSR (immediate): PSTATE fields
+                if (op1s == 0 && op2s <= 2 && crm == 0) { // CFINV, XAFLAG, AXFLAG
+                    static const char* const names[] = {"cfinv", "xaflag", "axflag"};
+                    Inst i = Make(Op::FlagOp, w, names[op2s]);
+                    i.opc = static_cast<u8>(3 + op2s);
+                    return i;
+                }
+                if (op1s == 3 && (op2s == 1 || op2s == 2)) return Make(Op::Hint, w, op2s == 1 ? "msr ssbs" : "msr dit"); // (timing and speculation: nothing here)
+            }
             return Unsup(w, "system instruction");
         }
         if (Bits(w, 31, 25) == 0x6B) { // unconditional branch (register): 1101011 opc op2 op3 Rn op4
             const u32 opc = Bits(w, 24, 21), op2 = Bits(w, 20, 16), op3 = Bits(w, 15, 10), op4 = Bits(w, 4, 0);
             if (op2 != 0x1F || op3 != 0 || op4 != 0) {
-                if (op3 >> 1 == 1) return Unsup(w, "pointer authentication branch");
+                // BRAA, BLRAA, RETAA and their kin. Pointers are never signed here (Op::PointerAuth), so there is nothing to check.
+                const bool zero = opc < 3, modifier = opc == 8 || opc == 9;
+                if (op2 == 0x1F && op3 >> 1 == 1 && (modifier || (zero && op4 == 31 && (opc != 2 || Bits(w, 9, 5) == 31)))) {
+                    static const char* const names[2][3] = {{"braaz", "blraaz", "retaa"}, {"braa", "blraa", ""}};
+                    Inst i = Make(Op::BranchReg, w, names[modifier][opc & 7]);
+                    i.opc = opc & 7;
+                    if (i.opc == 2) i.rn = 30;
+                    return i;
+                }
                 return Undef(w);
             }
             if (opc > 2) return opc == 4 || opc == 5 ? Unsup(w, "eret/drps") : Undef(w);
@@ -219,6 +236,28 @@ Inst DecodeVecLoadStore(u32 w) {
     return i;
 }
 
+// size 111 0 00 A R 1 Rs o3 opc 00 Rn Rt
+Inst DecodeAtomic(u32 w) {
+    const u32 opc = Bits(w, 14, 12);
+    const bool o3 = Bit(w, 15), acquire = Bit(w, 23), release = Bit(w, 22);
+    if (o3 && opc == 4) { // LDAPR: a load with acquire (RCpc); here LDAR
+        if (!acquire || release || Bits(w, 20, 16) != 31) return Undef(w);
+        Inst i = Make(Op::LoadStoreExcl, w, "ldapr");
+        i.size = Bits(w, 31, 30);
+        i.sf = false;
+        i.load = true;
+        i.opc = 5;
+        return i;
+    }
+    if (o3 && opc != 0) return Undef(w); // (ST64B and LD64B: not in this processor)
+    static const char* const names[] = {"ldadd", "ldclr", "ldeor", "ldset", "ldsmax", "ldsmin", "ldumax", "ldumin", "swp"};
+    Inst i = Make(Op::Atomic, w, names[o3 ? 8 : opc]);
+    i.opc = static_cast<u8>(o3 ? 8 : opc);
+    i.size = Bits(w, 31, 30);
+    i.sf = i.size == 3;
+    return i;
+}
+
 Inst DecodeLoadStore(u32 w) {
     // Advanced SIMD load/store structures: 0 Q 0011 0 ... (bit 31 clear, bits 29:25 = 00110)
     if (Bit(w, 31) == 0 && Bits(w, 29, 25) == 0b00110) return DecodeSimdLdSt(w);
@@ -235,8 +274,20 @@ Inst DecodeLoadStore(u32 w) {
         i.rt2 = Bits(w, 14, 10);
         i.opc = (o2 << 2) | (o1 << 1) | o0;
         if (o1) {
-            if (o2) return Unsup(w, "compare-and-swap (FEAT_LSE)");
-            if (i.size < 2) return Unsup(w, "compare-and-swap pair (FEAT_LSE)");
+            if (o2) { // CAS, CASA, CASL, CASAL and B, H
+                if (i.rt2 != 31) return Undef(w);
+                i.op = Op::CompareSwap;
+                i.name = "cas";
+                return i;
+            }
+            if (i.size < 2) { // CASP: size 0 is two 32-bit registers, 1 two 64-bit ones
+                if (i.rt2 != 31 || (i.rm & 1) || (i.rd & 1)) return Undef(w);
+                i.op = Op::CompareSwap;
+                i.sub = true;
+                i.size = static_cast<u8>(i.size + 2);
+                i.name = "casp";
+                return i;
+            }
             i.sub = true; // exclusive pair: LDXP, LDAXP, STXP, STLXP
             if (i.load && i.rd == i.rt2) return Undef(w); // UNPREDICTABLE: Rt == Rt2
             // Rs is a "should be one" field for LDXP/LDAXP: rejected like LDXR (see below).
@@ -258,7 +309,7 @@ Inst DecodeLoadStore(u32 w) {
     }
     // compare-and-swap, SWP/LDADD etc. (atomics): size 1xx, Bit 21 = 1 with ...
     if ((op0 & 3) == 3 && Bits(w, 29, 27) == 7 && Bit(w, 24) == 0 && Bit(w, 21) && Bits(w, 11, 10) == 0)
-        return Unsup(w, "atomic memory operation");
+        return v ? Undef(w) : DecodeAtomic(w);
     if ((op0 & 3) == 1 && Bits(w, 29, 27) == 3 && !v && Bits(w, 25, 24) == 0 && false) return Undef(w);
     // load register (literal): opc 011 V 00 imm19 Rt
     if ((op0 & 3) == 1 && Bits(w, 29, 27) == 3 && Bits(w, 25, 24) == 0) {
@@ -329,8 +380,16 @@ Inst DecodeLoadStore(u32 w) {
             i.index = kind == 1 ? Index::PostIndex : (kind == 3 ? Index::PreIndex : Index::Offset);
         } else {
             if (Bits(w, 11, 10) != 2) {
-                if (Bits(w, 11, 10) == 0 && size >= 2) return Unsup(w, "atomic memory operation");
-                if (size == 3 && Bit(w, 10)) return Unsup(w, "pointer authentication load (LDRAA/LDRAB)");
+                if (Bits(w, 11, 10) == 0) return DecodeAtomic(w);
+                if (size == 3 && Bit(w, 10)) { // LDRAA, LDRAB: M in bit 23, a signed offset of ten bits in eights, W in bit 11
+                    i.name = "ldraa";
+                    i.load = true;
+                    i.sf = true;
+                    i.imm = SignExtend(Bit(w, 22) << 9 | Bits(w, 20, 12), 10) * 8;
+                    i.index = Bit(w, 11) ? Index::PreIndex : Index::Offset;
+                    if (i.index != Index::Offset && i.rn != 31 && i.rn == i.rd) return Undef(w);
+                    return i;
+                }
                 return Undef(w);
             }
             i.op = Op::LoadStoreReg;
@@ -359,6 +418,21 @@ Inst DecodeLoadStore(u32 w) {
         static const char* const names[4][4] = {{"strb", "ldrb", "ldrsb", "ldrsb"}, {"strh", "ldrh", "ldrsh", "ldrsh"},
                                                 {"str", "ldr", "ldrsw", "undef"}, {"str", "ldr", "prfm", "undef"}};
         i.name = names[size][opc];
+        return i;
+    }
+    // LDAPUR, STLUR and the signed loads: size 011001 opc 0 imm9 00 Rn Rt
+    if (Bits(w, 29, 24) == 0x19 && !Bit(w, 21) && Bits(w, 11, 10) == 0) {
+        const u32 size = Bits(w, 31, 30), opc = Bits(w, 23, 22);
+        if ((size == 3 && opc >= 2) || (size == 2 && opc == 3)) return Undef(w);
+        Inst i = Make(Op::LoadStoreImm, w, opc ? "ldapur" : "stlur");
+        i.size = size;
+        i.imm = SignExtend(Bits(w, 20, 12), 9);
+        i.index = Index::Offset;
+        i.load = opc != 0;
+        i.sign_extend = opc >= 2;
+        i.to_64 = opc == 2;
+        i.sf = size == 3 || opc == 2;
+        i.ordered = true;
         return i;
     }
     return Unsup(w, "load/store (other)");
@@ -405,8 +479,8 @@ Inst DecodeDpReg(u32 w) {
     switch (op2) {
     case 0: { // add/subtract with carry
         if (Bits(w, 15, 10) != 0) {
-            if ((w & 0xFFE07C10u) == 0xBA000400u || (w & 0xFFFFBC1Fu) == 0x3A00080Du)
-                return Unsup(w, "RMIF / SETF8 / SETF16 (flag manipulation)");
+            if ((w & 0xFFE07C10u) == 0xBA000400u) return Make(Op::FlagOp, w, "rmif");
+            if ((w & 0xFFFFBC1Fu) == 0x3A00080Du) { Inst i = Make(Op::FlagOp, w, Bit(w, 14) ? "setf16" : "setf8"); i.opc = static_cast<u8>(1 + Bit(w, 14)); return i; }
             return Undef(w);
         }
         Inst i = Make(Op::AddSubCarry, w, "adc");
@@ -415,7 +489,7 @@ Inst DecodeDpReg(u32 w) {
         i.name = i.sub ? (i.set_flags ? "sbcs" : "sbc") : (i.set_flags ? "adcs" : "adc");
         return i;
     }
-    case 1: return Unsup(w, "rotate right into flags / evaluate into flags");
+    case 1: return Undef(w);
     case 2: { // conditional compare
         if (!Bit(w, 29) || Bit(w, 10) || Bit(w, 4)) return Undef(w);
         Inst i = Make(Op::CondCompare, w, Bit(w, 30) ? "ccmp" : "ccmn");
@@ -439,7 +513,13 @@ Inst DecodeDpReg(u32 w) {
     case 6: { // data-processing (1 source) and (2 source)
         if (Bit(w, 29)) return Undef(w);
         if (Bit(w, 30)) { // 1 source
-            if (Bits(w, 20, 16) != 0) return Unsup(w, "pointer authentication");
+            if (Bits(w, 20, 16) != 0) { // PACIA ... AUTDB (0-7), with a zero modifier (8-15), XPACI, XPACD
+                const u32 code = Bits(w, 15, 10);
+                if (Bits(w, 20, 16) != 1 || !Bit(w, 31) || code > 17 || (code >= 8 && Bits(w, 9, 5) != 31)) return Undef(w);
+                Inst i = Make(Op::PointerAuth, w, code >= 16 ? "xpac" : code & 4 ? "aut" : "pac");
+                i.opc = code;
+                return i;
+            }
             const u32 opcode = Bits(w, 15, 10);
             Inst i = Make(Op::DataProc1, w, "dp1");
             i.opc = opcode;
@@ -454,6 +534,7 @@ Inst DecodeDpReg(u32 w) {
         i.opc = opcode;
         switch (opcode) {
         case 2: i.name = "udiv"; break;
+        case 12: if (!i.sf) return Undef(w); i.op = Op::PointerAuth; i.opc = 64; i.name = "pacga"; break;
         case 3: i.name = "sdiv"; break;
         case 8: i.name = "lslv"; break;
         case 9: i.name = "lsrv"; break;
@@ -647,7 +728,8 @@ bool DecodeBitMasks(bool n, u8 imms, u8 immr, bool immediate, unsigned datasize,
     return true;
 }
 
-Inst Decode(u32 w) {
+namespace {
+Inst DecodeAny(u32 w) {
     const u32 op0 = Bits(w, 28, 25);
     if (Bits(w, 31, 31) == 0 && op0 == 0) return Undef(w); // reserved (UDF) and SME space
     if ((op0 & 0xE) == 0x8) return DecodeDpImm(w);
@@ -657,6 +739,25 @@ Inst Decode(u32 w) {
     if (op0 <= 3) return Unsup(w, "SVE/SME/reserved"); // (0010 is SVE: the console's A57 has none)
     if (Bit(w, 28) && !Bit(w, 30)) return DecodeFpScalar(w); // scalar floating point
     return DecodeSimd(w); // the rest of x111
+}
+
+bool NeedsA78C(const Inst& i) {
+    switch (i.op) {
+    case Op::Atomic: case Op::CompareSwap: case Op::PointerAuth: case Op::FlagOp: return true;
+    case Op::Simd: return IsNewSimd(i);
+    case Op::BranchReg: return Bit(i.raw, 11);                                        // BRAA, BLRAA, RETAA
+    case Op::LoadStoreExcl: return Bits(i.raw, 29, 24) == 0x38;                       // LDAPR
+    case Op::LoadStoreImm: return i.ordered || (i.raw & 0xFF200400u) == 0xF8200400u;  // LDAPUR, STLUR ; LDRAA, LDRAB
+    case Op::Hint: return (i.raw & 0xFFF8F01Fu) == 0xD500401Fu;                       // MSR DIT, SSBS
+    default: return false;
+    }
+}
+} // namespace
+
+Inst Decode(u32 w) {
+    Inst i = DecodeAny(w);
+    i.a78c = NeedsA78C(i);
+    return i;
 }
 
 } // namespace nexus::cpu

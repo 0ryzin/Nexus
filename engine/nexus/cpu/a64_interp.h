@@ -69,6 +69,7 @@ constexpr u32 kFpsrMask = 0x0800009F;
 
 // Optional architecture features the interpreter can be told to model.
 struct Features {
+    bool a78c = false; // what the Switch 2's Cortex-A78C adds, except scalar half precision (Inst::a78c); undefined on the Switch's CPU
     bool fp16 = false; // half-precision arithmetic (Armv8.2 FEAT_FP16). The Switch's CPU only has half-precision conversion.
 };
 

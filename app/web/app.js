@@ -3021,7 +3021,7 @@ const Launch = {
     if (measured) bar.firstChild.style.width = `${Math.min(100, Math.round((st.loadDone || 0) / st.loadTotal * 100))}%`; else bar.firstChild.style.width = '';
     $$('.lx-steps span', el).forEach((s, i) => { s.classList.toggle('done', i < idx); s.classList.toggle('on', i === idx); });
     // which of the two engines runs the game: never left to guess
-    const en = $('.lx-engine', el); en.textContent = st.engineName ? 'Runs on: ' + st.engineName : ''; en.classList.toggle('independent', !!st.independent);
+    const en = $('.lx-engine', el); en.textContent = st.engineName ? 'Runs on: ' + st.engineName + ({ switch1: ' \u00b7 Nintendo Switch game', switch2: ' \u00b7 Nintendo Switch 2 game' }[st.system] || '') : ''; en.classList.toggle('independent', !!st.independent);
     this.shaders(st.shaders);
     this.eta(st, measured, label);
     if (st.phase === 'playing') this.enter();
@@ -4940,7 +4940,7 @@ async function removeSys(which) {
 
 // ---------- NEXUS engine
 async function refreshEngine() { try { S.engine = await api('/api/engine'); S.emulator = S.engine; } catch { } }
-const SYS_STATUS = { 'core': 'Engine core', 'experimental': 'Experimental' };
+const SYS_STATUS = { 'core': 'Engine core', 'experimental': 'Experimental', 'testing': 'In testing', 'building': 'Not yet: being built' };
 async function renderEngine(p) {
   await refreshEngine();
   const e = S.engine || {}, info = e.info || {};
@@ -4968,7 +4968,7 @@ async function renderEngine(p) {
   p.append(h('h3', {}, 'Supported systems'));
   const systems = info.systems?.length ? info.systems : [];
   if (!systems.length) p.append(h('p', { class: 'note' }, e.installed ? 'This engine build does not list its systems.' : 'Shown once an engine build is installed.'));
-  for (const sy of systems) p.append(infoRow(sy.name, SYS_STATUS[sy.status] || sy.status, sy.id === 'switch2' ? 'Switch 2 support comes from experimental upstream work and has not been tested with games in NEXUS. NEXUS reports what actually happens per game under Compatibility.' : 'Compatibility differs per game; NEXUS records the result of every session.'));
+  for (const sy of systems) p.append(infoRow(sy.name, SYS_STATUS[sy.status] || sy.status, sy.status === 'building' ? 'The independent engine recognises and loads Switch 2 games, and stops where its support ends. The production engine is the one to play them on.' : sy.id === 'switch2' ? 'Switch 2 support comes from experimental upstream work and has not been tested with games in NEXUS. NEXUS reports what actually happens per game under Compatibility.' : 'Compatibility differs per game; NEXUS records the result of every session.'));
   if (info.renderers?.length) p.append(infoRow('Renderers', info.renderers.join(', ')));
   if (info.components?.length) p.append(rowButton('Engine components and licences', { value: String(info.components.length), sub: 'Open-source projects built into the engine.', onClick: () => alertDlg('Engine components', info.components.join('\n') + '\n\nThe engine is free software under the GPL-3.0-or-later. Licence texts and the source code offer are in the Licences folder.') }));
 

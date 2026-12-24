@@ -714,7 +714,7 @@ struct SvcImpl {
 
     // ---------------- information, debug, process ----------------
     SvcStatus GetSystemTick(SvcCall& c) {
-        c.OutX(0, k.Ticks());
+        c.OutX(0, P(c).GuestTicks(k.Ticks()));
         return SvcStatus::Done;
     }
     SvcStatus OutputDebugString(SvcCall& c) {
@@ -788,13 +788,13 @@ struct SvcImpl {
             const u64 core = sub == ~u64{0} ? k.running_core_ : sub;
             if (core >= kCoreCount) return Done(c, result::InvalidCombination);
             const u64 busy = std::min(ticks(k.busy_cycles_[core]), k.Ticks());
-            return out(k.Ticks() - busy);
+            return out(self.GuestTicks(k.Ticks() - busy));
         }
         if (type == 19 || type > 38) return Done(c, result::InvalidEnumValue); // InitialProcessIdRange went with 5.0.0; what a program tries to know the kernel by
         if (type == 25) { // ThreadTickCount: a core, or -1 for the whole
             auto t = Get<Thread>(c, h);
             if (!t) return Done(c, result::InvalidHandle);
-            return out(ticks(t->cpu_cycles));
+            return out(self.GuestTicks(ticks(t->cpu_cycles)));
         }
         if (type == 26) return h != 0 ? Done(c, result::InvalidHandle) : sub == 0x36 ? out(1) : Done(c, result::InvalidCombination); // IsSvcPermitted
         if (type == 9) { // ResourceLimit: a handle to the process's limits
@@ -839,6 +839,12 @@ struct SvcImpl {
         case 23: return out(1); // IsApplication
         case 24: return out(800 - std::min<u64>(800, p->threads.size())); // FreeThreadCount
         case 28: return out(0); // AliasRegionExtraSize
+        // The Switch 2's. What they are is known from how its SDK uses them (docs/stage2/SWITCH2.md): the region its
+        // memory manager reserves addresses in (here the upper half of the alias region), memory lent by another part of
+        // the system (none: size, used), and the granule of that manager.
+        case 29: case 30: case 31: case 32: case 33:
+            if (!p->switch2) return Done(c, result::InvalidEnumValue);
+            return out(type == 29 ? l.alias.base + l.alias.size / 2 : type == 30 ? l.alias.size / 2 : type == 33 ? mem::kPageSize : 0);
         case 36: return out(u64{1} << p->layout.address_bits); // AddressSpaceSize
         case 37: case 38: return out(0); // the region of shadow stacks, which this processor does not have
         default: (void)self; return Gap("svcGetInfo type " + std::to_string(type));

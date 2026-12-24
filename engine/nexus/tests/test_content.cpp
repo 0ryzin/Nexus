@@ -298,7 +298,7 @@ void Forms(const std::string& dir) {
     }
     {
         GameContent g;
-        CHECK(OpenGame(open("switch2.nup"), {}, keys, g).empty() && g.notes.size() == 1 && g.notes[0].find("Switch 2") != std::string::npos, "a Switch 2 game is told");
+        CHECK(OpenGame(open("switch2.nup"), {}, keys, g).empty() && g.switch2, "a Switch 2 game is known by its number");
     }
     {
         GameContent g, h, i;

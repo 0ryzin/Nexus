@@ -20,6 +20,7 @@ namespace nexus::runtime {
 namespace {
 constexpr u64 kMainStackSize = 0x100000;    // 1 MiB (NEXUS default when no NPDM gives one)
 constexpr i32 kMainThreadPriority = 44;     // NEXUS default when no NPDM gives one
+constexpr u64 kTotalMemory2 = 9809ull << 20; // the same of a Switch 2 with 12 GiB (as far as known: the pool of the kernel's 12 GiB arrangement)
 constexpr u64 kTotalMemory = 0xCD500000;    // svcGetInfo TotalMemorySize: 3285 MiB, the application pool of a console with 4 GiB (switchbrew, Memory layout)
 } // namespace
 
@@ -241,6 +242,7 @@ std::string Runtime::LoadExeFs(const std::map<std::string, std::vector<u8>>& fil
     if (npdm_file == files.end()) return "ExeFS without main.npdm";
     loader::Npdm npdm;
     if (std::string e = loader::ParseNpdm(npdm_file->second, npdm); !e.empty()) return "main.npdm: " + e;
+    switch2_ = npdm.switch2();
     return LoadModules(files, npdm, name);
 }
 
@@ -279,6 +281,7 @@ std::string Runtime::LoadModules(const std::map<std::string, std::vector<u8>>& f
     case 0: case 2: layout = DefaultLayout32(npdm.address_space == 0); break;
     default: return "process address space type " + std::to_string(npdm.address_space) + " is not implemented in NEXUS yet";
     }
+    if (switch2_ && layout.address_bits == 39) layout.heap.size = 0x400000000; // 16 GiB: such a game may give its heap more than 8
     if (!npdm.is_64bit && layout.address_bits != 32) return "a 32-bit program in a 64-bit address space";
     kernel::Capabilities caps;
     caps.allowed_svcs = npdm.svcs;
@@ -291,7 +294,8 @@ std::string Runtime::LoadModules(const std::map<std::string, std::vector<u8>>& f
     }
     if (npdm.handle_table_size) caps.handle_table_size = npdm.handle_table_size;
     caps.default_core = npdm.main_core;
-    process_ = kernel_->CreateProcess(name.empty() ? npdm.name : name, layout, caps, npdm.program_id, kTotalMemory);
+    process_ = kernel_->CreateProcess(name.empty() ? npdm.name : name, layout, caps, npdm.program_id, switch2_ ? kTotalMemory2 : kTotalMemory);
+    process_->switch2 = switch2_;
     process_->system_resource = npdm.system_resource_size;
     auto& k = *kernel_;
     auto& p = *process_;
