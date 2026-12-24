@@ -471,7 +471,7 @@ HaltInfo Interpreter::Exec(const Inst& i) {
             if (const auto f = mem_.Write(base, zeros, 64); f != MemFault::None) return Fault(i, f, base, Access::Write);
             return done();
         }
-        if (key == (K | 10u << 3 | 1) || key == (K | 11u << 3 | 1) || key == (K | 14u << 3 | 1)) return done(); // DC CVAC / CVAU / CIVAC
+        if (key == (K | 10u << 3 | 1) || key == (K | 11u << 3 | 1) || key == (K | 14u << 3 | 1) || (features.a78c && (key == (K | 12u << 3 | 1) || key == (K | 13u << 3 | 1)))) return done(); // DC CVAC / CVAU / CIVAC, CVAP / CVADP
         if (key == (K | 5u << 3 | 1)) { // IC IVAU
             if (on_icache_invalidate) on_icache_invalidate(addr);
             return done();

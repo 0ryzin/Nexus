@@ -281,7 +281,14 @@ std::string Runtime::LoadModules(const std::map<std::string, std::vector<u8>>& f
     case 0: case 2: layout = DefaultLayout32(npdm.address_space == 0); break;
     default: return "process address space type " + std::to_string(npdm.address_space) + " is not implemented in NEXUS yet";
     }
-    if (switch2_ && layout.address_bits == 39) layout.heap.size = 0x400000000; // 16 GiB: such a game may give its heap more than 8
+    if (switch2_ && layout.address_bits == 39) { // the order and the sizes that Lichii gives such games: stacks, alias, heap (16 GiB: a game may give it more than 8)
+        layout.aslr_base = 0x0008000000;
+        layout.code = {0x00806A8000, 0x0100000000};
+        layout.tls = {0x0800000000, 0x0010000000};
+        layout.stack = {0x1086800000, 0x0080000000};
+        layout.alias = {0x1106800000, 0x1000000000};
+        layout.heap = {0x2106800000, 0x0400000000};
+    }
     if (!npdm.is_64bit && layout.address_bits != 32) return "a 32-bit program in a 64-bit address space";
     kernel::Capabilities caps;
     caps.allowed_svcs = npdm.svcs;

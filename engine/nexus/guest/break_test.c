@@ -20,7 +20,8 @@ void nx_relocate(u64 base, const u64* dyn) {
 int nx_main(Handle main_thread) {
     (void)main_thread;
     static const char condition[] = "index.valid && magic == expected";
-    const char* volatile kept[2] = { condition, 0 };
+    static const unsigned short wide[] = u"Failed to create the pool";
+    const void* volatile kept[2] = { condition, wide };
     (void)kept;
     u64 heap = 0;
     svcSetHeapSize(&heap, 0x123000); // refused: not a multiple of 2 MiB

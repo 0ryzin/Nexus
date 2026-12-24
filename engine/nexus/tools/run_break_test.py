@@ -4,7 +4,7 @@
 import subprocess, sys
 r = subprocess.run([sys.argv[1], sys.argv[2], "--trace"] + sys.argv[3:], capture_output=True, text=True, timeout=120)
 ok = True
-for want in ("svcBreak (reason 0x0", "2002-0008", "SetHeapSize(", ", 0x123000,", "0xca01", "index.valid && magic == expected", "registers at the end"):
+for want in ("svcBreak (reason 0x0", "2002-0008", "SetHeapSize(", ", 0x123000,", "0xca01", "index.valid && magic == expected", "registers at the end", "Failed to create the pool", "steps:", "stack at the end:"):
     if want not in r.stderr + r.stdout:
         print("not told:", want)
         ok = False

@@ -154,6 +154,7 @@ Inst DecodeBranchSys(u32 w) {
                     Inst i = Make(Op::Barrier, w, op2s == 4 ? "dsb" : (op2s == 5 ? "dmb" : "isb"));
                     return i;
                 }
+                if (op2s == 7 && crm == 0) return Make(Op::Barrier, w, "sb"); // (FEAT_SB: speculation only)
                 return Undef(w);
             }
             if (op0s == 1) {
@@ -748,6 +749,7 @@ bool NeedsA78C(const Inst& i) {
     case Op::BranchReg: return Bit(i.raw, 11);                                        // BRAA, BLRAA, RETAA
     case Op::LoadStoreExcl: return Bits(i.raw, 29, 24) == 0x38;                       // LDAPR
     case Op::LoadStoreImm: return i.ordered || (i.raw & 0xFF200400u) == 0xF8200400u;  // LDAPUR, STLUR ; LDRAA, LDRAB
+    case Op::Barrier: return i.raw == 0xD50330FFu;                                    // SB
     case Op::Hint: return (i.raw & 0xFFF8F01Fu) == 0xD500401Fu;                       // MSR DIT, SSBS
     default: return false;
     }

@@ -118,6 +118,31 @@ bool Kernel::Stuck() {
     return now - idle_since_ >= kStuckAfter;
 }
 
+// The program's next instructions one by one, by the interpreter, with a note of what each changed.
+cpu::HaltInfo Kernel::NoteSteps(Thread& t, cpu::Interpreter& cpu) {
+    if (t.steps.empty()) t.steps.resize(Thread::kSteps);
+    cpu::State& s = cpu.state();
+    cpu::HaltInfo h;
+    u64 old[32];
+    const auto registers = [&](u64* to) { std::copy(s.x, s.x + 31, to); to[31] = s.sp; };
+    registers(old);
+    i64 count = 0;
+    while (t.steps_left && h.reason == cpu::Halt::None) {
+        --t.steps_left;
+        ++count;
+        Thread::Step& note = t.steps[t.stepped++ % Thread::kSteps];
+        note = {s.pc, {}, {0xFF, 0xFF}, 0};
+        h = cpu.Step();
+        u64 now[32];
+        registers(now);
+        for (u8 r = 0; r < 32; ++r) if (now[r] != old[r]) { const int at = note.reg[0] != 0xFF; note.reg[at] = r; note.value[at] = old[r] = now[r]; }
+        note.flags = static_cast<u8>(s.n << 3 | s.z << 2 | s.c << 1 | s.v);
+    }
+    steps_budget_.fetch_sub(count, std::memory_order_relaxed);
+    if (h.reason == cpu::Halt::None) h.reason = cpu::Halt::StepLimit;
+    return h;
+}
+
 void Kernel::CoreMain(u32 index, u64 max_instructions) {
     Core& core = host_cores_[index];
     Enter();
@@ -180,7 +205,17 @@ void Kernel::CoreMain(u32 index, u64 max_instructions) {
             n = cpu.instructions() - before;
             t->context = cpu.state();
         };
-        if (opt_.use_jit) run(JitFor(*p, index));
+        if (t->steps_left && !t->context.aarch32) {
+            cpu::Interpreter& cpu = InterpreterFor(*p, index);
+            const u64 before = cpu.instructions();
+            cpu.state() = t->context;
+            cpu.state().excl_valid = false;
+            Leave();
+            h = NoteSteps(*t, cpu);
+            Enter();
+            n = cpu.instructions() - before;
+            t->context = cpu.state();
+        } else if (opt_.use_jit) run(JitFor(*p, index));
         else if (t->context.aarch32) run(Interpreter32For(*p, index));
         else run(InterpreterFor(*p, index));
 
@@ -195,7 +230,7 @@ void Kernel::CoreMain(u32 index, u64 max_instructions) {
         if (t->state != ThreadState::Runnable) continue; // its process ended meanwhile
         const GuestExit e = Classify(h);
         if (e.event == GuestEvent::SliceEnd) {
-            if (places_.size() < 100'000) ++places_[t->context.pc / 64];
+            if (places_.size() < 100'000 && n > Thread::kSteps) ++places_[t->context.pc / 64];
             if (turn_over) Requeue(*t);
             continue;
         }

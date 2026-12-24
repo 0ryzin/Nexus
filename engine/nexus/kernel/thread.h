@@ -50,6 +50,13 @@ public:
     bool paused = false;     // svcSetThreadActivity: not scheduled until resumed
     i32 on_core = -1;        // with a host thread per core: the one whose generated code has the registers now
     u64 turn_instructions = 0; // the same, in the deterministic scheduler
+    // The last instructions of a program that is starting: where, and what each one changed. A program that gives up right
+    // after a call of the kernel is explained by them (Kernel::DescribeBreak).
+    struct Step { u64 pc, value[2]; u8 reg[2], flags; }; // reg: 0-30, 31 SP, 0xFF none; flags: NZCV
+    static constexpr size_t kSteps = 8192;
+    std::vector<Step> steps;   // a ring, `stepped` of them so far
+    u64 stepped = 0;
+    u32 steps_left = 0;        // to note from here on
     u64 turn_ticks = 0;      // how long it ran since it last let others go first (core_threads)
     u64 cpu_cycles = 0;      // executed so far (GetInfo ThreadTickCount)
     u64 enqueue_seq = 0;     // FIFO order within a priority level

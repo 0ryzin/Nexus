@@ -789,7 +789,7 @@ struct SvcImpl {
         if (c.X(2) == 4 && P(c).memory->Read(c.X(1), &why, 4) == MemFault::None) k.svc_gap_ += ", result " + Hex(why) + " (" + std::to_string(2000 + (why & 0x1FF)) + "-" + std::to_string(10000 + (why >> 9 & 0x1FFF)).substr(1) + ")";
         k.svc_gap_ += Kernel::CallersOf(c.regs(), *P(c).memory);
         for (const std::string& t : k.DescribeThreads()) k.Trace("at the end: " + t);
-        k.DescribeBreak(c.regs(), *P(c).memory);
+        k.DescribeBreak(c.regs(), *P(c).memory, c.thread());
         return SvcStatus::Break;
     }
     SvcStatus GetInfo(SvcCall& c) {
@@ -850,8 +850,8 @@ struct SvcImpl {
         case 7: return out(p->UsedMemory());
         case 21: return out(p->total_memory - std::min(p->total_memory, p->system_resource)); // the same without the system resource
         case 22: return out(p->used_memory);
-        case 12: return out(l.code.base);                // ASLR region: from the code base to the end
-        case 13: return out(p->memory->limit() - l.code.base);
+        case 12: return out(l.AslrBase());               // ASLR region: from there to the end
+        case 13: return out(p->memory->limit() - l.AslrBase());
         case 14: return out(l.stack.base);
         case 15: return out(l.stack.size);
         case 16: return out(p->system_resource);

@@ -28,9 +28,11 @@ Only what was seen on a user's computer. A start is not "works".
 | Final Fantasy Resonance (0100606026F12000) | 1.0.0 | 0.9.14 test 8 (`74dcbda`) | Windows, RTX 4060 | The same place (24 Dec, 18:26), and the cause: `MapPhysicalMemory` refused 6 MiB, wrongly (docs/REGRESSION_HISTORY.md). Fixed after build 8; to be tried with build 9 |
 | Final Fantasy Resonance (0100606026F12000) | 1.0.0 | 0.9.14 test 9 (`adf4f37`) | Windows, RTX 4060 | Further (24 Dec, 19:40): reads its data and starts its threads; ends itself after 3.6 s with 2162-0001, no picture yet. Cause found (sockets) and fixed after build 9 |
 | Final Fantasy Resonance (0100606026F12000) | 1.0.0 | 0.9.14 test 9b (`a0ba5f0`) | Windows, RTX 4060 | Further (24 Dec, 20:56): runs 34 s, loads its data and opens the graphics driver; ends itself because `VSMS_MAPPING` was missing. No picture yet. Loading took about ten times as long as on the production engine. Fixed for build 10 |
+| Final Fantasy Resonance (0100606026F12000) | 1.0.0 | 0.9.14 test 10 (`2580bde`) | Windows, RTX 4060 | Further (24 Dec, 21:35): opens the graphics driver 5.7 s after its start (34 s before) and creates its first memory pools; ends itself 0.09 s later, right after one pool was given back. No picture yet. Probable cause fixed for build 11 |
 | Zelda: Ocarina of Time (0400486024DEC000) | v131072 | 0.9.14 (`787bd0a`) | Windows, RTX 4060 | Cannot run: a Switch 2 game. The independent engine is for the original Switch |
 | Zelda: Ocarina of Time (0400486024DEC000) | v131072 | 0.9.14 test 9 (`adf4f37`) | Windows, RTX 4060 | Starts as a Switch 2 game and stops at its first request to the system, no picture (24 Dec, 19:40). What follows it was written since; to be tried with build 10 |
 | Zelda: Ocarina of Time (0400486024DEC000) | v131072 | 0.9.14 test 9b (`a0ba5f0`) | Windows, RTX 4060 | Past the system's first requests (24 Dec, 20:56); ends itself when a heap of 6.7 GiB is refused. No picture yet. Fixed for build 10 |
+| Zelda: Ocarina of Time (0400486024DEC000) | v131072 | 0.9.14 test 10 (`2580bde`) | Windows, RTX 4060 | Gets its heap of 6.7 GiB (24 Dec, 21:34) and ends itself at once afterwards, without a call of the system in between. No picture yet. Cause not known |
 
 ## Local multiplayer (0.9.8, engine patch 0050)
 

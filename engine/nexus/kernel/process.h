@@ -36,6 +36,8 @@ struct Region {
 struct Layout {
     unsigned address_bits = 39;
     Region code, alias, heap, stack, tls;
+    u64 aslr_base = 0; // what the program hears of where its code may be (0: the start of `code`)
+    u64 AslrBase() const { return aslr_base ? aslr_base : code.base; }
 };
 
 class Process final : public SyncObject {
@@ -58,6 +60,7 @@ public:
     u64 CounterHz() const { return switch2 ? 31'250'000 : 19'200'000; }
     // The kernel counts in the Switch's 19.2 MHz ticks; what the program is shown (31.25 / 19.2 = 625 / 384)
     u64 GuestTicks(u64 t) const { return switch2 ? t / 384 * 625 + t % 384 * 625 / 384 : t; }
+    bool note_steps = true; // keep the last instructions while it starts (Thread::steps)
     bool homebrew = false; // started without a game's metadata (NRO, single NSO)
     bool exit_requested = false; // set by a service (am's Exit): the process ends when the command returns
     Capabilities caps;

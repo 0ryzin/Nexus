@@ -487,6 +487,8 @@ void Kernel::HandleExit(const std::shared_ptr<Thread>& t, Process& p, const Gues
         const SvcStatus st = svcs_.Dispatch(call);
         if (note) { note->done = st == SvcStatus::Done; note->x0 = t->context.x[0]; note->x1 = t->context.x[1]; }
         if (a32) Svc32Leave(id, t->context, saved);
+        // (what follows a new heap decides whether a Switch 2 program starts at all; otherwise a little after each call)
+        else if (on_trace && p.note_steps && steps_budget_.load(std::memory_order_relaxed) > 0) t->steps_left = id == 0x01 && p.switch2 ? 3'000'000 : 600;
         switch (st) {
         case SvcStatus::Done:
         case SvcStatus::Blocked: return;
@@ -560,7 +562,7 @@ std::string Kernel::CallersOf(const cpu::State& s, GuestMemory& memory) {
     return out;
 }
 
-void Kernel::DescribeBreak(const cpu::State& s, GuestMemory& memory) {
+void Kernel::DescribeBreak(const cpu::State& s, GuestMemory& memory, const Thread* t) {
     if (!on_trace) return;
     const size_t n = std::min(svc_noted_, svc_notes_.size());
     const u64 now = Ticks();
@@ -577,6 +579,27 @@ void Kernel::DescribeBreak(const cpu::State& s, GuestMemory& memory) {
     std::string regs = "registers at the end:";
     for (int k = 0; k < 31; ++k) regs += " " + Hex(s.x[k]);
     Trace(regs);
+    if (t && t->stepped) { // the last instructions: address, then the register that changed and its value, then the flags if they did
+        const u64 count = std::min<u64>(t->stepped, Thread::kSteps);
+        std::string line;
+        u8 flags = 0xFF;
+        for (u64 k = t->stepped - count; k < t->stepped; ++k) {
+            const Thread::Step& e = t->steps[k % Thread::kSteps];
+            line += " " + Hex(e.pc).substr(2);
+            for (int i = 0; i < 2; ++i) if (e.reg[i] != 0xFF) line += (e.reg[i] == 31 ? std::string(":sp=") : ":x" + std::to_string(e.reg[i]) + "=") + Hex(e.value[i]).substr(2);
+            if (e.flags != flags) line += ":f" + std::to_string(flags = e.flags);
+            if (line.size() > 700) { Trace("steps:" + line); line.clear(); }
+        }
+        if (!line.empty()) Trace("steps:" + line);
+        Trace("steps: " + std::to_string(t->stepped) + " noted in all" + (t->steps_left ? "" : "; the last ones before the end are not among them"));
+    }
+    std::string stack = "stack at the end:";
+    for (u64 k = 0; k < 160; ++k) {
+        u64 v = 0;
+        if (memory.Read(s.sp + 8 * k, &v, 8, Access::Read) != MemFault::None) break;
+        stack += " " + Hex(v).substr(2);
+    }
+    Trace(stack);
     // Readable text, at most 200 characters of it, that a register or the stack points to (one step further for the start of an object)
     std::set<u64> seen;
     int left = 60;
@@ -584,6 +607,11 @@ void Kernel::DescribeBreak(const cpu::State& s, GuestMemory& memory) {
         char b[200];
         size_t got = 0;
         while (got < sizeof b - 1 && memory.Read(at + got, b + got, 1, Access::Read) == MemFault::None && static_cast<u8>(b[got]) >= 0x20 && static_cast<u8>(b[got]) < 0x7F) ++got;
+        if (got == 1) { // text of two bytes a character (Unreal Engine's)
+            u16 c = 0;
+            for (got = 0; got < sizeof b - 1 && memory.Read(at + 2 * got, &c, 2, Access::Read) == MemFault::None && c >= 0x20 && c < 0x7F; ++got) b[got] = static_cast<char>(c);
+            b[got] = 0;
+        }
         if (got < 6 || (got < sizeof b - 1 && b[got] != 0 && b[got] != '\n')) return false;
         Trace("text near the end (" + where + "): " + std::string(b, got));
         --left;

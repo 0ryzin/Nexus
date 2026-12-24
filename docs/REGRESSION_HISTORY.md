@@ -1259,6 +1259,14 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 10 showed** (24 Dec 2026, both games ended themselves again). *Final Fantasy Resonance* loads in 5.7 s now (34 s before) and opens the
+  graphics driver. The trail shows its memory pools being made: two calls of the driver, the memory marked as uncached, more calls. The last pool, of
+  0x21000 bytes, had its mark taken back after three calls, and the program gave up. It is the only one whose size is no multiple of a big page.
+  **Probable cause** (the driver's own answers were not in the trail): NEXUS refused to map more of an nvmap object than its size, while the console's
+  driver rounds an object up to its alignment (Lichii: `nvmap.cpp`, `aligned_size`). `NvMapObject::Extent`; `ipc_vs_libnx`. Also: `/dev/nvhost-ctrl-gpu` has its two events.
+  *Ocarina of Time* gets its heap and ends itself directly after it, with no system call between. **The cause is not known.** Changed for the next run:
+  a Switch 2 game's memory regions lie in the order and places Lichii gives them, and the instructions after the heap are run by the interpreter and noted, so that the
+  report shows what was compared (`Thread::steps`, "steps:" in the trail). Every refusal of the graphics driver is in the trail now. **Not yet run with the games.**
 - **What test build 9b showed** (24 Dec 2026, both games ended themselves). *Ocarina of Time*: `SetHeapSize(0x1ACC00000)` failed with 0xCA01, because the
   first console's limit of 4 GiB was applied to a Switch 2 game (`kernel/svc_impl.cpp`; now the size of its heap region; `guest_switch2` asks for the
   same size). *Final Fantasy Resonance*: `/dev/nvhost-ctrl-gpu` 0x13 (VSMS_MAPPING: which cluster each shader processor is in) was missing (`horizon/nvdrv.cpp`;

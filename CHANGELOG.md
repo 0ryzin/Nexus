@@ -9,6 +9,8 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 - **Games that take their memory in many small pieces, as Unreal Engine 5 does, no longer give up at the start on NEXUS's own engine.** *Final
   Fantasy Resonance* stopped there: NEXUS counted the memory a game maps against the few megabytes the kernel keeps for its own records. The same
   games also needed up to 16 times the computer's memory. (Tested with a program of our own; not yet with the game.)
+- **Graphics memory whose size is no multiple of a big page** can be mapped as on the console on NEXUS's own engine (*Final Fantasy Resonance* probably stopped
+  there; not yet tried with the game). It now loads in 5.7 s instead of 34 s up to that place.
 - **Switch 2 games on NEXUS's own engine: the second stage.** After recognising, loading and starting them, NEXUS now has the console's graphics system,
   its graphics chip's commands and shader instructions, and its sound services. Tested with programs of our own on software graphics; **no game has
   shown a picture on it yet**. Films in such games are black for now. What a scene asks for and NEXUS cannot do is left out and named in the report.

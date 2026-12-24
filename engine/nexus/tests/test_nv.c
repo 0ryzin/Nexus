@@ -205,6 +205,14 @@ static void AddressSpace(u32 map_handle, u32* as_fd_out) {
           other >= r[0].offset && other < r[1].offset, "MAP_BUFFER_EX at a free address (small pages)");
     CHECK(nvioctlNvhostAsGpu_MapBufferEx(fd, 0, -1, map_handle, 0x1000, 0x1000, 0x1800, 0, &other) == NV_GAP, "unaligned mapping size is a gap (the console panics)");
     CHECK(nvioctlNvhostAsGpu_UnmapBuffer(fd, other) == 0, "UNMAP_BUFFER");
+    { // 0x21000 bytes in pages of 64 KiB: the driver's object is the size rounded up to its alignment, and all of that can be mapped
+        u32 mfd = 0, h = 0;
+        CHECK(nvOpen(&mfd, "/dev/nvmap") == 0 && nvioctlNvmap_Create(mfd, 0x21000, &h) == 0 && nvioctlNvmap_Alloc(mfd, h, 0, 1, 0x10000, 0, GPTR(nx_buffer() + 0x40000)) == 0, "an object of 0x21000 bytes");
+        CHECK(nvioctlNvhostAsGpu_MapBufferEx(fd, 0, -1, h, 0x10000, 0, 0x30000, 0, &other) == 0 && other >= r[1].offset, "MAP_BUFFER_EX: up to its alignment");
+        CHECK(nvioctlNvhostAsGpu_UnmapBuffer(fd, other) == 0, "and unmapped");
+        CHECK(nvioctlNvhostAsGpu_MapBufferEx(fd, 0, -1, h, 0x10000, 0, 0x40000, 0, &other) == (0x80000000u | 11), "MAP_BUFFER_EX: not further");
+        nvClose(mfd);
+    }
     CHECK(nvioctlNvhostAsGpu_UnmapBuffer(fd, other) == 0, "UNMAP_BUFFER twice: no error, as the driver");
     CHECK(nvioctlNvhostAsGpu_FreeSpace(fd, off, 4, 0x10000) == 0, "FREE_SPACE (with its mapping)");
     CHECK(nvioctlNvhostAsGpu_MapBufferEx(fd, NvMapBufferFlags_FixedOffset, -1, map_handle, 0, 0, 0x20000, off + 0x10000, &other) == (0x80000000u | 11), "the mapping went with its reservation");

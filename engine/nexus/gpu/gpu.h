@@ -195,6 +195,8 @@ struct NvMapObject {
     bool allocated = false;
     u32 refs = 1;
     std::shared_ptr<GuestMemory> memory;
+    // What may be mapped of it: the driver rounds an object up to its alignment, a page at least (Lichii: nvmap.cpp, aligned_size)
+    u64 Extent() const { const u64 a = align > 0x1000 ? align : 0x1000; return (u64{size} + a - 1) / a * a; }
 };
 struct NvMap {
     std::map<u32, NvMapObject> objects;

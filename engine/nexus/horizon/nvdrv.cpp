@@ -433,7 +433,7 @@ public:
                 u64 cpu = 0;
                 if (handle) {
                     const auto it = s_->gpu->nvmap.objects.find(handle);
-                    if (it == s_->gpu->nvmap.objects.end() || !it->second.allocated || from + size > it->second.size) return NvBadValue;
+                    if (it == s_->gpu->nvmap.objects.end() || !it->second.allocated || from + size > it->second.Extent()) return NvBadValue;
                     memory = it->second.memory;
                     cpu = it->second.addr + from;
                 }
@@ -509,10 +509,12 @@ private:
         auto it = s_->gpu->nvmap.objects.find(handle);
         if (it == s_->gpu->nvmap.objects.end() || !it->second.allocated) return NvBadValue;
         const NvMapObject& o = it->second;
-        if (size == 0) size = o.size > buffer_offset ? o.size - buffer_offset : 0;
-        if (size == 0 || buffer_offset + size > o.size || buffer_offset + size < buffer_offset) return NvBadValue;
+        const u64 extent = o.Extent(), whole = (u64{o.size} + 0xFFF) & ~u64{0xFFF};
+        if (size == 0) size = whole > buffer_offset ? whole - buffer_offset : 0;
+        if (size == 0 || buffer_offset + size > extent || buffer_offset + size < buffer_offset) return NvBadValue;
         if (size & 0xFFF) return Gap(io, "MAP_BUFFER_EX of an unaligned size (the console panics, switchbrew)");
         if (page_size == 0) page_size = (size % as_->big_page_size()) == 0 ? as_->big_page_size() : 0x1000;
+        if (page_size == 0x10000 || page_size == 0x20000) page_size = as_->big_page_size(); // (the space has one size of big pages)
         if (page_size != 0x1000 && page_size != as_->big_page_size()) return NvBadValue;
         const u64 at = as_->Map(o.memory, o.addr + buffer_offset, size, page_size, kind == 0xFFFFFFFFu ? o.kind : kind, flags & 1, io.Get<u64>(0x20));
         if (!at) return NvBadValue;
@@ -864,8 +866,16 @@ public:
         default: return Gap(io, std::string(Path()) + " " + IoName(io));
         }
     }
+    // 1: the graphics chip has had an error; 2: not known (switchbrew). Nothing here raises them.
+    std::shared_ptr<kernel::ReadableEvent> Event(u32 id, u32& error, std::string&) override {
+        if (id != 1 && id != 2) { error = NvBadValue; return nullptr; }
+        auto& e = events_[id - 1];
+        if (!e) e = std::make_shared<kernel::ReadableEvent>();
+        return e;
+    }
 
 private:
+    std::shared_ptr<kernel::ReadableEvent> events_[2];
     // The Switch 2's graphics chip, a GA10F: what its driver accepts and what it switches on, from Lichii (nvhost_ctrl_gpu.cpp).
     // The driver asks for 0xD0 bytes; the first 0xA0 are laid out as the Switch's but for nine version numbers at 0x70.
     u32 Characteristics2(Io& io) {
@@ -1052,7 +1062,9 @@ private:
             if (n == fds_.end() || !dynamic_cast<NvMap*>(n->second.get())) { c.Out<u32>(NvBadValue); return HandlerStatus::Replied; }
             if (auto* ch = dynamic_cast<ChannelDevice*>(it->second.get())) ch->nvmap_fd = nfd;
         }
+        const std::vector<u8> asked = io.arg;
         const u32 err = it->second->Ioctl(io);
+        if (c.kernel.on_trace) Note(c.kernel, *it->second, io, asked, err);
         if (err == kGap) return c.Gap(std::string(it->second->Path()) + ": " + io.gap);
         if (err == NvSuccess) {
             size_t n = 0;
@@ -1066,6 +1078,22 @@ private:
         c.Out<u32>(err);
         return HandlerStatus::Replied;
     }
+
+    // The driver's answers, for the report: each refusal, and what each kind of call was given and answered the first times
+    void Note(kernel::Kernel& k, const Device& d, const Io& io, const std::vector<u8>& asked, u32 err) {
+        const u32 key = (io.type << 8) | io.nr;
+        u32& times = noted_[{d.Path(), key}];
+        if (err == NvSuccess ? times >= 24 : refused_ >= 200) return;
+        ++(err == NvSuccess ? times : refused_);
+        const auto words = [](const std::vector<u8>& v) {
+            std::string t;
+            for (size_t at = 0; at + 4 <= std::min<size_t>(v.size(), 0x30); at += 4) { u32 w; std::memcpy(&w, v.data() + at, 4); char b[12]; std::snprintf(b, sizeof b, " %x", w); t += b; }
+            return t;
+        };
+        k.Trace(std::string("nvdrv: ") + (d.Path() + 5) + " " + IoName(io).substr(17) + (err == NvSuccess ? "" : err == kGap ? " NOT KNOWN" : " REFUSED with " + std::to_string(err)) + ":" + words(asked) + " ->" + words(io.arg));
+    }
+    std::map<std::pair<std::string, u32>, u32> noted_;
+    u32 refused_ = 0;
 
     std::string name_;
     std::shared_ptr<NvState> s_;

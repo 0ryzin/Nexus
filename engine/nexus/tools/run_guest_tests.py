@@ -13,6 +13,9 @@ for a in sys.argv[4:]:
     if a.startswith(("--keys=", "--extra=", "--firmware=", "--sd=")): extra += a.split("=", 1)
 r = subprocess.run([runner, nro, "--seed", "7", "--stats"] + extra, capture_output=True, text=True, timeout=600)
 out, err = r.stdout, r.stderr
+if "--vulkan" in extra and re.search(r"no Vulkan loader found|VK_ERROR_INCOMPATIBLE_DRIVER", err): # nothing to draw with: skipped, as the other Vulkan tests
+    print("skipped: " + err.strip().splitlines()[-1])
+    sys.exit(77)
 for l in out.splitlines():
     if l.startswith("FAIL"):
         print(l)
