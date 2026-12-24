@@ -75,6 +75,8 @@ protected:
 
 private:
     input::HostInput seen_;
+    std::bitset<256> looked_; // the keys and buttons that the last look found held
+    u32 looked_mouse_ = 0;
     i32 cursor_[2] = {-1, -1};
     std::atomic<i32> pic_[4] = {}; // (set where frames are shown, read where input is)
 };

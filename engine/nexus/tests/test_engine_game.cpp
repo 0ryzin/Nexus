@@ -184,6 +184,8 @@ int main() {
     CHECK(Until([] { return At(500, 700) == kYellow; }), "the game has the text (%06x)", At(500, 700));
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     CHECK(At(500, 700) == kYellow, "the confirming press is not one in the game (%06x)", At(500, 700));
+    Key(kE, false); Key(kE, true); // let go and pressed between two looks of the engine
+    CHECK(Until([] { return At(500, 700) == kGreen; }, 3000), "pressed again at once, it is one (%06x)", At(500, 700));
     Key(kE, false); Key(kSemicolon, false);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     Key(kE, true);
@@ -205,6 +207,7 @@ int main() {
     // NEXUS Home, the game paused
     suspend(1);
     CHECK(Until([] { return At(500, 500) == kOuter; }) && Has(Status(), "\"suspended\":true"), "NEXUS shows again");
+    std::this_thread::sleep_for(std::chrono::milliseconds(150)); // (a picture that was on its way)
     const double f1 = Num("frames");
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     CHECK(Num("frames") == f1, "paused");

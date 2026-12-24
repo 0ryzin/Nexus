@@ -35,6 +35,8 @@ struct HostInput {
     std::vector<KeyPress> pressed;          // keys that went down, in order (not repeats), also ones already up again
     u32 mouse = 0;                          // buttons held: bit 0 left, 1 right, 2 middle, 3 back, 4 forward
     u32 clicked = 0;                        // buttons that went down
+    std::bitset<256> again;                 // of the held keys: let go and pressed again since the last look, so up for this one
+    u32 mouse_again = 0;                    // ... and buttons
     float x = 0, y = 0;                     // the cursor in the game's picture, 0..1; outside: not in 0..1
     int dx = 0, dy = 0;                     // how far the mouse moved
     int wheel = 0;                          // steps, up positive

@@ -136,6 +136,7 @@ PadState Keyboard::Read(const HostInput& in, std::vector<Touch>& touches) {
     out.connected = true;
     keys_ = in.keys;
     for (const KeyPress& p : in.pressed) if (p.key < 256) keys_[p.key] = true; // a tap between two looks is still a press
+    keys_ &= ~in.again;
     // a shortcut's key does nothing for the game while its modifiers are held (nor does F8 as the toggle, or Escape as the way out)
     for (const Shortcut& s : reserved_) {
         if (s.Matches(KeyPress(s.key, in.keys))) keys_[s.key] = false;
@@ -145,7 +146,7 @@ PadState Keyboard::Read(const HostInput& in, std::vector<Touch>& touches) {
     // whose the cursor is
     auto sdl_button = [](int b) { return b == 1 ? 0 : b == 2 ? 2 : b == 3 ? 1 : b == 4 ? 3 : b == 5 ? 4 : -1; }; // to HostInput's bits
     u32 clicked = in.clicked;
-    mouse_ = in.mouse | in.clicked;
+    mouse_ = (in.mouse | in.clicked) & ~in.mouse_again;
     bool capture = false;
     if (o_.mouse_camera) {
         const bool alt = in.keys[key::LeftAlt] || in.keys[key::RightAlt];

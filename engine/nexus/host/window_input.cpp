@@ -22,16 +22,20 @@ u32 Window::UsageOfEvdev(u32 code) {
 void Window::Key(u32 usage, bool down) {
     if (!usage || usage > 255) return;
     if (down && !seen_.keys[usage]) seen_.pressed.emplace_back(usage, seen_.keys);
+    if (!down) seen_.again[usage] = false;
+    else if (!seen_.keys[usage] && looked_[usage]) seen_.again[usage] = true;
     seen_.keys[usage] = down;
 }
 void Window::Button(u32 bit, bool down) {
     const u32 m = 1u << bit;
     if (down) seen_.clicked |= m & ~seen_.mouse;
+    if (!down) seen_.mouse_again &= ~m;
+    else if (!(seen_.mouse & m) && (looked_mouse_ & m)) seen_.mouse_again |= m;
     seen_.mouse = down ? seen_.mouse | m : seen_.mouse & ~m;
 }
 void Window::Focus(bool on) {
     seen_.focused = on;
-    if (!on) { seen_.keys.reset(); seen_.mouse = 0; } // their releases go to another window
+    if (!on) { seen_.keys.reset(); seen_.mouse = 0; seen_.again.reset(); seen_.mouse_again = 0; } // their releases go to another window
 }
 
 input::HostInput Window::TakeInput() {
@@ -42,6 +46,10 @@ input::HostInput Window::TakeInput() {
     seen_.x = pw > 0 ? static_cast<float>(cursor_[0] - pic[0]) / static_cast<float>(pw) : -1;
     seen_.y = ph > 0 ? static_cast<float>(cursor_[1] - pic[1]) / static_cast<float>(ph) : -1;
     input::HostInput out = seen_;
+    looked_ = out.keys & ~out.again;
+    looked_mouse_ = out.mouse & ~out.mouse_again;
+    seen_.again.reset();
+    seen_.mouse_again = 0;
     seen_.pressed.clear();
     seen_.clicked = 0;
     seen_.dx = seen_.dy = seen_.wheel = 0;

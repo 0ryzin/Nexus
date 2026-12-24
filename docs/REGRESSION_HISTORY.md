@@ -39,6 +39,13 @@ Both stopped within five seconds; two unrelated causes.
 The test took "confined to less than the screen" for "held"; a NEXUS window that fills the runner's screen confines the cursor to
 all of it. The test now also asks whether the cursor is hidden, and says what it found.
 
+### A key was dead after a NEXUS screen closed (24 Dec 2026)
+
+Found by `engine_game` under the address sanitizer, which failed once: a press that ends the game was never seen. Keys held while NEXUS Home or a dialog closes are not presses in
+the game until they are let go (`Session::Loop`, `held_`). When the release and the next press came between two looks at the keyboard, the engine saw no release, and the key did nothing
+until it was pressed yet again; during play such a second press was taken for one long one. `HostInput::again` tells it now: up for one look, then down. Reproduced on purpose in
+`test_engine_game` (three of three before, none of four after). Keyboard and mouse buttons, all systems. Whether it is what stopped Quake's test once (below) is not known.
+
 ### A save could be reported as failed on Windows (found by reading, 24 Dec 2026)
 
 Windows does not move a directory while a file in it is open. A virus scanner opens new files, and a commit moves two directories: the game would have been told `TargetLocked`,
