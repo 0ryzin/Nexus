@@ -10,13 +10,13 @@ namespace nexus::gpu::shader::ir {
 
 namespace {
 
-// Guest state slots: registers 0..255, then predicates and condition codes from 256.
-constexpr u32 kSlots = 256 + kPredicates;
+// Guest state slots: registers, then predicates and condition codes from kRegisters.
+constexpr u32 kSlots = kRegisters + kPredicates;
 using Slots = std::bitset<kSlots>;
 u32 SlotOf(const Inst& in) {
     switch (in.op) {
     case Opcode::GetReg: case Opcode::SetReg: return in.imm;
-    case Opcode::GetPred: case Opcode::SetPred: return 256 + in.imm;
+    case Opcode::GetPred: case Opcode::SetPred: return kRegisters + in.imm;
     default: return kSlots;
     }
 }
@@ -71,7 +71,7 @@ u32 DeadWrites(Program& p, const LiveAtExit& exit) {
     for (size_t k = 0; k < nb; ++k) index[p.blocks[k].begin] = static_cast<int>(k);
     Slots at_exit;
     for (u32 r = 0; r < 256; ++r) at_exit[r] = exit.regs[r];
-    for (u32 q = 0; q < 8; ++q) at_exit[256 + q] = exit.preds[q];
+    for (u32 q = 0; q < 8; ++q) at_exit[kRegisters + q] = exit.preds[q];
     // per block: slots read before written (use) and slots written (def)
     std::vector<Slots> use(nb), def(nb), live_in(nb), live_out(nb);
     std::vector<std::vector<int>> succ(nb);

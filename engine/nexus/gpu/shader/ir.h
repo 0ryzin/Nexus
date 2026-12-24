@@ -262,7 +262,10 @@ struct Unsupported {
 };
 
 // Predicates 8..11 hold the condition codes (.CC results): carry, zero, sign, overflow.
-constexpr u32 kFlagCarry = 8, kFlagZero = 9, kFlagSign = 10, kFlagOverflow = 11, kPredicates = 12;
+constexpr u32 kFlagCarry = 8, kFlagZero = 9, kFlagSign = 10, kFlagOverflow = 11, kUniformPred = 12, kPredicates = 20;
+// Ampere: uniform registers UR0..UR62 are registers from kUniformReg, uniform predicates UP0..UP6 predicates from kUniformPred.
+// (One value for each thread, as the program computes them: the compiler makes them only of what all threads have alike.)
+constexpr u32 kUniformReg = 256, kRegisters = 320;
 
 struct Program {
     std::vector<Inst> insts;
@@ -271,7 +274,7 @@ struct Program {
     // Behaviour that differs from the hardware in a documented, bounded way (for example
     // denormals not flushed where the shader asked for flush-to-zero). Reported with the program.
     std::vector<std::string> notes;
-    std::array<bool, 256> regs_used{};
+    std::array<bool, kRegisters> regs_used{};
     std::array<bool, kPredicates> preds_used{}; // 0..6 the guest's, then the condition codes
     std::array<bool, 18> cbufs_used{};
     // Graphics stages: the shader program header, and the attributes the program reads (with

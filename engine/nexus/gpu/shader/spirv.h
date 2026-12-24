@@ -35,6 +35,7 @@ enum class AttrType : u8 { Float, Sint, Uint };
 
 // What the renderer tells the compiler about a graphics stage's surroundings.
 struct StageInterface {
+    bool ampere = false;                       // the program is of the Switch 2's GPU (ampere.h), its code 128 bytes after the header
     std::array<AttrType, 32> vertex_input{};   // generic vertex inputs 0..31
     std::array<AttrType, 8> color_output{};    // render targets 0..7
     u32 cbuf_binding_base = 0;                 // constant buffer i at binding base + i (set 0)

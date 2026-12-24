@@ -201,6 +201,24 @@ struct NvMap {
 };
 
 class Engine;
+struct AmpereShared; // mme_turing.h
+
+// Semaphores of the Switch 2's queues. A queue has a region of two pages: the GPU releases to the second, the CPU
+// polls it, and GPU acquires read the same place in the first. What copies one into the other on the console is not
+// known (found by the Lichii engine); here a release into a second page lands in the first as well. A word of a first
+// page that is released to directly keeps its own value, and the mirrored one is seen by acquires only.
+class SemaphorePages {
+public:
+    void Add(u64 start) { regions_.insert(start); }
+    void Remove(u64 start) { regions_.erase(start); }
+    bool Any() const { return !regions_.empty(); }
+    void Released(AddressSpace& as, u64 addr, u32 bytes); // memory there has just been written
+    u32 Seen(AddressSpace& as, u64 addr, u32 in_memory);  // what an acquire of the word sees
+private:
+    std::set<u64> regions_, direct_;
+    struct Mirrored { u32 value, memory; };
+    std::map<u64, Mirrored> apart_;
+};
 
 // One queued piece of work: a GPFIFO entry, or the syncpoint increment the driver appends after a
 // submission that asked for a fence, or the fence that a submission waits for first.
@@ -245,6 +263,9 @@ struct Channel {
     Engine* last_engine = nullptr; // the one written last: it may hold something back (EndOfSegment)
     u32 semaphore_a = 0, semaphore_b = 0, semaphore_c = 0; // host semaphore address and payload
     u32 syncpoint_payload = 0;
+    std::array<u32, 5> sem{};      // the Switch 2's host semaphore: address low, high, payload low, high
+    bool ampere = false;           // its GPFIFO class is the Switch 2's (0xC56F)
+    std::shared_ptr<AmpereShared> ampere_shared; // made by the first engine that needs it
     u32 reference = 0;
     std::atomic<bool> stopped{false}; // `error` is set (it does not change after that)
     std::string error; // set when the channel stopped (a NEXUS gap or a channel error)
@@ -264,6 +285,11 @@ class Gpu {
 public:
     ProgramCodeCache program_code;
     Syncpoints syncpoints;
+    SemaphorePages semaphore_pages;
+    // The Switch 2's compute launches: what the hardware's scheduler knows of each launch description (QMD), by address
+    // space and address. A launch runs once it is scheduled and nothing it waits for is left (gpu/engines.cpp).
+    struct Launch { i32 waits_for = 0, early = 0; bool loaded = false, scheduled = false, done = false; };
+    std::map<std::pair<u64, u64>, Launch> launches;
     NvMap nvmap;
     // Queues the entries on the channel (and, with `fence_syncpoint`, the driver's syncpoint
     // increment after them; with `wait`, the wait for that fence before them) and runs every channel as far

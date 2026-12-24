@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // NEXUS shader cache (see cache.h). Original NEXUS code.
 #include "gpu/shader/cache.h"
+#include "gpu/shader/ampere.h"
 #include "common/quick_hash.h"
 
 #include <algorithm>
@@ -72,6 +73,7 @@ template <typename H> void HashIface(H& h, const StageInterface& i) {
     h.U32(i.color_saturate);
     h.U32(u32{i.window_width} | u32{i.window_height} << 16);
     h.U32(u32{i.clip_z} | u32{i.color_broadcast} << 8 | u32{i.flat_colors} << 16 | u32{i.alpha_to_red} << 24);
+    if (i.ampere) h.U32(0x414D5045u);
 }
 bool SameIface(const StageInterface& a, const StageInterface& b) {
     return a.vertex_input == b.vertex_input && a.color_output == b.color_output && a.cbuf_binding_base == b.cbuf_binding_base &&
@@ -84,11 +86,11 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
            a.compute_shared_bytes == b.compute_shared_bytes && std::bit_cast<u32>(a.point_size) == std::bit_cast<u32>(b.point_size) &&
            a.point_size_program == b.point_size_program && a.ignore_layer == b.ignore_layer && a.point_origin_bottom == b.point_origin_bottom &&
            a.dual_source == b.dual_source && a.clip_planes == b.clip_planes && a.position_swizzle == b.position_swizzle && a.color_saturate == b.color_saturate &&
-           a.window_width == b.window_width && a.window_height == b.window_height && a.clip_z == b.clip_z && a.color_broadcast == b.color_broadcast && a.flat_colors == b.flat_colors && a.alpha_to_red == b.alpha_to_red;
+           a.window_width == b.window_width && a.window_height == b.window_height && a.clip_z == b.clip_z && a.color_broadcast == b.color_broadcast && a.flat_colors == b.flat_colors && a.alpha_to_red == b.alpha_to_red && a.ampere == b.ampere;
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 28; // 28: targets of alpha only; 27: OpenGL's fixed attributes, flat colours; 26: window size, near and far clipping, broadcast colour; 25: handles of several words; 24: position swizzle, colour saturation; 23: unnormalised textures, vertex id, dual source, clip planes; 22: constant buffer sizes; 21: transform feedback; 20: jump tables; 19: storage images; 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
+constexpr u32 kFormat = 29; // 29: Ampere programs; 28: targets of alpha only; 27: OpenGL's fixed attributes, flat colours; 26: window size, near and far clipping, broadcast colour; 25: handles of several words; 24: position swizzle, colour saturation; 23: unnormalised textures, vertex id, dual source, clip planes; 22: constant buffer sizes; 21: transform feedback; 20: jump tables; 19: storage images; 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
                             // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input; 8: integer texture handles; 9: alpha test; 10: global memory base pointers; 11: compute; 12: biased sampling outside pixel programs;
                             // 13: shared memory of exactly the declared size; 14: a sorted global memory table of any length;
                             // 15: point size for draws of points
@@ -131,7 +133,9 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
     out.iface = iface;
     out.guest = guest;
     const bool compute = stage == SpirvStage::Compute; // compute programs have no header
-    if (guest.size() < (compute ? 0u : ShaderHeader::kSize) + 8) { out.error = "program shorter than its header"; return out; }
+    const u32 head = compute ? 0u : iface.ampere ? kAmpereHeader : ShaderHeader::kSize; // from a program to its code
+    const auto cfg_of = [&iface](const CodeReader& r, u32 size, const ConstantReader& c) { return iface.ampere ? BuildAmpereCfg(r, size, c) : BuildCfg(r, 8, size, c); };
+    if (guest.size() < head + 8) { out.error = "program shorter than its header"; return out; }
     ShaderHeader header;
     if (!compute) {
         u32 words[20];
@@ -143,13 +147,13 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
             for (PixelImap& m : header.pixel_input_mode[slot]) if (m != PixelImap::Unused) m = PixelImap::Constant;
     ir::Program first; // vertex program A
     if (iface.first_program) {
-        if (stage != SpirvStage::Vertex || iface.first_program < ShaderHeader::kSize + 8 || iface.first_program > guest.size() - ShaderHeader::kSize - 8) {
+        if (stage != SpirvStage::Vertex || iface.first_program < head + 8 || iface.first_program > guest.size() - head - 8) {
             out.error = "vertex program A: a bad size";
             return out;
         }
-        CodeReader read_a = [&guest, &iface](u32 o, u64& w) {
-            if (o + 8 > iface.first_program - ShaderHeader::kSize) return false;
-            std::memcpy(&w, guest.data() + ShaderHeader::kSize + o, 8);
+        CodeReader read_a = [&guest, &iface, head](u32 o, u64& w) {
+            if (o + 8 > iface.first_program - head) return false;
+            std::memcpy(&w, guest.data() + head + o, 8);
             return true;
         };
         ConstantReader constants_a = [&iface](u32 slot, u32 offset, u32& v) {
@@ -157,14 +161,14 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
             if (it != iface.constants.end()) v = it->second;
             return it != iface.constants.end();
         };
-        first = Translate(BuildCfg(read_a, 8, iface.first_program - ShaderHeader::kSize, constants_a), read_a, header);
+        first = Translate(cfg_of(read_a, iface.first_program - head, constants_a), read_a, header);
         if (!first.Translated()) { out.error = "vertex program A: " + first.unsupported[0].what; return out; }
         u32 words[20];
         std::memcpy(words, guest.data() + iface.first_program, ShaderHeader::kSize);
         if (std::string e = ParseShaderHeader(words, header); !e.empty()) { out.error = "shader header: " + e; return out; }
     }
-    const u8* code = guest.data() + iface.first_program + (compute ? 0 : ShaderHeader::kSize);
-    const u32 code_size = static_cast<u32>(guest.size() - iface.first_program - (compute ? 0 : ShaderHeader::kSize));
+    const u8* code = guest.data() + iface.first_program + head;
+    const u32 code_size = static_cast<u32>(guest.size() - iface.first_program - head);
     CodeReader read = [code, code_size](u32 o, u64& w) {
         if (o + 8 > code_size) return false;
         std::memcpy(&w, code + o, 8);
@@ -176,8 +180,8 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
         v = it->second;
         return true;
     };
-    ir::Program p = compute ? Translate(BuildCfg(read, 8, code_size, constants), read, iface.compute_local_bytes, iface.compute_shared_bytes, iface.image_shape)
-                            : Translate(BuildCfg(read, 8, code_size, constants), read, header, iface.image_shape);
+    ir::Program p = compute ? Translate(cfg_of(read, code_size, constants), read, iface.compute_local_bytes, iface.compute_shared_bytes, iface.image_shape)
+                            : Translate(cfg_of(read, code_size, constants), read, header, iface.image_shape);
     if (!p.Translated()) {
         out.error = p.unsupported[0].what;
         if (p.unsupported.size() > 1) out.error += " (and " + std::to_string(p.unsupported.size() - 1) + " more)";
@@ -357,6 +361,7 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             x.U32(static_cast<u32>(e->iface.texture_rect.size()));
             for (u32 handle : e->iface.texture_rect) x.U32(handle);
             x.U32(e->iface.first_program);
+            x.U32(e->iface.ampere);
             for (u32 w : e->iface.missing_inputs) x.U32(w);
             for (u32 w : e->generic_inputs) x.U32(w);
             for (u32 w : e->generic_outputs) x.U32(w);
@@ -497,6 +502,7 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         if (!x.ok || rn > 4096) { stopped = "bad entry " + std::to_string(k); break; }
         for (u32 i = 0; i < rn; ++i) e->iface.texture_rect.insert(x.U32());
         e->iface.first_program = x.U32();
+        e->iface.ampere = x.U32() != 0;
         for (u32& w : e->iface.missing_inputs) w = x.U32();
         for (u32& w : e->generic_inputs) w = x.U32();
         for (u32& w : e->generic_outputs) w = x.U32();

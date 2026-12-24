@@ -179,6 +179,7 @@ public:
             const u32 id = s_->next_gpu_memory++;
             s_->gpu_memories[id] = {first, last - first + 1};
             s_->gpu->MapUnified(first, last - first + 1, c.client.memory, first, 0);
+            if (last - first + 1 == 0x2000) s_->gpu->Do([first, gpu = s_->gpu.get()] { gpu->semaphore_pages.Add(first); }); // (what queues have their semaphores in: gpu.h)
             c.Out(id);
             return kReplied;
         });
@@ -187,6 +188,7 @@ public:
             c.In(0, id); c.In(4, slot);
             if (const auto m = s_->gpu_memories.find(id); m != s_->gpu_memories.end()) {
                 s_->gpu->UnmapUnified(c.client.memory, m->second.address, m->second.size);
+                if (m->second.size == 0x2000) s_->gpu->Do([first = m->second.address, gpu = s_->gpu.get()] { gpu->semaphore_pages.Remove(first); });
                 s_->gpu_memories.erase(m);
             }
             Finish(c, slot);

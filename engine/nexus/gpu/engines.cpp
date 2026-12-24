@@ -20,7 +20,9 @@
 #include "gpu/surface_copy.h"
 #include "gpu/texture.h"
 #include "gpu/gpu.h"
+#include "gpu/mme_turing.h"
 #include "gpu/renderer.h"
+#include "gpu/shader/ampere.h"
 #include "gpu/shader/cache.h"
 #include "gpu/shader/cfg.h"
 #include "gpu/shader/fill_rectangle.h"
@@ -66,6 +68,10 @@ const char* MethodNameOf(u32 cls, u32 m) {
     case 0x902D: return Lookup(kTwoDMethods, m);
     case 0xB1C0: return Lookup(kComputeMethods, m);
     case 0xB06F: return Lookup(kGpfifoMethods, m);
+    case 0xC797: return m == 0x560 ? "MME_DMA_READ_FIFOED" : Lookup(kAmpere3DMethods, m);
+    case 0xC7B5: return Lookup(kAmpereDmaCopyMethods, m);
+    case 0xC7C0: return m == 0x560 ? "MME_DMA_READ_FIFOED" : Lookup(kAmpereComputeMethods, m);
+    case 0xC56F: return Lookup(kAmpereGpfifoMethods, m);
     default: return "?";
     }
 }
@@ -87,7 +93,7 @@ std::vector<Plain> PlainMethods(u32 cls) {
 
 // ---------------- semaphores ----------------
 namespace semaphore {
-bool Reduce(AddressSpace& as, u64 addr, u32 payload, u32 op, bool is_signed) {
+bool Reduce(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, u32 op, bool is_signed) {
     u32 cur = 0;
     if (!as.Read(addr, &cur, 4)) return false;
     u32 r = cur;
@@ -102,15 +108,65 @@ bool Reduce(AddressSpace& as, u64 addr, u32 payload, u32 op, bool is_signed) {
     case 7: r = (cur == 0 || cur > payload) ? payload : cur - 1; break; // DEC: wraps to the payload
     default: return false;
     }
-    return as.Write(addr, &r, 4);
+    if (!as.Write(addr, &r, 4)) return false;
+    gpu.semaphore_pages.Released(as, addr, 4);
+    return true;
 }
 bool Release(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, bool four_words) {
-    if (!four_words) return as.Write(addr, &payload, 4);
+    if (!four_words) {
+        if (!as.Write(addr, &payload, 4)) return false;
+        gpu.semaphore_pages.Released(as, addr, 4);
+        return true;
+    }
     const u64 t = gpu.clock_ns ? gpu.clock_ns() : 0;
     const u32 w[4] = {payload, 0, static_cast<u32>(t), static_cast<u32>(t >> 32)};
-    return as.Write(addr, w, sizeof w);
+    if (!as.Write(addr, w, sizeof w)) return false;
+    gpu.semaphore_pages.Released(as, addr, sizeof w);
+    return true;
+}
+bool Release64(Gpu& gpu, AddressSpace& as, u64 addr, u64 payload, bool timestamp) {
+    const u64 w[2] = {payload, gpu.clock_ns ? gpu.clock_ns() : 0};
+    if (!as.Write(addr, w, timestamp ? 16 : 8)) return false;
+    gpu.semaphore_pages.Released(as, addr, timestamp ? 16 : 8);
+    return true;
+}
+bool Acquire(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, u32 test, bool& met) {
+    u32 v = 0;
+    if (!as.Read(addr, &v, 4)) return false;
+    v = gpu.semaphore_pages.Seen(as, addr, v);
+    switch (test) {
+    case AcqEqual: met = v == payload; break;
+    case AcqStrictGeq: met = v >= payload; break;
+    case AcqCircularGeq: met = static_cast<i32>(v - payload) >= 0; break;
+    case AcqAnd: met = (v & payload) != 0; break;
+    default: met = (v & payload) == 0; break; // AcqNor
+    }
+    return true;
 }
 } // namespace semaphore
+
+void SemaphorePages::Released(AddressSpace& as, u64 addr, u32 bytes) {
+    if (regions_.empty()) return;
+    const u64 page = addr & ~u64{0xFFF};
+    if (regions_.count(page)) { // a first page: the word has a counter of its own
+        for (u64 at = addr & ~u64{3}; at < addr + bytes; at += 4) { direct_.insert(at); apart_.erase(at); }
+        return;
+    }
+    if (page < 0x1000 || !regions_.count(page - 0x1000)) return;
+    for (u32 k = 0; k < bytes; k += 4) {
+        const u64 to = addr + k - 0x1000;
+        u32 v = 0, there = 0;
+        if (!as.Read(addr + k, &v, 4)) return;
+        if (!direct_.count(to & ~u64{3})) { as.Write(to, &v, 4); continue; }
+        if (as.Read(to, &there, 4)) apart_[to & ~u64{3}] = {v, there};
+    }
+}
+u32 SemaphorePages::Seen(AddressSpace&, u64 addr, u32 in_memory) {
+    const auto it = apart_.find(addr & ~u64{3});
+    if (it == apart_.end()) return in_memory;
+    if (it->second.memory != in_memory) { apart_.erase(it); return in_memory; } // written since: newer
+    return it->second.value;
+}
 
 // SET_RENDER_ENABLE_A..C (a GPU address and MODE 2:0) with SET_RENDER_ENABLE_OVERRIDE: whether draws,
 // clears, launches and copies are carried out. Modes: 0 never, 1 always, 2 when the value at the address
@@ -179,7 +235,7 @@ Exec InlineToMemory::Flush(const std::array<u32, 0x1000>& regs, Ctx& c) {
         const bool one_word = Bits(launch, 12, 12);
         if (Bits(launch, 1, 1)) { // reduction
             static const u8 map[8] = {5, 0, 1, 6, 7, 3, 4, 2}; // RED_ADD MIN MAX INC DEC AND OR XOR -> Reduce's ops
-            if (!semaphore::Reduce(c.as, sa, R(0x1E4), map[Bits(launch, 15, 13)], Bits(launch, 3, 2) == 1))
+            if (!semaphore::Reduce(c.gpu, c.as, sa, R(0x1E4), map[Bits(launch, 15, 13)], Bits(launch, 3, 2) == 1))
                 return c.Gap("GPU channel error: semaphore at unmapped GPU address " + Hex(sa));
         } else if (!semaphore::Release(c.gpu, c.as, sa, R(0x1E4), !one_word)) {
             return c.Gap("GPU channel error: semaphore at unmapped GPU address " + Hex(sa));
@@ -206,7 +262,9 @@ bool NoEffect(const char* n) {
         "INVALIDATE_CONSTANT_BUFFER_CACHE_A",
         "INVALIDATE_CONSTANT_BUFFER_CACHE_B", "INVALIDATE_CONSTANT_BUFFER_CACHE_C", "INVALIDATE_SKED_CACHES", "CHECK_CLASS_VERSION",
         "CHECK_SPH_VERSION", "CHECK_AAM_VERSION", "CHECK_COMPUTE_CLASS_VERSION", "CHECK_QMD_VERSION", "START_SHADER_PERFORMANCE_COUNTER",
-        "STOP_SHADER_PERFORMANCE_COUNTER", "ACTIVATE_PERF_SETTINGS_FOR_COMPUTE_CONTEXT",
+        "STOP_SHADER_PERFORMANCE_COUNTER", "ENABLE_SHADER_PERFORMANCE_SNAPSHOT_COUNTER", "DISABLE_SHADER_PERFORMANCE_SNAPSHOT_COUNTER",
+        "FE_ATOMIC_SEQUENCE_BEGIN", "FE_ATOMIC_SEQUENCE_END", "INVALIDATE_RASTER_CACHE_NO_WFI", "THROTTLE_SM", "MME_DMA_SYSMEMBAR", "SCG_HYSTERESIS_CONTROL",
+        "ACTIVATE_PERF_SETTINGS_FOR_COMPUTE_CONTEXT",
     };
     for (const char* k : kNames)
         if (!std::strcmp(k, n)) return true;
@@ -358,7 +416,7 @@ public:
 // A program's bytes: its header (header_bytes: 80 for graphics, 0 for compute) and the code up to
 // the end of what its control flow reaches.
 // The jump tables (BRX) it uses are read from the constant buffers bound to its stage, into `constants`.
-bool ReadProgramCode(AddressSpace& as, u64 addr, u32 header_bytes, const ConstantBufferBinding* cbufs, std::vector<u8>& out, std::map<u32, u32>& constants, std::string& why) {
+bool ReadProgramCode(AddressSpace& as, u64 addr, u32 header_bytes, bool ampere, const ConstantBufferBinding* cbufs, std::vector<u8>& out, std::map<u32, u32>& constants, std::string& why) {
     shader::ConstantReader table = [&](u32 slot, u32 offset, u32& v) {
         offset &= 0xFFFF;
         if (slot >= 18 || !cbufs[slot].valid || offset + 4 > cbufs[slot].size || !cbufs[slot].Read(as, offset, &v, 4)) return false;
@@ -366,10 +424,10 @@ bool ReadProgramCode(AddressSpace& as, u64 addr, u32 header_bytes, const Constan
         return true;
     };
     shader::CodeReader read = [&as, addr, header_bytes](u32 o, u64& w) { return as.Read(addr + header_bytes + o, &w, 8); };
-    const shader::Cfg cfg = shader::BuildCfg(read, 8, 1u << 20, table);
+    const shader::Cfg cfg = ampere ? shader::BuildAmpereCfg(read, 1u << 20, table) : shader::BuildCfg(read, 8, 1u << 20, table);
     u32 end = 0;
     for (const shader::Block& b : cfg.blocks) end = std::max(end, shader::CodeOffset(b.end));
-    if (!cfg.error.empty()) end = std::max(end, cfg.error_offset + 8); // the compiler reports the error from these bytes
+    if (!cfg.error.empty()) end = std::max(end, cfg.error_offset + (ampere ? 16 : 8)); // the compiler reports the error from these bytes
     end = (end + 31) & ~31u;
     out.resize(header_bytes + end);
     if (!as.Read(addr, out.data(), out.size())) { why = "unmapped GPU memory"; return false; }
@@ -378,7 +436,7 @@ bool ReadProgramCode(AddressSpace& as, u64 addr, u32 header_bytes, const Constan
 // The same, without the analysis when the code and the constants it depended on are still what they were
 // at that address the last time (the usual case: programs are drawn with again and again).
 // The code stays where it is until the next call.
-const ProgramCode* ReadProgramCached(ProgramCodeCache& cache, AddressSpace& as, u64 addr, u32 header_bytes, const ConstantBufferBinding* cbufs, std::string& why) {
+const ProgramCode* ReadProgramCached(ProgramCodeCache& cache, AddressSpace& as, u64 addr, u32 header_bytes, bool ampere, const ConstantBufferBinding* cbufs, std::string& why) {
     auto it = cache.find({as.id(), addr});
     if (it != cache.end() && it->second.header_bytes == header_bytes) {
         const std::vector<u8>& code = it->second.code;
@@ -394,7 +452,7 @@ const ProgramCode* ReadProgramCached(ProgramCodeCache& cache, AddressSpace& as, 
     }
     ProgramCode p;
     p.header_bytes = header_bytes;
-    if (!ReadProgramCode(as, addr, header_bytes, cbufs, p.code, p.constants, why)) return nullptr;
+    if (!ReadProgramCode(as, addr, header_bytes, ampere, cbufs, p.code, p.constants, why)) return nullptr;
     p.hash = shader::ShaderCache::HashCode(p.code);
     if (cache.size() >= 4096) cache.clear();
     return &(cache[{as.id(), addr}] = std::move(p));
@@ -465,7 +523,9 @@ public:
     // are group 4. Three sources: the list the Linux driver starts these chips with (start_values.inc); and, before
     // it, what deko3d (tested on the hardware) draws correctly without ever writing and what games were found to count
     // on, as the Lichii engine starts with (docs/stage2/RENDERER.md, "Start values"). Everything else is zero.
-    Maxwell3D() {
+    // With `ampere`, the Switch 2's class (0xC797): the same methods but for programs by address, buffers by size, draws in
+    // two methods, root tables and another macro processor (clc797.h).
+    explicit Maxwell3D(bool ampere = false) : ampere_(ampere), plain_(ampere ? AmperePlain() : kPlain) {
         static constexpr struct { u32 method, count, stride, value; } kStart[] = {
 #include "gpu/start_values.inc"
         };
@@ -499,10 +559,10 @@ public:
         each(0x0A18, 32, 16, 0x6420); // SET_VIEWPORT_COORDINATE_SWIZZLE: x, y, z, w
         each(0x1160, 4, 32, 1u << 6); // SET_VERTEX_ATTRIBUTE SOURCE INACTIVE: constants
     }
-    u32 Class() const override { return 0xB197; }
+    u32 Class() const override { return ampere_ ? 0xC797 : 0xB197; }
 
     Exec Write(u32 m, u32 v, Ctx& c) override {
-        if (m >= 0x3800 && m < 0x3C00) { // CALL_MME_MACRO(j) / CALL_MME_DATA(j)
+        if (m >= 0x3800 && m < (ampere_ ? 0x4000u : 0x3C00u)) { // CALL_MME_MACRO(j) / CALL_MME_DATA(j)
             const u32 j = (m - 0x3800) / 8;
             if ((m & 4) == 0) {
                 if (const Exec e = FlushMacro(c); e != Exec::Done) return e;
@@ -525,14 +585,103 @@ public:
 
 private:
     inline static const std::vector<Plain> kPlain = PlainMethods(0xB197);
+    static const std::vector<Plain>& AmperePlain() { static const std::vector<Plain> p = PlainMethods(0xC797); return p; }
+    const bool ampere_;
+    const std::vector<Plain>& plain_;
+    AmpereShared& Shared(Ctx& c) { if (!c.ch.ampere_shared) c.ch.ampere_shared = std::make_shared<AmpereShared>(); return *c.ch.ampere_shared; }
+    std::deque<u32> fifo_; // the running macro's parameters
+    std::shared_ptr<std::vector<u32>> roots_ = std::make_shared<std::vector<u32>>(8 * 64); // root tables: 8 of 256 bytes (constant buffers 24..31)
+    u32 root_at_ = 0;          // the byte LOAD_ROOT_TABLE writes next
+    bool roots_shared_ = false; // a draw may still read roots_
+    // What the renderer reads from the Maxwell class's registers: the ends of the vertex and index buffers.
+    void EndsFromSizes() {
+        const auto end = [this](u32 base, u32 size, u32 limit) {
+            const u64 at = (u64{regs_[base / 4] & 0xFF} << 32) | regs_[base / 4 + 1], n = (u64{regs_[size / 4] & 0xFF} << 32) | regs_[size / 4 + 1], last = n ? at + n - 1 : at;
+            regs_[limit / 4] = static_cast<u32>(last >> 32);
+            regs_[limit / 4 + 1] = static_cast<u32>(last);
+        };
+        for (u32 k = 0; k < 32; ++k) end(0x1C04 + 16 * k, 0x0600 + 8 * k, 0x1F00 + 8 * k);
+        end(0x17C8, 0x0238, 0x17D0);
+    }
+    // One draw of `count` vertices or indices by SET_DRAW_CONTROL_A: TOPOLOGY 3:0, INSTANCE_ID 6:5 (first, subsequent,
+    // unchanged), SPLIT_MODE 8:7, INSTANCE_ITERATE_ENABLE 9 (SET_DRAW_CONTROL_B instances), IGNORE_GLOBAL_BASE_VERTEX_INDEX 10,
+    // IGNORE_GLOBAL_BASE_INSTANCE_INDEX 11.
+    Exec DrawOnce(u32 first, u32 count, u32 index_size, Ctx& c) {
+        const u32 v = regs_[0x260 / 4], which = Bits(v, 6, 5);
+        if (Bits(v, 8, 7)) return c.Gap("a draw of split mode " + std::to_string(Bits(v, 8, 7)));
+        if (which == 0) instance_ = 0;
+        else if (which == 1) ++instance_;
+        const u32 base_vertex = regs_[0x1434 / 4], base_instance = regs_[0x1438 / 4];
+        const bool no_vertex = Bits(v, 10, 10) && base_vertex, no_instance = Bits(v, 11, 11) && base_instance;
+        const auto draw = [&] {
+            if (Bits(v, 9, 9)) {
+                if (const Exec e = FlushDraw(c); e != Exec::Done) return e;
+                const u32 n = regs_[0x264 / 4];
+                return n ? Draw(Bits(v, 3, 0), first, count, c, index_size, nullptr, instance_, n) : Exec::Done;
+            }
+            return QueueDraw(Bits(v, 3, 0), first, count, c, index_size);
+        };
+        if (!no_vertex && !no_instance) return draw();
+        if (const Exec e = FlushDraw(c); e != Exec::Done) return e;
+        if (no_vertex) regs_[0x1434 / 4] = 0;
+        if (no_instance) regs_[0x1438 / 4] = 0;
+        Exec e = draw();
+        if (e == Exec::Done) e = FlushDraw(c);
+        regs_[0x1434 / 4] = base_vertex;
+        regs_[0x1438 / 4] = base_instance;
+        return e;
+    }
+    // The methods that only the Switch 2's class has. False: not one of them (or only recorded).
+    bool AmpereMethod(u32 m, u32 v, Ctx& c, Exec& r) {
+        AmpereShared& s = Shared(c);
+        r = Exec::Done;
+        switch (m) {
+        case 0x114: s.graphics.PointCode(v); return true;
+        case 0x118: if (!s.graphics.PutCode(v)) r = c.Gap("a macro past the instruction memory"); return true;
+        case 0x11C: s.graphics.start_at = v; return true;
+        case 0x120: if (!s.graphics.PutStart(v)) r = c.Gap("a macro number past 255"); return true;
+        case 0x168: r = ReportExecute(v, c); return true;
+        case 0x26C: r = DrawOnce(regs_[0x268 / 4], v, 1u << std::min(Bits(regs_[0x17D8 / 4], 1, 0), 2u), c); return true;
+        case 0x274: r = DrawOnce(regs_[0x270 / 4], v, 0, c); return true;
+        case 0x504: root_at_ = Bits(v, 2, 0) * 256 + Bits(v, 15, 8); return true;     // SET_ROOT_TABLE_SELECTOR
+        case 0x508:                                                                     // LOAD_ROOT_TABLE
+            if (root_at_ / 4 >= roots_->size()) { r = c.Gap("a root table word past the last table"); return true; }
+            if ((*roots_)[root_at_ / 4] != v) {
+                if (const Exec e = FlushDraw(c); e != Exec::Done) { r = e; return true; }
+                if (roots_shared_) { roots_ = std::make_shared<std::vector<u32>>(*roots_); roots_shared_ = false; }
+                (*roots_)[root_at_ / 4] = v;
+            }
+            root_at_ += 4;
+            return true;
+        case 0x7B0: case 0x1270: case 0x1274: return true;
+        default: return TuringMmeDma(m, v, regs_, s, fifo_, c, r);
+        }
+    }
+    // REPORT_SEMAPHORE_EXECUTE (0x168): the address and payload in 0x158..0x164. As SET_REPORT_SEMAPHORE_D, its fields elsewhere.
+    Exec ReportExecute(u32 v, Ctx& c) {
+        const u64 addr = (u64{regs_[0x164 / 4] & 0xFF} << 32) | regs_[0x160 / 4];
+        const u32 op = Bits(v, 1, 0), report = Bits(v, 11, 7), size = Bits(v, 14, 13);
+        if (op == 0 && Bits(v, 27, 27)) { // a payload of 64 bits
+            if (Bits(v, 20, 20) || report) return c.Gap("a 64-bit report semaphore with a reduction or a report");
+            if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
+            return semaphore::Release64(c.gpu, c.as, addr, u64{regs_[0x15C / 4]} << 32 | regs_[0x158 / 4], size == 0) ? Exec::Done : c.Gap("GPU channel error: report semaphore at unmapped GPU address " + Hex(addr));
+        }
+        if (size == 2 && (report || op)) return c.Gap("a report of two words");
+        if (Bits(v, 17, 15)) return c.Gap("report " + std::to_string(report) + " of part " + std::to_string(Bits(v, 17, 15)));
+        const std::array<u32, 3> kept = {regs_[0x1B00 / 4], regs_[0x1B04 / 4], regs_[0x1B08 / 4]};
+        regs_[0x1B00 / 4] = regs_[0x164 / 4]; regs_[0x1B04 / 4] = regs_[0x160 / 4]; regs_[0x1B08 / 4] = regs_[0x158 / 4];
+        const Exec e = ReportSemaphore(op | Bits(v, 20, 20) << 3 | Bits(v, 23, 21) << 9 | Bits(v, 25, 24) << 17 | report << 23 | (size ? 1u : 0u) << 28, c);
+        regs_[0x1B00 / 4] = kept[0]; regs_[0x1B04 / 4] = kept[1]; regs_[0x1B08 / 4] = kept[2];
+        return e;
+    }
     std::bitset<0x4000 / 4> unnamed_; // told already
 
     // Instances of one draw arrive as draws of their own (BEGIN_INSTANCE_ID, usually from a macro's loop). A
     // draw of instance 0 is held back until something else happens; the same draw with the next instance number,
     // and no change of state between, joins it, and the renderer gets one draw with many instances.
     struct HeldDraw { u32 topology = 0, first = 0, count = 0, index_size = 0, instances = 0; } held_;
-    static bool OnlyDraws(u32 m) { // methods that say what to draw, and change nothing the renderer reads
-        return m == 0x1618 || m == 0x1614 || m == 0xD74 || m == 0xD78 || m == 0x17DC || m == 0x17E0 || m == 0x1214 || m == 0x1218 || (m >= 0x17E4 && m <= 0x17F8);
+    bool OnlyDraws(u32 m) const { // methods that say what to draw, and change nothing the renderer reads
+        return m == 0x1618 || m == 0x1614 || m == 0xD74 || m == 0xD78 || m == 0x17DC || m == 0x17E0 || m == 0x1214 || m == 0x1218 || (m >= 0x17E4 && m <= 0x17F8) || (ampere_ && m >= 0x260 && m <= 0x274);
     }
     Exec FlushDraw(Ctx& c) {
         if (!held_.instances) return Exec::Done;
@@ -563,6 +712,7 @@ private:
             if (!SeparateTopology(regs_[0x1970 / 4] & 0xFFFF, topology, other)) return c.Gap("draw: SET_PRIMITIVE_TOPOLOGY " + Hex(regs_[0x1970 / 4]));
             topology = other;
         }
+        if (ampere_) EndsFromSizes();
         DrawCall d;
         d.topology = topology;
         d.first_vertex = first;
@@ -580,14 +730,13 @@ private:
         d.feedback_offset = feedback_offset_.data();
         d.regs = regs_.data();
         NeedShaderCache(c.gpu);
-        const u64 region = (u64{regs_[0x1608 / 4] & 0xFF} << 32) | regs_[0x160C / 4];
         static const char* kSlot[6] = {"vertex A", "vertex", "tessellation init", "tessellation", "geometry", "pixel"};
         std::string summary;
         std::vector<u8> program_a; // vertex program A
         decltype(shader::CompiledShader::generic_outputs) written{}; // by the program before
         std::map<u32, u32> first_constants;
         auto d_stage = [&](u32 j) { return Bits(regs_[(0x2000 + j * 64) / 4], 0, 0) != 0 || (j == 4 && d.fills_rectangles); };
-        d.fills_rectangles = FillsRectangles(d, feedback, region, c);
+        d.fills_rectangles = FillsRectangles(d, feedback, c);
         for (u32 j = 0; j < 6; ++j) {
             const u32 sh = j == 4 && d.fills_rectangles ? 1u | 4u << 4 : regs_[(0x2000 + j * 64) / 4]; // SET_PIPELINE_SHADER(j): ENABLE 0:0, TYPE 7:4
             if (!Bits(sh, 0, 0)) continue;
@@ -599,17 +748,18 @@ private:
             DrawStage& st = d.stages[j];
             st.enabled = true;
             st.stage = kStage[type];
-            st.program_address = region + regs_[(0x2004 + j * 64) / 4]; // SET_PIPELINE_PROGRAM(j)
+            st.program_address = ProgramAt(j);
             st.binding_group = Bits(regs_[(0x2010 + j * 64) / 4], 2, 0);   // SET_PIPELINE_BINDING(j)
             if (st.binding_group >= 5) return c.Gap("GPU channel error: binding group " + std::to_string(st.binding_group));
             st.cbufs = cbuf_bind_[st.binding_group];
+            if (ampere_) { st.cbufs[shader::kRootTableSlot] = {true, 0, static_cast<u32>(roots_->size() * 4), roots_}; roots_shared_ = true; }
             std::vector<u8> made; // a program that is not one of the guest's as it is
             const std::vector<u8>* code = &made;
             u64 code_hash = 0;
             std::string why;
             std::map<u32, u32> constants;
-            if (j == 4 && d.fills_rectangles) made = shader::FillRectangleProgram(written, FlatInputs(region, c.as), regs_[0x1684 / 4] & 1);
-            else if (const ProgramCode* p = ReadProgramCached(c.gpu.program_code, c.as, st.program_address, shader::ShaderHeader::kSize, st.cbufs.data(), why)) { code = &p->code; code_hash = p->hash; constants = p->constants; }
+            if (j == 4 && d.fills_rectangles) made = shader::FillRectangleProgram(written, FlatInputs(c.as), regs_[0x1684 / 4] & 1);
+            else if (const ProgramCode* p = ReadProgramCached(c.gpu.program_code, c.as, st.program_address, ampere_ ? shader::kAmpereHeader : shader::ShaderHeader::kSize, ampere_, st.cbufs.data(), why)) { code = &p->code; code_hash = p->hash; constants = p->constants; }
             else return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + why);
             if (j == 0) { // VERTEX_CULL_BEFORE_FETCH: compiled with the vertex program that follows it
                 if (!d_stage(1)) return c.Gap("draw: vertex program A without a vertex program B");
@@ -620,6 +770,7 @@ private:
                 continue;
             }
             shader::StageInterface iface;
+            iface.ampere = ampere_ && !(j == 4 && d.fills_rectangles);
             iface.constants = std::move(constants);
             if (j == 1 && !program_a.empty()) {
                 iface.first_program = static_cast<u32>(program_a.size());
@@ -731,24 +882,29 @@ private:
         if (std::string e = Told(c.gpu, c.gpu.renderer->Draw(d, c.as)); !e.empty()) return c.Gap("draw: " + e);
         return Exec::Done;
     }
+    // Pipeline stage j's program: SET_PROGRAM_REGION_A/B + SET_PIPELINE_PROGRAM(j), or SET_PIPELINE_PROGRAM_ADDRESS_A/B(j).
+    u64 ProgramAt(u32 j) const {
+        if (ampere_) return (u64{regs_[(0x2014 + j * 64) / 4] & 0xFF} << 32) | regs_[(0x2018 + j * 64) / 4];
+        return ((u64{regs_[0x1608 / 4] & 0xFF} << 32) | regs_[0x160C / 4]) + regs_[(0x2004 + j * 64) / 4];
+    }
     // Whether NEXUS's own geometry program carries out SET_FILL_VIA_TRIANGLE_MODE_FILL_BBOX: filled triangles whose
     // programs do nothing that it would lose.
-    bool FillsRectangles(const DrawCall& d, bool feedback, u64 region, Ctx& c) const {
+    bool FillsRectangles(const DrawCall& d, bool feedback, Ctx& c) const {
         if ((regs_[0x113C / 4] & 3) != 2 || feedback || (regs_[0x2000 / 4 + 4 * 16] & 1) || !c.gpu.renderer || !c.gpu.renderer->HasGeometryPrograms()) return false;
         for (u32 m : {0x0DACu, 0x0DB0u}) if (regs_[m / 4] != 0x1B02 && regs_[m / 4]) return false; // SET_FRONT_, SET_BACK_POLYGON_MODE
         const bool tess = regs_[0x2000 / 4 + 3 * 16] & 1;
         u32 words[20];
         shader::ShaderHeader h;
-        if (!c.as.Read(region + regs_[(0x2004 + (tess ? 3 : 1) * 64) / 4], words, sizeof words) || !shader::ParseShaderHeader(words, h).empty()) return false;
+        if (!c.as.Read(ProgramAt(tess ? 3 : 1), words, sizeof words) || !shader::ParseShaderHeader(words, h).empty()) return false;
         if ((h.output_system_b & 2 && regs_[0x15CC / 4] >> 16 & 1) || h.output_system_b & 4 || h.output_system_c & regs_[0x1510 / 4] & 0xFF) return false; // layer, viewport, clip distances
         return tess ? Bits(regs_[0x320 / 4], 9, 8) >= 2 : d.topology >= 4 && d.topology <= 6;
     }
     // The pixel program's inputs that are not interpolated, a bit for each component.
-    decltype(shader::CompiledShader::generic_inputs) FlatInputs(u64 region, AddressSpace& as) const {
+    decltype(shader::CompiledShader::generic_inputs) FlatInputs(AddressSpace& as) const {
         decltype(shader::CompiledShader::generic_inputs) flat{};
         u32 words[20];
         shader::ShaderHeader h;
-        if (!(regs_[(0x2000 + 5 * 64) / 4] & 1) || !as.Read(region + regs_[(0x2004 + 5 * 64) / 4], words, sizeof words) || !shader::ParseShaderHeader(words, h).empty()) return flat;
+        if (!(regs_[(0x2000 + 5 * 64) / 4] & 1) || !as.Read(ProgramAt(5), words, sizeof words) || !shader::ParseShaderHeader(words, h).empty()) return flat;
         for (u32 k = 0; k < 4 * shader::kVaryingSlots; ++k)
             if (h.pixel_input_mode[k / 4][k % 4] == shader::PixelImap::Constant) flat[k / 32] |= 1u << (k % 32);
         return flat;
@@ -867,6 +1023,18 @@ private:
         pending_ = false;
         std::vector<u32> params;
         params.swap(params_);
+        if (ampere_) {
+            AmpereShared& s = Shared(c);
+            fifo_.assign(params.begin(), params.end());
+            const std::function<Exec(u32, u32)> send = [&](u32 m, u32 v) { return m >= 0x3800 ? c.Gap("a macro sent a macro call method " + Hex(m)) : Method(m, v, c); };
+            const std::function<u32(u32)> read = [&](u32 m) { return shadow_[m / 4]; };
+            TuringMme::Machine x{fifo_, s.data, send, read};
+            Exec stopped;
+            const std::string why = s.graphics.Run(pending_macro_, x, stopped);
+            fifo_.clear();
+            if (stopped == Exec::Blocked) return c.Gap("a method sent by macro " + std::to_string(pending_macro_) + " waits (semaphore or syncpoint)");
+            return stopped != Exec::Done ? stopped : why.empty() ? Exec::Done : c.Gap("3D macro " + std::to_string(pending_macro_) + " (from instruction " + std::to_string(s.graphics.start[pending_macro_ & 0xFF]) + ") " + why);
+        }
         return mme_.Run(pending_macro_, params, [&](u32 m, u32 v) {
             if (m >= 0x3800) return c.Gap("a macro sent a macro call method " + Hex(m));
             return Method(m, v, c);
@@ -884,9 +1052,10 @@ private:
             if (shadow_mode_ <= 1) shadow_[m / 4] = v;
             else if (shadow_mode_ == 3) v = shadow_[m / 4];
         }
-        if (held_.instances && !OnlyDraws(m) && !(regs_[m / 4] == v && kPlain[m / 4] == Plain::State))
+        if (held_.instances && !OnlyDraws(m) && !(regs_[m / 4] == v && plain_[m / 4] == Plain::State))
             if (const Exec e = FlushDraw(c); e != Exec::Done) return e;
         regs_[m / 4] = v;
+        if (ampere_) if (Exec r; AmpereMethod(m, v, c, r)) return r;
         switch (m) {
         case 0x114: mme_ptr_ = v; return Exec::Done;                                              // LOAD_MME_INSTRUCTION_RAM_POINTER
         case 0x118: mme_.code[mme_ptr_++ % mme_.code.size()] = v; return Exec::Done;            // LOAD_MME_INSTRUCTION_RAM
@@ -941,6 +1110,12 @@ private:
                     if (const Exec e = FlushDraw(c); e != Exec::Done) return e;
                     return Draw(topology_, 0, static_cast<u32>(inline_.size()), c, 4, &inline_, instance_, 1);
                 }
+            }
+            if (ampere_ && Bits(regs_[0x1618 / 4], 31, 31)) { // INSTANCE_ITERATE_ENABLE: SET_INSTANCE_COUNT instances
+                const u32 n = regs_[0x220 / 4];
+                if (const Exec e = FlushDraw(c); e != Exec::Done || !n) return e;
+                for (const Range& r : ranges_) if (const Exec e = Draw(topology_, r.first, r.count, c, r.index_size, nullptr, instance_, n); e != Exec::Done) return e;
+                return Exec::Done;
             }
             for (const Range& r : ranges_)
                 if (const Exec e = QueueDraw(topology_, r.first, r.count, c, r.index_size); e != Exec::Done) return e;
@@ -998,12 +1173,12 @@ private:
             return Exec::Done;
         }
         if (i2m_.Handles(m)) return i2m_.Write(m, v, regs_, c);
-        if (kPlain[m / 4] == Plain::Unnamed && v && !(m >= 0x1080 && m < 0x10B0) && !unnamed_[m / 4]) { // (DrawTexture reads those)
+        if (plain_[m / 4] == Plain::Unnamed && v && !(m >= 0x1080 && m < 0x10B0) && !unnamed_[m / 4]) { // (DrawTexture reads those)
             unnamed_[m / 4] = true;
             if (c.gpu.on_unknown) c.gpu.on_unknown("3D method " + Hex(m) + ", which the class header does not name, written with " + Hex(v) + ": kept, its effect is not known");
         }
-        if (kPlain[m / 4] != Plain::Acts) return Exec::Done; // (a register the header does not name: recorded)
-        const char* name = MethodNameOf(0xB197, m);
+        if (plain_[m / 4] != Plain::Acts) return Exec::Done; // (a register the header does not name: recorded)
+        const char* name = MethodNameOf(Class(), m);
         return c.Gap(std::string("3D method ") + name + " (" + Hex(m) + "): drawing and the other 3D operations need the renderer");
     }
 
@@ -1039,7 +1214,7 @@ private:
             if (Bits(v, 3, 3)) { // REDUCTION: OP 11:9 (add, min, max, inc, dec, and, or, xor), FORMAT 18:17 (unsigned or signed 32 bits)
                 static const u32 kReduce[8] = {5, 0, 1, 6, 7, 3, 4, 2}; // as semaphore::Reduce numbers them
                 if (Bits(v, 18, 17) > 1) return c.Gap("3D report semaphore reduction of format " + std::to_string(Bits(v, 18, 17)));
-                if (!semaphore::Reduce(c.as, addr, payload, kReduce[Bits(v, 11, 9)], Bits(v, 18, 17) == 1))
+                if (!semaphore::Reduce(c.gpu, c.as, addr, payload, kReduce[Bits(v, 11, 9)], Bits(v, 18, 17) == 1))
                     return c.Gap("GPU channel error: report semaphore at unmapped GPU address " + Hex(addr));
                 return Exec::Done;
             }
@@ -1124,11 +1299,21 @@ private:
 // ---------------- MAXWELL_COMPUTE_B (0xB1C0) ----------------
 class Compute final : public Engine {
 public:
-    Compute() { regs_[0x1558 / 4] = 1; } // rendering (launches) enabled
-    u32 Class() const override { return 0xB1C0; }
+    explicit Compute(bool ampere = false) : ampere_(ampere) { regs_[0x1558 / 4] = 1; } // rendering (launches) enabled
+    u32 Class() const override { return ampere_ ? 0xC7C0 : 0xB1C0; }
+    Exec EndOfSegment(Ctx& c) override { return FlushMacro(c); }
     Exec Write(u32 m, u32 v, Ctx& c) override {
+        if (Exec r; MacroCall(m, v, c, r)) return r;
+        if (const Exec e = FlushMacro(c); e != Exec::Done) return e;
+        return Method(m, v, c);
+    }
+
+private:
+#include "gpu/ampere_compute.inc"
+    Exec Method(u32 m, u32 v, Ctx& c) {
         if (m / 4 >= regs_.size()) return c.Gap("GPU channel error: compute method " + Hex(m));
         regs_[m / 4] = v;
+        if (ampere_) if (Exec r; AmpereMethod(m, v, c, r)) return r;
         if (i2m_.Handles(m)) return i2m_.Write(m, v, regs_, c);
         if (m == 0x02B4) return Exec::Done;  // SEND_PCAS_A: the QMD address, used by the launch
         if (m == 0x02BC) { // SEND_SIGNALING_PCAS_B
@@ -1136,13 +1321,36 @@ public:
             if (const Exec e = RenderEnabled(regs_, 0x1550, 0x1944, c, on); e != Exec::Done || !on) return e;
             return Launch(c);
         }
-        static const std::vector<Plain> kPlain = PlainMethods(0xB1C0);
-        if (m / 4 >= kPlain.size() || kPlain[m / 4] != Plain::Acts) return Exec::Done;
-        const char* name = MethodNameOf(0xB1C0, m);
+        static const std::vector<Plain> kPlain = PlainMethods(0xB1C0), kPlain2 = PlainMethods(0xC7C0);
+        const std::vector<Plain>& plain = ampere_ ? kPlain2 : kPlain;
+        if (m / 4 >= plain.size() || plain[m / 4] != Plain::Acts) return Exec::Done;
+        const char* name = MethodNameOf(Class(), m);
         return c.Gap(std::string("compute method ") + name + " (" + Hex(m) + ")");
     }
-
-private:
+    // Compiles the program and runs it over the call's grid.
+    Exec Start(u64 program, ComputeCall& call, shader::StageInterface& iface, Ctx& c) {
+        if (!c.gpu.renderer) return c.Gap("compute launch: no renderer is attached yet (GPU step E)");
+        NeedShaderCache(c.gpu);
+        std::string why;
+        const ProgramCode* const code = ReadProgramCached(c.gpu.program_code, c.as, program, 0, ampere_, call.cbufs.data(), why);
+        if (!code) return c.Gap("compute launch: program at " + Hex(program) + ": " + why);
+        iface.constants = code->constants;
+        iface.cbuf_binding_base = 0;
+        iface.texture_binding_base = 18;
+        iface.global_table_binding = 18 + 32;
+        iface.image_binding = 18 + 32 + 1;
+        call.regs = regs_.data();
+        call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, code->code, iface, code->hash);
+        if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
+        // integer textures are sampled with integer types: compiled again with their handles (as for draws)
+        TextureTypes(c.gpu, iface, *call.shader, regs_.data(), call.cbufs.data(), c.as, call.sampler_via_header);
+        if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty() || !iface.texture_compare.empty() || !iface.image_shape.empty()) {
+            call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, code->code, iface, code->hash);
+            if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
+        }
+        if (std::string e = Told(c.gpu, c.gpu.renderer->Dispatch(call, c.as)); !e.empty()) return c.Gap("compute launch: " + e);
+        return Exec::Done;
+    }
     // The launch's QMD (queue meta data), version 01_07, at SEND_PCAS_A << 8 (fields: NVIDIA
     // open-gpu-doc clb1c0qmd.h, MIT). The program is at SET_PROGRAM_REGION + PROGRAM_OFFSET, with
     // no header. After the launch, the QMD's semaphore releases (without reductions) are written.
@@ -1158,7 +1366,6 @@ private:
         if (F(1495, 1472)) return c.Gap("compute launch: SHADER_LOCAL_MEMORY_HIGH_SIZE (call-return stack memory)");
         const u64 region = (u64{regs_[0x1608 / 4] & 0xFF} << 32) | regs_[0x160C / 4];
         const u64 program = region + F(287, 256);
-        std::string why;
         ComputeCall call;
         for (u32 i = 0; i < 8; ++i) {
             ConstantBufferBinding& b = call.cbufs[i];
@@ -1167,32 +1374,16 @@ private:
             b.size = F(991 + i * 64, 975 + i * 64);
         }
         shader::StageInterface iface;
-        const ProgramCode* const code = ReadProgramCached(c.gpu.program_code, c.as, program, 0, call.cbufs.data(), why);
-        if (code) iface.constants = code->constants;
-        else return c.Gap("compute launch: program at " + Hex(program) + ": " + why);
-        iface.cbuf_binding_base = 0;
-        iface.texture_binding_base = 18;
-        iface.global_table_binding = 18 + 32;
-        iface.image_binding = 18 + 32 + 1;
         iface.compute_block[0] = F(607, 592);
         iface.compute_block[1] = F(623, 608);
         iface.compute_block[2] = F(639, 624);
         iface.compute_local_bytes = F(1463, 1440);
         iface.compute_shared_bytes = F(561, 544);
-        call.regs = regs_.data();
         call.sampler_via_header = F(382, 382);
-        call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, code->code, iface, code->hash);
-        if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
-        // integer textures are sampled with integer types: compiled again with their handles (as for draws)
-        TextureTypes(c.gpu, iface, *call.shader, regs_.data(), call.cbufs.data(), c.as, call.sampler_via_header);
-        if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty() || !iface.texture_compare.empty() || !iface.image_shape.empty()) {
-            call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, code->code, iface, code->hash);
-            if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
-        }
         call.grid[0] = F(415, 384);
         call.grid[1] = F(431, 416);
         call.grid[2] = F(447, 432);
-        if (std::string e = Told(c.gpu, c.gpu.renderer->Dispatch(call, c.as)); !e.empty()) return c.Gap("compute launch: " + e);
+        if (const Exec e = Start(program, call, iface, c); e != Exec::Done) return e;
         // semaphore releases 0 and 1 (SEMAPHORE_RELEASE_ENABLE0/1)
         const struct { u32 enable, lo_hi, lo_lo, up_hi, up_lo, pay_hi, pay_lo, red, size; } rel[2] = {
             {202, 767, 736, 775, 768, 831, 800, 794, 799}, {203, 863, 832, 871, 864, 927, 896, 890, 895}};
@@ -1402,25 +1593,36 @@ private:
 // ---------------- MAXWELL_DMA_COPY_A (0xB0B5) ----------------
 class DmaCopy final : public Engine {
 public:
-    DmaCopy() { regs_[0x025C / 4] = 1; } // copies enabled
-    u32 Class() const override { return 0xB0B5; }
+    explicit DmaCopy(bool ampere = false) : ampere_(ampere) { regs_[0x025C / 4] = 1; } // copies enabled
+    u32 Class() const override { return ampere_ ? 0xC7B5 : 0xB0B5; }
     Exec Write(u32 m, u32 v, Ctx& c) override {
         if (m / 4 >= regs_.size()) return c.Gap("GPU channel error: copy method " + Hex(m));
         regs_[m / 4] = v;
+        if (ampere_) { // SRC_ and DST_ORIGIN_X, _Y (32 bits each) or SET_SRC_, SET_DST_ORIGIN (16): what was written last
+            if (m == 0x73C) { src_origin_ = Origin(v); return Exec::Done; }
+            if (m == 0x720) { dst_origin_ = Origin(v); return Exec::Done; }
+            if (m == 0x744 || m == 0x748) { src_origin_[(m - 0x744) / 4] = v; return Exec::Done; }
+            if (m == 0x74C || m == 0x750) { dst_origin_[(m - 0x74C) / 4] = v; return Exec::Done; }
+            if (m == 0x24C) return Exec::Done;
+        }
         if (m == 0x300) {
             bool on;
             if (const Exec e = RenderEnabled(regs_, 0x0254, 0, c, on); e != Exec::Done || !on) return e; // (it has no override)
             return Launch(v, c);
         }
-        static const std::vector<Plain> kPlain = PlainMethods(0xB0B5);
-        if (m / 4 >= kPlain.size() || kPlain[m / 4] != Plain::Acts) return Exec::Done;
-        const char* name = MethodNameOf(0xB0B5, m);
+        static const std::vector<Plain> kPlain = PlainMethods(0xB0B5), kPlain2 = PlainMethods(0xC7B5);
+        const std::vector<Plain>& plain = ampere_ ? kPlain2 : kPlain;
+        if (m / 4 >= plain.size() || plain[m / 4] != Plain::Acts) return Exec::Done;
+        const char* name = MethodNameOf(Class(), m);
         if (!std::strncmp(name, "OFFSET_", 7) || !std::strncmp(name, "PITCH_", 6) || !std::strcmp(name, "LINE_LENGTH_IN") || !std::strcmp(name, "LINE_COUNT"))
             return Exec::Done; // copy parameters
         return c.Gap(std::string("copy method ") + name + " (" + Hex(m) + ")");
     }
 
 private:
+    const bool ampere_;
+    std::array<u32, 2> src_origin_{}, dst_origin_{}; // the Switch 2's class
+    static std::array<u32, 2> Origin(u32 v) { return {v & 0xFFFF, v >> 16}; }
     u32 R(u32 m) const { return regs_[m / 4]; }
 
     struct Surface {
@@ -1435,7 +1637,7 @@ private:
         }
     };
 
-    bool BlockSurface(Surface& s, u32 block_size, u32 width, u32 height, u32 depth, u32 layer, u32 origin, u32 unit, Ctx& c) {
+    bool BlockSurface(Surface& s, u32 block_size, u32 width, u32 height, u32 depth, u32 layer, std::array<u32, 2> origin, u32 unit, Ctx& c) {
         if (Bits(block_size, 3, 0) != 0) { c.Gap("copy with a block width other than one GOB"); return false; }
         if (Bits(block_size, 15, 12) != 1) { c.Gap("copy with Tesla-style 4-row GOBs"); return false; }
         s.pitch = false;
@@ -1444,8 +1646,8 @@ private:
         s.bl.depth = std::max<u32>(depth, 1);
         s.bl.block_height_log2 = Bits(block_size, 7, 4);
         s.bl.block_depth_log2 = Bits(block_size, 11, 8);
-        s.x0 = Bits(origin, 15, 0) * unit;
-        s.y0 = Bits(origin, 31, 16);
+        s.x0 = origin[0] * unit;
+        s.y0 = origin[1];
         s.z = layer;
         return true;
     }
@@ -1468,8 +1670,8 @@ private:
             src.pitch_bytes = R(0x410);
             dst.pitch_bytes = R(0x414);
             // (a single line has no layout: it is a run of addresses, see below)
-            if (multi && !Bits(v, 7, 7) && !BlockSurface(src, R(0x728), R(0x72C), R(0x730), R(0x734), R(0x738), R(0x73C), src_unit, c)) return c.left_out ? Exec::Done : Exec::Stop;
-            if (multi && !Bits(v, 8, 8) && !BlockSurface(dst, R(0x70C), R(0x710), R(0x714), R(0x718), R(0x71C), R(0x720), dst_unit, c)) return c.left_out ? Exec::Done : Exec::Stop;
+            if (multi && !Bits(v, 7, 7) && !BlockSurface(src, R(0x728), R(0x72C), R(0x730), R(0x734), R(0x738), ampere_ ? src_origin_ : Origin(R(0x73C)), src_unit, c)) return c.left_out ? Exec::Done : Exec::Stop;
+            if (multi && !Bits(v, 8, 8) && !BlockSurface(dst, R(0x70C), R(0x710), R(0x714), R(0x718), R(0x71C), ampere_ ? dst_origin_ : Origin(R(0x720)), dst_unit, c)) return c.left_out ? Exec::Done : Exec::Stop;
             if (u64{count} * std::max(src_unit, dst_unit) * lines > (1ull << 30)) return c.Gap("a copy of more than 1 GiB");
             // One line between memory of a block-linear kind (nvmap's or the mapping's) and pitch memory: the GPU shows
             // each 512-byte GOB of the former row by row, 16-byte pieces of the addresses change places (a game that
@@ -1543,10 +1745,10 @@ private:
             if (Bits(v, 19, 19)) {
                 const u32 red = Bits(v, 17, 14);
                 if (red > 7) return c.Gap("copy semaphore reduction " + std::to_string(red));
-                ok = semaphore::Reduce(c.as, sa, R(0x248), red, !Bits(v, 18, 18));
+                ok = semaphore::Reduce(c.gpu, c.as, sa, R(0x248), red, !Bits(v, 18, 18));
             } else {
                 if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
-                ok = semaphore::Release(c.gpu, c.as, sa, R(0x248), st == 2);
+                ok = ampere_ && Bits(v, 27, 27) ? semaphore::Release64(c.gpu, c.as, sa, u64{R(0x24C)} << 32 | R(0x248), st == 2) : semaphore::Release(c.gpu, c.as, sa, R(0x248), st == 2);
             }
             if (!ok) return c.Gap("GPU channel error: copy semaphore at unmapped GPU address " + Hex(sa));
         } else if (st == 3) {
@@ -1558,6 +1760,58 @@ private:
 
 } // namespace
 
+bool TuringMmeDma(u32 method, u32 value, const std::array<u32, 0x1000>& regs, AmpereShared& s, std::deque<u32>& params, Ctx& c, Exec& result) {
+    const u64 addr = (u64{regs[0x550 / 4] & 0x1FFFF} << 32) | regs[0x554 / 4]; // SET_MME_MEM_ADDRESS_A/B
+    const u32 at = regs[0x558 / 4];                                             // SET_MME_DATA_RAM_ADDRESS
+    const auto unmapped = [&](const char* what) { result = c.Gap(std::string("GPU channel error: a macro ") + what + " unmapped GPU address " + Hex(addr)); return true; };
+    const auto wrong = [&] { result = c.Gap("a macro's transfer of " + std::to_string(value) + " words at " + std::to_string(at) + " of its data memory"); return true; };
+    result = Exec::Done;
+    switch (method) {
+    case 0x55C: case 0x560: { // MME_DMA_READ: to the data memory; _FIFOED: after the macro's parameters
+        const bool queue = method == 0x560;
+        if (value > 0x10000 || (!queue && (at >= s.data.size() || value > s.data.size() - at))) return wrong();
+        if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) { result = c.Gap(e); return true; }
+        std::vector<u32> w(value);
+        if (value && !c.as.Read(addr, w.data(), size_t{value} * 4)) return unmapped("reads from");
+        if (queue) params.insert(params.end(), w.begin(), w.end());
+        else std::copy(w.begin(), w.end(), s.data.begin() + at);
+        return true;
+    }
+    case 0x564: // MME_DMA_WRITE
+        if (at >= s.data.size() || value > s.data.size() - at) return wrong();
+        if (value && !c.as.Write(addr, &s.data[at], size_t{value} * 4)) return unmapped("writes to");
+        c.gpu.semaphore_pages.Released(c.as, addr, value * 4);
+        return true;
+    case 0x568: { // MME_DMA_REDUCTION: REDUCTION_OP 2:0, _FORMAT 5:4 (signed), _SIZE 8 (8 bytes); the operand in the data memory
+        const bool wide = value >> 8 & 1, sign = (value >> 4 & 3) == 1;
+        if (at + wide >= s.data.size()) return wrong();
+        if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) { result = c.Gap(e); return true; }
+        static constexpr u32 kReduce[8] = {5, 0, 1, 6, 7, 3, 4, 2};
+        if (!wide) return semaphore::Reduce(c.gpu, c.as, addr, s.data[at], kReduce[value & 7], sign) || unmapped("changes");
+        u64 now = 0;
+        const u64 by = u64{s.data[at + 1]} << 32 | s.data[at];
+        if (!c.as.Read(addr, &now, 8)) return unmapped("changes");
+        switch (value & 7) {
+        case 0: now += by; break;
+        case 1: now = sign ? static_cast<u64>(std::min(static_cast<i64>(now), static_cast<i64>(by))) : std::min(now, by); break;
+        case 2: now = sign ? static_cast<u64>(std::max(static_cast<i64>(now), static_cast<i64>(by))) : std::max(now, by); break;
+        case 3: now = now >= by ? 0 : now + 1; break;
+        case 4: now = !now || now > by ? by : now - 1; break;
+        case 5: now &= by; break;
+        case 6: now |= by; break;
+        default: now ^= by; break;
+        }
+        c.as.Write(addr, &now, 8);
+        return true;
+    }
+    case 0x570: // MME_DMA_SYNC: a word that says the transfers before it are done
+        if (at >= s.data.size()) return wrong();
+        s.data[at] = value;
+        return true;
+    default: return false;
+    }
+}
+
 std::unique_ptr<Engine> MakeEngine(u32 cls) {
     switch (cls) {
     case 0xB197: return std::make_unique<Maxwell3D>();
@@ -1565,6 +1819,9 @@ std::unique_ptr<Engine> MakeEngine(u32 cls) {
     case 0xA140: return std::make_unique<InlineToMemoryClass>();
     case 0x902D: return std::make_unique<TwoD>();
     case 0xB1C0: return std::make_unique<Compute>();
+    case 0xC797: return std::make_unique<Maxwell3D>(true);
+    case 0xC7C0: return std::make_unique<Compute>(true);
+    case 0xC7B5: return std::make_unique<DmaCopy>(true);
     default: return nullptr;
     }
 }

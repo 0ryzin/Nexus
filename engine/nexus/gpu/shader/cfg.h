@@ -55,6 +55,7 @@ struct Block {
 };
 
 struct Cfg {
+    bool ampere = false;              // 128-bit instructions (ampere.h), else Maxwell's
     std::vector<Block> blocks;        // sorted by begin (Find(entry) is the entry block)
     std::string error;                // empty when the whole program was resolved
     u32 error_offset = 0;

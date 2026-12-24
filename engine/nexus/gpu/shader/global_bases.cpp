@@ -48,8 +48,8 @@ public:
         preds_.resize(p.blocks.size());
         for (u32 b = 0; b < p.blocks.size(); ++b)
             for (u32 s : Successors(p.blocks[b])) preds_[s].push_back(b);
-        entry_.assign(p.blocks.size(), std::vector<Base>(256, Base{}));
-        if (!p.blocks.empty()) entry_[0].assign(256, kNone); // the first block: registers hold nothing known
+        entry_.assign(p.blocks.size(), std::vector<Base>(ir::kRegisters, Base{}));
+        if (!p.blocks.empty()) entry_[0].assign(ir::kRegisters, kNone); // the first block: registers hold nothing known
     }
 
     void Solve() {
@@ -60,16 +60,16 @@ public:
                 exit[b] = entry_[b];
                 for (u32 v : p_.blocks[b].code) {
                     const ir::Inst& in = p_.insts[v];
-                    if (in.op == Opcode::SetReg && in.imm < 256) exit[b][in.imm] = Of(in.args[0]);
+                    if (in.op == Opcode::SetReg && in.imm < ir::kRegisters) exit[b][in.imm] = Of(in.args[0]);
                 }
             }
             bool changed = false;
             for (u32 b = 1; b < p_.blocks.size(); ++b) {
-                std::vector<Base> e(256, Base{});
+                std::vector<Base> e(ir::kRegisters, Base{});
                 for (u32 pr : preds_[b])
-                    for (u32 r = 0; r < 256; ++r) e[r] = Meet(e[r], exit[pr][r]);
-                if (preds_[b].empty()) e.assign(256, kNone);
-                for (u32 r = 0; r < 256; ++r)
+                    for (u32 r = 0; r < ir::kRegisters; ++r) e[r] = Meet(e[r], exit[pr][r]);
+                if (preds_[b].empty()) e.assign(ir::kRegisters, kNone);
+                for (u32 r = 0; r < ir::kRegisters; ++r)
                     if (!(e[r] == entry_[b][r])) { entry_[b][r] = e[r]; changed = true; }
             }
             if (!changed) { memo_.clear(); return; }
@@ -164,7 +164,7 @@ public:
         }
         case Opcode::GetReg:
             if (auto it = source_.find(v); it != source_.end()) r = Of(it->second);
-            else if (in.imm < 256 && block_of_[v] != ~0u) r = entry_[block_of_[v]][in.imm];
+            else if (in.imm < ir::kRegisters && block_of_[v] != ~0u) r = entry_[block_of_[v]][in.imm];
             break;
         default: break;
         }

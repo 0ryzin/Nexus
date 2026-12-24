@@ -24,7 +24,7 @@ namespace nexus::gpu::shader::ir {
 enum Unspec : u8 { Exact = 0, AnyNaN = 1, Arbitrary = 2 };
 
 struct ThreadState {
-    u32 r[256] = {};
+    u32 r[kRegisters] = {};
     bool p[kPredicates] = {};
     std::function<u32(u32 index, u32 offset)> cbuf; // 32-bit read; unset reads as 0
     // Stage inputs (address, InputMode) -> bits; unset reads as 0. Outputs written (address -> bits).
@@ -74,7 +74,7 @@ struct ThreadState {
     // for bit; for comparing the interpreter with a GPU.
     bool approx_unspecified = false;
     std::function<void(u32 value, u32 bits)> trace; // debugging: called for every value defined
-    u8 r_unspec[256] = {}; // per register and predicate: Unspec of its current value
+    u8 r_unspec[kRegisters] = {}; // per register and predicate: Unspec of its current value
     u8 p_unspec[kPredicates] = {};
     std::map<u32, u8> out_unspec; // per output address
     std::map<u32, u8> in_unspec;  // per input address (e.g. from the previous stage's out_unspec)

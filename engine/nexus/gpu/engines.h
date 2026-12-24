@@ -75,9 +75,13 @@ private:
 namespace semaphore {
 // Atomic reduction on a 32-bit word in GPU memory. op: 0 min, 1 max, 2 xor, 3 and, 4 or, 5 add,
 // 6 inc (wrapping at payload), 7 dec (wrapping at payload); is_signed for min/max.
-bool Reduce(AddressSpace& as, u64 addr, u32 payload, u32 op, bool is_signed);
+bool Reduce(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, u32 op, bool is_signed);
 // Writes the payload (one word) or the four-word form {payload, 0, timestamp low, timestamp high}.
 bool Release(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, bool four_words);
+bool Release64(Gpu& gpu, AddressSpace& as, u64 addr, u64 payload, bool timestamp); // two words, and the time after them
+// Whether the word at `addr` lets a wait for `payload` end. False: unmapped.
+enum AcquireTest : u32 { AcqEqual, AcqStrictGeq, AcqCircularGeq, AcqAnd, AcqNor };
+bool Acquire(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, u32 test, bool& met);
 } // namespace semaphore
 
 } // namespace nexus::gpu

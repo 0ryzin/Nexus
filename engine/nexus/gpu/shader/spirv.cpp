@@ -189,7 +189,7 @@ public:
         m.Put(b, OpLabel, {entry});
         pc_var_ = m.Id();
         m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), pc_var_, ScFunction});
-        for (u32 k = 0; k < 256; ++k)
+        for (u32 k = 0; k < ir::kRegisters; ++k)
             if (p_.regs_used[k]) { reg_var_[k] = m.Id(); m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), reg_var_[k], ScFunction}); }
         for (u32 k = 0; k < ir::kPredicates; ++k)
             if (k != 7 && p_.preds_used[k]) { pred_var_[k] = m.Id(); m.Put(b, OpVariable, {m.Ptr(ScFunction, boolt), pred_var_[k], ScFunction}); }

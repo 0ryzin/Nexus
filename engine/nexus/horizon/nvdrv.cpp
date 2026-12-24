@@ -202,7 +202,7 @@ private:
 // ---------------- /dev/nvhost-gpu (channel) ----------------
 class ChannelDevice final : public Device {
 public:
-    explicit ChannelDevice(std::shared_ptr<NvState> s) : s_(std::move(s)) { s_->gpu->AddChannel(&ch); }
+    ChannelDevice(std::shared_ptr<NvState> s, bool switch2) : s_(std::move(s)) { ch.ampere = switch2; s_->gpu->AddChannel(&ch); }
     ~ChannelDevice() override {
         s_->gpu->RemoveChannel(&ch);
         { const gpu::Gpu::Guard guard(*s_->gpu); ch.address_space.reset(); }
@@ -989,7 +989,7 @@ private:
         if (path == "/dev/nvmap") d = std::make_shared<NvMap>(s_);
         else if (path == "/dev/nvhost-ctrl") d = std::make_shared<Ctrl>(s_);
         else if (path == "/dev/nvhost-ctrl-gpu") d = std::make_shared<CtrlGpu>(s_);
-        else if (path == "/dev/nvhost-gpu") d = std::make_shared<ChannelDevice>(s_);
+        else if (path == "/dev/nvhost-gpu") d = std::make_shared<ChannelDevice>(s_, c.client.switch2);
         else if (path == "/dev/nvhost-tsg-gpu" && c.client.switch2) d = std::make_shared<ChannelGroup>(s_);
         else if (path == "/dev/nvhost-nvdec" || path == "/dev/nvhost-vic" || path == "/dev/nvhost-nvjpg") { // (nvjpg: opened by some games; its work is told, not done)
             VideoEngines(c.kernel);

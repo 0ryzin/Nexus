@@ -35,9 +35,46 @@ std::string Hex(u64 v) {
 
 constexpr u32 kHostMethodsEnd = 0x100; // byte offsets below this are the host class's
 
+// The Switch 2's host semaphores (clc56f.h SEM_*): address and payload in registers, then what to do.
+// SEM_EXECUTE: OPERATION 2:0, RELEASE_WFI 20, PAYLOAD_SIZE 24 (64 bits), RELEASE_TIMESTAMP 25, REDUCTION 30:27, its sign 31.
+Exec SemExecute(u32 v, Ctx& c) {
+    const u64 addr = (u64{c.ch.sem[1] & 0xFF} << 32) | (c.ch.sem[0] & ~3u);
+    const u32 op = v & 7, payload = c.ch.sem[2];
+    const bool wide = v >> 24 & 1, timestamp = v >> 25 & 1;
+    if (op == 1) {
+        if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
+        if (!(wide ? semaphore::Release64(c.gpu, c.as, addr, u64{c.ch.sem[3]} << 32 | payload, timestamp) : semaphore::Release(c.gpu, c.as, addr, payload, timestamp)))
+            return c.Gap("GPU channel error: semaphore release at unmapped GPU address " + Hex(addr));
+        return Exec::Done;
+    }
+    if (op == 6) {
+        const u32 what = v >> 27 & 0xF;
+        if (wide || what > 7) return c.Gap("host semaphore reduction " + std::to_string(what) + (wide ? " of 64 bits" : ""));
+        if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
+        if (!semaphore::Reduce(c.gpu, c.as, addr, payload, what, !(v >> 31))) return c.Gap("GPU channel error: semaphore reduction at unmapped GPU address " + Hex(addr));
+        return Exec::Done;
+    }
+    if (op == 7) return c.Gap("host semaphore operation 7");
+    static constexpr u32 kTest[6] = {semaphore::AcqEqual, 0, semaphore::AcqStrictGeq, semaphore::AcqCircularGeq, semaphore::AcqAnd, semaphore::AcqNor};
+    bool met = false;
+    if (wide) { // the whole 64 bits
+        u64 now = 0;
+        const u64 want = u64{c.ch.sem[3]} << 32 | payload;
+        if (!c.as.Read(addr, &now, 8)) return c.Gap("GPU channel error: semaphore acquire at unmapped GPU address " + Hex(addr));
+        met = op == 0 ? now == want : op == 2 ? now >= want : op == 3 ? static_cast<i64>(now - want) >= 0 : op == 4 ? (now & want) != 0 : (now & want) == 0;
+    } else if (!semaphore::Acquire(c.gpu, c.as, addr, payload, kTest[op], met)) return c.Gap("GPU channel error: semaphore acquire at unmapped GPU address " + Hex(addr));
+    return met ? Exec::Done : Exec::Blocked;
+}
+
 // The host class's methods (clb06f.h, cla26f.h for SYNCPOINTA/B).
 Exec HostMethod(u32 method, u32 value, Ctx& c) {
     Channel& ch = c.ch;
+    if (ch.ampere && method >= 0x05C && method <= 0x06C) { // SEM_ADDR_LO, _HI, SEM_PAYLOAD_LO, _HI, SEM_EXECUTE
+        if (method == 0x06C) return SemExecute(value, c);
+        ch.sem[(method - 0x05C) / 4] = value;
+        return Exec::Done;
+    }
+    if (ch.ampere && (method == 0x02C || (method == 0x034 && (value >> 27 == 0xA || value >> 27 == 0x15 || value >> 27 == 0x16)))) return Exec::Done; // MEM_OP_B: an operand here; more TLB and cache care
     switch (method) {
     case 0x000: { // SET_OBJECT: NVCLASS 15:0, ENGINE 20:16 (0x1F: software engine)
         return c.Gap("SET_OBJECT is handled with the subchannel"); // (not reached: see Dispatch)
@@ -54,13 +91,12 @@ Exec HostMethod(u32 method, u32 value, Ctx& c) {
         const bool four_byte = (value >> 24) & 1;
         const u32 reduction = (value >> 27) & 0xF;
         const bool is_unsigned = (value >> 31) & 1;
-        u32 cur = 0;
+        bool met = false;
         switch (op) {
         case 1: case 4: case 8: // ACQUIRE (==), ACQ_GEQ, ACQ_AND
-            if (!c.as.Read(addr, &cur, 4)) return c.Gap("GPU channel error: semaphore acquire at unmapped GPU address " + Hex(addr));
-            if (op == 1) return cur == payload ? Exec::Done : Exec::Blocked;
-            if (op == 4) return static_cast<i32>(cur - payload) >= 0 ? Exec::Done : Exec::Blocked;
-            return (cur & payload) ? Exec::Done : Exec::Blocked;
+            if (!semaphore::Acquire(c.gpu, c.as, addr, payload, op == 1 ? semaphore::AcqEqual : op == 4 ? semaphore::AcqCircularGeq : semaphore::AcqAnd, met))
+                return c.Gap("GPU channel error: semaphore acquire at unmapped GPU address " + Hex(addr));
+            return met ? Exec::Done : Exec::Blocked;
         case 2: // RELEASE: 16-byte form {payload, 0, timestamp} unless RELEASE_SIZE is 4 bytes
             if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
             if (!semaphore::Release(c.gpu, c.as, addr, payload, !four_byte))
@@ -68,7 +104,7 @@ Exec HostMethod(u32 method, u32 value, Ctx& c) {
             return Exec::Done;
         case 16: // REDUCTION
             if (reduction > 7) return c.Gap("host semaphore reduction " + std::to_string(reduction));
-            if (!semaphore::Reduce(c.as, addr, payload, reduction, !is_unsigned))
+            if (!semaphore::Reduce(c.gpu, c.as, addr, payload, reduction, !is_unsigned))
                 return c.Gap("GPU channel error: semaphore reduction at unmapped GPU address " + Hex(addr));
             return Exec::Done;
         default: return c.Gap("host SEMAPHORED operation " + Hex(op));
@@ -99,7 +135,7 @@ Exec HostMethod(u32 method, u32 value, Ctx& c) {
     }
     case 0x078: return Exec::Done; // WFI: execution is in order
     case 0x080: return Exec::Done; // YIELD
-    default: return c.Gap(std::string("host method ") + MethodNameOf(0xB06F, method) + " (" + Hex(method) + ")");
+    default: return c.Gap(std::string("host method ") + MethodNameOf(ch.ampere ? 0xC56F : 0xB06F, method) + " (" + Hex(method) + ")");
     }
 }
 
@@ -115,6 +151,7 @@ Exec Dispatch(u32 subchannel, u32 method, u32 value, Ctx& c) {
     if (method == 0) { // SET_OBJECT binds a class to the subchannel
         const u32 cls = value & 0xFFFF, engine = (value >> 16) & 0x1F;
         if (engine == 0x1F) return c.Gap("SET_OBJECT for the software engine");
+        if (ch.ampere && !cls) { ch.subchannels[subchannel] = nullptr; return Exec::Done; } // nothing bound
         // One allocated class makes the graphics context, and with it every class of the engine can be bound: libnx and
         // Mesa allocate the 3D class only, and bind compute, 2D, copies and inline uploads as well.
         if (ch.classes.empty()) return c.Gap("GPU channel error: SET_OBJECT of class " + Hex(cls) + " on a channel that allocated none");
@@ -194,7 +231,8 @@ Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
                 progress = true;
                 continue;
             }
-            p = {};
+            if (p.count) { p.at = p.writes = 0; p.words = 0; } // (the method whose data the last entry cut)
+            else p = {};
             p.active = true;
             p.addr = e.address();
             p.left = e.words();
@@ -247,6 +285,10 @@ Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
             p.addr += 4;
             --p.left;
             progress = true;
+        }
+        if (p.count && ch.ampere) { // the Switch 2's lists cut a method's data (a macro's parameters) anywhere: it goes on in the next entry
+            p.active = false;
+            continue;
         }
         if (p.count) return stop("pushbuffer segment ended in the middle of a method's data (" + std::to_string(p.count) + " words missing)");
         p.active = false;
