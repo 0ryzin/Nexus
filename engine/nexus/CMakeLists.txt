@@ -606,6 +606,15 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknpdm.py ${o}/exefs1/main.npdm --system-resource 0x1000000 --services sm:
     DEPENDS ${GUEST_DIR}/crt0.S ${GUEST_DIR}/svc.S ${GUEST_DIR}/switch2_test.c ${GUEST_DIR}/nx.h ${GUEST_DIR}/link.ld ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknso.py ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknpdm.py
     VERBATIM)
+  add_custom_command( # the graphics system of the Switch 2 (guest/nx2_test.c)
+    OUTPUT ${o}/exefs_nx2/main ${o}/exefs_nx2/main.npdm
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${o}/exefs_nx2
+    COMMAND ${GUEST_CLANG} ${GUEST2_CFLAGS} -std=gnu2x -fno-builtin -Wno-missing-field-initializers -isystem ${GUEST_DIR}/include -isystem ${NXC} -isystem ${NXC}/switch -c ${GUEST_DIR}/nx2_test.c -o ${o}/nx2_test.o
+    COMMAND ${GUEST_LLD} -pie --no-dynamic-linker -z text -z norelro --hash-style=sysv -T ${GUEST_DIR}/link.ld ${o}/crt0.o ${o}/svc.o ${o}/nx2_test.o -o ${o}/nx2_test.elf
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknso.py ${o}/nx2_test.elf ${o}/exefs_nx2/main
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknpdm.py ${o}/exefs_nx2/main.npdm --program-id 0x0400000000002000 --services sm:,appletOE
+    DEPENDS ${o}/exefs/main ${GUEST_DIR}/nx2_test.c ${GUEST_DIR}/include/string.h
+    VERBATIM)
   # The same program as AArch32 code (ARM, and Thumb-2 for the C part), run in a 32-bit process:
   # exercises the AArch32 interpreter, ARM/Thumb interworking and the 32-bit SVC convention.
   set(GUEST32_CFLAGS --target=armv8a-none-eabi -mfloat-abi=soft -O2 -ffreestanding -fPIE -fvisibility=hidden
@@ -666,7 +675,7 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py ${GUEST_OUT}/jit_plugin.elf ${GUEST_OUT}/jit_plugin.nro
     DEPENDS ${GUEST_DIR}/jit_plugin_crt0.S ${GUEST_DIR}/jit_plugin.c ${GUEST_DIR}/link.ld ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py
     VERBATIM)
-  add_custom_target(guest_programs ALL DEPENDS ${GUEST_OUT}/jit_plugin.nro ${GUEST_OUT}/kernel_test.nro ${GUEST_OUT}/smp_test.nro ${GUEST_OUT}/load_test.nro ${GUEST_OUT}/break_test.nro ${GUEST_OUT}/switch2/exefs/main ${GUEST_OUT}/game_test.nro ${GUEST_OUT}/kernel_test_arm.nro ${GUEST_OUT}/kernel_test_thumb.nro ${GUEST_EXEFS})
+  add_custom_target(guest_programs ALL DEPENDS ${GUEST_OUT}/jit_plugin.nro ${GUEST_OUT}/kernel_test.nro ${GUEST_OUT}/smp_test.nro ${GUEST_OUT}/load_test.nro ${GUEST_OUT}/break_test.nro ${GUEST_OUT}/switch2/exefs/main ${GUEST_OUT}/switch2/exefs_nx2/main ${GUEST_OUT}/game_test.nro ${GUEST_OUT}/kernel_test_arm.nro ${GUEST_OUT}/kernel_test_thumb.nro ${GUEST_EXEFS})
   # Packaged content (NCA, NSP) built from the 64-bit ExeFS with SYNTHETIC keys by tools/mknca.py,
   # which encrypts with Python's "cryptography" package (independent of NEXUS's AES). Skipped,
   # and said so, when that package is missing.
@@ -735,6 +744,7 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
     string(REPLACE "--" "_" name "${name}")
     add_test(NAME ${name} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py $<TARGET_FILE:nexus_run> ${GUEST_OUT}/switch2/exefs 12 ${mode})
   endforeach()
+  add_test(NAME guest_nx2 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py $<TARGET_FILE:nexus_run> ${GUEST_OUT}/switch2/exefs_nx2 24 --jit --core-threads)
   add_test(NAME guest_switch2_as_switch COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py $<TARGET_FILE:nexus_run> ${GUEST_OUT}/switch2/exefs1 3 --jit --core-threads)
   add_test(NAME guest_break COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_break_test.py $<TARGET_FILE:nexus_run> ${GUEST_OUT}/break_test.nro --jit --core-threads)
   foreach(mode "" "--jit" "--jit;--core-threads")

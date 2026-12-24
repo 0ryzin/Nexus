@@ -19,6 +19,7 @@
 #include <set>
 
 #include "gpu/gpu.h"
+#include "horizon/applets.h"
 #include "horizon/services.h"
 #include "horizon/table_service.h"
 #include "kernel/kernel.h"
@@ -246,14 +247,14 @@ public:
         u32 version = 0;
         c.In(0, version); c.In(4, count_);
         if (c.in_copy.size() < 2 || version != 1) return false;
-        theirs_ = std::dynamic_pointer_cast<kernel::TransferMemory>(c.in_copy[0]);
-        ours_ = std::dynamic_pointer_cast<kernel::TransferMemory>(c.in_copy[1]);
-        if (!theirs_ || !ours_ || theirs_->size < 0x1000 || ours_->size < 0x2000) return false;
+        auto theirs = std::dynamic_pointer_cast<kernel::TransferMemory>(c.in_copy[0]), ours = std::dynamic_pointer_cast<kernel::TransferMemory>(c.in_copy[1]);
+        if (!theirs || !ours || theirs->size < 0x1000 || ours->size < 0x2000) return false;
+        theirs_ = std::make_unique<StorageData>(theirs, theirs->size);
+        ours_ = std::make_unique<StorageData>(ours, ours->size); // (the game itself may only read it)
         count_ = std::min<u32>(count_, (kOurSummary - kValues) / 8);
-        memory_ = c.client.memory;
         gpu_ = s->gpu;
         const u32 head[8] = {1, 0, count_, kValues, kTheirSummary, kOurSummary, kTheirBits, kOurBits};
-        memory_->Write(ours_->address, head, sizeof head);
+        if (!ours_->Write(0, head, sizeof head)) return false;
         for (u32 id = 0; id < std::min(count_, gpu::kSyncpointCount); ++id) Value(id, gpu_->syncpoints.Value(id));
         watcher_ = std::make_shared<std::function<void(u32, u32)>>([this](u32 id, u32 v) { if (id < count_) Value(id, v); });
         s->syncpoint_watchers.push_back(watcher_);
@@ -262,25 +263,24 @@ public:
     }
 
 private:
-    void Value(u32 id, u64 v) { memory_->Write(ours_->address + kValues + u64{8} * id, &v, 8); }
+    void Value(u32 id, u64 v) { ours_->Write(kValues + u64{8} * id, &v, 8); }
     void Answer(kernel::Kernel& k) { // the values are current: whoever waits looks at them, and asks again if it has to
         bool any = false;
         for (u32 n = 0; n < (count_ + 63) / 64; ++n) {
             u64 a = 0, b = 0;
-            memory_->Read(theirs_->address + kTheirBits + 8 * n, &a, 8, Access::Read);
-            memory_->Read(ours_->address + kOurBits + 8 * n, &b, 8, Access::Read);
+            theirs_->Read(kTheirBits + 8 * n, &a, 8);
+            ours_->Read(kOurBits + 8 * n, &b, 8);
             if (a == b) continue;
-            memory_->Write(ours_->address + kOurBits + 8 * n, &a, 8);
+            ours_->Write(kOurBits + 8 * n, &a, 8);
             any = true;
         }
         if (!any) return;
         u64 sum = 0;
-        memory_->Read(theirs_->address + kTheirSummary, &sum, 8, Access::Read);
-        memory_->Write(ours_->address + kOurSummary, &sum, 8);
+        theirs_->Read(kTheirSummary, &sum, 8);
+        ours_->Write(kOurSummary, &sum, 8);
         k.SignalEvent(*notify);
     }
-    std::shared_ptr<kernel::TransferMemory> theirs_, ours_;
-    std::shared_ptr<mem::AddressSpace> memory_;
+    std::unique_ptr<StorageData> theirs_, ours_;
     std::shared_ptr<gpu::Gpu> gpu_;
     std::shared_ptr<std::function<void(u32, u32)>> watcher_;
     u32 count_ = 0;
