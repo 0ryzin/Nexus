@@ -75,6 +75,7 @@ public:
     size_t pipelines() const { return pipelines_.size(); }
     Pipelines& pipeline_cache() { return pipelines_; }
     size_t samplers() const { return samplers_.size(); }
+    size_t sampler_limit = 2000; // then all are made anew: a driver may allow 4000 (maxSamplerAllocationCount)
     // guest memory used in place by shaders (when the device can import host memory)
     const GuestMemoryView& guest_view() const { return view_; }
 
@@ -100,6 +101,7 @@ private:
     std::set<AddressSpace*> observed_;
     std::string flush_error_;
     Pipelines pipelines_;
+    void TrimSamplers();
     std::map<std::vector<u32>, VkSampler> samplers_; // by TSC words and image type
     static std::vector<u32> TargetsOf(const SurfaceSet& s); // GraphicsState::targets
     int face_pass_ = 0; // a draw whose two sides are filled in different ways: 1 its front faces, 2 its back faces

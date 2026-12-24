@@ -17,6 +17,17 @@
 
 namespace nexus::gpu::vk {
 
+// A mappable, coherent kind of memory: one that the processor writes and the device reads, or (`read`) the other way round, which should be
+// cached by the processor. The first that fits: Vulkan lists a kind before those with more properties. ~0: none.
+inline u32 PickHostMemory(const VkPhysicalDeviceMemoryProperties& m, u32 bits, bool read) {
+    constexpr VkMemoryPropertyFlags kHost = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                    kNot = VK_MEMORY_PROPERTY_PROTECTED_BIT | VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
+    for (const VkMemoryPropertyFlags want : {kHost | (read ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0u), kHost})
+        for (u32 i = 0; i < m.memoryTypeCount; ++i)
+            if ((bits >> i & 1) && (m.memoryTypes[i].propertyFlags & want) == want && !(m.memoryTypes[i].propertyFlags & kNot)) return i;
+    return ~0u;
+}
+
 struct DeviceLimits {
     u32 workgroup_size[3] = {};      // maxComputeWorkGroupSize
     u32 workgroup_invocations = 0;   // maxComputeWorkGroupInvocations

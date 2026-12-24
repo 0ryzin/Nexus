@@ -10,6 +10,7 @@
 #include "gpu/vk/surfaces.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -330,6 +331,7 @@ VkPipelineStageFlags SurfaceStages(const CachedSurface& s) { return AttachmentSt
 SurfaceCache::~SurfaceCache() {
     std::string why;
     dev_.Flush(why); // nothing recorded may still use the images
+    if (readback_.buffer) dev_.DestroyBuffer(readback_);
     for (auto& [key, s] : surfaces_) DestroySurface(*s);
     for (auto& [key, fb] : framebuffers_) dev_.fn().vkDestroyFramebuffer(dev_.device(), fb, nullptr);
 }
@@ -612,9 +614,22 @@ std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
         Guard(bool& x, const DeviceHolder* h) : b(x) { b = true; DeviceHolder::writing_back = h; }
         ~Guard() { b = false; DeviceHolder::writing_back = before; }
     } guard(flushing_, this);
-    Device::Buffer staging;
+    // one buffer for all, made larger when it must be; a very large one is not kept
+    constexpr VkDeviceSize kKept = 64u << 20;
     std::string why;
-    if (!dev_.CreateBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, staging, why)) return "surface write-back: " + why;
+    if (readback_.size < bytes) {
+        if (readback_.buffer) dev_.DestroyBuffer(readback_);
+        readback_ = Device::Buffer{};
+        const VkDeviceSize size = bytes > kKept ? bytes : std::bit_ceil(std::max<VkDeviceSize>(bytes, 1u << 20));
+        if (!dev_.CreateBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, readback_, why, true)) {
+            if (readback_.buffer) dev_.DestroyBuffer(readback_);
+            readback_ = Device::Buffer{};
+            return "surface write-back: " + why;
+        }
+        ++stats_.readback_buffers;
+    }
+    const Device::Buffer staging = readback_;
+    struct Large { SurfaceCache& c; ~Large() { if (c.readback_.size > kKept) { c.dev_.DestroyBuffer(c.readback_); c.readback_ = Device::Buffer{}; } } } large{*this};
     const Functions& f = dev_.fn();
     std::string failed;
     const bool ok = dev_.Submit([&](VkCommandBuffer cmd) {
@@ -648,11 +663,10 @@ std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
         mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
         f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     }, why);
-    if (!ok || !failed.empty()) { dev_.DestroyBuffer(staging); return "surface write-back: " + (ok ? failed : why); }
+    if (!ok || !failed.empty()) return "surface write-back: " + (ok ? failed : why);
     for (CachedSurface* s : list) {
         Unpack(*s, static_cast<const u8*>(staging.map) + s->staging_offset); // into the shadow: padding and unused bits kept
         if (!WriteGuest(*s->as, *s)) {
-            dev_.DestroyBuffer(staging);
             return "a render target at 0x" + Hex(static_cast<u32>(s->address >> 32)) + "_" + Hex(static_cast<u32>(s->address)) + " could not be written back";
         }
         Clean(s);
@@ -664,7 +678,6 @@ std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
         ++stats_.write_backs;
     }
     ++stats_.flushes;
-    dev_.DestroyBuffer(staging);
     return {};
 }
 

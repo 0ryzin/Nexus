@@ -69,6 +69,33 @@ int main() {
         CHECK(pool.allocations() <= 1 && pool.reserved() <= ImageAllocator::kBlock, "%zu allocations left at the end", pool.allocations());
         std::printf("%zu allocations at most for 3000 images; image budget here %llu MiB\n", most, static_cast<unsigned long long>(dev->ImageBudget() >> 20));
     }
+    { // vertices and indices that are kept: the same
+        std::vector<Device::Buffer> live;
+        u32 rnd = 777;
+        const auto next = [&] { rnd ^= rnd << 13; rnd ^= rnd >> 17; rnd ^= rnd << 5; return rnd; };
+        bool ok = true;
+        size_t most = 0;
+        for (int k = 0; k < 20000 && ok; ++k) {
+            if (live.size() < 5000 && next() % 3) {
+                Device::Buffer b;
+                const VkDeviceSize size = next() % 9000 + 1;
+                ok = dev->Kept(size, b, why) && b.map && b.offset % 256 == 0 && b.size >= size;
+                if (ok) std::memset(b.map, static_cast<int>(b.offset >> 8), b.size);
+                live.push_back(b);
+            } else if (!live.empty()) {
+                const size_t at = next() % live.size();
+                const Device::Buffer& b = live[at]; // nobody else wrote there
+                for (VkDeviceSize n = 0; n < b.size; n += 97) ok = ok && static_cast<const u8*>(b.map)[n] == static_cast<u8>(b.offset >> 8);
+                dev->DestroyBuffer(live[at]);
+                live[at] = live.back();
+                live.pop_back();
+            }
+            most = std::max(most, dev->kept_blocks());
+        }
+        CHECK(ok && most < 10, "5000 kept buffers in at most %zu blocks (%s)", most, why.c_str());
+        for (auto& b : live) dev->DestroyBuffer(b);
+        CHECK(dev->kept_blocks() <= 1, "%zu blocks left", dev->kept_blocks());
+    }
     std::printf("vk device: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

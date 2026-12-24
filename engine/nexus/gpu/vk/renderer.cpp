@@ -421,10 +421,19 @@ std::string VulkanRenderer::TextureProblem(const u32 tic[8], const shader::ir::T
     return texture_problems_[key] = std::move(e);
 }
 
+void VulkanRenderer::TrimSamplers() {
+    if (samplers_.size() < sampler_limit) return;
+    std::vector<VkSampler> old;
+    for (auto& [key, smp] : samplers_) old.push_back(smp);
+    samplers_.clear();
+    dev_.Defer([this, old] { for (VkSampler s : old) dev_.fn().vkDestroySampler(dev_.device(), s, nullptr); }); // (after the batch that uses them)
+}
+
 std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     Attach(as);
     dev_.BeginOperation();
     streams_.BeginOperation();
+    TrimSamplers();
     const Functions& f = dev_.fn();
     const VkDevice device = dev_.device();
     const Capabilities& caps = dev_.caps();
@@ -908,6 +917,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     u64 last_vertex = 0;
     const StreamCache::Indices* kept_indices = nullptr;
     VkBuffer kept_index_buffer = VK_NULL_HANDLE;
+    VkDeviceSize kept_index_offset = 0;
     if (d.indexed) {
         if (d.index_size != 1 && d.index_size != 2 && d.index_size != 4) return "renderer: index size " + std::to_string(d.index_size);
         const u32 all_ones = d.index_size == 4 ? 0xFFFFFFFFu : (1u << (8 * d.index_size)) - 1;
@@ -932,7 +942,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             if (inside && !kept_indices && !as.ReadZeros(start, indices.data(), inside)) notices.push_back("indices in unmapped GPU memory are read as zeros");
         }
         i64 lo = INT64_MAX, hi = -1;
-        if (kept_indices) { lo = kept_indices->lo; hi = kept_indices->hi; kept_index_buffer = kept_indices->buffer.buffer; }
+        if (kept_indices) { lo = kept_indices->lo; hi = kept_indices->hi; kept_index_buffer = kept_indices->buffer.buffer; kept_index_offset = kept_indices->buffer.offset; }
         for (u32 i = 0; i < d.vertex_count && !kept_indices; ++i) {
             u32 v = 0;
             std::memcpy(&v, &indices[u64{i} * d.index_size], d.index_size);
@@ -1044,7 +1054,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
                 for (const auto& [at, format] : st.parts) layout = (layout ^ (at | u64{static_cast<u32>(format)} << 16)) * 0x100000001B3ull;
                 layout |= 1;
             }
-            if (const Device::Buffer* kept = streams_.Vertices(as, st.address, need, layout, [&st](const std::vector<u8>& g) { return st.Widen(g.data(), g.size()); })) { st.kept = kept->buffer; st.offset = 0; continue; }
+            if (const Device::Buffer* kept = streams_.Vertices(as, st.address, need, layout, [&st](const std::vector<u8>& g) { return st.Widen(g.data(), g.size()); })) { st.kept = kept->buffer; st.offset = kept->offset; continue; }
         }
         st.offset = vertex_bytes;
         vertex_bytes += st.wide ? (st.stride ? need / st.stride + 1 : 1) * 16 * st.parts.size() : (need + 15) & ~u64{15};
@@ -1309,12 +1319,12 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             const u64 size = reg(0x038C + 32 * b), at = d.feedback_offset[b];
             x.address = (u64{reg(0x0384 + 32 * b) & 0xFF} << 32 | reg(0x0388 + 32 * b)) + at;
             x.size = size > at ? (size - at) & ~u64{3} : 0;
-            if (!dev_.CreateBuffer(x.size, VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT, true, x.buf, why)) return fail(why);
+            if (!dev_.CreateBuffer(x.size, VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT, true, x.buf, why, true)) return fail(why);
             if (!as.Read(x.address, x.buf.map, x.size)) return fail("a transform feedback buffer is in unmapped GPU memory");
             x.on = feedback_on = true;
         }
         if (feedback_on) {
-            if (!dev_.CreateBuffer(16, VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT, true, feedback_counters, why)) return fail(why);
+            if (!dev_.CreateBuffer(16, VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT, true, feedback_counters, why, true)) return fail(why);
             std::memset(feedback_counters.map, 0, 16);
             VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             qi.queryType = VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT;
@@ -1351,7 +1361,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe.layout, 0, 1, &set, 0, nullptr);
             for (u32 s = 0; s < 16; ++s)
                 if (streams[s].used) {
-                    const VkDeviceSize at = streams[s].kept ? 0 : vertices.offset + streams[s].offset;
+                    const VkDeviceSize at = streams[s].offset + (streams[s].kept ? 0 : vertices.offset);
                     f.vkCmdBindVertexBuffers(cmd, s, 1, streams[s].kept ? &streams[s].kept : &vertices.buffer, &at);
                 }
             if (const_binding < 16) {
@@ -1388,7 +1398,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
                 dev_.feedback().begin(cmd, 0, 0, nullptr, nullptr);
             }
             if (indexed) {
-                f.vkCmdBindIndexBuffer(cmd, kept_index_buffer ? kept_index_buffer : index_buffer.buffer, kept_index_buffer ? 0 : index_buffer.offset, index_size == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+                f.vkCmdBindIndexBuffer(cmd, kept_index_buffer ? kept_index_buffer : index_buffer.buffer, kept_index_buffer ? kept_index_offset : index_buffer.offset, index_size == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
                 f.vkCmdDrawIndexed(cmd, draw_count, d.instance_count, 0, base_vertex, d.instance);
             } else {
                 f.vkCmdDraw(cmd, draw_count, d.instance_count, first, d.instance);
@@ -1654,6 +1664,7 @@ bool VulkanRenderer::Blit(const BlitCall& b, AddressSpace& as, std::string& why)
 std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     Attach(as);
     dev_.BeginOperation();
+    TrimSamplers();
     const Functions& f = dev_.fn();
     const VkDevice device = dev_.device();
     const Capabilities& caps = dev_.caps();

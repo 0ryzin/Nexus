@@ -183,7 +183,7 @@ int main(int argc, char** argv) {
         dev->fn().vkGetPhysicalDeviceFormatProperties(dev->physical(), VK_FORMAT_D24_UNORM_S8_UINT, &fp);
         std::printf("D24_UNORM_S8_UINT depth attachments: %s\n", (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) ? "yes" : "no (24-bit depth kept as float)");
     }
-    vk::VulkanRenderer renderer(*dev);
+    vk::VulkanRenderer renderer(*dev);    renderer.sampler_limit = 4; // (made anew again and again)
     vk::DiskCache disk(*dev);
     if (argc > 2 && !std::strcmp(argv[1], "--cache")) {
         std::printf("%s\n", disk.Load(argv[2], "test").c_str());

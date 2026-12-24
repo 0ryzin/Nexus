@@ -7,7 +7,7 @@
 
 namespace nexus::gpu::vk {
 
-bool ImageAllocator::Block::Take(VkDeviceSize size, VkDeviceSize align, VkDeviceSize& at) {
+bool FreeSpace::Take(VkDeviceSize size, VkDeviceSize align, VkDeviceSize& at) {
     auto best = free.end();
     for (auto it = free.begin(); it != free.end(); ++it) { // the smallest hole that is large enough
         const VkDeviceSize start = (it->first + align - 1) / align * align;
@@ -21,7 +21,7 @@ bool ImageAllocator::Block::Take(VkDeviceSize size, VkDeviceSize align, VkDevice
     if (at + size < from + n) free[at + size] = from + n - (at + size);
     return true;
 }
-void ImageAllocator::Block::Give(VkDeviceSize at, VkDeviceSize size) {
+void FreeSpace::Give(VkDeviceSize at, VkDeviceSize size) {
     auto next = free.lower_bound(at);
     if (next != free.end() && next->first == at + size) { size += next->second; next = free.erase(next); }
     if (next != free.begin()) {
@@ -49,7 +49,6 @@ VkResult ImageAllocator::Allocate(VkDeviceSize size, VkDeviceSize align, u32 typ
             auto b = std::make_unique<Block>();
             b->memory = m;
             b->type = type;
-            b->free[0] = kBlock;
             reserved_ += kBlock;
             blocks_.push_back(std::move(b));
             if (take(*blocks_.back())) return VK_SUCCESS;

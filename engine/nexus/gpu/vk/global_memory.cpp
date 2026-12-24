@@ -215,7 +215,7 @@ std::string GlobalWindows::Create(AddressSpace& as) {
     std::memset(scratch_.map, 0, scratch_.size);
     std::vector<Entry> entries;
     for (Range& r : ranges_) {
-        if (!dev_.CreateBuffer(r.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true, r.buf, why))
+        if (!dev_.CreateBuffer(r.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true, r.buf, why, true))
             return "global memory: a copy of the " + std::to_string(r.size) + "-byte GPU mapping at " + Hex(r.base) + ": " + why;
         if (!as.Read(r.base, r.buf.map, r.size)) return "a global memory buffer is in unmapped GPU memory";
         entries.push_back({r.base, r.size, r.buf.address});

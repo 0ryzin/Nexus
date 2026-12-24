@@ -39,6 +39,18 @@ Both stopped within five seconds; two unrelated causes.
 The test took "confined to less than the screen" for "held"; a NEXUS window that fills the runner's screen confines the cursor to
 all of it. The test now also asks whether the cursor is hidden, and says what it found.
 
+### Three things that only a real graphics card would have shown (found by reading, 24 Dec 2026)
+
+Everything runs on software Vulkan here, which has one kind of memory and hardly any limits. Compared with what drivers of real cards report:
+
+- **Pictures came back through memory that the processor reads very slowly.** The first mappable kind of most cards is write-combined; the write-back of render targets used it. It takes
+  a cached kind now (`PickHostMemory`, `gpu/vk/limits.h`, tested with the lists of several cards), and one buffer again and again instead of a new one each time.
+- **Vertex and index data that is kept had an allocation for each range** (from 2 KiB on). Windows drivers often allow 4096 in all; past that, the next texture fails and the game stops.
+  Blocks of 16 MiB now (`Device::Kept`; `test_vk_device`: 5,000 buffers in fewer than ten).
+- **Samplers were kept without a limit**; NVIDIA's drivers allow 4000. Made anew past 2000 (`TrimSamplers`; `test_vk_renderer` runs with a limit of 4).
+
+None of it was seen on a card, and what it gains there is not measured.
+
 ### A key was dead after a NEXUS screen closed (24 Dec 2026)
 
 Found by `engine_game` under the address sanitizer, which failed once: a press that ends the game was never seen. Keys held while NEXUS Home or a dialog closes are not presses in

@@ -373,6 +373,8 @@ Device::~Device() {
         Flush(why);
         f_.vkDeviceWaitIdle(device_);
         for (auto* list : {&chunks_.used, &chunks_.free}) for (Buffer& b : *list) DestroyBufferNow(b);
+        for (auto& k : kept_) DestroyBufferNow(k->buffer);
+        kept_.clear();
         for (auto* list : {&set_pools_.used, &set_pools_.free}) for (VkDescriptorPool p : *list) f_.vkDestroyDescriptorPool(device_, p, nullptr);
         if (pipeline_cache_) f_.vkDestroyPipelineCache(device_, pipeline_cache_, nullptr);
         if (times_) f_.vkDestroyQueryPool(device_, times_, nullptr);
@@ -420,7 +422,7 @@ u32 Device::MemoryType(u32 bits, VkMemoryPropertyFlags want) const {
     return ~0u;
 }
 
-bool Device::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host, Buffer& out, std::string& why) {
+bool Device::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host, Buffer& out, std::string& why, bool read) {
     out = Buffer{};
     out.size = size;
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -430,8 +432,7 @@ bool Device::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host
     NEXUS_VK_TRY(f_.vkCreateBuffer(device_, &bi, nullptr, &out.buffer), "vkCreateBuffer");
     VkMemoryRequirements req;
     f_.vkGetBufferMemoryRequirements(device_, out.buffer, &req);
-    const VkMemoryPropertyFlags props = host ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    u32 type = MemoryType(req.memoryTypeBits, props);
+    u32 type = host ? HostMemoryType(req.memoryTypeBits, read) : MemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (type == ~0u && !host) type = MemoryType(req.memoryTypeBits, 0);
     if (type == ~0u) { why = "no memory type for a buffer"; return false; }
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -474,7 +475,7 @@ bool Device::ImportHost(void* host, VkDeviceSize size, Buffer& out, std::string&
         DestroyBuffer(out);
         return false;
     }
-    const u32 type = MemoryType(req.memoryTypeBits & hp.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    const u32 type = HostMemoryType(req.memoryTypeBits & hp.memoryTypeBits, true); // (the emulated processor works there)
     if (type == ~0u) { why = "no host-coherent memory type for imported host memory"; DestroyBuffer(out); return false; }
     VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
     imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
@@ -500,6 +501,33 @@ bool Device::ImportHost(void* host, VkDeviceSize size, Buffer& out, std::string&
     info.buffer = out.buffer;
     out.address = f_.vkGetBufferDeviceAddress(device_, &info);
     return true;
+}
+
+bool Device::Kept(VkDeviceSize size, Buffer& out, std::string& why) {
+    constexpr VkBufferUsageFlags kUsage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    constexpr VkDeviceSize kAlign = 256;
+    out = Buffer{};
+    if (size > kKeptBlock / 4) {
+        if (CreateBuffer(size, kUsage, true, out, why)) return true;
+        DestroyBufferNow(out);
+        return false;
+    }
+    size = (size + kAlign - 1) / kAlign * kAlign;
+    const auto take = [&](KeptBlock& b) {
+        VkDeviceSize at;
+        if (!b.Take(size, kAlign, at)) return false;
+        out = b.buffer;
+        out.map = static_cast<u8*>(b.buffer.map) + at;
+        out.offset = at;
+        out.size = size;
+        out.kept = true;
+        return true;
+    };
+    for (auto& b : kept_) if (take(*b)) return true;
+    auto b = std::make_unique<KeptBlock>();
+    if (!CreateBuffer(kKeptBlock, kUsage, true, b->buffer, why)) { DestroyBufferNow(b->buffer); return false; }
+    kept_.push_back(std::move(b));
+    return take(*kept_.back());
 }
 
 bool Device::Transient(VkDeviceSize size, VkDeviceSize align, Buffer& out, std::string& why) {
@@ -588,6 +616,18 @@ void Device::DestroyBuffer(Buffer& b) {
 }
 
 void Device::DestroyBufferNow(Buffer& b) {
+    if (b.kept) {
+        const auto it = std::find_if(kept_.begin(), kept_.end(), [&](const auto& k) { return k->buffer.buffer == b.buffer; });
+        if (it != kept_.end()) {
+            (*it)->Give(b.offset, b.size);
+            if ((*it)->empty() && std::count_if(kept_.begin(), kept_.end(), [](const auto& k) { return k->empty(); }) > 1) { // one empty block is enough
+                DestroyBufferNow((*it)->buffer);
+                kept_.erase(it);
+            }
+        }
+        b = Buffer{};
+        return;
+    }
     if (b.map) f_.vkUnmapMemory(device_, b.memory);
     if (b.buffer) f_.vkDestroyBuffer(device_, b.buffer, nullptr);
     if (b.memory) f_.vkFreeMemory(device_, b.memory, nullptr);

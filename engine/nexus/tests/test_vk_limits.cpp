@@ -116,6 +116,21 @@ int main() {
         CHECK(SplitGrid(g2, mx2).empty(), "a zero maximum gives no parts (no endless loop)");
     }
 
+    { // kinds of memory, as drivers list them (1 device local, 2 mappable, 4 coherent, 8 cached)
+        const auto pick = [](std::vector<u32> flags, bool read, u32 bits = ~0u) {
+            VkPhysicalDeviceMemoryProperties m{};
+            for (u32 f : flags) m.memoryTypes[m.memoryTypeCount++].propertyFlags = f;
+            return PickHostMemory(m, bits, read);
+        };
+        const std::vector<u32> card = {0, 1, 6, 14, 7}, amd = {1, 6, 7, 14, 0xC1, 0xC6, 0xC7, 0xCE}, shared = {1, 7, 15}, one = {15}, odd = {1, 6}; // a card with its own memory, two orders; memory shared with the processor
+        CHECK(pick(card, false) == 2 && pick(card, true) == 3, "a card: written to uncached, read from cached memory");
+        CHECK(pick(amd, false) == 1 && pick(amd, true) == 3, "a card with AMD's extra kinds");
+        CHECK(pick(shared, false) == 1 && pick(shared, true) == 2, "shared memory");
+        CHECK(pick(one, false) == 0 && pick(one, true) == 0, "one kind for all (software)");
+        CHECK(pick(odd, true) == 1 && pick(card, true, 1 << 2 | 1 << 1) == 2, "no cached kind, or not for this buffer: the other");
+        CHECK(pick({1}, true) == ~0u && pick({0xC6}, false) == ~0u, "none");
+    }
+
     std::printf("limits: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

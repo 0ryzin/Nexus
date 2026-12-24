@@ -62,7 +62,7 @@ const Device::Buffer* StreamCache::Vertices(AddressSpace& as, u64 address, u64 b
             if (!as.Read(address, guest.data(), guest.size())) return nullptr;
             wide = make(guest);
         }
-        const bool made = dev_.CreateBuffer(layout ? wide.size() : e.bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true, e.kept.buffer, why);
+        const bool made = dev_.Kept(layout ? wide.size() : e.bytes, e.kept.buffer, why);
         if (made && layout) std::memcpy(e.kept.buffer.map, wide.data(), wide.size());
         if (!made || (!layout && !as.Read(address, e.kept.buffer.map, e.bytes))) {
             if (e.kept.buffer.buffer) dev_.DestroyBuffer(e.kept.buffer);
@@ -91,7 +91,7 @@ void StreamCache::Keep(AddressSpace& as, u64 address, u64 bytes, u32 index_size,
     if (it == entries_.end() || !it->second.ready || it->second.has || made.empty()) return; // (kept at the second use without a write)
     Entry& e = it->second;
     std::string why;
-    if (!dev_.CreateBuffer(made.size(), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, true, e.kept.buffer, why)) {
+    if (!dev_.Kept(made.size(), e.kept.buffer, why)) {
         if (e.kept.buffer.buffer) dev_.DestroyBuffer(e.kept.buffer);
         e.kept = Indices{};
         return;

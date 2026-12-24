@@ -114,6 +114,7 @@ public:
 
     // Memory type with all of `want` among `bits`, or ~0u.
     u32 MemoryType(u32 bits, VkMemoryPropertyFlags want) const;
+    u32 HostMemoryType(u32 bits, bool read) const { return PickHostMemory(memory_, bits, read); }
 
     // Binds memory to a new image: the device's own, or any other when that is full (slower, but the game goes on).
     VkResult BindImage(VkImage image, ImageMemory& out);
@@ -131,8 +132,11 @@ public:
         VkDeviceAddress address = 0; // when created with a device address
         VkDeviceSize offset = 0;     // where the bytes start in `buffer` (Transient; 0 otherwise)
         bool transient = false;      // part of a shared buffer: freed with the batch
+        bool kept = false;           // part of a block (Kept)
     };
-    bool CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host, Buffer& out, std::string& why);
+    // `host`: mapped. `read`: the processor reads what the device writes there. That memory should be cached: the first mappable kind of
+    // most graphics cards is write-combined, good to write to and very slow to read.
+    bool CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host, Buffer& out, std::string& why, bool read = false);
     // A storage buffer with a device address over host memory, used in place (no copy): `host`
     // and `size` must be multiples of caps().host_import_align, and the memory must outlive the
     // buffer. Only host-coherent memory types are used. Needs caps().host_import.
@@ -144,6 +148,10 @@ public:
     // is their place in `buffer`, a multiple of `align` (a power of two, or three times one). They are
     // free again once the batch that the operation is recorded in has run.
     bool Transient(VkDeviceSize size, VkDeviceSize align, Buffer& out, std::string& why);
+    // Host-visible bytes for vertices or indices that stay until DestroyBuffer: small ones share blocks, for a game has thousands and a
+    // driver often allows 4096 allocations in all. `offset` is their place in `buffer`, a multiple of 256.
+    bool Kept(VkDeviceSize size, Buffer& out, std::string& why);
+    size_t kept_blocks() const { return kept_.size(); }
     // A descriptor set that lives as long.
     bool AllocateSet(VkDescriptorSetLayout layout, VkDescriptorSet& out, std::string& why);
     // An operation (a draw, a clear, a launch) starts: what it takes from here on survives a Flush
@@ -285,6 +293,9 @@ private:
     u64 time_mask_ = 0, last_end_ = 0;
     bool budget_known_ = false;
     std::vector<std::function<void()>> deferred_;
+    static constexpr VkDeviceSize kKeptBlock = VkDeviceSize{16} << 20;
+    struct KeptBlock : FreeSpace { KeptBlock() : FreeSpace(kKeptBlock) {} Buffer buffer; };
+    std::vector<std::unique_ptr<KeptBlock>> kept_;
 
     Functions f_;
     FeedbackFunctions feedback_;

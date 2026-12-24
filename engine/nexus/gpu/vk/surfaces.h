@@ -208,7 +208,7 @@ public:
     struct Stats {
         u64 created = 0, reused = 0;          // Get: new images, cache hits
         u64 uploads = 0, unchanged = 0;       // clean surfaces whose guest bytes differed / matched
-        u64 write_backs = 0, flushes = 0;     // surfaces written back; Flush calls that wrote any
+        u64 write_backs = 0, flushes = 0, readback_buffers = 0;     // surfaces written back; Flush calls that wrote any
         u64 evictions = 0;
         u64 watched = 0;                      // clean surfaces known to be unchanged without a comparison
         u64 holds = 0;                        // dirty surfaces whose guest pages were held
@@ -239,6 +239,7 @@ private:
     std::string late_error_;
     u64 serial_ = 0, next_id_ = 0, image_bytes_ = 0;
     bool flushing_ = false;
+    Device::Buffer readback_; // where pictures come back
     Stats stats_;
 };
 

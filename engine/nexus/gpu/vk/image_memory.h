@@ -20,6 +20,16 @@ struct ImageMemory {
     explicit operator bool() const { return memory != VK_NULL_HANDLE; }
 };
 
+// What is free in a block of memory.
+struct FreeSpace {
+    explicit FreeSpace(VkDeviceSize size) : whole(size) { free[0] = size; }
+    bool Take(VkDeviceSize size, VkDeviceSize align, VkDeviceSize& at);
+    void Give(VkDeviceSize at, VkDeviceSize size);
+    bool empty() const { return free.size() == 1 && free.begin()->second == whole; }
+    std::map<VkDeviceSize, VkDeviceSize> free; // offset, size; neighbours are always joined
+    VkDeviceSize whole;
+};
+
 class ImageAllocator { // (used by the renderer's thread only)
 public:
     static constexpr VkDeviceSize kBlock = VkDeviceSize{64} << 20, kLargest = kBlock / 4; // larger ones have an allocation of their own
@@ -32,13 +42,10 @@ public:
     VkDeviceSize reserved() const { return reserved_; } // what the driver has given for images
 
 private:
-    struct Block {
+    struct Block : FreeSpace {
+        Block() : FreeSpace(kBlock) {}
         VkDeviceMemory memory = VK_NULL_HANDLE;
         u32 type = 0;
-        std::map<VkDeviceSize, VkDeviceSize> free; // offset, size; neighbours are always joined
-        bool Take(VkDeviceSize size, VkDeviceSize align, VkDeviceSize& at);
-        void Give(VkDeviceSize at, VkDeviceSize size);
-        bool empty() const { return free.size() == 1 && free.begin()->second == kBlock; }
     };
     const Functions* f_ = nullptr;
     VkDevice device_ = VK_NULL_HANDLE;
