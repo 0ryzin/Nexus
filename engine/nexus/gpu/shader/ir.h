@@ -178,6 +178,9 @@ constexpr u32 kHandleInCbuf = 0x80000000u;
 // Handles put together from several constant buffer words (a texture's and a sampler's, by engines that keep them
 // apart): the handle is an index into Program::handle_exprs.
 constexpr u32 kHandleExpr = 0x40000000u;
+// The same handle used as an image of another kind (with and without a depth comparison, say): a texture of its own to the
+// program, with a number from 1 in these bits; the renderer reads the same word for it.
+constexpr u32 kHandleKind = 0x0F000000u, kHandleKindOne = 0x01000000u;
 struct HandleExpr { // the terms and the constant, combined with OR
     struct Term {
         u32 slot = 0, offset = 0;         // the constant buffer word

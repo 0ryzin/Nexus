@@ -351,7 +351,12 @@ int main() {
     { const ir::Program lba = Build({TexV(6, false, 1, 1, false, 4, 2, 8, 1)}); CHECK(lba.unsupported.empty() && lba.tex.size() == 1 && lba.tex[0].lod == ir::TexLod::Bias, "tex lba: as .LB"); }
     { const auto g = Build({Tlds(6, 0, 4, 2, 3, RZ, 1)}); CHECK(!Refused(g, "multisample"), "tlds ms is translated"); }
 
-    CHECK(Refused(Build({Texs(1, 0, 4, 2, 3, RZ, 1), Texs(10, 0, 4, 2, 3, RZ, 1)}), "two different image types"), "handle used as 2D and 3D");
+    { // one handle as an image of two kinds, twice each: two textures
+        const ir::Program two = Build({Texs(1, 0, 4, 2, 3, RZ, 1), Texs(10, 0, 4, 2, 3, RZ, 1), Texs(1, 0, 4, 2, 3, RZ, 1), Texs(10, 0, 4, 2, 3, RZ, 1)});
+        CHECK(two.unsupported.empty() && two.textures.size() == 2 && two.textures.count(1) && two.textures.count(1 | ir::kHandleKindOne) && two.textures.at(1).dim == ir::TexDim::D2 && two.textures.at(1 | ir::kHandleKindOne).dim == ir::TexDim::D3, "handle used as 2D and 3D");
+        CHECK(two.tex.size() == 4 && two.tex[0].handle == two.tex[2].handle && two.tex[1].handle == two.tex[3].handle, "each kind once");
+        Spirv("one handle, two kinds", two);
+    }
     CHECK(Refused(Build({Texs(4, 4, 4, 2, 8, RZ, 1)}), "depth-compare results"), "texs dc rg");
     CHECK(Refused(Build({Texs(14, 0, 4, 2, 3, RZ, 1)}), "TEXS mode 14"), "texs mode 14");
 

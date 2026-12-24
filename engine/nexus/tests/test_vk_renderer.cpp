@@ -2023,6 +2023,37 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 8; ++i) bad += res[i] != want[i];
             CHECK(ok && bad == 0, "depth compare LEQUAL: %s (%d differ: %g %g %g %g %g %g %g %g)", gap.c_str(), bad, res[0], res[1], res[2], res[3], res[4], res[5], res[6], res[7]);
         }
+        { // (b1) one handle with a comparison and without: the same picture and sampler, two textures to the program
+            shader_asm::Asm pa;
+            pa.Emit(s2r(3, 0x21));
+            pa.Emit(R(0x5c18, 8, 3, 0xFF) | (u64{2} << 39));
+            pa.Emit(shader_programs::Ldc(12, 0, 0)); pa.Emit(shader_programs::Ldc(13, 0, 4));
+            pa.Emit(R(0x5c10, 12, 12, 8));
+            pa.Emit(mem(0xeed4, 2, 12, 0));
+            pa.Mov32i(0, std::bit_cast<u32>(0.5f)); pa.Mov32i(1, std::bit_cast<u32>(0.5f));
+            pa.Emit((0xd8ull << 56) | (6ull << 53) | (0ull << 50) | (3ull << 36) | (0xFFull << 28) | (2ull << 20) | (0ull << 8) | 4 | (7ull << 16)); // TEXS.LZ 2D shadow: r4
+            pa.Emit((0xd8ull << 56) | (1ull << 53) | (0ull << 50) | (3ull << 36) | (0xFFull << 28) | (1ull << 20) | (0ull << 8) | 6 | (7ull << 16)); // TEXS.LZ 2D: r6
+            pa.Emit(mem(0xeedc, 4, 12, 256));
+            pa.Emit(mem(0xeedc, 6, 12, 512));
+            pa.Exit();
+            const BlockLinear tl{4 * 4, 4, 1, 0, 0};
+            std::vector<u8> tex(tl.size());
+            const u32 texel = 0x400000u | (0xFFu << 24);
+            for (u32 y = 0; y < 4; ++y) for (u32 x = 0; x < 4; ++x) std::memcpy(&tex[tl.Offset(x * 4, y)], &texel, 4);
+            Rig r(&renderer);
+            r.Put(kTexture, tex.data(), tex.size());
+            const float refs[8] = {0.1f, 0.2f, 0.24f, 0.26f, 0.5f, 0.0f, 1.0f, 0.75f};
+            r.Put(kOut, refs, sizeof refs);
+            auto cmp = nearest;
+            cmp.Set(9, 9, 1).Set(12, 10, 3);
+            const bool ok = launch(r, pa.Finish(), depth_tic(0x2b, 2, 4, 4, 2), cmp, 8, 1);
+            float res[8] = {}, plain[8] = {};
+            r.Get(kOut + 256, res, sizeof res);
+            r.Get(kOut + 512, plain, sizeof plain);
+            int bad = 0;
+            for (int i = 0; i < 8; ++i) bad += res[i] != (refs[i] < 0.25f ? 1.0f : 0.0f) || std::fabs(plain[i] - 0x400000 / 16777215.0f) > 1e-6f;
+            CHECK(ok && bad == 0, "one handle compared and not: %s (%d differ: %g %g, %g %g)", gap.c_str(), bad, res[0], res[3], plain[0], plain[3]);
+        }
         { // (b2) comparisons that the device cannot make: of a colour texture (white, as games put it where no shadow map
           // is; then a grey), and with a sampler whose DEPTH_COMPARE is off (the value itself)
             const float refs[8] = {0.25f, 0.75f, 0.0f, 1.0f, 0.4999f, 0.5001f, -1.0f, 2.0f};

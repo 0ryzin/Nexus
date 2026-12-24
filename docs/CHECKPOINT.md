@@ -35,6 +35,9 @@ or change the default without the user's approval.
 after one rerun: its emulator had not started NEXUS in time; nothing in the app had changed). Next: what the user finds on a PC and a Steam Deck.
 How the packages are made, and what was checked: `docs/stage2/PACKAGING.md`.
 
+**Current test build: 6**, from `5dadcc9` (24 Dec 2026, 12:40; Windows and Linux x86-64 ZIPs handed to the user; every CI job green). Waiting for the user's
+retest of Final Fantasy Resonance: read `independent/reports/*.trail.txt` first.
+
 ## Latest verified commit
 
 The head of `engine-dev` (this file is updated in the same commit as the work it describes).

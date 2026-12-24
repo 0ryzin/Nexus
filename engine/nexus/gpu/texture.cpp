@@ -233,6 +233,7 @@ bool ReadHandle(const u32* regs, const ConstantBufferBinding* cbufs, const Handl
         if (!cb.Read(as, offset, &out, 4)) { why = "the texture constant buffer is in unmapped GPU memory"; return false; }
         return true;
     };
+    handle &= ~shader::ir::kHandleKind;
     if (handle & shader::ir::kHandleInCbuf) return read(handle >> 16 & 0x1F, (handle & 0x3FFF) * 4, word);
     if (handle & shader::ir::kHandleExpr) { // of several words
         const u32 i = handle & ~shader::ir::kHandleExpr;

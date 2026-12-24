@@ -1420,10 +1420,16 @@ public:
     // docs/stage2/SHADERS.md, "Textures").
     bool IsPixel() const { return hdr_ && hdr_->shader_type == ShaderType::Pixel; }
     u32 RegAt(u32 base, u32 k) { return base == 255 || base + k >= 255 ? ImmU(0) : Reg(base + k); }
-    // The first texture use of a handle fixes its image type; a different use is refused.
-    bool UseTexture(const TexInfo& t) {
+    // The first texture use of a handle fixes its image type; a different use makes a texture of its own (kHandleKind).
+    bool UseTexture(TexInfo& t) {
         if (t.kind == TexKind::QuerySize || t.handle_value != ~0u) return true; // resolved in Finish()
         TexBinding b{t.dim, t.array, t.shadow, t.ms};
+        if (!t.count) for (u32 h = t.handle;; h += kHandleKindOne) {
+            const auto it = p_.textures.find(h);
+            if (it != p_.textures.end() && (it->second.dim != b.dim || it->second.array != b.array || it->second.shadow != b.shadow || it->second.ms != b.ms) && (h & kHandleKind) != kHandleKind) continue;
+            t.handle = h;
+            break;
+        }
         for (u32 k = 0; k < std::max(t.count, 1u); ++k) {
             auto [it, fresh] = p_.textures.emplace(t.handle + k, b);
             if (!fresh && (it->second.dim != b.dim || it->second.array != b.array || it->second.shadow != b.shadow || it->second.ms != b.ms))

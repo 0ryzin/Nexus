@@ -354,7 +354,8 @@ launch declares shared memory (`Translate(..., shared_memory_bytes)`).
 A texture instruction names a 13-bit handle; the image and sampler behind it come from the
 texture constant buffer (TIC and TSC indices), which is the renderer's to resolve (step E). The
 IR records each operation (kind, dimension, array, depth compare, level mode, handle) and the
-image type each handle needs; a handle used as two different types is refused. In SPIR-V each
+image type each handle needs; a handle used as two different types (2D and 3D, with a depth comparison and without)
+is a texture for each, read from the same word (`kHandleKind`, since 24 Dec 2026; elements of an array of textures: still refused). In SPIR-V each
 handle is a combined image and sampler at the texture binding base plus its rank among the
 program's handles. Results are four floats. For handles that `StageInterface::texture_kind` names as integer (the
 3D engine reads this from the bound texture's header), the image has a signed or unsigned
@@ -423,7 +424,8 @@ against hardware.
 Pixel outputs: colour components of render targets with all four components enabled occupy
 consecutive registers from R0, in render-target order, skipping disabled targets (nouveau: the
 hardware skips unallocated slots); the sample mask follows, and depth after it (see "Textures").
-Partial component masks are refused: their placement is not confirmed. Depth output: see
+A target with only some components enabled still takes four registers, as the Lichii shader compiler reads them (not
+confirmed on hardware). Depth output: see
 "Textures" below for its register.
 
 ## Integration with the command processor
