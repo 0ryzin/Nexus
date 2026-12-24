@@ -35,8 +35,9 @@ or change the default without the user's approval.
 after one rerun: its emulator had not started NEXUS in time; nothing in the app had changed). Next: what the user finds on a PC and a Steam Deck.
 How the packages are made, and what was checked: `docs/stage2/PACKAGING.md`.
 
-**Current test build: 10** (24 Dec 2026; see `docs/stage2/SWITCH2.md`): the socket fix for Final Fantasy Resonance and the Switch 2's graphics for Ocarina of Time. After
-the user's next run read `independent/reports/<title>.trail.txt` for both games. Next: what those say; then an AV1 decoder; then performance.
+**Current test build: 11** (`4d58954`, 24 Dec 2026; docs/REGRESSION_HISTORY.md, "What test build 10 showed"). Final Fantasy Resonance: the probable cause of its end
+is fixed. Ocarina of Time: the cause is not known; build 11's trail notes the instructions after the heap ("steps:"). After the user's next run read
+`independent/reports/<title>.trail.txt` for both games. The user asked (24 Dec, 21:36) not to be sent builds that do not bring the games further.
 
 **Brief of 24 Dec 2026, 17:34:** (1) Switch 2 games on the independent engine, in stages (`docs/stage2/SWITCH2.md`; step 1 done, step 2 next: am and
 `nx2:*`), (2) the svcBreak of Final Fantasy Resonance, (3) the matrix `docs/stage2/MATRIX.md` kept current, hourly reports.
