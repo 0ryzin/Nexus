@@ -76,11 +76,10 @@ These are settings, like a console's System Settings; nothing is taken from a re
 - EnsureSaveData creates the program's account save data for that user (see fsp-srv).
 - Events nothing in NEXUS signals yet are real kernel events that simply never fire.
 
+**From switchbrew (24 Dec 2026):** the performance configuration before a program chooses one is 0x00020003 (docked 0x00010001: that it is the
+docked default is taken from its clocks); a storage read or written past its end answers 2128-0503 instead of stopping the game.
+
 **Left as reported gaps, not guessed:**
-- apm GetPerformanceConfiguration before any Set (the console's default configuration ids are not
-  known to NEXUS);
-- am's cradle status and current performance configuration;
-- IStorageAccessor access past the end;
 - acc GetProfile for an unknown user;
 - ISelfController::Exit (not yet wired to the front end).
 

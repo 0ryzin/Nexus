@@ -6,7 +6,7 @@
 // region, the user account), not data taken from a console.
 //
 // apm: 0 OpenSession, 1 GetPerformanceMode. ISession: 0 SetPerformanceConfiguration,
-//   1 GetPerformanceConfiguration (returns what was set; unset modes are a gap).
+//   1 GetPerformanceConfiguration (what was set, or the default).
 // set: 0 GetLanguageCode, 1 GetAvailableLanguageCodes, 2 MakeLanguageCode,
 //   3 GetAvailableLanguageCodeCount, 4 GetRegionCode, 5 GetAvailableLanguageCodes2,
 //   6 GetAvailableLanguageCodeCount2, 7 GetKeyCodeMap (gap), 8 GetQuestFlag, 11 GetDeviceNickname.
@@ -76,7 +76,7 @@ std::shared_ptr<kernel::ServiceObject> MakeApm(std::shared_ptr<HostConfig> cfg) 
             u32 mode = 0;
             c2.In(0, mode);
             auto it = configs->find(mode);
-            c2.Out<u32>(it == configs->end() ? 0x92220007 : it->second); // (the default: 1020 MHz CPU, 768 MHz GPU)
+            c2.Out<u32>(it == configs->end() ? DefaultPerformance(mode == 1) : it->second);
             return kReplied;
         });
         c.out_objects.push_back(ses);

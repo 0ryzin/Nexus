@@ -42,6 +42,8 @@ int nx_boot_tests(void) {
     CHECK(get("apm", &apm) == 0 && session(&apm, 0, &apm_s) == 0, "apm OpenSession");
     u32 mode = 9;
     CHECK(serviceDispatchOut(&apm, 1, mode) == 0 && mode == 0, "apm GetPerformanceMode (handheld: normal)");
+    u32 normal = 0, boost = 1, first = 0, second = 0;
+    CHECK(serviceDispatchInOut(&apm_s, 1, normal, first) == 0 && first == 0x20003 && serviceDispatchInOut(&apm_s, 1, boost, second) == 0 && second == 0x10001, "the configurations before a program chooses one");
     const struct { u32 mode, conf; } pc = { 0, 0x92220008 };
     u32 conf = 0;
     CHECK(serviceDispatchIn(&apm_s, 0, pc) == 0 && serviceDispatchInOut(&apm_s, 1, pc.mode, conf) == 0 && conf == 0x92220008, "apm Set/GetPerformanceConfiguration");
@@ -101,6 +103,9 @@ int nx_boot_tests(void) {
     s64 msize = 64;
     CHECK(serviceDispatchIn(&creator, 10, msize, .out_num_objects = 1, .out_objects = &mine) == 0 && session(&mine, 0, &macc) == 0, "CreateStorage");
     CHECK(serviceDispatchIn(&macc, 10, off, .buffer_attrs = { SfBufferAttr_HipcAutoSelect | SfBufferAttr_In }, .buffers = { { gbuf(0x200), 16 } }) == 0, "IStorageAccessor::Write");
+    s64 last = 56;
+    CHECK(serviceDispatchIn(&macc, 10, last, .buffer_attrs = { SfBufferAttr_HipcAutoSelect | SfBufferAttr_In }, .buffers = { { gbuf(0x200), 16 } }) == 0x3EE80, "writing past the end: 2128-0503");
+    CHECK(serviceDispatchIn(&macc, 11, last, .buffer_attrs = { SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out }, .buffers = { { gbuf(0x200), 16 } }) == 0x3EE80, "and reading");
 
     // ---- acc:u0 ----
     Service accs, prof;

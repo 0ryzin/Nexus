@@ -130,7 +130,7 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
         // 31 GetReaderLockAccessorEx(u32 button), 32 GetWriterLockAccessorEx(u32 button)
         for (u32 cmd : {30u, 31u, 32u}) s->On(cmd, Opens(MakeLockAccessor));
         s->On(40, [](CmifContext& c) { for (int k = 0; k < 4; ++k) c.Out<u32>(0); return kReplied; }); // GetCradleFwVersion
-        s->On(91, [cfg](CmifContext& c) { c.Out<u32>(cfg->docked ? 0x00020001u : 0x00020003u); return kReplied; }); // GetCurrentPerformanceConfiguration
+        s->On(91, [cfg](CmifContext& c) { c.Out<u32>(DefaultPerformance(cfg->docked)); return kReplied; }); // GetCurrentPerformanceConfiguration
         s->On(110, Opens([] { return std::make_shared<TableService>("am:IMyGpuErrorHandler"); }));     // OpenMyGpuErrorHandler
         s->On(120, Returns<i32>(0));     // GetAppletLaunchedHistory: none
         s->On(200, Returns<u32>(0));     // GetOperationModeSystemInfo

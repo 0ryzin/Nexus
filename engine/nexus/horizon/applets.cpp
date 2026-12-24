@@ -23,6 +23,7 @@ namespace nexus::horizon {
 using kernel::Result;
 namespace {
 constexpr Result kNoData{128, 2};          // nothing in the queue
+constexpr Result kOutOfStorage{128, 503};  // IStorageAccessor beyond the end (switchbrew, Error codes)
 constexpr Result kAppletCanceled{128, 22}; // the applet was closed without finishing
 
 enum AppletId : u32 { Auth = 0x0A, Cabinet = 0x0B, Controller = 0x0C, DataErase = 0x0D, Error = 0x0E, NetConnect = 0x0F, PlayerSelect = 0x10, Keyboard = 0x11, MiiEdit = 0x12, Web = 0x13, Shop = 0x14, PhotoViewer = 0x15,
@@ -92,7 +93,7 @@ StorageObject::StorageObject(std::shared_ptr<StorageData> d) : TableService("am:
             u64 off = 0;
             std::vector<u8> in;
             if (!c2.In(0, off) || !c2.ReadAutoBuffer(0, in)) return c2.Gap("IStorageAccessor::Write: input");
-            if (!d->Write(off, in.data(), in.size())) return c2.Gap("IStorageAccessor::Write past the end of the storage");
+            if (!d->Write(off, in.data(), in.size())) c2.result = kOutOfStorage;
             return kReplied;
         });
         acc->On(11, [d](CmifContext& c2) { // Read(s64 offset) + auto-select out buffer
@@ -100,7 +101,7 @@ StorageObject::StorageObject(std::shared_ptr<StorageData> d) : TableService("am:
             if (!c2.In(0, off)) return c2.Gap("IStorageAccessor::Read: input");
             const u64 n = c2.AutoBufferSize(0, true);
             std::vector<u8> b(std::min<u64>(n, d->size()));
-            if (n > d->size() || !d->Read(off, b.data(), n)) return c2.Gap("IStorageAccessor::Read past the end of the storage");
+            if (n > d->size() || !d->Read(off, b.data(), n)) { c2.result = kOutOfStorage; return kReplied; }
             size_t w = 0;
             if (n && !c2.WriteAutoBuffer(0, b.data(), b.size(), &w)) return c2.Gap("IStorageAccessor::Read: buffer not writable");
             return kReplied;

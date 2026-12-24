@@ -66,6 +66,8 @@ struct Dialog {
 
 // Host-side settings the services need.
 class PlayLog;
+// The performance configuration while a program chose none (switchbrew, PPC services: 0x00020003 is the default; boost: 1020 MHz and 768 MHz).
+constexpr u32 DefaultPerformance(bool boost) { return boost ? 0x00010001u : 0x00020003u; }
 struct HostConfig {
     // The GPU's work runs on a thread of its own (docs/stage2/THREADS.md): faster, but two runs are no longer
     // the same step by step. `present` is then called on that thread.

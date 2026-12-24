@@ -16,6 +16,7 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 - **NEXUS's own engine uses the graphics card's memory by what the card has**, instead of 512 MiB of textures on every card; thousands of textures no longer reach
   the driver's limit of allocations; and textures are not kept a second time in RAM.
 - **Films (VP9) take about 40% less of the processor on NEXUS's own engine**; the pictures are the same, bit for bit.
+- **NEXUS's own engine** gives a game the console's error, instead of stopping it, when it reads past the end of a storage of the system.
 - **Saving on NEXUS's own engine** copies only the files that changed, so the game stands still for a shorter time, and waits for a virus scanner that has a save file open instead of telling the game that saving failed.
 - **A key that is held stays held on NEXUS's own engine (Windows)** when the NEXUS window's page takes the keyboard for a moment.
 - **The performance log says how long the graphics card works for a frame.**
