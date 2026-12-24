@@ -75,6 +75,54 @@ static void ticker(void* arg) {
     svcExitThread();
 }
 
+// A file on the SD card, written in pieces and read back in others by two threads with the same session's object.
+static Service file;
+static const u32 kFile = 3u << 20;
+static u32 file_bad[2];
+static Result file_open(Service* fs, u32 cmd, char* path, u32 mode, Service* out) {
+    return serviceDispatchIn(fs, cmd, mode, .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_In }, .buffers = { { path, 0x301 } }, .out_num_objects = 1, .out_objects = out);
+}
+static void file_reader(void* arg) {
+    const u32 id = (u32)(u64)arg;
+    for (u32 at = id * 0x1234 & ~3u; at < kFile; at += 0x2FFF4) {
+        const struct { u32 option, pad; s64 off; u64 size; } in = { 0, 0, at, 0x2FFF4 };
+        u64 got = 0;
+        if (serviceDispatchInOut(&storage[id], 0, in, got, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out | SfBufferAttr_HipcMapTransferAllowsNonSecure }, .buffers = { { buffer[id], 0x2FFF4 } })) { ++file_bad[id]; break; }
+        if (got != (kFile - at < 0x2FFF4 ? kFile - at : 0x2FFF4)) ++file_bad[id];
+        for (u64 k = 0; k < got / 4; k += 13) if (((const u32*)buffer[id])[k] != (u32)(at / 4 + k) * 0x9E3779B1u) ++file_bad[id];
+    }
+    svcExitThread();
+}
+static void sd_card(Service* fsp) {
+    static char path[0x301] = "/load_test.bin";
+    Service sd;
+    check(!serviceDispatch(fsp, 18, .out_num_objects = 1, .out_objects = &sd), "OpenSdCardFileSystem", 0);
+    const struct { u32 option, pad; u64 size; } make = { 0, 0, 0 };
+    serviceDispatch(&sd, 1, .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_In }, .buffers = { { path, 0x301 } });
+    check(!serviceDispatchIn(&sd, 0, make, .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_In }, .buffers = { { path, 0x301 } }), "CreateFile", 0);
+    check(!file_open(&sd, 8, path, 7, &file), "OpenFile", 0);
+    u32 no = 0;
+    for (u32 at = 0; at < kFile; at += 0x6000) {
+        for (u32 k = 0; k < 0x6000 / 4; ++k) ((u32*)buffer[0])[k] = (at / 4 + k) * 0x9E3779B1u;
+        const u64 n = kFile - at < 0x6000 ? kFile - at : 0x6000;
+        const struct { u32 option, pad; s64 off; u64 size; } in = { 0, 0, at, n };
+        if (serviceDispatchIn(&file, 1, in, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In | SfBufferAttr_HipcMapTransferAllowsNonSecure }, .buffers = { { buffer[0], n } })) ++no;
+    }
+    s64 size = 0;
+    check(!no && !serviceDispatchOut(&file, 4, size) && size == kFile, "written", (u64)size);
+    Handle h[2];
+    for (u32 k = 0; k < 2; ++k) {
+        if (serviceClone(&file, &storage[k])) ++file_bad[k];
+        svcCreateThread(&h[k], file_reader, (void*)(u64)k, stacks[k] + sizeof stacks[0], 44, (s32)k);
+        svcStartThread(h[k]);
+    }
+    s32 i;
+    for (u32 k = 0; k < 2; ++k) svcWaitSynchronization(&i, &h[k], 1, -1);
+    check(!file_bad[0] && !file_bad[1], "read back by two threads", file_bad[0] + file_bad[1]);
+    serviceClose(&file);
+    check(!serviceDispatch(&sd, 1, .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_In }, .buffers = { { path, 0x301 } }), "DeleteFile", 0);
+}
+
 int nx_main(Handle main_thread) {
     (void)main_thread;
     Handle port = 0, h = 0;
@@ -115,6 +163,7 @@ int nx_main(Handle main_thread) {
     for (u32 k = 0; k < kReaders; ++k) check(!wrong[k] && !bad[k], "what a thread read", wrong[k] + bad[k]);
     check(all > 0, "the other threads went on", all);
     put("read "); put_dec((u64)total >> 20); put(" MiB in "); put_dec(took / 19200); put(" ms; a thread that sleeps 1 ms was away for at most "); put_dec(longest * 10 / 192); put(" us"); flush();
+    sd_card(&fsp);
     done();
     return 0;
 }

@@ -39,10 +39,16 @@ Both stopped within five seconds; two unrelated causes.
 The test took "confined to less than the screen" for "held"; a NEXUS window that fills the runner's screen confines the cursor to
 all of it. The test now also asks whether the cursor is hidden, and says what it found.
 
+### A save could be reported as failed on Windows (found by reading, 24 Dec 2026)
+
+Windows does not move a directory while a file in it is open. A virus scanner opens new files, and a commit moves two directories: the game would have been told `TargetLocked`,
+which many treat as fatal. `HostFileSystem::Commit` now tries again for up to a second; `test_save_commit` holds a file open for 0.2 s (Windows). What a program wrote to a file that it
+had not closed could also be missing from the commit (the C library's buffer): files have no such buffer now. No report of either from a user; the saves on disk were never damaged by it.
+
 ### Quake stood still in the Windows window once (CI, 24 Dec 2026, `de08009`)
 
 3 different pictures of 21, where nine runs before had 23 of 23; the film decoders were the only change. Not explained: the pictures' colours point to its menu, that is a
-simulated key press that did not arrive. The test now records the frame rate as well, which tells a menu from a game that stopped. Found while looking, and fixed: a
+simulated key press that did not arrive. The test now records the frame rate as well, which tells a menu from a game that stopped. The next run (`e0063f0`) had 17 of 17 different pictures, at 3 frames a second on that machine, so the cause stays unknown. Found while looking, and fixed: a
 key held while the keyboard went to NEXUS's page and back was forgotten (`host/window_win32.cpp`).
 
 ### Which engine ran was not said, and could be the wrong one (NEXUS, 24 Dec 2026)

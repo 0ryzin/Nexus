@@ -21,6 +21,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <set>
 #include <system_error>
 
@@ -71,12 +72,31 @@ HandlerStatus Operate(CmifContext& c) {
     return kOk;
 }
 
+// Without a buffer of the C library: what a program writes is in the file at once, for Commit and for whoever reads it.
+struct HostFile {
+    explicit HostFile(std::FILE* f) : file(f) { std::setvbuf(f, nullptr, _IONBF, 0); }
+    ~HostFile() { std::fclose(file); }
+    HostFile(const HostFile&) = delete;
+    HostFile& operator=(const HostFile&) = delete;
+    bool Read(u64 at, void* to, size_t n) { std::lock_guard<std::mutex> l(m); return Seek(at) && std::fread(to, 1, n, file) == n; }
+    bool Write(u64 at, const void* from, size_t n) { std::lock_guard<std::mutex> l(m); return Seek(at) && std::fwrite(from, 1, n, file) == n; }
+    bool Seek(u64 at) {
+#if defined(_WIN32)
+        return !_fseeki64(file, static_cast<i64>(at), SEEK_SET);
+#else
+        return !fseeko(file, static_cast<off_t>(at), SEEK_SET);
+#endif
+    }
+    std::FILE* file;
+    std::mutex m;
+};
+
 class IFile final : public kernel::ServiceObject {
 public:
     IFile(std::shared_ptr<HostFileSystem> fs, std::shared_ptr<void> keep, std::string path, u32 mode, std::FILE* f)
-        : fs_(std::move(fs)), keep_(std::move(keep)), path_(std::move(path)), mode_(mode), f_(f) {}
+        : fs_(std::move(fs)), keep_(std::move(keep)), path_(std::move(path)), mode_(mode), f_(std::make_shared<HostFile>(f)) { Measure(); }
     ~IFile() override {
-        if (f_) std::fclose(f_);
+        f_.reset();
         fs_->Release(path_, mode_ & 2);
     }
     const char* Name() const override { return "fsp-srv:IFile"; }
@@ -88,12 +108,18 @@ public:
             if (!c.In(8, off) || !c.In(16, size)) return c.Gap("IFile::Read: short input");
             if (!(mode_ & 1)) { c.result = R::ReadNotPermitted; return kOk; }
             if (off < 0) { c.result = R::InvalidOffset; return kOk; }
-            const u64 fsize = Size();
+            if (static_cast<u64>(off) > size_ || size > size_ - static_cast<u64>(off)) Measure(); // (the SD card may be open twice)
+            const u64 fsize = size_;
             if (static_cast<u64>(off) > fsize) { c.result = R::OutOfRange; return kOk; }
             if (c.request.b.empty()) return c.Gap("IFile::Read without an output buffer");
             const u64 n = std::min<u64>({size, fsize - static_cast<u64>(off), c.request.b[0].size});
+            if (n >= 0x4000 && c.kernel.core_threads()) {
+                c.slow = {[f = f_, off](u64 at, void* to, size_t k) { return f->Read(static_cast<u64>(off) + at, to, k); }, c.request.b[0].address, n, "host read failed on " + path_};
+                c.Out<u64>(n);
+                return kOk;
+            }
             std::vector<u8> buf(static_cast<size_t>(n));
-            if (n && (Seek(off) != 0 || std::fread(buf.data(), 1, buf.size(), f_) != buf.size())) return c.Gap("host read failed on " + path_);
+            if (n && !f_->Read(static_cast<u64>(off), buf.data(), buf.size())) return c.Gap("host read failed on " + path_);
             size_t written = 0;
             if (n && !c.WriteOutBuffer(0, buf.data(), buf.size(), &written)) return c.Gap("IFile::Read: output buffer not writable");
             c.Out<u64>(n);
@@ -106,50 +132,43 @@ public:
             if (!c.In(0, option) || !c.In(8, off) || !c.In(16, size)) return c.Gap("IFile::Write: short input");
             if (!(mode_ & 2)) { c.result = R::WriteNotPermitted; return kOk; }
             if (off < 0) { c.result = R::InvalidOffset; return kOk; }
-            if (static_cast<u64>(off) + size > Size() && !(mode_ & 4)) { c.result = R::FileExtensionWithoutOpenModeAllowAppend; return kOk; }
+            if (static_cast<u64>(off) + size > size_ && !(mode_ & 4)) { c.result = R::FileExtensionWithoutOpenModeAllowAppend; return kOk; }
             std::vector<u8> data;
             if (!c.ReadInBuffer(0, data, true) || data.size() < size) return c.Gap("IFile::Write: input buffer");
-            if (size && (Seek(off) != 0 || std::fwrite(data.data(), 1, static_cast<size_t>(size), f_) != size)) { c.result = R::NotEnoughFreeSpaceSdCard; return kOk; }
-            if (option & 1) std::fflush(f_);
+            if (size && !f_->Write(static_cast<u64>(off), data.data(), static_cast<size_t>(size))) { Measure(); c.result = R::NotEnoughFreeSpaceSdCard; return kOk; }
+            if (size) size_ = std::max(size_, static_cast<u64>(off) + size);
             return kOk;
         }
-        case 2: std::fflush(f_); return kOk; // Flush
+        case 2: return kOk; // Flush: nothing is held back
         case 3: { // SetSize(i64)
             i64 sz = 0;
             if (!c.In(0, sz)) return c.Gap("IFile::SetSize: short input");
             if (!(mode_ & 2)) { c.result = R::WriteNotPermitted; return kOk; }
             if (sz < 0) { c.result = R::InvalidSize; return kOk; }
-            std::fflush(f_);
             std::error_code ec;
             stdfs::resize_file(fs_->Host(path_), static_cast<u64>(sz), ec);
             if (ec) c.result = R::NotEnoughFreeSpaceSdCard;
+            Measure();
             return kOk;
         }
-        case 4: c.Out<i64>(static_cast<i64>(Size())); return kOk; // GetSize
+        case 4: Measure(); c.Out<i64>(static_cast<i64>(size_)); return kOk; // GetSize
         case 5: return Operate(c);
         default: return HandlerStatus::NotImplemented;
         }
     }
 
 private:
-    int Seek(i64 off) {
-#if defined(_WIN32)
-        return _fseeki64(f_, off, SEEK_SET);
-#else
-        return fseeko(f_, static_cast<off_t>(off), SEEK_SET);
-#endif
-    }
-    u64 Size() {
-        std::fflush(f_);
+    void Measure() {
         std::error_code ec;
         const auto s = stdfs::file_size(fs_->Host(path_), ec);
-        return ec ? 0 : static_cast<u64>(s);
+        size_ = ec ? 0 : static_cast<u64>(s);
     }
     std::shared_ptr<HostFileSystem> fs_;
     std::shared_ptr<void> keep_;
     std::string path_;
     u32 mode_;
-    std::FILE* f_;
+    std::shared_ptr<HostFile> f_; // (also of a read that is under way)
+    u64 size_ = 0;
 };
 
 // A file that is not in the host folder: only read.
@@ -319,24 +338,9 @@ public:
         }
     }
 
-    Result Commit() { return save_ ? CommitSave() : kernel::result::Success; }
+    Result Commit() { return save_ ? fs_->Commit(save_->dir) : kernel::result::Success; }
 
 private:
-    Result CommitSave() {
-        // committed -> previous, copy of working -> committed, remove previous
-        std::error_code ec;
-        const stdfs::path d = save_->dir, committed = d / "committed", previous = d / "previous", staging = d / "staging";
-        stdfs::remove_all(staging, ec);
-        stdfs::copy(d / "working", staging, stdfs::copy_options::recursive, ec);
-        if (ec) return R::NotEnoughFreeSpaceSdCard;
-        stdfs::remove_all(previous, ec);
-        stdfs::rename(committed, previous, ec);
-        if (ec) return R::TargetLocked;
-        stdfs::rename(staging, committed, ec);
-        if (ec) { stdfs::rename(previous, committed, ec); return R::TargetLocked; }
-        stdfs::remove_all(previous, ec);
-        return kernel::result::Success;
-    }
     bool IsProgram(const std::string& p) const { return program_ && program_->program_file && p == program_->program_path; }
     std::shared_ptr<HostFileSystem> fs_;
     std::shared_ptr<SaveMount> save_;

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <system_error>
+#include <thread>
 
 namespace nexus::horizon {
 
@@ -65,6 +66,7 @@ Result HostFileSystem::Acquire(const std::string& p, bool write) {
     auto& c = open_[p];
     if (c.second || (write && c.first)) return R::TargetLocked;
     (write ? c.second : c.first)++;
+    if (write) touched_.insert(p);
     return kernel::result::Success;
 }
 
@@ -84,6 +86,62 @@ Result ParentMustBeDir(const stdfs::path& h) {
 }
 } // namespace
 
+void HostFileSystem::Touch(const std::string& p) {
+    std::lock_guard<std::mutex> l(m_);
+    touched_.insert(p);
+}
+bool HostFileSystem::Touched(const std::string& p) const {
+    if (touched_.count("/") || touched_.count(p)) return true;
+    for (size_t at = p.rfind('/'); at && at != std::string::npos; at = p.rfind('/', at - 1))
+        if (touched_.count(p.substr(0, at))) return true;
+    return false;
+}
+
+namespace {
+// Windows refuses to move a directory while anything in it is open, also for the moment in which a virus scanner looks at new files.
+bool MoveTree(const stdfs::path& from, const stdfs::path& to) {
+    std::error_code ec;
+    for (int k = 0;; ++k) {
+        stdfs::remove_all(to, ec);
+        stdfs::rename(from, to, ec);
+        if (!ec) return true;
+        if (k == 40 || !stdfs::exists(from)) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+}
+} // namespace
+
+Result HostFileSystem::Commit(const stdfs::path& dir) {
+    std::lock_guard<std::mutex> l(m_);
+    if (touched_.empty()) return kernel::result::Success;
+    const stdfs::path committed = dir / "committed", previous = dir / "previous", staging = dir / "staging";
+    std::error_code ec;
+    stdfs::remove_all(staging, ec);
+    stdfs::create_directory(staging, ec);
+    if (ec) return R::NotEnoughFreeSpaceSdCard;
+    for (stdfs::recursive_directory_iterator it(root_, ec), end; !ec && it != end; it.increment(ec)) {
+        const stdfs::path rel = it->path().lexically_relative(root_);
+        if (it->is_directory(ec)) { stdfs::create_directory(staging / rel, ec); if (ec) break; continue; }
+        const std::u8string u = rel.generic_u8string();
+        if (!Touched("/" + std::string(u.begin(), u.end()))) {
+            std::error_code no;
+            if (stdfs::file_size(committed / rel, no) == it->file_size(ec) && !no && !ec) {
+                stdfs::create_hard_link(committed / rel, staging / rel, no);
+                if (!no) continue; // (else a file system without links)
+            }
+        }
+        stdfs::copy_file(it->path(), staging / rel, stdfs::copy_options::overwrite_existing, ec);
+        if (ec) break;
+    }
+    if (ec) { stdfs::remove_all(staging, ec); return R::NotEnoughFreeSpaceSdCard; }
+    if (!MoveTree(committed, previous)) return R::TargetLocked;
+    if (!MoveTree(staging, committed)) { MoveTree(previous, committed); return R::TargetLocked; }
+    stdfs::remove_all(previous, ec);
+    touched_.clear();
+    for (const auto& [path, n] : open_) if (n.second) touched_.insert(path); // still open for writing
+    return kernel::result::Success;
+}
+
 Result HostFileSystem::CreateFile(const std::string& p, u64 size) {
     const auto h = Host(p);
     std::error_code ec;
@@ -102,6 +160,7 @@ Result HostFileSystem::CreateFile(const std::string& p, u64 size) {
     }
     stdfs::resize_file(h, size, ec);
     if (ec) { stdfs::remove(h, ec); return R::NotEnoughFreeSpaceSdCard; }
+    Touch(p);
     return kernel::result::Success;
 }
 
@@ -111,6 +170,7 @@ Result HostFileSystem::DeleteFile(const std::string& p) {
     if (!stdfs::is_regular_file(h, ec)) return R::PathNotFound;
     std::lock_guard<std::mutex> l(m_);
     if (Busy(p)) return R::TargetLocked;
+    touched_.insert(p);
     return stdfs::remove(h, ec) ? kernel::result::Success : R::PathNotFound;
 }
 
@@ -119,6 +179,7 @@ Result HostFileSystem::CreateDirectory(const std::string& p) {
     std::error_code ec;
     if (p == "/" || stdfs::exists(h, ec)) return R::PathAlreadyExists;
     if (Result r = ParentMustBeDir(h); !r.ok()) return r;
+    Touch(p);
     return stdfs::create_directory(h, ec) ? kernel::result::Success : R::PathNotFound;
 }
 
@@ -130,6 +191,7 @@ Result HostFileSystem::DeleteDirectory(const std::string& p, bool recursive) {
     std::lock_guard<std::mutex> l(m_);
     if (Busy(p)) return R::TargetLocked;
     if (!recursive && !stdfs::is_empty(h, ec)) return R::DirectoryNotEmpty;
+    touched_.insert(p);
     stdfs::remove_all(h, ec);
     return ec ? R::PathNotFound : kernel::result::Success;
 }
@@ -140,6 +202,7 @@ Result HostFileSystem::CleanDirectory(const std::string& p) {
     if (!stdfs::is_directory(h, ec)) return R::PathNotFound;
     std::lock_guard<std::mutex> l(m_);
     if (Busy(p)) return R::TargetLocked;
+    touched_.insert(p);
     for (const auto& e : stdfs::directory_iterator(h, ec)) stdfs::remove_all(e.path(), ec);
     return kernel::result::Success;
 }
@@ -154,6 +217,8 @@ Result HostFileSystem::Rename(const std::string& from, const std::string& to, bo
         return R::DirectoryUnobtainable; // into itself
     std::lock_guard<std::mutex> l(m_);
     if (Busy(from)) return R::TargetLocked;
+    touched_.insert(from);
+    touched_.insert(to);
     stdfs::rename(a, b, ec);
     return ec ? R::PathNotFound : kernel::result::Success;
 }

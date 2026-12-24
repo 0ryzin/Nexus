@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -66,9 +67,18 @@ public:
     kernel::Result Acquire(const std::string& path, bool write);
     void Release(const std::string& path, bool write);
 
+    // For save data, where root() is the working copy <dir>/working: makes <dir>/committed the same as it, through <dir>/staging and with
+    // the tree before kept as <dir>/previous until the new one is in place. Files not touched since the last commit (or since the working copy
+    // was made from the committed tree) are the same file on the disk as before (a hard link: nothing writes into these trees), others are copied.
+    // Nothing touched: nothing to do. Another program that has a file open for a moment (Windows: a virus scanner) is waited for.
+    kernel::Result Commit(const std::filesystem::path& dir);
+
 private:
     bool Busy(const std::string& path) const; // the path or anything below it is open
+    void Touch(const std::string& path);
+    bool Touched(const std::string& path) const; // the path or a directory that it is in (m_ held)
     std::filesystem::path root_;
+    std::set<std::string> touched_; // since the last commit
     std::map<std::string, std::pair<u32, u32>> open_; // path -> (readers, writers)
     mutable std::mutex m_;
 };
