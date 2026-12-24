@@ -264,6 +264,25 @@ u64 ShaderCache::Key(const CacheConfig& c, SpirvStage stage, const std::vector<u
     return h.h;
 }
 
+void NoteFlatInputs(CompiledShader& ps) {
+    ps.flat_inputs = false;
+    if (ps.stage != SpirvStage::Fragment) return;
+    ps.flat_inputs = true; // (what cannot be read is taken as having some)
+    if (ps.guest.size() < ShaderHeader::kSize) return;
+    u32 w[ShaderHeader::kSize / 4];
+    std::memcpy(w, ps.guest.data(), sizeof w);
+    ShaderHeader h;
+    if (!ParseShaderHeader(w, h).empty()) return;
+    for (u32 slot = 0; slot < 32; ++slot)
+        if (ps.input_slots >> slot & 1)
+            for (u32 c = 0; c < 4; ++c)
+                if (h.pixel_input_mode[slot][c] == PixelImap::Constant) return;
+    for (u32 slot = 32; slot < kVaryingSlots; ++slot)
+        for (PixelImap m : h.pixel_input_mode[slot])
+            if (m == PixelImap::Constant || (m != PixelImap::Unused && slot < 36 && ps.iface.flat_colors)) return;
+    ps.flat_inputs = false;
+}
+
 std::shared_ptr<const CompiledShader> ShaderCache::Get(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface) {
     const u64 key = Key(config_, stage, guest, iface);
     {
@@ -284,6 +303,7 @@ std::shared_ptr<const CompiledShader> ShaderCache::Get(SpirvStage stage, const s
     const auto from = std::chrono::steady_clock::now();
     auto compiled = std::make_shared<CompiledShader>(CompileGraphics(stage, guest, on_device, config_.denorm));
     compiled->cache_key = key;
+    NoteFlatInputs(*compiled);
     std::lock_guard<std::mutex> l(lock_);
     stats_.compile_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
     entries_.emplace(key, compiled);
@@ -574,6 +594,7 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         auto [lo, hi] = entries_.equal_range(key);
         for (auto it = lo; it != hi; ++it) present |= it->second->guest == e->guest && it->second->stage == e->stage && SameIface(it->second->iface, e->iface);
         e->cache_key = key;
+        NoteFlatInputs(*e);
         if (!present) entries_.emplace(key, std::move(e));
         ++loaded;
     }

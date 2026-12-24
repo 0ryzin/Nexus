@@ -484,6 +484,7 @@ void Session::Run() {
     auto device = gpu::vk::Device::Create(dopt, why);
     if (!device) return Fail("vulkan", "no Vulkan device for the independent engine: " + why);
     auto renderer = std::make_unique<gpu::vk::VulkanRenderer>(*device);
+    renderer->pipeline_cache().background = shown.background_shaders;
     auto presenter = gpu::vk::Presenter::Create(*device, *window_, why);
     if (!presenter) return Fail("vulkan", "cannot present to the game window: " + why);
     presenter->Set({shown.vsync, shown.aspect, shown.filter, shown.antialiasing != 0});
@@ -721,7 +722,7 @@ void Session::Run() {
             if (const std::string e = perf_.Open(S(data / "log" / "independent_performance.txt"), head); !e.empty()) std::fprintf(stderr, "nexus engine: %s\n", e.c_str());
         }
         perf_.NewCounters();
-        perf_now_ = [this, &device, &renderer, shaders = disk->shaders(), base = disk->shaders()->stats()] {
+        perf_now_ = [this, &rt, &device, &renderer, shaders = disk->shaders(), base = disk->shaders()->stats()] {
             PerfLog::Counters c;
             c.gpu_wait_ns = device->wait_ns();
             c.batches = device->batches();
@@ -732,6 +733,10 @@ void Session::Run() {
             const gpu::vk::Pipelines& p = renderer->pipeline_cache();
             c.pipelines = p.made_in_draws();
             c.pipeline_ns = p.made_ns();
+            c.read_bytes = rt.kernel().read_stats().bytes;
+            c.read_ns = rt.kernel().read_stats().ns;
+            c.read_worst_ns = rt.kernel().read_stats().worst_ns;
+            c.left_out = renderer->left_out();
             c.pipeline_worst_ns = p.worst_ns();
             c.video_memory = device->VideoMemoryInUse();
             return c;

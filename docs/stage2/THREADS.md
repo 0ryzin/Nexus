@@ -54,6 +54,9 @@ the next block from outside generated code.
   post, the host's window and input. A core gives it up to run its thread's code, and to sleep. The cores that a call
   wakes are woken after the lock is free. With six host processors or more, a core spins for a moment before it sleeps
   or blocks.
+- **Not under it:** the game's data (`fsp-srv` IStorage reads of 16 KiB and more). `Kernel::ReadSlowly`: the thread that asked waits, one of two host
+  threads reads, decrypts and unpacks, and the pieces (1 MiB) are written to the program's memory under the lock. Only with a host thread per core;
+  the deterministic scheduler reads at once. `IFile` (saves, SD card) still reads under the lock. Test: `guest/load_test.c`.
 - **Coming back.** Guest code runs in slices of 20,000 instructions without the lock. After each, the core looks at
   a few atomics: asked to reschedule, a post, a deadline that is due, the end of the thread's turn (10 ms, when threads of
   the same priority wait). A more urgent thread therefore gets its core after one slice at most.

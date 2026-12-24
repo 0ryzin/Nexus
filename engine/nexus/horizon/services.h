@@ -142,6 +142,7 @@ struct ConsoleSettings {
     u32 antialiasing = 0; // 0 none, 1 FXAA, 2 SMAA (the same as 1 here)
     bool mono = false, muted = false, silent = false; // silent: no sound device wanted
     int device = -1;    // the graphics card: its number in the Vulkan loader's list (app/gpu_select.go), -1 not chosen
+    bool background_shaders = false; // what may be drawn a moment later does not wait for its shaders
     u32 anisotropy = 0; // 0 as the game asks, else at least this for textures with mipmaps
 };
 ConsoleSettings ReadConsoleSettings(const std::string& ini, HostConfig& cfg);

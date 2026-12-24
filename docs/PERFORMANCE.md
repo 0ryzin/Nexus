@@ -586,3 +586,24 @@ With the picture read by the processor in every frame: 30.0 and 28.0 ms before, 
 | gpu wait % | how much of the time the renderer stood still for the graphics card. High: the card is the limit. Near 0: the processor is |
 | draws/frame, programs, pipelines, shaders ms | draws; shader programs translated and pipelines made while playing, and the time that took from the frames |
 | RAM, VRAM MiB | of NEXUS's process (without the page's own processes); VRAM where the driver tells (VK_EXT_memory_budget) |
+
+## Loading in the independent engine (24 Dec 2026)
+
+`guest/load_test.c`: three threads read 48 MiB from RomFS in pieces of 3 MiB while a thread on each core sleeps 1 ms at a time. For this table the
+data went through AES-CTR as a game's does. A virtual machine with 2 cores, other work running; three runs each. Not a game.
+
+| Engine | All read after | Longest time a sleeping thread was away |
+|---|---|---|
+| before (`fde6508`) | 582 to 615 ms | 76 to 114 ms |
+| reads outside of the kernel's lock | 581 to 630 ms | 2 to 11 ms |
+| AES instructions | 45 to 111 ms | 15 to 32 ms |
+| both | 48 to 50 ms | 8 to 16 ms |
+
+Decryption alone: 87 MiB/s before, 1,300 to 2,000 MiB/s now (one core).
+
+## The renderer's processor time (24 Dec 2026)
+
+`gpu_bench 6 600 0` under callgrind, instructions inside `VulkanRenderer::Draw` (3,606 draws, software Vulkan's own part included): 304 million before,
+249 million now. The driver was asked for the properties of a format at every draw, for each vertex attribute and texture (12%), and the pixel
+program's header was read again each time (8%). Largest parts left: descriptor sets (lavapipe's own allocation), memory allocation (about 15%),
+the shader cache's key (4%).

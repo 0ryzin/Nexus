@@ -1203,3 +1203,14 @@ target with exactly that layout is newer than guest memory (`VulkanRenderer::Fin
 the target's image on the device; otherwise it reads and converts guest memory. Screenshots read guest memory,
 which brings the picture back first. Buffer transforms: mirroring (1, 2) and the quarter turn (4), checked with
 `test_vk_present`; the quarter turn always goes through the CPU.
+
+## Pipelines made in the background (24 Dec 2026)
+
+With NEXUS's setting "Compile shaders in the background while playing" (`use_asynchronous_shaders`), a pipeline that is not there is made by helper
+threads (a third of the processor's threads, 1 to 6) and the draw is left out until it is ready. Only draws that a game repeats with every picture may be
+left out: a depth test, a colour target, more than six vertices, no writes to memory, no transform feedback. That a draw with a depth test belongs to the
+scene, and a small one may be the only one, is the rule of thumb that yuzu and its descendants use; the code is NEXUS's own. The renderer waits a millisecond
+for what the driver's cache has. Known limit: a scene that is drawn once into a texture and kept (a portrait, a reflection) can lack a piece;
+turning the setting off avoids it. The translation of the shader itself still happens at the draw.
+
+Test: `test_vk_renderer` ("a pipeline made in the background"). `independent_performance.txt` counts the draws left out.

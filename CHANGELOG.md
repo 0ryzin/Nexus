@@ -10,6 +10,11 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
   changing the engine, games do not start until NEXUS has been closed and opened again; before, they ran on the old engine without a word.
 - **Games that open several connections to the file system** no longer stop on NEXUS's own engine (*Final Fantasy Resonance* stopped there; not
   tried again yet).
+- **Loading no longer stops the game on NEXUS's own engine.** Reads ran inside the lock that every processor core of the console needs, and the data
+  was decrypted without the processor's AES instructions. 48 MiB of encrypted data: 600 ms before, 50 ms now; other threads were held up for 76 to
+  114 ms, now 8 to 16 ms (a test program, 2 cores).
+- **NEXUS's own engine follows "Compile shaders in the background while playing"**: a piece of the scene appears a moment later instead of stopping
+  the picture. What is drawn only once still waits. Not yet measured with a game.
 - **A game that stops on NEXUS's own engine leaves a trail** of what it asked for, beside its report (`Engine/independent/reports`).
 - **Games that ask how often and how long they were played get an answer on NEXUS's own engine**; one way of asking stopped the game
   before, the other always said "never". It counts what is played on that engine from now on. Checked with test programs only.

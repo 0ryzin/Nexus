@@ -357,6 +357,10 @@ public:
             if (off < 0) { c.result = R::InvalidOffset; return kOk; }
             if (static_cast<u64>(off) > s_->Size() || size > s_->Size() - static_cast<u64>(off)) { c.result = R::OutOfRange; return kOk; }
             if (c.request.b.empty() || c.request.b[0].size < size) return c.Gap("IStorage::Read: output buffer smaller than the read");
+            if (size >= 0x4000 && c.kernel.core_threads()) {
+                c.slow = {[s = s_, off](u64 at, void* to, size_t n) { return s->Read(static_cast<u64>(off) + at, to, n); }, c.request.b[0].address, size, "IStorage::Read: content unreadable (decryption or I/O)"};
+                return kOk;
+            }
             std::vector<u8> buf(static_cast<size_t>(size));
             if (size && !s_->Read(static_cast<u64>(off), buf.data(), buf.size())) return c.Gap("IStorage::Read: content unreadable (decryption or I/O)");
             size_t written = 0;

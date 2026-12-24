@@ -5,6 +5,13 @@
 
 #include <cstring>
 
+#include "common/host_cpu.h"
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace nexus {
 
 namespace {
@@ -91,6 +98,10 @@ void Aes128::DecryptBlock(const u8* in, u8* out) const {
 void Aes128::EcbEncrypt(std::span<const u8> in, u8* out) const { for (size_t i = 0; i + 16 <= in.size(); i += 16) EncryptBlock(in.data() + i, out + i); }
 void Aes128::EcbDecrypt(std::span<const u8> in, u8* out) const { for (size_t i = 0; i + 16 <= in.size(); i += 16) DecryptBlock(in.data() + i, out + i); }
 
+namespace {
+inline u64 BigEndian(u64 v) { return __builtin_bswap64(v); } // (of a little-endian host, and back)
+} // namespace
+
 std::array<u8, 16> CtrAdd(std::array<u8, 16> ctr, u64 blocks) {
     unsigned carry = 0;
     for (int i = 15; i >= 0; --i) {
@@ -102,7 +113,7 @@ std::array<u8, 16> CtrAdd(std::array<u8, 16> ctr, u64 blocks) {
     return ctr;
 }
 
-void AesCtrXor(const Aes128& aes, const std::array<u8, 16>& iv, u8* data, size_t n, size_t offset_in_block) {
+void AesCtrXorPlain(const Aes128& aes, const std::array<u8, 16>& iv, u8* data, size_t n, size_t offset_in_block) {
     std::array<u8, 16> ctr = iv;
     u8 ks[16];
     size_t i = 0, k = offset_in_block;
@@ -115,6 +126,73 @@ void AesCtrXor(const Aes128& aes, const std::array<u8, 16>& iv, u8* data, size_t
             k = 0;
         }
     }
+}
+
+// Whole blocks with the processor's AES instructions, eight at a time (each takes a few cycles to come out, and one
+// can go in every cycle). The counter is two words, the low one adding to the high one.
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("aes,sse4.1")))
+#endif
+static void CtrBlocks(const u8* rk, u64 hi, u64 lo, u8* data, size_t blocks) {
+    __m128i k[11];
+    for (int r = 0; r < 11; ++r) k[r] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rk + 16 * r));
+    while (blocks) {
+        const size_t n = blocks < 8 ? blocks : 8;
+        __m128i s[8];
+        for (size_t i = 0; i < n; ++i) {
+            s[i] = _mm_xor_si128(_mm_set_epi64x(static_cast<long long>(BigEndian(lo)), static_cast<long long>(BigEndian(hi))), k[0]);
+            if (!++lo) ++hi;
+        }
+        for (int r = 1; r < 10; ++r) for (size_t i = 0; i < n; ++i) s[i] = _mm_aesenc_si128(s[i], k[r]);
+        for (size_t i = 0; i < n; ++i) {
+            __m128i* const d = reinterpret_cast<__m128i*>(data + 16 * i);
+            _mm_storeu_si128(d, _mm_xor_si128(_mm_loadu_si128(d), _mm_aesenclast_si128(s[i], k[10])));
+        }
+        data += 16 * n;
+        blocks -= n;
+    }
+}
+#elif defined(__aarch64__)
+#if defined(__clang__)
+__attribute__((target("aes")))
+#else
+__attribute__((target("+crypto")))
+#endif
+static void CtrBlocks(const u8* rk, u64 hi, u64 lo, u8* data, size_t blocks) {
+    uint8x16_t k[11];
+    for (int r = 0; r < 11; ++r) k[r] = vld1q_u8(rk + 16 * r);
+    while (blocks) {
+        const size_t n = blocks < 8 ? blocks : 8;
+        uint8x16_t s[8];
+        for (size_t i = 0; i < n; ++i) {
+            const u64 c[2] = {BigEndian(hi), BigEndian(lo)};
+            s[i] = vreinterpretq_u8_u64(vld1q_u64(c));
+            if (!++lo) ++hi;
+        }
+        for (int r = 0; r < 9; ++r) for (size_t i = 0; i < n; ++i) s[i] = vaesmcq_u8(vaeseq_u8(s[i], k[r]));
+        for (size_t i = 0; i < n; ++i) vst1q_u8(data + 16 * i, veorq_u8(vld1q_u8(data + 16 * i), veorq_u8(vaeseq_u8(s[i], k[9]), k[10])));
+        data += 16 * n;
+        blocks -= n;
+    }
+}
+#endif
+
+void AesCtrXor(const Aes128& aes, const std::array<u8, 16>& iv, u8* data, size_t n, size_t offset_in_block) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__)
+    if (n >= 64 && HostHasAes()) {
+        const size_t head = offset_in_block ? 16 - offset_in_block : 0, blocks = (n - head) / 16, tail = n - head - blocks * 16;
+        if (head) AesCtrXorPlain(aes, iv, data, head, offset_in_block);
+        const std::array<u8, 16> first = CtrAdd(iv, head ? 1 : 0);
+        u64 hi, lo;
+        std::memcpy(&hi, first.data(), 8);
+        std::memcpy(&lo, first.data() + 8, 8);
+        CtrBlocks(aes.round_keys(), BigEndian(hi), BigEndian(lo), data + head, blocks);
+        if (tail) AesCtrXorPlain(aes, CtrAdd(first, blocks), data + head + blocks * 16, tail);
+        return;
+    }
+#endif
+    AesCtrXorPlain(aes, iv, data, n, offset_in_block);
 }
 
 namespace {

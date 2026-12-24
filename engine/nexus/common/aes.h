@@ -20,6 +20,8 @@ public:
     void EcbEncrypt(std::span<const u8> in, u8* out) const; // whole blocks
     void EcbDecrypt(std::span<const u8> in, u8* out) const;
 
+    const u8* round_keys() const { return rk_[0]; } // 11 of 16 bytes
+
 private:
     u8 rk_[11][16];
 };
@@ -27,6 +29,7 @@ private:
 // CTR: data[i] ^= E(counter + i/16); `iv` is the counter for the block at offset 0 of `data`, which
 // may start inside a block (`offset_in_block`).
 void AesCtrXor(const Aes128& aes, const std::array<u8, 16>& iv, u8* data, size_t n, size_t offset_in_block = 0);
+void AesCtrXorPlain(const Aes128& aes, const std::array<u8, 16>& iv, u8* data, size_t n, size_t offset_in_block = 0); // the same without the processor's AES instructions
 // Adds a block count to a 128-bit big-endian counter.
 std::array<u8, 16> CtrAdd(std::array<u8, 16> ctr, u64 blocks);
 

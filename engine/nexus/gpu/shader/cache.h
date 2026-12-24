@@ -64,8 +64,12 @@ struct CompiledShader {
     std::string global_unresolved;
     bool global_writes = false;
     bool Ok() const { return error.empty(); }
+    bool flat_inputs = false; // a pixel program reads an input flat (NoteFlatInputs)
     u64 cache_key = 0; // ShaderCache::Key of it (0: not from a cache)
 };
+
+// Sets flat_inputs, from the header's interpolation modes and iface.flat_colors.
+void NoteFlatInputs(CompiledShader& ps);
 
 struct CacheConfig {
     u32 compiler_version = kShaderCompilerVersion;

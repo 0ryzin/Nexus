@@ -28,7 +28,7 @@ enum class ThreadState : u8 {
 constexpr u64 kTlsSize = 0x200;
 constexpr u64 kIpcBufferSize = 0x100;
 
-enum class WaitKind : u8 { None, Sync, Sleep, Mutex, CondVar, Address };
+enum class WaitKind : u8 { None, Sync, Sleep, Mutex, CondVar, Address, Data /* Kernel::ReadSlowly */ };
 
 class Thread final : public SyncObject {
 public:

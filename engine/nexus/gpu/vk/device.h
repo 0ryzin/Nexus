@@ -8,6 +8,7 @@
 #include <atomic>
 #include <mutex>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -107,6 +108,8 @@ public:
     std::mutex& queue_lock() { return queue_lock_; } // for use of the queue outside this class
     u32 queue_family() const { return family_; }
     const Capabilities& caps() const { return caps_; }
+    // vkGetPhysicalDeviceFormatProperties, asked once: draws look at it for every attribute and texture.
+    const VkFormatProperties& FormatProperties(VkFormat f) const;
 
     // Memory type with all of `want` among `bits`, or ~0u.
     u32 MemoryType(u32 bits, VkMemoryPropertyFlags want) const;
@@ -217,6 +220,9 @@ public:
     static constexpr u32 kMaxBatch = 2048;    // operations in one batch at most
 
 private:
+    std::vector<VkFormatProperties> formats_; // of the core formats, by number
+    mutable std::mutex more_formats_lock_;
+    mutable std::map<VkFormat, VkFormatProperties> more_formats_;
     Device() = default;
     // A batch on its way through the device.
     struct Slot {

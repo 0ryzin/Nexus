@@ -16,6 +16,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include "gpu/gpu.h"
@@ -3684,6 +3685,51 @@ int main(int argc, char** argv) {
                 if (p[3] != 255) ++bad;
             }
         CHECK(bad == 0, "tessellation, spacing %u: %d pixels differ", spacing, bad);
+    }
+    // Pipelines made by other threads: a piece of the scene is not there or there in full, never something else; a draw
+    // that may be the only one waits, also for a pipeline that is being made.
+    for (u32 way = 0; way < 3; ++way) {
+        vk::VulkanRenderer own(*dev);
+        own.pipeline_cache().background = true;
+        Rig r(&own);
+        r.Setup(colours, way * 0.25f);
+        r.Target(0xD5, true, kW * 4);
+        r.Depth(0x0A, kDepth);
+        r.Inc(0x12CC, {way == 2 ? 0u : 1u});
+        r.Inc(0x130C, {0x207}); // always
+        const std::vector<u8> before(kW * kH * 4, 0x5A);
+        r.Put(kTarget, before.data(), before.size());
+        const auto draw = [&](u32 vertices) { r.Inc(0x1618, {4}); r.Inc(0xD74, {0}); r.Inc(0xD78, {vertices}); r.Inc(0x1614, {0}); CHECK(r.Submit(gap) , "a draw with pipelines made in the background: %s", gap.c_str()); };
+        const auto picture = [&] { // 0 untouched, 1 drawn, 2 neither
+            std::vector<u8> px(before.size());
+            r.Get(kTarget, px.data(), px.size());
+            if (px == before) return 0;
+            for (u32 y = 0; y < kH; ++y)
+                for (u32 x = 0; x < kW; ++x) {
+                    float e[3];
+                    Expected(colours, x, y, e);
+                    for (int k = 0; k < 3; ++k) if (std::fabs(px[(y * kW + x) * 4 + k] - e[k] * 255.0f) > 1.01f) return 2;
+                }
+            return 1;
+        };
+        if (way == 0) { // the same piece in every picture: there after a while
+            u32 pictures = 0;
+            int seen = 0;
+            for (; pictures < 5000 && !seen; ++pictures) {
+                const u64 out = own.left_out();
+                draw(9); // (the last six vertices are nowhere)
+                seen = picture();
+                CHECK(seen == (own.left_out() == out ? 1 : 0), "picture %u: %d", pictures, seen);
+                if (!seen) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            CHECK(seen == 1 && own.pipelines() == 1 && !own.pipeline_cache().waiting(), "the scene is complete after %u pictures", pictures);
+            std::printf("a pipeline made in the background: there with picture %u\n", pictures);
+        } else { // 1: a small draw right after a piece that was left out, with the same pipeline; 2: no depth test
+            if (way == 1) draw(9);
+            const u64 out = own.left_out();
+            draw(way == 1 ? 3 : 9);
+            CHECK(picture() == 1 && own.left_out() == out, "a draw that cannot wait is drawn (%u)", way);
+        }
     }
     if (g_shaders) {
         const size_t made = renderer.pipeline_cache().made_in_draws();

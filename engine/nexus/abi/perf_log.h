@@ -22,7 +22,8 @@ public:
         u64 gpu_wait_ns = 0;              // the renderer waited for the graphics device
         u64 batches = 0, draws = 0;
         u64 programs = 0, program_ns = 0; // shader programs translated while playing
-        u64 pipelines = 0, pipeline_ns = 0, pipeline_worst_ns = 0; // pipelines made while playing
+        u64 pipelines = 0, pipeline_ns = 0, pipeline_worst_ns = 0, left_out = 0; // (draws left out while theirs was made); pipelines made while playing
+        u64 read_bytes = 0, read_ns = 0, read_worst_ns = 0; // the game's data; the time is what its threads waited
         u64 video_memory = 0;             // bytes of video memory this process has (now)
     };
     struct Line { double seconds = 0, fps = 0, low1 = 0, worst_ms = 0, cpu = 0, wait = 0; u64 frames = 0, slow = 0, programs = 0, pipelines = 0, memory = 0, video = 0; double shader_ms = 0; };

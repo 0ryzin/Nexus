@@ -40,7 +40,7 @@ def look(y=0.8): # a point of the NEXUS window away from the game's black square
 
 async def main():
     global proc
-    folder(D, ENGINE, GAME)
+    folder(D, ENGINE, GAME, production=True)
     H.configure(BIN, D)
     proc, _ = H.start()
     try:
@@ -60,12 +60,14 @@ async def main():
         key = next(g["key"] for g in games if "Colour" in g["title"] and g["kind"] != "update")
         profile = H.api("/api/profiles")[0]["id"]
         H.api("/api/launch", {"key": key, "profileId": profile, "force": True}, timeout=60)
+        if SHOTS: await asyncio.sleep(0.25); shot("native-loading")
         ok = await until(lambda: look() == BLUE, 40)
         await asyncio.sleep(0.5)
         shot("native-game")
         st = state()
         check(ok and st.get("embedded") and st.get("phase") == "playing", f"the game's picture is in it ({look()}, embedded {st.get('embedded')}, {st.get('phase')})")
         check(big() == [win], f"and there is no other window {[size(w) for w in big()]}")
+        check(st.get("independent") and st.get("engineName", "").startswith("Independent NEXUS engine "), f"NEXUS says which engine runs it ({st.get('engineName')})")
         ini = open(D + "/System/Engine/config/session.ini").read()
         code = next(l.split("code:")[1].split(",")[0] for l in ini.splitlines() if l.startswith("player_0_button_a=") and "code:" in l)
         a = ({str(4 + i): chr(97 + i) for i in range(26)} | {"40": "Return", "51": "semicolon", "44": "space"})[code]
@@ -88,17 +90,20 @@ async def main():
             print("  seen:", *dict.fromkeys(seen))
             return False
         check(await turns(), "the mouse turns the camera")
-        check(not mouse_free(), "the game holds the mouse")
+        check(not mouse_free(), f"the game holds the mouse {mouse_state()}")
         check(await until(lambda: look() == BLUE), "and the camera stops with it")
         leave()
         check(await until(mouse_free), "another program in front: the mouse is free")
         focus(win)
-        check(await until(lambda: not mouse_free()), "NEXUS in front again: the game takes it back")
+        check(await until(lambda: not mouse_free()), f"NEXUS in front again: the game takes it back {mouse_state()}")
         check(await turns(), "and it turns the camera again")
         left_closed()
         await until(lambda: look() == BLUE)
         await asyncio.sleep(1)
         heard = tone()
+        for _ in range(8): # (a slow computer has gaps in the sound)
+            if heard[0] > 500 and abs(heard[1] - 1000) < 60: break
+            await asyncio.sleep(1); heard = tone()
         check(heard[0] > 500 and abs(heard[1] - 1000) < 60, f"the game is heard: {heard[1]} Hz, loudest {heard[0]}")
         pad()
         check(await until(lambda: any(p["connected"] for p in H.api("/api/controllers")["pads"])), "a controller is plugged in")
@@ -120,6 +125,10 @@ async def main():
         H.api("/api/emulator/stop", {"force": False})
         check(await until(lambda: not state().get("running"), 15) and await until(lambda: look() != BLUE), "closed: NEXUS is back")
         check(proc.poll() is None and big() == [win], "in the same window")
+        H.api("/api/settings", {"emulator": {"independentEngine": False}})
+        try: H.api("/api/launch", {"key": key, "profileId": profile, "force": True}, timeout=60); why = "it started"
+        except Exception as e: why = str(e) + (e.read().decode() if hasattr(e, "read") else "")
+        check("Close and open NEXUS again" in why and not state().get("running"), f"the other engine chosen: no game starts on this one ({why[:160]})")
         await asyncio.sleep(1); shot("native-after")
     finally:
         if fails: print(logs(D))

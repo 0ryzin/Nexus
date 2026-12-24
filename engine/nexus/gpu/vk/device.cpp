@@ -316,6 +316,8 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
         if (!d->feedback_.bind || !d->feedback_.begin || !d->feedback_.end) c.transform_feedback = false;
     }
     f.vkGetPhysicalDeviceMemoryProperties(d->phys_, &d->memory_);
+    d->formats_.resize(VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1);
+    for (size_t k = 0; k < d->formats_.size(); ++k) f.vkGetPhysicalDeviceFormatProperties(d->phys_, static_cast<VkFormat>(k), &d->formats_[k]);
 
     VkCommandPoolCreateInfo cp{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     cp.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -335,6 +337,14 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     }
     if (!d->UsePipelineCache({}, why)) return nullptr;
     return d;
+}
+
+const VkFormatProperties& Device::FormatProperties(VkFormat v) const {
+    if (static_cast<size_t>(v) < formats_.size()) return formats_[static_cast<size_t>(v)];
+    std::lock_guard<std::mutex> l(more_formats_lock_);
+    const auto [it, fresh] = more_formats_.try_emplace(v);
+    if (fresh) f_.vkGetPhysicalDeviceFormatProperties(phys_, v, &it->second);
+    return it->second;
 }
 
 Device::~Device() {

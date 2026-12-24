@@ -42,6 +42,22 @@ result.
 | am library applets | keyboard, error, player select, controller support, web pages, amiibo settings, Mii editor | test_services.c |
 | `time:u` / `time:a` / `time:s` | 0-5, 20 (the shared memory games read the clocks from), 50, 51, 100-102, 200, 201, 300, 400, 401, 500, 501; ISystemClock 0-4; ISteadyClock 0, 2, 100-102, 200; ITimeZoneService 0-5, 100, 101, 201, 202: zones from the user's firmware or the system's database, the computer's own zone by default | test_boot.c, `time_zone` (16 zones against the C library, 1920 to 2099) |
 
+## Status (24 Dec 2026)
+
+**No service has been confirmed with a commercial game.** The only one tried that the engine is made for (Final Fantasy Resonance) stopped at `fsp-srv`
+(docs/COMPATIBILITY.md). "Full" means: every command that ordinary games are known to use answers as documented, checked with NEXUS's own
+programs, libnx's and devkitPro's examples. It does not say that a game works.
+
+| State | Services |
+|---|---|
+| **Full** | `sm:`, `csrng`, `fsp-srv` as games use it, `apm`, `lm`, `pl:u/s`, `ldr:ro`, `ro:1`, `mm:u`, `audout:u`, `time:u/a/s`, `aoc:u`, `vi:m/s/u`, `appletOE`'s application side, `acc:u0/u1` without a linked account, `mii:e/u`, `hwopus` but SetContext, `ectx:*`, `psm`, `ts`, `arp:r` |
+| **Partial** | `hid` (see its section; nothing on the Joy-Con's rail), `audren:u` (no manual rendering), `nvdrv` (no JPEG unit; H.264 and VP9 only), `set` (no keyboard tables), `set:sys` (what games ask), `caps:*` (pictures are written, lists are empty), `pdm:qry` (totals, no single events), `jit:u`, library applets (keyboard, error, player choice, controllers, web page, Mii editor; others are gaps) |
+| **There, but answers that there is nothing** | network (`nifm`, `bsd`, `sfdnsres`, `nsd`, `ssl`: airplane mode), `friend`, `prepo`, `bcat`, `ldn:u`, `pctl`, `npns:u`, `ngct:u`, `ngc:u`, `nfc`, `nfp` (no reader), `irs`, `hidbus`, `audin:u`, `btm:u`, `notif:a`, `erpt:c` |
+| **Missing** | `ns:*`, `lp2p:*`, `ec`, `/dev/nvhost-nvjpg`; system calls for a program's own ports and sessions (0x40 to 0x44, 0x70 to 0x72) and 0x23; everything of the Switch 2 (`nx2:*`) |
+
+Known limitations of all: 32-bit games run on an interpreter; timing is the host's; and see each section. When a game asks for something that is missing, it
+stops with its name, or goes on with an error if the user chose so; both are in `independent/reports`.
+
 ## Start-up services (am, apm, set, lm, acc)
 
 **What they return.** NEXUS's configured console state (`HostConfig`):

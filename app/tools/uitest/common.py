@@ -9,7 +9,7 @@ async def until(f, s=10):
         if f(): return True
         await asyncio.sleep(0.05)
     return bool(f())
-def folder(D, ENGINE, GAME):
+def folder(D, ENGINE, GAME, production=False):
     """A NEXUS folder with only the independent engine, and a game folder with the guest program."""
     os.makedirs(D, exist_ok=True)
     open(D + "/portable.txt", "w").close()
@@ -19,6 +19,9 @@ def folder(D, ENGINE, GAME):
     shutil.copy(ENGINE, e + "/" + lib)
     sha = hashlib.sha256(open(ENGINE, "rb").read()).hexdigest()
     json.dump({"version": "0.1.0-test", "api": 2, "files": {lib: sha}}, open(e + "/engine.json", "w"))
+    if production: # stands in for the other engine: there, but never loaded
+        shutil.copy(ENGINE, D + "/Engine/" + lib)
+        json.dump({"version": "0.8.0-test", "api": 2, "files": {lib: sha}}, open(D + "/Engine/engine.json", "w"))
     games = os.path.abspath(D + "/Games")
     os.makedirs(games, exist_ok=True)
     if os.path.basename(GAME) == "main.nso": # with its main.npdm: a game's ExeFS folder

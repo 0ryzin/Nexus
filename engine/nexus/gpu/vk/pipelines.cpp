@@ -71,6 +71,10 @@ bool GraphicsState::Read(const std::vector<u32>& w) {
 }
 
 Pipelines::~Pipelines() {
+    { std::lock_guard<std::mutex> l(m_); stop_ = true; jobs_.clear(); }
+    work_.notify_all();
+    for (std::thread& t : threads_) t.join();
+    for (auto& [k, j] : pending_) Destroy(j->made);
     for (auto& [k, p] : graphics_) Destroy(p);
     for (auto& [k, p] : compute_) Destroy(p);
     for (auto& [k, p] : passes_) dev_.fn().vkDestroyRenderPass(dev_.device(), p, nullptr);
@@ -280,15 +284,78 @@ void Pipelines::Note(const GraphicsState* s, const std::vector<ShaderPtr>& shade
     list->Add(std::move(r));
 }
 
-const Pipeline* Pipelines::Graphics(const GraphicsState& s, const std::vector<ShaderPtr>& shaders, std::string& why) {
+void Pipelines::Help() {
+    std::unique_lock<std::mutex> l(m_);
+    for (;;) {
+        work_.wait(l, [&] { return stop_ || !jobs_.empty(); });
+        if (stop_) return;
+        const std::shared_ptr<Job> j = std::move(jobs_.front());
+        jobs_.pop_front();
+        l.unlock();
+        Pipeline p;
+        std::string why = Make(&j->state, j->shaders, j->pass, p);
+        l.lock();
+        j->made = p;
+        j->why = std::move(why);
+        j->done = true;
+        finished_.notify_all();
+    }
+}
+// A finished one goes to the others.
+const Pipeline* Pipelines::Take(std::map<std::vector<u32>, std::shared_ptr<Job>>::iterator at, std::string& why) {
+    const std::shared_ptr<Job> j = at->second;
+    std::vector<u32> key = at->first;
+    pending_.erase(at);
+    if (!j->why.empty()) { why = j->why; return nullptr; }
+    keep_.insert(keep_.end(), j->shaders.begin(), j->shaders.end());
+    const Pipeline* p = &graphics_.emplace(std::move(key), j->made).first->second;
+    Note(&j->state, j->shaders);
+    return p;
+}
+
+const Pipeline* Pipelines::Graphics(const GraphicsState& s, const std::vector<ShaderPtr>& shaders, std::string& why, bool* later) {
     std::vector<u32> key = KeyOf(s, shaders);
     if (last_ && key == last_key_) return last_; // (most draws are like the one before)
     auto it = graphics_.find(key);
     if (it == graphics_.end()) {
         const VkRenderPass pass = RenderPass(s.targets, why);
         if (!pass) return nullptr;
-        Pipeline p;
         const auto from = clock::now();
+        auto job = pending_.find(key);
+        if (job == pending_.end() && background && later) {
+            if (threads_.empty()) {
+                const unsigned n = helpers ? helpers : std::clamp(std::thread::hardware_concurrency() / 3, 1u, 6u);
+                for (unsigned k = 0; k < n; ++k) threads_.emplace_back([this] { Help(); });
+            }
+            auto j = std::make_shared<Job>();
+            j->state = s;
+            j->shaders = shaders;
+            j->pass = pass;
+            job = pending_.emplace(key, j).first;
+            std::unique_lock<std::mutex> l(m_);
+            jobs_.push_back(j);
+            work_.notify_one();
+            finished_.wait_for(l, std::chrono::milliseconds(1), [&] { return j->done; }); // (from the driver's cache it is there at once)
+            l.unlock();
+            Made(from);
+        }
+        if (job != pending_.end()) {
+            Job& j = *job->second;
+            {
+                std::unique_lock<std::mutex> l(m_);
+                if (!j.done && later) { *later = true; return nullptr; }
+                if (!j.done) { // a draw that cannot do without: its turn comes first
+                    if (const auto q = std::find(jobs_.begin(), jobs_.end(), job->second); q != jobs_.end()) { auto me = std::move(*q); jobs_.erase(q); jobs_.push_front(std::move(me)); }
+                    finished_.wait(l, [&] { return j.done; });
+                    Made(from, false);
+                }
+            }
+            const Pipeline* const p = Take(job, why);
+            if (!p) return nullptr;
+            last_key_ = std::move(key);
+            return last_ = p;
+        }
+        Pipeline p;
         if (why = Make(&s, shaders, pass, p); !why.empty()) return nullptr;
         Made(from);
         keep_.insert(keep_.end(), shaders.begin(), shaders.end());

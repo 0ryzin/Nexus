@@ -33,6 +33,12 @@ Both stopped within five seconds; two unrelated causes.
 - **What the next stop leaves behind:** `Engine/independent/reports/<title id>.trail.txt`: the last requests with their results, where modules
   were loaded, and where every thread was. `svcBreak`'s message has the result code the game gave up with and the callers.
 
+### The Windows window test and the mouse (CI, 24 Dec 2026)
+
+`fde6508`: "the game holds the mouse" failed on Windows while "the mouse turns the camera", before and after another program was in front, passed.
+The test took "confined to less than the screen" for "held"; a NEXUS window that fills the runner's screen confines the cursor to
+all of it. The test now also asks whether the cursor is hidden, and says what it found.
+
 ### Which engine ran was not said, and could be the wrong one (NEXUS, 24 Dec 2026)
 
 - **Seen:** the user measured the production engine for an hour believing it was the independent one. The setting takes effect when NEXUS starts

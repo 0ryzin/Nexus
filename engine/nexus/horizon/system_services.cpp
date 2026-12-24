@@ -287,6 +287,7 @@ ConsoleSettings ReadConsoleSettings(const std::string& ini, HostConfig& cfg) {
     s.muted = number("[Audio]/audio_muted", 1, 0) != 0;
     s.silent = number("[Audio]/output_engine", 100, 0) == 3;
     static constexpr u32 kAnisotropy[6] = {0, 0, 2, 4, 8, 16};
+    s.background_shaders = number("[Renderer]/use_asynchronous_shaders", 1, 0) != 0;
     s.anisotropy = kAnisotropy[number("[Renderer]/max_anisotropy", 5, 0)];
     return s;
 }

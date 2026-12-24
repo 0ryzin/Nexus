@@ -104,7 +104,7 @@ std::string Presenter::Init() {
     support_(dev_.physical(), dev_.queue_family(), surface_, &ok);
     if (!ok) return "the Vulkan device's queue cannot present to this window";
     VkFormatProperties fp{};
-    f.vkGetPhysicalDeviceFormatProperties(dev_.physical(), VK_FORMAT_R8G8B8A8_UNORM, &fp);
+    fp = dev_.FormatProperties(VK_FORMAT_R8G8B8A8_UNORM);
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) return "the Vulkan device cannot blit from RGBA8 images";
     linear_ = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
     const VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
@@ -127,7 +127,7 @@ std::string Presenter::CreateSwapchain() {
         if (s.format == VK_FORMAT_B8G8R8A8_UNORM || s.format == VK_FORMAT_R8G8B8A8_UNORM) { format_ = s.format; space = s.colorSpace; break; }
     if (format_ == VK_FORMAT_UNDEFINED) return "the window offers no 8-bit UNORM swapchain format";
     VkFormatProperties fp{};
-    f.vkGetPhysicalDeviceFormatProperties(dev_.physical(), format_, &fp);
+    fp = dev_.FormatProperties(format_);
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) return "the Vulkan device cannot blit to the swapchain format";
     u32 ww = 0, wh = 0;
     window_.Size(ww, wh);

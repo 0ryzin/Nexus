@@ -59,6 +59,21 @@ void AesVectors() {
     CHECK(Hex(z.data(), 100) == "c12057a4f1139777037687fd76a5b04cef87578017727447e6512a3f44af11ba1cb9739c751fdd151066c667554a41eb2485541bb214103b3adbc2355dc843d59ef4455a3d42ca461a4825759f1ebd75a7f66a35eff13f2fd21006eb656ae1ff5ad9104a",
           "CTR with a 64-bit carry");
     std::vector<u8> part(100, 0);
+    { // the processor's AES instructions against the plain code: any place, any length, a counter that carries
+        std::array<u8, 16> at{};
+        for (int i = 6; i < 16; ++i) at[i] = 0xFF;
+        at[15] = 0xF3;
+        bool same = true;
+        for (size_t offset : {0, 1, 7, 15}) for (size_t n : {0, 1, 15, 16, 63, 64, 65, 127, 128, 129, 143, 1000, 4096, 5003}) {
+            std::vector<u8> a(n), b;
+            for (size_t i = 0; i < n; ++i) a[i] = static_cast<u8>(i * 7 + n);
+            b = a;
+            AesCtrXor(k2, at, a.data(), n, offset);
+            AesCtrXorPlain(k2, at, b.data(), n, offset);
+            same &= a == b;
+        }
+        CHECK(same, "AES-CTR with and without the processor's instructions");
+    }
     AesCtrXor(k2, CtrAdd(iv, 2), part.data() + 37, 63, 5); // bytes 37.. are block 2 offset 5
     CHECK(!std::memcmp(part.data() + 37, z.data() + 37, 63), "CTR from an offset inside a block");
     // IEEE 1619 XTS-AES-128 vectors 1 and 2 (standard little-endian tweak)

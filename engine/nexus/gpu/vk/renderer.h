@@ -67,6 +67,7 @@ public:
     u64 batches() const { return dev_.batches(); }
 
     u64 draws() const { return draws_; }
+    u64 left_out() const { return left_out_; } // draws that did not wait for their pipeline (Pipelines::background)
     u64 clears() const { return clears_; }
     u64 dispatches() const { return dispatches_; }
     size_t pipelines() const { return pipelines_.size(); }
@@ -100,7 +101,7 @@ private:
     std::map<std::vector<u32>, VkSampler> samplers_; // by TSC words and image type
     static std::vector<u32> TargetsOf(const SurfaceSet& s); // GraphicsState::targets
     int face_pass_ = 0; // a draw whose two sides are filled in different ways: 1 its front faces, 2 its back faces
-    u64 blits_ = 0, draws_ = 0, clears_ = 0, dispatches_ = 0;
+    u64 blits_ = 0, draws_ = 0, left_out_ = 0, clears_ = 0, dispatches_ = 0;
 };
 
 } // namespace nexus::gpu::vk

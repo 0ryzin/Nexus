@@ -84,8 +84,8 @@ void PerfLog::Close() {
     std::fprintf(file_, "\nplayed %.0f s, %zu frames, %.1f fps, 1%% low %.1f fps; a frame: median %.1f ms, slowest %.1f ms, over 50 ms %lld times\n", played_, all_.size(), total > 0 ? static_cast<double>(all_.size()) * 1000 / total : 0,
                  Low1(all_), sorted.empty() ? 0.0 : static_cast<double>(sorted[sorted.size() / 2]), sorted.empty() ? 0.0 : static_cast<double>(sorted.back()),
                  static_cast<long long>(sorted.end() - std::upper_bound(sorted.begin(), sorted.end(), 50.0f)));
-    std::fprintf(file_, "made while playing: %llu programs in %.0f ms, %llu pipelines in %.0f ms (the slowest %.0f ms)\nRAM: %.0f MiB at the start, %.0f MiB at most; VRAM: %.0f MiB at most\n",
-                 static_cast<unsigned long long>(latest_.programs), Ms(latest_.program_ns), static_cast<unsigned long long>(latest_.pipelines), Ms(latest_.pipeline_ns), Ms(latest_.pipeline_worst_ns),
+    std::fprintf(file_, "made while playing: %llu programs in %.0f ms, %llu pipelines in %.0f ms (the slowest %.0f ms), %llu draws left out meanwhile\nread: %.0f MiB of the game's data, for which its threads waited %.0f ms (the longest %.0f ms)\nRAM: %.0f MiB at the start, %.0f MiB at most; VRAM: %.0f MiB at most\n",
+                 static_cast<unsigned long long>(latest_.programs), Ms(latest_.program_ns), static_cast<unsigned long long>(latest_.pipelines), Ms(latest_.pipeline_ns), Ms(latest_.pipeline_worst_ns), static_cast<unsigned long long>(latest_.left_out), static_cast<double>(latest_.read_bytes) / kMiB, Ms(latest_.read_ns), Ms(latest_.read_worst_ns),
                  static_cast<double>(first_memory_) / kMiB, static_cast<double>(most_memory_) / kMiB, static_cast<double>(most_video_) / kMiB);
     std::fclose(file_);
     file_ = nullptr;

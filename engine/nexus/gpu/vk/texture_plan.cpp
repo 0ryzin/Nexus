@@ -153,7 +153,7 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, sha
         if (u32 bytes = 0; h.type != TicType::D1Buffer && !h.multi_sample_count)
             if (const VkFormat other = OddFormat(out.format, bytes); other != VK_FORMAT_UNDEFINED) {
                 VkFormatProperties fp{};
-                dev.fn().vkGetPhysicalDeviceFormatProperties(dev.physical(), out.format, &fp);
+                fp = dev.FormatProperties(out.format);
                 constexpr VkFormatFeatureFlags kWant = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
                 if (!dev.caps().odd_formats || (fp.optimalTilingFeatures & (integer ? kWant & ~VkFormatFeatureFlags(VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) : kWant)) != (integer ? kWant & ~VkFormatFeatureFlags(VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) : kWant)) {
                     out.odd = out.format;
@@ -171,7 +171,7 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, sha
         if (out.depth || out.stencil) return "a texture buffer with a depth format";
         if (out.storage.block_w > 1 || out.storage.block_h > 1) return "a texture buffer with a compressed format";
         VkFormatProperties bp{};
-        dev.fn().vkGetPhysicalDeviceFormatProperties(dev.physical(), out.format, &bp);
+        bp = dev.FormatProperties(out.format);
         if (!(bp.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT)) return std::string("the Vulkan device has no texel buffers of format ") + out.storage.name;
         if (h.width == 0 || h.width > dev.caps().limits.texel_buffer_elements)
             return "a texture buffer of " + std::to_string(h.width) + " elements (the Vulkan device allows " + std::to_string(dev.caps().limits.texel_buffer_elements) + ")";
@@ -235,7 +235,7 @@ std::string PlanTexture(const u32 tic[8], const shader::ir::TexBinding& use, sha
     out.level_count = last - out.base_level + 1;
 
     VkFormatProperties fp{};
-    dev.fn().vkGetPhysicalDeviceFormatProperties(dev.physical(), out.format, &fp);
+    fp = dev.FormatProperties(out.format);
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
         return std::string("the Vulkan device cannot sample texture format ") + out.storage.name;
     if (out.depth) {

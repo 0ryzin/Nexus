@@ -552,6 +552,17 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
     DEPENDS ${GUEST_DIR}/crt0.S ${GUEST_DIR}/svc.S ${GUEST_DIR}/game_test.c ${GUEST_DIR}/include/string.h ${GUEST_DIR}/link.ld ${NXC}/display/parcel.c ${NXC}/display/binder.c
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py
     VERBATIM)
+  # Loading with several threads (guest/load_test.c)
+  add_custom_command(
+    OUTPUT ${GUEST_OUT}/load_test.nro
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${GUEST_OUT}/load
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -c ${GUEST_DIR}/crt0.S -o ${GUEST_OUT}/load/crt0.o
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -c ${GUEST_DIR}/svc.S -o ${GUEST_OUT}/load/svc.o
+    COMMAND ${GUEST_CLANG} ${GUEST_CFLAGS} -std=gnu2x -fno-builtin -Wno-missing-field-initializers -isystem ${GUEST_DIR}/include -isystem ${NXC} -isystem ${NXC}/switch -c ${GUEST_DIR}/load_test.c -o ${GUEST_OUT}/load/load_test.o
+    COMMAND ${GUEST_LLD} -pie --no-dynamic-linker -z text -z norelro --hash-style=sysv -T ${GUEST_DIR}/link.ld ${GUEST_OUT}/load/crt0.o ${GUEST_OUT}/load/svc.o ${GUEST_OUT}/load/load_test.o -o ${GUEST_OUT}/load/load_test.elf
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py ${GUEST_OUT}/load/load_test.elf ${GUEST_OUT}/load_test.nro --pattern=48
+    DEPENDS ${GUEST_DIR}/crt0.S ${GUEST_DIR}/svc.S ${GUEST_DIR}/load_test.c ${GUEST_DIR}/include/string.h ${GUEST_DIR}/link.ld ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py
+    VERBATIM)
   # The same program as AArch32 code (ARM, and Thumb-2 for the C part), run in a 32-bit process:
   # exercises the AArch32 interpreter, ARM/Thumb interworking and the 32-bit SVC convention.
   set(GUEST32_CFLAGS --target=armv8a-none-eabi -mfloat-abi=soft -O2 -ffreestanding -fPIE -fvisibility=hidden
@@ -612,7 +623,7 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py ${GUEST_OUT}/jit_plugin.elf ${GUEST_OUT}/jit_plugin.nro
     DEPENDS ${GUEST_DIR}/jit_plugin_crt0.S ${GUEST_DIR}/jit_plugin.c ${GUEST_DIR}/link.ld ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknro.py
     VERBATIM)
-  add_custom_target(guest_programs ALL DEPENDS ${GUEST_OUT}/jit_plugin.nro ${GUEST_OUT}/kernel_test.nro ${GUEST_OUT}/smp_test.nro ${GUEST_OUT}/game_test.nro ${GUEST_OUT}/kernel_test_arm.nro ${GUEST_OUT}/kernel_test_thumb.nro ${GUEST_EXEFS})
+  add_custom_target(guest_programs ALL DEPENDS ${GUEST_OUT}/jit_plugin.nro ${GUEST_OUT}/kernel_test.nro ${GUEST_OUT}/smp_test.nro ${GUEST_OUT}/load_test.nro ${GUEST_OUT}/game_test.nro ${GUEST_OUT}/kernel_test_arm.nro ${GUEST_OUT}/kernel_test_thumb.nro ${GUEST_EXEFS})
   # Packaged content (NCA, NSP) built from the 64-bit ExeFS with SYNTHETIC keys by tools/mknca.py,
   # which encrypts with Python's "cryptography" package (independent of NEXUS's AES). Skipped,
   # and said so, when that package is missing.
@@ -676,6 +687,11 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
     add_test(NAME ${name} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py
              $<TARGET_FILE:nexus_run> ${GUEST_OUT}/smp_test.nro 20 ${mode} SetThreadCoreMask GetThreadCoreMask SetThreadActivity MapMemory ${waits})
   endforeach()
+  foreach(mode "" "--jit" "--jit;--core-threads")
+    string(REPLACE ";" "" name "guest_load${mode}")
+    string(REPLACE "--" "_" name "${name}")
+    add_test(NAME ${name} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py $<TARGET_FILE:nexus_run> ${GUEST_OUT}/load_test.nro 12 ${mode})
+  endforeach()
   foreach(mode "--core-threads" "--jit;--core-threads")
     string(REPLACE ";" "" name "guest_kernel${mode}")
     string(REPLACE "--" "_" name "${name}")
@@ -709,7 +725,7 @@ else()
 endif()
 
 # In real time, on as many host threads as a console has cores: not next to other tests
-foreach(t guest_smp_core-threads guest_smp_jit_core-threads guest_smp_jit_core-threads_gpu-thread guest_kernel_core-threads
+foreach(t guest_load_jit_core-threads guest_smp_core-threads guest_smp_jit_core-threads guest_smp_jit_core-threads_gpu-thread guest_kernel_core-threads
           guest_kernel_jit_core-threads guest_kernel_arm_jit_core_threads guest_kernel_thumb_jit_core_threads)
   if(TEST ${t})
     set_tests_properties(${t} PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)

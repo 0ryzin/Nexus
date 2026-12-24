@@ -30,7 +30,7 @@ std::string Hex(u32 v) {
 
 bool CanUse(const Device& dev, VkFormat f, VkFormatFeatureFlags want) {
     VkFormatProperties fp{};
-    dev.fn().vkGetPhysicalDeviceFormatProperties(dev.physical(), f, &fp);
+    fp = dev.FormatProperties(f);
     return (fp.optimalTilingFeatures & want) == want;
 }
 

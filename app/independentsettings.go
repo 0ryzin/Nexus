@@ -17,6 +17,7 @@ var independentUses = map[string]string{
 	"adv.speed_limit_on":       "",
 	"adv.speed_limit":          "",
 	"adv.shader_cache":         "always keeps compiled shaders.",
+	"adv.async_shaders":        "",
 	"audio.backend":            "chooses the sound output itself; only \"No audio\" has an effect.",
 	"audio.channels":           "plays surround sound as stereo.",
 	"audio.quality":            "",

@@ -43,9 +43,15 @@ def key_down(name, down):
     vk = {"Return": 0x0D, "space": 0x20, "semicolon": 0xBA}.get(name) or ord(name.upper())
     U.keybd_event(vk, U.MapVirtualKeyW(vk, 0), 0 if down else 2, 0)
 def mouse_moved(dx, dy): U.mouse_event(1, dx, dy, 0, 0) # by so much, as the mouse itself reports it
-def mouse_free(): # the cursor may go anywhere on the screen
+class CURSORINFO(ctypes.Structure): _fields_ = [("cbSize", wt.DWORD), ("flags", wt.DWORD), ("hCursor", ctypes.c_void_p), ("pos", wt.POINT)]
+def mouse_state(): # where the cursor may go, and whether it has a picture (after it moved: windows choose it then)
+    mouse_moved(1, 0); mouse_moved(-1, 0); time.sleep(0.05)
     r = wt.RECT(); U.GetClipCursor(ctypes.byref(r))
-    return r.right - r.left >= U.GetSystemMetrics(0) and r.bottom - r.top >= U.GetSystemMetrics(1)
+    c = CURSORINFO(cbSize=ctypes.sizeof(CURSORINFO)); U.GetCursorInfo(ctypes.byref(c))
+    return (r.right - r.left, r.bottom - r.top), (U.GetSystemMetrics(0), U.GetSystemMetrics(1)), bool(c.hCursor and c.flags & 1)
+def mouse_free(): # the cursor is seen and may go anywhere on the screen (a window that fills the screen confines it to nothing less)
+    clip, screen, seen = mouse_state()
+    return seen and clip[0] >= screen[0] and clip[1] >= screen[1]
 _other = None
 def leave(): # another program comes to the front
     global _other

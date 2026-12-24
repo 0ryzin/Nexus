@@ -5,6 +5,9 @@
 #include "kernel/svc32.h"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <thread>
 #include <algorithm>
@@ -66,6 +69,66 @@ void Kernel::RunPosts() {
         any_posts_ = false;
     }
     for (auto& fn : now) fn();
+}
+
+struct Kernel::Readers {
+    std::mutex m;
+    std::condition_variable any;
+    std::deque<std::function<void()>> jobs;
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> threads;
+    void Main() {
+        std::unique_lock<std::mutex> l(m);
+        for (;;) {
+            any.wait(l, [&] { return stop || !jobs.empty(); });
+            if (stop) return;
+            const std::function<void()> job = std::move(jobs.front());
+            jobs.pop_front();
+            l.unlock();
+            job();
+            l.lock();
+        }
+    }
+};
+void Kernel::ReadSlowly(Process& p, Thread& t, SlowRead r) {
+    if (!readers_) {
+        readers_ = std::make_shared<Readers>();
+        for (int k = 0; k < 2; ++k) readers_->threads.emplace_back([q = readers_.get()] { q->Main(); });
+        AtShutdown([q = readers_] {
+            { std::lock_guard<std::mutex> l(q->m); q->stop = true; q->jobs.clear(); }
+            q->any.notify_all();
+            for (std::thread& h : q->threads) h.join();
+        });
+    }
+    Block(t, WaitKind::Data, -1);
+    ++host_work;
+    const auto from = std::chrono::steady_clock::now();
+    // The pieces go into the client's memory under the lock, as everything that programs and the GPU watch.
+    std::function<void()> job = [this, q = readers_.get(), from, r = std::move(r), thread = std::static_pointer_cast<Thread>(t.shared_from_this()), process = std::static_pointer_cast<Process>(p.shared_from_this())] {
+        constexpr u64 kPiece = 1u << 20;
+        const auto lives = [thread, process] { return process->state == ProcessState::Running && thread->state == ThreadState::Waiting && thread->wait.kind == WaitKind::Data; };
+        const auto failed = [this, lives, process](const std::string& why) { Post([this, lives, process, why] { if (lives()) StopProcess(*process, why); --host_work; }); };
+        for (u64 at = 0; at < r.size && !q->stop; at += kPiece) {
+            auto piece = std::make_shared<std::vector<u8>>(static_cast<size_t>(std::min(kPiece, r.size - at)));
+            if (!r.read(at, piece->data(), piece->size())) return failed(r.what);
+            const bool last = at + piece->size() == r.size;
+            Post([this, lives, process, thread, piece, last, from, size = r.size, to = r.address + at, what = r.what] {
+                if (lives()) {
+                    if (process->memory->Write(to, piece->data(), piece->size()) != MemFault::None) StopProcess(*process, what + ": the program's buffer is not writable");
+                    else if (last) {
+                        const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
+                        read_stats_.bytes += size;
+                        read_stats_.ns += ns;
+                        read_stats_.worst_ns = std::max<u64>(read_stats_.worst_ns, ns);
+                        Wake(*thread, result::Success, -1, false); // (the reply is there already)
+                    }
+                }
+                if (last) --host_work;
+            });
+        }
+    };
+    { std::lock_guard<std::mutex> l(readers_->m); readers_->jobs.push_back(std::move(job)); }
+    readers_->any.notify_one();
 }
 
 u64 Kernel::NextRandom() { // xorshift64*: deterministic for a given seed
@@ -438,7 +501,7 @@ void Kernel::HandleExit(const std::shared_ptr<Thread>& t, Process& p, const Gues
 
 std::vector<std::string> Kernel::DescribeThreads() const {
     static const char* const states[] = {"created", "runnable", "waiting", "ended"};
-    static const char* const waits[] = {"", " for objects", " (sleep)", " for a mutex", " for a condition variable", " for an address"};
+    static const char* const waits[] = {"", " for objects", " (sleep)", " for a mutex", " for a condition variable", " for an address", " for data"};
     std::vector<std::string> out;
     for (const auto& p : processes_)
         for (const auto& t : p->threads) {

@@ -114,6 +114,10 @@ public:
     std::atomic<int> host_input{0};
     // The same while a host thread (the GPU's) works on something that may end a guest's wait.
     std::atomic<int> host_work{0};
+    // `t` waits until the data is in the client's memory.
+    void ReadSlowly(Process& p, Thread& t, SlowRead r);
+    struct ReadStats { std::atomic<u64> bytes{0}, ns{0}, worst_ns{0}; }; // of those; the time is what threads waited
+    const ReadStats& read_stats() const { return read_stats_; }
     // From other host threads: runs `fn` on this kernel's thread before the next guest slice, and ends the
     // wait of an idle kernel (`idler`).
     void Post(std::function<void()> fn);
@@ -145,6 +149,9 @@ public:
     std::function<bool(u64 ticks)> pacer;
 
 private:
+    ReadStats read_stats_;
+    struct Readers;
+    std::shared_ptr<Readers> readers_; // host threads, once there is something to read
     friend struct SvcImpl;
     struct CoreRunner;
 

@@ -358,7 +358,9 @@ HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::s
     } else {
         ctx.out_copy.clear(); // a failed command returns no data, objects or handles
     }
-    return Reply(k, p, at, size, t, ctx, payload, true, move_sessions, gap, target->Name(), clone_domain);
+    const HandlerStatus sent = Reply(k, p, at, size, t, ctx, payload, true, move_sessions, gap, target->Name(), clone_domain);
+    if (sent == HandlerStatus::Replied && ctx.slow.size && ctx.result.ok()) k.ReadSlowly(p, t, std::move(ctx.slow));
+    return sent;
 }
 
 } // namespace nexus::kernel

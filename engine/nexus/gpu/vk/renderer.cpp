@@ -120,22 +120,6 @@ bool Topology(u32 t, VkPrimitiveTopology& out) {
     return true;
 }
 
-// Whether a pixel program reads an input flat (the header's interpolation mode CONSTANT).
-bool HasFlatInputs(const shader::CompiledShader& ps) {
-    if (ps.guest.size() < shader::ShaderHeader::kSize) return true; // (not expected) taken as having some
-    u32 w[shader::ShaderHeader::kSize / 4];
-    std::memcpy(w, ps.guest.data(), sizeof w);
-    shader::ShaderHeader h;
-    if (!shader::ParseShaderHeader(w, h).empty()) return true;
-    for (u32 slot = 0; slot < 32; ++slot)
-        if (ps.input_slots >> slot & 1)
-            for (u32 c = 0; c < 4; ++c)
-                if (h.pixel_input_mode[slot][c] == shader::PixelImap::Constant) return true;
-    for (u32 slot = 32; slot < shader::kVaryingSlots; ++slot)
-        for (shader::PixelImap m : h.pixel_input_mode[slot])
-            if (m == shader::PixelImap::Constant || (m != shader::PixelImap::Unused && slot < 36 && ps.iface.flat_colors)) return true;
-    return false;
-}
 
 // SET_DEPTH_FUNC / compare values: OpenGL 0x200..0x207 and D3D 1..8, both in Vulkan's order
 bool CompareOp(u32 v, VkCompareOp& out) {
@@ -523,7 +507,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
 
     // ---- the provoking vertex, whose values flat inputs take (SET_PROVOKING_VERTEX: OpenGL's last or Direct3D's first)
     const bool provoking_last = reg(0x1684) & 1;
-    const bool flat_inputs = has_pixel && HasFlatInputs(*d.stages[5].shader);
+    const bool flat_inputs = has_pixel && d.stages[5].shader->flat_inputs;
     if (provoking_last && flat_inputs && !caps.provoking_vertex_last) notices.push_back("flat inputs come from the first vertex instead of the last (the Vulkan device has no VK_EXT_provoking_vertex)");
     // ---- primitive type. Line loops, quads, quad strips and polygons are drawn from a 32-bit index list (below) in
     // whose primitives the provoking vertex is the one OpenGL names for the original.
@@ -874,7 +858,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         const VkFormat fmt = VertexAttributeFormat(a);
         if (fmt == VK_FORMAT_UNDEFINED) return "renderer: vertex attribute format " + Hex(a) + " is not supported yet";
         VkFormatProperties fp{};
-        f.vkGetPhysicalDeviceFormatProperties(dev_.physical(), fmt, &fp);
+        fp = dev_.FormatProperties(fmt);
         const bool direct = (fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) && offset <= 2047 && caps.vertex_formats;
         Stream& st = streams[s];
         if (!st.used) {
@@ -1176,7 +1160,13 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     g.bindings = std::move(bindings);
     g.attributes = std::move(attrs);
     std::string why_pipe;
-    const Pipeline* const made = pipelines_.Graphics(g, programs, why_pipe);
+    // A piece of the scene may be missing for a moment while its pipeline is made: such draws come again in the next
+    // picture. All others wait: what covers a target, what is drawn once (with no depth test, or depth alone: a shadow
+    // that is kept), and what leaves something behind in memory.
+    const bool scenery = depth_test && !g.blend.empty() && d.vertex_count > 6 && !global_writes && images.empty() && !((reg(0x0744) & 1) && d.feedback_offset);
+    bool later = false;
+    const Pipeline* const made = pipelines_.Graphics(g, programs, why_pipe, scenery ? &later : nullptr);
+    if (later) { ++left_out_; return {}; }
     if (!made) return "renderer: " + why_pipe;
     const Pipeline& pipe = *made;
 
@@ -1583,8 +1573,8 @@ bool VulkanRenderer::Blit(const BlitCall& b, AddressSpace& as, std::string& why)
         if (src->format != read_as || si.kind != di.kind || (b.linear && c.integer)) return false;
         if (b.src.format != b.dst.format && (UnusedAlpha(b.src.format) || UnusedAlpha(b.dst.format))) return false;
         VkFormatProperties sp{}, dp{};
-        dev_.fn().vkGetPhysicalDeviceFormatProperties(dev_.physical(), src->format, &sp);
-        dev_.fn().vkGetPhysicalDeviceFormatProperties(dev_.physical(), c.format, &dp);
+        sp = dev_.FormatProperties(src->format);
+        dp = dev_.FormatProperties(c.format);
         if (!(sp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !(dp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) ||
             (b.linear && !(sp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))) return false;
     }

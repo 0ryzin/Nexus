@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Packs a guest test ELF (64- or 32-bit, linked by guest/link.ld or link32.ld: text R-X, rodata R--, data+bss RW-, page aligned,
 # base 0) into an NRO (layout: https://switchbrew.org/wiki/NRO). Original NEXUS tool.
-#   mknro.py <in.elf> <out.nro>
+#   mknro.py <in.elf> <out.nro> [--pattern=<MiB>]   with a RomFS that is no file system but numbers (guest/load_test.c)
 import hashlib, struct, sys
 
 PAGE = 0x1000
@@ -44,5 +44,10 @@ hdr += struct.pack("<II", bss, 0) + module_id + bytes(0x80 - 0x60)
 assert len(hdr) == 0x70
 assert image[0x10:0x80] == bytes(0x70), "crt0 must reserve 0x10..0x80 for the NRO header"
 image[0x10:0x80] = hdr
+for arg in sys.argv[3:]:
+    if arg.startswith("--pattern="): # after the program: "ASET", version, then offset and size of icon, control data and RomFS
+        n = int(arg[10:]) << 20
+        image += struct.pack("<4sIQQQQQQ", b"ASET", 0, 0, 0, 0, 0, 0x38, n)
+        image += b"".join(struct.pack("<I", k * 0x9E3779B1 & 0xFFFFFFFF) for k in range(n // 4))
 open(sys.argv[2], "wb").write(image)
 print("%s: text 0x%x ro 0x%x data 0x%x bss 0x%x" % (sys.argv[2], segs[0][1], segs[1][1], segs[2][1], bss))

@@ -44,6 +44,14 @@ enum class HandlerStatus : u8 {
     NotImplemented,  // NEXUS gap: stop the client process, name the service and command
 };
 
+// Data that a reply brings and that takes a while to get (the game's files: disk, decryption, unpacking). With a host
+// thread per core it is fetched outside of the kernel's lock, while the thread that asked waits and all others go on.
+struct SlowRead {
+    std::function<bool(u64 at, void* to, size_t n)> read; // by another thread, one piece after the other
+    u64 address = 0, size = 0; // where it goes in the client's memory
+    std::string what;          // for the message if it fails
+};
+
 // One CMIF request as a host service sees it.
 struct CmifContext {
     CmifContext(Kernel& k, Process& p, Thread& t, const hipc::Message& m) : kernel(k), client(p), client_thread(t), request(m) {}
@@ -64,6 +72,7 @@ struct CmifContext {
     std::vector<ObjectPtr> out_copy; // kernel objects whose handles are copied to the client
     std::vector<std::shared_ptr<ServiceObject>> in_objects; // domain input objects (in the order sent)
     bool tipc = false;              // the request came as TIPC
+    SlowRead slow;                  // with a reply that is otherwise complete (Kernel::core_threads only)
     std::string gap;                // set with NotImplemented: what is missing
 
     template <typename T> bool In(size_t off, T& v) const {

@@ -6,12 +6,15 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "gpu/shader/cache.h"
@@ -75,7 +78,9 @@ public:
     Pipelines& operator=(const Pipelines&) = delete;
 
     // The pipeline, from before or made now; null and why.
-    const Pipeline* Graphics(const GraphicsState& s, const std::vector<ShaderPtr>& shaders, std::string& why);
+    // With `later`, one that is not there may be made by other threads: then *later is set and nothing is returned
+    // (it is asked for again with the next such draw).
+    const Pipeline* Graphics(const GraphicsState& s, const std::vector<ShaderPtr>& shaders, std::string& why, bool* later = nullptr);
     const Pipeline* Compute(const ShaderPtr& shader, std::string& why);
     // `targets` as in GraphicsState.
     VkRenderPass RenderPass(const std::vector<u32>& targets, std::string& why);
@@ -87,11 +92,25 @@ public:
     size_t Prebuild(const std::vector<PipelineRecord>& records, const shader::ShaderCache& cache, const std::function<bool(u32 done, u32 total)>& progress = {});
 
     size_t size() const { return graphics_.size() + compute_.size(); }
+    // The setting "compile shaders in the background while playing": what may wait for its pipeline is up to the caller.
+    bool background = false;
+    unsigned helpers = 0; // threads for it (0: by the processor)
+    size_t waiting() const { return pending_.size(); }
     u64 made_ns() const { return made_ns_; }       // how long making those took
     u64 worst_ns() const { return worst_ns_; }     // the slowest of them
     size_t made_in_draws() const { return made_; } // those that were not there when a draw or dispatch asked
 
 private:
+    // One that other threads make. Only the renderer's thread touches the maps; helpers take jobs and mark them done.
+    struct Job { GraphicsState state; std::vector<ShaderPtr> shaders; VkRenderPass pass = VK_NULL_HANDLE; Pipeline made; std::string why; bool done = false; };
+    void Help();
+    const Pipeline* Take(std::map<std::vector<u32>, std::shared_ptr<Job>>::iterator at, std::string& why);
+    std::map<std::vector<u32>, std::shared_ptr<Job>> pending_;
+    std::deque<std::shared_ptr<Job>> jobs_; // under m_, as Job::done
+    std::mutex m_;
+    std::condition_variable work_, finished_;
+    bool stop_ = false;
+    std::vector<std::thread> threads_;
     static std::vector<u32> KeyOf(const GraphicsState& s, const std::vector<ShaderPtr>& shaders);
     std::string Make(const GraphicsState* s, const std::vector<ShaderPtr>& shaders, VkRenderPass pass, Pipeline& out) const; // (by any thread)
     void Destroy(Pipeline& p) const;
@@ -104,9 +123,10 @@ private:
     std::vector<u32> last_key_;
     const Pipeline* last_ = nullptr;
     using clock = std::chrono::steady_clock;
-    void Made(clock::time_point from) {
+    // (the time is what the renderer waited)
+    void Made(clock::time_point from, bool count = true) {
         const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - from).count());
-        ++made_;
+        made_ += count;
         made_ns_ += ns;
         worst_ns_ = std::max(worst_ns_.load(), ns);
     }

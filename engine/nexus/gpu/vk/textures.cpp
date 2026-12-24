@@ -41,7 +41,6 @@ namespace { const char* const kUnmapped = "a part of a texture is in unmapped GP
 
 std::string TextureSet::Add(const shader::CompiledShader& sh, VkShaderStageFlagBits stage, const u32* regs, const ConstantBufferBinding* cbufs,
                             AddressSpace& as, int sampler_via_header) {
-    const Functions& f = dev_.fn();
     for (u32 r = 0; r < sh.textures.size(); ++r) {
         if (r >= kStageTextures) return "more than " + std::to_string(kStageTextures) + " textures in one stage";
         const auto& [handle, use] = sh.textures[r];
@@ -66,7 +65,7 @@ std::string TextureSet::Add(const shader::CompiledShader& sh, VkShaderStageFlagB
             return "a texture whose coordinates (normalised or not) differ from what the shader was compiled for";
         if (t.sampling.info.minFilter == VK_FILTER_LINEAR || t.sampling.info.magFilter == VK_FILTER_LINEAR || t.sampling.info.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR) {
             VkFormatProperties fp{};
-            f.vkGetPhysicalDeviceFormatProperties(dev_.physical(), t.plan.format, &fp);
+            fp = dev_.FormatProperties(t.plan.format);
             if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) {
                 notices.push_back(std::string("textures of format ") + t.plan.storage.name + " are not filtered (the Vulkan device cannot)");
                 t.sampling.info.magFilter = t.sampling.info.minFilter = VK_FILTER_NEAREST;
@@ -77,7 +76,7 @@ std::string TextureSet::Add(const shader::CompiledShader& sh, VkShaderStageFlagB
         }
         if (t.sampling.reduction != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) {
             VkFormatProperties fp{};
-            f.vkGetPhysicalDeviceFormatProperties(dev_.physical(), t.plan.format, &fp);
+            fp = dev_.FormatProperties(t.plan.format);
             if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT))
                 t.sampling.reduction = VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE, notices.push_back(std::string("textures of format ") + t.plan.storage.name + " are averaged instead of taking the minimum or maximum (the Vulkan device cannot)");
         }
@@ -289,7 +288,7 @@ bool TextureSet::Match(Tex& t, const AddressSpace::Place& at, const std::vector<
     for (size_t i = 1; i < out.size(); ++i) if (out[i].SamePart(out[i - 1])) return false;
     if (p.depth) { // sampled in the target's own format, so that the depths stay as they are
         VkFormatProperties fp{};
-        dev_.fn().vkGetPhysicalDeviceFormatProperties(dev_.physical(), over[0]->format, &fp);
+        fp = dev_.FormatProperties(over[0]->format);
         VkFormatFeatureFlags want = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
         if (t.sampling.info.minFilter == VK_FILTER_LINEAR || t.sampling.info.magFilter == VK_FILTER_LINEAR || t.sampling.info.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR) want |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
         if ((fp.optimalTilingFeatures & want) != want) return false;
