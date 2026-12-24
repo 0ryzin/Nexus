@@ -1831,14 +1831,14 @@ public:
             off = nc > 1 ? U(Opcode::IAdd, {U(Opcode::IMul, {y, ImgWord(id, ImgStride)}), xb}) : xb;
         } else { // gpu/block_linear.h
             auto bits = [&](u32 v, u32 mask, u32 up) { const u32 m = U(Opcode::And, {v, ImmU(mask)}); return up ? U(Opcode::Shl, {m, ImmU(up)}) : m; };
-            // within a GOB: x 5, y 2..1, x 4, y 0, x 3..0 (from bit 8 down)
-            off = U(Opcode::Or, {bits(xb, 0x0F, 0), U(Opcode::Or, {bits(xb, 0x10, 1), bits(xb, 0x20, 3)})});
+            // within a GOB: x 5, y 2..1, x 4, y 0, x 3..0 (from bit 8 down); the Switch 2: x 5, y 2, x 4, y 1..0, x 3..0
+            off = U(Opcode::Or, {bits(xb, 0x0F, 0), U(Opcode::Or, {bits(xb, 0x10, desktop_gobs_ ? 2 : 1), bits(xb, 0x20, 3)})});
             u32 gob = U(Opcode::ShrU, {xb, ImmU(6)}); // the GOB's block
             const u32 bh = ImgWord(id, ImgBlockHeight), bd = ImgWord(id, ImgBlockDepth);
             const u32 block_log2 = U(Opcode::IAdd, {bh, bd});
             u32 in_block = ImmU(0);
             if (nc > 1) {
-                off = U(Opcode::Or, {off, U(Opcode::Or, {bits(y, 1, 4), bits(y, 6, 5)})});
+                off = U(Opcode::Or, {off, desktop_gobs_ ? U(Opcode::Or, {bits(y, 3, 4), bits(y, 4, 5)}) : U(Opcode::Or, {bits(y, 1, 4), bits(y, 6, 5)})});
                 const u32 row = U(Opcode::ShrU, {y, ImmU(3)}), block_row = U(Opcode::ShrU, {row, bh});
                 gob = U(Opcode::IAdd, {gob, U(Opcode::IMul, {block_row, ImgWord(id, ImgStride)})});
                 in_block = U(Opcode::And, {row, U(Opcode::Not, {U(Opcode::Shl, {ImmU(~0u), bh})})});
@@ -3014,6 +3014,7 @@ public:
 
 protected:
     const char* name_ = nullptr; // the instruction, when insn_ is not a Maxwell one
+    bool desktop_gobs_ = false; // the order within GOBs that the Switch 2 has (gpu/block_linear.h)
     std::optional<ir::ImageUse> image_handle_; // the image of the next Image(), when insn_ does not say it
     const char* Name() const { return name_ ? name_ : OpName(insn_.op); }
     Program& p_;

@@ -59,6 +59,7 @@ TableService::Fn Unknown(StatePtr s, std::string name) {
     return [s, name](CmifContext& c) {
         if (s->told.insert(name + " " + std::to_string(c.command)).second)
             c.kernel.Notice(name + " command " + std::to_string(c.command) + " (Switch 2) is acknowledged; what it sets up is not known");
+        c.Out(std::array<u64, 4>{});
         return kReplied;
     };
 }
@@ -155,6 +156,7 @@ public:
             return kReplied;
         });
         On(22, OpensSession([this] { return shared_from_this(); })); // a session for jobs; they signal the same events
+        for (u32 cmd : {23u, 24u, 25u, 34u, 51u}) On(cmd, Unknown(s_, "nx2:gpu"));
         On(33, Returns<u32>(1));                                       // the number of the address space
         On(41, [this](CmifContext& c) {                              // CreateGraphicsDevice(name, flags, label) -> its number, never 0
             for (u32 id = 1; id < devices_.size(); ++id)
@@ -500,7 +502,8 @@ private:
 std::shared_ptr<kernel::ServiceObject> MakeGsv(StatePtr s) {
     auto t = std::make_shared<TableService>("nx2:gsv");
     t->On(0, Handshake);
-    for (u32 cmd : {4u, 5u, 11u, 101u}) t->On(cmd, Unknown(s, "nx2:gsv"));
+    for (u32 cmd : {4u, 5u, 11u, 101u, 113u, 120u, 121u, 122u, 123u, 124u, 125u, 131u, 133u, 187u, 211u, 212u, 213u, 214u, 215u, 303u, 424u, 425u, 436u, 461u, 462u, 463u, 464u, 465u, 466u, 467u, 468u, 493u, 1111u, 1112u, 1113u})
+        t->On(cmd, Unknown(s, "nx2:gsv"));
     AddVideo(*t, s);
     t->On(115, [](CmifContext& c) { u64 wanted = 0; c.In(0, wanted); c.Out(wanted); return kReplied; }); // features asked for -> granted
     t->On(126, Returns<u32>(0));

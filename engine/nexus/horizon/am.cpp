@@ -157,6 +157,7 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
         s->On(90, Ack());
         s->On(300, Returns<u8>(cfg->region == 5 ? 2 : 1)); // GetSettingsPlatformRegion: 1 global, 2 China
         s->On(900, Ack());
+        for (u32 cmd : {310u, 610u, 611u, 650u, 651u, 2010u}) if (!s->Has(cmd)) s->On(cmd, UnknownForSwitch2("ICommonStateGetter"));
         s->On(50, Returns<u8>(0));                                                              // IsVrModeEnabled
         s->On(60, [cfg](CmifContext& c) {                                                        // GetDefaultDisplayResolution
             c.Out<i32>(cfg->docked ? 1920 : 1280);
@@ -366,6 +367,7 @@ std::shared_ptr<kernel::ServiceObject> MakeApplicationProxy(std::shared_ptr<AmSt
         return s;
     };
     auto proxy = std::make_shared<TableService>("am:IApplicationProxy");
+    for (u32 cmd : {50u, 70u, 80u, 90u}) proxy->On(cmd, ForSwitch2(Opens([cmd] { return std::make_shared<TableService>("am:IApplicationProxy " + std::to_string(cmd)); })));
     proxy->On(40, ForSwitch2(Opens([] { return std::make_shared<TableService>("am:IApplicationProxy 40"); }))).On(60, ForSwitch2(Opens(scale)));
     proxy->On(0, Opens(common)).On(1, Opens(self)).On(2, Opens(window)).On(3, Opens(audio)).On(4, Opens(display))
         .On(11, Opens(creator)).On(20, Opens(functions)).On(10, Opens(winding)).On(1000, Opens(debug));

@@ -28,9 +28,11 @@
 #include <vector>
 
 #include "common/guest_memory.h"
+#include "gpu/block_linear.h"
 #include "common/types.h"
 
 namespace nexus::gpu::shader { class ShaderCache; }
+#include "gpu/block_linear.h"
 #include "gpu/engines.h"
 #include "gpu/renderer.h"
 
@@ -332,7 +334,7 @@ public:
     };
     // After a write to a semaphore: whoever waits for that value has seen it.
     void MeetWaiting(AddressSpace& as);
-    void AddChannel(Channel* ch) { EditChannels([&] { channels_.push_back(ch); }); }
+    void AddChannel(Channel* ch) { EditChannels([&] { channels_.push_back(ch); desktop_gobs = ch->ampere; }); }
     void RemoveChannel(Channel* ch);
     // Told of a command that NEXUS cannot carry out (or that the guest got wrong): true leaves it out and goes on, false
     // (or no function) stops the channel there. Called on the GPU's thread.

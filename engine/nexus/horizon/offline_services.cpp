@@ -97,6 +97,8 @@ ServicePtr MakeNifmGeneral() {
     s->On(25, Returns<u32>(0)); // GetSsidListVersion
     s->On(33, Ack());           // ConfirmSystemAvailability
     s->On(34, Ack());           // SetBackgroundRequestEnabled
+    for (u32 cmd : {14u, 16u, 19u}) s->On(cmd, Fails(kNotConnected)); // CreateTemporaryNetworkProfile, SetWirelessCommunicationEnabled, SetEthernetCommunicationEnabled
+    s->On(101, UnknownForSwitch2("nifm IGeneralService"));
     return s;
 }
 ServicePtr MakeNifm(const std::string& name) {

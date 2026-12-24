@@ -93,6 +93,7 @@ void DeviceNickname(CmifContext& c) {
 }
 std::shared_ptr<kernel::ServiceObject> MakeSet(std::shared_ptr<HostConfig> cfg) {
     auto s = std::make_shared<TableService>("set");
+    for (u32 cmd : {13u, 14u, 15u, 16u, 17u}) s->On(cmd, UnknownForSwitch2("set"));
     s->On(0, [cfg](CmifContext& c) { c.Out<u64>(LanguageCodeValue(cfg->language)); return kReplied; });
     s->On(1, [](CmifContext& c) { return ListLanguages(c, 15); });
     s->On(2, [](CmifContext& c) { // MakeLanguageCode(u32 language) -> u64

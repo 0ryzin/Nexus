@@ -24,6 +24,7 @@ template <typename F, typename G>
 void ForEachRun(const BlockLinear& bl, const SurfaceRect& r, F&& f, G&& whole) {
     if (!r.bytes || !r.rows) return;
     const u32 rows = bl.block_rows(), x1 = r.x + r.bytes, y1 = r.y + r.rows;
+    const bool desktop = desktop_gobs.load(std::memory_order_relaxed);
     for (u32 by = r.y / rows; by <= (y1 - 1) / rows; ++by)
         for (u32 bx = r.x / kGobWidth; bx <= (x1 - 1) / kGobWidth; ++bx) {
             const u64 block = bl.Offset(bx * kGobWidth, by * rows, r.z);
@@ -35,8 +36,9 @@ void ForEachRun(const BlockLinear& bl, const SurfaceRect& r, F&& f, G&& whole) {
                     whole(block + u64{g} * kGobBytes, left - r.x, top - r.y);
                     continue;
                 }
-                for (u32 cell = 0; cell < 32; ++cell) { // GobOffset's order: x bit 5, y bits 2:1, x bit 4, y bit 0
-                    const u32 x = left + (cell >> 4) * 32 + (cell >> 1 & 1) * 16, y = top + (cell >> 2 & 3) * 2 + (cell & 1);
+                for (u32 cell = 0; cell < 32; ++cell) {
+                    const GobCell at = CellOf(cell, desktop);
+                    const u32 x = left + at.x, y = top + at.y;
                     if (y < r.y || y >= y1) continue;
                     const u32 a = std::max(x, r.x), b = std::min(x + 16, x1);
                     if (a < b) f(block + u64{g} * kGobBytes + cell * 16 + (a - x), a - r.x, y - r.y, b - a);
@@ -48,11 +50,15 @@ void ForEachRun(const BlockLinear& bl, const SurfaceRect& r, F&& f, G&& whole) {
 // One GOB from or to rows `stride` bytes apart.
 template <bool kToRows>
 inline void CopyGob(u8* gob, u8* rows, u64 stride) {
-    for (u32 cell = 0; cell < 32; ++cell) {
-        u8* p = rows + ((cell >> 2 & 3) * 2 + (cell & 1)) * stride + (cell >> 4) * 32 + (cell >> 1 & 1) * 16;
-        if constexpr (kToRows) std::memcpy(p, gob + cell * 16, 16);
-        else std::memcpy(gob + cell * 16, p, 16);
-    }
+    const auto each = [&](bool desktop) {
+        for (u32 cell = 0; cell < 32; ++cell) {
+            const GobCell at = CellOf(cell, desktop);
+            u8* p = rows + at.y * stride + at.x;
+            if constexpr (kToRows) std::memcpy(p, gob + cell * 16, 16);
+            else std::memcpy(gob + cell * 16, p, 16);
+        }
+    };
+    if (desktop_gobs.load(std::memory_order_relaxed)) each(true); else each(false); // (each its own loop)
 }
 
 // The first `bytes` of the first `rows` rows of slice z of a surface that is in host memory, tightly packed.

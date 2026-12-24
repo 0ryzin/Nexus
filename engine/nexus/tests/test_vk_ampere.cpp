@@ -327,6 +327,39 @@ int main() {
         CHECK(!bad, "copy: %d words differ", bad);
         CHECK(r.R32(kBuf + 0x400) == 0x1234 && r.R32(kBuf + 0x404) == 0x5678 && r.R32(kBuf + 0x410) == 9, "channel semaphores: %x %x %x", r.R32(kBuf + 0x400), r.R32(kBuf + 0x404), r.R32(kBuf + 0x410));
     }
+    { // 4b: the order within a GOB (Linux drm_fourcc.h, sector layout 1), and a program that writes an image with SUST in it
+        Rig r(&renderer);
+        bool order = true; // the bits of the offset from bit 4 up: y0, y1, x4, y2, x5
+        for (u32 y = 0; y < 8; ++y) for (u32 x = 0; x < 64; ++x) order &= GobOffset(x, y) == ((x & 15) | (y & 3) << 4 | (x >> 4 & 1) << 6 | (y >> 2) << 7 | (x >> 5) << 8);
+        CHECK(order && GobOffset(16, 0) == 64 && GobOffset(0, 2) == 32, "the order within a GOB");
+        bool cells = true;
+        for (u32 k = 0; k < 32; ++k) { const GobCell c = CellOf(k, true); cells &= GobOffset(c.x, c.y) == k * 16; }
+        CHECK(cells, "its pieces in the order of memory");
+        const auto tic = tic_tsc::BlockLinear(8, 4, kTexture, 32, 16, 1, 0); // A8B8G8R8 UINT
+        r.Put(kTicPool + 5 * 32, tic.w, 32);
+        r.Inc(1, 0x1574, {u32(kTicPool >> 32), u32(kTicPool), 7});
+        a::Asm cs; // texel (x, y) = x | y << 8 | 0xAB0000
+        cs << a::Raw(0x919).F(16, 8, 0).F(72, 8, 0x21).F(81, 3, 7) << a::Raw(0x919).F(16, 8, 1).F(72, 8, 0x22).F(81, 3, 7)
+           << a::Shf(4, a::r(1), a::imm(8), a::r(a::RZ), 3, false, false) << a::Lop3(4, a::r(4), a::r(0), a::imm(0xAB0000), 0xFE) << a::Mov(6, a::cb(0, 0x10))
+           << a::Raw(0x99E).F(24, 8, 0).F(32, 8, 4).F(61, 3, 3).F(64, 8, 6).F(73, 3, 4) << a::Exit();
+        r.Program(kPrograms + 0x2000, nullptr, cs);
+        u32 q[64] = {};
+        const auto set = [&](u32 hi, u32 lo, u64 v) { for (u32 k = lo; k <= hi; ++k) if (v >> (k - lo) & 1) q[k / 32] |= 1u << (k % 32); };
+        set(583, 580, 3); set(1567, 1536, u32(kPrograms + 0x2000)); set(1584, 1568, (kPrograms + 0x2000) >> 32);
+        set(415, 384, 1); set(431, 416, 1); set(463, 448, 1); set(607, 592, 32); set(623, 608, 16); set(639, 624, 1);
+        set(640, 640, 1); set(1055, 1024, u32(kCbuf + 0x200)); set(1072, 1056, (kCbuf + 0x200) >> 32); set(1087, 1075, 0x10);
+        const u32 handle = 5;
+        r.Put(kCbuf + 0x210, &handle, 4);
+        r.Put(kQmd, q, 256);
+        r.Inc(1, 0x2B4, {u32(kQmd >> 8)}); r.Inc(1, 0x2BC, {3});
+        CHECK(r.Submit(gap), "image store: %s", gap.c_str());
+        int bad = 0;
+        for (u32 y = 0; y < 16; ++y) for (u32 x = 0; x < 32; ++x) {
+            const u32 gob = (y / 8) * 2 + x / 16, off = gob * 512 + ((x * 4 & 15) | (y & 3) << 4 | (x * 4 >> 4 & 1) << 6 | (y >> 2 & 1) << 7 | (x * 4 >> 5 & 1) << 8);
+            bad += r.R32(kTexture + off) != (x | y << 8 | 0xAB0000u);
+        }
+        CHECK(!bad, "image store: %d texels differ (%08x)", bad, r.R32(kTexture));
+    }
     { // 5: an entry that ends inside a method's data, a call of another list, then the rest of the data
         Rig r(&renderer);
         r.Entry();

@@ -11,15 +11,28 @@
 //      offset = (x % 64 / 32) * 256 + (y % 8 / 2) * 64 + (x % 32 / 16) * 32 + (y % 2) * 16 + x % 16
 //    for byte column x and row y. tests/test_gpu.cpp checks this against the independent pixel-index
 //    form in ChromiumOS minigbm's tegra.c (BSD).
+//  * The Switch 2's GPU has the order of desktop cards and of Tegras since Xavier (Linux, drm_fourcc.h, sector layout 1; MIT):
+//    the bits of the 16-byte column and of the second row change places (Lichii's texture decoder has the same).
 #pragma once
+#include <atomic>
+
 #include "common/types.h"
 
 namespace nexus::gpu {
 
 constexpr u32 kGobWidth = 64, kGobHeight = 8, kGobBytes = 512;
 
-constexpr u32 GobOffset(u32 x_bytes, u32 y) {
+// Which of the two orders surfaces have: that of the console whose program runs (set with its first GPU channel).
+inline std::atomic<bool> desktop_gobs{false};
+
+inline u32 GobOffset(u32 x_bytes, u32 y) {
+    if (desktop_gobs.load(std::memory_order_relaxed)) return (x_bytes % 64 / 32) * 256 + (y % 8 / 4) * 128 + (x_bytes % 32 / 16) * 64 + (y % 4 / 2) * 32 + (y % 2) * 16 + x_bytes % 16;
     return (x_bytes % 64 / 32) * 256 + (y % 8 / 2) * 64 + (x_bytes % 32 / 16) * 32 + (y % 2) * 16 + x_bytes % 16;
+}
+// The 32 pieces of 16 bytes of a GOB in the order of memory: column (bytes) and row.
+struct GobCell { u32 x, y; };
+inline GobCell CellOf(u32 cell, bool desktop) {
+    return desktop ? GobCell{(cell >> 4) * 32 + (cell >> 2 & 1) * 16, (cell >> 3 & 1) * 4 + (cell & 3)} : GobCell{(cell >> 4) * 32 + (cell >> 1 & 1) * 16, (cell >> 2 & 3) * 2 + (cell & 1)};
 }
 
 // A block-linear surface: width in bytes of one row (width * bytes per element), height and depth

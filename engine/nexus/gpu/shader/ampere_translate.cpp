@@ -34,6 +34,7 @@ public:
     using Translator::Translator;
 
     void Run(const Cfg& cfg, const CodeReader& read) {
+        desktop_gobs_ = true;
         using End = shader::Block::End;
         for (const shader::Block& b : cfg.blocks) {
             p_.blocks.push_back({});
