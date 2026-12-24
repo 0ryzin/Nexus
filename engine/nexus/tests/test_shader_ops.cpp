@@ -160,6 +160,19 @@ int main() {
         CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit, "rro + mufu translated");
         CHECK(s.r[3] == B(std::sin(0.5f)) && s.r[5] == B(std::exp2(0.5f)) && s.r[7] == B(std::cos(0.5f)), "sin, exp2, cos");
     }
+    for (const bool taken : {false, true}) { // if (p1) r2 = sin(r1); r3 = r2 + r2
+        Asm a;
+        a.Emit((R(0x5c90, 2, 0, 1) & ~(u64{0xF} << 16)) | (u64{1} << 16));             // @P1 RRO.SINCOS r2, r1
+        a.Emit((R(0x5080, 2, 2, 0) & ~(u64{0xF} << 16)) | (u64{1} << 16) | F(20, 1)); // @P1 MUFU.SIN r2, r2
+        a.Emit(R(0x5c58, 3, 2, 2));
+        a.Exit();
+        const auto w = a.Finish();
+        auto read = [w](u32 o, u64& v) { if (o / 8 >= w.size()) return false; v = w[o / 8]; return true; };
+        const ir::Program p = Translate(BuildCfg(read, 8, static_cast<u32>(w.size() * 8)), read);
+        ir::ThreadState s;
+        s.r[1] = B(0.5f); s.r[2] = B(3.0f); s.p[1] = taken;
+        CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit && s.r[3] == B(taken ? std::sin(0.5f) * 2 : 6.0f), "a sine under a predicate (%d)", taken);
+    }
     { // RRO's result read by anything but MUFU: refused
         Asm a; a.Emit(R(0x5c90, 2, 0, 1)); a.Emit(R(0x5c58, 3, 2, 2)); a.Exit();
         const auto w = a.Finish();

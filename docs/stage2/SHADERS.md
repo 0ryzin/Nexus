@@ -176,7 +176,7 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | DADD, DMUL, DFMA, DMNMX, DSET, DSETP | R, C, I (DFMA: RC) | neg, abs, all comparisons, .BF; other rounding modes done as nearest; needs the device's 64-bit floats | .CC |
 | FMNMX | R, C, I | neg, abs, min/max predicate; ftz noted | .CC |
 | MUFU | | RCP, RSQ, LG2, SQRT with neg, abs, sat; SIN, COS, EX2 fed by RRO (below) | RCP64H, RSQ64H. SIN/COS/EX2 without an RRO in the same block take the value as RRO leaves it |
-| RRO | R, C, I | .SINCOS, .EX2, neg, abs: only as the input of a MUFU SIN/COS/EX2 in the same block | any other reader of its result |
+| RRO | R, C, I | .SINCOS, .EX2, neg, abs: only as the input of a MUFU SIN/COS/EX2; also under a predicate (24 Dec 2026) | any other reader of its result |
 | XMAD | R, I16, C, RC | signed/unsigned halves, .H1 (a, b), .PSL, .MRG, addend .CLO/.CHI/.CBCC | .CSFU, .X, .CC |
 | FSETP | R, C, I | all 16 comparisons, neg, abs, AND/OR/XOR with a predicate, both outputs | |
 | ISETP | R, C, I | 8 comparisons, signed/unsigned, AND/OR/XOR, both outputs, .X (with the condition codes of the low half) | |
@@ -213,7 +213,7 @@ Translated now, with the modifiers listed (everything else is refused with the r
 | TEXS | | 14 modes (1D/2D/3D/cube/2D array, implicit/zero/explicit level, depth compare), component selections, two destinations, half results | |
 | TLDS | | 1D/2D/3D, 2D array, level zero or explicit, offsets, multisample | |
 | TLD4S | | 2D gather, component, depth compare, offset, half results | |
-| TEX, TEX.B | | 1D/2D/3D/cube, arrays, implicit/zero/bias/explicit level, depth compare, mask, offsets (not cube); .B: a handle in a register (below) ; LBA and LLA as bias and level | offsets that are not constants |
+| TEX, TEX.B | | 1D/2D/3D/cube, arrays, implicit/zero/bias/explicit level, depth compare, mask, offsets (not cube); .B: a handle in a register (below) ; LBA and LLA as bias and level | offsets on a cube |
 | TLD, TLD.B | | 1D/2D/3D, arrays, level zero or explicit, mask, offsets, multisample, texture buffers | .CL, cube |
 | TLD4, TLD4.B | | 2D/cube gather, arrays, component, depth compare, mask, one offset or four (PTP: four gathers) | |
 | TXQ, TXQ.B | | dimensions (width, height, depth/layers, levels), also of a texture the program does not sample | other queries, components the texture does not have |

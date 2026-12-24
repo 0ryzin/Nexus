@@ -17,6 +17,7 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
   the driver's limit of allocations; and textures are not kept a second time in RAM.
 - **Films (VP9) take about 40% less of the processor on NEXUS's own engine**; the pictures are the same, bit for bit.
 - **Shaders that read one texture in two ways** (a shadow map also as a plain picture, for example) no longer stop a game on NEXUS's own engine.
+- **Shaders that take a sine, cosine or power of two inside a short condition** no longer stop a game on NEXUS's own engine.
 - **A quick second press of a key** is no longer missed by NEXUS's own engine, above all right after NEXUS Home or a dialog closes.
 - **NEXUS's own engine** gives a game the console's error, instead of stopping it, when it reads past the end of a storage of the system.
 - **Saving on NEXUS's own engine** copies only the files that changed, so the game stands still for a shorter time, and waits for a virus scanner that has a save file open instead of telling the game that saving failed.

@@ -2744,10 +2744,11 @@ public:
     }
 
     bool Rro() {
-        if (guard_) return Unsupported("predicated RRO");
         const u32 x = FMod(SrcB(true), insn_.Bit(49), insn_.Bit(45));
         SetReg(insn_.rd, x); // the value itself; only MUFU may read it (see Mufu)
-        if (insn_.rd != 255) rro_[insn_.rd] = insn_.Bit(39) ? 1 : 0; // .EX2 or .SINCOS
+        // .EX2 or .SINCOS. (Under a guard, as in a short "if", the register keeps its old value for the threads that do not take
+        // it, and other instructions may read that.)
+        if (insn_.rd != 255 && !guard_) rro_[insn_.rd] = insn_.Bit(39) ? 1 : 0;
         return true;
     }
     // XMAD: 16 x 16-bit multiply-add. a16 = a's low or high half (.H1), b16 likewise, each signed or
