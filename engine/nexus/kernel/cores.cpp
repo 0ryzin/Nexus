@@ -49,7 +49,7 @@ void Kernel::Poke(u32 core) {
 }
 void Kernel::KickAll() {
     if (!opt_.core_threads) return;
-    for (u32 c = 0; c < kCoreCount; ++c) PokeAfter(c);
+    for (u32 c = 0; c < cores_in_use_; ++c) PokeAfter(c);
 }
 void Kernel::Enter() {
     for (int spins = HostHasRoom() ? 200 : 0; spins; --spins) { if (lock_.try_lock()) return; Pause(); }
@@ -59,7 +59,7 @@ void Kernel::Leave() {
     // (a core that is woken while the lock is held would only wait for the lock)
     const u32 wake = std::exchange(pokes_, 0);
     lock_.unlock();
-    for (u32 c = 0; c < kCoreCount; ++c) if (wake >> c & 1) Poke(c);
+    for (u32 c = 0; c < cores_in_use_; ++c) if (wake >> c & 1) Poke(c);
 }
 
 // A thread became runnable, or more urgent, or its cores changed.
@@ -68,7 +68,7 @@ void Kernel::Kick(Thread& t) {
     const auto wants = [&](u32 c) { const auto& now = host_cores_[c].current; return !now || t.priority < now->priority; };
     const u32 ideal = static_cast<u32>(t.ideal_core) % kCoreCount;
     if (wants(ideal)) { PokeAfter(ideal); return; }
-    for (u32 c = 0; c < kCoreCount; ++c) // another core it may run on that has nothing to do
+    for (u32 c = 0; c < cores_in_use_; ++c) // another core it may run on that has nothing to do
         if ((t.affinity_mask >> c & 1) && host_cores_[c].idle) { PokeAfter(c); return; }
 }
 
@@ -227,14 +227,14 @@ RunResult Kernel::RunCores(u64 max_instructions) {
     clock_start_.store(WallNs(), std::memory_order_release);
     const HostTimerPeriod fine;
     std::array<std::thread, kCoreCount> threads;
-    for (u32 c = 0; c < kCoreCount; ++c) threads[c] = std::thread([this, c, max_instructions] { CoreMain(c, max_instructions); });
+    for (u32 c = 0; c < cores_in_use_; ++c) threads[c] = std::thread([this, c, max_instructions] { CoreMain(c, max_instructions); });
     while (!halt_) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         Enter(); // (services see what the host's part of this changes only between calls)
         if (pacer && !halt_ && !pacer(Ticks())) Halt(RunResult::InstructionLimit, "");
         Leave();
     }
-    for (auto& t : threads) t.join();
+    for (auto& t : threads) if (t.joinable()) t.join();
     const u64 now = WallTicks();
     clock_start_.store(-1, std::memory_order_release);
     clock_base_.store(now, std::memory_order_relaxed);

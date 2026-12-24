@@ -111,7 +111,7 @@ int nx_main(Handle main_thread) {
     CHECK(hz == 31250000 && t1 - t0 >= 625000 && t1 - t0 < 62500000 && t0 >= s0 && s1 >= t1, "a counter of 31.25 MHz: 20 ms", t1 - t0, hz);
 
     Handle h[3] = {0, 0, 0};
-    for (s32 k = 0; k < 3; ++k) if (svcCreateThread(&h[k], worker, 0, stacks[k] + sizeof stacks[k], 44, k) || svcStartThread(h[k])) svcBreak(0, 1, (u64)k);
+    for (s32 k = 0; k < 3; ++k) if (svcCreateThread(&h[k], worker, 0, stacks[k] + sizeof stacks[k], 44, k + 3) || svcStartThread(h[k])) svcBreak(0, 1, (u64)k);
     for (u32 k = 0; k < 3; ++k) { s32 index; svcWaitSynchronization(&index, &h[k], 1, -1); }
     CHECK(counter == 3 * kRounds, "LDADD on three cores", counter, 3 * kRounds);
     CHECK(pair[0] == 3 * kRounds && pair[1] == 9 * kRounds, "CASP on three cores", pair[0], pair[1]);

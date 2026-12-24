@@ -384,6 +384,7 @@ std::shared_ptr<kernel::ServiceObject> MakeAppletOE(std::shared_ptr<HostConfig> 
     st->Update();
     auto s = std::make_shared<TableService>("appletOE");
     s->On(0, [st](CmifContext& c) { c.out_objects.push_back(MakeApplicationProxy(st)); return kReplied; }); // OpenApplicationProxy(pid, process handle)
+    s->On(10, ForSwitch2([st](CmifContext& c) { c.out_objects.push_back(MakeApplicationProxy(st)); return kReplied; })); // the same, as the Switch 2's SDK asks
     return s;
 }
 

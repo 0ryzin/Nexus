@@ -24,7 +24,7 @@ for part in a.svcs.split(","):
     lo, _, hi = part.partition("-")
     svcs.update(range(int(lo, 0), int(hi or lo, 0) + 1))
 kc = []
-kc.append(0b0111 | (63 << 4) | (24 << 10) | (0 << 16) | (3 << 24))  # ThreadInfo: priorities 24..63, cores 0..3
+kc.append(0b0111 | (63 << 4) | (24 << 10) | (0 << 16) | ((5 if a.program_id >> 56 == 4 else 3) << 24))  # ThreadInfo: priorities 24..63, cores 0..3 (Switch 2: 0..5)
 for index in range(6):
     mask = sum(1 << (s - 24 * index) for s in svcs if 24 * index <= s < 24 * index + 24)
     if mask: kc.append(0b01111 | (mask << 5) | (index << 29))

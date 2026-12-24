@@ -79,8 +79,8 @@ static void network(void) {
     // ---- sockets ----
     CHECK(get("bsd:u", &bsd) == 0, "bsd:u");
     struct { u32 config[8]; u64 pid, size; } init = {{1}, 0, 0x1000};
-    u64 pid = 0;
-    CHECK(serviceDispatchInOut(&bsd, 0, init, pid, .in_send_pid = true, .in_num_handles = 1, .in_handles = { 0xFFFF8001 }) == 0 && pid, "RegisterClient");
+    u64 pid = 9;
+    CHECK(serviceDispatchInOut(&bsd, 0, init, pid, .in_send_pid = true, .in_num_handles = 1, .in_handles = { 0xFFFF8001 }) == 0 && !pid, "RegisterClient: no error number");
     struct { s32 a, b, c; } in = {2, 1, 6};
     struct { s32 ret, err; } r;
     CHECK(serviceDispatchInOut(&bsd, 2, in, r) == 0 && r.ret == 0, "socket (%d, %d)", r.ret, r.err);

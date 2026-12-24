@@ -40,7 +40,7 @@ namespace nexus::kernel {
 
 class ReadableEvent;
 
-constexpr u32 kCoreCount = 4;
+constexpr u32 kCoreCount = 6; // the most a console gives a game: the Switch 2 (the Switch: 4, Process::Cores)
 constexpr u32 kMutexHasWaiters = 0x40000000; // waiter flag in a user-space mutex word
 
 struct KernelOptions {
@@ -199,6 +199,7 @@ private:
         HostSleeper sleep;
     };
     std::array<Core, kCoreCount> host_cores_;
+    u32 cores_in_use_ = 4; // 6 once a program for the Switch 2 runs (Run)
     std::mutex lock_;                       // the kernel's: everything but guest code
     std::atomic<bool> halt_{false};         // this Run ends
     std::atomic<u64> next_deadline_{~0ull}; // no later than the first deadline or timer

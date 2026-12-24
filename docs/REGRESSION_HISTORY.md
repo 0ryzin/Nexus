@@ -1259,6 +1259,13 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **Final Fantasy Resonance ended itself when its network thread began** (24 Dec 2026, test build 9; 2162-0001, 3.6 s after its start). The memory fix
+  below worked: it reads its data and starts its threads. **Cause:** `bsd:s` RegisterClient answered with the process number (81), as libnx's source names
+  that word; the console's SDK takes the first word for an error number, so its socket library gave up at the start and the first EventFd ended the game.
+  The trail showed it: RegisterClient, then every session to bsd closed, no StartMonitoring. **Fix:** `horizon/offline_services.cpp` answers 0; command 36
+  (newer SDKs) likewise. General: every game that starts Nintendo's socket library. **Test:** `tests/test_services.c`. **Not yet run with the game.**
+- **Ocarina of Time (Switch 2) stopped at its first request** (same build): `appletOE` command 10 opens the application proxy for newer SDKs. Added, and
+  six processor cores for Switch 2 programs (their metadata allows cores 0 to 5). **Test:** `guest_nx2`, `guest_switch2`.
 - **Final Fantasy Resonance gave up with svcBreak** (24 Dec 2026, test builds 7 and 8). The report of build 8 named it: `MapPhysicalMemory` of 0x5ef000
   bytes failed with 0xCE01 (out of resource) while Unreal Engine 5 read `FFRS-Switch.utoc`; it then asked for its system resource (20 MiB, 19.4 of it
   used) and ended itself in `NintendoPlatformMemory.cpp`. **Cause:** `kernel/svc_impl.cpp` counted what svcMapPhysicalMemory maps against the program's

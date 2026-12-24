@@ -55,7 +55,7 @@ int nx_main(Handle main_thread) {
     serviceCreate(&oe, h);
     serviceConvertToDomain(&oe);
     const u64 none = 0;
-    check(!serviceDispatchIn(&oe, 0, none, .in_send_pid = true, .in_num_handles = 1, .in_handles = { 0xFFFF8001 }, .out_num_objects = 1, .out_objects = &proxy) &&
+    check(!serviceDispatchIn(&oe, 10, none, .in_send_pid = true, .in_num_handles = 1, .in_handles = { 0xFFFF8001 }, .out_num_objects = 1, .out_objects = &proxy) &&
           !serviceDispatch(&proxy, 1, .out_num_objects = 1, .out_objects = &self) && !serviceDispatch(&proxy, 20, .out_num_objects = 1, .out_objects = &functions) &&
           !serviceDispatch(&proxy, 60, .out_num_objects = 1, .out_objects = &scale), "am's objects", 0);
     u16 two = 1;

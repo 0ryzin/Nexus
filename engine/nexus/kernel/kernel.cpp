@@ -56,7 +56,7 @@ void Kernel::Post(std::function<void()> fn) {
     }
     posted_.notify_all();
     if (opt_.core_threads)
-        for (u32 c = 0; c < kCoreCount; ++c) if (host_cores_[c].idle) { Poke(c); return; } // (a busy core looks after its slice)
+        for (u32 c = 0; c < cores_in_use_; ++c) if (host_cores_[c].idle) { Poke(c); return; } // (a busy core looks after its slice)
 }
 bool Kernel::WaitForPost(std::chrono::microseconds time) {
     std::unique_lock<std::mutex> l(post_lock_);
@@ -202,7 +202,7 @@ Result Kernel::CreateThread(Process& p, u64 entry, u64 arg, u64 stack_top, i32 p
     if (priority < 0 || priority > 63 || priority < p.caps.highest_priority || priority > p.caps.lowest_priority)
         return result::InvalidPriority;
     if (core == -2) core = p.caps.default_core;
-    if (core < 0 || core >= static_cast<i32>(kCoreCount) || !((p.caps.core_mask >> core) & 1)) return result::InvalidCoreId;
+    if (core < 0 || core >= static_cast<i32>(p.Cores()) || !((p.caps.core_mask >> core) & 1)) return result::InvalidCoreId;
     u64 tls = 0;
     if (const Result r = AllocateTls(p, tls); !r.ok()) return r;
     auto t = std::make_shared<Thread>();
@@ -647,6 +647,8 @@ bool Kernel::EnterUserException(const std::shared_ptr<Thread>& t, Process& p, co
 }
 
 RunResult Kernel::Run(u64 max_instructions) {
+    cores_in_use_ = 4;
+    for (const auto& p : processes_) cores_in_use_ = std::max(cores_in_use_, p->Cores());
     if (opt_.core_threads) return RunCores(max_instructions);
     RunResult res;
     stopped_ = false;
@@ -657,7 +659,7 @@ RunResult Kernel::Run(u64 max_instructions) {
         WakeExpired();
         u64 round_max = 0;
         bool ran = false;
-        for (u32 core = 0; core < kCoreCount && !stopped_; ++core) {
+        for (u32 core = 0; core < cores_in_use_ && !stopped_; ++core) {
             auto t = Pick(core);
             if (!t) continue;
             auto p = t->owner.lock();

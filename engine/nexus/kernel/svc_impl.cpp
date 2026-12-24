@@ -122,7 +122,7 @@ struct SvcImpl {
         if (core == -2) { core = P(c).caps.default_core; mask = u64{1} << core; }
         if (mask & ~P(c).caps.core_mask) return Done(c, result::InvalidCoreId);
         if (mask == 0) return Done(c, result::InvalidCombination);
-        if (core >= static_cast<i32>(kCoreCount) || core < -3) return Done(c, result::InvalidCoreId);
+        if (core >= static_cast<i32>(P(c).Cores()) || core < -3) return Done(c, result::InvalidCoreId);
         if (core >= 0 && !((mask >> core) & 1)) return Done(c, result::InvalidCombination);
         if (!t) return Done(c, result::InvalidHandle);
         if (core == -3) {
@@ -811,7 +811,7 @@ struct SvcImpl {
         if (type == 10) { // IdleTickCount: handle 0, a core or -1 for this one
             if (h != 0) return Done(c, result::InvalidHandle);
             const u64 core = sub == ~u64{0} ? k.running_core_ : sub;
-            if (core >= kCoreCount) return Done(c, result::InvalidCombination);
+            if (core >= self.Cores()) return Done(c, result::InvalidCombination);
             const u64 busy = std::min(ticks(k.busy_cycles_[core]), k.Ticks());
             return out(self.GuestTicks(k.Ticks() - busy));
         }

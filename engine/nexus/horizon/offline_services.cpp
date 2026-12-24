@@ -136,7 +136,10 @@ ServicePtr MakeBsd(const std::string& name, std::shared_ptr<Sockets> st) {
             return f(c, it->second);
         };
     };
-    s->On(0, [](CmifContext& c) { c.Out<u64>(c.client_pid); return kReplied; }); // RegisterClient
+    // RegisterClient. The console's SDK takes the first word for an error number: anything but 0, and it gives sockets up. libnx takes
+    // all eight bytes for the number to monitor with, and only hands it back to StartMonitoring.
+    s->On(0, [](CmifContext& c) { c.Out<i32>(0); c.Out<u32>(0); return kReplied; });
+    s->On(36, [](CmifContext& c) { c.Out<i32>(0); c.Out<u32>(0); return kReplied; }); // the same for newer SDKs (the Switch 2's games)
     s->On(1, Ack());                                                            // StartMonitoring
     auto open = [st, answer](CmifContext& c) {
         Socket k;

@@ -54,6 +54,7 @@ public:
     // A program for the Switch 2: its threads have the newer processor's instructions and see a counter of 31.25 MHz, and
     // svcGetInfo has the types that console added.
     bool switch2 = false;
+    u32 Cores() const { return switch2 ? 6 : 4; }
     u64 CounterHz() const { return switch2 ? 31'250'000 : 19'200'000; }
     // The kernel counts in the Switch's 19.2 MHz ticks; what the program is shown (31.25 / 19.2 = 625 / 384)
     u64 GuestTicks(u64 t) const { return switch2 ? t / 384 * 625 + t % 384 * 625 / 384 : t; }
