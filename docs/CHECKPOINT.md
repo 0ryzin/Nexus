@@ -35,8 +35,8 @@ or change the default without the user's approval.
 after one rerun: its emulator had not started NEXUS in time; nothing in the app had changed). Next: what the user finds on a PC and a Steam Deck.
 How the packages are made, and what was checked: `docs/stage2/PACKAGING.md`.
 
-**Current test build: 8**, from `74dcbda` (24 Dec 2026, 18:07). It showed why Final Fantasy Resonance gave up (docs/REGRESSION_HISTORY.md); the fix goes
-into build 9: read `independent/reports/0100606026F12000.trail.txt` after the user's next run.
+**Current test build: 9**, from `adf4f37` (24 Dec 2026; Windows). Build 8 showed why Final Fantasy Resonance gave up (docs/REGRESSION_HISTORY.md); the fix is
+in build 9: read `independent/reports/0100606026F12000.trail.txt` after the user's next run.
 
 **Brief of 24 Dec 2026, 17:34:** (1) Switch 2 games on the independent engine, in stages (`docs/stage2/SWITCH2.md`; step 1 done, step 2 next: am and
 `nx2:*`), (2) the svcBreak of Final Fantasy Resonance, (3) the matrix `docs/stage2/MATRIX.md` kept current, hourly reports.

@@ -238,7 +238,17 @@ static void TestClassify() {
     CHECK(e.event == GuestEvent::UndefinedInstruction && c.pc == 0x1000, "udf");
     c.pc += 4;
     e = RunSlice(core, c, 100);
-    CHECK(e.event == GuestEvent::NotImplementedInstruction && c.pc == 0x1004, "unimplemented (an LSE atomic) is a NEXUS gap");
+    CHECK(e.event == GuestEvent::UndefinedInstruction && c.pc == 0x1004, "an atomic of the Switch 2's processor (LSE) is undefined on the Switch's");
+    {
+        const u32 word = 0x6E82C420; // FCMLA (vector): neither console's processor has it, and NEXUS says so
+        FlatMemory flat(0x1000, 0x1000);
+        flat.Write(0x1000, &word, 4);
+        cpu::Interpreter other(flat);
+        cpu::State at;
+        at.pc = 0x1000;
+        const GuestExit gap = RunSlice(other, at, 1);
+        CHECK(gap.event == GuestEvent::NotImplementedInstruction && at.pc == 0x1000, "an instruction NEXUS does not have is a gap");
+    }
     c.pc += 4;
     e = RunSlice(core, c, 100);
     CHECK(e.event == GuestEvent::Breakpoint && e.halt.imm == 0x55, "brk");
