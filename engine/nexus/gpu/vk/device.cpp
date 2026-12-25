@@ -484,7 +484,7 @@ bool Device::ImportHost(void* host, VkDeviceSize size, Buffer& out, std::string&
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.pNext = &ext;
     bi.size = size;
-    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     NEXUS_VK_TRY(f_.vkCreateBuffer(device_, &bi, nullptr, &out.buffer), "vkCreateBuffer (imported)");
     VkMemoryRequirements req;
@@ -816,6 +816,12 @@ bool Device::Flush(std::string& why) {
     run.swap(deferred_);
     for (auto& f : run) f();
     return ok;
+}
+
+bool Device::Poll(u64 ns, std::string& why) {
+    if (flying_ && ns) f_.vkWaitForFences(device_, 1, &slots_[(slot_ + kSlots - flying_) % kSlots].fence, VK_TRUE, ns);
+    while (flying_ && Retire(false, why)) {}
+    return lost_.empty();
 }
 
 bool Device::WaitFor(u64 batch, std::string& why) {

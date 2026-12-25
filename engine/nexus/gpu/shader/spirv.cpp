@@ -52,7 +52,7 @@ enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment
              DecLocation = 30, DecComponent = 31, BuiltInPosition = 0, BuiltInPointSize = 1, BuiltInClipDistance = 3,
              BuiltInFragCoord = 15, BuiltInSampleMask = 20, BuiltInSampleId = 18, CapSampleRateShading = 35, ImgSample = 0x40, BuiltInVertexIndex = 42, BuiltInInstanceIndex = 43, CapDenormPreserve = 4464, CapDenormFlushToZero = 4465, CapSignedZeroInfNanPreserve = 4466,
              ModeDenormPreserve = 4459, ModeDenormFlushToZero = 4460, ModeSignedZeroInfNanPreserve = 4461, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScWorkgroup = 4, ScFunction = 7, ScStorageBuffer = 12,
-             DecBlock = 2, DecArrayStride = 6, DecNoContraction = 42, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35, DecIndex = 32, ScPushConstant = 9 };
+             DecBlock = 2, DecInvariant = 18, DecArrayStride = 6, DecNoContraction = 42, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35, DecIndex = 32, ScPushConstant = 9 };
 enum : u32 { GlslSin = 13, GlslCos = 14, GlslExp2 = 29, GlslRoundEven = 2, GlslTrunc = 3, GlslFloor = 8, GlslCeil = 9, GlslFindSMsb = 74, GlslFindUMsb = 75, GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80, GlslInterpolateAtCentroid = 76, GlslInterpolateAtOffset = 78, CapInterpolationFunction = 52, CapTransformFeedback = 53, ModeXfb = 11, DecXfbBuffer = 36, DecXfbStride = 37 };
 constexpr u32 kMostTurns = 1u << 16, kMostTurnsCompute = 1u << 18;
 constexpr u32 kExitPc = 0xFFFFFFFFu, kKillPc = 0xFFFFFFFEu;
@@ -1098,7 +1098,7 @@ public:
             clip_var_ = Var(ScOutput, m.Array(m.F32(), size), {{DecBuiltIn, BuiltInClipDistance}});
         }
         for (u32 addr : p_.outputs) {
-            if (addr >= 0x70 && addr < 0x80) { if (!position_) position_ = Var(ScOutput, m.Vec(m.F32(), 4), {{DecBuiltIn, BuiltInPosition}}); }
+            if (addr >= 0x70 && addr < 0x80) { if (!position_) position_ = Var(ScOutput, m.Vec(m.F32(), 4), {{DecBuiltIn, BuiltInPosition}, {DecInvariant}}); } // (the same position in every program that computes it so: a depth pass, then the colours where the depth is equal)
             else if (addr == 0x6C) { if (!point_size_) point_size_ = Var(ScOutput, m.F32(), {{DecBuiltIn, BuiltInPointSize}}); }
             else if (addr >= 0x2C0 && addr < 0x2E0) { if (!clip_var_ && iface_.clip_planes) clip_var_ = Var(ScOutput, m.Array(m.F32(), 8), {{DecBuiltIn, BuiltInClipDistance}}); }
             else if (addr == 0x64 && iface_.ignore_layer) continue;

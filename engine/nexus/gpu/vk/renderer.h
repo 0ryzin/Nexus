@@ -12,6 +12,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <map>
 #include <set>
@@ -30,6 +31,7 @@
 #include "gpu/vk/stream_cache.h"
 #include "gpu/vk/textures.h"
 #include "gpu/vk/tiler.h"
+#include "gpu/vk/scene_log.h"
 
 namespace nexus::gpu::vk {
 
@@ -59,6 +61,12 @@ public:
     std::string Report(const ReportCall& r, AddressSpace& as) override;
     std::string ClearCounter(u32 report) override { return counters_.Clear(report); }
     std::string Flush(AddressSpace& as) override;
+    std::string Submit(AddressSpace& as) override;
+    bool Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f) override;
+    bool Poll(u64 ns) override;
+    // Why the renderer waited for the device: a synchronisation point, an engine's reads and writes, a change of mappings.
+    struct Waits { std::atomic<u64> sync{0}, read{0}, write{0}, map{0}, report{0}; };
+    const Waits& waits() const { return why_waited_; }
     void SetConcurrent(bool on) override { surfaces_.lock = &lock; surfaces_.concurrent = on; }
     // AccessObserver: render targets that overlap an engine's access are written back first
     bool BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size, Kind kind) override;
@@ -86,6 +94,7 @@ public:
     // guest memory used in place by shaders (when the device can import host memory)
     const GuestMemoryView& guest_view() const { return view_; }
     const Tiler& tiler() const { return tiler_; }
+    SceneLog& scene() { return scene_; }
 
 private:
     void Attach(AddressSpace& as);
@@ -98,13 +107,18 @@ private:
     void AfterInPlace(const GlobalWindows& gw, const AddressSpace& as);
     bool batch_in_place_ = false; // recorded work that is not done uses guest memory in place (global memory)
     // Where: an engine's own access has to wait for that work only when they touch the same bytes and one writes.
-    struct InPlaceUse { AddressSpace::Place at; bool write = false; }; // (no place: anywhere)
+    struct InPlaceUse { AddressSpace::Place at; bool write = false; u64 batch = 0; }; // (no place: anywhere)
     std::vector<InPlaceUse> batch_uses_;
+    Waits why_waited_;
+    bool signalling_ = false; // a signal is being written: what it says is done is not looked for
+    std::string AfterWork(AddressSpace& as);
     void NoteInPlace(const AddressSpace::Place& at, bool write);
-    bool InTheWay(const AddressSpace& as, u64 gpu_addr, u64 size, Kind kind) const;
+    bool InTheWay(const AddressSpace& as, u64 gpu_addr, u64 size, Kind kind);
     Device& dev_;
     GuestMemoryView view_;
     Tiler tiler_{dev_, view_};
+    SceneLog scene_{dev_};
+    void LogDispatch(const ComputeCall& c, const std::vector<u32>& images, const std::string& textures, AddressSpace& as);
     SurfaceCache surfaces_;
     MaskedClear masked_clear_;
     TextureCache textures_; // sampled textures kept between operations (gpu/vk/textures.h)

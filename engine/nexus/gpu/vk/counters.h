@@ -8,6 +8,8 @@
 // reports (or a report after a clear), which this does not change. Original NEXUS code.
 #pragma once
 
+#include <functional>
+
 #include <map>
 #include <string>
 
@@ -48,6 +50,9 @@ public:
     void SetFeedbackBytes(u64 bytes);
     // Reports not yet written that touch [lo, hi).
     bool Pending(const AddressSpace& as, u64 lo, u64 hi) const;
+    bool any_pending() const { return !waiting_.empty(); }
+    // `f` writes `bytes` there (none: something else) once everything submitted has completed; until then it is pending.
+    void Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f);
     void Forget(const AddressSpace& as);
 
 private:

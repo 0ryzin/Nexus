@@ -25,6 +25,7 @@ DeviceLimits DeviceLimits::From(const VkPhysicalDeviceLimits& l) {
     d.framebuffer_width = l.maxFramebufferWidth;
     d.framebuffer_height = l.maxFramebufferHeight;
     d.framebuffer_layers = std::min(l.maxFramebufferLayers, l.maxImageArrayLayers);
+    d.texel_buffer_align = static_cast<u32>(std::max<VkDeviceSize>(l.minTexelBufferOffsetAlignment, 1));
     d.texel_buffer_elements = l.maxTexelBufferElements;
     d.max_lod_bias = l.maxSamplerLodBias;
     return d;

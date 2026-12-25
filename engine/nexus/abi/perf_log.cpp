@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "common/named_thread.h"
 #include "abi/perf_log.h"
 
 #include <algorithm>
@@ -33,7 +34,7 @@ std::string PerfLog::Open(const std::string& path, const std::string& head) {
     file_ = std::fopen(p.c_str(), "w");
 #endif
     if (!file_) return "the performance log cannot be written";
-    std::fprintf(file_, "%s\n   play s  frames     fps  1%%low  worst ms  >50ms   cpu %%  gpu ms/f  gpu wait %%  waits/frame  draws/frame  programs  pipelines  shaders ms   RAM MiB  VRAM MiB\n", head.c_str());
+    std::fprintf(file_, "%s\n   play s  frames     fps  1%%low  worst ms  >50ms   cpu %%  gpu ms/f  gpu wait %%  waits/frame  draws/frame  programs  pipelines  shaders ms   RAM MiB  VRAM MiB  %% of a processor, by thread\n", head.c_str());
     std::fflush(file_);
     begin_ = line_ = last_ = clock::now();
     host_before_ = HostStats::Now();
@@ -60,13 +61,23 @@ void PerfLog::Write(const Counters& now, double seconds) {
     const HostStats host = HostStats::Now();
     const double wall = std::chrono::duration<double>(clock::now() - line_).count();
     const u64 slow = static_cast<u64>(std::count_if(f.begin(), f.end(), [](float x) { return x > 50; }));
+    std::string threads;
+    const auto times = NamedThread::Times();
+    for (const auto& [name, t] : times) {
+        double before = 0;
+        for (const auto& [n, b] : threads_before_) if (n == name && b <= t) before = b;
+        char one[48];
+        std::snprintf(one, sizeof one, "%s%s %.0f", threads.empty() ? "" : ", ", name.c_str(), wall > 0 ? (t - before) / wall * 100 : 0);
+        threads += one;
+    }
+    threads_before_ = times;
     const double draws = f.empty() ? 0 : static_cast<double>(now.draws - before_.draws) / static_cast<double>(f.size());
-    std::fprintf(file_, "%9.0f %7zu %7.1f %6.1f %9.1f %6llu %7.0f %9.2f %11.1f %12.1f %12.0f %9llu %10llu %11.1f %9.0f %9.0f\n", played_, f.size(), seconds > 0 ? static_cast<double>(f.size()) / seconds : 0, Low1(f),
+    std::fprintf(file_, "%9.0f %7zu %7.1f %6.1f %9.1f %6llu %7.0f %9.2f %11.1f %12.1f %12.0f %9llu %10llu %11.1f %9.0f %9.0f  %s\n", played_, f.size(), seconds > 0 ? static_cast<double>(f.size()) / seconds : 0, Low1(f),
                  f.empty() ? 0.0 : static_cast<double>(*std::max_element(f.begin(), f.end())), static_cast<unsigned long long>(slow), wall > 0 ? (host.cpu - host_before_.cpu) / wall * 100 : 0,
                  f.empty() ? 0 : Ms(now.gpu_busy_ns - before_.gpu_busy_ns) / static_cast<double>(f.size()),
                  wall > 0 ? Ms(now.gpu_wait_ns - before_.gpu_wait_ns) / wall / 10 : 0, f.empty() ? 0 : static_cast<double>(now.gpu_waits - before_.gpu_waits) / static_cast<double>(f.size()), draws, static_cast<unsigned long long>(now.programs - before_.programs),
                  static_cast<unsigned long long>(now.pipelines - before_.pipelines), Ms(now.program_ns - before_.program_ns + now.pipeline_ns - before_.pipeline_ns), static_cast<double>(host.memory) / kMiB,
-                 static_cast<double>(now.video_memory) / kMiB);
+                 static_cast<double>(now.video_memory) / kMiB, threads.c_str());
     std::fflush(file_);
     most_memory_ = std::max(most_memory_, host.memory);
     most_video_ = std::max(most_video_, now.video_memory);
@@ -88,6 +99,7 @@ void PerfLog::Close() {
     std::fprintf(file_, "made while playing: %llu programs in %.0f ms, %llu pipelines in %.0f ms (the slowest %.0f ms), %llu draws left out meanwhile\nread: %.0f MiB of the game's data, for which its threads waited %.0f ms (the longest %.0f ms)\nRAM: %.0f MiB at the start, %.0f MiB at most; VRAM: %.0f MiB at most\n",
                  static_cast<unsigned long long>(latest_.programs), Ms(latest_.program_ns), static_cast<unsigned long long>(latest_.pipelines), Ms(latest_.pipeline_ns), Ms(latest_.pipeline_worst_ns), static_cast<unsigned long long>(latest_.left_out), static_cast<double>(latest_.read_bytes) / kMiB, Ms(latest_.read_ns), Ms(latest_.read_worst_ns),
                  static_cast<double>(first_memory_) / kMiB, static_cast<double>(most_memory_) / kMiB, static_cast<double>(most_video_) / kMiB);
+    if (!waits.empty()) std::fprintf(file_, "%s\n", waits.c_str());
     std::fclose(file_);
     file_ = nullptr;
 }

@@ -23,8 +23,61 @@ u8 NeedBit(Access k) {
 }
 } // namespace
 
-MemoryBlock::MemoryBlock(u64 size)
-    : size_((size + kPageMask) & ~kPageMask), data_(AllocateHost(size_)) {}
+struct HostChunk {
+    static constexpr size_t kUnits = MemoryBlock::kChunk / kHostAllocationAlign;
+    HostAllocation memory = AllocateHost(MemoryBlock::kChunk);
+    std::vector<bool> taken = std::vector<bool>(kUnits), dirty = std::vector<bool>(kUnits); // (under Pool's lock)
+    size_t next = 0; // where to look first
+};
+namespace {
+struct Pool {
+    std::mutex lock;
+    std::vector<std::weak_ptr<HostChunk>> chunks;
+};
+Pool& ThePool() { static Pool* const p = new Pool; return *p; } // (blocks may go after static objects have)
+bool Take(HostChunk& c, size_t n, size_t& at) {
+    for (const size_t from : {c.next, size_t{0}})
+        for (size_t i = from, run = 0; i < HostChunk::kUnits; ++i) {
+            run = c.taken[i] ? 0 : run + 1;
+            if (run == n) { at = i + 1 - n; c.next = i + 1; return true; }
+        }
+    return false;
+}
+} // namespace
+
+MemoryBlock::MemoryBlock(u64 size) : size_((size + kPageMask) & ~kPageMask) {
+    if (size_ > kShared) { own_ = AllocateHost(size_); data_ = own_.get(); return; }
+    const size_t n = static_cast<size_t>(HostAllocationSize(size_ ? size_ : 1) / kHostAllocationAlign);
+    size_t at = 0;
+    std::vector<bool> used;
+    {
+        Pool& pool = ThePool();
+        std::lock_guard<std::mutex> g(pool.lock);
+        for (auto it = pool.chunks.begin(); it != pool.chunks.end() && !chunk_;) {
+            auto c = it->lock();
+            if (!c) { it = pool.chunks.erase(it); continue; }
+            if (Take(*c, n, at)) chunk_ = std::move(c);
+            ++it;
+        }
+        if (!chunk_) {
+            chunk_ = std::make_shared<HostChunk>();
+            pool.chunks.push_back(chunk_);
+            Take(*chunk_, n, at);
+        }
+        for (size_t k = 0; k < n; ++k) { used.push_back(chunk_->dirty[at + k]); chunk_->taken[at + k] = chunk_->dirty[at + k] = true; }
+    }
+    data_ = chunk_->memory.get() + at * kHostAllocationAlign;
+    for (size_t k = 0; k < n; ++k) if (used[k]) std::memset(data_ + k * kHostAllocationAlign, 0, kHostAllocationAlign); // new memory is empty
+}
+MemoryBlock::~MemoryBlock() {
+    if (!chunk_) return;
+    std::lock_guard<std::mutex> g(ThePool().lock);
+    const size_t at = static_cast<size_t>(data_ - chunk_->memory.get()) / kHostAllocationAlign, n = static_cast<size_t>(HostAllocationSize(size_ ? size_ : 1) / kHostAllocationAlign);
+    for (size_t k = 0; k < n; ++k) chunk_->taken[at + k] = false;
+    chunk_->next = std::min(chunk_->next, at);
+}
+const u8* MemoryBlock::alloc() const { return chunk_ ? chunk_->memory.get() : data_; }
+u64 MemoryBlock::alloc_size() const { return chunk_ ? kChunk : HostAllocationSize(size_); }
 
 MemoryBlock::Track& MemoryBlock::MakeTrack() {
     std::lock_guard<std::mutex> g(track_lock_);
@@ -553,8 +606,8 @@ bool AddressSpace::HostRuns(u64 addr, u64 size, std::vector<HostRun>& out) {
         }
         const u64 lo = std::max(addr, pn << kPageShift), hi = std::min(end, run_end << kPageShift);
         MemoryBlock& b = *p0->block;
-        out.push_back({lo, hi - lo, b.data() + p0->offset + (lo - (pn << kPageShift)), b.data(), b.alloc_size(),
-                       std::shared_ptr<const void>(p0->block, b.data())});
+        out.push_back({lo, hi - lo, b.data() + p0->offset + (lo - (pn << kPageShift)), const_cast<u8*>(b.alloc()), b.alloc_size(),
+                       b.alloc_owner() ? b.alloc_owner() : std::shared_ptr<const void>(p0->block, b.data())});
         pn = run_end;
     }
     return true;

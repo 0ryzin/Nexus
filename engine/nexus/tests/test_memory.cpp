@@ -9,6 +9,7 @@
 #include <map>
 #include <random>
 #include <thread>
+#include <set>
 #include <vector>
 
 #include "cpu/a64_interp.h"
@@ -511,8 +512,24 @@ struct Timed {
 static void TestHostRuns() {
     AddressSpace as(39);
     BlockPtr a = std::make_shared<MemoryBlock>(0x10000), b = std::make_shared<MemoryBlock>(0x3000);
-    CHECK(reinterpret_cast<uintptr_t>(a->data()) % kHostAllocationAlign == 0 && a->alloc_size() == 0x10000 && b->alloc_size() == 0x10000,
-          "host allocations aligned and padded to 64 KiB");
+    CHECK(reinterpret_cast<uintptr_t>(a->data()) % kHostAllocationAlign == 0 && a->alloc_size() == MemoryBlock::kChunk && a->alloc() == b->alloc(),
+          "host allocations aligned; small blocks share one");
+    { // thousands of blocks are few allocations; what is given out again is empty
+        std::vector<BlockPtr> many;
+        std::set<const u8*> allocs;
+        for (u32 k = 0; k < 5000; ++k) { many.push_back(std::make_shared<MemoryBlock>(0x1000 + k % 40 * 0x1000)); allocs.insert(many.back()->alloc()); std::memset(many.back()->data(), 0x55, many.back()->size()); }
+        CHECK(allocs.size() < 20, "5000 blocks in %zu allocations", allocs.size());
+        for (size_t k = 0; k < many.size(); k += 2) many[k].reset();
+        bool empty = true, apart = true;
+        for (size_t k = 0; k < many.size(); k += 2) {
+            many[k] = std::make_shared<MemoryBlock>(0x1000 + k % 40 * 0x1000);
+            for (u64 i = 0; i < many[k]->size(); i += 64) empty &= many[k]->data()[i] == 0;
+        }
+        for (size_t k = 1; k < many.size(); k += 2) apart &= many[k]->data()[0] == 0x55 && many[k]->data()[many[k]->size() - 1] == 0x55;
+        CHECK(empty && apart, "blocks made again are empty, the others untouched");
+        const BlockPtr large = std::make_shared<MemoryBlock>(u64{9} << 20);
+        CHECK(large->alloc() == large->data() && large->alloc_size() == u64{9} << 20 && !large->alloc_owner(), "a large block has its own");
+    }
     const u64 g0 = as.MapGeneration();
     // 0x100000: a[0x0000..0x4000); 0x104000: b[0..0x3000); hole; 0x10A000: a[0x8000..0x9000), a[0x4000..0x5000)
     CHECK(as.Map(0x100000, 0x4000, a, 0, PermRW) == Result::Ok, "map a");
@@ -523,11 +540,11 @@ static void TestHostRuns() {
     CHECK(as.HostRuns(0x100800, 0x10000, runs), "HostRuns supported");
     bool ok = runs.size() == 4;
     if (ok) {
-        ok &= runs[0].addr == 0x100800 && runs[0].size == 0x3800 && runs[0].host == a->data() + 0x800 && runs[0].alloc == a->data();
-        ok &= runs[1].addr == 0x104000 && runs[1].size == 0x3000 && runs[1].host == b->data() && runs[1].alloc == b->data() && runs[1].alloc_size == 0x10000;
+        ok &= runs[0].addr == 0x100800 && runs[0].size == 0x3800 && runs[0].host == a->data() + 0x800 && runs[0].alloc == a->alloc();
+        ok &= runs[1].addr == 0x104000 && runs[1].size == 0x3000 && runs[1].host == b->data() && runs[1].alloc == b->alloc() && runs[1].alloc_size == MemoryBlock::kChunk;
         ok &= runs[2].addr == 0x10A000 && runs[2].size == 0x1000 && runs[2].host == a->data() + 0x8000;
         ok &= runs[3].addr == 0x10B000 && runs[3].size == 0x1000 && runs[3].host == a->data() + 0x4000;
-        ok &= runs[0].owner.get() == a->data() && runs[0].owner.use_count() >= 2;
+        ok &= runs[0].owner && runs[0].owner.use_count() >= 2;
     }
     CHECK(ok, "runs: clipped start, block change, hole, non-contiguous offset (%zu runs)", runs.size());
     runs.clear();
@@ -535,13 +552,17 @@ static void TestHostRuns() {
     CHECK(runs.size() == 2 && runs[0].addr == 0x10A800 && runs[0].size == 0x800 && runs[1].size == 0x800, "a range ending inside a page");
     runs.clear();
     CHECK(as.HostRuns(0x200000, 0x5000, runs) && runs.empty(), "an unmapped range has no runs");
-    // an owner keeps the block alive after it is unmapped
-    std::weak_ptr<MemoryBlock> wb = b;
+    // an owner keeps the allocation after the block is unmapped (a large block's: the block; a small one's: what it shares)
+    BlockPtr big = std::make_shared<MemoryBlock>(u64{9} << 20);
+    std::weak_ptr<MemoryBlock> wb = big;
+    CHECK(as.Map(0x10000000, 0x3000, big, 0, PermRW) == Result::Ok, "a large block");
+    big.reset();
     runs.clear();
-    as.HostRuns(0x104000, 0x3000, runs);
+    as.HostRuns(0x10000000, 0x3000, runs);
     const u64 g1 = as.MapGeneration();
     b.reset();
     CHECK(as.Unmap(0x104000, 0x3000) == Result::Ok && as.MapGeneration() != g1, "Unmap changes the generation");
+    CHECK(as.Unmap(0x10000000, 0x3000) == Result::Ok, "unmap the large block");
     CHECK(!wb.expired(), "a run's owner keeps the block");
     runs.clear();
     CHECK(wb.expired(), "released with the last run");

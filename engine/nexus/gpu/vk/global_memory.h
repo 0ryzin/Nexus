@@ -45,7 +45,9 @@ public:
     void BeginOperation() { prepared_ = nullptr; }
     // The device's address of [gpu_addr, gpu_addr + size) when that is one piece for it (after Prepare); otherwise 0.
     u64 Find(u64 gpu_addr, u64 size) const;
-    struct Entry { u64 base, size, host; }; // GPU address, bytes, the device's address
+    bool Find(u64 gpu_addr, u64 size, VkBuffer& buffer, VkDeviceSize& offset) const; // the same as a place in an imported buffer
+    // GPU address, bytes, the device's address; the imported buffer and the place in it
+    struct Entry { u64 base, size, host; VkBuffer buffer = VK_NULL_HANDLE; VkDeviceSize offset = 0; };
     VkDescriptorBufferInfo table() const { return {table_.buffer, 0, table_.size}; }
 
     struct Stats {
@@ -69,6 +71,7 @@ private:
     std::string Rebuild(AddressSpace& as);
     std::string BuildTable(AddressSpace& as);
     void ReleaseUnused();
+    const Entry* At(u64 gpu_addr, u64 size) const;
     const AddressSpace* prepared_ = nullptr;
     std::vector<Entry> entries_; // of the table
     std::string failed_; // why there is no table for this state of the address space

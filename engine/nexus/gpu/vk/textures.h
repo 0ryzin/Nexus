@@ -116,6 +116,8 @@ public:
     // Descriptor writes into `set`; `infos` must stay alive until the writes are made.
     void AddWrites(VkDescriptorSet set, std::vector<VkDescriptorImageInfo>& infos, std::vector<VkWriteDescriptorSet>& writes) const;
     void Destroy();
+    std::string Describe() const; // for SceneLog: where they are, their formats and sizes
+    void Recorded(); // after the operation: buffers that its programs read in place are noted
     bool uploads() const; // RecordUpload has something to record
     size_t size() const { return texs_.size(); }
     u32 buffers() const; // how many are texel buffers (UNIFORM_TEXEL_BUFFER descriptors)

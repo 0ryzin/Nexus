@@ -4,6 +4,8 @@
 
 #include <algorithm>
 
+#include "common/named_thread.h"
+
 namespace nexus::gpu {
 
 bool Gpu::Submit(Channel& ch, const std::vector<GpfifoEntry>& entries, u32 increments, std::string& gap, Fence wait) {
@@ -112,6 +114,7 @@ void Gpu::StopThread() {
     wake_.notify_all();
     thread_.join();
     threaded_ = false;
+    if (renderer) while (renderer->Poll(~u64{0} >> 1)) {}
     interrupt_.fetch_sub(1);
     queue_.clear();
     if (!idle_ && busy_) busy_(false);
@@ -130,9 +133,20 @@ bool Gpu::Yield() {
 }
 
 void Gpu::Work() {
+    const NamedThread mine("graphics");
     std::unique_lock<std::mutex> l(queue_lock_);
+    bool pending = false; // signals that wait for the device
     for (;;) {
         const auto ready = [this] { return stop_ || ((!queue_.empty() || again_) && !interrupt_.load()); };
+        if (pending && !ready()) { // nothing else to do: wait for it, a little at a time (a core may want its pages)
+            l.unlock();
+            Lock().Take();
+            pending = renderer->Poll(500'000);
+            Lock().Give();
+            l.lock();
+            again_ = true; // (a channel may have waited for that)
+            progress_.notify_all();
+        }
         if (!polls_) wake_.wait(l, ready);
         else if (!wake_.wait_for(l, std::chrono::microseconds(100), ready)) { // a word that the CPU writes: nobody tells
             if (interrupt_.load()) continue;
@@ -150,10 +164,11 @@ void Gpu::Work() {
             if (q.ch && std::find(channels_.begin(), channels_.end(), q.ch) != channels_.end()) q.ch->queue.insert(q.ch->queue.end(), q.items.begin(), q.items.end());
             RunQueued(gap);
         }
+        pending = renderer && renderer->Poll(0);
         Lock().Give();
         l.lock();
         if (gap_.empty()) gap_ = gap;
-        if (queue_.empty() && !again_ && !interrupt_.load()) { idle_ = true; if (busy_) busy_(false); }
+        if (queue_.empty() && !again_ && !pending && !interrupt_.load()) { idle_ = true; if (busy_) busy_(false); }
         progress_.notify_all();
     }
 }

@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// What each step of one frame drew, for the report: the programs' addresses, the targets with their formats, sizes and
+// averages, the textures' places. A wrong picture is found by the first step whose numbers are wrong. Nothing of the
+// game's own data: addresses and averages only. Original NEXUS code.
+#pragma once
+
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "gpu/gpu.h"
+#include "gpu/vk/device.h"
+#include "gpu/vk/surfaces.h"
+
+namespace nexus::gpu::vk {
+
+class SceneLog {
+public:
+    explicit SceneLog(Device& dev) : dev_(dev) {}
+    // Any thread: from now on, until Finish.
+    void Start() { fresh_ = true; on_ = true; }
+    std::vector<std::string> Finish();
+    bool on() const { return on_.load(std::memory_order_relaxed); }
+
+    // One draw or clear. Those to the same targets make one line, with what the targets hold after the last of them.
+    void Draw(const std::string& what, const std::vector<CachedSurface*>& targets, const std::string& textures);
+    void Other(const std::string& what); // a launch, a copy
+    void EndPass();                      // (looks at the targets: waits for the device)
+
+private:
+    static constexpr size_t kMost = 1500;
+    std::string Look(const CachedSurface& s);
+    void Add(std::string s);
+    Device& dev_;
+    void Fresh() { if (fresh_.exchange(false)) { count_ = 0; targets_.clear(); ids_.clear(); } } // (what an earlier frame left)
+    std::atomic<bool> on_{false}, fresh_{false};
+    std::mutex lock_;
+    std::vector<std::string> lines_;
+    std::vector<CachedSurface*> targets_;
+    std::vector<u64> ids_;
+    std::string first_, last_, textures_;
+    u32 count_ = 0;
+};
+
+} // namespace nexus::gpu::vk

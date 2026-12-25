@@ -55,6 +55,10 @@ u64 Tiler::Address(AddressSpace& as, u64 gpu_addr, u64 size) {
     return view_.Find(gpu_addr, size);
 }
 
+bool Tiler::Buffer(AddressSpace& as, u64 gpu_addr, u64 size, VkBuffer& buffer, VkDeviceSize& offset) {
+    return On() && view_.available() && size && view_.Prepare(as).empty() && view_.Find(gpu_addr, size, buffer, offset);
+}
+
 bool Tiler::Scratch(VkDeviceSize bytes, VkBuffer& out, std::string& why) {
     if (scratch_.size < bytes) {
         dev_.DestroyBuffer(scratch_); // (after the work that uses it)

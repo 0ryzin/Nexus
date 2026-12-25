@@ -12,6 +12,7 @@
 #include <thread>
 #include <utility>
 
+#include "common/named_thread.h"
 #include "kernel/kernel.h"
 
 namespace nexus::kernel {
@@ -279,7 +280,7 @@ RunResult Kernel::RunCores(u64 max_instructions) {
     clock_start_.store(WallNs(), std::memory_order_release);
     const HostTimerPeriod fine;
     std::array<std::thread, kCoreCount> threads;
-    for (u32 c = 0; c < cores_in_use_; ++c) threads[c] = std::thread([this, c, max_instructions] { CoreMain(c, max_instructions); });
+    for (u32 c = 0; c < cores_in_use_; ++c) threads[c] = std::thread([this, c, max_instructions] { const NamedThread mine("core " + std::to_string(c)); CoreMain(c, max_instructions); });
     while (!halt_) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         Enter(); // (services see what the host's part of this changes only between calls)

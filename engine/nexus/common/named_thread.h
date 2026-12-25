@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// How much of a processor the engine's main threads use, one by one, for the performance log: which of them a slow game
+// waits for. Original NEXUS code.
+#pragma once
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <ctime>
+#include <pthread.h>
+#endif
+
+namespace nexus {
+
+class NamedThread { // on the thread itself, for as long as it runs
+public:
+    explicit NamedThread(std::string name) : name_(std::move(name)) {
+#ifdef _WIN32
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &thread_, 0, FALSE, DUPLICATE_SAME_ACCESS);
+#else
+        pthread_getcpuclockid(pthread_self(), &clock_);
+#endif
+        std::lock_guard<std::mutex> g(Lock());
+        All().push_back(this);
+    }
+    ~NamedThread() {
+        std::lock_guard<std::mutex> g(Lock());
+        std::erase(All(), this);
+#ifdef _WIN32
+        CloseHandle(thread_);
+#endif
+    }
+    NamedThread(const NamedThread&) = delete;
+    NamedThread& operator=(const NamedThread&) = delete;
+    // Seconds of processor time so far, by name.
+    static std::vector<std::pair<std::string, double>> Times() {
+        std::lock_guard<std::mutex> g(Lock());
+        std::vector<std::pair<std::string, double>> out;
+        for (const NamedThread* t : All()) out.emplace_back(t->name_, t->Seconds());
+        return out;
+    }
+
+private:
+    double Seconds() const {
+#ifdef _WIN32
+        FILETIME a, b, k, u;
+        if (!GetThreadTimes(thread_, &a, &b, &k, &u)) return 0;
+        const auto t = [](const FILETIME& f) { return static_cast<double>(static_cast<unsigned long long>(f.dwHighDateTime) << 32 | f.dwLowDateTime) / 1e7; };
+        return t(k) + t(u);
+#else
+        timespec t{};
+        return clock_gettime(clock_, &t) ? 0 : static_cast<double>(t.tv_sec) + static_cast<double>(t.tv_nsec) / 1e9;
+#endif
+    }
+    static std::mutex& Lock() { static std::mutex m; return m; }
+    static std::vector<NamedThread*>& All() { static std::vector<NamedThread*> v; return v; }
+    std::string name_;
+#ifdef _WIN32
+    HANDLE thread_ = nullptr;
+#else
+    clockid_t clock_{};
+#endif
+};
+
+} // namespace nexus

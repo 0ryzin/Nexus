@@ -6,6 +6,9 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 
 ## Unreleased (after the 0.9.14 packages)
 
+- **Films of Switch 2 games go on on NEXUS's own engine** instead of standing still at their start (*Ocarina of Time*'s title; still black), and shaders get all of such a game's memory. Not yet tried again with the game.
+- **NEXUS's own engine waits for the graphics card far less**, and keeps what shaders look up all the time in the graphics card's own memory. Not yet measured with a game.
+- **The report can tell where a picture goes wrong**: `independent/reports/<title>.scene.txt` describes single frames step by step (averages and addresses, nothing of the game).
 - **Switch 2 games draw with buffers on NEXUS's own engine** (*Ocarina of Time* had its menu, music and sounds on a black screen, and ran out of graphics memory after a minute and a half). Not
   yet tried again with the game.
 - **Large compute shaders no longer mix up their textures and their memory on NEXUS's own engine** (*Final Fantasy Resonance* lost the graphics card after its main menu, most likely because of it; not yet tried again).

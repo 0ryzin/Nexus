@@ -29,13 +29,13 @@ public:
         On(3, [this](CmifContext& c) { // the event that says a compressed frame may be sent; its client clears it
             if (!ticking_) {
                 ticking_ = true;
-                c.kernel.AddHostTimer(19'200 * 4, [w = weak_from_this(), this, k = &c.kernel] { if (const auto alive = w.lock(); alive && running_ && !ended_) k->SignalEvent(*ready_); });
+                c.kernel.AddHostTimer(19'200 * 4, [w = weak_from_this(), this, k = &c.kernel] { if (const auto alive = w.lock(); alive && running_) { Fill(*k); if (!ended_ && waiting_.size() < kRoom) k->SignalEvent(*ready_); } });
             }
             c.kernel.SignalEvent(*ready_);
             c.out_copy.push_back(ready_);
             return kReplied;
         });
-        On(6, [this](CmifContext& c) { running_ = true; ended_ = false; c.kernel.SignalEvent(*ready_); return kReplied; });
+        On(6, [this](CmifContext& c) { running_ = true; ended_ = stopped_ = clocked_ = false; c.kernel.SignalEvent(*ready_); return kReplied; });
         On(101, [this](CmifContext& c) { // {.., u32 width, height, rate}: the codec's name in a buffer
             std::vector<u8> name;
             c.ReadAutoBuffer(0, name);
@@ -66,27 +66,28 @@ public:
             c.Out(w);
             return kReplied;
         });
-        On(8, [this](CmifContext&) { waiting_.clear(); ended_ = false; return kReplied; });
-        On(207, [this](CmifContext&) { waiting_.clear(); running_ = ended_ = false; Release(); return kReplied; });
-        On(115, [this](CmifContext&) { running_ = false; Release(); return kReplied; });
+        On(8, [this](CmifContext&) { waiting_.clear(); ended_ = clocked_ = false; return kReplied; });
+        On(207, [this](CmifContext&) { waiting_.clear(); running_ = ended_ = false; stopped_ = true; Release(); return kReplied; });
+        On(115, [this](CmifContext&) { running_ = false; stopped_ = true; Release(); free_.clear(); return kReplied; });
     }
     ~VideoDecoder() override { if (syncpoint_) { Release(); s_->gpu->syncpoints.Free(syncpoint_); } }
 
 private:
-    struct Picture { u32 image = 0, width = 0, height = 0; u64 time = 0; bool last = false; };
+    struct Picture { u32 image = 0, width = 0, height = 0; u64 time = 0; bool last = false; std::shared_ptr<mem::AddressSpace> memory; };
+    static constexpr size_t kRoom = 24; // compressed frames that wait
     bool Decodes(u32 id) const { const auto i = s_->images.find(id); return i != s_->images.end() && i->second.decoder; }
     HandlerStatus Submit(CmifContext& c) { // {u64 time in us, u8 the last}: a compressed frame
         u64 time = 0;
         u8 last = 0;
         if (!c.In(0, time)) return c.Gap("a compressed frame without its time");
         c.In(8, last);
-        if (waiting_.size() >= 24 && !last) return Refuse(c, kDecoderBusy);
+        if (waiting_.size() >= kRoom && !last) return Refuse(c, kDecoderBusy);
         std::vector<u8> data;
         c.ReadAutoBuffer(0, data);
         if (data.empty() && last && !waiting_.empty()) waiting_.back().last = true;
-        else waiting_.push_back({0, width_, height_, time, last != 0});
+        else waiting_.push_back({0, width_, height_, time, last != 0, c.client.memory});
         ended_ = last != 0;
-        Fill(c);
+        Fill(c.kernel);
         c.Out<u64>(++submitted_);
         return kReplied;
     }
@@ -96,17 +97,24 @@ private:
             if (!syncpoint_) return c.Gap("no free syncpoint for a video decoder");
             handed_ = written_ = s_->gpu->syncpoints.Value(syncpoint_);
         }
+        std::erase(free_, image);
         free_.push_back(image);
         const u32 value = ++handed_;
-        Fill(c);
-        if (!running_) Release(); // (after its end images still come back: no picture will fill them, and what waits for them goes on)
+        // After its end images still come back: no picture will fill them, and what waits for them goes on. Before its start
+        // they wait for the first pictures (Ocarina of Time hands them over first; taken away, its title film never began).
+        if (stopped_) Release(); else if (running_) Fill(c.kernel);
         c.Out<u32>(~syncpoint_);
         c.Out<u32>(0);
         c.Out<u64>(value);
         return kReplied;
     }
-    void Fill(CmifContext& c) {
+    // The next pictures, each when its time in the film has come: a player shows them as it gets them.
+    void Fill(kernel::Kernel& k) {
         while (!waiting_.empty() && !free_.empty()) {
+            const i64 now = static_cast<i64>(k.Ticks() * 10 / 192), due = static_cast<i64>(waiting_.front().time) + clock_;
+            if (!clocked_ || waiting_.front().time < last_time_ || now - due > 3'000'000 || due - now > 3'000'000) { clocked_ = true; clock_ = now - static_cast<i64>(waiting_.front().time); }
+            else if (due > now) return;
+            last_time_ = waiting_.front().time;
             Picture p = waiting_.front();
             waiting_.pop_front();
             p.image = free_.front();
@@ -117,20 +125,21 @@ private:
                 p.height = std::min(p.height, l.height);
                 if (const auto m = s_->memories.find(i->second.memory); m != s_->memories.end() && m->second.address) {
                     const u64 at = m->second.address + i->second.offset;
-                    if (l.format) Paint(c, at, l.size, 0xFF000000u);
-                    else { Paint(c, at, l.chroma, 0x10101010u); Paint(c, at + l.chroma, l.size - l.chroma, 0x80808080u); }
+                    if (l.format) Paint(*p.memory, at, l.size, 0xFF000000u);
+                    else { Paint(*p.memory, at, l.chroma, 0x10101010u); Paint(*p.memory, at + l.chroma, l.size - l.chroma, 0x80808080u); }
                 }
             }
+            p.memory.reset();
             done_.push_back(p);
             Step();
         }
     }
-    void Paint(CmifContext& c, u64 at, u64 bytes, u32 word) {
+    void Paint(mem::AddressSpace& memory, u64 at, u64 bytes, u32 word) {
         const std::vector<u32> row(0x4000, word);
-        for (u64 n = 0; n < bytes; n += row.size() * 4) c.client.memory->Write(at + n, row.data(), std::min<u64>(row.size() * 4, bytes - n));
+        for (u64 n = 0; n < bytes; n += row.size() * 4) memory.Write(at + n, row.data(), std::min<u64>(row.size() * 4, bytes - n));
     }
     void Step() { if (static_cast<i32>(handed_ - written_) > 0) { ++written_; s_->gpu->syncpoints.Increment(syncpoint_); } }
-    void Release() { while (syncpoint_ && static_cast<i32>(handed_ - written_) > 0) Step(); free_.clear(); }
+    void Release() { while (syncpoint_ && static_cast<i32>(handed_ - written_) > 0) Step(); }
 
     StatePtr s_;
     EventPtr ready_ = std::make_shared<kernel::ReadableEvent>();
@@ -138,7 +147,9 @@ private:
     std::deque<u32> free_;
     u32 width_ = 0, height_ = 0, syncpoint_ = 0, handed_ = 0, written_ = 0;
     u64 submitted_ = 0;
-    bool ticking_ = false, running_ = false, ended_ = false;
+    i64 clock_ = 0;      // from a picture's time to the time of day, us
+    u64 last_time_ = 0;
+    bool ticking_ = false, running_ = false, ended_ = false, stopped_ = false, clocked_ = false;
 };
 
 void AddVideo(TableService& t, StatePtr s) {

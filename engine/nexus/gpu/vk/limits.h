@@ -44,6 +44,7 @@ struct DeviceLimits {
     u32 set_sampled_images = 0;      // maxDescriptorSetSampledImages
     u32 framebuffer_width = 0, framebuffer_height = 0;
     u32 framebuffer_layers = 0;      // the smaller of maxFramebufferLayers and maxImageArrayLayers
+    u32 texel_buffer_align = 256; // of an offset
     u32 texel_buffer_elements = 0;   // maxTexelBufferElements
     float max_lod_bias = 0;          // maxSamplerLodBias
 

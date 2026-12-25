@@ -42,7 +42,7 @@ Exec SemExecute(u32 v, Ctx& c) {
     const u32 op = v & 7, payload = c.ch.sem[2];
     const bool wide = v >> 24 & 1, timestamp = v >> 25 & 1;
     if (op == 1) {
-        if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
+        if (std::string e = c.gpu.BeforeSignal(c.as); !e.empty()) return c.Gap(e);
         if (!(wide ? semaphore::Release64(c.gpu, c.as, addr, u64{c.ch.sem[3]} << 32 | payload, timestamp) : semaphore::Release(c.gpu, c.as, addr, payload, timestamp)))
             return c.Gap("GPU channel error: semaphore release at unmapped GPU address " + Hex(addr));
         return Exec::Done;
@@ -88,7 +88,7 @@ Exec HostMethod(u32 method, u32 value, Ctx& c) {
         case 1: case 4: case 8: // ACQUIRE (==), ACQ_GEQ, ACQ_AND
             return semaphore::Await(c, addr, payload, op == 1 ? semaphore::AcqEqual : op == 4 ? semaphore::AcqCircularGeq : semaphore::AcqAnd, false);
         case 2: // RELEASE: 16-byte form {payload, 0, timestamp} unless RELEASE_SIZE is 4 bytes
-            if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
+            if (std::string e = c.gpu.BeforeSignal(c.as); !e.empty()) return c.Gap(e);
             if (!semaphore::Release(c.gpu, c.as, addr, payload, !four_byte))
                 return c.Gap("GPU channel error: semaphore release at unmapped GPU address " + Hex(addr));
             return Exec::Done;
@@ -116,8 +116,8 @@ Exec HostMethod(u32 method, u32 value, Ctx& c) {
         const u32 op = value & 3, id = (value >> 8) & 0xFF;
         if (!c.gpu.syncpoints.Valid(id)) return c.Gap("GPU channel error: SYNCPOINTB with syncpoint " + std::to_string(id));
         if (op == 1) {
-            if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
-            c.gpu.syncpoints.Increment(id);
+            if (std::string e = c.gpu.BeforeSignal(c.as); !e.empty()) return c.Gap(e);
+            c.gpu.Increment(c.as, id);
             return Exec::Done;
         }
         if (op == 0) return c.gpu.syncpoints.Reached(id, ch.syncpoint_payload) ? Exec::Done : Exec::Blocked;
@@ -187,16 +187,21 @@ bool Gpu::RunQueued(std::string& gap) {
     // the end of the submitted work: a synchronisation point for every channel
     for (Channel* ch : channels_)
         if (ch->address_space && ch->error.empty())
-            if (std::string e = Synchronise(*ch->address_space); !e.empty() && !LeaveOut(e)) {
+            if (std::string e = threaded() ? BeforeSignal(*ch->address_space) : Synchronise(*ch->address_space); !e.empty() && !LeaveOut(e)) {
                 gap = e;
                 ch->error = e;
                 ch->stopped = true;
                 return false;
             }
+    if (!threaded() && renderer) while (renderer->Poll(~u64{0} >> 1)) {}
     return true;
 }
 
 std::string Gpu::Synchronise(AddressSpace& as) { return renderer ? renderer->Flush(as) : std::string(); }
+std::string Gpu::BeforeSignal(AddressSpace& as) { return renderer ? renderer->Submit(as) : std::string(); }
+void Gpu::Increment(AddressSpace& as, u32 id) {
+    if (!renderer || !renderer->Later(as, 0, 0, [this, id] { syncpoints.Increment(id); })) syncpoints.Increment(id);
+}
 
 Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
     const std::shared_ptr<AddressSpace> as = ch.address_space; // (kept while this runs)
@@ -218,8 +223,8 @@ Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
             if (w.increment_syncpoint) {
                 ch.queue.pop_front();
                 ch.parked.clear(); // (the end of what was sent together)
-                if (std::string e = Synchronise(*as); !e.empty() && !LeaveOut(e)) return stop(e);
-                syncpoints.Increment(w.increment_syncpoint);
+                if (std::string e = BeforeSignal(*as); !e.empty() && !LeaveOut(e)) return stop(e);
+                Increment(*as, w.increment_syncpoint);
                 progress = true;
                 continue;
             }

@@ -365,6 +365,9 @@ public:
     Renderer* renderer = nullptr;
     // A synchronisation point for work in `as`: the renderer writes back what it still holds there.
     std::string Synchronise(AddressSpace& as);
+    // The same before a signal: a semaphore's release (semaphore::Release) or Increment, which wait for the device by themselves.
+    std::string BeforeSignal(AddressSpace& as);
+    void Increment(AddressSpace& as, u32 syncpoint);
     ~Gpu() { StopThread(); }
 
 private:

@@ -2519,6 +2519,24 @@ int main(int argc, char** argv) {
             CHECK(!wrong, "pictures in place: sampled, way %u: %d components differ", way, wrong);
             if (dev->caps().host_import && vk::Tiler::On()) CHECK(renderer.tiler().moved >= moved + 3, "pictures in place: on the device (%llu)", (unsigned long long)(renderer.tiler().moved - moved));
         }
+        { // the description of a frame (gpu/vk/scene_log.h): passes, what their targets hold, a launch
+            Rig q(&renderer);
+            renderer.scene().Start();
+            q.Setup(colours, 1.0f);
+            q.Target(0xD5, false, kW);
+            q.Depth(0xA, kOut + 0x8000);
+            q.ClearValues(0, 0.2f, 1, 0.5f, 0.25f, 0);
+            q.Inc(0x10F8, {0});
+            q.Inc(0x19D0, {0x3D});
+            q.Inc(0x19D0, {0x3D});
+            launch(q, tic);
+            CHECK(q.Submit(gap), "a frame described: %s", gap.c_str());
+            const auto said = renderer.scene().Finish();
+            std::string all;
+            for (const auto& s : said) all += s + "\n";
+            CHECK(said.size() == 2 && all.find("2x clear") != std::string::npos && all.find("0 (0..0), 0.2 (0.2..0.2), 1 (1..1), 0.50") != std::string::npos && all.find("0.25 (0.25..0.25)") != std::string::npos &&
+                  all.find("launch 0x") != std::string::npos && all.find("64x32") != std::string::npos, "a frame described:\n%s", all.c_str());
+        }
         // 22b2: 64 textures (two arrays of handles, the index not bounded) in one program, with global memory: the
         // descriptors of the ones past the 32nd once took the place of the memory table's
         {

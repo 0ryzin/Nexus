@@ -232,6 +232,13 @@ public:
     struct Semaphores { VkSemaphore wait = VK_NULL_HANDLE; VkPipelineStageFlags stage = 0; VkSemaphore signal = VK_NULL_HANDLE; };
     bool Kick(std::string& why) { return Kick(why, Semaphores{}); }
     bool Kick(std::string& why, const Semaphores& s);
+    // The same when what looks for the results is put off as well (Defer): nothing is waited for.
+    bool KickOn(std::string& why) { results_ = false; return Kick(why, Semaphores{}); }
+    // Runs what was deferred until work that has completed by now; waits at most `ns` for the oldest batch. False: the device is lost.
+    bool Poll(u64 ns, std::string& why);
+    u64 completed() const { return flying_ ? slots_[(slot_ + kSlots - flying_) % kSlots].number - 1 : batches_; } // batches known to have
+    // Runs `f` once everything submitted so far has completed (there must be no open batch).
+    void AfterFlying(std::function<void()> f) { if (flying_ && !open_) slots_[(slot_ + kSlots - 1) % kSlots].deferred.push_back(std::move(f)); else Defer(std::move(f)); }
     // Runs `f` once the work so far has completed, or now when there is none: for what that work may still use.
     void Defer(std::function<void()> f);
     // The same for a result that others look for at the next synchronisation point (a report in guest memory).

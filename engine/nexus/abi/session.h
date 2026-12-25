@@ -120,6 +120,8 @@ private:
     // what is played (the session's thread only)
     void CountPlay(bool save);
     PerfLog perf_;
+    u64 scene_from_ = 0; // the frame after which one is described
+    u32 scenes_ = 0;
     std::atomic<u64> perf_draws_{0};
     std::function<PerfLog::Counters()> perf_now_;
     clock::time_point perf_asked_{};

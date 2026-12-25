@@ -319,7 +319,36 @@ std::string VulkanRenderer::Flush(AddressSpace& as) {
     // touches one waits for the device then (SurfaceCache::BeforeHeldAccess; the others are written back below). So the device can go on
     // by itself, unless programs use guest memory in place, or a report is on its way there.
     std::string why;
+    if (batch_in_place_ && dev_.busy()) ++why_waited_.sync;
     if (batch_in_place_ || !Overlapped() ? !FlushBatch(why) : !dev_.Kick(why)) return "renderer: " + why;
+    return AfterWork(as);
+}
+std::string VulkanRenderer::Submit(AddressSpace& as) {
+    if (!Overlapped()) return Flush(as);
+    std::string why;
+    if (!dev_.KickOn(why)) return "renderer: " + why;
+    return AfterWork(as);
+}
+bool VulkanRenderer::Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f) {
+    // Only where someone could tell: programs use guest memory in place, or reports and signals before this one still wait.
+    if (!Overlapped() || !dev_.busy() || !(batch_in_place_ || counters_.any_pending())) return false;
+    std::string why;
+    if (dev_.batch_open() && !dev_.KickOn(why)) return false; // (the next call says why)
+    if (!dev_.busy()) return false;
+    counters_.Later(as, address, bytes, [this, f = std::move(f)] {
+        const bool was = signalling_;
+        signalling_ = true;
+        f();
+        signalling_ = was;
+    });
+    return true;
+}
+bool VulkanRenderer::Poll(u64 ns) {
+    if (!counters_.any_pending()) return false;
+    std::string why;
+    return dev_.Poll(ns, why) && counters_.any_pending();
+}
+std::string VulkanRenderer::AfterWork(AddressSpace& as) {
     if (std::string e = surfaces_.Synchronise(as); !e.empty()) return "renderer: " + e;
     if (std::string e = surfaces_.TakeError(); !e.empty()) return "renderer: " + e;
     if (const auto now = std::chrono::steady_clock::now(); now - budget_looked_ > std::chrono::milliseconds(500)) { // other programs come and go
@@ -332,8 +361,9 @@ std::string VulkanRenderer::Flush(AddressSpace& as) {
 
 std::string VulkanRenderer::Report(const ReportCall& r, AddressSpace& as) {
     Attach(as);
-    if (!r.report && !batch_in_place_ && Overlapped() && !dev_.results_wanted()) { // only a value that says "this far": as a syncpoint
-        if (std::string e = Flush(as); !e.empty()) return e;
+    if (!r.report && Overlapped()) { // only a value that says "this far": as a syncpoint
+        if (std::string e = Submit(as); !e.empty()) return e;
+        if (as.Find(r.address) && Later(as, r.address, r.four_words ? 16 : 4, [this, r, &as] { counters_.Release(r, as); })) return {};
         return counters_.Release(r, as);
     }
     return counters_.Report(r, as);
@@ -373,20 +403,23 @@ std::string VulkanRenderer::BeforeInPlace(const GlobalWindows& gw, AddressSpace&
     return {};
 }
 void VulkanRenderer::NoteInPlace(const AddressSpace::Place& at, bool write) {
+    const u64 batch = dev_.batches() + 1;
+    if (batch_uses_.size() >= 64) std::erase_if(batch_uses_, [done = dev_.completed()](const InPlaceUse& u) { return u.batch <= done; });
     for (InPlaceUse& u : batch_uses_) // (draws that follow each other use much the same)
         if (!at ? !u.at : u.at.memory == at.memory && u.at.lo <= at.lo && u.at.hi >= at.hi) {
-            if (u.write || !write) return;
-            if (u.at.lo == at.lo && u.at.hi == at.hi) { u.write = true; return; }
+            if (u.write || !write) { u.batch = batch; return; }
+            if (u.at.lo == at.lo && u.at.hi == at.hi) { u.write = true; u.batch = batch; return; }
         }
-    if (batch_uses_.size() >= 256) batch_uses_ = {{{}, true}}; // too many to look through for every access
-    batch_uses_.push_back({at, write});
+    if (batch_uses_.size() >= 256) batch_uses_ = {{{}, true, batch}}; // too many to look through for every access
+    batch_uses_.push_back({at, write, batch});
 }
-bool VulkanRenderer::InTheWay(const AddressSpace& as, u64 gpu_addr, u64 size, Kind kind) const {
-    if (kind == Kind::Map) return true;
+bool VulkanRenderer::InTheWay(const AddressSpace& as, u64 gpu_addr, u64 size, Kind kind) {
+    if (kind == Kind::Map) return false; // (the work goes by the host's addresses, which stay until it is done)
+    const u64 done = dev_.completed();
     AddressSpace::Place at;
     bool looked = false;
     for (const InPlaceUse& u : batch_uses_) {
-        if (kind == Kind::Read && !u.write) continue;
+        if (u.batch <= done || (kind == Kind::Read && !u.write)) continue;
         if (!looked) { at = as.Resolve(gpu_addr, size); looked = true; }
         if (!u.at || !at || u.at.Overlaps(at)) return true;
     }
@@ -405,20 +438,49 @@ void VulkanRenderer::AfterInPlace(const GlobalWindows& gw, const AddressSpace& a
     }
 }
 
+void VulkanRenderer::LogDispatch(const ComputeCall& c, const std::vector<u32>& images, const std::string& textures, AddressSpace& as) {
+    char b[200];
+    std::snprintf(b, sizeof b, "launch 0x%llx (%u x %u x %u)", static_cast<unsigned long long>(c.program_address), c.grid[0], c.grid[1], c.grid[2]);
+    std::string line = b + textures;
+    for (size_t k = 0; k < c.shader->images.size(); ++k) { // some texels of what it wrote, as they are in memory
+        const u32* const w = &images[k * shader::ir::kImageWords];
+        if (!c.shader->global_images_written.count(static_cast<u32>(k)) || !w[shader::ir::ImgWidth] || k >= c.shader->iface.image_shape.size()) continue;
+        const TextureStorage st = TextureComponents(c.shader->iface.image_shape[k] & 0x7F);
+        const u64 at = u64{w[shader::ir::ImgAddrLo]} | u64{w[shader::ir::ImgAddrHi]} << 32;
+        std::snprintf(b, sizeof b, "\n    -> image at 0x%llx, %s (type %u) %u x %u x %u:", static_cast<unsigned long long>(at), st.name ? st.name : "?", c.shader->iface.image_shape[k] >> 7 & 7,
+                      w[shader::ir::ImgWidth], w[shader::ir::ImgHeight], w[shader::ir::ImgLayers]);
+        line += b;
+        for (u32 q = 1; q < 4 && st.bytes && st.bytes <= 16; ++q) {
+            const u32 x = w[shader::ir::ImgWidth] * q / 4, y = w[shader::ir::ImgHeight] * q / 4;
+            const BlockLinear bl{w[shader::ir::ImgStride] * 64, w[shader::ir::ImgHeight], 1, w[shader::ir::ImgBlockHeight], w[shader::ir::ImgBlockDepth]};
+            const u64 off = w[shader::ir::ImgSliceBytes] ? bl.Offset(x * st.bytes, y) : u64{y} * w[shader::ir::ImgStride] + x * st.bytes;
+            u8 texel[16] = {};
+            if (!as.Read(at + off, texel, st.bytes)) { line += " unmapped"; continue; }
+            line += ' ';
+            for (u32 i = st.bytes; i--;) { std::snprintf(b, sizeof b, "%02x", texel[i]); line += b; }
+        }
+    }
+    scene_.Other(line);
+}
+
 bool VulkanRenderer::BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size, Kind kind) {
     // recorded work that reads or writes guest memory in place must run before anything else touches it
+    if (signalling_) return true;
     if (batch_in_place_ && !dev_.busy()) { batch_in_place_ = false; batch_uses_.clear(); }
     if (batch_in_place_ && !surfaces_.flushing() && InTheWay(as, gpu_addr, size, kind)) {
+        ++(kind == Kind::Read ? why_waited_.read : kind == Kind::Write ? why_waited_.write : why_waited_.map);
         if (!FlushBatch(flush_error_)) return false;
     }
     const u64 end = gpu_addr + size < gpu_addr ? ~u64{0} : gpu_addr + size;
-    if (dev_.busy() && counters_.Pending(as, gpu_addr, end) && !FlushBatch(flush_error_)) return false; // a report that is still to be written
+    if (dev_.busy() && counters_.Pending(as, gpu_addr, end) && (++why_waited_.report, !FlushBatch(flush_error_))) return false; // a report that is still to be written
     if (!surfaces_.any_dirty() || surfaces_.flushing()) return true;
     flush_error_ = surfaces_.Flush(as, gpu_addr, end);
     return flush_error_.empty();
 }
 
 void VulkanRenderer::Destroyed(AddressSpace& as) {
+    if (scene_.on()) scene_.EndPass();
+    if (std::string why; counters_.any_pending()) FlushBatch(why); // (signals in its memory)
     surfaces_.Flush(as); // pages that are still held get their bytes; what was not synchronised is lost
     counters_.Forget(as);
     surfaces_.Forget(as.id());
@@ -1475,9 +1537,16 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // or before anything else reads or writes their memory (gpu/vk/surfaces.h)
     surf.Written();
     AfterInPlace(gw, as);
+    texset.Recorded();
     if (std::string e = gw.WriteBack(as); !e.empty()) return fail(e); // the programs' stores and atomics
+    if (scene_.on()) {
+        char b[200];
+        std::snprintf(b, sizeof b, "draw 0x%llx 0x%llx (%u x %u%s%s)", static_cast<unsigned long long>(d.stages[1].program_address), static_cast<unsigned long long>(d.stages[5].program_address), d.vertex_count, d.instance_count,
+                      depth_test ? ", depth" : "", g.blend.empty() ? "" : ", blend");
+        scene_.Draw(b, surf.targets(), texset.Describe());
+    }
     cleanup();
-    surfaces_.Trim();
+    if (!scene_.on()) surfaces_.Trim();
     ++draws_;
     return {};
 }
@@ -1581,7 +1650,8 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
     if (!ok) return "renderer: " + why;
     if (!record_error.empty()) return "renderer: " + record_error;
     surf.Written();
-    surfaces_.Trim();
+    if (scene_.on()) scene_.Draw("clear " + Hex(c.value), surf.targets(), "");
+    if (!scene_.on()) surfaces_.Trim();
     ++clears_;
     return {};
 }
@@ -1688,7 +1758,8 @@ bool VulkanRenderer::Blit(const BlitCall& b, AddressSpace& as, std::string& why)
     if (!ok) return false;
     if (!record_error.empty()) { why = record_error; return false; }
     surf.Written();
-    surfaces_.Trim();
+    if (scene_.on()) scene_.Draw("2D copy", surf.targets(), "");
+    if (!scene_.on()) surfaces_.Trim();
     ++blits_;
     return true;
 }
@@ -1813,7 +1884,9 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     if (!ok) return fail(why);
     if (!record_error.empty()) return fail(record_error);
     AfterInPlace(gw, as);
+    texset.Recorded();
     if (std::string e = gw.WriteBack(as); !e.empty()) return fail(e);
+    if (scene_.on()) LogDispatch(c, images.words, texset.Describe(), as);
     cleanup();
     ++dispatches_;
     // A large launch goes on its way by itself: Windows takes the graphics card from a program whose one submission runs for 2 s

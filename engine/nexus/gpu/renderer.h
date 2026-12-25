@@ -177,6 +177,14 @@ public:
     // memory. Called at the GPU's synchronisation points: semaphore releases, syncpoint increments
     // and the end of a submission's work.
     virtual std::string Flush(AddressSpace& as) { (void)as; return {}; }
+    // Before something that says "this far" (a semaphore's release, a syncpoint's increment), each of which then goes through
+    // Later: as Flush, but the device may still be at work.
+    virtual std::string Submit(AddressSpace& as) { return Flush(as); }
+    // Takes `f`, which writes `bytes` at `address` (none: it writes no guest memory), and runs it when the work before it is
+    // done, in order. False: that is now, and the caller does it.
+    virtual bool Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f) { (void)as; (void)address; (void)bytes; (void)f; return false; }
+    // Runs what Later took and is due; waits for at most `ns`. True: there is more to come.
+    virtual bool Poll(u64 ns) { (void)ns; return false; }
 };
 
 } // namespace nexus::gpu

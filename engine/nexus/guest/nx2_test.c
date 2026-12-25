@@ -191,6 +191,49 @@ static void draws(TipcService* gsv, TipcService* gpu, TipcService* vi, u32 unuse
     check(!tipcDispatchIn(&sync, 22, slot, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &ev) && !tipcDispatchIn(&sync, 201, wait) && comes(ev, 2000000000), "the frame was taken", shown.value);
 }
 
+// A film's player: images handed over before the start wait for the pictures, which come at their times.
+static void film(TipcService* gsv, TipcService* sync) {
+    TipcService codec, dec;
+    Handle h = 0;
+    check(OPEN(gsv, 902, &codec) && OPEN(&codec, 1, &dec), "a film's decoder", h);
+    static const char name[] __attribute__((aligned(16))) = "video/av1";
+    const struct { u32 width, height, rate; } about = { 64, 64, 30 };
+    check(!tipcDispatchIn(&dec, 101, about, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In }, .buffers = { { name, sizeof name } }), "its codec", 0);
+    struct { u32 about[16], count, memory; } im = { .about = { 0, 1, 63 | 63 << 16 }, .count = 2 };
+    struct { u64 size, align; } need = { 0, 0 };
+    const struct { u32 about[16], count; } ask = { .about = { 0, 1, 63 | 63 << 16 }, .count = 2 };
+    check(!tipcDispatchInOut(gsv, 991, ask, need) && need.size && need.size <= sizeof picture, "what its images need", need.size);
+    const struct __attribute__((packed)) { u32 mode; u64 size; } make = { 3, sizeof picture };
+    tipcDispatchInOut(gsv, 111, make, im.memory);
+    const struct __attribute__((packed)) { u32 id; u64 address, size; u32 parent; u64 offset; } place = { im.memory, (u64)picture, sizeof picture, 1, 0 };
+    u32 image = 0;
+    check(!tipcDispatchIn(gsv, 114, place) && !tipcDispatchInOut(gsv, 911, im, image) && image, "its images", image);
+    struct Fence { u32 counter, mode; u64 value; } first = { 0, 0, 0 }, second = { 0, 0, 0 }, now = { 0, 0, 0 };
+    const struct { u32 image, pad; struct Fence done; } back = { image + 1, 0, { ~3u, 0, 0 } };
+    check(!tipcDispatchInOut(&dec, 311, image, first) && !tipcDispatchInOut(&dec, 314, back, second) && second.value == first.value + 1, "handed over before the start", second.value);
+    const u32 slot = 9;
+    Handle ev = 0;
+    struct { u32 slot, counter; u64 value; u32 mode, pad; } wait = { 9, first.counter, first.value, 0, 0 };
+    check(!tipcDispatchIn(sync, 22, slot, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &ev) && !tipcDispatchIn(sync, 201, wait) && !comes(ev, 0), "no picture yet", 0);
+    check(!tipcDispatchOut(&dec, 3, now, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &h) && !tipcDispatch(&dec, 6) && !comes(ev, 20000000), "started, no picture yet", 0);
+    u32 shown[16] = { 0 };
+    check(tipcDispatchOut(&dec, 213, shown) == 0x1c286f, "none to take", 0);
+    static const u8 packet[16] __attribute__((aligned(16))) = { 1 };
+    u64 n = 0;
+    struct { u64 time; u8 last; u8 pad[7]; } at0 = { 0, 0, { 0 } }, at1 = { 200000, 1, { 0 } };
+    check(!tipcDispatchInOut(&dec, 109, at0, n, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In }, .buffers = { { packet, sizeof packet } }) && comes(ev, 1000000000), "the first picture", n);
+    check(!tipcDispatchOut(&dec, 213, shown) && shown[0] == image && shown[1] == 64, "taken", shown[0]);
+    wait.value = second.value;
+    const u64 from = svcGetSystemTick();
+    check(!tipcDispatchInOut(&dec, 109, at1, n, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In }, .buffers = { { packet, sizeof packet } }) && !tipcDispatchIn(sync, 201, wait) && comes(ev, 2000000000), "the second", n);
+    const u64 ms = (svcGetSystemTick() - from) / 31250; // (31.25 ticks a us on this system)
+    check(!tipcDispatchOut(&dec, 213, shown) && shown[0] == image + 1 && (shown[8] & 0xFF) == 1 && ms > 60 && ms < 1500, "at its time, and the last", ms);
+    struct Fence third = { 0, 0, 0 };
+    check(!tipcDispatch(&dec, 207) && !tipcDispatchInOut(&dec, 314, back, third) && third.value == second.value + 1, "given back after the end", third.value);
+    wait.value = third.value;
+    check(!tipcDispatchIn(sync, 201, wait) && comes(ev, 1000000000), "nothing waits for it", 0);
+}
+
 int nx_main(Handle main_thread) {
     (void)main_thread;
     Handle port = 0, h = 0;
@@ -311,6 +354,7 @@ int nx_main(Handle main_thread) {
     im.memory = memory + 7;
     check(tipcDispatchInOut(&gsv, 429, im, image) == 0xE401, "an image of memory that is not there", 0);
     draws(&gsv, &gpu, &vi, 0);
+    film(&gsv, &sync);
     done();
     return 0;
 }

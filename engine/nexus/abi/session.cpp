@@ -451,7 +451,7 @@ void Session::KeepReport() {
     if (kept_report_ || !program_id_) return;
     kept_report_ = true;
     std::error_code ec;
-    for (const char* ending : {".txt", ".trail.txt"}) std::filesystem::rename(P(ReportPath(ending)), P(ReportPath((std::string(".before") + ending).c_str())), ec);
+    for (const char* ending : {".txt", ".trail.txt", ".scene.txt"}) std::filesystem::rename(P(ReportPath(ending)), P(ReportPath((std::string(".before") + ending).c_str())), ec);
 }
 
 // Kept for the status and written to independent/reports/<title id>.txt in NEXUS's data: one line each, the last
@@ -570,6 +570,16 @@ void Session::Run() {
         }
         { std::lock_guard<std::mutex> l(m_); last_frame_ = now; }
         ++frames_;
+        // one frame in detail now and then (gpu/vk/scene_log.h), for pictures that are wrong with nothing refused
+        if (scene_from_ && frames_ >= scene_from_ + 2) {
+            scene_from_ = 0;
+            std::ofstream f2(P(ReportPath(".scene.txt")), (scenes_++ ? std::ios::app : std::ios::trunc) | std::ios::binary);
+            f2 << "== frame " << frames_.load() << ", " << std::chrono::duration_cast<std::chrono::seconds>(now - ready_at_).count() << " s\n";
+            for (const std::string& s : renderer->scene().Finish()) f2 << s << "\n";
+        } else if (static constexpr int kAt[] = {15, 30, 45, 60, 75, 90, 105, 120, 140, 160, 200, 260}; !scene_from_ && scenes_ < 12 && now - ready_at_ > std::chrono::seconds(kAt[scenes_])) {
+            scene_from_ = frames_;
+            renderer->scene().Start();
+        }
         pipelines_ = renderer->pipelines();
         perf_draws_ = renderer->draws() + renderer->dispatches();
         if (shots_done_ != shots_wanted_) { // one picture for all that was asked for since the last frame
@@ -791,6 +801,9 @@ void Session::Run() {
             PerfLog::Counters c;
             c.gpu_wait_ns = device->wait_ns();
             c.gpu_waits = device->waits();
+            const auto& w = renderer->waits();
+            perf_.waits = "waited for the graphics card: at synchronisation points " + std::to_string(w.sync.load()) + ", to read what it wrote " + std::to_string(w.read.load()) + ", to write what it used " +
+                          std::to_string(w.write.load()) + ", for reports " + std::to_string(w.report.load()) + ", all " + std::to_string(device->waits()) + "; pictures put in order there: " + std::to_string(renderer->tiler().moved);
             c.gpu_busy_ns = device->busy_ns();
             c.batches = device->batches();
             c.draws = perf_draws_;

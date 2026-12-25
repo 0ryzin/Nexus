@@ -1259,6 +1259,17 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 19 showed** (25 Dec 2026). *Final Fantasy Resonance*: "Continue" works, the save loads and **the game is played**: map, interface and sound, but the world itself is one blue; no device lost, nothing refused in
+  the report. 9 to 11 pictures a second in the menu, 4 in the world. *Ocarina of Time*: 18 draws a picture at 56 pictures a second, all black, and no music in the title this time.
+  **Ocarina, causes found in the source:** (1) the player of the title film hands its images over before it starts the decoder. NEXUS took "not running" for "at its end" and took them back, so no picture ever came and the film
+  stood still (`horizon/nx2_video.inc`; 14 checks in `guest_nx2`). Pictures now also come at their times in the film. The film stays black: there is no AV1 decoder. (2) the graphics driver refused up to 356 MiB of the game's memory
+  ("out of device memory" with 250 MiB in use), and programs read zeros there. Most likely the number of allocations: each small block of guest memory was imported by itself, and NVIDIA's driver allows 4096. Small blocks
+  now share pieces of 32 MiB (`memory/address_space.cpp`, HostChunk). The allocations of test build 18's end ("no memory" at 254 MiB) fit this too.
+  **Final Fantasy, the blue world: cause not known.** The positions of vertex programs are now `Invariant` (a depth pass and the colours after it must agree), which is right in any case. New: `reports/<title>.scene.txt` describes
+  one frame now and then, pass by pass, with averages of the targets (`gpu/vk/scene_log.h`): the first pass that is wrong will be in it.
+  **Speed:** the table of buffers, which every access of every shader searches, was in the computer's memory and is now in the graphics card's; signals (semaphores, syncpoints, reports) are given when the graphics card is done
+  instead of waiting for it there; a changed mapping waits for nothing; large texel buffers are read in place instead of copied for each draw. The performance log says which thread is busy and why the renderer waited.
+  **Not yet run with the games.**
 - **What test build 18 showed** (25 Dec 2026). *Final Fantasy Resonance*: the opening film and **the main menu** (107 s, 11 to 13 pictures a second); after "Continue" the graphics card is lost in another compute program.
   *Ocarina of Time*: **its menu runs, with music and the sounds of moving about, on a black screen**; after 96 s Vulkan has no memory left.
   **Causes, found in the source and by a test:** (1) a compute program's texture bindings had 32 places, and the memory table and the image records came right after them. The program that is left out since build 17 has 105

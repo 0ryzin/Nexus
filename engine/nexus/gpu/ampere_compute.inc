@@ -73,7 +73,7 @@
     Exec Report(u64 addr, u64 payload, u32 op, u32 report, u32 size, bool wide, bool reduce, u32 reduction, u32 format, Ctx& c) {
         if (op != 0 && op != 2) return c.Gap("compute report semaphore operation " + std::to_string(op));
         if (report && report != 0x14) return c.Gap("compute report " + std::to_string(report)); // (0x14: the time)
-        if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
+        if (std::string e = c.gpu.BeforeSignal(c.as); !e.empty()) return c.Gap(e);
         bool ok;
         if (reduce) {
             static constexpr u32 kReduce[8] = {5, 0, 1, 6, 7, 3, 4, 2};
@@ -157,7 +157,7 @@
             const u32 f = q[at + 1], payload = q[at + 2], size = f >> 30;
             if (!(f >> 23 & 1)) continue;
             const u64 addr = (u64{f & 0xFF} << 32) | q[at];
-            if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
+            if (std::string e = c.gpu.BeforeSignal(c.as); !e.empty()) return c.Gap(e);
             bool ok;
             if (f >> 26 & 1) {
                 static constexpr u32 kReduce[8] = {5, 0, 1, 6, 7, 3, 4, 2};

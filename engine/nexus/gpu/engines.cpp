@@ -113,7 +113,9 @@ bool Reduce(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, u32 op, bool is_s
     gpu.MeetWaiting(as);
     return true;
 }
-bool Release(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, bool four_words) {
+static bool Later(Gpu& gpu, AddressSpace& as, u64 addr, u32 bytes, std::function<void()> f) { return gpu.renderer && as.Find(addr) && as.Find(addr + bytes - 1) && gpu.renderer->Later(as, addr, bytes, std::move(f)); }
+static bool Release64Now(Gpu& gpu, AddressSpace& as, u64 addr, u64 payload, bool timestamp);
+static bool ReleaseNow(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, bool four_words) {
     if (!four_words) {
         if (!as.Write(addr, &payload, 4)) return false;
         gpu.semaphore_pages.Released(as, addr, 4);
@@ -127,7 +129,14 @@ bool Release(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, bool four_words)
     gpu.MeetWaiting(as);
     return true;
 }
+bool Release(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, bool four_words) {
+    return Later(gpu, as, addr, four_words ? 16 : 4, [&gpu, &as, addr, payload, four_words] { ReleaseNow(gpu, as, addr, payload, four_words); }) || ReleaseNow(gpu, as, addr, payload, four_words);
+}
 bool Release64(Gpu& gpu, AddressSpace& as, u64 addr, u64 payload, bool timestamp) {
+    if (Later(gpu, as, addr, timestamp ? 16 : 8, [&gpu, &as, addr, payload, timestamp] { Release64Now(gpu, as, addr, payload, timestamp); })) return true;
+    return Release64Now(gpu, as, addr, payload, timestamp);
+}
+static bool Release64Now(Gpu& gpu, AddressSpace& as, u64 addr, u64 payload, bool timestamp) {
     const u64 w[2] = {payload, gpu.clock_ns ? gpu.clock_ns() : 0};
     if (!as.Write(addr, w, timestamp ? 16 : 8)) return false;
     gpu.semaphore_pages.Released(as, addr, timestamp ? 16 : 8);
@@ -258,7 +267,7 @@ Exec InlineToMemory::Flush(const std::array<u32, 0x1000>& regs, Ctx& c) {
     // completion: 0 flush disabled, 1 flush only, 2 release the semaphore at SET_I2M_SEMAPHORE_A/B/C
     const u32 completion = Bits(launch, 5, 4);
     if (completion == 2) {
-        if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
+        if (std::string e = c.gpu.BeforeSignal(c.as); !e.empty()) return c.Gap(e);
         const u64 sa = (u64{R(0x1DC) & 0xFF} << 32) | R(0x1E0);
         const bool one_word = Bits(launch, 12, 12);
         if (Bits(launch, 1, 1)) { // reduction
@@ -691,7 +700,7 @@ private:
         const u32 op = Bits(v, 1, 0), report = Bits(v, 11, 7), size = Bits(v, 14, 13);
         if (op == 0 && Bits(v, 27, 27)) { // a payload of 64 bits
             if (Bits(v, 20, 20) || report) return c.Gap("a 64-bit report semaphore with a reduction or a report");
-            if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
+            if (std::string e = c.gpu.BeforeSignal(c.as); !e.empty()) return c.Gap(e);
             return semaphore::Release64(c.gpu, c.as, addr, u64{regs_[0x15C / 4]} << 32 | regs_[0x158 / 4], size == 0) ? Exec::Done : c.Gap("GPU channel error: report semaphore at unmapped GPU address " + Hex(addr));
         }
         if (size == 2 && (report || op)) return c.Gap("a report of two words");
@@ -1094,8 +1103,8 @@ private:
         case 0x2C8: { // INCREMENT_SYNC_POINT: INDEX 11:0
             const u32 id = Bits(v, 11, 0);
             if (!c.gpu.syncpoints.Valid(id)) return c.Gap("GPU channel error: INCREMENT_SYNC_POINT " + std::to_string(id));
-            if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
-            c.gpu.syncpoints.Increment(id);
+            if (std::string e = c.gpu.BeforeSignal(c.as); !e.empty()) return c.Gap(e);
+            c.gpu.Increment(c.as, id);
             return Exec::Done;
         }
         case 0x238C: cb_offset_ = v; return Exec::Done; // LOAD_CONSTANT_BUFFER_OFFSET
@@ -1239,7 +1248,7 @@ private:
         const u32 payload = regs_[0x1B08 / 4], op = Bits(v, 1, 0), report = Bits(v, 27, 23);
         if (op == 0) {
             if (report != 0) return Counter(v, c); // (nouveau and deko3d ask for counters with REPORT_ONLY)
-            if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
+            if (std::string e = c.gpu.BeforeSignal(c.as); !e.empty()) return c.Gap(e);
             if (Bits(v, 3, 3)) { // REDUCTION: OP 11:9 (add, min, max, inc, dec, and, or, xor), FORMAT 18:17 (unsigned or signed 32 bits)
                 static const u32 kReduce[8] = {5, 0, 1, 6, 7, 3, 4, 2}; // as semaphore::Reduce numbers them
                 if (Bits(v, 18, 17) > 1) return c.Gap("3D report semaphore reduction of format " + std::to_string(Bits(v, 18, 17)));
@@ -1423,7 +1432,7 @@ private:
             if (!F(r.enable, r.enable)) continue;
             if (F(r.red, r.red)) return c.Gap("compute launch: a semaphore release with a reduction");
             const u64 addr = (u64{F(r.up_hi, r.up_lo)} << 32) | F(r.lo_hi, r.lo_lo);
-            if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
+            if (std::string e = c.gpu.BeforeSignal(c.as); !e.empty()) return c.Gap(e);
             if (!semaphore::Release(c.gpu, c.as, addr, F(r.pay_hi, r.pay_lo), F(r.size, r.size) == 0))
                 return c.Gap("GPU channel error: compute semaphore release at unmapped GPU address " + Hex(addr));
         }
@@ -1780,7 +1789,7 @@ private:
                 if (red > 7) return c.Gap("copy semaphore reduction " + std::to_string(red));
                 ok = semaphore::Reduce(c.gpu, c.as, sa, R(0x248), red, !Bits(v, 18, 18));
             } else {
-                if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) return c.Gap(e);
+                if (std::string e = c.gpu.BeforeSignal(c.as); !e.empty()) return c.Gap(e);
                 ok = ampere_ && Bits(v, 27, 27) ? semaphore::Release64(c.gpu, c.as, sa, u64{R(0x24C)} << 32 | R(0x248), st == 2) : semaphore::Release(c.gpu, c.as, sa, R(0x248), st == 2);
             }
             if (!ok) return c.Gap("GPU channel error: copy semaphore at unmapped GPU address " + Hex(sa));

@@ -70,12 +70,23 @@ GuestMemoryView::Stats GuestMemoryView::stats() const {
     return s;
 }
 
-u64 GuestMemoryView::Find(u64 gpu_addr, u64 size) const {
+const GuestMemoryView::Entry* GuestMemoryView::At(u64 gpu_addr, u64 size) const {
     auto it = std::upper_bound(entries_.begin(), entries_.end(), gpu_addr, [](u64 a, const Entry& e) { return a < e.base; });
-    if (it == entries_.begin()) return 0;
+    if (it == entries_.begin()) return nullptr;
     --it;
     const u64 off = gpu_addr - it->base;
-    return off < it->size && size <= it->size - off ? it->host + off : 0;
+    return off < it->size && size <= it->size - off ? &*it : nullptr;
+}
+u64 GuestMemoryView::Find(u64 gpu_addr, u64 size) const {
+    const Entry* const e = At(gpu_addr, size);
+    return e ? e->host + (gpu_addr - e->base) : 0;
+}
+bool GuestMemoryView::Find(u64 gpu_addr, u64 size, VkBuffer& buffer, VkDeviceSize& offset) const {
+    const Entry* const e = At(gpu_addr, size);
+    if (!e) return false;
+    buffer = e->buffer;
+    offset = e->offset + (gpu_addr - e->base);
+    return true;
 }
 
 std::string GuestMemoryView::Prepare(AddressSpace& as) {
@@ -92,8 +103,8 @@ std::string GuestMemoryView::Prepare(AddressSpace& as) {
             if (mem->MapGeneration() != gen) { same = false; break; }
     }
     if (same) { prepared_ = &as; return failed_; }
-    // a new table: recorded work still reads the old one and the imports it names
-    if (dev_.busy() && !dev_.Flush(why)) return "global memory: " + why;
+    // A new table: recorded work has read the old one when this one is copied over it, and what the old one named stays
+    // until that work is done (ReleaseUnused).
     return Rebuild(as);
 }
 
@@ -113,7 +124,9 @@ std::string GuestMemoryView::Rebuild(AddressSpace& as) {
 void GuestMemoryView::ReleaseUnused() {
     for (auto it = imports_.begin(); it != imports_.end();) {
         if (it->second.used) { ++it; continue; }
-        dev_.DestroyBuffer(it->second.buf); // the memory is released, then the owner
+        auto owner = it->second.owner;
+        dev_.DestroyBuffer(it->second.buf); // (after the work so far) the memory is released, then the owner
+        dev_.Defer([owner = std::move(owner)] {});
         it = imports_.erase(it);
     }
 }
@@ -165,21 +178,35 @@ std::string GuestMemoryView::BuildTable(AddressSpace& as) {
                     imp.owner = r.owner ? r.owner : std::shared_ptr<const void>(m.memory);
                 }
                 imp.used = true;
-                entries.push_back({guest, n, imp.buf.address + (off - p0)});
+                entries.push_back({guest, n, imp.buf.address + (off - p0), imp.buf.buffer, off - p0});
                 off += n;
                 left -= n;
                 guest += n;
             }
         }
     }
-    if (refused) left_out = "global memory: programs read zeros in " + std::to_string(refused >> 20) + " MiB that the Vulkan device does not take in (" + left_out + ")";
+    if (refused) left_out = "global memory: programs read zeros in " + std::to_string(refused >> 20) + " MiB that the Vulkan device does not take in (" + left_out + "; " + std::to_string(imports_.size()) + " pieces it took)";
     const VkDeviceSize bytes = TableBytes(entries.size());
     if (table_.size < bytes) {
         dev_.DestroyBuffer(table_);
         std::string why;
-        if (!dev_.CreateBuffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, table_, why)) return why;
+        // the device's own memory: every access of every thread looks a range up there
+        if (!dev_.CreateBuffer(TableBytes(entries.size() * 2), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, table_, why)) return why;
     }
-    FillTable(table_.map, scratch_.address, entries);
+    {
+        std::string why;
+        Device::Buffer staging;
+        if (!dev_.Transient(bytes, 16, staging, why)) return why;
+        FillTable(staging.map, scratch_.address, entries);
+        if (!dev_.Record([&](VkCommandBuffer cmd) {
+                const VkBufferCopy c{staging.offset, 0, bytes};
+                dev_.fn().vkCmdCopyBuffer(cmd, staging.buffer, table_.buffer, 1, &c);
+                VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                dev_.fn().vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+            }, why)) return "global memory: " + why;
+    }
     ranges_ = entries.size();
     entries_ = std::move(entries);
     return {};

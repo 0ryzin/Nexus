@@ -30,6 +30,7 @@ VkImageAspectFlags WholeAspect(const TexturePlan& p) {
     return VK_IMAGE_ASPECT_DEPTH_BIT | (stencil ? VkImageAspectFlags(VK_IMAGE_ASPECT_STENCIL_BIT) : 0);
 }
 VkImageAspectFlags Aspect(const TexturePlan& p) { return p.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT; }
+constexpr u64 kInPlaceBuffer = 4096; // (smaller ones are copied: nothing waits for them)
 // Texels that are the same bytes in the image and in guest memory, in rows of whole words (gpu/vk/tiler.h).
 bool Tileable(const TexturePlan& p) {
     if (p.stencil || p.depth || p.unpacked || p.cell.samples() > 1) return false;
@@ -314,6 +315,22 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
             const u64 n = p.texels * p.storage.bytes;
             if (n > (u64{256} << 20)) return "a texture buffer of more than 256 MiB";
             std::string why;
+            // in place where the device can: a scene's own data is megabytes, bound for every draw, and often written by programs
+            const AddressSpace::Place in = surfaces_ && surfaces_->tiler ? as.Resolve(p.header.address, n) : AddressSpace::Place{};
+            VkBuffer there = VK_NULL_HANDLE;
+            VkDeviceSize offset = 0;
+            if (in && n >= kInPlaceBuffer && surfaces_->tiler->Buffer(as, p.header.address, n, there, offset) && offset % dev_.caps().limits.texel_buffer_align == 0 && offset % p.storage.bytes == 0) {
+                if (std::string e = surfaces_->FlushPlace(in, &as); !e.empty()) return e;
+                t.place = in;
+                VkBufferViewCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+                bi.buffer = there;
+                bi.format = p.format;
+                bi.offset = offset;
+                bi.range = n;
+                if (VkResult r = f.vkCreateBufferView(device, &bi, nullptr, &t.buffer_view); r) return std::string("vkCreateBufferView failed: ") + ResultName(r);
+                t.upload = false;
+                continue;
+            }
             if (!dev_.Transient(n, 768, t.data, why)) return why; // (minTexelBufferOffsetAlignment is at most 256; a multiple of 12-byte texels too)
             if (!as.ReadZeros(p.header.address, t.data.map, n)) notices.push_back(kUnmapped);
             VkBufferViewCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
@@ -612,6 +629,22 @@ std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags d
 
 void TextureSet::AddLayoutBindings(std::vector<VkDescriptorSetLayoutBinding>& out) const {
     for (const Tex& t : texs_) out.push_back({t.binding, t.plan.buffer ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, static_cast<VkShaderStageFlags>(t.stage), nullptr});
+}
+
+std::string TextureSet::Describe() const {
+    std::string s;
+    char b[96];
+    for (const Tex& t : texs_) {
+        const TextureHeader& h = t.plan.header;
+        std::snprintf(b, sizeof b, "%s0x%llx %s %ux%u%s", s.empty() ? "; textures " : ", ", static_cast<unsigned long long>(h.address), t.plan.storage.name, h.width, h.height, t.plan.buffer ? " (buffer)" : "");
+        s += b;
+        if (s.size() > 1200) return s + " ..";
+    }
+    return s;
+}
+
+void TextureSet::Recorded() {
+    for (const Tex& t : texs_) if (t.plan.buffer && t.place && surfaces_->used_in_place) surfaces_->used_in_place(t.place, false);
 }
 
 bool TextureSet::uploads() const {

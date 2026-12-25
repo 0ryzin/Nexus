@@ -35,14 +35,25 @@ enum Perm : u8 { PermNone = 0, PermR = 1, PermW = 2, PermX = 4, PermRW = 3, Perm
 
 // Host-backed storage that can be mapped (fully or partly, once or many times) into address spaces.
 // Zero-filled on creation. Size is a whole number of pages.
+// Host memory that small blocks share. A device imports it in one piece: a game can have tens of thousands of blocks, and a
+// driver often allows 4096 allocations in all (vkAllocateMemory then says that there is no memory).
+struct HostChunk;
+
 class MemoryBlock {
 public:
     explicit MemoryBlock(u64 size);
+    ~MemoryBlock();
+    MemoryBlock(const MemoryBlock&) = delete;
+    MemoryBlock& operator=(const MemoryBlock&) = delete;
     u64 size() const { return size_; }
-    u8* data() { return data_.get(); }
-    const u8* data() const { return data_.get(); }
-    // The host allocation: kHostAllocationAlign aligned and padded (common/host_alloc.h).
-    u64 alloc_size() const { return HostAllocationSize(size_); }
+    u8* data() { return data_; }
+    const u8* data() const { return data_; }
+    // The host allocation it is in: kHostAllocationAlign aligned and padded (common/host_alloc.h), and what keeps it (null:
+    // the block does).
+    const u8* alloc() const;
+    u64 alloc_size() const;
+    std::shared_ptr<const void> alloc_owner() const { return chunk_; }
+    static constexpr u64 kChunk = u64{32} << 20, kShared = u64{8} << 20; // blocks up to kShared share chunks
 
     // What devices asked to know about each page (GuestMemory::Watch and Hold). Kept with the block, so
     // that every mapping of a page sees it. Made on first use; null: nothing was ever asked.
@@ -65,7 +76,9 @@ public:
 
 private:
     u64 size_;
-    HostAllocation data_;
+    u8* data_ = nullptr;
+    HostAllocation own_;
+    std::shared_ptr<HostChunk> chunk_;
     std::unique_ptr<Track> owned_track_;
     std::atomic<Track*> track_{nullptr};
     std::mutex track_lock_;

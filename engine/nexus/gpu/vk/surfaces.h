@@ -281,6 +281,7 @@ public:
     // changed, and gets the framebuffer for `render_pass`.
     std::string Acquire(AddressSpace& as, VkRenderPass render_pass);
     std::string RecordUpload(VkCommandBuffer cmd);   // changed surfaces uploaded; every surface ready to render to
+    std::vector<CachedSurface*> targets() const { auto t = color_surfaces_; if (depth_surface_) t.push_back(depth_surface_); return t; }
     void Written();                           // after the operation: the targets are dirty
     void Destroy();
 

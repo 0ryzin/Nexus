@@ -28,6 +28,8 @@ public:
 
     // The device's address of guest memory that is one piece for it; 0: it is not, or the device cannot do this.
     u64 Address(AddressSpace& as, u64 gpu_addr, u64 size);
+    // The same as a place in a buffer, for a texel buffer.
+    bool Buffer(AddressSpace& as, u64 gpu_addr, u64 size, VkBuffer& buffer, VkDeviceSize& offset);
 
     // One level of one layer (or slices of a volume). `packed`: where its rows go in the scratch buffer.
     struct Part {
