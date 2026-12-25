@@ -203,7 +203,6 @@ int main() {
     // ---- refusals ---------------------------------------------------------------------------------
     CHECK(Refused(One(Top(0x5c58) | R(3, 1, 2) | Bit(47), Regs({})), "condition-code"), "fadd.cc");
     CHECK(Refused(One(Top(0x5c68) | R(3, 1, 2) | (u64{7} << 41), Regs({})), "scale 7"), "fmul scale 7");
-    CHECK(Refused(One(Top(0x5c98) | R(3, 0, 1) | Rc(0x3), Regs({})), "lane mask"), "mov lane mask");
     CHECK(Refused(One(0xdf40000000070000ull, Regs({})), "not translated yet"), "txa");
     CHECK(Refused(One(0xdeb80000a0170000ull, Regs({})), "not made of constant buffer words"), "tex.b with a handle from nowhere");
     { Asm a; a.Sync(); a.Exit(); auto r = Go(a, Regs({})); CHECK(Refused(r, "control flow"), "control-flow error carried"); }

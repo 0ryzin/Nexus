@@ -527,14 +527,16 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // whose primitives the provoking vertex is the one OpenGL names for the original.
     VkPrimitiveTopology topology;
     u32 convert = 0; // 2 line loop, 7 quads, 8 quad strip, 9 polygon
-    if (!Topology(d.topology, topology)) {
+    if (tess) topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST; // (whatever BEGIN says: the vertices make patches; games send triangles, and Lichii does the same)
+    else if (!Topology(d.topology, topology)) {
         switch (d.topology) {
         case 2: topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; convert = 2; break;
         case 7: case 8: case 9: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; convert = d.topology; break;
         default: return "renderer: topology " + std::to_string(d.topology);
         }
-        if (tess || geometry) return "renderer: line loops, quads or polygons with tessellation or geometry programs";
+        if (geometry) return "renderer: line loops, quads or polygons with geometry programs";
     }
+    if (topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST && !tess) topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; // (as Lichii draws patches without tessellation programs)
     // ---- points: the size comes from the vertex program (the 3D engine compiles SET_POINT_SIZE into it
     // when SET_ATTRIBUTE_POINT_SIZE is off); smooth points and generated texture coordinates are refused
     if (topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST && !tess && !geometry) {
@@ -568,7 +570,6 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     }
     if ((topology >= VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY && topology <= VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY) && !caps.geometry)
         return "renderer: adjacency topologies need geometry shaders on the Vulkan device";
-    if ((topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) != tess) return "renderer: patch topology and tessellation programs do not match";
     const u32 patch_points = reg(0x0DCC) & 0xFF;
     if (tess && (patch_points == 0 || patch_points > 32)) return "renderer: patch size " + std::to_string(patch_points);
 

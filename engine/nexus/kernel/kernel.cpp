@@ -491,7 +491,7 @@ void Kernel::HandleExit(const std::shared_ptr<Thread>& t, Process& p, const Gues
         const std::array<u64, 4> given{t->context.x[0], t->context.x[1], t->context.x[2], t->context.x[3]};
         const SvcStatus st = svcs_.Dispatch(call);
         // (0xEA01 and 0xEC01: a wait that ended without what it waited for)
-        if (const u32 r = static_cast<u32>(t->context.x[0]); on_trace && st == SvcStatus::Done && r && id != 0x10 && id != 0x1E && id != 0x1D && r != 0xEA01 && r != 0xEC01 && svc_refusals_ < 200)
+        if (const u32 r = static_cast<u32>(t->context.x[0]); on_trace && st == SvcStatus::Done && r && id != 0x0B && id != 0x10 && id != 0x1E && id != 0x1D && r != 0xEA01 && r != 0xEC01 && r != 0xFA01 && svc_refusals_ < 200)
             ++svc_refusals_, Trace("svc: thread " + std::to_string(t->thread_id) + ": " + SvcName(id) + "(" + Hex(given[0]) + ", " + Hex(given[1]) + ", " + Hex(given[2]) + ", " + Hex(given[3]) + ") -> " + Hex(r));
         if (note) { note->done = st == SvcStatus::Done; note->x0 = t->context.x[0]; note->x1 = t->context.x[1]; }
         if (a32) Svc32Leave(id, t->context, saved);

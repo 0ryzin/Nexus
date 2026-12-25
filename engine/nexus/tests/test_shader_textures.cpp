@@ -267,6 +267,16 @@ int main() {
             CHECK(x.terms.size() == 2 && !x.constant && x.terms[0] == (ir::HandleExpr::Term{3, 0x24, 0xFFFFF, 0}) && x.terms[1] == (ir::HandleExpr::Term{4, 0x30, 0xFFF, 20}), "two words: the terms");
         }
         Spirv("bindless_two", two);
+        // The two put together by a bit field (BFI), a scaled sum (ISCADD) and a table (LOP3: (a & b) | c)
+        for (u32 way = 0; way < 3; ++way) {
+            const u64 bfi = 0x36f0000000000000ull | PT | 8 | (u64{9} << 8) | (u64{20 | 12 << 8} << 20) | (u64{8} << 39);
+            const u64 iscadd = 0x5c18000000000000ull | PT | 8 | (u64{9} << 8) | (u64{8} << 20) | (u64{20} << 39);
+            const u64 lop3 = 0x3c00000000000000ull | (u64{0xEA} << 48) | PT | 8 | (u64{8} << 8) | (u64{0xFFFFF} << 20 & (u64{0x7FFFF} << 20)) | (u64{9} << 39);
+            const ir::Program p2 = way == 0 ? Build({ldc, ldc2, bfi, v(0xdeb8, 0xF, 20, 2, 8) | (u64{3} << 37)})
+                                 : way == 1 ? Build({ldc, ldc2, iscadd, v(0xdeb8, 0xF, 20, 2, 8) | (u64{3} << 37)})
+                                            : Build({ldc, ldc2, shl, lop3, v(0xdeb8, 0xF, 20, 2, 8) | (u64{3} << 37)});
+            CHECK(p2.Translated() && p2.handle_exprs.size() == 1 && p2.handle_exprs[0].terms.size() == 2, "two words, way %u: %s", way, p2.Translated() ? "" : p2.unsupported[0].what.c_str());
+        }
         // One of two words, by a predicate (SEL); and two arrays by one index (a table of textures, one of samplers), 24 bytes an element (XMAD)
         const u64 sel = 0x5ca0000000000000ull | PT | 8 | (u64{8} << 8) | (u64{9} << 20) | (u64{1} << 39);
         const ir::Program either = Build({ldc, ldc2, sel, v(0xdeb8, 0xF, 20, 2, 8) | (u64{3} << 37)});

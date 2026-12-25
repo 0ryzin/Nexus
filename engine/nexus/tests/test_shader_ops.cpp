@@ -138,7 +138,7 @@ int main() {
         const Out o = Run(w, {}, {{1, true}, {2, false}});
         CHECK(o.ok && o.s.p[3] && !o.s.p[4], "psetp and");
         const Out q = Run(w, {}, {{1, true}, {2, true}});
-        CHECK(q.ok && !q.s.p[3] && q.s.p[4], "psetp and (false)");
+        CHECK(q.ok && !q.s.p[3] && !q.s.p[4], "psetp and (false): the second result is of !P1, not the opposite of the first");
     }
     CHECK(Run(Top(0xf0f0) | (u64{7} << 16), {}).ok, "depbar is translated");
     // RRO + MUFU: sin, cos, exp2 of RRO's input
@@ -173,12 +173,22 @@ int main() {
         s.r[1] = B(0.5f); s.r[2] = B(3.0f); s.p[1] = taken;
         CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit && s.r[3] == B(taken ? std::sin(0.5f) * 2 : 6.0f), "a sine under a predicate (%d)", taken);
     }
-    { // RRO's result read by anything but MUFU: refused
+    CHECK(R3((R(0x5c98, 3, 0, 2) & ~(u64{0xF} << 39)) | F(39, 6), {{2, 0x11223344}, {3, 0xAABBCCDD}}) == 0xAA2233DDu, "mov of two bytes");
+    { // R2P.CC and P2R.CC: zero and overflow, not sign, carry as it was
+        Asm a; a.Emit(Top(0x38f0) | F(8, 1) | F(16, 7) | F(20, 0xB) | Bit(40)); a.Emit(Top(0x38e8) | 3 | F(8, 255) | F(16, 7) | F(20, 0xF) | Bit(40)); a.Exit();
+        const auto w = a.Finish();
+        auto read = [w](u32 o, u64& v) { if (o / 8 >= w.size()) return false; v = w[o / 8]; return true; };
+        const ir::Program p = Translate(BuildCfg(read, 8, static_cast<u32>(w.size() * 8)), read);
+        ir::ThreadState s; s.r[1] = 0xD;
+        CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit && s.r[3] == 0x9, "r2p.cc, p2r.cc: %x", s.r[3]);
+    }
+    { // RRO's result read by anything but MUFU: the value as it was
         Asm a; a.Emit(R(0x5c90, 2, 0, 1)); a.Emit(R(0x5c58, 3, 2, 2)); a.Exit();
         const auto w = a.Finish();
         auto read = [w](u32 o, u64& v) { if (o / 8 >= w.size()) return false; v = w[o / 8]; return true; };
         const ir::Program p = Translate(BuildCfg(read, 8, static_cast<u32>(w.size() * 8)), read);
-        CHECK(!p.Translated() && p.unsupported[0].what.find("RRO result") != std::string::npos, "rro read by fadd refused");
+        ir::ThreadState s; s.r[1] = B(0.5f);
+        CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit && s.r[3] == B(1.0f), "rro read by fadd");
     }
     { // MUFU.SIN and EX2 without an RRO beside them take the value as it is, with its own modifiers
         CHECK(R3(R(0x5080, 3, 2, 0) | F(20, 1), {{2, B(0.5f)}}) == B(std::sin(0.5f)), "sin on its own");
@@ -442,10 +452,23 @@ int main() {
         CHECK(R3(R(0x5d18, 3, 1, 2) | F(35, 4) | F(39, 7) | Bit(49), {{1, a12}, {2, b}}) == 0x3C003C00u, "hset2.bf");
         { const Out o = Run(R(0x5d20, 0, 1, 2) | F(3, 1) | F(35, 1) | F(39, 7), {{1, a12}, {2, 0x34004400u}}); CHECK(o.ok && o.s.p[1] && !o.s.p[0], "hsetp2.lt: a predicate for each lane"); }
         { const Out o = Run(R(0x5d20, 0, 1, 2) | F(3, 1) | F(35, 1) | F(39, 7) | Bit(49), {{1, a12}, {2, 0x34004400u}}); CHECK(o.ok && !o.s.p[1] && o.s.p[0], "hsetp2.lt.h_and"); }
-        CHECK(Refused(R(0x5d08, 3, 1, 2) | F(39, 2), "half-precision FMZ"), "hmul2 fmz refused");
+        CHECK(R3(R(0x5d08, 3, 1, 2) | F(39, 2), {{1, 0x7C003C00u}, {2, 0x00004000u}}) == 0x00004000u, "hmul2.fmz: infinity times zero is zero");
+        // a constant is one 32-bit float for both halves
+        {
+            Asm a; a.Emit(Top(0x7a80) | 3 | F(8, 1) | F(34, 3) | F(20, 2) | F(16, 7)); a.Exit();
+            const auto w = a.Finish();
+            auto read = [w](u32 o, u64& v) { if (o / 8 >= w.size()) return false; v = w[o / 8]; return true; };
+            const ir::Program p = Translate(BuildCfg(read, 8, static_cast<u32>(w.size() * 8)), read);
+            ir::ThreadState s;
+            s.r[1] = a12;
+            s.cbuf = [](u32 slot, u32 off) { return slot == 3 && off == 8 ? B(1.0f) : 0u; };
+            CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit && s.r[3] == 0x42004000u, "hadd2 with a constant: %08x", s.r[3]);
+        }
+        // LOP3 without a condition for its predicate clears it
+        { const Out o = Run(R(0x5be0, 3, 1, 2) | F(28, 0xF0) | F(39, 255) | F(48, 2), {{1, 5}}, {{2, true}}); CHECK(o.ok && o.s.r[3] == 5 && !o.s.p[2], "lop3's predicate"); }
     }
     // refusals
-    CHECK(Refused(R(0x5c28, 3, 1, 2) | Bit(40), ".BREV"), "shr.brev");
+    CHECK(R3(R(0x5c28, 3, 1, 2) | Bit(40), {{1, 0x00000013}, {2, 4}}) == 0x0C800000u, "shr.brev");
     { // doubles: registers r2:r3 op r4:r5 -> r6:r7
         const auto lo = [](double d) { return static_cast<u32>(std::bit_cast<u64>(d)); };
         const auto hi = [](double d) { return static_cast<u32>(std::bit_cast<u64>(d) >> 32); };
@@ -557,7 +580,8 @@ int main() {
     }
     // ---- further integer instructions (22 Dec 2026)
     const u64 imm = u64{7} << 16;
-    CHECK(R3(Top(0x3c00) | 3 | (u64{1} << 8) | F(20, 0xF0) | F(48, 0x3C) | imm, {{1, 0xFF}}) == 0x0F, "lop3 immediate 0x3c (a ^ b)");
+    CHECK(R3(Top(0x3c00) | 3 | (u64{1} << 8) | F(20, 0xF0) | F(39, 255) | F(48, 0x3C) | imm, {{1, 0xFF}}) == 0x0F, "lop3 immediate 0x3c (a ^ b)");
+    CHECK(R3(Top(0x3c00) | 3 | (u64{1} << 8) | F(20, 0xF0) | F(39, 2) | F(48, 0xEA) | imm, {{1, 0x3C}, {2, 0x700}}) == 0x730, "lop3 immediate 0xea ((a & b) | c)");
     CHECK(R3(R(0x5c10, 3, 1, 2) | Bit(48) | Bit(49), {{1, 5}, {2, 9}}) == 15, "iadd.po adds one");
     CHECK(R3(R(0x5c10, 3, 1, 2) | Bit(50), {{1, 0x7FFFFFF0}, {2, 0x20}}) == 0x7FFFFFFFu, "iadd.sat high");
     CHECK(R3(R(0x5c10, 3, 1, 2) | Bit(50), {{1, 0x80000010}, {2, 0xFFFFFF00}}) == 0x80000000u, "iadd.sat low");

@@ -3599,6 +3599,79 @@ int main(int argc, char** argv) {
             CHECK(ok ? px[0] == 5 * 17 && px[1] == 10 * 17 : gap.find("G4R4") != std::string::npos, "G4R4: %d %d %s", px[0], px[1], gap.c_str());
         }
     }
+    // Slices of a 3D colour target, each drawn by an instance whose geometry program names it (as engines fill the table
+    // of colours that their last pass looks up), then the 3D texture read by the next draw: straight, and between two slices.
+    if (dev->caps().geometry) {
+        using namespace shader_programs;
+        constexpr u32 kDepth3 = 4, kSide = 16;
+        constexpr u64 kVolume = kGpu + 0xE4000;
+        for (const bool deep_blocks : {false, true}) {
+            Header vh;
+            vh.Set(0, 5, 1); vh.Set(5, 5, 3); vh.Set(10, 4, 1);
+            vh.Set(192, 4, 0xF); vh.Set(336 + 14, 1, 1); vh.Set(428, 4, 0xF); vh.Set(432, 4, 1); vh.Set(436, 4, 1);
+            shader_asm::Asm va;
+            va.Emit(Ald(0, 0x80, 4));
+            va.Emit(Ald(5, 0x2F8, 1));
+            va.Emit(0x5cb8000000000000ull | kPT | (5ull << 20) | (2ull << 10) | (2ull << 8) | 4); // I2F r4 = the instance
+            va.Emit(Top(0x3848) | 0ull | 6 | (u64{4} << 8) | kPT);                               // (a copy: r6 = r4)
+            va.Emit(Ast(0, 0x70, 4));
+            va.Emit(Ast(4, 0x80, 1));
+            va.Emit(Ast(5, 0x90, 1));
+            va.Exit();
+            Header gh;
+            gh.Set(0, 5, 1); gh.Set(5, 5, 3); gh.Set(10, 4, 4);
+            gh.Set(120, 4, 7); gh.Set(128, 12, 3);
+            gh.Set(192, 4, 1); gh.Set(196, 4, 1); gh.Set(184, 8, 0xF0); gh.Set(424 + 1, 1, 1); gh.Set(428, 4, 0xF); gh.Set(432, 4, 1);
+            shader_asm::Asm ga;
+            ga.Mov32i(0, 0);
+            for (u32 k = 0; k < 3; ++k) {
+                ga.Mov32i(1, k);
+                ga.Emit(Top(0xefd0) | 1 | (u64{1} << 8) | kPT);
+                ga.Emit(AldV(4, 0x70, 4, 1));
+                ga.Emit(AldV(2, 0x80, 1, 1));
+                ga.Emit(AldV(3, 0x90, 1, 1));
+                ga.Emit(Ast(4, 0x70, 4) );
+                ga.Emit(Ast(2, 0x80, 1));
+                ga.Emit(Ast(3, 0x64, 1));
+                ga.Emit(Top(0xf6e0) | 0 | (u64{0} << 8) | (u64{1} << 39) | kPT);
+            }
+            ga.Emit(Top(0xf6e0) | 0 | (u64{0} << 8) | (u64{2} << 39) | kPT);
+            ga.Exit();
+            Header ph;
+            ph.Set(0, 5, 2); ph.Set(5, 5, 3); ph.Set(10, 4, 5); ph.Set(192, 2, 2); ph.Set(576, 4, 0xF);
+            shader_asm::Asm pa;
+            pa.Emit(Ipa(0, 0x80, 0));
+            pa.Emit(0x1e00000000000000ull | kPT | (u64{0x3E800000u} << 20) | (0ull << 8) | 0); // a quarter of it
+            pa.Mov32i(1, 0); pa.Mov32i(2, 0x3F800000u); pa.Mov32i(3, 0x3F800000u);
+            pa.Exit();
+            const auto vs = Bytes(vh, va), gs = Bytes(gh, ga), ps = Bytes(ph, pa);
+            Rig r(&renderer);
+            r.Setup(colours, 1.0f);
+            r.Put(kRegion, vs.data(), vs.size());
+            r.Put(kRegion + 0x400, ps.data(), ps.size());
+            r.Put(kRegion + 0x800, gs.data(), gs.size());
+            r.Inc(0x2000 + 4 * 64, {1u | (4u << 4)}); r.Inc(0x2004 + 4 * 64, {0x800});
+            r.Inc(0x121C, {1});
+            const u32 depth_log2 = deep_blocks ? 2 : 0;
+            r.Inc(0x0800, {u32(kVolume >> 32), u32(kVolume), kSide, kSide, 0xD5, (1u << 4) | (depth_log2 << 8) | (1u << 16), kDepth3, 0, 0});
+            r.Inc(0x0A00, {Fb(kSide / 2.0f), Fb(kSide / 2.0f), Fb(1.0f), Fb(kSide / 2.0f), Fb(kSide / 2.0f), Fb(0.0f)});
+            r.Inc(0x0FF4, {kSide << 16, kSide << 16});
+            r.Inc(0x15CC, {1u << 16}); // SET_RT_LAYER: the program chooses
+            for (u32 k = 0; k < kDepth3; ++k) { r.Inc(0x1618, {4u | (k ? 1u << 26 : 0u)}); r.Inc(0xD74, {0}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0}); }
+            CHECK(r.Submit(gap), "slices of a 3D target: %s", gap.c_str());
+            const BlockLinear bl{kSide * 4, kSide, kDepth3, 1, depth_log2};
+            std::vector<u8> mem(bl.size());
+            r.Get(kVolume, mem.data(), mem.size());
+            int bad = 0;
+            for (u32 z = 0; z < kDepth3; ++z)
+                for (u32 y = 0; y < kSide; ++y)
+                    for (u32 x = 0; x < kSide; ++x) {
+                        const u8* p = &mem[bl.Offset(x * 4, y, z)];
+                        bad += std::abs(p[0] - static_cast<int>(z * 63.75f + 0.5f)) > 1 || p[1] != 0 || p[2] != 255 || p[3] != 255;
+                    }
+            CHECK(bad == 0, "slices of a 3D target (blocks %u deep): %d texels differ", 1u << depth_log2, bad);
+        }
+    }
     // SET_FILL_VIA_TRIANGLE: a triangle with half the target's corners fills all of the rectangle around it, for either
     // way of turning, its colours continued beyond its edge; one that turns away is culled; a flat input is the
     // provoking vertex's everywhere.
@@ -3705,7 +3778,7 @@ int main(int argc, char** argv) {
         r.Inc(0x0DCC, {3});                                 // patches of three vertices
         r.Target(0xD5, true, kW * 4);
         r.Put(kTarget, std::vector<u8>(kW * kH * 4, 0).data(), kW * kH * 4);
-        r.Inc(0x1618, {14}); r.Inc(0xD74, {0}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0});
+        r.Inc(0x1618, {spacing ? 14u : 4u}); r.Inc(0xD74, {0}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0}); // (patches too when it says triangles)
         CHECK(r.Submit(gap), "tessellated draw: %s", gap.c_str());
         std::vector<u8> px(kW * kH * 4);
         r.Get(kTarget, px.data(), px.size());

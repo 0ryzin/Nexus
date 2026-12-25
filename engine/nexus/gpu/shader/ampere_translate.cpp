@@ -233,7 +233,7 @@ private:
     }
     bool Mufu() {
         const u32 fn = i_.Bits(74, 6);
-        const bool half = i_.Bits(72, 2) != 0;
+        const bool half = i_.Bit(73);
         const Src s = B();
         u32 x = half ? FMod(Emit(Opcode::HalfToF32, Type::F32, {U(s.v)}, i_.Bits(60, 2) & 1), s.abs, s.neg) : Fl(s);
         Opcode op;
@@ -334,6 +334,7 @@ private:
         fmz_ = i_.Bit(76);
         const bool relu = i_.Bit(79);
         if (!HalfModes() || !HalfA(a) || !HalfField(!Swapped(), b) || !HalfField(Swapped(), c)) return false;
+        if (i_.Bit(86)) { std::swap(b[0], b[1]); b[0] = Emit(Opcode::FNeg, Type::F32, {b[0]}); } // .H0_NH1, for products of complex numbers
         u32 r[2] = {Fma(a[0], b[0], c[0]), Fma(a[1], b[1], c[1])};
         if (relu) { // negative results are 0 where the predicate holds
             const u32 on = P(87);
@@ -609,7 +610,8 @@ private:
         SetD(v);
         return true;
     }
-    bool Select() { const u32 c = P(87), a = R(24), b = U(Wide32()); SetD(Emit(Opcode::Select, Type::U32, {c, a, b})); return true; }
+    bool Select(bool floats) { const u32 c = P(87), a = floats ? U(FMod(R(24), i_.Bit(73), i_.Bit(72))) : R(24), b = floats ? U(Fl(B())) : U(Wide32()); // (FSEL: the second can be turned negative)
+         SetD(Emit(Opcode::Select, Type::U32, {c, a, b})); return true; }
     bool Mov() {
         if (!u_ && i_.Bits(72, 4) != 0xF && i_.Bits(72, 4) != 1) return Unsupported("lane mask " + Hex(i_.Bits(72, 4)));
         SetD(U(Wide32()));
@@ -782,7 +784,7 @@ private:
         if (mode && !none) { // .IS and the like: the register's high half chooses the buffer
             if (slot >= 18) return Unsupported("an indexed constant buffer from " + std::to_string(slot) + " on");
             const u32 addr = U(Opcode::And, {U(Opcode::IAdd, {index, ImmU(offset)}), ImmU(0xFFFF)}), which = U(Opcode::ShrU, {index, ImmU(16)});
-            for (u32 k = slot; k < p_.cbufs_used.size(); ++k) p_.cbufs_used[k] = true;
+            for (u32 k = slot; k < CbufSlots(); ++k) p_.cbufs_used[k] = true;
             const auto word = [&](u32 a) { return Emit(Opcode::GetCbuf, Type::U32, {a, which}, slot); };
             Loaded(size, word(addr), size == 5 ? word(U(Opcode::IAdd, {addr, ImmU(4)})) : 0, addr);
             return true;
@@ -1172,7 +1174,8 @@ private:
         switch (low) {
         case 0x02: return Mov();
         case 0x06: return VoteOf();
-        case 0x07: case 0x08: return Select();
+        case 0x07: return Select(false);
+        case 0x08: return Select(true);
         case 0x09: return Fmnmx();
         case 0x0A: return Fset();
         case 0x0B: return Fsetp();
@@ -1227,7 +1230,7 @@ private:
     bool One() {
         const u32 op = i_.Op(), low = op & 0x1FF;
         switch (op) {
-        case 0x918: case 0x91A: case 0x98F: case 0x9AF: return true;                        // NOP, DEPBAR, CCTL, LDGDEPBAR: nothing to wait for, memory is coherent
+        case 0x918: case 0x91A: case 0x98F: case 0x9AF: case 0x9AB: return true;            // NOP, DEPBAR, CCTL, LDGDEPBAR, ERRBAR: nothing to wait for, memory is coherent
         case 0x941: case 0x942: case 0x945: case 0x948: case 0x348: case 0x356: case 0xF55: case 0xF56: case 0x15D: case 0x95D: return true; // where a warp's threads meet again
         case 0x355: SetD(ImmU(0)); return true;                                               // BMOV Rd, B: the barrier's threads, which only BMOV B, Rs takes back
         case 0x34E: p_.notes.push_back("LEPC at " + Hex(offset_) + ": the program's address read as 0"); SetD(ImmU(0)); SetD(ImmU(0), 1); return true;

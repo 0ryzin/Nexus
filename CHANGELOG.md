@@ -6,6 +6,10 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 
 ## Unreleased (after the 0.9.14 packages)
 
+- **Two more places where the first two commercial games stopped on NEXUS's own engine**: graphics commands split over two lists (*Final Fantasy Resonance*) and
+  the newest revision of the sound service (*Ocarina of Time*). Not yet tried again with the games.
+- **Several shader instructions gave wrong results on NEXUS's own engine** and are right now, found by comparing tens of thousands of instructions with the
+  Lichii shader compiler; and more of what shaders do is translated instead of refused.
 - **Games that take their memory in many small pieces, as Unreal Engine 5 does, no longer give up at the start on NEXUS's own engine.** *Final
   Fantasy Resonance* stopped there: NEXUS counted the memory a game maps against the few megabytes the kernel keeps for its own records. The same
   games also needed up to 16 times the computer's memory. (Tested with a program of our own; not yet with the game.)

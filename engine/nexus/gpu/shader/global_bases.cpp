@@ -122,7 +122,28 @@ public:
             break;
         case Opcode::BitcastToU32: case Opcode::BitcastToF32: r = Of(in.args[0]); break;
         case Opcode::Imm: if (exact_) { ir::HandleExpr x; x.constant = in.imm; r = Intern(x); } break;
-        case Opcode::Select: if (exact_) r = Join(Of(in.args[1]), Of(in.args[2])); break; // one or the other
+        case Opcode::Select: // one or the other
+            if (exact_) {
+                const Base c = Of(in.args[0]);
+                if (const auto k = Constant(c)) r = Of(in.args[*k ? 1 : 2]);
+                else r = Join(Of(in.args[1]), Of(in.args[2]));
+            }
+            break;
+        case Opcode::ICmp: case Opcode::Not: // (of constants: the masks of a bit field)
+            if (exact_) {
+                const Base a = Of(in.args[0]), b = in.nargs > 1 ? Of(in.args[1]) : a;
+                if (a.kind == Base::Top || b.kind == Base::Top) { r = Base{}; break; }
+                const auto x = Constant(a), y = Constant(b);
+                if (!x || !y) break;
+                ir::HandleExpr v;
+                if (in.op == Opcode::Not) v.constant = ~*x;
+                else {
+                    const bool less = in.imm & ir::kIcmpSigned ? static_cast<i32>(*x) < static_cast<i32>(*y) : *x < *y;
+                    v.constant = ((in.imm & ir::I_Lt) && less) || ((in.imm & ir::I_Eq) && *x == *y) || ((in.imm & ir::I_Gt) && !less && *x != *y);
+                }
+                r = Intern(v);
+            }
+            break;
         case Opcode::IMul:
             if (exact_) { // of an index
                 const Base a = Of(in.args[0]), b = Of(in.args[1]);
@@ -170,6 +191,7 @@ public:
             if (exact_) { // of an offset
                 const Base a = AsMultiple(Of(in.args[0])), b = AsMultiple(Of(in.args[1]));
                 if (a.kind == Base::Top || b.kind == Base::Top) { r = Base{}; break; }
+                if (const Base s = Sum(Of(in.args[0]), Of(in.args[1])); s.kind == Base::Known) { r = s; break; }
                 if (const auto ka = Constant(Of(in.args[0])), kb = Constant(Of(in.args[1])); ka && kb) { ir::HandleExpr x; x.constant = *ka + *kb; r = Intern(x); break; }
                 r = Base{Base::Multiple, std::gcd(a.slot, b.slot), a.offset + b.offset, 0};
                 if (!a.slot) r.limit = b.limit; else if (!b.slot) r.limit = a.limit;
@@ -273,6 +295,16 @@ private:
         for (u32 i = 0; i < exprs_.size(); ++i) if (exprs_[i] == x) return Base{Base::Known, kExprSlot, i};
         exprs_.push_back(x);
         return Base{Base::Known, kExprSlot, static_cast<u32>(exprs_.size() - 1)};
+    }
+    // A texture's number and a sampler's shifted above it, added (ISCADD, LEA): as if combined with OR, as they do not overlap.
+    Base Sum(const Base& a, const Base& b) {
+        if (Constant(a) || Constant(b)) return kNone;
+        const Set *x = Alternatives(a), *y = Alternatives(b);
+        if (!x || !y || x->exprs.size() != 1 || y->exprs.size() != 1) return kNone;
+        const auto high = [](const ir::HandleExpr& e) { return !e.constant && std::all_of(e.terms.begin(), e.terms.end(), [](const auto& t) { return t.shift >= 16 || (t.shift == 0 && !(t.mask & 0xFFFF)); }); };
+        ir::HandleExpr z;
+        if (high(x->exprs[0]) == high(y->exprs[0]) || !Combine(Opcode::Or, x->exprs[0], y->exprs[0], z)) return kNone;
+        return Intern(z);
     }
     std::optional<u32> Constant(const Base& b) const {
         if (b.kind != Base::Known || b.slot != kExprSlot || !exprs_[b.offset].terms.empty()) return {};

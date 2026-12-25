@@ -1259,6 +1259,16 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 14 showed** (25 Dec 2026). *Final Fantasy Resonance* got past the motion sensor and stopped in the graphics commands: the data of one method went on in the next
+  entry of the command list, which NEXUS took for a damaged list on the first Switch. It goes on there now (`gpu/command_processor.cpp`; `gpu_cp`). Its refused programs used LDG with size 7 and
+  condition codes of FSET, and textures whose handles are chosen or computed; a depth texture was read as an integer (`SampledType`). *Ocarina of Time* stopped at the audio
+  renderer's revision REv16, now accepted (`audio/renderer.cpp`, `test_audren.cpp`); three argument offsets of Switch 2 services were wrong as well (`horizon/nx2.cpp`; `nx2_test.c`).
+  **Not yet run with the games.**
+- **Shaders that were translated wrongly without a word** (25 Dec 2026, found by comparison, no game named). Tens of thousands of random instructions were run through NEXUS's translator and through the
+  Lichii shader compiler as a reference, on software Vulkan, and the results compared; nothing was copied. Wrong in NEXUS and **fixed**: LOP3 with an immediate read zero for its third
+  operand; the half-precision instructions took a constant for two halves (it is one 32-bit float); LOP and LOP3 without a condition left their predicate as it was (it is
+  cleared); PSETP's second result; the order of level, offset and sample in TLD; neg and abs of I2F, I2I and Ampere's FSEL; Ampere's HFMA2 with swapped halves. Refused before, translated now:
+  .BREV, the condition codes of many instructions and of R2P/P2R, FMZ for halves, computed constant-buffer numbers. **Tests:** `shader_ops`, `shader_textures`. Remaining differences are NaN payloads, the sign of zero, denormals and the last bit.
 - **What test build 13 showed** (25 Dec 2026). The names of functions in the report told both causes. *Final Fantasy Resonance*: `nn::hid::GetSixAxisSensorStates` reads the 16 newest
   samples and begins again whenever a storage's sampling number is odd; NEXUS stored the state's own number, so every other one was. The storage has twice the
   number, and one more while it changes (`horizon/hid.cpp`; `test_hid.c`). libnx only compares the number before and after, so its tests had not shown it.

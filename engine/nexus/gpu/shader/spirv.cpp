@@ -1590,7 +1590,7 @@ private:
                 if (in.nargs > 1) { // the slot is computed: a choice among the ones it can be
                     v = m.ConstU(0);
                     for (u32 k = in.imm; k < p_.cbufs_used.size(); ++k)
-                        v = Op(OpSelect, ut, {Op(OpIEqual, bt, {A(1), m.ConstU(k - in.imm)}), ConstantWord(k, A(0)), v});
+                        if (p_.cbufs_used[k]) v = Op(OpSelect, ut, {Op(OpIEqual, bt, {A(1), m.ConstU(k - in.imm)}), ConstantWord(k, A(0)), v});
                 } else {
                     v = ConstantWord(in.imm, A(0));
                 }
