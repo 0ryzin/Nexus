@@ -92,6 +92,8 @@ public:
     // The compiled shader for these bytes, from the cache or compiled now.
     std::shared_ptr<const CompiledShader> Get(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, u64 code_hash = 0); // code_hash: HashCode(guest), if known
     static u64 HashCode(const std::vector<u8>& guest);
+    // From now on the shader with this key (CompiledShader::cache_key) is given as a refused one: the graphics card was lost in it.
+    void Suspect(u64 key);
 
     // The one entry with this key; null if there is none, or more than one.
     std::shared_ptr<const CompiledShader> Find(u64 key) const {
@@ -113,6 +115,8 @@ public:
     static u64 Key(const CacheConfig& c, SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface);
 
 private:
+    std::shared_ptr<const CompiledShader> Find(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, u64 code_hash);
+    std::map<u64, std::shared_ptr<const CompiledShader>> suspects_; // filled before the game starts
     CacheConfig config_;
     mutable std::mutex lock_;
     static u64 Quick(SpirvStage stage, u64 code_hash, const StageInterface& iface); // of this run only: Key is what the file has

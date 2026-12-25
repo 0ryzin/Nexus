@@ -440,6 +440,23 @@ GlobalBases FindGlobalBases(const ir::Program& p) {
     return out;
 }
 
+std::map<u32, u32> GroupGlobalAccesses(const ir::Program& p, u32 most) {
+    std::map<u32, u32> out;
+    if (!p.uses_global) return out;
+    Tracer t(p);
+    t.Solve();
+    std::map<std::pair<u32, u32>, u32> groups;
+    for (const ir::Block& b : p.blocks)
+        for (u32 v : b.code) {
+            const ir::Inst& in = p.insts[v];
+            if (in.op != Opcode::GlobalLoad && in.op != Opcode::GlobalStore && in.op != Opcode::GlobalAtomic) continue;
+            const Base lo = t.Of(in.args[0]);
+            const std::pair<u32, u32> key = lo.kind == Base::Known ? std::pair{lo.slot, lo.offset} : std::pair{~0u, in.guest_offset};
+            out[v] = groups.try_emplace(key, static_cast<u32>(groups.size())).first->second % most;
+        }
+    return out;
+}
+
 std::map<u32, std::vector<ir::HandleExpr>> TraceCbufWords(const ir::Program& p, const std::set<u32>& values, std::map<u32, std::string>& others) {
     std::map<u32, std::vector<ir::HandleExpr>> out;
     if (values.empty()) return out;

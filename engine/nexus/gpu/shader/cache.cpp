@@ -305,7 +305,18 @@ void NoteFlatInputs(CompiledShader& ps) {
     ps.flat_inputs = false;
 }
 
+void ShaderCache::Suspect(u64 key) {
+    auto s = std::make_shared<CompiledShader>();
+    s->error = "left out, because the graphics card stopped in it the last time";
+    s->cache_key = key;
+    suspects_[key] = s;
+}
 std::shared_ptr<const CompiledShader> ShaderCache::Get(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, u64 code_hash) {
+    auto found = Find(stage, guest, iface, code_hash);
+    if (!suspects_.empty()) if (const auto it = suspects_.find(found->cache_key); it != suspects_.end()) return it->second;
+    return found;
+}
+std::shared_ptr<const CompiledShader> ShaderCache::Find(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, u64 code_hash) {
     const u64 quick = Quick(stage, code_hash ? code_hash : HashCode(guest), iface);
     {
         std::lock_guard<std::mutex> l(lock_);

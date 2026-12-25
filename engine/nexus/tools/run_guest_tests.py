@@ -3,7 +3,7 @@
 #   run_guest_tests.py <nexus_run> <program.nro | exefs-dir | content> <expected passes> [--aarch32] [--jit] [--keys=FILE]
 #                      [SVC names that must have run...]
 # The program's own checks print "ok"/"FAIL" lines and a final "NEXUS-GUEST-TEST passed=N failed=M".
-import re, subprocess, sys
+import re, subprocess, sys, tempfile
 
 runner, nro, expected = sys.argv[1], sys.argv[2], int(sys.argv[3])
 flags = ("--aarch32", "--jit", "--core-threads", "--gpu-thread", "--vulkan")
@@ -11,7 +11,8 @@ required = [a for a in sys.argv[4:] if a not in flags and not a.startswith(("--k
 extra = [a for a in sys.argv[4:] if a in flags]
 for a in sys.argv[4:]:
     if a.startswith(("--keys=", "--extra=", "--firmware=", "--sd=")): extra += a.split("=", 1)
-r = subprocess.run([runner, nro, "--seed", "7", "--stats"] + extra, capture_output=True, text=True, timeout=600)
+with tempfile.TemporaryDirectory() as saves:
+    r = subprocess.run([runner, nro, "--seed", "7", "--stats", "--saves", saves] + extra, capture_output=True, text=True, timeout=600)
 out, err = r.stdout, r.stderr
 if "--vulkan" in extra and re.search(r"no Vulkan loader found|VK_ERROR_INCOMPATIBLE_DRIVER", err): # nothing to draw with: skipped, as the other Vulkan tests
     print("skipped: " + err.strip().splitlines()[-1])

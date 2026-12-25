@@ -633,7 +633,7 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
     COMMAND ${GUEST_CLANG} ${GUEST2_CFLAGS} -std=gnu2x -fno-builtin -Wno-missing-field-initializers -isystem ${GUEST_DIR}/include -isystem ${NXC} -isystem ${NXC}/switch -c ${GUEST_DIR}/nx2_test.c -o ${o}/nx2_test.o
     COMMAND ${GUEST_LLD} -pie --no-dynamic-linker -z text -z norelro --hash-style=sysv -T ${GUEST_DIR}/link.ld ${o}/crt0.o ${o}/svc.o ${o}/nx2_test.o -o ${o}/nx2_test.elf
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknso.py ${o}/nx2_test.elf ${o}/exefs_nx2/main
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknpdm.py ${o}/exefs_nx2/main.npdm --program-id 0x0400000000002000 --services sm:,appletOE
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/mknpdm.py ${o}/exefs_nx2/main.npdm --program-id 0x0400000000002000 --services sm:,appletOE,fsp-srv
     DEPENDS ${o}/exefs/main ${GUEST_DIR}/nx2_test.c ${GUEST_DIR}/include/string.h
     VERBATIM)
   # The same program as AArch32 code (ARM, and Thumb-2 for the C part), run in a 32-bit process:
@@ -765,7 +765,7 @@ if(GUEST_CLANG AND GUEST_LLD AND Python3_FOUND)
     string(REPLACE "--" "_" name "${name}")
     add_test(NAME ${name} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py $<TARGET_FILE:nexus_run> ${GUEST_OUT}/switch2/exefs 16 ${mode})
   endforeach()
-  add_test(NAME guest_nx2 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py $<TARGET_FILE:nexus_run> ${GUEST_OUT}/switch2/exefs_nx2 45 --jit --core-threads --vulkan)
+  add_test(NAME guest_nx2 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py $<TARGET_FILE:nexus_run> ${GUEST_OUT}/switch2/exefs_nx2 48 --jit --core-threads --vulkan)
   set_tests_properties(guest_nx2 PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME guest_switch2_as_switch COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_guest_tests.py $<TARGET_FILE:nexus_run> ${GUEST_OUT}/switch2/exefs1 3 --jit --core-threads)
   add_test(NAME guest_break COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_break_test.py $<TARGET_FILE:nexus_run> ${GUEST_OUT}/break_test.nro --jit --core-threads)

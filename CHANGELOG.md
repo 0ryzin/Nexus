@@ -6,6 +6,10 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 
 ## Unreleased (after the 0.9.14 packages)
 
+- **Shaders reach the console's memory with far fewer steps on NEXUS's own engine**, and large computations go to the graphics card one by one. *Final Fantasy Resonance* probably lost the graphics
+  card because of it (not yet tried again).
+- **If the graphics card stops in a shader**, NEXUS's own engine leaves that shader out at the next start and says so in the report.
+- **Switch 2 games find their saves and storage made for them** on NEXUS's own engine (*Ocarina of Time* stopped there; not yet tried again).
 - **Your saves come along to NEXUS's own engine**: the first time a game starts there, its save from the NEXUS Engine is copied. The original is not changed, and a
   save that is there already is kept in a folder of its own. After that each engine keeps its own progress.
 - **Fixes to shaders now reach games that were played before** on NEXUS's own engine: saved shaders of an older build are no longer used.

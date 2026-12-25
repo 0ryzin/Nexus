@@ -31,6 +31,10 @@
 #include "host/window.h"
 #include "runtime/runtime.h"
 
+#ifndef NEXUS_ENGINE_COMMIT
+#define NEXUS_ENGINE_COMMIT "unknown"
+#endif
+
 namespace nexus::abi {
 namespace {
 // UTF-8 strings to and from paths (the application sends UTF-8; Windows paths are wide)
@@ -729,6 +733,16 @@ void Session::Run() {
             std::snprintf(title, sizeof title, "%016llx", static_cast<unsigned long long>(program_id_ ? program_id_ : std::hash<std::string>{}(req_.game))); // (homebrew has no id)
             const std::string found = disk->Load(S(own / "shaders"), title);
             std::fprintf(stderr, "nexus engine: %s\n", found.c_str());
+            // the shaders in which the graphics card was lost: left out from then on, until another build of the engine tries them again
+            const fsys::path list = own / "shaders" / (std::string(title) + ".suspects");
+            std::string build, line;
+            if (std::ifstream f(list); std::getline(f, build) && build == NEXUS_ENGINE_COMMIT)
+                while (std::getline(f, line)) if (const u64 key = std::strtoull(line.c_str(), nullptr, 16)) disk->shaders()->Suspect(key);
+            device->on_suspect = [list, same = build == NEXUS_ENGINE_COMMIT](u64 key) {
+                std::ofstream f(list, same ? std::ios::app : std::ios::trunc);
+                if (!same) f << NEXUS_ENGINE_COMMIT << "\n";
+                f << std::hex << key << "\n";
+            };
         }
         // the pipelines earlier runs used, made now instead of at their first draws
         renderer->pipeline_cache().list = disk->pipelines();

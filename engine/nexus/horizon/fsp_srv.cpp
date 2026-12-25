@@ -644,7 +644,22 @@ public:
             std::error_code ec;
             // an interrupted commit: "committed" was moved away but the new one not yet in place
             if (!stdfs::exists(dir / "committed", ec) && stdfs::exists(dir / "previous", ec)) stdfs::rename(dir / "previous", dir / "committed", ec);
-            if (!stdfs::is_directory(dir / "committed", ec)) { c.result = R::TargetNotFound; return kOk; }
+            if (!stdfs::is_directory(dir / "committed", ec)) {
+                // The console makes cache and temporary storage by itself, and a game's user and device saves when it starts
+                // (Lichii: savedata_factory.cpp). The first Switch's games ask for theirs (EnsureSaveData); Ocarina of Time does not.
+                const u8 type = attr[32];
+                u64 app = 0, sys = 0;
+                std::memcpy(&app, attr, 8);
+                std::memcpy(&sys, attr + 24, 8);
+                const bool own = c.client.switch2 && (app == 0 || ApplicationOf(app) == ApplicationOf(c.client.program_id));
+                if (type != 4 && type != 5 && !(own && sys == 0 && c.in[0] == 1 && (type == 1 || type == 3))) {
+                    c.kernel.Trace("fsp-srv: no save of type " + std::to_string(type) + " in space " + std::to_string(c.in[0]) + " of " + Hex64(app));
+                    c.result = R::TargetNotFound;
+                    return kOk;
+                }
+                stdfs::create_directories(dir / "committed", ec);
+                if (ec) { c.result = R::NotEnoughFreeSpaceSdCard; return kOk; }
+            }
             const std::string key = Utf8Of(dir);
             if (cfg_->open_saves.count(key)) { c.result = R::TargetLocked; return kOk; }
             stdfs::remove_all(dir / "working", ec);

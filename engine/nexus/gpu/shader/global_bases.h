@@ -25,6 +25,10 @@ struct GlobalBases {
 // predecessor leaves the same base in that register).
 GlobalBases FindGlobalBases(const ir::Program& p);
 
+// For each access of global memory a number below `most`: accesses that most likely reach the same buffer (one base
+// pointer, or the words of one instruction) have the same one. A program looks a buffer up once and remembers it.
+std::map<u32, u32> GroupGlobalAccesses(const ir::Program& p, u32 most);
+
 // What each of `values` is made of: constant-buffer words at fixed offsets, as they are or masked, shifted and combined
 // with OR (values that are something else are left out).
 std::map<u32, std::vector<ir::HandleExpr>> TraceCbufWords(const ir::Program& p, const std::set<u32>& values, std::map<u32, std::string>& others);

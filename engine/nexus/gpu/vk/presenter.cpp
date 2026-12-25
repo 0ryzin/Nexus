@@ -369,7 +369,7 @@ std::string Presenter::Present(const GuestFrame& frame, WorkLock* lock) {
         r = present_(dev_.queue(), &pi);
     }
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) stale_ = true;
-    else if (r) return std::string("present: vkQueuePresentKHR: ") + ResultName(r);
+    else if (r) return std::string("present: vkQueuePresentKHR: ") + ResultName(r) + dev_.Fault(r);
     // a changed window size makes a new swapchain next time
     u32 ww = 0, wh = 0;
     window_.Size(ww, wh);

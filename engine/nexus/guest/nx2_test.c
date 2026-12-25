@@ -214,6 +214,23 @@ int nx_main(Handle main_thread) {
     check(!serviceDispatch(&self, 2000, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &h) && h, "the graphics system, outside the domain", h);
     tipcCreate(&gsv, h);
 
+    // a game's saves are there without being asked for, as is cache storage; another application's is not
+    {
+        Service fsp, opened;
+        memcpy(&name, "fsp-srv", 8);
+        h = 0;
+        tipcDispatchIn(&sm, 1, name, .out_handle_attrs = { SfOutHandleAttr_HipcMove }, .out_handles = &h);
+        serviceCreate(&fsp, h);
+        struct { u8 space, pad[7]; u64 app, user[2], system; u8 type, rank; u16 index; u32 pad2; u64 unknown[3]; } save = { 1, { 0 }, 0, { 0x11, 0x22 }, 0, 1, 0, 0, 0, { 0 } };
+        serviceDispatch(&fsp, 1, .in_send_pid = true);
+        check(!serviceDispatchIn(&fsp, 51, save, .out_num_objects = 1, .out_objects = &opened), "the user's save", 0);
+        save.type = 5; save.user[0] = save.user[1] = 0;
+        check(!serviceDispatchIn(&fsp, 51, save, .out_num_objects = 1, .out_objects = &opened), "cache storage", 0);
+        save.type = 1; save.app = 0x0100000000099000ull;
+        const Result r = serviceDispatchIn(&fsp, 51, save, .out_num_objects = 1, .out_objects = &opened);
+        check(r == (2 | 1002 << 9), "another application's save", r);
+    }
+
     const u64 token = 0x123456789ABCDEFull;
     u64 back = 0;
     check(!tipcDispatchInOut(&gsv, 0, token, back) && back == token, "a handshake", 0);

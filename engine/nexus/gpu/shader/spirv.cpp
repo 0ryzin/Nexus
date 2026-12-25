@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // NEXUS SPIR-V generation (see spirv.h). Original NEXUS code.
 #include "gpu/shader/spirv.h"
+#include "gpu/shader/global_bases.h"
 #include "gpu/shader/structure.h"
 
 #include <algorithm>
@@ -53,7 +54,7 @@ enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment
              ModeDenormPreserve = 4459, ModeDenormFlushToZero = 4460, ModeSignedZeroInfNanPreserve = 4461, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScWorkgroup = 4, ScFunction = 7, ScStorageBuffer = 12,
              DecBlock = 2, DecArrayStride = 6, DecNoContraction = 42, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35, DecIndex = 32, ScPushConstant = 9 };
 enum : u32 { GlslSin = 13, GlslCos = 14, GlslExp2 = 29, GlslRoundEven = 2, GlslTrunc = 3, GlslFloor = 8, GlslCeil = 9, GlslFindSMsb = 74, GlslFindUMsb = 75, GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80, GlslInterpolateAtCentroid = 76, GlslInterpolateAtOffset = 78, CapInterpolationFunction = 52, CapTransformFeedback = 53, ModeXfb = 11, DecXfbBuffer = 36, DecXfbStride = 37 };
-constexpr u32 kMostTurns = 1u << 16, kMostTurnsCompute = 1u << 20;
+constexpr u32 kMostTurns = 1u << 16, kMostTurnsCompute = 1u << 18;
 constexpr u32 kExitPc = 0xFFFFFFFFu, kKillPc = 0xFFFFFFFEu;
 
 class Module {
@@ -192,6 +193,16 @@ public:
         m.Put(b, OpLabel, {entry});
         pc_var_ = m.Id();
         m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), pc_var_, ScFunction});
+        if (p_.uses_global) {
+            window_of_ = GroupGlobalAccesses(p_, 8);
+            u32 n = 0;
+            for (auto [access, w] : window_of_) n = std::max(n, w + 1);
+            for (u32 k = 0; k < n; ++k) {
+                Window w{m.Id(), m.Id(), m.Id()};
+                for (u32 var : {w.base, w.size, w.host}) m.Put(b, OpVariable, {m.Ptr(ScFunction, m.U64()), var, ScFunction});
+                windows_.push_back(w);
+            }
+        }
         if (HasLoop(p_)) { turns_ = m.Id(); m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), turns_, ScFunction}); }
         for (u32 k = 0; k < ir::kRegisters; ++k)
             if (p_.regs_used[k]) { reg_var_[k] = m.Id(); m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), reg_var_[k], ScFunction}); }
@@ -249,6 +260,7 @@ public:
             m.Put(b, OpStore, {local_var_, z});
         }
         m.Put(b, OpStore, {pc_var_, m.ConstU(0)});
+        for (const Window& w : windows_) for (u32 var : {w.base, w.size, w.host}) m.Put(b, OpStore, {var, Const64(0)});
         if (turns_) {
             m.Put(b, OpStore, {turns_, m.ConstU(0)});
         }
@@ -829,7 +841,7 @@ public:
         m.Put(m.globals, OpVariable, {m.Ptr(ScStorageBuffer, st), global_table_, ScStorageBuffer});
         translate_fn_ = m.Id();
     }
-    // uint64 translate(uint64 guest): the host address of a guest address. A binary search for the
+    // uint find(uint64 guest): which range of the table an address is in, or ~0. A binary search for the
     // last range whose base is not above the address (lo = 0, hi = count; while lo < hi: mid = (lo +
     // hi) / 2; base[mid] <= a ? lo = mid + 1 : hi = mid), then that range if the address is inside.
     void EmitTranslateFunction() {
@@ -838,12 +850,11 @@ public:
         const u32 u64t = m.U64(), ut = m.U32(), bt = m.Bool();
         const u32 param = m.Id(), entry = m.Id(), header = m.Id(), check = m.Id(), body = m.Id(), cont = m.Id(), merge = m.Id();
         const u32 lo_var = m.Id(), hi_var = m.Id();
-        m.Put(b, OpFunction, {u64t, translate_fn_, 0, m.Fn1(u64t, u64t)});
+        m.Put(b, OpFunction, {ut, translate_fn_, 0, m.Fn1(ut, u64t)});
         m.Put(b, OpFunctionParameter, {u64t, param});
         m.Put(b, OpLabel, {entry});
         m.Put(b, OpVariable, {m.Ptr(ScFunction, ut), lo_var, ScFunction});
         m.Put(b, OpVariable, {m.Ptr(ScFunction, ut), hi_var, ScFunction});
-        auto elem = [&](u32 index) { return Op(OpLoad, u64t, {Op(OpAccessChain, m.Ptr(ScStorageBuffer, u64t), {global_table_, m.ConstU(1), index})}); };
         const u32 count = Op(OpLoad, ut, {Op(OpAccessChain, m.Ptr(ScStorageBuffer, ut), {global_table_, m.ConstU(0), m.ConstU(0)})});
         m.Put(b, OpStore, {lo_var, m.ConstU(0)});
         m.Put(b, OpStore, {hi_var, count});
@@ -856,7 +867,7 @@ public:
         m.Put(b, OpBranchConditional, {Op(OpULessThan, bt, {lo, hi}), body, merge});
         m.Put(b, OpLabel, {body});
         const u32 mid = Op(OpShiftRightLogical, ut, {Op(OpIAdd, ut, {lo, hi}), m.ConstU(1)});
-        const u32 base_mid = elem(Op(OpIAdd, ut, {Op(OpIMul, ut, {mid, m.ConstU(3)}), m.ConstU(1)}));
+        const u32 base_mid = TableWord(Op(OpIAdd, ut, {Op(OpIMul, ut, {mid, m.ConstU(3)}), m.ConstU(1)}));
         const u32 le = Op(OpULessThanEqual, bt, {base_mid, param});
         m.Put(b, OpStore, {lo_var, Op(OpSelect, ut, {le, Op(OpIAdd, ut, {mid, m.ConstU(1)}), lo})});
         m.Put(b, OpStore, {hi_var, Op(OpSelect, ut, {le, hi, mid})});
@@ -868,24 +879,46 @@ public:
         const u32 any = Op(OpUGreaterThan, bt, {found_lo, m.ConstU(0)});
         const u32 k = Op(OpSelect, ut, {any, Op(OpISub, ut, {found_lo, m.ConstU(1)}), m.ConstU(0)});
         const u32 k3 = Op(OpIAdd, ut, {Op(OpIMul, ut, {k, m.ConstU(3)}), m.ConstU(1)});
-        const u32 base = elem(k3), size = elem(Op(OpIAdd, ut, {k3, m.ConstU(1)})), host = elem(Op(OpIAdd, ut, {k3, m.ConstU(2)}));
-        const u32 d = Op(OpISub, u64t, {param, base});
-        const u32 inside = Op(OpLogicalAnd, bt, {any, Op(OpULessThan, bt, {d, size})});
-        m.Put(b, OpReturnValue, {Op(OpSelect, u64t, {inside, Op(OpIAdd, u64t, {host, d}), elem(m.ConstU(0))})});
+        const u32 d = Op(OpISub, u64t, {param, TableWord(k3)});
+        const u32 inside = Op(OpLogicalAnd, bt, {any, Op(OpULessThan, bt, {d, TableWord(Op(OpIAdd, ut, {k3, m.ConstU(1)}))})});
+        m.Put(b, OpReturnValue, {Op(OpSelect, ut, {inside, k3, m.ConstU(~0u)})});
         m.Put(b, OpFunctionEnd, {});
     }
+    u32 TableWord(u32 index) { return Op(OpLoad, m_.U64(), {Op(OpAccessChain, m_.Ptr(ScStorageBuffer, m_.U64()), {global_table_, m_.ConstU(1), index})}); }
     // A pointer to the host word of a guest address; with `miss`, also whether the address is in no
-    // range (the translation gave the scratch area, e[0]).
-    u32 GlobalPointer(u32 lo, u32 hi, u32* miss = nullptr) {
+    // range (it is the scratch area then, e[0]). The search costs a dozen reads, and programs reach the same few
+    // buffers again and again: each group of accesses remembers the range it was in last (GroupGlobalAccesses).
+    u32 GlobalPointer(u32 access, u32 lo, u32 hi, u32* miss = nullptr) {
         Module& m = m_;
-        const u32 u64t = m.U64();
-        const u32 a = Op(OpBitwiseOr, u64t, {Op(OpUConvert, u64t, {lo}), Op(OpShiftLeftLogical, u64t, {Op(OpUConvert, u64t, {hi}), m.ConstU(32)})});
-        const u32 host = Op(OpFunctionCall, u64t, {translate_fn_, Op(OpBitwiseAnd, u64t, {a, Const64(~u64{3})})});
-        if (miss) {
-            const u32 scratch = Op(OpLoad, u64t, {Op(OpAccessChain, m.Ptr(ScStorageBuffer, u64t), {global_table_, m.ConstU(1), m.ConstU(0)})});
-            *miss = Op(OpIEqual, m.Bool(), {host, scratch});
-        }
-        return Op(OpConvertUToPtr, m.Ptr(ScPhysicalStorageBuffer, m.U32()), {host});
+        std::vector<u32>& b = m.body;
+        const u32 u64t = m.U64(), ut = m.U32(), bt = m.Bool();
+        const Window& w = windows_.at(window_of_.at(access));
+        const u32 any = Op(OpBitwiseOr, u64t, {Op(OpUConvert, u64t, {lo}), Op(OpShiftLeftLogical, u64t, {Op(OpUConvert, u64t, {hi}), m.ConstU(32)})});
+        const u32 a = Op(OpBitwiseAnd, u64t, {any, Const64(~u64{3})});
+        const u32 hit = Op(OpULessThan, bt, {Op(OpISub, u64t, {a, Op(OpLoad, u64t, {w.base})}), Op(OpLoad, u64t, {w.size})});
+        const u32 search = m.Id(), found = m.Id(), none = m.Id(), known = m.Id(), ready = m.Id();
+        m.Put(b, OpSelectionMerge, {ready, 0});
+        m.Put(b, OpBranchConditional, {hit, ready, search});
+        m.Put(b, OpLabel, {search});
+        const u32 k = Op(OpFunctionCall, ut, {translate_fn_, a}), nowhere = Op(OpIEqual, bt, {k, m.ConstU(~0u)});
+        m.Put(b, OpSelectionMerge, {known, 0});
+        m.Put(b, OpBranchConditional, {nowhere, none, found});
+        m.Put(b, OpLabel, {found});
+        m.Put(b, OpStore, {w.base, TableWord(k)});
+        m.Put(b, OpStore, {w.size, TableWord(Op(OpIAdd, ut, {k, m.ConstU(1)}))});
+        m.Put(b, OpStore, {w.host, TableWord(Op(OpIAdd, ut, {k, m.ConstU(2)}))});
+        m.Put(b, OpBranch, {known});
+        m.Put(b, OpLabel, {none});
+        m.Put(b, OpStore, {w.base, a});
+        m.Put(b, OpStore, {w.size, Const64(4)});
+        m.Put(b, OpStore, {w.host, TableWord(m.ConstU(0))});
+        m.Put(b, OpBranch, {known});
+        m.Put(b, OpLabel, {known});
+        m.Put(b, OpBranch, {ready});
+        m.Put(b, OpLabel, {ready});
+        const u32 host = Op(OpIAdd, u64t, {Op(OpLoad, u64t, {w.host}), Op(OpISub, u64t, {a, Op(OpLoad, u64t, {w.base})})});
+        if (miss) *miss = Op(OpIEqual, bt, {host, TableWord(m.ConstU(0))});
+        return Op(OpConvertUToPtr, m.Ptr(ScPhysicalStorageBuffer, ut), {host});
     }
     u32 Const64(u64 v) { // 64-bit constant (two literal words)
         Module& m = m_;
@@ -1483,6 +1516,9 @@ private:
     u32 tess_outer_[2] = {}, tess_inner_[2] = {}, tess_coord_ = 0; // [0] input, [1] output
     std::map<u32, u32> patch_var_;
     u32 global_table_ = 0, translate_fn_ = 0, image_var_ = 0;
+    struct Window { u32 base = 0, size = 0, host = 0; }; // variables: the range of the table a group of accesses was in last
+    std::vector<Window> windows_;
+    std::map<u32, u32> window_of_;
     std::vector<std::pair<u32, u32>> mirror_; // outputs written again for transform feedback: address, variable
     std::map<u64, u32> const64_, constd_;
     bool uses_wide_ = false;
@@ -1849,16 +1885,16 @@ private:
             // atomics there give 0 (the scratch area is never read back)
             case O::GlobalLoad: {
                 u32 miss = 0;
-                const u32 ptr = GlobalPointer(A(0), A(1), &miss);
+                const u32 ptr = GlobalPointer(id, A(0), A(1), &miss);
                 const u32 raw = m.Id();
                 m.Put(m.body, OpLoad, {ut, raw, ptr, MemAligned, 4});
                 v = Op(OpSelect, ut, {miss, m.ConstU(0), raw});
                 break;
             }
-            case O::GlobalStore: m.Put(m.body, OpStore, {GlobalPointer(A(0), A(1)), A(2), MemAligned, 4}); break;
+            case O::GlobalStore: m.Put(m.body, OpStore, {GlobalPointer(id, A(0), A(1)), A(2), MemAligned, 4}); break;
             case O::GlobalAtomic: {
                 u32 miss = 0;
-                const u32 ptr = GlobalPointer(A(0), A(1), &miss);
+                const u32 ptr = GlobalPointer(id, A(0), A(1), &miss);
                 v = Op(OpSelect, ut, {miss, m.ConstU(0), Atomic(ptr, ScopeDevice, in.imm, A(2), in.imm == ir::AtomCas ? A(3) : 0)});
                 break;
             }

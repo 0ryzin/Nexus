@@ -673,9 +673,9 @@ void Device::Mark(VkCommandBuffer cmd, const DeviceMark& m) {
 }
 
 std::string Device::Fault(VkResult r) {
-    if (r != VK_ERROR_DEVICE_LOST || fault_told_) return {};
-    fault_told_ = true;
-    std::string out;
+    if (r != VK_ERROR_DEVICE_LOST || !fault_.empty()) return fault_;
+    std::string& out = fault_;
+    out = " (guest memory " + std::string(caps_.host_import ? "in place" : "copied") + ")";
     char b[320];
     if (fault_info_) {
         VkDeviceFaultCountsEXT n{VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
@@ -709,6 +709,11 @@ std::string Device::Fault(VkResult r) {
         get_checkpoints_(queue_, &n, nullptr);
         std::vector<VkCheckpointDataNV> data(n, VkCheckpointDataNV{VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV});
         get_checkpoints_(queue_, &n, data.data());
+        u64 ended = 0;
+        for (const VkCheckpointDataNV& d : data)
+            if (d.stage & VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT) ended = std::max<u64>(ended, reinterpret_cast<uintptr_t>(d.pCheckpointMarker));
+        // all before that mark is done, so the draw or launch right after it is the oldest one still at work
+        if (ended && ended <= mark_ && mark_ - ended < marks_.size() && on_suspect) on_suspect(marks_[ended % marks_.size()].key);
         for (u32 k = 0; k < n && k < 8; ++k) {
             const u64 at = reinterpret_cast<uintptr_t>(data[k].pCheckpointMarker);
             if (!at || at > mark_ || mark_ - at >= marks_.size()) continue;

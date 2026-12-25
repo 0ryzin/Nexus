@@ -1259,6 +1259,14 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 16 showed** (25 Dec 2026). *Final Fantasy Resonance*: no shader is refused any more (89 programs, 57 pipelines), and the graphics card is lost again, 41 s after
+  the start, when the scene after the brightness page has been loaded; the waits before it are those of Windows' limit of 2 s. What the driver said was not in the report: the text went to the first place that noticed.
+  **Probable cause, not proven:** time. Each word a shader read or wrote through a pointer searched the table of all buffers (a binary search, about 20 reads for a table of some hundred), and storage images go the same way.
+  **Changed:** a program looks each buffer up once and remembers it (`GroupGlobalAccesses`, `spirv.cpp` GlobalPointer); a launch of more than 262,144 threads is a submission of its own; endless loops of compute programs end
+  after 262,144 turns. **If it happens again**, the driver's words and the draws at work are in every message, and the shader that was at work is written to `independent/shaders/<title>.suspects` and left out (and
+  named) at the next start, until another build. *Ocarina of Time* loads up to its saves: it opens storage that it never asked the console to make, and got "not there". The console makes a game's saves at its start and cache
+  and temporary storage by itself (Lichii: `savedata_factory.cpp`). **Fixed** (`horizon/fsp_srv.cpp`; three checks in `guest_nx2`). **Not yet run with the games.**
+  Recent NVIDIA drivers have faults of their own that end in a lost device (loops that end by unsigned wrap-around, large local arrays; NVIDIA's developer forum, autumn 2026): to be remembered if the causes here do not hold.
 - **What test build 15 showed** (25 Dec 2026). *Final Fantasy Resonance* shows pictures and gets to its brightness page (846 pictures, 53 s); then the graphics card was lost
   (`VK_ERROR_DEVICE_LOST`), which ends the game. The report named instructions as refused that build 15 can translate: **the shaders came from the file that test build 12 to 14 had
   saved.** The file is void when the compiler's version number changes, and nobody had raised the number since 23 December, so none of the shader fixes of builds 13 to 15, nor of the

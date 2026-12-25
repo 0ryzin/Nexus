@@ -90,6 +90,7 @@ struct DeviceMark {
     bool compute = false;
     u64 program[2]{}; // the guest addresses: vertex and pixel, or the compute program
     u32 count[3]{};   // vertices, instances; or thread blocks
+    u64 key = 0;      // the pixel (else vertex) or compute shader (CompiledShader::cache_key)
 };
 
 class Device {
@@ -108,6 +109,9 @@ public:
         PFN_vkCmdEndTransformFeedbackEXT end = nullptr;
     };
     const FeedbackFunctions& feedback() const { return feedback_; }
+    // For the report when the device is lost: what the driver says, and where it was by then (NVIDIA).
+    std::string Fault(VkResult r);
+    std::function<void(u64 key)> on_suspect; // the shader that was at work when the device was lost
     void Mark(VkCommandBuffer cmd, const DeviceMark& m);
     PFN_vkCmdSetDiscardRectangleEXT set_discard_rectangles() const { return discard_rectangles_; } // (max_discard_rectangles > 0)
     VkDevice device() const { return device_; }
@@ -262,14 +266,12 @@ private:
         std::vector<std::function<void()>> deferred;
     };
     static constexpr u32 kSlots = 8, kMostFlying = kSlots - 1;
-    // What was recorded, for the report when the device is lost (NVIDIA: where it was by then).
-    std::string Fault(VkResult r);
     PFN_vkGetDeviceFaultInfoEXT fault_info_ = nullptr;
     PFN_vkCmdSetCheckpointNV set_checkpoint_ = nullptr;
     PFN_vkGetQueueCheckpointDataNV get_checkpoints_ = nullptr;
     std::vector<DeviceMark> marks_;
     u64 mark_ = 0;
-    bool fault_told_ = false;
+    std::string fault_; // what Fault said
     std::string lost_; // why the device is of no use any more
     Slot slots_[kSlots];
     u32 slot_ = 0;                               // the one being recorded, or the next
