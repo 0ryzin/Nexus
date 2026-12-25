@@ -1259,6 +1259,11 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 13 showed** (25 Dec 2026). The names of functions in the report told both causes. *Final Fantasy Resonance*: `nn::hid::GetSixAxisSensorStates` reads the 16 newest
+  samples and begins again whenever a storage's sampling number is odd; NEXUS stored the state's own number, so every other one was. The storage has twice the
+  number, and one more while it changes (`horizon/hid.cpp`; `test_hid.c`). libnx only compares the number before and after, so its tests had not shown it.
+  *Ocarina of Time*: `nn::syncpt::sdk::InitializeEx` signals the first event of nx2:gsv 204, which NEXUS had handed out for waiting only (Lichii: `nx2_gsv.h`,
+  "attaches that handle as writable"). `horizon/nx2.cpp`; `guest_nx2`. **Not yet run with the games.**
 - **What test build 12 showed** (24 Dec 2026). *Ocarina of Time* gets through its start and the graphics system's; it stopped at svc 0x80, SetGpuMemoryAttribute, because the
   program's list of allowed calls was read for the first console's 128 numbers only, and the call was missing. **Fixed** (`loader/npdm.cpp`, `kernel/svc_impl.cpp`; `guest_switch2`). Attributes can
   now be set over parts that differ, as the console allows. *Final Fantasy Resonance* shows 70 (black) pictures; then its main thread stays in a loop of five cache lines of the SDK and calls

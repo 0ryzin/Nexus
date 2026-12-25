@@ -516,7 +516,9 @@ std::shared_ptr<kernel::ServiceObject> MakeGsv(StatePtr s) {
     t->On(204, [s, shared](CmifContext& c) {
         auto m = std::make_shared<SharedSyncpoints>();
         if (!m->Attach(c, s)) return c.Gap("the memory for the syncpoints' values");
-        c.out_copy.push_back(m->request);
+        const auto client = std::make_shared<kernel::WritableEvent>(); // the game signals this one (Lichii: "attaches that handle as writable")
+        client->readable = m->request;
+        c.out_copy.push_back(client);
         c.out_copy.push_back(m->notify);
         *shared = std::move(m);
         return kReplied;

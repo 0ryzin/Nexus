@@ -9,6 +9,8 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 - **Games that take their memory in many small pieces, as Unreal Engine 5 does, no longer give up at the start on NEXUS's own engine.** *Final
   Fantasy Resonance* stopped there: NEXUS counted the memory a game maps against the few megabytes the kernel keeps for its own records. The same
   games also needed up to 16 times the computer's memory. (Tested with a program of our own; not yet with the game.)
+- **Games that read the controller's motion sensor with a newer SDK no longer hang on NEXUS's own engine** (*Final Fantasy Resonance* stayed on a black screen; not yet
+  tried again).
 - **Switch 2 games can lock their mutexes on NEXUS's own engine**: each thread finds its own handle where the console's kernel leaves it. *Ocarina of Time* ended itself for
   want of it (not yet tried again).
 - **Clearing large amounts of memory is about five times as fast on NEXUS's own engine** (1 GiB: 1.6 to 2.1 s before, 0.3 to 0.4 s now, on a machine with 2 cores).

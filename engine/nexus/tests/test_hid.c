@@ -290,7 +290,7 @@ int nx_hid_tests(void) {
     nx_shared_read(shm, Entry(8), &st, sizeof st);
     const HidNpadCommonLifo* l = &st.handheld_lifo;
     const HidNpadCommonStateAtomicStorage* newest = &l->storage[l->header.tail];
-    CHECK(l->header.buffer_count == 17 && l->header.count == 11 && newest->sampling_number == newest->state.sampling_number &&
+    CHECK(l->header.buffer_count == 17 && l->header.count == 11 && newest->sampling_number == 2 * newest->state.sampling_number &&
           newest->state.sampling_number == 11, "lifo: 17 slots, 11 states (activation + 10 updates in 50 ms), consistent sampling numbers");
     CHECK(newest->state.buttons == (HidNpadButton_A | HidNpadButton_Plus | HidNpadButton_StickLDown) && newest->state.analog_stick_l.x == 12345 && newest->state.analog_stick_l.y == -32768 &&
           (newest->state.attributes & HidNpadAttribute_IsConnected), "host input reaches the newest handheld state, the stick as a button too");
@@ -299,7 +299,10 @@ int nx_hid_tests(void) {
     CHECK(st.full_key_lifo.storage[st.full_key_lifo.header.tail].state.buttons == 0, "other styles' lifos carry no input");
     nx_advance_ms(200);
     nx_shared_read(shm, Entry(8), &st, sizeof st);
-    CHECK(st.handheld_lifo.header.count == 17 && st.handheld_lifo.storage[st.handheld_lifo.header.tail].state.sampling_number == 51, "lifo wraps at 17 entries");
+    int even = 1; // the newer SDKs take an odd number for a state that is being written, and look again
+    for (int k = 0; k < 17; ++k) even &= !(st.handheld_lifo.storage[k].sampling_number & 1);
+    CHECK(even, "the sampling numbers of finished states are even");
+    CHECK(st.handheld_lifo.header.count == 16 && st.handheld_lifo.storage[st.handheld_lifo.header.tail].state.sampling_number == 51, "lifo wraps at 17 entries, 16 of them to be read");
 
     // docking moves the controller to player 1 as a Pro Controller (re-evaluated on the next
     // configuration change by the application)

@@ -210,7 +210,7 @@ int nx_main(Handle main_thread) {
     svcCreateTransferMemory(&theirs[1], (u64)pages + 0x1000, 0x2000, 1);
     const u32 ask[2] = { 1, 0x1F8 };
     check(!tipcDispatchIn(&gsv, 204, ask, .in_num_handles = 2, .in_handles = { theirs[0], theirs[1] }, .out_handle_attrs = { SfOutHandleAttr_HipcCopy, SfOutHandleAttr_HipcCopy }, .out_handles = events) &&
-          events[0] && events[1], "204", events[1]);
+          events[0] && events[1] && !svcSignalEvent(events[0]) && svcSignalEvent(events[1]) == 0xE401, "204: two events, the first for the game to signal", events[1]);
     const volatile u32* head = (const volatile u32*)(pages + 0x1000);
     check(head[0] == 1 && head[2] == 0x1F8 && head[3] == 0x40, "its header", head[2]);
     volatile u64* bits = (volatile u64*)(pages + head[6]);

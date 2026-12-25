@@ -202,12 +202,16 @@ struct HidState {
     }
 
     // Starts a new sample of a lifo and returns where its state goes; Close makes it the newest. A reader takes a
-    // state if its storage's sampling number is the same before and after: it is none while the state changes.
+    // state if its storage's sampling number is the same before and after, and, in the newer SDKs, even: the storage has twice
+    // the state's own number, and one more while the state changes. (Seen in FINAL FANTASY RESONANCE, which read a motion
+    // sensor's 16 newest states again and again for ever: every other number was odd.)
     u64 Slot(u64 lifo, u64 state_size) {
         u64 tail;
         std::memcpy(&tail, mem() + lifo + 16, 8);
         const u64 storage = lifo + L::kLifoHeaderSize + state_size * ((tail + 1) % L::kLifoEntries);
-        Put<u64>(storage, ~u64{0});
+        u64 before;
+        std::memcpy(&before, mem() + storage, 8);
+        Put<u64>(storage, before | 1);
         HostFence();
         return storage + 8;
     }
@@ -216,9 +220,10 @@ struct HidState {
         std::memcpy(&tail, mem() + lifo + 16, 8);
         std::memcpy(&count, mem() + lifo + 24, 8);
         tail = (tail + 1) % L::kLifoEntries;
-        Put<u64>(lifo + L::kLifoHeaderSize + state_size * tail, number);
+        HostFence();
+        Put<u64>(lifo + L::kLifoHeaderSize + state_size * tail, number << 1);
         Put<u64>(lifo + 16, tail);
-        Put<u64>(lifo + 24, std::min<u64>(count + 1, L::kLifoEntries));
+        Put<u64>(lifo + 24, std::min<u64>(count + 1, L::kLifoEntries - 1)); // (one is always being written)
     }
     void PushButtons(u64 lifo, u64 buttons, const i32 sticks[4], u32 attributes) {
         const u64 s = Slot(lifo, L::kAtomicStateSize);
