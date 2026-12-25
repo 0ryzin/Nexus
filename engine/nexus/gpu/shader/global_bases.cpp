@@ -3,7 +3,11 @@
 // global_bases.h.
 #include "gpu/shader/global_bases.h"
 
+#include <algorithm>
+#include <deque>
 #include <map>
+#include <numeric>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -24,7 +28,9 @@ struct Base {
 constexpr Base kNone{Base::None, 0, 0};
 constexpr u32 kImageSlot = 0x100; // slots from here: storage image records
 constexpr u32 kDescriptor = GlobalBases::kDescriptor;
-constexpr u32 kExprSlot = 0x10000; // this slot: `offset` numbers an expression of several words (Tracer::exprs)
+constexpr u32 kExprSlot = 0x10000; // this slot: `offset` numbers an expression of several words, or a constant (Tracer::exprs)
+constexpr u32 kSetSlot = 0x10001;  // this slot: `offset` numbers a set of them, one of which the value is (Tracer::sets)
+constexpr size_t kAlternatives = 16;
 
 Base Meet(const Base& a, const Base& b) {
     if (a.kind == Base::Top) return b;
@@ -68,7 +74,7 @@ public:
             for (u32 b = 1; b < p_.blocks.size(); ++b) {
                 std::vector<Base> e(ir::kRegisters, Base{});
                 for (u32 pr : preds_[b])
-                    for (u32 r = 0; r < ir::kRegisters; ++r) e[r] = Meet(e[r], exit[pr][r]);
+                    for (u32 r = 0; r < ir::kRegisters; ++r) e[r] = exact_ ? Join(e[r], exit[pr][r]) : Meet(e[r], exit[pr][r]);
                 if (preds_[b].empty()) e.assign(ir::kRegisters, kNone);
                 for (u32 r = 0; r < ir::kRegisters; ++r)
                     if (!(e[r] == entry_[b][r])) { entry_[b][r] = e[r]; changed = true; }
@@ -85,19 +91,50 @@ public:
         Base r = kNone;
         switch (in.op) {
         case Opcode::GetCbuf:
-            if (in.nargs > 1) break; // a computed slot
-            if (in.nargs == 1 && exact_ && p_.insts[in.args[0]].op != Opcode::Imm) { // an element of an array of words
-                const Base at = AsMultiple(Of(in.args[0]));
+            if (in.nargs > 1 && !exact_) break; // a computed slot
+            if (in.nargs >= 1 && exact_ && (in.nargs > 1 || p_.insts[in.args[0]].op != Opcode::Imm)) { // an element of an array of words
+                const Base of = Of(in.args[0]);
+                if (of.kind == Base::Top) { r = Base{}; break; }
+                u32 slot = in.imm;
+                if (in.nargs > 1) { // (a slot that is not a constant: no more than the low half of the register is taken to be used)
+                    const Base s = Of(in.args[1]);
+                    if (s.kind == Base::Top) { r = Base{}; break; }
+                    if (const auto k = Constant(s)) slot += *k;
+                    if (slot >= 18) break;
+                }
+                if (const Set* set = Alternatives(of); set && std::all_of(set->exprs.begin(), set->exprs.end(), [](const auto& x) { return x.terms.empty(); })) {
+                    Set words; // at one of some offsets
+                    words.partial = set->partial;
+                    for (const ir::HandleExpr& k : set->exprs) { ir::HandleExpr x; x.terms = {{slot, k.constant & 0xFFFC}}; words.exprs.push_back(x); }
+                    r = Intern(std::move(words));
+                    break;
+                }
+                const Base at = AsMultiple(of);
                 if (at.kind == Base::Top) { r = at; break; }
                 const u32 stride = at.slot < 4 ? 4 : at.slot;
                 if (stride % 4) break;
                 ir::HandleExpr x;
-                x.terms = {{in.imm, at.offset & 0xFFFC, ~0u, 0, stride}};
+                x.terms = {{slot, at.offset & 0xFFFC, ~0u, 0, stride}};
+                x.index = Root(in.args[0]);
                 x.count = at.slot < 4 ? 0 : at.limit;
                 r = Intern(x);
             } else if (in.nargs == 1 && p_.insts[in.args[0]].op == Opcode::Imm) r = Base{Base::Known, in.imm, p_.insts[in.args[0]].imm & ~3u};
             break;
         case Opcode::BitcastToU32: case Opcode::BitcastToF32: r = Of(in.args[0]); break;
+        case Opcode::Imm: if (exact_) { ir::HandleExpr x; x.constant = in.imm; r = Intern(x); } break;
+        case Opcode::Select: if (exact_) r = Join(Of(in.args[1]), Of(in.args[2])); break; // one or the other
+        case Opcode::IMul:
+            if (exact_) { // of an index
+                const Base a = Of(in.args[0]), b = Of(in.args[1]);
+                if (a.kind == Base::Top || b.kind == Base::Top) { r = Base{}; break; }
+                const auto ka = Constant(a), kb = Constant(b);
+                if (ka && kb) { ir::HandleExpr x; x.constant = *ka * *kb; r = Intern(x); break; }
+                const u32 k = ka ? *ka : kb ? *kb : 0;
+                if (!k || k >= 1u << 16) break;
+                const Base m = AsMultiple(ka ? b : a);
+                r = Base{Base::Multiple, std::min(m.slot * k, 1u << 16), m.offset * k, m.limit};
+            }
+            break;
         case Opcode::ImageParam: // an image's address: a base of its own
             if ((in.imm & 15) <= ir::ImgAddrHi && !exact_) r = Base{Base::Known, kImageSlot + (in.imm >> 4), 4 * (in.imm & 15)};
             break;
@@ -105,56 +142,37 @@ public:
             if (!exact_) { r = Descriptor(in); break; }
             const Base a = Of(in.args[0]), b = Of(in.args[1]);
             if (a.kind == Base::Top || b.kind == Base::Top) { r = Base{}; break; }
-            ir::HandleExpr x, y;
-            if (!Expr(in.args[0], a, x) || !Expr(in.args[1], b, y)) { // a word's offset, perhaps: what it is a multiple of
-                const u32 k = p_.insts[in.args[1]].imm;
-                if (p_.insts[in.args[1]].op != Opcode::Imm) break;
-                Base m = AsMultiple(a);
-                if (in.op == Opcode::Shl && k < 16) r = Base{Base::Multiple, m.slot << k, m.offset << k, m.limit};
-                else if (in.op == Opcode::And && k && m.slot == 1 && !m.offset) { // a mask bounds the index
-                    const u32 low = k & (~k + 1);
-                    r = Base{Base::Multiple, low, 0, k / low + 1};
-                } else if (in.op == Opcode::And && !((m.slot - 1) & ~k) && !(~k & 0xFFFF & (~0u << 2))) r = m; // (alignment, or the low 16 bits)
-                break;
-            }
-            if (in.op == Opcode::Or) {
-                x.terms.insert(x.terms.end(), y.terms.begin(), y.terms.end());
-                x.constant |= y.constant;
-                if (x.count && y.count) break;
-                x.count |= y.count;
-                u32 indexed = 0;
-                for (const ir::HandleExpr::Term& t : x.terms) indexed += t.stride != 0;
-                if (indexed > 1) break; // by two indices, perhaps
-                if (x.terms.size() > 4) break;
-            } else {
-                if (in.op == Opcode::And && x.terms.empty()) std::swap(x, y);
-                if (!y.terms.empty()) break; // by a value that is not a constant
-                const u32 k = y.constant;
-                if (in.op != Opcode::And && k > 31) break;
-                bool ok = true;
-                for (ir::HandleExpr::Term& t : x.terms) { // (word & mask) << shift
-                    if (in.op == Opcode::And) t.mask &= t.shift >= 0 ? k >> t.shift : k << -t.shift;
-                    else if (in.op == Opcode::Shl) { ok &= t.shift >= 0; t.mask &= ~0u >> k; t.shift += static_cast<i32>(k); }
-                    else {
-                        ok &= t.shift <= 0 || (t.mask << t.shift >> t.shift) == t.mask; // no bits lost on the way up
-                        t.shift -= static_cast<i32>(k);
+            const Set *x = Alternatives(a), *y = Alternatives(b);
+            if (x && y) {
+                Set all;
+                all.partial = x->partial || y->partial;
+                for (const ir::HandleExpr& p : x->exprs)
+                    for (const ir::HandleExpr& q : y->exprs) {
+                        ir::HandleExpr z;
+                        if (Combine(in.op, p, q, z)) all.exprs.push_back(z);
+                        else all.partial = true;
+                        if (all.exprs.size() > kAlternatives) break;
                     }
-                    ok &= t.shift > -32 && t.shift < 32;
-                }
-                if (!ok) break;
-                x.constant = in.op == Opcode::And ? x.constant & k : in.op == Opcode::Shl ? x.constant << k : x.constant >> k;
+                if (!all.exprs.empty() && all.exprs.size() <= kAlternatives) { r = Intern(std::move(all)); break; }
             }
-            if (x.terms.empty()) break; // (a constant alone)
-            r = Intern(x);
+            const auto kb = Constant(b), ka = Constant(a);
+            if (!kb && !(ka && in.op == Opcode::And)) break;
+            const u32 k = kb ? *kb : *ka; // a word's offset, perhaps: what it is a multiple of
+            const Base m = AsMultiple(kb ? a : b);
+            if (in.op == Opcode::Shl && k < 16) r = Base{Base::Multiple, m.slot << k, m.offset << k, m.limit};
+            else if (in.op == Opcode::And && k && m.slot == 1 && !m.offset) { // a mask bounds the index
+                const u32 low = k & (~k + 1);
+                r = Base{Base::Multiple, low, 0, k / low + 1};
+            } else if (in.op == Opcode::And && !((m.slot - 1) & ~k) && !(~k & 0xFFFF & (~0u << 2))) r = m; // (alignment, or the low 16 bits)
             break;
         }
         case Opcode::IAdd: {
             if (exact_) { // of an offset
-                const auto imm = [&](u32 k) { const ir::Inst& i = p_.insts[in.args[k]]; return i.op == Opcode::Imm ? Base{Base::Multiple, 1u << 16, i.imm, 0} : AsMultiple(Of(in.args[k])); };
-                const Base a = imm(0), b = imm(1);
+                const Base a = AsMultiple(Of(in.args[0])), b = AsMultiple(Of(in.args[1]));
                 if (a.kind == Base::Top || b.kind == Base::Top) { r = Base{}; break; }
-                r = Base{Base::Multiple, a.slot < b.slot ? a.slot : b.slot, a.offset + b.offset, 0};
-                if (a.slot == 1u << 16) r.limit = b.limit; else if (b.slot == 1u << 16) r.limit = a.limit;
+                if (const auto ka = Constant(Of(in.args[0])), kb = Constant(Of(in.args[1])); ka && kb) { ir::HandleExpr x; x.constant = *ka + *kb; r = Intern(x); break; }
+                r = Base{Base::Multiple, std::gcd(a.slot, b.slot), a.offset + b.offset, 0};
+                if (!a.slot) r.limit = b.limit; else if (!b.slot) r.limit = a.limit;
                 break;
             }
             const Base a = Of(in.args[0]), b = Of(in.args[1]);
@@ -173,14 +191,45 @@ public:
         return r;
     }
 
-    // The words a value known to be made of some is made of; also a constant.
-    bool Expr(u32 v, const Base& b, ir::HandleExpr& out) const {
+    struct Set {
+        std::vector<ir::HandleExpr> exprs;
+        bool partial = false; // it can be something else too, that is not made of such words
+        bool operator==(const Set&) const = default;
+    };
+    // What a value is one of: words of constant buffers put together, or constants. Null: it is something else.
+    const Set* Alternatives(const Base& b) {
+        if (b.kind != Base::Known || (b.slot >= kImageSlot && b.slot != kExprSlot && b.slot != kSetSlot)) return nullptr;
+        if (b.slot == kSetSlot) return &sets_[b.offset];
+        Set s;
+        if (b.slot == kExprSlot) s.exprs = {exprs_[b.offset]};
+        else { ir::HandleExpr x; x.terms = {{b.slot, b.offset}}; s.exprs = {x}; }
+        return &sets_[Number(std::move(s))];
+    }
+    // How the program makes a value that is not understood: for the report.
+    std::string Describe(u32 v, int depth = 0) {
         const ir::Inst& in = p_.insts[v];
-        if (in.op == Opcode::Imm) { out.constant = in.imm; return true; }
-        if (b.kind != Base::Known) return false;
-        if (b.slot >= kImageSlot && b.slot != kExprSlot) return false;
-        if (b.slot == kExprSlot) out = exprs_[b.offset]; else out.terms = {{b.slot, b.offset, ~0u, 0}};
-        return true;
+        char t[32];
+        if (in.op == Opcode::Imm) { std::snprintf(t, sizeof t, "0x%x", in.imm); return t; }
+        if (in.op == Opcode::GetReg) {
+            if (auto it = source_.find(v); it != source_.end()) return Describe(it->second, depth);
+            std::string s = "R" + std::to_string(in.imm) + " of";
+            const u32 b = block_of_[v];
+            if (depth > 7 || b == ~0u) return s + " ..";
+            u32 told = 0;
+            for (u32 pr : preds_[b]) {
+                const ir::Inst* set = nullptr;
+                for (u32 w : p_.blocks[pr].code) if (p_.insts[w].op == Opcode::SetReg && p_.insts[w].imm == in.imm) set = &p_.insts[w];
+                if (++told > 3) break;
+                s += set ? " {" + Describe(set->args[0], depth + 1) + "}" : " {an earlier block}";
+            }
+            return s;
+        }
+        std::string s = ir::OpcodeName(in.op);
+        if (in.op == Opcode::GetCbuf) s += std::to_string(in.imm);
+        if (depth > 7) return s + "(..)";
+        s += "(";
+        for (u32 k = 0; k < in.nargs; ++k) s += (k ? ", " : "") + Describe(in.args[k], depth + 1);
+        return s + ")";
     }
 
 private:
@@ -207,6 +256,7 @@ private:
     // Any value as a multiple of something plus a constant (at worst a multiple of 1).
     Base AsMultiple(const Base& b) const {
         if (b.kind == Base::Top || b.kind == Base::Multiple) return b;
+        if (const auto k = Constant(b)) return Base{Base::Multiple, 0, *k, 0}; // (of anything)
         if (b.kind == Base::Known && b.slot == kExprSlot) {
             const ir::HandleExpr& x = exprs_[b.offset];
             u32 bits = 0; // that can be set
@@ -224,7 +274,85 @@ private:
         exprs_.push_back(x);
         return Base{Base::Known, kExprSlot, static_cast<u32>(exprs_.size() - 1)};
     }
+    std::optional<u32> Constant(const Base& b) const {
+        if (b.kind != Base::Known || b.slot != kExprSlot || !exprs_[b.offset].terms.empty()) return {};
+        return exprs_[b.offset].constant;
+    }
+    u32 Number(Set&& s) {
+        for (u32 i = 0; i < sets_.size(); ++i) if (sets_[i] == s) return i;
+        sets_.push_back(std::move(s));
+        return static_cast<u32>(sets_.size() - 1);
+    }
+    Base Intern(Set&& s) {
+        std::vector<ir::HandleExpr> once;
+        for (ir::HandleExpr& x : s.exprs) if (std::find(once.begin(), once.end(), x) == once.end()) once.push_back(std::move(x));
+        if (once.size() == 1 && !s.partial) return Intern(once[0]);
+        s.exprs = std::move(once);
+        return Base{Base::Known, kSetSlot, Number(std::move(s))};
+    }
+    // A value that is one of two, by the way the program took.
+    Base Join(const Base& a, const Base& b) {
+        if (a.kind == Base::Top || a == b) return b;
+        if (b.kind == Base::Top) return a;
+        const Set *x = Alternatives(a), *y = Alternatives(b);
+        if (!x && !y) return kNone;
+        Set s = x ? *x : *y;
+        if (x && y) {
+            for (const ir::HandleExpr& e : y->exprs) if (std::find(s.exprs.begin(), s.exprs.end(), e) == s.exprs.end()) s.exprs.push_back(e);
+            s.partial |= y->partial;
+        } else s.partial = true;
+        if (s.exprs.size() > kAlternatives) return kNone;
+        return Intern(std::move(s));
+    }
+    // What an index comes from, when it is only scaled, masked and offset on its way: two arrays indexed by the same.
+    u32 Root(u32 v) const {
+        for (int n = 0; n < 32; ++n) {
+            const ir::Inst& in = p_.insts[v];
+            const auto imm = [&](u32 k) { return p_.insts[in.args[k]].op == Opcode::Imm; };
+            if (in.op == Opcode::BitcastToU32 || in.op == Opcode::BitcastToF32) v = in.args[0];
+            else if ((in.op == Opcode::Shl || in.op == Opcode::And || in.op == Opcode::IAdd) && imm(1)) v = in.args[0];
+            else if ((in.op == Opcode::And || in.op == Opcode::IAdd) && imm(0)) v = in.args[1];
+            else if (in.op == Opcode::GetReg) {
+                if (auto it = source_.find(v); it != source_.end()) v = it->second;
+                else return 0x80000000u | block_of_[v] << 8 | in.imm;
+            } else break;
+        }
+        return v;
+    }
+    // op of two expressions as one.
+    static bool Combine(Opcode op, ir::HandleExpr x, ir::HandleExpr y, ir::HandleExpr& out) {
+        if (op == Opcode::Or) {
+            const auto indexed = [](const ir::HandleExpr& e) { return std::any_of(e.terms.begin(), e.terms.end(), [](const auto& t) { return t.stride != 0; }); };
+            if (indexed(x) && indexed(y)) { // two arrays: element by element, when one index picks both
+                if (x.index != y.index) return false;
+                x.count = x.count && y.count ? std::min(x.count, y.count) : x.count | y.count;
+            } else if (indexed(y)) { x.count = y.count; x.index = y.index; }
+            x.terms.insert(x.terms.end(), y.terms.begin(), y.terms.end());
+            x.constant |= y.constant;
+            if (x.terms.size() > 4) return false;
+            out = std::move(x);
+            return true;
+        }
+        if (op == Opcode::And && x.terms.empty()) std::swap(x, y);
+        if (!y.terms.empty()) return false; // by a value that is not a constant
+        const u32 k = y.constant;
+        if (op != Opcode::And && k > 31) return false;
+        for (ir::HandleExpr::Term& t : x.terms) { // (word & mask) << shift
+            bool ok = true;
+            if (op == Opcode::And) t.mask &= t.shift >= 0 ? k >> t.shift : k << -t.shift;
+            else if (op == Opcode::Shl) { ok = t.shift >= 0; t.mask &= ~0u >> k; t.shift += static_cast<i32>(k); }
+            else {
+                ok = t.shift <= 0 || (t.mask << t.shift >> t.shift) == t.mask; // no bits lost on the way up
+                t.shift -= static_cast<i32>(k);
+            }
+            if (!ok || t.shift <= -32 || t.shift >= 32) return false;
+        }
+        x.constant = op == Opcode::And ? x.constant & k : op == Opcode::Shl ? x.constant << k : x.constant >> k;
+        out = std::move(x);
+        return true;
+    }
     std::vector<ir::HandleExpr> exprs_;
+    std::deque<Set> sets_;
     std::vector<u32> Successors(const ir::Block& b) const {
         std::vector<u32> s;
         auto add = [&](u32 off) { if (auto it = index_.find(off); it != index_.end()) s.push_back(it->second); };
@@ -280,13 +408,16 @@ GlobalBases FindGlobalBases(const ir::Program& p) {
     return out;
 }
 
-std::map<u32, ir::HandleExpr> TraceCbufWords(const ir::Program& p, const std::set<u32>& values) {
-    std::map<u32, ir::HandleExpr> out;
+std::map<u32, std::vector<ir::HandleExpr>> TraceCbufWords(const ir::Program& p, const std::set<u32>& values, std::map<u32, std::string>& others) {
+    std::map<u32, std::vector<ir::HandleExpr>> out;
     if (values.empty()) return out;
     Tracer t(p, true);
     t.Solve();
-    for (u32 v : values)
-        if (const Base b = t.Of(v); b.kind == Base::Known && b.slot != kImageSlot) t.Expr(v, b, out[v]);
+    for (u32 v : values) {
+        const auto* s = t.Alternatives(t.Of(v));
+        if (s && std::any_of(s->exprs.begin(), s->exprs.end(), [](const auto& x) { return !x.terms.empty(); })) out[v] = s->exprs;
+        else others[v] = t.Describe(v).substr(0, 400);
+    }
     return out;
 }
 

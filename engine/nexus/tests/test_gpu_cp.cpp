@@ -148,6 +148,14 @@ void HostMethods() {
     r.Inc(0, 0x01C, {2u | (1u << 24)});
     CHECK(r.Submit(r.ch, gap) && r.R32(kData + 0x4C) == 0x55, "control NOP entry; END_PB_SEGMENT ends the segment");
 
+    // a list that ends inside a method's data: the next one goes on with it
+    r.W((1u << 29) | (3u << 16) | (0x010 / 4));
+    r.W(0x01); r.W(static_cast<u32>(kData + 0x5C));
+    r.Entry();
+    r.W(0x57);
+    r.Inc(0, 0x01C, {2u | (1u << 24)});
+    CHECK(r.Submit(r.ch, gap) && r.R32(kData + 0x5C) == 0x57, "a method's data over two lists: %s", gap.c_str());
+
     // errors and gaps stop the channel with a reason
     Rig e;
     e.Inc(1, 0x200, {1});

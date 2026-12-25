@@ -416,7 +416,7 @@ std::string VulkanRenderer::TextureProblem(const u32 tic[8], const shader::ir::T
     if (const auto it = texture_problems_.find(key); it != texture_problems_.end()) return it->second;
     const TextureHeader h = DecodeTic(tic);
     TexturePlan plan;
-    std::string e = PlanTexture(tic, use, h.r_type == 3 ? shader::AttrType::Sint : h.r_type == 4 ? shader::AttrType::Uint : shader::AttrType::Float, dev_, plan);
+    std::string e = PlanTexture(tic, use, SampledType(h) == 3 ? shader::AttrType::Sint : SampledType(h) == 4 ? shader::AttrType::Uint : shader::AttrType::Float, dev_, plan);
     if (texture_problems_.size() > 8192) texture_problems_.clear();
     return texture_problems_[key] = std::move(e);
 }

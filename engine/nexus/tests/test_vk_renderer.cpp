@@ -1975,6 +1975,7 @@ int main(int argc, char** argv) {
         // a depth texture header: depth from R (from G for Z24S8), then 0, 0, 1
         auto depth_tic = [&](u32 comps, u32 type, u32 w, u32 h, u32 depth_src) {
             auto t = tic_tsc::BlockLinear(comps, type, kTexture, w, h, 1, 0);
+            if (comps == 0x29) t.Set(9, 7, 4); // (the stencil, in the first component, has integers: the depth is what is read)
             t.Set(21, 19, depth_src).Set(24, 22, 0).Set(27, 25, 0).Set(30, 28, 7);
             return t;
         };

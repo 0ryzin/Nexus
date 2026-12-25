@@ -52,7 +52,7 @@ size_t StatusOffset(u8 type) { // where each effect's parameters keep their Para
 
 std::string CheckParams(const RendererParams& p) {
     const u32 rev = p.Revision();
-    if (rev < 1 || rev > 15) return "audio renderer revision " + std::to_string(p.revision) + " (REV1 to REV15 are known)";
+    if (rev < 1 || rev > (p.Native() ? 16u : 15u)) return "audio renderer revision " + std::to_string(p.revision) + " (REV1 to REV15 are known, and REv16)";
     if (p.sample_rate != 48000 && p.sample_rate != 32000) return "an audio renderer at " + std::to_string(p.sample_rate) + " Hz";
     if (p.sample_count != (p.sample_rate == 48000 ? 240u : 160u)) return "an audio renderer with frames of " + std::to_string(p.sample_count) + " samples";
     if (p.manual) return "an audio renderer executed by hand (OpenAudioRendererForManualExecution)";

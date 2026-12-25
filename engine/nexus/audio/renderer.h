@@ -35,7 +35,9 @@ struct RendererParams {
     i32 splitter_destinations = 0;
     u32 external_context_size = 0;
     u32 revision = 0;
-    u32 Revision() const { return (revision & 0xFFFFFF) == 0x564552 && (revision >> 24) > '0' ? (revision >> 24) - '0' : 0; } // "REVn"
+    // "REVn", and "REvn" from the Switch 2's SDK (Lichii: feature_support.h)
+    bool Native() const { return (revision & 0xFFFFFF) == 0x764552; }
+    u32 Revision() const { return ((revision & 0xFFFFFF) == 0x564552 || Native()) && (revision >> 24) > '0' ? (revision >> 24) - '0' : 0; }
 };
 static_assert(sizeof(RendererParams) == 0x34);
 

@@ -267,11 +267,10 @@ public:
     bool Dcmp(bool to_register) { // DSET, DSETP
         const u32 bop = insn_.Bits(45, 2);
         if (bop == 3) return Unsupported("combining operation 3");
-        if (to_register && !RejectBit(47, "condition-code write")) return false;
         const Pair a = DMod(RegPair(insn_.ra), insn_.Bit(to_register ? 54 : 7), insn_.Bit(43)), b = DMod(SrcB64(true), insn_.Bit(44), insn_.Bit(to_register ? 53 : 6));
         const u32 r = Emit(Opcode::WideCmp, Type::U1, {a.lo, a.hi, b.lo, b.hi}, insn_.Bits(48, 4));
         if (!to_register) { Setp(r, bop); return true; }
-        SetReg(insn_.rd, Sel(Logic(bop, r, Pred(insn_.Bits(39, 3), insn_.Bit(42))), ImmU(insn_.Bit(52) ? 0x3F800000u : 0xFFFFFFFFu), ImmU(0)));
+        SetWithFlags(Sel(Logic(bop, r, Pred(insn_.Bits(39, 3), insn_.Bit(42))), ImmU(insn_.Bit(52) ? 0x3F800000u : 0xFFFFFFFFu), ImmU(0)));
         return true;
     }
     bool Fmnmx() {
@@ -439,6 +438,12 @@ public:
         SetPred(kFlagSign, Emit(Opcode::ICmp, Type::U1, {v, ImmU(0)}, I_Lt | kIcmpSigned));
         SetPred(kFlagOverflow, ImmB(false));
     }
+    // The result of an instruction without a carry, and with .CC (bit 47) what it does to the flags (as the Lichii compiler
+    // has it for the comparisons that write a register: zero when false, negative for all ones).
+    void SetWithFlags(u32 v) {
+        if (insn_.Bit(47)) SetLogicFlags(U(v));
+        SetReg(insn_.rd, v);
+    }
     // a + b + cin, and what it does to the flags.
     struct Sum { u32 value, carry, overflow; };
     Sum AddWithCarry(u32 a, u32 b, u32 cin) {
@@ -574,17 +579,17 @@ public:
     }
     bool NoCcNoX(unsigned x_bit) { return RejectBit(47, "condition-code write") && (x_bit == 0 || RejectBit(x_bit, "extended (.X)")); }
     bool Shl() {
-        if (!NoCcNoX(43)) return false;
+        if (!RejectBit(43, "extended (.X)")) return false;
         u32 n = SrcB(false);
         if (insn_.Bit(39)) n = U(Opcode::And, {n, ImmU(31)}); // .W: the amount wraps
-        SetReg(insn_.rd, U(Opcode::Shl, {Reg(insn_.ra), n}));  // otherwise 32 and more give 0
+        SetWithFlags(U(Opcode::Shl, {Reg(insn_.ra), n}));  // otherwise 32 and more give 0
         return true;
     }
     bool Shr() {
-        if (!RejectBit(47, "condition-code write") || !RejectBit(44, "extended (.X)") || !RejectBit(40, "bit reversal (.BREV)")) return false;
+        if (!RejectBit(44, "extended (.X)") || !RejectBit(40, "bit reversal (.BREV)")) return false;
         u32 n = SrcB(false);
         if (insn_.Bit(39)) n = U(Opcode::And, {n, ImmU(31)});
-        SetReg(insn_.rd, U(insn_.Bit(48) ? Opcode::ShrS : Opcode::ShrU, {Reg(insn_.ra), n}));
+        SetWithFlags(U(insn_.Bit(48) ? Opcode::ShrS : Opcode::ShrU, {Reg(insn_.ra), n}));
         return true;
     }
     // The .T/.Z/.NZ predicate result of LOP and LOP3 (into the predicate in bits 48..50).
@@ -608,7 +613,6 @@ public:
     // LOP3: the register form has the table in bits 35..28, .X 38 and the predicate result; the
     // constant-buffer and immediate forms have the table in bits 55..48 (envydis).
     bool Lop3() {
-        if (!RejectBit(47, "condition-code write")) return false;
         const bool reg = insn_.form == Form::Reg;
         if (insn_.form == Form::Imm ? false : !RejectBit(reg ? 38 : 56, "extended (.X)")) return false;
         const u32 lut = reg ? insn_.Bits(28, 8) : insn_.Bits(48, 8);
@@ -618,14 +622,14 @@ public:
         u32 r = ImmU(0);
         for (u32 i = 0; i < 8; ++i) // bit i of the table: a = bit 2, b = bit 1, c = bit 0 of i
             if (lut >> i & 1) r = U(Opcode::Or, {r, U(Opcode::And, {U(Opcode::And, {i & 4 ? a : na, i & 2 ? b : nb}), i & 1 ? c : nc})});
-        SetReg(insn_.rd, r);
+        SetWithFlags(r);
         if (reg) LogicPredicate(insn_.Bits(36, 2), r);
         return true;
     }
     // IADD3: a + b + c, each possibly negated or (register form) one of its halves; .LS and .RS
-    // shift the first sum. The carries of three operands do not fit one flag: .CC and .X are refused.
+    // shift the first sum.
     bool Iadd3() {
-        if (!RejectBit(47, "condition-code write") || !RejectBit(48, "extended (.X)")) return false;
+        const bool cc = insn_.Bit(47), x = insn_.Bit(48);
         u32 a = Reg(insn_.ra), b = SrcB(false), c = Reg(insn_.Bits(39, 8));
         if (insn_.form == Form::Reg) {
             auto part = [&](u32 v, u32 sel) { return sel == 1 ? U(Opcode::And, {v, ImmU(0xFFFF)}) : sel == 2 ? U(Opcode::ShrU, {v, ImmU(16)}) : v; };
@@ -636,6 +640,17 @@ public:
         if (insn_.Bit(50)) b = U(Opcode::INeg, {b});
         if (insn_.Bit(49)) c = U(Opcode::INeg, {c});
         const u32 shift = insn_.form == Form::Reg ? insn_.Bits(37, 2) : 0;
+        if (cc || x) { // (the carries of the two additions fit one flag as long as no more than one of them carries, as in a 64-bit sum of sizes)
+            if (shift || (cc && x)) return Unsupported("three operands with a shift or both .CC and .X");
+            const Sum one = AddWithCarry(a, b, x ? Pred(kFlagCarry) : ImmB(false)), two = AddWithCarry(one.value, c, ImmB(false));
+            if (cc) {
+                SetLogicFlags(two.value);
+                SetPred(kFlagCarry, Emit(Opcode::LOr, Type::U1, {one.carry, two.carry}));
+                SetPred(kFlagOverflow, Emit(Opcode::LXor, Type::U1, {one.overflow, two.overflow}));
+            }
+            SetReg(insn_.rd, two.value);
+            return true;
+        }
         u32 r;
         if (shift == 1) { // .RS: the sum's 33 bits (the Lichii compiler; found with games there)
             const Sum s = AddWithCarry(a, b, ImmB(false));
@@ -801,11 +816,10 @@ public:
         return true;
     }
     bool Pset() {
-        if (!RejectBit(47, "condition-code write")) return false;
         const u32 op = insn_.Bits(24, 2), bop = insn_.Bits(45, 2);
         if (op == 3 || bop == 3) return Unsupported("combining operation 3");
         const u32 v = Logic(bop, Logic(op, Pred(insn_.Bits(12, 3), insn_.Bit(15)), Pred(insn_.Bits(29, 3), insn_.Bit(32))), Pred(insn_.Bits(39, 3), insn_.Bit(42)));
-        SetReg(insn_.rd, Sel(v, ImmU(insn_.Bit(44) ? 0x3F800000u : 0xFFFFFFFFu), ImmU(0)));
+        SetWithFlags(Sel(v, ImmU(insn_.Bit(44) ? 0x3F800000u : 0xFFFFFFFFu), ImmU(0)));
         return true;
     }
     bool Cset(bool to_pred) {
@@ -815,7 +829,7 @@ public:
         if (!CcTest(insn_.Bits(8, 5), t)) return false;
         if (to_pred) { Setp(t, bop); return true; }
         const u32 v = Logic(bop, t, Pred(insn_.Bits(39, 3), insn_.Bit(42)));
-        SetReg(insn_.rd, Sel(v, ImmU(insn_.Bit(44) ? 0x3F800000u : 0xFFFFFFFFu), ImmU(0)));
+        SetWithFlags(Sel(v, ImmU(insn_.Bit(44) ? 0x3F800000u : 0xFFFFFFFFu), ImmU(0)));
         return true;
     }
     bool Vote() {
@@ -833,8 +847,10 @@ public:
         return true;
     }
     bool Iscadd() {
-        if (!RejectBit(47, "condition-code write")) return false;
-        if (insn_.Bit(48) && insn_.Bit(49)) return Unsupported("both operands negated (.PO)");
+        if (const bool po = insn_.Bit(48) && insn_.Bit(49); po || insn_.Bit(47)) {
+            const u32 n = ImmU(insn_.Bits(39, 5)), v = Reg(insn_.ra);
+            return AddInteger(U(Opcode::Shl, {insn_.Bit(49) && !po ? U(Opcode::INeg, {v}) : v, n}), SrcB(false), false, insn_.Bit(48) && !po, po, insn_.Bit(47), false, false);
+        }
         u32 a = Reg(insn_.ra), b = SrcB(false);
         if (insn_.Bit(49)) a = U(Opcode::INeg, {a});
         if (insn_.Bit(48)) b = U(Opcode::INeg, {b});
@@ -853,7 +869,7 @@ public:
     // BFE: bits pos.. of a, pos = b[7:0], len = b[15:8]; signed: filled with the field's top bit
     // (PTX bfe semantics; len 0 gives 0)
     bool Bfe() {
-        if (!RejectBit(47, "condition-code write") || !RejectBit(40, "bit reversal (.BREV)")) return false;
+        if (!RejectBit(40, "bit reversal (.BREV)")) return false;
         const u32 a = Reg(insn_.ra), b = SrcB(false);
         const u32 pos = U(Opcode::And, {b, ImmU(0xFF)}), len = U(Opcode::And, {U(Opcode::ShrU, {b, ImmU(8)}), ImmU(0xFF)});
         u32 r = U(Opcode::And, {U(Opcode::ShrU, {a, pos}), LowMask(len)});
@@ -868,19 +884,18 @@ public:
             r = Sel(Cmp(I_Ne, sign, ImmU(0)), U(Opcode::Or, {r, fill}), r);
             r = Sel(Cmp(I_Eq, len, ImmU(0)), ImmU(0), r);
         }
-        SetReg(insn_.rd, r);
+        SetWithFlags(r);
         return true;
     }
     // BFI: a inserted into c at pos = b[7:0], len = b[15:8] (PTX bfi semantics)
     bool Bfi() {
-        if (!RejectBit(47, "condition-code write")) return false;
         u32 b, c;
         if (insn_.form == Form::RegCbuf) { b = Reg(insn_.rb); c = Cbuf(insn_.cbuf_index, insn_.cbuf_offset); }
         else { b = SrcB(false); c = Reg(insn_.rc); }
         const u32 a = Reg(insn_.ra);
         const u32 pos = U(Opcode::And, {b, ImmU(0xFF)}), len = U(Opcode::And, {U(Opcode::ShrU, {b, ImmU(8)}), ImmU(0xFF)});
         const u32 mask = U(Opcode::Shl, {LowMask(len), pos});
-        SetReg(insn_.rd, U(Opcode::Or, {U(Opcode::And, {c, U(Opcode::Not, {mask})}), U(Opcode::And, {U(Opcode::Shl, {a, pos}), mask})}));
+        SetWithFlags(U(Opcode::Or, {U(Opcode::And, {c, U(Opcode::Not, {mask})}), U(Opcode::And, {U(Opcode::Shl, {a, pos}), mask})}));
         return true;
     }
     bool Popc() {
@@ -994,7 +1009,6 @@ public:
         return true;
     }
     bool I2i() {
-        if (!RejectBit(47, "condition-code write")) return false;
         const u32 dsize = insn_.Bits(8, 2), ssize = insn_.Bits(10, 2);
         const bool dsign = insn_.Bit(12), ssign = insn_.Bit(13), sat = insn_.Bit(50);
         if (dsize == 3) return Unsupported("I2I to a 64-bit integer");
@@ -1008,7 +1022,7 @@ public:
             const u32 up = dsize == 0 ? 24 : 16;
             v = U(dsign ? Opcode::ShrS : Opcode::ShrU, {U(Opcode::Shl, {v, ImmU(up)}), ImmU(up)});
         }
-        SetReg(insn_.rd, v);
+        SetWithFlags(v);
         return true;
     }
     bool F2f() {
@@ -1057,24 +1071,22 @@ public:
         return true;
     }
     bool Fset() {
-        if (!RejectBit(47, "condition-code write")) return false;
         const u32 bop = insn_.Bits(45, 2);
         if (bop == 3) return Unsupported("combining operation 3");
         Ftz(55);
         const u32 a = FMod(Reg(insn_.ra), insn_.Bit(54), insn_.Bit(43));
         const u32 b = FMod(SrcB(true), insn_.Bit(44), insn_.Bit(53));
         const u32 r = Logic(bop, Emit(Opcode::FCmp, Type::U1, {a, b}, insn_.Bits(48, 4)), Pred(insn_.Bits(39, 3), insn_.Bit(42)));
-        SetReg(insn_.rd, Sel(r, ImmU(insn_.Bit(52) ? 0x3F800000u : 0xFFFFFFFFu), ImmU(0))); // .BF: 1.0
+        SetWithFlags(Sel(r, ImmU(insn_.Bit(52) ? 0x3F800000u : 0xFFFFFFFFu), ImmU(0))); // .BF: 1.0
         return true;
     }
     bool Iset() {
-        if (!RejectBit(47, "condition-code write")) return false;
         const u32 bop = insn_.Bits(45, 2);
         if (bop == 3) return Unsupported("combining operation 3");
         const u32 cond = insn_.Bits(49, 3) | (insn_.Bit(48) ? kIcmpSigned : 0u);
         const u32 ra = Reg(insn_.ra), rb = SrcB(false);
         const u32 r = Logic(bop, insn_.Bit(43) ? CompareExtended(cond, ra, rb) : Cmp(cond, ra, rb), Pred(insn_.Bits(39, 3), insn_.Bit(42)));
-        SetReg(insn_.rd, Sel(r, ImmU(insn_.Bit(44) ? 0x3F800000u : 0xFFFFFFFFu), ImmU(0)));
+        SetWithFlags(Sel(r, ImmU(insn_.Bit(44) ? 0x3F800000u : 0xFFFFFFFFu), ImmU(0)));
         return true;
     }
     bool Psetp() {
@@ -2058,31 +2070,36 @@ public:
         for (const TexInfo& t : p_.tex) if (t.handle_value != ~0u) values.insert(t.handle_value);
         for (const ImageUse& u : p_.images) if (u.handle_value != ~0u) values.insert(u.handle_value);
         if (values.empty()) return;
-        const auto words = TraceCbufWords(p_, values);
+        std::map<u32, std::string> others;
+        const auto words = TraceCbufWords(p_, values, others);
         auto resolve = [&](u32& value, u32& handle, u32* count) {
             auto it = words.find(value);
             if (it == words.end()) {
                 offset_ = p_.insts[value].guest_offset;
-                p_.unsupported.push_back({offset_, 0, "a texture handle at " + Hex(offset_) + " that is not made of constant buffer words at fixed offsets"});
+                p_.unsupported.push_back({offset_, 0, "a texture handle at " + Hex(offset_) + " that is not made of constant buffer words: " + others[value]});
                 return false;
             }
-            const ir::HandleExpr& x = it->second;
-            const auto indexed = std::find_if(x.terms.begin(), x.terms.end(), [](const auto& t) { return t.stride != 0; });
-            if (indexed != x.terms.end()) { // an array: a handle for each element, one after the other
+            // Every handle the value can be: one of some, by the way the program took, each perhaps an element of an array.
+            std::vector<ir::HandleExpr> all;
+            for (const ir::HandleExpr& x : it->second) {
+                u32 n = 1;
+                const bool indexed = std::any_of(x.terms.begin(), x.terms.end(), [](const auto& t) { return t.stride != 0; });
+                if (indexed) n = x.count ? std::min(x.count, kTextureArray * 2) : kTextureArray;
+                for (const auto& t : x.terms) if (t.stride) n = std::min(n, (0x10000 - t.offset + t.stride - 1) / t.stride);
+                for (u32 k = 0; k < n; ++k) {
+                    ir::HandleExpr one = x;
+                    one.count = one.index = 0;
+                    for (auto& t : one.terms) { t.offset += k * t.stride; t.stride = 0; }
+                    if (all.size() < kTextureArray * 2 && std::find(all.begin(), all.end(), one) == all.end()) all.push_back(std::move(one));
+                }
+            }
+            if (all.size() > 1) {
                 if (!count) {
                     offset_ = p_.insts[value].guest_offset;
                     p_.unsupported.push_back({offset_, 0, "an array of storage images at " + Hex(offset_)});
                     return false;
                 }
-                const u32 stride = indexed->stride, which = static_cast<u32>(indexed - x.terms.begin());
-                const u32 room = (0x10000 - indexed->offset + stride - 1) / stride;
-                *count = std::min({x.count ? x.count : kTextureArray, room, kTextureArray * 2});
-                std::vector<ir::HandleExpr> all(*count, x);
-                for (u32 k = 0; k < *count; ++k) {
-                    all[k].count = 0;
-                    all[k].terms[which].stride = 0;
-                    all[k].terms[which].offset += k * stride;
-                }
+                *count = static_cast<u32>(all.size());
                 auto known = std::search(p_.handle_exprs.begin(), p_.handle_exprs.end(), all.begin(), all.end());
                 handle = kHandleExpr | static_cast<u32>(known - p_.handle_exprs.begin());
                 if (known == p_.handle_exprs.end()) p_.handle_exprs.insert(p_.handle_exprs.end(), all.begin(), all.end());
@@ -2090,6 +2107,7 @@ public:
                 value = ~0u;
                 return true;
             }
+            const ir::HandleExpr& x = all[0];
             if (x.terms.size() == 1 && x.terms[0].mask == ~0u && !x.terms[0].shift && !x.constant) handle = CbufHandle(x.terms[0].slot, x.terms[0].offset);
             else {
                 const auto known = std::find(p_.handle_exprs.begin(), p_.handle_exprs.end(), x);
@@ -2682,10 +2700,9 @@ public:
         if ((insn_.raw >> 48) != 0xEED0 && ((insn_.raw >> 48) & 0xFFF8) != 0xEED0) return Unsupported("this LDG form");
         if (insn_.ra != 255 && insn_.Bit(45) && insn_.ra % 2) return Unsupported("64-bit address in a misaligned register pair");
         const u32 size = insn_.Bits(48, 3);
-        if (size == 7) return Unsupported("LDG size 7");
         const auto a = GlobalAddress(20, 24, insn_.Bit(45));
         if (size >= 4) {
-            const u32 n = size == 4 ? 1 : size == 5 ? 2 : 4;
+            const u32 n = size == 4 ? 1 : size == 5 ? 2 : 4; // 6 and 7 (.U.128: no alignment asked for): four words
             if (n > 1 && insn_.rd != 255 && insn_.rd % n) return Unsupported("LDG to a misaligned register");
             std::vector<u32> v;
             for (u32 k = 0; k < n; ++k) { const auto ak = Offset4(a, k); v.push_back(Emit(Opcode::GlobalLoad, Type::U32, {ak.first, ak.second})); }

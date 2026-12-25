@@ -74,7 +74,7 @@ struct Rig {
         p.effects = effects_n;
         p.splitter_infos = 4;
         p.splitter_destinations = 8;
-        p.revision = 0x00564552u | ('0' + rev) << 24;
+        p.revision = (rev == 16 ? 0x00764552u : 0x00564552u) | ('0' + rev) << 24; // (the Switch 2's has a small v)
         r = std::make_unique<AudioRenderer>(p, mem);
         voices.resize(voices_n);
         channels.resize(voices_n);
@@ -482,7 +482,7 @@ void VolumesAndFilters() {
     f = g.Frame();
     CHECK(std::abs(f[478] - 5000) < 0.1f, "the final mix's volume (%f)", f[478]);
     // filters: a one-pole low-pass y = 0.25 x + 0.75 y1 against the same recursion here
-    for (u32 rev : {5u, 15u}) {
+    for (u32 rev : {5u, 15u, 16u}) {
         Rig h(rev);
         In& w = h.Voice(0);
         const auto s = Sine(480, 3000, 48000, 8000);
@@ -533,7 +533,7 @@ void MixesAndSplitters() {
         const auto f = g.Frame();
         CHECK(std::abs(f[100] - 2000) < 0.1f && std::abs(f[101] - 500) < 0.1f, "mixes in a chain, %s (%f, %f)", dirty ? "revision 7's changed ones" : "all sent", f[100], f[101]);
     }
-    for (u32 rev : {2u, 12u, 15u}) {
+    for (u32 rev : {2u, 12u, 15u, 16u}) {
         Rig g(rev, 4, 0, 1);
         In& v = g.Voice(0);
         v.mix = kUnused;
@@ -666,7 +666,7 @@ void Effects() {
         }
     }
     { // biquad, both layouts
-        for (u32 rev : {5u, 15u}) {
+        for (u32 rev : {5u, 15u, 16u}) {
             EffectRig g(6, rev);
             g.P<i8>(0, 0); g.P<i8>(6, 2);
             if (rev < 15) { g.P<i16>(0xC, 8192); g.P<i16>(0x12, 8192); g.P<i8>(0x16, 1); } else { g.P<float>(0x10, 0.5f); g.P<float>(0x1C, 0.5f); g.P<i8>(0x24, 1); }

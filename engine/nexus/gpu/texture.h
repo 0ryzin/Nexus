@@ -131,6 +131,9 @@ struct TextureDescriptors {
 constexpr u32 kStageTextures = 128; // texture bindings set aside for each stage
 // Whether a header's component sizes are those of a depth format.
 bool IsDepthFormat(u32 components);
+// What a program reads from it: 0 floats, 3 signed or 4 unsigned integers (as R_DATA_TYPE). Of a depth-stencil texture the header's
+// sources choose the part (depth: floats, stencil: unsigned), whichever component of the format it is in.
+u32 SampledType(const TextureHeader& h);
 // Whether a texture is of the kind the program reads (its dimensions, layers, samples and depth comparison).
 bool TextureFitsUse(const TextureHeader& h, const shader::ir::TexBinding& use);
 using HandleExprs = std::vector<shader::ir::HandleExpr>; // the compiled program's (CompiledShader::handle_exprs)

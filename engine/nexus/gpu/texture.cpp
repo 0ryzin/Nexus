@@ -267,6 +267,13 @@ bool IsDepthFormat(u32 components) {
     switch (components) { case 0x3a: case 0x2a: case 0x2b: case 0x29: case 0x2f: case 0x30: return true; default: return false; }
 }
 
+u32 SampledType(const TextureHeader& h) {
+    if (!IsDepthFormat(h.components)) return h.r_type == 3 || h.r_type == 4 ? h.r_type : 0;
+    const u32 depth = h.components == 0x29 ? 3 : 2, stencil = h.components == 0x29 ? 2 : h.components == 0x2b || h.components == 0x30 ? 3 : ~0u;
+    for (u32 src : h.source) { if (src == depth) return 0; if (src == stencil) { const u32 t = stencil == 2 ? h.r_type : h.g_type; return t == 3 || t == 4 ? t : 0; } }
+    return 0;
+}
+
 bool TextureFitsUse(const TextureHeader& h, const shader::ir::TexBinding& use) {
     using shader::ir::TexDim;
     const bool whole = h.r_type == 3 || h.r_type == 4; // integers are not compared

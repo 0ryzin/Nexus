@@ -537,8 +537,8 @@ void TextureTypes(Gpu& gpu, shader::StageInterface& iface, const shader::Compile
             if (!element) gpu.TellOnce("a texture that a program names is read as zeros: " + e);
             continue;
         }
-        if (h.r_type == 3) iface.texture_kind[handle] = shader::AttrType::Sint;
-        else if (h.r_type == 4) iface.texture_kind[handle] = shader::AttrType::Uint;
+        if (SampledType(h) == 3) iface.texture_kind[handle] = shader::AttrType::Sint;
+        else if (SampledType(h) == 4) iface.texture_kind[handle] = shader::AttrType::Uint;
         if (h.type != TicType::D1Buffer && (!h.normalized_coords || DecodeTsc(desc.tsc).force_unnormalized)) iface.texture_rect.insert(handle);
         if (h.type == TicType::D1Buffer) iface.texture_buffer[handle] = h.source[0] | h.source[1] << 3 | h.source[2] << 6 | h.source[3] << 9;
     }
@@ -1201,6 +1201,7 @@ private:
             return Exec::Done;
         }
         if (i2m_.Handles(m)) return i2m_.Write(m, v, regs_, c);
+        if (m >= 0x24B0 && m < 0x2800) return Exec::Done; // (bind groups past the five there are: the Switch 2's set-up clears them)
         if (plain_[m / 4] == Plain::Unnamed && v && !(m >= 0x1080 && m < 0x10B0) && !unnamed_[m / 4]) { // (DrawTexture reads those)
             unnamed_[m / 4] = true;
             if (c.gpu.on_unknown) c.gpu.on_unknown("3D method " + Hex(m) + ", which the class header does not name, written with " + Hex(v) + ": kept, its effect is not known");

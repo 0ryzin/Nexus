@@ -659,6 +659,31 @@ int main() {
         if (const char* dir = std::getenv("NEXUS_SPIRV_OUT"))
             if (FILE* f = std::fopen((std::string(dir) + "/global_effects.spv").c_str(), "wb")) { std::fwrite(m.words.data(), 4, m.words.size(), f); std::fclose(f); }
     }
+    { // comparisons that write a register and the flags (FSET.CC, ISET.CC), and a load of four words at any place (LDG.U.128)
+        Asm a;
+        a.Emit(Top(0x5800) | 4 | F(8, 1) | F(20, 2) | F(39, 7) | F(48, 1) | Bit(47) | Bit(52) | imm); // FSET.BF.LT.CC r4 = r1 < r2
+        a.BraCc("no", 0x02);                                                                          // BRA CC.EQ: it was false
+        a.Mov32i(5, 1);
+        a.Label("no");
+        a.Emit(Top(0x5b50) | 6 | F(8, 1) | F(20, 2) | F(39, 7) | F(49, 1) | Bit(47) | imm);           // ISET.LT.U32.CC r6
+        a.BraCc("out", 0x02);
+        a.Mov32i(7, 1);
+        a.Label("out");
+        a.Emit(Top(0xeed7) | 8 | F(8, 0) | Bit(45) | F(20, 4) | imm);
+        a.Exit();
+        const auto words = a.Finish();
+        auto read = [words](u32 o, u64& v) { if (o / 8 >= words.size()) return false; v = words[o / 8]; return true; };
+        const ir::Program p = Translate(BuildCfg(read, 8, static_cast<u32>(words.size() * 8)), read);
+        for (const bool less : {false, true}) {
+            ir::ThreadState s;
+            s.r[0] = 0x1000; s.r[1] = 0x3F800000; s.r[2] = less ? 0x40000000 : 0x3F000000; s.r[5] = s.r[7] = 9;
+            s.r[1] = less ? 0x3F800000 : 0x40400000;
+            s.global_read = [](u64 at, u32& v) { v = static_cast<u32>(at) * 3; return true; };
+            // (r1 is the address's high word too: any value is read)
+            CHECK(p.Translated() && ir::Run(p, s) == ir::RunResult::Exit && s.r[4] == (less ? 0x3F800000u : 0u) && s.r[5] == (less ? 1u : 9u) && s.r[6] == (less ? ~0u : 0u) && s.r[7] == (less ? 1u : 9u) &&
+                      s.r[8] == 0x1004 * 3 && s.r[11] == 0x1010 * 3, "FSET.CC, ISET.CC, LDG.U.128: %x %x %x %x %x (%s)", s.r[4], s.r[5], s.r[6], s.r[7], s.r[11], p.Translated() ? "" : p.unsupported[0].what.c_str());
+        }
+    }
     { // a function called twice: r3 = 3 r1 + 1 applied two times; and a branch on the carry flag
         Asm a;
         a.Cal("f"); a.Cal("f");

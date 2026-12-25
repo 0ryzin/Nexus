@@ -192,6 +192,7 @@ struct HandleExpr { // the terms and the constant, combined with OR
     std::vector<Term> terms;
     u32 constant = 0;
     u32 count = 0; // elements an indexed term can reach at most, when the program bounds its index (0: not known)
+    u32 index = 0; // while tracing: what the index comes from
     bool operator==(const HandleExpr&) const = default;
 };
 constexpr u32 kTextureArray = 32;    // elements of an array of textures whose length the program does not tell (NVN has 32 textures in a stage)

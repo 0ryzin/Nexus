@@ -299,11 +299,10 @@ Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
             --p.left;
             progress = true;
         }
-        if (p.count && ch.ampere) { // the Switch 2's lists cut a method's data (a macro's parameters) anywhere: it goes on in the next entry
+        if (p.count) { // a list may end inside a method's data (a macro's parameters, a block of constants): it goes on in the next entry
             p.active = false;
             continue;
         }
-        if (p.count) return stop("pushbuffer segment ended in the middle of a method's data (" + std::to_string(p.count) + " words missing)");
         p.active = false;
         for (auto& [cls, e] : ch.engines) {
             const Exec r = e->EndOfSegment(c);

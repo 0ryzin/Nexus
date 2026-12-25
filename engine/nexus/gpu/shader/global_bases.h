@@ -27,6 +27,6 @@ GlobalBases FindGlobalBases(const ir::Program& p);
 
 // What each of `values` is made of: constant-buffer words at fixed offsets, as they are or masked, shifted and combined
 // with OR (values that are something else are left out).
-std::map<u32, ir::HandleExpr> TraceCbufWords(const ir::Program& p, const std::set<u32>& values);
+std::map<u32, std::vector<ir::HandleExpr>> TraceCbufWords(const ir::Program& p, const std::set<u32>& values, std::map<u32, std::string>& others);
 
 } // namespace nexus::gpu::shader

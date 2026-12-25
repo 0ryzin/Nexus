@@ -121,6 +121,14 @@ static void draws(TipcService* gsv, TipcService* gpu, TipcService* vi, u32 unuse
     check(!tipcDispatchInOut(gpu, 101, range, id2) && !tipcDispatchIn(gpu, 12, four, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &built), "semaphores' pages", id2);
     svcResetSignal(built);
     check(!tipcDispatchIn(gpu, 214, region) && comes(built, 1000000000), "a region of the GPU's own", 0);
+    // tiles of a sparse texture: one put at the program's memory, one taken away
+    struct { u64 address, size; u8 no_write, cached, r12, kind, kind2, r15; u16 r16; u32 memory, r1c; u64 offset; } tiles[2] = { { 0x8300000000ull, 0x10000, 0, 0, 0, 8, 0, 0, 0, id[1], 0, 0 }, { 0x8300010000ull, 0x10000, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0 } };
+    const struct { u64 one; u32 space, bytes[2], sync, slot, pad; } tile_job = { 1, 1, { 40, 0 }, 0, 4, 0 };
+    u8 kinds[2] = { 0, 0 };
+    u64 tiles_done = 0;
+    svcResetSignal(built);
+    check(!tipcDispatchInOut(gpu, 216, tile_job, tiles_done, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In, SfBufferAttr_HipcMapAlias | SfBufferAttr_Out }, .buffers = { { tiles, sizeof tiles }, { kinds, sizeof kinds } }) &&
+          tiles_done == 2 && kinds[0] == 8 && kinds[1] == 6 && comes(built, 1000000000), "tiles of a texture", tiles_done);
     const u32 group2 = nv_open("/dev/nvhost-tsg-gpu"), channel2 = nv_open("/dev/nvhost-gpu");
     join[0] = fd = channel2;
     object.cls = 0xC7B5;
@@ -163,6 +171,15 @@ static void draws(TipcService* gsv, TipcService* gpu, TipcService* vi, u32 unuse
     frame.value = submit.fence[1];
     struct { u64 free; u32 counter, w3, value, w5; } shown = { 0 };
     check(!tipcDispatchInOut(vi, 229, frame, shown) && shown.free, "a frame", shown.value);
+    // when it was shown (recorder 0): not yet at first
+    const struct __attribute__((packed)) { u32 recorder; u64 which, most; } when = { 0, 0x11, 2 };
+    struct { u64 bytes; u32 pending, pad; } told = { 0, 1, 0 };
+    u64 ticks[2] = { 0, 0 };
+    for (u32 k = 0; k < 200 && told.pending; ++k) {
+        if (tipcDispatchInOut(vi, 53, when, told, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out }, .buffers = { { ticks, sizeof ticks } })) break;
+        svcSleepThread(5000000);
+    }
+    check(told.bytes == 16 && !told.pending && ticks[0] && ticks[1], "when it was shown", told.bytes);
     struct { u32 slot, counter; u64 value; u32 mode, pad; } wait = { 6, shown.counter, shown.value, 0, 0 };
     Handle ev = 0;
     const u32 slot = 6;

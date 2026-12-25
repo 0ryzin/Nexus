@@ -245,12 +245,12 @@ public:
             Finish(c, slot);
             return kReplied;
         });
-        On(216, [this](CmifContext& c) { // an A buffer of requests, a B buffer for the kinds they got; {.., slot (word 12)} -> how many (u64)
+        On(216, [this](CmifContext& c) { // an A buffer of requests, a B buffer for the kinds they got; {.., slot (word 6 after the descriptors)} -> how many (u64)
             struct Request { u64 address, size; u8 no_write, cached, r12, kind, kind2, r15; u16 r16; u32 memory, r1c; u64 offset; };
             static_assert(sizeof(Request) == 40);
             std::vector<u8> raw;
             u32 slot = 0;
-            if (!c.In(48, slot) || !c.ReadInBuffer(0, raw, true)) return c.Gap("map requests that cannot be read");
+            if (!c.In(24, slot) || !c.ReadInBuffer(0, raw, true)) return c.Gap("map requests that cannot be read");
             std::vector<u8> kinds;
             for (size_t at = 0; at + sizeof(Request) <= raw.size(); at += sizeof(Request)) {
                 Request q;
@@ -324,10 +324,10 @@ public:
             c.Out<u64>(s_->cfg->docked ? 4 : 2);
             return kReplied;
         });
-        On(53, [this](CmifContext& c) { // when a frame was shown: {.., u32 recorder (word 3), u64 which times, u64 at most} -> bytes, not yet
+        On(53, [this](CmifContext& c) { // when a frame was shown: {u32 recorder, u64 which times, u64 at most} -> bytes, not yet
             u32 n = 0;
             u64 which = 0, most = 0;
-            if (!c.In(12, n) || !c.In(16, which) || !c.In(24, most)) return c.Gap("times of a frame without its recorder");
+            if (!c.In(0, n) || !c.In(4, which) || !c.In(12, most)) return c.Gap("times of a frame without its recorder");
             const u64 t = n < 7 ? shown_[n] : 0;
             const std::vector<u64> ticks(t ? std::min<u64>(static_cast<u64>(std::popcount(which & 0x1F)), most) : 0, t);
             size_t w = 0;

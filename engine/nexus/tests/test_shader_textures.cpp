@@ -267,6 +267,31 @@ int main() {
             CHECK(x.terms.size() == 2 && !x.constant && x.terms[0] == (ir::HandleExpr::Term{3, 0x24, 0xFFFFF, 0}) && x.terms[1] == (ir::HandleExpr::Term{4, 0x30, 0xFFF, 20}), "two words: the terms");
         }
         Spirv("bindless_two", two);
+        // One of two words, by a predicate (SEL); and two arrays by one index (a table of textures, one of samplers), 24 bytes an element (XMAD)
+        const u64 sel = 0x5ca0000000000000ull | PT | 8 | (u64{8} << 8) | (u64{9} << 20) | (u64{1} << 39);
+        const ir::Program either = Build({ldc, ldc2, sel, v(0xdeb8, 0xF, 20, 2, 8) | (u64{3} << 37)});
+        CHECK(either.Translated() && either.textures.size() == 2, "one of two handles: %zu %s", either.textures.size(), either.Translated() ? "" : either.unsupported[0].what.c_str());
+        if (either.Translated())
+            for (const bool first : {true, false}) {
+                ir::ThreadState st; Fill(st); std::vector<Request> rq;
+                st.p[1] = first;
+                st.cbuf = [](u32 slot, u32) { return slot == 3 ? 0x700u : 0x900u; };
+                CHECK(Run(either, st, rq) && rq.size() == 1 && either.handle_exprs[rq[0].info.handle & 0xFF].terms[0].slot == (first ? 3u : 4u), "one of two handles: the right one");
+            }
+        Spirv("bindless_either", either);
+        {
+            const u64 times24 = 0x3600000000000000ull | PT | 10 | (u64{4} << 8) | (u64{24} << 20) | (u64{255} << 39); // XMAD r10 = r4.low * 24
+            const u64 t = 0xef94000000000000ull | PT | 8 | (u64{10} << 8) | (u64{0x40} << 20) | (u64{3} << 36), u = 0xef94000000000000ull | PT | 9 | (u64{10} << 8) | (u64{0x44} << 20) | (u64{3} << 36);
+            const ir::Program both = Build({times24, t, u, shl, lor2, v(0xdeb8, 0xF, 20, 2, 8) | (u64{3} << 37)});
+            CHECK(both.Translated() && both.textures.size() == 32, "two arrays by one index: %zu %s", both.textures.size(), both.Translated() ? "" : both.unsupported[0].what.c_str());
+            if (both.Translated()) {
+                CHECK(both.handle_exprs[2].terms.size() == 2 && both.handle_exprs[2].terms[0].offset == 0x70 && both.handle_exprs[2].terms[1].offset == 0x74, "two arrays: the third elements");
+                ir::ThreadState st; Fill(st); std::vector<Request> rq;
+                st.r[4] = 3;
+                st.cbuf = [](u32, u32 off) { return off & 4 ? off >> 3 : off; };
+                CHECK(Run(both, st, rq) && rq.size() == 1 && rq[0].info.handle == (ir::kHandleExpr | 3), "two arrays: the element read (%zu, %x)", rq.size(), rq.empty() ? 0 : rq[0].info.handle);
+            }
+        }
         CHECK(Refused(Build({ldc, shl, lor2, v(0xdeb8, 0xF, 20, 2, 8)}), "not made of constant buffer words"), "an unknown word in a handle refused");
         // An array: c[3][0x20 + 8 r4], the index not bounded, then masked to 0..3
         const u64 shl3 = 0x3848000000000000ull | PT | 10 | (u64{4} << 8) | (u64{3} << 20), low = 0x0400000000000000ull | PT | 4 | (u64{4} << 8) | (u64{3} << 20);
