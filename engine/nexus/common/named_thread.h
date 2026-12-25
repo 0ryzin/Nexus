@@ -10,6 +10,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#undef Yield // (a macro of nothing; the GPU has a function of that name)
 #else
 #include <ctime>
 #include <pthread.h>
