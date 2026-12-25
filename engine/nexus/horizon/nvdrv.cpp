@@ -373,6 +373,7 @@ private:
 class SyncpointPage final : public GuestMemory {
 public:
     explicit SyncpointPage(gpu::Syncpoints& s) : s_(s) {}
+    bool Registers() const override { return true; }
     MemFault Read(u64 addr, void* dst, size_t n, Access) override {
         if (n > 0x1000 || addr > 0x1000 - n) return MemFault::Unmapped;
         u8 all[0x1000] = {};

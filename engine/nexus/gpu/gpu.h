@@ -73,7 +73,8 @@ class AccessObserver {
 public:
     virtual ~AccessObserver() = default;
     // False fails the access.
-    virtual bool BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size) = 0;
+    enum class Kind { Read, Write, Map }; // Map: what is mapped there changes
+    virtual bool BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size, Kind kind) = 0;
     virtual void Destroyed(AddressSpace& as) = 0;
 };
 

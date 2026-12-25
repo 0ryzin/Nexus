@@ -1,0 +1,38 @@
+#version 460
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Guest layout <-> tightly packed rows, on the graphics card (gpu/vk/tiler.h). Original NEXUS code.
+// tiler_spv.inc is this file: glslangValidator -V --target-env vulkan1.2 tiler.comp --vn kTilerSpv -o tiler_spv.inc
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 4, local_size_y = 8, local_size_z = 1) in; // one GOB: 4 runs of 16 bytes, 8 rows
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(push_constant) uniform Part {
+    uint64_t guest, packed;   // where the level's first byte is; where its rows go
+    uint row, height;         // bytes of a row, rows of a slice
+    uint blocks_x;            // a row of blocks; or, for a pitch layout, the bytes from one row to the next
+    uint slice_blocks;        // blocks in a layer of blocks
+    uint shifts;              // block height and depth (logarithms, in GOBs and slices): bits 0..7, 8..15
+    uint first_slice;
+    uint mode;                // 1: to the guest, 2: pitch layout, 4: the desktop's GOBs (gpu/block_linear.h)
+} p;
+void main() {
+    const uint x = gl_GlobalInvocationID.x * 16, y = gl_GlobalInvocationID.y, k = gl_GlobalInvocationID.z;
+    if (x >= p.row || y >= p.height) return;
+    const uint64_t at = uint64_t(k) * p.height * p.row + uint64_t(y) * p.row + x;
+    uint64_t off;
+    if ((p.mode & 2) != 0) {
+        off = uint64_t(y) * p.blocks_x + x;
+    } else {
+        const uint bh = p.shifts & 0xFF, bd = p.shifts >> 8 & 0xFF, z = p.first_slice + k;
+        const uint in_y = y & ((8u << bh) - 1), in_z = z & ((1u << bd) - 1);
+        const uint64_t block = uint64_t(z >> bd) * p.slice_blocks + uint64_t(y >> (3 + bh)) * p.blocks_x + (x >> 6);
+        const uint gob = (in_z << bh) + (in_y >> 3), gy = y & 7;
+        const uint cell = (p.mode & 4) != 0 ? (x >> 5 & 1) * 256 + (gy >> 2) * 128 + (x >> 4 & 1) * 64 + (gy >> 1 & 1) * 32 + (gy & 1) * 16
+                                            : (x >> 5 & 1) * 256 + (gy >> 1) * 64 + (x >> 4 & 1) * 32 + (gy & 1) * 16;
+        off = (block << (9 + bh + bd)) + gob * 512 + cell;
+    }
+    Words g = Words(p.guest + off), l = Words(p.packed + at);
+    const uint n = min(4u, (p.row - x) >> 2);
+    if ((p.mode & 1) != 0) for (uint i = 0; i < n; ++i) g.w[i] = l.w[i];
+    else for (uint i = 0; i < n; ++i) l.w[i] = g.w[i];
+}

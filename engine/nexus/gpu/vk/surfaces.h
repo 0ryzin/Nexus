@@ -93,19 +93,25 @@ struct DepthSurface {
 // notices: the last few such ranges, numbered.
 class InPlaceWrites {
 public:
-    void Add(const AddressSpace::Place& p) { // no place: anywhere
-        list_.push_back({++now_, p});
+    // No place: anywhere. `rows`: through a pointer whose buffer has no known end, so that all of its mapping is noted; such a
+    // write goes to data in rows, not to pictures in blocks (a program's storage images are noted by themselves).
+    void Add(const AddressSpace::Place& p, bool rows = false) {
+        list_.push_back({++now_, p, rows});
         if (list_.size() > 64) { forgotten_ = list_.front().n; list_.pop_front(); }
     }
     u64 now() const { return now_; }
-    // Whether [p) may have been written after `since` (a value of now()).
-    bool Over(const AddressSpace::Place& p, u64 since) const {
+    // Whether a program lately wrote right there (writes that can be anywhere do not count).
+    bool Near(const AddressSpace::Place& p) const {
+        return std::any_of(list_.begin(), list_.end(), [&p](const Write& w) { return w.at && !w.rows && w.at.Overlaps(p); });
+    }
+    // Whether [p), a picture in blocks when `blocks`, may have been written after `since` (a value of now()).
+    bool Over(const AddressSpace::Place& p, u64 since, bool blocks = false) const {
         if (since < forgotten_) return true;
-        for (auto it = list_.rbegin(); it != list_.rend() && it->n > since; ++it) if (!it->at || it->at.Overlaps(p)) return true;
+        for (auto it = list_.rbegin(); it != list_.rend() && it->n > since; ++it) if (!(blocks && it->rows) && (!it->at || it->at.Overlaps(p))) return true;
         return false;
     }
 private:
-    struct Write { u64 n; AddressSpace::Place at; };
+    struct Write { u64 n; AddressSpace::Place at; bool rows; };
     std::deque<Write> list_;
     u64 now_ = 0, forgotten_ = 0;
 };
@@ -146,14 +152,17 @@ struct CachedSurface {
     VkImage flat = VK_NULL_HANDLE;
     ImageMemory flat_memory;
     std::vector<SampleCopier::Side> ms_side, flat_side; // by layer
-    std::vector<u8> shadow;  // the guest ranges, one after another, as NEXUS last uploaded or wrote back
-    bool known = false;      // `shadow` holds them
+    std::vector<u8> shadow;  // the guest ranges, one after another, as NEXUS last uploaded or wrote back (empty: the device did, see tiler.h)
+    bool known = false;      // the image was made from them
     bool dirty = false;      // the image is newer than guest memory
     u64 last_use = 0;
     // during one operation
     bool upload = false;
+    u64 device_address = 0;  // the upload comes from guest memory in place (Tiler::Address)
     VkDeviceSize staging_offset = 0, stencil_offset = 0;
 };
+
+class Tiler;
 
 class SurfaceCache final : public DeviceHolder {
 public:
@@ -174,20 +183,25 @@ public:
     // A synchronisation point: writes back the dirty surfaces of `as` that guest memory does not hold.
     std::string Synchronise(AddressSpace& as);
     // Writes back the dirty surfaces over a place, whatever address they were drawn through.
-    std::string FlushPlace(const AddressSpace::Place& p);
+    // For work in `as` that uses guest memory in place: what can be is written as part of the recorded work, without waiting.
+    // `rows`: as InPlaceWrites::Add; targets in blocks stay as they are.
+    std::string FlushPlace(const AddressSpace::Place& p, AddressSpace* as = nullptr, bool rows = false);
+    Tiler* tiler = nullptr;
+    std::function<void(const AddressSpace::Place&, bool write)> used_in_place; // told what the recorded work does there
+    u64 TileAddress(AddressSpace& as, const CachedSurface& s); // for that; 0: through the host
     void BeforeHeldAccess(const u8* host, u64 size) override;
     // Why a write-back made for someone else's access failed (once), or empty.
     std::string TakeError() { std::string e; e.swap(late_error_); return e; }
     // For memory in several pieces: nothing newer on the device over any of them, nothing written since `stamp`.
-    bool Quiet(AddressSpace& as, u64 address, u64 size, const std::vector<AddressSpace::Place>& pieces, GuestStamp& stamp) const {
-        for (const auto& p : pieces) if (!DirtyOver(p).empty() || !Unchanged(as, address, size, p, stamp)) return false;
+    bool Quiet(AddressSpace& as, u64 address, u64 size, const std::vector<AddressSpace::Place>& pieces, GuestStamp& stamp, bool blocks = false) const {
+        for (const auto& p : pieces) if (!DirtyOver(p).empty() || !Unchanged(as, address, size, p, stamp, blocks)) return false;
         return !pieces.empty();
     }
     // The dirty surfaces over a place, other than `except`.
     std::vector<CachedSurface*> DirtyOver(const AddressSpace::Place& p, const CachedSurface* except = nullptr) const;
     // Whether guest bytes last known at `stamp` are still the same (false: they must be compared), and
     // stamping them now.
-    bool Unchanged(AddressSpace& as, u64 address, u64 size, const AddressSpace::Place& p, GuestStamp& stamp) const;
+    bool Unchanged(AddressSpace& as, u64 address, u64 size, const AddressSpace::Place& p, GuestStamp& stamp, bool blocks = false) const;
     void Stamp(AddressSpace& as, u64 address, u64 size, GuestStamp& stamp) const;
     InPlaceWrites in_place;
     bool concurrent = false; // guest cores run while the renderer does:
@@ -228,6 +242,7 @@ private:
     std::string Create(CachedSurface& s);
     std::string MakeView(VkImage image, VkFormat format, VkImageAspectFlags aspect, u32 first, u32 count, VkImageView& out);
     std::string WriteBack(const std::vector<CachedSurface*>& list);
+    std::string WriteInPlace(AddressSpace& as, std::vector<CachedSurface*>& list); // takes the ones it wrote out of `list`
     void Clean(CachedSurface* s); // no longer dirty, no longer held
     std::string Get(std::vector<u64> key, CachedSurface&& fresh, CachedSurface*& out);
     void DestroySurface(CachedSurface& s);
@@ -237,6 +252,7 @@ private:
     std::map<std::vector<u64>, VkFramebuffer> framebuffers_; // (pass, views..., w, h, layers)
     std::vector<CachedSurface*> dirty_;
     std::string late_error_;
+    std::vector<std::shared_ptr<std::vector<HeldRange>>> leaving_; // pages whose newer bytes recorded work is still to write
     u64 serial_ = 0, next_id_ = 0, image_bytes_ = 0;
     bool flushing_ = false;
     Device::Buffer readback_; // where pictures come back
@@ -285,6 +301,8 @@ private:
     std::vector<CachedSurface*> color_surfaces_;
     CachedSurface* depth_surface_ = nullptr;
     Device::Buffer staging_;
+    VkDeviceSize scratch_bytes_ = 0; // of the uploads the device makes from guest memory in place
+    bool recorded_ = false;
 };
 
 } // namespace nexus::gpu::vk

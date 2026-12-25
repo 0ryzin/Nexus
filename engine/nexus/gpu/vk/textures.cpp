@@ -2,6 +2,7 @@
 // Textures and samplers of one draw or launch. Original NEXUS code; see textures.h. (Moved out of
 // renderer.cpp so that draws and compute launches share it.)
 #include "gpu/vk/textures.h"
+#include "gpu/vk/tiler.h"
 #include "common/quick_hash.h"
 
 #include <algorithm>
@@ -29,6 +30,13 @@ VkImageAspectFlags WholeAspect(const TexturePlan& p) {
     return VK_IMAGE_ASPECT_DEPTH_BIT | (stencil ? VkImageAspectFlags(VK_IMAGE_ASPECT_STENCIL_BIT) : 0);
 }
 VkImageAspectFlags Aspect(const TexturePlan& p) { return p.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT; }
+// Texels that are the same bytes in the image and in guest memory, in rows of whole words (gpu/vk/tiler.h).
+bool Tileable(const TexturePlan& p) {
+    if (p.stencil || p.depth || p.unpacked || p.cell.samples() > 1) return false;
+    for (const TextureLevel& lv : p.layout.level)
+        if (!Tiler::Fits(lv.width_el * lv.element_bytes, lv.block_linear ? 0 : lv.pitch) || (!lv.block_linear && lv.depth > 1)) return false;
+    return true;
+}
 void DestroyMs(Device& dev, const MsTexture& m) {
     const Functions& f = dev.fn();
     const VkDevice device = dev.device();
@@ -332,8 +340,8 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
                      std::equal(sources.begin(), sources.end(), e->sources.begin(), [](const TextureSource& a, const TextureSource& b) { return a.SamePart(b); });
         const bool all_copied = sources.size() == size_t{l.layers} * l.levels;
         GuestStamp stamp; // of the bytes read below; taken first, so that a write from then on makes the next use look again
-        if (known && !all_copied && !pieces.empty()) known = surfaces_->Quiet(as, p.header.address, l.total_bytes, pieces, e->stamp);
-        else if (known && !all_copied) known = at && (!sources.empty() || surfaces_->DirtyOver(at).empty()) && surfaces_->Unchanged(as, p.header.address, l.total_bytes, at, e->stamp);
+        if (known && !all_copied && !pieces.empty()) known = surfaces_->Quiet(as, p.header.address, l.total_bytes, pieces, e->stamp, l.level[0].block_linear);
+        else if (known && !all_copied) known = at && (!sources.empty() || surfaces_->DirtyOver(at).empty()) && surfaces_->Unchanged(as, p.header.address, l.total_bytes, at, e->stamp, l.level[0].block_linear);
         if (all_copied) {
             // nothing of guest memory
         } else if (known) {
@@ -352,7 +360,20 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
                 if (!src.surface->dirty) { sources.clear(); break; } // it shared a page with what was read, and was written back
             if (sources.empty() && p.depth) { t.plan.format = VK_FORMAT_D32_SFLOAT; t.key = TextureCache::Key(as_id_, p); e = cache_->Find(t.key); }
         }
-        if (sources.empty() && !known) {
+        if (cache_ && at && sources.empty() && !known && Tileable(p) && (surfaces_->in_place.Near(at) || !surfaces_->DirtyOver(at).empty())) {
+            // a program wrote it, or a target of another shape is over it: from there, on the device
+            VkDeviceSize n = 0;
+            for (u32 i = 0; i < l.levels; ++i) n += UploadBytes(p, l.level[i]) * l.layers;
+            if (surfaces_->tiler && scratch_bytes_ + n <= Tiler::kMost && surfaces_->tiler->Address(as, p.header.address, l.total_bytes)) {
+                if (std::string err = surfaces_->FlushPlace(at, &as); !err.empty()) return err;
+                t.device_address = surfaces_->tiler->Address(as, p.header.address, l.total_bytes);
+                t.place = at;
+                t.staging_offset = scratch_bytes_;
+                scratch_bytes_ += n;
+                surfaces_->Stamp(as, p.header.address, l.total_bytes, stamp);
+            }
+        }
+        if (sources.empty() && !known && !t.device_address) {
             if (at || !pieces.empty()) surfaces_->Stamp(as, p.header.address, l.total_bytes, stamp);
             t.guest.resize(l.total_bytes);
             if (!as.ReadZeros(p.header.address, t.guest.data(), t.guest.size())) notices.push_back(kUnmapped);
@@ -379,8 +400,8 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
         // recorded forgets it again (Destroy)
         const bool same_parts = e->sources.size() == sources.size() &&
                                 std::equal(sources.begin(), sources.end(), e->sources.begin(), [](const TextureSource& a, const TextureSource& b) { return a.SamePart(b); });
-        const std::array<u64, 2> now = all_copied || known ? std::array<u64, 2>{} : QuickHash::Of(t.guest.data(), t.guest.size());
-        t.upload = !(all_copied || known || (e->initialised && same_parts && e->seen == now));
+        const std::array<u64, 2> now = t.device_address ? std::array<u64, 2>{~u64{0}, ~u64{0}} : all_copied || known ? std::array<u64, 2>{} : QuickHash::Of(t.guest.data(), t.guest.size());
+        t.upload = t.device_address || !(all_copied || known || (e->initialised && same_parts && e->seen == now));
         for (size_t i = 0; i < sources.size(); ++i)
             if (t.upload || !e->initialised || !same_parts || !(e->sources[i] == sources[i])) { t.copies.push_back(sources[i]); surfaces_->CountCopy(); }
         if (t.upload) ++cache_->uploads; else if (t.copies.empty()) ++cache_->hits;
@@ -403,7 +424,7 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
     // 2: staging for what is uploaded, converted from the guest bytes
     VkDeviceSize bytes = 0;
     for (Tex& t : texs_) {
-        if (!t.upload) continue;
+        if (!t.upload || t.device_address) continue;
         t.staging_offset = bytes;
         const TextureLayout& l = t.plan.layout;
         for (u32 i = 0; i < l.levels; ++i) bytes += UploadBytes(t.plan, l.level[i]) * l.layers;
@@ -412,7 +433,7 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
     std::string why;
     if (bytes && !dev_.Transient(bytes, 768, staging_, why)) return why; // offsets: multiples of every texel size
     for (Tex& t : texs_) {
-        if (!t.upload) { t.guest = {}; continue; }
+        if (!t.upload || t.device_address) { t.guest = {}; continue; }
         const TexturePlan& p = t.plan;
         const TextureLayout& l = p.layout;
         u8* out = static_cast<u8*>(staging_.map) + t.staging_offset;
@@ -470,6 +491,24 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
 std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags dst_stages) {
     const Functions& f = dev_.fn();
     recorded_ = true;
+    VkBuffer scratch = VK_NULL_HANDLE;
+    if (scratch_bytes_) {
+        std::string why;
+        if (!surfaces_->tiler->Scratch(scratch_bytes_, scratch, why)) return why;
+        std::vector<Tiler::Part> parts;
+        for (const Tex& t : texs_) {
+            if (!t.device_address) continue;
+            const TextureLayout& l = t.plan.layout;
+            VkDeviceSize to = t.staging_offset;
+            for (u32 k = 0; k < l.layers; ++k)
+                for (const TextureLevel& lv : l.level) {
+                    parts.push_back({t.device_address + u64{k} * l.layer_stride + lv.offset, to, lv.width_el * lv.element_bytes, lv.height_el, lv.depth, 0, lv.bl, lv.block_linear ? 0 : lv.pitch});
+                    to += UploadBytes(t.plan, lv);
+                }
+            if (surfaces_->used_in_place) surfaces_->used_in_place(t.place, false);
+        }
+        surfaces_->tiler->Record(cmd, parts, false);
+    }
     for (Tex& t : texs_) {
         if (!t.upload) continue;
         const TextureLayout& l = t.plan.layout;
@@ -487,7 +526,7 @@ std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags d
         f.vkCmdPipelineBarrier(cmd, t.initialised || ms ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
                                nullptr, 0, nullptr, 1, &b);
         std::vector<VkBufferImageCopy> regions;
-        VkDeviceSize off = staging_.offset + t.staging_offset;
+        VkDeviceSize off = (t.device_address ? 0 : staging_.offset) + t.staging_offset;
         for (u32 k = 0; k < l.layers; ++k)
             for (u32 i = 0; i < l.levels; ++i) {
                 const TextureLevel& lv = l.level[i];
@@ -498,7 +537,7 @@ std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags d
                 regions.push_back(c);
                 off += UploadBytes(t.plan, lv);
             }
-        f.vkCmdCopyBufferToImage(cmd, staging_.buffer, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<u32>(regions.size()), regions.data());
+        f.vkCmdCopyBufferToImage(cmd, t.device_address ? scratch : staging_.buffer, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<u32>(regions.size()), regions.data());
         if (ms) {
             const VkImageLayout read = t.plan.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             const VkImageLayout at = t.plan.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;

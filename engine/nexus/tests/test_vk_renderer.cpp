@@ -2311,6 +2311,17 @@ int main(int argc, char** argv) {
               "global > 64 MiB (%s): load at 70 MiB, store at 72 MiB, atomic at 75 MiB (%x %u %u)", path, Ar(72 * MiB), Ar(75 * MiB), Ar(12));
         CHECK(Ar(4) == 0, "global > 64 MiB (%s): a read of unmapped GPU memory gives 0 (%x)", path, Ar(4));
         CHECK(Ar(24) == 0x48484848, "global (%s): a load at the first byte of a range (%x)", path, Ar(24));
+        { // a page of registers mapped beside the memory (the Switch 2's syncpoints): not in the table, and no reason to refuse the work
+            struct Page final : GuestMemory {
+                MemFault Read(u64, void* out, u64 n, Access) override { std::memset(out, 0, n); return MemFault::None; }
+                MemFault Write(u64, const void*, u64) override { return MemFault::None; }
+                bool Registers() const override { return true; }
+            };
+            constexpr u64 kPage = kGpu2 + 96 * MiB;
+            CHECK(as.Reserve(0x20000, 0x20000, 0, true, kPage) == kPage && as.Map(std::make_shared<Page>(), 0, 0x20000, 0x20000, 0, true, kPage) == kPage, "a page of registers mapped");
+            A(12, 0xDEAD);
+            CHECK(launch(p1) && Ar(12) == 105, "global (%s): beside a page of registers: %s (%u)", path, gap.c_str(), Ar(12));
+        }
         if (in_place) {
             CHECK(Br(16) == 0xCAFE0001, "global (in place): a store across the end of one mapping into the next (%x)", Br(16));
             CHECK(launch(p2) && Ar(77 * MiB) == 0x5EED, "global (in place): a store through a pointer loaded from memory (%s; %x)", gap.c_str(), Ar(77 * MiB));
@@ -2375,12 +2386,13 @@ int main(int argc, char** argv) {
         std::vector<u8> tex(tl.size());
         for (u32 y = 0; y < kH; ++y)
             for (u32 x = 0; x < kW; ++x) std::memcpy(&tex[tl.Offset(x * 4, y)], texel0(x, y).data(), 4);
-        auto launch = [&](Rig& r, const tic_tsc::Words& t, u64 to = 0) { // `to`: stores there, and no CPU write of images
+        auto launch = [&](Rig& r, const tic_tsc::Words& t, u64 to = 0, u32 size = 0) { // `to`: stores there, and no CPU write of images; `size`: of the buffer there
             r.Put(kRegion + 0x800, words.data(), words.size() * 8);
             std::vector<u8> out(kW * kH * 16, 0xEE);
             if (!to) { r.Put(kTexture, tex.data(), tex.size()); r.Put(kOut, out.data(), out.size()); }
             const u64 ptr = to ? to : kOut;
             r.Put(kCbuf + 0x300, &ptr, 8);
+            r.Put(kCbuf + 0x308, &size, 4);
             const u32 handle_word = 5u | (7u << 20);
             r.Put(kCbuf + 0x200 + 3 * 4, &handle_word, 4);
             r.Put(kTicPool + 5 * 32, t.w, 32);
@@ -2447,6 +2459,110 @@ int main(int argc, char** argv) {
             std::memcpy(want, &y, 4);
             const auto got = row0(q);
             CHECK(std::fabs(y - 41 / 255.0f) < 1e-6f && std::fabs(got[0] - want[0] / 255.0f) < 1e-6f && std::fabs(got[1] - want[1] / 255.0f) < 1e-6f, "in-place stores under a texture, last: %f, sampled %f %f, memory %02x %02x", y, got[0], got[1], want[0], want[1]);
+        }
+        // 22b1: a target's picture goes to guest memory, and comes back from it after a program wrote there, on the device
+        // (gpu/vk/tiler.h): block-linear with blocks of 1, 2 and 4 GOBs, and pitch. The bytes are the ones of the host's own code.
+        for (u32 way = 0; way < 4; ++way) {
+            constexpr u64 kPicture = kOut + 0x8000; // after what the program writes at kOut
+            const bool pitch = way == 3;
+            const u32 bh = pitch ? 0 : way;
+            const BlockLinear bl{kW * 4, kH, 1, bh, 0};
+            auto place = [&](u32 x, u32 y) { return pitch ? u64{y} * kW * 4 + x * 4 : bl.Offset(x * 4, y); };
+            const u64 moved = renderer.tiler().moved;
+            Rig q(&renderer);
+            q.Setup(colours, 1.0f);
+            q.Inc(0x121C, {1});
+            q.Inc(0x0800, {u32(kPicture >> 32), u32(kPicture), pitch ? kW * 4 : kW, kH, 0xD5, pitch ? 1u << 12 : bh << 4});
+            auto clear = [&](float R, float G, float B, bool part) {
+                q.ClearValues(R, G, B, 1, 0, 0);
+                if (part) { q.Inc(0x0E00, {1}); q.Inc(0x0E04, {8u | (40u << 16)}); q.Inc(0x0E08, {3u | (21u << 16)}); }
+                q.Inc(0x10F8, {part ? 0x100u : 0u});
+                q.Inc(0x19D0, {0x3C});
+            };
+            auto inside = [](u32 x, u32 y) { return x >= 8 && x < 40 && y >= 3 && y < 21; };
+            launch(q, tic); // (its images and constants)
+            CHECK(q.Submit(gap), "pictures in place (a): %s", gap.c_str());
+            clear(1, 0, 0, false);
+            clear(0, 1, 0, true);
+            launch(q, tic, kOut, 0x10000); // the program reaches it too: the target's picture is written there first
+            CHECK(q.Submit(gap), "pictures in place (b): %s", gap.c_str());
+            std::vector<u8> got(bl.size());
+            q.Get(kPicture, got.data(), got.size());
+            int wrong = 0;
+            for (u32 y = 0; y < kH; ++y)
+                for (u32 x = 0; x < kW; ++x) { u32 v; std::memcpy(&v, &got[place(x, y)], 4); wrong += v != (inside(x, y) ? 0xFF00FF00u : 0xFF0000FFu); }
+            CHECK(!wrong, "pictures in place: to guest memory, way %u: %d pixels differ", way, wrong);
+            launch(q, tic, kPicture, 0x8000); // the program's floats over the target
+            clear(0, 0, 1, true);
+            CHECK(q.Submit(gap), "pictures in place (c): %s", gap.c_str());
+            std::vector<u8> floats(bl.size()), now(bl.size());
+            q.Get(kOut, floats.data(), floats.size()); // the same program's output
+            q.Get(kPicture, now.data(), now.size());
+            wrong = 0;
+            for (u32 y = 0; y < kH; ++y)
+                for (u32 x = 0; x < kW; ++x) {
+                    u32 v, was;
+                    std::memcpy(&v, &now[place(x, y)], 4);
+                    std::memcpy(&was, &floats[place(x, y)], 4);
+                    wrong += v != (inside(x, y) ? 0xFFFF0000u : was);
+                }
+            CHECK(!wrong, "pictures in place: from guest memory, way %u: %d pixels differ", way, wrong);
+            launch(q, tic, kPicture, 0x8000); // and sampled where the program wrote
+            CHECK(q.Submit(gap), "pictures in place (d): %s", gap.c_str());
+            launch(q, pitch ? tic_tsc::Pitch(0x08, 2, kPicture, kW, kH, kW * 4) : tic_tsc::BlockLinear(0x08, 2, kPicture, kW, kH, 1, bh), kOut, 0x8000);
+            CHECK(q.Submit(gap), "pictures in place (e): %s", gap.c_str());
+            q.Get(kOut, out.data(), out.size() * 4);
+            wrong = 0;
+            for (u32 y = 0; y < kH; ++y)
+                for (u32 x = 0; x < kW; ++x)
+                    for (u32 c = 0; c < 4; ++c) wrong += std::fabs(out[(y * kW + x) * 4 + c] - floats[place(x, y) + c] / 255.0f) > 1e-6f;
+            CHECK(!wrong, "pictures in place: sampled, way %u: %d components differ", way, wrong);
+            if (dev->caps().host_import && vk::Tiler::On()) CHECK(renderer.tiler().moved >= moved + 3, "pictures in place: on the device (%llu)", (unsigned long long)(renderer.tiler().moved - moved));
+        }
+        // 22b2: 64 textures (two arrays of handles, the index not bounded) in one program, with global memory: the
+        // descriptors of the ones past the 32nd once took the place of the memory table's
+        {
+            auto tldb = [](u32 rd, u32 ra, u32 rb) { return Top(0xddb8) | rd | (u64{ra} << 8) | (u64{rb} << 20) | (u64{7} << 16) | (u64{0xF} << 31) | (u64{1} << 29); };
+            auto word = [](u32 rd, u32 at, u32 off) { return Top(0xef94) | rd | (u64{at} << 8) | (u64{off} << 20) | (u64{2} << 36) | (u64{7} << 16); };
+            shader_asm::Asm b;
+            b.Emit(s2r(0, 0x21)); b.Emit(s2r(1, 0x22)); b.Emit(s2r(2, 0x25)); b.Emit(s2r(3, 0x26));
+            b.Emit(R(0x5c18, 0, 2, 0) | (u64{3} << 39));
+            b.Emit(R(0x5c18, 1, 3, 1) | (u64{3} << 39));
+            b.Emit(R(0x5c18, 9, 0xFF, 2) );                                        // (r9 = ctaid.x)
+            b.Emit(R(0x5c18, 16, 9, 0xFF) | (u64{2} << 39));                      // r16 = r9 * 4
+            b.Emit(R(0x5c10, 9, 0xFF, 0xFF));                                      // level 0
+            b.Emit(word(8, 16, 0x40)); b.Emit(tldb(12, 0, 8));
+            b.Emit(word(8, 16, 0xC0)); b.Emit(tldb(4, 0, 8));
+            b.Emit(R(0x5c10, 7, 15, 0xFF));                                        // alpha from the first
+            b.Emit(R(0x5c18, 8, 1, 0) | (u64{6} << 39));
+            b.Emit(R(0x5c18, 8, 8, 0xFF) | (u64{4} << 39));
+            b.Emit(shader_programs::Ldc(10, 0, 0));
+            b.Emit(shader_programs::Ldc(11, 0, 4));
+            b.Emit(R(0x5c10, 10, 10, 8));
+            b.Emit(Top(0xeede) | 4 | (u64{10} << 8) | (u64{1} << 45) | (u64{7} << 16));
+            b.Exit();
+            const auto w = b.Finish();
+            Rig q(&renderer);
+            launch(q, tic);
+            q.Put(kRegion + 0x800, w.data(), w.size() * 8);
+            u32 handles[64];
+            for (u32& h : handles) h = 5u | (7u << 20);
+            q.Put(kSem + 0x40, handles, sizeof handles);
+            u32 qmd[64];
+            q.Get(kQmd, qmd, sizeof qmd);
+            qmd[(928 + 128) / 32] = u32(kSem); // constant buffer 2, 0x200 bytes
+            qmd[(960 + 128) / 32] = (qmd[(960 + 128) / 32] & 0x7FFF) | 0x200u << 15;
+            qmd[(960 + 128) / 32] = (qmd[(960 + 128) / 32] & ~0xFFu) | u32(kSem >> 32);
+            q.Put(kQmd, qmd, sizeof qmd);
+            CHECK(q.Submit(gap), "64 textures in a launch: %s", gap.c_str());
+            q.Get(kOut, out.data(), out.size() * 4);
+            bad = 0;
+            for (u32 y = 0; y < kH; ++y)
+                for (u32 x = 0; x < kW; ++x) {
+                    const auto t = texel0(x, y);
+                    for (int c = 0; c < 4; ++c) bad += !(std::fabs(out[(y * kW + x) * 4 + c] - t[c] / 255.0f) <= 1e-6f);
+                }
+            CHECK(bad == 0, "64 textures in a launch: %d components differ", bad);
         }
         // 22c: texture buffers. The program fetches (TLDS.LZ 1D) element y * 64 + x; the header (TIC type
         // ONE_D_BUFFER) makes it a buffer read. (a) A8B8G8R8 UNORM at an address aligned to 4 bytes only,

@@ -95,7 +95,7 @@ bool AddressSpace::Unreserve(u64 addr, u64 size) {
     auto it = reservations_.find(addr);
     if (it == reservations_.end() || it->second.size != size) return false;
     // mappings inside the reservation go with it (the Linux nvgpu driver unmaps them too)
-    if (observer_) observer_->BeforeAccess(*this, addr, size);
+    if (observer_) observer_->BeforeAccess(*this, addr, size, AccessObserver::Kind::Map);
     generation_ = NextMapGeneration();
     for (auto m = mappings_.lower_bound(addr); m != mappings_.end() && m->first < addr + size;) m = mappings_.erase(m);
     reservations_.erase(it);
@@ -136,7 +136,7 @@ void AddressSpace::Split(u64 at) {
 
 void AddressSpace::MapOver(u64 gpu_addr, u64 size, std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u32 kind) {
     if (!size) return;
-    if (observer_) observer_->BeforeAccess(*this, gpu_addr, size);
+    if (observer_) observer_->BeforeAccess(*this, gpu_addr, size, AccessObserver::Kind::Map);
     Split(gpu_addr);
     Split(gpu_addr + size);
     mappings_.erase(mappings_.lower_bound(gpu_addr), mappings_.lower_bound(gpu_addr + size));
@@ -208,7 +208,7 @@ bool AddressSpace::Remap(u64 gpu_addr, u64 size, std::shared_ptr<GuestMemory> me
     if (!size || !Aligned(gpu_addr | size, kSmallPage) || gpu_addr + size < gpu_addr) return false;
     const auto r = reservations_.upper_bound(gpu_addr);
     if (r == reservations_.begin() || !InsideReservation(gpu_addr, size) || !std::prev(r)->second.sparse) return false;
-    if (observer_) observer_->BeforeAccess(*this, gpu_addr, size);
+    if (observer_) observer_->BeforeAccess(*this, gpu_addr, size, AccessObserver::Kind::Map);
     Split(gpu_addr);
     Split(gpu_addr + size);
     mappings_.erase(mappings_.lower_bound(gpu_addr), mappings_.lower_bound(gpu_addr + size));
@@ -220,7 +220,7 @@ bool AddressSpace::Remap(u64 gpu_addr, u64 size, std::shared_ptr<GuestMemory> me
 bool AddressSpace::SetKind(u64 gpu_addr, u64 offset, u64 size, u32 kind) {
     const auto it = mappings_.find(gpu_addr);
     if (it == mappings_.end() || !size || !Aligned(offset | size, kSmallPage) || offset > it->second.whole || size > it->second.whole - offset) return false;
-    if (observer_) observer_->BeforeAccess(*this, gpu_addr + offset, size);
+    if (observer_) observer_->BeforeAccess(*this, gpu_addr + offset, size, AccessObserver::Kind::Map);
     Split(gpu_addr + offset);
     Split(gpu_addr + offset + size);
     for (auto m = mappings_.find(gpu_addr + offset); m != mappings_.end() && m->first < gpu_addr + offset + size; ++m) m->second.kind = kind;
@@ -232,7 +232,7 @@ bool AddressSpace::Unmap(u64 gpu_addr) {
     auto it = mappings_.find(gpu_addr);
     if (it == mappings_.end() || !it->second.whole) return false;
     const u64 whole = it->second.whole;
-    if (observer_) observer_->BeforeAccess(*this, gpu_addr, whole); // what the renderer still has for it is written through it
+    if (observer_) observer_->BeforeAccess(*this, gpu_addr, whole, AccessObserver::Kind::Map); // what the renderer still has for it is written through it
     mappings_.erase(it, mappings_.lower_bound(gpu_addr + whole));
     generation_ = NextMapGeneration();
     auto r = reservations_.find(gpu_addr);
@@ -314,7 +314,7 @@ bool AddressSpace::Hold(u64 gpu_addr, u64 size, DeviceHolder& holder, std::vecto
 }
 
 bool AddressSpace::Read(u64 gpu_addr, void* dst, size_t n) const {
-    if (observer_ && n && !observer_->BeforeAccess(const_cast<AddressSpace&>(*this), gpu_addr, n)) return false;
+    if (observer_ && n && !observer_->BeforeAccess(const_cast<AddressSpace&>(*this), gpu_addr, n, AccessObserver::Kind::Read)) return false;
     u8* out = static_cast<u8*>(dst);
     while (n) {
         u64 base = 0;
@@ -348,7 +348,7 @@ bool AddressSpace::ReadZeros(u64 gpu_addr, void* dst, size_t n) const {
 
 bool AddressSpace::Write(u64 gpu_addr, const void* src, size_t n) const {
     ++writes_;
-    if (observer_ && n && !observer_->BeforeAccess(const_cast<AddressSpace&>(*this), gpu_addr, n)) return false;
+    if (observer_ && n && !observer_->BeforeAccess(const_cast<AddressSpace&>(*this), gpu_addr, n, AccessObserver::Kind::Write)) return false;
     const u8* in = static_cast<const u8*>(src);
     while (n) {
         u64 base = 0;

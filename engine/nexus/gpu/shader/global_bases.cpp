@@ -189,8 +189,10 @@ public:
         }
         case Opcode::IAdd: {
             if (exact_) { // of an offset
-                const Base a = AsMultiple(Of(in.args[0])), b = AsMultiple(Of(in.args[1]));
-                if (a.kind == Base::Top || b.kind == Base::Top) { r = Base{}; break; }
+                const Base p = Of(in.args[0]), q = Of(in.args[1]);
+                if (p.kind == Base::Top || q.kind == Base::Top) { r = Base{}; break; }
+                if (const Base s = Plus(p, q); s.kind == Base::Known) { r = s; break; }
+                const Base a = AsMultiple(p), b = AsMultiple(q);
                 if (const Base s = Sum(Of(in.args[0]), Of(in.args[1])); s.kind == Base::Known) { r = s; break; }
                 if (const auto ka = Constant(Of(in.args[0])), kb = Constant(Of(in.args[1])); ka && kb) { ir::HandleExpr x; x.constant = *ka + *kb; r = Intern(x); break; }
                 r = Base{Base::Multiple, std::gcd(a.slot, b.slot), a.offset + b.offset, 0};
@@ -305,6 +307,27 @@ private:
         ir::HandleExpr z;
         if (high(x->exprs[0]) == high(y->exprs[0]) || !Combine(Opcode::Or, x->exprs[0], y->exprs[0], z)) return kNone;
         return Intern(z);
+    }
+    // One of some values and a constant, or one of some constants: added one by one. (A word plus 0 is the word, which
+    // is how compilers write a copy; plus bits that it cannot have set, the two put together.)
+    Base Plus(const Base& a, const Base& b) {
+        const Set *x = Alternatives(a), *y = Alternatives(b);
+        if (!x || !y) return kNone;
+        const auto constants = [](const Set& s) { return std::all_of(s.exprs.begin(), s.exprs.end(), [](const auto& e) { return e.terms.empty(); }); };
+        if (!constants(*y)) std::swap(x, y);
+        if (!constants(*y) || x->exprs.size() * y->exprs.size() > kAlternatives) return kNone;
+        Set all;
+        all.partial = x->partial || y->partial;
+        for (const ir::HandleExpr& e : x->exprs)
+            for (const ir::HandleExpr& k : y->exprs) {
+                ir::HandleExpr z = e;
+                u32 bits = e.constant; // that can be set
+                for (const ir::HandleExpr::Term& t : e.terms) bits |= t.shift >= 0 ? t.mask << t.shift : t.mask >> -t.shift;
+                if (!e.terms.empty() && (bits & k.constant)) return kNone;
+                z.constant += k.constant;
+                all.exprs.push_back(std::move(z));
+            }
+        return Intern(std::move(all));
     }
     std::optional<u32> Constant(const Base& b) const {
         if (b.kind != Base::Known || b.slot != kExprSlot || !exprs_[b.offset].terms.empty()) return {};
@@ -424,6 +447,8 @@ GlobalBases FindGlobalBases(const ir::Program& p) {
         const ir::Inst& in = p.insts[v];
         if (in.op != Opcode::GlobalLoad && in.op != Opcode::GlobalStore && in.op != Opcode::GlobalAtomic) continue;
         const Base lo = t.Of(in.args[0]), hi = t.Of(in.args[1]);
+        const bool store = in.op != Opcode::GlobalLoad;
+        if (store && !(lo.kind == Base::Known && hi.kind == Base::Known && hi.slot == lo.slot && hi.offset == lo.offset + 4)) out.stores_anywhere = true;
         if (lo.kind != Base::Known) {
             out.unresolved = "a global memory address that is not a constant-buffer base pointer plus offsets (instruction at 0x" +
                              [&] { char b[16]; std::snprintf(b, sizeof b, "%x", in.guest_offset); return std::string(b); }() + ")";
@@ -434,8 +459,13 @@ GlobalBases FindGlobalBases(const ir::Program& p) {
                              [&] { char b[16]; std::snprintf(b, sizeof b, "%x", lo.offset + 4); return std::string(b); }() + "])";
             continue;
         }
-        if (lo.slot >= kImageSlot) out.images.insert(lo.slot - kImageSlot);
-        else out.bases.insert({lo.slot, lo.offset});
+        if (lo.slot >= kImageSlot) {
+            out.images.insert(lo.slot - kImageSlot);
+            if (store) out.written_images.insert(lo.slot - kImageSlot);
+        } else {
+            out.bases.insert({lo.slot, lo.offset});
+            if (store) out.written.insert({lo.slot, lo.offset});
+        }
     }
     return out;
 }

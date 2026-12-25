@@ -64,6 +64,9 @@ struct CompiledShader {
     std::vector<u32> global_images;  // the image uses whose memory is accessed
     std::string global_unresolved;
     bool global_writes = false;
+    std::set<std::pair<u32, u32>> global_written; // of global_bases: the ones stored through
+    std::set<u32> global_images_written;          // of global_images
+    bool global_stores_anywhere = false;          // a store was not traced
     bool Ok() const { return error.empty(); }
     bool flat_inputs = false; // a pixel program reads an input flat (NoteFlatInputs)
     u64 cache_key = 0; // ShaderCache::Key of it (0: not from a cache)

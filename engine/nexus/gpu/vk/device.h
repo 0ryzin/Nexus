@@ -244,6 +244,7 @@ public:
     bool WaitFor(u64 batch, std::string& why);
     u64 batches() const { return batches_; } // batches submitted
     u64 busy_ns() const { return busy_ns_.load(std::memory_order_relaxed); } // how long the device worked on the batches (0: it has no clock)
+    u64 waits() const { return waits_.load(std::memory_order_relaxed); }
     u64 wait_ns() const { return wait_ns_.load(std::memory_order_relaxed); } // how long the renderer waited for the device
     struct VideoMemory { u64 used = 0, budget = 0, size = 0; }; // `budget`: what this process may have now
     VideoMemory GetVideoMemory() const;
@@ -305,7 +306,7 @@ private:
     bool open_ = false;
     u32 recorded_ = 0;
     u64 batches_ = 0;
-    std::atomic<u64> wait_ns_{0}, busy_ns_{0};
+    std::atomic<u64> wait_ns_{0}, waits_{0}, busy_ns_{0};
     VkQueryPool times_ = VK_NULL_HANDLE; // the start and the end of each slot's batch
     double tick_ns_ = 0;
     u64 time_mask_ = 0, last_end_ = 0;

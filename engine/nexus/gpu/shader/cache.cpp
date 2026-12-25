@@ -93,7 +93,7 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 29; // 29: Ampere programs; 28: targets of alpha only; 27: OpenGL's fixed attributes, flat colours; 26: window size, near and far clipping, broadcast colour; 25: handles of several words; 24: position swizzle, colour saturation; 23: unnormalised textures, vertex id, dual source, clip planes; 22: constant buffer sizes; 21: transform feedback; 20: jump tables; 19: storage images; 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
+constexpr u32 kFormat = 30; // 30: which global memory is written; 29: Ampere programs; 28: targets of alpha only; 27: OpenGL's fixed attributes, flat colours; 26: window size, near and far clipping, broadcast colour; 25: handles of several words; 24: position swizzle, colour saturation; 23: unnormalised textures, vertex id, dual source, clip planes; 22: constant buffer sizes; 21: transform feedback; 20: jump tables; 19: storage images; 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
                             // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input; 8: integer texture handles; 9: alpha test; 10: global memory base pointers; 11: compute; 12: biased sampling outside pixel programs;
                             // 13: shared memory of exactly the declared size; 14: a sorted global memory table of any length;
                             // 15: point size for draws of points
@@ -253,6 +253,9 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
         out.global_bases.assign(g.bases.begin(), g.bases.end());
         out.global_images.assign(g.images.begin(), g.images.end());
         out.global_unresolved = g.unresolved;
+        out.global_written = g.written;
+        out.global_images_written = g.written_images;
+        out.global_stores_anywhere = g.stores_anywhere;
         for (const ir::Inst& in : p.insts)
             if (in.op == ir::Opcode::GlobalStore || in.op == ir::Opcode::GlobalAtomic) out.global_writes = true;
     }
@@ -468,7 +471,9 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             x.U32(static_cast<u32>(e->global_bases.size()));
             for (auto [slot, off] : e->global_bases) { x.U32(slot); x.U32(off); }
             x.Str(e->global_unresolved);
-            x.U32(e->global_writes);
+            x.U32(u32{e->global_writes} | u32{e->global_stores_anywhere} << 1);
+            for (const auto& b : e->global_bases) x.U32(static_cast<u32>(e->global_written.count(b)));
+            for (u32 i : e->global_images) x.U32(static_cast<u32>(e->global_images_written.count(i)));
             Hash h;
             h.Bytes(x.d.data(), x.d.size());
             w.U64(key);
@@ -658,7 +663,11 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         if (!x.ok || nb > 4096) { stopped = "bad entry " + std::to_string(k); break; }
         for (u32 i = 0; i < nb; ++i) { const u32 slot = x.U32(); e->global_bases.push_back({slot, x.U32()}); }
         e->global_unresolved = x.Str(1 << 12);
-        e->global_writes = x.U32() != 0;
+        const u32 stores = x.U32();
+        e->global_writes = stores & 1;
+        e->global_stores_anywhere = stores & 2;
+        for (const auto& b : e->global_bases) if (x.U32()) e->global_written.insert(b);
+        for (u32 i : e->global_images) if (x.U32()) e->global_images_written.insert(i);
         if (!x.ok || x.at != payload.size()) { stopped = "bad entry " + std::to_string(k); break; }
         // the key must be what this configuration computes for the entry (otherwise it is stale)
         if (Key(config_, e->stage, e->guest, e->iface) != key) { stopped = "stale key at entry " + std::to_string(k); break; }

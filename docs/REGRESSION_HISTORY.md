@@ -1259,6 +1259,16 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 18 showed** (25 Dec 2026). *Final Fantasy Resonance*: the opening film and **the main menu** (107 s, 11 to 13 pictures a second); after "Continue" the graphics card is lost in another compute program.
+  *Ocarina of Time*: **its menu runs, with music and the sounds of moving about, on a black screen**; after 96 s Vulkan has no memory left.
+  **Causes, found in the source and by a test:** (1) a compute program's texture bindings had 32 places, and the memory table and the image records came right after them. The program that is left out since build 17 has 105
+  textures (arrays of handles), so textures took the table's place, and its pointers came from there. A test with 64 textures hangs with the old numbering and passes with the new one, where the textures are last
+  (`gpu/engines.cpp`). The second program is most likely the same; its size was not in the report. (2) The Switch 2's page of syncpoints is mapped for the graphics chip but is no memory: the table of all buffers was refused
+  because of it, and with it every draw that uses a buffer (`GuestMemory::Registers`). The refused table was made again for every draw, and what the last one used was not given back: that is where the memory went
+  (`GuestMemoryView::Rebuild`). (3) A texture handle plus zero was not understood, so two vertex programs of Final Fantasy Resonance were refused (`global_bases.cpp`, `Plus`).
+  **Also changed, for speed:** an engine's own access to memory waits for the graphics card only when recorded work touches the same bytes and one of them writes (before: whenever any program used memory in place); and pictures that
+  programs write or read as storage images are put in order by the graphics card itself (`gpu/vk/tiler.h`) instead of being read back, rearranged by the processor and uploaded. The list of suspects starts again ("suspects 2").
+  **Not yet run with the games.**
 - **What test build 17 showed** (25 Dec 2026). *Final Fantasy Resonance*, first start: the graphics card is lost as before, and the compute program at work is noted. Second start: that program is left out, **the game goes on
   and plays its opening film**, for about a second. Then it ended itself ("GPU interrupt wait returned FAILED"): the film player opens `/dev/nvhost-ctrl` a second time and takes event slot 0 or 1, and NEXUS had one set of slots for
   all open files, so it took the slot in which the graphics library waited (EVENT_REGISTER answered Busy 14 times, then EVENT_WAIT_ASYNC BadParameter). **Fixed:** each open file has its own slots (`horizon/nvdrv.cpp`; `test_nv.c`).

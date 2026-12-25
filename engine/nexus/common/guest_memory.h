@@ -133,6 +133,8 @@ public:
     // [addr, addr+size) in address order (unmapped pages are left out; permissions are not
     // checked, as a device's own mappings decide its access). False if not supported.
     virtual bool HostRuns(u64 addr, u64 size, std::vector<HostRun>& out) { (void)addr; (void)size; (void)out; return false; }
+    // No memory but registers of a device: a program on the graphics card that uses guest memory in place does not see them.
+    virtual bool Registers() const { return false; }
     // Changes whenever HostRuns could give a different answer (a mapping was added or removed);
     // a value from NextMapGeneration.
     virtual u64 MapGeneration() const { return 0; }

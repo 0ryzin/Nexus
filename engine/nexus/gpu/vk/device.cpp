@@ -735,6 +735,7 @@ bool Device::Retire(bool wait, std::string& why) {
         if (!wait) return false;
         const auto from = std::chrono::steady_clock::now();
         r = f_.vkWaitForFences(device_, 1, &s.fence, VK_TRUE, UINT64_MAX);
+        ++waits_;
         wait_ns_ += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
     }
     --flying_;

@@ -92,7 +92,7 @@ add_library(nexus_video STATIC video/h264.cpp video/vp9.cpp video/host1x.cpp vid
 target_compile_options(nexus_video PRIVATE ${NEXUS_WARNINGS})
 target_link_libraries(nexus_video PUBLIC nexus_gpu Threads::Threads)
 # Vulkan renderer (GPU step E): Khronos headers vendored, Vulkan loaded at run time
-add_library(nexus_vk STATIC gpu/vk/loader.cpp gpu/vk/device.cpp gpu/vk/formats.cpp gpu/vk/texture_plan.cpp gpu/vk/surfaces.cpp gpu/vk/ms_copy.cpp gpu/vk/masked_clear.cpp gpu/vk/stream_cache.cpp gpu/vk/global_memory.cpp gpu/vk/counters.cpp gpu/vk/textures.cpp gpu/vk/limits.cpp gpu/vk/renderer.cpp gpu/vk/pipelines.cpp gpu/vk/image_memory.cpp gpu/vk/presenter.cpp gpu/vk/picture_filter.cpp gpu/vk/disk_cache.cpp)
+add_library(nexus_vk STATIC gpu/vk/loader.cpp gpu/vk/device.cpp gpu/vk/formats.cpp gpu/vk/texture_plan.cpp gpu/vk/surfaces.cpp gpu/vk/ms_copy.cpp gpu/vk/masked_clear.cpp gpu/vk/stream_cache.cpp gpu/vk/global_memory.cpp gpu/vk/tiler.cpp gpu/vk/counters.cpp gpu/vk/textures.cpp gpu/vk/limits.cpp gpu/vk/renderer.cpp gpu/vk/pipelines.cpp gpu/vk/image_memory.cpp gpu/vk/presenter.cpp gpu/vk/picture_filter.cpp gpu/vk/disk_cache.cpp)
 target_include_directories(nexus_vk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/Vulkan-Headers/include)
 target_link_libraries(nexus_vk PUBLIC nexus_gpu nexus_fs ${CMAKE_DL_LIBS})
 target_compile_options(nexus_vk PRIVATE ${NEXUS_WARNINGS} -Wno-missing-field-initializers) # ({sType} initialisers)
@@ -218,6 +218,8 @@ add_test(NAME vk_renderer_prebuilt COMMAND test_vk_renderer --twice) # pipelines
 set_tests_properties(vk_renderer_prebuilt PROPERTIES TIMEOUT 1500 SKIP_RETURN_CODE 77)
 add_test(NAME vk_renderer_tracked COMMAND test_vk_renderer)
 set_tests_properties(vk_renderer_tracked PROPERTIES ENVIRONMENT NEXUS_TEST_TRACKED=1 SKIP_RETURN_CODE 77)
+add_test(NAME vk_renderer_host_tiling COMMAND test_vk_renderer)
+set_tests_properties(vk_renderer_host_tiling PROPERTIES ENVIRONMENT NEXUS_VK_TILER=0 SKIP_RETURN_CODE 77)
 add_test(NAME vk_renderer_bare COMMAND test_vk_renderer) # as on a device without the optional features
 set_tests_properties(vk_renderer_bare PROPERTIES ENVIRONMENT NEXUS_VK_BARE=1 SKIP_RETURN_CODE 77)
 add_executable(test_vk_residency tests/test_vk_residency.cpp)

@@ -23,7 +23,7 @@ constexpr VkDeviceSize kScratchBytes = 64 * 1024;
 // Bytes of a table with `n` ranges (always room for one: the shaders read e[1..3] when it is empty).
 VkDeviceSize TableBytes(size_t n) { return 16 + 8 * (1 + 3 * std::max<size_t>(n, 1)); }
 
-struct Entry { u64 base, size, host; };
+using Entry = GuestMemoryView::Entry;
 
 // Writes the header, the scratch address and the sorted entries.
 void FillTable(void* map, u64 scratch, std::vector<Entry>& e) {
@@ -55,6 +55,9 @@ void GuestMemoryView::Reset() {
     as_ = nullptr;
     as_generation_ = 0;
     memory_generations_.clear();
+    entries_.clear();
+    prepared_ = nullptr;
+    failed_.clear();
     ranges_ = 0;
 }
 
@@ -67,26 +70,56 @@ GuestMemoryView::Stats GuestMemoryView::stats() const {
     return s;
 }
 
+u64 GuestMemoryView::Find(u64 gpu_addr, u64 size) const {
+    auto it = std::upper_bound(entries_.begin(), entries_.end(), gpu_addr, [](u64 a, const Entry& e) { return a < e.base; });
+    if (it == entries_.begin()) return 0;
+    --it;
+    const u64 off = gpu_addr - it->base;
+    return off < it->size && size <= it->size - off ? it->host + off : 0;
+}
+
 std::string GuestMemoryView::Prepare(AddressSpace& as) {
+    if (prepared_ == &as) return failed_;
     std::string why;
     if (!scratch_.buffer) {
         if (!dev_.CreateBuffer(kScratchBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true, scratch_, why)) return why;
     }
     std::memset(scratch_.map, 0, scratch_.size);
     // the same address space, unchanged, with unchanged guest memories: the table stands
-    bool same = as_ == &as && as_generation_ == as.generation() && table_.buffer;
+    bool same = as_ == &as && as_generation_ == as.generation() && (table_.buffer || !failed_.empty());
     if (same) {
         for (const auto& [mem, gen] : memory_generations_)
             if (mem->MapGeneration() != gen) { same = false; break; }
     }
-    if (same) return {};
+    if (same) { prepared_ = &as; return failed_; }
     // a new table: recorded work still reads the old one and the imports it names
     if (dev_.busy() && !dev_.Flush(why)) return "global memory: " + why;
     return Rebuild(as);
 }
 
+// A table that cannot be made is tried again when the address space changes, not for every draw; and what the last one
+// used goes in either case (it kept memory that the game had given back).
 std::string GuestMemoryView::Rebuild(AddressSpace& as) {
     ++rebuilds_;
+    const u64 generation = as.generation();
+    failed_ = BuildTable(as);
+    ReleaseUnused();
+    as_ = &as;
+    as_generation_ = generation;
+    prepared_ = &as;
+    return failed_;
+}
+
+void GuestMemoryView::ReleaseUnused() {
+    for (auto it = imports_.begin(); it != imports_.end();) {
+        if (it->second.used) { ++it; continue; }
+        dev_.DestroyBuffer(it->second.buf); // the memory is released, then the owner
+        it = imports_.erase(it);
+    }
+}
+
+std::string GuestMemoryView::BuildTable(AddressSpace& as) {
+    entries_.clear();
     const Capabilities& caps = dev_.caps();
     // pieces: the largest multiple of the allocation alignment the device allocates at once
     u64 piece = std::min<u64>(caps.max_allocation ? caps.max_allocation : (u64{256} << 20), u64{256} << 20);
@@ -105,6 +138,7 @@ std::string GuestMemoryView::Rebuild(AddressSpace& as) {
         if (std::none_of(memory_generations_.begin(), memory_generations_.end(), [mem](const auto& p) { return p.first == mem; }))
             memory_generations_.push_back({mem, m.memory->MapGeneration()});
         runs.clear();
+        if (m.memory->Registers()) continue; // (the Switch 2's page of syncpoints: every draw was refused because of it)
         if (!m.memory->HostRuns(m.cpu_addr, m.size, runs))
             return "global memory: the guest memory behind the GPU mapping at " + Hex(gpu_base) + " cannot be used in place";
         for (const HostRun& r : runs) {
@@ -139,12 +173,6 @@ std::string GuestMemoryView::Rebuild(AddressSpace& as) {
         }
     }
     if (refused) left_out = "global memory: programs read zeros in " + std::to_string(refused >> 20) + " MiB that the Vulkan device does not take in (" + left_out + ")";
-    // pieces no mapping uses any more: the memory is released, then the owner
-    for (auto it = imports_.begin(); it != imports_.end();) {
-        if (it->second.used) { ++it; continue; }
-        dev_.DestroyBuffer(it->second.buf);
-        it = imports_.erase(it);
-    }
     const VkDeviceSize bytes = TableBytes(entries.size());
     if (table_.size < bytes) {
         dev_.DestroyBuffer(table_);
@@ -153,8 +181,7 @@ std::string GuestMemoryView::Rebuild(AddressSpace& as) {
     }
     FillTable(table_.map, scratch_.address, entries);
     ranges_ = entries.size();
-    as_ = &as;
-    as_generation_ = as.generation();
+    entries_ = std::move(entries);
     return {};
 }
 
@@ -164,7 +191,8 @@ std::string GlobalWindows::Add(const shader::CompiledShader& sh, const ConstantB
     if (!sh.uses_global) return {};
     used_ = true;
     writes_ |= sh.global_writes;
-    if (view_ && !sh.global_unresolved.empty()) notify_all_ = reach_all_ = true; // stores anywhere: every mapping is told
+    if (view_ && !sh.global_unresolved.empty()) { reach_all_ = true; image_anywhere_ |= !sh.images.empty(); }
+    if (view_ && sh.global_stores_anywhere) notify_all_ = true; // every mapping is told
     for (auto [slot, off] : sh.global_bases) {
         constexpr u32 kDescriptor = shader::GlobalBases::kDescriptor;
         const ConstantBufferBinding& cb = cbufs[slot % kDescriptor];
@@ -174,12 +202,13 @@ std::string GlobalWindows::Add(const shader::CompiledShader& sh, const ConstantB
         if (slot >= kDescriptor) { bytes = static_cast<u32>(std::min<u64>(addr >> 45 << 4, 0x10000)); addr = (addr & ((u64{1} << 45) - 1)) << 4; }
         const AddressSpace::Mapping* m = readable ? as.Find(addr, &mbase) : nullptr;
         if (view_) { // only for the notification: any address works through the view
-            if (!m) { notify_all_ = reach_all_ = true; continue; }
-            ranges_.push_back({mbase, m->size, {}});
-            Reach r{mbase, m->size, sh.global_writes};
-            if (bytes && bytes <= mbase + m->size - addr) r = {addr, bytes, sh.global_writes};
+            const bool write = sh.global_written.count({slot, off}) != 0;
+            if (!m) { reach_all_ = true; notify_all_ |= write; continue; }
+            if (write) ranges_.push_back({mbase, m->size, {}});
+            Reach r{mbase, m->size, write, true};
+            if (bytes && bytes <= mbase + m->size - addr) r = {addr, bytes, write};
             else if (u32 size = 0; slot == 0 && off % 16 == 0 && u64{off} + 12 <= cb.size && as.Read(cb.address + off + 8, &size, 4) && size && u64{size} <= mbase + m->size - addr)
-                r = {addr, size, sh.global_writes};
+                r = {addr, size, write};
             reach_.push_back(r);
             continue;
         }
@@ -197,7 +226,8 @@ std::string GlobalWindows::AddImages(const shader::CompiledShader& sh, const std
         u64 base = 0;
         const AddressSpace::Mapping* m = as.Find(addr, &base);
         if (!m) continue; // (as a buffer that is not there)
-        ranges_.push_back({base, m->size, {}});
+        const bool write = sh.global_images_written.count(k) != 0;
+        if (write || !view_) ranges_.push_back({base, m->size, {}});
         u64 size = u64{w[shader::ir::ImgWidth]} * 16; // a buffer: at most 16 bytes an element
         if (w[shader::ir::ImgSliceBytes]) {
             const u64 slice = w[shader::ir::ImgSliceBytes], layers = std::max(w[shader::ir::ImgLayers], 1u);
@@ -205,7 +235,7 @@ std::string GlobalWindows::AddImages(const shader::CompiledShader& sh, const std
         } else if (w[shader::ir::ImgStride]) {
             size = u64{w[shader::ir::ImgStride]} * w[shader::ir::ImgHeight];
         }
-        reach_.push_back({addr, std::min(size, base + m->size - addr), sh.global_writes});
+        reach_.push_back({addr, std::min(size, base + m->size - addr), write});
     }
     return {};
 }

@@ -1362,9 +1362,9 @@ private:
         if (!code) return c.Gap("compute launch: program at " + Hex(program) + ": " + why);
         iface.constants = code->constants;
         iface.cbuf_binding_base = 0;
-        iface.texture_binding_base = 18;
-        iface.global_table_binding = 18 + 32;
-        iface.image_binding = 18 + 32 + 1;
+        iface.global_table_binding = 18;
+        iface.image_binding = 18 + 1;
+        iface.texture_binding_base = 18 + 2; // the last: as many as the program has (they ran into the two above when there were more than 32)
         call.regs = regs_.data();
         call.program_address = program;
         call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, code->code, iface, code->hash);

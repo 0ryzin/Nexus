@@ -267,6 +267,14 @@ int main() {
             CHECK(x.terms.size() == 2 && !x.constant && x.terms[0] == (ir::HandleExpr::Term{3, 0x24, 0xFFFFF, 0}) && x.terms[1] == (ir::HandleExpr::Term{4, 0x30, 0xFFF, 20}), "two words: the terms");
         }
         Spirv("bindless_two", two);
+        { // the same, plus zero (how a compiler writes a copy), and plus a bit field's worth of constant
+            const auto plus = [](u32 k) { return 0x1c00000000000000ull | PT | 8 | (u64{8} << 8) | (u64{k} << 20); }; // IADD32I
+            const ir::Program zero = Build({ldc, ldc2, mask, shl, lor2, plus(0), v(0xdeb8, 0xF, 20, 2, 8) | (u64{3} << 37)});
+            CHECK(zero.Translated() && zero.handle_exprs == two.handle_exprs, "two words plus zero: %s", zero.Translated() ? "" : zero.unsupported[0].what.c_str());
+            const ir::Program some = Build({ldc, mask, plus(7u << 20), v(0xdeb8, 0xF, 20, 2, 8) | (u64{3} << 37)});
+            CHECK(some.Translated() && some.handle_exprs.size() == 1 && some.handle_exprs[0].constant == 7u << 20, "a word plus a constant above it");
+            CHECK(Refused(Build({ldc, mask, plus(1), v(0xdeb8, 0xF, 20, 2, 8) | (u64{3} << 37)}), "not made of constant buffer words"), "a word plus a constant that can carry refused");
+        }
         // The two put together by a bit field (BFI), a scaled sum (ISCADD) and a table (LOP3: (a & b) | c)
         for (u32 way = 0; way < 3; ++way) {
             const u64 bfi = 0x36f0000000000000ull | PT | 8 | (u64{9} << 8) | (u64{20 | 12 << 8} << 20) | (u64{8} << 39);

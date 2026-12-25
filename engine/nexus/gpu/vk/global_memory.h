@@ -41,6 +41,11 @@ public:
     bool available() const { return dev_.caps().host_import; }
     // Brings the table up to date with `as`. The scratch area is cleared every time.
     std::string Prepare(AddressSpace& as);
+    // An operation starts. What Find gives, and the table, stay for all of it: Prepare looks at the mappings once.
+    void BeginOperation() { prepared_ = nullptr; }
+    // The device's address of [gpu_addr, gpu_addr + size) when that is one piece for it (after Prepare); otherwise 0.
+    u64 Find(u64 gpu_addr, u64 size) const;
+    struct Entry { u64 base, size, host; }; // GPU address, bytes, the device's address
     VkDescriptorBufferInfo table() const { return {table_.buffer, 0, table_.size}; }
 
     struct Stats {
@@ -62,6 +67,11 @@ private:
         bool used = false;
     };
     std::string Rebuild(AddressSpace& as);
+    std::string BuildTable(AddressSpace& as);
+    void ReleaseUnused();
+    const AddressSpace* prepared_ = nullptr;
+    std::vector<Entry> entries_; // of the table
+    std::string failed_; // why there is no table for this state of the address space
 
     Device& dev_;
     std::map<std::pair<const u8*, u64>, Import> imports_; // (allocation, piece offset)
@@ -95,9 +105,12 @@ public:
     // What the programs can reach in place: GPU ranges, or `all` when a pointer was not traced. A pointer
     // at a 16-byte slot of constant buffer 0 is taken as a storage buffer's descriptor { address, size }
     // (deko3d and NVN keep them there): its size bounds it; other pointers reach their whole mapping.
-    struct Reach { u64 address = 0, size = 0; bool write = false; };
+    // `rows`: such a whole mapping (InPlaceWrites::Add).
+    struct Reach { u64 address = 0, size = 0; bool write = false, rows = false; };
     const std::vector<Reach>& reach() const { return reach_; }
     bool reach_all() const { return reach_all_; }
+    bool anywhere_in_rows() const { return !image_anywhere_; } // no storage image can be behind such a pointer
+    bool writes_anywhere() const { return notify_all_; } // a store that was not traced
 
     bool in_place() const { return view_ != nullptr; }
     bool empty() const { return !used_; }
@@ -110,7 +123,8 @@ private:
     GuestMemoryView* view_;
     std::vector<Range> ranges_;  // copies: mappings to copy; view: mappings to notify
     std::vector<Reach> reach_;
-    bool reach_all_ = false;
+    bool reach_all_ = false;     // view: an access through a pointer that was not traced
+    bool image_anywhere_ = false;
     bool notify_all_ = false;    // view: a store through a pointer that was not traced
     Device::Buffer table_, scratch_;
     bool used_ = false, writes_ = false;

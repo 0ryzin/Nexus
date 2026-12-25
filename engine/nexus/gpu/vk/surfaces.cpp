@@ -18,6 +18,7 @@
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
 #include "gpu/vk/formats.h"
+#include "gpu/vk/tiler.h"
 
 namespace nexus::gpu::vk {
 
@@ -549,8 +550,8 @@ std::vector<CachedSurface*> SurfaceCache::DirtyOver(const AddressSpace::Place& p
     return list;
 }
 
-bool SurfaceCache::Unchanged(AddressSpace& as, u64 address, u64 size, const AddressSpace::Place& p, GuestStamp& stamp) const {
-    return p && stamp.cpu.valid && !in_place.Over(p, stamp.in_place) && !(pending && pending(as, address, address + size)) && as.Unchanged(address, size, stamp.cpu);
+bool SurfaceCache::Unchanged(AddressSpace& as, u64 address, u64 size, const AddressSpace::Place& p, GuestStamp& stamp, bool blocks) const {
+    return p && stamp.cpu.valid && !in_place.Over(p, stamp.in_place, blocks) && !(pending && pending(as, address, address + size)) && as.Unchanged(address, size, stamp.cpu);
 }
 void SurfaceCache::Stamp(AddressSpace& as, u64 address, u64 size, GuestStamp& stamp) const {
     as.Watch(address, size, stamp.cpu);
@@ -584,13 +585,91 @@ std::string SurfaceCache::Synchronise(AddressSpace& as) {
     for (CachedSurface* s : dirty_) if (s->as_id == as.id() && s->held.empty()) list.push_back(s);
     return WriteBack(list);
 }
-std::string SurfaceCache::FlushPlace(const AddressSpace::Place& p) {
+std::string SurfaceCache::FlushPlace(const AddressSpace::Place& p, AddressSpace* as, bool rows) {
     if (dirty_.empty() || flushing_) return {};
-    return WriteBack(DirtyOver(p));
+    std::vector<CachedSurface*> list = DirtyOver(p);
+    if (rows) std::erase_if(list, [](const CachedSurface* s) { return s->is_depth || !s->color.pitch; });
+    if (as && tiler)
+        if (std::string e = WriteInPlace(*as, list); !e.empty()) return e;
+    return WriteBack(list);
+}
+u64 SurfaceCache::TileAddress(AddressSpace& as, const CachedSurface& s) {
+    if (!tiler || s.is_depth || s.cell.samples() > 1 || s.as != &as || !s.place || PackedBytes(s) > Tiler::kMost ||
+        !Tiler::Fits(s.width * s.color.bpp, s.color.pitch ? s.color.pitch_bytes : 0)) return 0;
+    return tiler->Address(as, s.address, s.bytes);
+}
+namespace {
+void TileParts(const CachedSurface& s, u64 guest, VkDeviceSize packed, std::vector<Tiler::Part>& out) {
+    Tiler::Part p;
+    p.row = s.width * s.color.bpp;
+    p.height = s.height;
+    p.bl = s.color.bl;
+    p.pitch = s.color.pitch ? s.color.pitch_bytes : 0;
+    if (s.layers.volume && !p.pitch) { p.guest = guest; p.packed = packed; p.depth = s.layers.count; p.first_slice = s.layers.first_slice; out.push_back(p); return; }
+    for (u32 l = 0; l < s.layers.count; ++l) {
+        p.guest = guest + l * s.layers.stride;
+        p.packed = packed + u64{l} * p.row * p.height;
+        out.push_back(p);
+    }
+}
+} // namespace
+std::string SurfaceCache::WriteInPlace(AddressSpace& as, std::vector<CachedSurface*>& list) {
+    std::vector<CachedSurface*> mine;
+    std::vector<Tiler::Part> parts;
+    VkDeviceSize bytes = 0;
+    std::erase_if(list, [&](CachedSurface* s) {
+        if (bytes + PackedBytes(*s) > Tiler::kMost) return false;
+        const u64 at = TileAddress(as, *s);
+        if (!at) return false;
+        s->staging_offset = bytes;
+        TileParts(*s, at, bytes, parts);
+        bytes += PackedBytes(*s);
+        mine.push_back(s);
+        return true;
+    });
+    if (mine.empty()) return {};
+    std::string why;
+    VkBuffer scratch;
+    if (!tiler->Scratch(bytes, scratch, why)) { list.insert(list.end(), mine.begin(), mine.end()); return {}; } // (through the host)
+    const Functions& f = dev_.fn();
+    if (!dev_.Record([&](VkCommandBuffer cmd) {
+            for (CachedSurface* s : mine) {
+                const VkImageLayout at = AttachmentLayout(*s);
+                Barrier(f, cmd, s->image, s->aspect, at, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, AttachmentAccess(*s), VK_ACCESS_TRANSFER_READ_BIT, AttachmentStages(*s), VK_PIPELINE_STAGE_TRANSFER_BIT);
+                VkBufferImageCopy c[2];
+                const u32 n = Regions(*s, s->staging_offset, c);
+                f.vkCmdCopyImageToBuffer(cmd, s->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, scratch, n, c);
+                Barrier(f, cmd, s->image, s->aspect, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, at, VK_ACCESS_TRANSFER_READ_BIT, AttachmentAccess(*s), VK_PIPELINE_STAGE_TRANSFER_BIT, AttachmentStages(*s));
+            }
+            tiler->Record(cmd, parts, true);
+        }, why)) return "surface write-back: " + why;
+    std::erase_if(leaving_, [](const auto& h) { return h->empty(); });
+    for (CachedSurface* s : mine) {
+        // who touches the pages before the work is done still waits for it (BeforeHeldAccess)
+        if (!s->held.empty()) {
+            leaving_.push_back(std::make_shared<std::vector<HeldRange>>(std::move(s->held)));
+            dev_.Defer([h = leaving_.back()] { h->clear(); });
+        }
+        Clean(s);
+        s->shadow.clear(); // (not known here; the image is what guest memory will hold)
+        s->known = true;
+        in_place.Add(s->place);
+        if (used_in_place) used_in_place(s->place, true);
+        Stamp(*s->as, s->address, s->bytes, s->stamp);
+        ++stats_.write_backs;
+    }
+    ++stats_.flushes;
+    return {};
 }
 void SurfaceCache::BeforeHeldAccess(const u8* host, u64 size) {
     struct Hold { WorkLock* l; ~Hold() { if (l) l->Give(); } } hold{concurrent ? lock : nullptr};
     if (hold.l) hold.l->Take();
+    const auto over = [&](const HeldRange& r) { return r.host < host + size && host < r.host + r.size; };
+    if (std::any_of(leaving_.begin(), leaving_.end(), [&](const auto& h) { return std::any_of(h->begin(), h->end(), over); })) {
+        std::string why;
+        if (!dev_.Flush(why) && late_error_.empty()) late_error_ = why;
+        leaving_.clear();
+    }
     std::vector<CachedSurface*> list;
     for (CachedSurface* s : dirty_)
         for (const HeldRange& r : s->held)
@@ -665,6 +744,7 @@ std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
     }, why);
     if (!ok || !failed.empty()) return "surface write-back: " + (ok ? failed : why);
     for (CachedSurface* s : list) {
+        if (s->shadow.empty()) ReadGuest(*s->as, *s, s->shadow); // (the device moved it before: the padding is only there)
         Unpack(*s, static_cast<const u8*>(staging.map) + s->staging_offset); // into the shadow: padding and unused bits kept
         if (!WriteGuest(*s->as, *s)) {
             return "a render target at 0x" + Hex(static_cast<u32>(s->address >> 32)) + "_" + Hex(static_cast<u32>(s->address)) + " could not be written back";
@@ -723,8 +803,21 @@ std::string SurfaceSet::Acquire(AddressSpace& as, VkRenderPass render_pass) {
     std::vector<u8> now;
     for (CachedSurface* s : all) {
         s->upload = false;
+        s->device_address = 0;
         if (s->dirty) continue; // the image is the newest copy
-        if (s->known && cache_.DirtyOver(s->place).empty() && cache_.Unchanged(as, s->address, s->bytes, s->place, s->stamp)) { cache_.CountWatched(); continue; }
+        if (s->known && cache_.DirtyOver(s->place).empty() && cache_.Unchanged(as, s->address, s->bytes, s->place, s->stamp, s->is_depth || !s->color.pitch)) { cache_.CountWatched(); continue; }
+        if (s->place && cache_.in_place.Near(s->place) && scratch_bytes_ + PackedBytes(*s) <= Tiler::kMost) { // a program wrote it: from there, on the device
+            if (std::string e = cache_.FlushPlace(s->place, &as); !e.empty()) return e;
+            if ((s->device_address = cache_.TileAddress(as, *s))) {
+                cache_.Stamp(as, s->address, s->bytes, s->stamp);
+                cache_.CountCompare(true);
+                s->shadow.clear();
+                s->known = s->upload = true;
+                s->staging_offset = scratch_bytes_;
+                scratch_bytes_ += PackedBytes(*s);
+                continue;
+            }
+        }
         cache_.Stamp(as, s->address, s->bytes, s->stamp); // first: a write from now on makes it look again
         if (!ReadGuest(as, *s, now))
             return s->is_depth ? std::string("the depth target is in unmapped GPU memory") : "colour target " + std::to_string(s->color.index) + " is in unmapped GPU memory";
@@ -741,16 +834,30 @@ std::string SurfaceSet::Acquire(AddressSpace& as, VkRenderPass render_pass) {
         std::string why;
         if (!dev_.Transient(bytes, 768, staging_, why)) return why;
         for (CachedSurface* s : all)
-            if (s->upload) Pack(*s, static_cast<u8*>(staging_.map) + s->staging_offset);
+            if (s->upload && !s->device_address) Pack(*s, static_cast<u8*>(staging_.map) + s->staging_offset);
         uploaded_bytes = bytes;
     }
+    uploaded_bytes += scratch_bytes_;
     return cache_.Framebuffer(render_pass, all, width, height, first_layer, layer_count, framebuffer);
 }
 
 std::string SurfaceSet::RecordUpload(VkCommandBuffer cmd) {
+    recorded_ = true;
     const Functions& f = dev_.fn();
     std::vector<CachedSurface*> all = color_surfaces_;
     if (depth_surface_) all.push_back(depth_surface_);
+    VkBuffer scratch = VK_NULL_HANDLE;
+    if (scratch_bytes_) {
+        std::string why;
+        if (!cache_.tiler->Scratch(scratch_bytes_, scratch, why)) return why;
+        std::vector<Tiler::Part> parts;
+        for (CachedSurface* s : all) {
+            if (!s->upload || !s->device_address) continue;
+            TileParts(*s, s->device_address, s->staging_offset, parts);
+            if (cache_.used_in_place) cache_.used_in_place(s->place, false);
+        }
+        cache_.tiler->Record(cmd, parts, false);
+    }
     for (CachedSurface* s : all) {
         const VkImageLayout at = AttachmentLayout(*s);
         if (s->upload && s->cell.samples() > 1) { // the buffer to the flat image, and its samples to the image
@@ -771,8 +878,8 @@ std::string SurfaceSet::RecordUpload(VkCommandBuffer cmd) {
             Barrier(f, cmd, s->image, s->aspect, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             VkBufferImageCopy c[2];
-            const u32 n = Regions(*s, staging_.offset + s->staging_offset, c);
-            f.vkCmdCopyBufferToImage(cmd, staging_.buffer, s->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, n, c);
+            const u32 n = Regions(*s, (s->device_address ? 0 : staging_.offset) + s->staging_offset, c);
+            f.vkCmdCopyBufferToImage(cmd, s->device_address ? scratch : staging_.buffer, s->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, n, c);
             Barrier(f, cmd, s->image, s->aspect, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, at, VK_ACCESS_TRANSFER_WRITE_BIT, AttachmentAccess(*s),
                     VK_PIPELINE_STAGE_TRANSFER_BIT, AttachmentStages(*s));
         } else { // kept from an earlier operation: its writes before this one's reads and writes
@@ -788,6 +895,13 @@ void SurfaceSet::Written() {
     if (depth_surface_) cache_.MarkDirty(depth_surface_);
 }
 
-void SurfaceSet::Destroy() { dev_.DestroyBuffer(staging_); }
+void SurfaceSet::Destroy() {
+    if (!recorded_ && uploaded_bytes) { // the operation failed before its uploads were recorded: the images do not hold those bytes
+        for (CachedSurface* s : color_surfaces_) if (s->upload) s->known = s->upload = false;
+        if (depth_surface_ && depth_surface_->upload) depth_surface_->known = depth_surface_->upload = false;
+        uploaded_bytes = 0;
+    }
+    dev_.DestroyBuffer(staging_);
+}
 
 } // namespace nexus::gpu::vk

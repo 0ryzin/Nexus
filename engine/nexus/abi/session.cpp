@@ -746,16 +746,14 @@ void Session::Run() {
             std::fprintf(stderr, "nexus engine: %s\n", found.c_str());
             // The shaders in which the graphics card was lost: left out from then on (and named in the report), in later builds
             // as well; kSuspects is raised when a cause is found, and they are tried again. A line each: key, compiler version, what was known.
-            constexpr const char* kSuspects = "suspects 1";
+            constexpr const char* kSuspects = "suspects 2"; // (2: compute programs with more than 32 textures had them in the place of their memory table)
             const fsys::path list = own / "shaders" / (std::string(title) + ".suspects");
             std::string kind, line, keep = std::string(kSuspects) + "\n";
             if (std::ifstream f(list); std::getline(f, kind))
                 while (std::getline(f, line)) {
                     char* end = nullptr;
                     const u64 key = std::strtoull(line.c_str(), &end, 16);
-                    u32 version = 0;
-                    if (kind == kSuspects) version = static_cast<u32>(std::strtoul(end, &end, 16));
-                    else if (kind.rfind("2db0974344c0", 0) == 0) version = 0x6128ad37; // (test build 17 wrote keys alone)
+                    const u32 version = kind == kSuspects ? static_cast<u32>(std::strtoul(end, &end, 16)) : 0;
                     if (!key || !version) continue;
                     const std::string why = *end == ' ' ? end + 1 : end;
                     disk->shaders()->Suspect(key, version, why);
@@ -792,6 +790,7 @@ void Session::Run() {
         perf_now_ = [this, &rt, &device, &renderer, shaders = disk->shaders(), base = disk->shaders()->stats()] {
             PerfLog::Counters c;
             c.gpu_wait_ns = device->wait_ns();
+            c.gpu_waits = device->waits();
             c.gpu_busy_ns = device->busy_ns();
             c.batches = device->batches();
             c.draws = perf_draws_;

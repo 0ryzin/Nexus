@@ -29,6 +29,7 @@
 #include "gpu/vk/pipelines.h"
 #include "gpu/vk/stream_cache.h"
 #include "gpu/vk/textures.h"
+#include "gpu/vk/tiler.h"
 
 namespace nexus::gpu::vk {
 
@@ -38,6 +39,12 @@ class VulkanRenderer final : public Renderer, public AccessObserver {
 public:
     explicit VulkanRenderer(Device& device) : dev_(device), view_(device), surfaces_(device), masked_clear_(device), textures_(device), streams_(device, surfaces_), counters_(device), pipelines_(device) {
         surfaces_.pending = [this](const AddressSpace& as, u64 lo, u64 hi) { return dev_.busy() && counters_.Pending(as, lo, hi); };
+        surfaces_.tiler = &tiler_;
+        surfaces_.used_in_place = [this](const AddressSpace::Place& at, bool write) {
+            if (!batch_in_place_) batch_uses_.clear();
+            batch_in_place_ = true;
+            NoteInPlace(at, write);
+        };
     }
     ~VulkanRenderer() override;
     std::string Draw(const DrawCall& draw, AddressSpace& as) override;
@@ -54,7 +61,7 @@ public:
     std::string Flush(AddressSpace& as) override;
     void SetConcurrent(bool on) override { surfaces_.lock = &lock; surfaces_.concurrent = on; }
     // AccessObserver: render targets that overlap an engine's access are written back first
-    bool BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size) override;
+    bool BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size, Kind kind) override;
     void Destroyed(AddressSpace& as) override;
     const SurfaceCache& surface_cache() const { return surfaces_; }
     // The frame at this place in guest memory as an image, when a render target with exactly its layout is newer
@@ -78,6 +85,7 @@ public:
     size_t sampler_limit = 2000; // then all are made anew: a driver may allow 4000 (maxSamplerAllocationCount)
     // guest memory used in place by shaders (when the device can import host memory)
     const GuestMemoryView& guest_view() const { return view_; }
+    const Tiler& tiler() const { return tiler_; }
 
 private:
     void Attach(AddressSpace& as);
@@ -86,11 +94,17 @@ private:
     bool FlushBatch(std::string& why);
     // Before programs reach guest memory in place: render targets there are written back. After: what they
     // may have written is noted.
-    std::string BeforeInPlace(const GlobalWindows& gw, const AddressSpace& as);
+    std::string BeforeInPlace(const GlobalWindows& gw, AddressSpace& as);
     void AfterInPlace(const GlobalWindows& gw, const AddressSpace& as);
-    bool batch_in_place_ = false; // the open batch uses guest memory in place (global memory)
+    bool batch_in_place_ = false; // recorded work that is not done uses guest memory in place (global memory)
+    // Where: an engine's own access has to wait for that work only when they touch the same bytes and one writes.
+    struct InPlaceUse { AddressSpace::Place at; bool write = false; }; // (no place: anywhere)
+    std::vector<InPlaceUse> batch_uses_;
+    void NoteInPlace(const AddressSpace::Place& at, bool write);
+    bool InTheWay(const AddressSpace& as, u64 gpu_addr, u64 size, Kind kind) const;
     Device& dev_;
     GuestMemoryView view_;
+    Tiler tiler_{dev_, view_};
     SurfaceCache surfaces_;
     MaskedClear masked_clear_;
     TextureCache textures_; // sampled textures kept between operations (gpu/vk/textures.h)

@@ -132,6 +132,8 @@ private:
         VkImageView view = VK_NULL_HANDLE;
         VkSampler sampler = VK_NULL_HANDLE;
         VkDeviceSize staging_offset = 0;
+        u64 device_address = 0; // the upload comes from guest memory in place (Tiler::Address); staging_offset is in its scratch buffer
+        AddressSpace::Place place;
         bool upload = true;   // the image's contents are uploaded in RecordUpload
         bool cached = false;  // the image and view belong to the cache
         bool initialised = false; // a cached image already in SHADER_READ_ONLY_OPTIMAL
@@ -153,6 +155,7 @@ private:
     bool recorded_ = false;
     std::vector<Tex> texs_;
     Device::Buffer staging_;
+    VkDeviceSize scratch_bytes_ = 0;
 };
 
 } // namespace nexus::gpu::vk

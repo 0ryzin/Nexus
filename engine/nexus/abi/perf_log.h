@@ -19,6 +19,7 @@ class PerfLog {
 public:
     // What has been counted since the session began.
     struct Counters {
+        u64 gpu_waits = 0;                // how often
         u64 gpu_wait_ns = 0;              // the renderer waited for the graphics device
         u64 gpu_busy_ns = 0;              // the graphics device worked (0: not known)
         u64 batches = 0, draws = 0;
