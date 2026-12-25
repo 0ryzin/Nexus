@@ -606,6 +606,12 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 		e.saveSnap = e.app.Saves.Snapshot(profileID, g.TitleID)
 		e.saveSnapMu.Unlock()
 		req.SaveFolders = e.app.Saves.SaveFolders(profileID)
+		if who.Independent {
+			req.ImportSaves = e.app.Saves.ForImport(profileID, g.TitleID)
+			if len(req.ImportSaves) > 0 {
+				e.app.Log.Printf("saves: the independent engine copies this game's save the first time it starts there (the save itself is not changed)")
+			}
+		}
 	}
 	st := RunState{Running: true, Phase: "starting", Stage: "preparing", Started: nowUnix(), ProfileID: profileID, Mode: "game",
 		GameKey: g.Key, Title: g.Title, Emulator: engineID, EmuName: "NEXUS", EngineName: who.Name(), Independent: who.Independent, System: titleSystem(g.TitleID), Volume: vol}

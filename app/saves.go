@@ -306,6 +306,22 @@ func (o *SaveOrganizer) SaveFolders(profileID string) map[string]map[string]stri
 	return out
 }
 
+// ForImport is where this game's saves are ("account", "device"), those with something in them.
+func (o *SaveOrganizer) ForImport(profileID, titleID string) map[string]string {
+	dir := o.ProfileDir(profileID)
+	out := map[string]string{}
+	for kind, device := range map[string]bool{"account": false, "device": true} {
+		name := gameDir(dir, strings.ToUpper(baseTitleOf(titleID)), device)
+		if name == "" || !hasSaveData(filepath.Join(dir, name)) {
+			continue
+		}
+		if abs, err := filepath.Abs(filepath.Join(dir, name)); err == nil {
+			out[kind] = abs
+		}
+	}
+	return out
+}
+
 func dirEmpty(p string) bool {
 	es, err := os.ReadDir(p)
 	return err == nil && len(es) == 0

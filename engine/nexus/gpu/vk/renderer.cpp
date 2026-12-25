@@ -1399,6 +1399,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
                 f.vkCmdBeginQuery(cmd, feedback_query, 0, 0);
                 dev_.feedback().begin(cmd, 0, 0, nullptr, nullptr);
             }
+            dev_.Mark(cmd, {false, {d.stages[1].program_address, d.stages[5].program_address}, {draw_count, d.instance_count, 1}});
             if (indexed) {
                 f.vkCmdBindIndexBuffer(cmd, kept_index_buffer ? kept_index_buffer : index_buffer.buffer, kept_index_buffer ? kept_index_offset : index_buffer.offset, index_size == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
                 f.vkCmdDrawIndexed(cmd, draw_count, d.instance_count, 0, base_vertex, d.instance);
@@ -1766,6 +1767,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
         if (std::string e = texset.RecordUpload(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT); !e.empty()) { record_error = e; return; }
         f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
         f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &set, 0, nullptr);
+        dev_.Mark(cmd, {true, {c.program_address, 0}, {c.grid[0], c.grid[1], c.grid[2]}});
         for (const DispatchPart& d : parts) {
             if (parts.size() == 1) f.vkCmdDispatch(cmd, d.count[0], d.count[1], d.count[2]);
             else f.vkCmdDispatchBase(cmd, d.base[0], d.base[1], d.base[2], d.count[0], d.count[1], d.count[2]);

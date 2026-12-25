@@ -102,6 +102,7 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     VkPhysicalDeviceProvokingVertexFeaturesEXT have_provoking{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
     VkPhysicalDeviceCustomBorderColorFeaturesEXT have_border{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
     VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT have_seams{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT};
+    VkPhysicalDeviceFaultFeaturesEXT have_fault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
     VkPhysicalDeviceProvokingVertexPropertiesEXT provoking{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT};
     VkPhysicalDeviceDiscardRectanglePropertiesEXT rectangles{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DISCARD_RECTANGLE_PROPERTIES_EXT};
     {
@@ -111,6 +112,7 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
         if (Has(VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME)) { *tail = &have_seams; tail = &have_seams.pNext; }
         if (Has(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME)) { *tail = &have_xfb; tail = &have_xfb.pNext; }
         if (Has(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME)) { *tail = &have_clip; tail = &have_clip.pNext; }
+        if (Has(VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) { *tail = &have_fault; tail = &have_fault.pNext; }
         if (Has(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME)) { *tail = &have_lines; tail = &have_lines.pNext; }
     }
     f.vkGetPhysicalDeviceFeatures2(d->phys_, &have);
@@ -286,6 +288,17 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
         enable.push_back(VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME);
         c.sample_locations = true;
     }
+    // what the device was doing when it was lost, for the report
+    VkPhysicalDeviceFaultFeaturesEXT want_fault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+    const bool fault = Has(VK_EXT_DEVICE_FAULT_EXTENSION_NAME) && have_fault.deviceFault;
+    if (fault) {
+        enable.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+        want_fault.deviceFault = VK_TRUE;
+        *want_tail = &want_fault;
+        want_tail = &want_fault.pNext;
+    }
+    const bool checkpoints = Has(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+    if (checkpoints) enable.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
     if (opt.swapchain) {
         if (!Has(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) { why = "the Vulkan device has no VK_KHR_swapchain"; return nullptr; }
         enable.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
@@ -301,6 +314,13 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     }
     if (!LoadDevice(f, d->device_, why)) return nullptr;
     f.vkGetDeviceQueue(d->device_, d->family_, 0, &d->queue_);
+    if (fault) d->fault_info_ = reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(f.vkGetDeviceProcAddr(d->device_, "vkGetDeviceFaultInfoEXT"));
+    if (checkpoints) {
+        d->set_checkpoint_ = reinterpret_cast<PFN_vkCmdSetCheckpointNV>(f.vkGetDeviceProcAddr(d->device_, "vkCmdSetCheckpointNV"));
+        d->get_checkpoints_ = reinterpret_cast<PFN_vkGetQueueCheckpointDataNV>(f.vkGetDeviceProcAddr(d->device_, "vkGetQueueCheckpointDataNV"));
+        if (!d->get_checkpoints_) d->set_checkpoint_ = nullptr;
+        if (d->set_checkpoint_) d->marks_.resize(1u << 14);
+    }
     if (c.host_import) {
         d->host_pointer_props_ = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(f.vkGetDeviceProcAddr(d->device_, "vkGetMemoryHostPointerPropertiesEXT"));
         if (!d->host_pointer_props_) c.host_import = false;
@@ -646,6 +666,63 @@ void Device::Serialise() {
     f_.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
+void Device::Mark(VkCommandBuffer cmd, const DeviceMark& m) {
+    if (!set_checkpoint_) return;
+    marks_[++mark_ % marks_.size()] = m;
+    set_checkpoint_(cmd, reinterpret_cast<const void*>(static_cast<uintptr_t>(mark_)));
+}
+
+std::string Device::Fault(VkResult r) {
+    if (r != VK_ERROR_DEVICE_LOST || fault_told_) return {};
+    fault_told_ = true;
+    std::string out;
+    char b[320];
+    if (fault_info_) {
+        VkDeviceFaultCountsEXT n{VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+        if (fault_info_(device_, &n, nullptr) == VK_SUCCESS) {
+            std::vector<VkDeviceFaultAddressInfoEXT> addresses(n.addressInfoCount);
+            std::vector<VkDeviceFaultVendorInfoEXT> vendor(n.vendorInfoCount);
+            n.vendorBinarySize = 0;
+            VkDeviceFaultInfoEXT info{VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT};
+            info.pAddressInfos = addresses.data();
+            info.pVendorInfos = vendor.data();
+            const VkResult got = fault_info_(device_, &n, &info);
+            if (got == VK_SUCCESS || got == VK_INCOMPLETE) {
+                info.description[VK_MAX_DESCRIPTION_SIZE - 1] = 0;
+                out += std::string("; the driver says: ") + info.description;
+                static const char* kKind[] = {"none", "read of", "write of", "run of", "instruction pointer (unknown)", "instruction pointer (invalid)", "instruction pointer (fault)"};
+                for (u32 k = 0; k < n.addressInfoCount && k < 8; ++k) {
+                    std::snprintf(b, sizeof b, "; %s 0x%llx (to 0x%llx more)", addresses[k].addressType < 7 ? kKind[addresses[k].addressType] : "address",
+                                  static_cast<unsigned long long>(addresses[k].reportedAddress), static_cast<unsigned long long>(addresses[k].addressPrecision));
+                    out += b;
+                }
+                for (u32 k = 0; k < n.vendorInfoCount && k < 8; ++k) {
+                    vendor[k].description[VK_MAX_DESCRIPTION_SIZE - 1] = 0;
+                    std::snprintf(b, sizeof b, "; %s (0x%llx, 0x%llx)", vendor[k].description, static_cast<unsigned long long>(vendor[k].vendorFaultCode), static_cast<unsigned long long>(vendor[k].vendorFaultData));
+                    out += b;
+                }
+            }
+        }
+    }
+    if (get_checkpoints_) {
+        u32 n = 0;
+        get_checkpoints_(queue_, &n, nullptr);
+        std::vector<VkCheckpointDataNV> data(n, VkCheckpointDataNV{VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV});
+        get_checkpoints_(queue_, &n, data.data());
+        for (u32 k = 0; k < n && k < 8; ++k) {
+            const u64 at = reinterpret_cast<uintptr_t>(data[k].pCheckpointMarker);
+            if (!at || at > mark_ || mark_ - at >= marks_.size()) continue;
+            const DeviceMark& m = marks_[at % marks_.size()];
+            std::snprintf(b, sizeof b, "; %s %s, %llu before the last recorded: programs 0x%llx 0x%llx, %u x %u x %u",
+                          data[k].stage & VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT ? "begun" : data[k].stage & VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT ? "ended" : "at",
+                          m.compute ? "compute" : "draw", static_cast<unsigned long long>(mark_ - at), static_cast<unsigned long long>(m.program[0]),
+                          static_cast<unsigned long long>(m.program[1]), m.count[0], m.count[1], m.count[2]);
+            out += b;
+        }
+    }
+    return out;
+}
+
 bool Device::Retire(bool wait, std::string& why) {
     Slot& s = slots_[(slot_ + kSlots - flying_) % kSlots];
     VkResult r = f_.vkGetFenceStatus(device_, s.fence);
@@ -665,7 +742,7 @@ bool Device::Retire(bool wait, std::string& why) {
     }
     if (r == VK_SUCCESS) r = f_.vkResetFences(device_, 1, &s.fence);
     if (r == VK_SUCCESS) r = f_.vkResetCommandBuffer(s.cmd, 0);
-    if (r != VK_SUCCESS && lost_.empty()) lost_ = std::string("waiting for the device: ") + ResultName(r);
+    if (r != VK_SUCCESS && lost_.empty()) lost_ = std::string("waiting for the device: ") + ResultName(r) + Fault(r);
     chunks_.free.insert(chunks_.free.end(), s.chunks.begin(), s.chunks.end());
     set_pools_.free.insert(set_pools_.free.end(), s.pools.begin(), s.pools.end());
     s.chunks.clear();
@@ -703,7 +780,7 @@ bool Device::Kick(std::string& why, const Semaphores& sem) {
         r = f_.vkQueueSubmit(queue_, 1, &si, s.fence);
     }
     if (r != VK_SUCCESS) { // nothing will ever signal its fence
-        why = std::string("vkQueueSubmit failed: ") + ResultName(r);
+        why = std::string("vkQueueSubmit failed: ") + ResultName(r) + Fault(r);
         std::string ignored;
         while (flying_ > 1) Retire(true, ignored);
         flying_ = 0;

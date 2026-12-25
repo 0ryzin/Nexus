@@ -107,6 +107,7 @@ bool Request::Parse(const JsonValue& o, Request& r) {
     r.config_file = o.Str("configFile");
     r.user_id = o.Str("userId");
     r.user_name = o.Str("userName");
+    if (const auto* s = o.Find("importSaves")) { r.import_account = s->Str("account"); r.import_device = s->Str("device"); }
     r.user_image = o.Str("userImage");
     r.volume = static_cast<int>(o.Num("volume", 100));
     r.owner_window = static_cast<uintptr_t>(o.Num("ownerWindow"));
@@ -702,6 +703,15 @@ void Session::Run() {
                                                 "\nThe NEXUS Engine is made for it: switch the independent engine off in Settings, NEXUS Engine, and restart NEXUS.");
         };
         if (switch2_) { std::lock_guard<std::mutex> g(m_); notes_ += std::string(notes_.empty() ? "" : "\n") + "Switch 2 game: support for these is being built and is not complete"; }
+        if (program_id_) { // the progress the player has, before the game looks for it
+            const u64 nobody[2] = {}, app = horizon::ApplicationOf(program_id_);
+            for (const std::string& said : {horizon::ImportSave(cfg, app, cfg.user_id, 1, req_.import_account), horizon::ImportSave(cfg, app, nobody, 3, req_.import_device)}) {
+                if (said.empty()) continue;
+                trail_.Add("saves: " + said);
+                std::lock_guard<std::mutex> g(m_);
+                notes_ += (notes_.empty() ? "" : "\n") + said;
+            }
+        }
         const auto started = clock::now();
         // (homebrew has no id, and no record)
         cfg.play_log = play_log ? play_log : (play_log = std::make_shared<horizon::PlayLog>());

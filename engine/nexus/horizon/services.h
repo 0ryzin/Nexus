@@ -152,6 +152,8 @@ struct ConsoleSettings {
 ConsoleSettings ReadConsoleSettings(const std::string& ini, HostConfig& cfg);
 // Packs a language code ("en-US") into the u64 the settings services use (bytes in order, zero padded).
 u64 LanguageCodeValue(const std::string& code);
+// Copies the save of the production engine in `from` (only read) the first time; a save that is here is set aside. What was done, or "".
+std::string ImportSave(const HostConfig& cfg, u64 app, const u64 uid[2], u8 type, const std::string& from);
 // Creates the account save data of a program for a user if missing (am EnsureSaveData); "" or error.
 std::string EnsureAccountSave(const HostConfig& cfg, u64 program_id, const u64 uid[2]);
 // An empty save of a type (1 account, 3 device, 4 temporary, 5 cache) unless it is there already.

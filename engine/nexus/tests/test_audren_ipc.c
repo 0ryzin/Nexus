@@ -189,7 +189,7 @@ int nx_audren_tests(void) {
     const float full = 1.0f;
     serviceDispatchIn(&dev, 7, full, .buffer_attrs = { SfBufferAttr_HipcAutoSelect | SfBufferAttr_In }, .buffers = { { (void*)(uintptr_t)names, 0x100 } });
     nx_write(names, &unknown, sizeof unknown);
-    CHECK(serviceDispatchOut(&dev, 2, vol, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In }, .buffers = { { (void*)(uintptr_t)names, 0x100 } }) == GAP, "an unknown device: a gap");
+    CHECK(serviceDispatchOut(&dev, 2, vol, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In }, .buffers = { { (void*)(uintptr_t)names, 0x100 } }) == 0 && vol == 1.0f, "a name that is no device: full volume (%f)", vol);
 
     // stop: silence and no more events; closing the session ends it
     CHECK(serviceDispatch(&renderer, 6) == 0 && serviceDispatchOut(&renderer, 3, v) == 0 && v == 1, "StopAudioRenderer (%u)", v);

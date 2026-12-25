@@ -35,7 +35,7 @@ or change the default without the user's approval.
 after one rerun: its emulator had not started NEXUS in time; nothing in the app had changed). Next: what the user finds on a PC and a Steam Deck.
 How the packages are made, and what was checked: `docs/stage2/PACKAGING.md`.
 
-**Current test build: 15** (see "What test build 14 showed"). Before it: 14 (`2153392`; see "What test build 13 showed"). Before it: 13 (`4843d7a`; see "What test build 12 showed"; for Final Fantasy Resonance read the "loop:" and "steps:" lines and the function names). Before it: 12 (`9494f9d`; both causes that build 11 showed are fixed: see "What test build 11 showed"). Before it: 11 (`4d58954`, 24 Dec 2026; docs/REGRESSION_HISTORY.md, "What test build 10 showed"). Final Fantasy Resonance: the probable cause of its end
+**Current test build: 16** (see "What test build 15 showed"). Before it: 15 (`667edd8`; see "What test build 14 showed"). Before it: 14 (`2153392`; see "What test build 13 showed"). Before it: 13 (`4843d7a`; see "What test build 12 showed"; for Final Fantasy Resonance read the "loop:" and "steps:" lines and the function names). Before it: 12 (`9494f9d`; both causes that build 11 showed are fixed: see "What test build 11 showed"). Before it: 11 (`4d58954`, 24 Dec 2026; docs/REGRESSION_HISTORY.md, "What test build 10 showed"). Final Fantasy Resonance: the probable cause of its end
 is fixed. Ocarina of Time: the cause is not known; build 11's trail notes the instructions after the heap ("steps:"). After the user's next run read
 `independent/reports/<title>.trail.txt` for both games. The user asked (24 Dec, 21:36) not to be sent builds that do not bring the games further.
 

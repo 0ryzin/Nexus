@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // NEXUS SPIR-V generation (see spirv.h). Original NEXUS code.
 #include "gpu/shader/spirv.h"
+#include "gpu/shader/structure.h"
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -28,7 +30,7 @@ enum SpvOp : u32 {
     OpFUnordLessThanEqual = 189, OpFOrdGreaterThanEqual = 190, OpFUnordGreaterThanEqual = 191, OpShiftRightLogical = 194,
     OpShiftRightArithmetic = 195, OpShiftLeftLogical = 196, OpBitwiseOr = 197, OpBitwiseXor = 198, OpBitwiseAnd = 199,
     OpNot = 200, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249, OpBranchConditional = 250,
-    OpSwitch = 251, OpKill = 252, OpReturn = 253,
+    OpSwitch = 251, OpKill = 252, OpReturn = 253, OpUnreachable = 255,
     OpTypeImage = 25, OpTypeSampledImage = 27, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88,
     OpImageSampleDrefImplicitLod = 89, OpImageSampleDrefExplicitLod = 90, OpImageFetch = 95, OpImageGather = 96,
     OpImageDrefGather = 97, OpImage = 100, OpImageQuerySizeLod = 103, OpImageQuerySize = 104, OpImageQueryLod = 105, OpImageQueryLevels = 106,
@@ -51,6 +53,7 @@ enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment
              ModeDenormPreserve = 4459, ModeDenormFlushToZero = 4460, ModeSignedZeroInfNanPreserve = 4461, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScWorkgroup = 4, ScFunction = 7, ScStorageBuffer = 12,
              DecBlock = 2, DecArrayStride = 6, DecNoContraction = 42, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35, DecIndex = 32, ScPushConstant = 9 };
 enum : u32 { GlslSin = 13, GlslCos = 14, GlslExp2 = 29, GlslRoundEven = 2, GlslTrunc = 3, GlslFloor = 8, GlslCeil = 9, GlslFindSMsb = 74, GlslFindUMsb = 75, GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80, GlslInterpolateAtCentroid = 76, GlslInterpolateAtOffset = 78, CapInterpolationFunction = 52, CapTransformFeedback = 53, ModeXfb = 11, DecXfbBuffer = 36, DecXfbStride = 37 };
+constexpr u32 kMostTurns = 1u << 16, kMostTurnsCompute = 1u << 20;
 constexpr u32 kExitPc = 0xFFFFFFFFu, kKillPc = 0xFFFFFFFEu;
 
 class Module {
@@ -189,6 +192,7 @@ public:
         m.Put(b, OpLabel, {entry});
         pc_var_ = m.Id();
         m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), pc_var_, ScFunction});
+        if (HasLoop(p_)) { turns_ = m.Id(); m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), turns_, ScFunction}); }
         for (u32 k = 0; k < ir::kRegisters; ++k)
             if (p_.regs_used[k]) { reg_var_[k] = m.Id(); m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), reg_var_[k], ScFunction}); }
         for (u32 k = 0; k < ir::kPredicates; ++k)
@@ -245,8 +249,15 @@ public:
             m.Put(b, OpStore, {local_var_, z});
         }
         m.Put(b, OpStore, {pc_var_, m.ConstU(0)});
+        if (turns_) {
+            m.Put(b, OpStore, {turns_, m.ConstU(0)});
+        }
+        const std::vector<ShapeEvent> shape = structured_ ? Structure(p_) : std::vector<ShapeEvent>{};
+        if (!shape.empty()) {
+            if (!Shaped(shape, r.error)) return r;
+        } else {
+        // a table of blocks: loop header and dispatch
         m.Put(b, OpBranch, {header});
-        // loop header and dispatch
         m.Put(b, OpLabel, {header});
         m.Put(b, OpLoopMerge, {merge, cont, 0});
         m.Put(b, OpBranch, {dispatch});
@@ -260,7 +271,7 @@ public:
         for (u32 k = 0; k < p_.blocks.size(); ++k) { b.push_back(k); b.push_back(labels[k]); }
         for (u32 k = 0; k < p_.blocks.size(); ++k) {
             m.Put(b, OpLabel, {labels[k]});
-            if (!Block(p_.blocks[k], r.error)) return r;
+            if (!Block(p_.blocks[k], r.error) || !NextBlock(p_.blocks[k], r.error)) return r;
             m.Put(b, OpBranch, {sel_merge});
         }
         m.Put(b, OpLabel, {def});
@@ -269,15 +280,16 @@ public:
         m.Put(b, OpLabel, {sel_merge});
         m.Put(b, OpBranch, {cont});
         m.Put(b, OpLabel, {cont});
-        const u32 pc2 = m.Id(), done = m.Id();
+        const u32 pc2 = m.Id();
+        u32 done = m.Id();
         m.Put(b, OpLoad, {u32t, pc2, pc_var_});
         m.Put(b, OpUGreaterThanEqual, {boolt, done, pc2, m.ConstU(kKillPc)});
+        if (turns_) done = Op(OpLogicalOr, boolt, {done, TooManyTurns()});
         m.Put(b, OpBranchConditional, {done, merge, header});
         m.Put(b, OpLabel, {merge});
-        if (stage_ == SpirvStage::TestCompute) StoreState();
-        if (stage_ == SpirvStage::Fragment) FragmentEpilogue();
-        if (stage_ == SpirvStage::Vertex || stage_ == SpirvStage::TessEval) { RegisterPointSize(); FinishPosition(); }
-        m.Put(b, OpReturn, {});
+        End();
+        }
+        if (shape.empty()) m.Put(b, OpReturn, {});
         m.Put(b, OpFunctionEnd, {});
         if (translate_fn_) EmitTranslateFunction();
 
@@ -1273,6 +1285,120 @@ public:
             m.Put(m.body, OpStore, {at, iface_.clip_z == StageInterface::kClipNear ? c[2] : Op(iface_.clip_z == StageInterface::kClipFar ? OpFSub : OpFAdd, m.F32(), {c[3], c[2]})});
         }
     }
+    // What a program does last, after either way of leaving it (pc_var_ tells which).
+    void End() {
+        if (stage_ == SpirvStage::TestCompute) StoreState();
+        if (stage_ == SpirvStage::Fragment) FragmentEpilogue();
+        if (stage_ == SpirvStage::Vertex || stage_ == SpirvStage::TessEval) { RegisterPointSize(); FinishPosition(); }
+    }
+    // A loop that never ends stops the graphics card, and with it every program on the computer. It happens when a program
+    // reads what a program left out should have written. No program for this console takes this many turns.
+    u32 TooManyTurns() {
+        Module& m = m_;
+        const u32 turns = Op(OpIAdd, m.U32(), {Op(OpLoad, m.U32(), {turns_}), m.ConstU(1)});
+        m.Put(m.body, OpStore, {turns_, turns});
+        return Op(OpUGreaterThanEqual, m.Bool(), {turns, m.ConstU(stage_ == SpirvStage::Compute || stage_ == SpirvStage::TestCompute ? kMostTurnsCompute : kMostTurns)});
+    }
+    // The program as loops and selections (structure.h).
+    bool Shaped(const std::vector<ShapeEvent>& shape, std::string& error) {
+        Module& m = m_;
+        std::vector<u32>& b = m.body;
+        struct Open { u32 merge = 0, cont = 0, other = 0, cases = 0; std::vector<u32> labels; };
+        std::vector<Open> loops, selections;
+        bool open = true; // whether the block being written has not ended yet
+        auto label = [&](u32 id) { m.Put(b, OpLabel, {id}); open = true; };
+        auto go = [&](u32 to) { if (open) m.Put(b, OpBranch, {to}); open = false; };
+        auto leave = [&](u32 pc) {
+            m.Put(b, OpStore, {pc_var_, m.ConstU(pc)});
+            End();
+            m.Put(b, OpReturn, {});
+            open = false;
+        };
+        auto after = [&](u32 id, bool reached) {
+            label(id);
+            if (!reached) { m.Put(b, OpUnreachable, {}); open = false; }
+        };
+        for (size_t e = 0; e < shape.size(); ++e) {
+            const ShapeEvent& ev = shape[e];
+            switch (ev.kind) {
+            case ShapeEvent::Code:
+                if (!Block(p_.blocks[ev.at], error)) return false;
+                break;
+            case ShapeEvent::If: {
+                Open s;
+                const u32 then = m.Id();
+                s.merge = m.Id();
+                s.other = m.Id();
+                m.Put(b, OpSelectionMerge, {s.merge, 0});
+                m.Put(b, OpBranchConditional, {val_.at(p_.blocks[ev.at].cond), then, s.other});
+                selections.push_back(s);
+                label(then);
+                break;
+            }
+            case ShapeEvent::Else: go(selections.back().merge); label(selections.back().other); break;
+            case ShapeEvent::EndIf: case ShapeEvent::EndSwitch: {
+                const u32 merge = selections.back().merge;
+                go(merge);
+                selections.pop_back();
+                after(merge, ev.at != 0);
+                break;
+            }
+            case ShapeEvent::Switch: {
+                Open s;
+                s.merge = m.Id();
+                std::vector<u32> table;
+                u32 other = s.merge; // (one of the cases always has the other values)
+                u32 depth = 0;
+                for (size_t k = e + 1;; ++k) { // the cases of this switch
+                    if (shape[k].kind == ShapeEvent::Switch) ++depth;
+                    if (shape[k].kind == ShapeEvent::EndSwitch && depth-- == 0) break;
+                    if (shape[k].kind != ShapeEvent::Case || depth) continue;
+                    s.labels.push_back(m.Id());
+                    if (shape[k].other) other = s.labels.back();
+                    for (u32 v : shape[k].values) { table.push_back(v); table.push_back(s.labels.back()); }
+                }
+                m.Put(b, OpSelectionMerge, {s.merge, 0});
+                b.push_back((3 + static_cast<u32>(table.size())) << 16 | OpSwitch);
+                b.push_back(val_.at(p_.blocks[ev.at].cond));
+                b.push_back(other);
+                b.insert(b.end(), table.begin(), table.end());
+                selections.push_back(s);
+                open = false;
+                break;
+            }
+            case ShapeEvent::Case: go(selections.back().merge); label(selections.back().labels[selections.back().cases++]); break;
+            case ShapeEvent::Loop: {
+                Open l;
+                const u32 header = m.Id(), body = m.Id();
+                l.merge = m.Id();
+                l.cont = m.Id();
+                l.other = header;
+                go(header);
+                label(header);
+                m.Put(b, OpLoopMerge, {l.merge, l.cont, 0});
+                go(body);
+                label(body);
+                loops.push_back(l);
+                break;
+            }
+            case ShapeEvent::EndLoop: {
+                const Open l = loops.back();
+                loops.pop_back();
+                go(l.cont);
+                label(l.cont);
+                m.Put(b, OpBranchConditional, {TooManyTurns(), l.merge, l.other});
+                label(l.merge);
+                if (!ev.at) leave(kExitPc); // (only after too many turns)
+                break;
+            }
+            case ShapeEvent::Break: go(loops.back().merge); break;
+            case ShapeEvent::Continue: go(loops.back().cont); break;
+            case ShapeEvent::Exit: leave(kExitPc); break;
+            case ShapeEvent::Kill: leave(kKillPc); break;
+            }
+        }
+        return true;
+    }
     void FragmentEpilogue() {
         Module& m = m_;
         std::vector<u32>& b = m.body;
@@ -1367,7 +1493,8 @@ private:
     bool viewport_index_layer_ = false, register_point_size_ = false;
     u32 guard_tmp_ = 0, cas_tmp_ = 0;
     u32 local_var_ = 0, local_words_ = 0, local_id_ = 0, group_id_ = 0, front_facing_ = 0, primitive_id_ = 0, gs_position_ = 0, invocation_id_ = 0, layer_ = 0, viewport_ = 0, point_coord_ = 0, sample_id_ = 0, coverage_in_ = 0;
-    u32 glsl_ = 0, state_var_ = 0, pc_var_ = 0;
+    u32 glsl_ = 0, state_var_ = 0, pc_var_ = 0, turns_ = 0;
+    const bool structured_ = [] { const char* e = std::getenv("NEXUS_SHADER_TABLE"); return !(e && *e == '1'); }(); // (for comparisons: the table of blocks for every program)
     std::map<u32, u32> reg_var_, pred_var_, cbuf_var_;
     std::set<u32> decorated_;
     std::unordered_map<u32, u32> block_index_;
@@ -1551,7 +1678,7 @@ private:
         return Op(OpSelect, ut, {Op(OpULessThan, m.Bool(), {addr, m.ConstU(0x10000)}), w, m.ConstU(0)});
     }
 
-    bool Block(const ir::Block& blk, std::string& error) {
+    bool Block(const ir::Block& blk, std::string&) {
         Module& m = m_;
         const u32 ut = m.U32(), ft = m.F32(), bt = m.Bool();
         for (u32 id : blk.code) {
@@ -1776,7 +1903,12 @@ private:
             }
             if (v) val_[id] = v;
         }
-        // the next block index
+        return true;
+    }
+    // Leaves the index of the next block in pc_var_.
+    bool NextBlock(const ir::Block& blk, std::string& error) {
+        Module& m = m_;
+        const u32 ut = m.U32();
         auto index = [&](u32 offset, u32& out) {
             auto it = block_index_.find(offset);
             if (it == block_index_.end()) { error = "no block at offset " + std::to_string(offset); return false; }
@@ -1842,7 +1974,7 @@ std::string CheckSpirvStructure(const std::vector<u32>& w) {
     // opcodes whose result id is operand 0 (types, labels, ext import, decoration-free globals) or operand 1
     static const std::set<u32> result_first = {OpExtInstImport, OpTypeVoid, OpTypeBool, OpTypeInt, OpTypeFloat, OpTypeVector,
                                                OpTypeArray, OpTypeRuntimeArray, OpTypeStruct, OpTypePointer, OpTypeFunction, OpLabel, OpTypeImage, OpTypeSampledImage};
-    static const std::set<u32> no_result = {OpDebugName, OpExtension, OpKill, OpEmitVertex, OpEndPrimitive, OpControlBarrier, OpMemoryBarrier, OpReturnValue, OpMemoryModel, OpEntryPoint, OpExecutionMode, OpCapability, OpFunctionEnd, OpStore,
+    static const std::set<u32> no_result = {OpDebugName, OpExtension, OpKill, OpUnreachable, OpEmitVertex, OpEndPrimitive, OpControlBarrier, OpMemoryBarrier, OpReturnValue, OpMemoryModel, OpEntryPoint, OpExecutionMode, OpCapability, OpFunctionEnd, OpStore,
                                             OpDecorate, OpMemberDecorate, OpLoopMerge, OpSelectionMerge, OpBranch,
                                             OpBranchConditional, OpSwitch, OpReturn};
     // what is looked up at every word: by number (the opcodes used here are all below)

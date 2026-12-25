@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // NEXUS shader cache (see cache.h). Original NEXUS code.
 #include "gpu/shader/cache.h"
+#include "shader_version.h"
 #include "gpu/shader/ampere.h"
 #include "common/quick_hash.h"
 
@@ -20,6 +21,8 @@
 #include "gpu/shader/translate.h"
 
 namespace nexus::gpu::shader {
+
+const u32 kShaderCompilerVersion = NEXUS_SHADER_SOURCE;
 
 namespace {
 

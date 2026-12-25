@@ -1259,6 +1259,19 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 15 showed** (25 Dec 2026). *Final Fantasy Resonance* shows pictures and gets to its brightness page (846 pictures, 53 s); then the graphics card was lost
+  (`VK_ERROR_DEVICE_LOST`), which ends the game. The report named instructions as refused that build 15 can translate: **the shaders came from the file that test build 12 to 14 had
+  saved.** The file is void when the compiler's version number changes, and nobody had raised the number since 23 December, so none of the shader fixes of builds 13 to 15, nor of the
+  wrong instructions found by comparison, reached this game. **Fixed for good:** the version is now a hash of the compiler's source, made at every build (`cmake/shader_version.cmake`).
+  **The probable cause of the lost card** is a loop that never ended because a compute program that prepares its data was among the refused ones; not proven. A loop now ends after 65,536
+  turns (compute: 1,048,576), and if the card is lost again the report says what the driver knows (`VK_EXT_device_fault`) and which draws had begun and ended
+  (`VK_NV_device_diagnostic_checkpoints`). *Ocarina of Time* gets through its sound start and into loading its data; it asks for the volume of a device with an empty name, which NEXUS took for
+  something missing (Lichii: `audio_device.cpp`, full volume). **Fixed** (`horizon/audren.cpp`, `test_audren_ipc.c`). **Not yet run with the games.**
+- **Shader programs as loops and selections** (25 Dec 2026). Every program was one loop around a table of its blocks, which compilers of graphics cards handle badly (18 ms for a picture of 33 draws in
+  *Final Fantasy Resonance* on an RTX 4060; what part of it this was is not measured). `gpu/shader/structure.cpp` writes them as a person would; the table stays for the graphs without such a shape.
+  **Tests:** `shader_structure` walks 6,000 random graphs both ways; 600 modules pass `spirv-val`; all renderer tests pass both ways (`NEXUS_SHADER_TABLE=1`).
+- **The user's saves on the independent engine** (25 Dec 2026). It has its own saves by design, so *Final Fantasy Resonance* did not find the user's. The save of the NEXUS Engine is now copied once,
+  at the game's first start here; the original is only read, and a save that is here already is moved to `independent/save/set aside`, not deleted (`horizon/save_import.cpp`, `save_import`).
 - **What test build 14 showed** (25 Dec 2026). *Final Fantasy Resonance* got past the motion sensor and stopped in the graphics commands: the data of one method went on in the next
   entry of the command list, which NEXUS took for a damaged list on the first Switch. It goes on there now (`gpu/command_processor.cpp`; `gpu_cp`). Its refused programs used LDG with size 7 and
   condition codes of FSET, and textures whose handles are chosen or computed; a depth texture was read as an integer (`SampledType`). *Ocarina of Time* stopped at the audio

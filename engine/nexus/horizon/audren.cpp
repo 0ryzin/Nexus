@@ -113,7 +113,7 @@ std::shared_ptr<kernel::ServiceObject> MakeAudioDevice(std::shared_ptr<Devices> 
             std::string name;
             float v = 0;
             if (!c.In(0, v)) return c.Gap("SetAudioDeviceOutputVolume without its volume");
-            if (!device(c, autosel, i, name)) return c.Gap("SetAudioDeviceOutputVolume of device \"" + name + "\"");
+            if (!device(c, autosel, i, name)) return kReplied; // a name that is no device: nothing to set
             std::lock_guard<std::mutex> l(d->m);
             d->volume[i] = std::clamp(v, 0.0f, 1.0f);
             d->Apply();
@@ -124,7 +124,8 @@ std::shared_ptr<kernel::ServiceObject> MakeAudioDevice(std::shared_ptr<Devices> 
         return [=](CmifContext& c) {
             size_t i = 0;
             std::string name;
-            if (!device(c, autosel, i, name)) return c.Gap("GetAudioDeviceOutputVolume of device \"" + name + "\"");
+            // a name that is no device is at full volume (Ocarina of Time asks for the empty name; Lichii: audio_device.cpp)
+            if (!device(c, autosel, i, name)) { c.Out<float>(1.0f); return kReplied; }
             std::lock_guard<std::mutex> l(d->m);
             c.Out<float>(d->volume[i]);
             return kReplied;

@@ -7,10 +7,9 @@
 // shaderDenormPreserveFloat32 and shaderSignedZeroInfNanPreserveFloat32 (Vulkan 1.2 float
 // controls). lavapipe was found to flush denormals without it, and cannot preserve them at all:
 // DenormMode::Flush asks for flushing explicitly (DenormFlushToZero) on such devices, so the
-// behaviour is defined, and the IR interpreter has the same mode for comparisons. Control flow is a dispatch loop: a `switch` over the block
-// index inside one loop, which is valid structured control flow for any graph the control-flow
-// analysis accepts. A structuriser that turns it into ordinary loops and selections is a later
-// optimisation.
+// behaviour is defined, and the IR interpreter has the same mode for comparisons. Control flow is written as
+// loops and selections (structure.h); a graph without such a shape as a `switch` over the block index
+// inside one loop, which is valid for any graph.
 //
 // Semantics that SPIR-V leaves looser than the IR are made exact: negate and absolute value
 // operate on the sign bit, shifts by 32 or more give 0 (arithmetic: the sign), saturation maps

@@ -94,8 +94,9 @@ emulated time.
 - It **reads** the user's keys, firmware (fonts) and Miis.
 - It **never writes** to the production engine's NAND, saves, settings or shader caches. The
   test `engine_abi` checks that a session creates `independent/save` and no `nand`.
-- Saves made with one engine are not seen by the other. Copying saves between them is not
-  offered yet.
+- The first time a game starts here, the user's save from the production engine is copied in (`importSaves` in the start
+  request, `horizon/save_import.cpp`). The production engine's save is only read; a save that is here already is moved to
+  `independent/save/set aside`. After that the two engines' saves go their own ways; nothing is copied back.
 
 ## In the application
 

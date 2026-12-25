@@ -200,6 +200,9 @@ type EngineRequest struct {
 	// saves there, and games see the name
 	UserID   string `json:"userId,omitempty"`
 	UserName string `json:"userName,omitempty"`
+	// ImportSaves (independent engine): this game's "account" and "device" save folders, copied into that
+	// engine's own saves the first time the game starts there; the folders are only read
+	ImportSaves map[string]string `json:"importSaves,omitempty"`
 	// UserImage: their picture as the console keeps it, a JPEG of 256x256 pixels (consoleavatar.go)
 	UserImage string `json:"userImage,omitempty"`
 	// KeepGoing (independent engine): past what the engine does not have, each told once (Missing)

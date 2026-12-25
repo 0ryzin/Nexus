@@ -1366,6 +1366,7 @@ private:
         iface.global_table_binding = 18 + 32;
         iface.image_binding = 18 + 32 + 1;
         call.regs = regs_.data();
+        call.program_address = program;
         call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, code->code, iface, code->hash);
         if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
         // integer textures are sampled with integer types: compiled again with their handles (as for draws)

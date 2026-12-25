@@ -597,6 +597,5 @@ reference to test NEXUS's decoder against.
 ## Next
 
 Step E (the Vulkan renderer) consumes these shaders. Compiler work that remains is driven by
-what games and step E need: the refusals above (surfaces and compute first), a structuriser in
-place of the dispatch loop (performance, measured on GPUs), and hardware confirmation of the
+what games and step E need: the refusals above (surfaces and compute first), and hardware confirmation of the
 chosen semantics.

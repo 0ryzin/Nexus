@@ -68,6 +68,7 @@ struct ClearCall {
 // registers (texture pools, bindless texture slot).
 struct ComputeCall {
     std::shared_ptr<const shader::CompiledShader> shader;
+    u64 program_address = 0;
     u32 grid[3] = {1, 1, 1};
     std::array<ConstantBufferBinding, 18> cbufs{}; // slots 0..7 from the QMD; the rest not bound
     const u32* regs = nullptr;
