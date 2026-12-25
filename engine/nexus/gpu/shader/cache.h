@@ -69,6 +69,10 @@ struct CompiledShader {
     u64 cache_key = 0; // ShaderCache::Key of it (0: not from a cache)
 };
 
+// What a shader is made of, for a report: its size, loops, barriers, memory and images, and how often it has which
+// instruction. Nothing of its code.
+std::string Describe(const CompiledShader& s);
+
 // Sets flat_inputs, from the header's interpolation modes and iface.flat_colors.
 void NoteFlatInputs(CompiledShader& ps);
 
@@ -93,7 +97,9 @@ public:
     std::shared_ptr<const CompiledShader> Get(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, u64 code_hash = 0); // code_hash: HashCode(guest), if known
     static u64 HashCode(const std::vector<u8>& guest);
     // From now on the shader with this key (CompiledShader::cache_key) is given as a refused one: the graphics card was lost in it.
-    void Suspect(u64 key);
+    // `key` was made by the compiler of `version`; `why` is what was known then.
+    void Suspect(u64 key, u32 version, const std::string& why);
+    u32 version() const { return config_.compiler_version; }
 
     // The one entry with this key; null if there is none, or more than one.
     std::shared_ptr<const CompiledShader> Find(u64 key) const {
@@ -116,7 +122,9 @@ public:
 
 private:
     std::shared_ptr<const CompiledShader> Find(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, u64 code_hash);
-    std::map<u64, std::shared_ptr<const CompiledShader>> suspects_; // filled before the game starts
+    struct Suspected { u64 key; u32 version; std::string why; };
+    std::vector<Suspected> suspects_; // filled before the game starts
+    std::map<u64, std::shared_ptr<const CompiledShader>> judged_; // by this build's key: the refused one, or null
     CacheConfig config_;
     mutable std::mutex lock_;
     static u64 Quick(SpirvStage stage, u64 code_hash, const StageInterface& iface); // of this run only: Key is what the file has

@@ -1368,12 +1368,17 @@ private:
         call.regs = regs_.data();
         call.program_address = program;
         call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, code->code, iface, code->hash);
-        if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
+        // (how large the first launch was, for the report: later ones say the same words, which are told once)
+        const auto refused = [&] {
+            const std::string& size = sizes_.try_emplace(program, std::to_string(call.grid[0]) + "x" + std::to_string(call.grid[1]) + "x" + std::to_string(call.grid[2])).first->second;
+            return c.Gap("compute launch: program at " + Hex(program) + " (" + size + " blocks): " + call.shader->error);
+        };
+        if (!call.shader->Ok()) return refused();
         // integer textures are sampled with integer types: compiled again with their handles (as for draws)
         TextureTypes(c.gpu, iface, *call.shader, regs_.data(), call.cbufs.data(), c.as, call.sampler_via_header);
         if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty() || !iface.texture_compare.empty() || !iface.image_shape.empty()) {
             call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, code->code, iface, code->hash);
-            if (!call.shader->Ok()) return c.Gap("compute launch: program at " + Hex(program) + ": " + call.shader->error);
+            if (!call.shader->Ok()) return refused();
         }
         if (std::string e = Told(c.gpu, c.gpu.renderer->Dispatch(call, c.as)); !e.empty()) return c.Gap("compute launch: " + e);
         return Exec::Done;
@@ -1426,6 +1431,7 @@ private:
     }
 
     InlineToMemory i2m_;
+    std::map<u64, std::string> sizes_; // of refused programs
 };
 
 // ---------------- FERMI_TWOD_A (0x902D) ----------------

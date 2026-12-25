@@ -90,6 +90,8 @@ private:
     void Shortcuts(const input::HostInput& in);
     void Stage(const char* what, u32 done = 0, u32 total = 0);
     Trail trail_;
+    void KeepReport();
+    bool kept_report_ = false;
     std::string ReportPath(const char* ending) const; // independent/reports/<title id><ending>
     void Missing(std::string_view what); // from the kernel's thread
     void SaveShot(const std::vector<u8>& rgba, u32 width, u32 height);

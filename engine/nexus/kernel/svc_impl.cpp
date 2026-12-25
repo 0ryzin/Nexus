@@ -315,7 +315,16 @@ struct SvcImpl {
         const i32 value = static_cast<i32>(c.W(2));
         const i64 timeout = c.S64(3);
         Process& p = P(c);
-        if (addr & 3) return Done(c, result::InvalidAddress);
+        if (addr & (type == 3 ? 7 : 3)) return Done(c, result::InvalidAddress);
+        if (type == 3) { // WaitIfEqual64 (Switch 2): the value is the whole register (Lichii: k_address_arbiter.cpp)
+            u64 now = 0;
+            if (p.memory->Read(addr, &now, 8, Access::Read) != MemFault::None) return Done(c, result::InvalidCurrentMemory);
+            if (now != c.X(2)) return Done(c, result::InvalidState);
+            if (timeout == 0) return Done(c, result::TimedOut);
+            T(c).wait.address = addr;
+            k.Block(T(c), WaitKind::Address, timeout);
+            return SvcStatus::Blocked;
+        }
         u32 cur = 0;
         // (DecrementAndWaitIfLessThan changes the word in the step that compares it)
         const auto decrement = [&](u32 v, u32& to) { to = v - 1; return type == 1 && timeout != 0 && static_cast<i32>(v) < value; };
@@ -966,6 +975,10 @@ void RegisterSvcs(Kernel& k, SvcTable& t) {
     reg(0x80, &SvcImpl::SetGpuMemoryAttribute);
     reg(0x05, &SvcImpl::UnmapMemory);
     reg(0x06, &SvcImpl::QueryMemory);
+    // caches: every core and the graphics card see memory as it is, so there is nothing to write back
+    const auto flushed = [](SvcCall& c) { c.SetResult(result::Success); return SvcStatus::Done; };
+    t.Register(0x2A, flushed);
+    t.Register(0x2B, flushed);
     t.Register(0x07, [](SvcCall&) { return SvcStatus::ExitProcess; });
     reg(0x08, &SvcImpl::CreateThread);
     reg(0x09, &SvcImpl::StartThread);

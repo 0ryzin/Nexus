@@ -1259,6 +1259,13 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 17 showed** (25 Dec 2026). *Final Fantasy Resonance*, first start: the graphics card is lost as before, and the compute program at work is noted. Second start: that program is left out, **the game goes on
+  and plays its opening film**, for about a second. Then it ended itself ("GPU interrupt wait returned FAILED"): the film player opens `/dev/nvhost-ctrl` a second time and takes event slot 0 or 1, and NEXUS had one set of slots for
+  all open files, so it took the slot in which the graphics library waited (EVENT_REGISTER answered Busy 14 times, then EVENT_WAIT_ASYNC BadParameter). **Fixed:** each open file has its own slots (`horizon/nvdrv.cpp`; `test_nv.c`).
+  *Ocarina of Time* loads its data to the end (20 s), opens its window and hands over its first picture, then uses a wait of the Switch 2's kernel that compares 64 bits (arbitration type 3; Lichii: WaitIfEqual64). **Fixed**
+  (`kernel/svc_impl.cpp`; two checks in `guest_nx2`). **Not yet run with the games.**
+  **Still open: why that compute program loses the card.** The faster access to buffers of build 17 did not change it, so time alone is not the cause that was supposed. The note about it is kept in later builds, with what the
+  driver said, and the report names the program's size, loops, memory, images and instructions. The report of the start before is kept as well ("….before.txt"): the second start had taken it away.
 - **What test build 16 showed** (25 Dec 2026). *Final Fantasy Resonance*: no shader is refused any more (89 programs, 57 pipelines), and the graphics card is lost again, 41 s after
   the start, when the scene after the brightness page has been loaded; the waits before it are those of Windows' limit of 2 s. What the driver said was not in the report: the text went to the first place that noticed.
   **Probable cause, not proven:** time. Each word a shader read or wrote through a pointer searched the table of all buffers (a binary search, about 20 reads for a table of some hundred), and storage images go the same way.

@@ -180,6 +180,18 @@ int main(int argc, char** argv) {
               "inputs and constant buffers persisted");
         std::remove(file.c_str());
     }
+    { // a shader in which the graphics card was lost is left out, and named, by later builds as well
+        ShaderCache c(cfg);
+        CacheConfig before = cfg;
+        before.compiler_version ^= 0x1234;
+        const StageInterface vi{};
+        c.Suspect(ShaderCache::Key(before, SpirvStage::Vertex, shader_programs::Vertex(), vi), before.compiler_version, "a write of address 0");
+        for (int k = 0; k < 2; ++k) {
+            const auto v = c.Get(SpirvStage::Vertex, shader_programs::Vertex(), vi);
+            CHECK(!v->Ok() && v->error.find("a write of address 0") != std::string::npos && v->error.find("0 loops") != std::string::npos, "the suspect: %s", v->error.c_str());
+        }
+        CHECK(c.Get(SpirvStage::Fragment, shader_programs::PixelFrontFace(), StageInterface{})->Ok(), "another shader");
+    }
     { // the registers live at exit include the depth output (regression: the optimiser could drop
       // the depth write in CompileGraphics, 16 Dec 2026)
         ir::Program p;

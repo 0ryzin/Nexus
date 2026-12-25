@@ -305,16 +305,54 @@ void NoteFlatInputs(CompiledShader& ps) {
     ps.flat_inputs = false;
 }
 
-void ShaderCache::Suspect(u64 key) {
-    auto s = std::make_shared<CompiledShader>();
-    s->error = "left out, because the graphics card stopped in it the last time";
-    s->cache_key = key;
-    suspects_[key] = s;
+std::string Describe(const CompiledShader& s) {
+    u32 loops = 0, choices = 0, barriers = 0, atomics = 0;
+    for (size_t k = 5; k < s.spirv.size() && s.spirv[k] >> 16; k += s.spirv[k] >> 16) {
+        const u32 op = s.spirv[k] & 0xFFFF;
+        loops += op == 246;    // OpLoopMerge
+        choices += op == 247;  // OpSelectionMerge
+        barriers += op == 224; // OpControlBarrier
+        atomics += op >= 227 && op <= 242;
+    }
+    std::string out = std::to_string(s.guest.size()) + " bytes, " + std::to_string(loops) + " loops, " + std::to_string(choices) + " selections, " + std::to_string(barriers) + " barriers, " + std::to_string(atomics) + " atomics, " +
+                      std::to_string(s.textures.size()) + " textures, " + std::to_string(s.images.size()) + " images (";
+    for (const ir::ImageUse& i : s.images) out += std::string(i.query ? "size of " : "") + (i.buffer ? "buffer" : i.dim == ir::TexDim::D3 ? "3D" : i.dim == ir::TexDim::D1 ? "1D" : "2D") + (i.array ? " array" : "") + (i.typed ? " typed " : " raw ");
+    out += "), " + std::to_string(s.global_bases.size()) + " buffers" + (s.global_writes ? " (writes)" : "") + (s.uses_vote ? ", vote" : "") + (s.uses_shuffle ? ", shuffle" : "") + (s.uses_lanes ? ", lanes" : "") + ", local " + std::to_string(s.local_bytes);
+    if (s.stage != SpirvStage::Compute) return out;
+    out += ", shared " + std::to_string(s.iface.compute_shared_bytes) + ", block " + std::to_string(s.iface.compute_block[0]) + "x" + std::to_string(s.iface.compute_block[1]) + "x" + std::to_string(s.iface.compute_block[2]);
+    if (s.iface.ampere) return out;
+    std::map<std::string, u32> names;
+    for (size_t at = 8; at + 8 <= s.guest.size(); at += 8) {
+        if (at % 32 == 0) continue; // (scheduling)
+        u64 raw = 0;
+        std::memcpy(&raw, s.guest.data() + at, 8);
+        ++names[OpName(Decode(raw).op)];
+    }
+    out += ":";
+    for (const auto& [name, n] : names) out += " " + name + " " + std::to_string(n);
+    return out;
 }
+
+void ShaderCache::Suspect(u64 key, u32 version, const std::string& why) { suspects_.push_back({key, version, why}); }
+
 std::shared_ptr<const CompiledShader> ShaderCache::Get(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, u64 code_hash) {
     auto found = Find(stage, guest, iface, code_hash);
-    if (!suspects_.empty()) if (const auto it = suspects_.find(found->cache_key); it != suspects_.end()) return it->second;
-    return found;
+    if (suspects_.empty() || !found->Ok()) return found;
+    std::lock_guard<std::mutex> l(lock_);
+    const auto [it, first] = judged_.try_emplace(found->cache_key);
+    if (first)
+        for (const Suspected& s : suspects_) {
+            CacheConfig then = config_;
+            then.compiler_version = s.version;
+            if ((s.version == config_.compiler_version ? found->cache_key : Key(then, stage, guest, iface)) != s.key) continue;
+            auto refused = std::make_shared<CompiledShader>();
+            refused->stage = stage;
+            refused->error = "left out, because the graphics card stopped in it before (" + (s.why.empty() ? std::string("nothing more is known") : s.why) + "). It has " + Describe(*found);
+            refused->cache_key = found->cache_key;
+            it->second = refused;
+            break;
+        }
+    return it->second ? it->second : found;
 }
 std::shared_ptr<const CompiledShader> ShaderCache::Find(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, u64 code_hash) {
     const u64 quick = Quick(stage, code_hash ? code_hash : HashCode(guest), iface);

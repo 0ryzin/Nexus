@@ -712,8 +712,6 @@ std::string Device::Fault(VkResult r) {
         u64 ended = 0;
         for (const VkCheckpointDataNV& d : data)
             if (d.stage & VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT) ended = std::max<u64>(ended, reinterpret_cast<uintptr_t>(d.pCheckpointMarker));
-        // all before that mark is done, so the draw or launch right after it is the oldest one still at work
-        if (ended && ended <= mark_ && mark_ - ended < marks_.size() && on_suspect) on_suspect(marks_[ended % marks_.size()].key);
         for (u32 k = 0; k < n && k < 8; ++k) {
             const u64 at = reinterpret_cast<uintptr_t>(data[k].pCheckpointMarker);
             if (!at || at > mark_ || mark_ - at >= marks_.size()) continue;
@@ -724,6 +722,8 @@ std::string Device::Fault(VkResult r) {
                           static_cast<unsigned long long>(m.program[1]), m.count[0], m.count[1], m.count[2]);
             out += b;
         }
+        // all before that mark is done, so the draw or launch right after it is the oldest one still at work
+        if (ended && ended <= mark_ && mark_ - ended < marks_.size() && on_suspect) on_suspect(marks_[ended % marks_.size()].key, out);
     }
     return out;
 }

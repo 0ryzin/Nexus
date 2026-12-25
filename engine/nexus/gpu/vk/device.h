@@ -111,7 +111,7 @@ public:
     const FeedbackFunctions& feedback() const { return feedback_; }
     // For the report when the device is lost: what the driver says, and where it was by then (NVIDIA).
     std::string Fault(VkResult r);
-    std::function<void(u64 key)> on_suspect; // the shader that was at work when the device was lost
+    std::function<void(u64 key, const std::string& what)> on_suspect; // the shader that was at work when the device was lost
     void Mark(VkCommandBuffer cmd, const DeviceMark& m);
     PFN_vkCmdSetDiscardRectangleEXT set_discard_rectangles() const { return discard_rectangles_; } // (max_discard_rectangles > 0)
     VkDevice device() const { return device_; }

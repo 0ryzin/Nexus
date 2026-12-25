@@ -6,6 +6,8 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 
 ## Unreleased (after the 0.9.14 packages)
 
+- **Films and the picture no longer take each other's place in line on NEXUS's own engine** (*Final Fantasy Resonance* ended itself a second into its opening film), and a wait
+  that Switch 2 games use is there (*Ocarina of Time*). Not yet tried again with the games.
 - **Shaders reach the console's memory with far fewer steps on NEXUS's own engine**, and large computations go to the graphics card one by one. *Final Fantasy Resonance* probably lost the graphics
   card because of it (not yet tried again).
 - **If the graphics card stops in a shader**, NEXUS's own engine leaves that shader out at the next start and says so in the report.

@@ -445,6 +445,15 @@ std::string Session::ReportPath(const char* ending) const {
     return S(dir / P((program_id_ ? title : S(P(req_.game).stem())) + ending)); // (homebrew has no id)
 }
 
+// The report and trail of the session before stay as "….before.txt" and "….before.trail.txt": a second try must not
+// take away what the first one showed.
+void Session::KeepReport() {
+    if (kept_report_ || !program_id_) return;
+    kept_report_ = true;
+    std::error_code ec;
+    for (const char* ending : {".txt", ".trail.txt"}) std::filesystem::rename(P(ReportPath(ending)), P(ReportPath((std::string(".before") + ending).c_str())), ec);
+}
+
 // Kept for the status and written to independent/reports/<title id>.txt in NEXUS's data: one line each, the last
 // session's only. Names of commands and formats, nothing of the game's own data.
 void Session::Missing(std::string_view what) {
@@ -454,6 +463,7 @@ void Session::Missing(std::string_view what) {
         missing_.emplace_back(what);
         all = missing_;
     }
+    KeepReport();
     std::ofstream f(P(ReportPath(".txt")), std::ios::trunc);
     for (std::string& s : all) {
         std::replace(s.begin(), s.end(), '\n', ' ');
@@ -618,6 +628,7 @@ void Session::Run() {
             rt.kernel().on_trace = nullptr;
             std::string why;
             { std::lock_guard<std::mutex> l(m_); why = missing_.empty() ? "" : "\n" + missing_.back(); }
+            KeepReport();
             std::ofstream(P(ReportPath(".trail.txt")), std::ios::trunc | std::ios::binary) << trail_.Text("NEXUS independent engine " NEXUS_ENGINE_VERSION ", " + S(P(req_.game).filename()) + why, [&] { auto t = rt.kernel().DescribeThreads(); for (std::string& w : rt.kernel().DescribeWork()) t.push_back(std::move(w)); return t; }());
         }};
         horizon::HostConfig& cfg = rt.config();
@@ -733,15 +744,31 @@ void Session::Run() {
             std::snprintf(title, sizeof title, "%016llx", static_cast<unsigned long long>(program_id_ ? program_id_ : std::hash<std::string>{}(req_.game))); // (homebrew has no id)
             const std::string found = disk->Load(S(own / "shaders"), title);
             std::fprintf(stderr, "nexus engine: %s\n", found.c_str());
-            // the shaders in which the graphics card was lost: left out from then on, until another build of the engine tries them again
+            // The shaders in which the graphics card was lost: left out from then on (and named in the report), in later builds
+            // as well; kSuspects is raised when a cause is found, and they are tried again. A line each: key, compiler version, what was known.
+            constexpr const char* kSuspects = "suspects 1";
             const fsys::path list = own / "shaders" / (std::string(title) + ".suspects");
-            std::string build, line;
-            if (std::ifstream f(list); std::getline(f, build) && build == NEXUS_ENGINE_COMMIT)
-                while (std::getline(f, line)) if (const u64 key = std::strtoull(line.c_str(), nullptr, 16)) disk->shaders()->Suspect(key);
-            device->on_suspect = [list, same = build == NEXUS_ENGINE_COMMIT](u64 key) {
-                std::ofstream f(list, same ? std::ios::app : std::ios::trunc);
-                if (!same) f << NEXUS_ENGINE_COMMIT << "\n";
-                f << std::hex << key << "\n";
+            std::string kind, line, keep = std::string(kSuspects) + "\n";
+            if (std::ifstream f(list); std::getline(f, kind))
+                while (std::getline(f, line)) {
+                    char* end = nullptr;
+                    const u64 key = std::strtoull(line.c_str(), &end, 16);
+                    u32 version = 0;
+                    if (kind == kSuspects) version = static_cast<u32>(std::strtoul(end, &end, 16));
+                    else if (kind.rfind("2db0974344c0", 0) == 0) version = 0x6128ad37; // (test build 17 wrote keys alone)
+                    if (!key || !version) continue;
+                    const std::string why = *end == ' ' ? end + 1 : end;
+                    disk->shaders()->Suspect(key, version, why);
+                    char b[40];
+                    std::snprintf(b, sizeof b, "%016llx %08x ", static_cast<unsigned long long>(key), version);
+                    keep += b + why + "\n";
+                }
+            device->on_suspect = [list, keep, version = disk->shaders()->version()](u64 key, const std::string& what) {
+                char b[40];
+                std::snprintf(b, sizeof b, "%016llx %08x ", static_cast<unsigned long long>(key), version);
+                std::string text = what;
+                std::replace(text.begin(), text.end(), '\n', ' ');
+                std::ofstream(list, std::ios::trunc) << keep << b << text << "\n";
             };
         }
         // the pipelines earlier runs used, made now instead of at their first draws

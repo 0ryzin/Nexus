@@ -57,12 +57,16 @@ struct CtrlEvent {
     u32 syncpoint = 0, threshold = 0;
 };
 
+using CtrlEvents = std::array<CtrlEvent, kEventSlots>;
+
 // State one application's nvdrv sessions share.
 struct NvState {
     std::shared_ptr<gpu::Gpu> gpu;
     bool thread = false; // the GPU's work runs on a thread of its own (HostConfig::gpu_thread)
     kernel::Kernel* kernel = nullptr;
-    CtrlEvent events[kEventSlots];
+    // The slots of each open /dev/nvhost-ctrl. A program opens it more than once (the graphics library, a film
+    // player), and each counts its slots from 0: shared, one takes the slot in which the other waits.
+    std::vector<std::weak_ptr<CtrlEvents>> events;
     bool initialized = false;
     bool firmware_margin = false;
     struct Zbc { u32 color_ds[4], color_l2[4], depth, format, type; };
@@ -642,7 +646,10 @@ private:
 // ---------------- /dev/nvhost-ctrl ----------------
 class Ctrl final : public Device {
 public:
-    explicit Ctrl(std::shared_ptr<NvState> s) : s_(std::move(s)) {}
+    explicit Ctrl(std::shared_ptr<NvState> s) : s_(std::move(s)) {
+        std::erase_if(s_->events, [](const auto& w) { return w.expired(); });
+        s_->events.push_back(events_);
+    }
     const char* Path() const override { return "/dev/nvhost-ctrl"; }
     u32 Ioctl(Io& io) override {
         if (io.type != 0x00) return Gap(io, std::string(Path()) + " " + IoName(io));
@@ -670,9 +677,9 @@ public:
         case 0x1C: { // EVENT_SIGNAL {event id}: the wait is given up; whoever waits for the event goes on
             if (!io.Need(4)) return NvInvalidSize;
             const u32 slot = Slot(io.Get<u32>(0));
-            if (slot >= kEventSlots || !s_->events[slot].registered) return NvBadValue;
-            s_->events[slot].armed = false;
-            s_->kernel->SignalEvent(*s_->events[slot].event);
+            if (slot >= kEventSlots || !(*events_)[slot].registered) return NvBadValue;
+            (*events_)[slot].armed = false;
+            s_->kernel->SignalEvent(*(*events_)[slot].event);
             return NvSuccess;
         }
         // Waits do not block here: they fail with Timeout, and the client waits for the kernel event (QueryEvent) of the
@@ -691,7 +698,7 @@ public:
             const u32 slot = find ? FreeSlot(id) : io.Get<u32>(12) & 0xFF;
             if (slot >= kEventSlots) return NvBadParameter;
             if (io.Get<i32>(8) == 0) { if (find) io.Put<u32>(12, 0); return NvTimeout; } // only asked
-            CtrlEvent& e = s_->events[slot];
+            CtrlEvent& e = (*events_)[slot];
             if (!e.registered || e.armed) return NvBadParameter;
             e.armed = true;
             e.event->signaled = false; // (of the wait before: nobody waits for this one yet)
@@ -723,27 +730,27 @@ public:
     std::shared_ptr<kernel::ReadableEvent> Event(u32 id, u32& error, std::string& gap) override { // QueryEvent
         (void)gap;
         const u32 slot = Slot(id);
-        if (slot >= kEventSlots || !s_->events[slot].registered) { error = NvBadValue; return nullptr; }
-        return s_->events[slot].event;
+        if (slot >= kEventSlots || !(*events_)[slot].registered) { error = NvBadValue; return nullptr; }
+        return (*events_)[slot].event;
     }
 
 private:
     static u32 Slot(u32 id) { return id >> 28 & 1 ? id & 0xFFFF : id & 0xF; } // (both kinds of event id, above)
     void Register(u32 slot) {
-        s_->events[slot] = CtrlEvent{};
-        s_->events[slot].registered = true;
-        s_->events[slot].event = std::make_shared<kernel::ReadableEvent>();
+        (*events_)[slot] = CtrlEvent{};
+        (*events_)[slot].registered = true;
+        (*events_)[slot].event = std::make_shared<kernel::ReadableEvent>();
     }
     u32 Free(u32 slot) {
         if (slot >= kEventSlots) return NvBadParameter;
-        if (s_->events[slot].armed) return NvBusy;
-        s_->events[slot] = CtrlEvent{};
+        if ((*events_)[slot].armed) return NvBusy;
+        (*events_)[slot] = CtrlEvent{};
         return NvSuccess;
     }
     u32 FreeSlot(u32 syncpoint) { // one that waited for the syncpoint before, a new one, any that is not in use
         u32 any = kEventSlots, fresh = kEventSlots;
         for (u32 k = 0; k < kEventSlots; ++k) {
-            const CtrlEvent& e = s_->events[k];
+            const CtrlEvent& e = (*events_)[k];
             if (!e.registered) fresh = std::min(fresh, k);
             else if (!e.armed) { any = k; if (e.syncpoint == syncpoint) return k; }
         }
@@ -762,6 +769,7 @@ private:
                            std::to_string(s_->gpu->syncpoints.Value(id)) + "): no queued GPU work can get it there");
     }
     std::shared_ptr<NvState> s_;
+    std::shared_ptr<CtrlEvents> events_ = std::make_shared<CtrlEvents>();
 };
 
 // ---------------- /dev/nvhost-ctrl-gpu ----------------
@@ -925,7 +933,7 @@ public:
                 auto s = w.lock();
                 if (!s) return;
                 for (const auto& f : s->gpu->syncpoints.listeners) f(id, value);
-                for (CtrlEvent& e : s->events)
+                for (const auto& file : s->events) if (const auto slots = file.lock()) for (CtrlEvent& e : *slots)
                     if (e.armed && e.syncpoint == id && gpu::Syncpoints::ValueReached(value, e.threshold)) {
                         e.armed = false;
                         s->kernel->SignalEvent(*e.event);

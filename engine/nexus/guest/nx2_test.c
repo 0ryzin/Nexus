@@ -27,6 +27,8 @@ void nx_relocate(u64 base, const u64* dyn) {
     for (u64 i = 0; i < size / sizeof *r; ++i) *(u64*)(base + r[i].offset) = base + (u64)r[i].addend;
 }
 
+Result svcWaitForAddress(void* addr, u32 type, s64 value, s64 timeout); // (the value is 64 bits wide for type 3)
+
 static char line[200];
 static u32 pos, passed, failed;
 static void put(const char* s) { while (*s && pos < sizeof line - 2) line[pos++] = *s++; }
@@ -213,6 +215,14 @@ int nx_main(Handle main_thread) {
     h = 0;
     check(!serviceDispatch(&self, 2000, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &h) && h, "the graphics system, outside the domain", h);
     tipcCreate(&gsv, h);
+
+    // a wait for a 64-bit value: all of it is compared
+    {
+        static _Alignas(8) u64 word = 0x500000007ull;
+        const Result same = svcWaitForAddress(&word, 3, 0x500000007ll, 0), other = svcWaitForAddress(&word, 3, 0x600000007ll, 0);
+        check(same == (1 | 117 << 9), "WaitIfEqual64, equal", same);
+        check(other == (1 | 125 << 9), "WaitIfEqual64, another high half", other);
+    }
 
     // a game's saves are there without being asked for, as is cache storage; another application's is not
     {

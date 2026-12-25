@@ -239,6 +239,16 @@ static void Ctrl(void) {
     CHECK(nvioctlNvhostCtrl_SyncptRead(fd, 192, &v) == (0x80000000u | 11), "SYNCPT_READ past the 192 syncpoints: BadValue");
     const u32 sp = 100;
     u32 before = 0, after = 0;
+    { // a second open file has slots of its own (Final Fantasy Resonance: the film player and the graphics library)
+        u32 second = 0;
+        Handle a = 0, b = 0;
+        CHECK(nvOpen(&second, "/dev/nvhost-ctrl") == 0 && nvioctlNvhostCtrl_SyncptRead(fd, sp, &before) == 0, "open it again");
+        CHECK(nvioctlNvhostCtrl_EventRegister(fd, 0) == 0 && QueryEvent(fd, NV_EVENT_ID_CTRL__SYNCPT(0, sp), &a) == 0 && nvioctlNvhostCtrl_EventWaitAsync(fd, sp, before + 1, -1, 0) == (0x80000000u | 5), "the first waits in slot 0");
+        CHECK(nvioctlNvhostCtrl_EventRegister(second, 0) == 0 && QueryEvent(second, NV_EVENT_ID_CTRL__SYNCPT(0, sp), &b) == 0 && nvioctlNvhostCtrl_EventWaitAsync(second, sp, before + 2, -1, 0) == (0x80000000u | 5), "the second in its own slot 0");
+        CHECK(nvioctlNvhostCtrl_SyncptIncr(fd, sp) == 0 && nx_event_signaled(a) && !nx_event_signaled(b), "the first is told");
+        CHECK(nvioctlNvhostCtrl_SyncptIncr(fd, sp) == 0 && nx_event_signaled(b), "then the second");
+        CHECK(nvioctlNvhostCtrl_EventUnregister(fd, 0) == 0 && nvClose(second) == 0, "and closed");
+    }
     CHECK(nvioctlNvhostCtrl_SyncptRead(fd, sp, &before) == 0, "SYNCPT_READ");
     CHECK(nvioctlNvhostCtrl_EventRegister(fd, 5) == 0, "EVENT_REGISTER slot 5");
     CHECK(nvioctlNvhostCtrl_EventRegister(fd, 5) == 0, "EVENT_REGISTER again: a new event");
