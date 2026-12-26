@@ -57,6 +57,7 @@ template <typename H> void HashIface(H& h, const StageInterface& i) {
     for (u32 handle : i.texture_rect) h.U32(handle);
     h.U32(i.first_program);
     for (u32 w : i.missing_inputs) h.U32(w);
+    if (i.passed != decltype(i.passed){}) for (u32 w : i.passed) h.U32(w);
     h.U32(static_cast<u32>(i.texture_absent.size()));
     for (u32 handle : i.texture_absent) h.U32(handle);
     h.U32(static_cast<u32>(i.texture_compare.size()));
@@ -85,7 +86,7 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
     return a.vertex_input == b.vertex_input && a.color_output == b.color_output && a.cbuf_binding_base == b.cbuf_binding_base &&
            a.texture_binding_base == b.texture_binding_base && a.y_negate == b.y_negate && a.geometry_input_vertices == b.geometry_input_vertices &&
            a.tess_domain == b.tess_domain && a.tess_spacing == b.tess_spacing && a.tess_cw == b.tess_cw && a.tess_points == b.tess_points &&
-           a.global_table_binding == b.global_table_binding && a.texture_kind == b.texture_kind && a.texture_buffer == b.texture_buffer && a.texture_rect == b.texture_rect && a.texture_absent == b.texture_absent && a.texture_compare == b.texture_compare && a.first_program == b.first_program && a.missing_inputs == b.missing_inputs &&
+           a.global_table_binding == b.global_table_binding && a.texture_kind == b.texture_kind && a.texture_buffer == b.texture_buffer && a.texture_rect == b.texture_rect && a.texture_absent == b.texture_absent && a.texture_compare == b.texture_compare && a.first_program == b.first_program && a.missing_inputs == b.missing_inputs && a.passed == b.passed &&
            a.image_binding == b.image_binding && a.image_shape == b.image_shape && a.constants == b.constants && a.feedback == b.feedback && a.feedback_stride == b.feedback_stride &&
            a.alpha_func == b.alpha_func && std::bit_cast<u32>(a.alpha_ref) == std::bit_cast<u32>(b.alpha_ref) &&
            std::equal(a.compute_block, a.compute_block + 3, b.compute_block) && a.compute_local_bytes == b.compute_local_bytes &&
@@ -191,6 +192,9 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
     if (!p.Translated()) {
         out.error = p.unsupported[0].what;
         if (p.unsupported.size() > 1) out.error += " (and " + std::to_string(p.unsupported.size() - 1) + " more)";
+        for (auto [h, b] : p.textures) out.textures.push_back({h, b}); // (which pictures it was given: Compute::NetworkStandIn)
+        out.images = p.images;
+        out.handle_exprs = p.handle_exprs;
         return out;
     }
     if (iface.first_program)
@@ -209,6 +213,8 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
             }
         std::erase_if(p.inputs, [&](const auto& i) { return generic(i.first) && missing(i.first & 0xFFFF); });
     }
+    if (stage == SpirvStage::Geometry && header.passes_through) // what goes on beside the program's own (EmitSpirv does it)
+        for (u32 k = 0; k < iface.passed.size(); ++k) out.generic_outputs[k] |= iface.passed[k];
     if (program) *program = p;
     ir::Optimize(p, LiveOutputs(p));
     SpirvResult r = EmitSpirv(p, stage, denorm, &iface);
@@ -426,6 +432,7 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             x.U32(e->iface.first_program);
             x.U32(e->iface.ampere);
             for (u32 w : e->iface.missing_inputs) x.U32(w);
+            for (u32 w : e->iface.passed) x.U32(w);
             for (u32 w : e->generic_inputs) x.U32(w);
             for (u32 w : e->generic_outputs) x.U32(w);
             x.U32(static_cast<u32>(e->iface.texture_absent.size()));
@@ -574,6 +581,7 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         e->iface.first_program = x.U32();
         e->iface.ampere = x.U32() != 0;
         for (u32& w : e->iface.missing_inputs) w = x.U32();
+        for (u32& w : e->iface.passed) w = x.U32();
         for (u32& w : e->generic_inputs) w = x.U32();
         for (u32& w : e->generic_outputs) w = x.U32();
         const u32 an = x.U32();

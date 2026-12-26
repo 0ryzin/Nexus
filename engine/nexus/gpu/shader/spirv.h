@@ -71,6 +71,9 @@ struct StageInterface {
     // Generic input components (slot * 4 + component) that the program before this one does not write: they read as
     // (0, 0, 0, 1) (Vulkan leaves them undefined; what the hardware gives is taken from OpenGL's default attribute).
     std::array<u32, kVaryingWords> missing_inputs{};
+    // Geometry programs that let their primitive through (ShaderHeader::passes_through): the generic components that go on as
+    // they came, of those that the program before writes (SET_POST_VTG_SHADER_ATTRIBUTE_SKIP_MASK clear), and the position.
+    std::array<u32, kVaryingWords> passed{};
     bool flat_colors = false; // a pixel program: SET_SHADE_MODE is flat
     std::set<u32> texture_rect;
     // Elements of an array of textures (Program::array_handles) that hold no texture the program can read: not bound,

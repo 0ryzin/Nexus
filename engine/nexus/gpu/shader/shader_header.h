@@ -42,6 +42,7 @@ struct ShaderHeader {
     u8 per_patch_attribute_count = 0, threads_per_input_primitive = 0;
     OutputTopology output_topology = OutputTopology::None;
     u16 max_output_vertex_count = 0;
+    bool passes_through = false; // a geometry program that emits nothing itself: its primitive goes on as it came, with what the program adds for all of it
     u8 store_req_start = 0, store_req_end = 0;
 
     // Attribute maps. Generic attribute vectors 0..31 (attribute addresses 0x80 + 16 * i); a

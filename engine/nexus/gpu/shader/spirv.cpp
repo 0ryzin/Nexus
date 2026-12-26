@@ -51,7 +51,7 @@ enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment
              ScInput = 1, ScOutput = 3, DecBuiltIn = 11, DecNoPerspective = 13, DecFlat = 14, DecCentroid = 16,
              DecLocation = 30, DecComponent = 31, BuiltInPosition = 0, BuiltInPointSize = 1, BuiltInClipDistance = 3,
              BuiltInFragCoord = 15, BuiltInSampleMask = 20, BuiltInSampleId = 18, CapSampleRateShading = 35, ImgSample = 0x40, BuiltInVertexIndex = 42, BuiltInInstanceIndex = 43, CapDenormPreserve = 4464, CapDenormFlushToZero = 4465, CapSignedZeroInfNanPreserve = 4466,
-             ModeDenormPreserve = 4459, ModeDenormFlushToZero = 4460, ModeSignedZeroInfNanPreserve = 4461, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScWorkgroup = 4, ScFunction = 7, ScStorageBuffer = 12,
+             ModeDenormPreserve = 4459, ModeDenormFlushToZero = 4460, ModeSignedZeroInfNanPreserve = 4461, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScWorkgroup = 4, ScPrivate = 6, ScFunction = 7, ScStorageBuffer = 12,
              DecBlock = 2, DecInvariant = 18, DecArrayStride = 6, DecNoContraction = 42, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35, DecIndex = 32, ScPushConstant = 9 };
 enum : u32 { GlslSin = 13, GlslCos = 14, GlslExp2 = 29, GlslRoundEven = 2, GlslTrunc = 3, GlslFloor = 8, GlslCeil = 9, GlslFindSMsb = 74, GlslFindUMsb = 75, GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80, GlslInterpolateAtCentroid = 76, GlslInterpolateAtOffset = 78, CapInterpolationFunction = 52, CapTransformFeedback = 53, ModeXfb = 11, DecXfbBuffer = 36, DecXfbStride = 37 };
 constexpr u32 kMostTurns = 1u << 16, kMostTurnsCompute = 1u << 18;
@@ -359,13 +359,14 @@ public:
         }
         if (stage_ == SpirvStage::Geometry) {
             const u32 nv = iface_.geometry_input_vertices;
+            const bool through = PassesThrough();
             const u32 in_mode = nv == 1 ? ModeInputPoints : nv == 2 ? ModeInputLines : nv == 4 ? ModeInputLinesAdjacency : nv == 6 ? ModeInputTrianglesAdjacency : ModeTriangles;
             const OutputTopology ot = p_.header.output_topology;
-            const u32 out_mode = ot == OutputTopology::PointList ? ModeOutputPoints : ot == OutputTopology::LineStrip ? ModeOutputLineStrip : ModeOutputTriangleStrip;
+            const u32 out_mode = through ? (nv == 1 ? ModeOutputPoints : nv == 2 || nv == 4 ? ModeOutputLineStrip : ModeOutputTriangleStrip) : ot == OutputTopology::PointList ? ModeOutputPoints : ot == OutputTopology::LineStrip ? ModeOutputLineStrip : ModeOutputTriangleStrip;
             m.Put(h, OpExecutionMode, {main_, in_mode});
             m.Put(h, OpExecutionMode, {main_, out_mode});
-            m.Put(h, OpExecutionMode, {main_, ModeOutputVertices, p_.header.max_output_vertex_count});
-            m.Put(h, OpExecutionMode, {main_, ModeInvocations, std::max<u32>(1, p_.header.threads_per_input_primitive)});
+            m.Put(h, OpExecutionMode, {main_, ModeOutputVertices, through ? 3u : p_.header.max_output_vertex_count});
+            m.Put(h, OpExecutionMode, {main_, ModeInvocations, through ? 1u : std::max<u32>(1, p_.header.threads_per_input_primitive)});
         }
         if (denorm_ != DenormMode::Unspecified)
             m.Put(h, OpExecutionMode, {main_, denorm_ == DenormMode::Preserve ? ModeDenormPreserve : ModeDenormFlushToZero, 32});
@@ -1188,7 +1189,26 @@ public:
             in_var_[addr] = Var(ScInput, m.Array(m.F32(), nv), {{DecLocation, slot}, {DecComponent, comp}});
         }
         if (p_.specials.count(0x11)) invocation_id_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInInvocationId}});
-        return DeclareOutputs(error);
+        if (!DeclareOutputs(error)) return false;
+        if (!PassesThrough()) return true;
+        for (u32 a = 0x70; a < 0x80; a += 4) if (!p_.outputs.count(a)) passed_.push_back(a);
+        if (!passed_.empty()) {
+            if (!gs_position_) gs_position_ = Var(ScInput, m.Array(m.Vec(m.F32(), 4), nv), {{DecBuiltIn, BuiltInPosition}});
+            if (!position_) position_ = Var(ScOutput, m.Vec(m.F32(), 4), {{DecBuiltIn, BuiltInPosition}, {DecInvariant}});
+        }
+        for (u32 k = 0; k < kVaryingSlots * 4; ++k) {
+            const u32 a = 0x80 + 4 * k;
+            if (!(iface_.passed[k / 32] >> (k % 32) & 1) || !Varying(a) || p_.outputs.count(a)) continue;
+            const u32 slot = VaryingLocation(a), comp = a % 16 / 4;
+            if (!in_var_.count(a)) in_var_[a] = Var(ScInput, m.Array(m.F32(), nv), {{DecLocation, slot}, {DecComponent, comp}});
+            out_var_[a] = Var(ScOutput, m.F32(), {{DecLocation, slot}, {DecComponent, comp}});
+            passed_.push_back(a);
+        }
+        for (const u32 a : p_.outputs) {
+            const u32 v = kept_[a] = m.Id();
+            m.Put(m.globals, OpVariable, {m.Ptr(ScPrivate, m.U32()), v, ScPrivate, m.ConstU(a % 16 == 12 && Varying(a) ? 0x3F800000u : 0u)});
+        }
+        return true;
     }
     // Tessellation (both stages). kPatchVertices: the input arrays' size (gl_MaxPatchVertices).
     static constexpr u32 kPatchVertices = 32;
@@ -1346,6 +1366,7 @@ public:
         if (stage_ == SpirvStage::TestCompute) StoreState();
         if (stage_ == SpirvStage::Fragment) FragmentEpilogue();
         if (stage_ == SpirvStage::Vertex || stage_ == SpirvStage::TessEval) { RegisterPointSize(); FinishPosition(); }
+        if (PassesThrough()) PassThrough();
     }
     // A loop that never ends stops the graphics card, and with it every program on the computer. It happens when a program
     // reads what a program left out should have written. No program for this console takes this many turns.
@@ -1551,6 +1572,8 @@ private:
     std::map<u32, TexVar> tex_var_;
     std::set<u32> caps_;
     u32 shared_var_ = 0, shared_words_ = 0, shared_tmp_ = 0;
+    std::vector<u32> passed_; // PassThrough: the components that go on as they came
+    std::map<u32, u32> kept_; // ... and the variables of what the program writes itself
     bool viewport_index_layer_ = false, register_point_size_ = false;
     u32 guard_tmp_ = 0, cas_tmp_ = 0;
     u32 local_var_ = 0, local_words_ = 0, local_id_ = 0, group_id_ = 0, front_facing_ = 0, primitive_id_ = 0, gs_position_ = 0, invocation_id_ = 0, layer_ = 0, viewport_ = 0, point_coord_ = 0, sample_id_ = 0, coverage_in_ = 0;
@@ -1678,7 +1701,29 @@ private:
         const u32 f = Op(OpLoad, m.F32(), {in_var_.at(addr)});
         return kind == ir::InRaw ? ToU32(f, m.F32()) : f;
     }
+    // A geometry program that lets its primitive through: what it writes itself is kept until its end, and goes to every vertex.
+    bool PassesThrough() const { return stage_ == SpirvStage::Geometry && p_.header.passes_through; }
+    void PassThrough() {
+        Module& m = m_;
+        const u32 nv = iface_.geometry_input_vertices, f32 = m.F32();
+        for (u32 v = 0; v < nv; ++v) {
+            if ((nv == 4 && (v == 0 || v == 3)) || (nv == 6 && (v & 1))) continue; // (the neighbours are not part of it)
+            for (const u32 addr : passed_) {
+                const u32 ptr = addr < 0x80 ? Op(OpAccessChain, m.Ptr(ScInput, f32), {gs_position_, m.ConstU(v), m.ConstU((addr - 0x70) / 4)}) : Op(OpAccessChain, m.Ptr(ScInput, f32), {in_var_.at(addr), m.ConstU(v)});
+                OutputNow(addr, ToU32(Op(OpLoad, f32, {ptr}), f32));
+            }
+            for (const auto& [addr, var] : kept_) OutputNow(addr, Op(OpLoad, m.U32(), {var}));
+            RegisterPointSize();
+            FinishPosition();
+            m.Put(m.body, OpEmitVertex, {});
+        }
+        m.Put(m.body, OpEndPrimitive, {});
+    }
     void Output(u32 addr, u32 value) {
+        if (const auto it = kept_.find(addr); it != kept_.end()) m_.Put(m_.body, OpStore, {it->second, value});
+        else OutputNow(addr, value);
+    }
+    void OutputNow(u32 addr, u32 value) {
         Module& m = m_;
         for (auto [a, v] : mirror_) if (a == addr) m.Put(m.body, OpStore, {v, Op(OpBitcast, m.F32(), {value})});
         if (addr == 0x64 && iface_.ignore_layer) return;

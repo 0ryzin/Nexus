@@ -35,6 +35,7 @@ std::string ParseShaderHeader(const u32* w, ShaderHeader& h) {
     h.kills_pixels = (w0 >> 15) & 1;
     h.does_global_store = (w0 >> 16) & 1;
     h.sass_version = static_cast<u8>((w0 >> 17) & 0xF);
+    h.passes_through = h.shader_type == ShaderType::Geometry && (w0 >> 24 & 1); // (the bit: a fact taken from the Lichii engine's header layout)
     h.does_load_or_store = (w0 >> 26) & 1;
     h.does_fp64 = (w0 >> 27) & 1;
     h.stream_out_mask = static_cast<u8>(w0 >> 28);
@@ -53,7 +54,7 @@ std::string ParseShaderHeader(const u32* w, ShaderHeader& h) {
     if (st < 1 || st > 5) return "unknown shader type " + std::to_string(st);
     if ((h.sph_type == SphType::Ps) != (h.shader_type == ShaderType::Pixel))
         return "SPH type " + std::to_string(w0 & 0x1F) + " does not match shader type " + std::to_string(st);
-    if (h.shader_type == ShaderType::Geometry) {
+    if (h.shader_type == ShaderType::Geometry && !h.passes_through) {
         const auto t = h.output_topology;
         if (t != OutputTopology::PointList && t != OutputTopology::LineStrip && t != OutputTopology::TriangleStrip)
             return "geometry shader output topology " + std::to_string(static_cast<unsigned>(t)) + " is not one of 1, 6, 7";

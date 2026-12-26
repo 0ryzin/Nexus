@@ -415,6 +415,45 @@ int main() {
         CHECK(r.R32(kBuf) == 0xC0DE, "a network's stand-in: its semaphore %x", r.R32(kBuf));
         CHECK(told.size() == 1 && told[0].find(round < 2 ? "as it was drawn" : "what goes into it") != std::string::npos, "a network's stand-in is told: %zu, %s", told.size(), told.empty() ? "" : told[0].c_str());
     }
+    { // 4b: a film that such a network makes larger: a program writes the picture, the network's last pass (it cannot run) would write
+      // one of twice the size: that gets the picture, stretched. The launches' own images say which is which.
+        Rig r(&renderer);
+        std::vector<std::string> told;
+        r.gpu.on_unknown = [&](const std::string& t) { told.push_back(t); };
+        const u64 big = kTexture + 0x4000;
+        r.Put(kTicPool + 5 * 32, tic_tsc::BlockLinear(8, 2, kTexture, 32, 16, 1, 1).w, 32);
+        r.Put(kTicPool + 6 * 32, tic_tsc::BlockLinear(8, 2, big, 64, 32, 1, 1).w, 32);
+        r.Inc(1, 0x1574, {u32(kTicPool >> 32), u32(kTicPool), 7});
+        for (const bool network : {false, true}) {
+            a::Asm cs;
+            cs << a::Raw(0x919).F(16, 8, 0).F(72, 8, 0x21).F(81, 3, 7) << a::Raw(0x919).F(16, 8, 1).F(72, 8, 0x22).F(81, 3, 7)
+               << a::Shf(4, a::r(1), a::imm(8), a::r(a::RZ), 3, false, false) << a::Lop3(4, a::r(4), a::r(0), a::imm(0xAB0000), 0xFE) << a::Mov(6, a::cb(0, 0x10));
+            if (network) cs << a::Raw(0x83B);
+            cs << a::Raw(0x99E).F(24, 8, 0).F(32, 8, 4).F(61, 3, 3).F(64, 8, 6).F(73, 3, 4) << a::Exit();
+            const u64 at = kPrograms + (network ? 0x2400 : 0x2000), qmd = kQmd + (network ? 0x100 : 0), cb = kCbuf + (network ? 0x300 : 0x200);
+            r.Program(at, nullptr, cs);
+            u32 q[64] = {};
+            const auto set = [&](u32 hi, u32 lo, u64 v) { for (u32 k = lo; k <= hi; ++k) if (v >> (k - lo) & 1) q[k / 32] |= 1u << (k % 32); };
+            set(583, 580, 3); set(1567, 1536, u32(at)); set(1584, 1568, at >> 32);
+            set(415, 384, network ? 2 : 1); set(431, 416, network ? 2 : 1); set(463, 448, 1); set(607, 592, 32); set(623, 608, 16); set(639, 624, 1);
+            set(640, 640, 1); set(1055, 1024, u32(cb)); set(1072, 1056, cb >> 32); set(1087, 1075, 0x10);
+            const u32 handle = network ? 6 : 5;
+            r.Put(cb + 0x10, &handle, 4);
+            r.Put(qmd, q, 256);
+            r.Inc(1, 0x2B4, {u32(qmd >> 8)}); r.Inc(1, 0x2BC, {3});
+        }
+        CHECK(r.Submit(gap), "a film's network: %s", gap.c_str());
+        const BlockLinear bl{64 * 4, 32, 1, 1, 0};
+        int bad = 0;
+        for (u32 y = 1; y < 31; ++y) for (u32 x = 1; x < 63; ++x) {
+            const u32 v = r.R32(big + bl.Offset(x * 4, y));
+            bad += std::abs(static_cast<int>(v & 0xFF) - static_cast<int>(x / 2)) > 1 || std::abs(static_cast<int>(v >> 8 & 0xFF) - static_cast<int>(y / 2)) > 1 || (v >> 16 & 0xFF) != 0xAB;
+        }
+        CHECK(!bad, "a film's network: %d texels differ (%08x)", bad, r.R32(big + bl.Offset(40 * 4, 9)));
+        bool said = false;
+        for (const std::string& t : told) said |= t.find("the film is stretched") != std::string::npos;
+        CHECK(said, "a film's network is told (%zu: %s)", told.size(), told.empty() ? "" : told.back().c_str());
+    }
     { // 5: an entry that ends inside a method's data, a call of another list, then the rest of the data
         Rig r(&renderer);
         r.Entry();

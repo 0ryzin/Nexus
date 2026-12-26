@@ -851,7 +851,7 @@ private:
             // (open-gpu-doc names; deko3d leaves the attribute on and sets the size register, so the
             // register decides unless the program writes a size)
             const u32 last_vtg = d_stage(4) ? 4u : d_stage(3) ? 3u : 1u;
-            const bool points = j == 4 ? ReadOutputTopology(*code) == 1 : j == 3 ? Bits(regs_[0x320 / 4], 9, 8) == 0 : d.topology == 0;
+            const bool points = j == 4 && !PassesThrough(*code) ? ReadOutputTopology(*code) == 1 : j == 3 ? Bits(regs_[0x320 / 4], 9, 8) == 0 : d.topology == 0;
             if (j == last_vtg) {
                 if (feedback)
                     for (u32 b = 0; b < 4; ++b) { // SET_STREAM_OUT_BUFFER_ENABLE, _CONTROL_COMPONENT_COUNT, _STRIDE, _LAYOUT_SELECT
@@ -902,6 +902,8 @@ private:
                 }
                 if (nv == 0) return c.Gap("draw: a geometry program with topology " + std::to_string(topology));
                 iface.geometry_input_vertices = nv;
+                if (PassesThrough(*code)) // it lets its primitive through: a bit for each of the 256 words of attributes, set for one that does not go on
+                    for (u32 k = 0; k < iface.passed.size(); ++k) iface.passed[k] = written[k] & ~regs_[0x1240 / 4 + 1 + k];
             }
             st.shader = c.gpu.shader_cache->Get(st.stage, *code, iface, code_hash);
             if (!st.shader->Ok()) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + st.shader->error);
@@ -1047,6 +1049,7 @@ private:
         return src1(0x1344) || src1(0x1348) || ((regs_[0x133C / 4] & 1) && (src1(0x1350) || src1(0x1358)));
     }
     // A geometry program's OutputTopology (its header's bits 123:120).
+    static bool PassesThrough(const std::vector<u8>& guest) { return guest.size() >= shader::ShaderHeader::kSize && guest[3] & 1; } // (ShaderHeader::passes_through)
     static u32 ReadOutputTopology(const std::vector<u8>& guest) { return guest.size() < shader::ShaderHeader::kSize ? 0 : guest[15] & 0xF; }
     // The header and the code up to the end of the last instruction the control-flow analysis
     // reaches (rounded up to a whole scheduling group); at most 1 MiB of code.
@@ -1365,6 +1368,92 @@ private:
         const char* name = MethodNameOf(Class(), m);
         return c.Gap(std::string("compute method ") + name + " (" + Hex(m) + ")");
     }
+    // A picture, stretched over a texture of the same format.
+    bool Stretch(const BlitSurface& from, const TextureHeader& out, u32 format, Ctx& c) {
+        const struct { u32 width, height; } in{from.width, from.height};
+        // through the 2D engine: on the device where the picture is there, and with its filter
+        const std::unique_ptr<Engine> copy = MakeEngine(0x902D);
+        const auto surface = [&](u32 b, u64 address, u32 width, u32 height, bool pitch, u32 pitch_bytes, const BlockLinear& bl) {
+            const std::pair<u32, u32> set[] = {{b, format}, {b + 4, pitch}, {b + 8, bl.block_height_log2 << 4 | bl.block_depth_log2 << 8}, {b + 0xC, 1}, {b + 0x14, pitch_bytes},
+                                               {b + 0x18, width}, {b + 0x1C, height}, {b + 0x20, static_cast<u32>(address >> 32)}, {b + 0x24, static_cast<u32>(address)}};
+            for (const auto& [m, v] : set) if (copy->Write(m, v, c) != Exec::Done) return false;
+            return true;
+        };
+        if (!surface(0x230, from.address, in.width, in.height, from.pitch, from.pitch_bytes, from.bl) ||
+            !surface(0x200, out.address, out.width, out.height, out.version == TicVersion::Pitch, out.pitch, BlockLinear{out.width * 4, out.height, 1, out.block_height_log2, out.block_depth_log2})) return false;
+        const u64 du = (u64{in.width} << 32) / out.width, dv = (u64{in.height} << 32) / out.height;
+        const bool same = in.width == out.width && in.height == out.height;
+        const std::pair<u32, u32> go[] = {{0x290, 0}, {0x2AC, 3}, {0x88C, 1u | (same ? 0u : 0x10u)}, {0x8B0, 0}, {0x8B4, 0}, {0x8B8, out.width}, {0x8BC, out.height},
+                                          {0x8C0, static_cast<u32>(du)}, {0x8C4, static_cast<u32>(du >> 32)}, {0x8C8, static_cast<u32>(dv)}, {0x8CC, static_cast<u32>(dv >> 32)},
+                                          {0x8D0, static_cast<u32>(du / 2)}, {0x8D4, static_cast<u32>(du / 2 >> 32)}, {0x8D8, static_cast<u32>(dv / 2)}, {0x8DC, static_cast<u32>(dv / 2 >> 32)}};
+        for (const auto& [m, v] : go) if (copy->Write(m, v, c) != Exec::Done) return false;
+        return true;
+    }
+    static u32 PlainColours(const TextureHeader& h) { // a texture of four bytes of colours as a format of the 2D engine; 0: something else
+        if (!h.address || (h.type != TicType::D2 && h.type != TicType::D2NoMipmap) || h.block_width_log2 || h.multi_sample_count) return 0;
+        if (h.version != TicVersion::BlockLinear && h.version != TicVersion::Pitch) return 0;
+        return h.components == 0x08 ? 0xD5 : h.components == 0x09 ? 0xD1 : h.components == 0x21 ? 0xE0 : 0; // A8B8G8R8, A2B10G10R10, BF10GF11RF11
+    }
+    static BlitSurface AsSurface(const TextureHeader& h, u32 format) {
+        BlitSurface b;
+        b.format = format;
+        b.width = h.width;
+        b.height = h.height;
+        b.address = h.address;
+        b.pitch = h.version == TicVersion::Pitch;
+        b.pitch_bytes = h.pitch;
+        if (!b.pitch) b.bl = BlockLinear{h.width * 4, h.height, 1, h.block_height_log2, h.block_depth_log2};
+        return b;
+    }
+    // The same for a film, which such a network makes larger: the picture that a program before it wrote, or one that the last
+    // pass itself reads, is stretched over the one that its launch covers. Which picture is which follows from the programs' own
+    // images and textures.
+    bool FilmStandIn(const ComputeCall& call, const shader::StageInterface& iface, Ctx& c) {
+        if (iface.compute_block[1] < 2 && call.grid[1] < 2) return false; // (a pass over data, not a picture)
+        const auto header = [&](u32 handle, TextureHeader& h) {
+            u32 w[8];
+            std::string why;
+            if (!ReadTextureHeader(regs_.data(), call.cbufs.data(), call.shader->handle_exprs, c.as, handle, w, why)) return false;
+            h = DecodeTic(w);
+            return true;
+        };
+        std::vector<TextureHeader> images, textures;
+        std::string seen;
+        const auto note = [&](const char* what, const TextureHeader& h) { seen += std::string(seen.empty() ? "" : ", ") + what + " " + std::to_string(h.width) + "x" + std::to_string(h.height) + " format " + Hex(h.components) + " at " + Hex(h.address); };
+        for (const auto& i : call.shader->images) if (TextureHeader h; !i.buffer && header(i.handle, h)) { images.push_back(h); note("image", h); }
+        for (const auto& t : call.shader->textures) if (TextureHeader h; header(t.first, h)) { textures.push_back(h); note("texture", h); }
+        const TextureHeader* out = nullptr;
+        for (const TextureHeader& h : images) if (PlainColours(h) && Covers(call, iface, h.width, h.height)) out = &h;
+        const TextureHeader* in = nullptr;
+        for (const TextureHeader& h : textures)
+            if (out && PlainColours(h) == PlainColours(*out) && h.address != out->address && h.width < out->width && u64{h.width} * out->height == u64{h.height} * out->width) in = &h;
+        c.gpu.TellOnce("a pass of a neural network over " + std::to_string(call.grid[0]) + "x" + std::to_string(call.grid[1]) + " blocks has: " + (seen.empty() ? "no pictures that are known" : seen));
+        if (!out) return false;
+        BlitSurface from;
+        if (in) from = AsSurface(*in, PlainColours(*in));
+        else if (last_written_.address && last_written_.format == PlainColours(*out) && last_written_.address != out->address && u64{last_written_.width} * out->height == u64{last_written_.height} * out->width) from = last_written_;
+        else return false;
+        if (!Stretch(from, *out, from.format, c)) return false;
+        c.gpu.TellOnce("the game enlarges a film with a neural network (" + std::to_string(from.width) + "x" + std::to_string(from.height) + " to " + std::to_string(out->width) + "x" + std::to_string(out->height) +
+                       "), which NEXUS does not run yet: the film is stretched instead");
+        return true;
+    }
+    static bool Covers(const ComputeCall& call, const shader::StageInterface& iface, u32 width, u32 height) {
+        const auto one = [&](u32 n, u32 i) { const u64 all = u64{call.grid[i]} * iface.compute_block[i]; return all >= n && all < u64{n} + iface.compute_block[i]; };
+        return one(width, 0) && one(height, 1) && call.grid[2] == 1;
+    }
+    // The picture that a launch covered whole, for the network that may follow it.
+    void NoteWritten(const ComputeCall& call, const shader::StageInterface& iface, Ctx& c) {
+        if (!ampere_ || (call.grid[1] < 2 && iface.compute_block[1] < 2) || call.shader->global_images_written.empty()) return;
+        for (const u32 k : call.shader->global_images_written) {
+            u32 w[8];
+            std::string why;
+            if (k >= call.shader->images.size() || call.shader->images[k].buffer || !ReadTextureHeader(regs_.data(), call.cbufs.data(), call.shader->handle_exprs, c.as, call.shader->images[k].handle, w, why)) continue;
+            const TextureHeader h = DecodeTic(w);
+            if (const u32 f = PlainColours(h); f && Covers(call, iface, h.width, h.height)) last_written_ = AsSurface(h, f);
+        }
+    }
+    BlitSurface last_written_;
     // A frame's picture through a neural network (anti-aliasing and scaling in one): its passes use the matrix units, which NEXUS
     // does not have yet. The last pass is the one that names two pictures in its constants, what goes in and what comes out; the
     // rest of the frame shows the second. NEXUS puts the game's own finished picture there (what was drawn last with the size
@@ -1396,27 +1485,12 @@ private:
                 from.address = in.address;
                 from.bl = BlockLinear{in.width * 4, in.height, 1, in.block_height_log2, in.block_depth_log2};
             }
-            // through the 2D engine: on the device where the picture is there, and with its filter
-            const std::unique_ptr<Engine> copy = MakeEngine(0x902D);
-            const auto surface = [&](u32 b, u64 address, u32 width, u32 height, bool pitch, u32 pitch_bytes, const BlockLinear& bl) {
-                const std::pair<u32, u32> set[] = {{b, 0xE0}, {b + 4, pitch}, {b + 8, bl.block_height_log2 << 4 | bl.block_depth_log2 << 8}, {b + 0xC, 1}, {b + 0x14, pitch_bytes},
-                                                   {b + 0x18, width}, {b + 0x1C, height}, {b + 0x20, static_cast<u32>(address >> 32)}, {b + 0x24, static_cast<u32>(address)}};
-                for (const auto& [m, v] : set) if (copy->Write(m, v, c) != Exec::Done) return false;
-                return true;
-            };
-            if (!surface(0x230, from.address, in.width, in.height, from.pitch, from.pitch_bytes, from.bl) ||
-                !surface(0x200, out.address, out.width, out.height, false, 0, BlockLinear{out.width * 4, out.height, 1, out.block_height_log2, out.block_depth_log2})) return false;
-            const u64 du = (u64{in.width} << 32) / out.width, dv = (u64{in.height} << 32) / out.height;
-            const bool same = in.width == out.width && in.height == out.height;
-            const std::pair<u32, u32> go[] = {{0x290, 0}, {0x2AC, 3}, {0x88C, 1u | (same ? 0u : 0x10u)}, {0x8B0, 0}, {0x8B4, 0}, {0x8B8, out.width}, {0x8BC, out.height},
-                                              {0x8C0, static_cast<u32>(du)}, {0x8C4, static_cast<u32>(du >> 32)}, {0x8C8, static_cast<u32>(dv)}, {0x8CC, static_cast<u32>(dv >> 32)},
-                                              {0x8D0, static_cast<u32>(du / 2)}, {0x8D4, static_cast<u32>(du / 2 >> 32)}, {0x8D8, static_cast<u32>(dv / 2)}, {0x8DC, static_cast<u32>(dv / 2 >> 32)}};
-            for (const auto& [m, v] : go) if (copy->Write(m, v, c) != Exec::Done) return false;
+            if (!Stretch(from, out, 0xE0, c)) return false;
             c.gpu.TellOnce("the game smooths its picture with a neural network (" + std::to_string(in.width) + "x" + std::to_string(in.height) + " to " + std::to_string(out.width) + "x" +
                            std::to_string(out.height) + "), which NEXUS does not run yet: " + (finished ? "the picture is shown as it was drawn" : "what goes into it is shown"));
             return true;
         }
-        return false;
+        return FilmStandIn(call, iface, c);
     }
     // Compiles the program and runs it over the call's grid.
     Exec Start(u64 program, ComputeCall& call, shader::StageInterface& iface, Ctx& c) {
@@ -1447,6 +1521,7 @@ private:
             if (!call.shader->Ok()) return refused();
         }
         if (std::string e = Told(c.gpu, c.gpu.renderer->Dispatch(call, c.as)); !e.empty()) return c.Gap("compute launch: " + e);
+        NoteWritten(call, iface, c);
         return Exec::Done;
     }
     // The launch's QMD (queue meta data), version 01_07, at SEND_PCAS_A << 8 (fields: NVIDIA
