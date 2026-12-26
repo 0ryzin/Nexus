@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <list>
 #include <map>
 #include <random>
 #include <span>
+#include <thread>
 
 #include "common/paths.h"
 #include "common/zstd.h"
@@ -48,58 +50,82 @@ constexpr u64 kInMemory = 64u << 20; // streams up to this size need no file
 constexpr u64 kKeepFree = 1u << 30;  // what a temporary file leaves of the disk
 } // namespace
 
+// The unpacking goes on by itself from the first read on, in a thread of its own: what is read next is mostly there already, and a read
+// waits no longer than until its own bytes are.
 struct ZstdStorage::Impl {
-    mutable std::mutex m;
+    std::mutex m;
+    std::condition_variable more;
     StoragePtr src;
     Unpack unpack;
-    u64 at = 0, done = 0; // read of the source, unpacked so far
-    std::unique_ptr<ZstdStream> stream;
-    std::vector<u8> memory;
+    u64 at = 0;               // read of the source (the unpacking thread's)
+    std::atomic<u64> done{0}; // unpacked so far
+    std::unique_ptr<u8[]> memory;
     std::FILE* file = nullptr;
+    std::mutex on_file;       // its position
     std::string error;
-    ~Impl() { if (file) std::fclose(file); }
+    bool started = false;
+    std::atomic<bool> stop{false};
+    std::thread worker;
+    ~Impl() {
+        stop = true;
+        if (worker.joinable()) worker.join();
+        if (file) std::fclose(file);
+    }
 
     std::string Start(u64 size) {
-        if (size <= kInMemory) {
-            memory.resize(static_cast<size_t>(size));
-        } else {
-            std::error_code ec;
-            const auto dir = unpack.folder.empty() ? std::filesystem::temp_directory_path(ec) : PathOf(unpack.folder);
-            std::filesystem::create_directories(dir, ec);
-            const auto space = std::filesystem::space(dir, ec);
-            if (!ec && space.available < size + kKeepFree)
-                return "not enough free disk space to unpack this compressed game: " + std::to_string((size + kKeepFree) >> 20) + " MB are needed in " + Utf8Of(dir);
-            file = TemporaryFile(unpack.folder);
-            if (!file) return "no temporary file can be made in " + Utf8Of(dir);
+        if (unpack.in_memory || size <= kInMemory) {
+            memory = std::make_unique_for_overwrite<u8[]>(static_cast<size_t>(size));
+            return "";
         }
-        stream = std::make_unique<ZstdStream>([this](void* d, size_t n) {
+        std::error_code ec;
+        const auto dir = unpack.folder.empty() ? std::filesystem::temp_directory_path(ec) : PathOf(unpack.folder);
+        std::filesystem::create_directories(dir, ec);
+        const auto space = std::filesystem::space(dir, ec);
+        if (!ec && space.available < size + kKeepFree)
+            return "not enough free disk space to unpack this compressed game: " + std::to_string((size + kKeepFree) >> 20) + " MB are needed in " + Utf8Of(dir);
+        file = TemporaryFile(unpack.folder);
+        return file ? "" : "no temporary file can be made in " + Utf8Of(dir);
+    }
+    std::string All(u64 size) {
+        ZstdStream stream([this](void* d, size_t n) {
             if (!src->Read(at, d, n)) return false;
             at += n;
             return true;
         });
-        return "";
-    }
-    // Unpacks until `end` bytes are there.
-    std::string To(u64 end, u64 size) {
-        if (!stream && done < size)
-            if (std::string e = Start(size); !e.empty()) return e;
-        if (file && done < end && !Seek(file, done)) return "the temporary file cannot be written";
-        u64 told = done;
-        while (done < end) {
+        std::vector<u8> piece; // for the file: not a write for each block
+        u64 got = 0, told = 0;
+        const auto there = [&] {
+            if (!piece.empty()) {
+                std::lock_guard<std::mutex> l(on_file);
+                if (!Seek(file, done) || std::fwrite(piece.data(), 1, piece.size(), file) != piece.size()) return false;
+                piece.clear();
+            }
+            { std::lock_guard<std::mutex> l(m); done = got; }
+            more.notify_all();
+            return true;
+        };
+        while (got < size) {
+            if (stop) return "stopped";
             std::span<const u8> out;
-            if (std::string e = stream->Next(out); !e.empty()) return e;
+            if (std::string e = stream.Next(out); !e.empty()) return e;
             if (out.empty()) return "the compressed data ends early";
-            if (out.size() > size - done) return "the compressed data is longer than it should be";
-            if (!file) std::memcpy(memory.data() + done, out.data(), out.size());
-            else if (std::fwrite(out.data(), 1, out.size(), file) != out.size()) return "the temporary file cannot be written (is the disk full?)";
-            done += out.size();
-            if (unpack.progress && done - told >= (4u << 20)) {
-                told = done;
-                if (!unpack.progress(done, size)) return "stopped";
+            if (out.size() > size - got) return "the compressed data is longer than it should be";
+            if (memory) std::memcpy(memory.get() + got, out.data(), out.size());
+            else piece.insert(piece.end(), out.begin(), out.end());
+            got += out.size();
+            if ((memory || piece.size() >= (1u << 20) || got == size) && !there()) return "the temporary file cannot be written (is the disk full?)";
+            if (unpack.progress && got - told >= (4u << 20)) {
+                told = got;
+                if (!unpack.progress(got, size)) return "stopped";
             }
         }
-        if (done == size) stream.reset();
         return "";
+    }
+    void Run(u64 size) {
+        std::string e = All(size);
+        if (e.empty()) return;
+        { std::lock_guard<std::mutex> l(m); error = std::move(e); }
+        more.notify_all();
     }
 };
 
@@ -109,16 +135,29 @@ ZstdStorage::ZstdStorage(StoragePtr src, u64 size, Unpack unpack) : size_(size),
 }
 ZstdStorage::~ZstdStorage() = default;
 std::string ZstdStorage::error() const { std::lock_guard<std::mutex> l(impl_->m); return impl_->error; }
+bool ZstdStorage::Ready(u64 off, size_t n) const { return off <= size_ && n <= size_ - off && off + n <= impl_->done; }
 
 bool ZstdStorage::Read(u64 off, void* dst, size_t n) const {
     if (off > size_ || n > size_ - off) return false;
     if (!n) return true;
     Impl& s = *impl_;
-    std::lock_guard<std::mutex> l(s.m);
-    if (!s.error.empty()) return false;
-    if (s.done < off + n)
-        if (s.error = s.To(off + n, size_); !s.error.empty()) { if (s.unpack.failed) s.unpack.failed(s.error); return false; }
-    if (!s.file) { std::memcpy(dst, s.memory.data() + off, n); return true; }
+    if (s.done < off + n) {
+        std::unique_lock<std::mutex> l(s.m);
+        if (!s.started) {
+            s.started = true;
+            s.error = s.Start(size_);
+            if (s.error.empty()) s.worker = std::thread([&s, size = size_] { s.Run(size); });
+        }
+        s.more.wait(l, [&] { return s.done >= off + n || !s.error.empty(); });
+        if (s.done < off + n) {
+            const std::string why = s.error;
+            l.unlock();
+            if (s.unpack.failed) s.unpack.failed(why);
+            return false;
+        }
+    }
+    if (s.memory) { std::memcpy(dst, s.memory.get() + off, n); return true; }
+    std::lock_guard<std::mutex> l(s.on_file);
     return Seek(s.file, off) && std::fread(dst, 1, n, s.file) == n;
 }
 
@@ -134,6 +173,13 @@ public:
     u64 size = 0, block = 0;
     std::vector<u64> start; // of each block in src, and the end
     u64 Size() const override { return size; }
+    bool Ready(u64 off, size_t n) const override {
+        std::unique_lock<std::mutex> l(m_, std::try_to_lock);
+        if (!l) return false;
+        for (u64 k = off / block; n && k <= (off + n - 1) / block; ++k)
+            if (std::none_of(kept_.begin(), kept_.end(), [&](const auto& b) { return b.first == k; })) return false;
+        return true;
+    }
     bool Read(u64 off, void* dst, size_t n) const override {
         if (off > size || n > size - off) return false;
         auto* d = static_cast<u8*>(dst);
@@ -179,6 +225,7 @@ public:
     std::vector<Section> sections; // by offset
     std::vector<Aes128> keys;
     u64 Size() const override { return kHeader + body->Size(); }
+    bool Ready(u64 off, size_t n) const override { return off < kHeader || body->Ready(off - kHeader, n); }
     bool Read(u64 off, void* dst, size_t n) const override {
         if (off > Size() || n > Size() - off) return false;
         auto* d = static_cast<u8*>(dst);

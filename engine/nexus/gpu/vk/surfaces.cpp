@@ -10,6 +10,7 @@
 #include "gpu/vk/surfaces.h"
 
 #include <algorithm>
+#include <chrono>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -726,6 +727,7 @@ void SurfaceCache::BeforeHeldAccess(const u8* host, u64 size) {
     for (CachedSurface* s : dirty_)
         for (const HeldRange& r : s->held)
             if (r.host < host + size && host < r.host + r.size) { list.push_back(s); break; }
+    const Because why_now(*this, "what the game's own code touches", 1);
     if (std::string e = WriteBack(list); !e.empty()) {
         if (late_error_.empty()) late_error_ = e;
         for (CachedSurface* s : list) s->held.clear(); // the access goes on: it must not wait for ever
@@ -735,6 +737,7 @@ void SurfaceCache::BeforeHeldAccess(const u8* host, u64 size) {
 std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
     if (list.empty()) return {};
     Work::Timer timer(Work::BackToMemory);
+    const auto began = std::chrono::steady_clock::now();
     VkDeviceSize bytes = 0;
     for (CachedSurface* s : list) {
         timer.bytes += s->bytes;
@@ -828,7 +831,31 @@ std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
         ++stats_.write_backs;
     }
     ++stats_.flushes;
+    const u64 took = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count());
+    std::lock_guard<std::mutex> l(backs_lock_);
+    for (const CachedSurface* s : list) {
+        if (s->buffer && processor_ && looked_at.size() < 64) looked_at.push_back({s->address, s->bytes});
+        const std::pair key{std::string(processor_ == 1 ? "the processor, to read " : processor_ == 2 ? "the processor, to write over " : "") + (because_ ? because_ : "something else"), s->buffer ? "a buffer" : s->raw ? "an image" : s->is_depth ? "a depth target" : "a colour target"};
+        if (backs_.size() > 128 && !backs_.count(key)) continue;
+        Back& b = backs_[key];
+        ++b.times;
+        b.bytes += s->bytes;
+        b.ns += took / list.size();
+    }
     return {};
+}
+std::string SurfaceCache::BackMostFor() const {
+    std::lock_guard<std::mutex> l(backs_lock_);
+    std::vector<std::pair<u64, std::string>> most;
+    for (const auto& [why, b] : backs_) {
+        char t[260];
+        std::snprintf(t, sizeof t, "%llu (%.0f ms, %.1f MiB) of %s for %s", static_cast<unsigned long long>(b.times), static_cast<double>(b.ns) / 1e6, static_cast<double>(b.bytes) / 1048576, why.second, why.first.c_str());
+        most.emplace_back(b.ns, t);
+    }
+    std::sort(most.rbegin(), most.rend());
+    std::string s;
+    for (size_t k = 0; k < most.size() && k < 12; ++k) s += "\n    " + most[k].second;
+    return s;
 }
 
 CachedSurface* SurfaceCache::NewestMirror(const AddressSpace& as, u64 address, u64 size) const {
@@ -894,6 +921,7 @@ std::string SurfaceCache::Mirror(AddressSpace& as, u64 address, u64 size, Cached
     Device::Buffer staging;
     std::string why;
     const bool near = s.place && (by_device || in_place.Near(s.place) || !DirtyOver(s.place).empty());
+    const Because why_now(*this, "what a program reads or writes there");
     if (near) if (std::string e = FlushPlace(s.place, &as); !e.empty()) return e;
     const bool there = near && tiler && tiler->Buffer(as, s.address, s.bytes, from, at);
     Stamp(as, s.address, s.bytes, s.stamp); // first: a write from now on makes it look again
@@ -991,6 +1019,7 @@ std::string SurfaceSet::Acquire(AddressSpace& as, VkRenderPass render_pass) {
             continue;
         }
         if (s->place && (cache_.in_place.Near(s->place) || !cache_.DirtyOver(s->place).empty()) && scratch_bytes_ + PackedBytes(*s) <= Tiler::kMost) { // a program wrote it: from there, on the device
+            const SurfaceCache::Because why_now(cache_, "another target there");
             if (std::string e = cache_.FlushPlace(s->place, &as); !e.empty()) return e;
             if ((s->device_address = cache_.TileAddress(as, *s))) {
                 cache_.Stamp(as, s->address, s->bytes, s->stamp);

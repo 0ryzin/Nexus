@@ -35,6 +35,14 @@ public:
         }
         return true;
     }
+    bool Ready(u64 off, size_t n) const override {
+        const u64 end = off + n;
+        for (auto p = std::upper_bound(pieces.begin(), pieces.end(), off, [](u64 v, const Piece& x) { return v < x.at + x.data->Size(); }); p != pieces.end() && p->at < end; ++p) {
+            const u64 from = std::max(off, p->at), to = std::min(end, p->at + p->data->Size());
+            if (from < to && !p->data->Ready(from - p->at, static_cast<size_t>(to - from))) return false;
+        }
+        return true;
+    }
 };
 
 u32 HashOf(u32 parent, const std::string& name) {

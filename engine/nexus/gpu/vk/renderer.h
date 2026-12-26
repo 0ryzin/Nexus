@@ -73,6 +73,7 @@ public:
     struct Waits { std::atomic<u64> sync{0}, read{0}, write{0}, map{0}, report{0}; };
     const Waits& waits() const { return why_waited_; }
     bool distrust_tables = false; // (tests: as if every table came out as one colour)
+    std::string BackMostFor() const { return surfaces_.BackMostFor(); }
     std::string WaitedMostFor() const; // the most frequent reasons to wait before a read, for the performance log
     std::atomic<u64> spared{0};        // reads in place that would have waited
     void SetConcurrent(bool on) override { surfaces_.lock = &lock; surfaces_.concurrent = on; }
@@ -130,6 +131,8 @@ private:
     struct BufferUse { u32 uses = 0, fills = 0; u64 not_before = 0; };
     std::map<std::pair<u64, u64>, BufferUse> buffer_uses_; // by address and size
     u64 buffer_turn_ = 0;
+    struct LookedAt { u64 size = 0, until = 0; u32 times = 0; };
+    std::map<u64, LookedAt> looked_at_; // by address: written by programs and read by the processor (SurfaceCache::looked_at)
     std::set<u64> untraced_told_;
     void TellUntraced(const shader::CompiledShader& sh, u64 program);
     std::vector<CachedSurface*> written_mirrors_; // by this operation

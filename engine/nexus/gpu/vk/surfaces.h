@@ -26,6 +26,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <string>
 #include <vector>
@@ -265,6 +266,26 @@ public:
 private:
     std::string Create(CachedSurface& s);
     std::string MakeView(VkImage image, VkFormat format, VkImageAspectFlags aspect, u32 first, u32 count, VkImageView& out);
+public:
+    // Why pictures and buffers go back to the guest's memory through the processor, which waits for all the card's work each time.
+    struct Because {
+        SurfaceCache& c;
+        const char* const before;
+        // `processor`: 1 it reads, 2 it writes there
+        Because(SurfaceCache& s, const char* why, int processor = 0) : c(s), before(s.because_) { if (!before) c.because_ = why, c.processor_ = processor; } // (the outermost)
+        ~Because() { if (!before) c.because_ = nullptr, c.processor_ = 0; }
+        Because(const Because&) = delete;
+        Because& operator=(const Because&) = delete;
+    };
+    std::string BackMostFor() const;
+    // Buffers that programs write and the processor then read a part of: better left in the guest's memory. Taken by the renderer.
+    std::vector<std::pair<u64, u64>> looked_at;
+private:
+    const char* because_ = nullptr;
+    int processor_ = 0;
+    struct Back { u64 times = 0, ns = 0, bytes = 0; };
+    std::map<std::pair<std::string, const char*>, Back> backs_;
+    mutable std::mutex backs_lock_;
     std::string WriteBack(const std::vector<CachedSurface*>& list);
     std::string WriteInPlace(AddressSpace& as, std::vector<CachedSurface*>& list); // takes the ones it wrote out of `list`
     void Clean(CachedSurface* s); // no longer dirty, no longer held

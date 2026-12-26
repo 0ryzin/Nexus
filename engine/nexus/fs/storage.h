@@ -21,6 +21,8 @@ public:
     virtual u64 Size() const = 0;
     // Reads n bytes at off; false if the range is outside the storage or the read failed.
     virtual bool Read(u64 off, void* dst, size_t n) const = 0;
+    // Whether a read here takes no longer than the disk: nothing has to be unpacked first.
+    virtual bool Ready(u64 off, size_t n) const { (void)off; (void)n; return true; }
     bool ReadAll(std::vector<u8>& out) const { out.resize(static_cast<size_t>(Size())); return out.empty() || Read(0, out.data(), out.size()); }
 };
 using StoragePtr = std::shared_ptr<const Storage>;
@@ -53,6 +55,7 @@ public:
     bool Read(u64 off, void* dst, size_t n) const override {
         return off <= size_ && n <= size_ - off && base_->Read(off_ + off, dst, n);
     }
+    bool Ready(u64 off, size_t n) const override { return base_->Ready(off_ + off, n); }
 private:
     StoragePtr base_;
     u64 off_, size_;
@@ -69,6 +72,7 @@ public:
         : base_(std::move(base)), aes_(key), upper_(upper_iv), base_offset_(base_offset) {}
     u64 Size() const override { return base_->Size(); }
     bool Read(u64 off, void* dst, size_t n) const override;
+    bool Ready(u64 off, size_t n) const override { return base_->Ready(off, n); }
 private:
     StoragePtr base_;
     Aes128 aes_;

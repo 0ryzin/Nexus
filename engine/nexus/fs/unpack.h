@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Compressed files as storages. Original NEXUS code. A zstd stream can only be read from its start, so one
-// is unpacked in order, as far as reads need it, into a temporary file that disappears with the storage.
+// is unpacked in order, in the background from the first read on, into a temporary file that disappears with the storage.
 #pragma once
 #include <functional>
 #include <memory>
@@ -11,9 +11,10 @@
 namespace nexus::fs {
 
 struct Unpack {
+    bool in_memory = false;                               // never into a file, however large
     std::string folder;                                   // for temporary files ("": the system's folder for them)
-    std::function<bool(u64 done, u64 total)> progress;    // while a long stream is unpacked; false: give up
-    std::function<void(const std::string&)> failed;       // told why, when a read fails because of the unpacking
+    std::function<bool(u64 done, u64 total)> progress;    // while a long stream is unpacked, from another thread; false: give up
+    std::function<void(const std::string&)> failed;       // told why, when a read fails because of the unpacking (from the thread that reads)
 };
 
 // `src` holds one zstd frame that unpacks to `size` bytes. A failure makes reads fail; error() says why.
@@ -23,6 +24,7 @@ public:
     ~ZstdStorage() override;
     u64 Size() const override { return size_; }
     bool Read(u64 off, void* dst, size_t n) const override;
+    bool Ready(u64 off, size_t n) const override;
     std::string error() const;
 
 private:

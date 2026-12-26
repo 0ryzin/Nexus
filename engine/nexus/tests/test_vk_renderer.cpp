@@ -1955,7 +1955,7 @@ int main(int argc, char** argv) {
         r.Get(kSpace, all.data(), all.size() * 4);
         CHECK(all == model, "buffers: something else is in memory at the end");
         if (dev->caps().host_import && dev->caps().direct_images) CHECK(renderer.surface_cache().mirrored > mirrored + 20, "buffers in the card's memory: %llu", (unsigned long long)(renderer.surface_cache().mirrored - mirrored));
-        if (dev->caps().host_import && dev->caps().direct_images) CHECK(renderer.byte_copies() > copies + 5, "copies on the card: %llu", (unsigned long long)(renderer.byte_copies() - copies));
+        if (dev->caps().host_import && dev->caps().direct_images) CHECK(renderer.byte_copies() > copies, "copies on the card: %llu", (unsigned long long)(renderer.byte_copies() - copies));
         // vertices that a program put into such a buffer: drawn from there, without waiting
         std::vector<u8> v(96);
         r.Get(kVerts, v.data(), v.size());

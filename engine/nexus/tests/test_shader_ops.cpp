@@ -547,6 +547,34 @@ int main() {
         auto r = build([&](Asm& a) { a.Emit(ldc(3, 1, 0x14)); a.Emit(Top(0xf0c8) | 2 | (u64{0x21} << 20) | (u64{7} << 16)); a.Emit(ldg(4, 2, 0)); });
         g = FindGlobalBases(r);
         CHECK(r.Translated() && !g.unresolved.empty(), "an address from S2R: unresolved (%s)", r.Translated() ? g.unresolved.c_str() : r.unsupported[0].what.c_str());
+        // base + (index from a constant buffer + S2R) * 16: the index's word is not taken for a pointer
+        auto shl = [](u32 rd, u32 ra, u32 by) { return Top(0x3848) | rd | (u64{ra} << 8) | (u64{by} << 20) | (u64{7} << 16); };
+        auto add = [](u32 rd, u32 ra, u32 rb) { return Top(0x5c10) | rd | (u64{ra} << 8) | (u64{rb} << 20) | (u64{7} << 16); };
+        auto s2r = [](u32 rd, u32 what) { return Top(0xf0c8) | rd | (u64{what} << 20) | (u64{7} << 16); };
+        auto t = build([&](Asm& a) {
+            a.Emit(ldc(5, 1, 0x40)); a.Emit(s2r(6, 0x21)); a.Emit(add(5, 5, 6)); a.Emit(shl(5, 5, 4));
+            a.Emit(ldc(2, 1, 0x10)); a.Emit(ldc(3, 1, 0x14)); a.Emit(add(2, 5, 2)); a.Emit(stg(4, 2, 12));
+        });
+        g = FindGlobalBases(t);
+        CHECK(t.Translated() && g.unresolved.empty() && !g.stores_anywhere && g.written == (std::set<std::pair<u32, u32>>{{1, 0x10}}), "an index from a constant buffer beside the pointer: %s", g.unresolved.c_str());
+        // under one condition the registers get the pointer and the access is done; else they hold something else
+        const u64 p0 = u64{7} << 16;
+        auto u = build([&](Asm& a) {
+            a.Emit(s2r(2, 0x21)); a.Emit(s2r(3, 0x22));
+            a.Emit(0x3660000000000000ull | (2ull << 49) | (7ull << 39) | (7ull << 16) | (0ull << 20) | (2ull << 8) | (0ull << 3) | 7ull); // ISETP.EQ.AND P0, PT, R2, 0, PT
+            a.Emit(ldc(2, 1, 0x10) & ~p0); a.Emit(ldc(3, 1, 0x14) & ~p0); a.Emit(stg(4, 2, 0) & ~p0);
+        });
+        g = FindGlobalBases(u);
+        CHECK(u.Translated() && g.unresolved.empty() && !g.stores_anywhere && g.written == (std::set<std::pair<u32, u32>>{{1, 0x10}}), "a pointer set under the access's own condition: %s %s", g.unresolved.c_str(),
+              u.Translated() ? "" : u.unsupported[0].what.c_str());
+        // under another condition than the access's: not traced
+        auto w = build([&](Asm& a) {
+            a.Emit(s2r(2, 0x21)); a.Emit(s2r(3, 0x22));
+            a.Emit(0x3660000000000000ull | (2ull << 49) | (7ull << 39) | (7ull << 16) | (0ull << 20) | (2ull << 8) | (0ull << 3) | 7ull);
+            a.Emit(ldc(2, 1, 0x10) & ~p0); a.Emit(ldc(3, 1, 0x14) & ~p0); a.Emit(stg(4, 2, 0));
+        });
+        g = FindGlobalBases(w);
+        CHECK(w.Translated() && g.stores_anywhere, "a pointer set under a condition that the access has not: anywhere");
     }
     { // shared memory (compute): STS, LDS, ATOMS and BAR.SYNC in a launch with 64 bytes of it
         auto sts = [](u32 rs, u32 ra, u32 off) { return Top(0xef5c) | rs | (u64{ra} << 8) | (u64{off} << 20) | (u64{7} << 16); };

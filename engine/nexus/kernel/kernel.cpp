@@ -95,7 +95,7 @@ struct Kernel::Readers {
 void Kernel::ReadSlowly(Process& p, Thread& t, SlowRead r) {
     if (!readers_) {
         readers_ = std::make_shared<Readers>();
-        for (int k = 0; k < 2; ++k) readers_->threads.emplace_back([q = readers_.get()] { q->Main(); });
+        for (int k = 0; k < 4; ++k) readers_->threads.emplace_back([q = readers_.get()] { q->Main(); });
         AtShutdown([q = readers_] {
             { std::lock_guard<std::mutex> l(q->m); q->stop = true; q->jobs.clear(); }
             q->any.notify_all();

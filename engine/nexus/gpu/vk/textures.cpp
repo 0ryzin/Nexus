@@ -6,6 +6,7 @@
 #include "common/quick_hash.h"
 
 #include <algorithm>
+#include <optional>
 #include <cstdio>
 #include <cstring>
 
@@ -340,6 +341,8 @@ bool TextureSet::Match(Tex& t, const AddressSpace::Place& at, const std::vector<
 }
 
 std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSampler>& samplers) {
+    std::optional<SurfaceCache::Because> why_now;
+    if (surfaces_) why_now.emplace(*surfaces_, "a texture that is not as it was drawn");
     if (texs_.empty()) return {};
     const Functions& f = dev_.fn();
     const VkDevice device = dev_.device();

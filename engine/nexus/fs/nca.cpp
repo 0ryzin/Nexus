@@ -110,6 +110,7 @@ public:
         const size_t first = off < at_ ? static_cast<size_t>(std::min<u64>(n, at_ - off)) : 0;
         return (!first || before_->Read(off, dst, first)) && (first == n || after_->Read(off + first, static_cast<u8*>(dst) + first, n - first));
     }
+    bool Ready(u64 off, size_t n) const override { return off + n <= at_ ? before_->Ready(off, n) : off >= at_ ? after_->Ready(off, n) : before_->Ready(off, static_cast<size_t>(at_ - off)) && after_->Ready(at_, static_cast<size_t>(off + n - at_)); }
 private:
     StoragePtr before_, after_;
     u64 at_;

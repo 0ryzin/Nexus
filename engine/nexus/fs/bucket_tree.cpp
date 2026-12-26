@@ -29,7 +29,18 @@ public:
         }
         return true;
     }
+    bool Ready(u64 off, size_t n) const override {
+        if (off > end_ || n > end_ - off) return true; // (fails at once)
+        size_t i = static_cast<size_t>(std::upper_bound(starts_.begin(), starts_.end(), off) - starts_.begin()) - 1;
+        while (n) {
+            const size_t k = static_cast<size_t>(std::min<u64>(n, (i + 1 < starts_.size() ? starts_[i + 1] : end_) - off));
+            if (k && !PartReady(i, off, k)) return false;
+            off += k; n -= k; ++i;
+        }
+        return true;
+    }
     virtual bool Part(size_t i, u64 off, u8* dst, size_t n) const = 0;
+    virtual bool PartReady(size_t i, u64 off, size_t n) const = 0;
     std::vector<u64> starts_;
     u64 end_ = 0;
 };
@@ -39,6 +50,7 @@ public:
     StoragePtr raw_;
     std::vector<std::shared_ptr<AesCtrStorage>> by_range_; // null: not encrypted
     bool Part(size_t i, u64 off, u8* dst, size_t n) const override { return by_range_[i] ? by_range_[i]->Read(off, dst, n) : raw_->Read(off, dst, n); }
+    bool PartReady(size_t, u64 off, size_t n) const override { return raw_->Ready(off, n); }
 };
 class Indirect final : public RangeStorage {
 public:
@@ -46,6 +58,7 @@ public:
     struct Source { u64 at; u32 storage; };
     std::vector<Source> source_;
     bool Part(size_t i, u64 off, u8* dst, size_t n) const override { return from_[source_[i].storage]->Read(source_[i].at + (off - starts_[i]), dst, n); }
+    bool PartReady(size_t i, u64 off, size_t n) const override { return from_[source_[i].storage]->Ready(source_[i].at + (off - starts_[i]), n); }
 };
 class ZeroStorage final : public Storage {
 public:
@@ -68,6 +81,7 @@ public:
     struct Block { size_t index = ~size_t{0}; u64 used = 0; std::vector<u8> bytes; };
     mutable std::array<Block, 32> blocks_; // the pieces decompressed last
     mutable u64 clock_ = 0;
+    bool PartReady(size_t i, u64, size_t) const override { return piece_[i].type == 1 || data_->Ready(piece_[i].at, piece_[i].size); }
     bool Part(size_t i, u64 off, u8* dst, size_t n) const override {
         const Piece& p = piece_[i];
         const u64 in = off - starts_[i];

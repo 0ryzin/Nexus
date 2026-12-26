@@ -412,8 +412,10 @@ bool VulkanRenderer::FindFrame(const GuestMemory& memory, u64 address, GuestFram
 
 std::string VulkanRenderer::BeforeInPlace(const GlobalWindows& gw, AddressSpace& as) {
     if (gw.reach_all()) {
+        const SurfaceCache::Because why_now(surfaces_, "a program that can reach anything");
         if (std::string e = surfaces_.FlushPlace({}, &as, gw.anywhere_in_rows()); !e.empty()) return e;
     } else if (surfaces_.any_dirty()) {
+        const SurfaceCache::Because why_now(surfaces_, "what a program reaches in place");
         for (const GlobalWindows::Reach& r : gw.reach())
             if (r.device) continue;
             else if (std::string e = surfaces_.FlushPlace(as.Resolve(r.address, r.size), &as, r.rows); !e.empty()) return e;
@@ -514,6 +516,13 @@ void VulkanRenderer::TellUntraced(const shader::CompiledShader& sh, u64 program)
 void VulkanRenderer::ChooseBuffers(GlobalWindows& gw, AddressSpace& as, std::vector<GlobalWindows::Reach*>& out) {
     if (!gw.in_place() || !dev_.caps().direct_images || gw.reach_all()) return; // (a pointer that can point into any of them)
     ++buffer_turn_;
+    for (const auto& [address, size] : surfaces_.looked_at) { // what the processor reads again and again is left where it is
+        if (looked_at_.size() > 4096) looked_at_.clear();
+        LookedAt& l = looked_at_[address];
+        l.size = std::max(l.size, size);
+        if (++l.times >= 3) { l.times = 0; l.until = buffer_turn_ + 20000; }
+    }
+    surfaces_.looked_at.clear();
     // Small ones that programs write share their pages with other things, for which the processor would wait. Very large ones that
     // are filled anew all the time, and read at some places only, are better read where they are.
     constexpr u64 kWritten = u64{32} << 10, kRead = u64{4} << 10, kMost = u64{64} << 20;
@@ -522,6 +531,9 @@ void VulkanRenderer::ChooseBuffers(GlobalWindows& gw, AddressSpace& as, std::vec
         bool good = r.sized && r.size >= (r.write ? kWritten : kRead) && r.size <= kMost && as.Resolve(r.address, r.size);
         if (good)
             if (const auto it = buffer_uses_.find({r.address, r.size}); it != buffer_uses_.end()) good = it->second.not_before <= buffer_turn_;
+        if (good && r.write && !looked_at_.empty())
+            for (auto it = looked_at_.lower_bound(r.address > (kMost) ? r.address - kMost : 0); it != looked_at_.end() && it->first < r.address + r.size; ++it)
+                if (it->second.until > buffer_turn_ && r.address < it->first + it->second.size) { good = false; break; }
         (good ? out : rest).push_back(&r);
     }
     // what is reached in place as well stays there, if one of the two writes
@@ -798,6 +810,7 @@ bool VulkanRenderer::BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size, Kind
     const u64 end = gpu_addr + size < gpu_addr ? ~u64{0} : gpu_addr + size;
     if (dev_.busy() && counters_.Pending(as, gpu_addr, end) && (++why_waited_.report, !FlushBatch(flush_error_))) return false; // a report that is still to be written
     if (!surfaces_.any_dirty() || surfaces_.flushing()) return true;
+    const SurfaceCache::Because why_now(surfaces_, reading_ == kCommands && as.reading ? as.reading : reading_, kind == Kind::Read ? 1 : 2);
     flush_error_ = surfaces_.Flush(as, gpu_addr, end);
     return flush_error_.empty();
 }

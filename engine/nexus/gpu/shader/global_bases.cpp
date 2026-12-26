@@ -43,13 +43,17 @@ public:
     explicit Tracer(const ir::Program& p, bool exact = false) : p_(p), exact_(exact), block_of_(p.insts.size(), ~0u) {
         for (u32 b = 0; b < p.blocks.size(); ++b) {
             index_[p.blocks[b].begin] = b;
+            std::map<u32, u32> flags;   // predicates, in the same way
             std::map<u32, u32> written; // registers written earlier in the block (programs not yet optimised read them back)
             for (u32 v : p.blocks[b].code) {
                 block_of_[v] = b;
                 const ir::Inst& in = p.insts[v];
                 if (in.op == Opcode::SetReg) written[in.imm] = in.args[0];
-                else if (in.op == Opcode::GetReg)
+                else if (in.op == Opcode::SetPred) flags[in.imm] = in.args[0];
+                else if (in.op == Opcode::GetReg) {
                     if (auto it = written.find(in.imm); it != written.end()) source_[v] = it->second;
+                } else if (in.op == Opcode::GetPred)
+                    if (auto it = flags.find(in.imm); it != flags.end()) source_[v] = it->second;
             }
         }
         preds_.resize(p.blocks.size());
@@ -215,6 +219,29 @@ public:
         return r;
     }
 
+    // The base pointer that an access goes through. What Of finds in the two words, when that agrees. Else the pointer whose
+    // high word is part of one and whose low word is part of the other: an index can come from a constant buffer too, and a
+    // register can have been given the pointer under the condition that the access has as well.
+    Base Address(const ir::Inst& in, bool* agrees = nullptr) {
+        if (agrees) *agrees = true;
+        const Base lo = Of(in.args[0]), hi = Of(in.args[1]);
+        if (lo.kind == Base::Known && hi.kind == Base::Known && hi.slot == lo.slot && hi.offset == lo.offset + 4) return lo;
+        guard_ = in.guarded ? in.args[in.nargs - 1] : ~0u;
+        std::set<std::pair<u32, u32>> words, found;
+        std::set<u32> seen;
+        Words(in.args[1], words, seen, 0);
+        for (const auto& [slot, offset] : words) {
+            if (offset < 4) continue;
+            seen.clear();
+            if (!Adds(in.args[1], slot, offset, seen, 0)) continue;
+            seen.clear();
+            if (Adds(in.args[0], slot, offset - 4, seen, 0)) found.insert({slot, offset - 4});
+        }
+        if (found.size() == 1) return Base{Base::Known, found.begin()->first, found.begin()->second};
+        if (agrees) *agrees = false;
+        return lo;
+    }
+
     struct Set {
         std::vector<ir::HandleExpr> exprs;
         bool partial = false; // it can be something else too, that is not made of such words
@@ -257,6 +284,96 @@ public:
     }
 
 private:
+    u32 guard_ = ~0u; // Address: the condition of the access
+    // The registers' values as they come into a block: what every way into it left there.
+    template <typename F> bool Entering(u32 block, u32 reg, std::set<u32>& seen, F&& each) {
+        if (!block || preds_[block].empty()) return false;
+        if (!seen.insert(block << 9 | reg).second) return true; // (round a loop: as the ways that come from outside it)
+        for (u32 pr : preds_[block]) {
+            u32 set = ~0u;
+            for (u32 w : p_.blocks[pr].code) if (p_.insts[w].op == Opcode::SetReg && p_.insts[w].imm == reg) set = p_.insts[w].args[0];
+            if (set != ~0u ? !each(set) : !Entering(pr, reg, seen, each)) return false;
+        }
+        return true;
+    }
+    // The constant buffer words that are added up in a value.
+    void Words(u32 v, std::set<std::pair<u32, u32>>& out, std::set<u32>& seen, int depth) {
+        if (depth > 40 || out.size() > 16) return;
+        const ir::Inst& in = p_.insts[v];
+        const auto on = [&](u32 k) { Words(in.args[k], out, seen, depth + 1); };
+        switch (in.op) {
+        case Opcode::GetCbuf: if (in.nargs == 1 && p_.insts[in.args[0]].op == Opcode::Imm) out.insert({in.imm, p_.insts[in.args[0]].imm & ~3u}); break;
+        case Opcode::BitcastToU32: case Opcode::BitcastToF32: on(0); break;
+        case Opcode::IAdd: on(0); on(1); break;
+        case Opcode::Select: if (const int k = Known(in.args[0]); k) on(k > 0 ? 1 : 2); else { on(1); on(2); } break;
+        case Opcode::GetReg:
+            if (auto it = source_.find(v); it != source_.end()) Words(it->second, out, seen, depth + 1);
+            else if (in.imm < ir::kRegisters && block_of_[v] != ~0u) Entering(block_of_[v], in.imm, seen, [&](u32 w) { Words(w, out, seen, depth + 1); return true; });
+            break;
+        default: break;
+        }
+    }
+    // Whether a word is one of the terms of a value, whichever way the program came.
+    bool Adds(u32 v, u32 slot, u32 offset, std::set<u32>& seen, int depth) {
+        if (depth > 40) return false;
+        const ir::Inst& in = p_.insts[v];
+        const auto on = [&](u32 k) { return Adds(in.args[k], slot, offset, seen, depth + 1); };
+        switch (in.op) {
+        case Opcode::GetCbuf: return in.nargs == 1 && in.imm == slot && p_.insts[in.args[0]].op == Opcode::Imm && (p_.insts[in.args[0]].imm & ~3u) == offset;
+        case Opcode::BitcastToU32: case Opcode::BitcastToF32: return on(0);
+        case Opcode::IAdd: return on(0) || on(1);
+        case Opcode::Select: { const int k = Known(in.args[0]); return k ? on(k > 0 ? 1 : 2) : on(1) && on(2); }
+        case Opcode::GetReg:
+            if (auto it = source_.find(v); it != source_.end()) return Adds(it->second, slot, offset, seen, depth + 1);
+            return in.imm < ir::kRegisters && block_of_[v] != ~0u && Entering(block_of_[v], in.imm, seen, [&](u32 w) { return Adds(w, slot, offset, seen, depth + 1); });
+        default: return false;
+        }
+    }
+    // A condition without its negations and what changes nothing; `no` tells whether it is negated.
+    u32 Plain(u32 v, bool& no) const {
+        for (int n = 0; n < 32; ++n) {
+            const ir::Inst& in = p_.insts[v];
+            const auto is = [&](u32 k, u32 value) { return p_.insts[in.args[k]].op == Opcode::Imm && p_.insts[in.args[k]].imm == value; };
+            if (in.op == Opcode::LNot) { no = !no; v = in.args[0]; }
+            else if (in.op == Opcode::GetPred) { const auto it = source_.find(v); if (it == source_.end()) break; v = it->second; }
+            else if ((in.op == Opcode::LAnd && is(1, 1)) || (in.op == Opcode::LOr && is(1, 0))) v = in.args[0];
+            else if ((in.op == Opcode::LAnd && is(0, 1)) || (in.op == Opcode::LOr && is(0, 0))) v = in.args[1];
+            else break;
+        }
+        return v;
+    }
+    bool Same(u32 a, u32 b, int depth) const { // the same calculation
+        if (a == b) return true;
+        const auto through = [&](u32 v) { for (int n = 0; n < 32 && p_.insts[v].op == Opcode::GetReg; ++n) { const auto it = source_.find(v); if (it == source_.end()) break; v = it->second; } return v; };
+        a = through(a); b = through(b);
+        const ir::Inst &x = p_.insts[a], &y = p_.insts[b];
+        if (a == b) return true;
+        if (depth > 12 || x.op != y.op || x.imm != y.imm || x.aux != y.aux || x.nargs != y.nargs) return false;
+        switch (x.op) {
+        case Opcode::Imm: return true;
+        case Opcode::GetReg: case Opcode::GetPred: return block_of_[a] == block_of_[b]; // (neither was written earlier in it)
+        case Opcode::GetSpecial: case Opcode::GetCbuf: case Opcode::IAdd: case Opcode::IMul: case Opcode::Shl: case Opcode::ShrU: case Opcode::And: case Opcode::Or: case Opcode::Not:
+        case Opcode::ICmp: case Opcode::LAnd: case Opcode::LOr: case Opcode::LXor: case Opcode::LNot: case Opcode::Select: break;
+        default: return false;
+        }
+        for (u32 k = 0; k < x.nargs; ++k) if (!Same(x.args[k], y.args[k], depth + 1)) return false;
+        return true;
+    }
+    // What a condition is where the access is done: 1 true, -1 false, 0 not known.
+    int Known(u32 cond) const {
+        bool no = false;
+        const u32 c = Plain(cond, no);
+        if (p_.insts[c].op == Opcode::Imm) return (p_.insts[c].imm != 0) != no ? 1 : -1;
+        if (guard_ == ~0u) return 0;
+        std::vector<u32> holds = {guard_};
+        for (size_t k = 0; k < holds.size() && k < 8; ++k) {
+            bool other = false;
+            const u32 g = Plain(holds[k], other);
+            if (Same(c, g, 0)) return no == other ? 1 : -1;
+            if (p_.insts[g].op == Opcode::LAnd && !other) { holds.push_back(p_.insts[g].args[0]); holds.push_back(p_.insts[g].args[1]); }
+        }
+        return 0;
+    }
     // The address in an Ampere constant buffer descriptor (two words, bits 44:0 address / 16), as the translator
     // takes it out: low << 4, and (high & 0x1FFF) << 4 | low >> 28.
     Base Descriptor(const ir::Inst& in) {
@@ -452,11 +569,12 @@ GlobalBases FindGlobalBases(const ir::Program& p) {
             if (store) out.written_images.insert(in.aux - 1);
             continue;
         }
-        const Base lo = t.Of(in.args[0]), hi = t.Of(in.args[1]);
+        bool agrees = false;
+        const Base lo = t.Address(in, &agrees), hi = agrees ? Base{Base::Known, lo.slot, lo.offset + 4} : t.Of(in.args[1]);
         if (store && !(lo.kind == Base::Known && hi.kind == Base::Known && hi.slot == lo.slot && hi.offset == lo.offset + 4)) out.stores_anywhere = true;
         if (lo.kind != Base::Known) {
             out.unresolved = "a global memory address that is not a constant-buffer base pointer plus offsets (instruction at 0x" +
-                             [&] { char b[16]; std::snprintf(b, sizeof b, "%x", in.guest_offset); return std::string(b); }() + "): " + t.Describe(in.args[0]).substr(0, 300);
+                             [&] { char b[16]; std::snprintf(b, sizeof b, "%x", in.guest_offset); return std::string(b); }() + "): " + t.Describe(in.args[0]).substr(0, 300) + " | " + t.Describe(in.args[1]).substr(0, 300);
             continue;
         }
         if (!(hi.kind == Base::Known && hi.slot == lo.slot && hi.offset == lo.offset + 4)) {
@@ -485,7 +603,7 @@ std::map<u32, u32> GroupGlobalAccesses(const ir::Program& p, u32 most, std::set<
         for (u32 v : b.code) {
             const ir::Inst& in = p.insts[v];
             if (in.op != Opcode::GlobalLoad && in.op != Opcode::GlobalStore && in.op != Opcode::GlobalAtomic) continue;
-            const Base lo = t.Of(in.args[0]);
+            const Base lo = in.aux ? Base{} : t.Address(in);
             const std::pair<u32, u32> key = in.aux ? std::pair{kImageSlot + in.aux - 1, 0u} : lo.kind == Base::Known ? std::pair{lo.slot, lo.offset} : std::pair{~0u, in.guest_offset};
             if (untraced && !in.aux && lo.kind != Base::Known) untraced->insert(v);
             const auto [it, fresh] = groups.try_emplace(key, static_cast<u32>(groups.size()));

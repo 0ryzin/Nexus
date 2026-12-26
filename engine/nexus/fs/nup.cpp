@@ -6,6 +6,7 @@
 #include <cstring>
 #include <list>
 
+#include "common/host_stats.h"
 #include "common/sha256.h"
 #include "common/zstd.h"
 
@@ -18,35 +19,33 @@ const char* const kDamaged = "the NUP package is damaged";
 
 // The unpacked small files that were read last, shared by a container's files.
 struct Kept {
-    static constexpr u64 kMost = 256u << 20;
+    const u64 most = [] { const u64 ram = HostStats::Installed() >> 30; return u64{ram && ram < 20 ? 128u : 256u} << 20; }();
     std::mutex m;
-    std::list<std::pair<const void*, std::shared_ptr<const std::vector<u8>>>> files; // the newest first
+    std::list<std::pair<const void*, std::shared_ptr<const ZstdStorage>>> files; // the newest first
     u64 bytes = 0;
 };
 
+// A small file, unpacked in memory (by a thread of its own: others are read meanwhile) and forgotten when others were read since.
 class PackedFile final : public Storage {
 public:
     PackedFile(StoragePtr src, u64 size, std::shared_ptr<Kept> kept) : src_(std::move(src)), size_(size), kept_(std::move(kept)) {}
     u64 Size() const override { return size_; }
-    bool Read(u64 off, void* dst, size_t n) const override {
-        if (off > size_ || n > size_ - off) return false;
-        const auto d = Data();
-        if (!d) return false;
-        std::memcpy(dst, d->data() + off, n);
-        return true;
-    }
+    bool Read(u64 off, void* dst, size_t n) const override { return off <= size_ && n <= size_ - off && Data(true)->Read(off, dst, n); }
+    bool Ready(u64 off, size_t n) const override { const auto d = Data(false); return d && d->Ready(off, n); }
 
 private:
-    std::shared_ptr<const std::vector<u8>> Data() const {
+    std::shared_ptr<const ZstdStorage> Data(bool make) const {
+        std::vector<std::shared_ptr<const ZstdStorage>> gone; // (their threads end outside of the lock)
         std::lock_guard<std::mutex> l(kept_->m);
         for (auto it = kept_->files.begin(); it != kept_->files.end(); ++it)
             if (it->first == this) { kept_->files.splice(kept_->files.begin(), kept_->files, it); return it->second; }
-        std::vector<u8> packed;
-        auto d = std::make_shared<std::vector<u8>>();
-        if (!src_->ReadAll(packed) || !ZstdDecompress(packed, static_cast<size_t>(size_), *d).empty()) return nullptr;
+        if (!make) return nullptr;
+        Unpack how;
+        how.in_memory = true;
+        auto d = std::make_shared<const ZstdStorage>(src_, size_, std::move(how));
         kept_->files.emplace_front(this, d);
         kept_->bytes += size_;
-        while (kept_->bytes > Kept::kMost && kept_->files.size() > 1) { kept_->bytes -= kept_->files.back().second->size(); kept_->files.pop_back(); }
+        while (kept_->bytes > kept_->most && kept_->files.size() > 1) { kept_->bytes -= kept_->files.back().second->Size(); gone.push_back(std::move(kept_->files.back().second)); kept_->files.pop_back(); }
         return d;
     }
     StoragePtr src_;

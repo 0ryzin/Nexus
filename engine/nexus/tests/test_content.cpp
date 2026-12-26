@@ -4,6 +4,7 @@
 // game's and the update's data with a counter that changes from range to range), add-ons, a compressed
 // RomFS, a firmware folder with a font and a version, damaged and mismatched files; and font decoding and
 // collections with fonts made here.
+#include <atomic>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -338,16 +339,16 @@ void Long(const std::string& dir) {
     const u64 total = u64{blocks} * size;
     fs::Unpack u;
     u.folder = dir + "/unpacked";
-    u64 told = 0;
-    bool go_on = true;
+    std::atomic<u64> told = 0;
+    std::atomic<bool> go_on = true;
     std::string why;
     u.progress = [&](u64 done, u64 all) { told = done; return all == total && go_on; };
     u.failed = [&](const std::string& e) { why = e; };
     {
         fs::ZstdStorage s(std::make_shared<fs::MemoryStorage>(z), total, u);
         u8 b[3];
-        CHECK(s.Read(size - 1, b, 3) && b[0] == 0 && b[1] == 1 && b[2] == 1 && told == 0, "the start, without the rest");
-        CHECK(s.Read(total - 1, b, 1) && b[0] == static_cast<u8>(blocks - 1) && told > total / 2, "the end");
+        CHECK(!s.Ready(0, 1) && s.Read(size - 1, b, 3) && b[0] == 0 && b[1] == 1 && b[2] == 1 && s.Ready(size - 1, 3), "the start");
+        CHECK(s.Read(total - 1, b, 1) && b[0] == static_cast<u8>(blocks - 1) && told > total / 2 && s.Ready(0, static_cast<size_t>(total)), "the end");
         CHECK(s.Read(300 * u64{size} - 1, b, 2) && b[0] == static_cast<u8>(299) && b[1] == static_cast<u8>(300) && !s.Read(total - 1, b, 2), "back in the middle");
     }
     go_on = false;
