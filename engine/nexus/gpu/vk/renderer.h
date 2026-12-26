@@ -15,9 +15,11 @@
 #include <atomic>
 #include <chrono>
 #include <map>
+#include <mutex>
 #include <set>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "gpu/renderer.h"
@@ -68,6 +70,8 @@ public:
     // Why the renderer waited for the device: a synchronisation point, an engine's reads and writes, a change of mappings.
     struct Waits { std::atomic<u64> sync{0}, read{0}, write{0}, map{0}, report{0}; };
     const Waits& waits() const { return why_waited_; }
+    std::string WaitedMostFor() const; // the most frequent reasons to wait before a read, for the performance log
+    std::atomic<u64> spared{0};        // reads in place that would have waited
     void SetConcurrent(bool on) override { surfaces_.lock = &lock; surfaces_.concurrent = on; }
     // AccessObserver: render targets that overlap an engine's access are written back first
     bool BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size, Kind kind) override;
@@ -108,7 +112,20 @@ private:
     void AfterInPlace(const GlobalWindows& gw, const AddressSpace& as);
     bool batch_in_place_ = false; // recorded work that is not done uses guest memory in place (global memory)
     // Where: an engine's own access has to wait for that work only when they touch the same bytes and one writes.
-    struct InPlaceUse { AddressSpace::Place at; bool write = false; u64 batch = 0; }; // (no place: anywhere)
+    struct InPlaceUse { AddressSpace::Place at; bool write = false; u64 batch = 0; u64 program = 0; }; // (no place: anywhere)
+    // Vertices and constants that work before this operation, not known to have ended, writes in place: they are read in place as
+    // well, instead of waiting for that work to copy them. False: the usual way.
+    bool ReadInPlace(AddressSpace& as, u64 address, u64 size, VkBuffer& buffer, VkDeviceSize& offset);
+    std::vector<AddressSpace::Place> read_in_place_; // of this operation; noted once it is recorded
+    u64 program_ = 0;                                // the operation's (the pixel program, or the vertex program), for the reasons
+    const char* reading_ = kCommands;                // what the renderer reads now
+    static constexpr const char* kCommands = "commands, programs and copies";
+    struct Reading { // (what is read next, until the operation ends)
+        VulkanRenderer& r;
+        ~Reading() { r.reading_ = kCommands; }
+    };
+    mutable std::mutex waited_lock_;
+    std::map<std::tuple<std::string, u64, bool>, u64> waited_for_; // what was read, the program that wrote, whether anywhere: how often
     std::vector<InPlaceUse> batch_uses_;
     Waits why_waited_;
     bool signalling_ = false; // a signal is being written: what it says is done is not looked for

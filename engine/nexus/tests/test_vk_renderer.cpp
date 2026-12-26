@@ -1730,6 +1730,46 @@ int main(int argc, char** argv) {
         sa.Emit(i32(9, 0xFF, 0x0D15)); sa.Emit(mem(0xeedc, 9, 4, 0));
         sa.Exit();
         const auto load_prog = la.Finish(), store_prog = sa.Finish();
+        for (const bool constants : {false, true}) { // vertices, and constants, that a launch just before the draw writes: read where they are, without waiting for it
+            Rig r(&renderer);
+            r.Setup(colours, 0.25f);
+            r.Target(0xD5, true, kW * 4);
+            shader_asm::Asm pa; // [c0[0]] = [c0[0x10]], both with their sizes behind them
+            for (u32 k = 0; k < 2; ++k) { pa.Emit(shader_programs::Ldc(4 + k, 0, 0x10 + 4 * k)); pa.Emit(shader_programs::Ldc(6 + k, 0, 4 * k)); }
+            pa.Emit(mem(0xeed4, 9, 4, 0)); pa.Emit(mem(0xeedc, 9, 6, 0));
+            pa.Exit();
+            const auto words = pa.Finish();
+            const u64 to = constants ? kCbuf + 8 : kVerts + 32 + 16 + 4; // the pixel program's alpha; the second vertex's green
+            const float v = constants ? 0.75f : 0.5f;
+            r.Put(kOut, &v, 4);
+            r.Put(kRegion + 0x800, words.data(), words.size() * 8);
+            const u32 c[8] = {u32(to), u32(to >> 32), 4, 0, u32(kOut), u32(kOut >> 32), 4, 0};
+            r.Put(kCbuf + 0x300, c, sizeof c);
+            u32 qmd[64] = {};
+            auto set = [&qmd](u32 hi, u32 lo, u32 x) { for (u32 b = lo; b <= hi; ++b) { const u32 bit = (x >> (b - lo)) & 1u; qmd[b / 32] = (qmd[b / 32] & ~(1u << (b % 32))) | (bit << (b % 32)); } };
+            set(583, 580, 1); set(579, 576, 7); set(287, 256, 0x800);
+            set(415, 384, 1); set(431, 416, 1); set(447, 432, 1); set(607, 592, 1); set(623, 608, 1); set(639, 624, 1);
+            set(640, 640, 1); set(959, 928, u32(kCbuf + 0x300)); set(967, 960, u32((kCbuf + 0x300) >> 32)); set(991, 975, 0x100);
+            r.Put(kQmd, qmd, sizeof qmd);
+            r.IncSub(1, 0x000, {0xB1C0});
+            r.IncSub(1, 0x1608, {u32(kRegion >> 32), u32(kRegion)});
+            r.IncSub(1, 0x02B4, {u32(kQmd >> 8)});
+            r.IncSub(1, 0x02BC, {3});
+            r.Draw();
+            const u64 spared = renderer.spared, waited = renderer.waits().read;
+            const bool ok = r.Submit(gap);
+            u32 px = 0;
+            r.Get(kTarget + (kH - 1) * kW * 4 + (kW - 1) * 4, &px, 4);
+            float changed[3][4], e[3]; // (green: the second vertex has another)
+            std::memcpy(changed, colours, sizeof changed);
+            changed[1][1] = 0.5f;
+            Expected(changed, kW - 1, kH - 1, e);
+            const float want = constants ? 0.75f : e[1];
+            const float got = float(constants ? px >> 24 : px >> 8 & 0xFF) / 255;
+            CHECK(ok && std::fabs(got - want) < 0.03f, "%s that a launch wrote: %s, %g instead of %g", constants ? "constants" : "vertices", gap.c_str(), got, want);
+            if (dev->caps().host_import && (constants || dev->caps().vertex_formats)) CHECK(renderer.spared == spared + 1 && renderer.waits().read == waited, "%s that a launch wrote: %llu read in place, %llu waits", constants ? "constants" : "vertices",
+                                                                                   (unsigned long long)(renderer.spared - spared), (unsigned long long)(renderer.waits().read - waited));
+        }
         { // a program that chooses its constants with a register can reach 64 KiB of them; the buffer is bound with that size and only
           // its first page is there. What is there is read, and only the rest is zeros (Unreal's colour table is made this way).
             constexpr u64 kLast = kGpu + kSize - 0x1000;
@@ -4118,6 +4158,28 @@ int main(int argc, char** argv) {
         if (g_prebuilt) CHECK(made <= 2, "%zu pipelines were made at a draw though all were known", made); // (a test with a shader cache of its own)
         else CHECK(made > 100 && disk.pipelines()->size() + 2 >= made, "%zu pipelines made, %zu noted", made, disk.pipelines()->size());
         CHECK(disk.Save().empty(), "the cache is written");
+    }
+    if (dev->caps().host_import) { // of a large heap only what the graphics card has mapped is taken in: the rest takes no room until the game uses it
+        constexpr u64 MiB = 1u << 20, kHeap = 0x4000000000, kAt = 0x200000000;
+        vk::GuestMemoryView view(*dev);
+        auto heap = std::make_shared<mem::AddressSpace>();
+        CHECK(heap->MapNew(kHeap, 512 * MiB, mem::PermRW) == mem::Result::Ok, "a heap");
+        AddressSpace as;
+        as.Configure(0x20000, 0x1000000, 0x100000000, 1ull << 40);
+        as.Reserve(512 * MiB, 0x20000, 0, true, kAt);
+        const auto map = [&](u64 at, u64 size) { as.Map(heap, kHeap + at * MiB, size * MiB, 0x20000, 0, true, kAt + at * MiB); };
+        map(10, 1); map(11, 1); map(71, 3); map(300, 1);
+        std::string e = view.Prepare(as);
+        auto st = view.stats();
+        CHECK(e.empty() && st.imports == 3 && st.imported_bytes == 8 * MiB, "a heap taken in: %s, %llu pieces, %llu KiB", e.c_str(), (unsigned long long)st.imports, (unsigned long long)(st.imported_bytes >> 10));
+        CHECK(view.Find(kAt + 71 * MiB, 3 * MiB) && view.Find(kAt + 300 * MiB, MiB) && !view.Find(kAt + 200 * MiB, 4), "a heap taken in: places");
+        const u64 before = view.Find(kAt + 10 * MiB, 4);
+        map(12, 58); // more beside it: what is held stays as it is
+        view.BeginOperation();
+        e = view.Prepare(as);
+        st = view.stats();
+        CHECK(e.empty() && view.Find(kAt + 10 * MiB, 4) == before && view.Find(kAt + 12 * MiB, 58 * MiB) && st.imported_bytes == 66 * MiB, "a heap taken in: more of it (%llu KiB in %llu)", (unsigned long long)(st.imported_bytes >> 10), (unsigned long long)st.imports);
+        view.Reset();
     }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

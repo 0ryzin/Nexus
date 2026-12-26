@@ -2,6 +2,7 @@
 // NEXUS Vulkan device. Original NEXUS code.
 #include "gpu/vk/device.h"
 
+#include "common/memory_use.h"
 #include "common/host_alloc.h"
 
 #include <algorithm>
@@ -464,7 +465,10 @@ bool Device::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host
     if (bda) ai.pNext = &flags;
     NEXUS_VK_TRY(f_.vkAllocateMemory(device_, &ai, nullptr, &out.memory), "vkAllocateMemory");
     NEXUS_VK_TRY(f_.vkBindBufferMemory(device_, out.buffer, out.memory, 0), "vkBindBufferMemory");
-    if (host) NEXUS_VK_TRY(f_.vkMapMemory(device_, out.memory, 0, VK_WHOLE_SIZE, 0, &out.map), "vkMapMemory");
+    if (host) {
+        NEXUS_VK_TRY(f_.vkMapMemory(device_, out.memory, 0, VK_WHOLE_SIZE, 0, &out.map), "vkMapMemory");
+        if (!(memory_.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) (out.counted = &MemoryUse::Of().device_buffers)->fetch_add(size);
+    }
     if (bda) {
         VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
         info.buffer = out.buffer;
@@ -484,7 +488,7 @@ bool Device::ImportHost(void* host, VkDeviceSize size, Buffer& out, std::string&
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.pNext = &ext;
     bi.size = size;
-    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
     bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     NEXUS_VK_TRY(f_.vkCreateBuffer(device_, &bi, nullptr, &out.buffer), "vkCreateBuffer (imported)");
     VkMemoryRequirements req;
@@ -520,6 +524,7 @@ bool Device::ImportHost(void* host, VkDeviceSize size, Buffer& out, std::string&
     VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
     info.buffer = out.buffer;
     out.address = f_.vkGetBufferDeviceAddress(device_, &info);
+    (out.counted = &MemoryUse::Of().taken_in)->fetch_add(size);
     return true;
 }
 
@@ -651,7 +656,20 @@ void Device::DestroyBufferNow(Buffer& b) {
     if (b.map) f_.vkUnmapMemory(device_, b.memory);
     if (b.buffer) f_.vkDestroyBuffer(device_, b.buffer, nullptr);
     if (b.memory) f_.vkFreeMemory(device_, b.memory, nullptr);
+    if (b.counted) b.counted->fetch_sub(b.size);
     b = Buffer{};
+}
+
+// Loading takes many shared buffers at once; those that none of the last batches needed go back.
+void Device::TrimChunks() {
+    idle_chunks_ = std::min(idle_chunks_, chunks_.free.size());
+    if (++idle_batches_ < 256) return;
+    for (size_t n = idle_chunks_ > 2 ? idle_chunks_ - 2 : 0; n; --n) {
+        DestroyBufferNow(chunks_.free.front()); // (free: no work uses them)
+        chunks_.free.erase(chunks_.free.begin());
+    }
+    idle_chunks_ = SIZE_MAX;
+    idle_batches_ = 0;
 }
 
 void Device::Defer(std::function<void()> f) {
@@ -757,6 +775,7 @@ bool Device::Retire(bool wait, std::string& why) {
     std::vector<std::function<void()>> run;
     run.swap(s.deferred);
     for (auto& f : run) f();
+    TrimChunks();
     if (lost_.empty()) return true;
     why = lost_;
     return false;

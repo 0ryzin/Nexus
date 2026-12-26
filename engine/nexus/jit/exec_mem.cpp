@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include "common/memory_use.h"
+
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
@@ -67,6 +69,7 @@ ExecArena::ExecArena(size_t capacity) {
 
 ExecArena::~ExecArena() {
     if (!base_) return;
+    MemoryUse::Of().code -= used_;
 #if defined(_WIN32)
     if (write_) { UnmapViewOfFile(write_); UnmapViewOfFile(base_); } else VirtualFree(base_, 0, MEM_RELEASE);
 #else
@@ -120,12 +123,14 @@ const void* ExecArena::Commit(const u8* code, size_t n) {
     // cleaning by either view's address does)
     __builtin___clear_cache(reinterpret_cast<char*>(base_ + off), reinterpret_cast<char*>(base_ + off + n));
 #endif
+    MemoryUse::Of().code += off + n - used_;
     used_ = off + n;
     return base_ + off;
 }
 
 void ExecArena::Reset() {
     if (!base_ || !used_) return;
+    MemoryUse::Of().code -= used_;
     Protect(0, used_, true);
     u8* const w = write_ ? write_ : base_;
 #if defined(__aarch64__)

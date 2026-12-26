@@ -5,7 +5,19 @@
 #include <algorithm>
 #include <cstring>
 #include <shared_mutex>
+#include <map>
 #include <stdexcept>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <psapi.h>
+#undef Yield
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace nexus::mem {
 
@@ -23,7 +35,50 @@ u8 NeedBit(Access k) {
 }
 } // namespace
 
+namespace {
+// Every host allocation that backs blocks, for MeasureGuestRam.
+struct Known {
+    std::mutex lock;
+    std::map<const u8*, u64> all;
+    static Known& The() { static Known* const k = new Known; return *k; }
+    void Add(const u8* p, u64 n) { std::lock_guard<std::mutex> g(lock); all[p] = n; }
+    void Remove(const u8* p) { std::lock_guard<std::mutex> g(lock); all.erase(p); }
+};
+} // namespace
+
+GuestRam MeasureGuestRam() {
+    GuestRam r;
+    Known& k = Known::The();
+    std::lock_guard<std::mutex> g(k.lock); // (none goes meanwhile)
+    constexpr size_t kBatch = 4096;
+#ifdef _WIN32
+    static std::vector<PSAPI_WORKING_SET_EX_INFORMATION> ask(kBatch);
+#endif
+    for (const auto& [p, size] : k.all) {
+        r.size += size;
+#ifdef _WIN32
+        for (u64 at = 0; at < size;) {
+            DWORD n = 0;
+            for (; n < kBatch && at < size; ++n, at += kHostAllocationAlign) ask[n] = {const_cast<u8*>(p) + at, {}};
+            if (!K32QueryWorkingSetEx(GetCurrentProcess(), ask.data(), n * sizeof ask[0])) return r;
+            for (DWORD i = 0; i < n; ++i) r.resident += ask[i].VirtualAttributes.Valid ? kHostAllocationAlign : 0;
+        }
+#elif defined(__linux__)
+        const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE)), step = std::max<size_t>(kHostAllocationAlign / page, 1);
+        std::vector<unsigned char> there(kBatch * step);
+        for (u64 at = 0; at < size; at += there.size() * page) {
+            const u64 n = std::min<u64>(there.size() * page, size - at);
+            if (mincore(const_cast<u8*>(p) + at, n, there.data())) return r;
+            for (size_t i = 0; i < n / page; i += step) r.resident += there[i] & 1 ? kHostAllocationAlign : 0;
+        }
+#endif
+    }
+    return r;
+}
+
 struct HostChunk {
+    HostChunk() { Known::The().Add(memory.get(), MemoryBlock::kChunk); }
+    ~HostChunk() { Known::The().Remove(memory.get()); }
     static constexpr size_t kUnits = MemoryBlock::kChunk / kHostAllocationAlign;
     HostAllocation memory = AllocateHost(MemoryBlock::kChunk);
     std::vector<bool> taken = std::vector<bool>(kUnits), dirty = std::vector<bool>(kUnits); // (under Pool's lock)
@@ -46,7 +101,7 @@ bool Take(HostChunk& c, size_t n, size_t& at) {
 } // namespace
 
 MemoryBlock::MemoryBlock(u64 size) : size_((size + kPageMask) & ~kPageMask) {
-    if (size_ > kShared) { own_ = AllocateHost(size_); data_ = own_.get(); return; }
+    if (size_ > kShared) { own_ = AllocateHost(size_); data_ = own_.get(); Known::The().Add(data_, HostAllocationSize(size_)); return; }
     const size_t n = static_cast<size_t>(HostAllocationSize(size_ ? size_ : 1) / kHostAllocationAlign);
     size_t at = 0;
     std::vector<bool> used;
@@ -70,7 +125,7 @@ MemoryBlock::MemoryBlock(u64 size) : size_((size + kPageMask) & ~kPageMask) {
     for (size_t k = 0; k < n; ++k) if (used[k]) std::memset(data_ + k * kHostAllocationAlign, 0, kHostAllocationAlign); // new memory is empty
 }
 MemoryBlock::~MemoryBlock() {
-    if (!chunk_) return;
+    if (!chunk_) { Known::The().Remove(data_); return; }
     std::lock_guard<std::mutex> g(ThePool().lock);
     const size_t at = static_cast<size_t>(data_ - chunk_->memory.get()) / kHostAllocationAlign, n = static_cast<size_t>(HostAllocationSize(size_ ? size_ : 1) / kHostAllocationAlign);
     for (size_t k = 0; k < n; ++k) chunk_->taken[at + k] = false;

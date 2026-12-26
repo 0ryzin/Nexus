@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "common/memory_use.h"
+#include "memory/address_space.h"
 #include "common/named_thread.h"
 #include "abi/perf_log.h"
 
@@ -34,7 +36,7 @@ std::string PerfLog::Open(const std::string& path, const std::string& head) {
     file_ = std::fopen(p.c_str(), "w");
 #endif
     if (!file_) return "the performance log cannot be written";
-    std::fprintf(file_, "%s\n   play s  frames     fps  1%%low  worst ms  >50ms   cpu %%  gpu ms/f  gpu wait %%  waits/frame  draws/frame  programs  pipelines  shaders ms   RAM MiB  VRAM MiB  %% of a processor, by thread\n", head.c_str());
+    std::fprintf(file_, "%s\n   play s  frames     fps  1%%low  worst ms  >50ms   cpu %%  gpu ms/f  gpu wait %%  waits/frame  draws/frame  programs  pipelines  shaders ms   RAM MiB  VRAM MiB  game (of)     driver  buffers  code  %% of a processor, by thread\n", head.c_str());
     std::fflush(file_);
     begin_ = line_ = last_ = clock::now();
     host_before_ = HostStats::Now();
@@ -59,6 +61,8 @@ void PerfLog::Write(const Counters& now, double seconds) {
     std::vector<float> f;
     { std::lock_guard<std::mutex> l(m_); f.swap(frames_); }
     const HostStats host = HostStats::Now();
+    const mem::GuestRam guest = mem::MeasureGuestRam();
+    const MemoryUse& use = MemoryUse::Of();
     const double wall = std::chrono::duration<double>(clock::now() - line_).count();
     const u64 slow = static_cast<u64>(std::count_if(f.begin(), f.end(), [](float x) { return x > 50; }));
     std::string threads;
@@ -72,12 +76,13 @@ void PerfLog::Write(const Counters& now, double seconds) {
     }
     threads_before_ = times;
     const double draws = f.empty() ? 0 : static_cast<double>(now.draws - before_.draws) / static_cast<double>(f.size());
-    std::fprintf(file_, "%9.0f %7zu %7.1f %6.1f %9.1f %6llu %7.0f %9.2f %11.1f %12.1f %12.0f %9llu %10llu %11.1f %9.0f %9.0f  %s\n", played_, f.size(), seconds > 0 ? static_cast<double>(f.size()) / seconds : 0, Low1(f),
+    std::fprintf(file_, "%9.0f %7zu %7.1f %6.1f %9.1f %6llu %7.0f %9.2f %11.1f %12.1f %12.0f %9llu %10llu %11.1f %9.0f %9.0f %5.0f %5.0f %10.0f %8.0f %5.0f  %s\n", played_, f.size(), seconds > 0 ? static_cast<double>(f.size()) / seconds : 0, Low1(f),
                  f.empty() ? 0.0 : static_cast<double>(*std::max_element(f.begin(), f.end())), static_cast<unsigned long long>(slow), wall > 0 ? (host.cpu - host_before_.cpu) / wall * 100 : 0,
                  f.empty() ? 0 : Ms(now.gpu_busy_ns - before_.gpu_busy_ns) / static_cast<double>(f.size()),
                  wall > 0 ? Ms(now.gpu_wait_ns - before_.gpu_wait_ns) / wall / 10 : 0, f.empty() ? 0 : static_cast<double>(now.gpu_waits - before_.gpu_waits) / static_cast<double>(f.size()), draws, static_cast<unsigned long long>(now.programs - before_.programs),
                  static_cast<unsigned long long>(now.pipelines - before_.pipelines), Ms(now.program_ns - before_.program_ns + now.pipeline_ns - before_.pipeline_ns), static_cast<double>(host.memory) / kMiB,
-                 static_cast<double>(now.video_memory) / kMiB, threads.c_str());
+                 static_cast<double>(now.video_memory) / kMiB, static_cast<double>(guest.resident) / kMiB, static_cast<double>(guest.size) / kMiB, static_cast<double>(use.taken_in) / kMiB,
+                 static_cast<double>(use.device_buffers) / kMiB, static_cast<double>(use.code) / kMiB, threads.c_str());
     std::fflush(file_);
     most_memory_ = std::max(most_memory_, host.memory);
     most_video_ = std::max(most_video_, now.video_memory);

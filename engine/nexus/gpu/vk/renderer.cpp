@@ -65,14 +65,26 @@ struct Constants {
     struct Part { const ConstantBufferBinding* b; u32 bytes; VkDeviceSize at = 0; };
     std::vector<Part> parts;
     Device::Buffer buffer;
+    std::function<bool(u64 address, u64 size, VkBuffer&, VkDeviceSize&)> in_place; // (VulkanRenderer::ReadInPlace)
+    std::vector<VkDescriptorBufferInfo> direct; // by part: where it is read in place
     void Add(const ConstantBufferBinding* b, u32 bytes) { parts.push_back({b, bytes ? bytes : kCbufBytes}); }
     std::string Read(Device& dev, AddressSpace& as, std::vector<std::string>& notices) {
         VkDeviceSize total = 0;
-        for (Part& p : parts) { p.at = total; total += (p.bytes + 255u) & ~255u; } // (minUniformBufferOffsetAlignment is at most 256)
+        direct.assign(parts.size(), {});
+        for (size_t k = 0; k < parts.size(); ++k) {
+            Part& p = parts[k];
+            VkDescriptorBufferInfo& d = direct[k];
+            if (in_place && p.b->valid && !p.b->host && p.b->size >= p.bytes && in_place(p.b->address, p.bytes, d.buffer, d.offset) && d.offset % 256 == 0) { d.range = p.bytes; continue; }
+            d = {};
+            p.at = total;
+            total += (p.bytes + 255u) & ~255u; // (minUniformBufferOffsetAlignment is at most 256)
+        }
         if (!total) return {};
         std::string why;
         if (!dev.Transient(total, 256, buffer, why)) return why;
-        for (const Part& p : parts) {
+        for (size_t k = 0; k < parts.size(); ++k) {
+            if (direct[k].buffer) continue;
+            const Part& p = parts[k];
             u8* const to = static_cast<u8*>(buffer.map) + p.at;
             const u32 n = p.b->valid ? std::min(p.b->size, p.bytes) : 0;
             if (n && !p.b->Read(as, 0, to, n)) { // left from work that is over, or bound longer than what is mapped: what is there counts
@@ -85,7 +97,7 @@ struct Constants {
         }
         return {};
     }
-    VkDescriptorBufferInfo Info(size_t i) const { return {buffer.buffer, buffer.offset + parts[i].at, parts[i].bytes}; }
+    VkDescriptorBufferInfo Info(size_t i) const { if (direct[i].buffer) return direct[i]; return {buffer.buffer, buffer.offset + parts[i].at, parts[i].bytes}; }
 };
 
 float F(u32 v) { return std::bit_cast<float>(v); }
@@ -408,11 +420,36 @@ void VulkanRenderer::NoteInPlace(const AddressSpace::Place& at, bool write) {
     if (batch_uses_.size() >= 64) std::erase_if(batch_uses_, [done = dev_.completed()](const InPlaceUse& u) { return u.batch <= done; });
     for (InPlaceUse& u : batch_uses_) // (draws that follow each other use much the same)
         if (!at ? !u.at : u.at.memory == at.memory && u.at.lo <= at.lo && u.at.hi >= at.hi) {
-            if (u.write || !write) { u.batch = batch; return; }
-            if (u.at.lo == at.lo && u.at.hi == at.hi) { u.write = true; u.batch = batch; return; }
+            if (u.write || !write) { u.batch = batch; if (write) u.program = program_; return; }
+            if (u.at.lo == at.lo && u.at.hi == at.hi) { u.write = true; u.batch = batch; u.program = program_; return; }
         }
     if (batch_uses_.size() >= 256) batch_uses_ = {{{}, true, batch}}; // too many to look through for every access
-    batch_uses_.push_back({at, write, batch});
+    batch_uses_.push_back({at, write, batch, program_});
+}
+bool VulkanRenderer::ReadInPlace(AddressSpace& as, u64 address, u64 size, VkBuffer& buffer, VkDeviceSize& offset) {
+    if (!size || !batch_in_place_ || !dev_.busy() || !view_.available()) return false;
+    const AddressSpace::Place at = as.Resolve(address, size);
+    if (!at) return false;
+    const u64 done = dev_.completed();
+    if (std::none_of(batch_uses_.begin(), batch_uses_.end(), [&](const InPlaceUse& u) { return u.write && u.batch > done && (!u.at || u.at.Overlaps(at)); })) return false;
+    if (!view_.Prepare(as).empty() || !view_.Find(address, size, buffer, offset)) { buffer = VK_NULL_HANDLE; return false; }
+    if (surfaces_.any_dirty() && !surfaces_.FlushPlace(at, &as).empty()) { buffer = VK_NULL_HANDLE; return false; } // (the usual way says why)
+    read_in_place_.push_back(at);
+    ++spared;
+    return true;
+}
+std::string VulkanRenderer::WaitedMostFor() const {
+    std::lock_guard<std::mutex> g(waited_lock_);
+    std::vector<std::pair<u64, std::string>> most;
+    for (const auto& [why, n] : waited_for_) {
+        char b[160];
+        std::snprintf(b, sizeof b, "%llu to read %s after program 0x%llx%s", static_cast<unsigned long long>(n), std::get<0>(why).c_str(), static_cast<unsigned long long>(std::get<1>(why)), std::get<2>(why) ? " (it can write anywhere)" : "");
+        most.emplace_back(n, b);
+    }
+    std::sort(most.rbegin(), most.rend());
+    std::string s;
+    for (size_t k = 0; k < most.size() && k < 12; ++k) s += "\n    " + most[k].second;
+    return s;
 }
 bool VulkanRenderer::InTheWay(const AddressSpace& as, u64 gpu_addr, u64 size, Kind kind) {
     if (kind == Kind::Map) return false; // (the work goes by the host's addresses, which stay until it is done)
@@ -422,11 +459,23 @@ bool VulkanRenderer::InTheWay(const AddressSpace& as, u64 gpu_addr, u64 size, Ki
     for (const InPlaceUse& u : batch_uses_) {
         if (u.batch <= done || (kind == Kind::Read && !u.write)) continue;
         if (!looked) { at = as.Resolve(gpu_addr, size); looked = true; }
-        if (!u.at || !at || u.at.Overlaps(at)) return true;
+        if (!u.at || !at || u.at.Overlaps(at)) {
+            if (kind == Kind::Read) {
+                std::lock_guard<std::mutex> g(waited_lock_);
+                if (const std::tuple key{std::string(reading_), u.program, !u.at}; waited_for_.size() < 256 || waited_for_.count(key)) ++waited_for_[key];
+            }
+            return true;
+        }
     }
     return false;
 }
 void VulkanRenderer::AfterInPlace(const GlobalWindows& gw, const AddressSpace& as) {
+    if (!read_in_place_.empty()) {
+        if (!batch_in_place_) batch_uses_.clear();
+        batch_in_place_ = true;
+        for (const AddressSpace::Place& at : read_in_place_) NoteInPlace(at, false);
+        read_in_place_.clear();
+    }
     if (!gw.in_place() || gw.empty()) return;
     if (!batch_in_place_) batch_uses_.clear();
     batch_in_place_ = true; // (only now: reading what the work needs may have waited for the work before it)
@@ -563,6 +612,10 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     view_.BeginOperation();
     streams_.BeginOperation();
     TrimSamplers();
+    read_in_place_.clear();
+    program_ = d.stages[5].enabled ? d.stages[5].program_address : d.stages[1].program_address;
+    const Reading reading{*this};
+    reading_ = "vertices and indices";
     const Functions& f = dev_.fn();
     const VkDevice device = dev_.device();
     const Capabilities& caps = dev_.caps();
@@ -1177,6 +1230,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         // vertex is outside the buffer, where robustBufferAccess gives zeros or something that is there.
         const u64 need = std::min<u64>(last * st.stride + st.need, 64u << 20);
         st.need = static_cast<u32>(need);
+        if (!st.wide && !(per_instance && st.divisor != 1) && st.limit >= st.address && need <= st.limit - st.address + 1 && ReadInPlace(as, st.address, need, st.kept, st.offset)) continue;
         if (!st.instance && st.limit >= st.address && need <= st.limit - st.address + 1) {
             u64 layout = 0;
             if (st.wide) {
@@ -1233,6 +1287,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     }
 
     // ---- textures and samplers: handle -> TIC and TSC indices -> descriptors -> plans ----
+    reading_ = "texture handles and pointers";
     TextureSet texset(dev_, surfaces_.copier(), texture_cache_on_ ? &textures_ : nullptr, &surfaces_, as.id());
     for (u32 j : slots)
         if (std::string e = texset.Add(*d.stages[j].shader, VkStage(d.stages[j].stage), d.regs, d.stages[j].cbufs.data(), as); !e.empty())
@@ -1331,7 +1386,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     auto fail = [&](const std::string& what) { cleanup(); return "renderer: " + what; };
     auto failr = [&](const char* what, VkResult r) { return fail(std::string(what) + " failed: " + ResultName(r)); };
 
+    reading_ = "targets";
     if (std::string e = surf.Acquire(as, pipe.render_pass); !e.empty()) return fail(e);
+    reading_ = "vertices and indices";
     if (vertex_bytes) {
         if (!dev_.Transient(vertex_bytes, 256, vertices, why)) return fail(why);
         std::memset(vertices.map, 0, vertex_bytes);
@@ -1373,8 +1430,11 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         if (!dev_.Transient(indices.size(), 16, index_buffer, why)) return fail(why);
         std::memcpy(index_buffer.map, indices.data(), indices.size());
     }
+    reading_ = "textures";
     if (std::string e = texset.Create(as, samplers_); !e.empty()) return fail(e);
     notices.insert(notices.end(), texset.notices.begin(), texset.notices.end());
+    reading_ = "constants";
+    constants.in_place = [&](u64 address, u64 size, VkBuffer& b, VkDeviceSize& at) { return ReadInPlace(as, address, size, b, at); };
     for (const Cbuf& c : cbufs) constants.Add(c.b, c.bytes);
     if (std::string e = constants.Read(dev_, as, notices); !e.empty()) return fail(e);
     VkDescriptorSet set;
@@ -1548,7 +1608,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             dev_.EndPass();
             VkMemoryBarrier gb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             gb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            gb.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            gb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
             f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &gb, 0, nullptr, 0, nullptr);
         }
     }, why);
@@ -1810,6 +1870,10 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     dev_.BeginOperation();
     view_.BeginOperation();
     TrimSamplers();
+    read_in_place_.clear();
+    program_ = c.program_address;
+    const Reading reading{*this};
+    reading_ = "texture handles and pointers";
     const Functions& f = dev_.fn();
     const VkDevice device = dev_.device();
     const Capabilities& caps = dev_.caps();
@@ -1868,7 +1932,10 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     std::vector<u32> slots;
     for (u32 i = 0; i < 8; ++i) if (sh.cbufs_used >> i & 1) slots.push_back(i);
     for (u32 k : slots) constants.Add(&c.cbufs[k], sh.cbuf_bytes[k]);
+    reading_ = "constants";
+    constants.in_place = [&](u64 address, u64 size, VkBuffer& b, VkDeviceSize& at) { return ReadInPlace(as, address, size, b, at); };
     if (std::string e = constants.Read(dev_, as, notices); !e.empty()) return fail(e);
+    reading_ = "textures";
     if (gw.in_place() && !gw.empty()) { // shaders reach guest memory directly, past the access hook
         if (std::string e = BeforeInPlace(gw, as); !e.empty()) return fail(e);
     }
@@ -1917,7 +1984,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         // the host, and the programs of later recorded work (which reach the same memory in place)
-        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
         f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     }, why);
     if (!ok) return fail(why);

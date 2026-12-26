@@ -85,6 +85,11 @@ private:
 };
 using BlockPtr = std::shared_ptr<MemoryBlock>;
 
+// How much host memory all blocks have together, and about how much of it is in the computer's memory now: a look at one page of
+// every sixteen (some milliseconds for a large game).
+struct GuestRam { u64 size = 0, resident = 0; };
+GuestRam MeasureGuestRam();
+
 enum class Result : u8 {
     Ok,
     Misaligned,  // address, size or block offset not page aligned, or size is zero

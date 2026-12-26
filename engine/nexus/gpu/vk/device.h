@@ -145,6 +145,7 @@ public:
         VkDeviceSize offset = 0;     // where the bytes start in `buffer` (Transient; 0 otherwise)
         bool transient = false;      // part of a shared buffer: freed with the batch
         bool kept = false;           // part of a block (Kept)
+        std::atomic<u64>* counted = nullptr; // where its size counts (common/memory_use.h)
     };
     // `host`: mapped. `read`: the processor reads what the device writes there. That memory should be cached: the first mappable kind of
     // most graphics cards is write-combined, good to write to and very slow to read.
@@ -303,6 +304,9 @@ private:
     }
     static constexpr VkDeviceSize kChunk = VkDeviceSize{8} << 20;
     Pools<Buffer> chunks_;
+    size_t idle_chunks_ = SIZE_MAX;       // the fewest free ones since Trim last looked: so many were not needed
+    u32 idle_batches_ = 0;
+    void TrimChunks();
     VkDeviceSize chunk_used_ = 0;         // bytes of the last used chunk
     Pools<VkDescriptorPool> set_pools_;
     u32 pool_sets_ = 0;                   // sets taken from the last used pool

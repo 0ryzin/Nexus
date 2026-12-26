@@ -144,6 +144,9 @@ std::string GuestMemoryView::BuildTable(AddressSpace& as) {
     u64 refused = 0;
     memory_generations_.clear();
     std::vector<Entry> entries;
+    // The parts of host allocations behind the mappings, in order of their places there.
+    struct Part { const u8* alloc; u64 alloc_size, off, size, guest; std::shared_ptr<const void> owner; bool shared; };
+    std::vector<Part> parts;
     std::vector<HostRun> runs;
     for (const auto& [gpu_base, m] : as.mappings()) {
         // the generation is read before the runs: a change while they are read rebuilds next time
@@ -157,33 +160,67 @@ std::string GuestMemoryView::BuildTable(AddressSpace& as) {
         for (const HostRun& r : runs) {
             if (!r.alloc || reinterpret_cast<uintptr_t>(r.alloc) % kHostAllocationAlign || r.alloc_size % kHostAllocationAlign)
                 return "global memory: a guest allocation behind the GPU mapping at " + Hex(gpu_base) + " is not aligned for import";
-            // split the run at piece boundaries; import each piece once
             u64 off = static_cast<u64>(r.host - r.alloc), left = r.size, guest = gpu_base + (r.addr - m.cpu_addr);
-            while (left) {
-                const u64 p0 = off / piece * piece, psize = std::min(piece, r.alloc_size - p0);
-                const u64 n = std::min(left, p0 + psize - off);
-                Import& imp = imports_[{r.alloc, p0}];
-                if (!imp.buf.buffer) {
-                    std::string why;
-                    if (!dev_.ImportHost(r.alloc + p0, psize, imp.buf, why)) {
-                        imports_.erase({r.alloc, p0});
-                        if (imports_.empty()) return "global memory: importing guest memory: " + why;
-                        refused += psize; // (the rest still works)
-                        left_out = why;
-                        off += n;
-                        left -= n;
-                        guest += n;
-                        continue;
-                    }
-                    imp.owner = r.owner ? r.owner : std::shared_ptr<const void>(m.memory);
-                }
-                imp.used = true;
-                entries.push_back({guest, n, imp.buf.address + (off - p0), imp.buf.buffer, off - p0});
-                off += n;
-                left -= n;
-                guest += n;
+            for (u64 n; left; off += n, left -= n, guest += n) { // (one longer than a piece: in several, each of them in one piece)
+                n = r.size > piece ? std::min(left, piece - off % piece) : left;
+                parts.push_back({r.alloc, r.alloc_size, off, n, guest, r.owner ? r.owner : std::shared_ptr<const void>(m.memory), r.alloc_size <= kWhole});
             }
         }
+    }
+    std::sort(parts.begin(), parts.end(), [](const Part& a, const Part& b) { return std::tie(a.alloc, a.off) < std::tie(b.alloc, b.off); });
+    // Only what is mapped is taken in, in steps of `grain_`: a driver keeps all that it takes in the computer's memory, used or not,
+    // and most of a game's heap is not for the graphics card. Small allocations go whole (many blocks share one).
+    const auto wanted = [&](const Part& p) {
+        if (p.shared) return std::pair{u64{0}, p.alloc_size};
+        const u64 from = p.off / grain_ * grain_;
+        return std::pair{from, std::min((p.off + p.size + grain_ - 1) / grain_ * grain_, p.alloc_size) - from};
+    };
+    const auto holder = [&](const Part& p) { // the piece that has all of it
+        for (auto it = imports_.upper_bound({p.alloc, p.off, ~u64{0}}); it != imports_.begin();) {
+            --it;
+            const auto& [alloc, start, size] = it->first;
+            if (alloc != p.alloc) break;
+            if (p.off + p.size <= start + size) return it;
+        }
+        return imports_.end();
+    };
+    for (size_t k = 0; k < parts.size();) {
+        auto it = holder(parts[k]);
+        if (it == imports_.end()) { // take it in, with those after it that touch and are not held either
+            const Part& first = parts[k];
+            auto [from, size] = wanted(first);
+            if (size > piece) { // (the steps made a part of nearly a piece longer than one)
+                from = first.off / kHostAllocationAlign * kHostAllocationAlign;
+                size = HostAllocationSize(first.off + first.size) - from;
+            }
+            for (size_t n = k + 1; n < parts.size() && parts[n].alloc == first.alloc; ++n) {
+                const auto [f, z] = wanted(parts[n]);
+                if (f > from + size || f + z > from + piece || holder(parts[n]) != imports_.end()) break;
+                size = std::max(size, f + z - from);
+            }
+            Import made;
+            std::string why;
+            if (!dev_.ImportHost(const_cast<u8*>(first.alloc) + from, size, made.buf, why)) {
+                if (imports_.empty()) return "global memory: importing guest memory: " + why;
+                refused += first.size; // (the rest still works)
+                left_out = why;
+                ++k;
+                continue;
+            }
+            made.owner = first.owner;
+            it = imports_.emplace(std::tuple{first.alloc, from, size}, std::move(made)).first;
+        }
+        it->second.used = true;
+        const Part& p = parts[k++];
+        const Device::Buffer& b = it->second.buf;
+        const u64 at = p.off - std::get<1>(it->first);
+        entries.push_back({p.guest, p.size, b.address + at, b.buffer, at});
+    }
+    if (imports_.size() > kMostImports && grain_ < kWhole) { // (drivers often allow 4096 allocations in all)
+        grain_ = kWhole;
+        for (auto& [key, imp] : imports_) imp.used = false;
+        ReleaseUnused();
+        return BuildTable(as);
     }
     if (refused) left_out = "global memory: programs read zeros in " + std::to_string(refused >> 20) + " MiB that the Vulkan device does not take in (" + left_out + "; " + std::to_string(imports_.size()) + " pieces it took)";
     const VkDeviceSize bytes = TableBytes(entries.size());

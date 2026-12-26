@@ -8,7 +8,7 @@
 //
 // - GuestMemoryView (when the device has VK_EXT_external_memory_host): guest memory is used in
 //   place. Every GPU mapping is resolved to the host allocations behind it (GuestMemory::HostRuns),
-//   each allocation is imported once (in pieces up to maxMemoryAllocationSize), and the table lists
+//   the parts of the allocations that are mapped are imported (in pieces up to maxMemoryAllocationSize), and the table lists
 //   every host-backed run of every mapping. Nothing is copied: what shaders write is in guest
 //   memory when the work finishes. Any address in any mapping works, whether or not the compiler
 //   traced it to a base pointer, and accesses cross from one mapping or buffer into the next. The
@@ -22,6 +22,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -77,7 +78,10 @@ private:
     std::string failed_; // why there is no table for this state of the address space
 
     Device& dev_;
-    std::map<std::pair<const u8*, u64>, Import> imports_; // (allocation, piece offset)
+    std::map<std::tuple<const u8*, u64, u64>, Import> imports_; // (allocation, where the piece begins in it, its size)
+    static constexpr u64 kWhole = u64{32} << 20; // allocations up to this size are taken in whole
+    static constexpr size_t kMostImports = 1500;
+    u64 grain_ = u64{2} << 20; // the steps in which larger ones are taken in
     const AddressSpace* as_ = nullptr;
     u64 as_generation_ = 0;
     std::vector<std::pair<const nexus::GuestMemory*, u64>> memory_generations_;
