@@ -252,7 +252,9 @@ inline std::vector<unsigned char> TessEvaluation() {
     return Bytes(h, a);
 }
 // Pixel program sampling texture handle 3 (2D) at input 0's x, y: colour 0 = the texel.
-inline std::vector<unsigned char> PixelWithTexture() {
+// `indexed`: red gets c[3][c[2][0x40]] added, a constant found by a number.
+// `more`: this many further textures (handles 0x20 on), added to it.
+inline std::vector<unsigned char> PixelWithTexture(bool indexed = false, u32 more = 0) {
     Header h;
     h.Set(0, 5, 2); h.Set(5, 5, 3); h.Set(10, 4, 5);
     for (u32 c = 0; c < 2; ++c) h.Set(192 + 2 * c, 2, 2);
@@ -261,6 +263,16 @@ inline std::vector<unsigned char> PixelWithTexture() {
     for (u32 c = 0; c < 2; ++c) a.Emit(Ipa(c, 0x80 + 4 * c, 0));
     // TEXS 2D (implicit level), rgba: r0, r1 and r2, r3; x in r0, y in r1; handle 3
     a.Emit((0xd8ull << 56) | (1ull << 53) | (4ull << 50) | (3ull << 36) | (2ull << 28) | (1ull << 20) | (0ull << 8) | 0 | (7ull << 16));
+    for (u32 k = 0; k < more; ++k) { // (the coordinates again: the texel took their registers)
+        for (u32 c = 0; c < 2; ++c) a.Emit(Ipa(8 + c, 0x80 + 4 * c, 0));
+        a.Emit((0xd8ull << 56) | (1ull << 53) | (4ull << 50) | (u64{0x20 + k} << 36) | (10ull << 28) | (9ull << 20) | (8ull << 8) | 8 | (7ull << 16));
+        for (u32 c = 0; c < 4; ++c) a.Emit(Top(0x5c58) | c | (u64{c} << 8) | (u64{8 + c} << 20) | kPT);
+    }
+    if (indexed) {
+        a.Emit(Ldc(5, 2, 0x40));
+        a.Emit((Ldc(6, 3, 0) & ~(u64{0xFF} << 8)) | (u64{5} << 8));
+        a.Emit(Top(0x5c58) | 0 | (u64{0} << 8) | (u64{6} << 20) | kPT); // FADD r0 = r0 + r6
+    }
     a.Exit();
     return Bytes(h, a);
 }

@@ -148,8 +148,19 @@ std::string GuestMemoryView::Prepare(AddressSpace& as) {
     // the same address space, unchanged, with unchanged guest memories: the table stands
     bool same = !changed_ && as_ == &as && as_generation_ == as.generation() && (table_.buffer || !failed_.empty());
     if (same) {
-        for (const auto& [mem, gen] : memory_generations_)
-            if (mem->MapGeneration() != gen) { same = false; break; }
+        for (auto& [mem, gen] : memory_generations_) {
+            const u64 now = mem->MapGeneration();
+            if (now == gen) continue;
+            // something was mapped or unmapped there: of what this address space maps?
+            std::vector<std::pair<u64, u64>> where;
+            same = mem->ChangedMaps(gen + 1, where);
+            for (const auto& [at, m] : as.mappings()) {
+                if (!same) break;
+                if (m.memory.get() == mem) for (const auto& [lo, hi] : where) if (lo < m.cpu_addr + m.size && m.cpu_addr < hi) { same = false; break; }
+            }
+            if (!same) break;
+            gen = now;
+        }
     }
     if (same) { prepared_ = &as; return failed_; }
     // A new table: recorded work has read the old one when this one is copied over it, and what the old one named stays

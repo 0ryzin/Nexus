@@ -127,6 +127,15 @@ struct TextureDescriptors {
     u32 tic_index = 0, tsc_index = 0;
     u32 tic[8] = {}, tsc[8] = {};
 };
+// Those of a program's textures, as they were read for its compilation.
+struct ReadDescriptors {
+    std::vector<std::pair<u32, TextureDescriptors>> of; // by handle
+    const TextureDescriptors* Find(u32 handle, size_t likely) const {
+        if (likely < of.size() && of[likely].first == handle) return &of[likely].second;
+        for (const auto& [h, d] : of) if (h == handle) return &d;
+        return nullptr;
+    }
+};
 // `sampler_via_header`: -1 reads SET_SAMPLER_BINDING (3D); 0 or 1 is the compute QMD's SAMPLER_INDEX.
 constexpr u32 kStageTextures = 128; // texture bindings set aside for each stage
 // Whether a header's component sizes are those of a depth format.

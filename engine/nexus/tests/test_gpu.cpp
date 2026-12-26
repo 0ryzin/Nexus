@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // NEXUS GPU state: syncpoint fences (with 32-bit wrap-around), GPU address-space reservations and
 // mappings, and copies through mappings that span several CPU ranges.
+#include <vector>
+#include <random>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 
 #include "gpu/gpu.h"
+#include "memory/address_space.h"
 
 using namespace nexus;
 
@@ -88,7 +91,64 @@ static void AddressSpaceTests() {
     CHECK(g.Unreserve(r, 0x40000) && !g.Find(r), "unreserving removes the mappings inside");
 }
 
+// "Nothing changed there" is answered by groups of pages and by where mappings changed: compared with looking at every page.
+void Quiet() {
+    using nexus::mem::PermRW;
+    auto m = std::make_shared<nexus::mem::AddressSpace>(39);
+    constexpr u64 kAt = 0x1000'0000, kSize = 16 << 20, kGpu = 0x1'0000'0000;
+    m->MapNew(kAt, kSize, PermRW);                         // one block
+    for (u64 k = 0; k < 64; ++k) m->MapNew(kAt + kSize + k * 0x3000, 0x3000, PermRW); // many small ones behind it
+    const u64 all = kSize + 64 * 0x3000;
+    gpu::AddressSpace as;
+    as.Configure(0x20000, 0x1000000, 0x100000000, 1ull << 40);
+    as.Reserve(all * 2, 0x20000, 0, true, kGpu, true);
+    as.Remap(kGpu, all, m, kAt, 0);
+    std::mt19937_64 r(3);
+    struct Thing { u64 at, size; gpu::AddressSpace::Stamp stamp; bool changed; };
+    std::vector<Thing> things;
+    for (int k = 0; k < 60; ++k) {
+        const u64 size = 1 + r() % (k % 3 ? 0x9000 : 5 << 20), at = r() % (all - size);
+        things.push_back({kGpu + at, size, {}, false});
+        CHECK(as.Watch(things.back().at, size, things.back().stamp), "watch");
+    }
+    u64 word = 1;
+    for (int round = 0; round < 400; ++round) {
+        for (int k = 0; k < static_cast<int>(r() % 4); ++k) { // writes, by either way
+            const u64 at = r() % (all - 8) & ~u64{7};
+            ++word;
+            if (k & 1) as.Write(kGpu + at, &word, 8); else m->Write(kAt + at, &word, 8);
+            for (Thing& t : things) t.changed |= kGpu + (at & ~u64{0xFFF}) < t.at + t.size && t.at < kGpu + (at | 0xFFF) + 1;
+        }
+        if (round % 7 == 0) m->MapNew(0x4000'0000 + u64(round) * 0x1000, 0x1000, PermRW); // something else is mapped
+        if (round % 11 == 0) as.Remap(kGpu + all + (0x10000 * u64(round % 32)), 0x10000, m, kAt, 0);
+        if (round % 50 == 49) { // here: another mapping of the same bytes
+            const u64 at = (r() % (all - 0x10000)) & ~u64{0xFFF};
+            as.Remap(kGpu + at, 0x1000, m, kAt + at, 0);
+            for (Thing& t : things) t.changed |= kGpu + at < t.at + t.size && t.at < kGpu + at + 0x1000;
+        }
+        for (Thing& t : things) {
+            const bool quiet = as.Unchanged(t.at, t.size, t.stamp);
+            CHECK(!(quiet && t.changed), "a change was missed (round %d)", round);
+            CHECK(quiet || t.changed, "a change that was none (round %d, %llX + %llX)", round, (unsigned long long)t.at, (unsigned long long)t.size);
+            if (t.changed) { as.Watch(t.at, t.size, t.stamp); t.changed = false; }
+        }
+    }
+    // so many changes elsewhere that they are forgotten: then it is not known
+    gpu::AddressSpace::Stamp s;
+    as.Watch(kGpu, 0x1000, s);
+    for (u64 k = 0; k < 600; ++k) as.SetSparse(0x2'0000'0000 + k * 0x1000, 0x1000, true);
+    CHECK(!as.Unchanged(kGpu, 0x1000, s), "forgotten changes count");
+    // the host's runs, whole leaves at a time
+    std::vector<HostRun> runs;
+    m->HostRuns(kAt + 0x1800, all - 0x1800, runs);
+    u64 at = kAt + 0x1800;
+    bool good = true;
+    for (const HostRun& h : runs) { good &= h.addr == at; at += h.size; u64 a = ++word, b = 0; m->Write(h.addr + h.size - 8, &a, 8); std::memcpy(&b, h.host + h.size - 8, 8); good &= a == b; }
+    CHECK(good && at == kAt + all && runs.size() == 65, "host runs: %zu", runs.size());
+}
+
 int main() {
+    Quiet();
     SyncpointTests();
     AddressSpaceTests();
     std::printf("gpu: %d checks, %d failed\n", checks, failures);

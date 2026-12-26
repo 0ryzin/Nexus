@@ -540,6 +540,8 @@ void SurfaceCache::MarkDirty(CachedSurface* s) {
     if (s->dirty) return;
     s->dirty = true;
     dirty_.push_back(s);
+    dirty_at_.Add(s->address, s->address + s->bytes);
+    if (s->place) dirty_in_.Add(s->place.lo, s->place.hi); else ++placeless_;
     for (u32 k = 0; k < s->layers.chunks(); ++k)
         if (!s->as->Hold(s->address + k * s->layers.stride, s->chunk_bytes, *this, s->held)) { s->held.clear(); return; } // written back at the next synchronisation point
     ++stats_.holds;
@@ -550,10 +552,13 @@ void SurfaceCache::Clean(CachedSurface* s) {
     if (!s->dirty) return;
     s->dirty = false;
     std::erase(dirty_, s);
+    dirty_at_.Remove(s->address, s->address + s->bytes);
+    if (s->place) dirty_in_.Remove(s->place.lo, s->place.hi); else --placeless_;
 }
 
 std::vector<CachedSurface*> SurfaceCache::DirtyOver(const AddressSpace::Place& p, const CachedSurface* except) const {
     std::vector<CachedSurface*> list;
+    if (!MaybeDirty(p)) return list;
     for (CachedSurface* s : dirty_)
         if (s != except && (!s->place || !p || s->place.Overlaps(p))) list.push_back(s); // (one that is not in one piece may be anywhere)
     return list;
@@ -601,7 +606,7 @@ bool SurfaceCache::Latest(const AddressSpace& as, BlitSurface& b, u64 other_than
 }
 
 std::string SurfaceCache::Flush(AddressSpace& as, u64 lo, u64 hi) {
-    if (dirty_.empty() || flushing_) return {};
+    if (dirty_.empty() || flushing_ || !dirty_at_.Maybe(lo, hi)) return {};
     std::vector<CachedSurface*> list;
     for (CachedSurface* s : dirty_)
         if (s->as_id == as.id() && s->address < hi && lo < s->address + s->bytes) list.push_back(s);
@@ -615,6 +620,7 @@ std::string SurfaceCache::Synchronise(AddressSpace& as) {
 }
 std::string SurfaceCache::FlushPlace(const AddressSpace::Place& p, AddressSpace* as, bool rows) {
     if (dirty_.empty() || flushing_) return {};
+    if (!MaybeDirty(p)) return {};
     std::vector<CachedSurface*> list = DirtyOver(p);
     if (rows) std::erase_if(list, [](const CachedSurface* s) { return s->is_depth || !s->color.pitch; });
     if (as && tiler)
@@ -825,6 +831,7 @@ std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
 
 CachedSurface* SurfaceCache::NewestMirror(const AddressSpace& as, u64 address, u64 size) const {
     CachedSurface* found = nullptr;
+    if (!dirty_at_.Maybe(address, address + size)) return found;
     for (CachedSurface* s : dirty_) {
         if (s->as_id != as.id() || s->address >= address + size || address >= s->address + s->bytes) continue;
         if (found || !s->raw || address < s->address || address + size > s->address + s->bytes) return nullptr;

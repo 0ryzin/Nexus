@@ -5,6 +5,8 @@
 // sampler at the program's binding. Samplers are cached by the renderer. Original NEXUS code.
 #pragma once
 
+#include <memory>
+#include <unordered_map>
 #include <array>
 #include <map>
 #include <string>
@@ -49,6 +51,7 @@ struct TextureSource {
     bool operator==(const TextureSource& o) const { return SamePart(o) && id == o.id && writes == o.writes && surface_layer == o.surface_layer; }
 };
 
+struct KnownTexture;
 class TextureCache {
 public:
     struct Entry {
@@ -68,6 +71,13 @@ public:
     ~TextureCache();
     TextureCache(const TextureCache&) = delete;
     TextureCache& operator=(const TextureCache&) = delete;
+
+    // What a pair of descriptors (and the way a program reads them) came to, so that it is worked out once.
+    using KnownKey = std::array<u32, 18>;
+    std::shared_ptr<const KnownTexture> Known(const KnownKey& k) const;
+    void Know(const KnownKey& k, std::shared_ptr<const KnownTexture> t);
+    u64 era() const { return era_; } // changes when an entry goes: pointers to entries are good within one
+    u64 sampler_era = 1;             // the same for the samplers (their owner counts it)
 
     static std::vector<u64> Key(u64 as_id, const TexturePlan& p);
     Entry* Find(const std::vector<u64>& key);
@@ -91,6 +101,22 @@ private:
     VkDeviceSize budget_, bytes_ = 0;
     u64 tick_ = 0;
     std::map<std::vector<u64>, Entry> entries_;
+    struct Mix { size_t operator()(const KnownKey& k) const { u64 h = 0x9E3779B97F4A7C15ull; for (size_t i = 0; i < k.size(); i += 2) h = (h ^ (u64{k[i]} | u64{k[i + 1]} << 32)) * 0xBF58476D1CE4E5B9ull, h ^= h >> 29; return h; } };
+    std::unordered_map<KnownKey, std::shared_ptr<const KnownTexture>, Mix> known_;
+    u64 era_ = 1;
+};
+
+struct KnownTexture {
+    TexturePlan plan;
+    SamplerPlan sampling;
+    std::vector<u32> sampler_key;
+    std::vector<std::string> notices;
+    // Where it was found last (only the renderer's thread looks)
+    mutable TextureCache::Entry* entry = nullptr; // good within `era`
+    mutable u64 era = 0, sampler_era = 0, at_generation = 0;
+    mutable VkImageView view = VK_NULL_HANDLE;
+    mutable VkSampler sampler = VK_NULL_HANDLE;
+    mutable AddressSpace::Place at; // in the address space's generation `at_generation`
 };
 
 // Seven texels of a volume, as they are in memory, for a report.
@@ -110,7 +136,7 @@ public:
     // Plans every texture `sh` uses. `regs` are the engine's registers (texture pools, bindless
     // slot); `sampler_via_header` as for ReadTextureDescriptors.
     std::string Add(const shader::CompiledShader& sh, VkShaderStageFlagBits stage, const u32* regs, const ConstantBufferBinding* cbufs,
-                    AddressSpace& as, int sampler_via_header = -1);
+                    AddressSpace& as, int sampler_via_header = -1, const ReadDescriptors* read = nullptr);
     // Reads the textures from guest memory and creates the images, views and samplers.
     std::string Create(AddressSpace& as, std::map<std::vector<u32>, VkSampler>& samplers);
     // Upload commands; the images end in SHADER_READ_ONLY_OPTIMAL for `dst_stages`.
@@ -130,9 +156,11 @@ private:
     struct Tex {
         u32 binding = 0;
         VkShaderStageFlagBits stage = VK_SHADER_STAGE_VERTEX_BIT;
-        TexturePlan plan;
-        SamplerPlan sampling;
-        std::vector<u32> sampler_key;
+        std::shared_ptr<const KnownTexture> known;
+        std::unique_ptr<TexturePlan> own; // the plan, when it became another one here
+        const TexturePlan& plan() const { return own ? *own : known->plan; }
+        TexturePlan& Own() { if (!own) own = std::make_unique<TexturePlan>(known->plan); return *own; }
+        bool quick = false;               // nothing to do but to bind it
         VkImage image = VK_NULL_HANDLE;
         ImageMemory memory;
         VkImageView view = VK_NULL_HANDLE;
@@ -153,6 +181,7 @@ private:
     };
     // The dirty render targets `over` a texture as parts of it: false if one is not exactly some of its
     // levels and layers. For a depth texture the plan's format becomes the target's.
+    std::string Plan(const u32 tic[8], const u32 tsc[8], const shader::ir::TexBinding& as_read, shader::AttrType kind, bool rect, KnownTexture& out);
     bool Match(Tex& t, const AddressSpace::Place& at, const std::vector<CachedSurface*>& over, std::vector<TextureSource>& out) const;
     Device& dev_;
     SampleCopier& copier_;

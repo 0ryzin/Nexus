@@ -385,7 +385,7 @@ std::string VulkanRenderer::Report(const ReportCall& r, AddressSpace& as) {
 
 bool VulkanRenderer::FlushBatch(std::string& why) {
     batch_in_place_ = false;
-    batch_uses_.clear();
+    uses_.Clear();
     return dev_.Flush(why);
 }
 
@@ -416,23 +416,51 @@ std::string VulkanRenderer::BeforeInPlace(const GlobalWindows& gw, AddressSpace&
     }
     return {};
 }
+void VulkanRenderer::InPlaceUses::Clear() {
+    for (const InPlaceUse& u : list) Print(u, false);
+    list.clear();
+    by_place.clear();
+    anywhere[0] = anywhere[1] = {};
+}
+void VulkanRenderer::InPlaceUses::Print(const InPlaceUse& u, bool on) {
+    const auto of = [&](Footprint& f) { if (on) f.Add(u.at.lo, u.at.hi); else f.Remove(u.at.lo, u.at.hi); };
+    of(all);
+    if (u.write) of(writes);
+}
+void VulkanRenderer::InPlaceUses::Forget(u64 done) { // what batches that have ended used
+    if (list.size() < limit) return;
+    std::erase_if(list, [&](const InPlaceUse& u) { if (u.batch > done) return false; Print(u, false); return true; });
+    by_place.clear();
+    for (size_t k = 0; k < list.size(); ++k) by_place[Key(list[k].at)] = k;
+    limit = std::max<size_t>(256, list.size() * 2);
+}
 void VulkanRenderer::NoteInPlace(const AddressSpace::Place& at, bool write) {
     const u64 batch = dev_.batches() + 1;
-    if (batch_uses_.size() >= 64) std::erase_if(batch_uses_, [done = dev_.completed()](const InPlaceUse& u) { return u.batch <= done; });
-    for (InPlaceUse& u : batch_uses_) // (draws that follow each other use much the same)
-        if (!at ? !u.at : u.at.memory == at.memory && u.at.lo <= at.lo && u.at.hi >= at.hi) {
-            if (u.write || !write) { u.batch = batch; if (write) u.program = program_; return; }
-            if (u.at.lo == at.lo && u.at.hi == at.hi) { u.write = true; u.batch = batch; u.program = program_; return; }
-        }
-    if (batch_uses_.size() >= 256) batch_uses_ = {{{}, true, batch}}; // too many to look through for every access
-    batch_uses_.push_back({at, write, batch, program_});
+    uses_.Forget(dev_.completed());
+    if (!at) { uses_.anywhere[write] = {{}, write, batch, program_}; return; }
+    const auto [it, fresh] = uses_.by_place.try_emplace(InPlaceUses::Key(at), uses_.list.size());
+    if (!fresh) { // (draws that follow each other use much the same)
+        InPlaceUse& u = uses_.list[it->second];
+        u.batch = batch;
+        if (write) { if (!u.write) { u.write = true; uses_.writes.Add(at.lo, at.hi); } u.program = program_; }
+        return;
+    }
+    uses_.list.push_back({at, write, batch, program_});
+    uses_.Print(uses_.list.back(), true);
+}
+const VulkanRenderer::InPlaceUse* VulkanRenderer::InPlaceUses::Over(const AddressSpace::Place& at, bool writes_only, u64 done) const {
+    for (const bool w : {true, false}) if ((w || !writes_only) && anywhere[w].batch > done) return &anywhere[w];
+    if (list.empty()) return nullptr;
+    if (at && !(writes_only ? writes : all).Maybe(at.lo, at.hi)) return nullptr;
+    for (const InPlaceUse& u : list) if (u.batch > done && (u.write || !writes_only) && (!at || u.at.Overlaps(at))) return &u;
+    return nullptr;
 }
 bool VulkanRenderer::ReadInPlace(AddressSpace& as, u64 address, u64 size, VkBuffer& buffer, VkDeviceSize& offset) {
     if (!size || !batch_in_place_ || !dev_.busy() || !view_.available()) return false;
     const AddressSpace::Place at = as.Resolve(address, size);
     if (!at) return false;
     const u64 done = dev_.completed();
-    if (std::none_of(batch_uses_.begin(), batch_uses_.end(), [&](const InPlaceUse& u) { return u.write && u.batch > done && (!u.at || u.at.Overlaps(at)); })) return false;
+    if (!uses_.Over(at, true, done)) return false;
     if (!view_.Reach(as, address, size, buffer, offset)) { buffer = VK_NULL_HANDLE; return false; }
     if (surfaces_.any_dirty() && !surfaces_.FlushPlace(at, &as).empty()) { buffer = VK_NULL_HANDLE; return false; } // (the usual way says why)
     read_in_place_.push_back(at);
@@ -454,22 +482,14 @@ std::string VulkanRenderer::WaitedMostFor() const {
 }
 bool VulkanRenderer::InTheWay(const AddressSpace& as, u64 gpu_addr, u64 size, Kind kind) {
     if (kind == Kind::Map) return false; // (the work goes by the host's addresses, which stay until it is done)
-    const u64 done = dev_.completed();
-    AddressSpace::Place at;
-    bool looked = false;
-    for (const InPlaceUse& u : batch_uses_) {
-        if (u.batch <= done || (kind == Kind::Read && !u.write)) continue;
-        if (!looked) { at = as.Resolve(gpu_addr, size); looked = true; }
-        if (!u.at || !at || u.at.Overlaps(at)) {
-            if (kind == Kind::Read) {
-                std::lock_guard<std::mutex> g(waited_lock_);
-                if (const std::tuple key{std::string(reading_), u.program, !u.at}; waited_for_.size() < 256 || waited_for_.count(key)) ++waited_for_[key];
-            }
-            return true;
-        }
+    const InPlaceUse* const u = uses_.Over(as.Resolve(gpu_addr, size), kind == Kind::Read, dev_.completed());
+    if (u && kind == Kind::Read) {
+        std::lock_guard<std::mutex> g(waited_lock_);
+        if (const std::tuple key{std::string(reading_), u->program, !u->at}; waited_for_.size() < 256 || waited_for_.count(key)) ++waited_for_[key];
     }
-    return false;
+    return u != nullptr;
 }
+
 std::string VulkanRenderer::MirrorImages(const std::vector<ImageRecordsOf>& of, AddressSpace& as) {
     written_mirrors_.clear();
     struct Use { u64 address, size; bool write; u32* record; };
@@ -520,13 +540,13 @@ void VulkanRenderer::WroteMirrors() {
 
 void VulkanRenderer::AfterInPlace(const GlobalWindows& gw, const AddressSpace& as) {
     if (!read_in_place_.empty()) {
-        if (!batch_in_place_) batch_uses_.clear();
+        if (!batch_in_place_) uses_.Clear();
         batch_in_place_ = true;
         for (const AddressSpace::Place& at : read_in_place_) NoteInPlace(at, false);
         read_in_place_.clear();
     }
     if (!gw.in_place() || gw.empty()) return;
-    if (!batch_in_place_) batch_uses_.clear();
+    if (!batch_in_place_) uses_.Clear();
     batch_in_place_ = true; // (only now: reading what the work needs may have waited for the work before it)
     if (gw.writes_anywhere()) surfaces_.in_place.Add({}, gw.anywhere_in_rows());
     if (gw.reach_all()) NoteInPlace({}, gw.writes_anywhere());
@@ -664,7 +684,7 @@ void VulkanRenderer::LogDispatch(const ComputeCall& c, const std::vector<u32>& i
 bool VulkanRenderer::BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size, Kind kind) {
     // recorded work that reads or writes guest memory in place must run before anything else touches it
     if (signalling_) return true;
-    if (batch_in_place_ && !dev_.busy()) { batch_in_place_ = false; batch_uses_.clear(); }
+    if (batch_in_place_ && !dev_.busy()) { batch_in_place_ = false; uses_.Clear(); }
     if (batch_in_place_ && !surfaces_.flushing() && InTheWay(as, gpu_addr, size, kind)) {
         ++(kind == Kind::Read ? why_waited_.read : kind == Kind::Write ? why_waited_.write : why_waited_.map);
         if (!FlushBatch(flush_error_)) return false;
@@ -714,6 +734,7 @@ void VulkanRenderer::TrimSamplers() {
     std::vector<VkSampler> old;
     for (auto& [key, smp] : samplers_) old.push_back(smp);
     samplers_.clear();
+    ++textures_.sampler_era;
     dev_.Defer([this, old] { for (VkSampler s : old) dev_.fn().vkDestroySampler(dev_.device(), s, nullptr); }); // (after the batch that uses them)
 }
 
@@ -1401,7 +1422,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     reading_ = "texture handles and pointers";
     TextureSet texset(dev_, surfaces_.copier(), texture_cache_on_ ? &textures_ : nullptr, &surfaces_, as.id());
     for (u32 j : slots)
-        if (std::string e = texset.Add(*d.stages[j].shader, VkStage(d.stages[j].stage), d.regs, d.stages[j].cbufs.data(), as); !e.empty())
+        if (std::string e = texset.Add(*d.stages[j].shader, VkStage(d.stages[j].stage), d.regs, d.stages[j].cbufs.data(), as, -1, &d.stages[j].textures); !e.empty())
             return "renderer: " + e;
 
     GlobalWindows gw(dev_, &view_);
@@ -2040,7 +2061,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     // resources
     std::string why;
     TextureSet texset(dev_, surfaces_.copier(), texture_cache_on_ ? &textures_ : nullptr, &surfaces_, as.id());
-    if (std::string e = texset.Add(sh, VK_SHADER_STAGE_COMPUTE_BIT, c.regs, c.cbufs.data(), as, c.sampler_via_header ? 1 : 0); !e.empty())
+    if (std::string e = texset.Add(sh, VK_SHADER_STAGE_COMPUTE_BIT, c.regs, c.cbufs.data(), as, c.sampler_via_header ? 1 : 0, &c.textures); !e.empty())
         return "renderer: " + e;
     GlobalWindows gw(dev_, &view_);
     gw.set_program(program_);

@@ -142,6 +142,7 @@ MemoryBlock::Track& MemoryBlock::MakeTrack() {
         t->watched = std::make_unique<std::atomic<u8>[]>(n);
         t->written = std::make_unique<std::atomic<u64>[]>(n);
         t->held = std::make_unique<std::atomic<u32>[]>(n);
+        t->groups = std::make_unique<std::atomic<u64>[]>((n >> Track::kGroupShift) + 1);
         owned_track_ = std::move(t);
         track_.store(owned_track_.get(), std::memory_order_release);
     }
@@ -162,6 +163,7 @@ struct AddressSpace::Node {
     std::vector<std::unique_ptr<Node>> kids;
     std::vector<Page> pages;
     unsigned used = 0;
+    mutable std::atomic<u8> run{0};     // of a leaf: likewise, whether OneRun
     mutable std::atomic<u8> uniform{0}; // of a leaf: 0 not looked at since it changed, 1 all pages are alike, 2 they are not
 };
 
@@ -204,6 +206,16 @@ bool AddressSpace::Uniform(const Node& n) {
     return u == 1;
 }
 
+bool AddressSpace::OneRun(const Node& n) {
+    u8 u = n.run.load(std::memory_order_relaxed);
+    if (!u) {
+        u = n.pages.empty() || !n.pages[0].block ? 2 : 1;
+        for (size_t k = 1; u == 1 && k < n.pages.size(); ++k) if (n.pages[k].block != n.pages[0].block || n.pages[k].offset != n.pages[0].offset + (u64{k} << kPageShift)) u = 2;
+        n.run.store(u, std::memory_order_relaxed);
+    }
+    return u == 1;
+}
+
 void AddressSpace::SetPage(u64 pn, Page p) {
     Node* n = root_.get();
     for (unsigned l = 0; l + 1 < levels_; ++l) {
@@ -220,6 +232,7 @@ void AddressSpace::SetPage(u64 pn, Page p) {
     if (!slot.block) { ++n->used; ++mapped_pages_; }
     slot = std::move(p);
     n->uniform.store(0, std::memory_order_relaxed);
+    n->run.store(0, std::memory_order_relaxed);
 }
 
 void AddressSpace::ClearPage(u64 pn) {
@@ -236,6 +249,7 @@ void AddressSpace::ClearPage(u64 pn) {
     if (!slot.block) return;
     slot = Page{};
     n->uniform.store(0, std::memory_order_relaxed);
+    n->run.store(0, std::memory_order_relaxed);
     --n->used;
     --mapped_pages_;
     // prune empty nodes bottom-up
@@ -251,6 +265,12 @@ bool AddressSpace::RangeOk(u64 addr, u64 size) const {
     return size != 0 && addr < limit() && size <= limit() - addr;
 }
 
+void AddressSpace::MapsChanged(u64 addr, u64 size) {
+    const u64 g = NextMapGeneration();
+    changes_.Add(g, addr, size); // (first: who sees the new generation finds what it stands for)
+    generation_.store(g, std::memory_order_release);
+}
+
 Result AddressSpace::Map(u64 addr, u64 size, BlockPtr block, u64 block_offset, u8 perm, u32 tag) {
     if ((addr | size | block_offset) & kPageMask || size == 0) return Result::Misaligned;
     if (!block || !RangeOk(addr, size)) return Result::OutOfRange;
@@ -263,7 +283,7 @@ Result AddressSpace::Map(u64 addr, u64 size, BlockPtr block, u64 block_offset, u
     }
     for (u64 i = 0; i < count; ++i)
         SetPage(first + i, Page{block, block_offset + (i << kPageShift), tag, static_cast<u8>(perm & 7)});
-    generation_.store(NextMapGeneration(), std::memory_order_release);
+    MapsChanged(addr, size);
     return Result::Ok;
 }
 
@@ -294,7 +314,7 @@ Result AddressSpace::Alias(u64 dst, u64 src, u64 size, u8 perm, u32 tag) {
     }
     for (u64 i = 0; i < count; ++i)
         SetPage(d0 + i, Page{pages[i].block, pages[i].offset, tag, static_cast<u8>(perm & 7)});
-    generation_.store(NextMapGeneration(), std::memory_order_release);
+    MapsChanged(dst, size);
     return Result::Ok;
 }
 
@@ -314,7 +334,7 @@ Result AddressSpace::Unmap(u64 addr, u64 size) {
         if (blocks.empty() || blocks.back() != b) blocks.push_back(b);
         ClearPage(first + i);
     }
-    generation_.store(NextMapGeneration(), std::memory_order_release);
+    MapsChanged(addr, size);
     lk.unlock();
     Settle();
     NotifyWrite(addr, size); // the range's contents changed (for observers such as a code cache)
@@ -476,7 +496,7 @@ bool AddressSpace::Watch(u64 addr, u64 size) {
         const u64 page = p->offset >> kPageShift;
         if (t.watched[page].load()) continue;
         // it was not watched: for whoever watched it before, it may have been written since
-        t.written[page].store(GuestWriteSerial().fetch_add(1) + 1);
+        t.Note(page);
         t.watched[page].store(1);
         started = true;
     }
@@ -490,12 +510,25 @@ bool AddressSpace::Watch(u64 addr, u64 size) {
 bool AddressSpace::Unwritten(u64 addr, u64 size, u64 serial) const {
     std::shared_lock<RwLock> lk(lock_);
     if (!RangeOk(addr, size)) return false;
-    for (u64 pn = addr >> kPageShift; pn <= (addr + size - 1) >> kPageShift; ++pn) {
-        const Page* p = Lookup(pn);
-        const MemoryBlock::Track* t = p && p->block ? p->block->track() : nullptr;
-        if (!t) return false;
-        const u64 page = p->offset >> kPageShift;
-        if (!t->watched[page].load() || t->written[page].load() > serial) return false;
+    const u64 last = (addr + size - 1) >> kPageShift;
+    for (u64 pn = addr >> kPageShift; pn <= last;) {
+        const Node* const n = Leaf(pn);
+        if (!n) return false;
+        const u64 end = std::min(last, pn | (kFanout - 1)); // in this leaf
+        const bool run = OneRun(*n);
+        while (pn <= end) {
+            const Page& p = n->pages[pn & (kFanout - 1)];
+            const MemoryBlock::Track* const t = p.block ? p.block->track() : nullptr;
+            if (!t) return false;
+            const u64 page = p.offset >> kPageShift;
+            constexpr u64 kGroup = u64{1} << MemoryBlock::Track::kGroupShift;
+            if (run && t->groups[page / kGroup].load() <= serial) { // nothing happened in all of them: those of ours are still watched
+                pn += std::min(kGroup - page % kGroup, end - pn + 1);
+                continue;
+            }
+            if (!t->watched[page].load() || t->written[page].load() > serial) return false;
+            ++pn;
+        }
     }
     return true;
 }
@@ -656,6 +689,13 @@ bool AddressSpace::HostRuns(u64 addr, u64 size, std::vector<HostRun>& out) {
         const Page* p0 = Lookup(pn);
         u64 run_end = pn + 1;
         for (; run_end <= last; ++run_end) {
+            if (!(run_end & (kFanout - 1)) || run_end == pn + 1) // a leaf whose pages follow each other: all of it at once
+                if (const Node* const leaf = Leaf(run_end); leaf && OneRun(*leaf)) {
+                    const Page& f = leaf->pages[run_end & (kFanout - 1)];
+                    if (f.block != p0->block || f.offset != p0->offset + ((run_end - pn) << kPageShift)) break;
+                    run_end = std::min(last, run_end | (kFanout - 1));
+                    continue;
+                }
             const Page* p = Lookup(run_end);
             if (!p || p->block != p0->block || p->offset != p0->offset + ((run_end - pn) << kPageShift)) break;
         }

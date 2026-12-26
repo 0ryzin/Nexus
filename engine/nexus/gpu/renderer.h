@@ -16,6 +16,7 @@
 #include "common/types.h"
 #include "gpu/block_linear.h"
 #include "gpu/shader/cache.h"
+#include "gpu/texture.h"
 
 namespace nexus::gpu {
 
@@ -37,6 +38,7 @@ struct DrawStage {
     std::shared_ptr<const shader::CompiledShader> shader; // compiled (Ok()) for every enabled stage
     u32 binding_group = 0;
     std::array<ConstantBufferBinding, 18> cbufs{};        // the group's constant buffers by shader slot
+    ReadDescriptors textures;                             // what its textures are, as far as read
 };
 
 struct DrawCall {
@@ -71,6 +73,7 @@ struct ComputeCall {
     u64 program_address = 0;
     u32 grid[3] = {1, 1, 1};
     std::array<ConstantBufferBinding, 18> cbufs{}; // slots 0..7 from the QMD; the rest not bound
+    ReadDescriptors textures;
     const u32* regs = nullptr;
     bool sampler_via_header = false;               // QMD SAMPLER_INDEX: VIA_HEADER_INDEX
 };

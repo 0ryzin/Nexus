@@ -5,6 +5,8 @@
 #pragma once
 #include <thread>
 #include <mutex>
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <memory>
@@ -37,10 +39,45 @@ struct HostRun {
 // A new map generation, never given out before in this process (for GuestMemory::MapGeneration and
 // the GPU address spaces). Values are unique across objects, so a cache keyed by an object's address
 // and its generation cannot mistake a new object at a freed one's address for the old one.
-inline u64 NextMapGeneration() {
+inline std::atomic<u64>& MapGenerations() { // the next one
     static std::atomic<u64> next{1};
-    return next.fetch_add(1, std::memory_order_relaxed);
+    return next;
 }
+inline u64 NextMapGeneration() { return MapGenerations().fetch_add(1); }
+
+// The ranges of an address space whose mappings changed last, by generation. Games map and unmap something all the time (threads'
+// stacks, buffers for services, streamed textures): what is known of all other memory stays good.
+class ChangedRanges {
+public:
+    void Add(u64 generation, u64 at, u64 size) {
+        std::lock_guard<std::mutex> g(m_);
+        Range& r = last_[n_++ % kKept];
+        lost_ = std::max(lost_, r.generation);
+        r = {generation, at, at + size < at ? ~u64{0} : at + size};
+    }
+    // Whether something in [at, at + size) changed at or after `since`; also when that is too long ago to say.
+    bool Over(u64 at, u64 size, u64 since) const {
+        std::lock_guard<std::mutex> g(m_);
+        if (lost_ >= since) return true;
+        for (const Range& r : last_) if (r.generation >= since && r.lo < at + size && at < r.hi) return true;
+        return false;
+    }
+
+    // All of them; false: too long ago to say.
+    bool Since(u64 since, std::vector<std::pair<u64, u64>>& out) const {
+        std::lock_guard<std::mutex> g(m_);
+        if (lost_ >= since) return false;
+        for (const Range& r : last_) if (r.generation >= since) out.push_back({r.lo, r.hi});
+        return true;
+    }
+
+private:
+    static constexpr size_t kKept = 512;
+    struct Range { u64 generation = 0, lo = 0, hi = 0; };
+    mutable std::mutex m_;
+    std::array<Range, kKept> last_{};
+    u64 n_ = 0, lost_ = 0;
+};
 
 // Counts the first write to each watched page (GuestMemory::Watch): while it stands still, nothing that
 // is watched has changed.
@@ -138,6 +175,10 @@ public:
     // Changes whenever HostRuns could give a different answer (a mapping was added or removed);
     // a value from NextMapGeneration.
     virtual u64 MapGeneration() const { return 0; }
+    // Whether the mappings of [addr, addr+size) may have changed since the generation was `generation` (or at it).
+    virtual bool MappedSince(u64 addr, u64 size, u64 generation) const { (void)addr; (void)size; return MapGeneration() >= generation; }
+    // Where, since the generation was `generation` (or at it): ranges from..to. False: anywhere.
+    virtual bool ChangedMaps(u64 generation, std::vector<std::pair<u64, u64>>& out) const { (void)generation; (void)out; return false; }
     // A device wrote [addr, addr+n) in place (through HostRuns): observers such as a code cache are told.
     virtual void NotifyDeviceWrite(u64 addr, u64 n) { (void)addr; (void)n; }
 

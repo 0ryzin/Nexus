@@ -51,50 +51,71 @@ void DestroyMs(Device& dev, const MsTexture& m) {
 
 namespace { const char* const kUnmapped = "a part of a texture is in unmapped GPU memory and reads as zeros"; }
 
+std::string TextureSet::Plan(const u32 tic[8], const u32 tsc[8], const shader::ir::TexBinding& as_read, shader::AttrType kind, bool rect, KnownTexture& t) {
+    if (std::string e = PlanTexture(tic, as_read, kind, dev_, t.plan); !e.empty()) return "texture " + e;
+    if (!t.plan.left_out.empty()) t.notices.push_back(t.plan.left_out);
+    if (t.plan.buffer) return {}; // no sampler: only fetched
+    if (std::string e = PlanSampler(tsc, t.plan, dev_.caps(), t.sampling, t.notices); !e.empty()) return "sampler " + e;
+    if (rect != (!t.plan.header.normalized_coords || DecodeTsc(tsc).force_unnormalized)) return "a texture whose coordinates (normalised or not) differ from what the shader was compiled for";
+    if (t.sampling.info.minFilter == VK_FILTER_LINEAR || t.sampling.info.magFilter == VK_FILTER_LINEAR || t.sampling.info.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR) {
+        const VkFormatProperties fp = dev_.FormatProperties(t.plan.format);
+        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) {
+            t.notices.push_back(std::string("textures of format ") + t.plan.storage.name + " are not filtered (the Vulkan device cannot)");
+            t.sampling.info.magFilter = t.sampling.info.minFilter = VK_FILTER_NEAREST;
+            t.sampling.info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            t.sampling.info.anisotropyEnable = VK_FALSE;
+            t.sampling.reduction = VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+        }
+    }
+    if (t.sampling.reduction != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) {
+        const VkFormatProperties fp = dev_.FormatProperties(t.plan.format);
+        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT))
+            t.sampling.reduction = VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE, t.notices.push_back(std::string("textures of format ") + t.plan.storage.name + " are averaged instead of taking the minimum or maximum (the Vulkan device cannot)");
+    }
+    t.sampler_key.assign(tsc, tsc + 8);
+    t.sampler_key.push_back(t.plan.image_type | u32{t.plan.shadow} << 4 | u32{t.plan.integer || t.plan.stencil} << 5 | u32{t.plan.cube} << 6 | u32{t.sampling.info.minFilter == VK_FILTER_LINEAR} << 7 | u32{t.sampling.reduction != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE} << 8);
+    t.sampler_key.push_back(t.plan.header.min_lod_clamp | t.plan.header.mip_lod_bias << 16);
+    return {};
+}
+
 std::string TextureSet::Add(const shader::CompiledShader& sh, VkShaderStageFlagBits stage, const u32* regs, const ConstantBufferBinding* cbufs,
-                            AddressSpace& as, int sampler_via_header) {
+                            AddressSpace& as, int sampler_via_header, const ReadDescriptors* read) {
+    texs_.reserve(texs_.size() + sh.textures.size());
     for (u32 r = 0; r < sh.textures.size(); ++r) {
         if (r >= kStageTextures) return "more than " + std::to_string(kStageTextures) + " textures in one stage";
         const auto& [handle, use] = sh.textures[r];
-        if (sh.iface.texture_absent.count(handle)) continue; // an array's element that holds none
-        TextureDescriptors desc;
-        std::string why;
-        if (!ReadTextureDescriptors(regs, cbufs, sh.handle_exprs, as, handle, desc, why, sampler_via_header)) return why;
+        if (!sh.iface.texture_absent.empty() && sh.iface.texture_absent.count(handle)) continue; // an array's element that holds none
+        TextureDescriptors own;
+        const TextureDescriptors* desc = read ? read->Find(handle, r) : nullptr; // (read for the compiler already)
+        if (!desc) {
+            std::string why;
+            if (!ReadTextureDescriptors(regs, cbufs, sh.handle_exprs, as, handle, own, why, sampler_via_header)) return why;
+            desc = &own;
+        }
         const auto kind_it = sh.iface.texture_kind.find(handle);
         const shader::AttrType kind = kind_it == sh.iface.texture_kind.end() ? shader::AttrType::Float : kind_it->second;
+        const bool rect = sh.iface.texture_rect.count(handle) != 0;
+        shader::ir::TexBinding as_read = use;
+        if (sh.iface.texture_compare.count(handle)) as_read.shadow = false; // (the program compares)
         Tex t;
         t.binding = sh.iface.texture_binding_base + r;
         t.stage = stage;
-        shader::ir::TexBinding as_read = use;
-        if (sh.iface.texture_compare.count(handle)) as_read.shadow = false; // (the program compares)
-        if (std::string e = PlanTexture(desc.tic, as_read, kind, dev_, t.plan); !e.empty())
-            return "texture " + std::to_string(desc.tic_index) + " (handle " + std::to_string(handle) + "): " + e;
-        if (!t.plan.left_out.empty()) notices.push_back(t.plan.left_out);
-        if (t.plan.buffer) { texs_.push_back(std::move(t)); continue; } // no sampler: only fetched
-        if (std::string e = PlanSampler(desc.tsc, t.plan, dev_.caps(), t.sampling, notices); !e.empty())
-            return "sampler " + std::to_string(desc.tsc_index) + " (handle " + std::to_string(handle) + "): " + e;
-        if (sh.iface.texture_rect.count(handle) != static_cast<size_t>(!t.plan.header.normalized_coords || DecodeTsc(desc.tsc).force_unnormalized))
-            return "a texture whose coordinates (normalised or not) differ from what the shader was compiled for";
-        if (t.sampling.info.minFilter == VK_FILTER_LINEAR || t.sampling.info.magFilter == VK_FILTER_LINEAR || t.sampling.info.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR) {
-            VkFormatProperties fp{};
-            fp = dev_.FormatProperties(t.plan.format);
-            if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) {
-                notices.push_back(std::string("textures of format ") + t.plan.storage.name + " are not filtered (the Vulkan device cannot)");
-                t.sampling.info.magFilter = t.sampling.info.minFilter = VK_FILTER_NEAREST;
-                t.sampling.info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-                t.sampling.info.anisotropyEnable = VK_FALSE;
-                t.sampling.reduction = VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
-            }
+        TextureCache::KnownKey key{};
+        if (cache_) { // the same descriptors, read in the same way, were planned before
+            std::copy(desc->tic, desc->tic + 8, key.begin());
+            std::copy(desc->tsc, desc->tsc + 8, key.begin() + 8);
+            key[16] = static_cast<u32>(as_read.dim) | u32{as_read.array} << 4 | u32{as_read.shadow} << 5 | u32{as_read.ms} << 6 | u32{rect} << 7 | static_cast<u32>(kind) << 8;
+            key[17] = static_cast<u32>(as_id_);
+            t.known = cache_->Known(key);
         }
-        if (t.sampling.reduction != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) {
-            VkFormatProperties fp{};
-            fp = dev_.FormatProperties(t.plan.format);
-            if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT))
-                t.sampling.reduction = VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE, notices.push_back(std::string("textures of format ") + t.plan.storage.name + " are averaged instead of taking the minimum or maximum (the Vulkan device cannot)");
+        if (!t.known) {
+            auto made = std::make_shared<KnownTexture>();
+            if (std::string e = Plan(desc->tic, desc->tsc, as_read, kind, rect, *made); !e.empty())
+                return e.starts_with("texture ") || e.starts_with("sampler ") ? e.substr(0, 8) + std::to_string(e[0] == 't' ? desc->tic_index : desc->tsc_index) + " (handle " + std::to_string(handle) + "): " + e.substr(8) : e;
+            t.known = made;
+            if (cache_) cache_->Know(key, std::move(made));
         }
-        t.sampler_key.assign(desc.tsc, desc.tsc + 8);
-        t.sampler_key.push_back(t.plan.image_type | u32{t.plan.shadow} << 4 | u32{t.plan.integer || t.plan.stencil} << 5 | u32{t.plan.cube} << 6 | u32{t.sampling.info.minFilter == VK_FILTER_LINEAR} << 7 | u32{t.sampling.reduction != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE} << 8);
-        t.sampler_key.push_back(t.plan.header.min_lod_clamp | t.plan.header.mip_lod_bias << 16);
+        notices.insert(notices.end(), t.known->notices.begin(), t.known->notices.end());
         texs_.push_back(std::move(t));
     }
     return {};
@@ -128,6 +149,7 @@ TextureCache::Entry* TextureCache::Insert(std::vector<u64> key, u64 tick) {
         if (victim == entries_.end()) break;
         Release(victim->second);
         entries_.erase(victim);
+        ++era_;
         ++evictions;
     }
     Entry& e = entries_[key];
@@ -157,9 +179,12 @@ void TextureCache::Erase(const std::vector<u64>& key) {
     if (it == entries_.end()) return;
     Release(it->second);
     entries_.erase(it);
+    ++era_;
 }
 
 void TextureCache::Forget(u64 as_id) {
+    ++era_;
+    known_.clear();
     for (auto it = entries_.begin(); it != entries_.end();) {
         if (it->first[0] == as_id) { Release(it->second); it = entries_.erase(it); }
         else ++it;
@@ -169,9 +194,20 @@ void TextureCache::Forget(u64 as_id) {
 void TextureCache::Clear() {
     for (auto& [k, e] : entries_) Release(e);
     entries_.clear();
+    known_.clear();
+    ++era_;
 }
 
 TextureCache::~TextureCache() { Clear(); }
+
+std::shared_ptr<const KnownTexture> TextureCache::Known(const KnownKey& k) const {
+    const auto it = known_.find(k);
+    return it == known_.end() ? nullptr : it->second;
+}
+void TextureCache::Know(const KnownKey& k, std::shared_ptr<const KnownTexture> t) {
+    if (known_.size() >= 16384) known_.clear();
+    known_.emplace(k, std::move(t));
+}
 
 // ---- one operation's textures ----
 
@@ -249,7 +285,7 @@ std::string MakeView(Device& dev, const TexturePlan& p, VkImage image, VkImageVi
 } // namespace
 
 bool TextureSet::Match(Tex& t, const AddressSpace::Place& at, const std::vector<CachedSurface*>& over, std::vector<TextureSource>& out) const {
-    const TexturePlan& p = t.plan;
+    const TexturePlan& p = t.plan();
     const TextureLayout& l = p.layout;
     if (p.stencil || p.unpacked || p.image_type != VK_IMAGE_TYPE_2D) return false;
     out.clear();
@@ -294,11 +330,11 @@ bool TextureSet::Match(Tex& t, const AddressSpace::Place& at, const std::vector<
         VkFormatProperties fp{};
         fp = dev_.FormatProperties(over[0]->format);
         VkFormatFeatureFlags want = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-        if (t.sampling.info.minFilter == VK_FILTER_LINEAR || t.sampling.info.magFilter == VK_FILTER_LINEAR || t.sampling.info.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR) want |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        if (t.known->sampling.info.minFilter == VK_FILTER_LINEAR || t.known->sampling.info.magFilter == VK_FILTER_LINEAR || t.known->sampling.info.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR) want |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
         if ((fp.optimalTilingFeatures & want) != want) return false;
         // parts that come from guest memory are converted to 32-bit floats, which only such a target takes
         if (out.size() != size_t{l.layers} * l.levels && over[0]->format != VK_FORMAT_D32_SFLOAT) return false;
-        t.plan.format = over[0]->format;
+        t.Own().format = over[0]->format;
     }
     return true;
 }
@@ -310,7 +346,24 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
     const u64 tick = cache_ ? cache_->Tick() : 0;
     // 1: read each texture, and find or make its image
     for (Tex& t : texs_) {
-        const TexturePlan& p = t.plan;
+        const TexturePlan& p = t.plan();
+        // Most textures are the same as in the last picture: their image is there, and nothing was drawn or written over them.
+        if (const KnownTexture& k = *t.known; k.entry && cache_ && surfaces_ && k.era == cache_->era() && !p.buffer) {
+            TextureCache::Entry& e = *k.entry;
+            if (k.at_generation != as.generation()) { k.at = as.Resolve(p.header.address, p.layout.total_bytes); k.at_generation = as.generation(); }
+            if (k.at && e.initialised && e.sources.empty() && !surfaces_->MaybeDirty(k.at) && surfaces_->Unchanged(as, p.header.address, p.layout.total_bytes, k.at, e.stamp, p.layout.level[0].block_linear)) {
+                e.last_use = tick;
+                t.cached = t.initialised = true;
+                t.upload = false;
+                t.image = e.image;
+                t.ms = e.ms;
+                t.view = k.view;
+                t.quick = true;
+                ++cache_->watched;
+                ++cache_->hits;
+                continue;
+            }
+        }
         if (p.buffer) { // the guest's bytes are the texels: copied into a buffer for this operation
             const u64 n = p.texels * p.storage.bytes;
             if (n > (u64{256} << 20)) return "a texture buffer of more than 256 MiB";
@@ -371,7 +424,8 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
             }
             if (!over.empty() && !Match(t, at, over, sources)) sources.clear();
         }
-        t.key = cache_ ? TextureCache::Key(as_id_, p) : std::vector<u64>{};
+        // (from here on `p` is what the descriptors say; t.plan() may have become another one, in its format)
+        t.key = cache_ ? TextureCache::Key(as_id_, t.plan()) : std::vector<u64>{};
         TextureCache::Entry* e = cache_ ? cache_->Find(t.key) : nullptr;
         // what the image holds already, without looking at the bytes
         bool known = e && e->initialised && sources.size() == e->sources.size() &&
@@ -396,7 +450,7 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
                 }
             for (const TextureSource& src : sources)
                 if (!src.surface->dirty) { sources.clear(); break; } // it shared a page with what was read, and was written back
-            if (sources.empty() && p.depth) { t.plan.format = VK_FORMAT_D32_SFLOAT; t.key = TextureCache::Key(as_id_, p); e = cache_->Find(t.key); }
+            if (sources.empty() && p.depth) { t.Own().format = VK_FORMAT_D32_SFLOAT; t.key = TextureCache::Key(as_id_, t.plan()); e = cache_->Find(t.key); }
         }
         if (cache_ && at && sources.empty() && !known && Tileable(p) && (surfaces_->in_place.Near(at) || !surfaces_->DirtyOver(at).empty())) {
             // a program wrote it, or a target of another shape is over it: from there, on the device
@@ -432,14 +486,14 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
         }
         if (!cache_) {
             VkDeviceSize b;
-            if (std::string e = MakeImage(dev_, copier_, p, t.image, t.memory, t.ms, b); !e.empty()) return e;
-            if (std::string e = MakeView(dev_, p, t.image, t.view); !e.empty()) return e;
+            if (std::string e = MakeImage(dev_, copier_, t.plan(), t.image, t.memory, t.ms, b); !e.empty()) return e;
+            if (std::string e = MakeView(dev_, t.plan(), t.image, t.view); !e.empty()) return e;
             continue;
         }
         if (!e) {
             e = cache_->Insert(t.key, tick);
             VkDeviceSize b = 0;
-            if (std::string err = MakeImage(dev_, copier_, p, e->image, e->memory, e->ms, b); !err.empty()) { cache_->Erase(e->key); return err; }
+            if (std::string err = MakeImage(dev_, copier_, t.plan(), e->image, e->memory, e->ms, b); !err.empty()) { cache_->Erase(e->key); return err; }
             cache_->Account(*e, b);
             ++cache_->creates;
         }
@@ -464,29 +518,30 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
         }
         e->sources = std::move(sources);
         e->initialised = true;
-        auto vk = ViewKey(p);
+        auto vk = ViewKey(t.plan());
         auto vit = e->views.find(vk);
         if (vit == e->views.end()) {
             VkImageView v;
-            if (std::string err = MakeView(dev_, p, e->image, v); !err.empty()) return err;
+            if (std::string err = MakeView(dev_, t.plan(), e->image, v); !err.empty()) return err;
             vit = e->views.emplace(std::move(vk), v).first;
         }
         t.view = vit->second;
+        if (!t.own) { t.known->entry = e; t.known->view = t.view; t.known->era = cache_->era(); } // (else: planned otherwise than its descriptors say)
     }
     // 2: staging for what is uploaded, converted from the guest bytes
     VkDeviceSize bytes = 0;
     for (Tex& t : texs_) {
         if (!t.upload || t.device_address) continue;
         t.staging_offset = bytes;
-        const TextureLayout& l = t.plan.layout;
-        for (u32 i = 0; i < l.levels; ++i) bytes += UploadBytes(t.plan, l.level[i]) * l.layers;
+        const TextureLayout& l = t.plan().layout;
+        for (u32 i = 0; i < l.levels; ++i) bytes += UploadBytes(t.plan(), l.level[i]) * l.layers;
     }
     if (bytes > (512ull << 20)) return "more than 512 MiB of textures in one operation";
     std::string why;
     if (bytes && !dev_.Transient(bytes, 768, staging_, why)) return why; // offsets: multiples of every texel size
     for (Tex& t : texs_) {
         if (!t.upload || t.device_address) { t.guest = {}; continue; }
-        const TexturePlan& p = t.plan;
+        const TexturePlan& p = t.plan();
         const TextureLayout& l = p.layout;
         u8* out = static_cast<u8*>(staging_.map) + t.staging_offset;
         for (u32 k = 0; k < l.layers; ++k)
@@ -528,14 +583,16 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
     }
     // 3: samplers
     for (Tex& t : texs_) {
-        if (t.plan.buffer) continue;
-        auto sit = samplers.find(t.sampler_key);
+        if (t.plan().buffer) continue;
+        if (t.known->sampler && cache_ && t.known->sampler_era == cache_->sampler_era) { t.sampler = t.known->sampler; continue; }
+        auto sit = samplers.find(t.known->sampler_key);
         if (sit == samplers.end()) {
             VkSampler smp;
-            if (VkResult r = t.sampling.Create(f, device, smp); r) return std::string("vkCreateSampler failed: ") + ResultName(r);
-            sit = samplers.emplace(t.sampler_key, smp).first;
+            if (VkResult r = t.known->sampling.Create(f, device, smp); r) return std::string("vkCreateSampler failed: ") + ResultName(r);
+            sit = samplers.emplace(t.known->sampler_key, smp).first;
         }
         t.sampler = sit->second;
+        if (cache_) { t.known->sampler = t.sampler; t.known->sampler_era = cache_->sampler_era; }
     }
     return {};
 }
@@ -550,13 +607,13 @@ std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags d
         std::vector<Tiler::Part> parts;
         for (const Tex& t : texs_) {
             if (!t.device_address) continue;
-            const TextureLayout& l = t.plan.layout;
+            const TextureLayout& l = t.plan().layout;
             VkDeviceSize to = t.staging_offset;
             size_t part = 0;
             for (u32 k = 0; k < l.layers; ++k)
                 for (const TextureLevel& lv : l.level) {
                     parts.push_back({t.parts[part++], to, lv.width_el * lv.element_bytes, lv.height_el, lv.depth, 0, lv.bl, lv.block_linear ? 0 : lv.pitch});
-                    to += UploadBytes(t.plan, lv);
+                    to += UploadBytes(t.plan(), lv);
                 }
             if (surfaces_->used_in_place) surfaces_->used_in_place(t.place, false);
         }
@@ -564,9 +621,9 @@ std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags d
     }
     for (Tex& t : texs_) {
         if (!t.upload) continue;
-        const TextureLayout& l = t.plan.layout;
+        const TextureLayout& l = t.plan().layout;
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        const bool ms = t.plan.cell.samples() > 1; // the upload goes to the flat image, its samples to the texture
+        const bool ms = t.plan().cell.samples() > 1; // the upload goes to the flat image, its samples to the texture
         if (ms) t.initialised = false;             // (every texel of both is written: nothing is kept)
         // a cached image may still be read by earlier recorded work: wait for those reads
         b.srcAccessMask = t.initialised ? VK_ACCESS_SHADER_READ_BIT : 0;
@@ -575,7 +632,7 @@ std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags d
         b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         b.image = ms ? t.ms.flat : t.image;
-        b.subresourceRange = {Aspect(t.plan), 0, l.levels, 0, l.layers};
+        b.subresourceRange = {Aspect(t.plan()), 0, l.levels, 0, l.layers};
         f.vkCmdPipelineBarrier(cmd, t.initialised || ms ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
                                nullptr, 0, nullptr, 1, &b);
         std::vector<VkBufferImageCopy> regions;
@@ -585,16 +642,16 @@ std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags d
                 const TextureLevel& lv = l.level[i];
                 VkBufferImageCopy c{};
                 c.bufferOffset = off;
-                c.imageSubresource = {Aspect(t.plan), i, k, 1};
+                c.imageSubresource = {Aspect(t.plan()), i, k, 1};
                 c.imageExtent = {lv.width, lv.height, lv.depth};
                 regions.push_back(c);
-                off += UploadBytes(t.plan, lv);
+                off += UploadBytes(t.plan(), lv);
             }
         f.vkCmdCopyBufferToImage(cmd, t.device_address ? scratch : staging_.buffer, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<u32>(regions.size()), regions.data());
         if (ms) {
-            const VkImageLayout read = t.plan.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            const VkImageLayout at = t.plan.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            const VkAccessFlags write = t.plan.depth ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            const VkImageLayout read = t.plan().depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            const VkImageLayout at = t.plan().depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            const VkAccessFlags write = t.plan().depth ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
             b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
             b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -607,8 +664,8 @@ std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags d
             b.newLayout = at;
             f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
             for (u32 k = 0; k < l.layers; ++k)
-                if (std::string e = copier_.Record(cmd, CopyFormat(t.plan.format), t.plan.sample_kind, t.plan.cell, true, t.ms.flats[k], t.ms.ms[k],
-                                                   l.level[0].width >> t.plan.cell.x_log2, l.level[0].height >> t.plan.cell.y_log2); !e.empty()) return e;
+                if (std::string e = copier_.Record(cmd, CopyFormat(t.plan().format), t.plan().sample_kind, t.plan().cell, true, t.ms.flats[k], t.ms.ms[k],
+                                                   l.level[0].width >> t.plan().cell.x_log2, l.level[0].height >> t.plan().cell.y_log2); !e.empty()) return e;
             b.srcAccessMask = write;
             b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
             b.oldLayout = at;
@@ -625,8 +682,8 @@ std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags d
     }
     for (Tex& t : texs_) { // parts that are render targets' images
         if (t.copies.empty()) continue;
-        const VkImageAspectFlags whole = WholeAspect(t.plan);
-        const TextureLayout& l = t.plan.layout;
+        const VkImageAspectFlags whole = WholeAspect(t.plan());
+        const TextureLayout& l = t.plan().layout;
         const bool made = t.initialised || t.upload;
         std::vector<VkImageMemoryBarrier> before, after;
         auto barrier = [](VkImage image, VkImageAspectFlags aspect, u32 levels, u32 layers, VkImageLayout from, VkImageLayout to, VkAccessFlags src, VkAccessFlags dst) {
@@ -653,9 +710,9 @@ std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags d
         for (const TextureSource& c : t.copies) {
             const TextureLevel& lv = l.level[c.level];
             VkImageCopy r{};
-            r.srcSubresource = {Aspect(t.plan), 0, c.surface_layer, 1};
-            r.dstSubresource = {Aspect(t.plan), c.level, c.layer, 1};
-            r.extent = {lv.width >> t.plan.cell.x_log2, lv.height >> t.plan.cell.y_log2, 1};
+            r.srcSubresource = {Aspect(t.plan()), 0, c.surface_layer, 1};
+            r.dstSubresource = {Aspect(t.plan()), c.level, c.layer, 1};
+            r.extent = {lv.width >> t.plan().cell.x_log2, lv.height >> t.plan().cell.y_log2, 1};
             f.vkCmdCopyImage(cmd, c.surface->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
         }
         f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, static_cast<u32>(after.size()), after.data());
@@ -664,7 +721,7 @@ std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags d
 }
 
 void TextureSet::AddLayoutBindings(std::vector<VkDescriptorSetLayoutBinding>& out) const {
-    for (const Tex& t : texs_) out.push_back({t.binding, t.plan.buffer ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, static_cast<VkShaderStageFlags>(t.stage), nullptr});
+    for (const Tex& t : texs_) out.push_back({t.binding, t.plan().buffer ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, static_cast<VkShaderStageFlags>(t.stage), nullptr});
 }
 
 std::string TextureTexels(AddressSpace& as, u64 address, const BlockLinear& bl, u32 texel_bytes, u32 depth) {
@@ -688,10 +745,10 @@ std::string TextureSet::Volumes(AddressSpace& as) const {
     std::string s;
     char b[120];
     for (const Tex& t : texs_) {
-        const TextureHeader& h = t.plan.header;
+        const TextureHeader& h = t.plan().header;
         if (h.type != TicType::D3 || h.version != TicVersion::BlockLinear || h.depth < 2) continue;
-        const u32 bytes = t.plan.storage.bytes;
-        std::snprintf(b, sizeof b, "\n    volume at 0x%llx, %s %ux%ux%u:", static_cast<unsigned long long>(h.address), t.plan.storage.name, h.width, h.height, h.depth);
+        const u32 bytes = t.plan().storage.bytes;
+        std::snprintf(b, sizeof b, "\n    volume at 0x%llx, %s %ux%ux%u:", static_cast<unsigned long long>(h.address), t.plan().storage.name, h.width, h.height, h.depth);
         s += b + TextureTexels(as, h.address, BlockLinear{h.width * bytes, h.height, h.depth, h.block_height_log2, h.block_depth_log2}, bytes, h.depth);
     }
     return s;
@@ -701,8 +758,8 @@ std::string TextureSet::Describe() const {
     std::string s;
     char b[96];
     for (const Tex& t : texs_) {
-        const TextureHeader& h = t.plan.header;
-        std::snprintf(b, sizeof b, "%s0x%llx %s %ux%u%s", s.empty() ? "; textures " : ", ", static_cast<unsigned long long>(h.address), t.plan.storage.name, h.width, h.height, t.plan.buffer ? " (buffer)" : "");
+        const TextureHeader& h = t.plan().header;
+        std::snprintf(b, sizeof b, "%s0x%llx %s %ux%u%s", s.empty() ? "; textures " : ", ", static_cast<unsigned long long>(h.address), t.plan().storage.name, h.width, h.height, t.plan().buffer ? " (buffer)" : "");
         s += b;
         if (s.size() > 1200) return s + " ..";
     }
@@ -710,7 +767,7 @@ std::string TextureSet::Describe() const {
 }
 
 void TextureSet::Recorded() {
-    for (const Tex& t : texs_) if (t.plan.buffer && t.place && surfaces_->used_in_place) surfaces_->used_in_place(t.place, false);
+    for (const Tex& t : texs_) if (t.plan().buffer && t.place && surfaces_->used_in_place) surfaces_->used_in_place(t.place, false);
 }
 
 bool TextureSet::uploads() const {
@@ -720,7 +777,7 @@ bool TextureSet::uploads() const {
 
 u32 TextureSet::buffers() const {
     u32 n = 0;
-    for (const Tex& t : texs_) n += t.plan.buffer;
+    for (const Tex& t : texs_) n += t.plan().buffer;
     return n;
 }
 
@@ -732,8 +789,8 @@ void TextureSet::AddWrites(VkDescriptorSet set, std::vector<VkDescriptorImageInf
         w.dstSet = set;
         w.dstBinding = t.binding;
         w.descriptorCount = 1;
-        w.descriptorType = t.plan.buffer ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        if (t.plan.buffer) w.pTexelBufferView = &t.buffer_view; else w.pImageInfo = &infos.back();
+        w.descriptorType = t.plan().buffer ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        if (t.plan().buffer) w.pTexelBufferView = &t.buffer_view; else w.pImageInfo = &infos.back();
         writes.push_back(w);
     }
 }
@@ -742,7 +799,7 @@ void TextureSet::Destroy() {
     const Functions& f = dev_.fn();
     const VkDevice device = dev_.device();
     for (Tex& t : texs_) {
-        if (t.plan.buffer) { // after the batch that reads it
+        if (t.plan().buffer) { // after the batch that reads it
             if (t.buffer_view) dev_.Defer([&f, device, view = t.buffer_view] { f.vkDestroyBufferView(device, view, nullptr); });
             t.buffer_view = VK_NULL_HANDLE;
             dev_.DestroyBuffer(t.data);

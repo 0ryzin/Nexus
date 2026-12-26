@@ -3,7 +3,8 @@
 // of a 1280x720 colour target and its depth target, `draws` small textured triangles (16 textures,
 // each draw with its own vertices and constants), one full-screen triangle that samples the first
 // target into a second one, and the CPU's read of the picture (as vi does for the window).
-// gpu_bench [frames] [draws] [cpu-read 0|1] [program KiB] [new textures a frame, for a game that streams]: programs of games have some kilobytes, these fill up with NOPs. With lavapipe the times say what NEXUS and a software
+// gpu_bench [frames] [draws] [cpu-read 0|1] [program KiB] [new textures a frame, for a game that streams] [launches a frame]
+// (the last: the programs index a constant buffer of 64 KiB, constants are written between the draws, and compute programs store into memory): programs of games have some kilobytes, these fill up with NOPs. With lavapipe the times say what NEXUS and a software
 // rasteriser cost on this processor, nothing about a GPU. Original NEXUS code.
 #include <bit>
 #include <chrono>
@@ -17,6 +18,7 @@
 #include "gpu/gpu.h"
 #include "gpu/vk/renderer.h"
 #include "memory/address_space.h"
+#include "shader_asm.h"
 #include "shader_programs.h"
 #include "tic_tsc.h"
 
@@ -25,7 +27,7 @@ using namespace nexus::gpu;
 
 namespace {
 constexpr u64 kCpu = 0x10000000, kSize = 64ull << 20, kGpu = 0x100000000;
-constexpr u64 kPush = kGpu, kPrograms = kGpu + 0x400000, kVerts = kGpu + 0x410000, kCbuf = kGpu + 0x600000, kTic = kGpu + 0x700000, kTsc = kGpu + 0x701000;
+constexpr u64 kPush = kGpu, kPrograms = kGpu + 0x400000, kVerts = kGpu + 0x410000, kCbuf = kGpu + 0x600000, kTic = kGpu + 0x700000, kTsc = kGpu + 0x708000;
 constexpr u64 kTextures = kGpu + 0x800000, kColour = kGpu + 0x1000000, kDepth = kGpu + 0x1800000, kScreen = kGpu + 0x2000000;
 constexpr u32 kW = 1280, kH = 720, kTex = 256, kBh = 4;
 u32 Fb(float f) { return std::bit_cast<u32>(f); }
@@ -60,11 +62,58 @@ struct Bench {
         return gpu.Submit(ch, {e}, false, gap) && gpu.Run(gap) && gap.empty();
     }
     void Target(u64 a) { Inc(0x121C, {1}); Inc(0x0800, {u32(a >> 32), u32(a), kW, kH, 0xD5, kBh << 4}); }
+    void Handles(u32 i) { words.push_back(1u << 29 | 16u << 16 | 0x238C / 4); words.push_back(0x80); for (u32 k = 0; k < 15; ++k) words.push_back(32 + (i / 4 * 5 + k * 3) % kMany); }
     void Vertices(u64 a, u32 n) { Inc(0x1C04, {u32(a >> 32), u32(a)}); Inc(0x1F00, {u32((a + n - 1) >> 32), u32(a + n - 1)}); }
     void Handle(u32 tic) { Inc(0x238C, {0x0C, tic | (0u << 20)}); } // LOAD_CONSTANT_BUFFER: the handle at c[2][0xC]
+    void IncSub(u32 sub, u32 method, std::initializer_list<u32> d) { words.push_back((1u << 29) | (u32(d.size()) << 16) | sub << 13 | (method / 4)); words.insert(words.end(), d); }
+    u32 launches = 0;
+    static constexpr u64 kQmd = kGpu + 0x620000, kStore = kGpu + 0x640000, kBig = kGpu + 0x660000;
+    void SetupLaunches() { // [c0[0]] = 0x0D15, 16 times 4 bytes further on
+        using shader_programs::Ldc;
+        using shader_programs::Top;
+        shader_asm::Asm a;
+        a.Emit(Ldc(4, 0, 0)); a.Emit(Ldc(5, 0, 4));
+        a.Emit(Top(0x1c00) | 9 | (u64{0xFF} << 8) | (u64{0x0D15} << 20) | (u64{7} << 16));
+        for (u32 k = 0; k < 16; ++k) a.Emit(Top(0xeedc) | 9 | (u64{4} << 8) | (u64{4 * k} << 20) | (u64{7} << 16) | (u64{1} << 45));
+        a.Exit();
+        const auto w = a.Finish();
+        Put(kPrograms + 0xE000, w.data(), w.size() * 8);
+        for (u32 n = 0; n < launches; ++n) {
+            const u64 to[2] = {kStore + n * 0x100, 0x100};
+            Put(kQmd + 0x10000 + n * 0x100, to, 16);
+            u32 q[64] = {};
+            const auto set = [&q](u32 hi, u32 lo, u32 v) { for (u32 b = lo; b <= hi; ++b) { const u32 bit = (v >> (b - lo)) & 1u; q[b / 32] = (q[b / 32] & ~(1u << (b % 32))) | (bit << (b % 32)); } };
+            const u64 c = kQmd + 0x10000 + n * 0x100;
+            set(583, 580, 1); set(579, 576, 7); set(287, 256, 0xE000);
+            set(415, 384, 1); set(431, 416, 1); set(447, 432, 1); set(607, 592, 8); set(623, 608, 8); set(639, 624, 1);
+            set(640, 640, 1); set(959, 928, u32(c)); set(967, 960, u32(c >> 32)); set(991, 975, 0x100);
+            Put(kQmd + n * 0x100, q, sizeof q);
+        }
+        IncSub(1, 0x000, {0xB1C0});
+        IncSub(1, 0x1608, {u32(kPrograms >> 32), u32(kPrograms)});
+        Inc(0x2380, {0x10000, u32(kBig >> 32), u32(kBig)}); // 64 KiB at slot 3 of the pixel program
+        Inc(0x2410 + 4 * 32, {1u | (3u << 4)});
+        Inc(0x2380, {0x100, u32(kCbuf >> 32), u32(kCbuf)});
+    }
+    static constexpr u32 kMany = 600, kSmallTargets = 120;
+    static constexpr u64 kSmall = kGpu + 0x2800000, kTargets = kGpu + 0x3000000;
+    void SetupMany() { // as many textures and targets as a big game has
+        std::vector<u32> t(64 * 64);
+        for (u32 k = 0; k < kMany; ++k) {
+            for (u32 x = 0; x < t.size(); ++x) t[x] = 0xFF000000u | (x * (k + 1));
+            Put(kSmall + k * 0x4000, t.data(), t.size() * 4);
+            Put(kTic + (32 + k) * 32, tic_tsc::BlockLinear(0x08, 2, kSmall + k * 0x4000, 64, 64, 1, 2).w, 32);
+        }
+        Inc(0x1574, {u32(kTic >> 32), u32(kTic), 32 + kMany});
+    }
+    void ManyTargets() {
+        Inc(0x0D80, {Fb(0.1f), Fb(0.2f), Fb(0.3f), Fb(1), Fb(1)}); Inc(0x0DA0, {0}); Inc(0x10F8, {0});
+        for (u32 k = 0; k < kSmallTargets; ++k) { const u64 a = kTargets + k * 0x10000; Inc(0x121C, {1}); Inc(0x0800, {u32(a >> 32), u32(a), 64, 64, 0xD5, 2 << 4}); Inc(0x19D0, {0x3C}); }
+    }
+    void Launch(u32 n) { IncSub(1, 0x02B4, {u32((kQmd + n * 0x100) >> 8)}); IncSub(1, 0x02BC, {3}); }
     void Draw() { Inc(0x1618, {4}); Inc(0xD74, {0, 3}); Inc(0x1614, {0}); }
     void Setup() {
-        auto vs = shader_programs::Vertex(), ps = shader_programs::PixelWithTexture();
+        auto vs = shader_programs::Vertex(), ps = shader_programs::PixelWithTexture(launches != 0, launches ? 15 : 0);
         for (auto* p : {&vs, &ps}) {
             std::vector<u64> fill; // after the header: a scheduling word and three instructions
             for (u32 k = 0; k < program_kib * 32; ++k) fill.insert(fill.end(), {0, 0x50b0000000070f00ull, 0x50b0000000070f00ull, 0x50b0000000070f00ull});
@@ -122,11 +171,12 @@ struct Bench {
         }
         vert(-1, -1, 0, 0, 0); vert(3, -1, 0, 2, 0); vert(-1, 3, 0, 0, 2);
         Put(kVerts, v.data(), v.size() * 4);
+        if (launches) ManyTargets();
         Target(kColour);
         Inc(0x1538, {1}); Inc(0x12CC, {1}); Inc(0x12E8, {1});             // depth target, test and writes on
         Inc(0x0D80, {Fb(0.1f), Fb(0.2f), Fb(0.3f), Fb(1), Fb(1)}); Inc(0x0DA0, {0}); Inc(0x10F8, {0});
         Inc(0x19D0, {0x3F});
-        for (u32 i = 0; i < draws; ++i) { Handle(i % 16); Vertices(kVerts + i * 96, 96); Draw(); }
+        for (u32 i = 0; i < draws; ++i) { Handle(launches ? 32 + (i * 7 + frame) % kMany : i % 16); Vertices(kVerts + i * 96, 96); if (launches) { Inc(0x238C, {0x40, i, frame, i, i}); Handles(i + frame % 8); } Draw(); if (launches && i * launches / draws != (i + 1) * launches / draws) Launch(i * launches / draws); }
         Target(kScreen);
         Inc(0x1538, {0}); Inc(0x12CC, {0}); Inc(0x12E8, {0});
         Handle(16); Vertices(kVerts + u64{draws} * 96, 96); Draw();
@@ -145,7 +195,9 @@ int main(int argc, char** argv) {
     Bench b(&renderer);
     b.program_kib = argc > 4 ? std::min(std::atoi(argv[4]), 28) : 0;
     b.streams = argc > 5 ? std::atoi(argv[5]) : 0;
+    b.launches = argc > 6 ? std::min(std::atoi(argv[6]), 128) : 0;
     b.Setup();
+    if (b.launches) { b.SetupLaunches(); b.SetupMany(); }
     std::vector<u8> screen(BlockLinear{kW * 4, kH, 1, kBh, 0}.size());
     using clock = std::chrono::steady_clock;
     clock::time_point t0;

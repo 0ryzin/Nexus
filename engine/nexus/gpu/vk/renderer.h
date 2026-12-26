@@ -45,7 +45,7 @@ public:
         surfaces_.pending = [this](const AddressSpace& as, u64 lo, u64 hi) { return dev_.busy() && counters_.Pending(as, lo, hi); };
         surfaces_.tiler = &tiler_;
         surfaces_.used_in_place = [this](const AddressSpace::Place& at, bool write) {
-            if (!batch_in_place_) batch_uses_.clear();
+            if (!batch_in_place_) uses_.Clear();
             batch_in_place_ = true;
             NoteInPlace(at, write);
         };
@@ -133,7 +133,19 @@ private:
     };
     mutable std::mutex waited_lock_;
     std::map<std::tuple<std::string, u64, bool>, u64> waited_for_; // what was read, the program that wrote, whether anywhere: how often
-    std::vector<InPlaceUse> batch_uses_;
+    struct InPlaceUses { // of batches not known to have ended
+        std::vector<InPlaceUse> list;
+        InPlaceUse anywhere[2]; // reads, writes that can be anywhere (batch 0: none)
+        Footprint all, writes;
+        std::map<std::tuple<const void*, u64, u64>, size_t> by_place;
+        size_t limit = 256;
+        static std::tuple<const void*, u64, u64> Key(const AddressSpace::Place& p) { return {p.memory, p.lo, p.hi}; }
+        void Clear();
+        void Print(const InPlaceUse& u, bool on);
+        void Forget(u64 done);
+        // A use (a write) of what `at` covers, or of anywhere, in a batch after `done`.
+        const InPlaceUse* Over(const AddressSpace::Place& at, bool writes_only, u64 done) const;
+    } uses_;
     Waits why_waited_;
     bool signalling_ = false; // a signal is being written: what it says is done is not looked for
     std::string AfterWork(AddressSpace& as);

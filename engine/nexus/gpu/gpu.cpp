@@ -96,7 +96,7 @@ bool AddressSpace::Unreserve(u64 addr, u64 size) {
     if (it == reservations_.end() || it->second.size != size) return false;
     // mappings inside the reservation go with it (the Linux nvgpu driver unmaps them too)
     if (observer_) observer_->BeforeAccess(*this, addr, size, AccessObserver::Kind::Map);
-    generation_ = NextMapGeneration();
+    MapsChanged(addr, size);
     for (auto m = mappings_.lower_bound(addr); m != mappings_.end() && m->first < addr + size;) m = mappings_.erase(m);
     reservations_.erase(it);
     return true;
@@ -116,8 +116,14 @@ u64 AddressSpace::Map(std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u64 siz
         reservations_[gpu_addr].auto_for_map = true;
     }
     mappings_[gpu_addr] = {size, std::move(memory), cpu_addr, kind, size};
-    generation_ = NextMapGeneration();
+    MapsChanged(gpu_addr, size);
     return gpu_addr;
+}
+
+void AddressSpace::MapsChanged(u64 at, u64 size) {
+    const u64 g = NextMapGeneration();
+    changes_.Add(g, at, size);
+    generation_ = g;
 }
 
 void AddressSpace::Split(u64 at) {
@@ -141,12 +147,12 @@ void AddressSpace::MapOver(u64 gpu_addr, u64 size, std::shared_ptr<GuestMemory> 
     Split(gpu_addr + size);
     mappings_.erase(mappings_.lower_bound(gpu_addr), mappings_.lower_bound(gpu_addr + size));
     if (memory) mappings_[gpu_addr] = {size, std::move(memory), cpu_addr, kind, size};
-    generation_ = NextMapGeneration();
+    MapsChanged(gpu_addr, size);
 }
 
 void AddressSpace::SetSparse(u64 gpu_addr, u64 size, bool on) {
     if (on) sparse_[gpu_addr] = size; else sparse_.erase(gpu_addr);
-    generation_ = NextMapGeneration();
+    MapsChanged(gpu_addr, size);
 }
 
 void AddressSpace::CopyTo(AddressSpace& o) const {
@@ -213,7 +219,7 @@ bool AddressSpace::Remap(u64 gpu_addr, u64 size, std::shared_ptr<GuestMemory> me
     Split(gpu_addr + size);
     mappings_.erase(mappings_.lower_bound(gpu_addr), mappings_.lower_bound(gpu_addr + size));
     if (memory) mappings_[gpu_addr] = {size, std::move(memory), cpu_addr, kind, size};
-    generation_ = NextMapGeneration();
+    MapsChanged(gpu_addr, size);
     return true;
 }
 
@@ -224,7 +230,7 @@ bool AddressSpace::SetKind(u64 gpu_addr, u64 offset, u64 size, u32 kind) {
     Split(gpu_addr + offset);
     Split(gpu_addr + offset + size);
     for (auto m = mappings_.find(gpu_addr + offset); m != mappings_.end() && m->first < gpu_addr + offset + size; ++m) m->second.kind = kind;
-    generation_ = NextMapGeneration();
+    MapsChanged(gpu_addr + offset, size);
     return true;
 }
 
@@ -234,18 +240,28 @@ bool AddressSpace::Unmap(u64 gpu_addr) {
     const u64 whole = it->second.whole;
     if (observer_) observer_->BeforeAccess(*this, gpu_addr, whole, AccessObserver::Kind::Map); // what the renderer still has for it is written through it
     mappings_.erase(it, mappings_.lower_bound(gpu_addr + whole));
-    generation_ = NextMapGeneration();
+    MapsChanged(gpu_addr, whole);
     auto r = reservations_.find(gpu_addr);
     if (r != reservations_.end() && r->second.auto_for_map) reservations_.erase(r);
     return true;
 }
 
 const AddressSpace::Mapping* AddressSpace::Find(u64 gpu_addr, u64* base) const {
+    // What was found lately, by thread: the same few mappings are asked for all the time. (A generation belongs to one address
+    // space, and is another one after every change.)
+    struct Found { u64 generation = 0, lo = 0, hi = 0; const Mapping* m = nullptr; };
+    static thread_local Found found[64];
+    Found& f = found[(gpu_addr >> 16 ^ gpu_addr >> 24) & 63];
+    if (f.generation == generation_ && gpu_addr >= f.lo && gpu_addr < f.hi) {
+        if (base) *base = f.lo;
+        return f.m;
+    }
     auto it = mappings_.upper_bound(gpu_addr);
     if (it == mappings_.begin()) return nullptr;
     --it;
     if (gpu_addr >= it->first + it->second.size) return nullptr;
     if (base) *base = it->first;
+    f = {generation_, it->first, it->first + it->second.size, &it->second};
     return &it->second;
 }
 
@@ -277,11 +293,18 @@ bool AddressSpace::Watch(u64 gpu_addr, u64 size, Stamp& out) const {
 }
 
 bool AddressSpace::Unchanged(u64 gpu_addr, u64 size, Stamp& stamp) const {
-    if (!stamp.valid || generation_ > stamp.maps) return false;
+    if (!stamp.valid) return false;
     const u64 now = GuestWriteSerial().load();
     const bool quiet = now == stamp.looked; // no watched page anywhere was written: only the mappings are looked at
-    if (!Pieces(gpu_addr, size, true, [&](GuestMemory& m, u64 a, u64 n) { return m.MapGeneration() < stamp.maps && (quiet || m.Unwritten(a, n, stamp.serial)); })) return false;
+    bool moved = generation_ >= stamp.maps;  // something was mapped or unmapped: here?
+    const u64 before = MapGenerations().load();
+    if (moved && changes_.Over(gpu_addr, size, stamp.maps)) return false;
+    if (!Pieces(gpu_addr, size, true, [&](GuestMemory& m, u64 a, u64 n) {
+            if (m.MapGeneration() >= stamp.maps) { moved = true; if (m.MappedSince(a, n, stamp.maps)) return false; }
+            return quiet || m.Unwritten(a, n, stamp.serial);
+        })) return false;
     stamp.looked = now;
+    if (moved) stamp.maps = before; // (the changes so far are none of ours)
     return true;
 }
 

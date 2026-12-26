@@ -61,6 +61,15 @@ public:
         std::unique_ptr<std::atomic<u8>[]> watched;  // the next write is counted
         std::unique_ptr<std::atomic<u64>[]> written; // GuestWriteSerial() of the last counted write, or of the start of the watch
         std::unique_ptr<std::atomic<u32>[]> held;    // how many holds
+        // The newest of `written` in every 64 pages: a device asks about whole textures, thousands of times in a frame.
+        std::unique_ptr<std::atomic<u64>[]> groups;
+        static constexpr unsigned kGroupShift = 6;
+        void Note(u64 page) {
+            const u64 now = GuestWriteSerial().fetch_add(1) + 1;
+            written[page].store(now);
+            std::atomic<u64>& g = groups[page >> kGroupShift];
+            for (u64 was = g.load(); was < now && !g.compare_exchange_weak(was, now);) {}
+        }
         std::atomic<DeviceHolder*> holder{nullptr};
         std::atomic<u64> holds{0};                   // of all pages
     };
@@ -70,7 +79,7 @@ public:
     // reads them, or its flag is seen here).
     static void Written(Track& t, u64 page) {
         if (!t.watched[page].load()) return;
-        t.written[page].store(GuestWriteSerial().fetch_add(1) + 1);
+        t.Note(page);
         t.watched[page].store(0);
     }
 
@@ -189,6 +198,8 @@ public:
     // The host-backed runs (contiguous pages of one block), for devices that use guest memory in place.
     bool HostRuns(u64 addr, u64 size, std::vector<HostRun>& out) override;
     u64 MapGeneration() const override { return generation_.load(std::memory_order_acquire); }
+    bool ChangedMaps(u64 generation, std::vector<std::pair<u64, u64>>& out) const override { return changes_.Since(generation, out); }
+    bool MappedSince(u64 addr, u64 size, u64 generation) const override { return MapGeneration() >= generation && changes_.Over(addr, size, generation); }
     void NotifyDeviceWrite(u64 addr, u64 n) override { NotifyWrite(addr, static_cast<size_t>(n)); }
     bool Watch(u64 addr, u64 size) override;
     bool Unwritten(u64 addr, u64 size, u64 serial) const override;
@@ -220,7 +231,9 @@ private:
     Node* Leaf(u64 pn) const;         // the node that holds the page; null if it does not exist
     void Changed(u64 pn, u64 count);  // the permission or tag of these pages was written: what their leaves know is out of date
     static bool Uniform(const Node& leaf); // every page mapped, with one permission and tag
+    static bool OneRun(const Node& leaf);  // every page mapped, to pages of one block that follow each other
     void SetPage(u64 pn, Page p);     // creates nodes as needed
+    void MapsChanged(u64 addr, u64 size); // (with the lock)
     void ClearPage(u64 pn);           // clears the page, prunes empty nodes
     bool NextMappedIn(const Node* n, unsigned level, u64 base, u64 from, u64& out) const;
     bool PrevMappedIn(const Node* n, unsigned level, u64 base, u64 from, u64& out) const;
@@ -237,6 +250,7 @@ private:
     unsigned bits_;
     unsigned levels_;
     std::atomic<u64> generation_{NextMapGeneration()}; // Map, Unmap, Alias: HostRuns may change
+    ChangedRanges changes_; // where that was
     u64 mapped_pages_ = 0;
     std::unique_ptr<Node> root_;
     mutable RwLock lock_;

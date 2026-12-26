@@ -30,6 +30,7 @@
 #include <string>
 #include <vector>
 
+#include "gpu/footprint.h"
 #include "gpu/block_linear.h"
 #include "gpu/gpu.h"
 #include "gpu/renderer.h"
@@ -192,7 +193,7 @@ public:
     // The mirror that alone has the newest bytes of a piece of guest memory, or null: they are in guest memory, or in an image.
     CachedSurface* NewestMirror(const AddressSpace& as, u64 address, u64 size) const;
     // Whether anything but mirrors is newer than guest memory over a place.
-    bool OnlyMirrors(const AddressSpace::Place& p) const { const auto over = DirtyOver(p); return std::all_of(over.begin(), over.end(), [](const CachedSurface* s) { return s->raw; }); }
+    bool OnlyMirrors(const AddressSpace::Place& p) const { if (!MaybeDirty(p)) return true; const auto over = DirtyOver(p); return std::all_of(over.begin(), over.end(), [](const CachedSurface* s) { return s->raw; }); }
     // A target is about to become the newest of all of `p`: mirrors inside it are void, others go back to guest memory first.
     std::string Supersede(AddressSpace& as, const AddressSpace::Place& p);
     u64 mirrored = 0, mirror_uploads = 0; // uses of mirrors; how often one was filled
@@ -231,6 +232,7 @@ public:
     CachedSurface* FindDirty(const AddressSpace& as, const BlitSurface& b, u32& layer) const;
     bool Latest(const AddressSpace& as, BlitSurface& b, u64 other_than) const; // Renderer::LatestPicture
     bool any_dirty() const { return !dirty_.empty(); }
+    bool MaybeDirty(const AddressSpace::Place& p) const { return !dirty_.empty() && (placeless_ || !p || dirty_in_.Maybe(p.lo, p.hi)); }
     bool flushing() const { return flushing_; }
     // Drops every surface of an address space that is going away (dirty ones are lost with it).
     void Forget(u64 as_id);
@@ -271,6 +273,9 @@ private:
     std::map<std::vector<u64>, std::unique_ptr<CachedSurface>> surfaces_;
     std::map<std::vector<u64>, VkFramebuffer> framebuffers_; // (pass, views..., w, h, layers)
     std::vector<CachedSurface*> dirty_;
+    // Where those are: by the address they were drawn through, and by their place in memory (`placeless_`: how many have none)
+    Footprint dirty_at_, dirty_in_;
+    u32 placeless_ = 0;
     DevicePool pool_{dev_};
     std::vector<std::unique_ptr<CachedSurface>> mirrors_;
     void DropMirror(CachedSurface* s);

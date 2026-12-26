@@ -513,7 +513,9 @@ std::string Told(Gpu& gpu, std::string answer) {
 // A binding that holds no texture the program can read: games leave them where the program's path does not
 // go, so it reads as zeros, and is told once.
 void TextureTypes(Gpu& gpu, shader::StageInterface& iface, const shader::CompiledShader& sh, const u32* regs, const ConstantBufferBinding* cbufs, AddressSpace& as,
-                  int sampler_via_header) {
+                  int sampler_via_header, ReadDescriptors& read) {
+    read.of.clear();
+    read.of.reserve(sh.textures.size());
     for (const auto& [handle, use] : sh.textures) {
         TextureDescriptors desc;
         std::string why;
@@ -523,6 +525,7 @@ void TextureTypes(Gpu& gpu, shader::StageInterface& iface, const shader::Compile
             if (!element) gpu.TellOnce("a texture that a program names is read as zeros: " + why);
             continue;
         }
+        read.of.emplace_back(handle, desc);
         const TextureHeader h = DecodeTic(desc.tic);
         const bool fits = TextureFitsUse(h, use), there = h.address && as.Find(h.address);
         if (!fits || !there) {
@@ -904,7 +907,7 @@ private:
             if (!st.shader->Ok()) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + st.shader->error);
             // textures with integer formats are sampled with integer types: compiled again with their handles
             // (a texture that cannot be read is left to the renderer, which names the reason)
-            TextureTypes(c.gpu, iface, *st.shader, regs_.data(), st.cbufs.data(), c.as, -1);
+            TextureTypes(c.gpu, iface, *st.shader, regs_.data(), st.cbufs.data(), c.as, -1, st.textures);
             const auto read = st.shader->generic_inputs;
             if (j > 1) for (u32 k = 0; k < read.size(); ++k) iface.missing_inputs[k] = read[k] & ~written[k];
             if (iface.missing_inputs != decltype(iface.missing_inputs){} || !iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty() || !iface.texture_compare.empty() || !iface.image_shape.empty()) {
@@ -1020,7 +1023,7 @@ private:
             const std::vector<u8> guest(reinterpret_cast<const u8*>(words), reinterpret_cast<const u8*>(words) + bytes);
             st.shader = c.gpu.shader_cache->Get(stage, guest, iface);
             if (!st.shader->Ok()) return false;
-            TextureTypes(c.gpu, iface, *st.shader, regs.data(), st.cbufs.data(), c.as, -1);
+            TextureTypes(c.gpu, iface, *st.shader, regs.data(), st.cbufs.data(), c.as, -1, st.textures);
             if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty() || !iface.texture_compare.empty()) st.shader = c.gpu.shader_cache->Get(stage, guest, iface);
             return st.shader->Ok();
         };
@@ -1438,7 +1441,7 @@ private:
         };
         if (!call.shader->Ok()) return refused();
         // integer textures are sampled with integer types: compiled again with their handles (as for draws)
-        TextureTypes(c.gpu, iface, *call.shader, regs_.data(), call.cbufs.data(), c.as, call.sampler_via_header);
+        TextureTypes(c.gpu, iface, *call.shader, regs_.data(), call.cbufs.data(), c.as, call.sampler_via_header, call.textures);
         if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty() || !iface.texture_compare.empty() || !iface.image_shape.empty()) {
             call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, code->code, iface, code->hash);
             if (!call.shader->Ok()) return refused();

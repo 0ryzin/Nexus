@@ -167,6 +167,8 @@ private:
     std::map<u64, Reservation> reservations_;
     std::map<u64, Mapping> mappings_;
     u64 generation_ = NextMapGeneration(); // unique in the process (common/guest_memory.h)
+    ChangedRanges changes_;
+    void MapsChanged(u64 at, u64 size);
     u64 id_ = NextMapGeneration();
     AccessObserver* observer_ = nullptr;
     mutable u64 writes_ = 0;
