@@ -596,7 +596,7 @@ std::string VulkanRenderer::MendTable(const DrawCall& d, const SurfaceSet& surf,
     if (const auto it = table_right_.find(program); it != table_right_.end() && !distrust_tables && (it->second || !colours)) return {};
     std::vector<u8> volume(c.bl.size());
     if (!as.Read(c.address, volume.data(), volume.size())) return {};
-    if (!distrust_tables && !Uniform(c, volume)) { table_right_[program] = true; return {}; }
+    if (!colours && !Uniform(c, volume)) { table_right_[program] = true; return {}; }
     if (table_right_.size() < 256) table_right_[program] = false;
     u64 key = program ^ (u64{c.width} << 16 | u64{c.nv_format} << 8 | c.bl.block_height_log2 << 4 | c.bl.block_depth_log2) * 0x9E3779B97F4A7C15ull;
     for (u32 j : {1u, 5u})
@@ -609,13 +609,22 @@ std::string VulkanRenderer::MendTable(const DrawCall& d, const SurfaceSet& surf,
     auto [it, fresh] = mended_.try_emplace(key);
     const char* how = "worked out on the processor instead";
     if (fresh) {
-        std::string told = "a volume of one colour at 0x" + Hex(static_cast<u32>(c.address >> 32)) + "_" + Hex(static_cast<u32>(c.address)) + ":";
+        std::string told = "a table at 0x" + Hex(static_cast<u32>(c.address >> 32)) + "_" + Hex(static_cast<u32>(c.address)) + ":";
         std::vector<u8> own = volume;
         const auto from = std::chrono::steady_clock::now();
         const bool ran = RunTable(d, c, as, own, told);
         told += "; " + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count()) + " ms";
-        if (ran && !Uniform(c, own)) it->second = std::move(own);
-        else if (colours && NeutralTable(c, volume)) {
+        if (ran && !Uniform(c, own)) {
+            const u32 off = colours ? TexelsApart(c, volume, own) : 0;
+            told += "\n    " + std::to_string(off) + " of " + std::to_string(c.width * c.height * std::max(c.bl.depth, 1u)) + " texels of the graphics card's are something else";
+            if (colours && !distrust_tables && off * 20 < c.width * c.height * std::max(c.bl.depth, 1u)) { // the card does it right: not looked at again
+                table_right_[program] = true;
+                mended_.erase(it);
+                scene_.Keep(std::move(told));
+                return {};
+            }
+            it->second = std::move(own);
+        } else if (colours && NeutralTable(c, volume)) {
             it->second = std::move(volume);
             told += "\n    a table that changes no colours is used";
             how = "one that changes no colours is used instead";
@@ -624,7 +633,7 @@ std::string VulkanRenderer::MendTable(const DrawCall& d, const SurfaceSet& surf,
     }
     if (!colours || it->second.size() != c.bl.size()) return {};
     if (!as.Write(c.address, it->second.data(), it->second.size())) return {};
-    return std::string("a table of colours came out of the graphics card as one colour: ") + how;
+    return std::string("a table of colours did not come out of the graphics card: ") + how;
 }
 
 void VulkanRenderer::LogDispatch(const ComputeCall& c, const std::vector<u32>& images, const std::string& textures, AddressSpace& as) {

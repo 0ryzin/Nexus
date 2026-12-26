@@ -12,6 +12,7 @@
 #include <bit>
 #include <cstdio>
 #include <map>
+#include <unordered_map>
 #include <optional>
 #include <set>
 
@@ -63,7 +64,9 @@ public:
         if (auto it = rro_.find(r); it != rro_.end() && !rro_read_ok_)
             p_.notes.push_back("an RRO result (R" + std::to_string(r) + ") read at " + Hex(offset_) + " by something other than MUFU: it gets the value as it was");
         p_.regs_used[r] = true;
-        return Emit(Opcode::GetReg, Type::U32, {}, r);
+        const u32 v = Emit(Opcode::GetReg, Type::U32, {}, r);
+        if (const auto it = reg_value_.find(r); it != reg_value_.end()) read_value_[v] = it->second;
+        return v;
     }
     u32 Pred(u32 pr, bool neg = false) {
         u32 v;
@@ -75,7 +78,7 @@ public:
     void SetReg(u32 r, u32 v) {
         reg_value_.erase(r);
         if (r != 255) v = U(v);
-        if (!guard_ && r != 255) reg_value_[r] = v;
+        if (!guard_ && r != 255) if (const auto c = ConstValue(v)) reg_value_[r] = *c;
         rro_.erase(r);
         shfl_.erase(r);
         laneid_.erase(r);
@@ -1539,7 +1542,7 @@ public:
         switch (in.op) {
         case Opcode::Imm: return in.imm;
         case Opcode::BitcastToU32: case Opcode::BitcastToF32: return ConstValue(in.args[0]);
-        case Opcode::GetReg: { if (in.imm == 255) return 0u; auto it = reg_value_.find(in.imm); if (it == reg_value_.end()) return std::nullopt; return ConstValue(it->second); }
+        case Opcode::GetReg: { if (in.imm == 255) return 0u; const auto it = read_value_.find(v); return it == read_value_.end() ? std::nullopt : std::optional<u32>(it->second); } // (what it was then: the register may have another value by now)
         case Opcode::ShrU: case Opcode::Shl: case Opcode::And: {
             const auto a = ConstValue(in.args[0]), b = ConstValue(in.args[1]);
             if (!a || !b) return std::nullopt;
@@ -3088,7 +3091,8 @@ protected:
     bool rro_read_ok_ = false;
     bool fmz_ = false;
     std::set<u32> laneid_;     // tessellation evaluation: registers holding the lane id
-    std::map<u32, u32> reg_value_; // register -> the IR value last written to it in this block (unguarded)
+    std::map<u32, u32> reg_value_; // register -> the constant last written to it in this block (unguarded)
+    std::unordered_map<u32, u32> read_value_; // reads of such a register -> the constant
     u32 local_bytes_;          // local memory per thread (header, or the compute launch)
     u32 shared_bytes_;         // compute: shared memory per thread block (the launch)
     // SHFL.BFLY results in this block awaiting their FSWZADD: register -> (source register, lane xor)

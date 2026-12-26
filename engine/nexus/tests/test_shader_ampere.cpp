@@ -274,6 +274,13 @@ int main() {
         refused(Raw(0x237), "instruction 0x237");
         refused(Raw(0xB60).F(61, 3, 6), "TEX at 0x0: texture dimension 6");
     }
+    { // a register shifted into itself, and one that is written between a read and its use (the first had no end, the second gave the later value)
+        Asm p;
+        p << Mov(r(4).v, imm(3)) << Shf(3, r(1), r(4), r(RZ), 3, false, false, true) << Shf(1, r(1), imm(2), r(RZ), 3, false, false, true) << Shf(1, r(1), r(1), r(RZ), 3, false, false, true)
+          << Mov(r(4).v, imm(5)) << Shf(5, r(3), r(4), r(RZ), 3, false, false, true) << Shf(4, r(4), imm(1), r(RZ), 3, false, false, true) << Shf(6, r(3), r(4), r(RZ), 3, false, false, true);
+        const Out o = Run(p, [](ir::ThreadState& s) { s.r[1] = 3; }, "a register shifted into itself");
+        CHECK(o.ok && o.s.r[3] == 24 && o.s.r[5] == 24u << 5 && o.s.r[4] == 10 && o.s.r[6] == 24u << 10 && o.s.r[1] == (12u << 12), "shifts of registers into themselves: %x %x %x %x %x", o.s.r[3], o.s.r[5], o.s.r[4], o.s.r[6], o.s.r[1]);
+    }
     { // a collection of shaders is looked through: what can be translated, what cannot and why
         const auto crc = [](const u8* p, size_t n) { u32 c = ~0u; while (n--) { c ^= *p++; for (int b = 0; b < 8; ++b) c = c >> 1 ^ (c & 1 ? 0xEDB88320u : 0); } return ~c; };
         std::vector<u8> file;

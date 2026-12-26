@@ -14,6 +14,9 @@
 
 namespace nexus::gpu::vk {
 
+// How many texels of two 10-bit tables are not about the same.
+u32 TexelsApart(const ColorSurface& c, const std::vector<u8>& a, const std::vector<u8>& b);
+
 // Whether a draw is of the kind that can be run here: triangles over a small volume, programs without textures and memory.
 bool CanRunTable(const DrawCall& d, const ColorSurface& c);
 // Whether every texel of the volume (as it lies in memory) is the same.

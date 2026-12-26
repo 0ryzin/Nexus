@@ -73,6 +73,21 @@ bool Uniform(const ColorSurface& c, const std::vector<u8>& volume) {
     return true;
 }
 
+u32 TexelsApart(const ColorSurface& c, const std::vector<u8>& a, const std::vector<u8>& b) {
+    u32 n = 0;
+    for (u32 z = 0; z < Depth(c); ++z)
+        for (u32 y = 0; y < c.height; ++y)
+            for (u32 x = 0; x < c.width; ++x) {
+                u32 v = 0, w = 0;
+                std::memcpy(&v, &a[c.bl.Offset(x * c.bpp, y, z)], 4);
+                std::memcpy(&w, &b[c.bl.Offset(x * c.bpp, y, z)], 4);
+                bool apart = false;
+                for (const u32 s : {0u, 10u, 20u}) apart |= std::abs(static_cast<int>(v >> s & 1023) - static_cast<int>(w >> s & 1023)) > 24;
+                n += apart;
+            }
+    return n;
+}
+
 bool RunTable(const DrawCall& d, const ColorSurface& c, AddressSpace& as, std::vector<u8>& volume, std::string& told) {
     const auto reg = [&](u32 m) { return d.regs[m / 4]; };
     ir::Program vp, pp;
@@ -205,7 +220,7 @@ bool RunTable(const DrawCall& d, const ColorSurface& c, AddressSpace& as, std::v
         std::snprintf(b, sizeof b, " %08x", w);
         told += b;
     }
-    return covered != 0;
+    return covered * 2 >= c.width * c.height * Depth(c); // (what a draw leaves out would be whatever was in memory)
 }
 
 bool NeutralTable(const ColorSurface& c, std::vector<u8>& volume) {
