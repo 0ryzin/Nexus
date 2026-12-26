@@ -26,6 +26,7 @@
 #include "horizon/table_service.h"
 #include "kernel/kernel.h"
 #include "kernel/process.h"
+#include "video/movie.h"
 
 namespace nexus::horizon {
 

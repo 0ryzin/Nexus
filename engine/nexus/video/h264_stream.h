@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // What a game's own software does before it gives a film to the video decoder: parameter sets, picture order,
-// reference marking (ITU-T H.264 7.3.2, 8.2.1, 8.2.5), frames only. For the decoder's tests.
+// reference marking (ITU-T H.264 7.3.2, 8.2.1, 8.2.5), frames only. Used by film players that bring whole frames (movie.cpp) and by the decoder's tests.
 #pragma once
 
 #include <algorithm>
@@ -12,7 +12,7 @@
 
 #include "video/h264.h"
 
-namespace nexus::test {
+namespace nexus::video {
 
 class H264Stream {
 public:
@@ -39,6 +39,8 @@ public:
         }
         return Finish();
     }
+
+    u32 Depth() const { return refs_ > 1 ? 2 : 0; } // pictures that may come between one and those shown before it
 
 private:
     struct Bits {
@@ -183,7 +185,7 @@ private:
             refs_ = sp.refs;
             cur_.frame_num = r.Get(cur_.log2_max_frame_num);
             if (!cur_.frame_mbs_only && r.Bit()) return "field pictures";
-            if (idr) { r.Ue(); for (auto& d : dpb_) d = {}; if (!pictures.empty()) ++period_; }
+            if (idr) { r.Ue(); for (auto& d : dpb_) d = {}; if (any_) ++period_; }
             Order(r, sp);
             if (cur_.redundant_pic_cnt_present) r.Ue();
             if (type == 1) r.Bit();
@@ -244,6 +246,7 @@ private:
         data_.clear();
         if (!e.empty()) return "picture " + std::to_string(pictures.size()) + ": " + e;
         if (on_decoded) on_decoded(pic);
+        any_ = true;
         pictures.push_back({pic, period_, std::min(cur_.poc[0], cur_.poc[1])});
         if (!ref_idc_) return {};
         // 8.2.5
@@ -284,9 +287,9 @@ private:
     std::vector<u8> data_;
     std::vector<Mark> mmco_;
     Ref dpb_[16];
-    bool idr_ = false, idr_lt_ = false;
+    bool idr_ = false, idr_lt_ = false, any_ = false;
     u32 ref_idc_ = 0, period_ = 0, refs_ = 0;
     i32 prev_msb_ = 0, prev_lsb_ = 0, offset_ = 0, prev_num_ = 0;
 };
 
-} // namespace nexus::test
+} // namespace nexus::video

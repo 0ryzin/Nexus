@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // What a game's own software does before and after it gives a VP9 frame to the video decoder: the headers, the
-// reference frames, the probabilities and their adaptation (VP9 bitstream specification). For the decoder's tests.
+// reference frames, the probabilities and their adaptation (VP9 bitstream specification). Used by film players that bring whole frames (movie.cpp) and by the decoder's tests.
 #pragma once
 
 #include <algorithm>
@@ -12,9 +12,9 @@
 
 #include "video/vp9.h"
 
-namespace nexus::test {
+namespace nexus::video {
 
-#include "vp9_defaults.inc"
+#include "video/vp9_defaults.inc"
 
 class Vp9Stream {
 public:
@@ -303,4 +303,4 @@ private:
     i8 ref_deltas_[4] = {1, 0, -1, -1}, mode_deltas_[2] = {};
 };
 
-} // namespace nexus::test
+} // namespace nexus::video

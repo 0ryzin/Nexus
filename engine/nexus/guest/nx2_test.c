@@ -218,14 +218,18 @@ static void film(TipcService* gsv, TipcService* sync) {
     check(!tipcDispatchOut(&dec, 3, now, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &h) && !tipcDispatch(&dec, 6) && !comes(ev, 20000000), "started, no picture yet", 0);
     u32 shown[16] = { 0 };
     check(tipcDispatchOut(&dec, 213, shown) == 0x1c286f, "none to take", 0);
-    static const u8 packet[16] __attribute__((aligned(16))) = { 1 };
+    // two frames of one colour (made by libaom)
+    static const u8 packet[] __attribute__((aligned(16))) = { 0x12, 0x00, 0x0A, 0x0A, 0x00, 0x00, 0x00, 0x02, 0xAF, 0xFF, 0x9B, 0x5F, 0x20, 0x08, 0x32, 0x14, 0x10, 0x00, 0xA8, 0x00, 0x00, 0x02, 0x40, 0x00, 0x00, 0x03, 0xCE, 0x20, 0xBC, 0x54, 0xA7, 0x46, 0x4E, 0x03, 0x8E, 0xC0 };
+    static const u8 packet2[] __attribute__((aligned(16))) = { 0x12, 0x00, 0x32, 0x11, 0x30, 0x03, 0xC0, 0x80, 0x00, 0x00, 0x46, 0xA8, 0x00, 0x00, 0x02, 0x40, 0x00, 0x20, 0x00, 0x99, 0x10 };
     u64 n = 0;
     struct { u64 time; u8 last; u8 pad[7]; } at0 = { 0, 0, { 0 } }, at1 = { 200000, 1, { 0 } };
     check(!tipcDispatchInOut(&dec, 109, at0, n, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In }, .buffers = { { packet, sizeof packet } }) && comes(ev, 1000000000), "the first picture", n);
+    const volatile u8* const seen = picture;
+    check(seen[0] == 101 && seen[64 * 63 + 63] == 101 && seen[64 * 128] == 95 && seen[64 * 128 + 1] == 187 && seen[64 * 128 + 64 * 31 + 62] == 95, "decoded", seen[0] | seen[64 * 128] << 8 | seen[64 * 128 + 1] << 16);
     check(!tipcDispatchOut(&dec, 213, shown) && shown[0] == image && shown[1] == 64, "taken", shown[0]);
     wait.value = second.value;
     const u64 from = svcGetSystemTick();
-    check(!tipcDispatchInOut(&dec, 109, at1, n, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In }, .buffers = { { packet, sizeof packet } }) && !tipcDispatchIn(sync, 201, wait) && comes(ev, 2000000000), "the second", n);
+    check(!tipcDispatchInOut(&dec, 109, at1, n, .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In }, .buffers = { { packet2, sizeof packet2 } }) && !tipcDispatchIn(sync, 201, wait) && comes(ev, 2000000000), "the second", n);
     const u64 ms = (svcGetSystemTick() - from) / 31250; // (31.25 ticks a us on this system)
     check(!tipcDispatchOut(&dec, 213, shown) && shown[0] == image + 1 && (shown[8] & 0xFF) == 1 && ms > 60 && ms < 1500, "at its time, and the last", ms);
     struct Fence third = { 0, 0, 0 };

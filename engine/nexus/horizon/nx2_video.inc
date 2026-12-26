@@ -3,8 +3,8 @@
 // Commands and layouts are facts from Lichii's source (nx2_gsv.h) and its log of a game that plays a movie. Original NEXUS code.
 //
 // The programs hand over compressed frames (109) and get images back by a syncpoint of the service: one step for each picture
-// that is in its image. NEXUS decodes none of the codecs yet: every compressed frame gives a black picture with its time and
-// size, and the report says so. A game that waits for the end of its movie goes on.
+// that is in its image. AV1, VP9 and H.264 are decoded (video/movie.h). Of the others (VP8, H.265) every compressed frame gives a
+// black picture with its time and size, and the report says so: a game that waits for the end of its movie goes on.
 
 constexpr kernel::Result kDecoderBusy{111, 3603}, kNoPicture{111, 3604};
 
@@ -29,7 +29,7 @@ public:
         On(3, [this](CmifContext& c) { // the event that says a compressed frame may be sent; its client clears it
             if (!ticking_) {
                 ticking_ = true;
-                c.kernel.AddHostTimer(19'200 * 4, [w = weak_from_this(), this, k = &c.kernel] { if (const auto alive = w.lock(); alive && running_) { Fill(*k); if (!ended_ && waiting_.size() < kRoom) k->SignalEvent(*ready_); } });
+                c.kernel.AddHostTimer(19'200 * 4, [w = weak_from_this(), this, k = &c.kernel] { if (const auto alive = w.lock(); alive && running_) { Fill(*k); if (!ended_ && Waiting() < kRoom) k->SignalEvent(*ready_); } });
             }
             c.kernel.SignalEvent(*ready_);
             c.out_copy.push_back(ready_);
@@ -41,8 +41,11 @@ public:
             c.ReadAutoBuffer(0, name);
             const std::string codec(name.begin(), std::find(name.begin(), name.end(), u8{0}));
             c.In(0, width_); c.In(4, height_);
-            if (s_->told.insert("video " + codec).second)
-                c.kernel.Notice("a movie (" + codec + ", " + std::to_string(width_) + "x" + std::to_string(height_) + ") is shown black: NEXUS does not decode the Switch 2's movies yet");
+            End(c.kernel);
+            movie_.reset();
+            if (video::Movie::Knows(codec)) { movie_ = std::make_unique<video::Movie>(codec); if (s_->told.insert("video " + codec).second) c.kernel.Notice("a movie begins: " + codec + ", " + std::to_string(width_) + "x" + std::to_string(height_)); }
+            else if (s_->told.insert("video " + codec).second)
+                c.kernel.Notice("a movie (" + codec + ", " + std::to_string(width_) + "x" + std::to_string(height_) + ") is shown black: NEXUS does not decode this kind yet");
             return kReplied;
         });
         On(109, [this](CmifContext& c) { return Submit(c); });
@@ -66,8 +69,8 @@ public:
             c.Out(w);
             return kReplied;
         });
-        On(8, [this](CmifContext&) { waiting_.clear(); ended_ = clocked_ = false; return kReplied; });
-        On(207, [this](CmifContext&) { waiting_.clear(); running_ = ended_ = false; stopped_ = true; Release(); return kReplied; });
+        On(8, [this](CmifContext&) { Forget(); ended_ = clocked_ = false; return kReplied; });
+        On(207, [this](CmifContext& c) { End(c.kernel); Forget(); running_ = ended_ = false; stopped_ = true; Release(); return kReplied; });
         On(115, [this](CmifContext&) { running_ = false; stopped_ = true; Release(); free_.clear(); return kReplied; });
     }
     ~VideoDecoder() override { if (syncpoint_) { Release(); s_->gpu->syncpoints.Free(syncpoint_); } }
@@ -81,10 +84,14 @@ private:
         u8 last = 0;
         if (!c.In(0, time)) return c.Gap("a compressed frame without its time");
         c.In(8, last);
-        if (waiting_.size() >= kRoom && !last) return Refuse(c, kDecoderBusy);
+        if (Waiting() >= kRoom && !last) return Refuse(c, kDecoderBusy);
         std::vector<u8> data;
         c.ReadAutoBuffer(0, data);
-        if (data.empty() && last && !waiting_.empty()) waiting_.back().last = true;
+        if (movie_) {
+            memory_ = c.client.memory;
+            for (const auto& [id, im] : s_->images) if (im.decoder) { movie_->SetShape(ShapeOf(DecoderLayout(im.preference))); break; }
+            movie_->Submit(std::move(data), time, last != 0);
+        } else if (data.empty() && last && !waiting_.empty()) waiting_.back().last = true;
         else waiting_.push_back({0, width_, height_, time, last != 0, c.client.memory});
         ended_ = last != 0;
         Fill(c.kernel);
@@ -108,27 +115,51 @@ private:
         c.Out<u64>(value);
         return kReplied;
     }
+    static video::Movie::Shape ShapeOf(const DecoderLayout& l) {
+        using F = video::Movie::Format;
+        return {l.format == 0 ? F::Nv12 : l.format == 1 ? F::Bgra : F::Rgba, l.width, l.height, l.pitch, l.chroma};
+    }
+    size_t Waiting() const { return movie_ ? movie_->Waiting() : waiting_.size(); }
+    void Forget() { waiting_.clear(); if (movie_) movie_->Flush(); }
+    void End(kernel::Kernel& k) { // the report of a film
+        if (!movie_) return;
+        const auto t = movie_->Tell();
+        if (t.pictures) k.Notice("a movie (" + t.kind + "): " + std::to_string(t.pictures) + " pictures decoded, " + Tenths(t.average_ms) + " ms each, the longest " + Tenths(t.longest_ms) + " ms; " + std::to_string(late_) + " came late");
+        late_ = 0;
+    }
+    static std::string Tenths(double v) { const int n = static_cast<int>(v * 10 + 0.5); return std::to_string(n / 10) + "." + std::to_string(n % 10); }
     // The next pictures, each when its time in the film has come: a player shows them as it gets them.
     void Fill(kernel::Kernel& k) {
-        while (!waiting_.empty() && !free_.empty()) {
-            const i64 now = static_cast<i64>(k.Ticks() * 10 / 192), due = static_cast<i64>(waiting_.front().time) + clock_;
-            if (!clocked_ || waiting_.front().time < last_time_ || now - due > 3'000'000 || due - now > 3'000'000) { clocked_ = true; clock_ = now - static_cast<i64>(waiting_.front().time); }
+        if (movie_)
+            if (std::string e = movie_->Tell().error; !e.empty() && s_->told.insert("movie " + e).second) k.Notice("a movie's frame could not be decoded: " + e);
+        while (!free_.empty()) {
+            const video::Movie::Shot* const shot = movie_ ? movie_->Next() : nullptr;
+            if (!shot && waiting_.empty()) return;
+            const u64 time = shot ? shot->time : waiting_.front().time;
+            const i64 now = static_cast<i64>(k.Ticks() * 10 / 192), due = static_cast<i64>(time) + clock_;
+            if (!clocked_ || time < last_time_ || now - due > 3'000'000 || due - now > 3'000'000) { clocked_ = true; clock_ = now - static_cast<i64>(time); }
             else if (due > now) return;
-            last_time_ = waiting_.front().time;
-            Picture p = waiting_.front();
-            waiting_.pop_front();
+            else if (now - due > 20'000) ++late_;
+            last_time_ = time;
+            Picture p;
+            if (shot) { p.width = shot->width; p.height = shot->height; p.time = time; p.last = shot->last; p.memory = memory_; }
+            else { p = waiting_.front(); waiting_.pop_front(); }
             p.image = free_.front();
             free_.pop_front();
             if (const auto i = s_->images.find(p.image); i != s_->images.end() && i->second.decoder) {
                 const DecoderLayout l(i->second.preference);
                 p.width = std::min(p.width, l.width);
                 p.height = std::min(p.height, l.height);
-                if (const auto m = s_->memories.find(i->second.memory); m != s_->memories.end() && m->second.address) {
+                if (const auto m = s_->memories.find(i->second.memory); m != s_->memories.end() && m->second.address && p.memory) {
                     const u64 at = m->second.address + i->second.offset;
-                    if (l.format) Paint(*p.memory, at, l.size, 0xFF000000u);
+                    if (shot && shot->luma && shot->shape == ShapeOf(l)) {
+                        p.memory->Write(at, shot->luma->data(), shot->luma->size());
+                        if (shot->chroma) p.memory->Write(at + l.chroma, shot->chroma->data(), shot->chroma->size());
+                    } else if (l.format) Paint(*p.memory, at, l.size, 0xFF000000u);
                     else { Paint(*p.memory, at, l.chroma, 0x10101010u); Paint(*p.memory, at + l.chroma, l.size - l.chroma, 0x80808080u); }
                 }
             }
+            if (shot) movie_->Pop();
             p.memory.reset();
             done_.push_back(p);
             Step();
@@ -142,6 +173,9 @@ private:
     void Release() { while (syncpoint_ && static_cast<i32>(handed_ - written_) > 0) Step(); }
 
     StatePtr s_;
+    std::unique_ptr<video::Movie> movie_; // none: of a kind that is not decoded
+    std::shared_ptr<mem::AddressSpace> memory_;
+    u32 late_ = 0;
     EventPtr ready_ = std::make_shared<kernel::ReadableEvent>();
     std::deque<Picture> waiting_, done_;
     std::deque<u32> free_;

@@ -6,24 +6,29 @@
 #include <cstdio>
 #include <fstream>
 #include <random>
+#include <thread>
 
 #include "gpu/gpu.h"
-#include "h264_stream.h"
+#include "video/h264_stream.h"
 #include "memory/address_space.h"
 #include "nvdec_driver.h"
+#include "video/av1.h"
+#include "video/av1_dsp.h"
 #include "video/host1x.h"
-#include "vp9_stream.h"
+#include "video/movie.h"
+#include "video/vp9_stream.h"
 
 using namespace nexus;
 
 namespace {
 int checks, failures;
+#define CHECK(c, ...) do { ++checks; if (!(c)) { ++failures; std::printf("FAIL " __VA_ARGS__); std::printf("\n"); } } while (0)
 u64 g_hash;
 void Hash(const u8* d, size_t n) { for (size_t k = 0; k < n; ++k) g_hash = (g_hash ^ d[k]) * 0x100000001B3ull; }
 void HashPlane(const std::vector<u8>& p, u32 stride, u32 w, u32 h) { for (u32 y = 0; y < h; ++y) Hash(p.data() + size_t{y} * stride, w); }
 
 std::string DecodeH264File(const std::vector<u8>& d, size_t& pictures) {
-    test::H264Stream s;
+    video::H264Stream s;
     const std::string e = s.Decode(d);
     std::stable_sort(s.pictures.begin(), s.pictures.end(), [](const auto& a, const auto& b) { return a.period != b.period ? a.period < b.period : a.poc < b.poc; });
     for (const auto& p : s.pictures) for (int k = 0; k < 3; ++k) HashPlane(p.picture->plane[k], p.picture->stride(k), k ? s.crop_w / 2 : s.crop_w, k ? s.crop_h / 2 : s.crop_h);
@@ -31,11 +36,108 @@ std::string DecodeH264File(const std::vector<u8>& d, size_t& pictures) {
     return e;
 }
 std::string DecodeVp9File(const std::vector<u8>& d, size_t& pictures) {
-    test::Vp9Stream s;
+    video::Vp9Stream s;
     const std::string e = s.DecodeIvf(d);
     for (const auto& p : s.shown) for (int k = 0; k < 3; ++k) HashPlane(p->plane[k], p->stride(k), k ? (p->width + 1) / 2 : p->width, k ? (p->height + 1) / 2 : p->height);
     pictures = s.shown.size();
     return e;
+}
+std::vector<std::vector<u8>> IvfFrames(const std::vector<u8>& d) {
+    std::vector<std::vector<u8>> r;
+    for (size_t at = 32; at + 12 <= d.size();) {
+        const size_t n = u32{d[at]} | u32{d[at + 1]} << 8 | u32{d[at + 2]} << 16;
+        at += 12;
+        const size_t end = std::min(d.size(), at + n);
+        r.emplace_back(d.begin() + static_cast<ptrdiff_t>(at), d.begin() + static_cast<ptrdiff_t>(end));
+        at = end;
+    }
+    return r;
+}
+std::string DecodeAv1File(const std::vector<u8>& d, size_t& pictures, int helpers, bool ahead) {
+    video::Av1Decoder a(helpers);
+    a.SetAhead(ahead);
+    std::string error;
+    std::vector<video::Av1Picture> out;
+    const auto take = [&] {
+        for (const auto& p : out)
+            for (int k = 0; k < (p.mono ? 1 : 3); ++k)
+                for (u32 y = 0; y < (k ? (p.height + p.sub_y) >> p.sub_y : p.height); ++y) Hash(p.plane[k] + size_t{y} * p.stride[k], size_t{k ? (p.width + p.sub_x) >> p.sub_x : p.width} * (p.bit_depth > 8 ? 2 : 1));
+        pictures += out.size();
+        out.clear();
+    };
+    for (const auto& f : IvfFrames(d)) { if (std::string e = a.Decode(f.data(), f.size(), out); !e.empty() && error.empty()) error = e; take(); }
+    a.Drain(out);
+    take();
+    return error;
+}
+// A film as a Switch 2 game plays it: every frame gives its picture, with its time, in the shape of the game's images.
+void Movies(const std::string& dir) {
+    const auto read = [&](const char* n) { std::ifstream in(dir + "/" + n, std::ios::binary); return std::vector<u8>((std::istreambuf_iterator<char>(in)), {}); };
+    const auto next = [](video::Movie& m) { for (int k = 0; k < 20000; ++k) { if (const auto* s = m.Next()) return s; std::this_thread::sleep_for(std::chrono::milliseconds(1)); } return static_cast<const video::Movie::Shot*>(nullptr); };
+    struct Kind { const char *codec, *file; };
+    for (const Kind& f : {Kind{"video/av1", "av1_tools.ivf"}, {"video/vp9", "vp9_altref.ivf"}, {"video/av1", "av1_10bit.ivf"}}) {
+        const auto frames = IvfFrames(read(f.file));
+        CHECK(!frames.empty() && video::Movie::Knows(f.codec), "%s", f.file);
+        video::Movie m(f.codec);
+        const video::Movie::Shape shape{video::Movie::Format::Nv12, 448, 256, 448, 448 * 256};
+        for (size_t k = 0; k < frames.size(); ++k) m.Submit(frames[k], 1000 + k * 16667, k + 1 == frames.size());
+        CHECK(!m.Next(), "a picture before the images are known");
+        m.SetShape(shape);
+        for (size_t k = 0; k < frames.size(); ++k) {
+            const auto* s = next(m);
+            CHECK(s, "%s: picture %zu does not come", f.file, k);
+            if (!s) return;
+            CHECK(s->time == 1000 + k * 16667 && s->last == (k + 1 == frames.size()) && s->shape == shape && s->luma && s->chroma, "%s: picture %zu", f.file, k);
+            CHECK(s->luma->size() == size_t{448} * s->height && s->chroma->size() == size_t{448} * ((s->height + 1) / 2), "%s: its rows", f.file);
+            m.Pop();
+        }
+        CHECK(m.Tell().pictures == frames.size() && m.Tell().error.empty(), "%s: the report", f.file);
+        // a jump: what was sent before is forgotten
+        for (int k = 0; k < 3; ++k) m.Submit(frames[static_cast<size_t>(k)], 5, false);
+        m.Flush();
+        m.Submit(frames[0], 777, false);
+        m.Submit({}, 0, true); // (the end, told by itself)
+        const auto* s = next(m);
+        CHECK(s && s->time == 777, "%s: after a jump", f.file);
+        // a frame that is none: the picture before it stays, and the program is told of one all the same
+        if (s) m.Pop();
+        m.Submit({0x32, 0x05, 0x10, 0x00, 0x00, 0x00, 0x00}, 900, false); // (for each kind a frame that cannot be decoded)
+        while ((s = next(m)) && s->time != 900) m.Pop();
+        CHECK(s, "%s: a damaged frame", f.file);
+        CHECK(!m.Tell().error.empty(), "%s: a damaged frame is not told", f.file);
+    }
+    { // colours: a grey film in an image of red, green and blue
+        const auto frames = IvfFrames(read("av1_grey.ivf"));
+        video::Movie m("video/av1");
+        m.SetShape({video::Movie::Format::Rgba, 64, 32, 256, 0});
+        m.Submit(frames[0], 0, true);
+        const auto* s = next(m);
+        bool grey = s && s->luma && s->luma->size() == 256 * 32;
+        for (size_t k = 0; grey && k < s->luma->size(); k += 4) grey = (*s->luma)[k] == (*s->luma)[k + 1] && (*s->luma)[k] == (*s->luma)[k + 2] && (*s->luma)[k + 3] == 255;
+        CHECK(grey, "a grey film in colours");
+    }
+    { // H.264, pictures shown in another order than they are sent
+        const auto d = read("high_cabac.264");
+        std::vector<std::vector<u8>> units; // each picture with what comes before it
+        size_t from = 0;
+        for (size_t k = 0; k + 4 < d.size(); ++k)
+            if (!d[k] && !d[k + 1] && d[k + 2] == 1 && ((d[k + 3] & 31) == 1 || (d[k + 3] & 31) == 5) && d[k + 4] & 0x80) { // (first_mb_in_slice is 0)
+                size_t e = k + 4;
+                while (e + 3 < d.size() && (d[e] || d[e + 1] || d[e + 2] != 1)) ++e;
+                if (e + 3 >= d.size()) e = d.size();
+                units.emplace_back(d.begin() + static_cast<ptrdiff_t>(from), d.begin() + static_cast<ptrdiff_t>(e));
+                from = e;
+                k = e - 1;
+            }
+        CHECK(units.size() == 24, "%zu pictures", units.size());
+        video::Movie m("video/avc");
+        m.SetShape({video::Movie::Format::Nv12, 448, 256, 448, 448 * 256});
+        for (size_t k = 0; k < units.size(); ++k) m.Submit(units[k], k * 100, k + 1 == units.size());
+        size_t n = 0;
+        while (const auto* s = next(m)) { CHECK(s->time == n * 100, "H.264: picture %zu has the time %llu", n, static_cast<unsigned long long>(s->time)); ++n; const bool last = s->last; m.Pop(); if (last) break; }
+        CHECK(n == units.size(), "H.264: %zu pictures", n);
+        CHECK(m.Tell().error.empty(), "H.264");
+    }
 }
 u32 next_;
 // A program's memory with its buffers, and command lists for the engines.
@@ -92,7 +194,7 @@ constexpr u32 kSurfaces = 17;
 
 void H264Engine(const std::string& name, const std::vector<u8>& d, bool thread) {
     Console c(thread);
-    test::H264Stream s;
+    video::H264Stream s;
     const u32 setup = c.Buffer(0x1000), stream = c.Buffer(1u << 20), status = c.Buffer(0x1000);
     u32 surface[kSurfaces], n = 0, bad = 0;
     for (u32& x : surface) x = c.Buffer(256 * 256 * 2);
@@ -128,13 +230,13 @@ void H264Engine(const std::string& name, const std::vector<u8>& d, bool thread) 
 
 void Vp9Engine(const std::string& name, const std::vector<u8>& d, bool thread) {
     Console c(thread);
-    test::Vp9Stream s;
+    video::Vp9Stream s;
     const u32 setup = c.Buffer(0x1000), probs = c.Buffer(0x1000), counters = c.Buffer(0x4000), stream = c.Buffer(1u << 20), motion[2] = {c.Buffer(0x40000), c.Buffer(0x40000)}, segments[2] = {c.Buffer(0x10000), c.Buffer(0x10000)};
     u32 surface[9], n = 0, bad = 0, segment = 0;
     for (u32& x : surface) x = c.Buffer(640 * 512 * 2);
     std::map<const video::Vp9Picture*, u32> where;
     bool after_key = false, after_shown = false;
-    s.on_picture = [&](const video::Vp9Params& p, const video::Vp9Probs& q, const u8* data, size_t size, const std::shared_ptr<const video::Vp9Picture>& alone, const video::Vp9Counts& counts, const test::Vp9Stream::Frame_& f) {
+    s.on_picture = [&](const video::Vp9Params& p, const video::Vp9Probs& q, const u8* data, size_t size, const std::shared_ptr<const video::Vp9Picture>& alone, const video::Vp9Counts& counts, const video::Vp9Stream::Frame_& f) {
         u32 used = 0;
         for (const auto& r : f.kept) if (r) used |= 1u << where[r.get()];
         u32 current = 0;
@@ -199,7 +301,6 @@ struct VicConfig {
         Set(at + 8, 63, 1, 1);
     }
 };
-#define CHECK(c, ...) do { ++checks; if (!(c)) { ++failures; std::printf("FAIL " __VA_ARGS__); std::printf("\n"); } } while (0)
 
 void VicTests(bool thread) {
     Console c(thread);
@@ -286,6 +387,26 @@ void VicTests(bool thread) {
 }
 
 struct Film { const char* name; size_t pictures; u64 hash; };
+constexpr Film kAv1[] = {
+    {"av1_10bit.ivf", 25, 0x316EBD00BFB0AF2CULL},
+    {"av1_12bit.ivf", 15, 0x21780AA2FAC4BC2AULL},
+    {"av1_422.ivf", 15, 0x3FBFAE3EA1393ED8ULL},
+    {"av1_deltas.ivf", 25, 0x5D043EB77D828E79ULL},
+    {"av1_grain.ivf", 25, 0x7D62946B5621934CULL},
+    {"av1_grain10.ivf", 25, 0x2CDE31C6A9A9903DULL},
+    {"av1_grey.ivf", 15, 0xDE735A77D68947DBULL},
+    {"av1_lossless.ivf", 3, 0x2F7B6FFF4038A070ULL},
+    {"av1_matrices.ivf", 25, 0x18BEBCB5ADBB9D9BULL},
+    {"av1_screen.ivf", 25, 0xECA743F0BE070140ULL},
+    {"av1_screen444.ivf", 25, 0xA54F934656781222ULL},
+    {"av1_segments.ivf", 25, 0x0E4594478A5DC97EULL},
+    {"av1_sizes.ivf", 35, 0x6761889D164300BFULL},
+    {"av1_small.ivf", 25, 0x2315313E0282FDC3ULL},
+    {"av1_superres.ivf", 35, 0xC1FBFAC808417941ULL},
+    {"av1_tiles.ivf", 25, 0xE0397D66EAFFA120ULL},
+    {"av1_tiny.ivf", 10, 0x3A55E6B15515FF45ULL},
+    {"av1_tools.ivf", 25, 0x77E2806AB7549C27ULL},
+};
 constexpr Film kFilms[] = {
     {"baseline.264", 24, 0x7EC754F92F6F8BCDULL},
     {"high_cabac.264", 24, 0xD9EB3A6E97EC31DCULL},
@@ -331,6 +452,27 @@ int main(int argc, char** argv) {
             vp9 ? DecodeVp9File(bad, m) : DecodeH264File(bad, m);
         }
     }
+    for (const Film& f : kAv1) {
+        std::ifstream in(dir + "/" + f.name, std::ios::binary);
+        const std::vector<u8> d((std::istreambuf_iterator<char>(in)), {});
+        struct Way { int helpers; bool ahead, plain; };
+        for (const Way& w : {Way{0, false, false}, {0, false, true}, {1, true, false}, {4, true, false}}) {
+            video::av1::UsePlainDsp(w.plain);
+            g_hash = 0xCBF29CE484222325ull;
+            size_t n = 0;
+            const std::string e = DecodeAv1File(d, n, w.helpers, w.ahead);
+            ++checks;
+            if (!e.empty() || n != f.pictures || g_hash != f.hash) ++failures, std::printf("FAIL %s (%d helpers%s): %zu pictures, 0x%016llX %s\n", f.name, w.helpers, w.plain ? ", plain" : "", n, static_cast<unsigned long long>(g_hash), e.c_str());
+        }
+        video::av1::UsePlainDsp(false);
+        for (u32 k = 0; k < damaged / 8 && d.size() > 200; ++k) {
+            auto bad = d;
+            for (u32 b = 1 + random() % 12; b; --b) bad[44 + random() % (bad.size() - 44)] = static_cast<u8>(random());
+            size_t m = 0;
+            DecodeAv1File(bad, m, static_cast<int>(k % 4), k & 1);
+        }
+    }
+    Movies(dir);
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }
