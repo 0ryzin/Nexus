@@ -16,12 +16,12 @@ The production engine (Lichii) has every row. Its source is read for facts, neve
 | Sound | audren (DSP in software), audout, audin, opus; the Switch 2's streams | | recording | T H G |
 | Input | players, keyboard, mouse, touch, motion, vibration, amiibo from the user's own files; the Switch 2's vibration | | | T H G |
 | nvdrv, vi | nvmap, address spaces, channels, video decoding, layers; the Switch 2's channel groups and chip | | | T H G |
-| `nx2:*` (the Switch 2's graphics system) | sessions, syncpoints, GPU memory, images, the display's frames | movies come out black | AV1, GameChat, camera | T |
+| `nx2:*` (the Switch 2's graphics system) | sessions, syncpoints, GPU memory, images, the display's frames | movies in VP8 and H.265 come out black | GameChat, camera | T |
 | 3D, compute, copy: Maxwell classes | draws, tessellation, geometry shaders, compute, copies, queries | see `RENDERER.md` | | T H G |
 | 3D, compute, copy: Ampere classes | draws, macros, compute launches, copies, semaphores | | mesh programs, tensor operations | T |
 | Shaders, Maxwell | decoder, analysis, SPIR-V | a few instructions Lichii refuses too | | T Q H G |
 | Shaders, Ampere | arithmetic, memory, textures, images, control flow | never seen a game's | tensor, ray and mesh instructions, 64-bit atomics | T |
-| Films | VP9, H.264, VP8 | | AV1 through the Switch 2's system | T |
+| Films | VP9, H.264; AV1 (Switch 2) | | VP8, H.265 | T |
 | Several processes, system applets as programs | several programs of one game | | the system's own applets | T |
 
 ## The user's two games (24 December 2026)

@@ -128,6 +128,8 @@ private:
     struct BufferUse { u32 uses = 0, fills = 0; u64 not_before = 0; };
     std::map<std::pair<u64, u64>, BufferUse> buffer_uses_; // by address and size
     u64 buffer_turn_ = 0;
+    std::set<u64> untraced_told_;
+    void TellUntraced(const shader::CompiledShader& sh, u64 program);
     std::vector<CachedSurface*> written_mirrors_; // by this operation
     void WroteMirrors();
     std::vector<AddressSpace::Place> read_in_place_; // of this operation; noted once it is recorded

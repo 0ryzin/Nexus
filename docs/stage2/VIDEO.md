@@ -10,6 +10,8 @@ over one picture at a time. NEXUS does what the hardware does with it, on the pr
 | `video/nvdec.cpp` | NVDEC's methods and structures; pictures to and from the program's surfaces; symbol counts and status |
 | `video/h264.{h,cpp}` | H.264 pictures: Baseline, Main and High, 8 bits, 4:2:0, frames |
 | `video/vp9.{h,cpp}` | VP9 pictures: profile 0, references of other sizes included |
+| `video/av1*.{h,cpp,inc}` | AV1 films of the Switch 2, from the bitstream to the picture (below) |
+| `video/movie.{h,cpp}` | a film of the Switch 2's player: a thread of its own, AV1, VP9 or H.264, pictures in the shape the game asks for |
 | `video/vic.cpp`, `vic_rows.inc` | VIC: up to eight pictures scaled, converted by a matrix, blended, into one |
 | `horizon/nvdrv.cpp` (`VideoChannel`) | `/dev/nvhost-nvdec`, `/dev/nvhost-vic` |
 
@@ -21,6 +23,20 @@ over one picture at a time. NEXUS does what the hardware does with it, on the pr
 - **Methods and structures** from NVIDIA's open-gpu-doc (`clc5b0.h`, `nvdec_drv.h`, MIT, commit `9fdf5c4`).
 - **VIC's structure for this chip**, how a program on the console fills everything in, the order of filters and counters:
   read in averne's FFmpeg port for the console (branch `nvtegra`, commit `caeec83`, GPL-2.0-or-later). Facts only, no code.
+
+- **AV1** from the AV1 Bitstream & Decoding Process Specification (Alliance for Open Media), its tables taken from the text by a script. dav1d's, libaom's and any
+  other decoder's source was not opened; ffmpeg with libdav1d was only run, to compare pictures.
+
+## AV1, NEXUS's own way
+
+The Switch 2's player hands over whole frames, so everything is decoded here, headers included. A picture is not decoded and then filtered: the filters (deblocking, CDEF,
+enlarging, restoration, film grain) follow the tiles in rows of blocks on helper threads, and the next picture is begun meanwhile and waits only for the rows its motion reaches. The arithmetic is in
+16-byte vectors, chosen for AVX2 where the processor has it; the ARM build uses the same code in plain form.
+
+- **Checked:** 18 small films (8, 10 and 12 bits, 4:2:0, 4:2:2, 4:4:4, grey, grain, tiles, enlarging, pictures of changing size, screen content, lossless, segments, matrices) in `test_video`, equal to
+  libdav1d's output in every byte, and larger ones by hand. 440 damaged films under ASan and UBSan, and TSan: no report.
+- **Speed:** `docs/PERFORMANCE.md`. It is about two and a half times slower than dav1d on one thread, which has hand-written assembly for nearly everything, and fast enough for 1920x1080 at 60 pictures a second.
+- **No game has played a film with it yet.**
 
 ## Checks
 

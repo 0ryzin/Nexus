@@ -1,0 +1,37 @@
+# How other Switch emulators get their speed, and what NEXUS does
+
+Written 26 December 2026. Sources are what the projects say about themselves (progress reports, release notes, manuals) and
+press reports; the links are at the end. **No code of theirs was read or used for what is listed here as done.** Ideas and
+facts are free to use, code is not ours: everything in `engine/nexus` is written from hardware documentation, public
+specifications and measurements.
+
+| Idea | Where it is known from | What it gained them | What NEXUS does, in its own way | State |
+|---|---|---|---|---|
+| Keep the buffers of programs in the graphics card's memory | yuzu, buffer cache (rewritten January 2021 and April 2023) | "up to 87 %, 50 % on average" (their figures, April 2023) | Buffers with a known size share the "mirrors" that storage images already had: one owner for every byte, given back only when somebody looks (`SurfaceCache::Mirror`, `VulkanRenderer::ChooseBuffers`). Each program is **told** where its buffers are in a small record, so it does not search an address table (`SpirvResult::global_hints`) | done in test build 23 |
+| Know which memory changed, without looking at it | Ryujinx, MemoryTracking; yuzu, memory tracker | not told | Pages are watched, with one number for each 64 of them, so a texture of 22 MiB is checked in some ninety steps instead of 5,600; mappings that change elsewhere do not count (`ChangedRanges`); coarse maps of what is newer on the card (`Footprint`) | done in test build 23 |
+| Collect textures that are not used any more | yuzu, "Texture Reaper" (June 2021); Eden 0.2.0 | less video memory | The driver's own budget decides how much is kept, looked at twice a second | done earlier |
+| Copies by the console's DMA engine on the card | yuzu, "Accelerate DMA" (February 2023) | no trips through system memory | Copies whose data is on the card stay there (2D engine and textures); the DMA engine goes through memory | partly |
+| Translated processor code kept on the disk | Ryujinx, PPTC (June 2020) | loading times down by up to 70 % (their figure) | nothing yet: each start translates again | open |
+| Translated code shared by all cores | Ryujinx family | less memory | Each of the four cores has its own (535 MiB in all after two minutes of Final Fantasy Resonance); the space is smaller on computers with less memory since test build 23 | open, the largest saving of memory that is left |
+| Guest memory mapped straight into the host's address space ("fastmem", "host mapped") | yuzu (June 2021), Ryujinx | "considerable" | A page table in software with a cache of pages in the generated code | open; the processor side is not what games wait for now |
+| Pipelines made in the background, drawing without them until they are there | yuzu, Eden | fewer stops | Only for scenery that comes again in the next picture; what is drawn once always waits for its pipeline | done earlier |
+| Films of the Switch 2 | Lichii: FFmpeg with libdav1d | | NEXUS's own AV1, VP9 and H.264 decoders (`video/`), written from the specifications | done in test build 23 |
+| One game at a time | Fritchii (Ocarina of Time) | that game | Not done: a change must be right for the hardware, not for a title | |
+
+Lichii's notes on the Switch 2's services stay the source for facts about interfaces (`LICHII.md`, `docs/stage2/`), with the
+commit for each.
+
+## What a real game showed (test build 22, Final Fantasy Resonance, RTX 4060)
+
+The graphics card was used to a fifth, and the thread that feeds it took about 75 ms for a picture of 320 draws. A model of
+such a picture (`gpu_bench 6 300 0 8 0 100`: 300 draws with 16 textures each, 120 targets, 100 launches) showed why; see
+`docs/PERFORMANCE.md`.
+
+## Sources
+
+- yuzu: [buffer cache rewrite](https://yuzu-mirror.github.io/entry/yuzu-bcr), [June 2021](https://yuzu-mirror.github.io/entry/yuzu-progress-report-jun-2021),
+  [February 2023](https://yuzu-mirror.github.io/entry/yuzu-progress-report-feb-2023), [the figures of April 2023](https://wccftech.com/lastest-yuzu-switch-emulator-builds-significantly-boost-performance/amp/)
+- Ryujinx: [translation cache](https://wccftech.com/ryujinx-nintendo-switch-emulator-version-1-0-4709-loading-times-70/amp/), [memory modes](https://github.com/jcm93/Ryujinx); Ryubing continues it
+- Eden: [0.2.0](https://retro-replay.com/eden-version-0-2-0/), [0.1.0](https://newreleases.io/project/github/eden-emulator/Releases/release/v0.1.0)
+- Switch 2: [what runs at all](https://www.tweaktown.com/articles/11712/is-there-a-working-switch-2-emulator-for-pc-heres-what-you-can-play-right-now/index.html) (Lichii, Eglantine), [the older projects](https://tech-insider.org/?p=32349) (Pound, oboromi, Voland), [an overview](https://tecnobits.net/?p=98306) (Hokkaido, Fritchii)
+- AV1: the AV1 Bitstream & Decoding Process Specification, Alliance for Open Media

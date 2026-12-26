@@ -1259,6 +1259,17 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 22 showed** (26 Dec 2026, 16:21). *Final Fantasy Resonance*: the blue is gone and the world is seen, but in extreme colours. The table of colours at 0x503790000 is not made by the graphics card as it should be;
+  build 22 replaced it only when it was one single colour. Every such table is compared with the one the processor works out now, and the processor's is used, or one that changes nothing. **Why the card's differs is still not known**; it
+  is not the pipelines made in the background (such draws wait). The report has the whole vertex stage of it.
+  *Ocarina of Time* took NEXUS down with it. **Cause found and reproduced:** `ConstValue` in the shader analysis followed a register that is shifted into itself in a loop without end, until the stack was full
+  (`c8f8741`, with a test). Its films were black for want of an AV1 decoder; NEXUS has its own now (`docs/stage2/VIDEO.md`).
+  *Speed:* the thread that feeds the graphics card took about 75 ms for a picture of 320 draws while the card was used to a fifth. **Causes found by measuring a model of such a picture:** each small read went through every picture that
+  is newer on the card; each texture's pages were asked for one by one whenever anything changed; any mapping changed anywhere made every texture doubtful (probably the pictures of 200 ms and more); each draw's textures were read twice.
+  One full-screen program took 12 to 21 ms on the card because it read its buffers over the bus after a search in a table. All changed (`a4c07ea`, `e3004c0`; docs/PERFORMANCE.md).
+  *RAM:* the number on the screen was the whole computer's. The game's own share is shown first now ("5.4 GB (PC 13.8 / 16)"). The room for translated code, one for each core, is smaller on computers with less than 20 GB.
+  Found by tests on the way: a raw buffer kept on the card was not given back when only block-shaped data was asked for (30 random runs against a model are equal now); two saves copied within one millisecond took the same folder
+  for the older one (`horizon/save_import.cpp`). **None of this has been tried with the games or on a real graphics card.**
 - **What test build 21 showed** (26 Dec 2026, 14:00 to 14:05). *Final Fantasy Resonance*: still blue. The new "volume" line names the step: the table of colours at 0x503790000 has the same
   value in every one of its 32,768 texels after it was drawn, though the program had all of its constants. So the constant buffers were not the cause. **Why the graphics card's result is uniform is not known**: the same way
   of drawing is right on software Vulkan. Safety net: a 10-bit table that comes out uniform is worked out on the processor by the shader interpreter (`gpu/vk/table_run.h`), or, if that is uniform too, replaced by one

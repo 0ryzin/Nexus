@@ -162,7 +162,7 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
 
     VkPhysicalDeviceFeatures want{};
     const VkPhysicalDeviceFeatures& h = have.features;
-    want.robustBufferAccess = h.robustBufferAccess; // indices and offsets a game gets wrong read nothing, instead of ending the device
+    want.robustBufferAccess = c.robust_buffers = h.robustBufferAccess; // indices and offsets a game gets wrong read nothing, instead of ending the device
     want.geometryShader = c.geometry = h.geometryShader;
     want.tessellationShader = c.tessellation = h.tessellationShader;
     want.shaderInt64 = c.int64 = h.shaderInt64;

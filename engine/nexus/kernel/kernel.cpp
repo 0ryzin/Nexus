@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // NEXUS kernel (Stage 2): processes, threads, the deterministic scheduler and the run loop.
 // Original NEXUS code; design in docs/stage2/KERNEL.md.
+#include "common/host_stats.h"
 #include "kernel/kernel.h"
 #include "kernel/svc32.h"
 
@@ -441,6 +442,8 @@ jit::Jit& Kernel::JitFor(Process& p, u32 core) {
     if (!j) {
         jit::JitOptions o;
         o.translate.a78c = p.switch2;
+        // code that is full is made anew as it is used: on computers with less memory there is less of it, for each of the cores
+        if (const u64 ram = HostStats::Installed() >> 30; ram && ram < 20) o.code_capacity = size_t{ram < 11 ? 96u : 160u} << 20;
         j = std::make_unique<jit::Jit>(*p.memory, o);
         j->read_counter = [this, &p] { return p.GuestTicks(Ticks()); };
         j->on_icache_invalidate = [c = code.get()](u64 addr) { c->shared.Changed(addr & ~u64{63}, 64); };

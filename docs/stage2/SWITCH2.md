@@ -40,7 +40,7 @@ changes the engine by itself.
 | Shaders | Ampere's instruction set: 128-bit instructions, uniform registers, bindless handles, constant buffers by descriptor; unlike Maxwell's 64-bit ones | lowers them to Maxwell instructions | a reader and translator of its own into the engine's shader language (`gpu/shader/ampere_*.cpp`). Refused by name: tensor and ray instructions, 64-bit atomics, clamped levels |
 | Sound | `aud:u`, `auddmg:u`, `audsmx:u` (log) | extended | the same (`horizon/nx2_audio.cpp`); nothing is recorded: silence |
 | Input | mouse version, vibration in a mode (log, source) | extended | the same; commands nobody has published are acknowledged and named |
-| Movies | AV1 through `nx2:gsv` 902 to 1002 (log) | dav1d on the processor | the service, with **black pictures** (`horizon/nx2_video.inc`): there is no AV1 decoder in NEXUS yet |
+| Movies | AV1 through `nx2:gsv` 902 to 1002 (log) | dav1d on the processor | the service (`horizon/nx2_video.inc`) with NEXUS's own decoders for AV1, VP9 and H.264 (`video/movie.h`, `VIDEO.md`); VP8 and H.265 stay black and the report says so. Not yet seen with a game |
 | DLSS | the console's DLSS library calls tensor operations in compute shaders (source) | cooperative matrices, or the host's DLSS | missing |
 
 ## Order of work

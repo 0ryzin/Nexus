@@ -6,6 +6,13 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 
 ## Unreleased (after the 0.9.14 packages)
 
+- **Films of Switch 2 games are shown on NEXUS's own engine**: NEXUS has its own AV1 decoder, written from the published specification, and plays VP9 and H.264 there too. Checked with test films; not yet seen with a game.
+- **Much less work for each picture on NEXUS's own engine**: looking for changed textures and memory costs about a third of what it did in a test that imitates a large game, and what programs read is kept in the graphics card's
+  memory. Not yet measured with a game.
+- ***Ocarina of Time* no longer takes NEXUS down with it** at its start (a mistake in the shader translator); not yet tried again.
+- **Tables of colours are checked** against the processor's own (*Final Fantasy Resonance*'s wild colours); not yet tried again.
+- **The memory shown while playing is the game's own**, with the whole computer's behind it.
+- **The performance log names what slow pictures were made of.**
 - **Test build 22 of NEXUS's own engine** (none of it tried with a game yet): it tells games how bright the display gets (it said 0, which most likely made *Ocarina of Time* black); a table of
   colours that comes out wrong is worked out another way (*Final Fantasy Resonance*'s blue world); pictures that shaders write stay in the graphics card's memory; the driver keeps only the game
   memory that shaders use.

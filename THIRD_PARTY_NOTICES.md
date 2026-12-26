@@ -149,11 +149,17 @@ The independent engine decodes the console's Opus audio with it.
 
 `engine/nexus/video/h264_tables.inc` holds the entropy coding tables of openh264
 (https://github.com/cisco/openh264, commit `d6f1960cdd746f6dc2702d90a4162d483b932782`, BSD-2-Clause), and
-`engine/nexus/video/vp9_tables.inc` and `engine/nexus/tests/vp9_defaults.inc` the constant tables of libvpx
+`engine/nexus/video/vp9_tables.inc` and `engine/nexus/video/vp9_defaults.inc` the constant tables of libvpx
 (https://github.com/webmproject/libvpx, commit `91054f38cbba222ec11a9a361c4fbbd636dbb921`, BSD-3-Clause), brought
 into another form by scripts. Both licences are in the files and in the packages
 (`Licences/openh264-BSD-2-Clause.txt`, `Licences/libvpx-BSD-3-Clause.txt`). The independent engine's film
 decoders use the numbers; their code is NEXUS's own.
+
+## Tables of the AV1 specification (Alliance for Open Media)
+
+`engine/nexus/video/av1_tables.inc` holds the constant tables of the AV1 Bitstream & Decoding Process Specification
+(https://github.com/AOMediaCodec/av1-spec), read from its text by `engine/nexus/tools/gen_av1_tables.py`: numbers that every AV1
+decoder must have. The decoder's code is NEXUS's own; no other AV1 decoder's source was used.
 
 ## SDL 3 (Sam Lantinga and others)
 

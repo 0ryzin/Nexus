@@ -672,4 +672,15 @@ two threads waking each other 2.7 to 3.6 there and back on one core and 38 on tw
 | of it the game's own (of what it has) | 2,649 of 2,709 MiB | 7,335 of 11,903 MiB |
 | of it kept by the graphics driver | 1,450 MiB | 5,902 MiB |
 
-(The parts overlap: the driver keeps the game's own memory.) New in the log since build 22: "images in the card's memory: used, filled; guest memory for programs: parts asked for late". No numbers with build 22 yet.
+## Test build 22 on the user's PC (26 Dec 2026, the same computer; before the changes for build 23)
+
+*Final Fantasy Resonance* in the world: 110 to 140 ms a picture, about 320 draws and 200 launches; the thread that feeds the card about 75 ms of processor time, the card 28 to 38 ms (used to 18 %), 28 % of the thread's time
+waiting. RAM of NEXUS's process 5,416 MiB at most: the game 2,766, the driver 1,474, translated code 535, buffers 104. The 13.8 GB on the screen were the whole computer's.
+
+**For build 23**, measured with a model of such a picture (`gpu_bench 6 300 0 8 0 100`, software Vulkan, 2 processors): instructions for the whole run 2,176 million before, 826 after (start included); 66.8 ms a picture before, 54
+after, nearly all of it now the software graphics card's own. New in the log: what the engine did per picture, the 24 slowest pictures and what was done in each, and where the graphics thread's time went (Windows). **No number with a
+game or a graphics card yet.**
+
+**AV1** (2 processors, 1920x1080, 8 bits): 14 to 15 ms a picture on one thread, 10 to 12 with helpers; ffmpeg's libdav1d about 5.5 on one thread.
+
+(For build 21's table: the parts overlap, the driver keeps the game's own memory.) New in the log since build 22: "images in the card's memory: used, filled; guest memory for programs: parts asked for late". No numbers with build 22 yet.

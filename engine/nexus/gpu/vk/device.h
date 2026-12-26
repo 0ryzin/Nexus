@@ -57,6 +57,7 @@ struct Capabilities {
     bool fragment_stores_and_atomics = false, vertex_stores_and_atomics = false;
     bool rounds_depth24 = true; // 24-bit depth is kept as such (AMD's own driver offers it on hardware that has none: Lichii)
     bool gather_nudge = false, wide_lanes = false, direct_images = false; // of shader::StageInterface
+    bool robust_buffers = false; // what lies past a bound buffer's end reads as nothing
     bool texture_bc = false, texture_astc_ldr = false, texture_etc2 = false, mirror_clamp_to_edge = false;
     // float controls (Vulkan 1.2)
     bool denorm_preserve32 = false, denorm_flush32 = false, signed_zero_inf_nan32 = false;

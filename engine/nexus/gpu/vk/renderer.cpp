@@ -67,6 +67,7 @@ struct Constants {
     std::vector<Part> parts;
     Device::Buffer buffer;
     std::function<bool(u64 address, u64 size, VkBuffer&, VkDeviceSize&)> in_place; // (VulkanRenderer::ReadInPlace)
+    bool short_buffers = false; // a binding may be shorter than what the program can reach
     std::vector<VkDescriptorBufferInfo> direct; // by part: where it is read in place
     void Add(const ConstantBufferBinding* b, u32 bytes) { parts.push_back({b, bytes ? bytes : kCbufBytes}); }
     std::string Read(Device& dev, AddressSpace& as, std::vector<std::string>& notices) {
@@ -75,7 +76,9 @@ struct Constants {
         for (size_t k = 0; k < parts.size(); ++k) {
             Part& p = parts[k];
             VkDescriptorBufferInfo& d = direct[k];
-            if (in_place && p.b->valid && !p.b->host && p.b->size >= p.bytes && in_place(p.b->address, p.bytes, d.buffer, d.offset) && d.offset % 256 == 0) { d.range = p.bytes; continue; }
+            // (a program that indexes its constants could go past the buffer's end: robustBufferAccess, with the buffer's own size)
+            const u32 there = std::min(p.b->size & ~15u, p.bytes);
+            if (in_place && p.b->valid && !p.b->host && there && (there == p.bytes || short_buffers) && in_place(p.b->address, there, d.buffer, d.offset) && d.offset % 256 == 0) { d.range = there; continue; }
             d = {};
             p.at = total;
             total += (p.bytes + 255u) & ~255u; // (minUniformBufferOffsetAlignment is at most 256)
@@ -496,6 +499,13 @@ bool VulkanRenderer::InTheWay(const AddressSpace& as, u64 gpu_addr, u64 size, Ki
         if (const std::tuple key{std::string(reading_), u->program, !u->at}; waited_for_.size() < 256 || waited_for_.count(key)) ++waited_for_[key];
     }
     return u != nullptr;
+}
+
+void VulkanRenderer::TellUntraced(const shader::CompiledShader& sh, u64 program) {
+    if (sh.global_unresolved.empty() || untraced_told_.size() > 64 || !untraced_told_.insert(program).second) return;
+    char b[40];
+    std::snprintf(b, sizeof b, "0x%llx", static_cast<unsigned long long>(program));
+    notices.push_back(std::string("program ") + b + " uses memory through a pointer whose origin is not known" + (sh.global_stores_anywhere ? " and writes there" : "") + ": " + sh.global_unresolved);
 }
 
 void VulkanRenderer::ChooseBuffers(GlobalWindows& gw, AddressSpace& as, std::vector<GlobalWindows::Reach*>& out) {
@@ -1511,6 +1521,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         if (!sh.uses_global) continue;
         gbindings.push_back({sh.iface.global_table_binding, VkStage(d.stages[j].stage)});
         if (std::string e = gw.Add(sh, d.stages[j].cbufs.data(), as); !e.empty()) return "renderer: " + e;
+        TellUntraced(sh, d.stages[j].program_address);
     }
     // ---- storage images: their records, a uniform buffer for each stage that has some ----
     std::vector<ImageBlock> images;
@@ -1653,6 +1664,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     if (std::string e = texset.Create(as, samplers_); !e.empty()) return fail(e);
     notices.insert(notices.end(), texset.notices.begin(), texset.notices.end());
     reading_ = "constants";
+    constants.short_buffers = caps.robust_buffers;
     constants.in_place = [&](u64 address, u64 size, VkBuffer& b, VkDeviceSize& at) { return ReadInPlace(as, address, size, b, at); };
     for (const Cbuf& c : cbufs) constants.Add(c.b, c.bytes);
     if (std::string e = constants.Read(dev_, as, notices); !e.empty()) return fail(e);
@@ -2146,6 +2158,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     GlobalWindows gw(dev_, &view_);
     gw.set_program(program_);
     if (std::string e = gw.Add(sh, c.cbufs.data(), as); !e.empty()) return "renderer: " + e;
+    TellUntraced(sh, c.program_address);
     ImageBlock images;
     images.binding = sh.iface.image_binding;
     if (!sh.images.empty()) {
@@ -2165,6 +2178,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     for (u32 i = 0; i < 8; ++i) if (sh.cbufs_used >> i & 1) slots.push_back(i);
     for (u32 k : slots) constants.Add(&c.cbufs[k], sh.cbuf_bytes[k]);
     reading_ = "constants";
+    constants.short_buffers = caps.robust_buffers;
     constants.in_place = [&](u64 address, u64 size, VkBuffer& b, VkDeviceSize& at) { return ReadInPlace(as, address, size, b, at); };
     if (std::string e = constants.Read(dev_, as, notices); !e.empty()) return fail(e);
     reading_ = "textures";
