@@ -303,6 +303,8 @@ private:
 constexpr u64 kDefaultDisplay = 0x00746C7561666564ull; // "default"
 class Vi2 final : public TableService {
 public:
+    // What the console's own calibration starts with: 300 nits at most, white paper at two thirds of it (found in the Lichii engine).
+    static constexpr u32 kPeakNits = 300, kPaperWhiteNits = 200;
     static constexpr u32 kSlots = 8;
     explicit Vi2(StatePtr s) : TableService("nx2:vi2"), s_(std::move(s)) {
         On(0, Handshake);
@@ -317,7 +319,8 @@ public:
         for (u32 cmd : {262u, 264u, 266u, 268u, 270u, 272u})
             On(cmd, [this](CmifContext& c) { u32 n = 0; if (c.In(8, n) && n < kSlots) vsync_[n] = false; return kReplied; });
         On(103, Returns<u64>(1)); // refresh rate: 1 is 60 Hz
-        On(104, [](CmifContext& c) { c.Out<u64>(1); c.Out<u32>(0); return kReplied; }); // 1: no HDR
+        On(104, [](CmifContext& c) { c.Out<u64>(1); c.Out<u32>(kPeakNits); return kReplied; }); // 1: no HDR; and how bright the display gets, which games
+                                                                                                          // scale all they show by, HDR or not (0: all of it is black)
         On(106, [this](CmifContext& c) { // the largest picture a buffer may have: 4 is 2560x1440, 2 is 1920x1080
             u64 name = 0;
             if (!c.In(0, name) || name != kDefaultDisplay) return Refuse(c, kernel::Result{kModuleVi, 7});
@@ -340,7 +343,7 @@ public:
         On(228, [](CmifContext& c) { c.Out<u64>(0x7FFF); c.Out<u64>(0); c.Out<u64>(0); return kReplied; }); // a buffer given back unshown
         On(229, [this](CmifContext& c) { return Present(c); });
         On(301, Ack()); // what the game can show (120 Hz, variable refresh): this display has 60 Hz only
-        On(105, Returns<u32>(80)); // the brightness of paper white, in nits (without HDR it says nothing)
+        On(105, Returns<u32>(kPaperWhiteNits));
         for (u32 cmd : {13u, 51u, 101u, 102u, 107u, 108u, 111u, 112u, 113u, 201u, 202u, 230u, 231u, 232u, 251u, 252u, 302u, 351u, 352u, 353u, 354u, 355u, 356u, 358u, 359u}) On(cmd, Unknown(s_, "nx2:vi2"));
         for (auto& e : events_) e = std::make_shared<kernel::ReadableEvent>();
     }

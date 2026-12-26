@@ -64,7 +64,7 @@ int main(int argc, char** argv) {
         CHECK(a->Ok() && !r->Ok() && c.stats().hits == 2 && c.stats().misses == 0, "loaded entries hit");
         CHECK(a->spirv == CompileGraphics(SpirvStage::Vertex, vs, vi, cfg.denorm).spirv, "loaded SPIR-V is what the compiler produces");
     }
-    { // another compiler version, device or denormal mode: invalidated
+    { // another compiler version, device or denormal mode: nothing compiled is used, the programs are compiled again
         for (int k = 0; k < 3; ++k) {
             CacheConfig other = cfg;
             if (k == 0) other.compiler_version += 1;
@@ -72,7 +72,10 @@ int main(int argc, char** argv) {
             if (k == 2) other.denorm = DenormMode::Flush;
             ShaderCache c(other);
             std::string why;
-            CHECK(!c.Load(file, &why) && c.size() == 0 && c.stats().rejected_files == 1, "stale file %d rejected: %s", k, why.c_str());
+            CHECK(c.Load(file, &why) && c.size() == 6 && c.stats().loaded == 0 && c.carried().size() == 6 && why.find("6 programs compiled again") != std::string::npos, "stale file %d: %s", k, why.c_str());
+            const u64 before = c.stats().misses;
+            const auto a = c.Get(SpirvStage::Vertex, vs, vi);
+            CHECK(a->Ok() && c.stats().misses == before && c.carried().at(ShaderCache::Key(cfg, SpirvStage::Vertex, vs, vi)) == a->cache_key, "ready before its draw %d", k);
         }
     }
     const std::vector<u8> good = ReadAll(file);

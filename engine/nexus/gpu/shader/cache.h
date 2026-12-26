@@ -117,6 +117,10 @@ public:
     bool Save(const std::string& path, std::string* error = nullptr) const;
     bool Load(const std::string& path, std::string* reason = nullptr, const std::function<void(u32 done, u32 total)>& progress = {});
 
+    // A file of another compiler version or device: its programs are compiled again (by several threads), since a game is not to pay
+    // for each new build while it is played. Their keys then and now, for the list of pipelines.
+    const std::unordered_map<u64, u64>& carried() const { return carried_; }
+
     struct Stats { u64 hits = 0, compile_ns = 0, misses = 0, loaded = 0, rejected_files = 0, collisions = 0; };
     Stats stats() const { std::lock_guard<std::mutex> l(lock_); return stats_; }
     size_t size() const { std::lock_guard<std::mutex> l(lock_); return entries_.size(); }
@@ -130,6 +134,7 @@ private:
     std::vector<Suspected> suspects_; // filled before the game starts
     std::map<u64, std::shared_ptr<const CompiledShader>> judged_; // by this build's key: the refused one, or null
     CacheConfig config_;
+    std::unordered_map<u64, u64> carried_;
     mutable std::mutex lock_;
     static u64 Quick(SpirvStage stage, u64 code_hash, const StageInterface& iface); // of this run only: Key is what the file has
     std::multimap<u64, std::shared_ptr<const CompiledShader>> entries_;                  // by Key

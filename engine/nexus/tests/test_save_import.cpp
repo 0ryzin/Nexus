@@ -42,6 +42,12 @@ int main() {
     CHECK(kept == 1, "what was here is kept");
     Put(dir / "committed" / "slot0" / "data.sav", "further");
     CHECK(horizon::ImportSave(cfg, app, uid, 1, Utf8Of(from)).empty() && Get(dir / "committed" / "slot0" / "data.sav") == "further", "only once");
+    Put(from / "slot0" / "data.sav", "later there");
+    CHECK(horizon::ImportSave(cfg, app, uid, 1, Utf8Of(from)).find("the one here is used") != std::string::npos && Get(dir / "committed" / "slot0" / "data.sav") == "further", "both have gone on: this one stays");
+    Put(dir / "committed" / "slot0" / "data.sav", "progress"); // as it was copied
+    CHECK(horizon::ImportSave(cfg, app, uid, 1, Utf8Of(from)).find("copied (2 files)") != std::string::npos && Get(dir / "committed" / "slot0" / "data.sav") == "later there",
+          "played there and not here: copied again");
+    CHECK(horizon::ImportSave(cfg, app, uid, 1, Utf8Of(from)).empty(), "and once");
     const u64 other[2] = {7, 8};
     CHECK(!horizon::ImportSave(cfg, app, other, 1, Utf8Of(from)).empty(), "for each user");
     stdfs::remove_all(base);

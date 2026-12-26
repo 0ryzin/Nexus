@@ -53,7 +53,7 @@ std::string DiskCache::Load(const std::string& dir, const std::string& name, con
     list_file_ = dir + "/" + name + ".draws";
     std::string why, out;
     shaders_->Load(shader_file_, &why, progress);
-    saved_shaders_ = shaders_->size();
+    saved_shaders_ = shaders_->carried().empty() ? shaders_->size() : 0; // (compiled again: to be written)
     out = "shaders: " + why;
 
     std::ifstream f(PathOf(pipeline_file_), std::ios::binary);
@@ -90,10 +90,11 @@ std::string DiskCache::LoadList() {
         at += size_t{n[0]} * 8;
         if (n[1]) std::memcpy(r.state.data(), &data[at], size_t{n[1]} * 4);
         at += size_t{n[1]} * 4;
+        for (u64& k : r.shaders) if (const auto it = shaders_->carried().find(k); it != shaders_->carried().end()) k = it->second; // (its programs were compiled again)
         pipelines_->Add(std::move(r));
     }
-    saved_list_ = pipelines_->size();
-    return std::to_string(saved_list_) + " pipelines used before";
+    saved_list_ = shaders_->carried().empty() ? pipelines_->size() : 0;
+    return std::to_string(pipelines_->size()) + " pipelines used before";
 }
 std::string DiskCache::SaveList() {
     const std::vector<PipelineRecord> all = pipelines_->All();

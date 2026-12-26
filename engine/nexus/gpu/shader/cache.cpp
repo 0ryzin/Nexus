@@ -5,6 +5,8 @@
 #include "gpu/shader/ampere.h"
 #include "common/quick_hash.h"
 
+#include <thread>
+#include <atomic>
 #include <algorithm>
 #include <fstream>
 
@@ -518,16 +520,19 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
     Reader r{d};
     if (r.U32() != kMagic || !r.ok) return fail("not a NEXUS shader cache");
     if (const u32 v = r.U32(); v != kFormat) return fail("cache format " + std::to_string(v) + ", expected " + std::to_string(kFormat));
-    if (const u32 v = r.U32(); v != config_.compiler_version)
-        return fail("written by compiler version " + std::to_string(v) + ", this is " + std::to_string(config_.compiler_version));
-    if (const u32 v = r.U32(); v != static_cast<u32>(config_.denorm)) return fail("written for another denormal mode");
-    if (const std::string dev = r.Str(4096); !r.ok || dev != config_.device) return fail("written for another device (" + dev + ")");
+    std::string other; // why its compiled programs are of no use
+    if (const u32 v = r.U32(); v != config_.compiler_version) other = "written by compiler version " + std::to_string(v) + ", this is " + std::to_string(config_.compiler_version);
+    if (const u32 v = r.U32(); v != static_cast<u32>(config_.denorm)) other = "written for another denormal mode";
+    if (const std::string dev = r.Str(4096); !r.ok) return fail("truncated header");
+    else if (dev != config_.device) other = "written for another device (" + dev + ")";
+    struct Again { u64 key; SpirvStage stage; std::vector<u8> guest; StageInterface iface; std::shared_ptr<const CompiledShader> made; };
+    std::vector<Again> again;
     const u32 count = r.U32();
     if (!r.ok) return fail("truncated header");
     u32 loaded = 0;
     std::string stopped;
     for (u32 k = 0; k < count; ++k) {
-        if (progress && k % 64 == 0) progress(k, count);
+        if (progress && k % 64 == 0 && other.empty()) progress(k, count);
         const u64 key = r.U64();
         const u32 size = r.U32();
         const u64 sum = r.U64();
@@ -608,6 +613,11 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         if (!x.ok || gn > payload.size()) { stopped = "bad entry " + std::to_string(k); break; }
         e->guest.resize(gn);
         x.Take(e->guest.data(), gn);
+        if (!other.empty()) {
+            if (static_cast<u32>(e->stage) > static_cast<u32>(SpirvStage::Compute)) { stopped = "bad entry " + std::to_string(k); break; }
+            again.push_back({key, e->stage, std::move(e->guest), std::move(e->iface), nullptr});
+            continue;
+        }
         const u32 sn = x.U32();
         if (!x.ok || sn > payload.size() / 4) { stopped = "bad entry " + std::to_string(k); break; }
         e->spirv.resize(sn);
@@ -686,6 +696,27 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
             entries_.emplace(key, std::move(e));
         }
         ++loaded;
+    }
+    if (!other.empty()) {
+        const u32 all = static_cast<u32>(again.size());
+        std::atomic<u32> next{0}, done{0};
+        const auto work = [&](bool tell) {
+            for (u32 k; (k = next++) < all;) {
+                Again& a = again[k];
+                try { a.made = Get(a.stage, a.guest, a.iface); } catch (const std::exception&) {} // (made when a draw needs it, and told then)
+                const u32 n = ++done;
+                if (tell && progress && n % 8 == 0) progress(n, all);
+            }
+        };
+        std::vector<std::thread> helpers;
+        for (u32 k = 1; k < std::min(all, std::clamp(std::thread::hardware_concurrency(), 1u, 16u)); ++k) helpers.emplace_back(work, false);
+        work(true);
+        for (std::thread& t : helpers) t.join();
+        u32 made = 0;
+        for (const Again& a : again) if (a.made) { carried_[a.key] = a.made->cache_key; ++made; }
+        if (progress) progress(all, all);
+        if (reason) *reason = other + ": " + std::to_string(made) + " programs compiled again" + (stopped.empty() ? "" : " (" + stopped + ")");
+        return made > 0;
     }
     {
         std::lock_guard<std::mutex> l(lock_);

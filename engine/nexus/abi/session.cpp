@@ -609,6 +609,7 @@ void Session::Run() {
         }
     };
     std::unique_ptr<Saver> saver;
+    fsys::path making; // there while the driver makes the pipelines of earlier runs
     std::shared_ptr<horizon::PlayLog> play_log;
     // the game, and after it any program of its own it asks for, or itself again (am ExecuteProgram)
     bool fresh = false;
@@ -752,7 +753,9 @@ void Session::Run() {
         if (!saver) { // (one application's programs share a cache)
             char title[24];
             std::snprintf(title, sizeof title, "%016llx", static_cast<unsigned long long>(program_id_ ? program_id_ : std::hash<std::string>{}(req_.game))); // (homebrew has no id)
-            const std::string found = disk->Load(S(own / "shaders"), title);
+            const std::string found = disk->Load(S(own / "shaders"), title, [this](u32 done, u32 total) { if (total) Stage("shaders", done, total); });
+            trail_.Add("shaders: " + found);
+            making = own / "shaders" / (std::string(title) + ".making");
             std::fprintf(stderr, "nexus engine: %s\n", found.c_str());
             // The shaders in which the graphics card was lost: left out from then on (and named in the report), in later builds
             // as well; kSuspects is raised when a cause is found, and they are tried again. A line each: key, compiler version, what was known.
@@ -781,8 +784,20 @@ void Session::Run() {
         }
         // the pipelines earlier runs used, made now instead of at their first draws
         renderer->pipeline_cache().list = disk->pipelines();
-        if (const size_t n = renderer->pipeline_cache().Prebuild(disk->pipelines()->All(), *disk->shaders(), [this](u32 done, u32 total) { if (total) Stage("shaders", done, total); return !stop_; }))
-            std::fprintf(stderr, "nexus engine: %zu pipelines made before the start\n", n);
+        // A start that ended while the driver made them (it can bring the program down) is not repeated: the next one makes each
+        // when it is needed, and tells.
+        std::error_code guard;
+        const bool stopped_there = !making.empty() && fsys::exists(making, guard);
+        if (stopped_there) {
+            fsys::remove(making, guard);
+            trail_.Add("shaders: the last start ended while it prepared them; this one makes each when it is needed");
+            std::lock_guard<std::mutex> g(m_);
+            notes_ += std::string(notes_.empty() ? "" : "\n") + "shaders: the last start ended while it prepared them, so this one makes each when it is needed";
+        } else if (!making.empty()) std::ofstream(making) << "preparing\n";
+        struct Made { const fsys::path& p; ~Made() { std::error_code e; if (!p.empty()) fsys::remove(p, e); } } made_guard{making};
+        if (const size_t n = stopped_there ? 0 : renderer->pipeline_cache().Prebuild(disk->pipelines()->All(), *disk->shaders(), [this](u32 done, u32 total) { if (total) Stage("shaders", done, total); return !stop_; }))
+            trail_.Add("shaders: " + std::to_string(n) + " pipelines made before the start");
+        if (!making.empty()) fsys::remove(making, guard); // (they are made)
         prebuilt_ = pipelines_ = renderer->pipelines();
         if (stop_) return SetState("stopped");
         *loading = false;

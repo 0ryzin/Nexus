@@ -276,6 +276,11 @@ public:
             if (!(mode & 3) || (mode & ~7u)) { c.result = R::InvalidOpenMode; return kOk; }
             u32 type = 0;
             const bool there = fs_->GetEntryType(p, type).ok();
+            if (save_ && told_.insert(p).second) { // for the report: which files of its save the game looked for
+                std::error_code ec;
+                const auto size = there && type == 1 ? stdfs::file_size(fs_->Host(p), ec) : 0;
+                c.kernel.Trace("save: the game opens " + p + (there ? " (" + std::to_string(size) + " bytes)" : ": not there"));
+            }
             if (!there && IsProgram(p) && !(mode & 6)) { c.out_objects.push_back(std::make_shared<IStorageFile>(program_->program_file)); return kOk; }
             if (!there || type != 1) { c.result = R::PathNotFound; return kOk; }
             if (Result r = fs_->Acquire(p, mode & 2); !r.ok()) { c.result = r; return kOk; }
@@ -344,6 +349,7 @@ private:
     bool IsProgram(const std::string& p) const { return program_ && program_->program_file && p == program_->program_path; }
     std::shared_ptr<HostFileSystem> fs_;
     std::shared_ptr<SaveMount> save_;
+    std::set<std::string> told_;
     std::string name_;
     std::shared_ptr<HostConfig> program_;
 };
