@@ -596,6 +596,11 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 			firstNonEmpty(g.TitleID, "-"), firstNonEmpty(g.Version, "version unknown"), map[string]string{"0": "OpenGL", "1": "Vulkan", "3": "OpenGL (GLASM)", "4": "OpenGL (SPIR-V)"}[backend],
 			len(req.Controllers), firstNonEmpty(strings.Join(pads, ", "), "none"), map[bool]string{true: "on (player 1 follows the last device used)", false: "set by an input profile"}[req.AutoMapController])
 	}
+	if who.Independent && g.TitleID != "" {
+		if p := filepath.Join(e.ShaderDir(), strings.ToLower(g.TitleID), v2LogName); fileExists(p) {
+			req.ShaderCache = p
+		}
+	}
 	if pr != nil {
 		// the engine reads and writes each game's save directly in the user's game folders
 		e.app.Saves.Tidy(profileID)

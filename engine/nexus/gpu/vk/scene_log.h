@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // What each step of one frame drew, for the report: the programs' addresses, the targets with their formats, sizes and
 // averages, the textures' places. A wrong picture is found by the first step whose numbers are wrong. Nothing of the
-// game's own data: addresses and averages only. Original NEXUS code.
+// game's own data but some numbers of its constants: addresses and averages only. Original NEXUS code.
 #pragma once
 
 #include <atomic>
@@ -26,7 +26,7 @@ public:
     // One draw or clear. Those to the same targets make one line, with what the targets hold after the last of them.
     void Draw(const std::string& what, const std::vector<CachedSurface*>& targets, const std::string& textures);
     void Other(const std::string& what); // a launch, a copy
-    void Keep(std::string s);            // whether on or not: comes with the next frame that is described (at most 60 lines)
+    void Keep(std::string s);            // whether on or not: comes with the next frame that is described (at most 100 lines)
     void EndPass();                      // (looks at the targets: waits for the device)
 
 private:

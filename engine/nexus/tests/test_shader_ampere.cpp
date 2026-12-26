@@ -3,17 +3,22 @@
 // awkward operands, through each place an operand can stand, and is compared with the operation written out in C++.
 #include <bit>
 #include <cmath>
+#include <atomic>
 #include <cstdio>
+#include <cstring>
+#include <fstream>
 #include <functional>
 #include <random>
 
 #include "ampere_asm.h"
+#include "gpu/shader_survey.h"
 #include "gpu/shader/ampere.h"
 #include "gpu/shader/ir_interp.h"
 #include "gpu/shader/opt.h"
 #include "gpu/shader/spirv.h"
 
 using namespace nexus::gpu::shader;
+using nexus::u8;
 using namespace ampere_asm;
 using nexus::i32;
 using nexus::i64;
@@ -268,6 +273,43 @@ int main() {
         };
         refused(Raw(0x237), "instruction 0x237");
         refused(Raw(0xB60).F(61, 3, 6), "TEX at 0x0: texture dimension 6");
+    }
+    { // a collection of shaders is looked through: what can be translated, what cannot and why
+        const auto crc = [](const u8* p, size_t n) { u32 c = ~0u; while (n--) { c ^= *p++; for (int b = 0; b < 8; ++b) c = c >> 1 ^ (c & 1 ? 0xEDB88320u : 0); } return ~c; };
+        std::vector<u8> file;
+        const auto put = [&file](auto v) { u8 b[sizeof v]; std::memcpy(b, &v, sizeof v); file.insert(file.end(), b, b + sizeof v); };
+        for (char ch : std::string("LXSHCACH")) file.push_back(static_cast<u8>(ch));
+        put(u32{2}); put(u32{32}); put(u64{0}); put(crc(file.data(), 24)); put(u32{0});
+        const auto record = [&](nexus::u16 kind, u64 key, const std::vector<u8>& d) {
+            const size_t at = file.size();
+            put(u32{0x5243584C}); put(kind); put(nexus::u16{0}); put(static_cast<u32>(d.size())); put(key);
+            put(crc(&file[at], 20));
+            file.insert(file.end(), d.begin(), d.end());
+            put(u64{0});
+            while (file.size() % 8) file.push_back(0);
+        };
+        const auto program = [&](Asm a) {
+            a << Exit();
+            const auto w = a.Finish();
+            std::vector<u8> d(68 + 80 + w.size() * 8);
+            const u32 one = 1, stage = 5, count = static_cast<u32>(w.size() / 2);
+            std::memcpy(&d[0], &one, 4); d[4] = 1; std::memcpy(&d[8], &stage, 4); std::memcpy(&d[24], &count, 4);
+            std::memcpy(&d[148], w.data(), w.size() * 8);
+            return d;
+        };
+        Asm good, bad;
+        good << Fadd(3, r(1), r(2));
+        bad << Raw(0x237);
+        record(1, 1, program(good)); record(2, 5, {1, 2, 3}); record(1, 2, program(bad)); record(1, 3, program(bad)); record(1, 1, program(good));
+        const std::string path = "nexus_survey_test.bin";
+        const auto look = [&] { std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size())); std::atomic<bool> stop{false}; return nexus::gpu::SurveyShaders(path, {}, stop); };
+        const auto s = look();
+        CHECK(s.finished && s.programs == 3 && s.translated == 1 && s.reasons.size() == 1 && s.reasons.begin()->second == 2 && !s.damaged, "survey: %s", s.Text().c_str());
+        file.resize(file.size() - 100); // cut off
+        CHECK(look().programs == 3, "a collection that is cut off");
+        file[0] = 'X';
+        CHECK(!look().error.empty(), "another file");
+        std::remove(path.c_str());
     }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

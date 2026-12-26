@@ -6,6 +6,11 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 
 ## Unreleased (after the 0.9.14 packages)
 
+- **Test build 22 of NEXUS's own engine** (none of it tried with a game yet): it tells games how bright the display gets (it said 0, which most likely made *Ocarina of Time* black); a table of
+  colours that comes out wrong is worked out another way (*Final Fantasy Resonance*'s blue world); pictures that shaders write stay in the graphics card's memory; the driver keeps only the game
+  memory that shaders use.
+- **Shaders saved by an earlier build are kept**: NEXUS's own engine compiles them again before the game starts instead of while you play.
+- **A save you played on in the NEXUS Engine comes over again** to NEXUS's own engine, unless you played on there as well. Nothing is deleted.
 - **Shaders get all of their constants on NEXUS's own engine** when a buffer is only partly there: before, they got none (*Final Fantasy Resonance*'s world was blue, most likely
   because of it). Not yet tried again with the game.
 - **The neural anti-aliasing of Switch 2 games no longer leaves the screen black on NEXUS's own engine**: the game's picture is shown without it, and the report says so (*Ocarina of

@@ -17,7 +17,7 @@ void SceneLog::Add(std::string s) {
 
 void SceneLog::Keep(std::string s) {
     std::lock_guard<std::mutex> g(lock_);
-    if (kept_count_++ < 60) kept_.push_back(std::move(s));
+    if (kept_count_++ < 100) kept_.push_back(std::move(s));
 }
 
 std::vector<std::string> SceneLog::Finish() {

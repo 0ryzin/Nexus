@@ -203,6 +203,9 @@ type EngineRequest struct {
 	// ImportSaves (independent engine): this game's "account" and "device" save folders, copied into that
 	// engine's own saves the first time the game starts there; the folders are only read
 	ImportSaves map[string]string `json:"importSaves,omitempty"`
+	// ShaderCache (independent engine): the NEXUS Engine's shader log of this game, which is looked through (only
+	// read) for what the independent engine cannot translate yet
+	ShaderCache string `json:"shaderCache,omitempty"`
 	// UserImage: their picture as the console keeps it, a JPEG of 256x256 pixels (consoleavatar.go)
 	UserImage string `json:"userImage,omitempty"`
 	// KeepGoing (independent engine): past what the engine does not have, each told once (Missing)

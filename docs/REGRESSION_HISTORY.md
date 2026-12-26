@@ -1259,6 +1259,20 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 21 showed** (26 Dec 2026, 14:00 to 14:05). *Final Fantasy Resonance*: still blue. The new "volume" line names the step: the table of colours at 0x503790000 has the same
+  value in every one of its 32,768 texels after it was drawn, though the program had all of its constants. So the constant buffers were not the cause. **Why the graphics card's result is uniform is not known**: the same way
+  of drawing is right on software Vulkan. Safety net: a 10-bit table that comes out uniform is worked out on the processor by the shader interpreter (`gpu/vk/table_run.h`), or, if that is uniform too, replaced by one
+  that changes no colours, and the report says which, with everything the vertex program was given and gave. The translucency volumes drawn by the same vertex program are still what the card makes of them (all zeros).
+  *Ocarina of Time*: everything drawn is exactly zero, and constants of its colour table are infinite. **Found in the source, probable cause:** the display's peak luminance (nx2:vi2, 104) was answered with 0 and the
+  brightness of paper white (105) with 80; a console says 300 and 200 for a display without HDR (`horizon/nx2.cpp`). The film stays black (AV1).
+  *Speed*: nearly all of the card's time went into shaders writing pictures over the bus into guest memory (65 and 91 ms a picture in Ocarina, 5 to 17 ms a launch in Final Fantasy). Such pictures are now written in the
+  card's own memory and moved as whole copies (`gpu/vk/device_pool.h`, `SurfaceCache::Mirror`). *RAM*: 9.2 GB in Ocarina, 5.9 of it kept by the driver: it took in everything mapped. Now only the 32 MiB parts that a
+  program reaches; a part a program misses is asked for and the work repeated.
+  *Saves*: the save was copied and the game opened 16 files of it and did not find 6; with a black screen nothing of it can be seen. A save that was played on in the NEXUS Engine since the copy is now copied again when the
+  one here was not played; when both were, the one here stays, and the report says so. The trail names the files the game looks for ("save: the game opens").
+  *Shaders*: each build threw away all saved shaders of the one before. They are compiled again before the start now, with several threads, and the list of pipelines follows them. The NEXUS Engine's collection of the game is
+  looked through once for each build, when the processor is idle: `reports/<title>.shaders.txt` says what cannot be translated yet. A start that ended while the driver made pipelines is not repeated.
+  **None of this has been tried with the games or on a real graphics card.**
 - **What test build 20 showed** (25 Dec 2026, 23:57). *Final Fantasy Resonance*: the same blue world, menus faster (17 to 29 pictures a second, 9 to 11 before), the world 5. The frame
   description shows that the world is drawn rightly up to the last step; there the picture goes through a table of colours (32 x 32 x 32, made once by a program) that gives blue for
   everything. Writing and reading such tables is right in new tests (every block depth, on the device and from memory). Found on the way, and **the likely cause, not proven with the game**: a

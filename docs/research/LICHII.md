@@ -126,6 +126,9 @@ Asked for by the user on 25 Dec 2026 ("don't copy their code, just research it")
 - On the update (v131072) the input handle is that of the picture before tonemapping (B10G11R11 memory read as E5B9G9R9): the tonemapped one is the B10G11R11 target of that size drawn last.
 - Emulating the network takes seconds a frame. NEXUS's stand-in (`Compute::NetworkStandIn`, gpu/engines.cpp) is its own code: a copy through its 2D engine.
 
+Read on 26 Dec 2026 (`common/display_hdr`, the `nx2` settings notes): the display service tells a peak luminance also without HDR, 300 nits at first, and a reference white of two thirds of it, 200 (between 50 and 300).
+NEXUS answered 0 and 80. Also the layout of a program's record in its shader log (`video_core/shader_cache_v2/records`): version, kind, stage, counts, the header, then the program's words; `gpu/shader_survey.cpp` reads it.
+
 ## What NEXUS takes from this
 - All of the above runs in NEXUS already (same engine source). NEXUS-specific work is the host.
 - Engine settings NEXUS writes must match what Lichii is tested with (they do: first-run values).

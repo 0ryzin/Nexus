@@ -24,6 +24,7 @@
 #include "fs/keys.h"
 #include "fs/storage.h"
 #include "fs/romfs.h"
+#include "gpu/shader_survey.h"
 #include "gpu/vk/disk_cache.h"
 #include "gpu/vk/presenter.h"
 #include "horizon/present_vk.h"
@@ -113,6 +114,7 @@ bool Request::Parse(const JsonValue& o, Request& r) {
     r.user_name = o.Str("userName");
     if (const auto* s = o.Find("importSaves")) { r.import_account = s->Str("account"); r.import_device = s->Str("device"); }
     r.user_image = o.Str("userImage");
+    r.shader_cache = o.Str("shaderCache");
     r.volume = static_cast<int>(o.Num("volume", 100));
     r.owner_window = static_cast<uintptr_t>(o.Num("ownerWindow"));
     r.embed = o.Flag("embed") && r.owner_window;
@@ -609,6 +611,13 @@ void Session::Run() {
         }
     };
     std::unique_ptr<Saver> saver;
+    // The shaders the user's NEXUS Engine has collected of this game are looked through, once for each version of the compiler:
+    // the report then says what of the whole game this engine cannot translate yet, not only of the scenes that were reached.
+    struct Survey {
+        std::atomic<bool> end{false};
+        std::thread t;
+        ~Survey() { end = true; if (t.joinable()) t.join(); }
+    } survey;
     fsys::path making; // there while the driver makes the pipelines of earlier runs
     std::shared_ptr<horizon::PlayLog> play_log;
     // the game, and after it any program of its own it asks for, or itself again (am ExecuteProgram)
@@ -805,6 +814,22 @@ void Session::Run() {
         if (!saver) saver = std::make_unique<Saver>(*disk);
         rt.kernel().on_notice = [this](std::string_view s) { Missing(s); };
         SetState("running");
+        if (!req_.shader_cache.empty() && !survey.t.joinable() && fsys::exists(P(req_.shader_cache), guard)) {
+            const std::string build = "compiler " + std::to_string(disk->shaders()->version()) + ", " + std::to_string(fsys::file_size(P(req_.shader_cache), guard) >> 10) + " KiB";
+            const fsys::path file = own / "reports" / (making.stem().string() + ".shaders.txt");
+            std::string before;
+            { std::ifstream f(file); std::getline(f, before); }
+            if (before != build) survey.t = std::thread([&survey, file, build, path = req_.shader_cache, config = disk->shaders()->config()] {
+                gpu::OnlyWhenIdle();
+                for (int k = 0; k < 200 && !survey.end; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(100)); // the game's start comes first
+                const gpu::ShaderSurvey s = gpu::SurveyShaders(path, config, survey.end);
+                if (!s.error.empty() || s.programs) {
+                    std::error_code e;
+                    fsys::create_directories(file.parent_path(), e);
+                    std::ofstream(file, std::ios::trunc) << (s.finished || !s.error.empty() ? build : "not finished") << "\nThe programs the NEXUS Engine has collected of this game, as this engine takes them:\n" << s.Text();
+                }
+            });
+        }
         if (!perf_now_) { // (one application's programs share a log)
             char head[400];
             std::snprintf(head, sizeof head, "NEXUS independent engine %s, %s, game %016llx, %s, %u processors, a thread for each core: %s", NEXUS_ENGINE_VERSION, device->caps().device_name.c_str(),

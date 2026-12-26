@@ -31,6 +31,7 @@ struct Request { // app/enginehost.go EngineRequest
     std::string game, data_dir, title, applet;
     std::vector<std::string> contents; // updates and add-ons for the game
     std::string config_file;           // the session's settings; the keyboard and mouse controls are read from it
+    std::string shader_cache; // the production engine's shader log of this game ("" = none); only read
     std::string import_account, import_device; // this game's saves of the production engine, to be copied once ("" = none)
     std::string user_id, user_name;    // who plays: 32 hex digits (each user has saves of their own), the name games see
     std::string user_image;       // the user\'s picture: a JPEG file of 256x256 pixels ("": NEXUS\'s own)

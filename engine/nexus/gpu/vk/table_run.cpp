@@ -117,6 +117,23 @@ bool RunTable(const DrawCall& d, const ColorSurface& c, AddressSpace& as, std::v
         }
     const bool by_program = reg(0x15CC) & 0x10000;
     char b[200];
+    { // what the vertex program is given and gives, for one vertex: a wrong place of the picture comes from one of these
+        std::map<u32, u32> constants, inputs;
+        ir::ThreadState t;
+        t.cbuf = [&](u32 slot, u32 offset) { return constants[slot << 16 | offset] = vc.At(slot, offset); };
+        t.input = [&](u32 a, u32) -> u32 { return inputs[a] = a >= 0x80 && a < 0x180 ? attributes[16 + (a - 0x80) / 16][a / 4 % 4] : a == 0x2F8 ? d.instance : a == 0x2FC ? first + 1 : 0; };
+        if (d.vertex_count > 1) ir::Run(vp, t, 100000, &error);
+        const auto list = [&](const char* what, const std::map<u32, u32>& of) {
+            told += what;
+            u32 n = 0;
+            for (const auto& [at, v] : of) if (n++ < 48) { std::snprintf(b, sizeof b, " %x=%x(%g)", at, v, F(v)); told += b; }
+        };
+        list("\n    vertex 1: constants", constants);
+        list("; inputs", inputs);
+        list("; outputs", {t.outputs.begin(), t.outputs.end()});
+        std::snprintf(b, sizeof b, "; components missing for the pixel program: %x %x %x", d.stages[5].shader->iface.missing_inputs[0], d.stages[5].shader->iface.missing_inputs[1], d.stages[5].shader->iface.missing_inputs[2]);
+        told += b;
+    }
     for (const u32 n : {0u, d.instance_count - 1}) {
         std::snprintf(b, sizeof b, "\n    on the processor: instance %u, layer %u:", d.instance + n, by_program ? instances[n][0].layer : reg(0x15CC) & 0xFFFF);
         told += b;
@@ -182,6 +199,12 @@ bool RunTable(const DrawCall& d, const ColorSurface& c, AddressSpace& as, std::v
     if (failed) { told += "\n    not run on the processor: the pixel program did not end"; return false; }
     std::snprintf(b, sizeof b, "\n    on the processor: %u pixels, %s", covered.load(), Uniform(c, volume) ? "every texel the same" : "texels differ, as they should");
     told += b;
+    for (const u32 q : {0u, 1u, 2u, 3u}) { // texels along the diagonal
+        u32 w = 0;
+        std::memcpy(&w, &volume[c.bl.Offset((c.width - 1) * q / 3 * c.bpp, (c.height - 1) * q / 3, (Depth(c) - 1) * q / 3)], 4);
+        std::snprintf(b, sizeof b, " %08x", w);
+        told += b;
+    }
     return covered != 0;
 }
 

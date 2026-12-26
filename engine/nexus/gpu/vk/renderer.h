@@ -148,6 +148,8 @@ private:
     std::string MendTable(const DrawCall& d, const SurfaceSet& surf, AddressSpace& as);
     std::map<u64, bool> table_right_;                        // by program: whether what the graphics card drew was a table
     std::map<u64, std::vector<u8>> mended_;                  // by program and constants
+    std::string ConstantsOf(const DrawCall& d, AddressSpace& as);
+    std::set<u64> explained_; // draws whose constants the report has
     void LogTable(const DrawCall& d, const SurfaceSet& surf, const TextureSet& textures, AddressSpace& as);
     void LogDispatch(const ComputeCall& c, const std::vector<u32>& images, const std::string& textures, AddressSpace& as);
     SurfaceCache surfaces_;

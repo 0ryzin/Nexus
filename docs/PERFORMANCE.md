@@ -660,3 +660,16 @@ two threads waking each other 2.7 to 3.6 there and back on one core and 38 on tw
 
 **Buffers remembered by shaders** (25 Dec 2026, software Vulkan, 2 processors, a temporary test): 524,288 threads with 9 accesses each to global memory. With 400 buffers mapped 42.4 ms before,
 11.8 now; with one 15.9 and 6.0. Not measured on a graphics card, where the table and the game's memory are farther away.
+
+## Test build 21 on the user's PC (26 Dec 2026, RTX 4060, 12 threads; before the changes for build 22)
+
+| | Final Fantasy Resonance | Ocarina of Time |
+|---|---|---|
+| Pictures a second | menus up to 21.7, world 4.7 to 5.0 | not comparable: all black |
+| Graphics card, ms a picture | world 95 to 96 | 65 for one launch that writes 1920x1080, 91 for the draw that reads 2560x1440 |
+| Waits a picture | 28 | |
+| RAM, most | 5.0 GB | 9.2 GB |
+| of it the game's own (of what it has) | 2,649 of 2,709 MiB | 7,335 of 11,903 MiB |
+| of it kept by the graphics driver | 1,450 MiB | 5,902 MiB |
+
+(The parts overlap: the driver keeps the game's own memory.) New in the log since build 22: "images in the card's memory: used, filled; guest memory for programs: parts asked for late". No numbers with build 22 yet.
