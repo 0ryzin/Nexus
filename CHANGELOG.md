@@ -6,6 +6,13 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 
 ## Unreleased (after the 0.9.14 packages)
 
+- **Shaders get all of their constants on NEXUS's own engine** when a buffer is only partly there: before, they got none (*Final Fantasy Resonance*'s world was blue, most likely
+  because of it). Not yet tried again with the game.
+- **The neural anti-aliasing of Switch 2 games no longer leaves the screen black on NEXUS's own engine**: the game's picture is shown without it, and the report says so (*Ocarina of
+  Time*). Not yet tried with the game.
+- **NEXUS's own engine asks the graphics driver to keep much less of a game's memory**, gives back what only loading needed, and keeps less on computers with little memory. Not yet
+  measured with a game; the performance log now says where the memory goes.
+- **Vertices and constants that a shader has just made are used at once on NEXUS's own engine**, without waiting for the graphics card.
 - **Films of Switch 2 games go on on NEXUS's own engine** instead of standing still at their start (*Ocarina of Time*'s title; still black), and shaders get all of such a game's memory. Not yet tried again with the game.
 - **NEXUS's own engine waits for the graphics card far less**, and keeps what shaders look up all the time in the graphics card's own memory. Not yet measured with a game.
 - **The report can tell where a picture goes wrong**: `independent/reports/<title>.scene.txt` describes single frames step by step (averages and addresses, nothing of the game).

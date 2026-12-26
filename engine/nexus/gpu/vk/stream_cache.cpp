@@ -118,7 +118,7 @@ void StreamCache::Clear() {
 void StreamCache::Trim() {
     for (auto it = entries_.begin(); it != entries_.end();)
         if (it->second.last_use + (u64{1} << 17) < tick_) { Drop(it->second); it = entries_.erase(it); } else ++it;
-    while (held_ > kBudget) {
+    while (held_ > Budget()) {
         auto oldest = entries_.end();
         for (auto it = entries_.begin(); it != entries_.end(); ++it)
             if (it->second.has && (oldest == entries_.end() || it->second.last_use < oldest->second.last_use)) oldest = it;

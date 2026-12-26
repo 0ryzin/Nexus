@@ -5,7 +5,7 @@
 // ever change, so where guest memory can be watched (GuestMemory::Watch) a range that is used a second time
 // without having been written gets a buffer of its own, and later draws bind that. A range that was written
 // goes back to being copied; one that keeps changing (a dynamic buffer) is not watched for a while, since
-// watching costs its writer a little. Buffers go when they are not used for long, past `kBudget` bytes.
+// watching costs its writer a little. Buffers go when they are not used for long, past `Budget()` bytes.
 #pragma once
 
 #include <functional>
@@ -14,6 +14,7 @@
 #include <tuple>
 #include <vector>
 
+#include "common/host_stats.h"
 #include "gpu/gpu.h"
 #include "gpu/vk/device.h"
 #include "gpu/vk/surfaces.h"
@@ -28,7 +29,8 @@ public:
     StreamCache& operator=(const StreamCache&) = delete;
 
     static constexpr u64 kSmallest = 2048; // smaller ranges are not worth looking up
-    static constexpr u64 kBudget = u64{512} << 20;
+    // Of the computer's memory (Device::Kept): less where there is little of it.
+    static u64 Budget() { static const u64 b = [] { const u64 ram = HostStats::Installed(); return ram && ram < u64{12} << 30 ? u64{128} << 20 : u64{384} << 20; }(); return b; }
 
     // A draw starts: what it is given stays good until the batch it is recorded in has run.
     void BeginOperation();

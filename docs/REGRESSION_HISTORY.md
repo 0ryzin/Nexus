@@ -1259,6 +1259,14 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 20 showed** (25 Dec 2026, 23:57). *Final Fantasy Resonance*: the same blue world, menus faster (17 to 29 pictures a second, 9 to 11 before), the world 5. The frame
+  description shows that the world is drawn rightly up to the last step; there the picture goes through a table of colours (32 x 32 x 32, made once by a program) that gives blue for
+  everything. Writing and reading such tables is right in new tests (every block depth, on the device and from memory). Found on the way, and **the likely cause, not proven with the game**: a
+  constant buffer bound longer than what is mapped lost **all** its contents, not only its end. Only programs that choose constants with a register reach that far, as those that make such
+  tables do, and the report has the notice of it. What is there is read now; the next report also tells what each drawn volume holds and which constants its program had.
+  *Ocarina of Time*: the title film runs (black: no AV1 decoder), then the frame's picture goes through a neural network whose instructions (LDSM, HMMA) are not translated, so nothing was
+  shown. Its last pass now puts the game's own finished picture there, and says so. Not tried again with either game.
+  RAM: up to 5.2 and 5.7 GB. The driver took in whole 256 MiB pieces of a game's heap and keeps what it takes in; now only what the graphics card has mapped.
 - **What test build 19 showed** (25 Dec 2026). *Final Fantasy Resonance*: "Continue" works, the save loads and **the game is played**: map, interface and sound, but the world itself is one blue; no device lost, nothing refused in
   the report. 9 to 11 pictures a second in the menu, 4 in the world. *Ocarina of Time*: 18 draws a picture at 56 pictures a second, all black, and no music in the title this time.
   **Ocarina, causes found in the source:** (1) the player of the title film hands its images over before it starts the decoder. NEXUS took "not running" for "at its end" and took them back, so no picture ever came and the film

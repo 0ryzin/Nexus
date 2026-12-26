@@ -12,6 +12,17 @@
 #endif
 
 namespace nexus {
+u64 HostStats::Installed() {
+#ifdef _WIN32
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof m;
+    return GlobalMemoryStatusEx(&m) ? m.ullTotalPhys : 0;
+#else
+    const long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+    return pages > 0 && size > 0 ? static_cast<u64>(pages) * static_cast<u64>(size) : 0;
+#endif
+}
+
 HostStats HostStats::Now() {
     HostStats s;
 #ifdef _WIN32

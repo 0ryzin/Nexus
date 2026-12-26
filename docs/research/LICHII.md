@@ -119,6 +119,13 @@ number is Lichii's pull request.
 - ADPCM nibble sign → OoT ocarina crackle (#1196).
 - FSR 3.1 / FSR 4 in place of OoT's anti-aliasing network (#1060-#1062).
 
+## Facts for the independent engine (read on 25 and 26 Dec 2026; no code taken)
+Asked for by the user on 25 Dec 2026 ("don't copy their code, just research it"). From `video_core/oot_network.h`, `video_core/engines/kepler_compute.cpp` and its `nx2` notes, rows 61, 64:
+- *Ocarina of Time* runs a one-frame neural network over its tonemapped picture. The last pass has the handle of what goes in at constant buffer 0 + 0xC0 and of what comes out at + 0xD0;
+  another title has them at + 0x90 and + 0xA0. The rest of the frame uses the output.
+- On the update (v131072) the input handle is that of the picture before tonemapping (B10G11R11 memory read as E5B9G9R9): the tonemapped one is the B10G11R11 target of that size drawn last.
+- Emulating the network takes seconds a frame. NEXUS's stand-in (`Compute::NetworkStandIn`, gpu/engines.cpp) is its own code: a copy through its 2D engine.
+
 ## What NEXUS takes from this
 - All of the above runs in NEXUS already (same engine source). NEXUS-specific work is the host.
 - Engine settings NEXUS writes must match what Lichii is tested with (they do: first-run values).

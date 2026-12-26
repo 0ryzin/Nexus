@@ -43,6 +43,9 @@ private:
     std::vector<u64> ids_;
     std::string first_, last_, textures_;
     u32 count_ = 0;
+    double Took();       // ms the device worked on what came since the last look at it (0: it has no clock)
+    double ms_ = 0;      // of the draws in this line
+    u64 seen_ns_ = 0;
 };
 
 } // namespace nexus::gpu::vk

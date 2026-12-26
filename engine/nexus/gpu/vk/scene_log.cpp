@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <utility>
 
 namespace nexus::gpu::vk {
 
@@ -31,9 +32,11 @@ std::vector<std::string> SceneLog::Finish() {
 
 void SceneLog::Draw(const std::string& what, const std::vector<CachedSurface*>& targets, const std::string& textures) {
     Fresh();
+    const double ms = Took();
     std::vector<u64> ids;
     for (const CachedSurface* s : targets) ids.push_back(s->id);
     if (ids != ids_) EndPass();
+    ms_ += ms;
     if (!count_++) first_ = what;
     last_ = what;
     textures_ = textures;
@@ -43,18 +46,33 @@ void SceneLog::Draw(const std::string& what, const std::vector<CachedSurface*>& 
 
 void SceneLog::Other(const std::string& what) {
     Fresh();
+    const double ms = Took();
     EndPass();
-    Add(what);
+    char b[24];
+    std::snprintf(b, sizeof b, " %.2f ms", ms);
+    const size_t line = what.find_first_of(";\n"); // (behind what it is, before its textures)
+    Add(ms ? what.substr(0, line) + b + (line == std::string::npos ? "" : what.substr(line)) : what);
 }
 
 void SceneLog::EndPass() {
     if (!count_) return;
-    std::string line = std::to_string(count_) + "x " + first_ + (count_ > 1 ? " .. " + last_ : "") + textures_;
+    char b[24];
+    std::snprintf(b, sizeof b, " %.2f ms", ms_);
+    std::string line = std::to_string(count_) + "x " + first_ + (count_ > 1 ? " .. " + last_ : "") + (ms_ ? b : "") + textures_;
+    ms_ = 0;
     for (const CachedSurface* s : targets_) line += "\n    -> " + Look(*s);
     count_ = 0;
     targets_.clear();
     ids_.clear();
     Add(std::move(line));
+    seen_ns_ = dev_.busy_ns(); // (without the looking)
+}
+
+double SceneLog::Took() {
+    std::string why;
+    dev_.Flush(why);
+    const u64 now = dev_.busy_ns(), before = std::exchange(seen_ns_, now);
+    return before && now > before ? static_cast<double>(now - before) / 1e6 : 0;
 }
 
 std::string SceneLog::Look(const CachedSurface& s) {

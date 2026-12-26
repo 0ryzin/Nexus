@@ -587,6 +587,8 @@ With the picture read by the processor in every frame: 30.0 and 28.0 ms before, 
 | gpu wait % | how much of the time the renderer stood still for the graphics card. High: the card is the limit. Near 0: the processor is |
 | draws/frame, programs, pipelines, shaders ms | draws; shader programs translated and pipelines made while playing, and the time that took from the frames |
 | RAM, VRAM MiB | of NEXUS's process (without the page's own processes); VRAM where the driver tells (VK_EXT_memory_budget) |
+| game (of), driver, buffers, code | since test 21, MiB, parts of the RAM: the game's memory that is really in use (of what it has), what the graphics driver keeps of it, the renderer's own buffers, the recompiler's code. "game" is a look at one page in sixteen |
+| at the end | since test 21: for which reads the renderer waited most, and after which program |
 
 ## Loading in the independent engine (24 Dec 2026)
 
