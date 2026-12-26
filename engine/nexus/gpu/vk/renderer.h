@@ -70,6 +70,7 @@ public:
     // Why the renderer waited for the device: a synchronisation point, an engine's reads and writes, a change of mappings.
     struct Waits { std::atomic<u64> sync{0}, read{0}, write{0}, map{0}, report{0}; };
     const Waits& waits() const { return why_waited_; }
+    bool distrust_tables = false; // (tests: as if every table came out as one colour)
     std::string WaitedMostFor() const; // the most frequent reasons to wait before a read, for the performance log
     std::atomic<u64> spared{0};        // reads in place that would have waited
     void SetConcurrent(bool on) override { surfaces_.lock = &lock; surfaces_.concurrent = on; }
@@ -137,6 +138,10 @@ private:
     Tiler tiler_{dev_, view_};
     SceneLog scene_{dev_};
     std::map<u64, u32> tables_; // LogTable: how often each program's volumes were told
+    // A table of colours that came out as one colour is worked out on the processor (gpu/vk/table_run.h).
+    std::string MendTable(const DrawCall& d, const SurfaceSet& surf, AddressSpace& as);
+    std::map<u64, bool> table_right_;                        // by program: whether what the graphics card drew was a table
+    std::map<u64, std::vector<u8>> mended_;                  // by program and constants
     void LogTable(const DrawCall& d, const SurfaceSet& surf, const TextureSet& textures, AddressSpace& as);
     void LogDispatch(const ComputeCall& c, const std::vector<u32>& images, const std::string& textures, AddressSpace& as);
     SurfaceCache surfaces_;

@@ -88,7 +88,8 @@ struct CacheConfig {
 
 // Compiles a graphics program (stage, guest bytes: header then code). Exposed for the tools and
 // tests; the cache calls it on a miss.
-CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, DenormMode denorm);
+// `program`: the translated program, for the interpreter, before it is optimised.
+CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, DenormMode denorm, ir::Program* program = nullptr);
 // The registers whose values are outputs at exit (pixel shaders: colours, sample mask, depth).
 ir::LiveAtExit LiveOutputs(const ir::Program& p);
 

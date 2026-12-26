@@ -6,6 +6,7 @@
 // by either: that for a pitch-layout colour target SET_COLOR_TARGET_WIDTH holds the pitch in bytes
 // (NEXUS assumes it; docs/stage2/RENDERER.md lists it among the unconfirmed semantics).
 #include "gpu/vk/renderer.h"
+#include "gpu/vk/table_run.h"
 #include "gpu/vk/disk_cache.h"
 #include "gpu/vk/presenter.h"
 
@@ -523,6 +524,43 @@ void VulkanRenderer::LogTable(const DrawCall& d, const SurfaceSet& surf, const T
         }
     }
     scene_.Keep(std::move(line));
+}
+
+std::string VulkanRenderer::MendTable(const DrawCall& d, const SurfaceSet& surf, AddressSpace& as) {
+    const ColorSurface& c = surf.colors[0];
+    const bool colours = c.nv_format == 0xD1 || c.nv_format == 0xDF; // (others can be all zeros and right: looked into twice, for the report)
+    if (surf.colors.size() != 1 || !CanRunTable(d, c)) return {};
+    const u64 program = d.stages[5].program_address;
+    if (const auto it = table_right_.find(program); it != table_right_.end() && !distrust_tables && (it->second || !colours)) return {};
+    std::vector<u8> volume(c.bl.size());
+    if (!as.Read(c.address, volume.data(), volume.size())) return {};
+    if (!distrust_tables && !Uniform(c, volume)) { table_right_[program] = true; return {}; }
+    if (table_right_.size() < 256) table_right_[program] = false;
+    u64 key = program ^ (u64{c.width} << 16 | u64{c.nv_format} << 8 | c.bl.block_height_log2 << 4 | c.bl.block_depth_log2) * 0x9E3779B97F4A7C15ull;
+    for (u32 j : {1u, 5u})
+        for (u32 i = 0; i < 18; ++i) {
+            const ConstantBufferBinding& k = d.stages[j].cbufs[i];
+            if (!k.valid || !(d.stages[j].shader->cbufs_used >> i & 1)) continue;
+            for (u32 at = 0, v = 0; at + 4 <= std::min(k.size, d.stages[j].shader->cbuf_bytes[i]); at += 4) if (k.Read(as, at, &v, 4)) key = (key ^ v) * 0x100000001B3ull;
+        }
+    if (mended_.size() > 32) mended_.clear();
+    auto [it, fresh] = mended_.try_emplace(key);
+    const char* how = "worked out on the processor instead";
+    if (fresh) {
+        std::string told = "a volume of one colour at 0x" + Hex(static_cast<u32>(c.address >> 32)) + "_" + Hex(static_cast<u32>(c.address)) + ":";
+        std::vector<u8> own = volume;
+        const bool ran = RunTable(d, c, as, own, told);
+        if (ran && !Uniform(c, own)) it->second = std::move(own);
+        else if (colours && NeutralTable(c, volume)) {
+            it->second = std::move(volume);
+            told += "\n    a table that changes no colours is used";
+            how = "one that changes no colours is used instead";
+        }
+        scene_.Keep(std::move(told));
+    }
+    if (!colours || it->second.size() != c.bl.size()) return {};
+    if (!as.Write(c.address, it->second.data(), it->second.size())) return {};
+    return std::string("a table of colours came out of the graphics card as one colour: ") + how;
 }
 
 void VulkanRenderer::LogDispatch(const ComputeCall& c, const std::vector<u32>& images, const std::string& textures, AddressSpace& as) {
@@ -1645,6 +1683,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     }
     LogTable(d, surf, texset, as);
     cleanup();
+    if (!surf.colors.empty() && surf.colors[0].layers.volume)
+        if (std::string s = MendTable(d, surf, as); !s.empty()) notices.push_back(std::move(s));
     if (!scene_.on()) surfaces_.Trim();
     ++draws_;
     return {};

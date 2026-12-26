@@ -447,7 +447,7 @@ int main(int argc, char** argv) {
             return bad;
         };
         auto instanced = [&](Rig& r, u32 n) {
-            for (u32 k = 0; k < n; ++k) { r.Inc(0x1618, {4u | (k ? 1u << 26 : 0u)}); r.Inc(0xD74, {0}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0}); }
+            for (u32 k = 0; k < n; ++k) { r.Inc(0x1618, {5u | (k ? 1u << 26 : 0u)}); r.Inc(0xD74, {0}); r.Inc(0xD78, {4}); r.Inc(0x1614, {0}); }
         };
         auto rig = [&](Rig& r, u32 divisor) {
             r.Setup(colours, 1.0f);
@@ -471,7 +471,7 @@ int main(int argc, char** argv) {
             for (u32 k = 0; k < 3; ++k) {
                 r.Inc(0x0D6C, {0}); // SET_... a state written again with its value: nothing changes
                 if (k == 2) r.Inc(0x1A00, {0x1001}); // the third without green and blue (SET_CT_WRITE)
-                r.Inc(0x1618, {4u | (k ? 1u << 26 : 0u)}); r.Inc(0xD74, {0}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0});
+                r.Inc(0x1618, {5u | (k ? 1u << 26 : 0u)}); r.Inc(0xD74, {0}); r.Inc(0xD78, {4}); r.Inc(0x1614, {0});
             }
             CHECK(r.Submit(gap) && renderer.draws() == d0 + 3, "a change of state ends the run (%llu) %s", (unsigned long long)(renderer.draws() - d0), gap.c_str());
             CHECK(rgb_all(r, 0, 255, 0) == 0, "the third instance writes red only over the second's green");
@@ -1953,24 +1953,32 @@ int main(int argc, char** argv) {
         const auto vs = Bytes(vh, va), ps = Bytes(ph, pa);
         const float c[3][4] = {{0, 0, 0, 1}, {2, 0, 0, 1}, {0, 2, 0, 1}};
         r.Setup(c, 1.0f);
-        const float v[3][8] = {{-1, -1, 0.5f, 1, 0, 0, 0, 1}, {3, -1, 0.5f, 1, 2, 0, 0, 1}, {-1, 3, 0.5f, 1, 0, 2, 0, 1}};
+        const float v[4][8] = {{-1, -1, 0, 1, 0, 0, 0, 1}, {-1, 1, 0, 1, 0, 1, 0, 1}, {1, -1, 0, 1, 1, 0, 0, 1}, {1, 1, 0, 1, 1, 1, 0, 1}};
         r.Put(kVerts, v, sizeof v);
+        r.Inc(0x1F00, {u32((kVerts + sizeof v - 1) >> 32), u32(kVerts + sizeof v - 1)});
         r.Put(kRegion, vs.data(), vs.size());
         r.Put(kRegion + 0x400, ps.data(), ps.size());
         r.Inc(0x121C, {1});
         r.Inc(0x0800, {u32(kVolume >> 32), u32(kVolume), kSide, kSide, 0xD1, (depth_log2 << 8) | (1u << 16), kSide, 0, 0});
-        r.Inc(0x0A00, {Fb(kSide / 2.0f), Fb(kSide / 2.0f), Fb(1.0f), Fb(kSide / 2.0f), Fb(kSide / 2.0f), Fb(0.0f)});
+        r.Inc(0x0A00, {Fb(kSide / 2.0f), Fb(kSide / 2.0f), Fb(0.0f), Fb(kSide / 2.0f), Fb(kSide / 2.0f), Fb(0.0f)});
         r.Inc(0x0FF4, {kSide << 16, kSide << 16});
         r.Inc(0x15CC, {1u << 16});
-        for (u32 k = 0; k < kSide; ++k) { r.Inc(0x1618, {4u | (k ? 1u << 26 : 0u)}); r.Inc(0xD74, {0}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0}); }
+        for (u32 k = 0; k < kSide; ++k) { r.Inc(0x1618, {5u | (k ? 1u << 26 : 0u)}); r.Inc(0xD74, {0}); r.Inc(0xD78, {4}); r.Inc(0x1614, {0}); }
     };
-    if (dev->caps().vertex_layer) for (u32 depth_log2 = 0; depth_log2 < 6; ++depth_log2) {
+    if (dev->caps().vertex_layer) for (const bool distrust : {false, true}) for (u32 depth_log2 = 0; depth_log2 < 6; ++depth_log2) { // (the second time worked out by the interpreter)
         constexpr u32 kSide = 32;
+        renderer.distrust_tables = distrust;
+        struct Back { bool& b; ~Back() { b = false; } } back{renderer.distrust_tables};
         constexpr u64 kVolume = kGpu + 0x40000;
         Rig r(&renderer);
         draw_table(r, kVolume, depth_log2);
             CHECK(r.Submit(gap), "a table of colours: %s", gap.c_str());
-        if (!depth_log2) { // the report tells what was drawn: black first, white last
+        if (distrust) {
+            std::string said;
+            for (const std::string& l : renderer.scene().Finish()) said += l + "\n";
+            CHECK(said.find("texels differ, as they should") != std::string::npos, "a table worked out on the processor: %s", said.c_str());
+        }
+        if (!depth_log2 && !distrust) { // the report tells what was drawn: black first, white last
             std::string told;
             for (const std::string& l : renderer.scene().Finish()) told += l + "\n";
             CHECK(told.find("volume drawn at") != std::string::npos && told.find("32 x 32 x 32") != std::string::npos && told.find("stage 5") != std::string::npos, "what is told of a table: %s", told.c_str());
@@ -3972,7 +3980,7 @@ int main(int argc, char** argv) {
             r.Inc(0x0A00, {Fb(kSide / 2.0f), Fb(kSide / 2.0f), Fb(1.0f), Fb(kSide / 2.0f), Fb(kSide / 2.0f), Fb(0.0f)});
             r.Inc(0x0FF4, {kSide << 16, kSide << 16});
             r.Inc(0x15CC, {1u << 16}); // SET_RT_LAYER: the program chooses
-            for (u32 k = 0; k < kDepth3; ++k) { r.Inc(0x1618, {4u | (k ? 1u << 26 : 0u)}); r.Inc(0xD74, {0}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0}); }
+            for (u32 k = 0; k < kDepth3; ++k) { r.Inc(0x1618, {5u | (k ? 1u << 26 : 0u)}); r.Inc(0xD74, {0}); r.Inc(0xD78, {4}); r.Inc(0x1614, {0}); }
             CHECK(r.Submit(gap), "slices of a 3D target: %s", gap.c_str());
             const BlockLinear bl{kSide * 4, kSide, kDepth3, 1, depth_log2};
             std::vector<u8> mem(bl.size());

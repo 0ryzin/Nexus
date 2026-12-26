@@ -130,7 +130,7 @@ ir::LiveAtExit LiveOutputs(const ir::Program& p) {
     return live;
 }
 
-CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, DenormMode denorm) {
+CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, DenormMode denorm, ir::Program* program) {
     CompiledShader out;
     out.stage = stage;
     out.iface = iface;
@@ -206,6 +206,7 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
             }
         std::erase_if(p.inputs, [&](const auto& i) { return generic(i.first) && missing(i.first & 0xFFFF); });
     }
+    if (program) *program = p;
     ir::Optimize(p, LiveOutputs(p));
     SpirvResult r = EmitSpirv(p, stage, denorm, &iface);
     if (!r.error.empty()) { out.error = "SPIR-V: " + r.error; return out; }
