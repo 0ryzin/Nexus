@@ -686,4 +686,10 @@ are sent off at once, and copies of such data are left to the card. The log has 
 
 **AV1** (2 processors, 1920x1080, 8 bits): 14 to 15 ms a picture on one thread, 10 to 12 with helpers; ffmpeg's libdav1d about 5.5 on one thread.
 
+## Test build 23 on the user's PC (26 Dec 2026, the same computer)
+
+*Final Fantasy Resonance*: menu 25 to 26 pictures a second with stops (a picture 33.4 ms in the middle, which is the game's own pace), 6 to 7 waits each; world 7 to 9, 42 to 48 waits a picture, the card 30 to 36 ms. RAM 5,294 MiB at
+most (driver 1,488 because of programs taken to write anywhere). *Ocarina of Time*: 16.8 ms in the middle, 119 pictures over 50 ms, the slowest 6.2 s; 1,023 MiB read, for which threads waited 38 s. RAM 5,011 MiB.
+Changed for build 24, not measured with a game: see "What test build 23 showed". The zstd decoder unpacks about 540 MB/s here (reference library: 730).
+
 (For build 21's table: the parts overlap, the driver keeps the game's own memory.) New in the log since build 22: "images in the card's memory: used, filled; guest memory for programs: parts asked for late". No numbers with build 22 yet.

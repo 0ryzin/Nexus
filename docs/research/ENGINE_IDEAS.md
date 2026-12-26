@@ -21,6 +21,12 @@ specifications and measurements.
 Lichii's notes on the Switch 2's services stay the source for facts about interfaces (`LICHII.md`, `docs/stage2/`), with the
 commit for each.
 
+## What was compared for test build 24
+
+- **Registers of the 3D engine:** every one that Lichii's Vulkan path uses is used here too. The mask of attributes that a geometry program lets through (0x1240) was the last that was missing; with it the pass-through programs.
+- **Instructions of the Switch's shaders:** those that Lichii refuses (integer IMAD and IMUL, FCHK, SUATOM.CAS, some video instructions and more) are mostly translated here. What NEXUS still refuses is told by name in the report.
+- **Compared by lists of names and numbers only;** nothing was copied. What such lists do not show: flags inside headers and descriptors, which is where this one hid.
+
 ## What a real game showed (test build 22, Final Fantasy Resonance, RTX 4060)
 
 The graphics card was used to a fifth, and the thread that feeds it took about 75 ms for a picture of 320 draws. A model of

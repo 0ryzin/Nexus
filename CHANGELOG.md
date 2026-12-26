@@ -6,6 +6,10 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 
 ## Unreleased (after the 0.9.14 packages)
 
+- **3D textures that games draw slice by slice are drawn on NEXUS's own engine** (many games made with Unreal Engine; the blue world of *Final Fantasy Resonance*). Not yet tried again with the game.
+- **Films that a Switch 2 game enlarges with a neural network are shown**, stretched instead (*Ocarina of Time*'s black screen). Not yet tried again with the game.
+- **Compressed games no longer stop the picture while a file is unpacked**: that happens in the background.
+- **Fewer pictures copied back to memory**: more of the programs' pointers are understood.
 - **Films of Switch 2 games are shown on NEXUS's own engine**: NEXUS has its own AV1 decoder, written from the published specification, and plays VP9 and H.264 there too. Checked with test films; not yet seen with a game.
 - **Much less work for each picture on NEXUS's own engine**: looking for changed textures and memory costs about a third of what it did in a test that imitates a large game, and what programs read is kept in the graphics card's
   memory. Not yet measured with a game.

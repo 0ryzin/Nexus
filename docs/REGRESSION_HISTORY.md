@@ -1259,6 +1259,15 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 23 showed** (26 Dec 2026, 22:40). *Final Fantasy Resonance*, blue again in the world. **Cause found:** the 32 slices of its table of colours are drawn with a geometry program that lets its triangles
+  through (bit 24 of the first word of its header) and only names the slice. The engine took it for an ordinary one that emits nothing, so nothing was drawn, and the table held whatever the card's memory held before: coloured
+  noise in build 22, ff000000 now, which is blue in a table of ten bits. The same programs draw the volumes of light in the world. Fixed in `EmitSpirv` (`PassThrough`), tested with slices of a 3D target
+  (`test_vk_renderer`, "triangles let through"). Every game that draws into 3D textures this way had it.
+  Its speed: two programs whose pointers could not be traced were taken to write anywhere, so all pictures went back to memory before each, about 40 times a picture. **Causes:** an index from a constant buffer beside the pointer; a
+  pointer set under the condition that the access has too. `Tracer::Address` finds both (`test_shader_ops`).
+  *Ocarina of Time*, black: its film is decoded, then made larger by a neural network (matrix instructions, not there yet). The stand-in knew only the network of the game's own picture. `FilmStandIn` stretches the film; tested in
+  `test_vk_ampere`. Its stops: the game is a compressed NUP; reads of less than 64 KiB were done under the lock that all cores need, and could unpack a file of 64 MB first. Unpacking goes on in the background now
+  (`fs/unpack.cpp`), and only what is there already is read under the lock. **None of this has been tried with the games yet.**
 - **What test build 22 showed** (26 Dec 2026, 16:21). *Final Fantasy Resonance*: the blue is gone and the world is seen, but in extreme colours. The table of colours at 0x503790000 is not made by the graphics card as it should be;
   build 22 replaced it only when it was one single colour. Every such table is compared with the one the processor works out now, and the processor's is used, or one that changes nothing. **Why the card's differs is still not known**; it
   is not the pipelines made in the background (such draws wait). The report has the whole vertex stage of it.
