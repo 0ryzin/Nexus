@@ -191,6 +191,7 @@ void GuestMemoryView::ReleaseUnused() {
 }
 
 std::string GuestMemoryView::BuildTable(AddressSpace& as) {
+    const Work::Timer timer(Work::Tables);
     entries_.clear();
     const Capabilities& caps = dev_.caps();
     // pieces: the largest multiple of the allocation alignment the device allocates at once
@@ -340,6 +341,9 @@ std::string GlobalWindows::Add(const shader::CompiledShader& sh, const ConstantB
             if (bytes && bytes <= mbase + m->size - addr) r = {addr, bytes, write};
             else if (u32 size = 0; slot == 0 && off % 16 == 0 && u64{off} + 12 <= cb.size && as.Read(cb.address + off + 8, &size, 4) && size && u64{size} <= mbase + m->size - addr)
                 r = {addr, size, write};
+            r.sized = !r.rows;
+            r.base = {slot, off};
+            r.shader = &sh;
             reach_.push_back(r);
             continue;
         }

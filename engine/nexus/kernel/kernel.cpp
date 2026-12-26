@@ -120,6 +120,7 @@ void Kernel::ReadSlowly(Process& p, Thread& t, SlowRead r) {
                         const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
                         read_stats_.bytes += size;
                         read_stats_.ns += ns;
+                        Work::Did(Work::Files, ns, size);
                         read_stats_.worst_ns = std::max<u64>(read_stats_.worst_ns, ns);
                         Wake(*thread, result::Success, -1, false); // (the reply is there already)
                     }

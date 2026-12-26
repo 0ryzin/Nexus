@@ -133,8 +133,17 @@ public:
     // at a 16-byte slot of constant buffer 0 is taken as a storage buffer's descriptor { address, size }
     // (deko3d and NVN keep them there): its size bounds it; other pointers reach their whole mapping.
     // `rows`: such a whole mapping (InPlaceWrites::Add).
-    struct Reach { u64 address = 0, size = 0; bool write = false, rows = false; u64 at = 0; }; // (at: where the pointer of `rows` points)
+    struct Reach {
+        u64 address = 0, size = 0;
+        bool write = false, rows = false;
+        u64 at = 0;                        // where the pointer of `rows` points
+        std::pair<u32, u32> base{~0u, 0};  // of `shader`: the pointer (CompiledShader::global_bases)
+        const shader::CompiledShader* shader = nullptr;
+        bool sized = false;                // `address` and `size` are the buffer's own
+        u64 device = 0;                    // it is in the graphics card's memory for this operation, there (not in place)
+    };
     const std::vector<Reach>& reach() const { return reach_; }
+    std::vector<Reach>& reach() { return reach_; }
     bool reach_all() const { return reach_all_; }
     bool anywhere_in_rows() const { return !image_anywhere_; } // no storage image can be behind such a pointer
     bool writes_anywhere() const { return notify_all_; } // a store that was not traced

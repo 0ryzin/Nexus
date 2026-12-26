@@ -412,7 +412,8 @@ std::string VulkanRenderer::BeforeInPlace(const GlobalWindows& gw, AddressSpace&
         if (std::string e = surfaces_.FlushPlace({}, &as, gw.anywhere_in_rows()); !e.empty()) return e;
     } else if (surfaces_.any_dirty()) {
         for (const GlobalWindows::Reach& r : gw.reach())
-            if (std::string e = surfaces_.FlushPlace(as.Resolve(r.address, r.size), &as, r.rows); !e.empty()) return e;
+            if (r.device) continue;
+            else if (std::string e = surfaces_.FlushPlace(as.Resolve(r.address, r.size), &as, r.rows); !e.empty()) return e;
     }
     return {};
 }
@@ -456,7 +457,14 @@ const VulkanRenderer::InPlaceUse* VulkanRenderer::InPlaceUses::Over(const Addres
     return nullptr;
 }
 bool VulkanRenderer::ReadInPlace(AddressSpace& as, u64 address, u64 size, VkBuffer& buffer, VkDeviceSize& offset) {
-    if (!size || !batch_in_place_ || !dev_.busy() || !view_.available()) return false;
+    if (!size) return false;
+    if (const CachedSurface* m = surfaces_.NewestMirror(as, address, size)) { // programs wrote it, into the graphics card's memory
+        buffer = m->mirror.buffer;
+        offset = m->mirror.offset + (address - m->address);
+        ++spared;
+        return true;
+    }
+    if (!batch_in_place_ || !dev_.busy() || !view_.available()) return false;
     const AddressSpace::Place at = as.Resolve(address, size);
     if (!at) return false;
     const u64 done = dev_.completed();
@@ -490,9 +498,54 @@ bool VulkanRenderer::InTheWay(const AddressSpace& as, u64 gpu_addr, u64 size, Ki
     return u != nullptr;
 }
 
-std::string VulkanRenderer::MirrorImages(const std::vector<ImageRecordsOf>& of, AddressSpace& as) {
+void VulkanRenderer::ChooseBuffers(GlobalWindows& gw, AddressSpace& as, std::vector<GlobalWindows::Reach*>& out) {
+    if (!gw.in_place() || !dev_.caps().direct_images || gw.reach_all()) return; // (a pointer that can point into any of them)
+    ++buffer_turn_;
+    // Small ones that programs write share their pages with other things, for which the processor would wait. Very large ones that
+    // are filled anew all the time, and read at some places only, are better read where they are.
+    constexpr u64 kWritten = u64{32} << 10, kRead = u64{4} << 10, kMost = u64{64} << 20;
+    std::vector<GlobalWindows::Reach*> rest;
+    for (GlobalWindows::Reach& r : gw.reach()) {
+        bool good = r.sized && r.size >= (r.write ? kWritten : kRead) && r.size <= kMost && as.Resolve(r.address, r.size);
+        if (good)
+            if (const auto it = buffer_uses_.find({r.address, r.size}); it != buffer_uses_.end()) good = it->second.not_before <= buffer_turn_;
+        (good ? out : rest).push_back(&r);
+    }
+    // what is reached in place as well stays there, if one of the two writes
+    for (bool again = true; again;) {
+        again = false;
+        for (size_t k = 0; k < out.size(); ++k)
+            if (std::any_of(rest.begin(), rest.end(), [&](const GlobalWindows::Reach* q) { return (q->write || out[k]->write) && q->address < out[k]->address + out[k]->size && out[k]->address < q->address + q->size; })) {
+                rest.push_back(out[k]);
+                out.erase(out.begin() + static_cast<std::ptrdiff_t>(k--));
+                again = true;
+            }
+    }
+}
+
+void VulkanRenderer::FillHints(const shader::CompiledShader& sh, const GlobalWindows& gw, std::vector<u32>& words) const {
+    const size_t from = sh.images.size() * shader::ir::kImageWords;
+    words.resize(from + sh.global_hints.size() * shader::kHintWords);
+    for (size_t k = 0; k < sh.global_hints.size(); ++k) {
+        u32* const w = &words[from + k * shader::kHintWords];
+        std::memset(w, 0, shader::kHintWords * 4);
+        for (const GlobalWindows::Reach& r : gw.reach()) {
+            if (r.shader != &sh || r.base != sh.global_hints[k]) continue;
+            const u64 to = r.device ? r.device : gw.in_place() ? view_.Find(r.address, r.size) : 0;
+            if (!to) break; // (not in one piece: the program looks in the table)
+            w[0] = static_cast<u32>(r.address);
+            w[1] = static_cast<u32>(r.address >> 32);
+            w[2] = static_cast<u32>(std::min<u64>(r.size, ~u32{0}));
+            w[4] = static_cast<u32>(to);
+            w[5] = static_cast<u32>(to >> 32);
+            break;
+        }
+    }
+}
+
+std::string VulkanRenderer::MirrorImages(const std::vector<ImageRecordsOf>& of, AddressSpace& as, GlobalWindows& gw) {
     written_mirrors_.clear();
-    struct Use { u64 address, size; bool write; u32* record; };
+    struct Use { u64 address, size; bool write; u32* record; GlobalWindows::Reach* buffer = nullptr; };
     std::vector<Use> uses;
     for (const ImageRecordsOf& o : of)
         for (u32 k : o.shader->global_images) {
@@ -508,6 +561,12 @@ std::string VulkanRenderer::MirrorImages(const std::vector<ImageRecordsOf>& of, 
             }
             uses.push_back({u64{w[ImgAddrLo]} | u64{w[ImgAddrHi]} << 32, (size + 15) & ~u64{15}, o.shader->global_images_written.count(k) != 0, w});
         }
+    std::vector<GlobalWindows::Reach*> buffers;
+    ChooseBuffers(gw, as, buffers);
+    for (GlobalWindows::Reach* b : buffers) {
+        const u64 whole = (b->size + 15) & ~u64{15};
+        uses.push_back({b->address, as.Resolve(b->address, whole) ? whole : b->size, b->write, nullptr, b});
+    }
     if (uses.empty()) return {};
     std::sort(uses.begin(), uses.end(), [](const Use& a, const Use& b) { return a.address < b.address; });
     for (size_t k = 0; k < uses.size();) {
@@ -516,9 +575,27 @@ std::string VulkanRenderer::MirrorImages(const std::vector<ImageRecordsOf>& of, 
         size_t n = k + 1;
         for (; n < uses.size() && uses[n].address < end; ++n) { end = std::max(end, uses[n].address + uses[n].size); write |= uses[n].write; }
         CachedSurface* m = nullptr;
-        if (std::string e = surfaces_.Mirror(as, uses[k].address, end - uses[k].address, m); !e.empty()) return e;
+        const bool only_buffers = std::all_of(uses.begin() + static_cast<std::ptrdiff_t>(k), uses.begin() + static_cast<std::ptrdiff_t>(n), [](const Use& u) { return u.buffer != nullptr; });
+        const u64 fills = surfaces_.mirror_uploads;
+        if (std::string e = surfaces_.Mirror(as, uses[k].address, end - uses[k].address, m, only_buffers); !e.empty()) {
+            if (!only_buffers) return e;
+            k = n; // (no room: in place)
+            continue;
+        }
+        const bool filled = surfaces_.mirror_uploads != fills;
         for (; k < n; ++k) {
             const u64 to = m->mirror.address + (uses[k].address - m->address);
+            if (GlobalWindows::Reach* const b = uses[k].buffer) {
+                b->device = to;
+                m->buffer = true;
+                if (buffer_uses_.size() > 8192) buffer_uses_.clear();
+                BufferUse& u = buffer_uses_[{b->address, b->size}];
+                ++u.uses;
+                u.fills += filled;
+                if (u.fills >= 4 && u.fills * 2 > u.uses && b->size > (u64{256} << 10)) u = {0, 0, buffer_turn_ + 20000};
+                if (u.uses >= 1000) u.uses /= 2, u.fills /= 2;
+                continue;
+            }
             uses[k].record[shader::ir::ImgAddrLo] = static_cast<u32>(to);
             uses[k].record[shader::ir::ImgAddrHi] = static_cast<u32>(to >> 32);
         }
@@ -551,6 +628,7 @@ void VulkanRenderer::AfterInPlace(const GlobalWindows& gw, const AddressSpace& a
     if (gw.writes_anywhere()) surfaces_.in_place.Add({}, gw.anywhere_in_rows());
     if (gw.reach_all()) NoteInPlace({}, gw.writes_anywhere());
     for (const GlobalWindows::Reach& r : gw.reach()) {
+        if (r.device) continue;
         const AddressSpace::Place at = as.Resolve(r.address, r.size);
         if (r.write) surfaces_.in_place.Add(at, r.rows);
         NoteInPlace(at, r.write);
@@ -812,7 +890,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         for (u32 j : slots) {
             const shader::CompiledShader& sh = *d.stages[j].shader;
             StageResources r;
-            r.uniform_buffers = static_cast<u32>(std::popcount(sh.cbufs_used)) + !sh.images.empty();
+            r.uniform_buffers = static_cast<u32>(std::popcount(sh.cbufs_used)) + sh.Records();
             r.storage_buffers = sh.uses_global ? 1 : 0;
             r.textures = static_cast<u32>(sh.textures.size() - sh.iface.texture_absent.size());
             if (std::string e = CheckStageResources(kStageName[j], r, caps.limits); !e.empty()) return "renderer: " + e;
@@ -1438,12 +1516,12 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     std::vector<ImageBlock> images;
     for (u32 j : slots) {
         const shader::CompiledShader& sh = *d.stages[j].shader;
-        if (sh.images.empty()) continue;
+        if (!sh.Records()) continue;
         ImageBlock b;
         b.binding = sh.iface.image_binding;
         b.stage = VkStage(d.stages[j].stage);
-        if (std::string e = ImageRecords(sh, d.regs, d.stages[j].cbufs.data(), as, b.words, notices); !e.empty()) return "renderer: " + e;
-        if (!sh.iface.direct_images) if (std::string e = gw.AddImages(sh, b.words, as); !e.empty()) return "renderer: " + e;
+        if (!sh.images.empty()) if (std::string e = ImageRecords(sh, d.regs, d.stages[j].cbufs.data(), as, b.words, notices); !e.empty()) return "renderer: " + e;
+        if (!sh.images.empty() && !sh.iface.direct_images) if (std::string e = gw.AddImages(sh, b.words, as); !e.empty()) return "renderer: " + e;
         images.push_back(std::move(b));
     }
     const bool global_writes = gw.writes();
@@ -1496,7 +1574,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // A piece of the scene may be missing for a moment while its pipeline is made: such draws come again in the next
     // picture. All others wait: what covers a target, what is drawn once (with no depth test, or depth alone: a shadow
     // that is kept), and what leaves something behind in memory.
-    const bool scenery = depth_test && !g.blend.empty() && d.vertex_count > 6 && !global_writes && images.empty() && !((reg(0x0744) & 1) && d.feedback_offset);
+    const bool scenery = depth_test && !g.blend.empty() && d.vertex_count > 6 && !global_writes && std::all_of(slots.begin(), slots.end(), [&](u32 j) { return d.stages[j].shader->images.empty(); }) && !((reg(0x0744) & 1) && d.feedback_offset);
     bool later = false;
     const Pipeline* const made = pipelines_.Graphics(g, programs, why_pipe, scenery ? &later : nullptr);
     if (later) { ++left_out_; return {}; }
@@ -1520,12 +1598,12 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     auto failr = [&](const char* what, VkResult r) { return fail(std::string(what) + " failed: " + ResultName(r)); };
 
     written_mirrors_.clear();
-    if (!images.empty()) {
+    if (!images.empty() || !gbindings.empty()) {
         std::vector<ImageRecordsOf> direct;
         size_t k = 0;
-        for (u32 j : slots) if (const shader::CompiledShader& sh = *d.stages[j].shader; !sh.images.empty()) { if (sh.iface.direct_images) direct.push_back({&sh, &images[k].words}); ++k; }
+        for (u32 j : slots) if (const shader::CompiledShader& sh = *d.stages[j].shader; sh.Records()) { if (sh.iface.direct_images && !sh.images.empty()) direct.push_back({&sh, &images[k].words}); ++k; }
         reading_ = "storage images";
-        if (std::string e = MirrorImages(direct, as); !e.empty()) return fail(e);
+        if (std::string e = MirrorImages(direct, as, gw); !e.empty()) return fail(e);
     }
     reading_ = "targets";
     if (std::string e = surf.Acquire(as, pipe.render_pass); !e.empty()) return fail(e);
@@ -1593,8 +1671,6 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     }
     std::vector<VkDescriptorImageInfo> image_infos;
     texset.AddWrites(set, image_infos, writes);
-    for (ImageBlock& b : images)
-        if (!b.Write(dev_, set, writes, why)) return fail(why);
     // the global memory table (layout in gpu/vk/global_memory.h)
     VkDescriptorBufferInfo table_info{};
     if (!gbindings.empty()) {
@@ -1603,6 +1679,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         }
         if (std::string e = gw.Create(as); !e.empty()) return fail(e);
         if (gw.in_place() && !view_.left_out.empty()) notices.push_back(view_.left_out);
+        size_t k = 0;
+        for (u32 j : slots) if (const shader::CompiledShader& sh = *d.stages[j].shader; sh.Records()) { if (!sh.global_hints.empty()) FillHints(sh, gw, images[k].words); ++k; }
         table_info = gw.table();
         for (auto [binding, stage] : gbindings) {
             (void)stage;
@@ -1615,6 +1693,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             writes.push_back(w);
         }
     }
+    for (ImageBlock& b : images)
+        if (!b.Write(dev_, set, writes, why)) return fail(why);
     if (!writes.empty()) f.vkUpdateDescriptorSets(device, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
 
     // ---- transform feedback: buffers of this draw's own, holding the guest's bytes, copied back after it ----
@@ -2044,7 +2124,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
         shape.shared_bytes = sh.iface.compute_shared_bytes;
         if (std::string e = CheckComputeShape(shape, caps.limits); !e.empty()) return "renderer: " + e;
         StageResources res;
-        res.uniform_buffers = static_cast<u32>(std::popcount(sh.cbufs_used & 0xFFu)) + !sh.images.empty();
+        res.uniform_buffers = static_cast<u32>(std::popcount(sh.cbufs_used & 0xFFu)) + sh.Records();
         res.storage_buffers = sh.uses_global ? 1 : 0;
         res.textures = static_cast<u32>(sh.textures.size() - sh.iface.texture_absent.size());
         if (std::string e = CheckStageResources("compute program", res, caps.limits); !e.empty()) return "renderer: " + e;
@@ -2088,18 +2168,21 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     constants.in_place = [&](u64 address, u64 size, VkBuffer& b, VkDeviceSize& at) { return ReadInPlace(as, address, size, b, at); };
     if (std::string e = constants.Read(dev_, as, notices); !e.empty()) return fail(e);
     reading_ = "textures";
+    surfaces_.BeginOperation();
+    written_mirrors_.clear();
+    if ((sh.iface.direct_images && !sh.images.empty()) || sh.uses_global) {
+        reading_ = "storage images";
+        std::vector<ImageRecordsOf> direct;
+        if (sh.iface.direct_images && !sh.images.empty()) direct.push_back({&sh, &images.words});
+        if (std::string e = MirrorImages(direct, as, gw); !e.empty()) return fail(e);
+        reading_ = "textures";
+    }
     if (gw.in_place() && !gw.empty()) { // shaders reach guest memory directly, past the access hook
         if (std::string e = BeforeInPlace(gw, as); !e.empty()) return fail(e);
     }
     if (std::string e = gw.Create(as); !e.empty()) return fail(e);
     if (gw.in_place() && !view_.left_out.empty()) notices.push_back(view_.left_out);
-    surfaces_.BeginOperation();
-    written_mirrors_.clear();
-    if (sh.iface.direct_images && !sh.images.empty()) {
-        reading_ = "storage images";
-        if (std::string e = MirrorImages({{&sh, &images.words}}, as); !e.empty()) return fail(e);
-        reading_ = "textures";
-    }
+    if (!sh.global_hints.empty()) FillHints(sh, gw, images.words);
     if (std::string e = texset.Create(as, samplers_); !e.empty()) return fail(e);
     notices.insert(notices.end(), texset.notices.begin(), texset.notices.end());
     VkDescriptorSet set;
@@ -2128,7 +2211,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     }
     std::vector<VkDescriptorImageInfo> image_infos;
     texset.AddWrites(set, image_infos, writes);
-    if (!sh.images.empty() && !images.Write(dev_, set, writes, why)) return fail(why);
+    if (sh.Records() && !images.Write(dev_, set, writes, why)) return fail(why);
     if (!writes.empty()) f.vkUpdateDescriptorSets(device, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
     std::string record_error;
     const bool ok = dev_.Record([&](VkCommandBuffer cmd) {

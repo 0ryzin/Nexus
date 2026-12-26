@@ -481,6 +481,7 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
         }
         if (sources.empty() && !known && !t.device_address) {
             if (at || !pieces.empty()) surfaces_->Stamp(as, p.header.address, l.total_bytes, stamp);
+            const Work::Timer timer(Work::Textures, l.total_bytes);
             t.guest.resize(l.total_bytes);
             if (!as.ReadZeros(p.header.address, t.guest.data(), t.guest.size())) notices.push_back(kUnmapped);
         }

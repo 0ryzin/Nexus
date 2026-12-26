@@ -46,6 +46,11 @@ func TestHUDSegments(t *testing.T) {
 			t.Errorf("%d: %+v want %+v", i, got[i], want[i])
 		}
 	}
+	own := 2048.0
+	s.RAMOwnMB = &own
+	if g := perfSegments(s, []string{"ram"}); len(g) != 1 || g[0].Value != "2.0" || g[0].Unit != "GB (PC 6.0 / 16)" {
+		t.Errorf("NEXUS's own memory beside the computer's: %+v", g)
+	}
 	// a temperature that cannot be measured is shown as N/A on its own, never invented
 	if g := perfSegments(PerfSample{CPU: &cpu}, []string{"cpu", "cputemp"}); len(g) != 2 || g[1].Value != "N/A" || g[1].Label != "CPU" {
 		t.Fatalf("%+v", g)

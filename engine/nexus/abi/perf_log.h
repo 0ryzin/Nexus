@@ -11,7 +11,9 @@
 #include <vector>
 
 #include "common/host_stats.h"
+#include "common/thread_sampler.h"
 #include "common/types.h"
+#include "common/work.h"
 
 namespace nexus::abi {
 
@@ -43,6 +45,11 @@ public:
 private:
     using clock = std::chrono::steady_clock;
     void Write(const Counters& now, double seconds);
+    static std::string Made(const Work::All& of, double frames); // what was done, for each of so many frames
+    struct Slow { double at = 0, ms = 0; Work::All work{}; };
+    std::vector<Slow> slowest_;          // of the frames, with what was done in each
+    Work::All work_before_{}, work_first_{};
+    std::unique_ptr<ThreadSampler> sampler_; // of the graphics thread
     std::vector<std::pair<std::string, double>> threads_before_;
     std::mutex m_;
     std::vector<float> frames_, all_;

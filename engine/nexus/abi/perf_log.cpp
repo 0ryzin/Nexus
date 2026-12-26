@@ -41,11 +41,34 @@ std::string PerfLog::Open(const std::string& path, const std::string& head) {
     begin_ = line_ = last_ = clock::now();
     host_before_ = HostStats::Now();
     first_memory_ = host_before_.memory;
+    work_before_ = work_first_ = Work::Now();
+    sampler_ = std::make_unique<ThreadSampler>("graphics");
     return "";
 }
 void PerfLog::Frame(double ms) {
     std::lock_guard<std::mutex> l(m_);
     frames_.push_back(static_cast<float>(ms));
+    Slow s{std::chrono::duration<double>(clock::now() - begin_).count(), ms, Work::Now()};
+    const Work::All now = s.work;
+    for (unsigned k = 0; k < Work::kKinds; ++k) { s.work[k].times -= work_before_[k].times; s.work[k].ns -= work_before_[k].ns; s.work[k].bytes -= work_before_[k].bytes; }
+    work_before_ = now;
+    constexpr size_t kKept = 24;
+    if (ms > 60 && (slowest_.size() < kKept || ms > slowest_.back().ms)) {
+        slowest_.insert(std::upper_bound(slowest_.begin(), slowest_.end(), ms, [](double x, const Slow& o) { return x > o.ms; }), s);
+        if (slowest_.size() > kKept) slowest_.pop_back();
+    }
+}
+std::string PerfLog::Made(const Work::All& of, double frames) {
+    std::string s;
+    for (unsigned k = 0; k < Work::kKinds; ++k) {
+        if (!of[k].times) continue;
+        char b[120];
+        int n = std::snprintf(b, sizeof b, "%s%s %.3g", s.empty() ? "" : "; ", Work::Name(k), static_cast<double>(of[k].times) / frames);
+        if (of[k].ns) n += std::snprintf(b + n, sizeof b - static_cast<size_t>(n), ", %.2f ms", Ms(of[k].ns) / frames);
+        if (of[k].bytes) std::snprintf(b + n, sizeof b - static_cast<size_t>(n), ", %.2f MiB", static_cast<double>(of[k].bytes) / kMiB / frames);
+        s += b;
+    }
+    return s;
 }
 void PerfLog::Paused() { last_ = clock::now(); }
 void PerfLog::Tick(const Counters& now, bool running) {
@@ -105,6 +128,15 @@ void PerfLog::Close() {
                  static_cast<unsigned long long>(latest_.programs), Ms(latest_.program_ns), static_cast<unsigned long long>(latest_.pipelines), Ms(latest_.pipeline_ns), Ms(latest_.pipeline_worst_ns), static_cast<unsigned long long>(latest_.left_out), static_cast<double>(latest_.read_bytes) / kMiB, Ms(latest_.read_ns), Ms(latest_.read_worst_ns),
                  static_cast<double>(first_memory_) / kMiB, static_cast<double>(most_memory_) / kMiB, static_cast<double>(most_video_) / kMiB);
     if (!waits.empty()) std::fprintf(file_, "%s\n", waits.c_str());
+    if (!all_.empty()) {
+        Work::All w = Work::Now();
+        for (unsigned k = 0; k < Work::kKinds; ++k) { w[k].times -= work_first_[k].times; w[k].ns -= work_first_[k].ns; w[k].bytes -= work_first_[k].bytes; }
+        std::fprintf(file_, "\nin a frame, on average: %s\n", Made(w, static_cast<double>(all_.size())).c_str());
+    }
+    if (!slowest_.empty()) std::fprintf(file_, "the slowest frames, and what was done in each (some of it at the same time, by other threads):\n");
+    for (const Slow& s : slowest_) std::fprintf(file_, "    %7.1f s: %7.1f ms: %s\n", s.at, s.ms, Made(s.work, 1).c_str());
+    if (sampler_) std::fprintf(file_, "%s\n", sampler_->List(60).c_str());
+    sampler_.reset();
     std::fclose(file_);
     file_ = nullptr;
 }

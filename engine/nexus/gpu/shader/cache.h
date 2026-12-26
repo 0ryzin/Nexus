@@ -62,6 +62,8 @@ struct CompiledShader {
     std::vector<ir::HandleExpr> handle_exprs; // of texture and image handles with ir::kHandleExpr
     std::array<u32, kVaryingWords> generic_inputs{}, generic_outputs{}; // components read and written (StageInterface::missing_inputs)
     std::vector<u32> global_images;  // the image uses whose memory is accessed
+    std::vector<std::pair<u32, u32>> global_hints; // SpirvResult::global_hints
+    bool Records() const { return !images.empty() || !global_hints.empty(); } // it reads StageInterface::image_binding
     std::string global_unresolved;
     bool global_writes = false;
     std::set<std::pair<u32, u32>> global_written; // of global_bases: the ones stored through

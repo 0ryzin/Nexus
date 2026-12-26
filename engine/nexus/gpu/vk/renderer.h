@@ -120,7 +120,14 @@ private:
     // Storage images in the graphics card's memory (SurfaceCache::Mirror): their records get its addresses. For all programs
     // of an operation at once, since images can overlap.
     struct ImageRecordsOf { const shader::CompiledShader* shader; std::vector<u32>* words; };
-    std::string MirrorImages(const std::vector<ImageRecordsOf>& of, AddressSpace& as);
+    std::string MirrorImages(const std::vector<ImageRecordsOf>& of, AddressSpace& as, GlobalWindows& gw);
+    // The same for buffers of a known size that programs read or write by pointers (GlobalWindows::Reach): which ones it is worth for,
+    // and the records that tell each program where its buffers are (SpirvResult::global_hints).
+    void ChooseBuffers(GlobalWindows& gw, AddressSpace& as, std::vector<GlobalWindows::Reach*>& out);
+    void FillHints(const shader::CompiledShader& sh, const GlobalWindows& gw, std::vector<u32>& words) const;
+    struct BufferUse { u32 uses = 0, fills = 0; u64 not_before = 0; };
+    std::map<std::pair<u64, u64>, BufferUse> buffer_uses_; // by address and size
+    u64 buffer_turn_ = 0;
     std::vector<CachedSurface*> written_mirrors_; // by this operation
     void WroteMirrors();
     std::vector<AddressSpace::Place> read_in_place_; // of this operation; noted once it is recorded

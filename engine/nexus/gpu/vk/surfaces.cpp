@@ -622,7 +622,7 @@ std::string SurfaceCache::FlushPlace(const AddressSpace::Place& p, AddressSpace*
     if (dirty_.empty() || flushing_) return {};
     if (!MaybeDirty(p)) return {};
     std::vector<CachedSurface*> list = DirtyOver(p);
-    if (rows) std::erase_if(list, [](const CachedSurface* s) { return s->is_depth || !s->color.pitch; });
+    if (rows) std::erase_if(list, [](const CachedSurface* s) { return !s->buffer && (s->is_depth || !s->color.pitch); });
     if (as && tiler)
         if (std::string e = WriteInPlace(*as, list); !e.empty()) return e;
     return WriteBack(list);
@@ -734,8 +734,10 @@ void SurfaceCache::BeforeHeldAccess(const u8* host, u64 size) {
 
 std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
     if (list.empty()) return {};
+    Work::Timer timer(Work::BackToMemory);
     VkDeviceSize bytes = 0;
     for (CachedSurface* s : list) {
+        timer.bytes += s->bytes;
         s->staging_offset = bytes;
         bytes += s->raw ? (s->bytes + 15) & ~u64{15} : PackedBytes(*s);
     }
@@ -850,7 +852,7 @@ void SurfaceCache::DropMirror(CachedSurface* s) {
     std::erase_if(mirrors_, [s](const auto& m) { return m.get() == s; });
 }
 
-std::string SurfaceCache::Mirror(AddressSpace& as, u64 address, u64 size, CachedSurface*& out) {
+std::string SurfaceCache::Mirror(AddressSpace& as, u64 address, u64 size, CachedSurface*& out, bool by_device) {
     out = nullptr;
     ++mirrored;
     for (const auto& m : mirrors_)
@@ -880,16 +882,18 @@ std::string SurfaceCache::Mirror(AddressSpace& as, u64 address, u64 size, Cached
     }
     CachedSurface& s = *out;
     s.last_use = serial_;
+    s.buffer |= by_device;
     if (s.dirty) return {};
     s.place = as.Resolve(s.address, s.bytes);
     if (s.known && s.place && DirtyOver(s.place).empty() && Unchanged(as, s.address, s.bytes, s.place, s.stamp)) return {};
     // its bytes: on the device where it has just written them, else through the host
     ++mirror_uploads;
+    Work::Did(Work::Buffers, 0, s.bytes);
     VkBuffer from = VK_NULL_HANDLE;
     VkDeviceSize at = 0;
     Device::Buffer staging;
     std::string why;
-    const bool near = s.place && (in_place.Near(s.place) || !DirtyOver(s.place).empty());
+    const bool near = s.place && (by_device || in_place.Near(s.place) || !DirtyOver(s.place).empty());
     if (near) if (std::string e = FlushPlace(s.place, &as); !e.empty()) return e;
     const bool there = near && tiler && tiler->Buffer(as, s.address, s.bytes, from, at);
     Stamp(as, s.address, s.bytes, s.stamp); // first: a write from now on makes it look again

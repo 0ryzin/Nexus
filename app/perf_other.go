@@ -55,5 +55,12 @@ func (s *sysSampler) fill(p *PerfSample) {
 			p.RAMMB, p.RAMUsedMB = fptr(total), fptr(total-avail)
 		}
 	}
+	if data, err := os.ReadFile("/proc/self/statm"); err == nil {
+		if fs := strings.Fields(string(data)); len(fs) > 1 {
+			if pages, err := strconv.ParseFloat(fs[1], 64); err == nil {
+				p.RAMOwnMB = fptr(pages * float64(os.Getpagesize()) / (1 << 20))
+			}
+		}
+	}
 	sysfsSample(p, "/sys")
 }

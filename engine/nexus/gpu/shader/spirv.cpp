@@ -162,6 +162,7 @@ public:
         DeclareCbufs();
         DeclareTextures();
         DeclareImages();
+        r.global_hints = hints_;
         for (auto [handle, b] : p_.textures)
             if (b.shadow && !iface_.texture_compare.count(handle) && !iface_.texture_absent.count(handle) && iface_.texture_kind.count(handle) && iface_.texture_kind.at(handle) != AttrType::Float) {
                 r.error = "depth-compare sampling of an integer texture";
@@ -194,7 +195,6 @@ public:
         pc_var_ = m.Id();
         m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), pc_var_, ScFunction});
         if (p_.uses_global) {
-            window_of_ = GroupGlobalAccesses(p_, 8, &untraced_);
             u32 n = 0;
             for (auto [access, w] : window_of_) n = std::max(n, w + 1);
             for (u32 k = 0; k < n; ++k) {
@@ -260,7 +260,16 @@ public:
             m.Put(b, OpStore, {local_var_, z});
         }
         m.Put(b, OpStore, {pc_var_, m.ConstU(0)});
-        for (const Window& w : windows_) for (u32 var : {w.base, w.size, w.host}) m.Put(b, OpStore, {var, Const64(0)});
+        for (size_t k = 0; k < windows_.size(); ++k) {
+            const Window& w = windows_[k];
+            if (k >= hints_.size() || hints_[k].first == ~0u) { for (u32 var : {w.base, w.size, w.host}) m.Put(b, OpStore, {var, Const64(0)}); continue; }
+            const u32 at = static_cast<u32>(p_.images.size()) * ir::kImageWords + static_cast<u32>(k) * kHintWords, u64t = m.U64();
+            const auto word = [&](u32 n) { return Op(OpUConvert, u64t, {ImageWord(0, at + n)}); };
+            const auto pair = [&](u32 n) { return Op(OpBitwiseOr, u64t, {word(n), Op(OpShiftLeftLogical, u64t, {word(n + 1), m.ConstU(32)})}); };
+            m.Put(b, OpStore, {w.base, pair(0)});
+            m.Put(b, OpStore, {w.size, word(2)});
+            m.Put(b, OpStore, {w.host, pair(4)});
+        }
         if (turns_) {
             m.Put(b, OpStore, {turns_, m.ConstU(0)});
         }
@@ -782,9 +791,11 @@ public:
 
     // ---- storage images: their records ------------------------------------------------------------
     void DeclareImages() {
-        if (p_.images.empty()) return;
+        if (p_.uses_global) window_of_ = GroupGlobalAccesses(p_, 8, &untraced_, &hints_);
+        if (!iface_.direct_images || stage_ == SpirvStage::TestCompute || std::all_of(hints_.begin(), hints_.end(), [](const auto& b) { return b.first == ~0u; })) hints_.clear();
+        if (p_.images.empty() && hints_.empty()) return;
         Module& m = m_;
-        const u32 arr = m.Array(m.Vec(m.U32(), 4), static_cast<u32>(p_.images.size()) * ir::kImageWords / 4), st = m.Struct({arr}, 0x3000);
+        const u32 arr = m.Array(m.Vec(m.U32(), 4), static_cast<u32>(p_.images.size()) * ir::kImageWords / 4 + static_cast<u32>(hints_.size()) * kHintWords / 4), st = m.Struct({arr}, 0x3000);
         m.Put(m.decorations, OpDecorate, {arr, DecArrayStride, 16});
         m.Put(m.decorations, OpDecorate, {st, DecBlock});
         m.Put(m.decorations, OpMemberDecorate, {st, 0, DecOffset, 0});
@@ -1530,6 +1541,7 @@ private:
     u32 global_table_ = 0, translate_fn_ = 0, image_var_ = 0;
     struct Window { u32 base = 0, size = 0, host = 0; }; // variables: the range of the table a group of accesses was in last
     std::vector<Window> windows_;
+    std::vector<std::pair<u32, u32>> hints_; // SpirvResult::global_hints
     std::map<u32, u32> window_of_;
     std::set<u32> untraced_; // accesses through pointers whose origin is not known
     std::vector<std::pair<u32, u32>> mirror_; // outputs written again for transform feedback: address, variable

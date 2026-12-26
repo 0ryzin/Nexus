@@ -142,7 +142,7 @@ std::string Pipelines::Make(const GraphicsState* s, const std::vector<ShaderPtr>
         for (u32 r = 0; r < sh.textures.size(); ++r)
             if (!sh.iface.texture_absent.count(sh.textures[r].first))
                 lb.push_back({sh.iface.texture_binding_base + r, sh.iface.texture_buffer.count(sh.textures[r].first) ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, stage, nullptr});
-        if (!sh.images.empty()) lb.push_back({sh.iface.image_binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, stage, nullptr});
+        if (sh.Records()) lb.push_back({sh.iface.image_binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, stage, nullptr});
         if (sh.uses_global) lb.push_back({sh.iface.global_table_binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stage, nullptr});
     }
     VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};

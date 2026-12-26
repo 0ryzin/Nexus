@@ -12,6 +12,7 @@
 #include <memory>
 #include <vector>
 
+#include "common/work.h"
 #include "common/host_alloc.h"
 #include "common/host_atomic.h"
 #include "common/types.h"
@@ -111,6 +112,7 @@ public:
     }
     void Leave() { seen_.store(kOutside, std::memory_order_release); }
     static void WaitForAll(u64 epoch) {
+        const Work::Timer t(Work::CoreWaits);
         std::lock_guard<std::mutex> g(Lock());
         for (const GuestCore* c : All())
             for (unsigned n = 0; c->seen_.load() < epoch; ++n) if (n > 64) std::this_thread::yield();

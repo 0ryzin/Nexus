@@ -121,6 +121,7 @@ u64 AddressSpace::Map(std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u64 siz
 }
 
 void AddressSpace::MapsChanged(u64 at, u64 size) {
+    Work::Did(Work::Maps, 0, size);
     const u64 g = NextMapGeneration();
     changes_.Add(g, at, size);
     generation_ = g;

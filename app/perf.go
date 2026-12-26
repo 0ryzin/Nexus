@@ -22,21 +22,22 @@ import (
 
 type PerfSample struct {
 	At         int64         `json:"at"`
-	Engine     string        `json:"engine,omitempty"` // INDEPENDENT or PRODUCTION while a game runs: a reading belongs to one of the two
-	FPS        *float64      `json:"fps"`              // presented frames per second (nil: no game)
-	FrameMs    *float64      `json:"frameMs"`          // average frame time over the last second
-	CPU        *float64      `json:"cpu"`              // % of all cores
-	CPUTemp    *float64      `json:"cpuTemp"`          // °C
-	GPU        *float64      `json:"gpu"`              // % (3D engine, busiest adapter)
-	GPUTemp    *float64      `json:"gpuTemp"`          // °C
-	VRAMUsedMB *float64      `json:"vramUsedMb"`       // dedicated GPU memory in use
-	VRAMMB     *float64      `json:"vramMb"`           // dedicated GPU memory size
-	RAMUsedMB  *float64      `json:"ramUsedMb"`        // system memory in use
-	RAMMB      *float64      `json:"ramMb"`            // installed system memory
-	RAMSpeed   *float64      `json:"ramSpeedMts"`      // configured memory speed, MT/s
-	CPUMHz     *float64      `json:"cpuMhz,omitempty"` // current processor clock (average of the cores)
-	GPUMHz     *float64      `json:"gpuMhz,omitempty"` // current graphics clock
-	PowerW     *float64      `json:"powerW,omitempty"` // processor package / APU power (Steam Deck: the whole APU)
+	Engine     string        `json:"engine,omitempty"`   // INDEPENDENT or PRODUCTION while a game runs: a reading belongs to one of the two
+	FPS        *float64      `json:"fps"`                // presented frames per second (nil: no game)
+	FrameMs    *float64      `json:"frameMs"`            // average frame time over the last second
+	CPU        *float64      `json:"cpu"`                // % of all cores
+	CPUTemp    *float64      `json:"cpuTemp"`            // °C
+	GPU        *float64      `json:"gpu"`                // % (3D engine, busiest adapter)
+	GPUTemp    *float64      `json:"gpuTemp"`            // °C
+	VRAMUsedMB *float64      `json:"vramUsedMb"`         // dedicated GPU memory in use
+	VRAMMB     *float64      `json:"vramMb"`             // dedicated GPU memory size
+	RAMUsedMB  *float64      `json:"ramUsedMb"`          // system memory in use
+	RAMMB      *float64      `json:"ramMb"`              // installed system memory
+	RAMOwnMB   *float64      `json:"ramOwnMb,omitempty"` // of the memory in use: NEXUS's own, the running game included
+	RAMSpeed   *float64      `json:"ramSpeedMts"`        // configured memory speed, MT/s
+	CPUMHz     *float64      `json:"cpuMhz,omitempty"`   // current processor clock (average of the cores)
+	GPUMHz     *float64      `json:"gpuMhz,omitempty"`   // current graphics clock
+	PowerW     *float64      `json:"powerW,omitempty"`   // processor package / APU power (Steam Deck: the whole APU)
 	BatteryPct *float64      `json:"batteryPct,omitempty"`
 	BatteryW   *float64      `json:"batteryW,omitempty"` // battery draw (discharging) or charge rate
 	Charging   bool          `json:"charging,omitempty"`
@@ -262,6 +263,9 @@ func formatPerf(s PerfSample, metrics []string, sep string) string {
 			v := na
 			if s.RAMUsedMB != nil && s.RAMMB != nil {
 				v = fmt.Sprintf("%.1f / %.0f GB", *s.RAMUsedMB/1024, *s.RAMMB/1024)
+				if s.RAMOwnMB != nil { // (what other programs use is not the game's)
+					v = fmt.Sprintf("%.1f GB (PC %s)", *s.RAMOwnMB/1024, v)
+				}
 			}
 			parts = append(parts, "RAM "+v)
 		case "ramspeed":
@@ -357,6 +361,9 @@ func perfSegments(s PerfSample, metrics []string) []PerfSeg {
 			v, u := "N/A", ""
 			if s.RAMUsedMB != nil && s.RAMMB != nil {
 				v, u = fmt.Sprintf("%.1f", *s.RAMUsedMB/1024), fmt.Sprintf("/ %.0f GB", *s.RAMMB/1024)
+				if s.RAMOwnMB != nil {
+					v, u = fmt.Sprintf("%.1f", *s.RAMOwnMB/1024), fmt.Sprintf("GB (PC %.1f / %.0f)", *s.RAMUsedMB/1024, *s.RAMMB/1024)
+				}
 			}
 			out = append(out, PerfSeg{Kind: "mem", Label: "RAM", Value: v, Unit: u})
 		case "ramspeed":

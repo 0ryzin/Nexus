@@ -266,6 +266,7 @@ bool AddressSpace::RangeOk(u64 addr, u64 size) const {
 }
 
 void AddressSpace::MapsChanged(u64 addr, u64 size) {
+    Work::Did(Work::Maps, 0, size);
     const u64 g = NextMapGeneration();
     changes_.Add(g, addr, size); // (first: who sees the new generation finds what it stands for)
     generation_.store(g, std::memory_order_release);

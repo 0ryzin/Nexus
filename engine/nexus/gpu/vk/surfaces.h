@@ -165,6 +165,7 @@ struct CachedSurface {
     u64 device_address = 0;  // the upload comes from guest memory in place (Tiler::Address)
     // A mirror (SurfaceCache::Mirror) has no image: `mirror` holds the bytes of guest memory as they lie there.
     bool raw = false;
+    bool buffer = false; // it was used as a buffer: pointers of unknown reach can go there as well (InPlaceWrites::Add, `rows`)
     DevicePool::Piece mirror;
     VkDeviceSize staging_offset = 0, stencil_offset = 0;
 };
@@ -188,7 +189,8 @@ public:
     // Guest memory [address, address + size) that programs use as storage images, in the graphics card's own memory, in the guest's
     // layout: reading and writing it across the bus takes tens of times as long. It holds the newest bytes afterwards.
     // Like a render target it is dirty once a program wrote it (WroteMirror), and goes back when somebody looks at that memory.
-    std::string Mirror(AddressSpace& as, u64 address, u64 size, CachedSurface*& out);
+    // `by_device`: the device copies what is in guest memory, whoever wrote it (it could as well have used it there).
+    std::string Mirror(AddressSpace& as, u64 address, u64 size, CachedSurface*& out, bool by_device = false);
     void WroteMirror(CachedSurface* s);
     // The mirror that alone has the newest bytes of a piece of guest memory, or null: they are in guest memory, or in an image.
     CachedSurface* NewestMirror(const AddressSpace& as, u64 address, u64 size) const;

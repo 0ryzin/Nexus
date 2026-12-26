@@ -20,6 +20,7 @@ var (
 	procPdhGetFormattedArray    = pdh.NewProc("PdhGetFormattedCounterArrayW")
 	procGetSystemTimes          = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetSystemTimes")
 	procGlobalMemoryStatusExPer = windows.NewLazySystemDLL("kernel32.dll").NewProc("GlobalMemoryStatusEx")
+	procProcessMemoryInfo       = windows.NewLazySystemDLL("kernel32.dll").NewProc("K32GetProcessMemoryInfo")
 	procGetSystemFirmwareTable  = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetSystemFirmwareTable")
 )
 
@@ -27,6 +28,16 @@ const (
 	pdhFmtDouble = 0x00000200
 	pdhMoreData  = 0x800007D2
 )
+
+// PROCESS_MEMORY_COUNTERS
+type processMemoryCounters struct {
+	Size                                             uint32
+	PageFaultCount                                   uint32
+	PeakWorkingSetSize, WorkingSetSize               uintptr
+	QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage     uintptr
+	QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUse uintptr
+	PagefileUsage, PeakPagefileUsage                 uintptr
+}
 
 type sysSampler struct {
 	once                sync.Once
@@ -146,6 +157,11 @@ func (s *sysSampler) fill(p *PerfSample) {
 	if r, _, _ := procGlobalMemoryStatusExPer.Call(uintptr(unsafe.Pointer(&ms))); r != 0 {
 		p.RAMMB = fptr(float64(ms.TotalPhys) / (1 << 20))
 		p.RAMUsedMB = fptr(float64(ms.TotalPhys-ms.AvailPhys) / (1 << 20))
+	}
+	var pm processMemoryCounters
+	pm.Size = uint32(unsafe.Sizeof(pm))
+	if r, _, _ := procProcessMemoryInfo.Call(uintptr(windows.CurrentProcess()), uintptr(unsafe.Pointer(&pm)), uintptr(pm.Size)); r != 0 {
+		p.RAMOwnMB = fptr(float64(pm.WorkingSetSize) / (1 << 20))
 	}
 	if s.ramSpeed > 0 {
 		p.RAMSpeed = fptr(s.ramSpeed)

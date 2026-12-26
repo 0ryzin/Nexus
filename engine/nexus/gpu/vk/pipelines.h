@@ -17,6 +17,7 @@
 #include <thread>
 #include <vector>
 
+#include "common/work.h"
 #include "gpu/shader/cache.h"
 #include "gpu/vk/device.h"
 
@@ -128,6 +129,7 @@ private:
         const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - from).count());
         made_ += count;
         made_ns_ += ns;
+        Work::Did(Work::Pipelines, ns);
         worst_ns_ = std::max(worst_ns_.load(), ns);
     }
     std::atomic<size_t> made_{0}; // (read by the session's thread)

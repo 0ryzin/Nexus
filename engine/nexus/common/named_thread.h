@@ -46,6 +46,14 @@ public:
         return out;
     }
 
+#ifdef _WIN32
+    // Calls f with the handle of the thread of that name, if there is one; it stays while f runs.
+    template <typename F> static void With(const std::string& name, F&& f) {
+        std::lock_guard<std::mutex> g(Lock());
+        for (const NamedThread* t : All()) if (t->name_ == name) { f(t->thread_); return; }
+    }
+#endif
+
 private:
     double Seconds() const {
 #ifdef _WIN32

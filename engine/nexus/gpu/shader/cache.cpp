@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // NEXUS shader cache (see cache.h). Original NEXUS code.
+#include "common/work.h"
 #include "gpu/shader/cache.h"
 #include "shader_version.h"
 #include "gpu/shader/ampere.h"
@@ -211,6 +212,7 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
     if (program) *program = p;
     ir::Optimize(p, LiveOutputs(p));
     SpirvResult r = EmitSpirv(p, stage, denorm, &iface);
+    out.global_hints = r.global_hints;
     if (!r.error.empty()) { out.error = "SPIR-V: " + r.error; return out; }
     if (std::string e = CheckSpirvStructure(r.words); !e.empty()) { out.error = "SPIR-V structure: " + e; return out; }
     out.spirv = std::move(r.words);
@@ -383,7 +385,9 @@ std::shared_ptr<const CompiledShader> ShaderCache::Find(SpirvStage stage, const 
     const u64 key = compiled->cache_key = Key(config_, stage, guest, iface);
     NoteFlatInputs(*compiled);
     std::lock_guard<std::mutex> l(lock_);
-    stats_.compile_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
+    const u64 took = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
+    stats_.compile_ns += took;
+    Work::Did(Work::Programs, took);
     entries_.emplace(key, compiled);
     quick_.emplace(quick, compiled);
     return compiled;
@@ -474,6 +478,8 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
                   u32{e->uses_lanes} << 6 | u32{e->uses_shuffle} << 7 | u32{e->uses_quad} << 8 | u32{e->uses_float64} << 9);
             x.U32(static_cast<u32>(e->global_bases.size()));
             for (auto [slot, off] : e->global_bases) { x.U32(slot); x.U32(off); }
+            x.U32(static_cast<u32>(e->global_hints.size()));
+            for (auto [slot, off] : e->global_hints) { x.U32(slot); x.U32(off); }
             x.Str(e->global_unresolved);
             x.U32(u32{e->global_writes} | u32{e->global_stores_anywhere} << 1);
             for (const auto& b : e->global_bases) x.U32(static_cast<u32>(e->global_written.count(b)));
@@ -675,6 +681,9 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         const u32 nb = x.U32();
         if (!x.ok || nb > 4096) { stopped = "bad entry " + std::to_string(k); break; }
         for (u32 i = 0; i < nb; ++i) { const u32 slot = x.U32(); e->global_bases.push_back({slot, x.U32()}); }
+        const u32 hints = x.U32();
+        if (!x.ok || hints > 64) { stopped = "bad entry " + std::to_string(k); break; }
+        for (u32 i = 0; i < hints; ++i) { const u32 slot = x.U32(); e->global_hints.push_back({slot, x.U32()}); }
         e->global_unresolved = x.Str(1 << 12);
         const u32 stores = x.U32();
         e->global_writes = stores & 1;

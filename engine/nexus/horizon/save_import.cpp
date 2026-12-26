@@ -106,7 +106,8 @@ std::string ImportSave(const HostConfig& cfg, u64 app, const u64 uid[2], u8 type
     std::string kept;
     if (HasFiles(dir / "committed") || HasFiles(dir / "previous")) {
         const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-        const stdfs::path aside = root / "set aside" / PathOf(leaf + "_" + std::to_string(now));
+        stdfs::path aside = root / "set aside" / PathOf(leaf + "_" + std::to_string(now));
+        for (int n = 2; stdfs::exists(aside, ec); ++n) aside = root / "set aside" / PathOf(leaf + "_" + std::to_string(now) + "_" + std::to_string(n)); // (two in one millisecond)
         stdfs::create_directories(aside, ec);
         for (const char* part : {"committed", "previous"}) {
             if (!stdfs::exists(dir / part, ec)) continue;

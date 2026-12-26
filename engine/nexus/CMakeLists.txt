@@ -23,7 +23,7 @@ add_library(nexus_cpu STATIC cpu/a64_decode.cpp cpu/a64_decode_simd.cpp cpu/a64_
 target_include_directories(nexus_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_cpu PRIVATE ${NEXUS_WARNINGS})
 
-add_library(nexus_memory STATIC memory/address_space.cpp common/host_stats.cpp)
+add_library(nexus_memory STATIC memory/address_space.cpp common/host_stats.cpp common/thread_sampler.cpp)
 target_include_directories(nexus_memory PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(nexus_memory PRIVATE ${NEXUS_WARNINGS})
 find_package(Threads REQUIRED)

@@ -1866,6 +1866,116 @@ int main(int argc, char** argv) {
                     ms(t0, t1) / 50, ms(t1, t2) / 20, (unsigned long long)(renderer.draws() - d0), px);
     }
 
+    { // 21b: buffers that programs reach by pointers with sizes: large ones are kept in the graphics card's memory (VulkanRenderer::
+      // ChooseBuffers), small ones and unknown ones are used in place. Random launches over parts of three buffers, writes by the
+      // processor and by the copy engine between them, everything compared with what a plain model says.
+        using shader_programs::Ldc;
+        using shader_programs::Top;
+        auto R = [](u32 top, u32 rd, u32 ra, u32 rb) { return Top(top) | rd | (u64{ra} << 8) | (u64{rb} << 20) | (u64{7} << 16); };
+        auto mem = [](u32 top, u32 r, u32 ra) { return Top(top) | r | (u64{ra} << 8) | (u64{7} << 16) | (u64{1} << 45); };
+        shader_asm::Asm a; // word n of c0[0x10] = word n of c0[0] + c0[0x20]; n = tid.x + 64 ctaid.x
+        a.Emit(Top(0xf0c8) | 0 | (u64{0x21} << 20) | (u64{7} << 16));
+        a.Emit(Top(0xf0c8) | 1 | (u64{0x25} << 20) | (u64{7} << 16));
+        a.Emit(R(0x5c18, 0, 1, 0) | (u64{6} << 39));    // ISCADD r0 = (r1 << 6) + r0
+        a.Emit(R(0x5c18, 2, 0, 0xFF) | (u64{2} << 39)); // r2 = r0 << 2
+        a.Emit(Ldc(4, 0, 0)); a.Emit(Ldc(5, 0, 4)); a.Emit(Ldc(6, 0, 0x10)); a.Emit(Ldc(7, 0, 0x14)); a.Emit(Ldc(8, 0, 0x20));
+        a.Emit(R(0x5c10, 4, 4, 2)); a.Emit(R(0x5c10, 6, 6, 2));
+        a.Emit(mem(0xeed4, 9, 4));
+        a.Emit(R(0x5c10, 9, 9, 8));
+        a.Emit(mem(0xeedc, 9, 6));
+        a.Exit();
+        const auto words = a.Finish();
+        constexpr u64 kSpace = kGpu + 0x20000, kQmds = kGpu + 0xF0000;
+        constexpr u32 kWords = 0x18000; // 384 KiB: three buffers of 128
+        for (const u32 seed : {2u, 7u, 11u}) {
+        std::mt19937 rnd(seed);
+        const u64 mirrored = renderer.surface_cache().mirrored;
+        Rig r(&renderer);
+        r.Setup(colours, 1.0f);
+        r.Put(kRegion + 0x800, words.data(), words.size() * 8);
+        std::vector<u32> model(kWords);
+        for (u32& w : model) w = rnd();
+        r.Put(kSpace, model.data(), model.size() * 4);
+        r.IncSub(1, 0x000, {0xB1C0});
+        r.IncSub(1, 0x1608, {u32(kRegion >> 32), u32(kRegion)});
+        bool good = true;
+        for (u32 round = 0; round < 60 && good; ++round) {
+            const u32 n = 1 + rnd() % 6;
+            for (u32 k = 0; k < n; ++k) {
+                if (rnd() % 4 == 0) { // inline to memory
+                    const u32 at = rnd() % kWords, v = rnd();
+                    const u64 to = kSpace + u64{at} * 4;
+                    r.Inc(0x0180, {4, 1, u32(to >> 32), u32(to), 4});
+                    r.Inc(0x01B0, {1});
+                    r.Inc(0x01B4, {v});
+                    model[at] = v;
+                    continue;
+                }
+                static constexpr u32 kGroups[5] = {4, 16, 64, 256, 512}; // 1 KiB .. 128 KiB
+                const u32 groups = kGroups[rnd() % 5], count = groups * 64, from = rnd() % 3 * 0x8000 + rnd() % (0x8000 / count) * count, slot = round % 2 * 8 + k;
+                u32 to = rnd() % 3 * 0x8000 + rnd() % (0x8000 / count) * count;
+                if (from == to) to = (to + 0x8000) % kWords; // (else: which thread is first?)
+                const bool sizes = rnd() % 5 != 0;
+                const u32 add = rnd(), c[9] = {u32(kSpace + from * 4), u32((kSpace + from * 4) >> 32), sizes ? count * 4 : 0, 0, u32(kSpace + to * 4), u32((kSpace + to * 4) >> 32), sizes ? count * 4 : 0, 0, add};
+                const u64 q = kQmds + slot * 0x200;
+                r.Put(q + 0x100, c, sizeof c);
+                u32 qmd[64] = {};
+                auto set = [&qmd](u32 hi, u32 lo, u32 v) { for (u32 b = lo; b <= hi; ++b) { const u32 bit = (v >> (b - lo)) & 1u; qmd[b / 32] = (qmd[b / 32] & ~(1u << (b % 32))) | (bit << (b % 32)); } };
+                set(583, 580, 1); set(579, 576, 7); set(287, 256, 0x800);
+                set(415, 384, groups); set(431, 416, 1); set(447, 432, 1); set(607, 592, 64); set(623, 608, 1); set(639, 624, 1);
+                set(640, 640, 1); set(959, 928, u32(q + 0x100)); set(967, 960, u32((q + 0x100) >> 32)); set(991, 975, 0x100);
+                r.Put(q, qmd, sizeof qmd);
+                r.IncSub(1, 0x02B4, {u32(q >> 8)});
+                r.IncSub(1, 0x02BC, {3});
+                for (u32 i = 0; i < count; ++i) model[to + i] = model[from + i] + add;
+            }
+            CHECK(r.Submit(gap), "buffers, round %u: %s", round, gap.c_str());
+            for (u32 k = 0; k < 4; ++k) { // the processor looks at some places, and writes at some
+                const u32 at = rnd() % (kWords - 64);
+                u32 got[64];
+                r.Get(kSpace + u64{at} * 4, got, sizeof got);
+                good &= std::memcmp(got, &model[at], sizeof got) == 0;
+                if (k & 1) { for (u32 i = 0; i < 16; ++i) model[at + i] = rnd(); r.Put(kSpace + u64{at} * 4, &model[at], 64); }
+            }
+            CHECK(good, "buffers, round %u: something else is in memory", round);
+        }
+        std::vector<u32> all(kWords);
+        r.Get(kSpace, all.data(), all.size() * 4);
+        CHECK(all == model, "buffers: something else is in memory at the end");
+        if (dev->caps().host_import && dev->caps().direct_images) CHECK(renderer.surface_cache().mirrored > mirrored + 20, "buffers in the card's memory: %llu", (unsigned long long)(renderer.surface_cache().mirrored - mirrored));
+        // vertices that a program put into such a buffer: drawn from there, without waiting
+        std::vector<u8> v(96);
+        r.Get(kVerts, v.data(), v.size());
+        r.Put(kSpace, v.data(), v.size());
+        const u32 c[9] = {u32(kSpace), u32(kSpace >> 32), 0x10000, 0, u32(kSpace + 0x20000), u32(kSpace >> 32), 0x10000, 0, 0};
+        r.Put(kQmds + 0x100, c, sizeof c);
+        u32 grid[1];
+        r.Get(kQmds + 48, grid, 4); // (the grid's x is at bit 384)
+        grid[0] = 256;
+        r.Put(kQmds + 48, grid, 4);
+        r.Target(0xD5, true, kW * 4);
+        r.IncSub(1, 0x02B4, {u32(kQmds >> 8)});
+        r.IncSub(1, 0x02BC, {3});
+        const u64 from = kSpace + 0x20000;
+        r.Inc(0x1C04, {u32(from >> 32), u32(from)});
+        r.Inc(0x1F00, {u32((from + 95) >> 32), u32(from + 95)});
+        r.Draw();
+        const u64 waits = renderer.waits().read;
+        CHECK(r.Submit(gap), "vertices from a buffer: %s", gap.c_str());
+        const u64 waited = renderer.waits().read - waits;
+        std::vector<u8> px(kW * kH * 4);
+        r.Get(kTarget, px.data(), px.size());
+        int bad = 0;
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) {
+                float e[3];
+                Expected(colours, x, y, e);
+                for (int k = 0; k < 3; ++k) bad += std::fabs(float(px[(y * kW + x) * 4 + static_cast<u32>(k)]) / 255 - e[k]) > 0.03f;
+            }
+        CHECK(bad == 0, "vertices from a buffer in the card's memory: %d components differ", bad);
+        if (dev->caps().host_import && dev->caps().vertex_formats) CHECK(waited == 0, "vertices from a buffer: %llu waits", (unsigned long long)waited);
+        }
+    }
     { // 21: a compute launch (MAXWELL_COMPUTE_B, QMD 01_07): 64 threads load in[i] through a base pointer in
         const u64 dispatches0 = renderer.dispatches();
       // constant buffer 0, store it to shared memory, wait at BAR.SYNC, and write their neighbour's word
