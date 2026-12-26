@@ -93,6 +93,9 @@ private:
     std::map<std::vector<u64>, Entry> entries_;
 };
 
+// Seven texels of a volume, as they are in memory, for a report.
+std::string TextureTexels(AddressSpace& as, u64 address, const BlockLinear& bl, u32 texel_bytes, u32 depth);
+
 class TextureSet {
 public:
     // With a cache, images come from it and stay there (see TextureCache); without, they are made
@@ -116,6 +119,7 @@ public:
     // Descriptor writes into `set`; `infos` must stay alive until the writes are made.
     void AddWrites(VkDescriptorSet set, std::vector<VkDescriptorImageInfo>& infos, std::vector<VkWriteDescriptorSet>& writes) const;
     void Destroy();
+    std::string Volumes(AddressSpace& as) const; // some texels, as they are in memory, of the volumes among them
     std::string Describe() const; // for SceneLog: where they are, their formats and sizes
     void Recorded(); // after the operation: buffers that its programs read in place are noted
     bool uploads() const; // RecordUpload has something to record

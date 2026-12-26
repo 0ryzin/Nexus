@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 
 namespace nexus::gpu::vk {
 
@@ -13,11 +14,18 @@ void SceneLog::Add(std::string s) {
     if (lines_.size() < kMost) lines_.push_back(std::move(s));
 }
 
+void SceneLog::Keep(std::string s) {
+    std::lock_guard<std::mutex> g(lock_);
+    if (kept_count_++ < 60) kept_.push_back(std::move(s));
+}
+
 std::vector<std::string> SceneLog::Finish() {
     on_ = false;
     std::lock_guard<std::mutex> g(lock_);
     std::vector<std::string> out;
-    out.swap(lines_);
+    out.swap(kept_);
+    out.insert(out.end(), std::make_move_iterator(lines_.begin()), std::make_move_iterator(lines_.end()));
+    lines_.clear();
     return out;
 }
 

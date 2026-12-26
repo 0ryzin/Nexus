@@ -1205,6 +1205,7 @@ private:
         case 0x32: return Hmul2();
         case 0x33: return Hset2(false);
         case 0x34: return Hset2(true);
+        case 0x3B: case 0x3C: return Unsupported("a matrix instruction, not translated yet"); // LDSM, HMMA: Compute::NetworkStandIn looks for these words
         case 0x3E: return F2fp();
         case 0x40: return Hmnmx2();
         case 0x45: return I2fp();

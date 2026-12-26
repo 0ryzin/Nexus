@@ -52,6 +52,7 @@ public:
     std::string Draw(const DrawCall& draw, AddressSpace& as) override;
     std::string Clear(const ClearCall& clear, AddressSpace& as) override;
     bool Blit(const BlitCall& blit, AddressSpace& as, std::string& why) override;
+    bool LatestPicture(AddressSpace& as, BlitSurface& b, u64 other_than) override { return surfaces_.Latest(as, b, other_than); }
     u64 blits() const { return blits_; }
     std::string Dispatch(const ComputeCall& call, AddressSpace& as) override;
     bool HalvesDepth() const override { return !dev_.caps().depth_clip_control; }
@@ -118,6 +119,8 @@ private:
     GuestMemoryView view_;
     Tiler tiler_{dev_, view_};
     SceneLog scene_{dev_};
+    std::map<u64, u32> tables_; // LogTable: how often each program's volumes were told
+    void LogTable(const DrawCall& d, const SurfaceSet& surf, const TextureSet& textures, AddressSpace& as);
     void LogDispatch(const ComputeCall& c, const std::vector<u32>& images, const std::string& textures, AddressSpace& as);
     SurfaceCache surfaces_;
     MaskedClear masked_clear_;

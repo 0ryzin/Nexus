@@ -528,6 +528,7 @@ std::string SurfaceCache::Framebuffer(VkRenderPass pass, const std::vector<Cache
 
 void SurfaceCache::MarkDirty(CachedSurface* s) {
     ++s->writes;
+    s->written_at = ++written_;
     if (s->dirty) return;
     s->dirty = true;
     dirty_.push_back(s);
@@ -570,6 +571,23 @@ CachedSurface* SurfaceCache::FindDirty(const AddressSpace& as, const BlitSurface
         return s;
     }
     return nullptr;
+}
+
+bool SurfaceCache::Latest(const AddressSpace& as, BlitSurface& b, u64 other_than) const {
+    const CachedSurface* best = nullptr;
+    for (const auto& [key, s] : surfaces_) {
+        if (s->is_depth || s->as_id != as.id() || s->address == other_than || !s->written_at || s->color.nv_format != b.format || s->width != b.width || s->height != b.height ||
+            s->layers.count != 1 || s->cell.samples() > 1) continue;
+        if (!best || s->written_at > best->written_at) best = s.get();
+    }
+    if (!best) return false;
+    const ColorSurface& c = best->color;
+    b.address = best->address;
+    b.bpp = c.bpp;
+    b.pitch = c.pitch;
+    b.pitch_bytes = c.pitch_bytes;
+    b.bl = c.bl;
+    return true;
 }
 
 std::string SurfaceCache::Flush(AddressSpace& as, u64 lo, u64 hi) {

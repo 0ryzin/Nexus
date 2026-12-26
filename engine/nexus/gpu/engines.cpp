@@ -1362,6 +1362,59 @@ private:
         const char* name = MethodNameOf(Class(), m);
         return c.Gap(std::string("compute method ") + name + " (" + Hex(m) + ")");
     }
+    // A frame's picture through a neural network (anti-aliasing and scaling in one): its passes use the matrix units, which NEXUS
+    // does not have yet. The last pass is the one that names two pictures in its constants, what goes in and what comes out; the
+    // rest of the frame shows the second. NEXUS puts the game's own finished picture there (what was drawn last with the size
+    // of what goes in), stretched where the sizes differ, and says so. The handles' places and which picture that is: facts from
+    // the Lichii engine (docs/research/LICHII.md).
+    bool NetworkStandIn(const ComputeCall& call, const shader::StageInterface& iface, Ctx& c) {
+        const ConstantBufferBinding& k = call.cbufs[0];
+        const u64 pool = (u64{regs_[0x1574 / 4] & 0xFF} << 32) | regs_[0x1578 / 4];
+        const auto picture = [&](u32 at, TextureHeader& h) {
+            u32 handle = 0, w[8];
+            if (!k.valid || at + 4 > k.size || !k.Read(c.as, at, &handle, 4) || (handle & 0xFFFFF) > (regs_[0x157C / 4] & 0x3FFFFF)) return false;
+            if (!c.as.Read(pool + u64{handle & 0xFFFFF} * 32, w, 32)) return false;
+            h = DecodeTic(w);
+            return h.address && h.version == TicVersion::BlockLinear && (h.type == TicType::D2 || h.type == TicType::D2NoMipmap) && !h.block_width_log2 && !h.multi_sample_count;
+        };
+        for (const u32 at : {0xC0u, 0x90u}) {
+            TextureHeader in, out;
+            if (!picture(at, in) || !picture(at + 0x10, out)) continue;
+            constexpr u32 kFloats11 = 0x21, kSharedExponent = 0x20; // BF10GF11RF11, E5B9G9R9 (another way to read the same memory)
+            if (out.components != kFloats11 || (in.components != kFloats11 && in.components != kSharedExponent)) continue;
+            const auto covers = [&](u32 n, u32 i) { const u64 all = u64{call.grid[i]} * iface.compute_block[i]; return all >= n && all < u64{n} + iface.compute_block[i]; };
+            if (!covers(out.width, 0) || !covers(out.height, 1)) continue;
+            BlitSurface from;
+            from.format = 0xE0;
+            from.width = in.width;
+            from.height = in.height;
+            const bool finished = c.gpu.renderer->LatestPicture(c.as, from, out.address);
+            if (!finished) {
+                from.address = in.address;
+                from.bl = BlockLinear{in.width * 4, in.height, 1, in.block_height_log2, in.block_depth_log2};
+            }
+            // through the 2D engine: on the device where the picture is there, and with its filter
+            const std::unique_ptr<Engine> copy = MakeEngine(0x902D);
+            const auto surface = [&](u32 b, u64 address, u32 width, u32 height, bool pitch, u32 pitch_bytes, const BlockLinear& bl) {
+                const std::pair<u32, u32> set[] = {{b, 0xE0}, {b + 4, pitch}, {b + 8, bl.block_height_log2 << 4 | bl.block_depth_log2 << 8}, {b + 0xC, 1}, {b + 0x14, pitch_bytes},
+                                                   {b + 0x18, width}, {b + 0x1C, height}, {b + 0x20, static_cast<u32>(address >> 32)}, {b + 0x24, static_cast<u32>(address)}};
+                for (const auto& [m, v] : set) if (copy->Write(m, v, c) != Exec::Done) return false;
+                return true;
+            };
+            if (!surface(0x230, from.address, in.width, in.height, from.pitch, from.pitch_bytes, from.bl) ||
+                !surface(0x200, out.address, out.width, out.height, false, 0, BlockLinear{out.width * 4, out.height, 1, out.block_height_log2, out.block_depth_log2})) return false;
+            const u64 du = (u64{in.width} << 32) / out.width, dv = (u64{in.height} << 32) / out.height;
+            const bool same = in.width == out.width && in.height == out.height;
+            const std::pair<u32, u32> go[] = {{0x290, 0}, {0x2AC, 3}, {0x88C, 1u | (same ? 0u : 0x10u)}, {0x8B0, 0}, {0x8B4, 0}, {0x8B8, out.width}, {0x8BC, out.height},
+                                              {0x8C0, static_cast<u32>(du)}, {0x8C4, static_cast<u32>(du >> 32)}, {0x8C8, static_cast<u32>(dv)}, {0x8CC, static_cast<u32>(dv >> 32)},
+                                              {0x8D0, static_cast<u32>(du / 2)}, {0x8D4, static_cast<u32>(du / 2 >> 32)}, {0x8D8, static_cast<u32>(dv / 2)}, {0x8DC, static_cast<u32>(dv / 2 >> 32)}};
+            for (const auto& [m, v] : go) if (copy->Write(m, v, c) != Exec::Done) return false;
+            c.gpu.TellOnce("the game smooths its picture with a neural network (" + std::to_string(in.width) + "x" + std::to_string(in.height) + " to " + std::to_string(out.width) + "x" +
+                           std::to_string(out.height) + "), which NEXUS does not run yet: " + (finished ? "the picture is shown as it was drawn" : "what goes into it is shown"));
+            return true;
+        }
+        return false;
+    }
     // Compiles the program and runs it over the call's grid.
     Exec Start(u64 program, ComputeCall& call, shader::StageInterface& iface, Ctx& c) {
         if (!c.gpu.renderer) return c.Gap("compute launch: no renderer is attached yet (GPU step E)");
@@ -1379,6 +1432,7 @@ private:
         call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, code->code, iface, code->hash);
         // (how large the first launch was, for the report: later ones say the same words, which are told once)
         const auto refused = [&] {
+            if (ampere_ && call.shader->error.find("a matrix instruction") != std::string::npos && NetworkStandIn(call, iface, c)) return Exec::Done;
             const std::string& size = sizes_.try_emplace(program, std::to_string(call.grid[0]) + "x" + std::to_string(call.grid[1]) + "x" + std::to_string(call.grid[2])).first->second;
             return c.Gap("compute launch: program at " + Hex(program) + " (" + size + " blocks): " + call.shader->error);
         };

@@ -1730,6 +1730,36 @@ int main(int argc, char** argv) {
         sa.Emit(i32(9, 0xFF, 0x0D15)); sa.Emit(mem(0xeedc, 9, 4, 0));
         sa.Exit();
         const auto load_prog = la.Finish(), store_prog = sa.Finish();
+        { // a program that chooses its constants with a register can reach 64 KiB of them; the buffer is bound with that size and only
+          // its first page is there. What is there is read, and only the rest is zeros (Unreal's colour table is made this way).
+            constexpr u64 kLast = kGpu + kSize - 0x1000;
+            shader_asm::Asm ia; // [c0[0]] = c0[r8 + 0x10], r8 = c0[8]
+            ia.Emit(shader_programs::Ldc(4, 0, 0)); ia.Emit(shader_programs::Ldc(5, 0, 4));
+            ia.Emit(shader_programs::Ldc(8, 0, 8));
+            ia.Emit((shader_programs::Ldc(9, 0, 0x10) & ~(u64{0xFF} << 8)) | (u64{8} << 8));
+            ia.Emit(mem(0xeedc, 9, 4, 0));
+            ia.Exit();
+            const auto words = ia.Finish();
+            Rig r(&renderer);
+            r.Put(kRegion + 0x800, words.data(), words.size() * 8);
+            const u32 c[6] = {u32(kOut), u32(kOut >> 32), 4, 0, 0x1111, 0x2222};
+            r.Put(kLast, c, sizeof c);
+            u32 qmd[64] = {};
+            auto set = [&qmd](u32 hi, u32 lo, u32 v) { for (u32 b = lo; b <= hi; ++b) { const u32 bit = (v >> (b - lo)) & 1u; qmd[b / 32] = (qmd[b / 32] & ~(1u << (b % 32))) | (bit << (b % 32)); } };
+            set(583, 580, 1); set(579, 576, 7); set(287, 256, 0x800);
+            set(415, 384, 1); set(431, 416, 1); set(447, 432, 1);
+            set(607, 592, 1); set(623, 608, 1); set(639, 624, 1);
+            set(640, 640, 1); set(959, 928, u32(kLast)); set(967, 960, u32(kLast >> 32)); set(991, 975, 0x10000);
+            r.Put(kQmd, qmd, sizeof qmd);
+            r.IncSub(1, 0x000, {0xB1C0});
+            r.IncSub(1, 0x1608, {u32(kRegion >> 32), u32(kRegion)});
+            r.IncSub(1, 0x02B4, {u32(kQmd >> 8)});
+            r.IncSub(1, 0x02BC, {3});
+            u32 got = 0;
+            const bool ok = r.Submit(gap);
+            r.Get(kOut, &got, 4);
+            CHECK(ok && got == 0x2222, "constants of which only the first page is there (%s; %x)", gap.c_str(), got);
+        }
         {
             Rig r(&renderer);
             r.Setup(colours, 1.0f);
@@ -1854,6 +1884,73 @@ int main(int argc, char** argv) {
         CHECK(sem == 0xC0FFEE && renderer.dispatches() == dispatches0 + 1, "compute: QMD semaphore release (%x)", sem);
     }
 
+    // A table of colours as Unreal Engine makes it: 32 slices of a 3D target of 10-bit colours, the slice chosen by the vertex
+    // program (the instance) and read again by the pixel program.
+    const auto draw_table = [&](Rig& r, u64 kVolume, u32 depth_log2) {
+        using namespace shader_programs;
+        constexpr u32 kSide = 32;
+        const float colours[3][4] = {};
+        Header vh;
+        vh.Set(0, 5, 1); vh.Set(5, 5, 3); vh.Set(10, 4, 1);
+        vh.Set(192, 4, 0xF); vh.Set(196, 4, 0xF); vh.Set(336 + 14, 1, 1); vh.Set(424 + 1, 1, 1); vh.Set(428, 4, 0xF); vh.Set(432, 4, 0xF);
+        shader_asm::Asm va;
+        va.Emit(Ald(0, 0x80, 4));
+        va.Emit(Ald(8, 0x90, 4));
+        va.Emit(Ald(5, 0x2F8, 1));
+        va.Emit(Ast(0, 0x70, 4));
+        va.Emit(Ast(8, 0x80, 4));
+        va.Emit(Ast(5, 0x64, 1));
+        va.Exit();
+        Header ph;
+        ph.Set(0, 5, 2); ph.Set(5, 5, 3); ph.Set(10, 4, 5); ph.Set(184 + 1, 1, 1); ph.Set(192, 8, 0xAA); ph.Set(576, 4, 0xF);
+        shader_asm::Asm pa;
+        pa.Emit(Ipa(0, 0x80, 0)); pa.Emit(Ipa(1, 0x84, 0));
+        pa.Emit(Ipa(4, 0x64, 0));
+        pa.Emit(0x5cb8000000000000ull | kPT | (4ull << 20) | (2ull << 10) | (2ull << 8) | 2); // I2F
+        pa.Emit(0x1e00000000000000ull | kPT | (u64{0x3D042108u} << 20) | (2ull << 8) | 2);  // / 31
+        pa.Mov32i(3, 0x3F800000u);
+        pa.Exit();
+        const auto vs = Bytes(vh, va), ps = Bytes(ph, pa);
+        const float c[3][4] = {{0, 0, 0, 1}, {2, 0, 0, 1}, {0, 2, 0, 1}};
+        r.Setup(c, 1.0f);
+        const float v[3][8] = {{-1, -1, 0.5f, 1, 0, 0, 0, 1}, {3, -1, 0.5f, 1, 2, 0, 0, 1}, {-1, 3, 0.5f, 1, 0, 2, 0, 1}};
+        r.Put(kVerts, v, sizeof v);
+        r.Put(kRegion, vs.data(), vs.size());
+        r.Put(kRegion + 0x400, ps.data(), ps.size());
+        r.Inc(0x121C, {1});
+        r.Inc(0x0800, {u32(kVolume >> 32), u32(kVolume), kSide, kSide, 0xD1, (depth_log2 << 8) | (1u << 16), kSide, 0, 0});
+        r.Inc(0x0A00, {Fb(kSide / 2.0f), Fb(kSide / 2.0f), Fb(1.0f), Fb(kSide / 2.0f), Fb(kSide / 2.0f), Fb(0.0f)});
+        r.Inc(0x0FF4, {kSide << 16, kSide << 16});
+        r.Inc(0x15CC, {1u << 16});
+        for (u32 k = 0; k < kSide; ++k) { r.Inc(0x1618, {4u | (k ? 1u << 26 : 0u)}); r.Inc(0xD74, {0}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0}); }
+    };
+    if (dev->caps().vertex_layer) for (u32 depth_log2 = 0; depth_log2 < 6; ++depth_log2) {
+        constexpr u32 kSide = 32;
+        constexpr u64 kVolume = kGpu + 0x40000;
+        Rig r(&renderer);
+        draw_table(r, kVolume, depth_log2);
+            CHECK(r.Submit(gap), "a table of colours: %s", gap.c_str());
+        if (!depth_log2) { // the report tells what was drawn: black first, white last
+            std::string told;
+            for (const std::string& l : renderer.scene().Finish()) told += l + "\n";
+            CHECK(told.find("volume drawn at") != std::string::npos && told.find("32 x 32 x 32") != std::string::npos && told.find("stage 5") != std::string::npos, "what is told of a table: %s", told.c_str());
+            if (std::getenv("NEXUS_TEST_SHOW")) std::printf("%s", told.c_str());
+        }
+            const BlockLinear bl{kSide * 4, kSide, kSide, 0, depth_log2};
+            std::vector<u8> mem(bl.size());
+            r.Get(kVolume, mem.data(), mem.size());
+            int bad = 0;
+            u32 first = 0;
+            for (u32 z = 0; z < kSide; ++z)
+                for (u32 y = 0; y < kSide; ++y)
+                    for (u32 x = 0; x < kSide; ++x) {
+                        u32 p;
+                        std::memcpy(&p, &mem[bl.Offset(x * 4, y, z)], 4);
+                        const auto near = [](u32 a, float b) { return std::fabs(a / 1023.0f - b) < 0.002f; };
+                        if (!(near(p & 1023, (x + 0.5f) / kSide) && near(p >> 10 & 1023, (y + 0.5f) / kSide) && near(p >> 20 & 1023, z / 31.0f))) { if (!bad++) first = p; }
+                    }
+            CHECK(bad == 0, "a table of colours (blocks %u deep): %d texels differ, the first 0x%08X", 1u << depth_log2, bad, first);
+        }
     { // 22b: depth textures (docs/stage2/RENDERER.md, "Depth textures"). (a) 8x8 threads fetch (TLDS.LZ) texel
       // (x, y) of a block-linear depth texture in each of S8Z24, Z24S8, Z16 and ZF32 and store the depth as
       // a float; (b) TEXS 2D shadow (level zero) at the centre of a texture of depth 0x800000 / 0xFFFFFF with
@@ -1910,6 +2007,49 @@ int main(int argc, char** argv) {
             r.IncSub(1, 0x02BC, {3});
             return r.Submit(gap);
         };
+        for (const bool pass : {false, true}) for (u32 deep = 0; deep < 6; ++deep) { // a table of 32 x 32 x 32 colours looked up between its texels (TEXS.LZ 3D): what it says is where it is
+            shader_asm::Asm ta;
+            ta.Emit(s2r(0, 0x21)); ta.Emit(s2r(1, 0x22));
+            ta.Emit(R(0x5c18, 8, 1, 0) | (u64{3} << 39));    // r8 = (y * 8 + x) * 16
+            ta.Emit(R(0x5c18, 8, 8, 0xFF) | (u64{4} << 39));
+            for (u32 k = 0; k < 2; ++k) {
+                ta.Emit(Top(0x5cb8) | k | (u64{k} << 20) | (2ull << 10) | (2ull << 8) | (u64{7} << 16));  // I2F
+                ta.Emit(0x1e00000000000000ull | (u64{7} << 16) | (u64{std::bit_cast<u32>(0.125f)} << 20) | (u64{k} << 8) | k); // FMUL32I / 8
+            }
+            ta.Emit(0x1e00000000000000ull | (u64{7} << 16) | (u64{std::bit_cast<u32>(0.75f)} << 20) | (0ull << 8) | 2); // z = x * 0.75
+            ta.Emit((0xd8ull << 56) | (1ull << 59) | (11ull << 53) | (4ull << 50) | (3ull << 36) | (6ull << 28) | (2ull << 20) | (0ull << 8) | 4 | (7ull << 16));
+            ta.Emit(shader_programs::Ldc(10, 0, 0)); ta.Emit(shader_programs::Ldc(11, 0, 4));
+            ta.Emit(R(0x5c10, 10, 10, 8));
+            for (u32 k = 0; k < 4; ++k) ta.Emit(mem(0xeedc, 4 + k, 10, 4 * k));
+            ta.Exit();
+            constexpr u64 kTable = kGpu + 0x40000;
+            Rig r(&renderer);
+            const BlockLinear bl{32 * 4, 32, 32, 0, deep};
+            std::vector<u8> t(bl.size());
+            for (u32 z = 0; z < 32; ++z)
+                for (u32 y = 0; y < 32; ++y)
+                    for (u32 x = 0; x < 32; ++x) {
+                        const auto n = [](u32 c) { return static_cast<u32>(std::lround(c / 31.0 * 1023)); };
+                        const u32 v = n(x) | n(y) << 10 | n(z) << 20 | 3u << 30;
+                        std::memcpy(&t[bl.Offset(x * 4, y, z)], &v, 4);
+                    }
+            const bool drawn = pass && dev->caps().vertex_layer; // (drawn by the device and still only there)
+            if (drawn) draw_table(r, kTable, deep);
+            else r.Put(kTable, t.data(), t.size());
+            tic_tsc::Words h = tic_tsc::BlockLinear(0x09, 2, kTable, 32, 32, 2, 0, 0, 32);
+            h.Set(104, 102, deep);
+            CHECK(launch(r, ta.Finish(), h, tic_tsc::Sampler(2, 2, 1), 8, 8), "a table looked up: %s", gap.c_str());
+            float o[64][4];
+            r.Get(kOut, o, sizeof o);
+            int wrong = 0;
+            for (u32 y = 0; y < 8; ++y)
+                for (u32 x = 0; x < 8; ++x) {
+                    const auto at = [](float c) { return std::clamp((c * 32 - 0.5f) / 31, 0.0f, 1.0f); };
+                    const float want[4] = {drawn ? std::clamp(x / 8.0f, 0.5f / 32, 31.5f / 32) : at(x / 8.0f), drawn ? std::clamp(y / 8.0f, 0.5f / 32, 31.5f / 32) : at(y / 8.0f), at(x / 8.0f * 0.75f), 1};
+                    for (int c = 0; c < 4; ++c) wrong += std::fabs(o[y * 8 + x][c] - want[c]) > 0.004f;
+                }
+            CHECK(!wrong, "a table looked up (blocks %u deep): %d components differ; texel (5, 3): %g %g %g %g", 1u << deep, wrong, o[29][0], o[29][1], o[29][2], o[29][3]);
+        }
         for (const bool wide : {false, true}) { // (wide: as on devices whose subgroups have more than 32 threads)
             // lanes: 16 threads each write their lane, its five masks, the ballot of the odd threads, the packed thread
           // id, and SHFL across the quad, up by 1, down by 3, and by an index in the bound's part of the group; the
@@ -2521,6 +2661,7 @@ int main(int argc, char** argv) {
         }
         { // the description of a frame (gpu/vk/scene_log.h): passes, what their targets hold, a launch
             Rig q(&renderer);
+            renderer.scene().Finish(); // (what was kept from tests before)
             renderer.scene().Start();
             q.Setup(colours, 1.0f);
             q.Target(0xD5, false, kW);

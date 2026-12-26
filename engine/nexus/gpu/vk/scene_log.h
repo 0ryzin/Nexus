@@ -26,6 +26,7 @@ public:
     // One draw or clear. Those to the same targets make one line, with what the targets hold after the last of them.
     void Draw(const std::string& what, const std::vector<CachedSurface*>& targets, const std::string& textures);
     void Other(const std::string& what); // a launch, a copy
+    void Keep(std::string s);            // whether on or not: comes with the next frame that is described (at most 60 lines)
     void EndPass();                      // (looks at the targets: waits for the device)
 
 private:
@@ -36,7 +37,8 @@ private:
     void Fresh() { if (fresh_.exchange(false)) { count_ = 0; targets_.clear(); ids_.clear(); } } // (what an earlier frame left)
     std::atomic<bool> on_{false}, fresh_{false};
     std::mutex lock_;
-    std::vector<std::string> lines_;
+    std::vector<std::string> lines_, kept_;
+    size_t kept_count_ = 0;
     std::vector<CachedSurface*> targets_;
     std::vector<u64> ids_;
     std::string first_, last_, textures_;

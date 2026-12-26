@@ -631,6 +631,36 @@ void TextureSet::AddLayoutBindings(std::vector<VkDescriptorSetLayoutBinding>& ou
     for (const Tex& t : texs_) out.push_back({t.binding, t.plan.buffer ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, static_cast<VkShaderStageFlags>(t.stage), nullptr});
 }
 
+std::string TextureTexels(AddressSpace& as, u64 address, const BlockLinear& bl, u32 texel_bytes, u32 depth) {
+    std::string s;
+    char b[8];
+    if (!texel_bytes || texel_bytes > 16) return s;
+    const u32 width = bl.width_bytes / texel_bytes;
+    // the corners of the first and last slice, and the middle: a table of colours goes from black to white between them
+    const u32 at[7][3] = {{0, 0, 0}, {width - 1, 0, 0}, {0, bl.height - 1, 0}, {0, 0, depth - 1}, {width / 2, bl.height / 2, depth / 2},
+                          {width * 3 / 4, bl.height * 3 / 4, depth * 3 / 4}, {width - 1, bl.height - 1, depth - 1}};
+    for (const auto& p : at) {
+        u8 texel[16] = {};
+        if (!as.Read(address + bl.Offset(p[0] * texel_bytes, p[1], p[2]), texel, texel_bytes)) { s += " unmapped"; continue; }
+        s += ' ';
+        for (u32 i = texel_bytes; i--;) { std::snprintf(b, sizeof b, "%02x", texel[i]); s += b; }
+    }
+    return s;
+}
+
+std::string TextureSet::Volumes(AddressSpace& as) const {
+    std::string s;
+    char b[120];
+    for (const Tex& t : texs_) {
+        const TextureHeader& h = t.plan.header;
+        if (h.type != TicType::D3 || h.version != TicVersion::BlockLinear || h.depth < 2) continue;
+        const u32 bytes = t.plan.storage.bytes;
+        std::snprintf(b, sizeof b, "\n    volume at 0x%llx, %s %ux%ux%u:", static_cast<unsigned long long>(h.address), t.plan.storage.name, h.width, h.height, h.depth);
+        s += b + TextureTexels(as, h.address, BlockLinear{h.width * bytes, h.height, h.depth, h.block_height_log2, h.block_depth_log2}, bytes, h.depth);
+    }
+    return s;
+}
+
 std::string TextureSet::Describe() const {
     std::string s;
     char b[96];

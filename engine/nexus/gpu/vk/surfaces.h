@@ -125,6 +125,7 @@ struct GuestStamp {
 struct CachedSurface {
     u64 id = 0;              // never reused
     u64 writes = 0;          // draws and clears so far
+    u64 written_at = 0;      // SurfaceCache::written_ then: the order in which surfaces were last written
     AddressSpace* as = nullptr;
     AddressSpace::Place place; // of all of it, when that is one piece of guest memory
     std::vector<HeldRange> held; // while dirty, where guest memory can hold pages
@@ -210,6 +211,7 @@ public:
     std::function<bool(const AddressSpace&, u64, u64)> pending;
     // The dirty colour surface with one of whose layers a surface of the 2D engine coincides, or null.
     CachedSurface* FindDirty(const AddressSpace& as, const BlitSurface& b, u32& layer) const;
+    bool Latest(const AddressSpace& as, BlitSurface& b, u64 other_than) const; // Renderer::LatestPicture
     bool any_dirty() const { return !dirty_.empty(); }
     bool flushing() const { return flushing_; }
     // Drops every surface of an address space that is going away (dirty ones are lost with it).
@@ -251,6 +253,7 @@ private:
     std::map<std::vector<u64>, std::unique_ptr<CachedSurface>> surfaces_;
     std::map<std::vector<u64>, VkFramebuffer> framebuffers_; // (pass, views..., w, h, layers)
     std::vector<CachedSurface*> dirty_;
+    u64 written_ = 0;
     std::string late_error_;
     std::vector<std::shared_ptr<std::vector<HeldRange>>> leaving_; // pages whose newer bytes recorded work is still to write
     u64 serial_ = 0, next_id_ = 0, image_bytes_ = 0;

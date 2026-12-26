@@ -75,10 +75,11 @@ struct Constants {
         for (const Part& p : parts) {
             u8* const to = static_cast<u8*>(buffer.map) + p.at;
             const u32 n = p.b->valid ? std::min(p.b->size, p.bytes) : 0;
-            if (n && !p.b->Read(as, 0, to, n)) { // left from work that is over; the program may never read it
-                notices.push_back("a constant buffer in unmapped GPU memory is read as zeros");
-                std::memset(to, 0, p.bytes);
-                continue;
+            if (n && !p.b->Read(as, 0, to, n)) { // left from work that is over, or bound longer than what is mapped: what is there counts
+                u32 first = 0;
+                const bool some = as.Read(p.b->address, &first, 4);
+                as.ReadZeros(p.b->address, to, n);
+                notices.push_back(some ? "a constant buffer is only partly in mapped GPU memory: the rest is read as zeros" : "a constant buffer in unmapped GPU memory is read as zeros");
             }
             std::memset(to + n, 0, p.bytes - n);
         }
@@ -436,6 +437,43 @@ void VulkanRenderer::AfterInPlace(const GlobalWindows& gw, const AddressSpace& a
         if (r.write) surfaces_.in_place.Add(at, r.rows);
         NoteInPlace(at, r.write);
     }
+}
+
+// A volume that is drawn is usually made once and used by every picture after (a table of colours, noise): what it holds
+// and what its program was given are told, so that a wrong one can be seen.
+void VulkanRenderer::LogTable(const DrawCall& d, const SurfaceSet& surf, const TextureSet& textures, AddressSpace& as) {
+    if (surf.colors.empty() || !surf.colors[0].layers.volume || surf.colors[0].pitch || surf.colors[0].width > 64) return;
+    const ColorSurface& c = surf.colors[0];
+    u32& seen = tables_[d.stages[5].program_address];
+    if (seen >= 2 || tables_.size() > 12) return;
+    ++seen;
+    char b[240];
+    std::snprintf(b, sizeof b, "volume drawn at 0x%llx, format %x, %u x %u x %u (blocks %u, %u): draw 0x%llx 0x%llx (%u x %u):", static_cast<unsigned long long>(c.address), c.nv_format, c.width, c.height,
+                  c.bl.depth, c.bl.block_height_log2, c.bl.block_depth_log2, static_cast<unsigned long long>(d.stages[1].program_address), static_cast<unsigned long long>(d.stages[5].program_address),
+                  d.vertex_count, d.instance_count);
+    std::string line = b + TextureTexels(as, c.address, c.bl, c.bpp, std::max(c.bl.depth, 1u)) + textures.Describe();
+    for (u32 j : {1u, 5u}) {
+        if (!d.stages[j].enabled || !d.stages[j].shader) continue;
+        const shader::CompiledShader& sh = *d.stages[j].shader;
+        std::snprintf(b, sizeof b, "\n    stage %u, %zu bytes of code; constants", j, sh.guest.size());
+        line += b;
+        for (u32 i = 0; i < 18; ++i) {
+            if (!(sh.cbufs_used >> i & 1)) continue;
+            const ConstantBufferBinding& k = d.stages[j].cbufs[i];
+            const u32 n = k.valid ? std::min(k.size, sh.cbuf_bytes[i] ? sh.cbuf_bytes[i] : 0x10000u) : 0;
+            u32 there = 0, set = 0, odd = 0;
+            for (u32 at = 0; at + 4 <= n; at += 4) {
+                u32 v = 0;
+                if (!k.Read(as, at, &v, 4)) continue;
+                ++there;
+                set += v != 0;
+                odd += (v & 0x7F800000) == 0x7F800000;
+            }
+            std::snprintf(b, sizeof b, " %u: %u bytes of %u, %u there, %u words not 0, %u not numbers;", i, n, k.valid ? k.size : 0, there * 4, set, odd);
+            line += b;
+        }
+    }
+    scene_.Keep(std::move(line));
 }
 
 void VulkanRenderer::LogDispatch(const ComputeCall& c, const std::vector<u32>& images, const std::string& textures, AddressSpace& as) {
@@ -1543,8 +1581,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         char b[200];
         std::snprintf(b, sizeof b, "draw 0x%llx 0x%llx (%u x %u%s%s)", static_cast<unsigned long long>(d.stages[1].program_address), static_cast<unsigned long long>(d.stages[5].program_address), d.vertex_count, d.instance_count,
                       depth_test ? ", depth" : "", g.blend.empty() ? "" : ", blend");
-        scene_.Draw(b, surf.targets(), texset.Describe());
+        scene_.Draw(b, surf.targets(), texset.Describe() + texset.Volumes(as));
     }
+    LogTable(d, surf, texset, as);
     cleanup();
     if (!scene_.on()) surfaces_.Trim();
     ++draws_;
