@@ -2707,6 +2707,88 @@ int main(int argc, char** argv) {
             CHECK(!wrong, "pictures in place: sampled, way %u: %d components differ", way, wrong);
             if (dev->caps().host_import && vk::Tiler::On()) CHECK(renderer.tiler().moved >= moved + 3, "pictures in place: on the device (%llu)", (unsigned long long)(renderer.tiler().moved - moved));
         }
+        // 22b1b: pictures that programs write as storage images stay in the graphics card's memory (SurfaceCache::Mirror) through a chain of
+        // programs and draws, without a wait; guest memory has them when somebody looks, and what the processor or a target wrote
+        // there afterwards is seen.
+        for (u32 bh = 0; bh < 3; ++bh) {
+            using namespace shader_asm;
+            shader_asm::Asm ia;
+            ia.Emit(s2r(0, 0x21)); ia.Emit(s2r(1, 0x22)); ia.Emit(s2r(2, 0x25)); ia.Emit(s2r(3, 0x26));
+            ia.Emit(R(0x5c18, 0, 2, 0) | (u64{3} << 39)); ia.Emit(R(0x5c18, 1, 3, 1) | (u64{3} << 39));
+            ia.Emit((0xdaull << 56) | (2ull << 53) | (4ull << 50) | (3ull << 36) | (6ull << 28) | (1ull << 20) | (0ull << 8) | 4 | (7ull << 16)); // TLDS.LZ r4..r7
+            ia.Emit(SustP(4, 0, 3, HandleImm(4)));
+            ia.Exit();
+            const auto copy_words = ia.Finish();
+            constexpr u64 kA = kOut + 0x8000, kB = kOut + 0xC000, kC = kOut + 0x10000;
+            Rig q(&renderer);
+            q.Setup(colours, 1.0f);
+            const auto picture = [&](u64 at) { return tic_tsc::BlockLinear(0x08, 2, at, kW, kH, 1, bh); };
+            const auto copy = [&](const tic_tsc::Words& from, u64 to, u32 n) { // (each with places of its own for what it reads: nothing is recorded over)
+                const u64 code = kRegion + 0xC00, qmd_at = kQmd + 0x100 * (n + 1), cb = kCbuf + 0x400 + 0x100 * n;
+                q.Put(code, copy_words.data(), copy_words.size() * 8);
+                const u32 handles[2] = {(8 + 2 * n) | (7u << 20), 9 + 2 * n};
+                q.Put(cb + 3 * 4, &handles[0], 4); q.Put(cb + 4 * 4, &handles[1], 4);
+                const auto image = picture(to);
+                q.Put(kTicPool + (8 + 2 * n) * 32, from.w, 32); q.Put(kTicPool + (9 + 2 * n) * 32, image.w, 32);
+                const auto smp = tic_tsc::Sampler(1, 1, 1);
+                q.Put(kTscPool + 7 * 32, smp.w, 32);
+                u32 qmd[64] = {};
+                auto set = [&qmd](u32 hi, u32 lo, u32 v) { for (u32 b = lo; b <= hi; ++b) { const u32 bit = (v >> (b - lo)) & 1u; qmd[b / 32] = (qmd[b / 32] & ~(1u << (b % 32))) | (bit << (b % 32)); } };
+                set(583, 580, 1); set(579, 576, 7); set(287, 256, 0xC00);
+                set(415, 384, kW / 8); set(431, 416, kH / 8); set(447, 432, 1); set(607, 592, 8); set(623, 608, 8); set(639, 624, 1);
+                set(642, 642, 1); set(959 + 128, 928 + 128, u32(cb)); set(967 + 128, 960 + 128, u32(cb >> 32)); set(991 + 128, 975 + 128, 0x100);
+                q.Put(qmd_at, qmd, sizeof qmd);
+                q.IncSub(1, 0x000, {0xB1C0});
+                q.IncSub(1, 0x1608, {u32(kRegion >> 32), u32(kRegion)});
+                q.IncSub(1, 0x2608, {2});
+                q.IncSub(1, 0x1574, {u32(kTicPool >> 32), u32(kTicPool), 63});
+                q.IncSub(1, 0x155C, {u32(kTscPool >> 32), u32(kTscPool), 15});
+                q.IncSub(1, 0x02B4, {u32(qmd_at >> 8)});
+                q.IncSub(1, 0x02BC, {3});
+            };
+            auto inside = [](u32 x, u32 y) { return x >= 8 && x < 40 && y >= 3 && y < 21; };
+            q.Put(kTexture, tex.data(), tex.size());
+            q.Put(kC, std::vector<u8>(0x4000, 0x77).data(), 0x4000);
+            const u64 waited = renderer.waits().read, mirrored = renderer.surface_cache().mirrored;
+            copy(tic, kA, 0);
+            copy(picture(kA), kB, 1);
+            q.Inc(0x121C, {1}); // a rectangle of B becomes blue
+            q.Inc(0x0800, {u32(kB >> 32), u32(kB), kW, kH, 0xD5, bh << 4});
+            q.ClearValues(0, 0, 1, 1, 0, 0);
+            q.Inc(0x0E00, {1}); q.Inc(0x0E04, {8u | (40u << 16)}); q.Inc(0x0E08, {3u | (21u << 16)});
+            q.Inc(0x10F8, {0x100u}); q.Inc(0x19D0, {0x3C});
+            copy(picture(kB), kC, 2);
+            CHECK(q.Submit(gap), "images in the card's memory: %s", gap.c_str());
+            const u64 waits = renderer.waits().read - waited;
+            const BlockLinear bl{kW * 4, kH, 1, bh, 0};
+            const auto differ = [&](u64 at, const std::function<std::array<u8, 4>(u32, u32)>& want) {
+                std::vector<u8> got(bl.size());
+                q.Get(at, got.data(), got.size());
+                int wrong = 0;
+                for (u32 y = 0; y < kH; ++y) for (u32 x = 0; x < kW; ++x) wrong += std::memcmp(&got[bl.Offset(x * 4, y)], want(x, y).data(), 4) != 0;
+                return wrong;
+            };
+            const auto blue = [&](u32 x, u32 y) { return inside(x, y) ? std::array<u8, 4>{0, 0, 255, 255} : texel0(x, y); };
+            CHECK(!differ(kC, blue), "images in the card's memory, blocks of %u: the last picture, %d pixels", 1u << bh, differ(kC, blue));
+            CHECK(!differ(kB, blue) && !differ(kA, texel0), "images in the card's memory, blocks of %u: the ones before", 1u << bh);
+            if (dev->caps().direct_images) {
+                CHECK(renderer.surface_cache().mirrored >= mirrored + 3, "images in the card's memory: used");
+                if (dev->caps().host_import && vk::Tiler::On()) CHECK(!waits, "images in the card's memory: %llu waits", (unsigned long long)waits);
+            }
+            // the processor writes A: the next program reads that
+            std::vector<u8> grey(bl.size(), 0x40);
+            q.Put(kA, grey.data(), grey.size());
+            copy(picture(kA), kC, 0);
+            CHECK(q.Submit(gap), "images in the card's memory (b): %s", gap.c_str());
+            CHECK(!differ(kC, [](u32, u32) { return std::array<u8, 4>{0x40, 0x40, 0x40, 0x40}; }), "images in the card's memory: after the processor wrote");
+            // and what it writes over a picture that a program made stays
+            copy(tic, kB, 1);
+            CHECK(q.Submit(gap), "images in the card's memory (c): %s", gap.c_str());
+            q.Put(kB, grey.data(), 64);
+            copy(picture(kB), kC, 2);
+            CHECK(q.Submit(gap), "images in the card's memory (d): %s", gap.c_str());
+            CHECK(!differ(kC, [&](u32 x, u32 y) { return bl.Offset(x * 4, y) < 64 ? std::array<u8, 4>{0x40, 0x40, 0x40, 0x40} : texel0(x, y); }), "images in the card's memory: the processor's bytes and the program's");
+        }
         { // the description of a frame (gpu/vk/scene_log.h): passes, what their targets hold, a launch
             Rig q(&renderer);
             renderer.scene().Finish(); // (what was kept from tests before)

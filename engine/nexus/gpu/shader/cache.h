@@ -82,7 +82,7 @@ void NoteFlatInputs(CompiledShader& ps);
 struct CacheConfig {
     u32 compiler_version = kShaderCompilerVersion;
     DenormMode denorm = DenormMode::Preserve;
-    bool gather_nudge = false, wide_lanes = false; // of StageInterface
+    bool gather_nudge = false, wide_lanes = false, direct_images = false; // of StageInterface
     std::string device; // e.g. "llvmpipe (LLVM 22.1.2) driver 0x6802004"
 };
 

@@ -890,6 +890,11 @@ public:
     // buffers again and again: each group of accesses remembers the range it was in last (GroupGlobalAccesses).
     u32 GlobalPointer(u32 access, u32 lo, u32 hi, u32* miss = nullptr) {
         Module& m = m_;
+        if (iface_.direct_images && p_.insts[access].aux) { // (an image that is not there has no texels: nothing gets here)
+            const u32 to = Op(OpBitwiseOr, m.U64(), {Op(OpUConvert, m.U64(), {lo}), Op(OpShiftLeftLogical, m.U64(), {Op(OpUConvert, m.U64(), {hi}), m.ConstU(32)})});
+            if (miss) *miss = m.ConstB(false);
+            return Op(OpConvertUToPtr, m.Ptr(ScPhysicalStorageBuffer, m.U32()), {Op(OpBitwiseAnd, m.U64(), {to, Const64(~u64{3})})});
+        }
         std::vector<u32>& b = m.body;
         const u32 u64t = m.U64(), ut = m.U32(), bt = m.Bool();
         const Window& w = windows_.at(window_of_.at(access));

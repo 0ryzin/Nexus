@@ -319,6 +319,19 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
             const AddressSpace::Place in = surfaces_ && surfaces_->tiler ? as.Resolve(p.header.address, n) : AddressSpace::Place{};
             VkBuffer there = VK_NULL_HANDLE;
             VkDeviceSize offset = 0;
+            if (const CachedSurface* m = surfaces_ ? surfaces_->NewestMirror(as, p.header.address, n) : nullptr; m) { // programs wrote it, into the graphics card's memory
+                const VkDeviceSize at = m->mirror.offset + (p.header.address - m->address);
+                if (at % dev_.caps().limits.texel_buffer_align == 0 && at % p.storage.bytes == 0) {
+                    VkBufferViewCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+                    bi.buffer = m->mirror.buffer;
+                    bi.format = p.format;
+                    bi.offset = at;
+                    bi.range = n;
+                    if (VkResult r = f.vkCreateBufferView(device, &bi, nullptr, &t.buffer_view); r) return std::string("vkCreateBufferView failed: ") + ResultName(r);
+                    t.upload = false;
+                    continue;
+                }
+            }
             if (in && n >= kInPlaceBuffer && surfaces_->tiler->Buffer(as, p.header.address, n, there, offset) && offset % dev_.caps().limits.texel_buffer_align == 0 && offset % p.storage.bytes == 0) {
                 if (std::string e = surfaces_->FlushPlace(in, &as); !e.empty()) return e;
                 t.place = in;
@@ -348,7 +361,15 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
         const std::vector<AddressSpace::Place> pieces = cache_ && surfaces_ && !at ? as.Places(p.header.address, l.total_bytes) : std::vector<AddressSpace::Place>{};
         std::vector<TextureSource> sources;
         if (at) {
-            if (const auto over = surfaces_->DirtyOver(at); !over.empty() && !Match(t, at, over, sources)) sources.clear();
+            auto over = surfaces_->DirtyOver(at);
+            if (std::any_of(over.begin(), over.end(), [](const CachedSurface* s) { return s->raw; })) { // what programs wrote into the graphics card's memory
+                if (std::all_of(over.begin(), over.end(), [](const CachedSurface* s) { return s->raw; })) over.clear();
+                else {
+                    if (std::string e = surfaces_->FlushPlace(at, &as); !e.empty()) return e; // (images beside it: all of it from guest memory)
+                    over.clear();
+                }
+            }
+            if (!over.empty() && !Match(t, at, over, sources)) sources.clear();
         }
         t.key = cache_ ? TextureCache::Key(as_id_, p) : std::vector<u64>{};
         TextureCache::Entry* e = cache_ ? cache_->Find(t.key) : nullptr;
@@ -358,7 +379,7 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
         const bool all_copied = sources.size() == size_t{l.layers} * l.levels;
         GuestStamp stamp; // of the bytes read below; taken first, so that a write from then on makes the next use look again
         if (known && !all_copied && !pieces.empty()) known = surfaces_->Quiet(as, p.header.address, l.total_bytes, pieces, e->stamp, l.level[0].block_linear);
-        else if (known && !all_copied) known = at && (!sources.empty() || surfaces_->DirtyOver(at).empty()) && surfaces_->Unchanged(as, p.header.address, l.total_bytes, at, e->stamp, l.level[0].block_linear);
+        else if (known && !all_copied) known = at && (!sources.empty() || surfaces_->OnlyMirrors(at)) && surfaces_->Unchanged(as, p.header.address, l.total_bytes, at, e->stamp, l.level[0].block_linear);
         if (all_copied) {
             // nothing of guest memory
         } else if (known) {
@@ -381,9 +402,23 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
             // a program wrote it, or a target of another shape is over it: from there, on the device
             VkDeviceSize n = 0;
             for (u32 i = 0; i < l.levels; ++i) n += UploadBytes(p, l.level[i]) * l.layers;
-            if (surfaces_->tiler && scratch_bytes_ + n <= Tiler::kMost && surfaces_->tiler->Address(as, p.header.address, l.total_bytes)) {
-                if (std::string err = surfaces_->FlushPlace(at, &as); !err.empty()) return err;
-                t.device_address = surfaces_->tiler->Address(as, p.header.address, l.total_bytes);
+            t.parts.clear();
+            if (surfaces_->tiler && surfaces_->tiler->Ready() && scratch_bytes_ + n <= Tiler::kMost) {
+                for (u32 k = 0; k < l.layers; ++k)
+                    for (u32 i = 0; i < l.levels; ++i) {
+                        const u64 part = p.header.address + u64{k} * l.layer_stride + l.level[i].offset;
+                        const CachedSurface* const m = surfaces_->NewestMirror(as, part, l.level[i].bytes);
+                        t.parts.push_back(m ? m->mirror.address + (part - m->address) : 0);
+                        if (m) continue;
+                        // from guest memory; what is newer than it goes there first (and then all that follows is there)
+                        if (!surfaces_->DirtyOver(as.Resolve(part, l.level[i].bytes)).empty()) {
+                            if (std::string err = surfaces_->FlushPlace(as.Resolve(part, l.level[i].bytes), &as); !err.empty()) return err;
+                        }
+                        if (!(t.parts.back() = surfaces_->tiler->Address(as, part, l.level[i].bytes))) { t.parts.clear(); k = l.layers - 1; break; }
+                    }
+            }
+            if (!t.parts.empty()) {
+                t.device_address = t.parts[0];
                 t.place = at;
                 t.staging_offset = scratch_bytes_;
                 scratch_bytes_ += n;
@@ -517,9 +552,10 @@ std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags d
             if (!t.device_address) continue;
             const TextureLayout& l = t.plan.layout;
             VkDeviceSize to = t.staging_offset;
+            size_t part = 0;
             for (u32 k = 0; k < l.layers; ++k)
                 for (const TextureLevel& lv : l.level) {
-                    parts.push_back({t.device_address + u64{k} * l.layer_stride + lv.offset, to, lv.width_el * lv.element_bytes, lv.height_el, lv.depth, 0, lv.bl, lv.block_linear ? 0 : lv.pitch});
+                    parts.push_back({t.parts[part++], to, lv.width_el * lv.element_bytes, lv.height_el, lv.depth, 0, lv.bl, lv.block_linear ? 0 : lv.pitch});
                     to += UploadBytes(t.plan, lv);
                 }
             if (surfaces_->used_in_place) surfaces_->used_in_place(t.place, false);

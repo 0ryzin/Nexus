@@ -48,9 +48,14 @@ std::string Tiler::Prepare() {
     return r ? ResultName(r) : std::string();
 }
 
+bool Tiler::Ready() {
+    if (failed_ || !On() || !dev_.caps().buffer_device_address || !dev_.caps().int64) return false;
+    if (!pipeline_ && !Prepare().empty()) { failed_ = true; return false; }
+    return true;
+}
+
 u64 Tiler::Address(AddressSpace& as, u64 gpu_addr, u64 size) {
-    if (failed_ || !On() || !view_.available() || !size) return 0;
-    if (!pipeline_ && !Prepare().empty()) { failed_ = true; return 0; }
+    if (!view_.available() || !size || !Ready()) return 0;
     if (!view_.Prepare(as).empty()) return 0;
     return view_.Find(gpu_addr, size);
 }

@@ -1915,6 +1915,12 @@ public:
         p_.insts[id].guarded = true;
         return id;
     }
+    // An access to a texel of image `use` (Inst::aux tells which).
+    u32 Texel(u32 use, Opcode op, Type t, std::vector<u32> args, u32 cond, u32 imm = 0) {
+        const u32 id = Within(op, t, std::move(args), cond, imm);
+        p_.insts[id].aux = use + 1;
+        return id;
+    }
     // The components of a format, from the lowest bit: how many, their widths and which component each is.
     struct Layout { u32 n = 0; u8 bits[4] = {}; };
     static Layout FormatLayout(u32 components) {
@@ -1946,7 +1952,7 @@ public:
             if (n > 1 && rd != 255 && rd % n) return Unsupported("a misaligned register");
             if (!Image(false, insn_.Bit(23), size < 4 ? 1u << (size / 2) : 4 * n, a)) return false;
             std::vector<u32> v;
-            for (u32 k = 0; k < n; ++k) { const auto ak = Offset4(a.addr, k); v.push_back(Within(Opcode::GlobalLoad, Type::U32, {ak.first, ak.second}, a.inside)); }
+            for (u32 k = 0; k < n; ++k) { const auto ak = Offset4(a.addr, k); v.push_back(Texel(a.use, Opcode::GlobalLoad, Type::U32, {ak.first, ak.second}, a.inside)); }
             if (size < 4) v[0] = SmallLoad(v[0], a.addr.first, size >= 2, size % 2);
             for (u32 k = 0; k < n; ++k) SetReg(rd == 255 ? 255 : rd + k, v[k]);
             return true;
@@ -1957,7 +1963,7 @@ public:
         const u32 type = a.shape >> 7 & 7, bytes = ShapeBytes(a.shape);
         if (!l.n) return Unsupported("a formatted load from an image of format " + Hex(a.shape & 0x7F));
         u32 w[4];
-        for (u32 k = 0; k < (bytes + 3) / 4; ++k) { const auto ak = Offset4(a.addr, k); w[k] = Within(Opcode::GlobalLoad, Type::U32, {ak.first, ak.second}, a.inside); }
+        for (u32 k = 0; k < (bytes + 3) / 4; ++k) { const auto ak = Offset4(a.addr, k); w[k] = Texel(a.use, Opcode::GlobalLoad, Type::U32, {ak.first, ak.second}, a.inside); }
         if (bytes < 4) w[0] = SmallLoad(w[0], a.addr.first, bytes == 2, false);
         std::vector<u32> out;
         u32 at = 0;
@@ -2036,8 +2042,8 @@ public:
     }
     void StoreSmall(const ImageAccess& a, u32 value, bool half) { // as STG's: its neighbours in the word are kept
         const SmallStore p = Small(a.addr.first, value, half);
-        Within(Opcode::GlobalAtomic, Type::U32, {a.addr.first, a.addr.second, p.keep}, a.inside, AtomAnd);
-        Within(Opcode::GlobalAtomic, Type::U32, {a.addr.first, a.addr.second, p.bits}, a.inside, AtomOr);
+        Texel(a.use, Opcode::GlobalAtomic, Type::U32, {a.addr.first, a.addr.second, p.keep}, a.inside, AtomAnd);
+        Texel(a.use, Opcode::GlobalAtomic, Type::U32, {a.addr.first, a.addr.second, p.bits}, a.inside, AtomOr);
     }
     bool Sust() {
         const bool raw = insn_.Bit(52);
@@ -2050,7 +2056,7 @@ public:
             if (n > 1 && rs != 255 && rs % n) return Unsupported("a misaligned register");
             if (!Image(false, insn_.Bit(23), size < 4 ? 1u << (size / 2) : 4 * n, a)) return false;
             if (size < 4) { StoreSmall(a, RegAt(rs, 0), size >= 2); return true; }
-            for (u32 k = 0; k < n; ++k) { const auto ak = Offset4(a.addr, k); Within(Opcode::GlobalStore, Type::Void, {ak.first, ak.second, RegAt(rs, k)}, a.inside); }
+            for (u32 k = 0; k < n; ++k) { const auto ak = Offset4(a.addr, k); Texel(a.use, Opcode::GlobalStore, Type::Void, {ak.first, ak.second, RegAt(rs, k)}, a.inside); }
             return true;
         }
         // the components in the mask come from one register after the other; the others are written as zero (the Lichii compiler)
@@ -2071,7 +2077,7 @@ public:
             at += l.bits[c];
         }
         if (bytes < 4) { StoreSmall(a, w[0], bytes == 2); return true; }
-        for (u32 k = 0; k < w.size(); ++k) { const auto ak = Offset4(a.addr, k); Within(Opcode::GlobalStore, Type::Void, {ak.first, ak.second, w[k]}, a.inside); }
+        for (u32 k = 0; k < w.size(); ++k) { const auto ak = Offset4(a.addr, k); Texel(a.use, Opcode::GlobalStore, Type::Void, {ak.first, ak.second, w[k]}, a.inside); }
         return true;
     }
     // SUATOM: the operation in bits 29..32, the type in 36..38 (the form with the handle in a register
@@ -2086,8 +2092,8 @@ public:
         ImageAccess a;
         if (!Image(false, insn_.Bit(28), 4, a, imm_form)) return false;
         const u32 rb = insn_.Bits(20, 8);
-        const u32 old = cas ? Within(Opcode::GlobalAtomic, Type::U32, {a.addr.first, a.addr.second, RegAt(rb, 0), RegAt(rb, 1)}, a.inside, op)
-                            : Within(Opcode::GlobalAtomic, Type::U32, {a.addr.first, a.addr.second, RegAt(rb, 0)}, a.inside, op);
+        const u32 old = cas ? Texel(a.use, Opcode::GlobalAtomic, Type::U32, {a.addr.first, a.addr.second, RegAt(rb, 0), RegAt(rb, 1)}, a.inside, op)
+                            : Texel(a.use, Opcode::GlobalAtomic, Type::U32, {a.addr.first, a.addr.second, RegAt(rb, 0)}, a.inside, op);
         SetReg(insn_.Bits(0, 8), old);
         return true;
     }
@@ -2097,7 +2103,7 @@ public:
         if (!AtomOp(insn_.Bits(24, 3), 0, op)) return false;
         ImageAccess a;
         if (!Image(false, false, 4, a)) return false;
-        Within(Opcode::GlobalAtomic, Type::U32, {a.addr.first, a.addr.second, RegAt(insn_.Bits(0, 8), 0)}, a.inside, op);
+        Texel(a.use, Opcode::GlobalAtomic, Type::U32, {a.addr.first, a.addr.second, RegAt(insn_.Bits(0, 8), 0)}, a.inside, op);
         return true;
     }
     // Handles in registers: each must be a copy of a constant buffer word, which then names the texture.

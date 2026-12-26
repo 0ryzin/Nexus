@@ -240,7 +240,7 @@ struct Inst {
     u32 imm = 0;
     u8 nargs = 0;
     std::array<u32, 9> args{};
-    u32 aux = 0;          // second immediate (GetInput: InputMode)
+    u32 aux = 0;          // second immediate (GetInput: InputMode; global memory: 1 + the storage image whose texel it is)
     bool guarded = false; // an instruction with an effect: done only when its last argument (U1) holds; its result is 0 otherwise
     u32 guest_offset = 0; // the Maxwell instruction it came from
 };

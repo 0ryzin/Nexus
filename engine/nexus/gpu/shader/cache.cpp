@@ -268,7 +268,7 @@ u64 ShaderCache::Key(const CacheConfig& c, SpirvStage stage, const std::vector<u
     h.U32(c.compiler_version);
     h.U32(static_cast<u32>(c.denorm));
     h.Str(c.device);
-    h.U32(static_cast<u32>(c.gather_nudge) | static_cast<u32>(c.wide_lanes) << 1);
+    h.U32(static_cast<u32>(c.gather_nudge) | static_cast<u32>(c.wide_lanes) << 1 | static_cast<u32>(c.direct_images) << 2);
     h.U32(static_cast<u32>(stage));
     HashIface(h, iface);
     h.U32(static_cast<u32>(guest.size()));
@@ -375,6 +375,7 @@ std::shared_ptr<const CompiledShader> ShaderCache::Find(SpirvStage stage, const 
     StageInterface on_device = iface;
     on_device.gather_nudge = config_.gather_nudge;
     on_device.wide_lanes = config_.wide_lanes;
+    on_device.direct_images = config_.direct_images;
     const auto from = std::chrono::steady_clock::now();
     auto compiled = std::make_shared<CompiledShader>(CompileGraphics(stage, guest, on_device, config_.denorm));
     const u64 key = compiled->cache_key = Key(config_, stage, guest, iface);
@@ -578,6 +579,7 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         for (u32 i = 0; i < nf; ++i) { const u32 at = x.U32(); e->iface.feedback[at] = x.U32(); }
         for (u32& s : e->iface.feedback_stride) s = x.U32();
         e->iface.image_binding = x.U32();
+        e->iface.direct_images = config_.direct_images;
         const u32 shapes = x.U32();
         if (!x.ok || shapes > 4096) { stopped = "bad entry " + std::to_string(k); break; }
         for (u32 i = 0; i < shapes; ++i) e->iface.image_shape.push_back(x.U32());

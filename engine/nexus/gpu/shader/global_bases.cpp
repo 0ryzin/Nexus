@@ -446,8 +446,13 @@ GlobalBases FindGlobalBases(const ir::Program& p) {
     for (u32 v = 0; v < p.insts.size(); ++v) {
         const ir::Inst& in = p.insts[v];
         if (in.op != Opcode::GlobalLoad && in.op != Opcode::GlobalStore && in.op != Opcode::GlobalAtomic) continue;
-        const Base lo = t.Of(in.args[0]), hi = t.Of(in.args[1]);
         const bool store = in.op != Opcode::GlobalLoad;
+        if (in.aux) { // a texel of a storage image
+            out.images.insert(in.aux - 1);
+            if (store) out.written_images.insert(in.aux - 1);
+            continue;
+        }
+        const Base lo = t.Of(in.args[0]), hi = t.Of(in.args[1]);
         if (store && !(lo.kind == Base::Known && hi.kind == Base::Known && hi.slot == lo.slot && hi.offset == lo.offset + 4)) out.stores_anywhere = true;
         if (lo.kind != Base::Known) {
             out.unresolved = "a global memory address that is not a constant-buffer base pointer plus offsets (instruction at 0x" +
@@ -481,7 +486,7 @@ std::map<u32, u32> GroupGlobalAccesses(const ir::Program& p, u32 most) {
             const ir::Inst& in = p.insts[v];
             if (in.op != Opcode::GlobalLoad && in.op != Opcode::GlobalStore && in.op != Opcode::GlobalAtomic) continue;
             const Base lo = t.Of(in.args[0]);
-            const std::pair<u32, u32> key = lo.kind == Base::Known ? std::pair{lo.slot, lo.offset} : std::pair{~0u, in.guest_offset};
+            const std::pair<u32, u32> key = in.aux ? std::pair{kImageSlot + in.aux - 1, 0u} : lo.kind == Base::Known ? std::pair{lo.slot, lo.offset} : std::pair{~0u, in.guest_offset};
             out[v] = groups.try_emplace(key, static_cast<u32>(groups.size())).first->second % most;
         }
     return out;

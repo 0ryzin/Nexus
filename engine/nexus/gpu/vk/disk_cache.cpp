@@ -38,7 +38,8 @@ shader::CacheConfig ShaderConfig(const Device& dev) {
     c.denorm = caps.denorm_mode;
     c.gather_nudge = caps.gather_nudge;
     c.wide_lanes = caps.wide_lanes;
-    c.device = caps.device_name + " | " + caps.driver_name;
+    c.direct_images = caps.direct_images;
+    c.device = caps.device_name + " | " + caps.driver_name + (caps.direct_images ? " | images in place" : ""); // (files made for the other way are no use)
     return c;
 }
 

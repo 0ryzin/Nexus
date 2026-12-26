@@ -53,6 +53,12 @@ void Barrier(const Functions& f, VkCommandBuffer cmd, VkImage image, VkImageAspe
     b.subresourceRange = {aspect, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
     f.vkCmdPipelineBarrier(cmd, s0, s1, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
+void GlobalBarrier(const Functions& f, VkCommandBuffer cmd, VkPipelineStageFlags s0, VkAccessFlags src, VkPipelineStageFlags s1, VkAccessFlags dst) {
+    VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    b.srcAccessMask = src;
+    b.dstAccessMask = dst;
+    f.vkCmdPipelineBarrier(cmd, s0, s1, 0, 1, &b, 0, nullptr, 0, nullptr);
+}
 constexpr VkPipelineStageFlags kDepthStages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
 constexpr VkAccessFlags kDepthAccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 constexpr VkAccessFlags kColorAccess = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -334,6 +340,8 @@ SurfaceCache::~SurfaceCache() {
     dev_.Flush(why); // nothing recorded may still use the images
     if (readback_.buffer) dev_.DestroyBuffer(readback_);
     for (auto& [key, s] : surfaces_) DestroySurface(*s);
+    for (auto& s : mirrors_) pool_.Give(s->mirror);
+    dev_.Flush(why); // (what was put off until the work is done, before the pool goes)
     for (auto& [key, fb] : framebuffers_) dev_.fn().vkDestroyFramebuffer(dev_.device(), fb, nullptr);
 }
 
@@ -552,7 +560,9 @@ std::vector<CachedSurface*> SurfaceCache::DirtyOver(const AddressSpace::Place& p
 }
 
 bool SurfaceCache::Unchanged(AddressSpace& as, u64 address, u64 size, const AddressSpace::Place& p, GuestStamp& stamp, bool blocks) const {
-    return p && stamp.cpu.valid && !in_place.Over(p, stamp.in_place, blocks) && !(pending && pending(as, address, address + size)) && as.Unchanged(address, size, stamp.cpu);
+    if (!p || !stamp.cpu.valid || in_place.Over(p, stamp.in_place, blocks)) return false;
+    stamp.in_place = in_place.now(); // (the next look need not go through those writes again)
+    return !(pending && pending(as, address, address + size)) && as.Unchanged(address, size, stamp.cpu);
 }
 void SurfaceCache::Stamp(AddressSpace& as, u64 address, u64 size, GuestStamp& stamp) const {
     as.Watch(address, size, stamp.cpu);
@@ -562,7 +572,7 @@ void SurfaceCache::Stamp(AddressSpace& as, u64 address, u64 size, GuestStamp& st
 CachedSurface* SurfaceCache::FindDirty(const AddressSpace& as, const BlitSurface& b, u32& layer) const {
     for (CachedSurface* s : dirty_) {
         const ColorSurface& c = s->color;
-        if (s->is_depth || s->as_id != as.id() || s->layers.volume || c.bpp != b.bpp || c.pitch != b.pitch || b.address < s->address) continue;
+        if (s->raw || s->is_depth || s->as_id != as.id() || s->layers.volume || c.bpp != b.bpp || c.pitch != b.pitch || b.address < s->address) continue;
         if (c.pitch ? c.pitch_bytes != b.pitch_bytes || b.width > c.width || b.height > c.height
                     : c.width != b.width || c.height != b.height || c.bl.block_height_log2 != b.bl.block_height_log2 || c.bl.block_depth_log2 != b.bl.block_depth_log2) continue;
         const u64 off = b.address - s->address;
@@ -611,9 +621,11 @@ std::string SurfaceCache::FlushPlace(const AddressSpace::Place& p, AddressSpace*
         if (std::string e = WriteInPlace(*as, list); !e.empty()) return e;
     return WriteBack(list);
 }
+bool SurfaceCache::Tiled(const CachedSurface& s) const {
+    return tiler && !s.raw && !s.is_depth && s.cell.samples() == 1 && s.place && PackedBytes(s) <= Tiler::kMost && Tiler::Fits(s.width * s.color.bpp, s.color.pitch ? s.color.pitch_bytes : 0) && tiler->Ready();
+}
 u64 SurfaceCache::TileAddress(AddressSpace& as, const CachedSurface& s) {
-    if (!tiler || s.is_depth || s.cell.samples() > 1 || s.as != &as || !s.place || PackedBytes(s) > Tiler::kMost ||
-        !Tiler::Fits(s.width * s.color.bpp, s.color.pitch ? s.color.pitch_bytes : 0)) return 0;
+    if (s.as != &as || !Tiled(s)) return 0;
     return tiler->Address(as, s.address, s.bytes);
 }
 namespace {
@@ -635,7 +647,16 @@ std::string SurfaceCache::WriteInPlace(AddressSpace& as, std::vector<CachedSurfa
     std::vector<CachedSurface*> mine;
     std::vector<Tiler::Part> parts;
     VkDeviceSize bytes = 0;
+    std::vector<std::tuple<VkBuffer, VkBuffer, VkBufferCopy>> copies; // of mirrors, as they are
     std::erase_if(list, [&](CachedSurface* s) {
+        if (s->raw) {
+            VkBuffer to = VK_NULL_HANDLE;
+            VkDeviceSize at = 0;
+            if (s->as != &as || !s->place || !tiler->Buffer(as, s->address, s->bytes, to, at)) return false;
+            copies.push_back({s->mirror.buffer, to, {s->mirror.offset, at, s->bytes}});
+            mine.push_back(s);
+            return true;
+        }
         if (bytes + PackedBytes(*s) > Tiler::kMost) return false;
         const u64 at = TileAddress(as, *s);
         if (!at) return false;
@@ -648,10 +669,17 @@ std::string SurfaceCache::WriteInPlace(AddressSpace& as, std::vector<CachedSurfa
     if (mine.empty()) return {};
     std::string why;
     VkBuffer scratch;
-    if (!tiler->Scratch(bytes, scratch, why)) { list.insert(list.end(), mine.begin(), mine.end()); return {}; } // (through the host)
+    if (bytes && !tiler->Scratch(bytes, scratch, why)) { list.insert(list.end(), mine.begin(), mine.end()); return {}; } // (through the host)
     const Functions& f = dev_.fn();
     if (!dev_.Record([&](VkCommandBuffer cmd) {
+            if (!copies.empty()) {
+                GlobalBarrier(f, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+                for (const auto& [from, to, c] : copies) f.vkCmdCopyBuffer(cmd, from, to, 1, &c);
+                GlobalBarrier(f, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+            }
+            if (parts.empty()) return;
             for (CachedSurface* s : mine) {
+                if (s->raw) continue;
                 const VkImageLayout at = AttachmentLayout(*s);
                 Barrier(f, cmd, s->image, s->aspect, at, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, AttachmentAccess(*s), VK_ACCESS_TRANSFER_READ_BIT, AttachmentStages(*s), VK_PIPELINE_STAGE_TRANSFER_BIT);
                 VkBufferImageCopy c[2];
@@ -703,7 +731,7 @@ std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
     VkDeviceSize bytes = 0;
     for (CachedSurface* s : list) {
         s->staging_offset = bytes;
-        bytes += PackedBytes(*s);
+        bytes += s->raw ? (s->bytes + 15) & ~u64{15} : PackedBytes(*s);
     }
     struct Guard { // the write-back's own guest writes start no flushes
         bool& b;
@@ -731,6 +759,12 @@ std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
     std::string failed;
     const bool ok = dev_.Submit([&](VkCommandBuffer cmd) {
         for (CachedSurface* s : list) {
+            if (s->raw) {
+                GlobalBarrier(f, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                const VkBufferCopy c{s->mirror.offset, s->staging_offset, s->bytes};
+                f.vkCmdCopyBuffer(cmd, s->mirror.buffer, staging.buffer, 1, &c);
+                continue;
+            }
             const VkImageLayout at = AttachmentLayout(*s);
             if (s->cell.samples() > 1) { // the samples to the flat image, and that one to the buffer
                 const VkImageLayout read = s->is_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -762,6 +796,16 @@ std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
     }, why);
     if (!ok || !failed.empty()) return "surface write-back: " + (ok ? failed : why);
     for (CachedSurface* s : list) {
+        if (s->raw) {
+            const u8* const from = static_cast<const u8*>(staging.map) + s->staging_offset;
+            if (!s->as->Write(s->address, from, s->bytes)) // (parts of it can be gone: page by page then)
+                for (u64 at = 0; at < s->bytes; at += 4096 - ((s->address + at) & 4095)) s->as->Write(s->address + at, from + at, std::min<u64>(4096 - ((s->address + at) & 4095), s->bytes - at));
+            Clean(s);
+            Stamp(*s->as, s->address, s->bytes, s->stamp);
+            if (concurrent) s->known = false; // (a core can have written there before the stamp)
+            ++stats_.write_backs;
+            continue;
+        }
         if (s->shadow.empty()) ReadGuest(*s->as, *s, s->shadow); // (the device moved it before: the padding is only there)
         Unpack(*s, static_cast<const u8*>(staging.map) + s->staging_offset); // into the shadow: padding and unused bits kept
         if (!WriteGuest(*s->as, *s)) {
@@ -779,7 +823,107 @@ std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
     return {};
 }
 
+CachedSurface* SurfaceCache::NewestMirror(const AddressSpace& as, u64 address, u64 size) const {
+    CachedSurface* found = nullptr;
+    for (CachedSurface* s : dirty_) {
+        if (s->as_id != as.id() || s->address >= address + size || address >= s->address + s->bytes) continue;
+        if (found || !s->raw || address < s->address || address + size > s->address + s->bytes) return nullptr;
+        found = s;
+    }
+    if (!found || !found->place) return found;
+    // (or something reached through another address)
+    const AddressSpace::Place p{found->place.memory, found->place.lo + (address - found->address), found->place.lo + (address - found->address) + size};
+    for (const CachedSurface* s : dirty_) if (s != found && (!s->place || s->place.Overlaps(p))) return nullptr;
+    return found;
+}
+
+void SurfaceCache::DropMirror(CachedSurface* s) {
+    Clean(s);
+    pool_.Give(s->mirror);
+    std::erase_if(mirrors_, [s](const auto& m) { return m.get() == s; });
+}
+
+std::string SurfaceCache::Mirror(AddressSpace& as, u64 address, u64 size, CachedSurface*& out) {
+    out = nullptr;
+    ++mirrored;
+    for (const auto& m : mirrors_)
+        if (m->as_id == as.id() && address >= m->address && address + size <= m->address + m->bytes && (!out || m->dirty)) { out = m.get(); if (m->dirty) break; }
+    if (!out) {
+        // room: the ones that were not used for the longest time
+        const VkDeviceSize most = std::max<VkDeviceSize>(budget_ / 4, u64{128} << 20);
+        while (pool_.reserved() + size > most) {
+            CachedSurface* old = nullptr;
+            for (const auto& m : mirrors_) if (m->last_use + 1 < serial_ && (!old || m->last_use < old->last_use)) old = m.get();
+            if (!old) break;
+            if (old->dirty) if (std::string e = WriteBack({old}); !e.empty()) return e;
+            DropMirror(old);
+            if (mirrors_.empty()) break;
+        }
+        auto s = std::make_unique<CachedSurface>();
+        s->raw = true;
+        s->as = &as;
+        s->as_id = as.id();
+        s->address = address;
+        s->bytes = s->chunk_bytes = size;
+        s->id = ++next_id_;
+        std::string why;
+        if (!pool_.Take(size, s->mirror, why)) return "a storage image in the graphics card's memory: " + why;
+        out = s.get();
+        mirrors_.push_back(std::move(s));
+    }
+    CachedSurface& s = *out;
+    s.last_use = serial_;
+    if (s.dirty) return {};
+    s.place = as.Resolve(s.address, s.bytes);
+    if (s.known && s.place && DirtyOver(s.place).empty() && Unchanged(as, s.address, s.bytes, s.place, s.stamp)) return {};
+    // its bytes: on the device where it has just written them, else through the host
+    ++mirror_uploads;
+    VkBuffer from = VK_NULL_HANDLE;
+    VkDeviceSize at = 0;
+    Device::Buffer staging;
+    std::string why;
+    const bool near = s.place && (in_place.Near(s.place) || !DirtyOver(s.place).empty());
+    if (near) if (std::string e = FlushPlace(s.place, &as); !e.empty()) return e;
+    const bool there = near && tiler && tiler->Buffer(as, s.address, s.bytes, from, at);
+    Stamp(as, s.address, s.bytes, s.stamp); // first: a write from now on makes it look again
+    if (!there) {
+        if (!dev_.Transient(s.bytes, 16, staging, why)) return why;
+        as.ReadZeros(s.address, staging.map, s.bytes); // (what is not mapped is zeros)
+        from = staging.buffer;
+        at = staging.offset;
+    }
+    const Functions& f = dev_.fn();
+    const VkBufferCopy c{at, s.mirror.offset, s.bytes};
+    if (!dev_.Record([&](VkCommandBuffer cmd) {
+            GlobalBarrier(f, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+            f.vkCmdCopyBuffer(cmd, from, s.mirror.buffer, 1, &c);
+            GlobalBarrier(f, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        }, why)) { dev_.DestroyBuffer(staging); return "a storage image in the graphics card's memory: " + why; }
+    if (there && used_in_place) used_in_place(s.place, false);
+    dev_.DestroyBuffer(staging);
+    s.known = true;
+    return {};
+}
+
+void SurfaceCache::WroteMirror(CachedSurface* s) {
+    MarkDirty(s);
+    in_place.Add(s->place); // (copies made of it are older now)
+}
+
+std::string SurfaceCache::Supersede(AddressSpace& as, const AddressSpace::Place& p) {
+    std::vector<CachedSurface*> others;
+    for (CachedSurface* s : DirtyOver(p)) {
+        if (!s->raw) continue;
+        if (p && s->place && s->place.memory == p.memory && s->place.lo >= p.lo && s->place.hi <= p.hi) { Clean(s); s->known = false; }
+        else others.push_back(s);
+    }
+    if (others.empty()) return {};
+    if (tiler) if (std::string e = WriteInPlace(as, others); !e.empty()) return e;
+    return WriteBack(others);
+}
+
 void SurfaceCache::Forget(u64 as_id) {
+    for (size_t k = mirrors_.size(); k--;) if (mirrors_[k]->as_id == as_id) DropMirror(mirrors_[k].get());
     for (auto it = surfaces_.begin(); it != surfaces_.end();) {
         if (it->second->as_id != as_id) { ++it; continue; }
         DestroySurface(*it->second);
@@ -824,7 +968,18 @@ std::string SurfaceSet::Acquire(AddressSpace& as, VkRenderPass render_pass) {
         s->device_address = 0;
         if (s->dirty) continue; // the image is the newest copy
         if (s->known && cache_.DirtyOver(s->place).empty() && cache_.Unchanged(as, s->address, s->bytes, s->place, s->stamp, s->is_depth || !s->color.pitch)) { cache_.CountWatched(); continue; }
-        if (s->place && cache_.in_place.Near(s->place) && scratch_bytes_ + PackedBytes(*s) <= Tiler::kMost) { // a program wrote it: from there, on the device
+        if (const CachedSurface* m = cache_.NewestMirror(as, s->address, s->bytes); m && cache_.Tiled(*s) && scratch_bytes_ + PackedBytes(*s) <= Tiler::kMost) { // a program wrote it, into the graphics card's memory
+            s->device_address = m->mirror.address + (s->address - m->address);
+            if (std::string e = cache_.Supersede(as, s->place); !e.empty()) return e;
+            cache_.Stamp(as, s->address, s->bytes, s->stamp);
+            cache_.CountCompare(true);
+            s->shadow.clear();
+            s->known = s->upload = true;
+            s->staging_offset = scratch_bytes_;
+            scratch_bytes_ += PackedBytes(*s);
+            continue;
+        }
+        if (s->place && (cache_.in_place.Near(s->place) || !cache_.DirtyOver(s->place).empty()) && scratch_bytes_ + PackedBytes(*s) <= Tiler::kMost) { // a program wrote it: from there, on the device
             if (std::string e = cache_.FlushPlace(s->place, &as); !e.empty()) return e;
             if ((s->device_address = cache_.TileAddress(as, *s))) {
                 cache_.Stamp(as, s->address, s->bytes, s->stamp);

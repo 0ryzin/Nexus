@@ -117,6 +117,12 @@ private:
     // Vertices and constants that work before this operation, not known to have ended, writes in place: they are read in place as
     // well, instead of waiting for that work to copy them. False: the usual way.
     bool ReadInPlace(AddressSpace& as, u64 address, u64 size, VkBuffer& buffer, VkDeviceSize& offset);
+    // Storage images in the graphics card's memory (SurfaceCache::Mirror): their records get its addresses. For all programs
+    // of an operation at once, since images can overlap.
+    struct ImageRecordsOf { const shader::CompiledShader* shader; std::vector<u32>* words; };
+    std::string MirrorImages(const std::vector<ImageRecordsOf>& of, AddressSpace& as);
+    std::vector<CachedSurface*> written_mirrors_; // by this operation
+    void WroteMirrors();
     std::vector<AddressSpace::Place> read_in_place_; // of this operation; noted once it is recorded
     u64 program_ = 0;                                // the operation's (the pixel program, or the vertex program), for the reasons
     const char* reading_ = kCommands;                // what the renderer reads now

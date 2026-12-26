@@ -23,6 +23,7 @@ public:
     Tiler(const Tiler&) = delete;
     Tiler& operator=(const Tiler&) = delete;
 
+    bool Ready(); // the device can do it, wherever the guest's bytes are
     static bool On(); // NEXUS_VK_TILER=0: everything through the host
     static constexpr VkDeviceSize kMost = VkDeviceSize{256} << 20; // of one operation
 

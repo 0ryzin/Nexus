@@ -197,6 +197,7 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     if (const char* off = std::getenv("NEXUS_VK_ETC2"); !opt.etc2 || (off && off[0] == '0')) c.texture_etc2 = false;
     VkPhysicalDeviceVulkan12Features want12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     want12.bufferDeviceAddress = c.buffer_device_address = have12.bufferDeviceAddress;
+    c.direct_images = c.buffer_device_address && c.int64 && !(std::getenv("NEXUS_VK_MIRRORS") && *std::getenv("NEXUS_VK_MIRRORS") == '0'); // (storage images in the card's memory)
     want12.samplerFilterMinmax = c.filter_minmax = have12.samplerFilterMinmax;
     want12.samplerMirrorClampToEdge = c.mirror_clamp_to_edge = have12.samplerMirrorClampToEdge;
 

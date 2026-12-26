@@ -470,6 +470,54 @@ bool VulkanRenderer::InTheWay(const AddressSpace& as, u64 gpu_addr, u64 size, Ki
     }
     return false;
 }
+std::string VulkanRenderer::MirrorImages(const std::vector<ImageRecordsOf>& of, AddressSpace& as) {
+    written_mirrors_.clear();
+    struct Use { u64 address, size; bool write; u32* record; };
+    std::vector<Use> uses;
+    for (const ImageRecordsOf& o : of)
+        for (u32 k : o.shader->global_images) {
+            using namespace shader::ir;
+            u32* const w = &o.words->at(size_t{k} * kImageWords);
+            if (!w[ImgWidth]) continue; // no image
+            u64 size = u64{w[ImgWidth]} * std::max(TextureComponents(k < o.shader->iface.image_shape.size() ? o.shader->iface.image_shape[k] & 0x7F : 0x0Fu).bytes, 1u);
+            if (w[ImgSliceBytes]) {
+                const u64 slice = w[ImgSliceBytes], layers = std::max(w[ImgLayers], 1u);
+                size = o.shader->images[k].dim == TexDim::D3 ? slice * ((layers + (1u << w[ImgBlockDepth]) - 1) >> w[ImgBlockDepth]) : w[ImgLayerBytes] && layers > 1 ? u64{w[ImgLayerBytes]} * (layers - 1) + slice : slice;
+            } else if (w[ImgStride]) {
+                size = u64{w[ImgStride]} * w[ImgHeight];
+            }
+            uses.push_back({u64{w[ImgAddrLo]} | u64{w[ImgAddrHi]} << 32, (size + 15) & ~u64{15}, o.shader->global_images_written.count(k) != 0, w});
+        }
+    if (uses.empty()) return {};
+    std::sort(uses.begin(), uses.end(), [](const Use& a, const Use& b) { return a.address < b.address; });
+    for (size_t k = 0; k < uses.size();) {
+        u64 end = uses[k].address + uses[k].size;
+        bool write = uses[k].write;
+        size_t n = k + 1;
+        for (; n < uses.size() && uses[n].address < end; ++n) { end = std::max(end, uses[n].address + uses[n].size); write |= uses[n].write; }
+        CachedSurface* m = nullptr;
+        if (std::string e = surfaces_.Mirror(as, uses[k].address, end - uses[k].address, m); !e.empty()) return e;
+        for (; k < n; ++k) {
+            const u64 to = m->mirror.address + (uses[k].address - m->address);
+            uses[k].record[shader::ir::ImgAddrLo] = static_cast<u32>(to);
+            uses[k].record[shader::ir::ImgAddrHi] = static_cast<u32>(to >> 32);
+        }
+        if (write && std::find(written_mirrors_.begin(), written_mirrors_.end(), m) == written_mirrors_.end()) written_mirrors_.push_back(m);
+    }
+    std::string why;
+    if (!written_mirrors_.empty() && !dev_.Record([&](VkCommandBuffer cmd) { // (work before this may still read them)
+            VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            dev_.fn().vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
+        }, why)) return why;
+    return {};
+}
+void VulkanRenderer::WroteMirrors() {
+    for (CachedSurface* m : written_mirrors_) surfaces_.WroteMirror(m);
+    written_mirrors_.clear();
+}
+
 void VulkanRenderer::AfterInPlace(const GlobalWindows& gw, const AddressSpace& as) {
     if (!read_in_place_.empty()) {
         if (!batch_in_place_) batch_uses_.clear();
@@ -1348,7 +1396,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         b.binding = sh.iface.image_binding;
         b.stage = VkStage(d.stages[j].stage);
         if (std::string e = ImageRecords(sh, d.regs, d.stages[j].cbufs.data(), as, b.words, notices); !e.empty()) return "renderer: " + e;
-        if (std::string e = gw.AddImages(sh, b.words, as); !e.empty()) return "renderer: " + e;
+        if (!sh.iface.direct_images) if (std::string e = gw.AddImages(sh, b.words, as); !e.empty()) return "renderer: " + e;
         images.push_back(std::move(b));
     }
     const bool global_writes = gw.writes();
@@ -1424,6 +1472,14 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     auto fail = [&](const std::string& what) { cleanup(); return "renderer: " + what; };
     auto failr = [&](const char* what, VkResult r) { return fail(std::string(what) + " failed: " + ResultName(r)); };
 
+    written_mirrors_.clear();
+    if (!images.empty()) {
+        std::vector<ImageRecordsOf> direct;
+        size_t k = 0;
+        for (u32 j : slots) if (const shader::CompiledShader& sh = *d.stages[j].shader; !sh.images.empty()) { if (sh.iface.direct_images) direct.push_back({&sh, &images[k].words}); ++k; }
+        reading_ = "storage images";
+        if (std::string e = MirrorImages(direct, as); !e.empty()) return fail(e);
+    }
     reading_ = "targets";
     if (std::string e = surf.Acquire(as, pipe.render_pass); !e.empty()) return fail(e);
     reading_ = "vertices and indices";
@@ -1672,6 +1728,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // the targets are now newer than guest memory: written back at the next synchronisation point,
     // or before anything else reads or writes their memory (gpu/vk/surfaces.h)
     surf.Written();
+    WroteMirrors();
     AfterInPlace(gw, as);
     texset.Recorded();
     if (std::string e = gw.WriteBack(as); !e.empty()) return fail(e); // the programs' stores and atomics
@@ -1959,8 +2016,9 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     images.binding = sh.iface.image_binding;
     if (!sh.images.empty()) {
         if (std::string e = ImageRecords(sh, c.regs, c.cbufs.data(), as, images.words, notices); !e.empty()) return "renderer: " + e;
-        if (std::string e = gw.AddImages(sh, images.words, as); !e.empty()) return "renderer: " + e;
+        if (!sh.iface.direct_images) if (std::string e = gw.AddImages(sh, images.words, as); !e.empty()) return "renderer: " + e;
     }
+    const std::vector<u32> guest_images = scene_.on() ? images.words : std::vector<u32>{}; // (as the game has them)
     Constants constants;
     auto cleanup = [&] {
         dev_.DestroyBuffer(constants.buffer);
@@ -1981,6 +2039,13 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     }
     if (std::string e = gw.Create(as); !e.empty()) return fail(e);
     if (gw.in_place() && !view_.left_out.empty()) notices.push_back(view_.left_out);
+    surfaces_.BeginOperation();
+    written_mirrors_.clear();
+    if (sh.iface.direct_images && !sh.images.empty()) {
+        reading_ = "storage images";
+        if (std::string e = MirrorImages({{&sh, &images.words}}, as); !e.empty()) return fail(e);
+        reading_ = "textures";
+    }
     if (std::string e = texset.Create(as, samplers_); !e.empty()) return fail(e);
     notices.insert(notices.end(), texset.notices.begin(), texset.notices.end());
     VkDescriptorSet set;
@@ -2029,10 +2094,11 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     }, why);
     if (!ok) return fail(why);
     if (!record_error.empty()) return fail(record_error);
+    WroteMirrors();
     AfterInPlace(gw, as);
     texset.Recorded();
     if (std::string e = gw.WriteBack(as); !e.empty()) return fail(e);
-    if (scene_.on()) LogDispatch(c, images.words, texset.Describe(), as);
+    if (scene_.on()) LogDispatch(c, guest_images, texset.Describe(), as);
     cleanup();
     ++dispatches_;
     // A large launch goes on its way by itself: Windows takes the graphics card from a program whose one submission runs for 2 s

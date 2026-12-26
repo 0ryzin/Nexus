@@ -22,6 +22,7 @@
 // - A texture over a dirty surface is copied from its image on the device (gpu/vk/textures.h).
 #pragma once
 
+#include <algorithm>
 #include <deque>
 #include <functional>
 #include <map>
@@ -33,6 +34,7 @@
 #include "gpu/gpu.h"
 #include "gpu/renderer.h"
 #include "gpu/vk/device.h"
+#include "gpu/vk/device_pool.h"
 #include "gpu/vk/ms_copy.h"
 
 
@@ -90,19 +92,19 @@ struct DepthSurface {
 };
 
 // Guest memory that programs may have written in place (storage buffers and images), which nothing else
-// notices: the last few such ranges, numbered.
+// notices: the last such ranges, numbered.
 class InPlaceWrites {
 public:
     // No place: anywhere. `rows`: through a pointer whose buffer has no known end, so that all of its mapping is noted; such a
     // write goes to data in rows, not to pictures in blocks (a program's storage images are noted by themselves).
     void Add(const AddressSpace::Place& p, bool rows = false) {
         list_.push_back({++now_, p, rows});
-        if (list_.size() > 64) { forgotten_ = list_.front().n; list_.pop_front(); }
+        if (list_.size() > 4096) { forgotten_ = list_.front().n; list_.pop_front(); }
     }
     u64 now() const { return now_; }
     // Whether a program lately wrote right there (writes that can be anywhere do not count).
     bool Near(const AddressSpace::Place& p) const {
-        return std::any_of(list_.begin(), list_.end(), [&p](const Write& w) { return w.at && !w.rows && w.at.Overlaps(p); });
+        return std::any_of(list_.end() - std::min<std::ptrdiff_t>(static_cast<std::ptrdiff_t>(list_.size()), 256), list_.end(), [&p](const Write& w) { return w.at && !w.rows && w.at.Overlaps(p); });
     }
     // Whether [p), a picture in blocks when `blocks`, may have been written after `since` (a value of now()).
     bool Over(const AddressSpace::Place& p, u64 since, bool blocks = false) const {
@@ -160,6 +162,9 @@ struct CachedSurface {
     // during one operation
     bool upload = false;
     u64 device_address = 0;  // the upload comes from guest memory in place (Tiler::Address)
+    // A mirror (SurfaceCache::Mirror) has no image: `mirror` holds the bytes of guest memory as they lie there.
+    bool raw = false;
+    DevicePool::Piece mirror;
     VkDeviceSize staging_offset = 0, stencil_offset = 0;
 };
 
@@ -179,6 +184,18 @@ public:
     std::string Get(AddressSpace& as, const DepthSurface& z, SampleCell cell, CachedSurface*& out);
     // A framebuffer for `pass` over layers [first, first + count) of the surfaces (cached).
     std::string Framebuffer(VkRenderPass pass, const std::vector<CachedSurface*>& s, u32 w, u32 h, u32 first, u32 count, VkFramebuffer& out);
+    // Guest memory [address, address + size) that programs use as storage images, in the graphics card's own memory, in the guest's
+    // layout: reading and writing it across the bus takes tens of times as long. It holds the newest bytes afterwards.
+    // Like a render target it is dirty once a program wrote it (WroteMirror), and goes back when somebody looks at that memory.
+    std::string Mirror(AddressSpace& as, u64 address, u64 size, CachedSurface*& out);
+    void WroteMirror(CachedSurface* s);
+    // The mirror that alone has the newest bytes of a piece of guest memory, or null: they are in guest memory, or in an image.
+    CachedSurface* NewestMirror(const AddressSpace& as, u64 address, u64 size) const;
+    // Whether anything but mirrors is newer than guest memory over a place.
+    bool OnlyMirrors(const AddressSpace::Place& p) const { const auto over = DirtyOver(p); return std::all_of(over.begin(), over.end(), [](const CachedSurface* s) { return s->raw; }); }
+    // A target is about to become the newest of all of `p`: mirrors inside it are void, others go back to guest memory first.
+    std::string Supersede(AddressSpace& as, const AddressSpace::Place& p);
+    u64 mirrored = 0, mirror_uploads = 0; // uses of mirrors; how often one was filled
     // Writes back the dirty surfaces of `as` that overlap [lo, hi) (all of them by default).
     std::string Flush(AddressSpace& as, u64 lo = 0, u64 hi = ~u64{0});
     // A synchronisation point: writes back the dirty surfaces of `as` that guest memory does not hold.
@@ -190,6 +207,7 @@ public:
     Tiler* tiler = nullptr;
     std::function<void(const AddressSpace::Place&, bool write)> used_in_place; // told what the recorded work does there
     u64 TileAddress(AddressSpace& as, const CachedSurface& s); // for that; 0: through the host
+    bool Tiled(const CachedSurface& s) const; // whether the tiler can move it
     void BeforeHeldAccess(const u8* host, u64 size) override;
     // Why a write-back made for someone else's access failed (once), or empty.
     std::string TakeError() { std::string e; e.swap(late_error_); return e; }
@@ -253,6 +271,9 @@ private:
     std::map<std::vector<u64>, std::unique_ptr<CachedSurface>> surfaces_;
     std::map<std::vector<u64>, VkFramebuffer> framebuffers_; // (pass, views..., w, h, layers)
     std::vector<CachedSurface*> dirty_;
+    DevicePool pool_{dev_};
+    std::vector<std::unique_ptr<CachedSurface>> mirrors_;
+    void DropMirror(CachedSurface* s);
     u64 written_ = 0;
     std::string late_error_;
     std::vector<std::shared_ptr<std::vector<HeldRange>>> leaving_; // pages whose newer bytes recorded work is still to write
