@@ -1898,6 +1898,8 @@ int main(int argc, char** argv) {
         r.Put(kSpace, model.data(), model.size() * 4);
         r.IncSub(1, 0x000, {0xB1C0});
         r.IncSub(1, 0x1608, {u32(kRegion >> 32), u32(kRegion)});
+        r.IncSub(4, 0x000, {0xB0B5});
+        const u64 copies = renderer.byte_copies();
         bool good = true;
         for (u32 round = 0; round < 60 && good; ++round) {
             const u32 n = 1 + rnd() % 6;
@@ -1909,6 +1911,16 @@ int main(int argc, char** argv) {
                     r.Inc(0x01B0, {1});
                     r.Inc(0x01B4, {v});
                     model[at] = v;
+                    continue;
+                }
+                if (rnd() % 3 == 0) { // the copy engine
+                    const u32 most = rnd() % 2 ? 64 : 0x9000, count = 1 + rnd() % most, from = rnd() % (kWords - count), to = rnd() % (kWords - count);
+                    if (from < to + count && to < from + count) continue;
+                    const u64 x = kSpace + u64{from} * 4, y = kSpace + u64{to} * 4;
+                    r.IncSub(4, 0x0400, {u32(x >> 32), u32(x), u32(y >> 32), u32(y)});
+                    if (count % 16 == 0) { r.IncSub(4, 0x0410, {64, 64, 64, count / 16}); r.IncSub(4, 0x0300, {0x382}); }
+                    else { r.IncSub(4, 0x0418, {count * 4}); r.IncSub(4, 0x0300, {0x182}); }
+                    std::copy_n(model.begin() + from, count, model.begin() + to);
                     continue;
                 }
                 static constexpr u32 kGroups[5] = {4, 16, 64, 256, 512}; // 1 KiB .. 128 KiB
@@ -1943,6 +1955,7 @@ int main(int argc, char** argv) {
         r.Get(kSpace, all.data(), all.size() * 4);
         CHECK(all == model, "buffers: something else is in memory at the end");
         if (dev->caps().host_import && dev->caps().direct_images) CHECK(renderer.surface_cache().mirrored > mirrored + 20, "buffers in the card's memory: %llu", (unsigned long long)(renderer.surface_cache().mirrored - mirrored));
+        if (dev->caps().host_import && dev->caps().direct_images) CHECK(renderer.byte_copies() > copies + 5, "copies on the card: %llu", (unsigned long long)(renderer.byte_copies() - copies));
         // vertices that a program put into such a buffer: drawn from there, without waiting
         std::vector<u8> v(96);
         r.Get(kVerts, v.data(), v.size());

@@ -54,6 +54,8 @@ public:
     std::string Draw(const DrawCall& draw, AddressSpace& as) override;
     std::string Clear(const ClearCall& clear, AddressSpace& as) override;
     bool Blit(const BlitCall& blit, AddressSpace& as, std::string& why) override;
+    bool CopyBytes(u64 from, u64 to, u64 size, AddressSpace& as) override;
+    u64 byte_copies() const { return byte_copies_; }
     bool LatestPicture(AddressSpace& as, BlitSurface& b, u64 other_than) override { return surfaces_.Latest(as, b, other_than); }
     u64 blits() const { return blits_; }
     std::string Dispatch(const ComputeCall& call, AddressSpace& as) override;
@@ -141,7 +143,13 @@ private:
         ~Reading() { r.reading_ = kCommands; }
     };
     mutable std::mutex waited_lock_;
-    std::map<std::tuple<std::string, u64, bool>, u64> waited_for_; // what was read, the program that wrote, whether anywhere: how often
+    struct Waited { u64 times = 0, ns = 0; };
+    std::map<std::tuple<std::string, u64, bool>, Waited> waited_for_; // what was read, the program that wrote, whether anywhere
+    Waited* waited_last_ = nullptr;
+    // Programs whose results the processor looks at: they go on their way at once, so that it waits for less.
+    struct Awaited { u32 launches = 0, waits = 0; };
+    std::map<u64, Awaited> awaited_;
+    u64 byte_copies_ = 0;
     struct InPlaceUses { // of batches not known to have ended
         std::vector<InPlaceUse> list;
         InPlaceUse anywhere[2]; // reads, writes that can be anywhere (batch 0: none)

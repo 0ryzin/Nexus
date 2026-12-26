@@ -265,6 +265,7 @@ Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
                 p.at = p.addr;
                 p.writes = c.as.writes();
                 p.words = std::min<u32>(p.left, static_cast<u32>(p.ahead.size()));
+                const AddressSpace::Reading what(c.as, "lists of commands");
                 if (!c.as.Read(p.addr, p.ahead.data(), u64{p.words} * 4)) p.words = 0; // (it may end inside: one by one)
             }
             if (p.words) word = p.ahead[(p.addr - p.at) / 4];

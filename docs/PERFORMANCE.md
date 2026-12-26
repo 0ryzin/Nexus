@@ -681,6 +681,9 @@ waiting. RAM of NEXUS's process 5,416 MiB at most: the game 2,766, the driver 1,
 after, nearly all of it now the software graphics card's own. New in the log: what the engine did per picture, the 24 slowest pictures and what was done in each, and where the graphics thread's time went (Windows). **No number with a
 game or a graphics card yet.**
 
+**Waits:** about 8 times a picture the processor waited until the card had done **everything**, mostly to read a few bytes that a program had just made. Now it waits only for the batch that makes them, programs whose results it looks at
+are sent off at once, and copies of such data are left to the card. The log has the milliseconds for each reason, and says whether it was a list of commands, a launch's description or a copy. Indirect draws still wait.
+
 **AV1** (2 processors, 1920x1080, 8 bits): 14 to 15 ms a picture on one thread, 10 to 12 with helpers; ffmpeg's libdav1d about 5.5 on one thread.
 
 (For build 21's table: the parts overlap, the driver keeps the game's own memory.) New in the log since build 22: "images in the card's memory: used, filled; guest memory for programs: parts asked for late". No numbers with build 22 yet.

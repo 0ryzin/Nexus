@@ -94,6 +94,17 @@ public:
     // One observer (the renderer); null removes it.
     void SetAccessObserver(AccessObserver* o) { observer_ = o; }
     AccessObserver* access_observer() const { return observer_; }
+    // What is read next, for the list of reasons why the processor waited for the graphics card.
+    struct Reading {
+        const AddressSpace& as;
+        const char* const before;
+        Reading(const AddressSpace& a, const char* what) : as(a), before(a.reading) { a.reading = what; }
+        ~Reading() { as.reading = before; }
+        Reading(const Reading&) = delete;
+        Reading& operator=(const Reading&) = delete;
+    };
+    mutable const char* reading = nullptr;
+    void WrittenByDevice() const { ++writes_; }
     // nvhost-as-gpu's two regions: small pages (4 KiB) and big pages (big_page_size).
     const Region& small() const { return small_; }
     const Region& big() const { return big_; }

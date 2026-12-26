@@ -154,6 +154,8 @@ public:
     virtual void SetConcurrent(bool on) { (void)on; }
     // Runs a compute launch. Returns an empty string, or what NEXUS cannot do yet.
     virtual std::string Dispatch(const ComputeCall&, AddressSpace&) { return "this renderer does not run compute launches"; }
+    // Copies bytes on the graphics card, when what is copied is only there so far, or what it goes over is still in use there. False: the caller copies.
+    virtual bool CopyBytes(u64 from, u64 to, u64 size, AddressSpace&) { (void)from; (void)to; (void)size; return false; }
     // Carries out a copy on the device when its source is newer there than in guest memory. False: it has not (the
     // caller copies through guest memory), or, with `why` set, it failed.
     virtual bool Blit(const BlitCall&, AddressSpace&, std::string& why) { (void)why; return false; }

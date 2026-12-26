@@ -483,8 +483,8 @@ std::string VulkanRenderer::WaitedMostFor() const {
     std::vector<std::pair<u64, std::string>> most;
     for (const auto& [why, n] : waited_for_) {
         char b[160];
-        std::snprintf(b, sizeof b, "%llu to read %s after program 0x%llx%s", static_cast<unsigned long long>(n), std::get<0>(why).c_str(), static_cast<unsigned long long>(std::get<1>(why)), std::get<2>(why) ? " (it can write anywhere)" : "");
-        most.emplace_back(n, b);
+        std::snprintf(b, sizeof b, "%llu (%.0f ms) to read %s after program 0x%llx%s", static_cast<unsigned long long>(n.times), static_cast<double>(n.ns) / 1e6, std::get<0>(why).c_str(), static_cast<unsigned long long>(std::get<1>(why)), std::get<2>(why) ? " (it can write anywhere)" : "");
+        most.emplace_back(n.ns, b);
     }
     std::sort(most.rbegin(), most.rend());
     std::string s;
@@ -495,8 +495,11 @@ bool VulkanRenderer::InTheWay(const AddressSpace& as, u64 gpu_addr, u64 size, Ki
     if (kind == Kind::Map) return false; // (the work goes by the host's addresses, which stay until it is done)
     const InPlaceUse* const u = uses_.Over(as.Resolve(gpu_addr, size), kind == Kind::Read, dev_.completed());
     if (u && kind == Kind::Read) {
+        if (awaited_.size() < 1024 || awaited_.count(u->program)) ++awaited_[u->program].waits;
         std::lock_guard<std::mutex> g(waited_lock_);
-        if (const std::tuple key{std::string(reading_), u->program, !u->at}; waited_for_.size() < 256 || waited_for_.count(key)) ++waited_for_[key];
+        const char* const what = reading_ == kCommands && as.reading ? as.reading : reading_;
+        waited_last_ = nullptr;
+        if (const std::tuple key{std::string(what), u->program, !u->at}; waited_for_.size() < 256 || waited_for_.count(key)) ++(waited_last_ = &waited_for_[key])->times;
     }
     return u != nullptr;
 }
@@ -775,7 +778,22 @@ bool VulkanRenderer::BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size, Kind
     if (batch_in_place_ && !dev_.busy()) { batch_in_place_ = false; uses_.Clear(); }
     if (batch_in_place_ && !surfaces_.flushing() && InTheWay(as, gpu_addr, size, kind)) {
         ++(kind == Kind::Read ? why_waited_.read : kind == Kind::Write ? why_waited_.write : why_waited_.map);
-        if (!FlushBatch(flush_error_)) return false;
+        const auto from = std::chrono::steady_clock::now();
+        // Not for everything that is on its way: for the batches that do it there.
+        const AddressSpace::Place at = as.Resolve(gpu_addr, size);
+        bool ok = true;
+        while (ok) {
+            const InPlaceUse* const u = uses_.Over(at, kind == Kind::Read, dev_.completed());
+            if (!u) break;
+            const u64 batch = u->batch;
+            if (!Overlapped() || dev_.results_wanted()) { ok = FlushBatch(flush_error_); break; }
+            ok = (batch <= dev_.batches() || dev_.Kick(flush_error_)) && dev_.WaitFor(batch, flush_error_);
+        }
+        if (kind == Kind::Read && waited_last_) {
+            std::lock_guard<std::mutex> g(waited_lock_);
+            waited_last_->ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
+        }
+        if (!ok) return false;
     }
     const u64 end = gpu_addr + size < gpu_addr ? ~u64{0} : gpu_addr + size;
     if (dev_.busy() && counters_.Pending(as, gpu_addr, end) && (++why_waited_.report, !FlushBatch(flush_error_))) return false; // a report that is still to be written
@@ -2105,6 +2123,66 @@ bool VulkanRenderer::Blit(const BlitCall& b, AddressSpace& as, std::string& why)
     return true;
 }
 
+// Programs on the graphics card make the counts of later draws and launches, and the game copies them to where these look for them. Copied
+// by the processor, each of these copies would wait for all the work before it. The place is one of a program's writes from here on.
+bool VulkanRenderer::CopyBytes(u64 from, u64 to, u64 size, AddressSpace& as) {
+    if (!view_.available() || !dev_.caps().direct_images || !size || size > u64{64} << 20) return false;
+    const AddressSpace::Place in = as.Resolve(from, size), out = as.Resolve(to, size);
+    if (!in || !out || in.Overlaps(out)) return false;
+    const CachedSurface* newest = surfaces_.NewestMirror(as, from, size);
+    if (!newest) {
+        if (!batch_in_place_ || !dev_.busy()) return false;
+        const u64 done = dev_.completed();
+        if (!uses_.Over(in, true, done) && !uses_.Over(out, false, done)) return false; // (nothing to wait for)
+        if (surfaces_.any_dirty() && !surfaces_.FlushPlace(in, &as).empty()) return false;
+    }
+    if (surfaces_.any_dirty() && !surfaces_.FlushPlace(out, &as).empty()) return false;
+    dev_.BeginOperation();
+    view_.BeginOperation();
+    VkBuffer a = VK_NULL_HANDLE, b = VK_NULL_HANDLE;
+    VkDeviceSize at = 0, bt = 0;
+    if (newest && (newest = surfaces_.NewestMirror(as, from, size))) {
+        a = newest->mirror.buffer;
+        at = newest->mirror.offset + (from - newest->address);
+    } else if (!view_.Reach(as, from, size, a, at)) return false;
+    if (!view_.Reach(as, to, size, b, bt)) return false;
+    if (!newest && !view_.Find(from, size, a, at)) return false; // (the table may be new)
+    std::string why;
+    const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
+        const Functions& f = dev_.fn();
+        VkMemoryBarrier m{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        m.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        m.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &m, 0, nullptr, 0, nullptr);
+        const VkBufferCopy c{at, bt, size};
+        f.vkCmdCopyBuffer(cmd, a, b, 1, &c);
+        m.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        m.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &m, 0, nullptr, 0, nullptr);
+    }, why);
+    if (!ok) return false;
+    if (!batch_in_place_) uses_.Clear();
+    batch_in_place_ = true;
+    program_ = to; // (what the list of waits calls it)
+    surfaces_.in_place.Add(out);
+    if (!newest) NoteInPlace(in, false);
+    NoteInPlace(out, true);
+    as.WrittenByDevice();
+    std::vector<std::tuple<std::shared_ptr<GuestMemory>, u64, u64>> told;
+    for (u64 k = 0; k < size;) {
+        u64 base = 0;
+        const AddressSpace::Mapping* const map = as.Find(to + k, &base);
+        if (!map) break;
+        const u64 n = std::min(size - k, base + map->size - (to + k));
+        told.emplace_back(map->memory, map->cpu_addr + (to + k - base), n);
+        k += n;
+    }
+    dev_.Defer([told = std::move(told)] { for (const auto& [mem, addr, n] : told) mem->NotifyDeviceWrite(addr, n); });
+    view_.BeginOperation();
+    ++byte_copies_;
+    return true;
+}
+
 // A compute launch: the program's constant buffers (the QMD's eight), its global memory and shared
 // memory (in the program), one vkCmdDispatch of the grid, then the global memory written back.
 std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
@@ -2256,7 +2334,12 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     // A large launch goes on its way by itself: Windows takes the graphics card from a program whose one submission runs for 2 s
     u64 threads = 1;
     for (int k = 0; k < 3; ++k) threads *= u64{c.grid[k]} * sh.iface.compute_block[k];
-    if (threads >= u64{1} << 18 && dev_.busy() && !dev_.Kick(why)) return fail(why);
+    bool soon = false;
+    if (const auto it = awaited_.find(c.program_address); it != awaited_.end()) {
+        soon = ++it->second.launches < 8 || it->second.waits * 4 > it->second.launches;
+        if (it->second.launches > 256) { it->second.launches /= 2; it->second.waits /= 2; }
+    }
+    if ((soon || threads >= u64{1} << 18) && dev_.busy() && !dev_.Kick(why)) return fail(why);
     return {};
 }
 

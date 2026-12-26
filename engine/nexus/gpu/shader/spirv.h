@@ -182,7 +182,7 @@ struct SpirvResult {
     std::string error; // non-empty: no module (the program was not translated, or a bad target)
     // Where the program's buffers are, told to it with the records of its storage images (behind them, kHintWords for each): the
     // base pointers, by (constant buffer slot, offset); slot ~0: not one that is known. A program told nothing looks in the table.
-    std::vector<std::pair<u32, u32>> global_hints;
+    std::vector<std::pair<u32, u32>> global_hints = {};
 };
 constexpr u32 kHintWords = 8; // guest address (2 words), bytes, 0; the device's address (2 words), 0, 0
 

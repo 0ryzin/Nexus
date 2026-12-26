@@ -1457,7 +1457,7 @@ private:
         NeedShaderCache(c.gpu);
         const u64 qmd_addr = u64{regs_[0x02B4 / 4]} << 8;
         u32 q[64];
-        if (!c.as.Read(qmd_addr, q, sizeof q)) return c.Gap("GPU channel error: QMD at unmapped GPU address " + Hex(qmd_addr));
+        if (const AddressSpace::Reading what(c.as, "the description of a launch"); !c.as.Read(qmd_addr, q, sizeof q)) return c.Gap("GPU channel error: QMD at unmapped GPU address " + Hex(qmd_addr));
         auto F = [&q](u32 hi, u32 lo) { return DescriptorBits(q, hi, lo); };
         const u32 major = F(583, 580), minor = F(579, 576);
         if (major != 1 || minor != 7) return c.Gap("compute launch: QMD version " + std::to_string(major) + "." + std::to_string(minor) + " (01_07 is supported)");
@@ -1772,6 +1772,7 @@ private:
             if (multi && !Bits(v, 7, 7) && !BlockSurface(src, R(0x728), R(0x72C), R(0x730), R(0x734), R(0x738), ampere_ ? src_origin_ : Origin(R(0x73C)), src_unit, c)) return c.left_out ? Exec::Done : Exec::Stop;
             if (multi && !Bits(v, 8, 8) && !BlockSurface(dst, R(0x70C), R(0x710), R(0x714), R(0x718), R(0x71C), ampere_ ? dst_origin_ : Origin(R(0x720)), dst_unit, c)) return c.left_out ? Exec::Done : Exec::Stop;
             if (u64{count} * std::max(src_unit, dst_unit) * lines > (1ull << 30)) return c.Gap("a copy of more than 1 GiB");
+            const AddressSpace::Reading what(c.as, "the source of a copy");
             // One line between memory of a block-linear kind (nvmap's or the mapping's) and pitch memory: the GPU shows
             // each 512-byte GOB of the former row by row, 16-byte pieces of the addresses change places (a game that
             // copies a texture into a buffer this way expects it; found in Lichii's MaxwellDMA::Launch).
@@ -1789,6 +1790,8 @@ private:
                 };
                 if (!(from ? pieces(src.base, false) : c.as.Read(src.base, buf.data(), count))) return c.Gap("GPU channel error: copy from unmapped GPU address " + Hex(src.base));
                 if (!(from ? c.as.Write(dst.base, buf.data(), count) : pieces(dst.base, true))) return c.Gap("GPU channel error: copy to unmapped GPU address " + Hex(dst.base));
+            } else if (!remap && c.gpu.renderer && src.pitch && dst.pitch && (lines == 1 || (src.pitch_bytes == dst.pitch_bytes && src.pitch_bytes == count)) &&
+                       c.gpu.renderer->CopyBytes(src.Address(0, 0), dst.Address(0, 0), u64{count} * lines, c.as)) { // data that programs on the graphics card make: there
             } else {
             // block-linear sides are read and written as a whole, the lines between them one after the other
             const u64 in_row = u64{count} * src_unit, out_row = u64{count} * dst_unit;
@@ -1871,7 +1874,7 @@ bool TuringMmeDma(u32 method, u32 value, const std::array<u32, 0x1000>& regs, Am
         if (value > 0x10000 || (!queue && (at >= s.data.size() || value > s.data.size() - at))) return wrong();
         if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) { result = c.Gap(e); return true; }
         std::vector<u32> w(value);
-        if (value && !c.as.Read(addr, w.data(), size_t{value} * 4)) return unmapped("reads from");
+        if (const AddressSpace::Reading what(c.as, "what a macro asks for"); value && !c.as.Read(addr, w.data(), size_t{value} * 4)) return unmapped("reads from");
         if (queue) params.insert(params.end(), w.begin(), w.end());
         else std::copy(w.begin(), w.end(), s.data.begin() + at);
         return true;
