@@ -9,6 +9,8 @@
 #include <emmintrin.h>
 #endif
 
+#include "common/host_cpu.h"
+
 namespace nexus::video::av1 {
 namespace {
 #include "video/av1_tables.inc"
@@ -22,7 +24,7 @@ static bool plain;
 void UsePlainDsp(bool on) { plain = on; }
 const Dsp& DspFor(int bits) {
 #if defined(__x86_64__)
-    static const bool avx2 = __builtin_cpu_supports("avx2");
+    static const bool avx2 = HostHasAvx2Fma();
     if (avx2 && !plain) return kAvx2Tables[bits > 8];
 #endif
     return kTables[bits > 8];
