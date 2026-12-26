@@ -194,7 +194,7 @@ public:
         pc_var_ = m.Id();
         m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), pc_var_, ScFunction});
         if (p_.uses_global) {
-            window_of_ = GroupGlobalAccesses(p_, 8);
+            window_of_ = GroupGlobalAccesses(p_, 8, &untraced_);
             u32 n = 0;
             for (auto [access, w] : window_of_) n = std::max(n, w + 1);
             for (u32 k = 0; k < n; ++k) {
@@ -914,6 +914,13 @@ public:
         m.Put(b, OpStore, {w.host, TableWord(Op(OpIAdd, ut, {k, m.ConstU(2)}))});
         m.Put(b, OpBranch, {known});
         m.Put(b, OpLabel, {none});
+        if (iface_.direct_images && (stage_ != SpirvStage::Fragment || untraced_.count(access))) { // the address is left behind (gpu/vk/global_memory.h; pixel programs that store are drawn more slowly)
+            const u32 slot = Op(OpBitwiseAnd, u64t, {Op(OpShiftRightLogical, u64t, {a, m.ConstU(25)}), Const64(kMisses - 1)});
+            const u32 to = Op(OpIAdd, u64t, {Op(OpIAdd, u64t, {TableWord(m.ConstU(0)), Const64(kMissesAt)}), Op(OpShiftLeftLogical, u64t, {slot, m.ConstU(3)})});
+            const u32 p32 = m.Ptr(ScPhysicalStorageBuffer, ut);
+            m.Put(b, OpStore, {Op(OpConvertUToPtr, p32, {to}), Op(OpUConvert, ut, {a}), MemAligned, 4});
+            m.Put(b, OpStore, {Op(OpConvertUToPtr, p32, {Op(OpIAdd, u64t, {to, Const64(4)})}), Op(OpUConvert, ut, {Op(OpShiftRightLogical, u64t, {a, m.ConstU(32)})}), MemAligned, 4});
+        }
         m.Put(b, OpStore, {w.base, a});
         m.Put(b, OpStore, {w.size, Const64(4)});
         m.Put(b, OpStore, {w.host, TableWord(m.ConstU(0))});
@@ -1524,6 +1531,7 @@ private:
     struct Window { u32 base = 0, size = 0, host = 0; }; // variables: the range of the table a group of accesses was in last
     std::vector<Window> windows_;
     std::map<u32, u32> window_of_;
+    std::set<u32> untraced_; // accesses through pointers whose origin is not known
     std::vector<std::pair<u32, u32>> mirror_; // outputs written again for transform feedback: address, variable
     std::map<u64, u32> const64_, constd_;
     bool uses_wide_ = false;

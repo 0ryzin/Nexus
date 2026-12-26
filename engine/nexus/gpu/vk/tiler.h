@@ -44,7 +44,8 @@ public:
     // The scratch buffer, at least that large (at the time of recording: it holds what one recorded operation moves).
     bool Scratch(VkDeviceSize bytes, VkBuffer& out, std::string& why);
     // Guest memory to the scratch buffer, for a transfer from there; or from it, after a transfer to it, to guest memory.
-    void Record(VkCommandBuffer cmd, const std::vector<Part>& parts, bool to_guest);
+    // Guest memory is across the bus: it is copied as it is to or from a buffer in the card's memory, where the program works.
+    void Record(VkCommandBuffer cmd, std::vector<Part> parts, bool to_guest);
 
     u64 moved = 0; // parts so far
 
@@ -52,7 +53,8 @@ private:
     std::string Prepare();
     Device& dev_;
     GuestMemoryView& view_;
-    Device::Buffer scratch_;
+    Device::Buffer scratch_, near_; // rows in order; guest memory's bytes as they are
+    bool Room(Device::Buffer& b, VkDeviceSize bytes, std::string& why);
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
     bool failed_ = false;

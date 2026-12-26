@@ -803,7 +803,9 @@ void Session::Run() {
             c.gpu_waits = device->waits();
             const auto& w = renderer->waits();
             if (static thread_local clock::time_point told{}; clock::now() - told > std::chrono::seconds(1)) { told = clock::now(); perf_.waits = "waited for the graphics card: at synchronisation points " + std::to_string(w.sync.load()) + ", to read what it wrote " + std::to_string(w.read.load()) + ", to write what it used " +
-                          std::to_string(w.write.load()) + ", for reports " + std::to_string(w.report.load()) + ", all " + std::to_string(device->waits()) + "; pictures put in order there: " + std::to_string(renderer->tiler().moved) + "; reads in place that would have waited: " + std::to_string(renderer->spared.load()) + renderer->WaitedMostFor(); }
+                          std::to_string(w.write.load()) + ", for reports " + std::to_string(w.report.load()) + ", all " + std::to_string(device->waits()) + "; pictures put in order there: " + std::to_string(renderer->tiler().moved) + "; reads in place that would have waited: " + std::to_string(renderer->spared.load()) + renderer->WaitedMostFor() +
+                "\nimages in the card's memory: used " + std::to_string(renderer->surface_cache().mirrored) + ", filled " + std::to_string(renderer->surface_cache().mirror_uploads) + "; guest memory for programs: " +
+                std::to_string(renderer->guest_view().late()) + " parts asked for late" + (renderer->guest_view().all_for() ? ", all of it because of a program that writes anywhere" : ""); }
             c.gpu_busy_ns = device->busy_ns();
             c.batches = device->batches();
             c.draws = perf_draws_;

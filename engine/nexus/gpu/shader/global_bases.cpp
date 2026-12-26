@@ -475,7 +475,7 @@ GlobalBases FindGlobalBases(const ir::Program& p) {
     return out;
 }
 
-std::map<u32, u32> GroupGlobalAccesses(const ir::Program& p, u32 most) {
+std::map<u32, u32> GroupGlobalAccesses(const ir::Program& p, u32 most, std::set<u32>* untraced) {
     std::map<u32, u32> out;
     if (!p.uses_global) return out;
     Tracer t(p);
@@ -487,6 +487,7 @@ std::map<u32, u32> GroupGlobalAccesses(const ir::Program& p, u32 most) {
             if (in.op != Opcode::GlobalLoad && in.op != Opcode::GlobalStore && in.op != Opcode::GlobalAtomic) continue;
             const Base lo = t.Of(in.args[0]);
             const std::pair<u32, u32> key = in.aux ? std::pair{kImageSlot + in.aux - 1, 0u} : lo.kind == Base::Known ? std::pair{lo.slot, lo.offset} : std::pair{~0u, in.guest_offset};
+            if (untraced && !in.aux && lo.kind != Base::Known) untraced->insert(v);
             out[v] = groups.try_emplace(key, static_cast<u32>(groups.size())).first->second % most;
         }
     return out;

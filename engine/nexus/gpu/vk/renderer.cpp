@@ -433,7 +433,7 @@ bool VulkanRenderer::ReadInPlace(AddressSpace& as, u64 address, u64 size, VkBuff
     if (!at) return false;
     const u64 done = dev_.completed();
     if (std::none_of(batch_uses_.begin(), batch_uses_.end(), [&](const InPlaceUse& u) { return u.write && u.batch > done && (!u.at || u.at.Overlaps(at)); })) return false;
-    if (!view_.Prepare(as).empty() || !view_.Find(address, size, buffer, offset)) { buffer = VK_NULL_HANDLE; return false; }
+    if (!view_.Reach(as, address, size, buffer, offset)) { buffer = VK_NULL_HANDLE; return false; }
     if (surfaces_.any_dirty() && !surfaces_.FlushPlace(at, &as).empty()) { buffer = VK_NULL_HANDLE; return false; } // (the usual way says why)
     read_in_place_.push_back(at);
     ++spared;
@@ -1380,6 +1380,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             return "renderer: " + e;
 
     GlobalWindows gw(dev_, &view_);
+    gw.set_program(program_);
     std::vector<std::pair<u32, VkShaderStageFlagBits>> gbindings; // table binding, stage
     for (u32 j : slots) {
         const shader::CompiledShader& sh = *d.stages[j].shader;
@@ -1743,6 +1744,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     if (!surf.colors.empty() && surf.colors[0].layers.volume)
         if (std::string s = MendTable(d, surf, as); !s.empty()) notices.push_back(std::move(s));
     if (!scene_.on()) surfaces_.Trim();
+    view_.BeginOperation(); // (what it does not use any more goes)
     ++draws_;
     return {};
 }
@@ -2011,6 +2013,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     if (std::string e = texset.Add(sh, VK_SHADER_STAGE_COMPUTE_BIT, c.regs, c.cbufs.data(), as, c.sampler_via_header ? 1 : 0); !e.empty())
         return "renderer: " + e;
     GlobalWindows gw(dev_, &view_);
+    gw.set_program(program_);
     if (std::string e = gw.Add(sh, c.cbufs.data(), as); !e.empty()) return "renderer: " + e;
     ImageBlock images;
     images.binding = sh.iface.image_binding;
@@ -2100,6 +2103,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     if (std::string e = gw.WriteBack(as); !e.empty()) return fail(e);
     if (scene_.on()) LogDispatch(c, guest_images, texset.Describe(), as);
     cleanup();
+    view_.BeginOperation(); // (what it does not use any more goes)
     ++dispatches_;
     // A large launch goes on its way by itself: Windows takes the graphics card from a program whose one submission runs for 2 s
     u64 threads = 1;

@@ -10,6 +10,7 @@
 #include "common/host_alloc.h"
 #include "gpu/gpu.h"
 #include "gpu/shader/global_bases.h"
+#include "gpu/shader/spirv.h"
 
 namespace nexus::gpu::vk {
 
@@ -50,6 +51,9 @@ void GuestMemoryView::Reset() {
     dev_.Flush(why); // imports are released only when no recorded work can use them
     for (auto& [key, imp] : imports_) dev_.DestroyBuffer(imp.buf); // the memory is released before its owner
     imports_.clear();
+    for (Import& i : leaving_) dev_.DestroyBuffer(i.buf);
+    leaving_.clear();
+    wanted_.clear();
     dev_.DestroyBuffer(table_);
     dev_.DestroyBuffer(scratch_);
     as_ = nullptr;
@@ -77,6 +81,15 @@ const GuestMemoryView::Entry* GuestMemoryView::At(u64 gpu_addr, u64 size) const 
     const u64 off = gpu_addr - it->base;
     return off < it->size && size <= it->size - off ? &*it : nullptr;
 }
+bool GuestMemoryView::FindHost(u64 at, u64 size, VkBuffer& buffer, VkDeviceSize& offset) const {
+    for (const auto& [key, imp] : imports_) {
+        if (at < imp.buf.address || at + size > imp.buf.address + imp.buf.size) continue;
+        buffer = imp.buf.buffer;
+        offset = at - imp.buf.address;
+        return true;
+    }
+    return false;
+}
 u64 GuestMemoryView::Find(u64 gpu_addr, u64 size) const {
     const Entry* const e = At(gpu_addr, size);
     return e ? e->host + (gpu_addr - e->base) : 0;
@@ -89,15 +102,51 @@ bool GuestMemoryView::Find(u64 gpu_addr, u64 size, VkBuffer& buffer, VkDeviceSiz
     return true;
 }
 
+void GuestMemoryView::BeginOperation() {
+    prepared_ = nullptr;
+    for (Import& i : leaving_) {
+        dev_.DestroyBuffer(i.buf); // (after the work so far) the memory is released, then the owner
+        dev_.Defer([owner = std::move(i.owner)] {});
+    }
+    leaving_.clear();
+}
+void GuestMemoryView::Want(const AddressSpace& as, u64 gpu_addr, u64 size) {
+    if (!size) return;
+    if (as_ != &as) { wanted_.clear(); as_ = &as; as_generation_ = 0; changed_ = true; }
+    for (u64 k = gpu_addr >> kStep; k <= (gpu_addr + size - 1) >> kStep; ++k) changed_ |= wanted_.insert(k).second;
+}
+u64 GuestMemoryView::Reach(AddressSpace& as, u64 gpu_addr, u64 size) {
+    VkBuffer b;
+    VkDeviceSize at;
+    return Reach(as, gpu_addr, size, b, at) ? Find(gpu_addr, size) : 0;
+}
+bool GuestMemoryView::Reach(AddressSpace& as, u64 gpu_addr, u64 size, VkBuffer& buffer, VkDeviceSize& offset) {
+    if (!Prepare(as).empty()) return false;
+    if (Find(gpu_addr, size, buffer, offset)) return true;
+    Want(as, gpu_addr, size);
+    return changed_ && Prepare(as).empty() && Find(gpu_addr, size, buffer, offset);
+}
+void GuestMemoryView::LookForMisses(const AddressSpace& as) {
+    const u64* const missed = reinterpret_cast<const u64*>(static_cast<const u8*>(scratch_.map) + shader::kMissesAt);
+    for (u32 k = 0; k < shader::kMisses; ++k) {
+        const u64 at = missed[k];
+        if (!at || wanted_.count(at >> kStep) || !as.Find(at)) continue;
+        Want(as, at, 1);
+        ++late_;
+    }
+}
+
 std::string GuestMemoryView::Prepare(AddressSpace& as) {
-    if (prepared_ == &as) return failed_;
+    if (prepared_ == &as && !changed_) return failed_;
     std::string why;
     if (!scratch_.buffer) {
-        if (!dev_.CreateBuffer(kScratchBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true, scratch_, why)) return why;
+        if (!dev_.CreateBuffer(kScratchBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true, scratch_, why, true)) return why;
     }
-    std::memset(scratch_.map, 0, scratch_.size);
+    if (as_ == &as && !all_) LookForMisses(as);
+    std::memset(scratch_.map, 0, shader::kMissesAt + 8 * shader::kMisses); // (what goes nowhere goes to its first words)
+    if (as_ != &as) Want(as, 0, 1);
     // the same address space, unchanged, with unchanged guest memories: the table stands
-    bool same = as_ == &as && as_generation_ == as.generation() && (table_.buffer || !failed_.empty());
+    bool same = !changed_ && as_ == &as && as_generation_ == as.generation() && (table_.buffer || !failed_.empty());
     if (same) {
         for (const auto& [mem, gen] : memory_generations_)
             if (mem->MapGeneration() != gen) { same = false; break; }
@@ -113,6 +162,7 @@ std::string GuestMemoryView::Prepare(AddressSpace& as) {
 std::string GuestMemoryView::Rebuild(AddressSpace& as) {
     ++rebuilds_;
     const u64 generation = as.generation();
+    changed_ = false;
     failed_ = BuildTable(as);
     ReleaseUnused();
     as_ = &as;
@@ -124,9 +174,7 @@ std::string GuestMemoryView::Rebuild(AddressSpace& as) {
 void GuestMemoryView::ReleaseUnused() {
     for (auto it = imports_.begin(); it != imports_.end();) {
         if (it->second.used) { ++it; continue; }
-        auto owner = it->second.owner;
-        dev_.DestroyBuffer(it->second.buf); // (after the work so far) the memory is released, then the owner
-        dev_.Defer([owner = std::move(owner)] {});
+        leaving_.push_back(std::move(it->second));
         it = imports_.erase(it);
     }
 }
@@ -163,6 +211,14 @@ std::string GuestMemoryView::BuildTable(AddressSpace& as) {
             u64 off = static_cast<u64>(r.host - r.alloc), left = r.size, guest = gpu_base + (r.addr - m.cpu_addr);
             for (u64 n; left; off += n, left -= n, guest += n) { // (one longer than a piece: in several, each of them in one piece)
                 n = r.size > piece ? std::min(left, piece - off % piece) : left;
+                if (!all_) { // the steps that are wanted, as long as they follow each other
+                    const auto step_end = [&](u64 at) { return ((at >> kStep) + 1) << kStep; };
+                    const bool want = wanted_.count(guest >> kStep) != 0;
+                    u64 to = step_end(guest);
+                    while (to < guest + n && (wanted_.count(to >> kStep) != 0) == want) to = step_end(to);
+                    n = std::min(n, to - guest);
+                    if (!want) continue;
+                }
                 parts.push_back({r.alloc, r.alloc_size, off, n, guest, r.owner ? r.owner : std::shared_ptr<const void>(m.memory), r.alloc_size <= kWhole});
             }
         }
@@ -267,9 +323,9 @@ std::string GlobalWindows::Add(const shader::CompiledShader& sh, const ConstantB
         const AddressSpace::Mapping* m = readable ? as.Find(addr, &mbase) : nullptr;
         if (view_) { // only for the notification: any address works through the view
             const bool write = sh.global_written.count({slot, off}) != 0;
-            if (!m) { reach_all_ = true; notify_all_ |= write; continue; }
+            if (!m) continue; // a buffer that the program names and the game left empty
             if (write) ranges_.push_back({mbase, m->size, {}});
-            Reach r{mbase, m->size, write, true};
+            Reach r{mbase, m->size, write, true, addr};
             if (bytes && bytes <= mbase + m->size - addr) r = {addr, bytes, write};
             else if (u32 size = 0; slot == 0 && off % 16 == 0 && u64{off} + 12 <= cb.size && as.Read(cb.address + off + 8, &size, 4) && size && u64{size} <= mbase + m->size - addr)
                 r = {addr, size, write};
@@ -306,7 +362,16 @@ std::string GlobalWindows::AddImages(const shader::CompiledShader& sh, const std
 
 std::string GlobalWindows::Create(AddressSpace& as) {
     if (!used_) return {};
-    if (view_) return view_->Prepare(as);
+    if (view_) {
+        for (const Reach& r : reach_) { // (a pointer to something in a very large mapping: what is around it)
+            constexpr u64 kAround = u64{192} << 20;
+            if (!r.rows || r.size <= 2 * kAround) { view_->Want(as, r.address, r.size); continue; }
+            const u64 lo = std::max(r.address, r.at - std::min(r.at, kAround / 4)), hi = std::min(r.address + r.size, r.at + kAround);
+            view_->Want(as, lo, hi - lo);
+        }
+        if (notify_all_ && reach_all_) view_->WantAll(program_ ? program_ : 1);
+        return view_->Prepare(as);
+    }
     std::sort(ranges_.begin(), ranges_.end(), [](const Range& a, const Range& b) { return a.base < b.base; });
     std::vector<Range> merged; // mappings do not overlap: equal ones are merged
     for (const Range& r : ranges_)

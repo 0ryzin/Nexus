@@ -197,7 +197,7 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     if (const char* off = std::getenv("NEXUS_VK_ETC2"); !opt.etc2 || (off && off[0] == '0')) c.texture_etc2 = false;
     VkPhysicalDeviceVulkan12Features want12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     want12.bufferDeviceAddress = c.buffer_device_address = have12.bufferDeviceAddress;
-    c.direct_images = c.buffer_device_address && c.int64 && !(std::getenv("NEXUS_VK_MIRRORS") && *std::getenv("NEXUS_VK_MIRRORS") == '0'); // (storage images in the card's memory)
+    c.direct_images = c.buffer_device_address && c.int64 && c.vertex_stores_and_atomics && c.fragment_stores_and_atomics && !(std::getenv("NEXUS_VK_MIRRORS") && *std::getenv("NEXUS_VK_MIRRORS") == '0'); // (storage images in the card's memory)
     want12.samplerFilterMinmax = c.filter_minmax = have12.samplerFilterMinmax;
     want12.samplerMirrorClampToEdge = c.mirror_clamp_to_edge = have12.samplerMirrorClampToEdge;
 
@@ -489,7 +489,8 @@ bool Device::ImportHost(void* host, VkDeviceSize size, Buffer& out, std::string&
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.pNext = &ext;
     bi.size = size;
-    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+               VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     NEXUS_VK_TRY(f_.vkCreateBuffer(device_, &bi, nullptr, &out.buffer), "vkCreateBuffer (imported)");
     VkMemoryRequirements req;

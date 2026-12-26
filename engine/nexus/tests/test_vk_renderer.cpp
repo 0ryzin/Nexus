@@ -4259,6 +4259,12 @@ int main(int argc, char** argv) {
         as.Reserve(512 * MiB, 0x20000, 0, true, kAt);
         const auto map = [&](u64 at, u64 size) { as.Map(heap, kHeap + at * MiB, size * MiB, 0x20000, 0, true, kAt + at * MiB); };
         map(10, 1); map(11, 1); map(71, 3); map(300, 1);
+        if (dev->caps().direct_images) { // nothing before somebody asks
+            CHECK(view.Prepare(as).empty() && !view.stats().imports && !view.Find(kAt + 71 * MiB, 4), "a heap: nothing taken in unasked");
+            CHECK(view.Reach(as, kAt + 71 * MiB, 3 * MiB) && view.stats().imported_bytes == 4 * MiB && !view.Find(kAt + 300 * MiB, 4), "a heap: a part of it");
+            view.BeginOperation();
+        }
+        view.Want(as, kAt, 512 * MiB);
         std::string e = view.Prepare(as);
         auto st = view.stats();
         CHECK(e.empty() && st.imports == 3 && st.imported_bytes == 8 * MiB, "a heap taken in: %s, %llu pieces, %llu KiB", e.c_str(), (unsigned long long)st.imports, (unsigned long long)(st.imported_bytes >> 10));

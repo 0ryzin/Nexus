@@ -26,6 +26,7 @@ Tiler::~Tiler() {
     if (pipeline_) f.vkDestroyPipeline(dev_.device(), pipeline_, nullptr);
     if (layout_) f.vkDestroyPipelineLayout(dev_.device(), layout_, nullptr);
     dev_.DestroyBuffer(scratch_);
+    dev_.DestroyBuffer(near_);
 }
 
 std::string Tiler::Prepare() {
@@ -56,30 +57,34 @@ bool Tiler::Ready() {
 
 u64 Tiler::Address(AddressSpace& as, u64 gpu_addr, u64 size) {
     if (!view_.available() || !size || !Ready()) return 0;
-    if (!view_.Prepare(as).empty()) return 0;
-    return view_.Find(gpu_addr, size);
+    return view_.Reach(as, gpu_addr, size);
 }
 
 bool Tiler::Buffer(AddressSpace& as, u64 gpu_addr, u64 size, VkBuffer& buffer, VkDeviceSize& offset) {
-    return On() && view_.available() && size && view_.Prepare(as).empty() && view_.Find(gpu_addr, size, buffer, offset);
+    return On() && view_.available() && size && view_.Reach(as, gpu_addr, size, buffer, offset);
 }
 
 bool Tiler::Scratch(VkDeviceSize bytes, VkBuffer& out, std::string& why) {
-    if (scratch_.size < bytes) {
-        dev_.DestroyBuffer(scratch_); // (after the work that uses it)
-        scratch_ = {};
-        if (!dev_.CreateBuffer(std::bit_ceil(std::max<VkDeviceSize>(bytes, 4u << 20)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, scratch_, why)) {
-            dev_.DestroyBuffer(scratch_);
-            scratch_ = {};
-            return false;
-        }
-    }
+    if (!Room(scratch_, bytes, why)) return false;
     out = scratch_.buffer;
     return true;
 }
 
-void Tiler::Record(VkCommandBuffer cmd, const std::vector<Part>& parts, bool to_guest) {
+bool Tiler::Room(Device::Buffer& b, VkDeviceSize bytes, std::string& why) {
+    if (b.size < bytes) {
+        dev_.DestroyBuffer(b); // (after the work that uses it)
+        b = {};
+        if (!dev_.CreateBuffer(std::bit_ceil(std::max<VkDeviceSize>(bytes, 4u << 20)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, b, why)) {
+            dev_.DestroyBuffer(b);
+            b = {};
+            return false;
+        }
+    }
+    return true;
+}
+
+void Tiler::Record(VkCommandBuffer cmd, std::vector<Part> parts, bool to_guest) {
     const Functions& f = dev_.fn();
     auto barrier = [&](VkPipelineStageFlags from, VkAccessFlags src, VkPipelineStageFlags to, VkAccessFlags dst) {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -87,6 +92,29 @@ void Tiler::Record(VkCommandBuffer cmd, const std::vector<Part>& parts, bool to_
         mb.dstAccessMask = dst;
         f.vkCmdPipelineBarrier(cmd, from, to, 0, 1, &mb, 0, nullptr, 0, nullptr);
     };
+    // the parts that are in guest memory: their bytes come along (when they are written too: what is between the rows stays)
+    struct Far { VkBuffer buffer; VkBufferCopy c; };
+    std::vector<Far> far;
+    VkDeviceSize bytes = 0;
+    std::vector<std::pair<Part*, VkDeviceSize>> moved_parts;
+    for (Part& p : parts) {
+        const u64 size = p.pitch ? u64{p.pitch} * (p.height - 1) + p.row : p.bl.size();
+        VkBuffer b = VK_NULL_HANDLE;
+        VkDeviceSize at = 0;
+        if (bytes + size > kMost || !view_.FindHost(p.guest, size, b, at)) continue;
+        // (as far as four bytes align: copies take any, the program words)
+        far.push_back({b, {at, bytes, size}});
+        moved_parts.push_back({&p, bytes});
+        bytes += (size + 255) & ~u64{255};
+    }
+    std::string why;
+    if (bytes && Room(near_, bytes, why)) {
+        for (auto& [p, at] : moved_parts) p->guest = near_.address + at;
+        barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        for (const Far& x : far) f.vkCmdCopyBuffer(cmd, x.buffer, near_.buffer, 1, &x.c);
+    } else {
+        far.clear();
+    }
     // (the transfer to the scratch buffer, or what wrote the guest's memory; and what still reads the scratch buffer)
     barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
@@ -98,6 +126,15 @@ void Tiler::Record(VkCommandBuffer cmd, const std::vector<Part>& parts, bool to_
         f.vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof c, &c);
         f.vkCmdDispatch(cmd, (p.row + 63) / 64, (p.height + 7) / 8, p.depth);
         ++moved;
+    }
+    if (to_guest && !far.empty()) {
+        barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        for (const Far& x : far) {
+            const VkBufferCopy back{x.c.dstOffset, x.c.srcOffset, x.c.size};
+            f.vkCmdCopyBuffer(cmd, near_.buffer, x.buffer, 1, &back);
+        }
+        barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     }
     if (to_guest) barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
