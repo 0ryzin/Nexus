@@ -2721,7 +2721,7 @@ public:
         if (hdr_ && Stage() != ShaderType::TessellationInit) return Unsupported("BAR outside a tessellation control or compute shader");
         if (guard_) return Unsupported("predicated BAR");
         if (insn_.Bits(32, 8) != 0x80) return Unsupported("BAR other than SYNC");
-        if (!insn_.Bit(43) || insn_.Bits(8, 8) != 0) return Unsupported("BAR with a barrier other than immediate 0");
+        if (!insn_.Bit(43) || insn_.Bits(8, 8) > 15) return Unsupported("BAR with a barrier from a register"); // (every one is for all threads of the block: the number does not matter)
         if (insn_.Bit(44) ? insn_.Bits(20, 12) != 0 : insn_.Bits(20, 8) != 255) return Unsupported("BAR with a thread count");
         if (insn_.Bits(39, 3) != 7 || insn_.Bit(42)) return Unsupported("BAR with a predicate");
         Emit(Opcode::Barrier, Type::Void, {});

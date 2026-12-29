@@ -776,9 +776,11 @@ private:
         decltype(shader::CompiledShader::generic_outputs) written{}; // by the program before
         std::map<u32, u32> first_constants;
         auto d_stage = [&](u32 j) { return Bits(regs_[(0x2000 + j * 64) / 4], 0, 0) != 0 || (j == 4 && d.fills_rectangles); };
+        const bool own_control = d_stage(3) && !d_stage(2); // tessellation with the levels of the registers
         d.fills_rectangles = FillsRectangles(d, feedback, c);
         for (u32 j = 0; j < 6; ++j) {
-            const u32 sh = j == 4 && d.fills_rectangles ? 1u | 4u << 4 : regs_[(0x2000 + j * 64) / 4]; // SET_PIPELINE_SHADER(j): ENABLE 0:0, TYPE 7:4
+            const bool ours = (j == 4 && d.fills_rectangles) || (j == 2 && own_control);
+            const u32 sh = ours ? 1u | j << 4 : regs_[(0x2000 + j * 64) / 4]; // SET_PIPELINE_SHADER(j): ENABLE 0:0, TYPE 7:4
             if (!Bits(sh, 0, 0)) continue;
             const u32 type = Bits(sh, 7, 4);
             if ((j == 0) != (type == 0)) return c.Gap("GPU channel error: a program of type " + std::to_string(type) + " in pipeline slot " + std::to_string(j));
@@ -799,7 +801,11 @@ private:
             std::string why;
             std::map<u32, u32> constants;
             if (j == 4 && d.fills_rectangles) made = shader::FillRectangleProgram(written, FlatInputs(c.as), regs_[0x1684 / 4] & 1);
-            else if (const ProgramCode* p = ReadProgramCached(c.gpu.program_code, c.as, st.program_address, ampere_ ? shader::kAmpereHeader : shader::ShaderHeader::kSize, ampere_, st.cbufs.data(), why)) { code = &p->code; code_hash = p->hash; constants = p->constants; }
+            else if (j == 2 && own_control) {
+                std::array<u32, 6> levels;
+                for (u32 k = 0; k < 6; ++k) levels[k] = regs_[0x324 / 4 + k]; // SET_TESSELLATION_LOD_*, _INTERIOR_*
+                made = shader::PassControlProgram(written, std::clamp(regs_[0x0DCC / 4] & 0xFF, 1u, 32u), levels);
+            } else if (const ProgramCode* p = ReadProgramCached(c.gpu.program_code, c.as, st.program_address, ampere_ ? shader::kAmpereHeader : shader::ShaderHeader::kSize, ampere_, st.cbufs.data(), why)) { code = &p->code; code_hash = p->hash; constants = p->constants; }
             else return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + why);
             if (j == 0) { // VERTEX_CULL_BEFORE_FETCH: compiled with the vertex program that follows it
                 if (!d_stage(1)) return c.Gap("draw: vertex program A without a vertex program B");
@@ -810,7 +816,7 @@ private:
                 continue;
             }
             shader::StageInterface iface;
-            iface.ampere = ampere_ && !(j == 4 && d.fills_rectangles);
+            iface.ampere = ampere_ && !ours;
             iface.constants = std::move(constants);
             if (j == 1 && !program_a.empty()) {
                 iface.first_program = static_cast<u32>(program_a.size());

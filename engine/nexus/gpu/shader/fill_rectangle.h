@@ -17,4 +17,8 @@ namespace nexus::gpu::shader {
 // pixel program does not interpolate, which come from the first vertex or the last.
 std::vector<u8> FillRectangleProgram(const std::array<u32, kVaryingWords>& components, const std::array<u32, kVaryingWords>& flat, bool provoking_last);
 
+// Tessellation without a control program (OpenGL and the console allow it, Vulkan does not): the patch's vertices go on as
+// they are, with the levels of the 3D engine's registers (four at the sides, two inside).
+std::vector<u8> PassControlProgram(const std::array<u32, kVaryingWords>& components, u32 vertices, const std::array<u32, 6>& levels);
+
 } // namespace nexus::gpu::shader

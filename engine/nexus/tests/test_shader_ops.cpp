@@ -603,6 +603,7 @@ int main() {
         if (const char* dir = std::getenv("NEXUS_SPIRV_OUT")) {
             if (FILE* f = std::fopen((std::string(dir) + "/compute_shared.spv").c_str(), "wb")) { std::fwrite(r.words.data(), 4, r.words.size(), f); std::fclose(f); }
         }
+        CHECK(build({sts(0, 0xFF, 8), bar | u64{3} << 8}, 64).Translated(), "a barrier of another number");
         CHECK(!build({sts(0, 0xFF, 8)}, 0).Translated(), "shared memory without a declared size: refused");
         CHECK(build({lds(0, 1, 0xFF, 8)}, 64).Translated(), "LDS.U8");
     }

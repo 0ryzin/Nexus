@@ -1378,6 +1378,14 @@ int main(int argc, char** argv) {
             CHECK(r.Submit(gap), "BOTHSRCALPHA: %s", gap.c_str());
             fetch(r);
             CHECK((px[0] & 0xFFFFFF) == 0x808080 || (px[0] & 0xFFFFFF) == 0x7F7F7F, "BOTHSRCALPHA: %08x", px[0]);
+            // A program with one colour only: the second is black, not whatever was there
+            r.Setup(colours, 1.0f);
+            r.Put(kTarget, fill.data(), fill.size() * 4);
+            r.Inc(0x133C, {0, 0x8006, 0xC900, 0xC901});
+            r.Draw();
+            CHECK(r.Submit(gap), "dual-source blending without a second colour: %s", gap.c_str());
+            fetch(r);
+            CHECK((px[0] & 0xFFFFFF) == 0xFFFFFF, "dual-source blending without a second colour: %08x", px[0]);
         } else std::printf("dual-source blending: not on this device\n");
     }
 
@@ -1755,7 +1763,7 @@ int main(int argc, char** argv) {
             r.IncSub(1, 0x1608, {u32(kRegion >> 32), u32(kRegion)});
             r.IncSub(1, 0x02B4, {u32(kQmd >> 8)});
             r.IncSub(1, 0x02BC, {3});
-            r.Draw();
+            r.Draw(); // (on a busy machine the launch may have ended by then: neither is needed)
             const u64 spared = renderer.spared, waited = renderer.waits().read;
             const bool ok = r.Submit(gap);
             u32 px = 0;
@@ -1767,7 +1775,7 @@ int main(int argc, char** argv) {
             const float want = constants ? 0.75f : e[1];
             const float got = float(constants ? px >> 24 : px >> 8 & 0xFF) / 255;
             CHECK(ok && std::fabs(got - want) < 0.03f, "%s that a launch wrote: %s, %g instead of %g", constants ? "constants" : "vertices", gap.c_str(), got, want);
-            if (dev->caps().host_import && (constants || dev->caps().vertex_formats)) CHECK(renderer.spared == spared + 1 && renderer.waits().read == waited, "%s that a launch wrote: %llu read in place, %llu waits", constants ? "constants" : "vertices",
+            if (dev->caps().host_import && (constants || dev->caps().vertex_formats)) CHECK((renderer.spared == spared + 1 || renderer.spared == spared) && renderer.waits().read == waited, "%s that a launch wrote: %llu read in place, %llu waits", constants ? "constants" : "vertices",
                                                                                    (unsigned long long)(renderer.spared - spared), (unsigned long long)(renderer.waits().read - waited));
         }
         { // a program that chooses its constants with a register can reach 64 KiB of them; the buffer is bound with that size and only
@@ -4371,20 +4379,22 @@ int main(int argc, char** argv) {
     // Tessellation: the triangle cut into smaller ones, which together give the triangle's own picture; the control
     // program's stores name no vertex. Two of the three spacings change the cut and not the picture.
     if (!dev->caps().tessellation) std::printf("tessellation: the device has none\n");
-    else for (u32 spacing = 0; spacing < 3; ++spacing) {
+    else for (u32 way = 0; way < 4; ++way) { // (3: without a control program, the levels from the registers)
+        const u32 spacing = way % 3;
         Rig r(&renderer);
         r.Setup(colours, 1.0f);
         const auto control = shader_programs::TessControl(), evaluation = shader_programs::TessEvaluation();
         r.Put(kRegion + 0x800, control.data(), control.size());
         r.Put(kRegion + 0x1000, evaluation.data(), evaluation.size());
-        r.Inc(0x2000 + 2 * 64, {1u | (2u << 4)}); r.Inc(0x2004 + 2 * 64, {0x800});
+        if (way < 3) { r.Inc(0x2000 + 2 * 64, {1u | (2u << 4)}); r.Inc(0x2004 + 2 * 64, {0x800}); }
+        else r.Inc(0x0324, {Fb(2), Fb(3), Fb(5), 0, Fb(4), 0});
         r.Inc(0x2000 + 3 * 64, {1u | (3u << 4)}); r.Inc(0x2004 + 3 * 64, {0x1000});
         r.Inc(0x0320, {1u | (spacing << 4) | (2u << 8)});   // triangles
         r.Inc(0x0DCC, {3});                                 // patches of three vertices
         r.Target(0xD5, true, kW * 4);
         r.Put(kTarget, std::vector<u8>(kW * kH * 4, 0).data(), kW * kH * 4);
         r.Inc(0x1618, {spacing ? 14u : 4u}); r.Inc(0xD74, {0}); r.Inc(0xD78, {3}); r.Inc(0x1614, {0}); // (patches too when it says triangles)
-        CHECK(r.Submit(gap), "tessellated draw: %s", gap.c_str());
+        CHECK(r.Submit(gap), "tessellated draw %u: %s", way, gap.c_str());
         std::vector<u8> px(kW * kH * 4);
         r.Get(kTarget, px.data(), px.size());
         int bad = 0;
@@ -4396,7 +4406,7 @@ int main(int argc, char** argv) {
                 for (int c = 0; c < 3; ++c) if (std::abs(p[c] - e[c] * 255.0f) > 2.0f) { ++bad; break; }
                 if (p[3] != 255) ++bad;
             }
-        CHECK(bad == 0, "tessellation, spacing %u: %d pixels differ", spacing, bad);
+        CHECK(bad == 0, "tessellation, way %u: %d pixels differ", way, bad);
     }
     // Pipelines made by other threads: a piece of the scene is not there or there in full, never something else; a draw
     // that may be the only one waits, also for a pipeline that is being made.
@@ -4476,6 +4486,11 @@ int main(int argc, char** argv) {
         st = view.stats();
         CHECK(e.empty() && view.Find(kAt + 10 * MiB, 4) == before && view.Find(kAt + 12 * MiB, 58 * MiB) && st.imported_bytes == 66 * MiB, "a heap taken in: more of it (%llu KiB in %llu)", (unsigned long long)(st.imported_bytes >> 10), (unsigned long long)st.imports);
         view.Reset();
+    }
+    if (dev->busy_ns()) { // the clock: draws and launches by their programs
+        const std::string most = dev->BusyMostFor();
+        CHECK(most.find("draws with pixel program") != std::string::npos && most.find("launches of program") != std::string::npos && most.find("copies") != std::string::npos, "the card's time by program:%s", most.c_str());
+        if (std::getenv("NEXUS_TEST_TIMES")) std::printf("%.0f ms in all%s\n", double(dev->busy_ns()) / 1e6, most.c_str());
     }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

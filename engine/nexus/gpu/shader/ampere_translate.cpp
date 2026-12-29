@@ -852,10 +852,23 @@ private:
     bool Atomg() { // ATOMG, RED
         const u32 op = i_.Op();
         const bool red = op == 0x98E || op == 0x9A6, floats = op == 0x9A3 || op == 0x9A6;
-        u32 what;
-        if (!AtomicOp(87, red ? 3 : 4, floats, what)) return false;
+        u32 what = 0;
+        const bool wide = red && !floats && (i_.Bits(73, 3) == 2 || i_.Bits(73, 3) == 3); // 64 bits, of which nothing is read back
+        const u32 way = i_.Bits(87, 3);
+        if (wide && way != 0 && (way < 5 || way > 7)) return Unsupported("a 64-bit atomic minimum or maximum");
+        if (wide) { what = way == 0 ? AtomAdd : way == 5 ? AtomAnd : way == 6 ? AtomOr : AtomXor; }
+        else if (!AtomicOp(87, red ? 3 : 4, floats, what)) return false;
         const auto a = op == 0x3A8 ? Address(i_.Bit(72), -1, false) : Address(i_.Bit(red ? 90 : 70) || i_.Bit(76), i_.Bit(76) ? -1 : 64, i_.Bit(72));
         const u32 old = Effect(Opcode::GlobalAtomic, Type::U32, {a.first, a.second, RegAt(i_.Bits(32, 8), 0)}, what);
+        if (wide) { // its two halves one by one: a sum's carry goes on to the high one, so that all of them together come out right
+            u32 high = RegAt(i_.Bits(32, 8), 1);
+            if (what == AtomAdd) {
+                const u32 low = RegAt(i_.Bits(32, 8), 0), sum = U(Opcode::IAdd, {old, low});
+                high = U(Opcode::IAdd, {high, Emit(Opcode::Select, Type::U32, {Emit(Opcode::ICmp, Type::U1, {sum, low}, I_Lt), ImmU(1), ImmU(0)})});
+            }
+            const u32 lo = U(Opcode::IAdd, {a.first, ImmU(4)}); // (8-byte aligned: no carry)
+            Effect(Opcode::GlobalAtomic, Type::U32, {lo, a.second, high}, what);
+        }
         if (!red) SetD(old);
         return true;
     }

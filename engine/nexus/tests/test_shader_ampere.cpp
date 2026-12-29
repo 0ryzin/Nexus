@@ -249,7 +249,11 @@ int main() {
         p << Raw(0xB82).F(16, 8, 17).F(24, 8, RZ).F(38, 16, 12).F(54, 5, 25).F(73, 3, 4);
         p << Raw(0x986).F(24, 8, 0).F(32, 8, 8).F(40, 24, 0x80).F(64, 6, 4).F(72, 1, 1).F(73, 3, 4).F(90, 1, 1).F(91, 1, 1);
         p << Raw(0x387).F(24, 8, RZ).F(32, 8, 9).F(40, 24, 4).F(73, 3, 4) << Raw(0x983).F(16, 8, 18).F(24, 8, RZ).F(32, 6, URZ).F(40, 24, 4).F(73, 3, 4).F(91, 1, 1);
+        const auto red64 = [](u32 op, u32 off) { return Raw(0x98E).F(24, 8, 0).F(32, 8, 20).F(40, 24, off).F(64, 6, 4).F(72, 1, 1).F(73, 3, 2).F(87, 3, op).F(90, 1, 1).F(91, 1, 1); };
+        p << red64(0, 0x90) << red64(6, 0x98); // RED.ADD.64, RED.OR.64 with r20, r21
+        mem[0x500001090ull] = 0xFFFFFFF0u; mem[0x500001094ull] = 7; mem[0x500001098ull] = 0x100; mem[0x50000109Cull] = 0x200;
         const Out o = Run(p, [&](ir::ThreadState& s) {
+            s.r[20] = 0x20; s.r[21] = 0x1000;
             s.r[0] = 0xFFFFF000; s.r[1] = 4; s.r[256 + 4] = 0x2000; s.r[256 + 5] = 0; // 0x4FFFFF000 + 0x2000
             s.r[256 + 6] = static_cast<u32>(0x500001000ull >> 4); s.r[256 + 7] = static_cast<u32>(0x500001000ull >> 36) | 0x100 << 13;
             s.global_read = [&](u64 at, nexus::u32& v) { const auto it = mem.find(at); if (it == mem.end()) return false; v = it->second; return true; };
@@ -261,6 +265,7 @@ int main() {
         CHECK(o.s.r[16] == 0x01020304u * 3, "a constant buffer by its descriptor: %08x", o.s.r[16]);
         CHECK(o.s.r[17] == CbufValue(17, 256 + 12), "root table 25");
         CHECK(mem[0x500001080ull] == o.s.r[8], "STG");
+        CHECK(mem[0x500001090ull] == 0x10 && mem[0x500001094ull] == 0x1008 && mem[0x500001098ull] == 0x120 && mem[0x50000109Cull] == 0x1200, "RED of 64 bits: %x %x, %x %x", mem[0x500001090ull], mem[0x500001094ull], mem[0x500001098ull], mem[0x50000109Cull]);
         CHECK(o.s.r[18] == o.s.r[9], "STL, LDL");
     }
     { // an unknown instruction and a modifier not known are refused by name

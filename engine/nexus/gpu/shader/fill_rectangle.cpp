@@ -102,4 +102,28 @@ std::vector<u8> FillRectangleProgram(const std::array<u32, kVaryingWords>& compo
     return out;
 }
 
+std::vector<u8> PassControlProgram(const std::array<u32, kVaryingWords>& components, u32 vertices, const std::array<u32, 6>& levels) {
+    u32 header[20] = {};
+    auto set = [&](u32 bit, u32 width, u32 v) { for (u32 k = 0; k < width; ++k) header[(bit + k) / 32] |= ((v >> k) & 1) << ((bit + k) % 32); };
+    set(0, 5, 1); set(5, 5, 3); set(10, 4, 2); // a tessellation control program
+    set(88, 8, vertices);                      // a thread for each vertex
+    set(188, 4, 0xF); set(428, 4, 0xF);        // the position, in and out
+    for (u32 k = 0; k < 128; ++k)
+        if (components[k / 32] >> (k % 32) & 1) { set(192 + k, 1, 1); set(432 + k, 1, 1); }
+    constexpr u32 kVertex = 0, kValue = 1, kOwn = 255; // (a store that names no vertex is to the thread's own)
+    Code c;
+    c.Emit(Code::Ops(0xf0c8, kVertex, 0, 0x11));     // S2R: the thread's number
+    c.Emit(Code::Ops(0xefd0, kVertex, kVertex, 0));  // ISBERD
+    const auto pass = [&](u32 address) { c.Load(kValue, address, kVertex); c.Store(kValue, address, kOwn); };
+    for (u32 k = 0; k < 4; ++k) pass(0x70 + 4 * k);
+    for (u32 k = 0; k < 4 * kVaryingSlots; ++k) if (components[k / 32] >> (k % 32) & 1) pass(0x80 + 4 * k);
+    for (u32 k = 0; k < 6; ++k) { c.Mov(kValue, levels[k]); c.Emit(Code::Ops(0xeff0, kValue, 255, 4 * k, kOwn) | u64{1} << 31); } // (of the patch)
+    c.Emit(0xe30000000000000full | Code::kAlways);   // EXIT
+    while (c.words.size() % 4) c.Emit(0x50b0000000070f00ull);
+    std::vector<u8> out(sizeof header + c.words.size() * 8);
+    std::memcpy(out.data(), header, sizeof header);
+    std::memcpy(out.data() + sizeof header, c.words.data(), c.words.size() * 8);
+    return out;
+}
+
 } // namespace nexus::gpu::shader

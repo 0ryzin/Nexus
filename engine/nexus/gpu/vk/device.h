@@ -114,6 +114,8 @@ public:
     std::string Fault(VkResult r);
     std::function<void(u64 key, const std::string& what)> on_suspect; // the shader that was at work when the device was lost
     void Mark(VkCommandBuffer cmd, const DeviceMark& m);
+    // How long the device worked for each program (0: copies, clears and all else), the most first: where its time goes.
+    std::string BusyMostFor() const;
     PFN_vkCmdSetDiscardRectangleEXT set_discard_rectangles() const { return discard_rectangles_; } // (max_discard_rectangles > 0)
     VkDevice device() const { return device_; }
     VkInstance instance() const { return instance_; }
@@ -188,6 +190,7 @@ public:
             open_ = true;
         } else {
             EndPass();
+            Time(cmd_, false, 0);
             Serialise();
         }
         record(cmd_);
@@ -271,6 +274,7 @@ private:
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
         u64 number = 0;                          // (0: free)
+        std::vector<std::pair<bool, u64>> timed; // what each clock reading of the batch began: a launch, of a program
         std::vector<Buffer> chunks;
         std::vector<VkDescriptorPool> pools;
         std::vector<std::function<void()>> deferred;
@@ -290,6 +294,11 @@ private:
     bool Retire(bool wait, std::string& why);    // the oldest one; false when it has not completed (or failed: why)
     bool BeginOneTime(std::string& why);
     void Serialise();
+    static constexpr u32 kTimed = 254;            // clock readings of a batch, besides its start and end
+    void Time(VkCommandBuffer cmd, bool compute, u64 program);
+    struct TimeOf { u64 times = 0, ns = 0; };
+    mutable std::mutex times_lock_;
+    std::map<std::pair<bool, u64>, TimeOf> times_of_;
     void BeginPass(const Pass& p);
     void DestroyBufferNow(Buffer& b);
     // Shared buffers and descriptor pools: `used` ones in the order they were filled, the last one being

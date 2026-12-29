@@ -1338,7 +1338,8 @@ public:
             } else if (WritesColor(t)) {
                 if (!iface_.dual_source) color_var_[t] = Var(ScOutput, m.Vec(ScalarOf(iface_.color_output[t]), 4), {{DecLocation, t}});
                 else if (t < 2) color_var_[t] = Var(ScOutput, m.Vec(ScalarOf(iface_.color_output[0]), 4), {{DecLocation, 0}, {DecIndex, t}});
-            }
+            } else if (t == 1 && iface_.dual_source && WritesColor(0)) // blending reads it: something known, as a component that is not written
+                color_var_[t] = Var(ScOutput, m.Vec(ScalarOf(iface_.color_output[0]), 4), {{DecLocation, 0}, {DecIndex, t}});
         if (p_.sample_mask_reg >= 0) sample_mask_ = Var(ScOutput, m.Array(m.I32(), 1), {{DecBuiltIn, BuiltInSampleMask}});
         if (p_.depth_reg >= 0) frag_depth_ = Var(ScOutput, m.F32(), {{DecBuiltIn, BuiltInFragDepth}});
         return true;

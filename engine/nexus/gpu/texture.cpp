@@ -208,6 +208,8 @@ bool LayoutTexture(const TextureHeader& h, const TextureStorage& s, TextureLayou
         out.level.push_back(l);
         if (offset > (1ull << 30)) { why = "a texture larger than 1 GiB"; return false; }
     }
+    // More levels than its size allows (the header may say so; they take their place in memory): the last one is a texel, and Vulkan takes no more.
+    if (const u32 most = static_cast<u32>(std::bit_width(std::max({out.level[0].width, out.level[0].height, out.level[0].depth}))); levels > most) { out.levels = most; out.level.resize(most); }
     out.layer_stride = block0 ? (offset + block0 - 1) / block0 * block0 : offset;
     out.total_bytes = out.layer_stride * (layers - 1) + offset;
     if (out.total_bytes > (1ull << 30)) { why = "a texture larger than 1 GiB"; return false; }

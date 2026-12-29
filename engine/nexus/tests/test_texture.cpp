@@ -54,6 +54,12 @@ int main() {
         }
         CHECK(l.layer_stride == 24576 && l.total_bytes == 2 * 24576 + 21504, "layer stride %llu, total %llu", (unsigned long long)l.layer_stride, (unsigned long long)l.total_bytes);
     }
+    { // more levels than a 4x8 texture has: four count (8, 4, 2, 1), in the place that all of them take
+        TextureLayout l, right;
+        std::string why;
+        CHECK(LayoutTexture(DecodeTic(tic_tsc::BlockLinear(0x08, 2, 0x10000, 4, 8, 1, 0, 9).w), TextureComponents(0x08), l, why) && l.levels == 4 && l.level.size() == 4, "too many levels: %u %s", l.levels, why.c_str());
+        CHECK(LayoutTexture(DecodeTic(tic_tsc::BlockLinear(0x08, 2, 0x10000, 4, 8, 1, 0, 3).w), TextureComponents(0x08), right, why) && right.levels == 4 && l.level[3].offset == right.level[3].offset, "its own levels");
+    }
     { // DXT1 130x66: 33 x 17 blocks of 8 bytes (264 bytes a row: 5 GOBs wide), block height 2 GOBs kept (17 rows > 8)
         const auto t = tic_tsc::BlockLinear(0x24, 2, 0x10000, 130, 66, 1, 1);
         TextureLayout l;

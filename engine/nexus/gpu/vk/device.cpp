@@ -350,7 +350,7 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
         const u32 bits = d->family_ < n ? q[d->family_].timestampValidBits : 0;
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        qi.queryCount = 2 * kSlots;
+        qi.queryCount = (2 + kTimed) * kSlots;
         if (bits && p.limits.timestampPeriod > 0 && f.vkCreateQueryPool(d->device_, &qi, nullptr, &d->times_) == VK_SUCCESS) {
             d->tick_ns_ = static_cast<double>(p.limits.timestampPeriod);
             d->time_mask_ = bits >= 64 ? ~u64{0} : (u64{1} << bits) - 1;
@@ -628,7 +628,7 @@ void Device::BeginPass(const Pass& p) {
 }
 
 void Device::EndPass() {
-    if (in_pass_) f_.vkCmdEndRenderPass(cmd_);
+    if (in_pass_) { f_.vkCmdEndRenderPass(cmd_); Time(cmd_, false, 0); }
     in_pass_ = false;
 }
 
@@ -687,7 +687,30 @@ void Device::Serialise() {
     f_.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
+void Device::Time(VkCommandBuffer cmd, bool compute, u64 program) {
+    std::vector<std::pair<bool, u64>>& timed = slots_[slot_].timed;
+    if (!times_ || cmd != cmd_ || timed.size() >= kTimed || (timed.empty() ? !program : timed.back() == std::pair{compute, program})) return;
+    timed.push_back({compute, program});
+    f_.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, times_, (2 + kTimed) * slot_ + 1 + static_cast<u32>(timed.size()));
+}
+
+std::string Device::BusyMostFor() const {
+    std::vector<std::pair<std::pair<bool, u64>, TimeOf>> all;
+    { std::lock_guard<std::mutex> g(times_lock_); all.assign(times_of_.begin(), times_of_.end()); }
+    std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
+    std::string out;
+    for (size_t k = 0; k < all.size() && k < 24; ++k) {
+        char b[160];
+        const auto& [what, t] = all[k];
+        if (what.second) std::snprintf(b, sizeof b, "\n    %.0f ms, %llu times: %s program 0x%llx", static_cast<double>(t.ns) / 1e6, static_cast<unsigned long long>(t.times), what.first ? "launches of" : "draws with pixel", static_cast<unsigned long long>(what.second));
+        else std::snprintf(b, sizeof b, "\n    %.0f ms, %llu times: copies, clears and all else", static_cast<double>(t.ns) / 1e6, static_cast<unsigned long long>(t.times));
+        out += b;
+    }
+    return out;
+}
+
 void Device::Mark(VkCommandBuffer cmd, const DeviceMark& m) {
+    Time(cmd, m.compute, m.compute ? m.program[0] : m.program[1] ? m.program[1] : m.program[0]);
     if (!set_checkpoint_) return;
     marks_[++mark_ % marks_.size()] = m;
     set_checkpoint_(cmd, reinterpret_cast<const void*>(static_cast<uintptr_t>(mark_)));
@@ -764,11 +787,25 @@ bool Device::Retire(bool wait, std::string& why) {
     --flying_;
     s.number = 0;
     u64 t[2];
-    if (times_ && r == VK_SUCCESS && f_.vkGetQueryPoolResults(device_, times_, 2 * static_cast<u32>(&s - slots_), 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+    if (times_ && r == VK_SUCCESS && f_.vkGetQueryPoolResults(device_, times_, (2 + kTimed) * static_cast<u32>(&s - slots_), 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
         const u64 begin = std::max(t[0] & time_mask_, last_end_), end = t[1] & time_mask_; // (one may begin while the one before ends)
         if (end > begin && static_cast<double>(end - begin) * tick_ns_ < 10e9) busy_ns_ += static_cast<u64>(static_cast<double>(end - begin) * tick_ns_);
+        std::vector<u64> at(s.timed.size());
+        if (!at.empty() && f_.vkGetQueryPoolResults(device_, times_, (2 + kTimed) * static_cast<u32>(&s - slots_) + 2, static_cast<u32>(at.size()), at.size() * 8, at.data(), 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            std::lock_guard<std::mutex> g(times_lock_);
+            u64 from = begin;
+            for (size_t k = 0; k <= at.size(); ++k) { // what one began goes on to the next
+                const u64 to = k < at.size() ? at[k] & time_mask_ : end;
+                if (to <= from) continue;
+                TimeOf& t = times_of_[k ? s.timed[k - 1] : std::pair<bool, u64>{}];
+                ++t.times;
+                t.ns += static_cast<u64>(static_cast<double>(to - from) * tick_ns_);
+                from = to;
+            }
+        }
         last_end_ = end;
     }
+    s.timed.clear();
     if (r == VK_SUCCESS) r = f_.vkResetFences(device_, 1, &s.fence);
     if (r == VK_SUCCESS) r = f_.vkResetCommandBuffer(s.cmd, 0);
     if (r != VK_SUCCESS && lost_.empty()) lost_ = std::string("waiting for the device: ") + ResultName(r) + Fault(r);
@@ -798,7 +835,7 @@ bool Device::Kick(std::string& why, const Semaphores& sem) {
     s.number = ++batches_;
     slot_ = (slot_ + 1) % kSlots;
     ++flying_;
-    if (times_) f_.vkCmdWriteTimestamp(s.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, times_, 2 * static_cast<u32>(&s - slots_) + 1);
+    if (times_) f_.vkCmdWriteTimestamp(s.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, times_, (2 + kTimed) * static_cast<u32>(&s - slots_) + 1);
     VkResult r = f_.vkEndCommandBuffer(s.cmd);
     if (r == VK_SUCCESS) {
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -859,9 +896,10 @@ bool Device::BeginOneTime(std::string& why) {
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     NEXUS_VK_TRY(f_.vkBeginCommandBuffer(cmd_, &begin), "vkBeginCommandBuffer");
     if (times_) {
-        f_.vkCmdResetQueryPool(cmd_, times_, 2 * slot_, 2);
-        f_.vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, times_, 2 * slot_);
+        f_.vkCmdResetQueryPool(cmd_, times_, (2 + kTimed) * slot_, 2 + kTimed);
+        f_.vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, times_, (2 + kTimed) * slot_);
     }
+    slots_[slot_].timed.clear();
     if (flying_) Serialise(); // after those before it
     return true;
 }
