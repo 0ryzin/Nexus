@@ -66,7 +66,7 @@ int main(int argc, char**) {
     if (!api || !info || !start || !status || !stop) { std::printf("engine abi: %d checks, %d failures\n", checks, failures); return 1; }
     CHECK(api() == 2, "interface version 2 (%d)", api());
     const std::string i = info();
-    CHECK(i.find("\"name\":\"NEXUS independent engine\"") != std::string::npos && i.find("\"api\":2") != std::string::npos, "info JSON: %s", i.c_str());
+    CHECK(i.find("\"name\":\"NEXUS\"") != std::string::npos && i.find("\"api\":2") != std::string::npos, "info JSON: %s", i.c_str());
     char buf[4096];
     CHECK(status(buf, sizeof buf) > 0 && std::string(buf).find("\"state\":\"idle\"") != std::string::npos, "idle before a start: %s", buf);
     CHECK(start("{not json") == -2 && start("{\"title\":\"x\"}") == -2, "bad requests refused (-2)");

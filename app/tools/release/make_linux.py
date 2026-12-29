@@ -155,7 +155,7 @@ def stage_independent(lib_path, dest, commit):
     got = engine_info(out)
     if got["api"] != nexus_api_version():
         sys.exit(f"independent engine interface {got['api']} does not match NEXUS ({nexus_api_version()}); nothing made")
-    m = {"name": got["info"].get("name", "NEXUS independent engine"), "version": got["info"].get("version", "0.0.0"), "api": got["api"],
+    m = {"name": got["info"].get("name", "NEXUS"), "version": got["info"].get("version", "0.0.0"), "api": got["api"],
          "commit": commit, "upstreamBase": "none (independently implemented)", "platform": "linux",
          "files": {"nexus_engine.so": sha256(out)}}
     with open(os.path.join(dest, "engine.json"), "w") as f:

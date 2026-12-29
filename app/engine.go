@@ -614,7 +614,7 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 		if who.Independent {
 			req.ImportSaves = e.app.Saves.ForImport(profileID, g.TitleID)
 			if len(req.ImportSaves) > 0 {
-				e.app.Log.Printf("saves: the independent engine copies this game's save the first time it starts there (the save itself is not changed)")
+				e.app.Log.Printf("saves: NEXUS's own engine copies this game's save the first time it starts there (the save itself is not changed)")
 			}
 		}
 	}
@@ -1097,7 +1097,7 @@ func (e *Emulator) monitor(host EngineHost, st RunState, frameGenOn bool) {
 	result := map[string]any{"gameKey": st.GameKey, "title": st.Title, "seconds": secs, "mode": firstNonEmpty(st.Mode, "game"), "emulator": engineID}
 	if final.Missing > 0 {
 		result["missing"] = final.Missing
-		e.app.Log.Printf("engine: %s asked for %d thing(s) the independent engine does not have (last: %s)", st.Title, final.Missing, final.MissingLast)
+		e.app.Log.Printf("engine: %s asked for %d thing(s) NEXUS's own engine does not have (last: %s)", st.Title, final.Missing, final.MissingLast)
 	}
 	if crashed {
 		tail := tailFile(filepath.Join(e.DataDir(), "log", "eden_log.txt"), 12, func(l string) bool {
@@ -1397,7 +1397,7 @@ func nexusLaunchError(code, engineMsg string, started bool) *LaunchError {
 		// these messages are written by the NEXUS engine itself
 		le.Message = firstNonEmpty(engineMsg, "The game could not be started.")
 	case "engine": // the independent engine: it names what it does not have, or the game's own fault
-		le.Message = "The independent NEXUS engine could not go on with this game."
+		le.Message = "NEXUS could not go on with this game."
 		le.Detail = engineMsg + "\n\nThe production engine can be chosen again in Settings › NEXUS Engine."
 	default:
 		if started {

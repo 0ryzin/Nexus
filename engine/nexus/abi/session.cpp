@@ -475,7 +475,7 @@ void Session::Missing(std::string_view what) {
 
 void Session::Run() {
     namespace fsys = std::filesystem;
-    if (!req_.applet.empty()) return Fail("unsupported", "the independent engine does not run system applets (" + req_.applet + ")");
+    if (!req_.applet.empty()) return Fail("unsupported", "NEXUS's own engine does not run system applets (" + req_.applet + ")");
     const fsys::path data = P(req_.data_dir), own = data / "independent";
     std::error_code ec;
     fsys::create_directories(own / "sdmc", ec);
@@ -500,7 +500,7 @@ void Session::Run() {
     dopt.least_anisotropy = shown.anisotropy;
     dopt.index = shown.device;
     auto device = gpu::vk::Device::Create(dopt, why);
-    if (!device) return Fail("vulkan", "no Vulkan device for the independent engine: " + why);
+    if (!device) return Fail("vulkan", "no Vulkan device for NEXUS: " + why);
     auto renderer = std::make_unique<gpu::vk::VulkanRenderer>(*device);
     renderer->pipeline_cache().background = shown.background_shaders;
     auto presenter = gpu::vk::Presenter::Create(*device, *window_, why);
@@ -650,7 +650,7 @@ void Session::Run() {
             std::string why;
             { std::lock_guard<std::mutex> l(m_); why = missing_.empty() ? "" : "\n" + missing_.back(); }
             KeepReport();
-            std::ofstream(P(ReportPath(".trail.txt")), std::ios::trunc | std::ios::binary) << trail_.Text("NEXUS independent engine " NEXUS_ENGINE_VERSION ", " + S(P(req_.game).filename()) + why, [&] { auto t = rt.kernel().DescribeThreads(); for (std::string& w : rt.kernel().DescribeWork()) t.push_back(std::move(w)); return t; }());
+            std::ofstream(P(ReportPath(".trail.txt")), std::ios::trunc | std::ios::binary) << trail_.Text("NEXUS " NEXUS_ENGINE_VERSION ", " + S(P(req_.game).filename()) + why, [&] { auto t = rt.kernel().DescribeThreads(); for (std::string& w : rt.kernel().DescribeWork()) t.push_back(std::move(w)); return t; }());
         }};
         horizon::HostConfig& cfg = rt.config();
         // the console as NEXUS's settings have it, and who plays
@@ -694,7 +694,7 @@ void Session::Run() {
         if (ext == ".nsp" || ext == ".xci" || ext == ".nca" || ext == ".nsz" || ext == ".xcz" || ext == ".nup") {
             fs::KeySet keys;
             std::string text;
-            if (!ReadFile(data / "keys" / "prod.keys", text)) { if (ext != ".nup") return Fail("no-keys", "the independent engine needs your prod.keys (NEXUS's Engine/keys folder)"); }
+            if (!ReadFile(data / "keys" / "prod.keys", text)) { if (ext != ".nup") return Fail("no-keys", "NEXUS needs your prod.keys (NEXUS's Engine/keys folder)"); }
             else if (std::string e = keys.LoadText(text); !e.empty()) return Fail("keys", "prod.keys: " + e);
             if (ReadFile(data / "keys" / "title.keys", text))
                 if (std::string e = keys.LoadTitleKeysText(text); !e.empty()) return Fail("keys", "title.keys: " + e);
@@ -727,7 +727,7 @@ void Session::Run() {
             }
             load_error = rt.LoadExeFs(files, S(game.filename()));
         } else {
-            return Fail("format", "the independent engine opens NSP, NSZ, XCI, XCZ, NUP, NCA, NRO and NSO files and ExeFS folders (" + S(game.filename()) + ")");
+            return Fail("format", "NEXUS opens NSP, NSZ, XCI, XCZ, NUP, NCA, NRO and NSO files and ExeFS folders (" + S(game.filename()) + ")");
         }
         if (!load_error.empty()) return Fail("load", program ? "the game went on to its program " + std::to_string(program) + ": " + load_error : load_error);
         if (stop_) return SetState("stopped");
@@ -735,8 +735,8 @@ void Session::Run() {
         // A Switch 2 game starts as one (its processor, clock and memory), and stops where the first thing is missing. What
         // that was is in the report; the player is told that such games do not run here yet.
         const auto fail2 = [this](const std::string& at) {
-            return Fail("unsupported-file", "This is a Nintendo Switch 2 game, and NEXUS's independent engine cannot run those yet. It stopped at: " + Short(at, 200) +
-                                                "\nThe NEXUS Engine is made for it: switch the independent engine off in Settings, NEXUS Engine, and restart NEXUS.");
+            return Fail("unsupported-file", "This is a Nintendo Switch 2 game, and NEXUS's own engine cannot run those yet. It stopped at: " + Short(at, 200) +
+                                                "\nThe NEXUS Engine is made for it: switch NEXUS's own engine off in Settings, NEXUS Engine, and restart NEXUS.");
         };
         if (switch2_) { std::lock_guard<std::mutex> g(m_); notes_ += std::string(notes_.empty() ? "" : "\n") + "Switch 2 game: support for these is being built and is not complete"; }
         if (program_id_) { // the progress the player has, before the game looks for it
@@ -833,7 +833,7 @@ void Session::Run() {
         }
         if (!perf_now_) { // (one application's programs share a log)
             char head[400];
-            std::snprintf(head, sizeof head, "NEXUS independent engine %s, %s, game %016llx, %s, %u processors, a thread for each core: %s", NEXUS_ENGINE_VERSION, device->caps().device_name.c_str(),
+            std::snprintf(head, sizeof head, "NEXUS %s, %s, game %016llx, %s, %u processors, a thread for each core: %s", NEXUS_ENGINE_VERSION, device->caps().device_name.c_str(),
                           static_cast<unsigned long long>(program_id_), opt.use_jit ? "recompiler" : "interpreter", std::thread::hardware_concurrency(), opt.core_threads ? "yes" : "no");
             if (const std::string e = perf_.Open(S(data / "log" / "independent_performance.txt"), head); !e.empty()) std::fprintf(stderr, "nexus engine: %s\n", e.c_str());
         }

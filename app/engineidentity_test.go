@@ -29,7 +29,7 @@ func TestEngineIdentity(t *testing.T) {
 		t.Error(got)
 	}
 	choose(true)
-	if got := app.Emu.Identity(); got.Name() != "Independent NEXUS engine 0.1.0" || got.Label() != "independent 0.1.0" {
+	if got := app.Emu.Identity(); got.Name() != "NEXUS 0.1.0" || got.Label() != "NEXUS 0.1.0" {
 		t.Error(got)
 	}
 	// the choice is on the disk, for the next start
@@ -41,14 +41,14 @@ func TestEngineIdentity(t *testing.T) {
 	if app.Emu.Identity().Independent {
 		t.Error("the loaded engine runs the games, not the chosen one")
 	}
-	if e := app.Emu.engineMismatch(); e == nil || e.Code != "engine-restart" || !strings.Contains(e.Detail, "Independent NEXUS engine 0.1.0") {
+	if e := app.Emu.engineMismatch(); e == nil || e.Code != "engine-restart" || !strings.Contains(e.Detail, "NEXUS 0.1.0") {
 		t.Errorf("%+v", e)
 	}
 	app.Emu.hostDir = b.IndependentDir()
 	if e := app.Emu.engineMismatch(); e != nil {
 		t.Error(e)
 	}
-	if d, _ := os.ReadFile(app.Emu.writeDiagnostic(RunState{Title: "G"}, &LaunchError{}, "")); !strings.Contains(string(d), "Engine: Independent NEXUS engine 0.1.0") {
+	if d, _ := os.ReadFile(app.Emu.writeDiagnostic(RunState{Title: "G"}, &LaunchError{}, "")); !strings.Contains(string(d), "Engine: NEXUS 0.1.0") {
 		t.Errorf("%s", d)
 	}
 }

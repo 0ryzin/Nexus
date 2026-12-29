@@ -143,7 +143,7 @@ def main():
         with open(os.path.join(ind, "nexus_engine.dll"), "rb") as f:
             digest = hashlib.sha256(f.read()).hexdigest()
         with open(os.path.join(ind, "engine.json"), "w") as f:
-            json.dump({"name": "NEXUS independent engine", "version": a.independent_version, "api": 2, "commit": nexus_commit(),
+            json.dump({"name": "NEXUS", "version": a.independent_version, "api": 2, "commit": nexus_commit(),
                        "upstreamBase": "none (independently implemented)", "platform": "windows",
                        "files": {"nexus_engine.dll": digest}}, f, indent=2)
         release["independentEngine"] = {"version": a.independent_version, "commit": nexus_commit()}

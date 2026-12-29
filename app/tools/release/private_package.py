@@ -134,7 +134,7 @@ def linux(a):
         out = os.path.join(dest, "nexus_engine.so")
         shutil.copy2(lib_path, out)
         os.chmod(out, 0o755)
-        n = {"name": "NEXUS independent engine", "version": open(os.path.join(TOP, "engine", "nexus", "VERSION")).read().strip(),
+        n = {"name": "NEXUS", "version": open(os.path.join(TOP, "engine", "nexus", "VERSION")).read().strip(),
              "api": ml.nexus_api_version(), "commit": commit, "upstreamBase": "none (independently implemented)", "platform": "linux",
              "files": {"nexus_engine.so": ml.sha256(out)}}
         with open(os.path.join(dest, "engine.json"), "w") as f:

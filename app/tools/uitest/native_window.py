@@ -67,7 +67,7 @@ async def main():
         st = state()
         check(ok and st.get("embedded") and st.get("phase") == "playing", f"the game's picture is in it ({look()}, embedded {st.get('embedded')}, {st.get('phase')})")
         check(big() == [win], f"and there is no other window {[size(w) for w in big()]}")
-        check(st.get("independent") and st.get("engineName", "").startswith("Independent NEXUS engine "), f"NEXUS says which engine runs it ({st.get('engineName')})")
+        check(st.get("independent") and st.get("engineName", "").startswith("NEXUS "), f"NEXUS says which engine runs it ({st.get('engineName')})")
         ini = open(D + "/System/Engine/config/session.ini").read()
         code = next(l.split("code:")[1].split(",")[0] for l in ini.splitlines() if l.startswith("player_0_button_a=") and "code:" in l)
         a = ({str(4 + i): chr(97 + i) for i in range(26)} | {"40": "Return", "51": "semicolon", "44": "space"})[code]

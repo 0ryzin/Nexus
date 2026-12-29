@@ -22,7 +22,7 @@ import (
 
 type PerfSample struct {
 	At         int64         `json:"at"`
-	Engine     string        `json:"engine,omitempty"`   // INDEPENDENT or PRODUCTION while a game runs: a reading belongs to one of the two
+	Engine     string        `json:"engine,omitempty"`   // NEXUS or PRODUCTION while a game runs: a reading belongs to one of the two
 	FPS        *float64      `json:"fps"`                // presented frames per second (nil: no game)
 	FrameMs    *float64      `json:"frameMs"`            // average frame time over the last second
 	CPU        *float64      `json:"cpu"`                // % of all cores
@@ -169,7 +169,7 @@ func (p *perfSampler) Sample(e *Emulator) PerfSample {
 			s.Shaders = es.Shaders
 			s.Engine = "PRODUCTION"
 			if e.Identity().Independent {
-				s.Engine = "INDEPENDENT"
+				s.Engine = "NEXUS"
 			}
 			if p.haveFPS {
 				s.FPS = fptr(p.fps)

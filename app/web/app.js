@@ -4968,22 +4968,22 @@ async function renderEngine(p) {
   p.append(h('h3', {}, 'Supported systems'));
   const systems = info.systems?.length ? info.systems : [];
   if (!systems.length) p.append(h('p', { class: 'note' }, e.installed ? 'This engine build does not list its systems.' : 'Shown once an engine build is installed.'));
-  for (const sy of systems) p.append(infoRow(sy.name, SYS_STATUS[sy.status] || sy.status, sy.status === 'building' ? 'The independent engine recognises and loads Switch 2 games, and stops where its support ends. The production engine is the one to play them on.' : sy.id === 'switch2' ? 'Switch 2 support comes from experimental upstream work and has not been tested with games in NEXUS. NEXUS reports what actually happens per game under Compatibility.' : 'Compatibility differs per game; NEXUS records the result of every session.'));
+  for (const sy of systems) p.append(infoRow(sy.name, SYS_STATUS[sy.status] || sy.status, sy.status === 'building' ? 'NEXUS\u2019s own engine recognises and loads Switch 2 games, and stops where its support ends. The production engine is the one to play them on.' : sy.id === 'switch2' ? 'Switch 2 support comes from experimental upstream work and has not been tested with games in NEXUS. NEXUS reports what actually happens per game under Compatibility.' : 'Compatibility differs per game; NEXUS records the result of every session.'));
   if (info.renderers?.length) p.append(infoRow('Renderers', info.renderers.join(', ')));
   if (info.components?.length) p.append(rowButton('Engine components and licences', { value: String(info.components.length), sub: 'Open-source projects built into the engine.', onClick: () => alertDlg('Engine components', info.components.join('\n') + '\n\nThe engine is free software under the GPL-3.0-or-later. Licence texts and the source code offer are in the Licences folder.') }));
 
   const ind = e.independent || {};
   if (ind.present) {
-    p.append(h('h3', {}, 'Independent NEXUS engine (testing)'));
-    p.append(h('p', { class: 'note' }, 'NEXUS\u2019s own engine, implemented independently, for testing. It is not yet compatible with most games: when it reaches something it does not support, the game stops and the message names it (or goes on, below). It has its own save data and SD card (in the data folder\u2019s "independent" folder), reads your keys, and never changes the production engine\u2019s saves, NAND or settings. The production engine stays installed; switch back here at any time.'));
-    p.append(infoRow('Games run on', !ind.loaded ? 'Not loaded yet' : ind.inUse ? `Independent NEXUS engine ${ind.version || ''}` : 'Production NEXUS Engine', ind.loaded && !!ind.selected !== !!ind.inUse ? `You chose the ${ind.selected ? 'independent' : 'production'} engine: close NEXUS and open it again to use it.` : 'The loading screen, the running game\u2019s card, the performance bar and the log name it too.'));
-    p.append(rowToggle('Use the independent engine for games', !!ind.selected, async v => { await saveSettings({ emulator: { independentEngine: v } }); p.replaceChildren(); await renderEngine(p); if (ind.loaded && v !== !!ind.inUse) alertDlg('Close NEXUS and open it again', `NEXUS changes engines when it starts. Until then no game starts, so that none runs on the wrong engine. After that, games run on the ${v ? 'independent' : 'production'} engine; the loading screen names it.`); },
+    p.append(h('h3', {}, 'NEXUS (testing)'));
+    p.append(h('p', { class: 'note' }, 'NEXUS\u2019s own engine, for testing. It is not yet compatible with most games: when it reaches something it does not support, the game stops and the message names it (or goes on, below). It has its own save data and SD card (in the data folder\u2019s "independent" folder), reads your keys, and never changes the production engine\u2019s saves, NAND or settings. The production engine stays installed; switch back here at any time.'));
+    p.append(infoRow('Games run on', !ind.loaded ? 'Not loaded yet' : ind.inUse ? `NEXUS ${ind.version || ''}` : 'Production NEXUS Engine', ind.loaded && !!ind.selected !== !!ind.inUse ? `You chose ${ind.selected ? 'NEXUS' : 'the production engine'}: close NEXUS and open it again to use it.` : 'The loading screen, the running game\u2019s card, the performance bar and the log name it too.'));
+    p.append(rowToggle('Run games on NEXUS', !!ind.selected, async v => { await saveSettings({ emulator: { independentEngine: v } }); p.replaceChildren(); await renderEngine(p); if (ind.loaded && v !== !!ind.inUse) alertDlg('Close NEXUS and open it again', `NEXUS changes engines when it starts. Until then no game starts, so that none runs on the wrong engine. After that, games run on ${v ? 'NEXUS' : 'the production engine'}; the loading screen names it.`); },
       `Version ${ind.version || '?'}. Takes effect when NEXUS starts again.` + (ind.inUse ? ' In use now.' : ind.loaded ? ' Not in use now.' : '')));
     p.append(rowToggle('Go on past what the engine does not have', !!ind.keepGoing, async v => { await saveSettings({ emulator: { independentKeepGoing: v } }); },
       'For testing: the game is told that a system function is not available, or a drawing step is left out, and it goes on instead of stopping. Pictures can be wrong and the game can still stop later. Everything left out is listed below. Takes effect with the next game.'));
     if (ind.report) p.append(rowButton('What the last game needed', { value: String(ind.report.lines.length), sub: `${ind.report.title || ind.report.name} \u00b7 ${fmtDate(ind.report.time)}. System functions, graphics or films that the engine does not have yet.`,
       onClick: () => alertDlg('What the last game needed', ind.report.lines.join('\n')) }));
-    if (ind.problem) p.append(h('p', { class: 'note warn' }, 'The independent engine\u2019s files are damaged or incomplete: ' + ind.problem));
+    if (ind.problem) p.append(h('p', { class: 'note warn' }, 'NEXUS\u2019s own engine\u2019s files are damaged or incomplete: ' + ind.problem));
   }
 
   p.append(h('h3', {}, 'Engine builds'));
@@ -5378,7 +5378,7 @@ function connectEvents() {
         const r = m.data;
         if (r.error) { Sound.play('error'); launchErrorDlg(r.title, r.error); }
         else if (r.mode === 'game' && r.seconds > 0) toast(`${r.title}: ${fmtPlay(r.seconds).replace('Played for', 'played for')}`, I.check, 3500);
-        if (r.missing && !r.error) toast(`The independent engine left out ${r.missing} thing${r.missing === 1 ? '' : 's'} in ${r.title}. Settings \u203a NEXUS Engine lists ${r.missing === 1 ? 'it' : 'them'}.`, I.info, 7000);
+        if (r.missing && !r.error) toast(`NEXUS left out ${r.missing} thing${r.missing === 1 ? '' : 's'} in ${r.title}. Settings \u203a NEXUS Engine lists ${r.missing === 1 ? 'it' : 'them'}.`, I.info, 7000);
         if (r.mode === 'config') { await loadState(); }
         if (r.mode === 'applet' && MiiUI.makerFor && !r.error) { const pid = MiiUI.makerFor; MiiUI.makerFor = null; toast('Miis updated from the Mii Maker', I.check); MiiUI.page(pid); }
         refreshEngine();

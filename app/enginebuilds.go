@@ -119,7 +119,7 @@ type EngineIdentity struct {
 // Name is what people read, everywhere the same.
 func (i EngineIdentity) Name() string {
 	if i.Independent {
-		return "Independent NEXUS engine " + i.Version
+		return "NEXUS " + i.Version
 	}
 	return "Production NEXUS Engine " + i.Version
 }
@@ -132,7 +132,12 @@ func (i EngineIdentity) Label() string {
 	return i.Version
 }
 
-const independentLabel = "independent "
+const independentLabel = "NEXUS "
+
+// ownEngineLabel: the label is of NEXUS's own engine (called "independent" up to test build 25).
+func ownEngineLabel(s string) bool {
+	return strings.HasPrefix(s, independentLabel) || strings.HasPrefix(s, "independent ")
+}
 
 // Identity of the engine that games run on.
 func (e *Emulator) Identity() EngineIdentity {

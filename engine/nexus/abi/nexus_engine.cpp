@@ -57,7 +57,7 @@ NEXUS_EXPORT int32_t nexus_engine_api_version(void) { return 2; }
 NEXUS_EXPORT const char* nexus_engine_info(void) {
     static const std::string info = [] {
         abi::JsonWriter w;
-        w.Str("name", "NEXUS independent engine");
+        w.Str("name", "NEXUS");
         w.Str("version", NEXUS_ENGINE_VERSION);
         w.Num("api", 2);
         w.Raw("upstream", "{\"commit\":\"" NEXUS_ENGINE_COMMIT "\",\"base\":\"none (independently implemented)\"}");

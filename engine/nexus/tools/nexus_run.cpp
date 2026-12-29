@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<nexus::host::Window> window;
     if (show) {
         std::string why;
-        window = nexus::host::Window::Create("NEXUS (independent engine)", 1280, 720, why);
+        window = nexus::host::Window::Create("NEXUS", 1280, 720, why);
         if (!window) { std::fprintf(stderr, "--window: %s\n", why.c_str()); return 2; }
     }
     std::unique_ptr<nexus::gpu::vk::Device> device;
