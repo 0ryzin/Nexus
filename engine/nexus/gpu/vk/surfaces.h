@@ -125,6 +125,17 @@ struct GuestStamp {
     u64 in_place = 0;
 };
 
+// The guest memory behind a range that is in several pieces: these, at most kPieces of them: close ones are taken as one, with what is between.
+constexpr size_t kPieces = 32;
+std::vector<AddressSpace::Place> FewPlaces(const AddressSpace& in, u64 address, u64 size);
+// f(place) for the one piece, or for each of them; for an empty place (it can be anywhere) when there is nothing.
+template <typename F> void ForPlaces(const AddressSpace& in, u64 address, u64 size, F&& f) {
+    if (const AddressSpace::Place p = in.Resolve(address, size)) return f(p);
+    const auto pieces = FewPlaces(in, address, size);
+    if (pieces.empty()) f(AddressSpace::Place{});
+    for (const auto& p : pieces) f(p);
+}
+
 // One cached guest surface.
 struct CachedSurface {
     u64 id = 0;              // never reused
@@ -132,6 +143,11 @@ struct CachedSurface {
     u64 written_at = 0;      // SurfaceCache::written_ then: the order in which surfaces were last written
     AddressSpace* as = nullptr;
     AddressSpace::Place place; // of all of it, when that is one piece of guest memory
+    std::vector<AddressSpace::Place> pieces; // when it is in several: FewPlaces
+    u64 placed_at = 0;         // the address space's generation that both are of
+    void Locate(const AddressSpace& in); // finds them again when the mappings have changed
+    template <typename F> bool AnyPlace(F&& f) const { if (place || pieces.empty()) return f(place); for (const auto& p : pieces) if (f(p)) return true; return false; }
+    bool Over(const AddressSpace::Place& p) const { return AnyPlace([&](const AddressSpace::Place& mine) { return !mine || !p || mine.Overlaps(p); }); }
     std::vector<HeldRange> held; // while dirty, where guest memory can hold pages
     GuestStamp stamp;        // of `shadow`
     bool is_depth = false;
@@ -217,8 +233,9 @@ public:
     std::string TakeError() { std::string e; e.swap(late_error_); return e; }
     // For memory in several pieces: nothing newer on the device over any of them, nothing written since `stamp`.
     bool Quiet(AddressSpace& as, u64 address, u64 size, const std::vector<AddressSpace::Place>& pieces, GuestStamp& stamp, bool blocks = false) const {
-        for (const auto& p : pieces) if (!DirtyOver(p).empty() || !Unchanged(as, address, size, p, stamp, blocks)) return false;
-        return !pieces.empty();
+        if (pieces.empty() || !stamp.cpu.valid) return false;
+        for (const auto& p : pieces) if (!OnlyMirrors(p) || in_place.Over(p, stamp.in_place, blocks)) return false;
+        return Unchanged(as, address, size, pieces[0], stamp, blocks); // (it looks at all of the memory, and at the first piece once more)
     }
     // The dirty surfaces over a place, other than `except`.
     std::vector<CachedSurface*> DirtyOver(const AddressSpace::Place& p, const CachedSurface* except = nullptr) const;

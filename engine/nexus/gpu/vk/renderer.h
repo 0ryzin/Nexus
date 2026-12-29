@@ -193,6 +193,7 @@ private:
     bool signalling_ = false; // a signal is being written: what it says is done is not looked for
     std::string AfterWork(AddressSpace& as);
     void NoteInPlace(const AddressSpace::Place& at, bool write);
+    const InPlaceUse* UseOver(const AddressSpace& as, u64 gpu_addr, u64 size, bool writes_only) const; // work on its way that uses some of it
     bool InTheWay(const AddressSpace& as, u64 gpu_addr, u64 size, Kind kind);
     Device& dev_;
     GuestMemoryView view_;

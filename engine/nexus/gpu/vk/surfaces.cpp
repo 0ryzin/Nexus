@@ -458,7 +458,7 @@ std::string SurfaceCache::Get(std::vector<u64> key, CachedSurface&& fresh, Cache
     if (slot && slot->image) {
         ++stats_.reused;
         slot->last_use = serial_;
-        if (!slot->dirty) slot->place = slot->as->Resolve(slot->address, slot->bytes); // (its mapping can have changed)
+        if (!slot->dirty) slot->Locate(*slot->as); // (its mapping can have changed)
         out = slot.get();
         return {};
     }
@@ -468,7 +468,7 @@ std::string SurfaceCache::Get(std::vector<u64> key, CachedSurface&& fresh, Cache
     s.id = ++next_id_;
     s.last_use = serial_;
     if (std::string e = Create(s); !e.empty()) { DestroySurface(s); surfaces_.erase(key); return e; }
-    s.place = s.as->Resolve(s.address, s.bytes);
+    s.Locate(*s.as);
     ++stats_.created;
     out = &s;
     return {};
@@ -535,6 +535,29 @@ std::string SurfaceCache::Framebuffer(VkRenderPass pass, const std::vector<Cache
     return {};
 }
 
+std::vector<AddressSpace::Place> FewPlaces(const AddressSpace& in, u64 address, u64 size) {
+    std::vector<AddressSpace::Place> pieces = in.Places(address, size);
+    if (pieces.size() <= kPieces) return pieces;
+    // the widest gaps stay
+    std::sort(pieces.begin(), pieces.end(), [](const auto& a, const auto& b) { return std::tie(a.memory, a.lo) < std::tie(b.memory, b.lo); });
+    std::vector<u64> gaps;
+    const auto gap = [&](size_t k) { return pieces[k].memory != pieces[k - 1].memory ? ~u64{0} : pieces[k].lo > pieces[k - 1].hi ? pieces[k].lo - pieces[k - 1].hi : 0; };
+    for (size_t k = 1; k < pieces.size(); ++k) gaps.push_back(gap(k));
+    std::nth_element(gaps.begin(), gaps.begin() + (kPieces - 1), gaps.end(), std::greater<u64>());
+    const u64 least = gaps[kPieces - 1];
+    std::vector<AddressSpace::Place> out{pieces[0]};
+    for (size_t k = 1; k < pieces.size(); ++k) {
+        if (gap(k) > least || pieces[k].memory != out.back().memory) out.push_back(pieces[k]);
+        else out.back().hi = std::max(out.back().hi, pieces[k].hi);
+    }
+    return out;
+}
+void CachedSurface::Locate(const AddressSpace& in) {
+    if (placed_at == in.generation()) return;
+    placed_at = in.generation();
+    place = in.Resolve(address, bytes);
+    pieces = place ? std::vector<AddressSpace::Place>{} : FewPlaces(in, address, bytes);
+}
 void SurfaceCache::MarkDirty(CachedSurface* s) {
     ++s->writes;
     s->written_at = ++written_;
@@ -543,7 +566,7 @@ void SurfaceCache::MarkDirty(CachedSurface* s) {
     if (on_dirty) on_dirty();
     dirty_.push_back(s);
     dirty_at_.Add(s->address, s->address + s->bytes);
-    if (s->place) dirty_in_.Add(s->place.lo, s->place.hi); else ++placeless_;
+    if (!s->place && s->pieces.empty()) ++placeless_; else s->AnyPlace([&](const AddressSpace::Place& p) { dirty_in_.Add(p.lo, p.hi); return false; });
     for (u32 k = 0; k < s->layers.chunks(); ++k)
         if (!s->as->Hold(s->address + k * s->layers.stride, s->chunk_bytes, *this, s->held)) { s->held.clear(); return; } // written back at the next synchronisation point
     ++stats_.holds;
@@ -560,7 +583,7 @@ void SurfaceCache::Clean(CachedSurface* s) {
     s->dirty = false;
     std::erase(dirty_, s);
     dirty_at_.Remove(s->address, s->address + s->bytes);
-    if (s->place) dirty_in_.Remove(s->place.lo, s->place.hi); else --placeless_;
+    if (!s->place && s->pieces.empty()) --placeless_; else s->AnyPlace([&](const AddressSpace::Place& p) { dirty_in_.Remove(p.lo, p.hi); return false; });
 }
 
 void SurfaceCache::Overwritten(const AddressSpace& as, u64 address, u64 row_bytes, u32 rows) {
@@ -579,7 +602,7 @@ std::vector<CachedSurface*> SurfaceCache::DirtyOver(const AddressSpace::Place& p
     std::vector<CachedSurface*> list;
     if (!MaybeDirty(p)) return list;
     for (CachedSurface* s : dirty_)
-        if (s != except && (!s->place || !p || s->place.Overlaps(p))) list.push_back(s); // (one that is not in one piece may be anywhere)
+        if (s != except && s->Over(p)) list.push_back(s);
     return list;
 }
 
@@ -673,7 +696,7 @@ std::string SurfaceCache::SendAhead(AddressSpace& as) {
     if (wanted_.empty() || dirty_.empty() || flushing_ || !tiler) return {};
     std::vector<CachedSurface*> list;
     for (CachedSurface* s : dirty_) {
-        if (!s->raw || s->as != &as || !s->place || s->held.empty()) continue;
+        if (!s->raw || s->as != &as || (!s->place && s->pieces.empty()) || s->held.empty()) continue;
         const auto it = wanted_.find(s->address);
         if (it == wanted_.end() || it->second.times < 3 || turn_ - it->second.turn >= 4096) continue;
         // Nobody can tell whether what was sent was looked at. So now and then one is not sent: if it is wanted all the same, the
@@ -698,7 +721,7 @@ std::string SurfaceCache::WriteInPlace(AddressSpace& as, std::vector<CachedSurfa
     std::erase_if(list, [&](CachedSurface* s) {
         if (s->raw) {
             std::vector<GuestMemoryView::Piece> to; // (its memory can be mapped, and taken in, in several pieces)
-            if (s->as != &as || !s->place || !tiler->Buffers(as, s->address, s->bytes, to)) return false;
+            if (s->as != &as || (!s->place && s->pieces.empty()) || !tiler->Buffers(as, s->address, s->bytes, to)) return false;
             VkDeviceSize done = 0;
             for (const GuestMemoryView::Piece& p : to) { copies.push_back({s->mirror.buffer, p.buffer, {s->mirror.offset + done, p.offset, p.size}}); done += p.size; }
             mine.push_back(s);
@@ -746,8 +769,8 @@ std::string SurfaceCache::WriteInPlace(AddressSpace& as, std::vector<CachedSurfa
         Clean(s);
         s->shadow.clear(); // (not known here; the image is what guest memory will hold)
         s->known = true;
-        in_place.Add(s->place);
-        if (used_in_place && !ahead) used_in_place(s->place, true); // (ahead: the pages are held, which is enough; signals need not wait for it)
+        s->AnyPlace([&](const AddressSpace::Place& p) { in_place.Add(p); return false; });
+        if (used_in_place && !ahead) s->AnyPlace([&](const AddressSpace::Place& p) { used_in_place(p, true); return false; }); // (ahead: the pages are held, which is enough; signals need not wait for it)
         Stamp(*s->as, s->address, s->bytes, s->stamp);
         ++stats_.write_backs;
     }
@@ -921,10 +944,15 @@ CachedSurface* SurfaceCache::NewestMirror(const AddressSpace& as, u64 address, u
         if (found || !s->raw || address < s->address || address + size > s->address + s->bytes) return nullptr;
         found = s;
     }
-    if (!found || !found->place) return found;
+    if (!found) return found;
     // (or something reached through another address)
+    if (!found->place) {
+        for (const CachedSurface* s : dirty_)
+            if (s != found && found->AnyPlace([s](const AddressSpace::Place& p) { return s->Over(p); })) return nullptr;
+        return found;
+    }
     const AddressSpace::Place p{found->place.memory, found->place.lo + (address - found->address), found->place.lo + (address - found->address) + size};
-    for (const CachedSurface* s : dirty_) if (s != found && (!s->place || s->place.Overlaps(p))) return nullptr;
+    for (const CachedSurface* s : dirty_) if (s != found && s->Over(p)) return nullptr;
     return found;
 }
 
@@ -966,16 +994,18 @@ std::string SurfaceCache::Mirror(AddressSpace& as, u64 address, u64 size, Cached
     s.last_use = serial_;
     s.buffer |= by_device;
     if (s.dirty) return {};
-    s.place = as.Resolve(s.address, s.bytes);
+    s.Locate(as);
     if (s.known && s.place && DirtyOver(s.place).empty() && Unchanged(as, s.address, s.bytes, s.place, s.stamp)) return {};
+    if (s.known && !s.place && !s.pieces.empty() && std::all_of(s.pieces.begin(), s.pieces.end(), [&](const auto& p) { return DirtyOver(p).empty(); }) && Quiet(as, s.address, s.bytes, s.pieces, s.stamp)) return {};
     // its bytes: on the device where it has just written them, else through the host
     ++mirror_uploads;
     Work::Did(Work::Buffers, 0, s.bytes);
     Device::Buffer staging;
     std::string why;
-    const bool near = s.place && (by_device || in_place.Near(s.place) || !DirtyOver(s.place).empty());
+    const bool near = (s.place || !s.pieces.empty()) && (by_device || s.AnyPlace([&](const AddressSpace::Place& p) { return in_place.Near(p) || !DirtyOver(p).empty(); }));
     const Because why_now(*this, "what a program reads or writes there");
-    if (near) if (std::string e = FlushPlace(s.place, &as); !e.empty()) return e;
+    std::string failed;
+    if (near && s.AnyPlace([&](const AddressSpace::Place& p) { return !(failed = FlushPlace(p, &as)).empty(); })) return failed;
     std::vector<GuestMemoryView::Piece> pieces;
     const bool there = near && tiler && tiler->Buffers(as, s.address, s.bytes, pieces);
     Stamp(as, s.address, s.bytes, s.stamp); // first: a write from now on makes it look again
@@ -995,7 +1025,7 @@ std::string SurfaceCache::Mirror(AddressSpace& as, u64 address, u64 size, Cached
             }
             GlobalBarrier(f, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
         }, why)) { dev_.DestroyBuffer(staging); return "a storage image in the graphics card's memory: " + why; }
-    if (there && used_in_place) used_in_place(s.place, false);
+    if (there && used_in_place) s.AnyPlace([&](const AddressSpace::Place& p) { used_in_place(p, false); return false; });
     dev_.DestroyBuffer(staging);
     s.known = true;
     return {};
@@ -1003,7 +1033,7 @@ std::string SurfaceCache::Mirror(AddressSpace& as, u64 address, u64 size, Cached
 
 void SurfaceCache::WroteMirror(CachedSurface* s) {
     MarkDirty(s);
-    in_place.Add(s->place); // (copies made of it are older now)
+    s->AnyPlace([&](const AddressSpace::Place& p) { in_place.Add(p); return false; }); // (copies made of it are older now)
 }
 
 std::string SurfaceCache::Supersede(AddressSpace& as, const AddressSpace::Place& p) {

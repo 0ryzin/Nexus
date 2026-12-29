@@ -450,7 +450,11 @@ std::string VulkanRenderer::BeforeInPlace(const GlobalWindows& gw, AddressSpace&
         const SurfaceCache::Because why_now(surfaces_, "what a program reaches in place");
         for (const GlobalWindows::Reach& r : gw.reach())
             if (r.device) continue;
-            else if (std::string e = surfaces_.FlushPlace(as.Resolve(r.address, r.size), &as, r.rows); !e.empty()) return e;
+            else {
+                std::string e;
+                ForPlaces(as, r.address, r.size, [&](const AddressSpace::Place& p) { if (e.empty()) e = surfaces_.FlushPlace(p, &as, r.rows); });
+                if (!e.empty()) return e;
+            }
     }
     return {};
 }
@@ -526,9 +530,17 @@ std::string VulkanRenderer::WaitedMostFor() const {
     for (size_t k = 0; k < most.size() && k < 12; ++k) s += "\n    " + most[k].second;
     return s;
 }
+const VulkanRenderer::InPlaceUse* VulkanRenderer::UseOver(const AddressSpace& as, u64 gpu_addr, u64 size, bool writes_only) const {
+    const u64 done = dev_.completed();
+    if (const AddressSpace::Place at = as.Resolve(gpu_addr, size)) return uses_.Over(at, writes_only, done);
+    if (!uses_.Over({}, writes_only, done)) return nullptr;
+    const InPlaceUse* u = nullptr;
+    ForPlaces(as, gpu_addr, size, [&](const AddressSpace::Place& p) { if (!u) u = uses_.Over(p, writes_only, done); });
+    return u;
+}
 bool VulkanRenderer::InTheWay(const AddressSpace& as, u64 gpu_addr, u64 size, Kind kind) {
     if (kind == Kind::Map) return false; // (the work goes by the host's addresses, which stay until it is done)
-    const InPlaceUse* const u = uses_.Over(as.Resolve(gpu_addr, size), kind == Kind::Read, dev_.completed());
+    const InPlaceUse* const u = UseOver(as, gpu_addr, size, kind == Kind::Read);
     if (u && kind == Kind::Read) {
         if (awaited_.size() < 1024 || awaited_.count(u->program)) ++awaited_[u->program].waits;
         std::lock_guard<std::mutex> g(waited_lock_);
@@ -570,7 +582,7 @@ void VulkanRenderer::ChooseBuffers(GlobalWindows& gw, AddressSpace& as, std::vec
     constexpr u64 kWritten = u64{32} << 10, kRead = u64{4} << 10, kMost = u64{64} << 20;
     std::vector<GlobalWindows::Reach*> rest;
     for (GlobalWindows::Reach& r : gw.reach()) {
-        bool good = r.sized && r.size >= (r.write ? kWritten : kRead) && r.size <= kMost && as.Resolve(r.address, r.size);
+        bool good = r.sized && r.size >= (r.write ? kWritten : kRead) && r.size <= kMost && GlobalWindows::Reached(as, r.address, r.size) == r.size;
         if (good)
             if (const auto it = buffer_uses_.find({r.address, r.size}); it != buffer_uses_.end()) good = it->second.not_before <= buffer_turn_;
         if (good && r.write && !looked_at_.empty())
@@ -632,7 +644,7 @@ std::string VulkanRenderer::MirrorImages(const std::vector<ImageRecordsOf>& of, 
     ChooseBuffers(gw, as, buffers);
     for (GlobalWindows::Reach* b : buffers) {
         const u64 whole = (b->size + 15) & ~u64{15};
-        uses.push_back({b->address, as.Resolve(b->address, whole) ? whole : b->size, b->write, nullptr, b});
+        uses.push_back({b->address, GlobalWindows::Reached(as, b->address, whole) == whole ? whole : b->size, b->write, nullptr, b});
     }
     if (uses.empty()) return {};
     std::sort(uses.begin(), uses.end(), [](const Use& a, const Use& b) { return a.address < b.address; });
@@ -702,13 +714,12 @@ void VulkanRenderer::AfterInPlace(const GlobalWindows& gw, const AddressSpace& a
     if (gw.reach_all() && (careful || gw.writes_anywhere())) NoteInPlace({}, gw.writes_anywhere());
     for (const GlobalWindows::Reach& r : gw.reach()) {
         if (r.device) continue;
-        const AddressSpace::Place at = as.Resolve(r.address, r.size);
-        if (r.write) surfaces_.in_place.Add(at, r.rows);
+        if (r.write) ForPlaces(as, r.address, r.size, [&](const AddressSpace::Place& p) { surfaces_.in_place.Add(p, r.rows); });
         if (!r.write && r.rows && !careful) {
             constexpr u64 kNear = u64{64} << 10;
             const u64 from = std::max(r.address, r.at & ~u64{0xFFF}), to = std::min(r.address + r.size, r.at + kNear);
-            if (from < to) NoteInPlace(as.Resolve(from, to - from), false);
-        } else NoteInPlace(at, r.write);
+            if (from < to) ForPlaces(as, from, to - from, [&](const AddressSpace::Place& p) { NoteInPlace(p, false); });
+        } else ForPlaces(as, r.address, r.size, [&](const AddressSpace::Place& p) { NoteInPlace(p, r.write); });
     }
 }
 
@@ -853,10 +864,9 @@ bool VulkanRenderer::BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size, Kind
         ++(kind == Kind::Read ? why_waited_.read : kind == Kind::Write ? why_waited_.write : why_waited_.map);
         const auto from = std::chrono::steady_clock::now();
         // Not for everything that is on its way: for the batches that do it there.
-        const AddressSpace::Place at = as.Resolve(gpu_addr, size);
         bool ok = true;
         while (ok) {
-            const InPlaceUse* const u = uses_.Over(at, kind == Kind::Read, dev_.completed());
+            const InPlaceUse* const u = UseOver(as, gpu_addr, size, kind == Kind::Read);
             if (!u) break;
             const u64 batch = u->Until(kind == Kind::Read);
             if (!Overlapped() || dev_.results_wanted()) { ok = FlushBatch(flush_error_); break; }

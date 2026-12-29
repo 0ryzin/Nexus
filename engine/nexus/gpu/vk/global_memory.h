@@ -144,6 +144,7 @@ public:
         bool sized = false;                // `address` and `size` are the buffer's own
         u64 device = 0;                    // it is in the graphics card's memory for this operation, there (not in place)
     };
+    static u64 Reached(const AddressSpace& as, u64 addr, u64 size); // how much of it is mapped without a hole
     const std::vector<Reach>& reach() const { return reach_; }
     std::vector<Reach>& reach() { return reach_; }
     bool reach_all() const { return reach_all_; }
@@ -159,6 +160,7 @@ private:
     Device& dev_;
     GuestMemoryView* view_;
     std::vector<Range> ranges_;  // copies: mappings to copy; view: mappings to notify
+    void AddRanges(const AddressSpace& as, u64 addr, u64 size);
     std::vector<Reach> reach_;
     bool reach_all_ = false;     // view: an access through a pointer that was not traced
     bool notify_all_ = false;    // view: a store through a pointer that was not traced

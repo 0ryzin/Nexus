@@ -349,6 +349,29 @@ std::string GuestMemoryView::BuildTable(AddressSpace& as) {
 
 // ---- one operation ---------------------------------------------------------------------------
 
+// A buffer can lie across mappings that follow each other (a large one that grew, or memory given in pages). (Only the first of them
+// counted at first: what programs wrote into the others was neither waited for nor seen by the copies made of it.)
+u64 GlobalWindows::Reached(const AddressSpace& as, u64 addr, u64 size) {
+    u64 end = addr;
+    while (end < addr + size) {
+        u64 base = 0;
+        const AddressSpace::Mapping* const m = as.Find(end, &base);
+        if (!m) break;
+        end = base + m->size;
+    }
+    return std::min(end - addr, size);
+}
+void GlobalWindows::AddRanges(const AddressSpace& as, u64 addr, u64 size) {
+    for (u64 at = addr; at < addr + size;) {
+        u64 base = 0;
+        const AddressSpace::Mapping* const m = as.Find(at, &base);
+        if (!m) break;
+        ranges_.push_back({base, m->size, {}});
+        at = base + m->size;
+    }
+}
+static constexpr u64 kUnknownEnd = u64{4} << 20; // how far behind its pointer a buffer without a known end is taken to go, past its mapping
+
 std::string GlobalWindows::Add(const shader::CompiledShader& sh, const ConstantBufferBinding* cbufs, AddressSpace& as) {
     if (!sh.uses_global) return {};
     used_ = true;
@@ -366,13 +389,13 @@ std::string GlobalWindows::Add(const shader::CompiledShader& sh, const ConstantB
         if (view_) { // only for the notification: any address works through the view
             const bool write = sh.global_written.count({slot, off}) != 0;
             if (!m) continue; // a buffer that the program names and the game left empty
-            if (write) ranges_.push_back({mbase, m->size, {}});
-            Reach r{mbase, m->size, write, true, addr};
-            if (bytes && bytes <= mbase + m->size - addr) r = {addr, bytes, write};
+            Reach r{mbase, std::max(m->size, addr - mbase + Reached(as, addr, kUnknownEnd)), write, true, addr};
+            if (bytes && Reached(as, addr, bytes) == bytes) r = {addr, bytes, write};
             else if (u64 next = 0; (slot == 0 || slot == shader::kRootTableSlot) && off % 16 == 0 && u64{off} + 16 <= cb.size && cb.Read(as, off + 8, &next, 8)) {
                 const u32 size = static_cast<u32>(next); // (or another pointer beside it, as the Switch 2's programs have them)
-                if (size && u64{size} <= mbase + m->size - addr && (next >> 32 ? !as.Find(next, nullptr) : slot == 0 || size <= 256u << 20)) r = {addr, size, write};
-            } else if (u32 size = 0; slot == 0 && off % 16 == 0 && u64{off} + 12 <= cb.size && cb.Read(as, off + 8, &size, 4) && size && u64{size} <= mbase + m->size - addr) r = {addr, size, write};
+                if (size && Reached(as, addr, size) == size && (next >> 32 ? !as.Find(next, nullptr) : slot == 0 || size <= 256u << 20)) r = {addr, size, write};
+            } else if (u32 size = 0; slot == 0 && off % 16 == 0 && u64{off} + 12 <= cb.size && cb.Read(as, off + 8, &size, 4) && size && Reached(as, addr, size) == size) r = {addr, size, write};
+            if (write) AddRanges(as, r.address, r.size);
             r.sized = !r.rows;
             r.base = {slot, off};
             r.shader = &sh;
@@ -380,7 +403,7 @@ std::string GlobalWindows::Add(const shader::CompiledShader& sh, const ConstantB
             continue;
         }
         if (!m) continue; // a buffer that the program names and the game left empty: what is read there goes to scratch memory of zeros
-        ranges_.push_back({mbase, m->size, {}}); // the whole mapping: accesses before and after the pointer
+        AddRanges(as, mbase, addr - mbase + kUnknownEnd); // the whole mapping: accesses before and after the pointer
     }
     return {};
 }
@@ -394,7 +417,6 @@ std::string GlobalWindows::AddImages(const shader::CompiledShader& sh, const std
         const AddressSpace::Mapping* m = as.Find(addr, &base);
         if (!m) continue; // (as a buffer that is not there)
         const bool write = sh.global_images_written.count(k) != 0;
-        if (write || !view_) ranges_.push_back({base, m->size, {}});
         u64 size = u64{w[shader::ir::ImgWidth]} * 16; // a buffer: at most 16 bytes an element
         if (w[shader::ir::ImgSliceBytes]) {
             const u64 slice = w[shader::ir::ImgSliceBytes], layers = std::max(w[shader::ir::ImgLayers], 1u);
@@ -402,7 +424,9 @@ std::string GlobalWindows::AddImages(const shader::CompiledShader& sh, const std
         } else if (w[shader::ir::ImgStride]) {
             size = u64{w[shader::ir::ImgStride]} * w[shader::ir::ImgHeight];
         }
-        reach_.push_back({addr, std::min(size, base + m->size - addr), write});
+        size = Reached(as, addr, size);
+        if (write || !view_) AddRanges(as, addr, size);
+        reach_.push_back({addr, size, write});
     }
     return {};
 }
@@ -453,7 +477,7 @@ std::string GlobalWindows::WriteBack(AddressSpace& as) const {
             for (const auto& [base, m] : as.mappings()) tell(m);
         } else {
             for (const Range& r : ranges_)
-                if (const AddressSpace::Mapping* m = as.Find(r.base)) tell(*m);
+                if (const AddressSpace::Mapping* m = as.Find(r.base)) tell(*m); // (each a mapping: AddRanges)
         }
         dev_.Defer([told = std::move(told)] { for (const auto& [mem, addr, n] : told) mem->NotifyDeviceWrite(addr, n); });
         return {};

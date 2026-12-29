@@ -364,8 +364,13 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
         // Most textures are the same as in the last picture: their image is there, and nothing was drawn or written over them.
         if (const KnownTexture& k = *t.known; k.entry && cache_ && surfaces_ && k.era == cache_->era() && !p.buffer) {
             TextureCache::Entry& e = *k.entry;
-            if (k.at_generation != as.generation()) { k.at = as.Resolve(p.header.address, p.layout.total_bytes); k.at_generation = as.generation(); }
-            if (k.at && e.initialised && e.sources.empty() && !surfaces_->MaybeDirty(k.at) && surfaces_->Unchanged(as, p.header.address, p.layout.total_bytes, k.at, e.stamp, p.layout.level[0].block_linear)) {
+            if (k.at_generation != as.generation()) {
+                k.at = as.Resolve(p.header.address, p.layout.total_bytes);
+                k.pieces = k.at ? std::vector<AddressSpace::Place>{} : as.Places(p.header.address, p.layout.total_bytes);
+                k.at_generation = as.generation();
+            }
+            if (e.initialised && e.sources.empty() && (k.at ? !surfaces_->MaybeDirty(k.at) && surfaces_->Unchanged(as, p.header.address, p.layout.total_bytes, k.at, e.stamp, p.layout.level[0].block_linear)
+                                                            : surfaces_->Quiet(as, p.header.address, p.layout.total_bytes, k.pieces, e.stamp, p.layout.level[0].block_linear))) {
                 e.last_use = tick;
                 t.cached = t.initialised = true;
                 t.upload = false;
@@ -468,7 +473,8 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
                 if (!src.surface->dirty) { sources.clear(); break; } // it shared a page with what was read, and was written back
             if (sources.empty() && p.depth) { t.Own().format = VK_FORMAT_D32_SFLOAT; t.key = TextureCache::Key(as_id_, t.plan()); e = cache_->Find(t.key); }
         }
-        if (cache_ && at && sources.empty() && !known && Tileable(p) && (surfaces_->in_place.Near(at) || !surfaces_->DirtyOver(at).empty())) {
+        const bool over_pieces = !at && !pieces.empty() && std::any_of(pieces.begin(), pieces.end(), [&](const auto& q) { return !surfaces_->DirtyOver(q).empty(); });
+        if (cache_ && (at ? surfaces_->in_place.Near(at) || !surfaces_->DirtyOver(at).empty() : over_pieces) && sources.empty() && !known && Tileable(p)) {
             // a program wrote it, or a target of another shape is over it: from there, on the device
             VkDeviceSize n = 0;
             for (u32 i = 0; i < l.levels; ++i) n += UploadBytes(p, l.level[i]) * l.layers;
@@ -480,6 +486,7 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
                         const CachedSurface* const m = surfaces_->NewestMirror(as, part, l.level[i].bytes);
                         t.parts.push_back(m ? m->mirror.address + (part - m->address) : 0);
                         if (m) continue;
+                        if (!at) { t.parts.clear(); k = l.layers - 1; break; } // (in several pieces: only what a program has just written, from where it is)
                         // from guest memory; what is newer than it goes there first (and then all that follows is there)
                         if (!surfaces_->DirtyOver(as.Resolve(part, l.level[i].bytes)).empty()) {
                             if (std::string err = surfaces_->FlushPlace(as.Resolve(part, l.level[i].bytes), &as); !err.empty()) return err;
@@ -664,7 +671,7 @@ std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags d
                     parts.push_back({t.parts[part++], to, lv.width_el * lv.element_bytes, lv.height_el, lv.depth, 0, lv.bl, lv.block_linear ? 0 : lv.pitch});
                     to += UploadBytes(t.plan(), lv);
                 }
-            if (surfaces_->used_in_place) surfaces_->used_in_place(t.place, false);
+            if (t.place && surfaces_->used_in_place) surfaces_->used_in_place(t.place, false);
         }
         surfaces_->tiler->Record(cmd, parts, false);
     }

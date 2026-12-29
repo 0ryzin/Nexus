@@ -117,6 +117,7 @@ struct KnownTexture {
     mutable VkImageView view = VK_NULL_HANDLE;
     mutable VkSampler sampler = VK_NULL_HANDLE;
     mutable AddressSpace::Place at; // in the address space's generation `at_generation`
+    mutable std::vector<AddressSpace::Place> pieces; // the same, when it is in several
 };
 
 // Seven texels of a volume, as they are in memory, for a report.
