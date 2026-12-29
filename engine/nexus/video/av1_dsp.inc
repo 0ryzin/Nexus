@@ -53,10 +53,37 @@ template <class S> void Filter(const S* s, ptrdiff_t stride, ptrdiff_t step, con
             return _mm256_sra_epi16(_mm256_add_epi16(_mm256_add_epi16(outer, inner), a), to);
         };
         const auto at = [](const S* p) AV1_LAMBDA { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)); };
+        if (!f[0] && !f[7]) { // six factors (all but the sharp filter)
+            const __m256i six[3] = {pair(1), pair(3), pair(5)}, one = _mm256_set1_epi8(1), m12 = _mm256_add_epi8(m01, one), m34 = _mm256_add_epi8(m23, one), m56 = _mm256_add_epi8(m45, one);
+            const auto sum6 = [&](__m256i v) AV1_LAMBDA {
+                const __m256i n = _mm256_add_epi16(_mm256_maddubs_epi16(_mm256_shuffle_epi8(v, m12), six[0]), _mm256_maddubs_epi16(_mm256_shuffle_epi8(v, m56), six[2]));
+                return _mm256_sra_epi16(_mm256_add_epi16(_mm256_add_epi16(n, _mm256_maddubs_epi16(_mm256_shuffle_epi8(v, m34), six[1])), a), to);
+            };
+            for (int y = 0; y < h; ++y, s += stride, o += ostride) {
+                if (w >= 16) for (int x = 0; x < w; x += 16) _mm256_storeu_si256(reinterpret_cast<__m256i*>(o + x), sum6(_mm256_inserti128_si256(_mm256_castsi128_si256(at(s + x)), at(s + x + 8), 1)));
+                else _mm_storeu_si128(reinterpret_cast<__m128i*>(o), _mm256_castsi256_si128(sum6(_mm256_castsi128_si256(at(s)))));
+            }
+            return;
+        }
         for (int y = 0; y < h; ++y, s += stride, o += ostride) { // (15 samples for 8 results: no more than there are, but for the last, which is not used)
             if (w >= 16) for (int x = 0; x < w; x += 16) _mm256_storeu_si256(reinterpret_cast<__m256i*>(o + x), sum(_mm256_inserti128_si256(_mm256_castsi128_si256(at(s + x)), at(s + x + 8), 1)));
             else _mm_storeu_si128(reinterpret_cast<__m128i*>(o), _mm256_castsi256_si128(sum(_mm256_castsi128_si256(at(s)))));
         }
+        return;
+    }
+    if (w >= 16 && !f[0] && !f[7]) { // six factors: three pairs
+        const __m128i p[3] = {Pair(f[1], f[2]), Pair(f[3], f[4]), Pair(f[5], f[6])};
+        const __m256i q[3] = {_mm256_broadcastsi128_si256(p[0]), _mm256_broadcastsi128_si256(p[1]), _mm256_broadcastsi128_si256(p[2])}, a = _mm256_broadcastsi128_si256(add);
+        for (int y = 0; y < h; ++y, s += stride, o += ostride)
+            for (int x = 0; x < w; x += 16) {
+                __m256i lo = a, hi = a;
+                for (int t = 0; t < 3; ++t) {
+                    const __m256i u = Load16(s + x + (2 * t + 1) * step), v = Load16(s + x + (2 * t + 2) * step);
+                    lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(u, v), q[t]));
+                    hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(u, v), q[t]));
+                }
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(o + x), _mm256_packs_epi32(_mm256_sra_epi32(lo, sh), _mm256_sra_epi32(hi, sh)));
+            }
         return;
     }
     if (w >= 16) {
@@ -115,7 +142,7 @@ template <class P> void Predict(const void* sv, ptrdiff_t stride, int w, int h, 
         return;
     }
     alignas(16) i16 mid[(128 + 8) * 128];
-    if (fx) Filter(s - 3 * stride, stride, 1, fx, round0, w, h + 7, mid, 128);
+    if (fx) { const int out6 = !fy[0] && !fy[7]; Filter(s - (3 - out6) * stride, stride, 1, fx, round0, w, h + 7 - 2 * out6, mid + out6 * 128, 128); } // (the outer rows are read, and count for nothing, where they are not there)
     else for (int y = 0; y < h + 7; ++y) for (int x = 0; x < w; ++x) mid[y * 128 + x] = static_cast<i16>(s[(y - 3) * stride + x] << (7 - round0));
     Filter(mid + 3 * 128, 128, 128, fy, round1, w, h, out, kPredStride);
 }
