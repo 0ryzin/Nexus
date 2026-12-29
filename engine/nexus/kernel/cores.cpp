@@ -230,14 +230,16 @@ void Kernel::CoreMain(u32 index, u64 max_instructions) {
         const u64 ran = Ticks() - started, cycles = TicksToCycles(ran);
         t->turn_ticks += ran;
         t->cpu_ticks += ran;
-        t->quiet_ticks += ran;
+        t->quiet_ticks += std::min<u64>(ran, 1'920'000); // (a slice is far shorter: the computer did something else meanwhile)
         if (t->tell_steps && !t->steps_left) {
             t->tell_steps = false;
             Trace("loop: thread " + std::to_string(t->thread_id) + " has run for " + std::to_string(t->quiet_ticks / 19'200'000) + " s without a call of the kernel, in " + NamesOf(*p, t->context, *p->memory));
-            TraceSteps(*t, 3000);
-        } else if (on_trace && p->note_steps && !t->context.aarch32 && t->quiet_told < 2 && t->quiet_ticks > (t->quiet_told ? u64{8} : u64{3}) * 19'200'000) {
-            // What does it do? Then for a while with the interpreter alone, should it be the recompiler that keeps it there.
-            t->steps_left = t->quiet_told++ ? 40'000'000 : 4'000;
+            TraceSteps(*t, 600);
+        } else if (on_trace && p->note_steps && !t->context.aarch32 && t->quiet_told < 2 && ran < u64{19'200'000} && t->quiet_ticks > (t->quiet_told ? u64{8} : u64{3}) * 19'200'000) {
+            // What does it do? A few steps are noted. (Once these were 40 million, by the interpreter alone: the computer had stood
+            // still for 29 seconds, the thread was only copying a film, and from then on it ran at a crawl.)
+            ++t->quiet_told;
+            t->steps_left = 4'000;
             t->tell_steps = true;
         }
         t->cpu_cycles += cycles;

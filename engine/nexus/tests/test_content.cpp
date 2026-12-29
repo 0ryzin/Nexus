@@ -11,7 +11,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "common/zstd.h"
 #include "fs/bucket_tree.h"
@@ -334,7 +337,7 @@ void Forms(const std::string& dir) {
 // A long stream goes through a temporary file, as far as it is read; what is told, and giving up.
 void Long(const std::string& dir) {
     std::vector<u8> z = {0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x38}; // blocks of one byte repeated, 128 KiB window
-    const u32 blocks = 800, size = 128 * 1024;
+    const u32 blocks = 803, size = 128 * 1024;
     for (u32 k = 0; k < blocks; ++k) { const u32 h = (k + 1 == blocks) | 1 << 1 | size << 3; z.insert(z.end(), {static_cast<u8>(h), static_cast<u8>(h >> 8), static_cast<u8>(h >> 16), static_cast<u8>(k)}); }
     const u64 total = u64{blocks} * size;
     fs::Unpack u;
@@ -347,9 +350,26 @@ void Long(const std::string& dir) {
     {
         fs::ZstdStorage s(std::make_shared<fs::MemoryStorage>(z), total, u);
         u8 b[3];
-        CHECK(!s.Ready(0, 1) && s.Read(size - 1, b, 3) && b[0] == 0 && b[1] == 1 && b[2] == 1 && s.Ready(size - 1, 3), "the start");
-        CHECK(s.Read(total - 1, b, 1) && b[0] == static_cast<u8>(blocks - 1) && told > total / 2 && s.Ready(0, static_cast<size_t>(total)), "the end");
+        CHECK(!s.Ready(0, 1) && s.Read(size - 1, b, 3) && b[0] == 0 && b[1] == 1 && b[2] == 1 && !s.Ready(size - 1, 3), "the start"); // (a file is never read under a lock that a game's cores need)
+        CHECK(s.Read(total - 1, b, 1) && b[0] == static_cast<u8>(blocks - 1) && told > total / 2, "the end");
         CHECK(s.Read(300 * u64{size} - 1, b, 2) && b[0] == static_cast<u8>(299) && b[1] == static_cast<u8>(300) && !s.Read(total - 1, b, 2), "back in the middle");
+    }
+    { // read by several threads at once, while it is unpacked and after
+        fs::ZstdStorage s(std::make_shared<fs::MemoryStorage>(z), total, u);
+        std::atomic<int> wrong = 0;
+        std::vector<std::thread> readers;
+        for (u32 t = 0; t < 4; ++t)
+            readers.emplace_back([&, t] {
+                std::mt19937 rnd(t + 1);
+                std::vector<u8> d(300000);
+                for (int k = 0; k < 200; ++k) {
+                    const u64 most = std::min<u64>(total, (u64{static_cast<u64>(k)} + 1) * total / 150), n = 1 + rnd() % std::min<u64>(d.size(), most), at = rnd() % (most - n + 1);
+                    if (!s.Read(at, d.data(), static_cast<size_t>(n))) { ++wrong; continue; }
+                    for (u64 i = 0; i < n; i += 997) wrong += d[static_cast<size_t>(i)] != static_cast<u8>((at + i) / size);
+                }
+            });
+        for (std::thread& t : readers) t.join();
+        CHECK(!wrong, "read by several threads: %d wrong", wrong.load());
     }
     go_on = false;
     {
