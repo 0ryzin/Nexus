@@ -667,7 +667,7 @@ std::string SurfaceCache::SendAhead(AddressSpace& as) {
     if (wanted_.empty() || dirty_.empty() || flushing_ || !tiler) return {};
     std::vector<CachedSurface*> list;
     for (CachedSurface* s : dirty_) {
-        if (!s->raw || s->buffer || s->as != &as || !s->place || s->held.empty()) continue;
+        if (!s->raw || s->as != &as || !s->place || s->held.empty()) continue;
         const auto it = wanted_.find(s->address);
         if (it == wanted_.end() || it->second.times < 3 || turn_ - it->second.turn >= 4096) continue;
         // Nobody can tell whether what was sent was looked at. So now and then one is not sent: if it is wanted all the same, the
@@ -871,7 +871,7 @@ std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
     std::lock_guard<std::mutex> l(backs_lock_);
     for (const CachedSurface* s : list) {
         if (s->buffer && processor_ && looked_at.size() < 64) looked_at.push_back({s->address, s->bytes});
-        if (s->raw && !s->buffer && processor_ == 1) {
+        if (s->raw && processor_ == 1) {
             if (wanted_.size() > 4096) wanted_.clear();
             Wanted& w = wanted_[s->address];
             if (w.kept_since) w.kept_since = 0, w.sent = 0; // (it was kept to see this)
@@ -881,7 +881,13 @@ std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
         const std::pair key{std::string(processor_ == 1 ? "the processor, to read " : processor_ == 2 ? "the processor, to write over " : "") + (because_ ? because_ : "something else"), s->buffer ? "a buffer" : s->raw ? "an image" : s->is_depth ? "a depth target" : "a colour target"};
         if (backs_.size() > 128 && !backs_.count(key)) continue;
         Back& b = backs_[key];
-        ++b.times;
+        if (!b.times++) {
+            char t[200];
+            const auto w = wanted_.find(s->address);
+            std::snprintf(t, sizeof t, "; the first: 0x%llx, %llu bytes, %u x %u%s, wanted %u times, sent %u", static_cast<unsigned long long>(s->address), static_cast<unsigned long long>(s->bytes), s->width, s->height,
+                          s->place ? "" : ", in several places", w == wanted_.end() ? 0 : w->second.times, w == wanted_.end() ? 0 : w->second.sent);
+            b.first = t;
+        }
         b.bytes += s->bytes;
         b.ns += took / list.size();
     }
@@ -893,7 +899,7 @@ std::string SurfaceCache::BackMostFor() const {
     for (const auto& [why, b] : backs_) {
         char t[260];
         std::snprintf(t, sizeof t, "%llu (%.0f ms, %.1f MiB) of %s for %s", static_cast<unsigned long long>(b.times), static_cast<double>(b.ns) / 1e6, static_cast<double>(b.bytes) / 1048576, why.second, why.first.c_str());
-        most.emplace_back(b.ns, t);
+        most.emplace_back(b.ns, t + b.first);
     }
     std::sort(most.rbegin(), most.rend());
     std::string s;

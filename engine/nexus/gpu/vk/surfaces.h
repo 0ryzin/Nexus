@@ -293,7 +293,7 @@ public:
 private:
     const char* because_ = nullptr;
     int processor_ = 0;
-    struct Back { u64 times = 0, ns = 0, bytes = 0; };
+    struct Back { u64 times = 0, ns = 0, bytes = 0; std::string first; };
     std::map<std::pair<std::string, const char*>, Back> backs_;
     mutable std::mutex backs_lock_;
     std::string WriteBack(const std::vector<CachedSurface*>& list);
