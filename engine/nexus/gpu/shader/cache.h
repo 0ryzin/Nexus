@@ -152,7 +152,7 @@ private:
     // one that another thread compiles
     struct Job { SpirvStage stage; std::vector<u8> guest; StageInterface iface; u64 code_hash; bool started = false, done = false; };
     std::shared_ptr<const CompiledShader> Make(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, u64 quick, bool apart);
-    std::shared_ptr<const CompiledShader> Look(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, u64 quick); // under lock_
+    std::shared_ptr<const CompiledShader> Look(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, u64 quick, u64 code_hash); // under lock_
     void Help();
     std::map<u64, std::shared_ptr<Job>> pending_; // by Quick; under lock_, as the three below
     std::deque<std::shared_ptr<Job>> jobs_;
@@ -161,7 +161,8 @@ private:
     std::condition_variable work_, finished_;
     static u64 Quick(SpirvStage stage, u64 code_hash, const StageInterface& iface); // of this run only: Key is what the file has
     std::multimap<u64, std::shared_ptr<const CompiledShader>> entries_;                  // by Key
-    std::unordered_multimap<u64, std::shared_ptr<const CompiledShader>> quick_;         // the same ones, by Quick: looked up at every draw
+    struct Quicker { std::shared_ptr<const CompiledShader> shader; u64 same = 0; }; // same: the hash of a program that was compared with its bytes
+    std::unordered_multimap<u64, Quicker> quick_;         // the same ones, by Quick: looked up at every draw
     Stats stats_;
 };
 

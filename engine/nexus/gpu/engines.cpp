@@ -478,8 +478,13 @@ const ProgramCode* ReadProgramCached(ProgramCodeCache& cache, AddressSpace& as, 
     if (it != cache.end() && it->second.header_bytes == header_bytes) {
         const std::vector<u8>& code = it->second.code;
         static thread_local std::vector<u8> now_there; // (only ever grows: nothing is cleared at each draw)
-        if (now_there.size() < code.size()) now_there.resize(code.size());
-        bool same = as.Read(addr, now_there.data(), code.size()) && !std::memcmp(now_there.data(), code.data(), code.size());
+        AccessObserver* const o = as.access_observer();
+        bool same = o && o->Same(as, addr, code.size(), it->second.stamp);
+        if (!same) {
+            if (now_there.size() < code.size()) now_there.resize(code.size());
+            if (o) o->Mark(as, addr, code.size(), it->second.stamp); // first: a write from now on makes it look again
+            same = as.Read(addr, now_there.data(), code.size()) && !std::memcmp(now_there.data(), code.data(), code.size());
+        }
         for (auto [at, v] : it->second.constants) {
             const ConstantBufferBinding& b = cbufs[at >> 16];
             u32 now = 0;

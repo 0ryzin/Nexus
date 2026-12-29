@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <utility>
 
 #include "kernel/kernel.h"
 #include "kernel/memory_state.h"
@@ -441,6 +443,7 @@ struct SvcImpl {
     }
     // Memory of the program (for those that have a system resource), at addresses it chooses in the alias region. Pages
     // that are mapped already (map) or not (unmap) are left as they are.
+    static constexpr u64 kMayExceed = u64{512} << 20;
     SvcStatus PhysicalMemory(SvcCall& c, bool map) {
         const u64 addr = c.X(0), size = c.X(1);
         Process& p = P(c);
@@ -458,7 +461,19 @@ struct SvcImpl {
             if (r.mapped != map) { parts.emplace_back(at, end - at); bytes += end - at; }
             at = end;
         }
-        if (map && p.UsedMemory() + bytes > p.total_memory) return Done(c, result::LimitReached);
+        if (map && p.UsedMemory() + bytes > p.total_memory) {
+            // A game that plans with all of its memory is short of the last pieces when what is counted here differs a little from
+            // the console (Ocarina of Time asked for 148 MiB more while it loaded its world, was refused, and went on with pictures at
+            // addresses without memory). So a Switch 2 game gets somewhat more, and it is told.
+            const u64 over = p.UsedMemory() + bytes - p.total_memory;
+            if (!p.switch2 || over > kMayExceed) return Done(c, result::LimitReached);
+            if (k.on_notice && !std::exchange(p.exceeded, true)) {
+                u64 physical = 0;
+                for (const auto& [at, chunk] : p.physical) physical += u64{chunk.pages} << 12;
+                k.on_notice("the game uses more memory than a console gives it, and gets it: " + std::to_string((p.UsedMemory() + bytes) >> 20) + " of " + std::to_string(p.total_memory >> 20) + " MiB (its heap " +
+                            std::to_string(p.heap_size >> 20) + ", memory it maps itself " + std::to_string(physical >> 20) + ", its system resource " + std::to_string(p.system_resource >> 20) + ")");
+            }
+        }
         for (const auto& [at, n] : parts) {
             if (!map) { p.memory->Unmap(at, n); p.used_memory -= n; }
             for (u64 a = at; a < at + n;) {

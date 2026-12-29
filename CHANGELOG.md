@@ -6,6 +6,9 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 
 ## Unreleased (after the 0.9.14 packages)
 
+- **Test build 29** (none of it tried with a game yet): the graphics card is no longer waited for at each object whose program finds its data through memory (the likely reason why *Ocarina of Time* seemed to hang at the turning logo), and
+  that game gets the last of the memory it asks for. The emulated cores share one translation of the game's code instead of making four. What a game read of its file is read ahead in its next start. Less work of the processor
+  for each object. A performance log for each game.
 - **Test build 28** (none of it tried with a game yet): *Ocarina of Time* no longer hangs at its first start or stops when a save is loaded, both causes found; its menu's film is shown. *Final Fantasy Resonance* keeps the colours each place
   has, without working them out again for each picture. Memory is found about thirty times faster in NEXUS's Windows process than in builds 26 and 27. Less waiting for slow disks. A picture that turns black is explained in the report.
 - **Test build 27** (none of it tried with a game yet): the black screen of *Ocarina of Time* has a cause at last: its triangles all came out as points. Its film is made larger by the graphics card. *Final Fantasy Resonance* no longer

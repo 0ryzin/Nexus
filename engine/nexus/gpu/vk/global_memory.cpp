@@ -127,6 +127,26 @@ bool GuestMemoryView::Reach(AddressSpace& as, u64 gpu_addr, u64 size, VkBuffer& 
     Want(as, gpu_addr, size);
     return changed_ && Prepare(as).empty() && Find(gpu_addr, size, buffer, offset);
 }
+bool GuestMemoryView::Reach(AddressSpace& as, u64 gpu_addr, u64 size, std::vector<Piece>& out) {
+    if (!Prepare(as).empty() || !size) return false;
+    for (int turn = 0; turn < 2; ++turn) {
+        const size_t before = out.size();
+        u64 done = 0;
+        while (done < size) {
+            const Entry* const e = At(gpu_addr + done, 1);
+            if (!e) break;
+            const u64 in = gpu_addr + done - e->base, n = std::min(e->size - in, size - done);
+            out.push_back({e->buffer, e->offset + in, n});
+            done += n;
+        }
+        if (done == size) return true;
+        out.resize(before);
+        if (turn) break;
+        Want(as, gpu_addr, size);
+        if (!changed_ || !Prepare(as).empty()) break;
+    }
+    return false;
+}
 void GuestMemoryView::LookForMisses(const AddressSpace& as) {
     const u64* const missed = reinterpret_cast<const u64*>(static_cast<const u8*>(scratch_.map) + shader::kMissesAt);
     for (u32 k = 0; k < shader::kMisses; ++k) {
@@ -291,6 +311,16 @@ std::string GuestMemoryView::BuildTable(AddressSpace& as) {
         ReleaseUnused();
         return BuildTable(as);
     }
+    // Mappings that follow each other here and in the import are one range: a shorter table, and one buffer for what lies across them.
+    std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.base < b.base; });
+    size_t kept = 0;
+    for (size_t k = 1; k < entries.size(); ++k) {
+        Entry& e = entries[kept];
+        const Entry& n = entries[k];
+        if (n.base == e.base + e.size && n.buffer == e.buffer && n.offset == e.offset + e.size) e.size += n.size;
+        else entries[++kept] = n;
+    }
+    if (!entries.empty()) entries.resize(kept + 1);
     if (refused) left_out = "global memory: programs read zeros in " + std::to_string(refused >> 20) + " MiB that the Vulkan device does not take in (" + left_out + "; " + std::to_string(imports_.size()) + " pieces it took)";
     const VkDeviceSize bytes = TableBytes(entries.size());
     if (table_.size < bytes) {

@@ -57,7 +57,8 @@ std::shared_ptr<GuestMemory> NewMemory(u64 base, u64 size) {
     static const bool tracked = std::getenv("NEXUS_TEST_TRACKED") != nullptr;
     if (!tracked) return std::make_shared<FlatMemory>(base, size);
     auto m = std::make_shared<mem::AddressSpace>();
-    m->MapNew(base, size, mem::PermRW);
+    if (std::getenv("NEXUS_TEST_BLOCKS")) for (u64 at = 0; at < size; at += 0x1000) m->MapNew(base + at, 0x1000, mem::PermRW); // each page an allocation of its own
+    else m->MapNew(base, size, mem::PermRW);
     return m;
 }
 // With --cache: the shaders and pipelines of a run before this one (gpu/vk/disk_cache.h).
@@ -2847,7 +2848,7 @@ int main(int argc, char** argv) {
                 for (u32 x = 0; x < kW; ++x)
                     for (u32 c = 0; c < 4; ++c) wrong += std::fabs(out[(y * kW + x) * 4 + c] - floats[place(x, y) + c] / 255.0f) > 1e-6f;
             CHECK(!wrong, "pictures in place: sampled, way %u: %d components differ", way, wrong);
-            if (dev->caps().host_import && vk::Tiler::On()) CHECK(renderer.tiler().moved >= moved + 3, "pictures in place: on the device (%llu)", (unsigned long long)(renderer.tiler().moved - moved));
+            if (!std::getenv("NEXUS_TEST_BLOCKS") && dev->caps().host_import && vk::Tiler::On()) CHECK(renderer.tiler().moved >= moved + 3, "pictures in place: on the device (%llu)", (unsigned long long)(renderer.tiler().moved - moved));
         }
         // 22b1b: pictures that programs write as storage images stay in the graphics card's memory (SurfaceCache::Mirror) through a chain of
         // programs and draws, without a wait; guest memory has them when somebody looks, and what the processor or a target wrote

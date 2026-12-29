@@ -3,10 +3,14 @@
 #include "gpu/gpu.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <iterator>
 
+#include "common/host_atomic.h"
 #include "common/thread_block.h"
+#include "common/work.h"
 
 namespace nexus::gpu {
 
@@ -163,20 +167,43 @@ void AddressSpace::CopyTo(AddressSpace& o) const {
     for (const auto& [at, n] : sparse_) o.SetSparse(at, n, true);
 }
 
+namespace {
+struct MapTimer {
+    std::chrono::steady_clock::time_point from = std::chrono::steady_clock::now();
+    ~MapTimer() { Work::Took(Work::Maps, static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count())); }
+};
+} // namespace
 void Gpu::MapUnified(u64 gpu_addr, u64 size, std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u32 kind) {
     Do([this, gpu_addr, size, memory = std::move(memory), cpu_addr, kind] {
+        const MapTimer timer;
+        if (memory) for (u64 k = cpu_addr >> kPlaceStep; k <= (cpu_addr + size - 1) >> kPlaceStep; ++k) places_.insert({memory.get(), k, gpu_addr, size});
         unified_->MapOver(gpu_addr, size, memory, cpu_addr, kind);
         for (const auto& w : unified_spaces_) if (const auto as = w.lock()) as->MapOver(gpu_addr, size, memory, cpu_addr, kind);
     });
 }
 void Gpu::UnmapUnified(std::shared_ptr<GuestMemory> memory, u64 cpu_addr, u64 size) {
     Do([this, memory = std::move(memory), cpu_addr, size] {
-        std::vector<std::pair<u64, u64>> gone;
-        for (const auto& [at, m] : unified_->mappings()) {
-            if (m.memory != memory || m.cpu_addr >= cpu_addr + size || m.cpu_addr + m.size <= cpu_addr) continue;
-            const u64 from = std::max(m.cpu_addr, cpu_addr), to = std::min(m.cpu_addr + m.size, cpu_addr + size);
-            gone.emplace_back(at + (from - m.cpu_addr), to - from);
-        }
+        const MapTimer timer;
+        if (!size) return;
+        // Where this memory has been mapped (looking through all mappings each time took longer than all else, with thousands of
+        // them): what is there now is looked at again, since the place can have got other memory since.
+        std::set<std::pair<u64, u64>> gone;
+        for (u64 k = cpu_addr >> kPlaceStep; k <= (cpu_addr + size - 1) >> kPlaceStep; ++k)
+            for (auto p = places_.lower_bound({memory.get(), k, 0, 0}); p != places_.end() && std::get<0>(*p) == memory.get() && std::get<1>(*p) == k;) {
+                const u64 lo = std::get<2>(*p), n = std::get<3>(*p);
+                bool there = false; // some of it is still this memory's
+                const auto& maps = unified_->mappings();
+                auto m = maps.upper_bound(lo);
+                if (m != maps.begin()) --m;
+                for (; m != maps.end() && m->first < lo + n; ++m) {
+                    const AddressSpace::Mapping& x = m->second;
+                    if (m->first + x.size <= lo || x.memory != memory) continue;
+                    const u64 from = std::max(x.cpu_addr, cpu_addr), to = std::min(x.cpu_addr + x.size, cpu_addr + size);
+                    if (from < to) gone.emplace(m->first + (from - x.cpu_addr), to - from);
+                    there |= x.cpu_addr < cpu_addr || x.cpu_addr + x.size > cpu_addr + size;
+                }
+                p = there ? std::next(p) : places_.erase(p);
+            }
         for (const auto& [at, n] : gone) {
             unified_->MapOver(at, n, nullptr, 0, 0);
             for (const auto& w : unified_spaces_) if (const auto as = w.lock()) as->MapOver(at, n, nullptr, 0, 0);
@@ -337,7 +364,45 @@ bool AddressSpace::Hold(u64 gpu_addr, u64 size, DeviceHolder& holder, std::vecto
     return true;
 }
 
+// Descriptors and constants are read a few bytes at a time, again and again from the same pages: each read looked for work of the
+// graphics card that has to come first, for the mapping and for the memory, which was half of what a draw cost. A page where
+// nothing was in the way is read directly until something changes.
+void AddressSpace::Focus(ThreadBlock::Lens& l, u64 page) const {
+    if (l.page == page && !l.host && l.generation == generation_ && l.again && --l.again) return;
+    l.page = page;
+    l.generation = generation_;
+    l.changes = observer_->changes;
+    l.host = nullptr;
+    l.owner.reset();
+    l.again = 8;
+    u64 base = 0;
+    const Mapping* const m = Find(page << 12, &base);
+    if (!m || base + m->size < (page + 1) << 12 || m->memory->Registers()) return;
+    l.memory = m->memory.get();
+    l.cpu = m->cpu_addr + ((page << 12) - base);
+    l.memory_generation = m->memory->MapGeneration();
+    std::vector<HostRun> run;
+    if (!m->memory->HostRuns(l.cpu, 4096, run) || run.size() != 1 || run[0].addr != l.cpu || run[0].size != 4096 || !run[0].host) return;
+    if (!observer_->Untouched(*this, page << 12, 4096, run[0].host)) return;
+    l.owner = run[0].owner;
+    l.host = run[0].host;
+}
+
 bool AddressSpace::Read(u64 gpu_addr, void* dst, size_t n) const {
+    if (observer_ && n - 1 < 1024 && (gpu_addr & 4095) + n <= 4096) {
+        const u64 page = gpu_addr >> 12;
+        ThreadBlock::Lens& l = MyThread().lenses[page & 63];
+        if (l.page == page && l.host && l.generation == generation_ && l.changes == observer_->changes) {
+            const GuestMemory& m = *static_cast<const GuestMemory*>(l.memory); // (as long as the generation is the same, it is there)
+            const u64 now = m.MapGeneration();
+            if (now != l.memory_generation && !m.MappedSince(l.cpu, 4096, l.memory_generation + 1)) l.memory_generation = now;
+            static const bool check = std::getenv("NEXUS_CHECK_LENS") != nullptr; // tests: whether that is so
+            if (check && now == l.memory_generation && !observer_->Untouched(*this, gpu_addr & ~u64{4095}, 4096, l.host)) { std::fprintf(stderr, "a page is read directly although work is in the way\n"); std::abort(); }
+            if (now == l.memory_generation) { HostLoad(dst, l.host + (gpu_addr & 4095), n); return true; }
+        }
+        if (!observer_->BeforeAccess(const_cast<AddressSpace&>(*this), gpu_addr, n, AccessObserver::Kind::Read)) return false;
+        Focus(l, page);
+    } else
     if (observer_ && n && !observer_->BeforeAccess(const_cast<AddressSpace&>(*this), gpu_addr, n, AccessObserver::Kind::Read)) return false;
     u8* out = static_cast<u8*>(dst);
     while (n) {

@@ -3,6 +3,7 @@
 // mappings, and copies through mappings that span several CPU ranges.
 #include <vector>
 #include <random>
+#include <map>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -147,10 +148,45 @@ void Quiet() {
     CHECK(good && at == kAt + all && runs.size() == 65, "host runs: %zu", runs.size());
 }
 
+// The Switch 2's one address space: memory that is unmapped goes from every place it was mapped at, and from no other.
+static void UnifiedTests() {
+    gpu::Gpu g;
+    const std::shared_ptr<GuestMemory> mem[2] = {std::make_shared<FlatMemory>(0x10000000, 0x2000000), std::make_shared<FlatMemory>(0x10000000, 0x2000000)};
+    constexpr u64 kPage = 0x10000;
+    std::map<u64, std::pair<int, u64>> want; // GPU page: which memory, its page there
+    std::mt19937 r(3);
+    u32 wrong = 0;
+    for (u32 round = 0; round < 6000; ++round) {
+        const int which = static_cast<int>(r() % 2);
+        const u64 n = 1 + r() % (r() % 8 ? 6 : 200), cpu = r() % (512 - n), at = 0x1000 + r() % 900;
+        if (r() % 5 < 3) {
+            g.MapUnified(at * kPage, n * kPage, mem[which], 0x10000000 + cpu * kPage, 0);
+            for (u64 k = 0; k < n; ++k) want[at + k] = {which, cpu + k};
+        } else if (r() % 8 == 0) {
+            g.MapUnified(at * kPage, n * kPage, nullptr, 0, 0);
+            for (u64 k = 0; k < n; ++k) want.erase(at + k);
+        } else {
+            g.UnmapUnified(mem[which], 0x10000000 + cpu * kPage, n * kPage);
+            std::erase_if(want, [&](const auto& w) { return w.second.first == which && w.second.second >= cpu && w.second.second < cpu + n; });
+        }
+        size_t pages = 0;
+        for (const auto& [a, m] : g.Unified().mappings()) {
+            pages += m.size / kPage;
+            for (u64 k = 0; k < m.size / kPage && !wrong; k += 1 + (round % 16 ? m.size / kPage : 0)) {
+                const auto w = want.find(a / kPage + k);
+                wrong += w == want.end() || mem[w->second.first] != m.memory || m.cpu_addr + k * kPage != 0x10000000 + w->second.second * kPage;
+            }
+        }
+        if (wrong || pages != want.size()) { CHECK(false, "unified mappings: round %u, %zu pages for %zu", round, pages, want.size()); return; }
+    }
+    CHECK(true, "unified mappings");
+}
+
 int main() {
     Quiet();
     SyncpointTests();
     AddressSpaceTests();
+    UnifiedTests();
     std::printf("gpu: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

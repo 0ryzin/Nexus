@@ -43,7 +43,7 @@ std::string PerfLog::Open(const std::string& path, const std::string& head) {
     host_before_ = HostStats::Now();
     first_memory_ = host_before_.memory;
     work_before_ = work_first_ = Work::Now();
-    sampler_ = std::make_unique<ThreadSampler>("graphics");
+    for (const char* t : {"graphics", "core 0", "core 1", "core 2"}) samplers_.push_back(std::make_unique<ThreadSampler>(t));
     return "";
 }
 void PerfLog::Frame(double ms) {
@@ -140,8 +140,8 @@ void PerfLog::Close() {
     }
     if (!slowest_.empty()) std::fprintf(file_, "the slowest frames, and what was done in each (some of it at the same time, by other threads):\n");
     for (const Slow& s : slowest_) std::fprintf(file_, "    %7.1f s: %7.1f ms: %s\n", s.at, s.ms, Made(s.work, 1).c_str());
-    if (sampler_) std::fprintf(file_, "%s\n", sampler_->List(60).c_str());
-    sampler_.reset();
+    for (size_t k = 0; k < samplers_.size(); ++k) if (const std::string l = samplers_[k]->List(k ? 20 : 60); !l.empty()) std::fprintf(file_, "%s\n", l.c_str());
+    samplers_.clear();
     std::fclose(file_);
     file_ = nullptr;
 }

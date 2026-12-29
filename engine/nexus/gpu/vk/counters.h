@@ -49,6 +49,7 @@ public:
     // The bytes in buffer 0 (STREAMING_BYTE_COUNT).
     void SetFeedbackBytes(u64 bytes);
     // Reports not yet written that touch [lo, hi).
+    std::function<void()> on_waiting; // one more place that is still to be written
     bool Pending(const AddressSpace& as, u64 lo, u64 hi) const;
     u64 samples() const; // counted by draws that have completed
     bool any_pending() const { return !waiting_.empty(); }

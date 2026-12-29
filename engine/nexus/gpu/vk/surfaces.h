@@ -238,6 +238,8 @@ public:
     void Overwritten(const AddressSpace& as, u64 address, u64 row_bytes, u32 rows);
     u64 overwritten = 0;
     bool any_dirty() const { return !dirty_.empty(); }
+    bool Untouched(const AddressSpace::Place& p, u64 gpu_addr, const u8* host, u64 size) const; // nothing newer than guest memory is on the card, or on its way
+    std::function<void()> on_dirty; // a surface has become newer than guest memory
     bool MaybeDirty(const AddressSpace::Place& p) const { return !dirty_.empty() && (placeless_ || !p || dirty_in_.Maybe(p.lo, p.hi)); }
     bool flushing() const { return flushing_; }
     // Drops every surface of an address space that is going away (dirty ones are lost with it).

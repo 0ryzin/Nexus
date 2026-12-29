@@ -1259,6 +1259,21 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 28 showed** (29 Dec 2026, 20:08), and what was changed for test build 29. None of it has been tried with the games since.
+  *Ocarina of Time:* the menu with its film, 30 to 40 pictures a second; music that drops out; a load that ended at the turning logo with 0 pictures a second. **It had not stopped:** files and work of the processor until 204 s, then the
+  world's first picture, which took until 253 s, and the next one had begun when he closed it. **Likely cause** (its performance log was overwritten by the next game's, so not measured there): six of the world's material programs read
+  through pointers that they find in memory; every constant written after such a draw waited for the card. `test_vk_ampere` scene 2b: 101 waits for 100 draws, now under 10. A read through such a pointer now counts for the pointer's page and
+  64 KiB behind it (`NEXUS_VK_CAREFUL=1`: as before); its end is also taken from the root table. **A second one, seen in the trail:** at 117.7 s MapPhysicalMemory was refused four times (0x10801, 148 MiB in all): the game was at the memory
+  a console gives it, and later drew to and copied from addresses without memory. What NEXUS counts differently is **not known**; a Switch 2 game may now have up to 512 MiB more, which is told once with the numbers (read that in the next trail).
+  Also: draws with more than 512 MiB of textures were left out (now sent in several goes: `vk_renderer_pieces`); HSETP2 with a second predicate and I2F of 16-bit halves were refused.
+  Still left out there: 87 mesh and 6 task programs, matrix instructions, four programs whose texture handles come from tables in memory.
+  *Final Fantasy Resonance:* 1.5 minutes with gaps before the menu, world 10 to 20, 6 to 12 after teleporting, where the picture is no longer black. **Found:** (1) each of the four recompilers made its own copy of the game's code (367 MiB in
+  all) and dropped all of it when its 160 MiB were full: that was at 46 to 52 s, where the 1.1 s picture and seven more of the slowest are. Now one copy for all (`jit::SharedCode`; `test_cores`, "OneCodeForAll"), and full code is
+  replaced while the cores go on. (2) His disk takes 10 to 13 ms for a read: the first run waited 21 s for files, the second 1 s. Now what a run read of a large file is remembered (places only) and read early in the next run (`FileStorage::Remember`,
+  `Engine/independent/reads/`). (3) Images of 16 MiB in the card's memory went back through the processor (190 times, 9 ms each) where guest memory is taken in as several buffers: now in as many copies (`vk_renderer_blocks`).
+  (4) Each small read of guest memory by the graphics thread looked for work in its way: `AddressSpace::Focus`. (5) An unmap on the Switch 2 looked through all mappings.
+  *The log:* one performance log for each game; the graphics thread's list of places came from addresses found on its stack, old ones among them: it is unwound now (`test_thread_sampler`, on Windows), and covers the last 40 to 80 s, for three cores too.
+
 - **What test build 27 showed** (29 Dec 2026, 17:52), and what was changed for test build 28. None of it has been tried with the games since.
   *Ocarina of Time*, first start: no picture for ever. **Cause:** thread 283 was switched out inside a lock that nn::os holds for a moment (`TryPeekLightMessageQueue`), and thread 260, more urgent and on the same core, waited for that lock
   without calling the kernel. A thread that must not be switched out says so by a counter in its memory (0x100 of its thread-local region; the kernel answers at 0x102, SynchronizePreemptionState). NEXUS did nothing with it.

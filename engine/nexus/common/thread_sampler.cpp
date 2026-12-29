@@ -55,52 +55,69 @@ struct ThreadSampler::Impl {
     std::string name;
     Module own = ModuleAt(reinterpret_cast<u64>(&ModuleAt));
     std::map<u64, Module> others; // by where they start
-    std::map<std::pair<u64, std::string>, u64> alone; // function (0: none on the stack), the module it was in when not the engine
-    std::map<u64, u64> all;
-    u64 looks = 0;
+    struct Counts {
+        std::map<std::pair<u64, std::string>, u64> alone; // function (0: none on the stack), the module it was in when not the engine
+        std::map<u64, u64> all;
+    } now, before; // the last looks, kLooks at most, and as many before them: how a game starts says little about how it plays
+    static constexpr u64 kLooks = 4000;
+    u64 looks = 0; // in `now`
     mutable std::mutex m;
     std::condition_variable cv;
     bool stop = false;
     std::thread worker;
 
     void Run() {
-        std::vector<u8> stack(32 << 10);
+        std::vector<u8> stack(96 << 10); // (the last 64 KiB stay zeros: a frame can reach past what was copied)
+        constexpr size_t kCopied = 32 << 10;
         std::unique_lock<std::mutex> l(m);
         while (!cv.wait_for(l, std::chrono::milliseconds(10), [&] { return stop; })) {
             l.unlock();
-            u64 rip = 0;
+            alignas(16) CONTEXT c{};
             size_t have = 0;
             // Between suspending and resuming nothing may take a lock: the thread can have it.
             NamedThread::With(name, [&](HANDLE t) {
-                alignas(16) CONTEXT c{};
-                c.ContextFlags = CONTEXT_CONTROL;
+                c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
                 if (SuspendThread(t) == static_cast<DWORD>(-1)) return;
                 if (GetThreadContext(t, &c)) {
-                    rip = c.Rip;
                     SIZE_T got = 0;
-                    for (size_t n = stack.size(); n >= 512 && !have; n /= 2) if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(c.Rsp), stack.data(), n, &got)) have = got;
+                    for (size_t n = kCopied; n >= 512 && !have; n /= 2) if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(c.Rsp), stack.data(), n, &got)) have = got;
                 }
                 ResumeThread(t);
             });
-            if (rip) Note(rip, stack.data(), have);
+            if (have) Note(c, stack.data(), have);
             l.lock();
         }
     }
-    // An address in the engine behind a call: with what is found on a stack by looking alone, some are old ones that were left there.
-    bool Returns(u64 at) const {
-        if (at < own.lo + 0x1000 + 8 || at >= own.hi) return false;
-        const u8* const p = reinterpret_cast<const u8*>(at);
-        MEMORY_BASIC_INFORMATION mi{};
-        if (!VirtualQuery(p - 8, &mi, sizeof mi) || !(mi.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE))) return false;
-        if (p[-5] == 0xE8) return true;
-        for (int n = 2; n <= 7; ++n) if (p[-n] == 0xFF && (p[-n + 1] >> 3 & 7) == 2) return true;
-        return false;
-    }
-    void Note(u64 rip, const u8* stack, size_t bytes) {
-        std::string outside;
+    // The functions of the engine on the way to `c`, the innermost first: unwound from a copy of the stack, with every pointer into
+    // it turned to the copy. (Looking for return addresses alone finds old ones that were left there.)
+    std::vector<u64> Chain(CONTEXT c, const u8* stack, size_t bytes) const {
         std::vector<u64> chain;
-        if (rip >= own.lo && rip < own.hi) chain.push_back(FunctionOf(rip));
-        else {
+        const u64 real = c.Rsp, copy = reinterpret_cast<u64>(stack);
+        const auto turn = [&] { for (DWORD64* r : {&c.Rsp, &c.Rbp, &c.Rbx, &c.Rsi, &c.Rdi, &c.R12, &c.R13, &c.R14, &c.R15}) if (*r >= real && *r < real + bytes) *r = *r - real + copy; };
+        turn();
+        for (int k = 0; k < 64 && c.Rip && c.Rsp >= copy && c.Rsp + 8 <= copy + bytes; ++k) {
+            DWORD64 base = 0;
+            if (c.Rip >= own.lo && c.Rip < own.hi) chain.push_back(FunctionOf(c.Rip));
+            if (RUNTIME_FUNCTION* f = RtlLookupFunctionEntry(c.Rip, &base, nullptr)) {
+                while (f->UnwindData & 1) f = reinterpret_cast<RUNTIME_FUNCTION*>(base + (f->UnwindData & ~1u));
+                const DWORD64* const regs = &c.Rax; // (in the order of their numbers)
+                if (const unsigned by = reinterpret_cast<const u8*>(base + f->UnwindData)[3] & 15; by && (regs[by] < copy || regs[by] >= copy + bytes)) break; // its frame is not in the copy
+                f = RtlLookupFunctionEntry(c.Rip, &base, nullptr);
+                void* data = nullptr;
+                DWORD64 frame = 0;
+                RtlVirtualUnwind(0, base, c.Rip, f, &c, &data, &frame, nullptr);
+            } else if (!k) { // a function that needs no frame, or generated code
+                std::memcpy(&c.Rip, reinterpret_cast<const void*>(c.Rsp), 8);
+                c.Rsp += 8;
+            } else break;
+            turn();
+        }
+        return chain;
+    }
+    void Note(const CONTEXT& c, const u8* stack, size_t bytes) {
+        const u64 rip = c.Rip;
+        std::string outside;
+        if (rip < own.lo || rip >= own.hi) {
             auto it = others.upper_bound(rip);
             if (it == others.begin() || rip >= std::prev(it)->second.hi) {
                 Module o = ModuleAt(rip);
@@ -109,15 +126,12 @@ struct ThreadSampler::Impl {
             }
             outside = std::prev(it)->second.name;
         }
-        for (size_t k = 0; k + 8 <= bytes && chain.size() < 48; k += 8) {
-            u64 at;
-            std::memcpy(&at, stack + k, 8);
-            if (Returns(at)) chain.push_back(FunctionOf(at));
-        }
+        const std::vector<u64> chain = outside == "generated code" ? std::vector<u64>{} : Chain(c, stack, bytes);
         std::lock_guard<std::mutex> g(m);
+        if (looks >= kLooks) { before = std::move(now); now = {}; looks = 0; }
         ++looks;
-        ++alone[{chain.empty() ? 0 : chain[0] - own.lo, outside}];
-        for (u64 f : std::set<u64>(chain.begin(), chain.end())) ++all[f - own.lo];
+        ++now.alone[{chain.empty() ? 0 : chain[0] - own.lo, outside}];
+        for (u64 f : std::set<u64>(chain.begin(), chain.end())) ++now.all[f - own.lo];
     }
 };
 
@@ -132,13 +146,17 @@ ThreadSampler::~ThreadSampler() {
 }
 std::string ThreadSampler::List(unsigned most) const {
     std::lock_guard<std::mutex> g(impl_->m);
-    if (!impl_->looks) return {};
+    Impl::Counts all = impl_->now;
+    for (const auto& [k, n] : impl_->before.alone) all.alone[k] += n;
+    for (const auto& [k, n] : impl_->before.all) all.all[k] += n;
+    const u64 looks = impl_->looks + (impl_->before.alone.empty() ? 0 : Impl::kLooks);
+    if (!looks) return {};
     char b[200];
-    std::snprintf(b, sizeof b, "where the thread \"%s\" was, of %llu looks (places in %s):", impl_->name.c_str(), static_cast<unsigned long long>(impl_->looks), impl_->own.name.c_str());
+    std::snprintf(b, sizeof b, "where the thread \"%s\" was, of the last %llu looks (places in %s):", impl_->name.c_str(), static_cast<unsigned long long>(looks), impl_->own.name.c_str());
     std::string s = b;
-    const auto part = [&](u64 n) { return 100.0 * static_cast<double>(n) / static_cast<double>(impl_->looks); };
+    const auto part = [&](u64 n) { return 100.0 * static_cast<double>(n) / static_cast<double>(looks); };
     std::vector<std::pair<u64, std::string>> v;
-    for (const auto& [k, n] : impl_->alone) {
+    for (const auto& [k, n] : all.alone) {
         std::snprintf(b, sizeof b, "+%llX%s%s", static_cast<unsigned long long>(k.first), k.second.empty() ? "" : " in ", k.second.c_str());
         v.emplace_back(n, b);
     }
@@ -146,7 +164,7 @@ std::string ThreadSampler::List(unsigned most) const {
     s += "\n    itself:";
     for (size_t k = 0; k < v.size() && k < most; ++k) { std::snprintf(b, sizeof b, " %.1f%% ", part(v[k].first)); s += (k % 6 ? b : "\n       " + std::string(b)) + v[k].second + ";"; }
     v.clear();
-    for (const auto& [f, n] : impl_->all) { std::snprintf(b, sizeof b, "+%llX", static_cast<unsigned long long>(f)); v.emplace_back(n, b); }
+    for (const auto& [f, n] : all.all) { std::snprintf(b, sizeof b, "+%llX", static_cast<unsigned long long>(f)); v.emplace_back(n, b); }
     std::sort(v.rbegin(), v.rend());
     s += "\n    with what it called:";
     for (size_t k = 0; k < v.size() && k < most * 2; ++k) { std::snprintf(b, sizeof b, " %.1f%% ", part(v[k].first)); s += (k % 10 ? b : "\n       " + std::string(b)) + v[k].second + ";"; }

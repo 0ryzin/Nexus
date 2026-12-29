@@ -577,7 +577,7 @@ With the picture read by the processor in every frame: 30.0 and 28.0 ms before, 
 
 ## The performance log of a session (independent engine, since 24 Dec 2026)
 
-`Engine/log/independent_performance.txt` (the session before: `.old`). A line for every 10 seconds of play:
+`Engine/log/independent_performance_<title id>.txt`, one for each game since test 29 (the session before: `.old`). A line for every 10 seconds of play:
 
 | Column | What |
 |---|---|
@@ -713,6 +713,20 @@ eye); the graphics thread at work 57 to 63 percent, the cores 20 to 40 each; the
 
 What test build 27's log says (RTX 4060). *Final Fantasy Resonance*: 185 s, 2,159 pictures, 66.4 ms in the middle; world 9 to 10 pictures a second on average at about 1,240 draws and launches, the graphics thread busy for 62 to 69 %, the card for 25 ms a
 picture. *Ocarina of Time*'s menu: 107 s, 2,174 pictures, 33.3 ms in the middle, 290 over 50 ms, nearly all of the long ones with a file that took 0.2 to 2 s.
+
+What test build 28's log says (RTX 4060; the one of *Ocarina of Time* was overwritten). *Final Fantasy Resonance*: 141 s, 2,697 pictures, 33.4 ms in the middle, 186 over 50 ms, and 95 s, 1,408 pictures, 33.7 ms, 437 over 50 ms; it asks for two
+refreshes a picture (30 a second); 30 at 145 draws, 17 to 20 at 454, 10.9 at 481 (the card 8 to 19 ms a picture, the graphics thread at work 58 to 68 %). RAM at most 5.1 and 5.4 GiB. *Ocarina of Time*'s film: 2,306 pictures decoded at 19.0 ms each, 2,269 late.
+
+### Changed for test build 29 (measured in the sandbox: a software renderer; no game, no graphics card)
+
+| What | Before | After |
+|---|---|---|
+| Waits for the card in 100 draws through a pointer in memory with a constant written between (`test_vk_ampere` 2b) | 101 | under 10 |
+| Instructions of a draw with 16 textures on the graphics thread (`gpu_bench 6 450 0 16 4 60 20` under callgrind, all of `Maxwell3D::Draw`) | 229,000 | 169,000 |
+| ... of them reading guest memory | 400 million in the run | 163 million |
+| Translations of 2,048 functions run by four cores (`test_cores`) | one for each core | one for all |
+
+What any of it is worth in a game is not known yet. AV1 is where it was.
 
 ### Changed for test build 28 (measured in the sandbox; no game, no graphics card)
 

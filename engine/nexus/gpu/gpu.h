@@ -24,11 +24,13 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <tuple>
 #include <string>
 #include <vector>
 
 #include "common/guest_memory.h"
 #include "gpu/block_linear.h"
+#include "common/thread_block.h"
 #include "common/types.h"
 
 namespace nexus::gpu::shader { class ShaderCache; }
@@ -67,6 +69,8 @@ private:
 };
 
 class AddressSpace;
+// When a copy of guest bytes was last known to be what is there (AddressSpace::Watch).
+struct MemoryStamp { bool valid = false; u64 serial = 0, looked = 0, maps = 0; u64 device = 0; }; // device: of the observer
 // Told before any engine reads or writes guest memory through an address space (so that a renderer
 // can first write back results it still holds there), and when the address space goes away.
 class AccessObserver {
@@ -76,6 +80,12 @@ public:
     enum class Kind { Read, Write, Map }; // Map: what is mapped there changes
     virtual bool BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size, Kind kind) = 0;
     virtual void Destroyed(AddressSpace& as) = 0;
+    // Whether a read there finds what is to be read without anything being done first; true for as long as `changes` stays the same.
+    virtual bool Untouched(const AddressSpace& as, u64 gpu_addr, u64 size, const u8* host) const { (void)as; (void)gpu_addr; (void)size; (void)host; return false; }
+    // Of a copy that is about to be made; and whether the bytes are still the same, whoever may have written them (false: not known).
+    virtual void Mark(AddressSpace& as, u64 gpu_addr, u64 size, MemoryStamp& stamp) { (void)as; (void)gpu_addr; (void)size; stamp = {}; }
+    virtual bool Same(AddressSpace& as, u64 gpu_addr, u64 size, MemoryStamp& stamp) { (void)as; (void)gpu_addr; (void)size; (void)stamp; return false; }
+    u64 changes = 1; // goes up when something that was untouched may not be any more
 };
 
 // A GPU virtual address space.
@@ -142,7 +152,7 @@ public:
     // Watching memory instead of comparing it (GuestMemory::Watch). Watch: starts, and stamps `out` with
     // now; false if some of it cannot be watched. Unchanged: nothing in the range was written (other than
     // in place by programs) or mapped anew since the stamp; it may note in the stamp that it looked.
-    struct Stamp { bool valid = false; u64 serial = 0, looked = 0, maps = 0; };
+    using Stamp = MemoryStamp;
     bool Watch(u64 gpu_addr, u64 size, Stamp& out) const;
     bool Unchanged(u64 gpu_addr, u64 size, Stamp& stamp) const;
     // The guest memory behind [gpu_addr, gpu_addr+size), if it is one piece. Two GPU addresses can name the
@@ -181,6 +191,7 @@ private:
     ChangedRanges changes_;
     void MapsChanged(u64 at, u64 size);
     u64 id_ = NextMapGeneration();
+    void Focus(ThreadBlock::Lens& l, u64 page) const;
     AccessObserver* observer_ = nullptr;
     mutable u64 writes_ = 0;
     std::map<u64, u64> sparse_; // SetSparse
@@ -301,6 +312,7 @@ struct ProgramCode {
     u32 header_bytes = 0;
     std::vector<u8> code;
     u64 hash = 0;          // ShaderCache::HashCode of it
+    MemoryStamp stamp;     // of the code in guest memory
     std::map<u32, u32> constants; // constant buffer words the code's extent depended on (jump tables)
 };
 using ProgramCodeCache = std::map<std::pair<u64, u64>, ProgramCode>;
@@ -385,6 +397,8 @@ public:
 
 private:
     std::vector<std::weak_ptr<AddressSpace>> unified_spaces_; // (these under the work lock)
+    static constexpr u32 kPlaceStep = 21;
+    std::set<std::tuple<const GuestMemory*, u64, u64, u64>> places_; // memory and address >> kPlaceStep: GPU addresses and sizes that it was mapped at
     std::shared_ptr<AddressSpace> unified_ = std::make_shared<AddressSpace>(); // what all of them have
     bool RunQueued(std::string& gap);
     Exec RunChannel(Channel& ch, std::string& gap, bool& progress);

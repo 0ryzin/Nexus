@@ -50,7 +50,7 @@ private:
     struct Slow { double at = 0, ms = 0; Work::All work{}; };
     std::vector<Slow> slowest_;          // of the frames, with what was done in each
     Work::All work_before_{}, work_first_{};
-    std::unique_ptr<ThreadSampler> sampler_; // of the graphics thread
+    std::vector<std::unique_ptr<ThreadSampler>> samplers_; // of the graphics thread and the busiest cores
     std::vector<std::pair<std::string, double>> threads_before_;
     std::mutex m_;
     std::vector<float> frames_, all_;

@@ -53,6 +53,8 @@ public:
     // Find, after asking for it.
     u64 Reach(AddressSpace& as, u64 gpu_addr, u64 size);
     bool Reach(AddressSpace& as, u64 gpu_addr, u64 size, VkBuffer& buffer, VkDeviceSize& offset);
+    struct Piece { VkBuffer buffer; VkDeviceSize offset, size; };
+    bool Reach(AddressSpace& as, u64 gpu_addr, u64 size, std::vector<Piece>& out); // in as many buffers as it takes: added to `out`, in order
     u64 late() const { return late_; }       // parts that a program asked for itself
     u64 all_for() const { return all_for_; } // the program because of which everything is taken in (0: it is not)
     // The device's address of [gpu_addr, gpu_addr + size) when that is one piece for it (after Prepare); otherwise 0.

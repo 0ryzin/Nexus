@@ -60,6 +60,7 @@ std::string Counters::Report(const ReportCall& r, AddressSpace& as) {
     if (!as.Read(r.address, probe, bytes)) return "a report at an unmapped GPU address";
     const u64 id = next_id_++;
     waiting_[id] = {&as, r.address, bytes};
+    if (on_waiting) on_waiting();
     dev_.DeferResult([this, id, r] {
         auto it = waiting_.find(id);
         if (it == waiting_.end()) return; // the address space has gone
@@ -80,6 +81,7 @@ std::string Counters::Report(const ReportCall& r, AddressSpace& as) {
 void Counters::Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f) {
     const u64 id = next_id_++;
     waiting_[id] = {&as, address, bytes};
+    if (on_waiting) on_waiting();
     dev_.AfterFlying([this, id, f = std::move(f)] {
         if (waiting_.erase(id)) f(); // (or the address space has gone)
     });

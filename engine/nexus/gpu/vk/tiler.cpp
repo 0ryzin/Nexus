@@ -64,6 +64,10 @@ bool Tiler::Buffer(AddressSpace& as, u64 gpu_addr, u64 size, VkBuffer& buffer, V
     return On() && view_.available() && size && view_.Reach(as, gpu_addr, size, buffer, offset);
 }
 
+bool Tiler::Buffers(AddressSpace& as, u64 gpu_addr, u64 size, std::vector<GuestMemoryView::Piece>& out) {
+    return On() && view_.available() && size && view_.Reach(as, gpu_addr, size, out);
+}
+
 bool Tiler::Scratch(VkDeviceSize bytes, VkBuffer& out, std::string& why) {
     if (!Room(scratch_, bytes, why)) return false;
     out = scratch_.buffer;

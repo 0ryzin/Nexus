@@ -43,6 +43,7 @@ class VulkanRenderer final : public Renderer, public AccessObserver {
 public:
     explicit VulkanRenderer(Device& device) : dev_(device), view_(device), surfaces_(device), masked_clear_(device), textures_(device), streams_(device, surfaces_), counters_(device), pipelines_(device) {
         surfaces_.pending = [this](const AddressSpace& as, u64 lo, u64 hi) { return dev_.busy() && counters_.Pending(as, lo, hi); };
+        surfaces_.on_dirty = counters_.on_waiting = [this] { ++changes; };
         surfaces_.tiler = &tiler_;
         surfaces_.used_in_place = [this](const AddressSpace::Place& at, bool write) {
             if (!batch_in_place_) uses_.Clear();
@@ -82,6 +83,9 @@ public:
     std::string WaitedMostFor() const; // the most frequent reasons to wait before a read, for the performance log
     std::atomic<u64> spared{0};        // reads in place that would have waited
     void SetConcurrent(bool on) override { surfaces_.lock = &lock; surfaces_.concurrent = on; }
+    bool Untouched(const AddressSpace& as, u64 gpu_addr, u64 size, const u8* host) const override;
+    void Mark(AddressSpace& as, u64 gpu_addr, u64 size, MemoryStamp& stamp) override;
+    bool Same(AddressSpace& as, u64 gpu_addr, u64 size, MemoryStamp& stamp) override;
     // AccessObserver: render targets that overlap an engine's access are written back first
     bool BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size, Kind kind) override;
     void Destroyed(AddressSpace& as) override;

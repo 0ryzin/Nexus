@@ -474,6 +474,7 @@ void VulkanRenderer::InPlaceUses::Forget(u64 done) { // what batches that have e
 }
 void VulkanRenderer::NoteInPlace(const AddressSpace::Place& at, bool write) {
     const u64 batch = dev_.batches() + 1;
+    changes += write;
     uses_.Forget(dev_.completed());
     if (!at) { uses_.anywhere[write] = {{}, write, batch, program_, write ? batch : 0}; return; }
     const auto [it, fresh] = uses_.by_place.try_emplace(InPlaceUses::Key(at), uses_.list.size());
@@ -875,7 +876,28 @@ bool VulkanRenderer::BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size, Kind
     return flush_error_.empty();
 }
 
+bool VulkanRenderer::Untouched(const AddressSpace& as, u64 gpu_addr, u64 size, const u8* host) const {
+    const AddressSpace::Place at = as.Resolve(gpu_addr, size);
+    return at && !uses_.Over(at, true, dev_.completed()) && !counters_.Pending(as, gpu_addr, gpu_addr + size) && surfaces_.Untouched(at, gpu_addr, host, size);
+}
+void VulkanRenderer::Mark(AddressSpace& as, u64 gpu_addr, u64 size, MemoryStamp& stamp) {
+    GuestStamp s;
+    surfaces_.Stamp(as, gpu_addr, size, s);
+    stamp = s.cpu;
+    stamp.device = s.in_place;
+}
+bool VulkanRenderer::Same(AddressSpace& as, u64 gpu_addr, u64 size, MemoryStamp& stamp) {
+    if (!stamp.valid) return false;
+    const AddressSpace::Place at = as.Resolve(gpu_addr, size);
+    if (surfaces_.MaybeDirty(at)) return false;
+    GuestStamp s{stamp, stamp.device};
+    if (!surfaces_.Unchanged(as, gpu_addr, size, at, s, true)) return false;
+    stamp = s.cpu;
+    stamp.device = s.in_place;
+    return true;
+}
 void VulkanRenderer::Destroyed(AddressSpace& as) {
+    ++changes;
     if (scene_.on()) scene_.EndPass();
     if (std::string why; counters_.any_pending()) FlushBatch(why); // (signals in its memory)
     surfaces_.Flush(as); // pages that are still held get their bytes; what was not synchronised is lost

@@ -86,6 +86,7 @@ public:
         return std::min(pages * 0x1000, system_resource);
     }
     u64 UsedMemory() const { return used_memory + system_resource; }
+    bool exceeded = false; // more than that, which was told
     u64 total_memory = 0;   // svcGetInfo TotalMemorySize
     u64 tls_next = 0;       // next free TLS slot address in the tls region
     std::vector<u64> tls_free;

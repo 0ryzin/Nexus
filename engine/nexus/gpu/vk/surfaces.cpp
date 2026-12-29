@@ -540,6 +540,7 @@ void SurfaceCache::MarkDirty(CachedSurface* s) {
     s->written_at = ++written_;
     if (s->dirty) return;
     s->dirty = true;
+    if (on_dirty) on_dirty();
     dirty_.push_back(s);
     dirty_at_.Add(s->address, s->address + s->bytes);
     if (s->place) dirty_in_.Add(s->place.lo, s->place.hi); else ++placeless_;
@@ -548,6 +549,11 @@ void SurfaceCache::MarkDirty(CachedSurface* s) {
     ++stats_.holds;
 }
 
+bool SurfaceCache::Untouched(const AddressSpace::Place& p, u64 gpu_addr, const u8* host, u64 size) const {
+    if (MaybeDirty(p) || (!dirty_.empty() && dirty_at_.Maybe(gpu_addr, gpu_addr + size))) return false;
+    for (const Leaving& h : leaving_) for (const HeldRange& r : *h.held) if (r.host < host + size && host < r.host + r.size) return false;
+    return true;
+}
 void SurfaceCache::Clean(CachedSurface* s) {
     s->held.clear();
     if (!s->dirty) return;
@@ -691,10 +697,10 @@ std::string SurfaceCache::WriteInPlace(AddressSpace& as, std::vector<CachedSurfa
     std::vector<std::tuple<VkBuffer, VkBuffer, VkBufferCopy>> copies; // of mirrors, as they are
     std::erase_if(list, [&](CachedSurface* s) {
         if (s->raw) {
-            VkBuffer to = VK_NULL_HANDLE;
-            VkDeviceSize at = 0;
-            if (s->as != &as || !s->place || !tiler->Buffer(as, s->address, s->bytes, to, at)) return false;
-            copies.push_back({s->mirror.buffer, to, {s->mirror.offset, at, s->bytes}});
+            std::vector<GuestMemoryView::Piece> to; // (its memory can be mapped, and taken in, in several pieces)
+            if (s->as != &as || !s->place || !tiler->Buffers(as, s->address, s->bytes, to)) return false;
+            VkDeviceSize done = 0;
+            for (const GuestMemoryView::Piece& p : to) { copies.push_back({s->mirror.buffer, p.buffer, {s->mirror.offset + done, p.offset, p.size}}); done += p.size; }
             mine.push_back(s);
             return true;
         }
@@ -965,26 +971,28 @@ std::string SurfaceCache::Mirror(AddressSpace& as, u64 address, u64 size, Cached
     // its bytes: on the device where it has just written them, else through the host
     ++mirror_uploads;
     Work::Did(Work::Buffers, 0, s.bytes);
-    VkBuffer from = VK_NULL_HANDLE;
-    VkDeviceSize at = 0;
     Device::Buffer staging;
     std::string why;
     const bool near = s.place && (by_device || in_place.Near(s.place) || !DirtyOver(s.place).empty());
     const Because why_now(*this, "what a program reads or writes there");
     if (near) if (std::string e = FlushPlace(s.place, &as); !e.empty()) return e;
-    const bool there = near && tiler && tiler->Buffer(as, s.address, s.bytes, from, at);
+    std::vector<GuestMemoryView::Piece> pieces;
+    const bool there = near && tiler && tiler->Buffers(as, s.address, s.bytes, pieces);
     Stamp(as, s.address, s.bytes, s.stamp); // first: a write from now on makes it look again
     if (!there) {
         if (!dev_.Transient(s.bytes, 16, staging, why)) return why;
         as.ReadZeros(s.address, staging.map, s.bytes); // (what is not mapped is zeros)
-        from = staging.buffer;
-        at = staging.offset;
+        pieces.push_back({staging.buffer, staging.offset, s.bytes});
     }
     const Functions& f = dev_.fn();
-    const VkBufferCopy c{at, s.mirror.offset, s.bytes};
     if (!dev_.Record([&](VkCommandBuffer cmd) {
             GlobalBarrier(f, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-            f.vkCmdCopyBuffer(cmd, from, s.mirror.buffer, 1, &c);
+            VkDeviceSize done = 0;
+            for (const GuestMemoryView::Piece& p : pieces) {
+                const VkBufferCopy c{p.offset, s.mirror.offset + done, p.size};
+                f.vkCmdCopyBuffer(cmd, p.buffer, s.mirror.buffer, 1, &c);
+                done += p.size;
+            }
             GlobalBarrier(f, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
         }, why)) { dev_.DestroyBuffer(staging); return "a storage image in the graphics card's memory: " + why; }
     if (there && used_in_place) used_in_place(s.place, false);

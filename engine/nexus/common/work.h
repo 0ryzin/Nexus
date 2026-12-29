@@ -39,6 +39,7 @@ struct Work {
         c.ns.fetch_add(ns, std::memory_order_relaxed);
         if (bytes) c.bytes.fetch_add(bytes, std::memory_order_relaxed);
     }
+    static void Took(Kind k, u64 ns) { Cells()[k].ns.fetch_add(ns, std::memory_order_relaxed); } // the time of what is counted elsewhere
     static All Now() {
         All a;
         for (unsigned k = 0; k < kKinds; ++k) { const Cell& c = Cells()[k]; a[k] = {c.times.load(std::memory_order_relaxed), c.ns.load(std::memory_order_relaxed), c.bytes.load(std::memory_order_relaxed)}; }

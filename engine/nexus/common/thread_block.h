@@ -5,6 +5,7 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
 
 #include "common/types.h"
 
@@ -12,6 +13,14 @@ namespace nexus {
 
 struct ThreadBlock {
     unsigned number = Next(); // threads count from 0
+    // A page of GPU memory that this thread read lately and that no work of the graphics card is in the way of (gpu::AddressSpace::Read).
+    struct Lens {
+        u64 page = ~u64{0}, generation = 0, changes = 0, memory_generation = 0, cpu = 0;
+        const void* memory = nullptr; // GuestMemory
+        const u8* host = nullptr;     // null: the page cannot be read this way, `again` counts down to the next try
+        std::shared_ptr<const void> owner;
+        unsigned again = 0;
+    } lenses[64];
     struct Found { u64 generation = 0, lo = 0, hi = 0; const void* what = nullptr; } found[64]; // gpu::AddressSpace::Find
 
 private:
