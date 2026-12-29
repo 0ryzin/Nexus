@@ -7,6 +7,11 @@
 //    independent AES implementation; the same files are accepted by hactool): NCA header and key
 //    area decryption, the ExeFS (PFS0) with its hash verification, the RomFS tree and contents, a
 //    corrupted NCA, a wrong key, and an NSP with a rights id and a common ticket.
+#include <utility>
+#include <thread>
+#include <random>
+#include <filesystem>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -187,8 +192,46 @@ void Fixture(const std::string& dir) {
 }
 } // namespace
 
+// A large file read by several threads, each piece after piece with jumps: the same bytes, and most without waiting for the disk.
+void ReadAhead() {
+    const auto path = std::filesystem::temp_directory_path() / ("nexus-ahead-" + std::to_string(std::random_device{}()) + ".bin");
+    std::vector<u32> data(10u << 20); // 40 MiB
+    std::mt19937 r(5);
+    for (u32& v : data) v = r();
+    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size() * 4));
+    const u64 was = std::exchange(fs::FileStorage::ahead_from, u64{1} << 20);
+    {
+        const auto f = fs::FileStorage::Open(path.string());
+        CHECK(f && f->Size() == data.size() * 4, "a large file");
+        std::atomic<int> wrong{0};
+        std::vector<std::thread> threads;
+        for (u32 t = 0; t < 4 && f; ++t)
+            threads.emplace_back([&, t] {
+                std::mt19937 rnd(t);
+                std::vector<u8> b;
+                u64 at = 0;
+                for (int k = 0; k < 1500; ++k) {
+                    if (rnd() % 40 == 0) at = rnd() % f->Size();
+                    const size_t n = static_cast<size_t>(std::min<u64>(1 + rnd() % (rnd() % 20 ? 300000 : 5000000), f->Size() - at));
+                    b.resize(n);
+                    if (!f->Read(at, b.data(), n) || std::memcmp(b.data(), reinterpret_cast<const u8*>(data.data()) + at, n)) ++wrong;
+                    at = (at + n) % f->Size();
+                }
+            });
+        for (std::thread& t : threads) t.join();
+        CHECK(!wrong, "a large file read ahead: %d reads differ", wrong.load());
+        CHECK(f->ahead() > 1000, "a large file read ahead: %llu reads needed no disk", static_cast<unsigned long long>(f->ahead()));
+        std::vector<u8> b(16);
+        CHECK(!f->Read(f->Size() - 8, b.data(), 16) && f->Read(f->Size() - 16, b.data(), 16), "a large file's end");
+    }
+    fs::FileStorage::ahead_from = was;
+    std::error_code e;
+    std::filesystem::remove(path, e);
+}
+
 int main(int argc, char** argv) {
     AesVectors();
+    ReadAhead();
     if (argc > 1) Fixture(argv[1]);
     else std::printf("(no fixture directory: content tests skipped)\n");
     std::printf("fs tests: %d checks, %d failed\n", checks, failures);

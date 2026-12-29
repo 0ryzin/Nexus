@@ -6,6 +6,8 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 
 ## Unreleased (after the 0.9.14 packages)
 
+- **Test build 27** (none of it tried with a game yet): the black screen of *Ocarina of Time* has a cause at last: its triangles all came out as points. Its film is made larger by the graphics card. *Final Fantasy Resonance* no longer
+  stops for NEXUS's own report every 15 seconds. Games' files are read ahead.
 - **NEXUS's own engine is simply called NEXUS** where the engine's name is shown.
 - **Test build 26** (none of it tried with a game yet): *Final Fantasy Resonance* no longer ends at a damaged list of graphics commands; far fewer, larger parcels of work for the graphics card; new shaders are translated and made in the
   background, so that a piece of the scene appears a moment later instead of the game stopping; the film of *Ocarina of Time* is found when its network makes several pixels at a time; draws that a graphics card loses are found and explained in the report.

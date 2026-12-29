@@ -69,6 +69,7 @@ public:
     std::string Flush(AddressSpace& as) override;
     std::string Submit(AddressSpace& as, bool last) override;
     bool Holds() const override { return holds_; }
+    u64 kept_busy() const { return kept_busy_; } // batches that went because the device had nothing to do
     u64 signals_held() const { return signals_held_; } // that did not start a batch of their own
     void Overwritten(AddressSpace& as, u64 address, u64 row_bytes, u32 rows) override { surfaces_.Overwritten(as, address, row_bytes, rows); }
     bool Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f) override;
@@ -179,6 +180,9 @@ private:
     } uses_;
     Waits why_waited_;
     bool HoldOn() const { return std::chrono::steady_clock::now() - kicked_ < std::chrono::microseconds(1000); }
+    std::string KeepBusy(AddressSpace& as);
+    u32 since_looked_ = 0;
+    u64 kept_busy_ = 0;
     bool holds_ = false; // signals wait in the open batch
     std::chrono::steady_clock::time_point kicked_{};
     u64 signals_held_ = 0;

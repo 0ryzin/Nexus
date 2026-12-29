@@ -341,6 +341,19 @@ std::string VulkanRenderer::Flush(AddressSpace& as) {
     if (batch_in_place_ || !Overlapped() ? !FlushBatch(why) : !dev_.Kick(why)) return "renderer: " + why;
     return AfterWork(as);
 }
+// Before an operation: signals that waited long enough go, and a device with nothing to do gets what there is, so that it works on a
+// picture's first half while the second is recorded.
+std::string VulkanRenderer::KeepBusy(AddressSpace& as) {
+    if (holds_ && !HoldOn()) return Submit(as, true);
+    if (!surfaces_.concurrent || !Overlapped() || ++since_looked_ < 48 || !dev_.batch_open() || dev_.results_wanted()) return {};
+    since_looked_ = 0;
+    std::string why;
+    if (!dev_.Poll(0, why)) return "renderer: " + why;
+    if (dev_.flying() || !dev_.batch_open()) return {};
+    ++kept_busy_;
+    if (holds_) return Submit(as, true);
+    return dev_.KickOn(why) ? std::string() : "renderer: " + why;
+}
 std::string VulkanRenderer::Submit(AddressSpace& as, bool last) {
     if (!Overlapped()) return Flush(as);
     static const bool hold = [] { const char* e = std::getenv("NEXUS_VK_HOLD"); return !(e && e[0] == '0'); }();
@@ -888,7 +901,7 @@ void VulkanRenderer::TrimSamplers() {
 
 std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     Attach(as);
-    if (holds_ && !HoldOn()) if (std::string e = Submit(as, true); !e.empty()) return e;
+    if (std::string e = KeepBusy(as); !e.empty()) return e;
     dev_.BeginOperation();
     view_.BeginOperation();
     streams_.BeginOperation();
@@ -2345,7 +2358,7 @@ bool VulkanRenderer::CopyBytes(u64 from, u64 to, u64 size, AddressSpace& as) {
 // memory (in the program), one vkCmdDispatch of the grid, then the global memory written back.
 std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     Attach(as);
-    if (holds_ && !HoldOn()) if (std::string e = Submit(as, true); !e.empty()) return e;
+    if (std::string e = KeepBusy(as); !e.empty()) return e;
     dev_.BeginOperation();
     view_.BeginOperation();
     TrimSamplers();

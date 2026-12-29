@@ -1259,6 +1259,18 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 26 showed** (29 Dec 2026, 15:40), and what was changed for test build 27. None of it has been tried with the games since.
+  *Ocarina of Time*, black. **Cause found and reproduced:** the report said that no draw covers a single sample on the card, not even without culling, depth planes or tests, though the processor finds every corner in the picture. All of them are
+  drawn by indices. The Switch 2's class gives an index buffer a size (0x238) where the Switch's gives an end, and this game never sets it; NEXUS took that for "one byte", every index after it for 0, and every triangle for a point. The size is
+  not looked at any more (Lichii does not either). `test_vk_ampere`, scene 2, is drawn by such indices: blank before, right after. The suspicion of build 26 (depths from -1 to 1) was wrong.
+  Its 6 pictures a second: **NEXUS's own doing.** The film's stand-in worked for the first time and stretched 1920x1080 to 2560x1440 with the processor's code for the 2D engine, 160 ms a picture. `VulkanRenderer::Blit` brings a source that is not
+  on the card there itself now (`BlitCall::load`; `test_vk_ampere`, "a film's network", large).
+  *Final Fantasy Resonance*: the pictures of 500 to 750 ms every 15 s were the report describing a picture (1,380 waits each). Off now, with a switch in Settings (`describePictures`).
+  In battle one program (0x436ae6d00) has a pointer that is one of several; everything went back to memory before each of its uses (719 pictures, 4.6 s). `Tracer::Addresses` follows such pointers (`test_shader_ops`, "two bases meeting"); whether it
+  is this program's pattern is not certain, as only its outline is in the report.
+  13,568 small pictures were fetched by the game's code (1,662 in build 25): since build 26 signals share a batch, but what they announce was only sent with the last. It goes with each now.
+  Pipelines that cannot wait took up to 1,019 ms: made without optimisation first now, the good one takes its place (`Pipelines::TakeBetter`). How much sooner the first is there on NVIDIA's driver is not known; the log tells.
+  Files took 6 ms a read (0.2 ms in build 25's second run; the system had them in its cache then): large files are read ahead (`FileStorage`).
 - **What test build 25 showed** (29 Dec 2026, 13:11), and what was changed for test build 26. None of it has been tried with the games since.
   *Final Fantasy Resonance*: colours right. **It stopped when teleporting:** a word in one of its lists of graphics commands (0x2000000) is no command, and NEXUS ended the game there. (The user was first told that a display command was
   missing: wrong, the error only surfaced there.) **Where the word comes from is not known.** Now the rest of that one list is left out and told, with its address and what came before it (`RunChannel`; `test_gpu_cp`, "a damaged list").

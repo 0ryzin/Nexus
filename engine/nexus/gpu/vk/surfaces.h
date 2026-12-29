@@ -287,7 +287,7 @@ public:
     // graphics card stopped, and the copy made by the processor (9 times a picture in Final Fantasy Resonance).
     std::string SendAhead(AddressSpace& as);
     u64 sent_ahead = 0, no_longer_sent = 0;
-    static constexpr u32 kSendBefore = 24, kKeepToSee = 48; // times one is sent before it is kept once, and turns to wait for a reader
+    static constexpr u32 kSendBefore = 200, kKeepToSee = 48; // times one is sent before it is kept once, and turns to wait for a reader
     // Buffers that programs write and the processor then read a part of: better left in the guest's memory. Taken by the renderer.
     std::vector<std::pair<u64, u64>> looked_at;
 private:

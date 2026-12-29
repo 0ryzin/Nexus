@@ -707,6 +707,10 @@ Changed for build 24, not measured with a game: see "What test build 23 showed".
 For comparison on the same machine: ffmpeg with libdav1d takes about 11 ms a picture with one thread and 7 with two. NEXUS's own decoder is still about twice as slow. (AVX2: transforms eight numbers at a time, prediction and CDEF
 sixteen samples; a picture is read by one thread and put together by others.)
 
+What test build 26's log says (RTX 4060). *Final Fantasy Resonance*: 160 s, 1,846 pictures, 34.7 ms in the middle, 822 over 50 ms; world 10 pictures a second on average with the report's own stops in it (standing still 18, by the user's
+eye); the graphics thread at work 57 to 63 percent, the cores 20 to 40 each; the card 19 to 21 ms. *Ocarina of Time*: 6 a second, 95 percent of the graphics thread in the film's stand-in. Changed for 27 and not measured on a card: see
+"What test build 26 showed"; the card now gets the first part of a picture while the rest is still recorded, when it has nothing to do (`KeepBusy`).
+
 ### Changed for test build 26 (measured in the sandbox: 2 processors, a software renderer; no game, no graphics card)
 
 | What | Before | After |

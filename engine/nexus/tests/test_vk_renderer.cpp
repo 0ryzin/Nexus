@@ -2940,11 +2940,11 @@ int main(int argc, char** argv) {
                 CHECK(renderer.surface_cache().sent_ahead > ahead, "images that the processor reads are sent ahead");
                 // the processor looks no more: after a while they stay on the card
                 const u64 sent = renderer.surface_cache().sent_ahead, given_up = renderer.surface_cache().no_longer_sent;
-                for (u32 round = 0; round < 120; ++round) {
+                for (u32 round = 0; round < 300; ++round) {
                     copy(picture(kA), kC, 0);
                     CHECK(q.Submit(gap), "images that nobody reads any more: %s", gap.c_str());
                 }
-                CHECK(renderer.surface_cache().no_longer_sent > given_up && renderer.surface_cache().sent_ahead - sent < 60, "images that nobody reads any more: sent %llu times", (unsigned long long)(renderer.surface_cache().sent_ahead - sent));
+                CHECK(renderer.surface_cache().no_longer_sent > given_up && renderer.surface_cache().sent_ahead - sent < 230, "images that nobody reads any more: sent %llu times", (unsigned long long)(renderer.surface_cache().sent_ahead - sent));
                 CHECK(!differ(kC, [](u32, u32) { return std::array<u8, 4>{0x51 + 49, 0x51 + 49, 0x51 + 49, 0x51 + 49}; }), "images that nobody reads any more: what they hold");
             }
             // and what it writes over a picture that a program made stays

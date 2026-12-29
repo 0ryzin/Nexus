@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // NEXUS file-system storage layers: random-access byte sources (a host file, memory, a window of
 // another storage, an AES-CTR-decrypting view) that the content formats (NCA, PFS0, HFS0, RomFS)
-// are read through. Original NEXUS code. Nothing is read or decrypted ahead of a request.
+// are read through. Original NEXUS code. Only large files are read ahead, by a thread of their own.
 #pragma once
 #include <array>
+#include <condition_variable>
+#include <list>
+#include <thread>
 #include <cstdio>
 #include <memory>
 #include <mutex>
@@ -42,10 +45,31 @@ public:
     ~FileStorage() override;
     u64 Size() const override { return size_; }
     bool Read(u64 off, void* dst, size_t n) const override;
+    static inline u64 ahead_from = u64{64} << 20; // files of this size on: where a game reads piece after piece, the next ones are read already
+    u64 ahead() const { std::lock_guard<std::mutex> l(a_); return hits_; } // reads that needed no disk
 private:
+    static constexpr u64 kPiece = u64{1} << 20;
+    static constexpr size_t kPieces = 48, kRuns = 8;
+    static constexpr u64 kAhead = 6;
+    struct Piece { u64 at = 0; bool done = false, good = false; std::vector<u8> d; };
+    using PiecePtr = std::shared_ptr<Piece>;
+    bool Direct(std::FILE* f, std::mutex& m, u64 off, void* dst, size_t n) const;
+    PiecePtr Get(u64 at, bool& mine) const; // under a_; mine: the caller reads it
+    void Fill(Piece& p, std::FILE* f, std::mutex& m) const;
+    void Ahead();
     std::FILE* f_ = nullptr;
+    std::FILE* g_ = nullptr; // the thread's own
     u64 size_ = 0;
-    mutable std::mutex m_;
+    mutable std::mutex m_, n_;   // f_, g_
+    mutable std::mutex a_;       // what follows
+    mutable std::condition_variable work_, there_;
+    mutable std::list<PiecePtr> pieces_; // the last used first
+    mutable std::list<PiecePtr> wanted_;
+    mutable std::array<u64, kRuns> runs_{}; // where the last reads ended
+    mutable u32 next_run_ = 0;
+    mutable u64 hits_ = 0;
+    bool stop_ = false;
+    std::thread thread_;
 };
 
 class SubStorage final : public Storage {
