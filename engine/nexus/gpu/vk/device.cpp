@@ -398,6 +398,7 @@ Device::~Device() {
         for (auto* list : {&chunks_.used, &chunks_.free}) for (Buffer& b : *list) DestroyBufferNow(b);
         for (auto& k : kept_) DestroyBufferNow(k->buffer);
         kept_.clear();
+        EndLate(true);
         for (auto* list : {&set_pools_.used, &set_pools_.free}) for (VkDescriptorPool p : *list) f_.vkDestroyDescriptorPool(device_, p, nullptr);
         if (pipeline_cache_) f_.vkDestroyPipelineCache(device_, pipeline_cache_, nullptr);
         if (times_) f_.vkDestroyQueryPool(device_, times_, nullptr);
@@ -475,6 +476,7 @@ bool Device::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host
         VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
         info.buffer = out.buffer;
         out.address = f_.vkGetBufferDeviceAddress(device_, &info);
+        if (!host) ranges_[out.address] = {out.address, size, false, 0};
     }
     return true;
 }
@@ -527,6 +529,7 @@ bool Device::ImportHost(void* host, VkDeviceSize size, Buffer& out, std::string&
     VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
     info.buffer = out.buffer;
     out.address = f_.vkGetBufferDeviceAddress(device_, &info);
+    ranges_[out.address] = {out.address, size, true, 0};
     (out.counted = &MemoryUse::Of().taken_in)->fetch_add(size);
     return true;
 }
@@ -632,18 +635,18 @@ void Device::EndPass() {
     in_pass_ = false;
 }
 
-void Device::DestroyBuffer(Buffer& b) {
+void Device::DestroyBuffer(Buffer& b, std::shared_ptr<const void> owner) {
     if (b.transient) { b = Buffer{}; return; } // the shared buffer stays
     if (busy() && (b.buffer || b.memory)) { // recorded work may use it
         Buffer held = b;
-        deferred_.push_back([this, held]() mutable { DestroyBufferNow(held); });
+        deferred_.push_back([this, held, owner = std::move(owner)]() mutable { DestroyBufferNow(held, std::move(owner)); });
         b = Buffer{};
         return;
     }
-    DestroyBufferNow(b);
+    DestroyBufferNow(b, std::move(owner));
 }
 
-void Device::DestroyBufferNow(Buffer& b) {
+void Device::DestroyBufferNow(Buffer& b, std::shared_ptr<const void> owner) {
     if (b.kept) {
         const auto it = std::find_if(kept_.begin(), kept_.end(), [&](const auto& k) { return k->buffer.buffer == b.buffer; });
         if (it != kept_.end()) {
@@ -656,11 +659,54 @@ void Device::DestroyBufferNow(Buffer& b) {
         b = Buffer{};
         return;
     }
+    if (b.address && !b.map && b.memory) { // (mapped ones are the renderer's own, and many)
+        if (const auto it = ranges_.find(b.address); it != ranges_.end()) {
+            it->second.gone = batches_;
+            past_.push_back(it->second);
+            if (past_.size() > 512) past_.pop_front();
+            ranges_.erase(it);
+        }
+        late_bytes_ += b.size;
+        late_.push_back({b, batches_, std::move(owner)});
+        b = Buffer{};
+        EndLate(false);
+        return;
+    }
+    Release(b);
+}
+void Device::Release(Buffer& b) {
     if (b.map) f_.vkUnmapMemory(device_, b.memory);
     if (b.buffer) f_.vkDestroyBuffer(device_, b.buffer, nullptr);
     if (b.memory) f_.vkFreeMemory(device_, b.memory, nullptr);
     if (b.counted) b.counted->fetch_sub(b.size);
     b = Buffer{};
+}
+
+void Device::EndLate(bool all) {
+    constexpr VkDeviceSize kMost = u64{512} << 20;
+    while (!late_.empty() && (all || late_bytes_ > kMost || completed() >= late_.front().batch + keep_more)) {
+        late_bytes_ -= late_.front().b.size;
+        Release(late_.front().b);
+        late_.pop_front();
+    }
+}
+std::string Device::WhoseIs(VkDeviceAddress at) const {
+    char b[240];
+    std::string s;
+    const auto tell = [&](const Range& r, const char* where) {
+        std::snprintf(b, sizeof b, "; %s %s of %llu bytes at 0x%llx", where, r.host ? "guest memory taken in" : "a buffer of the card", static_cast<unsigned long long>(r.size), static_cast<unsigned long long>(r.at));
+        s += b;
+        if (r.gone) { std::snprintf(b, sizeof b, ", which went %llu batches ago", static_cast<unsigned long long>(batches_ - r.gone)); s += b; }
+    };
+    if (auto it = ranges_.upper_bound(at); it != ranges_.begin()) {
+        const Range& r = std::prev(it)->second;
+        if (at < r.at + r.size) tell(r, "inside");
+        else if (at - (r.at + r.size) < (u64{64} << 20)) { std::snprintf(b, sizeof b, "%llu bytes behind", static_cast<unsigned long long>(at - (r.at + r.size))); const std::string w = b; tell(r, w.c_str()); }
+    }
+    int told = 0;
+    for (auto it = past_.rbegin(); it != past_.rend() && told < 3; ++it) if (at + 0x1000 > it->at && at < it->at + it->size + 0x10000) tell(*it, at < it->at + it->size ? "inside" : "just behind"), ++told;
+    if (s.empty()) s = "; no buffer of the renderer is or was there lately (an image, or the driver's)";
+    return s;
 }
 
 // Loading takes many shared buffers at once; those that none of the last batches needed go back.
@@ -738,7 +784,7 @@ std::string Device::Fault(VkResult r) {
                 for (u32 k = 0; k < n.addressInfoCount && k < 8; ++k) {
                     std::snprintf(b, sizeof b, "; %s 0x%llx (to 0x%llx more)", addresses[k].addressType < 7 ? kKind[addresses[k].addressType] : "address",
                                   static_cast<unsigned long long>(addresses[k].reportedAddress), static_cast<unsigned long long>(addresses[k].addressPrecision));
-                    out += b;
+                    out += b + (addresses[k].addressType >= 1 && addresses[k].addressType <= 2 ? WhoseIs(addresses[k].reportedAddress) : std::string());
                 }
                 for (u32 k = 0; k < n.vendorInfoCount && k < 8; ++k) {
                     vendor[k].description[VK_MAX_DESCRIPTION_SIZE - 1] = 0;
@@ -818,6 +864,7 @@ bool Device::Retire(bool wait, std::string& why) {
     run.swap(s.deferred);
     for (auto& f : run) f();
     TrimChunks();
+    EndLate(false);
     if (lost_.empty()) return true;
     why = lost_;
     return false;

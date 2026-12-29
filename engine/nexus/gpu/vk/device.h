@@ -6,6 +6,7 @@
 #pragma once
 
 #include <atomic>
+#include <deque>
 #include <mutex>
 #include <functional>
 #include <map>
@@ -158,7 +159,8 @@ public:
     // and `size` must be multiples of caps().host_import_align, and the memory must outlive the
     // buffer. Only host-coherent memory types are used. Needs caps().host_import.
     bool ImportHost(void* host, VkDeviceSize size, Buffer& out, std::string& why);
-    void DestroyBuffer(Buffer& b);
+    static inline u64 keep_more = 48; // batches for which a buffer that programs reach by address stays after its last use
+    void DestroyBuffer(Buffer& b, std::shared_ptr<const void> owner = {}); // owner: of the memory it was made over (ImportHost), which goes after it
 
     // Host-visible bytes for one operation (vertices, indices, constants, uploads: every read-only use),
     // cut from large shared buffers instead of allocated on their own: `map` points at them, `offset`
@@ -302,7 +304,7 @@ private:
     mutable std::mutex times_lock_;
     std::map<std::pair<bool, u64>, TimeOf> times_of_;
     void BeginPass(const Pass& p);
-    void DestroyBufferNow(Buffer& b);
+    void DestroyBufferNow(Buffer& b, std::shared_ptr<const void> owner = {});
     // Shared buffers and descriptor pools: `used` ones in the order they were filled, the last one being
     // filled; free ones wait for reuse. first_* is where the operation under way started.
     template <typename T> struct Pools {
@@ -318,6 +320,17 @@ private:
     Pools<Buffer> chunks_;
     size_t idle_chunks_ = SIZE_MAX;       // the fewest free ones since Trim last looked: so many were not needed
     u32 idle_batches_ = 0;
+    // Buffers that programs reach by address, live ones and the last ones that went: for a fault, whose memory it was. One that goes
+    // stays for some batches more: work that still wrote there took the whole card with it.
+    struct Range { VkDeviceAddress at = 0; VkDeviceSize size = 0; bool host = false; u64 gone = 0; }; // gone: the batches submitted by then
+    std::map<VkDeviceAddress, Range> ranges_;
+    std::deque<Range> past_;
+    struct Late { Buffer b; u64 batch; std::shared_ptr<const void> owner; };
+    std::deque<Late> late_;
+    VkDeviceSize late_bytes_ = 0;
+    void EndLate(bool all);
+    void Release(Buffer& b);
+    std::string WhoseIs(VkDeviceAddress at) const;
     void TrimChunks();
     VkDeviceSize chunk_used_ = 0;         // bytes of the last used chunk
     Pools<VkDescriptorPool> set_pools_;

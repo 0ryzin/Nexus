@@ -33,6 +33,7 @@
 #include "kernel/cpu_bridge.h"
 #include "kernel/event.h"
 #include "kernel/ipc.h"
+#include "kernel/kernel_lock.h"
 #include "kernel/process.h"
 #include "kernel/svc.h"
 
@@ -151,8 +152,11 @@ public:
     }
     const std::set<std::string, std::less<>>& notices() const { return notices_; }
     bool keep_going() const { return opt_.keep_going; }
-    // With core_threads: called about every millisecond on the thread that called Run, inside the kernel's lock; it
-    // must not wait. Otherwise: called by Run after each scheduling round with the emulated time (19.2 MHz ticks): hosts
+    // Runs `fn` while no core is inside the kernel (from the pacer).
+    void Locked(const std::function<void()>& fn);
+    std::string LockUse() const; // what the kernel's lock was held for
+    // With core_threads: called about every millisecond on the thread that called Run, outside of the kernel's lock (see Locked):
+    // reading the controllers and the window's messages takes milliseconds now and then. Otherwise: called by Run after each scheduling round with the emulated time (19.2 MHz ticks): hosts
     // that run in real time sleep here while emulated time is ahead of the wall clock. Returning
     // false ends this Run (RunResult::InstructionLimit), so a host can stop or pause a session.
     std::function<bool(u64 ticks)> pacer;
@@ -161,7 +165,7 @@ private:
     struct SvcNote { u64 thread = 0, ticks = 0, in[4] = {}, x0 = 0, x1 = 0; u32 id = 0, times = 0; bool done = false; };
     std::array<SvcNote, 256> svc_notes_{}; // the last calls
     u32 svc_refusals_ = 0; // told so far
-    std::atomic<i64> steps_budget_{20'000'000}; // instructions noted one by one (Thread::steps), over the whole run
+    std::atomic<i64> steps_budget_{3'000'000}; // instructions noted one by one (Thread::steps), over the whole run
     cpu::HaltInfo NoteSteps(Thread& t, cpu::Interpreter& cpu);
     size_t svc_noted_ = 0;
     ReadStats read_stats_;
@@ -212,7 +216,7 @@ private:
     };
     std::array<Core, kCoreCount> host_cores_;
     u32 cores_in_use_ = 4; // 6 once a program for the Switch 2 runs (Run)
-    std::mutex lock_;                       // the kernel's: everything but guest code
+    KernelLock lock_;                       // the kernel's: everything but guest code
     std::atomic<bool> halt_{false};         // this Run ends
     std::atomic<u64> next_deadline_{~0ull}; // no later than the first deadline or timer
     std::atomic<u64> ran_{0};               // guest instructions in this Run
@@ -224,7 +228,7 @@ private:
     void CoreMain(u32 core, u64 max_instructions);
     void Poke(u32 core);                    // from any thread: the core looks at the kernel again soon
     void PokeAfter(u32 core) { host_cores_[core].reschedule = true; pokes_ |= 1u << core; } // the same, once lock_ is free (lock_)
-    void Enter();                           // takes lock_
+    void Enter(u32 what = KernelLock::Other); // takes lock_
     void Leave();                           // gives it up, then wakes the cores that PokeAfter named
     u32 pokes_ = 0;                         // (lock_)
     void Kick(Thread& t);                   // `t` may run: wakes or interrupts a core for it

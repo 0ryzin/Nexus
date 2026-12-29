@@ -234,6 +234,7 @@ int main(int argc, char** argv) {
     else load_error = exefs ? rt.LoadExeFs(files, "") : rt.LoadNro(bytes, homebrew.empty() ? argv[1] : homebrew, aarch32);
     if (const std::string& e = load_error; !e.empty()) { std::fprintf(stderr, "load failed: %s\n", e.c_str()); return 2; }
     const auto r = rt.Run(max);
+    if (std::getenv("NEXUS_LOCK_USE")) std::printf("%s\n", rt.kernel().LockUse().c_str());
     if (r.kind == nexus::kernel::RunResult::AllExited && rt.next_program() >= 0) {
         program = static_cast<nexus::u32>(rt.next_program());
         std::fprintf(stderr, "nexus_run: on to program %u\n", program);

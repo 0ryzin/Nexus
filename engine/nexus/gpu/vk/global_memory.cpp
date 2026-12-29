@@ -50,9 +50,9 @@ GuestMemoryView::~GuestMemoryView() { Reset(); }
 void GuestMemoryView::Reset() {
     std::string why;
     dev_.Flush(why); // imports are released only when no recorded work can use them
-    for (auto& [key, imp] : imports_) dev_.DestroyBuffer(imp.buf); // the memory is released before its owner
+    for (auto& [key, imp] : imports_) dev_.DestroyBuffer(imp.buf, imp.owner); // the memory is released before its owner
     imports_.clear();
-    for (Import& i : leaving_) dev_.DestroyBuffer(i.buf);
+    for (Import& i : leaving_) dev_.DestroyBuffer(i.buf, i.owner);
     leaving_.clear();
     wanted_.clear();
     dev_.DestroyBuffer(table_);
@@ -106,8 +106,7 @@ bool GuestMemoryView::Find(u64 gpu_addr, u64 size, VkBuffer& buffer, VkDeviceSiz
 void GuestMemoryView::BeginOperation() {
     prepared_ = nullptr;
     for (Import& i : leaving_) {
-        dev_.DestroyBuffer(i.buf); // (after the work so far) the memory is released, then the owner
-        dev_.Defer([owner = std::move(i.owner)] {});
+        dev_.DestroyBuffer(i.buf, std::move(i.owner)); // (after the work so far) the memory is released, then the owner
     }
     leaving_.clear();
 }

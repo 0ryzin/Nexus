@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "abi/json.h"
@@ -129,6 +130,9 @@ private:
     std::atomic<u64> perf_draws_{0};
     std::function<PerfLog::Counters()> perf_now_;
     clock::time_point perf_asked_{};
+    std::function<void(const std::function<void()>&)> locked_; // runs something while no core is inside the kernel
+    std::mutex rumble_lock_;
+    std::vector<std::tuple<u32, bool, input::Rumble>> rumble_; // what services asked for, until the next look at the controllers
     std::shared_ptr<horizon::PlayLog> play_log_;
     std::chrono::steady_clock::time_point play_clock_{};
     std::chrono::steady_clock::duration play_new_{};

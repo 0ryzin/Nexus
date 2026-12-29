@@ -366,7 +366,8 @@ void Session::CountPlay(bool save) { // the time since the last call, unless the
 void Session::Loop() {
     const auto now = clock::now();
     if (now - last_loop_ < std::chrono::milliseconds(3)) return;
-    CountPlay(false);
+    const auto locked = [this](const std::function<void()>& fn) { if (locked_) locked_(fn); else fn(); }; // (what services use too)
+    locked([this] { CountPlay(false); });
     if (perf_now_ && now - perf_asked_ > std::chrono::milliseconds(200)) {
         perf_asked_ = now;
         perf_.Tick(perf_now_(), !suspended_);
@@ -409,7 +410,10 @@ void Session::Loop() {
         if (!want) for (i32& v : p.sticks) v = 0; // NEXUS has the input
     }
     if (!want) f.touches.clear();
-    players_ = std::move(f);
+    locked([&] { players_ = std::move(f); });
+    std::vector<std::tuple<u32, bool, input::Rumble>> feel;
+    { std::lock_guard<std::mutex> g(rumble_lock_); feel.swap(rumble_); }
+    if (pads_) for (const auto& [player, right, r] : feel) pads_->SetRumble(player, right, r);
 }
 
 void Session::SaveShot(const std::vector<u8>& rgba, u32 width, u32 height) {
@@ -699,7 +703,9 @@ void Session::Run() {
         cfg.controllers = [this, own = std::this_thread::get_id()](input::Frame& f) { if (std::this_thread::get_id() == own) Loop(); f = players_; };
         cfg.rumble = [this](u32 player, bool right, const input::Rumble& r) {
             if (req_.keyboard.player1) { if (!player) return; --player; }
-            if (pads_) pads_->SetRumble(player, right, r);
+            std::lock_guard<std::mutex> g(rumble_lock_); // (the controllers are read by another thread, which can take a while)
+            for (auto& [p, side, was] : rumble_) if (p == player && side == right) { was = r; return; }
+            rumble_.emplace_back(player, right, r);
         };
         cfg.players = [this] { u32 n = 0; for (const input::PadState& p : players_.pads) n += p.connected; return n; };
         if (req_.dialogs) cfg.dialog = [this](horizon::Dialog d) {
@@ -878,7 +884,7 @@ void Session::Run() {
             c.gpu_wait_ns = device->wait_ns();
             c.gpu_waits = device->waits();
             const auto& w = renderer->waits();
-            if (static thread_local clock::time_point told{}; clock::now() - told > std::chrono::seconds(1)) { told = clock::now(); perf_.waits = "waited for the graphics card: at synchronisation points " + std::to_string(w.sync.load()) + ", to read what it wrote " + std::to_string(w.read.load()) + ", to write what it used " +
+            if (static thread_local clock::time_point told{}; clock::now() - told > std::chrono::seconds(1)) { told = clock::now(); perf_.waits = rt.kernel().LockUse() + "\n" + "waited for the graphics card: at synchronisation points " + std::to_string(w.sync.load()) + ", to read what it wrote " + std::to_string(w.read.load()) + ", to write what it used " +
                           std::to_string(w.write.load()) + ", for reports " + std::to_string(w.report.load()) + ", all " + std::to_string(device->waits()) + "; pipelines made without optimisation first " + std::to_string(renderer->pipeline_cache().quick()) + " (" + std::to_string(renderer->pipeline_cache().quick_ns() / 1000000) + " ms); batches " + std::to_string(device->batches()) + ", signals that shared one " + std::to_string(renderer->signals_held()) + ", sent because the card was idle " + std::to_string(renderer->kept_busy()) + "; pictures put in order there: " + std::to_string(renderer->tiler().moved) + "; reads in place that would have waited: " + std::to_string(renderer->spared.load()) + renderer->WaitedMostFor() + "\nwritten back to the game's memory through the processor:" + renderer->BackMostFor() +
                 "\nthe graphics card's time, by the program at work:" + device->BusyMostFor() +
                 "\nimages in the card's memory: used " + std::to_string(renderer->surface_cache().mirrored) + ", filled " + std::to_string(renderer->surface_cache().mirror_uploads) + ", sent to the processor ahead " + std::to_string(renderer->surface_cache().sent_ahead) + "; guest memory for programs: " +
@@ -907,6 +913,8 @@ void Session::Run() {
         // more than 100 ms behind (the guest is slower than the console), the gap is not made up
         auto base_wall = clock::now();
         u64 base_ticks = rt.kernel().Ticks();
+        if (opt.core_threads) locked_ = [&rt](const std::function<void()>& fn) { rt.kernel().Locked(fn); };
+        struct LockedEnd { Session& s; ~LockedEnd() { s.locked_ = nullptr; } } locked_end{*this};
         if (opt.core_threads) rt.kernel().pacer = [&](u64) { // emulated time is the wall clock; Run stops it when it ends
             Loop();
             std::lock_guard<std::mutex> l(m_);

@@ -161,6 +161,7 @@ u32 Pattern(u32 i) { return 0x9E3779B9u * (i + 1); }
 } // namespace
 
 int main(int argc, char** argv) {
+    vk::Device::keep_more = 0; // (whether memory goes when it should is looked at)
     if (std::getenv("NEXUS_TEST_PIECES")) vk::TextureSet::most_at_once = 1; // every texture of an operation but the last is sent ahead of it
     if (argc > 1 && !std::strcmp(argv[1], "--twice")) { // a run that writes the cache, and one that begins with it
         std::string none;

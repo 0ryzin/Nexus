@@ -52,14 +52,18 @@ void Kernel::KickAll() {
     if (!opt_.core_threads) return;
     for (u32 c = 0; c < cores_in_use_; ++c) PokeAfter(c);
 }
-void Kernel::Enter() {
-    for (int spins = HostHasRoom() ? 200 : 0; spins; --spins) { if (lock_.try_lock()) return; Pause(); }
-    lock_.lock();
+void Kernel::Enter(u32 what) { lock_.Lock(what); }
+void Kernel::Locked(const std::function<void()>& fn) {
+    if (!opt_.core_threads) return fn();
+    Enter(KernelLock::Host);
+    fn();
+    Leave();
 }
+std::string Kernel::LockUse() const { return lock_.Text(&SvcName); }
 void Kernel::Leave() {
     // (a core that is woken while the lock is held would only wait for the lock)
     const u32 wake = std::exchange(pokes_, 0);
-    lock_.unlock();
+    lock_.Unlock();
     for (u32 c = 0; c < cores_in_use_; ++c) if (wake >> c & 1) Poke(c);
 }
 
@@ -152,12 +156,14 @@ void Kernel::CoreMain(u32 index, u64 max_instructions) {
         core.sleep.Reset();
         core.reschedule = false;
         core.idle = true; // (before the posts are looked at: Post pokes an idle core)
-        if (any_posts_.load()) RunPosts();
+        if (any_posts_.load()) { lock_.Now(KernelLock::Posts); RunPosts(); }
         if (Ticks() >= next_deadline_) {
+            lock_.Now(KernelLock::Timers);
             next_deadline_ = kNoDeadline; // (what is added meanwhile lowers it again)
             WakeExpired();
             next_deadline_ = std::min<u64>(next_deadline_, NextDeadline());
         }
+        lock_.Now(KernelLock::Choosing);
         const std::shared_ptr<Thread> t = PickForCore(index);
         if (!t) {
             bool live = false;
@@ -185,7 +191,7 @@ void Kernel::CoreMain(u32 index, u64 max_instructions) {
         const auto p = t->owner.lock();
         t->on_core = static_cast<i32>(index);
         core.current = t;
-        const u64 started = Ticks();
+        u64 started = Ticks();
         // For the SDK's own reckoning of a thread's processor time: this, plus the clock when it asks (Lichii: k_thread.cpp, thread_cpu_time)
         if (p->switch2) {
             const u64 spent = p->GuestTicks(t->cpu_ticks) - p->GuestTicks(started);
@@ -193,8 +199,23 @@ void Kernel::CoreMain(u32 index, u64 max_instructions) {
         }
         cpu::HaltInfo h;
         u64 n = 0;
+        bool handled = false; // the call that `h` is was carried out
+        const bool a32 = t->context.aarch32;
         bool turn_over = false;
+        // The time since `started`, as the thread's.
+        const auto spent = [&] {
+            const u64 now = Ticks(), ran = now - started, cycles = TicksToCycles(ran);
+            started = now;
+            t->turn_ticks += ran;
+            t->cpu_ticks += ran;
+            t->quiet_ticks += std::min<u64>(ran, 1'920'000); // (a slice is far shorter: the computer did something else meanwhile)
+            t->cpu_cycles += cycles;
+            busy_cycles_[index] += cycles;
+            result_.instructions += n;
+            return ran;
+        };
         const auto run = [&](auto& cpu) {
+          for (;;) {
             cpu.state() = t->context;
             cpu.state().excl_valid = false;
             const u64 before = cpu.instructions();
@@ -208,9 +229,29 @@ void Kernel::CoreMain(u32 index, u64 max_instructions) {
                 if (t->turn_ticks + (now - started) >= kQuantum) { turn_over = true; break; }
                 if (core.reschedule || halt_ || any_posts_.load(std::memory_order_relaxed) || now >= next_deadline_ || total >= max_instructions) break;
             }
-            Enter();
+            t->context = cpu.state(); // (its own until it is let go: on_core)
+            const bool call = h.reason == cpu::Halt::Svc;
+            Enter(call ? h.imm & 0xFF : u32{KernelLock::Other});
             n = cpu.instructions() - before;
-            t->context = cpu.state();
+            if (!call || h.imm == 0x0B || t->state != ThreadState::Runnable || t->steps_left || t->tell_steps) return;
+            // A call of the kernel after which the same thread goes on, as most do, is all there is to it: no thread is
+            // chosen anew, as nothing has asked for that.
+            spent();
+            n = 0;
+            t->on_core = -1;
+            running_core_ = index;
+            const u64 id = h.imm;
+            const bool waits = id == 0x18 || id == 0x1A || id == 0x1C || id == 0x21 || id == 0x22 || id == 0x34 || id == 0x43 || id == 0x44;
+            if (waits) core.current.reset(); // (whom it wakes may have this core)
+            HandleExit(t, *p, Classify(h), index);
+            handled = true;
+            if (stopped_ || halt_ || t->state != ThreadState::Runnable || t->paused || t->on_core >= 0 || t->pinned_core >= 0 || t->steps_left || t->context.aarch32 != a32 || p->state != ProcessState::Running ||
+                t->turn_ticks >= kQuantum || core.reschedule || any_posts_.load(std::memory_order_relaxed) || result_.instructions >= max_instructions || WallTicks() >= next_deadline_ ||
+                !(t->affinity_mask >> index & 1)) return;
+            handled = false;
+            t->on_core = static_cast<i32>(index);
+            if (waits) core.current = t;
+          }
         };
         if (t->steps_left && !t->context.aarch32) {
             cpu::Interpreter& cpu = InterpreterFor(*p, index);
@@ -228,10 +269,7 @@ void Kernel::CoreMain(u32 index, u64 max_instructions) {
 
         t->on_core = -1;
         core.current.reset();
-        const u64 ran = Ticks() - started, cycles = TicksToCycles(ran);
-        t->turn_ticks += ran;
-        t->cpu_ticks += ran;
-        t->quiet_ticks += std::min<u64>(ran, 1'920'000); // (a slice is far shorter: the computer did something else meanwhile)
+        const u64 ran = spent();
         if (t->tell_steps && !t->steps_left) {
             t->tell_steps = false;
             Trace("loop: thread " + std::to_string(t->thread_id) + " has run for " + std::to_string(t->quiet_ticks / 19'200'000) + " s without a call of the kernel, in " + NamesOf(*p, t->context, *p->memory));
@@ -243,10 +281,12 @@ void Kernel::CoreMain(u32 index, u64 max_instructions) {
             t->steps_left = 4'000;
             t->tell_steps = true;
         }
-        t->cpu_cycles += cycles;
-        busy_cycles_[index] += cycles;
-        result_.instructions += n;
         if (result_.instructions >= max_instructions) Halt(RunResult::InstructionLimit, "");
+        if (handled) {
+            if (stopped_) Halt(RunResult::Stopped, stop_message_);
+            if (t->state == ThreadState::Runnable && t->turn_ticks >= kQuantum) Requeue(*t);
+            continue;
+        }
         if (t->state != ThreadState::Runnable) continue; // its process ended meanwhile
         const GuestExit e = Classify(h);
         if (e.event == GuestEvent::SliceEnd) {
@@ -287,9 +327,7 @@ RunResult Kernel::RunCores(u64 max_instructions) {
     for (u32 c = 0; c < cores_in_use_; ++c) threads[c] = std::thread([this, c, max_instructions] { const NamedThread mine("core " + std::to_string(c)); CoreMain(c, max_instructions); });
     while (!halt_) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        Enter(); // (services see what the host's part of this changes only between calls)
-        if (pacer && !halt_ && !pacer(Ticks())) Halt(RunResult::InstructionLimit, "");
-        Leave();
+        if (pacer && !halt_ && !pacer(Ticks())) Locked([this] { Halt(RunResult::InstructionLimit, ""); });
     }
     for (auto& t : threads) if (t.joinable()) t.join();
     const u64 now = WallTicks();

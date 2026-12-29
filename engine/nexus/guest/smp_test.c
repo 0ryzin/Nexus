@@ -89,7 +89,7 @@ static void short_leave(void) {
 }
 static void holder(u32 id, u32* rnd) {
     (void)id;
-    for (u32 i = 0; i < 150; ++i) {
+    for (u32 i = 0; i < 150 || (!*(volatile u32*)&short_taken && i < 100000); ++i) {
         if (!short_enter()) { ++stuck; break; }
         for (u32 k = 0; k < 3000; ++k) random_next(rnd);
         short_leave();
