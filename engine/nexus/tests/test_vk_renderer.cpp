@@ -2049,21 +2049,28 @@ int main(int argc, char** argv) {
 
     // A table of colours as Unreal Engine makes it: 32 slices of a 3D target of 10-bit colours, the slice chosen by the vertex
     // program (the instance) and read again by the pixel program.
-    const auto draw_table = [&](Rig& r, u64 kVolume, u32 depth_log2) {
+    const auto draw_table = [&](Rig& r, u64 kVolume, u32 depth_log2, bool routed = false) { // routed: a geometry program names the slice, as on the first Switch
         using namespace shader_programs;
         constexpr u32 kSide = 32;
         const float colours[3][4] = {};
         Header vh;
         vh.Set(0, 5, 1); vh.Set(5, 5, 3); vh.Set(10, 4, 1);
-        vh.Set(192, 4, 0xF); vh.Set(196, 4, 0xF); vh.Set(336 + 14, 1, 1); vh.Set(424 + 1, 1, 1); vh.Set(428, 4, 0xF); vh.Set(432, 4, 0xF);
+        vh.Set(192, 4, 0xF); vh.Set(196, 4, 0xF); vh.Set(336 + 14, 1, 1); vh.Set(424 + 1, 1, 1); vh.Set(428, 4, 0xF); vh.Set(432, 4, 0xF); vh.Set(436, 4, 1);
         shader_asm::Asm va;
         va.Emit(Ald(0, 0x80, 4));
         va.Emit(Ald(8, 0x90, 4));
         va.Emit(Ald(5, 0x2F8, 1));
         va.Emit(Ast(0, 0x70, 4));
         va.Emit(Ast(8, 0x80, 4));
-        va.Emit(Ast(5, 0x64, 1));
+        va.Emit(Ast(5, routed ? 0x90 : 0x64, 1));
         va.Exit();
+        Header gh;
+        gh.Set(0, 5, 1); gh.Set(5, 5, 3); gh.Set(10, 4, 4); gh.Set(24, 1, 1); gh.Set(120, 4, 7); gh.Set(128, 12, 3); gh.Set(196, 4, 1); gh.Set(424 + 1, 1, 1);
+        shader_asm::Asm ga;
+        ga.Mov32i(0, 0); ga.Mov32i(1, 0);
+        ga.Emit(AldV(3, 0x90, 1, 1));
+        ga.Emit(Ast(3, 0x64, 1));
+        ga.Exit();
         Header ph;
         ph.Set(0, 5, 2); ph.Set(5, 5, 3); ph.Set(10, 4, 5); ph.Set(184 + 1, 1, 1); ph.Set(192, 8, 0xAA); ph.Set(576, 4, 0xF);
         shader_asm::Asm pa;
@@ -2081,6 +2088,7 @@ int main(int argc, char** argv) {
         r.Inc(0x1F00, {u32((kVerts + sizeof v - 1) >> 32), u32(kVerts + sizeof v - 1)});
         r.Put(kRegion, vs.data(), vs.size());
         r.Put(kRegion + 0x400, ps.data(), ps.size());
+        if (routed) { const auto gs = Bytes(gh, ga); r.Put(kRegion + 0x800, gs.data(), gs.size()); r.Inc(0x2000 + 4 * 64, {1u | (4u << 4)}); r.Inc(0x2004 + 4 * 64, {0x800}); }
         r.Inc(0x121C, {1});
         r.Inc(0x0800, {u32(kVolume >> 32), u32(kVolume), kSide, kSide, 0xD1, (depth_log2 << 8) | (1u << 16), kSide, 0, 0});
         r.Inc(0x0A00, {Fb(kSide / 2.0f), Fb(kSide / 2.0f), Fb(0.0f), Fb(kSide / 2.0f), Fb(kSide / 2.0f), Fb(0.0f)});
@@ -2088,20 +2096,20 @@ int main(int argc, char** argv) {
         r.Inc(0x15CC, {1u << 16});
         for (u32 k = 0; k < kSide; ++k) { r.Inc(0x1618, {5u | (k ? 1u << 26 : 0u)}); r.Inc(0xD74, {0}); r.Inc(0xD78, {4}); r.Inc(0x1614, {0}); }
     };
-    if (dev->caps().vertex_layer) for (const bool distrust : {false, true}) for (u32 depth_log2 = 0; depth_log2 < 6; ++depth_log2) { // (the second time worked out by the interpreter)
+    if (dev->caps().vertex_layer) for (const bool routed : {false, true}) for (const bool distrust : {false, true}) for (u32 depth_log2 = 0; depth_log2 < 6; ++depth_log2) { // (the second time worked out by the interpreter)
         constexpr u32 kSide = 32;
         renderer.distrust_tables = distrust;
         struct Back { bool& b; ~Back() { b = false; } } back{renderer.distrust_tables};
         constexpr u64 kVolume = kGpu + 0x40000;
         Rig r(&renderer);
-        draw_table(r, kVolume, depth_log2);
+        draw_table(r, kVolume, depth_log2, routed);
             CHECK(r.Submit(gap), "a table of colours: %s", gap.c_str());
         if (distrust) {
             std::string said;
             for (const std::string& l : renderer.scene().Finish()) said += l + "\n";
             CHECK(said.find("texels differ, as they should") != std::string::npos, "a table worked out on the processor: %s", said.c_str());
         }
-        if (!depth_log2 && !distrust) { // the report tells what was drawn: black first, white last
+        if (!depth_log2 && !distrust && !routed) { // the report tells what was drawn: black first, white last
             std::string told;
             for (const std::string& l : renderer.scene().Finish()) told += l + "\n";
             CHECK(told.find("volume drawn at") != std::string::npos && told.find("32 x 32 x 32") != std::string::npos && told.find("stage 5") != std::string::npos, "what is told of a table: %s", told.c_str());
@@ -2120,7 +2128,7 @@ int main(int argc, char** argv) {
                         const auto near = [](u32 a, float b) { return std::fabs(a / 1023.0f - b) < 0.002f; };
                         if (!(near(p & 1023, (x + 0.5f) / kSide) && near(p >> 10 & 1023, (y + 0.5f) / kSide) && near(p >> 20 & 1023, z / 31.0f))) { if (!bad++) first = p; }
                     }
-            CHECK(bad == 0, "a table of colours (blocks %u deep): %d texels differ, the first 0x%08X", 1u << depth_log2, bad, first);
+            CHECK(bad == 0, "a table of colours (blocks %u deep, %s): %d texels differ, the first 0x%08X", 1u << depth_log2, routed ? "through a geometry program" : "straight", bad, first);
         }
     { // 22b: depth textures (docs/stage2/RENDERER.md, "Depth textures"). (a) 8x8 threads fetch (TLDS.LZ) texel
       // (x, y) of a block-linear depth texture in each of S8Z24, Z24S8, Z16 and ZF32 and store the depth as
@@ -2930,6 +2938,18 @@ int main(int argc, char** argv) {
             for (const auto& s : said) all += s + "\n";
             CHECK(said.size() == 2 && all.find("2x clear") != std::string::npos && all.find("0 (0..0), 0.2 (0.2..0.2), 1 (1..1), 0.50") != std::string::npos && all.find("0.25 (0.25..0.25)") != std::string::npos &&
                   all.find("launch 0x") != std::string::npos && all.find("64x32") != std::string::npos, "a frame described:\n%s", all.c_str());
+        }
+        { // a draw described: where its corners are, what its pixels would be
+            Rig q(&renderer);
+            renderer.scene().Finish();
+            renderer.scene().Start();
+            q.Setup(colours, 1.0f);
+            q.Target(0xD5, false, kW);
+            q.Draw();
+            CHECK(q.Submit(gap), "a draw described: %s", gap.c_str());
+            std::string all;
+            for (const auto& s : renderer.scene().Finish()) all += s + "\n";
+            CHECK(all.find("corners: (-1 -1 ") != std::string::npos && all.find("its middle, with white textures: 0.3333") != std::string::npos && all.find("viewport scale") != std::string::npos, "a draw described:\n%s", all.c_str());
         }
         // 22b2: 64 textures (two arrays of handles, the index not bounded) in one program, with global memory: the
         // descriptors of the ones past the 32nd once took the place of the memory table's

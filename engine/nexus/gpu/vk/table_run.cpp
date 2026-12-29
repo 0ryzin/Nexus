@@ -57,6 +57,22 @@ bool Encode(u32 nv_format, const float v[4], u8* out) {
 }
 } // namespace
 
+// A vertex's 16 attributes, from the streams.
+static void Attributes(const DrawCall& d, AddressSpace& as, u32 vertex, u32 instance, std::array<u32, 4>* to) {
+    const auto reg = [&](u32 m) { return d.regs[m / 4]; };
+    for (u32 i = 0; i < 16; ++i) {
+        to[i] = {0, 0, 0, 0x3F800000};
+        const u32 a = reg(0x1160 + 4 * i), s = a & 0x1F;
+        if (!(d.stages[1].shader->input_slots >> i & 1) || a & 0x40 || s >= 16 || !(reg(0x1C00 + 16 * s) & 0x1000)) continue;
+        const u32 each = reg(0x1880 + 4 * s) & 1 ? instance / std::max(reg(0x1C0C + 16 * s), 1u) : vertex;
+        const VkFormat f = VertexAttributeFormat(a);
+        u8 raw[16] = {};
+        const u64 at = ((u64{reg(0x1C04 + 16 * s) & 0xFF} << 32) | reg(0x1C08 + 16 * s)) + u64{each} * (reg(0x1C00 + 16 * s) & 0xFFF) + ((a >> 7) & 0x3FFF);
+        if (f == VK_FORMAT_UNDEFINED || !as.Read(at, raw, VertexFormatBytes(f))) continue;
+        DecodeVertex(f, raw, to[i].data());
+    }
+}
+
 bool CanRunTable(const DrawCall& d, const ColorSurface& c) {
     if (c.pitch || !c.layers.volume || c.width > 64 || c.height > 64 || c.layers.count < 8 || c.layers.count > 64 || c.layers.first_slice) return false;
     if (c.nv_format != 0xD1 && c.nv_format != 0xDF && c.nv_format != 0xCA) return false;
@@ -104,19 +120,10 @@ bool RunTable(const DrawCall& d, const ColorSurface& c, AddressSpace& as, std::v
     struct Vertex { float pos[4] = {}; std::map<u32, u32> out; u32 layer = 0; };
     std::vector<std::array<u32, 4>> attributes(u64{d.vertex_count} * 16);
     const u32 first = d.first_vertex + reg(0x1434);
-    for (u32 v = 0; v < d.vertex_count; ++v)
-        for (u32 i = 0; i < 16; ++i) {
-            std::array<u32, 4>& to = attributes[v * 16 + i];
-            to = {0, 0, 0, 0x3F800000};
-            const u32 a = reg(0x1160 + 4 * i), s = a & 0x1F;
-            if (!(d.stages[1].shader->input_slots >> i & 1) || a & 0x40 || s >= 16 || !(reg(0x1C00 + 16 * s) & 0x1000)) continue;
-            if (reg(0x1880 + 4 * s) & 1) { told += "\n    not run on the processor: a stream for each instance"; return false; }
-            const VkFormat f = VertexAttributeFormat(a);
-            u8 raw[16] = {};
-            const u64 at = ((u64{reg(0x1C04 + 16 * s) & 0xFF} << 32) | reg(0x1C08 + 16 * s)) + u64{first + v} * (reg(0x1C00 + 16 * s) & 0xFFF) + ((a >> 7) & 0x3FFF);
-            if (f == VK_FORMAT_UNDEFINED || !as.Read(at, raw, VertexFormatBytes(f))) continue;
-            DecodeVertex(f, raw, to.data());
-        }
+    for (u32 s = 0; s < 16; ++s)
+        for (u32 i = 0; i < 16; ++i)
+            if ((reg(0x1160 + 4 * i) & 0x5F) == s && d.stages[1].shader->input_slots >> i & 1 && reg(0x1C00 + 16 * s) & 0x1000 && reg(0x1880 + 4 * s) & 1) { told += "\n    not run on the processor: a stream for each instance"; return false; }
+    for (u32 v = 0; v < d.vertex_count; ++v) Attributes(d, as, first + v, 0, &attributes[v * 16]);
     std::vector<std::vector<Vertex>> instances(d.instance_count, std::vector<Vertex>(d.vertex_count));
     std::string error;
     for (u32 n = 0; n < d.instance_count; ++n)
@@ -259,6 +266,71 @@ bool RunTable(const DrawCall& d, const ColorSurface& c, AddressSpace& as, std::v
         told += b;
     }
     return covered * 2 >= c.width * c.height * Depth(c); // (what a draw leaves out would be whatever was in memory)
+}
+
+std::string DescribeDraw(const DrawCall& d, AddressSpace& as) {
+    const auto reg = [&](u32 m) { return d.regs[m / 4]; };
+    char b[300];
+    std::string s;
+    const DrawStage &vs = d.stages[1], &ps = d.stages[5];
+    if (!d.regs || !vs.shader || !vs.shader->Ok() || vs.shader->iface.first_program) return s;
+    ir::Program vp, pp;
+    if (const shader::CompiledShader c = shader::CompileGraphics(vs.shader->stage, vs.shader->guest, vs.shader->iface, shader::DenormMode::Preserve, &vp); !c.Ok()) return s;
+    const Constants vc(vs, as);
+    std::map<u32, u32> out[3];
+    std::string error;
+    u32 globals = 0, unmapped = 0;
+    std::vector<u32> special(256, 0);
+    for (u32 v = 0; v < 3 && v < d.vertex_count; ++v) {
+        u32 index = d.first_vertex + v;
+        if (d.inline_indices) index = v < d.inline_indices->size() ? (*d.inline_indices)[v] : 0;
+        else if (d.indexed) { index = 0; as.Read(d.index_address + u64{d.first_vertex + v} * d.index_size, &index, std::min(d.index_size, 4u)); }
+        index += reg(0x1434);
+        std::array<std::array<u32, 4>, 16> attribute{};
+        Attributes(d, as, index, d.instance, attribute.data());
+        ir::ThreadState t;
+        t.cbuf = [&](u32 slot, u32 offset) { return vc.At(slot, offset); };
+        t.input = [&](u32 a, u32) -> u32 { return a >= 0x80 && a < 0x180 ? attribute[(a - 0x80) / 16][a / 4 % 4] : a == 0x2F8 ? d.instance : a == 0x2FC ? index : 0; };
+        t.texture = [](const ir::TexInfo&, const u32*) { return std::array<u32, 4>{0x3F800000, 0x3F800000, 0x3F800000, 0x3F800000}; };
+        t.global_read = [&](u64 at, u32& value) { ++globals; if (as.Read(at, &value, 4)) return true; ++unmapped; return false; };
+        const ir::RunResult r = ir::Run(vp, t, 200000, &error);
+        if (r != ir::RunResult::Exit) return "\n    its vertex program does not end on the processor: " + error;
+        out[v] = std::move(t.outputs);
+        const auto at = [&](u32 a) { const auto it = out[v].find(a); return it == out[v].end() ? 0.0f : F(it->second); };
+        std::snprintf(b, sizeof b, "%s (%g %g %g %g)", v ? "" : "\n    corners:", at(0x70), at(0x74), at(0x78), at(0x7C));
+        s += b;
+    }
+    s += "; others of the first:";
+    u32 n = 0;
+    for (const auto& [a, v] : out[0]) if ((a < 0x70 || a >= 0x80) && n++ < 16) { std::snprintf(b, sizeof b, " %x=%x(%g)", a, v, F(v)); s += b; }
+    std::snprintf(b, sizeof b, "; %u words of memory read%s%u unmapped", globals, ", ", unmapped);
+    s += b;
+    if (ps.enabled && ps.shader && ps.shader->Ok() && shader::CompileGraphics(ps.shader->stage, ps.shader->guest, ps.shader->iface, shader::DenormMode::Preserve, &pp).Ok()) {
+        const Constants pc(ps, as);
+        ir::ThreadState t;
+        globals = unmapped = 0;
+        t.cbuf = [&](u32 slot, u32 offset) { return pc.At(slot, offset); };
+        t.input = [&](u32 a, u32 mode) -> u32 {
+            if ((mode & 0xF) == ir::InFragCoord) return 0x3F800000;
+            const auto of = [&](u32 v) { const auto it = out[v].find(a); return it == out[v].end() ? 0u : it->second; };
+            return (mode & 0xF) == ir::InRaw ? of(0) : std::bit_cast<u32>((F(of(0)) + F(of(1)) + F(of(2))) / 3);
+        };
+        t.texture = [](const ir::TexInfo&, const u32*) { return std::array<u32, 4>{0x3F800000, 0x3F800000, 0x3F800000, 0x3F800000}; };
+        t.global_read = [&](u64 at, u32& value) { ++globals; if (as.Read(at, &value, 4)) return true; ++unmapped; return false; };
+        const ir::RunResult r = ir::Run(pp, t, 200000, &error);
+        s += "\n    its middle, with white textures:";
+        if (r == ir::RunResult::Kill) s += " left out by the program";
+        else if (r != ir::RunResult::Exit) s += " the program does not end";
+        else for (int k = 0; k < 4; ++k) { std::snprintf(b, sizeof b, " %g", pp.color_reg[0][k] >= 0 ? F(t.r[pp.color_reg[0][k]]) : -1.0f); s += b; }
+        std::snprintf(b, sizeof b, "; %u words of memory read, %u unmapped", globals, unmapped);
+        s += b;
+    }
+    std::snprintf(b, sizeof b, "\n    viewport scale %g %g %g, offset %g %g %g; scissor %x %x %x; cull %x %x %x; depth test %x write %x how %x, range %x halves %x clip %x; written %x; layer %x; clip planes %x; origin %x", F(reg(0xA00)), F(reg(0xA04)),
+                  F(reg(0xA08)), F(reg(0xA0C)), F(reg(0xA10)), F(reg(0xA14)), reg(0xE00), reg(0xE04), reg(0xE08), reg(0x1918), reg(0x191C), reg(0x1920), reg(0x12CC), reg(0x12E8), reg(0x130C), reg(0xD7C), reg(0x192C), reg(0x193C), reg(0x1A00),
+                  reg(0x15CC), reg(0x1510), reg(0x13AC));
+    s += b;
+    std::snprintf(b, sizeof b, "; blending %x%x: %x %x %x, %x %x %x", reg(0x1360), reg(0x133C), reg(0x1340), reg(0x1344), reg(0x1348), reg(0x134C), reg(0x1350), reg(0x1358));
+    return s + b;
 }
 
 bool NeutralTable(const ColorSurface& c, std::vector<u8>& volume) {

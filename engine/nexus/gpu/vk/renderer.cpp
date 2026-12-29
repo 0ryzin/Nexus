@@ -722,6 +722,7 @@ std::string VulkanRenderer::MendTable(const DrawCall& d, const SurfaceSet& surf,
     if (!colours && !Uniform(c, volume)) { table_right_[program] = true; return {}; }
     if (table_right_.size() < 256) table_right_[program] = false;
     u64 key = program ^ (u64{c.width} << 16 | u64{c.nv_format} << 8 | c.bl.block_height_log2 << 4 | c.bl.block_depth_log2) * 0x9E3779B97F4A7C15ull;
+    for (u32 j : {1u, 4u}) key = (key ^ (d.stages[j].enabled ? d.stages[j].program_address : 0)) * 0x100000001B3ull;
     for (u32 j : {1u, 4u, 5u})
         for (u32 i = 0; i < 18 && d.stages[j].enabled; ++i) {
             const ConstantBufferBinding& k = d.stages[j].cbufs[i];
@@ -1912,7 +1913,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     if (scene_.on() && explained_.size() < 40 && explained_.insert(d.stages[1].program_address * 31 + d.stages[5].program_address).second) {
         char b[160];
         std::snprintf(b, sizeof b, "draw 0x%llx 0x%llx (colour mask %x):", static_cast<unsigned long long>(d.stages[1].program_address), static_cast<unsigned long long>(d.stages[5].program_address), d.regs ? d.regs[0x1A00 / 4] : 0);
-        scene_.Keep(b + ConstantsOf(d, as));
+        scene_.Keep(b + ConstantsOf(d, as) + DescribeDraw(d, as));
     }
     cleanup();
     if (!surf.colors.empty() && surf.colors[0].layers.volume)

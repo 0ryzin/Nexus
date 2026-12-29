@@ -28,4 +28,8 @@ bool RunTable(const DrawCall& d, const ColorSurface& c, AddressSpace& as, std::v
 // (14 stops, middle grey 0.18 at 444 of 1023), giving display colours divided by 1.05.
 bool NeutralTable(const ColorSurface& c, std::vector<u8>& volume);
 
+// For the report: where the first triangle's corners come to by the vertex program (run on the processor), what the pixel program
+// makes of its middle if every texture were white, and the registers that can keep a triangle from the picture.
+std::string DescribeDraw(const DrawCall& d, AddressSpace& as);
+
 } // namespace nexus::gpu::vk
