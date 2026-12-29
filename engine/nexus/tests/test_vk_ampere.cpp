@@ -194,7 +194,9 @@ int main() {
         CHECK(r.Submit(gap), "draw %u: %s", round, gap.c_str());
         compare(r, scale, round ? "a draw by a macro" : "a draw");
     }
-    { // 2: a texture whose handle comes from a root table through a uniform register (TEX.B), and one from constant buffer 1's word
+    // 2: a texture whose handle comes from a root table through a uniform register (TEX.B), and one whose handle is an
+    // element of a table in memory (the draws of such programs were left out before)
+    for (const bool table : {false, true}) {
         Rig r(&renderer);
         r.Setup(colours);
         std::vector<u32> texels(16 * 8);
@@ -211,19 +213,28 @@ int main() {
         r.Inc(0, 0x1574, {u32(kTicPool >> 32), u32(kTicPool), 7});
         shader_programs::Header h = PixelHeader();
         a::Asm ps; // coordinates: the target's, from the colours: x = green * 2, y = blue * 2 (0..1)
-        ps << a::Ipa(0, 0x84) << a::Ipa(1, 0x88) << a::Fmul(0, a::r(0), a::f(2.0f)) << a::Fmul(1, a::r(1), a::f(2.0f)) << Uldc(6, 24, 0x30, false)
-           << a::Raw(0xF60).F(16, 8, 4).F(24, 8, 0).F(32, 8, 1).F(40, 6, 6).F(61, 3, 1).F(64, 8, 6).F(72, 4, 0xF).F(81, 3, 7) // r4, r5, r6, r7
+        ps << a::Ipa(0, 0x84) << a::Ipa(1, 0x88) << a::Fmul(0, a::r(0), a::f(2.0f)) << a::Fmul(1, a::r(1), a::f(2.0f));
+        if (table) // r6 = [root 0x40 + 32 * root 0x30 + 0x10]
+            ps << a::Mov(10, a::cb(24, 0x40)) << a::Mov(11, a::cb(24, 0x44)) << a::Mov(12, a::cb(24, 0x30))
+               << a::Raw(0x825).F(16, 8, 8).F(24, 8, 12).F(32, 32, 32).F(64, 8, 10).F(73, 1, 0).F(81, 3, 7).F(87, 4, 15) // IMAD.WIDE.U32 r8 = r12 * 32 + r10
+               << a::Raw(0x381).F(16, 8, 2).F(24, 8, 8).F(40, 24, 0x10).F(72, 1, 1).F(73, 3, 4)                         // LDG.E r2 = [r8 + 0x10]
+               << a::Raw(0x361).F(16, 8, 4).F(24, 8, 0).F(32, 8, 2).F(61, 3, 1).F(64, 8, 6).F(72, 4, 0xF).F(81, 3, 7);
+        else ps << Uldc(6, 24, 0x30, false) << a::Raw(0xF60).F(16, 8, 4).F(24, 8, 0).F(32, 8, 1).F(40, 6, 6).F(61, 3, 1).F(64, 8, 6).F(72, 4, 0xF).F(81, 3, 7); // r4, r5, r6, r7
+        ps
            << a::Mov(0, a::r(4)) << a::Mov(1, a::r(5)) << a::Mov(2, a::r(6)) << a::Mov(3, a::r(7)) << a::Exit();
         r.Program(kPrograms + 0x1000, &h, ps);
-        r.Root(0, 0x30, {3u | 2u << 20});
+        const u32 handle = 3u | 2u << 20;
+        r.Put(kBuf + 5 * 32 + 0x10, &handle, 4);
+        r.Root(0, 0x30, {table ? 5 : handle});
+        r.Root(0, 0x40, {u32(kBuf), u32(kBuf >> 32)});
         r.Draw();
         const bool ok = r.Submit(gap);
-        CHECK(ok, "textured draw: %s", gap.c_str());
+        CHECK(ok, "textured draw%s: %s", table ? ", its handle in a table" : "", gap.c_str());
         std::vector<u32> px(kW * kH);
         r.Get(kTarget, px.data(), px.size() * 4);
         int bad = 0;
         for (u32 y = 0; y < kH; ++y) for (u32 x = 0; x < kW; ++x) bad += px[y * kW + x] != texels[(y * 8 / kH) * 16 + x * 16 / kW];
-        CHECK(!bad, "textured draw: %d pixels differ (%08x)", bad, px[0]);
+        CHECK(!bad, "textured draw%s: %d pixels differ (%08x)", table ? ", its handle in a table" : "", bad, px[0]);
     }
     { // 3: a compute launch from a launch description of version 03_00 sent with methods, which when done schedules another
       // that reads what the first stored; each writes a semaphore.

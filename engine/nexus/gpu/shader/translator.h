@@ -6,6 +6,7 @@
 // the same instructions (docs/stage2/SHADERS.md, "Instruction coverage").
 #pragma once
 #include "gpu/shader/translate.h"
+#include "gpu/shader/draw_value.h"
 #include "gpu/shader/global_bases.h"
 
 #include <algorithm>
@@ -2120,6 +2121,14 @@ public:
         auto resolve = [&](u32& value, u32& handle, u32* count) {
             auto it = words.find(value);
             if (it == words.end()) {
+                ir::HandleExpr made; // computed, but the same for the whole draw (out of a table in memory, say)
+                if (made.steps = TraceDrawValue(p_, value); !made.steps.empty()) {
+                    const auto known = std::find(p_.handle_exprs.begin(), p_.handle_exprs.end(), made);
+                    handle = kHandleExpr | static_cast<u32>(known - p_.handle_exprs.begin());
+                    if (known == p_.handle_exprs.end()) p_.handle_exprs.push_back(std::move(made));
+                    value = ~0u;
+                    return true;
+                }
                 offset_ = p_.insts[value].guest_offset;
                 p_.unsupported.push_back({offset_, 0, "a texture handle at " + Hex(offset_) + " that is not made of constant buffer words: " + others[value]});
                 return false;

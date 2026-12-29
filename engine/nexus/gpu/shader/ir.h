@@ -181,7 +181,14 @@ constexpr u32 kHandleExpr = 0x40000000u;
 // The same handle used as an image of another kind (with and without a depth comparison, say): a texture of its own to the
 // program, with a number from 1 in these bits; the renderer reads the same word for it.
 constexpr u32 kHandleKind = 0x0F000000u, kHandleKindOne = 0x01000000u;
-struct HandleExpr { // the terms and the constant, combined with OR
+// One step of a value that the processor works out before the draw (draw_value.h): an operation on earlier steps' results.
+struct ValueStep {
+    Opcode op = Opcode::Imm;
+    u32 imm = 0;
+    std::array<u32, 3> args{};
+    bool operator==(const ValueStep&) const = default;
+};
+struct HandleExpr { // the terms and the constant, combined with OR; or steps
     struct Term {
         u32 slot = 0, offset = 0;         // the constant buffer word
         u32 mask = ~0u;                   // applied first
@@ -191,6 +198,7 @@ struct HandleExpr { // the terms and the constant, combined with OR
     };
     std::vector<Term> terms;
     u32 constant = 0;
+    std::vector<ValueStep> steps; // not empty: the handle is their result, and nothing else here counts
     u32 count = 0; // elements an indexed term can reach at most, when the program bounds its index (0: not known)
     u32 index = 0; // while tracing: what the index comes from
     bool operator==(const HandleExpr&) const = default;

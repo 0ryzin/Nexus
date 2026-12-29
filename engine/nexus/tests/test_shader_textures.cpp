@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "gpu/shader/draw_value.h"
 #include "gpu/shader/ir_interp.h"
 #include "gpu/shader/spirv.h"
 #include "gpu/shader/translate.h"
@@ -54,9 +55,14 @@ static u64 Txq(u32 query, u32 mask, u32 rd, u32 ra, u32 h) {
     return (u64{0xdf48} << 48) | (u64{h} << 36) | (u64{mask} << 31) | (u64{query} << 22) | (u64{ra} << 8) | rd | PT;
 }
 
-static ir::Program Build(std::initializer_list<u64> insns) {
+constexpr u64 kSkipOne = ~u64{0}; // @p0 BRA over the next instruction
+static ir::Program Build(const std::vector<u64>& insns) {
     Asm a;
-    for (u64 w : insns) a.Emit(w);
+    for (size_t k = 0; k < insns.size(); ++k) {
+        const std::string over = "over" + std::to_string(k);
+        if (insns[k] == kSkipOne) a.Bra(over, 0); else a.Emit(insns[k]);
+        if (k && insns[k - 1] == kSkipOne) a.Label("over" + std::to_string(k - 1));
+    }
     a.Exit();
     const auto w = a.Finish();
     if (g_dump) { for (u64 x : w) std::printf("0x%016llx ", static_cast<unsigned long long>(x)); std::printf("\n"); }
@@ -252,8 +258,43 @@ int main() {
             CHECK(q[4].info.lod == TexLod::Grad && q[4].args == (std::vector<u32>{0x0102, 0x100a, 0x100c, 0x100d, 0x100e, 0x100f}), "txd.b operands");
         }
         CHECK(p.textures.size() == 1, "bindless: one texture");
+        { // The handle out of a table in memory, at an index made of a constant buffer word that may be past the table's end:
+          // the same for the whole draw, so it can be worked out before it (as programs of Switch 2 games have it)
+            const auto word = [](u32 rd, u32 slot, u32 at) { return 0xef94000000000000ull | PT | rd | (u64{255} << 8) | (u64{at} << 20) | (u64{slot} << 36); };
+            const u64 low20 = 0x0400000000000000ull | PT | 10 | (u64{10} << 8) | (u64{0xFFFFF} << 20);
+            const u64 below = 0x5b60000000000000ull | PT | 7 | (u64{1} << 3) | (u64{10} << 8) | (u64{14} << 20) | (u64{7} << 39) | (u64{1} << 49); // ISETP.LT.U32 p1 = r10 < r14
+            const u64 or0 = 0x5ca0000000000000ull | PT | 10 | (u64{10} << 8) | (u64{255} << 20) | (u64{1} << 39);                                // SEL r10 = p1 ? r10 : 0
+            const u64 times32 = 0x3848000000000000ull | PT | 10 | (u64{10} << 8) | (u64{5} << 20);
+            const u64 add = 0x5c10000000000000ull | PT | 10 | (u64{10} << 8) | (u64{12} << 20) | (u64{1} << 47), carry = 0x5c10000000000000ull | PT | 11 | (u64{255} << 8) | (u64{13} << 20) | (u64{1} << 43);
+            const u64 load = 0xeed0000000000000ull | PT | 8 | (u64{10} << 8) | (u64{0x10} << 20) | (u64{1} << 45) | (u64{4} << 48);
+            const u64 nothing = 0x5c98078000000000ull | PT | 40 | (u64{40} << 20);
+            const u64 tex = v(0xdeb8, 0xF, 20, 2, 8) | (u64{3} << 37);
+            for (const bool blocks : {false, true}) {
+                std::vector<u64> code = {word(10, 4, 0x88), low20, word(14, 5, 0x2ec), below, or0, times32, word(12, 0, 0x520), word(13, 0, 0x524), add, carry};
+                if (blocks) { code.push_back(kSkipOne); code.push_back(nothing); }
+                code.push_back(load); code.push_back(tex);
+                const ir::Program t = Build(code);
+                CHECK(t.Translated() && t.handle_exprs.size() == 1 && !t.handle_exprs[0].steps.empty() && t.blocks.size() >= (blocks ? 3u : 1u), "a handle out of a table: %zu blocks, %s", t.blocks.size(), t.Translated() ? "" : t.unsupported[0].what.c_str());
+                if (!t.Translated() || t.handle_exprs.empty()) continue;
+                CHECK(ValidSteps(t.handle_exprs[0].steps), "a handle out of a table: steps in order");
+                for (const u32 index : {3u, 9u}) { // 8 elements
+                    const auto cbuf = [&](u32 slot, u32 off, u32& w) { w = slot == 4 && off == 0x88 ? 0xABC00000u | index : slot == 5 && off == 0x2ec ? 8u : slot == 0 && off == 0x520 ? 0xFFFFFFF0u : slot == 0 && off == 0x524 ? 0x5u : 0u; return true; };
+                    u64 asked = 0;
+                    u32 got = 0;
+                    const bool ok = DrawValue(t.handle_exprs[0].steps, cbuf, [&](u64 at, u32& w) { asked = at; w = 0x12300456; return true; }, got);
+                    CHECK(ok && got == 0x12300456 && asked == 0x5FFFFFFF0ull + (index < 8 ? index * 32 : 0) + 0x10, "a handle out of a table: read at %llx", static_cast<unsigned long long>(asked));
+                    CHECK(!DrawValue(t.handle_exprs[0].steps, cbuf, [](u64, u32&) { return false; }, got), "a table that is not mapped");
+                }
+                Spirv(blocks ? "bindless_table_blocks" : "bindless_table", t);
+            }
+            // The index from what differs between pixels: not one value
+            CHECK(Refused(Build({times32, word(12, 0, 0x520), word(13, 0, 0x524), add, carry, load, tex}), "not made of constant buffer words"), "a table indexed by a register from nowhere");
+        }
         Spirv("bindless", p);
-        CHECK(Refused(Build({ldc, 0x5c18000000000000ull | PT | 8 | (u64{8} << 8) | (u64{8} << 20), v(0xdeb8, 0xF, 20, 2, 8)}), "not made of constant buffer words"), "a computed handle refused");
+        { // a handle that is a sum: worked out before the draw
+            const ir::Program sum = Build({ldc, 0x5c18000000000000ull | PT | 8 | (u64{8} << 8) | (u64{8} << 20), v(0xdeb8, 0xF, 20, 2, 8)});
+            CHECK(sum.Translated() && sum.handle_exprs.size() == 1 && !sum.handle_exprs[0].steps.empty(), "a computed handle");
+        }
         // A texture's word and a sampler's kept apart: tex & 0xFFFFF | sampler << 20, by TEX.B, and TXQ.B
         const u64 ldc2 = 0xef94000000000000ull | PT | 9 | (u64{255} << 8) | (u64{0x30} << 20) | (u64{4} << 36);
         const u64 mask = 0x0400000000000000ull | PT | 8 | (u64{8} << 8) | (u64{0xFFFFF} << 20); // LOP32I.AND
@@ -273,7 +314,9 @@ int main() {
             CHECK(zero.Translated() && zero.handle_exprs == two.handle_exprs, "two words plus zero: %s", zero.Translated() ? "" : zero.unsupported[0].what.c_str());
             const ir::Program some = Build({ldc, mask, plus(7u << 20), v(0xdeb8, 0xF, 20, 2, 8) | (u64{3} << 37)});
             CHECK(some.Translated() && some.handle_exprs.size() == 1 && some.handle_exprs[0].constant == 7u << 20, "a word plus a constant above it");
-            CHECK(Refused(Build({ldc, mask, plus(1), v(0xdeb8, 0xF, 20, 2, 8) | (u64{3} << 37)}), "not made of constant buffer words"), "a word plus a constant that can carry refused");
+            const ir::Program carry = Build({ldc, mask, plus(1), v(0xdeb8, 0xF, 20, 2, 8) | (u64{3} << 37)});
+            u32 got = 0;
+            CHECK(carry.Translated() && carry.handle_exprs.size() == 1 && DrawValue(carry.handle_exprs[0].steps, [](u32, u32, u32& w) { w = 0xFFF000FF; return true; }, [](u64, u32&) { return false; }, got) && got == 0x100, "a word plus a constant that can carry: a sum (%x)", got);
         }
         // The two put together by a bit field (BFI), a scaled sum (ISCADD) and a table (LOP3: (a & b) | c)
         for (u32 way = 0; way < 3; ++way) {

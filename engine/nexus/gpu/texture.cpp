@@ -8,6 +8,7 @@
 
 #include "gpu/gpu.h"
 #include "gpu/renderer.h"
+#include "gpu/shader/draw_value.h"
 
 namespace nexus::gpu {
 
@@ -238,6 +239,11 @@ bool ReadHandle(const u32* regs, const ConstantBufferBinding* cbufs, const Handl
     if (handle & shader::ir::kHandleExpr) { // of several words
         const u32 i = handle & ~shader::ir::kHandleExpr;
         if (i >= exprs.size()) { why = "a texture handle the program does not describe"; return false; }
+        if (!exprs[i].steps.empty()) {
+            const bool ok = shader::DrawValue(exprs[i].steps, read, [&](u64 at, u32& w) { return as.Read(at, &w, 4); }, word);
+            if (!ok && why.empty()) why = "a texture handle is read from memory that is not mapped";
+            return ok;
+        }
         word = exprs[i].constant;
         for (const auto& t : exprs[i].terms) {
             u32 w = 0;

@@ -12,6 +12,7 @@
 #include <fstream>
 
 #include "common/paths.h"
+#include "gpu/shader/draw_value.h"
 #include "gpu/shader/global_bases.h"
 
 #include <bit>
@@ -97,7 +98,7 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 31; // 31: what a geometry program passes on (test build 24 wrote it as 30 already, and read none of the older files: test_shader_cache watches the layout now); 30: which global memory is written; 29: Ampere programs; 28: targets of alpha only; 27: OpenGL's fixed attributes, flat colours; 26: window size, near and far clipping, broadcast colour; 25: handles of several words; 24: position swizzle, colour saturation; 23: unnormalised textures, vertex id, dual source, clip planes; 22: constant buffer sizes; 21: transform feedback; 20: jump tables; 19: storage images; 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
+constexpr u32 kFormat = 32; // 32: handles that are worked out before the draw; 31: what a geometry program passes on (test build 24 wrote it as 30 already, and read none of the older files: test_shader_cache watches the layout now); 30: which global memory is written; 29: Ampere programs; 28: targets of alpha only; 27: OpenGL's fixed attributes, flat colours; 26: window size, near and far clipping, broadcast colour; 25: handles of several words; 24: position swizzle, colour saturation; 23: unnormalised textures, vertex id, dual source, clip planes; 22: constant buffer sizes; 21: transform feedback; 20: jump tables; 19: storage images; 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
                             // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input; 8: integer texture handles; 9: alpha test; 10: global memory base pointers; 11: compute; 12: biased sampling outside pixel programs;
                             // 13: shared memory of exactly the declared size; 14: a sorted global memory table of any length;
                             // 15: point size for draws of points
@@ -475,6 +476,8 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
                 x.U32(static_cast<u32>(h.terms.size()));
                 for (const auto& t : h.terms) { x.U32(t.slot); x.U32(t.offset); x.U32(t.mask); x.U32(static_cast<u32>(t.shift)); }
                 x.U32(h.constant);
+                x.U32(static_cast<u32>(h.steps.size()));
+                for (const ir::ValueStep& s : h.steps) { x.U32(static_cast<u32>(s.op)); x.U32(s.imm); for (u32 a : s.args) x.U32(a); }
             }
             x.U32(e->uses_global);
             x.U32(e->local_bytes);
@@ -532,7 +535,8 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
     }
     Reader r{d};
     if (r.U32() != kMagic || !r.ok) return fail("not a NEXUS shader cache");
-    if (const u32 v = r.U32(); v != kFormat && v != 30) return fail("cache format " + std::to_string(v) + ", expected " + std::to_string(kFormat));
+    const u32 format = r.U32();
+    if (format != kFormat && format != 31 && format != 30) return fail("cache format " + std::to_string(format) + ", expected " + std::to_string(kFormat));
     std::string other; // why its compiled programs are of no use
     if (const u32 v = r.U32(); v != config_.compiler_version) other = "written by compiler version " + std::to_string(v) + ", this is " + std::to_string(config_.compiler_version);
     if (const u32 v = r.U32(); v != static_cast<u32>(config_.denorm)) other = "written for another denormal mode";
@@ -667,6 +671,18 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
             if (nt > 4) { x.ok = false; break; }
             for (u32 j = 0; j < nt; ++j) { ir::HandleExpr::Term t; t.slot = x.U32(); t.offset = x.U32(); t.mask = x.U32(); t.shift = static_cast<i32>(x.U32()); if (t.shift < -31 || t.shift > 31) x.ok = false; h.terms.push_back(t); }
             h.constant = x.U32();
+            if (format >= 32) {
+                const u32 ns = x.U32();
+                if (!x.ok || ns > 64) { x.ok = false; break; }
+                for (u32 j = 0; j < ns; ++j) {
+                    ir::ValueStep s;
+                    s.op = static_cast<ir::Opcode>(x.U32());
+                    s.imm = x.U32();
+                    for (u32& a : s.args) a = x.U32();
+                    h.steps.push_back(s);
+                }
+                if (!ValidSteps(h.steps)) { x.ok = false; break; }
+            }
             e->handle_exprs.push_back(h);
         }
         if (!x.ok) { stopped = "bad entry " + std::to_string(k); break; }

@@ -85,16 +85,20 @@ int main(int argc, char** argv) {
         CHECK(program != d.end(), "the program is in the file");
         u64 h = 0xcbf29ce484222325ull; // (its number, and the entry's part before the program; the key and the checksum in between belong to the compiler)
         for (size_t k = 0; k < static_cast<size_t>(program - d.begin()); ++k) if (k < 8 || k >= 16 + 4 + one.device.size() + 4 + 20) h = (h ^ d[k]) * 0x100000001B3ull;
-        CHECK(h == 0x6abc36775a4d028full, "the layout of the file is another one than it was: %016llx", static_cast<unsigned long long>(h));
+        CHECK(h == 0x2c35239c094230ecull, "the layout of the file is another one than it was: %016llx", static_cast<unsigned long long>(h));
         one.compiler_version = 2;
         ShaderCache c(one);
         std::string why;
         CHECK(c.Load(at, &why) && c.carried().size() == 1 && c.carried().begin()->second == ShaderCache::Key(one, SpirvStage::Fragment, vs, i), "a later build reads all of it: %s", why.c_str());
         std::vector<u8> older = d; // as test build 24 wrote it
-        older[4] = 30;
+        older[4] = 30; // (this program has no texture handles to tell the two apart)
         WriteAll(at, older);
         ShaderCache c30(one);
         CHECK(c30.Load(at, &why) && c30.carried().size() == 1, "the files of test build 24 are read: %s", why.c_str());
+        older[4] = 31;
+        WriteAll(at, older);
+        ShaderCache c31(one);
+        CHECK(c31.Load(at, &why) && c31.carried().size() == 1, "and those between: %s", why.c_str());
         std::remove(at.c_str());
     }
     { // another compiler version, device or denormal mode: nothing compiled is used, the programs are compiled again
