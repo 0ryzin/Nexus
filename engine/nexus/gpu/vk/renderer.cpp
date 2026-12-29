@@ -336,12 +336,14 @@ std::string VulkanRenderer::Flush(AddressSpace& as) {
     // touches one waits for the device then (SurfaceCache::BeforeHeldAccess; the others are written back below). So the device can go on
     // by itself, unless programs use guest memory in place, or a report is on its way there.
     std::string why;
+    if (Overlapped()) if (std::string e = surfaces_.SendAhead(as); !e.empty()) return "renderer: " + e;
     if (batch_in_place_ && dev_.busy()) ++why_waited_.sync;
     if (batch_in_place_ || !Overlapped() ? !FlushBatch(why) : !dev_.Kick(why)) return "renderer: " + why;
     return AfterWork(as);
 }
 std::string VulkanRenderer::Submit(AddressSpace& as) {
     if (!Overlapped()) return Flush(as);
+    if (std::string e = surfaces_.SendAhead(as); !e.empty()) return "renderer: " + e;
     std::string why;
     if (!dev_.KickOn(why)) return "renderer: " + why;
     return AfterWork(as);

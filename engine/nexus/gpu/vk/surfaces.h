@@ -279,6 +279,11 @@ public:
         Because& operator=(const Because&) = delete;
     };
     std::string BackMostFor() const;
+    // Before a batch goes: the images that the game's own code reads in every picture are copied to its memory by the batch itself.
+    // Whoever looks at one then waits for that batch at most, and mostly for nothing: the copy was asked for when it was read, the
+    // graphics card stopped, and the copy made by the processor (9 times a picture in Final Fantasy Resonance).
+    std::string SendAhead(AddressSpace& as);
+    u64 sent_ahead = 0;
     // Buffers that programs write and the processor then read a part of: better left in the guest's memory. Taken by the renderer.
     std::vector<std::pair<u64, u64>> looked_at;
 private:
@@ -288,7 +293,7 @@ private:
     std::map<std::pair<std::string, const char*>, Back> backs_;
     mutable std::mutex backs_lock_;
     std::string WriteBack(const std::vector<CachedSurface*>& list);
-    std::string WriteInPlace(AddressSpace& as, std::vector<CachedSurface*>& list); // takes the ones it wrote out of `list`
+    std::string WriteInPlace(AddressSpace& as, std::vector<CachedSurface*>& list, bool ahead = false); // takes the ones it wrote out of `list`
     void Clean(CachedSurface* s); // no longer dirty, no longer held
     std::string Get(std::vector<u64> key, CachedSurface&& fresh, CachedSurface*& out);
     void DestroySurface(CachedSurface& s);
@@ -305,7 +310,11 @@ private:
     void DropMirror(CachedSurface* s);
     u64 written_ = 0;
     std::string late_error_;
-    std::vector<std::shared_ptr<std::vector<HeldRange>>> leaving_; // pages whose newer bytes recorded work is still to write
+    struct Leaving { std::shared_ptr<std::vector<HeldRange>> held; u64 batch = 0; };
+    struct Wanted { u32 times = 0; u64 turn = 0; };
+    std::unordered_map<u64, Wanted> wanted_; // by address: images that the processor looked at after programs had written them
+    u64 turn_ = 0;
+    std::vector<Leaving> leaving_; // pages whose newer bytes recorded work is still to write
     u64 serial_ = 0, next_id_ = 0, image_bytes_ = 0;
     bool flushing_ = false;
     Device::Buffer readback_; // where pictures come back

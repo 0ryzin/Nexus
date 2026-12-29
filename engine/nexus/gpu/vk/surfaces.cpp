@@ -650,7 +650,20 @@ void TileParts(const CachedSurface& s, u64 guest, VkDeviceSize packed, std::vect
     }
 }
 } // namespace
-std::string SurfaceCache::WriteInPlace(AddressSpace& as, std::vector<CachedSurface*>& list) {
+std::string SurfaceCache::SendAhead(AddressSpace& as) {
+    ++turn_;
+    if (wanted_.empty() || dirty_.empty() || flushing_ || !tiler) return {};
+    std::vector<CachedSurface*> list;
+    for (CachedSurface* s : dirty_) {
+        if (!s->raw || s->buffer || s->as != &as || !s->place || s->held.empty()) continue;
+        const auto it = wanted_.find(s->address);
+        if (it != wanted_.end() && it->second.times >= 3 && turn_ - it->second.turn < 4096) list.push_back(s);
+    }
+    if (list.empty()) return {};
+    sent_ahead += list.size();
+    return WriteInPlace(as, list, true);
+}
+std::string SurfaceCache::WriteInPlace(AddressSpace& as, std::vector<CachedSurface*>& list, bool ahead) {
     std::vector<CachedSurface*> mine;
     std::vector<Tiler::Part> parts;
     VkDeviceSize bytes = 0;
@@ -696,18 +709,18 @@ std::string SurfaceCache::WriteInPlace(AddressSpace& as, std::vector<CachedSurfa
             }
             tiler->Record(cmd, parts, true);
         }, why)) return "surface write-back: " + why;
-    std::erase_if(leaving_, [](const auto& h) { return h->empty(); });
+    std::erase_if(leaving_, [](const Leaving& h) { return h.held->empty(); });
     for (CachedSurface* s : mine) {
         // who touches the pages before the work is done still waits for it (BeforeHeldAccess)
         if (!s->held.empty()) {
-            leaving_.push_back(std::make_shared<std::vector<HeldRange>>(std::move(s->held)));
-            dev_.Defer([h = leaving_.back()] { h->clear(); });
+            leaving_.push_back({std::make_shared<std::vector<HeldRange>>(std::move(s->held)), dev_.batches() + 1});
+            dev_.Defer([h = leaving_.back().held] { h->clear(); });
         }
         Clean(s);
         s->shadow.clear(); // (not known here; the image is what guest memory will hold)
         s->known = true;
         in_place.Add(s->place);
-        if (used_in_place) used_in_place(s->place, true);
+        if (used_in_place && !ahead) used_in_place(s->place, true); // (ahead: the pages are held, which is enough; signals need not wait for it)
         Stamp(*s->as, s->address, s->bytes, s->stamp);
         ++stats_.write_backs;
     }
@@ -718,10 +731,12 @@ void SurfaceCache::BeforeHeldAccess(const u8* host, u64 size) {
     struct Hold { WorkLock* l; ~Hold() { if (l) l->Give(); } } hold{concurrent ? lock : nullptr};
     if (hold.l) hold.l->Take();
     const auto over = [&](const HeldRange& r) { return r.host < host + size && host < r.host + r.size; };
-    if (std::any_of(leaving_.begin(), leaving_.end(), [&](const auto& h) { return std::any_of(h->begin(), h->end(), over); })) {
+    u64 batch = 0;
+    for (const Leaving& h : leaving_) if (std::any_of(h.held->begin(), h.held->end(), over)) batch = std::max(batch, h.batch);
+    if (batch) {
         std::string why;
-        if (!dev_.Flush(why) && late_error_.empty()) late_error_ = why;
-        leaving_.clear();
+        if (!(batch > dev_.batches() || dev_.results_wanted() ? dev_.Flush(why) : dev_.WaitFor(batch, why)) && late_error_.empty()) late_error_ = why;
+        std::erase_if(leaving_, [&](const Leaving& h) { return h.held->empty() || h.batch <= batch; });
     }
     std::vector<CachedSurface*> list;
     for (CachedSurface* s : dirty_)
@@ -835,6 +850,12 @@ std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
     std::lock_guard<std::mutex> l(backs_lock_);
     for (const CachedSurface* s : list) {
         if (s->buffer && processor_ && looked_at.size() < 64) looked_at.push_back({s->address, s->bytes});
+        if (s->raw && !s->buffer && processor_ == 1) {
+            if (wanted_.size() > 4096) wanted_.clear();
+            Wanted& w = wanted_[s->address];
+            w.times = turn_ - w.turn < 4096 ? w.times + 1 : 1;
+            w.turn = turn_;
+        }
         const std::pair key{std::string(processor_ == 1 ? "the processor, to read " : processor_ == 2 ? "the processor, to write over " : "") + (because_ ? because_ : "something else"), s->buffer ? "a buffer" : s->raw ? "an image" : s->is_depth ? "a depth target" : "a colour target"};
         if (backs_.size() > 128 && !backs_.count(key)) continue;
         Back& b = backs_[key];

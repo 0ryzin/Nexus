@@ -2912,6 +2912,23 @@ int main(int argc, char** argv) {
             copy(picture(kA), kC, 0);
             CHECK(q.Submit(gap), "images in the card's memory (b): %s", gap.c_str());
             CHECK(!differ(kC, [](u32, u32) { return std::array<u8, 4>{0x40, 0x40, 0x40, 0x40}; }), "images in the card's memory: after the processor wrote");
+            // the processor reads what a program wrote, picture after picture: from the fourth on the bytes are sent with the work itself
+            const u64 ahead = renderer.surface_cache().sent_ahead;
+            for (u32 round = 0; round < 8; ++round) {
+                const u8 v = static_cast<u8>(0x51 + 7 * round);
+                q.Put(kA, std::vector<u8>(bl.size(), v).data(), bl.size());
+                copy(picture(kA), kC, 0);
+                CHECK(q.Submit(gap), "images that the processor reads: %s", gap.c_str());
+                CHECK(!differ(kC, [v](u32, u32) { return std::array<u8, 4>{v, v, v, v}; }), "images that the processor reads: picture %u", round);
+                if (round % 3 == 2) { // and writes into: that is not lost either
+                    q.Put(kC, std::vector<u8>(64, 0x22).data(), 64);
+                    copy(picture(kC), kB, 1);
+                    CHECK(q.Submit(gap), "images that the processor writes: %s", gap.c_str());
+                    CHECK(!differ(kB, [&](u32 x, u32 y) { return bl.Offset(x * 4, y) < 64 ? std::array<u8, 4>{0x22, 0x22, 0x22, 0x22} : std::array<u8, 4>{v, v, v, v}; }), "images that the processor writes: picture %u", round);
+                }
+            }
+            if (std::getenv("NEXUS_TEST_TRACKED") && dev->caps().direct_images && dev->caps().host_import && vk::Tiler::On())
+                CHECK(renderer.surface_cache().sent_ahead > ahead, "images that the processor reads are sent ahead");
             // and what it writes over a picture that a program made stays
             copy(tic, kB, 1);
             CHECK(q.Submit(gap), "images in the card's memory (c): %s", gap.c_str());
