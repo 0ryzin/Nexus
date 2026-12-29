@@ -218,6 +218,9 @@ public:
     // allocation, else nullptr. The pointer stays valid until the page is unmapped or reprotected;
     // implementations that can remap report that through their own notification mechanism. It must be
     // asked for again when GuestAccessEpoch changes.
+    // Whether a device has newer bytes of this page beside those that were just read or written: then a pointer to all of it
+    // (HostPage) would make it wait for them. False again when that happens often.
+    virtual bool HeldBeside(u64 page) { (void)page; return false; }
     virtual u8* HostPage(u64 page, bool write) { (void)page; (void)write; return nullptr; }
     // Optional, for devices that use guest memory in place: appends the host-backed runs of
     // [addr, addr+size) in address order (unmapped pages are left out; permissions are not

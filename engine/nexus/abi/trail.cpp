@@ -22,7 +22,8 @@ void Trail::Add(std::string_view s) {
     const size_t arrow = s.rfind(" -> 0x");
     const bool failed = arrow != std::string_view::npos && s.substr(arrow) != " -> 0x0";
     const bool first = s.rfind("ipc:", 0) == 0 && seen_.size() < 1000 && seen_.insert(std::string(s)).second; // (each kind of request once)
-    if ((failed || first || s.rfind("ipc:", 0) != 0) && pinned_.size() < kPinned) pinned_.push_back({ms, std::string(s)});
+    const bool pause = s.rfind("pause:", 0) == 0; // (few, and what the log is read for)
+    if ((failed || first || s.rfind("ipc:", 0) != 0) && (pinned_.size() < kPinned || (pause && pinned_.size() < 2 * kPinned))) pinned_.push_back({ms, std::string(s)});
     last_.push_back({ms, std::string(s)});
     if (last_.size() > kLast) last_.pop_front();
 }

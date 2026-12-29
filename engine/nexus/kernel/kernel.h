@@ -70,6 +70,8 @@ public:
                                            u64 program_id, u64 total_memory);
     // One line for each thread: what it does or waits for, and where it was called from. While no guest code runs.
     std::vector<std::string> DescribeThreads() const;
+    std::string WaitText(const Thread& t) const;
+    std::function<std::string()> gpu_waits; // what the graphics processor does and waits for, for the trail
     // Where the time went, for the report: the requests that took the services longest, and where in the program slices ended.
     std::vector<std::string> DescribeWork() const;
     void CountRequest(const char* service, u32 command, u64 ns) { auto& c = request_costs_[{service, command}]; ++c.first; c.second += ns; }

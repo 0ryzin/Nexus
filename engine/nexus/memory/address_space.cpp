@@ -142,6 +142,8 @@ MemoryBlock::Track& MemoryBlock::MakeTrack() {
         t->watched = std::make_unique<std::atomic<u8>[]>(n);
         t->written = std::make_unique<std::atomic<u64>[]>(n);
         t->held = std::make_unique<std::atomic<u32>[]>(n);
+        t->cells = std::make_unique<std::atomic<u64>[]>(n);
+        t->beside = std::make_unique<std::atomic<u16>[]>(n);
         t->groups = std::make_unique<std::atomic<u64>[]>((n >> Track::kGroupShift) + 1);
         t->open = std::make_unique<std::atomic<u8>[]>((n >> Track::kGroupShift) + 1);
         owned_track_ = std::move(t);
@@ -155,6 +157,10 @@ namespace {
 bool Held(const MemoryBlock::Track& t, u64 page) {
     return t.holds.load(std::memory_order_relaxed) && t.held[page].load(std::memory_order_relaxed) &&
            t.holder.load(std::memory_order_relaxed) != DeviceHolder::writing_back;
+}
+// The same for [from, to) of its bytes.
+bool HeldAt(const MemoryBlock::Track& t, u64 page, u64 from, u64 to) {
+    return Held(t, page) && (t.cells[page].load(std::memory_order_relaxed) & MemoryBlock::Track::Cells(from, to));
 }
 } // namespace
 
@@ -470,17 +476,18 @@ void AddressSpace::Release(u64 addr, u64 size) {
     for (u64 at = addr & ~kPageMask; at < addr + size; at += kPageSize) {
         BlockPtr block;
         u64 off = 0;
+        const u64 from = (std::max(addr, at) - at) & ~u64{63}, to = std::min<u64>((std::min(addr + size, at + kPageSize) - at + 63) & ~u64{63}, kPageSize);
         {
             std::shared_lock<RwLock> lk(lock_);
             const Page* p = Lookup(at >> kPageShift);
             if (!p || !p->block) continue;
             MemoryBlock::Track* t = p->block->track();
-            if (!t || !Held(*t, p->offset >> kPageShift)) continue;
+            if (!t || !HeldAt(*t, p->offset >> kPageShift, from, to)) continue;
             block = p->block;
             off = p->offset;
         }
         // without the lock: the holder writes through this address space
-        if (DeviceHolder* h = block->track()->holder.load()) h->BeforeHeldAccess(block->data() + off, kPageSize);
+        if (DeviceHolder* h = block->track()->holder.load()) h->BeforeHeldAccess(block->data() + off + from, to - from);
     }
 }
 
@@ -570,11 +577,16 @@ bool AddressSpace::Hold(u64 addr, u64 size, DeviceHolder& holder, std::vector<He
         }
         MemoryBlock::Track& t = *p0->block->track();
         const u64 first = p0->offset >> kPageShift;
-        for (u64 k = 0; k < n; ++k) t.held[first + k].fetch_add(1);
+        const u64 from = pn == addr >> kPageShift ? (addr & kPageMask) & ~u64{63} : 0, to = pn + n - 1 == last ? (((addr + size - 1) & kPageMask) | 63) + 1 : kPageSize;
+        for (u64 k = 0; k < n; ++k) {
+            const u64 cells = MemoryBlock::Track::Cells(k ? 0 : from, k + 1 == n ? to : kPageSize);
+            if (t.held[first + k].fetch_add(1)) t.cells[first + k].fetch_or(cells);
+            else { t.cells[first + k].store(cells); t.beside[first + k].store(0); }
+        }
         t.holds.fetch_add(n);
         const u64 host = reinterpret_cast<u64>(p0->block->data() + p0->offset);
         if (ended.what != AccessChange::Everything) ended.Add(host, host + (n << kPageShift));
-        out.push_back({p0->block->data() + p0->offset, n << kPageShift, std::shared_ptr<void>(p0->block.get(), [block = p0->block, first, n](void*) {
+        out.push_back({p0->block->data() + p0->offset + from, ((n - 1) << kPageShift) + to - from, std::shared_ptr<void>(p0->block.get(), [block = p0->block, first, n](void*) {
             MemoryBlock::Track& bt = *block->track();
             for (u64 k = 0; k < n; ++k) bt.held[first + k].fetch_sub(1);
             bt.holds.fetch_sub(n);
@@ -605,6 +617,7 @@ MemFault AddressSpace::Transfer(u64 addr, void* host, size_t n, Access kind, boo
     std::shared_lock<RwLock> lk(lock_);
     u64 cur = addr;
     size_t left = n;
+    u64 released = 0; // up to here nobody holds newer bytes, or did not a moment ago (what is held since then belongs to later work)
 again:
     // pass 1: every page must be mapped with the permission; report the first failing address
     while (left) {
@@ -618,9 +631,11 @@ again:
         if (f != MemFault::None) { g_last_fault = {cur, kind, f}; return f; }
         const Page* p = Lookup(cur >> kPageShift);
         if (const MemoryBlock::Track* t = p->block->track()) {
-            if (Held(*t, p->offset >> kPageShift)) { // a device has newer bytes: it writes them first
+            const u64 in = cur & kPageMask;
+            if (cur >= released && HeldAt(*t, p->offset >> kPageShift, in, std::min<u64>(in + left, kPageSize))) { // a device has newer bytes: it writes them first
                 lk.unlock();
                 Release(cur, left);
+                released = addr + n;
                 lk.lock();
                 cur = addr;
                 left = n;
@@ -667,6 +682,15 @@ MemFault AddressSpace::CompareExchange(u64 addr, const void* expected, const voi
     const MemFault f = Transfer(addr, const_cast<void*>(desired), n, Access::Write, true, expected, &stored);
     if (stored) NotifyWrite(addr, n);
     return f;
+}
+
+bool AddressSpace::HeldBeside(u64 page) {
+    std::shared_lock<RwLock> lk(lock_);
+    const Page* p = page < limit() ? Lookup(page >> kPageShift) : nullptr;
+    if (!p || !p->block) return false;
+    MemoryBlock::Track* t = p->block->track();
+    const u64 at = p->offset >> kPageShift;
+    return t && Held(*t, at) && t->beside[at].fetch_add(1, std::memory_order_relaxed) < 512; // (then the device writes what it has, once)
 }
 
 u8* AddressSpace::HostPage(u64 page, bool write) {

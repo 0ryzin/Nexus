@@ -393,6 +393,7 @@ public:
     // The same before a signal: a semaphore's release (semaphore::Release) or Increment, which wait for the device by themselves.
     std::string BeforeSignal(AddressSpace& as, bool last = false); // (last: the end of the submitted work)
     void Increment(AddressSpace& as, u32 syncpoint);
+    std::string Waits(); // whether there is work, and which channel waits for what (for the trail)
     ~Gpu() { StopThread(); }
 
 private:

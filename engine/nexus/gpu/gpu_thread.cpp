@@ -132,6 +132,19 @@ bool Gpu::Yield() {
     return !interrupt_.load(std::memory_order_relaxed);
 }
 
+std::string Gpu::Waits() {
+    std::string out;
+    {
+        std::lock_guard<std::mutex> g(queue_lock_);
+        out = "the graphics thread " + std::string(idle_ ? "has nothing to do" : "works") + ", " + std::to_string(queue_.size()) + " submissions wait";
+    }
+    for (const Channel* ch : channels_) { // (a look from another thread: only for reading)
+        if (ch->waiting.on) out += "; a channel waits for " + std::to_string(ch->waiting.want) + " at address " + std::to_string(ch->waiting.address);
+        if (ch->stopped) out += "; a channel has stopped";
+    }
+    return out;
+}
+
 void Gpu::Work() {
     const NamedThread mine("graphics");
     std::unique_lock<std::mutex> l(queue_lock_);

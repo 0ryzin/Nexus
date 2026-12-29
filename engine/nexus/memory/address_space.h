@@ -62,6 +62,14 @@ public:
         std::unique_ptr<std::atomic<u8>[]> watched;  // the next write is counted
         std::unique_ptr<std::atomic<u64>[]> written; // GuestWriteSerial() of the last counted write, or of the start of the watch
         std::unique_ptr<std::atomic<u32>[]> held;    // how many holds
+        // Which bytes of a held page they are about, a bit for 64 of them: what lies beside a small buffer that a program wrote is
+        // no reason to wait for the device. Set under the address space's lock; a bit can stay until nobody holds the page.
+        std::unique_ptr<std::atomic<u64>[]> cells;
+        std::unique_ptr<std::atomic<u16>[]> beside; // accesses beside them since then (HeldBeside)
+        static u64 Cells(u64 from, u64 to) { // [from, to) within a page
+            const u64 a = from >> 6, n = ((to + 63) >> 6) - a;
+            return (n >= 64 ? ~u64{0} : (u64{1} << n) - 1) << a;
+        }
         // The newest of `written` in every 64 pages: a device asks about whole textures, thousands of times in a frame.
         std::unique_ptr<std::atomic<u64>[]> groups;
         std::unique_ptr<std::atomic<u8>[]> open; // of a group: a page of it went out of being watched since all of them were
@@ -206,6 +214,7 @@ public:
     MemFault Read(u64 addr, void* dst, size_t n, Access kind = Access::Read) override;
     MemFault Write(u64 addr, const void* src, size_t n) override;
     MemFault CompareExchange(u64 addr, const void* expected, const void* desired, size_t n, bool& stored) override;
+    bool HeldBeside(u64 page) override;
     u8* HostPage(u64 page, bool write) override; // valid until Unmap/Protect, which notify observers
     // The host-backed runs (contiguous pages of one block), for devices that use guest memory in place.
     bool HostRuns(u64 addr, u64 size, std::vector<HostRun>& out) override;

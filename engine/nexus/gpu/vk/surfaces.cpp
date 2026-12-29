@@ -693,17 +693,24 @@ void TileParts(const CachedSurface& s, u64 guest, VkDeviceSize packed, std::vect
 } // namespace
 std::string SurfaceCache::SendAhead(AddressSpace& as) {
     ++turn_;
-    if (wanted_.empty() || dirty_.empty() || flushing_ || !tiler) return {};
+    if (dirty_.empty() || flushing_ || !tiler) return {};
     std::vector<CachedSurface*> list;
     for (CachedSurface* s : dirty_) {
         if (!s->raw || s->as != &as || (!s->place && s->pieces.empty()) || s->held.empty()) continue;
-        const auto it = wanted_.find(s->address);
-        if (it == wanted_.end() || it->second.times < 3 || turn_ - it->second.turn >= 4096) continue;
+        // A small one is sent from the first time on: the copy costs next to nothing, and a reader that comes for it would wait for all
+        // work before it. (Final Fantasy Resonance looks at seven such results in each picture, at ever new addresses.)
+        const bool small = s->bytes <= kSmall;
+        auto it = wanted_.find(s->address);
+        if (it == wanted_.end() && small && wanted_.size() < 4096) {
+            it = wanted_.try_emplace(s->address).first;
+            it->second = {3, kSendBefore - kGuesses, turn_};
+        }
+        if (it == wanted_.end() || it->second.nobody || it->second.times < 3 || (!small && turn_ - it->second.turn >= 4096)) continue;
         // Nobody can tell whether what was sent was looked at. So now and then one is not sent: if it is wanted all the same, the
         // reader waits once and says so (WriteBack); if nobody comes for it, it stays on the card from then on.
         Wanted& w = it->second;
         if (w.kept_since) {
-            if (turn_ - w.kept_since > kKeepToSee) { wanted_.erase(it); ++no_longer_sent; }
+            if (turn_ - w.kept_since > kKeepToSee) { if (small) w.nobody = true; else wanted_.erase(it); ++no_longer_sent; }
             continue;
         }
         if (++w.sent > kSendBefore) { w.kept_since = turn_; continue; }
@@ -904,7 +911,9 @@ std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
             if (wanted_.size() > 4096) wanted_.clear();
             Wanted& w = wanted_[s->address];
             if (w.kept_since) w.kept_since = 0, w.sent = 0; // (it was kept to see this)
+            w.nobody = false;
             w.times = turn_ - w.turn < 4096 ? w.times + 1 : 1;
+            if (s->bytes <= kSmall) w.times = std::max(w.times, 3u);
             w.turn = turn_;
         }
         const std::pair key{std::string(processor_ == 1 ? "the processor, to read " : processor_ == 2 ? "the processor, to write over " : "") + (because_ ? because_ : "something else"), s->buffer ? "a buffer" : s->raw ? "an image" : s->is_depth ? "a depth target" : "a colour target"};

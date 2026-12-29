@@ -193,6 +193,25 @@ void TestWatchAndHold() {
     as.ReadValue(0x11000, v);
     CHECK(h.calls == 1 && v == 7, "a write comes after the holder's (%x)", v);
     CHECK(hold() && as.HostPage(0x11000, false) && h.calls == 1, "a host pointer lets go");
+    // a small buffer that a program wrote: what lies beside it in the page is nobody's
+    h.calls = 0;
+    CHECK(as.Hold(0x11100, 0x90, h, h.held) && h.held[0].host == blk->data() + 0x1100 && h.held[0].size == 0xC0, "hold a part of a page (%llx)", (unsigned long long)h.held[0].size);
+    as.ReadValue(0x110F0, v);
+    as.WriteValue<u32>(0x111C0, 9);
+    as.ReadValue(0x81FF0, v);
+    CHECK(h.calls == 0 && as.HeldBeside(0x11000), "accesses beside it do not wait");
+    as.ReadValue(0x81180, v);
+    CHECK(h.calls == 1 && !as.HeldBeside(0x11000), "one of it does");
+    h.calls = 0;
+    std::vector<HeldRange> second;
+    CHECK(as.Hold(0x11100, 0x40, h, h.held) && as.Hold(0x11200, 0x40, h, second), "two in one page");
+    as.ReadValue(0x11100, v);
+    CHECK(h.calls == 1 && !h.held.size(), "the first");
+    as.ReadValue(0x11100, v); // (its bit stays: asked again, and no endless loop)
+    int often = 0;
+    while (often < 5000 && as.HeldBeside(0x11000)) ++often;
+    CHECK(often > 100 && often < 5000, "beside it many times: then it is let go (%d)", often);
+    second.clear();
     CHECK(hold(), "hold for the unmapping");
     std::vector<HeldRange> twice;
     CHECK(as.Hold(0x11000, 0x1000, h, twice), "a second hold");

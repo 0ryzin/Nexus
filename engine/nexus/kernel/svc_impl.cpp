@@ -443,7 +443,7 @@ struct SvcImpl {
     }
     // Memory of the program (for those that have a system resource), at addresses it chooses in the alias region. Pages
     // that are mapped already (map) or not (unmap) are left as they are.
-    static constexpr u64 kMayExceed = u64{512} << 20;
+    static constexpr u64 kMayExceed = u64{3} << 30;
     SvcStatus PhysicalMemory(SvcCall& c, bool map) {
         const u64 addr = c.X(0), size = c.X(1);
         Process& p = P(c);
@@ -464,7 +464,8 @@ struct SvcImpl {
         if (map && p.UsedMemory() + bytes > p.total_memory) {
             // A game that plans with all of its memory is short of the last pieces when what is counted here differs a little from
             // the console (Ocarina of Time asked for 148 MiB more while it loaded its world, was refused, and went on with pictures at
-            // addresses without memory). So a Switch 2 game gets somewhat more, and it is told.
+            // addresses without memory; with 512 MiB more it was refused another 39, drew without memory again and stopped at a
+            // pointer that was none). So a Switch 2 game gets more, and it is told. The computer's memory is only used for what the game writes.
             const u64 over = p.UsedMemory() + bytes - p.total_memory;
             if (!p.switch2 || over > kMayExceed) return Done(c, result::LimitReached);
             if (k.on_notice && !std::exchange(p.exceeded, true)) {
@@ -473,6 +474,11 @@ struct SvcImpl {
                 k.on_notice("the game uses more memory than a console gives it, and gets it: " + std::to_string((p.UsedMemory() + bytes) >> 20) + " of " + std::to_string(p.total_memory >> 20) + " MiB (its heap " +
                             std::to_string(p.heap_size >> 20) + ", memory it maps itself " + std::to_string(physical >> 20) + ", its system resource " + std::to_string(p.system_resource >> 20) + ")");
             }
+        }
+        (map ? p.physical_mapped : p.physical_unmapped) += bytes;
+        if (p.physical_mapped >= p.physical_told + (u64{256} << 20)) { // how it got there
+            p.physical_told = p.physical_mapped;
+            k.Trace("memory: the game has mapped " + std::to_string(p.physical_mapped >> 20) + " MiB itself so far and unmapped " + std::to_string(p.physical_unmapped >> 20) + "; in use " + std::to_string((p.UsedMemory() + (map ? bytes : 0)) >> 20) + " of " + std::to_string(p.total_memory >> 20) + " MiB");
         }
         for (const auto& [at, n] : parts) {
             if (!map) { p.memory->Unmap(at, n); p.used_memory -= n; }
@@ -519,7 +525,7 @@ struct SvcImpl {
         auto p = r->process.lock();
         if (which > 4 || !p) return Done(c, result::InvalidEnumValue); // InvalidEnumValue
         static const u64 kLimits[5] = {0, 800, 900, 200, 1133};
-        u64 used = p->UsedMemory();
+        u64 used = p->ToldMemory();
         if (which == 1) used = static_cast<u64>(std::count_if(p->threads.begin(), p->threads.end(), [](const auto& t) { return t->state != ThreadState::Terminated; }));
         else if (which) used = p->handles.CountOf(which == 2 ? ObjectType::ReadableEvent : which == 3 ? ObjectType::TransferMemory : ObjectType::ClientSession);
         c.SetResult(result::Success);
@@ -900,9 +906,9 @@ struct SvcImpl {
         case 4: return out(l.heap.base);
         case 5: return out(l.heap.size);
         case 6: return out(p->total_memory);
-        case 7: return out(p->UsedMemory());
+        case 7: return out(p->ToldMemory());
         case 21: return out(p->total_memory - std::min(p->total_memory, p->system_resource)); // the same without the system resource
-        case 22: return out(p->used_memory);
+        case 22: return out(std::min(p->used_memory, p->total_memory - std::min(p->total_memory, p->system_resource)));
         case 12: return out(l.AslrBase());               // ASLR region: from there to the end
         case 13: return out(p->memory->limit() - l.AslrBase());
         case 14: return out(l.stack.base);

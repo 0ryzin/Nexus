@@ -372,6 +372,13 @@ void Session::Loop() {
         perf_asked_ = now;
         perf_.Tick(perf_now_(), !suspended_);
     }
+    if (paused_ && frames_ && !suspended_ && pauses_ < 24) { // a game that shows nothing for long though it is not done with anything: where it is
+        clock::time_point last;
+        { std::lock_guard<std::mutex> g(m_); last = last_frame_; }
+        if (pause_frame_ != frames_) { pause_frame_ = frames_; pause_told_ = 0; }
+        const double ms = std::chrono::duration<double, std::milli>(now - last).count();
+        if ((!pause_told_ && ms > 1500) || (pause_told_ == 1 && ms > 4000)) { ++pause_told_; ++pauses_; locked([&] { paused_(ms); }); }
+    }
     last_loop_ = now;
     if (!window_->Poll()) { stop_ = true; return; }
 
@@ -913,6 +920,11 @@ void Session::Run() {
         // more than 100 ms behind (the guest is slower than the console), the gap is not made up
         auto base_wall = clock::now();
         u64 base_ticks = rt.kernel().Ticks();
+        paused_ = [this, &rt](double ms) {
+            trail_.Add("pause: no new picture for " + std::to_string(static_cast<u64>(ms)) + " ms" + (rt.kernel().gpu_waits ? "; " + rt.kernel().gpu_waits() : ""));
+            for (const std::string& t : rt.kernel().DescribeThreads()) trail_.Add("pause: " + t);
+        };
+        struct PausedEnd { Session& s; ~PausedEnd() { s.paused_ = nullptr; } } paused_end{*this};
         if (opt.core_threads) locked_ = [&rt](const std::function<void()>& fn) { rt.kernel().Locked(fn); };
         struct LockedEnd { Session& s; ~LockedEnd() { s.locked_ = nullptr; } } locked_end{*this};
         if (opt.core_threads) rt.kernel().pacer = [&](u64) { // emulated time is the wall clock; Run stops it when it ends

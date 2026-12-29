@@ -86,6 +86,8 @@ public:
         return std::min(pages * 0x1000, system_resource);
     }
     u64 UsedMemory() const { return used_memory + system_resource; }
+    u64 ToldMemory() const { return std::min(UsedMemory(), total_memory); } // what the program hears: never more than there is (it subtracts)
+    u64 physical_mapped = 0, physical_unmapped = 0, physical_told = 0; // MapPhysicalMemory and its opposite, bytes in all
     bool exceeded = false; // more than that, which was told
     u64 total_memory = 0;   // svcGetInfo TotalMemorySize
     u64 tls_next = 0;       // next free TLS slot address in the tls region

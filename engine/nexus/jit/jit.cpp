@@ -261,6 +261,7 @@ void Jit::Ended(u64 from, u64 to) {
 void Jit::FillTlb(u64 addr, bool write) {
     const u64 page = addr & ~u64{0xFFF};
     if (write && by_page_.count(page >> 12)) return; // code page: writes stay on the watched path
+    if (mem_.HeldBeside(page)) return;
     u8* host = mem_.HostPage(page, write);
     if (!host) return;
     TlbEntry& e = (write ? ctx_.tlb_write : ctx_.tlb_read)[static_cast<unsigned>(page >> 12) & (kTlbEntries - 1)];

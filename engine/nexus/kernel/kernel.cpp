@@ -567,6 +567,21 @@ std::vector<std::string> Kernel::DescribeWork() const {
     return out;
 }
 
+// What it waits for, and until when.
+std::string Kernel::WaitText(const Thread& t) const {
+    if (t.state != ThreadState::Waiting) return "";
+    static const char* const types[] = {"process", "thread", "event", "event", "port", "port", "session", "session"};
+    std::string out;
+    if (t.wait.address) out += " " + Hex(t.wait.address);
+    for (size_t k = 0; k < std::min<size_t>(t.wait.objects.size(), 6); ++k) {
+        const auto type = static_cast<size_t>(t.wait.objects[k]->type());
+        out += (k ? ", " : " (") + std::string(type < std::size(types) ? types[type] : "?");
+    }
+    if (!t.wait.objects.empty()) out += ")";
+    if (const u64 now = Ticks(); t.wait.deadline > now && t.wait.deadline != kNoDeadline) out += ", for " + std::to_string((t.wait.deadline - now) / 19200) + " ms more";
+    return out;
+}
+
 std::vector<std::string> Kernel::DescribeThreads() const {
     static const char* const states[] = {"created", "runnable", "waiting", "ended"};
     static const char* const waits[] = {"", " for objects", " (sleep)", " for a mutex", " for a condition variable", " for an address", " for data"};
@@ -574,7 +589,7 @@ std::vector<std::string> Kernel::DescribeThreads() const {
     for (const auto& p : processes_)
         for (const auto& t : p->threads) {
             if (!t || t->state == ThreadState::Terminated) continue;
-            out.push_back("thread " + std::to_string(t->thread_id) + " " + states[static_cast<unsigned>(t->state)] + (t->state == ThreadState::Waiting ? waits[static_cast<unsigned>(t->wait.kind)] : "") +
+            out.push_back("thread " + std::to_string(t->thread_id) + " " + states[static_cast<unsigned>(t->state)] + (t->state == ThreadState::Waiting ? waits[static_cast<unsigned>(t->wait.kind)] : "") + WaitText(*t) +
                           (t->paused ? ", paused" : "") + ", priority " + std::to_string(t->priority) + ", core " + std::to_string(t->ideal_core) + ", pc " + Hex(t->context.pc) + CallersOf(t->context, *p->memory));
             if (const std::string names = NamesOf(*p, t->context, *p->memory); !names.empty()) out.back() += "\n    in " + names;
         }

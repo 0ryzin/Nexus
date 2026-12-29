@@ -952,6 +952,7 @@ public:
             };
             if (!s_->thread && c.client.switch2) // (with a thread of its own the GPU looks itself)
                 k->AddHostTimer(1920, [w, k] { if (const auto s = w.lock(); s && s->gpu->polls()) if (std::string gap; !s->gpu->Run(gap)) k->Notice(gap); });
+            k->gpu_waits = [w] { const auto s = w.lock(); return s ? s->gpu->Waits() : std::string("no graphics processor"); };
             if (s_->thread) {
                 s_->gpu->StartThread([k](std::function<void()> f) { k->Post(std::move(f)); }, [k](bool on) { k->host_work += on ? 1 : -1; });
                 k->AtShutdown([g = s_->gpu] { g->StopThread(); });
