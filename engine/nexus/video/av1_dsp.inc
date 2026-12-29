@@ -157,7 +157,9 @@ AV1_IN V Mul(V a, i32 k) { return a * Set(k); }
 struct Range { V lo, hi; };
 AV1_IN V Keep(V v, const Range& r) { return Min(Max(v, r.lo), r.hi); }
 template <int c, int s> AV1_IN void Turn(V& a, V& b) { // x = a cos - b sin, y = a sin + b cos
-    const V x = Mul(a, c) - Mul(b, s) + Set(2048), y = Mul(a, s) + Mul(b, c) + Set(2048);
+    typedef u32 U __attribute__((vector_size(sizeof(V)))); // (a damaged film's numbers can be too large: they turn over then)
+    const U p = U(a), q = U(b), round = U(Set(2048)), cu = U(Set(c)), su = U(Set(s));
+    const V x = V(p * cu - q * su + round), y = V(p * su + q * cu + round);
     a = x >> 12;
     b = y >> 12;
 }

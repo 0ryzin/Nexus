@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// One tile of an AV1 picture: reading it and putting its samples together. Included by av1.cpp. Original NEXUS code.
+// One tile of an AV1 picture: reading it, and (from the tape that this leaves, by other threads) putting its samples together. Included by av1.cpp. Original NEXUS code.
 
 template <class P> class Tile {
 public:
@@ -7,7 +7,9 @@ public:
         : j_(j), number_(number), s_(j.s), h_(j.h), d_(DspFor(j.s.bit_depth)), arena_(j.arena[static_cast<size_t>(number)]), max_((1 << j.s.bit_depth) - 1), planes_(j.s.mono ? 1 : 3),
           row0_(h_.row_starts[row]), row1_(h_.row_starts[row + 1]), col0_(h_.col_starts[col]), col1_(h_.col_starts[col + 1]) {}
 
-    void Run(const u8* data, size_t size, bool keep_cdfs) {
+    using Later = std::function<void(int row, std::unique_ptr<Tape>)>;
+    // Reads the tile. `later` gets each row of superblocks to be put together; without it that is done here, at once.
+    void Run(const u8* data, size_t size, bool keep_cdfs, const Later& later) {
         std::memcpy(&cdf_, j_.cdfs.get(), sizeof cdf_);
         sym_.Start(data, size, !h_.no_cdf_update);
         q_index_ = h_.base_q;
@@ -20,6 +22,8 @@ public:
         std::memset(delta_lf_, 0, sizeof delta_lf_);
         SetQuantizers();
         const int size4 = s_.sb128 ? 32 : 16, sb = s_.sb128 ? BLOCK_128X128 : BLOCK_64X64;
+        std::unique_ptr<Tape> tape = j_.NewTape();
+        tape_ = tape.get();
         for (int r = row0_; r < row1_; r += size4) {
             std::memset(left_level_, 0, sizeof left_level_);
             std::memset(left_dc_, 0, sizeof left_dc_);
@@ -27,17 +31,65 @@ public:
             for (int c = col0_; c < col1_; c += size4) {
                 read_deltas_ = h_.delta_q;
                 for (int y = r; y < std::min(r + size4, h_.mi_rows); y += 16) for (int x = c; x < std::min(c + size4, h_.mi_cols); x += 16) CdefIdx(y, x) = -1;
-                ClearDecoded(r, c, size4);
                 ReadLr(r, c, size4);
+                reading_ = true;
                 Partition(r, c, sb);
+                if (!later) { PutTogether(r, c, 0, tape->steps.size()); tape->Clear(); }
+                else tape->ends.push_back(static_cast<u32>(tape->steps.size()));
             }
             if (j_.bad) return;
-            j_.TileAt(number_, std::min(r + size4, row1_));
+            if (!later) { j_.TileAt(number_, std::min(r + size4, row1_)); continue; }
+            later((r - row0_) / size4, std::move(tape));
+            tape = j_.NewTape();
+            tape_ = tape.get();
         }
+        j_.Done(std::move(tape));
         if (keep_cdfs) { j_.saved = std::make_shared<Cdfs>(cdf_); j_.saved->ClearCounts(); }
     }
 
+    // Puts a row of superblocks together. Its samples are predicted from the row above, as far as one superblock further to the right.
+    void Row(int row, Tape& tape) {
+        tape_ = &tape;
+        const int size4 = s_.sb128 ? 32 : 16, r = row0_ + row * size4, all = static_cast<int>(tape.ends.size());
+        Progress* const above = row ? &j_.Built(number_, row - 1) : nullptr;
+        Progress& mine = j_.Built(number_, row);
+        for (int k = 0; k < all; ++k) {
+            if (above) above->Wait(h_.intrabc ? all : std::min(k + 2, all));
+            if (j_.bad) return;
+            PutTogether(r, col0_ + k * size4, k ? tape.ends[static_cast<size_t>(k - 1)] : 0, tape.ends[static_cast<size_t>(k)]);
+            mine.Set(k + 1);
+        }
+        j_.TileAt(number_, std::min(r + size4, row1_));
+    }
+
 private:
+    void PutTogether(int r, int c, size_t from, size_t to) {
+        reading_ = false;
+        ClearDecoded(r, c, s_.sb128 ? 32 : 16);
+        for (size_t i = from; i < to; ++i) {
+            const Step& q = tape_->steps[i];
+            b_ = q.b; above_ = q.above; left_ = q.left;
+            r_ = q.r; c_ = q.c; size_ = q.size; w4_ = W4(size_); h4_ = H4(size_);
+            chroma_ = q.chroma; lossless_ = q.lossless; interintra_ = q.interintra; use_filter_intra_ = q.use_filter_intra; local_ok_ = q.local_ok;
+            for (int k = 0; k < 2; ++k) { avail_u_[k] = q.avail_u[k]; avail_l_[k] = q.avail_l[k]; angle_[k] = q.angle[k]; cfl_[k] = q.cfl[k]; map_at_[k] = tape_->maps.data() + q.maps[k]; }
+            interintra_mode_ = q.interintra_mode; wedge_index_ = q.wedge_index; wedge_sign_ = q.wedge_sign; mask_type_ = q.mask_type; compound_type_ = q.compound_type; filter_mode_ = q.filter_mode;
+            std::memcpy(local_, q.local, sizeof local_);
+            std::memcpy(colors_v_, q.colors_v, sizeof colors_v_);
+            if (b_->is_inter) Predict();
+            Residual();
+        }
+    }
+    void Note() {
+        Step& q = tape_->steps.emplace_back();
+        q.b = b_; q.above = above_; q.left = left_;
+        q.r = r_; q.c = c_; q.size = static_cast<u8>(size_);
+        q.chroma = chroma_; q.lossless = lossless_; q.interintra = interintra_; q.use_filter_intra = use_filter_intra_; q.local_ok = local_ok_;
+        for (int k = 0; k < 2; ++k) { q.avail_u[k] = avail_u_[k]; q.avail_l[k] = avail_l_[k]; q.angle[k] = static_cast<i8>(angle_[k]); q.cfl[k] = static_cast<i16>(cfl_[k]); q.maps[k] = map_from_[k]; }
+        q.interintra_mode = static_cast<u8>(interintra_mode_); q.wedge_index = static_cast<u8>(wedge_index_); q.wedge_sign = static_cast<u8>(wedge_sign_); q.mask_type = static_cast<u8>(mask_type_);
+        q.compound_type = static_cast<u8>(compound_type_); q.filter_mode = static_cast<u8>(filter_mode_);
+        std::memcpy(q.local, local_, sizeof q.local);
+        std::memcpy(q.colors_v, colors_v_, sizeof q.colors_v);
+    }
     // ---- where things are ----
     Block*& At(int r, int c) { return j_.blocks[static_cast<size_t>(r) * static_cast<size_t>(j_.stride4) + static_cast<size_t>(c)]; }
     i8& CdefIdx(int r, int c) { return j_.cdef_idx[static_cast<size_t>(r >> 4) * static_cast<size_t>((h_.mi_cols + 15) >> 4) + static_cast<size_t>(c >> 4)]; }
@@ -173,7 +225,8 @@ private:
             for (int x = 0; x < cols; ++x) to[x] = &b;
             std::memset(&j_.segments[Place(r + y, c)], b.segment, static_cast<size_t>(cols));
         }
-        if (b.is_inter) Predict();
+        if (b.is_inter && b.motion_mode == LOCALWARP) EstimateWarp();
+        Note();
         Residual();
     }
     void ResetContexts() {
@@ -394,12 +447,14 @@ private:
     void PaletteTokens() {
         if (!b_->pal[0] && !b_->pal[1]) return;
         int bw = w4_ * 4, bh = h4_ * 4, sw = std::min(bw, (h_.mi_cols - c_) * 4), sh = std::min(bh, (h_.mi_rows - r_) * 4);
-        if (b_->pal[0]) ColorMap(map_[0], b_->pal[0], false, bw, bh, sw, sh);
+        const auto keep = [&](int k, int rows) { std::vector<u8>& m = tape_->maps; map_from_[k] = static_cast<u32>(m.size()); m.insert(m.end(), map_[k], map_[k] + rows * 64); };
+        if (b_->pal[0]) { ColorMap(map_[0], b_->pal[0], false, bw, bh, sw, sh); keep(0, bh); }
         if (!b_->pal[1]) return;
         bh >>= s_.sy; bw >>= s_.sx; sh >>= s_.sy; sw >>= s_.sx;
         if (bw < 4) { bw += 2; sw += 2; }
         if (bh < 4) { bh += 2; sh += 2; }
         ColorMap(map_[1], b_->pal[1], true, bw, bh, sw, sh);
+        keep(1, bh);
     }
 
     // ---- transform sizes (5.11.15 to 17) ----
@@ -961,8 +1016,6 @@ private:
 
     // ---- prediction from other pictures (7.11.3) ----
     void Predict() {
-        const int first = b_->motion_mode == LOCALWARP;
-        if (first) EstimateWarp();
         for (int p = 0; p < (chroma_ ? 3 : 1); ++p) {
             const int sx = Sx(p), sy = Sy(p), size = SubSize(size_, sx, sy), pw = 4 * W4(size), ph = 4 * H4(size), x0 = (c_ >> sx) * 4, y0 = (r_ >> sy) * 4;
             if (interintra_) {
@@ -1376,10 +1429,11 @@ private:
         const int px = bx + 4 * x, py = by + 4 * y, sx = Sx(p), sy = Sy(p), row = (py << sy) >> 2, col = (px << sx) >> 2, mask = s_.sb128 ? 31 : 15;
         const int br = (row & mask) >> sy, bc = (col & mask) >> sx, dx = Tx_Width[tx] >> 2, dy = Tx_Height[tx] >> 2, maxx = (h_.mi_cols * 4) >> sx, maxy = (h_.mi_rows * 4) >> sy;
         if (px >= maxx || py >= maxy) return;
+        if (reading_) { if (!b_->skip) Coefficients(p, px, py, tx); return; }
         if (!b_->is_inter) {
             if (b_->pal[p > 0]) {
                 const u16* const colors = p == 2 ? colors_v_ : b_->colors[p];
-                const u8* const map = map_[p > 0] + (y * 4) * 64 + x * 4;
+                const u8* const map = map_at_[p > 0] + (y * 4) * 64 + x * 4;
                 P* const d = Cur(p, px, py);
                 for (int i = 0; i < dy * 4; ++i) for (int k = 0; k < dx * 4; ++k) d[i * Stride(p) + k] = static_cast<P>(colors[map[i * 64 + k]]);
             } else {
@@ -1390,7 +1444,7 @@ private:
             }
             if (!p) { luma_w_ = px + dx * 4; luma_h_ = py + dy * 4; }
         }
-        if (!b_->skip) Coefficients(p, px, py, tx);
+        if (!b_->skip) Add(p, px, py, tx);
         const int gw = (h_.mi_cols + sx) >> sx, gh = (h_.mi_rows + sy) >> sy, cols = std::min(dx, gw - (px >> 2)), rows = std::min(dy, gh - (py >> 2));
         for (int i = 0; i < rows; ++i) std::memset(&j_.tx[p][static_cast<size_t>(py / 4 + i) * static_cast<size_t>(j_.stride4) + static_cast<size_t>(px / 4)], tx, static_cast<size_t>(cols));
         for (int i = 0; i < dy; ++i) std::memset(&decoded_[p][br + i + 1][bc + 1], 1, static_cast<size_t>(dx));
@@ -1452,6 +1506,8 @@ private:
             if (!p) SetTxType(x4, y4, tx, DCT_DCT);
             std::memset(al, 0, static_cast<size_t>(w4)); std::memset(ad, 0, static_cast<size_t>(w4));
             std::memset(ll, 0, static_cast<size_t>(h4)); std::memset(ld, 0, static_cast<size_t>(h4));
+            *tape_->Room(1) = 0;
+            ++tape_->used;
             return;
         }
         if (!p) SetTxType(x4, y4, tx, ReadTxType(tx));
@@ -1519,6 +1575,8 @@ private:
         const u8* const matrix = qm < 15 ? Quantizer_Matrix[qm][uv] + Qm_Offset[tx] : nullptr;
         const int denom = tx == TX_64X64 || tx == TX_32X64 || tx == TX_64X32 ? 2 : tx == TX_32X32 || tx == TX_16X32 || tx == TX_32X16 || tx == TX_16X64 || tx == TX_64X16 ? 1 : 0;
         const int top = 1 << (7 + s_.bit_depth);
+        u32* const word = tape_->Room(static_cast<size_t>(eob) + 1);
+        u32* next = word + 1;
         for (int c = 0; c < eob; ++c) {
             const int pos = scan[c];
             u32 level = lv[(pos >> bwl) * ls + (pos & (width - 1))];
@@ -1543,13 +1601,24 @@ private:
             u32 k = q[pos != 0];
             if (matrix) k = (k * matrix[pos] + 16) >> 5;
             const int v = static_cast<int>((u64{level} * k & 0xFFFFFF) >> denom);
-            coef_[pos] = sign ? -std::min(v, top) : std::min(v, top - 1);
+            *next++ = static_cast<u32>(sign ? -std::min(v, top) : std::min(v, top - 1)) << 10 | static_cast<u32>(pos);
         }
         std::memset(al, cul, static_cast<size_t>(w4)); std::memset(ad, dc_cat, static_cast<size_t>(w4));
         std::memset(ll, cul, static_cast<size_t>(h4)); std::memset(ld, dc_cat, static_cast<size_t>(h4));
+        *word = static_cast<u32>(next - word - 1) | static_cast<u32>(type) << 11 | static_cast<u32>(last_row + 1) << 15 | static_cast<u32>(last_col + 1) << 21 | (eob == 1 && type == DCT_DCT ? kDcOnly : 0);
+        tape_->used += static_cast<size_t>(next - word);
+    }
+    // The inverse transform of what the tape has next.
+    void Add(int p, int px, int py, int tx) {
+        const u32* q = tape_->data.get() + tape_->at;
+        const u32 word = *q++, n = word & 2047;
+        tape_->at += 1 + n;
+        if (!word) return;
+        for (u32 i = 0; i < n; ++i) coef_[q[i] & 1023] = static_cast<i32>(q[i]) >> 10;
+        const int type = word >> 11 & 15, rows = word >> 15 & 63, columns = word >> 21 & 63;
         P* const d = Cur(p, px, py);
         if (lossless_) d_.hadamard(coef_, d, Stride(p), s_.bit_depth);
-        else d_.transform(coef_, Tx_Width_Log2[tx], Tx_Height_Log2[tx], kColumnKind[type], kRowKind[type], Transform_Row_Shift[tx], last_row + 1, last_col + 1, eob == 1 && type == DCT_DCT, d, Stride(p), s_.bit_depth);
+        else d_.transform(coef_, Tx_Width_Log2[tx], Tx_Height_Log2[tx], kColumnKind[type], kRowKind[type], Transform_Row_Shift[tx], rows, columns, word & kDcOnly, d, Stride(p), s_.bit_depth);
     }
 
     // ---- state ----
@@ -1586,6 +1655,10 @@ private:
     i32 local_[6] = {};
     u16 colors_v_[8] = {};
     u8 map_[2][64 * 64];
+    u32 map_from_[2] = {};
+    const u8* map_at_[2] = {};
+    Tape* tape_ = nullptr;
+    bool reading_ = true; // or putting together
     u8 levels_[36 * 36 + 64];
     alignas(16) i32 coef_[32 * 32] = {};
     alignas(16) i16 pred_[3][kPredStride * 128];

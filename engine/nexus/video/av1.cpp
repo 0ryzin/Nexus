@@ -356,6 +356,39 @@ struct Progress { // how far something has come, for those that wait for it; Sto
     void Reset() { at = 0; }
 };
 
+// A picture is read by one thread and put together by others. What reading finds out about a row of superblocks goes on a tape; whoever puts
+// the row together plays it back: the blocks in their order, and for each transform its kind and the coefficients that are not zero.
+struct Step { // a block
+    Block *b, *above, *left;
+    i32 local[6];
+    u32 maps[2]; // of its palettes: where the places' colours are
+    int r, c;
+    u16 colors_v[8];
+    i16 cfl[2];
+    i8 angle[2];
+    u8 size, interintra_mode, wedge_index, wedge_sign, mask_type, compound_type, filter_mode;
+    bool chroma, avail_u[2], avail_l[2], lossless, interintra, use_filter_intra, local_ok;
+};
+struct Tape {
+    std::vector<Step> steps;
+    std::vector<u32> ends;  // of each superblock, in steps
+    std::vector<u8> maps;
+    std::unique_ptr<u32[]> data; // for each transform: a word (0: nothing), then the coefficients
+    size_t used = 0, room = 0, at = 0;
+    void Clear() { steps.clear(); ends.clear(); maps.clear(); used = at = 0; }
+    u32* Room(size_t n) {
+        if (used + n > room) {
+            const size_t more = std::max(used + n, room * 2 + 16384);
+            auto d = std::make_unique_for_overwrite<u32[]>(more);
+            if (used) std::memcpy(d.get(), data.get(), used * 4);
+            data = std::move(d);
+            room = more;
+        }
+        return data.get() + used;
+    }
+};
+constexpr u32 kDcOnly = 1u << 27; // a transform's word: how many (11 bits), kind (4), last row and column with something + 1 (6 each)
+
 struct Job { // a picture being made
     Sequence s;
     Header h;
@@ -382,11 +415,26 @@ struct Job { // a picture being made
     std::vector<int> tile_rows;
     Progress parsed, deblocked, cdefed;
     bool started = false; // the filters are on their way
+    std::vector<std::unique_ptr<Progress>> built; // by tile and row of superblocks: how many of them are together
+    int rows_most = 0;                            // of superblocks, of any tile
+    std::mutex tapes_lock;
+    std::vector<std::unique_ptr<Tape>> tapes; // not in use
+    std::unique_ptr<Tape> NewTape() {
+        std::lock_guard<std::mutex> g(tapes_lock);
+        if (tapes.empty()) return std::make_unique<Tape>();
+        auto t = std::move(tapes.back());
+        tapes.pop_back();
+        t->Clear();
+        return t;
+    }
+    void Done(std::unique_ptr<Tape> t) { std::lock_guard<std::mutex> g(tapes_lock); if (tapes.size() < 40) tapes.push_back(std::move(t)); }
+    Progress& Built(int tile, int row) { return *built[static_cast<size_t>(tile * rows_most + row)]; }
     void TileAt(int number, int row) {
         int n = 0;
         {
             std::lock_guard<std::mutex> g(rows_lock);
-            tile_rows[static_cast<size_t>(number)] = row;
+            int& so_far = tile_rows[static_cast<size_t>(number)];
+            so_far = std::max(so_far, row);
             for (int r = 0; r < h.tile_rows; ++r) {
                 int least = h.row_starts[r + 1];
                 for (int c = 0; c < h.tile_cols; ++c) least = std::min(least, std::max(tile_rows[static_cast<size_t>(r * h.tile_cols + c)], h.row_starts[r]));
@@ -396,7 +444,7 @@ struct Job { // a picture being made
         }
         parsed.Set(std::min(n, h.mi_rows));
     }
-    void Stop() { bad = true; parsed.Set(INT_MAX); deblocked.Set(INT_MAX); cdefed.Set(INT_MAX); f->Finished(INT_MAX); }
+    void Stop() { bad = true; parsed.Set(INT_MAX); deblocked.Set(INT_MAX); cdefed.Set(INT_MAX); for (auto& b : built) b->Set(INT_MAX); f->Finished(INT_MAX); }
 };
 using JobPtr = std::shared_ptr<Job>;
 

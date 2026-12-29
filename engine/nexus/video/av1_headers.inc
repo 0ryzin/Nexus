@@ -2,16 +2,17 @@
 // The headers of AV1, the pictures kept, and what drives it all. Included by av1.cpp. Original NEXUS code.
 
 struct Av1Decoder::Impl {
-    explicit Impl(int helpers) : pool(helpers >= 0 ? helpers : std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 1, 6)) {}
+    explicit Impl(int helpers) : pool(Helpers(helpers)), builders(Helpers(helpers)) {}
+    static int Helpers(int n) { return n >= 0 ? n : std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 1, 6); }
     ~Impl() { Drop(); Settle(); }
-    Pool pool;
+    Pool pool, builders; // for the filters, which wait for what the others put together: apart, so that they cannot take all threads
     bool have_seq = false, grain_on = true;
     Sequence seq;
     std::array<FramePtr, 8> slots;
     JobPtr job;       // the picture whose tiles are being read
     int tiles_done = 0;
     int temporal = 0, spatial = 0, op_idc = 0;
-    // the filters of the picture before: at most one is on its way
+    // the filters of the pictures before that are on their way
     std::mutex m;
     std::condition_variable cv;
     int running = 0;
@@ -22,7 +23,7 @@ struct Av1Decoder::Impl {
     bool ahead = false;
     u64 tag = 0;
 
-    void Settle() { std::unique_lock<std::mutex> g(m); cv.wait(g, [&] { return !running; }); }
+    void Settle(int left = 0) { std::unique_lock<std::mutex> g(m); cv.wait(g, [&] { return running <= left; }); }
     void Drop() { if (job && job->started) { job->Stop(); Settle(); } job.reset(); } // a picture that is not finished
     void Reset() { Drop(); Settle(); pending.clear(); for (auto& s : slots) s.reset(); have_seq = false; }
 
@@ -451,10 +452,11 @@ struct Av1Decoder::Impl {
                 j->prev_segments = nullptr;
                 j->bad = false; j->started = false;
                 j->parsed.Reset(); j->deblocked.Reset(); j->cdefed.Reset();
+                j->built.clear();
                 return j;
             }
         auto j = std::make_shared<Job>();
-        if (spare.size() < 3) spare.push_back(j);
+        if (spare.size() < 6) spare.push_back(j);
         return j;
     }
     static void Allocate(Buffer& b, int w, int h, int bytes) {
@@ -489,6 +491,11 @@ struct Av1Decoder::Impl {
         const bool cdef = h.cdef_bits || h.cdef_y[0][0] || h.cdef_y[0][1] || h.cdef_uv[0][0] || h.cdef_uv[0][1], lr = h.lr_type[0] || h.lr_type[1] || h.lr_type[2];
         j.cur_is_final = !cdef && !lr && !h.superres;
         j.cdef_is_final = cdef && !lr && !h.superres;
+        j.rows_most = 0;
+        const int sb4 = s.sb128 ? 32 : 16;
+        for (int i = 0; i < h.tile_rows; ++i) j.rows_most = std::max(j.rows_most, (h.row_starts[i + 1] - h.row_starts[i] + sb4 - 1) / sb4);
+        j.built.clear();
+        for (int i = 0; builders.size() && i < j.rows_most * h.tile_cols * h.tile_rows; ++i) j.built.push_back(std::make_unique<Progress>());
         j.tile_rows.assign(static_cast<size_t>(h.tile_cols * h.tile_rows), 0);
         for (int p = 0; p < planes; ++p) {
             const int sx = p ? s.sx : 0, sy = p ? s.sy : 0, w = ((h.mi_cols * 4) >> sx) + 160, ht = ((h.mi_rows * 4) >> sy) + 160; // (blocks reach past the edges)
@@ -597,7 +604,7 @@ struct Av1Decoder::Impl {
             pieces.push_back({p + at, size, i});
             at += size;
         }
-        if (!j.started && pool.size()) { Settle(); j.started = true; Filter(job); } // (one picture's filters at a time)
+        if (!j.started && pool.size()) { Settle(pool.size() < 3 ? 1 : 6); j.started = true; Filter(job); } // (no more than three pictures at a time)
         std::mutex em;
         std::string error;
         const auto run = [&](int k) {
@@ -605,8 +612,8 @@ struct Av1Decoder::Impl {
             const bool keep = q.number == h.update_tile && !h.no_end_update;
             try {
                 const int row = q.number / h.tile_cols, col = q.number % h.tile_cols;
-                if (j.s.bit_depth > 8) std::make_unique<Tile<u16>>(j, row, col, q.number)->Run(q.p, q.n, keep);
-                else std::make_unique<Tile<u8>>(j, row, col, q.number)->Run(q.p, q.n, keep);
+                if (j.s.bit_depth > 8) RunTile<u16>(row, col, q.number, q.p, q.n, keep);
+                else RunTile<u8>(row, col, q.number, q.p, q.n, keep);
             } catch (const std::exception& e) {
                 std::lock_guard<std::mutex> g(em);
                 if (error.empty()) error = e.what();
@@ -617,6 +624,23 @@ struct Av1Decoder::Impl {
         if (!error.empty()) Bad(error.c_str());
         tiles_done = last + 1;
         if (tiles_done == all) FinishPicture(out);
+    }
+    template <class P> void RunTile(int row, int col, int number, const u8* p, size_t n, bool keep) {
+        auto reader = std::make_unique<Tile<P>>(*job, row, col, number);
+        if (!builders.size()) { reader->Run(p, n, keep, {}); return; }
+        // The rows are begun in their order, and wait only for rows before them and for pictures before this one: there is always one that can go on.
+        reader->Run(p, n, keep, [&](int r, std::unique_ptr<Tape> tape) {
+            builders.Do([j = job, row, col, number, r, tape = std::shared_ptr<Tape>(std::move(tape))]() mutable {
+                if (!j->bad) {
+                    thread_local std::unique_ptr<std::byte[]> place; // (half a megabyte of rooms, not to be had from the system for each row)
+                    if (!place) place = std::make_unique_for_overwrite<std::byte[]>(std::max(sizeof(Tile<u8>), sizeof(Tile<u16>)) + 64);
+                    auto* const t = new (reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(place.get()) + 63) & ~uintptr_t{63})) Tile<P>(*j, row, col, number);
+                    t->Row(r, *tape);
+                    t->~Tile<P>();
+                }
+                j.reset();
+            });
+        });
     }
     // The filters, each stage a job of its own, or with few helpers all in one; without any when the whole picture is read.
     template <class P> static void Stage(Job& j, int k) { Filters<P> f(j); if (k == 3) f.Together(); else if (k == 0) f.Deblocking(); else if (k == 1) f.Cdefs(); else f.Rest(); }
@@ -647,7 +671,7 @@ struct Av1Decoder::Impl {
         for (int i = 0; i < 8; ++i) if (h.refresh >> i & 1) slots[static_cast<size_t>(i)] = j->f;
         if (h.show) pending.push_back({j->f, h.grain, tag});
         if (!pool.size()) { Filter(j); }
-        Give(out, ahead ? 1 : 0);
+        Give(out, !ahead ? 0 : builders.size() < 3 ? 1 : 2);
     }
     void Give(std::vector<Av1Picture>& out, size_t keep) {
         while (pending.size() > keep) { const Shown q = std::move(pending.front()); pending.pop_front(); Show(q.f, q.grain, q.tag, out); }
@@ -673,7 +697,7 @@ struct Av1Decoder::Impl {
         const FramePtr f = slots[static_cast<size_t>(h.existing)];
         if (!f) Bad("a picture to show that is not there");
         pending.push_back({f, f->grain, tag});
-        Give(out, ahead ? 1 : 0);
+        Give(out, !ahead ? 0 : builders.size() < 3 ? 1 : 2);
         if (f->type == KEY_FRAME) { // everything starts again from it (7.21)
             for (auto& s : slots) s = f;
         }
