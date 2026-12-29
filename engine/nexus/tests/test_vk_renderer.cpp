@@ -3972,6 +3972,33 @@ int main(int argc, char** argv) {
         q.gpu.on_unknown = [&](const std::string& m) { told += m; };
         CHECK(q.Submit(gap) && told.find("stencil") != std::string::npos, "stencil texture sampled as float: zeros, and told %s%s", gap.c_str(), told.c_str());
     }
+    for (const auto& [zfmt, components, source] : {std::array<u32, 3>{0x16, 0x2b, 3}, {0x14, 0x29, 2}, {0x19, 0x30, 3}}) { // 12e: the stencil of a target that was just drawn: from there, not through memory (Unreal Engine reads one in every picture)
+        auto tic = tic_tsc::BlockLinear(components, 4, kTexture, kW, kH, 1, 0);
+        tic.Set(21, 19, source).Set(24, 22, 0).Set(27, 25, 0).Set(30, 28, 6);
+        Rig r(&renderer);
+        texture_rig(r, tic, tic_tsc::Sampler(1, 1, 1));
+        r.Depth(zfmt, kTexture);
+        r.ClearValues(0, 0, 0, 0, 0.5f, 0x11);
+        r.Inc(0x10F8, {0});
+        r.Inc(0x19D0, {0x3});
+        r.ClearValues(0, 0, 0, 0, 0.5f, 0x5A);
+        r.Inc(0x0D6C, {(50u << 16) | 10u, (30u << 16) | 2u});
+        r.Inc(0x10F8, {0x10});
+        r.Inc(0x19D0, {0x2}); // 0x5A inside the rectangle
+        r.Inc(0x1538, {0});
+        r.Target(0xC2, true, kW * 16);
+        const auto before = renderer.surface_cache().stats();
+        r.Draw();
+        CHECK(r.Submit(gap), "the stencil of a target: %s", gap.c_str());
+        const auto after = renderer.surface_cache().stats();
+        CHECK(after.copies == before.copies + 1, "the stencil of a target (%x) stays on the device: %d copies", zfmt, int(after.copies - before.copies));
+        std::vector<u32> px(kW * kH * 4);
+        r.Get(kTarget, px.data(), px.size() * 4);
+        int bad = 0;
+        for (u32 y = 0; y < kH; ++y)
+            for (u32 x = 0; x < kW; ++x) bad += px[(y * kW + x) * 4] != (x >= 10 && x < 50 && y >= 2 && y < 30 ? 0x5Au : 0x11u);
+        CHECK(bad == 0, "the stencil of a target (%x): %d pixels differ (%x)", zfmt, bad, px[(10 * kW + 20) * 4]);
+    }
     for (int k = 0; k < 2; ++k) { // 11b: a viewport without a width, or without a height, covers nothing
         Rig r(&renderer);
         r.Setup(colours, 1.0f);

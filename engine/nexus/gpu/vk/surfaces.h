@@ -274,6 +274,7 @@ public:
         // `processor`: 1 it reads, 2 it writes there
         Because(SurfaceCache& s, const char* why, int processor = 0) : c(s), before(s.because_) { if (!before) c.because_ = why, c.processor_ = processor; } // (the outermost)
         ~Because() { if (!before) c.because_ = nullptr, c.processor_ = 0; }
+        void Now(const char* why) { if (!before) c.because_ = why; } // (more exactly)
         Because(const Because&) = delete;
         Because& operator=(const Because&) = delete;
     };

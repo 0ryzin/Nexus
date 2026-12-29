@@ -182,7 +182,7 @@ private:
     // The dirty render targets `over` a texture as parts of it: false if one is not exactly some of its
     // levels and layers. For a depth texture the plan's format becomes the target's.
     std::string Plan(const u32 tic[8], const u32 tsc[8], const shader::ir::TexBinding& as_read, shader::AttrType kind, bool rect, KnownTexture& out);
-    bool Match(Tex& t, const AddressSpace::Place& at, const std::vector<CachedSurface*>& over, std::vector<TextureSource>& out) const;
+    bool Match(Tex& t, const AddressSpace::Place& at, const std::vector<CachedSurface*>& over, std::vector<TextureSource>& out, const char*& why) const;
     Device& dev_;
     SampleCopier& copier_;
     TextureCache* cache_;

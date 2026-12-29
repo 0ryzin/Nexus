@@ -26,11 +26,11 @@ u64 UploadBytes(const TexturePlan& p, const TextureLevel& lv) {
 }
 // Every aspect of the image (barriers): a depth texture made from a render target can have a stencil too.
 VkImageAspectFlags WholeAspect(const TexturePlan& p) {
-    if (!p.depth) return VK_IMAGE_ASPECT_COLOR_BIT;
     const bool stencil = p.format == VK_FORMAT_D24_UNORM_S8_UINT || p.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+    if (!p.depth && !(p.stencil && stencil)) return VK_IMAGE_ASPECT_COLOR_BIT;
     return VK_IMAGE_ASPECT_DEPTH_BIT | (stencil ? VkImageAspectFlags(VK_IMAGE_ASPECT_STENCIL_BIT) : 0);
 }
-VkImageAspectFlags Aspect(const TexturePlan& p) { return p.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT; }
+VkImageAspectFlags Aspect(const TexturePlan& p) { return p.stencil && p.format != VK_FORMAT_R8_UINT ? VK_IMAGE_ASPECT_STENCIL_BIT : p.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT; }
 constexpr u64 kInPlaceBuffer = 4096; // (smaller ones are copied: nothing waits for them)
 // Texels that are the same bytes in the image and in guest memory, in rows of whole words (gpu/vk/tiler.h).
 bool Tileable(const TexturePlan& p) {
@@ -285,56 +285,67 @@ std::string MakeView(Device& dev, const TexturePlan& p, VkImage image, VkImageVi
 }
 } // namespace
 
-bool TextureSet::Match(Tex& t, const AddressSpace::Place& at, const std::vector<CachedSurface*>& over, std::vector<TextureSource>& out) const {
+bool TextureSet::Match(Tex& t, const AddressSpace::Place& at, const std::vector<CachedSurface*>& over, std::vector<TextureSource>& out, const char*& why) const {
+    const auto no = [&why](const char* w) { why = w; return false; };
     const TexturePlan& p = t.plan();
     const TextureLayout& l = p.layout;
-    if (p.stencil || p.unpacked || p.image_type != VK_IMAGE_TYPE_2D) return false;
+    if (p.unpacked || p.image_type != VK_IMAGE_TYPE_2D) return no("a texture of another kind (compressed, 1D or 3D) over a target");
+    if (p.stencil && p.cell.samples() > 1) return no("the stencil of a multisampled target as a texture");
     out.clear();
     for (CachedSurface* s : over) {
-        if (!s->place || s->layers.volume || s->is_depth != p.depth || !(s->cell == p.cell)) return false;
+        if (!s->place || s->layers.volume) return no("a texture over slices of a volume, or a target in several pieces of memory");
+        if (s->is_depth != (p.depth || p.stencil)) return no(s->is_depth ? "a depth target as a texture of colours" : "a colour target as a depth texture");
+        if (!(s->cell == p.cell)) return no("a multisampled target as a texture without samples, or the other way round");
         if (s->is_depth) {
             const u32 c = p.header.components; // (gpu/vk/texture_plan.h, DepthTexel)
             const DepthLayout want = c == 0x3a ? DepthLayout::Z16 : c == 0x2a ? DepthLayout::X8Z24 : c == 0x2b ? DepthLayout::S8Z24 : c == 0x29 ? DepthLayout::Z24S8 : c == 0x30 ? DepthLayout::ZF32X24S8 : DepthLayout::ZF32;
             const bool same = s->depth.layout == want || (s->depth.layout == DepthLayout::S8Z24 && want == DepthLayout::X8Z24) || (s->depth.layout == DepthLayout::X8Z24 && want == DepthLayout::S8Z24);
-            if (!same || l.level[0].element_bytes != s->depth.bpp || s->format != over[0]->format) return false;
+            if (!same || l.level[0].element_bytes != s->depth.bpp || s->format != over[0]->format) return no("a depth target as a texture of another depth format");
         } else if (l.level[0].element_bytes != s->color.bpp || l.level[0].width_el != l.level[0].width || l.level[0].height_el != l.level[0].height) {
-            return false; // (compressed textures over a target go through guest memory)
+            return no("a target as a texture with elements of another size"); // (compressed textures over a target go through guest memory)
         }
         for (u32 k = 0; k < s->layers.count; ++k) { // which part of the texture starts where this layer does?
             const u64 lo = s->place.lo + k * s->layers.stride;
             if (lo >= at.hi || lo + s->chunk_bytes <= at.lo) continue; // a layer the texture does not have
-            if (lo < at.lo) return false;
+            if (lo < at.lo) return no("a texture that starts inside a target");
             const u64 off = lo - at.lo;
             const u32 layer = l.layers > 1 ? static_cast<u32>(off / l.layer_stride) : 0;
-            if (layer >= l.layers) return false;
+            if (layer >= l.layers) return no("a target past a texture's layers");
             const u64 in_layer = off - layer * l.layer_stride;
             u32 i = 0;
             while (i < l.levels && l.level[i].offset != in_layer) ++i;
-            if (i == l.levels) return false;
+            if (i == l.levels) return no("a target inside of a texture that starts none of its levels");
             const TextureLevel& lv = l.level[i];
-            if (lv.depth != 1 || lv.block_linear == (!s->is_depth && s->color.pitch) || lv.width > s->width || lv.height > s->height) return false;
+            if (lv.depth != 1 || lv.block_linear == (!s->is_depth && s->color.pitch) || lv.width > s->width || lv.height > s->height) return no(lv.width > s->width || lv.height > s->height ? "a texture larger than the target" : "a block-linear target as a linear texture, or the other way round");
             const u64 room = i + 1 < l.levels ? l.level[i + 1].offset - lv.offset : l.layers > 1 ? l.layer_stride - lv.offset : ~u64{0};
-            if (s->chunk_bytes > room) return false; // it reaches into the next part
+            if (s->chunk_bytes > room) return no("a target that reaches past a texture's level");
             if (lv.block_linear) {
                 const BlockLinear& b = s->is_depth ? s->depth.bl : s->color.bl;
-                if (b.blocks_x() != lv.bl.blocks_x() || b.block_height_log2 != lv.bl.block_height_log2 || b.block_depth_log2 || lv.bl.block_depth_log2) return false;
+                if (b.blocks_x() != lv.bl.blocks_x() || b.block_height_log2 != lv.bl.block_height_log2 || b.block_depth_log2 || lv.bl.block_depth_log2) return no("a target as a texture with other blocks");
             } else if (lv.pitch != s->color.pitch_bytes) {
-                return false;
+                return no("a target as a texture with another pitch");
             }
             out.push_back({s, s->id, s->writes, i, layer, k});
         }
     }
-    if (out.empty()) return false;
+    if (out.empty()) return no("a target that no part of a texture starts at");
     std::sort(out.begin(), out.end(), [](const TextureSource& a, const TextureSource& b) { return a.layer != b.layer ? a.layer < b.layer : a.level < b.level; });
-    for (size_t i = 1; i < out.size(); ++i) if (out[i].SamePart(out[i - 1])) return false;
+    for (size_t i = 1; i < out.size(); ++i) if (out[i].SamePart(out[i - 1])) return no("two targets at one part of a texture");
+    if (p.stencil) { // the target's own format too: the view is of its stencil
+        const VkFormatFeatureFlags want = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        if ((dev_.FormatProperties(over[0]->format).optimalTilingFeatures & want) != want) return no("a stencil that the device cannot sample");
+        if (over[0]->depth.layout == DepthLayout::S8 || out.size() != size_t{l.layers} * l.levels) return no("a stencil of which only a part was drawn");
+        t.Own().format = over[0]->format;
+        return true;
+    }
     if (p.depth) { // sampled in the target's own format, so that the depths stay as they are
         VkFormatProperties fp{};
         fp = dev_.FormatProperties(over[0]->format);
         VkFormatFeatureFlags want = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
         if (t.known->sampling.info.minFilter == VK_FILTER_LINEAR || t.known->sampling.info.magFilter == VK_FILTER_LINEAR || t.known->sampling.info.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR) want |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-        if ((fp.optimalTilingFeatures & want) != want) return false;
+        if ((fp.optimalTilingFeatures & want) != want) return no("a depth format that the device cannot sample as the program wants");
         // parts that come from guest memory are converted to 32-bit floats, which only such a target takes
-        if (out.size() != size_t{l.layers} * l.levels && over[0]->format != VK_FORMAT_D32_SFLOAT) return false;
+        if (out.size() != size_t{l.layers} * l.levels && over[0]->format != VK_FORMAT_D32_SFLOAT) return no("a depth texture of which only a part was drawn");
         t.Own().format = over[0]->format;
     }
     return true;
@@ -411,6 +422,7 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
             t.upload = false;
             continue;
         }
+        if (why_now) why_now->Now("a texture that is not as it was drawn");
         const TextureLayout& l = p.layout;
         const AddressSpace::Place at = cache_ && surfaces_ ? as.Resolve(p.header.address, l.total_bytes) : AddressSpace::Place{};
         // memory in several pieces, perhaps with holes (streamed textures): not matched with targets, but remembered
@@ -425,7 +437,8 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
                     over.clear();
                 }
             }
-            if (!over.empty() && !Match(t, at, over, sources)) sources.clear();
+            const char* why = nullptr;
+            if (!over.empty() && !Match(t, at, over, sources, why)) { sources.clear(); if (why_now && why) why_now->Now(why); }
         }
         // (from here on `p` is what the descriptors say; t.plan() may have become another one, in its format)
         t.key = cache_ ? TextureCache::Key(as_id_, t.plan()) : std::vector<u64>{};
