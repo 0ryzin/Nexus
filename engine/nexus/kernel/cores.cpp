@@ -83,6 +83,7 @@ std::shared_ptr<Thread> Kernel::PickForCore(u32 core) {
         if (p->state != ProcessState::Running) continue;
         for (auto& t : p->threads) {
             if (t->state != ThreadState::Runnable || t->paused || t->on_core >= 0) continue;
+            if (t->pinned_core >= 0) { if (t->pinned_core == static_cast<i32>(core)) return t; continue; }
             if (t->ideal_core == static_cast<i32>(core)) { if (better(*t, best)) best = t; }
             else if ((t->affinity_mask >> core & 1) && host_cores_[static_cast<u32>(t->ideal_core) % kCoreCount].current && better(*t, other)) other = t;
         }
@@ -249,6 +250,7 @@ void Kernel::CoreMain(u32 index, u64 max_instructions) {
         if (t->state != ThreadState::Runnable) continue; // its process ended meanwhile
         const GuestExit e = Classify(h);
         if (e.event == GuestEvent::SliceEnd) {
+            Pin(*t, *p, index, ran);
             if (places_.size() < 100'000 && n > Thread::kSteps) ++places_[t->context.pc / 64];
             if (turn_over) Requeue(*t);
             continue;

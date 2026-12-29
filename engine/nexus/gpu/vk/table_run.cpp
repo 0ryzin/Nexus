@@ -90,6 +90,27 @@ bool Uniform(const ColorSurface& c, const std::vector<u8>& volume) {
     return true;
 }
 
+bool GradesColours(const ColorSurface& c, const std::vector<u8>& volume) {
+    if ((c.nv_format != 0xD1 && c.nv_format != 0xDF) || c.width < 8 || c.width != c.height || Depth(c) != c.width) return false;
+    const bool red_high = c.nv_format == 0xDF;
+    const auto texel = [&](u32 x, u32 y, u32 z) {
+        u32 v;
+        std::memcpy(&v, &volume[c.bl.Offset(x * 4, y, z)], 4);
+        const std::array<i32, 3> t = {static_cast<i32>(v & 1023), static_cast<i32>(v >> 10 & 1023), static_cast<i32>(v >> 20 & 1023)};
+        return red_high ? std::array<i32, 3>{t[2], t[1], t[0]} : t;
+    };
+    const u32 last = c.width - 1;
+    const auto black = texel(0, 0, 0), white = texel(last, last, last), red = texel(last, 0, 0), green = texel(0, last, 0), blue = texel(0, 0, last);
+    std::array<i32, 3> before = black;
+    for (u32 k = 1; k <= last; ++k) { // (a grade may bend a colour back a little)
+        const auto now = texel(k, k, k);
+        for (u32 i = 0; i < 3; ++i) if (now[i] + 48 < before[i]) return false;
+        before = now;
+    }
+    for (u32 i = 0; i < 3; ++i) if (black[i] > 400 || white[i] < 600) return false;
+    return red[0] > black[0] + 150 && green[1] > black[1] + 150 && blue[2] > black[2] + 150 && red[0] > red[2] && green[1] > green[0] - 48 && blue[2] > blue[0];
+}
+
 u32 TexelsApart(const ColorSurface& c, const std::vector<u8>& a, const std::vector<u8>& b) {
     u32 n = 0;
     for (u32 z = 0; z < Depth(c); ++z)

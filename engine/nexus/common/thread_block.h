@@ -20,14 +20,25 @@ private:
 
 #if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
 namespace thread_block {
-extern unsigned slot;     // where the slot is from the start of the thread's block (0: not known yet, or too far)
+// Where the slot is: from the start of the thread's block for the first 64 of a process; kMore and up: its number among the later ones,
+// which are in a table that the block points to; 0: not known yet.
+extern unsigned slot;
+constexpr unsigned kMore = 0x10000;
+inline ThreadBlock* At(unsigned at) {
+    if (at < kMore) [[likely]] {
+        ThreadBlock* p;
+        __asm__("movq %%gs:(%1), %0" : "=r"(p) : "r"(static_cast<u64>(at)));
+        return p;
+    }
+    ThreadBlock** table;
+    __asm__("movq %%gs:0x1780, %0" : "=r"(table)); // (no table: the thread has not used any of them)
+    return table ? table[at - kMore] : nullptr;
+}
 ThreadBlock& Slow();
 }
 inline ThreadBlock& MyThread() {
     if (const unsigned at = thread_block::slot) [[likely]] {
-        ThreadBlock* p;
-        __asm__("movq %%gs:(%1), %0" : "=r"(p) : "r"(static_cast<u64>(at)));
-        if (p) [[likely]] return *p;
+        if (ThreadBlock* const p = thread_block::At(at)) [[likely]] return *p;
     }
     return thread_block::Slow();
 }

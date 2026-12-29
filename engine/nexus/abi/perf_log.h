@@ -30,6 +30,7 @@ public:
         u64 read_bytes = 0, read_ns = 0, read_worst_ns = 0; // the game's data; the time is what its threads waited
         u64 video_memory = 0;             // bytes of video memory this process has (now)
     };
+    unsigned long long held[4] = {}; // frames that the game wants to stay 1, 2, 3 and more refreshes
     std::string waits; // why the renderer waited, for the summary
     struct Line { double seconds = 0, fps = 0, low1 = 0, worst_ms = 0, cpu = 0, wait = 0; u64 frames = 0, slow = 0, programs = 0, pipelines = 0, memory = 0, video = 0; double shader_ms = 0; };
 

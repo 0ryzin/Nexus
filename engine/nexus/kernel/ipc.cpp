@@ -198,7 +198,9 @@ HandlerStatus SendSyncRequest(Kernel& k, Process& p, Thread& t, Handle h, std::s
         k.Trace(std::string("ipc: session to ") + root.Name() + " closed by the client");
         session->service.reset();
         session->domain.reset();
-        regs.x[0] = result::Success.raw();
+        // Nobody answers this message: the service closes its side, and the kernel tells the client so. (A program may insist on it:
+        // the Switch 2's film library stops its game when it gets another result here, as Ocarina of Time did on loading a save.)
+        regs.x[0] = result::SessionClosed.raw();
         return HandlerStatus::Replied;
     }
     const u8* bytes = reinterpret_cast<const u8*>(message.data());

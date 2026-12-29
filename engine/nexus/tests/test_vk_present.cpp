@@ -309,6 +309,17 @@ int main() {
     } else {
         for (int i = 0; i < 3; ++i) CHECK(presenter->Present(f).empty(), "a frame presented");
     }
+    { // how bright they are, for the report of a game that turns black
+        std::vector<u32> flat(W * H, 0xFF000000u);
+        vk::GuestFrame g;
+        g.width = W; g.height = H; g.pitch = W * 4; g.format = 1; g.layout = 1;
+        g.data = reinterpret_cast<const u8*>(flat.data()); g.size = flat.size() * 4;
+        for (int i = 0; i < 40; ++i) CHECK(presenter->Present(g).empty(), "a black frame");
+        CHECK(presenter->brightest() == 0 && presenter->looked_at() + 24 > presenter->presented(), "black is black (%d, frame %llu)", presenter->brightest(), (unsigned long long)presenter->looked_at());
+        std::fill(flat.begin(), flat.end(), 0xFF402010u);
+        for (int i = 0; i < 40; ++i) CHECK(presenter->Present(g).empty(), "a dark frame");
+        CHECK(presenter->brightest() == 0x40, "a dark one is not (%d)", presenter->brightest());
+    }
     CHECK(presenter->presented() > 0, "frames were presented (%llu)", (unsigned long long)presenter->presented());
     std::printf("present: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

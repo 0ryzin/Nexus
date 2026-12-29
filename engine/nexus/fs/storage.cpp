@@ -3,7 +3,19 @@
 #include "fs/storage.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include "common/paths.h"
 
 namespace nexus::fs {
@@ -15,29 +27,21 @@ bool MemoryStorage::Read(u64 off, void* dst, size_t n) const {
 }
 
 std::shared_ptr<FileStorage> FileStorage::Open(const std::string& path) {
-#if defined(_WIN32)
-    std::FILE* f = _wfopen(PathOf(path).c_str(), L"rb");
-#else
-    std::FILE* f = std::fopen(path.c_str(), "rb");
-#endif
-    if (!f) return nullptr;
     auto s = std::shared_ptr<FileStorage>(new FileStorage());
+#if defined(_WIN32)
+    const HANDLE f = CreateFileW(PathOf(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return nullptr;
     s->f_ = f;
-#if defined(_WIN32)
-    _fseeki64(f, 0, SEEK_END);
-    s->size_ = static_cast<u64>(_ftelli64(f));
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(f, &size)) return nullptr;
+    s->size_ = static_cast<u64>(size.QuadPart);
 #else
-    fseeko(f, 0, SEEK_END);
-    s->size_ = static_cast<u64>(ftello(f));
+    s->f_ = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    struct stat st{};
+    if (s->f_ < 0 || fstat(s->f_, &st) != 0 || S_ISDIR(st.st_mode)) return nullptr;
+    s->size_ = static_cast<u64>(st.st_size);
 #endif
-    if (s->size_ >= ahead_from) {
-#if defined(_WIN32)
-        s->g_ = _wfopen(PathOf(path).c_str(), L"rb");
-#else
-        s->g_ = std::fopen(path.c_str(), "rb");
-#endif
-        if (s->g_) s->thread_ = std::thread([p = s.get()] { p->Ahead(); });
-    }
+    if (s->size_ >= ahead_from) s->thread_ = std::thread([p = s.get()] { p->Ahead(); });
     return s;
 }
 
@@ -47,52 +51,87 @@ FileStorage::~FileStorage() {
         work_.notify_all();
         thread_.join();
     }
-    if (g_) std::fclose(g_);
-    if (f_) std::fclose(f_);
+#if defined(_WIN32)
+    if (f_) CloseHandle(f_);
+#else
+    if (f_ >= 0) close(f_);
+#endif
 }
 
-bool FileStorage::Direct(std::FILE* f, std::mutex& m, u64 off, void* dst, size_t n) const {
-    std::lock_guard<std::mutex> l(m);
+bool FileStorage::Direct(u64 off, void* dst, size_t n) const {
+    if (!n) return true;
+    const auto began = std::chrono::steady_clock::now();
+    u8* to = static_cast<u8*>(dst);
+    const size_t all = n;
 #if defined(_WIN32)
-    if (_fseeki64(f, static_cast<long long>(off), SEEK_SET) != 0) return false;
+    // (each read has its place and its own event: a file whose reads share one position does them one after the other)
+    const HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!event) return false;
+    while (n) {
+        OVERLAPPED o{};
+        o.Offset = static_cast<DWORD>(off);
+        o.OffsetHigh = static_cast<DWORD>(off >> 32);
+        o.hEvent = event;
+        DWORD got = 0;
+        const DWORD want = static_cast<DWORD>(std::min<size_t>(n, size_t{64} << 20));
+        if (!ReadFile(f_, to, want, nullptr, &o) && GetLastError() != ERROR_IO_PENDING) break;
+        if (!GetOverlappedResult(f_, &o, &got, TRUE) || !got) break;
+        to += got; off += got; n -= got;
+    }
+    CloseHandle(event);
 #else
-    if (fseeko(f, static_cast<off_t>(off), SEEK_SET) != 0) return false;
+    while (n) {
+        const ssize_t got = pread(f_, to, n, static_cast<off_t>(off));
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) break;
+        to += got; off += static_cast<u64>(got); n -= static_cast<size_t>(got);
+    }
 #endif
-    return std::fread(dst, 1, n, f) == n;
+    const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count());
+    stats.reads += 1;
+    stats.bytes += all - n;
+    stats.ns += ns;
+    for (u64 worst = stats.worst_ns; ns > worst && !stats.worst_ns.compare_exchange_weak(worst, ns);) {}
+    return !n;
 }
 
 bool FileStorage::Read(u64 off, void* dst, size_t n) const {
     if (off > size_ || n > size_ - off) return false;
-    if (!g_ || !n || n >= 4 * kPiece) return Direct(f_, m_, off, dst, n);
-    // A read that goes on near where one of the last ones ended belongs to a run: its pieces are kept, and the next ones asked for.
-    // Any other is done as it is, unless its pieces are there.
+    if (!thread_.joinable() || !n) return Direct(off, dst, n);
+    struct Asked { std::atomic<u32>& n; explicit Asked(std::atomic<u32>& a) : n(a) { ++n; } ~Asked() { --n; } } asked(asked_);
+    if (n >= 4 * kPiece) return Direct(off, dst, n);
+    // The third read that goes on where the one before it ended makes a run: its pieces are kept, and the next ones are asked for, more
+    // of them the longer the run is. Any other read is done as it is, unless its pieces are there. (Every read near an earlier one
+    // was taken for a run at first: on a slow disk the game then waited for megabytes that nobody wanted.)
     std::unique_lock<std::mutex> l(a_);
-    bool run = false;
-    for (u64& end : runs_) if (end && off + kPiece / 4 >= end && off <= end + kPiece / 2) { run = true; end = off + n; break; }
-    if (!run) runs_[next_run_++ % kRuns] = off + n;
+    u32 follows = 0;
+    for (Run& r : runs_) if (r.end && off + kPiece / 16 >= r.end && off <= r.end + kPiece / 16) { follows = ++r.reads; r.end = off + n; break; }
+    if (!follows) runs_[next_run_++ % kRuns] = {off + n, 0};
+    const bool run = follows >= 2;
     const u64 first = off / kPiece, last = (off + n - 1) / kPiece;
     if (!run)
         for (u64 at = first; at <= last; ++at)
-            if (std::none_of(pieces_.begin(), pieces_.end(), [&](const PiecePtr& p) { return p->at == at; })) { l.unlock(); return Direct(f_, m_, off, dst, n); }
+            if (std::none_of(pieces_.begin(), pieces_.end(), [&](const PiecePtr& p) { return p->at == at; })) { l.unlock(); return Direct(off, dst, n); }
     bool disk = false;
     std::vector<PiecePtr> mine;
     for (u64 at = first; at <= last; ++at) {
         bool read = false;
         PiecePtr p = Get(at, read);
         mine.push_back(p);
+        p->ahead = false; // (used)
         if (!read) continue;
         disk = true;
         l.unlock();
-        Fill(*p, f_, m_);
+        Fill(*p);
         l.lock();
         p->done = true;
         there_.notify_all();
     }
     if (run) {
-        for (u64 at = last + 1; at <= last + kAhead && at * kPiece < size_; ++at) {
+        for (u64 at = last + 1; at <= last + std::min<u64>(kAhead, follows / 2) && at * kPiece < size_; ++at) {
             bool read = false;
             PiecePtr p = Get(at, read);
-            if (read) wanted_.push_back(std::move(p));
+            if (read) { p->ahead = true; wanted_.push_back(std::move(p)); }
         }
         work_.notify_one();
     }
@@ -102,7 +141,7 @@ bool FileStorage::Read(u64 off, void* dst, size_t n) const {
         if (const auto it = std::find(wanted_.begin(), wanted_.end(), p); it != wanted_.end()) { // not begun yet: it is done here
             wanted_.erase(it);
             l.unlock();
-            Fill(*p, f_, m_);
+            Fill(*p);
             l.lock();
             p->done = true;
             there_.notify_all();
@@ -111,7 +150,7 @@ bool FileStorage::Read(u64 off, void* dst, size_t n) const {
     hits_ += !disk;
     l.unlock();
     for (const PiecePtr& p : mine) { // (what is in a piece does not change any more)
-        if (!p->good) return Direct(f_, m_, off, dst, n);
+        if (!p->good) return Direct(off, dst, n);
         const u64 from = std::max(off, p->at * kPiece), to = std::min(off + n, (p->at + 1) * kPiece);
         std::memcpy(static_cast<u8*>(dst) + (from - off), p->d.data() + (from - p->at * kPiece), static_cast<size_t>(to - from));
     }
@@ -122,27 +161,37 @@ FileStorage::PiecePtr FileStorage::Get(u64 at, bool& mine) const {
     for (auto it = pieces_.begin(); it != pieces_.end(); ++it)
         if ((*it)->at == at) { pieces_.splice(pieces_.begin(), pieces_, it); return pieces_.front(); }
     mine = true;
-    if (pieces_.size() >= kPieces) pieces_.pop_back(); // (who still reads it keeps it)
+    if (pieces_.size() >= kPieces) { // (who still reads it keeps it)
+        const PiecePtr old = std::move(pieces_.back());
+        pieces_.pop_back();
+        if (old->ahead) {
+            if (const auto it = std::find(wanted_.begin(), wanted_.end(), old); it != wanted_.end()) wanted_.erase(it); // nobody came for it
+            else ++stats.unused;
+        }
+    }
     auto p = std::make_shared<Piece>();
     p->at = at;
     pieces_.push_front(p);
     return p;
 }
 
-void FileStorage::Fill(Piece& p, std::FILE* f, std::mutex& m) const {
+void FileStorage::Fill(Piece& p) const {
     p.d.resize(static_cast<size_t>(std::min(kPiece, size_ - p.at * kPiece)));
-    p.good = Direct(f, m, p.at * kPiece, p.d.data(), p.d.size());
+    p.good = Direct(p.at * kPiece, p.d.data(), p.d.size());
 }
 
 void FileStorage::Ahead() {
     std::unique_lock<std::mutex> l(a_);
     for (;;) {
         work_.wait(l, [&] { return stop_ || !wanted_.empty(); });
+        for (int waited = 0; !stop_ && asked_ && waited < 20; ++waited) work_.wait_for(l, std::chrono::milliseconds(1)); // what is asked for goes first
         if (stop_) return;
+        if (wanted_.empty()) continue;
         const PiecePtr p = std::move(wanted_.front());
         wanted_.pop_front();
         l.unlock();
-        Fill(*p, g_, n_);
+        ++stats.ahead;
+        Fill(*p);
         l.lock();
         p->done = true;
         there_.notify_all();

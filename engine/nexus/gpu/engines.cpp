@@ -1458,19 +1458,26 @@ private:
         const auto fits = [&](const BlitSurface& s) { return s.address && s.address != out->address && s.width <= out->width && u64{s.width} * out->height == u64{s.height} * out->width; };
         const u32 format = PlainColours(*out);
         BlitSurface from;
+        const auto noted = [&](const BlitSurface& s) { for (const BlitSurface& o : written_) if (o.address == s.address) return true; return false; };
         for (const bool same : {true, false}) {
             for (const BlitSurface& s : written_) if (!from.address && fits(s) && (s.format == format) == same) from = s;
             for (const TextureHeader& h : textures) if (const u32 f = PlainColours(h); !from.address && f && (f == format) == same && fits(AsSurface(h, f)) && h.width < out->width) from = AsSurface(h, f);
         }
         if (!from.address) return without("no picture that it would read");
         if (!Stretch(from, *out, format, c)) return without("the copy was refused (" + c.stop + ")");
+        c.gpu.TellOnce("the film that is stretched is at " + Hex(from.address) + ", format " + Hex(from.format) + (noted(from) ? ", as a program wrote it" : ", a picture that the network reads: no program is known that wrote it"));
         c.gpu.TellOnce("the game enlarges a film with a neural network (" + std::to_string(from.width) + "x" + std::to_string(from.height) + " to " + std::to_string(out->width) + "x" + std::to_string(out->height) +
                        "), which NEXUS does not run yet: the film is stretched instead");
         return true;
     }
-    static bool Covers(const ComputeCall& call, const shader::StageInterface& iface, u32 width, u32 height) {
-        const auto one = [&](u32 n, u32 i) { const u64 all = u64{call.grid[i]} * iface.compute_block[i]; return all >= n && all < u64{n} + iface.compute_block[i]; };
-        return one(width, 0) && one(height, 1) && call.grid[2] == 1;
+    // Whether a launch has a thread for each texel of a picture, or for each block of 2, 4 or 8 of them (`several`: a program that stores
+    // several texels a thread, as the one that gives Ocarina of Time's film its colours: four, so half as many threads each way).
+    static bool Covers(const ComputeCall& call, const shader::StageInterface& iface, u32 width, u32 height, u32 several = 1) {
+        const auto one = [&](u32 n, u32 i, u32 texels) { const u64 all = u64{call.grid[i]} * iface.compute_block[i] * texels; return all >= n && all < u64{n} + iface.compute_block[i] * texels; };
+        for (u32 x = 1; x <= several && x <= 4; x *= 2)
+            for (u32 y = 1; x * y <= several && y <= 4; y *= 2)
+                if (one(width, 0, x) && one(height, 1, y) && call.grid[2] == 1) return true;
+        return false;
     }
     // The picture that a launch covered whole, for the network that may follow it.
     void NoteWritten(const ComputeCall& call, const shader::StageInterface& iface, Ctx& c) {
@@ -1481,7 +1488,7 @@ private:
             if (k >= call.shader->images.size() || call.shader->images[k].buffer || !ReadTextureHeader(regs_.data(), call.cbufs.data(), call.shader->handle_exprs, c.as, call.shader->images[k].handle, w, why)) continue;
             const TextureHeader h = DecodeTic(w);
             const u32 f = PlainColours(h);
-            if (!f || !Covers(call, iface, h.width, h.height)) continue;
+            if (!f || !Covers(call, iface, h.width, h.height, 8)) continue;
             size_t at = 0; // (its place, if it is there already; else the oldest one's)
             while (at + 1 < written_.size() && written_[at].address != h.address) ++at;
             std::copy_backward(written_.begin(), written_.begin() + static_cast<std::ptrdiff_t>(at), written_.begin() + static_cast<std::ptrdiff_t>(at) + 1);

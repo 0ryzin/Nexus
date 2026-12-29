@@ -175,6 +175,7 @@ private:
     // scheduling
     void Requeue(Thread& t) { t.enqueue_seq = ++seq_; t.turn_ticks = t.turn_instructions = 0; Kick(t); }  // to the back of its priority level
     std::shared_ptr<Thread> Pick(u32 core);
+    void Pin(Thread& t, Process& p, u32 core, u64 ticks); // at the end of a slice of `ticks`
     void Block(Thread& t, WaitKind kind, i64 timeout_ns);
     void Wake(Thread& t, Result r, int index = -1, bool write_result = true);
     void Notify(SyncObject& o);

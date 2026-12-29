@@ -71,6 +71,42 @@ static void meet(void) { // every worker waits for the others (yielding: the hos
     } else while (__atomic_load_n(&barrier_turn, __ATOMIC_ACQUIRE) == turn) svcSleepThread(0);
 }
 
+// ---- a lock that is held for a moment, as nn::os has them ----
+// Who takes it counts up a number in its thread's memory: while that is not 0 the kernel lets no other thread have the core, and
+// notes there that one wants it. Without that, a more urgent thread of the same core waits for ever for one that cannot go on.
+static volatile u32 short_lock, short_done;
+static u32 stuck, short_errors, short_taken;
+static int short_enter(void) {
+    volatile u16* const state = (volatile u16*)((u8*)tls() + 0x100);
+    ++state[0];
+    for (u32 n = 0; __atomic_exchange_n(&short_lock, 1, __ATOMIC_ACQUIRE); ++n) if (n > 30000000) return 0;
+    return 1;
+}
+static void short_leave(void) {
+    volatile u16* const state = (volatile u16*)((u8*)tls() + 0x100);
+    __atomic_store_n(&short_lock, 0, __ATOMIC_RELEASE);
+    if (!--state[0] && state[1]) { svcSynchronizePreemptionState(); if (state[1]) ++short_errors; }
+}
+static void holder(u32 id, u32* rnd) {
+    (void)id;
+    for (u32 i = 0; i < 150; ++i) {
+        if (!short_enter()) { ++stuck; break; }
+        for (u32 k = 0; k < 3000; ++k) random_next(rnd);
+        short_leave();
+        for (u32 k = 0; k < 100; ++k) random_next(rnd);
+    }
+    short_done = 1;
+}
+static void impatient(u32 id, u32* rnd) {
+    (void)id; (void)rnd;
+    while (!short_done && !stuck) {
+        svcSleepThread(50000);
+        if (!short_enter()) { ++stuck; __atomic_store_n(&short_lock, 0, __ATOMIC_RELEASE); break; }
+        ++short_taken;
+        short_leave();
+    }
+}
+
 // ---- 1. exclusives of every size ----
 #define ADDS 20000
 static u64 a64_ __attribute__((aligned(64)));
@@ -340,6 +376,13 @@ void nx_main(Handle self) {
     }
     stop_spinning = 1;
     finish(8);
+
+    // a short lock that is waited for without a call of the kernel, on one core
+    begin(9, holder, 50, 1);
+    begin(10, impatient, 40, 1);
+    finish(9);
+    finish(10);
+    check(!stuck && short_errors == 0 && short_taken > 0, "a thread that asks for it is not switched out inside its short lock", stuck, short_taken);
 
     if (svcSetHeapSize(&heap, 0x200000)) svcBreak(0, 2, 0);
     on_all_cores(mappings);

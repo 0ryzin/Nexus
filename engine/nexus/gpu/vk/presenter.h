@@ -59,6 +59,10 @@ public:
     std::string Present(const GuestFrame& f, WorkLock* lock = nullptr);
     u64 presented() const { return presented_; }
     u64 from_device() const { return from_device_; } // of those, without the CPU
+    // How bright the pictures are that are shown, as far as it is known (of every eighth one, a moment later): the brightest colour of
+    // any of 144 pixels spread over it, 0 to 255; -1 before the first. A game that turns black is noticed by it.
+    int brightest() const { return brightest_; }
+    u64 looked_at() const { return looked_at_; } // which one that was (counted from 1)
     const std::string& filter_problem() const { return filter_problem_; } // why frames are scaled plainly after all
 
 private:
@@ -88,6 +92,11 @@ private:
     VkSemaphore acquired_[kFrames + 1] = {};     // the window's picture is free
     std::vector<VkSemaphore> drawn_;             // it has the frame (one for each of its pictures)
     u64 frame_ = 0, shown_[kFrames] = {};        // the batches of the last frames
+    static constexpr u32 kAcross = 16, kDown = 9;
+    void LookBack();
+    Device::Buffer pixels_{};
+    u64 pixels_batch_ = 0, pixels_frame_ = 0, looked_at_ = 0; // pixels_batch_: 0 while nothing is on its way
+    int brightest_ = -1;
     bool stale_ = false;
     Options options_;
     VkPresentModeKHR mode_ = VK_PRESENT_MODE_FIFO_KHR;

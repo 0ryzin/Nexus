@@ -221,6 +221,17 @@ void ReadAhead() {
         for (std::thread& t : threads) t.join();
         CHECK(!wrong, "a large file read ahead: %d reads differ", wrong.load());
         CHECK(f->ahead() > 1000, "a large file read ahead: %llu reads needed no disk", static_cast<unsigned long long>(f->ahead()));
+        // Reads here and there, also two that follow each other, take no more from the disk than was asked for.
+        const auto g = fs::FileStorage::Open(path.string());
+        const u64 before = fs::FileStorage::stats.bytes;
+        u64 asked = 0;
+        std::vector<u8> piece(65536);
+        std::mt19937 rnd(9);
+        for (u32 k = 0; k < 300; ++k) {
+            const u64 at = rnd() % (g->Size() - 200000);
+            for (u32 n = 0; n <= k % 2; ++n) { CHECK(g->Read(at + n * piece.size(), piece.data(), piece.size()) && !std::memcmp(piece.data(), reinterpret_cast<const u8*>(data.data()) + at + n * piece.size(), piece.size()), "a read here and there"); asked += piece.size(); }
+        }
+        CHECK(fs::FileStorage::stats.bytes - before < asked + asked / 2, "reads here and there took %llu bytes for %llu", static_cast<unsigned long long>(fs::FileStorage::stats.bytes - before), static_cast<unsigned long long>(asked));
         std::vector<u8> b(16);
         CHECK(!f->Read(f->Size() - 8, b.data(), 16) && f->Read(f->Size() - 16, b.data(), 16), "a large file's end");
     }

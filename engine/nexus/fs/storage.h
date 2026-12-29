@@ -4,10 +4,10 @@
 // are read through. Original NEXUS code. Only large files are read ahead, by a thread of their own.
 #pragma once
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <list>
 #include <thread>
-#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -39,6 +39,9 @@ private:
     std::vector<u8> d_;
 };
 
+// What all files together asked of the disk, for the report. ahead, unused: pieces read before they were asked for; never used.
+struct FileStats { std::atomic<u64> reads{0}, bytes{0}, ns{0}, worst_ns{0}, ahead{0}, unused{0}; };
+
 class FileStorage final : public Storage {
 public:
     static std::shared_ptr<FileStorage> Open(const std::string& path); // null if it cannot be opened
@@ -47,25 +50,30 @@ public:
     bool Read(u64 off, void* dst, size_t n) const override;
     static inline u64 ahead_from = u64{64} << 20; // files of this size on: where a game reads piece after piece, the next ones are read already
     u64 ahead() const { std::lock_guard<std::mutex> l(a_); return hits_; } // reads that needed no disk
+    static inline FileStats stats;
 private:
     static constexpr u64 kPiece = u64{1} << 20;
-    static constexpr size_t kPieces = 48, kRuns = 8;
+    static constexpr size_t kPieces = 48, kRuns = 16;
     static constexpr u64 kAhead = 6;
-    struct Piece { u64 at = 0; bool done = false, good = false; std::vector<u8> d; };
+    struct Piece { u64 at = 0; bool done = false, good = false, ahead = false; std::vector<u8> d; };
+    struct Run { u64 end = 0; u32 reads = 0; }; // reads that follow each other: where the last one ended, how many there were
     using PiecePtr = std::shared_ptr<Piece>;
-    bool Direct(std::FILE* f, std::mutex& m, u64 off, void* dst, size_t n) const;
+    bool Direct(u64 off, void* dst, size_t n) const; // from the disk; several at a time
     PiecePtr Get(u64 at, bool& mine) const; // under a_; mine: the caller reads it
-    void Fill(Piece& p, std::FILE* f, std::mutex& m) const;
+    void Fill(Piece& p) const;
     void Ahead();
-    std::FILE* f_ = nullptr;
-    std::FILE* g_ = nullptr; // the thread's own
+#if defined(_WIN32)
+    void* f_ = nullptr; // HANDLE, opened for reads at several places at once
+#else
+    int f_ = -1;
+#endif
     u64 size_ = 0;
-    mutable std::mutex m_, n_;   // f_, g_
+    mutable std::atomic<u32> asked_{0}; // reads of the game that are under way: the thread lets them go first
     mutable std::mutex a_;       // what follows
     mutable std::condition_variable work_, there_;
     mutable std::list<PiecePtr> pieces_; // the last used first
     mutable std::list<PiecePtr> wanted_;
-    mutable std::array<u64, kRuns> runs_{}; // where the last reads ended
+    mutable std::array<Run, kRuns> runs_{};
     mutable u32 next_run_ = 0;
     mutable u64 hits_ = 0;
     bool stop_ = false;

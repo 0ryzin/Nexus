@@ -557,6 +557,18 @@ int main() {
             g = FindGlobalBases(one);
             CHECK(one.Translated() && (nothing ? g.unresolved.empty() && !g.stores_anywhere && g.written == (std::set<std::pair<u32, u32>>{{1, 0x10}}) : g.stores_anywhere), "a pointer or %s: %s", nothing ? "none" : "something else", g.unresolved.c_str());
         }
+        // a pointer that only one way of several sets, with a copy and blocks between: the others never use it
+        auto some = build([&](Asm& a) {
+            a.Bra("J", 0, false);
+            a.Bra("K");
+            a.Label("J"); a.Emit(ldc(2, 1, 0x10)); a.Emit(ldc(3, 1, 0x14));
+            a.Label("K"); a.Emit(ldc(5, 1, 0x40));
+            a.Bra("M", 1, false);
+            a.Emit(ldg(4, 2, 0));
+            a.Label("M"); a.Emit(stg(5, 2, 0));
+        });
+        g = FindGlobalBases(some);
+        CHECK(some.Translated() && g.unresolved.empty() && !g.stores_anywhere && g.bases == (std::set<std::pair<u32, u32>>{{1, 0x10}}), "a pointer set on one way only: %s", g.unresolved.c_str());
         // an address from a special register: unresolved
         auto r = build([&](Asm& a) { a.Emit(ldc(3, 1, 0x14)); a.Emit(Top(0xf0c8) | 2 | (u64{0x21} << 20) | (u64{7} << 16)); a.Emit(ldg(4, 2, 0)); });
         g = FindGlobalBases(r);

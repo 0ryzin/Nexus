@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "common/memory_use.h"
 #include "memory/address_space.h"
+#include "fs/storage.h"
 #include "common/named_thread.h"
 #include "abi/perf_log.h"
 
@@ -127,6 +128,10 @@ void PerfLog::Close() {
     std::fprintf(file_, "made while playing: %llu programs in %.0f ms, %llu pipelines in %.0f ms (the slowest %.0f ms), %llu draws left out meanwhile\nread: %.0f MiB of the game's data, for which its threads waited %.0f ms (the longest %.0f ms)\nRAM: %.0f MiB at the start, %.0f MiB at most; VRAM: %.0f MiB at most\n",
                  static_cast<unsigned long long>(latest_.programs), Ms(latest_.program_ns), static_cast<unsigned long long>(latest_.pipelines), Ms(latest_.pipeline_ns), Ms(latest_.pipeline_worst_ns), static_cast<unsigned long long>(latest_.left_out), static_cast<double>(latest_.read_bytes) / kMiB, Ms(latest_.read_ns), Ms(latest_.read_worst_ns),
                  static_cast<double>(first_memory_) / kMiB, static_cast<double>(most_memory_) / kMiB, static_cast<double>(most_video_) / kMiB);
+    std::fprintf(file_, "the game asked for each of its frames to stay: %llu one refresh, %llu two, %llu three, %llu more\n", held[0], held[1], held[2], held[3]);
+    if (const auto& d = fs::FileStorage::stats; d.reads)
+        std::fprintf(file_, "the disk, since the program began: %llu reads, %.0f MiB, %.2f ms each (the longest %.0f ms); %llu pieces of 1 MiB were read ahead, %llu of them for nothing\n", static_cast<unsigned long long>(d.reads),
+                     static_cast<double>(d.bytes) / kMiB, Ms(d.ns) / static_cast<double>(d.reads), Ms(d.worst_ns), static_cast<unsigned long long>(d.ahead), static_cast<unsigned long long>(d.unused));
     if (!waits.empty()) std::fprintf(file_, "%s\n", waits.c_str());
     if (!all_.empty()) {
         Work::All w = Work::Now();

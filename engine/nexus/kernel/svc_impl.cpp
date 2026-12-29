@@ -132,6 +132,7 @@ struct SvcImpl {
         t->any_core = core < 0;
         if (core < 0) core = (mask >> t->ideal_core) & 1 ? t->ideal_core : 63 - std::countl_zero(mask); // where it is, else the last one allowed
         t->ideal_core = core;
+        t->pinned_core = -1;
         t->affinity_mask = mask;
         k.Kick(*t);
         k.WaitUntilOffCore(*t, ~mask); // (it may be running on one of the new ones by then)
@@ -543,7 +544,14 @@ struct SvcImpl {
         if (P(c).memory->Write(c.X(0), &x, sizeof x) != MemFault::None) return Done(c, result::InvalidPointer);
         return Done(c, result::Success);
     }
-    SvcStatus SynchronizePreemptionState(SvcCall&) { return SvcStatus::Done; } // (a thread that moves to another core keeps nothing there)
+    // The thread is done with the part that must not be switched out (Kernel::Pin): the one that waits for the core gets it.
+    SvcStatus SynchronizePreemptionState(SvcCall& c) {
+        const u16 none = 0;
+        P(c).memory->Write(T(c).tls_address + 0x102, &none, 2);
+        T(c).pinned_core = -1;
+        T(c).pinned_ticks = 0;
+        return SvcStatus::Done;
+    }
 
     // Memory lent by another process (or this one): mapped with the permission it was created with.
     SvcStatus MapTransferMemory(SvcCall& c) {

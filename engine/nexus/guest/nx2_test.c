@@ -359,6 +359,11 @@ int nx_main(Handle main_thread) {
     check(tipcDispatchInOut(&gsv, 429, im, image) == 0xE401, "an image of memory that is not there", 0);
     draws(&gsv, &gpu, &vi, 0);
     film(&gsv, &sync);
+    // the service never answers a session's end: the kernel says that it is closed (the console's film library insists on it)
+    const Handle ending = sync.session;
+    hipcMakeRequestInline(armGetTls(), .type = TipcCommandType_Close);
+    const Result ended = svcSendSyncRequest(ending), again = svcSendSyncRequest(ending);
+    check(ended == 0xF601 && again == 0xF601 && !svcCloseHandle(ending), "a session's end", ended);
     done();
     return 0;
 }

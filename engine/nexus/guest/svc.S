@@ -74,6 +74,7 @@ SVC_PLAIN svcMapTransferMemory, 0x51
 SVC_OUT1  svcCreateCodeMemory, 0x4B, "str w1,"
 SVC_PLAIN svcControlCodeMemory, 0x4C
 SVC_PLAIN svcUnmapTransferMemory, 0x52
+SVC_PLAIN svcSynchronizePreemptionState, 0x36
 SVC_OUT1  svcGetResourceLimitLimitValue, 0x30, "str x1,"
 SVC_OUT1  svcGetResourceLimitCurrentValue, 0x31, "str x1,"
     .global svcGetThreadCoreMask    // (s32* core, u64* mask, Handle)

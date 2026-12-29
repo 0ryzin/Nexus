@@ -2120,6 +2120,7 @@ int main(int argc, char** argv) {
         if (!depth_log2 && !distrust && !routed) { // the report tells what was drawn: black first, white last
             std::string told;
             for (const std::string& l : renderer.scene().Finish()) told += l + "\n";
+            CHECK(told.find("as it should be") != std::string::npos && told.find("on the processor") == std::string::npos, "a table that the card makes rightly is left as it is: %s", told.c_str());
             CHECK(told.find("volume drawn at") != std::string::npos && told.find("32 x 32 x 32") != std::string::npos && told.find("stage 5") != std::string::npos, "what is told of a table: %s", told.c_str());
             if (std::getenv("NEXUS_TEST_SHOW")) std::printf("%s", told.c_str());
         }

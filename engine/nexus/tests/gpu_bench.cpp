@@ -15,6 +15,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 #include "gpu/block_linear.h"
 #include "gpu/gpu.h"
 #include "gpu/vk/renderer.h"
@@ -193,6 +197,9 @@ struct Bench {
 } // namespace
 
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+    if (const char* n = std::getenv("NEXUS_TEST_SLOTS")) for (int k = std::atoi(n); k > 0; --k) TlsAlloc(); // (as in a process with many libraries)
+#endif
     const u32 frames = argc > 1 ? std::atoi(argv[1]) : 30, draws = argc > 2 ? std::atoi(argv[2]) : 300;
     const bool read = argc <= 3 || std::atoi(argv[3]);
     if (draws > 4000) { std::printf("at most 4000 draws\n"); return 2; }

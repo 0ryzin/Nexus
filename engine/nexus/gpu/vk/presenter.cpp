@@ -189,6 +189,7 @@ Presenter::~Presenter() {
     dev_.Flush(why);
     DestroySwapchain();
     filter_.reset();
+    if (pixels_.buffer) dev_.DestroyBuffer(pixels_);
     if (src_) f.vkDestroyImage(dev_.device(), src_, nullptr);
     if (src_memory_) f.vkFreeMemory(dev_.device(), src_memory_, nullptr);
     for (VkSemaphore s : acquired_) if (s) f.vkDestroySemaphore(dev_.device(), s, nullptr);
@@ -243,6 +244,16 @@ void ImageBarrier(const Functions& f, VkCommandBuffer cmd, VkImage image, VkImag
     f.vkCmdPipelineBarrier(cmd, s0, s1, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 } // namespace
+
+void Presenter::LookBack() {
+    if (!pixels_batch_ || dev_.completed() < pixels_batch_) return;
+    const u8* const p = static_cast<const u8*>(pixels_.map);
+    int most = 0;
+    for (u32 k = 0; k < kAcross * kDown * 4; ++k) if (k % 4 != 3) most = std::max<int>(most, p[k]);
+    brightest_ = most;
+    looked_at_ = pixels_frame_;
+    pixels_batch_ = 0;
+}
 
 std::string Presenter::Present(const GuestFrame& frame, WorkLock* lock) {
     struct Released { WorkLock* l; explicit Released(WorkLock* x) : l(x) { if (l) l->Give(); } ~Released() { if (l) l->Take(); } };
@@ -332,7 +343,21 @@ std::string Presenter::Present(const GuestFrame& frame, WorkLock* lock) {
                                             on_device && (frame.transform & 1), on_device && (frame.transform & 2)});
         filtered = filter_problem_.empty();
     }
+    LookBack();
+    const bool look = !pixels_batch_ && presented_ % 8 == 0 && (pixels_.buffer || dev_.CreateBuffer(kAcross * kDown * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, pixels_, why, true));
     const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
+        if (look) {
+            VkBufferImageCopy at[kAcross * kDown]{};
+            for (u32 k = 0; k < kAcross * kDown; ++k) {
+                at[k].bufferOffset = VkDeviceSize{4} * k;
+                at[k].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                at[k].imageOffset = {static_cast<i32>((k % kAcross * 2 + 1) * u64{w} / (2 * kAcross)), static_cast<i32>((k / kAcross * 2 + 1) * u64{h} / (2 * kDown)), 0};
+                at[k].imageExtent = {1, 1, 1};
+            }
+            f.vkCmdCopyImageToBuffer(cmd, src_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pixels_.buffer, kAcross * kDown, at);
+            VkMemoryBarrier m{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+            f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &m, 0, nullptr, 0, nullptr);
+        }
         ImageBarrier(f, cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT); // (after the stage that waits for `acquired`)
         const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
@@ -356,6 +381,7 @@ std::string Presenter::Present(const GuestFrame& frame, WorkLock* lock) {
     }, why) && dev_.Kick(why, {acquired, VK_PIPELINE_STAGE_TRANSFER_BIT, drawn_[index]});
     if (!ok) return "present: " + why;
     shown_[frame_++ % kFrames] = dev_.submitted();
+    if (look) { pixels_batch_ = dev_.submitted(); pixels_frame_ = presented_ + 1; }
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
     pi.pWaitSemaphores = &drawn_[index];

@@ -21,6 +21,9 @@ u32 TexelsApart(const ColorSurface& c, const std::vector<u8>& a, const std::vect
 bool CanRunTable(const DrawCall& d, const ColorSurface& c);
 // Whether every texel of the volume (as it lies in memory) is the same.
 bool Uniform(const ColorSurface& c, const std::vector<u8>& volume);
+// Whether a volume of 10-bit colours can be a table that a game grades its picture with: black to white from one corner to the other,
+// and more red, green and blue along its three sides.
+bool GradesColours(const ColorSurface& c, const std::vector<u8>& volume);
 // Runs the draw into `volume` (as it lies in memory, with what was there before). `told`: what the vertices came to, and a
 // texel, for the report. False: it could not be run (`told` says why).
 bool RunTable(const DrawCall& d, const ColorSurface& c, AddressSpace& as, std::vector<u8>& volume, std::string& told);

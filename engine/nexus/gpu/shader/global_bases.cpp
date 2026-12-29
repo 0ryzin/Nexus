@@ -284,14 +284,18 @@ public:
         if (in.op == Opcode::GetReg) {
             if (auto it = source_.find(v); it != source_.end()) return Describe(it->second, depth);
             std::string s = "R" + std::to_string(in.imm) + " of";
-            const u32 b = block_of_[v];
-            if (depth > 7 || b == ~0u) return s + " ..";
+            if (depth > 7 || block_of_[v] == ~0u) return s + " ..";
+            std::vector<u32> ways = {block_of_[v]}; // back through the blocks that leave it as it is
             u32 told = 0;
-            for (u32 pr : preds_[b]) {
-                const ir::Inst* set = nullptr;
-                for (u32 w : p_.blocks[pr].code) if (p_.insts[w].op == Opcode::SetReg && p_.insts[w].imm == in.imm) set = &p_.insts[w];
-                if (++told > 3) break;
-                s += set ? " {" + Describe(set->args[0], depth + 1) + "}" : " {an earlier block}";
+            for (size_t k = 0; k < ways.size() && k < 200; ++k) {
+                if (!ways[k] || preds_[ways[k]].empty()) { s += " {never set}"; continue; }
+                for (u32 pr : preds_[ways[k]]) {
+                    const ir::Inst* set = nullptr;
+                    for (u32 w : p_.blocks[pr].code) if (p_.insts[w].op == Opcode::SetReg && p_.insts[w].imm == in.imm) set = &p_.insts[w];
+                    if (!set) { if (std::find(ways.begin(), ways.end(), pr) == ways.end()) ways.push_back(pr); continue; }
+                    if (++told > 4) return s + " ..";
+                    s += " {" + Describe(set->args[0], depth + 1) + "}";
+                }
             }
             return s;
         }
@@ -306,13 +310,14 @@ public:
 private:
     u32 guard_ = ~0u; // Address: the condition of the access
     // The registers' values as they come into a block: what every way into it left there.
-    template <typename F> bool Entering(u32 block, u32 reg, std::set<u32>& seen, F&& each) {
-        if (!block || preds_[block].empty()) return false;
+    // `unset`: what a way is that comes from the program's start without setting it.
+    template <typename F> bool Entering(u32 block, u32 reg, std::set<u32>& seen, F&& each, bool unset = false) {
+        if (!block || preds_[block].empty()) return unset;
         if (!seen.insert(block << 9 | reg).second) return true; // (round a loop: as the ways that come from outside it)
         for (u32 pr : preds_[block]) {
             u32 set = ~0u;
             for (u32 w : p_.blocks[pr].code) if (p_.insts[w].op == Opcode::SetReg && p_.insts[w].imm == reg) set = p_.insts[w].args[0];
-            if (set != ~0u ? !each(set) : !Entering(pr, reg, seen, each)) return false;
+            if (set != ~0u ? !each(set) : !Entering(pr, reg, seen, each, unset)) return false;
         }
         return true;
     }
@@ -328,7 +333,7 @@ private:
         case Opcode::Select: if (const int k = Known(in.args[0]); k) on(k > 0 ? 1 : 2); else { on(1); on(2); } break;
         case Opcode::GetReg:
             if (auto it = source_.find(v); it != source_.end()) Words(it->second, out, seen, depth + 1);
-            else if (in.imm < ir::kRegisters && block_of_[v] != ~0u) Entering(block_of_[v], in.imm, seen, [&](u32 w) { Words(w, out, seen, depth + 1); return true; });
+            else if (in.imm < ir::kRegisters && block_of_[v] != ~0u) Entering(block_of_[v], in.imm, seen, [&](u32 w) { Words(w, out, seen, depth + 1); return true; }, true);
             break;
         default: break;
         }
@@ -365,7 +370,7 @@ private:
         case Opcode::Select: { const int k = Known(in.args[0]); return k ? on(k > 0 ? 1 : 2) : way(in.args[1]) && way(in.args[2]); }
         case Opcode::GetReg:
             if (auto it = source_.find(v); it != source_.end()) return AddsOne(it->second, words, seen, depth + 1);
-            return in.imm < ir::kRegisters && block_of_[v] != ~0u && Entering(block_of_[v], in.imm, seen, way);
+            return in.imm < ir::kRegisters && block_of_[v] != ~0u && Entering(block_of_[v], in.imm, seen, way, true); // (never set on some way: no access there uses it)
         default: return false;
         }
     }

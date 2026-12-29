@@ -124,6 +124,8 @@ private:
     PerfLog perf_;
     u64 scene_from_ = 0; // the frame after which one is described
     u32 scenes_ = 0;
+    // A picture that turns black in the middle of a game is told; the first times that it does although much is drawn, it is described.
+    struct Dark { u64 looked = 0, draws = 0, frames = 0; u32 bright = 0, dark = 0, told = 0; bool is = false, seen = false; std::string why; clock::time_point since{}; } dark_;
     std::atomic<u64> perf_draws_{0};
     std::function<PerfLog::Counters()> perf_now_;
     clock::time_point perf_asked_{};

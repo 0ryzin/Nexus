@@ -453,29 +453,36 @@ int main() {
         r.Put(kTicPool + 6 * 32, tic_tsc::BlockLinear(8, 2, big, w * 2, h * 2, 1, 1).w, 32);
         r.Put(kTicPool + 7 * 32, tic_tsc::BlockLinear(9, 2, large ? kGpu + 0x50000 : kTexture + 0x2000, w, h, 1, 1).w, 32); // a picture beside it, of another format, written after it
         r.Inc(1, 0x1574, {u32(kTicPool >> 32), u32(kTicPool), 8});
-        for (const u32 step : {0u, 1u, 2u}) {
-            const bool network = step == 2, beside = step == 1;
+        const auto launch = [&](u32 step, u32 blue) {
+            const bool network = step == 2, beside = step == 1, quads = large && step == 0; // (four texels a thread, as Ocarina of Time's)
             a::Asm cs;
             cs << a::Raw(0x919).F(16, 8, 0).F(72, 8, 0x21).F(81, 3, 7) << a::Raw(0x919).F(16, 8, 1).F(72, 8, 0x22).F(81, 3, 7);
             if (large) // and which block it is
                 cs << a::Raw(0x919).F(16, 8, 8).F(72, 8, 0x25).F(81, 3, 7) << a::Raw(0x919).F(16, 8, 9).F(72, 8, 0x26).F(81, 3, 7)
-                   << a::Shf(8, a::r(8), a::imm(5), a::r(a::RZ), 3, false, false) << a::Shf(9, a::r(9), a::imm(4), a::r(a::RZ), 3, false, false)
-                   << a::Lop3(0, a::r(0), a::r(8), a::imm(0), 0xFE) << a::Lop3(1, a::r(1), a::r(9), a::imm(0), 0xFE);
-            cs << a::Shf(4, a::r(1), a::imm(8), a::r(a::RZ), 3, false, false) << a::Lop3(4, a::r(4), a::r(0), a::imm(0xAB0000), 0xFE) << a::Mov(6, a::cb(0, 0x10));
-            if (network) cs << a::Raw(0x83B);
-            cs << a::Raw(0x99E).F(24, 8, 0).F(32, 8, 4).F(61, 3, 3).F(64, 8, 6).F(73, 3, 4) << a::Exit();
-            const u64 at = kPrograms + 0x2000 + 0x400 * step, qmd = kQmd + 0x100 * step, cb = kCbuf + 0x200 + 0x100 * step;
+                   << a::Shf(8, a::r(8), a::imm(5), a::r(a::RZ), 3, false, false) << a::Shf(9, a::r(9), a::imm(4), a::r(a::RZ), 3, false, false);
+            if (quads) cs << a::Shf(0, a::r(0), a::imm(1), a::r(a::RZ), 3, false, false) << a::Shf(1, a::r(1), a::imm(1), a::r(a::RZ), 3, false, false); // (without the block's place: that is below)
+            if (large) cs << a::Lop3(0, a::r(0), a::r(8), a::imm(0), 0xFE) << a::Lop3(1, a::r(1), a::r(9), a::imm(0), 0xFE);
+            for (u32 texel = 0; texel < (quads ? 4 : 1); ++texel) {
+                cs << a::Lop3(12, a::r(0), a::imm(texel & 1), a::r(a::RZ), 0xFE) << a::Lop3(13, a::r(1), a::imm(texel >> 1), a::r(a::RZ), 0xFE)
+                   << a::Shf(4, a::r(13), a::imm(8), a::r(a::RZ), 3, false, false) << a::Lop3(4, a::r(4), a::r(12), a::cb(0, 0x14), 0xFE) << a::Mov(6, a::cb(0, 0x10));
+                if (network) cs << a::Raw(0x83B);
+                cs << a::Raw(0x99E).F(24, 8, 12).F(32, 8, 4).F(61, 3, 3).F(64, 8, 6).F(73, 3, 4);
+            }
+            cs << a::Exit();
+            const u64 at = kPrograms + 0x2000 + 0x800 * step, qmd = kQmd + 0x100 * step, cb = kCbuf + 0x200 + 0x100 * step;
             r.Program(at, nullptr, cs);
             u32 q[64] = {};
             const auto set = [&](u32 hi, u32 lo, u64 v) { for (u32 k = lo; k <= hi; ++k) if (v >> (k - lo) & 1) q[k / 32] |= 1u << (k % 32); };
             set(583, 580, 3); set(1567, 1536, u32(at)); set(1584, 1568, at >> 32);
-            set(415, 384, (network ? 2 : 1) * (large ? 4 : 1)); set(431, 416, (network ? 2 : 1) * (large ? 4 : 1)); set(463, 448, 1); set(607, 592, 32); set(623, 608, 16); set(639, 624, 1);
+            set(415, 384, (network ? 2 : 1) * (large ? 4 : 1)); set(431, 416, (network ? 2 : 1) * (large ? 4 : 1)); set(463, 448, 1); set(607, 592, quads ? 16 : 32); set(623, 608, quads ? 8 : 16); set(639, 624, 1);
             set(640, 640, 1); set(1055, 1024, u32(cb)); set(1072, 1056, cb >> 32); set(1087, 1075, 0x10);
             const u32 handle = network ? 6 : beside ? 7 : 5;
-            r.Put(cb + 0x10, &handle, 4);
+            const u32 words[2] = {handle, blue << 16};
+            r.Put(cb + 0x10, words, 8);
             r.Put(qmd, q, 256);
             r.Inc(1, 0x2B4, {u32(qmd >> 8)}); r.Inc(1, 0x2BC, {3});
-        }
+        };
+        for (const u32 step : {0u, 1u, 2u}) launch(step, 0xAB);
         const u64 blits = renderer.blits();
         CHECK(r.Submit(gap), "a film's network: %s", gap.c_str());
         CHECK(!large || renderer.blits() == blits + 1, "a film's network: a large film is stretched on the graphics card");
@@ -489,6 +496,37 @@ int main() {
         bool said = false;
         for (const std::string& t : told) said |= t.find("the film is stretched") != std::string::npos;
         CHECK(said, "a film's network is told (%zu: %s)", told.size(), told.empty() ? "" : told.back().c_str());
+        // The film's next pictures, each shown by a draw that samples the large one, with nothing read back in between.
+        if (large) {
+            r.Setup(colours);
+            const auto tsc = tic_tsc::Sampler(1, 1, 1);
+            r.Put(kTscPool + 2 * 32, tsc.w, 32);
+            r.Inc(0, 0x155C, {u32(kTscPool >> 32), u32(kTscPool), 7});
+            r.Inc(0, 0x1574, {u32(kTicPool >> 32), u32(kTicPool), 7});
+            shader_programs::Header ph = PixelHeader();
+            a::Asm ps;
+            ps << a::Ipa(0, 0x84) << a::Ipa(1, 0x88) << a::Fmul(0, a::r(0), a::f(2.0f)) << a::Fmul(1, a::r(1), a::f(2.0f))
+               << Uldc(6, 24, 0x30, false) << a::Raw(0xF60).F(16, 8, 4).F(24, 8, 0).F(32, 8, 1).F(40, 6, 6).F(61, 3, 1).F(64, 8, 6).F(72, 4, 0xF).F(81, 3, 7)
+               << a::Mov(0, a::r(4)) << a::Mov(1, a::r(5)) << a::Mov(2, a::r(6)) << a::Mov(3, a::r(7)) << a::Exit();
+            r.Program(kPrograms + 0x1000, &ph, ps);
+            r.Root(0, 0x30, {6u | 2u << 20});
+            // (as in Ocarina of Time: the large picture is shown for a while before there is a film, and the film's place is known to be empty)
+            const std::vector<u32> nothing(w * h * 4);
+            r.Put(big, nothing.data(), nothing.size() * 4);
+            r.Put(film, nothing.data(), nothing.size());
+            r.Draw();
+            CHECK(r.Submit(gap) && !(r.R32(kTarget) & 0xFFFFFF), "no film yet: %s, %08x", gap.c_str(), r.R32(kTarget));
+            for (u32 picture = 1; picture <= 4; ++picture) {
+                launch(0, picture * 0x20);
+                launch(1, 0x11);
+                launch(2, 0);
+                r.Draw();
+                CHECK(r.Submit(gap), "a film's picture %u: %s", picture, gap.c_str());
+                if (picture & 1) continue; // (two pictures without a look at the first)
+                const u32 v = r.R32(kTarget + (kH / 2 * kW + kW / 2) * 4);
+                CHECK((v >> 16 & 0xFF) == picture * 0x20 && std::abs(static_cast<int>(v & 0xFF) - 64) <= 2, "a film's picture %u is shown as %08x", picture, v);
+            }
+        }
     }
     { // 5: an entry that ends inside a method's data, a call of another list, then the rest of the data
         Rig r(&renderer);

@@ -67,6 +67,7 @@ Result svcGetThreadContext3(void* context, Handle h); // 0x320 bytes
 Result svcCreateCodeMemory(Handle* out, uptr addr, uptr size);
 Result svcControlCodeMemory(Handle h, u32 op, uptr addr, uptr size, u32 perm);
 Result svcMapTransferMemory(Handle h, uptr addr, uptr size, u32 perm);
+Result svcSynchronizePreemptionState(void);
 Result svcUnmapTransferMemory(Handle h, uptr addr, uptr size);
 Result svcSendSyncRequestWithUserBuffer(void* buffer, uptr size, Handle session);
 

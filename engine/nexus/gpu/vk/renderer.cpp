@@ -761,6 +761,14 @@ std::string VulkanRenderer::MendTable(const DrawCall& d, const SurfaceSet& surf,
     std::vector<u8> volume(c.bl.size());
     if (!as.Read(c.address, volume.data(), volume.size())) return {};
     if (!colours && !Uniform(c, volume)) { table_right_[program] = true; return {}; }
+    // The card's own is good: nothing is worked out, for this one and the next ones. (Those of Final Fantasy Resonance were replaced by one
+    // that changes no colours for as long as the processor could not work them out itself: each time its colours moved from
+    // one place's to the next one's, which took a wait for the card and 10 ms, and the look of the place was lost.)
+    if (colours && !distrust_tables && GradesColours(c, volume)) {
+        table_right_[program] = true;
+        scene_.Keep("a table at 0x" + Hex(static_cast<u32>(c.address >> 32)) + "_" + Hex(static_cast<u32>(c.address)) + ": as it should be");
+        return {};
+    }
     if (table_right_.size() < 256) table_right_[program] = false;
     u64 key = program ^ (u64{c.width} << 16 | u64{c.nv_format} << 8 | c.bl.block_height_log2 << 4 | c.bl.block_depth_log2) * 0x9E3779B97F4A7C15ull;
     for (u32 j : {1u, 4u}) key = (key ^ (d.stages[j].enabled ? d.stages[j].program_address : 0)) * 0x100000001B3ull;
@@ -1846,7 +1854,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
 
     // ---- counters: queries around the draw ----
     // A draw that the scene's report explains: how many samples it covers on the card, besides what the processor makes of it.
-    const bool explain = scene_.on() && !feedback_on && explained_.size() < 60 && explained_.insert(d.stages[1].program_address * 31 + d.stages[5].program_address).second;
+    const bool explain = scene_.on() && !feedback_on && explained_.size() < (d.vertex_count <= 6 && d.instance_count <= 1 ? 120u : 60u) && explained_.insert(d.stages[1].program_address * 31 + d.stages[5].program_address).second;
     if (explain && !dev_.Flush(why)) return fail(why); // (what came before is counted, and not for this one)
     const u64 samples_before = counters_.samples();
     Counters::Queries queries;

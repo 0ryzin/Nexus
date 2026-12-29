@@ -570,6 +570,7 @@ void Session::Run() {
             std::lock_guard<std::mutex> l(m_);
             frame_times_.push_back(std::chrono::duration<float, std::milli>(now - last_frame_).count());
             perf_.Frame(std::chrono::duration<double, std::milli>(now - last_frame_).count());
+            ++perf_.held[std::clamp(f.swap_interval, 1u, 4u) - 1];
             if (frame_times_.size() > kFrameTimes) frame_times_.pop_front();
         }
         { std::lock_guard<std::mutex> l(m_); last_frame_ = now; }
@@ -579,11 +580,37 @@ void Session::Run() {
         if (scene_from_ && frames_ >= scene_from_ + 2) {
             scene_from_ = 0;
             std::ofstream f2(P(ReportPath(".scene.txt")), (scenes_++ ? std::ios::app : std::ios::trunc) | std::ios::binary);
-            f2 << "== frame " << frames_.load() << ", " << std::chrono::duration_cast<std::chrono::seconds>(now - ready_at_).count() << " s\n";
+            f2 << "== frame " << frames_.load() << ", " << std::chrono::duration_cast<std::chrono::seconds>(now - ready_at_).count() << " s" << std::exchange(dark_.why, {}) << "\n";
             for (const std::string& s : renderer->scene().Finish()) f2 << s << "\n";
         } else if (static constexpr int kAt[] = {15, 30, 45, 60, 75, 90, 105, 120, 140, 160, 200, 260}; req_.describe && !scene_from_ && scenes_ < 12 && now - ready_at_ > std::chrono::seconds(kAt[scenes_])) {
             scene_from_ = frames_;
             renderer->scene().Start();
+        }
+        if (presenter->looked_at() != dark_.looked) {
+            dark_.looked = presenter->looked_at();
+            const bool black = presenter->brightest() >= 0 && presenter->brightest() <= 6;
+            dark_.dark = black ? dark_.dark + 1 : 0;
+            dark_.bright = black ? dark_.bright : std::min(dark_.bright + 1, 1000u);
+            const u64 drawn = renderer->draws(), a_frame = frames_ > dark_.frames ? (drawn - dark_.draws) / (frames_ - dark_.frames) : 0;
+            dark_.draws = drawn;
+            dark_.frames = frames_;
+            if (black && !dark_.is && dark_.dark == 2 && dark_.bright >= 4) { // (after 32 pictures that were not; twice in a row)
+                dark_.is = true;
+                dark_.seen = false;
+                dark_.since = now;
+                trail_.Add("picture: black, " + std::to_string(a_frame) + " draws each");
+            }
+            if (black && dark_.is && !dark_.seen && a_frame >= 150 && dark_.told < 4 && !scene_from_) { // (few: a game that loads)
+                dark_.seen = true;
+                ++dark_.told;
+                dark_.why = ", after the picture turned black";
+                scene_from_ = frames_;
+                renderer->scene().Start();
+            } else if (!black && dark_.is) {
+                dark_.is = false;
+                dark_.bright = 1;
+                trail_.Add("picture: not black any more, after " + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(now - dark_.since).count()) + " ms");
+            }
         }
         pipelines_ = renderer->pipelines();
         perf_draws_ = renderer->draws() + renderer->dispatches();

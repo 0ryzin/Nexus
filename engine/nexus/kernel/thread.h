@@ -48,6 +48,8 @@ public:
     bool any_core = false;   // the guest named no ideal core (-1): `ideal_core` is one that NEXUS took
     u64 affinity_mask = 1;
     bool paused = false;     // svcSetThreadActivity: not scheduled until resumed
+    i32 pinned_core = -1;    // in a part of the program that must not be switched out: the only one that runs there (Kernel::Pin)
+    u64 pinned_ticks = 0;    // for how long
     i32 on_core = -1;        // with a host thread per core: the one whose generated code has the registers now
     u64 cpu_ticks = 0;         // of the processor, in all (with a host thread per core)
     u64 turn_instructions = 0; // the same, in the deterministic scheduler

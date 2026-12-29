@@ -270,12 +270,30 @@ Handle Kernel::AddSessionHandle(Process& p, std::shared_ptr<ServiceObject> s, st
 
 // ---- scheduling ----
 
+// A program that takes a lock for a moment counts up the u16 at 0x100 of its thread's memory first: until it counts it down again no
+// other thread has this core. If one would have had it, the kernel sets the u16 at 0x102, and the program calls
+// SynchronizePreemptionState when it is done. (Facts: the layout of the thread-local region, Atmosphere's documentation and
+// switchbrew. Ocarina of Time hung in its first seconds without it: a thread was switched out inside such a lock, and a more urgent
+// one of the same core waited for the lock for ever.)
+void Kernel::Pin(Thread& t, Process& p, u32 core, u64 ticks) {
+    u16 count = 0;
+    if (p.memory->Read(t.tls_address + 0x100, &count, 2) != MemFault::None || !count) { t.pinned_core = -1; t.pinned_ticks = 0; return; }
+    // (such parts take microseconds; old homebrew keeps other things there, and no thread has a core for itself for that)
+    t.pinned_ticks += ticks;
+    if (t.pinned_ticks > 19'200'000) { t.pinned_core = -1; return; }
+    if (t.pinned_core >= 0) return;
+    t.pinned_core = static_cast<i32>(core);
+    const u16 wanted = 1;
+    p.memory->Write(t.tls_address + 0x102, &wanted, 2);
+}
+
 std::shared_ptr<Thread> Kernel::Pick(u32 core) {
     std::shared_ptr<Thread> best;
     for (auto& p : processes_) {
         if (p->state != ProcessState::Running) continue;
         for (auto& t : p->threads) {
             if (t->state != ThreadState::Runnable || t->paused || t->ideal_core != static_cast<i32>(core)) continue;
+            if (t->pinned_core == static_cast<i32>(core)) return t;
             if (!best || t->priority < best->priority ||
                 (t->priority == best->priority && t->enqueue_seq < best->enqueue_seq))
                 best = t;
@@ -780,6 +798,7 @@ RunResult Kernel::Run(u64 max_instructions) {
             t->cpu_cycles += n;
             busy_cycles_[core] += n;
             t->turn_instructions += n;
+            if (e.event == GuestEvent::SliceEnd) Pin(*t, *p, core, n * 8 / 425);
             HandleExit(t, *p, e, core);
             // (a thread that calls the kernel all the time never comes to the end of a slice)
             if (t->state == ThreadState::Runnable && t->turn_instructions >= opt_.slice_instructions) Requeue(*t);
