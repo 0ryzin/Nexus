@@ -120,7 +120,14 @@ private:
     void AfterInPlace(const GlobalWindows& gw, const AddressSpace& as);
     bool batch_in_place_ = false; // recorded work that is not done uses guest memory in place (global memory)
     // Where: an engine's own access has to wait for that work only when they touch the same bytes and one writes.
-    struct InPlaceUse { AddressSpace::Place at; bool write = false; u64 batch = 0; u64 program = 0; }; // (no place: anywhere)
+    struct InPlaceUse { // (no place: anywhere)
+        AddressSpace::Place at;
+        bool write = false;
+        u64 batch = 0; // the last one that uses it
+        u64 program = 0;
+        u64 written = 0; // the last one that writes it: who only reads need not wait for those that read it after that
+        u64 Until(bool writes_only) const { return writes_only ? written : batch; }
+    };
     // Vertices and constants that work before this operation, not known to have ended, writes in place: they are read in place as
     // well, instead of waiting for that work to copy them. False: the usual way.
     bool ReadInPlace(AddressSpace& as, u64 address, u64 size, VkBuffer& buffer, VkDeviceSize& offset);
@@ -150,7 +157,7 @@ private:
         ~Reading() { r.reading_ = kCommands; }
     };
     mutable std::mutex waited_lock_;
-    struct Waited { u64 times = 0, ns = 0; };
+    struct Waited { u64 times = 0, ns = 0; std::string first; };
     std::map<std::tuple<std::string, u64, bool>, Waited> waited_for_; // what was read, the program that wrote, whether anywhere
     Waited* waited_last_ = nullptr;
     // Programs whose results the processor looks at: they go on their way at once, so that it waits for less.

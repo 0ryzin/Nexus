@@ -461,22 +461,22 @@ void VulkanRenderer::InPlaceUses::Forget(u64 done) { // what batches that have e
 void VulkanRenderer::NoteInPlace(const AddressSpace::Place& at, bool write) {
     const u64 batch = dev_.batches() + 1;
     uses_.Forget(dev_.completed());
-    if (!at) { uses_.anywhere[write] = {{}, write, batch, program_}; return; }
+    if (!at) { uses_.anywhere[write] = {{}, write, batch, program_, write ? batch : 0}; return; }
     const auto [it, fresh] = uses_.by_place.try_emplace(InPlaceUses::Key(at), uses_.list.size());
     if (!fresh) { // (draws that follow each other use much the same)
         InPlaceUse& u = uses_.list[it->second];
         u.batch = batch;
-        if (write) { if (!u.write) { u.write = true; uses_.writes.Add(at.lo, at.hi); } u.program = program_; }
+        if (write) { if (!u.write) { u.write = true; uses_.writes.Add(at.lo, at.hi); } u.program = program_; u.written = batch; }
         return;
     }
-    uses_.list.push_back({at, write, batch, program_});
+    uses_.list.push_back({at, write, batch, program_, write ? batch : 0});
     uses_.Print(uses_.list.back(), true);
 }
 const VulkanRenderer::InPlaceUse* VulkanRenderer::InPlaceUses::Over(const AddressSpace::Place& at, bool writes_only, u64 done) const {
     for (const bool w : {true, false}) if ((w || !writes_only) && anywhere[w].batch > done) return &anywhere[w];
     if (list.empty()) return nullptr;
     if (at && !(writes_only ? writes : all).Maybe(at.lo, at.hi)) return nullptr;
-    for (const InPlaceUse& u : list) if (u.batch > done && (u.write || !writes_only) && (!at || u.at.Overlaps(at))) return &u;
+    for (const InPlaceUse& u : list) if (u.Until(writes_only) > done && (!at || u.at.Overlaps(at))) return &u;
     return nullptr;
 }
 bool VulkanRenderer::ReadInPlace(AddressSpace& as, u64 address, u64 size, VkBuffer& buffer, VkDeviceSize& offset) {
@@ -504,7 +504,7 @@ std::string VulkanRenderer::WaitedMostFor() const {
     for (const auto& [why, n] : waited_for_) {
         char b[160];
         std::snprintf(b, sizeof b, "%llu (%.0f ms) to read %s after program 0x%llx%s", static_cast<unsigned long long>(n.times), static_cast<double>(n.ns) / 1e6, std::get<0>(why).c_str(), static_cast<unsigned long long>(std::get<1>(why)), std::get<2>(why) ? " (it can write anywhere)" : "");
-        most.emplace_back(n.ns, b);
+        most.emplace_back(n.ns, b + n.first);
     }
     std::sort(most.rbegin(), most.rend());
     std::string s;
@@ -519,7 +519,16 @@ bool VulkanRenderer::InTheWay(const AddressSpace& as, u64 gpu_addr, u64 size, Ki
         std::lock_guard<std::mutex> g(waited_lock_);
         const char* const what = reading_ == kCommands && as.reading ? as.reading : reading_;
         waited_last_ = nullptr;
-        if (const std::tuple key{std::string(what), u->program, !u->at}; waited_for_.size() < 256 || waited_for_.count(key)) ++(waited_last_ = &waited_for_[key])->times;
+        if (const std::tuple key{std::string(what), u->program, !u->at}; waited_for_.size() < 256 || waited_for_.count(key)) {
+            waited_last_ = &waited_for_[key];
+            if (!waited_last_->times++) {
+                char b[160];
+                const AddressSpace::Place at = as.Resolve(gpu_addr, size);
+                std::snprintf(b, sizeof b, "; the first: %llu bytes at 0x%llx, %lld bytes into %llu that it writes", static_cast<unsigned long long>(size), static_cast<unsigned long long>(gpu_addr),
+                              at && u->at ? static_cast<long long>(at.lo - u->at.lo) : -1, static_cast<unsigned long long>(u->at.hi - u->at.lo));
+                waited_last_->first = b;
+            }
+        }
     }
     return u != nullptr;
 }
@@ -816,7 +825,7 @@ bool VulkanRenderer::BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size, Kind
         while (ok) {
             const InPlaceUse* const u = uses_.Over(at, kind == Kind::Read, dev_.completed());
             if (!u) break;
-            const u64 batch = u->batch;
+            const u64 batch = u->Until(kind == Kind::Read);
             if (!Overlapped() || dev_.results_wanted()) { ok = FlushBatch(flush_error_); break; }
             ok = (batch <= dev_.batches() || dev_.Kick(flush_error_)) && dev_.WaitFor(batch, flush_error_);
         }
