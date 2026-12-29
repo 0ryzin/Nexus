@@ -143,6 +143,7 @@ MemoryBlock::Track& MemoryBlock::MakeTrack() {
         t->written = std::make_unique<std::atomic<u64>[]>(n);
         t->held = std::make_unique<std::atomic<u32>[]>(n);
         t->groups = std::make_unique<std::atomic<u64>[]>((n >> Track::kGroupShift) + 1);
+        t->open = std::make_unique<std::atomic<u8>[]>((n >> Track::kGroupShift) + 1);
         owned_track_ = std::move(t);
         track_.store(owned_track_.get(), std::memory_order_release);
     }
@@ -337,7 +338,7 @@ Result AddressSpace::Unmap(u64 addr, u64 size) {
     }
     MapsChanged(addr, size);
     lk.unlock();
-    Settle();
+    Settle(addr, size);
     NotifyWrite(addr, size); // the range's contents changed (for observers such as a code cache)
     return Result::Ok;
 }
@@ -354,7 +355,7 @@ Result AddressSpace::Protect(u64 addr, u64 size, u8 perm) {
     for (u64 i = 0; i < count; ++i) Lookup(first + i)->perm = perm & 7;
     Changed(first, count);
     lk.unlock();
-    Settle();
+    Settle(addr, size);
     NotifyWrite(addr, size); // permissions changed: translated code from this range must be re-checked
     return Result::Ok;
 }
@@ -490,6 +491,7 @@ bool AddressSpace::Watch(u64 addr, u64 size) {
     std::shared_lock<RwLock> lk(lock_);
     if (!RangeOk(addr, size)) return false;
     bool started = false;
+    AccessChange ended{AccessChange::HostWrites, 0, {}};
     for (u64 pn = addr >> kPageShift; pn <= (addr + size - 1) >> kPageShift; ++pn) {
         const Page* p = Lookup(pn);
         if (!p || !p->block) { all = false; break; }
@@ -500,8 +502,16 @@ bool AddressSpace::Watch(u64 addr, u64 size) {
         t.Note(page);
         t.watched[page].store(1);
         started = true;
+        const u64 group = page >> MemoryBlock::Track::kGroupShift;
+        if (t.open[group].load() && (pn == (addr + size - 1) >> kPageShift || (page + 1) >> MemoryBlock::Track::kGroupShift != group)) { // (its last page of ours)
+            t.open[group].store(0);
+            const u64 from = group << MemoryBlock::Track::kGroupShift, end = std::min(from + (u64{1} << MemoryBlock::Track::kGroupShift), p->block->size() >> kPageShift);
+            for (u64 k = from; k < end; ++k) if (!t.watched[k].load()) { t.open[group].store(1); break; }
+        }
+        const u64 host = reinterpret_cast<u64>(p->block->data() + p->offset);
+        if (ended.what != AccessChange::Everything) ended.Add(host, host + kPageSize);
     }
-    if (started) epoch = GuestAccessEpoch().fetch_add(1) + 1;
+    if (started) epoch = AccessChanges::Raise(ended);
     }
     if (epoch) GuestCore::WaitForAll(epoch);
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -523,7 +533,7 @@ bool AddressSpace::Unwritten(u64 addr, u64 size, u64 serial) const {
             if (!t) return false;
             const u64 page = p.offset >> kPageShift;
             constexpr u64 kGroup = u64{1} << MemoryBlock::Track::kGroupShift;
-            if (run && t->groups[page / kGroup].load() <= serial) { // nothing happened in all of them: those of ours are still watched
+            if (run && !t->open[page / kGroup].load() && t->groups[page / kGroup].load() <= serial) { // nothing happened in all of them: those of ours are still watched
                 pn += std::min(kGroup - page % kGroup, end - pn + 1);
                 continue;
             }
@@ -537,7 +547,7 @@ bool AddressSpace::Unwritten(u64 addr, u64 size, u64 serial) const {
 bool AddressSpace::Hold(u64 addr, u64 size, DeviceHolder& holder, std::vector<HeldRange>& out) {
     u64 epoch = 0;
     {
-    std::shared_lock<RwLock> lk(lock_);
+    std::unique_lock<RwLock> lk(lock_); // (alone: an access that has just seen the page free finishes first)
     if (!RangeOk(addr, size)) return false;
     const u64 last = (addr + size - 1) >> kPageShift;
     for (u64 pn = addr >> kPageShift; pn <= last; ++pn) {
@@ -550,6 +560,7 @@ bool AddressSpace::Hold(u64 addr, u64 size, DeviceHolder& holder, std::vector<He
             t.holder.store(&holder);
         }
     }
+    AccessChange ended{AccessChange::HostAll, 0, {}};
     for (u64 pn = addr >> kPageShift; pn <= last;) { // a run of consecutive pages of one block at a time
         const Page* p0 = Lookup(pn);
         u64 n = 1;
@@ -561,6 +572,8 @@ bool AddressSpace::Hold(u64 addr, u64 size, DeviceHolder& holder, std::vector<He
         const u64 first = p0->offset >> kPageShift;
         for (u64 k = 0; k < n; ++k) t.held[first + k].fetch_add(1);
         t.holds.fetch_add(n);
+        const u64 host = reinterpret_cast<u64>(p0->block->data() + p0->offset);
+        if (ended.what != AccessChange::Everything) ended.Add(host, host + (n << kPageShift));
         out.push_back({p0->block->data() + p0->offset, n << kPageShift, std::shared_ptr<void>(p0->block.get(), [block = p0->block, first, n](void*) {
             MemoryBlock::Track& bt = *block->track();
             for (u64 k = 0; k < n; ++k) bt.held[first + k].fetch_sub(1);
@@ -568,7 +581,7 @@ bool AddressSpace::Hold(u64 addr, u64 size, DeviceHolder& holder, std::vector<He
         })});
         pn += n;
     }
-    epoch = GuestAccessEpoch().fetch_add(1) + 1;
+    epoch = AccessChanges::Raise(ended);
     }
     GuestCore::WaitForAll(epoch);
     return true;

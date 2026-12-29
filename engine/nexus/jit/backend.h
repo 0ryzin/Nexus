@@ -59,7 +59,7 @@ struct FastEntry {
     const void* code = nullptr;
 };
 constexpr unsigned kFastEntries = 4096;
-constexpr unsigned kTlbEntries = 256;
+constexpr unsigned kTlbBits = 13, kTlbEntries = 1u << kTlbBits; // 32 MiB of pages (with 256 of them, a game that used more than 1 MiB was in the helpers most of the time)
 
 struct JitContext {
     void* owner = nullptr;      // the Jit

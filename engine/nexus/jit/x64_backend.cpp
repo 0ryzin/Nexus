@@ -40,7 +40,7 @@ static_assert(offsetof(State, z) == kNzcvOff + 1 && offsetof(State, c) == kNzcvO
 constexpr i32 kCurPc = offsetof(JitContext, cur_pc), kStop = offsetof(JitContext, stop), kCurInst = offsetof(JitContext, cur_inst), kCodeWritten = offsetof(JitContext, code_written);
 constexpr i32 kLeft = offsetof(JitContext, left), kLeave = offsetof(JitContext, leave), kFast = offsetof(JitContext, fast);
 constexpr i32 kTlbRead = offsetof(JitContext, tlb_read), kTlbWrite = offsetof(JitContext, tlb_write);
-static_assert(sizeof(TlbEntry) == 16 && offsetof(TlbEntry, offset) == 8 && kTlbEntries == 256 && sizeof(FastEntry) == 16 && offsetof(FastEntry, code) == 8);
+static_assert(sizeof(TlbEntry) == 16 && offsetof(TlbEntry, offset) == 8 && sizeof(FastEntry) == 16 && offsetof(FastEntry, code) == 8);
 constexpr i32 kVtmp = offsetof(JitContext, vtmp), kConsts = offsetof(JitContext, consts);
 static_assert(sizeof(JitContext::consts) == sizeof(u64) * 2 * kSimdConsts);
 // the parts of the State that GetField and SetField reach
@@ -537,9 +537,8 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
             const Reg a = g.Use(x.a, RCX);
             if (excl && size > 1) { e.MovRR(RDX, a, false); e.AluRI(Alu::And, RDX, size - 1, false); e.Jcc(Cond::NE, s.entry); } // (a fault)
             e.MovRR(RDX, a, false);
-            e.ShiftI(Shift::Shr, RDX, 12, false);
-            e.Movzx8(RDX, RDX);
-            e.ShiftI(Shift::Shl, RDX, 4, false);
+            e.ShiftI(Shift::Shr, RDX, 12 - 4, false); // the page's number, times the size of an entry
+            e.AluRI(Alu::And, RDX, static_cast<i32>((kTlbEntries - 1) << 4), false);
             e.Lea(RAX, Mem{a, size - 1});
             e.AluRI(Alu::And, RAX, -4096);
             e.AluRM(Alu::Cmp, RAX, Mem{R12, tlb, RDX, 0});

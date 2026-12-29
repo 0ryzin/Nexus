@@ -91,6 +91,57 @@ inline std::atomic<u64>& GuestAccessEpoch() {
     static std::atomic<u64> n{1};
     return n;
 }
+// Which pointers an epoch ended. A game's frame has hundreds of epochs, each about a few pages: a core that forgot all it knows each
+// time would look everything up again each time.
+struct AccessChange {
+    enum What : u8 {
+        Everything,  // (or too much to list)
+        GuestRange,  // those to [lo, hi) in guest addresses (range 0)
+        HostWrites,  // those for writing to these host addresses
+        HostAll,     // those to these host addresses
+        Nothing      // none (another reason to have the cores come out)
+    } what = Everything;
+    u32 n = 0;
+    struct Range { u64 lo = 0, hi = 0; } range[4];
+    void Add(u64 lo, u64 hi) { // (of host addresses, page by page or more)
+        if (n && range[n - 1].hi == lo) { range[n - 1].hi = hi; return; }
+        if (n == 4) { what = Everything; return; }
+        range[n++] = {lo, hi};
+    }
+};
+class AccessChanges {
+public:
+    // A new epoch, and what it ended; the epoch.
+    static u64 Raise(const AccessChange& c) {
+        std::lock_guard<std::mutex> g(Lock());
+        const u64 e = GuestAccessEpoch().load(std::memory_order_relaxed) + 1;
+        Kept& k = Ring()[e % kKept];
+        k.epoch.store(0); // (being written)
+        for (u32 i = 0; i < 4; ++i) { k.lo[i].store(c.range[i].lo, std::memory_order_relaxed); k.hi[i].store(c.range[i].hi, std::memory_order_relaxed); }
+        k.what.store(static_cast<u32>(c.what) << 8 | c.n, std::memory_order_relaxed);
+        k.epoch.store(e);
+        GuestAccessEpoch().store(e);
+        return e;
+    }
+    // What epoch `e` ended. False: too long ago to say.
+    static bool Get(u64 e, AccessChange& c) {
+        const Kept& k = Ring()[e % kKept];
+        if (k.epoch.load() != e) return false;
+        for (u32 i = 0; i < 4; ++i) c.range[i] = {k.lo[i].load(std::memory_order_relaxed), k.hi[i].load(std::memory_order_relaxed)};
+        const u32 w = k.what.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (k.epoch.load(std::memory_order_relaxed) != e) return false;
+        c.what = static_cast<AccessChange::What>(w >> 8);
+        c.n = w & 0xFF;
+        return true;
+    }
+
+private:
+    static constexpr size_t kKept = 1024;
+    struct Kept { std::atomic<u64> epoch{0}, lo[4]{}, hi[4]{}; std::atomic<u32> what{0}; };
+    static std::mutex& Lock() { static std::mutex m; return m; }
+    static std::array<Kept, kKept>& Ring() { static std::array<Kept, kKept> r; return r; }
+};
 
 // An emulated core that keeps host pointers from HostPage while it runs generated code. Whoever starts to
 // watch or hold pages raises GuestAccessEpoch and then waits (WaitForAll) until every core has asked again or
@@ -101,12 +152,12 @@ public:
     ~GuestCore() { std::lock_guard<std::mutex> g(Lock()); std::erase(All(), this); }
     GuestCore(const GuestCore&) = delete;
     GuestCore& operator=(const GuestCore&) = delete;
-    // Into generated code: `forget` drops the pointers when the epoch is not the one they are good for.
+    // Into generated code: `forget(from, to)` drops the pointers that the epochs after `from`, up to `to`, ended.
     template <typename F> void Enter(u64& good_for, F&& forget) {
         for (;;) {
             const u64 e = GuestAccessEpoch().load();
             seen_.store(e); // (sequentially consistent, like the epoch's increment and WaitForAll's look)
-            if (e != good_for) { forget(); good_for = e; }
+            if (e != good_for) { forget(good_for, e); good_for = e; }
             if (GuestAccessEpoch().load() == e) return;
         }
     }

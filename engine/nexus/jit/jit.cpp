@@ -86,7 +86,7 @@ void SharedCode::Changed(u64 addr, u64 size) {
         } else for (u64 p = first; p <= last; ++p)
             if (const auto it = pages_.find(p); it != pages_.end()) { tell(p, it->second); pages_.erase(it); }
     }
-    if (any) GuestCore::WaitForAll(GuestAccessEpoch().fetch_add(1) + 1);
+    if (any) GuestCore::WaitForAll(AccessChanges::Raise({AccessChange::Nothing, 0, {}})); // (InvalidateLater has what is to go)
 }
 
 void Jit::InvalidateLater(u64 addr, u64 size) {
@@ -97,8 +97,8 @@ void Jit::InvalidateLater(u64 addr, u64 size) {
 
 bool Jit::EnterCode() {
     bool dropped = false;
-    core_.Enter(access_epoch_, [&] {
-        for (unsigned i = 0; i < kTlbEntries; ++i) ctx_.tlb_read[i] = ctx_.tlb_write[i] = TlbEntry{};
+    core_.Enter(access_epoch_, [&](u64 from, u64 to) {
+        Ended(from, to);
         if (!any_later_.load(std::memory_order_acquire)) return;
         std::vector<std::pair<u64, u64>> now;
         { std::lock_guard<std::mutex> g(later_lock_); now.swap(later_); any_later_.store(false, std::memory_order_relaxed); }
@@ -163,14 +163,43 @@ void Jit::FlushTlbPage(u64 page) {
     if (ctx_.tlb_write[i].page == page) ctx_.tlb_write[i] = TlbEntry{};
 }
 
+void Jit::FlushTlb() {
+    for (unsigned i = 0; i < kTlbEntries; ++i) ctx_.tlb_read[i] = ctx_.tlb_write[i] = TlbEntry{};
+}
+void Jit::Ended(u64 from, u64 to) {
+    if (to - from > 512) return FlushTlb();
+    for (u64 e = from + 1; e <= to; ++e) {
+        AccessChange c;
+        if (!AccessChanges::Get(e, c) || c.what == AccessChange::Everything) return FlushTlb();
+        if (c.what == AccessChange::Nothing) continue;
+        for (u32 k = 0; k < c.n; ++k) {
+            const u64 lo = c.range[k].lo >> 12, hi = (c.range[k].hi + 0xFFF) >> 12;
+            if (hi - lo > kTlbEntries / 2) return FlushTlb();
+            for (u64 p = lo; p < hi; ++p) {
+                if (c.what == AccessChange::GuestRange) { FlushTlbPage(p << 12); continue; }
+                for (const bool write : {false, true}) {
+                    if (!write && c.what == AccessChange::HostWrites) continue;
+                    TlbEntry& t = (write ? ctx_.tlb_write : ctx_.tlb_read)[by_host_[write][p & (kTlbEntries - 1)]];
+                    if ((t.page + t.offset) >> 12 == p) t = TlbEntry{};
+                }
+            }
+        }
+    }
+}
+
 void Jit::FillTlb(u64 addr, bool write) {
     const u64 page = addr & ~u64{0xFFF};
     if (write && by_page_.count(page >> 12)) return; // code page: writes stay on the watched path
     u8* host = mem_.HostPage(page, write);
     if (!host) return;
     TlbEntry& e = (write ? ctx_.tlb_write : ctx_.tlb_read)[static_cast<unsigned>(page >> 12) & (kTlbEntries - 1)];
+    const u64 at = reinterpret_cast<u64>(host);
     e.page = page;
-    e.offset = reinterpret_cast<u64>(host) - page;
+    e.offset = at - page;
+    u16& place = by_host_[write][(at >> 12) & (kTlbEntries - 1)];
+    TlbEntry& before = (write ? ctx_.tlb_write : ctx_.tlb_read)[place];
+    if (&before != &e && before.page != ~u64{0} && (((before.page + before.offset) ^ at) >> 12 & (kTlbEntries - 1)) == 0) before = TlbEntry{};
+    place = static_cast<u16>(&e - (write ? ctx_.tlb_write : ctx_.tlb_read));
 }
 
 cpu::HaltInfo Jit::MakeFault(u64 pc, MemFault f, u64 addr, Access a) {
@@ -398,7 +427,7 @@ void Jit::InvalidateRange(u64 addr, u64 size) {
     if (size == 0) return;
     const u64 first = addr >> 12, last = (addr + size - 1) >> 12;
     if (last - first > by_page_.size() + kTlbEntries) { // a large range: by what there is, not by its pages
-        for (unsigned i = 0; i < kTlbEntries; ++i) ctx_.tlb_read[i] = ctx_.tlb_write[i] = TlbEntry{};
+        FlushTlb();
         for (auto it = by_page_.begin(); it != by_page_.end();) {
             if (it->first < first || it->first > last) { ++it; continue; }
             for (u64 key : it->second) Forget(key);
@@ -418,7 +447,7 @@ void Jit::InvalidateRange(u64 addr, u64 size) {
 }
 
 void Jit::InvalidateAll() {
-    for (unsigned i = 0; i < kTlbEntries; ++i) ctx_.tlb_read[i] = ctx_.tlb_write[i] = TlbEntry{};
+    FlushTlb();
     stats_.invalidations += cache_.size();
     Clear();
     reset_pending_ = true; // the arena is reset outside of block execution

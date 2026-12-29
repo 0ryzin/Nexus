@@ -63,6 +63,7 @@ public:
         std::unique_ptr<std::atomic<u32>[]> held;    // how many holds
         // The newest of `written` in every 64 pages: a device asks about whole textures, thousands of times in a frame.
         std::unique_ptr<std::atomic<u64>[]> groups;
+        std::unique_ptr<std::atomic<u8>[]> open; // of a group: a page of it went out of being watched since all of them were
         static constexpr unsigned kGroupShift = 6;
         void Note(u64 page) {
             const u64 now = GuestWriteSerial().fetch_add(1) + 1;
@@ -79,8 +80,11 @@ public:
     // reads them, or its flag is seen here).
     static void Written(Track& t, u64 page) {
         if (!t.watched[page].load()) return;
-        t.Note(page);
+        // (In this order. The other way round a watcher could start in between: it found the flag still set, and then it went out with a
+        // mark that is older than the watcher, so that Unwritten, which looks at a whole group's marks first, saw nothing of what followed.)
         t.watched[page].store(0);
+        t.open[page >> Track::kGroupShift].store(1); // (a mark's number is taken before it is there to see: a watcher can start between the two)
+        t.Note(page);
     }
 
 private:
@@ -138,18 +142,19 @@ public:
 class RwLock {
 public:
     void lock_shared() {
+        std::atomic<int>& mine = readers_[Place()].n;
         for (;;) {
             while (writer_.load()) std::this_thread::yield();
-            readers_.fetch_add(1);
+            mine.fetch_add(1);
             if (!writer_.load()) return;
-            readers_.fetch_sub(1);
+            mine.fetch_sub(1);
         }
     }
-    void unlock_shared() { readers_.fetch_sub(1); }
+    void unlock_shared() { readers_[Place()].n.fetch_sub(1); } // (by the thread that took it)
     void lock() {
         wm_.lock();
         writer_.store(true);
-        while (readers_.load() != 0) std::this_thread::yield();
+        for (const Readers& r : readers_) while (r.n.load() != 0) std::this_thread::yield();
     }
     void unlock() {
         writer_.store(false);
@@ -157,7 +162,15 @@ public:
     }
 
 private:
-    std::atomic<int> readers_{0};
+    // Each thread counts itself in a place of its own: one counter for all cores went back and forth between the host's caches.
+    static constexpr unsigned kPlaces = 16;
+    struct alignas(64) Readers { std::atomic<int> n{0}; };
+    static unsigned Place() {
+        static std::atomic<unsigned> next{0};
+        thread_local const unsigned mine = next.fetch_add(1, std::memory_order_relaxed) % kPlaces;
+        return mine;
+    }
+    std::array<Readers, kPlaces> readers_{};
     std::atomic<bool> writer_{false};
     std::mutex wm_;
 };
@@ -245,7 +258,11 @@ private:
     // Copies, or with `expected` stores only over those bytes (`stored`: whether it did).
     MemFault Transfer(u64 addr, void* host, size_t n, Access kind, bool is_write, const void* expected = nullptr, bool* stored = nullptr);
     // Waits until no emulated core uses a host address it had before a change of the mappings.
-    static void Settle() { GuestCore::WaitForAll(GuestAccessEpoch().fetch_add(1) + 1); }
+    static void Settle(u64 addr, u64 size) {
+        AccessChange c{AccessChange::GuestRange, 1, {}};
+        c.range[0] = {addr, addr + size};
+        GuestCore::WaitForAll(AccessChanges::Raise(c));
+    }
 
     unsigned bits_;
     unsigned levels_;

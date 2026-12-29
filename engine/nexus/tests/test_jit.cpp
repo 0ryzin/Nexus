@@ -8,10 +8,14 @@
 //  * budget boundaries: Run(n) stops after exactly n instructions, inside blocks and at their ends;
 //  * AArch32: A32/T32 interworking in one Jit (the same bytes run in both states), IT blocks at
 //    every budget boundary, self-modifying A32 code, and AArch64 PCs that would alias AArch32 keys.
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "cpu/a32_interp.h"
@@ -219,6 +223,75 @@ void WatchTest() {
     CHECK(j.state().x[3] == 0x1234 && h.held.empty(), "a load of a held page gave %llx", (unsigned long long)j.state().x[3]);
 }
 
+// Two cores write all over the same memory, each through a mapping of its own, while it is watched and held page by page and other
+// memory comes and goes: once Watch or Hold has returned, no store passes them by. (Each core drops only the pointers that ended.)
+void CoresAndDevices() {
+    if (g_a64_host) return; // (the simulated host has no threads)
+    constexpr u64 kA = 0x10000000, kB = 0x20123000, kPages = 1024, kLength = kPages << 12;
+    mem::AddressSpace m(39);
+    m.MapNew(kBase, 0x1000, mem::PermRWX);
+    m.MapNew(kA, kLength, mem::PermRW);
+    CHECK(m.Alias(kB, kA, kLength, mem::PermRW, 1) == mem::Result::Ok, "an alias");
+    const u32 code[] = {0xCA003400, 0xCA401C00, 0xCA004400, 0x8A170001, 0xF8216AA0, 0xF8616AA2, 0xEB00005F, 0x9A980718, 0x17FFFFF8}; // x0 = random; str x0, [x21 + (x0 & x23)]; ldr; b
+    m.Write(kBase, code, sizeof code);
+    std::atomic<bool> stop{false};
+    std::atomic<u64> ran{0};
+    std::vector<std::thread> cores;
+    for (u64 k = 0; k < 2; ++k)
+        cores.emplace_back([&, k] {
+            jit::Jit j(m, Host({}));
+            State s;
+            s.pc = kBase;
+            s.x[0] = 0x9E3779B97F4A7C15ull + k;
+            s.x[21] = k ? kB : kA;
+            s.x[23] = kLength - 8;
+            j.state() = s;
+            while (!stop) { j.Run(20000); ran += 20000; }
+        });
+    struct Holder final : DeviceHolder {
+        std::mutex m;
+        std::vector<HeldRange> held;
+        std::atomic<bool> asked{false};
+        void BeforeHeldAccess(const u8*, u64) override { asked = true; std::lock_guard<std::mutex> g(m); asked = true; held.clear(); } // (it can be about an earlier hold, and end this one)
+    } h;
+    std::mt19937_64 rnd(11);
+    std::vector<u8> a, b;
+    int missed = 0, unheld = 0, seen = 0;
+    while (ran < 200000) std::this_thread::yield();
+    for (int round = 0; round < 3000; ++round) {
+        const u64 n = 1 + rnd() % 6, at = kA + (rnd() % (kPages - n) << 12);
+        if (round % 7 == 0) { m.MapNew(0x40000000, 0x3000, mem::PermRW); m.Unmap(0x40000000, 0x3000); }
+        if (round % 3) {
+            if (!m.Watch(at, n << 12)) { ++missed; break; }
+            const u64 serial = GuestWriteSerial();
+            a.resize(n << 12); b.resize(n << 12);
+            m.Read(at, a.data(), a.size());
+            for (const auto from = std::chrono::steady_clock::now(); std::chrono::steady_clock::now() - from < std::chrono::microseconds(30);) {}
+            m.Read(at, b.data(), b.size());
+            if (a == b) continue;
+            ++seen;
+            bool told = !m.Unwritten(at, n << 12, serial);
+            for (int k = 0; k < 50 && !told; ++k) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); told = !m.Unwritten(at, n << 12, serial); } // (a store is told just after its bytes)
+            missed += !told;
+        } else {
+            { std::lock_guard<std::mutex> g(h.m); h.held.clear(); h.asked = false; }
+            std::vector<HeldRange> held;
+            if (!m.Hold(at, 0x1000, h, held)) { ++unheld; break; }
+            const u8* const host = held[0].host;
+            a.assign(host, host + 0x1000);
+            { std::lock_guard<std::mutex> g(h.m); if (!h.asked) h.held = std::move(held); }
+            for (const auto from = std::chrono::steady_clock::now(); std::chrono::steady_clock::now() - from < std::chrono::microseconds(30);) {}
+            b.assign(host, host + 0x1000);
+            if (a != b && !h.asked) ++unheld;
+        }
+    }
+    stop = true;
+    for (std::thread& t : cores) t.join();
+    { std::lock_guard<std::mutex> g(h.m); h.held.clear(); }
+    CHECK(!missed && !unheld, "stores of other cores: %d passed a watch, %d a hold", missed, unheld);
+    CHECK(seen > 0, "the cores wrote meanwhile (%d)", seen);
+}
+
 void BudgetTests() {
     std::mt19937_64 r(5);
     // a straight-line block of 20 adds, then a loop: every budget from 1 to 60 stops at the same place
@@ -348,6 +421,7 @@ int main(int argc, char** argv) {
     SmcAfterTlbTest();
     SmcWritebackTest();
     WatchTest();
+    CoresAndDevices();
     BudgetTests();
     HighPcTest();
     ZeroBlockTest();

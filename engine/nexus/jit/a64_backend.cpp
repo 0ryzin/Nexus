@@ -32,7 +32,7 @@ constexpr u32 kCurPc = offsetof(JitContext, cur_pc), kCurInst = offsetof(JitCont
 constexpr u32 kLeft = offsetof(JitContext, left), kLeave = offsetof(JitContext, leave), kFast = offsetof(JitContext, fast);
 static_assert(sizeof(FastEntry) == 16 && offsetof(FastEntry, code) == 8);
 constexpr u32 kTlbRead = offsetof(JitContext, tlb_read), kTlbWrite = offsetof(JitContext, tlb_write);
-static_assert(sizeof(TlbEntry) == 16 && offsetof(TlbEntry, offset) == 8 && kTlbEntries == 256 && kTlbWrite == kTlbRead + 4096 && kTlbRead <= 504 && kTlbRead % 8 == 0);
+static_assert(sizeof(TlbEntry) == 16 && offsetof(TlbEntry, offset) == 8 && kTlbWrite == kTlbRead + kTlbEntries * 16 && kTlbEntries * 16 % 4096 == 0 && kTlbEntries * 16 < (1u << 24) && kTlbRead <= 504 && kTlbRead % 8 == 0);
 constexpr u32 kVtmp = offsetof(JitContext, vtmp);
 static_assert(kVtmp % 16 == 0 && offsetof(State, vreg) % 16 == 0);
 // the parts of the State that GetField and SetField reach
@@ -388,9 +388,9 @@ std::string CompileA64(const Block& blk, const BlockEnv& env, Emitter& e) {
             const u32 size = vector ? 16 : (pair ? 2u : 1u) << x.aux;
             const Reg used = g.Use(x.a, 1), a = used == ZR ? (e.MovRR(1, ZR), Reg{1}) : used;
             if (excl && size > 1) { e.LogicalImm(Logic::And, 2, a, size - 1); e.Cbz(true, 2, s.entry); } // (a fault)
-            e.Ubfx(2, a, 12, 8);
+            e.Ubfx(2, a, 12, kTlbBits);
             e.AddSub(false, false, 2, kCtx, 2, true, Shift::Lsl, 4);
-            if (!load) e.AddSubImm(false, false, 2, 2, 4096);
+            if (!load) e.AddSubImm(false, false, 2, 2, kTlbEntries * 16);
             e.Ldp(3, 4, 2, static_cast<i32>(kTlbRead));
             if (size > 1) { e.AddSubImm(false, false, 5, a, size - 1); e.LogicalImm(Logic::And, 5, 5, ~u64{0xFFF}); } else e.LogicalImm(Logic::And, 5, a, ~u64{0xFFF});
             e.AddSub(true, true, ZR, 5, 3);

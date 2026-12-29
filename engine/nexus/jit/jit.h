@@ -126,6 +126,8 @@ private:
     cpu::HaltInfo MakeFault(u64 pc, MemFault f, u64 addr, Access a);
     void FillTlb(u64 addr, bool write);
     void FlushTlbPage(u64 page);
+    void FlushTlb();
+    void Ended(u64 from, u64 to); // the pointers that the epochs after `from`, up to `to`, ended
     static u64 HLoad(JitContext*, u64, u64);
     static void HStore(JitContext*, u64, u64, u64);
     static void HLoadV(JitContext*, u64, u64*);
@@ -152,6 +154,9 @@ private:
     JitStats stats_;
     u64 count_ = 0;
     bool reset_pending_ = false;
+    // Where in the TLB a host page is: by the low bits of its number. A second page with the same bits takes the first one out,
+    // so that what an epoch ended is found without looking through all of it.
+    std::vector<u16> by_host_[2] = {std::vector<u16>(kTlbEntries), std::vector<u16>(kTlbEntries)};
     u64 access_epoch_ = 0; // GuestAccessEpoch() the TLB is good for
     GuestCore core_;       // inside while generated code runs; outside in its helpers
     bool EnterCode(); // true: blocks were dropped on the way in, look the code up again
