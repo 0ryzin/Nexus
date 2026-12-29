@@ -250,6 +250,7 @@ public:
     void DeferResult(std::function<void()> f) { results_ = results_ || busy(); Defer(std::move(f)); }
     bool results_wanted() const { return results_; }
     bool batch_open() const { return open_; }
+    u32 flying() const { return flying_; } // batches on their way, as far as is known
     bool busy() const { return open_ || flying_; }   // work was recorded that may not have completed
     // Batches are numbered as they are submitted; waits until this one and those before it have completed.
     u64 submitted() const { return batches_; }

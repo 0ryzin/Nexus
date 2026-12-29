@@ -186,7 +186,10 @@ public:
     virtual std::string Flush(AddressSpace& as) { (void)as; return {}; }
     // Before something that says "this far" (a semaphore's release, a syncpoint's increment), each of which then goes through
     // Later: as Flush, but the device may still be at work.
-    virtual std::string Submit(AddressSpace& as) { return Flush(as); }
+    // `last`: nothing more comes for now. Otherwise the renderer may keep the work a moment, so that signals close to each other
+    // (a game can have hundreds in a picture) go to the device together; Holds: it does so.
+    virtual std::string Submit(AddressSpace& as, bool last) { (void)last; return Flush(as); }
+    virtual bool Holds() const { return false; }
     // Takes `f`, which writes `bytes` at `address` (none: it writes no guest memory), and runs it when the work before it is
     // done, in order. False: that is now, and the caller does it.
     virtual bool Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f) { (void)as; (void)address; (void)bytes; (void)f; return false; }

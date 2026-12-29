@@ -341,14 +341,30 @@ std::string VulkanRenderer::Flush(AddressSpace& as) {
     if (batch_in_place_ || !Overlapped() ? !FlushBatch(why) : !dev_.Kick(why)) return "renderer: " + why;
     return AfterWork(as);
 }
-std::string VulkanRenderer::Submit(AddressSpace& as) {
+std::string VulkanRenderer::Submit(AddressSpace& as, bool last) {
     if (!Overlapped()) return Flush(as);
+    static const bool hold = [] { const char* e = std::getenv("NEXUS_VK_HOLD"); return !(e && e[0] == '0'); }();
+    if (hold && !last && surfaces_.concurrent && dev_.batch_open() && dev_.flying() >= 2 && HoldOn()) { // the device has enough to do: this signal goes with the next ones
+        holds_ = true;
+        ++signals_held_;
+        return AfterWork(as);
+    }
+    holds_ = false;
+    kicked_ = std::chrono::steady_clock::now();
     if (std::string e = surfaces_.SendAhead(as); !e.empty()) return "renderer: " + e;
     std::string why;
     if (!dev_.KickOn(why)) return "renderer: " + why;
     return AfterWork(as);
 }
 bool VulkanRenderer::Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f) {
+    if (holds_ && dev_.batch_open()) {
+        counters_.Later(as, address, bytes, [this, f = std::move(f)] {
+            const bool was = std::exchange(signalling_, true);
+            f();
+            signalling_ = was;
+        });
+        return true;
+    }
     // Only where someone could tell: programs use guest memory in place, or reports and signals before this one still wait.
     if (!Overlapped() || !dev_.busy() || !(batch_in_place_ || counters_.any_pending())) return false;
     std::string why;
@@ -381,7 +397,7 @@ std::string VulkanRenderer::AfterWork(AddressSpace& as) {
 std::string VulkanRenderer::Report(const ReportCall& r, AddressSpace& as) {
     Attach(as);
     if (!r.report && Overlapped()) { // only a value that says "this far": as a syncpoint
-        if (std::string e = Submit(as); !e.empty()) return e;
+        if (std::string e = Submit(as, false); !e.empty()) return e;
         if (as.Find(r.address) && Later(as, r.address, r.four_words ? 16 : 4, [this, r, &as] { counters_.Release(r, as); })) return {};
         return counters_.Release(r, as);
     }
@@ -862,6 +878,7 @@ void VulkanRenderer::TrimSamplers() {
 
 std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     Attach(as);
+    if (holds_ && !HoldOn()) if (std::string e = Submit(as, true); !e.empty()) return e;
     dev_.BeginOperation();
     view_.BeginOperation();
     streams_.BeginOperation();
@@ -2243,6 +2260,7 @@ bool VulkanRenderer::CopyBytes(u64 from, u64 to, u64 size, AddressSpace& as) {
 // memory (in the program), one vkCmdDispatch of the grid, then the global memory written back.
 std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     Attach(as);
+    if (holds_ && !HoldOn()) if (std::string e = Submit(as, true); !e.empty()) return e;
     dev_.BeginOperation();
     view_.BeginOperation();
     TrimSamplers();

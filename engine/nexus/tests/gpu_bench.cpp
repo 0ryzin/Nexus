@@ -3,7 +3,7 @@
 // of a 1280x720 colour target and its depth target, `draws` small textured triangles (16 textures,
 // each draw with its own vertices and constants), one full-screen triangle that samples the first
 // target into a second one, and the CPU's read of the picture (as vi does for the window).
-// gpu_bench [frames] [draws] [cpu-read 0|1] [program KiB] [new textures a frame, for a game that streams] [launches a frame]
+// gpu_bench [frames] [draws] [cpu-read 0|1] [program KiB] [new textures a frame, for a game that streams] [launches a frame] [signals a frame]
 // (the last: the programs index a constant buffer of 64 KiB, constants are written between the draws, and compute programs store into memory): programs of games have some kilobytes, these fill up with NOPs. With lavapipe the times say what NEXUS and a software
 // rasteriser cost on this processor, nothing about a GPU. Original NEXUS code.
 #include <bit>
@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include "gpu/block_linear.h"
@@ -153,6 +154,13 @@ struct Bench {
         Put(kTic + 16 * 32, tic_tsc::BlockLinear(0x08, 2, kColour, kW, kH, 1, kBh).w, 32);
     }
     u32 streams = 0, streamed = 0;
+    u32 signals = 0, signalled = 0;
+    static constexpr u64 kSignal = kGpu + 0x630000;
+    void Signal() { Inc(0x1B00, {u32(kSignal >> 32), u32(kSignal), ++signalled, 1u << 28}); } // SET_REPORT_SEMAPHORE_A..D: a word
+    bool Await(std::string& gap) { // as a game waits for its own number
+        for (u32 v = 0; gpu.Run(gap); std::this_thread::sleep_for(std::chrono::microseconds(50))) { mem->Read(kCpu + (kSignal - kGpu), &v, 4, Access::Read); if (v == signalled) return true; }
+        return false;
+    }
     void Frame(u32 frame, u32 draws) {
         for (u32 k = 0; k < streams; ++k) { // a texture is replaced by another one, somewhere else and of another size
             const u32 slot = streamed % 16, size = 64u << streamed * 7 % 3, place = streamed * 13 % 480;
@@ -176,7 +184,7 @@ struct Bench {
         Inc(0x1538, {1}); Inc(0x12CC, {1}); Inc(0x12E8, {1});             // depth target, test and writes on
         Inc(0x0D80, {Fb(0.1f), Fb(0.2f), Fb(0.3f), Fb(1), Fb(1)}); Inc(0x0DA0, {0}); Inc(0x10F8, {0});
         Inc(0x19D0, {0x3F});
-        for (u32 i = 0; i < draws; ++i) { Handle(launches ? 32 + (i * 7 + frame) % kMany : i % 16); Vertices(kVerts + i * 96, 96); if (launches) { Inc(0x238C, {0x40, i, frame, i, i}); Handles(i + frame % 8); } Draw(); if (launches && i * launches / draws != (i + 1) * launches / draws) Launch(i * launches / draws); }
+        for (u32 i = 0; i < draws; ++i) { Handle(launches ? 32 + (i * 7 + frame) % kMany : i % 16); Vertices(kVerts + i * 96, 96); if (launches) { Inc(0x238C, {0x40, i, frame, i, i}); Handles(i + frame % 8); } Draw(); if (launches && i * launches / draws != (i + 1) * launches / draws) Launch(i * launches / draws); if (signals && i % std::max(draws / signals, 1u) == 0) Signal(); }
         Target(kScreen);
         Inc(0x1538, {0}); Inc(0x12CC, {0}); Inc(0x12E8, {0});
         Handle(16); Vertices(kVerts + u64{draws} * 96, 96); Draw();
@@ -196,6 +204,8 @@ int main(int argc, char** argv) {
     b.program_kib = argc > 4 ? std::min(std::atoi(argv[4]), 28) : 0;
     b.streams = argc > 5 ? std::atoi(argv[5]) : 0;
     b.launches = argc > 6 ? std::min(std::atoi(argv[6]), 128) : 0;
+    b.signals = argc > 7 ? std::atoi(argv[7]) : 0; // semaphores released between the draws; the GPU's work on its own thread, the last one waited for
+    if (b.signals) b.gpu.StartThread([](std::function<void()> f) { f(); }, nullptr);
     b.Setup();
     if (b.launches) { b.SetupLaunches(); b.SetupMany(); }
     std::vector<u8> screen(BlockLinear{kW * 4, kH, 1, kBh, 0}.size());
@@ -206,6 +216,7 @@ int main(int argc, char** argv) {
         if (f == 3) t0 = clock::now(); // the first frames make the pipelines and images
         b.Frame(f, draws);
         if (!b.Submit(gap)) { std::printf("FAIL: %s\n", gap.c_str()); return 1; }
+        if (b.signals && !b.Await(gap)) { std::printf("FAIL: %s\n", gap.c_str()); return 1; }
         if (read) b.mem->Read(kCpu + (kScreen - kGpu), screen.data(), screen.size(), Access::Read);
         sum = sum * 31 + screen[screen.size() / 2] + screen[12345 * 4];
     }
@@ -222,6 +233,7 @@ int main(int argc, char** argv) {
     if (b.streams)
         std::printf("streaming: %u textures; %zu kept, %.0f MiB of images in %zu allocations, the driver gave %.0f MiB\n", b.streamed, renderer.texture_cache().entries(), double(renderer.texture_cache().bytes()) / 1048576,
                     dev->image_memory().allocations(), double(dev->image_memory().reserved()) / 1048576);
+    if (b.signals) { b.gpu.StopThread(); std::printf("%u signals a frame: %.1f batches, %.1f waits for the device a frame\n", b.signals, double(dev->batches()) / (frames + 3), double(dev->waits()) / (frames + 3)); }
     const auto s = renderer.surface_cache().stats();
     std::printf("%s: %u draws a frame, %.2f ms a frame (%.1f fps); per frame: %.1f write-backs, %.1f surface uploads; the device worked %.2f ms a frame; checksum %016llx\n", dev->caps().device_name.c_str(), draws + 1, ms, 1000 / ms,
                 double(s.write_backs) / (frames + 3), double(s.uploads) / (frames + 3), double(dev->busy_ns()) / 1e6 / (frames + 3), (unsigned long long)sum);

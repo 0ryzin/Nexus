@@ -183,11 +183,11 @@ bool Gpu::RunQueued(std::string& gap) {
         }
     }
     polls_ = std::any_of(channels_.begin(), channels_.end(), [](const Channel* ch) { return ch->waiting.on && ch->error.empty(); });
-    if (!any) return true;
+    if (!any && !(renderer && renderer->Holds())) return true; // (it holds something: this was interrupted before)
     // the end of the submitted work: a synchronisation point for every channel
     for (Channel* ch : channels_)
         if (ch->address_space && ch->error.empty())
-            if (std::string e = threaded() ? BeforeSignal(*ch->address_space) : Synchronise(*ch->address_space); !e.empty() && !LeaveOut(e)) {
+            if (std::string e = threaded() ? BeforeSignal(*ch->address_space, true) : Synchronise(*ch->address_space); !e.empty() && !LeaveOut(e)) {
                 gap = e;
                 ch->error = e;
                 ch->stopped = true;
@@ -198,7 +198,7 @@ bool Gpu::RunQueued(std::string& gap) {
 }
 
 std::string Gpu::Synchronise(AddressSpace& as) { return renderer ? renderer->Flush(as) : std::string(); }
-std::string Gpu::BeforeSignal(AddressSpace& as) { return renderer ? renderer->Submit(as) : std::string(); }
+std::string Gpu::BeforeSignal(AddressSpace& as, bool last) { return renderer ? renderer->Submit(as, last) : std::string(); }
 void Gpu::Increment(AddressSpace& as, u32 id) {
     if (!renderer || !renderer->Later(as, 0, 0, [this, id] { syncpoints.Increment(id); })) syncpoints.Increment(id);
 }

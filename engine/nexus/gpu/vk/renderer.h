@@ -66,7 +66,9 @@ public:
     std::string Report(const ReportCall& r, AddressSpace& as) override;
     std::string ClearCounter(u32 report) override { return counters_.Clear(report); }
     std::string Flush(AddressSpace& as) override;
-    std::string Submit(AddressSpace& as) override;
+    std::string Submit(AddressSpace& as, bool last) override;
+    bool Holds() const override { return holds_; }
+    u64 signals_held() const { return signals_held_; } // that did not start a batch of their own
     bool Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f) override;
     bool Poll(u64 ns) override;
     // Why the renderer waited for the device: a synchronisation point, an engine's reads and writes, a change of mappings.
@@ -167,6 +169,10 @@ private:
         const InPlaceUse* Over(const AddressSpace::Place& at, bool writes_only, u64 done) const;
     } uses_;
     Waits why_waited_;
+    bool HoldOn() const { return std::chrono::steady_clock::now() - kicked_ < std::chrono::microseconds(1000); }
+    bool holds_ = false; // signals wait in the open batch
+    std::chrono::steady_clock::time_point kicked_{};
+    u64 signals_held_ = 0;
     bool signalling_ = false; // a signal is being written: what it says is done is not looked for
     std::string AfterWork(AddressSpace& as);
     void NoteInPlace(const AddressSpace::Place& at, bool write);

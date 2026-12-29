@@ -379,7 +379,7 @@ public:
     // A synchronisation point for work in `as`: the renderer writes back what it still holds there.
     std::string Synchronise(AddressSpace& as);
     // The same before a signal: a semaphore's release (semaphore::Release) or Increment, which wait for the device by themselves.
-    std::string BeforeSignal(AddressSpace& as);
+    std::string BeforeSignal(AddressSpace& as, bool last = false); // (last: the end of the submitted work)
     void Increment(AddressSpace& as, u32 syncpoint);
     ~Gpu() { StopThread(); }
 
