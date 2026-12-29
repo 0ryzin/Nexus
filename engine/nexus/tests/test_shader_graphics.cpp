@@ -332,8 +332,9 @@ int main() {
             ir::Program pg = Build(g, h);
             ir::ThreadState s;
             s.vertex_input = [](u32 v, u32 addr) { return B(static_cast<float>(10 * v) + static_cast<float>(addr - 0x70) / 4.0f); };
-            CHECK(pg.Translated() && ir::Run(pg, s) == ir::RunResult::Exit && s.emitted.size() == 1 && s.emitted[0][0x80] == B(24.0f) && !pg.notes.empty(),
-                  "invocation-info handle pattern reads vertex 2 (noted)");
+            s.special = [](u32 sr) { return sr == 0x1D ? 3u << 16 : 0u; };
+            CHECK(pg.Translated() && ir::Run(pg, s) == ir::RunResult::Exit && s.emitted.size() == 1 && s.emitted[0][0x80] == B(24.0f) && pg.specials.count(0x1D),
+                  "invocation-info handle pattern reads vertex 2");
         }
         Asm b; b.Emit(out(0, 0, 1) | (u64{1} << 20)); b.Exit();
         CHECK(Refused(Build(b, h), "stream 1"), "geometry stream 1 refused");

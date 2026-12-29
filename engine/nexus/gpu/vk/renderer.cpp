@@ -667,7 +667,7 @@ void VulkanRenderer::AfterInPlace(const GlobalWindows& gw, const AddressSpace& a
 std::string VulkanRenderer::ConstantsOf(const DrawCall& d, AddressSpace& as) {
     char b[200];
     std::string line;
-    for (u32 j : {1u, 5u}) {
+    for (u32 j : {1u, 4u, 5u}) {
         if (!d.stages[j].enabled || !d.stages[j].shader) continue;
         const shader::CompiledShader& sh = *d.stages[j].shader;
         std::snprintf(b, sizeof b, "\n    stage %u, %zu bytes of code; constants", j, sh.guest.size());
@@ -722,8 +722,8 @@ std::string VulkanRenderer::MendTable(const DrawCall& d, const SurfaceSet& surf,
     if (!colours && !Uniform(c, volume)) { table_right_[program] = true; return {}; }
     if (table_right_.size() < 256) table_right_[program] = false;
     u64 key = program ^ (u64{c.width} << 16 | u64{c.nv_format} << 8 | c.bl.block_height_log2 << 4 | c.bl.block_depth_log2) * 0x9E3779B97F4A7C15ull;
-    for (u32 j : {1u, 5u})
-        for (u32 i = 0; i < 18; ++i) {
+    for (u32 j : {1u, 4u, 5u})
+        for (u32 i = 0; i < 18 && d.stages[j].enabled; ++i) {
             const ConstantBufferBinding& k = d.stages[j].cbufs[i];
             if (!k.valid || !(d.stages[j].shader->cbufs_used >> i & 1)) continue;
             for (u32 at = 0, v = 0; at + 4 <= std::min(k.size, d.stages[j].shader->cbuf_bytes[i]); at += 4) if (k.Read(as, at, &v, 4)) key = (key ^ v) * 0x100000001B3ull;

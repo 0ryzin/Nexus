@@ -42,7 +42,7 @@ enum SpvOp : u32 {
 enum : u32 { CapSampled1D = 43, CapSampledBuffer = 46, DimBuffer = 5, CapSampledCubeArray = 45, CapImageQuery = 50, CapImageGatherExtended = 25, ScUniformConstant = 0, ImgBias = 1, ImgLod = 2, ImgGrad = 4, ImgConstOffset = 0x8, ImgOffset = 0x10,
              BuiltInFragDepth = 22, ModeDepthReplacing = 12, BuiltInWorkgroupId = 26, BuiltInFrontFacing = 17, CapGeometry = 2, ModelGeometry = 3, ModeInvocations = 0, ModeInputPoints = 19,
              ModeInputLines = 20, ModeInputLinesAdjacency = 21, ModeTriangles = 22, ModeInputTrianglesAdjacency = 23, ModeOutputVertices = 26,
-             ModeOutputPoints = 27, ModeOutputLineStrip = 28, ModeOutputTriangleStrip = 29, BuiltInPrimitiveId = 7, BuiltInInvocationId = 8,
+             ModeOutputPoints = 27, ModeOutputLineStrip = 28, ModeOutputTriangleStrip = 29, BuiltInPrimitiveId = 7, BuiltInInvocationId = 8, BuiltInPatchVertices = 14,
              BuiltInLayer = 9, BuiltInViewportIndex = 10, CapTessellation = 3, ModelTessControl = 1, ModelTessEval = 2,
              ModeSpacingEqual = 1, ModeVertexOrderCw = 4, ModeVertexOrderCcw = 5, ModePointMode = 10, CapMultiViewport = 57, CapGeometryPointSize = 24, CapTessellationPointSize = 23, CapShaderViewportIndexLayer = 5254, BuiltInPointCoord = 16, ModeQuads = 24, ModeIsolines = 25,
              BuiltInTessLevelOuter = 11, BuiltInTessLevelInner = 12, BuiltInTessCoord = 13, DecPatch = 15, ScopeWorkgroup = 2, ScopeInvocation = 4, ScopeDevice = 1, ScopeSubgroup = 3, CapGroupNonUniform = 61, CapGroupNonUniformVote = 62, CapGroupNonUniformBallot = 64, CapGroupNonUniformShuffle = 65, CapGroupNonUniformQuad = 68, BuiltInHelperInvocation = 23, BuiltInSubgroupLocalInvocationId = 41, CapInt64 = 11, CapFloat64 = 10, CapPhysicalStorageBufferAddresses = 5347,
@@ -1027,12 +1027,16 @@ public:
             return Op(OpNot, ut, {sr == 0x3B ? Op(OpBitwiseOr, ut, {eq, lt}) : lt});
         }
         if (sr == 0x11) return Op(OpBitcast, ut, {Op(OpLoad, m.I32(), {invocation_id_})});
+        if (sr == 0x1D) { // invocation info: the primitive's (or patch's) vertices in bits 23:16
+            if (stage_ == SpirvStage::Geometry) return m.ConstU(iface_.geometry_input_vertices << 16);
+            return Op(OpShiftLeftLogical, ut, {Op(OpBitcast, ut, {Op(OpLoad, m.I32(), {patch_vertices_})}), m.ConstU(16)});
+        }
         const bool tid = sr >= 0x21 && sr <= 0x23;
         u32& var = tid ? local_id_ : group_id_;
         const u32 vec = Op(OpLoad, m.Vec(ut, 3), {var});
         return Op(OpCompositeExtract, ut, {vec, sr - (tid ? 0x21u : 0x25u)});
     }
-    u32 helper_ = 0, lane_id_ = 0;
+    u32 helper_ = 0, lane_id_ = 0, patch_vertices_ = 0;
     u32 Invocation() { // the thread's number in the device's subgroup
         if (!lane_id_) {
             caps_.insert(CapGroupNonUniform);
@@ -1054,6 +1058,7 @@ public:
         Module& m = m_;
         for (u32 sr : p_.specials) {
             if (sr >= 0x21 && sr <= 0x23 && !local_id_) local_id_ = Var(ScInput, m.Vec(m.U32(), 3), {{DecBuiltIn, BuiltInLocalInvocationId}});
+            if (sr == 0x1D && stage_ != SpirvStage::Geometry) patch_vertices_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInPatchVertices}});
             if (sr == 0x13) helper_ = Var(ScInput, m.Bool(), {{DecBuiltIn, BuiltInHelperInvocation}});
             if (sr == ir::kSpecialSampleId) {
                 sample_id_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInSampleId}, {DecFlat}});

@@ -2472,12 +2472,9 @@ public:
             if (compute) return Unsupported("Y direction in a compute program");
         } else if (sr == 0x11 && (Stage() == ShaderType::Geometry || Stage() == ShaderType::TessellationInit)) {
         } else if (sr == 0x1d && (Stage() == ShaderType::Geometry || Tess())) {
-            // invocation info: nouveau computes ISBERD's operand as (info & 0xff) * ((info >> 16) &
-            // 0xff) + vertex index. NEXUS models vertex handles as vertex indices, so the info reads
-            // as 0 (documented; a program using it otherwise would be translated wrongly)
-            p_.notes.push_back("S2R at " + Hex(offset_) + ": invocation info read as 0 (vertex handles are modelled as indices)");
-            SetReg(insn_.rd, ImmU(0));
-            return true;
+            // Invocation info: the number of the primitive's vertices is in bits 23:16 (compilers bound the index of a vertex
+            // with it, and compute ISBERD's operand as (info & 0xff) * (that number) + index). The low bits read as 0, as NEXUS
+            // models a vertex's handle as its index. (Where the number is: a fact taken from the Lichii engine.)
         } else if (sr == 0x00 && Stage() == ShaderType::Tessellation) {
             // nouveau reads the tessellation coordinate as an output attribute with the lane id as
             // its vertex: only that use is allowed (the value itself is not modelled)

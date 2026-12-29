@@ -4133,8 +4133,8 @@ int main(int argc, char** argv) {
         using namespace shader_programs;
         constexpr u32 kDepth3 = 4, kSide = 16;
         constexpr u64 kVolume = kGpu + 0xE4000;
-        for (const u32 way : {0u, 1u, 2u, 3u}) { // 2, 3: a program that only names the slice and lets its triangle through (how games made with Unreal Engine do it)
-            const bool deep_blocks = way & 1, through = way & 2;
+        for (const u32 way : {0u, 1u, 2u, 3u, 4u, 5u}) { // 2, 3: a program that only names the slice and lets its triangle through (how games made with Unreal Engine do it); 4, 5: the index of a vertex bounded by the number of them
+            const bool deep_blocks = way & 1, through = way & 2, bounded = way & 4;
             Header vh;
             vh.Set(0, 5, 1); vh.Set(5, 5, 3); vh.Set(10, 4, 1);
             vh.Set(192, 4, 0xF); vh.Set(336 + 14, 1, 1); vh.Set(428, 4, 0xF); vh.Set(432, 4, 1); vh.Set(436, 4, 1);
@@ -4159,8 +4159,14 @@ int main(int argc, char** argv) {
                 ga.Emit(AldV(3, 0x90, 1, 1));
                 ga.Emit(Ast(3, 0x64, 1));
             }
+            if (bounded) {
+                ga.Emit(Top(0xf0c8) | 9 | (u64{0x1D} << 20) | kPT);                                       // S2R r9 = invocation info
+                ga.Emit(Top(0x3828) | 9 | (u64{9} << 8) | (u64{16} << 20) | kPT);                         // SHR.U32 r9 = r9 >> 16
+                ga.Emit(Top(0x3810) | 9 | (u64{9} << 8) | (u64{0x7FFFF} << 20) | (u64{1} << 56) | kPT);   // IADD r9 = r9 - 1
+            }
             for (u32 k = 0; k < 3 && !through; ++k) {
                 ga.Mov32i(1, k);
+                if (bounded) ga.Emit(Top(0x5c21) | 1 | (u64{1} << 8) | (u64{9} << 20) | (u64{7} << 39) | kPT); // IMNMX.S32 r1 = min(r1, r9)
                 ga.Emit(Top(0xefd0) | 1 | (u64{1} << 8) | kPT);
                 ga.Emit(AldV(4, 0x70, 4, 1));
                 ga.Emit(AldV(2, 0x80, 1, 1));
@@ -4204,7 +4210,7 @@ int main(int argc, char** argv) {
                         const u8* p = &mem[bl.Offset(x * 4, y, z)];
                         bad += std::abs(p[0] - static_cast<int>(z * 63.75f + 0.5f)) > 1 || p[1] != 0 || p[2] != 255 || p[3] != 255;
                     }
-            CHECK(bad == 0, "slices of a 3D target (blocks %u deep%s): %d texels differ", 1u << depth_log2, through ? ", triangles let through" : "", bad);
+            CHECK(bad == 0, "slices of a 3D target (blocks %u deep%s): %d texels differ", 1u << depth_log2, through ? ", triangles let through" : bounded ? ", vertices bounded" : "", bad);
         }
     }
     // SET_FILL_VIA_TRIANGLE: a triangle with half the target's corners fills all of the rectangle around it, for either

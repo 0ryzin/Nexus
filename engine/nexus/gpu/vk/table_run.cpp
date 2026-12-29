@@ -61,7 +61,8 @@ bool CanRunTable(const DrawCall& d, const ColorSurface& c) {
     if (c.pitch || !c.layers.volume || c.width > 64 || c.height > 64 || c.layers.count < 8 || c.layers.count > 64 || c.layers.first_slice) return false;
     if (c.nv_format != 0xD1 && c.nv_format != 0xDF && c.nv_format != 0xCA) return false;
     if (d.indexed || (d.topology != 4 && d.topology != 5) || d.vertex_count < 3 || d.vertex_count > 6 || d.instance_count > 256) return false;
-    for (u32 j : {0u, 2u, 3u, 4u}) if (d.stages[j].enabled) return false;
+    for (u32 j : {0u, 2u, 3u}) if (d.stages[j].enabled) return false;
+    if (d.stages[4].enabled && !Plain(d.stages[4])) return false;
     return Plain(d.stages[1]) && Plain(d.stages[5]) && d.regs;
 }
 
@@ -90,13 +91,15 @@ u32 TexelsApart(const ColorSurface& c, const std::vector<u8>& a, const std::vect
 
 bool RunTable(const DrawCall& d, const ColorSurface& c, AddressSpace& as, std::vector<u8>& volume, std::string& told) {
     const auto reg = [&](u32 m) { return d.regs[m / 4]; };
-    ir::Program vp, pp;
-    for (const u32 j : {1u, 5u}) {
+    ir::Program vp, gp, pp;
+    const bool routed = d.stages[4].enabled; // a geometry program names the slice
+    for (const u32 j : {1u, 4u, 5u}) {
+        if (j == 4 && !routed) continue;
         const shader::CompiledShader& s = *d.stages[j].shader;
-        const shader::CompiledShader again = shader::CompileGraphics(s.stage, s.guest, s.iface, shader::DenormMode::Preserve, j == 1 ? &vp : &pp);
+        const shader::CompiledShader again = shader::CompileGraphics(s.stage, s.guest, s.iface, shader::DenormMode::Preserve, j == 1 ? &vp : j == 4 ? &gp : &pp);
         if (!again.Ok()) { told += "\n    not run on the processor: " + again.error; return false; }
     }
-    const Constants vc(d.stages[1], as), pc(d.stages[5], as);
+    const Constants vc(d.stages[1], as), pc(d.stages[5], as), gc(d.stages[routed ? 4 : 1], as);
     // ---- the vertices: the program once for each, in each instance ----
     struct Vertex { float pos[4] = {}; std::map<u32, u32> out; u32 layer = 0; };
     std::vector<std::array<u32, 4>> attributes(u64{d.vertex_count} * 16);
@@ -131,6 +134,30 @@ bool RunTable(const DrawCall& d, const ColorSurface& c, AddressSpace& as, std::v
             o.out = std::move(t.outputs);
         }
     const bool by_program = reg(0x15CC) & 0x10000;
+    std::vector<std::vector<std::array<Vertex, 3>>> triangles(d.instance_count);
+    std::string lost;
+    for (u32 n = 0; n < d.instance_count; ++n)
+        for (u32 k = 0; k + 2 < d.vertex_count; k += d.topology == 4 ? 3 : 1) {
+            std::array<Vertex, 3> tri = {instances[n][k], instances[n][k + 1], instances[n][k + 2]};
+            if (routed) {
+                ir::ThreadState t;
+                t.cbuf = [&](u32 slot, u32 offset) { return gc.At(slot, offset); };
+                t.special = [](u32 sr) { return sr == 0x1D ? 3u << 16 : 0u; };
+                t.vertex_input = [&](u32 v, u32 a) -> u32 { const auto it = tri[std::min(v, 2u)].out.find(a); return it == tri[std::min(v, 2u)].out.end() ? 0 : it->second; };
+                if (ir::Run(gp, t, 100000, &error) != ir::RunResult::Exit) { told += "\n    not run on the processor: the geometry program: " + error; return false; }
+                if (!gp.header.passes_through && t.emitted.size() < 3) { lost = "; the geometry program emitted " + std::to_string(t.emitted.size()) + " vertices"; continue; }
+                std::array<Vertex, 3> own = tri;
+                for (u32 i = 0; i < 3; ++i) {
+                    if (gp.header.passes_through) for (const auto& [a, v] : t.outputs) own[i].out[a] = v;
+                    else own[i].out = t.emitted[i];
+                    for (u32 q = 0; q < 4; ++q) if (const auto it = own[i].out.find(0x70 + 4 * q); it != own[i].out.end()) own[i].pos[q] = F(it->second);
+                    const auto it = own[i].out.find(0x64);
+                    own[i].layer = it == own[i].out.end() ? 0 : it->second;
+                }
+                tri = own;
+            }
+            triangles[n].push_back(std::move(tri));
+        }
     char b[200];
     { // what the vertex program is given and gives, for one vertex: a wrong place of the picture comes from one of these
         std::map<u32, u32> constants, inputs;
@@ -150,26 +177,37 @@ bool RunTable(const DrawCall& d, const ColorSurface& c, AddressSpace& as, std::v
         told += b;
     }
     for (const u32 n : {0u, d.instance_count - 1}) {
-        std::snprintf(b, sizeof b, "\n    on the processor: instance %u, layer %u:", d.instance + n, by_program ? instances[n][0].layer : reg(0x15CC) & 0xFFFF);
+        std::snprintf(b, sizeof b, "\n    on the processor: instance %u, layer %u:", d.instance + n, !by_program ? reg(0x15CC) & 0xFFFF : triangles[n].empty() ? ~0u : triangles[n][0][0].layer);
         told += b;
         for (const Vertex& v : instances[n]) { std::snprintf(b, sizeof b, " (%g %g %g %g)", v.pos[0], v.pos[1], v.pos[2], v.pos[3]); told += b; }
     }
     std::snprintf(b, sizeof b, "; viewport scale %g %g %g, offset %g %g %g; clip %x %x; scissor %x %x %x; cull %x %x %x; written %x; layer %x; z clip %x %x", F(reg(0xA00)), F(reg(0xA04)), F(reg(0xA08)), F(reg(0xA0C)),
                   F(reg(0xA10)), F(reg(0xA14)), reg(0xFF4), reg(0xFF8), reg(0xE00), reg(0xE04), reg(0xE08), reg(0x1918), reg(0x191C), reg(0x1920), reg(0x1A00), reg(0x15CC), reg(0x193C), reg(0xD7C));
     told += b;
+    if (routed) {
+        const shader::ShaderHeader& h = gp.header;
+        std::snprintf(b, sizeof b, "; a geometry program of %zu bytes that %s (topology %u, %u vertices, %u threads); not passed on: %x %x %x %x", d.stages[4].shader->guest.size(), h.passes_through ? "lets triangles through" : "makes its own",
+                      static_cast<u32>(h.output_topology), h.max_output_vertex_count, h.threads_per_input_primitive, reg(0x1240), reg(0x1244), reg(0x1248), reg(0x124C));
+        told += b + lost + "; it writes";
+        for (const u32 a : gp.outputs) { std::snprintf(b, sizeof b, " %x", a); told += b; }
+        told += "; reads";
+        for (const auto& [a, mode] : gp.inputs) { (void)mode; std::snprintf(b, sizeof b, " %x", a); told += b; }
+        told += "; special registers";
+        for (const u32 s : gp.specials) { std::snprintf(b, sizeof b, " %x", s); told += b; }
+    }
     // ---- the pixels ----
     const float sx = F(reg(0xA00)), sy = F(reg(0xA04)), ox = F(reg(0xA0C)), oy = F(reg(0xA10));
     std::atomic<u32> next{0}, covered{0};
     std::atomic<bool> failed{false};
     const auto work = [&] {
         for (u32 n; (n = next++) < d.instance_count && !failed;) {
-            const std::vector<Vertex>& vs = instances[n];
-            const u32 z = by_program ? vs[0].layer : reg(0x15CC) & 0xFFFF;
+            if (triangles[n].empty()) continue;
+            const u32 z = by_program ? triangles[n][0][0].layer : reg(0x15CC) & 0xFFFF;
             if (z >= Depth(c)) continue;
             for (u32 y = 0; y < c.height; ++y)
                 for (u32 x = 0; x < c.width; ++x)
-                    for (u32 k = 0; k + 2 < vs.size(); k += d.topology == 4 ? 3 : 1) {
-                        const Vertex* const tri[3] = {&vs[k], &vs[k + 1], &vs[k + 2]};
+                    for (const std::array<Vertex, 3>& one : triangles[n]) {
+                        const Vertex* const tri[3] = {&one[0], &one[1], &one[2]};
                         float px[3], py[3];
                         for (int i = 0; i < 3; ++i) { px[i] = tri[i]->pos[0] / tri[i]->pos[3] * sx + ox; py[i] = tri[i]->pos[1] / tri[i]->pos[3] * sy + oy; }
                         const float at_x = static_cast<float>(x) + 0.5f, at_y = static_cast<float>(y) + 0.5f;
