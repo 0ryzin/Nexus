@@ -16,7 +16,7 @@
 #include <vector>
 
 #if defined(_WIN32)
-#include <windows.h>
+extern "C" __declspec(dllimport) unsigned long __stdcall TlsAlloc(void); // (windows.h has names of its own for ours)
 #endif
 
 #include "gpu/block_linear.h"
