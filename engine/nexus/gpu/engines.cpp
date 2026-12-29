@@ -1368,19 +1368,19 @@ private:
         const char* name = MethodNameOf(Class(), m);
         return c.Gap(std::string("compute method ") + name + " (" + Hex(m) + ")");
     }
-    // A picture, stretched over a texture of the same format.
+    // A picture, stretched over a texture (`format`: the texture's; the picture has its own).
     bool Stretch(const BlitSurface& from, const TextureHeader& out, u32 format, Ctx& c) {
         const struct { u32 width, height; } in{from.width, from.height};
         // through the 2D engine: on the device where the picture is there, and with its filter
         const std::unique_ptr<Engine> copy = MakeEngine(0x902D);
-        const auto surface = [&](u32 b, u64 address, u32 width, u32 height, bool pitch, u32 pitch_bytes, const BlockLinear& bl) {
-            const std::pair<u32, u32> set[] = {{b, format}, {b + 4, pitch}, {b + 8, bl.block_height_log2 << 4 | bl.block_depth_log2 << 8}, {b + 0xC, 1}, {b + 0x14, pitch_bytes},
+        const auto surface = [&](u32 b, u32 of, u64 address, u32 width, u32 height, bool pitch, u32 pitch_bytes, const BlockLinear& bl) {
+            const std::pair<u32, u32> set[] = {{b, of}, {b + 4, pitch}, {b + 8, bl.block_height_log2 << 4 | bl.block_depth_log2 << 8}, {b + 0xC, 1}, {b + 0x14, pitch_bytes},
                                                {b + 0x18, width}, {b + 0x1C, height}, {b + 0x20, static_cast<u32>(address >> 32)}, {b + 0x24, static_cast<u32>(address)}};
             for (const auto& [m, v] : set) if (copy->Write(m, v, c) != Exec::Done) return false;
             return true;
         };
-        if (!surface(0x230, from.address, in.width, in.height, from.pitch, from.pitch_bytes, from.bl) ||
-            !surface(0x200, out.address, out.width, out.height, out.version == TicVersion::Pitch, out.pitch, BlockLinear{out.width * 4, out.height, 1, out.block_height_log2, out.block_depth_log2})) return false;
+        if (!surface(0x230, from.format, from.address, in.width, in.height, from.pitch, from.pitch_bytes, from.bl) ||
+            !surface(0x200, format, out.address, out.width, out.height, out.version == TicVersion::Pitch, out.pitch, BlockLinear{out.width * 4, out.height, 1, out.block_height_log2, out.block_depth_log2})) return false;
         const u64 du = (u64{in.width} << 32) / out.width, dv = (u64{in.height} << 32) / out.height;
         const bool same = in.width == out.width && in.height == out.height;
         const std::pair<u32, u32> go[] = {{0x290, 0}, {0x2AC, 3}, {0x88C, 1u | (same ? 0u : 0x10u)}, {0x8B0, 0}, {0x8B4, 0}, {0x8B8, out.width}, {0x8BC, out.height},
@@ -1424,16 +1424,18 @@ private:
         for (const auto& t : call.shader->textures) if (TextureHeader h; header(t.first, h)) { textures.push_back(h); note("texture", h); }
         const TextureHeader* out = nullptr;
         for (const TextureHeader& h : images) if (PlainColours(h) && Covers(call, iface, h.width, h.height)) out = &h;
-        const TextureHeader* in = nullptr;
-        for (const TextureHeader& h : textures)
-            if (out && PlainColours(h) == PlainColours(*out) && h.address != out->address && h.width < out->width && u64{h.width} * out->height == u64{h.height} * out->width) in = &h;
         c.gpu.TellOnce("a pass of a neural network over " + std::to_string(call.grid[0]) + "x" + std::to_string(call.grid[1]) + " blocks has: " + (seen.empty() ? "no pictures that are known" : seen));
         if (!out) return false;
+        // The film: what a program wrote last of the same shape and format; else what the pass reads; else one of another format. (A
+        // game keeps other pictures of the film's size beside it, for the network, in formats of their own: they are not it.)
+        const auto fits = [&](const BlitSurface& s) { return s.address && s.address != out->address && s.width <= out->width && u64{s.width} * out->height == u64{s.height} * out->width; };
+        const u32 format = PlainColours(*out);
         BlitSurface from;
-        if (in) from = AsSurface(*in, PlainColours(*in));
-        else if (last_written_.address && last_written_.format == PlainColours(*out) && last_written_.address != out->address && u64{last_written_.width} * out->height == u64{last_written_.height} * out->width) from = last_written_;
-        else return false;
-        if (!Stretch(from, *out, from.format, c)) return false;
+        for (const bool same : {true, false}) {
+            for (const BlitSurface& s : written_) if (!from.address && fits(s) && (s.format == format) == same) from = s;
+            for (const TextureHeader& h : textures) if (const u32 f = PlainColours(h); !from.address && f && (f == format) == same && fits(AsSurface(h, f)) && h.width < out->width) from = AsSurface(h, f);
+        }
+        if (!from.address || !Stretch(from, *out, format, c)) return false;
         c.gpu.TellOnce("the game enlarges a film with a neural network (" + std::to_string(from.width) + "x" + std::to_string(from.height) + " to " + std::to_string(out->width) + "x" + std::to_string(out->height) +
                        "), which NEXUS does not run yet: the film is stretched instead");
         return true;
@@ -1450,10 +1452,15 @@ private:
             std::string why;
             if (k >= call.shader->images.size() || call.shader->images[k].buffer || !ReadTextureHeader(regs_.data(), call.cbufs.data(), call.shader->handle_exprs, c.as, call.shader->images[k].handle, w, why)) continue;
             const TextureHeader h = DecodeTic(w);
-            if (const u32 f = PlainColours(h); f && Covers(call, iface, h.width, h.height)) last_written_ = AsSurface(h, f);
+            const u32 f = PlainColours(h);
+            if (!f || !Covers(call, iface, h.width, h.height)) continue;
+            size_t at = 0; // (its place, if it is there already; else the oldest one's)
+            while (at + 1 < written_.size() && written_[at].address != h.address) ++at;
+            std::copy_backward(written_.begin(), written_.begin() + static_cast<std::ptrdiff_t>(at), written_.begin() + static_cast<std::ptrdiff_t>(at) + 1);
+            written_[0] = AsSurface(h, f);
         }
     }
-    BlitSurface last_written_;
+    std::array<BlitSurface, 8> written_{}; // the newest first
     // A frame's picture through a neural network (anti-aliasing and scaling in one): its passes use the matrix units, which NEXUS
     // does not have yet. The last pass is the one that names two pictures in its constants, what goes in and what comes out; the
     // rest of the frame shows the second. NEXUS puts the game's own finished picture there (what was drawn last with the size
