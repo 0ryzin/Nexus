@@ -268,7 +268,8 @@ bool RunTable(const DrawCall& d, const ColorSurface& c, AddressSpace& as, std::v
     return covered * 2 >= c.width * c.height * Depth(c); // (what a draw leaves out would be whatever was in memory)
 }
 
-std::string DescribeDraw(const DrawCall& d, AddressSpace& as, float box[4]) {
+std::string DescribeDraw(const DrawCall& d, AddressSpace& as, float box[4], bool& inside) {
+    inside = false;
     box[0] = box[1] = INFINITY;
     box[2] = box[3] = -INFINITY;
     const auto reg = [&](u32 m) { return d.regs[m / 4]; };
@@ -298,6 +299,8 @@ std::string DescribeDraw(const DrawCall& d, AddressSpace& as, float box[4]) {
         const ir::RunResult r = ir::Run(vp, t, 200000, &error);
         if (r != ir::RunResult::Exit) return "\n    its vertex program does not end on the processor: " + error;
         const auto at = [&](u32 a) { const auto it = t.outputs.find(a); return it == t.outputs.end() ? a == 0x7C ? 1.0f : 0.0f : F(it->second); }; // (as the console has what is not written)
+        const float z = at(0x78), w = at(0x7C);
+        inside = (inside || !v) && w > 0 && z <= w && z >= (reg(0x0D7C) & 1 ? 0.0f : -w);
         const float x = at(0x70) / at(0x7C) * F(reg(0xA00)) + F(reg(0xA0C)), y = at(0x74) / at(0x7C) * F(reg(0xA04)) + F(reg(0xA10));
         if (std::isfinite(x) && std::isfinite(y)) { box[0] = std::min(box[0], x); box[1] = std::min(box[1], y); box[2] = std::max(box[2], x); box[3] = std::max(box[3], y); }
         if (v >= 3) continue;
@@ -307,6 +310,7 @@ std::string DescribeDraw(const DrawCall& d, AddressSpace& as, float box[4]) {
     }
     std::snprintf(b, sizeof b, "; %u vertices of topology %u, from %u%s, within (%g %g) (%g %g)", d.vertex_count, d.topology, d.first_vertex, d.indexed ? " by indices" : "", box[0], box[1], box[2], box[3]);
     s += b;
+    for (const auto& [a, v] : out[0]) if (a < 0x70 || (a >= 0x2C0 && a < 0x2E0)) { std::snprintf(b, sizeof b, "%s %x=%x(%g)", a < 0x70 ? "; layer, viewport or point size" : "; clip distance", a, v, F(v)); s += b; }
     s += "; others of the first:";
     u32 n = 0;
     for (const auto& [a, v] : out[0]) if ((a < 0x70 || a >= 0x80) && n++ < 16) { std::snprintf(b, sizeof b, " %x=%x(%g)", a, v, F(v)); s += b; }

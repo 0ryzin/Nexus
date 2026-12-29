@@ -2988,6 +2988,46 @@ int main(int argc, char** argv) {
                   all.find("on the card: " + std::to_string(kW * kH) + " samples covered") != std::string::npos && all.find("there afterwards: colour d5") != std::string::npos, "a draw described:\n%s", all.c_str());
             if (std::getenv("NEXUS_TEST_TOLD")) std::printf("%s\n", all.c_str());
         }
+        if (auto apart = dev->caps().depth_clip_control ? vk::Device::Create({}, gap) : nullptr; apart) { // draws that the card loses: what loses them is found, and put right where it is the driver
+            vk::VulkanRenderer own(*apart);
+            own.pipeline_cache().lose_minus_one = true;
+            Rig q(&own);
+            const auto told = [&](u32 cull) {
+                own.scene().Finish();
+                own.scene().Start();
+                q.Inc(0x1918, {cull});
+                q.Inc(0x191C, {0x900}); q.Inc(0x1920, {0x408}); // (both faces)
+                q.Draw();
+                CHECK(q.Submit(gap), "a draw that is lost: %s", gap.c_str());
+                std::string all;
+                for (const auto& s : own.scene().Finish()) all += s + "\n";
+                return all;
+            };
+            q.Setup(colours, 1.0f);
+            q.Target(0xD5, false, kW);
+            const std::string culled = told(1);
+            const std::string all = std::to_string(kW * kH);
+            CHECK(culled.find("LOST") != std::string::npos && culled.find("Drawn again: 0 samples; without culling " + all + "; without the depth planes 0; without any test " + all) != std::string::npos, "a culled draw:\n%s", culled.c_str());
+            Rig p(&own);
+            p.Setup(colours, 1.0f, -1.0f);
+            p.Target(0xD5, false, kW);
+            p.Inc(0x0D7C, {0}); p.Inc(0x193C, {0x181D}); // depths from -1 to 1, clipped
+            own.scene().Finish();
+            own.scene().Start();
+            own.Undescribed();
+            std::vector<u8> px(kW * kH * 4, 0), was(px);
+            p.Put(kTarget, was.data(), was.size());
+            p.Draw();
+            CHECK(p.Submit(gap), "a draw that the driver loses: %s", gap.c_str());
+            std::string lost;
+            for (const auto& s : own.scene().Finish()) lost += s + "\n";
+            p.Get(kTarget, px.data(), px.size());
+            CHECK(px == was && lost.find("the depths are halved") != std::string::npos && !apart->caps().depth_clip_control, "a draw that the driver loses:\n%s", lost.c_str());
+            p.Draw();
+            CHECK(p.Submit(gap), "a draw that the driver lost: %s", gap.c_str());
+            p.Get(kTarget, px.data(), px.size());
+            CHECK(std::count(px.begin(), px.end(), 0) < 100 && px != was, "a draw that the driver lost, the next time");
+        }
         // 22b2: 64 textures (two arrays of handles, the index not bounded) in one program, with global memory: the
         // descriptors of the ones past the 32nd once took the place of the memory table's
         {

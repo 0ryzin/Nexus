@@ -1632,12 +1632,24 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     g.blend = std::move(blend);
     g.bindings = std::move(bindings);
     g.attributes = std::move(attrs);
+    if (clamp_all_ && caps.depth_clamp && !depth_test && !depth_write && !depth_bounds) g.depth_clamp = true;
+    if (trial_.on) {
+        for (VkPipelineColorBlendAttachmentState& b : g.blend) b = VkPipelineColorBlendAttachmentState{};
+        g.depth_write = false;
+        if (trial_.no_cull || trial_.bare) g.cull_mode = 0;
+        if (trial_.clamp || trial_.bare) g.depth_clamp = caps.depth_clamp;
+        if (trial_.bare) {
+            g.depth_test = g.stencil_test = g.depth_bounds = false;
+            g.sample_mask = ~0u;
+            g.alpha_to_coverage = false;
+        }
+    }
     std::string why_pipe;
     // A piece of the scene may be missing for a moment while its pipeline is made: such draws come again in the next
     // picture. What may be drawn once and kept (with no depth test, or depth alone: a shadow) is waited for as long as
     // that is not seen as a stop (Patience). What covers a target and what leaves something behind in memory waits.
     const bool scenery = depth_test && !g.blend.empty();
-    const bool piece = u64{d.vertex_count} * std::max(d.instance_count, 1u) > 6 && !global_writes && std::all_of(slots.begin(), slots.end(), [&](u32 j) { return d.stages[j].shader->images.empty(); }) && !((reg(0x0744) & 1) && d.feedback_offset);
+    const bool piece = !trial_.on && u64{d.vertex_count} * std::max(d.instance_count, 1u) > 6 && !global_writes && std::all_of(slots.begin(), slots.end(), [&](u32 j) { return d.stages[j].shader->images.empty(); }) && !((reg(0x0744) & 1) && d.feedback_offset);
     bool later = false;
     const Pipeline* const made = pipelines_.Graphics(g, programs, why_pipe, piece ? &later : nullptr, !scenery);
     if (later) { ++left_out_; return {}; }
@@ -1819,7 +1831,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     queries.tess = tess;
     queries.geometry = geometry;
     VkQueryPool covered = VK_NULL_HANDLE;
-    if (explain && queries.samples < 0) {
+    if (trial_.on || (explain && queries.samples < 0)) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_OCCLUSION;
         qi.queryCount = 1;
@@ -1944,11 +1956,13 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         scene_.Draw(b, surf.targets(), texset.Describe() + texset.Volumes(as));
     }
     LogTable(d, surf, texset, as);
+    std::string told;
+    bool lost = false, inside = false; // (inside: the processor finds its depths between the planes)
     if (explain) {
         char b[700];
         std::snprintf(b, sizeof b, "draw 0x%llx 0x%llx (colour mask %x):", static_cast<unsigned long long>(d.stages[1].program_address), static_cast<unsigned long long>(d.stages[5].program_address), d.regs ? d.regs[0x1A00 / 4] : 0);
         float box[4];
-        std::string told = b + ConstantsOf(d, as) + DescribeDraw(d, as, box);
+        told = b + ConstantsOf(d, as) + DescribeDraw(d, as, box, inside);
         const VkViewport& vp = viewports[0];
         const VkRect2D& sc = scissors[0];
         std::snprintf(b, sizeof b, "\n    as drawn: %u %s, %u instances, vertex id %+d, area %d; viewport %g %g %g %g depth %g..%g%s; scissor %d %d %u %u; cull %u front %u, clamp %d, discard %d, samples %u mask %x, polygons %u, windows %u; restart %d",
@@ -1971,16 +1985,52 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             if (s->is_depth || !part.extent.width || !part.extent.height) continue;
             told += "\n    there afterwards: " + scene_.Look(*s, &part);
         }
-        scene_.Keep(std::move(told));
+        const float x0 = std::max(box[0], static_cast<float>(sc.offset.x)), y0 = std::max(box[1], static_cast<float>(sc.offset.y));
+        const float x1 = std::min(box[2], static_cast<float>(sc.offset.x) + static_cast<float>(sc.extent.width)), y1 = std::min(box[3], static_cast<float>(sc.offset.y) + static_cast<float>(sc.extent.height));
+        lost = !n && !discard && x1 - x0 >= 4 && y1 - y0 >= 4;
+    }
+    if (trial_.on) {
+        if (!dev_.Flush(why)) return fail(why);
+        trial_.samples = 0;
+        if (covered && f.vkGetQueryPoolResults(device, covered, 0, 1, 8, &trial_.samples, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) trial_.samples = 0;
     }
     if (covered) dev_.Defer([this, covered] { dev_.fn().vkDestroyQueryPool(dev_.device(), covered, nullptr); });
     cleanup();
+    if (lost && !global_writes) told += LookForLoss(d, as, inside, negative_one_to_one, depth_test || depth_write || depth_bounds);
+    if (explain) scene_.Keep(std::move(told));
     if (!surf.colors.empty() && surf.colors[0].layers.volume)
         if (std::string s = MendTable(d, surf, as); !s.empty()) notices.push_back(std::move(s));
     if (!scene_.on()) surfaces_.Trim();
     view_.BeginOperation(); // (what it does not use any more goes)
     ++draws_;
     return {};
+}
+
+std::string VulkanRenderer::LookForLoss(const DrawCall& d, AddressSpace& as, bool inside, bool negative_one_to_one, bool depth_used) {
+    const auto with = [&](Trial t) {
+        t.on = true;
+        trial_ = t;
+        const std::string e = Draw(d, as);
+        const u64 n = trial_.samples;
+        trial_ = {};
+        return e.empty() ? n : 0;
+    };
+    const u64 again = with({}), no_cull = with({.no_cull = true}), clamp = with({.clamp = true}), bare = with({.bare = true});
+    std::string s = "\n    LOST: it should be in the picture. Drawn again: " + std::to_string(again) + " samples; without culling " + std::to_string(no_cull) + "; without the depth planes " + std::to_string(clamp) +
+                    "; without any test " + std::to_string(bare);
+    if (again || !clamp || !inside) return s;
+    // The planes take what lies on them or between them. First NEXUS brings the depths to 0..1 itself; if that is not enough, the
+    // planes are left out where no depth is used.
+    if (negative_one_to_one && dev_.caps().depth_clip_control) {
+        dev_.DistrustDepthClipControl();
+        s += ". From now on the depths are halved in the programs";
+        notices.push_back("this graphics driver loses draws whose depths go from -1 to 1: NEXUS brings them to 0..1 itself");
+    } else if (!depth_used && !clamp_all_) {
+        clamp_all_ = true;
+        s += ". From now on nothing is clipped in depth where no depth is used";
+        notices.push_back("this graphics driver loses draws on the near or far plane: where no depth is used, nothing is clipped there");
+    }
+    return s;
 }
 
 // CLEAR_SURFACE (clb197.h): Z_ENABLE 0, STENCIL_ENABLE 1, R/G/B/A_ENABLE 2..5, MRT_SELECT 9:6 (a

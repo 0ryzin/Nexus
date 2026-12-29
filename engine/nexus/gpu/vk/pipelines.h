@@ -97,6 +97,7 @@ public:
     size_t size() const { return graphics_.size() + compute_.size(); }
     // The setting "compile shaders in the background while playing": what may wait for its pipeline is up to the caller.
     bool background = false;
+    bool lose_minus_one = false; // (tests: a driver that takes no depths below 0)
     unsigned helpers = 0; // threads for it (0: by the processor)
     size_t waiting() const { return pending_.size(); }
     u64 made_ns() const { return made_ns_; }       // how long making those took

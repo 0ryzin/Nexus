@@ -59,6 +59,7 @@ public:
     bool LatestPicture(AddressSpace& as, BlitSurface& b, u64 other_than) override { return surfaces_.Latest(as, b, other_than); }
     u64 blits() const { return blits_; }
     std::string Dispatch(const ComputeCall& call, AddressSpace& as) override;
+    void Undescribed() { explained_.clear(); } // (tests)
     bool HalvesDepth() const override { return !dev_.caps().depth_clip_control; }
     bool HasGeometryPrograms() const override { return dev_.caps().geometry; }
     std::shared_ptr<shader::ShaderCache> NewShaderCache() override;
@@ -187,6 +188,11 @@ private:
     std::map<u64, bool> table_right_;                        // by program: whether what the graphics card drew was a table
     std::map<u64, std::vector<u8>> mended_;                  // by program and constants
     std::string ConstantsOf(const DrawCall& d, AddressSpace& as);
+    // A draw that the report explains covers nothing on the card though the processor finds it in the picture: it is drawn again
+    // (nothing is written) with parts of its state off, which says what loses it (Explain).
+    struct Trial { bool on = false, no_cull = false, clamp = false, bare = false; u64 samples = 0; } trial_;
+    std::string LookForLoss(const DrawCall& d, AddressSpace& as, bool inside, bool negative_one_to_one, bool depth_used);
+    bool clamp_all_ = false; // depths are not clipped where nothing else uses them: this device lost such draws (LookForLoss)
     std::set<u64> explained_; // draws whose constants the report has
     void LogTable(const DrawCall& d, const SurfaceSet& surf, const TextureSet& textures, AddressSpace& as);
     void LogDispatch(const ComputeCall& c, const std::vector<u32>& images, const std::string& textures, AddressSpace& as);

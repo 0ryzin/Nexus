@@ -192,7 +192,7 @@ std::string Pipelines::Make(const GraphicsState* s, const std::vector<ShaderPtr>
     VkPipelineViewportDepthClipControlCreateInfoEXT clip_ci{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT};
     clip_ci.negativeOneToOne = VK_TRUE;
     VkPipelineViewportStateCreateInfo vs{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-    if (s->negative_one_to_one) vs.pNext = &clip_ci;
+    if (s->negative_one_to_one && !lose_minus_one) vs.pNext = &clip_ci;
     vs.viewportCount = vs.scissorCount = s->viewports;
     VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     rs.depthClampEnable = s->depth_clamp;

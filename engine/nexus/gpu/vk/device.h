@@ -124,6 +124,7 @@ public:
     std::mutex& queue_lock() { return queue_lock_; } // for use of the queue outside this class
     u32 queue_family() const { return family_; }
     const Capabilities& caps() const { return caps_; }
+    void DistrustDepthClipControl() { caps_.depth_clip_control = false; } // (VulkanRenderer::LookForLoss)
     // vkGetPhysicalDeviceFormatProperties, asked once: draws look at it for every attribute and texture.
     const VkFormatProperties& FormatProperties(VkFormat f) const;
 
