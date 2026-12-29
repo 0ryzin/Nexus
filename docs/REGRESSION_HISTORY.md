@@ -1259,6 +1259,19 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 24 showed** (29 Dec 2026, 02:14), and what was changed for test build 25. None of it has been tried with the games since.
+  *Final Fantasy Resonance*, colours turned round, warped. **Probable cause:** the table of colours was still never drawn. Its geometry program bounds the vertex index with S2R INVOCATION_INFO, which NEXUS gave as 0, so it read
+  vertex 0 three times: no triangle. (What the register holds: from Lichii.) `test_vk_renderer`, "vertices bounded", fails without the fix; a table that comes out wrong is now also mended when a geometry program draws it.
+  *Both*, shaders not loaded. **Cause, NEXUS's own mistake:** the cache file's layout had changed in build 24 without a new number, so every file was "bad entry 0". `test_shader_cache` now watches the layout, older layouts stay readable
+  (build 24's too), and a file that cannot be read is kept as `.shaders.unread` and told.
+  *Ocarina of Time*, no film: decoded rightly, but the stand-in for the neural network looked only at the picture written last, which was another one. `FilmStandIn` looks through the last eight, by shape and format.
+  Its stops of 17 to 31 s: the file being unpacked was read under the kernel's lock and through a `FILE` shared with the writer. `SideFile` has a handle for each, and nothing that waits for a disk is read under that lock.
+  Its crawl after 100 s: the thread that looks for endless loops noted 41 million steps; now 4,000.
+  *Speed of Final Fantasy Resonance:* a stencil that was drawn and then sampled went back through the processor (368 times, 23 ms each): sampled on the card now. Pictures that the game's own code reads each frame (2,682 times) are copied by the
+  work that makes them. Changes of mappings made every processor thread forget all of its addresses: now only what changed.
+  Found on the way (`test_jit`, "CoresAndDevices"): a store could be missed when a page began to be watched at the same moment.
+  *Ocarina's menu is still missing and the reason is not known.* What the draws have is in the report now (corners, colours, state).
+  About 77 of its programs read a texture's handle from a table in memory, and their draws were left out: `draw_value.cpp` works such handles out before the draw (`test_vk_ampere`, scene 2). Whether the menu needs them is not known.
 - **What test build 23 showed** (26 Dec 2026, 22:40). *Final Fantasy Resonance*, blue again in the world. **Cause found:** the 32 slices of its table of colours are drawn with a geometry program that lets its triangles
   through (bit 24 of the first word of its header) and only names the slice. The engine took it for an ordinary one that emits nothing, so nothing was drawn, and the table held whatever the card's memory held before: coloured
   noise in build 22, ff000000 now, which is blue in a table of ten bits. The same programs draw the volumes of light in the world. Fixed in `EmitSpirv` (`PassThrough`), tested with slices of a 3D target

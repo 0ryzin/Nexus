@@ -693,3 +693,19 @@ most (driver 1,488 because of programs taken to write anywhere). *Ocarina of Tim
 Changed for build 24, not measured with a game: see "What test build 23 showed". The zstd decoder unpacks about 540 MB/s here (reference library: 730).
 
 (For build 21's table: the parts overlap, the driver keeps the game's own memory.) New in the log since build 22: "images in the card's memory: used, filled; guest memory for programs: parts asked for late". No numbers with build 22 yet.
+
+### Changed for test build 25 (measured in the sandbox: 2 processors, a software renderer; no game, no graphics card)
+
+| What | Before | After |
+|---|---|---|
+| Three cores writing and reading shared memory while pages are watched, 4 MiB, a round | 462 ns | 20 ns |
+| ... 16 MiB | 373 ns | 24 ns |
+| ... 64 MiB | 589 ns | 160 ns |
+| AV1, 1920x1080, one thread, three films | 38 / 32 / 37 ms a picture | 26 / 21 / 26 ms |
+| AV1, the same, four helpers on two processors | 24.6 / 23.5 / 24.4 ms | 14.7 / 12.7 / 14.6 ms |
+
+For comparison on the same machine: ffmpeg with libdav1d takes about 11 ms a picture with one thread and 7 with two. NEXUS's own decoder is still about twice as slow. (AVX2: transforms eight numbers at a time, prediction and CDEF
+sixteen samples; a picture is read by one thread and put together by others.)
+
+What test build 24's log of *Final Fantasy Resonance* named (97 s, 1,332 frames): a depth target back through the processor 368 times (8.7 s), images for the game's code 2,682 times (3.3 s), lists of commands 1,439 times (1.5 s). The first two are
+changed; the third is not. The report now also says which programs the card's own time goes to.

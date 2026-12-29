@@ -35,8 +35,11 @@ enlarging, restoration, film grain) follow the tiles in rows of blocks on helper
 
 - **Checked:** 18 small films (8, 10 and 12 bits, 4:2:0, 4:2:2, 4:4:4, grey, grain, tiles, enlarging, pictures of changing size, screen content, lossless, segments, matrices) in `test_video`, equal to
   libdav1d's output in every byte, and larger ones by hand. 440 damaged films under ASan and UBSan, and TSan: no report.
-- **Speed:** `docs/PERFORMANCE.md`. It is about two and a half times slower than dav1d on one thread, which has hand-written assembly for nearly everything, and fast enough for 1920x1080 at 60 pictures a second.
-- **No game has played a film with it yet.**
+- **Speed:** `docs/PERFORMANCE.md`. It is about twice as slow as dav1d, which has hand-written assembly for nearly everything.
+- **Threads:** the bitstream of a picture is read by one thread, which only notes what each row of blocks needs; others put the rows together, each a little behind the one above; the filters follow. Up to three pictures are under way.
+- **A game's film was decoded with it** (*Ocarina of Time*, test build 24: right pixels in memory), though not yet seen on the screen.
+- **The card's own AV1 decoder** (Vulkan Video; an RTX 4060 has one) would be faster than any of this. Not begun: there is no device here to test it. The plan: a Vulkan device of its own, its first pictures compared byte by byte with this
+  decoder's, and this decoder as soon as one differs.
 
 ## Checks
 

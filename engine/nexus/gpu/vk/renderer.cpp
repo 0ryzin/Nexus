@@ -691,7 +691,7 @@ std::string VulkanRenderer::ConstantsOf(const DrawCall& d, AddressSpace& as) {
                 const bool plain = !no_number && std::fabs(f) >= 1e-6f && std::fabs(f) < 1e7f; // (others are handles and addresses)
                 if ((no_number && odd <= 6) || (plain && told < 24)) { told += plain; std::snprintf(b, sizeof b, " %x=%g", at, f); values += b; }
             }
-            std::snprintf(b, sizeof b, " %u: %u bytes of %u, %u there, %u words not 0, %u not numbers", i, n, k.valid ? k.size : 0, there * 4, set, odd);
+            std::snprintf(b, sizeof b, " %u: %u bytes of %u at 0x%llx, %u there, %u words not 0, %u not numbers", i, n, k.valid ? k.size : 0, static_cast<unsigned long long>(k.address), there * 4, set, odd);
             line += b + (values.empty() ? "" : " (" + values.substr(1) + ")") + ";";
         }
     }

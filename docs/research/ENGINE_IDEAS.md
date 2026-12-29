@@ -27,6 +27,19 @@ commit for each.
 - **Instructions of the Switch's shaders:** those that Lichii refuses (integer IMAD and IMUL, FCHK, SUATOM.CAS, some video instructions and more) are mostly translated here. What NEXUS still refuses is told by name in the report.
 - **Compared by lists of names and numbers only;** nothing was copied. What such lists do not show: flags inside headers and descriptors, which is where this one hid.
 
+## What was compared for test build 25
+
+Eden's published list of fixes (its pull request builds, 28 Dec 2026) was read as a list of what games need; no code was opened. Of about ninety entries NEXUS had most already: the 32-bit compare-and-swap that *Final Fantasy Resonance* uses,
+quads and strips, colours in BGRA vertices, ASTC and ETC2 by the specification, the new atomic instructions, device numbers used again, the console's counters. Missing here, and added:
+
+- tessellation without a control program (`PassControlProgram`: one in the console's own machine language, with the levels of the registers),
+- the second colour of two-colour blending when the program writes none (black, not what was there before),
+- textures whose header names more levels than their size has,
+- barriers with a number other than 0, and 64-bit additions without a result.
+
+Not taken over: timing of memory writes (NEXUS follows the order itself), driver workarounds for Qualcomm and AMD (no such device to test on).
+Ryubing's 1.4 list: indirect draws' buffers fetched before the pass begins; here their arguments still go through the processor (1,439 times in the last log), which is the next thing to change.
+
 ## What a real game showed (test build 22, Final Fantasy Resonance, RTX 4060)
 
 The graphics card was used to a fifth, and the thread that feeds it took about 75 ms for a picture of 320 draws. A model of
