@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <iterator>
 
+#include "common/thread_block.h"
+
 namespace nexus::gpu {
 
 // ---------------- syncpoints ----------------
@@ -250,12 +252,10 @@ bool AddressSpace::Unmap(u64 gpu_addr) {
 const AddressSpace::Mapping* AddressSpace::Find(u64 gpu_addr, u64* base) const {
     // What was found lately, by thread: the same few mappings are asked for all the time. (A generation belongs to one address
     // space, and is another one after every change.)
-    struct Found { u64 generation = 0, lo = 0, hi = 0; const Mapping* m = nullptr; };
-    static thread_local Found found[64];
-    Found& f = found[(gpu_addr >> 16 ^ gpu_addr >> 24) & 63];
+    ThreadBlock::Found& f = MyThread().found[(gpu_addr >> 16 ^ gpu_addr >> 24) & 63];
     if (f.generation == generation_ && gpu_addr >= f.lo && gpu_addr < f.hi) {
         if (base) *base = f.lo;
-        return f.m;
+        return static_cast<const Mapping*>(f.what);
     }
     auto it = mappings_.upper_bound(gpu_addr);
     if (it == mappings_.begin()) return nullptr;

@@ -23,6 +23,7 @@
 #include <span>
 #include <vector>
 
+#include "common/thread_block.h"
 #include "common/guest_memory.h"
 
 namespace nexus::mem {
@@ -166,9 +167,7 @@ private:
     static constexpr unsigned kPlaces = 16;
     struct alignas(64) Readers { std::atomic<int> n{0}; };
     static unsigned Place() {
-        static std::atomic<unsigned> next{0};
-        thread_local const unsigned mine = next.fetch_add(1, std::memory_order_relaxed) % kPlaces;
-        return mine;
+        return MyThread().number % kPlaces;
     }
     std::array<Readers, kPlaces> readers_{};
     std::atomic<bool> writer_{false};
