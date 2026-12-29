@@ -44,6 +44,7 @@ Only what was seen on a user's computer. A start is not "works".
 | Final Fantasy Resonance (0100606026F12000) | 1.0.0 | 0.9.14 test 23 (`cfd45fd`) | Windows, RTX 4060 | Logos and menu right, 30 pictures a second in the menu; the world is blue and at 8 to 9 (26 Dec, 22:40). Cause of the blue found and changed for build 24, **not tried** |
 | Zelda: Ocarina of Time (0400486024DEC000) | v131072 | 0.9.14 test 24 | Windows, RTX 4060 | Menu music, black screen, no film, no menu, freezes of 17 to 31 s, then a crawl (29 Dec, 02:14). Causes of the film, the freezes and the crawl found; the menu's not |
 | Final Fantasy Resonance (0100606026F12000) | 1.0.0 | 0.9.14 test 24 | Windows, RTX 4060 | Menu at 28 to 32 fps, world visible at 2 to 12 fps with wrong colours, shaders not loaded from the cache (29 Dec, 02:14). Probable cause of the colours found; not tried since |
+| Final Fantasy Resonance (0100606026F12000) | 1.0.0 | 0.9.14 test 25 (`812c48e`) | Windows, RTX 4060 | Colours right; menu 29 to 30 pictures a second, world 2 to 18 with stops (29 Dec, 13:11); **ended when teleporting** (a damaged command list). Changes in source, **not tried** |
 | Zelda: Ocarina of Time (0400486024DEC000) | v131072 | 0.9.14 (`787bd0a`) | Windows, RTX 4060 | Cannot run: a Switch 2 game. The independent engine is for the original Switch |
 | Zelda: Ocarina of Time (0400486024DEC000) | v131072 | 0.9.14 test 9 (`adf4f37`) | Windows, RTX 4060 | Starts as a Switch 2 game and stops at its first request to the system, no picture (24 Dec, 19:40). What follows it was written since; to be tried with build 10 |
 | Zelda: Ocarina of Time (0400486024DEC000) | v131072 | 0.9.14 test 9b (`a0ba5f0`) | Windows, RTX 4060 | Past the system's first requests (24 Dec, 20:56); ends itself when a heap of 6.7 GiB is refused. No picture yet. Fixed for build 10 |
@@ -61,6 +62,7 @@ Only what was seen on a user's computer. A start is not "works".
 | Zelda: Ocarina of Time (0400486024DEC000) | v131072 | 0.9.14 test 21 (`0a921bf`) | Windows, RTX 4060 | Runs, sound, all black (26 Dec): every picture is exactly zero; reads its save; up to 9.2 GB of RAM. Probable cause (the display's brightness told as 0) changed in source, **not tried** |
 | Zelda: Ocarina of Time (0400486024DEC000) | v131072 | 0.9.14 test 22 (`62adda0`) | Windows, RTX 4060 | Black screen, then NEXUS itself ended (26 Dec): a mistake in the shader translator. Fixed, and its films are decoded now |
 | Zelda: Ocarina of Time (0400486024DEC000) | v131072 | 0.9.14 test 23 (`cfd45fd`) | Windows, RTX 4060 | Runs without a crash, music, black screen, stops of 130 to 400 ms and more (26 Dec, 22:39). The report shows the film being decoded with its right colours; it is lost in the network that enlarges it. Changed for build 24, **not tried** |
+| Zelda: Ocarina of Time (0400486024DEC000) | v131072 | 0.9.14 test 25 (`812c48e`) | Windows, RTX 4060 | Runs, menu music, buttons work, black screen (29 Dec, 13:11). The film's stand-in refused its last pass; why the menu's draws leave nothing is not known. Changes in source, **not tried** |
 
 ## Local multiplayer (0.9.8, engine patch 0050)
 

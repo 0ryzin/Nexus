@@ -707,5 +707,17 @@ Changed for build 24, not measured with a game: see "What test build 23 showed".
 For comparison on the same machine: ffmpeg with libdav1d takes about 11 ms a picture with one thread and 7 with two. NEXUS's own decoder is still about twice as slow. (AVX2: transforms eight numbers at a time, prediction and CDEF
 sixteen samples; a picture is read by one thread and put together by others.)
 
+### Changed for test build 26 (measured in the sandbox: 2 processors, a software renderer; no game, no graphics card)
+
+| What | Before | After |
+|---|---|---|
+| `gpu_bench 15 1200 0 4 0 60 400`: 1,200 draws, 400 signals a picture | 401 batches, 442 ms a picture | 110 batches, 325 ms |
+| ... 300 draws, 100 signals | 101 batches, 162 ms | 30 batches, 157 ms |
+
+AV1 is where it was (15 to 19 ms a picture with one thread, 8 to 9.5 ms for ffmpeg with libdav1d in the same hour): six factors instead of eight in the prediction gained about 1 percent.
+
+What test build 25's log says (RTX 4060). *Final Fantasy Resonance*: 109 s, 1,727 pictures, 33.6 ms in the middle, 463 over 50 ms; world 6.9 to 12.2 pictures a second with 1,217 to 1,272 draws a picture, the card at work for 21 to 26 ms of
+each, 13 to 54 waits; 5,304 MiB at most (game 2,813, driver 1,390, code 356). Half of the card's time went to copies and clears. *Ocarina of Time*: 44 pictures a second, 6.9 GB at most.
+
 What test build 24's log of *Final Fantasy Resonance* named (97 s, 1,332 frames): a depth target back through the processor 368 times (8.7 s), images for the game's code 2,682 times (3.3 s), lists of commands 1,439 times (1.5 s). The first two are
 changed; the third is not. The report now also says which programs the card's own time goes to.

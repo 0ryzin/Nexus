@@ -6,6 +6,9 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 
 ## Unreleased (after the 0.9.14 packages)
 
+- **NEXUS's own engine is simply called NEXUS** where the engine's name is shown.
+- **Test build 26** (none of it tried with a game yet): *Final Fantasy Resonance* no longer ends at a damaged list of graphics commands; far fewer, larger parcels of work for the graphics card; new shaders are translated and made in the
+  background, so that a piece of the scene appears a moment later instead of the game stopping; the film of *Ocarina of Time* is found when its network makes several pixels at a time; draws that a graphics card loses are found and explained in the report.
 - **Test build 25 of NEXUS's own engine** (none of it tried with a game yet): shaders of earlier runs are loaded again (build 24 could not read them); *Final Fantasy Resonance*'s table of colours is drawn; the film of *Ocarina of Time* is
   found and shown; long freezes while a file is unpacked are gone; much less waiting for the graphics card and between the processor's cores; textures that a program finds through a table in memory.
 - **NEXUS's own AV1 decoder takes a third less time for a picture**, and spreads it over more threads.

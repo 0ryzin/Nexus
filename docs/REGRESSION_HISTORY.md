@@ -1259,6 +1259,20 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 25 showed** (29 Dec 2026, 13:11), and what was changed for test build 26. None of it has been tried with the games since.
+  *Final Fantasy Resonance*: colours right. **It stopped when teleporting:** a word in one of its lists of graphics commands (0x2000000) is no command, and NEXUS ended the game there. (The user was first told that a display command was
+  missing: wrong, the error only surfaced there.) **Where the word comes from is not known.** Now the rest of that one list is left out and told, with its address and what came before it (`RunChannel`; `test_gpu_cp`, "a damaged list").
+  *Its speed* (menu 29 to 30 pictures a second, world 2 to 18). The slow pictures had up to 1,430 waits for the card, 230 to 490 ms of them. **Causes found by reading:** every semaphore the game releases sent the work so far to the card by itself, and
+  only seven such batches could be on their way; memory that a program wrote once and later ones only read counted as being written until the last reader was done; pictures were sent to the game's memory at every signal, 72 times a
+  picture, also when nobody read them any more. Changed: signals close to each other share a batch (`VulkanRenderer::Submit`, `Holds`; `NEXUS_VK_HOLD=0` is the old way), 31 batches in flight, `InPlaceUse::written`, `SendAhead` stops for
+  pictures nobody comes for. How much of the slow pictures that explains only the game can tell.
+  *Stops for shaders:* programs are translated by other threads now as well, not only pipelines (`ShaderCache::GetOrLater`); most draws may be left out for a moment, and what is drawn once is waited for 24 ms at most in a row (`common/patience.h`).
+  Still waited for in full: up to six vertices (what covers a target), programs that write to memory, compute programs.
+  *Ocarina of Time*, black: the film is decoded rightly, but the stand-in for its neural network refused it (the network's last pass makes several pixels a thread). It takes the largest picture the pass can make now, and says why when it
+  refuses. **The menu: not known.** Every draw that leaves nothing has its corners on the near plane (depth -1 of -1..1); the one kind that has not is black for want of the film. The same state draws rightly on software Vulkan. So the
+  report counts what each such draw covers on the card, draws lost ones again with parts of their state off, and where only the depth planes lose them NEXUS brings the depths to 0..1 itself from then on (`LookForLoss`; tested with a
+  pretended driver that loses them, `test_vk_renderer`, "a draw that the driver loses").
+  A copy over the whole of a drawn picture no longer brings the drawing back first (`Overwritten`; the game lost 2.6 s to some such copies; whether to these is not known).
 - **What test build 24 showed** (29 Dec 2026, 02:14), and what was changed for test build 25. None of it has been tried with the games since.
   *Final Fantasy Resonance*, colours turned round, warped. **Probable cause:** the table of colours was still never drawn. Its geometry program bounds the vertex index with S2R INVOCATION_INFO, which NEXUS gave as 0, so it read
   vertex 0 three times: no triangle. (What the register holds: from Lichii.) `test_vk_renderer`, "vertices bounded", fails without the fix; a table that comes out wrong is now also mended when a geometry program draws it.

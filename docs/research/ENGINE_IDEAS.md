@@ -40,6 +40,19 @@ quads and strips, colours in BGRA vertices, ASTC and ETC2 by the specification, 
 Not taken over: timing of memory writes (NEXUS follows the order itself), driver workarounds for Qualcomm and AMD (no such device to test on).
 Ryubing's 1.4 list: indirect draws' buffers fetched before the pass begins; here their arguments still go through the processor (1,439 times in the last log), which is the next thing to change.
 
+## What was compared for test build 26: which operating system the others run
+
+None of them runs Nintendo's. Ryujinx (and Ryubing after it) and yuzu's family (Eden, Lichii, Fritchii) write the console's kernel and services anew and give games the answers they expect; oboromi does so for the Switch 2, without a game yet.
+Real firmware is used for its data (fonts, the Mii library, certificates) and for system applets that a user starts. NEXUS does the same with xenOS, in its own code; the user's firmware gives it fonts and data.
+
+- **Native execution** (Banana Native, nxnative; Android and Apple): the phone's processor speaks the console's language, so the game's code runs as it is, and only the system and the graphics are replaced. Not possible on a PC with an x86 processor;
+  NEXUS's ARM64 build could do it later.
+- **Translation before the start** (Suyu 0.0.4, NX2navi for this one game): the processor's part is translated once, the graphics as in an emulator. NEXUS translates while the game runs. In the two test games the graphics thread and the waits
+  cost more than that; keeping translated code on the disk (as Ryujinx does) stays on the list.
+- **Eden** sells the card's time as shorter than it is ("Fast GPU Time") so that games keep their resolution up. NEXUS's games ask for the real time; not taken over.
+
+Taken as ideas for build 26, written from scratch: work for the card collected into larger parcels; shader translation on threads of its own.
+
 ## What a real game showed (test build 22, Final Fantasy Resonance, RTX 4060)
 
 The graphics card was used to a fifth, and the thread that feeds it took about 75 ms for a picture of 320 draws. A model of
@@ -53,4 +66,5 @@ such a picture (`gpu_bench 6 300 0 8 0 100`: 300 draws with 16 textures each, 12
 - Ryujinx: [translation cache](https://wccftech.com/ryujinx-nintendo-switch-emulator-version-1-0-4709-loading-times-70/amp/), [memory modes](https://github.com/jcm93/Ryujinx); Ryubing continues it
 - Eden: [0.2.0](https://retro-replay.com/eden-version-0-2-0/), [0.1.0](https://newreleases.io/project/github/eden-emulator/Releases/release/v0.1.0)
 - Switch 2: [what runs at all](https://www.tweaktown.com/articles/11712/is-there-a-working-switch-2-emulator-for-pc-heres-what-you-can-play-right-now/index.html) (Lichii, Eglantine), [the older projects](https://tech-insider.org/?p=32349) (Pound, oboromi, Voland), [an overview](https://tecnobits.net/?p=98306) (Hokkaido, Fritchii)
+- Systems and native execution: [Ryujinx's HLE](https://mintlify.com/yakushabb/mirror-ryujinx/architecture/hle), [oboromi's services](https://www.mintlify.com/0xNikilite/oboromi/architecture/services), [Banana Native in Hokkaido](https://www.androidauthority.com/switch-2-emulator-native-ports-banana-native-3736425/), [native execution](https://heldgames.com/guides/switch-games-native-apple-android), [Suyu's recompiler](https://heldgames.com/guides/suyu-recompiler-switch-x86), [NX2navi](https://www.tweaktown.com/rss/click/articles/11711/?c=reviews)
 - AV1: the AV1 Bitstream & Decoding Process Specification, Alliance for Open Media
