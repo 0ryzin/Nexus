@@ -553,6 +553,7 @@ void Session::Run() {
     opt.save_root = S(own / "save");
     opt.renderer = renderer.get();
     opt.shader_cache = disk->shaders();
+    opt.shader_cache->background = shown.background_shaders;
     opt.audio = audio_;
     opt.keep_going = req_.keep_going;
     std::string present_error;
@@ -859,7 +860,7 @@ void Session::Run() {
             c.read_bytes = rt.kernel().read_stats().bytes;
             c.read_ns = rt.kernel().read_stats().ns;
             c.read_worst_ns = rt.kernel().read_stats().worst_ns;
-            c.left_out = renderer->left_out();
+            c.left_out = renderer->left_out() + shaders->left_out;
             c.pipeline_worst_ns = p.worst_ns();
             c.video_memory = device->VideoMemoryInUse();
             return c;

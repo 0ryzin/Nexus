@@ -18,6 +18,9 @@
 #pragma once
 
 #include <array>
+#include <condition_variable>
+#include <deque>
+#include <thread>
 #include <functional>
 #include <map>
 #include <memory>
@@ -26,6 +29,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/patience.h"
 #include "gpu/shader/opt.h"
 #include "gpu/shader/spirv.h"
 
@@ -102,6 +106,13 @@ public:
     // The compiled shader for these bytes, from the cache or compiled now.
     std::shared_ptr<const CompiledShader> Get(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, u64 code_hash = 0); // code_hash: HashCode(guest), if known
     static u64 HashCode(const std::vector<u8>& guest);
+    // The same, but one that is not there yet is compiled by another thread: null, unless it is done within a moment, or within
+    // what `patience` allows when `wait_a_little`. It is asked for again with the next such draw.
+    std::shared_ptr<const CompiledShader> GetOrLater(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, u64 code_hash, bool wait_a_little);
+    bool background = false; // the setting "compile shaders in the background while playing" (what may do without its program is up to the caller)
+    Patience patience;
+    u64 left_out = 0;        // draws that did not wait for their program
+    ~ShaderCache();
     // From now on the shader with this key (CompiledShader::cache_key) is given as a refused one: the graphics card was lost in it.
     // `key` was made by the compiler of `version`; `why` is what was known then.
     void Suspect(u64 key, u32 version, const std::string& why);
@@ -138,6 +149,16 @@ private:
     CacheConfig config_;
     std::unordered_map<u64, u64> carried_;
     mutable std::mutex lock_;
+    // one that another thread compiles
+    struct Job { SpirvStage stage; std::vector<u8> guest; StageInterface iface; u64 code_hash; bool started = false, done = false; };
+    std::shared_ptr<const CompiledShader> Make(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, u64 quick, bool apart);
+    std::shared_ptr<const CompiledShader> Look(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, u64 quick); // under lock_
+    void Help();
+    std::map<u64, std::shared_ptr<Job>> pending_; // by Quick; under lock_, as the three below
+    std::deque<std::shared_ptr<Job>> jobs_;
+    bool stop_ = false;
+    std::vector<std::thread> threads_;
+    std::condition_variable work_, finished_;
     static u64 Quick(SpirvStage stage, u64 code_hash, const StageInterface& iface); // of this run only: Key is what the file has
     std::multimap<u64, std::shared_ptr<const CompiledShader>> entries_;                  // by Key
     std::unordered_multimap<u64, std::shared_ptr<const CompiledShader>> quick_;         // the same ones, by Quick: looked up at every draw

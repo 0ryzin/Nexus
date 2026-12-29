@@ -145,6 +145,7 @@ public:
     // Descriptor writes into `set`; `infos` must stay alive until the writes are made.
     void AddWrites(VkDescriptorSet set, std::vector<VkDescriptorImageInfo>& infos, std::vector<VkWriteDescriptorSet>& writes) const;
     void Destroy();
+    std::string Contents(AddressSpace& as) const; // how much of what is in memory for each is not 0, and whether its image is that
     std::string Volumes(AddressSpace& as) const; // some texels, as they are in memory, of the volumes among them
     std::string Describe() const; // for SceneLog: where they are, their formats and sizes
     void Recorded(); // after the operation: buffers that its programs read in place are noted

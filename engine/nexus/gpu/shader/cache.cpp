@@ -369,20 +369,35 @@ std::shared_ptr<const CompiledShader> ShaderCache::Get(SpirvStage stage, const s
         }
     return it->second ? it->second : found;
 }
+std::shared_ptr<const CompiledShader> ShaderCache::Look(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, u64 quick) {
+    auto [lo, hi] = quick_.equal_range(quick);
+    for (auto it = lo; it != hi; ++it) {
+        const CompiledShader& e = *it->second;
+        if (e.stage == stage && e.guest == guest && SameIface(e.iface, iface)) return it->second;
+    }
+    if (lo != hi) ++stats_.collisions;
+    return nullptr;
+}
 std::shared_ptr<const CompiledShader> ShaderCache::Find(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, u64 code_hash) {
     const u64 quick = Quick(stage, code_hash ? code_hash : HashCode(guest), iface);
     {
-        std::lock_guard<std::mutex> l(lock_);
-        auto [lo, hi] = quick_.equal_range(quick);
-        bool collided = false;
-        for (auto it = lo; it != hi; ++it) {
-            const CompiledShader& e = *it->second;
-            if (e.stage == stage && e.guest == guest && SameIface(e.iface, iface)) { ++stats_.hits; return it->second; }
-            collided = true;
+        std::unique_lock<std::mutex> l(lock_);
+        if (auto e = Look(stage, guest, iface, quick)) { ++stats_.hits; return e; }
+        if (const auto p = pending_.find(quick); p != pending_.end()) { // another thread has it: it is waited for, or taken from it
+            const std::shared_ptr<Job> j = p->second;
+            if (j->started) {
+                finished_.wait(l, [&] { return j->done; });
+                if (auto e = Look(stage, guest, iface, quick)) { ++stats_.hits; return e; }
+            } else {
+                jobs_.erase(std::find(jobs_.begin(), jobs_.end(), j));
+                pending_.erase(p);
+            }
         }
-        if (collided) ++stats_.collisions;
         ++stats_.misses;
     }
+    return Make(stage, guest, iface, quick, false);
+}
+std::shared_ptr<const CompiledShader> ShaderCache::Make(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, u64 quick, bool apart) {
     StageInterface on_device = iface;
     on_device.gather_nudge = config_.gather_nudge;
     on_device.wide_lanes = config_.wide_lanes;
@@ -393,11 +408,73 @@ std::shared_ptr<const CompiledShader> ShaderCache::Find(SpirvStage stage, const 
     NoteFlatInputs(*compiled);
     std::lock_guard<std::mutex> l(lock_);
     const u64 took = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
-    stats_.compile_ns += took;
-    Work::Did(Work::Programs, took);
+    if (!apart) { // (the time is what the renderer waited)
+        stats_.compile_ns += took;
+        Work::Did(Work::Programs, took);
+    }
     entries_.emplace(key, compiled);
     quick_.emplace(quick, compiled);
     return compiled;
+}
+void ShaderCache::Help() {
+    std::unique_lock<std::mutex> l(lock_);
+    for (;;) {
+        work_.wait(l, [&] { return stop_ || !jobs_.empty(); });
+        if (stop_) return;
+        const std::shared_ptr<Job> j = std::move(jobs_.front());
+        jobs_.pop_front();
+        j->started = true;
+        const u64 quick = Quick(j->stage, j->code_hash, j->iface);
+        l.unlock();
+        try {
+            Make(j->stage, j->guest, j->iface, quick, true);
+            l.lock();
+        } catch (const std::exception& e) {
+            auto refused = std::make_shared<CompiledShader>();
+            refused->stage = j->stage;
+            refused->guest = j->guest;
+            refused->iface = j->iface;
+            refused->error = std::string("the compiler failed: ") + e.what();
+            l.lock();
+            quick_.emplace(quick, std::move(refused)); // (not in the file)
+        }
+        j->done = true;
+        pending_.erase(quick);
+        finished_.notify_all();
+    }
+}
+std::shared_ptr<const CompiledShader> ShaderCache::GetOrLater(SpirvStage stage, const std::vector<u8>& guest, const StageInterface& iface, u64 code_hash, bool wait_a_little) {
+    if (!code_hash) code_hash = HashCode(guest);
+    const u64 quick = Quick(stage, code_hash, iface);
+    {
+        std::unique_lock<std::mutex> l(lock_);
+        if (!Look(stage, guest, iface, quick)) {
+            auto& j = pending_[quick];
+            const bool first = !j;
+            const auto from = std::chrono::steady_clock::now();
+            if (first) {
+                j = std::make_shared<Job>(Job{stage, guest, iface, code_hash});
+                ++stats_.misses;
+                if (threads_.empty())
+                    for (unsigned k = 0, n = std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u); k < n; ++k) threads_.emplace_back([this] { Help(); });
+                jobs_.push_back(j);
+                work_.notify_one();
+            }
+            const std::shared_ptr<Job> mine = j; // (it leaves pending_ when it is done)
+            if (const auto left = wait_a_little ? patience.Left() : Patience::ns(first ? 1000000 : 0); left.count() > 0) finished_.wait_for(l, left, [&] { return mine->done; });
+            const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from);
+            if (wait_a_little) patience.Spend(waited);
+            stats_.compile_ns += static_cast<u64>(waited.count());
+            Work::Did(Work::Programs, static_cast<u64>(waited.count()));
+            if (!mine->done) { ++left_out; return nullptr; }
+        }
+    }
+    return Get(stage, guest, iface, code_hash);
+}
+ShaderCache::~ShaderCache() {
+    { std::lock_guard<std::mutex> l(lock_); stop_ = true; }
+    work_.notify_all();
+    for (std::thread& t : threads_) t.join();
 }
 
 bool ShaderCache::Save(const std::string& path, std::string* error) const {

@@ -75,7 +75,7 @@ double SceneLog::Took() {
     return before && now > before ? static_cast<double>(now - before) / 1e6 : 0;
 }
 
-std::string SceneLog::Look(const CachedSurface& s) {
+std::string SceneLog::Look(const CachedSurface& s, const VkRect2D* part) {
     char b[320];
     std::snprintf(b, sizeof b, "%s %x at 0x%llx, %u x %u%s, %u layers: ", s.is_depth ? "depth" : "colour", s.is_depth ? s.depth.nv_format : s.color.nv_format,
                   static_cast<unsigned long long>(s.address), s.width, s.height, s.cell.samples() > 1 ? " (samples)" : "", s.layers.count);
@@ -126,6 +126,7 @@ std::string SceneLog::Look(const CachedSurface& s) {
             VkImageBlit r{};
             r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             r.srcOffsets[1] = {static_cast<i32>(s.width), static_cast<i32>(s.height), 1};
+            if (part) { r.srcOffsets[0] = {part->offset.x, part->offset.y, 0}; r.srcOffsets[1] = {part->offset.x + static_cast<i32>(part->extent.width), part->offset.y + static_cast<i32>(part->extent.height), 1}; }
             r.dstOffsets[1] = {kSide, kSide, 1};
             f.vkCmdBlitImage(cmd, s.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, small, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r, VK_FILTER_NEAREST);
             barrier(cmd, small, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 1);

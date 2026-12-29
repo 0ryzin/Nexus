@@ -298,8 +298,13 @@ Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
             } else if (sec == 7) { // END_PB_SEGMENT
                 p.left = 1;
             } else {
-                return stop("pushbuffer word " + Hex(word) + " (SEC_OP " + std::to_string(sec) + ", TERT_OP " + std::to_string((word >> 16) & 3) +
-                            ": subdevice masks or the old method formats)");
+                // No command. The console would stop the whole channel, and the game with it; here the rest of this list is left out,
+                // and told: what it would have drawn is missing, and the next list goes on.
+                char what[320];
+                std::snprintf(what, sizeof what, "%s: pushbuffer word %s (SEC_OP %u, TERT_OP %u) at %s, %u words before the end of its list, is no command; the one before it: method %s of subchannel %u, way %u. The rest of the list is left out",
+                              "a list of commands is damaged", Hex(word).c_str(), sec, (word >> 16) & 3, Hex(p.addr).c_str(), p.left, Hex(p.method * 4).c_str(), p.subchannel, p.mode);
+                TellOnce(what);
+                p.left = 1;
             }
             p.addr += 4;
             --p.left;

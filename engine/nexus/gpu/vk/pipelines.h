@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "common/work.h"
+#include "common/patience.h"
 #include "gpu/shader/cache.h"
 #include "gpu/vk/device.h"
 
@@ -81,7 +82,8 @@ public:
     // The pipeline, from before or made now; null and why.
     // With `later`, one that is not there may be made by other threads: then *later is set and nothing is returned
     // (it is asked for again with the next such draw).
-    const Pipeline* Graphics(const GraphicsState& s, const std::vector<ShaderPtr>& shaders, std::string& why, bool* later = nullptr);
+    const Pipeline* Graphics(const GraphicsState& s, const std::vector<ShaderPtr>& shaders, std::string& why, bool* later = nullptr, bool wait_a_little = false);
+    Patience patience; // with `wait_a_little`: how long it may take before it is left for later
     const Pipeline* Compute(const ShaderPtr& shader, std::string& why);
     // `targets` as in GraphicsState.
     VkRenderPass RenderPass(const std::vector<u32>& targets, std::string& why);

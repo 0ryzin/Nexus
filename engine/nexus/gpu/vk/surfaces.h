@@ -283,7 +283,8 @@ public:
     // Whoever looks at one then waits for that batch at most, and mostly for nothing: the copy was asked for when it was read, the
     // graphics card stopped, and the copy made by the processor (9 times a picture in Final Fantasy Resonance).
     std::string SendAhead(AddressSpace& as);
-    u64 sent_ahead = 0;
+    u64 sent_ahead = 0, no_longer_sent = 0;
+    static constexpr u32 kSendBefore = 24, kKeepToSee = 48; // times one is sent before it is kept once, and turns to wait for a reader
     // Buffers that programs write and the processor then read a part of: better left in the guest's memory. Taken by the renderer.
     std::vector<std::pair<u64, u64>> looked_at;
 private:
@@ -311,7 +312,7 @@ private:
     u64 written_ = 0;
     std::string late_error_;
     struct Leaving { std::shared_ptr<std::vector<HeldRange>> held; u64 batch = 0; };
-    struct Wanted { u32 times = 0; u64 turn = 0; };
+    struct Wanted { u32 times = 0, sent = 0; u64 turn = 0, kept_since = 0; };
     std::unordered_map<u64, Wanted> wanted_; // by address: images that the processor looked at after programs had written them
     u64 turn_ = 0;
     std::vector<Leaving> leaving_; // pages whose newer bytes recorded work is still to write

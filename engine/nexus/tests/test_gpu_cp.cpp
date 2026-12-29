@@ -156,6 +156,17 @@ void HostMethods() {
     r.Inc(0, 0x01C, {2u | (1u << 24)});
     CHECK(r.Submit(r.ch, gap) && r.R32(kData + 0x5C) == 0x57, "a method's data over two lists: %s", gap.c_str());
 
+    // a word that is no command: the rest of its list is left out and told, the lists after it go on
+    r.Inc(0, 0x010, {0x01, static_cast<u32>(kData + 0x54), 0x31});
+    r.Inc(0, 0x01C, {2u | (1u << 24)});
+    r.W(0x2000000);
+    r.Inc(0, 0x010, {0x01, static_cast<u32>(kData + 0x54), 0x32});
+    r.Inc(0, 0x01C, {2u | (1u << 24)});
+    r.Entry();
+    r.Inc(0, 0x010, {0x01, static_cast<u32>(kData + 0x50), 0x33});
+    r.Inc(0, 0x01C, {2u | (1u << 24)});
+    CHECK(r.Submit(r.ch, gap) && r.R32(kData + 0x54) == 0x31 && r.R32(kData + 0x50) == 0x33, "a damaged list: what is before it and the next list (%s)", gap.c_str());
+
     // errors and gaps stop the channel with a reason
     Rig e;
     e.Inc(1, 0x200, {1});

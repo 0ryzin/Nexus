@@ -50,6 +50,7 @@ public:
     void SetFeedbackBytes(u64 bytes);
     // Reports not yet written that touch [lo, hi).
     bool Pending(const AddressSpace& as, u64 lo, u64 hi) const;
+    u64 samples() const; // counted by draws that have completed
     bool any_pending() const { return !waiting_.empty(); }
     // `f` writes `bytes` there (none: something else) once everything submitted has completed; until then it is pending.
     void Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f);

@@ -1617,11 +1617,12 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     g.attributes = std::move(attrs);
     std::string why_pipe;
     // A piece of the scene may be missing for a moment while its pipeline is made: such draws come again in the next
-    // picture. All others wait: what covers a target, what is drawn once (with no depth test, or depth alone: a shadow
-    // that is kept), and what leaves something behind in memory.
-    const bool scenery = depth_test && !g.blend.empty() && d.vertex_count > 6 && !global_writes && std::all_of(slots.begin(), slots.end(), [&](u32 j) { return d.stages[j].shader->images.empty(); }) && !((reg(0x0744) & 1) && d.feedback_offset);
+    // picture. What may be drawn once and kept (with no depth test, or depth alone: a shadow) is waited for as long as
+    // that is not seen as a stop (Patience). What covers a target and what leaves something behind in memory waits.
+    const bool scenery = depth_test && !g.blend.empty();
+    const bool piece = u64{d.vertex_count} * std::max(d.instance_count, 1u) > 6 && !global_writes && std::all_of(slots.begin(), slots.end(), [&](u32 j) { return d.stages[j].shader->images.empty(); }) && !((reg(0x0744) & 1) && d.feedback_offset);
     bool later = false;
-    const Pipeline* const made = pipelines_.Graphics(g, programs, why_pipe, scenery ? &later : nullptr);
+    const Pipeline* const made = pipelines_.Graphics(g, programs, why_pipe, piece ? &later : nullptr, !scenery);
     if (later) { ++left_out_; return {}; }
     if (!made) return "renderer: " + why_pipe;
     const Pipeline& pipe = *made;
@@ -1792,10 +1793,21 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     }
 
     // ---- counters: queries around the draw ----
+    // A draw that the scene's report explains: how many samples it covers on the card, besides what the processor makes of it.
+    const bool explain = scene_.on() && !feedback_on && explained_.size() < 60 && explained_.insert(d.stages[1].program_address * 31 + d.stages[5].program_address).second;
+    if (explain && !dev_.Flush(why)) return fail(why); // (what came before is counted, and not for this one)
+    const u64 samples_before = counters_.samples();
     Counters::Queries queries;
     if (std::string e = counters_.Prepare(reg(0x1514) & 1, queries); !e.empty()) return fail(e);
     queries.tess = tess;
     queries.geometry = geometry;
+    VkQueryPool covered = VK_NULL_HANDLE;
+    if (explain && queries.samples < 0) {
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_OCCLUSION;
+        qi.queryCount = 1;
+        if (f.vkCreateQueryPool(device, &qi, nullptr, &covered)) covered = VK_NULL_HANDLE;
+    }
     if (convert) { // drawn as other primitives: the guest's own numbers
         queries.exact_input = true;
         queries.vertices = guest_vertices;
@@ -1806,14 +1818,16 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     std::string record_error;
     // a draw to the targets of the one before goes on in its render pass, unless something has to happen
     // first (an upload) or is not ordered inside a pass (what programs store in guest memory)
-    const bool go_on = !texset.uploads() && !surf.uploaded_bytes && !feedback_on && !global_writes;
+    const bool go_on = !texset.uploads() && !surf.uploaded_bytes && !feedback_on && !global_writes && !covered;
     const bool ok = dev_.RecordPass({pipe.render_pass, surf.framebuffer, fb_w, fb_h}, go_on, [&](VkCommandBuffer cmd) {
         if (std::string e = texset.RecordUpload(cmd, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT); !e.empty()) { record_error = e; return; }
         if (std::string e = surf.RecordUpload(cmd); !e.empty()) { record_error = e; return; }
         if (feedback_on) f.vkCmdResetQueryPool(cmd, feedback_query, 0, 1);
+        if (covered) f.vkCmdResetQueryPool(cmd, covered, 0, 1);
     }, [&](VkCommandBuffer cmd) {
         if (!record_error.empty()) return;
         counters_.Begin(cmd, queries);
+        if (covered) f.vkCmdBeginQuery(cmd, covered, 0, 0);
         if ((any_area || feedback_on) && draw_count) {
             f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe.pipeline);
             f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe.layout, 0, 1, &set, 0, nullptr);
@@ -1870,6 +1884,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
                 f.vkCmdEndQuery(cmd, feedback_query, 0);
             }
         }
+        if (covered) f.vkCmdEndQuery(cmd, covered, 0);
         counters_.End(cmd, queries);
         if (global_writes) { // the programs' stores, visible to the host once the submission is done
             dev_.EndPass();
@@ -1912,11 +1927,36 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         scene_.Draw(b, surf.targets(), texset.Describe() + texset.Volumes(as));
     }
     LogTable(d, surf, texset, as);
-    if (scene_.on() && explained_.size() < 40 && explained_.insert(d.stages[1].program_address * 31 + d.stages[5].program_address).second) {
-        char b[160];
+    if (explain) {
+        char b[700];
         std::snprintf(b, sizeof b, "draw 0x%llx 0x%llx (colour mask %x):", static_cast<unsigned long long>(d.stages[1].program_address), static_cast<unsigned long long>(d.stages[5].program_address), d.regs ? d.regs[0x1A00 / 4] : 0);
-        scene_.Keep(b + ConstantsOf(d, as) + DescribeDraw(d, as));
+        float box[4];
+        std::string told = b + ConstantsOf(d, as) + DescribeDraw(d, as, box);
+        const VkViewport& vp = viewports[0];
+        const VkRect2D& sc = scissors[0];
+        std::snprintf(b, sizeof b, "\n    as drawn: %u %s, %u instances, vertex id %+d, area %d; viewport %g %g %g %g depth %g..%g%s; scissor %d %d %u %u; cull %u front %u, clamp %d, discard %d, samples %u mask %x, polygons %u, windows %u; restart %d",
+                      draw_count, indexed ? "indices" : "vertices", d.instance_count, vertex_id_offset, any_area, vp.x, vp.y, vp.width, vp.height, vp.minDepth, vp.maxDepth, negative_one_to_one ? " from -1..1" : "",
+                      sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height, cull_mode, front_face, depth_clamp, discard, msaa.samples, msaa.mask, polygon_mode, static_cast<u32>(windows.size()), restart);
+        told += b;
+        for (const VkPipelineColorBlendAttachmentState& x : g.blend) {
+            std::snprintf(b, sizeof b, "; blending %u: %u %u %u, %u %u %u, writes %x", x.blendEnable, x.colorBlendOp, x.srcColorBlendFactor, x.dstColorBlendFactor, x.alphaBlendOp, x.srcAlphaBlendFactor, x.dstAlphaBlendFactor, x.colorWriteMask);
+            told += b;
+        }
+        told += texset.Contents(as);
+        if (!dev_.Flush(why)) return fail(why);
+        u64 n = counters_.samples() - samples_before;
+        if (covered && f.vkGetQueryPoolResults(device, covered, 0, 1, 8, &n, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) n = 0;
+        told += "\n    on the card: " + std::to_string(n) + " samples covered";
+        const auto edge = [](float v, u32 most) { return static_cast<i32>(std::clamp(std::isfinite(v) ? v : 0.0f, 0.0f, static_cast<float>(most))); };
+        for (const CachedSurface* s : surf.targets()) {
+            const i32 x0 = edge(std::floor(box[0]), s->width), y0 = edge(std::floor(box[1]), s->height), x1 = edge(std::ceil(box[2]), s->width), y1 = edge(std::ceil(box[3]), s->height);
+            const VkRect2D part{{x0, y0}, {static_cast<u32>(std::max(x1 - x0, 0)), static_cast<u32>(std::max(y1 - y0, 0))}};
+            if (s->is_depth || !part.extent.width || !part.extent.height) continue;
+            told += "\n    there afterwards: " + scene_.Look(*s, &part);
+        }
+        scene_.Keep(std::move(told));
     }
+    if (covered) dev_.Defer([this, covered] { dev_.fn().vkDestroyQueryPool(dev_.device(), covered, nullptr); });
     cleanup();
     if (!surf.colors.empty() && surf.colors[0].layers.volume)
         if (std::string s = MendTable(d, surf, as); !s.empty()) notices.push_back(std::move(s));

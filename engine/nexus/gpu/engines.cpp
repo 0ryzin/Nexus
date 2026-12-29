@@ -770,6 +770,13 @@ private:
         d.feedback_offset = feedback_offset_.data();
         d.regs = regs_.data();
         NeedShaderCache(c.gpu);
+        // As in the renderer (`piece`): a part of the scene may be missing for a moment while its programs are compiled. (Whether one
+        // writes to memory is not known before that: such a draw may come once too late.)
+        const bool piece = c.gpu.shader_cache->background && c.gpu.renderer && !feedback && u64{d.vertex_count} * std::max(d.instance_count, 1u) > 6;
+        const bool scenery = (regs_[0x12CC / 4] & 1) && (regs_[0x121C / 4] & 0xF); // SET_DEPTH_TEST, SET_CT_SELECT TARGET_COUNT
+        const auto program = [&](shader::SpirvStage stage, const std::vector<u8>& code, const shader::StageInterface& iface, u64 hash) {
+            return piece ? c.gpu.shader_cache->GetOrLater(stage, code, iface, hash, !scenery) : c.gpu.shader_cache->Get(stage, code, iface, hash);
+        };
         static const char* kSlot[6] = {"vertex A", "vertex", "tessellation init", "tessellation", "geometry", "pixel"};
         std::string summary;
         std::vector<u8> program_a; // vertex program A
@@ -911,7 +918,7 @@ private:
                 if (PassesThrough(*code)) // it lets its primitive through: a bit for each of the 256 words of attributes, set for one that does not go on
                     for (u32 k = 0; k < iface.passed.size(); ++k) iface.passed[k] = written[k] & ~regs_[0x1240 / 4 + 1 + k];
             }
-            st.shader = c.gpu.shader_cache->Get(st.stage, *code, iface, code_hash);
+            if (!(st.shader = program(st.stage, *code, iface, code_hash))) return Exec::Done; // (this piece is missing for a moment)
             if (!st.shader->Ok()) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + st.shader->error);
             // textures with integer formats are sampled with integer types: compiled again with their handles
             // (a texture that cannot be read is left to the renderer, which names the reason)
@@ -919,7 +926,7 @@ private:
             const auto read = st.shader->generic_inputs;
             if (j > 1) for (u32 k = 0; k < read.size(); ++k) iface.missing_inputs[k] = read[k] & ~written[k];
             if (iface.missing_inputs != decltype(iface.missing_inputs){} || !iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty() || !iface.texture_compare.empty() || !iface.image_shape.empty()) {
-                st.shader = c.gpu.shader_cache->Get(st.stage, *code, iface, code_hash);
+                if (!(st.shader = program(st.stage, *code, iface, code_hash))) return Exec::Done;
                 if (!st.shader->Ok()) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + st.shader->error);
             }
             written = st.shader->generic_outputs;
@@ -1430,8 +1437,19 @@ private:
         for (const auto& t : call.shader->textures) if (TextureHeader h; header(t.first, h)) { textures.push_back(h); note("texture", h); }
         const TextureHeader* out = nullptr;
         for (const TextureHeader& h : images) if (PlainColours(h) && Covers(call, iface, h.width, h.height)) out = &h;
+        // (a pass may make several texels a thread, or only a part of them: then the largest picture that it could make)
+        if (!out && call.grid[1] >= 2 && call.grid[2] == 1)
+            for (const TextureHeader& h : images)
+                if (PlainColours(h) && u64{h.width} * h.height <= 16 * u64{call.grid[0]} * iface.compute_block[0] * call.grid[1] * iface.compute_block[1] && (!out || u64{h.width} * h.height > u64{out->width} * out->height)) out = &h;
         c.gpu.TellOnce("a pass of a neural network over " + std::to_string(call.grid[0]) + "x" + std::to_string(call.grid[1]) + " blocks has: " + (seen.empty() ? "no pictures that are known" : seen));
-        if (!out) return false;
+        const auto without = [&](const std::string& what) {
+            std::string all = "the film that a neural network enlarges cannot be shown stretched: " + what + "; blocks of " + std::to_string(iface.compute_block[0]) + "x" + std::to_string(iface.compute_block[1]) + "; written before:";
+            for (const BlitSurface& s : written_) if (s.address) all += " " + std::to_string(s.width) + "x" + std::to_string(s.height) + " format " + Hex(s.format) + " at " + Hex(s.address);
+            for (const TextureHeader& h : images) all += "; image type " + std::to_string(static_cast<u32>(h.type)) + " version " + std::to_string(static_cast<u32>(h.version)) + " samples " + std::to_string(h.multi_sample_count);
+            c.gpu.TellOnce(all);
+            return false;
+        };
+        if (!out) return without("no picture that it would write");
         // The film: what a program wrote last of the same shape and format; else what the pass reads; else one of another format. (A
         // game keeps other pictures of the film's size beside it, for the network, in formats of their own: they are not it.)
         const auto fits = [&](const BlitSurface& s) { return s.address && s.address != out->address && s.width <= out->width && u64{s.width} * out->height == u64{s.height} * out->width; };
@@ -1441,7 +1459,8 @@ private:
             for (const BlitSurface& s : written_) if (!from.address && fits(s) && (s.format == format) == same) from = s;
             for (const TextureHeader& h : textures) if (const u32 f = PlainColours(h); !from.address && f && (f == format) == same && fits(AsSurface(h, f)) && h.width < out->width) from = AsSurface(h, f);
         }
-        if (!from.address || !Stretch(from, *out, format, c)) return false;
+        if (!from.address) return without("no picture that it would read");
+        if (!Stretch(from, *out, format, c)) return without("the copy was refused (" + c.stop + ")");
         c.gpu.TellOnce("the game enlarges a film with a neural network (" + std::to_string(from.width) + "x" + std::to_string(from.height) + " to " + std::to_string(out->width) + "x" + std::to_string(out->height) +
                        "), which NEXUS does not run yet: the film is stretched instead");
         return true;

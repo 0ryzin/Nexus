@@ -771,6 +771,27 @@ std::string TextureSet::Volumes(AddressSpace& as) const {
     return s;
 }
 
+std::string TextureSet::Contents(AddressSpace& as) const {
+    std::string s;
+    char b[400];
+    for (const Tex& t : texs_) {
+        if (s.size() > 3000) return s + " ..";
+        const TexturePlan& p = t.plan();
+        const TextureHeader& h = p.header;
+        const u64 bytes = p.buffer ? 4096 : p.layout.total_bytes;
+        std::vector<u8> mem(static_cast<size_t>(std::min<u64>(bytes, u64{4} << 20)));
+        const bool there = as.Read(h.address, mem.data(), mem.size());
+        size_t set = 0;
+        for (const u8 x : mem) set += x != 0;
+        std::snprintf(b, sizeof b, "\n    texture at binding %u: 0x%llx %s %ux%ux%u, type %u, %u levels (shown %u to %u), swizzle %u%u%u%u, types %u%u%u%u%s; %s, %zu of %zu bytes not 0; image %s%s, %zu parts from targets", t.binding, static_cast<unsigned long long>(h.address), p.storage.name,
+                      h.width, h.height, h.depth, static_cast<u32>(h.type), h.max_mip_level + 1, h.view_min_mip, h.view_max_mip, h.source[0], h.source[1], h.source[2], h.source[3], h.r_type, h.g_type, h.b_type, h.a_type, h.srgb ? " srgb" : "",
+                      there ? "in memory" : "not all in memory", set, mem.size(), t.cached ? "kept" : "made for this", t.upload ? ", filled now" : t.initialised ? ", filled before" : ", NOT filled", t.copies.size());
+        s += b;
+        if (t.known) if (const TextureCache::Entry* const e = t.known->entry) { std::snprintf(b, sizeof b, " (%s, %zu kept from targets)", e->initialised ? "has been filled" : "has never been filled", e->sources.size()); s += b; }
+    }
+    return s;
+}
+
 std::string TextureSet::Describe() const {
     std::string s;
     char b[96];

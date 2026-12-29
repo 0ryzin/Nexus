@@ -2936,7 +2936,17 @@ int main(int argc, char** argv) {
                 }
             }
             if (std::getenv("NEXUS_TEST_TRACKED") && dev->caps().direct_images && dev->caps().host_import && vk::Tiler::On())
+{
                 CHECK(renderer.surface_cache().sent_ahead > ahead, "images that the processor reads are sent ahead");
+                // the processor looks no more: after a while they stay on the card
+                const u64 sent = renderer.surface_cache().sent_ahead, given_up = renderer.surface_cache().no_longer_sent;
+                for (u32 round = 0; round < 120; ++round) {
+                    copy(picture(kA), kC, 0);
+                    CHECK(q.Submit(gap), "images that nobody reads any more: %s", gap.c_str());
+                }
+                CHECK(renderer.surface_cache().no_longer_sent > given_up && renderer.surface_cache().sent_ahead - sent < 60, "images that nobody reads any more: sent %llu times", (unsigned long long)(renderer.surface_cache().sent_ahead - sent));
+                CHECK(!differ(kC, [](u32, u32) { return std::array<u8, 4>{0x51 + 49, 0x51 + 49, 0x51 + 49, 0x51 + 49}; }), "images that nobody reads any more: what they hold");
+            }
             // and what it writes over a picture that a program made stays
             copy(tic, kB, 1);
             CHECK(q.Submit(gap), "images in the card's memory (c): %s", gap.c_str());
@@ -2974,7 +2984,9 @@ int main(int argc, char** argv) {
             CHECK(q.Submit(gap), "a draw described: %s", gap.c_str());
             std::string all;
             for (const auto& s : renderer.scene().Finish()) all += s + "\n";
-            CHECK(all.find("corners: (-1 -1 ") != std::string::npos && all.find("its middle, with white textures: 0.3333") != std::string::npos && all.find("viewport scale") != std::string::npos, "a draw described:\n%s", all.c_str());
+            CHECK(all.find("corners: (-1 -1 ") != std::string::npos && all.find("its middle, with white textures: 0.3333") != std::string::npos && all.find("viewport scale") != std::string::npos &&
+                  all.find("on the card: " + std::to_string(kW * kH) + " samples covered") != std::string::npos && all.find("there afterwards: colour d5") != std::string::npos, "a draw described:\n%s", all.c_str());
+            if (std::getenv("NEXUS_TEST_TOLD")) std::printf("%s\n", all.c_str());
         }
         // 22b2: 64 textures (two arrays of handles, the index not bounded) in one program, with global memory: the
         // descriptors of the ones past the 32nd once took the place of the memory table's
@@ -4410,14 +4422,14 @@ int main(int argc, char** argv) {
     }
     // Pipelines made by other threads: a piece of the scene is not there or there in full, never something else; a draw
     // that may be the only one waits, also for a pipeline that is being made.
-    for (u32 way = 0; way < 3; ++way) {
+    for (u32 way = 0; way < 5; ++way) {
         vk::VulkanRenderer own(*dev);
         own.pipeline_cache().background = true;
         Rig r(&own);
         r.Setup(colours, way * 0.25f);
         r.Target(0xD5, true, kW * 4);
         r.Depth(0x0A, kDepth);
-        r.Inc(0x12CC, {way == 2 ? 0u : 1u});
+        r.Inc(0x12CC, {way == 2 || way == 4 ? 0u : 1u});
         r.Inc(0x130C, {0x207}); // always
         const std::vector<u8> before(kW * kH * 4, 0x5A);
         r.Put(kTarget, before.data(), before.size());
@@ -4446,7 +4458,31 @@ int main(int argc, char** argv) {
             }
             CHECK(seen == 1 && own.pipelines() == 1 && !own.pipeline_cache().waiting(), "the scene is complete after %u pictures", pictures);
             std::printf("a pipeline made in the background: there with picture %u\n", pictures);
+        } else if (way >= 3) { // the programs by other threads as well; 4: no depth test, and no more patience
+            const auto programs = r.gpu.shader_cache = own.NewShaderCache();
+            programs->background = true;
+            programs->patience.most = own.pipeline_cache().patience.most = std::chrono::nanoseconds(0);
+            u32 pictures = 0;
+            int seen = 0;
+            for (; pictures < 5000 && !seen; ++pictures) {
+                const u64 out = own.left_out() + programs->left_out;
+                draw(9);
+                seen = picture();
+                CHECK(seen == (own.left_out() + programs->left_out == out ? 1 : 0), "programs in the background, picture %u: %d", pictures, seen);
+                if (!seen) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(seen == 1 && (way == 3 || programs->left_out), "programs in the background: complete after %u pictures", pictures);
+            const auto fresh = r.gpu.shader_cache = own.NewShaderCache(); // what cannot wait compiles for itself, also what others have begun
+            fresh->background = true;
+            fresh->patience.most = std::chrono::nanoseconds(0);
+            r.Put(kTarget, before.data(), before.size());
+            draw(9);
+            const u64 out = own.left_out() + fresh->left_out;
+            r.Put(kTarget, before.data(), before.size());
+            draw(3);
+            CHECK(picture() == 1 && own.left_out() + fresh->left_out == out, "programs in the background: a draw that cannot wait");
         } else { // 1: a small draw right after a piece that was left out, with the same pipeline; 2: no depth test
+            own.pipeline_cache().patience.most = std::chrono::seconds(60);
             if (way == 1) draw(9);
             const u64 out = own.left_out();
             draw(way == 1 ? 3 : 9);

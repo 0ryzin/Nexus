@@ -268,7 +268,9 @@ bool RunTable(const DrawCall& d, const ColorSurface& c, AddressSpace& as, std::v
     return covered * 2 >= c.width * c.height * Depth(c); // (what a draw leaves out would be whatever was in memory)
 }
 
-std::string DescribeDraw(const DrawCall& d, AddressSpace& as) {
+std::string DescribeDraw(const DrawCall& d, AddressSpace& as, float box[4]) {
+    box[0] = box[1] = INFINITY;
+    box[2] = box[3] = -INFINITY;
     const auto reg = [&](u32 m) { return d.regs[m / 4]; };
     char b[300];
     std::string s;
@@ -281,7 +283,7 @@ std::string DescribeDraw(const DrawCall& d, AddressSpace& as) {
     std::string error;
     u32 globals = 0, unmapped = 0;
     std::vector<u32> special(256, 0);
-    for (u32 v = 0; v < 3 && v < d.vertex_count; ++v) {
+    for (u32 v = 0; v < 256 && v < d.vertex_count; ++v) {
         u32 index = d.first_vertex + v;
         if (d.inline_indices) index = v < d.inline_indices->size() ? (*d.inline_indices)[v] : 0;
         else if (d.indexed) { index = 0; as.Read(d.index_address + u64{d.first_vertex + v} * d.index_size, &index, std::min(d.index_size, 4u)); }
@@ -295,11 +297,16 @@ std::string DescribeDraw(const DrawCall& d, AddressSpace& as) {
         t.global_read = [&](u64 at, u32& value) { ++globals; if (as.Read(at, &value, 4)) return true; ++unmapped; return false; };
         const ir::RunResult r = ir::Run(vp, t, 200000, &error);
         if (r != ir::RunResult::Exit) return "\n    its vertex program does not end on the processor: " + error;
-        out[v] = std::move(t.outputs);
-        const auto at = [&](u32 a) { const auto it = out[v].find(a); return it == out[v].end() ? 0.0f : F(it->second); };
+        const auto at = [&](u32 a) { const auto it = t.outputs.find(a); return it == t.outputs.end() ? a == 0x7C ? 1.0f : 0.0f : F(it->second); }; // (as the console has what is not written)
+        const float x = at(0x70) / at(0x7C) * F(reg(0xA00)) + F(reg(0xA0C)), y = at(0x74) / at(0x7C) * F(reg(0xA04)) + F(reg(0xA10));
+        if (std::isfinite(x) && std::isfinite(y)) { box[0] = std::min(box[0], x); box[1] = std::min(box[1], y); box[2] = std::max(box[2], x); box[3] = std::max(box[3], y); }
+        if (v >= 3) continue;
         std::snprintf(b, sizeof b, "%s (%g %g %g %g)", v ? "" : "\n    corners:", at(0x70), at(0x74), at(0x78), at(0x7C));
         s += b;
+        out[v] = std::move(t.outputs);
     }
+    std::snprintf(b, sizeof b, "; %u vertices of topology %u, from %u%s, within (%g %g) (%g %g)", d.vertex_count, d.topology, d.first_vertex, d.indexed ? " by indices" : "", box[0], box[1], box[2], box[3]);
+    s += b;
     s += "; others of the first:";
     u32 n = 0;
     for (const auto& [a, v] : out[0]) if ((a < 0x70 || a >= 0x80) && n++ < 16) { std::snprintf(b, sizeof b, " %x=%x(%g)", a, v, F(v)); s += b; }

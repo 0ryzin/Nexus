@@ -28,10 +28,11 @@ public:
     void Other(const std::string& what); // a launch, a copy
     void Keep(std::string s);            // whether on or not: comes with the next frame that is described (at most 100 lines)
     void EndPass();                      // (looks at the targets: waits for the device)
+    // What a target holds, in all or within `part`: waits for the device.
+    std::string Look(const CachedSurface& s, const VkRect2D* part = nullptr);
 
 private:
     static constexpr size_t kMost = 1500;
-    std::string Look(const CachedSurface& s);
     void Add(std::string s);
     Device& dev_;
     void Fresh() { if (fresh_.exchange(false)) { count_ = 0; targets_.clear(); ids_.clear(); } } // (what an earlier frame left)

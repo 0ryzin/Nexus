@@ -126,6 +126,7 @@ std::string Counters::Prepare(bool samples, Queries& q) {
     return {};
 }
 
+u64 Counters::samples() const { return value_[kSamples64]; }
 void Counters::Begin(VkCommandBuffer cmd, const Queries& q) const {
     if (q.samples >= 0) dev_.fn().vkCmdBeginQuery(cmd, samples_, static_cast<u32>(q.samples), VK_QUERY_CONTROL_PRECISE_BIT);
     if (q.statistics >= 0) dev_.fn().vkCmdBeginQuery(cmd, statistics_, static_cast<u32>(q.statistics), 0);

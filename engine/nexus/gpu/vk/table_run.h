@@ -30,6 +30,7 @@ bool NeutralTable(const ColorSurface& c, std::vector<u8>& volume);
 
 // For the report: where the first triangle's corners come to by the vertex program (run on the processor), what the pixel program
 // makes of its middle if every texture were white, and the registers that can keep a triangle from the picture.
-std::string DescribeDraw(const DrawCall& d, AddressSpace& as);
+// `box`: where its vertices (at most 256 of them are looked at) lie on the target: left, top, right, bottom.
+std::string DescribeDraw(const DrawCall& d, AddressSpace& as, float box[4]);
 
 } // namespace nexus::gpu::vk

@@ -657,7 +657,16 @@ std::string SurfaceCache::SendAhead(AddressSpace& as) {
     for (CachedSurface* s : dirty_) {
         if (!s->raw || s->buffer || s->as != &as || !s->place || s->held.empty()) continue;
         const auto it = wanted_.find(s->address);
-        if (it != wanted_.end() && it->second.times >= 3 && turn_ - it->second.turn < 4096) list.push_back(s);
+        if (it == wanted_.end() || it->second.times < 3 || turn_ - it->second.turn >= 4096) continue;
+        // Nobody can tell whether what was sent was looked at. So now and then one is not sent: if it is wanted all the same, the
+        // reader waits once and says so (WriteBack); if nobody comes for it, it stays on the card from then on.
+        Wanted& w = it->second;
+        if (w.kept_since) {
+            if (turn_ - w.kept_since > kKeepToSee) { wanted_.erase(it); ++no_longer_sent; }
+            continue;
+        }
+        if (++w.sent > kSendBefore) { w.kept_since = turn_; continue; }
+        list.push_back(s);
     }
     if (list.empty()) return {};
     sent_ahead += list.size();
@@ -853,6 +862,7 @@ std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
         if (s->raw && !s->buffer && processor_ == 1) {
             if (wanted_.size() > 4096) wanted_.clear();
             Wanted& w = wanted_[s->address];
+            if (w.kept_since) w.kept_since = 0, w.sent = 0; // (it was kept to see this)
             w.times = turn_ - w.turn < 4096 ? w.times + 1 : 1;
             w.turn = turn_;
         }

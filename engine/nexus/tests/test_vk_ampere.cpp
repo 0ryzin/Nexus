@@ -225,6 +225,15 @@ int main() {
         r.Program(kPrograms + 0x1000, &h, ps);
         const u32 handle = 3u | 2u << 20;
         r.Put(kBuf + 5 * 32 + 0x10, &handle, 4);
+        if (table) { // and the state that Ocarina of Time draws its menu with: depths of -w..w, corners at -w, every clip plane on, triangles seen from behind left out
+            r.Inc(0, 0x0D7C, {0}); r.Inc(0, 0x193C, {0x181D}); r.Inc(0, 0x1510, {0xFF}); r.Inc(0, 0x1918, {1, 0x901, 0x405});
+            r.Inc(0, 0x0A00, {Fb(kW / 2.0f), Fb(-(kH / 2.0f)), Fb(0.5f), Fb(kW / 2.0f), Fb(kH / 2.0f), Fb(0.5f)});
+            const float z = -1;
+            const float pos[3][2] = {{-1, 1}, {-1, -3}, {3, 1}};
+            for (int i = 0; i < 3; ++i) { r.Put(kVerts + i * 32, pos[i], 8); r.Put(kVerts + i * 32 + 8, &z, 4); }
+            const float across[2][4] = {{0, 0, 1, 0}, {0, 1, 0, 0}}; // (down is blue, to the right is green)
+            for (int i = 0; i < 2; ++i) r.Put(kVerts + (i + 1) * 32 + 16, across[i], 16);
+        }
         r.Root(0, 0x30, {table ? 5 : handle});
         r.Root(0, 0x40, {u32(kBuf), u32(kBuf >> 32)});
         r.Draw();

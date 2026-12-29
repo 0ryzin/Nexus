@@ -313,7 +313,7 @@ const Pipeline* Pipelines::Take(std::map<std::vector<u32>, std::shared_ptr<Job>>
     return p;
 }
 
-const Pipeline* Pipelines::Graphics(const GraphicsState& s, const std::vector<ShaderPtr>& shaders, std::string& why, bool* later) {
+const Pipeline* Pipelines::Graphics(const GraphicsState& s, const std::vector<ShaderPtr>& shaders, std::string& why, bool* later, bool wait_a_little) {
     std::vector<u32> key = KeyOf(s, shaders);
     if (last_ && key == last_key_) return last_; // (most draws are like the one before)
     auto it = graphics_.find(key);
@@ -343,6 +343,12 @@ const Pipeline* Pipelines::Graphics(const GraphicsState& s, const std::vector<Sh
             Job& j = *job->second;
             {
                 std::unique_lock<std::mutex> l(m_);
+                if (!j.done && later && wait_a_little) {
+                    const auto since = clock::now();
+                    if (const auto left = patience.Left(); left > std::chrono::microseconds(500)) finished_.wait_for(l, left, [&] { return j.done; });
+                    patience.Spend(clock::now() - since);
+                    Made(since, false);
+                }
                 if (!j.done && later) { *later = true; return nullptr; }
                 if (!j.done) { // a draw that cannot do without: its turn comes first
                     if (const auto q = std::find(jobs_.begin(), jobs_.end(), job->second); q != jobs_.end()) { auto me = std::move(*q); jobs_.erase(q); jobs_.push_front(std::move(me)); }

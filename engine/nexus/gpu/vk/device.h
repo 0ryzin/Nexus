@@ -279,7 +279,7 @@ private:
         std::vector<VkDescriptorPool> pools;
         std::vector<std::function<void()>> deferred;
     };
-    static constexpr u32 kSlots = 8, kMostFlying = kSlots - 1;
+    static constexpr u32 kSlots = 32, kMostFlying = kSlots - 1; // (a game may signal hundreds of times a picture, each time ending a batch)
     PFN_vkGetDeviceFaultInfoEXT fault_info_ = nullptr;
     PFN_vkCmdSetCheckpointNV set_checkpoint_ = nullptr;
     PFN_vkGetQueueCheckpointDataNV get_checkpoints_ = nullptr;
