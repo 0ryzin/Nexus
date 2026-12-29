@@ -242,6 +242,26 @@ public:
         return lo;
     }
 
+    // The same for an access whose pointer depends on the way the program came (a list and another one, or none: 0): all that it can
+    // be. Empty: on some way it is something else.
+    std::vector<Base> Addresses(const ir::Inst& in) {
+        guard_ = in.guarded ? in.args[in.nargs - 1] : ~0u;
+        std::set<std::pair<u32, u32>> high, low, his, los;
+        std::set<u32> seen;
+        Words(in.args[1], high, seen, 0);
+        seen.clear();
+        Words(in.args[0], low, seen, 0);
+        std::vector<Base> all;
+        for (const auto& [slot, offset] : high)
+            if (offset >= 4 && low.count({slot, offset - 4})) { his.insert({slot, offset}); los.insert({slot, offset - 4}); all.push_back({Base::Known, slot, offset - 4}); }
+        if (all.empty()) return {};
+        seen.clear();
+        if (!AddsOne(in.args[1], his, seen, 0)) return {};
+        seen.clear();
+        if (!AddsOne(in.args[0], los, seen, 0)) return {};
+        return all;
+    }
+
     struct Set {
         std::vector<ir::HandleExpr> exprs;
         bool partial = false; // it can be something else too, that is not made of such words
@@ -326,6 +346,26 @@ private:
         case Opcode::GetReg:
             if (auto it = source_.find(v); it != source_.end()) return Adds(it->second, slot, offset, seen, depth + 1);
             return in.imm < ir::kRegisters && block_of_[v] != ~0u && Entering(block_of_[v], in.imm, seen, [&](u32 w) { return Adds(w, slot, offset, seen, depth + 1); });
+        default: return false;
+        }
+    }
+    // Whether one of `words` is a term of a value, whichever way the program came; 0 on a way of its own is no pointer.
+    bool AddsOne(u32 v, const std::set<std::pair<u32, u32>>& words, std::set<u32>& seen, int depth) {
+        if (depth > 40) return false;
+        const ir::Inst& in = p_.insts[v];
+        const auto on = [&](u32 k) { return AddsOne(in.args[k], words, seen, depth + 1); };
+        const auto way = [&](u32 w) {
+            while (p_.insts[w].op == Opcode::BitcastToU32 || p_.insts[w].op == Opcode::BitcastToF32) w = p_.insts[w].args[0];
+            return (p_.insts[w].op == Opcode::Imm && !p_.insts[w].imm) || AddsOne(w, words, seen, depth + 1);
+        };
+        switch (in.op) {
+        case Opcode::GetCbuf: return in.nargs == 1 && p_.insts[in.args[0]].op == Opcode::Imm && words.count({in.imm, p_.insts[in.args[0]].imm & ~3u});
+        case Opcode::BitcastToU32: case Opcode::BitcastToF32: return on(0);
+        case Opcode::IAdd: return on(0) || on(1);
+        case Opcode::Select: { const int k = Known(in.args[0]); return k ? on(k > 0 ? 1 : 2) : way(in.args[1]) && way(in.args[2]); }
+        case Opcode::GetReg:
+            if (auto it = source_.find(v); it != source_.end()) return AddsOne(it->second, words, seen, depth + 1);
+            return in.imm < ir::kRegisters && block_of_[v] != ~0u && Entering(block_of_[v], in.imm, seen, way);
         default: return false;
         }
     }
@@ -570,6 +610,11 @@ GlobalBases FindGlobalBases(const ir::Program& p) {
             continue;
         }
         bool agrees = false;
+        if (t.Address(in, &agrees); !agrees) // (one of several)
+            if (const std::vector<Base> all = t.Addresses(in); !all.empty()) {
+                for (const Base& b : all) { out.bases.insert({b.slot, b.offset}); if (store) out.written.insert({b.slot, b.offset}); }
+                continue;
+            }
         const Base lo = t.Address(in, &agrees), hi = agrees ? Base{Base::Known, lo.slot, lo.offset + 4} : t.Of(in.args[1]);
         if (store && !(lo.kind == Base::Known && hi.kind == Base::Known && hi.slot == lo.slot && hi.offset == lo.offset + 4)) out.stores_anywhere = true;
         if (lo.kind != Base::Known) {
@@ -605,7 +650,7 @@ std::map<u32, u32> GroupGlobalAccesses(const ir::Program& p, u32 most, std::set<
             if (in.op != Opcode::GlobalLoad && in.op != Opcode::GlobalStore && in.op != Opcode::GlobalAtomic) continue;
             const Base lo = in.aux ? Base{} : t.Address(in);
             const std::pair<u32, u32> key = in.aux ? std::pair{kImageSlot + in.aux - 1, 0u} : lo.kind == Base::Known ? std::pair{lo.slot, lo.offset} : std::pair{~0u, in.guest_offset};
-            if (untraced && !in.aux && lo.kind != Base::Known) untraced->insert(v);
+            if (untraced && !in.aux && lo.kind != Base::Known && t.Addresses(in).empty()) untraced->insert(v);
             const auto [it, fresh] = groups.try_emplace(key, static_cast<u32>(groups.size()));
             out[v] = it->second % most;
             if (bases && fresh && it->second < most) bases->push_back(!in.aux && lo.kind == Base::Known ? key : std::pair{~0u, 0u});

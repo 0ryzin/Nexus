@@ -345,6 +345,7 @@ std::string VulkanRenderer::Submit(AddressSpace& as, bool last) {
     if (!Overlapped()) return Flush(as);
     static const bool hold = [] { const char* e = std::getenv("NEXUS_VK_HOLD"); return !(e && e[0] == '0'); }();
     if (hold && !last && surfaces_.concurrent && dev_.batch_open() && dev_.flying() >= 2 && HoldOn()) { // the device has enough to do: this signal goes with the next ones
+        if (std::string e = surfaces_.SendAhead(as); !e.empty()) return "renderer: " + e; // (what the signal says is there is there when it comes)
         holds_ = true;
         ++signals_held_;
         return AfterWork(as);

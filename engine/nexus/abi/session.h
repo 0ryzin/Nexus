@@ -43,6 +43,7 @@ struct Request { // app/enginehost.go EngineRequest
     std::string home_key, fullscreen_key, screenshot_key, record_key;
     bool home_button = true, capture_button = true;
     std::string screenshot_dir, screenshot_name = "NEXUS";
+    bool describe = false;   // describe single pictures in the report
     bool keep_going = false; // past what NEXUS does not have (kernel::KernelOptions)
     bool dialogs = false;              // the application shows the console's own dialogs (keyboard, error message)
     std::string controller_type;       // "" | pro | dual_joycon | handheld

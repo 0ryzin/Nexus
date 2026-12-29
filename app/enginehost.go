@@ -210,6 +210,8 @@ type EngineRequest struct {
 	UserImage string `json:"userImage,omitempty"`
 	// KeepGoing (independent engine): past what the engine does not have, each told once (Missing)
 	KeepGoing bool `json:"keepGoing,omitempty"`
+	// DescribePictures (NEXUS's own engine): single pictures are described in the report, each with a short stop
+	DescribePictures bool `json:"describePictures,omitempty"`
 	// CapturePaddles (engine patch 0052): back buttons acting as the capture button
 	CapturePaddles []string `json:"capturePaddles,omitempty"`
 }

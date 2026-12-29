@@ -100,14 +100,26 @@ public:
     bool lose_minus_one = false; // (tests: a driver that takes no depths below 0)
     unsigned helpers = 0; // threads for it (0: by the processor)
     size_t waiting() const { return pending_.size(); }
+    int moment_ms = 4;                             // what is there sooner needs nothing quick
+    size_t replaced() const { return replaced_.size(); }
+    size_t quick() const { return quick_; }        // made without optimisation first
+    u64 quick_ns() const { return quick_ns_; }
     u64 made_ns() const { return made_ns_; }       // how long making those took
     u64 worst_ns() const { return worst_ns_; }     // the slowest of them
     size_t made_in_draws() const { return made_; } // those that were not there when a draw or dispatch asked
 
 private:
     // One that other threads make. Only the renderer's thread touches the maps; helpers take jobs and mark them done.
-    struct Job { GraphicsState state; std::vector<ShaderPtr> shaders; VkRenderPass pass = VK_NULL_HANDLE; Pipeline made; std::string why; bool done = false; };
+    struct Job { bool compute = false; GraphicsState state; std::vector<ShaderPtr> shaders; VkRenderPass pass = VK_NULL_HANDLE; Pipeline made; std::string why; bool done = false; };
     void Help();
+    void StartHelpers();
+    // What cannot be left out and is not there within a moment is made without optimisation by the renderer's thread, while a helper
+    // makes the good one, which then takes its place.
+    struct Better { Pipeline* place; std::shared_ptr<Job> job; };
+    std::vector<Better> better_;
+    std::vector<Pipeline> replaced_; // (work on its way may use them: kept to the end)
+    u32 looked_ = 0;
+    void TakeBetter();
     const Pipeline* Take(std::map<std::vector<u32>, std::shared_ptr<Job>>::iterator at, std::string& why);
     std::map<std::vector<u32>, std::shared_ptr<Job>> pending_;
     std::deque<std::shared_ptr<Job>> jobs_; // under m_, as Job::done
@@ -116,7 +128,7 @@ private:
     bool stop_ = false;
     std::vector<std::thread> threads_;
     static std::vector<u32> KeyOf(const GraphicsState& s, const std::vector<ShaderPtr>& shaders);
-    std::string Make(const GraphicsState* s, const std::vector<ShaderPtr>& shaders, VkRenderPass pass, Pipeline& out) const; // (by any thread)
+    std::string Make(const GraphicsState* s, const std::vector<ShaderPtr>& shaders, VkRenderPass pass, Pipeline& out, bool quick = false) const; // (by any thread; quick: not optimised, for the time until the good one is there)
     void Destroy(Pipeline& p) const;
     void Note(const GraphicsState* s, const std::vector<ShaderPtr>& shaders);
     Device& dev_;
@@ -125,6 +137,8 @@ private:
     std::map<std::vector<u32>, VkRenderPass> passes_;
     std::vector<ShaderPtr> keep_; // the programs, whose addresses are in the keys
     std::vector<u32> last_key_;
+    size_t quick_ = 0;
+    u64 quick_ns_ = 0;
     const Pipeline* last_ = nullptr;
     using clock = std::chrono::steady_clock;
     // (the time is what the renderer waited)

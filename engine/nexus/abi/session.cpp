@@ -131,6 +131,7 @@ bool Request::Parse(const JsonValue& o, Request& r) {
     r.screenshot_name = o.Str("screenshotName", "NEXUS");
     r.dialogs = o.Flag("dialogs");
     r.keep_going = o.Flag("keepGoing");
+    r.describe = o.Flag("describePictures");
     r.controller_type = o.Str("controllerType");
     if (const auto* c = o.Find("controllers")) r.pads.players = ParsePlayers(*c);
     if (const auto* c = o.Find("padFeel")) r.pads.feel = ParseFeel(*c);
@@ -573,13 +574,14 @@ void Session::Run() {
         }
         { std::lock_guard<std::mutex> l(m_); last_frame_ = now; }
         ++frames_;
-        // one frame in detail now and then (gpu/vk/scene_log.h), for pictures that are wrong with nothing refused
+        // one frame in detail now and then (gpu/vk/scene_log.h), for pictures that are wrong with nothing refused; when asked for: each stops
+        // the game for half a second and more
         if (scene_from_ && frames_ >= scene_from_ + 2) {
             scene_from_ = 0;
             std::ofstream f2(P(ReportPath(".scene.txt")), (scenes_++ ? std::ios::app : std::ios::trunc) | std::ios::binary);
             f2 << "== frame " << frames_.load() << ", " << std::chrono::duration_cast<std::chrono::seconds>(now - ready_at_).count() << " s\n";
             for (const std::string& s : renderer->scene().Finish()) f2 << s << "\n";
-        } else if (static constexpr int kAt[] = {15, 30, 45, 60, 75, 90, 105, 120, 140, 160, 200, 260}; !scene_from_ && scenes_ < 12 && now - ready_at_ > std::chrono::seconds(kAt[scenes_])) {
+        } else if (static constexpr int kAt[] = {15, 30, 45, 60, 75, 90, 105, 120, 140, 160, 200, 260}; req_.describe && !scene_from_ && scenes_ < 12 && now - ready_at_ > std::chrono::seconds(kAt[scenes_])) {
             scene_from_ = frames_;
             renderer->scene().Start();
         }
@@ -844,7 +846,7 @@ void Session::Run() {
             c.gpu_waits = device->waits();
             const auto& w = renderer->waits();
             if (static thread_local clock::time_point told{}; clock::now() - told > std::chrono::seconds(1)) { told = clock::now(); perf_.waits = "waited for the graphics card: at synchronisation points " + std::to_string(w.sync.load()) + ", to read what it wrote " + std::to_string(w.read.load()) + ", to write what it used " +
-                          std::to_string(w.write.load()) + ", for reports " + std::to_string(w.report.load()) + ", all " + std::to_string(device->waits()) + "; batches " + std::to_string(device->batches()) + ", signals that shared one " + std::to_string(renderer->signals_held()) + "; pictures put in order there: " + std::to_string(renderer->tiler().moved) + "; reads in place that would have waited: " + std::to_string(renderer->spared.load()) + renderer->WaitedMostFor() + "\nwritten back to the game's memory through the processor:" + renderer->BackMostFor() +
+                          std::to_string(w.write.load()) + ", for reports " + std::to_string(w.report.load()) + ", all " + std::to_string(device->waits()) + "; pipelines made without optimisation first " + std::to_string(renderer->pipeline_cache().quick()) + " (" + std::to_string(renderer->pipeline_cache().quick_ns() / 1000000) + " ms); batches " + std::to_string(device->batches()) + ", signals that shared one " + std::to_string(renderer->signals_held()) + "; pictures put in order there: " + std::to_string(renderer->tiler().moved) + "; reads in place that would have waited: " + std::to_string(renderer->spared.load()) + renderer->WaitedMostFor() + "\nwritten back to the game's memory through the processor:" + renderer->BackMostFor() +
                 "\nthe graphics card's time, by the program at work:" + device->BusyMostFor() +
                 "\nimages in the card's memory: used " + std::to_string(renderer->surface_cache().mirrored) + ", filled " + std::to_string(renderer->surface_cache().mirror_uploads) + ", sent to the processor ahead " + std::to_string(renderer->surface_cache().sent_ahead) + "; guest memory for programs: " +
                 std::to_string(renderer->guest_view().late()) + " parts asked for late" + (renderer->guest_view().all_for() ? ", all of it because of a program that writes anywhere" : ""); }

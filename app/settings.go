@@ -124,6 +124,8 @@ type EmulatorSettings struct {
 	// have (a system service's command, a graphics feature); each is listed (independent/reports in the
 	// data folder). Off by default: the game stops there and the message names it.
 	IndependentKeepGoing bool `json:"independentKeepGoing"`
+	// IndependentDescribe: its report describes single pictures, for one that is wrong; each stops the game for a moment
+	IndependentDescribe bool `json:"independentDescribe"`
 	// HomePaddles: back buttons that open NEXUS Home ("l4" "r4" "l5" "r5": a Steam Deck's back
 	// buttons, an Elite or Edge controller's paddles), where the controller reports them
 	HomePaddles []string `json:"homePaddles"`

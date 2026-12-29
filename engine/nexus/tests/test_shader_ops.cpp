@@ -533,7 +533,7 @@ int main() {
         auto p = build([&](Asm& a) { a.Emit(ldc(2, 1, 0x10)); a.Emit(ldc(3, 1, 0x14)); a.Bra("L"); a.Label("L"); a.Emit(ldg(4, 2, 8)); a.Emit(stg(4, 2, 0x40)); });
         auto g = FindGlobalBases(p);
         CHECK(p.Translated() && g.unresolved.empty() && g.bases == (std::set<std::pair<u32, u32>>{{1, 0x10}}), "base pointer traced across a branch: %s", g.unresolved.c_str());
-        // the same register loaded from two different bases on two paths: not traced
+        // the same register loaded from two different bases on two paths: both
         auto q = build([&](Asm& a) {
             a.Emit(ldc(2, 1, 0x10)); a.Emit(ldc(3, 1, 0x14));
             a.Bra("J", 0, false);                        // if P0: other base
@@ -542,7 +542,21 @@ int main() {
             a.Label("K"); a.Emit(ldg(4, 2, 0));
         });
         g = FindGlobalBases(q);
-        CHECK(q.Translated() && !g.unresolved.empty() && g.bases.empty(), "two bases meeting: unresolved (%s)", g.unresolved.c_str());
+        CHECK(q.Translated() && g.unresolved.empty() && g.bases == (std::set<std::pair<u32, u32>>{{1, 0x10}, {1, 0x20}}), "two bases meeting: one of the two (%s)", g.unresolved.c_str());
+        // a pointer or none (0); and a store through a pointer on one way, something else on the other
+        for (const bool nothing : {true, false}) {
+            auto one = build([&](Asm& a) {
+                a.Emit(ldc(2, 1, 0x10)); a.Emit(ldc(3, 1, 0x14));
+                a.Bra("J", 0, false);
+                a.Bra("K");
+                a.Label("J");
+                if (nothing) { a.Emit(Top(0x5c98) | 2 | (u64{0xFF} << 20) | (u64{0xF} << 39) | (u64{7} << 16)); a.Emit(Top(0x5c98) | 3 | (u64{0xFF} << 20) | (u64{0xF} << 39) | (u64{7} << 16)); }
+                else a.Emit(Top(0xf0c8) | 2 | (u64{0x21} << 20) | (u64{7} << 16));
+                a.Label("K"); a.Emit(stg(4, 2, 0));
+            });
+            g = FindGlobalBases(one);
+            CHECK(one.Translated() && (nothing ? g.unresolved.empty() && !g.stores_anywhere && g.written == (std::set<std::pair<u32, u32>>{{1, 0x10}}) : g.stores_anywhere), "a pointer or %s: %s", nothing ? "none" : "something else", g.unresolved.c_str());
+        }
         // an address from a special register: unresolved
         auto r = build([&](Asm& a) { a.Emit(ldc(3, 1, 0x14)); a.Emit(Top(0xf0c8) | 2 | (u64{0x21} << 20) | (u64{7} << 16)); a.Emit(ldg(4, 2, 0)); });
         g = FindGlobalBases(r);

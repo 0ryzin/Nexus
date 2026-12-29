@@ -533,7 +533,7 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 		FullscreenKey: s.Emulator.FullscreenKey, ScreenshotKey: s.Emulator.ScreenshotKey, CaptureButton: s.Emulator.CaptureButton,
 		RecordKey:     recordKey(s),
 		ScreenshotDir: e.app.Media.ScreenshotsDir(), ScreenshotName: captureName(g),
-		RevealOnRequest: true, RevealTimeoutMs: 1500, Controllers: e.app.Controllers.ForSession(pr), KeepGoing: s.Emulator.IndependentKeepGoing}
+		RevealOnRequest: true, RevealTimeoutMs: 1500, Controllers: e.app.Controllers.ForSession(pr), KeepGoing: s.Emulator.IndependentKeepGoing, DescribePictures: s.Emulator.IndependentDescribe}
 	if pr != nil {
 		req.UserID, req.UserName = pr.PlayerID, pr.Name
 		if s.Emulator.IndependentEngine {
@@ -1325,7 +1325,7 @@ func (e *Emulator) Status() map[string]any {
 func (e *Emulator) independentStatus() map[string]any {
 	b := e.Builds
 	st := map[string]any{"present": b.IndependentPresent(), "selected": e.app.Settings.Get().Emulator.IndependentEngine,
-		"keepGoing": e.app.Settings.Get().Emulator.IndependentKeepGoing}
+		"keepGoing": e.app.Settings.Get().Emulator.IndependentKeepGoing, "describe": e.app.Settings.Get().Emulator.IndependentDescribe}
 	if !b.IndependentPresent() {
 		return st
 	}

@@ -4981,6 +4981,8 @@ async function renderEngine(p) {
       `Version ${ind.version || '?'}. Takes effect when NEXUS starts again.` + (ind.inUse ? ' In use now.' : ind.loaded ? ' Not in use now.' : '')));
     p.append(rowToggle('Go on past what the engine does not have', !!ind.keepGoing, async v => { await saveSettings({ emulator: { independentKeepGoing: v } }); },
       'For testing: the game is told that a system function is not available, or a drawing step is left out, and it goes on instead of stopping. Pictures can be wrong and the game can still stop later. Everything left out is listed below. Takes effect with the next game.'));
+    p.append(rowToggle('Describe pictures in the report', !!ind.describe, async v => { await saveSettings({ emulator: { independentDescribe: v } }); },
+      'For a game whose picture is wrong or black: now and then one picture is described step by step (measurements only, nothing of the game). Each stops the game for up to a second, so leave this off otherwise. Takes effect with the next game.'));
     if (ind.report) p.append(rowButton('What the last game needed', { value: String(ind.report.lines.length), sub: `${ind.report.title || ind.report.name} \u00b7 ${fmtDate(ind.report.time)}. System functions, graphics or films that the engine does not have yet.`,
       onClick: () => alertDlg('What the last game needed', ind.report.lines.join('\n')) }));
     if (ind.problem) p.append(h('p', { class: 'note warn' }, 'NEXUS\u2019s own engine\u2019s files are damaged or incomplete: ' + ind.problem));

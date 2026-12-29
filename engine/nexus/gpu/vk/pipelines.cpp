@@ -75,6 +75,8 @@ Pipelines::~Pipelines() {
     work_.notify_all();
     for (std::thread& t : threads_) t.join();
     for (auto& [k, j] : pending_) Destroy(j->made);
+    for (Better& b : better_) Destroy(b.job->made);
+    for (Pipeline& p : replaced_) Destroy(p);
     for (auto& [k, p] : graphics_) Destroy(p);
     for (auto& [k, p] : compute_) Destroy(p);
     for (auto& [k, p] : passes_) dev_.fn().vkDestroyRenderPass(dev_.device(), p, nullptr);
@@ -124,7 +126,7 @@ VkRenderPass Pipelines::RenderPass(const std::vector<u32>& t, std::string& why) 
     return pass;
 }
 
-std::string Pipelines::Make(const GraphicsState* s, const std::vector<ShaderPtr>& shaders, VkRenderPass pass, Pipeline& p) const {
+std::string Pipelines::Make(const GraphicsState* s, const std::vector<ShaderPtr>& shaders, VkRenderPass pass, Pipeline& p, bool quick) const {
     const auto& f = dev_.fn();
     const VkDevice device = dev_.device();
     std::vector<VkShaderModule> modules;
@@ -174,7 +176,7 @@ std::string Pipelines::Make(const GraphicsState* s, const std::vector<ShaderPtr>
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         ci.stage = stages[0];
         ci.layout = p.layout;
-        ci.flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT; // large grids run as several vkCmdDispatchBase
+        ci.flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT | (quick ? VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT : 0); // large grids run as several vkCmdDispatchBase
         if (VkResult r = f.vkCreateComputePipelines(device, dev_.pipeline_cache(), 1, &ci, nullptr, &p.pipeline); r) return fail("vkCreateComputePipelines", r);
         return end({});
     }
@@ -252,6 +254,7 @@ std::string Pipelines::Make(const GraphicsState* s, const std::vector<ShaderPtr>
     ds.pDynamicStates = dyn.data();
     VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     if (s->windows) gi.pNext = &windows_ci;
+    if (quick) gi.flags = VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
     gi.stageCount = static_cast<u32>(stages.size());
     gi.pStages = stages.data();
     gi.pVertexInputState = &vi;
@@ -293,7 +296,7 @@ void Pipelines::Help() {
         jobs_.pop_front();
         l.unlock();
         Pipeline p;
-        std::string why = Make(&j->state, j->shaders, j->pass, p);
+        std::string why = Make(j->compute ? nullptr : &j->state, j->shaders, j->pass, p);
         l.lock();
         j->made = p;
         j->why = std::move(why);
@@ -313,7 +316,23 @@ const Pipeline* Pipelines::Take(std::map<std::vector<u32>, std::shared_ptr<Job>>
     return p;
 }
 
+void Pipelines::StartHelpers() {
+    if (!threads_.empty()) return;
+    const unsigned n = helpers ? helpers : std::clamp(std::thread::hardware_concurrency() / 3, 1u, 6u);
+    for (unsigned k = 0; k < n; ++k) threads_.emplace_back([this] { Help(); });
+}
+void Pipelines::TakeBetter() {
+    if (better_.empty() || ++looked_ % 32) return;
+    std::lock_guard<std::mutex> l(m_);
+    std::erase_if(better_, [&](Better& b) {
+        if (!b.job->done) return false;
+        if (b.job->why.empty()) { replaced_.push_back(*b.place); *b.place = b.job->made; }
+        return true;
+    });
+}
+
 const Pipeline* Pipelines::Graphics(const GraphicsState& s, const std::vector<ShaderPtr>& shaders, std::string& why, bool* later, bool wait_a_little) {
+    TakeBetter();
     std::vector<u32> key = KeyOf(s, shaders);
     if (last_ && key == last_key_) return last_; // (most draws are like the one before)
     auto it = graphics_.find(key);
@@ -322,11 +341,8 @@ const Pipeline* Pipelines::Graphics(const GraphicsState& s, const std::vector<Sh
         if (!pass) return nullptr;
         const auto from = clock::now();
         auto job = pending_.find(key);
-        if (job == pending_.end() && background && later) {
-            if (threads_.empty()) {
-                const unsigned n = helpers ? helpers : std::clamp(std::thread::hardware_concurrency() / 3, 1u, 6u);
-                for (unsigned k = 0; k < n; ++k) threads_.emplace_back([this] { Help(); });
-            }
+        if (job == pending_.end() && background) {
+            StartHelpers();
             auto j = std::make_shared<Job>();
             j->state = s;
             j->shaders = shaders;
@@ -335,7 +351,7 @@ const Pipeline* Pipelines::Graphics(const GraphicsState& s, const std::vector<Sh
             std::unique_lock<std::mutex> l(m_);
             jobs_.push_back(j);
             work_.notify_one();
-            finished_.wait_for(l, std::chrono::milliseconds(1), [&] { return j->done; }); // (from the driver's cache it is there at once)
+            finished_.wait_for(l, std::chrono::milliseconds(later ? 1 : moment_ms), [&] { return j->done; }); // (from the driver's cache it is there at once)
             l.unlock();
             Made(from);
         }
@@ -350,10 +366,29 @@ const Pipeline* Pipelines::Graphics(const GraphicsState& s, const std::vector<Sh
                     Made(since, false);
                 }
                 if (!j.done && later) { *later = true; return nullptr; }
-                if (!j.done) { // a draw that cannot do without: its turn comes first
+                if (!j.done) { // a draw that cannot do without: its turn comes first, and until it is there one without optimisation does
                     if (const auto q = std::find(jobs_.begin(), jobs_.end(), job->second); q != jobs_.end()) { auto me = std::move(*q); jobs_.erase(q); jobs_.push_front(std::move(me)); }
-                    finished_.wait(l, [&] { return j.done; });
+                    l.unlock();
+                    Pipeline p;
+                    const auto since = clock::now();
+                    const std::string no = Make(&s, shaders, j.pass, p, true);
+                    const u64 took = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - since).count());
+                    l.lock();
+                    if (!no.empty()) finished_.wait(l, [&] { return j.done; }); // (then this says why)
                     Made(from, false);
+                    if (no.empty()) {
+                        ++quick_;
+                        quick_ns_ += took;
+                        const std::shared_ptr<Job> mine = job->second;
+                        l.unlock();
+                        pending_.erase(job);
+                        keep_.insert(keep_.end(), shaders.begin(), shaders.end());
+                        Pipeline* const at = &graphics_.emplace(key, p).first->second;
+                        Note(&s, shaders);
+                        better_.push_back({at, mine});
+                        last_key_ = std::move(key);
+                        return last_ = at;
+                    }
                 }
             }
             const Pipeline* const p = Take(job, why);
@@ -372,15 +407,36 @@ const Pipeline* Pipelines::Graphics(const GraphicsState& s, const std::vector<Sh
     return last_ = &it->second;
 }
 const Pipeline* Pipelines::Compute(const ShaderPtr& sh, std::string& why) {
+    TakeBetter();
     auto it = compute_.find(sh.get());
     if (it == compute_.end()) {
         Pipeline p;
         const auto from = clock::now();
-        if (why = Make(nullptr, {sh}, VK_NULL_HANDLE, p); !why.empty()) return nullptr;
+        std::shared_ptr<Job> j;
+        bool good = !background;
+        if (background) {
+            StartHelpers();
+            j = std::make_shared<Job>();
+            j->compute = true;
+            j->shaders = {sh};
+            std::unique_lock<std::mutex> l(m_);
+            jobs_.push_front(j);
+            work_.notify_one();
+            good = finished_.wait_for(l, std::chrono::milliseconds(moment_ms), [&] { return j->done; });
+            if (good) { p = j->made; why = j->why; }
+        } else why = Make(nullptr, {sh}, VK_NULL_HANDLE, p);
+        if (good && !why.empty()) return nullptr;
+        if (!good) {
+            const auto since = clock::now();
+            if (why = Make(nullptr, {sh}, VK_NULL_HANDLE, p, true); !why.empty()) return nullptr;
+            ++quick_;
+            quick_ns_ += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - since).count());
+        }
         Made(from);
         keep_.push_back(sh);
         it = compute_.emplace(sh.get(), p).first;
         Note(nullptr, {sh});
+        if (!good) better_.push_back({&it->second, j});
     }
     return &it->second;
 }

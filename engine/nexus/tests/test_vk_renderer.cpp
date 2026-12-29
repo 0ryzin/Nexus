@@ -4555,6 +4555,24 @@ int main(int argc, char** argv) {
             CHECK(picture() == 1 && own.left_out() == out, "a draw that cannot wait is drawn (%u)", way);
         }
     }
+    { // a draw that cannot wait, its pipeline not there in no time: one without optimisation draws it, until the good one takes its place
+        vk::VulkanRenderer own(*dev);
+        own.pipeline_cache().background = true;
+        own.pipeline_cache().moment_ms = 0;
+        Rig r(&own);
+        r.Setup(colours, 1.0f);
+        r.Target(0xD5, true, kW * 4);
+        std::vector<u8> first(kW * kH * 4), px(first);
+        for (u32 n = 0; n < 200; ++n) {
+            r.Put(kTarget, std::vector<u8>(px.size(), 0x5A).data(), px.size());
+            r.Draw();
+            CHECK(r.Submit(gap), "a pipeline made quickly first: %s", gap.c_str());
+            r.Get(kTarget, px.data(), px.size());
+            if (!n) { first = px; int bad = 0; float e[3]; for (u32 x = 0; x < kW; ++x) { Expected(colours, x, 5, e); bad += std::fabs(px[(5 * kW + x) * 4] - e[0] * 255.0f) > 1.01f; } CHECK(!bad, "a pipeline made quickly first: %d pixels", bad); }
+            CHECK(px == first, "a pipeline made quickly first: picture %u is another one", n);
+        }
+        CHECK(own.pipeline_cache().quick() == 1 && own.pipeline_cache().replaced() == 1 && own.pipelines() == 1, "a pipeline made quickly first: %zu, replaced %zu", own.pipeline_cache().quick(), own.pipeline_cache().replaced());
+    }
     if (g_shaders) {
         const size_t made = renderer.pipeline_cache().made_in_draws();
         if (g_prebuilt) CHECK(made <= 2, "%zu pipelines were made at a draw though all were known", made); // (a test with a shader cache of its own)
