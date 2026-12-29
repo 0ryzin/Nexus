@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "common/work.h"
 #include "video/movie.h"
 
 #include <algorithm>
@@ -219,7 +220,8 @@ void Movie::Work() {
         g.unlock();
         const auto start = std::chrono::steady_clock::now();
         std::vector<Decoded> pictures;
-        std::string error = p.data.empty() ? std::string{} : codec_->Decode(p.data, p.time, pictures);
+        std::string error;
+        if (!p.data.empty()) { const Work::Timer timer(Work::Films, p.data.size()); error = codec_->Decode(p.data, p.time, pictures); }
         if (p.last) codec_->End(pictures); else if (!more) codec_->Idle(pictures);
         std::vector<Shot> shots;
         for (const Decoded& d : pictures) if (d.width && d.height && d.plane[0]) shots.push_back(Shape_(d, shape));

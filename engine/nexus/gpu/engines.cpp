@@ -1942,6 +1942,7 @@ private:
                 }
                 if (dst.pitch && !c.as.Write(dst.Address(0, y), out, out_row)) return c.Gap("GPU channel error: copy to unmapped GPU address " + Hex(dst.Address(0, y)));
             }
+            if (c.gpu.renderer && !dst.pitch && !dst.x0 && !dst.y0 && !dst.z && out_row == dst.bl.width_bytes && lines == dst.bl.height) c.gpu.renderer->Overwritten(c.as, dst.base, out_row, lines);
             if (!dst.pitch && !WriteRect(c.as, dst.base, dst.bl, {dst.x0, dst.y0, dst.z, static_cast<u32>(out_row), lines}, all_out.data()))
                 return c.Gap("GPU channel error: copy to unmapped GPU memory (surface " + Hex(dst.base) + ")");
             }

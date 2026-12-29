@@ -23,12 +23,13 @@ struct Work {
         BackToMemory, // render targets written back through the processor
         Buffers,      // buffers of programs copied into the graphics card's memory
         Maps,         // changes of memory mappings
+        Films,        // pictures of films decoded
         kKinds
     };
     struct One { u64 times = 0, ns = 0, bytes = 0; };
     using All = std::array<One, kKinds>;
     static const char* Name(unsigned k) {
-        static constexpr const char* kNames[kKinds] = {"waits for the cores", "tables of memory", "textures read", "programs", "pipelines", "waits for the graphics card", "files", "targets written back", "buffers copied to the card", "mappings changed"};
+        static constexpr const char* kNames[kKinds] = {"waits for the cores", "tables of memory", "textures read", "programs", "pipelines", "waits for the graphics card", "files", "targets written back", "buffers copied to the card", "mappings changed", "film pictures decoded"};
         return kNames[k];
     }
     static void Did(Kind k, u64 ns, u64 bytes = 0) {

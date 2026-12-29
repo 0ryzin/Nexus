@@ -234,6 +234,9 @@ public:
     // The dirty colour surface with one of whose layers a surface of the 2D engine coincides, or null.
     CachedSurface* FindDirty(const AddressSpace& as, const BlitSurface& b, u32& layer) const;
     bool Latest(const AddressSpace& as, BlitSurface& b, u64 other_than) const; // Renderer::LatestPicture
+    // The picture at `address` gets new texels, all of them, from the processor: what is only in its image is not needed any more.
+    void Overwritten(const AddressSpace& as, u64 address, u64 row_bytes, u32 rows);
+    u64 overwritten = 0;
     bool any_dirty() const { return !dirty_.empty(); }
     bool MaybeDirty(const AddressSpace::Place& p) const { return !dirty_.empty() && (placeless_ || !p || dirty_in_.Maybe(p.lo, p.hi)); }
     bool flushing() const { return flushing_; }

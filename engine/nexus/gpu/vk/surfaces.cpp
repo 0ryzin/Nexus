@@ -557,6 +557,18 @@ void SurfaceCache::Clean(CachedSurface* s) {
     if (s->place) dirty_in_.Remove(s->place.lo, s->place.hi); else --placeless_;
 }
 
+void SurfaceCache::Overwritten(const AddressSpace& as, u64 address, u64 row_bytes, u32 rows) {
+    if (flushing_ || !dirty_at_.Maybe(address, address + 1)) return;
+    for (CachedSurface* s : dirty_) {
+        if (s->address != address || s->as_id != as.id() || s->raw || s->is_depth || s->layers.count != 1 || s->cell.samples() != 1 || u64{s->width} * s->color.bpp != row_bytes || s->height > rows) continue;
+        Clean(s);
+        s->known = false;
+        s->shadow.clear();
+        ++overwritten;
+        return;
+    }
+}
+
 std::vector<CachedSurface*> SurfaceCache::DirtyOver(const AddressSpace::Place& p, const CachedSurface* except) const {
     std::vector<CachedSurface*> list;
     if (!MaybeDirty(p)) return list;

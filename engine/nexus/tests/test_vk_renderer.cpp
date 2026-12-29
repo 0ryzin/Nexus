@@ -2974,6 +2974,32 @@ int main(int argc, char** argv) {
             CHECK(said.size() == 2 && all.find("2x clear") != std::string::npos && all.find("0 (0..0), 0.2 (0.2..0.2), 1 (1..1), 0.50") != std::string::npos && all.find("0.25 (0.25..0.25)") != std::string::npos &&
                   all.find("launch 0x") != std::string::npos && all.find("64x32") != std::string::npos, "a frame described:\n%s", all.c_str());
         }
+        { // a copy over all of a picture that was drawn: the drawing need not come back first, and what is drawn next goes over the copy
+            Rig q(&renderer);
+            q.Setup(colours, 1.0f);
+            q.Target(0xD5, false, kW);
+            q.Draw();
+            constexpr u64 kFrom = kGpu + 0x20000;
+            std::vector<u32> rows(kW * kH);
+            for (u32 k = 0; k < rows.size(); ++k) rows[k] = 0x01020304u * (k % 50 + 1);
+            q.Put(kFrom, rows.data(), rows.size() * 4);
+            const u64 before = renderer.surface_cache().overwritten, back = renderer.surface_cache().stats().write_backs;
+            q.IncSub(4, 0x000, {0xB0B5});
+            q.IncSub(4, 0x0400, {u32(kFrom >> 32), u32(kFrom), u32(kTarget >> 32), u32(kTarget), kW * 4, kW * 4, kW * 4, kH});
+            q.IncSub(4, 0x070C, {0x1000, kW * 4, kH, 1, 0, 0});
+            q.IncSub(4, 0x0300, {0x282});
+            q.ClearValues(0, 0, 0, 1.0f, 0, 0);
+            q.Inc(0x10F8, {0});
+            q.Inc(0x19D0, {0x20}); // alpha alone
+            CHECK(q.Submit(gap), "a copy over a drawn picture: %s", gap.c_str());
+            CHECK(renderer.surface_cache().overwritten == before + 1 && renderer.surface_cache().stats().write_backs <= back + 1, "a copy over a drawn picture: nothing comes back for it (but at the end)");
+            const BlockLinear bl{kW * 4, kH, 1, 0, 0};
+            std::vector<u8> got(bl.size());
+            q.Get(kTarget, got.data(), got.size());
+            int wrong = 0;
+            for (u32 y = 0; y < kH; ++y) for (u32 x = 0; x < kW; ++x) { u32 v; std::memcpy(&v, &got[bl.Offset(x * 4, y)], 4); wrong += v != (rows[y * kW + x] | 0xFF000000u); }
+            CHECK(!wrong, "a copy over a drawn picture: %d pixels differ", wrong);
+        }
         { // a draw described: where its corners are, what its pixels would be
             Rig q(&renderer);
             renderer.scene().Finish();

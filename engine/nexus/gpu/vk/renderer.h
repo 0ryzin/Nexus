@@ -70,6 +70,7 @@ public:
     std::string Submit(AddressSpace& as, bool last) override;
     bool Holds() const override { return holds_; }
     u64 signals_held() const { return signals_held_; } // that did not start a batch of their own
+    void Overwritten(AddressSpace& as, u64 address, u64 row_bytes, u32 rows) override { surfaces_.Overwritten(as, address, row_bytes, rows); }
     bool Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f) override;
     bool Poll(u64 ns) override;
     // Why the renderer waited for the device: a synchronisation point, an engine's reads and writes, a change of mappings.

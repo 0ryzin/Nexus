@@ -156,6 +156,8 @@ public:
     virtual std::string Dispatch(const ComputeCall&, AddressSpace&) { return "this renderer does not run compute launches"; }
     // Copies bytes on the graphics card, when what is copied is only there so far, or what it goes over is still in use there. False: the caller copies.
     virtual bool CopyBytes(u64 from, u64 to, u64 size, AddressSpace&) { (void)from; (void)to; (void)size; return false; }
+    // The caller is about to write every texel of a picture there: what the renderer has of it need not go to guest memory first.
+    virtual void Overwritten(AddressSpace&, u64 address, u64 row_bytes, u32 rows) { (void)address; (void)row_bytes; (void)rows; }
     // Carries out a copy on the device when its source is newer there than in guest memory. False: it has not (the
     // caller copies through guest memory), or, with `why` set, it failed.
     virtual bool Blit(const BlitCall&, AddressSpace&, std::string& why) { (void)why; return false; }
