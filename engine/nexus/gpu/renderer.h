@@ -90,6 +90,7 @@ struct BlitSurface {
 struct BlitCall {
     BlitSurface src, dst;
     bool linear = false; // bilinear filtering
+    bool load = false;   // also when the source is not there yet as a picture: it is brought there (a large copy that converts or scales)
 };
 
 // SET_REPORT_SEMAPHORE_D: a counter (or, REPORT NONE, the payload) with the time, written to guest memory

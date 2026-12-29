@@ -633,7 +633,9 @@ private:
     std::shared_ptr<std::vector<u32>> roots_ = std::make_shared<std::vector<u32>>(8 * 64); // root tables: 8 of 256 bytes (constant buffers 24..31)
     u32 root_at_ = 0;          // the byte LOAD_ROOT_TABLE writes next
     bool roots_shared_ = false; // a draw may still read roots_
-    // What the renderer reads from the Maxwell class's registers: the ends of the vertex and index buffers.
+    // What the renderer reads from the Maxwell class's registers: the ends of the vertex and index buffers. Games do not set the index
+    // buffer's size (Ocarina of Time: every index past the first byte was taken for 0, so nothing at all was drawn; Lichii does not
+    // look at it either): it has no end here but its memory's.
     void EndsFromSizes() {
         const auto end = [this](u32 base, u32 size, u32 limit) {
             const u64 at = (u64{regs_[base / 4] & 0xFF} << 32) | regs_[base / 4 + 1], n = (u64{regs_[size / 4] & 0xFF} << 32) | regs_[size / 4 + 1], last = n ? at + n - 1 : at;
@@ -641,7 +643,8 @@ private:
             regs_[limit / 4 + 1] = static_cast<u32>(last);
         };
         for (u32 k = 0; k < 32; ++k) end(0x1C04 + 16 * k, 0x0600 + 8 * k, 0x1F00 + 8 * k);
-        end(0x17C8, 0x0238, 0x17D0);
+        regs_[0x17D0 / 4] = 0xFF;
+        regs_[0x17D4 / 4] = 0xFFFFFFFF;
     }
     // One draw of `count` vertices or indices by SET_DRAW_CONTROL_A: TOPOLOGY 3:0, INSTANCE_ID 6:5 (first, subsequent,
     // unchanged), SPLIT_MODE 8:7, INSTANCE_ITERATE_ENABLE 9 (SET_DRAW_CONTROL_B instances), IGNORE_GLOBAL_BASE_VERTEX_INDEX 10,
@@ -1725,6 +1728,7 @@ private:
             surface(src, b.src);
             surface(dst, b.dst);
             b.linear = bilinear;
+            b.load = !raw && u64{dw} * dh >= 1u << 15;
             b.dst.x0 = static_cast<i32>(x0); b.dst.x1 = static_cast<i32>(x1);
             b.dst.y0 = static_cast<i32>(y0); b.dst.y1 = static_cast<i32>(y1);
             // the source's edges: half a step before the first sample and after the last one, in whole texels

@@ -236,7 +236,14 @@ int main() {
         }
         r.Root(0, 0x30, {table ? 5 : handle});
         r.Root(0, 0x40, {u32(kBuf), u32(kBuf >> 32)});
-        r.Draw();
+        if (table) { // by indices, as that game draws everything: it says where they are, not how many bytes there are
+            const u16 index[4] = {0xFFFF, 0, 1, 2};
+            r.Put(kBuf + 0x800, index, sizeof index);
+            r.Inc(0, 0x17C8, {u32((kBuf + 0x800) >> 32), u32(kBuf + 0x800)});
+            r.Inc(0, 0x17D8, {1});
+            r.Inc(0, 0x260, {4});
+            r.Inc(0, 0x268, {1, 3});
+        } else r.Draw();
         const bool ok = r.Submit(gap);
         CHECK(ok, "textured draw%s: %s", table ? ", its handle in a table" : "", gap.c_str());
         std::vector<u32> px(kW * kH);
@@ -435,21 +442,26 @@ int main() {
         CHECK(r.R32(kBuf) == 0xC0DE, "a network's stand-in: its semaphore %x", r.R32(kBuf));
         CHECK(told.size() == 1 && told[0].find(round < 2 ? "as it was drawn" : "what goes into it") != std::string::npos, "a network's stand-in is told: %zu, %s", told.size(), told.empty() ? "" : told[0].c_str());
     }
-    { // 4b: a film that such a network makes larger: a program writes the picture, the network's last pass (it cannot run) would write
+    for (const bool large : {false, true}) { // 4b: a film that such a network makes larger: a program writes the picture, the network's last pass (it cannot run) would write
       // one of twice the size: that gets the picture, stretched. The launches' own images say which is which.
         Rig r(&renderer);
         std::vector<std::string> told;
         r.gpu.on_unknown = [&](const std::string& t) { told.push_back(t); };
-        const u64 big = kTexture + 0x4000;
-        r.Put(kTicPool + 5 * 32, tic_tsc::BlockLinear(8, 2, kTexture, 32, 16, 1, 1).w, 32);
-        r.Put(kTicPool + 6 * 32, tic_tsc::BlockLinear(8, 2, big, 64, 32, 1, 1).w, 32);
-        r.Put(kTicPool + 7 * 32, tic_tsc::BlockLinear(9, 2, kTexture + 0x2000, 32, 16, 1, 1).w, 32); // a picture beside it, of another format, written after it
+        const u32 w = large ? 128 : 32, h = large ? 64 : 16; // (large ones are stretched by the graphics card)
+        const u64 film = large ? kGpu + 0x40000 : kTexture, big = large ? kGpu + 0x20000 : kTexture + 0x4000;
+        r.Put(kTicPool + 5 * 32, tic_tsc::BlockLinear(8, 2, film, w, h, 1, 1).w, 32);
+        r.Put(kTicPool + 6 * 32, tic_tsc::BlockLinear(8, 2, big, w * 2, h * 2, 1, 1).w, 32);
+        r.Put(kTicPool + 7 * 32, tic_tsc::BlockLinear(9, 2, large ? kGpu + 0x50000 : kTexture + 0x2000, w, h, 1, 1).w, 32); // a picture beside it, of another format, written after it
         r.Inc(1, 0x1574, {u32(kTicPool >> 32), u32(kTicPool), 8});
         for (const u32 step : {0u, 1u, 2u}) {
             const bool network = step == 2, beside = step == 1;
             a::Asm cs;
-            cs << a::Raw(0x919).F(16, 8, 0).F(72, 8, 0x21).F(81, 3, 7) << a::Raw(0x919).F(16, 8, 1).F(72, 8, 0x22).F(81, 3, 7)
-               << a::Shf(4, a::r(1), a::imm(8), a::r(a::RZ), 3, false, false) << a::Lop3(4, a::r(4), a::r(0), a::imm(0xAB0000), 0xFE) << a::Mov(6, a::cb(0, 0x10));
+            cs << a::Raw(0x919).F(16, 8, 0).F(72, 8, 0x21).F(81, 3, 7) << a::Raw(0x919).F(16, 8, 1).F(72, 8, 0x22).F(81, 3, 7);
+            if (large) // and which block it is
+                cs << a::Raw(0x919).F(16, 8, 8).F(72, 8, 0x25).F(81, 3, 7) << a::Raw(0x919).F(16, 8, 9).F(72, 8, 0x26).F(81, 3, 7)
+                   << a::Shf(8, a::r(8), a::imm(5), a::r(a::RZ), 3, false, false) << a::Shf(9, a::r(9), a::imm(4), a::r(a::RZ), 3, false, false)
+                   << a::Lop3(0, a::r(0), a::r(8), a::imm(0), 0xFE) << a::Lop3(1, a::r(1), a::r(9), a::imm(0), 0xFE);
+            cs << a::Shf(4, a::r(1), a::imm(8), a::r(a::RZ), 3, false, false) << a::Lop3(4, a::r(4), a::r(0), a::imm(0xAB0000), 0xFE) << a::Mov(6, a::cb(0, 0x10));
             if (network) cs << a::Raw(0x83B);
             cs << a::Raw(0x99E).F(24, 8, 0).F(32, 8, 4).F(61, 3, 3).F(64, 8, 6).F(73, 3, 4) << a::Exit();
             const u64 at = kPrograms + 0x2000 + 0x400 * step, qmd = kQmd + 0x100 * step, cb = kCbuf + 0x200 + 0x100 * step;
@@ -457,17 +469,19 @@ int main() {
             u32 q[64] = {};
             const auto set = [&](u32 hi, u32 lo, u64 v) { for (u32 k = lo; k <= hi; ++k) if (v >> (k - lo) & 1) q[k / 32] |= 1u << (k % 32); };
             set(583, 580, 3); set(1567, 1536, u32(at)); set(1584, 1568, at >> 32);
-            set(415, 384, network ? 2 : 1); set(431, 416, network ? 2 : 1); set(463, 448, 1); set(607, 592, 32); set(623, 608, 16); set(639, 624, 1);
+            set(415, 384, (network ? 2 : 1) * (large ? 4 : 1)); set(431, 416, (network ? 2 : 1) * (large ? 4 : 1)); set(463, 448, 1); set(607, 592, 32); set(623, 608, 16); set(639, 624, 1);
             set(640, 640, 1); set(1055, 1024, u32(cb)); set(1072, 1056, cb >> 32); set(1087, 1075, 0x10);
             const u32 handle = network ? 6 : beside ? 7 : 5;
             r.Put(cb + 0x10, &handle, 4);
             r.Put(qmd, q, 256);
             r.Inc(1, 0x2B4, {u32(qmd >> 8)}); r.Inc(1, 0x2BC, {3});
         }
+        const u64 blits = renderer.blits();
         CHECK(r.Submit(gap), "a film's network: %s", gap.c_str());
-        const BlockLinear bl{64 * 4, 32, 1, 1, 0};
+        CHECK(!large || renderer.blits() == blits + 1, "a film's network: a large film is stretched on the graphics card");
+        const BlockLinear bl{w * 8, h * 2, 1, 1, 0};
         int bad = 0;
-        for (u32 y = 1; y < 31; ++y) for (u32 x = 1; x < 63; ++x) {
+        for (u32 y = 1; y < h * 2 - 1; ++y) for (u32 x = 1; x < w * 2 - 1; ++x) {
             const u32 v = r.R32(big + bl.Offset(x * 4, y));
             bad += std::abs(static_cast<int>(v & 0xFF) - static_cast<int>(x / 2)) > 1 || std::abs(static_cast<int>(v >> 8 & 0xFF) - static_cast<int>(y / 2)) > 1 || (v >> 16 & 0xFF) != 0xAB;
         }

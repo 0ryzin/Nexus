@@ -2155,7 +2155,31 @@ bool VulkanRenderer::Blit(const BlitCall& b, AddressSpace& as, std::string& why)
     view_.BeginOperation();
     u32 layer = 0;
     CachedSurface* src = surfaces_.FindDirty(as, b.src, layer);
-    if (!src) return false;
+    SurfaceSet loaded(dev_, surfaces_);
+    if (!src) {
+        if (!b.load) return false;
+        ColorSurface s;
+        s.address = b.src.address;
+        s.nv_format = b.src.format;
+        s.format = ColorTargetFormat(b.src.format);
+        if (s.format == VK_FORMAT_UNDEFINED || ColorFormat(b.src.format).kind != NumKind::Float) return false;
+        s.bpp = b.src.bpp;
+        s.width = b.src.width;
+        s.height = b.src.height;
+        s.pitch = b.src.pitch;
+        s.pitch_bytes = b.src.pitch_bytes;
+        s.bl = b.src.bl;
+        if (s.pitch && (s.pitch_bytes % s.bpp || s.pitch_bytes < s.width * s.bpp)) return false;
+        if (!as.Resolve(s.address, s.ChunkBytes())) return false;
+        loaded.colors.push_back(s);
+        loaded.width = s.width;
+        loaded.height = s.height;
+        loaded.layers = loaded.layer_count = 1;
+        const VkRenderPass any = pipelines_.RenderPass(TargetsOf(loaded), why);
+        if (!any) return false;
+        if (why = loaded.Acquire(as, any); !why.empty()) return false;
+        if (why = surfaces_.Get(as, s, SampleCell{}, src); !why.empty()) return false;
+    }
     ColorSurface c;
     c.address = b.dst.address;
     c.nv_format = b.dst.format;
@@ -2207,6 +2231,7 @@ bool VulkanRenderer::Blit(const BlitCall& b, AddressSpace& as, std::string& why)
     const Functions& f = dev_.fn();
     std::string record_error;
     const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
+        if (!loaded.colors.empty()) if (record_error = loaded.RecordUpload(cmd); !record_error.empty()) return;
         if (record_error = surf.RecordUpload(cmd); !record_error.empty()) return;
         const auto barrier = [&](CachedSurface& s, VkImageLayout to, VkAccessFlags access, bool back) {
             VkImageMemoryBarrier m{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
