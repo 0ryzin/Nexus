@@ -711,6 +711,14 @@ What test build 26's log says (RTX 4060). *Final Fantasy Resonance*: 160 s, 1,84
 eye); the graphics thread at work 57 to 63 percent, the cores 20 to 40 each; the card 19 to 21 ms. *Ocarina of Time*: 6 a second, 95 percent of the graphics thread in the film's stand-in. Changed for 27 and not measured on a card: see
 "What test build 26 showed"; the card now gets the first part of a picture while the rest is still recorded, when it has nothing to do (`KeepBusy`).
 
+What test build 27's log says (RTX 4060). *Final Fantasy Resonance*: 185 s, 2,159 pictures, 66.4 ms in the middle; world 9 to 10 pictures a second on average at about 1,240 draws and launches, the graphics thread busy for 62 to 69 %, the card for 25 ms a
+picture. *Ocarina of Time*'s menu: 107 s, 2,174 pictures, 33.3 ms in the middle, 290 over 50 ms, nearly all of the long ones with a file that took 0.2 to 2 s.
+
+### Changed for test build 28 (measured in the sandbox; no game, no graphics card)
+
+What a thread keeps for itself (`common/thread_block.h`), looked up in a Windows process whose first 80 slots are taken (Wine): 21.6 ns in builds 26 and 27, 0.7 ns now; with a free early slot 0.4 to 0.5 ns before and after.
+Reads of 64 KiB here and there in a large file: less than 1.5 times the bytes asked for come from the disk (`test_fs`); in build 27 each could bring up to 7 MiB. What either is worth in a game is not known yet.
+
 ### Changed for test build 26 (measured in the sandbox: 2 processors, a software renderer; no game, no graphics card)
 
 | What | Before | After |

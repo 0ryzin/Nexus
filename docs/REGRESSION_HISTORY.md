@@ -1259,6 +1259,24 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 27 showed** (29 Dec 2026, 17:52), and what was changed for test build 28. None of it has been tried with the games since.
+  *Ocarina of Time*, first start: no picture for ever. **Cause:** thread 283 was switched out inside a lock that nn::os holds for a moment (`TryPeekLightMessageQueue`), and thread 260, more urgent and on the same core, waited for that lock
+  without calling the kernel. A thread that must not be switched out says so by a counter in its memory (0x100 of its thread-local region; the kernel answers at 0x102, SynchronizePreemptionState). NEXUS did nothing with it.
+  Now `Kernel::Pin`, in both schedulers. `guest/smp_test.c`, "not switched out inside its short lock", fails on all five ways to run without it.
+  Second start: the menu, 30 to 36 pictures a second, then **a stop on loading a save**: svcBreak called by `nn::codec::video::detail::ShimLibraryGlobal::DestroyVideoDecService`, just after the film decoder's session was closed.
+  NEXUS answered a session's Close message with success; the console's kernel says SessionClosed (0xF601), as nobody answers that message. `guest/nx2_test.c`, "a session's end".
+  *Its film did not show:* the program that gives the film its colours stores four texels a thread, so half as many threads as texels each way; `NoteWritten` took that for a part of a picture, and the stand-in stretched
+  one of the network's own inputs instead, which stays black. `Covers(.., several)`; `test_vk_ampere`, "a film's picture N is shown as". The report names the picture that is stretched.
+  *Stops of up to 2 s in its menu:* its threads waited 62 s for 1,231 MiB of files (build 26: 36 s for 1,364). The disk of that computer is slow, and build 27's reading ahead asked for whole megabytes next to every read. Only runs of three
+  reads are read ahead now, more the longer they are, after what the game asked for, and reads no longer queue for one file position (`FileStorage`; `test_fs`, "reads here and there"). The log tells what the disk did.
+  *Final Fantasy Resonance:* menu 25 to 30, world 14 to 16, battles 8 to 10. **After teleporting the picture turns black whenever the character moves.** What build 26 noted in the same place shows the game's own black cover over a world that is drawn
+  (one full-screen square instead of the interface's 87 draws, and a fade in the last pass). **Why the game fades is not known.** A picture that turns black while 150 draws and more are made is now described by itself, four times
+  a session at most (`Session::Dark`, `Presenter::brightest`; "picture: black" in the trail).
+  *The same place was slow for two reasons that are fixed:* (1) `MendTable` replaced each table of colours by one that changes nothing whenever the processor could not run the geometry program itself, although the card's table was right
+  (its greys are grey, to the last bit): a wait for the card and 7 to 13 ms each time, and the place's own colours lost; `GradesColours` decides now. (2) Program 0x419aeff00 "can reach anything": every target went back to memory for it, about
+  20 ms a picture. Its pointer is set on some ways through the program only; `Tracer::Entering(.., unset)`; `test_shader_ops`, "a pointer set on one way only", had the same words in its report before.
+  *Slow everywhere:* `MyThread` (build 26) found its slot only among the first 64 of the process. NEXUS's process has more before the engine is loaded, so every access to memory of the graphics thread and the services went through emulated
+  thread-local storage after all: 21.6 ns instead of 0.4 (Wine, this sandbox). The later 1,024 slots are found now too, 0.7 ns. `test_thread_block` uses up 80 slots first.
 - **What test build 26 showed** (29 Dec 2026, 15:40), and what was changed for test build 27. None of it has been tried with the games since.
   *Ocarina of Time*, black. **Cause found and reproduced:** the report said that no draw covers a single sample on the card, not even without culling, depth planes or tests, though the processor finds every corner in the picture. All of them are
   drawn by indices. The Switch 2's class gives an index buffer a size (0x238) where the Switch's gives an end, and this game never sets it; NEXUS took that for "one byte", every index after it for 0, and every triangle for a point. The size is

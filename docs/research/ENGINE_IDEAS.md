@@ -53,6 +53,19 @@ Real firmware is used for its data (fonts, the Mii library, certificates) and fo
 
 Taken as ideas for build 26, written from scratch: work for the card collected into larger parcels; shader translation on threads of its own.
 
+## Mesh and task programs: facts for the next step
+
+From NVIDIA's open-gpu-doc (clc797.h) and from Lichii's notes and comments (NX2_NOTES.md row 89; the comments of its emit_spirv_mesh.cpp and lower_to_maxwell.h). Nothing of its code is taken; NEXUS has none of this yet.
+
+- While SET_MESH_CONTROL (0x114C) is on, the task program is in the vertex slot and the mesh program in the first tessellation slot (without a task program: the vertex slot); a geometry program of a header only gives the outputs of a primitive.
+  A draw's vertex count is the number of task (or mesh) groups.
+- SET_MESH_SHADER_A 0x1150: topology 3:0, most vertices 12:4, most primitives 22:13. SET_MESH_SHADER_B 0x1154: lines of shared memory 16:8, threads 25:20. SET_MESH_INIT_SHADER 0x1158: threads 5:0, lines of local buffer 20:12,
+  lines handed to the mesh stage 30:22. A line is 128 bytes.
+- ISBERD 0x123 and ISBEWR 0x127: address register 24, offset 40 (24 bits), ISBERD's destination 16, ISBEWR's data 32; bit 75: 32 bits, else 8; bits 76 to 77: 3 the attributes, 0 the map; 78 skewed; 79 the output's side. Addresses are plain bytes.
+- Task: word 0 of its input is its group's number; it writes the number of mesh groups at byte 4 and its payload from byte 16. Mesh: word 0 is its number, the payload from byte 16. Vertices in groups of 32, a line for each output component in the
+  order of the header's output map, then the primitives' groups in the same way (the geometry header's map); the map: the number of primitives at byte 3 (32 bits), then a byte for each corner from byte 4.
+- A task program that ends all its threads never writes the count: it must begin as 0.
+
 ## What a real game showed (test build 22, Final Fantasy Resonance, RTX 4060)
 
 The graphics card was used to a fifth, and the thread that feeds it took about 75 ms for a picture of 320 draws. A model of
