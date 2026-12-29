@@ -9,14 +9,6 @@ typedef i16 W __attribute__((vector_size(16)));
 template <class P> AV1_IN P Clip(int v, int max) { return static_cast<P>(v < 0 ? 0 : v > max ? max : v); }
 
 // ---- prediction ----
-template <class P> AV1_IN void Row8(const P* __restrict s, const i16* f, int round, int n, i16* __restrict o) {
-    const int add = 1 << round >> 1;
-    for (int x = 0; x < n; ++x) {
-        int v = add;
-        for (int t = 0; t < 8; ++t) v += f[t] * s[x + t - 3];
-        o[x] = static_cast<i16>(v >> round);
-    }
-}
 #if defined(__SSE2__)
 AV1_IN __m128i Pair(i16 a, i16 b) { return _mm_set1_epi32(static_cast<int>(static_cast<u32>(static_cast<u16>(a)) | static_cast<u32>(static_cast<u16>(b)) << 16)); }
 AV1_IN __m128i Load8(const u8* s) { return _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s)), _mm_setzero_si128()); }
@@ -33,13 +25,67 @@ template <class P> AV1_IN __m128i Sum8(const P* s, ptrdiff_t step, const __m128i
     return _mm_packs_epi32(_mm_sra_epi32(lo, sh), _mm_sra_epi32(hi, sh));
 }
 #endif
+#if defined(__AVX2__)
+AV1_IN __m256i Load16(const u8* s) { return _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s))); }
+AV1_IN __m256i Load16(const u16* s) { return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s)); }
+AV1_IN __m256i Load16(const i16* s) { return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s)); }
+#endif
+#if defined(__SSE2__)
+AV1_IN __m128i Load4(const u8* s) { i32 v; std::memcpy(&v, s, 4); return _mm_unpacklo_epi8(_mm_cvtsi32_si128(v), _mm_setzero_si128()); }
+AV1_IN __m128i Load4(const u16* s) { return _mm_loadl_epi64(reinterpret_cast<const __m128i*>(s)); }
+AV1_IN __m128i Load4(const i16* s) { return _mm_loadl_epi64(reinterpret_cast<const __m128i*>(s)); }
+#endif
 template <class S> void Filter(const S* s, ptrdiff_t stride, ptrdiff_t step, const i16* f, int round, int w, int h, i16* o, ptrdiff_t ostride) {
     s -= 3 * step;
 #if defined(__SSE2__)
     const __m128i k[4] = {Pair(f[0], f[1]), Pair(f[2], f[3]), Pair(f[4], f[5]), Pair(f[6], f[7])}, add = _mm_set1_epi32(1 << round >> 1), sh = _mm_cvtsi32_si128(round);
+#if defined(__AVX2__)
+    if constexpr (sizeof(S) == 1) if (step == 1 && w >= 8 && round && !((f[0] | f[1] | f[2] | f[3] | f[4] | f[5] | f[6] | f[7]) & 1)) {
+        // Every factor is even: half of them fit in bytes, and the sums in 16 bits.
+        const auto pair = [&](int t) { return _mm256_set1_epi16(static_cast<i16>(static_cast<u8>(f[t] / 2) | static_cast<u8>(f[t + 1] / 2) << 8)); };
+        const __m256i q[4] = {pair(0), pair(2), pair(4), pair(6)}, a = _mm256_set1_epi16(static_cast<i16>(1 << (round - 1) >> 1));
+        const __m128i to = _mm_cvtsi32_si128(round - 1);
+        const __m256i m01 = _mm256_setr_epi8(0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8);
+        const __m256i two = _mm256_set1_epi8(2), m23 = _mm256_add_epi8(m01, two), m45 = _mm256_add_epi8(m23, two), m67 = _mm256_add_epi8(m45, two);
+        const auto sum = [&](__m256i v) AV1_LAMBDA {
+            const __m256i outer = _mm256_add_epi16(_mm256_maddubs_epi16(_mm256_shuffle_epi8(v, m01), q[0]), _mm256_maddubs_epi16(_mm256_shuffle_epi8(v, m67), q[3]));
+            const __m256i inner = _mm256_add_epi16(_mm256_maddubs_epi16(_mm256_shuffle_epi8(v, m23), q[1]), _mm256_maddubs_epi16(_mm256_shuffle_epi8(v, m45), q[2]));
+            return _mm256_sra_epi16(_mm256_add_epi16(_mm256_add_epi16(outer, inner), a), to);
+        };
+        const auto at = [](const S* p) AV1_LAMBDA { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)); };
+        for (int y = 0; y < h; ++y, s += stride, o += ostride) { // (15 samples for 8 results: no more than there are, but for the last, which is not used)
+            if (w >= 16) for (int x = 0; x < w; x += 16) _mm256_storeu_si256(reinterpret_cast<__m256i*>(o + x), sum(_mm256_inserti128_si256(_mm256_castsi128_si256(at(s + x)), at(s + x + 8), 1)));
+            else _mm_storeu_si128(reinterpret_cast<__m128i*>(o), _mm256_castsi256_si128(sum(_mm256_castsi128_si256(at(s)))));
+        }
+        return;
+    }
+    if (w >= 16) {
+        const __m256i q[4] = {_mm256_broadcastsi128_si256(k[0]), _mm256_broadcastsi128_si256(k[1]), _mm256_broadcastsi128_si256(k[2]), _mm256_broadcastsi128_si256(k[3])}, a = _mm256_broadcastsi128_si256(add);
+        for (int y = 0; y < h; ++y, s += stride, o += ostride)
+            for (int x = 0; x < w; x += 16) {
+                __m256i lo = a, hi = a;
+                for (int t = 0; t < 4; ++t) {
+                    const __m256i u = Load16(s + x + 2 * t * step), v = Load16(s + x + (2 * t + 1) * step);
+                    lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(u, v), q[t]));
+                    hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(u, v), q[t]));
+                }
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(o + x), _mm256_packs_epi32(_mm256_sra_epi32(lo, sh), _mm256_sra_epi32(hi, sh)));
+            }
+        return;
+    }
+#endif
     if (w >= 8) {
         for (int y = 0; y < h; ++y, s += stride, o += ostride)
             for (int x = 0; x < w; x += 8) _mm_storeu_si128(reinterpret_cast<__m128i*>(o + x), Sum8(s + x, step, k, add, sh));
+        return;
+    }
+    if (w == 4) {
+        for (int y = 0; y < h; ++y, s += stride, o += ostride) {
+            __m128i v = add;
+            for (int t = 0; t < 4; ++t) v = _mm_add_epi32(v, _mm_madd_epi16(_mm_unpacklo_epi16(Load4(s + 2 * t * step), Load4(s + (2 * t + 1) * step)), k[t]));
+            v = _mm_sra_epi32(v, sh);
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(o), _mm_packs_epi32(v, v));
+        }
         return;
     }
 #endif
@@ -138,182 +184,30 @@ template <class P> void BlendColumns(void* dv, ptrdiff_t ds, const void* sv, ptr
     for (int y = 0; y < h; ++y, d += ds, s += ss) for (int x = 0; x < w; ++x) d[x] = static_cast<P>((m[x] * d[x] + (64 - m[x]) * s[x] + 32) >> 6);
 }
 
-// ---- inverse transforms: four at a time, the steps of the specification's section 7.13 ----
+// ---- inverse transforms: several at a time, the steps of the specification's section 7.13 ----
 constexpr int Cos(int a) {
     a &= 255;
     return a <= 64 ? Cos128_Lookup[a] : a <= 128 ? -Cos128_Lookup[128 - a] : a <= 192 ? -Cos128_Lookup[a - 128] : Cos128_Lookup[256 - a];
 }
 constexpr int Sin(int a) { return Cos(a - 64); }
 constexpr int Brev(int n, int x) { int t = 0; for (int i = 0; i < n; ++i) t |= (x >> i & 1) << (n - 1 - i); return t; }
-AV1_IN V Set(i32 v) { return V{v, v, v, v}; }
-AV1_IN V Min(V a, V b) { const V m = a < b; return (a & m) | (b & ~m); }
-AV1_IN V Max(V a, V b) { const V m = a > b; return (a & m) | (b & ~m); }
-#if defined(__SSE2__) && !defined(__SSE4_1__)
-// the numbers fit in 24 bits and the factors in 13: products of halves are cheaper than what there is for whole ones
-AV1_IN V Mul(V a, i32 k) { return a * Set(k); }
+#define AV1_LANES 4
+namespace by4 {
+#include "video/av1_transform.inc"
+}
+#undef AV1_LANES
+#if defined(__AVX2__)
+#define AV1_LANES 8
+namespace by8 {
+#include "video/av1_transform.inc"
+}
+#undef AV1_LANES
+template <class P> void Transform(i32* c, int lw, int lh, int ck, int rk, int row_shift, int rows, int columns, bool dc_only, void* d, ptrdiff_t ds, int bits) {
+    (lw >= 3 && lh >= 3 ? by8::Transform<P> : by4::Transform<P>)(c, lw, lh, ck, rk, row_shift, rows, columns, dc_only, d, ds, bits);
+}
 #else
-AV1_IN V Mul(V a, i32 k) { return a * Set(k); }
+using by4::Transform;
 #endif
-struct Range { V lo, hi; };
-AV1_IN V Keep(V v, const Range& r) { return Min(Max(v, r.lo), r.hi); }
-template <int c, int s> AV1_IN void Turn(V& a, V& b) { // x = a cos - b sin, y = a sin + b cos
-    typedef u32 U __attribute__((vector_size(sizeof(V)))); // (a damaged film's numbers can be too large: they turn over then)
-    const U p = U(a), q = U(b), round = U(Set(2048)), cu = U(Set(c)), su = U(Set(s));
-    const V x = V(p * cu - q * su + round), y = V(p * su + q * cu + round);
-    a = x >> 12;
-    b = y >> 12;
-}
-template <int angle, bool flip> AV1_IN void B(V& a, V& b) { Turn<Cos(angle), Sin(angle)>(a, b); if (flip) { const V t = a; a = b; b = t; } }
-AV1_IN void H(V& a, V& b, bool flip, const Range& r) {
-    V& p = flip ? b : a; V& q = flip ? a : b;
-    const V x = p, y = q;
-    p = Keep(x + y, r);
-    q = Keep(x - y, r);
-}
-template <int n, class F, int... i> AV1_IN void EachIn(F&& f, std::integer_sequence<int, i...>) { (f(std::integral_constant<int, i>{}), ...); }
-template <int n, class F> AV1_IN void Each(F&& f) { EachIn<n>(f, std::make_integer_sequence<int, n>{}); }
-
-template <int n> void Dct(V* T, const Range& r) {
-    { V c[1 << n]; for (int i = 0; i < 1 << n; ++i) c[i] = T[i]; Each<(1 << n)>([&](auto i) { T[i] = c[Brev(n, i)]; }); }
-    if constexpr (n == 6) Each<16>([&](auto i) { B<63 - 4 * Brev(4, i), false>(T[32 + i], T[63 - i]); });
-    if constexpr (n >= 5) Each<8>([&](auto i) { B<6 + (Brev(3, 7 - i) << 3), false>(T[16 + i], T[31 - i]); });
-    if constexpr (n == 6) Each<16>([&](auto i) { H(T[32 + i * 2], T[33 + i * 2], i & 1, r); });
-    if constexpr (n >= 4) Each<4>([&](auto i) { B<12 + (Brev(2, 3 - i) << 4), false>(T[8 + i], T[15 - i]); });
-    if constexpr (n >= 5) Each<8>([&](auto i) { H(T[16 + 2 * i], T[17 + 2 * i], i & 1, r); });
-    if constexpr (n == 6) Each<4>([&](auto i) { Each<2>([&](auto j) { B<60 - 16 * Brev(2, i) + 64 * j, true>(T[62 - i * 4 - j], T[33 + i * 4 + j]); }); });
-    if constexpr (n >= 3) Each<2>([&](auto i) { B<56 - 32 * i, false>(T[4 + i], T[7 - i]); });
-    if constexpr (n >= 4) Each<4>([&](auto i) { H(T[8 + 2 * i], T[9 + 2 * i], i & 1, r); });
-    if constexpr (n >= 5) Each<2>([&](auto i) { Each<2>([&](auto j) { B<24 + (j << 6) + ((1 - i) << 5), true>(T[30 - 4 * i - j], T[17 + 4 * i + j]); }); });
-    if constexpr (n == 6) Each<8>([&](auto i) { Each<2>([&](auto j) { H(T[32 + i * 4 + j], T[35 + i * 4 - j], i & 1, r); }); });
-    B<32, true>(T[0], T[1]);
-    B<48, false>(T[2], T[3]);
-    if constexpr (n >= 3) { H(T[4], T[5], false, r); H(T[6], T[7], true, r); }
-    if constexpr (n >= 4) Each<2>([&](auto i) { B<48 + 64 * i, true>(T[14 - i], T[9 + i]); });
-    if constexpr (n >= 5) Each<4>([&](auto i) { Each<2>([&](auto j) { H(T[16 + 4 * i + j], T[19 + 4 * i - j], i & 1, r); }); });
-    if constexpr (n == 6) Each<2>([&](auto i) { Each<4>([&](auto j) { B<56 - i * 32 + (j >> 1) * 64, true>(T[61 - i * 8 - j], T[34 + i * 8 + j]); }); });
-    H(T[0], T[3], false, r); H(T[1], T[2], false, r);
-    if constexpr (n >= 3) B<32, true>(T[6], T[5]);
-    if constexpr (n >= 4) Each<2>([&](auto i) { Each<2>([&](auto j) { H(T[8 + 4 * i + j], T[11 + 4 * i - j], i, r); }); });
-    if constexpr (n >= 5) Each<4>([&](auto i) { B<48 + (i >> 1) * 64, true>(T[29 - i], T[18 + i]); });
-    if constexpr (n == 6) Each<4>([&](auto i) { Each<4>([&](auto j) { H(T[32 + 8 * i + j], T[39 + 8 * i - j], i & 1, r); }); });
-    if constexpr (n >= 3) Each<4>([&](auto i) { H(T[i], T[7 - i], false, r); });
-    if constexpr (n >= 4) Each<2>([&](auto i) { B<32, true>(T[13 - i], T[10 + i]); });
-    if constexpr (n >= 5) Each<2>([&](auto i) { Each<4>([&](auto j) { H(T[16 + i * 8 + j], T[23 + i * 8 - j], i, r); }); });
-    if constexpr (n == 6) Each<8>([&](auto i) { B<(i < 4 ? 48 : 112), true>(T[59 - i], T[36 + i]); });
-    if constexpr (n >= 4) Each<8>([&](auto i) { H(T[i], T[15 - i], false, r); });
-    if constexpr (n >= 5) Each<4>([&](auto i) { B<32, true>(T[27 - i], T[20 + i]); });
-    if constexpr (n == 6) Each<8>([&](auto i) { H(T[32 + i], T[47 - i], false, r); H(T[48 + i], T[63 - i], true, r); });
-    if constexpr (n >= 5) Each<16>([&](auto i) { H(T[i], T[31 - i], false, r); });
-    if constexpr (n == 6) Each<8>([&](auto i) { B<32, true>(T[55 - i], T[40 + i]); });
-    if constexpr (n == 6) Each<32>([&](auto i) { H(T[i], T[63 - i], false, r); });
-}
-void Adst4(V* T) {
-    const V a = T[0], b = T[1], c = T[2], d = T[3];
-    const V s0 = Mul(a, 1321) + Mul(c, 3803) + Mul(d, 2482), s1 = Mul(a, 2482) - Mul(c, 1321) - Mul(d, 3803), s3 = Mul(b, 3344), s2 = Mul(a - c + d, 3344), h = Set(2048);
-    T[0] = (s0 + s3 + h) >> 12;
-    T[1] = (s1 + s3 + h) >> 12;
-    T[2] = (s2 + h) >> 12;
-    T[3] = (s0 + s1 - s3 + h) >> 12;
-}
-template <int n> AV1_IN void AdstIn(V* T) { V c[1 << n]; for (int i = 0; i < 1 << n; ++i) c[i] = T[i]; Each<(1 << n)>([&](auto i) { T[i] = c[i & 1 ? i - 1 : (1 << n) - i - 1]; }); }
-template <int n> AV1_IN void AdstOut(V* T) {
-    V c[1 << n];
-    for (int i = 0; i < 1 << n; ++i) c[i] = T[i];
-    Each<(1 << n)>([&](auto k) {
-        constexpr int i = k, x = ((((i & 1) ^ (i >> 1 & 1)) << 3) | (((i >> 1 & 1) ^ (i >> 2 & 1)) << 2) | (((i >> 2 & 1) ^ (i >> 3 & 1)) << 1) | (i >> 3 & 1)) >> (4 - n);
-        T[i] = i & 1 ? -c[x] : c[x];
-    });
-}
-void Adst8(V* T, const Range& r) {
-    AdstIn<3>(T);
-    Each<4>([&](auto i) { B<60 - 16 * i, true>(T[2 * i], T[2 * i + 1]); });
-    for (int i = 0; i < 4; ++i) H(T[i], T[4 + i], false, r);
-    Each<2>([&](auto i) { B<48 - 32 * i, true>(T[4 + 3 * i], T[5 + i]); });
-    for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) H(T[4 * j + i], T[2 + 4 * j + i], false, r);
-    B<32, true>(T[2], T[3]);
-    B<32, true>(T[6], T[7]);
-    AdstOut<3>(T);
-}
-void Adst16(V* T, const Range& r) {
-    AdstIn<4>(T);
-    Each<8>([&](auto i) { B<62 - 8 * i, true>(T[2 * i], T[2 * i + 1]); });
-    for (int i = 0; i < 8; ++i) H(T[i], T[8 + i], false, r);
-    Each<2>([&](auto i) { B<56 - 32 * i, true>(T[8 + 2 * i], T[9 + 2 * i]); B<8 + 32 * i, true>(T[13 + 2 * i], T[12 + 2 * i]); });
-    for (int i = 0; i < 4; ++i) for (int j = 0; j < 2; ++j) H(T[8 * j + i], T[4 + 8 * j + i], false, r);
-    Each<2>([&](auto i) { Each<2>([&](auto j) { B<48 - 32 * i, true>(T[4 + 8 * j + 3 * i], T[5 + 8 * j + i]); }); });
-    for (int i = 0; i < 2; ++i) for (int j = 0; j < 4; ++j) H(T[4 * j + i], T[2 + 4 * j + i], false, r);
-    Each<4>([&](auto i) { B<32, true>(T[2 + 4 * i], T[3 + 4 * i]); });
-    AdstOut<4>(T);
-}
-void OneWay(V* T, int kind, int n, const Range& r) {
-    if (kind == 0) {
-        switch (n) { case 2: return Dct<2>(T, r); case 3: return Dct<3>(T, r); case 4: return Dct<4>(T, r); case 5: return Dct<5>(T, r); default: return Dct<6>(T, r); }
-    }
-    if (kind != 3) { if (n == 2) Adst4(T); else if (n == 3) Adst8(T, r); else Adst16(T, r); return; }
-    switch (n) {
-    case 2: for (int i = 0; i < 4; ++i) T[i] = (Mul(T[i], 5793) + Set(2048)) >> 12; return;
-    case 3: for (int i = 0; i < 8; ++i) T[i] = T[i] + T[i]; return;
-    case 4: for (int i = 0; i < 16; ++i) T[i] = (Mul(T[i], 11586) + Set(2048)) >> 12; return;
-    default: for (int i = 0; i < 32; ++i) T[i] = T[i] << 2; return;
-    }
-}
-AV1_IN void Transpose(V& a, V& b, V& c, V& d) {
-    const V x = __builtin_shufflevector(a, b, 0, 4, 1, 5), y = __builtin_shufflevector(a, b, 2, 6, 3, 7), z = __builtin_shufflevector(c, d, 0, 4, 1, 5), w = __builtin_shufflevector(c, d, 2, 6, 3, 7);
-    a = __builtin_shufflevector(x, z, 0, 1, 4, 5); b = __builtin_shufflevector(x, z, 2, 3, 6, 7);
-    c = __builtin_shufflevector(y, w, 0, 1, 4, 5); d = __builtin_shufflevector(y, w, 2, 3, 6, 7);
-}
-template <class P> void Transform(i32* c, int lw, int lh, int ck, int rk, int row_shift, int rows, int columns, bool dc_only, void* dv, ptrdiff_t ds, int bits) {
-    P* d = static_cast<P*>(dv);
-    const int w = 1 << lw, h = 1 << lh, max = (1 << bits) - 1, rb = bits + 8, cb = bits + 6 > 16 ? bits + 6 : 16;
-    const bool rect = lw - lh == 1 || lh - lw == 1;
-    if (dc_only) {
-        i32 v = c[0];
-        c[0] = 0;
-        if (rect) v = (v * 2896 + 2048) >> 12;
-        v = (v * 2896 + 2048) >> 12;
-        v = (v + (1 << row_shift >> 1)) >> row_shift;
-        const i32 top = (1 << (cb - 1)) - 1;
-        v = v > top ? top : v < -top - 1 ? -top - 1 : v;
-        v = (((v * 2896 + 2048) >> 12) + 8) >> 4;
-        for (int y = 0; y < h; ++y, d += ds) for (int x = 0; x < w; ++x) d[x] = Clip<P>(d[x] + v, max);
-        return;
-    }
-    const Range rr{Set(-(1 << (rb - 1))), Set((1 << (rb - 1)) - 1)}, cr{Set(-(1 << (cb - 1))), Set((1 << (cb - 1)) - 1)};
-    alignas(16) i32 mid[64 * 64]; // the rows' results
-    V T[64];
-    const int in = w < 32 ? w : 32;
-    rows = (rows + 3) & ~3;
-    columns = (columns + 3) & ~3;
-    for (int y = 0; y < rows; y += 4) {
-        for (int x = 0; x < columns; x += 4) {
-            for (int k = 0; k < 4; ++k) { std::memcpy(&T[x + k], c + (y + k) * in + x, 16); std::memset(c + (y + k) * in + x, 0, 16); }
-            Transpose(T[x], T[x + 1], T[x + 2], T[x + 3]);
-        }
-        if (rect) for (int x = 0; x < columns; ++x) T[x] = (Mul(T[x], 2896) + Set(2048)) >> 12;
-        for (int x = columns; x < w; ++x) T[x] = Set(0);
-        OneWay(T, rk, lw, rr);
-        const V add = Set(1 << row_shift >> 1);
-        for (int x = 0; x < w; x += 4) {
-            for (int k = 0; k < 4; ++k) T[x + k] = Keep((T[x + k] + add) >> row_shift, cr);
-            V a[4] = {T[x], T[x + 1], T[x + 2], T[x + 3]};
-            Transpose(a[0], a[1], a[2], a[3]);
-            for (int k = 0; k < 4; ++k) std::memcpy(mid + (y + k) * w + x, &a[k], 16);
-        }
-    }
-    const bool lr = rk == 2, ud = ck == 2;
-    for (int x = 0; x < w; x += 4) {
-        for (int y = 0; y < rows; ++y) std::memcpy(&T[y], mid + y * w + x, 16);
-        for (int y = rows; y < h; ++y) T[y] = Set(0);
-        OneWay(T, ck, lh, cr);
-        P* o = d + (lr ? w - 4 - x : x);
-        for (int y = 0; y < h; ++y, o += ds) {
-            V v = (T[ud ? h - 1 - y : y] + Set(8)) >> 4;
-            if (lr) v = __builtin_shufflevector(v, v, 3, 2, 1, 0);
-            v = Min(Max(v + V{o[0], o[1], o[2], o[3]}, Set(0)), Set(max));
-            for (int k = 0; k < 4; ++k) o[k] = static_cast<P>(v[k]);
-        }
-    }
-}
 template <class P> void Hadamard(i32* c, void* dv, ptrdiff_t ds, int bits) {
     P* o = static_cast<P*>(dv);
     const auto one = [](i32* t, int step, int shift) {
@@ -461,41 +355,56 @@ template <class P> int Direction(const void* pv, ptrdiff_t stride, int bits, u32
     *variance = (cost[best] - cost[(best + 4) & 7]) >> 10;
     return best;
 }
-AV1_IN W Load4x2(const u16* a, ptrdiff_t stride, int w) {
-    W v;
-    if (w == 8) std::memcpy(&v, a, 16);
-    else { std::memcpy(&v, a, 8); std::memcpy(reinterpret_cast<char*>(&v) + 8, a + stride, 8); }
-    return v;
+// Sixteen samples at a time where the processor can (two rows of eight, four of four), else eight.
+#if defined(__AVX2__)
+constexpr int kAtOnce = 16;
+#else
+constexpr int kAtOnce = 8;
+#endif
+typedef i16 X __attribute__((vector_size(2 * kAtOnce)));
+typedef u64 Parts __attribute__((vector_size(2 * kAtOnce)));
+template <int Wide> AV1_IN X Rows(const u16* a, ptrdiff_t stride) {
+    if constexpr (Wide == kAtOnce) { X v; std::memcpy(&v, a, sizeof v); return v; }
+    else {
+        const auto part = [&](int k) AV1_LAMBDA { u64 q; std::memcpy(&q, Wide == 8 ? a + (k >> 1) * stride + (k & 1) * 4 : a + k * stride, 8); return q; };
+#if defined(__AVX2__)
+        if constexpr (Wide == 8) return reinterpret_cast<X>(_mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a))), _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + stride)), 1));
+        else return reinterpret_cast<X>(Parts{part(0), part(1), part(2), part(3)});
+#else
+        return reinterpret_cast<X>(Parts{part(0), part(1)});
+#endif
+    }
 }
-AV1_IN W Least(W a, W b) { return a < b ? a : b; }
-AV1_IN W Most(W a, W b) { return a > b ? a : b; }
+AV1_IN X Least(X a, X b) { return a < b ? a : b; }
+AV1_IN X Most(X a, X b) { return a > b ? a : b; }
 // With one kind of taps alone the result lies between the sample and its neighbours by itself: only both together are held there.
 template <class P, bool Pri, bool Sec, int Wide> void CdefRun(const u16* s, ptrdiff_t ss, P* d, ptrdiff_t ds, int h, int pri, int sec, int ps, int xs, i16 t0, i16 t1, const ptrdiff_t* po, const ptrdiff_t* so) {
-    constexpr int rows = Wide == 8 ? 1 : 2; // eight samples: a row of eight, or two of four
-    const auto all = [](int q) { const i16 v = static_cast<i16>(q); return W{v, v, v, v, v, v, v, v}; };
-    const W none = all(kCdefAway), zero = all(0), vp = all(pri), vs = all(sec), p0 = all(t0), p1 = all(t1);
+    constexpr int rows = kAtOnce / Wide;
+    const auto all = [](int q) AV1_LAMBDA { return X{} + static_cast<i16>(q); };
+    const X none = all(kCdefAway), zero = all(0), vp = all(pri), vs = all(sec), p0 = all(t0), p1 = all(t1), eight = all(8);
     for (int y = 0; y < h; y += rows, s += rows * ss, d += rows * ds) {
-        const W x = Load4x2(s, ss, Wide);
-        W hi = x, lo = x;
-        const auto one = [&](ptrdiff_t at, W strength, int shift) AV1_LAMBDA {
-            const W p = Load4x2(s + at, ss, Wide), there = p != none;
+        const X x = Rows<Wide>(s, ss);
+        X hi = x, lo = x;
+        const auto one = [&](ptrdiff_t at, X strength, int shift) AV1_LAMBDA {
+            const X p = Rows<Wide>(s + at, ss), there = p != none;
             if constexpr (Pri && Sec) { hi = Most(hi, p & there); lo = Least(lo, p); } // (what is away is above everything)
-            const W diff = (p - x) & there, neg = diff >> 15, mag = (diff ^ neg) - neg;
-            const W v = Least(mag, Most(zero, strength - (mag >> shift)));
+            const X diff = (p - x) & there, neg = diff >> 15, mag = (diff ^ neg) - neg;
+            const X v = Least(mag, Most(zero, strength - (mag >> shift)));
             return (v ^ neg) - neg;
         };
-        W sum = zero;
+        X sum = zero;
         if constexpr (Pri) sum += (one(po[0], vp, ps) + one(-po[0], vp, ps)) * p0 + (one(po[1], vp, ps) + one(-po[1], vp, ps)) * p1;
         if constexpr (Sec) {
-            const W near = one(so[0], vs, xs) + one(-so[0], vs, xs) + one(so[1], vs, xs) + one(-so[1], vs, xs);
+            const X near = one(so[0], vs, xs) + one(-so[0], vs, xs) + one(so[1], vs, xs) + one(-so[1], vs, xs);
             sum += near + near + one(so[2], vs, xs) + one(-so[2], vs, xs) + one(so[3], vs, xs) + one(-so[3], vs, xs);
         }
-        W r = x + ((sum + all(8) + (sum >> 15)) >> 4);
+        X r = x + ((sum + eight + (sum >> 15)) >> 4);
         if constexpr (Pri && Sec) r = Most(lo, Least(hi, r));
-        typedef P N __attribute__((vector_size(8 * sizeof(P))));
+        typedef P N __attribute__((vector_size(kAtOnce * sizeof(P))));
         const N n = __builtin_convertvector(r, N);
-        if constexpr (Wide == 8) std::memcpy(d, &n, sizeof n);
-        else { std::memcpy(d, &n, sizeof n / 2); std::memcpy(d + ds, reinterpret_cast<const char*>(&n) + sizeof n / 2, sizeof n / 2); }
+        P t[kAtOnce];
+        std::memcpy(t, &n, sizeof t);
+        for (int k = 0; k < rows; ++k) std::memcpy(d + k * ds, t + k * Wide, Wide * sizeof(P));
     }
 }
 template <class P> void Cdef(const u16* s, ptrdiff_t ss, void* dv, ptrdiff_t ds, int w, int h, int pri, int sec, int damping, int dir, int bits) {
