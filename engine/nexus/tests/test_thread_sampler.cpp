@@ -19,7 +19,7 @@ using namespace nexus;
 namespace {
 std::atomic<bool> stop{false};
 volatile u64 sink = 0;
-[[gnu::noinline]] void Works() { for (u64 k = 0; k < 30'000'000 && !stop; ++k) sink = sink * 31 + k; }
+[[gnu::noinline]] void Works() { for (u64 k = 0; k < 30'000'000 && !stop; ++k) { sink = sink * 31 + k; if (!(k & 0xFFFFFF)) SwitchToThread(); } } // (it calls something: a function that does not need have no entry in the unwind tables)
 [[gnu::noinline]] void Sleeps() { Sleep(60); sink = sink + 1; }
 [[gnu::noinline]] void Calls() { volatile char room[3000]; room[0] = 1; while (!stop) { Works(); Sleeps(); } room[1] = room[0]; }
 double Share(const std::string& s, size_t from, const void* f) { // of the place in the list
