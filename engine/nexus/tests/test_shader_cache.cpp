@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // NEXUS shader cache: hits, misses, invalidation by content, interface and configuration,
 // persistence, and rejection of stale, corrupt, truncated and foreign files.
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -10,6 +11,7 @@
 
 using namespace nexus::gpu::shader;
 using nexus::u8;
+using nexus::u32;
 using nexus::u64;
 
 static int checks, failures;
@@ -63,6 +65,37 @@ int main(int argc, char** argv) {
         auto r = c.Get(SpirvStage::Fragment, bad, fi);
         CHECK(a->Ok() && !r->Ok() && c.stats().hits == 2 && c.stats().misses == 0, "loaded entries hit");
         CHECK(a->spirv == CompileGraphics(SpirvStage::Vertex, vs, vi, cfg.denorm).spirv, "loaded SPIR-V is what the compiler produces");
+    }
+    { // The layout of the file, for what a later build reads of it (the program and its interface): test build 24 had changed it
+      // under the same number, so nobody's shaders were loaded. If this fails, raise kFormat in cache.cpp, and keep the older layout readable.
+        CacheConfig one;
+        one.compiler_version = 1;
+        one.device = "layout";
+        StageInterface i;
+        i.cbuf_binding_base = 0x11; i.texture_binding_base = 0x12; i.geometry_input_vertices = 2; i.global_table_binding = 0x13;
+        i.texture_kind[0x14] = AttrType::Sint; i.texture_buffer[0x15] = 0x16; i.texture_rect.insert(0x17); i.first_program = 0x18;
+        for (u32 k = 0; k < i.missing_inputs.size(); ++k) i.missing_inputs[k] = 0x20 + k;
+        for (u32 k = 0; k < i.passed.size(); ++k) i.passed[k] = 0x30 + k;
+        i.texture_absent.insert(0x40); i.texture_compare[0x41] = 3; i.constants[0x42] = 0x43; i.feedback[0x44] = 0x45; i.image_binding = 0x46;
+        i.image_shape = {0x47}; i.window_width = 0x48; i.window_height = 0x49;
+        const std::string at = dir + "/nexus_shader_cache_layout.bin";
+        { ShaderCache c(one); c.Get(SpirvStage::Fragment, vs, i); CHECK(c.Save(at), "save"); }
+        const std::vector<u8> d = ReadAll(at);
+        const std::vector<u8>::const_iterator program = std::search(d.begin(), d.end(), vs.begin(), vs.end());
+        CHECK(program != d.end(), "the program is in the file");
+        u64 h = 0xcbf29ce484222325ull; // (its number, and the entry's part before the program; the key and the checksum in between belong to the compiler)
+        for (size_t k = 0; k < static_cast<size_t>(program - d.begin()); ++k) if (k < 8 || k >= 16 + 4 + one.device.size() + 4 + 20) h = (h ^ d[k]) * 0x100000001B3ull;
+        CHECK(h == 0x6abc36775a4d028full, "the layout of the file is another one than it was: %016llx", static_cast<unsigned long long>(h));
+        one.compiler_version = 2;
+        ShaderCache c(one);
+        std::string why;
+        CHECK(c.Load(at, &why) && c.carried().size() == 1 && c.carried().begin()->second == ShaderCache::Key(one, SpirvStage::Fragment, vs, i), "a later build reads all of it: %s", why.c_str());
+        std::vector<u8> older = d; // as test build 24 wrote it
+        older[4] = 30;
+        WriteAll(at, older);
+        ShaderCache c30(one);
+        CHECK(c30.Load(at, &why) && c30.carried().size() == 1, "the files of test build 24 are read: %s", why.c_str());
+        std::remove(at.c_str());
     }
     { // another compiler version, device or denormal mode: nothing compiled is used, the programs are compiled again
         for (int k = 0; k < 3; ++k) {

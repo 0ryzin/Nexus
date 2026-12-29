@@ -52,7 +52,10 @@ std::string DiskCache::Load(const std::string& dir, const std::string& name, con
     pipeline_file_ = dir + "/" + name + ".pipelines";
     list_file_ = dir + "/" + name + ".draws";
     std::string why, out;
-    shaders_->Load(shader_file_, &why, progress);
+    if (!shaders_->Load(shader_file_, &why, progress) && std::filesystem::exists(PathOf(shader_file_), ec)) { // none of it could be used: kept beside the new one
+        std::filesystem::rename(PathOf(shader_file_), PathOf(shader_file_ + ".unread"), ec);
+        why += " (NONE of the shaders of earlier runs could be used)";
+    }
     saved_shaders_ = shaders_->carried().empty() ? shaders_->size() : 0; // (compiled again: to be written)
     out = "shaders: " + why;
 
