@@ -6,7 +6,7 @@
 #include <type_traits>
 #include <utility>
 #if defined(__x86_64__)
-#include <emmintrin.h>
+#include <immintrin.h> // (a compiler may have AVX2 on for everything)
 #endif
 
 #include "common/host_cpu.h"
