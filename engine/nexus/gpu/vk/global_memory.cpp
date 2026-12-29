@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Guest global memory for shaders. Original NEXUS code; see global_memory.h.
+#include "gpu/shader/ampere.h"
 #include "gpu/vk/global_memory.h"
 
 #include <algorithm>
@@ -323,7 +324,7 @@ std::string GlobalWindows::Add(const shader::CompiledShader& sh, const ConstantB
     if (!sh.uses_global) return {};
     used_ = true;
     writes_ |= sh.global_writes;
-    if (view_ && !sh.global_unresolved.empty()) { reach_all_ = true; image_anywhere_ |= !sh.images.empty(); }
+    if (view_ && !sh.global_unresolved.empty()) { reach_all_ = true; }
     if (view_ && sh.global_stores_anywhere) notify_all_ = true; // every mapping is told
     for (auto [slot, off] : sh.global_bases) {
         constexpr u32 kDescriptor = shader::GlobalBases::kDescriptor;
@@ -339,8 +340,10 @@ std::string GlobalWindows::Add(const shader::CompiledShader& sh, const ConstantB
             if (write) ranges_.push_back({mbase, m->size, {}});
             Reach r{mbase, m->size, write, true, addr};
             if (bytes && bytes <= mbase + m->size - addr) r = {addr, bytes, write};
-            else if (u32 size = 0; slot == 0 && off % 16 == 0 && u64{off} + 12 <= cb.size && as.Read(cb.address + off + 8, &size, 4) && size && u64{size} <= mbase + m->size - addr)
-                r = {addr, size, write};
+            else if (u64 next = 0; (slot == 0 || slot == shader::kRootTableSlot) && off % 16 == 0 && u64{off} + 16 <= cb.size && cb.Read(as, off + 8, &next, 8)) {
+                const u32 size = static_cast<u32>(next); // (or another pointer beside it, as the Switch 2's programs have them)
+                if (size && u64{size} <= mbase + m->size - addr && (next >> 32 ? !as.Find(next, nullptr) : slot == 0 || size <= 256u << 20)) r = {addr, size, write};
+            } else if (u32 size = 0; slot == 0 && off % 16 == 0 && u64{off} + 12 <= cb.size && cb.Read(as, off + 8, &size, 4) && size && u64{size} <= mbase + m->size - addr) r = {addr, size, write};
             r.sized = !r.rows;
             r.base = {slot, off};
             r.shader = &sh;

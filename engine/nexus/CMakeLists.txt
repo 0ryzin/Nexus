@@ -227,6 +227,8 @@ add_test(NAME vk_renderer_prebuilt COMMAND test_vk_renderer --twice) # pipelines
 set_tests_properties(vk_renderer_prebuilt PROPERTIES TIMEOUT 1500 SKIP_RETURN_CODE 77)
 add_test(NAME vk_renderer_tracked COMMAND test_vk_renderer)
 set_tests_properties(vk_renderer_tracked PROPERTIES ENVIRONMENT NEXUS_TEST_TRACKED=1 SKIP_RETURN_CODE 77)
+add_test(NAME vk_renderer_pieces COMMAND test_vk_renderer) # textures sent ahead of their operation
+set_tests_properties(vk_renderer_pieces PROPERTIES ENVIRONMENT NEXUS_TEST_PIECES=1 SKIP_RETURN_CODE 77)
 add_test(NAME vk_renderer_host_tiling COMMAND test_vk_renderer)
 set_tests_properties(vk_renderer_host_tiling PROPERTIES ENVIRONMENT NEXUS_VK_TILER=0 SKIP_RETURN_CODE 77)
 add_test(NAME vk_renderer_bare COMMAND test_vk_renderer) # as on a device without the optional features

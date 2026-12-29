@@ -145,7 +145,6 @@ public:
     const std::vector<Reach>& reach() const { return reach_; }
     std::vector<Reach>& reach() { return reach_; }
     bool reach_all() const { return reach_all_; }
-    bool anywhere_in_rows() const { return !image_anywhere_; } // no storage image can be behind such a pointer
     bool writes_anywhere() const { return notify_all_; } // a store that was not traced
 
     bool in_place() const { return view_ != nullptr; }
@@ -160,7 +159,6 @@ private:
     std::vector<Range> ranges_;  // copies: mappings to copy; view: mappings to notify
     std::vector<Reach> reach_;
     bool reach_all_ = false;     // view: an access through a pointer that was not traced
-    bool image_anywhere_ = false;
     bool notify_all_ = false;    // view: a store through a pointer that was not traced
     u64 program_ = 0;
     Device::Buffer table_, scratch_;

@@ -306,8 +306,8 @@ private:
         if (wide) return HalfOperand(U(Wide32()), Immediate() ? 0 : i_.Bits(60, 2), !Immediate() && i_.Bit(63), !Immediate() && i_.Bit(62), out);
         return HalfOperand(R(64), i_.Bits(81, 2), i_.Bit(84), i_.Bit(83), out);
     }
-    bool HalfModes() {
-        if (i_.Bit(85)) return Unsupported("half precision with bit 85");
+    bool HalfModes(bool to_predicates = false) {
+        if (!to_predicates && i_.Bit(85)) return Unsupported("half precision with bit 85");
         if (i_.Bit(80)) p_.notes.push_back(std::string(Name()) + " at " + Hex(offset_) + ": flush-to-zero not applied (half denormals kept)");
         return true;
     }
@@ -360,7 +360,7 @@ private:
     }
     bool Hset2(bool to_predicates) {
         u32 a[2], b[2], r[2];
-        if (!HalfModes() || !HalfA(a) || !HalfField(true, b)) return false;
+        if (!HalfModes(to_predicates) || !HalfA(a) || !HalfField(true, b)) return false; // (its bit is part of the second predicate's number)
         const u32 bop = i_.Bits(69, 2), acc = P(87);
         if (bop == 3) return Unsupported("combining operation 3");
         for (u32 k = 0; k < 2; ++k) r[k] = Emit(Opcode::FCmp, Type::U1, {a[k], b[k]}, i_.Bits(76, 4));
@@ -643,7 +643,7 @@ private:
     bool ConvertI2f() {
         const u32 dst = i_.Bits(75, 2), src = i_.Bits(84, 2);
         ConversionSource(src == 3);
-        Maxwell(i_.Bits(16, 8), 0, u64{dst} << 8 | u64{src} << 10 | u64{i_.Bit(74)} << 13 | (Immediate() || src > 1 ? 0 : u64{i_.Bits(60, 2)} << 41) | (Immediate() ? 0 : SourceBits()));
+        Maxwell(i_.Bits(16, 8), 0, u64{dst} << 8 | u64{src} << 10 | u64{i_.Bit(74)} << 13 | (Immediate() || src > 1 ? 0 : u64{src == 1 ? (i_.Bits(60, 2) & 1) * 2 : i_.Bits(60, 2)} << 41) | (Immediate() ? 0 : SourceBits()));
         if (i_.Bits(78, 2)) p_.notes.push_back(std::string(Name()) + " at " + Hex(offset_) + ": a directed rounding done as round to nearest");
         return I2f();
     }

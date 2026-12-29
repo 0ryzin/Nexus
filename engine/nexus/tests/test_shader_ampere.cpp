@@ -136,6 +136,7 @@ int main() {
     Check2("BREV", [](S, S b) { return A1(0x101, 3, b); }, [](u32, u32 b) { u32 v = 0; for (u32 k = 0; k < 32; ++k) v |= (b >> k & 1) << (31 - k); return v; });
     Check2("IABS", [](S, S b) { return A1(0x13, 3, b); }, [](u32, u32 b) { return static_cast<i32>(b) < 0 ? 0u - b : b; });
     Check2("I2F s32", [](S, S b) { return A1(0x106, 3, b).F(74, 1, 1).F(75, 2, 2).F(84, 2, 2); }, [](u32, u32 b) { return Bi(static_cast<float>(static_cast<i32>(b))); });
+    Check2("I2F s16.H0", [](S, S b) { return A1(0x106, 3, b).F(74, 1, 1).F(75, 2, 2).F(84, 2, 1); }, [](u32, u32 b) { return Bi(static_cast<float>(static_cast<int16_t>(b))); });
     Check2("I2F u32", [](S, S b) { return A1(0x106, 3, b).F(75, 2, 2).F(84, 2, 2); }, [](u32, u32 b) { return Bi(static_cast<float>(b)); });
     Check2("F2I", [](S, S b) { return A1(0x105, 3, b).F(72, 1, 1).F(75, 2, 2).F(78, 2, 3).F(84, 2, 2); }, [](u32, u32 b) { const float x = Fl(b); return x >= 2147483648.0f ? 0x7FFFFFFFu : x < -2147483648.0f ? 0x80000000u : std::isnan(x) ? 0u : static_cast<u32>(static_cast<i32>(x)); },
            +[]() { return Bi(std::fmod(Fl(AnyFloat()), 1000000.0f)); });

@@ -26,6 +26,7 @@
 #include "gpu/vk/disk_cache.h"
 #include "gpu/vk/formats.h"
 #include "gpu/vk/renderer.h"
+#include "gpu/vk/textures.h"
 #include "gpu/texture.h"
 #include "shader_programs.h"
 #include "tic_tsc.h"
@@ -159,6 +160,7 @@ u32 Pattern(u32 i) { return 0x9E3779B9u * (i + 1); }
 } // namespace
 
 int main(int argc, char** argv) {
+    if (std::getenv("NEXUS_TEST_PIECES")) vk::TextureSet::most_at_once = 1; // every texture of an operation but the last is sent ahead of it
     if (argc > 1 && !std::strcmp(argv[1], "--twice")) { // a run that writes the cache, and one that begins with it
         std::string none;
         if (!vk::Device::Create({}, none)) { std::printf("skipped: no Vulkan device (%s)\n", none.c_str()); return 77; }

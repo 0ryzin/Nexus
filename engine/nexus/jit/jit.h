@@ -55,22 +55,53 @@ struct JitStats {
 };
 
 class Jit;
-// What the recompilers of one process's emulated cores (each has its own) know of each other's code, so that a
-// change made anywhere reaches the ones that have translated it. Any thread may call it.
+// The translated code of one process. Its emulated cores each have a recompiler (Jit) and all run the same code: what one of
+// them has translated the others find here, so a block is made once and is in memory once. Each keeps for itself where the
+// blocks are that it has run (its own table needs no lock), and is told when one of them is out of date. A Jit that is by
+// itself has one of these of its own. Any thread may call it.
 class SharedCode {
 public:
-    unsigned Add(Jit& j);
+    SharedCode() = default;
+    SharedCode(const SharedCode&) = delete;
+    SharedCode& operator=(const SharedCode&) = delete;
+    unsigned Add(Jit& j, const JitOptions& opt); // (the first one's options say how much code there may be)
     void Remove(Jit& j);
-    // Before the bytes are read: a change from now on is told to recompiler `who`.
-    void Translating(unsigned who, u64 page);
     // Guest bytes or mappings changed: returns when no core runs code made from them (the caller must not be
     // inside generated code).
     void Changed(u64 addr, u64 size);
+    size_t blocks() const { std::lock_guard<std::mutex> g(lock_); return cache_.size(); }
 
 private:
-    std::mutex lock_;
-    std::unordered_map<u64, u32> pages_; // guest page -> which recompilers translated from it
+    friend class Jit;
+    // What a block's code points to besides links; it stays as long as the code does.
+    struct Kept { std::deque<cpu::Inst> decoded; std::deque<SimdForm> forms; };
+    struct Chunk { std::unique_ptr<ExecArena> arena; std::vector<std::unique_ptr<Kept>> kept; u64 retired = 0; };
+    struct Page { u32 who = 0, version = 0; std::vector<u64> keys; }; // which recompilers know blocks from it; counts its changes
+
+    // The block, if there is one; recompiler `who` is told of changes from now on. Otherwise null and the versions of the pages
+    // that are going to be read.
+    const void* Find(unsigned who, u64 key, u64 first, u64 last, u32 version[2]);
+    // Adds one. Null and `full`: there was no room; null: the pages have changed since. Another core's, if that was faster.
+    const void* Publish(unsigned who, u64 key, u64 first, u64 last, const u32 version[2], const u8* code, size_t n, std::unique_ptr<Kept> kept, bool& full, bool& ours);
+    const Link* LinkTo(u64 key);
+    void Drop(u64 addr, u64 size); // the pages' blocks, without telling who knows them
+    void Forget(Page& p);          // under lock_
+    void Restart(u64 seen);        // without any code, if that has not happened since `seen`; the old code goes when no core is in it
+    void FreeOld();                // under lock_
+
+    mutable std::mutex lock_;
     std::vector<Jit*> jits_;
+    std::unique_ptr<ExecArena> stub_;
+    EnterFn enter_ = nullptr;
+    const void* leave_ = nullptr;
+    Link nowhere_; // always out
+    size_t capacity_ = 0;
+    Chunk now_;
+    std::vector<Chunk> old_;
+    std::unordered_map<u64, const void*> cache_;
+    std::unordered_map<u64, std::unique_ptr<Link>> links_; // by target; they stay
+    std::unordered_map<u64, Page> pages_;
+    std::atomic<u64> restarts_{1};
 };
 
 class Jit {
@@ -89,16 +120,17 @@ public:
     void InvalidateRange(u64 addr, u64 size);
     void InvalidateAll();
     // Joins the recompilers of the process's other cores (before the first Run).
-    void Share(SharedCode& s) { shared_ = &s; index_ = s.Add(*this); }
+    void Share(SharedCode& s);
     // From any thread: as InvalidateRange, before generated code is entered the next time.
     void InvalidateLater(u64 addr, u64 size);
     const JitStats& stats() const { return stats_; }
     // false on hosts there is no back end for (anything but x86-64 and ARM64 Linux): Run then
     // steps the interpreter, so behaviour is unchanged, only slower.
     static bool HostSupported();
-    bool ok() const { return arena_.ok(); }
+    bool ok() const { return enter_ != nullptr; }
 
 private:
+    friend class SharedCode;
     // All guest accesses made by the Jit (generated code and the embedded interpreter) go through
     // this: a write to a page holding translated code invalidates that page's blocks and tells the
     // running block to leave at the next instruction boundary (self-modifying code).
@@ -119,10 +151,11 @@ private:
     static u64 Key(const cpu::State& s) { return s.aarch32 ? (s.pc & 0xFFFFFFFFu) | (u64{1} << 62) | (u64{s.thumb} << 61) | (s.fpcr ? kOtherFpcr : 0) : s.pc | (s.fpcr ? kOtherFpcr : 0); }
     static unsigned FastIndex(u64 key) { return static_cast<unsigned>(key >> ((key >> 62) ? 1 : 2)) & (kFastEntries - 1); }
     const void* Lookup(u64 key); // the block's code; null: run one instruction on the interpreter
-    const Link* LinkTo(u64 key);
     void Forget(u64 key);
-    void MakeStub();
-    void Clear(); // drops every translation; the code itself goes at the next Run
+    void Attach();                       // to shared_
+    void DropOwn(u64 addr, u64 size);    // what this recompiler knows of these pages
+    void Clear();                        // forgets every block
+    const void* Translate(u64 key, u64 first, u64 last, const u32 version[2], bool& again);
     cpu::HaltInfo MakeFault(u64 pc, MemFault f, u64 addr, Access a);
     void FillTlb(u64 addr, bool write);
     void FlushTlbPage(u64 page);
@@ -141,19 +174,13 @@ private:
     Watch watch_{*this};
     cpu::Interpreter interp_;
     cpu::A32Interpreter a32_{watch_, interp_.state()}; // shares the State
-    ExecArena arena_;
-    std::deque<cpu::Inst> decoded_pool_; // decoded fallback instructions; freed only with the arena
-    std::deque<SimdForm> form_pool_;     // likewise for AArch32's SIMD instructions
-    std::unordered_map<u64, const void*> cache_;
-    std::unordered_map<u64, std::unique_ptr<Link>> links_; // by target; freed only with the arena
+    std::unordered_map<u64, const void*> cache_; // the blocks it has run; SharedCode has all
     EnterFn enter_ = nullptr;
-    Link no_link_; // always out
     std::vector<FastEntry> fast_ = std::vector<FastEntry>(kFastEntries); // a front for cache_, also used by generated code
     std::unordered_map<u64, std::vector<u64>> by_page_; // guest page -> block PCs
     JitContext ctx_;
     JitStats stats_;
     u64 count_ = 0;
-    bool reset_pending_ = false;
     // Where in the TLB a host page is: by the low bits of its number. A second page with the same bits takes the first one out,
     // so that what an epoch ended is found without looking through all of it.
     std::vector<u16> by_host_[2] = {std::vector<u16>(kTlbEntries), std::vector<u16>(kTlbEntries)};
@@ -161,8 +188,11 @@ private:
     GuestCore core_;       // inside while generated code runs; outside in its helpers
     bool EnterCode(); // true: blocks were dropped on the way in, look the code up again
     struct Outside { Jit& j; explicit Outside(Jit& x) : j(x) { j.core_.Leave(); } ~Outside() { if (j.EnterCode()) j.ctx_.code_written = 1; } };
+    std::unique_ptr<SharedCode> own_; // when it is by itself
     SharedCode* shared_ = nullptr;
     unsigned index_ = 0;
+    u64 restarts_ = 0;                // SharedCode::restarts_ that cache_ is good for
+    std::atomic<u64> inside_{~u64{0}}; // the same while it may be in generated code: older code is not needed any more; ~0: outside
     std::mutex later_lock_;
     std::vector<std::pair<u64, u64>> later_; // InvalidateLater's ranges
     std::atomic<bool> any_later_{false};

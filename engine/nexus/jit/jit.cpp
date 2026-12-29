@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "common/work.h"
 #include "cpu/a64_decode.h"
 #include "jit/host_fp.h"
 #include "jit/simd_a64.h"
@@ -35,7 +36,7 @@ cpu::HaltInfo FaultInfo(GuestMemory& mem, u64 pc, MemFault f, u64 addr, Access a
 
 const Helpers Jit::kHelpers{&Jit::HLoad, &Jit::HStore, &Jit::HLoadV, &Jit::HStoreV, &Jit::HStoreExcl, &Jit::HInterp};
 
-Jit::Jit(GuestMemory& mem, const JitOptions& opt) : mem_(mem), opt_(opt), interp_(watch_), arena_(opt.code_capacity) {
+Jit::Jit(GuestMemory& mem, const JitOptions& opt) : mem_(mem), opt_(opt), interp_(watch_), own_(std::make_unique<SharedCode>()), shared_(own_.get()) {
     dump_ir_ = std::getenv("NEXUS_JIT_DUMP") != nullptr; // diagnostics: print every block's IR to stderr
     ctx_.owner = this;
     if (opt_.translate.a78c) interp_.features = {.a78c = true, .fp16 = true};
@@ -43,7 +44,7 @@ Jit::Jit(GuestMemory& mem, const JitOptions& opt) : mem_(mem), opt_(opt), interp
     if (opt_.native_simd && !opt_.translate.simd) opt_.translate.simd = opt_.isa == HostIsa::X64 ? &SimdSupportX64 : opt_.isa == HostIsa::A64 ? &SimdSupportA64 : nullptr;
     if (opt_.native_simd && !opt_.translate.simd32) opt_.translate.simd32 = opt_.isa == HostIsa::X64 ? &SimdFormSupportX64 : opt_.isa == HostIsa::A64 ? &SimdFormSupportA64 : nullptr;
     ctx_.fast = fast_.data();
-    MakeStub();
+    Attach();
     interp_.read_counter = [this]() -> u64 { return read_counter ? read_counter() : interp_.state().cntvct_el0; };
     interp_.on_icache_invalidate = [this](u64 addr) {
         InvalidateRange(addr & ~u64{63}, 64); // IC IVAU works on one cache line (64 bytes on the A57)
@@ -53,38 +54,136 @@ Jit::Jit(GuestMemory& mem, const JitOptions& opt) : mem_(mem), opt_(opt), interp
     a32_.on_icache_invalidate = interp_.on_icache_invalidate; // ICIMVAU
 }
 
-Jit::~Jit() { if (shared_) shared_->Remove(*this); }
+Jit::~Jit() { shared_->Remove(*this); }
 
-unsigned SharedCode::Add(Jit& j) {
+void Jit::Attach() {
+    index_ = shared_->Add(*this, opt_);
+    enter_ = shared_->enter_;
+    ctx_.leave = shared_->leave_;
+    restarts_ = shared_->restarts_;
+    Clear(); // (an empty entry leads out: a computed branch to ~0 finds one)
+}
+void Jit::Share(SharedCode& s) {
+    shared_->Remove(*this);
+    shared_ = &s;
+    own_.reset();
+    Attach();
+}
+
+unsigned SharedCode::Add(Jit& j, const JitOptions& opt) {
     std::lock_guard<std::mutex> g(lock_);
     jits_.push_back(&j);
+    if (!stub_) {
+        capacity_ = opt.code_capacity;
+        stub_ = std::make_unique<ExecArena>(1);
+        now_.arena = std::make_unique<ExecArena>(capacity_);
+        size_t leave = 0;
+        const void* code = nullptr;
+        if (opt.isa == HostIsa::X64) {
+            x64::Emitter e;
+            StubX64(e, leave);
+            code = stub_->Commit(e.code().data(), e.code().size());
+        } else if (opt.isa == HostIsa::A64) {
+            a64::Emitter e;
+            StubA64(e, leave);
+            code = stub_->Commit(reinterpret_cast<const u8*>(e.code().data()), e.code().size() * 4);
+        }
+        if (!now_.arena->ok()) code = nullptr;
+        enter_ = reinterpret_cast<EnterFn>(const_cast<void*>(code));
+        leave_ = nowhere_.code = code ? static_cast<const u8*>(code) + leave : nullptr;
+    }
     return static_cast<unsigned>(jits_.size() - 1);
 }
 void SharedCode::Remove(Jit& j) {
     std::lock_guard<std::mutex> g(lock_);
     std::replace(jits_.begin(), jits_.end(), &j, static_cast<Jit*>(nullptr));
 }
-void SharedCode::Translating(unsigned who, u64 page) {
+static void Lead(Link& l, const void* to) { __atomic_store_n(&l.code, to, __ATOMIC_RELEASE); } // (other cores jump through it meanwhile)
+
+const void* SharedCode::Find(unsigned who, u64 key, u64 first, u64 last, u32 version[2]) {
     std::lock_guard<std::mutex> g(lock_);
-    pages_[page] |= 1u << who;
+    if (!old_.empty()) FreeOld();
+    for (u64 p = first; p <= last; ++p) {
+        Page& page = pages_[p];
+        page.who |= 1u << who;
+        version[p - first] = page.version;
+    }
+    const auto it = cache_.find(key);
+    return it != cache_.end() ? it->second : nullptr;
 }
+const void* SharedCode::Publish(unsigned who, u64 key, u64 first, u64 last, const u32 version[2], const u8* code, size_t n, std::unique_ptr<Kept> kept, bool& full, bool& ours) {
+    std::lock_guard<std::mutex> g(lock_);
+    for (u64 p = first; p <= last; ++p) if (pages_[p].version != version[p - first]) return nullptr;
+    for (u64 p = first; p <= last; ++p) pages_[p].who |= 1u << who;
+    if (const auto it = cache_.find(key); it != cache_.end()) return it->second;
+    const void* const at = now_.arena->Commit(code, n);
+    if (!at) { full = true; return nullptr; }
+    ours = true;
+    if (kept) now_.kept.push_back(std::move(kept));
+    for (u64 p = first; p <= last; ++p) pages_[p].keys.push_back(key);
+    cache_[key] = at;
+    if (const auto l = links_.find(key); l != links_.end()) Lead(*l->second, at); // blocks that go here now go directly
+    return at;
+}
+const Link* SharedCode::LinkTo(u64 key) {
+    std::lock_guard<std::mutex> g(lock_);
+    std::unique_ptr<Link>& l = links_[key];
+    if (!l) {
+        l = std::make_unique<Link>();
+        const auto it = cache_.find(key);
+        l->code = it != cache_.end() ? it->second : leave_;
+    }
+    return l.get();
+}
+void SharedCode::Forget(Page& p) {
+    ++p.version;
+    for (const u64 key : p.keys) {
+        cache_.erase(key);
+        if (const auto l = links_.find(key); l != links_.end()) Lead(*l->second, leave_);
+    }
+    p.keys.clear();
+}
+void SharedCode::Drop(u64 addr, u64 size) {
+    if (!size) return;
+    std::lock_guard<std::mutex> g(lock_);
+    const u64 first = addr >> 12, last = (addr + size - 1) >> 12;
+    if (last - first >= pages_.size()) {
+        for (auto& [at, p] : pages_) if (at >= first && at <= last) Forget(p);
+    } else for (u64 p = first; p <= last; ++p)
+        if (const auto it = pages_.find(p); it != pages_.end()) Forget(it->second);
+}
+void SharedCode::Restart(u64 seen) {
+    std::lock_guard<std::mutex> g(lock_);
+    if (restarts_ != seen) return; // (another core has just done it)
+    for (auto& [at, p] : pages_) { ++p.version; p.keys.clear(); }
+    cache_.clear();
+    for (auto& [key, l] : links_) Lead(*l, leave_);
+    now_.retired = ++restarts_;
+    old_.push_back(std::move(now_));
+    now_ = Chunk{};
+    now_.arena = std::make_unique<ExecArena>(capacity_);
+    FreeOld();
+}
+void SharedCode::FreeOld() {
+    std::erase_if(old_, [&](const Chunk& c) { return std::all_of(jits_.begin(), jits_.end(), [&](const Jit* j) { return !j || j->inside_ >= c.retired; }); });
+}
+
 void SharedCode::Changed(u64 addr, u64 size) {
     if (!size) return;
     bool any = false;
     {
         std::lock_guard<std::mutex> g(lock_);
         const u64 first = addr >> 12, last = (addr + size - 1) >> 12;
-        const auto tell = [&](u64 page, u32 who) {
-            for (size_t i = 0; i < jits_.size(); ++i) if (who >> i & 1 && jits_[i]) { jits_[i]->InvalidateLater(page << 12, 0x1000); any = true; }
+        const auto tell = [&](u64 page, Page& p) {
+            any |= !p.keys.empty() || p.who;
+            for (size_t i = 0; i < jits_.size(); ++i) if (p.who >> i & 1 && jits_[i]) jits_[i]->InvalidateLater(page << 12, 0x1000);
+            p.who = 0;
+            Forget(p);
         };
         if (last - first >= pages_.size()) {
-            for (auto it = pages_.begin(); it != pages_.end();) {
-                if (it->first < first || it->first > last) { ++it; continue; }
-                tell(it->first, it->second);
-                it = pages_.erase(it);
-            }
+            for (auto& [at, p] : pages_) if (at >= first && at <= last) tell(at, p);
         } else for (u64 p = first; p <= last; ++p)
-            if (const auto it = pages_.find(p); it != pages_.end()) { tell(p, it->second); pages_.erase(it); }
+            if (const auto it = pages_.find(p); it != pages_.end()) tell(p, it->second);
     }
     if (any) GuestCore::WaitForAll(AccessChanges::Raise({AccessChange::Nothing, 0, {}})); // (InvalidateLater has what is to go)
 }
@@ -102,38 +201,10 @@ bool Jit::EnterCode() {
         if (!any_later_.load(std::memory_order_acquire)) return;
         std::vector<std::pair<u64, u64>> now;
         { std::lock_guard<std::mutex> g(later_lock_); now.swap(later_); any_later_.store(false, std::memory_order_relaxed); }
-        for (const auto& [a, n] : now) InvalidateRange(a, n);
+        for (const auto& [a, n] : now) DropOwn(a, n);
         dropped = true;
     });
     return dropped;
-}
-
-void Jit::MakeStub() {
-    size_t leave = 0;
-    const void* code = nullptr;
-    if (opt_.isa == HostIsa::X64) {
-        x64::Emitter e;
-        StubX64(e, leave);
-        code = arena_.Commit(e.code().data(), e.code().size());
-    } else if (opt_.isa == HostIsa::A64) {
-        a64::Emitter e;
-        StubA64(e, leave);
-        code = arena_.Commit(reinterpret_cast<const u8*>(e.code().data()), e.code().size() * 4);
-    }
-    enter_ = reinterpret_cast<EnterFn>(const_cast<void*>(code));
-    no_link_.code = ctx_.leave = code ? static_cast<const u8*>(code) + leave : nullptr;
-    // an empty entry leads out: a computed branch to ~0 finds one
-    for (FastEntry& fe : fast_) fe = {~u64{0}, ctx_.leave};
-}
-
-const Link* Jit::LinkTo(u64 key) {
-    std::unique_ptr<Link>& l = links_[key];
-    if (!l) {
-        l = std::make_unique<Link>();
-        const auto it = cache_.find(key);
-        l->code = it != cache_.end() ? it->second : ctx_.leave;
-    }
-    return l.get();
 }
 
 MemFault Jit::Watch::Write(u64 addr, const void* src, size_t n) {
@@ -340,12 +411,37 @@ const void* Jit::Lookup(u64 key) {
     ++stats_.cache_misses;
     const KeepHostFpFlags keep;
     const auto t0 = std::chrono::steady_clock::now();
+    // A block never crosses a page, except an AArch32 block's first instruction when it straddles
+    // one (run by the interpreter): every page the block's bytes touch counts.
+    const bool a32 = (key >> 62) & 1;
+    const u64 pc = a32 ? key & 0xFFFFFFFFu : key & ~kOtherFpcr;
+    const u64 first = pc >> 12, last = (a32 ? std::min<u64>(pc + 3, 0xFFFFFFFFu) : pc) >> 12;
+    const void* code = nullptr;
+    for (bool again = true; !code && again;) {
+        u32 version[2] = {};
+        code = shared_->Find(index_, key, first, last, version);
+        if (code) break;
+        code = Translate(key, first, last, version, again);
+        if (!code && !again) return nullptr;
+        if (shared_->restarts_ != restarts_) return nullptr; // (all the code was dropped meanwhile: Run begins with it)
+    }
+    const auto took = std::chrono::steady_clock::now() - t0;
+    stats_.compile_seconds += std::chrono::duration<double>(took).count();
+    Work::Did(Work::Code, static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(took).count()));
+    for (u64 p = first; p <= last; ++p) {
+        by_page_[p].push_back(key);
+        FlushTlbPage(p << 12); // the page now holds code: drop its write fast path
+    }
+    cache_[key] = code;
+    fast_[FastIndex(key)] = {key, code};
+    return code;
+}
+
+// Null: `again` says whether to try once more (the bytes changed under it); if not, the interpreter runs the instruction.
+const void* Jit::Translate(u64 key, u64 first, u64 last, const u32 version[2], bool& again) {
+    again = false;
     const bool a32 = (key >> 62) & 1, other_fpcr = (key & kOtherFpcr) != 0;
     const u64 pc = a32 ? key & 0xFFFFFFFFu : key & ~kOtherFpcr;
-    if (shared_) {
-        shared_->Translating(index_, pc >> 12);
-        if (a32 && (pc & 0xFFF) > 0xFFC) shared_->Translating(index_, (pc + 3) >> 12);
-    }
     TranslateOptions topt = opt_.translate;
     topt.nearest = !other_fpcr;
     if (other_fpcr && opt_.isa == HostIsa::X64) { topt.simd = nullptr; topt.vfp = false; } // the interpreter knows every rounding mode
@@ -360,53 +456,48 @@ const void* Jit::Lookup(u64 key) {
         return nullptr; // the caller steps the interpreter instead
     }
     if (dump_ir_) std::fprintf(stderr, "%s", Print(b).c_str());
-    // decoded fallback instructions move to storage that lives as long as the code (until the arena
-    // resets): a block invalidated while it runs may still call the interpreter for them
+    // decoded fallback instructions move to storage that lives as long as the code: a block invalidated while it runs may still call the interpreter for them
+    auto kept = b.forms.empty() && b.decoded.empty() ? nullptr : std::make_unique<SharedCode::Kept>();
     for (Inst& x : b.code)
         if ((x.op == Opc::Simd || x.op == Opc::SimdIn || x.op == Opc::SimdOut) && x.aux & 2) {
-            form_pool_.push_back(b.forms[x.imm - 1]);
-            x.imm = reinterpret_cast<u64>(&form_pool_.back());
+            kept->forms.push_back(b.forms[x.imm - 1]);
+            x.imm = reinterpret_cast<u64>(&kept->forms.back());
         } else if (!a32 && (x.op == Opc::Interp || x.op == Opc::InterpIf || x.op == Opc::Simd || x.op == Opc::SimdIn || x.op == Opc::SimdOut) && x.imm) {
-            decoded_pool_.push_back(b.decoded[x.imm - 1]);
-            x.imm = reinterpret_cast<u64>(&decoded_pool_.back());
+            kept->decoded.push_back(b.decoded[x.imm - 1]);
+            x.imm = reinterpret_cast<u64>(&kept->decoded.back());
         }
     BlockEnv env;
     env.helpers = kHelpers;
     // an address with a high bit set would alias another key: it leaves, and the interpreter reports the fetch
-    env.link = [&](u64 target) { return a32 ? LinkTo((target & 0xFFFFFFFFu) | (key & (u64{3} << 61 | kOtherFpcr))) : target >> 60 ? &no_link_ : LinkTo(target | (key & kOtherFpcr)); };
+    env.link = [&](u64 target) {
+        return a32 ? shared_->LinkTo((target & 0xFFFFFFFFu) | (key & (u64{3} << 61 | kOtherFpcr))) : target >> 60 ? &shared_->nowhere_ : shared_->LinkTo(target | (key & kOtherFpcr));
+    };
     env.link_computed = a32 || !other_fpcr;
     env.key_low = other_fpcr;
     env.aarch32 = a32;
     const void* code = nullptr;
     size_t bytes = 0;
+    bool full = false, ours = false;
     if (opt_.isa == HostIsa::X64) {
         x64::Emitter e;
         if (!CompileX64(b, env, e).empty()) return nullptr;
-        code = arena_.Commit(e.code().data(), bytes = e.code().size());
+        code = shared_->Publish(index_, key, first, last, version, e.code().data(), bytes = e.code().size(), std::move(kept), full, ours);
     } else {
         a64::Emitter e;
         if (!CompileA64(b, env, e).empty()) return nullptr;
-        code = arena_.Commit(reinterpret_cast<const u8*>(e.code().data()), bytes = e.code().size() * 4);
+        code = shared_->Publish(index_, key, first, last, version, reinterpret_cast<const u8*>(e.code().data()), bytes = e.code().size() * 4, std::move(kept), full, ours);
     }
-    if (!code) {
-        reset_pending_ = true; // arena full: start over at the next block boundary
+    if (full) { // start over
+        shared_->Restart(restarts_);
+        ++stats_.arena_resets;
         return nullptr;
     }
+    if (!code) { again = true; return nullptr; }
+    if (!ours) return code; // (another core was faster)
     ++stats_.blocks_compiled;
     stats_.guest_insts_compiled += b.guest_insts;
     stats_.ir_insts += b.code.size();
     stats_.host_bytes += bytes;
-    stats_.compile_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    // A block never crosses a page, except an AArch32 block's first instruction when it straddles
-    // one (run by the interpreter): register every page the block's bytes touch.
-    const u64 last = a32 ? std::min<u64>(pc + 3, 0xFFFFFFFFu) : pc;
-    for (u64 p = pc >> 12; p <= last >> 12; ++p) {
-        by_page_[p].push_back(key);
-        FlushTlbPage(p << 12); // the page now holds code: drop its write fast path
-    }
-    cache_[key] = code;
-    fast_[FastIndex(key)] = {key, code};
-    if (const auto l = links_.find(key); l != links_.end()) l->second->code = code; // blocks that go here now go directly
     return code;
 }
 
@@ -414,17 +505,19 @@ void Jit::Forget(u64 key) {
     cache_.erase(key);
     FastEntry& fe = fast_[FastIndex(key)];
     if (fe.key == key) fe = {~u64{0}, ctx_.leave};
-    if (const auto l = links_.find(key); l != links_.end()) l->second->code = ctx_.leave;
 }
 void Jit::Clear() {
     cache_.clear();
     by_page_.clear();
     for (FastEntry& fe : fast_) fe = {~u64{0}, ctx_.leave};
-    for (auto& [key, l] : links_) l->code = ctx_.leave;
 }
 
 void Jit::InvalidateRange(u64 addr, u64 size) {
     if (size == 0) return;
+    shared_->Drop(addr, size);
+    DropOwn(addr, size);
+}
+void Jit::DropOwn(u64 addr, u64 size) {
     const u64 first = addr >> 12, last = (addr + size - 1) >> 12;
     if (last - first > by_page_.size() + kTlbEntries) { // a large range: by what there is, not by its pages
         FlushTlb();
@@ -450,7 +543,7 @@ void Jit::InvalidateAll() {
     FlushTlb();
     stats_.invalidations += cache_.size();
     Clear();
-    reset_pending_ = true; // the arena is reset outside of block execution
+    shared_->Restart(shared_->restarts_);
 }
 
 cpu::HaltInfo Jit::Step() {
@@ -462,17 +555,13 @@ cpu::HaltInfo Jit::Step() {
 
 cpu::HaltInfo Jit::Run(u64 max_steps) {
     GuestFpMode mode;
+    struct Outer { Jit& j; ~Outer() { j.inside_ = ~u64{0}; } } outer{*this};
     u64 left = max_steps;
     while (left > 0) {
-        if (reset_pending_) {
-            Clear();
-            arena_.Reset();
-            links_.clear();
-            MakeStub();
-            form_pool_.clear();
-            decoded_pool_.clear(); // no code that refers to it remains
-            ++stats_.arena_resets;
-            reset_pending_ = false;
+        // The code that this core may run from here on is of this restart: what was there before goes when every core says so.
+        for (u64 now = shared_->restarts_; now != inside_ || now != restarts_; now = shared_->restarts_) {
+            if (now != restarts_) { Clear(); restarts_ = now; }
+            inside_ = now;
         }
         const cpu::State& st = state();
         // AArch32 blocks are only entered outside IT blocks (their translation assumes CPSR.IT == 0).

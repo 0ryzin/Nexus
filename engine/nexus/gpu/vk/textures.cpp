@@ -546,18 +546,33 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
         if (!t.own) { t.known->entry = e; t.known->view = t.view; t.known->era = cache_->era(); } // (else: planned otherwise than its descriptors say)
     }
     // 2: staging for what is uploaded, converted from the guest bytes
-    VkDeviceSize bytes = 0;
-    for (Tex& t : texs_) {
-        if (!t.upload || t.device_address) continue;
-        t.staging_offset = bytes;
-        const TextureLayout& l = t.plan().layout;
-        for (u32 i = 0; i < l.levels; ++i) bytes += UploadBytes(t.plan(), l.level[i]) * l.layers;
-    }
-    if (bytes > (512ull << 20)) return "more than 512 MiB of textures in one operation";
     std::string why;
+    std::vector<Tex*> group; // of at most `most_at_once` together: a program that can choose from a whole scene's textures brings more
+    VkDeviceSize bytes = 0;
+    const auto send = [&]() -> std::string { // the group on its way before the operation, so that its staging memory is free again
+        struct Aside { Tex* t; bool upload; std::vector<TextureSource> copies; };
+        std::vector<Aside> aside;
+        for (Tex& t : texs_) aside.push_back({&t, t.upload, std::exchange(t.copies, {})});
+        for (Tex& t : texs_) t.upload = false;
+        for (Tex* t : group) t->upload = true;
+        const VkDeviceSize scratch = std::exchange(scratch_bytes_, 0);
+        std::string bad;
+        const bool ok = dev_.Record([&](VkCommandBuffer cmd) { bad = RecordUpload(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT); }, why);
+        recorded_ = false;
+        scratch_bytes_ = scratch;
+        for (Aside& a : aside) { a.t->upload = a.upload; a.t->copies = std::move(a.copies); }
+        for (Tex* t : group) { t->upload = false; t->initialised = true; }
+        group.clear();
+        bytes = 0;
+        dev_.DestroyBuffer(staging_);
+        staging_ = {};
+        if (!ok || !dev_.Flush(why)) return why;
+        return bad;
+    };
+    const auto convert = [&]() -> std::string {
     if (bytes && !dev_.Transient(bytes, 768, staging_, why)) return why; // offsets: multiples of every texel size
-    for (Tex& t : texs_) {
-        if (!t.upload || t.device_address) { t.guest = {}; continue; }
+    for (Tex* const one : group) {
+        Tex& t = *one;
         const TexturePlan& p = t.plan();
         const TextureLayout& l = p.layout;
         u8* out = static_cast<u8*>(staging_.map) + t.staging_offset;
@@ -598,6 +613,23 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
             }
         t.guest = {};
     }
+    return {};
+    };
+    for (Tex& t : texs_) {
+        if (!t.upload || t.device_address) { t.guest = {}; continue; }
+        const TextureLayout& l = t.plan().layout;
+        VkDeviceSize n = 0;
+        for (u32 i = 0; i < l.levels; ++i) n += UploadBytes(t.plan(), l.level[i]) * l.layers;
+        if (n > (VkDeviceSize{1} << 30)) return "a texture of more than 1 GiB";
+        if (cache_ && !group.empty() && bytes + n > most_at_once) {
+            if (std::string e = convert(); !e.empty()) return e;
+            if (std::string e = send(); !e.empty()) return e;
+        }
+        t.staging_offset = bytes;
+        bytes += n;
+        group.push_back(&t);
+    }
+    if (std::string e = convert(); !e.empty()) return e;
     // 3: samplers
     for (Tex& t : texs_) {
         if (t.plan().buffer) continue;

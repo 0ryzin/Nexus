@@ -18,6 +18,13 @@
 
 namespace nexus {
 
+// The calling thread makes something that the game can do without for a moment: the game's own threads come first.
+inline void AfterTheGame() {
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+}
+
 class NamedThread { // on the thread itself, for as long as it runs
 public:
     explicit NamedThread(std::string name) : name_(std::move(name)) {

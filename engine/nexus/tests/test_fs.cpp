@@ -235,6 +235,30 @@ void ReadAhead() {
         std::vector<u8> b(16);
         CHECK(!f->Read(f->Size() - 8, b.data(), 16) && f->Read(f->Size() - 16, b.data(), 16), "a large file's end");
     }
+    { // what a run read, the next one has read before it asks; and what a short run did not read is not forgotten
+        const auto folder = std::filesystem::temp_directory_path() / ("nexus-reads-" + std::to_string(std::random_device{}()));
+        std::vector<u8> b(65536);
+        const auto run = [&](std::vector<u64> places, u64 expect, const char* what) {
+            const u64 early = fs::FileStorage::stats.early;
+            const auto f = fs::FileStorage::Open(path.string());
+            f->Remember(folder.string());
+            for (int k = 0; k < 5000 && !f->early_done(); ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            CHECK(f->early_done() && fs::FileStorage::stats.early - early == expect, "%s: %llu bytes were read early, not %llu", what,
+                  static_cast<unsigned long long>(fs::FileStorage::stats.early - early), static_cast<unsigned long long>(expect));
+            for (const u64 at : places) CHECK(f->Read(at, b.data(), b.size()) && !std::memcmp(b.data(), reinterpret_cast<const u8*>(data.data()) + at, b.size()), "%s: the bytes", what);
+        };
+        constexpr u64 kPart = 256 << 10;
+        run({30 * kPart, 3 * kPart + 5, 4 * kPart - 100}, 0, "the first run");
+        run({7 * kPart}, 3 * kPart, "the second run");
+        run({}, 4 * kPart, "the third run");
+        std::error_code e;
+        u32 files = 0;
+        for (const auto& f : std::filesystem::directory_iterator(folder, e)) { ++files; CHECK(f.file_size() == 4 + 4 * 4, "the list has %llu bytes", static_cast<unsigned long long>(f.file_size())); }
+        CHECK(files == 1, "%u lists", files);
+        std::ofstream(std::filesystem::directory_iterator(folder)->path(), std::ios::binary) << "NRD1\xff\xff\xff\xff????????x"; // damaged: places that the file does not have
+        run({}, 0, "a damaged list");
+        std::filesystem::remove_all(folder, e);
+    }
     fs::FileStorage::ahead_from = was;
     std::error_code e;
     std::filesystem::remove(path, e);

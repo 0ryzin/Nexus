@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "ampere_asm.h"
+#include "common/work.h"
 #include "gpu/block_linear.h"
 #include "gpu/gpu.h"
 #include "gpu/vk/renderer.h"
@@ -251,6 +252,38 @@ int main() {
         int bad = 0;
         for (u32 y = 0; y < kH; ++y) for (u32 x = 0; x < kW; ++x) bad += px[y * kW + x] != texels[(y * 8 / kH) * 16 + x * 16 / kW];
         CHECK(!bad, "textured draw%s: %d pixels differ (%08x)", table ? ", its handle in a table" : "", bad, px[0]);
+    }
+    // 2b: draws whose programs find a buffer by a pointer that is itself in memory (the materials of Ocarina of Time's world), or by one whose
+    // buffer has no known end, with constants written before each: no draw may wait for the one before.
+    for (const bool chained : {true, false}) {
+        Rig r(&renderer);
+        r.Setup(colours);
+        shader_programs::Header h = PixelHeader();
+        a::Asm ps;
+        ps << a::Mov(10, a::cb(24, 0x40)) << a::Mov(11, a::cb(24, 0x44));
+        if (chained) ps << a::Raw(0x381).F(16, 8, 10).F(24, 8, 10).F(40, 24, 0x20).F(72, 1, 1).F(73, 3, 5); // LDG.E.64 r10 = [r10 + 0x20]
+        ps << a::Raw(0x381).F(16, 8, 4).F(24, 8, 10).F(40, 24, 0x10).F(72, 1, 1).F(73, 3, 4)               // LDG.E r4 = [r10 + 0x10]
+           << a::Mov(0, a::r(4)) << a::Mov(1, a::cb(0, 0x10)) << a::Mov(2, a::imm(0)) << a::Mov(3, a::imm(Fb(1.0f))) << a::Exit();
+        r.Program(kPrograms + 0x1000, &h, ps);
+        const u64 buffer = kBuf + 0x400;
+        const float half = 0.5f;
+        r.Put(buffer + 0x10, &half, 4);
+        r.Put(kBuf + 0x20, &buffer, 8);
+        const u64 first = chained ? kBuf : buffer;
+        r.Root(0, 0x40, {u32(first), u32(first >> 32)});
+        r.Inc(0, 0x2380, {0x100, u32(kCbuf >> 32), u32(kCbuf)}); // the constants of group 4, slot 0
+        r.Inc(0, 0x2410 + 4 * 32, {1u | 0u << 4});
+        constexpr u32 kDraws = 100;
+        for (u32 k = 0; k < kDraws; ++k) {
+            r.Inc(0, 0x238C, {0x10, Fb((k + 1) / 200.0f)});
+            r.Draw();
+        }
+        const u64 waits = Work::Now()[Work::CardWaits].times;
+        CHECK(r.Submit(gap), "draws through a pointer in memory: %s", gap.c_str());
+        const u64 waited = Work::Now()[Work::CardWaits].times - waits;
+        const u32 v = r.R32(kTarget + (5 * kW + 5) * 4);
+        CHECK((v & 0xFF) >= 127 && (v & 0xFF) <= 128 && (v >> 8 & 0xFF) >= 127 && (v >> 8 & 0xFF) <= 128, "draws through a pointer %s: the last one's colour is %08x", chained ? "in memory" : "without an end", v);
+        CHECK(waited < 10, "draws through a pointer %s: %llu waits for %u draws", chained ? "in memory" : "without an end", static_cast<unsigned long long>(waited), kDraws);
     }
     { // 3: a compute launch from a launch description of version 03_00 sent with methods, which when done schedules another
       // that reads what the first stored; each writes a semaphore.

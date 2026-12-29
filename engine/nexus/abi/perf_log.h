@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The performance of a session, measured while it runs: a line for every ten seconds of play and a summary at the end, in
-// log/independent_performance.txt of the engine's data folder (the one before it is kept as .old). For comparing builds and
+// log/independent_performance_<title id>.txt of the engine's data folder (the one before it is kept as .old). For comparing builds and
 // computers: docs/PERFORMANCE.md says what each column is. No keys, no file names. Original NEXUS code.
 #pragma once
 #include <chrono>

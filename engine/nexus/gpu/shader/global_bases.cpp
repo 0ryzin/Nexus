@@ -621,7 +621,12 @@ GlobalBases FindGlobalBases(const ir::Program& p) {
                 continue;
             }
         const Base lo = t.Address(in, &agrees), hi = agrees ? Base{Base::Known, lo.slot, lo.offset + 4} : t.Of(in.args[1]);
-        if (store && !(lo.kind == Base::Known && hi.kind == Base::Known && hi.slot == lo.slot && hi.offset == lo.offset + 4)) out.stores_anywhere = true;
+        if (store && !(lo.kind == Base::Known && hi.kind == Base::Known && hi.slot == lo.slot && hi.offset == lo.offset + 4)) {
+            // The low word comes from a pointer's place: that buffer is taken to be the one that is written. (To take every byte of memory for
+            // written made whatever reads memory next wait for the card.)
+            if (lo.kind == Base::Known && lo.slot < kImageSlot) { out.bases.insert({lo.slot, lo.offset}); out.written.insert({lo.slot, lo.offset}); }
+            else out.stores_anywhere = true;
+        }
         if (lo.kind != Base::Known) {
             out.unresolved = "a global memory address that is not a constant-buffer base pointer plus offsets (instruction at 0x" +
                              [&] { char b[16]; std::snprintf(b, sizeof b, "%x", in.guest_offset); return std::string(b); }() + "): " + t.Describe(in.args[0]).substr(0, 300) + " | " + t.Describe(in.args[1]).substr(0, 300);

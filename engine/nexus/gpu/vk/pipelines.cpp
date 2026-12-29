@@ -2,6 +2,8 @@
 // Pipelines (pipelines.h). Original NEXUS code.
 #include "gpu/vk/pipelines.h"
 
+#include "common/named_thread.h"
+
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -288,6 +290,7 @@ void Pipelines::Note(const GraphicsState* s, const std::vector<ShaderPtr>& shade
 }
 
 void Pipelines::Help() {
+    AfterTheGame();
     std::unique_lock<std::mutex> l(m_);
     for (;;) {
         work_.wait(l, [&] { return stop_ || !jobs_.empty(); });
@@ -318,7 +321,7 @@ const Pipeline* Pipelines::Take(std::map<std::vector<u32>, std::shared_ptr<Job>>
 
 void Pipelines::StartHelpers() {
     if (!threads_.empty()) return;
-    const unsigned n = helpers ? helpers : std::clamp(std::thread::hardware_concurrency() / 3, 1u, 6u);
+    const unsigned n = helpers ? helpers : std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
     for (unsigned k = 0; k < n; ++k) threads_.emplace_back([this] { Help(); });
 }
 void Pipelines::TakeBetter() {

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <memory>
 #include <thread>
+#include <vector>
 
 #include "jit/jit.h"
 #include "memory/address_space.h"
@@ -36,11 +37,73 @@ struct Observer final : mem::WriteObserver {
     explicit Observer(jit::SharedCode& s) : shared(s) {}
     void OnGuestWrite(u64 a, size_t n) override { shared.Changed(a, n); }
 };
+
+// Four cores run the same functions from one SharedCode while it is full again and again and pages of it are written: each
+// core's sums are right, and what one translated the others do not translate again.
+void OneCodeForAll() {
+    constexpr u64 kMain = 0x100000, kFunctions = 0x200000, kEach = 64;
+    constexpr u32 kCount = 2048;
+    mem::AddressSpace m(39);
+    m.MapNew(kMain, 0x1000, mem::PermRWX);
+    m.MapNew(kFunctions, kCount * kEach, mem::PermRWX);
+    // x0: the sum, x1: how many functions, x2: the next one
+    const u32 main[] = {0xD63F0040 /* loop: blr x2 */, 0x91010042 /* add x2, x2, #64 */, 0xF1000421 /* subs x1, x1, #1 */, 0x54FFFFA1 /* b.ne loop */, 0xD4000001 /* svc #0 */};
+    m.Write(kMain, main, sizeof main);
+    u64 sum = 0;
+    for (u32 k = 0; k < kCount; ++k) {
+        const u32 f[] = {0x91000000u | (k % 4000) << 10 /* add x0, x0, #k */, 0x14000001 /* b, to a block of its own */, 0xD65F03C0};
+        m.Write(kFunctions + k * kEach, f, sizeof f);
+        sum += k % 4000;
+    }
+    for (const size_t capacity : {size_t{64} << 20, size_t{100} << 10}) {
+        jit::SharedCode shared;
+        Observer observer(shared);
+        m.AddWriteObserver(&observer);
+        std::atomic<u32> wrong{0}, running{4};
+        std::atomic<u64> made{0}, restarts{0};
+        std::vector<std::thread> cores;
+        for (u32 c = 0; c < 4; ++c)
+            cores.emplace_back([&] {
+                jit::JitOptions o;
+                o.code_capacity = capacity;
+                {
+                    jit::Jit j(m, o);
+                    j.Share(shared);
+                    for (u32 round = 0; round < 60; ++round) {
+                        cpu::State& s = j.state();
+                        s.pc = kMain; s.x[0] = 0; s.x[1] = kCount; s.x[2] = kFunctions;
+                        cpu::HaltInfo h;
+                        while ((h = j.Run(3000)).reason == cpu::Halt::StepLimit) {}
+                        if (h.reason != cpu::Halt::Svc || s.x[0] != sum) ++wrong;
+                    }
+                    made += j.stats().blocks_compiled;
+                    restarts += j.stats().arena_resets;
+                }
+                --running;
+            });
+        const bool writes = capacity < size_t{1} << 20;
+        for (u32 k = 0; running; ++k) {
+            if (writes) { // the same bytes again: the page's code is made anew
+                u8 b[4];
+                const u64 at = kFunctions + (k * 37 % kCount) * kEach;
+                m.Read(at, b, 4);
+                m.Write(at, b, 4);
+            }
+            std::this_thread::yield();
+        }
+        for (std::thread& t : cores) t.join();
+        CHECK(!wrong, "%zu KiB of code for four cores: %u wrong sums", capacity >> 10, wrong.load());
+        if (writes) CHECK(restarts > 10, "the code was full %llu times", (unsigned long long)restarts.load());
+        else CHECK(made == shared.blocks() && !restarts, "four cores made %llu blocks of about %u", (unsigned long long)made.load(), kCount * 2 + 3);
+        m.RemoveWriteObserver(&observer);
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
     const u64 rounds = argc > 1 ? std::strtoull(argv[1], nullptr, 0) : 3000;
     if (!jit::Jit::HostSupported()) { std::printf("test_cores: no recompiler for this host, skipped\n"); return 0; }
+    OneCodeForAll();
     mem::AddressSpace m(39);
     jit::SharedCode shared;
     Observer observer(shared);

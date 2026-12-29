@@ -40,7 +40,7 @@ private:
 };
 
 // What all files together asked of the disk, for the report. ahead, unused: pieces read before they were asked for; never used.
-struct FileStats { std::atomic<u64> reads{0}, bytes{0}, ns{0}, worst_ns{0}, ahead{0}, unused{0}; };
+struct FileStats { std::atomic<u64> reads{0}, bytes{0}, ns{0}, worst_ns{0}, ahead{0}, unused{0}, early{0}; }; // early: bytes that an earlier run needed, read at the start
 
 class FileStorage final : public Storage {
 public:
@@ -51,14 +51,34 @@ public:
     static inline u64 ahead_from = u64{64} << 20; // files of this size on: where a game reads piece after piece, the next ones are read already
     u64 ahead() const { std::lock_guard<std::mutex> l(a_); return hits_; } // reads that needed no disk
     static inline FileStats stats;
+    // Which parts of the file are read, in the order in which they are first needed, is kept in a file in `folder` (places only: no
+    // contents, no names), and what the runs before this one needed is read now, so that the system has it when the game asks. On a
+    // slow disk a game otherwise waits for the same thousands of small reads at each start.
+    void Remember(const std::string& folder);
+    void Forget(); // ends that (the list is written)
+    static inline u64 most_early = u64{2} << 30; // bytes
+    bool early_done() const { return early_done_; }
 private:
+    static constexpr u64 kPart = u64{256} << 10; // what is remembered of
+    void Early();
+    void Seen(u64 off, size_t n) const;
+    void Write() const;
+    bool remembers_ = false;
+    std::string list_;
+    std::thread early_;
+    std::atomic<bool> early_done_{false}, early_stop_{false};
+    mutable std::mutex s_;
+    mutable std::condition_variable s_wake_;
+    mutable std::vector<bool> seen_;   // by part: this run has read it
+    mutable std::vector<u32> order_;   // this run's parts
+    std::vector<u32> before_;          // those of the runs before
     static constexpr u64 kPiece = u64{1} << 20;
     static constexpr size_t kPieces = 48, kRuns = 16;
     static constexpr u64 kAhead = 6;
     struct Piece { u64 at = 0; bool done = false, good = false, ahead = false; std::vector<u8> d; };
     struct Run { u64 end = 0; u32 reads = 0; }; // reads that follow each other: where the last one ended, how many there were
     using PiecePtr = std::shared_ptr<Piece>;
-    bool Direct(u64 off, void* dst, size_t n) const; // from the disk; several at a time
+    bool Direct(u64 off, void* dst, size_t n, bool early = false) const; // from the disk; several at a time
     PiecePtr Get(u64 at, bool& mine) const; // under a_; mine: the caller reads it
     void Fill(Piece& p) const;
     void Ahead();

@@ -130,8 +130,8 @@ void PerfLog::Close() {
                  static_cast<double>(first_memory_) / kMiB, static_cast<double>(most_memory_) / kMiB, static_cast<double>(most_video_) / kMiB);
     std::fprintf(file_, "the game asked for each of its frames to stay: %llu one refresh, %llu two, %llu three, %llu more\n", held[0], held[1], held[2], held[3]);
     if (const auto& d = fs::FileStorage::stats; d.reads)
-        std::fprintf(file_, "the disk, since the program began: %llu reads, %.0f MiB, %.2f ms each (the longest %.0f ms); %llu pieces of 1 MiB were read ahead, %llu of them for nothing\n", static_cast<unsigned long long>(d.reads),
-                     static_cast<double>(d.bytes) / kMiB, Ms(d.ns) / static_cast<double>(d.reads), Ms(d.worst_ns), static_cast<unsigned long long>(d.ahead), static_cast<unsigned long long>(d.unused));
+        std::fprintf(file_, "the disk, since the program began: %llu reads, %.0f MiB, %.2f ms each (the longest %.0f ms); %llu pieces of 1 MiB were read ahead, %llu of them for nothing; %.0f MiB that earlier runs needed were read at the start\n", static_cast<unsigned long long>(d.reads),
+                     static_cast<double>(d.bytes) / kMiB, Ms(d.ns) / static_cast<double>(d.reads), Ms(d.worst_ns), static_cast<unsigned long long>(d.ahead), static_cast<unsigned long long>(d.unused), static_cast<double>(d.early) / kMiB);
     if (!waits.empty()) std::fprintf(file_, "%s\n", waits.c_str());
     if (!all_.empty()) {
         Work::All w = Work::Now();

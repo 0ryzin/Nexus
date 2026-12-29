@@ -733,8 +733,13 @@ void Session::Run() {
             unpack.progress = [this, loading](u64 done, u64 total) { if (*loading) Stage("unpacking", static_cast<u32>(done >> 20), static_cast<u32>(total >> 20)); return !stop_; };
             unpack.failed = [this, loading](const std::string& e) { if (!stop_ && !*loading) Missing("(the compressed game cannot be read) " + e); };
             std::vector<fs::StoragePtr> extra;
-            for (const std::string& f : req_.contents) extra.push_back(fs::FileStorage::Open(f));
-            load_error = rt.LoadContent(fs::FileStorage::Open(S(game)), keys, S(game.filename()), extra, static_cast<u32>(program), unpack);
+            const auto open = [reads = S(own / "reads")](const std::string& f) { // (what the runs before needed of it is read again now)
+                auto s = fs::FileStorage::Open(f);
+                if (s) s->Remember(reads);
+                return s;
+            };
+            for (const std::string& f : req_.contents) extra.push_back(open(f));
+            load_error = rt.LoadContent(open(S(game)), keys, S(game.filename()), extra, static_cast<u32>(program), unpack);
             if (stop_) return SetState("stopped");
             std::lock_guard<std::mutex> g(m_);
             for (const std::string& n : rt.notes()) notes_ += (notes_.empty() ? "" : "\n") + n;
@@ -861,10 +866,11 @@ void Session::Run() {
             });
         }
         if (!perf_now_) { // (one application's programs share a log)
-            char head[400];
+            char head[400], log_name[64]; // one for each game: the next game's would take its place
+            std::snprintf(log_name, sizeof log_name, "independent_performance_%016llx.txt", static_cast<unsigned long long>(program_id_));
             std::snprintf(head, sizeof head, "NEXUS %s, %s, game %016llx, %s, %u processors, a thread for each core: %s", NEXUS_ENGINE_VERSION, device->caps().device_name.c_str(),
                           static_cast<unsigned long long>(program_id_), opt.use_jit ? "recompiler" : "interpreter", std::thread::hardware_concurrency(), opt.core_threads ? "yes" : "no");
-            if (const std::string e = perf_.Open(S(data / "log" / "independent_performance.txt"), head); !e.empty()) std::fprintf(stderr, "nexus engine: %s\n", e.c_str());
+            if (const std::string e = perf_.Open(S(data / "log" / log_name), head); !e.empty()) std::fprintf(stderr, "nexus engine: %s\n", e.c_str());
         }
         perf_.NewCounters();
         perf_now_ = [this, &rt, &device, &renderer, shaders = disk->shaders(), base = disk->shaders()->stats()] {
@@ -885,6 +891,7 @@ void Session::Run() {
             c.program_ns = s.compile_ns - base.compile_ns;
             const gpu::vk::Pipelines& p = renderer->pipeline_cache();
             c.pipelines = p.made_in_draws();
+            pipelines_ = std::max<u64>(pipelines_, prebuilt_ + c.pipelines); // (during a picture that takes long too)
             c.pipeline_ns = p.made_ns();
             c.read_bytes = rt.kernel().read_stats().bytes;
             c.read_ns = rt.kernel().read_stats().ns;

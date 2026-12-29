@@ -460,8 +460,9 @@ jit::Jit& Kernel::JitFor(Process& p, u32 core) {
     if (!j) {
         jit::JitOptions o;
         o.translate.a78c = p.switch2;
-        // code that is full is made anew as it is used: on computers with less memory there is less of it, for each of the cores
-        if (const u64 ram = HostStats::Installed() >> 30; ram && ram < 20) o.code_capacity = size_t{ram < 11 ? 96u : 160u} << 20;
+        // for all of the cores together (memory is only taken as it fills); code that is full is made anew as it is used
+        const u64 ram = HostStats::Installed() >> 30;
+        o.code_capacity = size_t{ram && ram < 11 ? 256u : 512u} << 20;
         j = std::make_unique<jit::Jit>(*p.memory, o);
         j->read_counter = [this, &p] { return p.GuestTicks(Ticks()); };
         j->on_icache_invalidate = [c = code.get()](u64 addr) { c->shared.Changed(addr & ~u64{63}, 64); };

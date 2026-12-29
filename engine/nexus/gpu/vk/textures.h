@@ -129,6 +129,7 @@ public:
     TextureSet(Device& dev, SampleCopier& copier, TextureCache* cache = nullptr, SurfaceCache* surfaces = nullptr, u64 as_id = 0)
         : dev_(dev), copier_(copier), cache_(cache), surfaces_(surfaces), as_id_(as_id) {}
     std::vector<std::string> notices; // what was done without (Renderer::notices)
+    static inline VkDeviceSize most_at_once = VkDeviceSize{256} << 20; // bytes that are uploaded in one go
     ~TextureSet() { Destroy(); }
     TextureSet(const TextureSet&) = delete;
     TextureSet& operator=(const TextureSet&) = delete;

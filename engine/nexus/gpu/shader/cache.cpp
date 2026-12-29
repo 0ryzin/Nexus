@@ -2,6 +2,8 @@
 // NEXUS shader cache (see cache.h). Original NEXUS code.
 #include "common/work.h"
 #include "gpu/shader/cache.h"
+
+#include "common/named_thread.h"
 #include "shader_version.h"
 #include "gpu/shader/ampere.h"
 #include "common/quick_hash.h"
@@ -417,6 +419,7 @@ std::shared_ptr<const CompiledShader> ShaderCache::Make(SpirvStage stage, const 
     return compiled;
 }
 void ShaderCache::Help() {
+    AfterTheGame();
     std::unique_lock<std::mutex> l(lock_);
     for (;;) {
         work_.wait(l, [&] { return stop_ || !jobs_.empty(); });
@@ -456,7 +459,7 @@ std::shared_ptr<const CompiledShader> ShaderCache::GetOrLater(SpirvStage stage, 
                 j = std::make_shared<Job>(Job{stage, guest, iface, code_hash});
                 ++stats_.misses;
                 if (threads_.empty())
-                    for (unsigned k = 0, n = std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u); k < n; ++k) threads_.emplace_back([this] { Help(); });
+                    for (unsigned k = 0, n = std::clamp(std::thread::hardware_concurrency() / 3, 1u, 6u); k < n; ++k) threads_.emplace_back([this] { Help(); });
                 jobs_.push_back(j);
                 work_.notify_one();
             }

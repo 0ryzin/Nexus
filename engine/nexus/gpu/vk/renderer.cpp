@@ -445,7 +445,7 @@ bool VulkanRenderer::FindFrame(const GuestMemory& memory, u64 address, GuestFram
 std::string VulkanRenderer::BeforeInPlace(const GlobalWindows& gw, AddressSpace& as) {
     if (gw.reach_all()) {
         const SurfaceCache::Because why_now(surfaces_, "a program that can reach anything");
-        if (std::string e = surfaces_.FlushPlace({}, &as, gw.anywhere_in_rows()); !e.empty()) return e;
+        if (std::string e = surfaces_.FlushPlace({}, &as, true); !e.empty()) return e;
     } else if (surfaces_.any_dirty()) {
         const SurfaceCache::Because why_now(surfaces_, "what a program reaches in place");
         for (const GlobalWindows::Reach& r : gw.reach())
@@ -691,13 +691,23 @@ void VulkanRenderer::AfterInPlace(const GlobalWindows& gw, const AddressSpace& a
     if (!gw.in_place() || gw.empty()) return;
     if (!batch_in_place_) uses_.Clear();
     batch_in_place_ = true; // (only now: reading what the work needs may have waited for the work before it)
-    if (gw.writes_anywhere()) surfaces_.in_place.Add({}, gw.anywhere_in_rows());
-    if (gw.reach_all()) NoteInPlace({}, gw.writes_anywhere());
+    if (gw.writes_anywhere()) surfaces_.in_place.Add({}, true);
+    // What is only read, through a pointer that is not understood or into a buffer whose end is not known, counts as reading near where
+    // the pointer points, or nowhere. If it counted as reading everything, whatever the game's commands write next, the constants of the next
+    // draw for one, would wait until the card is done: a wait for each draw (most materials of Ocarina of Time's world; one picture took
+    // the better part of a minute). Commands that write into a buffer which such a program of the same batches still reads can come
+    // too early for it; no game is known that does so. NEXUS_VK_CAREFUL=1 waits.
+    static const bool careful = [] { const char* e = std::getenv("NEXUS_VK_CAREFUL"); return e && e[0] == '1'; }();
+    if (gw.reach_all() && (careful || gw.writes_anywhere())) NoteInPlace({}, gw.writes_anywhere());
     for (const GlobalWindows::Reach& r : gw.reach()) {
         if (r.device) continue;
         const AddressSpace::Place at = as.Resolve(r.address, r.size);
         if (r.write) surfaces_.in_place.Add(at, r.rows);
-        NoteInPlace(at, r.write);
+        if (!r.write && r.rows && !careful) {
+            constexpr u64 kNear = u64{64} << 10;
+            const u64 from = std::max(r.address, r.at & ~u64{0xFFF}), to = std::min(r.address + r.size, r.at + kNear);
+            if (from < to) NoteInPlace(as.Resolve(from, to - from), false);
+        } else NoteInPlace(at, r.write);
     }
 }
 
