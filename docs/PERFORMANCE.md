@@ -717,6 +717,14 @@ picture. *Ocarina of Time*'s menu: 107 s, 2,174 pictures, 33.3 ms in the middle,
 What test build 28's log says (RTX 4060; the one of *Ocarina of Time* was overwritten). *Final Fantasy Resonance*: 141 s, 2,697 pictures, 33.4 ms in the middle, 186 over 50 ms, and 95 s, 1,408 pictures, 33.7 ms, 437 over 50 ms; it asks for two
 refreshes a picture (30 a second); 30 at 145 draws, 17 to 20 at 454, 10.9 at 481 (the card 8 to 19 ms a picture, the graphics thread at work 58 to 68 %). RAM at most 5.1 and 5.4 GiB. *Ocarina of Time*'s film: 2,306 pictures decoded at 19.0 ms each, 2,269 late.
 
+### What test build 29's logs say (RTX 4060)
+
+*Final Fantasy Resonance*: 147 s, 1,979 pictures, 33.9 ms in the middle, 671 over 50 ms; world 14 to 20 pictures a second at 240 to 435 draws, 10 to 12 at 1,240 to 1,260 draws (the card 19 to 20 ms, the graphics thread at work 56 to 64 %); RAM at most
+5,699 MiB. Of 5,130 looks at the graphics thread, 15.8 % were in a wait for the card because of a shared page; core 0 was in the kernel's mutex in 17 % and asleep in 35 %. *Ocarina of Time*: film 1,555 pictures at 16.9 ms each; the world's first picture 19.9 s, of
+which tables of memory 7.9 s and pipelines 6.6 s; RAM at most 7.9 GB.
+
+Changed for test build 30, measured in the sandbox only: 98,600 instructions a draw with 16 textures on the graphics thread before the last changes (`gpu_bench`, frames 4 to 9). What the changes are worth in a game is not known yet.
+
 ### Changed for test build 29 (measured in the sandbox: a software renderer; no game, no graphics card)
 
 | What | Before | After |

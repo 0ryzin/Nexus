@@ -1259,6 +1259,21 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 29 showed** (29 Dec 2026, 23:17), and what was changed for test build 30. None of it has been tried with the games since.
+  *Ocarina of Time:* the menu 33 to 60 pictures a second, its film stops now and then; the world's first picture after 2 to 3 minutes, 18 more, then a data abort at 182.8 s (pc 0x807cce4c, an atomic addition at an odd address in the heap).
+  **Found in the trail:** from 154.0 s on MapPhysicalMemory was refused 44 times (33 ranges, 39 MiB, 0x10801): the 512 MiB more of build 29 were used up as well. After that a target and a copy were in unmapped GPU memory. **Likely cause of the
+  stop** (not proven: nobody can run the game here). A Switch 2 game may now have 3 GiB more; what it hears of its use never exceeds the total (it did: 9,846 of 9,809 MiB). Why it needs more than on a console is **not known**: the trail now
+  says how much was mapped and unmapped, at each 256 MiB. **The 7.9 s of "tables of memory" in the world's first picture and the stops of 94 to 108 ms in the menu:** programs 0x1149f3c300 and 0x1149f7d000 write into one of an array of storage
+  buffers in constant buffer 4; that counted as writing anywhere, for which all of the game's memory was imported. Such arrays are read out now (`GlobalBases::kTable`, `GlobalWindows::AddTable`; `test_vk_renderer` "one of an array of buffers").
+  Still left out there: mesh and task programs, matrix instructions, texture handles from tables in memory in two pixel programs.
+  *Final Fantasy Resonance:* 30 in the menu, 10 to 21 in the world, 8 to 12 in battles, transitions of many seconds, and a lost device at 148.9 s when an area was left (a write to 0x45f7e1000).
+  **Found:** (1) A page that held newer bytes of the card made every access of the page wait, also of what lies beside them. The game has programs, constants and small results in the same pages: 13,276 waits of the cores (5.6 s) and 1,945 of the
+  graphics thread (3.2 s; 15.8 percent of its looks were in such waits). Now 64 bytes at a time (`MemoryBlock::Track::cells`; `test_memory`). Results up to 64 KiB go to guest memory with the work that made them. (2) The window's messages, controllers and
+  the performance text were handled under the kernel's lock every 3 ms; cores 0 and 1 were in its mutex 17 and 14 percent of the time. Outside of it now (`Session::Loop`). (3) Memory in several GPU mappings (the scene's buffers of 32 to 128 MiB, which
+  grow) was "somewhere": 73 copies of 2,720 MiB through the processor in transitions, and only the first mapping of a program's buffer was noted as written. Piece by piece now (`vk_renderer_swapped`: the whole renderer test with pages swapped).
+  (4) The lost device: not explained; memory that the card may still reach is kept longer, and the message names whose it was. (5) A picture of 7.6 s at 121 s with idle cores: **not explained**; a pause of 1.5 and 4 s now puts into the trail what
+  every thread waits for ("pause:").
+  **Known and older:** without host memory import (`NEXUS_VK_HOST_IMPORT=0`; no card we know of needs it) four checks of `test_vk_renderer` fail, in build 29 too.
 - **What test build 28 showed** (29 Dec 2026, 20:08), and what was changed for test build 29. None of it has been tried with the games since.
   *Ocarina of Time:* the menu with its film, 30 to 40 pictures a second; music that drops out; a load that ended at the turning logo with 0 pictures a second. **It had not stopped:** files and work of the processor until 204 s, then the
   world's first picture, which took until 253 s, and the next one had begun when he closed it. **Likely cause** (its performance log was overwritten by the next game's, so not measured there): six of the world's material programs read
