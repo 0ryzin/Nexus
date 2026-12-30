@@ -413,6 +413,13 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
         if (r != VK_SUCCESS) { why = std::string("vkCreateFence: ") + ResultName(r); return nullptr; }
     }
     if (!d->UsePipelineCache({}, why)) return nullptr;
+    const char* const own = std::getenv("NEXUS_VK_RECORDER"); // 0: without the thread; 1: with it, whatever the processor
+    if (own ? *own != '0' : std::thread::hardware_concurrency() >= 6) {
+        CommandExtensions x{d->set_checkpoint_, d->draw_mesh_, d->discard_rectangles_, d->feedback_.bind, d->feedback_.begin, d->feedback_.end};
+        d->recorder_ = std::make_unique<Recorder>(d->f_, x, d->queue_, d->queue_lock_);
+        d->set_checkpoint_ = x.set_checkpoint; d->draw_mesh_ = x.draw_mesh; d->discard_rectangles_ = x.discard_rectangles;
+        d->feedback_ = {x.bind_feedback, x.begin_feedback, x.end_feedback};
+    }
     if (d->caps_.texture_pool) { // (what is in it: gpu/vk/texture_pool.h)
         constexpr VkShaderStageFlags all = VK_SHADER_STAGE_ALL;
         const VkDescriptorSetLayoutBinding b[3] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, shader::ir::kPoolSlots, all, nullptr}, {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, all, nullptr}, {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, all, nullptr}};
@@ -442,6 +449,7 @@ Device::~Device() {
     if (device_) {
         std::string why;
         Flush(why);
+        recorder_.reset();
         f_.vkDeviceWaitIdle(device_);
         for (auto* list : {&chunks_.used, &chunks_.free}) for (Buffer& b : *list) DestroyBufferNow(b);
         for (auto& k : kept_) DestroyBufferNow(k->buffer);
@@ -869,7 +877,12 @@ std::string Device::Fault(VkResult r) {
 
 bool Device::Retire(bool wait, std::string& why) {
     Slot& s = slots_[(slot_ + kSlots - flying_) % kSlots];
-    VkResult r = f_.vkGetFenceStatus(device_, s.fence);
+    if (recorder_ && !recorder_->Submitted(s.number)) { // (the fence is the recorder's until then)
+        if (!wait) return false;
+        recorder_->WaitFor(s.number);
+    }
+    VkResult r = recorder_ ? recorder_->failed() : VK_SUCCESS; // (then nothing signals it)
+    if (r == VK_SUCCESS) r = f_.vkGetFenceStatus(device_, s.fence);
     if (r == VK_NOT_READY) {
         if (!wait) return false;
         const auto from = std::chrono::steady_clock::now();
@@ -902,7 +915,7 @@ bool Device::Retire(bool wait, std::string& why) {
     }
     s.timed.clear();
     if (r == VK_SUCCESS) r = f_.vkResetFences(device_, 1, &s.fence);
-    if (r == VK_SUCCESS) r = f_.vkResetCommandBuffer(s.cmd, 0);
+    if (r == VK_SUCCESS && !recorder_) r = f_.vkResetCommandBuffer(s.cmd, 0); // (the recorder's thread alone uses the pool)
     if (r != VK_SUCCESS && lost_.empty()) lost_ = std::string("waiting for the device: ") + ResultName(r) + Fault(r);
     chunks_.free.insert(chunks_.free.end(), s.chunks.begin(), s.chunks.end());
     set_pools_.free.insert(set_pools_.free.end(), s.pools.begin(), s.pools.end());
@@ -931,9 +944,11 @@ bool Device::Kick(std::string& why, const Semaphores& sem) {
     s.number = ++batches_;
     slot_ = (slot_ + 1) % kSlots;
     ++flying_;
-    if (times_) f_.vkCmdWriteTimestamp(s.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, times_, (2 + kTimed) * static_cast<u32>(&s - slots_) + 1);
-    VkResult r = f_.vkEndCommandBuffer(s.cmd);
-    if (r == VK_SUCCESS) {
+    if (times_) f_.vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, times_, (2 + kTimed) * static_cast<u32>(&s - slots_) + 1);
+    VkResult r = VK_SUCCESS;
+    if (recorder_) { // (an error is found when its end is waited for)
+        recorder_->Submit({s.fence, sem.wait, sem.stage, sem.signal}, s.number);
+    } else if (r = f_.vkEndCommandBuffer(s.cmd); r == VK_SUCCESS) {
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
         si.pCommandBuffers = &s.cmd;
@@ -976,6 +991,7 @@ bool Device::Flush(std::string& why) {
 }
 
 bool Device::Poll(u64 ns, std::string& why) {
+    if (flying_ && ns && recorder_) recorder_->WaitFor(slots_[(slot_ + kSlots - flying_) % kSlots].number);
     if (flying_ && ns) f_.vkWaitForFences(device_, 1, &slots_[(slot_ + kSlots - flying_) % kSlots].fence, VK_TRUE, ns);
     while (flying_ && Retire(false, why)) {}
     return lost_.empty();
@@ -987,10 +1003,11 @@ bool Device::WaitFor(u64 batch, std::string& why) {
 }
 
 bool Device::BeginOneTime(std::string& why) {
-    cmd_ = slots_[slot_].cmd; // (free: at most kMostFlying are on their way)
+    cmd_ = recorder_ ? recorder_->cmd() : slots_[slot_].cmd; // (free: at most kMostFlying are on their way)
+    if (recorder_) recorder_->Begin(slots_[slot_].cmd);
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    NEXUS_VK_TRY(f_.vkBeginCommandBuffer(cmd_, &begin), "vkBeginCommandBuffer");
+    if (!recorder_) NEXUS_VK_TRY(f_.vkBeginCommandBuffer(cmd_, &begin), "vkBeginCommandBuffer");
     if (times_) {
         f_.vkCmdResetQueryPool(cmd_, times_, (2 + kTimed) * slot_, 2 + kTimed);
         f_.vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, times_, (2 + kTimed) * slot_);

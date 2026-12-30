@@ -173,6 +173,7 @@ std::string Presenter::CreateSwapchain() {
 
 void Presenter::DestroySwapchain() {
     if (swapchain_) {
+        dev_.HandedOver();
         std::lock_guard<std::mutex> g(dev_.queue_lock());
         dev_.fn().vkDeviceWaitIdle(dev_.device());
         destroy_swapchain_(dev_.device(), swapchain_, nullptr);
@@ -390,7 +391,9 @@ std::string Presenter::Present(const GuestFrame& frame, WorkLock* lock) {
     pi.pImageIndices = &index;
     VkResult r;
     {
+        const u64 last = dev_.batches();
         const Released released(lock);
+        if (dev_.recorder()) dev_.HandedOver(last);
         std::lock_guard<std::mutex> g(dev_.queue_lock());
         r = present_(dev_.queue(), &pi);
     }

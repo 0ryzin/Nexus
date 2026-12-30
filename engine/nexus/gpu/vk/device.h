@@ -18,6 +18,7 @@
 #include "gpu/shader/spirv.h"
 #include "gpu/vk/image_memory.h"
 #include "gpu/vk/limits.h"
+#include "gpu/vk/recorder.h"
 #include "gpu/vk/vk.h"
 
 namespace nexus::gpu::vk {
@@ -126,6 +127,9 @@ public:
     VkInstance instance() const { return instance_; }
     VkPhysicalDevice physical() const { return phys_; }
     VkQueue queue() const { return queue_; }
+    void HandedOver(u64 batch) { if (recorder_) recorder_->WaitFor(batch); }
+    void HandedOver() { HandedOver(batches_); } // every batch is with the driver (before the queue is used outside this class)
+    const Recorder* recorder() const { return recorder_.get(); }
     std::mutex& queue_lock() { return queue_lock_; } // for use of the queue outside this class
     u32 queue_family() const { return family_; }
     const Capabilities& caps() const { return caps_; }
@@ -373,6 +377,7 @@ private:
     Capabilities caps_;
     VkCommandPool pool_ = VK_NULL_HANDLE;
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;
+    std::unique_ptr<Recorder> recorder_; // null: the driver is asked at once
 };
 
 } // namespace nexus::gpu::vk
