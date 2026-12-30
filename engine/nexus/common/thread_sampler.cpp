@@ -6,7 +6,7 @@ namespace nexus {
 struct ThreadSampler::Impl {};
 ThreadSampler::ThreadSampler(std::string) {}
 ThreadSampler::~ThreadSampler() = default;
-std::string ThreadSampler::List(unsigned) const { return {}; }
+std::string ThreadSampler::List(unsigned, bool) const { return {}; }
 } // namespace nexus
 #else
 
@@ -58,9 +58,13 @@ struct ThreadSampler::Impl {
     struct Counts {
         std::map<std::pair<u64, std::string>, u64> alone; // function (0: none on the stack), the module it was in when not the engine
         std::map<u64, u64> all;
-    } now, before; // the last looks, kLooks at most, and as many before them: how a game starts says little about how it plays
+        void Add(u64 f, const std::string& outside, const std::vector<u64>& chain, u64 lo) {
+            ++alone[{f, outside}];
+            for (u64 x : std::set<u64>(chain.begin(), chain.end())) ++all[x - lo];
+        }
+    } heavy, now, before; // the last looks, kLooks at most, and as many before them: how a game starts says little about how it plays
     static constexpr u64 kLooks = 4000;
-    u64 looks = 0; // in `now`
+    u64 looks = 0, heavy_looks = 0; // in `now`, in `heavy` (all of the session)
     mutable std::mutex m;
     std::condition_variable cv;
     bool stop = false;
@@ -130,8 +134,9 @@ struct ThreadSampler::Impl {
         std::lock_guard<std::mutex> g(m);
         if (looks >= kLooks) { before = std::move(now); now = {}; looks = 0; }
         ++looks;
-        ++now.alone[{chain.empty() ? 0 : chain[0] - own.lo, outside}];
-        for (u64 f : std::set<u64>(chain.begin(), chain.end())) ++now.all[f - own.lo];
+        const u64 f = chain.empty() ? 0 : chain[0] - own.lo;
+        now.Add(f, outside, chain, own.lo);
+        if (heavy_now.load(std::memory_order_relaxed)) { heavy.Add(f, outside, chain, own.lo); ++heavy_looks; }
     }
 };
 
@@ -144,15 +149,17 @@ ThreadSampler::~ThreadSampler() {
     impl_->cv.notify_all();
     impl_->worker.join();
 }
-std::string ThreadSampler::List(unsigned most) const {
+std::string ThreadSampler::List(unsigned most, bool heavy) const {
     std::lock_guard<std::mutex> g(impl_->m);
-    Impl::Counts all = impl_->now;
-    for (const auto& [k, n] : impl_->before.alone) all.alone[k] += n;
-    for (const auto& [k, n] : impl_->before.all) all.all[k] += n;
-    const u64 looks = impl_->looks + (impl_->before.alone.empty() ? 0 : Impl::kLooks);
+    Impl::Counts all = heavy ? impl_->heavy : impl_->now;
+    if (!heavy) {
+        for (const auto& [k, n] : impl_->before.alone) all.alone[k] += n;
+        for (const auto& [k, n] : impl_->before.all) all.all[k] += n;
+    }
+    const u64 looks = heavy ? impl_->heavy_looks : impl_->looks + (impl_->before.alone.empty() ? 0 : Impl::kLooks);
     if (!looks) return {};
-    char b[200];
-    std::snprintf(b, sizeof b, "where the thread \"%s\" was, of the last %llu looks (places in %s):", impl_->name.c_str(), static_cast<unsigned long long>(looks), impl_->own.name.c_str());
+    char b[240];
+    std::snprintf(b, sizeof b, "where the thread \"%s\" was, of %s %llu looks (places in %s):", impl_->name.c_str(), heavy ? "the pictures with much to draw," : "the last", static_cast<unsigned long long>(looks), impl_->own.name.c_str());
     std::string s = b;
     const auto part = [&](u64 n) { return 100.0 * static_cast<double>(n) / static_cast<double>(looks); };
     std::vector<std::pair<u64, std::string>> v;

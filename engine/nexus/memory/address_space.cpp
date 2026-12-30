@@ -557,9 +557,11 @@ bool AddressSpace::Hold(u64 addr, u64 size, DeviceHolder& holder, std::vector<He
     std::unique_lock<RwLock> lk(lock_); // (alone: an access that has just seen the page free finishes first)
     if (!RangeOk(addr, size)) return false;
     const u64 last = (addr + size - 1) >> kPageShift;
+    bool some = false;
     for (u64 pn = addr >> kPageShift; pn <= last; ++pn) {
         const Page* p = Lookup(pn);
-        if (!p || !p->block) return false;
+        if (!p || !p->block) continue; // (nobody can touch what is not there)
+        some = true;
         DeviceHolder* none = nullptr;
         MemoryBlock::Track& t = p->block->MakeTrack();
         if (!t.holder.compare_exchange_strong(none, &holder) && none != &holder) {
@@ -567,13 +569,15 @@ bool AddressSpace::Hold(u64 addr, u64 size, DeviceHolder& holder, std::vector<He
             t.holder.store(&holder);
         }
     }
+    if (!some) return true;
     AccessChange ended{AccessChange::HostAll, 0, {}};
     for (u64 pn = addr >> kPageShift; pn <= last;) { // a run of consecutive pages of one block at a time
         const Page* p0 = Lookup(pn);
+        if (!p0 || !p0->block) { ++pn; continue; }
         u64 n = 1;
         for (; pn + n <= last; ++n) {
             const Page* p = Lookup(pn + n);
-            if (p->block != p0->block || p->offset != p0->offset + (n << kPageShift)) break;
+            if (!p || p->block != p0->block || p->offset != p0->offset + (n << kPageShift)) break;
         }
         MemoryBlock::Track& t = *p0->block->track();
         const u64 first = p0->offset >> kPageShift;

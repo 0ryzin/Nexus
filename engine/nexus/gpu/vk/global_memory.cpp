@@ -168,7 +168,16 @@ bool GuestMemoryView::Reach(AddressSpace& as, u64 gpu_addr, u64 size, std::vecto
         while (done < size) {
             const Entry* const e = At(gpu_addr + done, 1);
             if (!e) {
-                if (as.Find(gpu_addr + done)) break;
+                if (u64 base = 0; const auto* const m = as.Find(gpu_addr + done, &base)) {
+                    // mapped for the card, but the game gave the memory behind it back: a hole too, as far as nothing is there
+                    const u64 in = gpu_addr + done - base, n = std::min(m->size - in, size - done);
+                    std::vector<HostRun> there;
+                    if (m->memory->Registers() || !m->memory->HostRuns(m->cpu_addr + in, n, there)) break;
+                    const u64 gap = there.empty() ? n : there[0].addr - (m->cpu_addr + in);
+                    if (!gap) break; // (it is there, and not taken in yet)
+                    done += gap;
+                    continue;
+                }
                 const auto next = as.mappings().upper_bound(gpu_addr + done);
                 done = next == as.mappings().end() ? size : std::min(size, next->first - gpu_addr);
                 continue;

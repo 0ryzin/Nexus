@@ -2885,6 +2885,44 @@ int main(int argc, char** argv) {
             CHECK(!wrong, "pictures in place: sampled, way %u: %d components differ", way, wrong);
             if (dev->caps().host_import && vk::Tiler::On()) CHECK(renderer.tiler().moved >= moved + (std::getenv("NEXUS_TEST_BLOCKS") ? 1 : 3), "pictures in place: on the device (%llu)", (unsigned long long)(renderer.tiler().moved - moved));
         }
+        // ... and depth targets, with their stencil: what a program wrote comes to the image, a part is cleared, and all of it goes back
+        for (const u32 format : {0x13u, 0x0Au, 0x16u, 0x14u, 0x15u, 0x19u}) for (const u32 bh : {0u, 2u}) {
+            constexpr u64 kPicture = kOut + 0x8000;
+            const u32 bpp = format == 0x13 ? 2 : format == 0x19 ? 8 : 4;
+            const BlockLinear bl{kW * bpp, kH, 1, bh, 0};
+            const u64 moved = renderer.tiler().moved;
+            Rig q(&renderer);
+            q.Setup(colours, 1.0f);
+            launch(q, tic, kPicture, 0x8000);
+            CHECK(q.Submit(gap), "depth in place (a), %x: %s", format, gap.c_str());
+            std::vector<u8> was(bl.size()), now(bl.size());
+            q.Get(kPicture, was.data(), was.size());
+            launch(q, tic, kPicture, 0x8000);
+            q.Inc(0x121C, {0});
+            q.Inc(0x0FE0, {u32(kPicture >> 32), u32(kPicture), format, bh << 4});
+            q.Inc(0x1228, {kW, kH, 1});
+            q.Inc(0x1538, {1});
+            q.ClearValues(0, 0, 0, 0, 1.0f, 0x5A);
+            q.Inc(0x0E00, {1}); q.Inc(0x0E04, {8u | (40u << 16)}); q.Inc(0x0E08, {3u | (21u << 16)});
+            q.Inc(0x10F8, {0x100u});
+            q.Inc(0x19D0, {3});
+            launch(q, tic, kOut, 0x10000); // (it reaches all of it: the picture goes there first)
+            CHECK(q.Submit(gap), "depth in place (b), %x: %s", format, gap.c_str());
+            q.Get(kPicture, now.data(), now.size());
+            int wrong = 0;
+            for (u32 y = 0; y < kH; ++y)
+                for (u32 x = 0; x < kW; ++x) {
+                    const u64 at = bl.Offset(x * bpp, y);
+                    u64 want = 0, got = 0;
+                    std::memcpy(&want, &was[at], bpp);
+                    std::memcpy(&got, &now[at], bpp);
+                    if (x >= 8 && x < 40 && y >= 3 && y < 21)
+                        want = format == 0x13 ? 0xFFFF : format == 0x0A ? 0x3F800000 : format == 0x16 ? 0x5AFFFFFF : format == 0x14 ? 0xFFFFFF5A : format == 0x15 ? want | 0xFFFFFF : (want & ~u64{0xFFFFFFFFFF}) | 0x5A3F800000;
+                    wrong += got != want;
+                }
+            CHECK(!wrong, "depth in place: format %x, blocks of %u: %d pixels differ", format, 1u << bh, wrong);
+            if (dev->caps().host_import && dev->caps().direct_images && vk::Tiler::On()) CHECK(renderer.tiler().moved >= moved + 2, "depth in place: format %x, blocks of %u: on the device (%llu)", format, 1u << bh, (unsigned long long)(renderer.tiler().moved - moved));
+        }
         // 22b1b: pictures that programs write as storage images stay in the graphics card's memory (SurfaceCache::Mirror) through a chain of
         // programs and draws, without a wait; guest memory has them when somebody looks, and what the processor or a target wrote
         // there afterwards is seen.
@@ -4619,16 +4657,19 @@ int main(int argc, char** argv) {
         CHECK(disk.Save().empty(), "the cache is written");
     }
     if (dev->caps().host_import && dev->caps().direct_images && vk::Tiler::On()) { // a buffer in the card's memory over game memory with a hole: there and back on the card
+        for (const bool gone : {false, true}) { // the hole: nothing mapped for the card, or mapped, but the game gave the memory behind it back
         constexpr u64 kHeap = 0x4000000000, kAt = 0x300000000, kPart = 0x20000;
         vk::VulkanRenderer own(*dev);
         auto heap = std::make_shared<mem::AddressSpace>();
         AddressSpace as;
         as.Configure(0x20000, 0x1000000, 0x100000000, 1ull << 40);
         as.Reserve(64 * kPart, 0x20000, 0, true, kAt, true);
-        for (u64 k : {0, 1, 3}) { // (each an allocation of its own)
+        for (u64 k : {0, 1, 2, 3}) { // (each an allocation of its own)
+            if (k == 2 && !gone) continue;
             CHECK(heap->MapNew(kHeap + k * kPart, kPart, mem::PermRW) == mem::Result::Ok, "a hole: memory");
             as.Map(heap, kHeap + k * kPart, kPart, 0x20000, 0, true, kAt + k * kPart);
         }
+        if (gone) CHECK(heap->Unmap(kHeap + 2 * kPart, kPart) == mem::Result::Ok, "a hole: given back");
         std::vector<u8> was(4 * kPart), now(4 * kPart);
         for (size_t k = 0; k < was.size(); ++k) was[k] = k / kPart == 2 ? 0 : static_cast<u8>(k * 31 + k / kPart + 1);
         for (u64 k : {0, 1, 3}) as.Write(kAt + k * kPart, was.data() + k * kPart, kPart);
@@ -4636,7 +4677,7 @@ int main(int argc, char** argv) {
         cache.BeginOperation();
         vk::CachedSurface* m = nullptr;
         std::string why = cache.Mirror(as, kAt, 4 * kPart, m, true);
-        CHECK(why.empty() && m && !m->place && m->pieces.size() == 2, "a hole: a buffer over it (%s), %zu pieces", why.c_str(), m ? m->pieces.size() : 0);
+        CHECK(why.empty() && m && (gone || (!m->place && m->pieces.size() == 2)), "a hole: a buffer over it (%s), %zu pieces", why.c_str(), m ? m->pieces.size() : 0);
         vk::Device::Buffer seen;
         CHECK(m && dev->CreateBuffer(4 * kPart, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, seen, why, true), "a hole: %s", why.c_str());
         if (m && seen.map) {
@@ -4658,6 +4699,7 @@ int main(int argc, char** argv) {
             CHECK(!bad, "a hole: %d bytes of game memory are wrong", bad);
         }
         dev->DestroyBuffer(seen);
+        }
     }
     if (dev->caps().host_import) { // of a large heap only what the graphics card has mapped is taken in: the rest takes no room until the game uses it
         constexpr u64 MiB = 1u << 20, kHeap = 0x4000000000, kAt = 0x200000000;

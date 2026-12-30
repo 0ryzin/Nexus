@@ -608,7 +608,10 @@ void Session::Run() {
         else {
             std::lock_guard<std::mutex> l(m_);
             frame_times_.push_back(std::chrono::duration<float, std::milli>(now - last_frame_).count());
-            perf_.Frame(std::chrono::duration<double, std::milli>(now - last_frame_).count());
+            {
+                const u64 drawn = renderer->draws() + renderer->dispatches(), before = perf_draws_; // (perf_draws_ is brought up to date below)
+                perf_.Frame(std::chrono::duration<double, std::milli>(now - last_frame_).count(), drawn > before ? drawn - before : 0);
+            }
             ++perf_.held[std::clamp(f.swap_interval, 1u, 4u) - 1];
             if (frame_times_.size() > kFrameTimes) frame_times_.pop_front();
         }

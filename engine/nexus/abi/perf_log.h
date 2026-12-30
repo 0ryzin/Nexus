@@ -36,7 +36,9 @@ public:
 
     ~PerfLog() { Close(); }
     std::string Open(const std::string& path, const std::string& head); // "" or why not
-    void Frame(double ms);                                 // by the thread that shows frames
+    void Frame(double ms, u64 draws = 0); // `draws`: draws and launches in it
+    static constexpr u64 kHeavy = 600; // so many are much to draw
+    // (by the thread that shows frames)
     void Paused();                                         // what follows is not one long frame
     void Tick(const Counters& now, bool running);          // by the session's thread; writes a line when it is time
     void NewCounters() { before_ = {}; }                   // they start at nothing again (another program)
@@ -49,7 +51,9 @@ private:
     static std::string Made(const Work::All& of, double frames); // what was done, for each of so many frames
     struct Slow { double at = 0, ms = 0; Work::All work{}; };
     std::vector<Slow> slowest_;          // of the frames, with what was done in each
-    Work::All work_before_{}, work_first_{};
+    Work::All work_before_{}, work_first_{}, work_heavy_{};
+    u64 heavy_frames_ = 0, heavy_draws_ = 0;
+    double heavy_ms_ = 0;
     std::vector<std::unique_ptr<ThreadSampler>> samplers_; // of the graphics thread and the busiest cores
     std::vector<std::pair<std::string, double>> threads_before_;
     std::mutex m_;

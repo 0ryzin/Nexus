@@ -13,26 +13,57 @@ layout(push_constant) uniform Part {
     uint slice_blocks;        // blocks in a layer of blocks
     uint shifts;              // block height and depth (logarithms, in GOBs and slices): bits 0..7, 8..15
     uint first_slice;
-    uint mode;                // 1: to the guest, 2: pitch layout, 4: the desktop's GOBs (gpu/block_linear.h)
+    uint mode;                // 1: to the guest, 2: pitch layout, 4: the desktop's GOBs (gpu/block_linear.h); bits 8..10: what a pixel is
+    uint stencil;             // with a stencil: from `packed` to its bytes, one for each pixel
 } p;
+// Depth and stencil lie together in guest memory; Vulkan copies them one by one: 4 bytes of depth (24 bits in the low ones), a byte of stencil.
+const uint kPlain = 0, kS8Z24 = 1, kZ24S8 = 2, kX8Z24 = 3, kZF32X24S8 = 4;
+uint64_t Place(uint x, uint y, uint k) { // of byte `x` (a multiple of 16) of a row
+    if ((p.mode & 2) != 0) return uint64_t(y) * p.blocks_x + x;
+    const uint bh = p.shifts & 0xFF, bd = p.shifts >> 8 & 0xFF, z = p.first_slice + k;
+    const uint in_y = y & ((8u << bh) - 1), in_z = z & ((1u << bd) - 1);
+    const uint64_t block = uint64_t(z >> bd) * p.slice_blocks + uint64_t(y >> (3 + bh)) * p.blocks_x + (x >> 6);
+    const uint gob = (in_z << bh) + (in_y >> 3), gy = y & 7;
+    const uint cell = (p.mode & 4) != 0 ? (x >> 5 & 1) * 256 + (gy >> 2) * 128 + (x >> 4 & 1) * 64 + (gy >> 1 & 1) * 32 + (gy & 1) * 16
+                                        : (x >> 5 & 1) * 256 + (gy >> 1) * 64 + (x >> 4 & 1) * 32 + (gy & 1) * 16;
+    return (block << (9 + bh + bd)) + gob * 512 + cell;
+}
 void main() {
     const uint x = gl_GlobalInvocationID.x * 16, y = gl_GlobalInvocationID.y, k = gl_GlobalInvocationID.z;
     if (x >= p.row || y >= p.height) return;
-    const uint64_t at = uint64_t(k) * p.height * p.row + uint64_t(y) * p.row + x;
-    uint64_t off;
-    if ((p.mode & 2) != 0) {
-        off = uint64_t(y) * p.blocks_x + x;
-    } else {
-        const uint bh = p.shifts & 0xFF, bd = p.shifts >> 8 & 0xFF, z = p.first_slice + k;
-        const uint in_y = y & ((8u << bh) - 1), in_z = z & ((1u << bd) - 1);
-        const uint64_t block = uint64_t(z >> bd) * p.slice_blocks + uint64_t(y >> (3 + bh)) * p.blocks_x + (x >> 6);
-        const uint gob = (in_z << bh) + (in_y >> 3), gy = y & 7;
-        const uint cell = (p.mode & 4) != 0 ? (x >> 5 & 1) * 256 + (gy >> 2) * 128 + (x >> 4 & 1) * 64 + (gy >> 1 & 1) * 32 + (gy & 1) * 16
-                                            : (x >> 5 & 1) * 256 + (gy >> 1) * 64 + (x >> 4 & 1) * 32 + (gy & 1) * 16;
-        off = (block << (9 + bh + bd)) + gob * 512 + cell;
+    const uint what = p.mode >> 8 & 7;
+    const bool to_guest = (p.mode & 1) != 0;
+    if (what == kPlain) {
+        const uint64_t at = uint64_t(k) * p.height * p.row + uint64_t(y) * p.row + x;
+        Words g = Words(p.guest + Place(x, y, k)), l = Words(p.packed + at);
+        const uint n = min(4u, (p.row - x) >> 2);
+        if (to_guest) for (uint i = 0; i < n; ++i) g.w[i] = l.w[i];
+        else for (uint i = 0; i < n; ++i) l.w[i] = g.w[i];
+        return;
     }
-    Words g = Words(p.guest + off), l = Words(p.packed + at);
-    const uint n = min(4u, (p.row - x) >> 2);
-    if ((p.mode & 1) != 0) for (uint i = 0; i < n; ++i) g.w[i] = l.w[i];
-    else for (uint i = 0; i < n; ++i) l.w[i] = g.w[i];
+    // four pixels at a time (rows are multiples of four pixels), so that their stencils are one word
+    const bool wide = what == kZF32X24S8;
+    if (wide && (x & 16) != 0) return;
+    const uint px = p.row / (wide ? 8 : 4);
+    const uint64_t at = uint64_t(k) * p.height * px + uint64_t(y) * px + x / (wide ? 8 : 4);
+    Words l = Words(p.packed + at * 4), s = Words(p.packed + p.stencil + at);
+    Words g = Words(p.guest + Place(x, y, k)), h = wide ? Words(p.guest + Place(x + 16, y, k)) : g;
+    uint stencils = to_guest && what != kX8Z24 ? s.w[0] : 0;
+    for (uint i = 0; i < 4; ++i) {
+        const uint s8 = stencils >> 8 * i & 0xFF;
+        if (wide) {
+            Words t = i < 2 ? g : h;
+            const uint j = (i & 1) * 2;
+            if (to_guest) { t.w[j] = l.w[i]; t.w[j + 1] = (t.w[j + 1] & 0xFFFFFF00u) | s8; }
+            else { l.w[i] = t.w[j]; stencils |= (t.w[j + 1] & 0xFF) << 8 * i; }
+        } else if (to_guest) {
+            const uint d = l.w[i] & 0xFFFFFF;
+            g.w[i] = what == kZ24S8 ? d << 8 | s8 : what == kS8Z24 ? s8 << 24 | d : (g.w[i] & 0xFF000000u) | d;
+        } else {
+            const uint w = g.w[i];
+            l.w[i] = what == kZ24S8 ? w >> 8 : w & 0xFFFFFF;
+            stencils |= (what == kZ24S8 ? w & 0xFF : w >> 24) << 8 * i;
+        }
+    }
+    if (!to_guest && what != kX8Z24) s.w[0] = stencils;
 }

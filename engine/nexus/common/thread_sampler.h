@@ -4,6 +4,7 @@
 // The list has places in the engine and names of modules, nothing of the game. Original NEXUS code.
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <string>
 
@@ -16,7 +17,9 @@ public:
     ThreadSampler(const ThreadSampler&) = delete;
     ThreadSampler& operator=(const ThreadSampler&) = delete;
     // The places it was in most: by itself (or in something it called outside of the engine), and with all that it called.
-    std::string List(unsigned most) const;
+    // `heavy`: only while `heavy_now` was set (pictures with much to draw: menus and loading say little about those).
+    std::string List(unsigned most, bool heavy = false) const;
+    static inline std::atomic<bool> heavy_now{false};
 
 private:
     struct Impl;

@@ -11,7 +11,7 @@ namespace {
 #include "gpu/vk/tiler_spv.inc" // tiler.comp
 struct Push {
     u64 guest, packed;
-    u32 row, height, blocks_x, slice_blocks, shifts, first_slice, mode, pad;
+    u32 row, height, blocks_x, slice_blocks, shifts, first_slice, mode, stencil;
 };
 static_assert(sizeof(Push) == 48);
 } // namespace
@@ -133,7 +133,7 @@ void Tiler::Record(VkCommandBuffer cmd, std::vector<Part> parts, bool to_guest) 
     for (const Part& p : parts) {
         const BlockLinear& b = p.bl;
         const Push c{p.guest, scratch_.address + p.packed, p.row, p.height, p.pitch ? p.pitch : b.blocks_x(), b.blocks_x() * (p.pitch ? 0 : b.blocks_y()),
-                     b.block_height_log2 | b.block_depth_log2 << 8, p.first_slice, u32{to_guest} | u32{p.pitch != 0} << 1 | u32{desktop} << 2, 0};
+                     b.block_height_log2 | b.block_depth_log2 << 8, p.first_slice, u32{to_guest} | u32{p.pitch != 0} << 1 | u32{desktop} << 2 | u32{p.what} << 8, p.stencil};
         f.vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof c, &c);
         f.vkCmdDispatch(cmd, (p.row + 63) / 64, (p.height + 7) / 8, p.depth);
         ++moved;

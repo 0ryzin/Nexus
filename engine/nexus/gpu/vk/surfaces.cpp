@@ -675,7 +675,9 @@ std::string SurfaceCache::FlushPlace(const AddressSpace::Place& p, AddressSpace*
     return WriteBack(list);
 }
 bool SurfaceCache::Tiled(const CachedSurface& s) const {
-    return tiler && !s.raw && !s.is_depth && s.cell.samples() == 1 && (s.place || !s.pieces.empty()) && PackedBytes(s) <= Tiler::kMost && Tiler::Fits(s.width * s.color.bpp, s.color.pitch ? s.color.pitch_bytes : 0) && tiler->Ready();
+    if (s.is_depth && (s.depth.z24_as_float || s.depth.layout == DepthLayout::S8 || s.width % 4 || s.layers.volume)) return false; // (floats made of 24 bits are rounded by the processor)
+    if (s.is_depth) return tiler && s.cell.samples() == 1 && (s.place || !s.pieces.empty()) && PackedBytes(s) <= Tiler::kMost && Tiler::Fits(s.width * s.depth.bpp) && tiler->Ready();
+    return tiler && !s.raw && s.cell.samples() == 1 && (s.place || !s.pieces.empty()) && PackedBytes(s) <= Tiler::kMost && Tiler::Fits(s.width * s.color.bpp, s.color.pitch ? s.color.pitch_bytes : 0) && tiler->Ready();
 }
 u64 SurfaceCache::TileAddress(AddressSpace& as, const CachedSurface& s) {
     if (s.as != &as || !s.place || !Tiled(s)) return 0;
@@ -684,6 +686,21 @@ u64 SurfaceCache::TileAddress(AddressSpace& as, const CachedSurface& s) {
 namespace {
 void TileParts(const CachedSurface& s, u64 guest, VkDeviceSize packed, std::vector<Tiler::Part>& out) {
     Tiler::Part p;
+    if (s.is_depth) {
+        p.row = s.width * s.depth.bpp;
+        p.height = s.height;
+        p.bl = s.depth.bl;
+        p.what = s.depth.layout == DepthLayout::S8Z24 ? Tiler::Part::S8Z24 : s.depth.layout == DepthLayout::Z24S8 ? Tiler::Part::Z24S8 : s.depth.layout == DepthLayout::X8Z24 ? Tiler::Part::X8Z24
+               : s.depth.layout == DepthLayout::ZF32X24S8 ? Tiler::Part::ZF32X24S8 : Tiler::Part::Plain;
+        const u64 px = u64{s.width} * s.height, bytes = DepthAspectBytes(s.format);
+        for (u32 l = 0; l < s.layers.count; ++l) {
+            p.guest = guest + l * s.layers.stride;
+            p.packed = packed + l * px * bytes;
+            p.stencil = static_cast<u32>(StencilOffset(s) + l * px - l * px * bytes);
+            out.push_back(p);
+        }
+        return;
+    }
     p.row = s.width * s.color.bpp;
     p.height = s.height;
     p.bl = s.color.bl;
@@ -734,17 +751,20 @@ std::string SurfaceCache::WriteInPlace(AddressSpace& as, std::vector<CachedSurfa
     std::erase_if(list, [&](CachedSurface* s) {
         // Its pages are not held: nothing would make the processor wait for the card, and it would find the old bytes. Through the host
         // then. (In one piece that only happens with memory that cannot be held at all; whoever uses such waits by himself.)
-        if (s->held.empty() && ++unheld && !s->place) return false;
+        s->refused = nullptr;
+        const auto no = [s](const char* why) { s->refused = why; return false; };
+        if (s->held.empty() && ++unheld && !s->place) return no("its pages are not held");
         if (s->raw) {
             std::vector<GuestMemoryView::Piece> to; // (its memory can be mapped, and taken in, in several pieces)
-            if (s->as != &as || (!s->place && s->pieces.empty()) || !tiler->Buffers(as, s->address, s->bytes, to)) return false;
+            if (s->as != &as || (!s->place && s->pieces.empty())) return no(s->as != &as ? "of another address space" : "nowhere in the game's memory");
+            if (!tiler->Buffers(as, s->address, s->bytes, to)) return no("the card does not reach all of its memory");
             for (const GuestMemoryView::Piece& p : to) copies.push_back({s->mirror.buffer, p.buffer, {s->mirror.offset + p.at, p.offset, p.size}});
             mine.push_back(s);
             return true;
         }
-        if (bytes + PackedBytes(*s) > Tiler::kMost) return false;
+        if (bytes + PackedBytes(*s) > Tiler::kMost) return no("too much at once");
         const u64 at = TileAddress(as, *s);
-        if (!at && (s->as != &as || !Tiled(*s))) return false;
+        if (!at && (s->as != &as || !Tiled(*s))) return no(s->cell.samples() > 1 ? "it has samples" : "its layout");
         const size_t before = parts.size();
         TileParts(*s, at, bytes, parts);
         if (!at) { // in several pieces of the game's memory: its bytes go through a buffer of the card, which takes them in any
@@ -752,7 +772,7 @@ std::string SurfaceCache::WriteInPlace(AddressSpace& as, std::vector<CachedSurfa
             for (size_t k = before; k < parts.size(); ++k) {
                 Tiler::Part& p = parts[k];
                 all += (Tiler::GuestBytes(p) + 255) & ~u64{255};
-                if (near_bytes + all > Tiler::kMost || !tiler->Buffers(as, s->address + p.guest, Tiler::GuestBytes(p), p.pieces)) { parts.resize(before); return false; }
+                if (near_bytes + all > Tiler::kMost || !tiler->Buffers(as, s->address + p.guest, Tiler::GuestBytes(p), p.pieces)) { parts.resize(before); return no("the card does not reach all of its memory"); }
                 p.guest = 0;
             }
             near_bytes += all;
@@ -935,7 +955,7 @@ std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
             if (s->bytes <= kSmall) w.times = std::max(w.times, 3u);
             w.turn = turn_;
         }
-        const std::pair key{std::string(processor_ == 1 ? "the processor, to read " : processor_ == 2 ? "the processor, to write over " : "") + (because_ ? because_ : "something else"), s->buffer ? "a buffer" : s->raw ? "an image" : s->is_depth ? "a depth target" : "a colour target"};
+        const std::pair key{std::string(processor_ == 1 ? "the processor, to read " : processor_ == 2 ? "the processor, to write over " : "") + (because_ ? because_ : "something else") + (s->refused ? std::string(" (") + s->refused + ")" : ""), s->buffer ? "a buffer" : s->raw ? "an image" : s->is_depth ? "a depth target" : "a colour target"};
         if (backs_.size() > 128 && !backs_.count(key)) continue;
         Back& b = backs_[key];
         if (!b.times++) {

@@ -145,6 +145,7 @@ template <typename F> void ForPlaces(const AddressSpace& in, u64 address, u64 si
 struct CachedSurface {
     u64 id = 0;              // never reused
     u64 writes = 0;          // draws and clears so far
+    const char* refused = nullptr; // why the card could not write it back itself, for the log
     u64 written_at = 0;      // SurfaceCache::written_ then: the order in which surfaces were last written
     AddressSpace* as = nullptr;
     AddressSpace::Place place; // of all of it, when that is one piece of guest memory
