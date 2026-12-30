@@ -40,7 +40,7 @@ public:
 
     VkCommandBuffer cmd() { return reinterpret_cast<VkCommandBuffer>(this); }
     void Begin(VkCommandBuffer real); // the commands from here on go to this one, which has completed what it was submitted for
-    struct Submission { VkFence fence = VK_NULL_HANDLE; VkSemaphore wait = VK_NULL_HANDLE; VkPipelineStageFlags stage = 0; VkSemaphore signal = VK_NULL_HANDLE; };
+    struct Submission { VkFence fence; VkSemaphore wait; VkPipelineStageFlags stage; VkSemaphore signal; }; // (copied as bytes; {}: none of them)
     void Submit(const Submission& s, u64 number); // ends it
     bool Submitted(u64 number) const { return submitted_.load(std::memory_order_acquire) >= number; }
     void WaitFor(u64 number);                     // until that submission was handed to the driver (or could not be)

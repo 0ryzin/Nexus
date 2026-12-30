@@ -164,9 +164,9 @@ private:
                     const bool in = r && c && r < last_r && c < last_c;
                     if (luma) {
                         const int v = var >> 6 ? std::min(FloorLog2(var >> 6), 12) : 0, pri = var ? (ypri * (4 + v) + 8) >> 4 : 0;
-                        (fast && in ? inside[0][insides[0]++] : edge[0][edges[0]++]) = {static_cast<u16>(c * 4), static_cast<u16>(r * 4), static_cast<u8>(ypri ? dir : 0), static_cast<u8>(pri)};
+                        (fast && in ? inside[0][insides[0]++] : edge[0][edges[0]++]) = CdefPlace{static_cast<u16>(c * 4), static_cast<u16>(r * 4), static_cast<u8>(ypri ? dir : 0), static_cast<u8>(pri)};
                     }
-                    if (chroma) (fast_chroma && in ? inside[1][insides[1]++] : edge[1][edges[1]++]) = {static_cast<u16>((c * 4) >> sx), static_cast<u16>((r * 4) >> sy), static_cast<u8>(cpri ? Cdef_Uv_Dir[sx][sy][dir] : 0), static_cast<u8>(cpri)};
+                    if (chroma) (fast_chroma && in ? inside[1][insides[1]++] : edge[1][edges[1]++]) = CdefPlace{static_cast<u16>((c * 4) >> sx), static_cast<u16>((r * 4) >> sy), static_cast<u8>(cpri ? Cdef_Uv_Dir[sx][sy][dir] : 0), static_cast<u8>(cpri)};
                 }
             }
             const int damping = h_.cdef_damping + up;
