@@ -59,7 +59,7 @@ struct Capabilities {
     bool fill_mode_non_solid = false, wide_lines = false, large_points = false, clip_distance = false;
     bool fragment_stores_and_atomics = false, vertex_stores_and_atomics = false;
     bool rounds_depth24 = true; // 24-bit depth is kept as such (AMD's own driver offers it on hardware that has none: Lichii)
-    bool gather_nudge = false, wide_lanes = false, direct_images = false; // of shader::StageInterface
+    bool gather_nudge = false, wide_lanes = false, direct_images = false, texture_pool = false; // of shader::StageInterface
     bool robust_buffers = false; // what lies past a bound buffer's end reads as nothing
     bool texture_bc = false, texture_astc_ldr = false, texture_etc2 = false, mirror_clamp_to_edge = false;
     // float controls (Vulkan 1.2)
@@ -183,6 +183,7 @@ public:
     // The driver's pipeline cache: every pipeline is made with it. UsePipelineCache starts from data an
     // earlier run got (false with `why`: another device or driver, or not such data).
     VkPipelineCache pipeline_cache() const { return pipeline_cache_; }
+    VkDescriptorSetLayout texture_pool_layout() const { return texture_pool_layout_; } // set 1 of programs that use the pool (null: caps().texture_pool is off)
     bool UsePipelineCache(const std::vector<u8>& data, std::string& why);
     std::vector<u8> PipelineCacheData() const;
 
@@ -342,6 +343,7 @@ private:
     Pass pass_;
     u64 passes_ = 0;
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout texture_pool_layout_ = VK_NULL_HANDLE;
     bool open_ = false;
     u32 recorded_ = 0;
     u64 batches_ = 0;

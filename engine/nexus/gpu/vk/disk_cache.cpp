@@ -39,6 +39,7 @@ shader::CacheConfig ShaderConfig(const Device& dev) {
     c.gather_nudge = caps.gather_nudge;
     c.wide_lanes = caps.wide_lanes;
     c.direct_images = caps.direct_images;
+    c.texture_pool = caps.texture_pool;
     c.device = caps.device_name + " | " + caps.driver_name + (caps.direct_images ? " | images in place" : ""); // (files made for the other way are no use)
     return c;
 }
@@ -104,12 +105,13 @@ std::string DiskCache::LoadList() {
         if (n[1]) std::memcpy(r.state.data(), &data[at], size_t{n[1]} * 4);
         at += size_t{n[1]} * 4;
         for (u64& k : r.shaders) if (const auto it = shaders_->carried().find(k); it != shaders_->carried().end()) k = it->second; // (its programs were compiled again)
-        // Programs that are in no file any more do not come back under these keys: their pipelines were counted, and never made again.
-        if (shaders_->size() && std::any_of(r.shaders.begin(), r.shaders.end(), [this](u64 k) { return !shaders_->Find(k); })) { ++gone; continue; }
+        // (its programs can be missing: a damaged file, another version. It stays, as they can come back, but it is not told as one that is ready)
+        if (shaders_->size() && std::any_of(r.shaders.begin(), r.shaders.end(), [this](u64 k) { return !shaders_->Find(k); })) ++gone;
         pipelines_->Add(std::move(r));
     }
-    saved_list_ = shaders_->carried().empty() && !gone ? pipelines_->size() : 0;
-    return std::to_string(pipelines_->size()) + " pipelines used before" + (gone ? " (" + std::to_string(gone) + " more of programs that are gone)" : "");
+    saved_list_ = shaders_->carried().empty() ? pipelines_->size() : 0;
+    without_programs_ = gone;
+    return std::to_string(pipelines_->size()) + " pipelines used before" + (gone ? " (" + std::to_string(gone) + " of them of programs that are not there)" : "");
 }
 std::string DiskCache::SaveList() {
     const std::vector<PipelineRecord> all = pipelines_->All();

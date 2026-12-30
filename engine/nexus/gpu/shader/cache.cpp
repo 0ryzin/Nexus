@@ -149,7 +149,7 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
     out.guest = guest;
     const bool compute = stage == SpirvStage::Compute; // compute programs have no header
     const u32 head = compute ? 0u : iface.ampere ? kAmpereHeader : ShaderHeader::kSize; // from a program to its code
-    const auto cfg_of = [&iface](const CodeReader& r, u32 size, const ConstantReader& c) { return iface.ampere ? BuildAmpereCfg(r, size, c) : BuildCfg(r, 8, size, c); };
+    const auto cfg_of = [&iface](const CodeReader& r, u32 size, const ConstantReader& c) { Cfg g = iface.ampere ? BuildAmpereCfg(r, size, c) : BuildCfg(r, 8, size, c); g.texture_pool = iface.texture_pool; return g; };
     if (guest.size() < head + 8) { out.error = "program shorter than its header"; return out; }
     ShaderHeader header;
     if (!compute) {
@@ -235,6 +235,7 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
     ir::Optimize(p, LiveOutputs(p));
     SpirvResult r = EmitSpirv(p, stage, denorm, &iface);
     out.global_hints = r.global_hints;
+    out.uses_pool = p.uses_pool;
     if (!r.error.empty()) { out.error = "SPIR-V: " + r.error; return out; }
     if (std::string e = CheckSpirvStructure(r.words); !e.empty()) { out.error = "SPIR-V structure: " + e; return out; }
     out.spirv = std::move(r.words);
@@ -303,7 +304,7 @@ u64 ShaderCache::Key(const CacheConfig& c, SpirvStage stage, const std::vector<u
     h.U32(c.compiler_version);
     h.U32(static_cast<u32>(c.denorm));
     h.Str(c.device);
-    h.U32(static_cast<u32>(c.gather_nudge) | static_cast<u32>(c.wide_lanes) << 1 | static_cast<u32>(c.direct_images) << 2);
+    h.U32(static_cast<u32>(c.gather_nudge) | static_cast<u32>(c.wide_lanes) << 1 | static_cast<u32>(c.direct_images) << 2 | static_cast<u32>(c.texture_pool) << 3);
     h.U32(static_cast<u32>(stage));
     HashIface(h, iface);
     h.U32(static_cast<u32>(guest.size()));
@@ -439,6 +440,7 @@ std::shared_ptr<const CompiledShader> ShaderCache::Make(SpirvStage stage, const 
     on_device.gather_nudge = config_.gather_nudge;
     on_device.wide_lanes = config_.wide_lanes;
     on_device.direct_images = config_.direct_images;
+    on_device.texture_pool = config_.texture_pool;
     const auto from = std::chrono::steady_clock::now();
     auto compiled = std::make_shared<CompiledShader>(CompileGraphics(stage, guest, on_device, config_.denorm));
     const u64 key = compiled->cache_key = Key(config_, stage, guest, iface);
@@ -600,7 +602,7 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             for (u32 b : e->cbuf_bytes) x.U32(b);
             x.U32(e->input_slots);
             x.U32(u32{e->reads_front_face} | u32{e->writes_layer} << 1 | u32{e->writes_viewport} << 2 | u32{e->uses_vote} << 3 | u32{e->interpolates_at_offset} << 4 | u32{e->reads_vertex_id} << 5 |
-                  u32{e->uses_lanes} << 6 | u32{e->uses_shuffle} << 7 | u32{e->uses_quad} << 8 | u32{e->uses_float64} << 9);
+                  u32{e->uses_lanes} << 6 | u32{e->uses_shuffle} << 7 | u32{e->uses_quad} << 8 | u32{e->uses_float64} << 9 | u32{e->uses_pool} << 10);
             x.U32(static_cast<u32>(e->global_bases.size()));
             for (auto [slot, off] : e->global_bases) { x.U32(slot); x.U32(off); }
             x.U32(static_cast<u32>(e->global_hints.size()));
@@ -723,6 +725,7 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         for (u32& s : e->iface.feedback_stride) s = x.U32();
         e->iface.image_binding = x.U32();
         e->iface.direct_images = config_.direct_images;
+        e->iface.texture_pool = config_.texture_pool;
         const u32 shapes = x.U32();
         if (!x.ok || shapes > 4096) { stopped = "bad entry " + std::to_string(k); break; }
         for (u32 i = 0; i < shapes; ++i) e->iface.image_shape.push_back(x.U32());
@@ -819,6 +822,7 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         e->uses_vote = uses & 8;
         e->uses_lanes = uses & 64;
         e->uses_float64 = uses & 512;
+        e->uses_pool = uses & 1024;
         e->uses_shuffle = uses & 128;
         e->uses_quad = uses & 256;
         e->interpolates_at_offset = uses & 16;

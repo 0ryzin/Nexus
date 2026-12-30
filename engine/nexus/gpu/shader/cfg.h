@@ -60,6 +60,7 @@ struct Cfg {
     std::string error;                // empty when the whole program was resolved
     u32 error_offset = 0;
     u32 instruction_count = 0;
+    bool texture_pool = false;        // StageInterface::texture_pool, for the translation
     int Find(u32 offset) const;       // index of the block starting at offset, or -1
 };
 

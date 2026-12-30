@@ -2129,6 +2129,7 @@ public:
                     value = ~0u;
                     return true;
                 }
+                if (texture_pool && count) { handle = kHandlePool; return true; } // whatever it is, when the program runs
                 offset_ = p_.insts[value].guest_offset;
                 p_.unsupported.push_back({offset_, 0, "a texture handle at " + Hex(offset_) + " that is not made of constant buffer words: " + others[value]});
                 return false;
@@ -2172,9 +2173,18 @@ public:
             return true;
         };
         for (ImageUse& u : p_.images) if (u.handle_value != ~0u) resolve(u.handle_value, u.handle, nullptr);
-        for (TexInfo& t : p_.tex) if (t.handle_value != ~0u && resolve(t.handle_value, t.handle, &t.count)) UseTexture(t);
+        for (TexInfo& t : p_.tex)
+            if (t.handle_value != ~0u && resolve(t.handle_value, t.handle, &t.count)) {
+                if (!t.pool()) { UseTexture(t); continue; }
+                if (t.kind == TexKind::QuerySize) // (the kind of image is that of another use of the same handle)
+                    for (const TexInfo& o : p_.tex) if (o.kind != TexKind::QuerySize && o.pool() && o.handle_value == t.handle_value) { t.dim = o.dim; t.array = o.array; t.shadow = o.shadow; break; }
+                if (t.ms) { offset_ = p_.insts[t.handle_value].guest_offset; Unsupported("a multisampled texture whose handle comes from memory"); continue; }
+                t.handle = kHandlePool | ir::PoolKind(t.dim, t.array, t.shadow);
+                p_.uses_pool = true;
+            }
+        for (TexInfo& t : p_.tex) if (t.pool()) t.handle_value = ~0u;
         for (Inst& in : p_.insts)
-            if (in.op == Opcode::Tex && !p_.tex[in.imm].count && p_.tex[in.imm].select_arg >= 0) {
+            if (in.op == Opcode::Tex && !p_.tex[in.imm].count && !p_.tex[in.imm].pool() && p_.tex[in.imm].select_arg >= 0) {
                 in.nargs = static_cast<u8>(p_.tex[in.imm].select_arg);
                 p_.tex[in.imm].select_arg = -1;
             }
@@ -2225,7 +2235,7 @@ public:
             const Inst& in = p_.insts[k];
             if (in.op != Opcode::Tex) continue;
             TexInfo& t = p_.tex[in.imm];
-            if (t.kind != TexKind::QuerySize) continue;
+            if (t.kind != TexKind::QuerySize || t.pool()) continue;
             auto it = p_.textures.find(t.handle);
             offset_ = in.guest_offset;
             insn_ = Insn{};
@@ -3019,6 +3029,7 @@ public:
     }
 
     void Run(const Cfg& cfg, const CodeReader& read) {
+        texture_pool = cfg.texture_pool;
         for (const shader::Block& b : cfg.blocks) {
             p_.blocks.push_back({});
             block_ = &p_.blocks.back();
@@ -3098,6 +3109,7 @@ protected:
     std::map<u32, u32> rro_; // registers holding an RRO result in this block: 0 .SINCOS, 1 .EX2
     bool rro_read_ok_ = false;
     bool fmz_ = false;
+    bool texture_pool = false;
     std::set<u32> laneid_;     // tessellation evaluation: registers holding the lane id
     std::map<u32, u32> reg_value_; // register -> the constant last written to it in this block (unguarded)
     std::unordered_map<u32, u32> read_value_; // reads of such a register -> the constant

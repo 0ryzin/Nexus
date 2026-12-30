@@ -34,6 +34,7 @@ public:
     using Translator::Translator;
 
     void Run(const Cfg& cfg, const CodeReader& read) {
+        texture_pool = cfg.texture_pool;
         desktop_gobs_ = true;
         using End = shader::Block::End;
         for (const shader::Block& b : cfg.blocks) {

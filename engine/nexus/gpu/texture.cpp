@@ -300,9 +300,11 @@ bool TextureFitsUse(const TextureHeader& h, const shader::ir::TexBinding& use) {
 
 bool ReadTextureDescriptors(const u32* regs, const ConstantBufferBinding* cbufs, const HandleExprs& exprs, AddressSpace& as, u32 handle, TextureDescriptors& out,
                             std::string& why, int sampler_via_header) {
-    auto reg = [regs](u32 m) { return regs[m / 4]; };
     u32 word = 0;
-    if (!ReadHandle(regs, cbufs, exprs, as, handle, word, why)) return false;
+    return ReadHandle(regs, cbufs, exprs, as, handle, word, why) && ReadTextureDescriptorsOf(regs, as, word, out, why, sampler_via_header);
+}
+bool ReadTextureDescriptorsOf(const u32* regs, AddressSpace& as, u32 word, TextureDescriptors& out, std::string& why, int sampler_via_header) {
+    auto reg = [regs](u32 m) { return regs[m / 4]; };
     out.tic_index = word & 0xFFFFF;
     const bool via_header = sampler_via_header < 0 ? (reg(0x1234) & 1) : sampler_via_header != 0; // SET_SAMPLER_BINDING or the QMD
     out.tsc_index = via_header ? out.tic_index : word >> 20;

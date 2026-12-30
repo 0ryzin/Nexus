@@ -138,6 +138,8 @@ struct TexInfo {
     u32 count = 0;
     // QuerySize of an image the program does not sample: answered from this storage image record.
     int image = -1;
+    bool pool() const { return (handle & 0xF0000000u) == kPoolBit; }
+    static constexpr u32 kPoolBit = 0x20000000u; // (kHandlePool)
 };
 inline u32 TexCoords(TexDim d) { return d == TexDim::D1 ? 1 : d == TexDim::D2 ? 2 : 3; }
 // How the program uses one texture handle (the image type it needs).
@@ -145,6 +147,16 @@ struct TexBinding {
     TexDim dim = TexDim::D2;
     bool array = false, shadow = false, ms = false;
 };
+constexpr u32 PoolKind(TexDim d, bool array, bool shadow) { return static_cast<u32>(d) | u32{array} << 2 | u32{shadow} << 3; }
+constexpr TexBinding PoolBinding(u32 kind) { return {static_cast<TexDim>(kind & 3), (kind >> 2 & 1) != 0, (kind >> 3 & 1) != 0, false}; }
+constexpr u32 kPoolSlots = 4096, kPoolEntries = 1u << 14, kPoolKinds = 16, kPoolMisses = 64; // textures, places of the table (two words each), and for each kind the handles that were not there
+constexpr u32 kPoolNone = 0xFFFF; // a slot: the handle names nothing that can be read
+struct PoolPlaces { u32 first, second, miss; }; // where a handle is in the table: one of two places
+constexpr PoolPlaces PoolPlacesOf(u32 handle, u32 kind) {
+    const u32 h = (handle + kind * 0x9E3779B9u) * 0x85EBCA6Bu;
+    return {h >> 18, (h ^ h >> 15) * 0xC2B2AE35u >> 18, kind * kPoolMisses + (h >> 26)};
+}
+constexpr u32 PoolWord(u32 kind, u32 slot) { return 0x80000000u | kind << 16 | slot; } // the second word of a place
 // Program::specials numbers for PIXLD's results (S2R's registers are below 0x100)
 // ---- storage images (SULD, SUST, SUATOM, SURED) ----
 // They are translated to global memory accesses: the texel's address is computed in the program from
@@ -181,6 +193,9 @@ constexpr u32 kHandleInCbuf = 0x80000000u;
 // Handles put together from several constant buffer words (a texture's and a sampler's, by engines that keep them
 // apart): the handle is an index into Program::handle_exprs.
 constexpr u32 kHandleExpr = 0x40000000u;
+// A handle that a program takes from anywhere (a table of materials in memory, by a number that each vertex brings): the texture is
+// one of a pool that the renderer keeps (gpu/vk/texture_pool.h). The kind of image is in the low bits (PoolKind).
+constexpr u32 kHandlePool = 0x20000000u;
 // The same handle used as an image of another kind (with and without a depth comparison, say): a texture of its own to the
 // program, with a number from 1 in these bits; the renderer reads the same word for it.
 constexpr u32 kHandleKind = 0x0F000000u, kHandleKindOne = 0x01000000u;
@@ -315,6 +330,7 @@ struct Program {
     std::vector<ImageUse> images; // one entry for each storage image instruction
     std::set<u32> array_handles;          // textures that are elements of an array: one the program cannot use may never be read
     std::vector<HandleExpr> handle_exprs; // of handles with kHandleExpr
+    bool uses_pool = false;               // a texture's handle has kHandlePool
 
     bool Translated() const { return unsupported.empty(); }
 };

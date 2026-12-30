@@ -4,6 +4,7 @@
 // belong to one version of the compiler, device and driver; anything else, and damaged files, are not
 // used and are replaced. Original NEXUS code.
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -34,6 +35,7 @@ public:
     std::string Load(const std::string& dir, const std::string& name, const std::function<void(u32 done, u32 total)>& progress = {});
     // Writes them if anything was added since; "" or an error. Another thread may call it while the game runs.
     std::string Save();
+    size_t ready() const { const size_t all = pipelines_->size(), gone = without_programs_.load(); return all - std::min(all, gone); } // pipelines kept whose programs are there too
     u64 bytes() const { return bytes_.load(); } // of the files, as last read or written
 
 private:
@@ -47,6 +49,7 @@ private:
     size_t saved_shaders_ = 0, saved_list_ = 0;
     u64 saved_pipelines_ = 0;
     std::atomic<u64> bytes_{0};
+    std::atomic<size_t> without_programs_{0};
     void Measure();
 };
 

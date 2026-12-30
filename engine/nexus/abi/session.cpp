@@ -330,7 +330,7 @@ std::string Session::StatusJson() {
         j.Num("compiled", static_cast<double>(pipelines_.load() - std::min<u64>(pipelines_, prebuilt_)));
         j.Num("programsReused", static_cast<double>(s.loaded));
         j.Num("programsTranslated", static_cast<double>(s.misses));
-        if (saved_) { j.Num("saved", static_cast<double>(saved_->pipelines()->size())); j.Num("savedBytes", static_cast<double>(saved_->bytes())); }
+        if (saved_) { j.Num("saved", static_cast<double>(saved_->ready())); j.Num("savedBytes", static_cast<double>(saved_->bytes())); }
         w.Raw("shaders", j.Done());
     }
     w.Num("volume", volume_.load());

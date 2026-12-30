@@ -54,6 +54,7 @@ enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment
              ModeDenormPreserve = 4459, ModeDenormFlushToZero = 4460, ModeSignedZeroInfNanPreserve = 4461, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScWorkgroup = 4, ScPrivate = 6, ScFunction = 7, ScStorageBuffer = 12,
              DecBlock = 2, DecInvariant = 18, DecArrayStride = 6, DecNoContraction = 42, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35, DecIndex = 32, ScPushConstant = 9 };
 enum : u32 { GlslUMinimum = 38, GlslSin = 13, GlslCos = 14, GlslExp2 = 29, GlslRoundEven = 2, GlslTrunc = 3, GlslFloor = 8, GlslCeil = 9, GlslFindSMsb = 74, GlslFindUMsb = 75, GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80, GlslInterpolateAtCentroid = 76, GlslInterpolateAtOffset = 78, CapInterpolationFunction = 52, CapTransformFeedback = 53, ModeXfb = 11, DecXfbBuffer = 36, DecXfbStride = 37 };
+enum : u32 { DecNonUniform = 5300, CapShaderNonUniform = 5301, CapSampledImageArrayNonUniformIndexing = 5307, OpCopyObject = 83 };
 enum : u32 { CapMeshShading = 5283, ModelTask = 5364, ModelMesh = 5365, ModeOutputPrimitives = 5270, ModeOutputTriangles = 5298, ModeOutputLines = 5269, ScTaskPayload = 5402,
              BuiltInPointIndices = 5294, BuiltInLineIndices = 5295, BuiltInTriangleIndices = 5296, DecPerPrimitive = 5271, OpEmitMeshTasks = 5294, OpSetMeshOutputs = 5295, BuiltInLocalInvocationIndex = 29 };
 constexpr u32 kMostTurns = 1u << 16, kMostTurnsCompute = 1u << 18;
@@ -235,7 +236,7 @@ public:
             break;
         }
         for (const ir::TexInfo& t : p_.tex)
-            if (t.count) { // what the switch over an array of textures gives
+            if (t.count || t.pool()) { // what the switch over an array of textures gives
                 array_tmp_ = m.Id();
                 m.Put(b, OpVariable, {m.Ptr(ScFunction, m.Vec(m.F32(), 4)), array_tmp_, ScFunction});
                 break;
@@ -341,6 +342,7 @@ public:
         }
         m.PutString(h, OpExtension, {}, "SPV_KHR_float_controls", {});
         if (p_.uses_global) m.PutString(h, OpExtension, {}, "SPV_KHR_physical_storage_buffer", {});
+        if (pool_table_) m.PutString(h, OpExtension, {}, "SPV_EXT_descriptor_indexing", {});
         h.insert(h.end(), ext.begin(), ext.end());
         if (viewport_index_layer_) m.PutString(h, OpExtension, {}, "SPV_EXT_shader_viewport_index_layer", {});
         m.PutString(h, OpExtInstImport, {glsl_}, "GLSL.std.450", {});
@@ -506,6 +508,34 @@ public:
             if (b.dim == ir::TexDim::Cube && b.array) caps_.insert(CapSampledCubeArray);
         }
         for (const ir::TexInfo& t : p_.tex) if (t.kind == ir::TexKind::QuerySize || t.kind == ir::TexKind::QueryLod) caps_.insert(CapImageQuery);
+        // The pool (set 1): its images, a variable for each kind that is read; the table from handles to them; where handles are left
+        // that are not in it.
+        for (const ir::TexInfo& t : p_.tex) {
+            if (!t.pool() || tex_var_.count(t.handle)) continue;
+            const ir::TexBinding b = ir::PoolBinding(t.handle & 15);
+            const u32 img = m.Type({OpTypeImage, m.F32(), static_cast<u32>(b.dim), u32{b.shadow}, u32{b.array}, 0, 1, 0}, OpTypeImage);
+            const u32 sampled = m.Type({OpTypeSampledImage, img}, OpTypeSampledImage), array = m.Array(sampled, ir::kPoolSlots), var = m.Id();
+            m.Put(m.decorations, OpDecorate, {var, DecDescriptorSet, 1});
+            m.Put(m.decorations, OpDecorate, {var, DecBinding, 0});
+            m.Put(m.globals, OpVariable, {m.Ptr(ScUniformConstant, array), var, ScUniformConstant});
+            tex_var_[t.handle] = {var, img, sampled, m.F32(), false};
+            caps_.insert(CapShaderNonUniform);
+            caps_.insert(CapSampledImageArrayNonUniformIndexing);
+            if (b.dim == ir::TexDim::D1) caps_.insert(CapSampled1D);
+            if (b.dim == ir::TexDim::Cube && b.array) caps_.insert(CapSampledCubeArray);
+            if (pool_table_) continue;
+            for (u32 k = 0; k < 2; ++k) {
+                const u32 arr = m.RuntimeArray(m.U32()), st = m.Struct({arr}, 0x504F0000 + k), v = m.Id();
+                if (decorated_.insert(arr).second) m.Put(m.decorations, OpDecorate, {arr, DecArrayStride, 4});
+                m.Put(m.decorations, OpDecorate, {st, DecBlock});
+                m.Put(m.decorations, OpMemberDecorate, {st, 0, DecOffset, 0});
+                if (!k) m.Put(m.decorations, OpMemberDecorate, {st, 0, DecNonWritable});
+                m.Put(m.decorations, OpDecorate, {v, DecDescriptorSet, 1});
+                m.Put(m.decorations, OpDecorate, {v, DecBinding, 1 + k});
+                m.Put(m.globals, OpVariable, {m.Ptr(ScStorageBuffer, st), v, ScStorageBuffer});
+                (k ? pool_misses_ : pool_table_) = v;
+            }
+        }
     }
     u32 Vector(u32 scalar, const std::vector<u32>& c) {
         if (c.size() == 1) return c[0];
@@ -563,7 +593,7 @@ public:
     // A texture operation: a vec4 of floats (or, for size queries, of integer bits as floats).
     u32 Texture(const ir::Inst& in) {
         const ir::TexInfo& t = p_.tex.at(in.imm);
-        if (!t.count) return Texture(in, t);
+        if (!t.count && !t.pool()) return Texture(in, t);
         // One of an array: the element whose handle has the value the program read, by a switch, as each may be of
         // another component type. A sample's level is found before it: elements may differ between the pixels of a quad.
         Module& m = m_;
@@ -582,6 +612,7 @@ public:
                     array_grads_.push_back(scale ? Op(OpFMul, ft, {d, scale}) : d);
                 }
         }
+        if (t.pool()) return PoolTexture(with, one, val_.at(in.args[t.select_arg]));
         std::vector<u32> there; // the elements that can be read
         for (u32 k = 0; k < t.count; ++k) if (!iface_.texture_absent.count(t.handle + k)) there.push_back(k);
         const u32 none = m.ConstF(0.0f);
@@ -619,6 +650,49 @@ public:
         array_grads_.clear();
         return Op(OpLoad, v4f, {result});
     }
+    // One of the pool: the handle's place in the table gives its number there. A handle that is not in the table is left behind for the
+    // renderer, which has the texture ready a picture or two later; until then it reads as zeros.
+    u32 PoolTexture(const ir::Inst& in, const ir::TexInfo& t, u32 handle) {
+        Module& m = m_;
+        std::vector<u32>& b = m.body;
+        const u32 ut = m.U32(), bt = m.Bool(), ft = m.F32(), v4f = m.Vec(ft, 4), kind = t.handle & 15, none = m.ConstF(0.0f);
+        const auto word = [&](u32 at) { return Op(OpLoad, ut, {Op(OpAccessChain, m.Ptr(ScStorageBuffer, ut), {pool_table_, m.ConstU(0), at})}); };
+        const u32 h = Op(OpIMul, ut, {Op(OpIAdd, ut, {handle, m.ConstU(kind * 0x9E3779B9u)}), m.ConstU(0x85EBCA6Bu)}); // (PoolPlacesOf)
+        const u32 first = Op(OpShiftRightLogical, ut, {h, m.ConstU(18)});
+        const u32 second = Op(OpShiftRightLogical, ut, {Op(OpIMul, ut, {Op(OpBitwiseXor, ut, {h, Op(OpShiftRightLogical, ut, {h, m.ConstU(15)})}), m.ConstU(0xC2B2AE35u)}), m.ConstU(18)});
+        u32 slot = m.ConstU(kPoolMissing);
+        for (const u32 place : {second, first}) {
+            const u32 at = Op(OpShiftLeftLogical, ut, {place, m.ConstU(1)}), key = word(at), w = word(Op(OpIAdd, ut, {at, m.ConstU(1)}));
+            const u32 is = Op(OpLogicalAnd, bt, {Op(OpIEqual, bt, {key, handle}), Op(OpIEqual, bt, {Op(OpShiftRightLogical, ut, {w, m.ConstU(16)}), m.ConstU(ir::PoolWord(kind, 0) >> 16)})});
+            slot = Op(OpSelect, ut, {is, Op(OpBitwiseAnd, ut, {w, m.ConstU(0xFFFF)}), slot});
+        }
+        const u32 result = array_tmp_, there = m.Id(), not_there = m.Id(), missing = m.Id(), merge = m.Id(), merge2 = m.Id();
+        m.Put(b, OpStore, {result, Op(OpCompositeConstruct, v4f, {none, none, none, none})});
+        const u32 can = Op(OpULessThan, bt, {slot, m.ConstU(ir::kPoolSlots)});
+        m.Put(b, OpSelectionMerge, {merge, 0});
+        m.Put(b, OpBranchConditional, {can, there, not_there});
+        m.Put(b, OpLabel, {there});
+        pool_slot_ = slot;
+        m.Put(b, OpStore, {result, Texture(in, t)});
+        pool_slot_ = 0;
+        m.Put(b, OpBranch, {merge});
+        m.Put(b, OpLabel, {not_there});
+        const u32 unknown = Op(OpIEqual, bt, {slot, m.ConstU(kPoolMissing)});
+        m.Put(b, OpSelectionMerge, {merge2, 0});
+        m.Put(b, OpBranchConditional, {unknown, missing, merge2});
+        m.Put(b, OpLabel, {missing});
+        const u32 at = Op(OpIAdd, ut, {m.ConstU(kind * ir::kPoolMisses), Op(OpShiftRightLogical, ut, {h, m.ConstU(26)})});
+        m.Put(b, OpStore, {Op(OpAccessChain, m.Ptr(ScStorageBuffer, ut), {pool_misses_, m.ConstU(0), at}), handle});
+        m.Put(b, OpBranch, {merge2});
+        m.Put(b, OpLabel, {merge2});
+        m.Put(b, OpBranch, {merge});
+        m.Put(b, OpLabel, {merge});
+        array_grads_.clear();
+        return Op(OpLoad, v4f, {result});
+    }
+    static constexpr u32 kPoolMissing = 0x10000;
+    u32 pool_table_ = 0, pool_misses_ = 0, pool_slot_ = 0; // the last: while one of the pool is read, its number
+    u32 NotUniform(u32 id) { if (pool_slot_) m_.Put(m_.decorations, OpDecorate, {id, DecNonUniform}); return id; }
     u32 array_tmp_ = 0;
     std::vector<u32> array_grads_; // while sampling one of an array: the gradients, in the order of TexInfo::grad_arg
     u32 Texture(const ir::Inst& in, const ir::TexInfo& t) {
@@ -652,11 +726,11 @@ public:
         auto A = [&](int k) { return val_.at(in.args[k]); };
         auto G = [&](u32 k) { return array_grads_.empty() ? A(t.grad_arg + static_cast<int>(k)) : array_grads_[k]; };
         if (!si_t) return BufferFetch(t, in, var, img_t, comp_t, integer);
-        const u32 si = Op(OpLoad, si_t, {var});
+        const u32 si = NotUniform(Op(OpLoad, si_t, {t.pool() ? NotUniform(Op(OpAccessChain, m.Ptr(ScUniformConstant, si_t), {var, NotUniform(Op(OpCopyObject, m.U32(), {pool_slot_}))})) : var}));
         const u32 nc = ir::TexCoords(t.dim);
         const bool frag = stage_ == SpirvStage::Fragment;
         if (t.kind == ir::TexKind::QuerySize) {
-            const u32 img = Op(OpImage, img_t, {si});
+            const u32 img = NotUniform(Op(OpImage, img_t, {si}));
             const u32 n = (t.dim == ir::TexDim::Cube ? 2 : nc) + (t.array ? 1 : 0);
             const u32 size = t.ms ? Op(OpImageQuerySize, m.Vec(it, n), {img}) : Op(OpImageQuerySizeLod, n == 1 ? it : m.Vec(it, n), {img, Op(OpBitcast, it, {A(t.lod_arg)})});
             const u32 levels = t.ms ? m.Const(it, 1) : Op(OpImageQueryLevels, it, {img});
@@ -697,7 +771,7 @@ public:
             std::vector<u32> c;
             for (u32 k = 0; k < nc; ++k) c.push_back(Op(OpBitcast, it, {A(static_cast<int>(k))}));
             if (t.array_arg >= 0) c.push_back(Op(OpBitcast, it, {A(t.array_arg)}));
-            const u32 img = Op(OpImage, img_t, {si});
+            const u32 img = NotUniform(Op(OpImage, img_t, {si}));
             const u32 lod = t.lod_arg >= 0 ? Op(OpBitcast, it, {A(t.lod_arg)}) : m.Const(it, 0);
             if (t.offset_arg >= 0) { // a register offset: added to the coordinates (Vulkan has no Offset on fetches)
                 for (u32 k = 0; k < nc; ++k) {
@@ -720,7 +794,7 @@ public:
         const auto size_at = [&](u32 level) { // the image's size in texels at a level (an int), a float for each coordinate
             caps_.insert(CapImageQuery);
             const u32 n = (t.dim == ir::TexDim::Cube ? 2 : nc) + (t.array ? 1 : 0);
-            const u32 size = Op(OpImageQuerySizeLod, n == 1 ? it : m.Vec(it, n), {Op(OpImage, img_t, {si}), level});
+            const u32 size = Op(OpImageQuerySizeLod, n == 1 ? it : m.Vec(it, n), {NotUniform(Op(OpImage, img_t, {si})), level});
             std::vector<u32> o;
             for (u32 k = 0; k < nc; ++k) o.push_back(Op(OpConvertSToF, ft, {n == 1 ? size : Op(OpCompositeExtract, it, {size, k})}));
             return o;
@@ -752,7 +826,7 @@ public:
                 if (t.lod == ir::TexLod::Bias) lod = Op(OpFAdd, ft, {lod, A(t.lod_arg)});
             }
             if (lod) {
-                const u32 last = Op(OpConvertSToF, ft, {Op(OpISub, it, {Op(OpImageQueryLevels, it, {Op(OpImage, img_t, {si})}), m.Const(it, 1)})});
+                const u32 last = Op(OpConvertSToF, ft, {Op(OpISub, it, {Op(OpImageQueryLevels, it, {NotUniform(Op(OpImage, img_t, {si}))}), m.Const(it, 1)})});
                 level = Op(OpConvertFToS, it, {Ext(GlslNMin, ft, {Ext(GlslNMax, ft, {Op(OpFAdd, ft, {lod, m.ConstF(0.5f)}), m.ConstF(0.0f)}), last})});
             }
             const std::vector<u32> size = size_at(level);

@@ -143,6 +143,9 @@ public:
                     AddressSpace& as, int sampler_via_header = -1, const ReadDescriptors* read = nullptr);
     // Reads the textures from guest memory and creates the images, views and samplers.
     std::string Create(AddressSpace& as, std::map<std::vector<u32>, VkSampler>& samplers);
+    // One texture by itself, of floats (TexturePool): "" or why it cannot be. Each tells what Create made of them.
+    std::string AddPooled(const TextureDescriptors& d, const shader::ir::TexBinding& use, u32 number);
+    template <typename F> void Each(F&& f) const { for (const Tex& t : texs_) f(t.binding, t.view, t.sampler); }
     // Upload commands; the images end in SHADER_READ_ONLY_OPTIMAL for `dst_stages`.
     std::string RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags dst_stages);
     void AddLayoutBindings(std::vector<VkDescriptorSetLayoutBinding>& out) const;
@@ -184,6 +187,7 @@ private:
         Device::Buffer data;      // a texel buffer's bytes, and its view
         VkBufferView buffer_view = VK_NULL_HANDLE;
     };
+    std::string Find(Tex& t, const TextureDescriptors& d, const shader::ir::TexBinding& as_read, shader::AttrType kind, bool rect);
     // The dirty render targets `over` a texture as parts of it: false if one is not exactly some of its
     // levels and layers. For a depth texture the plan's format becomes the target's.
     std::string Plan(const u32 tic[8], const u32 tsc[8], const shader::ir::TexBinding& as_read, shader::AttrType kind, bool rect, KnownTexture& out);

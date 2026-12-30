@@ -65,6 +65,9 @@ struct StageInterface {
     bool wide_lanes = false;
     // The records of storage images (ir::ImageWord) have the device's addresses, not the guest's. Set like gather_nudge.
     bool direct_images = false;
+    // The renderer has a pool of textures (set 1: gpu/vk/texture_pool.h) for handles that are not known before a program runs. Set
+    // like gather_nudge.
+    bool texture_pool = false;
     // Texture handles sampled with coordinates in texels (the header's NORMALIZED_COORDS off, or the sampler's
     // FORCE_UNNORMALIZED_COORDS): the program divides them by the size.
     u32 first_program = 0; // vertex programs A and B run as one: the bytes of A (its header too), which come first

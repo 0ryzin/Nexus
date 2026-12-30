@@ -306,6 +306,69 @@ int main() {
         for (u32 y = 0; y < kH; ++y) for (u32 x = 0; x < kW; ++x) bad += px[y * kW + x] != texels[(y * 8 / kH) * 16 + x * 16 / kW];
         CHECK(!bad, "textured draw%s: %d pixels differ (%08x)", table ? ", its handle in a table" : "", bad, px[0]);
     }
+    // 2a: a texture for each pixel, its handle out of a table in memory by a number that the pixel works out: nothing says before the program
+    // runs which textures it reads (the materials of Ocarina of Time's world). They are there some batches later, and follow what happens
+    // to the table, to a header and to the texels.
+    if (!dev->caps().texture_pool) std::printf("no pool of textures: scene 2a left out\n");
+    else {
+        Rig r(&renderer);
+        r.Setup(colours);
+        std::vector<u32> texels[3];
+        const BlockLinear bl{16 * 4, 8, 1, 0, 0};
+        const auto put = [&](u32 which, u32 add) {
+            texels[which].resize(16 * 8);
+            std::vector<u8> block(bl.size());
+            for (u32 y = 0; y < 8; ++y) for (u32 x = 0; x < 16; ++x) { const u32 v = texels[which][y * 16 + x] = 0x01010101u * (y * 16 + x) ^ (which + 1) * 0x204060u ^ add; std::memcpy(&block[bl.Offset(x * 4, y)], &v, 4); }
+            r.Put(kTexture + which * 0x1000, block.data(), block.size());
+        };
+        for (u32 k = 0; k < 3; ++k) { put(k, 0); r.Put(kTicPool + (3 + k) * 32, tic_tsc::BlockLinear(8, 2, kTexture + k * 0x1000, 16, 8).w, 32); }
+        r.Put(kTscPool + 2 * 32, tic_tsc::Sampler(1, 1, 1).w, 32);
+        r.Inc(0, 0x155C, {u32(kTscPool >> 32), u32(kTscPool), 7});
+        r.Inc(0, 0x1574, {u32(kTicPool >> 32), u32(kTicPool), 7});
+        shader_programs::Header h = PixelHeader();
+        a::Asm ps;
+        ps << a::Ipa(0, 0x84) << a::Ipa(1, 0x88) << a::Fmul(0, a::r(0), a::f(2.0f)) << a::Fmul(1, a::r(1), a::f(2.0f))
+           << a::Fmul(12, a::r(0), a::f(4.0f)) << a::Raw(0x305).F(16, 8, 12).F(32, 8, 12).F(75, 2, 2).F(78, 2, 3).F(84, 2, 2)       // F2I.TRUNC: which quarter
+           << a::Mov(10, a::cb(24, 0x40)) << a::Mov(11, a::cb(24, 0x44))
+           << a::Raw(0x825).F(16, 8, 8).F(24, 8, 12).F(32, 32, 32).F(64, 8, 10).F(73, 1, 0).F(81, 3, 7).F(87, 4, 15) // IMAD.WIDE.U32 r8 = r12 * 32 + r10
+           << a::Raw(0x381).F(16, 8, 2).F(24, 8, 8).F(40, 24, 0x10).F(72, 1, 1).F(73, 3, 4)                         // LDG.E r2 = [r8 + 0x10]
+           << a::Raw(0x361).F(16, 8, 4).F(24, 8, 0).F(32, 8, 2).F(61, 3, 1).F(64, 8, 6).F(72, 4, 0xF).F(81, 3, 7)
+           << a::Mov(0, a::r(4)) << a::Mov(1, a::r(5)) << a::Mov(2, a::r(6)) << a::Mov(3, a::r(7)) << a::Exit();
+        r.Program(kPrograms + 0x1000, &h, ps);
+        int of[4] = {0, 1, 1, -1}; // the texture of each quarter; -1: a handle whose header is empty
+        const auto handles = [&] { for (u32 k = 0; k < 4; ++k) { const u32 handle = (of[k] < 0 ? 7u : 3u + static_cast<u32>(of[k])) | 2u << 20; r.Put(kBuf + k * 32 + 0x10, &handle, 4); } };
+        handles();
+        r.Root(0, 0x40, {u32(kBuf), u32(kBuf >> 32)});
+        const auto shown = [&](const char* what) { // how many draws it takes
+            std::vector<u32> px(kW * kH);
+            for (int turn = 1; turn <= 6; ++turn) {
+                r.Draw();
+                const bool ok = r.Submit(gap);
+                if (turn == 1) CHECK(ok, "a pool of textures, %s: %s", what, gap.c_str());
+                r.Get(kTarget, px.data(), px.size() * 4);
+                int bad = 0;
+                for (u32 y = 0; y < kH; ++y) for (u32 x = 0; x < kW; ++x) { const int t = of[x * 4 / kW]; bad += px[y * kW + x] != (t < 0 ? 0 : texels[t][(y * 8 / kH) * 16 + x * 16 / kW]); }
+                if (!bad) return turn;
+                if (turn == 6) CHECK(false, "a pool of textures, %s: %d pixels differ (%08x %08x %08x %08x)", what, bad, px[0], px[17], px[33], px[50]);
+            }
+            return 0;
+        };
+        CHECK(shown("at first") <= 3, "a pool of textures: too late");
+        const u64 renewed = renderer.texture_pool() ? renderer.texture_pool()->renewed : 0;
+        for (int k = 0; k < 3; ++k) CHECK(shown("again") == 1, "a pool of textures: what was there is not");
+        CHECK(renderer.texture_pool() && renderer.texture_pool()->size() == 3, "a pool of textures: %zu of them", renderer.texture_pool() ? renderer.texture_pool()->size() : 0);
+        std::printf("a pool of textures: looked through %llu times for three draws of what is there\n", (unsigned long long)(renderer.texture_pool()->renewed - renewed));
+        put(1, 0x111111);
+        CHECK(shown("new texels") <= 2, "a pool of textures: new texels come late");
+        of[0] = 2;
+        handles();
+        CHECK(shown("another handle") <= 3, "a pool of textures: another handle comes late");
+        r.Put(kTicPool + 7 * 32, tic_tsc::BlockLinear(8, 2, kTexture, 16, 8).w, 32); // the empty header gets a texture
+        of[3] = 0;
+        r.Put(kBuf + 3 * 32 + 0x10, std::array<u32, 1>{7u | 2u << 20}.data(), 4);
+        CHECK(shown("a header that is filled") <= 3, "a pool of textures: a header that is filled comes late");
+        CHECK(renderer.notices.empty(), "a pool of textures: %s", renderer.notices.empty() ? "" : renderer.notices.back().c_str());
+    }
     // 2b: draws whose programs find a buffer by a pointer that is itself in memory (the materials of Ocarina of Time's world), or by one whose
     // buffer has no known end, with constants written before each: no draw may wait for the one before.
     for (const bool chained : {true, false}) {

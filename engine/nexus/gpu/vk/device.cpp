@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // NEXUS Vulkan device. Original NEXUS code.
 #include "common/work.h"
+#include "gpu/shader/ir.h"
 #include "gpu/vk/device.h"
 
 #include "common/memory_use.h"
@@ -203,6 +204,12 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     VkPhysicalDeviceVulkan12Features want12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     want12.bufferDeviceAddress = c.buffer_device_address = have12.bufferDeviceAddress;
     c.direct_images = c.buffer_device_address && c.int64 && c.vertex_stores_and_atomics && c.fragment_stores_and_atomics && !(std::getenv("NEXUS_VK_MIRRORS") && *std::getenv("NEXUS_VK_MIRRORS") == '0'); // (storage images in the card's memory)
+    // a pool of textures (gpu/vk/texture_pool.h): descriptors that are written while others of the same set are in use
+    c.texture_pool = c.vertex_stores_and_atomics && c.fragment_stores_and_atomics && have12.descriptorIndexing && have12.shaderSampledImageArrayNonUniformIndexing && have12.descriptorBindingPartiallyBound &&
+                     have12.descriptorBindingSampledImageUpdateAfterBind && have12.descriptorBindingUpdateUnusedWhilePending && have12.runtimeDescriptorArray &&
+                     !(std::getenv("NEXUS_VK_POOL") && *std::getenv("NEXUS_VK_POOL") == '0');
+    if (c.texture_pool) want12.descriptorIndexing = want12.shaderSampledImageArrayNonUniformIndexing = want12.descriptorBindingPartiallyBound = want12.descriptorBindingSampledImageUpdateAfterBind =
+        want12.descriptorBindingUpdateUnusedWhilePending = want12.runtimeDescriptorArray = VK_TRUE;
     want12.samplerFilterMinmax = c.filter_minmax = have12.samplerFilterMinmax;
     want12.samplerMirrorClampToEdge = c.mirror_clamp_to_edge = have12.samplerMirrorClampToEdge;
 
@@ -401,6 +408,20 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
         if (r != VK_SUCCESS) { why = std::string("vkCreateFence: ") + ResultName(r); return nullptr; }
     }
     if (!d->UsePipelineCache({}, why)) return nullptr;
+    if (d->caps_.texture_pool) { // (what is in it: gpu/vk/texture_pool.h)
+        constexpr VkShaderStageFlags all = VK_SHADER_STAGE_ALL;
+        const VkDescriptorSetLayoutBinding b[3] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, shader::ir::kPoolSlots, all, nullptr}, {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, all, nullptr}, {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, all, nullptr}};
+        const VkDescriptorBindingFlags flags[3] = {VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT, 0, 0};
+        VkDescriptorSetLayoutBindingFlagsCreateInfo fi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
+        fi.bindingCount = 3;
+        fi.pBindingFlags = flags;
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        li.pNext = &fi;
+        li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+        li.bindingCount = 3;
+        li.pBindings = b;
+        if (f.vkCreateDescriptorSetLayout(d->device_, &li, nullptr, &d->texture_pool_layout_)) { d->texture_pool_layout_ = VK_NULL_HANDLE; d->caps_.texture_pool = false; }
+    }
     return d;
 }
 
@@ -422,6 +443,7 @@ Device::~Device() {
         kept_.clear();
         EndLate(true);
         for (auto* list : {&set_pools_.used, &set_pools_.free}) for (VkDescriptorPool p : *list) f_.vkDestroyDescriptorPool(device_, p, nullptr);
+        if (texture_pool_layout_) f_.vkDestroyDescriptorSetLayout(device_, texture_pool_layout_, nullptr);
         if (pipeline_cache_) f_.vkDestroyPipelineCache(device_, pipeline_cache_, nullptr);
         if (times_) f_.vkDestroyQueryPool(device_, times_, nullptr);
         for (Slot& s : slots_) if (s.fence) f_.vkDestroyFence(device_, s.fence, nullptr);

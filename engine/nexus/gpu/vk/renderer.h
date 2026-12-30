@@ -32,6 +32,7 @@
 #include "gpu/vk/pipelines.h"
 #include "gpu/vk/stream_cache.h"
 #include "gpu/vk/textures.h"
+#include "gpu/vk/texture_pool.h"
 #include "gpu/vk/tiler.h"
 #include "gpu/vk/scene_log.h"
 
@@ -58,6 +59,7 @@ public:
     bool Blit(const BlitCall& blit, AddressSpace& as, std::string& why) override;
     bool CopyBytes(u64 from, u64 to, u64 size, AddressSpace& as) override;
     u64 byte_copies() const { return byte_copies_; }
+    const TexturePool* texture_pool() const { return pool_.get(); }
     bool LatestPicture(AddressSpace& as, BlitSurface& b, u64 other_than) override { return surfaces_.Latest(as, b, other_than); }
     u64 blits() const { return blits_; }
     std::string Dispatch(const ComputeCall& call, AddressSpace& as) override;
@@ -123,6 +125,7 @@ private:
     bool FlushBatch(std::string& why);
     // Before programs reach guest memory in place: render targets there are written back. After: what they
     // may have written is noted.
+    std::string PreparePool(AddressSpace& as, const u32* regs, int sampler_via_header);
     std::string BeforeInPlace(const GlobalWindows& gw, AddressSpace& as);
     void AfterInPlace(const GlobalWindows& gw, const AddressSpace& as);
     bool batch_in_place_ = false; // recorded work that is not done uses guest memory in place (global memory)
@@ -227,6 +230,7 @@ private:
     Pipelines pipelines_;
     void TrimSamplers();
     std::map<std::vector<u32>, VkSampler> samplers_; // by TSC words and image type
+    std::unique_ptr<TexturePool> pool_; // made when a program needs it
     static std::vector<u32> TargetsOf(const SurfaceSet& s); // GraphicsState::targets
     int face_pass_ = 0; // a draw whose two sides are filled in different ways: 1 its front faces, 2 its back faces
     std::chrono::steady_clock::time_point budget_looked_{};

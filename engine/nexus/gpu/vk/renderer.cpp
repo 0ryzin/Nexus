@@ -444,6 +444,11 @@ bool VulkanRenderer::FindFrame(const GuestMemory& memory, u64 address, GuestFram
     return true;
 }
 
+// The pool of textures, for an operation whose programs take handles from anywhere.
+std::string VulkanRenderer::PreparePool(AddressSpace& as, const u32* regs, int sampler_via_header) {
+    if (!pool_) pool_ = std::make_unique<TexturePool>(dev_, textures_, surfaces_);
+    return pool_->Prepare(as, regs, sampler_via_header, samplers_, [this](const u32* tic, const shader::ir::TexBinding& use) { return TextureProblem(tic, use); });
+}
 std::string VulkanRenderer::BeforeInPlace(const GlobalWindows& gw, AddressSpace& as) {
     if (gw.reach_all()) {
         const SurfaceCache::Because why_now(surfaces_, "a program that can reach anything");
@@ -915,6 +920,7 @@ void VulkanRenderer::Destroyed(AddressSpace& as) {
     surfaces_.Flush(as); // pages that are still held get their bytes; what was not synchronised is lost
     counters_.Forget(as);
     surfaces_.Forget(as.id());
+    if (pool_) pool_->Forget();
     textures_.Forget(as.id());
     streams_.Forget(as.id());
     observed_.erase(&as);
@@ -923,6 +929,7 @@ void VulkanRenderer::Destroyed(AddressSpace& as) {
 VulkanRenderer::~VulkanRenderer() {
     std::string why;
     dev_.Flush(why); // recorded work finishes before the pipelines and caches go
+    pool_.reset();
     textures_.Clear();
     streams_.Clear();
     for (AddressSpace* as : observed_) { surfaces_.Flush(*as); as->SetAccessObserver(nullptr); }
@@ -1806,6 +1813,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         std::memcpy(index_buffer.map, indices.data(), indices.size());
     }
     reading_ = "textures";
+    bool pooled = false;
+    for (u32 j : slots) pooled |= d.stages[j].shader->uses_pool;
+    if (pooled) if (std::string e = PreparePool(as, d.regs, -1); !e.empty()) return fail(e);
     if (std::string e = texset.Create(as, samplers_); !e.empty()) return fail(e);
     notices.insert(notices.end(), texset.notices.begin(), texset.notices.end());
     reading_ = "constants";
@@ -1941,6 +1951,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         if ((any_area || feedback_on) && draw_count) {
             f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe.pipeline);
             f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe.layout, 0, 1, &set, 0, nullptr);
+            if (pooled) { const VkDescriptorSet pool = pool_->set(); f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe.layout, 1, 1, &pool, 0, nullptr); }
             for (u32 s = 0; s < 16; ++s)
                 if (streams[s].used) {
                     const VkDeviceSize at = streams[s].offset + (streams[s].kept ? 0 : vertices.offset);
@@ -2507,6 +2518,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     if (std::string e = gw.Create(as); !e.empty()) return fail(e);
     if (gw.in_place() && !view_.left_out.empty()) notices.push_back(view_.left_out);
     if (!sh.global_hints.empty()) FillHints(sh, gw, images.words);
+    if (sh.uses_pool) if (std::string e = PreparePool(as, c.regs, c.sampler_via_header ? 1 : 0); !e.empty()) return fail(e);
     if (std::string e = texset.Create(as, samplers_); !e.empty()) return fail(e);
     notices.insert(notices.end(), texset.notices.begin(), texset.notices.end());
     VkDescriptorSet set;
@@ -2542,6 +2554,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
         if (std::string e = texset.RecordUpload(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT); !e.empty()) { record_error = e; return; }
         f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
         f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &set, 0, nullptr);
+        if (sh.uses_pool) { const VkDescriptorSet pool = pool_->set(); f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 1, 1, &pool, 0, nullptr); }
         dev_.Mark(cmd, {true, {c.program_address, 0}, {c.grid[0], c.grid[1], c.grid[2]}, c.shader->cache_key});
         for (const DispatchPart& d : parts) {
             if (parts.size() == 1) f.vkCmdDispatch(cmd, d.count[0], d.count[1], d.count[2]);

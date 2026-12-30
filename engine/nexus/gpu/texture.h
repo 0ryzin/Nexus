@@ -146,6 +146,8 @@ u32 SampledType(const TextureHeader& h);
 // Whether a texture is of the kind the program reads (its dimensions, layers, samples and depth comparison).
 bool TextureFitsUse(const TextureHeader& h, const shader::ir::TexBinding& use);
 using HandleExprs = std::vector<shader::ir::HandleExpr>; // the compiled program's (CompiledShader::handle_exprs)
+// The same for the handle itself.
+bool ReadTextureDescriptorsOf(const u32* regs, AddressSpace& as, u32 word, TextureDescriptors& out, std::string& why, int sampler_via_header = -1);
 bool ReadTextureDescriptors(const u32* regs, const ConstantBufferBinding* stage_cbufs, const HandleExprs& exprs, AddressSpace& as, u32 handle,
                             TextureDescriptors& out, std::string& why, int sampler_via_header = -1);
 

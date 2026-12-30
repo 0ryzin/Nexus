@@ -156,8 +156,10 @@ std::string Pipelines::Make(const GraphicsState* s, const std::vector<ShaderPtr>
     sl.pBindings = lb.data();
     if (VkResult r = f.vkCreateDescriptorSetLayout(device, &sl, nullptr, &p.set_layout); r) return fail("vkCreateDescriptorSetLayout", r);
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    pl.setLayoutCount = 1;
-    pl.pSetLayouts = &p.set_layout;
+    const VkDescriptorSetLayout sets[2] = {p.set_layout, dev_.texture_pool_layout()};
+    pl.setLayoutCount = std::any_of(shaders.begin(), shaders.end(), [](const ShaderPtr& sh) { return sh->uses_pool; }) ? 2 : 1;
+    if (pl.setLayoutCount == 2 && !sets[1]) return end("a program that uses the pool of textures, which this device has not");
+    pl.pSetLayouts = sets;
     const VkPushConstantRange vertex_id{VK_SHADER_STAGE_VERTEX_BIT, 0, 4};
     if (s) { pl.pushConstantRangeCount = 1; pl.pPushConstantRanges = &vertex_id; }
     if (VkResult r = f.vkCreatePipelineLayout(device, &pl, nullptr, &p.layout); r) return fail("vkCreatePipelineLayout", r);

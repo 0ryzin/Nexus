@@ -79,6 +79,33 @@ std::string TextureSet::Plan(const u32 tic[8], const u32 tsc[8], const shader::i
     return {};
 }
 
+// What a texture's descriptors come to, when it is read so.
+std::string TextureSet::Find(Tex& t, const TextureDescriptors& d, const shader::ir::TexBinding& as_read, shader::AttrType kind, bool rect) {
+    TextureCache::KnownKey key{};
+    if (cache_) { // the same descriptors, read in the same way, were planned before
+        std::copy(d.tic, d.tic + 8, key.begin());
+        std::copy(d.tsc, d.tsc + 8, key.begin() + 8);
+        key[16] = static_cast<u32>(as_read.dim) | u32{as_read.array} << 4 | u32{as_read.shadow} << 5 | u32{as_read.ms} << 6 | u32{rect} << 7 | static_cast<u32>(kind) << 8;
+        key[17] = static_cast<u32>(as_id_);
+        t.known = cache_->Known(key);
+    }
+    if (!t.known) {
+        auto made = std::make_shared<KnownTexture>();
+        if (std::string e = Plan(d.tic, d.tsc, as_read, kind, rect, *made); !e.empty())
+            return e;
+        t.known = made;
+        if (cache_) cache_->Know(key, std::move(made));
+    }
+    return {};
+}
+std::string TextureSet::AddPooled(const TextureDescriptors& d, const shader::ir::TexBinding& use, u32 number) {
+    Tex t;
+    t.binding = number;
+    if (std::string e = Find(t, d, use, shader::AttrType::Float, false); !e.empty()) return e;
+    texs_.push_back(std::move(t));
+    return {};
+}
+
 std::string TextureSet::Add(const shader::CompiledShader& sh, VkShaderStageFlagBits stage, const u32* regs, const ConstantBufferBinding* cbufs,
                             AddressSpace& as, int sampler_via_header, const ReadDescriptors* read) {
     texs_.reserve(texs_.size() + sh.textures.size());
@@ -101,21 +128,8 @@ std::string TextureSet::Add(const shader::CompiledShader& sh, VkShaderStageFlagB
         Tex t;
         t.binding = sh.iface.texture_binding_base + r;
         t.stage = stage;
-        TextureCache::KnownKey key{};
-        if (cache_) { // the same descriptors, read in the same way, were planned before
-            std::copy(desc->tic, desc->tic + 8, key.begin());
-            std::copy(desc->tsc, desc->tsc + 8, key.begin() + 8);
-            key[16] = static_cast<u32>(as_read.dim) | u32{as_read.array} << 4 | u32{as_read.shadow} << 5 | u32{as_read.ms} << 6 | u32{rect} << 7 | static_cast<u32>(kind) << 8;
-            key[17] = static_cast<u32>(as_id_);
-            t.known = cache_->Known(key);
-        }
-        if (!t.known) {
-            auto made = std::make_shared<KnownTexture>();
-            if (std::string e = Plan(desc->tic, desc->tsc, as_read, kind, rect, *made); !e.empty())
-                return e.starts_with("texture ") || e.starts_with("sampler ") ? e.substr(0, 8) + std::to_string(e[0] == 't' ? desc->tic_index : desc->tsc_index) + " (handle " + std::to_string(handle) + "): " + e.substr(8) : e;
-            t.known = made;
-            if (cache_) cache_->Know(key, std::move(made));
-        }
+        if (std::string e = Find(t, *desc, as_read, kind, rect); !e.empty())
+            return e.starts_with("texture ") || e.starts_with("sampler ") ? e.substr(0, 8) + std::to_string(e[0] == 't' ? desc->tic_index : desc->tsc_index) + " (handle " + std::to_string(handle) + "): " + e.substr(8) : e;
         notices.insert(notices.end(), t.known->notices.begin(), t.known->notices.end());
         texs_.push_back(std::move(t));
     }

@@ -64,6 +64,7 @@ struct CompiledShader {
     std::vector<std::pair<u32, u32>> global_bases;
     std::set<u32> array_handles;               // Program::array_handles
     std::vector<ir::HandleExpr> handle_exprs; // of texture and image handles with ir::kHandleExpr
+    bool uses_pool = false;                    // textures of the renderer's pool (set 1)
     std::array<u32, kVaryingWords> generic_inputs{}, generic_outputs{}; // components read and written (StageInterface::missing_inputs)
     std::vector<u32> global_images;  // the image uses whose memory is accessed
     std::vector<std::pair<u32, u32>> global_hints; // SpirvResult::global_hints
@@ -89,7 +90,7 @@ void NoteFlatInputs(CompiledShader& ps);
 struct CacheConfig {
     u32 compiler_version = kShaderCompilerVersion;
     DenormMode denorm = DenormMode::Preserve;
-    bool gather_nudge = false, wide_lanes = false, direct_images = false; // of StageInterface
+    bool gather_nudge = false, wide_lanes = false, direct_images = false, texture_pool = false; // of StageInterface
     std::string device; // e.g. "llvmpipe (LLVM 22.1.2) driver 0x6802004"
 };
 
