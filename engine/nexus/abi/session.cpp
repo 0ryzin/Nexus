@@ -1004,7 +1004,14 @@ void Session::Run() {
             if (stop_) break;
             std::string shown_error;
             { std::lock_guard<std::mutex> l(m_); shown_error = present_error; }
-            if (!shown_error.empty()) return Fail("present", shown_error);
+            if (!shown_error.empty()) { // a window that is going away takes no pictures: its message may come after the error
+                for (int i = 0; i < 50 && !stop_; ++i) {
+                    if (!window_->Poll()) stop_ = true;
+                    else std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                if (stop_) break;
+                return Fail("present", shown_error);
+            }
             if (r.kind == kernel::RunResult::AllExited) {
                 next = rt.next_program();
                 opt.homebrew_arguments.clear();
