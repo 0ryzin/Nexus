@@ -1274,6 +1274,8 @@ guard is now 20 thousand million with a host thread per core; the test's time li
   message that the window is gone. `abi/session.cpp` reads the window's messages for up to 250 ms first. Checked by holding that message back: 3 of 3 runs failed without the change, none of 3 with it.
 - **Open: NEXUS's Windows window test lost its connection to NEXUS once** (30 Dec 2026, `ea21668`, "The game inside NEXUS's Windows window", between the window's first appearance and the game's start). Not explained. The same engine code passed the
   17 runs after it, and Quake's job in the same kind of window. The test now tells NEXUS's exit code, its crash files and the place in the library (`native_window.py` `ended`, symbols in `nexus-window.yml`), and runs twice each time.
+  **Told once more on 30 Dec, 07:59 (`b748144`): NEXUS had not stopped.** The connection of one request of the test (POST /api/library/scan) was reset; the process ran on and its log went on; the rerun passed. Why Windows resets it is not
+  known yet (the handler does not read the request's body: looked at next).
 - **What test build 30 showed** (30 Dec 2026, 02:49), and what was changed for test build 31. None of it has been tried with the games since.
   *Ocarina of Time:* the menu at 39 to 48, at times 4 to 12; **loading a save froze the whole PC.** **Cause:** one program writes through a pointer whose origin NEXUS does not know; for it all of the game's memory (6.8 GB) was imported for the
   graphics card within about 10 s, and imported memory cannot be paged out: Windows had nothing left. **Fix:** `gpu/vk/global_memory.*` has a budget (a fifth of the computer's memory, 1 to 6 GiB, less when little is free), gives back what was used
