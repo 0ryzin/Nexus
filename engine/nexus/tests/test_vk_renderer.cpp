@@ -1912,6 +1912,136 @@ int main(int argc, char** argv) {
                     ms(t0, t1) / 50, ms(t1, t2) / 20, (unsigned long long)(renderer.draws() - d0), px);
     }
 
+    { // 21a2: draws whose counts a program of the graphics card has just written, as the last parameters of a macro: not read here
+        // (Maxwell3D::TakeFromCard), and the same picture as with the counts in the commands
+        using shader_programs::Ldc;
+        using shader_programs::Top;
+        auto R = [](u32 top, u32 rd, u32 ra, u32 rb) { return Top(top) | rd | (u64{ra} << 8) | (u64{rb} << 20) | (u64{7} << 16); };
+        auto mem = [](u32 top, u32 r, u32 ra) { return Top(top) | r | (u64{ra} << 8) | (u64{7} << 16) | (u64{1} << 45); };
+        shader_asm::Asm a; // word n of c0[0x10] = word n of c0[0]; n = tid.x
+        a.Emit(Top(0xf0c8) | 0 | (u64{0x21} << 20) | (u64{7} << 16));
+        a.Emit(R(0x5c18, 2, 0, 0xFF) | (u64{2} << 39));
+        a.Emit(Ldc(4, 0, 0)); a.Emit(Ldc(5, 0, 4)); a.Emit(Ldc(6, 0, 0x10)); a.Emit(Ldc(7, 0, 0x14));
+        a.Emit(R(0x5c10, 4, 4, 2)); a.Emit(R(0x5c10, 6, 6, 2));
+        a.Emit(mem(0xeed4, 9, 4));
+        a.Emit(mem(0xeedc, 9, 6));
+        a.Exit();
+        const auto words = a.Finish();
+        // a vertex program: position from attribute 0, output vertex id + 16 instance id + 256 c0[0x10] + 4096 c0[0x14]
+        shader_programs::Header h;
+        h.Set(0, 5, 1); h.Set(5, 5, 3); h.Set(10, 4, 1);
+        h.Set(192, 4, 0xF); h.Set(432, 4, 0xF); h.Set(428, 4, 0xF);
+        h.Set(336 + 14, 1, 1); h.Set(336 + 15, 1, 1);
+        shader_asm::Asm v;
+        v.Emit(shader_programs::Ald(0, 0x80, 4));
+        v.Emit(shader_programs::Ald(4, 0x2FC, 1));
+        v.Emit(shader_programs::Ald(8, 0x2F8, 1));
+        v.Emit(Ldc(9, 0, 0x10)); v.Emit(Ldc(10, 0, 0x14));
+        v.Emit(R(0x5c18, 4, 8, 4) | (u64{4} << 39)); v.Emit(R(0x5c18, 4, 9, 4) | (u64{8} << 39)); v.Emit(R(0x5c18, 4, 10, 4) | (u64{12} << 39));
+        for (u32 c = 1; c < 4; ++c) v.Mov32i(4 + c, 0);
+        v.Emit(shader_programs::Ast(0, 0x70, 4));
+        v.Emit(shader_programs::Ast(4, 0x80, 4));
+        v.Exit();
+        const auto vs = shader_programs::Bytes(h, v), ps = shader_programs::PixelFlat();
+        constexpr u64 kFrom = kGpu + 0x20000, kCounts = kGpu + 0x30000, kQmd = kGpu + 0xF9000, kDrawCb = kGpu + 0xC4000;
+        auto mi = [](u32 op, u32 mode, u32 rd, u32 ra, u32 imm, bool exit = false) { return op | (mode << 4) | (exit ? 0x80 : 0) | (rd << 8) | (ra << 11) | ((imm & 0x3FFFF) << 14); };
+        const u32 step = 1u << 12;
+        for (const u32 kind : {0u, 1u, 2u, 3u}) {
+            const bool indexed = kind & 1, from_base = kind & 2;
+            // the macro: topology, count, instances, first, (base vertex,) base instance
+            std::vector<u32> m;
+            for (u32 r = 2; r <= (indexed ? 6u : 5u); ++r) m.push_back(mi(1, 0, r, 0, 0));
+            const u32 bv = 5, bi = indexed ? 6 : 5;
+            if (indexed) { m.push_back(mi(1, 2, 0, 0, 0x1434 / 4)); m.push_back(mi(1, 4, 0, bv, 0)); }
+            if (from_base) { m.push_back(mi(1, 2, 0, 0, 0x1118 / 4)); m.push_back(mi(1, 4, 0, indexed ? bv : 4, 0)); }
+            m.push_back(mi(1, 2, 0, 0, 0x1438 / 4)); m.push_back(mi(1, 4, 0, bi, 0));
+            m.push_back(mi(1, 2, 0, 0, 0x238C / 4 | step)); m.push_back(mi(1, 4, 0, 0, 0x10));
+            m.push_back(mi(1, 4, 0, indexed ? bv : from_base ? 4 : 0, 0)); m.push_back(mi(1, 4, 0, bi, 0));
+            m.push_back(mi(1, 2, 0, 0, (indexed ? 0x17DC : 0xD74) / 4)); m.push_back(mi(1, 4, 0, 4, 0));
+            const u32 top = u32(m.size());
+            m.push_back(mi(1, 2, 0, 0, 0x1618 / 4)); m.push_back(mi(1, 4, 0, 1, 0));
+            m.push_back(mi(1, 2, 0, 0, (indexed ? 0x17E0 : 0xD78) / 4)); m.push_back(mi(1, 4, 0, 2, 0));
+            m.push_back(mi(1, 2, 0, 0, 0x1614 / 4)); m.push_back(mi(1, 4, 0, 0, 0));
+            m.push_back(mi(1, 1, 7, 0, 1));
+            m.push_back(3u | (1u << 4) | (1u << 8) | (7u << 14) | (1u << 22) | (26u << 27)); // r1 = 1 << 26: the next instance (of points)
+            m.push_back(mi(1, 1, 3, 3, u32(-1)));
+            m.push_back(7u | (1u << 4) | (3u << 11) | ((u32(int(top) - int(m.size())) & 0x3FFFF) << 14)); // branz r3
+            m.push_back(0x11);                                                                             // (its delay slot)
+            m.push_back(mi(1, 2, 0, 0, 0x1438 / 4, true)); m.push_back(mi(1, 4, 0, 0, 0));
+            std::array<std::vector<u32>, 2> seen;
+            for (const bool card : {false, true}) {
+                Rig r(&renderer);
+                r.Setup(colours, 1.0f);
+                r.Put(kRegion, vs.data(), vs.size());
+                r.Put(kRegion + 0x400, ps.data(), ps.size());
+                r.Put(kRegion + 0x800, words.data(), words.size() * 8);
+                r.Target(0xE4, true, kW * 4);
+                r.Inc(0x1518, {Fb(1.0f)});
+                std::vector<float> at; // stream 0: a vertex's x; stream 1: an instance's y (added by the attribute's place: x from 0, y from 1)
+                for (u32 i = 0; i < 12; ++i) for (float c : {(8.0f * i + 4.5f) / (kW / 2.0f) - 1.0f, (4.0f * (i % 8) + 2.5f) / (kH / 2.0f) - 1.0f, 0.5f, 1.0f, 0.f, 0.f, 0.f, 0.f}) at.push_back(c);
+                r.Put(kVerts, at.data(), at.size() * 4);
+                r.Inc(0x1F00, {u32((kVerts + at.size() * 4 - 1) >> 32), u32(kVerts + at.size() * 4 - 1)});
+                const bool by_instance = !indexed; // (the array's points are placed by their instance)
+                if (by_instance) { r.Inc(0x1880, {1}); r.Inc(0x1C0C, {1}); }
+                const u32 idx[8] = {7, 7, 7, 2, 0, 1, 7, 7};
+                r.Put(kIndices, idx, sizeof idx);
+                r.Inc(0x17C8, {u32(kIndices >> 32), u32(kIndices), u32((kIndices + 31) >> 32), u32(kIndices + 31), 2, 0});
+                r.Inc(0x2380, {0x100, u32(kDrawCb >> 32), u32(kDrawCb)});
+                r.Inc(0x2410 + 0 * 32, {1u | (0u << 4)});
+                r.Inc(0x114, {0});
+                for (u32 w : m) r.Inc(0x118, {w});
+                r.Inc(0x11C, {3});
+                r.Inc(0x120, {0});
+                std::vector<u32> fill(kW * kH, 0xEEEEEEEE);
+                r.Put(kTarget, fill.data(), fill.size() * 4);
+                std::vector<u32> counts = indexed ? std::vector<u32>{3, 2, 3, 1, 1} : std::vector<u32>{2, 3, 1, 2};
+                const u64 waits = renderer.waits().read, taken = renderer.counts_on_card;
+                if (!card) {
+                    r.W((5u << 29) | (u32(1 + counts.size()) << 16) | ((0x3800 + 3 * 8) / 4));
+                    r.W(0);
+                    for (u32 w : counts) r.W(w);
+                } else {
+                    r.Put(kFrom, counts.data(), counts.size() * 4);
+                    r.IncSub(1, 0x000, {0xB1C0});
+                    r.IncSub(1, 0x1608, {u32(kRegion >> 32), u32(kRegion)});
+                    const u32 c[9] = {u32(kFrom), u32(kFrom >> 32), 0x1000, 0, u32(kCounts), u32(kCounts >> 32), 0x10000, 0, 0};
+                    r.Put(kQmd + 0x100, c, sizeof c);
+                    u32 qmd[64] = {};
+                    auto set = [&qmd](u32 hi, u32 lo, u32 v) { for (u32 b = lo; b <= hi; ++b) { const u32 bit = (v >> (b - lo)) & 1u; qmd[b / 32] = (qmd[b / 32] & ~(1u << (b % 32))) | (bit << (b % 32)); } };
+                    set(583, 580, 1); set(579, 576, 7); set(287, 256, 0x800);
+                    set(415, 384, 1); set(431, 416, 1); set(447, 432, 1); set(607, 592, 64); set(623, 608, 1); set(639, 624, 1);
+                    set(640, 640, 1); set(959, 928, u32(kQmd + 0x100)); set(967, 960, u32((kQmd + 0x100) >> 32)); set(991, 975, 0x100);
+                    r.Put(kQmd, qmd, sizeof qmd);
+                    r.IncSub(1, 0x02B4, {u32(kQmd >> 8)});
+                    r.IncSub(1, 0x02BC, {3});
+                    // the macro's first parameter in the commands, the rest from where the program puts them
+                    r.W((5u << 29) | (u32(1 + counts.size()) << 16) | ((0x3800 + 3 * 8) / 4));
+                    r.W(0);
+                    std::vector<GpfifoEntry> v;
+                    auto part = [&](u64 address, u64 n) { GpfifoEntry e; e.raw = (address & 0xFFFFFFFC) | (((address >> 32) & 0xFF) << 32) | (n << 42); v.push_back(e); };
+                    part(r.pb_start, (r.pb - r.pb_start) / 4);
+                    part(kCounts, counts.size());
+                    r.pb_start = r.pb;
+                    gap.clear();
+                    CHECK(r.gpu.Submit(r.ch, v, false, gap) && r.gpu.Run(gap) && gap.empty(), "counts on the card: %s", gap.c_str());
+                }
+                if (!card) CHECK(r.Submit(gap), "counts in the commands: %s", gap.c_str());
+                const u64 waited = renderer.waits().read - waits;
+                if (card && dev->caps().indirect && dev->caps().host_import && dev->caps().direct_images && !Rig::Swapped()) {
+                    CHECK(renderer.counts_on_card == taken + 1, "counts on the card: read here");
+                    CHECK(!waited, "counts on the card: %llu waits", (unsigned long long)waited);
+                }
+                seen[card].resize(kW * kH);
+                r.Get(kTarget, seen[card].data(), kW * kH * 4);
+            }
+            int drawn = 0, bad = 0;
+            for (u32 k = 0; k < kW * kH; ++k) { drawn += seen[0][k] != 0xEEEEEEEE; bad += seen[0][k] != seen[1][k]; }
+            CHECK(drawn == 3, "counts in the commands%s: %d points", indexed ? ", indexed" : "", drawn);
+            CHECK(!bad, "counts on the card%s: %d other points", indexed ? ", indexed" : "", bad);
+            if (std::getenv("NEXUS_TEST_SHOW")) for (u32 c = 0; c < 2; ++c) for (u32 k = 0; k < kW * kH; ++k) if (seen[c][k] != 0xEEEEEEEE) std::printf("%u: %u,%u = %x\n", c, k % kW, k / kW, seen[c][k]);
+        }
+    }
+
     { // 21b: buffers that programs reach by pointers with sizes: large ones are kept in the graphics card's memory (VulkanRenderer::
       // ChooseBuffers), small ones and unknown ones are used in place. Random launches over parts of three buffers, writes by the
       // processor and by the copy engine between them, everything compared with what a plain model says.

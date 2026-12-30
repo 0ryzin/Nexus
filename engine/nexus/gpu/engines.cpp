@@ -769,6 +769,16 @@ private:
     // SET_PIPELINE_PROGRAM(j): the 80-byte header, then the code), compiles them through the
     // shader cache and hands the draw to the renderer.
     Exec Draw(u32 topology, u32 first, u32 count, Ctx& c, u32 index_size, const std::vector<u32>* inline_indices, u32 instance, u32 instances) {
+        if (trying_) {
+            trying_->draws.push_back({topology, first, count, index_size, instance, instances, regs_[0x1434 / 4], regs_[0x1438 / 4], regs_[0x1118 / 4]});
+            trying_->other |= inline_indices != nullptr;
+            return Exec::Done;
+        }
+        if (left_at_ && !counts_at_) {
+            for (const u32 m : {0x1434u, 0x1118u, 0x1438u})
+                if (u32& r = regs_[m / 4]; r == left_[m == 0x1438]) { u32 v = 0; if (c.as.Read(left_at_ + (m == 0x1438 ? 4 : 0), &v, 4)) r = v; }
+            left_at_ = 0;
+        }
         bool on;
         if (const Exec e = RenderEnabled(regs_, 0x1550, 0x1944, c, on); e != Exec::Done || !on) return e;
         if (regs_[0x1948 / 4] & 1) { // SET_PRIMITIVE_TOPOLOGY_CONTROL: the topology comes from SET_PRIMITIVE_TOPOLOGY
@@ -790,6 +800,8 @@ private:
         }
         d.instance = instance;
         d.instance_count = instances;
+        d.indirect = counts_at_;
+        d.ids_from_base = counts_at_ && ids_from_base_;
         const bool feedback = regs_[0x0744 / 4] & 1; // SET_STREAM_OUTPUT
         d.feedback_offset = feedback_offset_.data();
         d.regs = regs_.data();
@@ -974,7 +986,18 @@ private:
                 if (PassesThrough(*code)) // it lets its primitive through: a bit for each of the 256 words of attributes, set for one that does not go on
                     for (u32 k = 0; k < iface.passed.size(); ++k) iface.passed[k] = written[k] & ~regs_[0x1240 / 4 + 1 + k];
             }
+            const auto counts_known = [&] { // (a program that needs a draw's first vertex or instance takes them from the card)
+                if (!d.indirect || j != 1 || iface.indirect || !st.shader || !st.shader->Ok()) return false;
+                const auto reads = [&](u32 word) { return word != ~0u && st.shader->cbufs_used >> (word >> 16) & 1 && st.shader->cbuf_bytes[word >> 16] > (word & 0xFFFF); };
+                if (!st.shader->reads_vertex_id && !st.shader->reads_instance_id && !reads(WordOf(st, base_vertex_at_)) && !reads(WordOf(st, base_instance_at_))) return false;
+                iface.indirect = true;
+                iface.ids_keep_base = d.ids_from_base || (!d.indexed && (regs_[0x164C / 4] & 0x1000));
+                iface.base_vertex_word = WordOf(st, base_vertex_at_);
+                iface.base_instance_word = WordOf(st, base_instance_at_);
+                return true;
+            };
             if (!(st.shader = program(st.stage, *code, iface, code_hash))) return Exec::Done; // (this piece is missing for a moment)
+            if (counts_known() && !(st.shader = program(st.stage, *code, iface, code_hash))) return Exec::Done;
             if (!st.shader->Ok()) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + st.shader->error);
             // textures with integer formats are sampled with integer types: compiled again with their handles
             // (a texture that cannot be read is left to the renderer, which names the reason)
@@ -990,8 +1013,100 @@ private:
         }
         if (!d.stages[1].enabled) return c.Gap("draw without a vertex program");
         if (!c.gpu.renderer) return c.Gap("draw: shaders compiled (" + summary + "), but no renderer is attached yet (GPU step E)");
-        if (std::string e = Told(c.gpu, c.gpu.renderer->Draw(d, c.as)); !e.empty()) return c.Gap("draw: " + e);
+        std::string e = c.gpu.renderer->Draw(d, c.as);
+        if (d.indirect && e == Renderer::kNotIndirect) { counts_refused_ = true; c.gpu.renderer->notices.clear(); return Exec::Done; }
+        if (e = Told(c.gpu, std::move(e)); !e.empty()) return c.Gap("draw: " + e);
         return Exec::Done;
+    }
+
+    // ---- draws whose counts only the graphics card knows ----
+    // A game's own programs on the card choose what is drawn, and how often: they write a draw's counts to memory, and the game has the
+    // rest of the macro's parameters read from there. To read them here, the processor would wait for all of the card's work (in Final Fantasy
+    // Resonance once or more in each picture, 2.6 ms each time). What the macro does with them is found out instead, on a copy of this engine:
+    // it is run with numbers that are recognised, twice. When nothing but one draw comes of it, with each number in its place, the card
+    // takes the draw's counts from where they are.
+    struct Tried {
+        struct One { u32 topology, first, count, index_size, instance, instances, base_vertex, base_instance, id_base; };
+        std::vector<One> draws;
+        std::vector<std::pair<u64, u32>> constants; // written to: address, value
+        bool other = false;                         // something else that has an effect
+    };
+    Tried* trying_ = nullptr;
+    u64 counts_at_ = 0, base_vertex_at_ = 0, base_instance_at_ = 0; // of the draw under way; where the macro writes the first ones to constants
+    u64 left_at_ = 0; // where the values of registers that still have one of these marks are: the first vertex, then the first instance
+    u32 left_[2] = {};
+    bool counts_refused_ = false, ids_from_base_ = false;
+    // An address as a word of one of a stage's constant buffers; ~0: it is in none of them.
+    static u32 WordOf(const DrawStage& st, u64 address) {
+        if (address) for (u32 k = 0; k < st.cbufs.size(); ++k) if (const ConstantBufferBinding& b = st.cbufs[k]; b.valid && address >= b.address && address - b.address < std::min(b.size, 0x10000u)) return k << 16 | static_cast<u32>(address - b.address);
+        return ~0u;
+    }
+    bool TakeFromCard(u32 m, u64 address, u32 words, Ctx& c, Exec& r) override {
+        const u32 j = (m - 0x3800) / 8;
+        if (ampere_ || !(m & 4) || !pending_ || pending_macro_ != j || (words != 4 && words != 5) || (address & 3) || !c.gpu.renderer) return false;
+        const u32 n = words;
+        const auto no = [&](const std::string& why) { ++c.gpu.renderer->counts_read; c.gpu.TellOnce("a draw's counts, which a program of the graphics card makes, are read by the processor, which waits for them: " + why); return false; };
+        const std::array<std::array<u32, 5>, 2> marks = {{{0x3FF, 1, 0x3A52A5, 0x51B31B3, 0x611D11D}, {0x5FD, 2, 0x4C74C7, 0x5239239, 0x6157157}}};
+        const auto given = [&](u32 turn) { std::vector<u32> p = params_; p.insert(p.end(), marks[turn].begin(), marks[turn].begin() + n); return p; };
+        std::array<Tried, 2> tried;
+        std::array<std::unique_ptr<Maxwell3D>, 2> after;
+        for (u32 turn = 0; turn < 2; ++turn) {
+            after[turn] = std::make_unique<Maxwell3D>(*this);
+            Maxwell3D& e = *after[turn];
+            e.held_.instances = 0;
+            e.trying_ = &tried[turn];
+            e.params_ = given(turn);
+            Ctx aside{c.gpu, c.ch, c.as, {}};
+            if (e.FlushMacro(aside) != Exec::Done || e.FlushDraw(aside) != Exec::Done || !aside.stop.empty()) return no("the macro stops: " + aside.stop);
+            const Tried& t = tried[turn];
+            const u32 first_instance = marks[turn][n - 1], base_vertex = n == 5 ? marks[turn][3] : 0;
+            if (t.other || t.draws.size() != 1) return no(t.other ? "the macro does something else too" : std::to_string(t.draws.size()) + " draws");
+            const Tried::One& one = t.draws[0];
+            if (one.count != marks[turn][0] || one.instances != marks[turn][1] || one.first != marks[turn][2] || one.instance || (one.index_size != 0) != (n == 5) || one.base_vertex != base_vertex ||
+                one.base_instance != first_instance || one.topology != tried[0].draws[0].topology || one.index_size != tried[0].draws[0].index_size) return no("the draw is another one");
+        }
+        for (u32 k = 0; k < regs_.size(); ++k) // what stays behind may depend on the counts only where the next draw says it anew
+            if (after[0]->regs_[k] != after[1]->regs_[k] && !OnlyDraws(k * 4) && k != 0x1434 / 4 && k != 0x1438 / 4 && k != 0x1118 / 4 && plain_[k] != Plain::Acts) return no("register " + Hex(k * 4) + " keeps one of them");
+        const u32 kFirst = n == 5 ? 3 : 2; // of the marks: a draw's base vertex, or its first one
+        const u32 id0 = tried[0].draws[0].id_base, id1 = tried[1].draws[0].id_base;
+        const bool ids_from_base = id0 == marks[0][kFirst] && id1 == marks[1][kFirst];
+        if (!ids_from_base && id0 != id1) return no("its vertex ids start elsewhere");
+        if (ids_from_base && n == 4 && (regs_[0x164C / 4] & 0x1000)) return no("its vertex ids have the first vertex twice");
+        u64 vertex_at = 0, instance_at = 0;
+        if (tried[0].constants.size() != tried[1].constants.size()) return no("other constants");
+        for (size_t k = 0; k < tried[0].constants.size(); ++k) {
+            const auto [at, a] = tried[0].constants[k];
+            const auto [at2, b] = tried[1].constants[k];
+            if (at != at2) return no("constants elsewhere");
+            if (a == b) continue;
+            if (a == marks[0][kFirst] && b == marks[1][kFirst] && !vertex_at) vertex_at = at;
+            else if (a == marks[0][n - 1] && b == marks[1][n - 1] && !instance_at) instance_at = at;
+            else return no("a constant is made of them");
+        }
+        after = {};
+        if (const Exec e = FlushDraw(c); e != Exec::Done) { r = e; return true; }
+        const std::vector<u32> fixed = params_;
+        params_ = given(0);
+        counts_at_ = address;
+        base_vertex_at_ = vertex_at;
+        base_instance_at_ = instance_at;
+        ids_from_base_ = ids_from_base;
+        counts_refused_ = false;
+        r = FlushMacro(c);
+        if (r == Exec::Done) r = FlushDraw(c);
+        counts_at_ = base_vertex_at_ = base_instance_at_ = 0;
+        if (r == Exec::Done && counts_refused_) { // the renderer needs them: once more, as they are
+            pending_ = true;
+            pending_macro_ = j;
+            params_ = fixed;
+            return no("the renderer needs them");
+        }
+        // What the macro leaves in the registers for the first ones: read when a later draw is made with it after all.
+        left_at_ = 0;
+        const u32 left[2] = {marks[0][kFirst], marks[0][n - 1]};
+        if (regs_[0x1434 / 4] == left[0] || regs_[0x1118 / 4] == left[0] || regs_[0x1438 / 4] == left[1]) { left_at_ = address + 4 * kFirst; left_[0] = left[0]; left_[1] = left[1]; }
+        ++c.gpu.renderer->counts_on_card;
+        return true;
     }
     // Pipeline stage j's program: SET_PROGRAM_REGION_A/B + SET_PIPELINE_PROGRAM(j), or SET_PIPELINE_PROGRAM_ADDRESS_A/B(j).
     u64 ProgramAt(u32 j) const {
@@ -1167,6 +1282,16 @@ private:
         if (held_.instances && !OnlyDraws(m) && !(regs_[m / 4] == v && plain_[m / 4] == Plain::State))
             if (const Exec e = FlushDraw(c); e != Exec::Done) return e;
         regs_[m / 4] = v;
+        if (trying_ && !OnlyDraws(m)) { // (TakeFromCard: nothing outside of this copy may change)
+            if (m >= 0x2390 && m < 0x23D0) {
+                trying_->constants.push_back({((u64{regs_[0x2384 / 4] & 0xFF} << 32) | regs_[0x2388 / 4]) + cb_offset_, v});
+                cb_offset_ += 4;
+                regs_[0x238C / 4] = cb_offset_;
+                return Exec::Done;
+            }
+            trying_->other |= m == 0x124 || (m >= 0x114 && m <= 0x120) || (plain_[m / 4] == Plain::Acts && m != 0x238C && m != 0x1434 && m != 0x1438);
+            if (m != 0x238C) return Exec::Done;
+        }
         if (ampere_) if (Exec r; AmpereMethod(m, v, c, r)) return r;
         switch (m) {
         case 0x114: mme_ptr_ = v; return Exec::Done;                                              // LOAD_MME_INSTRUCTION_RAM_POINTER

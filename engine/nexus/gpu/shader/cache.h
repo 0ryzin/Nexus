@@ -53,6 +53,7 @@ struct CompiledShader {
     u32 cbufs_used = 0;      // bit i: constant buffer slot i is read
     std::array<u32, 18> cbuf_bytes{}; // how far into each: a multiple of 16; 0x10000 when an offset is computed
     u32 input_slots = 0;     // bit i: generic input slot i is read (vertex: the vertex attributes)
+    bool reads_instance_id = false; // a vertex program reads its instance id
     bool reads_vertex_id = false;  // a vertex program reads its vertex id: it has the push constant of spirv.h
     bool reads_front_face = false; // a pixel program reads the front-face input (a[0x3FC])
     bool writes_layer = false, writes_viewport = false; // vertex, evaluation and geometry programs (a[0x64], a[0x68])

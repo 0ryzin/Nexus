@@ -529,6 +529,21 @@ bool VulkanRenderer::ReadInPlace(AddressSpace& as, u64 address, u64 size, VkBuff
     ++spared;
     return true;
 }
+bool VulkanRenderer::ReadDirectly(AddressSpace& as, u64 address, u64 size, VkBuffer& buffer, VkDeviceSize& offset) {
+    if (ReadInPlace(as, address, size, buffer, offset)) return true;
+    if (!size || !view_.available()) return false;
+    const AddressSpace::Place at = as.Resolve(address, size);
+    if (!at) return false;
+    if (surfaces_.any_dirty() && !surfaces_.FlushPlace(at, &as).empty()) return false;
+    if (!view_.Reach(as, address, size, buffer, offset)) { buffer = VK_NULL_HANDLE; return false; }
+    read_in_place_.push_back(at);
+    return true;
+}
+bool VulkanRenderer::OnTheCard(AddressSpace& as, u64 address, u64 size) {
+    if (!dev_.caps().indirect || !view_.available() || !dev_.caps().direct_images) return false;
+    if (surfaces_.any_dirty() && surfaces_.NewestMirror(as, address, size)) return true;
+    return batch_in_place_ && dev_.busy() && UseOver(as, address, size, true) != nullptr;
+}
 std::string VulkanRenderer::WaitedMostFor() const {
     std::lock_guard<std::mutex> g(waited_lock_);
     std::vector<std::pair<u64, std::string>> most;
@@ -1460,7 +1475,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
                 st.instance = true;
                 st.divisor = divisor;
                 // (0, which the class headers do not explain, is taken as Vulkan's: every instance reads the first element)
-                st.address += (u64{base_instance} + (divisor ? d.instance / divisor : 0)) * st.stride;
+                if (!d.indirect) st.address += (u64{base_instance} + (divisor ? d.instance / divisor : 0)) * st.stride; // (the card adds it itself then)
             }
             st.limit = (u64{reg(0x1F00 + 8 * s) & 0xFF} << 32) | reg(0x1F04 + 8 * s);
         }
@@ -1477,6 +1492,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     }
     for (Stream& st : streams) st.host_stride = !st.wide ? st.stride : st.stride ? static_cast<u32>(st.parts.size()) * 16 : 0;
     // ---- indices (indexed draws): read here, so that the vertex streams are read up to the largest index ----
+    const bool indirect = d.indirect != 0;
+    if (indirect && (convert || !caps.indirect || d.mesh || d.inline_indices || (d.indexed && d.index_size == 1) || (reg(0x0744) & 1) || trial_.on)) return kNotIndirect;
     std::vector<u8> indices;
     bool restart = false; // Vulkan's: an index of all ones cuts a strip
     bool cuts = false;    // the guest's where Vulkan's does not do: any index (SET_DA_PRIMITIVE_RESTART_INDEX) in any topology
@@ -1498,7 +1515,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             restart = strip && !convert && cut_index == all_ones;
             cuts = !restart; // done to the indices below
         }
-        if (d.inline_indices) { // DRAW_INLINE_INDEX*: the indices came in the pushbuffer
+        if (indirect) {
+            if (cuts || d.index_limit < d.index_address || !ReadDirectly(as, d.index_address, d.index_limit - d.index_address + 1, kept_index_buffer, kept_index_offset) || kept_index_offset % d.index_size) return kNotIndirect;
+        } else if (d.inline_indices) { // DRAW_INLINE_INDEX*: the indices came in the pushbuffer
             if (d.index_size != 4 || d.inline_indices->size() != d.vertex_count) return "renderer: inline index count";
             indices.resize(u64{d.vertex_count} * 4);
             std::memcpy(indices.data(), d.inline_indices->data(), indices.size());
@@ -1513,7 +1532,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         }
         i64 lo = INT64_MAX, hi = -1;
         if (kept_indices) { lo = kept_indices->lo; hi = kept_indices->hi; kept_index_buffer = kept_indices->buffer.buffer; kept_index_offset = kept_indices->buffer.offset; }
-        for (u32 i = 0; i < d.vertex_count && !kept_indices; ++i) {
+        for (u32 i = 0; i < d.vertex_count && !kept_indices && !indirect; ++i) {
             u32 v = 0;
             std::memcpy(&v, &indices[u64{i} * d.index_size], d.index_size);
             if ((restart || cuts) && v == cut_index) continue;
@@ -1530,9 +1549,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             }
             indices.swap(wide);
         }
-        if (!kept_indices && !convert && !cuts && !d.inline_indices && d.vertex_count && d.index_address + (u64{d.first_vertex} + d.vertex_count) * d.index_size - 1 <= d.index_limit)
+        if (!indirect && !kept_indices && !convert && !cuts && !d.inline_indices && d.vertex_count && d.index_address + (u64{d.first_vertex} + d.vertex_count) * d.index_size - 1 <= d.index_limit)
             streams_.Keep(as, d.index_address + u64{d.first_vertex} * d.index_size, u64{d.vertex_count} * d.index_size, d.index_size, restart, indices, lo, hi);
-    } else {
+    } else if (!indirect) {
         const i64 from = i64{d.first_vertex} + base_vertex;
         if (from < 0 || from + d.vertex_count > 0xFFFFFFFFll) return "renderer: a negative vertex index (first vertex + base vertex)";
         if (d.vertex_count) last_vertex = static_cast<u64>(from) + d.vertex_count - 1;
@@ -1602,15 +1621,20 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // vertex, so that gl_VertexID includes it as OpenGL wants); without indices it counts from the first vertex if
     // SET_DA_OUTPUT VERTEX_ID_USES_ARRAY_START, else from 0 (rnndb VERTEX_ID_GEN_MODE). Vulkan's vertex index has the
     // base or first vertex in it: the program gets the difference.
-    const i32 vertex_id_offset = static_cast<i32>(reg(0x1118)) - base_vertex - (d.indexed || (reg(0x164C) & 0x1000) ? 0 : static_cast<i32>(d.first_vertex));
+    if (indirect && (d.stages[1].shader->reads_vertex_id || d.stages[1].shader->reads_instance_id) && !d.stages[1].shader->iface.indirect) return kNotIndirect;
+    const i32 vertex_id_offset = indirect ? (d.ids_from_base ? 0 : static_cast<i32>(reg(0x1118))) : static_cast<i32>(reg(0x1118)) - base_vertex - (d.indexed || (reg(0x164C) & 0x1000) ? 0 : static_cast<i32>(d.first_vertex));
     if (d.instance_count > 1 && d.instance) return "renderer: several instances that do not start at 0"; // (the engine never asks)
     std::vector<VkVertexInputBindingDescription> bindings;
     VkDeviceSize vertex_bytes = 0;
     for (u32 s = 0; s < 16; ++s) {
         Stream& st = streams[s];
         if (!st.used) continue;
-        const bool per_instance = st.instance && d.instance_count > 1;
+        const bool per_instance = st.instance && (d.instance_count > 1 || indirect);
         bindings.push_back({s, st.instance && !per_instance ? 0u : st.host_stride, per_instance ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX});
+        if (indirect) { // all of the stream, where it is
+            if (st.wide || (st.instance && st.divisor != 1) || st.limit < st.address || !ReadDirectly(as, st.address, st.limit - st.address + 1, st.kept, st.offset)) return kNotIndirect;
+            continue;
+        }
         const u64 last = per_instance ? d.instance_count - 1 : st.instance ? 0 : last_vertex;
         st.element = st.need;
         // An index far outside (a cut index that is not switched on, or a wrong one) does not ask for gigabytes: its
@@ -1643,6 +1667,10 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         const_offset = vertex_bytes;
         vertex_bytes += 48; // the floats, the integers, and zeros
     }
+
+    VkBuffer counts_buffer = VK_NULL_HANDLE;
+    VkDeviceSize counts_offset = 0;
+    if (indirect && (!ReadDirectly(as, d.indirect, d.indexed ? 20 : 16, counts_buffer, counts_offset) || counts_offset % 4)) return kNotIndirect;
 
     // ---- constant buffers ----
     struct Cbuf { u32 binding; VkShaderStageFlagBits stage; const ConstantBufferBinding* b; u32 bytes; };
@@ -2022,9 +2050,12 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             dev_.Mark(cmd, {false, {d.stages[1].program_address, d.stages[5].program_address}, {draw_count, d.instance_count, 1}, d.stages[5].shader ? d.stages[5].shader->cache_key : d.stages[1].shader->cache_key});
             if (indexed) {
                 f.vkCmdBindIndexBuffer(cmd, kept_index_buffer ? kept_index_buffer : index_buffer.buffer, kept_index_buffer ? kept_index_offset : index_buffer.offset, index_size == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
-                f.vkCmdDrawIndexed(cmd, draw_count, d.instance_count, 0, base_vertex, d.instance);
+                if (indirect) f.vkCmdDrawIndexedIndirect(cmd, counts_buffer, counts_offset, 1, 20);
+                else f.vkCmdDrawIndexed(cmd, draw_count, d.instance_count, 0, base_vertex, d.instance);
             } else if (d.mesh) {
                 for (u32 k = 0; k < std::max(d.instance_count, 1u); ++k) dev_.draw_mesh()(cmd, draw_count, 1, 1);
+            } else if (indirect) {
+                f.vkCmdDrawIndirect(cmd, counts_buffer, counts_offset, 1, 16);
             } else {
                 f.vkCmdDraw(cmd, draw_count, d.instance_count, first, d.instance);
             }

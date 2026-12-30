@@ -49,6 +49,10 @@ struct DrawCall {
     u64 index_address = 0, index_limit = 0; // SET_INDEX_BUFFER_A/B and C/D (the last byte that may be read)
     const std::vector<u32>* inline_indices = nullptr; // DRAW_INLINE_INDEX*: the indices themselves (index_size 4)
     u32* feedback_offset = nullptr; // transform feedback: how many bytes each of the four buffers holds; the draw adds to it
+    // Where the counts are when programs of the graphics card have just made them, and nobody but the card knows them: { count,
+    // instances, first, base vertex (only when indexed), base instance }. The counts here say nothing then (but are not 0), nor do SET_GLOBAL_BASE_*.
+    u64 indirect = 0;
+    bool ids_from_base = false; // (SET_VERTEX_ID_BASE is the first or base vertex then, and says nothing here)
     u32 instance = 0;          // instance id of this draw's first instance (BEGIN_INSTANCE_ID first/subsequent)
     u32 instance_count = 1;
     std::array<DrawStage, 6> stages{}; // pipeline slots: 0 vertex A, 1 vertex B, 2 tessellation init,
@@ -161,6 +165,10 @@ public:
     // Runs a compute launch. Returns an empty string, or what NEXUS cannot do yet.
     virtual std::string Dispatch(const ComputeCall&, AddressSpace&) { return "this renderer does not run compute launches"; }
     // Copies bytes on the graphics card, when what is copied is only there so far, or what it goes over is still in use there. False: the caller copies.
+    // Whether [address, address + size) has something that work on its way to the graphics card, or done there, wrote: to read it, the
+    // processor would wait. And whether the card can take a draw's counts from there; what Draw answers when it cannot take this one.
+    virtual bool OnTheCard(AddressSpace& as, u64 address, u64 size) { (void)as; (void)address; (void)size; return false; }
+    static constexpr const char* kNotIndirect = "its counts are needed here";
     virtual bool CopyBytes(u64 from, u64 to, u64 size, AddressSpace&) { (void)from; (void)to; (void)size; return false; }
     // The caller is about to write every texel of a picture there: what the renderer has of it need not go to guest memory first.
     virtual void Overwritten(AddressSpace&, u64 address, u64 row_bytes, u32 rows) { (void)address; (void)row_bytes; (void)rows; }
@@ -184,6 +192,7 @@ public:
     // Why a texture (its header's eight words) cannot be sampled in this way; empty: it can.
     virtual std::string TextureProblem(const u32 tic[8], const shader::ir::TexBinding& use) { (void)tic; (void)use; return {}; }
     // What the last Draw or Dispatch put zeros for, for the user to be told of once; the caller empties it.
+    std::atomic<u64> counts_on_card{0}, counts_read{0}; // draws whose counts were not read here (Engine::TakeFromCard); and those where they had to be
     std::vector<std::string> notices;
     // A counter's report, and CLEAR_REPORT_VALUE (named by its SET_REPORT_SEMAPHORE_D number). An empty
     // string, or what NEXUS cannot count.

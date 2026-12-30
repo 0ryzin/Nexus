@@ -50,7 +50,7 @@ enum : u32 { CapSampled1D = 43, CapSampledBuffer = 46, DimBuffer = 5, CapSampled
 enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment = 4, ModeOriginUpperLeft = 7,
              ScInput = 1, ScOutput = 3, DecBuiltIn = 11, DecNoPerspective = 13, DecFlat = 14, DecCentroid = 16,
              DecLocation = 30, DecComponent = 31, BuiltInPosition = 0, BuiltInPointSize = 1, BuiltInClipDistance = 3,
-             BuiltInFragCoord = 15, BuiltInSampleMask = 20, BuiltInSampleId = 18, CapSampleRateShading = 35, ImgSample = 0x40, BuiltInVertexIndex = 42, BuiltInInstanceIndex = 43, CapDenormPreserve = 4464, CapDenormFlushToZero = 4465, CapSignedZeroInfNanPreserve = 4466,
+             BuiltInFragCoord = 15, BuiltInSampleMask = 20, BuiltInSampleId = 18, CapSampleRateShading = 35, ImgSample = 0x40, BuiltInVertexIndex = 42, BuiltInInstanceIndex = 43, BuiltInBaseVertex = 4424, BuiltInBaseInstance = 4425, CapDrawParameters = 4427, CapDenormPreserve = 4464, CapDenormFlushToZero = 4465, CapSignedZeroInfNanPreserve = 4466,
              ModeDenormPreserve = 4459, ModeDenormFlushToZero = 4460, ModeSignedZeroInfNanPreserve = 4461, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScWorkgroup = 4, ScPrivate = 6, ScFunction = 7, ScStorageBuffer = 12,
              DecBlock = 2, DecInvariant = 18, DecArrayStride = 6, DecNoContraction = 42, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35, DecIndex = 32, ScPushConstant = 9 };
 enum : u32 { GlslUMinimum = 38, GlslSin = 13, GlslCos = 14, GlslExp2 = 29, GlslRoundEven = 2, GlslTrunc = 3, GlslFloor = 8, GlslCeil = 9, GlslFindSMsb = 74, GlslFindUMsb = 75, GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80, GlslInterpolateAtCentroid = 76, GlslInterpolateAtOffset = 78, CapInterpolationFunction = 52, CapTransformFeedback = 53, ModeXfb = 11, DecXfbBuffer = 36, DecXfbStride = 37 };
@@ -1172,6 +1172,11 @@ public:
     u32 ScalarOf(AttrType t) { return t == AttrType::Float ? m_.F32() : t == AttrType::Sint ? m_.I32() : m_.U32(); }
     bool DeclareVertex(std::string& error) {
         Module& m = m_;
+        if (iface_.indirect) {
+            caps_.insert(CapDrawParameters);
+            base_vertex_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInBaseVertex}});
+            base_instance_ = Var(ScInput, m.I32(), {{DecBuiltIn, BuiltInBaseInstance}});
+        }
         for (auto [addr, mode] : p_.inputs) {
             if (addr >= 0x80 && addr < 0x280) {
                 const u32 slot = (addr - 0x80) / 16;
@@ -1848,6 +1853,7 @@ private:
     u32 clip_z_index_ = 0;
     std::vector<u32> interface_;
     std::map<u32, u32> vin_var_, out_var_, in_var_, color_var_;
+    u32 base_vertex_ = 0, base_instance_ = 0; // of a draw whose counts only the card knows
     u32 vertex_id_offset_ = 0, vertex_id_ = 0, instance_id_ = 0, position_ = 0, point_size_ = 0, clip_var_ = 0, frag_coord_ = 0, sample_mask_ = 0, frag_depth_ = 0;
     u32 tess_outer_[2] = {}, tess_inner_[2] = {}, tess_coord_ = 0; // [0] input, [1] output
     std::map<u32, u32> patch_var_;
@@ -1948,10 +1954,12 @@ private:
         Module& m = m_;
         const u32 addr = in.imm, kind = in.aux & 0xF;
         if (stage_ == SpirvStage::Vertex) {
+            if (addr == 0x2F8 && iface_.indirect) return ToU32(Op(OpISub, m.I32(), {Op(OpLoad, m.I32(), {instance_id_}), Op(OpLoad, m.I32(), {base_instance_})}), m.I32());
             if (addr == 0x2F8) return ToU32(Op(OpLoad, m.I32(), {instance_id_}), m.I32());
             if (addr == 0x2FC) {
                 const u32 at = Op(OpLoad, m.I32(), {Op(OpAccessChain, m.Ptr(ScPushConstant, m.I32()), {vertex_id_offset_, m.ConstU(0)})});
-                return ToU32(Op(OpIAdd, m.I32(), {Op(OpLoad, m.I32(), {vertex_id_}), at}), m.I32());
+                const u32 id = Op(OpIAdd, m.I32(), {Op(OpLoad, m.I32(), {vertex_id_}), at});
+                return ToU32(iface_.indirect && !iface_.ids_keep_base ? Op(OpISub, m.I32(), {id, Op(OpLoad, m.I32(), {base_vertex_})}) : id, m.I32());
             }
             const u32 slot = (addr - 0x80) / 16, scalar = ScalarOf(iface_.vertex_input[slot]);
             const u32 vec = Op(OpLoad, m.Vec(scalar, 4), {vin_var_.at(slot)});
@@ -2114,6 +2122,11 @@ private:
                 if (in.imm != 7) m.Put(m.body, OpStore, {pred_var_.at(in.imm), A(0)});
                 break;
             case O::GetCbuf:
+                if (base_vertex_ && in.nargs == 1 && p_.insts[in.args[0]].op == O::Imm) // (what the console's macro would have put there)
+                    if (const u32 at = in.imm << 16 | (p_.insts[in.args[0]].imm & 0xFFFF); at == iface_.base_vertex_word || at == iface_.base_instance_word) {
+                        v = Op(OpBitcast, ut, {Op(OpLoad, m.I32(), {at == iface_.base_vertex_word ? base_vertex_ : base_instance_})});
+                        break;
+                    }
                 if (in.nargs > 1) { // the slot is computed: a choice among the ones it can be
                     v = m.ConstU(0);
                     for (u32 k = in.imm; k < p_.cbufs_used.size(); ++k)

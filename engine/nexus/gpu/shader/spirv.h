@@ -40,6 +40,12 @@ constexpr u32 kPageParts = 1u << 16, kPagesInPart = 1u << 12;
 constexpr u32 kMissesAt = 8192, kMisses = 64;
 
 struct StageInterface {
+    // A vertex program of a draw whose counts only the graphics card knows (gpu/renderer.h, DrawCall::indirect): its vertex and
+    // instance ids have the first ones taken off by the program itself, and the words of a constant buffer where the console's macro would have
+    // put the base vertex and the base instance (slot << 16 | offset; ~0: none) are the draw's own.
+    bool indirect = false;
+    bool ids_keep_base = false; // its vertex ids have the first (or base) vertex in them
+    u32 base_vertex_word = ~0u, base_instance_word = ~0u;
     bool ampere = false;                       // the program is of the Switch 2's GPU (ampere.h), its code 128 bytes after the header
     std::array<AttrType, 32> vertex_input{};   // generic vertex inputs 0..31
     std::array<AttrType, 8> color_output{};    // render targets 0..7

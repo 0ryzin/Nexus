@@ -89,6 +89,7 @@ public:
     void SetConcurrent(bool on) override { surfaces_.lock = &lock; surfaces_.concurrent = on; }
     bool Untouched(const AddressSpace& as, u64 gpu_addr, u64 size, const u8* host) const override;
     void Mark(AddressSpace& as, u64 gpu_addr, u64 size, MemoryStamp& stamp) override;
+    bool OnTheCard(AddressSpace& as, u64 address, u64 size) override;
     bool SameCode(AddressSpace& as, u64 gpu_addr, const std::vector<u8>& code, MemoryStamp& stamp) override;
     bool Same(AddressSpace& as, u64 gpu_addr, u64 size, MemoryStamp& stamp) override;
     // AccessObserver: render targets that overlap an engine's access are written back first
@@ -141,6 +142,7 @@ private:
     };
     // Vertices and constants that work before this operation, not known to have ended, writes in place: they are read in place as
     // well, instead of waiting for that work to copy them. False: the usual way.
+    bool ReadDirectly(AddressSpace& as, u64 address, u64 size, VkBuffer& buffer, VkDeviceSize& offset); // by the device, wherever the newest bytes are
     bool ReadInPlace(AddressSpace& as, u64 address, u64 size, VkBuffer& buffer, VkDeviceSize& offset);
     // Storage images in the graphics card's memory (SurfaceCache::Mirror): their records get its addresses. For all programs
     // of an operation at once, since images can overlap.

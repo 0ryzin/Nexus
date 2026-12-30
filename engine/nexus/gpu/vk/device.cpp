@@ -99,6 +99,7 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     VkPhysicalDeviceVulkan12Features have12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceFeatures2 have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     have.pNext = &have12;
+    VkPhysicalDeviceVulkan11Features have11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     VkPhysicalDeviceDepthClipControlFeaturesEXT have_clip{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
     VkPhysicalDeviceLineRasterizationFeaturesEXT have_lines{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT};
     VkPhysicalDeviceTransformFeedbackFeaturesEXT have_xfb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT};
@@ -111,7 +112,8 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     VkPhysicalDeviceProvokingVertexPropertiesEXT provoking{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT};
     VkPhysicalDeviceDiscardRectanglePropertiesEXT rectangles{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DISCARD_RECTANGLE_PROPERTIES_EXT};
     {
-        void** tail = &have12.pNext;
+        have12.pNext = &have11;
+        void** tail = &have11.pNext;
         if (Has(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME)) { *tail = &have_provoking; tail = &have_provoking.pNext; }
         if (Has(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME)) { *tail = &have_border; tail = &have_border.pNext; }
         if (Has(VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME)) { *tail = &have_seams; tail = &have_seams.pNext; }
@@ -201,6 +203,8 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     if (const char* off = std::getenv("NEXUS_VK_VERTEX_FORMATS"); !opt.vertex_formats || (off && off[0] == '0')) c.vertex_formats = false;
     if (const char* off = std::getenv("NEXUS_VK_ODD_FORMATS"); !opt.odd_formats || (off && off[0] == '0')) c.odd_formats = false;
     if (const char* off = std::getenv("NEXUS_VK_ETC2"); !opt.etc2 || (off && off[0] == '0')) c.texture_etc2 = false;
+    VkPhysicalDeviceVulkan11Features want11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    if (h.drawIndirectFirstInstance && have11.shaderDrawParameters && !(std::getenv("NEXUS_VK_INDIRECT") && *std::getenv("NEXUS_VK_INDIRECT") == '0')) want.drawIndirectFirstInstance = want11.shaderDrawParameters = c.indirect = true;
     VkPhysicalDeviceVulkan12Features want12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     want12.bufferDeviceAddress = c.buffer_device_address = have12.bufferDeviceAddress;
     c.direct_images = c.buffer_device_address && c.int64 && c.vertex_stores_and_atomics && c.fragment_stores_and_atomics && !(std::getenv("NEXUS_VK_MIRRORS") && *std::getenv("NEXUS_VK_MIRRORS") == '0'); // (storage images in the card's memory)
@@ -227,7 +231,8 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-    dci.pNext = &want12;
+    want11.pNext = &want12;
+    dci.pNext = &want11;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     dci.pEnabledFeatures = &want;
@@ -537,7 +542,7 @@ bool Device::ImportHost(void* host, VkDeviceSize size, Buffer& out, std::string&
     bi.pNext = &ext;
     bi.size = size;
     bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-               VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+               VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
     bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     NEXUS_VK_TRY(f_.vkCreateBuffer(device_, &bi, nullptr, &out.buffer), "vkCreateBuffer (imported)");
     VkMemoryRequirements req;

@@ -89,9 +89,10 @@ template <typename H> void HashIface(H& h, const StageInterface& i) {
     h.U32(u32{i.window_width} | u32{i.window_height} << 16);
     h.U32(u32{i.clip_z} | u32{i.color_broadcast} << 8 | u32{i.flat_colors} << 16 | u32{i.alpha_to_red} << 24);
     if (i.ampere) h.U32(0x414D5045u);
+    if (i.indirect) { h.U32(0x494E4452u + i.ids_keep_base); h.U32(i.base_vertex_word); h.U32(i.base_instance_word); }
 }
 bool SameIface(const StageInterface& a, const StageInterface& b) {
-    return a.vertex_input == b.vertex_input && a.color_output == b.color_output && a.cbuf_binding_base == b.cbuf_binding_base &&
+    return a.indirect == b.indirect && a.ids_keep_base == b.ids_keep_base && a.base_vertex_word == b.base_vertex_word && a.base_instance_word == b.base_instance_word && a.vertex_input == b.vertex_input && a.color_output == b.color_output && a.cbuf_binding_base == b.cbuf_binding_base &&
            a.texture_binding_base == b.texture_binding_base && a.y_negate == b.y_negate && a.geometry_input_vertices == b.geometry_input_vertices &&
            a.tess_domain == b.tess_domain && a.tess_spacing == b.tess_spacing && a.tess_cw == b.tess_cw && a.tess_points == b.tess_points &&
            a.global_table_binding == b.global_table_binding && a.texture_kind == b.texture_kind && a.texture_buffer == b.texture_buffer && a.texture_rect == b.texture_rect && a.texture_absent == b.texture_absent && a.texture_compare == b.texture_compare && a.first_program == b.first_program && a.missing_inputs == b.missing_inputs && a.passed == b.passed &&
@@ -105,7 +106,7 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 33; // 33: arrays of storage buffers are understood (what was not before is made again); 32: handles that are worked out before the draw; 31: what a geometry program passes on (test build 24 wrote it as 30 already, and read none of the older files: test_shader_cache watches the layout now); 30: which global memory is written; 29: Ampere programs; 28: targets of alpha only; 27: OpenGL's fixed attributes, flat colours; 26: window size, near and far clipping, broadcast colour; 25: handles of several words; 24: position swizzle, colour saturation; 23: unnormalised textures, vertex id, dual source, clip planes; 22: constant buffer sizes; 21: transform feedback; 20: jump tables; 19: storage images; 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
+constexpr u32 kFormat = 34; // 34: draws whose counts the card knows; 33: arrays of storage buffers are understood (what was not before is made again); 32: handles that are worked out before the draw; 31: what a geometry program passes on (test build 24 wrote it as 30 already, and read none of the older files: test_shader_cache watches the layout now); 30: which global memory is written; 29: Ampere programs; 28: targets of alpha only; 27: OpenGL's fixed attributes, flat colours; 26: window size, near and far clipping, broadcast colour; 25: handles of several words; 24: position swizzle, colour saturation; 23: unnormalised textures, vertex id, dual source, clip planes; 22: constant buffer sizes; 21: transform feedback; 20: jump tables; 19: storage images; 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
                             // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input; 8: integer texture handles; 9: alpha test; 10: global memory base pointers; 11: compute; 12: biased sampling outside pixel programs;
                             // 13: shared memory of exactly the declared size; 14: a sorted global memory table of any length;
                             // 15: point size for draws of points
@@ -265,6 +266,7 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
         if (a >= 0x80 && a < 0x280) out.input_slots |= 1u << ((a - 0x80) / 16);
         if (a == 0x3FC && stage == SpirvStage::Fragment) out.reads_front_face = true;
         if (a == 0x2FC && stage == SpirvStage::Vertex) out.reads_vertex_id = true;
+        if (a == 0x2F8 && stage == SpirvStage::Vertex) out.reads_instance_id = true;
     }
     for (u32 a : iface.mesh.of_primitive) {
         if (stage != SpirvStage::Mesh) break;
@@ -548,7 +550,8 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             x.U32(static_cast<u32>(e->iface.texture_rect.size()));
             for (u32 handle : e->iface.texture_rect) x.U32(handle);
             x.U32(e->iface.first_program);
-            x.U32(e->iface.ampere);
+            x.U32(u32{e->iface.ampere} | u32{e->iface.indirect} << 1 | u32{e->iface.ids_keep_base} << 2);
+            if (e->iface.indirect) { x.U32(e->iface.base_vertex_word); x.U32(e->iface.base_instance_word); }
             for (u32 w : e->iface.missing_inputs) x.U32(w);
             for (u32 w : e->iface.passed) x.U32(w);
             for (u32 w : e->generic_inputs) x.U32(w);
@@ -602,7 +605,7 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             for (u32 b : e->cbuf_bytes) x.U32(b);
             x.U32(e->input_slots);
             x.U32(u32{e->reads_front_face} | u32{e->writes_layer} << 1 | u32{e->writes_viewport} << 2 | u32{e->uses_vote} << 3 | u32{e->interpolates_at_offset} << 4 | u32{e->reads_vertex_id} << 5 |
-                  u32{e->uses_lanes} << 6 | u32{e->uses_shuffle} << 7 | u32{e->uses_quad} << 8 | u32{e->uses_float64} << 9 | u32{e->uses_pool} << 10);
+                  u32{e->uses_lanes} << 6 | u32{e->uses_shuffle} << 7 | u32{e->uses_quad} << 8 | u32{e->uses_float64} << 9 | u32{e->uses_pool} << 10 | u32{e->reads_instance_id} << 11);
             x.U32(static_cast<u32>(e->global_bases.size()));
             for (auto [slot, off] : e->global_bases) { x.U32(slot); x.U32(off); }
             x.U32(static_cast<u32>(e->global_hints.size()));
@@ -658,7 +661,7 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
     Reader r{d};
     if (r.U32() != kMagic || !r.ok) return fail("not a NEXUS shader cache");
     const u32 format = r.U32();
-    if (format != kFormat && format != 32 && format != 31 && format != 30) return fail("cache format " + std::to_string(format) + ", expected " + std::to_string(kFormat));
+    if (format != kFormat && format != 33 && format != 32 && format != 31 && format != 30) return fail("cache format " + std::to_string(format) + ", expected " + std::to_string(kFormat));
     std::string other; // why its compiled programs are of no use
     if (const u32 v = r.U32(); v != config_.compiler_version) other = "written by compiler version " + std::to_string(v) + ", this is " + std::to_string(config_.compiler_version);
     if (const u32 v = r.U32(); v != static_cast<u32>(config_.denorm)) other = "written for another denormal mode";
@@ -705,7 +708,11 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         if (!x.ok || rn > 4096) { stopped = "bad entry " + std::to_string(k); break; }
         for (u32 i = 0; i < rn; ++i) e->iface.texture_rect.insert(x.U32());
         e->iface.first_program = x.U32();
-        e->iface.ampere = x.U32() != 0;
+        const u32 kind = x.U32();
+        e->iface.ampere = kind & 1;
+        e->iface.indirect = kind >> 1 & 1;
+        e->iface.ids_keep_base = kind >> 2 & 1;
+        if (e->iface.indirect) { e->iface.base_vertex_word = x.U32(); e->iface.base_instance_word = x.U32(); }
         for (u32& w : e->iface.missing_inputs) w = x.U32();
         for (u32& w : e->iface.passed) w = x.U32();
         for (u32& w : e->generic_inputs) w = x.U32();
@@ -817,6 +824,7 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         const u32 uses = x.U32();
         e->reads_front_face = uses & 1;
         e->reads_vertex_id = uses >> 5 & 1;
+        e->reads_instance_id = uses >> 11 & 1 || (format < 34 && e->stage == SpirvStage::Vertex);
         e->writes_layer = uses & 2;
         e->writes_viewport = uses & 4;
         e->uses_vote = uses & 8;
@@ -847,7 +855,7 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
             for (u32& v : e->iface.per_primitive) v = x.U32();
         }
         if (!x.ok || x.at != payload.size()) { stopped = "bad entry " + std::to_string(k); break; }
-        if (format != kFormat && e->Ok() && !e->global_unresolved.empty()) { // (what kFormat 33 is about)
+        if (format < 33 && e->Ok() && !e->global_unresolved.empty()) { // (what kFormat 33 is about)
             again.push_back({key, e->stage, std::move(e->guest), std::move(e->iface), nullptr});
             continue;
         }

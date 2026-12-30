@@ -49,6 +49,9 @@ public:
     // The end of a pushbuffer segment (a GPFIFO entry): an engine that gathers arguments across
     // writes (a macro call) finishes what it has.
     virtual Exec EndOfSegment(Ctx&) { return Exec::Done; }
+    // The last `words` parameters of the macro called with `method` are at `address`, where the graphics card has just put them or
+    // still will: false, they must be read (for which the processor waits). True: done without (`r` says how).
+    virtual bool TakeFromCard(u32 method, u64 address, u32 words, Ctx& ctx, Exec& r) { (void)method; (void)address; (void)words; (void)ctx; (void)r; return false; }
     u32 Reg(u32 method) const { return method / 4 < regs_.size() ? regs_[method / 4] : 0; }
 
 protected:

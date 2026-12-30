@@ -260,6 +260,19 @@ Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
         // decode the segment
         while (p.left) {
             if (threaded() && (Lock().Wanted() || interrupt_.load(std::memory_order_relaxed)) && !Yield()) { gap.clear(); return Exec::Blocked; } // (nothing is under way)
+            // A draw's counts that the card's own programs make, as the last parameters of a macro: perhaps nobody here needs to know them.
+            if (p.count && p.left == p.count && p.left <= 5 && !p.words && p.method * 4 >= 0x3800 && renderer && ch.subchannels[p.subchannel] && renderer->OnTheCard(c.as, p.addr, u64{p.left} * 4)) {
+                Exec r = Exec::Done;
+                if (ch.subchannels[p.subchannel]->TakeFromCard(p.method * 4, p.addr, p.left, c, r)) {
+                    if (r == Exec::Stop) return stop(c.stop);
+                    if (r == Exec::Blocked) return Exec::Blocked;
+                    ch.methods_executed += p.left;
+                    p.addr += 4 * p.left;
+                    p.left = p.count = 0;
+                    progress = true;
+                    continue;
+                }
+            }
             u32 word = 0;
             if (p.addr < p.at || p.addr >= p.at + 4 * p.words || p.writes != c.as.writes()) {
                 p.at = p.addr;

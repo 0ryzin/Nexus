@@ -53,6 +53,7 @@ struct Capabilities {
     bool smooth_lines = false;        // VK_EXT_line_rasterization smoothLines  // VK_EXT_depth_clip_control (the -1..1 clip depth range)
     bool depth_clamp = false, multi_viewport = false, sampler_anisotropy = false, logic_op = false;
     bool odd_formats = true;              // small packed, 96-bit and 8-bit sRGB textures as they are where the device can (DeviceOptions)
+    bool indirect = false;                // draws whose counts are in a buffer, with a first instance, and programs that can tell the first ones
     bool vertex_formats = true;           // read as the guest has them where the device can (DeviceOptions)
     u32 least_anisotropy = 0;             // DeviceOptions, as far as the device goes
     float line_widths[2] = {1.0f, 1.0f};  // with wide_lines: the narrowest and widest line
