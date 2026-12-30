@@ -81,7 +81,24 @@ such a picture (`gpu_bench 6 300 0 8 0 100`: 300 draws with 16 textures each, 12
 - Eden: [0.2.0](https://retro-replay.com/eden-version-0-2-0/), [0.1.0](https://newreleases.io/project/github/eden-emulator/Releases/release/v0.1.0)
 - Switch 2: [what runs at all](https://www.tweaktown.com/articles/11712/is-there-a-working-switch-2-emulator-for-pc-heres-what-you-can-play-right-now/index.html) (Lichii, Eglantine), [the older projects](https://tech-insider.org/?p=32349) (Pound, oboromi, Voland), [an overview](https://tecnobits.net/?p=98306) (Hokkaido, Fritchii)
 - Systems and native execution: [Ryujinx's HLE](https://mintlify.com/yakushabb/mirror-ryujinx/architecture/hle), [oboromi's services](https://www.mintlify.com/0xNikilite/oboromi/architecture/services), [Banana Native in Hokkaido](https://www.androidauthority.com/switch-2-emulator-native-ports-banana-native-3736425/), [native execution](https://heldgames.com/guides/switch-games-native-apple-android), [Suyu's recompiler](https://heldgames.com/guides/suyu-recompiler-switch-x86), [NX2navi](https://www.tweaktown.com/rss/click/articles/11711/?c=reviews)
+- Build 33's comparison: [Lichii build 228](https://github.com/zortos293/Lichii/releases/tag/build-228), [build 177](https://newreleases.io/project/github/zortos293/Lichii/release/build-177), [Fritchii v2](https://github.com/Frizti/Fritchii/releases/tag/frizti-v2), [tomk134's build](https://github.com/tomk134/lichii-custom), [Eden 0.2.0](https://github.com/ZuanCrisp/Eden-Emulator/releases/tag/v0.2.0)
 - AV1: the AV1 Bitstream & Decoding Process Specification, Alliance for Open Media
+
+## What was compared for test build 33 (30 Dec 2026; release notes and read-me files only, no code)
+
+| Idea or fact | Where | In NEXUS |
+|---|---|---|
+| Waits for the card in reading back are what holds the game up in Kokiri Forest: reads that do not stop the graphics thread gave 28 to 33 pictures a second, macros that read memory on the back thread 8 % more | Lichii's releases | Draws whose counts the card makes are not read at all (`TakeFromCard`); copies stay on the card |
+| The graphics thread in two is what the fast settings of Lichii and Fritchii stand on | Lichii build 228, Fritchii v2 | The driver's part is on a thread of its own (`gpu/vk/recorder.*`), which changes nothing about the order of memory. The larger split (state and macros; draws) is open |
+| All pipelines rebuilt at each start cost ten minutes of slow play; building what is needed when it is needed is better, and a draw may be missing until then, but not a pass that happens once | tomk134's build of Lichii | The same rule since build 26. New: the quick and the good pipeline race, the first one is used |
+| Compute programs that were translated anew in play froze the game for 2 to 3 s; the old one goes on until the new one is there | Lichii build 228 | NEXUS has one translation for each program and shape; open where a shape changes in play |
+| Two of Ocarina of Time's compute programs hung NVIDIA's cards after minutes; choosing the buffer with a single select ended it. A compiler of Intel's never finished one until each access looked only at the buffers it can reach | Lichii build 228 | Each access through a pointer is two loads from a page table now, without a loop or a choice between buffers |
+| A task program's count must begin as 0, or a leftover number starts far too many mesh groups | Lichii build 177 | So since build 30 |
+| Memory of the card that spills into the computer's halves the speed for minutes | Lichii build 228 | The budget follows the driver's (`Device::ImageBudget`), looked at twice a second |
+| Steady light needs reads of the card's results to wait for the work that writes them | tomk134's build of Lichii | So always |
+| Eden dropped the optimiser for SPIR-V: it made shaders slower to build and nothing faster | Eden 0.2.0 | None is used |
+
+Fritchii's own releases page could not be opened from here; what is said of it comes from its "v2" release found by a search, and from Lichii's notes.
 
 ## From Lichii's public notes, read again on 30 Dec 2026 (facts and results only; no code)
 

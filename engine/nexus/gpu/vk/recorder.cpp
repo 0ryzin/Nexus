@@ -214,7 +214,7 @@ Recorder::~Recorder() {
 }
 
 void Recorder::Wake() {
-    { const std::lock_guard<std::mutex> g(m_); asleep_ = false; }
+    { const std::lock_guard<std::mutex> g(m_); } // (it says itself when it is awake again: said here, for one that woke meanwhile and sleeps anew, nobody would wake that one)
     work_.notify_one();
 }
 u64* Recorder::Room(size_t words) {

@@ -725,6 +725,26 @@ which tables of memory 7.9 s and pipelines 6.6 s; RAM at most 7.9 GB.
 
 Changed for test build 30, measured in the sandbox only: 98,600 instructions a draw with 16 textures on the graphics thread before the last changes (`gpu_bench`, frames 4 to 9). What the changes are worth in a game is not known yet.
 
+### What test build 32's logs say (RTX 4060)
+
+*Final Fantasy Resonance*, its pictures with 600 draws and launches or more: 1,106 on average, 71.8 ms; the graphics thread idle for 20.6 % and waiting for the card for about 12 %; `Maxwell3D::Draw` 48 %, the driver about 10 %, the heap 6 %. Written back through the processor:
+lists of commands 3,474 times (7.0 s), program code 11,122 times (4.2 s), a colour target 494 times (1.0 s). *Ocarina of Time*: 142 s, 2,910 pictures, 16.7 ms in the middle; the world's first picture 8.7 s (tables of memory 3.0 s, 518 MiB of textures); 43 pipelines took 40.0 s.
+Its film: 11.7 ms a picture, 4.4 of them decoding; 1,087 of 1,094 came late with more than 20 frames waiting: the film goes by the game's pictures a second there, not by the decoder.
+
+### Changed for test build 33 (measured in the sandbox: 2 processors, a software renderer; no game, no graphics card)
+
+| What | Before | After |
+|---|---|---|
+| Time to build a program that follows 50, 100, 200 pointers (`NEXUS_TEST_BIG=n test_vk_ampere`) | 9.2, 25.0, 124.8 s | 0.39, 0.53, 1.36 s |
+| Instructions of a draw with 16 textures on the graphics thread (`gpu_bench` under callgrind) | 127,000 | 100,700 |
+| Translated code of a load, of an FADD | 121, 165 bytes | 93, 49 bytes |
+| AV1, a 1080p picture of a film of 6 Mbit/s: instructions (callgrind) | 167 million | 119 million |
+| ... time with one thread, the least of 7 runs: 6 Mbit/s, 10 Mbit/s, 37 Mbit/s | 15.9, 14.7, 22.4 ms | 12.7, 13.5, 17.5 ms |
+| ... libdav1d (ffmpeg, one thread) in the same hour | | 7.8, 8.2, 11.7 ms |
+| A small object made and dropped, 6 threads' worth of sizes (`test_small_memory`, Linux) | 8 to 12 ns | 6 to 7 ns |
+
+NEXUS's AV1 decoder needs about 1.6 times the processor time of dav1d (which uses AVX-512 on that machine). What any of it is worth in a game is not known yet.
+
 ### Changed for test build 32 (measured in the sandbox: a software renderer; no game, no graphics card)
 
 | What | Before | After |

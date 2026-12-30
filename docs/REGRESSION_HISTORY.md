@@ -1259,6 +1259,18 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 32 showed** (30 Dec 2026, 16:01), and what was changed for test build 33. None of it has been tried with the games since.
+  *Ocarina of Time:* the menu at 37 to 40, loading at 50 to 60, then about 19 pictures of the world and a black screen for as long as the user waited. The atomic access of build 31 is passed.
+  (1) **The black screen: the graphics thread waited 40.0 s for 43 pipelines, the slowest 8.6 s, in the driver's compiler**, and more came after them. Each access through a pointer had a binary search over a table of memory written into it; programs with
+  hundreds of accesses became huge. A table of pages now, two loads and no loop (`gpu/vk/global_pages.*`, `spirv.cpp` `PageOf`, `GlobalPointer`; `test_vk_limits`). Shown with the software driver only. The graphics thread also takes whichever of the quick and the good
+  pipeline is there first. (2) 75 of the draws left out were to slices of 3D textures (its tables of light), named by an address inside of the volume: `SurfaceCache::SliceOf`; `test_vk_renderer` "slices of a volume".
+  (3) File reads held the kernel's lock for 7.6 s: outside of it, large ones by several threads. A thread that only yields lets the computer rest. (4) About 65 ms of each picture of the world were colour and depth targets that went through the processor for the game's
+  copies: on the card now (`VulkanRenderer::CopyRect`, `CopyDepth`; "copies of pictures"). (5) CAS, LDADD, CRC32, FRINTA and more ran one by one (85 million): in the recompiler now. **Still left out:** the matrix instructions (the pictures of its two networks are
+  stretched instead), F2IP with a mode (3 mesh programs, 2 others: the report tells the mode now), one ATOMS form.
+  *Final Fantasy Resonance:* no green tiles (the cause named for build 32 is confirmed), quick loading; 14 to 28 while walking, 14 in battles, drops to 2 at transitions. (6) 3,474 waits (7.0 s) for draws whose counts a compute program makes: `Maxwell3D::TakeFromCard`
+  tries the macro on a copy of the engine with numbers it recognises, and the card reads the counts (`vkCmdDrawIndexedIndirect`; "counts on the card"). Whether the game's own macro is of the kind that can be taken so is not known: the log counts both ways, the report says why not.
+  (7) 11,122 waits (4.2 s) because program code shares pages with buffers: `SameCode`. (8) The drops at the menu and battles: 1 to 2.5 s of translating the game's code at once. NEXUS writes down which code a title needed (`own/code`, places only, no code) and translates it ahead on
+  other threads from the next start on. (9) Per draw: the driver on a thread of its own (`gpu/vk/recorder.*`), small objects without Windows' heap, descriptors read where they lie.
 - **What test build 31 showed** (30 Dec 2026, 06:33), and what was changed for test build 32. None of it has been tried with the games since.
   *Ocarina of Time:* the menu at 24 to 60; its loading screen for 70 s; then 19 pictures of the world at 1 to 3 a second, and the end at 169.0 s. The PC did not freeze (imported memory at most 1,625 MiB).
   (1) **The end: at the same instruction and the same address as with build 29** (pc 0x807cce4c, ldadd at 0x2184d975f1), though no memory was refused this time. **The cause named for build 29 (refused memory) was wrong.** The address is odd: an alignment fault on

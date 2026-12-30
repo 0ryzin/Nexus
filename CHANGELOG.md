@@ -6,6 +6,10 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 
 ## Unreleased (after the 0.9.14 packages)
 
+- **Test build 33** (none of it tried with a game yet): *Ocarina of Time*'s black screen after loading has a cause: its programs that follow pointers took the graphics driver seconds each to build (40 seconds in all); they are far
+  simpler now, in a test 25 to 90 times quicker to build. Its tables of light are drawn. *Final Fantasy Resonance* no longer waits for the graphics card at draws whose number the card itself works out, nor at its programs' code. Copies of drawn
+  pictures stay on the card. Files are read by several threads without stopping the game. NEXUS remembers which of a game's code it had to translate and does it before it is needed from the second start on. The driver's part of drawing has a thread
+  of its own. AV1 films take about a quarter less work.
 - **Test build 32** (none of it tried with a game yet): *Ocarina of Time* no longer stops at an atomic access that the Switch 2 allows; the long calculation of its loading runs on the processor's own floating-point unit (about 70 times faster in a test loop); its world
   waits less for the graphics card and moves its depth pictures there. *Final Fantasy Resonance*: the likely cause of the green tiles of build 31; less work for each object whose textures are being drawn to. The performance log tells about pictures with much to draw by
   themselves.
