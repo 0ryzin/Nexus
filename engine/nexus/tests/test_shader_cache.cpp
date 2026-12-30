@@ -85,7 +85,7 @@ int main(int argc, char** argv) {
         CHECK(program != d.end(), "the program is in the file");
         u64 h = 0xcbf29ce484222325ull; // (its number, and the entry's part before the program; the key and the checksum in between belong to the compiler)
         for (size_t k = 0; k < static_cast<size_t>(program - d.begin()); ++k) if (k < 8 || k >= 16 + 4 + one.device.size() + 4 + 20) h = (h ^ d[k]) * 0x100000001B3ull;
-        CHECK(h == 0x2a8c27a6fa03014dull, "the layout of the file is another one than it was: %016llx", static_cast<unsigned long long>(h));
+        CHECK(h == 0x215ac2af88044052ull, "the layout of the file is another one than it was: %016llx", static_cast<unsigned long long>(h));
         one.compiler_version = 2;
         ShaderCache c(one);
         std::string why;

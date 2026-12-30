@@ -29,7 +29,7 @@ int main() {
     CHECK(dev->CreateBuffer(4096, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, b, why), "buffer b: %s", why.c_str());
     if (a.map && b.map) {
         for (int k = 0; k < 1024; ++k) static_cast<unsigned*>(a.map)[k] = 0x1000u + static_cast<unsigned>(k);
-        PFN_vkCmdCopyBuffer copy = reinterpret_cast<PFN_vkCmdCopyBuffer>(dev->fn().vkGetDeviceProcAddr(dev->device(), "vkCmdCopyBuffer"));
+        PFN_vkCmdCopyBuffer copy = dev->fn().vkCmdCopyBuffer;
         CHECK(copy != nullptr, "vkCmdCopyBuffer");
         CHECK(dev->Submit([&](VkCommandBuffer cmd) { VkBufferCopy r{0, 0, 4096}; copy(cmd, a.buffer, b.buffer, 1, &r); }, why), "submit: %s", why.c_str());
         CHECK(std::memcmp(a.map, b.map, 4096) == 0, "copied");
