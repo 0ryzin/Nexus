@@ -2,6 +2,8 @@
 // NEXUS dynamic recompiler (see jit.h).
 #include "jit/jit.h"
 
+#include "jit/ahead.h"
+
 #include <string>
 #include <atomic>
 #include <array>
@@ -142,23 +144,30 @@ const void* SharedCode::Find(unsigned who, u64 key, u64 first, u64 last, u32 ver
     if (!old_.empty()) FreeOld();
     for (u64 p = first; p <= last; ++p) {
         Page& page = pages_[p];
-        page.who |= 1u << who;
+        if (who < 32) page.who |= 1u << who;
         version[p - first] = page.version;
     }
     const auto it = cache_.find(key);
-    return it != cache_.end() ? it->second : nullptr;
+    if (it == cache_.end()) return nullptr;
+    if (who < 32 && !it->second.used) { it->second.used = true; used_.push_back(key); }
+    return it->second.code;
 }
 const void* SharedCode::Publish(unsigned who, u64 key, u64 first, u64 last, const u32 version[2], const u8* code, size_t n, std::unique_ptr<Kept> kept, bool& full, bool& ours) {
     std::lock_guard<std::mutex> g(lock_);
     for (u64 p = first; p <= last; ++p) if (pages_[p].version != version[p - first]) return nullptr;
-    for (u64 p = first; p <= last; ++p) pages_[p].who |= 1u << who;
-    if (const auto it = cache_.find(key); it != cache_.end()) return it->second;
+    const bool core = who < 32; // (not one that translates ahead)
+    if (core) for (u64 p = first; p <= last; ++p) pages_[p].who |= 1u << who;
+    if (const auto it = cache_.find(key); it != cache_.end()) {
+        if (core && !it->second.used) { it->second.used = true; used_.push_back(key); }
+        return it->second.code;
+    }
     const void* const at = now_.arena->Commit(code, n);
     if (!at) { full = true; return nullptr; }
     ours = true;
     if (kept) now_.kept.push_back(std::move(kept));
     for (u64 p = first; p <= last; ++p) pages_[p].keys.push_back(key);
-    cache_[key] = at;
+    cache_[key] = {at, core};
+    if (core) used_.push_back(key);
     if (const auto l = links_.find(key); l != links_.end()) Lead(*l->second, at); // blocks that go here now go directly
     return at;
 }
@@ -168,7 +177,7 @@ const Link* SharedCode::LinkTo(u64 key) {
     if (!l) {
         l = std::make_unique<Link>();
         const auto it = cache_.find(key);
-        l->code = it != cache_.end() ? it->second : leave_;
+        l->code = it != cache_.end() ? it->second.code : leave_;
     }
     return l.get();
 }
@@ -459,10 +468,12 @@ const void* Jit::Lookup(u64 key) {
         u32 version[2] = {};
         code = shared_->Find(index_, key, first, last, version);
         if (code) break;
+        if (CodeAhead* const a = shared_->ahead_.load(std::memory_order_acquire)) a->Near(key); // (the others begin while this one is made)
         code = Translate(key, first, last, version, again);
         if (!code && !again) return nullptr;
         if (shared_->restarts_ != restarts_) return nullptr; // (all the code was dropped meanwhile: Run begins with it)
     }
+    if (CodeAhead* const a = shared_->ahead_.load(std::memory_order_acquire)) a->Near(key);
     const auto took = std::chrono::steady_clock::now() - t0;
     stats_.compile_seconds += std::chrono::duration<double>(took).count();
     Work::Did(Work::Code, static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(took).count()));
@@ -473,6 +484,19 @@ const void* Jit::Lookup(u64 key) {
     cache_[key] = code;
     fast_[FastIndex(key)] = {key, code};
     return code;
+}
+
+bool Jit::Prepare(u64 key) {
+    if (!enter_) return false;
+    const bool a32 = (key >> 62) & 1;
+    const u64 pc = a32 ? key & 0xFFFFFFFFu : key & ~kFpcrBits;
+    const u64 first = pc >> 12, last = (a32 ? std::min<u64>(pc + 3, 0xFFFFFFFFu) : pc) >> 12;
+    u32 word = 0, version[2] = {};
+    if (a32 ? mem_.Read(pc, &word, 2, Access::Execute) != MemFault::None : (pc & 3) || mem_.Read(pc, &word, 4, Access::Execute) != MemFault::None) return false; // (a module that is not there yet)
+    if (shared_->Find(~0u, key, first, last, version)) return false;
+    preparing_ = true;
+    bool again = false;
+    return Translate(key, first, last, version, again) != nullptr;
 }
 
 // Null: `again` says whether to try once more (the bytes changed under it); if not, the interpreter runs the instruction.
@@ -524,12 +548,13 @@ const void* Jit::Translate(u64 key, u64 first, u64 last, const u32 version[2], b
     if (opt_.isa == HostIsa::X64) {
         x64::Emitter e;
         if (!CompileX64(b, env, e).empty()) return nullptr;
-        code = shared_->Publish(index_, key, first, last, version, e.code().data(), bytes = e.code().size(), std::move(kept), full, ours);
+        code = shared_->Publish(preparing_ ? ~0u : index_, key, first, last, version, e.code().data(), bytes = e.code().size(), std::move(kept), full, ours);
     } else {
         a64::Emitter e;
         if (!CompileA64(b, env, e).empty()) return nullptr;
-        code = shared_->Publish(index_, key, first, last, version, reinterpret_cast<const u8*>(e.code().data()), bytes = e.code().size() * 4, std::move(kept), full, ours);
+        code = shared_->Publish(preparing_ ? ~0u : index_, key, first, last, version, reinterpret_cast<const u8*>(e.code().data()), bytes = e.code().size() * 4, std::move(kept), full, ours);
     }
+    if (full && preparing_) return nullptr; // (the cores decide)
     if (full) { // start over
         shared_->Restart(restarts_);
         ++stats_.arena_resets;

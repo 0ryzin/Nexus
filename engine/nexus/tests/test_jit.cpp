@@ -21,6 +21,7 @@
 #include "cpu/a32_interp.h"
 #include "../tools/a64_host_sim.h"
 #include "cpu/a64_decode.h"
+#include "jit/ahead.h"
 #include "jit/jit.h"
 #include "memory/address_space.h"
 
@@ -292,6 +293,45 @@ void CoresAndDevices() {
     CHECK(seen > 0, "the cores wrote meanwhile (%d)", seen);
 }
 
+// What one run came to is translated for the next one before it gets there (jit/ahead.h).
+void AheadTests() {
+    if (g_a64_host) return;
+    std::vector<u32> code; // 3000 blocks: x0 = x0 * 3 + k, then to the next one through a register
+    for (u32 k = 0; k < 3000; ++k) for (u32 w : {0x8B000400u, 0x91000000u | (k & 0xFFF) << 10, 0x10000062u, 0xD61F0040u}) code.push_back(w); // add x0, x0, x0, lsl #1; add x0, x0, #k; adr x2, #12; br x2
+    for (size_t k = 2; k < code.size(); k += 4) code[k] = 0x10000042u; // adr x2, #8: behind the branch
+    code.push_back(0xD4200000u); // brk
+    std::vector<u64> used;
+    u64 x0 = 0;
+    for (const bool ahead : {false, true}) {
+        mem::AddressSpace m(39);
+        m.MapNew(kBase, 0x10000, mem::PermRWX);
+        m.Write(kBase, code.data(), code.size() * 4);
+        jit::SharedCode shared;
+        std::unique_ptr<jit::CodeAhead> a;
+        if (ahead) {
+            std::vector<u64> keys = used;
+            keys.push_back(0x7000000000ull); // (not there)
+            a = std::make_unique<jit::CodeAhead>(shared, m, jit::JitOptions{}, keys, 3);
+            shared.SetAhead(a.get());
+            a->Near(used[0]);
+            for (int k = 0; k < 2000 && a->made() < 3000; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        jit::Jit j(m, Host({}));
+        j.Share(shared);
+        j.state().pc = kBase;
+        j.state().x[0] = 7;
+        const HaltInfo h = j.Run(1'000'000);
+        CHECK(h.reason == Halt::Brk && j.instructions() == 12000, "ahead: halt %d after %llu", int(h.reason), (unsigned long long)j.instructions());
+        if (ahead) {
+            CHECK(j.state().x[0] == x0, "ahead: the same result");
+            CHECK(a->made() >= 2900 && j.stats().blocks_compiled < 100, "ahead: %llu made ahead, %llu by the core", (unsigned long long)a->made(), (unsigned long long)j.stats().blocks_compiled);
+            const auto all = jit::CodeAhead::Merge(used, shared.Used(), 1 << 20);
+            CHECK(all == used, "ahead: nothing new (%zu, %zu)", all.size(), used.size());
+        } else { x0 = j.state().x[0]; used = shared.Used(); CHECK(used.size() >= 3000, "ahead: %zu blocks used", used.size()); }
+        shared.SetAhead(nullptr);
+    }
+}
+
 void BudgetTests() {
     std::mt19937_64 r(5);
     // a straight-line block of 20 adds, then a loop: every budget from 1 to 60 stops at the same place
@@ -423,6 +463,7 @@ int main(int argc, char** argv) {
     WatchTest();
     CoresAndDevices();
     BudgetTests();
+    AheadTests();
     HighPcTest();
     ZeroBlockTest();
     A32Tests();

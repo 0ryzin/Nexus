@@ -8,6 +8,7 @@
 // inside the block (counted in Stats). Code changes are picked up through InvalidateRange (called
 // for IC IVAU by guest code, and by the kernel when it unmaps or reprotects memory).
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -59,6 +60,7 @@ struct JitStats {
 std::string OneByOne(unsigned most);
 
 class Jit;
+class CodeAhead;
 // The translated code of one process. Its emulated cores each have a recompiler (Jit) and all run the same code: what one of
 // them has translated the others find here, so a block is made once and is in memory once. Each keeps for itself where the
 // blocks are that it has run (its own table needs no lock), and is told when one of them is out of date. A Jit that is by
@@ -74,6 +76,9 @@ public:
     // inside generated code).
     void Changed(u64 addr, u64 size);
     size_t blocks() const { std::lock_guard<std::mutex> g(lock_); return cache_.size(); }
+    // Keys of the blocks that the program came to, in the order of their first use, from the `from`th on (jit/ahead.h).
+    std::vector<u64> Used(size_t from = 0) const { std::lock_guard<std::mutex> g(lock_); return {used_.begin() + static_cast<std::ptrdiff_t>(std::min(from, used_.size())), used_.end()}; }
+    void SetAhead(CodeAhead* a) { ahead_.store(a, std::memory_order_release); } // (before the cores run, or when they do not any more)
 
 private:
     friend class Jit;
@@ -102,7 +107,10 @@ private:
     size_t capacity_ = 0;
     Chunk now_;
     std::vector<Chunk> old_;
-    std::unordered_map<u64, const void*> cache_;
+    struct Made { const void* code = nullptr; bool used = false; };
+    std::unordered_map<u64, Made> cache_;
+    std::vector<u64> used_;
+    std::atomic<CodeAhead*> ahead_{nullptr};
     std::unordered_map<u64, std::unique_ptr<Link>> links_; // by target; they stay
     std::unordered_map<u64, Page> pages_;
     std::atomic<u64> restarts_{1};
@@ -125,6 +133,8 @@ public:
     void InvalidateAll();
     // Joins the recompilers of the process's other cores (before the first Run).
     void Share(SharedCode& s);
+    // Translates a block that is not there yet for the others, without running anything; whether it did. (A recompiler that only does this.)
+    bool Prepare(u64 key);
     // From any thread: as InvalidateRange, before generated code is entered the next time.
     void InvalidateLater(u64 addr, u64 size);
     const JitStats& stats() const { return stats_; }
@@ -208,6 +218,7 @@ private:
     std::vector<std::pair<u64, u64>> later_; // InvalidateLater's ranges
     std::atomic<bool> any_later_{false};
     bool dump_ir_ = false;
+    bool preparing_ = false;
 };
 
 } // namespace nexus::jit

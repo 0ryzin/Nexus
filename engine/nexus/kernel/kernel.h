@@ -209,8 +209,19 @@ private:
     std::map<std::string, ServiceFactory> named_ports_, services_;
     std::map<const Process*, std::array<std::unique_ptr<cpu::Interpreter>, kCoreCount>> cores_;
     std::map<const Process*, std::array<std::unique_ptr<cpu::A32Interpreter>, kCoreCount>> cores32_;
+public:
+    // The recompiled code of a program (jit/ahead.h): what earlier runs came to is translated before this one needs it; and what this
+    // one came to, from the `from`th block on (any thread). `identity`: of the program's code and where it is.
+    void TranslateAhead(Process& p, std::vector<u64> keys);
+    std::vector<u64> CodeUsed(Process& p, size_t from);
+    u64 CodeAheadMade(Process& p);
+    static u64 CodeIdentity(const Process& p);
+
+private:
+    static jit::JitOptions OptionsFor(const Process& p);
     struct ProcessCode; // a process's recompilers and their memory observer (kernel.cpp)
     std::map<const Process*, std::unique_ptr<ProcessCode>> jits_;
+    ProcessCode& CodeOf(Process& p);
     jit::Jit& JitFor(Process& p, u32 core); // without core_threads the one of core 0 runs all
 
     // ---- a host thread per core (cores.cpp) ----

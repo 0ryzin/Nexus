@@ -3,6 +3,8 @@
 // Original NEXUS code; design in docs/stage2/KERNEL.md.
 #include "common/host_stats.h"
 #include "kernel/kernel.h"
+
+#include "jit/ahead.h"
 #include "kernel/svc32.h"
 
 #include <set>
@@ -466,28 +468,61 @@ struct Kernel::ProcessCode final : mem::WriteObserver {
     std::shared_ptr<mem::AddressSpace> memory;
     jit::SharedCode shared;
     std::array<std::unique_ptr<jit::Jit>, kCoreCount> jits;
+    std::unique_ptr<jit::CodeAhead> ahead;
     void OnGuestWrite(u64 addr, size_t n) override { shared.Changed(addr, n); }
-    ~ProcessCode() override { memory->RemoveWriteObserver(this); }
+    ~ProcessCode() override { shared.SetAhead(nullptr); ahead.reset(); memory->RemoveWriteObserver(this); }
 };
 
-jit::Jit& Kernel::JitFor(Process& p, u32 core) {
-    if (!opt_.core_threads) core = 0;
+Kernel::ProcessCode& Kernel::CodeOf(Process& p) {
     auto& code = jits_[&p];
     if (!code) {
         code = std::make_unique<ProcessCode>();
         code->memory = p.memory;
         p.memory->AddWriteObserver(code.get());
     }
+    return *code;
+}
+jit::JitOptions Kernel::OptionsFor(const Process& p) {
+    jit::JitOptions o;
+    o.translate.a78c = p.switch2;
+    // for all of the cores together (memory is only taken as it fills); code that is full is made anew as it is used
+    const u64 ram = HostStats::Installed() >> 30;
+    o.code_capacity = size_t{ram && ram < 11 ? 256u : 512u} << 20;
+    return o;
+}
+void Kernel::TranslateAhead(Process& p, std::vector<u64> keys) {
+    if (!opt_.use_jit || !opt_.core_threads || keys.empty()) return;
+    ProcessCode& code = CodeOf(p);
+    const unsigned threads = std::clamp(std::thread::hardware_concurrency() / 3, 1u, 5u);
+    code.ahead = std::make_unique<jit::CodeAhead>(code.shared, *p.memory, OptionsFor(p), std::move(keys), threads);
+    code.shared.SetAhead(code.ahead.get());
+}
+std::vector<u64> Kernel::CodeUsed(Process& p, size_t from) { return opt_.use_jit ? CodeOf(p).shared.Used(from) : std::vector<u64>{}; }
+u64 Kernel::CodeAheadMade(Process& p) { const auto& a = CodeOf(p).ahead; return a ? a->made() : 0; }
+u64 Kernel::CodeIdentity(const Process& p) { // some of each module's code, and where it is
+    u64 h = 0xCBF29CE484222325ull;
+    const auto mix = [&h](u64 v) { h = (h ^ v) * 0x100000001B3ull; h ^= h >> 29; };
+    for (u64 at = 0; at < p.memory->limit();) {
+        const mem::RegionInfo r = p.memory->QueryRegion(at);
+        if (!r.size) break;
+        if (r.perm & mem::PermX) {
+            mix(r.base);
+            mix(r.size);
+            for (u64 k = 0; k < r.size; k += 0x4000) { u64 v = 0; if (p.memory->Read(r.base + k, &v, 8, Access::Execute) == MemFault::None) mix(v); }
+        }
+        at = r.base + r.size;
+    }
+    return h;
+}
+
+jit::Jit& Kernel::JitFor(Process& p, u32 core) {
+    if (!opt_.core_threads) core = 0;
+    ProcessCode* const code = &CodeOf(p);
     auto& j = code->jits[core];
     if (!j) {
-        jit::JitOptions o;
-        o.translate.a78c = p.switch2;
-        // for all of the cores together (memory is only taken as it fills); code that is full is made anew as it is used
-        const u64 ram = HostStats::Installed() >> 30;
-        o.code_capacity = size_t{ram && ram < 11 ? 256u : 512u} << 20;
-        j = std::make_unique<jit::Jit>(*p.memory, o);
+        j = std::make_unique<jit::Jit>(*p.memory, OptionsFor(p));
         j->read_counter = [this, &p] { return p.GuestTicks(Ticks()); };
-        j->on_icache_invalidate = [c = code.get()](u64 addr) { c->shared.Changed(addr & ~u64{63}, 64); };
+        j->on_icache_invalidate = [c = code](u64 addr) { c->shared.Changed(addr & ~u64{63}, 64); };
         j->Share(code->shared);
     }
     return *j;

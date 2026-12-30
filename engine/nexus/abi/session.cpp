@@ -19,6 +19,7 @@
 #include <fstream>
 #include <map>
 
+#include "abi/code_kept.h"
 #include "audio/core.h"
 #include "common/host_stats.h"
 #include "common/png.h"
@@ -892,6 +893,14 @@ void Session::Run() {
         if (!making.empty()) fsys::remove(making, guard); // (they are made)
         prebuilt_ = pipelines_ = renderer->pipelines();
         if (stop_) return SetState("stopped");
+        // The game's code that earlier runs came to is translated a little before this one comes to it (jit/ahead.h).
+        std::unique_ptr<CodeKept> code_kept;
+        if (opt.use_jit && opt.core_threads) {
+            char name[48];
+            std::snprintf(name, sizeof name, "%016llx.%d.code", static_cast<unsigned long long>(program_id_ ? program_id_ : std::hash<std::string>{}(req_.game)), program);
+            code_kept = std::make_unique<CodeKept>(rt.kernel(), rt.process(), own / "code" / name);
+            trail_.Add("code: " + std::to_string(code_kept->before()) + " blocks of earlier runs are known");
+        }
         *loading = false;
         Stage("");
         if (!saver) saver = std::make_unique<Saver>(*disk);
