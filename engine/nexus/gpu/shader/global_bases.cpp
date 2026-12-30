@@ -278,6 +278,33 @@ public:
         else { ir::HandleExpr x; x.terms = {{b.slot, b.offset}}; s.exprs = {x}; }
         return &sets_[Number(std::move(s))];
     }
+    // What a value comes from in the end (inputs, special registers, constants), as far as it can be followed: for the report.
+    std::string Leaves(u32 v) {
+        std::set<std::string> found;
+        std::set<u32> seen;
+        std::vector<u32> todo{v};
+        for (size_t n = 0; !todo.empty() && n < 4000; ++n) {
+            const u32 at = todo.back();
+            todo.pop_back();
+            if (!seen.insert(at).second) continue;
+            const ir::Inst& in = p_.insts[at];
+            char t[48];
+            if (in.op == Opcode::Imm) continue;
+            if (in.op == Opcode::GetInput) { std::snprintf(t, sizeof t, "input 0x%x mode %u", in.imm, in.aux); found.insert(t); }
+            else if (in.op == Opcode::GetSpecial) { std::snprintf(t, sizeof t, "special 0x%x", in.imm); found.insert(t); }
+            else if (in.op == Opcode::GetCbuf && in.nargs == 1 && p_.insts[in.args[0]].op == Opcode::Imm) { std::snprintf(t, sizeof t, "c%u[0x%x]", in.imm, p_.insts[in.args[0]].imm); found.insert(t); continue; }
+            else if (in.op == Opcode::GetReg) {
+                if (auto it = source_.find(at); it != source_.end()) { todo.push_back(it->second); continue; }
+                std::set<u32> ways;
+                if (block_of_[at] != ~0u) Entering(block_of_[at], in.imm, ways, [&](u32 w) { todo.push_back(w); return true; }, true);
+                continue;
+            } else if (in.op == Opcode::GlobalLoad || in.op == Opcode::TexComp || in.op == Opcode::GlobalAtomic) found.insert(ir::OpcodeName(in.op));
+            for (u32 k = 0; k < in.nargs; ++k) todo.push_back(in.args[k]);
+        }
+        std::string out = "; it comes from";
+        for (const std::string& f : found) out += (out.back() == 'm' ? " " : ", ") + f;
+        return out.substr(0, 400);
+    }
     // How the program makes a value that is not understood: for the report.
     std::string Describe(u32 v, int depth = 0) {
         const ir::Inst& in = p_.insts[v];
@@ -704,7 +731,7 @@ std::map<u32, std::vector<ir::HandleExpr>> TraceCbufWords(const ir::Program& p, 
     for (u32 v : values) {
         const auto* s = t.Alternatives(t.Of(v));
         if (s && std::any_of(s->exprs.begin(), s->exprs.end(), [](const auto& x) { return !x.terms.empty(); })) out[v] = s->exprs;
-        else others[v] = t.Describe(v).substr(0, 400);
+        else others[v] = t.Describe(v).substr(0, 400) + t.Leaves(v);
     }
     return out;
 }
