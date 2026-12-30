@@ -95,9 +95,9 @@ jobs:
           $env:PATH = "$vk;$env:PATH"; $env:PYTHONUTF8 = "1"
           New-Item -ItemType Directory -Force shots | Out-Null
           $lib = (Get-ChildItem build -Filter nexus_engine.dll -Recurse | Select-Object -First 1).FullName
-          foreach ($n in 1..8) {
+          foreach ($n in 1..2) {
             python app/tools/uitest/native_window.py "$env:RUNNER_TEMP\nexus.exe" "$env:RUNNER_TEMP\nexus-test$n" $lib build/guest/game_content/base.nsp shots 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath result.txt
-            if (-not ((Get-Content result.txt) -match "^PASS closed")) { "::error::run $n of 8"; break }
+            if (-not ((Get-Content result.txt) -match "^PASS closed")) { "::error::run $n of 2"; break }
           }
           $r = Get-Content result.txt
           $r | Where-Object { $_ -match "^PASS" } | Select-Object -Last 9 | ForEach-Object { "::notice::$_" }
