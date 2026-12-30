@@ -18,6 +18,26 @@
 
 namespace nexus {
 
+// BMI1, BMI2 and LZCNT (AVX2's processors have them, but for a few that hide some).
+inline bool HostHasBmi() {
+#if defined(__x86_64__) || defined(_M_X64)
+    static const bool has = [] {
+#if defined(_MSC_VER)
+        int a[4], b[4];
+        __cpuidex(a, 7, 0);
+        __cpuid(b, static_cast<int>(0x80000001u));
+        return (a[1] >> 3 & 1) && (a[1] >> 8 & 1) && (b[2] >> 5 & 1);
+#else
+        u32 a[4] = {}, b[4] = {};
+        return __get_cpuid_count(7, 0, &a[0], &a[1], &a[2], &a[3]) && __get_cpuid(0x80000001u, &b[0], &b[1], &b[2], &b[3]) && (a[1] >> 3 & 1) && (a[1] >> 8 & 1) && (b[2] >> 5 & 1);
+#endif
+    }();
+    return has;
+#else
+    return false;
+#endif
+}
+
 // AVX2 and FMA, and the system keeps their registers.
 inline bool HostHasAvx2Fma() {
 #if defined(__x86_64__) || defined(_M_X64)

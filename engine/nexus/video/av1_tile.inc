@@ -1474,6 +1474,81 @@ private:
         const int set = TxSet(tx);
         return (b_->is_inter ? Tx_Type_In_Set_Inter[set][t] : Tx_Type_In_Set_Intra[set][t]) ? t : static_cast<int>(DCT_DCT);
     }
+    // ---- the levels and signs of a block's coefficients: most of the work of reading a film. In functions of their own, where the decoder's
+    // state stays in registers, and once more for processors that have shifts by registers (BMI2) and forms with three operands (AVX2).
+    struct Levels { u8* lv; const u32* at; u16 (*base)[5]; u16 (*br)[5]; u32* found; int eob; ptrdiff_t ls; };
+    struct Signs { const u32* found; const u16* q; const u8* matrix; int denom, top; };
+    static constexpr u8 kKept[16] = {0, 65, 130, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207};
+    [[gnu::always_inline]] static int More(Symbols& sym, u16 (*br)[5], int level, int near, u32 place) { // past 2: steps of up to 3, four times at most
+        u16* const cdf = br[std::min((near + 1) >> 1, 6) + 7 * static_cast<int>(place >> 27)];
+        for (int i = 0; i < 4; ++i) { const int v = sym.Get4(cdf); level += v; if (v < 3) break; }
+        return level;
+    }
+    template <int kind> [[gnu::always_inline]] static u32 RestOf(Symbols& state, const Levels& a, u32 many) {
+        Symbols sym = state;
+        u8* const lv = a.lv;
+        const u32* const at = a.at;
+        u16 (*const base)[5] = a.base;
+        u16 (*const br)[5] = a.br;
+        u32* const found = a.found;
+        const ptrdiff_t ls = a.ls;
+        for (int c = a.eob - 2; c >= 0; --c) {
+            const u32 place = at[c];
+            u8* const l = lv + (place >> 10 & 2047);
+            const int near = l[1] + l[ls] + (kind == 0 ? l[ls + 1] : kind == 1 ? l[2] : l[2 * ls]);
+            int k;
+            if (kind == 0 && !c) k = 0;
+            else {
+                const int mag = (near >> 6) + (kind == 0 ? (l[2] >> 6) + (l[2 * ls] >> 6) : kind == 1 ? (l[3] >> 6) + (l[4] >> 6) : (l[3 * ls] >> 6) + (l[4 * ls] >> 6));
+                k = std::min((mag + 1) >> 1, 4) + static_cast<int>(place >> 21 & 63);
+            }
+            int level = sym.Get4(base[k]);
+            if (level > 2) level = More(sym, br, level, near & 63, place);
+            *l = kKept[level];
+            found[many] = (place & 1023) | static_cast<u32>(level) << 10 | static_cast<u32>(!c) << 31;
+            many += level != 0;
+        }
+        state = sym;
+        return many;
+    }
+    [[gnu::noinline]] u32 Golomb(Symbols& sym) {
+        int n = 0;
+        while (!sym.Bool()) if (++n == 32) Bad("a coefficient without an end");
+        u32 v = 1;
+        while (n--) v = v << 1 | static_cast<u32>(sym.Bool());
+        return v + 14;
+    }
+    [[gnu::always_inline]] u32* SignsOf(Symbols& state, const Signs& a, u32 many, u32* next, int& sum, int& dc) {
+        Symbols sym = state;
+        const u32* const found = a.found;
+        const u32 qac = a.q[1];
+        u32 cul = static_cast<u32>(sum);
+        while (many) {
+            const u32 one_of = found[--many], pos = one_of & 1023;
+            u32 level = one_of >> 10 & 63u;
+            const int sign = static_cast<int>(sym.Even());
+            if (level > 14) { state = sym; level = Golomb(state) & 0xFFFFF; sym = state; }
+            if (!pos) dc = sign ? 1 : 2;
+            cul = std::min<u32>(63, cul + level);
+            u32 k = pos ? qac : a.q[0];
+            if (a.matrix) k = (k * a.matrix[pos] + 16) >> 5;
+            const int v = static_cast<int>((u64{level} * k & 0xFFFFFF) >> a.denom);
+            *next++ = static_cast<u32>((std::min(v, a.top - 1 + sign) ^ -sign) + sign) << 10 | pos;
+        }
+        sum = static_cast<int>(cul);
+        state = sym;
+        return next;
+    }
+    template <int kind> [[gnu::noinline]] static u32 Rest(Symbols& s, const Levels& a, u32 many) { return RestOf<kind>(s, a, many); }
+#if defined(NEXUS_AV1_SSE2) && (defined(__clang__) || defined(__GNUC__))
+#define NEXUS_AV1_FAST [[gnu::target("avx2,bmi,bmi2,lzcnt"), gnu::noinline]]
+#else
+#define NEXUS_AV1_FAST [[gnu::noinline]]
+#endif
+    template <int kind> NEXUS_AV1_FAST static u32 RestFast(Symbols& s, const Levels& a, u32 many) { return RestOf<kind>(s, a, many); }
+    NEXUS_AV1_FAST u32* SignsFast(Symbols& s, const Signs& a, u32 many, u32* next, int& sum, int& dc) { return SignsOf(s, a, many, next, sum, dc); }
+#undef NEXUS_AV1_FAST
+
     void Coefficients(int p, int px, int py, int tx) {
         const int x4 = px >> 2, y4 = py >> 2, sx = Sx(p), sy = Sy(p), w4 = Tx_Width[tx] >> 2, h4 = Tx_Height[tx] >> 2;
         const int size_ctx = (Tx_Size_Sqr[tx] + Tx_Size_Sqr_Up[tx] + 1) >> 1, uv = p > 0;
@@ -1543,38 +1618,18 @@ private:
         {
             auto* const base = cdf_.base[size_ctx][uv];
             auto* const br = cdf_.br[std::min(size_ctx, 3)][uv];
-            const auto more = [&](int level, int near, u32 place) { // past 2: steps of up to 3, four times at most
-                u16* const cdf = br[std::min((near + 1) >> 1, 6) + 7 * static_cast<int>(place >> 27)];
-                for (int i = 0; i < 4; ++i) { const int v = sym.Get4(cdf); level += v; if (v < 3) break; }
-                return level;
-            };
-            static constexpr u8 kKept[16] = {0, 65, 130, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207};
             {
                 const int c = eob - 1, k = !c ? 0 : c <= (height << bwl) / 8 ? 1 : c <= (height << bwl) / 4 ? 2 : 3;
                 int level = sym.S(cdf_.base_eob[size_ctx][uv][k]) + 1;
-                if (level > 2) level = more(level, 0, at[c]); // (nothing is around the last one)
+                if (level > 2) level = More(sym, br, level, 0, at[c]); // (nothing is around the last one)
                 lv[at[c] >> 10 & 2047] = kKept[level];
                 found[many++] = (at[c] & 1023) | static_cast<u32>(level) << 10 | static_cast<u32>(!c) << 31;
             }
-            const auto rest = [&]<int kind>(std::integral_constant<int, kind>) {
-                for (int c = eob - 2; c >= 0; --c) {
-                    const u32 place = at[c];
-                    u8* const l = lv + (place >> 10 & 2047);
-                    const int near = l[1] + l[ls] + (kind == 0 ? l[ls + 1] : kind == 1 ? l[2] : l[2 * ls]);
-                    int k;
-                    if (kind == 0 && !c) k = 0;
-                    else {
-                        const int mag = (near >> 6) + (kind == 0 ? (l[2] >> 6) + (l[2 * ls] >> 6) : kind == 1 ? (l[3] >> 6) + (l[4] >> 6) : (l[3 * ls] >> 6) + (l[4 * ls] >> 6));
-                        k = std::min((mag + 1) >> 1, 4) + static_cast<int>(place >> 21 & 63);
-                    }
-                    int level = sym.Get4(base[k]);
-                    if (level > 2) level = more(level, near & 63, place);
-                    *l = kKept[level];
-                    found[many] = (place & 1023) | static_cast<u32>(level) << 10 | static_cast<u32>(!c) << 31;
-                    many += level != 0;
-                }
-            };
-            if (cls == 0) rest(std::integral_constant<int, 0>{}); else if (cls == 1) rest(std::integral_constant<int, 1>{}); else rest(std::integral_constant<int, 2>{});
+            const Levels a{lv, at, base, br, found, eob, ls};
+            const bool fast = fast_;
+            if (cls == 0) many = fast ? RestFast<0>(sym, a, many) : Rest<0>(sym, a, many);
+            else if (cls == 1) many = fast ? RestFast<1>(sym, a, many) : Rest<1>(sym, a, many);
+            else many = fast ? RestFast<2>(sym, a, many) : Rest<2>(sym, a, many);
         }
         int cul = 0, dc_cat = 0;
         const u16* const q = quant_[b_->segment][p];
@@ -1584,32 +1639,22 @@ private:
         const int top = 1 << (7 + s_.bit_depth);
         u32* const word = tape_->Room(static_cast<size_t>(eob) + 1);
         u32* next = word + 1;
-        while (many) {
-            const u32 one_of = found[--many];
-            const int pos = static_cast<int>(one_of & 1023);
+        if (many && found[many - 1] >> 31) { // the first of all: its sign goes by the neighbours'
+            const u32 one_of = found[--many], pos = one_of & 1023;
+            int near = 0;
+            for (int i = 0; i < an; ++i) near += ad[i] == 1 ? -1 : ad[i] == 2;
+            for (int i = 0; i < ln; ++i) near += ld[i] == 1 ? -1 : ld[i] == 2;
+            const int sign = sym.S(cdf_.dc_sign[uv][near < 0 ? 1 : near > 0 ? 2 : 0]);
             u32 level = one_of >> 10 & 63u;
-            int sign;
-            if (one_of >> 31) {
-                int s = 0;
-                for (int i = 0; i < an; ++i) s += ad[i] == 1 ? -1 : ad[i] == 2;
-                for (int i = 0; i < ln; ++i) s += ld[i] == 1 ? -1 : ld[i] == 2;
-                sign = sym.S(cdf_.dc_sign[uv][s < 0 ? 1 : s > 0 ? 2 : 0]);
-            } else sign = sym.Bool();
-            if (level > 14) {
-                int n = 0;
-                while (!sym.Bool()) if (++n == 32) Bad("a coefficient without an end");
-                u32 v = 1;
-                while (n--) v = v << 1 | static_cast<u32>(sym.Bool());
-                level = v + 14;
-            }
+            if (level > 14) level = Golomb(sym);
             if (!pos) dc_cat = sign ? 1 : 2;
             level &= 0xFFFFF;
-            cul = static_cast<int>(std::min<u32>(63, static_cast<u32>(cul) + level));
-            u32 k = q[pos != 0];
-            if (matrix) k = (k * matrix[pos] + 16) >> 5;
-            const int v = static_cast<int>((u64{level} * k & 0xFFFFFF) >> denom);
-            *next++ = static_cast<u32>((std::min(v, top - 1 + sign) ^ -sign) + sign) << 10 | static_cast<u32>(pos);
+            cul = static_cast<int>(std::min<u32>(63, level));
+            const int v = static_cast<int>((u64{level} * (matrix ? (q[pos != 0] * matrix[pos] + 16u) >> 5 : q[pos != 0]) & 0xFFFFFF) >> denom);
+            *next++ = static_cast<u32>((std::min(v, top - 1 + sign) ^ -sign) + sign) << 10 | pos;
         }
+        const Signs a{found, q, matrix, denom, top};
+        next = fast_ ? SignsFast(sym, a, many, next, cul, dc_cat) : SignsOf(sym, a, many, next, cul, dc_cat);
         sym_ = sym;
         Same(al, cul, w4); Same(ad, dc_cat, w4); Same(ll, cul, h4); Same(ld, dc_cat, h4);
         *word = static_cast<u32>(next - word - 1) | static_cast<u32>(type) << 11 | static_cast<u32>(last_row + 1) << 15 | static_cast<u32>(last_col + 1) << 21 | (eob == 1 && type == DCT_DCT ? kDcOnly : 0);
@@ -1668,6 +1713,7 @@ private:
     bool reading_ = true; // or putting together
     u8 levels_[36 * 36 + 64];
     u32 nonzero_[1024];
+    const bool fast_ = HostHasAvx2Fma() && HostHasBmi();
     alignas(16) i32 coef_[32 * 32] = {};
     alignas(16) i16 pred_[3][kPredStride * 128];
     i16 scaled_[128 * (2 * 128 + 16)];

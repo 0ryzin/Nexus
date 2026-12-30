@@ -22,6 +22,7 @@
 #define NEXUS_AV1_SSE2 1
 #endif
 
+#include "common/host_cpu.h"
 #include "video/av1_dsp.h"
 
 namespace nexus::video {
@@ -167,7 +168,7 @@ struct Symbols {
         have = -15; // (the first bit of the value is 0, then 15 bits of the stream)
         Fill();
     }
-    void Fill() {
+    [[gnu::always_inline]] void Fill() {
         if (end - p >= 8) { // as many whole bytes as fit, at once (what is below them is there twice, the same both times)
             u64 v;
             std::memcpy(&v, p, 8);
@@ -178,10 +179,10 @@ struct Symbols {
             have += 8 * n;
             return;
         }
-        FillSlowly();
+        *this = Slowly(*this); // (by value: the state's address is never taken, so it can stay in registers)
     }
-    void FillSlowly() { while (have <= 40) { const u8 b = p < end ? *p++ : 0; window |= u64{static_cast<u8>(~b)} << (40 - have); have += 8; } }
-    void Turn(u32 r) {
+    [[gnu::noinline]] static Symbols Slowly(Symbols s) { while (s.have <= 40) { const u8 b = s.p < s.end ? *s.p++ : 0; s.window |= u64{static_cast<u8>(~b)} << (40 - s.have); s.have += 8; } return s; }
+    [[gnu::always_inline]] void Turn(u32 r) {
         const int k = std::countl_zero(r) - 16;
         range = r << k;
         window <<= k;
@@ -203,7 +204,7 @@ struct Symbols {
             const int count = cdf[n], rate = 3 + (count > 15) + (count > 31) + (n > 3 ? 2 : n > 1 ? 1 : 0);
             for (int i = 0; i < s; ++i) cdf[i] = static_cast<u16>(cdf[i] - (cdf[i] >> rate));
             for (int i = s; i < n - 1; ++i) cdf[i] = static_cast<u16>(cdf[i] + ((32768 - cdf[i]) >> rate));
-            cdf[n] = static_cast<u16>(count + (count < 32));
+            cdf[n] = static_cast<u16>(count + 1 - (count >> 5));
         }
         return s;
     }
@@ -214,20 +215,23 @@ struct Symbols {
         const __m128i c = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(cdf)), inverse = _mm_sub_epi16(_mm_set1_epi16(-32768), c);
         // ((r * (inverse >> 6)) >> 1) + 4 * (3 - i), r being the range's high byte: as the upper half of a product of 16 bits
         const __m128i cut = _mm_add_epi16(_mm_mulhi_epu16(_mm_slli_epi16(_mm_srli_epi16(inverse, 6), 7), _mm_set1_epi16(static_cast<i16>(range & 0xFF00))), _mm_set_epi16(0, 0, 0, 0, 0, 4, 8, 12));
-        const __m128i value = _mm_set1_epi16(static_cast<i16>(window >> 48)), past = _mm_cmpeq_epi16(_mm_subs_epu16(cut, value), _mm_setzero_si128()); // where value >= cut
-        const int s = std::countr_zero(static_cast<u32>(_mm_movemask_epi8(past))) >> 1;
-        alignas(16) u16 at[10];
-        at[1] = static_cast<u16>(range);
-        _mm_storel_epi64(reinterpret_cast<__m128i*>(at + 2), cut);
-        const u32 low = at[2 + s];
+        const __m128i value = _mm_set1_epi16(static_cast<i16>(window >> 48));
+        __m128i past = _mm_cmpeq_epi16(_mm_subs_epu16(cut, value), _mm_setzero_si128()); // where value >= cut
+#if defined(__clang__) || defined(__GNUC__)
+        __asm__("" : "+x"(past)); // (else the compiler makes three more steps out of the next one)
+#endif
+        const u32 bits = static_cast<u32>(std::countr_zero(static_cast<u32>(_mm_movemask_epi8(past)) | 0x100u)) * 8; // sixteen for each step
+        const int s = static_cast<int>(bits >> 4);
+        const u64 all = static_cast<u64>(_mm_cvtsi128_si64(cut));
+        const u32 low = static_cast<u32>(all >> bits) & 0xFFFF, high = static_cast<u32>((all << 16 | range) >> bits) & 0xFFFF;
         window -= u64{low} << 48;
-        Turn(at[1 + s] - low);
+        Turn(high - low);
         if (adapt) {
-            const u32 count = cdf[4];
-            const __m128i rate = _mm_cvtsi32_si128(static_cast<int>(5 + (count > 15) + (count > 31)));
+            const u32 count = cdf[4]; // up to 32
+            const __m128i rate = _mm_cvtsi32_si128(static_cast<int>(5 + (count >> 4)));
             const __m128i down = _mm_andnot_si128(past, _mm_srl_epi16(c, rate)), up = _mm_and_si128(past, _mm_srl_epi16(inverse, rate));
             _mm_storel_epi64(reinterpret_cast<__m128i*>(cdf), _mm_add_epi16(_mm_sub_epi16(c, down), up));
-            cdf[4] = static_cast<u16>(count + (count < 32));
+            cdf[4] = static_cast<u16>(count + 1 - (count >> 5));
         }
         return s;
 #else
@@ -242,9 +246,9 @@ struct Symbols {
         window -= u64{cur & zero} << 48;
         Turn(cur + ((range - 2 * cur) & zero));
         if (adapt) {
-            const u32 count = cdf[2], rate = 4 + (count > 15) + (count > 31);
+            const u32 count = cdf[2], rate = 4 + (count >> 4);
             cdf[0] = static_cast<u16>(one ? c - (c >> rate) : c + ((32768 - c) >> rate));
-            cdf[2] = static_cast<u16>(count + (count < 32));
+            cdf[2] = static_cast<u16>(count + 1 - (count >> 5));
         }
         return static_cast<int>(one);
     }
@@ -276,13 +280,13 @@ struct Symbols {
         Turn(at[7 + s] - low);
         if (adapt) {
             const u32 count = cdf[n];
-            const __m128i rate = _mm_cvtsi32_si128(static_cast<int>((n > 3 ? 5 : 4) + (count > 15) + (count > 31)));
+            const __m128i rate = _mm_cvtsi32_si128(static_cast<int>((n > 3 ? 5 : 4) + (count >> 4)));
             for (int k = 0; k < kParts; ++k) {
                 const __m128i ones = _mm_load_si128(reinterpret_cast<const __m128i*>(kOnes.v + 8 * k));
                 const __m128i down = _mm_andnot_si128(past[k], _mm_srl_epi16(c[k], rate)), up = _mm_and_si128(past[k], _mm_srl_epi16(inverse[k], rate));
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(cdf + 8 * k), _mm_add_epi16(c[k], _mm_and_si128(_mm_sub_epi16(up, down), ones)));
             }
-            cdf[n] = static_cast<u16>(count + (count < 32));
+            cdf[n] = static_cast<u16>(count + 1 - (count >> 5));
         }
         return s;
     }

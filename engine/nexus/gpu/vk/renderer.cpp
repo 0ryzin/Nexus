@@ -938,6 +938,7 @@ bool VulkanRenderer::SameCode(AddressSpace& as, u64 gpu_addr, const std::vector<
     if (!stamp.valid) return false;
     const AddressSpace::Place at = as.Resolve(gpu_addr, code.size());
     if (!at || !surfaces_.OnlyMirrors(at) || surfaces_.in_place.Copied(at, stamp.device)) return false;
+    stamp.device = surfaces_.in_place.now(); // (the next look need not go through those writes again)
     if (as.Unchanged(gpu_addr, code.size(), stamp)) return true;
     // the processor (or what went back to memory) wrote there: is it something else now?
     MemoryStamp fresh;
