@@ -16,6 +16,9 @@ namespace nexus::gpu::shader {
 
 struct GlobalBases {
     static constexpr u32 kDescriptor = 0x80;
+    // slot + kTable: one of the pointers in that constant buffer, 16 bytes apart (address, size): an array of storage buffers with a
+    // computed index. The offset is the first one's.
+    static constexpr u32 kTable = 0x40;
     std::set<std::pair<u32, u32>> bases; // (constant buffer slot, byte offset of the low word); slot + kDescriptor: the two words are an Ampere constant buffer descriptor
     std::set<u32> images;                // storage image uses whose own memory is accessed
     std::set<std::pair<u32, u32>> written; // of `bases`: the ones stored through (atomics too)

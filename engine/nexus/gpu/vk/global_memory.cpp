@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <set>
 #include <tuple>
 
 #include "common/host_alloc.h"
@@ -379,7 +380,8 @@ std::string GlobalWindows::Add(const shader::CompiledShader& sh, const ConstantB
     if (view_ && !sh.global_unresolved.empty()) { reach_all_ = true; }
     if (view_ && sh.global_stores_anywhere) notify_all_ = true; // every mapping is told
     for (auto [slot, off] : sh.global_bases) {
-        constexpr u32 kDescriptor = shader::GlobalBases::kDescriptor;
+        constexpr u32 kDescriptor = shader::GlobalBases::kDescriptor, kTable = shader::GlobalBases::kTable;
+        if (slot < kDescriptor && slot >= kTable) { AddTable(sh, cbufs[slot - kTable], slot, off, as); continue; }
         const ConstantBufferBinding& cb = cbufs[slot % kDescriptor];
         u64 addr = 0, mbase = 0;
         const bool readable = cb.valid && u64{off} + 8 <= cb.size && cb.Read(as, off, &addr, 8);
@@ -406,6 +408,27 @@ std::string GlobalWindows::Add(const shader::CompiledShader& sh, const ConstantB
         AddRanges(as, mbase, addr - mbase + kUnknownEnd); // the whole mapping: accesses before and after the pointer
     }
     return {};
+}
+
+// An array of storage buffers in a constant buffer: all that its elements can be. What is no address with a size that is there is
+// something else that lies in the same constant buffer.
+void GlobalWindows::AddTable(const shader::CompiledShader& sh, const ConstantBufferBinding& cb, u32 slot, u32 off, AddressSpace& as) {
+    const bool write = sh.global_written.count({slot, off}) != 0;
+    std::vector<u8> words(cb.valid ? std::min<u64>(cb.size, 0x10000) : 0);
+    if (words.empty() || !cb.Read(as, 0, words.data(), words.size())) return;
+    std::set<std::pair<u64, u32>> once;
+    for (u64 at = off & 15; at + 12 <= words.size(); at += 16) {
+        u64 addr = 0;
+        u32 size = 0;
+        std::memcpy(&addr, &words[at], 8);
+        std::memcpy(&size, &words[at + 8], 4);
+        if (!addr || (addr & 3) || !size || addr >> 48 || !once.insert({addr, size}).second || !as.Find(addr)) continue;
+        if (Reached(as, addr, size) != size) continue;
+        Reach r{addr, size, write};
+        r.sized = true;
+        if (write) AddRanges(as, addr, size);
+        reach_.push_back(r);
+    }
 }
 
 std::string GlobalWindows::AddImages(const shader::CompiledShader& sh, const std::vector<u32>& records, AddressSpace& as) {

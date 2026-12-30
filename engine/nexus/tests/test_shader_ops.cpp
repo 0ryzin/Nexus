@@ -583,6 +583,16 @@ int main() {
         });
         g = FindGlobalBases(t);
         CHECK(t.Translated() && g.unresolved.empty() && !g.stores_anywhere && g.written == (std::set<std::pair<u32, u32>>{{1, 0x10}}), "an index from a constant buffer beside the pointer: %s", g.unresolved.c_str());
+        // one of an array of buffers in a constant buffer, by a computed index; and with an index that is no whole element
+        const auto ldcx = [&](u32 rd, u32 slot, u32 off, u32 ra) { return (ldc(rd, slot, off) & ~(u64{0xFF} << 8)) | u64{ra} << 8; };
+        auto v = build([&](Asm& a) {
+            a.Emit(s2r(5, 0x21)); a.Emit(shl(5, 5, 4)); a.Emit(ldcx(2, 4, 0x20, 5)); a.Emit(ldcx(3, 4, 0x24, 5)); a.Emit(s2r(6, 0x22)); a.Emit(add(2, 6, 2)); a.Emit(stg(4, 2, 4));
+        });
+        g = FindGlobalBases(v);
+        CHECK(v.Translated() && g.unresolved.empty() && !g.stores_anywhere && g.written == (std::set<std::pair<u32, u32>>{{4 + GlobalBases::kTable, 0}}), "an array of buffers: %s", g.unresolved.c_str());
+        auto v2 = build([&](Asm& a) { a.Emit(s2r(5, 0x21)); a.Emit(shl(5, 5, 3)); a.Emit(ldcx(2, 4, 0x20, 5)); a.Emit(ldcx(3, 4, 0x24, 5)); a.Emit(stg(4, 2, 4)); });
+        g = FindGlobalBases(v2);
+        CHECK(v2.Translated() && g.stores_anywhere, "an index of 8 bytes: not understood");
         // under one condition the registers get the pointer and the access is done; else they hold something else
         const u64 p0 = u64{7} << 16;
         auto u = build([&](Asm& a) {

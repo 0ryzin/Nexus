@@ -161,6 +161,7 @@ private:
     GuestMemoryView* view_;
     std::vector<Range> ranges_;  // copies: mappings to copy; view: mappings to notify
     void AddRanges(const AddressSpace& as, u64 addr, u64 size);
+    void AddTable(const shader::CompiledShader& sh, const ConstantBufferBinding& cb, u32 slot, u32 off, AddressSpace& as);
     std::vector<Reach> reach_;
     bool reach_all_ = false;     // view: an access through a pointer that was not traced
     bool notify_all_ = false;    // view: a store through a pointer that was not traced

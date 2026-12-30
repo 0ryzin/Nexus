@@ -1837,6 +1837,27 @@ int main(int argc, char** argv) {
             u32 got = 0;
             CHECK(r.Submit(gap) && (r.Get(kOut, &got, 4), got == 0xFF0000FFu), "batching: a compute launch reads a cleared target through global memory (%s; %08x)", gap.c_str(), got);
         }
+        { // one of an array of buffers, by an index: the ones in the array are known, not "anywhere" (Ocarina of Time's culling; with
+          // that, all of the game's memory was made ready for the card)
+            shader_asm::Asm ta; // [t[c0[0]]] = 0x0D15, t at c0[0x20]
+            ta.Emit(shader_programs::Ldc(8, 0, 0)); ta.Emit(Top(0x3848) | 8 | (u64{8} << 8) | (u64{4} << 20) | (u64{7} << 16));
+            for (u32 k = 0; k < 2; ++k) ta.Emit((shader_programs::Ldc(4 + k, 0, 0x20 + 4 * k) & ~(u64{0xFF} << 8)) | (u64{8} << 8));
+            ta.Emit(i32(9, 0xFF, 0x0D15)); ta.Emit(mem(0xeedc, 9, 4, 4));
+            ta.Exit();
+            const auto words = ta.Finish();
+            Rig r(&renderer);
+            const u32 table[8] = {u32(kOut), u32(kOut >> 32), 64, 0, u32(kOut + 0x100), u32((kOut + 0x100) >> 32), 64, 0}, zero = 0;
+            r.Put(kCbuf + 0x320, table, sizeof table);
+            for (u64 at : {kOut + 4, kOut + 0x104}) r.Put(at, &zero, 4);
+            const size_t told = renderer.notices.size();
+            launch(r, words, 1, 0);
+            u32 got[2] = {};
+            const bool ok = r.Submit(gap);
+            r.Get(kOut + 4, &got[0], 4);
+            r.Get(kOut + 0x104, &got[1], 4);
+            CHECK(ok && got[0] == 0 && got[1] == 0x0D15, "one of an array of buffers (%s; %08x %08x)", gap.c_str(), got[0], got[1]);
+            CHECK(renderer.notices.size() == told, "an array of buffers is understood: %s", renderer.notices.size() > told ? renderer.notices.back().c_str() : "");
+        }
         {
             Rig r(&renderer);
             const u32 zero = 0;

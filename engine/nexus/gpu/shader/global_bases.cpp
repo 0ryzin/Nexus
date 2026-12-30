@@ -122,7 +122,9 @@ public:
                 x.index = Root(in.args[0]);
                 x.count = at.slot < 4 ? 0 : at.limit;
                 r = Intern(x);
-            } else if (in.nargs == 1 && p_.insts[in.args[0]].op == Opcode::Imm) r = Base{Base::Known, in.imm, p_.insts[in.args[0]].imm & ~3u};
+            } else if (in.nargs == 1 && p_.insts[in.args[0]].op != Opcode::Imm) {
+                if (const auto k = Added(in.args[0])) r = Base{Base::Known, in.imm + GlobalBases::kTable, *k & 0xC};
+            } else if (in.nargs == 1) r = Base{Base::Known, in.imm, p_.insts[in.args[0]].imm & ~3u};
             break;
         case Opcode::BitcastToU32: case Opcode::BitcastToF32: r = Of(in.args[0]); break;
         case Opcode::Imm: if (exact_) { ir::HandleExpr x; x.constant = in.imm; r = Intern(x); } break;
@@ -521,6 +523,31 @@ private:
         if (s.exprs.size() > kAlternatives) return kNone;
         return Intern(std::move(s));
     }
+    // The constant in a sum: what tells the words of an element of an array apart. Null: the rest of it is seen to be no multiple of 16.
+    std::optional<u32> Added(u32 v, int depth = 0) const {
+        const ir::Inst& in = p_.insts[v];
+        const auto imm = [&](u32 k) { return p_.insts[in.args[k]].op == Opcode::Imm; };
+        if (depth > 16) return {};
+        switch (in.op) {
+        case Opcode::Imm: return in.imm;
+        case Opcode::BitcastToU32: case Opcode::BitcastToF32: return Added(in.args[0], depth + 1);
+        case Opcode::IAdd: {
+            const auto a = Added(in.args[0], depth + 1), b = Added(in.args[1], depth + 1);
+            if (a && b) return *a + *b;
+            return {};
+        }
+        case Opcode::Shl: if (imm(1)) { if (p_.insts[in.args[1]].imm >= 4) return 0; if (const auto a = Added(in.args[0], depth + 1); a) return *a << p_.insts[in.args[1]].imm; } return {};
+        case Opcode::IMul: for (u32 k : {0u, 1u}) if (imm(k) && !(p_.insts[in.args[k]].imm & 15)) return 0; return {};
+        case Opcode::And: for (u32 k : {0u, 1u}) if (imm(k)) { if (!(p_.insts[in.args[k]].imm & 15)) return 0; if ((p_.insts[in.args[k]].imm & 15) == 15 || (p_.insts[in.args[k]].imm & 0xFFFF) == 0xFFFF) return Added(in.args[1 - k], depth + 1); } return {};
+        case Opcode::GetReg:
+            if (auto it = source_.find(v); it != source_.end()) return Added(it->second, depth + 1);
+            return 0;
+        // (what comes from elsewhere is taken for whole elements: the offsets of the two words were found to be 4 apart, and compilers
+        // work out the element's place once for both)
+        case Opcode::GetCbuf: case Opcode::GlobalLoad: case Opcode::Select: return 0;
+        default: return {};
+        }
+    }
     // What an index comes from, when it is only scaled, masked and offset on its way: two arrays indexed by the same.
     u32 Root(u32 v) const {
         for (int n = 0; n < 32; ++n) {
@@ -659,11 +686,12 @@ std::map<u32, u32> GroupGlobalAccesses(const ir::Program& p, u32 most, std::set<
             const ir::Inst& in = p.insts[v];
             if (in.op != Opcode::GlobalLoad && in.op != Opcode::GlobalStore && in.op != Opcode::GlobalAtomic) continue;
             const Base lo = in.aux ? Base{} : t.Address(in);
-            const std::pair<u32, u32> key = in.aux ? std::pair{kImageSlot + in.aux - 1, 0u} : lo.kind == Base::Known ? std::pair{lo.slot, lo.offset} : std::pair{~0u, in.guest_offset};
+            const bool table = lo.kind == Base::Known && lo.slot < kDescriptor && lo.slot >= GlobalBases::kTable; // (another buffer each time, perhaps)
+            const std::pair<u32, u32> key = in.aux ? std::pair{kImageSlot + in.aux - 1, 0u} : lo.kind == Base::Known && !table ? std::pair{lo.slot, lo.offset} : std::pair{~0u, in.guest_offset};
             if (untraced && !in.aux && lo.kind != Base::Known && t.Addresses(in).empty()) untraced->insert(v);
             const auto [it, fresh] = groups.try_emplace(key, static_cast<u32>(groups.size()));
             out[v] = it->second % most;
-            if (bases && fresh && it->second < most) bases->push_back(!in.aux && lo.kind == Base::Known ? key : std::pair{~0u, 0u});
+            if (bases && fresh && it->second < most) bases->push_back(!in.aux && lo.kind == Base::Known && !table ? key : std::pair{~0u, 0u});
         }
     return out;
 }

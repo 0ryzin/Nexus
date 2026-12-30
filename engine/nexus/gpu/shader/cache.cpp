@@ -100,7 +100,7 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
-constexpr u32 kFormat = 32; // 32: handles that are worked out before the draw; 31: what a geometry program passes on (test build 24 wrote it as 30 already, and read none of the older files: test_shader_cache watches the layout now); 30: which global memory is written; 29: Ampere programs; 28: targets of alpha only; 27: OpenGL's fixed attributes, flat colours; 26: window size, near and far clipping, broadcast colour; 25: handles of several words; 24: position swizzle, colour saturation; 23: unnormalised textures, vertex id, dual source, clip planes; 22: constant buffer sizes; 21: transform feedback; 20: jump tables; 19: storage images; 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
+constexpr u32 kFormat = 33; // 33: arrays of storage buffers are understood (what was not before is made again); 32: handles that are worked out before the draw; 31: what a geometry program passes on (test build 24 wrote it as 30 already, and read none of the older files: test_shader_cache watches the layout now); 30: which global memory is written; 29: Ampere programs; 28: targets of alpha only; 27: OpenGL's fixed attributes, flat colours; 26: window size, near and far clipping, broadcast colour; 25: handles of several words; 24: position swizzle, colour saturation; 23: unnormalised textures, vertex id, dual source, clip planes; 22: constant buffer sizes; 21: transform feedback; 20: jump tables; 19: storage images; 18: point size, layer and point origin choices, layer and viewport outputs; 16: texture buffers; 17: multisampled textures; 2: texture binding base, Y direction, geometry input; 3: tessellation state; 4: global table binding;
                             // 5: the program's textures, global and local memory use; 6: constant buffers and input slots used; 7: front-face input; 8: integer texture handles; 9: alpha test; 10: global memory base pointers; 11: compute; 12: biased sampling outside pixel programs;
                             // 13: shared memory of exactly the declared size; 14: a sorted global memory table of any length;
                             // 15: point size for draws of points
@@ -621,7 +621,7 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
     Reader r{d};
     if (r.U32() != kMagic || !r.ok) return fail("not a NEXUS shader cache");
     const u32 format = r.U32();
-    if (format != kFormat && format != 31 && format != 30) return fail("cache format " + std::to_string(format) + ", expected " + std::to_string(kFormat));
+    if (format != kFormat && format != 32 && format != 31 && format != 30) return fail("cache format " + std::to_string(format) + ", expected " + std::to_string(kFormat));
     std::string other; // why its compiled programs are of no use
     if (const u32 v = r.U32(); v != config_.compiler_version) other = "written by compiler version " + std::to_string(v) + ", this is " + std::to_string(config_.compiler_version);
     if (const u32 v = r.U32(); v != static_cast<u32>(config_.denorm)) other = "written for another denormal mode";
@@ -800,6 +800,10 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         for (const auto& b : e->global_bases) if (x.U32()) e->global_written.insert(b);
         for (u32 i : e->global_images) if (x.U32()) e->global_images_written.insert(i);
         if (!x.ok || x.at != payload.size()) { stopped = "bad entry " + std::to_string(k); break; }
+        if (format != kFormat && e->Ok() && !e->global_unresolved.empty()) { // (what kFormat 33 is about)
+            again.push_back({key, e->stage, std::move(e->guest), std::move(e->iface), nullptr});
+            continue;
+        }
         // the key must be what this configuration computes for the entry (otherwise it is stale)
         if (Key(config_, e->stage, e->guest, e->iface) != key) { stopped = "stale key at entry " + std::to_string(k); break; }
         if (e->Ok() && !CheckSpirvStructure(e->spirv).empty()) { stopped = "invalid SPIR-V at entry " + std::to_string(k); break; }
@@ -815,7 +819,7 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         }
         ++loaded;
     }
-    if (!other.empty()) {
+    if (!again.empty() || !other.empty()) {
         const u32 all = static_cast<u32>(again.size());
         std::atomic<u32> next{0}, done{0};
         const auto work = [&](bool tell) {
@@ -830,11 +834,14 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         for (u32 k = 1; k < std::min(all, std::clamp(std::thread::hardware_concurrency(), 1u, 16u)); ++k) helpers.emplace_back(work, false);
         work(true);
         for (std::thread& t : helpers) t.join();
+        if (other.empty()) loaded += all;
+        else {
         u32 made = 0;
         for (const Again& a : again) if (a.made) { carried_[a.key] = a.made->cache_key; ++made; }
         if (progress) progress(all, all);
         if (reason) *reason = other + ": " + std::to_string(made) + " programs compiled again" + (stopped.empty() ? "" : " (" + stopped + ")");
         return made > 0;
+        }
     }
     {
         std::lock_guard<std::mutex> l(lock_);
