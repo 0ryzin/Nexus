@@ -73,7 +73,7 @@ private:
     mutable std::mutex m_;
     std::condition_variable cv_;
     std::deque<Piece> in_;
-    std::deque<Item> made_;
+    std::deque<std::unique_ptr<Item>> made_; // (a deque of an incomplete type is not allowed: Microsoft's library refuses it)
     std::deque<Shot> out_;
     std::function<bool(Shot&)> place_;
     std::function<void(const std::vector<u32>&)> back_;

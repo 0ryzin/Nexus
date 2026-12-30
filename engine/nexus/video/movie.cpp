@@ -290,7 +290,7 @@ void Movie::Work() {
         if (!error.empty() && items.empty()) { Item n; n.time = p.time; n.shape = shape; items.push_back(std::move(n)); } // the picture before stays: the program counts on one for each frame
         if (p.last && items.empty()) { Item n; n.end = true; n.time = p.time; n.shape = shape; items.push_back(std::move(n)); }
         if (p.last) items.back().last = true;
-        for (Item& n : items) made_.push_back(std::move(n));
+        for (Item& n : items) made_.push_back(std::make_unique<Item>(std::move(n)));
         cv_.notify_all();
     }
 }
@@ -302,7 +302,7 @@ void Movie::Hand() {
         cv_.wait(g, [&] { return stop_ || !made_.empty(); });
         if (stop_) return;
         const u64 turn = turn_;
-        Item n = std::move(made_.front());
+        Item n = std::move(*made_.front());
         made_.pop_front();
         if (n.end && !out_.empty()) { out_.back().last = true; continue; }
         g.unlock();
