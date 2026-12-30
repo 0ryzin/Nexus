@@ -15,6 +15,7 @@ struct Tr {
     Block& b;
     u64 pc;
     SimdSupport simd = nullptr;
+    bool crc = false;
 
     u32 C(u64 v, Ty t = Ty::I64) { Inst x{Opc::Const, t}; x.imm = v; return b.Emit(x); }
     u32 Op1(Opc o, Ty t, u32 a) { Inst x{o, t}; x.a = a; return b.Emit(x); }
@@ -426,7 +427,7 @@ Result TranslateOne(Tr& t, const cpu::Inst& i) {
         return TranslateSimd(t, i);
     case Op::DataProc2: {
         if (i.opc >= 16) { // CRC32, CRC32C
-            if (!t.simd) return Result::Fallback; // (the ARM64 back end has none; without AVX2 the interpreter is as good)
+            if (!t.crc) return Result::Fallback;
             Inst c{Opc::Crc32, Ty::I32};
             c.a = t.Narrow(t.X(i.rn), false);
             c.b = t.X(i.rm);
@@ -609,7 +610,7 @@ bool EndsBlockWhenInterpreted(Op op) {
 Block TranslateA64(GuestMemory& mem, u64 pc, const TranslateOptions& opt) {
     Block b;
     b.pc = pc;
-    Tr t{b, pc, opt.simd};
+    Tr t{b, pc, opt.simd, opt.crc};
     const u64 page_end = (pc | 0xFFF) + 1;
     if (pc + 4 > page_end || (pc & 3)) { // straddles a page or is misaligned: one interpreted instruction
         Inst g{Opc::GuestInst}; g.imm = pc; g.aux = 0; b.Emit(g);

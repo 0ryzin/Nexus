@@ -63,6 +63,9 @@ struct FastEntry {
 constexpr unsigned kFastBits = 15, kFastEntries = 1u << kFastBits; // (with 4096 a large game had its cores look up a tenth of their time)
 constexpr unsigned kTlbBits = 13, kTlbEntries = 1u << kTlbBits; // 32 MiB of pages (with 256 of them, a game that used more than 1 MiB was in the helpers most of the time)
 
+// The calls of the helpers, with what surrounds them: a block that has 40 loads would have it 40 times.
+enum Thunk : unsigned { kThunkLoad, kThunkStore = 4, kThunkInterpKeep = 8, kThunkLoadV, kThunkStoreV, kThunkInterp, kThunkStoreExcl, kThunks };
+
 struct JitContext {
     void* owner = nullptr;      // the Jit
     u64 cur_pc = 0;             // guest PC of the instruction running a helper
@@ -72,11 +75,12 @@ struct JitContext {
     u64 left = 0;               // guest instructions that may still run
     const void* leave = nullptr; // the way out of generated code
     FastEntry* fast = nullptr;  // kFastEntries of them
+    const void* thunks[kThunks] = {}; // x86-64: what the slow ways of all blocks have in common (Thunk); near the start, where they are reached with few bytes
+    alignas(16) u64 vtmp[2][2] = {};        // temporaries 32 and 33 of LoadV and MoveV
     cpu::HaltInfo halt;         // why it stopped
-    u64 vtmp[2][2] = {};        // temporaries 32 and 33 of LoadV and MoveV
-    alignas(16) u64 consts[22][2] = {}; // the back end's constants (simd_x64.h)
     TlbEntry tlb_read[kTlbEntries];
     TlbEntry tlb_write[kTlbEntries];
+    alignas(16) u64 consts[22][2] = {}; // the back end's constants (simd_x64.h)
     u32 crc[2][256] = {};       // what a byte does to CRC-32 and CRC-32C
 };
 

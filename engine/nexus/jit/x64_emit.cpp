@@ -194,6 +194,7 @@ void Emitter::Bind(Label& l) {
 void Emitter::CallR(Reg r) { Rex(false, 0, r); B(0xFF); ModRR(2, r); }
 void Emitter::JmpR(Reg r) { Rex(false, 0, r); B(0xFF); ModRR(4, r); }
 void Emitter::JmpM(Mem m) { RexM(false, 0, m); B(0xFF); ModMem(4, m); }
+void Emitter::CallM(Mem m) { RexM(false, 0, m); B(0xFF); ModMem(2, m); }
 void Emitter::Ret() { B(0xC3); }
 void Emitter::Push(Reg r) { Rex(false, 0, r); B(static_cast<u8>(0x50 | (r & 7))); }
 void Emitter::Pop(Reg r) { Rex(false, 0, r); B(static_cast<u8>(0x58 | (r & 7))); }

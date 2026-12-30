@@ -103,6 +103,7 @@ private:
     std::unique_ptr<ExecArena> stub_;
     EnterFn enter_ = nullptr;
     const void* leave_ = nullptr;
+    const void* thunks_[kThunks] = {};
     Link nowhere_; // always out
     size_t capacity_ = 0;
     Chunk now_;

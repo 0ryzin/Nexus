@@ -96,6 +96,7 @@ public:
     void CallR(Reg r);
     void JmpR(Reg r);
     void JmpM(Mem m);
+    void CallM(Mem m);
     void Ret();
     void Push(Reg r);
     void Pop(Reg r);

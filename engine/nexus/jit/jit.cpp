@@ -82,6 +82,7 @@ Jit::Jit(GuestMemory& mem, const JitOptions& opt) : mem_(mem), opt_(opt), interp
     }
     if (opt_.native_simd && !opt_.translate.simd) opt_.translate.simd = opt_.isa == HostIsa::X64 ? &SimdSupportX64 : opt_.isa == HostIsa::A64 ? &SimdSupportA64 : nullptr;
     if (opt_.native_simd && !opt_.translate.simd32) opt_.translate.simd32 = opt_.isa == HostIsa::X64 ? &SimdFormSupportX64 : opt_.isa == HostIsa::A64 ? &SimdFormSupportA64 : nullptr;
+    opt_.translate.crc = opt_.isa == HostIsa::X64;
     ctx_.fast = fast_.data();
     Attach();
     interp_.read_counter = [this]() -> u64 { return read_counter ? read_counter() : interp_.state().cntvct_el0; };
@@ -99,6 +100,7 @@ void Jit::Attach() {
     index_ = shared_->Add(*this, opt_);
     enter_ = shared_->enter_;
     ctx_.leave = shared_->leave_;
+    std::copy(std::begin(shared_->thunks_), std::end(shared_->thunks_), ctx_.thunks);
     restarts_ = shared_->restarts_;
     Clear(); // (an empty entry leads out: a computed branch to ~0 finds one)
 }
@@ -116,11 +118,11 @@ unsigned SharedCode::Add(Jit& j, const JitOptions& opt) {
         capacity_ = opt.code_capacity;
         stub_ = std::make_unique<ExecArena>(1);
         now_.arena = std::make_unique<ExecArena>(capacity_);
-        size_t leave = 0;
+        size_t leave = 0, thunks[kThunks] = {};
         const void* code = nullptr;
         if (opt.isa == HostIsa::X64) {
             x64::Emitter e;
-            StubX64(e, leave);
+            StubX64(e, leave, Jit::kHelpers, thunks);
             code = stub_->Commit(e.code().data(), e.code().size());
         } else if (opt.isa == HostIsa::A64) {
             a64::Emitter e;
@@ -130,6 +132,7 @@ unsigned SharedCode::Add(Jit& j, const JitOptions& opt) {
         if (!now_.arena->ok()) code = nullptr;
         enter_ = reinterpret_cast<EnterFn>(const_cast<void*>(code));
         leave_ = nowhere_.code = code ? static_cast<const u8*>(code) + leave : nullptr;
+        for (unsigned k = 0; k < kThunks; ++k) thunks_[k] = code ? static_cast<const u8*>(code) + thunks[k] : nullptr;
     }
     return static_cast<unsigned>(jits_.size() - 1);
 }

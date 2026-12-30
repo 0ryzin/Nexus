@@ -186,12 +186,53 @@ struct Gen {
         e.Test(v, v, false);
         return Cond::NE;
     }
-    void Call(const void* fn) { e.MovRI(RAX, reinterpret_cast<u64>(fn)); e.CallR(RAX); }
+    void Call(unsigned thunk, u64 pc) { e.MovRI(RAX, pc); e.CallM(Mem{R12, static_cast<i32>(offsetof(JitContext, thunks) + 8 * thunk)}); }
     void StorePc(u64 pc) { if (Imm32(pc)) e.StoreImm32(Mem{RBX, kPcOff}, static_cast<i32>(pc), 8); else { e.MovRI(RAX, pc); e.Store(Mem{RBX, kPcOff}, RAX, 8); } }
 };
 } // namespace
 
-void StubX64(Emitter& e, size_t& leave_at) {
+// The code around a helper's call, which generated code calls with the guest's PC in RAX, the address in the helper's second argument
+// and a value (or where one is) in its third; the interpreter's instruction is in RCX. The flags say afterwards whether to stop (not
+// zero). kThunkInterpKeep keeps the registers that a call may change.
+static void ThunksX64(Emitter& e, const Helpers& h, size_t (&at)[kThunks]) {
+    constexpr i32 room = kShadow + 8; // (with the return address: aligned)
+    const auto call = [&](const void* fn) {
+        e.MovRR(kArg[0], R12);
+        e.MovRI(RAX, reinterpret_cast<u64>(fn));
+        e.AluRI(Alu::Sub, RSP, room);
+        e.CallR(RAX);
+        e.AluRI(Alu::Add, RSP, room);
+    };
+    const auto access = [&](unsigned which, const void* fn, int size_in, unsigned size) {
+        at[which] = e.size();
+        e.Store(Mem{R12, kCurPc}, RAX, 8);
+        if (size_in >= 0) e.MovRI(kArg[size_in], size);
+        call(fn);
+        e.Load(RCX, Mem{R12, kStop}, 1);
+        e.Test(RCX, RCX, false);
+        e.Ret();
+    };
+    for (unsigned k = 0; k < 4; ++k) access(kThunkLoad + k, reinterpret_cast<const void*>(h.load), 2, k);
+    for (unsigned k = 0; k < 4; ++k) access(kThunkStore + k, reinterpret_cast<const void*>(h.store), 3, k);
+    access(kThunkLoadV, reinterpret_cast<const void*>(h.load_v), -1, 0);
+    access(kThunkStoreV, reinterpret_cast<const void*>(h.store_v), -1, 0);
+    access(kThunkStoreExcl, reinterpret_cast<const void*>(h.store_excl), -1, 0); // (its size comes along)
+    for (const bool keep : {false, true}) {
+        at[keep ? kThunkInterpKeep : kThunkInterp] = e.size();
+        i32 slot = kTempSave + 8;
+        if (keep) for (Reg r : kTemps) { e.Store(Mem{RSP, slot}, r, 8); slot += 8; }
+        e.Store(Mem{R12, kCurPc}, RAX, 8);
+        e.Store(Mem{R12, kCurInst}, RCX, 8);
+        call(reinterpret_cast<const void*>(h.interp));
+        e.Test(RAX, RAX);
+        slot = kTempSave + 8;
+        if (keep) for (Reg r : kTemps) { e.Load(r, Mem{RSP, slot}, 8); slot += 8; }
+        e.Ret();
+    }
+}
+
+void StubX64(Emitter& e, size_t& leave_at, const Helpers& h, size_t (&thunks)[kThunks]) {
+
     for (Reg r : {RBP, RBX, R12, R13, R14, R15, RSI, RDI}) e.Push(r); // (RSI and RDI: Windows keeps them)
     // 8 pushes and the return address: 72 bytes, so an odd number of slots more keeps calls 16-byte aligned
     constexpr i32 frame = kTempSave + 8 * 6 + 8;
@@ -205,6 +246,7 @@ void StubX64(Emitter& e, size_t& leave_at) {
     e.AluRI(Alu::Add, RSP, frame);
     for (Reg r : {RDI, RSI, R15, R14, R13, R12, RBX, RBP}) e.Pop(r);
     e.Ret();
+    ThunksX64(e, h, thunks);
 }
 
 std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
@@ -573,13 +615,8 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
             break;
         case Opc::Interp:
             wrote = true;
-            e.MovRI(RAX, cur_pc);
-            e.Store(Mem{R12, kCurPc}, RAX, 8);
-            e.MovRI(RAX, x.imm); // the host address of the decoded instruction (or 0)
-            e.Store(Mem{R12, kCurInst}, RAX, 8);
-            e.MovRR(kArg[0], R12);
-            g.Call(reinterpret_cast<const void*>(env.helpers.interp));
-            e.Test(RAX, RAX);
+            e.MovRI(RCX, x.imm); // the host address of the decoded instruction (or 0)
+            g.Call(kThunkInterp, cur_pc);
             e.Jcc(Cond::NE, interp_stop_at[cur]);
             break;
         case Opc::Second: break; // (done with its pair)
@@ -694,31 +731,18 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
         const Inst& x = blk.code[s.inst];
         e.Bind(s.entry);
         if (x.op == Opc::Simd || x.op == Opc::SimdIn || x.op == Opc::SimdOut || x.op == Opc::InterpIf) { // the interpreter runs it; no value may be lost
-            i32 at = kTempSave;
-            for (Reg r : kTemps) { e.Store(Mem{RSP, at}, r, 8); at += 8; }
-            e.MovRI(RAX, s.pc);
-            e.Store(Mem{R12, kCurPc}, RAX, 8);
             const SimdForm* form = x.op != Opc::InterpIf && x.aux & 2 ? reinterpret_cast<const SimdForm*>(x.imm) : nullptr;
-            e.MovRI(RAX, form ? form->interp : x.imm);
-            e.Store(Mem{R12, kCurInst}, RAX, 8);
-            e.MovRR(kArg[0], R12);
-            g.Call(reinterpret_cast<const void*>(env.helpers.interp));
-            if (x.op == Opc::InterpIf) { e.Test(RAX, RAX); e.Jcc(Cond::NE, interp_stop_at[s.cur]); }
-            at = kTempSave;
-            for (Reg r : kTemps) { e.Load(r, Mem{RSP, at}, 8); at += 8; }
+            e.MovRI(RCX, form ? form->interp : x.imm);
+            g.Call(kThunkInterpKeep, s.pc);
+            if (x.op == Opc::InterpIf) e.Jcc(Cond::NE, interp_stop_at[s.cur]);
             if (x.op == Opc::SimdOut && form) e.Load(g.Def(s.inst, RDX), Mem{RBX, VOff(0, 0) + 4 * form->out}, 4);
             else if (x.op == Opc::SimdOut) e.Load(g.Def(s.inst, RDX), Mem{RBX, XOff(reinterpret_cast<const cpu::Inst*>(x.imm)->rd)}, 8);
             e.Jmp(s.back);
             continue;
         }
         if (x.op == Opc::Atomic) {
-            e.MovRI(RAX, s.pc);
-            e.Store(Mem{R12, kCurPc}, RAX, 8);
-            e.MovRI(RAX, x.imm);
-            e.Store(Mem{R12, kCurInst}, RAX, 8);
-            e.MovRR(kArg[0], R12);
-            g.Call(reinterpret_cast<const void*>(env.helpers.interp));
-            e.Test(RAX, RAX);
+            e.MovRI(RCX, x.imm);
+            g.Call(kThunkInterp, s.pc);
             e.Jcc(Cond::NE, interp_stop_at[s.cur]);
             e.Jmp(s.back);
             continue;
@@ -729,17 +753,11 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
             g.Ld(RAX, x.a);
             e.Store(address, RAX, 8);
             if (!load) { g.Ld(RAX, x.b); e.Store(first, RAX, 8); g.Ld(RAX, x.c); e.Store(second, RAX, 8); }
-            e.MovRI(RAX, s.pc);
-            e.Store(Mem{R12, kCurPc}, RAX, 8);
             for (int k = 0; k < 2; ++k) {
                 e.Load(kArg[1], address, 8);
                 if (k) e.AluRI(Alu::Add, kArg[1], 1 << x.aux);
                 if (!load) e.Load(kArg[2], k ? second : first, 8);
-                e.MovRR(kArg[0], R12);
-                e.MovRI(load ? kArg[2] : kArg[3], x.aux);
-                g.Call(load ? reinterpret_cast<const void*>(env.helpers.load) : reinterpret_cast<const void*>(env.helpers.store));
-                e.Load(RCX, Mem{R12, kStop}, 1);
-                e.Test(RCX, RCX, false);
+                g.Call((load ? kThunkLoad : kThunkStore) + x.aux, s.pc);
                 e.Jcc(Cond::NE, stop_at[s.cur]);
                 if (load && !k) e.Store(first, RAX, 8);
             }
@@ -762,15 +780,9 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
             if (a == RCX) g.Ld(want_a, x.a); else if (a != want_a) e.MovRR(want_a, a);
             e.MovRR(want_v, RAX);
         } else g.Ld(want_a, x.a);
-        e.MovRI(RAX, s.pc);
-        e.Store(Mem{R12, kCurPc}, RAX, 8);
-        e.MovRR(kArg[0], R12);
         if (vector) e.Lea(kArg[2], x.aux < 32 ? Mem{RBX, VOff(x.aux, 0)} : Mem{R12, kVtmp + 16 * (x.aux - 32)});
-        else e.MovRI(load ? kArg[2] : kArg[3], x.aux);
-        g.Call(vector ? (load ? reinterpret_cast<const void*>(env.helpers.load_v) : reinterpret_cast<const void*>(env.helpers.store_v))
-                      : x.op == Opc::StoreExcl ? reinterpret_cast<const void*>(env.helpers.store_excl) : load ? reinterpret_cast<const void*>(env.helpers.load) : reinterpret_cast<const void*>(env.helpers.store));
-        e.Load(RCX, Mem{R12, kStop}, 1);
-        e.Test(RCX, RCX, false);
+        else if (x.op == Opc::StoreExcl) e.MovRI(kArg[3], x.aux);
+        g.Call(vector ? (load ? kThunkLoadV : kThunkStoreV) : x.op == Opc::StoreExcl ? kThunkStoreExcl : (load ? kThunkLoad : kThunkStore) + x.aux, s.pc);
         e.Jcc(Cond::NE, stop_at[s.cur]);
         if (x.op == Opc::Load || x.op == Opc::StoreExcl) if (const Reg d = g.Def(s.inst, RAX); d != RAX) e.MovRR(d, RAX);
         e.Jmp(s.back);

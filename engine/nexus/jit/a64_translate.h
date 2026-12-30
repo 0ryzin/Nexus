@@ -15,6 +15,7 @@ struct TranslateOptions {
     bool a78c = false;       // the Switch 2's processor (cpu::Features::a78c)
     SimdSupport simd = nullptr; // the floating-point and SIMD instructions the back end takes (none: all interpreted)
     SimdFormSupport simd32 = nullptr; // the same for AArch32
+    bool crc = false;           // the back end has Opc::Crc32
     bool vfp = true;            // AArch32: the back end does FPSCR's mode (Advanced SIMD arithmetic has its own)
     bool nearest = true;        // AArch32: FPSCR is known to round to nearest
 };
