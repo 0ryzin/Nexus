@@ -565,6 +565,7 @@ void SurfaceCache::MarkDirty(CachedSurface* s) {
     s->dirty = true;
     if (on_dirty) on_dirty();
     dirty_.push_back(s);
+    dirty_places_.push_back({s->place, s});
     dirty_at_.Add(s->address, s->address + s->bytes);
     if (!s->place && s->pieces.empty()) ++placeless_; else s->AnyPlace([&](const AddressSpace::Place& p) { dirty_in_.Add(p.lo, p.hi); return false; });
     for (u32 k = 0; k < s->layers.chunks(); ++k)
@@ -582,6 +583,7 @@ void SurfaceCache::Clean(CachedSurface* s) {
     if (!s->dirty) return;
     s->dirty = false;
     std::erase(dirty_, s);
+    std::erase_if(dirty_places_, [s](const auto& d) { return d.second == s; });
     dirty_at_.Remove(s->address, s->address + s->bytes);
     if (!s->place && s->pieces.empty()) --placeless_; else s->AnyPlace([&](const AddressSpace::Place& p) { dirty_in_.Remove(p.lo, p.hi); return false; });
 }
@@ -601,8 +603,8 @@ void SurfaceCache::Overwritten(const AddressSpace& as, u64 address, u64 row_byte
 std::vector<CachedSurface*> SurfaceCache::DirtyOver(const AddressSpace::Place& p, const CachedSurface* except) const {
     std::vector<CachedSurface*> list;
     if (!MaybeDirty(p)) return list;
-    for (CachedSurface* s : dirty_)
-        if (s != except && s->Over(p)) list.push_back(s);
+    for (const auto& [at, s] : dirty_places_) // (a surface's place stays while it is dirty)
+        if (s != except && (at && p ? at.Overlaps(p) : s->Over(p))) list.push_back(s);
     return list;
 }
 

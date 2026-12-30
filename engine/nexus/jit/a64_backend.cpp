@@ -455,10 +455,9 @@ std::string CompileA64(const Block& blk, const BlockEnv& env, Emitter& e) {
                 retire(blk.guest_insts);
                 if (!env.link_computed) { leave(); break; }
                 Label miss;
-                static_assert(kFastEntries == 4096);
                 e.Load(0, kState, kPcOff, 3);
                 e.Load(1, kCtx, kFast, 3);
-                e.Ubfx(2, 0, env.aarch32 ? 1 : 2, 12);
+                e.Ubfx(2, 0, env.aarch32 ? 1 : 2, kFastBits);
                 if (env.aarch32) {
                     e.Load(3, kState, offsetof(State, thumb), 0);
                     e.ShiftI(Shift::Lsl, 3, 3, 1);

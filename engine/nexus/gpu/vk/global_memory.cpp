@@ -405,7 +405,7 @@ std::string GlobalWindows::Add(const shader::CompiledShader& sh, const ConstantB
             continue;
         }
         if (!m) continue; // a buffer that the program names and the game left empty: what is read there goes to scratch memory of zeros
-        AddRanges(as, mbase, addr - mbase + kUnknownEnd); // the whole mapping: accesses before and after the pointer
+        AddRanges(as, mbase, m->size); // the whole mapping: accesses before and after the pointer (not the next one: copies of all of these are written back)
     }
     return {};
 }

@@ -58,7 +58,7 @@ struct FastEntry {
     u64 key = ~u64{0};
     const void* code = nullptr;
 };
-constexpr unsigned kFastEntries = 4096;
+constexpr unsigned kFastBits = 15, kFastEntries = 1u << kFastBits; // (with 4096 a large game had its cores look up a tenth of their time)
 constexpr unsigned kTlbBits = 13, kTlbEntries = 1u << kTlbBits; // 32 MiB of pages (with 256 of them, a game that used more than 1 MiB was in the helpers most of the time)
 
 struct JitContext {

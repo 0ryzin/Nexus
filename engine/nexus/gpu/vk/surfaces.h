@@ -101,12 +101,15 @@ public:
     // write goes to data in rows, not to pictures in blocks (a program's storage images are noted by themselves).
     void Add(const AddressSpace::Place& p, bool rows = false) {
         list_.push_back({++now_, p, rows});
+        if (p && !rows) recent_.Add(p.lo, p.hi);
+        if (list_.size() > size_t{kRecent}) if (const Write& w = list_[list_.size() - 1 - size_t{kRecent}]; w.at && !w.rows) recent_.Remove(w.at.lo, w.at.hi);
         if (list_.size() > 4096) { forgotten_ = list_.front().n; list_.pop_front(); }
     }
     u64 now() const { return now_; }
     // Whether a program lately wrote right there (writes that can be anywhere do not count).
     bool Near(const AddressSpace::Place& p) const {
-        return std::any_of(list_.end() - std::min<std::ptrdiff_t>(static_cast<std::ptrdiff_t>(list_.size()), 256), list_.end(), [&p](const Write& w) { return w.at && !w.rows && w.at.Overlaps(p); });
+        if (!recent_.Maybe(p.lo, p.hi)) return false;
+        return std::any_of(list_.end() - std::min<std::ptrdiff_t>(static_cast<std::ptrdiff_t>(list_.size()), kRecent), list_.end(), [&p](const Write& w) { return w.at && !w.rows && w.at.Overlaps(p); });
     }
     // Whether [p), a picture in blocks when `blocks`, may have been written after `since` (a value of now()).
     bool Over(const AddressSpace::Place& p, u64 since, bool blocks = false) const {
@@ -116,7 +119,9 @@ public:
     }
 private:
     struct Write { u64 n; AddressSpace::Place at; bool rows; };
+    static constexpr std::ptrdiff_t kRecent = 256;
     std::deque<Write> list_;
+    Footprint recent_; // where the last kRecent of them are
     u64 now_ = 0, forgotten_ = 0;
 };
 // When a copy of guest bytes was last known to be the same as they are.
@@ -325,6 +330,7 @@ private:
     std::map<std::vector<u64>, std::unique_ptr<CachedSurface>> surfaces_;
     std::map<std::vector<u64>, VkFramebuffer> framebuffers_; // (pass, views..., w, h, layers)
     std::vector<CachedSurface*> dirty_;
+    std::vector<std::pair<AddressSpace::Place, CachedSurface*>> dirty_places_; // the same, to be looked through (thousands of times in a picture)
     // Where those are: by the address they were drawn through, and by their place in memory (`placeless_`: how many have none)
     Footprint dirty_at_, dirty_in_;
     u32 placeless_ = 0;
