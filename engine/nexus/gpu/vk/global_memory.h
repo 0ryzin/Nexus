@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Guest global memory for shaders (LDG/STG/ATOM/RED). Original NEXUS code.
 //
-// Shaders translate a guest GPU address through a table (gpu/shader/spirv.cpp,
-// EmitTranslateFunction): { uvec4 header (x: range count); u64 e[] }: e[0] the scratch area's host
-// address (for addresses in no range), then range k at e[1 + 3k .. 3 + 3k] = guest base, size, host
-// device address, sorted by base, not overlapping. Two ways to fill it:
+// Shaders translate a guest GPU address through a page table (gpu/vk/global_pages.h). Two ways to fill it:
 //
 // - GuestMemoryView (when the device has VK_EXT_external_memory_host): guest memory is used in
 //   place. Every GPU mapping is resolved to the host allocations behind it (GuestMemory::HostRuns),
@@ -32,6 +29,7 @@
 #include "common/guest_memory.h"
 #include "gpu/renderer.h"
 #include "gpu/vk/device.h"
+#include "gpu/vk/global_pages.h"
 
 namespace nexus::gpu::vk {
 
@@ -124,6 +122,7 @@ private:
     u64 as_generation_ = 0;
     std::vector<std::pair<const nexus::GuestMemory*, u64>> memory_generations_;
     Device::Buffer table_, scratch_;
+    PageTable pages_; // what is in table_
     u64 ranges_ = 0, rebuilds_ = 0;
 };
 

@@ -369,6 +369,25 @@ int main() {
         CHECK(shown("a header that is filled") <= 3, "a pool of textures: a header that is filled comes late");
         CHECK(renderer.notices.empty(), "a pool of textures: %s", renderer.notices.empty() ? "" : renderer.notices.back().c_str());
     }
+    if (const char* n = std::getenv("NEXUS_TEST_BIG")) { // how long the device's compiler works on a program that follows pointers `n` times
+        Rig r(&renderer);
+        r.Setup(colours);
+        shader_programs::Header h = PixelHeader();
+        a::Asm ps;
+        ps << a::Mov(10, a::cb(24, 0x40)) << a::Mov(11, a::cb(24, 0x44)) << a::Mov(0, a::imm(0));
+        for (int k = 0; k < std::atoi(n); ++k)
+            ps << a::Raw(0x381).F(16, 8, 4).F(24, 8, 10).F(40, 24, 0x20).F(72, 1, 1).F(73, 3, 6)   // LDG.E.128 r4 = [r10 + 0x20]
+               << a::Mov(10, a::r(4)) << a::Mov(11, a::r(5)) << a::Fmul(0, a::r(0), a::r(6));
+        ps << a::Mov(1, a::r(0)) << a::Mov(2, a::r(0)) << a::Mov(3, a::r(0)) << a::Exit();
+        r.Program(kPrograms + 0x1000, &h, ps);
+        r.Put(kBuf + 0x20, &kBuf, 8);
+        r.Root(0, 0x40, {u32(kBuf), u32(kBuf >> 32)});
+        r.Draw();
+        const auto from = std::chrono::steady_clock::now();
+        const bool ok = r.Submit(gap);
+        std::printf("a program that follows %s pointers: %.0f ms%s\n", n, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count(), ok ? "" : gap.c_str());
+        return 0;
+    }
     // 2b: draws whose programs find a buffer by a pointer that is itself in memory (the materials of Ocarina of Time's world), or by one whose
     // buffer has no known end, with constants written before each: no draw may wait for the one before.
     for (const bool chained : {true, false}) {

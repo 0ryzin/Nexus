@@ -65,7 +65,7 @@ struct ColorSurface {
     u32 pitch_bytes = 0;
     BlockLinear bl;
     SurfaceLayers layers;
-    u64 ChunkBytes() const { return pitch ? u64{pitch_bytes} * height : bl.size(); }
+    u64 ChunkBytes() const { return pitch ? u64{pitch_bytes} * height : bl.used(); }
 };
 
 // Depth formats: the guest packs depth and stencil in one word; Vulkan keeps them as two aspects.
@@ -90,7 +90,7 @@ struct DepthSurface {
     u32 bpp = 0, width = 0, height = 0;
     BlockLinear bl;
     SurfaceLayers layers;
-    u64 ChunkBytes() const { return bl.size(); }
+    u64 ChunkBytes() const { return bl.used(); }
 };
 
 // Guest memory that programs may have written in place (storage buffers and images), which nothing else
@@ -208,6 +208,9 @@ public:
     // The cached surface for a description in address space `as_id`, created when new.
     std::string Get(AddressSpace& as, const ColorSurface& c, SampleCell cell, CachedSurface*& out);
     std::string Get(AddressSpace& as, const DepthSurface& z, SampleCell cell, CachedSurface*& out);
+    // The volume of which `c` is one slice, drawn by itself: its slices then share one image, `slice` of which is meant. (Ocarina of
+    // Time fills its tables of light so, a draw for each slice.)
+    bool SliceOf(const AddressSpace& as, ColorSurface& c, u32& slice);
     // A framebuffer for `pass` over layers [first, first + count) of the surfaces (cached).
     std::string Framebuffer(VkRenderPass pass, const std::vector<CachedSurface*>& s, u32 w, u32 h, u32 first, u32 count, VkFramebuffer& out);
     // Guest memory [address, address + size) that programs use as storage images, in the graphics card's own memory, in the guest's
@@ -368,6 +371,8 @@ private:
     struct Wanted { u32 times = 0, sent = 0; u64 turn = 0, kept_since = 0; bool nobody = false; };
     std::unordered_map<u64, Wanted> wanted_; // by address: images that the processor looked at after programs had written them
     u64 turn_ = 0;
+    struct Volume { u64 as, address, kind, size, used; };
+    std::vector<Volume> volumes_; // the last ones that were drawn a slice at a time
     std::vector<Leaving> leaving_; // pages whose newer bytes recorded work is still to write
     u64 serial_ = 0, next_id_ = 0, image_bytes_ = 0;
     bool flushing_ = false;

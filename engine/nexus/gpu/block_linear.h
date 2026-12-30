@@ -50,6 +50,10 @@ struct BlockLinear {
     // Bytes from the start of the surface to the start of slice z's block row 0 (one layer).
     u64 size() const { return block_bytes() * blocks_x() * blocks_y() * ((depth + block_slices() - 1) / block_slices()); }
 
+    // The same without the room for the slices of the last blocks that the surface does not have. A slice of a volume that is drawn
+    // by itself has an address inside its blocks: as many bytes as those take, from there, end past the volume.
+    u64 used() const { return size() - ((u64{block_slices()} - depth % block_slices()) % block_slices()) * (u64{kGobBytes} << block_height_log2); }
+
     u64 depth_offset(u32 z) const { return z ? Offset(0, 0, z) : 0; } // where slice z begins
 
     // Byte offset of byte column x (in bytes), row y, slice z.

@@ -30,7 +30,7 @@ enum SpvOp : u32 {
     OpFUnordLessThan = 185, OpFOrdGreaterThan = 186, OpFUnordGreaterThan = 187, OpFOrdLessThanEqual = 188,
     OpFUnordLessThanEqual = 189, OpFOrdGreaterThanEqual = 190, OpFUnordGreaterThanEqual = 191, OpShiftRightLogical = 194,
     OpShiftRightArithmetic = 195, OpShiftLeftLogical = 196, OpBitwiseOr = 197, OpBitwiseXor = 198, OpBitwiseAnd = 199,
-    OpNot = 200, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249, OpBranchConditional = 250,
+    OpNot = 200, OpPhi = 245, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249, OpBranchConditional = 250,
     OpSwitch = 251, OpKill = 252, OpReturn = 253, OpUnreachable = 255,
     OpTypeImage = 25, OpTypeSampledImage = 27, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88,
     OpImageSampleDrefImplicitLod = 89, OpImageSampleDrefExplicitLod = 90, OpImageFetch = 95, OpImageGather = 96,
@@ -200,12 +200,10 @@ public:
         pc_var_ = m.Id();
         m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), pc_var_, ScFunction});
         if (p_.uses_global) {
-            u32 n = 0;
-            for (auto [access, w] : window_of_) n = std::max(n, w + 1);
-            for (u32 k = 0; k < n; ++k) {
-                Window w{m.Id(), m.Id(), m.Id()};
-                for (u32 var : {w.base, w.size, w.host}) m.Put(b, OpVariable, {m.Ptr(ScFunction, m.U64()), var, ScFunction});
-                windows_.push_back(w);
+            const auto told = [&](const auto& of) { return stage_ != SpirvStage::Fragment || untraced_.count(of.first); };
+            if (iface_.direct_images && std::any_of(window_of_.begin(), window_of_.end(), told)) {
+                missed_ = m.Id();
+                m.Put(b, OpVariable, {m.Ptr(ScFunction, m.U64()), missed_, ScFunction});
             }
         }
         if (HasLoop(p_)) { turns_ = m.Id(); m.Put(b, OpVariable, {m.Ptr(ScFunction, u32t), turns_, ScFunction}); }
@@ -265,15 +263,15 @@ public:
             m.Put(b, OpStore, {local_var_, z});
         }
         m.Put(b, OpStore, {pc_var_, m.ConstU(0)});
-        for (size_t k = 0; k < windows_.size(); ++k) {
-            const Window& w = windows_[k];
-            if (k >= hints_.size() || hints_[k].first == ~0u) { for (u32 var : {w.base, w.size, w.host}) m.Put(b, OpStore, {var, Const64(0)}); continue; }
+        if (missed_) m.Put(b, OpStore, {missed_, Const64(0)});
+        for (size_t k = 0; k < hints_.size(); ++k) {
+            windows_.push_back({});
+            Window& w = windows_.back();
+            if (hints_[k].first == ~0u) continue;
             const u32 at = static_cast<u32>(p_.images.size()) * ir::kImageWords + static_cast<u32>(k) * kHintWords, u64t = m.U64();
             const auto word = [&](u32 n) { return Op(OpUConvert, u64t, {ImageWord(0, at + n)}); };
             const auto pair = [&](u32 n) { return Op(OpBitwiseOr, u64t, {word(n), Op(OpShiftLeftLogical, u64t, {word(n + 1), m.ConstU(32)})}); };
-            m.Put(b, OpStore, {w.base, pair(0)});
-            m.Put(b, OpStore, {w.size, word(2)});
-            m.Put(b, OpStore, {w.host, pair(4)});
+            w = {pair(0), word(2), pair(4)};
         }
         if (turns_) {
             m.Put(b, OpStore, {turns_, m.ConstU(0)});
@@ -318,7 +316,6 @@ public:
         if (shape.empty()) m.Put(b, OpReturn, {});
         m.Put(b, OpFunctionEnd, {});
         if (MeshOrTask()) MeshMain(program);
-        if (translate_fn_) EmitTranslateFunction();
 
         // header section
         std::vector<u32>& h = m.header_ops;
@@ -925,14 +922,11 @@ public:
     }
 
     // ---- global memory ---------------------------------------------------------------------------
-    // A storage buffer at the global table binding: { uvec4 header; uint64_t e[193]; } with
-    // header.x = the number of mapped ranges (at most 64); range k: e[3k] guest base, e[3k + 1]
-    // size, e[3k + 2] host device address; e[192]: the host address used for unmapped accesses (a
-    // scratch area). The renderer fills it; accesses go through buffer device addresses.
-    // The global memory table (gpu/vk/global_memory.h): { uvec4 header (x: range count); u64 e[] }:
-    // e[0] the scratch area's host address (for addresses in no range), then range k at
-    // e[1 + 3k .. 3 + 3k] = guest base, size, host address, sorted by base and not overlapping.
-    // There is always room for one range, so e[1..3] can be read when the count is 0.
+    // A storage buffer at the global table binding, { uvec4 unused; u64 e[]; }: a page table (gpu/vk/global_pages.h).
+    // e[0] is the scratch area's device address, e[1 + (address >> 24)] says where in e[] the 4096 pages of those 16 MiB
+    // are, and each of them is the device's address of 4 KiB, or the scratch area's for a page that is not there. An access
+    // is two reads and no branch: a search with a loop, copied by the driver into every access, made its compiler
+    // work for seconds on programs that follow pointers.
     void DeclareGlobal() {
         Module& m = m_;
         const u32 u64t = m.U64(), arr = m.RuntimeArray(u64t), st = m.Struct({m.Vec(m.U32(), 4), arr}, 0x2000);
@@ -946,98 +940,91 @@ public:
         m.Put(m.decorations, OpDecorate, {global_table_, DecDescriptorSet, 0});
         m.Put(m.decorations, OpDecorate, {global_table_, DecBinding, stage_ == SpirvStage::TestCompute ? 64u : iface_.global_table_binding});
         m.Put(m.globals, OpVariable, {m.Ptr(ScStorageBuffer, st), global_table_, ScStorageBuffer});
-        translate_fn_ = m.Id();
-    }
-    // uint find(uint64 guest): which range of the table an address is in, or ~0. A binary search for the
-    // last range whose base is not above the address (lo = 0, hi = count; while lo < hi: mid = (lo +
-    // hi) / 2; base[mid] <= a ? lo = mid + 1 : hi = mid), then that range if the address is inside.
-    void EmitTranslateFunction() {
-        Module& m = m_;
-        std::vector<u32>& b = m.body;
-        const u32 u64t = m.U64(), ut = m.U32(), bt = m.Bool();
-        const u32 param = m.Id(), entry = m.Id(), header = m.Id(), check = m.Id(), body = m.Id(), cont = m.Id(), merge = m.Id();
-        const u32 lo_var = m.Id(), hi_var = m.Id();
-        m.Put(b, OpFunction, {ut, translate_fn_, 0, m.Fn1(ut, u64t)});
-        m.Put(b, OpFunctionParameter, {u64t, param});
-        m.Put(b, OpLabel, {entry});
-        m.Put(b, OpVariable, {m.Ptr(ScFunction, ut), lo_var, ScFunction});
-        m.Put(b, OpVariable, {m.Ptr(ScFunction, ut), hi_var, ScFunction});
-        const u32 count = Op(OpLoad, ut, {Op(OpAccessChain, m.Ptr(ScStorageBuffer, ut), {global_table_, m.ConstU(0), m.ConstU(0)})});
-        m.Put(b, OpStore, {lo_var, m.ConstU(0)});
-        m.Put(b, OpStore, {hi_var, count});
-        m.Put(b, OpBranch, {header});
-        m.Put(b, OpLabel, {header});
-        m.Put(b, OpLoopMerge, {merge, cont, 0});
-        m.Put(b, OpBranch, {check});
-        m.Put(b, OpLabel, {check});
-        const u32 lo = Op(OpLoad, ut, {lo_var}), hi = Op(OpLoad, ut, {hi_var});
-        m.Put(b, OpBranchConditional, {Op(OpULessThan, bt, {lo, hi}), body, merge});
-        m.Put(b, OpLabel, {body});
-        const u32 mid = Op(OpShiftRightLogical, ut, {Op(OpIAdd, ut, {lo, hi}), m.ConstU(1)});
-        const u32 base_mid = TableWord(Op(OpIAdd, ut, {Op(OpIMul, ut, {mid, m.ConstU(3)}), m.ConstU(1)}));
-        const u32 le = Op(OpULessThanEqual, bt, {base_mid, param});
-        m.Put(b, OpStore, {lo_var, Op(OpSelect, ut, {le, Op(OpIAdd, ut, {mid, m.ConstU(1)}), lo})});
-        m.Put(b, OpStore, {hi_var, Op(OpSelect, ut, {le, hi, mid})});
-        m.Put(b, OpBranch, {cont});
-        m.Put(b, OpLabel, {cont});
-        m.Put(b, OpBranch, {header});
-        m.Put(b, OpLabel, {merge});
-        const u32 found_lo = Op(OpLoad, ut, {lo_var});
-        const u32 any = Op(OpUGreaterThan, bt, {found_lo, m.ConstU(0)});
-        const u32 k = Op(OpSelect, ut, {any, Op(OpISub, ut, {found_lo, m.ConstU(1)}), m.ConstU(0)});
-        const u32 k3 = Op(OpIAdd, ut, {Op(OpIMul, ut, {k, m.ConstU(3)}), m.ConstU(1)});
-        const u32 d = Op(OpISub, u64t, {param, TableWord(k3)});
-        const u32 inside = Op(OpLogicalAnd, bt, {any, Op(OpULessThan, bt, {d, TableWord(Op(OpIAdd, ut, {k3, m.ConstU(1)}))})});
-        m.Put(b, OpReturnValue, {Op(OpSelect, ut, {inside, k3, m.ConstU(~0u)})});
-        m.Put(b, OpFunctionEnd, {});
     }
     u32 TableWord(u32 index) { return Op(OpLoad, m_.U64(), {Op(OpAccessChain, m_.Ptr(ScStorageBuffer, m_.U64()), {global_table_, m_.ConstU(1), index})}); }
-    // A pointer to the host word of a guest address; with `miss`, also whether the address is in no
-    // range (it is the scratch area then, e[0]). The search costs a dozen reads, and programs reach the same few
-    // buffers again and again: each group of accesses remembers the range it was in last (GroupGlobalAccesses).
+    // The device's address of the page that a guest address is in (two words of it).
+    u32 PageOf(u32 lo, u32 hi) {
+        Module& m = m_;
+        const u32 ut = m.U32();
+        const u32 part = Op(OpBitwiseOr, ut, {Op(OpShiftLeftLogical, ut, {hi, m.ConstU(8)}), Op(OpShiftRightLogical, ut, {lo, m.ConstU(24)})});
+        const u32 top = Op(OpSelect, ut, {Op(OpULessThan, m.Bool(), {hi, m.ConstU(kPageParts >> 8)}), part, m.ConstU(kPageParts)});
+        const u32 pages = Op(OpUConvert, ut, {TableWord(Op(OpIAdd, ut, {top, m.ConstU(1)}))});
+        return TableWord(Op(OpIAdd, ut, {pages, Op(OpBitwiseAnd, ut, {Op(OpShiftRightLogical, ut, {lo, m.ConstU(12)}), m.ConstU(kPagesInPart - 1)})}));
+    }
+    // A pointer to the device's word of a guest address; with `miss`, also whether the address is nowhere (it is the scratch
+    // area then). Where the program's buffers are is told with the draw (hints_), and a pointer into one of them needs no table.
     u32 GlobalPointer(u32 access, u32 lo, u32 hi, u32* miss = nullptr) {
         Module& m = m_;
-        if (iface_.direct_images && p_.insts[access].aux) { // (an image that is not there has no texels: nothing gets here)
-            const u32 to = Op(OpBitwiseOr, m.U64(), {Op(OpUConvert, m.U64(), {lo}), Op(OpShiftLeftLogical, m.U64(), {Op(OpUConvert, m.U64(), {hi}), m.ConstU(32)})});
-            if (miss) *miss = m.ConstB(false);
-            return Op(OpConvertUToPtr, m.Ptr(ScPhysicalStorageBuffer, m.U32()), {Op(OpBitwiseAnd, m.U64(), {to, Const64(~u64{3})})});
-        }
         std::vector<u32>& b = m.body;
-        const u32 u64t = m.U64(), ut = m.U32(), bt = m.Bool();
-        const Window& w = windows_.at(window_of_.at(access));
-        const u32 any = Op(OpBitwiseOr, u64t, {Op(OpUConvert, u64t, {lo}), Op(OpShiftLeftLogical, u64t, {Op(OpUConvert, u64t, {hi}), m.ConstU(32)})});
-        const u32 a = Op(OpBitwiseAnd, u64t, {any, Const64(~u64{3})});
-        const u32 hit = Op(OpULessThan, bt, {Op(OpISub, u64t, {a, Op(OpLoad, u64t, {w.base})}), Op(OpLoad, u64t, {w.size})});
-        const u32 search = m.Id(), found = m.Id(), none = m.Id(), known = m.Id(), ready = m.Id();
-        m.Put(b, OpSelectionMerge, {ready, 0});
-        m.Put(b, OpBranchConditional, {hit, ready, search});
-        m.Put(b, OpLabel, {search});
-        const u32 k = Op(OpFunctionCall, ut, {translate_fn_, a}), nowhere = Op(OpIEqual, bt, {k, m.ConstU(~0u)});
-        m.Put(b, OpSelectionMerge, {known, 0});
-        m.Put(b, OpBranchConditional, {nowhere, none, found});
-        m.Put(b, OpLabel, {found});
-        m.Put(b, OpStore, {w.base, TableWord(k)});
-        m.Put(b, OpStore, {w.size, TableWord(Op(OpIAdd, ut, {k, m.ConstU(1)}))});
-        m.Put(b, OpStore, {w.host, TableWord(Op(OpIAdd, ut, {k, m.ConstU(2)}))});
-        m.Put(b, OpBranch, {known});
-        m.Put(b, OpLabel, {none});
-        if (iface_.direct_images && (stage_ != SpirvStage::Fragment || untraced_.count(access))) { // the address is left behind (gpu/vk/global_memory.h; pixel programs that store are drawn more slowly)
-            const u32 slot = Op(OpBitwiseAnd, u64t, {Op(OpShiftRightLogical, u64t, {a, m.ConstU(25)}), Const64(kMisses - 1)});
-            const u32 to = Op(OpIAdd, u64t, {Op(OpIAdd, u64t, {TableWord(m.ConstU(0)), Const64(kMissesAt)}), Op(OpShiftLeftLogical, u64t, {slot, m.ConstU(3)})});
-            const u32 p32 = m.Ptr(ScPhysicalStorageBuffer, ut);
-            m.Put(b, OpStore, {Op(OpConvertUToPtr, p32, {to}), Op(OpUConvert, ut, {a}), MemAligned, 4});
-            m.Put(b, OpStore, {Op(OpConvertUToPtr, p32, {Op(OpIAdd, u64t, {to, Const64(4)})}), Op(OpUConvert, ut, {Op(OpShiftRightLogical, u64t, {a, m.ConstU(32)})}), MemAligned, 4});
+        const u32 u64t = m.U64(), ut = m.U32(), bt = m.Bool(), p32 = m.Ptr(ScPhysicalStorageBuffer, ut);
+        const auto wide = [&] { return Op(OpBitwiseAnd, u64t, {Op(OpBitwiseOr, u64t, {Op(OpUConvert, u64t, {lo}), Op(OpShiftLeftLogical, u64t, {Op(OpUConvert, u64t, {hi}), m.ConstU(32)})}), Const64(~u64{3})}); };
+        if (iface_.direct_images && p_.insts[access].aux) { // (an image that is not there has no texels: nothing gets here)
+            if (miss) *miss = m.ConstB(false);
+            return Op(OpConvertUToPtr, p32, {wide()});
         }
-        m.Put(b, OpStore, {w.base, a});
-        m.Put(b, OpStore, {w.size, Const64(4)});
-        m.Put(b, OpStore, {w.host, TableWord(m.ConstU(0))});
-        m.Put(b, OpBranch, {known});
-        m.Put(b, OpLabel, {known});
+        const auto word = [&](u32 page) { return Op(OpIAdd, u64t, {page, Op(OpUConvert, u64t, {Op(OpBitwiseAnd, ut, {lo, m.ConstU(0xFFC)})})}); };
+        // the words of one instruction are in one page (the hardware wants them aligned): one look for all of them
+        const ir::Inst& in = p_.insts[access];
+        u32 base = in.args[0], off = 0;
+        if (const ir::Inst& sum = p_.insts[base]; sum.op == ir::Opcode::IAdd && p_.insts[sum.args[1]].op == ir::Opcode::Imm && p_.insts[sum.args[1]].imm < 16) { off = p_.insts[sum.args[1]].imm; base = sum.args[0]; }
+        const auto looked = [&](auto&& look) {
+            const bool same = last_page_.page && !in.guarded && last_page_.base == base && last_page_.at == in.guest_offset && !(in.op == ir::Opcode::GlobalLoad && in.imm);
+            if (!same) last_page_ = {look(), base, in.guest_offset};
+            if (in.guarded) { const u32 page = last_page_.page; last_page_ = {}; return page; }
+            return last_page_.page;
+        };
+        const u32 nowhere = TableWord(m.ConstU(0));
+        const auto note = [&](u32 none) { // the address is left behind (gpu/vk/global_memory.h), once, at the end of the program
+            if (missed_) m.Put(b, OpStore, {missed_, Op(OpSelect, u64t, {none, wide(), Op(OpLoad, u64t, {missed_})})});
+        };
+        const bool told = stage_ != SpirvStage::Fragment || untraced_.count(access); // (pixel programs that store are drawn more slowly)
+        const u32 w = window_of_.at(access);
+        if (w >= hints_.size() || hints_[w].first == ~0u) {
+            bool first = false;
+            const u32 page = looked([&] { first = true; return PageOf(lo, hi); });
+            const u32 none = Op(OpIEqual, bt, {page, nowhere});
+            if (first && told) note(none);
+            if (miss) *miss = none;
+            return Op(OpConvertUToPtr, p32, {word(page)});
+        }
+        const Window& at = windows_.at(w);
+        const u32 a = wide(), d = Op(OpISub, u64t, {a, at.base});
+        const u32 inside = Op(OpULessThan, bt, {d, at.size}), from = Op(OpIAdd, u64t, {at.host, d});
+        const u32 before = m.Id(), other = m.Id(), ready = m.Id();
+        m.Put(b, OpBranch, {before});
+        m.Put(b, OpLabel, {before});
+        m.Put(b, OpSelectionMerge, {ready, 0});
+        m.Put(b, OpBranchConditional, {inside, ready, other});
+        m.Put(b, OpLabel, {other});
+        const u32 page = PageOf(lo, hi), none = Op(OpIEqual, bt, {page, nowhere}), there = word(page);
+        if (told) note(none);
         m.Put(b, OpBranch, {ready});
         m.Put(b, OpLabel, {ready});
-        const u32 host = Op(OpIAdd, u64t, {Op(OpLoad, u64t, {w.host}), Op(OpISub, u64t, {a, Op(OpLoad, u64t, {w.base})})});
-        if (miss) *miss = Op(OpIEqual, bt, {host, TableWord(m.ConstU(0))});
-        return Op(OpConvertUToPtr, m.Ptr(ScPhysicalStorageBuffer, ut), {host});
+        const u32 host = m.Id();
+        m.Put(b, OpPhi, {u64t, host, from, before, there, other});
+        if (miss) {
+            *miss = m.Id();
+            m.Put(b, OpPhi, {bt, *miss, m.ConstB(false), before, none, other});
+        }
+        return Op(OpConvertUToPtr, p32, {host});
+    }
+    // What the program could not reach, for the next time.
+    void LeaveMissed() {
+        if (!missed_) return;
+        Module& m = m_;
+        std::vector<u32>& b = m.body;
+        const u32 u64t = m.U64(), ut = m.U32(), p32 = m.Ptr(ScPhysicalStorageBuffer, ut), some = m.Id(), end = m.Id();
+        const u32 a = Op(OpLoad, u64t, {missed_});
+        const u32 any = Op(OpINotEqual, m.Bool(), {a, Const64(0)});
+        m.Put(b, OpSelectionMerge, {end, 0});
+        m.Put(b, OpBranchConditional, {any, some, end});
+        m.Put(b, OpLabel, {some});
+        const u32 slot = Op(OpBitwiseAnd, u64t, {Op(OpShiftRightLogical, u64t, {a, m.ConstU(25)}), Const64(kMisses - 1)});
+        const u32 to = Op(OpIAdd, u64t, {Op(OpIAdd, u64t, {TableWord(m.ConstU(0)), Const64(kMissesAt)}), Op(OpShiftLeftLogical, u64t, {slot, m.ConstU(3)})});
+        m.Put(b, OpStore, {Op(OpConvertUToPtr, p32, {to}), Op(OpUConvert, ut, {a}), MemAligned, 4});
+        m.Put(b, OpStore, {Op(OpConvertUToPtr, p32, {Op(OpIAdd, u64t, {to, Const64(4)})}), Op(OpUConvert, ut, {Op(OpShiftRightLogical, u64t, {a, m.ConstU(32)})}), MemAligned, 4});
+        m.Put(b, OpBranch, {end});
+        m.Put(b, OpLabel, {end});
     }
     u32 Const64(u64 v) { // 64-bit constant (two literal words)
         Module& m = m_;
@@ -1478,6 +1465,7 @@ public:
     }
     // What a program does last, after either way of leaving it (pc_var_ tells which).
     void End() {
+        LeaveMissed();
         if (stage_ == SpirvStage::TestCompute) StoreState();
         if (stage_ == SpirvStage::Fragment) FragmentEpilogue();
         if (stage_ == SpirvStage::Vertex || stage_ == SpirvStage::TessEval) { RegisterPointSize(); FinishPosition(); }
@@ -1863,8 +1851,9 @@ private:
     u32 vertex_id_offset_ = 0, vertex_id_ = 0, instance_id_ = 0, position_ = 0, point_size_ = 0, clip_var_ = 0, frag_coord_ = 0, sample_mask_ = 0, frag_depth_ = 0;
     u32 tess_outer_[2] = {}, tess_inner_[2] = {}, tess_coord_ = 0; // [0] input, [1] output
     std::map<u32, u32> patch_var_;
-    u32 global_table_ = 0, translate_fn_ = 0, image_var_ = 0;
-    struct Window { u32 base = 0, size = 0, host = 0; }; // variables: the range of the table a group of accesses was in last
+    u32 global_table_ = 0, missed_ = 0, image_var_ = 0;
+    struct Window { u32 base = 0, size = 0, host = 0; }; // where one of the program's buffers is (hints_)
+    struct Page { u32 page = 0, base = 0, at = 0; } last_page_; // what the last instruction looked up, in this block
     std::vector<Window> windows_;
     std::vector<std::pair<u32, u32>> hints_; // SpirvResult::global_hints
     std::map<u32, u32> window_of_;
@@ -2090,6 +2079,7 @@ private:
 
     bool Block(const ir::Block& blk, std::string&) {
         Module& m = m_;
+        last_page_ = {};
         const u32 ut = m.U32(), ft = m.F32(), bt = m.Bool();
         for (u32 id : blk.code) {
             const ir::Inst& in = p_.insts[id];

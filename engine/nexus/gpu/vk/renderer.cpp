@@ -111,6 +111,11 @@ std::string Hex(u32 v) {
     std::snprintf(b, sizeof b, "0x%X", v);
     return b;
 }
+std::string At(u64 address) {
+    char b[24];
+    std::snprintf(b, sizeof b, "0x%llx", static_cast<unsigned long long>(address));
+    return b;
+}
 
 VkShaderStageFlagBits VkStage(shader::SpirvStage s) {
     switch (s) {
@@ -795,7 +800,7 @@ std::string VulkanRenderer::MendTable(const DrawCall& d, const SurfaceSet& surf,
     // one place's to the next one's, which took a wait for the card and 10 ms, and the look of the place was lost.)
     if (colours && !distrust_tables && GradesColours(c, volume)) {
         table_right_[program] = true;
-        scene_.Keep("a table at 0x" + Hex(static_cast<u32>(c.address >> 32)) + "_" + Hex(static_cast<u32>(c.address)) + ": as it should be");
+        scene_.Keep("a table at " + At(c.address) + ": as it should be");
         return {};
     }
     if (table_right_.size() < 256) table_right_[program] = false;
@@ -811,7 +816,7 @@ std::string VulkanRenderer::MendTable(const DrawCall& d, const SurfaceSet& surf,
     auto [it, fresh] = mended_.try_emplace(key);
     const char* how = "worked out on the processor instead";
     if (fresh) {
-        std::string told = "a table at 0x" + Hex(static_cast<u32>(c.address >> 32)) + "_" + Hex(static_cast<u32>(c.address)) + ":";
+        std::string told = "a table at " + At(c.address) + ":";
         std::vector<u8> own = volume;
         const auto from = std::chrono::steady_clock::now();
         const bool ran = RunTable(d, c, as, own, told);

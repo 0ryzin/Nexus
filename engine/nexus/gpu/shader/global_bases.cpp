@@ -717,7 +717,7 @@ std::map<u32, u32> GroupGlobalAccesses(const ir::Program& p, u32 most, std::set<
             const std::pair<u32, u32> key = in.aux ? std::pair{kImageSlot + in.aux - 1, 0u} : lo.kind == Base::Known && !table ? std::pair{lo.slot, lo.offset} : std::pair{~0u, in.guest_offset};
             if (untraced && !in.aux && lo.kind != Base::Known && t.Addresses(in).empty()) untraced->insert(v);
             const auto [it, fresh] = groups.try_emplace(key, static_cast<u32>(groups.size()));
-            out[v] = it->second % most;
+            out[v] = it->second;
             if (bases && fresh && it->second < most) bases->push_back(!in.aux && lo.kind == Base::Known && !table ? key : std::pair{~0u, 0u});
         }
     return out;

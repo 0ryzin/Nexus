@@ -2769,7 +2769,7 @@ public:
             const u32 n = size == 4 ? 1 : size == 5 ? 2 : 4; // 6 and 7 (.U.128: no alignment asked for): four words
             if (n > 1 && insn_.rd != 255 && insn_.rd % n) return Unsupported("LDG to a misaligned register");
             std::vector<u32> v;
-            for (u32 k = 0; k < n; ++k) { const auto ak = Offset4(a, k); v.push_back(Emit(Opcode::GlobalLoad, Type::U32, {ak.first, ak.second})); }
+            for (u32 k = 0; k < n; ++k) { const auto ak = Offset4(a, k); v.push_back(Emit(Opcode::GlobalLoad, Type::U32, {ak.first, ak.second}, size >= 6)); } // (1: any place, so that the words can be in two pages)
             for (u32 k = 0; k < n; ++k) SetReg(insn_.rd == 255 ? 255 : insn_.rd + k, v[k]);
             return true;
         }

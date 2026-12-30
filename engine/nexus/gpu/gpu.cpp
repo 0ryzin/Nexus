@@ -298,8 +298,12 @@ template <typename F> bool AddressSpace::Pieces(u64 gpu_addr, u64 size, bool hol
         u64 base = 0;
         const Mapping* m = Find(gpu_addr, &base);
         if (!m) {
-            const u64 end = holes ? HoleEnd(gpu_addr) : 0;
-            if (!end) return false;
+            if (!holes) return false;
+            u64 end = HoleEnd(gpu_addr);
+            if (!end) { // (nothing was ever mapped there: up to what is)
+                const auto next = mappings_.upper_bound(gpu_addr);
+                end = next == mappings_.end() ? gpu_addr + size : next->first;
+            }
             const u64 n = std::min(size, end - gpu_addr);
             gpu_addr += n;
             size -= n;

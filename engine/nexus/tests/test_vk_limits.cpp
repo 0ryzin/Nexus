@@ -3,8 +3,13 @@
 // The minimum limits are the Vulkan specification's required values ("Required Limits" table),
 // the smallest a conformant device may report.
 #include <cstdio>
+#include <cstring>
+#include <map>
+#include <random>
 #include <vector>
 
+#include "gpu/shader/spirv.h"
+#include "gpu/vk/global_pages.h"
 #include "gpu/vk/limits.h"
 
 using namespace nexus;
@@ -129,6 +134,49 @@ int main() {
         CHECK(pick(one, false) == 0 && pick(one, true) == 0, "one kind for all (software)");
         CHECK(pick(odd, true) == 1 && pick(card, true, 1 << 2 | 1 << 1) == 2, "no cached kind, or not for this buffer: the other");
         CHECK(pick({1}, true) == ~0u && pick({0xC6}, false) == ~0u, "none");
+    }
+
+    { // the page table of the programs: made in steps, uploaded in parts, against a map of the pages
+        std::mt19937_64 rng(33);
+        PageTable t;
+        std::vector<u8> there; // what the device has
+        const u64 kScratch = 0x5000;
+        u64 uploaded = 0;
+        for (u32 round = 0; round < 200; ++round) {
+            std::vector<PageTable::Run> runs;
+            std::map<u64, u64> pages;
+            u64 at = rng() % 64 * 0x1000 + (round % 2 ? 0x1100000000ull : 0x4000000ull);
+            for (u32 k = 0; round % 17 && k < 12; ++k) {
+                at += (rng() % 3) * (rng() % 5000) * 0x1000;
+                const u64 size = (1 + rng() % (k % 4 ? 40 : 9000)) * 0x1000, host = 0x700000000000ull + rng() % 4096 * 0x1000;
+                runs.push_back({at, size, host});
+                if (round % 3 == 2) runs.back().host = 0x700000000000ull + at; // (often as it was)
+                for (u64 p = 0; p < size; p += 0x1000) pages[(at + p) >> 12] = runs.back().host + p;
+                at += size;
+            }
+            t.Set(kScratch, runs);
+            there.resize(t.bytes());
+            for (const PageTable::Part& p : t.Changed()) { std::memcpy(there.data() + p.at, t.data() + p.at, p.size); uploaded += p.size; }
+            const u64* const e = reinterpret_cast<const u64*>(there.data() + 16);
+            const auto look = [&](u64 a) { return e[u32(e[1 + std::min<u64>(a >> 24, gpu::shader::kPageParts)]) + (a >> 12) % gpu::shader::kPagesInPart]; };
+            bool good = e[0] == kScratch && look(~u64{0}) == kScratch && look(u64{1} << 40) == kScratch;
+            for (const auto& [p, host] : pages) good = good && look(p << 12) == host;
+            for (u32 k = 0; k < 20000; ++k) {
+                const u64 p = (round % 2 ? 0x1100000000ull >> 12 : 0) + rng() % 200000;
+                const auto it = pages.find(p);
+                good = good && look(p << 12) == (it == pages.end() ? kScratch : it->second);
+            }
+            CHECK(good, "page table, round %u", round);
+            CHECK(t.Changed().empty(), "nothing changed since");
+        }
+        CHECK(there.size() < 4 << 20, "parts are used again: %zu bytes", there.size());
+        PageTable a; // one page more costs its part, not the table
+        a.Set(kScratch, {{0x10000000, 0x40000000, 0x100000}});
+        a.Changed();
+        a.Set(kScratch, {{0x10000000, 0x40001000, 0x100000}});
+        u64 bytes = 0;
+        for (const PageTable::Part& p : a.Changed()) bytes += p.size;
+        CHECK(bytes <= gpu::shader::kPageParts * 8 + 64 + 2 * gpu::shader::kPagesInPart * 8, "a page more: %llu bytes", static_cast<unsigned long long>(bytes));
     }
 
     std::printf("limits: %d checks, %d failures\n", checks, failures);

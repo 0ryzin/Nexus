@@ -31,6 +31,11 @@ std::string Hex(u32 v) {
     return b;
 }
 
+std::string At(u64 address) {
+    char b[24];
+    std::snprintf(b, sizeof b, "0x%llx", static_cast<unsigned long long>(address));
+    return b;
+}
 bool CanUse(const Device& dev, VkFormat f, VkFormatFeatureFlags want) {
     VkFormatProperties fp{};
     fp = dev.FormatProperties(f);
@@ -512,6 +517,32 @@ std::string SurfaceCache::Get(AddressSpace& as, const DepthSurface& z, SampleCel
                std::move(s), out);
 }
 
+bool SurfaceCache::SliceOf(const AddressSpace& as, ColorSurface& c, u32& slice) {
+    if (c.pitch || c.layers.volume || c.layers.count != 1 || !c.bl.block_depth_log2 || c.bl.depth != 1) return false;
+    const u64 step = u64{kGobBytes} << c.bl.block_height_log2, all = c.bl.block_slices();
+    const u64 kind = u64{c.nv_format} << 16 | c.bl.block_height_log2 << 8 | c.bl.block_depth_log2, size = u64{c.width} << 32 | c.height;
+    Volume* v = nullptr;
+    for (Volume& x : volumes_) {
+        if (x.as != as.id() || x.kind != kind || x.size != size) continue;
+        const u64 apart = c.address > x.address ? c.address - x.address : x.address - c.address;
+        if (apart % step || apart / step >= all) continue;
+        if (c.address < x.address) x.address = c.address; // (it was not the first slice that was drawn first)
+        v = &x;
+        break;
+    }
+    if (!v) {
+        if (volumes_.size() < 64) v = &volumes_.emplace_back();
+        else v = &*std::min_element(volumes_.begin(), volumes_.end(), [](const Volume& a, const Volume& b) { return a.used < b.used; });
+        *v = {as.id(), c.address, kind, size, 0};
+    }
+    v->used = serial_;
+    slice = static_cast<u32>((c.address - v->address) / step);
+    c.address = v->address;
+    c.layers = {static_cast<u32>(all), 0, true, 0};
+    c.bl.depth = static_cast<u32>(all);
+    return true;
+}
+
 std::string SurfaceCache::Framebuffer(VkRenderPass pass, const std::vector<CachedSurface*>& list, u32 w, u32 h, u32 first, u32 count, VkFramebuffer& out) {
     std::vector<u64> key{reinterpret_cast<u64>(pass)};
     std::vector<VkImageView> views;
@@ -933,7 +964,7 @@ std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
         if (s->shadow.empty()) ReadGuest(*s->as, *s, s->shadow); // (the device moved it before: the padding is only there)
         Unpack(*s, static_cast<const u8*>(staging.map) + s->staging_offset); // into the shadow: padding and unused bits kept
         if (!WriteGuest(*s->as, *s)) {
-            return "a render target at 0x" + Hex(static_cast<u32>(s->address >> 32)) + "_" + Hex(static_cast<u32>(s->address)) + " could not be written back";
+            return "a render target at " + At(s->address) + " could not be written back";
         }
         Clean(s);
         Stamp(*s->as, s->address, s->bytes, s->stamp); // `shadow` is what guest memory holds
@@ -1130,7 +1161,14 @@ void SurfaceCache::Trim() {
 std::string SurfaceSet::Acquire(AddressSpace& as, VkRenderPass render_pass) {
     cache_.BeginOperation();
     color_surfaces_.clear();
-    for (const ColorSurface& c : colors) {
+    std::vector<ColorSurface> whole = colors;
+    if (!has_depth && layers == 1 && !colors.empty() && cell.samples() == 1) { // slices of volumes: the same one of each
+        std::vector<u32> slice(whole.size(), ~0u);
+        for (size_t k = 0; k < whole.size() && (!k || slice[k - 1] != ~0u); ++k) cache_.SliceOf(as, whole[k], slice[k]);
+        if (std::all_of(slice.begin(), slice.end(), [&](u32 z) { return z == slice[0] && z != ~0u; })) first_layer = slice[0];
+        else whole = colors;
+    }
+    for (const ColorSurface& c : whole) {
         CachedSurface* s = nullptr;
         if (std::string e = cache_.Get(as, c, cell, s); !e.empty()) return e;
         color_surfaces_.push_back(s);
@@ -1177,7 +1215,7 @@ std::string SurfaceSet::Acquire(AddressSpace& as, VkRenderPass render_pass) {
         // Where no memory is, the graphics card reads zeros, and what is drawn there is nowhere afterwards; the draw's other targets get
         // theirs. (Ocarina of Time does so. Refusing the draw lost all of them.)
         if (!ReadGuest(as, *s, now) && notices.size() < 8)
-            notices.push_back((s->is_depth ? std::string("the depth target") : "colour target " + std::to_string(s->color.index)) + " at 0x" + Hex(static_cast<u32>(s->address >> 32)) + "_" + Hex(static_cast<u32>(s->address)) + ", " +
+            notices.push_back((s->is_depth ? std::string("the depth target") : "colour target " + std::to_string(s->color.index)) + " at " + At(s->address) + ", " +
                               std::to_string(s->width) + "x" + std::to_string(s->height) + (s->Nowhere() ? ", has no memory" : ", is partly without memory") + ": it reads as zeros, and what is drawn there is dropped");
         const bool changed = !s->known || now != s->shadow;
         cache_.CountCompare(changed);

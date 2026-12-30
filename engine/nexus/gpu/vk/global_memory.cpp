@@ -25,24 +25,13 @@ std::string Hex(u64 v) {
 }
 constexpr u64 kLateStays = 200'000; // operations: some minutes
 constexpr VkDeviceSize kScratchBytes = 64 * 1024;
-// Bytes of a table with `n` ranges (always room for one: the shaders read e[1..3] when it is empty).
-VkDeviceSize TableBytes(size_t n) { return 16 + 8 * (1 + 3 * std::max<size_t>(n, 1)); }
-
 using Entry = GuestMemoryView::Entry;
 
-// Writes the header, the scratch address and the sorted entries.
-void FillTable(void* map, u64 scratch, std::vector<Entry>& e) {
-    std::sort(e.begin(), e.end(), [](const Entry& a, const Entry& b) { return a.base < b.base; });
-    const u32 header[4] = {static_cast<u32>(e.size()), 0, 0, 0};
-    std::memcpy(map, header, 16);
-    u64* t = reinterpret_cast<u64*>(static_cast<u8*>(map) + 16);
-    t[0] = scratch;
-    t[1] = t[2] = t[3] = 0;
-    for (size_t k = 0; k < e.size(); ++k) {
-        t[1 + 3 * k] = e[k].base;
-        t[2 + 3 * k] = e[k].size;
-        t[3 + 3 * k] = e[k].host;
-    }
+std::vector<PageTable::Run> RunsOf(const std::vector<Entry>& e) {
+    std::vector<PageTable::Run> r;
+    r.reserve(e.size());
+    for (const Entry& x : e) r.push_back({x.base, x.size, x.host});
+    return r;
 }
 } // namespace
 
@@ -212,7 +201,7 @@ std::string GuestMemoryView::Prepare(AddressSpace& as) {
         if (!dev_.CreateBuffer(kScratchBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true, scratch_, why, true)) return why;
     }
     if (as_ == &as && !took_all_) LookForMisses(as);
-    std::memset(scratch_.map, 0, shader::kMissesAt + 8 * shader::kMisses); // (what goes nowhere goes to its first words)
+    std::memset(static_cast<u8*>(scratch_.map) + shader::kMissesAt, 0, 8 * shader::kMisses);
     if (as_ != &as) Want(as, 0, 1);
     // the same address space, unchanged, with unchanged guest memories: the table stands
     bool same = !changed_ && as_ == &as && as_generation_ == as.generation() && (table_.buffer || !failed_.empty());
@@ -439,26 +428,35 @@ std::string GuestMemoryView::BuildTable(AddressSpace& as) {
     }
     if (!entries.empty()) entries.resize(kept + 1);
     if (refused) left_out = "global memory: programs read zeros in " + std::to_string(refused >> 20) + " MiB that the Vulkan device does not take in (" + left_out + "; " + std::to_string(imports_.size()) + " pieces it took)";
-    const VkDeviceSize bytes = TableBytes(entries.size());
-    if (table_.size < bytes) {
+    pages_.Set(scratch_.address, RunsOf(entries));
+    std::string why;
+    if (table_.size < pages_.bytes()) {
         dev_.DestroyBuffer(table_);
-        std::string why;
-        // the device's own memory: every access of every thread looks a range up there
-        if (!dev_.CreateBuffer(TableBytes(entries.size() * 2), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, table_, why)) return why;
+        // the device's own memory: every access of every thread looks a page up there
+        if (!dev_.CreateBuffer(pages_.bytes() + pages_.bytes() / 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, table_, why)) return why;
+        pages_.AllChanged();
     }
-    {
-        std::string why;
+    if (const std::vector<PageTable::Part> parts = pages_.Changed(); !parts.empty()) {
+        u64 bytes = 0;
+        for (const PageTable::Part& p : parts) bytes += p.size;
         Device::Buffer staging;
-        if (!dev_.Transient(bytes, 16, staging, why)) return why;
-        FillTable(staging.map, scratch_.address, entries);
+        if (!dev_.Transient(bytes, 16, staging, why)) { pages_.AllChanged(); return why; }
+        std::vector<VkBufferCopy> copies;
+        u64 at = 0;
+        for (const PageTable::Part& p : parts) {
+            std::memcpy(static_cast<u8*>(staging.map) + at, pages_.data() + p.at, p.size);
+            copies.push_back({staging.offset + at, p.at, p.size});
+            at += p.size;
+        }
         if (!dev_.Record([&](VkCommandBuffer cmd) {
-                const VkBufferCopy c{staging.offset, 0, bytes};
-                dev_.fn().vkCmdCopyBuffer(cmd, staging.buffer, table_.buffer, 1, &c);
+                const Functions& f = dev_.fn(); // (programs that run still read the table as it was)
+                f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 0, nullptr);
+                f.vkCmdCopyBuffer(cmd, staging.buffer, table_.buffer, static_cast<u32>(copies.size()), copies.data());
                 VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
                 mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
                 mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-                dev_.fn().vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-            }, why)) return "global memory: " + why;
+                f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+            }, why)) { pages_.AllChanged(); return "global memory: " + why; }
     }
     ranges_ = entries.size();
     entries_ = std::move(entries);
@@ -594,7 +592,6 @@ std::string GlobalWindows::Create(AddressSpace& as) {
         if (max && r.size > max)
             return "global memory: the GPU mapping at " + Hex(r.base) + " is " + std::to_string(r.size) + " bytes, more than the device's maxMemoryAllocationSize (" +
                    std::to_string(max) + "), and the device cannot use guest memory in place (VK_EXT_external_memory_host)";
-    if (!dev_.CreateBuffer(TableBytes(ranges_.size()), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, table_, why)) return why;
     if (!dev_.CreateBuffer(kScratchBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true, scratch_, why)) return why;
     std::memset(scratch_.map, 0, scratch_.size);
     std::vector<Entry> entries;
@@ -604,7 +601,10 @@ std::string GlobalWindows::Create(AddressSpace& as) {
         if (!as.Read(r.base, r.buf.map, r.size)) return "a global memory buffer is in unmapped GPU memory";
         entries.push_back({r.base, r.size, r.buf.address});
     }
-    FillTable(table_.map, scratch_.address, entries);
+    PageTable pages;
+    pages.Set(scratch_.address, RunsOf(entries));
+    if (!dev_.CreateBuffer(pages.bytes(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, table_, why)) return why;
+    std::memcpy(table_.map, pages.data(), pages.bytes());
     return {};
 }
 

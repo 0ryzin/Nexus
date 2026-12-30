@@ -33,9 +33,11 @@ namespace nexus::gpu::shader {
 enum class AttrType : u8 { Float, Sint, Uint };
 
 // What the renderer tells the compiler about a graphics stage's surroundings.
-// Where a program leaves addresses that are in no range of the memory table (in the scratch area the table's first word points to):
+// The memory table (gpu/vk/global_pages.h): parts of 16 MiB of a 40-bit address space, each of pages of 4 KiB.
+constexpr u32 kPageParts = 1u << 16, kPagesInPart = 1u << 12;
+// Where a program leaves addresses that are not in the memory table (in the scratch area the table's first word points to):
 // this many of 64 bits, from here; which of them follows from the address (bits 25 and up).
-constexpr u32 kMissesAt = 64, kMisses = 64;
+constexpr u32 kMissesAt = 8192, kMisses = 64;
 
 struct StageInterface {
     bool ampere = false;                       // the program is of the Switch 2's GPU (ampere.h), its code 128 bytes after the header

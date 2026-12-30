@@ -2901,6 +2901,43 @@ int main(int argc, char** argv) {
             q.Get(kTarget, &v, 4);
             CHECK(v != before && v >> 24 == 0xFF, "a target without memory: the other one holds %08x", v);
         }
+        // A volume at the very end of its mapping, of which each slice is a target by itself (with the address of its first block):
+        // all of them are drawn, in one image, in whatever order.
+        for (const bool backwards : {false, true}) for (const u32 bh : {0u, 1u}) {
+            constexpr u32 kSlices = 16;
+            Rig q(&renderer);
+            q.Setup(colours, 1.0f);
+            const BlockLinear bl{kW * 4, kH, kSlices, bh, 4};
+            const u64 base = kGpu + kSize - bl.size();
+            std::vector<u8> noise(bl.size()), now(bl.size());
+            for (size_t k = 0; k < noise.size(); ++k) noise[k] = u8(k * 31 + k / 253);
+            q.Put(base, noise.data(), noise.size());
+            const u64 images = renderer.surface_cache().stats().created;
+            for (u32 k = 0; k < kSlices; ++k) {
+                const u32 z = backwards ? kSlices - 1 - k : k;
+                const u64 at = base + bl.depth_offset(z);
+                q.Inc(0x121C, {1});
+                q.Inc(0x0800, {u32(at >> 32), u32(at), kW, kH, 0xD5, bh << 4 | 4 << 8, 1, 0, 0});
+                q.ClearValues(float(z) / 255.0f, 0, 0, 1.0f, 1.0f, 0);
+                q.Inc(0x0E00, {1}); q.Inc(0x0E04, {8u | (40u << 16)}); q.Inc(0x0E08, {3u | (21u << 16)});
+                q.Inc(0x10F8, {0x100u});
+                q.Inc(0x19D0, {0x3C});
+            }
+            std::string gap;
+            CHECK(q.Submit(gap), "slices of a volume: %s", gap.c_str());
+            q.Get(base, now.data(), now.size());
+            int wrong = 0;
+            for (u32 z = 0; z < kSlices; ++z)
+                for (u32 y = 0; y < kH; ++y)
+                    for (u32 x = 0; x < kW; ++x) {
+                        u32 v, was;
+                        std::memcpy(&v, &now[bl.Offset(x * 4, y, z)], 4);
+                        std::memcpy(&was, &noise[bl.Offset(x * 4, y, z)], 4);
+                        wrong += v != (x >= 8 && x < 40 && y >= 3 && y < 21 ? 0xFF000000u | z : was);
+                    }
+            CHECK(!wrong, "slices of a volume: %d texels differ (%s, blocks %u)", wrong, backwards ? "backwards" : "forwards", bh);
+            if (!backwards) CHECK(renderer.surface_cache().stats().created - images <= 1, "slices of a volume: %llu images", static_cast<unsigned long long>(renderer.surface_cache().stats().created - images));
+        }
         // ... and depth targets, with their stencil: what a program wrote comes to the image, a part is cleared, and all of it goes back
         for (const u32 format : {0x13u, 0x0Au, 0x16u, 0x14u, 0x15u, 0x19u}) for (const u32 bh : {0u, 2u}) {
             constexpr u64 kPicture = kOut + 0x8000;
