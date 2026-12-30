@@ -41,7 +41,7 @@ const char* OpcName(Opc o) {
     static const char* const n[] = {"guest_inst", "const", "get_x", "set_x", "get_sp", "set_sp", "get_nzcv", "set_nzcv", "set_pc", "get_v", "set_v",
                                     "add", "sub", "and", "or", "xor", "and_not", "not", "neg", "mul", "shl", "lshr", "ashr", "ror",
                                     "umulhi", "smulhi", "udiv", "sdiv", "sext8", "sext16", "sext32", "zext8", "zext16", "zext32",
-                                    "add.f", "sub.f", "adc.f", "sbc.f", "logic.f", "nzcv", "clz", "byteswap", "cond", "select", "load", "store", "store_excl", "load_pair", "second", "store_pair", "load_v", "store_v", "move_v", "get_special", "set_excl", "clear_excl", "excl_holds", "get_field", "set_field", "get_s", "set_s", "fence", "simd", "simd_in", "simd_out", "skip_unless", "interp_if", "skip_end", "interp", "exit"};
+                                    "add.f", "sub.f", "adc.f", "sbc.f", "logic.f", "nzcv", "clz", "byteswap", "crc32", "cond", "select", "load", "store", "store_excl", "load_pair", "second", "store_pair", "load_v", "store_v", "move_v", "atomic", "get_special", "set_excl", "clear_excl", "excl_holds", "get_field", "set_field", "get_s", "set_s", "fence", "simd", "simd_in", "simd_out", "skip_unless", "interp_if", "skip_end", "interp", "exit"};
     static_assert(sizeof n / sizeof *n == static_cast<size_t>(Opc::Exit) + 1);
     return n[static_cast<unsigned>(o)];
 }
@@ -51,7 +51,7 @@ bool HasValue(Opc o) {
     case Opc::GuestInst: case Opc::SetX: case Opc::SetSP: case Opc::SetNZCV: case Opc::SetPC: case Opc::SetV:
     case Opc::Store: case Opc::StorePair: case Opc::LoadV: case Opc::StoreV: case Opc::MoveV: case Opc::SetExcl: case Opc::ClearExcl: case Opc::Fence: case Opc::Simd: case Opc::SimdIn:
     case Opc::SetField: case Opc::SetS: case Opc::SkipUnless: case Opc::InterpIf: case Opc::SkipEnd:
-    case Opc::Interp: case Opc::Exit: return false;
+    case Opc::Interp: case Opc::Atomic: case Opc::Exit: return false;
     default: return true;
     }
 }
@@ -61,18 +61,18 @@ bool HasSideEffects(Opc o) {
     case Opc::GuestInst: case Opc::SetX: case Opc::SetSP: case Opc::SetNZCV: case Opc::SetPC: case Opc::SetV:
     case Opc::Load: case Opc::Store: case Opc::StoreExcl: case Opc::LoadPair: case Opc::Second: case Opc::StorePair: case Opc::LoadV: case Opc::StoreV: case Opc::MoveV: case Opc::SetExcl: case Opc::ClearExcl: case Opc::Fence: case Opc::Simd: case Opc::SimdIn: case Opc::SimdOut:
     case Opc::SetField: case Opc::SetS: case Opc::SkipUnless: case Opc::InterpIf: case Opc::SkipEnd:
-    case Opc::Interp: case Opc::Exit: return true;
+    case Opc::Interp: case Opc::Atomic: case Opc::Exit: return true;
     default: return false;
     }
 }
 
 bool MayStop(Opc o) {
     switch (o) {
-    case Opc::Load: case Opc::Store: case Opc::StoreExcl: case Opc::LoadPair: case Opc::StorePair: case Opc::LoadV: case Opc::StoreV: case Opc::Interp: return true;
+    case Opc::Load: case Opc::Store: case Opc::StoreExcl: case Opc::LoadPair: case Opc::StorePair: case Opc::LoadV: case Opc::StoreV: case Opc::Interp: case Opc::Atomic: return true;
     default: return false;
     }
 }
-bool WritesMemory(Opc o) { return o == Opc::Store || o == Opc::StoreExcl || o == Opc::StorePair || o == Opc::StoreV; }
+bool WritesMemory(Opc o) { return o == Opc::Store || o == Opc::StoreExcl || o == Opc::StorePair || o == Opc::StoreV || o == Opc::Atomic; }
 
 int NumOperands(Opc o) {
     switch (o) {
@@ -83,7 +83,7 @@ int NumOperands(Opc o) {
     case Opc::LogicF: case Opc::Nzcv: case Opc::CondHolds: case Opc::Load: case Opc::LoadPair:
     case Opc::Clz: case Opc::ByteSwap: case Opc::LoadV: case Opc::StoreV: case Opc::ExclHolds: case Opc::SimdIn:
     case Opc::SetField: case Opc::SetS: case Opc::SkipUnless: case Opc::InterpIf: return 1;
-    case Opc::AdcF: case Opc::SbcF: case Opc::Select: case Opc::StoreExcl: case Opc::StorePair: return 3;
+    case Opc::AdcF: case Opc::SbcF: case Opc::Select: case Opc::StoreExcl: case Opc::StorePair: case Opc::Atomic: return 3;
     default: return 2;
     }
 }

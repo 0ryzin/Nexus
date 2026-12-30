@@ -73,6 +73,11 @@ Jit::Jit(GuestMemory& mem, const JitOptions& opt) : mem_(mem), opt_(opt), interp
     ctx_.owner = this;
     if (opt_.translate.a78c) interp_.features = {.a78c = true, .fp16 = true};
     FillSimdConsts(ctx_.consts);
+    for (u32 k = 0; k < 512; ++k) {
+        u32 v = k & 255;
+        for (int b = 0; b < 8; ++b) v = v >> 1 ^ (v & 1 ? (k & 256 ? 0x82F63B78u : 0xEDB88320u) : 0);
+        ctx_.crc[k >> 8][k & 255] = v;
+    }
     if (opt_.native_simd && !opt_.translate.simd) opt_.translate.simd = opt_.isa == HostIsa::X64 ? &SimdSupportX64 : opt_.isa == HostIsa::A64 ? &SimdSupportA64 : nullptr;
     if (opt_.native_simd && !opt_.translate.simd32) opt_.translate.simd32 = opt_.isa == HostIsa::X64 ? &SimdFormSupportX64 : opt_.isa == HostIsa::A64 ? &SimdFormSupportA64 : nullptr;
     ctx_.fast = fast_.data();
@@ -498,7 +503,7 @@ const void* Jit::Translate(u64 key, u64 first, u64 last, const u32 version[2], b
         if ((x.op == Opc::Simd || x.op == Opc::SimdIn || x.op == Opc::SimdOut) && x.aux & 2) {
             kept->forms.push_back(b.forms[x.imm - 1]);
             x.imm = reinterpret_cast<u64>(&kept->forms.back());
-        } else if (!a32 && (x.op == Opc::Interp || x.op == Opc::InterpIf || x.op == Opc::Simd || x.op == Opc::SimdIn || x.op == Opc::SimdOut) && x.imm) {
+        } else if (!a32 && (x.op == Opc::Interp || x.op == Opc::Atomic || x.op == Opc::InterpIf || x.op == Opc::Simd || x.op == Opc::SimdIn || x.op == Opc::SimdOut) && x.imm) {
             kept->decoded.push_back(b.decoded[x.imm - 1]);
             x.imm = reinterpret_cast<u64>(&kept->decoded.back());
         }

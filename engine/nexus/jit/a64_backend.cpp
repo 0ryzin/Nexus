@@ -362,7 +362,7 @@ std::string CompileA64(const Block& blk, const BlockEnv& env, Emitter& e) {
             skip_slow.clear();
             g.live_flags = -1;
             break;
-        case Opc::Interp:
+        case Opc::Interp: case Opc::Atomic:
             wrote = true;
             e.MovRI(0, cur_pc);
             e.Store(0, kCtx, kCurPc, 3);

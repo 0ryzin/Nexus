@@ -409,12 +409,31 @@ Result TranslateOne(Tr& t, const cpu::Inst& i) {
         if (acquire_release) t.Fence(kFenceWeak);
         return Result::Continue;
     }
+    case Op::Atomic: case Op::CompareSwap: { // (the least and the largest, and pairs: by the interpreter)
+        if (i.op == Op::CompareSwap ? i.sub : i.opc >= 4 && i.opc <= 7) return Result::Fallback;
+        Inst x{Opc::Atomic};
+        x.a = t.XSP(i.rn);
+        if (i.op == Op::CompareSwap) { x.b = t.X(i.rd); x.c = t.X(i.rm); }
+        else { x.b = x.c = t.X(i.rm); if (i.opc == 1) x.b = t.Op1(Opc::Not, Ty::I64, x.b); }
+        t.b.decoded.push_back(i);
+        x.imm = t.b.decoded.size();
+        t.b.Emit(x);
+        return Result::Continue;
+    }
     case Op::VecLdSt: return t.simd ? TranslateStructures(t, i) : Result::Fallback;
     case Op::ClearExcl: t.b.Emit(Inst{Opc::ClearExcl}); return Result::Continue;
     case Op::FpImm: case Op::FpData1: case Op::FpCompare: case Op::FpCondCmp: case Op::FpCondSel: case Op::FpData2: case Op::FpData3: case Op::FpConv: case Op::Simd:
         return TranslateSimd(t, i);
     case Op::DataProc2: {
-        if (i.opc >= 16) return Result::Fallback; // CRC32
+        if (i.opc >= 16) { // CRC32, CRC32C
+            if (!t.simd) return Result::Fallback; // (the ARM64 back end has none; without AVX2 the interpreter is as good)
+            Inst c{Opc::Crc32, Ty::I32};
+            c.a = t.Narrow(t.X(i.rn), false);
+            c.b = t.X(i.rm);
+            c.aux = static_cast<u8>(i.opc - 16);
+            t.SetX(i.rd, t.Op1(Opc::ZExt32, Ty::I64, t.b.Emit(c)));
+            return Result::Continue;
+        }
         const unsigned bits = sf ? 64 : 32;
         const u32 a = t.Narrow(t.X(i.rn), sf), bb = t.Narrow(t.X(i.rm), sf);
         u32 r;

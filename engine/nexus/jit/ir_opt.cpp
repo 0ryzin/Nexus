@@ -100,7 +100,7 @@ void RemoveRedundantState(Block& blk) {
             else known_nzcv = i;
             break;
         case Opc::SetNZCV: known_nzcv = x.a; break;
-        case Opc::Interp: // the interpreter may change any register or flag
+        case Opc::Interp: case Opc::Atomic: // the interpreter may change any register or flag
             for (auto& k : known_x) k = -1;
             known_nzcv = -1;
             break;

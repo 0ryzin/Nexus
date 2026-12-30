@@ -44,6 +44,7 @@ enum class Opc : u8 {
     LogicF,     // a = result of a logical op: N and Z from a, C = V = 0
     Nzcv,       // a = a flag-producing instruction: its packed NZCV (I8)
     Clz, ByteSwap,        // leading zeros and the reversed bytes, at the operation width
+    Crc32,      // I32: a = the sum so far, b = data; aux = log2 of its bytes, 4 more for CRC-32C
     CondHolds,  // aux = condition (0..15), a = packed NZCV: I1
     Select,     // a = condition (I1), b = if true, c = if false
     // memory: may fault (the block exits with the fault at the current GuestInst)
@@ -56,6 +57,9 @@ enum class Opc : u8 {
     LoadV,      // aux = V register, or 32 / 33: a temporary of the context; a = address of 16 bytes, all or nothing
     StoreV,     // aux = V register; a = address of 16 bytes
     MoveV,      // aux = V register, imm = temporary 32 or 33
+    Atomic,     // the current guest instruction, an LDADD, LDCLR, LDEOR, LDSET, SWP or CAS, in one step: a = address, b = operand (LDCLR: its
+                // complement; CAS: the new value), c = CAS: what is expected. It writes its register itself, and like Interp, which it becomes
+                // where the host cannot do it at once, reads and writes the State; imm as for Interp
     // state that is not a general register
     GetSpecial, // aux: 0 TPIDR_EL0, 1 TPIDRRO_EL0
     SetExcl,    // the exclusive monitor: aux = access size in bytes, a = address, b = the value read

@@ -76,6 +76,21 @@ void Emitter::LockCmpxchg(Mem m, Reg s, unsigned bytes) {
     ModMem(s, m);
 }
 
+void Emitter::LockXadd(Mem m, Reg s, unsigned bytes) {
+    if (bytes == 2) B(0x66);
+    B(0xF0);
+    RexM(bytes == 8, s, m, bytes == 1 && s >= 4);
+    B(0x0F);
+    B(bytes == 1 ? 0xC0 : 0xC1);
+    ModMem(s, m);
+}
+void Emitter::Xchg(Mem m, Reg s, unsigned bytes) {
+    if (bytes == 2) B(0x66);
+    RexM(bytes == 8, s, m, bytes == 1 && s >= 4);
+    B(bytes == 1 ? 0x86 : 0x87);
+    ModMem(s, m);
+}
+
 void Emitter::StoreImm32(Mem m, i32 imm, unsigned bytes) {
     RexM(bytes == 8, 0, m);
     B(0xC7);

@@ -428,6 +428,66 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
             break;
         }
         case Opc::ByteSwap: { const Reg d = g.Def(i, RAX); g.Ld(d, x.a); e.Bswap(d, w); g.Done(i, d); break; }
+        case Opc::Crc32: {
+            g.Ld(RCX, x.b);
+            g.Ld(RAX, x.a);
+            const i32 table = static_cast<i32>(offsetof(JitContext, crc)) + (x.aux & 4 ? 1024 : 0);
+            for (unsigned n = 1u << (x.aux & 3); n--;) {
+                e.MovRR(RDX, RAX, false);
+                e.AluRR(Alu::Xor, RDX, RCX, false);
+                e.Movzx8(RDX, RDX);
+                e.ShiftI(Shift::Shr, RAX, 8, false);
+                e.AluRM(Alu::Xor, RAX, Mem{R12, table, RDX, 2}, false);
+                if (n) e.ShiftI(Shift::Shr, RCX, 8);
+            }
+            const Reg d = g.Def(i, RAX);
+            if (d != RAX) e.MovRR(d, RAX, false);
+            g.Done(i, d);
+            break;
+        }
+        case Opc::Atomic: {
+            wrote = true;
+            slow.push_back({i, {}, {}, cur, cur_pc});
+            Slow& s = slow.back();
+            const cpu::Inst& in = *reinterpret_cast<const cpu::Inst*>(x.imm);
+            const unsigned size = 1u << in.size;
+            const bool cas = in.op == cpu::Op::CompareSwap;
+            // the address as for a store (below); what is not aligned goes to the interpreter, too
+            const Reg a = g.Use(x.a, RCX);
+            if (size > 1) { e.TestI(a, static_cast<i32>(size - 1), false); e.Jcc(Cond::NE, s.entry); }
+            e.MovRR(RDX, a, false);
+            e.ShiftI(Shift::Shr, RDX, 12 - 4, false);
+            e.AluRI(Alu::And, RDX, static_cast<i32>((kTlbEntries - 1) << 4), false);
+            e.MovRR(RAX, a);
+            e.AluRI(Alu::And, RAX, -4096);
+            e.AluRM(Alu::Cmp, RAX, Mem{R12, kTlbWrite, RDX, 0});
+            e.Jcc(Cond::NE, s.entry);
+            e.Load(RDX, Mem{R12, kTlbWrite + 8, RDX, 0}, 8);
+            e.Lea(RDX, Mem{RDX, 0, a, 0});
+            const Mem at{RDX, 0};
+            if (cas) {
+                g.Ld(RCX, x.b);
+                g.Ld(RAX, x.c);
+                e.LockCmpxchg(at, RCX, size);
+            } else if (in.opc == 0 || in.opc == 8) {
+                g.Ld(RAX, x.b);
+                if (in.opc) e.Xchg(at, RAX, size); else e.LockXadd(at, RAX, size);
+            } else {
+                Label again;
+                e.Load(RAX, at, size);
+                e.Bind(again);
+                g.Ld(RCX, x.b);
+                e.AluRR(in.opc == 1 ? Alu::And : in.opc == 2 ? Alu::Xor : Alu::Or, RCX, RAX);
+                e.LockCmpxchg(at, RCX, size);
+                e.Jcc(Cond::NE, again);
+            }
+            if (const unsigned r = cas ? in.rm : in.rd; r != 31) {
+                if (size == 1) e.Movzx8(RAX, RAX); else if (size == 2) e.Movzx16(RAX, RAX); else if (size == 4) e.MovRR(RAX, RAX, false);
+                e.Store(Mem{RBX, XOff(static_cast<u8>(r))}, RAX, 8);
+            }
+            e.Bind(s.back);
+            break;
+        }
         case Opc::GetSpecial: { const Reg d = g.Def(i, RAX); e.Load(d, Mem{RBX, static_cast<i32>(x.aux ? offsetof(State, tpidrro_el0) : offsetof(State, tpidr_el0))}, 8); g.Done(i, d); break; }
         case Opc::SetExcl:
             e.Store(Mem{RBX, offsetof(State, excl_addr)}, g.Use(x.a, RAX), 8);
@@ -648,6 +708,18 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
             for (Reg r : kTemps) { e.Load(r, Mem{RSP, at}, 8); at += 8; }
             if (x.op == Opc::SimdOut && form) e.Load(g.Def(s.inst, RDX), Mem{RBX, VOff(0, 0) + 4 * form->out}, 4);
             else if (x.op == Opc::SimdOut) e.Load(g.Def(s.inst, RDX), Mem{RBX, XOff(reinterpret_cast<const cpu::Inst*>(x.imm)->rd)}, 8);
+            e.Jmp(s.back);
+            continue;
+        }
+        if (x.op == Opc::Atomic) {
+            e.MovRI(RAX, s.pc);
+            e.Store(Mem{R12, kCurPc}, RAX, 8);
+            e.MovRI(RAX, x.imm);
+            e.Store(Mem{R12, kCurInst}, RAX, 8);
+            e.MovRR(kArg[0], R12);
+            g.Call(reinterpret_cast<const void*>(env.helpers.interp));
+            e.Test(RAX, RAX);
+            e.Jcc(Cond::NE, interp_stop_at[s.cur]);
             e.Jmp(s.back);
             continue;
         }

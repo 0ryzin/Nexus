@@ -204,6 +204,26 @@ struct S {
         e->VI({1, 3, 0x02}, 0, 0, 2u, 0x0A); // PBLENDD: the odd lanes from XMM2
     }
     bool Estimate(bool q, bool root, bool scalar);
+    // XMM0 rounded to integers, halves away from zero, which the host has no mode for; no flag is raised (XMM1-XMM5, RAX used). What
+    // has no fraction any more (an infinity, a NaN, a large number) takes no part: it would raise flags.
+    void RoundAway(bool d) {
+        const VOp cmp{static_cast<u8>(d), 1, 0xC2};
+        e->V(kAnd, 1, 0, K(d ? kSign64 : kSign32));                    // the sign
+        e->V(kAnd, 2, 0, K(d ? kAbs64 : kAbs32));                      // the magnitude
+        Splat64(3, d ? 0x4330000000000000u : 0x4B0000004B000000u);     // 2^52, 2^23
+        e->VI(cmp, 3, 2, 3u, 0x11);                                    // below that (quiet)
+        e->V(kAnd, 2, 2, 3u);
+        e->VI({1, 3, static_cast<u8>(d ? 0x09 : 0x08)}, 4, 0, 2u, 11); // without its fraction
+        e->V(Fp(0x5C, d, false), 2, 2, 4u);                            // the fraction, exactly
+        e->VI(cmp, 2, 2, K(d ? kHalf64 : kHalf32), 0x1D);              // a half or more
+        Splat64(5, d ? 0x3FF0000000000000u : 0x3F8000003F800000u);
+        e->V(kAnd, 2, 2, 5u);
+        e->V(Fp(0x58, d, false), 4, 4, 2u);
+        e->V(kOr, 4, 4, 1u);
+        e->V(kAnd, 4, 4, 3u);                                          // where there was one,
+        e->V(kAndNot, 0, 3, 0u);                                       // else as it was
+        e->V(kOr, 0, 0, 4u);
+    }
 
     bool FpScalar();
     bool Vector();
@@ -424,6 +444,13 @@ bool S::FpScalar() {
             Store(0);
             return true;
         }
+        case 12: // FRINTA
+            if (!e) return true;
+            LoadFp(0, rn, d);
+            RoundAway(d);
+            SlowIfNaN(0, d, true);
+            Store(0);
+            return true;
         default: return false;
         }
     case Op::FpCompare: { // packed N Z C V: less 1000, equal 0110, greater 0010, unordered 0011
@@ -465,8 +492,29 @@ bool S::FpScalar() {
         return true;
     }
     case Op::FpConv: {
-        if (i.sub) return false; // fixed point
         const unsigned rmode = i.opc >> 3, opcode = i.opc & 7;
+        if (i.sub && !(opcode == 2 || opcode == 3)) { // FCVTZS, FCVTZU to fixed point: scaled in double precision, which is exact
+            if (rmode != 3 || opcode > 1) return false;
+            if (!e) return true;
+            LoadFp(0, rn, d);
+            if (d) { // (what would not fit in any case is not scaled: it could become an infinity)
+                e->V({1, 1, 0x7E, true}, 0, 0, RAX);
+                e->ShiftI(Shift::Shr, RAX, 52);
+                e->AluRI(Alu::And, RAX, 0x7FF, false);
+                e->AluRI(Alu::Cmp, RAX, 1023 + 64, false);
+                e->Jcc(Cond::AE, *slow);
+            } else {
+                e->V({0, 1, 0x2E}, 0, 0, 0u); // (a NaN, before it is converted)
+                e->Jcc(Cond::P, *slow);
+                e->V({2, 1, 0x5A}, 0, 0, 0u);
+            }
+            e->MovRI(RAX, u64{1023u + i.fbits} << 52);
+            e->V({1, 1, 0x6E, true}, 1, 0, RAX);
+            e->V({3, 1, 0x59}, 0, 0, 1u);
+            ToInt(true, i.sf, opcode == 1, 3);
+            e->MovRR(gpr, RAX, i.sf);
+            return true;
+        }
         if (rmode == 0 && (opcode == 2 || opcode == 3)) { // SCVTF, UCVTF
             if (!e) return true;
             const VOp cvt{static_cast<u8>(d ? 3 : 2), 1, 0x2A, i.sf || opcode == 3};
@@ -477,6 +525,11 @@ bool S::FpScalar() {
             }
             Zero(0);
             e->V(cvt, 0, 0, s);
+            if (i.sub) { // from fixed point: one rounding, then an exact division
+                e->MovRI(RAX, d ? u64{1023u - i.fbits} << 52 : u64{127u - i.fbits} << 23);
+                e->V({1, 1, 0x6E, d}, 1, 0, RAX);
+                e->V(Fp(0x59, d, true), 0, 0, 1u);
+            }
             Store(0);
             return true;
         }
@@ -904,7 +957,16 @@ bool S::TwoReg(bool q, bool u, unsigned size, bool scalar) {
         Store(0);
         return true;
     case 24: case 25: { // FRINTN, P, M, Z, X, I
-        if (scalar || (opcode == 24 && u)) return false;
+        if (scalar) return false;
+        if (opcode == 24 && u) { // FRINTA
+            if (hi) return false;
+            if (!e) return true;
+            load(0);
+            RoundAway(d);
+            SlowIfNaN(0, d, false);
+            StoreQ(0, q);
+            return true;
+        }
         if (!e) return true;
         load(0);
         const u8 mode = opcode == 24 ? (hi ? 10 : 8) : !u ? (hi ? 11 : 9) : (hi ? 8 : 0);

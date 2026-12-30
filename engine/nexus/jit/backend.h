@@ -77,6 +77,7 @@ struct JitContext {
     alignas(16) u64 consts[22][2] = {}; // the back end's constants (simd_x64.h)
     TlbEntry tlb_read[kTlbEntries];
     TlbEntry tlb_write[kTlbEntries];
+    u32 crc[2][256] = {};       // what a byte does to CRC-32 and CRC-32C
 };
 
 } // namespace nexus::jit
