@@ -195,6 +195,59 @@ int main() {
         CHECK(r.Submit(gap), "draw %u: %s", round, gap.c_str());
         compare(r, scale, round ? "a draw by a macro" : "a draw");
     }
+    // 1b: the same triangle from a mesh program: three of its four threads write a vertex each, the last one the primitive with an
+    // attribute of its own, the picture's alpha. With a task program, which hands the alpha on and asks for two mesh groups, of
+    // which the second one ends without a word.
+    if (!dev->caps().mesh) std::printf("no mesh shaders: scene 1b left out\n");
+    else for (const bool task : {false, true}) {
+        Rig r(&renderer);
+        r.Setup(colours);
+        const auto write = [](u32 rs, u32 ra, u32 off, bool attribute, bool word) { return a::Raw(0x927).F(24, 8, ra).F(32, 8, rs).F(40, 24, off).F(75, 1, word).F(76, 2, attribute ? 3 : 0).F(79, 1, 1); };
+        const auto read = [](u32 rd, u32 off) { return a::Raw(0x923).F(16, 8, rd).F(24, 8, a::RZ).F(40, 24, off).F(75, 1, 1).F(76, 2, 3).F(78, 1, 1); };
+        shader_programs::Header h;
+        h.Set(0, 5, 1); h.Set(5, 5, 3); h.Set(10, 4, 1);
+        h.Set(432, 4, 0xF); h.Set(428, 4, 0xF);
+        a::Asm ms;
+        if (task) ms << read(10, 0) << a::Isetp(4, a::r(10), a::imm(0), 5, false) << a::Exit().If(4) << read(11, 16);
+        else ms << a::Mov(11, a::f(0.6f));
+        ms << a::Raw(0x919).F(16, 8, 0).F(72, 8, 0) << a::Shf(1, a::r(0), a::imm(2), a::r(a::RZ), 3, false, false); // the thread's number, times 4
+        for (u32 k = 0; k < 3; ++k) ms << a::Isetp(k, a::r(0), a::imm(k), 2, false);
+        ms << a::Isetp(3, a::r(0), a::imm(3), 1, false);
+        ms << a::Mov(2, a::f(-1)) << a::Mov(3, a::f(-1)) << a::Mov(4, a::f(0.5f)) << a::Mov(5, a::f(1)) << a::Mov(2, a::f(3)).If(1) << a::Mov(3, a::f(3)).If(2);
+        for (u32 k = 0; k < 4; ++k) ms << a::Mov(6 + k, a::f(0));
+        for (u32 k = 0; k < 3; ++k) ms << a::Mov(6 + k, a::f(1)).If(k);
+        for (u32 k = 0; k < 8; ++k) ms << write(2 + k, 1, 128 * k, true, true).If(3);
+        ms << a::Exit().If(3);
+        for (u32 k = 0; k < 3; ++k) ms << a::Mov(12, a::imm(k)) << write(12, a::RZ, 4 + k, false, false);
+        ms << a::Mov(12, a::imm(1)) << write(12, a::RZ, 3, false, true) << write(11, a::RZ, 128 * 8, true, true) << a::Exit();
+        r.Program(kPrograms + 0x3000, &h, ms);
+        shader_programs::Header gh; // only what the primitive has
+        gh.Set(0, 5, 1); gh.Set(5, 5, 3); gh.Set(10, 4, 4); gh.Set(24, 1, 1); gh.Set(436, 1, 1);
+        a::Asm none;
+        none << a::Exit();
+        r.Program(kPrograms + 0x4000, &gh, none);
+        shader_programs::Header ph = PixelHeader();
+        ph.Set(200, 2, 1);
+        a::Asm ps;
+        ps << a::Ipa(0, 0x80) << a::Ipa(1, 0x84) << a::Ipa(2, 0x88) << a::Ipa(3, 0x90, 2) << a::Exit();
+        r.Program(kPrograms + 0x1000, &ph, ps);
+        if (task) {
+            a::Asm ts;
+            ts << a::Mov(0, a::f(0.6f)) << write(0, a::RZ, 16, true, true) << a::Mov(1, a::imm(2)) << write(1, a::RZ, 4, true, true) << a::Exit();
+            shader_programs::Header th;
+            th.Set(0, 5, 1); th.Set(5, 5, 3); th.Set(10, 4, 1);
+            r.Program(kPrograms + 0x5000, &th, ts);
+            r.Shader(1, 1, kPrograms + 0x5000, 0);
+            r.Shader(2, 2, kPrograms + 0x3000, 1);
+        } else r.Shader(1, 1, kPrograms + 0x3000, 0);
+        r.Shader(4, 4, kPrograms + 0x4000, 3);
+        r.Inc(0, 0x114C, {1, 4u | 3u << 4 | 1u << 13, 4u << 20, 1u | 1u << 12 | 1u << 22}); // SET_MESH_CONTROL, SET_MESH_SHADER_A, _B, SET_MESH_INIT_SHADER
+        r.Inc(0, 0x260, {0}); r.Inc(0, 0x270, {0, 1}); // one group
+        const bool ok = r.Submit(gap);
+        CHECK(ok && renderer.notices.empty(), "a %smesh program: %s%s", task ? "task and a " : "", gap.c_str(), renderer.notices.empty() ? "" : renderer.notices.back().c_str());
+        const float scale[4] = {1, 1, 1, 0.6f};
+        compare(r, scale, task ? "a task and a mesh program" : "a mesh program");
+    }
     // 2: a texture whose handle comes from a root table through a uniform register (TEX.B), and one whose handle is an
     // element of a table in memory (the draws of such programs were left out before)
     for (const bool table : {false, true}) {

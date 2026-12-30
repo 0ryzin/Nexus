@@ -53,6 +53,7 @@ struct DrawCall {
     u32 instance_count = 1;
     std::array<DrawStage, 6> stages{}; // pipeline slots: 0 vertex A, 1 vertex B, 2 tessellation init,
                                        // 3 tessellation, 4 geometry, 5 pixel
+    bool mesh = false;                // SET_MESH_CONTROL: stage 1 is a task program and stage 2 a mesh program, or stage 1 is a mesh program; vertex_count: of their groups
     bool fills_rectangles = false;    // stage 4 is NEXUS's own program for SET_FILL_VIA_TRIANGLE (gpu/shader/fill_rectangle.h)
     const u32* regs = nullptr;         // the 3D engine's method registers (0x1000 words), valid during Draw:
                                        // render targets, vertex streams, viewports and the rest of the state
@@ -175,6 +176,7 @@ public:
     virtual std::shared_ptr<shader::ShaderCache> NewShaderCache() { return nullptr; }
     virtual bool HalvesDepth() const { return false; }
     virtual bool HasGeometryPrograms() const { return false; }
+    virtual bool HasMeshPrograms() const { return false; }
     // Why a texture (its header's eight words) cannot be sampled in this way; empty: it can.
     virtual std::string TextureProblem(const u32 tic[8], const shader::ir::TexBinding& use) { (void)tic; (void)use; return {}; }
     // What the last Draw or Dispatch put zeros for, for the user to be told of once; the caller empties it.

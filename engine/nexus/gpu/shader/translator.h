@@ -28,7 +28,7 @@ std::string Hex(u64 v) { char b[24]; std::snprintf(b, sizeof b, "0x%llx", static
 class Translator {
 public:
     Translator(Program& p, const ShaderHeader* hdr = nullptr, u32 local_bytes = 0, u32 shared_bytes = 0, const ImageShapes& images = {})
-        : p_(p), shapes_(images), hdr_(hdr), local_bytes_(hdr ? hdr->LocalMemorySize() : local_bytes), shared_bytes_(hdr ? 0 : shared_bytes) {}
+        : p_(p), shapes_(images), hdr_(hdr), local_bytes_(hdr ? hdr->LocalMemorySize() : local_bytes), shared_bytes_(hdr ? hdr->shared_bytes : shared_bytes) {}
 
     // ---- emission ------------------------------------------------------------------------------
     u32 Emit(Opcode op, Type t, std::initializer_list<u32> args = {}, u32 imm = 0, u32 aux = 0) {
@@ -2472,9 +2472,11 @@ public:
         Effect(Opcode::StoreLocal, Type::Void, {addr, merged});
         return true;
     }
+    u32 SpecialOf(u32 sr) { p_.specials.insert(sr); return Emit(Opcode::GetSpecial, Type::U32, {}, sr); }
     bool S2r() {
         const u32 sr = insn_.Bits(20, 8);
-        const bool compute = !hdr_;
+        const bool compute = !hdr_ || hdr_->mesh != ShaderHeader::Mesh::No;
+        if (hdr_ && compute && sr == 0x11) { SetReg(insn_.rd, SpecialOf(0)); return true; } // (the thread's number)
         if ((sr >= 0x21 && sr <= 0x23) || (sr >= 0x25 && sr <= 0x27)) {
             if (!compute) return Unsupported("thread or block index outside a compute program");
         } else if (sr == 0x12) {

@@ -105,6 +105,8 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     VkPhysicalDeviceCustomBorderColorFeaturesEXT have_border{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
     VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT have_seams{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT};
     VkPhysicalDeviceFaultFeaturesEXT have_fault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+    VkPhysicalDeviceMeshShaderFeaturesEXT have_mesh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+    VkPhysicalDeviceMeshShaderPropertiesEXT meshes{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT};
     VkPhysicalDeviceProvokingVertexPropertiesEXT provoking{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT};
     VkPhysicalDeviceDiscardRectanglePropertiesEXT rectangles{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DISCARD_RECTANGLE_PROPERTIES_EXT};
     {
@@ -114,6 +116,7 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
         if (Has(VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME)) { *tail = &have_seams; tail = &have_seams.pNext; }
         if (Has(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME)) { *tail = &have_xfb; tail = &have_xfb.pNext; }
         if (Has(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME)) { *tail = &have_clip; tail = &have_clip.pNext; }
+        if (Has(VK_EXT_MESH_SHADER_EXTENSION_NAME)) { *tail = &have_mesh; tail = &have_mesh.pNext; }
         if (Has(VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) { *tail = &have_fault; tail = &have_fault.pNext; }
         if (Has(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME)) { *tail = &have_lines; tail = &have_lines.pNext; }
     }
@@ -133,6 +136,7 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
             if (Has(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) p11.pNext = &hostp;
             if (Has(VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME)) { slp.pNext = p11.pNext; p11.pNext = &slp; }
             if (Has(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME)) { provoking.pNext = p11.pNext; p11.pNext = &provoking; }
+            if (Has(VK_EXT_MESH_SHADER_EXTENSION_NAME)) { meshes.pNext = p11.pNext; p11.pNext = &meshes; }
             if (Has(VK_EXT_DISCARD_RECTANGLES_EXTENSION_NAME)) { rectangles.pNext = p11.pNext; p11.pNext = &rectangles; }
             props2(d->phys_, &p2);
             // positions are multiples of 1/16 in 0..15/16: what the guest's registers can express
@@ -282,6 +286,20 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
         want_tail = &want_xfb.pNext;
         c.transform_feedback = true;
     }
+    VkPhysicalDeviceMeshShaderFeaturesEXT want_mesh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+    if (Has(VK_EXT_MESH_SHADER_EXTENSION_NAME) && have_mesh.meshShader && have_mesh.taskShader) {
+        enable.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+        want_mesh.meshShader = want_mesh.taskShader = VK_TRUE;
+        *want_tail = &want_mesh;
+        want_tail = &want_mesh.pNext;
+        c.mesh = true;
+        c.mesh_shared = meshes.maxMeshSharedMemorySize;
+        c.mesh_payload = std::min(meshes.maxTaskPayloadSize, meshes.maxTaskPayloadAndSharedMemorySize);
+        c.mesh_vertices = meshes.maxMeshOutputVertices;
+        c.mesh_primitives = meshes.maxMeshOutputPrimitives;
+        c.mesh_components = meshes.maxMeshOutputComponents;
+        c.mesh_threads = std::min(meshes.maxMeshWorkGroupInvocations, meshes.maxTaskWorkGroupInvocations);
+    }
     if (Has(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME) && have12.shaderOutputLayer && have12.shaderOutputViewportIndex && c.multi_viewport) {
         enable.push_back(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME);
         want12.shaderOutputLayer = want12.shaderOutputViewportIndex = VK_TRUE;
@@ -331,6 +349,10 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     if (c.max_discard_rectangles) {
         d->discard_rectangles_ = reinterpret_cast<PFN_vkCmdSetDiscardRectangleEXT>(f.vkGetDeviceProcAddr(d->device_, "vkCmdSetDiscardRectangleEXT"));
         if (!d->discard_rectangles_) c.max_discard_rectangles = 0;
+    }
+    if (c.mesh) {
+        d->draw_mesh_ = reinterpret_cast<PFN_vkCmdDrawMeshTasksEXT>(f.vkGetDeviceProcAddr(d->device_, "vkCmdDrawMeshTasksEXT"));
+        if (!d->draw_mesh_) c.mesh = false;
     }
     if (c.transform_feedback) {
         auto get = [&](const char* n) { return f.vkGetDeviceProcAddr(d->device_, n); };

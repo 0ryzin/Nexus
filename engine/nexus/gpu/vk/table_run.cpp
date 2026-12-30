@@ -76,7 +76,7 @@ static void Attributes(const DrawCall& d, AddressSpace& as, u32 vertex, u32 inst
 bool CanRunTable(const DrawCall& d, const ColorSurface& c) {
     if (c.pitch || !c.layers.volume || c.width > 64 || c.height > 64 || c.layers.count < 8 || c.layers.count > 64 || c.layers.first_slice) return false;
     if (c.nv_format != 0xD1 && c.nv_format != 0xDF && c.nv_format != 0xCA) return false;
-    if (d.indexed || (d.topology != 4 && d.topology != 5) || d.vertex_count < 3 || d.vertex_count > 6 || d.instance_count > 256) return false;
+    if (d.mesh || d.indexed || (d.topology != 4 && d.topology != 5) || d.vertex_count < 3 || d.vertex_count > 6 || d.instance_count > 256) return false;
     for (u32 j : {0u, 2u, 3u}) if (d.stages[j].enabled) return false;
     if (d.stages[4].enabled && !Plain(d.stages[4])) return false;
     return Plain(d.stages[1]) && Plain(d.stages[5]) && d.regs;

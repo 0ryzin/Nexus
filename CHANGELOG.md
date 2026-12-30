@@ -7,7 +7,7 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 ## Unreleased (after the 0.9.14 packages)
 
 - **Test build 30** (none of it tried with a game yet): *Ocarina of Time* gets the memory that it was refused before it stopped, and no longer has all of its memory made ready for the graphics card at once (stops in the menu's film, long
-  waits before the world). *Final Fantasy Resonance*: the processor and the graphics thread no longer wait for the card because of something else in the same page of memory; the window and the controllers no longer hold up the game; scenes whose
+  waits before the world); pieces of its world that are made by mesh programs are drawn. *Final Fantasy Resonance*: the processor and the graphics thread no longer wait for the card because of something else in the same page of memory; the window and the controllers no longer hold up the game; scenes whose
   buffers grow are not copied through the processor. A pause without a picture is explained in the report.
 - **Test build 29** (none of it tried with a game yet): the graphics card is no longer waited for at each object whose program finds its data through memory (the likely reason why *Ocarina of Time* seemed to hang at the turning logo), and
   that game gets the last of the memory it asks for. The emulated cores share one translation of the game's code instead of making four. What a game read of its file is read ahead in its next start. Less work of the processor

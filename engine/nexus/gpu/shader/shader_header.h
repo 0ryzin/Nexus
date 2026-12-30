@@ -7,6 +7,7 @@
 
 #include <array>
 #include <string>
+#include <vector>
 
 #include "common/types.h"
 
@@ -44,6 +45,8 @@ struct ShaderHeader {
     u16 max_output_vertex_count = 0;
     bool passes_through = false; // a geometry program that emits nothing itself: its primitive goes on as it came, with what the program adds for all of it
     u8 store_req_start = 0, store_req_end = 0;
+    enum class Mesh : u8 { No, Task, Mesh } mesh = Mesh::No; // what it runs as, by the draw's state and not the header (SET_MESH_CONTROL)
+    u32 shared_bytes = 0;                                    // of such a program (SET_MESH_SHADER_B)
 
     // Attribute maps. Generic attribute vectors 0..31 (attribute addresses 0x80 + 16 * i); a
     // component mask per vector (bit 0 = x ... bit 3 = w). For pixel shaders, each input component
@@ -65,5 +68,7 @@ struct ShaderHeader {
 // Parses the header. Returns an empty string, or what is inconsistent (the header type does not
 // match the shader type, an unknown type or topology): such a program is not translated.
 std::string ParseShaderHeader(const u32* words, ShaderHeader& out);
+// The attributes that a program of another kind than a pixel program writes by its header's output map: their addresses, in its order.
+std::vector<u32> OutputMap(const ShaderHeader& h);
 
 } // namespace nexus::gpu::shader

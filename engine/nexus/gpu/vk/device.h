@@ -34,6 +34,8 @@ struct Capabilities {
     VkShaderStageFlags vote_stages = 0; // stages whose programs may vote over a subgroup
     bool precise_occlusion = false, pipeline_statistics = false; // queries for the guest's counters
     bool transform_feedback = false;  // VK_EXT_transform_feedback
+    bool mesh = false;                // VK_EXT_mesh_shader: task and mesh programs
+    u32 mesh_shared = 0, mesh_payload = 0, mesh_vertices = 0, mesh_primitives = 0, mesh_components = 0, mesh_threads = 0; // its limits (bytes, numbers)
     bool vertex_layer = false;        // VK_EXT_shader_viewport_index_layer: layer and viewport from vertex and evaluation programs
     bool dual_source_blend = false, depth_bounds = false, depth_bias_clamp = false;
     bool provoking_vertex_last = false;   // VK_EXT_provoking_vertex, chosen for each pipeline
@@ -111,6 +113,7 @@ public:
         PFN_vkCmdEndTransformFeedbackEXT end = nullptr;
     };
     const FeedbackFunctions& feedback() const { return feedback_; }
+    PFN_vkCmdDrawMeshTasksEXT draw_mesh() const { return draw_mesh_; } // (when caps().mesh)
     // For the report when the device is lost: what the driver says, and where it was by then (NVIDIA).
     std::string Fault(VkResult r);
     std::function<void(u64 key, const std::string& what)> on_suspect; // the shader that was at work when the device was lost
@@ -354,6 +357,7 @@ private:
 
     Functions f_;
     FeedbackFunctions feedback_;
+    PFN_vkCmdDrawMeshTasksEXT draw_mesh_ = nullptr;
     PFN_vkCmdSetDiscardRectangleEXT discard_rectangles_ = nullptr;
     PFN_vkGetMemoryHostPointerPropertiesEXT host_pointer_props_ = nullptr;
     VkInstance instance_ = VK_NULL_HANDLE;

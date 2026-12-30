@@ -74,6 +74,7 @@ struct CompiledShader {
     std::set<u32> global_images_written;          // of global_images
     bool global_stores_anywhere = false;          // a store was not traced
     bool Ok() const { return error.empty(); }
+    u32 mesh_bytes = 0; // a mesh program: what its threads share (from its interface and header: MeshBytes)
     bool flat_inputs = false; // a pixel program reads an input flat (NoteFlatInputs)
     u64 cache_key = 0; // ShaderCache::Key of it (0: not from a cache)
 };

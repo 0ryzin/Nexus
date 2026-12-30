@@ -134,6 +134,18 @@ struct StageInterface {
     // starts at -w) or far plane with a clip distance of its own. For depth that is clamped at the other plane only.
     u8 clip_z = 0;
     static constexpr u8 kClipNear = 1, kClipFar = 2, kClipNearW = 3;
+    // Task and mesh programs (SET_MESH_SHADER_A and B, SET_MESH_INIT_SHADER), and what a mesh program writes for each of its
+    // primitives: the output map of the geometry program's header (OutputMap).
+    struct Mesh {
+        u32 vertices = 0, primitives = 0; // at most
+        u32 corners = 3;                  // of a primitive
+        u32 threads = 32;                 // of the program's group
+        u32 payload_words = 0;            // between the two (0: no task program)
+        u32 shared_bytes = 0;             // of the program's group (LDS, STS)
+        std::vector<u32> of_primitive;
+        bool operator==(const Mesh&) const = default;
+    } mesh;
+    std::array<u32, kVaryingWords> per_primitive{}; // pixel programs: the generic components that a mesh program wrote for the whole primitive
     // Pixel programs: SET_CT_MRT_ENABLE off: colour output 0 goes to this many targets. 0: each output to its own.
     u8 color_broadcast = 0;
 };
@@ -172,6 +184,10 @@ enum class SpirvStage {
     // at zero; S2R thread and block ids are LocalInvocationId and WorkgroupId; constant buffers,
     // textures and the global memory table at the interface's bindings, as for graphics.
     Compute,
+    // Task and mesh programs (SET_MESH_CONTROL; VK_EXT_mesh_shader, SPIR-V 1.4). What they write as memory (ir::StageStore) is
+    // kept in the workgroup's memory and handed on when all threads have ended.
+    Task,
+    Mesh,
 };
 
 enum class DenormMode {

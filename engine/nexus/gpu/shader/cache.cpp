@@ -61,6 +61,11 @@ template <typename H> void HashIface(H& h, const StageInterface& i) {
     h.U32(i.first_program);
     for (u32 w : i.missing_inputs) h.U32(w);
     if (i.passed != decltype(i.passed){}) for (u32 w : i.passed) h.U32(w);
+    if (i.per_primitive != decltype(i.per_primitive){}) for (u32 w : i.per_primitive) h.U32(w);
+    if (i.mesh.threads && i.mesh != StageInterface::Mesh{}) {
+        for (u32 w : {i.mesh.vertices, i.mesh.primitives, i.mesh.corners, i.mesh.threads, i.mesh.payload_words, i.mesh.shared_bytes}) h.U32(w);
+        for (u32 w : i.mesh.of_primitive) h.U32(w);
+    }
     h.U32(static_cast<u32>(i.texture_absent.size()));
     for (u32 handle : i.texture_absent) h.U32(handle);
     h.U32(static_cast<u32>(i.texture_compare.size()));
@@ -96,7 +101,7 @@ bool SameIface(const StageInterface& a, const StageInterface& b) {
            a.compute_shared_bytes == b.compute_shared_bytes && std::bit_cast<u32>(a.point_size) == std::bit_cast<u32>(b.point_size) &&
            a.point_size_program == b.point_size_program && a.ignore_layer == b.ignore_layer && a.point_origin_bottom == b.point_origin_bottom &&
            a.dual_source == b.dual_source && a.clip_planes == b.clip_planes && a.position_swizzle == b.position_swizzle && a.color_saturate == b.color_saturate &&
-           a.window_width == b.window_width && a.window_height == b.window_height && a.clip_z == b.clip_z && a.color_broadcast == b.color_broadcast && a.flat_colors == b.flat_colors && a.alpha_to_red == b.alpha_to_red && a.ampere == b.ampere;
+           a.window_width == b.window_width && a.window_height == b.window_height && a.clip_z == b.clip_z && a.color_broadcast == b.color_broadcast && a.mesh == b.mesh && a.per_primitive == b.per_primitive && a.flat_colors == b.flat_colors && a.alpha_to_red == b.alpha_to_red && a.ampere == b.ampere;
 }
 
 constexpr u32 kMagic = 0x4353584E; // "NXSC"
@@ -151,6 +156,10 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
         u32 words[20];
         std::memcpy(words, guest.data(), ShaderHeader::kSize);
         if (std::string e = ParseShaderHeader(words, header); !e.empty()) { out.error = "shader header: " + e; return out; }
+        if (stage == SpirvStage::Task || stage == SpirvStage::Mesh) {
+            header.mesh = stage == SpirvStage::Task ? ShaderHeader::Mesh::Task : ShaderHeader::Mesh::Mesh;
+            header.shared_bytes = iface.mesh.shared_bytes;
+        }
     }
     if (iface.flat_colors)
         for (u32 slot : {32u, 33u})
@@ -200,6 +209,8 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
         out.handle_exprs = p.handle_exprs;
         return out;
     }
+    if (stage == SpirvStage::Mesh) // (it writes them as memory)
+        for (u32 a : OutputMap(header)) if (a != 0x60 && a != 0x64 && a != 0x68) p.outputs.insert(a);
     if (iface.first_program)
         if (std::string e = ir::Join(first, p); !e.empty()) { out.error = "vertex programs A and B: " + e; return out; }
     const auto generic = [](u32 key) { return !(key & ir::kPatchKey) && Varying(key & 0xFFFF); };
@@ -216,6 +227,8 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
             }
         std::erase_if(p.inputs, [&](const auto& i) { return generic(i.first) && missing(i.first & 0xFFFF); });
     }
+    if (stage == SpirvStage::Mesh)
+        for (u32 a : iface.mesh.of_primitive) if (generic(a)) out.generic_outputs[(a - 0x80) / 128] |= 1u << (a - 0x80) / 4 % 32;
     if (stage == SpirvStage::Geometry && header.passes_through) // what goes on beside the program's own (EmitSpirv does it)
         for (u32 k = 0; k < iface.passed.size(); ++k) out.generic_outputs[k] |= iface.passed[k];
     if (program) *program = p;
@@ -225,6 +238,10 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
     if (!r.error.empty()) { out.error = "SPIR-V: " + r.error; return out; }
     if (std::string e = CheckSpirvStructure(r.words); !e.empty()) { out.error = "SPIR-V structure: " + e; return out; }
     out.spirv = std::move(r.words);
+    if (const char* to = std::getenv("NEXUS_SPIRV_OUT"); to && (stage == SpirvStage::Task || stage == SpirvStage::Mesh || iface.per_primitive != decltype(iface.per_primitive){})) { // for spirv-val
+        static std::atomic<u32> n{0};
+        std::ofstream(std::string(to) + "/mesh" + std::to_string(n++) + ".spv", std::ios::binary).write(reinterpret_cast<const char*>(out.spirv.data()), static_cast<std::streamsize>(out.spirv.size() * 4));
+    }
     for (auto [h, b] : p.textures) out.textures.push_back({h, b});
     out.images = p.images;
     out.handle_exprs = p.handle_exprs;
@@ -247,6 +264,11 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
         if (a >= 0x80 && a < 0x280) out.input_slots |= 1u << ((a - 0x80) / 16);
         if (a == 0x3FC && stage == SpirvStage::Fragment) out.reads_front_face = true;
         if (a == 0x2FC && stage == SpirvStage::Vertex) out.reads_vertex_id = true;
+    }
+    for (u32 a : iface.mesh.of_primitive) {
+        if (stage != SpirvStage::Mesh) break;
+        if (a == 0x64) out.writes_layer = !iface.ignore_layer;
+        if (a == 0x68) out.writes_viewport = true;
     }
     if (stage != SpirvStage::Fragment && stage != SpirvStage::TessControl)
         for (u32 a : p.outputs) {
@@ -305,6 +327,14 @@ u64 ShaderCache::Quick(SpirvStage stage, u64 code_hash, const StageInterface& if
 
 void NoteFlatInputs(CompiledShader& ps) {
     ps.flat_inputs = false;
+    if (ps.stage == SpirvStage::Mesh && ps.guest.size() >= ShaderHeader::kSize) { // (as Emitter::DeclareMesh)
+        u32 w[ShaderHeader::kSize / 4];
+        std::memcpy(w, ps.guest.data(), sizeof w);
+        ShaderHeader h;
+        const StageInterface::Mesh& m = ps.iface.mesh;
+        if (ParseShaderHeader(w, h).empty())
+            ps.mesh_bytes = 128 * ((m.vertices + 31) / 32 * static_cast<u32>(OutputMap(h).size()) + (m.primitives + 31) / 32 * static_cast<u32>(m.of_primitive.size())) + 4 * m.primitives * m.corners + 4 + m.shared_bytes;
+    }
     if (ps.stage != SpirvStage::Fragment) return;
     ps.flat_inputs = true; // (what cannot be read is taken as having some)
     if (ps.guest.size() < ShaderHeader::kSize) return;
@@ -579,6 +609,11 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             x.U32(u32{e->global_writes} | u32{e->global_stores_anywhere} << 1);
             for (const auto& b : e->global_bases) x.U32(static_cast<u32>(e->global_written.count(b)));
             for (u32 i : e->global_images) x.U32(static_cast<u32>(e->global_images_written.count(i)));
+            if (const StageInterface& f = e->iface; f.mesh != StageInterface::Mesh{} || f.per_primitive != decltype(f.per_primitive){}) { // (the few programs around mesh programs)
+                for (u32 v : {f.mesh.vertices, f.mesh.primitives, f.mesh.corners, f.mesh.threads, f.mesh.payload_words, f.mesh.shared_bytes, static_cast<u32>(f.mesh.of_primitive.size())}) x.U32(v);
+                for (u32 v : f.mesh.of_primitive) x.U32(v);
+                for (u32 v : f.per_primitive) x.U32(v);
+            }
             Hash h;
             h.Bytes(x.d.data(), x.d.size());
             w.U64(key);
@@ -717,7 +752,7 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         e->guest.resize(gn);
         x.Take(e->guest.data(), gn);
         if (!other.empty()) {
-            if (static_cast<u32>(e->stage) > static_cast<u32>(SpirvStage::Compute)) { stopped = "bad entry " + std::to_string(k); break; }
+            if (static_cast<u32>(e->stage) > static_cast<u32>(SpirvStage::Mesh)) { stopped = "bad entry " + std::to_string(k); break; }
             again.push_back({key, e->stage, std::move(e->guest), std::move(e->iface), nullptr});
             continue;
         }
@@ -799,6 +834,14 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         e->global_stores_anywhere = stores & 2;
         for (const auto& b : e->global_bases) if (x.U32()) e->global_written.insert(b);
         for (u32 i : e->global_images) if (x.U32()) e->global_images_written.insert(i);
+        if (x.ok && x.at < payload.size()) {
+            StageInterface::Mesh& f = e->iface.mesh;
+            for (u32* v : {&f.vertices, &f.primitives, &f.corners, &f.threads, &f.payload_words, &f.shared_bytes}) *v = x.U32();
+            const u32 of = x.U32();
+            if (!x.ok || of > 256) { stopped = "bad entry " + std::to_string(k); break; }
+            for (u32 i = 0; i < of; ++i) f.of_primitive.push_back(x.U32());
+            for (u32& v : e->iface.per_primitive) v = x.U32();
+        }
         if (!x.ok || x.at != payload.size()) { stopped = "bad entry " + std::to_string(k); break; }
         if (format != kFormat && e->Ok() && !e->global_unresolved.empty()) { // (what kFormat 33 is about)
             again.push_back({key, e->stage, std::move(e->guest), std::move(e->iface), nullptr});

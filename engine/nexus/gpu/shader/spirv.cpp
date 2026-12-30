@@ -53,7 +53,9 @@ enum : u32 { CapShader = 1, CapClipDistance = 32, ModelVertex = 0, ModelFragment
              BuiltInFragCoord = 15, BuiltInSampleMask = 20, BuiltInSampleId = 18, CapSampleRateShading = 35, ImgSample = 0x40, BuiltInVertexIndex = 42, BuiltInInstanceIndex = 43, CapDenormPreserve = 4464, CapDenormFlushToZero = 4465, CapSignedZeroInfNanPreserve = 4466,
              ModeDenormPreserve = 4459, ModeDenormFlushToZero = 4460, ModeSignedZeroInfNanPreserve = 4461, ModelGLCompute = 5, ModeLocalSize = 17, ScUniform = 2, ScWorkgroup = 4, ScPrivate = 6, ScFunction = 7, ScStorageBuffer = 12,
              DecBlock = 2, DecInvariant = 18, DecArrayStride = 6, DecNoContraction = 42, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35, DecIndex = 32, ScPushConstant = 9 };
-enum : u32 { GlslSin = 13, GlslCos = 14, GlslExp2 = 29, GlslRoundEven = 2, GlslTrunc = 3, GlslFloor = 8, GlslCeil = 9, GlslFindSMsb = 74, GlslFindUMsb = 75, GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80, GlslInterpolateAtCentroid = 76, GlslInterpolateAtOffset = 78, CapInterpolationFunction = 52, CapTransformFeedback = 53, ModeXfb = 11, DecXfbBuffer = 36, DecXfbStride = 37 };
+enum : u32 { GlslUMinimum = 38, GlslSin = 13, GlslCos = 14, GlslExp2 = 29, GlslRoundEven = 2, GlslTrunc = 3, GlslFloor = 8, GlslCeil = 9, GlslFindSMsb = 74, GlslFindUMsb = 75, GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFma = 50, GlslNMin = 79, GlslNMax = 80, GlslInterpolateAtCentroid = 76, GlslInterpolateAtOffset = 78, CapInterpolationFunction = 52, CapTransformFeedback = 53, ModeXfb = 11, DecXfbBuffer = 36, DecXfbStride = 37 };
+enum : u32 { CapMeshShading = 5283, ModelTask = 5364, ModelMesh = 5365, ModeOutputPrimitives = 5270, ModeOutputTriangles = 5298, ModeOutputLines = 5269, ScTaskPayload = 5402,
+             BuiltInPointIndices = 5294, BuiltInLineIndices = 5295, BuiltInTriangleIndices = 5296, DecPerPrimitive = 5271, OpEmitMeshTasks = 5294, OpSetMeshOutputs = 5295, BuiltInLocalInvocationIndex = 29 };
 constexpr u32 kMostTurns = 1u << 16, kMostTurnsCompute = 1u << 18;
 constexpr u32 kExitPc = 0xFFFFFFFFu, kKillPc = 0xFFFFFFFEu;
 
@@ -184,10 +186,12 @@ public:
         if (stage_ == SpirvStage::Fragment && !DeclareFragment(r.error)) return r;
         if (stage_ == SpirvStage::Geometry && !DeclareGeometry(r.error)) return r;
         if ((stage_ == SpirvStage::TessControl || stage_ == SpirvStage::TessEval) && !DeclareTess(r.error)) return r;
+        if (MeshOrTask() && !DeclareMesh(r.error)) return r;
 
         // function
         std::vector<u32>& b = m.body;
-        m.Put(b, OpFunction, {m.Void(), main_, 0, m.Fn(m.Void())});
+        const u32 program = MeshOrTask() ? m.Id() : main_; // (the end of such a program comes after all of its threads' ends: MeshMain)
+        m.Put(b, OpFunction, {m.Void(), program, 0, m.Fn(m.Void())});
         const u32 entry = m.Id(), header = m.Id(), dispatch = m.Id(), sel_merge = m.Id(), cont = m.Id(), merge = m.Id(), def = m.Id();
         std::vector<u32> labels(p_.blocks.size());
         for (u32& l : labels) l = m.Id();
@@ -312,16 +316,20 @@ public:
         }
         if (shape.empty()) m.Put(b, OpReturn, {});
         m.Put(b, OpFunctionEnd, {});
+        if (MeshOrTask()) MeshMain(program);
         if (translate_fn_) EmitTranslateFunction();
 
         // header section
         std::vector<u32>& h = m.header_ops;
+        std::vector<u32> ext;
         m.Put(h, OpCapability, {CapShader});
         if (stage_ == SpirvStage::Geometry) m.Put(h, OpCapability, {CapGeometry});
         if (stage_ == SpirvStage::TessControl || stage_ == SpirvStage::TessEval) m.Put(h, OpCapability, {CapTessellation});
         if (clip_var_) m.Put(h, OpCapability, {CapClipDistance});
         for (u32 c : caps_) m.Put(h, OpCapability, {c});
         if (viewport_index_layer_) m.Put(h, OpCapability, {CapShaderViewportIndexLayer});
+        const bool mesh_shading = MeshOrTask() || (stage_ == SpirvStage::Fragment && iface_.per_primitive != decltype(iface_.per_primitive){});
+        if (mesh_shading) { m.Put(h, OpCapability, {CapMeshShading}); m.PutString(ext, OpExtension, {}, "SPV_EXT_mesh_shader", {}); }
         // Maxwell keeps denormals (unless an instruction says .FTZ), signed zeros, infinities and
         // NaNs; Vulkan leaves both to the implementation unless the module asks (float controls)
         if (denorm_ != DenormMode::Unspecified) m.Put(h, OpCapability, {denorm_ == DenormMode::Preserve ? CapDenormPreserve : CapDenormFlushToZero});
@@ -333,6 +341,7 @@ public:
         }
         m.PutString(h, OpExtension, {}, "SPV_KHR_float_controls", {});
         if (p_.uses_global) m.PutString(h, OpExtension, {}, "SPV_KHR_physical_storage_buffer", {});
+        h.insert(h.end(), ext.begin(), ext.end());
         if (viewport_index_layer_) m.PutString(h, OpExtension, {}, "SPV_EXT_shader_viewport_index_layer", {});
         m.PutString(h, OpExtInstImport, {glsl_}, "GLSL.std.450", {});
         m.Put(h, OpMemoryModel, {p_.uses_global ? AddrPhysicalStorageBuffer64 : 0u, 1});
@@ -342,12 +351,24 @@ public:
         if (stage_ == SpirvStage::Geometry) model = ModelGeometry;
         if (stage_ == SpirvStage::TessControl) model = ModelTessControl;
         if (stage_ == SpirvStage::TessEval) model = ModelTessEval;
+        if (stage_ == SpirvStage::Task) model = ModelTask;
+        if (stage_ == SpirvStage::Mesh) model = ModelMesh;
+        if (mesh_shading) { // SPIR-V 1.4: the entry point lists all variables
+            interface_.clear();
+            for (size_t k = 0; k < m.globals.size(); k += m.globals[k] >> 16) if ((m.globals[k] & 0xFFFF) == OpVariable) interface_.push_back(m.globals[k + 2]);
+        }
         m.PutString(h, OpEntryPoint, {model, main_}, "main", {});
         AppendInterface(h); // SPIR-V 1.3: the entry point lists its Input and Output variables
         if (stage_ == SpirvStage::TestCompute) m.Put(h, OpExecutionMode, {main_, ModeLocalSize, 1, 1, 1});
         if (!iface_.feedback.empty() && (stage_ == SpirvStage::Vertex || stage_ == SpirvStage::TessEval || stage_ == SpirvStage::Geometry)) m.Put(h, OpExecutionMode, {main_, ModeXfb});
         if (stage_ == SpirvStage::Compute)
             m.Put(h, OpExecutionMode, {main_, ModeLocalSize, iface_.compute_block[0], iface_.compute_block[1], iface_.compute_block[2]});
+        if (MeshOrTask()) m.Put(h, OpExecutionMode, {main_, ModeLocalSize, iface_.mesh.threads, 1, 1});
+        if (stage_ == SpirvStage::Mesh) {
+            m.Put(h, OpExecutionMode, {main_, ModeOutputVertices, iface_.mesh.vertices});
+            m.Put(h, OpExecutionMode, {main_, ModeOutputPrimitives, iface_.mesh.primitives});
+            m.Put(h, OpExecutionMode, {main_, iface_.mesh.corners == 1 ? u32{ModeOutputPoints} : iface_.mesh.corners == 2 ? u32{ModeOutputLines} : u32{ModeOutputTriangles}});
+        }
         if (stage_ == SpirvStage::Fragment) m.Put(h, OpExecutionMode, {main_, ModeOriginUpperLeft});
         if (frag_depth_) m.Put(h, OpExecutionMode, {main_, ModeDepthReplacing});
         if (stage_ == SpirvStage::TessControl) m.Put(h, OpExecutionMode, {main_, ModeOutputVertices, p_.header.threads_per_input_primitive});
@@ -372,7 +393,7 @@ public:
             m.Put(h, OpExecutionMode, {main_, denorm_ == DenormMode::Preserve ? ModeDenormPreserve : ModeDenormFlushToZero, 32});
         m.Put(h, OpExecutionMode, {main_, ModeSignedZeroInfNanPreserve, 32});
 
-        r.words = {0x07230203u, 0x00010300u, 0x4E580000u /* generator: NEXUS, unregistered */, m.Bound(), 0};
+        r.words = {0x07230203u, mesh_shading ? 0x00010400u : 0x00010300u, 0x4E580000u /* generator: NEXUS, unregistered */, m.Bound(), 0};
         for (auto* sec : {&m.header_ops, &m.decorations, &m.globals, &m.body}) r.words.insert(r.words.end(), sec->begin(), sec->end());
         return r;
     }
@@ -1045,7 +1066,10 @@ public:
         }
         return Op(OpLoad, m_.U32(), {lane_id_});
     }
-    u32 Lane() { const u32 id = Invocation(); return iface_.wide_lanes ? Op(OpBitwiseAnd, m_.U32(), {id, m_.ConstU(31)}) : id; } // in its guest warp
+    u32 Lane() {
+        if (MeshOrTask()) return Op(OpBitwiseAnd, m_.U32(), {Op(OpLoad, m_.U32(), {local_index_}), m_.ConstU(31)});
+        const u32 id = Invocation(); return iface_.wide_lanes ? Op(OpBitwiseAnd, m_.U32(), {id, m_.ConstU(31)}) : id;
+    } // in its guest warp
     u32 BallotOf(u32 predicate) { // the 32 bits of the thread's warp
         Module& m = m_;
         const u32 ut = m.U32();
@@ -1116,6 +1140,14 @@ public:
         }
         return false;
     }
+    // A mesh program's outputs are arrays: the values of one vertex are put together in variables of the thread first (MeshMain).
+    u32 OutVar(u32 type, std::initializer_list<std::initializer_list<u32>> decos) {
+        if (stage_ != SpirvStage::Mesh) return Var(ScOutput, type, decos);
+        const u32 v = m_.Id();
+        m_.Put(m_.globals, OpVariable, {m_.Ptr(ScPrivate, type), v, ScPrivate});
+        return v;
+    }
+    u32 OutClass() const { return stage_ == SpirvStage::Mesh ? u32{ScPrivate} : u32{ScOutput}; }
     bool DeclareOutputs(std::string& error) {
         Module& m = m_;
         const bool gs = stage_ == SpirvStage::Geometry;
@@ -1124,30 +1156,31 @@ public:
             for (u32 addr : p_.outputs) if (addr >= 0x2C0 && addr < 0x2E0 && iface_.clip_planes) { used |= iface_.clip_planes & 1u << (addr - 0x2C0) / 4; size = 8; }
             clip_z_index_ = static_cast<u32>(std::countr_one(used));
             if (clip_z_index_ > 7) { error = "eight clip distances and depth clamped at one plane only"; return false; }
-            clip_var_ = Var(ScOutput, m.Array(m.F32(), size), {{DecBuiltIn, BuiltInClipDistance}});
+            clip_var_ = OutVar(m.Array(m.F32(), size), {{DecBuiltIn, BuiltInClipDistance}});
         }
         for (u32 addr : p_.outputs) {
-            if (addr >= 0x70 && addr < 0x80) { if (!position_) position_ = Var(ScOutput, m.Vec(m.F32(), 4), {{DecBuiltIn, BuiltInPosition}, {DecInvariant}}); } // (the same position in every program that computes it so: a depth pass, then the colours where the depth is equal)
-            else if (addr == 0x6C) { if (!point_size_) point_size_ = Var(ScOutput, m.F32(), {{DecBuiltIn, BuiltInPointSize}}); }
-            else if (addr >= 0x2C0 && addr < 0x2E0) { if (!clip_var_ && iface_.clip_planes) clip_var_ = Var(ScOutput, m.Array(m.F32(), 8), {{DecBuiltIn, BuiltInClipDistance}}); }
+            if (addr >= 0x70 && addr < 0x80) { if (!position_) position_ = OutVar(m.Vec(m.F32(), 4), {{DecBuiltIn, BuiltInPosition}, {DecInvariant}}); } // (the same position in every program that computes it so: a depth pass, then the colours where the depth is equal)
+            else if (addr == 0x6C) { if (!point_size_) point_size_ = OutVar(m.F32(), {{DecBuiltIn, BuiltInPointSize}}); }
+            else if (addr >= 0x2C0 && addr < 0x2E0) { if (!clip_var_ && iface_.clip_planes) clip_var_ = OutVar(m.Array(m.F32(), 8), {{DecBuiltIn, BuiltInClipDistance}}); }
             else if (addr == 0x64 && iface_.ignore_layer) continue;
             else if (addr == 0x64 || addr == 0x68) {
-                if (addr == 0x64) layer_ = Var(ScOutput, m.I32(), {{DecBuiltIn, BuiltInLayer}});
-                else viewport_ = Var(ScOutput, m.I32(), {{DecBuiltIn, BuiltInViewportIndex}});
-                if (!gs) viewport_index_layer_ = true;
+                if (addr == 0x64) layer_ = OutVar(m.I32(), {{DecBuiltIn, BuiltInLayer}});
+                else viewport_ = OutVar(m.I32(), {{DecBuiltIn, BuiltInViewportIndex}});
+                if (stage_ == SpirvStage::Mesh) {}
+                else if (!gs) viewport_index_layer_ = true;
                 else if (addr == 0x68) caps_.insert(CapMultiViewport);
             }
             else if (Varying(addr)) {
                 const u32 slot = VaryingLocation(addr), comp = (addr % 16) / 4;
                 if (FixedAttribute(addr) && Taken(p_.outputs, addr)) { error = "OpenGL's fixed attributes beside generic ones in the same places"; return false; }
-                out_var_[addr] = Var(ScOutput, m.F32(), {{DecLocation, slot}, {DecComponent, comp}});
+                out_var_[addr] = OutVar(m.F32(), {{DecLocation, slot}, {DecComponent, comp}});
             } else {
                 error = "output " + std::to_string(addr) + " has no Vulkan equivalent here";
                 return false;
             }
         }
         if (iface_.point_size > 0.0f && !(point_size_ && iface_.point_size_program)) {
-            if (!point_size_) point_size_ = Var(ScOutput, m.F32(), {{DecBuiltIn, BuiltInPointSize}});
+            if (!point_size_) point_size_ = OutVar(m.F32(), {{DecBuiltIn, BuiltInPointSize}});
             register_point_size_ = true;
         }
         if (point_size_ && (gs || stage_ == SpirvStage::TessEval)) caps_.insert(gs ? CapGeometryPointSize : CapTessellationPointSize);
@@ -1317,9 +1350,11 @@ public:
             const u32 slot = VaryingLocation(addr), comp = (addr % 16) / 4;
             const u32 kind = mode & 0xF;
             std::vector<std::vector<u32>> d = {{DecLocation, slot}, {DecComponent, comp}};
-            if (kind == ir::InRaw) d.push_back({DecFlat});
-            if (kind == ir::InScreenLinear) d.push_back({DecNoPerspective});
-            if (mode & ir::InCentroid) d.push_back({DecCentroid});
+            const bool whole = iface_.per_primitive[(addr - 0x80) / 128] >> ((addr - 0x80) / 4 % 32) & 1; // (one value for the primitive: no interpolation)
+            if (whole) d.push_back({DecPerPrimitive});
+            if (kind == ir::InRaw && !whole) d.push_back({DecFlat});
+            if (kind == ir::InScreenLinear && !whole) d.push_back({DecNoPerspective});
+            if ((mode & ir::InCentroid) && !whole) d.push_back({DecCentroid});
             const u32 v = m.Id();
             m.Put(m.globals, OpVariable, {m.Ptr(ScInput, m.F32()), v, ScInput});
             for (auto& x : d) {
@@ -1363,7 +1398,7 @@ public:
         const u32 z = iface_.position_swizzle & StageInterface::kHalveDepth ? Op(OpFMul, m.F32(), {Op(OpFAdd, m.F32(), {c[2], c[3]}), m.ConstF(0.5f)}) : c[2];
         m.Put(m.body, OpStore, {position_, Op(OpCompositeConstruct, v4, {c[0], c[1], z, c[3]})});
         if (iface_.clip_z) {
-            const u32 at = Op(OpAccessChain, m.Ptr(ScOutput, m.F32()), {clip_var_, m.ConstU(clip_z_index_)});
+            const u32 at = Op(OpAccessChain, m.Ptr(OutClass(), m.F32()), {clip_var_, m.ConstU(clip_z_index_)});
             m.Put(m.body, OpStore, {at, iface_.clip_z == StageInterface::kClipNear ? c[2] : Op(iface_.clip_z == StageInterface::kClipFar ? OpFSub : OpFAdd, m.F32(), {c[3], c[2]})});
         }
     }
@@ -1544,6 +1579,194 @@ public:
         m.Put(b, OpBranch, {end});
         m.Put(b, OpLabel, {end});
     }
+    // ---- task and mesh programs ------------------------------------------------------------------
+    bool MeshOrTask() const { return stage_ == SpirvStage::Task || stage_ == SpirvStage::Mesh; }
+    // Lines of 32 words: a vertex's (or primitive's) component k is in line k of its group of 32.
+    static u32 Lines(u32 count, size_t components) { return (count + 31) / 32 * static_cast<u32>(components); }
+    bool DeclareMesh(std::string& error) {
+        Module& m = m_;
+        const u32 ut = m.U32();
+        const StageInterface::Mesh& s = iface_.mesh;
+        const auto global = [&](u32 sc, u32 type) { const u32 v = m.Id(); m.Put(m.globals, OpVariable, {m.Ptr(sc, type), v, sc}); return v; };
+        if (!s.threads || s.threads > 128) { error = "a task or mesh program of " + std::to_string(s.threads) + " threads"; return false; }
+        local_index_ = Var(ScInput, ut, {{DecBuiltIn, BuiltInLocalInvocationIndex}});
+        if (!group_id_) group_id_ = Var(ScInput, m.Vec(ut, 3), {{DecBuiltIn, BuiltInWorkgroupId}});
+        if (s.payload_words) payload_ = global(ScTaskPayload, m.Array(ut, s.payload_words));
+        if (stage_ == SpirvStage::Task) {
+            if (!s.payload_words) { error = "a task program that hands nothing on"; return false; }
+            stage_out_ = payload_;
+            stage_out_words_ = s.payload_words;
+            return true;
+        }
+        if (!s.vertices || !s.primitives || s.vertices > 256 || s.primitives > 512 || !s.corners || s.corners > 3) { error = "a mesh program of " + std::to_string(s.vertices) + " vertices and " + std::to_string(s.primitives) + " primitives"; return false; }
+        of_vertex_ = OutputMap(p_.header);
+        for (u32 a : of_vertex_) if (a != 0x64 && a != 0x68 && a != 0x60 && !const_cast<std::set<u32>&>(p_.outputs).count(a)) { error = "a mesh program's outputs are not told"; return false; }
+        stage_out_words_ = 32 * (Lines(s.vertices, of_vertex_.size()) + Lines(s.primitives, s.of_primitive.size()));
+        if (!stage_out_words_) { error = "a mesh program without outputs"; return false; }
+        stage_out_ = global(ScWorkgroup, m.Array(ut, stage_out_words_));
+        map_words_ = s.primitives * s.corners;
+        map_ = global(ScWorkgroup, m.Array(ut, map_words_)); // (a word for each corner: threads write bytes side by side)
+        primitive_count_ = global(ScWorkgroup, ut);
+        return DeclareOutputs(error);
+    }
+    u32 StageWord(u32 what, u32 at) {
+        Module& m = m_;
+        const u32 ut = m.U32(), bt = m.Bool(), space = what & 3, w = Op(OpShiftRightLogical, ut, {at, m.ConstU(2)});
+        const auto part = [&](u32 v) { return what & ir::StageBytes ? Op(OpBitwiseAnd, ut, {Op(OpShiftRightLogical, ut, {v, Op(OpShiftLeftLogical, ut, {Op(OpBitwiseAnd, ut, {at, m.ConstU(3)}), m.ConstU(3)})}), m.ConstU(0xFF)}) : v; };
+        const auto word = [&](u32 var, u32 sc, u32 words) { // (out of it: 0)
+            const u32 in_range = Op(OpULessThan, bt, {w, m.ConstU(words)});
+            return Op(OpSelect, ut, {in_range, Op(OpLoad, ut, {Op(OpAccessChain, m.Ptr(sc, ut), {var, Op(OpSelect, ut, {in_range, w, m.ConstU(0)})})}), m.ConstU(0)});
+        };
+        if (space == ir::StageIn) {
+            const u32 number = Op(OpCompositeExtract, ut, {Op(OpLoad, m.Vec(ut, 3), {group_id_}), 0});
+            const u32 given = stage_ == SpirvStage::Mesh && payload_ ? word(payload_, ScTaskPayload, iface_.mesh.payload_words) : m.ConstU(0);
+            return part(Op(OpSelect, ut, {Op(OpIEqual, bt, {w, m.ConstU(0)}), number, given}));
+        }
+        if (space == ir::StageOut) return part(word(stage_out_, stage_ == SpirvStage::Task ? u32{ScTaskPayload} : u32{ScWorkgroup}, stage_out_words_));
+        return m.ConstU(0); // (nobody was seen to read the map back)
+    }
+    void StageStoreWord(u32 what, u32 at, u32 value) {
+        Module& m = m_;
+        const u32 ut = m.U32(), bt = m.Bool();
+        const auto when = [&](u32 cond, const auto& f) {
+            const u32 then = m.Id(), merge = m.Id();
+            m.Put(m.body, OpSelectionMerge, {merge, 0});
+            m.Put(m.body, OpBranchConditional, {cond, then, merge});
+            m.Put(m.body, OpLabel, {then});
+            f();
+            m.Put(m.body, OpBranch, {merge});
+            m.Put(m.body, OpLabel, {merge});
+        };
+        if ((what & 3) == ir::StageOut) {
+            const u32 w = Op(OpShiftRightLogical, ut, {at, m.ConstU(2)});
+            when(Op(OpULessThan, bt, {w, m.ConstU(stage_out_words_)}),
+                 [&] { m.Put(m.body, OpStore, {Op(OpAccessChain, m.Ptr(stage_ == SpirvStage::Task ? u32{ScTaskPayload} : u32{ScWorkgroup}, ut), {stage_out_, w}), value}); });
+            return;
+        }
+        const u32 at_count = Op(OpULessThan, bt, {at, m.ConstU(4)}), k = Op(OpISub, ut, {at, m.ConstU(4)});
+        when(at_count, [&] { m.Put(m.body, OpStore, {primitive_count_, what & ir::StageBytes ? Op(OpBitwiseAnd, ut, {value, m.ConstU(0xFF)}) : value}); });
+        for (u32 b = 0; b < (what & ir::StageBytes ? 1u : 4u); ++b) {
+            const u32 n = Op(OpIAdd, ut, {k, m.ConstU(b)});
+            when(Op(OpLogicalAnd, bt, {Op(OpLogicalNot, bt, {at_count}), Op(OpULessThan, bt, {n, m.ConstU(map_words_)})}), [&] {
+                m.Put(m.body, OpStore, {Op(OpAccessChain, m.Ptr(ScWorkgroup, ut), {map_, n}), Op(OpBitwiseAnd, ut, {Op(OpShiftRightLogical, ut, {value, m.ConstU(8 * b)}), m.ConstU(0xFF)})});
+            });
+        }
+    }
+    void MeshMain(u32 program) {
+        Module& m = m_;
+        std::vector<u32>& b = m.body;
+        const u32 ut = m.U32(), bt = m.Bool(), ft = m.F32(), it = m.I32();
+        const StageInterface::Mesh& s = iface_.mesh;
+        const auto barrier = [&] { m.Put(b, OpControlBarrier, {m.ConstU(ScopeWorkgroup), m.ConstU(ScopeWorkgroup), m.ConstU(0x108)}); }; // AcquireRelease, WorkgroupMemory
+        m.Put(b, OpFunction, {m.Void(), main_, 0, m.Fn(m.Void())});
+        m.Put(b, OpLabel, {m.Id()});
+        const u32 turn = m.Id();
+        m.Put(b, OpVariable, {m.Ptr(ScFunction, ut), turn, ScFunction});
+        const u32 count = stage_ == SpirvStage::Task ? Op(OpAccessChain, m.Ptr(ScTaskPayload, ut), {payload_, m.ConstU(1)}) : primitive_count_;
+        // (a program whose threads all end early writes no number: none)
+        const u32 first = Op(OpIEqual, bt, {Op(OpLoad, ut, {local_index_}), m.ConstU(0)}), then = m.Id(), merge = m.Id();
+        m.Put(b, OpSelectionMerge, {merge, 0});
+        m.Put(b, OpBranchConditional, {first, then, merge});
+        m.Put(b, OpLabel, {then});
+        m.Put(b, OpStore, {count, m.ConstU(0)});
+        m.Put(b, OpBranch, {merge});
+        m.Put(b, OpLabel, {merge});
+        barrier();
+        Op(OpFunctionCall, m.Void(), {program});
+        barrier();
+        if (stage_ == SpirvStage::Task) {
+            const u32 n = Ext(GlslUMinimum, ut, {Op(OpLoad, ut, {count}), m.ConstU(65535)});
+            m.Put(b, OpEmitMeshTasks, {n, m.ConstU(1), m.ConstU(1), payload_});
+            m.Put(b, OpFunctionEnd, {});
+            return;
+        }
+        // what the stage hands on: built-ins in a block for the vertices and one for the primitives, the others by themselves
+        const u32 f4 = m.Vec(ft, 4);
+        u32 clips = 0;
+        for (u32 a : p_.outputs) if (a >= 0x2C0 && a < 0x2E0 && iface_.clip_planes) clips = 8;
+        if (iface_.clip_z && !clips) clips = 1;
+        std::vector<u32> members{f4, ft};
+        if (clip_var_) members.push_back(m.Array(ft, clips));
+        const u32 vblock = clip_var_ ? m.Struct({members[0], members[1], members[2]}, 0x4D530001) : m.Struct({members[0], members[1]}, 0x4D530001);
+        m.Put(m.decorations, OpDecorate, {vblock, DecBlock});
+        m.Put(m.decorations, OpMemberDecorate, {vblock, 0, DecBuiltIn, BuiltInPosition});
+        m.Put(m.decorations, OpMemberDecorate, {vblock, 1, DecBuiltIn, BuiltInPointSize});
+        if (clip_var_) m.Put(m.decorations, OpMemberDecorate, {vblock, 2, DecBuiltIn, BuiltInClipDistance});
+        const u32 vout = Var(ScOutput, m.Array(vblock, s.vertices), {});
+        std::map<u32, u32> generic, whole;
+        for (const auto& [addr, var] : out_var_) generic[addr] = Var(ScOutput, m.Array(ft, s.vertices), {{DecLocation, VaryingLocation(addr)}, {DecComponent, addr % 16 / 4}});
+        for (u32 addr : s.of_primitive) if (Varying(addr)) whole[addr] = Var(ScOutput, m.Array(ft, s.primitives), {{DecLocation, VaryingLocation(addr)}, {DecComponent, addr % 16 / 4}, {DecPerPrimitive}});
+        const auto has = [&](u32 addr) { return std::find(s.of_primitive.begin(), s.of_primitive.end(), addr) != s.of_primitive.end() && !(addr == 0x64 && iface_.ignore_layer); };
+        std::vector<std::pair<u32, u32>> fixed; // attribute, built-in
+        for (const auto& [addr, what] : {std::pair<u32, u32>{0x60, BuiltInPrimitiveId}, {0x64, BuiltInLayer}, {0x68, BuiltInViewportIndex}}) if (has(addr)) fixed.push_back({addr, what});
+        u32 pout = 0;
+        if (!fixed.empty()) {
+            const u32 pblock = fixed.size() == 1 ? m.Struct({it}, 0x4D530002) : fixed.size() == 2 ? m.Struct({it, it}, 0x4D530002) : m.Struct({it, it, it}, 0x4D530002);
+            m.Put(m.decorations, OpDecorate, {pblock, DecBlock});
+            for (u32 k = 0; k < fixed.size(); ++k) { m.Put(m.decorations, OpMemberDecorate, {pblock, k, DecBuiltIn, fixed[k].second}); m.Put(m.decorations, OpMemberDecorate, {pblock, k, DecPerPrimitive}); }
+            pout = Var(ScOutput, m.Array(pblock, s.primitives), {});
+        }
+        const u32 corners = s.corners == 1 ? ut : m.Vec(ut, s.corners);
+        const u32 iout = Var(ScOutput, m.Array(corners, s.primitives), {{DecBuiltIn, s.corners == 1 ? BuiltInPointIndices : s.corners == 2 ? BuiltInLineIndices : BuiltInTriangleIndices}});
+
+        const u32 all = Ext(GlslUMinimum, ut, {Op(OpLoad, ut, {count}), m.ConstU(s.primitives)});
+        m.Put(b, OpSetMeshOutputs, {Op(OpSelect, ut, {Op(OpIEqual, bt, {all, m.ConstU(0)}), m.ConstU(0), m.ConstU(s.vertices)}), all});
+        // each thread its share
+        const auto each = [&](u32 end, const auto& f) {
+            const u32 head = m.Id(), body = m.Id(), cont = m.Id(), done = m.Id();
+            m.Put(b, OpStore, {turn, Op(OpLoad, ut, {local_index_})});
+            m.Put(b, OpBranch, {head});
+            m.Put(b, OpLabel, {head});
+            const u32 n = Op(OpLoad, ut, {turn});
+            const u32 more = Op(OpULessThan, bt, {n, end});
+            m.Put(b, OpLoopMerge, {done, cont, 0});
+            m.Put(b, OpBranchConditional, {more, body, done});
+            m.Put(b, OpLabel, {body});
+            f(n);
+            m.Put(b, OpBranch, {cont});
+            m.Put(b, OpLabel, {cont});
+            m.Put(b, OpStore, {turn, Op(OpIAdd, ut, {n, m.ConstU(s.threads)})});
+            m.Put(b, OpBranch, {head});
+            m.Put(b, OpLabel, {done});
+        };
+        const auto word = [&](u32 base, u32 n, u32 components, u32 k) { // component k of number n
+            const u32 line = Op(OpIAdd, ut, {Op(OpIMul, ut, {Op(OpShiftRightLogical, ut, {n, m.ConstU(5)}), m.ConstU(components)}), m.ConstU(base + k)});
+            const u32 at = Op(OpBitwiseOr, ut, {Op(OpShiftLeftLogical, ut, {line, m.ConstU(5)}), Op(OpBitwiseAnd, ut, {n, m.ConstU(31)})});
+            return Op(OpLoad, ut, {Op(OpAccessChain, m.Ptr(ScWorkgroup, ut), {stage_out_, at})});
+        };
+        each(Op(OpSelect, ut, {Op(OpIEqual, bt, {all, m.ConstU(0)}), m.ConstU(0), m.ConstU(s.vertices)}), [&](u32 v) {
+            const u32 one = m.ConstF(1.0f), zero = m.ConstF(0.0f);
+            if (position_) m.Put(b, OpStore, {position_, Op(OpCompositeConstruct, f4, {zero, zero, zero, one})});
+            if (clip_var_) for (u32 k = 0; k < clips; ++k) m.Put(b, OpStore, {Op(OpAccessChain, m.Ptr(ScPrivate, ft), {clip_var_, m.ConstU(k)}), zero});
+            if (point_size_) m.Put(b, OpStore, {point_size_, one});
+            for (u32 k = 0; k < of_vertex_.size(); ++k) if (of_vertex_[k] != 0x60 && of_vertex_[k] != 0x64 && of_vertex_[k] != 0x68) OutputNow(of_vertex_[k], word(0, v, static_cast<u32>(of_vertex_.size()), k));
+            RegisterPointSize();
+            FinishPosition();
+            const auto to = [&](u32 type, u32 member) { return Op(OpAccessChain, m.Ptr(ScOutput, type), {vout, v, m.ConstU(member)}); };
+            m.Put(b, OpStore, {to(f4, 0), position_ ? Op(OpLoad, f4, {position_}) : Op(OpCompositeConstruct, f4, {zero, zero, zero, one})});
+            m.Put(b, OpStore, {to(ft, 1), point_size_ ? Op(OpLoad, ft, {point_size_}) : one});
+            if (clip_var_) m.Put(b, OpStore, {to(m.Array(ft, clips), 2), Op(OpLoad, m.Array(ft, clips), {clip_var_})});
+            for (const auto& [addr, var] : generic) m.Put(b, OpStore, {Op(OpAccessChain, m.Ptr(ScOutput, ft), {var, v}), Op(OpLoad, ft, {out_var_.at(addr)})});
+        });
+        const u32 base = Lines(s.vertices, of_vertex_.size()), parts = static_cast<u32>(s.of_primitive.size());
+        each(all, [&](u32 n) {
+            for (u32 k = 0; k < parts; ++k) {
+                const u32 addr = s.of_primitive[k];
+                if (const auto w = whole.find(addr); w != whole.end()) m.Put(b, OpStore, {Op(OpAccessChain, m.Ptr(ScOutput, ft), {w->second, n}), Op(OpBitcast, ft, {word(base, n, parts, k)})});
+                for (u32 f = 0; f < fixed.size(); ++f) if (fixed[f].first == addr) m.Put(b, OpStore, {Op(OpAccessChain, m.Ptr(ScOutput, it), {pout, n, m.ConstU(f)}), Op(OpBitcast, it, {word(base, n, parts, k)})});
+            }
+            std::vector<u32> c;
+            for (u32 k = 0; k < s.corners; ++k) {
+                const u32 at = Op(OpIAdd, ut, {Op(OpIMul, ut, {n, m.ConstU(s.corners)}), m.ConstU(k)});
+                c.push_back(Ext(GlslUMinimum, ut, {Op(OpLoad, ut, {Op(OpAccessChain, m.Ptr(ScWorkgroup, ut), {map_, at})}), m.ConstU(s.vertices - 1)}));
+            }
+            m.Put(b, OpStore, {Op(OpAccessChain, m.Ptr(ScOutput, corners), {iout, n}), s.corners == 1 ? c[0] : s.corners == 2 ? Op(OpCompositeConstruct, corners, {c[0], c[1]}) : Op(OpCompositeConstruct, corners, {c[0], c[1], c[2]})});
+        });
+        m.Put(b, OpReturn, {});
+        m.Put(b, OpFunctionEnd, {});
+    }
+    u32 local_index_ = 0, payload_ = 0, stage_out_ = 0, stage_out_words_ = 0, map_ = 0, map_words_ = 0, primitive_count_ = 0;
+    std::vector<u32> of_vertex_;
     void AppendInterface(std::vector<u32>& h) {
         // OpEntryPoint is the last instruction in h: extend its word count and append the ids
         size_t k = 0, last = 0;
@@ -1735,7 +1958,7 @@ private:
         if (addr == 0x64 && iface_.ignore_layer) return;
         if (addr == 0x64 || addr == 0x68) { m.Put(m.body, OpStore, {addr == 0x64 ? layer_ : viewport_, Op(OpBitcast, m.I32(), {value})}); return; }
         u32 f = Op(OpBitcast, m.F32(), {value});
-        const u32 fp = m.Ptr(ScOutput, m.F32());
+        const u32 fp = m.Ptr(OutClass(), m.F32());
         u32 ptr;
         if (addr >= 0x70 && addr < 0x80) ptr = Op(OpAccessChain, fp, {position_, m.ConstU((addr - 0x70) / 4)});
         else if (addr == 0x6C) ptr = point_size_;
@@ -1956,6 +2179,8 @@ private:
                 break;
             }
             case O::GetSpecial: v = Special(in.imm); break;
+            case O::StageLoad: v = StageWord(in.imm, A(0)); break;
+            case O::StageStore: StageStoreWord(in.imm, A(0), A(1)); break;
             case O::ImageParam: v = ImageWord(in.imm >> 4, in.imm & 15); break;
             // an address in no range goes to the scratch area: stores there are dropped, and loads and
             // atomics there give 0 (the scratch area is never read back)
@@ -2086,14 +2311,14 @@ std::string CheckSpirvStructure(const std::vector<u32>& w) {
     // opcodes whose result id is operand 0 (types, labels, ext import, decoration-free globals) or operand 1
     static const std::set<u32> result_first = {OpExtInstImport, OpTypeVoid, OpTypeBool, OpTypeInt, OpTypeFloat, OpTypeVector,
                                                OpTypeArray, OpTypeRuntimeArray, OpTypeStruct, OpTypePointer, OpTypeFunction, OpLabel, OpTypeImage, OpTypeSampledImage};
-    static const std::set<u32> no_result = {OpDebugName, OpExtension, OpKill, OpUnreachable, OpEmitVertex, OpEndPrimitive, OpControlBarrier, OpMemoryBarrier, OpReturnValue, OpMemoryModel, OpEntryPoint, OpExecutionMode, OpCapability, OpFunctionEnd, OpStore,
+    static const std::set<u32> no_result = {OpEmitMeshTasks, OpSetMeshOutputs, OpDebugName, OpExtension, OpKill, OpUnreachable, OpEmitVertex, OpEndPrimitive, OpControlBarrier, OpMemoryBarrier, OpReturnValue, OpMemoryModel, OpEntryPoint, OpExecutionMode, OpCapability, OpFunctionEnd, OpStore,
                                             OpDecorate, OpMemberDecorate, OpLoopMerge, OpSelectionMerge, OpBranch,
                                             OpBranchConditional, OpSwitch, OpReturn};
     // what is looked up at every word: by number (the opcodes used here are all below)
     struct Kinds {
         enum : u32 { kOps = 1024 };
         std::vector<u8> of = std::vector<u8>(kOps);
-        Kinds() { for (u32 o : result_first) of[o] = 1; for (u32 o : no_result) of[o] = 2; }
+        Kinds() { for (u32 o : result_first) of[o] = 1; for (u32 o : no_result) if (o < kOps) of[o] = 2; }
     };
     static const Kinds kinds;
     std::set<std::vector<u32>> decorations;
@@ -2104,7 +2329,7 @@ std::string CheckSpirvStructure(const std::vector<u32>& w) {
             std::vector<u32> key(w.begin() + static_cast<long>(k), w.begin() + static_cast<long>(k) + (op == OpDecorate ? 3 : 4));
             if (!decorations.insert(key).second) return "decoration repeated at word " + std::to_string(k);
         }
-        if (const u8 kind = op < Kinds::kOps ? kinds.of[op] : u8{0}; kind != 2) {
+        if (const u8 kind = op < Kinds::kOps ? kinds.of[op] : op == OpEmitMeshTasks || op == OpSetMeshOutputs ? u8{2} : u8{0}; kind != 2) {
             const size_t at = kind == 1 ? 1 : 2;
             if (at >= n) return "missing result id at word " + std::to_string(k);
             const u32 id = w[k + at];

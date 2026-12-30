@@ -83,6 +83,9 @@ enum class Opcode : u16 {
     LoadShared,       // U32: the word at args[0]
     StoreShared,      // args: address, value
     SharedAtomic,     // U32 (the old value): args address, [comparand,] value; imm: GlobalAtomicOp
+    // task and mesh programs: what a stage is given and what it hands on, as bytes (StageSpace); 32-bit words, or bytes with imm bit 2
+    StageLoad,        // U32; imm: StageSpace; args[0] = byte address
+    StageStore,       // imm: StageSpace; args: byte address, value
     MemoryBarrier,    // imm: 0 this thread block, 1 the device
     Ballot,           // U32: the mask of the threads that run together for which args[0] (U1) holds, a bit for each lane
     Shuffle,          // U32: args[0] of the thread in lane args[1]; imm 1..3: of the thread across the quad (1 horizontally, 2 vertically, 3 both)
@@ -207,6 +210,9 @@ constexpr u32 kTextureArray = 32;    // elements of an array of textures whose l
 constexpr u32 CbufHandle(u32 slot, u32 offset) { return kHandleInCbuf | slot << 16 | (offset & 0xFFFF) >> 2; }
 constexpr u32 kSpecialSampleId = 0x100, kSpecialCoverageMask = 0x101;
 
+// In: word 0 is the group's number, a task program's payload begins at byte 16. Out: a task program's payload (the number of mesh
+// groups at byte 4), or the attributes of a mesh program. Map: the number of primitives, and from byte 4 a byte for each of their corners.
+enum StageSpace : u32 { StageIn = 0, StageOut = 1, StageMap = 2, StageBytes = 4 };
 enum GlobalAtomicOp : u32 { AtomAdd = 0, AtomSMin, AtomUMin, AtomSMax, AtomUMax, AtomAnd, AtomOr, AtomXor, AtomExch,
                              AtomInc,  // old >= value ? 0 : old + 1
                              AtomDec,  // old == 0 or old > value ? value : old - 1

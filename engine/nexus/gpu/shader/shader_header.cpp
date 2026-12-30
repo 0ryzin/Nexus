@@ -92,4 +92,11 @@ std::string ParseShaderHeader(const u32* w, ShaderHeader& h) {
     return {};
 }
 
+std::vector<u32> OutputMap(const ShaderHeader& h) {
+    std::vector<u32> out;
+    if (h.IsPixel()) return out;
+    for (u32 k = 0; k < 232; ++k) if (h.Bits(400 + k, 1)) out.push_back(4 * k); // a bit for each component, by its address
+    return out;
+}
+
 } // namespace nexus::gpu::shader

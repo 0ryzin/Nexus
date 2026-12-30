@@ -11,7 +11,7 @@ ir::Program Translate(const Cfg& cfg, const CodeReader& read, const ShaderHeader
     p.header = header;
     auto refuse = [&](const std::string& why) { p.unsupported.push_back({0, 0, "shader header: " + why}); return p; };
     if (header.shader_type == ShaderType::Invalid) return refuse("no stage");
-    if (header.shader_type == ShaderType::TessellationInit && header.threads_per_input_primitive == 0)
+    if (header.shader_type == ShaderType::TessellationInit && header.mesh == ShaderHeader::Mesh::No && header.threads_per_input_primitive == 0)
         return refuse("tessellation control shader with no output vertices");
     if (header.shader_type == ShaderType::Geometry && !header.passes_through) {
         if (header.output_topology == OutputTopology::None) return refuse("geometry shader without an output topology");

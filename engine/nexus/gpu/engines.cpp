@@ -780,7 +780,7 @@ private:
         NeedShaderCache(c.gpu);
         // As in the renderer (`piece`): a part of the scene may be missing for a moment while its programs are compiled. (Whether one
         // writes to memory is not known before that: such a draw may come once too late.)
-        const bool piece = c.gpu.shader_cache->background && c.gpu.renderer && !feedback && u64{d.vertex_count} * std::max(d.instance_count, 1u) > 6;
+        const bool piece = c.gpu.shader_cache->background && c.gpu.renderer && !feedback && ((ampere_ && (regs_[0x114C / 4] & 1)) || u64{d.vertex_count} * std::max(d.instance_count, 1u) > 6);
         const bool scenery = (regs_[0x12CC / 4] & 1) && (regs_[0x121C / 4] & 0xF); // SET_DEPTH_TEST, SET_CT_SELECT TARGET_COUNT
         const auto program = [&](shader::SpirvStage stage, const std::vector<u8>& code, const shader::StageInterface& iface, u64 hash) {
             return piece ? c.gpu.shader_cache->GetOrLater(stage, code, iface, hash, !scenery) : c.gpu.shader_cache->Get(stage, code, iface, hash);
@@ -791,8 +791,28 @@ private:
         decltype(shader::CompiledShader::generic_outputs) written{}; // by the program before
         std::map<u32, u32> first_constants;
         auto d_stage = [&](u32 j) { return Bits(regs_[(0x2000 + j * 64) / 4], 0, 0) != 0 || (j == 4 && d.fills_rectangles); };
+        // Task and mesh programs (the Switch 2's; which slot has which, and what the geometry program's header is for: docs/research/ENGINE_IDEAS.md)
+        shader::StageInterface::Mesh mesh;
+        if (ampere_ && (regs_[0x114C / 4] & 1)) { // SET_MESH_CONTROL
+            if (!c.gpu.renderer || !c.gpu.renderer->HasMeshPrograms()) return c.Gap("draw: a mesh program (the graphics card has no mesh shaders)");
+            if (d.indexed || feedback || d.first_vertex) return c.Gap("draw: a mesh program with indices, transform feedback or a first group");
+            const u32 a = regs_[0x1150 / 4], i = regs_[0x1158 / 4], kind = Bits(a, 3, 0); // SET_MESH_SHADER_A, _B, SET_MESH_INIT_SHADER
+            if (kind != 0 && kind != 1 && kind != 4) return c.Gap("draw: a mesh program that makes primitives of kind " + std::to_string(kind));
+            d.mesh = true;
+            d.topology = kind;
+            mesh.vertices = Bits(a, 12, 4);
+            mesh.primitives = Bits(a, 22, 13);
+            mesh.corners = kind == 0 ? 1 : kind == 1 ? 2 : 3;
+            if (d_stage(2)) mesh.payload_words = 32 * std::max(Bits(i, 20, 12), Bits(i, 30, 22));
+            u32 words[20];
+            shader::ShaderHeader h;
+            if (d_stage(4)) {
+                if (!c.as.Read(ProgramAt(4), words, sizeof words) || !shader::ParseShaderHeader(words, h).empty()) return c.Gap("draw: the geometry program's header beside a mesh program");
+                mesh.of_primitive = shader::OutputMap(h);
+            }
+        }
         const bool own_control = d_stage(3) && !d_stage(2); // tessellation with the levels of the registers
-        d.fills_rectangles = FillsRectangles(d, feedback, c);
+        d.fills_rectangles = !d.mesh && FillsRectangles(d, feedback, c);
         for (u32 j = 0; j < 6; ++j) {
             const bool ours = (j == 4 && d.fills_rectangles) || (j == 2 && own_control);
             const u32 sh = ours ? 1u | j << 4 : regs_[(0x2000 + j * 64) / 4]; // SET_PIPELINE_SHADER(j): ENABLE 0:0, TYPE 7:4
@@ -800,11 +820,14 @@ private:
             const u32 type = Bits(sh, 7, 4);
             if ((j == 0) != (type == 0)) return c.Gap("GPU channel error: a program of type " + std::to_string(type) + " in pipeline slot " + std::to_string(j));
             if (type > 5) return c.Gap("GPU channel error: pipeline program type " + std::to_string(type));
+            if (d.mesh && (j == 0 || j == 3)) return c.Gap("draw: a mesh program with a program in slot " + std::to_string(j));
+            if (d.mesh && j == 4) continue; // (only its header counts)
             static const shader::SpirvStage kStage[6] = {shader::SpirvStage::Vertex, shader::SpirvStage::Vertex, shader::SpirvStage::TessControl,
                                                          shader::SpirvStage::TessEval, shader::SpirvStage::Geometry, shader::SpirvStage::Fragment};
             DrawStage& st = d.stages[j];
             st.enabled = true;
             st.stage = kStage[type];
+            if (d.mesh && j < 5) st.stage = j == 1 && d_stage(2) ? shader::SpirvStage::Task : shader::SpirvStage::Mesh;
             st.program_address = ProgramAt(j);
             st.binding_group = Bits(regs_[(0x2010 + j * 64) / 4], 2, 0);   // SET_PIPELINE_BINDING(j)
             if (st.binding_group >= 5) return c.Gap("GPU channel error: binding group " + std::to_string(st.binding_group));
@@ -871,8 +894,17 @@ private:
             // the program when SET_ATTRIBUTE_POINT_SIZE (0x1910) is enabled, else SET_POINT_SIZE (0x1518)
             // (open-gpu-doc names; deko3d leaves the attribute on and sets the size register, so the
             // register decides unless the program writes a size)
-            const u32 last_vtg = d_stage(4) ? 4u : d_stage(3) ? 3u : 1u;
-            const bool points = j == 4 && !PassesThrough(*code) ? ReadOutputTopology(*code) == 1 : j == 3 ? Bits(regs_[0x320 / 4], 9, 8) == 0 : d.topology == 0;
+            if (d.mesh && j < 5) {
+                iface.mesh = mesh;
+                const bool task = st.stage == shader::SpirvStage::Task;
+                iface.mesh.threads = task ? Bits(regs_[0x1158 / 4], 5, 0) : Bits(regs_[0x1154 / 4], 25, 20);
+                iface.mesh.shared_bytes = task ? 0 : 128 * Bits(regs_[0x1154 / 4], 16, 8);
+                if (task) iface.mesh.vertices = iface.mesh.primitives = 0, iface.mesh.of_primitive.clear();
+            }
+            if (d.mesh && j == 5)
+                for (u32 at : mesh.of_primitive) if (shader::Varying(at)) iface.per_primitive[(at - 0x80) / 128] |= 1u << (at - 0x80) / 4 % 32;
+            const u32 last_vtg = d.mesh ? (d_stage(2) ? 2u : 1u) : d_stage(4) ? 4u : d_stage(3) ? 3u : 1u;
+            const bool points = d.mesh ? d.topology == 0 : j == 4 && !PassesThrough(*code) ? ReadOutputTopology(*code) == 1 : j == 3 ? Bits(regs_[0x320 / 4], 9, 8) == 0 : d.topology == 0;
             if (j == last_vtg) {
                 if (feedback)
                     for (u32 b = 0; b < 4; ++b) { // SET_STREAM_OUT_BUFFER_ENABLE, _CONTROL_COMPONENT_COUNT, _STRIDE, _LAYOUT_SELECT

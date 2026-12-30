@@ -17,7 +17,7 @@ const char* AmpereName(u32 op) {
         {0x20, "FMUL"}, {0x21, "FADD"}, {0x22, "FSWZADD"}, {0x23, "FFMA"}, {0x24, "IMAD"}, {0x25, "IMAD.WIDE"}, {0x26, "IDP4"}, {0x27, "IMAD.HI"}, {0x28, "DMUL"}, {0x29, "DADD"}, {0x2A, "DSETP"}, {0x2B, "DFMA"},
         {0x30, "HADD2"}, {0x31, "HFMA2"}, {0x32, "HMUL2"}, {0x33, "HSET2"}, {0x34, "HSETP2"}, {0x3E, "F2FP"}, {0x40, "HMNMX2"}, {0x45, "I2FP"},
         {0x100, "FLO"}, {0x101, "BREV"}, {0x102, "FCHK"}, {0x104, "F2F"}, {0x105, "F2I"}, {0x106, "I2F"}, {0x107, "FRND"}, {0x108, "MUFU"}, {0x109, "POPC"}, {0x110, "F2F"}, {0x111, "F2I"}, {0x112, "I2F"}, {0x113, "FRND"},
-        {0x119, "S2R"}, {0x120, "AL2P"}, {0x121, "ALD"}, {0x122, "AST"}, {0x123, "ISBERD"}, {0x124, "OUT"}, {0x125, "PIXLD"}, {0x126, "IPA"},
+        {0x119, "S2R"}, {0x120, "AL2P"}, {0x121, "ALD"}, {0x122, "AST"}, {0x123, "ISBERD"}, {0x127, "ISBEWR"}, {0x124, "OUT"}, {0x125, "PIXLD"}, {0x126, "IPA"},
         {0x160, "TEX"}, {0x161, "TEX"}, {0x163, "TLD4"}, {0x164, "TLD4"}, {0x166, "TLD"}, {0x167, "TLD"}, {0x169, "TMML"}, {0x16A, "TMML"}, {0x16C, "TXD"}, {0x16D, "TXD"}, {0x16F, "TXQ"}, {0x170, "TXQ"},
         {0x181, "LDG"}, {0x182, "LDC"}, {0x183, "LDL"}, {0x184, "LDS"}, {0x186, "STG"}, {0x187, "STL"}, {0x188, "STS"}, {0x189, "SHFL"}, {0x18C, "ATOMS"}, {0x18D, "ATOMS.CAS"}, {0x18E, "RED"}, {0x18F, "CCTL"}, {0x192, "MEMBAR"},
         {0x1A1, "MATCH"}, {0x1A3, "ATOMG"}, {0x1A6, "RED"}, {0x1A8, "ATOMG"}, {0x1A9, "ATOMG.CAS"}, {0x1C2, "R2UR"}, {0x1C3, "S2UR"}, {0x1C4, "REDUX"}};
@@ -945,7 +945,34 @@ private:
         SetD(Emit(Opcode::GetSpecial, Type::U32, {}, sr));
         return true;
     }
+    bool MeshProgram() const { return hdr_ && hdr_->mesh != ShaderHeader::Mesh::No; }
+    // Task and mesh programs read what they are given and write what they hand on as memory. (What the fields are: found with
+    // games by the Lichii engine; docs/research/ENGINE_IDEAS.md.)
+    std::optional<u32> StageSpaceOf(bool store) {
+        const u32 what = i_.Bits(76, 2);
+        if (what != 3 && what != 0) { Unsupported(std::string(store ? "ISBEWR" : "ISBERD") + " of kind " + std::to_string(what)); return {}; }
+        if (!store && !i_.Bit(79)) { if (what == 3) return StageIn; Unsupported("ISBERD of the map of what a program is given"); return {}; }
+        if (hdr_->mesh == ShaderHeader::Mesh::Task && !what) { Unsupported("a task program's map"); return {}; }
+        return what == 3 ? StageOut : StageMap;
+    }
+    u32 StageAddress() { const u32 off = i_.Bits(40, 24); return off ? U(Opcode::IAdd, {R(24), ImmU(off & 0x800000 ? off | 0xFF000000 : off)}) : R(24); }
+    bool StageRead() {
+        const auto space = StageSpaceOf(false);
+        if (!space) return false;
+        SetD(Emit(Opcode::StageLoad, Type::U32, {StageAddress()}, *space | (i_.Bit(75) ? 0u : u32{StageBytes})));
+        return true;
+    }
+    bool StageWrite() {
+        if (!MeshProgram()) return Unsupported("ISBEWR outside a task or mesh program");
+        const auto space = StageSpaceOf(true);
+        if (!space) return false;
+        const bool bytes = !i_.Bit(75);
+        if (bytes && *space != StageMap) return Unsupported("ISBEWR of a byte of an attribute");
+        Effect(Opcode::StageStore, Type::Void, {StageAddress(), R(32)}, *space | (bytes ? u32{StageBytes} : 0u));
+        return true;
+    }
     bool VertexHandle() {
+        if (MeshProgram()) return StageRead();
         if (Stage() != ShaderType::Geometry && !Tess()) return Unsupported("ISBERD outside a geometry or tessellation shader");
         if (i_.Bits(76, 2)) return Unsupported("ISBERD of kind " + std::to_string(i_.Bits(76, 2)));
         const u32 off = i_.Bits(40, 16);
@@ -1261,7 +1288,7 @@ private:
         case 0x389: case 0x589: case 0x989: case 0xF89: return ShflOf();
         case 0x992: Emit(Opcode::MemoryBarrier, Type::Void, {}, i_.Bits(76, 3) ? 1 : 0); return true;
         case 0xB1D:
-            if (hdr_ && Stage() != ShaderType::TessellationInit) return Unsupported("BAR outside a tessellation control or compute shader");
+            if (hdr_ && Stage() != ShaderType::TessellationInit && !MeshProgram()) return Unsupported("BAR outside a tessellation control or compute shader");
             if (guard_) return Unsupported("predicated BAR");
             Emit(Opcode::Barrier, Type::Void, {});
             return true;
@@ -1269,6 +1296,7 @@ private:
         case 0x321: return Attribute(false);
         case 0x322: return Attribute(true);
         case 0x923: return VertexHandle();
+        case 0x927: return StageWrite();
         case 0x925: return PixelState();
         case 0x326: case 0x526: return Interpolate();
         case 0x381: case 0x981: return Ldg();

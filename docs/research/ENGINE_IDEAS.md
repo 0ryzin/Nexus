@@ -55,7 +55,8 @@ Taken as ideas for build 26, written from scratch: work for the card collected i
 
 ## Mesh and task programs: facts for the next step
 
-From NVIDIA's open-gpu-doc (clc797.h) and from Lichii's notes and comments (NX2_NOTES.md row 89; the comments of its emit_spirv_mesh.cpp and lower_to_maxwell.h). Nothing of its code is taken; NEXUS has none of this yet.
+From NVIDIA's open-gpu-doc (clc797.h) and from Lichii's notes and comments (NX2_NOTES.md row 89; the comments of its emit_spirv_mesh.cpp and lower_to_maxwell.h). Nothing of its code is taken. In NEXUS since test build 30 (`SpirvStage::Task`, `Mesh`; `gpu/shader/spirv.cpp`, "task and mesh programs"; `test_vk_ampere` scene 1b): programs keep what they write as memory in what their threads share, and hand it on
+  when all threads have ended. Not tried with a game.
 
 - While SET_MESH_CONTROL (0x114C) is on, the task program is in the vertex slot and the mesh program in the first tessellation slot (without a task program: the vertex slot); a geometry program of a header only gives the outputs of a primitive.
   A draw's vertex count is the number of task (or mesh) groups.

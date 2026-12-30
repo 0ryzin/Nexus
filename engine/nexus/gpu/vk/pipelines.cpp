@@ -25,6 +25,8 @@ template <typename S, typename F> void Words(S& s, const F& f) {
 VkShaderStageFlagBits StageBit(shader::SpirvStage s) {
     switch (s) {
     case shader::SpirvStage::TessControl: return VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
+    case shader::SpirvStage::Task: return VK_SHADER_STAGE_TASK_BIT_EXT;
+    case shader::SpirvStage::Mesh: return VK_SHADER_STAGE_MESH_BIT_EXT;
     case shader::SpirvStage::TessEval: return VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
     case shader::SpirvStage::Geometry: return VK_SHADER_STAGE_GEOMETRY_BIT;
     case shader::SpirvStage::Fragment: return VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -458,7 +460,7 @@ size_t Pipelines::Prebuild(const std::vector<PipelineRecord>& records, const sha
         } else {
             u32 seen = 0;
             for (const ShaderPtr& p : j.shaders) { const u32 b = StageBit(p->stage); if (seen & b || p->stage == shader::SpirvStage::Compute) seen = ~0u; else seen |= b; }
-            if (seen == ~0u || !(seen & VK_SHADER_STAGE_VERTEX_BIT) || !j.state.Read(r.state)) continue;
+            if (seen == ~0u || !(seen & (VK_SHADER_STAGE_VERTEX_BIT | (dev_.caps().mesh ? VK_SHADER_STAGE_MESH_BIT_EXT : 0))) || !j.state.Read(r.state)) continue;
             j.key = KeyOf(j.state, j.shaders);
             if (graphics_.count(j.key) || !(j.pass = RenderPass(j.state.targets, why))) continue;
         }

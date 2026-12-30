@@ -63,6 +63,7 @@ public:
     void Undescribed() { explained_.clear(); } // (tests)
     bool HalvesDepth() const override { return !dev_.caps().depth_clip_control; }
     bool HasGeometryPrograms() const override { return dev_.caps().geometry; }
+    bool HasMeshPrograms() const override { return dev_.caps().mesh; }
     std::shared_ptr<shader::ShaderCache> NewShaderCache() override;
     std::string TextureProblem(const u32 tic[8], const shader::ir::TexBinding& use) override;
     std::string Report(const ReportCall& r, AddressSpace& as) override;

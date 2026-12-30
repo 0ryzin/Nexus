@@ -116,6 +116,8 @@ VkShaderStageFlagBits VkStage(shader::SpirvStage s) {
     switch (s) {
     case shader::SpirvStage::Vertex: return VK_SHADER_STAGE_VERTEX_BIT;
     case shader::SpirvStage::TessControl: return VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
+    case shader::SpirvStage::Task: return VK_SHADER_STAGE_TASK_BIT_EXT;
+    case shader::SpirvStage::Mesh: return VK_SHADER_STAGE_MESH_BIT_EXT;
     case shader::SpirvStage::TessEval: return VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
     case shader::SpirvStage::Geometry: return VK_SHADER_STAGE_GEOMETRY_BIT;
     case shader::SpirvStage::Fragment: return VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -1035,13 +1037,19 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         if (std::string e = CheckSetResources(total, caps.limits); !e.empty()) return "renderer: " + e;
     }
     const bool has_vertex = d.stages[1].enabled, has_pixel = d.stages[5].enabled;
-    const bool tess = d.stages[2].enabled || d.stages[3].enabled, geometry = d.stages[4].enabled;
+    const bool tess = !d.mesh && (d.stages[2].enabled || d.stages[3].enabled), geometry = d.stages[4].enabled;
     if (!has_vertex) return "renderer: a draw without a vertex program";
-    const u32 last_stage = geometry ? 4 : d.stages[3].enabled ? 3 : 1; // the last program before rasterisation
+    const u32 last_stage = d.mesh ? (d.stages[2].enabled ? 2 : 1) : geometry ? 4 : d.stages[3].enabled ? 3 : 1; // the last program before rasterisation
     const shader::CompiledShader* const last = d.stages[last_stage].shader.get();
     // (without a pixel program what a draw writes to colour targets is undefined: they are left as they are, and the
     // draw is one of depth and stencil only)
     if (tess && !(d.stages[2].enabled && d.stages[3].enabled)) return "renderer: tessellation needs both tessellation programs";
+    if (d.mesh) { // a mesh program keeps what it writes in the memory that its threads share
+        const shader::StageInterface::Mesh& m = last->iface.mesh;
+        if (!caps.mesh) return "renderer: the Vulkan device has no mesh shaders";
+        if (m.vertices > caps.mesh_vertices || m.primitives > caps.mesh_primitives || m.threads > caps.mesh_threads || m.payload_words * 4 > caps.mesh_payload || last->mesh_bytes > caps.mesh_shared)
+            return "renderer: a mesh program of " + std::to_string(m.vertices) + " vertices, " + std::to_string(m.primitives) + " primitives, " + std::to_string(m.threads) + " threads and " + std::to_string(last->mesh_bytes) + " bytes, more than the Vulkan device takes";
+    }
     if (tess && !caps.tessellation) return "renderer: the Vulkan device has no tessellation shaders";
     if (geometry && !caps.geometry) return "renderer: the Vulkan device has no geometry shaders";
 
@@ -1722,7 +1730,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // picture. What may be drawn once and kept (with no depth test, or depth alone: a shadow) is waited for as long as
     // that is not seen as a stop (Patience). What covers a target and what leaves something behind in memory waits.
     const bool scenery = depth_test && !g.blend.empty();
-    const bool piece = !trial_.on && u64{d.vertex_count} * std::max(d.instance_count, 1u) > 6 && !global_writes && std::all_of(slots.begin(), slots.end(), [&](u32 j) { return d.stages[j].shader->images.empty(); }) && !((reg(0x0744) & 1) && d.feedback_offset);
+    const bool piece = !trial_.on && (d.mesh || u64{d.vertex_count} * std::max(d.instance_count, 1u) > 6) && !global_writes && std::all_of(slots.begin(), slots.end(), [&](u32 j) { return d.stages[j].shader->images.empty(); }) && !((reg(0x0744) & 1) && d.feedback_offset);
     bool later = false;
     const Pipeline* const made = pipelines_.Graphics(g, programs, why_pipe, piece ? &later : nullptr, !scenery);
     if (later) { ++left_out_; return {}; }
@@ -1896,7 +1904,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
 
     // ---- counters: queries around the draw ----
     // A draw that the scene's report explains: how many samples it covers on the card, besides what the processor makes of it.
-    const bool explain = scene_.on() && !feedback_on && explained_.size() < (d.vertex_count <= 6 && d.instance_count <= 1 ? 120u : 60u) && explained_.insert(d.stages[1].program_address * 31 + d.stages[5].program_address).second;
+    const bool explain = scene_.on() && !feedback_on && !d.mesh && explained_.size() < (d.vertex_count <= 6 && d.instance_count <= 1 ? 120u : 60u) && explained_.insert(d.stages[1].program_address * 31 + d.stages[5].program_address).second;
     if (explain && !dev_.Flush(why)) return fail(why); // (what came before is counted, and not for this one)
     const u64 samples_before = counters_.samples();
     Counters::Queries queries;
@@ -1975,6 +1983,8 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             if (indexed) {
                 f.vkCmdBindIndexBuffer(cmd, kept_index_buffer ? kept_index_buffer : index_buffer.buffer, kept_index_buffer ? kept_index_offset : index_buffer.offset, index_size == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
                 f.vkCmdDrawIndexed(cmd, draw_count, d.instance_count, 0, base_vertex, d.instance);
+            } else if (d.mesh) {
+                for (u32 k = 0; k < std::max(d.instance_count, 1u); ++k) dev_.draw_mesh()(cmd, draw_count, 1, 1);
             } else {
                 f.vkCmdDraw(cmd, draw_count, d.instance_count, first, d.instance);
             }
