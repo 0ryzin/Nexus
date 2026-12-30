@@ -82,3 +82,10 @@ such a picture (`gpu_bench 6 300 0 8 0 100`: 300 draws with 16 textures each, 12
 - Switch 2: [what runs at all](https://www.tweaktown.com/articles/11712/is-there-a-working-switch-2-emulator-for-pc-heres-what-you-can-play-right-now/index.html) (Lichii, Eglantine), [the older projects](https://tech-insider.org/?p=32349) (Pound, oboromi, Voland), [an overview](https://tecnobits.net/?p=98306) (Hokkaido, Fritchii)
 - Systems and native execution: [Ryujinx's HLE](https://mintlify.com/yakushabb/mirror-ryujinx/architecture/hle), [oboromi's services](https://www.mintlify.com/0xNikilite/oboromi/architecture/services), [Banana Native in Hokkaido](https://www.androidauthority.com/switch-2-emulator-native-ports-banana-native-3736425/), [native execution](https://heldgames.com/guides/switch-games-native-apple-android), [Suyu's recompiler](https://heldgames.com/guides/suyu-recompiler-switch-x86), [NX2navi](https://www.tweaktown.com/rss/click/articles/11711/?c=reviews)
 - AV1: the AV1 Bitstream & Decoding Process Specification, Alliance for Open Media
+
+## From Lichii's public notes, read again on 30 Dec 2026 (facts and results only; no code)
+
+- One thread that parses commands, runs macros, sets state and records draws was the limit there as well (6.4 us a draw in their measurement). Split in two, with only semaphore acquires and macro reads waiting for the back: 1.46 times the
+  draws in their A/B runs. NEXUS has the same limit in Final Fantasy Resonance (docs/PERFORMANCE.md); a split of its own design is the next large step.
+- A texture keeps address 0 when the driver does not say that mappings can be modified (characteristics bit 34). NEXUS says so: the game calls nx2:gpu 212 in every log. So this is not why targets of Ocarina of Time have no memory.
+- What a macro reads from memory (MME_DMA) was never memory that programs had written, in their measurement. In NEXUS each such read waited for all work; it only waits for work that writes there now.

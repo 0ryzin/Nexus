@@ -1259,6 +1259,17 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 31 showed** (30 Dec 2026, 06:33), and what was changed for test build 32. None of it has been tried with the games since.
+  *Ocarina of Time:* the menu at 24 to 60; its loading screen for 70 s; then 19 pictures of the world at 1 to 3 a second, and the end at 169.0 s. The PC did not freeze (imported memory at most 1,625 MiB).
+  (1) **The end: at the same instruction and the same address as with build 29** (pc 0x807cce4c, ldadd at 0x2184d975f1), though no memory was refused this time. **The cause named for build 29 (refused memory) was wrong.** The address is odd: an alignment fault on
+  the first Switch's processor, allowed within 16 bytes on the Switch 2's (FEAT_LSE2). `AddressSpace::CompareExchange`, `AllowUnalignedAtomics`; `test_memory` "TestUnalignedAtomics".
+  (2) **40 of the 70 s of loading were one core at 98 percent in the interpreter:** a thread that sets FPCR (flush to zero) had all of its floating point interpreted with software arithmetic. On the host's unit now (`Jit::FpcrBits`, `GuestFpMode::Set`; `jit_check --simd`).
+  (3) 40 waits for the card in each picture of the world: each transfer of a macro (MME_DMA_READ) synchronised. The read waits by itself where it must (`test_vk_ampere` 2c). (4) 25 MiB of depth targets went through the processor in each: by a compute program
+  now, with their stencil (`gpu/vk/tiler.comp`; `test_vk_renderer` "depth in place"). (5) A draw with one target that has no memory was left out with all of its targets: only that one is dropped.
+  *Final Fantasy Resonance:* 28 to 32 in the dungeon; battles 14 to 16, 4 to 8 at hits; outside of the dungeon 6 to 14 and, **while moving, a green picture in tiles**. (6) **Likely cause of that: a mistake of build 31.** Images over memory with gaps are written
+  back by the card since then, but a hold over such a range failed as a whole, so nothing made the processor wait: it read what was there before (`test_vk_renderer` "a hole": 391,680 bytes; it had not looked, because it waited itself). Not proven for the game.
+  (7) An image of 32 MiB went through the processor 292 times (9 GiB, 5.3 s). Likely, not proven: the game had given back a part of the memory behind it. The log says why, from now on. (8) Textures that are targets still being drawn to were matched anew for each draw.
+  **Also:** `gpu_bench` read its picture before the last draws at times; fixed.
 - **NEXUS's window closed at the moment a picture was shown: told as an error** (30 Dec 2026; found by `engine_game_core_threads` in the memory-checker run, seldom; older than build 31). The error of the presenter was looked at before the
   message that the window is gone. `abi/session.cpp` reads the window's messages for up to 250 ms first. Checked by holding that message back: 3 of 3 runs failed without the change, none of 3 with it.
 - **Open: NEXUS's Windows window test lost its connection to NEXUS once** (30 Dec 2026, `ea21668`, "The game inside NEXUS's Windows window", between the window's first appearance and the game's start). Not explained. The same engine code passed the

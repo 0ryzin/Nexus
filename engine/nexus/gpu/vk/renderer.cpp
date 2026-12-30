@@ -1770,6 +1770,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     }
     reading_ = "targets";
     if (std::string e = surf.Acquire(as, pipe.render_pass); !e.empty()) return fail(e);
+    notices.insert(notices.end(), surf.notices.begin(), surf.notices.end());
     reading_ = "vertices and indices";
     if (vertex_bytes) {
         if (!dev_.Transient(vertex_bytes, 256, vertices, why)) return fail(why);
@@ -2181,6 +2182,7 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
     const VkRenderPass pass = pipelines_.RenderPass(TargetsOf(surf), why);
     if (!pass) return "renderer: " + why;
     if (std::string e = surf.Acquire(as, pass); !e.empty()) return "renderer: " + e;
+    notices.insert(notices.end(), surf.notices.begin(), surf.notices.end());
     std::vector<VkClearAttachment> atts;
     MaskedClear::Request part; // what a write mask limits: some components, some stencil bits
     part.pass = pass;

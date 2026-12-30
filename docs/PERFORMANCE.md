@@ -725,6 +725,17 @@ which tables of memory 7.9 s and pipelines 6.6 s; RAM at most 7.9 GB.
 
 Changed for test build 30, measured in the sandbox only: 98,600 instructions a draw with 16 textures on the graphics thread before the last changes (`gpu_bench`, frames 4 to 9). What the changes are worth in a game is not known yet.
 
+### Changed for test build 32 (measured in the sandbox: a software renderer; no game, no graphics card)
+
+| What | Before | After |
+|---|---|---|
+| Floating point of a thread with FPCR.FZ set, a loop of 7 instructions | 23 million instructions a second | 1,677 million |
+| Instructions of a draw with 16 textures on the graphics thread, 2 of 5 of them targets that are drawn to in each frame (`NEXUS_BENCH_SAMPLED=2 gpu_bench`) | 181,000 | 122,000 |
+| ... without such textures | 131,700 | 120,300 |
+| Waits for the card with 50 transfers of macros between draws (`test_vk_ampere` 2c) | 100 | under 10 |
+
+(The number of 70,000 for build 31 was of `VulkanRenderer::Draw` alone; these are of all of `Maxwell3D::Draw`.) What any of it is worth in a game is not known yet.
+
 ### Changed for test build 31 (measured in the sandbox: a software renderer; no game, no graphics card)
 
 | What | Before | After |

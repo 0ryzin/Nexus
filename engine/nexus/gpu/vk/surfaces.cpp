@@ -175,13 +175,15 @@ void Unpack(CachedSurface& s, const u8* in) {
 // The guest ranges to or from the shadow, one after another.
 bool ReadGuest(AddressSpace& as, const CachedSurface& s, std::vector<u8>& out) {
     out.resize(s.chunk_bytes * s.layers.chunks());
+    bool all = true; // (what is not there is zeros)
     for (u32 k = 0; k < s.layers.chunks(); ++k)
-        if (!as.Read(s.address + k * s.layers.stride, out.data() + k * s.chunk_bytes, s.chunk_bytes)) return false;
-    return true;
+        all &= as.ReadZeros(s.address + k * s.layers.stride, out.data() + k * s.chunk_bytes, s.chunk_bytes);
+    return all;
 }
 bool WriteGuest(AddressSpace& as, const CachedSurface& s) {
     for (u32 k = 0; k < s.layers.chunks(); ++k)
-        if (!as.Write(s.address + k * s.layers.stride, s.shadow.data() + k * s.chunk_bytes, s.chunk_bytes)) return false;
+        if (const u64 to = s.address + k * s.layers.stride; !as.Write(to, s.shadow.data() + k * s.chunk_bytes, s.chunk_bytes))
+            for (u64 at = 0, n; at < s.chunk_bytes; at += n) as.Write(to + at, s.shadow.data() + k * s.chunk_bytes + at, n = std::min<u64>(4096 - ((to + at) & 4095), s.chunk_bytes - at)); // (as far as it is there)
     return true;
 }
 // SET_COLOR_TARGET_THIRD_DIMENSION / ARRAY_PITCH / LAYER and the depth target's: `layers` as an array
@@ -1145,6 +1147,7 @@ std::string SurfaceSet::Acquire(AddressSpace& as, VkRenderPass render_pass) {
         s->upload = false;
         s->device_address = 0;
         if (s->dirty) continue; // the image is the newest copy
+        if (s->known && s->Nowhere()) continue; // (nothing else can hold it, and nobody can look)
         if (s->known && cache_.DirtyOver(s->place).empty() && cache_.Unchanged(as, s->address, s->bytes, s->place, s->stamp, s->is_depth || !s->color.pitch)) { cache_.CountWatched(); continue; }
         if (const CachedSurface* m = cache_.NewestMirror(as, s->address, s->bytes); m && cache_.Tiled(*s) && scratch_bytes_ + PackedBytes(*s) <= Tiler::kMost) { // a program wrote it, into the graphics card's memory
             s->device_address = m->mirror.address + (s->address - m->address);
@@ -1171,8 +1174,11 @@ std::string SurfaceSet::Acquire(AddressSpace& as, VkRenderPass render_pass) {
             }
         }
         cache_.Stamp(as, s->address, s->bytes, s->stamp); // first: a write from now on makes it look again
-        if (!ReadGuest(as, *s, now))
-            return s->is_depth ? std::string("the depth target is in unmapped GPU memory") : "colour target " + std::to_string(s->color.index) + " is in unmapped GPU memory";
+        // Where no memory is, the graphics card reads zeros, and what is drawn there is nowhere afterwards; the draw's other targets get
+        // theirs. (Ocarina of Time does so. Refusing the draw lost all of them.)
+        if (!ReadGuest(as, *s, now) && notices.size() < 8)
+            notices.push_back((s->is_depth ? std::string("the depth target") : "colour target " + std::to_string(s->color.index)) + " at 0x" + Hex(static_cast<u32>(s->address >> 32)) + "_" + Hex(static_cast<u32>(s->address)) + ", " +
+                              std::to_string(s->width) + "x" + std::to_string(s->height) + (s->Nowhere() ? ", has no memory" : ", is partly without memory") + ": it reads as zeros, and what is drawn there is dropped");
         const bool changed = !s->known || now != s->shadow;
         cache_.CountCompare(changed);
         if (!changed) continue;
@@ -1243,8 +1249,9 @@ std::string SurfaceSet::RecordUpload(VkCommandBuffer cmd) {
 }
 
 void SurfaceSet::Written() {
-    for (CachedSurface* s : color_surfaces_) cache_.MarkDirty(s);
-    if (depth_surface_) cache_.MarkDirty(depth_surface_);
+    const auto wrote = [this](CachedSurface* s) { if (!s->Nowhere()) cache_.MarkDirty(s); };
+    for (CachedSurface* s : color_surfaces_) wrote(s);
+    if (depth_surface_) wrote(depth_surface_);
 }
 
 void SurfaceSet::Destroy() {

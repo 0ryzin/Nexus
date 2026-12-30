@@ -2885,6 +2885,22 @@ int main(int argc, char** argv) {
             CHECK(!wrong, "pictures in place: sampled, way %u: %d components differ", way, wrong);
             if (dev->caps().host_import && vk::Tiler::On()) CHECK(renderer.tiler().moved >= moved + (std::getenv("NEXUS_TEST_BLOCKS") ? 1 : 3), "pictures in place: on the device (%llu)", (unsigned long long)(renderer.tiler().moved - moved));
         }
+        { // two targets, one of them where no memory is: the other one gets its picture
+            Rig q(&renderer);
+            q.Setup(colours, 1.0f);
+            q.ch.address_space->Reserve(0x100000, 0x20000, 0, true, 0x180000000, true);
+            q.Target(0xD5, false, kW);
+            q.Inc(0x0840, {1u, 0x80000000u, kW, kH, 0xD5, 0});
+            q.Inc(0x121C, {2u | 1u << 7});
+            const u32 before = 0x12345678;
+            q.Put(kTarget, &before, 4);
+            q.Draw();
+            std::string gap;
+            CHECK(q.Submit(gap), "a target without memory: %s", gap.c_str());
+            u32 v = 0;
+            q.Get(kTarget, &v, 4);
+            CHECK(v != before && v >> 24 == 0xFF, "a target without memory: the other one holds %08x", v);
+        }
         // ... and depth targets, with their stencil: what a program wrote comes to the image, a part is cleared, and all of it goes back
         for (const u32 format : {0x13u, 0x0Au, 0x16u, 0x14u, 0x15u, 0x19u}) for (const u32 bh : {0u, 2u}) {
             constexpr u64 kPicture = kOut + 0x8000;

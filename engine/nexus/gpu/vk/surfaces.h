@@ -145,6 +145,7 @@ template <typename F> void ForPlaces(const AddressSpace& in, u64 address, u64 si
 struct CachedSurface {
     u64 id = 0;              // never reused
     u64 writes = 0;          // draws and clears so far
+    bool Nowhere() const { return !raw && !place && pieces.empty(); } // no memory is mapped there
     const char* refused = nullptr; // why the card could not write it back itself, for the log
     u64 written_at = 0;      // SurfaceCache::written_ then: the order in which surfaces were last written
     AddressSpace* as = nullptr;
@@ -395,6 +396,7 @@ public:
     // Finds the cached images, compares clean ones with guest memory and stages the ones that
     // changed, and gets the framebuffer for `render_pass`.
     std::string Acquire(AddressSpace& as, VkRenderPass render_pass);
+    std::vector<std::string> notices; // what was done without (Renderer::notices)
     std::string RecordUpload(VkCommandBuffer cmd);   // changed surfaces uploaded; every surface ready to render to
     std::vector<CachedSurface*> targets() const { auto t = color_surfaces_; if (depth_surface_) t.push_back(depth_surface_); return t; }
     void Written();                           // after the operation: the targets are dirty
