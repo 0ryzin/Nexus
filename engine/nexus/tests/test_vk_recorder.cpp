@@ -19,7 +19,7 @@ int checks = 0, failures = 0;
 
 std::vector<u64> asked; // by the recorder's thread; looked at when it has handed over
 VkCommandBuffer current;
-u64 submissions = 0;
+std::atomic<u64> submissions{0};
 bool refuse = false;
 void Note(std::initializer_list<u64> v) { asked.insert(asked.end(), v); }
 template <typename H> u64 Number(H h) { return reinterpret_cast<u64>(h); }
@@ -126,12 +126,12 @@ int main() {
             for (u32 k = rnd() % 60; k; --k) f.vkCmdDraw(rec.cmd(), 1, 2, 3, 4);
             rec.Submit({}, ++n);
             if (rnd() % 2) rec.WaitFor(n);
-            if (asked.size() > 1u << 22) { rec.WaitFor(n); asked.clear(); }
+            if (n % 8192 == 0) { rec.WaitFor(n); asked.clear(); }
         }
         rec.WaitFor(n);
         over = true;
         for (auto& t : busy) t.join();
-        CHECK(submissions >= n, "%llu of %llu", static_cast<unsigned long long>(submissions), static_cast<unsigned long long>(n));
+        CHECK(submissions >= n, "%llu of %llu", static_cast<unsigned long long>(submissions.load()), static_cast<unsigned long long>(n));
         calls += n;
     }
     { // a driver that takes nothing any more: told, and nobody waits for it
