@@ -4754,6 +4754,40 @@ int main(int argc, char** argv) {
         dev->DestroyBuffer(seen);
         }
     }
+    if (dev->caps().host_import && dev->caps().direct_images && vk::Tiler::On()) { // a program's code on the same pages as a buffer that the card writes: looked at again and again without a wait
+        constexpr u64 kHeap = 0x4000000000, kAt = 0x300000000, kPart = 0x20000;
+        vk::VulkanRenderer own(*dev);
+        auto heap = std::make_shared<mem::AddressSpace>();
+        AddressSpace as;
+        as.Configure(0x20000, 0x1000000, 0x100000000, 1ull << 40);
+        as.Reserve(4 * kPart, 0x20000, 0, true, kAt);
+        CHECK(heap->MapNew(kHeap, kPart, mem::PermRW) == mem::Result::Ok, "code beside a buffer: memory");
+        as.Map(heap, kHeap, kPart, 0x20000, 0, true, kAt);
+        std::vector<u8> code(3000);
+        for (size_t k = 0; k < code.size(); ++k) code[k] = u8(k * 7 + 3);
+        as.Write(kAt + 0x7B00, code.data(), code.size());
+        vk::SurfaceCache& cache = const_cast<vk::SurfaceCache&>(own.surface_cache());
+        AccessObserver& o = own;
+        MemoryStamp stamp;
+        o.Mark(as, kAt + 0x7B00, code.size(), stamp);
+        cache.BeginOperation();
+        vk::CachedSurface* m = nullptr;
+        std::string why = cache.Mirror(as, kAt, 0x10000, m, true);
+        CHECK(why.empty() && m, "code beside a buffer: %s", why.c_str());
+        if (m) {
+            const u64 waits = dev->waits();
+            CHECK(dev->Record([&](VkCommandBuffer cmd) { dev->fn().vkCmdFillBuffer(cmd, m->mirror.buffer, m->mirror.offset, 0x4000, 0xA5A5A5A5); }, why), "code beside a buffer: %s", why.c_str());
+            cache.WroteMirror(m);
+            CHECK(o.SameCode(as, kAt + 0x7B00, code, stamp) && m->dirty && dev->waits() == waits, "code beside a buffer: %llu waits", (unsigned long long)(dev->waits() - waits));
+            CHECK(cache.FlushPlace({}).empty() && !m->dirty, "code beside a buffer: written back"); // (by the processor: all of the page, the code too)
+            CHECK(o.SameCode(as, kAt + 0x7B00, code, stamp), "code beside a buffer: still the same");
+            cache.WroteMirror(m);
+            code[100] ^= 1;
+            CHECK(heap->Write(kHeap + 0x7B00 + 100, &code[100], 1) == MemFault::None, "code beside a buffer: other code");
+            code[100] ^= 1;
+            CHECK(!o.SameCode(as, kAt + 0x7B00, code, stamp), "code beside a buffer: other code is taken for the old");
+        }
+    }
     if (dev->caps().host_import) { // of a large heap only what the graphics card has mapped is taken in: the rest takes no room until the game uses it
         constexpr u64 MiB = 1u << 20, kHeap = 0x4000000000, kAt = 0x200000000;
         vk::GuestMemoryView view(*dev);

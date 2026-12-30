@@ -99,8 +99,9 @@ class InPlaceWrites {
 public:
     // No place: anywhere. `rows`: through a pointer whose buffer has no known end, so that all of its mapping is noted; such a
     // write goes to data in rows, not to pictures in blocks (a program's storage images are noted by themselves).
-    void Add(const AddressSpace::Place& p, bool rows = false) {
-        list_.push_back({++now_, p, rows});
+    // `copied`: by a copy of the game's, which moves code as well.
+    void Add(const AddressSpace::Place& p, bool rows = false, bool copied = false) {
+        list_.push_back({++now_, p, rows, copied});
         if (p && !rows) recent_.Add(p.lo, p.hi);
         if (list_.size() > size_t{kRecent}) if (const Write& w = list_[list_.size() - 1 - size_t{kRecent}]; w.at && !w.rows) recent_.Remove(w.at.lo, w.at.hi);
         if (list_.size() > 4096) { forgotten_ = list_.front().n; list_.pop_front(); }
@@ -117,8 +118,13 @@ public:
         for (auto it = list_.rbegin(); it != list_.rend() && it->n > since; ++it) if (!(blocks && it->rows) && (!it->at || it->at.Overlaps(p))) return true;
         return false;
     }
+    bool Copied(const AddressSpace::Place& p, u64 since) const {
+        if (since < forgotten_) return true;
+        for (auto it = list_.rbegin(); it != list_.rend() && it->n > since; ++it) if (it->copied && (!it->at || it->at.Overlaps(p))) return true;
+        return false;
+    }
 private:
-    struct Write { u64 n; AddressSpace::Place at; bool rows; };
+    struct Write { u64 n; AddressSpace::Place at; bool rows, copied; };
     static constexpr std::ptrdiff_t kRecent = 256;
     std::deque<Write> list_;
     Footprint recent_; // where the last kRecent of them are

@@ -479,7 +479,7 @@ const ProgramCode* ReadProgramCached(ProgramCodeCache& cache, AddressSpace& as, 
         const std::vector<u8>& code = it->second.code;
         static thread_local std::vector<u8> now_there; // (only ever grows: nothing is cleared at each draw)
         AccessObserver* const o = as.access_observer();
-        bool same = o && o->Same(as, addr, code.size(), it->second.stamp);
+        bool same = o && o->SameCode(as, addr, code, it->second.stamp);
         if (!same) {
             if (now_there.size() < code.size()) now_there.resize(code.size());
             if (o) o->Mark(as, addr, code.size(), it->second.stamp); // first: a write from now on makes it look again

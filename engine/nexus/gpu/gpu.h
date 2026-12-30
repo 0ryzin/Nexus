@@ -85,6 +85,9 @@ public:
     // Of a copy that is about to be made; and whether the bytes are still the same, whoever may have written them (false: not known).
     virtual void Mark(AddressSpace& as, u64 gpu_addr, u64 size, MemoryStamp& stamp) { (void)as; (void)gpu_addr; (void)size; stamp = {}; }
     virtual bool Same(AddressSpace& as, u64 gpu_addr, u64 size, MemoryStamp& stamp) { (void)as; (void)gpu_addr; (void)size; (void)stamp; return false; }
+    // Whether a program's code is as it was at `stamp`. Nothing is waited for or written back for this: what programs of the graphics
+    // card write is data, but the end of a buffer is often not known, and code can lie behind it on the same pages.
+    virtual bool SameCode(AddressSpace& as, u64 gpu_addr, const std::vector<u8>& code, MemoryStamp& stamp) { return Same(as, gpu_addr, code.size(), stamp); }
     u64 changes = 1; // goes up when something that was untouched may not be any more
 };
 

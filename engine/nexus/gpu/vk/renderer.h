@@ -89,6 +89,7 @@ public:
     void SetConcurrent(bool on) override { surfaces_.lock = &lock; surfaces_.concurrent = on; }
     bool Untouched(const AddressSpace& as, u64 gpu_addr, u64 size, const u8* host) const override;
     void Mark(AddressSpace& as, u64 gpu_addr, u64 size, MemoryStamp& stamp) override;
+    bool SameCode(AddressSpace& as, u64 gpu_addr, const std::vector<u8>& code, MemoryStamp& stamp) override;
     bool Same(AddressSpace& as, u64 gpu_addr, u64 size, MemoryStamp& stamp) override;
     // AccessObserver: render targets that overlap an engine's access are written back first
     bool BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size, Kind kind) override;

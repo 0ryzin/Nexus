@@ -918,6 +918,29 @@ bool VulkanRenderer::Same(AddressSpace& as, u64 gpu_addr, u64 size, MemoryStamp&
     stamp.device = s.in_place;
     return true;
 }
+bool VulkanRenderer::SameCode(AddressSpace& as, u64 gpu_addr, const std::vector<u8>& code, MemoryStamp& stamp) {
+    if (!stamp.valid) return false;
+    const AddressSpace::Place at = as.Resolve(gpu_addr, code.size());
+    if (!at || !surfaces_.OnlyMirrors(at) || surfaces_.in_place.Copied(at, stamp.device)) return false;
+    if (as.Unchanged(gpu_addr, code.size(), stamp)) return true;
+    // the processor (or what went back to memory) wrote there: is it something else now?
+    MemoryStamp fresh;
+    Mark(as, gpu_addr, code.size(), fresh); // first: a write from now on makes it look again
+    static thread_local std::vector<HostRun> runs;
+    static thread_local std::vector<u8> now;
+    runs.clear();
+    if (!fresh.valid || !const_cast<GuestMemory*>(at.memory)->HostRuns(at.lo, code.size(), runs)) return false;
+    if (now.size() < code.size()) now.resize(code.size());
+    u64 found = 0;
+    for (const HostRun& r : runs) {
+        if (!r.host || r.addr != at.lo + found) return false;
+        HostLoad(now.data() + found, r.host, r.size);
+        found += r.size;
+    }
+    if (found != code.size() || std::memcmp(now.data(), code.data(), code.size())) return false;
+    stamp = fresh;
+    return true;
+}
 void VulkanRenderer::Destroyed(AddressSpace& as) {
     ++changes;
     if (scene_.on()) scene_.EndPass();
@@ -2413,7 +2436,7 @@ bool VulkanRenderer::CopyBytes(u64 from, u64 to, u64 size, AddressSpace& as) {
     if (!batch_in_place_) uses_.Clear();
     batch_in_place_ = true;
     program_ = to; // (what the list of waits calls it)
-    surfaces_.in_place.Add(out);
+    surfaces_.in_place.Add(out, false, true);
     if (!newest) NoteInPlace(in, false);
     NoteInPlace(out, true);
     as.WrittenByDevice();
