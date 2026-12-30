@@ -26,6 +26,14 @@ def logs(d):
         for f in files:
             if f.endswith(".log"): out += "".join(open(os.path.join(r, f), errors="replace").readlines()[-40:])
     return out
+def ended(e): # NEXUS went away in the middle: where, for a report that is read far from here
+    time.sleep(3)
+    print(f"FAIL {type(e).__name__} at line {e.__traceback__.tb_lineno if e.__traceback__ else 0}; NEXUS's exit code {proc.poll()}")
+    import glob
+    for f in glob.glob(D + "/**/crash*.txt", recursive=True) + glob.glob(D + "/**/crash*.log", recursive=True) + [D + "/stderr.txt"]:
+        if not os.path.isfile(f): continue
+        lines = [l.strip() for l in open(f, errors="replace") if l.strip()]
+        for i in range(0, min(len(lines), 60), 12): print("FAIL " + os.path.basename(f) + ": " + " | ".join(lines[i:i + 12])[:1500])
 def shot(name):
     if SHOTS: screenshot(os.path.join(SHOTS, name + ".png"))
 def state(): return H.api("/api/state")["emulator"]["state"]
@@ -139,6 +147,9 @@ async def main():
         except Exception as e: why = str(e) + (e.read().decode() if hasattr(e, "read") else "")
         check("Close and open NEXUS again" in why and not state().get("running"), f"the other engine chosen: no game starts on this one ({why[:160]})")
         await asyncio.sleep(1); shot("native-after")
+    except Exception as e:
+        fails.append(str(e))
+        ended(e)
     finally:
         if fails: print(logs(D))
         proc.terminate(); proc.wait()

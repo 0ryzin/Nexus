@@ -75,7 +75,7 @@ jobs:
           $env:PATH = "$llvm;$env:PATH"
           python -m pip install --quiet cryptography # (makes the test's packaged game)
           if ($LASTEXITCODE) { exit 1 }
-          cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl "-DPython3_EXECUTABLE=$((Get-Command python).Source)"
+          cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl "-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG -gline-tables-only" "-DCMAKE_SHARED_LINKER_FLAGS=/DEBUG /DYNAMICBASE:NO /HIGHENTROPYVA:NO /BASE:0x180000000" "-DPython3_EXECUTABLE=$((Get-Command python).Source)"
           if ($LASTEXITCODE) { exit 1 }
           cmake --build build --target nexus_engine guest_programs guest_game_nsp
           if ($LASTEXITCODE) { exit 1 }
@@ -100,6 +100,12 @@ jobs:
           $r | Where-Object { $_ -match "^PASS" } | Select-Object -Last 9 | ForEach-Object { "::notice::$_" }
           $bad = @($r | Where-Object { $_ -match "^FAIL" })
           if (-not ($r -match "^PASS closed")) { $bad += $r | Select-Object -Last 6 }
+          # where a crash was: the library is at a fixed address here
+          $at = @($r | Select-String -AllMatches "0x1[89a-f][0-9a-f]{7}\b" | ForEach-Object { $_.Matches.Value } | Select-Object -Unique -First 24)
+          if ($bad -and $at) {
+            $named = $at | ForEach-Object { "$_ " + ((& "C:\Program Files\LLVM\bin\llvm-symbolizer.exe" --obj=$lib $_ | Where-Object { $_ }) -join " ; ") }
+            "::error::" + (($named -join " || ") -replace "D:\\a\\Nexus\\Nexus\\engine\\nexus\\", "")
+          }
           $bad | Select-Object -First 9 | ForEach-Object { "::error::$_" }
           if ($bad) { exit 1 }
           exit 0
