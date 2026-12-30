@@ -2967,7 +2967,7 @@ const Launch = {
   // stages: prepare = finding and converting the game's shaders in its files (before the engine
   // starts), precache = compiling them (engine boot), shaders = building the pipelines earlier
   // sessions recorded. Each is a different kind of work, so each has its own words.
-  STAGES: { prepare: ['Preparing shaders', 0], preparing: ['Preparing your session', 0], loading: ['Loading the game', 1], unpacking: ['Unpacking the compressed game (MB)', 1], precache: ['Compiling the game’s shaders', 1], shaders: ['Building shaders from earlier sessions', 1], starting: ['Starting', 2] },
+  STAGES: { prepare: ['Preparing shaders', 0], preparing: ['Preparing your session', 0], loading: ['Loading the game', 1], unpacking: ['Unpacking the compressed game (MB)', 1], precache: ['Compiling the game’s shaders', 1], shaders: ['Building shaders from earlier sessions', 1], 'shaders-update': ['Updating your saved shaders for this version of NEXUS (once)', 1], starting: ['Starting', 2] },
   PREP: { 'Reading game files': 'Reading the game’s files', 'Extracting shaders': 'Finding shaders in the game’s files', Converting: 'Converting the shader programs', Writing: 'Saving the prepared shaders' },
   // the selected icon on Home: a press, a bright pulse and a zoom toward the viewer, in place
   tileAnimation(key) {
@@ -3014,7 +3014,7 @@ const Launch = {
     if (st.stage === 'prepare' && st.prep?.stage) label = this.PREP[st.prep.stage] || st.prep.stage;
     // a determinate bar only when the engine measures progress (a count with a known total);
     // never invented: reading the game's files has no total, so it shows no bar
-    const measured = (st.stage === 'shaders' || st.stage === 'precache' || st.stage === 'unpacking' || st.stage === 'prepare') && st.loadTotal > 0;
+    const measured = (st.stage === 'shaders' || st.stage === 'shaders-update' || st.stage === 'precache' || st.stage === 'unpacking' || st.stage === 'prepare') && st.loadTotal > 0;
     const skip = $('.lx-skip', el); if (skip) skip.hidden = st.stage !== 'precache' && st.stage !== 'prepare';
     $('.lx-status', el).textContent = measured ? `${label}: ${(st.loadDone || 0).toLocaleString()} of ${st.loadTotal.toLocaleString()}` : label + '…';
     const bar = $('.lx-bar', el); bar.classList.toggle('measured', measured);
@@ -3059,6 +3059,13 @@ const Launch = {
       if (c.stoppedLoading) saved.push(h('span', { class: 'busy' }, 'The last start stopped while loading them, so this start compiles them again'));
     }
     if (!sh) { box.replaceChildren(...saved); return; }
+    if (sh.saved != null) { // NEXUS's own engine: its files, and what of them this start has ready
+      const own = [h('span', {}, h('b', {}, n(sh.saved)), ` saved for this game (${fmtBytes(sh.savedBytes || 0)})`),
+        h('span', {}, h('b', {}, n(sh.fromPrebuild)), ' of them ready for this start')];
+      if (sh.compiled) own.push(h('span', {}, h('b', {}, n(sh.compiled)), ' new this session, saved for the next one'));
+      box.replaceChildren(...own);
+      return;
+    }
     const building = sh.queued == null ? null : Math.max(0, sh.queued + (sh.running || 0) - (sh.backgroundQueued || 0));
     // the engine counts a cached pipeline when the game first USES it, not when it is loaded at
     // start: 0 before the first frames is normal while the cache holds thousands (shown above)

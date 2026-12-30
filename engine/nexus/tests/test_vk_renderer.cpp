@@ -4618,6 +4618,42 @@ int main(int argc, char** argv) {
         else CHECK(made > 100 && disk.pipelines()->size() + 2 >= made, "%zu pipelines made, %zu noted", made, disk.pipelines()->size());
         CHECK(disk.Save().empty(), "the cache is written");
     }
+    if (dev->caps().host_import && dev->caps().direct_images && vk::Tiler::On()) { // a buffer in the card's memory over game memory with a hole: there and back on the card
+        constexpr u64 kHeap = 0x4000000000, kAt = 0x300000000, kPart = 0x20000;
+        vk::VulkanRenderer own(*dev);
+        auto heap = std::make_shared<mem::AddressSpace>();
+        AddressSpace as;
+        as.Configure(0x20000, 0x1000000, 0x100000000, 1ull << 40);
+        as.Reserve(64 * kPart, 0x20000, 0, true, kAt, true);
+        for (u64 k : {0, 1, 3}) { // (each an allocation of its own)
+            CHECK(heap->MapNew(kHeap + k * kPart, kPart, mem::PermRW) == mem::Result::Ok, "a hole: memory");
+            as.Map(heap, kHeap + k * kPart, kPart, 0x20000, 0, true, kAt + k * kPart);
+        }
+        std::vector<u8> was(4 * kPart), now(4 * kPart);
+        for (size_t k = 0; k < was.size(); ++k) was[k] = k / kPart == 2 ? 0 : static_cast<u8>(k * 31 + k / kPart + 1);
+        for (u64 k : {0, 1, 3}) as.Write(kAt + k * kPart, was.data() + k * kPart, kPart);
+        vk::SurfaceCache& cache = const_cast<vk::SurfaceCache&>(own.surface_cache());
+        cache.BeginOperation();
+        vk::CachedSurface* m = nullptr;
+        std::string why = cache.Mirror(as, kAt, 4 * kPart, m, true);
+        CHECK(why.empty() && m && !m->place && m->pieces.size() == 2, "a hole: a buffer over it (%s), %zu pieces", why.c_str(), m ? m->pieces.size() : 0);
+        vk::Device::Buffer seen;
+        CHECK(m && dev->CreateBuffer(4 * kPart, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, seen, why, true), "a hole: %s", why.c_str());
+        if (m && seen.map) {
+            CHECK(dev->Submit([&](VkCommandBuffer cmd) { const VkBufferCopy c{m->mirror.offset, 0, 4 * kPart}; dev->fn().vkCmdCopyBuffer(cmd, m->mirror.buffer, seen.buffer, 1, &c); }, why), "a hole: %s", why.c_str());
+            CHECK(!std::memcmp(seen.map, was.data(), was.size()), "a hole: what the buffer holds");
+            CHECK(dev->Record([&](VkCommandBuffer cmd) { dev->fn().vkCmdFillBuffer(cmd, m->mirror.buffer, m->mirror.offset, 4 * kPart, 0xA5A5A5A5); }, why), "a hole: %s", why.c_str());
+            cache.WroteMirror(m);
+            const u64 waits = dev->waits();
+            CHECK(cache.FlushPlace({}, &as).empty() && !m->dirty && dev->waits() == waits, "a hole: back without a wait: %d, %llu", m->dirty, (unsigned long long)(dev->waits() - waits));
+            CHECK(dev->Flush(why), "a hole: %s", why.c_str());
+            as.ReadZeros(kAt, now.data(), now.size());
+            int bad = 0;
+            for (size_t k = 0; k < now.size(); ++k) bad += now[k] != (k / kPart == 2 ? 0 : 0xA5);
+            CHECK(!bad, "a hole: %d bytes of game memory are wrong", bad);
+        }
+        dev->DestroyBuffer(seen);
+    }
     if (dev->caps().host_import) { // of a large heap only what the graphics card has mapped is taken in: the rest takes no room until the game uses it
         constexpr u64 MiB = 1u << 20, kHeap = 0x4000000000, kAt = 0x200000000;
         vk::GuestMemoryView view(*dev);

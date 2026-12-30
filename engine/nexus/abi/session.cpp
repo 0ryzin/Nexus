@@ -330,6 +330,7 @@ std::string Session::StatusJson() {
         j.Num("compiled", static_cast<double>(pipelines_.load() - std::min<u64>(pipelines_, prebuilt_)));
         j.Num("programsReused", static_cast<double>(s.loaded));
         j.Num("programsTranslated", static_cast<double>(s.misses));
+        if (saved_) { j.Num("saved", static_cast<double>(saved_->pipelines()->size())); j.Num("savedBytes", static_cast<double>(saved_->bytes())); }
         w.Raw("shaders", j.Done());
     }
     w.Num("volume", volume_.load());
@@ -563,7 +564,7 @@ void Session::Run() {
     }
 
     // the shaders and pipelines of earlier runs, read once the game is known
-    auto disk = std::make_unique<gpu::vk::DiskCache>(*device);
+    auto disk = std::make_shared<gpu::vk::DiskCache>(*device);
     { std::lock_guard<std::mutex> g(m_); shaders_ = disk->shaders(); }
 
     // controllers, keyboard and mouse, and the shortcuts
@@ -846,7 +847,8 @@ void Session::Run() {
         if (!saver) { // (one application's programs share a cache)
             char title[24];
             std::snprintf(title, sizeof title, "%016llx", static_cast<unsigned long long>(program_id_ ? program_id_ : std::hash<std::string>{}(req_.game))); // (homebrew has no id)
-            const std::string found = disk->Load(S(own / "shaders"), title, [this](u32 done, u32 total) { if (total) Stage("shaders", done, total); });
+            const std::string found = disk->Load(S(own / "shaders"), title, [this](u32 done, u32 total) { if (total) Stage("shaders-update", done, total); });
+            { std::lock_guard<std::mutex> g(m_); saved_ = disk; }
             trail_.Add("shaders: " + found);
             making = own / "shaders" / (std::string(title) + ".making");
             std::fprintf(stderr, "nexus engine: %s\n", found.c_str());

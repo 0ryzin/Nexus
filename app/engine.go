@@ -388,7 +388,7 @@ func shaderStatusChanged(a, b *ShaderStatus) bool {
 	}
 	an, _ := a.Building()
 	bn, _ := b.Building()
-	return a.FromCache != b.FromCache || a.Compiled != b.Compiled || an != bn
+	return a.FromCache != b.FromCache || a.FromPrebuild != b.FromPrebuild || (a.Saved == nil) != (b.Saved == nil) || a.Compiled != b.Compiled || an != bn
 }
 
 // switch2SessionSummary is one log line with what a Switch 2 session was started with: the
@@ -623,7 +623,7 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 	e.crash.begin(sessionRecord{Game: g.Title, GameKey: g.Key, TitleID: g.TitleID, Phase: st.Phase, Stage: st.Stage,
 		Engine: who.Label(), EngineDir: e.Builds.ActiveDir(), EngineSHA: engineDLLHash(e.Builds.ActiveDir()),
 		Commit: engineCommit(e.Builds.ActiveDir()), Settings: sessionSettings(cfg)})
-	if g.TitleID != "" {
+	if g.TitleID != "" && !who.Independent { // (NEXUS's own engine has files of its own, and tells: ShaderStatus.Saved)
 		go func() { // what the shader cache really holds for this game, for the loading screen (0.9.9)
 			if t, ok := e.GameShaderCache(g.TitleID); ok {
 				e.app.Log.Printf("shaders: %s: %d graphics and %d compute pipelines, %d programs in the cache (%d KiB) in %s%s",
@@ -643,7 +643,7 @@ func (e *Emulator) Launch(g *Game, profileID string) error {
 		}
 	}()
 	// shader preparation first (shaderprep.go), when on and the engine build can
-	if sp, ok := host.(ShaderPreparer); ok && s.Emulator.PrepareShaders && g.TitleID != "" && e.PreparingKey() == "" {
+	if sp, ok := host.(ShaderPreparer); ok && !who.Independent && s.Emulator.PrepareShaders && g.TitleID != "" && e.PreparingKey() == "" {
 		st.Stage = "prepare"
 		e.setState(st)
 		go e.prepareThenStart(host, sp, g, req, st)
@@ -836,7 +836,7 @@ func (e *Emulator) monitor(host EngineHost, st RunState, frameGenOn bool) {
 		})
 		if st.Phase == "starting" {
 			stage := map[string]string{"starting": "loading", "loading": "loading", "running": "starting"}[es.State]
-			if es.LoadStage == "shaders" || es.LoadStage == "precache" || es.LoadStage == "unpacking" {
+			if es.LoadStage == "shaders" || es.LoadStage == "shaders-update" || es.LoadStage == "precache" || es.LoadStage == "unpacking" {
 				stage = es.LoadStage
 			}
 			if stage != "" && (stage != st.Stage || es.LoadDone != st.LoadDone || es.LoadTotal != st.LoadTotal || shaderStatusChanged(st.Shaders, es.Shaders)) {

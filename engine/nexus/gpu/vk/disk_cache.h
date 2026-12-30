@@ -4,6 +4,7 @@
 // belong to one version of the compiler, device and driver; anything else, and damaged files, are not
 // used and are replaced. Original NEXUS code.
 #pragma once
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -33,6 +34,7 @@ public:
     std::string Load(const std::string& dir, const std::string& name, const std::function<void(u32 done, u32 total)>& progress = {});
     // Writes them if anything was added since; "" or an error. Another thread may call it while the game runs.
     std::string Save();
+    u64 bytes() const { return bytes_.load(); } // of the files, as last read or written
 
 private:
     Device& dev_;
@@ -44,6 +46,8 @@ private:
     std::mutex saving_;
     size_t saved_shaders_ = 0, saved_list_ = 0;
     u64 saved_pipelines_ = 0;
+    std::atomic<u64> bytes_{0};
+    void Measure();
 };
 
 } // namespace nexus::gpu::vk

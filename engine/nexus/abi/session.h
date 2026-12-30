@@ -25,6 +25,7 @@
 namespace nexus::audio { class AudioCore; }
 namespace nexus::host { class Window; }
 namespace nexus::gpu::shader { class ShaderCache; }
+namespace nexus::gpu::vk { class DiskCache; }
 namespace nexus::horizon { struct Dialog; }
 
 namespace nexus::abi {
@@ -130,6 +131,7 @@ private:
     std::string stage_; // what is loading: "preparing", "shaders"
     u32 stage_done_ = 0, stage_total_ = 0;
     std::shared_ptr<gpu::shader::ShaderCache> shaders_;
+    std::shared_ptr<gpu::vk::DiskCache> saved_; // (its counts, for the status)
     std::vector<std::string> missing_; // what the game asked for that NEXUS does not have (or could not show)
     std::string state_ = "starting", code_, message_, notes_, last_shot_;
     // what is played (the session's thread only)

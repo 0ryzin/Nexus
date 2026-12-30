@@ -229,6 +229,9 @@ type ShaderStatus struct {
 	Running            *uint64 `json:"running,omitempty"`
 	BackgroundQueued   *uint64 `json:"backgroundQueued,omitempty"`
 	Failed             *uint64 `json:"failed,omitempty"`
+	// Saved, SavedBytes (NEXUS's own engine): what it keeps on the disk for this game, in files of its own
+	Saved      *uint64 `json:"saved,omitempty"`
+	SavedBytes uint64  `json:"savedBytes,omitempty"`
 }
 
 // Building is the number of builds the game is waiting for or will soon need (not the
