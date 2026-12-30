@@ -2883,7 +2883,7 @@ int main(int argc, char** argv) {
                 for (u32 x = 0; x < kW; ++x)
                     for (u32 c = 0; c < 4; ++c) wrong += std::fabs(out[(y * kW + x) * 4 + c] - floats[place(x, y) + c] / 255.0f) > 1e-6f;
             CHECK(!wrong, "pictures in place: sampled, way %u: %d components differ", way, wrong);
-            if (!std::getenv("NEXUS_TEST_BLOCKS") && dev->caps().host_import && vk::Tiler::On()) CHECK(renderer.tiler().moved >= moved + 3, "pictures in place: on the device (%llu)", (unsigned long long)(renderer.tiler().moved - moved));
+            if (dev->caps().host_import && vk::Tiler::On()) CHECK(renderer.tiler().moved >= moved + (std::getenv("NEXUS_TEST_BLOCKS") ? 1 : 3), "pictures in place: on the device (%llu)", (unsigned long long)(renderer.tiler().moved - moved));
         }
         // 22b1b: pictures that programs write as storage images stay in the graphics card's memory (SurfaceCache::Mirror) through a chain of
         // programs and draws, without a wait; guest memory has them when somebody looks, and what the processor or a target wrote

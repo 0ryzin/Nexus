@@ -253,6 +253,17 @@ public:
     WorkLock* lock = nullptr; // what they take to get their pages back
     // Results still to be written to guest memory by recorded work (counters); set by the renderer.
     std::function<bool(const AddressSpace&, u64, u64)> pending;
+    std::function<u64()> pending_so_far; // how many there have been: the same number, none has come
+    // All that can make a texture's image old, anywhere: nothing of it moved since a texture was looked at, it is as it was. (The
+    // looks at each texture of each draw were a third of the work for a draw, and most draws follow others that changed nothing.)
+    struct News {
+        const GuestMemory* memory = nullptr;
+        u64 space = 0, maps = 0, writes = 0, dirty = 0, in_place = 0, pending = 0;
+        bool operator==(const News&) const = default;
+    };
+    News Now(const AddressSpace& as, const GuestMemory* memory) const { // (the memory's writes first: one from now on is news)
+        return {memory, as.generation(), memory->MapGeneration(), GuestWriteSerial().load(), became_dirty_, in_place.now(), pending_so_far ? pending_so_far() : 0};
+    }
     // The dirty colour surface with one of whose layers a surface of the 2D engine coincides, or null.
     CachedSurface* FindDirty(const AddressSpace& as, const BlitSurface& b, u32& layer) const;
     bool Latest(const AddressSpace& as, BlitSurface& b, u64 other_than) const; // Renderer::LatestPicture
@@ -330,6 +341,7 @@ private:
     std::map<std::vector<u64>, std::unique_ptr<CachedSurface>> surfaces_;
     std::map<std::vector<u64>, VkFramebuffer> framebuffers_; // (pass, views..., w, h, layers)
     std::vector<CachedSurface*> dirty_;
+    u64 became_dirty_ = 0; // how often one did
     std::vector<std::pair<AddressSpace::Place, CachedSurface*>> dirty_places_; // the same, to be looked through (thousands of times in a picture)
     // Where those are: by the address they were drawn through, and by their place in memory (`placeless_`: how many have none)
     Footprint dirty_at_, dirty_in_;

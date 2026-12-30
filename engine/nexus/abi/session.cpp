@@ -645,7 +645,9 @@ void Session::Run() {
                 dark_.since = now;
                 trail_.Add("picture: black, " + std::to_string(a_frame) + " draws each");
             }
-            if (black && dark_.is && !dark_.seen && a_frame >= 150 && dark_.told < 4 && !scene_from_) { // (few: a game that loads)
+            // (Only when asked for: a game turns black on the way into a battle, and to describe that picture stopped Final Fantasy
+            // Resonance for seconds just there, in test builds up to 30.)
+            if (req_.describe && black && dark_.is && !dark_.seen && a_frame >= 150 && dark_.told < 4 && !scene_from_) {
                 dark_.seen = true;
                 ++dark_.told;
                 dark_.why = ", after the picture turned black";

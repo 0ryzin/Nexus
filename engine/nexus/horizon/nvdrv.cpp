@@ -90,6 +90,29 @@ struct Io {
 constexpr u32 kGap = 0xFFFFFFFFu;
 u32 Gap(Io& io, std::string what) { io.gap = std::move(what); return kGap; }
 
+// The GPU's lock for one ioctl. The graphics thread can have it for long (a pipeline is made, the card is waited for), and to wait for
+// that with the kernel's lock stopped every core: up to 1.7 s, 4.4 s in three minutes of a game. So the wait is outside of it. Nothing
+// is held on the way back in: another core that has the kernel's lock may want the GPU's.
+class Turn {
+public:
+    Turn(gpu::Gpu& g, CmifContext& c) : l_(g.LockOfThread()) {
+        if (!l_ || l_->Try()) return;
+        l_->Ask();
+        for (int n = 0;; ++n) {
+            if (n == 20) { l_->Take(); break; }
+            c.kernel.Outside(c.client_thread, [this] { l_->Take(); l_->Give(); });
+            if (l_->Try()) break;
+        }
+        l_->Unask();
+    }
+    ~Turn() { if (l_) l_->Give(); }
+    Turn(const Turn&) = delete;
+    Turn& operator=(const Turn&) = delete;
+
+private:
+    gpu::WorkLock* l_;
+};
+
 class Device {
 public:
     virtual ~Device() = default;
@@ -235,7 +258,7 @@ public:
         if (io.type != 0x48) return Gap(io, std::string(Path()) + " " + IoName(io));
         if (io.nr == 0x08) return Submit(io, false); // SUBMIT_GPFIFO
         if (io.nr == 0x1B) return Submit(io, true);  // KICKOFF_PB (entries in Ioctl2's extra buffer)
-        const gpu::Gpu::Guard guard(*s_->gpu);
+        const Turn turn(*s_->gpu, io.c);
         switch (io.nr) {
         case 0x01: // SET_NVMAP_FD {fd}: checked by the session (it knows the fds)
             return NvSuccess;
@@ -400,7 +423,7 @@ public:
 
     u32 Ioctl(Io& io) override {
         if (io.type != 0x41) return Gap(io, std::string(Path()) + " " + IoName(io));
-        const gpu::Gpu::Guard guard(*s_->gpu);
+        const Turn turn(*s_->gpu, io.c);
         switch (io.nr) {
         case 0x01: { // BIND_CHANNEL {fd}
             if (!io.Need(4)) return NvInvalidSize;

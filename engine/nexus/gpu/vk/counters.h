@@ -70,6 +70,9 @@ private:
     struct Waiting { AddressSpace* as; u64 address; u32 bytes; };
     std::map<u64, Waiting> waiting_;
     u64 next_id_ = 0;
+
+public:
+    u64 ever() const { return next_id_; } // places so far
 };
 
 } // namespace nexus::gpu::vk

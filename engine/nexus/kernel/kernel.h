@@ -156,6 +156,10 @@ public:
     bool keep_going() const { return opt_.keep_going; }
     // Runs `fn` while no core is inside the kernel (from the pacer).
     void Locked(const std::function<void()>& fn);
+    // For a service that has to wait for something outside of the kernel while it answers `t`: without the kernel's lock, so that the
+    // other cores go on. The thread stays where it is meanwhile. What `fn` takes, it must let go again: whoever waits for the
+    // kernel's lock may hold nothing that the holder of that lock can want.
+    void Outside(Thread& t, const std::function<void()>& fn);
     std::string LockUse() const; // what the kernel's lock was held for
     // With core_threads: called about every millisecond on the thread that called Run, outside of the kernel's lock (see Locked):
     // reading the controllers and the window's messages takes milliseconds now and then. Otherwise: called by Run after each scheduling round with the emulated time (19.2 MHz ticks): hosts

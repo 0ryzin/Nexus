@@ -59,6 +59,16 @@ void Kernel::Locked(const std::function<void()>& fn) {
     fn();
     Leave();
 }
+void Kernel::Outside(Thread& t, const std::function<void()>& fn) {
+    if (!opt_.core_threads || t.on_core >= 0) return fn();
+    const u32 core = running_core_;
+    t.on_core = static_cast<i32>(core); // (nobody else takes it for one that waits for its turn)
+    Leave();
+    fn();
+    Enter(0x21); // SendSyncRequest
+    t.on_core = -1;
+    running_core_ = core;
+}
 std::string Kernel::LockUse() const { return lock_.Text(&SvcName); }
 void Kernel::Leave() {
     // (a core that is woken while the lock is held would only wait for the lock)

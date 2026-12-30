@@ -102,7 +102,13 @@ void Tiler::Record(VkCommandBuffer cmd, std::vector<Part> parts, bool to_guest) 
     VkDeviceSize bytes = 0;
     std::vector<std::pair<Part*, VkDeviceSize>> moved_parts;
     for (Part& p : parts) {
-        const u64 size = p.pitch ? u64{p.pitch} * (p.height - 1) + p.row : p.bl.size();
+        const u64 size = GuestBytes(p);
+        if (!p.pieces.empty()) { // (whoever asks for this has seen to it that there is room)
+            for (const auto& g : p.pieces) far.push_back({g.buffer, {g.offset, bytes + g.at, g.size}});
+            moved_parts.push_back({&p, bytes});
+            bytes += (size + 255) & ~u64{255};
+            continue;
+        }
         VkBuffer b = VK_NULL_HANDLE;
         VkDeviceSize at = 0;
         if (bytes + size > kMost || !view_.FindHost(p.guest, size, b, at)) continue;
@@ -118,6 +124,7 @@ void Tiler::Record(VkCommandBuffer cmd, std::vector<Part> parts, bool to_guest) 
         for (const Far& x : far) f.vkCmdCopyBuffer(cmd, x.buffer, near_.buffer, 1, &x.c);
     } else {
         far.clear();
+        std::erase_if(parts, [](const Part& p) { return !p.guest; });
     }
     // (the transfer to the scratch buffer, or what wrote the guest's memory; and what still reads the scratch buffer)
     barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);

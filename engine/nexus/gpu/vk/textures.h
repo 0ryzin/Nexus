@@ -118,6 +118,8 @@ struct KnownTexture {
     mutable VkSampler sampler = VK_NULL_HANDLE;
     mutable AddressSpace::Place at; // in the address space's generation `at_generation`
     mutable std::vector<AddressSpace::Place> pieces; // the same, when it is in several
+    mutable const GuestMemory* memory = nullptr;     // the one that all of it is in (none: several)
+    mutable SurfaceCache::News seen;                 // when it was as it is last
 };
 
 // Seven texels of a volume, as they are in memory, for a report.

@@ -344,6 +344,7 @@ public:
     void StartThread(std::function<void(std::function<void()>)> post, std::function<void(bool)> busy);
     void StopThread(); // finishes nothing: queued work is dropped
     bool polls() const { return polls_; } // some channel waits for a word that the CPU may write
+    WorkLock* LockOfThread() { return threaded() ? &Lock() : nullptr; } // what the graphics thread works under (none: null)
     bool threaded() const { return threaded_.load(std::memory_order_relaxed); }
     bool Idle(); // the thread has nothing left that it can do, and neither have others that reach syncpoints
     std::atomic<int> other_work{0}; // those (the video engines), while they have work

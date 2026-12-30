@@ -565,6 +565,7 @@ void SurfaceCache::MarkDirty(CachedSurface* s) {
     s->dirty = true;
     if (on_dirty) on_dirty();
     dirty_.push_back(s);
+    ++became_dirty_;
     dirty_places_.push_back({s->place, s});
     dirty_at_.Add(s->address, s->address + s->bytes);
     if (!s->place && s->pieces.empty()) ++placeless_; else s->AnyPlace([&](const AddressSpace::Place& p) { dirty_in_.Add(p.lo, p.hi); return false; });
@@ -672,10 +673,10 @@ std::string SurfaceCache::FlushPlace(const AddressSpace::Place& p, AddressSpace*
     return WriteBack(list);
 }
 bool SurfaceCache::Tiled(const CachedSurface& s) const {
-    return tiler && !s.raw && !s.is_depth && s.cell.samples() == 1 && s.place && PackedBytes(s) <= Tiler::kMost && Tiler::Fits(s.width * s.color.bpp, s.color.pitch ? s.color.pitch_bytes : 0) && tiler->Ready();
+    return tiler && !s.raw && !s.is_depth && s.cell.samples() == 1 && (s.place || !s.pieces.empty()) && PackedBytes(s) <= Tiler::kMost && Tiler::Fits(s.width * s.color.bpp, s.color.pitch ? s.color.pitch_bytes : 0) && tiler->Ready();
 }
 u64 SurfaceCache::TileAddress(AddressSpace& as, const CachedSurface& s) {
-    if (s.as != &as || !Tiled(s)) return 0;
+    if (s.as != &as || !s.place || !Tiled(s)) return 0;
     return tiler->Address(as, s.address, s.bytes);
 }
 namespace {
@@ -727,20 +728,31 @@ std::string SurfaceCache::WriteInPlace(AddressSpace& as, std::vector<CachedSurfa
     std::vector<Tiler::Part> parts;
     VkDeviceSize bytes = 0;
     std::vector<std::tuple<VkBuffer, VkBuffer, VkBufferCopy>> copies; // of mirrors, as they are
+    u64 near_bytes = 0;
     std::erase_if(list, [&](CachedSurface* s) {
         if (s->raw) {
             std::vector<GuestMemoryView::Piece> to; // (its memory can be mapped, and taken in, in several pieces)
             if (s->as != &as || (!s->place && s->pieces.empty()) || !tiler->Buffers(as, s->address, s->bytes, to)) return false;
-            VkDeviceSize done = 0;
-            for (const GuestMemoryView::Piece& p : to) { copies.push_back({s->mirror.buffer, p.buffer, {s->mirror.offset + done, p.offset, p.size}}); done += p.size; }
+            for (const GuestMemoryView::Piece& p : to) copies.push_back({s->mirror.buffer, p.buffer, {s->mirror.offset + p.at, p.offset, p.size}});
             mine.push_back(s);
             return true;
         }
         if (bytes + PackedBytes(*s) > Tiler::kMost) return false;
         const u64 at = TileAddress(as, *s);
-        if (!at) return false;
-        s->staging_offset = bytes;
+        if (!at && (s->as != &as || !Tiled(*s))) return false;
+        const size_t before = parts.size();
         TileParts(*s, at, bytes, parts);
+        if (!at) { // in several pieces of the game's memory: its bytes go through a buffer of the card, which takes them in any
+            u64 all = 0;
+            for (size_t k = before; k < parts.size(); ++k) {
+                Tiler::Part& p = parts[k];
+                all += (Tiler::GuestBytes(p) + 255) & ~u64{255};
+                if (near_bytes + all > Tiler::kMost || !tiler->Buffers(as, s->address + p.guest, Tiler::GuestBytes(p), p.pieces)) { parts.resize(before); return false; }
+                p.guest = 0;
+            }
+            near_bytes += all;
+        }
+        s->staging_offset = bytes;
         bytes += PackedBytes(*s);
         mine.push_back(s);
         return true;
@@ -1023,16 +1035,20 @@ std::string SurfaceCache::Mirror(AddressSpace& as, u64 address, u64 size, Cached
     if (!there) {
         if (!dev_.Transient(s.bytes, 16, staging, why)) return why;
         as.ReadZeros(s.address, staging.map, s.bytes); // (what is not mapped is zeros)
-        pieces.push_back({staging.buffer, staging.offset, s.bytes});
+        pieces.push_back({staging.buffer, staging.offset, s.bytes, 0});
     }
     const Functions& f = dev_.fn();
     if (!dev_.Record([&](VkCommandBuffer cmd) {
             GlobalBarrier(f, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-            VkDeviceSize done = 0;
+            VkDeviceSize all = 0;
+            for (const GuestMemoryView::Piece& p : pieces) all += p.size;
+            if (all < s.bytes) { // (what is not mapped is zeros)
+                f.vkCmdFillBuffer(cmd, s.mirror.buffer, s.mirror.offset, (s.bytes + 3) & ~u64{3}, 0);
+                GlobalBarrier(f, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            }
             for (const GuestMemoryView::Piece& p : pieces) {
-                const VkBufferCopy c{p.offset, s.mirror.offset + done, p.size};
+                const VkBufferCopy c{p.offset, s.mirror.offset + p.at, p.size};
                 f.vkCmdCopyBuffer(cmd, p.buffer, s.mirror.buffer, 1, &c);
-                done += p.size;
             }
             GlobalBarrier(f, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
         }, why)) { dev_.DestroyBuffer(staging); return "a storage image in the graphics card's memory: " + why; }

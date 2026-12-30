@@ -368,9 +368,15 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
                 k.at = as.Resolve(p.header.address, p.layout.total_bytes);
                 k.pieces = k.at ? std::vector<AddressSpace::Place>{} : as.Places(p.header.address, p.layout.total_bytes);
                 k.at_generation = as.generation();
+                k.memory = k.at ? k.at.memory : k.pieces.empty() ? nullptr : k.pieces[0].memory;
+                for (const auto& piece : k.pieces) if (piece.memory != k.memory) k.memory = nullptr;
+                k.seen = {};
             }
-            if (e.initialised && e.sources.empty() && (k.at ? !surfaces_->MaybeDirty(k.at) && surfaces_->Unchanged(as, p.header.address, p.layout.total_bytes, k.at, e.stamp, p.layout.level[0].block_linear)
-                                                            : surfaces_->Quiet(as, p.header.address, p.layout.total_bytes, k.pieces, e.stamp, p.layout.level[0].block_linear))) {
+            const SurfaceCache::News now = k.memory ? surfaces_->Now(as, k.memory) : SurfaceCache::News{};
+            const bool nothing_new = k.memory && now == k.seen;
+            if (e.initialised && e.sources.empty() && (nothing_new || (k.at ? surfaces_->DirtyOver(k.at).empty() && surfaces_->Unchanged(as, p.header.address, p.layout.total_bytes, k.at, e.stamp, p.layout.level[0].block_linear)
+                                                            : surfaces_->Quiet(as, p.header.address, p.layout.total_bytes, k.pieces, e.stamp, p.layout.level[0].block_linear)))) {
+                k.seen = now;
                 e.last_use = tick;
                 t.cached = t.initialised = true;
                 t.upload = false;

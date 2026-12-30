@@ -111,6 +111,10 @@ class WorkLock {
 public:
     void Take() { waiting_.fetch_add(1); m_.lock(); waiting_.fetch_sub(1); }
     void Give() { m_.unlock(); }
+    bool Try() { return m_.try_lock(); }
+    // Between these, whoever works for long under the lock lets others have it at each opportunity.
+    void Ask() { waiting_.fetch_add(1); }
+    void Unask() { waiting_.fetch_sub(1); }
     bool Wanted() const { return waiting_.load(std::memory_order_relaxed) != 0; }
 
 private:

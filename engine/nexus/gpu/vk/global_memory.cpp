@@ -167,12 +167,17 @@ bool GuestMemoryView::Reach(AddressSpace& as, u64 gpu_addr, u64 size, std::vecto
         u64 done = 0;
         while (done < size) {
             const Entry* const e = At(gpu_addr + done, 1);
-            if (!e) break;
+            if (!e) {
+                if (as.Find(gpu_addr + done)) break;
+                const auto next = as.mappings().upper_bound(gpu_addr + done);
+                done = next == as.mappings().end() ? size : std::min(size, next->first - gpu_addr);
+                continue;
+            }
             const u64 in = gpu_addr + done - e->base, n = std::min(e->size - in, size - done);
-            out.push_back({e->buffer, e->offset + in, n});
+            out.push_back({e->buffer, e->offset + in, n, done});
             done += n;
         }
-        if (done == size) { Touch(gpu_addr, size); return true; }
+        if (done == size && out.size() > before) { Touch(gpu_addr, size); return true; }
         out.resize(before);
         if (turn) break;
         Want(as, gpu_addr, size);
