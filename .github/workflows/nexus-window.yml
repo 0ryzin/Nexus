@@ -75,7 +75,7 @@ jobs:
           $env:PATH = "$llvm;$env:PATH"
           python -m pip install --quiet cryptography # (makes the test's packaged game)
           if ($LASTEXITCODE) { exit 1 }
-          cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl "-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG -gline-tables-only" "-DCMAKE_SHARED_LINKER_FLAGS=/DEBUG /DYNAMICBASE:NO /HIGHENTROPYVA:NO /BASE:0x180000000" "-DPython3_EXECUTABLE=$((Get-Command python).Source)"
+          cmake -S engine/nexus -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl "-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG -gline-tables-only" "-DCMAKE_SHARED_LINKER_FLAGS=/DEBUG" "-DPython3_EXECUTABLE=$((Get-Command python).Source)"
           if ($LASTEXITCODE) { exit 1 }
           cmake --build build --target nexus_engine guest_programs guest_game_nsp
           if ($LASTEXITCODE) { exit 1 }
@@ -95,16 +95,22 @@ jobs:
           $env:PATH = "$vk;$env:PATH"; $env:PYTHONUTF8 = "1"
           New-Item -ItemType Directory -Force shots | Out-Null
           $lib = (Get-ChildItem build -Filter nexus_engine.dll -Recurse | Select-Object -First 1).FullName
-          python app/tools/uitest/native_window.py "$env:RUNNER_TEMP\nexus.exe" "$env:RUNNER_TEMP\nexus-test" $lib build/guest/game_content/base.nsp shots 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath result.txt
+          foreach ($n in 1..8) {
+            python app/tools/uitest/native_window.py "$env:RUNNER_TEMP\nexus.exe" "$env:RUNNER_TEMP\nexus-test$n" $lib build/guest/game_content/base.nsp shots 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath result.txt
+            if (-not ((Get-Content result.txt) -match "^PASS closed")) { "::error::run $n of 8"; break }
+          }
           $r = Get-Content result.txt
           $r | Where-Object { $_ -match "^PASS" } | Select-Object -Last 9 | ForEach-Object { "::notice::$_" }
           $bad = @($r | Where-Object { $_ -match "^FAIL" })
           if (-not ($r -match "^PASS closed")) { $bad += $r | Select-Object -Last 6 }
-          # where a crash was: the library is at a fixed address here
-          $at = @($r | Select-String -AllMatches "0x1[89a-f][0-9a-f]{7}\b" | ForEach-Object { $_.Matches.Value } | Select-Object -Unique -First 24)
-          if ($bad -and $at) {
-            $named = $at | ForEach-Object { "$_ " + ((& "C:\Program Files\LLVM\bin\llvm-symbolizer.exe" --obj=$lib $_ | Where-Object { $_ }) -join " ; ") }
-            "::error::" + (($named -join " || ") -replace "D:\\a\\Nexus\\Nexus\\engine\\nexus\\", "")
+          # where a crash was: addresses in the library, by its place in memory
+          $base = @($r | Select-String "the library is at 0x([0-9a-f]+)" | ForEach-Object { [Convert]::ToInt64($_.Matches[0].Groups[1].Value, 16) })[0]
+          if ($bad -and $base) {
+            $size = (Get-Item $lib).Length * 2
+            $named = $r | Select-String -AllMatches "0x([0-9a-f]{9,16})\b" | ForEach-Object { $_.Matches } | ForEach-Object { try { [Convert]::ToInt64($_.Groups[1].Value, 16) - $base } catch { -1 } } |
+              Where-Object { $_ -gt 0 -and $_ -lt $size } | Select-Object -Unique -First 24 |
+              ForEach-Object { ("+0x{0:x} " -f $_) + ((& "C:\Program Files\LLVM\bin\llvm-symbolizer.exe" --obj=$lib --relative-address ("0x{0:x}" -f $_) | Where-Object { $_ }) -join " ; ") }
+            "::error::" + ($named -join " || ")
           }
           $bad | Select-Object -First 9 | ForEach-Object { "::error::$_" }
           if ($bad) { exit 1 }

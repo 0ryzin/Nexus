@@ -26,9 +26,17 @@ def logs(d):
         for f in files:
             if f.endswith(".log"): out += "".join(open(os.path.join(r, f), errors="replace").readlines()[-40:])
     return out
+where = 0 # the engine library in memory (Windows: one place for all programs that have the same file open)
+def place():
+    global where
+    if os.name != "nt": return
+    import ctypes, glob
+    for f in glob.glob(D + "/**/nexus_engine.dll", recursive=True):
+        try: where = where or ctypes.WinDLL(os.path.abspath(f))._handle
+        except OSError as e: print("(the library:", e, ")")
 def ended(e): # NEXUS went away in the middle: where, for a report that is read far from here
     time.sleep(3)
-    print(f"FAIL {type(e).__name__} at line {e.__traceback__.tb_lineno if e.__traceback__ else 0}; NEXUS's exit code {proc.poll()}")
+    print(f"FAIL {type(e).__name__} at line {e.__traceback__.tb_lineno if e.__traceback__ else 0}; NEXUS's exit code {proc.poll()}; the library is at {where:#x}")
     import glob
     for f in glob.glob(D + "/**/crash*.txt", recursive=True) + glob.glob(D + "/**/crash*.log", recursive=True) + [D + "/stderr.txt"]:
         if not os.path.isfile(f): continue
@@ -67,6 +75,7 @@ async def main():
         games = H.api("/api/games")["games"]
         key = next(g["key"] for g in games if "Colour" in g["title"] and g["kind"] != "update")
         profile = H.api("/api/profiles")[0]["id"]
+        place()
         H.api("/api/launch", {"key": key, "profileId": profile, "force": True}, timeout=60)
         if SHOTS: await asyncio.sleep(0.25); shot("native-loading")
         ok = await until(lambda: look() == BLUE, 40)
