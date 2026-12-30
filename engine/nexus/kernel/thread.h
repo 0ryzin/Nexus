@@ -63,6 +63,7 @@ public:
     u64 quiet_ticks = 0;       // processor time since its last call of the kernel
     u8 quiet_told = 0;         // how often a long time without a call has been looked at
     bool tell_steps = false;   // once the steps are noted
+    u64 yielding = 0;        // since when it does nothing but yield (ticks; 0: it does not)
     u64 turn_ticks = 0;      // how long it ran since it last let others go first (core_threads)
     u64 cpu_cycles = 0;      // executed so far (GetInfo ThreadTickCount)
     u64 enqueue_seq = 0;     // FIFO order within a priority level

@@ -75,11 +75,12 @@ bool GraphicsState::Read(const std::vector<u32>& w) {
 }
 
 Pipelines::~Pipelines() {
-    { std::lock_guard<std::mutex> l(m_); stop_ = true; jobs_.clear(); }
+    { std::lock_guard<std::mutex> l(m_); stop_ = true; jobs_.clear(); urgent_.clear(); }
     work_.notify_all();
     for (std::thread& t : threads_) t.join();
     for (auto& [k, j] : pending_) Destroy(j->made);
     for (Better& b : better_) Destroy(b.job->made);
+    for (const auto& j : not_used_) Destroy(j->made);
     for (Pipeline& p : replaced_) Destroy(p);
     for (auto& [k, p] : graphics_) Destroy(p);
     for (auto& [k, p] : compute_) Destroy(p);
@@ -293,23 +294,45 @@ void Pipelines::Note(const GraphicsState* s, const std::vector<ShaderPtr>& shade
     list->Add(std::move(r));
 }
 
-void Pipelines::Help() {
-    AfterTheGame();
+void Pipelines::Help(bool urgent) {
+    if (!urgent) AfterTheGame(); // (somebody waits for the other)
+    std::deque<std::shared_ptr<Job>>& from = urgent ? urgent_ : jobs_;
     std::unique_lock<std::mutex> l(m_);
     for (;;) {
-        work_.wait(l, [&] { return stop_ || !jobs_.empty(); });
+        work_.wait(l, [&] { return stop_ || !from.empty(); });
         if (stop_) return;
-        const std::shared_ptr<Job> j = std::move(jobs_.front());
-        jobs_.pop_front();
+        const std::shared_ptr<Job> j = std::move(from.front());
+        from.pop_front();
         l.unlock();
         Pipeline p;
-        std::string why = Make(j->compute ? nullptr : &j->state, j->shaders, j->pass, p);
+        std::string why = Make(j->compute ? nullptr : &j->state, j->shaders, j->pass, p, j->quick);
         l.lock();
         j->made = p;
         j->why = std::move(why);
         j->done = true;
         finished_.notify_all();
     }
+}
+std::shared_ptr<Pipelines::Job> Pipelines::Quick(const std::shared_ptr<Job>& good) {
+    auto q = std::make_shared<Job>();
+    q->compute = good->compute;
+    q->state = good->state;
+    q->shaders = good->shaders;
+    q->pass = good->pass;
+    q->quick = true;
+    const auto since = clock::now();
+    std::unique_lock<std::mutex> l(m_);
+    urgent_.push_back(q);
+    work_.notify_all();
+    finished_.wait(l, [&] { return good->done || (q->done && q->why.empty()); });
+    if (good->done) {
+        if (const auto at = std::find(urgent_.begin(), urgent_.end(), q); at != urgent_.end()) urgent_.erase(at);
+        else not_used_.push_back(q);
+        return nullptr;
+    }
+    ++quick_;
+    quick_ns_ += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - since).count());
+    return q;
 }
 // A finished one goes to the others.
 const Pipeline* Pipelines::Take(std::map<std::vector<u32>, std::shared_ptr<Job>>::iterator at, std::string& why) {
@@ -326,7 +349,7 @@ const Pipeline* Pipelines::Take(std::map<std::vector<u32>, std::shared_ptr<Job>>
 void Pipelines::StartHelpers() {
     if (!threads_.empty()) return;
     const unsigned n = helpers ? helpers : std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
-    for (unsigned k = 0; k < n; ++k) threads_.emplace_back([this] { Help(); });
+    for (unsigned k = 0; k <= n; ++k) threads_.emplace_back([this, k] { Help(!k); });
 }
 void Pipelines::TakeBetter() {
     if (better_.empty() || ++looked_ % 32) return;
@@ -357,7 +380,7 @@ const Pipeline* Pipelines::Graphics(const GraphicsState& s, const std::vector<Sh
             job = pending_.emplace(key, j).first;
             std::unique_lock<std::mutex> l(m_);
             jobs_.push_back(j);
-            work_.notify_one();
+            work_.notify_all();
             finished_.wait_for(l, std::chrono::milliseconds(later ? 1 : moment_ms), [&] { return j->done; }); // (from the driver's cache it is there at once)
             l.unlock();
             Made(from);
@@ -375,22 +398,14 @@ const Pipeline* Pipelines::Graphics(const GraphicsState& s, const std::vector<Sh
                 if (!j.done && later) { *later = true; return nullptr; }
                 if (!j.done) { // a draw that cannot do without: its turn comes first, and until it is there one without optimisation does
                     if (const auto q = std::find(jobs_.begin(), jobs_.end(), job->second); q != jobs_.end()) { auto me = std::move(*q); jobs_.erase(q); jobs_.push_front(std::move(me)); }
+                    const std::shared_ptr<Job> mine = job->second;
                     l.unlock();
-                    Pipeline p;
-                    const auto since = clock::now();
-                    const std::string no = Make(&s, shaders, j.pass, p, true);
-                    const u64 took = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - since).count());
-                    l.lock();
-                    if (!no.empty()) finished_.wait(l, [&] { return j.done; }); // (then this says why)
+                    const std::shared_ptr<Job> quick = Quick(mine);
                     Made(from, false);
-                    if (no.empty()) {
-                        ++quick_;
-                        quick_ns_ += took;
-                        const std::shared_ptr<Job> mine = job->second;
-                        l.unlock();
+                    if (quick) {
                         pending_.erase(job);
                         keep_.insert(keep_.end(), shaders.begin(), shaders.end());
-                        Pipeline* const at = &graphics_.emplace(key, p).first->second;
+                        Pipeline* const at = &graphics_.emplace(key, quick->made).first->second;
                         Note(&s, shaders);
                         better_.push_back({at, mine});
                         last_key_ = std::move(key);
@@ -428,17 +443,15 @@ const Pipeline* Pipelines::Compute(const ShaderPtr& sh, std::string& why) {
             j->shaders = {sh};
             std::unique_lock<std::mutex> l(m_);
             jobs_.push_front(j);
-            work_.notify_one();
+            work_.notify_all();
             good = finished_.wait_for(l, std::chrono::milliseconds(moment_ms), [&] { return j->done; });
             if (good) { p = j->made; why = j->why; }
         } else why = Make(nullptr, {sh}, VK_NULL_HANDLE, p);
-        if (good && !why.empty()) return nullptr;
         if (!good) {
-            const auto since = clock::now();
-            if (why = Make(nullptr, {sh}, VK_NULL_HANDLE, p, true); !why.empty()) return nullptr;
-            ++quick_;
-            quick_ns_ += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - since).count());
+            if (const std::shared_ptr<Job> q = Quick(j)) p = q->made;
+            else { good = true; std::lock_guard<std::mutex> l(m_); p = j->made; why = j->why; }
         }
+        if (good && !why.empty()) return nullptr;
         Made(from);
         keep_.push_back(sh);
         it = compute_.emplace(sh.get(), p).first;

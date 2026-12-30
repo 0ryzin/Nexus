@@ -313,10 +313,20 @@ void Kernel::CoreMain(u32 index, u64 max_instructions) {
         if (e.event == GuestEvent::Svc && e.halt.imm == 0x0B && t->state == ThreadState::Runnable) {
             // SleepThread that only yields: the thread waits for something another core does. That core may be waiting
             // for this lock, or for a host processor (where every core has its own, only for the lock).
+            // One that does nothing else for milliseconds (Ocarina of Time has such a thread, of the lowest priority) lets the host's
+            // processor go in between, as an idle core does: it took all of one, and the lock 40,000 times a second.
+            const u64 now = Ticks();
+            if (!t->yielding || ran > 1'920) t->yielding = now; // (100 us of work: it is not only waiting)
+            const u64 deadline = next_deadline_;
+            const bool long_since = now - t->yielding > 38'400 && now < deadline; // 2 ms
+            if (long_since) { core.sleep.Reset(); core.reschedule = false; }
             Leave();
-            if (HostHasRoom()) for (int i = 0; i < 50; ++i) Pause();
+            if (long_since) { if (!any_posts_.load(std::memory_order_relaxed) && !core.reschedule) core.sleep.Sleep(std::min<u64>((deadline - now) * 625 / 12 + 1, 100'000)); }
+            else if (HostHasRoom()) for (int i = 0; i < 50; ++i) Pause();
             else std::this_thread::yield();
             Enter();
+        } else {
+            t->yielding = 0;
         }
     }
     core.idle = false;

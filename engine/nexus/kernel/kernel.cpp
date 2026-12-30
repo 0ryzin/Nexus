@@ -95,7 +95,7 @@ struct Kernel::Readers {
 void Kernel::ReadSlowly(Process& p, Thread& t, SlowRead r) {
     if (!readers_) {
         readers_ = std::make_shared<Readers>();
-        for (int k = 0; k < 4; ++k) readers_->threads.emplace_back([q = readers_.get()] { q->Main(); });
+        for (unsigned k = 0; k < std::clamp(std::thread::hardware_concurrency() / 2, 4u, 8u); ++k) readers_->threads.emplace_back([q = readers_.get()] { q->Main(); });
         AtShutdown([q = readers_] {
             { std::lock_guard<std::mutex> l(q->m); q->stop = true; q->jobs.clear(); }
             q->any.notify_all();
@@ -104,34 +104,56 @@ void Kernel::ReadSlowly(Process& p, Thread& t, SlowRead r) {
     }
     Block(t, WaitKind::Data, -1);
     ++host_work;
-    const auto from = std::chrono::steady_clock::now();
-    // The pieces go into the client's memory under the lock, as everything that programs and the GPU watch.
-    std::function<void()> job = [this, q = readers_.get(), from, r = std::move(r), thread = std::static_pointer_cast<Thread>(t.shared_from_this()), process = std::static_pointer_cast<Process>(p.shared_from_this())] {
-        constexpr u64 kPiece = 1u << 20;
-        const auto lives = [thread, process] { return process->state == ProcessState::Running && thread->state == ThreadState::Waiting && thread->wait.kind == WaitKind::Data; };
-        const auto failed = [this, lives, process](const std::string& why) { Post([this, lives, process, why] { if (lives()) StopProcess(*process, why); --host_work; }); };
-        for (u64 at = 0; at < r.size && !q->stop; at += kPiece) {
-            auto piece = std::make_shared<std::vector<u8>>(static_cast<size_t>(std::min(kPiece, r.size - at)));
-            if (!r.read(at, piece->data(), piece->size())) return failed(r.what);
-            const bool last = at + piece->size() == r.size;
-            Post([this, lives, process, thread, piece, last, from, size = r.size, to = r.address + at, what = r.what] {
-                if (lives()) {
-                    if (process->memory->Write(to, piece->data(), piece->size()) != MemFault::None) StopProcess(*process, what + ": the program's buffer is not writable");
-                    else if (last) {
-                        const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
-                        read_stats_.bytes += size;
-                        read_stats_.ns += ns;
-                        Work::Did(Work::Files, ns, size);
-                        read_stats_.worst_ns = std::max<u64>(read_stats_.worst_ns, ns);
-                        Wake(*thread, result::Success, -1, false); // (the reply is there already)
-                    }
-                }
-                if (last) --host_work;
+    // The pieces are read by as many threads as are free, and each writes its own into the client's memory, as programs and the GPU
+    // do. (That was done with the kernel's lock held, a mebibyte at a time.) Who writes the last one wakes the client.
+    struct Whole {
+        SlowRead r;
+        std::shared_ptr<Thread> thread;
+        std::shared_ptr<Process> process;
+        std::chrono::steady_clock::time_point from;
+        std::atomic<u64> next{0}, left{0};
+        std::mutex m;
+        std::string failed;
+    };
+    constexpr u64 kPiece = 1u << 20;
+    const auto w = std::make_shared<Whole>();
+    w->r = std::move(r);
+    w->thread = std::static_pointer_cast<Thread>(t.shared_from_this());
+    w->process = std::static_pointer_cast<Process>(p.shared_from_this());
+    w->from = std::chrono::steady_clock::now();
+    const u64 pieces = (w->r.size + kPiece - 1) / kPiece;
+    w->left = pieces;
+    const std::function<void()> job = [this, q = readers_.get(), w, pieces, kPiece] {
+        std::vector<u8> piece;
+        for (u64 k; (k = w->next.fetch_add(1)) < pieces;) {
+            const u64 at = k * kPiece, n = std::min(kPiece, w->r.size - at);
+            std::string why;
+            { std::lock_guard<std::mutex> l(w->m); why = w->failed; }
+            if (why.empty() && !q->stop) {
+                piece.resize(static_cast<size_t>(n));
+                if (!w->r.read(at, piece.data(), piece.size())) why = w->r.what;
+                else if (w->process->memory->Write(w->r.address + at, piece.data(), piece.size()) != MemFault::None) why = w->r.what + ": the program's buffer is not writable";
+                if (!why.empty()) { std::lock_guard<std::mutex> l(w->m); w->failed = why; }
+            }
+            if (w->left.fetch_sub(1) != 1) continue;
+            Post([this, w] {
+                --host_work;
+                if (w->process->state != ProcessState::Running || w->thread->state != ThreadState::Waiting || w->thread->wait.kind != WaitKind::Data) return;
+                std::string why_not;
+                { std::lock_guard<std::mutex> l(w->m); why_not = w->failed; }
+                if (!why_not.empty()) { StopProcess(*w->process, why_not); return; }
+                const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - w->from).count());
+                read_stats_.bytes += w->r.size;
+                read_stats_.ns += ns;
+                Work::Did(Work::Files, ns, w->r.size);
+                read_stats_.worst_ns = std::max<u64>(read_stats_.worst_ns, ns);
+                Wake(*w->thread, result::Success, -1, false); // (the reply is there already)
             });
         }
     };
-    { std::lock_guard<std::mutex> l(readers_->m); readers_->jobs.push_back(std::move(job)); }
-    readers_->any.notify_one();
+    const size_t helpers = static_cast<size_t>(std::min<u64>(pieces, readers_->threads.size()));
+    { std::lock_guard<std::mutex> l(readers_->m); for (size_t k = 0; k < helpers; ++k) readers_->jobs.push_back(job); }
+    if (helpers > 1) readers_->any.notify_all(); else readers_->any.notify_one();
 }
 
 u64 Kernel::NextRandom() { // xorshift64*: deterministic for a given seed

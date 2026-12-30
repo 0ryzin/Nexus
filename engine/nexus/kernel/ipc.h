@@ -47,7 +47,7 @@ enum class HandlerStatus : u8 {
 // Data that a reply brings and that takes a while to get (the game's files: disk, decryption, unpacking). With a host
 // thread per core it is fetched outside of the kernel's lock, while the thread that asked waits and all others go on.
 struct SlowRead {
-    std::function<bool(u64 at, void* to, size_t n)> read; // by another thread, one piece after the other
+    std::function<bool(u64 at, void* to, size_t n)> read; // by other threads, several pieces at a time
     u64 address = 0, size = 0; // where it goes in the client's memory
     std::string what;          // for the message if it fails
 };

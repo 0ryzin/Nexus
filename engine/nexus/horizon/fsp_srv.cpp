@@ -125,7 +125,9 @@ public:
                 return kOk;
             }
             std::vector<u8> buf(static_cast<size_t>(n));
-            if (n && !f_->Read(static_cast<u64>(off), buf.data(), buf.size())) return c.Gap("host read failed on " + path_);
+            bool read = true; // (without the kernel's lock, which every core needs: the disk can take its time)
+            if (n) c.kernel.Outside(c.client_thread, [&, f = f_] { read = f->Read(static_cast<u64>(off), buf.data(), buf.size()); });
+            if (!read) return c.Gap("host read failed on " + path_);
             size_t written = 0;
             if (n && !c.WriteOutBuffer(0, buf.data(), buf.size(), &written)) return c.Gap("IFile::Read: output buffer not writable");
             c.Out<u64>(n);
@@ -192,7 +194,9 @@ public:
             if (static_cast<u64>(off) > s_->Size()) { c.result = R::OutOfRange; return kOk; }
             if (c.request.b.empty()) return c.Gap("IFile::Read without an output buffer");
             std::vector<u8> buf(static_cast<size_t>(std::min<u64>({size, s_->Size() - static_cast<u64>(off), c.request.b[0].size})));
-            if (!buf.empty() && !s_->Read(static_cast<u64>(off), buf.data(), buf.size())) return c.Gap("IFile::Read: the program's file is unreadable");
+            bool read = true;
+            if (!buf.empty()) c.kernel.Outside(c.client_thread, [&, s = s_] { read = s->Read(static_cast<u64>(off), buf.data(), buf.size()); });
+            if (!read) return c.Gap("IFile::Read: the program's file is unreadable");
             if (!buf.empty() && !c.WriteOutBuffer(0, buf.data(), buf.size(), nullptr)) return c.Gap("IFile::Read: output buffer not writable");
             c.Out<u64>(buf.size());
             return kOk;
@@ -388,7 +392,9 @@ public:
                 return kOk;
             }
             std::vector<u8> buf(static_cast<size_t>(size));
-            if (size && !s_->Read(static_cast<u64>(off), buf.data(), buf.size())) return c.Gap("IStorage::Read: content unreadable (decryption or I/O)");
+            bool read = true; // (without the kernel's lock: a storage that says it is ready can still wait for the disk. Ocarina of Time's small reads held every core up for 7.6 s in two minutes.)
+            if (size) c.kernel.Outside(c.client_thread, [&, s = s_] { read = s->Read(static_cast<u64>(off), buf.data(), buf.size()); });
+            if (!read) return c.Gap("IStorage::Read: content unreadable (decryption or I/O)");
             size_t written = 0;
             if (size && !c.WriteOutBuffer(0, buf.data(), buf.size(), &written)) return c.Gap("IStorage::Read: output buffer not writable");
             return kOk;

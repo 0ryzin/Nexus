@@ -110,8 +110,13 @@ public:
 
 private:
     // One that other threads make. Only the renderer's thread touches the maps; helpers take jobs and mark them done.
-    struct Job { bool compute = false; GraphicsState state; std::vector<ShaderPtr> shaders; VkRenderPass pass = VK_NULL_HANDLE; Pipeline made; std::string why; bool done = false; };
-    void Help();
+    struct Job { bool compute = false; GraphicsState state; std::vector<ShaderPtr> shaders; VkRenderPass pass = VK_NULL_HANDLE; Pipeline made; std::string why; bool done = false, quick = false; };
+    void Help(bool urgent);
+    // The good one that is being made, or one without optimisation, whichever is there first (the renderer's thread waits): null when
+    // it is the good one, or neither can be made. It has a thread of its own: the others can be busy for seconds.
+    std::shared_ptr<Job> Quick(const std::shared_ptr<Job>& good);
+    std::deque<std::shared_ptr<Job>> urgent_;    // under m_
+    std::vector<std::shared_ptr<Job>> not_used_; // those that came too late
     void StartHelpers();
     // What cannot be left out and is not there within a moment is made without optimisation by the renderer's thread, while a helper
     // makes the good one, which then takes its place.
