@@ -741,7 +741,7 @@ Its film: 11.7 ms a picture, 4.4 of them decoding; 1,087 of 1,094 came late with
 | AV1, a 1080p picture of a film of 6 Mbit/s: instructions (callgrind) | 167 million | 119 million |
 | ... time with one thread, the least of 7 runs: 6 Mbit/s, 10 Mbit/s, 37 Mbit/s | 15.9, 14.7, 22.4 ms | 12.7, 13.5, 17.5 ms |
 | ... libdav1d (ffmpeg, one thread) in the same hour | | 7.8, 8.2, 11.7 ms |
-| A small object made and dropped, 6 threads' worth of sizes (`test_small_memory`, Linux) | 8 to 12 ns | 6 to 7 ns |
+| A small object made and dropped, the Windows build under Wine (`test_small_memory`; not Windows itself) | 52 ns | 6 ns |
 
 NEXUS's AV1 decoder needs about 1.6 times the processor time of dav1d (which uses AVX-512 on that machine). What any of it is worth in a game is not known yet.
 

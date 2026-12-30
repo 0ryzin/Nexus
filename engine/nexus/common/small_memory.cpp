@@ -80,13 +80,49 @@ char* Part(std::size_t kind) { // 64 KiB more, or null
     return p;
 }
 
-struct Mine { Free* first[kKinds]; unsigned count[kKinds]; bool watched; };
-thread_local Mine mine;
+struct Mine { Free* first[kKinds]; unsigned count[kKinds]; Mine* next; };
 struct AtEnd { ~AtEnd(); void Here() {} };
 thread_local AtEnd at_end;
+Mine* left = nullptr; // of threads that ended (region_lock)
+Mine* New() {
+    { const std::lock_guard<std::mutex> g(region_lock); if (Mine* const m = left) { left = m->next; m->next = nullptr; return m; } }
+    void* const p = std::calloc(1, sizeof(Mine));
+    if (!p) std::abort();
+    return static_cast<Mine*>(p);
+}
+#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+// Where a thread's own are: in a slot of its block, as in common/thread_block.h (a thread_local is a library call here, half of the time).
+unsigned slot = 0;
+constexpr unsigned kMore = 0x10000;
+inline Mine* At(unsigned at) {
+    if (at < kMore) [[likely]] { Mine* p; __asm__("movq %%gs:(%1), %0" : "=r"(p) : "r"(static_cast<unsigned long long>(at))); return p; }
+    Mine** table;
+    __asm__("movq %%gs:0x1780, %0" : "=r"(table));
+    return table ? table[at - kMore] : nullptr;
+}
+DWORD Index() { static const DWORD index = TlsAlloc(); return index; }
+[[gnu::noinline]] Mine& Slow() {
+    const DWORD index = Index();
+    if (index == TLS_OUT_OF_INDEXES) std::abort(); // (1,088 are there)
+    Mine* m = static_cast<Mine*>(TlsGetValue(index));
+    if (!m) { m = New(); TlsSetValue(index, m); at_end.Here(); }
+    const unsigned at = index < 64 ? 0x1480u + 8 * index : kMore + index - 64;
+    if (At(at) == m) __atomic_store_n(&slot, at, __ATOMIC_RELEASE);
+    return *m;
+}
+inline Mine& My() {
+    if (const unsigned at = slot) [[likely]] if (Mine* const m = At(at)) [[likely]] return *m;
+    return Slow();
+}
+void Gone() { TlsSetValue(Index(), nullptr); }
+#else
+thread_local Mine* mine = nullptr;
+[[gnu::noinline]] Mine& Slow() { mine = New(); at_end.Here(); return *mine; }
+inline Mine& My() { return mine ? *mine : Slow(); }
+void Gone() { mine = nullptr; }
+#endif
 
-Free* Take(std::size_t kind) { // several from the others: one to use, the rest are mine
-    if (!mine.watched) { mine.watched = true; at_end.Here(); }
+Free* Take(Mine& mine, std::size_t kind) { // several from the others: one to use, the rest are mine
     Kind& k = kinds[kind];
     const std::size_t size = (kind + 1) * kUnit;
     const unsigned n = Several(kind);
@@ -110,7 +146,7 @@ Free* Take(std::size_t kind) { // several from the others: one to use, the rest 
     mine.count[kind] = got;
     return f;
 }
-void Give(std::size_t kind) { // several of mine to the others
+void Give(Mine& mine, std::size_t kind) { // several of mine to the others
     Free* const f = mine.first[kind];
     Free* last = f;
     const unsigned n = Several(kind);
@@ -123,7 +159,14 @@ void Give(std::size_t kind) { // several of mine to the others
     f->list = k.lists;
     k.lists = f;
 }
-AtEnd::~AtEnd() { for (std::size_t k = 0; k < kKinds; ++k) while (mine.count[k] >= Several(k)) Give(k); } // (fewer stay with nobody)
+AtEnd::~AtEnd() { // what the thread kept goes to the next thread that begins (and what it still drops from here on to one of its own again)
+    Mine& m = My();
+    for (std::size_t k = 0; k < kKinds; ++k) while (m.count[k] >= Several(k)) Give(m, k);
+    Gone();
+    const std::lock_guard<std::mutex> g(region_lock);
+    m.next = left;
+    left = &m;
+}
 
 void* System(std::size_t n) {
     for (;;) {
@@ -141,8 +184,9 @@ std::size_t SmallMemory() { const std::lock_guard<std::mutex> g(region_lock); re
 void* operator new(std::size_t n) {
     if (n > kLargest) return System(n);
     const std::size_t kind = n ? (n - 1) / kUnit : 0;
-    if (Free* const f = mine.first[kind]) { mine.first[kind] = f->next; --mine.count[kind]; return f; }
-    if (Free* const f = Take(kind)) return f;
+    Mine& mine = My();
+    if (Free* const f = mine.first[kind]) [[likely]] { mine.first[kind] = f->next; --mine.count[kind]; return f; }
+    if (Free* const f = Take(mine, kind)) return f;
     return System(n);
 }
 void operator delete(void* p) noexcept {
@@ -151,10 +195,11 @@ void operator delete(void* p) noexcept {
     const std::size_t at = static_cast<std::size_t>(static_cast<char*>(p) - base);
     if (!base || at >= kRegion) { std::free(p); return; }
     const std::size_t kind = kind_of[at / kPart];
+    Mine& mine = My();
     Free* const f = static_cast<Free*>(p);
     f->next = mine.first[kind];
     mine.first[kind] = f;
-    if (++mine.count[kind] >= 2 * Several(kind)) Give(kind);
+    if (++mine.count[kind] >= 2 * Several(kind)) Give(mine, kind);
 }
 void operator delete(void* p, std::size_t) noexcept { operator delete(p); }
 
