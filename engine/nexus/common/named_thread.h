@@ -25,6 +25,13 @@ inline void AfterTheGame() {
 #endif
 }
 
+// The calling thread seldom runs, and must when everything else is stuck.
+inline void BeforeTheGame() {
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#endif
+}
+
 class NamedThread { // on the thread itself, for as long as it runs
 public:
     explicit NamedThread(std::string name) : name_(std::move(name)) {

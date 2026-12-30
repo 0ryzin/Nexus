@@ -19,12 +19,6 @@
 #include <fstream>
 #include <map>
 
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#endif
-
 #include "audio/core.h"
 #include "common/host_stats.h"
 #include "common/png.h"
@@ -38,6 +32,7 @@
 #include "gpu/vk/renderer.h"
 #include "host/window.h"
 #include "runtime/runtime.h"
+#include "common/named_thread.h" // (last: it brings windows.h along, which has names of ours for its own)
 
 #ifndef NEXUS_ENGINE_COMMIT
 #define NEXUS_ENGINE_COMMIT "unknown"
@@ -184,9 +179,7 @@ void Session::Start() { thread_ = std::thread([this] {
     pads_.reset();
 }); }
 Session::MemoryGuard::MemoryGuard(Session& s) : session(s), t([this] {
-#ifdef _WIN32
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-#endif
+    BeforeTheGame();
     constexpr auto kEach = std::chrono::milliseconds(250);
     constexpr double kLong = 5; // seconds: a large file that is read, or another program that starts, is no reason
     double low = 0;
