@@ -277,6 +277,10 @@ public:
     }
     // The dirty colour surface with one of whose layers a surface of the 2D engine coincides, or null.
     CachedSurface* FindDirty(const AddressSpace& as, const BlitSurface& b, u32& layer) const;
+    // The dirty colour surface that a block-linear side of the copy engine's lies in, or null; `slice`: the layer of its image, or its slice.
+    CachedSurface* FindDirty(const AddressSpace& as, const RectSide& r, u32 row_bytes, u32 rows, u32& slice) const;
+    // The depth surface that the 2D engine's surface is, dirty or not, or null.
+    CachedSurface* FindDepth(const AddressSpace& as, const BlitSurface& b) const;
     bool Latest(const AddressSpace& as, BlitSurface& b, u64 other_than) const; // Renderer::LatestPicture
     // The picture at `address` gets new texels, all of them, from the processor: what is only in its image is not needed any more.
     void Overwritten(const AddressSpace& as, u64 address, u64 row_bytes, u32 rows);

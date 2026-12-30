@@ -668,6 +668,34 @@ CachedSurface* SurfaceCache::FindDirty(const AddressSpace& as, const BlitSurface
     return nullptr;
 }
 
+CachedSurface* SurfaceCache::FindDirty(const AddressSpace& as, const RectSide& r, u32 row_bytes, u32 rows, u32& slice) const {
+    if (r.pitch) return nullptr;
+    for (CachedSurface* s : dirty_) {
+        const ColorSurface& c = s->color;
+        if (s->raw || s->is_depth || s->as_id != as.id() || c.pitch || !c.bpp || s->cell.samples() != 1 || r.address < s->address) continue;
+        if (c.bl.blocks_x() != r.bl.blocks_x() || c.bl.block_height_log2 != r.bl.block_height_log2 || c.bl.block_depth_log2 != r.bl.block_depth_log2) continue;
+        const u64 off = r.address - s->address;
+        if (s->layers.volume) {
+            if (off || r.z < s->layers.first_slice || r.z - s->layers.first_slice >= s->layers.count || r.bl.blocks_y() != c.bl.blocks_y()) continue;
+            slice = r.z - s->layers.first_slice;
+        } else {
+            if (r.z || (off && (!s->layers.stride || off % s->layers.stride || off / s->layers.stride >= s->layers.count))) continue;
+            slice = off ? static_cast<u32>(off / s->layers.stride) : 0;
+        }
+        if (r.x % c.bpp || row_bytes % c.bpp || (u64{r.x} + row_bytes) / c.bpp > c.width || u64{r.y} + rows > c.height) continue;
+        return s;
+    }
+    return nullptr;
+}
+
+CachedSurface* SurfaceCache::FindDepth(const AddressSpace& as, const BlitSurface& b) const {
+    CachedSurface* found = nullptr;
+    if (!b.pitch) for (const auto& [key, s] : surfaces_)
+        if (s->is_depth && s->address == b.address && s->as_id == as.id() && s->layers.count == 1 && s->cell.samples() == 1 && s->depth.bpp == b.bpp && s->width == b.width && s->height == b.height &&
+            s->depth.bl.block_height_log2 == b.bl.block_height_log2 && s->depth.bl.block_depth_log2 == b.bl.block_depth_log2 && (!found || s->written_at > found->written_at)) found = s.get();
+    return found;
+}
+
 bool SurfaceCache::Latest(const AddressSpace& as, BlitSurface& b, u64 other_than) const {
     const CachedSurface* best = nullptr;
     for (const auto& [key, s] : surfaces_) {

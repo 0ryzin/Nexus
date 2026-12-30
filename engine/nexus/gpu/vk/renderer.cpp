@@ -6,6 +6,7 @@
 // by either: that for a pitch-layout colour target SET_COLOR_TARGET_WIDTH holds the pitch in bytes
 // (NEXUS assumes it; docs/stage2/RENDERER.md lists it among the unconfirmed semantics).
 #include "gpu/vk/renderer.h"
+#include "gpu/surface_copy.h"
 #include "gpu/vk/table_run.h"
 #include "gpu/vk/disk_cache.h"
 #include "gpu/vk/presenter.h"
@@ -2295,6 +2296,149 @@ std::string VulkanRenderer::Clear(const ClearCall& c, AddressSpace& as) {
 
 // A 2D engine copy whose source is a render target that is newer than guest memory. The destination becomes a
 // surface like a render target.
+namespace {
+// Images moved to a layout for a copy, and back.
+void ForCopy(const Functions& f, VkCommandBuffer cmd, const CachedSurface& s, VkImageLayout to, VkAccessFlags access, bool back) {
+    VkImageMemoryBarrier m{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    m.srcAccessMask = back ? access : SurfaceAccess(s);
+    m.dstAccessMask = back ? SurfaceAccess(s) : access;
+    m.oldLayout = back ? to : SurfaceLayout(s);
+    m.newLayout = back ? SurfaceLayout(s) : to;
+    m.srcQueueFamilyIndex = m.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    m.image = s.image;
+    m.subresourceRange = {s.aspect, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+    f.vkCmdPipelineBarrier(cmd, back ? VkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT) : SurfaceStages(s), back ? SurfaceStages(s) : VkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT), 0, 0, nullptr, 0, nullptr, 1, &m);
+}
+} // namespace
+
+// Games keep a copy of their depth target to read it while they draw to it. Through their memory it cost Ocarina of Time 16 ms in each picture.
+bool VulkanRenderer::CopyDepth(const BlitCall& b, AddressSpace& as, std::string& why) {
+    if (b.src.format != b.dst.format || b.src.bpp != b.dst.bpp) return false;
+    CachedSurface* const src = surfaces_.FindDepth(as, b.src);
+    CachedSurface* const dst = src && src->dirty ? surfaces_.FindDepth(as, b.dst) : nullptr;
+    if (!dst || dst == src || src->format != dst->format || src->depth.nv_format != dst->depth.nv_format || !src->place || !dst->place || src->place.Overlaps(dst->place)) return false;
+    const i32 w = b.dst.x1 - b.dst.x0, h = b.dst.y1 - b.dst.y0;
+    if (b.src.x1 - b.src.x0 != w || b.src.y1 - b.src.y0 != h || w <= 0 || h <= 0 || b.src.x0 < 0 || b.src.y0 < 0 || static_cast<u32>(b.src.x1) > src->width || static_cast<u32>(b.src.y1) > src->height) return false;
+    const bool whole = !b.dst.x0 && !b.dst.y0 && static_cast<u32>(w) == dst->width && static_cast<u32>(h) == dst->height;
+    if (!whole && !dst->dirty) return false;
+    if (!dst->dirty) {
+        if (!surfaces_.OnlyMirrors(dst->place)) return false;
+        if (why = surfaces_.Supersede(as, dst->place); !why.empty()) return false; // what is newest there now goes first
+    }
+    const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
+        const Functions& f = dev_.fn();
+        const VkImageCopy r{{src->aspect, 0, 0, 1}, {b.src.x0, b.src.y0, 0}, {dst->aspect, 0, 0, 1}, {b.dst.x0, b.dst.y0, 0}, {static_cast<u32>(w), static_cast<u32>(h), 1}};
+        ForCopy(f, cmd, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, false);
+        ForCopy(f, cmd, *dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, false);
+        f.vkCmdCopyImage(cmd, src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+        ForCopy(f, cmd, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, true);
+        ForCopy(f, cmd, *dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, true);
+    }, why);
+    if (!ok) return false;
+    dst->shadow.clear();
+    dst->known = true;
+    surfaces_.MarkDirty(dst);
+    ++rect_copies_;
+    return true;
+}
+
+bool VulkanRenderer::CopyRect(const RectCopy& r, AddressSpace& as, std::string& why) {
+    if (!surfaces_.any_dirty() || !r.row_bytes || !r.rows) return false;
+    u32 from_slice = 0, to_slice = 0;
+    CachedSurface* const src = surfaces_.FindDirty(as, r.src, r.row_bytes, r.rows, from_slice);
+    CachedSurface* const dst = surfaces_.FindDirty(as, r.dst, r.row_bytes, r.rows, to_slice);
+    if ((!src && !dst) || (src && src == dst)) return false;
+    const auto offset = [](const CachedSurface& s, const RectSide& side, u32 slice) { return VkOffset3D{static_cast<i32>(side.x / s.color.bpp), static_cast<i32>(side.y), s.layers.volume ? static_cast<i32>(slice) : 0}; };
+    const auto layer = [](const CachedSurface& s, u32 slice) { return VkImageSubresourceLayers{VK_IMAGE_ASPECT_COLOR_BIT, 0, s.layers.volume ? 0 : slice, 1}; };
+    Attach(as);
+    if (src && !dst && !r.dst.pitch) { // to a picture that is in the game's memory: by the way of the 2D engine's copies
+        if (src->layers.volume || r.dst.z || r.dst.x % src->color.bpp) return false;
+        const u32 bpp = src->color.bpp;
+        BlitCall b;
+        const auto surface = [&](const RectSide& s, BlitSurface& o, u32 width, u32 height) {
+            o.format = src->color.nv_format; o.bpp = bpp; o.width = width; o.height = height; o.address = s.address; o.bl = s.bl; o.bl.width_bytes = width * bpp; o.bl.height = height; o.bl.depth = 1;
+            o.x0 = static_cast<i32>(s.x / bpp); o.x1 = static_cast<i32>((s.x + r.row_bytes) / bpp); o.y0 = static_cast<i32>(s.y); o.y1 = static_cast<i32>(s.y + r.rows);
+        };
+        if (r.dst.bl.width_bytes % bpp || r.dst.bl.block_depth_log2) return false;
+        surface(r.src, b.src, src->width, src->height);
+        surface(r.dst, b.dst, r.dst.bl.width_bytes / bpp, r.dst.bl.height);
+        return Blit(b, as, why);
+    }
+    dev_.BeginOperation();
+    view_.BeginOperation();
+    if (src && dst) {
+        if (src->color.bpp != dst->color.bpp || !src->place || !dst->place || src->place.Overlaps(dst->place)) return false;
+        const VkImageCopy c{layer(*src, from_slice), offset(*src, r.src, from_slice), layer(*dst, to_slice), offset(*dst, r.dst, to_slice), {r.row_bytes / dst->color.bpp, r.rows, 1}};
+        const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
+            const Functions& f = dev_.fn();
+            ForCopy(f, cmd, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, false);
+            ForCopy(f, cmd, *dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, false);
+            f.vkCmdCopyImage(cmd, src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+            ForCopy(f, cmd, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, true);
+            ForCopy(f, cmd, *dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, true);
+        }, why);
+        if (!ok) return false;
+    } else if (dst) { // new texels for a part of a picture (an atlas that is drawn to as well, for one): the rest of it stays where it is
+        const u32 bpp = dst->color.bpp;
+        VkBuffer from = VK_NULL_HANDLE;
+        VkDeviceSize at = 0;
+        u32 row = r.row_bytes;
+        read_in_place_.clear();
+        const u64 span = u64{r.src.pitch_bytes} * (r.rows - 1) + r.row_bytes;
+        if (r.src.pitch && r.src.pitch_bytes >= r.row_bytes && !(r.src.pitch_bytes % bpp) && ReadInPlace(as, r.src.address, span, from, at) && !(at % bpp) && !(at % 4)) row = r.src.pitch_bytes; // (programs made them)
+        else {
+            if (r.row_bytes == dst->width * bpp && r.rows == dst->height && dst->layers.count == 1) return false; // (all of it from the game's memory: that is the newest then, see Overwritten)
+            read_in_place_.clear();
+            Device::Buffer staging;
+            if (!dev_.Transient(u64{r.row_bytes} * r.rows, 16, staging, why)) return false;
+            u8* const to = static_cast<u8*>(staging.map);
+            bool ok = true;
+            if (!r.src.pitch) ok = ReadRect(as, r.src.address, r.src.bl, {r.src.x, r.src.y, r.src.z, r.row_bytes, r.rows}, to);
+            else if (r.src.pitch_bytes == r.row_bytes) ok = as.Read(r.src.address, to, u64{r.row_bytes} * r.rows);
+            else for (u32 y = 0; y < r.rows && ok; ++y) ok = as.Read(r.src.address + u64{y} * r.src.pitch_bytes, to + u64{y} * r.row_bytes, r.row_bytes);
+            if (!ok || !dst->dirty) return false; // (reading wrote it back: they share memory)
+            from = staging.buffer;
+            at = staging.offset;
+        }
+        const VkBufferImageCopy c{at, row / bpp, 0, layer(*dst, to_slice), offset(*dst, r.dst, to_slice), {r.row_bytes / bpp, r.rows, 1}};
+        const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
+            const Functions& f = dev_.fn();
+            ForCopy(f, cmd, *dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, false);
+            f.vkCmdCopyBufferToImage(cmd, from, dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+            ForCopy(f, cmd, *dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, true);
+        }, why);
+        if (!ok) return false;
+        for (const auto& p : read_in_place_) NoteInPlace(p, false);
+        if (!read_in_place_.empty()) batch_in_place_ = true;
+    } else { // a part of a picture into rows
+        const u32 bpp = src->color.bpp;
+        if (!view_.available() || !dev_.caps().direct_images || r.dst.pitch_bytes < r.row_bytes || r.dst.pitch_bytes % bpp) return false;
+        const u64 span = u64{r.dst.pitch_bytes} * (r.rows - 1) + r.row_bytes;
+        const AddressSpace::Place out = as.Resolve(r.dst.address, span);
+        if (!out || !src->place || src->place.Overlaps(out)) return false;
+        if (!surfaces_.FlushPlace(out, &as).empty() || !src->dirty) return false;
+        VkBuffer to = VK_NULL_HANDLE;
+        VkDeviceSize at = 0;
+        if (!view_.Reach(as, r.dst.address, span, to, at) || at % bpp || at % 4) return false;
+        const VkBufferImageCopy c{at, r.dst.pitch_bytes / bpp, 0, layer(*src, from_slice), offset(*src, r.src, from_slice), {r.row_bytes / bpp, r.rows, 1}};
+        const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
+            const Functions& f = dev_.fn();
+            ForCopy(f, cmd, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, false);
+            f.vkCmdCopyImageToBuffer(cmd, src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to, 1, &c);
+            ForCopy(f, cmd, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, true);
+            VkMemoryBarrier m{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            m.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            m.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &m, 0, nullptr, 0, nullptr);
+        }, why);
+        if (!ok) return false;
+        CopiedTo(as, r.dst.address, span, out);
+    }
+    if (dst) { dst->shadow.clear(); surfaces_.MarkDirty(dst); }
+    ++rect_copies_;
+    return true;
+}
+
 bool VulkanRenderer::Blit(const BlitCall& b, AddressSpace& as, std::string& why) {
     Attach(as);
     dev_.BeginOperation();
@@ -2302,6 +2446,8 @@ bool VulkanRenderer::Blit(const BlitCall& b, AddressSpace& as, std::string& why)
     u32 layer = 0;
     CachedSurface* src = surfaces_.FindDirty(as, b.src, layer);
     SurfaceSet loaded(dev_, surfaces_);
+    if (!src && CopyDepth(b, as, why)) return true;
+    if (!why.empty()) return false;
     if (!src) {
         if (!b.load) return false;
         ColorSurface s;
@@ -2464,11 +2610,17 @@ bool VulkanRenderer::CopyBytes(u64 from, u64 to, u64 size, AddressSpace& as) {
         f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &m, 0, nullptr, 0, nullptr);
     }, why);
     if (!ok) return false;
+    if (!newest) { if (!batch_in_place_) uses_.Clear(); batch_in_place_ = true; NoteInPlace(in, false); }
+    CopiedTo(as, to, size, out);
+    ++byte_copies_;
+    return true;
+}
+// The game's memory [to, to + size) gets new bytes from the copy just recorded.
+void VulkanRenderer::CopiedTo(AddressSpace& as, u64 to, u64 size, const AddressSpace::Place& out) {
     if (!batch_in_place_) uses_.Clear();
     batch_in_place_ = true;
     program_ = to; // (what the list of waits calls it)
     surfaces_.in_place.Add(out, false, true);
-    if (!newest) NoteInPlace(in, false);
     NoteInPlace(out, true);
     as.WrittenByDevice();
     std::vector<std::tuple<std::shared_ptr<GuestMemory>, u64, u64>> told;
@@ -2482,8 +2634,6 @@ bool VulkanRenderer::CopyBytes(u64 from, u64 to, u64 size, AddressSpace& as) {
     }
     dev_.Defer([told = std::move(told)] { for (const auto& [mem, addr, n] : told) mem->NotifyDeviceWrite(addr, n); });
     view_.BeginOperation();
-    ++byte_copies_;
-    return true;
 }
 
 // A compute launch: the program's constant buffers (the QMD's eight), its global memory and shared

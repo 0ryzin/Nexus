@@ -586,6 +586,77 @@ int main(int argc, char** argv) {
     // ---- clears, blending and depth ----
     constexpr u64 kDepth = kGpu + 0xF0000;
     auto read_px = [&](Rig& r) { std::vector<u8> px(kW * kH * 4); r.Get(kTarget, px.data(), px.size()); return px; };
+    { // 13b2: the copy engine and pictures that are newer on the graphics card: rows into a part of one, a part of one into rows, from one to
+      // another; and a depth target to another one through the 2D engine. On the device, and again through guest memory; the same results.
+        constexpr u64 kOther = kGpu + 0x40000, kRows = kGpu + 0x60000;
+        enum Kind { Into, From, Across, Fresh, Zeta };
+        struct T { const char* name; Kind kind; u32 sx, sy, dx, dy, w, h; };
+        const T tests[] = {{"rows into a part", Into, 0, 0, 8, 4, 24, 12}, {"rows over all of it", Into, 0, 0, 0, 0, kW, kH}, {"a part into rows", From, 4, 2, 0, 0, 32, 16}, {"all into rows", From, 0, 0, 0, 0, kW, kH},
+                           {"from one to another", Across, 4, 2, 16, 8, 20, 10}, {"to one in memory", Fresh, 4, 2, 16, 8, 20, 10}, {"a depth target", Zeta, 0, 0, 0, 0, kW, kH}};
+        for (const T& t : tests) {
+            std::vector<u8> got[2];
+            for (const bool device : {true, false}) {
+                Rig r(&renderer);
+                r.Setup(colours, 0.25f);
+                const std::vector<u8> fill(0x4000, 0x55);
+                for (const u64 at : {kTarget, kOther, kDepth}) r.Put(at, fill.data(), fill.size());
+                std::vector<u32> rows(kW * kH);
+                for (u32 i = 0; i < rows.size(); ++i) rows[i] = Pattern(i);
+                r.Put(kRows, rows.data(), rows.size() * 4);
+                const auto target = [&](u64 at) { r.Inc(0x121C, {1}); r.Inc(0x0800, {u32(at >> 32), u32(at), kW, kH, 0xD5, 1u << 4}); };
+                const auto look = [&] { // (through memory: nothing is newer on the card)
+                    CHECK(r.Submit(gap), "copies of pictures (%s): %s", t.name, gap.c_str());
+                    std::vector<u8> v(0x4000);
+                    for (const u64 at : {kTarget, kOther, kDepth, kDepth + 0x4000}) r.Get(at, v.data(), v.size());
+                };
+                const u64 before = renderer.rect_copies() + renderer.blits();
+                if (t.kind == Zeta) {
+                    r.Target(0xD5, true, kW * 4);
+                    r.Inc(0x12CC, {1}); r.Inc(0x12E8, {1}); r.Inc(0x130C, {0x207});           // depth test, writes, always
+                    r.Depth(0x0A, kDepth + 0x4000);
+                    r.Draw();                                                                 // (so that there is a target to copy to)
+                    r.Depth(0x0A, kDepth);
+                    r.Inc(0x0A08, {Fb(0.25f)});
+                    r.Draw();
+                    if (!device) look();
+                    r.ch.classes.insert(0x902D);
+                    r.IncSub(3, 0x000, {0x902D});
+                    const u64 to = kDepth + 0x4000;
+                    r.IncSub(3, 0x200, {0xE5, 0, 0, 1, 0, kW * 4, kW, kH, u32(to >> 32), u32(to)});
+                    r.IncSub(3, 0x230, {0xE5, 0, 0, 1});
+                    r.IncSub(3, 0x244, {kW * 4, kW, kH, u32(kDepth >> 32), u32(kDepth)});
+                    r.IncSub(3, 0x290, {0});
+                    r.IncSub(3, 0x2AC, {3});
+                    r.IncSub(3, 0x88C, {1});
+                    r.IncSub(3, 0x8B0, {0, 0, kW, kH, 0, 1, 0, 1, 1u << 31, 0, 1u << 31});
+                    r.IncSub(3, 0x8DC, {0});
+                } else {
+                    target(kOther); if (t.kind == Across) r.Draw();
+                    target(kTarget); r.Draw();
+                    if (!device) look();
+                    r.ch.classes.insert(0xB0B5);
+                    r.IncSub(4, 0x000, {0xB0B5});
+                    const auto side = [&](u32 regs, u32 x, u32 y) { r.IncSub(4, regs, {1u << 4 | 1u << 12, kW, kH, 1, 0, y << 16 | x}); };
+                    if (t.kind != Into) side(0x0728, t.sx * 4, t.sy);
+                    if (t.kind != From) side(0x070C, t.dx * 4, t.dy);
+                    r.IncSub(4, 0x0728, {1u << 4 | 1u << 12, kW * 4, kH, 1, 0});
+                    r.IncSub(4, 0x070C, {1u << 4 | 1u << 12, kW * 4, kH, 1, 0});
+                    const u64 from = t.kind == Into ? kRows : kTarget, to = t.kind == Into ? kTarget : t.kind == From ? kRows : kOther;
+                    r.IncSub(4, 0x0400, {u32(from >> 32), u32(from), u32(to >> 32), u32(to), kW * 4, kW * 4, t.w * 4, t.h});
+                    r.IncSub(4, 0x0300, {2u | 1u << 2 | 1u << 9 | (t.kind == Into) << 7 | (t.kind == From) << 8});
+                }
+                CHECK(r.Submit(gap), "copies of pictures (%s): %s", t.name, gap.c_str());
+                if (!(t.kind == From && std::getenv("NEXUS_TEST_BLOCKS"))) // (the rows can lie in two of the parts of memory then)
+                CHECK((renderer.rect_copies() + renderer.blits() != before) == (device && !(t.kind == Into && t.w == kW) && (t.kind != From || (dev->caps().direct_images && dev->caps().host_import)) && !Rig::Swapped()), "copies of pictures (%s): %s the device", t.name, device ? "on" : "not on");
+                if (t.kind == Into && t.w != kW) { target(kTarget); r.Inc(0x0FF4, {4u << 16, 4u << 16}); r.Draw(); } // (what is drawn afterwards is over it)
+                if (r.pb != r.pb_start) CHECK(r.Submit(gap), "copies of pictures (%s): %s", t.name, gap.c_str());
+                for (const u64 at : {kTarget, kOther, kRows, kDepth, kDepth + 0x4000}) { std::vector<u8> v(0x4000); r.Get(at, v.data(), v.size()); got[device].insert(got[device].end(), v.begin(), v.end()); }
+            }
+            int bad = 0;
+            for (size_t i = 0; i < got[0].size(); ++i) bad += got[0][i] != got[1][i];
+            CHECK(!bad, "copies of pictures (%s): %d bytes differ between the device and guest memory", t.name, bad);
+        }
+    }
     { // 13b: copies of the 2D engine whose source was just drawn: on the device, and again from guest memory; same results
         struct T { const char* name; u32 df, dbpp, dw, dh; u64 dudx, dvdy, sx, sy; u32 mode; bool device; };
         constexpr u64 one = u64{1} << 32, half = one / 2;

@@ -2032,6 +2032,8 @@ private:
         }
     };
 
+    static RectSide Side(const Surface& s) { RectSide r; r.pitch = s.pitch; r.address = s.base; r.pitch_bytes = s.pitch_bytes; r.bl = s.bl; r.x = s.x0; r.y = s.y0; r.z = s.z; return r; }
+
     bool BlockSurface(Surface& s, u32 block_size, u32 width, u32 height, u32 depth, u32 layer, std::array<u32, 2> origin, u32 unit, Ctx& c) {
         if (Bits(block_size, 3, 0) != 0) { c.Gap("copy with a block width other than one GOB"); return false; }
         if (Bits(block_size, 15, 12) != 1) { c.Gap("copy with Tesla-style 4-row GOBs"); return false; }
@@ -2088,7 +2090,9 @@ private:
                 if (!(from ? c.as.Write(dst.base, buf.data(), count) : pieces(dst.base, true))) return c.Gap("GPU channel error: copy to unmapped GPU address " + Hex(dst.base));
             } else if (!remap && c.gpu.renderer && src.pitch && dst.pitch && (lines == 1 || (src.pitch_bytes == dst.pitch_bytes && src.pitch_bytes == count)) &&
                        c.gpu.renderer->CopyBytes(src.Address(0, 0), dst.Address(0, 0), u64{count} * lines, c.as)) { // data that programs on the graphics card make: there
+            } else if (std::string why; !remap && multi && c.gpu.renderer && (!src.pitch || !dst.pitch) && c.gpu.renderer->CopyRect({Side(src), Side(dst), count, lines}, c.as, why)) {
             } else {
+            if (!why.empty()) return c.Gap("copy: " + why);
             // block-linear sides are read and written as a whole, the lines between them one after the other
             const u64 in_row = u64{count} * src_unit, out_row = u64{count} * dst_unit;
             std::vector<u8> all_in, all_out, line_in, line_out;

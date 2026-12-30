@@ -98,6 +98,16 @@ struct BlitCall {
     bool load = false;   // also when the source is not there yet as a picture: it is brought there (a large copy that converts or scales)
 };
 
+// A rectangle that the copy engine moves as it is. x and `row_bytes` in bytes; a side in rows has its origin in its address.
+struct RectSide {
+    bool pitch = true;
+    u64 address = 0;
+    u32 pitch_bytes = 0;
+    BlockLinear bl;
+    u32 x = 0, y = 0, z = 0;
+};
+struct RectCopy { RectSide src, dst; u32 row_bytes = 0, rows = 0; };
+
 // SET_REPORT_SEMAPHORE_D: a counter (or, REPORT NONE, the payload) with the time, written to guest memory
 // when the work before it has run.
 struct ReportCall {
@@ -169,6 +179,8 @@ public:
     // processor would wait. And whether the card can take a draw's counts from there; what Draw answers when it cannot take this one.
     virtual bool OnTheCard(AddressSpace& as, u64 address, u64 size) { (void)as; (void)address; (void)size; return false; }
     static constexpr const char* kNotIndirect = "its counts are needed here";
+    // Between a picture that is newer on the graphics card and other memory, or two of them, there: false when that is not so, or not possible.
+    virtual bool CopyRect(const RectCopy& r, AddressSpace& as, std::string& why) { (void)r; (void)as; (void)why; return false; }
     virtual bool CopyBytes(u64 from, u64 to, u64 size, AddressSpace&) { (void)from; (void)to; (void)size; return false; }
     // The caller is about to write every texel of a picture there: what the renderer has of it need not go to guest memory first.
     virtual void Overwritten(AddressSpace&, u64 address, u64 row_bytes, u32 rows) { (void)address; (void)row_bytes; (void)rows; }
