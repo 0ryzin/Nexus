@@ -664,7 +664,7 @@ template <bool Two> AV1_IN __m256i CdefBytes(const u8* a, const u8* b, ptrdiff_t
         };
         return _mm256_inserti128_si256(_mm256_castsi128_si256(four(a)), four(b), 1);
     } else {
-        const auto two = [st](const u8* q) AV1_LAMBDA { return _mm_castpd_si128(_mm_loadh_pd(_mm_load_sd(reinterpret_cast<const double*>(q)), reinterpret_cast<const double*>(q + st))); };
+        const auto two = [st](const u8* q) AV1_LAMBDA { long long v[2]; std::memcpy(v, q, 8); std::memcpy(v + 1, q + st, 8); return _mm_set_epi64x(v[1], v[0]); };
         return _mm256_inserti128_si256(_mm256_castsi128_si256(two(a)), two(a + 2 * st), 1);
     }
 }
@@ -712,7 +712,7 @@ template <bool Two, bool Pri, bool Sec> AV1_IN void CdefInsideOne(const u8* a, c
             for (int k = 0; k < 4; ++k) { std::memcpy(d + k * ds, t + 4 * k, 4); std::memcpy(e + k * ds, t + 16 + 4 * k, 4); }
         } else {
             const auto put = [](u8* to, __m128i v) AV1_LAMBDA { _mm_storel_epi64(reinterpret_cast<__m128i*>(to), v); };
-            const auto put_high = [](u8* to, __m128i v) AV1_LAMBDA { _mm_storeh_pd(reinterpret_cast<double*>(to), _mm_castsi128_pd(v)); };
+            const auto put_high = [](u8* to, __m128i v) AV1_LAMBDA { _mm_storel_epi64(reinterpret_cast<__m128i*>(to), _mm_unpackhi_epi64(v, v)); };
             put(d, first); put_high(d + ds, first); put(d + 2 * ds, second); put_high(d + 3 * ds, second);
         }
     }
@@ -727,7 +727,7 @@ template <bool Two> void CdefInsideOf(const u8* s, const u8* s2, ptrdiff_t ss, u
         const int pri = c.pri, ps = pri ? std::max(0, damping - log2(pri)) : 0;
         const ptrdiff_t from = c.y * ss + c.x, to = c.y * ds + c.x, *const po = off[c.dir + 2];
         const ptrdiff_t so[4] = {off[c.dir + 4][0], off[c.dir][0], off[c.dir + 4][1], off[c.dir][1]};
-        const u8* const b = Two ? s2 + from : nullptr;
+        const u8* const b = Two ? s2 + from : s + from; // (one plane: not looked at)
         u8* const e = Two ? d2 + to : nullptr;
         if (pri && sec) CdefInsideOne<Two, true, true>(s + from, b, ss, d + to, e, ds, po, so, pri, sec, ps, xs);
         else if (pri) CdefInsideOne<Two, true, false>(s + from, b, ss, d + to, e, ds, po, so, pri, sec, ps, xs);
