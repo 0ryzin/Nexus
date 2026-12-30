@@ -153,7 +153,8 @@ std::string TexturePool::Renew(AddressSpace& as, const u32* regs, int sampler_vi
         const TexBinding use = PoolBinding(kind);
         TextureDescriptors d;
         std::string why;
-        bool there = ReadTextureDescriptorsOf(regs, as, handle, d, why, sampler_via_header);
+        CloseReads close(as);
+        bool there = ReadTextureDescriptorsOf(regs, close, handle, d, why, sampler_via_header);
         if (there) {
             const TextureHeader h = DecodeTic(d.tic);
             there = h.type != TicType::D1Buffer && TextureFitsUse(h, use) && SampledType(h) == 0 && as.Find(h.address) && problem(d.tic, use).empty() && all.AddPooled(d, use, static_cast<u32>(of.size())).empty();

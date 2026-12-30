@@ -15,8 +15,11 @@
 //    GF100; that Maxwell (Tegra X1) keeps it is assumed, not confirmed.
 #pragma once
 
+#include <array>
 #include <string>
 #include <vector>
+
+#include "common/host_atomic.h"
 
 #include "common/types.h"
 #include "gpu/block_linear.h"
@@ -162,8 +165,29 @@ u32 SampledType(const TextureHeader& h);
 bool TextureFitsUse(const TextureHeader& h, const shader::ir::TexBinding& use);
 using HandleExprs = std::vector<shader::ir::HandleExpr>; // the compiled program's (CompiledShader::handle_exprs)
 // The same for the handle itself.
-bool ReadTextureDescriptorsOf(const u32* regs, AddressSpace& as, u32 word, TextureDescriptors& out, std::string& why, int sampler_via_header = -1);
-bool ReadTextureDescriptors(const u32* regs, const ConstantBufferBinding* stage_cbufs, const HandleExprs& exprs, AddressSpace& as, u32 handle,
+// Small reads close to each other, one after another with nothing in between that could change memory: a draw's texture handles and
+// headers. (Each looked up by itself was a fifth of the work for a draw.)
+class CloseReads {
+public:
+    explicit CloseReads(AddressSpace& as) : as(as) {}
+    bool Read(u64 address, void* to, size_t n) {
+        if ((address & 4095) + n <= 4096) for (const Page& p : pages_) if (p.number == address >> 12) { HostLoad(to, p.host + (address & 4095), n); return true; }
+        return First(address, to, n);
+    }
+    AddressSpace& as;
+private:
+    bool First(u64 address, void* to, size_t n);
+    struct Page { u64 number = ~u64{0}; const u8* host = nullptr; };
+    std::array<Page, 8> pages_;
+    u32 next_ = 0;
+};
+bool ReadTextureDescriptorsOf(const u32* regs, CloseReads& as, u32 word, TextureDescriptors& out, std::string& why, int sampler_via_header = -1);
+bool ReadTextureDescriptors(const u32* regs, const ConstantBufferBinding* stage_cbufs, const HandleExprs& exprs, CloseReads& as, u32 handle,
                             TextureDescriptors& out, std::string& why, int sampler_via_header = -1);
+inline bool ReadTextureDescriptors(const u32* regs, const ConstantBufferBinding* stage_cbufs, const HandleExprs& exprs, AddressSpace& as, u32 handle,
+                                   TextureDescriptors& out, std::string& why, int sampler_via_header = -1) {
+    CloseReads r(as);
+    return ReadTextureDescriptors(regs, stage_cbufs, exprs, r, handle, out, why, sampler_via_header);
+}
 
 } // namespace nexus::gpu

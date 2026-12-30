@@ -521,11 +521,12 @@ void TextureTypes(Gpu& gpu, shader::StageInterface& iface, const shader::Compile
                   int sampler_via_header, ReadDescriptors& read) {
     read.of.clear();
     read.of.reserve(sh.textures.size());
+    CloseReads close(as);
     for (const auto& [handle, use] : sh.textures) {
         TextureDescriptors desc;
         std::string why;
         const bool element = sh.array_handles.count(handle); // of an array: it may be none the program reads
-        if (!ReadTextureDescriptors(regs, cbufs, sh.handle_exprs, as, handle, desc, why, sampler_via_header)) {
+        if (!ReadTextureDescriptors(regs, cbufs, sh.handle_exprs, close, handle, desc, why, sampler_via_header)) {
             iface.texture_absent.insert(handle);
             if (!element) gpu.TellOnce("a texture that a program names is read as zeros: " + why);
             continue;

@@ -216,6 +216,12 @@ bool LayoutTexture(const TextureHeader& h, const TextureStorage& s, TextureLayou
     return true;
 }
 
+bool CloseReads::First(u64 address, void* to, size_t n) {
+    if (!as.Read(address, to, n)) return false;
+    if ((address & 4095) + n <= 4096) if (const u8* const host = as.Lying(address >> 12)) pages_[next_++ & 7] = {address >> 12, host};
+    return true;
+}
+
 bool ConstantBufferBinding::Read(AddressSpace& as, u32 offset, void* to, size_t n) const {
     if (!host) return as.Read(address + offset, to, n);
     std::memcpy(to, reinterpret_cast<const u8*>(host->data()) + offset, n);
@@ -225,7 +231,7 @@ bool ConstantBufferBinding::Read(AddressSpace& as, u32 offset, void* to, size_t 
 namespace {
 // The word a texture handle names: at a word index of the texture constant buffer (SET_BINDLESS_TEXTURE),
 // the constant buffer word a program reads it from (shader::ir::kHandleInCbuf), or one put together from several.
-bool ReadHandle(const u32* regs, const ConstantBufferBinding* cbufs, const HandleExprs& exprs, AddressSpace& as, u32 handle, u32& word, std::string& why) {
+bool ReadHandle(const u32* regs, const ConstantBufferBinding* cbufs, const HandleExprs& exprs, CloseReads& as, u32 handle, u32& word, std::string& why) {
     const auto read = [&](u32 slot, u32 offset, u32& out) {
         if (slot >= 18) { why = "texture handle constant buffer slot " + std::to_string(slot); return false; }
         const ConstantBufferBinding& cb = cbufs[slot];
@@ -233,7 +239,7 @@ bool ReadHandle(const u32* regs, const ConstantBufferBinding* cbufs, const Handl
             why = "texture handle " + std::to_string(offset / 4) + " outside the bound texture constant buffer (slot " + std::to_string(slot) + ")";
             return false;
         }
-        if (!cb.Read(as, offset, &out, 4)) { why = "the texture constant buffer is in unmapped GPU memory"; return false; }
+        if (!(cb.host ? cb.Read(as.as, offset, &out, 4) : as.Read(cb.address + offset, &out, 4))) { why = "the texture constant buffer is in unmapped GPU memory"; return false; }
         return true;
     };
     handle &= ~shader::ir::kHandleKind;
@@ -257,7 +263,7 @@ bool ReadHandle(const u32* regs, const ConstantBufferBinding* cbufs, const Handl
     }
     return read(regs[0x2608 / 4] & 0x1F, handle * 4, word); // SET_BINDLESS_TEXTURE: CONSTANT_BUFFER_SLOT_SELECT
 }
-bool ReadHeader(const u32* regs, AddressSpace& as, u32 index, u32 tic[8], std::string& why) {
+bool ReadHeader(const u32* regs, CloseReads& as, u32 index, u32 tic[8], std::string& why) {
     const u64 pool = (u64{regs[0x1574 / 4] & 0xFF} << 32) | regs[0x1578 / 4];
     const u32 max = regs[0x157C / 4] & 0x3FFFFF;
     if (index > max) { why = "texture header index " + std::to_string(index) + " past the pool's maximum " + std::to_string(max); return false; }
@@ -266,8 +272,9 @@ bool ReadHeader(const u32* regs, AddressSpace& as, u32 index, u32 tic[8], std::s
 }
 } // namespace
 
-bool ReadTextureHeader(const u32* regs, const ConstantBufferBinding* cbufs, const HandleExprs& exprs, AddressSpace& as, u32 handle, u32 tic[8], std::string& why) {
+bool ReadTextureHeader(const u32* regs, const ConstantBufferBinding* cbufs, const HandleExprs& exprs, AddressSpace& space, u32 handle, u32 tic[8], std::string& why) {
     u32 word = 0;
+    CloseReads as(space);
     return ReadHandle(regs, cbufs, exprs, as, handle, word, why) && ReadHeader(regs, as, word & 0xFFFFF, tic, why);
 }
 
@@ -298,12 +305,12 @@ bool TextureFitsUse(const TextureHeader& h, const shader::ir::TexBinding& use) {
     }
 }
 
-bool ReadTextureDescriptors(const u32* regs, const ConstantBufferBinding* cbufs, const HandleExprs& exprs, AddressSpace& as, u32 handle, TextureDescriptors& out,
+bool ReadTextureDescriptors(const u32* regs, const ConstantBufferBinding* cbufs, const HandleExprs& exprs, CloseReads& as, u32 handle, TextureDescriptors& out,
                             std::string& why, int sampler_via_header) {
     u32 word = 0;
     return ReadHandle(regs, cbufs, exprs, as, handle, word, why) && ReadTextureDescriptorsOf(regs, as, word, out, why, sampler_via_header);
 }
-bool ReadTextureDescriptorsOf(const u32* regs, AddressSpace& as, u32 word, TextureDescriptors& out, std::string& why, int sampler_via_header) {
+bool ReadTextureDescriptorsOf(const u32* regs, CloseReads& as, u32 word, TextureDescriptors& out, std::string& why, int sampler_via_header) {
     auto reg = [regs](u32 m) { return regs[m / 4]; };
     out.tic_index = word & 0xFFFFF;
     const bool via_header = sampler_via_header < 0 ? (reg(0x1234) & 1) : sampler_via_header != 0; // SET_SAMPLER_BINDING or the QMD

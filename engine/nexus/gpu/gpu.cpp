@@ -392,6 +392,12 @@ void AddressSpace::Focus(ThreadBlock::Lens& l, u64 page) const {
     l.host = run[0].host;
 }
 
+const u8* AddressSpace::Lying(u64 page) const {
+    if (!observer_) return nullptr;
+    const ThreadBlock::Lens& l = MyThread().lenses[page & 63];
+    return l.page == page && l.host && l.generation == generation_ && l.changes == observer_->changes && static_cast<const GuestMemory*>(l.memory)->MapGeneration() == l.memory_generation ? l.host : nullptr;
+}
+
 bool AddressSpace::Read(u64 gpu_addr, void* dst, size_t n) const {
     if (observer_ && n - 1 < 1024 && (gpu_addr & 4095) + n <= 4096) {
         const u64 page = gpu_addr >> 12;

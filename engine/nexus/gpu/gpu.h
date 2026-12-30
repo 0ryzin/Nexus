@@ -117,6 +117,9 @@ public:
         Reading& operator=(const Reading&) = delete;
     };
     mutable const char* reading = nullptr;
+    // A page that Read has just read from may be read from where it lies until something is recorded, written or mapped: its bytes in the
+    // process, or null (Read looks again each time then).
+    const u8* Lying(u64 page) const;
     void WrittenByDevice() const { ++writes_; }
     // nvhost-as-gpu's two regions: small pages (4 KiB) and big pages (big_page_size).
     const Region& small() const { return small_; }
