@@ -371,6 +371,7 @@ public:
     // Told of something the guest wrote whose meaning no source gives: it was kept, and the work goes on.
     std::function<void(const std::string&)> on_unknown;
     // The same, once for each text.
+    std::vector<TextureTraits> texture_traits; // (the thread that runs the engines)
     void TellOnce(const std::string& what) {
         std::lock_guard<std::mutex> g(told_lock_);
         if (on_unknown && told_once_.size() < 256 && told_once_.insert(what).second) on_unknown(what);

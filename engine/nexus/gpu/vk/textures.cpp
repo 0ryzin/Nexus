@@ -365,6 +365,15 @@ bool TextureSet::Match(Tex& t, const AddressSpace::Place& at, const std::vector<
     return true;
 }
 
+bool TextureSet::SameSources(const AddressSpace::Place& at, const std::vector<TextureSource>& sources) const {
+    u32 found = 0, targets = 0;
+    for (size_t i = 0; i < sources.size(); ++i) targets += std::none_of(sources.begin(), sources.begin() + static_cast<std::ptrdiff_t>(i), [&](const TextureSource& s) { return s.surface == sources[i].surface; });
+    return surfaces_->EachDirtyOver(at, [&](const CachedSurface* s) {
+        ++found; // (what is dirty is there: a pointer that is the same, with the same number, is the same target)
+        return std::any_of(sources.begin(), sources.end(), [s](const TextureSource& x) { return x.surface == s && x.id == s->id; });
+    }) && found == targets;
+}
+
 std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSampler>& samplers) {
     std::optional<SurfaceCache::Because> why_now;
     if (surfaces_) why_now.emplace(*surfaces_, "a texture that is not as it was drawn");
@@ -400,6 +409,32 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
                 t.quick = true;
                 ++cache_->watched;
                 ++cache_->hits;
+                continue;
+            }
+            // All of it is copies of targets that are still drawn to (shadows, the scene's own buffers): the same targets, and only those,
+            // are there as before. What was drawn to since is copied again.
+            if (e.initialised && k.at && k.matched_at == as.generation() && e.sources.size() == size_t{p.layout.layers} * p.layout.levels && (nothing_new || SameSources(k.at, e.sources))) {
+                for (TextureSource& s : e.sources)
+                    if (s.writes != s.surface->writes) {
+                        s.writes = s.surface->writes;
+                        t.copies.push_back(s);
+                        surfaces_->CountCopy();
+                    }
+                k.seen = now;
+                e.last_use = tick;
+                t.cached = t.initialised = true;
+                t.upload = false;
+                t.image = e.image;
+                t.ms = e.ms;
+                t.view = k.view;
+                t.quick = t.copies.empty();
+                if (!t.quick) {
+                    t.key = e.key; // (an operation that fails forgets it)
+                    if (k.format != p.format) t.Own().format = k.format;
+                } else {
+                    ++cache_->hits;
+                }
+                ++cache_->same_targets;
                 continue;
             }
         }
@@ -570,7 +605,16 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
             vit = e->views.emplace(std::move(vk), v).first;
         }
         t.view = vit->second;
-        if (!t.own) { t.known->entry = e; t.known->view = t.view; t.known->era = cache_->era(); } // (else: planned otherwise than its descriptors say)
+        const bool only_format = !t.own || (t.own->depth == t.known->plan.depth && t.own->stencil == t.known->plan.stencil); // (all that is ever changed is the format)
+        if (!t.own || (only_format && all_copied)) {
+            const KnownTexture& k = *t.known;
+            k.entry = e;
+            k.view = t.view;
+            k.era = cache_->era();
+            k.format = t.plan().format;
+            k.matched_at = all_copied && at && !p.stencil ? as.generation() : 0;
+            k.seen = {};
+        }
     }
     // 2: staging for what is uploaded, converted from the guest bytes
     std::string why;
@@ -904,7 +948,10 @@ void TextureSet::Destroy() {
         }
         if (t.cached) {
             if ((t.upload || !t.copies.empty()) && !recorded_ && cache_) // never made: the cache must not believe it holds this
-                if (TextureCache::Entry* e = cache_->Find(t.key)) { e->seen = {}; e->sources.clear(); e->stamp = {}; e->initialised = t.initialised; }
+                if (TextureCache::Entry* e = cache_->Find(t.key)) {
+                    e->seen = {}; e->sources.clear(); e->stamp = {}; e->initialised = t.initialised;
+                    if (t.known) t.known->seen = {};
+                }
             t.view = VK_NULL_HANDLE; t.image = VK_NULL_HANDLE;
             continue;
         }

@@ -418,6 +418,7 @@ std::string SurfaceCache::MakeView(VkImage image, VkFormat format, VkImageAspect
 }
 
 void SurfaceCache::DestroySurface(CachedSurface& s) {
+    ++left_;
     const Functions& f = dev_.fn();
     const VkDevice device = dev_.device();
     for (auto it = framebuffers_.begin(); it != framebuffers_.end();) { // framebuffers over its view
@@ -583,6 +584,7 @@ void SurfaceCache::Clean(CachedSurface* s) {
     s->held.clear();
     if (!s->dirty) return;
     s->dirty = false;
+    ++left_;
     std::erase(dirty_, s);
     std::erase_if(dirty_places_, [s](const auto& d) { return d.second == s; });
     dirty_at_.Remove(s->address, s->address + s->bytes);

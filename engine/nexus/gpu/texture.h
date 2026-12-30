@@ -127,6 +127,21 @@ struct TextureDescriptors {
     u32 tic_index = 0, tsc_index = 0;
     u32 tic[8] = {}, tsc[8] = {};
 };
+// What a texture and its sampler mean for a program that reads them in one way. It only depends on those words (and on what the
+// renderer can sample), and a game's draws name the same few hundred again and again. Only of those that can be read.
+struct TextureTraits {
+    static constexpr u32 kPlaces = 2048;
+    std::array<u32, 17> key{}; // the header, the sampler, the way (0: an empty place)
+    u64 address = 0;
+    i32 compare = -1, buffer = -1; // StageInterface::texture_compare, texture_buffer
+    u8 kind = 0;                   // 3: signed integers, 4: unsigned
+    bool rect = false;
+    static size_t Place(const std::array<u32, 17>& k) {
+        u64 h = k[16];
+        for (size_t i = 0; i < 16; i += 2) h = (h ^ (u64{k[i]} | u64{k[i + 1]} << 32)) * 0x9E3779B97F4A7C15ull, h ^= h >> 29;
+        return h >> 7 & (kPlaces - 1);
+    }
+};
 // Those of a program's textures, as they were read for its compilation.
 struct ReadDescriptors {
     std::vector<std::pair<u32, TextureDescriptors>> of; // by handle

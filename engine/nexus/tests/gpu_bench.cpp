@@ -100,6 +100,7 @@ struct Bench {
         Inc(0x2410 + 4 * 32, {1u | (3u << 4)});
         Inc(0x2380, {0x100, u32(kCbuf >> 32), u32(kCbuf)});
     }
+    u32 sampled = std::getenv("NEXUS_BENCH_SAMPLED") ? static_cast<u32>(std::atoi(std::getenv("NEXUS_BENCH_SAMPLED"))) : 0; // so many of five textures are targets
     static constexpr u32 kMany = 600, kSmallTargets = 120;
     static constexpr u64 kSmall = kGpu + 0x2800000, kTargets = kGpu + 0x3000000;
     void SetupMany() { // as many textures and targets as a big game has
@@ -107,7 +108,8 @@ struct Bench {
         for (u32 k = 0; k < kMany; ++k) {
             for (u32 x = 0; x < t.size(); ++x) t[x] = 0xFF000000u | (x * (k + 1));
             Put(kSmall + k * 0x4000, t.data(), t.size() * 4);
-            Put(kTic + (32 + k) * 32, tic_tsc::BlockLinear(0x08, 2, kSmall + k * 0x4000, 64, 64, 1, 2).w, 32);
+            const bool target = sampled && k % 5 < sampled; // a target that is drawn to in each frame, as shadows and a scene's buffers are
+            Put(kTic + (32 + k) * 32, tic_tsc::BlockLinear(0x08, 2, target ? kTargets + k % kSmallTargets * 0x10000 : kSmall + k * 0x4000, 64, 64, 1, 2).w, 32);
         }
         Inc(0x1574, {u32(kTic >> 32), u32(kTic), 32 + kMany});
     }
@@ -192,6 +194,7 @@ struct Bench {
         Target(kScreen);
         Inc(0x1538, {0}); Inc(0x12CC, {0}); Inc(0x12E8, {0});
         Handle(16); Vertices(kVerts + u64{draws} * 96, 96); Draw();
+        if (signals) Signal(); // (the one that is waited for: behind all of it, or the picture is read too early)
     }
 };
 } // namespace

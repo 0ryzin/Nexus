@@ -531,6 +531,19 @@ void TextureTypes(Gpu& gpu, shader::StageInterface& iface, const shader::Compile
             continue;
         }
         read.of.emplace_back(handle, desc);
+        std::array<u32, 17> key;
+        std::copy(desc.tic, desc.tic + 8, key.begin());
+        std::copy(desc.tsc, desc.tsc + 8, key.begin() + 8);
+        key[16] = 1u << 31 | static_cast<u32>(use.dim) | u32{use.array} << 4 | u32{use.shadow} << 5 | u32{use.ms} << 6;
+        if (gpu.texture_traits.empty()) gpu.texture_traits.resize(TextureTraits::kPlaces);
+        TextureTraits& known = gpu.texture_traits[TextureTraits::Place(key)];
+        const auto take = [&](const TextureTraits& t) {
+            if (t.compare >= 0) iface.texture_compare[handle] = static_cast<u8>(t.compare);
+            if (t.kind) iface.texture_kind[handle] = t.kind == 3 ? shader::AttrType::Sint : shader::AttrType::Uint;
+            if (t.rect) iface.texture_rect.insert(handle);
+            if (t.buffer >= 0) iface.texture_buffer[handle] = static_cast<u32>(t.buffer);
+        };
+        if (known.key == key && as.Find(known.address)) { take(known); continue; }
         const TextureHeader h = DecodeTic(desc.tic);
         const bool fits = TextureFitsUse(h, use), there = h.address && as.Find(h.address);
         if (!fits || !there) {
@@ -540,24 +553,27 @@ void TextureTypes(Gpu& gpu, shader::StageInterface& iface, const shader::Compile
                                                 std::to_string(h.components) + ", which the program's kind of sampling does not take");
             continue;
         }
+        TextureTraits now;
+        now.key = key;
+        now.address = h.address;
         if (use.shadow) {
             const SamplerState sampler = DecodeTsc(desc.tsc);
-            if (!sampler.depth_compare) iface.texture_compare[handle] = 8;
-            else if (!IsDepthFormat(h.components)) iface.texture_compare[handle] = sampler.compare_func & 7;
+            if (!sampler.depth_compare) now.compare = 8;
+            else if (!IsDepthFormat(h.components)) now.compare = static_cast<i32>(sampler.compare_func & 7);
         }
         // what else the renderer cannot sample, such as a format that Vulkan has not
         shader::ir::TexBinding as_read = use;
-        if (iface.texture_compare.count(handle)) as_read.shadow = false;
+        if (now.compare >= 0) as_read.shadow = false;
         if (const std::string e = gpu.renderer ? gpu.renderer->TextureProblem(desc.tic, as_read) : std::string(); !e.empty()) {
             iface.texture_absent.insert(handle);
-            iface.texture_compare.erase(handle);
             if (!element) gpu.TellOnce("a texture that a program names is read as zeros: " + e);
             continue;
         }
-        if (SampledType(h) == 3) iface.texture_kind[handle] = shader::AttrType::Sint;
-        else if (SampledType(h) == 4) iface.texture_kind[handle] = shader::AttrType::Uint;
-        if (h.type != TicType::D1Buffer && (!h.normalized_coords || DecodeTsc(desc.tsc).force_unnormalized)) iface.texture_rect.insert(handle);
-        if (h.type == TicType::D1Buffer) iface.texture_buffer[handle] = h.source[0] | h.source[1] << 3 | h.source[2] << 6 | h.source[3] << 9;
+        now.kind = static_cast<u8>(SampledType(h));
+        now.rect = h.type != TicType::D1Buffer && (!h.normalized_coords || DecodeTsc(desc.tsc).force_unnormalized);
+        if (h.type == TicType::D1Buffer) now.buffer = static_cast<i32>(h.source[0] | h.source[1] << 3 | h.source[2] << 6 | h.source[3] << 9);
+        take(now);
+        known = now;
     }
     iface.image_shape = ImageShapes(sh, regs, cbufs, as); // storage images: formats and layouts
 }

@@ -88,6 +88,7 @@ public:
     void Clear();
     u64 Tick() { return ++tick_; }
 
+    u64 same_targets = 0; // of the looks: all of it copies of targets that are the same as before
     u64 hits = 0, watched = 0 /* of the hits: without reading guest memory */, uploads = 0, creates = 0, evictions = 0;
     size_t entries() const { return entries_.size(); }
     VkDeviceSize bytes() const { return bytes_; }
@@ -120,6 +121,8 @@ struct KnownTexture {
     mutable std::vector<AddressSpace::Place> pieces; // the same, when it is in several
     mutable const GuestMemory* memory = nullptr;     // the one that all of it is in (none: several)
     mutable SurfaceCache::News seen;                 // when it was as it is last
+    mutable u64 matched_at = 0;                      // the address space's generation when all of `entry` was matched with targets (0: not)
+    mutable VkFormat format = VK_FORMAT_UNDEFINED;   // `entry`'s: a depth texture takes that of the target it is copied from
 };
 
 // Seven texels of a volume, as they are in memory, for a report.
@@ -192,6 +195,7 @@ private:
     // levels and layers. For a depth texture the plan's format becomes the target's.
     std::string Plan(const u32 tic[8], const u32 tsc[8], const shader::ir::TexBinding& as_read, shader::AttrType kind, bool rect, KnownTexture& out);
     bool Match(Tex& t, const AddressSpace::Place& at, const std::vector<CachedSurface*>& over, std::vector<TextureSource>& out, const char*& why) const;
+    bool SameSources(const AddressSpace::Place& at, const std::vector<TextureSource>& sources) const; // those targets are dirty over `at`, and no others
     Device& dev_;
     SampleCopier& copier_;
     TextureCache* cache_;

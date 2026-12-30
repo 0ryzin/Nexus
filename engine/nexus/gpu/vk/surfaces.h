@@ -262,7 +262,7 @@ public:
         bool operator==(const News&) const = default;
     };
     News Now(const AddressSpace& as, const GuestMemory* memory) const { // (the memory's writes first: one from now on is news)
-        return {memory, as.generation(), memory->MapGeneration(), GuestWriteSerial().load(), became_dirty_, in_place.now(), pending_so_far ? pending_so_far() : 0};
+        return {memory, as.generation(), memory->MapGeneration(), GuestWriteSerial().load(), became_dirty_ + left_, in_place.now(), pending_so_far ? pending_so_far() : 0};
     }
     // The dirty colour surface with one of whose layers a surface of the 2D engine coincides, or null.
     CachedSurface* FindDirty(const AddressSpace& as, const BlitSurface& b, u32& layer) const;
@@ -343,6 +343,16 @@ private:
     std::map<std::vector<u64>, VkFramebuffer> framebuffers_; // (pass, views..., w, h, layers)
     std::vector<CachedSurface*> dirty_;
     u64 became_dirty_ = 0; // how often one did
+    u64 left_ = 0;         // how often one was cleaned or went
+public:
+    // `f` with every dirty surface over `p`, until it says false; whether it never did. (DirtyOver without a list.)
+    template <typename F> bool EachDirtyOver(const AddressSpace::Place& p, F&& f) const {
+        if (!MaybeDirty(p)) return true;
+        for (const auto& [at, s] : dirty_places_) if (at && p ? at.Overlaps(p) : s->Over(p)) if (!f(s)) return false;
+        return true;
+    }
+
+private:
     std::vector<std::pair<AddressSpace::Place, CachedSurface*>> dirty_places_; // the same, to be looked through (thousands of times in a picture)
     // Where those are: by the address they were drawn through, and by their place in memory (`placeless_`: how many have none)
     Footprint dirty_at_, dirty_in_;
