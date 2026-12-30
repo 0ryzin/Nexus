@@ -2040,11 +2040,11 @@ bool TuringMmeDma(u32 method, u32 value, const std::array<u32, 0x1000>& regs, Am
     const auto unmapped = [&](const char* what) { result = c.Gap(std::string("GPU channel error: a macro ") + what + " unmapped GPU address " + Hex(addr)); return true; };
     const auto wrong = [&] { result = c.Gap("a macro's transfer of " + std::to_string(value) + " words at " + std::to_string(at) + " of its data memory"); return true; };
     result = Exec::Done;
+    // (The reads wait for the graphics card by themselves, when it still has something to write right there: AccessObserver.)
     switch (method) {
     case 0x55C: case 0x560: { // MME_DMA_READ: to the data memory; _FIFOED: after the macro's parameters
         const bool queue = method == 0x560;
         if (value > 0x10000 || (!queue && (at >= s.data.size() || value > s.data.size() - at))) return wrong();
-        if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) { result = c.Gap(e); return true; }
         std::vector<u32> w(value);
         if (const AddressSpace::Reading what(c.as, "what a macro asks for"); value && !c.as.Read(addr, w.data(), size_t{value} * 4)) return unmapped("reads from");
         if (queue) params.insert(params.end(), w.begin(), w.end());
@@ -2059,7 +2059,6 @@ bool TuringMmeDma(u32 method, u32 value, const std::array<u32, 0x1000>& regs, Am
     case 0x568: { // MME_DMA_REDUCTION: REDUCTION_OP 2:0, _FORMAT 5:4 (signed), _SIZE 8 (8 bytes); the operand in the data memory
         const bool wide = value >> 8 & 1, sign = (value >> 4 & 3) == 1;
         if (at + wide >= s.data.size()) return wrong();
-        if (std::string e = c.gpu.Synchronise(c.as); !e.empty()) { result = c.Gap(e); return true; }
         static constexpr u32 kReduce[8] = {5, 0, 1, 6, 7, 3, 4, 2};
         if (!wide) return semaphore::Reduce(c.gpu, c.as, addr, s.data[at], kReduce[value & 7], sign) || unmapped("changes");
         u64 now = 0;

@@ -401,6 +401,40 @@ int main() {
         CHECK((v & 0xFF) >= 127 && (v & 0xFF) <= 128 && (v >> 8 & 0xFF) >= 127 && (v >> 8 & 0xFF) <= 128, "draws through a pointer %s: the last one's colour is %08x", chained ? "in memory" : "without an end", v);
         CHECK(waited < 10, "draws through a pointer %s: %llu waits for %u draws", chained ? "in memory" : "without an end", static_cast<unsigned long long>(waited), kDraws);
     }
+    { // 2c: macros read words from memory between draws whose programs use other memory in place (a world's indirect draws): none waits for the
+      // draws. What a draw's program has just stored is waited for: the macro's memory gets that, and not what was there.
+        Rig r(&renderer);
+        r.Setup(colours);
+        shader_programs::Header h = PixelHeader();
+        const auto program = [&](bool stores) {
+            a::Asm ps;
+            ps << a::Mov(10, a::cb(24, 0x40)) << a::Mov(11, a::cb(24, 0x44))
+               << a::Raw(0x381).F(16, 8, 4).F(24, 8, 10).F(40, 24, 0x10).F(72, 1, 1).F(73, 3, 4); // LDG.E r4 = [r10 + 0x10]
+            if (stores) ps << a::Raw(0x386).F(24, 8, 10).F(32, 8, 4).F(40, 24, 0x14).F(72, 1, 1).F(73, 3, 4); // STG.E [r10 + 0x14] = r4
+            ps << a::Mov(0, a::r(4)) << a::Mov(1, a::imm(0)) << a::Mov(2, a::imm(0)) << a::Mov(3, a::imm(Fb(1.0f))) << a::Exit();
+            r.Program(kPrograms + 0x1000, &h, ps);
+        };
+        program(false);
+        const float half = 0.5f;
+        const u32 words[4] = {7, 8, 9, 10};
+        r.Put(kBuf + 0x10, &half, 4);
+        r.Put(kCbuf + 0x2000, words, 16);
+        r.Root(0, 0x40, {u32(kBuf), u32(kBuf >> 32)});
+        const auto transfer = [&](u32 method, u64 at, u32 n) { r.Inc(0, 0x550, {u32(at >> 32), u32(at), 0}); r.Inc(0, method, {n}); };
+        for (u32 k = 0; k < 50; ++k) { r.Draw(); transfer(0x55C, kCbuf + 0x2000, 4); transfer(0x564, kCbuf + 0x3000 + k * 16, 4); }
+        const u64 waits = Work::Now()[Work::CardWaits].times;
+        CHECK(r.Submit(gap), "macros that read between draws: %s", gap.c_str());
+        const u64 waited = Work::Now()[Work::CardWaits].times - waits;
+        CHECK(waited < 10, "macros that read between draws: %llu waits for 50 of them", static_cast<unsigned long long>(waited));
+        CHECK(r.R32(kCbuf + 0x3000 + 49 * 16 + 12) == 10, "macros that read between draws: what they read");
+        program(true);
+        const u32 none = 0;
+        r.Put(kBuf + 0x14, &none, 4);
+        r.Draw();
+        transfer(0x55C, kBuf + 0x14, 1);
+        transfer(0x564, kCbuf + 0x4000, 1);
+        CHECK(r.Submit(gap) && r.R32(kCbuf + 0x4000) == Fb(0.5f), "a macro reads what a program has just stored: %08x (%s)", r.R32(kCbuf + 0x4000), gap.c_str());
+    }
     { // 3: a compute launch from a launch description of version 03_00 sent with methods, which when done schedules another
       // that reads what the first stored; each writes a semaphore.
         Rig r(&renderer);
