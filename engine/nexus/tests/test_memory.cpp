@@ -87,6 +87,44 @@ void TestAtomicAccess() {
     CHECK(untouched, "destination untouched");
 }
 
+// Atomic accesses that are not aligned: faults on the first Switch; on the Switch 2 only those that leave their 16 bytes (FEAT_LSE2).
+void TestUnalignedAtomics() {
+    using namespace nexus::cpu;
+    const u32 prog[] = {0xB8200022 /* ldadd w0, w2, [x1] */, 0xD4000001 /* svc 0 */};
+    AddressSpace as(39);
+    as.MapNew(0x400000, 0x1000, PermRW);
+    as.MapNew(0x500000, 0x1000, PermRW);
+    for (int i = 0; i < 2; ++i) as.WriteValue<u32>(0x400000 + 4 * i, prog[i]);
+    as.Protect(0x400000, 0x1000, PermRX);
+    const auto add = [&](u64 at, u32 v, u32* old = nullptr) {
+        Interpreter cpu(as);
+        cpu.features = {.a78c = true, .fp16 = true};
+        cpu.state().pc = 0x400000; cpu.state().x[0] = v; cpu.state().x[1] = at;
+        const HaltInfo h = cpu.Run(4);
+        if (old) *old = static_cast<u32>(cpu.state().x[2]);
+        return h.reason == Halt::MemoryFault ? h.fault : MemFault::None;
+    };
+    CHECK(add(0x5000F1, 1) == MemFault::Alignment, "a fault where the processor has no FEAT_LSE2");
+    as.AllowUnalignedAtomics(true);
+    as.WriteValue<u64>(0x5000F0, 0x1122334455667788ull);
+    u32 old = 0;
+    u64 v = 0;
+    CHECK(add(0x5000F1, 0x01010101, &old) == MemFault::None && old == 0x44556677, "what was there");
+    as.ReadValue(0x5000F0, v);
+    CHECK(v == 0x1122334556677888ull || v == 0x1122334455667788ull + 0x0101010100ull, "the four bytes at an odd address, and nothing beside them");
+    CHECK(add(0x5000FC, 1) == MemFault::None && add(0x5000FD, 1) == MemFault::Alignment && add(0x50002E, 1) == MemFault::Alignment, "not over the end of the 16 bytes");
+    as.Protect(0x500000, 0x1000, PermR);
+    CHECK(add(0x5000F1, 1) == MemFault::Permission, "the page's permission counts");
+    as.Protect(0x500000, 0x1000, PermRW);
+    as.WriteValue<u64>(0x500040, 0); as.WriteValue<u64>(0x500048, 0);
+    std::vector<std::thread> all; // two share an odd address, two the word behind it
+    for (int t = 0; t < 4; ++t) all.emplace_back([&, t] { for (int n = 0; n < 20000; ++n) add(t & 1 ? 0x500048 : 0x500043, 1); });
+    for (auto& t : all) t.join();
+    u32 odd = 0, word = 0;
+    as.Read(0x500043, &odd, 4); as.ReadValue(0x500048, word);
+    CHECK(odd == 40000 && word == 40000, "nothing is lost between cores");
+}
+
 void TestMapRules() {
     AddressSpace as(36);
     CHECK(as.MapNew(0x1001, 0x1000, PermRW) == Result::Misaligned, "addr misaligned");
@@ -601,6 +639,7 @@ int main() {
     TestHostRuns();
     TestBasics();
     TestAtomicAccess();
+    TestUnalignedAtomics();
     TestMapRules();
     TestAliasing();
     TestAliasApi();

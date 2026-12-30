@@ -214,6 +214,9 @@ public:
     MemFault Read(u64 addr, void* dst, size_t n, Access kind = Access::Read) override;
     MemFault Write(u64 addr, const void* src, size_t n) override;
     MemFault CompareExchange(u64 addr, const void* expected, const void* desired, size_t n, bool& stored) override;
+    // Atomic accesses that are not aligned but lie within 16 aligned bytes are no alignment faults (FEAT_LSE2: the Switch 2's Cortex-A78C
+    // has it, ID_AA64MMFR2_EL1.AT = 1; the first Switch's Cortex-A57 does not).
+    void AllowUnalignedAtomics(bool on) { unaligned_atomics_ = on; }
     bool HeldBeside(u64 page) override;
     u8* HostPage(u64 page, bool write) override; // valid until Unmap/Protect, which notify observers
     // The host-backed runs (contiguous pages of one block), for devices that use guest memory in place.
@@ -281,6 +284,7 @@ private:
     mutable RwLock lock_;
     std::mutex observer_lock_;
     std::atomic<unsigned> observer_count_{0};
+    bool unaligned_atomics_ = false; // (set before the program runs)
     std::vector<WriteObserver*> observers_;
 };
 

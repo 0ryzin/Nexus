@@ -678,7 +678,19 @@ MemFault AddressSpace::Write(u64 addr, const void* src, size_t n) {
 
 MemFault AddressSpace::CompareExchange(u64 addr, const void* expected, const void* desired, size_t n, bool& stored) {
     stored = false;
-    if (addr & (n - 1)) return MemFault::Alignment;
+    if (addr & (n - 1)) {
+        const u64 at = addr & 15, whole = addr - at;
+        if (!unaligned_atomics_ || at + n > 16) return MemFault::Alignment;
+        for (;;) { // all 16 bytes in one step, whatever the host can do with the part itself
+            u8 old[16], now[16];
+            if (const MemFault f = Transfer(whole, old, 16, Access::Write, false); f != MemFault::None) return f;
+            if (std::memcmp(old + at, expected, n)) return MemFault::None;
+            std::memcpy(now, old, 16);
+            std::memcpy(now + at, desired, n);
+            if (const MemFault f = Transfer(whole, now, 16, Access::Write, true, old, &stored); f != MemFault::None) return f;
+            if (stored) { NotifyWrite(addr, n); return MemFault::None; }
+        } // (else something beside it changed, or the part itself: looked at again)
+    }
     const MemFault f = Transfer(addr, const_cast<void*>(desired), n, Access::Write, true, expected, &stored);
     if (stored) NotifyWrite(addr, n);
     return f;

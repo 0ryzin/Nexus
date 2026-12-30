@@ -332,6 +332,7 @@ std::string Runtime::LoadModules(const std::map<std::string, std::vector<u8>>& f
     caps.default_core = npdm.main_core;
     process_ = kernel_->CreateProcess(name.empty() ? npdm.name : name, layout, caps, npdm.program_id, switch2_ ? kTotalMemory2 : kTotalMemory);
     process_->switch2 = switch2_;
+    process_->memory->AllowUnalignedAtomics(switch2_);
     process_->system_resource = npdm.system_resource_size;
     auto& k = *kernel_;
     auto& p = *process_;
