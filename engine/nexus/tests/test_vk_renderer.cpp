@@ -4646,6 +4646,11 @@ int main(int argc, char** argv) {
             cache.WroteMirror(m);
             const u64 waits = dev->waits();
             CHECK(cache.FlushPlace({}, &as).empty() && !m->dirty && dev->waits() == waits, "a hole: back without a wait: %d, %llu", m->dirty, (unsigned long long)(dev->waits() - waits));
+            // the processor, right behind it: it must wait for the card, or it finds what was there before
+            CHECK(heap->Read(kHeap, now.data(), 2 * kPart) == MemFault::None && heap->Read(kHeap + 3 * kPart, now.data() + 3 * kPart, kPart) == MemFault::None, "a hole: read");
+            int early = 0;
+            for (size_t k = 0; k < now.size(); ++k) early += k / kPart != 2 && now[k] != 0xA5;
+            CHECK(!early, "a hole: %d bytes were read before the card had written them", early);
             CHECK(dev->Flush(why), "a hole: %s", why.c_str());
             as.ReadZeros(kAt, now.data(), now.size());
             int bad = 0;

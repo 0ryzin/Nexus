@@ -730,6 +730,9 @@ std::string SurfaceCache::WriteInPlace(AddressSpace& as, std::vector<CachedSurfa
     std::vector<std::tuple<VkBuffer, VkBuffer, VkBufferCopy>> copies; // of mirrors, as they are
     u64 near_bytes = 0;
     std::erase_if(list, [&](CachedSurface* s) {
+        // Its pages are not held: nothing would make the processor wait for the card, and it would find the old bytes. Through the host
+        // then. (In one piece that only happens with memory that cannot be held at all; whoever uses such waits by himself.)
+        if (s->held.empty() && ++unheld && !s->place) return false;
         if (s->raw) {
             std::vector<GuestMemoryView::Piece> to; // (its memory can be mapped, and taken in, in several pieces)
             if (s->as != &as || (!s->place && s->pieces.empty()) || !tiler->Buffers(as, s->address, s->bytes, to)) return false;

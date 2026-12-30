@@ -359,7 +359,7 @@ std::vector<AddressSpace::Place> AddressSpace::Places(u64 gpu_addr, u64 size) co
 
 bool AddressSpace::Hold(u64 gpu_addr, u64 size, DeviceHolder& holder, std::vector<HeldRange>& out) const {
     std::vector<HeldRange> got;
-    if (!Pieces(gpu_addr, size, false, [&](GuestMemory& m, u64 a, u64 n) { return m.Hold(a, n, holder, got); })) return false;
+    if (!Pieces(gpu_addr, size, true, [&](GuestMemory& m, u64 a, u64 n) { return m.Hold(a, n, holder, got); }) || got.empty()) return false; // (what is not mapped nobody can touch)
     out.insert(out.end(), std::make_move_iterator(got.begin()), std::make_move_iterator(got.end()));
     return true;
 }
