@@ -2,6 +2,9 @@
 // NEXUS dynamic recompiler (see jit.h).
 #include "jit/jit.h"
 
+#include <string>
+#include <atomic>
+#include <array>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -33,6 +36,35 @@ cpu::HaltInfo FaultInfo(GuestMemory& mem, u64 pc, MemFault f, u64 addr, Access a
     return h;
 }
 } // namespace
+
+namespace {
+struct NotedOne { std::atomic<const char*> name{nullptr}; std::atomic<u64> times[2]{}; };
+std::array<NotedOne, 256>& NotedOnes() { static std::array<NotedOne, 256> n; return n; }
+void NoteOneByOne(const char* name, bool mode) { // (names are constants: a pointer says which)
+    auto& all = NotedOnes();
+    for (size_t at = reinterpret_cast<uintptr_t>(name) * 0x9E3779B97F4A7C15ull >> 56, k = 0; k < all.size(); ++k, at = (at + 1) % all.size()) {
+        const char* there = all[at].name.load(std::memory_order_relaxed);
+        if (!there && all[at].name.compare_exchange_strong(there, name, std::memory_order_relaxed)) there = name;
+        if (there != name) continue;
+        all[at].times[mode].fetch_add(64, std::memory_order_relaxed);
+        return;
+    }
+}
+} // namespace
+std::string OneByOne(unsigned most) {
+    std::vector<std::pair<u64, std::string>> v;
+    for (const NotedOne& n : NotedOnes())
+        for (const bool mode : {false, true})
+            if (const u64 t = n.times[mode].load(std::memory_order_relaxed)) {
+                const char* const name = n.name.load(std::memory_order_relaxed);
+                v.emplace_back(t, std::string(*name ? name : "others") + (mode ? " [mode]" : ""));
+            }
+    std::sort(v.rbegin(), v.rend());
+    std::string s;
+    char b[40];
+    for (size_t k = 0; k < v.size() && k < most; ++k) { std::snprintf(b, sizeof b, " %.2f million", static_cast<double>(v[k].first) / 1e6); s += (k ? ", " : "") + v[k].second + b; }
+    return s;
+}
 
 const Helpers Jit::kHelpers{&Jit::HLoad, &Jit::HStore, &Jit::HLoadV, &Jit::HStoreV, &Jit::HStoreExcl, &Jit::HInterp};
 
@@ -375,7 +407,7 @@ u64 Jit::HInterp(JitContext* c) {
     s.fpsr |= TakeHostFpFlags(); // the interpreter may read or write FPSR
     const ClearHostFpFlags clear;
     s.pc = c->cur_pc;
-    ++j.stats_.interp_fallback_insts;
+    if (!(++j.stats_.interp_fallback_insts & 63)) NoteOneByOne(c->cur_inst && !s.aarch32 ? c->cur_inst->name : "", s.fpcr && !(FpcrBits(s.fpcr) & kNativeFpcr));
     if (s.aarch32) {
         // the immediate: A32InterpArg (see a32_translate.h)
         const u64 arg = reinterpret_cast<u64>(c->cur_inst);
@@ -415,7 +447,7 @@ const void* Jit::Lookup(u64 key) {
     // A block never crosses a page, except an AArch32 block's first instruction when it straddles
     // one (run by the interpreter): every page the block's bytes touch counts.
     const bool a32 = (key >> 62) & 1;
-    const u64 pc = a32 ? key & 0xFFFFFFFFu : key & ~kOtherFpcr;
+    const u64 pc = a32 ? key & 0xFFFFFFFFu : key & ~kFpcrBits;
     const u64 first = pc >> 12, last = (a32 ? std::min<u64>(pc + 3, 0xFFFFFFFFu) : pc) >> 12;
     const void* code = nullptr;
     for (bool again = true; !code && again;) {
@@ -442,10 +474,13 @@ const void* Jit::Lookup(u64 key) {
 const void* Jit::Translate(u64 key, u64 first, u64 last, const u32 version[2], bool& again) {
     again = false;
     const bool a32 = (key >> 62) & 1, other_fpcr = (key & kOtherFpcr) != 0;
-    const u64 pc = a32 ? key & 0xFFFFFFFFu : key & ~kOtherFpcr;
+    const u64 pc = a32 ? key & 0xFFFFFFFFu : key & ~kFpcrBits;
     TranslateOptions topt = opt_.translate;
     topt.nearest = !other_fpcr;
-    if (other_fpcr && opt_.isa == HostIsa::X64) { topt.simd = nullptr; topt.vfp = false; } // the interpreter knows every rounding mode
+    if (other_fpcr && opt_.isa == HostIsa::X64) { // the interpreter knows every rounding mode
+        if (a32 || !(key & kNativeFpcr)) topt.simd = nullptr;
+        topt.vfp = false;
+    }
     Block b = a32 ? TranslateA32(mem_, static_cast<u32>(pc), (key >> 61) & 1, topt) : TranslateA64(mem_, pc, topt);
     if (opt_.optimize) {
         FoldConstants(b);
@@ -471,9 +506,11 @@ const void* Jit::Translate(u64 key, u64 first, u64 last, const u32 version[2], b
     env.helpers = kHelpers;
     // an address with a high bit set would alias another key: it leaves, and the interpreter reports the fetch
     env.link = [&](u64 target) {
-        return a32 ? shared_->LinkTo((target & 0xFFFFFFFFu) | (key & (u64{3} << 61 | kOtherFpcr))) : target >> 60 ? &shared_->nowhere_ : shared_->LinkTo(target | (key & kOtherFpcr));
+        return a32 ? shared_->LinkTo((target & 0xFFFFFFFFu) | (key & (u64{3} << 61 | kOtherFpcr))) : target >> 58 ? &shared_->nowhere_ : shared_->LinkTo(target | (key & kFpcrBits));
     };
-    env.link_computed = a32 || !other_fpcr;
+    env.link_computed = a32 || !other_fpcr || opt_.isa == HostIsa::X64;
+    env.key_high = a32 ? 0 : key & kFpcrBits;
+    env.flush = !a32 && key & kFlushFpcr;
     env.key_low = other_fpcr;
     env.aarch32 = a32;
     const void* code = nullptr;
@@ -566,9 +603,9 @@ cpu::HaltInfo Jit::Run(u64 max_steps) {
         }
         const cpu::State& st = state();
         // AArch32 blocks are only entered outside IT blocks (their translation assumes CPSR.IT == 0).
-        // An AArch64 PC with any of bits 63..60 set cannot be a key (and cannot be fetched: those are
+        // An AArch64 PC with any of bits 63..58 set cannot be a key (and cannot be fetched: those are
         // never mapped); the interpreter reports it.
-        const bool enter = st.aarch32 ? st.itstate == 0 : (st.pc >> 60) == 0;
+        const bool enter = st.aarch32 ? st.itstate == 0 : (st.pc >> 58) == 0;
         const void* code = enter ? Lookup(Key(st)) : nullptr;
         u64 done = 0;
         if (code) {

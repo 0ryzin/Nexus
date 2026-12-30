@@ -174,7 +174,8 @@ std::string Diff(const State& a, const State& b) {
     if (a.n != b.n || a.z != b.z || a.c != b.c || a.v != b.v) { std::snprintf(t, sizeof t, "nzcv %d%d%d%d vs %d%d%d%d", a.n, a.z, a.c, a.v, b.n, b.z, b.c, b.v); return t; }
     if (std::memcmp(a.vreg, b.vreg, sizeof a.vreg)) { for (int i = 0; i < 32; ++i) if (std::memcmp(a.vreg[i], b.vreg[i], 16)) { std::snprintf(t, sizeof t, "v%d %016llx:%016llx vs %016llx:%016llx", i, (unsigned long long)a.vreg[i][1], (unsigned long long)a.vreg[i][0], (unsigned long long)b.vreg[i][1], (unsigned long long)b.vreg[i][0]); return t; } }
     if (a.aarch32 != b.aarch32 || a.thumb != b.thumb || a.itstate != b.itstate || a.q != b.q || a.ge != b.ge) return "aarch32 PSTATE (T/IT/Q/GE)";
-    if (g_x86_underflow && a.fpcr == b.fpcr && a.fpsr == (b.fpsr | 8) && a.fpsr != b.fpsr) ++g_underflow_differs;
+    if (g_x86_underflow && a.fpcr == b.fpcr && a.fpcr >> 24 & 1 && !((a.fpsr ^ b.fpsr) & ~0x98u)) {} // (flush to zero: the flags of subnormal numbers)
+    else if (g_x86_underflow && a.fpcr == b.fpcr && a.fpsr == (b.fpsr | 8) && a.fpsr != b.fpsr) ++g_underflow_differs;
     else if (a.fpcr != b.fpcr || a.fpsr != b.fpsr) { std::snprintf(t, sizeof t, "fpcr/fpsr %x %x vs %x %x", a.fpcr, a.fpsr, b.fpcr, b.fpsr); return t; }
     if (a.excl_valid != b.excl_valid || (a.excl_valid && (a.excl_addr != b.excl_addr || a.excl_size != b.excl_size))) return "exclusive monitor";
     if (a.tpidr_el0 != b.tpidr_el0) return "tpidr";
@@ -411,6 +412,7 @@ int main(int argc, char** argv) {
         init.sp = kData + 0x3000 + (rng() % 0x100) * 16; // middle of the data window
         init.pc = kBase;
         init.n = rng() & 1; init.z = rng() & 1; init.c = rng() & 1; init.v = rng() & 1;
+        if (g_simd && rng() % 2) { static constexpr u32 kModes[6] = {1u << 24, 3u << 24, 2u << 24, 3u << 24 | 1u << 19, 1u << 24 | 1u << 22, 1u << 19}; init.fpcr = kModes[rng() % 6]; }
         for (auto& v : init.vreg) { v[0] = g_simd ? RandomLanes(rng) : rng(); v[1] = g_simd ? RandomLanes(rng) : rng(); }
         std::vector<u8> data(kSize - (kData - kBase));
         for (auto& b : data) b = static_cast<u8>(rng());

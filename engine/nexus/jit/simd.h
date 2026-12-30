@@ -6,12 +6,13 @@
 // the interpreter's:
 //  * x86-64 (AVX2 and FMA hosts): where x86 differs from ARM (which NaN is returned, saturating conversions,
 //    minus zero in minimum and maximum), the code finds out with a comparison and lets the interpreter do that
-//    instruction. This is only for the default floating-point mode: a block entered with any other FPCR has its
-//    floating-point instructions interpreted (Jit::Key keeps such blocks apart).
+//    instruction. This is for the default floating-point mode, and for flush to zero and default NaNs (FPCR.FZ, DN); a block entered
+//    with any other FPCR has its floating-point instructions interpreted (Jit::Key keeps such blocks apart).
 //  * ARM64: the instruction itself, with its registers renamed.
 // The cumulative exception flags collect in the host's status register while generated code runs; the Jit moves
 // them to FPSR. One known difference on x86-64: the underflow flag (FPSR.UFC) is not set when a result that is
-// tiny before rounding becomes the smallest normal number, because x86 looks after rounding.
+// tiny before rounding becomes the smallest normal number, because x86 looks after rounding. With FPCR.FZ the flags of subnormal
+// numbers differ, never the results: FPSR.IDC is not set for operands, and IXC comes with UFC.
 #pragma once
 #include "cpu/a64_decode.h"
 

@@ -44,6 +44,8 @@ struct BlockEnv {
     // AArch32: the key is (4 | Thumb << 1 | key_low) << 60 | pc, at (pc >> 1) % kFastEntries
     bool aarch32 = false;
     u8 key_low = 0;
+    u64 key_high = 0;   // AArch64 (x86-64 host): bits of the key above the PC
+    bool flush = false; // the guest's arithmetic takes and gives subnormal numbers as zeros (FPCR.FZ), and the host is told so
 };
 constexpr u32 kFrameSlots = 256; // 8-byte stack slots a block may use
 
@@ -72,7 +74,7 @@ struct JitContext {
     FastEntry* fast = nullptr;  // kFastEntries of them
     cpu::HaltInfo halt;         // why it stopped
     u64 vtmp[2][2] = {};        // temporaries 32 and 33 of LoadV and MoveV
-    alignas(16) u64 consts[20][2] = {}; // the back end's constants (simd_x64.h)
+    alignas(16) u64 consts[22][2] = {}; // the back end's constants (simd_x64.h)
     TlbEntry tlb_read[kTlbEntries];
     TlbEntry tlb_write[kTlbEntries];
 };

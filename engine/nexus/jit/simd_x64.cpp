@@ -16,7 +16,7 @@ using cpu::Op;
 using cpu::VClass;
 using VOp = Emitter::VOp;
 
-enum Const : unsigned { kAbs32, kAbs64, kSign32, kSign64, kTwoTo31, kIntMin, kThree32, kThree64, kTwo32, kTwo64, kHalf32, kHalf64, kPopLow, kNibble, kTbl, kRev8, kBig32, kBig64, kSubnormal, kSmall };
+enum Const : unsigned { kAbs32, kAbs64, kSign32, kSign64, kTwoTo31, kIntMin, kThree32, kThree64, kTwo32, kTwo64, kHalf32, kHalf64, kPopLow, kNibble, kTbl, kRev8, kBig32, kBig64, kSubnormal, kSmall, kLeast32, kLeast64 };
 
 // opcode tables by element size (B, H, S, D)
 constexpr VOp kAdd[4] = {{1, 1, 0xFC}, {1, 1, 0xFD}, {1, 1, 0xFE}, {1, 1, 0xD4}}, kSub[4] = {{1, 1, 0xF8}, {1, 1, 0xF9}, {1, 1, 0xFA}, {1, 1, 0xFB}};
@@ -40,7 +40,7 @@ struct S {
     Label* slow;
     i32 v, consts;
     V rd{}, rn{}, rm{}, ra{};
-    bool standard = false, odd_table = false;
+    bool standard = false, odd_table = false, flush = false;
     int keep = -1; // the result goes to this XMM register, not to the guest's
 
     void Registers(const SimdForm& f) {
@@ -76,7 +76,14 @@ struct S {
         e->V(kUnpackLow[3], x, x, x);
     }
     // to the interpreter when any lane the operation used is a NaN
+    // (Every result that was rounded comes by here.) With `flush` to the interpreter, too, when one is the smallest normal number: x86
+    // gives that for what was tiny and became it by rounding, where ARM, which looks before it rounds, gives a zero.
     void SlowIfNaN(unsigned x, bool d, bool scalar) {
+        if (flush) {
+            e->V(kAnd, 4, x, K(d ? kAbs64 : kAbs32));
+            e->V(kCmpEq[d ? 3 : 2], 4, 4, K(d ? kLeast64 : kLeast32));
+            SlowIfAny(4);
+        }
         if (scalar) { e->V({static_cast<u8>(d), 1, 0x2E}, x, 0, x); e->Jcc(Cond::P, *slow); return; }
         e->VI({static_cast<u8>(d), 1, 0xC2}, 4, x, x, 3); // unordered
         SlowIfAny(4);
@@ -1363,14 +1370,15 @@ void FillSimdConsts(u64 (&c)[kSimdConsts][2]) {
     set(kPopLow, 0x0302020102010100u, 0x0403030203020201u); both(kNibble, 0x0F0F0F0F0F0F0F0Fu);
     both(kSubnormal, 0x007FFFFE007FFFFEu); both(kSmall, u64{155} << 54 | 129u << 22); // sums of two exponents (halved): 2^-125, 2^-99
     both(kBig32, 0x5E8000005E800000u); both(kBig64, 0x5F30000000000000u); // 2^62, 2^500
-    both(kTbl, 0x7070707070707070u); set(kRev8, 0x0001020304050607u, 0x08090A0B0C0D0E0Fu);
+    both(kTbl, 0x7070707070707070u); both(kLeast32, 0x0080000000800000u); both(kLeast64, 0x0010000000000000u); set(kRev8, 0x0001020304050607u, 0x08090A0B0C0D0E0Fu);
 }
 
-bool GenerateSimdX64(const SimdForm& f, Emitter* e, Reg gpr, Label* slow, i32 v, i32 consts) {
+bool GenerateSimdX64(const SimdForm& f, Emitter* e, Reg gpr, Label* slow, i32 v, i32 consts, bool flush) {
     if (cpu::IsNewSimd(f.inst)) return false;
     S s{f.inst, e, gpr, slow, v, consts};
     s.Registers(f);
     s.standard = f.standard;
+    s.flush = flush;
     s.odd_table = f.extra == SimdForm::OddTable;
     if (f.standard) return s.Standard(f);
     if (f.extra == SimdForm::MulAdd) { // scalar, with the product rounded

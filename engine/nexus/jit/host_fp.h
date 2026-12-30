@@ -30,15 +30,21 @@ class ClearHostFpFlags {
 public:
     ~ClearHostFpFlags() { if (const u32 m = _mm_getcsr(); m & 0x3F) _mm_setcsr(m & ~0x3Fu); }
 };
-// From entering generated code for the first time until the Jit returns to its caller. x86 code is only generated for
-// FPCR 0 (the other blocks have no host floating point).
+// From entering generated code for the first time until the Jit returns to its caller. FPCR.FZ is MXCSR's DAZ and FZ; what else FPCR
+// can say has no host floating point, or needs none (default NaNs: the interpreter makes all NaNs).
 class GuestFpMode {
 public:
     GuestFpMode() : was_(_mm_getcsr()) { _mm_setcsr(kDefaultMxcsr); }
-    void Set(u32 /*fpcr*/) {}
+    void Set(u32 fpcr) {
+        const bool flush = fpcr >> 24 & 1;
+        if (flush == flush_) return;
+        flush_ = flush;
+        _mm_setcsr(kDefaultMxcsr | (flush ? 0x8040u : 0u)); // (its flags are taken after each run)
+    }
     ~GuestFpMode() { _mm_setcsr(was_); }
 private:
     u32 was_;
+    bool flush_ = false;
 };
 #elif defined(__aarch64__)
 inline u64 ReadFpsr() { u64 v; __asm__ volatile("mrs %0, fpsr" : "=r"(v)); return v; }

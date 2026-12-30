@@ -460,7 +460,7 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
             slow.push_back({i, {}, {}, cur, cur_pc});
             Slow& s = slow.back();
             const Reg r = x.op == Opc::SimdIn ? g.Use(x.a, RDX) : x.op == Opc::SimdOut ? g.Def(i, RDX) : RDX;
-            GenerateSimdX64(x.aux & 2 ? *reinterpret_cast<const SimdForm*>(x.imm) : SimdForm{*reinterpret_cast<const cpu::Inst*>(x.imm)}, &e, r, &s.entry, VOff(0, 0), kConsts);
+            GenerateSimdX64(x.aux & 2 ? *reinterpret_cast<const SimdForm*>(x.imm) : SimdForm{*reinterpret_cast<const cpu::Inst*>(x.imm)}, &e, r, &s.entry, VOff(0, 0), kConsts, env.flush);
             e.Bind(s.back);
             if (x.op == Opc::SimdOut) g.Done(i, r);
             break;
@@ -613,6 +613,9 @@ std::string CompileX64(const Block& blk, const BlockEnv& env, Emitter& e) {
                     e.Load(RDX, Mem{RBX, offsetof(State, thumb)}, 1);
                     e.Lea(RDX, Mem{RDX, 4 + env.key_low, RDX, 0});
                     e.ShiftI(Shift::Shl, RDX, 60);
+                    e.AluRR(Alu::Or, RCX, RDX);
+                } else if (env.key_high) {
+                    e.MovRI(RDX, env.key_high);
                     e.AluRR(Alu::Or, RCX, RDX);
                 }
                 e.AluRM(Alu::Add, RAX, Mem{R12, kFast});

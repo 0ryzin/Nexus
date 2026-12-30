@@ -29,6 +29,7 @@
 #include "gpu/vk/disk_cache.h"
 #include "gpu/vk/presenter.h"
 #include "horizon/present_vk.h"
+#include "jit/jit.h"
 #include "gpu/vk/renderer.h"
 #include "host/window.h"
 #include "runtime/runtime.h"
@@ -931,6 +932,7 @@ void Session::Run() {
                 "\nimages in the card's memory: used " + std::to_string(renderer->surface_cache().mirrored) + ", filled " + std::to_string(renderer->surface_cache().mirror_uploads) + ", sent to the processor ahead " + std::to_string(renderer->surface_cache().sent_ahead) + ", not held " + std::to_string(renderer->surface_cache().unheld) + "; guest memory for programs: " +
                 std::to_string(renderer->guest_view().late()) + " parts asked for late" + (renderer->guest_view().all_for() ? ", all of it asked for because of a program that writes anywhere" : "") + ", " +
                 std::to_string(renderer->guest_view().given_back()) + " parts given back for others, at most " + std::to_string(renderer->guest_view().budget() >> 20) + " MiB";
+                if (const std::string slow = jit::OneByOne(24); !slow.empty()) perf_.waits += "\ninstructions run one by one: " + slow;
                 if (const auto* pool = renderer->texture_pool()) perf_.waits += "\ntextures by handles from memory: " + std::to_string(pool->size()) + " there, " + std::to_string(pool->asked) + " asked for by programs, looked through " + std::to_string(pool->renewed) + " times, no room " + std::to_string(pool->full) + " times"; }
             c.gpu_busy_ns = device->busy_ns();
             c.batches = device->batches();

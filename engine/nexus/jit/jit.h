@@ -54,6 +54,10 @@ struct JitStats {
     double compile_seconds = 0;
 };
 
+// The instructions that the recompilers of this program had the interpreter run, one by one, most frequent first (every 64th is looked
+// at): names of instructions and how often, for the performance log. "[mode]": because of the floating-point mode (FPCR).
+std::string OneByOne(unsigned most);
+
 class Jit;
 // The translated code of one process. Its emulated cores each have a recompiler (Jit) and all run the same code: what one of
 // them has translated the others find here, so a block is made once and is in memory once. Each keeps for itself where the
@@ -144,11 +148,18 @@ private:
         void Wrote(u64 addr, size_t n);
         Jit& j_;
     };
-    // Block cache key: the guest PC, with bit 62 set for AArch32 blocks and bit 61 for Thumb ones, and bit 60 for
+    // Block cache key: the guest PC, with bit 62 set for AArch32 blocks and bit 61 for Thumb ones, and bits 60 to 58 for
     // blocks run with an FPCR other than 0 (AArch64 PCs never use those bits; FPCR only changes at the end
     // of a block).
     static constexpr u64 kOtherFpcr = u64{1} << 60;
-    static u64 Key(const cpu::State& s) { return s.aarch32 ? (s.pc & 0xFFFFFFFFu) | (u64{1} << 62) | (u64{s.thumb} << 61) | (s.fpcr ? kOtherFpcr : 0) : s.pc | (s.fpcr ? kOtherFpcr : 0); }
+    // Of AArch64 blocks among those (x86-64): bit 59 when the host's unit does what this FPCR says, which is so for flush to zero
+    // and default NaNs; bit 58 when it flushes. (Games set that for their animation and physics.)
+    static constexpr u64 kNativeFpcr = u64{1} << 59, kFlushFpcr = u64{1} << 58, kFpcrBits = kOtherFpcr | kNativeFpcr | kFlushFpcr;
+    static u64 FpcrBits(u32 fpcr) {
+        constexpr u32 kFz16 = 1u << 19, kFz = 1u << 24, kDn = 1u << 25;
+        return !fpcr ? 0 : fpcr & ~(kFz16 | kFz | kDn) ? kOtherFpcr : kOtherFpcr | kNativeFpcr | (fpcr & kFz ? kFlushFpcr : 0);
+    }
+    static u64 Key(const cpu::State& s) { return s.aarch32 ? (s.pc & 0xFFFFFFFFu) | (u64{1} << 62) | (u64{s.thumb} << 61) | (s.fpcr ? kOtherFpcr : 0) : s.pc | FpcrBits(s.fpcr); }
     static unsigned FastIndex(u64 key) { return static_cast<unsigned>(key >> ((key >> 62) ? 1 : 2)) & (kFastEntries - 1); }
     const void* Lookup(u64 key); // the block's code; null: run one instruction on the interpreter
     void Forget(u64 key);
